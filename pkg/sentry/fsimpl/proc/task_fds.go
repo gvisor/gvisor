@@ -214,7 +214,9 @@ func (fs *filesystem) newFDSymlink(ctx context.Context, task *kernel.Task, fd in
 
 // +checklocksexclude:s.task.mu
 func (s *fdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
+	// Permission to read this symlink is governed by PTRACE_MODE_READ_FSCREDS;
+	// see fs/proc/base.c:proc_fd_link().
+	if !kernel.ContextCanTraceMode(ctx, s.task, kernel.PtraceAccessModeRead|kernel.PtraceAccessModeFsCreds) {
 		return "", linuxerr.EACCES
 	}
 	file, _ := s.task.GetFileAndFlags(s.fd)
@@ -231,7 +233,9 @@ func (s *fdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) 
 
 // +checklocksexclude:s.task.mu
 func (s *fdSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDentry, string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
+	// Permission to read this symlink is governed by PTRACE_MODE_READ_FSCREDS;
+	// see fs/proc/base.c:proc_fd_link().
+	if !kernel.ContextCanTraceMode(ctx, s.task, kernel.PtraceAccessModeRead|kernel.PtraceAccessModeFsCreds) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
 	file, _ := s.task.GetFileAndFlags(s.fd)
@@ -321,12 +325,12 @@ func (i *fdInfoDirInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *ker
 
 // CheckPermissions implements kernfs.Inode.CheckPermissions.
 //
-// ptrace read access is required, then the mode check applies.
+// PTRACE_MODE_READ_FSCREDS access is required.
 // See fs/proc/fd.c:proc_fdinfo_permission.
 //
 // +checklocksexclude:i.fdDir.task.mu
 func (i *fdInfoDirInode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
-	if !kernel.ContextCanTrace(ctx, i.task, false /* attach */) {
+	if !kernel.ContextCanTraceMode(ctx, i.task, kernel.PtraceAccessModeRead|kernel.PtraceAccessModeFsCreds) {
 		return linuxerr.EACCES
 	}
 	return i.InodeAttrs.CheckPermissions(ctx, creds, ats)
@@ -353,12 +357,12 @@ func (fs *filesystem) newFDInfoInode(ctx context.Context, task *kernel.Task, dat
 
 // CheckPermissions implements kernfs.Inode.CheckPermissions.
 //
-// ptrace read access is required, then the mode check applies.
+// PTRACE_MODE_READ_FSCREDS access is required.
 // See fs/proc/fd.c:proc_fdinfo_permission.
 //
 // +checklocksexclude:i.owner.mu
 func (i *fdInfoInode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
-	if !kernel.ContextCanTrace(ctx, i.owner, false /* attach */) {
+	if !kernel.ContextCanTraceMode(ctx, i.owner, kernel.PtraceAccessModeRead|kernel.PtraceAccessModeFsCreds) {
 		return linuxerr.EACCES
 	}
 	return i.taskOwnedInode.CheckPermissions(ctx, creds, ats)
