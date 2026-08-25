@@ -110,7 +110,7 @@ func waitForStatIncrement(t *testing.T, name string, stat *tcpip.StatCounter, ba
 }
 
 func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
-	defer func(mem uint64) { usage.MaximumTotalMemoryBytes = mem }(usage.MaximumTotalMemoryBytes)
+	defer func(mem uint64) { usage.MaximumTotalMemoryBytes.Store(mem) }(usage.MaximumTotalMemoryBytes.Load())
 	for _, tc := range []struct {
 		mem  uint64
 		want int
@@ -120,7 +120,7 @@ func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
 		{mem: 1 << 30, want: 8 << 20},
 		{mem: 64 << 30, want: tcp.MaxReceiveBufferSize},
 	} {
-		usage.MaximumTotalMemoryBytes = tc.mem
+		usage.MaximumTotalMemoryBytes.Store(tc.mem)
 		creator := &sandboxNetstackCreator{
 			clock: tcpip.NewStdClock(),
 			uid:   &testUniqueIDProvider{},

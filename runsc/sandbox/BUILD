@@ -74,6 +74,7 @@ go_test(
     size = "small",
     srcs = [
         "fdparking_test.go",
+        "memory_test.go",
         "metrics_test.go",
         "network_test.go",
         "passt_test.go",

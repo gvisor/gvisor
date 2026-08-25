@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/bits"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sync"
 )
@@ -449,16 +450,45 @@ func (m *MemoryLocked) CopyPerCg(memCgID uint32) (MemoryStats, uint64) {
 }
 
 // These options control how much total memory the is reported to the
-// application. They may only be set before the application starts executing,
-// and must not be modified.
+// application. They are set at boot and only raised by SetTotalMemoryBytes.
 var (
 	// MinimumTotalMemoryBytes is the minimum reported total system memory.
-	MinimumTotalMemoryBytes uint64 = 2 << 30 // 2 GB
+	MinimumTotalMemoryBytes = atomicbitops.FromUint64(2 << 30) // 2 GB
 
 	// MaximumTotalMemoryBytes is the maximum reported total system memory.
 	// The 0 value indicates no maximum.
-	MaximumTotalMemoryBytes uint64
+	MaximumTotalMemoryBytes atomicbitops.Uint64
 )
+
+// totalMemoryMu keeps the two bounds moving together.
+var totalMemoryMu sync.Mutex
+
+// SetTotalMemoryBytes raises the reported total memory to n. Shrinking is not
+// supported: memory already allocated may exceed the new total.
+func SetTotalMemoryBytes(n uint64) error {
+	if n == 0 {
+		return fmt.Errorf("SetTotalMemoryBytes called with invalid n == 0")
+	}
+	totalMemoryMu.Lock()
+	defer totalMemoryMu.Unlock()
+
+	old := MaximumTotalMemoryBytes.Load()
+	if old == 0 {
+		return fmt.Errorf("SetTotalMemoryBytes(%d): no boot-time total memory was set, nothing to raise", n)
+	}
+	if n == old {
+		return nil
+	}
+	if n < old {
+		return fmt.Errorf("SetTotalMemoryBytes(%d) would shrink the reported total memory from %d: not yet supported", n, old)
+	}
+	// Max first so readers never see min > max. Min must move too, or MemTotal
+	// drifts with the MemoryFile size.
+	MaximumTotalMemoryBytes.Store(n)
+	MinimumTotalMemoryBytes.Store(n)
+	log.Infof("Total memory changed from %d to %d bytes", old, n)
+	return nil
+}
 
 // TotalMemory returns the "total usable memory" available.
 //
@@ -469,8 +499,8 @@ var (
 // memSize should be the platform.Memory size reported by platform.Memory.TotalSize()
 // used is the total memory reported by MemoryLocked.Total()
 func TotalMemory(memSize, used uint64) uint64 {
-	if memSize < MinimumTotalMemoryBytes {
-		memSize = MinimumTotalMemoryBytes
+	if minTotal := MinimumTotalMemoryBytes.Load(); memSize < minTotal {
+		memSize = minTotal
 	}
 	if memSize < used {
 		memSize = used
@@ -480,8 +510,8 @@ func TotalMemory(memSize, used uint64) uint64 {
 			memSize = uint64(1) << (uint(msb) + 1)
 		}
 	}
-	if MaximumTotalMemoryBytes > 0 && memSize > MaximumTotalMemoryBytes {
-		memSize = MaximumTotalMemoryBytes
+	if maxTotal := MaximumTotalMemoryBytes.Load(); maxTotal > 0 && memSize > maxTotal {
+		memSize = maxTotal
 	}
 	return memSize
 }

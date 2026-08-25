@@ -809,6 +809,14 @@ func Run(conf *config.Config, args Args) (unix.WaitStatus, error) {
 	return 0, nil
 }
 
+// memoryLimit returns res's memory limit, or false if unset or unlimited.
+func memoryLimit(res *specs.LinuxResources) (uint64, bool) {
+	if res == nil || res.Memory == nil || res.Memory.Limit == nil || *res.Memory.Limit <= 0 {
+		return 0, false
+	}
+	return uint64(*res.Memory.Limit), true
+}
+
 // Update sets the resources of a running container as configured.
 func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error {
 	log.Debugf("Set resources for container, cid: %s", c.ID)
@@ -837,6 +845,16 @@ func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error
 					return fmt.Errorf("setting back cgroup configs failed due to error: %v, your state file and actual configs might be inconsistent", err2)
 				}
 				return err
+			}
+		}
+
+		// Subcontainers too: under Kubernetes only they get this call. Skip when
+		// unchanged, since update repeats the limit on CPU-only changes.
+		if newLimit, ok := memoryLimit(res); ok {
+			if oldLimit, hadLimit := memoryLimit(c.Spec.Linux.Resources); !hadLimit || oldLimit != newLimit {
+				if err := c.Sandbox.SetTotalMemory(newLimit); err != nil {
+					log.Warningf("Setting sandbox total memory for container %q: %v", c.ID, err)
+				}
 			}
 		}
 

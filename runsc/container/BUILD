@@ -231,6 +231,16 @@ go_test(
 )
 
 go_test(
+    name = "update_test",
+    size = "small",
+    srcs = ["update_test.go"],
+    embed = [":container"],
+    deps = [
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+    ],
+)
+
+go_test(
     name = "lifecycle_benchmark_test",
     size = "large",
     srcs = [
