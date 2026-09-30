@@ -840,6 +840,12 @@ func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error
 			}
 		}
 
+		// Subcontainers too: under Kubernetes only they get this call, and res is
+		// the only place their new quota appears.
+		if err := c.Sandbox.SetCPUCount(conf, res); err != nil {
+			log.Warningf("Setting sandbox CPU count for container %q: %v", c.ID, err)
+		}
+
 		c.Spec.Linux.Resources = res
 		return nil
 	})

@@ -53,6 +53,7 @@ import (
 	"gvisor.dev/gvisor/pkg/eventchannel"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -181,14 +182,16 @@ type Kernel struct {
 	tasks                *TaskSet
 	rootUserNamespace    *auth.UserNamespace
 	rootNetworkNamespace *inet.Namespace
-	applicationCores     uint
-	useHostCores         bool
-	extraAuxv            []arch.AuxEntry
-	vdso                 *loader.VDSO
-	vdsoParams           *VDSOParamPage
-	rootUTSNamespace     *UTSNamespace
-	rootIPCNamespace     *IPCNamespace
-	rootCgroupNamespace  *CgroupNamespace
+	// applicationCores is atomic as SetApplicationCores may grow it. Saved as a
+	// uint to keep the statefile format.
+	applicationCores    atomicbitops.Uint32 `state:".(uint)"`
+	useHostCores        bool
+	extraAuxv           []arch.AuxEntry
+	vdso                *loader.VDSO
+	vdsoParams          *VDSOParamPage
+	rootUTSNamespace    *UTSNamespace
+	rootIPCNamespace    *IPCNamespace
+	rootCgroupNamespace *CgroupNamespace
 
 	// signalUnkillable controls protection of PID namespace init processes from
 	// signals under Linux SIGNAL_UNKILLABLE semantics (see SignalUnkillablePolicy).
@@ -622,7 +625,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.cpuClockTickerWakeCh = make(chan struct{}, 1)
 	k.cpuClockTickerStopCond.L = &k.runningTasksMu
 	k.taskActivityCh = make(chan struct{})
-	k.applicationCores = args.ApplicationCores
+	appCores := args.ApplicationCores
 	if args.UseHostCores && k.HasCPUNumbers() {
 		args.UseHostCores = false
 		log.Infof("UseHostCores enabled but the platform implements HasCPUNumbers(): setting UseHostCores to false")
@@ -635,20 +638,21 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 			return fmt.Errorf("failed to get maximum CPU number: %v", err)
 		}
 		minAppCores := uint(maxCPU) + 1
-		if k.applicationCores < minAppCores {
-			log.Infof("UseHostCores enabled: increasing ApplicationCores from %d to %d", k.applicationCores, minAppCores)
-			k.applicationCores = minAppCores
+		if appCores < minAppCores {
+			log.Infof("UseHostCores enabled: increasing ApplicationCores from %d to %d", appCores, minAppCores)
+			appCores = minAppCores
 		}
 	}
 
 	if k.HasCPUNumbers() {
 		numCPUs := uint(k.NumCPUs())
-		if k.applicationCores < numCPUs {
-			log.Infof("ApplicationCores is less than NumCPUs: %d < %d", k.applicationCores, numCPUs)
+		if appCores < numCPUs {
+			log.Infof("ApplicationCores is less than NumCPUs: %d < %d", appCores, numCPUs)
 			log.Infof("Setting applicationCores to NumCPUs: %d", numCPUs)
-			k.applicationCores = numCPUs
+			appCores = numCPUs
 		}
 	}
+	k.applicationCores.Store(uint32(appCores))
 
 	k.extraAuxv = args.ExtraAuxv
 	k.vdso = args.Vdso
@@ -1122,7 +1126,7 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 	k.cpuClockTickerStopCond.L = &k.runningTasksMu
 	k.taskActivityCh = make(chan struct{})
 
-	initAppCores := k.applicationCores
+	initAppCores := k.applicationCores.Load()
 
 	// Load the pre-saved CPUID FeatureSet.
 	//
@@ -1207,8 +1211,8 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 	// assignments, we can't tolerate an increase in the number of host CPUs,
 	// which could result in getcpu(2) returning CPUs that applications expect
 	// not to exist.
-	if k.useHostCores && initAppCores > k.applicationCores {
-		return fmt.Errorf("UseHostCores enabled: can't increase ApplicationCores from %d to %d after restore", k.applicationCores, initAppCores)
+	if restoredAppCores := k.applicationCores.Load(); k.useHostCores && initAppCores > restoredAppCores {
+		return fmt.Errorf("UseHostCores enabled: can't increase ApplicationCores from %d to %d after restore", restoredAppCores, initAppCores)
 	}
 
 	return nil
@@ -1613,7 +1617,7 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 		Credentials:      newCreds,
 		NoNewPrivs:       args.NoNewPrivs,
 		NetworkNamespace: k.RootNetworkNamespace(),
-		AllowedCPUMask:   sched.NewFullCPUSet(k.applicationCores),
+		AllowedCPUMask:   sched.NewFullCPUSet(uint(k.applicationCores.Load())),
 		UTSNamespace:     args.UTSNamespace,
 		IPCNamespace:     args.IPCNamespace,
 		CgroupNamespace:  cgroupns,
@@ -2247,7 +2251,36 @@ func (k *Kernel) TestOnlySetGlobalInit(tg *ThreadGroup) {
 // ApplicationCores returns the number of CPUs visible to sandboxed
 // applications.
 func (k *Kernel) ApplicationCores() uint {
-	return k.applicationCores
+	return uint(k.applicationCores.Load())
+}
+
+// maxApplicationCores caps an RPC-supplied count; there is no vCPU pool to
+// bound it.
+const maxApplicationCores = 4096
+
+// SetApplicationCores raises the application CPU count and GOMAXPROCS to n.
+// Shrinking and fixed vCPU pool platforms (HasCPUNumbers) are refused.
+func (k *Kernel) SetApplicationCores(n uint) error {
+	if n == 0 || n > maxApplicationCores {
+		return fmt.Errorf("SetApplicationCores called with invalid n == %d", n)
+	}
+	if k.HasCPUNumbers() {
+		return fmt.Errorf("SetApplicationCores is not supported on platforms that assign fixed CPU numbers (e.g. KVM): vCPU pool is sized at boot")
+	}
+	for {
+		old := k.applicationCores.Load()
+		if uint32(n) == old {
+			return nil
+		}
+		if uint32(n) < old {
+			return fmt.Errorf("SetApplicationCores(%d) would shrink ApplicationCores from %d: not yet supported", n, old)
+		}
+		if k.applicationCores.CompareAndSwap(old, uint32(n)) {
+			log.Infof("ApplicationCores changed from %d to %d", old, n)
+			gomaxprocs.SetBase(int(n))
+			return nil
+		}
+	}
 }
 
 // RealtimeClock returns the application CLOCK_REALTIME clock.
