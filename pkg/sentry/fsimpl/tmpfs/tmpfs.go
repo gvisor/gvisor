@@ -18,15 +18,13 @@
 // Lock order:
 //
 //	filesystem.mu
-//		inode.mu
-//		  regularFileFD.offMu
+//		regularFileFD.offMu or directory.iterMu
+//		  inode.mu
 //		    *** "memmap.Mappable/MappingIdentity locks" below this point
 //		    regularFile.mapsMu
 //		      *** "memmap.Mappable locks taken by Translate" below this point
 //		      regularFile.dataMu
-//		        fs.pagesUsedMu
 //		    filesystem.ancestryMu
-//		  directory.iterMu
 package tmpfs
 
 import (
@@ -74,6 +72,9 @@ type FilesystemType struct{}
 
 // filesystem implements vfs.FilesystemImpl.
 //
+// root's inode belongs to this filesystem.
+//
+// +checklocksalias:root.inode.fs.mu=mu
 // +stateify savable
 type filesystem struct {
 	vfsfs vfs.Filesystem
@@ -107,7 +108,8 @@ type filesystem struct {
 	// required by genericfstree.
 	ancestryMu sync.RWMutex `state:"nosave"`
 
-	nextInoMinusOne atomicbitops.Uint64 // accessed using atomic memory operations
+	// +checkatomic
+	nextInoMinusOne atomicbitops.Uint64
 
 	root *dentry
 
@@ -123,9 +125,13 @@ type filesystem struct {
 	maxInodes uint64
 
 	// pagesUsed is the number of pages used by this filesystem.
+	//
+	// +checkatomic
 	pagesUsed atomicbitops.Uint64
 
 	// inodesUsed is the number of inodes used by this filesystem.
+	//
+	// +checkatomic
 	inodesUsed atomicbitops.Uint64
 
 	// allowXattrPrefix is a set of xattr namespace prefixes that this
@@ -136,7 +142,9 @@ type filesystem struct {
 	// immutable.
 	tarNanosecondTimestamps bool
 
-	// ovlWhiteout is the shared overlay whiteout device. It is protected by mu.
+	// ovlWhiteout is the shared overlay whiteout device.
+	//
+	// +checklocks:mu
 	ovlWhiteout *deviceFile
 }
 
@@ -483,10 +491,10 @@ func (fs *filesystem) Release(ctx context.Context) {
 	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 	fs.mu.Lock()
 	if fs.root.inode.isDir() {
-		fs.root.releaseChildrenLocked(ctx)
+		fs.releaseChildrenLocked(ctx, fs.root)
 	}
 	if fs.ovlWhiteout != nil {
-		fs.ovlWhiteout.inode.decLinksLocked(ctx)
+		fs.decLinksLocked(ctx, &fs.ovlWhiteout.inode)
 	}
 	fs.mu.Unlock()
 	if fs.mf.ResourceID().Ok() {
@@ -509,16 +517,18 @@ func (fs *filesystem) Release(ctx context.Context) {
 // do not need to trigger DecRef on the mount point itself or any child mount;
 // these are taken care of by the destructor of the enclosing MountNamespace.
 //
-// Precondition: filesystem.mu is held.
-func (d *dentry) releaseChildrenLocked(ctx context.Context) {
+// Preconditions: d belongs to fs.
+//
+// +checklocks:fs.mu
+func (fs *filesystem) releaseChildrenLocked(ctx context.Context, d *dentry) {
 	dir := d.inode.impl.(*directory)
 	for _, child := range dir.childMap {
 		if child.inode.isDir() {
-			child.releaseChildrenLocked(ctx)
-			child.inode.decLinksLocked(ctx) // link for child/.
-			dir.inode.decLinksLocked(ctx)   // link for child/..
+			fs.releaseChildrenLocked(ctx, child)
+			fs.decLinksLocked(ctx, child.inode) // link for child/.
+			fs.decLinksLocked(ctx, &dir.inode)  // link for child/..
 		}
-		child.inode.decLinksLocked(ctx) // link for child
+		fs.decLinksLocked(ctx, child.inode) // link for child
 	}
 }
 
@@ -554,14 +564,22 @@ func (fs *filesystem) statFS() linux.Statfs {
 type dentry struct {
 	vfsd vfs.Dentry
 
-	// parent is this dentry's parent directory. Each referenced dentry holds a
-	// reference on parent.dentry. If this dentry is a filesystem root, parent
-	// is nil. parent is protected by filesystem.mu.
+	// parent is this dentry's parent directory, or nil for a filesystem root.
+	// Directory inodes hold a counted reference on their parent; see inode.
+	//
+	// After the dentry becomes visible to other goroutines, changes to parent
+	// require both inode.fs.mu and inode.fs.ancestryMu. Atomic loads require
+	// neither.
+	//
+	// +checkatomic
 	parent atomic.Pointer[dentry] `state:".(*dentry)"`
 
 	// name is the name of this dentry in its parent. If this dentry is a
-	// filesystem root, name is the empty string. name is protected by
-	// filesystem.mu.
+	// filesystem root, name is the empty string.
+	//
+	// +checklocks:inode.fs.mu
+	// +checklocks:inode.fs.ancestryMu
+	// +checklocksreadany
 	name string
 
 	// dentryEntry (ugh) links dentries into their parent directory.childList.
@@ -662,21 +680,49 @@ type inode struct {
 	// TODO(b/148380782): Support xattrs other than user.*
 	xattrs memxattr.SimpleExtendedAttributes
 
-	// Inode metadata. Writing multiple fields atomically requires holding
-	// mu, otherwise atomic operations can be used.
-	mu         inodeMutex                   `state:"nosave"`
-	mode       atomicbitops.Uint32          // file type and mode
-	accessACL  atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
-	defaultACL atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
-	nlink      atomicbitops.Uint32          // protected by filesystem.mu instead of inode.mu
-	uid        atomicbitops.Uint32          // auth.KUID, but stored as raw uint32 for sync/atomic
-	gid        atomicbitops.Uint32          // auth.KGID, but ...
-	ino        uint64                       // immutable
+	// mu makes updates of more than one metadata field atomic. Updates of one
+	// field do not require mu.
+	mu inodeMutex `state:"nosave"`
 
-	atime atomicbitops.Int64 // nanoseconds
-	btime atomicbitops.Int64 // nanoseconds
-	ctime atomicbitops.Int64 // nanoseconds
-	mtime atomicbitops.Int64 // nanoseconds
+	// mode is the file type and mode. mode is accessed atomically, except in
+	// init, so it does not have +checkatomic.
+	mode atomicbitops.Uint32
+
+	// +checkatomic
+	accessACL atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
+
+	// +checkatomic
+	defaultACL atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
+
+	// +checklocks:fs.mu
+	// +checkatomic
+	nlink atomicbitops.Uint32
+
+	// uid is an auth.KUID, but stored as raw uint32 for sync/atomic. uid is
+	// accessed atomically, except in init, so it does not have +checkatomic.
+	uid atomicbitops.Uint32
+
+	// gid is an auth.KGID, but stored as raw uint32 for sync/atomic. gid is
+	// accessed atomically, except in init, so it does not have +checkatomic.
+	gid atomicbitops.Uint32
+
+	ino uint64 // immutable
+
+	// atime is in nanoseconds. atime is accessed atomically, except in init, so
+	// it does not have +checkatomic.
+	atime atomicbitops.Int64
+
+	// btime is in nanoseconds. btime is accessed atomically, except in init, so
+	// it does not have +checkatomic.
+	btime atomicbitops.Int64
+
+	// ctime is in nanoseconds. ctime is accessed atomically, except in init, so
+	// it does not have +checkatomic.
+	ctime atomicbitops.Int64
+
+	// mtime is in nanoseconds. mtime is accessed atomically, except in init, so
+	// it does not have +checkatomic.
+	mtime atomicbitops.Int64
 
 	locks vfs.FileLocks
 
@@ -766,30 +812,34 @@ func (i *inode) init(impl any, fs *filesystem, kuid auth.KUID, kgid auth.KGID, m
 // incLinksLocked increments i's link count.
 //
 // Preconditions:
-//   - filesystem.mu must be locked for writing.
+//   - i belongs to fs.
 //   - i.nlink != 0.
 //   - i.nlink < maxLinks.
-func (i *inode) incLinksLocked() {
-	if i.nlink.RacyLoad() == 0 {
-		panic("tmpfs.inode.incLinksLocked() called with no existing links")
+//
+// +checklocks:fs.mu
+func (fs *filesystem) incLinksLocked(i *inode) {
+	switch i.nlink.Load() {
+	case 0:
+		panic("tmpfs.filesystem.incLinksLocked() called with no existing links")
+	case maxLinks:
+		panic("tmpfs.filesystem.incLinksLocked() called with maximum link count")
 	}
-	if i.nlink.RacyLoad() == maxLinks {
-		panic("tmpfs.inode.incLinksLocked() called with maximum link count")
-	}
-	i.nlink.Add(1)
+	i.nlink.Add(1) // +checklocksignore=unexpected call to atomic write function: i belongs to fs, whose mu is locked.
 }
 
 // decLinksLocked decrements i's link count. If the link count reaches 0, we
 // remove a reference on i as well.
 //
 // Preconditions:
-//   - filesystem.mu must be locked for writing.
+//   - i belongs to fs.
 //   - i.nlink != 0.
-func (i *inode) decLinksLocked(ctx context.Context) {
-	if i.nlink.RacyLoad() == 0 {
-		panic("tmpfs.inode.decLinksLocked() called with no existing links")
+//
+// +checklocks:fs.mu
+func (fs *filesystem) decLinksLocked(ctx context.Context, i *inode) {
+	if i.nlink.Load() == 0 {
+		panic("tmpfs.filesystem.decLinksLocked() called with no existing links")
 	}
-	if i.nlink.Add(^uint32(0)) == 0 {
+	if i.nlink.Add(^uint32(0)) == 0 { // +checklocksignore=unexpected call to atomic write function: i belongs to fs, whose mu is locked.
 		i.decRef(ctx)
 	}
 }
@@ -818,9 +868,8 @@ func (i *inode) decRef(ctx context.Context) {
 			}
 		case *regularFile:
 			// Release memory used by regFile to store data. Since regFile is
-			// no longer usable, we don't need to grab any locks or update any
-			// metadata.
-			pagesDec := impl.data.DropAll(i.fs.mf)
+			// no longer usable, we don't need to update any metadata.
+			pagesDec := impl.data.DropAll(i.fs.mf) // +checklocksignore=must be locked when accessing data: the last reference is gone, so nothing else can reach data.
 			impl.inode.fs.unaccountPages(pagesDec)
 		}
 
@@ -948,7 +997,7 @@ func (i *inode) setStatAfterWriteBegin(ctx context.Context, opts *vfs.SetStatOpt
 	mask := stat.Mask
 	if mask&linux.STATX_SIZE != 0 {
 		// setStat refuses to change the size of a file that is not regular.
-		if err := i.impl.(*regularFile).truncateNoTimeUpdateLocked(stat.Size); err != nil {
+		if err := i.impl.(*regularFile).truncateNoTimeUpdateLocked(stat.Size); err != nil { // +checklocksignore=to call truncateNoTimeUpdateLocked, but not held: i is the inode of this regularFile, and i.mu is locked.
 			return err
 		}
 		needsMtimeBump = true
@@ -1112,9 +1161,9 @@ func (i *inode) touchCMtime() {
 	i.mu.Unlock()
 }
 
-// Preconditions:
-//   - The caller has called vfs.Mount.CheckBeginWrite().
-//   - inode.mu must be locked.
+// Preconditions: The caller has called vfs.Mount.CheckBeginWrite().
+//
+// +checklocks:i.mu
 func (i *inode) touchCMtimeLocked() {
 	now := i.fs.clock.Now().Nanoseconds()
 	i.mtime.Store(now)
