@@ -162,7 +162,7 @@ func (vfs *VirtualFilesystem) setMountPropagationLocked(mnt *Mount, propFlag uin
 		vfs.setPropagation(mnt, propFlag)
 		return nil
 	}
-	for _, m := range mnt.submountsLocked() {
+	for _, m := range vfs.submountsLocked(mnt) {
 		vfs.setPropagation(m, propFlag)
 	}
 	return nil
@@ -367,7 +367,7 @@ func (vfs *VirtualFilesystem) propagateMount(ctx context.Context, dstMnt *Mount,
 	}
 	state.prevDst = dstMnt
 	state.prevSrc = clone
-	return dstMnt.ns.checkMountCount(ctx, clone)
+	return vfs.checkMountCount(dstMnt.ns, clone)
 }
 
 // nextFollowerPeerGroup iterates through the propagation tree and returns the
@@ -527,7 +527,7 @@ func (vfs *VirtualFilesystem) cleanupGroupIDs(mnts []*Mount) {
 func (vfs *VirtualFilesystem) allocMountGroupIDs(mnt *Mount, recursive bool) error {
 	var mnts []*Mount
 	if recursive {
-		mnts = mnt.submountsLocked()
+		mnts = vfs.submountsLocked(mnt)
 	} else {
 		mnts = []*Mount{mnt}
 	}

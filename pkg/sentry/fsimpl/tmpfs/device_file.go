@@ -33,21 +33,21 @@ type deviceFile struct {
 	minor uint32
 }
 
-// Precondition: fs.mu must be locked for at least reading.
+// +checklocksread:d.inode.fs.mu
 func (d *dentry) isSelfFilestoreWhiteout() bool {
 	if !strings.HasPrefix(d.name, fsutil.SelfFilestorePrefix) {
 		return false
 	}
-	return d.inode.isOvlWhiteout()
+	return d.inode.fs.isOvlWhiteout(d.inode)
 }
 
 // isOvlWhiteout returns true if i is the inode that all overlay whiteouts in
-// its filesystem share.
+// fs share.
 //
-// Precondition: fs.mu must be locked for at least reading.
-func (i *inode) isOvlWhiteout() bool {
+// +checklocksread:fs.mu
+func (fs *filesystem) isOvlWhiteout(i *inode) bool {
 	dev, ok := i.impl.(*deviceFile)
-	return ok && i.fs.ovlWhiteout == dev
+	return ok && fs.ovlWhiteout == dev
 }
 
 func isOvlWhiteoutDev(mode linux.FileMode, major, minor uint32) bool {
@@ -68,15 +68,15 @@ func (i *inode) landlockFileType() linux.FileMode {
 
 // newDeviceFileLocked creates a new device file.
 //
-// If parentDir is not nil, certain fields (such as setgid and default ACL) will be inherited
-// from parentDir.
+// If parentDir is not nil, certain fields (such as setgid and default ACL)
+// will be inherited from parentDir.
 //
-// Precondition: fs.mu must be locked for writing.
+// +checklocks:fs.mu
 func (fs *filesystem) newDeviceFileLocked(kuid auth.KUID, kgid auth.KGID, mode linux.FileMode, major, minor uint32, parentDir *directory) (*inode, error) {
 	ovlWhiteout := isOvlWhiteoutDev(mode, major, minor)
 	if ovlWhiteout && fs.ovlWhiteout != nil {
 		// If reusing the same inode, acts like a hard link.
-		fs.ovlWhiteout.inode.incLinksLocked()
+		fs.incLinksLocked(&fs.ovlWhiteout.inode)
 		return &fs.ovlWhiteout.inode, nil
 	}
 	file := &deviceFile{
@@ -99,7 +99,7 @@ func (fs *filesystem) newDeviceFileLocked(kuid auth.KUID, kgid auth.KGID, mode l
 	if ovlWhiteout {
 		fs.ovlWhiteout = file
 		// An extra link is held by fs, so nlink doesn't fall to 0.
-		file.inode.incLinksLocked()
+		fs.incLinksLocked(&file.inode)
 	}
 	return &file.inode, nil
 }

@@ -46,11 +46,11 @@ type EpollInstance struct {
 
 	// interest is the set of file descriptors that are registered with the
 	// EpollInstance for monitoring.
+	//
+	// +checklocks:interestMu
 	interest map[epollInterestKey]*epollInterest
 
-	// readyMu protects ready, readySeq, epollInterest.ready, and
-	// epollInterest.epollInterestEntry. ready is analogous to Linux's struct
-	// eventpoll::lock.
+	// readyMu is analogous to Linux's struct eventpoll::lock.
 	readyMu epollReadyInstanceMutex `state:"nosave"`
 
 	// ready is the set of file descriptors that may be "ready" for I/O. Note
@@ -65,12 +65,17 @@ type EpollInstance struct {
 	// ready is not saved: readyMu does not participate in the save, so a
 	// notification that is not quiesced for it can tear the list mid-encode.
 	// It is rebuilt on restore by epollInterest.afterLoad.
+	//
+	// +checklocks:readyMu
 	ready epollInterestList `state:"nosave"`
 
 	// readySeq is used to detect calls to epollInterest.NotifyEvent() while
-	// Readiness() or ReadEvents() are running with readyMu unlocked. readySeq
-	// is protected by both interestMu and readyMu; reading requires either
-	// mutex to be locked, but mutation requires both mutexes to be locked.
+	// Readiness() or ReadEvents() are running with readyMu unlocked. Reading
+	// readySeq requires either interestMu or readyMu; mutation requires both.
+	//
+	// +checklocks:interestMu
+	// +checklocks:readyMu
+	// +checklocksreadany
 	readySeq uint32
 }
 
@@ -96,25 +101,57 @@ type epollInterest struct {
 	// key is the file to which this epollInterest applies. key is immutable.
 	key epollInterestKey
 
-	// waiter is registered with key.file. entry is protected by
-	// epoll.interestMu.
+	// waiter is registered with key.file. epoll.interestMu protects its
+	// initialization and registration, but not its notifications.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate waiter. checklocks cannot tell that
+	// an epollInterest found in a map or a list belongs to the locked
+	// EpollInstance.
 	waiter waiter.Entry
 
 	// mask is the event mask associated with this registration, including
 	// flags EPOLLET and EPOLLONESHOT. If mask is 0, the epollInterest has been
 	// deleted. mask is protected by epoll.interestMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate mask. checklocks cannot tell that an
+	// epollInterest found in a map or a list belongs to the locked
+	// EpollInstance.
 	mask uint32
 
-	// ready is true if epollInterestEntry is linked into epoll.ready. readySeq
-	// is the value of epoll.readySeq when NotifyEvent() was last called.
-	// ready, epollInterestEntry, and readySeq are protected by epoll.readyMu.
-	// None of them are saved, for the reason on EpollInstance.ready.
-	ready              bool `state:"nosave"`
+	// ready is true if epollInterestEntry is on epoll.ready or on a scan list,
+	// which is a list local to a function that holds epoll.interestMu. ready is
+	// protected by epoll.readyMu. ready is not saved, because EpollInstance.ready
+	// is not saved.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate ready. checklocks cannot tell that
+	// an epollInterest found in a list belongs to the locked EpollInstance.
+	ready bool `state:"nosave"`
+
+	// While epollInterestEntry is on epoll.ready, epoll.readyMu protects its
+	// links. While it is on a scan list, epoll.interestMu does. ready stays true
+	// on a scan list, so that NotifyEvent, which does not hold epoll.interestMu,
+	// leaves the links alone. epollInterestEntry is not saved, because
+	// EpollInstance.ready is not saved.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate epollInterestEntry. checklocks cannot
+	// tell which list an entry is on, and the generated list code does not know
+	// the owner of an entry.
 	epollInterestEntry `state:"nosave"`
-	readySeq           uint32 `state:"nosave"`
+
+	// readySeq is epoll.readySeq when NotifyEvent was last called. readySeq is
+	// protected by epoll.readyMu. readySeq is not saved, because
+	// EpollInstance.ready is not saved.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate readySeq. checklocks cannot tell
+	// that an epollInterest found in a list belongs to the locked EpollInstance.
+	readySeq uint32 `state:"nosave"`
 
 	// userData is the struct epoll_event::data associated with this
 	// epollInterest. userData is protected by epoll.interestMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate userData. checklocks cannot tell
+	// that an epollInterest found in a map or a list belongs to the locked
+	// EpollInstance.
 	userData [2]int32
 }
 
@@ -309,10 +346,12 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 	return nil
 }
 
+// +checklocks:epollCycleMu
 func (ep *EpollInstance) mightPoll(ep2 *EpollInstance) bool {
 	return ep.mightPollRecursive(ep2, 4) // Linux: fs/eventpoll.c:EP_MAX_NESTS
 }
 
+// +checklocks:epollCycleMu
 func (ep *EpollInstance) mightPollRecursive(ep2 *EpollInstance, remainingRecursion int) bool {
 	ep.interestMu.Lock()
 	defer ep.interestMu.Unlock()
@@ -433,7 +472,7 @@ func (epi *epollInterest) NotifyEvent(waiter.EventMask) {
 	}
 }
 
-// Preconditions: ep.interestMu must be locked.
+// +checklocks:ep.interestMu
 func (ep *EpollInstance) removeLocked(epi *epollInterest) {
 	delete(ep.interest, epi.key)
 	epi.mask = 0

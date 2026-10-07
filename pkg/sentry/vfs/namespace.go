@@ -58,6 +58,10 @@ type MountNamespace struct {
 	// MountNamespace; this is required to ensure that
 	// VFS.PrepareDeleteDentry() and VFS.PrepareRemoveDentry() operate
 	// correctly on unreferenced MountNamespaces.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate mountpoints. checklocks cannot tell
+	// that a namespace found through a Mount in a map or a list belongs to the
+	// locked VirtualFilesystem.
 	mountpoints map[*Dentry]uint32
 
 	// mounts is the total number of mounts in this mount namespace.
@@ -414,8 +418,11 @@ func (mntns *MountNamespace) Root(ctx context.Context) VirtualDentry {
 	return vd
 }
 
-func (mntns *MountNamespace) checkMountCount(ctx context.Context, mnt *Mount) error {
-	mountMax := uint64(mnt.vfs.MountMax.Load())
+// Preconditions: mnt must belong to vfs.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) checkMountCount(mntns *MountNamespace, mnt *Mount) error {
+	mountMax := uint64(vfs.MountMax.Load())
 	cur := uint64(mntns.mounts)
 	if cur > mountMax {
 		return linuxerr.ENOSPC
@@ -424,7 +431,7 @@ func (mntns *MountNamespace) checkMountCount(ctx context.Context, mnt *Mount) er
 	if cur+pending > mountMax {
 		return linuxerr.ENOSPC
 	}
-	mnts := mnt.countSubmountsLocked()
+	mnts := vfs.countSubmountsLocked(mnt)
 	if cur+pending+uint64(mnts) > mountMax {
 		return linuxerr.ENOSPC
 	}

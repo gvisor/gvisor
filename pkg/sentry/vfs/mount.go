@@ -96,6 +96,9 @@ type Mount struct {
 	// Flags contains settings as specified for mount(2), e.g. MS_NOEXEC, except
 	// for MS_RDONLY which is tracked in "writers". flags is protected by
 	// VirtualFilesystem.mountMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate flags. checklocks cannot tell that a
+	// Mount found in a map or a list belongs to the locked VirtualFilesystem.
 	flags MountFlags
 
 	// key is protected by VirtualFilesystem.mountMu and
@@ -104,19 +107,31 @@ type Mount struct {
 	//
 	// Invariant: key.parent != nil iff key.point != nil. key.point belongs to
 	// key.parent.fs.
+	//
+	// This has no annotation, because path resolution loads key atomically
+	// without mountMu. checklocks cannot express a seqcount.
 	key mountKey `state:".(VirtualDentry)"`
 
 	// ns is the namespace in which this Mount was mounted. ns is protected by
 	// VirtualFilesystem.mountMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate ns. checklocks cannot tell that a
+	// Mount found in a map or a list belongs to the locked VirtualFilesystem.
 	ns *MountNamespace
 
 	// The lower 63 bits of refs are a reference count. The MSB of refs is set
 	// if the Mount has been eagerly umounted, as by umount(2) without the
-	// MNT_DETACH flag. refs is accessed using atomic memory operations.
+	// MNT_DETACH flag.
+	//
+	// +checkatomic
 	refs atomicbitops.Int64
 
 	// children is the set of all Mounts for which Mount.key.parent is this
 	// Mount. children is protected by VirtualFilesystem.mountMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate children. checklocks cannot tell
+	// that a Mount found in a map or a list belongs to the locked
+	// VirtualFilesystem.
 	children map[*Mount]struct{}
 
 	// isShared indicates this mount has the MS_SHARED propagation type.
@@ -124,6 +139,10 @@ type Mount struct {
 
 	// isUnbindable indicates this mount has the MS_UNBINDABLE propagation type.
 	// isUnbindable is protected by VirtualFilesystem.mountMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate isUnbindable. checklocks cannot tell
+	// that a Mount found in a map or a list belongs to the locked
+	// VirtualFilesystem.
 	isUnbindable bool
 
 	// sharedEntry is an entry in a circular list (ring) of mounts in a shared
@@ -146,6 +165,10 @@ type Mount struct {
 	// umounted is true if VFS.umountRecursiveLocked() has been called on this
 	// Mount. VirtualFilesystem does not hold a reference on Mounts for which
 	// umounted is true. umounted is protected by VirtualFilesystem.mountMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate umounted. checklocks cannot tell
+	// that a Mount found in a map or a list belongs to the locked
+	// VirtualFilesystem.
 	umounted bool
 
 	// locked is true if the mount cannot be unmounted in the current mount
@@ -161,12 +184,17 @@ type Mount struct {
 
 	// lockedFlags contains the flags that RemountAt and SetMountAttrAt may not
 	// clear. lockedFlags is protected by VirtualFilesystem.mountMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate lockedFlags. checklocks cannot tell
+	// that a Mount found in a map or a list belongs to the locked
+	// VirtualFilesystem.
 	lockedFlags mountLockFlags
 
 	// The lower 63 bits of writers is the number of calls to
 	// Mount.CheckBeginWrite() that have not yet been paired with a call to
 	// Mount.EndWrite(). The MSB of writers is set if MS_RDONLY is in effect.
-	// writers is accessed using atomic memory operations.
+	//
+	// +checkatomic
 	writers atomicbitops.Int64
 
 	// readOnlySeq prevents a write operation from failing with EROFS when
@@ -199,7 +227,8 @@ func newMount(vfs *VirtualFilesystem, fs *Filesystem, root *Dentry, mntns *Mount
 		landlockUnnameable: opts.LandlockUnnameable,
 	}
 	if opts.ReadOnly {
-		mnt.setReadOnlyLocked(true)
+		// mnt is new, so it has no writers.
+		mnt.writers.Store(math.MinInt64)
 	}
 	if opts.lockReadOnly {
 		mnt.lockedFlags.readOnly = true
@@ -215,17 +244,17 @@ func (mnt *Mount) Options() MountOptions {
 	defer mnt.vfs.unlockMounts(context.Background())
 	return MountOptions{
 		Flags:    mnt.flags,
-		ReadOnly: mnt.ReadOnlyLocked(),
+		ReadOnly: mnt.vfs.readOnlyLocked(mnt),
 	}
 }
 
 // canChangeLockedFlags returns false if applying opts to mnt would clear any
 // of mnt's locked flags.
 //
-// Preconditions:
-//   - `vfs.mountMu` must be locked.
-//   - `opts` is non-nil.
-func (mnt *Mount) canChangeLockedFlags(opts *MountOptions) bool {
+// Preconditions: mnt belongs to vfs, and opts is non-nil.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) canChangeLockedFlags(mnt *Mount, opts *MountOptions) bool {
 	locked := mnt.lockedFlags
 	switch {
 	case locked.readOnly && !opts.ReadOnly:
@@ -242,11 +271,11 @@ func (mnt *Mount) canChangeLockedFlags(opts *MountOptions) bool {
 
 // setMountOptions sets mnt's options to the given opts.
 //
-// Preconditions:
-//   - `vfs.mountMu` must be locked.
-//   - `opts` is non-nil.
-func (mnt *Mount) setMountOptions(opts *MountOptions) error {
-	if err := mnt.setReadOnlyLocked(opts.ReadOnly); err != nil {
+// Preconditions: mnt belongs to vfs, and opts is non-nil.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) setMountOptions(mnt *Mount, opts *MountOptions) error {
+	if err := vfs.setReadOnlyLocked(mnt, opts.ReadOnly); err != nil {
 		return err
 	}
 	mnt.flags = opts.Flags
@@ -270,7 +299,7 @@ func (mnt *Mount) MountFlags() uint64 {
 	if mnt.flags.NoSUID {
 		flags |= linux.ST_NOSUID
 	}
-	if mnt.ReadOnlyLocked() {
+	if mnt.vfs.readOnlyLocked(mnt) {
 		flags |= linux.ST_RDONLY
 	}
 	return flags
@@ -367,13 +396,18 @@ func (vfs *VirtualFilesystem) MountDisconnected(ctx context.Context, creds *auth
 // peers and followers. This method consumes the reference on mp. It is analogous to
 // fs/namespace.c:attach_recursive_mnt() in Linux. The mount point mp must have its dentry locked
 // before calling attachTreeLocked.
+//
 // If tryMove is set to true, mnt is detached from its parent mount before performing the attach
 // operation.
+//
+// The dentry lock is consumed on both success and failure. checklocks cannot
+// express lockMountpoint's success-only acquisition or preserve the lock's
+// identity through all VirtualDentry copies and cleanup callbacks.
 //
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, mp VirtualDentry, tryMove bool) error {
 	cleanup := cleanup.Make(func() {
-		vfs.cleanupGroupIDs(mnt.submountsLocked()) // +checklocksforce
+		vfs.cleanupGroupIDs(vfs.submountsLocked(mnt)) // +checklocksforce
 		mp.dentry.mu.Unlock()
 		vfs.delayDecRef(mp)
 	})
@@ -384,7 +418,7 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 		return linuxerr.EINVAL
 	}
 	defer func() { mp.mount.ns.pending = 0 }()
-	if err := mp.mount.ns.checkMountCount(ctx, mnt); err != nil {
+	if err := vfs.checkMountCount(mp.mount.ns, mnt); err != nil {
 		return err
 	}
 
@@ -400,7 +434,7 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 		if err != nil {
 			for pmnt := range propMnts {
 				if !pmnt.parent().neverConnected() {
-					pmnt.parent().ns.pending -= pmnt.countSubmountsLocked()
+					pmnt.parent().ns.pending -= vfs.countSubmountsLocked(pmnt)
 				}
 				vfs.abortUncommitedMount(ctx, pmnt)
 			}
@@ -410,7 +444,7 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 	cleanup.Release()
 
 	if mp.mount.isShared {
-		for _, m := range mnt.submountsLocked() {
+		for _, m := range vfs.submountsLocked(mnt) {
 			m.isShared = true
 		}
 	}
@@ -456,10 +490,10 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) lockMountTree(mnt *Mount) {
-	for _, m := range mnt.submountsLocked() {
+	for _, m := range vfs.submountsLocked(mnt) {
 		// TODO(b/315839347): RemountAt does not check lockedFlags.atime.
 		m.lockedFlags.atime = true
-		m.lockedFlags.readOnly = m.lockedFlags.readOnly || m.ReadOnlyLocked()
+		m.lockedFlags.readOnly = m.lockedFlags.readOnly || vfs.readOnlyLocked(m)
 		m.lockedFlags.noExec = m.lockedFlags.noExec || m.flags.NoExec
 		m.lockedFlags.noDev = m.lockedFlags.noDev || m.flags.NoDev
 		m.lockedFlags.noSUID = m.lockedFlags.noSUID || m.flags.NoSUID
@@ -684,6 +718,9 @@ func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Crede
 // on vd and returns a VirtualDentry with an extra reference. It is analogous to
 // fs/namespace.c:do_lock_mount() in Linux.
 //
+// On failure no dentry lock is held. checklocks cannot express this
+// success-only returned-lock effect or track the changing dentry through vd.
+//
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) lockMountpoint(vd VirtualDentry) (VirtualDentry, error) {
 	vd.dentry.mu.Lock()
@@ -743,7 +780,7 @@ func (vfs *VirtualFilesystem) cloneMount(mnt *Mount, root *Dentry, mopts *MountO
 	if opts == nil {
 		opts = &MountOptions{
 			Flags:    mnt.flags,
-			ReadOnly: mnt.ReadOnlyLocked(),
+			ReadOnly: vfs.readOnlyLocked(mnt),
 		}
 	}
 	if opts.Internal || opts.LandlockUnnameable {
@@ -999,10 +1036,10 @@ func (vfs *VirtualFilesystem) RemountAt(ctx context.Context, creds *auth.Credent
 	if opts == nil {
 		return linuxerr.EINVAL
 	}
-	if !mnt.canChangeLockedFlags(opts) {
+	if !vfs.canChangeLockedFlags(mnt, opts) {
 		return linuxerr.EPERM
 	}
-	if err := mnt.setMountOptions(opts); err != nil {
+	if err := vfs.setMountOptions(mnt, opts); err != nil {
 		return err
 	}
 	mnt.ns.notify()
@@ -1036,7 +1073,7 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 	}
 	mnts := []*Mount{mnt}
 	if recursive {
-		mnts = mnt.submountsLocked()
+		mnts = vfs.submountsLocked(mnt)
 	}
 	if propFlag == linux.MS_SHARED {
 		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
@@ -1055,7 +1092,7 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 			return
 		}
 		for _, m := range madeReadOnly {
-			m.setReadOnlyLocked(false)
+			vfs.setReadOnlyLocked(m, false)
 			m.readOnlySeq.EndWrite()
 		}
 		if propFlag == linux.MS_SHARED {
@@ -1064,19 +1101,19 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 	}()
 	for i, m := range mnts {
 		o := &opts[i]
-		o.ReadOnly = (m.ReadOnlyLocked() && !clr.ReadOnly) || set.ReadOnly
+		o.ReadOnly = (vfs.readOnlyLocked(m) && !clr.ReadOnly) || set.ReadOnly
 		o.Flags = MountFlags{
 			NoExec:  (m.flags.NoExec && !clr.Flags.NoExec) || set.Flags.NoExec,
 			NoATime: (m.flags.NoATime && !clr.Flags.NoATime) || set.Flags.NoATime,
 			NoDev:   (m.flags.NoDev && !clr.Flags.NoDev) || set.Flags.NoDev,
 			NoSUID:  (m.flags.NoSUID && !clr.Flags.NoSUID) || set.Flags.NoSUID,
 		}
-		if !m.canChangeLockedFlags(o) || (m.lockedFlags.atime && o.Flags.NoATime != m.flags.NoATime) {
+		if !vfs.canChangeLockedFlags(m, o) || (m.lockedFlags.atime && o.Flags.NoATime != m.flags.NoATime) {
 			return linuxerr.EPERM
 		}
-		if o.ReadOnly && !m.ReadOnlyLocked() {
+		if o.ReadOnly && !vfs.readOnlyLocked(m) {
 			m.readOnlySeq.BeginWrite()
-			if err := m.setReadOnlyLocked(true); err != nil {
+			if err := vfs.setReadOnlyLocked(m, true); err != nil {
 				m.readOnlySeq.EndWrite()
 				return err
 			}
@@ -1090,7 +1127,7 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 	for i, m := range mnts {
 		// This cannot fail, because the mounts that must be read-only are
 		// read-only now.
-		m.setMountOptions(&opts[i])
+		vfs.setMountOptions(m, &opts[i])
 		if propFlag != 0 {
 			vfs.setPropagation(m, propFlag)
 		}
@@ -1162,7 +1199,7 @@ func (vfs *VirtualFilesystem) MountTooRevealing(ctx context.Context, fsTypeName 
 	defer vfs.unlockMounts(ctx)
 	vfs.delayDecRef(mntns)
 	readOnlyVisible := false
-	for _, m := range mntns.root.submountsLocked() {
+	for _, m := range vfs.submountsLocked(mntns.root) {
 		if m.fs.FilesystemType().Name() != name {
 			continue
 		}
@@ -1328,7 +1365,7 @@ func (vfs *VirtualFilesystem) umountTreeLocked(mnt *Mount, opts *umountRecursive
 	if opts.propagate {
 		vfs.unlockPropagationMounts(mnt)
 	}
-	umountMnts := mnt.submountsLocked()
+	umountMnts := vfs.submountsLocked(mnt)
 	// Collect affected namespaces before umounting, since ns pointers may be
 	// cleared during disconnect.
 	affectedNS := make(map[*MountNamespace]struct{})
@@ -1411,8 +1448,7 @@ func (vfs *VirtualFilesystem) changeMountpoint(mnt *Mount, mp VirtualDentry) {
 
 // migrateChildrenNs recursively migrates mnt's children into newNs.
 //
-// Preconditions:
-//   - vfs.mountMu must be locked.
+// +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) migrateChildrenNs(mnt *Mount, newNs *MountNamespace) {
 	for c := range mnt.children {
 		vd := c.getKey()
@@ -1435,12 +1471,17 @@ func (vfs *VirtualFilesystem) migrateChildrenNs(mnt *Mount, newNs *MountNamespac
 // connectLocked makes vd the mount parent/point for mnt. It consumes
 // references held by vd.
 //
+// checklocks does not preserve the dentry lock's identity through the
+// returned and copied VirtualDentry values used by callers, so the dentry
+// precondition remains in prose.
+//
 // Preconditions:
-//   - vfs.mountMu must be locked.
 //   - vfs.mounts.seq must be in a writer critical section.
-//   - d.mu must be locked.
+//   - vd.dentry.mu must be locked.
 //   - mnt.parent() == nil or mnt.parent().children doesn't contain mnt.
 //     i.e. mnt must not already be connected.
+//
+// +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) connectLocked(mnt *Mount, vd VirtualDentry, mntns *MountNamespace) {
 	if checkInvariants {
 		if mnt.parent() != nil && mnt.parent().children != nil {
@@ -1469,13 +1510,14 @@ func (vfs *VirtualFilesystem) connectLocked(mnt *Mount, vd VirtualDentry, mntns 
 	vfs.maybeResolveMountPromise(vd)
 }
 
-// disconnectLocked makes vd have no mount parent/point and returns its old
+// disconnectLocked makes mnt have no mount parent/point and returns its old
 // mount parent/point with a reference held.
 //
 // Preconditions:
-//   - vfs.mountMu must be locked.
 //   - vfs.mounts.seq must be in a writer critical section.
 //   - mnt.parent() != nil.
+//
+// +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) disconnectLocked(mnt *Mount) VirtualDentry {
 	vd := mnt.getKey()
 	if checkInvariants {
@@ -1970,10 +2012,12 @@ func (vfs *VirtualFilesystem) PivotRoot(ctx context.Context, creds *auth.Credent
 }
 
 // SetMountReadOnly sets the mount as ReadOnly.
+//
+// Preconditions: mnt belongs to vfs.
 func (vfs *VirtualFilesystem) SetMountReadOnly(mnt *Mount, ro bool) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(context.Background())
-	return mnt.setReadOnlyLocked(ro)
+	return vfs.setReadOnlyLocked(mnt, ro)
 }
 
 // CheckBeginWrite increments the counter of in-progress write operations on
@@ -2034,8 +2078,13 @@ func (mnt *Mount) checkWritable() error {
 	return nil
 }
 
-// Preconditions: VirtualFilesystem.mountMu must be locked.
-func (mnt *Mount) setReadOnlyLocked(ro bool) error {
+// setReadOnlyLocked makes mnt read-only if ro is true, and writable if not. It
+// fails with EBUSY if mnt has writers and ro is true.
+//
+// Preconditions: mnt belongs to vfs.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) setReadOnlyLocked(mnt *Mount, ro bool) error {
 	if oldRO := mnt.writers.Load() < 0; oldRO == ro {
 		return nil
 	}
@@ -2058,10 +2107,12 @@ func (mnt *Mount) ReadOnly() bool {
 	return mnt.writers.Load() < 0
 }
 
-// ReadOnlyLocked returns true if mount is readonly.
+// readOnlyLocked is equivalent to mnt.ReadOnly with vfs.mountMu held.
 //
-// Preconditions: VirtualFilesystem.mountMu must be locked.
-func (mnt *Mount) ReadOnlyLocked() bool {
+// Preconditions: mnt must belong to vfs.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) readOnlyLocked(mnt *Mount) bool {
 	return mnt.writers.Load() < 0
 }
 
@@ -2071,14 +2122,15 @@ func (mnt *Mount) Filesystem() *Filesystem {
 	return mnt.fs
 }
 
-// submountsLocked returns this Mount and all Mounts that are descendents of
-// it.
+// submountsLocked returns mnt and all Mounts that are descendants of it.
 //
-// Precondition: mnt.vfs.mountMu must be held.
-func (mnt *Mount) submountsLocked() []*Mount {
+// Preconditions: mnt must belong to vfs.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) submountsLocked(mnt *Mount) []*Mount {
 	mounts := []*Mount{mnt}
 	for m := range mnt.children {
-		mounts = append(mounts, m.submountsLocked()...)
+		mounts = append(mounts, vfs.submountsLocked(m)...)
 	}
 	return mounts
 }
@@ -2086,11 +2138,13 @@ func (mnt *Mount) submountsLocked() []*Mount {
 // countSubmountsLocked returns mnt's total number of descendants including
 // uncommitted descendants.
 //
-// Precondition: mnt.vfs.mountMu must be held.
-func (mnt *Mount) countSubmountsLocked() uint32 {
+// Preconditions: mnt must belong to vfs.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) countSubmountsLocked(mnt *Mount) uint32 {
 	mounts := uint32(1)
 	for m := range mnt.children {
-		mounts += m.countSubmountsLocked()
+		mounts += vfs.countSubmountsLocked(m)
 	}
 	return mounts
 }
@@ -2120,7 +2174,7 @@ func (vfs *VirtualFilesystem) GenerateProcMounts(ctx context.Context, taskRootDi
 	rootMnt := taskRootDir.mount
 
 	vfs.lockMounts()
-	mounts := rootMnt.submountsLocked()
+	mounts := vfs.submountsLocked(rootMnt)
 	// Take a reference on mounts since we need to drop vfs.mountMu before
 	// calling vfs.PathnameReachable() (=> FilesystemImpl.PrependPath()).
 	for _, mnt := range mounts {
@@ -2199,7 +2253,7 @@ func (vfs *VirtualFilesystem) GenerateProcMountInfo(ctx context.Context, taskRoo
 	rootMnt := taskRootDir.mount
 
 	vfs.lockMounts()
-	mounts := rootMnt.submountsLocked()
+	mounts := vfs.submountsLocked(rootMnt)
 	// Take a reference on mounts since we need to drop vfs.mountMu before
 	// calling vfs.PathnameReachable() (=> FilesystemImpl.PrependPath()) or
 	// vfs.StatAt() (=> FilesystemImpl.StatAt()).
