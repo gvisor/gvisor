@@ -32,18 +32,24 @@ type directory struct {
 	inode  inode
 
 	// childMap maps the names of the directory's children to their dentries.
-	// childMap is protected by filesystem.mu.
+	// childMap is protected by filesystem.mu. This is not an annotation
+	// because most accesses reach the directory through a dentry or a map, and
+	// checklocks cannot tell that its inode.fs is the filesystem whose mu is
+	// locked.
 	childMap map[string]*dentry
 
 	// numChildren is len(childMap), but accessed using atomic memory
 	// operations to avoid locking in inode.statTo().
 	numChildren atomicbitops.Int64
 
+	iterMu iterMutex `state:"nosave"`
+
 	// childList is a list containing (1) child dentries and (2) fake dentries
 	// (with inode == nil) that represent the iteration position of
 	// directoryFDs. childList is used to support directoryFD.IterDirents()
-	// efficiently. childList is protected by iterMu.
-	iterMu    iterMutex `state:"nosave"`
+	// efficiently.
+	//
+	// +checklocks:iterMu
 	childList dentryList
 }
 
@@ -64,7 +70,8 @@ func (fs *filesystem) newDirectory(kuid auth.KUID, kgid auth.KGID, mode linux.Fi
 }
 
 // Preconditions:
-//   - filesystem.mu must be locked for writing.
+//   - filesystem.mu must be locked for writing. This is not an annotation for
+//     the reason on directory.childMap.
 //   - dir must not already contain a child with the given name.
 func (dir *directory) insertChildLocked(child *dentry, name string) {
 	genericSetParentAndName(dir.dentry.inode.fs, child, &dir.dentry, name)
@@ -78,9 +85,13 @@ func (dir *directory) insertChildLocked(child *dentry, name string) {
 	dir.iterMu.Unlock()
 }
 
-// Preconditions: filesystem.mu must be locked for writing.
+// Preconditions:
+//   - filesystem.mu must be locked for writing. This is not an annotation for
+//     the reason on directory.childMap.
+//   - child must be a child of dir.
 func (dir *directory) removeChildLocked(child *dentry) {
-	delete(dir.childMap, child.name)
+	// child and dir belong to the same filesystem, whose mu is locked.
+	delete(dir.childMap, child.name) // +checklocksignore
 	dir.numChildren.Add(-1)
 	dir.iterMu.Lock()
 	dir.childList.Remove(child)
@@ -102,7 +113,9 @@ type directoryFD struct {
 	fileDescription
 	vfs.DirectoryFileDescriptionDefaultImpl
 
-	// Protected by directory.iterMu.
+	// iter and off are protected by directory.iterMu. This is not an
+	// annotation because an annotation can only follow struct fields, and the
+	// directory is reached through the interface inode.impl.
 	iter *dentry
 	off  int64
 }
@@ -169,8 +182,9 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 	for child != nil {
 		// Skip other directoryFD iterators.
 		if child.inode != nil {
+			// child belongs to fs, whose mu is locked.
 			if err := cb.Handle(vfs.Dirent{
-				Name:    child.name,
+				Name:    child.name, // +checklocksignore
 				Type:    child.inode.direntType(),
 				Ino:     child.inode.ino,
 				NextOff: fd.off + 1,
