@@ -58,6 +58,10 @@ type MountNamespace struct {
 	// MountNamespace; this is required to ensure that
 	// VFS.PrepareDeleteDentry() and VFS.PrepareRemoveDentry() operate
 	// correctly on unreferenced MountNamespaces.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate mountpoints. checklocks cannot tell
+	// that a namespace found through a Mount in a map or a list belongs to the
+	// locked VirtualFilesystem.
 	mountpoints map[*Dentry]uint32
 
 	// mounts is the total number of mounts in this mount namespace.
