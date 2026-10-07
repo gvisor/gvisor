@@ -71,7 +71,9 @@ func TestTarXattrRoundTrip(t *testing.T) {
 	}
 	d := dentry{inode: &inode{fs: &filesystem{}, impl: &directory{}}}
 	d.inode.xattrs.SetRawXattrs(want)
+	d.inode.fs.mu.RLock()
 	hdr, err := d.createTarHeader("./", make(map[uint64]string))
+	d.inode.fs.mu.RUnlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +311,7 @@ func TestTarRegularFileSizeChange(t *testing.T) {
 					return
 				}
 				defer rf.inode.mu.mu.Unlock()
-				if err := rf.truncateNoTimeUpdateLocked(tc.newSize); err != nil {
+				if err := rf.truncateNoTimeUpdateLocked(tc.newSize); err != nil { // +checklocksforce: TryLock holds the mutex inside rf.inode.mu.
 					t.Errorf("truncateNoTimeUpdateLocked(%d): %v", tc.newSize, err)
 				}
 				resized = true
@@ -1425,9 +1427,10 @@ func TestTarCollectSparseExtentsDenseZeroAlloc(t *testing.T) {
 	rf.dataMu.RLock()
 	defer rf.dataMu.RUnlock()
 	size := rf.size.RacyLoad()
+	data := &rf.data
 
 	allocs := testing.AllocsPerRun(50, func() {
-		if _, _, ok := collectSparseExtentsFromRanges(&rf.data, size); ok {
+		if _, _, ok := collectSparseExtentsFromRanges(data, size); ok {
 			t.Fatalf("collectSparseExtentsFromRanges(dense) = true, want false")
 		}
 	})
