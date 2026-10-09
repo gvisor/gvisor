@@ -113,11 +113,13 @@ go_test(
     name = "transport_test",
     size = "small",
     srcs = [
+        "connectioned_test.go",
         "host_test.go",
         "queue_test.go",
     ],
     embed = [":transport"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/syserr",
         "//pkg/waiter",
