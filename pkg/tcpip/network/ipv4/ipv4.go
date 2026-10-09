@@ -1772,6 +1772,11 @@ func (p *protocol) Close() {
 	p.multicastRouteTable.Close()
 }
 
+// Restore restarts fragment expiration after the stack has restored its routes.
+func (p *protocol) Restore() {
+	p.fragmentation.RestartReleaseJob()
+}
+
 // Wait implements stack.TransportProtocol.
 func (*protocol) Wait() {}
 
