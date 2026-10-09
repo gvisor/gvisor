@@ -51,12 +51,17 @@ func NewConnectionless(ctx context.Context) Endpoint {
 }
 
 // isBound returns true iff the endpoint is bound.
+//
+// +checklocks:e.endpointMutex
 func (e *connectionlessEndpoint) isBound() bool {
 	return e.path != ""
 }
 
 // Close puts the endpoint in a closed state and frees all resources associated
-// with it.
+// with it. The caller must exclude receives, including RecvMsg calls that
+// retained the receiver before Close took the lock. A pathname connect can
+// still retain the receiver. Its readQueue pointer stays immutable, and
+// TryIncRef checks whether the queue is still live.
 func (e *connectionlessEndpoint) Close(ctx context.Context) {
 	e.Lock()
 	peer := e.peer
@@ -75,6 +80,7 @@ func (e *connectionlessEndpoint) Close(ctx context.Context) {
 		peer.Release(ctx)
 	}
 	r.NotifyStateChange()
+	// Detaching r does not wait for an in-flight receive to finish.
 	r.Release(ctx)
 }
 
