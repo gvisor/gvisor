@@ -17,7 +17,45 @@
 
 package kernel
 
-import "gvisor.dev/gvisor/pkg/atomicbitops"
+import (
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/cpuid"
+)
+
+// syncFPStateSize grows t's FP state once its thread group has been granted
+// AMX, so that it holds tile data state. It returns false if t must exit.
+func (t *Task) syncFPStateSize() bool {
+	if t.tg.xcompPerm.Load()&cpuid.XCR0AmxDataMask == 0 {
+		return true
+	}
+	return t.syncFPStateSizeAMX()
+}
+
+// syncFPStateSizeAMX implements syncFPStateSize for a thread group that has
+// been granted AMX.
+func (t *Task) syncFPStateSizeAMX() bool {
+	fp := t.Arch().FloatingPointData()
+	if fp.HasAMX() {
+		return true
+	}
+	// The platform may hold newer state than t. After growing it, give all of
+	// it to the platform, so that the platform does not keep stale data where
+	// the tile data state now is.
+	if err := t.p.PullFullState(t.MemoryManager().AddressSpace(), t.Arch()); err != nil {
+		t.Warningf("Unable to pull a full state: %v", err)
+		t.PrepareExit(linux.WaitStatusExit(int32(ExtractErrno(err, -1))))
+		return false
+	}
+	fp.EnableAMX()
+	t.p.FullStateChanged()
+	return true
+}
+
+// fpStateNeedsResize returns true if syncFPStateSize will grow t's FP state.
+func (t *Task) fpStateNeedsResize() bool {
+	return t.tg.xcompPerm.Load()&cpuid.XCR0AmxDataMask != 0 && !t.Arch().FloatingPointData().HasAMX()
+}
 
 // RequestXcompPerm grants the dynamic XSAVE features in mask to t's thread
 // group.
