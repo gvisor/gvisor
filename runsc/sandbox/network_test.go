@@ -19,10 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -32,6 +34,10 @@ import (
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 )
+
+func ipv4LoopbackPrefix(last byte) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, last}), 8)
+}
 
 func init() {
 	// Reserve the initial thread for main so namespace tests use threads that
@@ -53,40 +59,23 @@ func fdbasedLinkEqual(a, b sentryapi.FDBasedLink) bool {
 	if a.QDisc != b.QDisc {
 		return false
 	}
-	// LinkAddress is randomly assigned for veth pairs, so compare lengths.
-	if len(a.LinkAddress) != len(b.LinkAddress) {
+	if !bytes.Equal(a.LinkAddress, b.LinkAddress) {
 		return false
 	}
-	if len(a.Addresses) != len(b.Addresses) {
+	if !slices.Equal(a.Addresses, b.Addresses) {
 		return false
 	}
-	for i := range a.Addresses {
-		if !a.Addresses[i].Address.Equal(b.Addresses[i].Address) {
-			return false
-		}
-		if a.Addresses[i].PrefixLen != b.Addresses[i].PrefixLen {
-			return false
-		}
-	}
-	if len(a.Routes) != len(b.Routes) {
+	if !slices.Equal(a.Routes, b.Routes) {
 		return false
-	}
-	for i := range a.Routes {
-		if a.Routes[i].Destination.String() != b.Routes[i].Destination.String() {
-			return false
-		}
-		if !a.Routes[i].Gateway.Equal(b.Routes[i].Gateway) {
-			return false
-		}
 	}
 	if len(a.Neighbors) != len(b.Neighbors) {
 		return false
 	}
 	for i := range a.Neighbors {
-		if !a.Neighbors[i].IP.Equal(b.Neighbors[i].IP) {
+		if a.Neighbors[i].IP != b.Neighbors[i].IP {
 			return false
 		}
-		if a.Neighbors[i].HardwareAddr.String() != b.Neighbors[i].HardwareAddr.String() {
+		if !bytes.Equal(a.Neighbors[i].HardwareAddr, b.Neighbors[i].HardwareAddr) {
 			return false
 		}
 	}
@@ -105,19 +94,6 @@ func fdbasedLinksEqual(a, b []sentryapi.FDBasedLink) bool {
 	return true
 }
 
-func defaultRouteEqual(a, b sentryapi.DefaultRoute) bool {
-	if a.Name != b.Name {
-		return false
-	}
-	if a.Route.Destination.String() != b.Route.Destination.String() {
-		return false
-	}
-	if !a.Route.Gateway.Equal(b.Route.Gateway) {
-		return false
-	}
-	return true
-}
-
 func loopbackLinksEqual(a, b []sentryapi.LoopbackLink) bool {
 	if len(a) != len(b) {
 		return false
@@ -129,27 +105,11 @@ func loopbackLinksEqual(a, b []sentryapi.LoopbackLink) bool {
 		if a[i].Multicast != b[i].Multicast {
 			return false
 		}
-		if len(a[i].Addresses) != len(b[i].Addresses) {
+		if !slices.Equal(a[i].Addresses, b[i].Addresses) {
 			return false
 		}
-		for j := range a[i].Addresses {
-			if !a[i].Addresses[j].Address.Equal(b[i].Addresses[j].Address) {
-				return false
-			}
-			if a[i].Addresses[j].PrefixLen != b[i].Addresses[j].PrefixLen {
-				return false
-			}
-		}
-		if len(a[i].Routes) != len(b[i].Routes) {
+		if !slices.Equal(a[i].Routes, b[i].Routes) {
 			return false
-		}
-		for j := range a[i].Routes {
-			if a[i].Routes[j].Destination.String() != b[i].Routes[j].Destination.String() {
-				return false
-			}
-			if !a[i].Routes[j].Gateway.Equal(b[i].Routes[j].Gateway) {
-				return false
-			}
 		}
 	}
 	return true
@@ -300,22 +260,16 @@ func defaultLoopbackLinks() []sentryapi.LoopbackLink {
 	return []sentryapi.LoopbackLink{
 		{
 			Name: "lo",
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("127.0.0.1"), PrefixLen: 8},
-				{Address: net.ParseIP("::1"), PrefixLen: 128},
+			Addresses: []netip.Prefix{
+				ipv4LoopbackPrefix(1),
+				netip.PrefixFrom(netip.IPv6Loopback(), 128),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{127, 0, 0, 0},
-						Mask: net.IPMask{255, 0, 0, 0},
-					},
+					Destination: ipv4LoopbackPrefix(0),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.ParseIP("::1"),
-						Mask: net.IPMask{255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
-					},
+					Destination: netip.PrefixFrom(netip.IPv6Loopback(), 128),
 				},
 			},
 		},
@@ -402,26 +356,20 @@ func TestCollectLinksAndRoutes_SingleInterface(t *testing.T) {
 			MTU:         1500,
 			LinkAddress: link.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("10.0.0.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 24),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 0, 0, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 24),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{192, 168, 1, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
-					Gateway: net.ParseIP("10.0.0.2"),
+					Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 0}), 24),
+					Gateway:     netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 				},
 			},
 			Neighbors: []sentryapi.Neighbor{
-				{IP: net.ParseIP("10.0.0.2"), HardwareAddr: mustParseMAC("00:11:22:33:44:55")},
+				{IP: netip.AddrFrom4([4]byte{10, 0, 0, 2}), HardwareAddr: mustParseMAC("00:11:22:33:44:55")},
 			},
 		},
 	}
@@ -433,14 +381,11 @@ func TestCollectLinksAndRoutes_SingleInterface(t *testing.T) {
 	wantGW := sentryapi.DefaultRoute{
 		Name: "testveth0",
 		Route: sentryapi.Route{
-			Destination: net.IPNet{
-				IP:   net.IPv4zero,
-				Mask: net.IPMask(net.IPv4zero),
-			},
-			Gateway: net.ParseIP("10.0.0.254"),
+			Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0),
+			Gateway:     netip.AddrFrom4([4]byte{10, 0, 0, 254}),
 		},
 	}
-	if !defaultRouteEqual(args.Defaultv4Gateway, wantGW) {
+	if args.Defaultv4Gateway != wantGW {
 		t.Errorf("Defaultv4Gateway mismatch:\ngot  %+v\nwant %+v", args.Defaultv4Gateway, wantGW)
 	}
 
@@ -524,7 +469,10 @@ func TestCollectLinksAndRoutes_RDMAExclusion(t *testing.T) {
 }
 
 func mustParseMAC(s string) net.HardwareAddr {
-	hw, _ := net.ParseMAC(s)
+	hw, err := net.ParseMAC(s)
+	if err != nil {
+		panic(err)
+	}
 	return hw
 }
 
@@ -545,22 +493,16 @@ func TestCollectLinksAndRoutes_LoopbackOnly(t *testing.T) {
 	wantLoopbackLinks := []sentryapi.LoopbackLink{
 		{
 			Name: "lo",
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("127.0.0.1"), PrefixLen: 8},
-				{Address: net.ParseIP("::1"), PrefixLen: 128},
+			Addresses: []netip.Prefix{
+				ipv4LoopbackPrefix(1),
+				netip.PrefixFrom(netip.IPv6Loopback(), 128),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{127, 0, 0, 0},
-						Mask: net.IPMask{255, 0, 0, 0},
-					},
+					Destination: ipv4LoopbackPrefix(0),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.ParseIP("::1"),
-						Mask: net.IPMask{255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
-					},
+					Destination: netip.PrefixFrom(netip.IPv6Loopback(), 128),
 				},
 			},
 		},
@@ -616,15 +558,12 @@ func TestCollectLinksAndRoutes_MultipleInterfaces(t *testing.T) {
 			MTU:         1500,
 			LinkAddress: veth0Link.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("10.0.0.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 24),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 0, 0, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 24),
 				},
 			},
 		},
@@ -634,15 +573,12 @@ func TestCollectLinksAndRoutes_MultipleInterfaces(t *testing.T) {
 			MTU:         1500,
 			LinkAddress: veth1Link.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("192.168.1.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 1}), 24),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{192, 168, 1, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 0}), 24),
 				},
 			},
 		},
@@ -654,14 +590,11 @@ func TestCollectLinksAndRoutes_MultipleInterfaces(t *testing.T) {
 	wantGW := sentryapi.DefaultRoute{
 		Name: "testveth0",
 		Route: sentryapi.Route{
-			Destination: net.IPNet{
-				IP:   net.IPv4zero,
-				Mask: net.IPMask(net.IPv4zero),
-			},
-			Gateway: net.ParseIP("10.0.0.254"),
+			Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0),
+			Gateway:     netip.AddrFrom4([4]byte{10, 0, 0, 254}),
 		},
 	}
-	if !defaultRouteEqual(args.Defaultv4Gateway, wantGW) {
+	if args.Defaultv4Gateway != wantGW {
 		t.Errorf("Defaultv4Gateway mismatch:\ngot  %+v\nwant %+v", args.Defaultv4Gateway, wantGW)
 	}
 
@@ -709,15 +642,12 @@ func TestCollectLinksAndRoutes_IPv6Disabled(t *testing.T) {
 			MTU:         1500,
 			LinkAddress: veth0Link.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("10.0.0.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 24),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 0, 0, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 24),
 				},
 			},
 		},
@@ -734,15 +664,12 @@ func TestCollectLinksAndRoutes_IPv6Disabled(t *testing.T) {
 	wantLoopbackLinks := []sentryapi.LoopbackLink{
 		{
 			Name: "lo",
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("127.0.0.1"), PrefixLen: 8},
+			Addresses: []netip.Prefix{
+				ipv4LoopbackPrefix(1),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{127, 0, 0, 0},
-						Mask: net.IPMask{255, 0, 0, 0},
-					},
+					Destination: ipv4LoopbackPrefix(0),
 				},
 			},
 		},
@@ -848,28 +775,19 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 	wantLoopbackLinks := []sentryapi.LoopbackLink{
 		{
 			Name: "lo",
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("127.0.0.1"), PrefixLen: 8},
-				{Address: net.IPv6loopback, PrefixLen: 128},
+			Addresses: []netip.Prefix{
+				ipv4LoopbackPrefix(1),
+				netip.PrefixFrom(netip.IPv6Loopback(), 128),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{127, 0, 0, 0},
-						Mask: net.IPMask{255, 0, 0, 0},
-					},
+					Destination: ipv4LoopbackPrefix(0),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.IPv6loopback,
-						Mask: net.CIDRMask(128, 128),
-					},
+					Destination: netip.PrefixFrom(netip.IPv6Loopback(), 128),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 88, 0, 0},
-						Mask: net.IPMask{255, 255, 0, 0},
-					},
+					Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 88, 0, 0}), 16),
 				},
 			},
 		},
@@ -886,15 +804,12 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 			MTU:         1500,
 			LinkAddress: vethLink.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("10.0.0.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 24),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 0, 0, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 0}), 24),
 				},
 			},
 		},
@@ -1277,17 +1192,12 @@ func TestLoopbackLinkNetgoferProxyLoopback(t *testing.T) {
 	}
 
 	want := baseLink
-	want.Addresses = []sentryapi.IPWithPrefix{
-		{Address: net.ParseIP("127.0.0.1"), PrefixLen: 32},
-		{Address: net.IPv6loopback, PrefixLen: 128},
+	want.Addresses = []netip.Prefix{
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 32),
+		netip.PrefixFrom(netip.IPv6Loopback(), 128),
 	}
 	want.Routes = append([]sentryapi.Route{
-		{
-			Destination: net.IPNet{
-				IP:   net.IP{127, 0, 0, 1},
-				Mask: net.IPMask{255, 255, 255, 255},
-			},
-		},
+		{Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 32)},
 	}, baseLink.Routes[1:]...)
 
 	if !loopbackLinksEqual([]sentryapi.LoopbackLink{got}, []sentryapi.LoopbackLink{want}) {
