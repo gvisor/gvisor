@@ -15,6 +15,7 @@
 package kvm
 
 import (
+	"errors"
 	"math/rand"
 	"os"
 	"reflect"
@@ -465,6 +466,207 @@ func TestWrongVCPU(t *testing.T) {
 	})
 }
 
+// TestVCPUPool checks that the reserved vCPUs exist when New returns, that
+// vCPUs can be acquired concurrently with their creation (see
+// machine.createVCPUsAsync), and that the whole pool exists once
+// BlockBeforeSeccomp returns.
+func TestVCPUPool(t *testing.T) {
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	deviceFile, err := desc.OpenDevice("")
+	if err != nil {
+		t.Fatalf("error opening device file: %v", err)
+	}
+	k, err := New(deviceFile, Config{})
+	if err != nil {
+		t.Fatalf("error creating KVM instance: %v", err)
+	}
+	m := k.machine
+	defer m.Destroy()
+
+	// Reserved vCPUs are not created in the background, so that page table
+	// updates never wait for vCPU creation.
+	m.mu.RLock()
+	for id := m.userVCPUs; id < m.maxVCPUs; id++ {
+		if m.vCPUsByID[id] == nil {
+			t.Errorf("reserved vCPU %d not created when New returned", id)
+		}
+	}
+	m.mu.RUnlock()
+
+	// Acquire every vCPU that can run application code from a different
+	// thread, while they may still be being created.
+	n := m.userVCPUs
+	vCPUs := make(chan *vCPU, n)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := m.Get()
+			vCPUs <- c
+			<-release
+			m.Put(c)
+		}()
+	}
+	// If creation fails, fewer than n vCPUs exist, and some Get calls wait
+	// until other threads release their vCPUs.
+	if err := k.BlockBeforeSeccomp(); err != nil {
+		close(release)
+		wg.Wait()
+		t.Fatalf("BlockBeforeSeccomp failed: %v", err)
+	}
+	seen := make(map[*vCPU]bool)
+	for i := 0; i < n; i++ {
+		c := <-vCPUs
+		if c == nil || seen[c] || c.id >= m.userVCPUs {
+			t.Errorf("Get returned nil, a vCPU in use, or a reserved vCPU: %v", c)
+		}
+		seen[c] = true
+	}
+	close(release)
+	wg.Wait()
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.createdUserVCPUs != n {
+		t.Errorf("createdUserVCPUs = %d after BlockBeforeSeccomp, want %d", m.createdUserVCPUs, n)
+	}
+	for id, c := range m.vCPUsByID {
+		if c == nil {
+			t.Errorf("vCPU %d not created after BlockBeforeSeccomp", id)
+		}
+	}
+}
+
+// TestVCPUCreationFailure checks that if vCPU creation fails in the
+// background, here because the process has no FDs left, BlockBeforeSeccomp
+// returns the error, and the vCPUs that exist still work.
+func TestVCPUCreationFailure(t *testing.T) {
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatalf("getrlimit(RLIMIT_NOFILE) failed: %v", err)
+	}
+	restoreLimit := func() {
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+			t.Fatalf("setrlimit(RLIMIT_NOFILE) failed: %v", err)
+		}
+	}
+	defer restoreLimit()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("failed to list FDs: %v", err)
+	}
+
+	// New creates the VM, the first vCPU and the reserved vCPUs. Find the
+	// lowest FD limit with which New succeeds, so that creating the other
+	// vCPUs fails.
+	var k *KVM
+	for extra := 1; extra <= 64 && k == nil; extra++ {
+		deviceFile, err := desc.OpenDevice("")
+		if err != nil {
+			t.Fatalf("error opening device file: %v", err)
+		}
+		low := limit
+		low.Cur = uint64(len(fds) + 1 + extra) // +1 for deviceFile.
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &low); err != nil {
+			t.Fatalf("setrlimit(RLIMIT_NOFILE) failed: %v", err)
+		}
+		k, err = New(deviceFile, Config{})
+		if err != nil {
+			k = nil
+			deviceFile.Close() // New only closes it once it created the VM.
+			restoreLimit()
+			continue
+		}
+		if k.machine.userVCPUs < 2 {
+			k.machine.Destroy()
+			t.Skipf("all vCPUs are created synchronously: userVCPUs=%d", k.machine.userVCPUs)
+		}
+		err = k.BlockBeforeSeccomp()
+		restoreLimit()
+		if !errors.Is(err, unix.EMFILE) {
+			k.machine.Destroy()
+			t.Fatalf("BlockBeforeSeccomp() = %v with an FD limit of %d, want EMFILE", err, low.Cur)
+		}
+	}
+	if k == nil {
+		t.Fatalf("New failed with every FD limit")
+	}
+	m := k.machine
+	defer m.Destroy()
+
+	m.mu.RLock()
+	created := m.createdUserVCPUs
+	m.mu.RUnlock()
+	if created >= m.userVCPUs {
+		t.Errorf("createdUserVCPUs = %d after a failure, want less than %d", created, m.userVCPUs)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c := m.Get()
+		if c.id >= created {
+			t.Errorf("Get returned vCPU %d, want an ID less than %d", c.id, created)
+		}
+		m.Put(c)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Get did not return")
+	}
+}
+
+// TestBlockBeforeSeccompWaitsForAllMachines checks that BlockBeforeSeccomp
+// waits until all machines have created their vCPUs, not only the machine of
+// its own platform.
+func TestBlockBeforeSeccompWaitsForAllMachines(t *testing.T) {
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	var ks [2]*KVM
+	for i := range ks {
+		deviceFile, err := desc.OpenDevice("")
+		if err != nil {
+			t.Fatalf("error opening device file: %v", err)
+		}
+		k, err := New(deviceFile, Config{})
+		if err != nil {
+			t.Fatalf("error creating KVM instance: %v", err)
+		}
+		t.Cleanup(k.machine.Destroy)
+		ks[i] = k
+	}
+
+	// The second machine starts to create vCPUs after the first machine, so
+	// it is more likely to still be creating vCPUs here.
+	if err := ks[0].BlockBeforeSeccomp(); err != nil {
+		t.Fatalf("BlockBeforeSeccomp failed: %v", err)
+	}
+	for i, k := range ks {
+		m := k.machine
+		m.mu.RLock()
+		if m.createdUserVCPUs != m.userVCPUs {
+			t.Errorf("machine %d: createdUserVCPUs = %d after BlockBeforeSeccomp, want %d", i, m.createdUserVCPUs, m.userVCPUs)
+		}
+		for id, c := range m.vCPUsByID {
+			if c == nil {
+				t.Errorf("machine %d: vCPU %d not created after BlockBeforeSeccomp", i, id)
+			}
+		}
+		m.mu.RUnlock()
+	}
+}
+
 func TestRdtsc(t *testing.T) {
 	var i int // Iteration count.
 	kvmTest(t, nil, func(c *vCPU) bool {
@@ -787,6 +989,10 @@ const spinningVCPUs = 4
 // and then call as.Release when no page table update uses as.
 func holdAllUserVCPUs(t *testing.T, k *KVM) (as *addressSpace, release func()) {
 	m := k.machine
+	// If vCPU creation fails, some of the holders below wait forever.
+	if err := k.BlockBeforeSeccomp(); err != nil {
+		t.Fatalf("BlockBeforeSeccomp failed: %v", err)
+	}
 	pas, err := k.NewAddressSpace(platform.AddressSpaceOptions{})
 	if err != nil {
 		t.Fatalf("can't create new address space: %v", err)

@@ -17,6 +17,7 @@ package seccomp
 import (
 	"bytes"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -24,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -1240,6 +1242,67 @@ func TestRealDeal(t *testing.T) {
 				t.Fatalf("Victim output is wrong, got: %v, want: %v", string(out), test.want)
 			}
 		})
+	}
+}
+
+// seccompFilters returns the number of seccomp filters of the current thread
+// (the Seccomp_filters field of /proc/thread-self/status), or its seccomp mode
+// if the kernel doesn't report the number of filters.
+func seccompFilters(t *testing.T) string {
+	t.Helper()
+	status, err := os.ReadFile("/proc/thread-self/status")
+	if err != nil {
+		t.Fatalf("failed to read status: %v", err)
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(line, "Seccomp_filters:") {
+			return line
+		}
+	}
+	mode, err := unix.PrctlRetInt(unix.PR_GET_SECCOMP, 0, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("prctl(PR_GET_SECCOMP) failed: %v", err)
+	}
+	return fmt.Sprintf("seccomp mode %d", mode)
+}
+
+// TestInstallWithHookError checks that InstallWithHook doesn't install the
+// program if beforeInstall fails.
+func TestInstallWithHookError(t *testing.T) {
+	// SetFilter installs the program on all threads (SECCOMP_FILTER_FLAG_TSYNC),
+	// so checking the current thread is enough.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	before := seccompFilters(t)
+	p := &Program{
+		RuleSets: []RuleSet{
+			{
+				Rules: MakeSyscallRules(map[uintptr]SyscallRule{
+					unix.SYS_GETPID: MatchAll{},
+				}),
+				Action: Allow,
+			},
+		},
+		// Allow all syscalls, so that the test keeps working if
+		// InstallWithHook installs the program anyway.
+		Options: ProgramOptions{
+			DefaultAction: Allow,
+			BadArchAction: Allow,
+		},
+	}
+	want := errors.New("not ready")
+	called := false
+	if err := p.InstallWithHook(nil /* timer */, func() error {
+		called = true
+		return want
+	}); !errors.Is(err, want) {
+		t.Errorf("InstallWithHook() = %v, want %v", err, want)
+	}
+	if !called {
+		t.Errorf("InstallWithHook() did not call beforeInstall")
+	}
+	if after := seccompFilters(t); after != before {
+		t.Errorf("InstallWithHook() installed the program: %q before, %q after", before, after)
 	}
 }
 

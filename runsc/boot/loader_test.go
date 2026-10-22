@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -29,6 +30,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/cpuid"
@@ -40,6 +42,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
@@ -258,7 +261,9 @@ func TestStartSignal(t *testing.T) {
 	// channel when it returns.
 	waitFinished := make(chan struct{})
 	go func() {
-		l.WaitForStartSignal()
+		if err := l.WaitForStartSignal(); err != nil {
+			t.Errorf("WaitForStartSignal() failed: %v", err)
+		}
 		// Pretend that Run() executed and returned no error.
 		l.ctrl.manager.startResultChan <- nil
 		waitFinished <- struct{}{}
@@ -288,6 +293,97 @@ func TestStartSignal(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 		t.Errorf("WaitForStartSignal did not complete but it should have")
 	}
+}
+
+// TestStartSignalPlatformFailure checks that WaitForStartSignal returns an
+// error if the platform fails to initialize before the start signal, that
+// start requests then fail with this error, and that WaitForStartSignal
+// otherwise waits for the start signal.
+func TestStartSignalPlatformFailure(t *testing.T) {
+	newLoader := func(p *blockBeforeSeccompPlatform) *Loader {
+		l := &Loader{
+			k: &kernel.Kernel{Platform: p},
+			ctrl: &controller{manager: &containerManager{
+				startChan:       make(chan struct{}),
+				startFailed:     make(chan struct{}),
+				startResultChan: make(chan error),
+			}},
+		}
+		l.ctrl.manager.l = l
+		return l
+	}
+
+	t.Run("platform fails", func(t *testing.T) {
+		want := errors.New("platform failed")
+		l := newLoader(&blockBeforeSeccompPlatform{err: want})
+		done := make(chan error, 1)
+		go func() {
+			done <- l.WaitForStartSignal()
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, want) {
+				t.Errorf("WaitForStartSignal() = %v, want %v", err, want)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("WaitForStartSignal() did not return after the platform failed")
+		}
+		// Nothing receives the start signal anymore, so a start request
+		// must not wait for it.
+		cid := "foo"
+		if err := l.ctrl.manager.StartRoot(&cid, nil); !errors.Is(err, want) {
+			t.Errorf("StartRoot() = %v, want %v", err, want)
+		}
+		if err := l.ctrl.manager.onStart(); !errors.Is(err, want) {
+			t.Errorf("onStart() = %v, want %v", err, want)
+		}
+	})
+
+	t.Run("platform succeeds", func(t *testing.T) {
+		l := newLoader(&blockBeforeSeccompPlatform{})
+		done := make(chan error, 1)
+		go func() {
+			done <- l.WaitForStartSignal()
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("WaitForStartSignal() = %v before the start signal", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		l.ctrl.manager.startChan <- struct{}{}
+		if err := <-done; err != nil {
+			t.Errorf("WaitForStartSignal() = %v, want nil", err)
+		}
+	})
+
+	t.Run("restore ignores the boot platform", func(t *testing.T) {
+		// Restore replaces the platform, and checks the new one.
+		p := &blockBeforeSeccompPlatform{
+			err:     errors.New("platform failed"),
+			unblock: make(chan struct{}),
+		}
+		l := newLoader(p)
+		done := make(chan error, 1)
+		go func() {
+			done <- l.WaitForStartSignal()
+		}()
+		for p.calls.Load() == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		l.mu.Lock()
+		l.state = restoringUnstarted
+		l.mu.Unlock()
+		close(p.unblock)
+		select {
+		case err := <-done:
+			t.Fatalf("WaitForStartSignal() = %v before the start signal", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		l.ctrl.manager.startChan <- struct{}{}
+		if err := <-done; err != nil {
+			t.Errorf("WaitForStartSignal() = %v, want nil", err)
+		}
+	})
 }
 
 // TestRestoreFailBeforeStart checks that a restore that fails before it starts
@@ -747,7 +843,9 @@ func TestNetworkConfig(t *testing.T) {
 	defer l.ctrl.srv.Stop(time.Hour)
 
 	go func() {
-		l.WaitForStartSignal()
+		if err := l.WaitForStartSignal(); err != nil {
+			t.Errorf("WaitForStartSignal() failed: %v", err)
+		}
 		l.ctrl.manager.startResultChan <- nil
 	}()
 
@@ -842,6 +940,25 @@ func TestRunRecordsHostFS(t *testing.T) {
 	}
 }
 
+// blockBeforeSeccompPlatform is a platform whose BlockBeforeSeccomp returns
+// err, once unblock is closed if it is not nil, and counts its calls. Only
+// BlockBeforeSeccomp may be called.
+type blockBeforeSeccompPlatform struct {
+	platform.Platform
+	err     error
+	unblock chan struct{}
+	calls   atomicbitops.Int32
+}
+
+// BlockBeforeSeccomp implements platform.Platform.BlockBeforeSeccomp.
+func (p *blockBeforeSeccompPlatform) BlockBeforeSeccomp() error {
+	p.calls.Add(1)
+	if p.unblock != nil {
+		<-p.unblock
+	}
+	return p.err
+}
+
 func TestPrepareSeccompFilters(t *testing.T) {
 	t.Cleanup(func() {
 		gofer.SetProcSelfFD(procSelfFD)
@@ -903,8 +1020,10 @@ func TestPrepareSeccompFilters(t *testing.T) {
 		conf := testConfig()
 		conf.DisableSeccomp = true
 		called := false
+		p := &blockBeforeSeccompPlatform{}
 		l := &Loader{
 			root:               containerInfo{conf: conf},
+			k:                  &kernel.Kernel{Platform: p},
 			procSelfFD:         dupFD,
 			PreSeccompCallback: func() { called = true },
 		}
@@ -914,8 +1033,25 @@ func TestPrepareSeccompFilters(t *testing.T) {
 		if !called || l.procSelfFD != dupFD {
 			t.Errorf("callback called = %t, l.procSelfFD = %d, want true, %d", called, l.procSelfFD, dupFD)
 		}
+		if calls := p.calls.Load(); calls != 1 {
+			t.Errorf("BlockBeforeSeccomp called %d times, want 1", calls)
+		}
 		if _, err := unix.FcntlInt(uintptr(dupFD), unix.F_GETFD, 0); err != nil {
 			t.Errorf("dupFD closed unexpectedly: %v", err)
+		}
+	})
+
+	t.Run("DisableSeccomp fails if the platform fails", func(t *testing.T) {
+		conf := testConfig()
+		conf.DisableSeccomp = true
+		want := errors.New("platform failed")
+		l := &Loader{
+			root:       containerInfo{conf: conf},
+			k:          &kernel.Kernel{Platform: &blockBeforeSeccompPlatform{err: want}},
+			procSelfFD: -1,
+		}
+		if err := l.installSeccompFilters(filter.HostFSNone); !errors.Is(err, want) {
+			t.Errorf("installSeccompFilters() = %v, want %v", err, want)
 		}
 	})
 

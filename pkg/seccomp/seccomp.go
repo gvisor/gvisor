@@ -50,6 +50,15 @@ const (
 // denyRules describes forbidden syscalls. rules describes allowed syscalls.
 // denyRules is executed before rules.
 func (p *Program) Install(timer *timing.Timer) error {
+	return p.InstallWithHook(timer, nil)
+}
+
+// InstallWithHook is Install, but calls beforeInstall, if non-nil, after the
+// program is compiled and immediately before it is installed. If
+// beforeInstall returns an error, the program is not installed, and
+// InstallWithHook returns the error. beforeInstall is not called if compiling
+// the program fails.
+func (p *Program) InstallWithHook(timer *timing.Timer, beforeInstall func() error) error {
 	// ***   DEBUG TIP   ***
 	// If you suspect the Sentry is getting killed due to a seccomp violation,
 	// look for the `debugFilter` boolean in `//runsc/boot/filter/filter.go`.
@@ -73,6 +82,11 @@ func (p *Program) Install(timer *timing.Timer) error {
 		return err
 	}
 	timer.Reached("seccomp program compiled")
+	if beforeInstall != nil {
+		if err := beforeInstall(); err != nil {
+			return err
+		}
+	}
 
 	// Perform the actual installation.
 	if err := SetFilter(instrs); err != nil {

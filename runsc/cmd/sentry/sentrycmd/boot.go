@@ -827,7 +827,10 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	l.StartControlServer()
 
 	// Wait for the start signal from runsc.
-	l.WaitForStartSignal()
+	if err := l.WaitForStartSignal(); err != nil {
+		l.Destroy()
+		util.Fatalf("waiting for the start signal: %v", err)
+	}
 	// LINT.IfChange
 	timer.Reached("start signal received")
 	// LINT.ThenChange(../../../container/boot_bench_test.go)
