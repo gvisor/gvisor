@@ -65,8 +65,8 @@ func (m *machine) initArchState() error {
 		panic(fmt.Sprintf("error setting KVM_ARM_PREFERRED_TARGET failed: %v", errno))
 	}
 
-	// Initialize all vCPUs on ARM64 (we also do this on x86_64, but for
-	// ARM64 it is especially important as it has a different KVM timer
+	// Initialize all vCPUs on ARM64 (x86_64 creates most of them in the
+	// background, see createVCPUsAsync, but ARM64 has a different KVM timer
 	// mechanism).
 	// If we create vCPU dynamically on ARM64, the timer for vCPU would mess
 	// up for a short time.

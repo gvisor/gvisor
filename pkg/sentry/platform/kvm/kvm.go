@@ -171,9 +171,18 @@ func (k *KVM) NewAddressSpace(opts platform.AddressSpaceOptions) (platform.Addre
 }
 
 // ConcurrencyCount implements platform.Platform.ConcurrencyCount.
-// KVM can't run more than userVCPUs contexts concurrently.
+// KVM can't run more contexts concurrently than it has user vCPUs.
 func (k *KVM) ConcurrencyCount() int {
-	return k.machine.userVCPUs
+	return k.machine.createdVCPUs()
+}
+
+// BlockBeforeSeccomp implements platform.Platform.BlockBeforeSeccomp.
+//
+// The seccomp filters don't allow creating vCPUs, and apply to the whole
+// process. So BlockBeforeSeccomp waits until all machines have created their
+// vCPUs, not only the machine of this platform.
+func (k *KVM) BlockBeforeSeccomp() {
+	waitAllVCPUs()
 }
 
 // HasCPUNumbers implements platform.Platform.HasCPUNumbers.
@@ -198,6 +207,9 @@ func (*KVM) DetectsCPUPreemption() bool {
 func (k *KVM) PreemptAllCPUs() error {
 	// Reserved vCPUs never run application code.
 	for _, c := range k.machine.vCPUsByID[:k.machine.userVCPUs] {
+		if c == nil {
+			continue // Not created (see machine.createVCPUsAsync).
+		}
 		c.lastCtx.Store(nil)
 		c.BounceToHost()
 	}
@@ -207,6 +219,9 @@ func (k *KVM) PreemptAllCPUs() error {
 // PreemptCPU implements platform.Platform.PreemptCPU.
 func (k *KVM) PreemptCPU(cpu int32) error {
 	c := k.machine.vCPUsByID[cpu]
+	if c == nil {
+		return nil // Not created (see machine.createVCPUsAsync).
+	}
 	c.lastCtx.Store(nil)
 	c.BounceToHost()
 	return nil

@@ -465,6 +465,124 @@ func TestWrongVCPU(t *testing.T) {
 	})
 }
 
+// TestVCPUPool checks that the reserved vCPUs exist when New returns, that
+// vCPUs can be acquired concurrently with their creation (see
+// machine.createVCPUsAsync), and that the whole pool exists once
+// BlockBeforeSeccomp returns.
+func TestVCPUPool(t *testing.T) {
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	deviceFile, err := desc.OpenDevice("")
+	if err != nil {
+		t.Fatalf("error opening device file: %v", err)
+	}
+	k, err := New(deviceFile, Config{})
+	if err != nil {
+		t.Fatalf("error creating KVM instance: %v", err)
+	}
+	m := k.machine
+	defer m.Destroy()
+
+	// Reserved vCPUs are not created in the background, so that page table
+	// updates never wait for vCPU creation.
+	m.mu.RLock()
+	for id := m.userVCPUs; id < m.maxVCPUs; id++ {
+		if m.vCPUsByID[id] == nil {
+			t.Errorf("reserved vCPU %d not created when New returned", id)
+		}
+	}
+	m.mu.RUnlock()
+
+	// Acquire every vCPU that can run application code from a different
+	// thread, while they may still be being created.
+	n := m.userVCPUs
+	vCPUs := make(chan *vCPU, n)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := m.Get()
+			vCPUs <- c
+			<-release
+			m.Put(c)
+		}()
+	}
+	// If creation fails, fewer than n vCPUs exist, and some Get calls wait
+	// until other threads release their vCPUs.
+	k.BlockBeforeSeccomp()
+	created := m.createdVCPUs()
+	if created < n {
+		close(release)
+		wg.Wait()
+		t.Fatalf("created %d of %d vCPUs", created, n)
+	}
+	seen := make(map[*vCPU]bool)
+	for i := 0; i < n; i++ {
+		c := <-vCPUs
+		if c == nil || seen[c] || c.id >= m.userVCPUs {
+			t.Errorf("Get returned nil, a vCPU in use, or a reserved vCPU: %v", c)
+		}
+		seen[c] = true
+	}
+	close(release)
+	wg.Wait()
+
+	if got := m.createdVCPUs(); got != n {
+		t.Errorf("createdVCPUs() = %d after BlockBeforeSeccomp, want %d", got, n)
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for id, c := range m.vCPUsByID {
+		if c == nil {
+			t.Errorf("vCPU %d not created after BlockBeforeSeccomp", id)
+		}
+	}
+}
+
+// TestBlockBeforeSeccompWaitsForAllMachines checks that BlockBeforeSeccomp
+// waits until all machines have created their vCPUs, not only the machine of
+// its own platform.
+func TestBlockBeforeSeccompWaitsForAllMachines(t *testing.T) {
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	var ks [2]*KVM
+	for i := range ks {
+		deviceFile, err := desc.OpenDevice("")
+		if err != nil {
+			t.Fatalf("error opening device file: %v", err)
+		}
+		k, err := New(deviceFile, Config{})
+		if err != nil {
+			t.Fatalf("error creating KVM instance: %v", err)
+		}
+		t.Cleanup(k.machine.Destroy)
+		ks[i] = k
+	}
+
+	// The second machine starts to create vCPUs after the first machine, so
+	// it is more likely to still be creating vCPUs here.
+	ks[0].BlockBeforeSeccomp()
+	for i, k := range ks {
+		m := k.machine
+		if got := m.createdVCPUs(); got != m.userVCPUs {
+			t.Errorf("machine %d: createdVCPUs() = %d after BlockBeforeSeccomp, want %d", i, got, m.userVCPUs)
+		}
+		m.mu.RLock()
+		for id, c := range m.vCPUsByID {
+			if c == nil {
+				t.Errorf("machine %d: vCPU %d not created after BlockBeforeSeccomp", i, id)
+			}
+		}
+		m.mu.RUnlock()
+	}
+}
+
 func TestRdtsc(t *testing.T) {
 	var i int // Iteration count.
 	kvmTest(t, nil, func(c *vCPU) bool {
@@ -787,6 +905,12 @@ const spinningVCPUs = 4
 // and then call as.Release when no page table update uses as.
 func holdAllUserVCPUs(t *testing.T, k *KVM) (as *addressSpace, release func()) {
 	m := k.machine
+	// The holders below need every user vCPU.
+	k.BlockBeforeSeccomp()
+	created := m.createdVCPUs()
+	if created < m.userVCPUs {
+		t.Fatalf("created %d of %d vCPUs", created, m.userVCPUs)
+	}
 	pas, err := k.NewAddressSpace(platform.AddressSpaceOptions{})
 	if err != nil {
 		t.Fatalf("can't create new address space: %v", err)

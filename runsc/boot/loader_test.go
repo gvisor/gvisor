@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state"
@@ -850,6 +851,14 @@ func TestRunRecordsHostFS(t *testing.T) {
 	}
 }
 
+// seccompTestPlatform is a platform that implements only BlockBeforeSeccomp.
+type seccompTestPlatform struct {
+	platform.Platform
+}
+
+// BlockBeforeSeccomp implements platform.Platform.BlockBeforeSeccomp.
+func (seccompTestPlatform) BlockBeforeSeccomp() {}
+
 func TestPrepareSeccompFilters(t *testing.T) {
 	t.Cleanup(func() {
 		gofer.SetProcSelfFD(procSelfFD)
@@ -912,6 +921,7 @@ func TestPrepareSeccompFilters(t *testing.T) {
 		conf.DisableSeccomp = true
 		called := false
 		l := &Loader{
+			k:                  &kernel.Kernel{Platform: seccompTestPlatform{}},
 			root:               containerInfo{conf: conf},
 			procSelfFD:         dupFD,
 			PreSeccompCallback: func() { called = true },
