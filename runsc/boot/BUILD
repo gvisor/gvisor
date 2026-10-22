@@ -206,6 +206,7 @@ go_test(
         "//pkg/sentry/fsimpl/sys",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/platform/systrap",
         "//pkg/sentry/socket/netstack",
         "//pkg/sentry/vfs",
         "//pkg/sync",
