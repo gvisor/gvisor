@@ -556,13 +556,9 @@ func (i *Image) Inode(nid uint64) (Inode, error) {
 			return Inode{}, err
 		}
 
-		if ino.XattrCount != 0 {
-			log.Warningf("Unsupported xattr at inode (nid=%v)", nid)
-			return Inode{}, linuxerr.ENOTSUP
-		}
-
 		rawBlockAddr = ino.RawBlockAddr
 		inodeSize = ino.SizeBytes()
+		inode.xattrCount = ino.XattrCount
 
 		inode.size = uint64(ino.Size)
 		inode.nlink = uint32(ino.Nlink)
@@ -578,13 +574,9 @@ func (i *Image) Inode(nid uint64) (Inode, error) {
 			return Inode{}, err
 		}
 
-		if ino.XattrCount != 0 {
-			log.Warningf("Unsupported xattr at inode (nid=%v)", nid)
-			return Inode{}, linuxerr.ENOTSUP
-		}
-
 		rawBlockAddr = ino.RawBlockAddr
 		inodeSize = ino.SizeBytes()
+		inode.xattrCount = ino.XattrCount
 
 		inode.size = ino.Size
 		inode.nlink = ino.Nlink
@@ -602,17 +594,26 @@ func (i *Image) Inode(nid uint64) (Inode, error) {
 	blockSize := uint64(i.BlockSize())
 	inode.blocks = (inode.size + (blockSize - 1)) / blockSize
 
-	// inodeEnd is the end of the inode. Inline data starts there, and the chunk
-	// map starts at the first entry-aligned offset after it. Linux also adds
-	// xattr_isize to inodeSize to find both. Safe to skip here because
-	// XattrCount != 0 is rejected above; revisit if EROFS xattr support is added.
+	// Inline data and the chunk map follow the inode's extended attributes.
 	inodeEnd := off + uint64(inodeSize)
+	if inode.xattrCount != 0 {
+		// Permission checks ignore ACLs, and overlay copy-up would drop them.
+		hasACL, err := inode.hasPosixACL()
+		if err != nil {
+			return Inode{}, err
+		}
+		if hasACL {
+			log.Warningf("Unsupported POSIX ACL at inode (nid=%v)", nid)
+			return Inode{}, linuxerr.ENOTSUP
+		}
+		inodeEnd += xattrIbodySize(inode.xattrCount)
+	}
 
 	switch dataLayout := inode.DataLayout(); dataLayout {
 	case InodeDataLayoutFlatInline:
-		// Inline data must fit within the block that holds it. The inode itself
-		// may straddle a block boundary, so measure the room from inodeEnd's
-		// offset within its block, not from blockSize-inodeSize.
+		// Inline data must fit within the block that holds it. The inode and
+		// its extended attributes may straddle a block boundary, so measure the
+		// room from inodeEnd's offset within its block.
 		tailSize := inode.size & (blockSize - 1)
 		if tailSize == 0 || (inodeEnd&(blockSize-1))+tailSize > blockSize {
 			log.Warningf("Inline data not found or cross block boundary at inode (nid=%v)", nid)
@@ -662,6 +663,10 @@ type Inode struct {
 
 	// chunkFormat is the chunk format of a chunk-based inode.
 	chunkFormat uint16
+
+	// xattrCount sizes the inode's xattr area: a header and xattrCount-1 more
+	// 4-byte units, or no area at all if it is 0.
+	xattrCount uint16
 
 	// Metadata.
 	mode      uint16
