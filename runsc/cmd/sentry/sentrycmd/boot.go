@@ -821,7 +821,12 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	l.StartControlServer()
 
 	// Wait for the start signal from runsc.
-	l.WaitForStartSignal()
+	if err := l.WaitForStartSignal(); err != nil {
+		// Do not call l.Destroy(). It waits for all control RPCs to
+		// complete, and a StartRoot or Restore RPC can wait forever for
+		// this goroutine.
+		util.Fatalf("waiting for the start signal: %v", err)
+	}
 	// LINT.IfChange
 	timer.Reached("start signal received")
 	// LINT.ThenChange(../../../container/boot_bench_test.go)
