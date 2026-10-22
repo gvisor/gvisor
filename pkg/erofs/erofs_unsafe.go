@@ -16,6 +16,17 @@ package erofs
 
 import "unsafe"
 
+// Sizes of on-disk extended attribute structures in bytes, matching
+// erofs_xattr_ibody_header, erofs_xattr_entry, and the 32-bit shared ID and
+// ibody count unit in erofs-utils v1.7.1 include/erofs_fs.h (lines 205-210,
+// 231-238, 246-261).
+const (
+	xattrIbodyHeaderSize = uint64(unsafe.Sizeof(xattrIbodyHeader{}))
+	xattrEntrySize       = uint64(unsafe.Sizeof(xattrEntryHeader{}))
+	xattrSharedIDSize    = uint64(unsafe.Sizeof(uint32(0)))
+	xattrIbodyUnitSize   = uint64(unsafe.Sizeof(uint32(0)))
+)
+
 // pointerAt returns a pointer to offset off within the memory backed by image.
 //
 // Precondition: Callers are responsible for the range check.
