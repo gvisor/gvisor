@@ -1586,6 +1586,10 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 	if err := l.prepareSeccompFilters(hostFS); err != nil {
 		return err
 	}
+	if err := l.k.Platform.BlockBeforeSeccomp(); err != nil {
+		return fmt.Errorf("initializing platform: %w", err)
+	}
+	l.startupTimer.Reached("platform ready for seccomp")
 	if l.root.conf.DisableSeccomp {
 		log.Warningf("*** SECCOMP WARNING: syscall filter is DISABLED. Running in less secure mode.")
 	} else {
