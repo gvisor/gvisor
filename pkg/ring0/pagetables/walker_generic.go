@@ -27,6 +27,12 @@ type Visitor interface {
 	// requiresSplit indicates that entries in the given range should be
 	// split if they are huge or jumbo pages.
 	requiresSplit() bool
+
+	// fillNew is called on amd64 with a newly allocated table whose entries
+	// cover [start, end) in units of size. No CPU can reach the table yet.
+	// If fillNew returns true, it has set every entry with plain stores and
+	// the walker does not descend into the table.
+	fillNew(start, end uintptr, entries *PTEs, size uintptr) bool
 }
 
 // Walker walks page tables.

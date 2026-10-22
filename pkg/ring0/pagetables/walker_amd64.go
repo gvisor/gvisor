@@ -270,9 +270,15 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 					continue
 				}
 
-				// Allocate a new pgd.
+				// Allocate a new pgd. Let the visitor fill it
+				// before it is published.
 				pudEntries = w.pageTables.Allocator.NewPTEs() // escapes: depends on allocator.
+				filled := w.visitor.fillNew(start, nextBoundary, pudEntries, pudSize)
 				pgdEntry.setPageTable(w.pageTables, pudEntries)
+				if filled {
+					start = nextBoundary
+					continue
+				}
 			} else {
 				pudEntries = w.pageTables.Allocator.LookupPTEs(pgdEntry.Address()) // escapes: see above.
 			}
@@ -316,9 +322,15 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 						p4dStart = nextP4DBoundary
 						continue
 					}
-					// Allocate a new pud.
+					// Allocate a new pud. Let the visitor fill
+					// it before it is published.
 					pudEntries = w.pageTables.Allocator.NewPTEs() // escapes: depends on allocator.
+					filled := w.visitor.fillNew(p4dStart, nextP4DBoundary, pudEntries, pudSize)
 					p4dEntry.setPageTable(w.pageTables, pudEntries)
+					if filled {
+						p4dStart = nextP4DBoundary
+						continue
+					}
 				} else {
 					pudEntries = w.pageTables.Allocator.LookupPTEs(p4dEntry.Address()) // escapes: see above.
 				}
