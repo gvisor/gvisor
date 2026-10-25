@@ -7347,8 +7347,8 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		t.Fatalf("NewRootfsHint: %v", err)
 	}
 
-	c := &Container{Spec: childSpec}
-	if err := c.initGoferConfs(config.Overlay2{}, podHints, rootfsHint); err != nil {
+	var c Container
+	if err := c.initGoferConfs(childSpec, config.Overlay2{}, podHints, rootfsHint); err != nil {
 		t.Fatalf("initGoferConfs: %v", err)
 	}
 	want := []bool{true, true, false, false}

@@ -22,10 +22,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +36,7 @@ import (
 	"github.com/coreos/go-systemd/v22/dbus"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
 )
@@ -44,6 +47,7 @@ const (
 	cgroup2Key        = "cgroup2"
 	memoryLimitCgroup = "memory.max"
 	cpuLimitCgroup    = "cpu.max"
+	cpuBurstCgroup    = "cpu.max.burst"
 	maxLimitStr       = "max"
 )
 
@@ -158,9 +162,22 @@ func (c *cgroupV2) Install(res *specs.LinuxResources) error {
 }
 
 // Update updates the cgroup resources.
-func (c *cgroupV2) Update(res *specs.LinuxResources) error {
+func (c *cgroupV2) Update(res *specs.LinuxResources) (retErr error) {
 	path := c.MakePath("")
 	log.Debugf("Updating cgroup resources for %q", path)
+	restoreQuotaAndBurst, err := c.lowerCPUBurst(path, res)
+	if err != nil {
+		return err
+	}
+	if restoreQuotaAndBurst != nil {
+		defer func() {
+			if retErr != nil {
+				if err := restoreQuotaAndBurst(); err != nil {
+					retErr = errors.Join(retErr, err)
+				}
+			}
+		}()
+	}
 	for controllerName, ctrlr := range controllers2 {
 		// First check if our controller is found in the system.
 		found := false
@@ -189,30 +206,100 @@ func (c *cgroupV2) Update(res *specs.LinuxResources) error {
 	// Override any values set above with the unified resource, if set.
 	if res != nil {
 		for k, v := range res.Unified {
-			if strings.Contains(k, "/") {
-				return fmt.Errorf("unified resource %q must be a file name (no slashes)", k)
+			if k == cpuBurstCgroup {
+				continue
 			}
-			if err := setValue(path, k, v); err != nil {
-				if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
-					controller, _, ok := strings.Cut(k, ".")
-					if !ok {
-						return fmt.Errorf("unified resource %q must be in the form CONTROLLER.PARAMETER", k)
-					}
-					// Try providing a helpful message if the controller is unknown.
-					found := false
-					for _, knownController := range c.Controllers {
-						if controller == knownController {
-							found = true
-							break
-						}
-					}
-					if !found && controller != "cgroup" {
-						return fmt.Errorf("unified resource %q can't be set: controller %q not available", k, controller)
-					}
-				}
-				return fmt.Errorf("unable to set unified resource %q: %w", k, err)
+			if err := c.setUnifiedResource(path, k, v); err != nil {
+				return err
 			}
 		}
+		// Keep the usual write order unless the burst had to change first.
+		if burst, ok := res.Unified[cpuBurstCgroup]; ok && restoreQuotaAndBurst == nil {
+			return c.setUnifiedResource(path, cpuBurstCgroup, burst)
+		}
+	}
+	return nil
+}
+
+// lowerCPUBurst applies a lower burst before a quota write that needs it.
+// The returned function restores both values if the update fails.
+func (c *cgroupV2) lowerCPUBurst(path string, res *specs.LinuxResources) (func() error, error) {
+	if res == nil {
+		return nil, nil
+	}
+	burst, ok := res.Unified[cpuBurstCgroup]
+	if !ok {
+		return nil, nil
+	}
+	// The CPU controller writes the OCI quota before Unified can override
+	// it. Use the strictest burst limit across the finite quota writes.
+	burstLimit := int64(linux.CFSMaxQuota)
+	if res.CPU != nil && res.CPU.Quota != nil && *res.CPU.Quota > 0 {
+		q := *res.CPU.Quota
+		burstLimit = min(q, linux.CFSMaxQuota-q)
+	}
+	if fields := strings.Fields(res.Unified[cpuLimitCgroup]); len(fields) != 0 {
+		if q, err := strconv.ParseInt(fields[0], 10, 64); err == nil && q > 0 {
+			burstLimit = min(burstLimit, q, linux.CFSMaxQuota-q)
+		}
+	}
+	if burstLimit == linux.CFSMaxQuota || burstLimit < 0 {
+		return nil, nil
+	}
+	nextBurst, err := strconv.ParseUint(strings.TrimPrefix(strings.TrimSpace(burst), "+"), 0, 64)
+	if err != nil {
+		// Leave validation of the write to the kernel.
+		return nil, nil
+	}
+	oldBurst, err := getValue(path, cpuBurstCgroup)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		// Keep the usual write order when the current burst is unavailable.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading current CPU burst: %w", err)
+	}
+	currentBurst, err := strconv.ParseUint(strings.TrimSpace(oldBurst), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("parsing current CPU burst: %w", err)
+	}
+	if currentBurst <= uint64(burstLimit) || nextBurst > uint64(burstLimit) {
+		return nil, nil
+	}
+	oldQuota, err := getValue(path, cpuLimitCgroup)
+	if err != nil {
+		return nil, fmt.Errorf("reading current CPU quota before lowering burst: %w", err)
+	}
+	if err := c.setUnifiedResource(path, cpuBurstCgroup, burst); err != nil {
+		return nil, err
+	}
+	return func() error {
+		// The old burst may exceed the new quota. Restore quota first.
+		if err := c.setUnifiedResource(path, cpuLimitCgroup, oldQuota); err != nil {
+			return fmt.Errorf("restoring CPU quota: %w", err)
+		}
+		if err := c.setUnifiedResource(path, cpuBurstCgroup, oldBurst); err != nil {
+			return fmt.Errorf("restoring CPU burst: %w", err)
+		}
+		return nil
+	}, nil
+}
+
+func (c *cgroupV2) setUnifiedResource(path, key, value string) error {
+	if strings.Contains(key, "/") {
+		return fmt.Errorf("unified resource %q must be a file name (no slashes)", key)
+	}
+	if err := setValue(path, key, value); err != nil {
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
+			controller, _, ok := strings.Cut(key, ".")
+			if !ok {
+				return fmt.Errorf("unified resource %q must be in the form CONTROLLER.PARAMETER", key)
+			}
+			if !slices.Contains(c.Controllers, controller) && controller != "cgroup" {
+				return fmt.Errorf("unified resource %q can't be set: controller %q not available", key, controller)
+			}
+		}
+		return fmt.Errorf("unable to set unified resource %q: %w", key, err)
 	}
 	return nil
 }
@@ -369,6 +456,108 @@ func ParseCPUMax(cpuMax string) (int64, int64, error) {
 		return -1, -1, fmt.Errorf("invalid cpu.max data %q", cpuMax)
 	}
 	return quota, period, nil
+}
+
+// CPUUpdateResources returns resources for applying a partial CPU update.
+// Missing limits inherit the saved application values. On v2, Unified cpu.max
+// takes precedence and is converted to CPU fields for either backend.
+func CPUUpdateResources(cg Cgroup, res *specs.LinuxResources, app specs.LinuxCPU) (*specs.LinuxResources, error) {
+	_, v1 := cg.(*cgroupV1)
+	if res == nil {
+		if app.Quota == nil && app.Period == nil {
+			return nil, nil
+		}
+		res = &specs.LinuxResources{}
+	}
+	var cpu specs.LinuxCPU
+	if res.CPU != nil {
+		cpu = *res.CPU
+	}
+	out := *res
+	if cpuMax, ok := res.Unified[cpuLimitCgroup]; ok {
+		switch cg.(type) {
+		case *cgroupV2, *cgroupSystemd:
+			fields := strings.Fields(cpuMax)
+			if len(fields) == 1 {
+				// A one-field write leaves the period unchanged, or keeps
+				// the period explicitly set by the same request.
+				var period uint64
+				if cpu.Period != nil {
+					period = *cpu.Period
+				}
+				if period == 0 && app.Period != nil {
+					period = *app.Period
+				}
+				if period == 0 {
+					_, current, err := readCPUQuotaAndPeriod(cg.MakePath(""))
+					if err != nil {
+						return nil, fmt.Errorf("reading the current cpu.max period: %w", err)
+					}
+					if current == -1 {
+						// The target has no cpu.max yet.
+						current = DefaultCPUPeriod
+					}
+					period = uint64(current)
+				}
+				fields = append(fields, strconv.FormatUint(period, 10))
+			}
+			quota, period, err := ParseCPUMax(strings.Join(fields, " "))
+			if err != nil {
+				return nil, fmt.Errorf("parsing Unified cpu.max: %w", err)
+			}
+			cpuPeriod := uint64(period)
+			cpu.Quota, cpu.Period = &quota, &cpuPeriod
+			out.Unified = maps.Clone(res.Unified)
+			delete(out.Unified, cpuLimitCgroup)
+		}
+	}
+	// The v1 setter skips zero quota and period. Use the saved app limit
+	// if the cgroup still has its lifecycle limit.
+	if cpu.Quota == nil || (v1 && *cpu.Quota == 0) {
+		cpu.Quota = app.Quota
+	}
+	if cpu.Period == nil || (v1 && *cpu.Period == 0) {
+		cpu.Period = app.Period
+	}
+	if res.CPU != nil || cpu.Quota != nil || cpu.Period != nil {
+		out.CPU = &cpu
+	}
+	return &out, nil
+}
+
+// CPUQuotaForRollback snapshots the target cgroupfs v2 quota and period if an
+// update will write cpu.max and the saved resources cannot reconstruct it.
+func CPUQuotaForRollback(cg Cgroup, applied, previous *specs.LinuxResources, app specs.LinuxCPU) (specs.LinuxCPU, error) {
+	setsCPUMax := func(res *specs.LinuxResources) bool {
+		if res == nil {
+			return false
+		}
+		_, unified := res.Unified[cpuLimitCgroup]
+		return unified || (res.CPU != nil && (res.CPU.Quota != nil || res.CPU.Period != nil))
+	}
+	v2, ok := cg.(*cgroupV2)
+	if !ok || !setsCPUMax(applied) {
+		return app, nil
+	}
+	if previous != nil && len(strings.Fields(previous.Unified[cpuLimitCgroup])) == 1 {
+		// CPUUpdateResources would otherwise resolve the missing period
+		// by reading cpu.max after the attempted update.
+		if (previous.CPU != nil && previous.CPU.Period != nil && *previous.CPU.Period != 0) ||
+			(app.Period != nil && *app.Period != 0) {
+			return app, nil
+		}
+	} else if app.Quota != nil || app.Period != nil || setsCPUMax(previous) {
+		return app, nil
+	}
+	quota, period, err := readCPUQuotaAndPeriod(v2.MakePath(""))
+	if err != nil {
+		return app, fmt.Errorf("reading cpu.max before updating resources: %w", err)
+	}
+	if period != -1 {
+		periodUS := uint64(period)
+		app.Quota, app.Period = &quota, &periodUS
+	}
+	return app, nil
 }
 
 // CPUUsage returns the total CPU usage of the cgroup in nanoseconds.

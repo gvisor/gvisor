@@ -18,9 +18,12 @@
 package container
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -30,12 +33,17 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	fspb "gvisor.dev/gvisor/pkg/sentry/fscheckpoint/fscheckpoint_proto_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/pkg/unet"
+	"gvisor.dev/gvisor/pkg/urpc"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -1839,10 +1847,1279 @@ func checkpointNoRootContainer(t *testing.T, conf *config.Config, sb *Container,
 	}
 }
 
-// TestCheckpointRestoreNoRootContainer checkpoints a sandbox booted with no
-// root container and restores it into a new one.
-func TestCheckpointRestoreNoRootContainer(t *testing.T) {
+func runContainerCLI(t *testing.T, conf *config.Config, args ...string) ([]byte, error) {
+	t.Helper()
+	return runContainerCLIWithStdin(t, conf, nil, args...)
+}
+
+func runContainerCLIWithStdin(t *testing.T, conf *config.Config, stdin *os.File, args ...string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, specutils.ExePath, append(conf.ToFlags(), args...)...)
+	output, err := os.CreateTemp(t.TempDir(), "runsc-output")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	cmd.Stdout, cmd.Stderr = output, output
+	err = cmd.Run()
+	data, readErr := os.ReadFile(output.Name())
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	return data, err
+}
+
+func runRestoreCLI(t *testing.T, conf *config.Config, args ...string) {
+	t.Helper()
+	if output, err := runContainerCLI(t, conf, append([]string{"restore"}, args...)...); err != nil {
+		t.Fatalf("runsc restore %v: %v\n%s", args, err, output)
+	}
+}
+
+func startDeferredNoRootContainerSandbox(t *testing.T, conf *config.Config, sbID string, useCLI bool) *Container {
+	t.Helper()
+	spec := noRootContainerSandboxSpec()
+	bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
+	if err != nil {
+		t.Fatalf("error setting up sandbox bundle: %v", err)
+	}
+	t.Cleanup(cleanupBundle)
+	var sb *Container
+	if useCLI {
+		runRestoreCLI(t, conf, "--bundle", bundle, "--no-root-container", sbID)
+		sb, err = Load(conf.RootDir, FullID{SandboxID: sbID, ContainerID: sbID}, LoadOpts{Exact: true})
+	} else {
+		sb, err = New(conf, Args{ID: sbID, Spec: spec, BundleDir: bundle, NoRootContainer: true})
+	}
+	if err != nil {
+		t.Fatalf("error creating sandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sb.Destroy(); err != nil {
+			t.Errorf("error destroying sandbox: %v", err)
+		}
+	})
+	if !useCLI {
+		if err := sb.Restore(conf, "", sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			t.Fatalf("error deferring checkpoint restore: %v", err)
+		}
+	}
+	if !sb.Sandbox.DeferCheckpoint {
+		t.Fatal("restore without an image path did not prepare a deferred sandbox")
+	}
+	return sb
+}
+
+func newDeferredRestoreSubcontainer(t *testing.T, conf *config.Config, sbID, imagePath string, args ...string) *Container {
+	t.Helper()
+	spec := noRootContainerSubSpec(sbID, args...)
+	bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
+	if err != nil {
+		t.Fatalf("error setting up container bundle: %v", err)
+	}
+	t.Cleanup(cleanupBundle)
+	c, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundle, CheckpointDirPath: imagePath})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	t.Cleanup(func() { c.Destroy() })
+	return c
+}
+
+func waitForRestore(t *testing.T, c *Container) error {
+	t.Helper()
+	wait := make(chan error, 1)
+	go func() { wait <- c.WaitRestore() }()
+	return restoreWaitResult(t, c, wait)
+}
+
+func restoreWaitResult(t *testing.T, c *Container, wait <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-wait:
+		return err
+	case <-time.After(10 * time.Second):
+		return fmt.Errorf("waiting for restore of %q timed out", c.ID)
+	}
+}
+
+func createNoRootContainerCheckpoint(t *testing.T, conf *config.Config) string {
+	t.Helper()
+	dir := checkpointDir(t)
+	sbID := testutil.RandomContainerID()
+	sb := startNoRootContainerSandbox(t, conf, sbID)
+	startNoRootContainerSub(t, conf, sbID, nil /* pidnsPath */)
+	startNoRootContainerSub(t, conf, sbID, nil /* pidnsPath */)
+	checkpointNoRootContainer(t, conf, sb, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone})
+	return dir
+}
+
+func withoutRootState(t *testing.T, root *Container, fn func()) {
+	t.Helper()
+	rootState := root.Saver.statePath()
+	unavailable := rootState + ".unavailable"
+	if err := os.Rename(rootState, unavailable); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Rename(unavailable, rootState); err != nil {
+			t.Error(err)
+		}
+	}()
+	fn()
+}
+
+func TestNoRootChildStartAfterFailedPoststartHook(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			rootSpec := noRootContainerSandboxSpec()
+			rootSpec.Hooks = &specs.Hooks{Poststart: []specs.Hook{{Path: "/bin/false"}}}
+			root, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: rootSpec, BundleDir: newBundleDir(t, rootSpec), NoRootContainer: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { root.Destroy() })
+			if err := root.Start(conf); err == nil || !strings.Contains(err.Error(), "/bin/false") {
+				t.Fatalf("root.Start() = %v, want poststart hook failure", err)
+			}
+			savedRoot, err := Load(conf.RootDir, FullID{SandboxID: root.ID, ContainerID: root.ID}, LoadOpts{Exact: true, SkipCheck: true, ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if savedRoot.Status != Created {
+				t.Fatalf("saved root status = %v, want Created", savedRoot.Status)
+			}
+			spec := noRootContainerSubSpec(root.ID, "/bin/sleep", "1000")
+			child, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: newBundleDir(t, spec)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { child.Destroy() })
+			if err := child.Start(conf); err != nil {
+				t.Fatalf("child.Start() after root poststart hook failure: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeferredRestoreRetryWithSelfFilestore(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			if err := conf.Overlay2.Set("root:self"); err != nil {
+				t.Fatal(err)
+			}
+			originalID := testutil.RandomContainerID()
+			original := startNoRootContainerSandbox(t, conf, originalID)
+			spec := testAppNoRootContainerSubSpec(t, originalID)
+			originalChild, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: newBundleDir(t, spec)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { originalChild.Destroy() })
+			pipe, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pipe.Close()
+			writer.Close()
+			withoutRootState(t, original, func() {
+				// Match restore's regular-file outputs and pipe stdin.
+				if output, err := runContainerCLIWithStdin(t, conf, pipe, "start", originalChild.ID); err != nil {
+					t.Fatalf("ordinary no-root start with unavailable root metadata: %v\n%s", err, output)
+				}
+			})
+			imagePath := checkpointDir(t)
+			checkpointNoRootContainer(t, conf, original, imagePath, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone})
+
+			sbID := testutil.RandomContainerID()
+			rootSpec := noRootContainerSandboxSpec()
+			restored, err := New(conf, Args{ID: sbID, Spec: rootSpec, BundleDir: newBundleDir(t, rootSpec), NoRootContainer: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { restored.Destroy() })
+			spec.Annotations[specutils.ContainerdSandboxIDAnnotation] = sbID
+			child, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: newBundleDir(t, spec)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { child.Destroy() })
+
+			filestore := sentryapi.SelfFilestorePath(spec.Root.Path, sbID)
+			checkRejectedWithStdin := func(want string, stdin *os.File, args ...string) {
+				t.Helper()
+				output, cliErr := runContainerCLIWithStdin(t, conf, stdin, args...)
+				if _, err := os.Stat(filestore); !os.IsNotExist(err) {
+					t.Fatalf("Stat(%q) after runsc %v = %v, want not exist", filestore, args, err)
+				}
+				if cliErr == nil || !strings.Contains(string(output), want) {
+					t.Fatalf("runsc %v: %v, want %q in output\n%s", args, cliErr, want, output)
+				}
+			}
+			checkRejected := func(want string, args ...string) {
+				t.Helper()
+				checkRejectedWithStdin(want, nil, args...)
+			}
+			withoutRootState(t, restored, func() {
+				checkRejected("sandbox is not ready", "start", child.ID)
+				checkRejected("sandbox is not ready", "restore", "--detach", "--image-path", imagePath, child.ID)
+			})
+			// Prepare after creating the child so its on-disk sandbox
+			// metadata predates the deferred restore.
+			// Complete preparation in the Sentry first, while leaving the
+			// original pre-restore root metadata visible to child commands.
+			if err := restored.Sandbox.Restore(conf, restored.Spec, restored.ID, "", sandbox.DirectIOOff, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			checkRejected("retry after starting the root container or preparing its restore", "start", child.ID)
+			checkRejected("retry after starting the root container or preparing its restore", "restore", "--detach", "--image-path", imagePath, child.ID)
+			if err := restored.modify(func() error {
+				restored.changeStatus(Running)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkRejected("--image-path", "start", child.ID)
+			checkRejected("the child is pre-created and the deferred checkpoint is bound", "restore", "--detach", child.ID)
+			checkRejected("opening deferred checkpoint", "restore", "--detach", "--image-path", filepath.Join(t.TempDir(), "missing"), child.ID)
+			// The child snapshot predates root preparation. If the root
+			// state cannot be read, the Sentry still knows the mode.
+			withoutRootState(t, restored, func() {
+				checkRejected("--image-path", "start", child.ID)
+				checkRejected("opening deferred checkpoint", "restore", "--detach", "--image-path", filepath.Join(t.TempDir(), "missing"), child.ID)
+			})
+			splitDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(splitDir, checkpointfiles.FSCheckpointManifestFileName), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			checkRejected("cannot restore split filesystem checkpoint in deferred mode", "restore", "--detach", "--image-path", splitDir, child.ID)
+			for _, name := range []string{checkpointfiles.StateFileName, checkpointfiles.PagesFileName, checkpointfiles.PagesMetadataFileName} {
+				filePath := filepath.Join(imagePath, name)
+				savedPath := filePath + ".saved"
+				if err := os.Rename(filePath, savedPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(filePath, 0700); err != nil {
+					t.Fatal(err)
+				}
+				restoreArgs := []string{"restore", "--detach", "--direct-io=off", "--image-path", imagePath, child.ID}
+				checkRejected("not a regular checkpoint file", restoreArgs...)
+				if err := os.Remove(filePath); err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Mkfifo(filePath, 0600); err != nil {
+					t.Fatal(err)
+				}
+				checkRejected("not a regular checkpoint file", restoreArgs...)
+				if err := os.Remove(filePath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(savedPath, filePath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gcsOpts := filepath.Join(imagePath, "gcs_opts.json")
+			if err := unix.Mkfifo(gcsOpts, 0600); err != nil {
+				t.Fatal(err)
+			}
+			checkRejected("not a regular checkpoint file", "restore", "--detach", "--image-path", imagePath, child.ID)
+			if err := os.Remove(gcsOpts); err != nil {
+				t.Fatal(err)
+			}
+			// Bind through a directory FD to keep the socket address short.
+			// The valid local checkpoint must not mask a failed GCS config open.
+			imageDir, err := os.Open(imagePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer imageDir.Close()
+			sock, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(sock)
+			if err := unix.Bind(sock, &unix.SockaddrUnix{Name: fmt.Sprintf("/proc/self/fd/%d/gcs_opts.json", imageDir.Fd())}); err != nil {
+				t.Fatal(err)
+			}
+			checkRejected("gcs_opts.json: "+unix.ENXIO.Error(), "restore", "--detach", "--image-path", imagePath, child.ID)
+			if status, err := restored.Sandbox.RestoreStatus(); err != nil || status == nil || status.CheckpointBound {
+				t.Fatalf("RestoreStatus() after invalid GCS config = (%v, %v), want unbound", status, err)
+			}
+			if err := os.Remove(gcsOpts); err != nil {
+				t.Fatal(err)
+			}
+			dirInput, err := os.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dirInput.Close()
+			checkRejectedWithStdin("cannot pass directory", dirInput, "restore", "--detach", "--image-path", imagePath, child.ID)
+			if output, err := runContainerCLIWithStdin(t, conf, pipe, "restore", "--detach", "--image-path", imagePath, child.ID); err != nil {
+				t.Fatalf("restore with a pipe on stdin: %v\n%s", err, output)
+			}
+			if err := waitForRestore(t, restored); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filestore); err != nil {
+				t.Fatalf("Stat(%q) after restore: %v", filestore, err)
+			}
+			if output, err := runContainerCLI(t, conf, "delete", "--force", child.ID); err != nil {
+				t.Fatalf("runsc delete: %v\n%s", err, output)
+			}
+			if _, err := os.Stat(filestore); !os.IsNotExist(err) {
+				t.Fatalf("Stat(%q) after deleting the restored child = %v, want not exist", filestore, err)
+			}
+		})
+	}
+}
+
+func TestDeferredRestoreGoferFailureKeepsUnownedFilestores(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			imagePath := createNoRootContainerCheckpoint(t, conf)
+			sbID := testutil.RandomContainerID()
+			sb := startDeferredNoRootContainerSandbox(t, conf, sbID, false /* useCLI */)
+			first := newDeferredRestoreSubcontainer(t, conf, sbID, imagePath, sleepCmd...)
+			if err := first.Restore(conf, imagePath, sandbox.DirectIOOff, false, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := conf.Overlay2.Set("all:self"); err != nil {
+				t.Fatal(err)
+			}
+			mountDir, blockedDir := t.TempDir(), t.TempDir()
+			filestore := sentryapi.SelfFilestorePath(mountDir, sbID)
+			blockingFile := sentryapi.SelfFilestorePath(blockedDir, sbID)
+			if err := os.WriteFile(blockingFile, []byte("existing"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			spec := noRootContainerSubSpec(sbID, sleepCmd...)
+			spec.Root.Readonly = true
+			spec.Mounts = []specs.Mount{
+				{Type: "bind", Source: mountDir, Destination: "/mnt"},
+				{Type: "bind", Source: blockedDir, Destination: "/blocked"},
+			}
+			child, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: newBundleDir(t, spec)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { child.Destroy() })
+			startErr := child.Start(conf)
+			waitErr := waitForRestore(t, sb)
+			if startErr == nil || waitErr == nil || startErr.Error() != waitErr.Error() || !strings.Contains(waitErr.Error(), "already has a filestore") {
+				t.Fatalf("Start() = %v, WaitRestore() = %v, want the same Gofer setup failure", startErr, waitErr)
+			}
+			checkDeferredRestoreStopped(t, sb, waitErr, first, child)
+			if err := child.Destroy(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filestore); err != nil {
+				t.Errorf("unaccepted filestore after Destroy(): %v", err)
+			}
+			if got, err := os.ReadFile(blockingFile); err != nil || string(got) != "existing" {
+				t.Errorf("existing filestore after Destroy() = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestDeferredRestoreReportsSetupFailureBeforeRPC(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			conf.AllowRootfsTarAnnotation = true
+			imagePath := createNoRootContainerCheckpoint(t, conf)
+			id := testutil.RandomContainerID()
+			sb := startDeferredNoRootContainerSandbox(t, conf, id, false /* useCLI */)
+			first := newDeferredRestoreSubcontainer(t, conf, id, imagePath, sleepCmd...)
+			if err := first.Restore(conf, imagePath, sandbox.DirectIOOff, false, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			spec := noRootContainerSubSpec(id, sleepCmd...)
+			spec.Root.Readonly = false
+			spec.Annotations[specutils.ContainerdContainerNameAnnotation] = "last"
+			spec.Annotations[specutils.AnnotationRootfsUpperTar+".last"] = filepath.Join(t.TempDir(), "missing.tar")
+			last, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: newBundleDir(t, spec)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { last.Destroy() })
+			// Start opens the upper tar after creating the child Gofer but
+			// before sending StartSubcontainer.
+			startErr := last.Start(conf)
+			if last.GoferPid.Load() == 0 {
+				t.Fatal("Start failed before creating the child Gofer")
+			}
+			waitErr := waitForRestore(t, sb)
+			if startErr == nil || waitErr == nil || startErr.Error() != waitErr.Error() ||
+				!strings.Contains(waitErr.Error(), "opening rootfs upper tar file") {
+				t.Fatalf("Start() = %v, WaitRestore() = %v, want the same local setup error", startErr, waitErr)
+			}
+			checkDeferredRestoreStopped(t, sb, waitErr, first, last)
+			if output, err := runContainerCLI(t, conf, "wait", "--restore", id); err == nil || !strings.Contains(string(output), waitErr.Error()) {
+				t.Fatalf("runsc wait --restore = %v, want %q in output\n%s", err, waitErr, output)
+			}
+		})
+	}
+}
+
+func newCPUUpdateTestCgroup(t *testing.T) cgroup.CgroupJSON {
+	t.Helper()
+	var dir string
+	if parent := os.Getenv("GVISOR_TEST_CGROUP_PARENT"); parent != "" {
+		var err error
+		dir, err = os.MkdirTemp(parent, "gvisor-restore-cpu-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Remove(dir); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Logf("using delegated cgroup %s", dir)
+	} else {
+		dir = t.TempDir()
+		for name, value := range map[string]string{"cpu.max": "max 100000", "cpu.max.burst": "0", "memory.max": "max"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var cg cgroup.CgroupJSON
+	data := fmt.Sprintf(`{"cgroupv2":{"mountpoint":%q,"path":"/","controllers":["cpu","cpuset","io","memory","pids"],"own":[%q]}}`, dir, dir)
+	if err := json.Unmarshal([]byte(data), &cg); err != nil {
+		t.Fatal(err)
+	}
+	return cg
+}
+
+func TestUpdateCPULimitAndBurst(t *testing.T) {
+	if os.Getenv("GVISOR_TEST_CGROUP_PARENT") == "" {
+		t.Skip("requires a writable cgroup v2 parent")
+	}
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			containerSpecs, ids := createSpecs(sleepCmd)
+			containers, cleanup, err := startContainers(conf, containerSpecs, ids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cleanup)
+			root := containers[0]
+			cg := newCPUUpdateTestCgroup(t)
+			oldCG, oldLimits := root.Sandbox.CgroupJSON, root.Sandbox.CPULimits
+			t.Cleanup(func() { root.Sandbox.CgroupJSON, root.Sandbox.CPULimits = oldCG, oldLimits })
+
+			ociQuota := int64(100000)
+			for _, tc := range []struct {
+				name         string
+				initialQuota string
+				quota        string
+				burst        string
+				cpu          *specs.LinuxCPU
+			}{
+				{
+					name:         "burst_exceeds_quota",
+					initialQuota: "100000 100000",
+					quota:        "25000 100000",
+					burst:        "10000",
+				},
+				{
+					name:         "quota_plus_burst_exceeds_maximum",
+					initialQuota: "max 100000",
+					quota:        fmt.Sprintf("%d 100000", linux.CFSMaxQuota-10000),
+					burst:        "5000",
+					cpu:          &specs.LinuxCPU{Quota: &ociQuota},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					initial := &specs.LinuxResources{Unified: map[string]string{"cpu.max": tc.initialQuota, "cpu.max.burst": "50000"}}
+					if err := cg.Cgroup.Update(initial); err != nil {
+						t.Fatal(err)
+					}
+					if err := root.modify(func() error {
+						root.Sandbox.CgroupJSON = cg
+						root.Spec.Linux.Resources = initial
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					update := &specs.LinuxResources{
+						CPU:     tc.cpu,
+						Unified: map[string]string{"cpu.max": tc.quota, "cpu.max.burst": tc.burst},
+					}
+					if err := root.Update(conf, update); err != nil {
+						t.Fatalf("updating cpu.max and cpu.max.burst: %v", err)
+					}
+					for name, want := range update.Unified {
+						got, err := os.ReadFile(filepath.Join(cg.Cgroup.MakePath(""), name))
+						if err != nil || strings.TrimSpace(string(got)) != want {
+							t.Errorf("%s = %q, %v, want %q", name, got, err, want)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDeferredRestoreUpdateCPULimit(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			if err := conf.SandboxLifecycleCPUPolicy.Set("max(4x,1000m)"); err != nil {
+				t.Fatal(err)
+			}
+			image := createNoRootContainerCheckpoint(t, conf)
+			fullUpdate := &specs.LinuxResources{
+				CPU:    &specs.LinuxCPU{Quota: new(int64(50000)), Period: new(uint64(100000))},
+				Memory: &specs.LinuxMemory{Limit: new(int64(1 << 30))},
+			}
+			for _, tc := range []struct {
+				name        string
+				skipHandoff bool
+				noOldQuota  bool
+				saveMaxOnly bool
+				lowerBurst  bool
+				cliUpdates  bool
+			}{
+				{name: "retry after restore"},
+				{name: "lost handoff", skipHandoff: true},
+				{name: "rollback without saved quota", noOldQuota: true},
+				{name: "rollback with saved quota only", noOldQuota: true, saveMaxOnly: true},
+				{name: "lower quota and burst after restore", lowerBurst: true},
+				{name: "consecutive CLI updates", cliUpdates: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					id := testutil.RandomContainerID()
+					root := startDeferredNoRootContainerSandbox(t, conf, id, false /* useCLI */)
+					first := newDeferredRestoreSubcontainer(t, conf, id, image, sleepCmd...)
+					last := newDeferredRestoreSubcontainer(t, conf, id, image, sleepCmd...)
+
+					// Only the root's resource writes use this test cgroup.
+					// The Sentry, both child RPCs, and the root Saver are real.
+					cg := newCPUUpdateTestCgroup(t)
+					dir := cg.Cgroup.MakePath("")
+					oldCG, oldLimits := root.Sandbox.CgroupJSON, root.Sandbox.CPULimits
+					t.Cleanup(func() { root.Sandbox.CgroupJSON, root.Sandbox.CPULimits = oldCG, oldLimits })
+
+					initial := &specs.LinuxResources{CPU: &specs.LinuxCPU{Quota: new(int64(25000)), Period: new(uint64(100000))}}
+					limits := newCPULimits(conf, initial, false)
+					initialCgroup := &specs.LinuxResources{CPU: &limits.Lifecycle}
+					pendingQuota, burst := "100000 100000", "0"
+					if tc.noOldQuota {
+						initial, limits = &specs.LinuxResources{}, nil
+						pendingQuota, burst = "max 20000", "50000"
+						initialCgroup = &specs.LinuxResources{Unified: map[string]string{"cpu.max": pendingQuota, "cpu.max.burst": burst}}
+						if tc.saveMaxOnly {
+							// Model saved state with a one-field cpu.max.
+							initial.Unified = map[string]string{"cpu.max": "max"}
+						}
+					}
+					if err := cg.Cgroup.Update(initialCgroup); err != nil {
+						t.Fatal(err)
+					}
+					if err := root.modify(func() error {
+						root.Sandbox.CgroupJSON = cg
+						root.Sandbox.CPULimits = limits
+						root.Spec.Linux.Resources = initial
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+
+					checkFile := func(name, want string) {
+						t.Helper()
+						got, err := os.ReadFile(filepath.Join(dir, name))
+						if err != nil || strings.TrimSpace(string(got)) != want {
+							t.Fatalf("%s = %q, %v, want %q", name, got, err, want)
+						}
+					}
+					rejectUpdate := func(res *specs.LinuxResources, wantErr string) {
+						t.Helper()
+						before, err := os.ReadFile(root.Saver.statePath())
+						if err != nil {
+							t.Fatal(err)
+						}
+						err = root.Update(conf, res)
+						if err == nil || !strings.Contains(err.Error(), wantErr) {
+							t.Fatalf("Update() = %v, want %q", err, wantErr)
+						}
+						after, err := os.ReadFile(root.Saver.statePath())
+						if err != nil || string(after) != string(before) {
+							t.Fatalf("rejected Update changed saved state, read error: %v", err)
+						}
+					}
+					update := func(res, want *specs.LinuxResources) {
+						t.Helper()
+						if err := root.Update(conf, res); err != nil {
+							t.Fatal(err)
+						}
+						saved, err := Load(conf.RootDir, root.Saver.ID, LoadOpts{Exact: true, SkipCheck: true, ReadOnly: true})
+						if err != nil {
+							t.Fatal(err)
+						}
+						got, err := json.Marshal(saved.Spec.Linux.Resources)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantJSON, err := json.Marshal(want)
+						if err != nil || string(got) != string(wantJSON) {
+							t.Fatalf("saved resources = %s, want %s (marshal error: %v)", got, wantJSON, err)
+						}
+					}
+					checkPending := func() {
+						t.Helper()
+						rejectUpdate(fullUpdate, "retry after restore completes")
+						checkFile("cpu.max", pendingQuota)
+						checkFile("memory.max", "max")
+					}
+					checkPending()
+					if err := first.Restore(conf, image, sandbox.DirectIOOff, false, nil); err != nil {
+						t.Fatal(err)
+					}
+					checkPending()
+
+					if tc.skipHandoff {
+						// Let Sentry start the kernel, but lose KernelStarted
+						// before the host can apply the app limit.
+						prepare := func(*specs.Spec, *os.File, *sentryapi.RestoreStatus) error { return nil }
+						start := func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error) {
+							started, err := last.Sandbox.StartSubcontainer(spec, conf, cid, stdios, goferFiles, goferFilestores, devIOFile, goferConfs)
+							if err == nil && !started {
+								t.Error("final child did not start the kernel")
+							}
+							return false, err
+						}
+						if err := last.startImpl(conf, "start", last.Sandbox.StartRoot, prepare, start); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := last.Start(conf); err != nil {
+						t.Fatal(err)
+					}
+					switch {
+					case tc.cliUpdates:
+						checkFile("cpu.max", "25000 100000")
+						const cpuMax = "50000 75000"
+						resourcesPath := filepath.Join(t.TempDir(), "resources.json")
+						if err := os.WriteFile(resourcesPath, fmt.Appendf(nil, `{"unified":{"cpu.max":%q}}`, cpuMax), 0600); err != nil {
+							t.Fatal(err)
+						}
+						if output, err := runContainerCLI(t, conf, "update", "--resources", resourcesPath, id); err != nil {
+							t.Fatalf("updating Unified cpu.max: %v\n%s", err, output)
+						}
+						checkFile("cpu.max", cpuMax)
+						if output, err := runContainerCLI(t, conf, "update", "--memory", "1073741824", id); err != nil {
+							t.Fatalf("updating memory: %v\n%s", err, output)
+						}
+						checkFile("memory.max", "1073741824")
+						checkFile("cpu.max", cpuMax)
+					case tc.lowerBurst:
+						updateQuotaAndBurst := func(quota int64, burst string) {
+							t.Helper()
+							cpuMax := fmt.Sprintf("%d 100000", quota)
+							update(&specs.LinuxResources{
+								Unified: map[string]string{"cpu.max": cpuMax, "cpu.max.burst": burst},
+							}, &specs.LinuxResources{
+								CPU:     &specs.LinuxCPU{Quota: &quota, Period: new(uint64(100000))},
+								Unified: map[string]string{"cpu.max.burst": burst},
+							})
+							checkFile("cpu.max", cpuMax)
+							checkFile("cpu.max.burst", burst)
+						}
+						updateQuotaAndBurst(100000, "50000")
+						rejectUpdate(&specs.LinuxResources{Unified: map[string]string{
+							"cpu.max": "25000 100000", "cpu.max.burst": "10000", "cpu/invalid": "1",
+						}}, "no slashes")
+						checkFile("cpu.max", "100000 100000")
+						checkFile("cpu.max.burst", "50000")
+						updateQuotaAndBurst(25000, "10000")
+					case tc.noOldQuota:
+						checkFile("cpu.max", pendingQuota)
+						rejectUpdate(&specs.LinuxResources{Unified: map[string]string{
+							"cpu.max": "25000 100000", "cpu.max.burst": "10000", "cpu/invalid": "1",
+						}}, "no slashes")
+						checkFile("cpu.max", pendingQuota)
+						checkFile("cpu.max.burst", burst)
+					case tc.skipHandoff:
+						checkFile("cpu.max", pendingQuota)
+						update(&specs.LinuxResources{Memory: fullUpdate.Memory}, &specs.LinuxResources{CPU: initial.CPU, Memory: fullUpdate.Memory})
+						checkFile("cpu.max", "25000 100000")
+						checkFile("memory.max", "1073741824")
+					default:
+						checkFile("cpu.max", "25000 100000")
+						update(fullUpdate, fullUpdate)
+						checkFile("cpu.max", "50000 100000")
+						checkFile("memory.max", "1073741824")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDeferredRestoreUpdateWhileCheckpointOpenBlocked(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			root := startDeferredNoRootContainerSandbox(t, conf, testutil.RandomContainerID(), false)
+			donor, peer, err := unet.SocketPair(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			donorFD, err := donor.Release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload := os.NewFile(uintptr(donorFD), "checkpoint-gofer")
+			defer payload.Close()
+			socketFD, err := unix.Open(root.Sandbox.GetControlSocketPath(), unix.O_PATH|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(socketFD)
+			socket, err := unet.Connect(fmt.Sprintf("/proc/self/fd/%d", socketFD), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn := urpc.NewClient(socket)
+			defer func() {
+				_ = socket.Shutdown()
+				_ = conn.Close()
+			}()
+			bindDone := make(chan error, 1)
+			go func() {
+				opts := &sentryapi.RestoreOpts{UseCheckpointGofer: true, CheckpointDir: &sentryapi.CheckpointDirectory{Ino: 1}}
+				opts.Files = []*os.File{payload}
+				bindDone <- conn.Call(sentryapi.ContMgrBindDeferredCheckpoint, opts, nil)
+			}()
+			opened := make(chan error, 1)
+			go func() {
+				// Observe the checkpoint Gofer's first OpenRead request and
+				// leave the peer open without responding until after Destroy.
+				var b [1]byte
+				_, err := peer.Read(b[:])
+				opened <- err
+			}()
+			if err := restoreWaitResult(t, root, opened); err != nil {
+				t.Fatalf("waiting for checkpoint OpenRead: %v", err)
+			}
+			updater, err := Load(conf.RootDir, root.Saver.ID, LoadOpts{Exact: true, SkipCheck: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The test exercises the Saver, so use a cgroup with no owned
+			// controllers and avoid touching the host's resource limits.
+			if err := json.Unmarshal([]byte(`{"cgroupv1":{}}`), &updater.Sandbox.CgroupJSON); err != nil {
+				t.Fatal(err)
+			}
+			updateDone := make(chan error, 1)
+			go func() {
+				defer updater.Saver.close()
+				updateDone <- updater.Update(conf, &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: new(int64(1 << 30))}})
+			}()
+			if err := restoreWaitResult(t, root, updateDone); err == nil || !strings.Contains(err.Error(), "retry after restore completes") {
+				t.Fatalf("Update while checkpoint OpenRead is blocked = %v, want a pending restore error", err)
+			}
+			select {
+			case err := <-bindDone:
+				t.Fatalf("donor finished before Destroy: %v", err)
+			default:
+			}
+			destroyDone := make(chan error, 1)
+			go func() { destroyDone <- root.Destroy() }()
+			if err := restoreWaitResult(t, root, destroyDone); err != nil {
+				t.Fatalf("Destroy while checkpoint OpenRead is blocked: %v", err)
+			}
+			select {
+			case err := <-bindDone:
+				if err == nil {
+					t.Fatal("checkpoint binding succeeded without an OpenRead reply")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Destroy did not release the donor RPC")
+			}
+		})
+	}
+}
+
+func TestRestoreCLIImagePath(t *testing.T) {
 	conf := testutil.TestConfig(t)
+	setupTestRootDir(t, conf)
+	output, _ := runContainerCLI(t, conf, "restore", "--help")
+	if text := string(output); strings.Contains(text, "defer-checkpoint") || !strings.Contains(text, "Omit with --no-root-container") {
+		t.Fatalf("unexpected runsc restore help:\n%s", text)
+	}
+	bundle, cleanupBundle, err := testutil.SetupBundleDir(noRootContainerSandboxSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanupBundle)
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "missing image path", want: "--image-path is required when restore creates a container"},
+		{name: "split filesystem", args: []string{"--no-root-container", "--bundle", bundle, "--fs-restore-image-path", t.TempDir()}, want: "fs-restore-image-path cannot be used when deferring checkpoint binding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := testutil.RandomContainerID()
+			output, err := runContainerCLI(t, conf, append(append([]string{"restore"}, tc.args...), id)...)
+			if err == nil || !strings.Contains(string(output), tc.want) {
+				t.Fatalf("runsc restore = %v, want %q in output\n%s", err, tc.want, output)
+			}
+		})
+	}
+}
+
+func TestCheckpointRestoreNoRootContainerDeferredCheckpoint(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			dir := checkpointDir(t)
+			outputPath := filepath.Join(dir, "output")
+			outputFile, err := createWriteableOutputFile(outputPath)
+			if err != nil {
+				t.Fatalf("error creating output file: %v", err)
+			}
+			defer outputFile.Close()
+
+			script := fmt.Sprintf("for ((i=0; ;i++)); do echo $i >> %q; sleep 1; done", outputPath)
+			sbID := testutil.RandomContainerID()
+			sb := startNoRootContainerSandbox(t, conf, sbID)
+			startNoRootContainerSubWithArgs(t, conf, sbID, nil /* pidnsPath */, "bash", "-c", script)
+			sleeper := startNoRootContainerSub(t, conf, sbID, nil /* pidnsPath */)
+			sleeperPID := onlyPID(t, sleeper)
+			if err := waitForFileNotEmpty(outputFile); err != nil {
+				t.Fatalf("failed to wait for output file: %v", err)
+			}
+			checkpointNoRootContainer(t, conf, sb, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone})
+			lastNum, err := readOutputNum(outputPath, -1)
+			if err != nil {
+				t.Fatalf("error reading output file: %v", err)
+			}
+
+			for _, tc := range []struct {
+				name       string
+				useCLI     bool
+				background bool
+				omitPath   bool
+			}{
+				{name: "foreground", useCLI: true},
+				{name: "background", background: true},
+				{name: "without_image_path", useCLI: true, background: true, omitPath: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					checkpointDir := copyCheckpointFiles(t, dir, "deferred-bound-checkpoint", sentryCheckpointFiles)
+					linkedDir := filepath.Join(checkpointDir, "linked-dir")
+					if err := os.Mkdir(linkedDir, 0755); err != nil {
+						t.Fatal(err)
+					}
+					link := filepath.Join(t.TempDir(), "link")
+					if err := os.Symlink(linkedDir, link); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(outputPath); err != nil {
+						t.Fatalf("error removing output file: %v", err)
+					}
+					outputFile, err := createWriteableOutputFile(outputPath)
+					if err != nil {
+						t.Fatalf("error creating output file: %v", err)
+					}
+					defer outputFile.Close()
+
+					newSbID := testutil.RandomContainerID()
+					restoredSB := startDeferredNoRootContainerSandbox(t, conf, newSbID, tc.useCLI)
+					// Create both child containers before either binds the checkpoint.
+					restoredCounter := newDeferredRestoreSubcontainer(t, conf, newSbID, checkpointDir, "bash", "-c", script)
+					restoredSleeper := newDeferredRestoreSubcontainer(t, conf, newSbID, checkpointDir, sleepCmd...)
+					if err := restoredCounter.Start(conf); err == nil || !strings.Contains(err.Error(), "--image-path") {
+						t.Fatalf("Start() before checkpoint binding = %v, want an error requesting --image-path", err)
+					}
+					if tc.useCLI {
+						runRestoreCLI(t, conf, "--detach", fmt.Sprintf("--background=%t", tc.background), "--image-path", link+"/..", restoredCounter.ID)
+					} else if err := restoredCounter.Restore(conf, checkpointDir, sandbox.DirectIOOff, tc.background, nil /* networkArgs */); err != nil {
+						t.Fatalf("error restoring counter container: %v", err)
+					}
+					// The final child must use the bound readers after the original
+					// checkpoint paths have disappeared.
+					for _, file := range sentryCheckpointFiles {
+						if err := os.Remove(filepath.Join(checkpointDir, file)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if tc.useCLI {
+						args := []string{"--detach", fmt.Sprintf("--background=%t", tc.background)}
+						if tc.omitPath {
+							for _, bundle := range []string{restoredSleeper.BundleDir, t.TempDir()} {
+								id := testutil.RandomContainerID()
+								output, err := runContainerCLI(t, conf, "restore", "--detach", "--bundle", bundle, id)
+								state := StateFile{RootDir: conf.RootDir, ID: FullID{SandboxID: newSbID, ContainerID: id}}
+								if _, err := state.Stat(); !os.IsNotExist(err) {
+									t.Fatalf("container metadata after pathless restore with --bundle = %v, want not exist", err)
+								}
+								if err == nil || !strings.Contains(string(output), "pre-create the child with runsc create and bind the deferred checkpoint first") {
+									t.Fatalf("pathless restore with --bundle %q = %v, want pre-create and bind instructions\n%s", bundle, err, output)
+								}
+							}
+						} else {
+							args = append(args, "--image-path", checkpointDir+"/.")
+						}
+						runRestoreCLI(t, conf, append(args, restoredSleeper.ID)...)
+						for _, child := range []*Container{restoredCounter, restoredSleeper} {
+							if err := child.Saver.lock(); err != nil {
+								t.Fatal(err)
+							}
+							err := child.reloadLocked()
+							child.Saver.UnlockOrDie()
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+					} else {
+						if err := restoredSleeper.Restore(conf, link+"/..", sandbox.DirectIOOff, tc.background, nil /* networkArgs */); err != nil {
+							t.Fatalf("error restoring sleeper container: %v", err)
+						}
+					}
+					if err := waitForRestore(t, restoredSB); err != nil {
+						t.Fatalf("error waiting for restore: %v", err)
+					}
+					if err := waitForFileNotEmpty(outputFile); err != nil {
+						t.Fatalf("failed to wait for restored counter output: %v", err)
+					}
+					firstNum, err := readOutputNum(outputPath, 0)
+					if err != nil {
+						t.Fatalf("error reading restored output: %v", err)
+					}
+					if firstNum != lastNum+1 {
+						t.Errorf("counter resumed at %d, want %d", firstNum, lastNum+1)
+					}
+					if got := onlyPID(t, restoredSleeper); got != sleeperPID {
+						t.Errorf("sleeper has PID %d after restore, want %d", got, sleeperPID)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestCheckpointRestoreNoRootContainerDeferredCheckpointDirectoryMismatch
+// checks that all child restores in a deferred sandbox use the same checkpoint
+// directory.
+func TestCheckpointRestoreNoRootContainerDeferredCheckpointDirectoryMismatch(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			dirA := createNoRootContainerCheckpoint(t, conf)
+			dirB := t.TempDir()
+
+			restore := func(c *Container, dir string) error {
+				return c.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+			}
+			sbID := testutil.RandomContainerID()
+			sb := startDeferredNoRootContainerSandbox(t, conf, sbID, false /* useCLI */)
+			first := newDeferredRestoreSubcontainer(t, conf, sbID, dirA, sleepCmd...)
+			var checkpoint sentryapi.RestoreOpts
+			if err := sb.Sandbox.PrepareSubcontainerRestore(conf, first.Spec, dirA, sandbox.DirectIOOff, nil, &checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			if !checkpoint.ReuseCheckpoint || len(checkpoint.Files) != 0 || first.GoferPid.Load() != 0 {
+				t.Fatal("checkpoint preparation must bind readers before starting a Gofer")
+			}
+			status, err := sb.Sandbox.RestoreStatus()
+			if err != nil || status == nil || !status.CheckpointBound {
+				t.Fatalf("RestoreStatus() after checkpoint preparation = (%v, %v), want bound", status, err)
+			}
+			wrongConf := *conf
+			if err := wrongConf.Overlay2.Set("root:self"); err != nil {
+				t.Fatal(err)
+			}
+			wrongSpec := noRootContainerSubSpec(sbID, sleepCmd...)
+			wrongSpec.Root = &specs.Root{Path: t.TempDir()}
+			wrong, err := New(&wrongConf, Args{ID: testutil.RandomContainerID(), Spec: wrongSpec, BundleDir: newBundleDir(t, wrongSpec)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { wrong.Destroy() })
+			filestore := sentryapi.SelfFilestorePath(wrongSpec.Root.Path, sbID)
+			last := newDeferredRestoreSubcontainer(t, conf, sbID, dirA, sleepCmd...)
+			wrongErr := wrong.Restore(&wrongConf, dirB, sandbox.DirectIOOff, false, nil)
+			if _, err := os.Stat(filestore); !os.IsNotExist(err) {
+				t.Errorf("Stat(%q) after rejecting the checkpoint directory = %v, want not exist", filestore, err)
+			}
+			if wrongErr == nil || !strings.Contains(wrongErr.Error(), "checkpoint directory differs") {
+				t.Fatalf("mismatched Restore() = %v, want directory mismatch", wrongErr)
+			}
+			if err := restore(first, dirA); err != nil {
+				t.Fatalf("first Restore() with the bound directory: %v", err)
+			}
+			if err := restore(last, dirA); err != nil {
+				t.Fatalf("Restore() with the bound directory after mismatch: %v", err)
+			}
+			if err := waitForRestore(t, sb); err != nil {
+				t.Fatalf("WaitRestore() after correcting the directory: %v", err)
+			}
+		})
+	}
+}
+
+// TestCheckpointRestoreNoRootContainerDeferredCheckpointCorruptState checks
+// that a readable but corrupt state file fails restore and wakes WaitRestore.
+func TestCheckpointRestoreNoRootContainerDeferredCheckpointCorruptState(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			dir := createNoRootContainerCheckpoint(t, conf)
+			if _, err := os.Stat(filepath.Join(dir, checkpointfiles.PagesMetadataFileName)); err != nil {
+				t.Fatalf("checkpoint must include pages metadata to exercise async loader cleanup: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, checkpointfiles.StateFileName), []byte("corrupt"), 0644); err != nil {
+				t.Fatalf("error corrupting checkpoint state file: %v", err)
+			}
+
+			sbID := testutil.RandomContainerID()
+			conf.DebugLog = filepath.Join(t.TempDir(), "runsc.%COMMAND%.log")
+			conf.ProfileEnable = true
+			sb := startDeferredNoRootContainerSandbox(t, conf, sbID, false /* useCLI */)
+			child := newDeferredRestoreSubcontainer(t, conf, sbID, dir, sleepCmd...)
+			wait := make(chan error, 1)
+			go func() { wait <- sb.WaitRestore() }()
+			bootLog := strings.ReplaceAll(conf.DebugLog, "%COMMAND%", "boot")
+			if err := testutil.Poll(func() error {
+				select {
+				case err := <-wait:
+					t.Fatalf("WaitRestore() returned before checkpoint binding: %v", err)
+				default:
+				}
+				data, err := os.ReadFile(bootLog)
+				if err != nil {
+					return err
+				}
+				// The Sentry prints this with the loader mutex held, immediately
+				// before waiting on the restore condition variable.
+				if !strings.Contains(string(data), "Waiting for the sandbox to restore") {
+					return fmt.Errorf("Sentry has not reached the restore wait")
+				}
+				return nil
+			}, 10*time.Second); err != nil {
+				t.Fatalf("waiting for WaitRestore() to block: %v", err)
+			}
+			err := child.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+			const want = "initializing deferred checkpoint"
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("Restore() = %v, want error containing %q", err, want)
+			}
+			waitErr := restoreWaitResult(t, sb, wait)
+			if err == nil || waitErr == nil || !strings.Contains(err.Error(), waitErr.Error()) {
+				t.Fatalf("Restore() = %v, blocked WaitRestore() = %v, want the same initialization error", err, waitErr)
+			}
+			checkDeferredRestoreStopped(t, sb, waitErr, child)
+			// Check with independent CLI processes after the Sentry is gone.
+			for _, args := range [][]string{
+				{"wait", "--restore", sb.ID},
+				{"restore", "--detach", "--image-path", dir, child.ID},
+				{"start", child.ID},
+			} {
+				output, err := runContainerCLI(t, conf, args...)
+				if err == nil || !strings.Contains(string(output), waitErr.Error()) {
+					t.Errorf("runsc %v = %v, want %v in output\n%s", args, err, waitErr, output)
+				}
+			}
+		})
+	}
+}
+
+// TestCheckpointRestoreNoRootContainerDeferredCheckpointMountFailure fails
+// mount configuration after the kernel has taken ownership of the MemoryFile.
+func TestCheckpointRestoreNoRootContainerDeferredCheckpointMountFailure(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			setupTestRootDir(t, conf)
+			dir := createNoRootContainerCheckpoint(t, conf)
+			conf.ProfileEnable = true
+			id := testutil.RandomContainerID()
+			sb := startDeferredNoRootContainerSandbox(t, conf, id, false /* useCLI */)
+			first := newDeferredRestoreSubcontainer(t, conf, id, dir, sleepCmd...)
+			last := newDeferredRestoreSubcontainer(t, conf, id, dir, sleepCmd...)
+			if err := first.Restore(conf, dir, sandbox.DirectIOOff, true, nil); err != nil {
+				t.Fatal(err)
+			}
+			// The spec uses rootfs and a bind mount. The third FD
+			// deterministically fails checkDispenser before KickoffPrivate.
+			dummy, err := os.CreateTemp(t.TempDir(), "unused-gofer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dummy.Close()
+			checkpoint := sentryapi.RestoreOpts{Background: true}
+			defer func() {
+				for _, file := range checkpoint.Files {
+					_ = file.Close()
+				}
+			}()
+			if err := sb.Sandbox.PrepareSubcontainerRestore(conf, last.Spec, dir, sandbox.DirectIOOff, nil, &checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			_, err = sb.Sandbox.RestoreSubcontainer(last.Spec, conf, last.ID,
+				[]*os.File{os.Stdin, os.Stdout, os.Stderr}, []*os.File{dummy, dummy, dummy},
+				nil, nil, []specutils.GoferMountConf{
+					{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+					{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+				},
+				&checkpoint)
+			waitErr := waitForRestore(t, sb)
+			if err == nil || waitErr == nil || !strings.Contains(waitErr.Error(), "not all gofer FDs were consumed") ||
+				!strings.Contains(err.Error(), waitErr.Error()) {
+				t.Fatalf("RestoreSubcontainer() = %v, WaitRestore() = %v, want the same mount configuration error", err, waitErr)
+			}
+			checkDeferredRestoreStopped(t, sb, waitErr, first, last)
+		})
+	}
+}
+
+func TestCheckpointRestoreNoRootContainerDeferredCheckpointKernelFailure(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, want string
+				remap      bool
+			}{
+				{name: "remap", want: "can't remap 1 saved devices to 0 restored devices", remap: true},
+				{name: "load", want: "failed to load kernel"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					testConf := *conf
+					conf := &testConf
+					setupTestRootDir(t, conf)
+					dir := createNoRootContainerCheckpoint(t, conf)
+					// Keep the checkpoint header valid so binding succeeds. A
+					// saved GPU fails remapping on the target, or the empty body
+					// fails LoadFrom.
+					statePath := filepath.Join(dir, checkpointfiles.StateFileName)
+					state, err := os.Open(statePath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					reader, metadata, err := statefile.NewReader(state, nil)
+					if err != nil {
+						state.Close()
+						t.Fatal(err)
+					}
+					reader.Close()
+					delete(metadata, "_timestamp")
+					if tc.remap {
+						metadata["nvproxy-device-remap-ids"] = "[{}]"
+					}
+					state, err = os.Create(statePath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writer, err := statefile.NewWriter(state, nil, metadata)
+					if err != nil {
+						state.Close()
+						t.Fatal(err)
+					}
+					if err := writer.Close(); err != nil {
+						t.Fatal(err)
+					}
+
+					conf.DebugLog = filepath.Join(t.TempDir(), "runsc.%COMMAND%.log")
+					conf.ProfileEnable = true
+					id := testutil.RandomContainerID()
+					sb := startDeferredNoRootContainerSandbox(t, conf, id, false /* useCLI */)
+					first := newDeferredRestoreSubcontainer(t, conf, id, dir, sleepCmd...)
+					last := newDeferredRestoreSubcontainer(t, conf, id, dir, sleepCmd...)
+					if err := first.Restore(conf, dir, sandbox.DirectIOOff, true, nil); err != nil {
+						t.Fatal(err)
+					}
+					result := make(chan error, 1)
+					go func() { result <- last.Start(conf) }()
+					var startErr error
+					select {
+					case startErr = <-result:
+					case <-time.After(10 * time.Second):
+						t.Fatal("kernel restore failure did not return")
+					}
+					waitErr := waitForRestore(t, sb)
+					if startErr == nil || waitErr == nil || !strings.Contains(waitErr.Error(), tc.want) ||
+						!strings.Contains(startErr.Error(), waitErr.Error()) {
+						t.Fatalf("Start() = %v, WaitRestore() = %v, want the same kernel restore error", startErr, waitErr)
+					}
+					bootLog, err := os.ReadFile(strings.ReplaceAll(conf.DebugLog, "%COMMAND%", "boot"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !strings.Contains(string(bootLog), "Loading metadata for main MemoryFile") {
+						t.Fatal("restore did not exercise the async MemoryFile loader")
+					}
+					if tc.remap && strings.Contains(string(bootLog), " private MemoryFiles") {
+						t.Fatal("private MemoryFile loading started before remap failed")
+					}
+					checkDeferredRestoreStopped(t, sb, waitErr, first, last)
+				})
+			}
+		})
+	}
+}
+
+func checkDeferredRestoreStopped(t *testing.T, sb *Container, want error, children ...*Container) {
+	t.Helper()
+	if want == nil {
+		t.Fatal("WaitRestore() succeeded after a terminal failure")
+	}
+	if err := testutil.Poll(func() error {
+		running, err := sb.IsSandboxRunning()
+		if err != nil {
+			return err
+		}
+		if running {
+			return fmt.Errorf("failed restore sandbox still running")
+		}
+		for _, child := range children {
+			pid := child.GoferPid.Load()
+			running, err := specutils.IsProcessRunning(pid, child.GoferPidIdentity)
+			if err != nil {
+				return err
+			}
+			if running {
+				return fmt.Errorf("failed restore gofer %d still running", pid)
+			}
+		}
+		return nil
+	}, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// Process exit reclaims the sandbox's FDs and all of its goroutines.
+	if ws, err := sb.Sandbox.Wait(sb.ID); err != nil || !ws.Exited() || ws.ExitStatus() != 1 {
+		t.Fatalf("sandbox Wait() = (%v, %v), want exit status 1", ws, err)
+	}
+	if err := sb.WaitRestore(); err == nil || err.Error() != want.Error() {
+		t.Fatalf("WaitRestore() after sandbox exit = %v, want %v", err, want)
+	}
+}
+
+func TestCheckpointRestoreNoRootContainer(t *testing.T) {
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			testCheckpointRestoreNoRootContainer(t, conf)
+		})
+	}
+}
+
+func testCheckpointRestoreNoRootContainer(t *testing.T, conf *config.Config) {
 	setupTestRootDir(t, conf)
 
 	dir := checkpointDir(t)
@@ -1898,6 +3175,19 @@ func TestCheckpointRestoreNoRootContainer(t *testing.T) {
 		const want = "no-root-container=true cannot be restored with no-root-container=false"
 		if err := c.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("Restore() = %v, want error containing %q", err, want)
+		}
+	})
+
+	t.Run("cli_with_image_path", func(t *testing.T) {
+		id := testutil.RandomContainerID()
+		runRestoreCLI(t, conf, "--no-root-container", "--detach", "--bundle", sb.BundleDir, "--image-path", dir, id)
+		restored, err := Load(conf.RootDir, FullID{SandboxID: id, ContainerID: id}, LoadOpts{Exact: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { restored.Destroy() })
+		if !restored.Sandbox.Restored || restored.Sandbox.DeferCheckpoint {
+			t.Fatal("restore with an image path did not initialize the checkpoint")
 		}
 	})
 
@@ -2348,7 +3638,14 @@ func TestCheckpointRestoreNoRootContainerPIDNamespace(t *testing.T) {
 // root container restores container filesystems from a split filesystem
 // checkpoint.
 func TestCheckpointRestoreNoRootContainerSplitFS(t *testing.T) {
-	conf := testutil.TestConfig(t)
+	for platform, conf := range configs(t, true /* noOverlay */) {
+		t.Run(platform, func(t *testing.T) {
+			testCheckpointRestoreNoRootContainerSplitFS(t, conf)
+		})
+	}
+}
+
+func testCheckpointRestoreNoRootContainerSplitFS(t *testing.T, conf *config.Config) {
 	setupTestRootDir(t, conf)
 	conf.Overlay2.Set("root:self")
 

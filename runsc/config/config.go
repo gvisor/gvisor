@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -1854,12 +1855,6 @@ func (p SandboxCPUPolicy) Enabled() bool {
 	return p.uncapped || p.milliCPUs != 0 || p.factor != 0
 }
 
-// Kernel bounds of a CFS quota, in microseconds.
-const (
-	minCPUQuota = 1000
-	maxCPUQuota = 1<<44 - 1
-)
-
 // Quota returns the policy's CFS quota for an application CFS quota of
 // `quota` per `period`, both in microseconds. It is never below `quota`.
 // -1 means unlimited.
@@ -1874,7 +1869,7 @@ func (p SandboxCPUPolicy) Quota(quota int64, period uint64) int64 {
 	if p.milliCPUs != 0 {
 		policyQuota = max(policyQuota, float64(p.milliCPUs)*float64(period)/1000)
 	}
-	return int64(math.Round(min(max(policyQuota, minCPUQuota), maxCPUQuota)))
+	return int64(math.Round(min(max(policyQuota, linux.CFSMinQuotaPeriod), linux.CFSMaxQuota)))
 }
 
 // RestoreSpecValidationPolicy dictates how spec validation should be handled.
