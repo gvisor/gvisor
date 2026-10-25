@@ -79,3 +79,17 @@ func TestDestroySelfFilestore(t *testing.T) {
 		}
 	}
 }
+
+func TestDestroyEmptyGoferMountConfs(t *testing.T) {
+	c := &Container{
+		ID:              "container",
+		Spec:            &specs.Spec{Root: &specs.Root{Path: t.TempDir()}},
+		Status:          Stopped,
+		Saver:           StateFile{RootDir: t.TempDir(), ID: FullID{SandboxID: "sandbox", ContainerID: "container"}},
+		allowWrite:      true,
+		GoferMountConfs: specutils.GoferMountConfFlags{},
+	}
+	if err := c.Destroy(); err != nil {
+		t.Fatalf("Destroy() with empty gofer mount configs: %v", err)
+	}
+}

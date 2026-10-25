@@ -165,6 +165,15 @@ type containerInfo struct {
 
 type loaderState int
 
+type restoreProgress uint32
+
+const (
+	restoreInactive restoreProgress = iota
+	restoreUnbound
+	restoreCheckpointBound
+	restoreProgressFailed
+)
+
 const (
 	// created indicates that the Loader has been created, but not started yet.
 	created loaderState = iota
@@ -215,6 +224,10 @@ type Loader struct {
 	root containerInfo
 
 	watchdog *watchdog.Watchdog
+
+	// restoreProgress advances under mu. The status RPC reads it atomically
+	// without waiting for state loading to release mu.
+	restoreProgress atomicbitops.Uint32
 
 	// stopSignalForwarding disables forwarding of signals to the sandboxed
 	// container. It should be called when a sandbox is destroyed.
@@ -1583,6 +1596,13 @@ func (l *Loader) Run() error {
 	}
 	l.ctrl.manager.startResultChan <- err
 	if err != nil {
+		progress := restoreProgress(l.restoreProgress.Load())
+		if progress == restoreCheckpointBound || progress == restoreProgressFailed {
+			// The restore RPC records the failure and releases the
+			// checkpoint before it signals that teardown can proceed.
+			l.noRootContainer.waitExit()
+			return err
+		}
 		// Give the controller some time to send the error to the
 		// runtime. If we return too quickly here the process will exit
 		// and the control connection will be closed before the error
@@ -1782,6 +1802,9 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if restoreProgress(l.restoreProgress.Load()) == restoreProgressFailed {
+		return l.restoreErr
+	}
 	eid := execID{cid: cid}
 	if _, ok := l.processes[eid]; ok {
 		return fmt.Errorf("container %q already exists", cid)
@@ -2269,6 +2292,9 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 		*waitStatus = 0
 		if state == restoreFailed {
 			*waitStatus = 1
+			if restoreProgress(l.restoreProgress.Load()) == restoreProgressFailed {
+				*waitStatus = uint32(linux.WaitStatusExit(1))
+			}
 		}
 		return nil
 	}
@@ -2376,13 +2402,18 @@ func (l *Loader) wait(tg *kernel.ThreadGroup) uint32 {
 	return uint32(tg.ExitStatus())
 }
 
-// WaitForStartSignal waits for a start signal from the control server.
-func (l *Loader) WaitForStartSignal() {
-	<-l.ctrl.manager.startChan
+// WaitForStartSignal waits for a start signal or a no-root sandbox stop.
+func (l *Loader) WaitForStartSignal() bool {
+	select {
+	case <-l.ctrl.manager.startChan:
+		return true
+	case <-l.noRootContainer.exit:
+		return false
+	}
 }
 
 // WaitExit waits for the sandbox to finish and returns the root container's
-// exit status, or zero if there is no root container.
+// exit status. A no-root sandbox exits nonzero if restore failed.
 func (l *Loader) WaitExit() linux.WaitStatus {
 	if l.noRootContainer.enabled {
 		// Not k.WaitExited(): it returns as soon as nothing is running and
@@ -2392,6 +2423,9 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 		// next.
 		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 		l.k.WaitExited()
+		if restoreProgress(l.restoreProgress.Load()) == restoreProgressFailed {
+			return linux.WaitStatusExit(1)
+		}
 		return 0
 	}
 

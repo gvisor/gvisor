@@ -18,11 +18,14 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 )
@@ -46,6 +49,65 @@ func TestAsyncMFLoaderStartupError(t *testing.T) {
 		}
 		if err := loader.Wait(); err != startErr {
 			t.Errorf("Wait() = %v, want %v", err, startErr)
+		}
+	})
+}
+
+type restoreTestReader struct {
+	*bytes.Reader
+	close func()
+}
+
+func (r restoreTestReader) Close() error {
+	r.close()
+	return nil
+}
+
+func TestAsyncMFLoaderWaitClosesMetadata(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "memory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{DiskBackedFile: true, DisableMemoryAccounting: true})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	var metadata bytes.Buffer
+	if err := mf.SaveTo(context.Background(), &metadata, &pgalloc.SaveOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePrivateMFs(context.Background(), &metadata, nil, &pgalloc.SaveOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		closing := make(chan struct{})
+		allowClose := make(chan struct{})
+		metadataReader := restoreTestReader{bytes.NewReader(metadata.Bytes()), func() {
+			close(closing)
+			<-allowClose
+		}}
+		pagesReader := stateio.NewIOReader(bytes.NewReader(nil), uint64(hostarch.PageSize), 1, 1)
+		loader := NewAsyncMFLoader(metadataReader, pagesReader, mf, nil, pgalloc.AsyncPagesFileLoadOpts{})
+		loader.KickoffPrivate(context.Background(), nil)
+		finished := make(chan error, 1)
+		go func() {
+			finished <- loader.Wait()
+		}()
+		<-closing
+		synctest.Wait()
+		select {
+		case err := <-finished:
+			t.Errorf("Wait() returned %v while closing the metadata reader", err)
+			close(allowClose)
+			return
+		default:
+		}
+		close(allowClose)
+		if err := <-finished; err != nil {
+			t.Errorf("loading empty checkpoint: %v", err)
 		}
 	})
 }
