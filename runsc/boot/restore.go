@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/bits"
 	"os"
@@ -231,12 +232,31 @@ func newProcInternalData(conf *config.Config, spec *specs.Spec, containerName st
 type restorer struct {
 	mu sync.Mutex
 
+	// deferred indicates that the first child supplies the checkpoint.
+	deferred bool
+
+	// loading is set under cm.l.mu when the last container claims the kernel
+	// restore. Only the kernel restore can finish the session after this point.
+	loading bool
+
+	// checkpointInit waits for checkpoint initialization and returns its result.
+	// Ordinary restores install a no-op after initialization. In deferred mode,
+	// the first child supplying files installs a sync.OnceValue function.
+	// It is installed under cm.l.mu and never replaced. Callers invoke it
+	// without that lock so checkpoint I/O does not block other Loader operations.
+	checkpointInit func() error
+
+	// checkpointDir is the checkpoint directory bound by the first
+	// child in a deferred restore. cm.l.mu protects this field.
+	checkpointDir sentryapi.CheckpointDirectory
+
 	// totalContainers is the number of containers expected to be restored in
 	// the sandbox. Sandbox restore can only happen, after all containers have
 	// been restored.
 	totalContainers int
 
-	// containers is the list of containers restored so far.
+	// containers is the list of containers registered so far. Appends hold
+	// both mu and cm.l.mu.
 	containers []*containerInfo
 
 	// stateFile is a reader for the statefile.
@@ -256,18 +276,26 @@ type restorer struct {
 	// mainMF is the main MemoryFile of the sandbox.
 	// It is created as soon as possible, and may be restored to as soon as
 	// the first container is restored, which is earlier than when the sandbox's
-	// kernel object is created.
+	// kernel object is created. The restorer owns it until SetMemoryFile.
 	mainMF *pgalloc.MemoryFile
 
 	// asyncMFLoader is used to load the MemoryFile pages. It handles the
 	// asynchronous loading of the memory pages.
-	asyncMFLoader *kernel.AsyncMFLoader
+	asyncMFLoader     *kernel.AsyncMFLoader
+	privateMFsStarted bool
+
+	// checkpointGoferShutdown interrupts outstanding reads and RPCs on
+	// failure. cm.l.mu protects publication and transfer of the callback.
+	checkpointGoferShutdown func() error
 
 	// deviceFile is the required to start the platform.
 	deviceFile *fd.FD
 
 	// cm is the container manager that is used to restore the sandbox.
 	cm *containerManager
+
+	// failureFile records the terminal error for callers after Sentry exits.
+	failureFile *os.File
 
 	// checkpointedSpecs contains the map of container specs used during
 	// checkpoint.
@@ -281,34 +309,113 @@ type restorer struct {
 	rootFsOutputTar *os.File
 }
 
-// restoreSubcontainer restores a subcontainer.
-// It returns whether this started the kernel.
-func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
-	containerName := r.registerContainer(l, spec, cid)
-	info := &containerInfo{
-		cid:               cid,
-		containerName:     containerName,
-		conf:              conf,
-		spec:              spec,
-		stdioFDs:          stdioFDs,
-		goferFDs:          goferFDs,
-		devGoferFD:        devGoferFD,
-		goferFilestoreFDs: goferFilestoreFDs,
-		goferMountConfs:   goferMountConfs,
+// stopAfterFailure records the published error before waking the boot
+// goroutine. Only the owner of failure cleanup may call it.
+func (r *restorer) stopAfterFailure(err error) {
+	if r.failureFile == nil {
+		return
 	}
-	return r.restoreContainerInfo(l, info)
+	if writeErr := json.NewEncoder(r.failureFile).Encode(err.Error()); writeErr != nil {
+		log.Warningf("Deferred restore failed: %v; could not record the error: %v", err, writeErr)
+	}
+	_ = r.failureFile.Close()
+	r.cm.l.noRootContainer.stop()
 }
 
-// registerContainer registers container cid. A container without a name gets
-// the lowest unnamed container name in the checkpoint that is not yet taken.
-//
-// +checklocksexclude:l.mu
-func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// +checklocks:cm.l.mu
+func (cm *containerManager) takeCheckpointGoferShutdownLocked(r *restorer) func() error {
+	shutdown := r.checkpointGoferShutdown
+	r.checkpointGoferShutdown = nil
+	return shutdown
+}
 
-	if specutils.ContainerName(spec) != "" {
-		return l.registerContainerLocked(spec, cid)
+// +checklocksexclude:r.cm.l.mu
+func (r *restorer) stopCheckpointGofer() {
+	cm := r.cm
+	cm.l.mu.Lock()
+	shutdown := cm.takeCheckpointGoferShutdownLocked(r)
+	cm.l.mu.Unlock()
+	if shutdown != nil {
+		_ = shutdown()
+	}
+}
+
+// releaseCheckpoint releases checkpoint resources after a failed restore.
+// Initialization must have finished and the failure must be published.
+func (r *restorer) releaseCheckpoint() {
+	r.stopCheckpointGofer()
+	if r.stateFile != nil {
+		r.stateFile.Close()
+	}
+	if r.deviceFile != nil && r.deviceFile.FD() >= 0 {
+		r.deviceFile.Close()
+	}
+
+	// Synchronize with the last registration's use of the donated FDs.
+	r.mu.Lock()
+	containers := r.containers
+	r.mu.Unlock()
+	for _, info := range containers {
+		if info == &r.cm.l.root {
+			continue
+		}
+		closeRestoreFDs(info.stdioFDs)
+		closeRestoreFDs(info.goferFilestoreFDs)
+		closeRestoreFDs(info.goferFDs)
+		if info.devGoferFD != nil && info.devGoferFD.FD() >= 0 {
+			info.devGoferFD.Close()
+		}
+	}
+	if r.asyncMFLoader != nil && !r.privateMFsStarted {
+		r.asyncMFLoader.AbortBeforeKickoff()
+	}
+	if r.mainMF != nil {
+		r.mainMF.DestroyAfterLoad()
+	}
+}
+
+func closeRestoreFDs(files []*fd.FD) {
+	for _, f := range files {
+		if f.FD() >= 0 {
+			f.Close()
+		}
+	}
+}
+
+// restoreSubcontainer takes ownership of duplicated FDs on successful
+// registration. The caller retains ownership of the original payload.
+func (r *restorer) restoreSubcontainer(args *sentryapi.StartArgs, files []*os.File) (bool, error) {
+	dups, err := fd.NewFromFiles(files)
+	if err != nil {
+		return false, fmt.Errorf("duplicating child restore files: %w", err)
+	}
+	allFDs := dups
+	owned := cleanup.Make(func() { closeRestoreFDs(allFDs) })
+	defer owned.Clean()
+	info := &containerInfo{
+		cid:             args.CID,
+		conf:            args.Conf,
+		spec:            args.Spec,
+		goferMountConfs: args.GoferMountConfs,
+	}
+	if !args.Spec.Process.Terminal {
+		info.stdioFDs, dups = dups[:3], dups[3:]
+	}
+	info.goferFilestoreFDs, dups = dups[:args.NumGoferFilestoreFDs], dups[args.NumGoferFilestoreFDs:]
+	if args.IsDevIoFilePresent {
+		info.devGoferFD, dups = dups[0], dups[1:]
+	}
+	info.goferFDs = dups
+	return r.restoreContainerInfo(info, &owned)
+}
+
+// restoreContainerNameLocked returns the container's checkpoint name. A
+// container without a name gets the lowest unnamed checkpoint name available.
+//
+// +checklocks:l.mu
+func (r *restorer) restoreContainerNameLocked(l *Loader, spec *specs.Spec) string {
+	if name := specutils.ContainerName(spec); name != "" {
+		return name
 	}
 	var free []int
 	for name := range r.checkpointedSpecs {
@@ -319,19 +426,62 @@ func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) st
 		}
 	}
 	if len(free) == 0 {
-		return l.registerContainerLocked(spec, cid)
+		return unnamedContainerPrefix + strconv.Itoa(l.nextUnnamed)
 	}
-	containerName := unnamedContainerPrefix + strconv.Itoa(slices.Min(free))
-	l.registerContainerNameLocked(spec, cid, containerName)
-	return containerName
+	return unnamedContainerPrefix + strconv.Itoa(slices.Min(free))
 }
 
 // restoreContainerInfo restores a container.
 // It returns whether this started the kernel.
-func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) (bool, error) {
+//
+// +checklocksexclude:r.cm.l.mu
+func (r *restorer) restoreContainerInfo(info *containerInfo, owned *cleanup.Cleanup) (bool, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	startKernel, err := r.registerRestoreContainer(info)
+	if err != nil {
+		r.mu.Unlock()
+		return false, err
+	}
 
+	if owned != nil {
+		owned.Release()
+	}
+	if log.IsLogging(log.Debug) {
+		for i, fd := range info.stdioFDs {
+			log.Debugf("Restore app FD: %d host FD: %d", i, fd.FD())
+		}
+	}
+	log.Infof("Restored container %d of %d", len(r.containers), r.totalContainers)
+	r.timer.Reached(fmt.Sprintf("restore cont %d/%d", len(r.containers), r.totalContainers))
+	r.mu.Unlock()
+
+	if startKernel {
+		if err := r.restore(r.cm.l); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// registerRestoreContainer adds a container to the session and reports whether
+// the registration claimed the kernel restore.
+//
+// +checklocks:r.mu
+// +checklocksexclude:r.cm.l.mu
+func (r *restorer) registerRestoreContainer(info *containerInfo) (bool, error) {
+	cm := r.cm
+	l := cm.l
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := cm.checkChildRestoreLocked(); err != nil {
+		return false, err
+	}
+	isChild := info != &l.root
+	if isChild {
+		info.containerName = r.restoreContainerNameLocked(l, info.spec)
+	}
 	for _, container := range r.containers {
 		if container.containerName == info.containerName {
 			return false, fmt.Errorf("container %q already restored", info.containerName)
@@ -341,26 +491,17 @@ func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) (bool, e
 		}
 	}
 
+	if isChild {
+		l.registerContainerNameLocked(info.spec, info.cid, info.containerName)
+	}
 	r.containers = append(r.containers, info)
-
-	if log.IsLogging(log.Debug) {
-		for i, fd := range info.stdioFDs {
-			log.Debugf("Restore app FD: %d host FD: %d", i, fd.FD())
-		}
+	// Claim kernel restore atomically with the last registration. A failure
+	// published before this point prevents any further registration.
+	startKernel := len(r.containers) == r.totalContainers
+	if startKernel {
+		r.loading = true
 	}
-	log.Infof("Restored container %d of %d", len(r.containers), r.totalContainers)
-	r.timer.Reached(fmt.Sprintf("restore cont %d/%d", len(r.containers), r.totalContainers))
-
-	// Non-container-specific restore work:
-
-	if len(r.containers) == r.totalContainers {
-		// Trigger the restore if this is the last container.
-		if err := r.restore(l); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	return false, nil
+	return startKernel, nil
 }
 
 type restoreMounts struct {
@@ -374,7 +515,42 @@ func (r *restoreMounts) String() string {
 	return fmt.Sprintf("fdmap: %#v, mfmap: %v, fsCheckpointedMfs: %v", r.fdmap, r.mfmap, r.fsCheckpointedMfs)
 }
 
-func (r *restorer) restore(l *Loader) error {
+func (r *restorer) restore(l *Loader) (retErr error) {
+	const restoreStartupTimeout = 3 * time2.Minute
+	var oldKernel, pendingKernel *kernel.Kernel
+	releaseOldKernel := func() {
+		if oldKernel != nil {
+			oldKernel.Release()
+			oldKernel = nil
+		}
+	}
+	defer func() {
+		if retErr == nil {
+			releaseOldKernel()
+			return
+		}
+		if oldKernel != nil {
+			// Teardown can release the old kernel. After kickoff, the
+			// replacement and its MemoryFiles must remain intact for any
+			// in-flight page reads until the process exits.
+			r.cm.l.mu.Lock()
+			l.k = oldKernel
+			r.cm.l.mu.Unlock()
+		}
+		retErr = r.cm.onRestoreFailed(retErr, true)
+		r.releaseCheckpoint()
+		if pendingKernel != nil {
+			pendingKernel.DiscardBeforeLoad()
+		}
+		r.stopAfterFailure(retErr)
+	}()
+
+	var restoreDeadline cleanup.Cleanup
+	if r.deferred {
+		restoreDeadline = cleanup.Make(watchdog.WatchRestore(restoreStartupTimeout))
+		defer restoreDeadline.Clean()
+	}
+
 	log.Infof("Starting to restore %d containers", len(r.containers))
 
 	// Validate the container specs to ensure they did not meaningfully change
@@ -422,16 +598,17 @@ func (r *restorer) restore(l *Loader) error {
 	// Start the old watchdog before replacing it with a new one below.
 	l.watchdog.Start()
 
-	// Release the kernel and replace it with a new one that will be restored into.
+	// Keep the old kernel until restore has passed the failure points before
+	// LoadFrom. The new kernel already owns the main MemoryFile.
+	oldKernel = l.k
 	var oldNvidiaDriverVersion nvconf.DriverVersion
-	if l.k != nil {
-		oldNvidiaDriverVersion = l.k.NvidiaDriverVersion
-		l.k.Release()
+	if oldKernel != nil {
+		oldNvidiaDriverVersion = oldKernel.NvidiaDriverVersion
 	}
-	l.k = &kernel.Kernel{
-		Platform: p,
-	}
-	l.k.SetMemoryFile(r.mainMF)
+	pendingKernel = &kernel.Kernel{Platform: p}
+	pendingKernel.SetMemoryFile(r.mainMF)
+	r.mainMF = nil
+	l.k = pendingKernel
 
 	if l.root.conf.ProfileEnable {
 		// pprof.Initialize opens /proc/self/maps, so has to be called before
@@ -551,13 +728,6 @@ func (r *restorer) restore(l *Loader) error {
 		ctx = kernel.WithFSRestore(ctx, restoreMnts.fsCheckpointedMfs)
 	}
 
-	if r.asyncMFLoader != nil {
-		// Now that private memory files are known, kick off their loading in the
-		// background goroutine.
-		r.asyncMFLoader.KickoffPrivate(ctx, restoreMnts.mfmap)
-	}
-	cleanMnts.Release()
-
 	ctx, err = r.prepareNvproxyRestoreContextLocked(ctx, l)
 	if err != nil {
 		return err
@@ -566,6 +736,15 @@ func (r *restorer) restore(l *Loader) error {
 	if err != nil {
 		return err
 	}
+
+	pendingKernel = nil
+	if r.asyncMFLoader != nil {
+		// Now that private memory files are known, kick off their loading in the
+		// background goroutine.
+		r.asyncMFLoader.KickoffPrivate(ctx, restoreMnts.mfmap)
+		r.privateMFsStarted = true
+	}
+	cleanMnts.Release()
 
 	// Load the state.
 	r.timer.Reached("loading kernel")
@@ -609,7 +788,11 @@ func (r *restorer) restore(l *Loader) error {
 	if err := dogOpts.TaskTimeoutAction.Set(l.root.conf.WatchdogAction); err != nil {
 		return fmt.Errorf("setting watchdog action: %w", err)
 	}
-	dogOpts.StartupTimeout = 3 * time2.Minute // Give extra time for all containers to restore.
+	dogOpts.StartupTimeout = restoreStartupTimeout
+	if r.deferred {
+		// The restore deadline already covers startup through onStart.
+		dogOpts.StartupTimeout = 0
+	}
 	dog := watchdog.New(l.k, dogOpts)
 
 	// Change the loader fields to reflect the changes made when restoring.
@@ -685,11 +868,18 @@ func (r *restorer) restore(l *Loader) error {
 	// Release `l.mu` before calling into callbacks.
 	cu.Clean()
 
+	// Foreground restore has already waited for all the pages. If reads can
+	// still be in flight, keep the old kernel until startup succeeds.
+	if !r.background || r.asyncMFLoader == nil {
+		releaseOldKernel()
+	}
 	l.lifecycleCPUs.releaseForRestore()
 	r.timer.Reached("Starting sandbox")
 	if err := r.cm.onStart(); err != nil {
 		return fmt.Errorf("restorer.readyToStart callback failed: %w", err)
 	}
+	restoreDeadline.Clean()
+	releaseOldKernel()
 
 	r.stateFile.Close()
 
@@ -724,9 +914,16 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	defer timeline.End()
 	timeline.Reached("scheduled")
 
-	fail := func(err error) {
-		r.cm.onRestoreFailed(err)
+	fail := func(err error, postRestoreFailed bool) {
+		err = r.cm.onRestoreFailed(err, true)
+		if postRestoreFailed {
+			r.stopCheckpointGofer()
+		}
 		log.Warningf("Killing the sandbox after restore failed: %v", err)
+		if r.failureFile != nil {
+			r.stopAfterFailure(err)
+			return
+		}
 		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 		r.cm.l.stopIfKilled()
 	}
@@ -753,14 +950,14 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	case postRestoreErr = <-postRestoreResult:
 	case err := <-pageLoadResult:
 		if err != nil {
-			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
+			fail(fmt.Errorf("async MemoryFile loading failed: %w", err), false)
 			return
 		}
 		pageLoadResult = nil
 		postRestoreErr = <-postRestoreResult
 	}
 	if postRestoreErr != nil {
-		fail(fmt.Errorf("post restore work failed: %w", postRestoreErr))
+		fail(fmt.Errorf("post restore work failed: %w", postRestoreErr), true)
 		return
 	}
 	timeline.Reached("post restore done")
@@ -770,7 +967,7 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 
 	if pageLoadResult != nil {
 		if err := <-pageLoadResult; err != nil {
-			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
+			fail(fmt.Errorf("async MemoryFile loading failed: %w", err), false)
 			return
 		}
 	}

@@ -17,10 +17,54 @@ package watchdog
 import (
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"gvisor.dev/gvisor/pkg/metric"
 )
+
+func TestMarkStartupComplete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := New(nil, Opts{
+			TaskTimeout:          time.Second,
+			StartupTimeout:       time.Second,
+			StartupTimeoutAction: Panic,
+		})
+		w.MarkStartupComplete()
+		w.MarkStartupComplete()
+		time.Sleep(2 * time.Second)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.running {
+			t.Error("marking startup complete started task monitoring")
+		}
+	})
+}
+
+func TestWatchRestore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stuckStartup := func() uint64 {
+			return metric.WeirdnessMetric.Value(&metric.WeirdnessTypeWatchdogStuckStartup)
+		}
+		before := stuckStartup()
+		cancel := WatchRestore(time.Second)
+		cancel()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if got := stuckStartup(); got != before {
+			t.Fatalf("cancelled restore recorded a startup timeout: got %d, want %d", got, before)
+		}
+
+		cancel = WatchRestore(time.Second)
+		defer cancel()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if got := stuckStartup(); got != before+1 {
+			t.Fatalf("stalled restore recorded %d startup timeouts, want %d", got, before+1)
+		}
+	})
+}
 
 func TestStuckWatchdogUsesTaskAction(t *testing.T) {
 	w := &Watchdog{

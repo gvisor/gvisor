@@ -821,31 +821,32 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	l.StartControlServer()
 
 	// Wait for the start signal from runsc.
-	l.WaitForStartSignal()
-	timer.Reached("start signal received")
+	if l.WaitForStartSignal() {
+		timer.Reached("start signal received")
 
-	if b.bootTimesFD != -1 {
-		// Write the startup timeline before Run tells `runsc start` that the
-		// sandbox has started, so that the file is complete by the time
-		// `runsc start` returns.
-		l.PostStartCallback = func() {
-			bootTimesFile := os.NewFile(uintptr(b.bootTimesFD), "boot times file")
-			if err := json.NewEncoder(bootTimesFile).Encode(timer.Export()); err != nil {
-				log.Warningf("Failed to write boot times: %v", err)
-			}
-			if err := bootTimesFile.Close(); err != nil {
-				log.Warningf("Failed to close boot times file: %v", err)
+		if b.bootTimesFD != -1 {
+			// Write the startup timeline before Run tells `runsc start` that the
+			// sandbox has started, so that the file is complete by the time
+			// `runsc start` returns.
+			l.PostStartCallback = func() {
+				bootTimesFile := os.NewFile(uintptr(b.bootTimesFD), "boot times file")
+				if err := json.NewEncoder(bootTimesFile).Encode(timer.Export()); err != nil {
+					log.Warningf("Failed to write boot times: %v", err)
+				}
+				if err := bootTimesFile.Close(); err != nil {
+					log.Warningf("Failed to close boot times file: %v", err)
+				}
 			}
 		}
-	}
 
-	// Run the application and wait for it to finish.
-	if err := l.Run(); err != nil {
-		l.Destroy()
-		util.Fatalf("running sandbox: %v", err)
-	}
+		// Run the application and wait for it to finish.
+		if err := l.Run(); err != nil {
+			l.Destroy()
+			util.Fatalf("running sandbox: %v", err)
+		}
 
-	timer.Log()
+		timer.Log()
+	}
 
 	ws := l.WaitExit()
 	log.Infof("application exiting with %+v", ws)
