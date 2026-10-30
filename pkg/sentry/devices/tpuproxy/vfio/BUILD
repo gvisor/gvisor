@@ -79,10 +79,15 @@ go_template_instance(
 
 go_test(
     name = "vfio_test",
-    srcs = ["vfio_test.go"],
+    srcs = [
+        "pci_device_fd_test.go",
+        "vfio_test.go",
+    ],
     embed = [":vfio"],
     deps = [
         "//pkg/context",
         "//pkg/sentry/vfs",
+        "//pkg/state",
+        "//pkg/waiter",
     ],
 )

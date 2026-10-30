@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/vfio.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -63,6 +66,20 @@ TEST_F(VfioPCIDeviceTest, Open) {
   ASSERT_THAT(ioctl(device_.get(), VFIO_DEVICE_GET_INFO, &info),
               SyscallSucceeds());
   ASSERT_NE(info.flags & VFIO_DEVICE_FLAGS_PCI, 0);
+}
+
+TEST_F(VfioPCIDeviceTest, Readiness) {
+  constexpr short ready = POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM;
+  struct pollfd pfd = {device_.get(), ready | POLLPRI, 0};
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, ready);
+
+  const FileDescriptor epoll(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_THAT(epoll.get(), SyscallSucceeds());
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLOUT;
+  EXPECT_THAT(epoll_ctl(epoll.get(), EPOLL_CTL_ADD, device_.get(), &event),
+              SyscallFailsWithErrno(EPERM));
 }
 
 TEST_F(VfioPCIDeviceTest, InterruptEventfdKeepsFullCounter) {
