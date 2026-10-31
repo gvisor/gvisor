@@ -23,8 +23,13 @@ import (
 
 // index adds the object to the object index.
 func (es *graphEncodeState) index(obj int32) {
+	es.indexFrom(obj, es.obj(obj).addr>>blockShift)
+}
+
+// indexFrom indexes obj in firstBlock and subsequent blocks through its end.
+func (es *graphEncodeState) indexFrom(obj int32, firstBlock uintptr) {
 	o := es.obj(obj)
-	for b := o.addr >> blockShift; b <= (o.end-1)>>blockShift; b++ {
+	for b := firstBlock; b <= (o.end-1)>>blockShift; b++ {
 		head, ok := es.blocks.get(b)
 		if !ok {
 			head = -1
@@ -518,6 +523,21 @@ func (es *graphEncodeState) ptrTarget(p unsafe.Pointer, ti *typeInfo) int32 {
 	return tid
 }
 
+// extendArray extends a live array in place when the new suffix doesn't
+// overlap another object. Its existing targets, chunks, and coverage stay valid.
+func (es *graphEncodeState) extendArray(obj int32, count, end uintptr) bool {
+	o := es.obj(obj)
+	if len(es.query(o.end, end)) != 0 {
+		return false
+	}
+	// Existing entries read the object's end from the object table. Add only
+	// blocks the object did not previously occupy.
+	lastBlock := (o.end - 1) >> blockShift
+	o.n, o.end = count, end
+	es.indexFrom(obj, lastBlock+1)
+	return true
+}
+
 // sliceTarget returns the target for the data of a slice of elements of type
 // elem, and ensures that its elements are encoded.
 //
@@ -531,8 +551,13 @@ func (es *graphEncodeState) sliceTarget(dataPtr unsafe.Pointer, elem *typeInfo, 
 		// Fast path: the slice is within the object of an existing target.
 		r, off := es.root(es.target(tid).obj)
 		off += es.target(tid).off
-		if o := es.obj(r); o.addr+off+capacity*esz <= o.end {
+		o := es.obj(r)
+		if o.addr+off+capacity*esz <= o.end {
 			es.coverSliceInArray(r, off, elem, length, capacity)
+			return tid
+		}
+		if off == 0 && o.isArray && o.ti == elem && es.extendArray(r, capacity, end) {
+			es.cover(r, 0, length)
 			return tid
 		}
 	}
