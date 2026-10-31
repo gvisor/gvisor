@@ -20,6 +20,7 @@
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
@@ -59,13 +60,18 @@ std::string PrintClockId(::testing::TestParamInfo<clockid_t> info) {
   }
 }
 
+bool IsReferenceClockMode() {
+  const char* clock_source = getenv("GVISOR_CLOCK_SOURCE");
+  return clock_source != nullptr && strcmp(clock_source, "reference") == 0;
+}
+
 class MonotonicVDSOClockTest : public ::testing::TestWithParam<clockid_t> {};
 
 TEST_P(MonotonicVDSOClockTest, IsCorrect) {
-  // The VDSO implementation of clock_gettime() uses the TSC. On KVM, sentry and
+  // Calibrated VDSO clocks use the TSC. On KVM, Sentry and
   // application TSCs can be very desynchronized; see
   // sentry/platform/kvm/kvm.vCPU.setSystemTime().
-  SKIP_IF(GvisorPlatform() == Platform::kKVM);
+  SKIP_IF(GvisorPlatform() == Platform::kKVM && !IsReferenceClockMode());
 
   // Check that when we alternate readings from the clock_gettime syscall and
   // the VDSO's implementation, we observe the combined sequence as being
@@ -181,6 +187,9 @@ TEST(VDSOClockTest, NoSyscall) {
   // On Linux, whether the VDSO makes a system call depends on the host's clock
   // source.
   SKIP_IF(!IsRunningOnGvisor());
+
+  // Reference clocks intentionally use the syscall fallback.
+  SKIP_IF(IsReferenceClockMode());
 
   // Call the VDSO directly, since libc may not use it (e.g. static glibc before
   // 2.31).

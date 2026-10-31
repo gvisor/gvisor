@@ -18,6 +18,7 @@ import (
 	"errors"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 )
 
@@ -248,8 +249,8 @@ func (sc syscallTSCReferenceClocks) Sample(c ClockID) (sample, error) {
 // +checkescape
 func clockGettime(c ClockID) (ReferenceNS, error) {
 	var ts unix.Timespec
-
-	vdsoClockGettime(c, &ts)
-
+	if ret := vdsoClockGettime(c, &ts); ret != 0 {
+		return 0, linuxerr.ErrorFromUnix(unix.Errno(-ret))
+	}
 	return ReferenceNS(ts.Nano()), nil
 }
