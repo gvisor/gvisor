@@ -16,9 +16,11 @@
 package uds
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -43,24 +45,33 @@ func doEcho(s *unet.Socket) error {
 	return nil
 }
 
-// createEchoServer creates a socket that echoes back anything received.
-func createEchoServer(path string, protocol int) (cleanup func(), err error) {
+// createBoundSocket returns the file descriptor of a new Unix socket that is
+// bound to path.
+func createBoundSocket(path string, protocol int) (int, error) {
 	fd, err := unix.Socket(unix.AF_UNIX, protocol, 0)
 	if err != nil {
-		return nil, fmt.Errorf("error creating echo(%d) socket: %v", protocol, err)
+		return -1, fmt.Errorf("socket: %w", err)
 	}
-
 	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: path}); err != nil {
-		return nil, fmt.Errorf("error binding echo(%d) socket: %v", protocol, err)
+		return -1, errors.Join(fmt.Errorf("bind: %w", err), unix.Close(fd))
+	}
+	return fd, nil
+}
+
+// createEchoServer creates a socket that echoes back anything received.
+func createEchoServer(path string, protocol int) (cleanup func(), err error) {
+	fd, err := createBoundSocket(path, protocol)
+	if err != nil {
+		return nil, fmt.Errorf("error creating echo(%d) socket: %w", protocol, err)
 	}
 
 	if err := unix.Listen(fd, 0); err != nil {
-		return nil, fmt.Errorf("error listening echo(%d) socket: %v", protocol, err)
+		return nil, errors.Join(fmt.Errorf("error listening echo(%d) socket: %w", protocol, err), unix.Close(fd))
 	}
 
 	server, err := unet.NewServerSocket(fd)
 	if err != nil {
-		return nil, fmt.Errorf("error creating echo(%d) unet socket: %v", protocol, err)
+		return nil, errors.Join(fmt.Errorf("error creating echo(%d) unet socket: %w", protocol, err), unix.Close(fd))
 	}
 
 	acceptAndEchoOne := func() error {
@@ -162,13 +173,9 @@ func createEchoClient(path string, protocol int) (cleanup func(), err error) {
 //
 // Only relevant for stream, seqpacket sockets.
 func createNonListeningSocket(path string, protocol int) (cleanup func(), err error) {
-	fd, err := unix.Socket(unix.AF_UNIX, protocol, 0)
+	fd, err := createBoundSocket(path, protocol)
 	if err != nil {
-		return nil, fmt.Errorf("error creating nonlistening(%d) socket: %v", protocol, err)
-	}
-
-	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: path}); err != nil {
-		return nil, fmt.Errorf("error binding nonlistening(%d) socket: %v", protocol, err)
+		return nil, fmt.Errorf("error creating nonlistening(%d) socket: %w", protocol, err)
 	}
 
 	cleanup = func() {
@@ -180,22 +187,72 @@ func createNonListeningSocket(path string, protocol int) (cleanup func(), err er
 	return cleanup, nil
 }
 
+// createGatedDatagram creates a datagram socket that is read only on request. A
+// request is a byte count sent over a control stream, and the reply is that many
+// bytes from the queued datagrams. Reading the reply confirms that the host has
+// drained those datagrams.
+func createGatedDatagram(path string, _ int) (func(), error) {
+	data, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		return nil, fmt.Errorf("error creating gated datagram socket: %w", err)
+	}
+	cu := cleanup.Make(func() {
+		if err := data.Close(); err != nil {
+			log.Warningf("Failed to close gated datagram socket: %v", err)
+		}
+	})
+	defer cu.Clean()
+
+	control, err := net.Listen("unix", path+"-drain")
+	if err != nil {
+		return nil, fmt.Errorf("error creating gated datagram control socket: %w", err)
+	}
+	cu.Add(func() {
+		if err := control.Close(); err != nil {
+			log.Warningf("Failed to close gated datagram control socket: %v", err)
+		}
+	})
+
+	drain := func(conn net.Conn) (err error) {
+		defer func() { err = errors.Join(err, conn.Close()) }()
+		var count uint32
+		if err := binary.Read(conn, binary.BigEndian, &count); err != nil {
+			return fmt.Errorf("failed to read the byte count: %w", err)
+		}
+		if _, err := io.CopyN(conn, data, int64(count)); err != nil {
+			return fmt.Errorf("failed to send the queued datagrams: %w", err)
+		}
+		return nil
+	}
+
+	go func() {
+		for {
+			conn, err := control.Accept()
+			if err != nil {
+				log.Warningf("Failed to accept a gated datagram control connection: %v", err)
+				return
+			}
+			if err := drain(conn); err != nil {
+				log.Warningf("Failed to drain the gated datagram socket: %v", err)
+			}
+		}
+	}()
+
+	return cu.Release(), nil
+}
+
 // createNullSocket creates a socket that reads anything received.
 //
 // Only works for dgram sockets.
 func createNullSocket(path string, protocol int) (cleanup func(), err error) {
-	fd, err := unix.Socket(unix.AF_UNIX, protocol, 0)
+	fd, err := createBoundSocket(path, protocol)
 	if err != nil {
-		return nil, fmt.Errorf("error creating null(%d) socket: %v", protocol, err)
-	}
-
-	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: path}); err != nil {
-		return nil, fmt.Errorf("error binding null(%d) socket: %v", protocol, err)
+		return nil, fmt.Errorf("error creating null(%d) socket: %w", protocol, err)
 	}
 
 	s, err := unet.NewSocket(fd)
 	if err != nil {
-		return nil, fmt.Errorf("error creating null(%d) unet socket: %v", protocol, err)
+		return nil, errors.Join(fmt.Errorf("error creating null(%d) unet socket: %w", protocol, err), unix.Close(fd))
 	}
 
 	go func() {
@@ -368,6 +425,7 @@ func createSocketTree(baseDir string, specs []socketCreatorSpec) (string, func()
 //   - /stream/nonlistening
 //   - /seqpacket/echo
 //   - /seqpacket/nonlistening
+//   - /dgram/gated (drained by /dgram/gated-drain)
 //   - /dgram/null
 func CreateBoundUDSTree(baseDir string) (string, func(), error) {
 	return createSocketTree(baseDir, []socketCreatorSpec{
@@ -392,7 +450,8 @@ func CreateBoundUDSTree(baseDir string) (string, func(), error) {
 			protocol: unix.SOCK_DGRAM,
 			name:     "dgram",
 			sockets: map[string]socketCreator{
-				"null": createNullSocket,
+				"gated": createGatedDatagram,
+				"null":  createNullSocket,
 			},
 		},
 	})
