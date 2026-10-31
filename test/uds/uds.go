@@ -16,9 +16,11 @@
 package uds
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -178,6 +180,60 @@ func createNonListeningSocket(path string, protocol int) (cleanup func(), err er
 	}
 
 	return cleanup, nil
+}
+
+// createGatedDatagram creates a datagram socket that is read only on request. A
+// request is a byte count sent over a control stream, and the reply is that many
+// bytes from the queued datagrams. Reading the reply confirms that the host has
+// drained those datagrams.
+func createGatedDatagram(path string, _ int) (func(), error) {
+	data, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		return nil, fmt.Errorf("error creating gated datagram socket: %w", err)
+	}
+	cu := cleanup.Make(func() {
+		if err := data.Close(); err != nil {
+			log.Warningf("Failed to close gated datagram socket: %v", err)
+		}
+	})
+	defer cu.Clean()
+
+	control, err := net.Listen("unix", path+"-drain")
+	if err != nil {
+		return nil, fmt.Errorf("error creating gated datagram control socket: %w", err)
+	}
+	cu.Add(func() {
+		if err := control.Close(); err != nil {
+			log.Warningf("Failed to close gated datagram control socket: %v", err)
+		}
+	})
+
+	drain := func(conn net.Conn) (err error) {
+		defer func() { err = errors.Join(err, conn.Close()) }()
+		var count uint32
+		if err := binary.Read(conn, binary.BigEndian, &count); err != nil {
+			return fmt.Errorf("failed to read the byte count: %w", err)
+		}
+		if _, err := io.CopyN(conn, data, int64(count)); err != nil {
+			return fmt.Errorf("failed to send the queued datagrams: %w", err)
+		}
+		return nil
+	}
+
+	go func() {
+		for {
+			conn, err := control.Accept()
+			if err != nil {
+				log.Warningf("Failed to accept a gated datagram control connection: %v", err)
+				return
+			}
+			if err := drain(conn); err != nil {
+				log.Warningf("Failed to drain the gated datagram socket: %v", err)
+			}
+		}
+	}()
+
+	return cu.Release(), nil
 }
 
 // createNullSocket creates a socket that reads anything received.
@@ -368,6 +424,7 @@ func createSocketTree(baseDir string, specs []socketCreatorSpec) (string, func()
 //   - /stream/nonlistening
 //   - /seqpacket/echo
 //   - /seqpacket/nonlistening
+//   - /dgram/gated (drained by /dgram/gated-drain)
 //   - /dgram/null
 func CreateBoundUDSTree(baseDir string) (string, func(), error) {
 	return createSocketTree(baseDir, []socketCreatorSpec{
@@ -392,7 +449,8 @@ func CreateBoundUDSTree(baseDir string) (string, func(), error) {
 			protocol: unix.SOCK_DGRAM,
 			name:     "dgram",
 			sockets: map[string]socketCreator{
-				"null": createNullSocket,
+				"gated": createGatedDatagram,
+				"null":  createNullSocket,
 			},
 		},
 	})
