@@ -55,6 +55,7 @@ var (
 	oneSandbox         = flag.Bool("one-sandbox", false, "run all test cases in one sandbox")
 	strace             = flag.Bool("strace", false, "enable strace logs")
 	platform           = flag.String("platform", "ptrace", "platform to run on")
+	clockSource        = flag.String("clock-source", "", "runsc clock source (empty uses the runtime default)")
 	platformSupport    = flag.String("platform-support", "", "String passed to the test as GVISOR_PLATFORM_SUPPORT environment variable. Used to determine which syscall tests are expected to work with the current platform.")
 	network            = flag.String("network", "none", "network stack to run on (sandbox, host, none)")
 	limitPorts         = flag.Bool("limit-ephemeral-ports", false, "constrain the private network namespace's ephemeral port range for exhaustion tests")
@@ -435,6 +436,10 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		"-gvisor-gro",
 		"-host-settings=check_mandatory",
 		"-allow-suid",
+	}
+
+	if *clockSource != "" {
+		args = append(args, "-clock-source="+*clockSource)
 	}
 
 	if *network == "host" && !testutil.TestEnvSupportsNetAdmin {
@@ -1073,16 +1078,26 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	}
 
 	// Set environment variables that indicate we are running in gVisor with
-	// the given platform, network, and filesystem stack.
+	// the given platform, clock source, network, and filesystem stack.
 	const (
 		platformVar = "TEST_ON_GVISOR"
 		networkVar  = "GVISOR_NETWORK"
 		runtimeVar  = "GVISOR_RUNTIME"
+		clockVar    = "GVISOR_CLOCK_SOURCE"
 		ioUringVar  = "IOURING_ENABLED"
 		fuseVar     = "GVISOR_FUSE_TEST"
 		saveVar     = "GVISOR_SAVE_TEST"
 	)
-	env := append(os.Environ(), platformVar+"="+*platform, networkVar+"="+*network, runtimeVar+"=runsc")
+	guestClockSource := *clockSource
+	if guestClockSource == "" {
+		guestClockSource = "calibrated"
+	}
+	env := append(filterEnv(os.Environ(), []string{clockVar}),
+		platformVar+"="+*platform,
+		networkVar+"="+*network,
+		runtimeVar+"=runsc",
+		clockVar+"="+guestClockSource,
+	)
 	env = addHostKernelVersionEnv(env)
 	if *platformSupport != "" {
 		env = append(env, fmt.Sprintf("%s=%s", platformSupportEnvVar, *platformSupport))
