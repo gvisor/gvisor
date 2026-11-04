@@ -92,9 +92,19 @@ include tools/images.mk
 #
 # This file should define the basic "build", "test", "run" and "sudo" rules, in
 # addition to the $(BRANCH_NAME) and $(BUILD_ROOTS) variables.
+image_list_goals := list-all-images list-all-test-images list-cpu-images list-gpu-images
+image_check_goals := test-all-test-images test-cpu-images test-gpu-images
+image_check_bazel_images := $(filter $(BAZEL_COPY_IMAGES), \
+  $(if $(filter test-all-test-images,$(MAKECMDGOALS)),$(SHARDED_ALL_IMAGES)) \
+  $(if $(filter test-cpu-images,$(MAKECMDGOALS)),$(SHARDED_CPU_IMAGES)) \
+  $(if $(filter test-gpu-images,$(MAKECMDGOALS)),$(SHARDED_GPU_IMAGES)))
+image_goals_need_bazel := $(strip \
+  $(filter-out $(image_list_goals) $(image_check_goals),$(or $(MAKECMDGOALS),default)) \
+  $(image_check_bazel_images))
 ifneq (,$(wildcard tools/google.mk))
 include tools/google.mk
-else
+# Start the shared builder before parallel image checks need Bazel contexts.
+else ifneq (,$(image_goals_need_bazel))
 include tools/bazel.mk
 endif
 
