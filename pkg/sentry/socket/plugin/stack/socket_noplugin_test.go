@@ -19,6 +19,7 @@ package stack
 import (
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -50,5 +51,15 @@ func TestReadinessFallback(t *testing.T) {
 			}()
 			s.Readiness(tc.mask)
 		})
+	}
+}
+
+func TestStackUnprivilegedPortStart(t *testing.T) {
+	var s Stack
+	if got := s.UnprivilegedPortStart(); got != 1024 {
+		t.Errorf("UnprivilegedPortStart() = %d, want 1024", got)
+	}
+	if err := s.SetUnprivilegedPortStart(0); err != linuxerr.EACCES {
+		t.Errorf("SetUnprivilegedPortStart(0) = %v, want %v", err, linuxerr.EACCES)
 	}
 }

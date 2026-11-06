@@ -16,6 +16,8 @@ package proc
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -266,6 +268,27 @@ func TestParseInt32Vec(t *testing.T) {
 			n, err := ParseInt32Vec(ctx, usermem.BytesIOSequence(test.src), test.buf)
 			if !slices.Equal(test.buf, test.expectedBuf) || n != test.expectedBytes {
 				t.Errorf("ParseInt32Vec(ctx, %v, %v) returns %v, %v, result buffer is %v; expected: %v, %v", test.src, originalBuf, n, err, test.buf, test.expectedBuf, test.expectedBytes)
+			}
+		})
+	}
+}
+
+func TestSetNetIPv4SysctlUnprivilegedPortStart(t *testing.T) {
+	for _, tc := range []struct {
+		val     string
+		wantErr error
+	}{
+		{val: "80"},
+		{val: " 80 \n"},
+		{val: "80 90", wantErr: io.ErrShortWrite},
+		{val: "80\nx", wantErr: io.ErrShortWrite},
+		{val: "x", wantErr: linuxerr.EINVAL},
+	} {
+		t.Run(tc.val, func(t *testing.T) {
+			s := inet.NewTestStack()
+			s.UnprivilegedPortStartValue = 1024
+			if err := SetNetIPv4Sysctl(contexttest.Context(t), s, "ip_unprivileged_port_start", tc.val); !errors.Is(err, tc.wantErr) {
+				t.Errorf("SetNetIPv4Sysctl(%q) = %v, want %v", tc.val, err, tc.wantErr)
 			}
 		})
 	}

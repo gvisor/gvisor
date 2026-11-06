@@ -94,6 +94,16 @@ func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool {
 	return false
 }
 
+// UnprivilegedPortStart implements inet.Stack.UnprivilegedPortStart.
+func (*Stack) UnprivilegedPortStart() uint16 {
+	return 1024
+}
+
+// SetUnprivilegedPortStart implements inet.Stack.SetUnprivilegedPortStart.
+func (*Stack) SetUnprivilegedPortStart(uint16) error {
+	return linuxerr.EACCES
+}
+
 // EnableSaveRestore implements inet.Stack.EnableSaveRestore.
 func (*Stack) EnableSaveRestore() error {
 	return fmt.Errorf("s/r is not supported for plugin stack")
