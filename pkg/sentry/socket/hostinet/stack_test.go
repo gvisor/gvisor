@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
 
 func TestRestoreListenersContinuesAfterFailure(t *testing.T) {
@@ -117,6 +118,8 @@ func TestResetConfigTransfersHostState(t *testing.T) {
 		tcpSendBufSize:        inet.TCPBufferSize{Min: 4, Default: 5, Max: 6},
 		portRange:             [2]uint16{32768, 60999},
 		unprivilegedPortStart: 1024,
+		pingGroupLow:          1,
+		pingGroupHigh:         0,
 		allowRawSockets:       true,
 	}
 	restored.ResetConfig()
@@ -137,13 +140,17 @@ func TestResetConfigTransfersHostState(t *testing.T) {
 	}
 	ports := [2]uint16{40000, 40050}
 	const wantPortStart uint16 = 80
-	restored.SetHostConfig(devFile, snmpFile, ports, wantPortStart)
+	wantPingGroup := [2]auth.KGID{100, 200}
+	restored.SetHostConfig(devFile, snmpFile, ports, wantPortStart, wantPingGroup)
 	start, end := restored.PortRange()
 	if got, want := [2]uint16{start, end}, ports; got != want {
 		t.Errorf("PortRange: got %v, want %v", got, want)
 	}
 	if got := restored.UnprivilegedPortStart(); got != wantPortStart {
 		t.Errorf("UnprivilegedPortStart: got %d, want %d", got, wantPortStart)
+	}
+	if low, high := restored.PingGroupRange(); [2]auth.KGID{low, high} != wantPingGroup {
+		t.Errorf("PingGroupRange: got (%d, %d), want %v", low, high, wantPingGroup)
 	}
 
 	if restored.netDevFile != devFile {

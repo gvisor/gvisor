@@ -63,3 +63,13 @@ func TestStackUnprivilegedPortStart(t *testing.T) {
 		t.Errorf("SetUnprivilegedPortStart(0) = %v, want %v", err, linuxerr.EACCES)
 	}
 }
+
+func TestStackPingGroupRange(t *testing.T) {
+	var s Stack
+	if low, high := s.PingGroupRange(); low != 1 || high != 0 {
+		t.Errorf("PingGroupRange() = (%d, %d), want (1, 0)", low, high)
+	}
+	if err := s.SetPingGroupRange(0, 0); err != linuxerr.EACCES {
+		t.Errorf("SetPingGroupRange(0, 0) = %v, want %v", err, linuxerr.EACCES)
+	}
+}

@@ -350,6 +350,23 @@ func isASCIIWhitespace(b byte) bool {
 //
 // Preconditions: Same as CopyInVec.
 func CopyInt32StringsInVec(ctx context.Context, uio IO, ars hostarch.AddrRangeSeq, dsts []int32, opts IOOpts) (int64, error) {
+	return copyIntStringsInVec(ctx, uio, ars, dsts, opts, func(s string) (int32, error) {
+		val, err := strconv.ParseInt(s, 10, 32)
+		return int32(val), err
+	})
+}
+
+// CopyUint64StringsInVec is equivalent to CopyInt32StringsInVec, but parses
+// unsigned 64-bit decimal values.
+//
+// Preconditions: Same as CopyInVec.
+func CopyUint64StringsInVec(ctx context.Context, uio IO, ars hostarch.AddrRangeSeq, dsts []uint64, opts IOOpts) (int64, error) {
+	return copyIntStringsInVec(ctx, uio, ars, dsts, opts, func(s string) (uint64, error) {
+		return strconv.ParseUint(s, 10, 64)
+	})
+}
+
+func copyIntStringsInVec[T ~int32 | ~uint64](ctx context.Context, uio IO, ars hostarch.AddrRangeSeq, dsts []T, opts IOOpts, parse func(string) (T, error)) (int64, error) {
 	if len(dsts) == 0 {
 		return 0, nil
 	}
@@ -375,11 +392,11 @@ func CopyInt32StringsInVec(ctx context.Context, uio IO, ars hostarch.AddrRangeSe
 		}
 
 		// Parse a single value.
-		val, err := strconv.ParseInt(string(buf[i:nextI]), 10, 32)
+		val, err := parse(string(buf[i:nextI]))
 		if err != nil {
 			return int64(i), linuxerr.EINVAL
 		}
-		dsts[j] = int32(val)
+		dsts[j] = val
 
 		i = nextI
 	}

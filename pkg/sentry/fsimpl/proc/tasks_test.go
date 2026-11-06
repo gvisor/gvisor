@@ -1023,30 +1023,34 @@ func TestNetnsSysctlInodeOwnership(t *testing.T) {
 		t.Fatalf("MountAt(/child_proc): %v", err)
 	}
 
-	const sysctlPath = "/child_proc/sys/net/ipv4/ip_unprivileged_port_start"
-	stat, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(sysctlPath), &vfs.StatOptions{Mask: linux.STATX_UID | linux.STATX_GID})
-	if err != nil {
-		t.Fatalf("StatAt(%q): %v", sysctlPath, err)
-	}
-	if stat.UID != uint32(auth.RootKUID) || stat.GID != uint32(auth.RootKGID) {
-		t.Errorf("%s owner = (%d, %d), want (%d, %d)", sysctlPath, stat.UID, stat.GID, auth.RootKUID, auth.RootKGID)
-	}
+	for _, sysctlPath := range []string{
+		"/child_proc/sys/net/ipv4/ip_unprivileged_port_start",
+		"/child_proc/sys/net/ipv4/ping_group_range",
+	} {
+		stat, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(sysctlPath), &vfs.StatOptions{Mask: linux.STATX_UID | linux.STATX_GID})
+		if err != nil {
+			t.Fatalf("StatAt(%q): %v", sysctlPath, err)
+		}
+		if stat.UID != uint32(auth.RootKUID) || stat.GID != uint32(auth.RootKGID) {
+			t.Errorf("%s owner = (%d, %d), want (%d, %d)", sysctlPath, stat.UID, stat.GID, auth.RootKUID, auth.RootKGID)
+		}
 
-	// childCreds is root in childUserNS (KUID 1000) and has no capabilities in
-	// the root network namespace's user namespace, so writing must fail.
-	fd, err := s.VFS.OpenAt(childTask, childCreds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_WRONLY})
-	if err == nil {
-		fd.DecRef(s.Ctx)
-	}
-	if !linuxerr.Equals(linuxerr.EACCES, err) {
-		t.Errorf("OpenAt(%q, O_WRONLY) = %v, want EACCES", sysctlPath, err)
-	}
+		// childCreds is root in childUserNS (KUID 1000) and has no capabilities in
+		// the root network namespace's user namespace, so writing must fail.
+		fd, err := s.VFS.OpenAt(childTask, childCreds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+		if err == nil {
+			fd.DecRef(s.Ctx)
+		}
+		if !linuxerr.Equals(linuxerr.EACCES, err) {
+			t.Errorf("OpenAt(%q, O_WRONLY) = %v, want EACCES", sysctlPath, err)
+		}
 
-	roFD, err := s.VFS.OpenAt(childTask, childCreds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDONLY})
-	if err != nil {
-		t.Fatalf("OpenAt(%q, O_RDONLY): %v", sysctlPath, err)
+		roFD, err := s.VFS.OpenAt(childTask, childCreds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(%q, O_RDONLY): %v", sysctlPath, err)
+		}
+		roFD.DecRef(s.Ctx)
 	}
-	roFD.DecRef(s.Ctx)
 }
 
 // TestNetnsSysctlRefLifetime checks that opening a netns sysctl file holds a

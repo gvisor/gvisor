@@ -16,6 +16,7 @@ package usermem
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -277,6 +278,68 @@ func TestCopyInt32StringsInVecRequiresOneValidValue(t *testing.T) {
 			}
 			if !slices.Equal(dsts, initial) {
 				t.Errorf("dsts: got %v, wanted %v", dsts, initial)
+			}
+		})
+	}
+}
+
+func TestCopyUint64StringsInVec(t *testing.T) {
+	for _, test := range []struct {
+		str     string
+		n       int
+		initial []uint64
+		final   []uint64
+		wantErr error
+	}{
+		{
+			str:     "0 4294967294\n",
+			n:       len("0 4294967294\n"),
+			initial: []uint64{1, 0},
+			final:   []uint64{0, 4294967294},
+		},
+		{
+			str:     "18446744073709551615",
+			n:       len("18446744073709551615"),
+			initial: []uint64{1, 2},
+			final:   []uint64{^uint64(0), 2},
+		},
+		{
+			str:     " 10\t20 extra\n",
+			n:       len(" 10\t20 "),
+			initial: []uint64{1, 2},
+			final:   []uint64{10, 20},
+		},
+		{
+			str:     "-1",
+			n:       0,
+			initial: []uint64{1, 2},
+			final:   []uint64{1, 2},
+			wantErr: linuxerr.EINVAL,
+		},
+		{
+			str:     "18446744073709551616",
+			n:       0,
+			initial: []uint64{1, 2},
+			final:   []uint64{1, 2},
+			wantErr: linuxerr.EINVAL,
+		},
+		{
+			str:     "  \n",
+			n:       3,
+			initial: []uint64{1, 2},
+			final:   []uint64{1, 2},
+			wantErr: linuxerr.EINVAL,
+		},
+	} {
+		t.Run(fmt.Sprintf("%q", test.str), func(t *testing.T) {
+			src := BytesIOSequence([]byte(test.str))
+			dsts := append([]uint64(nil), test.initial...)
+			n, err := CopyUint64StringsInVec(newContext(), src.IO, src.Addrs, dsts, src.Opts)
+			if n != int64(test.n) || !errors.Is(err, test.wantErr) {
+				t.Errorf("CopyUint64StringsInVec: got (%d, %v), wanted (%d, %v)", n, err, test.n, test.wantErr)
+			}
+			if !slices.Equal(dsts, test.final) {
+				t.Errorf("dsts: got %v, wanted %v", dsts, test.final)
 			}
 		})
 	}

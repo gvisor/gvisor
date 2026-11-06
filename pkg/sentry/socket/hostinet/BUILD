@@ -13,6 +13,7 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/sentry/inet",
+        "//pkg/sentry/kernel/auth",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -49,6 +50,7 @@ go_library(
         "//pkg/sentry/hostfd",
         "//pkg/sentry/inet",
         "//pkg/sentry/kernel",
+        "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",
         "//pkg/sentry/socket",
         "//pkg/sentry/socket/control",
