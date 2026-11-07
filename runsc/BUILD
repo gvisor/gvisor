@@ -96,6 +96,8 @@ deps_test(
         "//pkg/sentry/hostmm",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/limits",
+        "//pkg/sentry/pgalloc:pgalloc_metadata_go_proto",
+        "//pkg/sentry/pgalloc/metadata",
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/seccheck",
         "//pkg/sentry/seccheck/points:points_go_proto",

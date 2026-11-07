@@ -31,26 +31,34 @@ import (
 // Since streams don't describe the types of fields, they can only be printed
 // by the binary that saved them. Objects are decoded without running their
 // load callbacks.
-func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error) {
+func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) error {
+	_, _, err := PrintGraphRoot(w, data, graph, asHTML, "", "")
+	return err
+}
+
+// PrintGraphRoot also reports the registered root type and the length of its
+// requested slice field. The length is -1 if that field is unavailable.
+func PrintGraphRoot(w io.Writer, data []byte, graph uint64, asHTML bool, sliceRoot, sliceField string) (rootName string, sliceLen int64, err error) {
+	sliceLen = -1
 	defer recoverState(&err)
 	ds := graphDecodeState{ctx: context.Background(), in: decBuf{b: data}, noCallbacks: true}
 	d := &ds.in
 	if magic := d.uint32(); magic != streamMagic {
-		return stateError(fmt.Errorf("invalid stream: bad magic %#x", magic))
+		return "", -1, stateError(fmt.Errorf("invalid stream: bad magic %#x", magic))
 	}
 	if f := d.uint64(); f != schemaFingerprint() {
-		return stateError(fmt.Errorf("the state was saved by a binary with different types"))
+		return "", -1, stateError(fmt.Errorf("the state was saved by a binary with different types"))
 	}
 	ds.readTypes()
 	// Peek at the root type to allocate the root.
 	pos := d.pos
 	d.count(1)
 	if d.byte()&^objInexact != objKindValue {
-		return stateError(fmt.Errorf("invalid root object"))
+		return "", -1, stateError(fmt.Errorf("invalid root object"))
 	}
 	rootType := ds.typeAt(d.uvarint())
 	if uint64(rootType.size) > maxDecodeObjectBytes {
-		return stateError(fmt.Errorf("root object %v (%d bytes) exceeds limit", rootType.typ, rootType.size))
+		return "", -1, stateError(fmt.Errorf("root object %v (%d bytes) exceeds limit", rootType.typ, rootType.size))
 	}
 	d.pos = pos
 	root := reflect.New(rootType.typ).UnsafePointer()
@@ -58,7 +66,7 @@ func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error)
 	ds.readTargets()
 	ds.decodeObjects()
 	if d.pos != len(d.b) {
-		return stateError(fmt.Errorf("%d bytes of trailing data", len(d.b)-d.pos))
+		return "", -1, stateError(fmt.Errorf("%d bytes of trailing data", len(d.b)-d.pos))
 	}
 
 	p := printer{w: w, ds: &ds, graph: int(graph), html: asHTML}
@@ -67,20 +75,27 @@ func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error)
 		name := p.objName(i)
 		if asHTML {
 			if err := p.printf("<a name=\"%s\"></a>", name); err != nil {
-				return err
+				return "", -1, err
 			}
 		}
 		if err := p.printf("%s = ", name); err != nil {
-			return err
+			return "", -1, err
 		}
 		if err := p.object(&ds.objs[i]); err != nil {
-			return err
+			return "", -1, err
 		}
 		if err := p.write("\n"); err != nil {
-			return err
+			return "", -1, err
 		}
 	}
-	return nil
+	rootName = rootType.name
+	if sliceRoot != "" && rootName == sliceRoot && rootType.typ.Kind() == reflect.Struct {
+		field := reflect.NewAt(rootType.typ, root).Elem().FieldByName(sliceField)
+		if field.IsValid() && field.Kind() == reflect.Slice {
+			sliceLen = int64(field.Len())
+		}
+	}
+	return rootName, sliceLen, nil
 }
 
 // printer prints decoded objects.
