@@ -18,6 +18,7 @@ import (
 	"context"
 	"flag"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -28,9 +29,8 @@ func init() {
 	testbench.Initialize(flag.CommandLine)
 }
 
-// TestReduceRecvBuf tests that a packet within window is still dropped
-// if the available buffer space drops below the size of the incoming
-// segment.
+// TestReduceRecvBuf verifies that shrinking the buffer below the amount of
+// queued data can make the receiver drop a segment inside its advertised window.
 func TestReduceRecvBuf(t *testing.T) {
 	dut := testbench.NewDUT(t)
 	listenFd, remotePort := dut.CreateListener(t, unix.SOCK_STREAM, unix.IPPROTO_TCP, 1)
@@ -42,63 +42,42 @@ func TestReduceRecvBuf(t *testing.T) {
 	acceptFd, _ := dut.Accept(t, listenFd)
 	defer dut.Close(t, acceptFd)
 
-	// Set a small receive buffer for the test.
-	const rcvBufSz = 4096
-	dut.SetSockOptInt(t, acceptFd, unix.SOL_SOCKET, unix.SO_RCVBUF, rcvBufSz)
-
-	// Retrieve the actual buffer.
-	bufSz := dut.GetSockOptInt(t, acceptFd, unix.SOL_SOCKET, unix.SO_RCVBUF)
-
-	// Generate a payload of 1 more than the actual buffer size used by the
-	// DUT.
-	sampleData := testbench.GenerateRandomPayload(t, int(bufSz)+1)
-	// Send and receive sample data to the dut.
+	// Fill the socket at its original receive buffer size. Keep the data
+	// queued when reducing the receive buffer.
 	const pktSize = 1400
-	for payload := sampleData; len(payload) != 0; {
-		payloadBytes := pktSize
-		if l := len(payload); l < payloadBytes {
-			payloadBytes = l
-		}
-
-		conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck)}, []testbench.Layer{&testbench.Payload{Bytes: payload[:payloadBytes]}}...)
-		payload = payload[payloadBytes:]
+	const fillSize = 12 * pktSize
+	data := testbench.GenerateRandomPayload(t, fillSize+pktSize)
+	for off := 0; off < fillSize; off += pktSize {
+		conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck)}, &testbench.Payload{Bytes: data[off : off+pktSize]})
+	}
+	ack, err := conn.Expect(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck)}, 3*time.Second)
+	if err != nil {
+		t.Fatalf("waiting for ACK of the initial %d bytes: %v", fillSize, err)
+	}
+	if *ack.WindowSize < pktSize {
+		t.Fatalf("DUT advertised a %d-byte window, want room for a %d-byte segment", *ack.WindowSize, pktSize)
 	}
 
-	// First read should read < len(sampleData).
-	// Follow up with non-blocking reads to drain the receive buffer in case
-	// of partial reads.
-	var totalRead int
-	ret, _, err := dut.RecvWithErrno(context.Background(), t, acceptFd, int32(len(sampleData)), 0)
-	if ret == -1 {
-		t.Fatalf("dut.RecvWithErrno(ctx, t, %d, %d, 0) = %d,_, %s", acceptFd, int32(len(sampleData)), ret, err)
+	dut.SetSockOptInt(t, acceptFd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4096)
+	if size := dut.GetSockOptInt(t, acceptFd, unix.SOL_SOCKET, unix.SO_RCVBUF); size >= fillSize {
+		t.Fatalf("DUT receive buffer is %d bytes, want less than %d queued bytes", size, fillSize)
 	}
-	if ret == 0 {
-		t.Fatalf("dut.RecvWithErrno(ctx, t, %d, %d, 0) returned 0 bytes", acceptFd, int32(len(sampleData)))
-	}
-	totalRead += int(ret)
+	conn.Drain(t)
+	conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck)}, &testbench.Payload{Bytes: data[fillSize:]})
 
-	for totalRead < len(sampleData) {
-		ret, _, err := dut.RecvWithErrno(context.Background(), t, acceptFd, int32(len(sampleData)-totalRead), unix.MSG_DONTWAIT)
-		if ret == -1 {
-			if err == unix.EAGAIN {
-				break
-			}
-			t.Fatalf("dut.RecvWithErrno(ctx, t, %d, %d, unix.MSG_DONTWAIT) failed: %s", acceptFd, int32(len(sampleData)-totalRead), err)
-		}
-		if ret == 0 {
-			t.Fatalf("dut.RecvWithErrno(ctx, t, %d, %d, unix.MSG_DONTWAIT) returned 0 bytes", acceptFd, int32(len(sampleData)-totalRead))
-		}
-		totalRead += int(ret)
+	// A full receive buffer can silently drop data. Send an empty probe
+	// one byte before the next expected sequence to elicit an ACK.
+	conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), SeqNum: testbench.Uint32(*ack.AckNum - 1)})
+	if _, err := conn.Expect(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: ack.AckNum}, 3*time.Second); err != nil {
+		t.Fatalf("waiting for an unchanged ACK after reducing the receive buffer: %v", err)
 	}
 
-	if totalRead == len(sampleData) {
-		t.Fatalf("Read total of %d bytes, same as sampleData length %d, expected less data to be received", totalRead, len(sampleData))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if n, _, err := dut.RecvWithErrno(ctx, t, acceptFd, fillSize, unix.MSG_WAITALL); n != fillSize {
+		t.Fatalf("recv returned %d bytes, want %d: %v", n, fillSize, err)
 	}
-
-	// Next read should return EAGAIN as the last segment should have been
-	// dropped due to it exceeding the receive buffer space available in the
-	// socket.
-	if ret, got, err := dut.RecvWithErrno(context.Background(), t, acceptFd, int32(len(sampleData)), unix.MSG_DONTWAIT); got != nil || ret != -1 || err != unix.EAGAIN {
-		t.Fatalf("expected no packets but got: %s", got)
+	if n, _, err := dut.RecvWithErrno(ctx, t, acceptFd, 1, unix.MSG_DONTWAIT); n != -1 || err != unix.EAGAIN {
+		t.Fatalf("recv after draining the buffer = %d, %v; want -1, EAGAIN", n, err)
 	}
 }
