@@ -5902,6 +5902,96 @@ PosixErrorOr<std::pair<int, int>> UpVethPair() {
   return std::make_pair(veth1, veth2);
 }
 
+// The parameter is the device that the socket is bound to, and the address of
+// that device.
+class TCPConnectBoundDeviceTest
+    : public ::testing::TestWithParam<std::pair<const char*, const char*>> {};
+
+TEST_P(TCPConnectBoundDeviceTest, UsesAddressOfBoundDevice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(IsRunningWithHostinet());
+  // Veth links are not savable.
+  const DisableSave ds;
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore_netns = Cleanup(
+      [&] { EXPECT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceeds()); });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+
+  // Both prefixes contain the peer, so both devices have a route to it.
+  const auto [veth1, veth2] = ASSERT_NO_ERRNO_AND_VALUE(UpVethPair());
+  FileDescriptor netlink =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const in_addr addr1 = {.s_addr = inet_addr("192.0.2.1")};
+  const in_addr addr2 = {.s_addr = inet_addr("192.0.2.129")};
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(netlink, veth1, AF_INET, /*prefixlen=*/24,
+                                   &addr1, sizeof(addr1)));
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(netlink, veth2, AF_INET, /*prefixlen=*/25,
+                                   &addr2, sizeof(addr2)));
+  const sockaddr_in peer = {
+      .sin_family = AF_INET,
+      .sin_port = htons(12345),
+      .sin_addr = {.s_addr = inet_addr("192.0.2.200")},
+  };
+
+  const auto [device, device_addr] = GetParam();
+  const FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+  ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, device,
+                         strlen(device) + 1),
+              SyscallSucceeds());
+  // A bind to the wildcard address reserves a port but selects no device.
+  sockaddr_in local = {.sin_family = AF_INET};
+  ASSERT_THAT(
+      bind(sock.get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)),
+      SyscallSucceeds());
+  // Nothing answers for the peer, but connect already selects the route, and
+  // the source address shows which one.
+  ASSERT_THAT(connect(sock.get(), reinterpret_cast<const sockaddr*>(&peer),
+                      sizeof(peer)),
+              SyscallFailsWithErrno(EINPROGRESS));
+  socklen_t len = sizeof(local);
+  ASSERT_THAT(
+      getsockname(sock.get(), reinterpret_cast<sockaddr*>(&local), &len),
+      SyscallSucceeds());
+  EXPECT_EQ(local.sin_addr.s_addr, inet_addr(device_addr));
+}
+
+INSTANTIATE_TEST_SUITE_P(NetlinkRouteTest, TCPConnectBoundDeviceTest,
+                         ::testing::Values(std::pair{"veth1", "192.0.2.1"},
+                                           std::pair{"veth2", "192.0.2.129"}));
+
+TEST(NetlinkRouteTest, TCPConnectScopeOfOtherDevice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(IsRunningWithHostinet());
+  // Veth links are not savable.
+  const DisableSave ds;
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore_netns = Cleanup(
+      [&] { EXPECT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceeds()); });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+
+  const auto [veth1, veth2] = ASSERT_NO_ERRNO_AND_VALUE(UpVethPair());
+  const FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+  constexpr char kDevice[] = "veth2";
+  ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kDevice,
+                         sizeof(kDevice)),
+              SyscallSucceeds());
+  sockaddr_in6 peer = {
+      .sin6_family = AF_INET6,
+      .sin6_port = htons(12345),
+      .sin6_scope_id = static_cast<uint32_t>(veth1),
+  };
+  ASSERT_EQ(inet_pton(AF_INET6, "fe80::1234", &peer.sin6_addr), 1);
+  EXPECT_THAT(connect(sock.get(), reinterpret_cast<const sockaddr*>(&peer),
+                      sizeof(peer)),
+              SyscallFailsWithErrno(EINVAL));
+}
+
 // A new route to a destination that already has a route through another
 // interface is announced without NLM_F_EXCL (fib_table_insert,
 // fib6_add_rt2node).
