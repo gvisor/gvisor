@@ -2052,6 +2052,125 @@ class FuseServerTest : public ::testing::Test {
   Cleanup mount_;
 };
 
+// An unsupported FUSE_OPEN of one file does not stop the requests for other
+// files and directories.
+TEST_F(FuseServerTest, RequestsAfterUnsupportedFileOpen) {
+  const DisableSave ds;
+  constexpr uint64_t kCreatedNode = 2;
+  constexpr uint64_t kOpenedNode = 3;
+  constexpr uint64_t kCreatedHandle = 0x12345678;
+  constexpr uint64_t kDirectoryHandle = 0x87654321;
+  ScopedThread client([&] {
+    FileDescriptor created = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(JoinPath(mount_point_.path(), "created"), O_CREAT | O_RDWR, 0644));
+    ASSERT_NO_ERRNO(Open(JoinPath(mount_point_.path(), "opened"), O_RDONLY));
+    EXPECT_THAT(fsync(created.get()), SyscallSucceeds());
+    EXPECT_THAT(close(created.release()), SyscallSucceeds());
+    ASSERT_NO_ERRNO(Open(mount_point_.path(), O_RDONLY | O_DIRECTORY));
+  });
+  // Abort pending client requests if the server fails before replying.
+  Cleanup abort([&] { fd_.reset(); });
+  bool file_open_unsupported = false;
+  bool opened_flushed = false;
+  bool created_synced = false;
+  bool created_flushed = false;
+  bool directory_opened = false;
+  while (true) {
+    SCOPED_TRACE(directory_opened ? "waiting for FUSE_RELEASEDIR"
+                                  : "opening files and directory");
+    FuseRequest req;
+    ASSERT_NO_FATAL_FAILURE(ReadFuseRequest(fd_.get(), &req));
+    const auto& in = *req.hdr();
+    switch (in.opcode) {
+      case FUSE_LOOKUP: {
+        if (absl::string_view(req.payload<char>()) == "created") {
+          ASSERT_NO_ERRNO(ReplyError(fd_.get(), in.unique, ENOENT));
+          break;
+        }
+        fuse_entry_out out = {
+            .nodeid = kOpenedNode, .generation = 1, .attr_valid = 1};
+        out.attr = {.ino = kOpenedNode, .mode = S_IFREG | 0644, .nlink = 1};
+        FuseRespond(fd_.get(), in.unique, &out, sizeof(out));
+        break;
+      }
+      case FUSE_CREATE: {
+        struct {
+          fuse_entry_out entry;
+          fuse_open_out open;
+        } out = {
+            .entry = {.nodeid = kCreatedNode, .generation = 1, .attr_valid = 1},
+            .open = {.fh = kCreatedHandle},
+        };
+        out.entry.attr = {
+            .ino = kCreatedNode, .mode = S_IFREG | 0644, .nlink = 1};
+        FuseRespond(fd_.get(), in.unique, &out, sizeof(out));
+        break;
+      }
+      case FUSE_GETATTR: {
+        fuse_attr_out out = {.attr_valid = 1};
+        out.attr = {.ino = in.nodeid,
+                    .mode = in.nodeid == FUSE_ROOT_ID ? S_IFDIR | 0755U
+                                                      : S_IFREG | 0644U,
+                    .nlink = 1};
+        FuseRespond(fd_.get(), in.unique, &out, sizeof(out));
+        break;
+      }
+      case FUSE_OPEN:
+        ASSERT_EQ(in.nodeid, kOpenedNode);
+        file_open_unsupported = true;
+        ASSERT_NO_ERRNO(ReplyError(fd_.get(), in.unique, ENOSYS));
+        break;
+      case FUSE_FSYNC:
+        ASSERT_TRUE(file_open_unsupported);
+        EXPECT_EQ(in.nodeid, kCreatedNode);
+        EXPECT_EQ(req.payload<fuse_fsync_in>()->fh, kCreatedHandle);
+        created_synced = true;
+        FuseRespond(fd_.get(), in.unique);
+        break;
+      case FUSE_FLUSH:
+        ASSERT_TRUE(file_open_unsupported);
+        if (in.nodeid == kOpenedNode) {
+          EXPECT_EQ(req.payload<fuse_flush_in>()->fh, uint64_t{0});
+          opened_flushed = true;
+        } else {
+          EXPECT_EQ(in.nodeid, kCreatedNode);
+          EXPECT_EQ(req.payload<fuse_flush_in>()->fh, kCreatedHandle);
+          created_flushed = true;
+        }
+        FuseRespond(fd_.get(), in.unique);
+        break;
+      case FUSE_RELEASE:
+        // Some Linux versions release the created file, but most do not.
+        EXPECT_FALSE(IsRunningOnGvisor());
+        EXPECT_EQ(in.nodeid, kCreatedNode);
+        FuseRespond(fd_.get(), in.unique);
+        break;
+      case FUSE_OPENDIR: {
+        ASSERT_TRUE(file_open_unsupported);
+        fuse_open_out out = {.fh = kDirectoryHandle};
+        FuseRespond(fd_.get(), in.unique, &out, sizeof(out));
+        directory_opened = true;
+        break;
+      }
+      case FUSE_RELEASEDIR:
+        ASSERT_TRUE(directory_opened);
+        ASSERT_EQ(in.nodeid, FUSE_ROOT_ID);
+        ASSERT_EQ(in.len, sizeof(in) + sizeof(fuse_release_in));
+        EXPECT_EQ(req.payload<fuse_release_in>()->fh, kDirectoryHandle);
+        FuseRespond(fd_.get(), in.unique);
+        EXPECT_TRUE(opened_flushed);
+        EXPECT_TRUE(created_synced);
+        EXPECT_TRUE(created_flushed);
+        return;
+      case FUSE_FORGET:
+        break;
+      default:
+        ASSERT_NO_ERRNO(ReplyError(fd_.get(), in.unique, ENOSYS));
+        break;
+    }
+  }
+}
+
 class FuseInterruptTest : public FuseServerTest {
  protected:
   void SetUp() override {
