@@ -38,6 +38,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/safecopy"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
@@ -724,24 +725,14 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 					}
 				}
 			}
-			if alloc.recycled {
-				// The contents of recycled waste pages are initially unknown, so we
-				// need to zero them. Zeroing also commits them unless it skips pages
-				// of a disk-backed file; commit those if the caller asked for
-				// AllocateAndCommit.
-				if !f.manuallyZero(fr) && opts.Mode == AllocateAndCommit {
-					if err := f.commitFile(fr); err != nil {
-						f.DecRef(fr)
-						return memmap.FileRange{}, err
-					}
+			if err := f.writeCommit(fr, alloc.recycled, needHugeTouch, opts.Mode == AllocateAndCommit); err != nil {
+				f.DecRef(fr)
+				if _, ok := err.(safecopy.BusError); ok {
+					// A fault backing our allocation is distinct from an
+					// error reading application data in ReaderFunc.
+					return memmap.FileRange{}, linuxerr.ENOMEM
 				}
-			} else if needHugeTouch {
-				// We only need to touch a single byte in each huge page.
-				f.forEachMappingSlice(fr, func(bs []byte) {
-					for i := 0; i < len(bs); i += int(hostarch.HugePageSize) {
-						bs[i] = 0
-					}
-				})
+				return memmap.FileRange{}, err
 			}
 		default:
 			panic(fmt.Sprintf("unknown AllocOpts.Mode %d", alloc.opts.Mode))
@@ -1154,6 +1145,52 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 	})
 }
 
+// writeCommit finishes the allocation of fr by writing to it through f's
+// mappings. It zeroes recycled pages. For other pages, it touches each huge page
+// if needHugeTouch or needCommit is true. If needCommit is true, all pages in fr
+// are committed when writeCommit returns nil.
+func (f *MemoryFile) writeCommit(fr memmap.FileRange, recycled, needHugeTouch, needCommit bool) error {
+	if recycled {
+		if err := f.manuallyZero(fr); err != nil {
+			return err
+		}
+		if !f.opts.DiskBackedFile {
+			// Writing all shmem pages commits them. Disk-backed files still
+			// require fallocate's storage reservation.
+			return nil
+		}
+	} else if needHugeTouch || needCommit {
+		// Population may skip short or unaligned ranges. Touch one byte per
+		// huge page through the advised mapping before fallocate chooses
+		// backing for the rest.
+		if err := f.touchHugePages(fr); err != nil {
+			return err
+		}
+	}
+	if !needCommit {
+		return nil
+	}
+	return f.commitFile(fr)
+}
+
+// touchHugePages writes a zero to one byte of each huge page in fr through f's
+// mappings.
+func (f *MemoryFile) touchHugePages(fr memmap.FileRange) error {
+	var touchErr error
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		bs := chunk.sliceAt(chunkFR)
+		for off := chunkFR.Start; off < chunkFR.End; off = hostarch.HugePageRoundDown(off) + uint64(hostarch.HugePageSize) {
+			i := off - chunkFR.Start
+			if _, err := safemem.Zero(safemem.BlockFromUnsafeSlice(bs[i : i+1])); err != nil {
+				touchErr = err
+				return false
+			}
+		}
+		return true
+	})
+	return touchErr
+}
+
 func (f *MemoryFile) commitFile(fr memmap.FileRange) error {
 	// "The default operation (i.e., mode is zero) of fallocate() allocates the
 	// disk space within the range specified by offset and len." - fallocate(2)
@@ -1175,22 +1212,20 @@ func (f *MemoryFile) decommitFile(fr memmap.FileRange) error {
 		int64(fr.Length()))
 }
 
-// manuallyZero zeroes the pages in fr through f's mappings. It returns false if
-// it skipped pages of a disk-backed file; see zeroDiskBacked.
-func (f *MemoryFile) manuallyZero(fr memmap.FileRange) bool {
-	wroteAll := true
+// manuallyZero zeroes the pages in fr through f's mappings.
+func (f *MemoryFile) manuallyZero(fr memmap.FileRange) error {
+	var zeroErr error
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		bs := chunk.sliceAt(chunkFR)
 		if f.opts.DiskBackedFile {
-			if !zeroDiskBacked(int(f.file.Fd()), chunkFR.Start, bs) {
-				wroteAll = false
-			}
-		} else {
-			clear(bs)
+			zeroDiskBacked(int(f.file.Fd()), chunkFR.Start, bs)
+		} else if _, err := safemem.Zero(safemem.BlockFromUnsafeSlice(bs)); err != nil {
+			zeroErr = err
+			return false
 		}
 		return true
 	})
-	return wroteAll
+	return zeroErr
 }
 
 // zeroDiskBacked zeroes bs, which maps the pages of the disk-backed file fd
@@ -1198,17 +1233,14 @@ func (f *MemoryFile) manuallyZero(fr memmap.FileRange) bool {
 // allocate disk space for it, for example because its filesystem is full.
 // Such pages are skipped if they already read as zero, as holes do. They are
 // read with pread(2) instead of through bs, since a read fault on a hole can
-// also allocate, for example on tmpfs. zeroDiskBacked returns false if it
-// skipped any pages, which then remain uncommitted.
-func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
-	wroteAll := true
+// also allocate, for example on tmpfs. Skipped pages remain uncommitted.
+func zeroDiskBacked(fd int, off uint64, bs []byte) {
 	for len(bs) != 0 {
-		n, err := safemem.ZeroSeq(safemem.BlockSeqOf(safemem.BlockFromUnsafeSlice(bs)))
+		n, err := safemem.Zero(safemem.BlockFromUnsafeSlice(bs))
 		if err == nil {
-			return wroteAll
+			return
 		}
-		wroteAll = false
-		start := hostarch.PageRoundDown(n)
+		start := hostarch.PageRoundDown(uint64(n))
 		end := start + uint64(hostarch.PageSize)
 		buf := make([]byte, hostarch.PageSize)
 		rn, rerr := unix.Pread(fd, buf, int64(off+start))
@@ -1218,7 +1250,6 @@ func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
 		bs = bs[end:]
 		off += end
 	}
-	return wroteAll
 }
 
 func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
@@ -1226,7 +1257,9 @@ func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
 		log.Warningf("PERF: Failed to decommit %v: %v; zeroing manually", fr, err)
 		// Zero the pages manually. This won't reduce memory usage, but at
 		// least ensures that the pages will be zeroed when reallocated.
-		f.manuallyZero(fr)
+		if err := f.manuallyZero(fr); err != nil {
+			panic(fmt.Sprintf("failed to zero released pages in %v: %v", fr, err))
+		}
 	}
 }
 
