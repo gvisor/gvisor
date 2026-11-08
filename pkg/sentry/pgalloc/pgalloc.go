@@ -24,6 +24,7 @@ package pgalloc
 
 import (
 	"fmt"
+	"iter"
 	"math"
 	"os"
 	"slices"
@@ -38,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/safecopy"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
@@ -255,21 +257,21 @@ func (f *MemoryFile) chunksLoad() []chunkInfo {
 	return *f.chunks.Load()
 }
 
-// forEachChunk invokes fn on a sequence of chunks that collectively span all
-// bytes in fr. In each call, chunkFR is the subset of fr that falls within
-// chunk. If any call to f returns false, forEachChunk stops iteration and
-// returns.
-func (f *MemoryFile) forEachChunk(fr memmap.FileRange, fn func(chunk *chunkInfo, chunkFR memmap.FileRange) bool) {
-	chunks := f.chunksLoad()
-	chunkStart := fr.Start &^ chunkMask
-	i := int(fr.Start / chunkSize)
-	for chunkStart < fr.End {
-		chunkEnd := chunkStart + chunkSize
-		if !fn(&chunks[i], fr.Intersect(memmap.FileRange{chunkStart, chunkEnd})) {
-			return
+// chunksIn returns an iterator over the chunks that collectively span all bytes
+// in fr. The second value is the subset of fr that falls within the chunk.
+func (f *MemoryFile) chunksIn(fr memmap.FileRange) iter.Seq2[*chunkInfo, memmap.FileRange] {
+	return func(yield func(*chunkInfo, memmap.FileRange) bool) {
+		chunks := f.chunksLoad()
+		chunkStart := fr.Start &^ chunkMask
+		i := int(fr.Start / chunkSize)
+		for chunkStart < fr.End {
+			chunkEnd := chunkStart + chunkSize
+			if !yield(&chunks[i], fr.Intersect(memmap.FileRange{chunkStart, chunkEnd})) {
+				return
+			}
+			chunkStart = chunkEnd
+			i++
 		}
-		chunkStart = chunkEnd
-		i++
 	}
 }
 
@@ -724,24 +726,39 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 					}
 				}
 			}
+			needCommit := opts.Mode == AllocateAndCommit
 			if alloc.recycled {
-				// The contents of recycled waste pages are initially unknown, so we
-				// need to zero them. Zeroing also commits them unless it skips pages
-				// of a disk-backed file; commit those if the caller asked for
-				// AllocateAndCommit.
-				if !f.manuallyZero(fr) && opts.Mode == AllocateAndCommit {
-					if err := f.commitFile(fr); err != nil {
-						f.DecRef(fr)
-						return memmap.FileRange{}, err
+				// The contents of recycled waste pages are initially unknown.
+				err = f.manuallyZero(fr)
+				// Writing all shmem pages commits them. Disk-backed files still
+				// require fallocate's storage reservation.
+				needCommit = needCommit && f.opts.DiskBackedFile
+			} else if needHugeTouch || needCommit {
+				// Population may skip short or unaligned ranges. Touch one byte
+				// per huge page through the advised mapping before fallocate
+				// chooses backing for the rest.
+			touch:
+				for chunk, chunkFR := range f.chunksIn(fr) {
+					bs := chunk.sliceAt(chunkFR)
+					for off := chunkFR.Start; off < chunkFR.End; off = hostarch.HugePageRoundDown(off) + uint64(hostarch.HugePageSize) {
+						i := off - chunkFR.Start
+						if _, err = safemem.Zero(safemem.BlockFromUnsafeSlice(bs[i : i+1])); err != nil {
+							break touch
+						}
 					}
 				}
-			} else if needHugeTouch {
-				// We only need to touch a single byte in each huge page.
-				f.forEachMappingSlice(fr, func(bs []byte) {
-					for i := 0; i < len(bs); i += int(hostarch.HugePageSize) {
-						bs[i] = 0
-					}
-				})
+			}
+			if err == nil && needCommit {
+				err = f.commitFile(fr)
+			}
+			if err != nil {
+				f.DecRef(fr)
+				if _, ok := err.(safecopy.BusError); ok {
+					// A fault backing our allocation is distinct from an
+					// error reading application data in ReaderFunc.
+					return memmap.FileRange{}, linuxerr.ENOMEM
+				}
+				return memmap.FileRange{}, err
 			}
 		default:
 			panic(fmt.Sprintf("unknown AllocOpts.Mode %d", alloc.opts.Mode))
@@ -1175,22 +1192,17 @@ func (f *MemoryFile) decommitFile(fr memmap.FileRange) error {
 		int64(fr.Length()))
 }
 
-// manuallyZero zeroes the pages in fr through f's mappings. It returns false if
-// it skipped pages of a disk-backed file; see zeroDiskBacked.
-func (f *MemoryFile) manuallyZero(fr memmap.FileRange) bool {
-	wroteAll := true
-	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+// manuallyZero zeroes the pages in fr through f's mappings.
+func (f *MemoryFile) manuallyZero(fr memmap.FileRange) error {
+	for chunk, chunkFR := range f.chunksIn(fr) {
 		bs := chunk.sliceAt(chunkFR)
 		if f.opts.DiskBackedFile {
-			if !zeroDiskBacked(int(f.file.Fd()), chunkFR.Start, bs) {
-				wroteAll = false
-			}
-		} else {
-			clear(bs)
+			zeroDiskBacked(int(f.file.Fd()), chunkFR.Start, bs)
+		} else if _, err := safemem.Zero(safemem.BlockFromUnsafeSlice(bs)); err != nil {
+			return err
 		}
-		return true
-	})
-	return wroteAll
+	}
+	return nil
 }
 
 // zeroDiskBacked zeroes bs, which maps the pages of the disk-backed file fd
@@ -1198,17 +1210,14 @@ func (f *MemoryFile) manuallyZero(fr memmap.FileRange) bool {
 // allocate disk space for it, for example because its filesystem is full.
 // Such pages are skipped if they already read as zero, as holes do. They are
 // read with pread(2) instead of through bs, since a read fault on a hole can
-// also allocate, for example on tmpfs. zeroDiskBacked returns false if it
-// skipped any pages, which then remain uncommitted.
-func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
-	wroteAll := true
+// also allocate, for example on tmpfs. Skipped pages remain uncommitted.
+func zeroDiskBacked(fd int, off uint64, bs []byte) {
 	for len(bs) != 0 {
-		n, err := safemem.ZeroSeq(safemem.BlockSeqOf(safemem.BlockFromUnsafeSlice(bs)))
+		n, err := safemem.Zero(safemem.BlockFromUnsafeSlice(bs))
 		if err == nil {
-			return wroteAll
+			return
 		}
-		wroteAll = false
-		start := hostarch.PageRoundDown(n)
+		start := hostarch.PageRoundDown(uint64(n))
 		end := start + uint64(hostarch.PageSize)
 		buf := make([]byte, hostarch.PageSize)
 		rn, rerr := unix.Pread(fd, buf, int64(off+start))
@@ -1218,7 +1227,6 @@ func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
 		bs = bs[end:]
 		off += end
 	}
-	return wroteAll
 }
 
 func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
@@ -1226,7 +1234,9 @@ func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
 		log.Warningf("PERF: Failed to decommit %v: %v; zeroing manually", fr, err)
 		// Zero the pages manually. This won't reduce memory usage, but at
 		// least ensures that the pages will be zeroed when reallocated.
-		f.manuallyZero(fr)
+		if err := f.manuallyZero(fr); err != nil {
+			panic(fmt.Sprintf("failed to zero released pages in %v: %v", fr, err))
+		}
 	}
 }
 
@@ -1240,21 +1250,23 @@ func (f *MemoryFile) HasUniqueRef(fr memmap.FileRange) bool {
 	hasUniqueRef := true
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+	for chunk, chunkFR := range f.chunksIn(fr) {
 		unfree := &f.unfreeSmall
 		if chunk.huge {
 			unfree = &f.unfreeHuge
 		}
-		unfree.VisitFullRange(fr, func(ufseg unfreeIterator) bool {
+		unfree.VisitFullRange(chunkFR, func(ufseg unfreeIterator) bool {
 			if ufseg.ValuePtr().refs != 1 {
 				hasUniqueRef = false
 				return false
 			}
 			return true
 		})
-		return hasUniqueRef
-	})
-	return hasUniqueRef
+		if !hasUniqueRef {
+			return false
+		}
+	}
+	return true
 }
 
 // FirstSharedRange returns the first subrange of fr on which more than one
@@ -1268,7 +1280,7 @@ func (f *MemoryFile) FirstSharedRange(fr memmap.FileRange) (memmap.FileRange, bo
 	var sr memmap.FileRange
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+	for chunk, chunkFR := range f.chunksIn(fr) {
 		unfree := &f.unfreeSmall
 		if chunk.huge {
 			unfree = &f.unfreeHuge
@@ -1291,8 +1303,10 @@ func (f *MemoryFile) FirstSharedRange(fr memmap.FileRange) (memmap.FileRange, bo
 		})
 		// Continue to the next chunk only if no shared range has been found,
 		// or if the one found may extend into the next chunk.
-		return cont && (sr.Length() == 0 || sr.End == chunkFR.End)
-	})
+		if !cont || (sr.Length() != 0 && sr.End != chunkFR.End) {
+			break
+		}
+	}
 	return sr, sr.Length() != 0
 }
 
@@ -1322,7 +1336,7 @@ func (f *MemoryFile) SharedBytes(fr memmap.FileRange) (shared, pss uint64) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+	for chunk, chunkFR := range f.chunksIn(fr) {
 		unfree := &f.unfreeSmall
 		if chunk.huge {
 			unfree = &f.unfreeHuge
@@ -1350,8 +1364,7 @@ func (f *MemoryFile) SharedBytes(fr memmap.FileRange) (shared, pss uint64) {
 			}
 			return true
 		})
-		return true
-	})
+	}
 	return shared, pss
 }
 
@@ -1378,7 +1391,7 @@ func (f *MemoryFile) IncRef(fr memmap.FileRange, memCgID uint32) {
 
 // Preconditions: f.mu must be locked.
 func (f *MemoryFile) incRefLocked(fr memmap.FileRange) {
-	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+	for chunk, chunkFR := range f.chunksIn(fr) {
 		unfree := &f.unfreeSmall
 		if chunk.huge {
 			unfree = &f.unfreeHuge
@@ -1391,8 +1404,7 @@ func (f *MemoryFile) incRefLocked(fr memmap.FileRange) {
 			uf.refs++
 			return true
 		})
-		return true
-	})
+	}
 }
 
 // DecRef implements memmap.File.DecRef.
@@ -1412,7 +1424,7 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 	}
 
 	haveWaste := false
-	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+	for chunk, chunkFR := range f.chunksIn(fr) {
 		unwaste := &f.unwasteSmall
 		unfree := &f.unfreeSmall
 		if chunk.huge {
@@ -1448,8 +1460,7 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 			}
 			return true
 		})
-		return true
-	})
+	}
 
 	// Wake the releaser if we marked any pages as waste. Leave this until just
 	// before unlocking f.mu.
@@ -1671,10 +1682,9 @@ func (f *MemoryFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (s
 // forEachMappingSlice invokes fn on a sequence of byte slices that
 // collectively map all bytes in fr.
 func (f *MemoryFile) forEachMappingSlice(fr memmap.FileRange, fn func([]byte)) {
-	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+	for chunk, chunkFR := range f.chunksIn(fr) {
 		fn(chunk.sliceAt(chunkFR))
-		return true
-	})
+	}
 }
 
 // MarkEvictable allows f to request memory deallocation by calling
@@ -1885,8 +1895,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 		if fr.Start < unscannedStart {
 			fr.Start = unscannedStart
 		}
-		var checkErr error
-		f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		for chunk, chunkFR := range f.chunksIn(fr) {
 			s := chunk.sliceAt(chunkFR)
 
 			// Ensure that we have sufficient buffer for the call (one byte per
@@ -1905,8 +1914,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 			err := mincore(s, buf)
 			f.mu.Lock()
 			if err != nil {
-				checkErr = err
-				return false
+				return err
 			}
 
 			// Reconcile internal state with buf. Since we temporarily dropped
@@ -1915,8 +1923,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 			// marking ranges that are now committed; otherwise, we are marking
 			// ranges that are now uncommitted.
 			if f.isSaving {
-				checkErr = updateUsageDuringSaveErr{}
-				return false
+				return updateUsageDuringSaveErr{}
 			}
 			maseg = f.memAcct.LowerBoundSegment(chunkFR.Start)
 			for i := 0; i < bufLen; {
@@ -1966,10 +1973,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 			// chunkFR.End.
 			maseg = f.memAcct.LowerBoundSegment(chunkFR.End)
 			unscannedStart = chunkFR.End
-			return false
-		})
-		if checkErr != nil {
-			return checkErr
+			break
 		}
 	}
 

@@ -407,7 +407,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		if fr.Length() == 0 {
 			return
 		}
-		f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		for chunk, chunkFR := range f.chunksIn(fr) {
 			bs := chunk.sliceAt(chunkFR)
 			pageSize := int(hostarch.PageSize)
 			for pgoff := 0; pgoff < len(bs); pgoff += pageSize {
@@ -439,8 +439,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			// case that nothing is concurrently trying to mutate f.
 			f.mu.Unlock()
 			f.mu.Lock()
-			return true
-		})
+		}
 	}
 	scanPossiblyCommittedRange := func(fr memmap.FileRange) error {
 		if dataSeeker == nil {
@@ -2247,7 +2246,7 @@ func (f *MemoryFile) getClientFileRangeSettings(fileSize uint64) []stateio.Clien
 		return nil
 	}
 	var cfrs []stateio.ClientFileRangeSetting
-	f.forEachChunk(memmap.FileRange{0, fileSize}, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+	for chunk, chunkFR := range f.chunksIn(memmap.FileRange{0, fileSize}) {
 		if chunk.huge {
 			if f.opts.AdviseHugepage {
 				cfrs = append(cfrs, stateio.ClientFileRangeSetting{
@@ -2263,7 +2262,6 @@ func (f *MemoryFile) getClientFileRangeSettings(fileSize uint64) []stateio.Clien
 				})
 			}
 		}
-		return true
-	})
+	}
 	return cfrs
 }
