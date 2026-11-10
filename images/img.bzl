@@ -4,7 +4,40 @@ load("@rules_img//img:image.bzl", "image_manifest")
 load("@rules_img//img:layer.bzl", "file_metadata", "image_layer")
 load("@rules_img//img:load.bzl", "image_load")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files")
-load("//tools:defs.bzl", "pkg_tar")
+load("//tools:defs.bzl", "pkg_tar", "select_arch")
+load("//tools/bazeldefs:defs.bzl", "transition_allowlist")
+
+def _static_image_platform(_settings, attr):
+    return {"//command_line_option:platforms": [attr.platform]}
+
+_static_image_transition = transition(
+    implementation = _static_image_platform,
+    inputs = [],
+    outputs = ["//command_line_option:platforms"],
+)
+
+def _static_image_binary_impl(ctx):
+    return [DefaultInfo(files = depset(ctx.files.binary))]
+
+_static_image_binary = rule(
+    implementation = _static_image_binary_impl,
+    attrs = {
+        "binary": attr.label(cfg = _static_image_transition, mandatory = True),
+        "platform": attr.string(mandatory = True),
+        "_allowlist_function_transition": attr.label(default = transition_allowlist),
+    },
+)
+
+def static_image_binary(name, binary):
+    """Build an image payload with the LLVM sysroot that provides static libc."""
+    _static_image_binary(
+        name = name,
+        binary = binary,
+        platform = select_arch(
+            amd64 = str(Label("@llvm//platforms:linux_x86_64_musl")),
+            arm64 = str(Label("@llvm//platforms:linux_aarch64_musl")),
+        ),
+    )
 
 def image_outputs(name, image, image_name):
     """Exposes a Docker-save archive and Make's content-addressed context.
@@ -57,7 +90,7 @@ def executable_image(name, image_name, executables, **kwargs):
         layers = [":" + name + "_layer"],
         tags = ["manual"],
         target_compatible_with = ["@platforms//os:linux"],
-        **kwargs
+        **kwargs,
     )
     image_outputs(
         name = name,
