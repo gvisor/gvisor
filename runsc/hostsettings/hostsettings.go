@@ -22,19 +22,22 @@ import (
 	"strconv"
 	"strings"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
-// Handle deals with host settings according to the given config.
-func Handle(conf *config.Config) error {
+// Handle deals with host settings according to the given config and OCI spec.
+func Handle(conf *config.Config, spec *specs.Spec) error {
 	switch conf.HostSettings {
 	case config.HostSettingsIgnore:
 		log.Infof("Host settings not checked per config.")
 		return nil
 	case config.HostSettingsCheck, config.HostSettingsCheckMandatory:
-		deltas, errs := check(conf)
+		deltas, errs := check(conf, spec)
 		for _, err := range errs {
 			log.Warningf("Checking host settings: error: %v", err)
 		}
@@ -47,7 +50,7 @@ func Handle(conf *config.Config) error {
 			}
 		}
 	case config.HostSettingsAdjust, config.HostSettingsEnforce:
-		deltas, errs := check(conf)
+		deltas, errs := check(conf, spec)
 		for _, err := range errs {
 			log.Warningf("Host settings: error: %v", err)
 		}
@@ -218,35 +221,55 @@ func (s pathSetting) Delta(conf *config.Config) (*Delta, error) {
 	}, nil
 }
 
-// checks checks the host settings and returns any deltas to do or errors
+func isTPUProxyEnabled(conf *config.Config, spec *specs.Spec) bool {
+	if conf.TPUProxy {
+		return true
+	}
+	return spec != nil && specutils.TPUProxyEnabled(spec, conf)
+}
+
+func shmemEnabledDelta(tpuProxyEnabled bool, current string) (string, bool, error) {
+	cur, err := hostmm.GetTransparentHugepageEnum(current)
+	if err != nil {
+		return "", false, err
+	}
+	switch cur {
+	case "always", "force":
+		return "", false, nil
+	case "advise", "within_size":
+		if tpuProxyEnabled {
+			return "always", false, nil
+		}
+		return "", false, nil
+	case "never":
+		if tpuProxyEnabled {
+			return "always", false, nil
+		}
+		return "advise", false, nil
+	case "deny":
+		// This is a non-default setting, so assume that it's
+		// admin-intended and don't try to change it.
+		return "", false, nil
+	default:
+		// Linux can reasonably add new options, so this shouldn't
+		// be fatal.
+		log.Warningf("Unknown value for /sys/kernel/mm/transparent_hugepage/shmem_enabled: %s", cur)
+		return "", false, nil
+	}
+}
+
+// check checks the host settings and returns any deltas to do or errors
 // occurred while checking.
-func check(conf *config.Config) ([]*Delta, []error) {
+func check(conf *config.Config, spec *specs.Spec) ([]*Delta, []error) {
 	log.Debugf("Checking host settings")
+	tpuProxyEnabled := isTPUProxyEnabled(conf, spec)
 	settings := []pathSetting{
 		{
 			path:    "/sys/kernel/mm/transparent_hugepage/shmem_enabled",
 			perf:    true,
 			purpose: "turning on transparent hugepages support in shmem increases memory allocation performance",
 			delta: func(conf *config.Config, current string) (string, bool, error) {
-				cur, err := hostmm.GetTransparentHugepageEnum(current)
-				if err != nil {
-					return "", false, err
-				}
-				switch cur {
-				case "always", "advise", "force", "within_size":
-					return "", false, nil
-				case "never":
-					return "advise", false, nil
-				case "deny":
-					// This is a non-default setting, so assume that it's
-					// admin-intended and don't try to change it.
-					return "", false, nil
-				default:
-					// Linux can reasonably add new options, so this shouldn't
-					// be fatal.
-					log.Warningf("Unknown value for /sys/kernel/mm/transparent_hugepage/shmem_enabled: %s", cur)
-					return "", false, nil
-				}
+				return shmemEnabledDelta(tpuProxyEnabled, current)
 			},
 		},
 		{

@@ -417,6 +417,9 @@ type Args struct {
 // New creates the sandbox process. The caller must call Destroy() on the
 // sandbox.
 func New(conf *config.Config, args *Args) (*Sandbox, error) {
+	if err := hostsettings.Handle(conf, args.Spec); err != nil {
+		return nil, fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
+	}
 	s := &Sandbox{
 		ID: args.ID,
 		CgroupJSON: cgroup.CgroupJSON{
@@ -506,9 +509,6 @@ func getDisableIPv6(spec *specs.Spec) (bool, error) {
 // StartRoot starts running the root container process inside the sandbox.
 func (s *Sandbox) StartRoot(conf *config.Config, spec *specs.Spec) error {
 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
-	if err := hostsettings.Handle(conf); err != nil {
-		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
-	}
 	pid := s.Pid.Load()
 	log.Debugf("Start root sandbox %q, PID: %d", s.ID, pid)
 	conn, err := s.sandboxConnect()
@@ -660,9 +660,6 @@ func (d DirectIO) String() string {
 // Restore sends the restore call for a container in the sandbox.
 func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
-	if err := hostsettings.Handle(conf); err != nil {
-		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
-	}
 
 	log.Debugf("Restore sandbox %q from path %q", s.ID, imagePath)
 

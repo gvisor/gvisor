@@ -7528,3 +7528,169 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		}
 	}
 }
+
+func TestAppHugePagesColdBoot(t *testing.T) {
+	thpDir := t.TempDir()
+	defragPath := filepath.Join(thpDir, "defrag")
+	if err := os.WriteFile(defragPath, []byte("always defer defer+madvise madvise [never]\n"), 0644); err != nil {
+		t.Fatalf("WriteFile(defrag): %v", err)
+	}
+	shmemPath := filepath.Join(thpDir, "shmem_enabled")
+	if err := unix.Mkfifo(shmemPath, 0644); err != nil {
+		t.Fatalf("Mkfifo(shmem_enabled): %v", err)
+	}
+	const hostTHPDir = "/sys/kernel/mm/transparent_hugepage"
+	if err := unix.Mount(thpDir, hostTHPDir, "", unix.MS_BIND, ""); err != nil {
+		t.Fatalf("Mount(%q, %q): %v", thpDir, hostTHPDir, err)
+	}
+	defer unix.Unmount(hostTHPDir, unix.MNT_DETACH)
+
+	// Emulate /sys/kernel/mm/transparent_hugepage/shmem_enabled starting at
+	// [never], being updated to "advise" by hostsettings.Handle during
+	// sandbox.New, and then read as [advise] by boot.Execute before
+	// createMemoryFile.
+	fifoDone := make(chan error, 1)
+	go func() {
+		writeSysfs := func(content string) error {
+			f, err := os.OpenFile(shmemPath, os.O_WRONLY, 0)
+			if err != nil {
+				return err
+			}
+			_, writeErr := f.WriteString(content)
+			closeErr := f.Close()
+			if writeErr != nil {
+				return writeErr
+			}
+			return closeErr
+		}
+		readSysfsWrite := func() (string, error) {
+			f, err := os.OpenFile(shmemPath, os.O_RDONLY, 0)
+			if err != nil {
+				return "", err
+			}
+			data, readErr := io.ReadAll(f)
+			closeErr := f.Close()
+			if readErr != nil {
+				return "", readErr
+			}
+			if closeErr != nil {
+				return "", closeErr
+			}
+			return strings.TrimSpace(string(data)), nil
+		}
+
+		// 1. Initial read by hostsettings.Handle (s.Delta).
+		if err := writeSysfs("always within_size advise [never] deny force\n"); err != nil {
+			fifoDone <- fmt.Errorf("initial read: %w", err)
+			return
+		}
+		// 2. Write by hostsettings.Handle (delta.Apply).
+		gotWrite, err := readSysfsWrite()
+		if err != nil {
+			fifoDone <- fmt.Errorf("apply write: %w", err)
+			return
+		}
+		if gotWrite != "advise" {
+			fifoDone <- fmt.Errorf("hostsettings wrote %q to shmem_enabled, want %q", gotWrite, "advise")
+			return
+		}
+		// 3. Verification re-read by hostsettings.Handle (delta.Apply -> s.Delta).
+		// While s.Delta is blocked reading from the open FIFO FD, replace the
+		// directory entry at shmemPath with a regular file containing the new
+		// [advise] state so all subsequent readers (including runsc-sandbox boot)
+		// read the updated sysfs state without racing on the FIFO.
+		f, err := os.OpenFile(shmemPath, os.O_WRONLY, 0)
+		if err != nil {
+			fifoDone <- fmt.Errorf("verify open: %w", err)
+			return
+		}
+		const adviseContent = "always within_size [advise] never deny force\n"
+		if err := os.Remove(shmemPath); err != nil {
+			f.Close()
+			fifoDone <- fmt.Errorf("remove fifo: %w", err)
+			return
+		}
+		if err := os.WriteFile(shmemPath, []byte(adviseContent), 0644); err != nil {
+			f.Close()
+			fifoDone <- fmt.Errorf("write regular shmem_enabled: %w", err)
+			return
+		}
+		if _, err := f.WriteString(adviseContent); err != nil {
+			f.Close()
+			fifoDone <- fmt.Errorf("verify write: %w", err)
+			return
+		}
+		if err := f.Close(); err != nil {
+			fifoDone <- fmt.Errorf("verify close: %w", err)
+			return
+		}
+		fifoDone <- nil
+	}()
+
+	conf := testutil.TestConfig(t)
+	conf.AppHugePages = true
+	conf.HostSettings = config.HostSettingsAdjust
+	logDir := t.TempDir()
+	conf.DebugLog = filepath.Join(logDir, "%COMMAND%.log")
+
+	spec, _ := sleepSpecConf(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("SetupContainer: %v", err)
+	}
+	defer cleanup()
+
+	cont, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer cont.Destroy()
+
+	if err := <-fifoDone; err != nil {
+		t.Fatalf("THP shmem_enabled sequence failed: %v", err)
+	}
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	bootLog, err := os.ReadFile(filepath.Join(logDir, "boot.log"))
+	if err != nil {
+		t.Fatalf("ReadFile(boot.log): %v", err)
+	}
+	const wantLog = `Enabling application huge pages: host shmem_enabled is "advise", host defrag is "never"`
+	if !strings.Contains(string(bootLog), wantLog) {
+		t.Errorf("boot.log does not contain %q:\n%s", wantLog, string(bootLog))
+	}
+
+	// Run a Go binary (test_app) inside the container so its >=2MB heap arena
+	// triggers a hugepage-backed allocation on runsc-memory with MADV_HUGEPAGE.
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatalf("FindFile(test_app): %v", err)
+	}
+	if ws, err := execute(conf, cont, app, "echo", "ready"); err != nil || ws.ExitStatus() != 0 {
+		t.Fatalf("execute(test_app): ws=%v, err=%v", ws, err)
+	}
+
+	smaps, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps", cont.Sandbox.Pid.Load()))
+	if err != nil {
+		t.Fatalf("ReadFile(smaps): %v", err)
+	}
+	var inRunscMem, foundHugeVMA bool
+	for _, line := range strings.Split(string(smaps), "\n") {
+		if strings.Contains(line, "rw-s ") || strings.Contains(line, "rw-p ") || strings.Contains(line, "r--s ") || strings.Contains(line, "---p ") {
+			inRunscMem = strings.Contains(line, "/memfd:runsc-memory")
+		}
+		if inRunscMem && strings.HasPrefix(line, "VmFlags:") && slices.Contains(strings.Fields(line), "hg") {
+			foundHugeVMA = true
+			break
+		}
+	}
+	if !foundHugeVMA {
+		t.Errorf("/proc/%d/smaps has no /memfd:runsc-memory VMA with VmFlags 'hg' (MADV_HUGEPAGE)", cont.Sandbox.Pid.Load())
+	}
+}
