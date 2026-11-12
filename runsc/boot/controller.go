@@ -394,6 +394,10 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		return fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
 	}
 
+	if o.LazyLoad && !o.Background {
+		return fmt.Errorf("lazy page loading requires background restore")
+	}
+
 	if len(o.Files) == 0 {
 		return fmt.Errorf("at least one file must be passed to Restore")
 	}
@@ -424,6 +428,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	cm.restorer = &restorer{
 		cm:         cm,
 		background: o.Background,
+		lazy:       o.LazyLoad,
 		timer:      timer,
 	}
 
@@ -438,7 +443,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// This immediately starts loading the main MemoryFile asynchronously.
 		// For background restore, throttle page loading until the kernel is
 		// restored, so that restore does not wait behind page reads.
-		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
+		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background, Lazy: o.LazyLoad}) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
 		timer.Reached("created async MF loader")
@@ -610,14 +615,25 @@ func (cm *containerManager) onRestoreFailed(err error) {
 	cm.restorer = nil
 }
 
-func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
+func (cm *containerManager) onRestoreDone(s sentryapi.Savings, asyncMFLoader *kernel.AsyncMFLoader) error {
 	cm.l.mu.Lock()
+	err := asyncMFLoader.RunIfNoPageLoadError(func() {
+		cm.publishRestoreDoneLocked(s) // +checklocksforce: cm.l.mu is held across the synchronous callback.
+	})
+	cm.l.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	cm.l.restoreDone.Broadcast()
+	cm.l.releaseStartupHeapWhenIdle()
+	return nil
+}
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) publishRestoreDoneLocked(s sentryapi.Savings) {
 	cm.l.state = restored
 	cm.l.savings = s
-	cm.l.mu.Unlock()
-	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
-	cm.l.releaseStartupHeapWhenIdle()
 }
 
 func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) (retErr error) {

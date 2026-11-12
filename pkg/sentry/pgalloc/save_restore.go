@@ -392,14 +392,15 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		panic(fmt.Sprintf("pgalloc.MemoryFile(%p).SaveTo() called concurrently", f))
 	}
 	f.isSaving = true
+	f.saveSeq++
 	defer func() { f.isSaving = false }()
 	// An f.updateUsageLocked() that is still in progress skips merging the
 	// segments it split in f.memAcct, since we hold an iterator into it
 	// across f.mu unlocks below.
 	f.memAcct.MergeAll()
 	// Reset f.commitSeq and memAcctInfo.commitSeq to 0 to make more segments
-	// in f.memAcct mergeable. This is safe because f.updateUsageLocked() is
-	// excluded by f.isSaving being set to true.
+	// in f.memAcct mergeable. isSaving and saveSeq prevent usage scans from
+	// applying samples across this reset.
 	f.commitSeq = 0
 	maseg := f.memAcct.FirstSegment()
 	unscannedStart := uint64(0)
@@ -718,7 +719,7 @@ type AsyncPagesFileSave struct {
 	ops []apsOp
 
 	// If err is not nil, it is the error that has terminated async page
-	// saving. Note that unlike AsyncPagesFileLoad.err(),
+	// saving. Note that unlike AsyncPagesFileLoad.Err(),
 	// AsyncPagesFileSave.err is never returned to application syscalls and
 	// hence is not constrained to being an errno.
 	err error
@@ -1233,13 +1234,13 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			pf:           opts.PagesFile,
 			df:           df,
 			doneCallback: opts.DoneCallback,
-			timeline:     mfTimeline.Transfer(),
 		}
 		amfl.pf.amflsMu.Lock()
-		if err := amfl.pf.err(); err != nil {
+		if err := amfl.pf.Err(); err != nil {
 			amfl.pf.amflsMu.Unlock()
 			return err
 		}
+		amfl.timeline = mfTimeline.Transfer()
 		amfl.pf.amfls.PushBack(amfl)
 		amfl.pf.amflsMu.Unlock()
 		f.asyncPageLoad.Store(amfl)
@@ -1257,14 +1258,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 				// empty (async page loading for this MemoryFile finished
 				// before we got here, possibly because the MemoryFile was
 				// empty), we have to do so instead.
-				amfl.minUnloaded.Store(math.MaxUint64)
-				amfl.pf.amfls.Remove(amfl)
-				amfl.f.asyncPageLoad.Store(nil)
-				amfl.timeline.End()
-				if amfl.doneCallback != nil {
-					amfl.doneCallback(nil)
-					amfl.doneCallback = nil
-				}
+				amfl.pf.finishLoadLocked(amfl)
 			}
 		}()
 	}
@@ -1272,7 +1266,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	// Load committed pages and reconstruct memory accounting state.
 	wr := wire.Reader{Reader: r}
 	timePagesStart := gohacks.Nanotime()
-	minUnloadedInit := false
+	var checkpointBytes uint64
 	for maseg := f.memAcct.FirstSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
 		if !maseg.ValuePtr().knownCommitted {
 			continue
@@ -1285,8 +1279,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 		}
 		if amfl != nil {
 			// Record where to read data.
-			if !minUnloadedInit {
-				minUnloadedInit = true
+			if checkpointBytes == 0 {
 				amfl.minUnloaded.Store(maFR.Start)
 			}
 			amfl.pf.mu.Lock()
@@ -1295,6 +1288,15 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			})
 			amfl.pf.mu.Unlock()
 			opts.PagesFileOffset += amount
+			checkpointBytes += amount
+			if amfl.pf.lazy {
+				// The backing file may remain sparse indefinitely. Account
+				// for pages when a residency scan or a completed read
+				// shows they are committed. amfl.unloaded tracks whether
+				// they still need checkpoint data.
+				maseg.ValuePtr().knownCommitted = false
+				continue
+			}
 			amfl.pf.lfStatus.Notify(aplLFPending)
 		} else {
 			// Verify header.
@@ -1331,9 +1333,14 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			usage.MemoryAccounting.Inc(amount, maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
 		}
 	}
+	if amfl != nil && amfl.pf.lazy {
+		// Clearing knownCommitted can make adjacent data and hole runs
+		// mergeable. Coalesce them before usage scans.
+		f.memAcct.MergeAll()
+	}
 	durPages := time.Duration(gohacks.Nanotime() - timePagesStart)
 	if amfl != nil {
-		log.Infof("MemoryFile(%p): loaded page file offsets in %s; async loading %d bytes", f, durPages, f.knownCommittedBytes)
+		log.Infof("MemoryFile(%p): loaded page file offsets in %s; async loading %d bytes", f, durPages, checkpointBytes)
 	} else {
 		log.Infof("MemoryFile(%p): loaded pages in %s (%d bytes, %.3f MB/s)", f, durPages, f.knownCommittedBytes, float64(f.knownCommittedBytes)*1e-6/durPages.Seconds())
 	}
@@ -1345,10 +1352,14 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 type AsyncPagesFileLoad struct {
 	mu apflMutex
 
+	// errMu serializes terminal errors with RunIfNoError. It is acquired
+	// after mu when both are needed.
+	errMu sync.Mutex
+
 	// If errVal is not nil, it is an error that has terminated asynchronous
 	// page loading. errVal can only be set by the async page loader goroutine,
 	// and can only transition from nil to non-nil once, after which it is
-	// immutable. errVal is stored with mu locked.
+	// immutable. errVal is stored with mu and errMu locked.
 	errVal atomic.Value
 
 	// priority contains possibly-unstarted ranges with at least one waiter.
@@ -1359,8 +1370,9 @@ type AsyncPagesFileLoad struct {
 	// no other read is in flight.
 	throttled atomicbitops.Bool
 
-	// lfStatus communicates MemoryFile.LoadFrom() state to the async page
-	// loader goroutine.
+	// lfStatus notifies the async page loader goroutine when
+	// MemoryFile.LoadFrom() inserts unloaded ranges, a caller awaits unloaded
+	// pages, or unloaded pages are discarded.
 	lfStatus syncevent.Waiter
 
 	// Padding before state used mostly by the async page loader goroutine:
@@ -1401,6 +1413,10 @@ type AsyncPagesFileLoad struct {
 	timeline     *timing.Timeline // immutable
 	doneCallback func(error)      // immutable
 
+	// If lazy is true, reads of pages without waiters never start. lazy is
+	// immutable.
+	lazy bool
+
 	// ar is the pages file. ar is immutable.
 	ar stateio.AsyncReader
 
@@ -1432,6 +1448,7 @@ type AsyncPagesFileLoad struct {
 const (
 	aplLFPending syncevent.Set = 1 << iota
 	aplLFDone
+	aplLFCanceled
 )
 
 type aplFileRange struct {
@@ -1439,11 +1456,33 @@ type aplFileRange struct {
 	memmap.FileRange
 }
 
-func (apfl *AsyncPagesFileLoad) err() error {
+// Err returns the error that stopped asynchronous page loading, or nil if no
+// error has occurred. It does not wait for page loading to complete.
+func (apfl *AsyncPagesFileLoad) Err() error {
 	if v := apfl.errVal.Load(); v != nil {
 		return v.(error)
 	}
 	return nil
+}
+
+// RunIfNoError runs f if page loading has not failed, or returns the
+// terminal error. It serializes f with recording a terminal error without
+// waiting for page loading to complete. f must not block or acquire locks.
+func (apfl *AsyncPagesFileLoad) RunIfNoError(f func()) error {
+	apfl.errMu.Lock()
+	defer apfl.errMu.Unlock()
+	if err := apfl.Err(); err != nil {
+		return err
+	}
+	f()
+	return nil
+}
+
+// +checklocks:apfl.mu
+func (apfl *AsyncPagesFileLoad) setError(err error) {
+	apfl.errMu.Lock()
+	apfl.errVal.Store(err)
+	apfl.errMu.Unlock()
 }
 
 // asyncMemoryFileLoad holds async page loading state for a single MemoryFile.
@@ -1547,6 +1586,11 @@ type AsyncPagesFileLoadOpts struct {
 	// If Throttled is true, reads of pages without waiters are throttled
 	// until AsyncPagesFileLoad.Unthrottle() is called.
 	Throttled bool
+
+	// If Lazy is true, only pages with waiters are read. Other pages stay
+	// unloaded until a caller waits for them, e.g. MemoryFile.AwaitLoadAll()
+	// before the next checkpoint.
+	Lazy bool
 }
 
 // StartAsyncPagesFileLoad constructs asynchronous loading state for the pages
@@ -1566,6 +1610,7 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 		ar:               ar,
 		maxReadBytes:     maxReadBytes,
 		throttled:        atomicbitops.FromBool(opts.Throttled),
+		lazy:             opts.Lazy,
 		qavail:           maxParallel,
 		opsBusy:          bitmap.New(uint32(maxParallel)),
 		ops:              make([]aplOp, maxParallel),
@@ -1607,6 +1652,19 @@ func (f *MemoryFile) IsAsyncLoading() bool {
 	return f.asyncPageLoad.Load() != nil
 }
 
+// HasUnloadedPages reports whether any checkpoint pages in fr are still
+// unloaded, including reads in flight. After LoadFrom returns, pages only
+// leave the unloaded set, so a negative result stays valid.
+func (f *MemoryFile) HasUnloadedPages(fr memmap.FileRange) bool {
+	amfl := f.asyncPageLoad.Load()
+	if amfl == nil || fr.End <= amfl.minUnloaded.Load() {
+		return false
+	}
+	amfl.pf.mu.Lock()
+	defer amfl.pf.mu.Unlock()
+	return !amfl.unloaded.IsEmptyRange(fr)
+}
+
 // AwaitLoadAll blocks until async page loading has completed. If async page
 // loading is not in progress, AwaitLoadAll returns immediately.
 func (f *MemoryFile) AwaitLoadAll() error {
@@ -1633,7 +1691,7 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 
 	apfl := amfl.pf
 	apfl.mu.Lock()
-	if err := apfl.err(); err != nil {
+	if err := apfl.Err(); err != nil {
 		if amfl.unloaded.IsEmptyRange(fr) {
 			// fr is already loaded.
 			apfl.mu.Unlock()
@@ -1647,6 +1705,7 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 	defer aplWaiterPool.Put(w)
 	w.fr = fr
 	w.pending = 0
+	queued := false
 	amfl.unloaded.MutateRange(fr, func(ulseg aplUnloadedIterator) bool {
 		ul := ulseg.ValuePtr()
 		ulFR := ulseg.Range()
@@ -1655,6 +1714,7 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 			apfl.bytesWaited += ullen
 			if !ul.started {
 				apfl.priority.PushBack(aplFileRange{amfl, ulFR})
+				queued = true
 			}
 			if logAwaitedLoads {
 				log.Infof("MemoryFile(%p): prioritize %v", amfl.f, ulFR)
@@ -1674,6 +1734,11 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 		apfl.totalWaiters++
 	}
 	apfl.mu.Unlock()
+	if queued {
+		// The async page loader goroutine may be idle, e.g. if it does not
+		// read pages without waiters.
+		apfl.lfStatus.Notify(aplLFPending)
+	}
 	if pending {
 		if logAwaitedLoads {
 			log.Infof("MemoryFile(%p): awaitLoad goid %d start: %v (%d bytes)", amfl.f, goid.Get(), fr, fr.Length())
@@ -1684,7 +1749,46 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 			log.Infof("MemoryFile(%p): awaitLoad goid %d waited %v: %v (%d bytes)", amfl.f, goid.Get(), time.Duration(waitNS), fr, fr.Length())
 		}
 	}
-	return apfl.err()
+	return apfl.Err()
+}
+
+// allLoaded returns true if all registered MemoryFiles have been loaded.
+func (apfl *AsyncPagesFileLoad) allLoaded() bool {
+	apfl.amflsMu.Lock()
+	defer apfl.amflsMu.Unlock()
+	return apfl.amfls.Empty()
+}
+
+// finishEmptyLoads completes MemoryFiles that have finished loading metadata
+// and have no unloaded pages, whether loaded or discarded.
+func (apfl *AsyncPagesFileLoad) finishEmptyLoads() {
+	apfl.amflsMu.Lock()
+	defer apfl.amflsMu.Unlock()
+	apfl.mu.Lock()
+	defer apfl.mu.Unlock()
+	for amfl := apfl.amfls.Front(); amfl != nil; {
+		next := amfl.Next()
+		if amfl.lfDone && amfl.unloaded.IsEmpty() {
+			apfl.finishLoadLocked(amfl)
+		}
+		amfl = next
+	}
+}
+
+// finishLoadLocked completes loading for amfl, which has no unloaded pages and
+// has finished loading metadata.
+//
+// +checklocks:apfl.amflsMu
+// +checklocks:apfl.mu
+func (apfl *AsyncPagesFileLoad) finishLoadLocked(amfl *asyncMemoryFileLoad) {
+	amfl.minUnloaded.Store(math.MaxUint64)
+	apfl.amfls.Remove(amfl)
+	amfl.f.asyncPageLoad.Store(nil)
+	amfl.timeline.End()
+	if amfl.doneCallback != nil {
+		amfl.doneCallback(nil)
+		amfl.doneCallback = nil
+	}
 }
 
 func (apfl *AsyncPagesFileLoad) canEnqueue() bool {
@@ -1864,7 +1968,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			log.Warningf("Async page loading: stateio.AsyncReader.Close failed: %v", err)
 		}
 		apfl.timeline.End()
-		// Wake up any remaining waiters so that they can observe apfl.err().
+		// Wake up any remaining waiters so that they can observe apfl.Err().
 		// Leave all segments in asyncMemoryFileLoad.unloaded so that new
 		// callers of awaitLoad() will still observe the correct (permanently
 		// unloaded) segments.
@@ -1884,15 +1988,16 @@ func (apfl *AsyncPagesFileLoad) main() {
 				ul.waiters = nil
 			}
 			if amfl.doneCallback != nil {
-				amfl.doneCallback(apfl.err())
+				amfl.doneCallback(apfl.Err())
 				amfl.doneCallback = nil
 			}
+			amfl.timeline.End()
 		}
 		apfl.mu.Unlock()
 		apfl.amflsMu.Unlock()
 		// Once Close has stopped the reads and their ranges are no longer
 		// marked started, references held by unfinished reads can be dropped.
-		if apfl.err() != nil {
+		if apfl.Err() != nil {
 			apfl.opsBusy.ForEach(0, uint32(len(apfl.ops)), func(id uint32) bool {
 				collectRefs(&apfl.ops[id])
 				return true
@@ -1902,16 +2007,21 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// waiters have already been removed from unloaded.
 		finishCompletions()
 		if apfl.doneCallback != nil {
-			apfl.doneCallback(apfl.err())
+			apfl.doneCallback(apfl.Err())
 		}
 	}()
+
+	// allRegistered is true if all MemoryFiles have been registered, i.e.
+	// aplLFDone has been received.
+	allRegistered := false
 
 	// Don't start timing until we have pages to load.
 	apfl.lfStatus.Wait()
 	timeStart := gohacks.Nanotime()
 	apfl.timeline.Reached("async page loading started")
-	if log.IsLogging(log.Debug) {
-		log.Debugf("Async page loading started")
+	log.Debugf("Async page loading started")
+	// Lazy loading can remain idle for the lifetime of the sandbox.
+	if !apfl.lazy && log.IsLogging(log.Debug) {
 		progressTicker := time.NewTicker(5 * time.Second)
 		progressStopC := make(chan struct{})
 		defer func() { close(progressStopC) }()
@@ -1961,7 +2071,12 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// Prioritize reading pages with waiters.
 		apfl.mu.Lock()
 		for apfl.canEnqueue() && !apfl.priority.Empty() {
-			fr := apfl.priority.PopFront()
+			front := apfl.priority.PeekFrontPtr()
+			fr := *front
+			// RemoveFront keeps the backing array, which would otherwise
+			// retain the MemoryFile after its awaited pages are loaded.
+			front.amfl = nil
+			apfl.priority.RemoveFront()
 			// All pages in apfl.priority have non-zero waiters and were split
 			// around fr by fr.amfl.awaitLoad(), and fr.amfl.unloaded never
 			// merges segments with waiters. Thus, we don't need to split
@@ -2004,7 +2119,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		apfl.mu.Unlock()
 		// Fill remaining queue with reads for pages with no waiters.
 		throttled := apfl.throttled.Load()
-		if apfl.canEnqueue() && (!throttled || (apfl.qavail == maxParallel && apfl.curOp == nil)) {
+		if !apfl.lazy && apfl.canEnqueue() && (!throttled || (apfl.qavail == maxParallel && apfl.curOp == nil)) {
 			apfl.amflsMu.Lock()
 			// Unawaited loads from earlier MemoryFiles are prioritized over
 			// unawaited loads from later MemoryFiles. Callers of
@@ -2069,20 +2184,32 @@ func (apfl *AsyncPagesFileLoad) main() {
 
 		if apfl.qavail == maxParallel {
 			// We are out of work to do.
-			ev := apfl.lfStatus.Wait()
-			if ev&aplLFPending != 0 {
-				// We may have raced with MemoryFile.LoadFrom() inserting into
-				// asyncMemoryFileLoad.unloaded.
-				apfl.lfStatus.Ack(aplLFPending)
-				continue
-			}
-			if ev&aplLFDone != 0 {
+			if allRegistered && apfl.allLoaded() {
 				// Successfully completed all loading for all MemoryFiles.
 				durTotal := time.Duration(gohacks.Nanotime() - timeStart)
 				apfl.mu.Lock()
 				log.Infof("Async page loading completed in %s (%d bytes, %.3f MB/s); %d waiters waited %v~%v for %d bytes", durTotal.Round(time.Millisecond), apfl.bytesLoaded, float64(apfl.bytesLoaded)*1e-6/durTotal.Seconds(), apfl.totalWaiters, apfl.durWaitedOne.Round(time.Millisecond), apfl.durWaitedTotal.Round(time.Millisecond), apfl.bytesWaited)
 				apfl.mu.Unlock()
 				return
+			}
+			// Wait for MemoryFile.LoadFrom() to insert into
+			// asyncMemoryFileLoad.unloaded, a caller to wait for unloaded
+			// pages, unloaded pages to be discarded, or all MemoryFiles to be
+			// registered.
+			ev := apfl.lfStatus.Wait()
+			if ev&aplLFCanceled != 0 {
+				apfl.lfStatus.Ack(aplLFCanceled)
+				apfl.finishEmptyLoads()
+				continue
+			}
+			if ev&aplLFPending != 0 {
+				apfl.lfStatus.Ack(aplLFPending)
+				continue
+			}
+			if ev&aplLFDone != 0 {
+				apfl.lfStatus.Ack(aplLFDone)
+				allRegistered = true
+				continue
 			}
 			panic(fmt.Sprintf("unknown events in lfStatus: %#x", ev))
 		}
@@ -2093,12 +2220,24 @@ func (apfl *AsyncPagesFileLoad) main() {
 		if err != nil {
 			log.Warningf("Async page loading failed: stateio.AsyncReader.Wait failed: %v", err)
 			apfl.mu.Lock()
-			apfl.errVal.Store(linuxerr.EIO)
+			apfl.setError(linuxerr.EIO)
 			apfl.mu.Unlock()
 			return
 		}
 
 		// Process completions.
+		if apfl.lazy {
+			// Account before publishing completion: a waiter can decommit
+			// the pages or start saving the MemoryFile as soon as it wakes.
+			// MemoryFile.mu precedes apfl.mu in the lock order.
+			for _, c := range completions {
+				op := &apfl.ops[c.ID]
+				if c.N != op.total {
+					break
+				}
+				op.amfl.f.accountLoadedPages(op.frs)
+			}
+		}
 		apfl.amflsMu.Lock()
 		apfl.mu.Lock()
 		for _, c := range completions {
@@ -2106,15 +2245,16 @@ func (apfl *AsyncPagesFileLoad) main() {
 			apfl.opsBusy.Remove(uint32(c.ID))
 			apfl.qavail++
 			collectRefs(op)
+			amfl := op.amfl
+			op.amfl = nil
 			if c.N != op.total {
-				log.Warningf("Async page loading failed: read for MemoryFile(%p) pages %v (total %d bytes) returned %d bytes, error: %v", op.amfl.f, op.frs, op.total, c.N, c.Err)
-				apfl.errVal.Store(linuxerr.EIO)
+				log.Warningf("Async page loading failed: read for MemoryFile(%p) pages %v (total %d bytes) returned %d bytes, error: %v", amfl.f, op.frs, op.total, c.N, c.Err)
+				apfl.setError(linuxerr.EIO)
 				apfl.mu.Unlock()
 				apfl.amflsMu.Unlock()
 				return
 			}
 			apfl.bytesLoaded += op.total
-			amfl := op.amfl
 			haveWaiters := false
 			now := int64(0)
 			for _, fr := range op.frs {
@@ -2151,20 +2291,13 @@ func (apfl *AsyncPagesFileLoad) main() {
 				}
 			}
 			if logAwaitedLoads && haveWaiters {
-				log.Infof("MemoryFile(%p): awaited opid %d complete, read %d bytes: %v", op.amfl.f, c.ID, op.total, op.frs)
+				log.Infof("MemoryFile(%p): awaited opid %d complete, read %d bytes: %v", amfl.f, c.ID, op.total, op.frs)
 			}
 			// Keep amfl.minUnloaded up to date. We can only determine this
 			// accurately if insertions into amfl.unloaded are complete.
 			if amfl.lfDone {
 				if amfl.unloaded.IsEmpty() {
-					amfl.minUnloaded.Store(math.MaxUint64)
-					apfl.amfls.Remove(amfl)
-					amfl.f.asyncPageLoad.Store(nil)
-					amfl.timeline.End()
-					if amfl.doneCallback != nil {
-						amfl.doneCallback(nil)
-						amfl.doneCallback = nil
-					}
+					apfl.finishLoadLocked(amfl)
 				} else {
 					amfl.minUnloaded.Store(amfl.unloaded.FirstSegment().Start())
 				}
@@ -2173,6 +2306,36 @@ func (apfl *AsyncPagesFileLoad) main() {
 		apfl.mu.Unlock()
 		apfl.amflsMu.Unlock()
 		finishCompletions()
+	}
+}
+
+func (f *MemoryFile) accountLoadedPages(frs []memmap.FileRange) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, fr := range frs {
+		seg := f.memAcct.FindSegment(fr.Start)
+		for start := fr.Start; start < fr.End; {
+			if !seg.Ok() || seg.Start() > start {
+				panic(fmt.Sprintf("missing memory accounting segment at %v", start))
+			}
+			// A usage scan can account for pages before the read completes.
+			// Leave already-committed segments intact.
+			if !seg.ValuePtr().knownCommitted {
+				seg = f.memAcct.Isolate(seg, fr)
+				ma := seg.ValuePtr()
+				ma.knownCommitted = true
+				ma.commitSeq = 0
+				amount := seg.Range().Length()
+				f.knownCommittedBytes += amount
+				if !f.opts.DisableMemoryAccounting {
+					usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
+				}
+				// Only already-committed neighbors can merge with seg.
+				seg = f.memAcct.Unisolate(seg)
+			}
+			start = seg.End()
+			seg = seg.NextSegment()
+		}
 	}
 }
 
@@ -2186,7 +2349,6 @@ func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
 	}
 
 	amfl.pf.mu.Lock()
-	defer amfl.pf.mu.Unlock()
 	amfl.unloaded.RemoveRangeWith(fr, func(ulseg aplUnloadedIterator) {
 		ul := ulseg.ValuePtr()
 		if ul.started {
@@ -2200,6 +2362,13 @@ func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
 			panic(fmt.Sprintf("pages %v becoming waste with %d async load waiters", ulseg.Range(), n))
 		}
 	})
+	finished := amfl.lfDone && amfl.unloaded.IsEmpty()
+	amfl.pf.mu.Unlock()
+	if finished {
+		// amflsMu precedes MemoryFile.mu in the lock order, so leave
+		// completion to the async page loader goroutine.
+		amfl.pf.lfStatus.Notify(aplLFCanceled)
+	}
 }
 
 type aplUnloadedSetFunctions struct{}

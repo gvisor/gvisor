@@ -368,7 +368,9 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	l.mu.Lock()
 	l.state = restoringStarted
 	l.mu.Unlock()
-	l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
+	if err := l.ctrl.manager.onRestoreDone(sentryapi.Savings{}, nil); err != nil {
+		t.Fatal(err)
+	}
 	// A second trigger while the release is pending doesn't add a release.
 	l.releaseStartupHeapWhenIdle()
 	expectOneStartupHeapRelease(t, released)

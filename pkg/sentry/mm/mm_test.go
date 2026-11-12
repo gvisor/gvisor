@@ -16,6 +16,7 @@ package mm
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -1262,6 +1263,159 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	}
 	if want := bytes.Repeat([]byte{1}, len(b)); !bytes.Equal(b, want) {
 		t.Errorf("CopyIn got %v want %v", b, want)
+	}
+}
+
+// TestDecommitDuringAsyncPageLoad checks that decommitting part of a
+// hugepage-backed private anonymous mapping while its MemoryFile is still
+// loading discards the checkpoint contents: a subsequent fault must return
+// zeroes, not the saved contents. After loading completes, decommitting part
+// of a huge page keeps the huge pma intact again.
+func TestDecommitDuringAsyncPageLoad(t *testing.T) {
+	for _, lazy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lazy=%t", lazy), func(t *testing.T) {
+			testDecommitDuringAsyncPageLoad(t, lazy)
+		})
+	}
+}
+
+func testDecommitDuringAsyncPageLoad(t *testing.T, lazy bool) {
+	// MMap eagerly populates anonymous mappings of at most HugePageSize bytes,
+	// which would allocate pmas over the restored pages; map two huge pages so
+	// that the pma can be inserted manually below.
+	hugeSize := uint64(hostarch.HugePageSize)
+	size := 2 * hugeSize
+	ctx := contexttest.Context(t)
+
+	src := newTestMemoryFile(t)
+	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous, Huge: true})
+	if err != nil {
+		t.Fatalf("Allocate got err %v want nil", err)
+	}
+	if !hostarch.IsHugePageAligned(fr.Start) {
+		t.Fatalf("Allocate returned non-hugepage-aligned offset %#x", fr.Start)
+	}
+	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, int(size)), int64(fr.Start)); err != nil {
+		t.Fatalf("Pwrite got err %v want nil", err)
+	}
+	var metadata, pages bytes.Buffer
+	saveDone := make(chan error, 1)
+	apfs, err := pgalloc.StartAsyncPagesFileSave(stateio.NewIOWriter(&pages, 1<<20, 1, 1), func(err error) { saveDone <- err })
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileSave got err %v want nil", err)
+	}
+	if err := src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PagesFile: apfs}); err != nil {
+		t.Fatalf("SaveTo got err %v want nil", err)
+	}
+	apfs.MemoryFilesDone()
+	if err := <-saveDone; err != nil {
+		t.Fatalf("async page save got err %v want nil", err)
+	}
+
+	// Gate all reads so that no page loads before the decommit below, in both
+	// lazy and eager modes.
+	mf := newTestMemoryFile(t)
+	gate := make(chan struct{})
+	loadDone := make(chan error, 1)
+	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), 0, gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{Lazy: lazy, Throttled: !lazy})
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
+	}
+	if err := mf.LoadFrom(ctx, &metadata, &pgalloc.LoadOpts{PagesFile: apfl}); err != nil {
+		t.Fatalf("LoadFrom got err %v want nil", err)
+	}
+	apfl.MemoryFilesDone()
+
+	// Map the restored pages with a single huge pma.
+	mm := testMemoryManager(ctx, t)
+	mm.mf = mf // mm has no mappings yet.
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   size,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	ar := hostarch.AddrRange{addr, addr + hostarch.Addr(size)}
+	mm.activeMu.Lock()
+	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
+		file:           mf,
+		off:            fr.Start,
+		translatePerms: hostarch.AnyAccess,
+		effectivePerms: hostarch.ReadWrite,
+		maxPerms:       hostarch.AnyAccess,
+		private:        true,
+		huge:           true,
+	})
+	mm.addRSSLocked(ar)
+	mm.activeMu.Unlock()
+
+	// Decommit all but the first and last small pages of the first huge page.
+	// None of the pages have been loaded yet.
+	discardStart := addr + pageSizeAddr
+	discardLen := hugeSize - 2*pageSize
+	if err := mm.Decommit(discardStart, discardLen); err != nil {
+		t.Fatalf("Decommit got err %v want nil", err)
+	}
+
+	// The decommitted range must fault in as zeroes. Open the gate first so
+	// that a regression (the range still loading checkpoint data) fails the
+	// assertion instead of blocking on the gated read.
+	close(gate)
+	b := make([]byte, pageSizeInt)
+	if _, err := mm.CopyIn(ctx, discardStart, b, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn of decommitted page got err %v want nil", err)
+	}
+	if want := make([]byte, pageSizeInt); !bytes.Equal(b, want) {
+		t.Errorf("CopyIn of decommitted page got %v want zeroes", b)
+	}
+
+	// The retained pages still load their checkpoint contents.
+	for _, at := range []hostarch.Addr{addr, addr + hostarch.Addr(hugeSize) - pageSizeAddr, addr + hostarch.Addr(hugeSize)} {
+		if _, err := mm.CopyIn(ctx, at, b, usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyIn at %#x got err %v want nil", at, err)
+		}
+		if want := bytes.Repeat([]byte{1}, pageSizeInt); !bytes.Equal(b, want) {
+			t.Errorf("CopyIn at %#x got %v want %v", at, b, want)
+		}
+	}
+
+	if err := mf.AwaitLoadAll(); err != nil {
+		t.Fatalf("AwaitLoadAll got err %v want nil", err)
+	}
+	if err := <-loadDone; err != nil {
+		t.Fatalf("async page load got err %v want nil", err)
+	}
+
+	// Late reads must not restore discarded data into the decommitted range.
+	if _, err := mm.CopyIn(ctx, discardStart, b, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn of decommitted page after loading got err %v want nil", err)
+	}
+	if want := make([]byte, pageSizeInt); !bytes.Equal(b, want) {
+		t.Errorf("CopyIn of decommitted page after loading got %v want zeroes", b)
+	}
+
+	// Loading has completed: decommitting part of the second huge page zeroes
+	// it in place and keeps the huge pma.
+	discardStart2 := addr + hostarch.Addr(hugeSize) + pageSizeAddr
+	if err := mm.Decommit(discardStart2, discardLen); err != nil {
+		t.Fatalf("Decommit after loading got err %v want nil", err)
+	}
+	if _, err := mm.CopyIn(ctx, discardStart2, b, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn of page decommitted after loading got err %v want nil", err)
+	}
+	if want := make([]byte, pageSizeInt); !bytes.Equal(b, want) {
+		t.Errorf("CopyIn of page decommitted after loading got %v want zeroes", b)
+	}
+	mm.activeMu.Lock()
+	pseg := mm.pmas.FindSegment(discardStart2)
+	keptHuge := pseg.Ok() && pseg.ValuePtr().huge
+	mm.activeMu.Unlock()
+	if !keptHuge {
+		t.Error("decommit after loading did not keep the huge pma intact")
 	}
 }
 

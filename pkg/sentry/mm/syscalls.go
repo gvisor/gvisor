@@ -1227,7 +1227,8 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 	//	- If we would invalidate only part of a huge page backing a private
 	//	anonymous mapping that we own (is not copy-on-write), use
 	//	MemoryFile.Decommit() instead to keep the allocated huge page intact for
-	//	future use.
+	//	future use. While the MemoryFile is loading, invalidate the PMA so that
+	//	pending checkpoint reads cannot restore discarded data to the mapping.
 	didUnmapAS := false
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
 	vseg := mm.vmas.LowerBoundSegment(ar.Start)
@@ -1252,7 +1253,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 			pma := pseg.ValuePtr()
 			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
 				psegAR := pseg.Range().Intersect(vsegAR)
-				if !psegAR.IsHugePageAligned() {
+				if !psegAR.IsHugePageAligned() && !mm.mf.IsAsyncLoading() {
 					firstHugeStart := psegAR.Start.HugeRoundDown()
 					firstHugeEnd := firstHugeStart + hostarch.Addr(hostarch.HugePageSize)
 					lastWholeHugeEnd := psegAR.End.HugeRoundDown()

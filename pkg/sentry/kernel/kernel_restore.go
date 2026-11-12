@@ -390,8 +390,8 @@ func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader
 
 func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) {
 	defer timeline.End()
-	defer pagesMetadata.Close()
 	cu := cleanup.Make(func() {
+		pagesMetadata.Close()
 		mfl.metadataWg.Done()
 		mfl.loadWg.Done()
 	})
@@ -484,6 +484,18 @@ func (mfl *AsyncMFLoader) WaitMainMFStart() error {
 func (mfl *AsyncMFLoader) WaitMetadata() error {
 	mfl.metadataWg.Wait()
 	return mfl.metadataErr
+}
+
+// RunIfNoPageLoadError runs f if page loading has not failed, or returns the
+// terminal error. f must not block or acquire locks. A nil mfl runs f directly.
+//
+// Preconditions: If mfl is non-nil, WaitMetadata has returned nil.
+func (mfl *AsyncMFLoader) RunIfNoPageLoadError(f func()) error {
+	if mfl == nil {
+		f()
+		return nil
+	}
+	return mfl.apfl.RunIfNoError(f)
 }
 
 // Wait waits for the background goroutine to successfully complete fully

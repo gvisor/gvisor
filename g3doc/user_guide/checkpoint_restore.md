@@ -108,17 +108,36 @@ prioritizes loading that page immediately to unblock the application thread.
 This can dramatically reduce the "Time to First Instruction" for large
 applications.
 
-Note that when this is enabled, the sandbox may continue to have an open FD on
-the snapshot files even after the sandboxed application has started. This means
-that until the sandbox has fully restored (async page loading has completed):
+`--background-load=eager|lazy` controls how background restore reads pages.
+`eager` (the default) reads all pages in the background. `lazy` reads a page
+only when the application accesses it, or when the next checkpoint needs it;
+untouched pages are never read. `lazy` requires `--background` and an
+uncompressed checkpoint with a separate pages file.
+
+Note that when background restore is enabled, the sandbox may continue to have
+an open FD on the snapshot files even after the sandboxed application has
+started. This means that until async page loading has completed:
 
 -   Deleting the pages file may not free disk space immediately on POSIX
     filesystems.
 -   Deleting the pages file may not be possible on non-POSIX filesystems.
 -   The mount containing the snapshot files cannot be unmounted.
 
-You can use `runsc wait --restore` to wait for restore to complete fully, after
-which you can clean up the `--image-path` directory if necessary.
+With `--background-load=lazy`, loading completes only when every page has been
+read or discarded, which may not happen until the next checkpoint. Until then,
+the snapshot files must remain available and unchanged:
+
+-   Deleting or truncating the pages file fails pending page reads and kills
+    the sandbox.
+-   Overwriting the pages file (for example, reusing a fixed object-storage
+    prefix for a new checkpoint) can silently load wrong page contents into the
+    running application. Use a distinct location for each checkpoint.
+
+You can use `runsc wait --restore` to wait until the sandbox is ready. With
+`--background-load=eager`, async page loading has completed at that point, and
+you can clean up the `--image-path` directory if necessary. With
+`--background-load=lazy`, keep the snapshot files until the next checkpoint or
+until the sandbox exits.
 
 ## How to use checkpoint/restore in Docker:
 
