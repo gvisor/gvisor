@@ -1227,8 +1227,27 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 	//	- If we would invalidate only part of a huge page backing a private
 	//	anonymous mapping that we own (is not copy-on-write), use
 	//	MemoryFile.Decommit() instead to keep the allocated huge page intact for
-	//	future use.
+	//	future use. If an asynchronous checkpoint read of that range is in
+	//	flight, invalidate the PMA instead so that Decommit doesn't hold
+	//	activeMu while waiting for the read. Background reads hold temporary
+	//	references. activeMu excludes awaited reads that could otherwise
+	//	depend on the removed PMA's reference; AwaitLoadAll's awaited reads
+	//	are excluded by save-side quiescence instead.
 	didUnmapAS := false
+	removePMA := func(pseg pmaIterator, removeAR hostarch.AddrRange) pmaIterator {
+		pseg = mm.pmas.Isolate(pseg, removeAR)
+		if !didUnmapAS {
+			// Unmap all of ar, not just pseg.Range(), to minimize host
+			// syscalls. AddressSpace mappings must be removed before
+			// pma.file.DecRef().
+			mm.unmapASLocked(ar)
+			didUnmapAS = true
+		}
+		pma := pseg.ValuePtr()
+		pma.file.DecRef(pseg.fileRange())
+		mm.removeRSSLocked(pseg.Range())
+		return mm.pmas.Remove(pseg).NextSegment()
+	}
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
 	vseg := mm.vmas.LowerBoundSegment(ar.Start)
 	if !vseg.Ok() {
@@ -1260,61 +1279,45 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 						// psegAR.Start is not hugepage-aligned.
 						if psegAR.End <= firstHugeEnd {
 							// All of psegAR falls within a single huge page.
-							mm.mf.Decommit(pseg.fileRangeOf(psegAR))
+							if mm.mf.Decommit(pseg.fileRangeOf(psegAR)) {
+								pseg = pseg.NextSegment()
+							} else {
+								pseg = removePMA(pseg, psegAR)
+							}
+							continue
+						}
+						// Combine two partial huge pages into one decommit. On
+						// conflict, handle each side separately below.
+						if firstHugeEnd == lastWholeHugeEnd && lastWholeHugeEnd != psegAR.End &&
+							mm.mf.Decommit(pseg.fileRangeOf(psegAR)) {
 							pseg = pseg.NextSegment()
 							continue
 						}
-						if firstHugeEnd == lastWholeHugeEnd && lastWholeHugeEnd != psegAR.End {
-							// All of psegAR falls within two huge pages, and
-							// psegAR.End is also not hugepage-aligned. The
-							// logic below would handle this correctly, but
-							// would make two separate calls to
-							// MemoryFile.Decommit() for the first and last
-							// huge pages respectively.
-							mm.mf.Decommit(pseg.fileRangeOf(psegAR))
-							pseg = pseg.NextSegment()
-							continue
+						headAR := hostarch.AddrRange{Start: psegAR.Start, End: firstHugeEnd}
+						if !mm.mf.Decommit(pseg.fileRangeOf(headAR)) {
+							pseg = removePMA(pseg, headAR)
 						}
-						mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{psegAR.Start, firstHugeEnd}))
 						psegAR.Start = firstHugeEnd
 					}
 					// Drop whole huge pages between psegAR.Start (which after the above
 					// is either firstHugeStart or firstHugeEnd) and lastWholeHugeEnd
 					// normally.
 					if psegAR.Start < lastWholeHugeEnd {
-						pseg = mm.pmas.Isolate(pseg, hostarch.AddrRange{psegAR.Start, lastWholeHugeEnd})
-						pma = pseg.ValuePtr()
-						if !didUnmapAS {
-							// Unmap all of ar, not just pseg.Range(), to minimize host
-							// syscalls. AddressSpace mappings must be removed before
-							// pma.file.DecRef().
-							mm.unmapASLocked(ar)
-							didUnmapAS = true
-						}
-						pma.file.DecRef(pseg.fileRange())
-						mm.removeRSSLocked(pseg.Range())
-						pseg = mm.pmas.Remove(pseg).NextSegment()
+						pseg = removePMA(pseg, hostarch.AddrRange{Start: psegAR.Start, End: lastWholeHugeEnd})
 					}
 					if lastWholeHugeEnd != psegAR.End {
 						// psegAR.End is not hugepage-aligned.
-						mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{lastWholeHugeEnd, psegAR.End}))
-						pseg = pseg.NextSegment()
+						tailAR := hostarch.AddrRange{Start: lastWholeHugeEnd, End: psegAR.End}
+						if mm.mf.Decommit(pseg.fileRangeOf(tailAR)) {
+							pseg = pseg.NextSegment()
+						} else {
+							pseg = removePMA(pseg, tailAR)
+						}
 					}
 					continue
 				}
 			}
-			pseg = mm.pmas.Isolate(pseg, vsegAR)
-			pma = pseg.ValuePtr()
-			if !didUnmapAS {
-				// Unmap all of ar, not just pseg.Range(), to minimize host
-				// syscalls. AddressSpace mappings must be removed before
-				// pma.file.DecRef().
-				mm.unmapASLocked(ar)
-				didUnmapAS = true
-			}
-			pma.file.DecRef(pseg.fileRange())
-			mm.removeRSSLocked(pseg.Range())
-			pseg = mm.pmas.Remove(pseg).NextSegment()
+			pseg = removePMA(pseg, vsegAR)
 		}
 		if ar.End <= vseg.End() {
 			break

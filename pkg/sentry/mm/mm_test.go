@@ -1130,36 +1130,222 @@ func TestSealedMapping(t *testing.T) {
 	wantError(t, linuxerr.EPERM, "child MUnmap(sealed)", mm2.MUnmap(ctx, sealedAddr, pageSize))
 }
 
-// gatedReaderAt blocks reads past offset from until `gate` is closed.
+// gatedReaderAt blocks reads past offset from until `gate` is closed. If
+// started is non-nil, ReadAt reports the offset of each read that will block.
 type gatedReaderAt struct {
 	io.ReaderAt
-	from int64
-	gate chan struct{}
+	from    int64
+	gate    chan struct{}
+	started chan<- int64
 }
 
 // ReadAt implements `io.ReaderAt.ReadAt`.
 func (g *gatedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off+int64(len(p)) > g.from {
+		if g.started != nil {
+			g.started <- off
+		}
 		<-g.gate
 	}
 	return g.ReaderAt.ReadAt(p, off)
 }
 
-func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
+func newTestMemoryFile(t *testing.T, huge bool) *pgalloc.MemoryFile {
+	t.Helper()
+	mf := makeTestMemoryFile(t, huge)
+	t.Cleanup(mf.Destroy)
+	return mf
+}
+
+func makeTestMemoryFile(t testing.TB, huge bool) *pgalloc.MemoryFile {
+	t.Helper()
+	opts := pgalloc.MemoryFileOpts{DisableMemoryAccounting: true, ExpectHugepages: huge, AdviseHugepage: huge}
 	memfd, err := memutil.CreateMemFD("mm-test-memory", 0)
 	if err != nil {
 		t.Fatalf("CreateMemFD: got err %v, want nil", err)
 	}
 	memfile := os.NewFile(uintptr(memfd), "mm-test-memory")
-	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
-		DisableMemoryAccounting: true,
-	})
+	mf, err := pgalloc.NewMemoryFile(memfile, opts)
 	if err != nil {
 		memfile.Close()
 		t.Fatalf("NewMemoryFile: got err %v, want nil", err)
 	}
-	t.Cleanup(mf.Destroy)
 	return mf
+}
+
+// saveTestMemory checkpoints anonymous pages filled with ones.
+func saveTestMemory(t testing.TB, ctx context.Context, size uint64, huge bool) (memmap.FileRange, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	src := makeTestMemoryFile(t, huge)
+	defer src.Destroy()
+	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous, Huge: huge})
+	if err != nil {
+		t.Fatalf("Allocate got err %v want nil", err)
+	}
+	defer src.DecRef(fr)
+	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, int(size)), int64(fr.Start)); err != nil {
+		t.Fatalf("Pwrite got err %v want nil", err)
+	}
+	metadata, pages := new(bytes.Buffer), new(bytes.Buffer)
+	saveDone := make(chan error, 1)
+	apfs, err := pgalloc.StartAsyncPagesFileSave(stateio.NewIOWriter(pages, 1<<20, 1, 1), func(err error) { saveDone <- err })
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileSave got err %v want nil", err)
+	}
+	if err := src.SaveTo(ctx, metadata, &pgalloc.SaveOpts{PagesFile: apfs}); err != nil {
+		t.Fatalf("SaveTo got err %v want nil", err)
+	}
+	apfs.MemoryFilesDone()
+	if err := <-saveDone; err != nil {
+		t.Fatalf("async page save got err %v want nil", err)
+	}
+	return fr, metadata, pages
+}
+
+// BenchmarkAsyncDecommit times in-place cancellation without checkpoint setup.
+// Each batch uses a fresh restore so every discard cancels an unstarted read.
+func BenchmarkAsyncDecommit(b *testing.B) {
+	for _, tc := range []struct {
+		name        string
+		discards    uint64
+		prefix      uint64
+		concurrent  bool
+		waitForExit bool
+	}{
+		{name: "InPlace", discards: 64, prefix: 1},
+		{name: "ActiveMu", discards: 64, prefix: 33, concurrent: true},
+		{name: "LoaderTail", discards: 1, prefix: 1, waitForExit: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := context.Background()
+			fr, metadata, pages := saveTestMemory(b, ctx, (tc.prefix+tc.discards)*pageSize, false)
+			var mm MemoryManager
+			var holdTime time.Duration
+			var readsCompleted int
+			for b.Loop() {
+				b.StopTimer()
+				func() {
+					mf := makeTestMemoryFile(b, false)
+					defer mf.Destroy()
+
+					first, guard := make(chan struct{}), make(chan struct{})
+					started := make(chan int64, int(tc.prefix+tc.discards))
+					reader := &gatedReaderAt{ReaderAt: bytes.NewReader(pages.Bytes()), gate: first, started: started}
+					if tc.concurrent {
+						// Let the prefix complete during decommit. Its final
+						// read blocks the sole slot before it can reach the
+						// pages being discarded.
+						reader.ReaderAt = &gatedReaderAt{ReaderAt: reader.ReaderAt, from: int64((tc.prefix - 1) * pageSize), gate: guard}
+					}
+					done := make(chan error, 1)
+					apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(reader, pageSize, 1, 1), func(err error) { done <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
+					if err != nil {
+						b.Fatal(err)
+					}
+					release := func() {
+						if first != nil {
+							close(first)
+							first = nil
+						}
+						close(guard)
+					}
+					loaded := false
+					defer func() {
+						if done != nil {
+							release()
+							if err := <-done; err != nil {
+								b.Error(err)
+							}
+						}
+						if loaded {
+							mf.DecRef(fr)
+						}
+					}()
+					err = mf.LoadFrom(ctx, bytes.NewReader(metadata.Bytes()), &pgalloc.LoadOpts{PagesFile: apfl})
+					apfl.MemoryFilesDone()
+					if err != nil {
+						b.Fatal(err)
+					}
+					loaded = true
+					if off := <-started; off != 0 {
+						b.Fatalf("first read offset = %d, want 0", off)
+					}
+
+					b.StartTimer()
+					if tc.concurrent {
+						close(first)
+						first = nil
+					}
+					for off := fr.Start + tc.prefix*pageSize; off < fr.End; off += pageSize {
+						discard := memmap.FileRange{Start: off, End: off + pageSize}
+						if tc.concurrent {
+							mm.activeMu.Lock()
+							start := time.Now()
+							ok := mf.Decommit(discard)
+							holdTime += time.Since(start)
+							mm.activeMu.Unlock()
+							if !ok {
+								b.Fatal("Decommit declined in-place cancellation")
+							}
+						} else if !mf.Decommit(discard) {
+							b.Fatal("Decommit declined in-place cancellation")
+						}
+					}
+					if tc.waitForExit {
+						release()
+						err = <-done
+						done = nil
+					}
+					b.StopTimer()
+					if tc.concurrent {
+						// With one slot, each subsequent read start follows a
+						// processed completion.
+						readsCompleted += len(started)
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+				}()
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(uint64(b.N)*tc.discards), "ns/op")
+			if tc.concurrent {
+				b.ReportMetric(float64(holdTime.Nanoseconds())/float64(uint64(b.N)*tc.discards), "ns/activeMu")
+				b.ReportMetric(float64(readsCompleted)/float64(b.N), "reads/batch")
+			}
+		})
+	}
+}
+
+// mapTestMemory maps the restored pages with a single PMA.
+func mapTestMemory(t *testing.T, ctx context.Context, mf *pgalloc.MemoryFile, fr memmap.FileRange) (*MemoryManager, hostarch.AddrRange) {
+	t.Helper()
+	mm := testMemoryManager(ctx, t)
+	mm.mf = mf // mm has no mappings yet.
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   fr.Length(),
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	ar := addr.MustToRange(fr.Length())
+	mm.activeMu.Lock()
+	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
+		file:           mf,
+		off:            fr.Start,
+		translatePerms: hostarch.AnyAccess,
+		effectivePerms: hostarch.ReadWrite,
+		maxPerms:       hostarch.AnyAccess,
+		private:        true,
+		huge:           mf.HugepagesEnabled(),
+	})
+	mm.addRSSLocked(ar)
+	mm.activeMu.Unlock()
+
+	return mm, ar
 }
 
 // TestIODuringAsyncPageLoad tests that I/O to part of a pma whose pages are
@@ -1171,65 +1357,22 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	)
 	ctx := contexttest.Context(t)
 
-	src := newTestMemoryFile(t)
-	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
-	if err != nil {
-		t.Fatalf("Allocate got err %v want nil", err)
-	}
-	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, size), int64(fr.Start)); err != nil {
-		t.Fatalf("Pwrite got err %v want nil", err)
-	}
-	var metadata, pages bytes.Buffer
-	saveDone := make(chan error, 1)
-	apfs, err := pgalloc.StartAsyncPagesFileSave(stateio.NewIOWriter(&pages, 1<<20, 1, 1), func(err error) { saveDone <- err })
-	if err != nil {
-		t.Fatalf("StartAsyncPagesFileSave got err %v want nil", err)
-	}
-	if err := src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PagesFile: apfs}); err != nil {
-		t.Fatalf("SaveTo got err %v want nil", err)
-	}
-	apfs.MemoryFilesDone()
-	if err := <-saveDone; err != nil {
-		t.Fatalf("async page save got err %v want nil", err)
-	}
-
-	mf := newTestMemoryFile(t)
+	fr, metadata, pages := saveTestMemory(t, ctx, size, false)
+	mf := newTestMemoryFile(t, false)
 	gate := make(chan struct{})
 	loadDone := make(chan error, 1)
-	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), gated, gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
+	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{ReaderAt: bytes.NewReader(pages.Bytes()), from: gated, gate: gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
 	if err != nil {
 		t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
 	}
-	if err := mf.LoadFrom(ctx, &metadata, &pgalloc.LoadOpts{PagesFile: apfl}); err != nil {
+	if err := mf.LoadFrom(ctx, metadata, &pgalloc.LoadOpts{PagesFile: apfl}); err != nil {
 		t.Fatalf("LoadFrom got err %v want nil", err)
 	}
 	apfl.MemoryFilesDone()
 
-	// Map the restored pages with a single pma.
-	mm := testMemoryManager(ctx, t)
-	mm.mf = mf // mm has no mappings yet.
+	mm, ar := mapTestMemory(t, ctx, mf, fr)
 	defer mm.DecUsers(ctx)
-	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:   size,
-		Private:  true,
-		Perms:    hostarch.ReadWrite,
-		MaxPerms: hostarch.AnyAccess,
-	})
-	if err != nil {
-		t.Fatalf("MMap got err %v want nil", err)
-	}
-	ar := hostarch.AddrRange{addr, addr + size}
-	mm.activeMu.Lock()
-	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
-		file:           mf,
-		off:            fr.Start,
-		translatePerms: hostarch.AnyAccess,
-		effectivePerms: hostarch.ReadWrite,
-		maxPerms:       hostarch.AnyAccess,
-		private:        true,
-	})
-	mm.addRSSLocked(ar)
-	mm.activeMu.Unlock()
+	addr := ar.Start
 
 	// I/O to pages past offset gated waits until gate is closed, but should
 	// not block concurrent I/O to other pages.
@@ -1262,6 +1405,199 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	}
 	if want := bytes.Repeat([]byte{1}, len(b)); !bytes.Equal(b, want) {
 		t.Errorf("CopyIn got %v want %v", b, want)
+	}
+}
+
+// TestDecommitDuringAsyncPageLoad checks that decommitting part of a huge pma
+// whose backing is being read invalidates the pma instead of waiting for the
+// read while holding activeMu.
+func TestDecommitDuringAsyncPageLoad(t *testing.T) {
+	for _, layout := range []string{"SingleHugePage", "TwoHugePages", "TwoHugePagesTailInFlight", "WithWholeHugePage", "TailInFlight"} {
+		t.Run(layout, func(t *testing.T) {
+			testDecommitDuringAsyncPageLoad(t, layout)
+		})
+	}
+}
+
+func testDecommitDuringAsyncPageLoad(t *testing.T, layout string) {
+	if uint64(hostarch.HugePageSize) > 2<<20 {
+		t.Skipf("test uses three huge pages of %d bytes each", uint64(hostarch.HugePageSize))
+	}
+	ctx := contexttest.Context(t)
+	size := 3 * uint64(hostarch.HugePageSize)
+	fr, metadata, pages := saveTestMemory(t, ctx, size, true)
+	mf := newTestMemoryFile(t, true)
+	gate := make(chan struct{})
+	closeGate := func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}
+	t.Cleanup(closeGate)
+	started := make(chan int64, int(size/pageSize))
+	gatedOffset := pageSize
+	switch layout {
+	case "TwoHugePagesTailInFlight":
+		gatedOffset = uint64(hostarch.HugePageSize)
+	case "TailInFlight":
+		gatedOffset += 2 * uint64(hostarch.HugePageSize)
+	}
+	reader := &gatedReaderAt{
+		ReaderAt: bytes.NewReader(pages.Bytes()),
+		from:     int64(gatedOffset),
+		gate:     gate,
+		started:  started,
+	}
+	loadDone := make(chan error, 1)
+	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(reader, pageSize, 1, 1), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
+	}
+	waitForLoad := func() {
+		t.Helper()
+		select {
+		case err := <-loadDone:
+			// Let cleanup observe the same result.
+			loadDone <- err
+			if err != nil {
+				t.Errorf("async page load got err %v want nil", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("async page loading did not finish")
+		}
+	}
+	t.Cleanup(func() {
+		closeGate()
+		apfl.MemoryFilesDone()
+		waitForLoad()
+	})
+	if err := mf.LoadFrom(ctx, metadata, &pgalloc.LoadOpts{PagesFile: apfl}); err != nil {
+		t.Fatalf("LoadFrom got err %v want nil", err)
+	}
+	apfl.MemoryFilesDone()
+
+	mm, ar := mapTestMemory(t, ctx, mf, fr)
+	defer mm.DecUsers(ctx)
+	addr := ar.Start
+
+	select {
+	case off := <-started:
+		if off != int64(gatedOffset) {
+			t.Fatalf("read started at offset %#x, want %#x", off, gatedOffset)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("read at offset %#x did not start", gatedOffset)
+	}
+	// Release the gated read before failing on timeout.
+	whileGated := func(name string, op func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- op() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(10 * time.Second):
+			closeGate()
+			t.Fatalf("%s waited for the checkpoint read", name)
+		}
+	}
+	inflight := addr + hostarch.Addr(gatedOffset)
+	start, end := inflight, inflight+pageSizeAddr
+	invalidated := []hostarch.Addr{inflight}
+	retained := []hostarch.Addr{addr}
+	zeroed := []hostarch.Addr{inflight}
+	switch layout {
+	case "SingleHugePage":
+		// Discard another small page whose checkpoint read hasn't started.
+		unstarted := end + pageSizeAddr
+		whileGated("Decommit unstarted page", func() error { return mm.Decommit(unstarted, pageSize) })
+		retained = append(retained, unstarted)
+		zeroed = append(zeroed, unstarted)
+	case "TwoHugePages":
+		boundary := start.MustHugeRoundUp()
+		end = boundary + pageSizeAddr
+		// Keep the unstarted side on its original backing.
+		retained = append(retained, boundary)
+		zeroed = append(zeroed, boundary)
+	case "TwoHugePagesTailInFlight":
+		// The last page of the first huge page is already loaded.
+		start -= pageSizeAddr
+		retained = append(retained, start)
+		zeroed = append(zeroed, start)
+	case "WithWholeHugePage":
+		boundary := start.MustHugeRoundUp()
+		end = ar.End - pageSizeAddr
+		invalidated = append(invalidated, boundary)
+		zeroed = append(zeroed, boundary)
+		// The unstarted tail is still decommitted in place.
+		retained = append(retained, end.HugeRoundDown())
+		zeroed = append(zeroed, end.HugeRoundDown())
+	case "TailInFlight":
+		// Keep a partial head and a whole huge page before the in-flight tail,
+		// exercising head success followed by tail failure.
+		start = addr + pageSizeAddr
+		whole := start.MustHugeRoundUp()
+		invalidated = append(invalidated, whole)
+		retained = append(retained, start)
+		zeroed = append(zeroed, start, whole)
+	}
+	whileGated("Decommit", func() error { return mm.Decommit(start, uint64(end-start)) })
+	retained = append(retained, end)
+	hasPMA := func(addr hostarch.Addr) bool {
+		mm.activeMu.RLock()
+		defer mm.activeMu.RUnlock()
+		return mm.pmas.FindSegment(addr).Ok()
+	}
+	for _, addr := range invalidated {
+		if hasPMA(addr) {
+			t.Errorf("invalidated address %#x still has a pma", addr)
+		}
+	}
+	for _, addr := range retained {
+		if off, _ := pmaAt(t, mm, addr); off != fr.Start+uint64(addr-ar.Start) {
+			t.Errorf("retained page at %#x changed backing", addr)
+		}
+	}
+
+	// A fault on the loaded first page must not wait for the blocked read.
+	whileGated("HandleUserFault", func() error {
+		return mm.HandleUserFault(ctx, addr, hostarch.Read, 0)
+	})
+
+	checkPage := func(addr hostarch.Addr, value byte) {
+		t.Helper()
+		got := make([]byte, pageSizeInt)
+		whileGated("CopyIn", func() error {
+			_, err := mm.CopyIn(ctx, addr, got, usermem.IOOpts{})
+			return err
+		})
+		if !bytes.Equal(got, bytes.Repeat([]byte{value}, len(got))) {
+			t.Errorf("page at %#x: got %#x..., want bytes %#x", addr, got[:4], value)
+		}
+	}
+
+	// Refault before the old read completes, then check the same page again
+	// after completion to detect stale checkpoint writes.
+	checkPage(inflight, 0)
+	newOff, _ := pmaAt(t, mm, inflight)
+	if oldOff := fr.Start + gatedOffset; newOff == oldOff {
+		t.Errorf("decommitted page reused old backing at %#x while its read was in flight", oldOff)
+	}
+
+	closeGate()
+	waitForLoad()
+	if off, _ := pmaAt(t, mm, inflight); off != newOff {
+		t.Errorf("decommitted page backing moved from %#x to %#x", newOff, off)
+	}
+	for _, addr := range zeroed {
+		checkPage(addr, 0)
+	}
+	for _, addr := range []hostarch.Addr{start - pageSizeAddr, end} {
+		checkPage(addr, 1)
 	}
 }
 
