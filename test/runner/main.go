@@ -830,6 +830,9 @@ func isWarning(line string) bool {
 	case strings.Contains(line, "Opened a writable executable"):
 	// Expected in some tests, eg. /gvisor/test/syscalls/linux/sysret.cc
 	case strings.Contains(line, "invalid rip for 64 bit mode"):
+	// Expected in tests that sigreturn with xfeatures that the application
+	// may not use, eg. /gvisor/test/syscalls/linux/arch_prctl.cc
+	case strings.Contains(line, "fpu.State.SanitizeUser returned error"):
 	// Expected in some tests that create pipes or sockets.
 	case strings.Contains(line, "Rejecting attempt to open fifo/pipe"):
 	case strings.Contains(line, "Rejecting attempt to open unix domain socket"):
