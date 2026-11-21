@@ -477,10 +477,102 @@ TEST(LandlockV1Test, MkdirOnReadOnlyProcMountReportsEnoentNotEacces) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, LinkOfUnsafeSourceReportsEpermNotEacces) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn("/tmp"));
+  TempPath src_file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  ASSERT_THAT(chmod(src_file.path().c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(chmod(dir.path().c_str(), 0777), SyscallSucceeds());
+  constexpr uid_t kNobody = 65534;
+  static std::string src;
+  static std::string dst;
+  src = src_file.path();
+  dst = JoinPath(dir.path(), "hardlink");
+
+  int control = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    if (syscall(SYS_setresuid, kNobody, kNobody, kNobody) != 0) {
+      _exit(kSetup);
+    }
+    _exit(ClassifyErrno(link(src.c_str(), dst.c_str())));
+  }));
+  SKIP_IF(!WIFEXITED(control) || WEXITSTATUS(control) != kErrPerm);
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    if (syscall(SYS_setresuid, kNobody, kNobody, kNobody) != 0) {
+      _exit(kSetup);
+    }
+    ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_MAKE_REG);
+    _exit(ClassifyErrno(link(src.c_str(), dst.c_str())));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrPerm)
+      << "exit status " << status;
+}
+
 void CreateFile(const std::string& path) {
   int fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
   ASSERT_THAT(fd, SyscallSucceeds());
   ASSERT_THAT(close(fd), SyscallSucceeds());
+}
+
+TEST(LandlockV1Test, LinkWhiteoutRequiresMakeReg) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  const bool erratum4 = IsRunningOnGvisor() || LandlockErratumFixed(4);
+  if (IsRunningOnGvisor()) {
+    EXPECT_TRUE(LandlockErratumFixed(4));
+  }
+
+  const TempPath root =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn("/tmp"));
+  const TempPath from_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(root.path()));
+  const TempPath to_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(root.path()));
+  const std::string src = JoinPath(from_dir.path(), "whiteout");
+  SKIP_IF(mknod(src.c_str(), S_IFCHR | 0600, makedev(0, 0)) != 0);
+  auto cleanup_src = Cleanup([&] { unlink(src.c_str()); });
+
+  constexpr uint64_t kHandled =
+      LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_CHAR;
+  const uint64_t want_right =
+      erratum4 ? LANDLOCK_ACCESS_FS_MAKE_REG : LANDLOCK_ACCESS_FS_MAKE_CHAR;
+  const uint64_t other_right =
+      erratum4 ? LANDLOCK_ACCESS_FS_MAKE_CHAR : LANDLOCK_ACCESS_FS_MAKE_REG;
+  const std::string same_dst = JoinPath(from_dir.path(), "linked");
+  const std::string cross_dst = JoinPath(to_dir.path(), "linked");
+
+  int denied_same = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyFsPolicy(kHandled, from_dir.path(), other_right);
+    _exit(ClassifyRefer(link(src.c_str(), same_dst.c_str())));
+  }));
+  EXPECT_TRUE(WIFEXITED(denied_same) && WEXITSTATUS(denied_same) == kDenied)
+      << "exit status " << denied_same;
+  unlink(same_dst.c_str());
+
+  int allowed_same = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyFsPolicy(kHandled, from_dir.path(), want_right);
+    _exit(ClassifyRefer(link(src.c_str(), same_dst.c_str())));
+  }));
+  EXPECT_TRUE(WIFEXITED(allowed_same) && WEXITSTATUS(allowed_same) == kAllowed)
+      << "exit status " << allowed_same;
+  unlink(same_dst.c_str());
+
+  int denied_cross = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyTwoDirPolicy(kHandled, from_dir.path(), want_right, to_dir.path(),
+                      other_right);
+    _exit(ClassifyRefer(link(src.c_str(), cross_dst.c_str())));
+  }));
+  EXPECT_TRUE(WIFEXITED(denied_cross) && WEXITSTATUS(denied_cross) == kDenied)
+      << "exit status " << denied_cross;
+
+  int exdev_cross = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyTwoDirPolicy(kHandled, from_dir.path(), 0, to_dir.path(), want_right);
+    _exit(ClassifyRefer(link(src.c_str(), cross_dst.c_str())));
+  }));
+  EXPECT_TRUE(WIFEXITED(exdev_cross) && WEXITSTATUS(exdev_cross) == kExdev)
+      << "exit status " << exdev_cross;
 }
 
 TEST(LandlockV1Test, RuleReachesFileThroughHardLink) {

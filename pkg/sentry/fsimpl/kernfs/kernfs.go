@@ -980,6 +980,24 @@ type inodeSymlink interface {
 	Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDentry, string, error)
 }
 
+// InodeLandlockFileTyper is implemented by kernfs Inodes whose file type for
+// Landlock checks may differ from the type in their mode, such as FUSE inodes,
+// which can be whiteouts.
+type InodeLandlockFileTyper interface {
+	// LandlockFileType returns the inode's file type for Landlock checks; see
+	// vfs.LandlockFileType.
+	LandlockFileType() linux.FileMode
+}
+
+// landlockFileType returns inode's file type for Landlock checks; see
+// vfs.LandlockFileType.
+func landlockFileType(inode Inode) linux.FileMode {
+	if t, ok := inode.(InodeLandlockFileTyper); ok {
+		return t.LandlockFileType()
+	}
+	return inode.Mode().FileType()
+}
+
 // InodeWithXattrs should be implemented by kernfs Inodes that support xattrs.
 type InodeWithXattrs interface {
 	// GetXattr returns the value associated with the given extended attribute.
