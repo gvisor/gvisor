@@ -135,6 +135,12 @@ type Filesystem struct {
 	// Synthetic mountpoint creation is exempt. This is immutable.
 	NoNegativeDentries bool
 
+	// LookupBeforeCreate looks up a name that has no cached dentry before
+	// deciding that it doesn't exist, when creating or renaming over it.
+	// Filesystems whose names may exist without a cached dentry, such as FUSE,
+	// set it. This is immutable.
+	LookupBeforeCreate bool
+
 	// root is the root dentry of this filesystem. Note that root may be nil for
 	// filesystems on a disconnected mount without a root (e.g. pipefs, sockfs,
 	// hostfs). Filesystem holds an extra reference on root to prevent it from
