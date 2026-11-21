@@ -924,6 +924,138 @@ TEST(LandlockV1Test, ChildRestrictionDoesNotAffectParent) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, MknodDeviceWithoutCapabilityIsEaccesUnderLandlock) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn("/tmp"));
+  ASSERT_THAT(chmod(dir.path().c_str(), 0777), SyscallSucceeds());
+  constexpr uid_t kNobody = 65534;
+  static std::string target;
+  target = JoinPath(dir.path(), "null");
+
+  int control = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    if (syscall(SYS_setresuid, kNobody, kNobody, kNobody) != 0) {
+      _exit(kSetup);
+    }
+    _exit(ClassifyErrno(mknod(target.c_str(), S_IFCHR | 0600, makedev(1, 3))));
+  }));
+  SKIP_IF(!WIFEXITED(control) || WEXITSTATUS(control) != kErrPerm);
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    if (syscall(SYS_setresuid, kNobody, kNobody, kNobody) != 0) {
+      _exit(kSetup);
+    }
+    ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_MAKE_CHAR);
+    _exit(ClassifyErrno(mknod(target.c_str(), S_IFCHR | 0600, makedev(1, 3))));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, MknodWhiteoutRequiresMakeReg) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  const bool erratum4 = IsRunningOnGvisor() || LandlockErratumFixed(4);
+  if (IsRunningOnGvisor()) {
+    EXPECT_TRUE(LandlockErratumFixed(4));
+  }
+
+  const TempPath root =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn("/tmp"));
+  const TempPath reg_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(root.path()));
+  const TempPath char_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(root.path()));
+  const std::string probe = JoinPath(root.path(), "probe");
+  const std::string allowed_whiteout = JoinPath(reg_dir.path(), "whiteout");
+  const std::string non_whiteout_chr = JoinPath(reg_dir.path(), "null");
+  const std::string denied_whiteout = JoinPath(char_dir.path(), "whiteout");
+
+  int control = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    if (!SetCapability(CAP_MKNOD, false).ok()) {
+      _exit(kSetup);
+    }
+    int rc = ClassifyErrno(mknod(probe.c_str(), S_IFCHR | 0600, makedev(0, 0)));
+    if (rc == kErrOk) {
+      unlink(probe.c_str());
+    }
+    _exit(rc);
+  }));
+  ASSERT_TRUE(WIFEXITED(control)) << "control status " << control;
+  const int control_res = WEXITSTATUS(control);
+  SKIP_IF(control_res != kErrOk && control_res != kErrPerm);
+
+  constexpr uint64_t kHandled =
+      LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_CHAR;
+  const uint64_t want_right =
+      erratum4 ? LANDLOCK_ACCESS_FS_MAKE_REG : LANDLOCK_ACCESS_FS_MAKE_CHAR;
+  const uint64_t other_right =
+      erratum4 ? LANDLOCK_ACCESS_FS_MAKE_CHAR : LANDLOCK_ACCESS_FS_MAKE_REG;
+
+  if (control_res == kErrOk) {
+    int allowed = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      if (!SetCapability(CAP_MKNOD, false).ok()) {
+        _exit(kSetup);
+      }
+      ApplyFsPolicy(kHandled, reg_dir.path(), want_right);
+      if (mknod(allowed_whiteout.c_str(), S_IFCHR | 0600, makedev(0, 0)) != 0) {
+        _exit(ClassifyErrno(-1));
+      }
+      struct stat st = {};
+      if (lstat(allowed_whiteout.c_str(), &st) != 0 || !S_ISCHR(st.st_mode) ||
+          st.st_rdev != makedev(0, 0)) {
+        _exit(kOther);
+      }
+      if (erratum4 &&
+          ClassifyErrno(mknod(non_whiteout_chr.c_str(), S_IFCHR | 0600,
+                              makedev(1, 3))) != kErrAcces) {
+        _exit(kOther);
+      }
+      _exit(kErrOk);
+    }));
+    EXPECT_TRUE(WIFEXITED(allowed) && WEXITSTATUS(allowed) == kErrOk)
+        << "exit status " << allowed;
+    unlink(allowed_whiteout.c_str());
+  }
+
+  int denied = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    if (!SetCapability(CAP_MKNOD, false).ok()) {
+      _exit(kSetup);
+    }
+    ApplyFsPolicy(kHandled, char_dir.path(), other_right);
+    _exit(ClassifyErrno(
+        mknod(denied_whiteout.c_str(), S_IFCHR | 0600, makedev(0, 0))));
+  }));
+  EXPECT_TRUE(WIFEXITED(denied) && WEXITSTATUS(denied) == kErrAcces)
+      << "exit status " << denied;
+  unlink(denied_whiteout.c_str());
+}
+
+TEST(LandlockV1Test, MknodSocketRequiresMakeSock) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath allowed_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath denied_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  static std::string allowed;
+  static std::string allowed_sock;
+  static std::string denied_sock;
+  allowed = allowed_dir.path();
+  allowed_sock = JoinPath(allowed_dir.path(), "sock");
+  denied_sock = JoinPath(denied_dir.path(), "sock");
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    ApplyFsPolicy(LANDLOCK_ACCESS_FS_MAKE_SOCK, allowed,
+                  LANDLOCK_ACCESS_FS_MAKE_SOCK);
+    if (mknod(allowed_sock.c_str(), S_IFSOCK | 0600, 0) != 0) {
+      _exit(kOther);
+    }
+    _exit(ClassifyFs(mknod(denied_sock.c_str(), S_IFSOCK | 0600, 0)));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "exit status " << status;
+  EXPECT_THAT(unlink(allowed_sock.c_str()), SyscallSucceeds());
+}
+
 TEST(LandlockV1Test, OpenCreatOfExistingFileNeedsNoMakeReg) {
   SKIP_IF(LandlockAbiVersion() < 1);
 
@@ -1223,6 +1355,27 @@ TEST(LandlockV1Test, BindMountedNamespaceFileIsCheckedLikeAnyFile) {
   }));
   SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, DeviceMknodIntoUnwritableDirIsEaccesBeforeCapability) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn("/tmp"));
+  ASSERT_THAT(chmod(dir.path().c_str(), 0755), SyscallSucceeds());
+  constexpr uid_t kNobody = 65534;
+  const std::string node = JoinPath(dir.path(), "null");
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyFsPolicy(LANDLOCK_ACCESS_FS_MAKE_CHAR, dir.path(),
+                  LANDLOCK_ACCESS_FS_MAKE_CHAR);
+    if (syscall(SYS_setresuid, kNobody, kNobody, kNobody) != 0) {
+      _exit(kUnsupported);
+    }
+    _exit(ClassifyErrno(mknod(node.c_str(), S_IFCHR | 0600, makedev(1, 3))));
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
       << "exit status " << status;
 }
 

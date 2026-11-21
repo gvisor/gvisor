@@ -105,6 +105,21 @@ func landlockAccessFSForCreate(mode linux.FileMode) uint64 {
 	}
 }
 
+// LandlockFileType returns the file type whose creation right Landlock checks
+// for a file of mode's type with device number major:minor: mode's type,
+// except ModeRegular for a whiteout, a character device with device number
+// 0:0. A whiteout marks a file as absent from an overlay, so creating one, or
+// moving or linking one into a directory, needs LANDLOCK_ACCESS_FS_MAKE_REG
+// rather than LANDLOCK_ACCESS_FS_MAKE_CHAR, as on Linux since Landlock
+// erratum 4.
+func LandlockFileType(mode linux.FileMode, major, minor uint32) linux.FileMode {
+	ftype := mode.FileType()
+	if ftype == linux.ModeCharacterDevice && major == 0 && minor == 0 {
+		return linux.ModeRegular
+	}
+	return ftype
+}
+
 // checkLandlockGate returns EACCES if VFS must refuse to hand path operation
 // op, which may need the filesystem rights in accessFS, to the filesystem of
 // rp.Mount(), and nil otherwise. VFS refuses it if rp's Landlock domain
@@ -120,11 +135,16 @@ func landlockAccessFSForCreate(mode linux.FileMode) uint64 {
 // does not check opens itself, even beneath a rule that allows reading it.
 func (rp *ResolvingPath) checkLandlockGate(op LandlockOps, accessFS uint64) error {
 	dom := LandlockDomainOf(rp.creds)
-	if dom == nil || dom.HandledAccessFS()&accessFS == 0 || rp.mount.IsInternal() {
-		return nil
-	}
-	if c, ok := rp.mount.fs.impl.(LandlockCheckingFilesystemImpl); ok && c.LandlockCheckedOps()&op != 0 {
+	if dom == nil || dom.HandledAccessFS()&accessFS == 0 || rp.mount.IsInternal() || rp.landlockChecksOp(op) {
 		return nil
 	}
 	return linuxerr.EACCES
+}
+
+// landlockChecksOp returns true if the filesystem of rp.Mount() checks the
+// access of path operation op against Landlock domains itself (see
+// LandlockCheckingFilesystemImpl).
+func (rp *ResolvingPath) landlockChecksOp(op LandlockOps) bool {
+	c, ok := rp.mount.fs.impl.(LandlockCheckingFilesystemImpl)
+	return ok && c.LandlockCheckedOps()&op != 0
 }
