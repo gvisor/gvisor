@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
@@ -1492,6 +1493,80 @@ func (vfs *VirtualFilesystem) getMountpoint(ctx context.Context, creds *auth.Cre
 		return VirtualDentry{}, linuxerr.EINVAL
 	}
 	return vd, nil
+}
+
+// FollowUp returns the mount point of mnt: the dentry that mnt is mounted on,
+// reached through the parent mount. It takes references on the returned
+// VirtualDentry. If mnt has no parent, FollowUp returns (VirtualDentry{},
+// false).
+//
+// FollowUp is analogous to Linux's fs/namei.c:follow_up().
+//
+// Preconditions: The caller holds a reference on mnt.
+func (vfs *VirtualFilesystem) FollowUp(ctx context.Context, mnt *Mount) (VirtualDentry, bool) {
+retry:
+	epoch := vfs.mounts.seq.BeginRead()
+	parent, point := mnt.parent(), mnt.point()
+	if !vfs.mounts.seq.ReadOk(epoch) {
+		goto retry
+	}
+	if parent == nil {
+		return VirtualDentry{}, false
+	}
+	if !parent.tryIncMountedRef() {
+		// Raced with umount.
+		goto retry
+	}
+	if !point.TryIncRef() {
+		// Since Mount holds a reference on Mount.key.point, this can only
+		// happen due to a racing change to Mount.key.
+		parent.DecRef(ctx)
+		goto retry
+	}
+	if !vfs.mounts.seq.ReadOk(epoch) {
+		point.DecRef(ctx)
+		parent.DecRef(ctx)
+		goto retry
+	}
+	return VirtualDentry{mount: parent, dentry: point}, true
+}
+
+// PathPts returns the file named "pts" in the directory that contains the
+// file at vd, reached through vd.Mount(), after following any mounts stacked
+// on it. It takes references on the returned VirtualDentry. It does not follow
+// a symbolic link at "pts". If vd is the root of its mount, PathPts returns
+// ENOENT.
+//
+// PathPts is analogous to Linux's fs/namei.c:path_pts().
+//
+// Preconditions: The caller holds references on vd.
+func (vfs *VirtualFilesystem) PathPts(ctx context.Context, creds *auth.Credentials, vd VirtualDentry) (VirtualDentry, error) {
+	if vd.dentry == vd.mount.root {
+		return VirtualDentry{}, linuxerr.ENOENT
+	}
+	var parent *Dentry
+	first := true
+	vd.mount.fs.impl.WalkAncestors(vd.dentry, func(d *Dentry) bool {
+		if first {
+			first = false
+			return true
+		}
+		if d.TryIncRef() {
+			parent = d
+		}
+		return false
+	})
+	if parent == nil {
+		return VirtualDentry{}, linuxerr.ENOENT
+	}
+	vd.mount.IncRef()
+	dir := VirtualDentry{mount: vd.mount, dentry: parent}
+	defer dir.DecRef(ctx)
+	return vfs.GetDentryAt(ctx, creds, &PathOperation{
+		Root:  dir,
+		Start: dir,
+		Path:  fspath.Parse("pts"),
+	}, &GetDentryOptions{})
 }
 
 // getMountpointAt returns the mount point for the stack of Mounts including

@@ -725,6 +725,30 @@ TEST(LandlockV1Test, MqOpenDescriptorCannotNameRule) {
       SyscallFailsWithErrno(EBADFD));
 }
 
+TEST(LandlockV1Test, TiocgptpeerChecksOpenRightsUnlessOPath) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  int master = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+  SKIP_IF(master < 0);
+  auto cleanup =
+      Cleanup([&] { EXPECT_THAT(close(master), SyscallSucceeds()); });
+  int unlock = 0;
+  ASSERT_THAT(ioctl(master, TIOCSPTLCK, &unlock), SyscallSucceeds());
+
+  auto peer = [&](int flags) {
+    return InForkedProcess([&] {
+      ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_READ_FILE |
+                              LANDLOCK_ACCESS_FS_WRITE_FILE);
+      _exit(ClassifyFs(ioctl(master, TIOCGPTPEER, flags)));
+    });
+  };
+  int status = ASSERT_NO_ERRNO_AND_VALUE(peer(O_RDWR | O_NOCTTY));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "O_RDWR: exit status " << status;
+  status = ASSERT_NO_ERRNO_AND_VALUE(peer(O_PATH));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "O_PATH: exit status " << status;
+}
+
 TEST(LandlockV1Test, DomainEnforcedAfterExecve) {
   SKIP_IF(LandlockAbiVersion() < 1);
   SKIP_IF(access("/bin/sh", X_OK) != 0);
@@ -956,6 +980,202 @@ TEST(LandlockV1Test, WriteOpenOnReadOnlyMountIsErofsBeforeLandlock) {
     _exit(ClassifyErrno(open(target.c_str(), O_RDONLY | O_TRUNC)));
   }));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrRofs)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, TiocgptpeerWithOPathReturnsOPathFile) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  int master = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+  SKIP_IF(master < 0);
+  auto cleanup =
+      Cleanup([&] { EXPECT_THAT(close(master), SyscallSucceeds()); });
+  int unlock = 0;
+  ASSERT_THAT(ioctl(master, TIOCSPTLCK, &unlock), SyscallSucceeds());
+
+  for (int flags : {O_PATH, O_RDWR | O_PATH, O_PATH | O_DIRECTORY}) {
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_READ_FILE |
+                              LANDLOCK_ACCESS_FS_WRITE_FILE);
+      int peer = ioctl(master, TIOCGPTPEER, flags | O_NOCTTY | O_NONBLOCK);
+      if (peer < 0) {
+        _exit(kSetup);
+      }
+      int fl = fcntl(peer, F_GETFL);
+      if (fl < 0 || (fl & O_PATH) == 0) {
+        _exit(kOther);
+      }
+      char c = 'x';
+      if (write(peer, &c, 1) >= 0 || errno != EBADF) {
+        _exit(kOther);
+      }
+      if (read(peer, &c, 1) >= 0 || errno != EBADF) {
+        _exit(kOther);
+      }
+      _exit(kAllowed);
+    }));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+        << "flags " << flags << ": exit status " << status;
+  }
+}
+
+TEST(LandlockV1Test, TiocgptpeerIgnoresOvermountOnReplica) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) == 0);
+    const std::string pts = JoinPath(root.path(), "pts");
+    const std::string cover_dir = JoinPath(root.path(), "cover");
+    TEST_PCHECK(mkdir(pts.c_str(), 0755) == 0);
+    TEST_PCHECK(mkdir(cover_dir.c_str(), 0755) == 0);
+    const std::string cover_file = JoinPath(cover_dir, "file");
+    int cfd = open(cover_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    TEST_PCHECK(cfd >= 0);
+    close(cfd);
+
+    if (mount("devpts", pts.c_str(), "devpts", 0,
+              "newinstance,ptmxmode=0666,mode=0620") != 0) {
+      _exit(kUnsupported);
+    }
+    int master =
+        open(JoinPath(pts, "ptmx").c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0) {
+      _exit(kUnsupported);
+    }
+    int unlock = 0;
+    TEST_PCHECK(ioctl(master, TIOCSPTLCK, &unlock) == 0);
+    int ptn = -1;
+    TEST_PCHECK(ioctl(master, TIOCGPTN, &ptn) == 0);
+    const std::string replica_path = JoinPath(pts, absl::StrCat(ptn));
+    TEST_PCHECK(mount(cover_file.c_str(), replica_path.c_str(), nullptr,
+                      MS_BIND, nullptr) == 0);
+
+    constexpr uint64_t kRw =
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+
+    pid_t pid = fork();
+    TEST_PCHECK(pid >= 0);
+    if (pid == 0) {
+      ApplyFsPolicy(kRw, cover_dir, kRw);
+      if (ClassifyErrno(ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY)) !=
+          kErrAcces) {
+        _exit(kOther);
+      }
+      int pfd = ioctl(master, TIOCGPTPEER, O_PATH | O_NOCTTY);
+      if (pfd < 0) {
+        _exit(kOther);
+      }
+      struct stat st = {};
+      char link_buf[256] = {};
+      ssize_t link_len = readlink(absl::StrCat("/proc/self/fd/", pfd).c_str(),
+                                  link_buf, sizeof(link_buf));
+      if (fstat(pfd, &st) != 0 || !S_ISCHR(st.st_mode) || link_len <= 0 ||
+          std::string(link_buf, link_len) != replica_path) {
+        _exit(kOther);
+      }
+      close(pfd);
+      _exit(kAllowed);
+    }
+    int child_status = 0;
+    TEST_PCHECK(waitpid(pid, &child_status, 0) == pid);
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != kAllowed) {
+      _exit(kOther);
+    }
+
+    ApplyFsPolicy(kRw, pts, kRw);
+    int peer = ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY);
+    if (peer < 0) {
+      _exit(ClassifyErrno(-1));
+    }
+    struct stat st = {};
+    char link_buf[256] = {};
+    ssize_t link_len = readlink(absl::StrCat("/proc/self/fd/", peer).c_str(),
+                                link_buf, sizeof(link_buf));
+    if (fstat(peer, &st) != 0 || !S_ISCHR(st.st_mode) || link_len <= 0 ||
+        std::string(link_buf, link_len) != replica_path) {
+      _exit(kOther);
+    }
+    close(peer);
+    _exit(kAllowed);
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, TiocgptpeerViaBindMountedPtmxChecksDevptsMount) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) == 0);
+    const std::string dev = JoinPath(root.path(), "dev");
+    const std::string pts = JoinPath(dev, "pts");
+    const std::string ptmx = JoinPath(dev, "ptmx");
+    TEST_PCHECK(mkdir(dev.c_str(), 0755) == 0);
+    TEST_PCHECK(mkdir(pts.c_str(), 0755) == 0);
+    int pfd = open(ptmx.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    TEST_PCHECK(pfd >= 0);
+    close(pfd);
+
+    if (mount("devpts", pts.c_str(), "devpts", 0,
+              "newinstance,ptmxmode=0666,mode=0620") != 0) {
+      _exit(kUnsupported);
+    }
+    TEST_PCHECK(mount(JoinPath(pts, "ptmx").c_str(), ptmx.c_str(), nullptr,
+                      MS_BIND, nullptr) == 0);
+
+    int master = open(ptmx.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0) {
+      _exit(kUnsupported);
+    }
+    int unlock = 0;
+    TEST_PCHECK(ioctl(master, TIOCSPTLCK, &unlock) == 0);
+    int ptn = -1;
+    TEST_PCHECK(ioctl(master, TIOCGPTN, &ptn) == 0);
+    const std::string replica_path = JoinPath(pts, absl::StrCat(ptn));
+
+    constexpr uint64_t kRw =
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+
+    pid_t pid = fork();
+    TEST_PCHECK(pid >= 0);
+    if (pid == 0) {
+      ApplyFsPolicy(kRw, ptmx, kRw);
+      _exit(ClassifyErrno(ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY)));
+    }
+    int child_status = 0;
+    TEST_PCHECK(waitpid(pid, &child_status, 0) == pid);
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != kErrAcces) {
+      _exit(kOther);
+    }
+
+    ApplyFsPolicy(kRw, pts, kRw);
+    int peer = ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY);
+    if (peer < 0) {
+      _exit(ClassifyErrno(-1));
+    }
+    char link_buf[256] = {};
+    ssize_t link_len = readlink(absl::StrCat("/proc/self/fd/", peer).c_str(),
+                                link_buf, sizeof(link_buf));
+    if (link_len <= 0 || std::string(link_buf, link_len) != replica_path) {
+      _exit(kOther);
+    }
+    close(peer);
+    _exit(kAllowed);
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
       << "exit status " << status;
 }
 
