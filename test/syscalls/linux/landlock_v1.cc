@@ -2010,6 +2010,52 @@ TEST(LandlockV1Test, WriteOpenOnReadOnlyMountIsErofsBeforeLandlock) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, RenameOntoAncestorIsEnotemptyBeforeLandlock) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath a =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  const TempPath b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(a.path()));
+  static std::string src;
+  static std::string dst;
+  src = b.path();
+  dst = a.path();
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_MAKE_DIR |
+                            LANDLOCK_ACCESS_FS_REMOVE_DIR);
+    _exit(ClassifyErrno(rename(src.c_str(), dst.c_str())));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrNotempty)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, ExchangeWithOwnAncestorIsEinvalBeforeLandlock) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string sub = JoinPath(dir.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+  const std::string file = JoinPath(sub, "file");
+  ASSERT_NO_ERRNO(Open(file, O_WRONLY | O_CREAT, 0644));
+  auto cleanup = Cleanup([&] {
+    unlink(file.c_str());
+    rmdir(sub.c_str());
+  });
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyFsPolicy(kFsAccessV1, dir.path(), kFsAccessV1);
+    int rc = syscall(SYS_renameat2, AT_FDCWD, file.c_str(), AT_FDCWD,
+                     sub.c_str(), RENAME_EXCHANGE);
+    if (rc == 0) {
+      _exit(kAllowed);
+    }
+    _exit(errno == EINVAL ? kDenied : kOther);
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kDenied)
+      << "exit status " << status;
+}
+
 int RunFailedUnixBindRace(const std::string& root, bool landlocked) {
   TEST_PCHECK(chdir(root.c_str()) == 0);
   TEST_PCHECK(mkdir("scratch", 0755) == 0);
@@ -2077,6 +2123,88 @@ int RunFailedUnixBindRace(const std::string& root, bool landlocked) {
   done.store(true);
   swapper.Join();
   return result;
+}
+
+#ifndef RENAME_WHITEOUT
+#define RENAME_WHITEOUT (1 << 2)
+#endif
+
+TEST(LandlockV1Test, RenameWithWhiteoutFlagRequiresMakeRegOnSourceParent) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  const bool erratum4 = IsRunningOnGvisor() || LandlockErratumFixed(4);
+  if (IsRunningOnGvisor()) {
+    EXPECT_TRUE(LandlockErratumFixed(4));
+  }
+  SKIP_IF(!erratum4);
+
+  const TempPath root =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn("/tmp"));
+  const TempPath from_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(root.path()));
+  const TempPath to_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(root.path()));
+  const std::string src_dir = JoinPath(from_dir.path(), "sub");
+  ASSERT_THAT(mkdir(src_dir.c_str(), 0755), SyscallSucceeds());
+  const std::string same_dst = JoinPath(from_dir.path(), "moved");
+  const std::string cross_dst = JoinPath(to_dir.path(), "moved");
+  auto cleanup = Cleanup([&] {
+    unlink(src_dir.c_str());
+    rmdir(src_dir.c_str());
+    rmdir(same_dst.c_str());
+  });
+
+  constexpr uint64_t kHandled =
+      LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR |
+      LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_CHAR;
+
+  int denied_same = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyFsPolicy(kHandled, from_dir.path(),
+                  LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR |
+                      LANDLOCK_ACCESS_FS_MAKE_CHAR);
+    _exit(ClassifyErrno(syscall(SYS_renameat2, AT_FDCWD, src_dir.c_str(),
+                                AT_FDCWD, same_dst.c_str(), RENAME_WHITEOUT)));
+  }));
+  EXPECT_TRUE(WIFEXITED(denied_same) && WEXITSTATUS(denied_same) == kErrAcces)
+      << "exit status " << denied_same;
+
+  int denied_cross = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyTwoDirPolicy(
+        kHandled, from_dir.path(),
+        LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_MAKE_CHAR,
+        to_dir.path(),
+        LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG);
+    _exit(ClassifyErrno(syscall(SYS_renameat2, AT_FDCWD, src_dir.c_str(),
+                                AT_FDCWD, cross_dst.c_str(), RENAME_WHITEOUT)));
+  }));
+  EXPECT_TRUE(WIFEXITED(denied_cross) && WEXITSTATUS(denied_cross) == kErrAcces)
+      << "exit status " << denied_cross;
+
+  int exdev_cross = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyTwoDirPolicy(
+        kHandled, from_dir.path(),
+        LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG,
+        to_dir.path(), LANDLOCK_ACCESS_FS_MAKE_DIR);
+    _exit(ClassifyErrno(syscall(SYS_renameat2, AT_FDCWD, src_dir.c_str(),
+                                AT_FDCWD, cross_dst.c_str(), RENAME_WHITEOUT)));
+  }));
+  EXPECT_TRUE(WIFEXITED(exdev_cross) && WEXITSTATUS(exdev_cross) == kErrExdev)
+      << "exit status " << exdev_cross;
+
+  int allowed_same = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    ApplyFsPolicy(kHandled, from_dir.path(),
+                  LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR |
+                      LANDLOCK_ACCESS_FS_MAKE_REG);
+    _exit(ClassifyErrno(syscall(SYS_renameat2, AT_FDCWD, src_dir.c_str(),
+                                AT_FDCWD, same_dst.c_str(), RENAME_WHITEOUT)));
+  }));
+  ASSERT_TRUE(WIFEXITED(allowed_same)) << "exit status " << allowed_same;
+  EXPECT_THAT(WEXITSTATUS(allowed_same), ::testing::AnyOf(kErrOk, kErrInval));
+  if (WEXITSTATUS(allowed_same) == kErrOk) {
+    struct stat st = {};
+    ASSERT_THAT(lstat(src_dir.c_str(), &st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISCHR(st.st_mode));
+    EXPECT_EQ(st.st_rdev, makedev(0, 0));
+  }
 }
 
 TEST(LandlockV1Test, FailedUnixBindRemovesOnlyTheFileItCreated) {

@@ -404,7 +404,10 @@ func (rp *ResolvingPath) CheckLandlockLink(ctx context.Context, newParent *Dentr
 // file, and newParent needs the right to create it and, if a file is replaced,
 // the right to remove that file. With RENAME_EXCHANGE, each parent needs the
 // rights to remove the file that leaves it and to create the file that enters
-// it. If oldParent is newParent, the union of these rights is checked on it.
+// it. With RENAME_WHITEOUT, oldParent also needs LANDLOCK_ACCESS_FS_MAKE_REG
+// for the whiteout that the rename leaves at the old name (see
+// LandlockFileType). If oldParent is newParent, the union of these rights is
+// checked on it.
 //
 // As for CheckLandlockLink, Landlock ABI v1 has no right that allows a file to
 // change its parent directory: if oldParent is not newParent, the rename fails
@@ -429,6 +432,9 @@ func (rp *ResolvingPath) CheckLandlockRename(ctx context.Context, oldParent, new
 		if flags&linux.RENAME_EXCHANGE != 0 {
 			oldAccessFS |= landlockAccessFSForCreate(replacedType)
 		}
+	}
+	if flags&linux.RENAME_WHITEOUT != 0 {
+		oldAccessFS |= linux.LANDLOCK_ACCESS_FS_MAKE_REG
 	}
 	if oldParent == newParent {
 		return rp.checkLandlock(ctx, dom, oldParent, oldAccessFS|newAccessFS)
