@@ -105,6 +105,16 @@ func landlockAccessFSForCreate(mode linux.FileMode) uint64 {
 	}
 }
 
+// landlockAccessFSForRemove returns the filesystem right that removing a file
+// of mode's type from its directory needs: LANDLOCK_ACCESS_FS_REMOVE_DIR for a
+// directory, and LANDLOCK_ACCESS_FS_REMOVE_FILE for any other file.
+func landlockAccessFSForRemove(mode linux.FileMode) uint64 {
+	if mode.FileType() == linux.ModeDirectory {
+		return linux.LANDLOCK_ACCESS_FS_REMOVE_DIR
+	}
+	return linux.LANDLOCK_ACCESS_FS_REMOVE_FILE
+}
+
 // LandlockFileType returns the file type whose creation right Landlock checks
 // for a file of mode's type with device number major:minor: mode's type,
 // except ModeRegular for a whiteout, a character device with device number
