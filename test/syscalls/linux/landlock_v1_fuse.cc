@@ -43,6 +43,7 @@
 #include "test/util/linux_capability_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
@@ -50,6 +51,37 @@ namespace gvisor {
 namespace testing {
 
 namespace {
+
+TEST(LandlockV1FuseTest, RulesOnFilesSurviveCheckpoint) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath allowed =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  const TempPath denied =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE |
+                                LANDLOCK_ACCESS_FS_READ_DIR);
+    AddPathRule(ruleset, allowed.path(), LANDLOCK_ACCESS_FS_READ_FILE);
+    AddPathRule(ruleset, dir.path(), LANDLOCK_ACCESS_FS_READ_DIR);
+    EnforceOrDie(ruleset);
+    MaybeSave();
+    if (TryReadOpen(allowed.path()) != kAllowed ||
+        TryReadOpen(denied.path()) != kDenied) {
+      _exit(kOther);
+    }
+    int fd = open(dir.path().c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) {
+      _exit(kOther);
+    }
+    close(fd);
+    _exit(kAllowed);
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
 
 TEST(LandlockV1FuseTest, WhiteoutLinkAndRenameRequireMakeReg) {
   SKIP_IF(LandlockAbiVersion() < 1);

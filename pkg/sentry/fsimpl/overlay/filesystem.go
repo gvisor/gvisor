@@ -2397,6 +2397,46 @@ func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
 		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
 }
 
+// LandlockDetachDeletedOnSave implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockDetachDeletedOnSave. An overlay
+// file keeps its layer files alive, so an overlay cannot save a deleted file
+// if any of its layers cannot. For example, the root filesystem overlay of a
+// container, whose lower layer is a gofer filesystem, returns true.
+func (fs *filesystem) LandlockDetachDeletedOnSave() bool {
+	return fs.landlockDetachDeleted
+}
+
+// LandlockFileDeletedOnSave implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockFileDeletedOnSave. An overlay
+// file counts as deleted if it was deleted on the overlay, or if any of its
+// layer files counts as deleted on its layer's filesystem, such as a lower
+// layer file deleted directly on its gofer filesystem: the overlay file keeps
+// its layer files alive, so the checkpoint would fail on them.
+func (fs *filesystem) LandlockFileDeletedOnSave(vd *vfs.Dentry) bool {
+	if vd.IsDead() {
+		return true
+	}
+	d := vd.Impl().(*dentry)
+	d.copyMu.RLock()
+	upperVD := d.upperVD
+	d.copyMu.RUnlock()
+	if layerFileDeletedOnSave(upperVD) {
+		return true
+	}
+	for _, lowerVD := range d.lowerVDs {
+		if layerFileDeletedOnSave(lowerVD) {
+			return true
+		}
+	}
+	return false
+}
+
+// LandlockStackDepth implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockStackDepth.
+func (fs *filesystem) LandlockStackDepth() int {
+	return fs.stackDepth
+}
+
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
 func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
 	genericWalkAncestors(fs, d.Impl().(*dentry), visit)

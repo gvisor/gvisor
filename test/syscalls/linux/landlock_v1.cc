@@ -2131,6 +2131,84 @@ TEST(LandlockV1Test, OverlayOfLandlockedCreatorIsNotCheckedInItsLayers) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, RuleOnUnlinkedTmpfsFileSurvivesCheckpoint) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const TempPath mnt_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", mnt_dir.path().c_str(), "tmpfs", 0, nullptr) ==
+                0);
+    const std::string target = JoinPath(mnt_dir.path(), "f");
+    int fd = open(target.c_str(), O_CREAT | O_RDWR, 0644);
+    TEST_PCHECK(fd >= 0);
+    ApplyFsPolicy(LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+                  target,
+                  LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE);
+    TEST_PCHECK(unlink(target.c_str()) == 0);
+    MaybeSave();
+    const std::string proc_path = "/proc/self/fd/" + std::to_string(fd);
+    _exit(ClassifyFs(open(proc_path.c_str(), O_RDWR)));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, CheckpointWithRuleOnOverlayFileDeletedFromLowerLayer) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string lower1 = JoinPath(root.path(), "lower1");
+  const std::string lower2 = JoinPath(root.path(), "lower2");
+  const std::string victim = JoinPath(lower1, "victim");
+  ASSERT_THAT(mkdir(lower1.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(lower2.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkfifo(victim.c_str(), 0600), SyscallSucceeds());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    int fs_fd = syscall(SYS_fsopen, "overlay", 0);
+    if (fs_fd < 0) {
+      _exit(kUnsupported);
+    }
+    const std::string lowers = absl::StrCat(lower1, ":", lower2);
+    if (syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "lowerdir",
+                lowers.c_str(), 0) != 0 ||
+        syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr, nullptr,
+                0) != 0) {
+      _exit(kUnsupported);
+    }
+    int mfd = syscall(SYS_fsmount, fs_fd, 0, 0);
+    TEST_PCHECK(mfd >= 0);
+    int fd = openat(mfd, "victim", O_PATH | O_CLOEXEC);
+    TEST_PCHECK(fd >= 0);
+    int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE);
+    landlock_path_beneath_attr attr = {};
+    attr.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE;
+    attr.parent_fd = fd;
+    TEST_PCHECK(
+        landlock_add_rule(ruleset, LANDLOCK_RULE_PATH_BENEATH, &attr, 0) == 0);
+    close(fd);
+
+    // Only the rule keeps the overlay file, and through it the deleted lower
+    // file, alive across the checkpoint.
+    TEST_PCHECK(unlink(victim.c_str()) == 0);
+    MaybeSave();
+
+    close(ruleset);
+    close(mfd);
+    _exit(kAllowed);
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
 TEST(LandlockV1Test, ExecveatOfOpathDescriptorRequiresExecute) {
   SKIP_IF(LandlockAbiVersion() < 1);
   SKIP_IF(access("/bin/sh", X_OK) != 0);
@@ -3488,6 +3566,30 @@ TEST(LandlockV1Test, BindMountsOfOneNamespaceFileAreOneFile) {
     _exit(TryReadOpen(second.path()));
   }));
   SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, RuleOnHardLinkSurvivesCheckpointAfterOtherLinkRemoved) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  static std::string first;
+  first = file.release();
+  static std::string second;
+  second = JoinPath(dir.path(), "second");
+  ASSERT_THAT(link(first.c_str(), second.c_str()), SyscallSucceeds());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    ApplyFsPolicy(LANDLOCK_ACCESS_FS_READ_FILE, second,
+                  LANDLOCK_ACCESS_FS_READ_FILE);
+    if (unlink(first.c_str()) != 0) {
+      _exit(kSetup);
+    }
+    MaybeSave();
+    _exit(TryReadOpen(second));
+  }));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
       << "exit status " << status;
 }

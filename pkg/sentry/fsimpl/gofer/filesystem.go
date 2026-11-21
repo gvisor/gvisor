@@ -2044,6 +2044,26 @@ func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
 		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
 }
 
+// LandlockDetachDeletedOnSave implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockDetachDeletedOnSave. A gofer
+// filesystem can save a deleted file only while an open file description
+// keeps it alive.
+func (*filesystem) LandlockDetachDeletedOnSave() bool {
+	return true
+}
+
+// LandlockFileDeletedOnSave implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockFileDeletedOnSave.
+func (*filesystem) LandlockFileDeletedOnSave(d *vfs.Dentry) bool {
+	return d.IsDead()
+}
+
+// LandlockStackDepth implements
+// vfs.LandlockDetachingFilesystemImpl.LandlockStackDepth.
+func (*filesystem) LandlockStackDepth() int {
+	return 0
+}
+
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
 func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
 	genericWalkAncestors(fs, d.Impl().(*dentry), visit)
