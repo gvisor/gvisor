@@ -164,7 +164,7 @@ func (i *fdDirInode) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.Stat
 	if err != nil {
 		return linux.Statx{}, err
 	}
-	fillTaskOwner(i.task, &stat)
+	fillTaskOwner(i.task, &stat, opts.Mask)
 	return stat, nil
 }
 
@@ -343,7 +343,7 @@ func (i *fdInfoDirInode) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.
 	if err != nil {
 		return linux.Statx{}, err
 	}
-	fillTaskOwner(i.task, &stat)
+	fillTaskOwner(i.task, &stat, opts.Mask)
 	return stat, nil
 }
 
