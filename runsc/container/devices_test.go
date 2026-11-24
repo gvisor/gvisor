@@ -19,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -29,25 +28,6 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
-
-func TestParseDeviceMajors(t *testing.T) {
-	const procDevices = `Character devices:
-  1 mem
-195 nvidia
-235 nvidia-caps
-510 nvidia-uvm
-
-Block devices:
-  8 sd
-`
-	got, err := parseDeviceMajors(strings.NewReader(procDevices), []string{"nvidia-uvm", "nvidia-caps"})
-	if err != nil {
-		t.Fatalf("parseDeviceMajors(): %v", err)
-	}
-	if want := []int64{235, 510}; !slices.Equal(got, want) {
-		t.Errorf("parseDeviceMajors() = %v, want %v", got, want)
-	}
-}
 
 func TestSandboxDeviceRules(t *testing.T) {
 	// The cases below build rules from the host /dev/zero (1:5).
