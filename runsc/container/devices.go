@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -43,7 +44,7 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 	}
 	// A device that does not exist is left to whatever opens it later, which
 	// reports the error.
-	add := func(path, access string) error {
+	addFromPath := func(path, access string) error {
 		r, err := deviceRuleForPath(path, access)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -54,8 +55,20 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 		rules = append(rules, r)
 		return nil
 	}
+	addFromSpec := func(dev specs.LinuxDevice, access string) error {
+		// A fifo has no device numbers, so it needs no rule.
+		if dev.Type == "p" {
+			return nil
+		}
+		r, err := deviceRuleForSpec(dev, access)
+		if err != nil {
+			return err
+		}
+		rules = append(rules, r)
+		return nil
+	}
 	// The sentry holds /dev/cpu_dma_latency open to cap host CPU idle states.
-	if err := add("/dev/cpu_dma_latency", "w"); err != nil {
+	if err := addFromPath("/dev/cpu_dma_latency", "w"); err != nil {
 		return nil, err
 	}
 	// runsc opens the platform's device and donates it to the sentry.
@@ -68,14 +81,25 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 		if path == "" {
 			path = p.Device
 		}
-		if err := add(path, "rw"); err != nil {
+		if err := addFromPath(path, "rw"); err != nil {
 			return nil, err
 		}
 	}
-	// The gofer opens the container's devices for the sentry.
+	// The gofer opens the container's devices for the sentry. If the
+	// process that starts it creates them (shouldCreateDeviceNodes), they
+	// may not be in the host's /dev, so the rules are the spec's device
+	// numbers, with the access m to create them. Otherwise the rules are
+	// the host's devices at the paths in the spec, as they always were.
 	if spec.Linux != nil {
+		createNodes := shouldCreateDeviceNodes(spec, conf)
 		for _, dev := range spec.Linux.Devices {
-			if err := add(dev.Path, "rw"); err != nil {
+			var err error
+			if createNodes {
+				err = addFromSpec(dev, "rwm")
+			} else {
+				err = addFromPath(dev.Path, "rw")
+			}
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -117,9 +141,36 @@ func deviceRuleForPath(path, access string) (cgroup.DeviceRule, error) {
 	return r, nil
 }
 
+// deviceRuleForSpec returns the rule for the device dev, by its type
+// and numbers.
+func deviceRuleForSpec(dev specs.LinuxDevice, access string) (cgroup.DeviceRule, error) {
+	r := cgroup.DeviceRule{Major: dev.Major, Minor: dev.Minor, Access: access}
+	switch dev.Type {
+	case "c", "u":
+		r.Type = "c"
+	case "b":
+		r.Type = "b"
+	default:
+		return r, fmt.Errorf("device %q has unsupported type %q", dev.Path, dev.Type)
+	}
+	// A negative number is a wildcard in a rule.
+	if dev.Major < 0 || dev.Minor < 0 {
+		return r, fmt.Errorf("device %q has invalid numbers %d:%d", dev.Path, dev.Major, dev.Minor)
+	}
+	return r, nil
+}
+
 // allowDevices extends the sandbox cgroup cg with the host devices that the
 // sandbox opens on behalf of a container with the given spec.
 func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec) error {
+	// The gofer is started after this, and only has devices created that
+	// pass here, before the rules are in the cgroup that the sandbox shares.
+	// So this is so even when there is no cgroup.
+	if shouldCreateDeviceNodes(spec, conf) {
+		if err := sandboxsetup.ValidateSpecDevices(spec, conf, "/proc"); err != nil {
+			return err
+		}
+	}
 	if cg == nil {
 		return nil
 	}

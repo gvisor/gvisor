@@ -15,6 +15,7 @@
 package container
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -25,6 +26,8 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/urpc"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
+	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -49,6 +52,18 @@ type openMountRequest struct {
 	done   chan error
 }
 
+// DeviceArgs represents a device that the gofer exposes, as the spec
+// has it.
+type DeviceArgs struct {
+	Device specs.LinuxDevice
+}
+
+type createDeviceRequest struct {
+	args   *DeviceArgs
+	result *CreateDeviceResult
+	done   chan error
+}
+
 // goferToHostRPC is an rpc server that allows the gofer process to do RPC
 // calls outside of its namespace container. It is used to configure sandbox
 // mounts.
@@ -56,11 +71,19 @@ type goferToHostRPC struct {
 	mu              sync.Mutex
 	mountNSRequests chan mountNSRequest
 	goferPID        int
+	spec            *specs.Spec
+	conf            *config.Config
 }
 
 // OpenMountResult is a result of the rpcp.OpenMount call.
 type OpenMountResult struct {
 	urpc.FilePayload
+}
+
+// CreateDeviceResult is a result of the rpcp.CreateDevice call. Path is the
+// path of the device that was created, in the gofer's mount namespace.
+type CreateDeviceResult struct {
+	Path string
 }
 
 func createIDMappedUserNS(uidMappings, gidMappings []specs.LinuxIDMapping) (*os.File, error) {
@@ -188,6 +211,24 @@ func (req *openMountRequest) cancel(err error) {
 	req.done <- err
 }
 
+func (req *createDeviceRequest) handle() {
+	defer close(req.done)
+
+	path, err := sandboxsetup.CreateDevice(&req.args.Device, "/proc/fs/dev")
+	if err != nil {
+		req.done <- err
+		return
+	}
+
+	req.result.Path = path
+}
+
+func (req *createDeviceRequest) cancel(err error) {
+	defer close(req.done)
+
+	req.done <- err
+}
+
 func (rpc *goferToHostRPC) mountNSThread() error {
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return fmt.Errorf("mount namespace thread: unshare filesystem attributes: %w", err)
@@ -199,6 +240,11 @@ func (rpc *goferToHostRPC) mountNSThread() error {
 	defer nsFd.Close()
 	if err := unix.Setns(int(nsFd.Fd()), unix.CLONE_NEWNS); err != nil {
 		return fmt.Errorf("mount namespace thread: join container mntns: %w", err)
+	}
+	if shouldCreateDeviceNodes(rpc.spec, rpc.conf) && !rpc.conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		if err := sandboxsetup.MountDevicesDir("/proc/fs/dev"); err != nil {
+			return fmt.Errorf("mount namespace thread: mount devices dir: %w", err)
+		}
 	}
 	for req := range rpc.mountNSRequests {
 		req.handle()
@@ -243,4 +289,32 @@ func (rpc *goferToHostRPC) OpenMount(reqArg *OpenMountArgs, res *OpenMountResult
 	rpc.mountNSRequests <- &req
 	err := <-req.done
 	return err
+}
+
+// CreateDevice creates a specified device and returns a path to it. It is used
+// when the device can't be created in the gofer user namespace. It only
+// creates the devices that the spec has for the gofer to expose, and only if
+// shouldCreateDeviceNodes, which is when the spec's devices were validated. An
+// error means that the gofer exposes the host's device.
+func (rpc *goferToHostRPC) CreateDevice(reqArg *DeviceArgs, res *CreateDeviceResult) error {
+	if !shouldCreateDeviceNodes(rpc.spec, rpc.conf) {
+		return errors.New("devices are not created")
+	}
+	dev := &reqArg.Device
+	if !slices.ContainsFunc(sandboxsetup.ExposedDevices(rpc.spec, rpc.conf), func(d specs.LinuxDevice) bool {
+		return d.Path == dev.Path && d.Type == dev.Type && d.Major == dev.Major && d.Minor == dev.Minor
+	}) {
+		return fmt.Errorf("%s is not a device to create", dev.Path)
+	}
+	rpc.mu.Lock()
+	defer rpc.mu.Unlock()
+
+	rpc.startMountNSThread()
+	req := createDeviceRequest{
+		args:   reqArg,
+		result: res,
+		done:   make(chan error),
+	}
+	rpc.mountNSRequests <- &req
+	return <-req.done
 }
