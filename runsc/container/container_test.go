@@ -867,6 +867,7 @@ func TestGoferWillNeedHostRPC(t *testing.T) {
 	userns := []specs.LinuxNamespace{{Type: specs.UserNamespace}}
 	shifted := []specs.LinuxIDMapping{{ContainerID: 0, HostID: 100000, Size: 65536}}
 	idMapped := specs.Mount{Destination: "/mnt", Source: "/mnt", Type: "bind", UIDMappings: shifted, GIDMappings: shifted}
+	devicesSpec := &specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidiactl", Type: "c", Major: 195, Minor: 255}}}}
 	for _, tc := range []struct {
 		name string
 		spec *specs.Spec
@@ -876,10 +877,11 @@ func TestGoferWillNeedHostRPC(t *testing.T) {
 		{name: "userns mapping all IDs", spec: &specs.Spec{Linux: &specs.Linux{Namespaces: userns, UIDMappings: allIDs, GIDMappings: allIDs}}, want: partialUserNS},
 		{name: "shifted userns", spec: &specs.Spec{Linux: &specs.Linux{Namespaces: userns, UIDMappings: shifted, GIDMappings: shifted}}, want: true},
 		{name: "id-mapped mount", spec: &specs.Spec{Linux: &specs.Linux{}, Mounts: []specs.Mount{idMapped}}, want: true},
+		{name: "devices to create", spec: devicesSpec, want: shouldCreateDeviceNodes(devicesSpec, &config.Config{}) || partialUserNS},
 		{name: "host procfs mount", spec: &specs.Spec{Linux: &specs.Linux{}, Mounts: []specs.Mount{{Destination: "/mnt", Source: "/proc/1/ns", Type: "bind"}}}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := goferWillNeedHostRPC(tc.spec)
+			got, err := goferWillNeedHostRPC(tc.spec, &config.Config{})
 			if err != nil {
 				t.Fatalf("goferWillNeedHostRPC failed: %v", err)
 			}

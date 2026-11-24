@@ -75,3 +75,75 @@ func TestGoferToHostRPCMountNSThreadSetupFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestGoferToHostRPCDevicesDirFailure(t *testing.T) {
+	// There are devices to create, so the thread makes the directory that
+	// they are created in, and mounts a tmpfs on it. There is no /proc/fs in
+	// this process's mount namespace to make it in, so the thread can't be
+	// set up, and every request gets that error.
+	nvidiactl := specs.LinuxDevice{Path: "/dev/nvidiactl", Type: "c", Major: 195, Minor: 255}
+	rpc := &goferToHostRPC{goferPID: os.Getpid(), devices: []specs.LinuxDevice{nvidiactl}}
+	var res CreateDeviceResult
+	err := rpc.CreateDevice(&DeviceArgs{Device: nvidiactl}, &res)
+	if err != nil && strings.Contains(err.Error(), "not permitted") {
+		t.Skipf("can't join a mount namespace here: %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "devices dir") {
+		t.Errorf("CreateDevice() = %v, want an error about the devices directory", err)
+	}
+	var openRes OpenMountResult
+	if err := rpc.OpenMount(&OpenMountArgs{Mount: &specs.Mount{Source: t.TempDir()}}, &openRes); err == nil || !strings.Contains(err.Error(), "devices dir") {
+		t.Errorf("OpenMount() = %v, want the same error", err)
+	}
+}
+
+func TestGoferToHostRPCNoDevices(t *testing.T) {
+	// With no devices to create, there is no directory to mount, so other
+	// requests are served, and a request to create a device fails without
+	// starting the thread that joins the gofer's mount namespace.
+	nvidiactl := specs.LinuxDevice{Path: "/dev/nvidiactl", Type: "c", Major: 195, Minor: 255}
+	rpc := &goferToHostRPC{goferPID: os.Getpid()}
+	var res CreateDeviceResult
+	if err := rpc.CreateDevice(&DeviceArgs{Device: nvidiactl}, &res); err == nil {
+		t.Errorf("CreateDevice() = %q, want an error", res.Path)
+	}
+	if rpc.mountNSRequests != nil {
+		t.Errorf("CreateDevice() started the mount namespace thread")
+	}
+	var openRes OpenMountResult
+	err := rpc.OpenMount(&OpenMountArgs{Mount: &specs.Mount{Source: t.TempDir()}}, &openRes)
+	if err != nil && strings.Contains(err.Error(), "not permitted") {
+		t.Skipf("can't join a mount namespace here: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("OpenMount() failed: %v", err)
+	}
+	openRes.Files[0].Close()
+}
+
+func TestGoferToHostRPCCreateDeviceOnlyForValidatedDevices(t *testing.T) {
+	nvidiactl := specs.LinuxDevice{Path: "/dev/nvidiactl", Type: "c", Major: 195, Minor: 255}
+	nvidia0 := specs.LinuxDevice{Path: "/dev/nvidia0", Type: "c", Major: 195, Minor: 0}
+	// There is no gofer to create devices for, so it is only the check
+	// against the validated devices that fails these, without starting the
+	// thread. /dev/nvidia0 is in the spec, but it was not validated.
+	rpc := &goferToHostRPC{goferPID: -1, devices: []specs.LinuxDevice{nvidiactl}}
+	for _, tc := range []struct {
+		name string
+		dev  specs.LinuxDevice
+	}{
+		{name: "the numbers of another device", dev: specs.LinuxDevice{Path: "/dev/nvidiactl", Type: "c", Major: 1, Minor: 1}},
+		{name: "a device that was not validated", dev: nvidia0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var res CreateDeviceResult
+			err := rpc.CreateDevice(&DeviceArgs{Device: tc.dev}, &res)
+			if err == nil || !strings.Contains(err.Error(), "not a device to create") {
+				t.Errorf("CreateDevice(%+v) = %v, want an error that it is not a device to create", tc.dev, err)
+			}
+			if rpc.mountNSRequests != nil {
+				t.Errorf("CreateDevice() started the mount namespace thread")
+			}
+		})
+	}
+}
