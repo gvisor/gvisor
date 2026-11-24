@@ -219,11 +219,13 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 
 // Save saves the running system with the given options. The first result
 // reports whether preparation must be resumed, even if saving fails.
-func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (resumeRequired bool, err error) {
+// withTPUPreparation excludes control API pause transitions during its argument.
+// It may be nil only when no TPU tasks exist.
+func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts, withTPUPreparation func(func() (bool, error)) (bool, error)) (resumeRequired bool, err error) {
 	// The configuration records a save hook that has completed. Each
 	// checkpoint resolves its own hook.
 	k.SaveRestoreExecConfig = nil
-	if err := preSave(k, execOpts); err != nil {
+	if err := preSave(k, execOpts, withTPUPreparation); err != nil {
 		return k.HasCheckpointState(tpuTasksStateKey), err
 	}
 	if err := preSaveCuda(k, saveOpts); err != nil {
@@ -237,12 +239,12 @@ func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, exec
 	return resumeRequired, saveOpts.Save(k.SupervisorContext(), k, w)
 }
 
-func preSave(k *kernel.Kernel, execOpts *controlapi.SaveRestoreExecOpts) error {
+func preSave(k *kernel.Kernel, execOpts *controlapi.SaveRestoreExecOpts, withTPUPreparation func(func() (bool, error)) (bool, error)) error {
 	config, err := saveRestoreExecConfig(k, execOpts)
 	if err != nil {
 		return fmt.Errorf("failed to configure save/restore binary: %w", err)
 	}
-	if err := preSaveTPU(k); err != nil {
+	if _, err := preSaveTPU(k, withTPUPreparation); err != nil {
 		return err
 	}
 	if err := SaveRestoreExec(k, config, SaveRestoreExecSave); err != nil {

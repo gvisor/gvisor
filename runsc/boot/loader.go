@@ -344,7 +344,7 @@ type Loader struct {
 	checkpointState atomicbitops.Uint32
 
 	// pauseMu serializes user-requested pause transitions with the decision to
-	// start post-resume cleanup.
+	// start post-resume cleanup and with TPU checkpoint preparation.
 	pauseMu sync.Mutex
 
 	// externalPauseCount is the number of outstanding control API pauses.
