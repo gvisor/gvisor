@@ -19,6 +19,7 @@ import (
 	"flag"
 	"math"
 	"testing"
+	"testing/synctest"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
