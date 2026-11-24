@@ -458,9 +458,13 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 		}
 	}
 	if err := cgroup.RunInCgroup(containerCgroup, func(cloneIntoCgroupFD *os.File) error {
+		devices, err := devicesToCreate(args.Spec, conf)
+		if err != nil {
+			return err
+		}
 		if cgroup.IsOnlyV2() {
 			hostsettings.ReportCgroupNSDelegate(conf, cgroup.HasNSDelegate())
-			if err := allowDevices(conf, containerCgroup, args.Spec); err != nil {
+			if err := allowDevices(conf, containerCgroup, args.Spec, devices); err != nil {
 				return err
 			}
 		}
@@ -479,7 +483,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			mountsFile      *os.File
 		)
 		if !args.NoRootContainer {
-			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits)
+			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits, devices)
 			if err != nil {
 				return fmt.Errorf("cannot create gofer process: %w", err)
 			}
@@ -668,7 +672,11 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 			cpuLimits = root.Sandbox.CPULimits
 		}
 		err = cgroup.RunInCgroup(c.Sandbox.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
-			if err := allowDevices(conf, c.Sandbox.CgroupJSON.Cgroup, c.Spec); err != nil {
+			devices, err := devicesToCreate(c.Spec, conf)
+			if err != nil {
+				return err
+			}
+			if err := allowDevices(conf, c.Sandbox.CgroupJSON.Cgroup, c.Spec, devices); err != nil {
 				return err
 			}
 
@@ -678,7 +686,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 				return fmt.Errorf("cannot copy spec file: %w", err)
 			}
 			defer specFile.Close()
-			goferFiles, goferFilestores, devIOFile, mountsFile, err := c.createGoferProcess(conf, specFile, c.Sandbox.MountHints, false /* attached */, cloneIntoCgroupFD, c.Sandbox.CgroupJSON.Cgroup, cpuLimits)
+			goferFiles, goferFilestores, devIOFile, mountsFile, err := c.createGoferProcess(conf, specFile, c.Sandbox.MountHints, false /* attached */, cloneIntoCgroupFD, c.Sandbox.CgroupJSON.Cgroup, cpuLimits, devices)
 			if err != nil {
 				return err
 			}
@@ -1723,6 +1731,25 @@ func shouldCreateDeviceGofer(spec *specs.Spec, conf *config.Config) bool {
 	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf)
 }
 
+// shouldCreateDeviceNodes indicates whether the process that starts the
+// gofer creates the devices that the gofer exposes, instead of the gofer
+// mounting the host's. It does only on cgroup v2, where the sandbox's
+// device cgroup allows creating them, and in the initial user namespace,
+// where mknod(2) of a device is permitted. Without a chroot, the gofer does
+// not make the directory that they are created in. A spec with no root
+// filesystem starts no gofer.
+func shouldCreateDeviceNodes(spec *specs.Spec, conf *config.Config) bool {
+	if spec.Root == nil || !shouldCreateDeviceGofer(spec, conf) || conf.TestOnlyAllowRunAsCurrentUserWithoutChroot || !cgroup.IsOnlyV2() {
+		return false
+	}
+	initial, err := inInitialUserNS()
+	if err != nil {
+		log.Warningf("Not creating devices, as the user namespace is unknown: %v", err)
+		return false
+	}
+	return initial
+}
+
 // shouldSpawnGofer indicates whether the gofer process should be spawned.
 func shouldSpawnGofer(spec *specs.Spec, conf *config.Config, goferConfs []specutils.GoferMountConf) bool {
 	// Lisafs mounts need the gofer.
@@ -1830,7 +1857,7 @@ func goferEnv(conf *config.Config, environ []string, gomaxprocs int) []string {
 // a gofer endpoint for the mount points using Gofers. The mounts file is the
 // file to read list of mounts after they have been resolved (direct paths,
 // no symlinks), and will be nil if there is no cleaning required for mounts.
-func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, mountHints *sentryapi.PodMountHints, attached bool, cloneIntoCgroupFD *os.File, cg cgroup.Cgroup, cpuLimits *sandbox.CPULimits) ([]*os.File, []*os.File, *os.File, *os.File, error) {
+func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, mountHints *sentryapi.PodMountHints, attached bool, cloneIntoCgroupFD *os.File, cg cgroup.Cgroup, cpuLimits *sandbox.CPULimits, devices []specs.LinuxDevice) ([]*os.File, []*os.File, *os.File, *os.File, error) {
 	rootfsHint, err := sentryapi.NewRootfsHint(c.Spec)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("error creating rootfs hint: %w", err)
@@ -1969,6 +1996,8 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("cannot determine whether the gofer needs gofer-to-host RPCs: %w", err)
 	}
+	// The gofer asks for the devices to be created.
+	willNeedHostRPC = willNeedHostRPC || len(devices) > 0
 
 	rpcPidCh := make(chan int, 1)
 	defer close(rpcPidCh)
@@ -1989,7 +2018,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 				return
 			}
 			s := urpc.NewServer()
-			s.Register(&goferToHostRPC{goferPID: pid})
+			s.Register(&goferToHostRPC{goferPID: pid, devices: devices})
 			s.Handle(rpcServ)
 		}()
 	}
@@ -2625,7 +2654,7 @@ func (c *Container) setupCgroupForRoot(conf *config.Config, spec *specs.Spec, cp
 		// A cgroup v1 devices controller cannot stop allowing all devices once
 		// it has children, so confine the sandbox cgroup before the root
 		// container's cgroup is created under it.
-		if err := allowDevices(conf, parentCgroup, spec); err != nil {
+		if err := allowDevices(conf, parentCgroup, spec, nil); err != nil {
 			_ = parentCgroup.Uninstall()
 			return nil, nil, err
 		}
@@ -2755,6 +2784,21 @@ func goferWillNeedHostRPC(spec *specs.Spec) (bool, error) {
 		return !slices.Equal(spec.Linux.UIDMappings, allIDs) || !slices.Equal(spec.Linux.GIDMappings, allIDs), nil
 	}
 	return false, nil
+}
+
+// procUserInitIno is the inode number of the initial user namespace, which
+// the kernel fixes. A child user namespace can map all IDs to themselves
+// too, and still not permit mknod(2) of a device.
+const procUserInitIno = 0xEFFFFFFD
+
+// inInitialUserNS returns whether this process runs in the initial user
+// namespace.
+func inInitialUserNS() (bool, error) {
+	var st unix.Stat_t
+	if err := unix.Stat("/proc/self/ns/user", &st); err != nil {
+		return false, fmt.Errorf("stat(/proc/self/ns/user): %w", err)
+	}
+	return st.Ino == procUserInitIno, nil
 }
 
 func getIdentityMapping(mapFileName string) ([]specs.LinuxIDMapping, error) {

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -37,7 +38,7 @@ var (
 // sandboxDeviceRules returns the device cgroup rules for the host devices that
 // runsc, the sentry and the gofer open on behalf of a container with the given
 // spec.
-func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceRule, error) {
+func sandboxDeviceRules(conf *config.Config, spec *specs.Spec, devices []specs.LinuxDevice) ([]cgroup.DeviceRule, error) {
 	rules := []cgroup.DeviceRule{
 		// runsc runs in the sandbox cgroup while it spawns the sandbox processes
 		// when it cannot clone them directly into the cgroup, and opens
@@ -82,9 +83,22 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 			return nil, err
 		}
 	}
+	// The gofer opens the container's devices for the sentry. The devices
+	// that the process that starts it creates (devicesToCreate) may not be
+	// in the host's /dev, so their rules are the spec's device numbers, with
+	// the access m to create them. The others get the rule of the host's
+	// device at their path, if a sandbox process may open it.
 	if spec.Linux != nil {
 		filter := newSpecDeviceFilter(conf, spec)
 		for _, dev := range spec.Linux.Devices {
+			if containsDevice(devices, &dev) {
+				r, err := deviceRuleForSpec(dev, "rwm")
+				if err != nil {
+					return nil, err
+				}
+				rules = append(rules, r)
+				continue
+			}
 			if !filter.needsHostAccess(&dev) {
 				continue
 			}
@@ -186,13 +200,52 @@ func deviceRuleForPath(path, access string) (cgroup.DeviceRule, error) {
 	return r, nil
 }
 
+// deviceRuleForSpec returns the rule for the character device dev, by its
+// numbers.
+func deviceRuleForSpec(dev specs.LinuxDevice, access string) (cgroup.DeviceRule, error) {
+	r := cgroup.DeviceRule{Type: "c", Major: dev.Major, Minor: dev.Minor, Access: access}
+	if dev.Type != "c" && dev.Type != "u" {
+		return r, fmt.Errorf("device %q has unsupported type %q", dev.Path, dev.Type)
+	}
+	// A negative number is a wildcard in a rule.
+	if dev.Major < 0 || dev.Minor < 0 {
+		return r, fmt.Errorf("device %q has invalid numbers %d:%d", dev.Path, dev.Major, dev.Minor)
+	}
+	return r, nil
+}
+
+// containsDevice returns whether devs has dev, which is the same device if it
+// has the same path, type and numbers.
+func containsDevice(devs []specs.LinuxDevice, dev *specs.LinuxDevice) bool {
+	return slices.ContainsFunc(devs, func(d specs.LinuxDevice) bool {
+		return d.Path == dev.Path && d.Type == dev.Type && d.Major == dev.Major && d.Minor == dev.Minor
+	})
+}
+
+// devicesToCreate returns the devices that the process that starts the gofer
+// creates for it, or nil if it creates none (shouldCreateDeviceNodes). It
+// validates them before the gofer is started, and before any device cgroup
+// rule is built, so that the gofer cannot expose another device under their
+// paths.
+func devicesToCreate(spec *specs.Spec, conf *config.Config) ([]specs.LinuxDevice, error) {
+	if !shouldCreateDeviceNodes(spec, conf) {
+		return nil, nil
+	}
+	devs := sandboxsetup.ExposedDevices(spec, conf)
+	if err := sandboxsetup.ValidateDevices(devs, "/proc"); err != nil {
+		return nil, err
+	}
+	return devs, nil
+}
+
 // allowDevices extends the sandbox cgroup cg with the host devices that the
-// sandbox opens on behalf of a container with the given spec.
-func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec) error {
+// sandbox opens on behalf of a container with the given spec, where devices
+// are the ones that are created for the gofer.
+func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec, devices []specs.LinuxDevice) error {
 	if cg == nil {
 		return nil
 	}
-	rules, err := sandboxDeviceRules(conf, spec)
+	rules, err := sandboxDeviceRules(conf, spec, devices)
 	if err != nil {
 		return err
 	}

@@ -13,6 +13,7 @@ go_library(
         "cpu_dma_latency.go",
         "cpu_dma_latency_amd64.go",
         "cpu_dma_latency_arm64.go",
+        "devices.go",
         "fdmappings.go",
         "flags.go",
         "fs.go",
@@ -46,6 +47,7 @@ go_test(
     size = "small",
     srcs = [
         "cpu_dma_latency_amd64_test.go",
+        "devices_test.go",
         "fs_test.go",
         "gofer_mount_test.go",
     ],
