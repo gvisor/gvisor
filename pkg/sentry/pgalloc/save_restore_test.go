@@ -22,7 +22,9 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -698,5 +700,101 @@ func TestSharedBytesDiscountsAsyncLoadTempRef(t *testing.T) {
 	}
 	if shared, pss := dst.SharedBytes(fr); shared != 0 || pss != 0 {
 		t.Errorf("SharedBytes after dropping extra references: got (%d, %d), want (0, 0)", shared, pss)
+	}
+}
+
+// gatedPageReader records each read offset on started and holds reads until
+// gate is closed.
+type gatedPageReader struct {
+	io.ReaderAt
+	started chan int64
+	gate    <-chan struct{}
+}
+
+func (r *gatedPageReader) ReadAt(p []byte, off int64) (int, error) {
+	r.started <- off
+	<-r.gate
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+func TestDecommitDuringAsyncLoad(t *testing.T) {
+	pageSize := uint64(hostarch.PageSize)
+	f := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, f)
+	pwritePage(t, f, fr, 5, 42)
+	pwritePage(t, f, fr, 6, 99)
+	metadata, pages := saveTestPageFiles(t, f, false)
+
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	loaded := make(chan error, 1)
+	reader := &gatedPageReader{
+		ReaderAt: bytes.NewReader(pages),
+		started:  make(chan int64, 4),
+		gate:     gate,
+	}
+	// maxReadBytes=pageSize, maxParallel=1 keeps page 5 inflight and page 6 unstarted.
+	apfl, err := StartAsyncPagesFileLoad(
+		stateio.NewIOReader(reader, pageSize, 1, 1),
+		func(err error) { loaded <- err }, nil, AsyncPagesFileLoadOpts{},
+	)
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileLoad: %v", err)
+	}
+	restored := newSaveTestMemoryFile(t, "", false)
+	if err := restored.LoadFrom(t.Context(), bytes.NewReader(metadata), &LoadOpts{PagesFile: apfl}); err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	t.Cleanup(func() { restored.DecRef(fr) })
+	apfl.MemoryFilesDone()
+
+	if off := <-reader.started; off != 0 {
+		t.Fatalf("first read offset: got %d, want 0", off)
+	}
+
+	inFlightPage := memmap.FileRange{fr.Start + 5*pageSize, fr.Start + 6*pageSize}
+	unstartedPage := memmap.FileRange{fr.Start + 6*pageSize, fr.Start + 7*pageSize}
+
+	// Decommitting an unstarted page cancels its load without blocking or reading it.
+	restored.Decommit(unstartedPage)
+
+	// Decommitting an inflight page waits for the read before zeroing.
+	started := make(chan struct{})
+	decommitted := make(chan struct{})
+	go func() {
+		close(started)
+		restored.Decommit(inFlightPage)
+		close(decommitted)
+	}()
+	<-started
+	select {
+	case <-decommitted:
+		t.Fatal("Decommit returned before the inflight page load completed")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	release()
+	if err := <-loaded; err != nil {
+		t.Fatalf("async page load: %v", err)
+	}
+	<-decommitted
+
+	select {
+	case off := <-reader.started:
+		t.Fatalf("cancelled page triggered unexpected read at offset %d", off)
+	default:
+	}
+	if restored.IsAsyncLoading() {
+		t.Error("IsAsyncLoading() is true after all pages were loaded or cancelled")
+	}
+	for _, pfr := range []memmap.FileRange{inFlightPage, unstartedPage} {
+		bs, err := restored.MapInternal(pfr, hostarch.Read)
+		if err != nil {
+			t.Fatalf("MapInternal(%v): %v", pfr, err)
+		}
+		if got := bs.Head().ToSlice()[17]; got != 0 {
+			t.Errorf("%v decommitted byte: got %d, want 0", pfr, got)
+		}
 	}
 }

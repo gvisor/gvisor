@@ -1250,22 +1250,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			amfl.pf.mu.Lock()
 			defer amfl.pf.mu.Unlock()
 			amfl.lfDone = true
-			if amfl.unloaded.IsEmpty() {
-				// The async page loader goroutine does this when it
-				// transitions amfl.unloaded from non-empty to empty with
-				// amfl.lfDone == true, but since amfl.unloaded is already
-				// empty (async page loading for this MemoryFile finished
-				// before we got here, possibly because the MemoryFile was
-				// empty), we have to do so instead.
-				amfl.minUnloaded.Store(math.MaxUint64)
-				amfl.pf.amfls.Remove(amfl)
-				amfl.f.asyncPageLoad.Store(nil)
-				amfl.timeline.End()
-				if amfl.doneCallback != nil {
-					amfl.doneCallback(nil)
-					amfl.doneCallback = nil
-				}
-			}
+			amfl.maybeFinishLocked()
 		}()
 	}
 
@@ -1687,6 +1672,78 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 	return apfl.err()
 }
 
+// maybeFinishLocked updates amfl.minUnloaded and cleans up amfl if all pages
+// have been loaded or cancelled and MemoryFile.LoadFrom() has finished
+// inserting into amfl.unloaded.
+//
+// Preconditions:
+// - amfl.pf.amflsMu must be locked.
+// - amfl.pf.mu must be locked.
+func (amfl *asyncMemoryFileLoad) maybeFinishLocked() {
+	if !amfl.lfDone {
+		return
+	}
+	if amfl.unloaded.IsEmpty() {
+		if amfl.f.asyncPageLoad.Load() != amfl {
+			return
+		}
+		amfl.minUnloaded.Store(math.MaxUint64)
+		amfl.pf.amfls.Remove(amfl)
+		amfl.f.asyncPageLoad.Store(nil)
+		amfl.timeline.End()
+		if amfl.doneCallback != nil {
+			amfl.doneCallback(nil)
+			amfl.doneCallback = nil
+		}
+	} else {
+		amfl.minUnloaded.Store(amfl.unloaded.FirstSegment().Start())
+	}
+}
+
+// cancelOrAwaitLoad cancels unstarted, unawaited async page loads in fr and
+// blocks until any started or already-awaited loads in fr complete.
+//
+// Preconditions:
+// - fr must be page-aligned.
+// - At least one reference must be held on all unloaded pages in fr.
+// - amfl.f.mu must not be locked.
+func (amfl *asyncMemoryFileLoad) cancelOrAwaitLoad(fr memmap.FileRange) error {
+	// Lockless fast path:
+	if fr.End <= amfl.minUnloaded.Load() {
+		return nil
+	}
+
+	apfl := amfl.pf
+	apfl.amflsMu.Lock()
+	apfl.mu.Lock()
+	if err := apfl.err(); err != nil {
+		apfl.mu.Unlock()
+		apfl.amflsMu.Unlock()
+		return err
+	}
+	removed := false
+	hasRemaining := false
+	for ulseg := amfl.unloaded.LowerBoundSegment(fr.Start); ulseg.Ok() && ulseg.Start() < fr.End; {
+		ul := ulseg.ValuePtr()
+		if !ul.started && len(ul.waiters) == 0 {
+			ulseg = amfl.unloaded.Remove(amfl.unloaded.Isolate(ulseg, fr)).NextSegment()
+			removed = true
+			continue
+		}
+		hasRemaining = true
+		ulseg = ulseg.NextSegment()
+	}
+	if removed {
+		amfl.maybeFinishLocked()
+	}
+	apfl.mu.Unlock()
+	apfl.amflsMu.Unlock()
+	if !hasRemaining {
+		return nil
+	}
+	return amfl.awaitLoad(fr)
+}
+
 func (apfl *AsyncPagesFileLoad) canEnqueue() bool {
 	return apfl.qavail > 0
 }
@@ -1856,6 +1913,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		decRefs = decRefs[:0]
 	}
+	var loadErr error
 	defer func() {
 		// Close ar first since this synchronously stops inflight I/O.
 		if err := apfl.ar.Close(); err != nil {
@@ -1864,12 +1922,16 @@ func (apfl *AsyncPagesFileLoad) main() {
 			log.Warningf("Async page loading: stateio.AsyncReader.Close failed: %v", err)
 		}
 		apfl.timeline.End()
-		// Wake up any remaining waiters so that they can observe apfl.err().
-		// Leave all segments in asyncMemoryFileLoad.unloaded so that new
-		// callers of awaitLoad() will still observe the correct (permanently
-		// unloaded) segments.
+		// Store any load error only after ar.Close() has stopped inflight I/O,
+		// then wake up any remaining waiters so that they can observe
+		// apfl.err(). Leave all segments in asyncMemoryFileLoad.unloaded so
+		// that new callers of awaitLoad() will still observe the correct
+		// (permanently unloaded) segments.
 		apfl.amflsMu.Lock()
 		apfl.mu.Lock()
+		if loadErr != nil {
+			apfl.errVal.Store(loadErr)
+		}
 		for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
 			for ulseg := amfl.unloaded.FirstSegment(); ulseg.Ok(); ulseg = ulseg.NextSegment() {
 				ul := ulseg.ValuePtr()
@@ -1884,7 +1946,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 				ul.waiters = nil
 			}
 			if amfl.doneCallback != nil {
-				amfl.doneCallback(apfl.err())
+				amfl.doneCallback(loadErr)
 				amfl.doneCallback = nil
 			}
 		}
@@ -1892,7 +1954,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		apfl.amflsMu.Unlock()
 		// Once Close has stopped the reads and their ranges are no longer
 		// marked started, references held by unfinished reads can be dropped.
-		if apfl.err() != nil {
+		if loadErr != nil {
 			apfl.opsBusy.ForEach(0, uint32(len(apfl.ops)), func(id uint32) bool {
 				collectRefs(&apfl.ops[id])
 				return true
@@ -1902,7 +1964,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// waiters have already been removed from unloaded.
 		finishCompletions()
 		if apfl.doneCallback != nil {
-			apfl.doneCallback(apfl.err())
+			apfl.doneCallback(loadErr)
 		}
 	}()
 
@@ -2092,9 +2154,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		completions, err = apfl.ar.Wait(completions[:0], 1 /* minCompletions */)
 		if err != nil {
 			log.Warningf("Async page loading failed: stateio.AsyncReader.Wait failed: %v", err)
-			apfl.mu.Lock()
-			apfl.errVal.Store(linuxerr.EIO)
-			apfl.mu.Unlock()
+			loadErr = linuxerr.EIO
 			return
 		}
 
@@ -2108,7 +2168,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			collectRefs(op)
 			if c.N != op.total {
 				log.Warningf("Async page loading failed: read for MemoryFile(%p) pages %v (total %d bytes) returned %d bytes, error: %v", op.amfl.f, op.frs, op.total, c.N, c.Err)
-				apfl.errVal.Store(linuxerr.EIO)
+				loadErr = linuxerr.EIO
 				apfl.mu.Unlock()
 				apfl.amflsMu.Unlock()
 				return
@@ -2153,22 +2213,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 			if logAwaitedLoads && haveWaiters {
 				log.Infof("MemoryFile(%p): awaited opid %d complete, read %d bytes: %v", op.amfl.f, c.ID, op.total, op.frs)
 			}
-			// Keep amfl.minUnloaded up to date. We can only determine this
-			// accurately if insertions into amfl.unloaded are complete.
-			if amfl.lfDone {
-				if amfl.unloaded.IsEmpty() {
-					amfl.minUnloaded.Store(math.MaxUint64)
-					apfl.amfls.Remove(amfl)
-					amfl.f.asyncPageLoad.Store(nil)
-					amfl.timeline.End()
-					if amfl.doneCallback != nil {
-						amfl.doneCallback(nil)
-						amfl.doneCallback = nil
-					}
-				} else {
-					amfl.minUnloaded.Store(amfl.unloaded.FirstSegment().Start())
-				}
-			}
+			// Keep amfl.minUnloaded up to date and clean up amfl if all pages
+			// have been loaded.
+			amfl.maybeFinishLocked()
 		}
 		apfl.mu.Unlock()
 		apfl.amflsMu.Unlock()
