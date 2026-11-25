@@ -178,17 +178,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 	// Execute any task work callbacks before returning to user space.
 	if t.taskWorkCount.Load() > 0 {
-		t.taskWorkMu.Lock()
-		queue := t.taskWork
-		t.taskWork = nil
-		t.taskWorkCount.Store(0)
-		t.taskWorkMu.Unlock()
-
-		// Do not hold taskWorkMu while executing task work, which may register
-		// more work.
-		for _, work := range queue {
-			work.TaskWork(t)
-		}
+		t.runTaskWork(false /* exiting */)
 	}
 
 	// We're about to switch to the application again. If there's still an
