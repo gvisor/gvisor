@@ -658,8 +658,8 @@ func (s *runscService) Wait(ctx context.Context, r *task.WaitRequest) (*task.Wai
 
 // processExits dispatches process exit notifications.
 //
-// A single loop serves every container in the shim, which with shim grouping
-// is every container in the pod. Handling an init exit kills the container's
+// A single loop serves every container in the shim, which is every container
+// in the pod. Handling an init exit kills the container's
 // remaining processes, which can block for a long time: it waits for the
 // container's runtime lock, which a checkpoint, restore, or wedged delete may
 // hold, and then for `runsc kill`. Init exits are therefore handled on their
@@ -799,7 +799,7 @@ func (s *runscService) getSandboxPid(ctx context.Context, c *Container) (uint32,
 // the event for retry, and it fails for transient reasons such as containerd
 // restarting, or permanently when no event sink is configured (as under CRI-O).
 // Exiting the shim instead would take down every container it serves, which is
-// the whole pod with shim grouping.
+// the whole pod.
 func (s *runscService) forward(ctx context.Context, publisher shim.Publisher) {
 	// Detach from the shim context, which is done once shutdown completes, so
 	// that events still queued at that point don't fail immediately. This is

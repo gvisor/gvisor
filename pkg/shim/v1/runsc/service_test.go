@@ -194,10 +194,10 @@ func (p *errorPublisher) Close() error {
 // TestForwardDoesNotPanicOnPublishError verifies that the event forward loop
 // logs publish errors instead of panicking, whether or not an event sink is
 // configured (TTRPC_ADDRESS is empty under CRI-O). The publisher queues failed
-// events for retry, and with shim grouping a panic would take down every
-// container in the pod. It also verifies that events are published with a live
-// context that keeps the namespace, even once the shim context is done, and
-// that the publisher is closed once all events are drained.
+// events for retry, and a panic would take down every container in the pod.
+// It also verifies that events are published with a live context that keeps
+// the namespace, even once the shim context is done, and that the publisher is
+// closed once all events are drained.
 func TestForwardDoesNotPanicOnPublishError(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -472,8 +472,8 @@ func TestShimLogWriterSharedFile(t *testing.T) {
 
 // TestInitExitDoesNotBlockOtherContainers verifies that a slow init exit, here
 // a `runsc kill --all` that does not return, does not delay the exit events of
-// other containers served by the same shim. With shim grouping, that is every
-// container in the pod, including the exec'd processes of probes.
+// other containers served by the same shim, which is every container in the
+// pod, including the exec'd processes of probes.
 func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 	dir := t.TempDir()
 	enteredFIFO := filepath.Join(dir, "entered.fifo")
@@ -597,8 +597,8 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 }
 
 // TestDeleteRemovesOOMMonitoring verifies that deleting a container stops OOM
-// monitoring for it. With shim grouping the sandbox cgroup, and so the OOM
-// watch on it, outlives the containers of the pod that are deleted before it.
+// monitoring for it. The sandbox cgroup, and so the OOM watch on it, outlives
+// the containers of the pod that are deleted before it.
 func TestDeleteRemovesOOMMonitoring(t *testing.T) {
 	dir := t.TempDir()
 	command := filepath.Join(dir, "runsc")
@@ -708,9 +708,8 @@ func TestShimLogWriter(t *testing.T) {
 
 // TestShimLogWriterKeepsLastFile verifies that the last log file stays open
 // after its container is deleted, so that it gets what the shim logs as it
-// shuts down, until another container's file is added. Without grouping, a
-// shim has a single container and its file stays open for the life of the
-// shim.
+// shuts down, until another container's file is added. When a shim has a
+// single container, its file stays open for the life of the shim.
 func TestShimLogWriterKeepsLastFile(t *testing.T) {
 	dir := t.TempDir()
 	var base strings.Builder

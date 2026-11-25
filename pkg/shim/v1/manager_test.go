@@ -17,6 +17,7 @@ package v1
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -28,64 +29,165 @@ import (
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/containerd/v2/pkg/shim"
 	typeurl "github.com/containerd/typeurl/v2"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/opencontainers/runtime-spec/specs-go/features"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsc"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
-// TestResolveGrouping verifies that resolveGrouping correctly extracts the
-// sandbox ID from both containerd and CRI-O annotations.
-func TestResolveGrouping(t *testing.T) {
-	const containerID = "test-container-id"
-	const sandboxID = "test-sandbox-id"
+// subcontainerSpec returns the spec of a subcontainer of the given sandbox.
+func subcontainerSpec(sandboxID string) *specs.Spec {
+	return &specs.Spec{Annotations: map[string]string{
+		specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+		specutils.ContainerdSandboxIDAnnotation:     sandboxID,
+	}}
+}
 
+// TestSocketKey verifies that the shim socket key of a subcontainer is derived
+// from the sandbox ID if the spec has one, and that the key of any other
+// container is derived from the container ID.
+func TestSocketKey(t *testing.T) {
+	const (
+		containerID = "test-container-id"
+		sandboxID   = "test-sandbox-id"
+	)
 	for _, tc := range []struct {
-		name        string
-		annotations map[string]string
-		want        string
+		name string
+		spec *specs.Spec
+		want string
 	}{
 		{
-			name:        "containerd annotation",
-			annotations: map[string]string{kubernetesGroupAnnotation: sandboxID},
-			want:        sandboxID,
+			name: "containerd subcontainer",
+			spec: subcontainerSpec(sandboxID),
+			want: "runsc/" + sandboxID,
 		},
 		{
-			name:        "crio annotation",
-			annotations: map[string]string{specutils.CRIOSandboxIDAnnotation: sandboxID},
-			want:        sandboxID,
+			name: "crio subcontainer",
+			spec: &specs.Spec{Annotations: map[string]string{
+				specutils.CRIOContainerTypeAnnotation: specutils.CRIOContainerTypeContainer,
+				specutils.CRIOSandboxIDAnnotation:     sandboxID,
+			}},
+			want: "runsc/" + sandboxID,
 		},
 		{
-			name: "containerd takes precedence over crio",
-			annotations: map[string]string{
-				kubernetesGroupAnnotation:         "containerd-sandbox",
-				specutils.CRIOSandboxIDAnnotation: "crio-sandbox",
-			},
-			want: "containerd-sandbox",
+			name: "subcontainer without sandbox ID",
+			spec: subcontainerSpec(""),
+			want: "runsc/" + containerID,
 		},
 		{
-			name:        "no annotation returns container ID",
-			annotations: map[string]string{},
-			want:        containerID,
+			name: "root container with sandbox ID",
+			spec: &specs.Spec{Annotations: map[string]string{
+				specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeSandbox,
+				specutils.ContainerdSandboxIDAnnotation:     sandboxID,
+			}},
+			want: "runsc/" + containerID,
 		},
 		{
-			name:        "nil annotations returns container ID",
-			annotations: nil,
-			want:        containerID,
+			name: "root container with invalid sandbox ID",
+			spec: &specs.Spec{Annotations: map[string]string{
+				specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeSandbox,
+				specutils.ContainerdSandboxIDAnnotation:     "../other",
+			}},
+			want: "runsc/" + containerID,
 		},
 		{
-			name:        "unrelated annotations returns container ID",
-			annotations: map[string]string{"io.kubernetes.cri-o.ContainerType": "container"},
-			want:        containerID,
+			name: "no container type",
+			spec: &specs.Spec{Annotations: map[string]string{specutils.ContainerdSandboxIDAnnotation: sandboxID}},
+			want: "runsc/" + containerID,
+		},
+		{
+			name: "no spec",
+			want: "runsc/" + containerID,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := resolveGrouping(containerID, tc.annotations)
+			got, err := socketKey(containerID, tc.spec)
+			if err != nil {
+				t.Fatalf("socketKey(%q, %+v) failed: %v", containerID, tc.spec, err)
+			}
 			if got != tc.want {
-				t.Errorf("resolveGrouping(%q, %v) = %q, want %q", containerID, tc.annotations, got, tc.want)
+				t.Errorf("socketKey(%q, %+v) = %q, want %q", containerID, tc.spec, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestSocketKeyInvalidSandboxID verifies that the shim rejects a subcontainer
+// sandbox ID that is not a valid containerd identifier.
+func TestSocketKeyInvalidSandboxID(t *testing.T) {
+	for _, sandboxID := range []string{
+		"../other",
+		"a/../../other",
+		"a/b",
+		"/abs",
+		".",
+		"..",
+		"a b",
+		// containerd identifiers have at most 76 characters.
+		strings.Repeat("a", 77),
+	} {
+		t.Run(sandboxID, func(t *testing.T) {
+			if key, err := socketKey("test-container-id", subcontainerSpec(sandboxID)); err == nil {
+				t.Errorf("socketKey() with sandbox ID %q = %q, want an error", sandboxID, key)
+			}
+		})
+	}
+}
+
+// TestSocketAddressIsRuntimeSpecific verifies that the shim socket address for
+// a sandbox ID differs from the address that another shim, such as the runc
+// shim, derives from the same sandbox ID.
+func TestSocketAddressIsRuntimeSpecific(t *testing.T) {
+	const (
+		containerdAddress = "/run/containerd/containerd.sock"
+		sandboxID         = "test-sandbox-id"
+	)
+	ctx := namespaces.WithNamespace(context.Background(), "test")
+	key, err := socketKey("test-container-id", subcontainerSpec(sandboxID))
+	if err != nil {
+		t.Fatalf("socketKey() failed: %v", err)
+	}
+	for _, debug := range []bool{false, true} {
+		otherAddr, err := shim.SocketAddress(ctx, containerdAddress, sandboxID, debug)
+		if err != nil {
+			t.Fatalf("SocketAddress(%q) failed: %v", sandboxID, err)
+		}
+		runscAddr, err := shim.SocketAddress(ctx, containerdAddress, key, debug)
+		if err != nil {
+			t.Fatalf("SocketAddress(%q) failed: %v", key, err)
+		}
+		if runscAddr == otherAddr {
+			t.Errorf("debug=%t: runsc shim socket address %q is the same as the address derived from the sandbox ID", debug, runscAddr)
+		}
+		// Without validation, ".." in the sandbox ID removes the prefix.
+		cleanedAddr, err := shim.SocketAddress(ctx, containerdAddress, "runsc/../"+sandboxID, debug)
+		if err != nil {
+			t.Fatalf("SocketAddress() failed: %v", err)
+		}
+		if cleanedAddr != otherAddr {
+			t.Errorf("debug=%t: SocketAddress() does not clean the key as a path; TestSocketKeyInvalidSandboxID no longer tests the risk that validation prevents", debug)
+		}
+	}
+	if key, err := socketKey("test-container-id", subcontainerSpec("../"+sandboxID)); err == nil {
+		t.Errorf("socketKey() with sandbox ID %q = %q, want an error", "../"+sandboxID, key)
+	}
+}
+
+// TestManagerStartMalformedSpec verifies that the shim does not start if
+// config.json cannot be parsed.
+func TestManagerStartMalformedSpec(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("config.json", []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := namespaces.WithNamespace(context.Background(), "test")
+	_, err := (&manager{}).Start(ctx, "test-container-id", shim.StartOpts{})
+	var syntaxErr *json.SyntaxError
+	if !errors.As(err, &syntaxErr) {
+		t.Fatalf("Start() with a malformed config.json = %v, want a JSON syntax error", err)
 	}
 }
 
