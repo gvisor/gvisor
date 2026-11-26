@@ -104,6 +104,7 @@ go_test(
     srcs = [
         "bootposture_test.go",
         "capability_test.go",
+        "create_test.go",
         "debug_test.go",
         "delete_test.go",
         "do_test.go",
