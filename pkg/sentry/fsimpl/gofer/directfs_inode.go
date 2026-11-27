@@ -138,6 +138,16 @@ type directfsInode struct {
 //
 // newDirectfsDentry takes ownership of controlFD
 func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
+	return fs.newDirectfsDentryImpl(controlFD, nil /* endpoint */)
+}
+
+// newDirectfsDentryForBoundSocket creates a directfs dentry for a newly bound socket.
+func (fs *filesystem) newDirectfsDentryForBoundSocket(controlFD int, endpoint transport.BoundEndpoint) (*dentry, error) {
+	return fs.newDirectfsDentryImpl(controlFD, endpoint)
+}
+
+// newDirectfsDentryImpl creates a directfs dentry and takes ownership of controlFD.
+func (fs *filesystem) newDirectfsDentryImpl(controlFD int, endpoint transport.BoundEndpoint) (*dentry, error) {
 	var stat unix.Statx_t
 	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
 		log.Warningf("failed to stat FD %d: %v", controlFD, err)
@@ -150,6 +160,10 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 		return nil, err
 	}
 	fileType := uint32(stat.Mode) & linux.FileTypeMask
+	if endpoint != nil && fileType != linux.ModeSocket {
+		_ = unix.Close(controlFD)
+		return nil, unix.EIO
+	}
 	isDir := fileType == linux.ModeDirectory
 	inoKey := inoKeyFromUnixStatx(&stat)
 	devMinor, err := fs.devMinorFromKey(inoKey)
@@ -171,8 +185,11 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 	// This also avoids a correctness issue when a directory is bind-mounted on the host:
 	// different paths (e.g., /mnt/ and /mnt/a/b/c if /mnt/a/b/c is a bind mount of /mnt/)
 	// can return the same device ID and inode number from a stat call.
-	var cacheHit bool
-	temp.d.inode = fs.getOrCreateInode(inoKey, fileType, isDir, /* dontCache */
+	var (
+		cacheHit    bool
+		hasEndpoint bool
+	)
+	temp.d.inode, hasEndpoint = fs.getOrCreateInode(inoKey, fileType, isDir /* dontCache */, endpoint,
 		func() {
 			cacheHit = true
 			_ = unix.Close(controlFD)
@@ -193,6 +210,7 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 					readFD:    atomicbitops.FromInt32(-1),
 					writeFD:   atomicbitops.FromInt32(-1),
 					mmapFD:    atomicbitops.FromInt32(-1),
+					endpoint:  endpoint,
 				},
 				controlFD: controlFD,
 			}
@@ -249,11 +267,9 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 	}
 
 	temp.d.init()
-	// If this dentry adopted a cached inode that already carries a bound-socket
-	// endpoint (a hard link to, or re-walk of, an existing bound socket), hold
-	// the extra reference that dentry.refs keeps for endpoint-bearing dentries.
-	// The bind path takes this reference itself, over a fresh inode.
-	if temp.d.inode.endpoint != nil {
+	// Pin bound socket dentries so cache eviction does not drop inode.endpoint.
+	if hasEndpoint {
+		temp.d.hasEndpointRef = true
 		temp.d.IncRef()
 	}
 	fs.syncMu.Lock()
@@ -718,7 +734,7 @@ func (i *directfsInode) mknod(ctx context.Context, name string, creds *auth.Cred
 // Precondition: opts.Endpoint != nil and is transport.HostBoundEndpoint type.
 //
 // +checklocksread:d.inode.fs.renameMu
-func (i *directfsInode) bindAt(ctx context.Context, name string, creds *auth.Credentials, opts *vfs.MknodOptions, d *dentry) (*dentry, error) {
+func (i *directfsInode) bindAt(ctx context.Context, name string, creds *auth.Credentials, opts *vfs.MknodOptions, d *dentry) (_ *dentry, retErr error) {
 	// There are no filesystems mounted in the sandbox process's mount namespace.
 	// So we can't perform absolute path traversals. So fallback to using lisafs.
 	if err := i.ensureLisafsControlFD(ctx, d); err != nil {
@@ -730,24 +746,34 @@ func (i *directfsInode) bindAt(ctx context.Context, name string, creds *auth.Cre
 		return nil, err
 	}
 	i.fs.client.CloseFD(ctx, childInode.ControlFD, true /* flush */)
-	// Update opts.Endpoint that it is bound.
-	hbep := opts.Endpoint.(transport.HostBoundEndpoint)
-	if err := hbep.SetBoundSocketFD(ctx, boundSocketFD); err != nil {
+	cleanupSocket := func() {
 		if err := unix.Unlinkat(i.controlFD, name, 0); err != nil {
 			log.Warningf("error unlinking newly created socket %q after failure: %v", filepath.Join(genericDebugPathname(i.fs, d), name), err)
 		}
+	}
+	// Update opts.Endpoint that it is bound.
+	hbep := opts.Endpoint.(transport.HostBoundEndpoint)
+	if err := hbep.SetBoundSocketFD(ctx, boundSocketFD); err != nil {
+		cleanupSocket()
 		return nil, err
 	}
-	// Socket already has the right UID/GID set, so use uid = gid = -1.
-	child, err := i.getCreatedChild(name, auth.NoID /* uid */, auth.NoID /* gid */, false /* isDir */, true /* createDentry */, d)
+	defer func() {
+		if retErr != nil {
+			cleanupSocket()
+			hbep.ResetBoundSocketFD(ctx)
+		}
+	}()
+	// Socket already has the right UID/GID set, so open it directly without chown.
+	childFD, err := tryOpen(func(flags int) (int, error) {
+		return unix.Openat(i.controlFD, name, flags, 0)
+	})
 	if err != nil {
-		hbep.ResetBoundSocketFD(ctx)
 		return nil, err
 	}
-	// Set the endpoint on the newly created child dentry, and take the
-	// corresponding extra dentry reference.
-	child.inode.endpoint = opts.Endpoint
-	child.IncRef()
+	child, err := i.fs.newDirectfsDentryForBoundSocket(childFD, opts.Endpoint)
+	if err != nil {
+		return nil, err
+	}
 	return child, nil
 }
 
