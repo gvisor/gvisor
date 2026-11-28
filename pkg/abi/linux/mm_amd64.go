@@ -31,3 +31,6 @@ const (
 	X86_PF_RSVD
 	X86_PF_INSTR
 )
+
+// X86_TRAP_PF is the page fault exception vector.
+const X86_TRAP_PF = 14
