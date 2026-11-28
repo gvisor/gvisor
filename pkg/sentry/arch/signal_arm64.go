@@ -73,6 +73,11 @@ type UContext64 struct {
 	MContext SignalContext64
 }
 
+// RecordFault records the cause of a fault that raises a signal. arm64 signal
+// frames have no trap number: they report fault details in esr_context, which
+// the sentry does not set yet.
+func (c *Context64) RecordFault(pageFault bool) {}
+
 // SignalSetup implements Context.SignalSetup.
 func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet) error {
 	sp := st.Bottom
