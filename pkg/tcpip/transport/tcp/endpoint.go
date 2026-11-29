@@ -647,6 +647,16 @@ type Endpoint struct {
 	// +checklocks:mu
 	md5 *md5Signer
 
+	// ao is the TCP-AO state of a connection that has TCP-AO keys. It is
+	// nil for other connections.
+	//
+	// +checklocks:mu
+	ao *aoConn
+
+	// aoEstablished is true when the handshake of a connection that has
+	// TCP-AO keys is complete.
+	aoEstablished atomicbitops.Bool
+
 	// terminateAtRestore indicates whether the endpoint must be terminated
 	// upon restore. This applies specifically when the snapshots are taken
 	// with the "save-resume" flag, ensuring that if such a snapshot is
@@ -2171,6 +2181,15 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 	case *tcpip.TCPMD5SigOption:
 		return e.setMD5Sig(v)
 
+	case *tcpip.TCPAOAddKeyOption:
+		return e.addAOKey(v)
+
+	case *tcpip.TCPAODelKeyOption:
+		return e.delAOKey(v)
+
+	case *tcpip.TCPAORNextKeyOption:
+		return e.setAORNextKey(uint8(*v))
+
 	case *tcpip.SocketDetachFilterOption:
 		return nil
 
@@ -2354,6 +2373,20 @@ func (e *Endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 		e.LockUser()
 		*o = tcpip.TCPDeferAcceptOption(e.deferAccept)
 		e.UnlockUser()
+
+	case *tcpip.TCPAOCurrentKeyOption:
+		current, _, err := e.aoKeyIDs()
+		if err != nil {
+			return err
+		}
+		*o = tcpip.TCPAOCurrentKeyOption(current)
+
+	case *tcpip.TCPAORNextKeyOption:
+		_, rnext, err := e.aoKeyIDs()
+		if err != nil {
+			return err
+		}
+		*o = tcpip.TCPAORNextKeyOption(rnext)
 
 	case *tcpip.OriginalDestinationOption:
 		e.LockUser()
@@ -3157,6 +3190,10 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 				e.snd.updateMaxPayloadSize(newMTU, 1 /* count */)
 			}
 		}
+	}
+
+	if e.aoIgnoresError(transErr.Kind(), pkt.NetworkProtocolNumber) {
+		return
 	}
 
 	// TODO(gvisor.dev/issues/5270): Handle all transport errors.

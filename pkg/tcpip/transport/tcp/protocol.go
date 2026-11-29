@@ -241,7 +241,8 @@ func (p *protocol) tsOffset(src, dst tcpip.Address) tcp.TSOffset {
 //
 // keys has the keys of the endpoint that replies, and can be nil. If the
 // endpoint has a TCP MD5 key for the peer, the reset has a signature, and is
-// sent only if s has the signature of that key.
+// sent only if s has the signature of that key. If the endpoint has TCP-AO
+// keys for the peer, no reset is sent.
 func replyWithReset(st *stack.Stack, s *segment, tos, ipv4TTL uint8, ipv6HopLimit int16, keys *authKeys) tcpip.Error {
 	auth, ok := resetSigner(keys, s)
 	if !ok {

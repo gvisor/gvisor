@@ -92,6 +92,8 @@ const (
 	TCPOptionSACK          = 5
 	// TCPOptionMD5 is the TCP MD5 Signature option, RFC 2385.
 	TCPOptionMD5 = 19
+	// TCPOptionAO is the TCP Authentication Option, RFC 5925.
+	TCPOptionAO = 29
 )
 
 // Option Lengths.
@@ -101,6 +103,9 @@ const (
 	TCPOptionWSLength            = 3
 	TCPOptionSackPermittedLength = 2
 	TCPOptionMD5Length           = 18
+	// TCPOptionAOMinimumLength is the length of a TCP-AO option without its
+	// MAC: kind, length, KeyID and RNextKeyID.
+	TCPOptionAOMinimumLength = 4
 )
 
 // TCPFields contains the fields of a TCP packet. It is used to describe the
@@ -593,7 +598,9 @@ type TCPAuthOption struct {
 
 // ParseTCPAuthOption finds the option that authenticates a segment in the
 // provided options. It returns false if an option is malformed, or if there
-// is more than one option that authenticates the segment.
+// is more than one option that authenticates the segment. Per RFC 5925
+// section 2.2, a segment has one TCP-AO option, and not a TCP MD5 option
+// also.
 func ParseTCPAuthOption(opts []byte) (TCPAuthOption, bool) {
 	var auth TCPAuthOption
 	limit := len(opts)
@@ -612,11 +619,17 @@ func ParseTCPAuthOption(opts []byte) (TCPAuthOption, bool) {
 		if l < 2 || i+l > limit {
 			return TCPAuthOption{}, false
 		}
-		if opts[i] == TCPOptionMD5 {
+		switch opts[i] {
+		case TCPOptionMD5:
 			if auth.Kind != 0 || l != TCPOptionMD5Length {
 				return TCPAuthOption{}, false
 			}
 			auth = TCPAuthOption{Kind: TCPOptionMD5, Offset: i, Length: l}
+		case TCPOptionAO:
+			if auth.Kind != 0 || l < TCPOptionAOMinimumLength {
+				return TCPAuthOption{}, false
+			}
+			auth = TCPAuthOption{Kind: TCPOptionAO, Offset: i, Length: l}
 		}
 		i += l
 	}

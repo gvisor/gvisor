@@ -29,6 +29,9 @@ import (
 
 // This file has the TCP MD5 Signature option (RFC 2385).
 //
+// ao.go has the TCP Authentication Option (RFC 5925), which uses the same
+// places in the endpoint.
+//
 // buildTCPHdr signs a segment. An endpoint checks the signature of a received
 // segment when it takes the segment from its segment queue, because the check
 // uses state that the lock of the endpoint protects.
@@ -82,13 +85,14 @@ type md5SigKey struct {
 // +stateify savable
 type authKeys struct {
 	md5 []md5SigKey
+	ao  []*aoKey
 }
 
 func (k *authKeys) clone() *authKeys {
 	if k == nil {
 		return &authKeys{}
 	}
-	return &authKeys{md5: slices.Clone(k.md5)}
+	return &authKeys{md5: slices.Clone(k.md5), ao: slices.Clone(k.ao)}
 }
 
 // md5For returns the TCP MD5 key for peer: the key with the longest prefix
@@ -221,7 +225,7 @@ func (e *Endpoint) md5Accepts(m *md5Signer, s *segment) bool {
 //
 // +checklocks:e.mu
 func (e *Endpoint) signedLocked() bool {
-	return e.md5 != nil
+	return e.md5 != nil || e.ao != nil
 }
 
 // authOptionLenLocked returns the option space that the signatures of the
@@ -231,6 +235,9 @@ func (e *Endpoint) signedLocked() bool {
 func (e *Endpoint) authOptionLenLocked() int {
 	if e.md5 != nil {
 		return md5OptionLen
+	}
+	if e.ao != nil {
+		return e.ao.maxOptionLen
 	}
 	return 0
 }
@@ -246,6 +253,8 @@ func (e *Endpoint) setConnAuthLocked() {
 	if key := keys.md5For(peer); key != nil {
 		e.md5 = &md5Signer{key: key}
 	}
+	e.ao = newAOConn(keys.aoFor(peer))
+	e.aoEstablished.Store(false)
 }
 
 // sendAuthLocked returns the signer for the next segment that the endpoint
@@ -255,6 +264,9 @@ func (e *Endpoint) setConnAuthLocked() {
 func (e *Endpoint) sendAuthLocked() segmentSigner {
 	if e.md5 != nil {
 		return e.md5
+	}
+	if e.ao != nil {
+		return e.aoSignerLocked()
 	}
 	return nil
 }
@@ -266,7 +278,20 @@ func (e *Endpoint) sendAuthLocked() segmentSigner {
 //
 // +checklocks:e.mu
 func (e *Endpoint) segmentAuthenticLocked(s *segment) bool {
-	return !e.signedLocked() || e.md5Accepts(e.md5, s)
+	return !e.signedLocked() || e.signatureValidLocked(s)
+}
+
+// signatureValidLocked reports whether the endpoint accepts the signature of
+// a received segment.
+//
+// Preconditions: The connection of the endpoint has signatures.
+//
+// +checklocks:e.mu
+func (e *Endpoint) signatureValidLocked(s *segment) bool {
+	if e.md5 != nil {
+		return e.md5Accepts(e.md5, s)
+	}
+	return e.aoAcceptsLocked(s)
 }
 
 // listenerAuthChangedLocked reports whether the listening endpoint of the
@@ -288,7 +313,10 @@ func (h *handshake) listenerAuthChangedLocked() bool {
 	if h.ep.md5 != nil {
 		key = h.ep.md5.key
 	}
-	return !bytes.Equal(keys.md5For(peer), key)
+	if !bytes.Equal(keys.md5For(peer), key) {
+		return true
+	}
+	return h.ep.aoKeysChangedLocked(keys.aoFor(peer))
 }
 
 // checkListenAuth reports whether the listening endpoint has a key for the
@@ -301,6 +329,9 @@ func (e *Endpoint) checkListenAuth(s *segment) (signed, ok bool) {
 	peer := s.id.RemoteAddress
 	if key := keys.md5For(peer); key != nil {
 		return true, e.md5Accepts(&md5Signer{key: key}, s)
+	}
+	if aoKeys := keys.aoFor(peer); len(aoKeys) != 0 {
+		return true, e.listenAOAccepts(aoKeys, s)
 	}
 	return false, true
 }
@@ -319,6 +350,11 @@ func resetSigner(keys *authKeys, s *segment) (segmentSigner, bool) {
 			return nil, false
 		}
 		return m, true
+	}
+	if len(keys.aoFor(peer)) != 0 {
+		// Only a connection has the traffic keys to sign a reset that a
+		// TCP-AO peer accepts, per RFC 5925 section 7.7.
+		return nil, false
 	}
 	return nil, true
 }
@@ -357,6 +393,11 @@ func (e *Endpoint) setMD5Sig(o *tcpip.TCPMD5SigOption) tcpip.Error {
 			return &tcpip.ErrNoSuchFile{}
 		}
 	} else {
+		// A peer has one kind of key: per RFC 5925 section 8, a connection
+		// does not use both options.
+		if slices.ContainsFunc(keys.ao, func(k *aoKey) bool { return subnetsOverlap(k.subnet, subnet) }) {
+			return &tcpip.ErrInvalidOptionValue{}
+		}
 		keys.md5 = append(keys.md5, md5SigKey{subnet: subnet, key: slices.Clone(o.Key)})
 	}
 	e.authKeys.Store(keys)

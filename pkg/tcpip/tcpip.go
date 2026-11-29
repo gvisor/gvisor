@@ -1415,6 +1415,86 @@ type TCPMD5SigOption struct {
 
 func (*TCPMD5SigOption) isSettableSocketOption() {}
 
+// TCPAOMaxKeyLen is the maximum length of a TCP-AO master key. It is
+// TCP_AO_MAXKEYLEN in Linux.
+const TCPAOMaxKeyLen = 80
+
+// TCPAOAlgorithm is the key derivation function and the MAC algorithm of a
+// TCP-AO key, per RFC 5926.
+type TCPAOAlgorithm uint8
+
+const (
+	// TCPAOHMACSHA1 is KDF_HMAC_SHA1 and HMAC-SHA-1-96.
+	TCPAOHMACSHA1 TCPAOAlgorithm = iota + 1
+	// TCPAOAES128CMAC is KDF_AES_128_CMAC and AES-128-CMAC-96.
+	TCPAOAES128CMAC
+)
+
+// TCPAOAddKeyOption is used by SetSockOpt to add a TCP-AO (RFC 5925) master
+// key tuple for the peers in a prefix. It is TCP_AO_ADD_KEY in Linux.
+//
+// The option applies to an endpoint that is not connected, and to a
+// connection that uses TCP-AO. The endpoint signs the segments of the
+// connections that it opens to, and accepts from, a peer that has a key, and
+// drops the segments from that peer that do not have a correct MAC. A
+// connection that the endpoint opens starts with the first key that was added
+// for the peer. A connection that the peer opens starts with the keys that
+// the SYN of the peer selects.
+//
+// A peer has a TCP MD5 key or TCP-AO keys: the endpoint does not take a key
+// of one kind for a prefix that has peers in common with a prefix that has a
+// key of the other kind.
+type TCPAOAddKeyOption struct {
+	// Prefix has the addresses of the peers that the key applies to. An
+	// IPv4-mapped IPv6 address is the IPv4 address that it maps.
+	Prefix AddressWithPrefix
+
+	// SendID is the KeyID of the segments that the endpoint sends with the
+	// key. RecvID is the KeyID of the segments that the peer sends with it.
+	SendID, RecvID uint8
+
+	// Algorithm is the algorithm of the key.
+	Algorithm TCPAOAlgorithm
+
+	// MACLen is the length of the MAC in bytes, from 4 to 16. Zero is 12.
+	MACLen int
+
+	// Key is the master key.
+	Key []byte
+
+	// ExcludeOptions excludes the TCP options other than TCP-AO from the
+	// MAC.
+	ExcludeOptions bool
+}
+
+func (*TCPAOAddKeyOption) isSettableSocketOption() {}
+
+// TCPAODelKeyOption is used by SetSockOpt to remove a TCP-AO master key
+// tuple. It is TCP_AO_DEL_KEY in Linux. A connection does not remove the key
+// that it sends with, or the key that it asks the peer to send with.
+type TCPAODelKeyOption struct {
+	// Prefix, SendID and RecvID are those of the key.
+	Prefix         AddressWithPrefix
+	SendID, RecvID uint8
+}
+
+func (*TCPAODelKeyOption) isSettableSocketOption() {}
+
+// TCPAOCurrentKeyOption is used by GetSockOpt to get the SendID of the key
+// that a TCP-AO connection sends with. The peer selects that key: it is the
+// key that the last segment from the peer asks for.
+type TCPAOCurrentKeyOption uint8
+
+func (*TCPAOCurrentKeyOption) isGettableSocketOption() {}
+
+// TCPAORNextKeyOption is used by SetSockOpt and GetSockOpt to select, by its
+// RecvID, the key that a TCP-AO connection asks the peer to send with.
+type TCPAORNextKeyOption uint8
+
+func (*TCPAORNextKeyOption) isGettableSocketOption() {}
+
+func (*TCPAORNextKeyOption) isSettableSocketOption() {}
+
 // TCPMinRTOOption is use by SetSockOpt/GetSockOpt to allow overriding
 // default MinRTO used by the Stack.
 type TCPMinRTOOption time.Duration
@@ -2362,6 +2442,22 @@ type TCPStats struct {
 	// MD5Failure is the number of segments dropped because their TCP MD5
 	// signature is incorrect.
 	MD5Failure *StatCounter
+
+	// AORequired is the number of segments dropped because they have no
+	// TCP-AO option and the endpoint has a TCP-AO key for the peer.
+	AORequired *StatCounter
+
+	// AOKeyNotFound is the number of segments dropped because they have a
+	// TCP-AO option with a KeyID that no TCP-AO key for the peer has.
+	AOKeyNotFound *StatCounter
+
+	// AOBad is the number of segments dropped because their TCP-AO MAC is
+	// incorrect.
+	AOBad *StatCounter
+
+	// AODroppedICMP is the number of ICMP errors that TCP-AO connections
+	// ignored, per RFC 5925 section 7.8.
+	AODroppedICMP *StatCounter
 }
 
 // UDPStats collects UDP-specific stats.

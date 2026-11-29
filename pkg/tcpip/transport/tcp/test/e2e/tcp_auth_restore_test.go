@@ -222,3 +222,25 @@ func TestMD5SaveRestore(t *testing.T) {
 		unsigned: func(s tcpip.TCPStats) uint64 { return s.MD5NotFound.Value() },
 	})
 }
+
+// TestAOSaveRestore also checks that the connection keeps the keys that the
+// SYN of the dialing stack selected, which are not the first keys of the
+// accepting stack.
+func TestAOSaveRestore(t *testing.T) {
+	testAuthSaveRestore(t, authRestoreTest{
+		keys: func(i int) sockOpts { return aoTwoKeys(i, uint8(2-i)) },
+		check: func(t *testing.T, seg authSegment) {
+			t.Helper()
+			if seg.auth.Kind != header.TCPOptionAO {
+				t.Errorf("segment without a TCP-AO option: %v", seg)
+				return
+			}
+			keyID, rnext := aoKeyIDs(seg)
+			if want := [2]uint8{2, 102}; keyID != want[seg.from] || rnext != want[1-seg.from] {
+				t.Errorf("segment with KeyID %d and RNextKeyID %d, want %d and %d: %v", keyID, rnext, want[seg.from], want[1-seg.from], seg)
+			}
+		},
+		dropped:  aoDropped,
+		unsigned: func(s tcpip.TCPStats) uint64 { return s.AORequired.Value() },
+	})
+}

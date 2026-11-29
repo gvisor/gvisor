@@ -228,6 +228,7 @@ go_test(
     name = "tcp_auth_test",
     size = "small",
     srcs = [
+        "tcp_ao_test.go",
         "tcp_auth_restore_test.go",
         "tcp_auth_test.go",
     ],

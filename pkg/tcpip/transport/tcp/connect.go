@@ -702,6 +702,7 @@ func (h *handshake) transitionToStateEstablishedLocked(s *segment) {
 	// receive window scaling if the peer doesn't support it
 	// (indicated by a negative send window scale).
 	initSender(h.ep, h.iss, h.ackNum-1, h.sndWnd, h.mss, h.sndWndScale)
+	h.ep.aoEstablishLocked(h.iss, h.ackNum-1)
 
 	// Use the final handshake ACK's ingress time (s.rcvdTime) rather than the
 	// current clock to seed the initial RTT/RTO. If the ACK was delayed inside
@@ -941,6 +942,12 @@ func buildTCPHdr(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso stac
 	} else if r.RequiresTXTransportChecksum() {
 		xsum = checksum.Combine(xsum, pkt.Data().Checksum())
 		tcp.SetChecksum(^tcp.CalculateChecksum(xsum))
+		if tf.auth != nil && tcp.Checksum() == 0 {
+			// A TCP-AO segment does not leave with a checksum of zero.
+			if aoAvoidZeroChecksum(tf.auth, r.LocalAddress(), r.RemoteAddress(), tcp, pkt.Data()) {
+				tcp.SetChecksum(^tcp.CalculateChecksum(xsum))
+			}
+		}
 	}
 }
 

@@ -704,7 +704,8 @@ type authConnectTest struct {
 	optLen int
 	// keys returns the socket options that give stack i the key for peer.
 	keys func(i int, peer tcpip.Address) sockOpts
-	// signed reports whether a segment has a correct signature.
+	// signed reports whether a segment has a correct signature. It is nil if
+	// the test has no implementation of the signature.
 	signed func(authSegment) bool
 	// dropped returns the number of segments that a stack dropped for their
 	// signature.
@@ -796,7 +797,7 @@ func testAuthConnect(t *testing.T, tests []authConnectTest) {
 					if seg.auth.Length != test.optLen {
 						t.Fatalf("segment with an option of length %d, want %d: %v", seg.auth.Length, test.optLen, seg)
 					}
-					if !test.signed(seg) {
+					if test.signed != nil && !test.signed(seg) {
 						t.Fatalf("segment with a wrong signature: %v", seg)
 					}
 					if hasEOL(seg.tcp.Options()) {

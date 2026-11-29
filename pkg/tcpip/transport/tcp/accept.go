@@ -225,6 +225,7 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 		// connection those for its peer. initGSO depends on them.
 		n.authKeys.Store(l.listenEP.authKeys.Load())
 		n.setConnAuthLocked()
+		n.aoSelectKeysLocked(s)
 	}
 	n.initGSO()
 
