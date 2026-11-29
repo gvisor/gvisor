@@ -53,6 +53,7 @@ go_test(
         "ipv4_test.go",
         "ipv6_test.go",
         "ipversion_test.go",
+        "tcp_auth_test.go",
         "tcp_test.go",
     ],
     deps = [

@@ -98,6 +98,16 @@ func (a *acceptQueue) loadEndpoints(_ context.Context, acceptedEndpoints []*Endp
 	}
 }
 
+// saveAuthKeys is invoked by stateify.
+func (e *Endpoint) saveAuthKeys() *authKeys {
+	return e.authKeys.Load()
+}
+
+// loadAuthKeys is invoked by stateify.
+func (e *Endpoint) loadAuthKeys(_ context.Context, keys *authKeys) {
+	e.authKeys.Store(keys)
+}
+
 // saveState is invoked by stateify.
 func (e *Endpoint) saveState() EndpointState {
 	return e.EndpointState()

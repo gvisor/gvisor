@@ -1392,6 +1392,29 @@ func (*TCPDeferAcceptOption) isGettableSocketOption() {}
 
 func (*TCPDeferAcceptOption) isSettableSocketOption() {}
 
+// TCPMD5SigMaxKeyLen is the maximum length of a TCP MD5 key. It is
+// TCP_MD5SIG_MAXKEYLEN in Linux.
+const TCPMD5SigMaxKeyLen = 80
+
+// TCPMD5SigOption is used by SetSockOpt to set the TCP MD5 Signature (RFC
+// 2385) key for the peers in a prefix. It is TCP_MD5SIG_EXT in Linux.
+//
+// The option applies to an endpoint that is not connected. The endpoint signs
+// the segments of the connections that it opens to, and accepts from, a peer
+// that has a key, and drops the segments from that peer that do not have the
+// signature. The key with the longest prefix applies to a peer.
+type TCPMD5SigOption struct {
+	// Prefix has the addresses of the peers that the key applies to. An
+	// IPv4-mapped IPv6 address is the IPv4 address that it maps.
+	Prefix AddressWithPrefix
+
+	// Key is the secret that the endpoint and the peers share. An empty
+	// Key removes the key of the prefix.
+	Key []byte
+}
+
+func (*TCPMD5SigOption) isSettableSocketOption() {}
+
 // TCPMinRTOOption is use by SetSockOpt/GetSockOpt to allow overriding
 // default MinRTO used by the Stack.
 type TCPMinRTOOption time.Duration
@@ -2331,6 +2354,14 @@ type TCPStats struct {
 	// dropped due to exceeding the maximum number of in-flight connection
 	// requests.
 	ForwardMaxInFlightDrop *StatCounter
+
+	// MD5NotFound is the number of segments dropped because they have no TCP
+	// MD5 option and the endpoint has a TCP MD5 key for the peer.
+	MD5NotFound *StatCounter
+
+	// MD5Failure is the number of segments dropped because their TCP MD5
+	// signature is incorrect.
+	MD5Failure *StatCounter
 }
 
 // UDPStats collects UDP-specific stats.
