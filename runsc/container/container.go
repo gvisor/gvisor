@@ -1824,7 +1824,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		if !c.GoferMountConfs[0].ShouldUseErofs() {
 			panic("goferless mode is only possible with EROFS rootfs")
 		}
-		ioFile, err := os.Open(rootfsHint.Mount.Source)
+		ioFile, err := specutils.OpenRegularFile(rootfsHint.Mount.Source)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("opening rootfs image %q: %v", rootfsHint.Mount.Source, err)
 		}
@@ -1841,7 +1841,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 				continue
 			}
 			if c.GoferMountConfs[cfgIdx].ShouldUseErofs() {
-				f, err := os.Open(m.Source)
+				f, err := specutils.OpenRegularFile(m.Source)
 				if err != nil {
 					return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
 				}
@@ -1987,7 +1987,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		}
 
 	case c.GoferMountConfs[0].ShouldUseErofs():
-		f, err := os.Open(rootfsHint.Mount.Source)
+		f, err := specutils.OpenRegularFile(rootfsHint.Mount.Source)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("opening rootfs image %q: %v", rootfsHint.Mount.Source, err)
 		}
@@ -2008,7 +2008,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			}
 
 		case c.GoferMountConfs[cfgIdx].ShouldUseErofs():
-			f, err := os.Open(m.Source)
+			f, err := specutils.OpenRegularFile(m.Source)
 			if err != nil {
 				return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
 			}
