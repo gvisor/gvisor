@@ -1110,6 +1110,8 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 	// Pending reads must finish before zeroing or they can restore discarded data.
 	if amfl := f.asyncPageLoad.Load(); amfl != nil {
 		if err := amfl.awaitLoad(fr); err != nil {
+			// A failed read can leave other reads writing into fr.
+			<-amfl.pf.readerClosed
 			log.Warningf("Decommit(%v): async page loading failed: %v", fr, err)
 		}
 	}
