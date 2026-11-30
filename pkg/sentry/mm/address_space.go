@@ -89,6 +89,7 @@ func alignToMapUnit(ar hostarch.AddrRange, mapUnit uint64) hostarch.AddrRange {
 // +checklocksread:mm.activeMu
 func (mm *MemoryManager) unloadedMapRangeLocked(pseg pmaIterator, ar hostarch.AddrRange) (*pgalloc.MemoryFile, memmap.FileRange, bool) {
 	mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile)
+	// !ok -> not MemoryFile
 	if !ok || !mf.IsAsyncLoading() {
 		return nil, memmap.FileRange{}, false
 	}
@@ -97,6 +98,7 @@ func (mm *MemoryManager) unloadedMapRangeLocked(pseg pmaIterator, ar hostarch.Ad
 		mapUnit = asyncLoadMapUnit
 	}
 	fr := pseg.fileRangeOf(pseg.Range().Intersect(alignToMapUnit(ar, mapUnit)))
+	// all pages to map are loaded, don't need to wait
 	if mf.IsLoaded(fr) {
 		return nil, memmap.FileRange{}, false
 	}
