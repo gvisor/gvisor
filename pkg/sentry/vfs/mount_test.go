@@ -263,15 +263,20 @@ func TestSetMountPropagationAtForeignMountNamespace(t *testing.T) {
 	pmp := newMountTestDentry()
 	mnt := s.mount(s.root.Mount(), pmp, false /* locked */)
 
-	otherCtx := contexttest.Context(t)
-	otherNS, err := s.vfs.NewMountNamespace(otherCtx, s.creds, "" /* source */, "mounttest", &MountOptions{}, nil /* nsfs */)
+	otherUserNS, err := s.creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatalf("failed to create user namespace: %v", err)
+	}
+	defer otherUserNS.DecRef(s.ctx)
+	otherCreds := s.creds.ForkIntoUserNamespace(otherUserNS)
+	otherNS, err := s.vfs.NewMountNamespace(s.ctx, otherCreds, "" /* source */, "mounttest", &MountOptions{}, nil /* nsfs */)
 	if err != nil {
 		t.Fatalf("failed to create mount namespace: %v", err)
 	}
-	otherCtx = WithMountNamespace(otherCtx, otherNS)
-	defer otherNS.DecRef(otherCtx)
+	otherCtx := WithMountNamespace(s.ctx, otherNS)
+	defer otherNS.DecRef(s.ctx)
 
-	err = s.vfs.SetMountPropagationAt(otherCtx, s.creds, s.popAt(s.root.Mount(), pmp), linux.MS_SHARED)
+	err = s.vfs.SetMountPropagationAt(otherCtx, otherCreds, s.popAt(s.root.Mount(), pmp), linux.MS_SHARED)
 	if err != linuxerr.EPERM {
 		t.Fatalf("SetMountPropagationAt() = %v, want %v", err, linuxerr.EPERM)
 	}
@@ -281,6 +286,42 @@ func TestSetMountPropagationAtForeignMountNamespace(t *testing.T) {
 	s.vfs.unlockMounts(s.ctx)
 	if shared {
 		t.Errorf("mount in foreign mount namespace was made shared")
+	}
+}
+
+// TestSetMountPropagationAtAuthorizedDetachedMount tests that a caller with
+// CAP_SYS_ADMIN in the detached mount's owning user namespace can change its
+// propagation type.
+func TestSetMountPropagationAtAuthorizedDetachedMount(t *testing.T) {
+	s := newMountTestSystem(t)
+	defer s.destroy()
+
+	// NewMountNamespaceFrom(..., anon=true) models the detached mount namespace
+	// created by fsmount(2). Take references because the new namespace owns them.
+	fs := s.root.Mount().fs
+	root := s.root.Dentry()
+	fs.IncRef()
+	root.IncRef()
+	mntns := s.vfs.NewMountNamespaceFrom(s.ctx, s.creds, fs, root, &MountOptions{}, nil /* nsfs */, true /* anon */)
+	ctx := WithMountNamespace(s.ctx, mntns)
+	defer mntns.DecRef(ctx)
+
+	rootVD := mntns.Root(ctx)
+	defer rootVD.DecRef(ctx)
+	pop := &PathOperation{
+		Root:  rootVD,
+		Start: rootVD,
+		Path:  fspath.Parse(""),
+	}
+	if err := s.vfs.SetMountPropagationAt(ctx, s.creds, pop, linux.MS_SHARED); err != nil {
+		t.Fatalf("SetMountPropagationAt() on detached mount failed: %v", err)
+	}
+
+	s.vfs.lockMounts()
+	shared := rootVD.Mount().isShared
+	s.vfs.unlockMounts(s.ctx)
+	if !shared {
+		t.Error("detached mount was not made shared")
 	}
 }
 

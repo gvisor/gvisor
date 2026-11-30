@@ -122,11 +122,10 @@ func (vfs *VirtualFilesystem) SetMountPropagationAt(ctx context.Context, creds *
 	vfs.lockMounts()
 	defer vfs.unlockMounts(ctx)
 	mnt := vd.mount
-	if !vfs.validInMountNS(ctx, mnt) {
-		if mnt.umounted {
-			return linuxerr.EINVAL
-		}
-		// The mount belongs to another mount namespace.
+	if mnt.umounted || mnt.ns == nil {
+		return linuxerr.EINVAL
+	}
+	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, mnt.ns.Owner) {
 		return linuxerr.EPERM
 	}
 	return vfs.setMountPropagationLocked(mnt, propFlag, recursive)
