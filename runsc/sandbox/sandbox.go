@@ -605,8 +605,8 @@ const (
 	DirectIOAuto DirectIO = iota
 
 	// DirectIOOn always uses O_DIRECT. Restore fails if the filesystem holding
-	// the pages file does not support it, or needs O_DIRECT I/O to be aligned
-	// to more than pagesFileBlockSize bytes.
+	// the pages file does not support it, or if a read does not meet the
+	// file's O_DIRECT alignment.
 	DirectIOOn
 
 	// DirectIOOff never uses O_DIRECT.
@@ -815,24 +815,29 @@ const pagesFileBlockSize = 4096
 
 // directIOAlignmentOK returns true if O_DIRECT I/O in units of
 // pagesFileBlockSize meets the alignment reported in stx, or if stx does not
-// report it.
-func directIOAlignmentOK(stx *unix.Statx_t) bool {
+// report it. If read is true, it checks the alignment for reads, which may be
+// smaller than for writes.
+func directIOAlignmentOK(stx *unix.Statx_t, read bool) bool {
 	if stx.Mask&unix.STATX_DIOALIGN == 0 {
 		return true
 	}
-	return stx.Dio_offset_align != 0 && pagesFileBlockSize%stx.Dio_offset_align == 0 &&
+	offsetAlign := stx.Dio_offset_align
+	if read && stx.Mask&unix.STATX_DIO_READ_ALIGN != 0 && stx.Dio_read_offset_align != 0 {
+		offsetAlign = stx.Dio_read_offset_align
+	}
+	return offsetAlign != 0 && pagesFileBlockSize%offsetAlign == 0 &&
 		stx.Dio_mem_align != 0 && pagesFileBlockSize%stx.Dio_mem_align == 0
 }
 
-// directIOAligned returns true if O_DIRECT I/O on f in units of
-// pagesFileBlockSize meets f's alignment requirements, or if the kernel does not
-// report them.
-func directIOAligned(f *os.File) bool {
+// directIOAligned returns true if O_DIRECT reads (if read is true) or writes
+// on f in units of pagesFileBlockSize meet f's alignment requirements, or if
+// the kernel does not report them.
+func directIOAligned(f *os.File, read bool) bool {
 	var stx unix.Statx_t
-	if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_DIOALIGN, &stx); err != nil {
+	if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_DIOALIGN|unix.STATX_DIO_READ_ALIGN, &stx); err != nil {
 		return true
 	}
-	return directIOAlignmentOK(&stx)
+	return directIOAlignmentOK(&stx, read)
 }
 
 // clearDirectIO turns off O_DIRECT on f.
@@ -846,18 +851,17 @@ func clearDirectIO(f *os.File) error {
 }
 
 // openPagesFile opens the checkpoint pages file for reading. Its contents are
-// aligned to pagesFileBlockSize, so it can be opened with O_DIRECT unless the
-// file needs larger alignment.
+// aligned to pagesFileBlockSize. With DirectIOAuto, it is opened with O_DIRECT
+// unless reads need larger alignment. With DirectIOOn, it is always opened with
+// O_DIRECT, and the reads themselves fail if they are not aligned enough;
+// checkpoints that only hold whole pages can then be read even if the file
+// needs alignment larger than pagesFileBlockSize.
 func openPagesFile(dirFD int, imagePath string, directIO DirectIO) (*os.File, error) {
 	if directIO != DirectIOOff {
 		pf, err := openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesFileName, unix.O_RDONLY|unix.O_DIRECT)
 		if err == nil {
-			if directIOAligned(pf) {
+			if directIO == DirectIOOn || directIOAligned(pf, true /* read */) {
 				return pf, nil
-			}
-			if directIO == DirectIOOn {
-				pf.Close()
-				return nil, fmt.Errorf("O_DIRECT on pages file %q needs alignment larger than %d bytes", path.Join(imagePath, checkpointfiles.PagesFileName), pagesFileBlockSize)
 			}
 			log.Infof("PERF: Reading pages file %q through the page cache: O_DIRECT needs alignment larger than %d bytes", path.Join(imagePath, checkpointfiles.PagesFileName), pagesFileBlockSize)
 			if err := clearDirectIO(pf); err != nil {
@@ -2494,7 +2498,7 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 			return nil, fmt.Errorf("creating checkpoint pages file %q: %w", pagesFilePath, err)
 		}
 		files = append(files, f)
-		if direct && !directIOAligned(f) {
+		if direct && !directIOAligned(f, false /* read */) {
 			log.Infof("PERF: Writing pages file %q through the page cache: O_DIRECT needs alignment larger than %d bytes", pagesFilePath, pagesFileBlockSize)
 			if err := clearDirectIO(f); err != nil {
 				return nil, fmt.Errorf("turning off O_DIRECT on checkpoint pages file %q: %w", pagesFilePath, err)
