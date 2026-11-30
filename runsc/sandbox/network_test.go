@@ -779,6 +779,60 @@ func TestCollectLinksAndRoutes_DownInterface(t *testing.T) {
 	}
 }
 
+// TestFDBasedLinkAddress checks the link address and NoARP chosen for links
+// that differ in how they frame packets and resolve link addresses. It needs
+// no devices, so it also runs without root.
+func TestFDBasedLinkAddress(t *testing.T) {
+	mac := net.HardwareAddr{0x02, 0x42, 0xac, 0x11, 0x00, 0x02}
+	zero := make(net.HardwareAddr, ethernetAddressLen)
+	for _, tc := range []struct {
+		name        string
+		attrs       netlink.LinkAttrs
+		wantAddress net.HardwareAddr
+		wantNoARP   bool
+	}{
+		{
+			// netkit in L3 mode: an Ethernet device with an all-zero
+			// address, which the netlink package omits, and IFF_NOARP.
+			name:        "ether, zero address, NOARP",
+			attrs:       netlink.LinkAttrs{EncapType: "ether", RawFlags: unix.IFF_UP | unix.IFF_NOARP},
+			wantAddress: zero,
+			wantNoARP:   true,
+		},
+		{
+			name:        "ether, zero address",
+			attrs:       netlink.LinkAttrs{EncapType: "ether", RawFlags: unix.IFF_UP},
+			wantAddress: zero,
+		},
+		{
+			name:        "ether",
+			attrs:       netlink.LinkAttrs{EncapType: "ether", HardwareAddr: mac, RawFlags: unix.IFF_UP},
+			wantAddress: mac,
+		},
+		{
+			name:        "ether, NOARP",
+			attrs:       netlink.LinkAttrs{EncapType: "ether", HardwareAddr: mac, RawFlags: unix.IFF_UP | unix.IFF_NOARP},
+			wantAddress: mac,
+		},
+		{
+			// A device without a hardware address (e.g. tun) gets no
+			// Ethernet framing.
+			name:  "none, NOARP",
+			attrs: netlink.LinkAttrs{EncapType: "none", RawFlags: unix.IFF_UP | unix.IFF_POINTOPOINT | unix.IFF_NOARP},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAddress, gotNoARP := fdbasedLinkAddress(&tc.attrs)
+			if !bytes.Equal(gotAddress, tc.wantAddress) {
+				t.Errorf("link address = %v, want %v", gotAddress, tc.wantAddress)
+			}
+			if gotNoARP != tc.wantNoARP {
+				t.Errorf("NoARP = %t, want %t", gotNoARP, tc.wantNoARP)
+			}
+		})
+	}
+}
+
 // createNetkitPair creates the netkit device name, with its peer down, or
 // skips the test if the kernel has no netkit support.
 func createNetkitPair(t *testing.T, name string, mode netlink.NetkitMode) {
@@ -793,7 +847,11 @@ func createNetkitPair(t *testing.T, name string, mode netlink.NetkitMode) {
 	peer.Name = name + "-peer"
 	nk.SetPeerAttrs(&peer)
 	if err := netlink.LinkAdd(nk); err != nil {
-		t.Skipf("Failed to create netkit device (requires Linux 6.7 or later): %v", err)
+		// The kernel reports an unknown link kind as EOPNOTSUPP.
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skipf("Kernel has no netkit support (requires Linux 6.7 or later): %v", err)
+		}
+		t.Fatalf("Failed to create netkit device: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := netlink.LinkDel(nk); err != nil {
@@ -802,83 +860,48 @@ func createNetkitPair(t *testing.T, name string, mode netlink.NetkitMode) {
 	})
 }
 
-// TestCollectLinksAndRoutes_LinkFraming checks the link address and NoARP of
-// links that differ in how they frame packets and resolve link addresses.
-func TestCollectLinksAndRoutes_LinkFraming(t *testing.T) {
+// TestCollectLinksAndRoutes_Netkit checks the link address and NoARP that
+// collectLinksAndRoutes returns for real netkit devices.
+func TestCollectLinksAndRoutes_Netkit(t *testing.T) {
 	requireRoot(t)
 	for _, tc := range []struct {
-		name string
-		// create creates the link "testlink0".
-		create func(t *testing.T)
+		name  string
+		mode  netlink.NetkitMode
+		arpOn bool
 		// wantZeroAddress is true if LinkAddress must be an all-zero
 		// Ethernet address, and false if it must be the link's own.
 		wantZeroAddress bool
 		wantNoARP       bool
 	}{
 		{
-			// An Ethernet device with an all-zero address and IFF_NOARP.
-			name: "netkit L3",
-			create: func(t *testing.T) {
-				createNetkitPair(t, "testlink0", netlink.NETKIT_MODE_L3)
-			},
+			name:            "L3",
+			mode:            netlink.NETKIT_MODE_L3,
 			wantZeroAddress: true,
 			wantNoARP:       true,
 		},
 		{
-			name: "netkit L3 with ARP on",
-			create: func(t *testing.T) {
-				createNetkitPair(t, "testlink0", netlink.NETKIT_MODE_L3)
-				link, err := netlink.LinkByName("testlink0")
-				if err != nil {
-					t.Fatalf("Failed to get link: %v", err)
-				}
-				if err := netlink.LinkSetARPOn(link); err != nil {
-					t.Fatalf("Failed to clear IFF_NOARP: %v", err)
-				}
-			},
+			name:            "L3 with ARP on",
+			mode:            netlink.NETKIT_MODE_L3,
+			arpOn:           true,
 			wantZeroAddress: true,
 		},
 		{
-			name: "netkit L2",
-			create: func(t *testing.T) {
-				createNetkitPair(t, "testlink0", netlink.NETKIT_MODE_L2)
-			},
-		},
-		{
-			name: "veth with ARP off",
-			create: func(t *testing.T) {
-				link := createVethPair(t, "testlink0")
-				if err := netlink.LinkSetARPOff(link); err != nil {
-					t.Fatalf("Failed to set IFF_NOARP: %v", err)
-				}
-			},
-		},
-		{
-			// A device without a hardware address gets no Ethernet framing.
-			name: "tun",
-			create: func(t *testing.T) {
-				tun := &netlink.Tuntap{
-					LinkAttrs: netlink.LinkAttrs{Name: "testlink0"},
-					Mode:      netlink.TUNTAP_MODE_TUN,
-				}
-				if err := netlink.LinkAdd(tun); err != nil {
-					t.Fatalf("Failed to create tun device: %v", err)
-				}
-				t.Cleanup(func() {
-					if err := netlink.LinkDel(tun); err != nil {
-						t.Errorf("Failed to delete tun device: %v", err)
-					}
-				})
-			},
+			name: "L2",
+			mode: netlink.NETKIT_MODE_L2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupTestNamespace(t)
 			setupLoopback(t)
-			tc.create(t)
+			createNetkitPair(t, "testlink0", tc.mode)
 			link, err := netlink.LinkByName("testlink0")
 			if err != nil {
 				t.Fatalf("Failed to get link: %v", err)
+			}
+			if tc.arpOn {
+				if err := netlink.LinkSetARPOn(link); err != nil {
+					t.Fatalf("Failed to clear IFF_NOARP: %v", err)
+				}
 			}
 			if err := netlink.LinkSetUp(link); err != nil {
 				t.Fatalf("Failed to bring up interface: %v", err)

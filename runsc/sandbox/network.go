@@ -368,6 +368,23 @@ func removeLinkAddresses(linkName string, addresses []sentryapi.IPWithPrefix) er
 // ethernetAddressLen is the length of an Ethernet hardware address.
 const ethernetAddressLen = 6
 
+// fdbasedLinkAddress returns the link address of the FDBasedLink for a device
+// with the given attributes, and whether link address resolution is off on
+// that link.
+func fdbasedLinkAddress(attrs *netlink.LinkAttrs) (net.HardwareAddr, bool) {
+	if len(attrs.HardwareAddr) != 0 || attrs.EncapType != "ether" {
+		return attrs.HardwareAddr, false
+	}
+	// The netlink package omits an all-zero hardware address. An Ethernet
+	// device with that address (e.g. netkit in L3 mode) still needs Ethernet
+	// framing.
+	//
+	// Link address resolution is off only on IFF_NOARP devices with an
+	// all-zero address. Other IFF_NOARP devices keep it, so that static
+	// neighbor entries copied from the host stay in use.
+	return make(net.HardwareAddr, ethernetAddressLen), attrs.RawFlags&unix.IFF_NOARP != 0
+}
+
 // collectLinksAndRoutes queries the network interfaces in the current network
 // namespace and scrapes their configuration (addresses, routes, neighbors).
 // It returns the args to create them in the sandbox. This function has no
@@ -505,17 +522,8 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 				GVisorGRO:         conf.GVisorGRO,
 			})
 		} else {
-			// The netlink package omits an all-zero hardware address. An
-			// Ethernet device with that address (e.g. netkit in L3 mode) still
-			// needs Ethernet framing.
-			zeroLinkAddress := len(linkAddress) == 0 && ifaceLink.Attrs().EncapType == "ether"
-			if zeroLinkAddress {
-				linkAddress = make(net.HardwareAddr, ethernetAddressLen)
-			}
-			// Link address resolution is off only on IFF_NOARP devices with
-			// an all-zero address. Other IFF_NOARP devices keep it, so that
-			// static neighbor entries copied from the host stay in use.
-			noARP := zeroLinkAddress && ifaceLink.Attrs().RawFlags&unix.IFF_NOARP != 0
+			var noARP bool
+			linkAddress, noARP = fdbasedLinkAddress(ifaceLink.Attrs())
 			link := sentryapi.FDBasedLink{
 				Name:                 iface.Name,
 				Multicast:            iface.Flags&net.FlagMulticast != 0,
