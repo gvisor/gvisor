@@ -288,13 +288,18 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 		prevPagesMetadataOffset = pagesMetadataWriter.count
 		prevPagesOffset = apfs.PagesFileOffset()
 
-		if err := tmpfs.FSCheckpointWrite(ctx, fs, multiTarWriter); err != nil {
+		hasLowerRedirect, err := tmpfs.FSCheckpointWrite(ctx, fs, multiTarWriter)
+		if err != nil {
 			return fmt.Errorf("failed to write tmpfs with resourceID %s to multi-tar file: %w", resourceID, err)
 		}
+		if hasLowerRedirect && manifest.Version < 2 {
+			manifest.Version = 2
+		}
 		manifest.Tmpfs = append(manifest.Tmpfs, &fspb.Tmpfs{
-			ResourceId: toProtoResourceID(resourceID),
-			TarStart:   prevTarOffset,
-			TarEnd:     multiTarWriter.count,
+			ResourceId:       toProtoResourceID(resourceID),
+			TarStart:         prevTarOffset,
+			TarEnd:           multiTarWriter.count,
+			RequiresMetacopy: hasLowerRedirect,
 		})
 		prevTarOffset = multiTarWriter.count
 	}

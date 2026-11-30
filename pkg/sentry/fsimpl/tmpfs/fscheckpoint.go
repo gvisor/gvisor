@@ -16,6 +16,7 @@ package tmpfs
 
 import (
 	"archive/tar"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -26,6 +27,11 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+// paxLowerRedirectKey is a private PAX record key outside SCHILY.xattr.* used
+// exclusively by filesystem checkpoints to preserve a metacopy file's
+// lower-layer pathname (base64-encoded for arbitrary Unix path bytes).
+const paxLowerRedirectKey = "GVISOR.fscheckpoint.lower_redirect"
 
 // MemoryFileOf returns the pgalloc.MemoryFile used by the given tmpfs
 // filesystem. If vfsfs is not a tmpfs filesystem, MemoryFileOf returns nil.
@@ -38,24 +44,30 @@ func MemoryFileOf(vfsfs *vfs.Filesystem) *pgalloc.MemoryFile {
 
 // FSCheckpointWrite serializes the given tmpfs filesystem to dst. The contents
 // of its regular files are not written to dst; instead, callers must
-// separately save and restore the contents of the filesystem's MemoryFile. If
-// vfsfs is not a tmpfs filesystem, FSCheckpointWrite returns an error.
+// separately save and restore the contents of the filesystem's MemoryFile. It
+// returns true if any archived regular file carried a lowerRedirect. If vfsfs
+// is not a tmpfs filesystem, FSCheckpointWrite returns an error.
 //
 // Preconditions: The Kernel must be paused and quiesced.
-func FSCheckpointWrite(ctx context.Context, vfsfs *vfs.Filesystem, dst io.Writer) error {
+func FSCheckpointWrite(ctx context.Context, vfsfs *vfs.Filesystem, dst io.Writer) (bool, error) {
 	fs, _ := vfsfs.Impl().(*filesystem)
 	if fs == nil {
-		return fmt.Errorf("non-tmpfs filesystem: %T", vfsfs.Impl())
+		return false, fmt.Errorf("non-tmpfs filesystem: %T", vfsfs.Impl())
 	}
-	return fs.tarWrite(ctx, dst, &fsckptTarWriterCallbacks{
+	cb := &fsckptTarWriterCallbacks{
 		regularFiles: make(map[*regularFile]*fsckptRegularFile),
-	})
+	}
+	if err := fs.tarWrite(ctx, dst, cb); err != nil {
+		return false, err
+	}
+	return cb.hasLowerRedirect, nil
 }
 
 // fsckptTarWriterCallbacks implements tarWriterCallbacks by storing MemoryFile
 // offsets containing regular file data in the tar archive.
 type fsckptTarWriterCallbacks struct {
-	regularFiles map[*regularFile]*fsckptRegularFile
+	regularFiles     map[*regularFile]*fsckptRegularFile
+	hasLowerRedirect bool
 }
 
 type fsckptRegularFile struct {
@@ -94,14 +106,19 @@ func (cb *fsckptTarWriterCallbacks) checkpointRegularFile(rf *regularFile) *fsck
 }
 
 // +checklocks:rf.inode.mu
-func (cb *fsckptTarWriterCallbacks) regularFileSize(rf *regularFile) int64 {
+func (cb *fsckptTarWriterCallbacks) writeRegularFile(ctx context.Context, rf *regularFile, hdr *tar.Header, tw *tar.Writer) error {
+	if rf.lowerRedirect != "" {
+		if hdr.PAXRecords == nil {
+			hdr.PAXRecords = make(map[string]string, 1)
+		}
+		hdr.PAXRecords[paxLowerRedirectKey] = base64.RawStdEncoding.EncodeToString([]byte(rf.lowerRedirect))
+		cb.hasLowerRedirect = true
+	}
 	crf := cb.checkpointRegularFile(rf)
-	return 8 /* size */ + int64(len(crf.data))*int64((*fsckptRegularFileSegment)(nil).SizeBytes())
-}
-
-// +checklocks:rf.inode.mu
-func (cb *fsckptTarWriterCallbacks) regularFileWrite(ctx context.Context, rf *regularFile, tw *tar.Writer) error {
-	crf := cb.checkpointRegularFile(rf)
+	hdr.Size = 8 /* size */ + int64(len(crf.data))*int64((*fsckptRegularFileSegment)(nil).SizeBytes())
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], crf.size)
 	if _, err := tw.Write(buf[:]); err != nil {
@@ -116,7 +133,8 @@ func (cb *fsckptTarWriterCallbacks) regularFileWrite(ctx context.Context, rf *re
 // fsckptTarReaderCallbacks implements tarReaderCallbacks by storing MemoryFile
 // offsets containing regular file data in the tar archive.
 type fsckptTarReaderCallbacks struct {
-	fs *filesystem
+	fs                 *filesystem
+	allowLowerRedirect bool
 }
 
 func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *tar.Header, tr *tar.Reader, rf *regularFile) error {
@@ -137,6 +155,20 @@ func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *ta
 	if _, err := ReadCheckpointRegularFileSegmentSlice(tr, segs); err != nil {
 		return fmt.Errorf("failed to read file segments from tar: %w", err)
 	}
+	var lowerRedirect string
+	if enc, ok := hdr.PAXRecords[paxLowerRedirectKey]; ok {
+		if !cb.allowLowerRedirect {
+			return fmt.Errorf("archive entry %q requires metacopy=on", hdr.Name)
+		}
+		if size != 0 || len(segs) != 0 {
+			return fmt.Errorf("metacopy archive entry %q must be empty (size=%d segs=%d)", hdr.Name, size, len(segs))
+		}
+		raw, err := base64.RawStdEncoding.DecodeString(enc)
+		if err != nil || len(raw) == 0 {
+			return fmt.Errorf("invalid lower redirect for archive entry %q: %v", hdr.Name, err)
+		}
+		lowerRedirect = string(raw)
+	}
 	rf.inode.mu.Lock()
 	defer rf.inode.mu.Unlock()
 	rf.dataMu.Lock()
@@ -149,6 +181,7 @@ func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *ta
 		return fmt.Errorf("restored filesystem would exceed size limit of %d pages", cb.fs.maxSizeInPages)
 	}
 	rf.size.Store(size)
+	rf.lowerRedirect = lowerRedirect
 	gap := rf.data.FirstGap()
 	for _, seg := range segs {
 		gap = rf.data.Insert(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
