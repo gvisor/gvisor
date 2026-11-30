@@ -466,7 +466,7 @@ func startFSRestore(optsList []fsRestoreOpts) (*fsRestore, error) {
 			}
 			manifest = fscheckpoint.FromProto(&pb)
 			log.Infof("Read filesystem checkpoint manifest in %s", time.Since(timeStart))
-			if manifest.Version > 1 {
+			if manifest.Version > 2 {
 				return fmt.Errorf("unsupported filesystem checkpoint version: %d", manifest.Version)
 			}
 			log.Infof("Restoring from proto manifest (version %d) created by runsc version %q", manifest.Version, manifest.RunscVersion)
@@ -654,6 +654,36 @@ func (fsr *fsRestore) memoryFileLoadArgs(id checkpoint.ResourceID, cid string) (
 			}
 		},
 	}, nil
+}
+
+// +checklocksexclude:fsr.waitMu
+func (fsr *fsRestore) checkTmpfsMetacopy(id checkpoint.ResourceID, cid string, metacopy bool) error {
+	if fsr == nil || metacopy {
+		return nil
+	}
+	fsr.wg.Wait()
+	if fsr.manifestErr != nil {
+		return fsr.manifestErr
+	}
+	mt, ok, err := findByResourceID(fsr.tmpfs, id, func(t *fscheckpoint.Tmpfs) checkpoint.ResourceID {
+		return t.ResourceID
+	}, "Tmpfs")
+	if err != nil {
+		return fsr.recordError(cid, err)
+	}
+	if ok && mt.RequiresMetacopy {
+		return fsr.recordError(cid, fmt.Errorf("restoring filesystem checkpoint for %q requires metacopy=on", id.Path))
+	}
+	return nil
+}
+
+// +checklocksexclude:fsr.waitMu
+func (fsr *fsRestore) recordError(cid string, err error) error {
+	fsr.waitMu.Lock()
+	defer fsr.waitMu.Unlock()
+	// ensureContainer binds c.cond.L to the held fsr.waitMu. checklocks
+	// cannot recover that identity from the returned entry.
+	return fsr.ensureContainer(cid).setError(err) // +checklocksignore
 }
 
 // +checklocksexclude:fsr.waitMu

@@ -270,6 +270,10 @@ type Tmpfs struct {
 	// tar archive for this filesystem begin and end respectively.
 	TarStart uint64 `json:"tar_start"`
 	TarEnd   uint64 `json:"tar_end"`
+
+	// RequiresMetacopy is true if the archived tmpfs contains metacopy
+	// placeholders that reference lower-layer files.
+	RequiresMetacopy bool `json:"requires_metacopy,omitempty"`
 }
 
 // FromProto converts a proto Manifest to a Manifest struct.
@@ -295,9 +299,10 @@ func FromProto(pb *fspb.Manifest) Manifest {
 		m.Tmpfs = make([]Tmpfs, len(pb.Tmpfs))
 		for i, t := range pb.Tmpfs {
 			m.Tmpfs[i] = Tmpfs{
-				ResourceID: fromProtoResourceID(t.ResourceId),
-				TarStart:   t.TarStart,
-				TarEnd:     t.TarEnd,
+				ResourceID:       fromProtoResourceID(t.ResourceId),
+				TarStart:         t.TarStart,
+				TarEnd:           t.TarEnd,
+				RequiresMetacopy: t.RequiresMetacopy,
 			}
 		}
 	}

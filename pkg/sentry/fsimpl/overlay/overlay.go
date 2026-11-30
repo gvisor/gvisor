@@ -40,6 +40,7 @@ package overlay
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -55,6 +56,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 // Name is the default filesystem name.
@@ -90,6 +92,16 @@ type FilesystemOptions struct {
 	// LowerRoots contains the roots of the immutable lower layers of the
 	// overlay. LowerRoots is immutable.
 	LowerRoots []vfs.VirtualDentry
+
+	// If Metacopy is true, copy-up for a metadata change leaves a regular
+	// file's data on the lower layer until the file is opened for writing,
+	// truncated, or hard linked, as with Linux overlayfs' metacopy=on.
+	// Metacopy requires exactly one lower layer.
+	Metacopy bool
+
+	// MetacopyMinSize is the smallest regular file that Metacopy applies to.
+	// Smaller files are copied up with their data.
+	MetacopyMinSize uint64
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -139,6 +151,10 @@ type filesystem struct {
 	// ancestryMu additionally protects dentry.parent and dentry.name as
 	// required by genericfstree.
 	ancestryMu ancestryRWMutex `state:"nosave"`
+
+	// tarMu serializes TarUpperLayer with initial metacopy file creation so
+	// live tar export never observes an uninitialized upper placeholder.
+	tarMu tarRWMutex `state:"nosave"`
 
 	// dirInoCache caches overlay-private directory inode numbers by mapped
 	// bottommost device numbers and inode number. dirInoCache is protected by
@@ -453,6 +469,20 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if stackDepth > linux.FILESYSTEM_MAX_STACK_DEPTH {
 		ctx.Infof("overlay.FilesystemType.GetFilesystem: stacking depth %d exceeds maximum %d", stackDepth, linux.FILESYSTEM_MAX_STACK_DEPTH)
 		return nil, nil, linuxerr.EINVAL
+	}
+	if fsopts.Metacopy {
+		if len(fsopts.LowerRoots) != 1 {
+			ctx.Infof("overlay.FilesystemType.GetFilesystem: metacopy requires exactly one lower layer")
+			return nil, nil, linuxerr.EINVAL
+		}
+		if !fsopts.UpperRoot.Ok() {
+			ctx.Infof("overlay.FilesystemType.GetFilesystem: metacopy requires an upper layer")
+			return nil, nil, linuxerr.EINVAL
+		}
+		if _, ok := fsopts.UpperRoot.Mount().Filesystem().Impl().(tarLowerDataSerializer); !ok {
+			ctx.Infof("overlay.FilesystemType.GetFilesystem: metacopy requires a tmpfs upper layer")
+			return nil, nil, linuxerr.EINVAL
+		}
 	}
 	const maxLowerLayers = 500 // Linux: fs/overlay/super.c:OVL_MAX_STACK
 	if len(fsopts.LowerRoots) > maxLowerLayers {
@@ -853,14 +883,118 @@ func (fs *filesystem) getLowerDevMinor(layerMajor, layerMinor uint32) (uint32, e
 	return minor, nil
 }
 
-// TarUpperLayer implements vfs.TarSerializer.TarUpperLayer.
+// tarLowerDataSerializer is implemented by upper layers that can stream
+// lower-layer data for metacopy placeholders when writing a tar archive.
+type tarLowerDataSerializer interface {
+	TarUpperLayerWithLower(ctx context.Context, outFD *os.File, openLower func(ctx context.Context, redirect string) (io.ReadCloser, int64, error)) error
+}
+
+// PrepareExtractUpperLayer reconnects the lower layer during partial Sentry
+// restore before TarUpperLayer streams redirected lower files.
+func (fs *filesystem) PrepareExtractUpperLayer(ctx context.Context) error {
+	if !fs.opts.Metacopy {
+		return nil
+	}
+	if sr, ok := fs.opts.LowerRoots[0].Mount().Filesystem().Impl().(vfs.FilesystemImplSaveRestoreExtension); ok {
+		return sr.CompleteRestore(ctx, vfs.CompleteRestoreOptions{})
+	}
+	return nil
+}
+
+// TarUpperLayer implements vfs.TarSerializer.TarUpperLayer. Metacopy files are
+// written with their data streamed from the lower layer.
 func (fs *filesystem) TarUpperLayer(ctx context.Context, outFD *os.File) error {
 	upperFS := fs.opts.UpperRoot.Mount().Filesystem()
+	if ts, ok := upperFS.Impl().(tarLowerDataSerializer); ok && fs.opts.Metacopy {
+		fs.tarMu.Lock()
+		defer fs.tarMu.Unlock()
+		return ts.TarUpperLayerWithLower(ctx, outFD, fs.openMetacopyLower)
+	}
 	ts, ok := upperFS.Impl().(vfs.TarSerializer)
 	if !ok {
 		return fmt.Errorf("upper layer is of type %q, which does not implement vfs.TarSerializer", upperFS.FilesystemType().Name())
 	}
 	return ts.TarUpperLayer(ctx, outFD)
+}
+
+func (fs *filesystem) lowerDataPath(redirect string) *vfs.PathOperation {
+	lowerRoot := fs.opts.LowerRoots[0]
+	return &vfs.PathOperation{
+		Root:         lowerRoot,
+		Start:        lowerRoot,
+		Path:         fspath.Parse(redirect),
+		ResolveFlags: linux.RESOLVE_NO_SYMLINKS,
+	}
+}
+
+// resolveMetacopyLower resolves redirect on the single lower layer, pinning the
+// target dentry and verifying that it is a regular file before returning it.
+func (fs *filesystem) resolveMetacopyLower(ctx context.Context, redirect string) (vfs.VirtualDentry, linux.Statx, error) {
+	vfsObj := fs.vfsfs.VirtualFilesystem()
+	lowerVD, err := vfsObj.GetDentryAt(ctx, fs.creds, fs.lowerDataPath(redirect), &vfs.GetDentryOptions{})
+	if err != nil {
+		return vfs.VirtualDentry{}, linux.Statx{}, err
+	}
+	lowerStat, err := vfsObj.StatAt(ctx, fs.creds, &vfs.PathOperation{
+		Root:  lowerVD,
+		Start: lowerVD,
+	}, &vfs.StatOptions{
+		Mask: linux.STATX_TYPE | linux.STATX_SIZE,
+	})
+	if err != nil {
+		lowerVD.DecRef(ctx)
+		return vfs.VirtualDentry{}, linux.Statx{}, err
+	}
+	if lowerStat.Mode&linux.S_IFMT != linux.S_IFREG {
+		lowerVD.DecRef(ctx)
+		return vfs.VirtualDentry{}, linux.Statx{}, fmt.Errorf("lower layer file %q has non-regular mode %#o", redirect, lowerStat.Mode)
+	}
+	return lowerVD, lowerStat, nil
+}
+
+// openMetacopyLower opens the pinned regular lower file at redirect and returns
+// a reader and its byte size.
+func (fs *filesystem) openMetacopyLower(ctx context.Context, redirect string) (io.ReadCloser, int64, error) {
+	lowerVD, st, err := fs.resolveMetacopyLower(ctx, redirect)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer lowerVD.DecRef(ctx)
+	if st.Mask&linux.STATX_SIZE == 0 {
+		return nil, 0, fmt.Errorf("lower layer file %q did not report size", redirect)
+	}
+	size := int64(st.Size)
+	if size < 0 {
+		return nil, 0, fmt.Errorf("lower layer file %q has invalid size %d", redirect, st.Size)
+	}
+	fd, err := fs.vfsfs.VirtualFilesystem().OpenAt(ctx, fs.creds, &vfs.PathOperation{
+		Root:  lowerVD,
+		Start: lowerVD,
+	}, &vfs.OpenOptions{
+		Flags: linux.O_RDONLY,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return &fdReadCloser{ctx: ctx, fd: fd}, size, nil
+}
+
+type fdReadCloser struct {
+	ctx context.Context
+	fd  *vfs.FileDescription
+}
+
+func (r *fdReadCloser) Read(p []byte) (int, error) {
+	n, err := r.fd.Read(r.ctx, usermem.BytesIOSequence(p), vfs.ReadOptions{})
+	if len(p) > 0 && n == 0 && err == nil {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return int(n), err
+}
+
+func (r *fdReadCloser) Close() error {
+	r.fd.DecRef(r.ctx)
+	return nil
 }
 
 // dentry implements vfs.DentryImpl.
@@ -886,8 +1020,11 @@ type dentry struct {
 	uid        atomicbitops.Uint32
 	gid        atomicbitops.Uint32
 
-	// copiedUp is 1 if this dentry has been copied-up (i.e. upperVD.Ok()) and
-	// 0 otherwise.
+	// copiedUp is copiedUpNone (0) if d has no upper layer, copiedUpFull (1)
+	// if d's metadata and data are on the upper layer, or copiedUpMetacopy (2)
+	// if d is a copied-up regular file whose data is still on lowerVDs[0].
+	// Transitions are monotonic: copiedUpNone -> copiedUpMetacopy -> copiedUpFull
+	// (or copiedUpNone -> copiedUpFull).
 	copiedUp atomicbitops.Uint32
 
 	// parent is the dentry corresponding to this dentry's parent directory.
@@ -954,7 +1091,7 @@ type dentry struct {
 	//
 	//	- wrappedMappable is protected by mapsMu and dataMu. In addition,
 	//	  it has to be immutable if copyMu is taken for write.
-	//        copyUpMaybeSyntheticMountpointLocked relies on this behavior.
+	//        doCopyUpLocked relies on this behavior.
 	mapsMu          mapsMutex `state:"nosave"`
 	lowerMappings   memmap.MappingSet
 	dataMu          dataRWMutex `state:"nosave"`

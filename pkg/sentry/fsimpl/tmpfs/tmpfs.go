@@ -196,6 +196,10 @@ type FilesystemOpts struct {
 	// TarWrite.
 	SourceTar             io.ReadCloser
 	SourceTarFSCheckpoint bool
+
+	// AllowLowerRedirect allows SourceTarFSCheckpoint to restore regular files
+	// carrying an overlay-private lower-layer redirect.
+	AllowLowerRedirect bool
 }
 
 // Amount of total physical RAM, in bytes. It is immutable after initialization.
@@ -469,7 +473,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if tmpfsOptsOk && tmpfsOpts.SourceTar != nil {
 		var cb tarReaderCallbacks
 		if tmpfsOpts.SourceTarFSCheckpoint {
-			cb = &fsckptTarReaderCallbacks{fs: &fs}
+			cb = &fsckptTarReaderCallbacks{fs: &fs, allowLowerRedirect: tmpfsOpts.AllowLowerRedirect}
 		} else {
 			cb = tarDefaultReaderCallbacks{}
 		}
@@ -645,6 +649,23 @@ func (d *dentry) LandlockSlot() vfs.LandlockSlot {
 
 // OnZeroWatches implements vfs.Dentry.OnZeroWatches.
 func (d *dentry) OnZeroWatches(context.Context) {}
+
+// TouchAtime updates d's access time on mnt without modifying ctime.
+func (d *dentry) TouchAtime(mnt *vfs.Mount) {
+	d.inode.touchAtime(mnt)
+}
+
+// LowerRedirect returns the overlay-private lower-layer pathname backing d if
+// d is a metacopy regular file, or "" otherwise.
+func (d *dentry) LowerRedirect() string {
+	rf, ok := d.inode.impl.(*regularFile)
+	if !ok {
+		return ""
+	}
+	rf.inode.mu.Lock()
+	defer rf.inode.mu.Unlock()
+	return rf.lowerRedirect
+}
 
 // inode represents a filesystem object.
 //

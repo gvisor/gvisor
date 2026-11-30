@@ -771,23 +771,33 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		DisableDefaultSizeLimit: true,
 		TarNanosecondTimestamps: conf.TarTimestampResolution == config.TarTimestampNanoseconds,
 	}
+	ovl := conf.GetOverlay2()
+	metacopy, metacopyMinSize := ovl.RootOverlayMetacopy()
+	if dst != "/" {
+		metacopy, metacopyMinSize = false, 0
+	}
+	resourceID := checkpoint.ResourceID{ContainerName: c.containerName, Path: dst}
+	if err := c.l.fsRestore.checkTmpfsMetacopy(resourceID, c.containerID, metacopy); err != nil {
+		return nil, nil, err
+	}
 	if filestoreFD != nil {
+		// Fetch and validate the checkpoint tar range before createPrivateMemoryFile
+		// starts async page loading.
+		sourceTar, err := c.l.fsRestore.tmpfsSourceTar(resourceID, c.containerID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to get tar archive from filesystem checkpoint: %w", err)
+		}
 		// Create memory file for disk-backed overlays.
-		resourceID := checkpoint.ResourceID{ContainerName: c.containerName, Path: dst}
 		mf, _, err := createPrivateMemoryFile(filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create memory file for overlay: %v", err)
 		}
 		tmpfsOpts.MemoryFile = mf
-		sourceTar, err := c.l.fsRestore.tmpfsSourceTar(resourceID, c.containerID)
-		if err != nil {
-			mf.Destroy()
-			return nil, nil, fmt.Errorf("failed to get tar archive from filesystem checkpoint: %w", err)
-		}
 		if sourceTar != nil {
 			log.Infof("Loading filesystem checkpoint tree for %q", resourceID)
 			tmpfsOpts.SourceTar = sourceTar
 			tmpfsOpts.SourceTarFSCheckpoint = true
+			tmpfsOpts.AllowLowerRedirect = metacopy
 		}
 	}
 	// If the rootfs upper tar file is provided, it will be applied to the
@@ -879,8 +889,10 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 
 	// Configure overlay with both layers.
 	overlayOpts.GetFilesystemOptions.InternalData = overlay.FilesystemOptions{
-		UpperRoot:  upperRootVD,
-		LowerRoots: []vfs.VirtualDentry{lowerRootVD},
+		UpperRoot:       upperRootVD,
+		LowerRoots:      []vfs.VirtualDentry{lowerRootVD},
+		Metacopy:        metacopy,
+		MetacopyMinSize: metacopyMinSize,
 	}
 	return &overlayOpts, cu.Release(), nil
 }
