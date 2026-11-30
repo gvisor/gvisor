@@ -741,3 +741,25 @@ func TestMountDirectory(t *testing.T) {
 	default:
 	}
 }
+
+func TestDirectIOAlignmentOK(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mask      uint32
+		offset    uint32
+		mem       uint32
+		wantAlign bool
+	}{
+		{name: "not reported", wantAlign: true},
+		{name: "512-byte sectors", mask: unix.STATX_DIOALIGN, offset: 512, mem: 512, wantAlign: true},
+		{name: "4 KiB sectors", mask: unix.STATX_DIOALIGN, offset: 4096, mem: 4096, wantAlign: true},
+		{name: "8 KiB sectors", mask: unix.STATX_DIOALIGN, offset: 8192, mem: 512},
+		{name: "8 KiB memory alignment", mask: unix.STATX_DIOALIGN, offset: 512, mem: 8192},
+		{name: "O_DIRECT not supported", mask: unix.STATX_DIOALIGN},
+	} {
+		stx := unix.Statx_t{Mask: tc.mask, Dio_offset_align: tc.offset, Dio_mem_align: tc.mem}
+		if got := directIOAlignmentOK(&stx); got != tc.wantAlign {
+			t.Errorf("%s: directIOAlignmentOK(offset %d, memory %d) = %t, want %t", tc.name, tc.offset, tc.mem, got, tc.wantAlign)
+		}
+	}
+}
