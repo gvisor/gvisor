@@ -22,6 +22,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -726,27 +727,50 @@ func TestDecommitDuringAsyncLoad(t *testing.T) {
 
 		page := uint64(hostarch.PageSize)
 		release := make(chan struct{})
+		dst := newSaveTestMemoryFile(t, "", false)
+		other := newSaveTestMemoryFile(t, "", false)
 		reader := stateio.NewIOReader(shutdownPageReader{bytes.NewReader(pages), release}, page, 1, 2)
 		done := make(chan error, 1)
 		loader, err := StartAsyncPagesFileLoad(reader, func(err error) { done <- err }, nil, AsyncPagesFileLoadOpts{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		dst := newSaveTestMemoryFile(t, "", false)
 		if err := dst.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader}); err != nil {
+			close(release)
+			loader.MemoryFilesDone()
+			<-done
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { dst.DecRef(fr) })
-		loader.MemoryFilesDone()
 		synctest.Wait() // The failed read has put the loader in Close, draining the first read.
 
-		go dst.Decommit(memmap.FileRange{Start: fr.Start, End: fr.Start + page})
+		var workers sync.WaitGroup
+		var loadErr error
+		workers.Go(func() {
+			loadErr = other.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader})
+			if loadErr == nil {
+				t.Cleanup(func() { other.DecRef(fr) })
+			}
+		})
+
+		returned := false
+		workers.Go(func() {
+			dst.Decommit(memmap.FileRange{Start: fr.Start, End: fr.Start + page})
+			returned = true
+		})
 		synctest.Wait()
+		if loadErr != linuxerr.EIO {
+			t.Errorf("new LoadFrom while reader is draining: got %v, want EIO", loadErr)
+		}
+		if returned {
+			t.Error("Decommit returned while the reader could still write the discarded page")
+		}
 		close(release)
+		workers.Wait()
+		loader.MemoryFilesDone()
 		if err := <-done; err != linuxerr.EIO {
 			t.Fatalf("restore error: got %v, want EIO", err)
 		}
-		synctest.Wait()
 		var b [1]byte
 		if _, err := dst.file.ReadAt(b[:], int64(fr.Start)+17); err != nil {
 			t.Fatal(err)

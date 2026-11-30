@@ -1150,6 +1150,12 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 		}
 	}()
 
+	if opts.PagesFile != nil {
+		if err := opts.PagesFile.err(); err != nil {
+			return err
+		}
+	}
+
 	// Load metadata.
 	timeMetadataStart := gohacks.Nanotime()
 	var lengthBuf [8]byte
@@ -1350,6 +1356,9 @@ type AsyncPagesFileLoad struct {
 	// and can only transition from nil to non-nil once, after which it is
 	// immutable. errVal is stored with mu locked.
 	errVal atomic.Value
+
+	// readerClosed is closed after ar.Close has stopped all writes into MemoryFiles.
+	readerClosed chan struct{}
 
 	// priority contains possibly-unstarted ranges with at least one waiter.
 	// priority is protected by mu.
@@ -1560,6 +1569,7 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 	// Cap maxParallel due to the uint32 range of bitmap.Bitmap.
 	maxParallel := min(ar.MaxParallel(), 1<<30)
 	apfl := &AsyncPagesFileLoad{
+		readerClosed:     make(chan struct{}),
 		timeStartWaiters: math.MaxInt64,
 		timeline:         timeline.Fork("async page loading"),
 		doneCallback:     doneCallback,
@@ -1856,7 +1866,6 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		decRefs = decRefs[:0]
 	}
-	var loadErr error
 	defer func() {
 		// Close ar first since this synchronously stops inflight I/O.
 		if err := apfl.ar.Close(); err != nil {
@@ -1864,6 +1873,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			// rather than propagating it.
 			log.Warningf("Async page loading: stateio.AsyncReader.Close failed: %v", err)
 		}
+		close(apfl.readerClosed)
 		apfl.timeline.End()
 		// Wake up any remaining waiters so that they can observe apfl.err().
 		// Leave all segments in asyncMemoryFileLoad.unloaded so that new
@@ -1871,10 +1881,6 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// unloaded) segments.
 		apfl.amflsMu.Lock()
 		apfl.mu.Lock()
-		if loadErr != nil {
-			// Only publish failure after Close has stopped all writes to page memory.
-			apfl.errVal.Store(loadErr)
-		}
 		for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
 			for ulseg := amfl.unloaded.FirstSegment(); ulseg.Ok(); ulseg = ulseg.NextSegment() {
 				ul := ulseg.ValuePtr()
@@ -2097,7 +2103,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 		completions, err = apfl.ar.Wait(completions[:0], 1 /* minCompletions */)
 		if err != nil {
 			log.Warningf("Async page loading failed: stateio.AsyncReader.Wait failed: %v", err)
-			loadErr = linuxerr.EIO
+			apfl.mu.Lock()
+			apfl.errVal.Store(linuxerr.EIO)
+			apfl.mu.Unlock()
 			return
 		}
 
@@ -2111,7 +2119,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			collectRefs(op)
 			if c.N != op.total {
 				log.Warningf("Async page loading failed: read for MemoryFile(%p) pages %v (total %d bytes) returned %d bytes, error: %v", op.amfl.f, op.frs, op.total, c.N, c.Err)
-				loadErr = linuxerr.EIO
+				apfl.errVal.Store(linuxerr.EIO)
 				apfl.mu.Unlock()
 				apfl.amflsMu.Unlock()
 				return
