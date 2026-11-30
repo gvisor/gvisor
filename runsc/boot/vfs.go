@@ -51,6 +51,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/devpts"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/devtmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/ext4"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/fuse"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/mqfs"
@@ -125,6 +126,9 @@ func registerFilesystems(k *kernel.Kernel, info *containerInfo, rdmaSnapshot *rd
 		AllowUserList:  true,
 	})
 	vfsObj.MustRegisterFilesystemType(erofs.Name, &erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+		AllowUserList: true,
+	})
+	vfsObj.MustRegisterFilesystemType(ext4.Name, &ext4.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
 		AllowUserList: true,
 	})
 	vfsObj.MustRegisterFilesystemType(fuse.Name, &fuse.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
@@ -770,42 +774,60 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		return nil, nil, fmt.Errorf("lower layer's root has unsupported file type %v", rootType)
 	}
 
-	// Upper is a tmpfs mount to keep all modifications inside the sandbox.
-	tmpfsOpts := tmpfs.FilesystemOpts{
-		RootFileType: uint16(rootType),
-		// If a mount is being overlaid, it should not be limited by the default
-		// tmpfs size limit.
-		DisableDefaultSizeLimit: true,
-		TarNanosecondTimestamps: conf.TarTimestampResolution == config.TarTimestampNanoseconds,
-	}
-	if filestoreFD != nil {
-		// Create memory file for disk-backed overlays.
-		resourceID := checkpoint.ResourceID{ContainerName: c.containerName, Path: dst}
-		mf, _, err := createPrivateMemoryFile(filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore)
+	var upper *vfs.Mount
+	if mountConf.IsExt4Overlay() {
+		if rootType != linux.S_IFDIR {
+			return nil, nil, fmt.Errorf("ext4 overlay upper layer requires directory lower root, got mode %v", rootType)
+		}
+		if filestoreFD == nil {
+			return nil, nil, fmt.Errorf("ext4 overlay upper layer requires an image FD")
+		}
+		upperOpts.GetFilesystemOptions = vfs.GetFilesystemOptions{
+			InternalMount: true,
+			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync", filestoreFD.Release()),
+		}
+		upper, err = c.l.k.VFS().MountDisconnected(ctx, creds, "" /* source */, ext4.Name, &upperOpts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to create memory file for overlay: %v", err)
+			return nil, nil, fmt.Errorf("failed to create ext4 upper layer for overlay, opts: %+v: %v", upperOpts, err)
 		}
-		tmpfsOpts.MemoryFile = mf
-		sourceTar, err := c.l.fsRestore.tmpfsSourceTar(resourceID, c.containerID)
+	} else {
+		// Upper is a tmpfs mount to keep all modifications inside the sandbox.
+		tmpfsOpts := tmpfs.FilesystemOpts{
+			RootFileType: uint16(rootType),
+			// If a mount is being overlaid, it should not be limited by the default
+			// tmpfs size limit.
+			DisableDefaultSizeLimit: true,
+			TarNanosecondTimestamps: conf.TarTimestampResolution == config.TarTimestampNanoseconds,
+		}
+		if filestoreFD != nil {
+			// Create memory file for disk-backed overlays.
+			resourceID := checkpoint.ResourceID{ContainerName: c.containerName, Path: dst}
+			mf, _, err := createPrivateMemoryFile(filestoreFD.ReleaseToFile("overlay-filestore"), resourceID, c.containerID, c.l.fsRestore)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to create memory file for overlay: %v", err)
+			}
+			tmpfsOpts.MemoryFile = mf
+			sourceTar, err := c.l.fsRestore.tmpfsSourceTar(resourceID, c.containerID)
+			if err != nil {
+				mf.Destroy()
+				return nil, nil, fmt.Errorf("failed to get tar archive from filesystem checkpoint: %w", err)
+			}
+			if sourceTar != nil {
+				log.Infof("Loading filesystem checkpoint tree for %q", resourceID)
+				tmpfsOpts.SourceTar = sourceTar
+				tmpfsOpts.SourceTarFSCheckpoint = true
+			}
+		}
+		// If the rootfs upper tar file is provided, it will be applied to the
+		// tmpfs which is on the upper layer of the root's overlay fs.
+		if rootfsUpperTarFD != nil {
+			tmpfsOpts.SourceTar = rootfsUpperTarFD.ReleaseToFile("rootfs-upper-tar-fd")
+		}
+		upperOpts.GetFilesystemOptions.InternalData = tmpfsOpts
+		upper, err = c.l.k.VFS().MountDisconnected(ctx, creds, "" /* source */, tmpfs.Name, &upperOpts)
 		if err != nil {
-			mf.Destroy()
-			return nil, nil, fmt.Errorf("failed to get tar archive from filesystem checkpoint: %w", err)
+			return nil, nil, fmt.Errorf("failed to create upper layer for overlay, opts: %+v: %v", upperOpts, err)
 		}
-		if sourceTar != nil {
-			log.Infof("Loading filesystem checkpoint tree for %q", resourceID)
-			tmpfsOpts.SourceTar = sourceTar
-			tmpfsOpts.SourceTarFSCheckpoint = true
-		}
-	}
-	// If the rootfs upper tar file is provided, it will be applied to the
-	// tmpfs which is on the upper layer of the root's overlay fs.
-	if rootfsUpperTarFD != nil {
-		tmpfsOpts.SourceTar = rootfsUpperTarFD.ReleaseToFile("rootfs-upper-tar-fd")
-	}
-	upperOpts.GetFilesystemOptions.InternalData = tmpfsOpts
-	upper, err := c.l.k.VFS().MountDisconnected(ctx, creds, "" /* source */, tmpfs.Name, &upperOpts)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create upper layer for overlay, opts: %+v: %v", upperOpts, err)
 	}
 	cu.Add(func() { upper.DecRef(ctx) })
 
@@ -1926,6 +1948,9 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 	restoreMnts.fdmap[rootKey] = c.goferFDs.remove()
 
 	if rootfsConf := c.goferMountConfs[0]; rootfsConf.IsFilestorePresent() {
+		if rootfsConf.IsExt4Overlay() {
+			return fmt.Errorf("checkpoint/restore is not yet implemented for ext4 overlay upper")
+		}
 		mf, loaded, err := createPrivateMemoryFile(c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore"), rootKey, c.containerID, c.l.fsRestore)
 		if err != nil {
 			return fmt.Errorf("failed to create private memory file for mount rootfs: %w", err)

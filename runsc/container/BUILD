@@ -23,6 +23,7 @@ go_library(
         "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
         "//pkg/cleanup",
+        "//pkg/ext4",
         "//pkg/log",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/hostmm",

@@ -1438,6 +1438,10 @@ const (
 	// AnonOverlayPrefix is the prefix that users should specify in the
 	// config for the anonymous overlay.
 	AnonOverlayPrefix = "dir="
+
+	// Ext4OverlayPrefix is the prefix for a crash-consistent JBD2-journaled
+	// ext4 overlay upper layer backed by a host image file.
+	Ext4OverlayPrefix = "ext4="
 )
 
 // String returns a human-readable string representing the overlay medium config.
@@ -1450,11 +1454,17 @@ func (m *OverlayMedium) Set(v string) error {
 	switch OverlayMedium(v) {
 	case NoOverlay, MemoryOverlay, SelfOverlay: // OK
 	default:
-		if !strings.HasPrefix(v, AnonOverlayPrefix) {
+		switch {
+		case strings.HasPrefix(v, AnonOverlayPrefix):
+			if hostFileDir := strings.TrimPrefix(v, AnonOverlayPrefix); !filepath.IsAbs(hostFileDir) {
+				return fmt.Errorf("overlay host file directory should be an absolute path, got %q", hostFileDir)
+			}
+		case strings.HasPrefix(v, Ext4OverlayPrefix):
+			if imgPath := strings.TrimPrefix(v, Ext4OverlayPrefix); !filepath.IsAbs(imgPath) {
+				return fmt.Errorf("ext4 overlay image path should be an absolute path, got %q", imgPath)
+			}
+		default:
 			return fmt.Errorf("unexpected medium: %q", v)
-		}
-		if hostFileDir := strings.TrimPrefix(v, AnonOverlayPrefix); !filepath.IsAbs(hostFileDir) {
-			return fmt.Errorf("overlay host file directory should be an absolute path, got %q", hostFileDir)
 		}
 	}
 	*m = OverlayMedium(v)
@@ -1476,6 +1486,22 @@ func (m OverlayMedium) HostFileDir() string {
 		panic(fmt.Sprintf("anonymous overlay medium = %q does not have %v prefix", m, AnonOverlayPrefix))
 	}
 	return strings.TrimPrefix(string(m), AnonOverlayPrefix)
+}
+
+// IsBackedByExt4 indicates whether the overlaid mount uses a JBD2-journaled
+// ext4 image file as its upper layer.
+func (m OverlayMedium) IsBackedByExt4() bool {
+	return strings.HasPrefix(string(m), Ext4OverlayPrefix)
+}
+
+// Ext4ImagePath returns the host path to the ext4 upper-layer image file.
+//
+// Precondition: m.IsBackedByExt4().
+func (m OverlayMedium) Ext4ImagePath() string {
+	if !m.IsBackedByExt4() {
+		panic(fmt.Sprintf("ext4 overlay medium = %q does not have %v prefix", m, Ext4OverlayPrefix))
+	}
+	return strings.TrimPrefix(string(m), Ext4OverlayPrefix)
 }
 
 // Overlay2 holds the configuration for setting up overlay filesystems for the

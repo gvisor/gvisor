@@ -1,0 +1,447 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ext4
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+)
+
+// crashRecordingDevice is an in-memory BlockDevice that records a full disk
+// snapshot after every WriteAt call so tests can simulate sudden SIGKILL /
+// power loss at every single I/O boundary.
+type crashRecordingDevice struct {
+	data      []byte
+	recording bool
+	snapshots [][]byte
+}
+
+func newCrashRecordingDevice(initial []byte) *crashRecordingDevice {
+	cp := make([]byte, len(initial))
+	copy(cp, initial)
+	return &crashRecordingDevice{data: cp}
+}
+
+func (d *crashRecordingDevice) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= int64(len(d.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, d.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (d *crashRecordingDevice) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off+int64(len(p)) > int64(len(d.data)) {
+		return 0, io.ErrShortWrite
+	}
+	n := copy(d.data[off:], p)
+	if d.recording {
+		snap := make([]byte, len(d.data))
+		copy(snap, d.data)
+		d.snapshots = append(d.snapshots, snap)
+	}
+	return n, nil
+}
+
+func (d *crashRecordingDevice) Sync() error  { return nil }
+func (d *crashRecordingDevice) Size() int64  { return int64(len(d.data)) }
+func (d *crashRecordingDevice) Close() error { return nil }
+
+func TestJBD2CommittedUncheckpointedReplayByBothGVisorAndE2fsck(t *testing.T) {
+	imgPath := makeExt4Image(t, "16M", "-b", "4096")
+	rawInit, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	dev := newCrashRecordingDevice(rawInit)
+	img, err := Open(dev, false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// Defer checkpointing so all committed transactions reside ONLY in the JBD2
+	// journal (home metadata blocks remain untouched) when we simulate a crash.
+	img.SetDeferCheckpoint(true)
+
+	now := time.Now().Truncate(time.Second)
+
+	upper, err := img.CreateDir(RootIno, "upper", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir(upper): %v", err)
+	}
+	if err := img.SetXattr(upper.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
+		t.Fatalf("SetXattr(opaque): %v", err)
+	}
+	wh, err := img.CreateNode(upper.Ino, "whiteout_file", linux.S_IFCHR|0, 0, 0, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateNode(whiteout): %v", err)
+	}
+	f, err := img.CreateRegularFile(upper.Ino, "draft.txt", 0644, 1000, 1000, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	payload := []byte("durable-through-jbd2-crash-recovery")
+	if _, err := img.WriteData(f.Ino, 0, payload, now); err != nil {
+		t.Fatalf("WriteData: %v", err)
+	}
+	// Create & remove a subdirectory to exercise JBD2 Revoke block emission.
+	if _, err := img.CreateDir(upper.Ino, "ephemeral_dir", 0755, 0, 0, now); err != nil {
+		t.Fatalf("CreateDir(ephemeral_dir): %v", err)
+	}
+	if _, err := img.RemoveDir(upper.Ino, "ephemeral_dir", true, now); err != nil {
+		t.Fatalf("RemoveDir(ephemeral_dir): %v", err)
+	}
+	if _, _, err := img.Rename(upper.Ino, "draft.txt", upper.Ino, "final.txt", true, now); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+
+	// Simulate sudden SIGKILL: snapshot raw device bytes WITHOUT Close() or Sync()!
+	crashedBytes := make([]byte, len(dev.data))
+	copy(crashedBytes, dev.data)
+
+	verifyRecovered := func(t *testing.T, recovered *Image) {
+		t.Helper()
+		uEnt, err := recovered.Lookup(RootIno, "upper")
+		if err != nil {
+			t.Fatalf("Lookup(upper) after recovery: %v", err)
+		}
+		if val, err := recovered.GetXattr(uEnt.Ino, "trusted.overlay.opaque"); err != nil || val != "y" {
+			t.Fatalf("GetXattr(opaque) = (%q, %v), want (\"y\", nil)", val, err)
+		}
+		whEnt, err := recovered.Lookup(uEnt.Ino, "whiteout_file")
+		if err != nil {
+			t.Fatalf("Lookup(whiteout_file): %v", err)
+		}
+		whIno, err := recovered.ReadInode(whEnt.Ino)
+		if err != nil {
+			t.Fatalf("ReadInode(whiteout): %v", err)
+		}
+		if whIno.FileType() != linux.S_IFCHR || whIno.Ino != wh.Ino {
+			t.Fatalf("whiteout mode=0x%x ino=%d", whIno.Mode, whIno.Ino)
+		}
+		if maj, min := DecodeDev(whIno); maj != 0 || min != 0 {
+			t.Fatalf("whiteout dev=(%d,%d), want (0,0)", maj, min)
+		}
+		if _, err := recovered.Lookup(uEnt.Ino, "ephemeral_dir"); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			t.Fatalf("ephemeral_dir should not exist after recovery: %v", err)
+		}
+		if _, err := recovered.Lookup(uEnt.Ino, "draft.txt"); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			t.Fatalf("draft.txt should have been renamed: %v", err)
+		}
+		fEnt, err := recovered.Lookup(uEnt.Ino, "final.txt")
+		if err != nil {
+			t.Fatalf("Lookup(final.txt): %v", err)
+		}
+		buf := make([]byte, len(payload))
+		if n, err := recovered.ReadData(fEnt.Ino, 0, buf); err != nil || n != len(payload) || !bytes.Equal(buf, payload) {
+			t.Fatalf("ReadData(final.txt) = (%q, %v), want %q", buf[:n], err, payload)
+		}
+	}
+
+	// Path A: Replay using our own pkg/ext4 JBD2 recovery, then verify with e2fsck -fn.
+	t.Run("gvisor_jbd2_replay", func(t *testing.T) {
+		pathA := filepath.Join(t.TempDir(), "crashed_a.ext4")
+		if err := os.WriteFile(pathA, crashedBytes, 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		rec := openImageFile(t, pathA, false)
+		if rec.ReplayedTransactions() < 7 {
+			t.Fatalf("ReplayedTransactions() = %d, want >= 7", rec.ReplayedTransactions())
+		}
+		verifyRecovered(t, rec)
+		if err := rec.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		runE2fsck(t, pathA)
+	})
+
+	// Path B: Replay OUR JBD2 journal using HOST e2fsprogs (e2fsck -E journal_only + e2fsck -fn)!
+	// This proves byte-for-byte Linux JBD2 CSUM_V3 format compatibility.
+	t.Run("host_e2fsck_jbd2_replay", func(t *testing.T) {
+		pathB := filepath.Join(t.TempDir(), "crashed_b.ext4")
+		if err := os.WriteFile(pathB, crashedBytes, 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		fsck := findTool(t, "e2fsck")
+		// Replay only the journal using e2fsprogs, without fixing any fs errors.
+		cmd := exec.Command(fsck, "-p", "-E", "journal_only", pathB)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("e2fsck journal_only replay of our JBD2 log failed: %v\n%s", err, out)
+		}
+		// Now verify the resulting filesystem is 100% clean with zero repairs!
+		runE2fsck(t, pathB)
+
+		rec := openImageFile(t, pathB, true)
+		defer rec.Close()
+		verifyRecovered(t, rec)
+	})
+}
+
+func TestJBD2CrashAtEverySingleWrite(t *testing.T) {
+	imgPath := makeExt4Image(t, "16M", "-b", "4096")
+	rawInit, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	dev := newCrashRecordingDevice(rawInit)
+	img, err := Open(dev, false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	dev.recording = true
+
+	// Run 4 atomic operations while recording a disk snapshot after EVERY WriteAt.
+	d, err := img.CreateDir(RootIno, "layer", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	if err := img.SetXattr(d.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
+		t.Fatalf("SetXattr: %v", err)
+	}
+	f, err := img.CreateRegularFile(d.Ino, "a.txt", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	if _, err := img.WriteData(f.Ino, 0, []byte("atomic-payload"), now); err != nil {
+		t.Fatalf("WriteData: %v", err)
+	}
+	if _, _, err := img.Rename(d.Ino, "a.txt", d.Ino, "b.txt", true, now); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	// Also record checkpoint write cuts.
+	if err := img.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	dev.recording = false
+
+	if len(dev.snapshots) < 20 {
+		t.Fatalf("expected >= 20 write snapshots, got %d", len(dev.snapshots))
+	}
+	t.Logf("Validating JBD2 crash recovery at all %d individual WriteAt cut points", len(dev.snapshots))
+
+	tmpFile := filepath.Join(t.TempDir(), "cut.ext4")
+	for idx, snap := range dev.snapshots {
+		if err := os.WriteFile(tmpFile, snap, 0644); err != nil {
+			t.Fatalf("cut %d WriteFile: %v", idx, err)
+		}
+		rec := openImageFile(t, tmpFile, false)
+		// Verify no torn state: if b.txt exists, a.txt must NOT exist and content must match.
+		if lEnt, err := rec.Lookup(RootIno, "layer"); err == nil {
+			_, aErr := rec.Lookup(lEnt.Ino, "a.txt")
+			bEnt, bErr := rec.Lookup(lEnt.Ino, "b.txt")
+			if aErr == nil && bErr == nil {
+				t.Fatalf("cut %d: torn rename — both a.txt and b.txt exist!", idx)
+			}
+			if bErr == nil {
+				buf := make([]byte, 14)
+				if n, err := rec.ReadData(bEnt.Ino, 0, buf); err != nil || string(buf[:n]) != "atomic-payload" {
+					t.Fatalf("cut %d: b.txt data corrupted (%q, %v)", idx, buf[:n], err)
+				}
+			}
+		}
+		if err := rec.Close(); err != nil {
+			t.Fatalf("cut %d Close: %v", idx, err)
+		}
+		runE2fsck(t, tmpFile)
+	}
+}
+
+func TestOrphanInodeCrashRecoveryByBothGVisorAndE2fsck(t *testing.T) {
+	imgPath := makeExt4Image(t, "16M", "-b", "4096")
+	rawInit, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	dev := newCrashRecordingDevice(rawInit)
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode: CommitModePerOp,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	baseSB := img.SuperBlock()
+	now := time.Now().Truncate(time.Second)
+
+	// Create two files, write data to both, then unlink both with freeIfZero=false
+	// (simulating open-unlinked files when SIGKILL strikes).
+	f1, err := img.CreateRegularFile(RootIno, "orphan1.bin", 0600, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(orphan1): %v", err)
+	}
+	if _, err := img.WriteData(f1.Ino, 0, bytes.Repeat([]byte("A"), 128*1024), now); err != nil {
+		t.Fatalf("WriteData(orphan1): %v", err)
+	}
+	f2, err := img.CreateRegularFile(RootIno, "orphan2.bin", 0600, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(orphan2): %v", err)
+	}
+	if _, err := img.WriteData(f2.Ino, 0, bytes.Repeat([]byte("B"), 64*1024), now); err != nil {
+		t.Fatalf("WriteData(orphan2): %v", err)
+	}
+
+	if _, rem, err := img.Unlink(RootIno, "orphan1.bin", false /* freeIfZero */, now); err != nil || rem != 0 {
+		t.Fatalf("Unlink(orphan1): rem=%d err=%v", rem, err)
+	}
+	if _, rem, err := img.Unlink(RootIno, "orphan2.bin", false /* freeIfZero */, now); err != nil || rem != 0 {
+		t.Fatalf("Unlink(orphan2): rem=%d err=%v", rem, err)
+	}
+
+	// Simulate sudden SIGKILL while both unlinked files are still open (FreeInode never called!).
+	crashed := make([]byte, len(dev.data))
+	copy(crashed, dev.data)
+
+	// Path A: Our ext4.Open replays JBD2 AND walks s_last_orphan to reclaim all blocks & inodes.
+	t.Run("gvisor_orphan_recovery", func(t *testing.T) {
+		pathA := filepath.Join(t.TempDir(), "orphan_a.ext4")
+		if err := os.WriteFile(pathA, crashed, 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		rec := openImageFile(t, pathA, false)
+		if rec.RecoveredOrphans() != 2 {
+			t.Fatalf("RecoveredOrphans() = %d, want 2", rec.RecoveredOrphans())
+		}
+		afterSB := rec.SuperBlock()
+		if afterSB.LastOrphan != 0 {
+			t.Fatalf("LastOrphan = %d after recovery, want 0", afterSB.LastOrphan)
+		}
+		if afterSB.FreeInodesCount != baseSB.FreeInodesCount {
+			t.Fatalf("FreeInodesCount = %d, want %d (leaked inodes!)", afterSB.FreeInodesCount, baseSB.FreeInodesCount)
+		}
+		if afterSB.FreeBlocksCount != baseSB.FreeBlocksCount {
+			t.Fatalf("FreeBlocksCount = %d, want %d (leaked blocks!)", afterSB.FreeBlocksCount, baseSB.FreeBlocksCount)
+		}
+		if err := rec.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		runE2fsck(t, pathA)
+	})
+
+	// Path B: Host e2fsck -p replays our JBD2 journal + clears our s_last_orphan list natively.
+	t.Run("host_e2fsck_orphan_recovery", func(t *testing.T) {
+		pathB := filepath.Join(t.TempDir(), "orphan_b.ext4")
+		if err := os.WriteFile(pathB, crashed, 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		fsck := findTool(t, "e2fsck")
+		cmd := exec.Command(fsck, "-p", pathB)
+		out, err := cmd.CombinedOutput()
+		// e2fsck exits with 0 (clean) or 1 (errors/orphans cleanly repaired).
+		if err != nil {
+			if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("e2fsck -p failed on crashed orphan image: %v\n%s", err, out)
+			}
+		}
+		if !bytes.Contains(out, []byte("Clearing orphaned inode")) {
+			t.Fatalf("expected e2fsck -p to clear our s_last_orphan entries, got:\n%s", out)
+		}
+		runE2fsck(t, pathB)
+
+		rec := openImageFile(t, pathB, true)
+		defer rec.Close()
+		afterSB := rec.SuperBlock()
+		if afterSB.FreeInodesCount != baseSB.FreeInodesCount || afterSB.FreeBlocksCount != baseSB.FreeBlocksCount {
+			t.Fatalf("post-e2fsck counts mismatch: freeInodes=%d (want %d) freeBlocks=%d (want %d)",
+				afterSB.FreeInodesCount, baseSB.FreeInodesCount, afterSB.FreeBlocksCount, baseSB.FreeBlocksCount)
+		}
+	})
+}
+
+func TestCompoundBatchedJBD2AndRingWrapAround(t *testing.T) {
+	imgPath := makeExt4Image(t, "32M", "-b", "4096")
+	rawInit, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	dev := newCrashRecordingDevice(rawInit)
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode:        CommitModeBatched,
+		SyncMode:          SyncModeNoFsync,
+		MaxBatchBlocks:    24,
+		BufferCacheBlocks: 64, // intentionally small to exercise LRU eviction
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	now := time.Now().Truncate(time.Second)
+
+	dir, err := img.CreateDir(RootIno, "batch", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	payload := bytes.Repeat([]byte("batched-jbd2!"), 300) // ~3.9 KiB
+
+	// Perform 500 operations (250 creates + 250 writes) in compound batched mode.
+	for i := 0; i < 250; i++ {
+		name := filepath.Base(string([]byte{'f', byte('0' + (i/100)%10), byte('0' + (i/10)%10), byte('0' + i%10)}))
+		f, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+		if err != nil {
+			t.Fatalf("CreateRegularFile(%d): %v", i, err)
+		}
+		if _, err := img.WriteData(f.Ino, 0, payload, now); err != nil {
+			t.Fatalf("WriteData(%d): %v", i, err)
+		}
+	}
+	// Commit final batch to journal (without checkpointing), then simulate crash.
+	if err := img.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	st := img.Stats()
+	t.Logf("250 create+write pairs (500 ops): commits=%d checkpoints=%d jblocks=%d cacheHits=%d cacheMisses=%d",
+		st.CommitsTotal, st.CheckpointsTotal, st.JournalBlocksW, st.CacheHits, st.CacheMisses)
+	if st.CommitsTotal >= 50 {
+		t.Fatalf("expected heavy compound coalescing (<50 commits for 500 ops), got %d", st.CommitsTotal)
+	}
+
+	// Simulate sudden SIGKILL right after Commit().
+	path := filepath.Join(t.TempDir(), "batched_crash.ext4")
+	if err := os.WriteFile(path, dev.data, 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	rec := openImageFile(t, path, false)
+	dEnt, err := rec.Lookup(RootIno, "batch")
+	if err != nil {
+		t.Fatalf("Lookup(batch): %v", err)
+	}
+	entries, err := rec.ReadDir(dEnt.Ino)
+	if err != nil {
+		t.Fatalf("ReadDir(batch): %v", err)
+	}
+	// 250 files + "." + ".." = 252 entries.
+	if len(entries) != 252 {
+		t.Fatalf("recovered %d entries, want 252", len(entries))
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsck(t, path)
+}

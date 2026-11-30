@@ -1,0 +1,92 @@
+load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools/go_generics:defs.bzl", "go_template_instance")
+
+package(
+    default_applicable_licenses = ["//:license"],
+    licenses = ["notice"],
+)
+
+go_template_instance(
+    name = "fstree",
+    out = "fstree.go",
+    package = "ext4",
+    prefix = "generic",
+    template = "//pkg/sentry/vfs/genericfstree:generic_fstree",
+    types = {
+        "Dentry": "dentry",
+        "Filesystem": "filesystem",
+    },
+)
+
+go_template_instance(
+    name = "inode_refs",
+    out = "inode_refs.go",
+    package = "ext4",
+    prefix = "inode",
+    template = "//pkg/refs:refs_template",
+    types = {
+        "T": "inode",
+    },
+)
+
+go_library(
+    name = "ext4",
+    srcs = [
+        "directory.go",
+        "ext4.go",
+        "filesystem.go",
+        "fstree.go",
+        "inode_refs.go",
+        "regular_file.go",
+        "save_restore.go",
+    ],
+    visibility = ["//pkg/sentry:internal"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/atomicbitops",
+        "//pkg/cleanup",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/ext4",
+        "//pkg/fspath",
+        "//pkg/hostarch",
+        "//pkg/refs",
+        "//pkg/safemem",
+        "//pkg/sentry/fsutil",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/ktime",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/socket/unix/transport",
+        "//pkg/sentry/usage",
+        "//pkg/sentry/vfs",
+        "//pkg/sync",
+        "//pkg/usermem",
+    ],
+)
+
+go_test(
+    name = "ext4_test",
+    size = "small",
+    srcs = [
+        "bench_test.go",
+        "ext4_test.go",
+        "overlay_test.go",
+    ],
+    embed = [":ext4"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/errors/linuxerr",
+        "//pkg/fspath",
+        "//pkg/hostarch",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/overlay",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/vfs",
+        "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
