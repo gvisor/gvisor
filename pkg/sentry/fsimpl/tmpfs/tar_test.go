@@ -391,8 +391,18 @@ func TestFSCheckpointRestoreSizeLimit(t *testing.T) {
 // regularFile.pages and reports the expected st_blocks.
 func TestFSCheckpointRestorePages(t *testing.T) {
 	const wantPages = uint64(16)
+	wantSize := 32 * uint64(hostarch.PageSize)
 	ctx := contexttest.Context(t)
 	src := mountFromTarTestOnly(t, ctx, tarWithFile(t, "./f", randomBytes(int(wantPages)*int(hostarch.PageSize))))
+	// Grow with a sparse tail so restoring pages from logical size instead of
+	// allocated segments fails this test.
+	srcRF := src.root.inode.impl.(*directory).childMap["f"].inode.impl.(*regularFile)
+	srcRF.inode.mu.Lock()
+	err := srcRF.truncateNoTimeUpdateLocked(wantSize)
+	srcRF.inode.mu.Unlock()
+	if err != nil {
+		t.Fatalf("truncateNoTimeUpdateLocked: %v", err)
+	}
 	var ckpt bytes.Buffer
 	if err := FSCheckpointWrite(ctx, &src.vfsfs, &ckpt); err != nil {
 		t.Fatalf("FSCheckpointWrite: %v", err)
@@ -400,7 +410,6 @@ func TestFSCheckpointRestorePages(t *testing.T) {
 
 	// Both mounts share src.mf; take an extra reference on each segment so both
 	// mounts can release them cleanly on teardown.
-	srcRF := src.root.inode.impl.(*directory).childMap["f"].inode.impl.(*regularFile)
 	srcRF.dataMu.RLock()
 	for seg := srcRF.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		src.mf.IncRef(seg.FileRange(), 0)
@@ -432,6 +441,9 @@ func TestFSCheckpointRestorePages(t *testing.T) {
 	defer root.DecRef(ctx)
 	fs := root.Mount().Filesystem().Impl().(*filesystem)
 	rf := fs.root.inode.impl.(*directory).childMap["f"].inode.impl.(*regularFile)
+	if got := rf.size.Load(); got != wantSize {
+		t.Errorf("rf.size = %d, want %d", got, wantSize)
+	}
 	if got := rf.pages.Load(); got != wantPages {
 		t.Errorf("rf.pages = %d, want %d", got, wantPages)
 	}

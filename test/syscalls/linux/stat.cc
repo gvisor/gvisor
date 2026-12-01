@@ -1157,11 +1157,6 @@ TEST(StatSparseTest, TmpfsSparseBlocks) {
 
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDWR));
-  struct stat initial_st;
-  ASSERT_THAT(fstat(fd.get(), &initial_st), SyscallSucceeds());
-  SKIP_IF(!IsRunningOnGvisor() &&
-          initial_st.st_blksize != static_cast<blksize_t>(kPageSize));
-
   const blkcnt_t kBlocksPerPage = kPageSize / 512;
 
   auto expect_blocks = [&](const char* step, blkcnt_t want) {
@@ -1182,6 +1177,10 @@ TEST(StatSparseTest, TmpfsSparseBlocks) {
 
   // Sparse truncate allocates no blocks.
   ASSERT_THAT(ftruncate(fd.get(), 16 * kPageSize), SyscallSucceeds());
+  struct stat grown_st;
+  ASSERT_THAT(fstat(fd.get(), &grown_st), SyscallSucceeds());
+  SKIP_IF(!IsRunningOnGvisor() &&
+          grown_st.st_blksize != static_cast<blksize_t>(kPageSize));
   expect_blocks("sparse grow", 0);
 
   // Writing one byte allocates one page.

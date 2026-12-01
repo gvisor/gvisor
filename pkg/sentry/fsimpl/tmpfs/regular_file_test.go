@@ -556,6 +556,76 @@ func TestRegularFilePagesAccounting(t *testing.T) {
 	checkPages("after Translate", wantAfterFault)
 }
 
+func TestAllocateGrowSealedPreservesPages(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	fs := rf.inode.fs
+	pgSize := uint64(hostarch.PageSize)
+
+	rf.dataMu.Lock()
+	rf.seals = linux.F_SEAL_GROW
+	rf.dataMu.Unlock()
+
+	if err := fd.Allocate(ctx, 0, 0, pgSize); err != linuxerr.EPERM {
+		t.Fatalf("Allocate on empty grow-sealed file: got %v, want EPERM", err)
+	}
+	if got := rf.pages.Load(); got != 0 {
+		t.Errorf("rf.pages = %d, want 0", got)
+	}
+	if got := fs.pagesUsed.Load(); got != 0 {
+		t.Errorf("fs.pagesUsed = %d, want 0", got)
+	}
+	stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_SIZE | linux.STATX_BLOCKS})
+	if err != nil {
+		t.Fatalf("fd.Stat: %v", err)
+	}
+	if stat.Size != 0 || stat.Blocks != 0 {
+		t.Errorf("stat = (size=%d, blocks=%d), want (0, 0)", stat.Size, stat.Blocks)
+	}
+
+	// Grow sparsely to cover the entire first chunk (4 GiB) before sealing
+	// growth, so chunk 1 has newSize <= rf.size < end and only the full-end
+	// check rejects before reserving or filling chunk 1. Cap maxSizeInPages so
+	// a regression fails with ENOSPC rather than allocating 4 GiB.
+	const chunkSize = uint64(4 << 30)
+	fs.maxSizeInPages = 16
+	rf.dataMu.Lock()
+	rf.seals = 0
+	rf.dataMu.Unlock()
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: chunkSize},
+	}); err != nil {
+		t.Fatalf("SetStat grow: %v", err)
+	}
+	rf.dataMu.Lock()
+	rf.seals = linux.F_SEAL_GROW
+	rf.dataMu.Unlock()
+
+	if err := fd.Allocate(ctx, 0, 0, chunkSize+pgSize); err != linuxerr.EPERM {
+		t.Fatalf("multi-chunk Allocate past EOF on grow-sealed file: got %v, want EPERM", err)
+	}
+	if got := rf.pages.Load(); got != 0 {
+		t.Errorf("rf.pages after rejected multi-chunk Allocate = %d, want 0", got)
+	}
+	if got := fs.pagesUsed.Load(); got != 0 {
+		t.Errorf("fs.pagesUsed after rejected multi-chunk Allocate = %d, want 0", got)
+	}
+
+	// An fallocate within the existing size still succeeds and accounts pages.
+	if err := fd.Allocate(ctx, 0, 0, pgSize); err != nil {
+		t.Fatalf("Allocate within size on grow-sealed file: %v", err)
+	}
+	if got := rf.pages.Load(); got != 1 {
+		t.Errorf("rf.pages after in-bounds Allocate = %d, want 1", got)
+	}
+}
+
 // BenchmarkDiskBackedWrite measures overwrites of populated pages of a file in
 // a disk-backed MemoryFile. The writes are smaller than hostWriteThreshold, so
 // they are copied through the internal mappings of the MemoryFile.

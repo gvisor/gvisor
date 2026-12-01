@@ -2144,11 +2144,11 @@ TEST_F(OverlayOnTmpfsTest, SparseBlocks) {
   {
     const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
         Open(lower_file, O_RDWR | O_CREAT | O_EXCL, 0644));
+    ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
     struct stat st;
     ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
     SKIP_IF(!IsRunningOnGvisor() &&
             st.st_blksize != static_cast<blksize_t>(kPageSize));
-    ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
     const char kL = 'L';
     const char kM = 'M';
     ASSERT_THAT(pwrite(fd.get(), &kL, 1, kPageSize),
@@ -2174,10 +2174,13 @@ TEST_F(OverlayOnTmpfsTest, SparseBlocks) {
     const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
         Open(MergedPath("upper_sparse"), O_RDWR | O_CREAT | O_EXCL, 0644));
     ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    SKIP_IF(!IsRunningOnGvisor() &&
+            st.st_blksize != static_cast<blksize_t>(kPageSize));
     const char kU = 'U';
     ASSERT_THAT(pwrite(fd.get(), &kU, 1, 2 * kPageSize),
                 SyscallSucceedsWithValue(1));
-    struct stat st;
     ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
     EXPECT_EQ(st.st_blocks, kBlocksPerPage);
   }
