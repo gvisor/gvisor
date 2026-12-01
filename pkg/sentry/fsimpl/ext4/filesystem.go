@@ -474,7 +474,7 @@ afterTrailingSymlink:
 	creds := rp.Credentials()
 	now := fs.now()
 	uid, gid, mode := initOwnerAndMode(parentDir.inode, creds, uint16(opts.Mode&^linux.S_IFMT), false /* isDir */)
-	di, err := fs.image.CreateRegularFile(parentDir.inode.ino, name, mode, uid, gid, now)
+	di, parentDI, err := fs.image.CreateRegularFile(parentDir.inode.ino, name, mode, uid, gid, now)
 	if err != nil {
 		toDrop = append(toDrop, parentDir)
 		fs.mu.Unlock()
@@ -484,7 +484,7 @@ afterTrailingSymlink:
 	newChild := fs.newDentry(ino)
 	fs.insertChildLocked(parentDir, name, newChild)
 	newChild.IncRef()
-	parentDir.inode.touchCMtimeInMem(now, 0)
+	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
 	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.InodeEvent, false)
@@ -541,7 +541,7 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	creds := rp.Credentials()
 	now := fs.now()
 	uid, gid, mode := initOwnerAndMode(parentDir.inode, creds, uint16(opts.Mode&^linux.S_IFMT), true /* isDir */)
-	di, err := fs.image.CreateDir(parentDir.inode.ino, name, mode, uid, gid, now)
+	di, parentDI, err := fs.image.CreateDir(parentDir.inode.ino, name, mode, uid, gid, now)
 	if err != nil {
 		fs.mu.Unlock()
 		return err
@@ -549,7 +549,7 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	ino := fs.registerInodeLocked(di)
 	child := fs.newDentry(ino)
 	fs.insertChildLocked(parentDir, name, child)
-	parentDir.inode.touchCMtimeInMem(now, +1)
+	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
 	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE|linux.IN_ISDIR, 0, vfs.InodeEvent, false)
@@ -614,7 +614,7 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	creds := rp.Credentials()
 	now := fs.now()
 	uid, gid, mode := initOwnerAndMode(parentDir.inode, creds, uint16(opts.Mode), false /* isDir */)
-	di, err := fs.image.CreateNode(parentDir.inode.ino, name, mode, uid, gid, opts.DevMajor, opts.DevMinor, now)
+	di, parentDI, err := fs.image.CreateNode(parentDir.inode.ino, name, mode, uid, gid, opts.DevMajor, opts.DevMinor, now)
 	if err != nil {
 		fs.mu.Unlock()
 		return err
@@ -625,7 +625,7 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	}
 	child := fs.newDentry(ino)
 	fs.insertChildLocked(parentDir, name, child)
-	parentDir.inode.touchCMtimeInMem(now, 0)
+	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
 	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.InodeEvent, false)
@@ -674,7 +674,7 @@ func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 	creds := rp.Credentials()
 	now := fs.now()
 	uid, gid, _ := initOwnerAndMode(parentDir.inode, creds, 0777, false /* isDir */)
-	di, err := fs.image.CreateSymlink(parentDir.inode.ino, name, target, uid, gid, now)
+	di, parentDI, err := fs.image.CreateSymlink(parentDir.inode.ino, name, target, uid, gid, now)
 	if err != nil {
 		fs.mu.Unlock()
 		return err
@@ -682,7 +682,7 @@ func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 	ino := fs.registerInodeLocked(di)
 	child := fs.newDentry(ino)
 	fs.insertChildLocked(parentDir, name, child)
-	parentDir.inode.touchCMtimeInMem(now, 0)
+	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
 	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.InodeEvent, false)
@@ -767,15 +767,16 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 	}
 	defer rp.Mount().EndWrite()
 
-	if err := fs.image.Link(parentDir.inode.ino, name, targetD.inode.ino, fs.now()); err != nil {
+	parentDI, targetDI, err := fs.image.Link(parentDir.inode.ino, name, targetD.inode.ino, fs.now())
+	if err != nil {
 		fs.mu.Unlock()
 		return err
 	}
 	targetD.inode.IncRef()
 	newChild := fs.newDentry(targetD.inode)
 	fs.insertChildLocked(parentDir, name, newChild)
-	targetD.inode.refreshNonDataFromDisk()
-	parentDir.inode.refreshNonDataFromDisk()
+	targetD.inode.applyDiskMeta(targetDI)
+	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
 	targetD.inode.watches.Notify(ctx, "", linux.IN_ATTRIB, 0, vfs.InodeEvent, false)
@@ -851,7 +852,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 
 	// Defer on-disk inode free to child.inode.DecRef when last reference closes.
 	now := fs.now()
-	_, remLinks, err := fs.image.Unlink(parentDir.inode.ino, name, false /* freeIfZero */, now)
+	_, remLinks, parentDI, err := fs.image.Unlink(parentDir.inode.ino, name, false /* freeIfZero */, now)
 	if err != nil {
 		vfsObj.AbortDeleteDentry(&child.vfsd)
 		fs.mu.Unlock()
@@ -867,7 +868,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		child.inode.unlinked = true
 	}
 	child.inode.mu.Unlock()
-	parentDir.inode.touchCMtimeInMem(now, 0)
+	parentDir.inode.applyDiskMeta(parentDI)
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	fs.mu.Unlock()
 
@@ -942,7 +943,8 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	}
 
 	now := fs.now()
-	if _, err := fs.image.RemoveDir(parentDir.inode.ino, name, false /* freeIfZero */, now); err != nil {
+	_, parentDI, err := fs.image.RemoveDir(parentDir.inode.ino, name, false /* freeIfZero */, now)
+	if err != nil {
 		vfsObj.AbortDeleteDentry(&child.vfsd)
 		fs.mu.Unlock()
 		return err
@@ -955,7 +957,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	child.inode.ctime = now
 	child.inode.unlinked = true
 	child.inode.mu.Unlock()
-	parentDir.inode.touchCMtimeInMem(now, -1)
+	parentDir.inode.applyDiskMeta(parentDI)
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	fs.mu.Unlock()
 

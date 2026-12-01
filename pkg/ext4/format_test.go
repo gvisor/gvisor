@@ -57,17 +57,17 @@ func TestPureGoFormatAndE2fsck(t *testing.T) {
 			img := openImageFile(t, imgPath, false)
 			now := time.Now().Truncate(time.Second)
 
-			d, err := img.CreateDir(RootIno, "work", 0755, 0, 0, now)
+			d, _, err := img.CreateDir(RootIno, "work", 0755, 0, 0, now)
 			if err != nil {
 				t.Fatalf("CreateDir: %v", err)
 			}
 			if err := img.SetXattr(d.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
 				t.Fatalf("SetXattr: %v", err)
 			}
-			if _, err := img.CreateNode(d.Ino, "wh", linux.S_IFCHR, 0, 0, 0, 0, now); err != nil {
+			if _, _, err := img.CreateNode(d.Ino, "wh", linux.S_IFCHR, 0, 0, 0, 0, now); err != nil {
 				t.Fatalf("CreateNode: %v", err)
 			}
-			file, err := img.CreateRegularFile(d.Ino, "hello.bin", 0644, 0, 0, now)
+			file, _, err := img.CreateRegularFile(d.Ino, "hello.bin", 0644, 0, 0, now)
 			if err != nil {
 				t.Fatalf("CreateRegularFile: %v", err)
 			}

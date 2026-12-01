@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,18 +87,18 @@ func TestJBD2CommittedUncheckpointedReplayByBothGVisorAndE2fsck(t *testing.T) {
 	}
 	now := time.Now().Truncate(time.Second)
 
-	upper, err := img.CreateDir(RootIno, "upper", 0755, 0, 0, now)
+	upper, _, err := img.CreateDir(RootIno, "upper", 0755, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateDir(upper): %v", err)
 	}
 	if err := img.SetXattr(upper.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
 		t.Fatalf("SetXattr(opaque): %v", err)
 	}
-	wh, err := img.CreateNode(upper.Ino, "whiteout_file", linux.S_IFCHR, 0, 0, 0, 0, now)
+	wh, _, err := img.CreateNode(upper.Ino, "whiteout_file", linux.S_IFCHR, 0, 0, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateNode(whiteout): %v", err)
 	}
-	f, err := img.CreateRegularFile(upper.Ino, "draft.txt", 0644, 1000, 1000, now)
+	f, _, err := img.CreateRegularFile(upper.Ino, "draft.txt", 0644, 1000, 1000, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile: %v", err)
 	}
@@ -106,10 +107,10 @@ func TestJBD2CommittedUncheckpointedReplayByBothGVisorAndE2fsck(t *testing.T) {
 		t.Fatalf("WriteData: %v", err)
 	}
 	// Create & remove a subdirectory to exercise JBD2 Revoke block emission.
-	if _, err := img.CreateDir(upper.Ino, "ephemeral_dir", 0755, 0, 0, now); err != nil {
+	if _, _, err := img.CreateDir(upper.Ino, "ephemeral_dir", 0755, 0, 0, now); err != nil {
 		t.Fatalf("CreateDir(ephemeral_dir): %v", err)
 	}
-	if _, err := img.RemoveDir(upper.Ino, "ephemeral_dir", true, now); err != nil {
+	if _, _, err := img.RemoveDir(upper.Ino, "ephemeral_dir", true, now); err != nil {
 		t.Fatalf("RemoveDir(ephemeral_dir): %v", err)
 	}
 	if _, _, err := img.Rename(upper.Ino, "draft.txt", upper.Ino, "final.txt", true, now); err != nil {
@@ -215,14 +216,14 @@ func TestJBD2CrashAtEverySingleWrite(t *testing.T) {
 	dev.recording = true
 
 	// Run 4 atomic operations while recording a disk snapshot after EVERY WriteAt.
-	d, err := img.CreateDir(RootIno, "layer", 0755, 0, 0, now)
+	d, _, err := img.CreateDir(RootIno, "layer", 0755, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateDir: %v", err)
 	}
 	if err := img.SetXattr(d.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
 		t.Fatalf("SetXattr: %v", err)
 	}
-	f, err := img.CreateRegularFile(d.Ino, "a.txt", 0644, 0, 0, now)
+	f, _, err := img.CreateRegularFile(d.Ino, "a.txt", 0644, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile: %v", err)
 	}
@@ -290,14 +291,14 @@ func TestOrphanInodeCrashRecoveryByBothGVisorAndE2fsck(t *testing.T) {
 
 	// Create two files, write data to both, then unlink both with freeIfZero=false
 	// (simulating open-unlinked files when SIGKILL strikes).
-	f1, err := img.CreateRegularFile(RootIno, "orphan1.bin", 0600, 0, 0, now)
+	f1, _, err := img.CreateRegularFile(RootIno, "orphan1.bin", 0600, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile(orphan1): %v", err)
 	}
 	if _, err := img.WriteData(f1.Ino, 0, bytes.Repeat([]byte("A"), 128*1024), now); err != nil {
 		t.Fatalf("WriteData(orphan1): %v", err)
 	}
-	f2, err := img.CreateRegularFile(RootIno, "orphan2.bin", 0600, 0, 0, now)
+	f2, _, err := img.CreateRegularFile(RootIno, "orphan2.bin", 0600, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile(orphan2): %v", err)
 	}
@@ -305,10 +306,10 @@ func TestOrphanInodeCrashRecoveryByBothGVisorAndE2fsck(t *testing.T) {
 		t.Fatalf("WriteData(orphan2): %v", err)
 	}
 
-	if _, rem, err := img.Unlink(RootIno, "orphan1.bin", false /* freeIfZero */, now); err != nil || rem != 0 {
+	if _, rem, _, err := img.Unlink(RootIno, "orphan1.bin", false /* freeIfZero */, now); err != nil || rem != 0 {
 		t.Fatalf("Unlink(orphan1): rem=%d err=%v", rem, err)
 	}
-	if _, rem, err := img.Unlink(RootIno, "orphan2.bin", false /* freeIfZero */, now); err != nil || rem != 0 {
+	if _, rem, _, err := img.Unlink(RootIno, "orphan2.bin", false /* freeIfZero */, now); err != nil || rem != 0 {
 		t.Fatalf("Unlink(orphan2): rem=%d err=%v", rem, err)
 	}
 
@@ -391,7 +392,7 @@ func TestCompoundBatchedJBD2AndRingWrapAround(t *testing.T) {
 	}
 	now := time.Now().Truncate(time.Second)
 
-	dir, err := img.CreateDir(RootIno, "batch", 0755, 0, 0, now)
+	dir, _, err := img.CreateDir(RootIno, "batch", 0755, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateDir: %v", err)
 	}
@@ -400,7 +401,7 @@ func TestCompoundBatchedJBD2AndRingWrapAround(t *testing.T) {
 	// Perform 500 operations (250 creates + 250 writes) in compound batched mode.
 	for i := 0; i < 250; i++ {
 		name := fmt.Sprintf("f%03d", i)
-		f, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+		f, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
 		if err != nil {
 			t.Fatalf("CreateRegularFile(%d): %v", i, err)
 		}
@@ -478,7 +479,7 @@ func TestJBD2RingWrapAroundReplay(t *testing.T) {
 
 	for i := 0; i < 6; i++ {
 		name := fmt.Sprintf("wrap-%d.txt", i)
-		f, err := img.CreateRegularFile(RootIno, name, 0644, 0, 0, now)
+		f, _, err := img.CreateRegularFile(RootIno, name, 0644, 0, 0, now)
 		if err != nil {
 			t.Fatalf("CreateRegularFile(%s): %v", name, err)
 		}
@@ -546,7 +547,7 @@ func TestUncommittedBlockReuseSafety(t *testing.T) {
 
 	// Create and commit file A with known data.
 	aPayload := bytes.Repeat([]byte("A"), 4096*4)
-	fA, err := img.CreateRegularFile(RootIno, "a.bin", 0644, 0, 0, now)
+	fA, _, err := img.CreateRegularFile(RootIno, "a.bin", 0644, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile(a): %v", err)
 	}
@@ -559,11 +560,11 @@ func TestUncommittedBlockReuseSafety(t *testing.T) {
 
 	// In a new UNCOMMITTED transaction, unlink A (freeing its blocks) and create B.
 	// File B must NOT reuse A's freed blocks on disk before the freeing tx commits.
-	if _, _, err := img.Unlink(RootIno, "a.bin", true, now); err != nil {
+	if _, _, _, err := img.Unlink(RootIno, "a.bin", true, now); err != nil {
 		t.Fatalf("Unlink(a): %v", err)
 	}
 	bPayload := bytes.Repeat([]byte("B"), 4096*4)
-	fB, err := img.CreateRegularFile(RootIno, "b.bin", 0644, 0, 0, now)
+	fB, _, err := img.CreateRegularFile(RootIno, "b.bin", 0644, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile(b): %v", err)
 	}
@@ -619,7 +620,7 @@ func TestConcurrentShadowJBD2CommitAndCrashRecovery(t *testing.T) {
 	}
 
 	now := time.Now().Truncate(time.Second)
-	dir, err := img.CreateDir(RootIno, "conc", 0755, 0, 0, now)
+	dir, _, err := img.CreateDir(RootIno, "conc", 0755, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateDir: %v", err)
 	}
@@ -635,7 +636,7 @@ func TestConcurrentShadowJBD2CommitAndCrashRecovery(t *testing.T) {
 			payload := bytes.Repeat([]byte{byte('A' + id)}, 4096)
 			for i := 0; i < perWorker; i++ {
 				name := fmt.Sprintf("w%d-f%03d", id, i)
-				fi, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+				fi, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
 				if err != nil {
 					errCh <- fmt.Errorf("create %s: %w", name, err)
 					return
@@ -688,8 +689,238 @@ func TestConcurrentShadowJBD2CommitAndCrashRecovery(t *testing.T) {
 	if len(entries) != workers*perWorker+2 {
 		t.Fatalf("post-replay entries = %d, want %d", len(entries), workers*perWorker+2)
 	}
+	// Verify every recovered file's data=ordered payload survived replay intact.
+	buf := make([]byte, 4096)
+	for w := 0; w < workers; w++ {
+		want := bytes.Repeat([]byte{byte('A' + w)}, 4096)
+		for i := 0; i < perWorker; i++ {
+			name := fmt.Sprintf("w%d-f%03d", w, i)
+			ent, err := rec.Lookup(dEnt.Ino, name)
+			if err != nil {
+				t.Fatalf("post-replay Lookup(%s): %v", name, err)
+			}
+			n, err := rec.ReadData(ent.Ino, 0, buf)
+			if err != nil || n != len(want) || !bytes.Equal(buf[:n], want) {
+				t.Fatalf("post-replay ReadData(%s): n=%d err=%v contentMatch=%v", name, n, err, bytes.Equal(buf[:n], want))
+			}
+		}
+	}
 	if err := rec.Close(); err != nil {
 		t.Fatalf("rec.Close: %v", err)
 	}
 	runE2fsckOptional(t, crashedPath)
+}
+
+// faultBlockDevice wraps a BlockDevice with optional write failure injection.
+type faultBlockDevice struct {
+	BlockDevice
+	failWrites atomic.Bool
+}
+
+func (d *faultBlockDevice) WriteAt(p []byte, off int64) (int, error) {
+	if d.failWrites.Load() {
+		return 0, linuxerr.EIO
+	}
+	return d.BlockDevice.WriteAt(p, off)
+}
+
+func TestClosePreservesIncompatRecoverOnCommitError(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	baseDev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		t.Fatalf("NewFileDevice: %v", err)
+	}
+	fdev := &faultBlockDevice{BlockDevice: baseDev}
+	img, err := OpenWithOptions(fdev, OpenOptions{
+		CommitMode: CommitModeBatched,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		baseDev.Close()
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	if _, _, err := img.CreateRegularFile(RootIno, "dirty.txt", 0644, 0, 0, now); err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	fdev.failWrites.Store(true)
+	if err := img.Commit(); err == nil {
+		t.Fatalf("Commit with failing device unexpectedly succeeded")
+	}
+	if err := img.Close(); err == nil {
+		t.Fatalf("Close after failed Commit unexpectedly returned nil")
+	}
+
+	// Verify the on-disk superblock retained INCOMPAT_RECOVER and did not set VALID_FS.
+	raw, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	sb, err := ParseSuperBlock(raw[SuperBlockOffset : SuperBlockOffset+SuperBlockSize])
+	if err != nil {
+		t.Fatalf("ParseSuperBlock: %v", err)
+	}
+	if sb.FeatureIncompat&IncompatRecover == 0 {
+		t.Fatalf("INCOMPAT_RECOVER cleared despite prior commit error")
+	}
+	if sb.State&StateValidFS != 0 {
+		t.Fatalf("StateValidFS set despite prior commit error")
+	}
+}
+
+func TestBatchedOrphanRecoveryFlushesMidLoop(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		t.Fatalf("NewFileDevice: %v", err)
+	}
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode: CommitModeBatched,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		dev.Close()
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	const numOrphans = 32
+	payload := bytes.Repeat([]byte("O"), 4096)
+	for i := 0; i < numOrphans; i++ {
+		name := fmt.Sprintf("orph-%02d", i)
+		fi, _, err := img.CreateRegularFile(RootIno, name, 0600, 0, 0, now)
+		if err != nil {
+			t.Fatalf("CreateRegularFile(%s): %v", name, err)
+		}
+		if _, err := img.WriteData(fi.Ino, 0, payload, now); err != nil {
+			t.Fatalf("WriteData(%s): %v", name, err)
+		}
+		if _, _, _, err := img.Unlink(RootIno, name, false /* freeIfZero */, now); err != nil {
+			t.Fatalf("Unlink(%s): %v", name, err)
+		}
+	}
+	if err := img.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	crashedBytes, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	_ = img.Close()
+
+	crashedPath := filepath.Join(t.TempDir(), "orphan_crash.ext4")
+	if err := os.WriteFile(crashedPath, crashedBytes, 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	rf, err := os.OpenFile(crashedPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile(crashed): %v", err)
+	}
+	rdev, err := NewFileDevice(rf)
+	if err != nil {
+		rf.Close()
+		t.Fatalf("NewFileDevice(crashed): %v", err)
+	}
+	// Open with a tiny MaxBatchBlocks (no background ticker) so recoverOrphansLocked
+	// must flush batches mid-loop instead of overflowing the journal.
+	rec, err := OpenWithOptions(rdev, OpenOptions{
+		CommitMode:     CommitModeBatched,
+		SyncMode:       SyncModeNoFsync,
+		MaxBatchBlocks: 4,
+	})
+	if err != nil {
+		rdev.Close()
+		t.Fatalf("OpenWithOptions(recover): %v", err)
+	}
+	if rec.RecoveredOrphans() != numOrphans {
+		t.Fatalf("RecoveredOrphans() = %d, want %d", rec.RecoveredOrphans(), numOrphans)
+	}
+	if rec.Stats().CommitsTotal < 2 {
+		t.Fatalf("expected mid-loop batched commits during orphan recovery, got %d commits", rec.Stats().CommitsTotal)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("rec.Close: %v", err)
+	}
+	runE2fsckOptional(t, crashedPath)
+}
+
+func TestShadowCommitPreOpBackpressureBoundsRunningTx(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		t.Fatalf("NewFileDevice: %v", err)
+	}
+	// Pass an oversized MaxBatchBlocks to verify clamping against journal maxLog,
+	// then run heavy concurrent writes that repeatedly hit 2*maxBatchBlocks.
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode:     CommitModeBatched,
+		SyncMode:       SyncModeNoFsync,
+		MaxBatchBlocks: 100000,
+		CommitInterval: 2 * time.Millisecond,
+	})
+	if err != nil {
+		dev.Close()
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	if img.maxBatchBlocks > 256 {
+		t.Fatalf("maxBatchBlocks = %d was not clamped to journal maxLog/4", img.maxBatchBlocks)
+	}
+	// Shrink maxBatchBlocks to 8 for a tight concurrent backpressure stress test.
+	img.mu.Lock()
+	img.maxBatchBlocks = 8
+	img.mu.Unlock()
+
+	now := time.Now().Truncate(time.Second)
+	dir, _, err := img.CreateDir(RootIno, "bp", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	const workers = 6
+	const perWorker = 30
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte{byte('a' + id)}, 8192)
+			for i := 0; i < perWorker; i++ {
+				name := fmt.Sprintf("w%d-f%03d", id, i)
+				fi, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+				if err != nil {
+					errCh <- fmt.Errorf("create %s: %w", name, err)
+					return
+				}
+				if _, err := img.WriteData(fi.Ino, 0, payload, now); err != nil {
+					errCh <- fmt.Errorf("write %s: %w", name, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
 }

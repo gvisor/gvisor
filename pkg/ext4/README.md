@@ -101,8 +101,8 @@ All ext4 upper images passed host `/sbin/e2fsck -fn` with **0 errors** after eve
 #### Key Findings from the Containerized Benchmark
 
 1. **Cold-start recovery scales O(1) with upper-layer size (`106 ms` vs `1,624 ms` at 19k files):** Ext4 only replays uncheckpointed JBD2 transactions and loads inodes/dentries lazily on demand, whereas `tmpfs-journal` must replay all upper-layer metadata and `AdoptExisting` every page into Go heap before container start. At 100k–500k files, this gap grows into tens of seconds and gigabytes of pinned metadata RAM.
-2. **P0 closed most of the `git clone` gap (`11.5 s` → `3.55 s`, 3.24x speedup, now 1.51x of `tmpfs-journal`) and cut `tar xf` time by ~20–23%:**
-   - Gating per-close `image.Commit()` on `CommitModePerOp`, adding shadow/frozen JBD2 commit buffers (`commitMu` decoupled from `img.mu` with asynchronous batch wakeup at `MaxBatchBlocks = 256`), raising the default page cache to 64 MiB (`16384` pages), and eliminating redundant parent-dir `ReadInode` and duplicate `UpdateInode` calls on flush removed the primary stalls.
+2. **P0 closed most of the `git clone` gap (`11.5 s` → `3.55 s`, 3.24x speedup vs. the initial spike baseline `9e08b2b58c`, now 1.51x of `tmpfs-journal`) and cut `tar xf` time by ~20–23%:**
+   - Gating per-close `image.Commit()` on `CommitModePerOp`, adding shadow/frozen JBD2 commit buffers (`commitMu` decoupled from `img.mu` with asynchronous batch wakeup at `MaxBatchBlocks = 256` and pre-op backpressure at `2 * MaxBatchBlocks`), raising the default page cache to 64 MiB (`16384` pages), and returning authoritative parent `*DiskInode` metadata from directory mutators (avoiding redundant `ReadInode` + CRC32C passes and duplicate `UpdateInode` calls on flush) removed the primary stalls.
    - Remaining gaps on heavy tree extraction (`tar xf` at 2.2x–2.75x) come from linear `O(N)` directory scans on large directories (addressed in P1 via HTree `dir_index`), per-group bitmap scans (addressed in P1 via allocation hints), and coarse `img.mu` serialization (addressed in P2).
 
 ### 2. Microbenchmarks (`go test -bench`, Xeon 2.20 GHz)
@@ -134,7 +134,7 @@ Taking this spike from prototype to a production-quality overlay upper layer bre
 3. **Eliminated redundant inode read/write churn:**
    - `SetStat` skips `syncDirtyPages()` unless `STATX_SIZE` changes and applies updates atomically via `Image.UpdateInode`.
    - `syncDirtyPages()` tracks `dirtyAtime` and skips the redundant second `UpdateInode` when `WriteData`/`Truncate` already persisted the current timestamps.
-   - Directory mutations (`OpenAt(O_CREAT)`, `MkdirAt`, `MknodAt`, `SymlinkAt`, `UnlinkAt`, `RmdirAt`) update parent directory timestamps/link counts in memory instead of triggering an extra `ReadInode` + CRC32C pass.
+   - Directory mutations (`CreateRegularFile`, `CreateDir`, `CreateNode`, `CreateSymlink`, `Link`, `Unlink`, `RemoveDir`) return authoritative updated parent `*DiskInode` metadata so the VFS layer refreshes `st_size`, `st_blocks`, `nlink`, and timestamps without an extra `ReadInode` + CRC32C pass.
 
 ### P1: Scale-Critical On-Disk Ext4 Structures
 

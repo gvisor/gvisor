@@ -173,7 +173,7 @@ func TestReadWriteAndE2fsck(t *testing.T) {
 			img := openImageFile(t, imgPath, false)
 
 			// 1. Create file, write data across multiple blocks, read back.
-			f1, err := img.CreateRegularFile(RootIno, "hello.txt", 0644, 1000, 1000, now)
+			f1, _, err := img.CreateRegularFile(RootIno, "hello.txt", 0644, 1000, 1000, now)
 			if err != nil {
 				t.Fatalf("CreateRegularFile: %v", err)
 			}
@@ -194,7 +194,7 @@ func TestReadWriteAndE2fsck(t *testing.T) {
 
 			// 2. Sparse write creating a hole and >4 non-contiguous extents
 			// (exercises depth-0 -> depth-1 extent tree promotion + checksum).
-			fFrag, err := img.CreateRegularFile(RootIno, "sparse.bin", 0600, 0, 0, now)
+			fFrag, _, err := img.CreateRegularFile(RootIno, "sparse.bin", 0600, 0, 0, now)
 			if err != nil {
 				t.Fatalf("CreateRegularFile(sparse.bin): %v", err)
 			}
@@ -250,23 +250,23 @@ func TestReadWriteAndE2fsck(t *testing.T) {
 			}
 
 			// 4. Directories, nested files, hard links, fast & slow symlinks.
-			d1, err := img.CreateDir(RootIno, "dirA", 0755, 0, 0, now)
+			d1, _, err := img.CreateDir(RootIno, "dirA", 0755, 0, 0, now)
 			if err != nil {
 				t.Fatalf("CreateDir(dirA): %v", err)
 			}
-			d2, err := img.CreateDir(RootIno, "dirB", 0755, 0, 0, now)
+			d2, _, err := img.CreateDir(RootIno, "dirB", 0755, 0, 0, now)
 			if err != nil {
 				t.Fatalf("CreateDir(dirB): %v", err)
 			}
-			if err := img.Link(d1.Ino, "hello-link", f1.Ino, now); err != nil {
+			if _, _, err := img.Link(d1.Ino, "hello-link", f1.Ino, now); err != nil {
 				t.Fatalf("Link: %v", err)
 			}
-			fastSym, err := img.CreateSymlink(d1.Ino, "fast-sym", "hello-link", 0, 0, now)
+			fastSym, _, err := img.CreateSymlink(d1.Ino, "fast-sym", "hello-link", 0, 0, now)
 			if err != nil {
 				t.Fatalf("CreateSymlink(fast): %v", err)
 			}
 			longTarget := strings.Repeat("a/b/c/", 20) + "target"
-			slowSym, err := img.CreateSymlink(d1.Ino, "slow-sym", longTarget, 0, 0, now)
+			slowSym, _, err := img.CreateSymlink(d1.Ino, "slow-sym", longTarget, 0, 0, now)
 			if err != nil {
 				t.Fatalf("CreateSymlink(slow): %v", err)
 			}
@@ -281,32 +281,32 @@ func TestReadWriteAndE2fsck(t *testing.T) {
 			if _, _, err := img.Rename(d1.Ino, "hello-link", d2.Ino, "moved-link", true, now); err != nil {
 				t.Fatalf("Rename: %v", err)
 			}
-			if _, rem, err := img.Unlink(RootIno, "hello.txt", true, now); err != nil || rem != 1 {
+			if _, rem, _, err := img.Unlink(RootIno, "hello.txt", true, now); err != nil || rem != 1 {
 				t.Fatalf("Unlink(hello.txt): rem=%d err=%v", rem, err)
 			}
 
 			// Create & remove empty directory (and reject non-empty rmdir).
-			if _, err := img.CreateDir(d2.Ino, "sub", 0755, 0, 0, now); err != nil {
+			if _, _, err := img.CreateDir(d2.Ino, "sub", 0755, 0, 0, now); err != nil {
 				t.Fatalf("CreateDir(sub): %v", err)
 			}
-			if _, err := img.RemoveDir(RootIno, "dirB", true, now); !linuxerr.Equals(linuxerr.ENOTEMPTY, err) {
+			if _, _, err := img.RemoveDir(RootIno, "dirB", true, now); !linuxerr.Equals(linuxerr.ENOTEMPTY, err) {
 				t.Fatalf("RemoveDir(non-empty) = %v, want ENOTEMPTY", err)
 			}
-			if _, err := img.RemoveDir(d2.Ino, "sub", true, now); err != nil {
+			if _, _, err := img.RemoveDir(d2.Ino, "sub", true, now); err != nil {
 				t.Fatalf("RemoveDir(sub): %v", err)
 			}
 
 			// 7. Create enough entries in dirA to force multi-block directory growth.
 			for i := 0; i < 60; i++ {
 				name := fmt.Sprintf("entry-%03d-long-filename-padding", i)
-				if _, err := img.CreateRegularFile(d1.Ino, name, 0644, 0, 0, now); err != nil {
+				if _, _, err := img.CreateRegularFile(d1.Ino, name, 0644, 0, 0, now); err != nil {
 					t.Fatalf("CreateRegularFile(%s): %v", name, err)
 				}
 			}
 			// Unlink half of them to exercise dirent coalescing and deletion.
 			for i := 0; i < 60; i += 2 {
 				name := fmt.Sprintf("entry-%03d-long-filename-padding", i)
-				if _, _, err := img.Unlink(d1.Ino, name, true, now); err != nil {
+				if _, _, _, err := img.Unlink(d1.Ino, name, true, now); err != nil {
 					t.Fatalf("Unlink(%s): %v", name, err)
 				}
 			}
@@ -342,7 +342,7 @@ func TestPureGoFormatReadWriteCore(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
 	img := openImageFile(t, imgPath, false)
-	f, err := img.CreateRegularFile(RootIno, "file.bin", 0644, 0, 0, now)
+	f, _, err := img.CreateRegularFile(RootIno, "file.bin", 0644, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile: %v", err)
 	}
@@ -364,10 +364,10 @@ func TestPureGoFormatReadWriteCore(t *testing.T) {
 	}
 
 	// Hard link on unlinked inode must fail with ENOENT.
-	if _, _, err := img.Unlink(RootIno, "file.bin", false, now); err != nil {
+	if _, _, _, err := img.Unlink(RootIno, "file.bin", false, now); err != nil {
 		t.Fatalf("Unlink: %v", err)
 	}
-	if err := img.Link(RootIno, "revive.bin", f.Ino, now); !linuxerr.Equals(linuxerr.ENOENT, err) {
+	if _, _, err := img.Link(RootIno, "revive.bin", f.Ino, now); !linuxerr.Equals(linuxerr.ENOENT, err) {
 		t.Fatalf("Link(unlinked) = %v, want ENOENT", err)
 	}
 	if err := img.FreeInode(f.Ino); err != nil {
@@ -375,7 +375,7 @@ func TestPureGoFormatReadWriteCore(t *testing.T) {
 	}
 
 	// Exceeding ext4 max file size must return EFBIG.
-	f2, err := img.CreateRegularFile(RootIno, "big.bin", 0644, 0, 0, now)
+	f2, _, err := img.CreateRegularFile(RootIno, "big.bin", 0644, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile(big.bin): %v", err)
 	}
@@ -438,7 +438,7 @@ func TestMultiLeafExtentHoleCapping(t *testing.T) {
 
 	now := time.Now().Truncate(time.Second)
 	bs := uint64(img.BlockSize())
-	f, err := img.CreateRegularFile(RootIno, "multileaf.bin", 0644, 0, 0, now)
+	f, _, err := img.CreateRegularFile(RootIno, "multileaf.bin", 0644, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateRegularFile: %v", err)
 	}
@@ -559,7 +559,7 @@ func TestMalformedStructuresNoPanic(t *testing.T) {
 	imgPath := makePureGoExt4Image(t, 16*1024*1024)
 	img := openImageFile(t, imgPath, false)
 	defer img.Close()
-	if _, err := img.CreateSymlink(RootIno, "toolong", strings.Repeat("x", linux.PATH_MAX+1), 0, 0, time.Now()); !linuxerr.Equals(linuxerr.ENAMETOOLONG, err) {
+	if _, _, err := img.CreateSymlink(RootIno, "toolong", strings.Repeat("x", linux.PATH_MAX+1), 0, 0, time.Now()); !linuxerr.Equals(linuxerr.ENAMETOOLONG, err) {
 		t.Fatalf("CreateSymlink(>PATH_MAX) = %v, want ENAMETOOLONG", err)
 	}
 }

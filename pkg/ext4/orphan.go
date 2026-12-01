@@ -108,8 +108,14 @@ func (img *Image) recoverOrphansLocked() (int, error) {
 			return recovered, fmt.Errorf("recovering orphan inode %d: %w", ino, err)
 		}
 		err = img.recoverOneOrphanLocked(ino, now)
-		if _, err := img.finishOpTxLocked(tx, err); err != nil {
+		needCommit, err := img.finishOpTxLocked(tx, err)
+		if err != nil {
 			return recovered, fmt.Errorf("recovering orphan inode %d: %w", ino, err)
+		}
+		if needCommit {
+			if err := img.commitRunningTxLocked(); err != nil {
+				return recovered, fmt.Errorf("committing orphan recovery batch after inode %d: %w", ino, err)
+			}
 		}
 		recovered++
 	}

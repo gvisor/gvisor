@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -77,7 +78,7 @@ func BenchmarkDiskBackedWrite(b *testing.B) {
 				defer img.Close()
 
 				now := time.Now()
-				di, err := img.CreateRegularFile(RootIno, "data.bin", 0644, 0, 0, now)
+				di, _, err := img.CreateRegularFile(RootIno, "data.bin", 0644, 0, 0, now)
 				if err != nil {
 					b.Fatalf("CreateRegularFile: %v", err)
 				}
@@ -123,7 +124,7 @@ func BenchmarkOverlayUpperBurst(b *testing.B) {
 			defer img.Close()
 
 			now := time.Now()
-			dir, err := img.CreateDir(RootIno, "upper", 0755, 0, 0, now)
+			dir, _, err := img.CreateDir(RootIno, "upper", 0755, 0, 0, now)
 			if err != nil {
 				b.Fatalf("CreateDir: %v", err)
 			}
@@ -132,7 +133,7 @@ func BenchmarkOverlayUpperBurst(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				name := fmt.Sprintf("f-%d", i)
-				f, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+				f, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
 				if err != nil {
 					b.Fatalf("Create: %v", err)
 				}
@@ -142,7 +143,7 @@ func BenchmarkOverlayUpperBurst(b *testing.B) {
 				if err := img.SetXattr(f.Ino, "user.overlay.origin", "test", 0, now); err != nil {
 					b.Fatalf("SetXattr: %v", err)
 				}
-				if _, _, err := img.Unlink(dir.Ino, name, true, now); err != nil {
+				if _, _, _, err := img.Unlink(dir.Ino, name, true, now); err != nil {
 					b.Fatalf("Unlink: %v", err)
 				}
 			}
@@ -176,13 +177,13 @@ func BenchmarkJBD2Recovery(b *testing.B) {
 		b.Fatalf("Open: %v", err)
 	}
 	now := time.Now()
-	dir, err := img.CreateDir(RootIno, "rec", 0755, 0, 0, now)
+	dir, _, err := img.CreateDir(RootIno, "rec", 0755, 0, 0, now)
 	if err != nil {
 		b.Fatalf("CreateDir: %v", err)
 	}
 	payload := bytes.Repeat([]byte("R"), 4096)
 	for i := 0; i < 200; i++ {
-		f, err := img.CreateRegularFile(dir.Ino, fmt.Sprintf("f-%03d", i), 0644, 0, 0, now)
+		f, _, err := img.CreateRegularFile(dir.Ino, fmt.Sprintf("f-%03d", i), 0644, 0, 0, now)
 		if err != nil {
 			b.Fatalf("Create: %v", err)
 		}
@@ -220,4 +221,59 @@ func BenchmarkJBD2Recovery(b *testing.B) {
 		b.StopTimer()
 		_ = rec.Close()
 	}
+}
+
+// BenchmarkConcurrentShadowCommits measures concurrent file creation + 4 KiB
+// writes with shadow/frozen JBD2 background commits.
+func BenchmarkConcurrentShadowCommits(b *testing.B) {
+	imgPath := makeBenchImage(b, 64*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		b.Fatalf("OpenFile: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		b.Fatalf("NewFileDevice: %v", err)
+	}
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode:     CommitModeBatched,
+		SyncMode:       SyncModeNoFsync,
+		CommitInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		dev.Close()
+		b.Fatalf("OpenWithOptions: %v", err)
+	}
+	defer img.Close()
+
+	now := time.Now()
+	dir, _, err := img.CreateDir(RootIno, "bench_conc", 0755, 0, 0, now)
+	if err != nil {
+		b.Fatalf("CreateDir: %v", err)
+	}
+	payload := bytes.Repeat([]byte("S"), 4096)
+	var seq atomic.Int64
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			id := seq.Add(1)
+			name := fmt.Sprintf("f-%d", id)
+			fi, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+			if err != nil {
+				b.Errorf("CreateRegularFile: %v", err)
+				return
+			}
+			if _, err := img.WriteData(fi.Ino, 0, payload, now); err != nil {
+				b.Errorf("WriteData: %v", err)
+				return
+			}
+			if _, _, _, err := img.Unlink(dir.Ino, name, true, now); err != nil {
+				b.Errorf("Unlink: %v", err)
+				return
+			}
+		}
+	})
+	b.StopTimer()
 }

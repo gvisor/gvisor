@@ -477,6 +477,12 @@ func (i *inode) refreshNonDataFromDisk() {
 	if err != nil {
 		return
 	}
+	i.applyDiskMeta(di)
+}
+
+// applyDiskMeta applies authoritative on-disk inode metadata to i without
+// clobbering unflushed regular-file size or dirty buffered timestamps.
+func (i *inode) applyDiskMeta(di *ext4.DiskInode) {
 	if !i.isRegular() {
 		i.dataMu.Lock()
 		i.size = di.Size
@@ -496,10 +502,8 @@ func (i *inode) refreshNonDataFromDisk() {
 		i.atime = di.Atime
 		i.mtime = di.Mtime
 		i.ctime = di.Ctime
-	} else {
-		if di.Ctime.After(i.ctime) {
-			i.ctime = di.Ctime
-		}
+	} else if di.Ctime.After(i.ctime) {
+		i.ctime = di.Ctime
 	}
 	i.mu.Unlock()
 }
@@ -557,24 +561,6 @@ func (i *inode) touchAtime(mnt *vfs.Mount) {
 	i.dirtyMeta = true
 	i.dirtyAtime = true
 	i.metaSeq++
-	i.mu.Unlock()
-}
-
-func (i *inode) touchCMtimeInMem(now time.Time, nlinkDelta int) {
-	i.mu.Lock()
-	i.mtime = now
-	i.ctime = now
-	if nlinkDelta > 0 {
-		if i.nlink >= 65000 {
-			i.nlink = 1
-		} else if i.nlink != 1 {
-			i.nlink++
-		}
-	} else if nlinkDelta < 0 {
-		if i.nlink > 2 {
-			i.nlink--
-		}
-	}
 	i.mu.Unlock()
 }
 

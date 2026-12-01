@@ -221,12 +221,10 @@ type jbd2Journal struct {
 // journalTx stages metadata block modifications for either a single operation
 // (opTx) or a compound group-committed transaction (runningTx).
 type journalTx struct {
-	seq         uint32
 	dirtyMeta   map[uint64][]byte   // fs physical block -> full block contents
 	revoked     map[uint64]bool     // freed metadata blocks requiring revoke records
 	freedBlocks map[uint64]struct{} // blocks freed in this tx (pinned until commit)
 	wroteData   bool                // true if ordered file data blocks were written
-	startBlock  uint32              // first journal block used by this tx
 }
 
 func newJournalTx() *journalTx {
@@ -306,9 +304,9 @@ func (img *Image) loadJournalLocked() (*jbd2Journal, error) {
 	}, nil
 }
 
-func (j *jbd2Journal) wrap(jblk uint32) uint32 {
-	if jblk >= j.sb.maxLen {
-		return j.sb.first + (jblk - j.sb.maxLen)
+func (jsb *jbd2Superblock) wrap(jblk uint32) uint32 {
+	if jblk >= jsb.maxLen {
+		return jsb.first + (jblk - jsb.maxLen)
 	}
 	return jblk
 }
@@ -347,14 +345,6 @@ func (jsb *jbd2Superblock) csumMetaBlock(blk []byte, csumOffset int) uint32 {
 	return crc
 }
 
-func (j *jbd2Journal) csumDataBlock(seq uint32, data []byte) uint32 {
-	return j.sb.csumDataBlock(seq, data)
-}
-
-func (j *jbd2Journal) csumMetaBlock(blk []byte, csumOffset int) uint32 {
-	return j.sb.csumMetaBlock(blk, csumOffset)
-}
-
 type parsedTxBlock struct {
 	homeBlock uint64
 	data      []byte
@@ -376,7 +366,7 @@ func (img *Image) parseDescriptorBlock(j *jbd2Journal, buf []byte, expectedSeq u
 	be := binary.BigEndian
 	if j.sb.hasCsumV3() {
 		got := be.Uint32(buf[bs-jbd2TailSize:])
-		if got != j.csumMetaBlock(buf, bs-jbd2TailSize) {
+		if got != j.sb.csumMetaBlock(buf, bs-jbd2TailSize) {
 			return false, nil
 		}
 	}
@@ -426,14 +416,14 @@ func (img *Image) parseDescriptorBlock(j *jbd2Journal, buf []byte, expectedSeq u
 		if err := j.readJBlock(img, *pos, dataBlk); err != nil {
 			return false, err
 		}
-		*pos = j.wrap(*pos + 1)
+		*pos = j.sb.wrap(*pos + 1)
 		*visited++
 
 		if flags&jbd2FlagEscape != 0 {
 			be.PutUint32(dataBlk[0:4], jbd2MagicNumber)
 		}
 		if j.sb.hasCsumV3() {
-			if j.csumDataBlock(expectedSeq, dataBlk) != tagCsum {
+			if j.sb.csumDataBlock(expectedSeq, dataBlk) != tagCsum {
 				return false, nil
 			}
 		}
@@ -452,7 +442,7 @@ func parseRevokeBlock(j *jbd2Journal, buf []byte, bs int, tx *parsedTx) bool {
 	be := binary.BigEndian
 	if j.sb.hasCsumV3() {
 		got := be.Uint32(buf[bs-jbd2TailSize:])
-		if got != j.csumMetaBlock(buf, bs-jbd2TailSize) {
+		if got != j.sb.csumMetaBlock(buf, bs-jbd2TailSize) {
 			return false
 		}
 	}
@@ -485,7 +475,7 @@ func verifyCommitBlock(j *jbd2Journal, buf []byte) bool {
 		return true
 	}
 	got := binary.BigEndian.Uint32(buf[16:20])
-	return got == j.csumMetaBlock(buf, 16)
+	return got == j.sb.csumMetaBlock(buf, 16)
 }
 
 // replayJournalLocked scans the JBD2 circular log from s_start, validates every
@@ -532,7 +522,7 @@ func (img *Image) replayJournalLocked(j *jbd2Journal) (int, error) {
 				break
 			}
 			btype := be.Uint32(buf[4:8])
-			pos = j.wrap(pos + 1)
+			pos = j.sb.wrap(pos + 1)
 			visited++
 
 			switch btype {
@@ -624,14 +614,14 @@ func (img *Image) syncIfNeeded() error {
 	return nil
 }
 
-// shadowCommitPlan captures an immutable snapshot of a frozen transaction and
-// journal ring parameters so journal/checkpoint disk I/O executes under
-// Image.commitMu without holding Image.mu.
+// shadowCommitPlan captures a snapshotted transaction and journal ring
+// parameters so journal/checkpoint disk I/O can execute under Image.commitMu
+// without holding Image.mu (or synchronously under Image.mu via commitTxLocked).
 type shadowCommitPlan struct {
+	// Snapshotted inputs populated by prepareCommitPlanLocked.
 	bs               uint32
 	blocksCount      uint64
 	physBlocks       []uint64
-	sbCopy           jbd2Superblock
 	tx               *journalTx
 	metaKeys         []uint64
 	revokeKeys       []uint64
@@ -640,9 +630,12 @@ type shadowCommitPlan struct {
 	checkpointBlocks map[uint64][]byte
 	txSeq            uint32
 	startBlock       uint32
-	endBlock         uint32
 	needSBStartWrite bool
-	writtenJBlocks   uint64
+
+	// Mutated by executeCommitPlan and published by finalizeCommitLocked.
+	sbCopy         jbd2Superblock
+	endBlock       uint32
+	writtenJBlocks uint64
 }
 
 // +checklocks:img.mu
@@ -675,17 +668,15 @@ func (img *Image) prepareCommitPlanLocked(tx *journalTx) (*shadowCommitPlan, err
 		txSeq:       j.nextSeq,
 	}
 
-	// Checkpoint when journal ring doesn't have enough room (or exceeds 75% full),
-	// skipping any blocks revoked by tx so stale metadata cannot overwrite reused blocks.
+	// Checkpoint when journal ring doesn't have enough room (or exceeds 75% full).
+	// Checkpoint every block in j.latestUncheckpted before clearing s_start = 0
+	// so a crash before tx commits leaves prior committed transactions intact;
+	// blocks freed in earlier txs were already removed from latestUncheckpted,
+	// and blocks freed in tx remain pinned in uncommittedFree until tx commits.
 	if j.uncheckptedCount > 0 && (j.freeBlocksLocked() <= needed || j.freeBlocksLocked() < maxLog/4) {
 		plan.needCheckpoint = true
 		plan.checkpointBlocks = make(map[uint64][]byte, len(j.latestUncheckpted))
-		for blk, data := range j.latestUncheckpted {
-			if tx.revoked[blk] {
-				continue
-			}
-			plan.checkpointBlocks[blk] = data
-		}
+		maps.Copy(plan.checkpointBlocks, j.latestUncheckpted)
 		plan.checkpointKeys = slices.Sorted(maps.Keys(plan.checkpointBlocks))
 		plan.startBlock = j.sb.first
 		plan.needSBStartWrite = true
@@ -697,8 +688,11 @@ func (img *Image) prepareCommitPlanLocked(tx *journalTx) (*shadowCommitPlan, err
 }
 
 // executeCommitPlan performs all JBD2 journal (and optional pre-commit
-// checkpoint) I/O using only immutable fields in plan. Caller holds commitMu
-// and need not hold img.mu.
+// checkpoint) I/O from plan and populates plan.sbCopy, plan.endBlock, and
+// plan.writtenJBlocks. Callers serialize journal I/O either by holding
+// Image.commitMu (with plan.tx frozen in Image.committingTx, without Image.mu)
+// or by holding Image.mu exclusively via commitTxLocked (CommitModePerOp /
+// mount-time recovery).
 func (img *Image) executeCommitPlan(plan *shadowCommitPlan) error {
 	bs := int(plan.bs)
 	be := binary.BigEndian
@@ -713,12 +707,6 @@ func (img *Image) executeCommitPlan(plan *shadowCommitPlan) error {
 	writeJ := func(jblk uint32, data []byte) error {
 		plan.writtenJBlocks++
 		return writeRaw(plan.physBlocks[jblk], data)
-	}
-	wrap := func(jblk uint32) uint32 {
-		if jblk >= plan.sbCopy.maxLen {
-			return plan.sbCopy.first + (jblk - plan.sbCopy.maxLen)
-		}
-		return jblk
 	}
 
 	if plan.needCheckpoint {
@@ -805,12 +793,12 @@ func (img *Image) executeCommitPlan(plan *shadowCommitPlan) error {
 		if err := writeJ(pos, descBlk); err != nil {
 			return err
 		}
-		pos = wrap(pos + 1)
+		pos = plan.sbCopy.wrap(pos + 1)
 		for _, blkData := range escapedData {
 			if err := writeJ(pos, blkData); err != nil {
 				return err
 			}
-			pos = wrap(pos + 1)
+			pos = plan.sbCopy.wrap(pos + 1)
 		}
 	}
 
@@ -835,7 +823,7 @@ func (img *Image) executeCommitPlan(plan *shadowCommitPlan) error {
 			if err := writeJ(pos, revBlk); err != nil {
 				return err
 			}
-			pos = wrap(pos + 1)
+			pos = plan.sbCopy.wrap(pos + 1)
 		}
 	}
 
@@ -857,7 +845,7 @@ func (img *Image) executeCommitPlan(plan *shadowCommitPlan) error {
 	if err := writeJ(pos, commitBlk); err != nil {
 		return err
 	}
-	pos = wrap(pos + 1)
+	pos = plan.sbCopy.wrap(pos + 1)
 
 	// Barrier 2: transaction commit record durable.
 	if err := img.syncIfNeeded(); err != nil {
@@ -893,7 +881,6 @@ func (img *Image) finalizeCommitLocked(plan *shadowCommitPlan) {
 	for blk := range plan.tx.freedBlocks {
 		delete(img.uncommittedFree, blk)
 	}
-	img.pinnedFreeCount.Store(int64(len(img.uncommittedFree)))
 }
 
 // commitTxLocked commits tx synchronously while holding img.mu (used in

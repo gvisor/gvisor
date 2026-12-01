@@ -494,3 +494,80 @@ func TestSecurityAndCoherenceRegressions(t *testing.T) {
 		t.Fatalf("non-InternalMount GetFilesystem = %v, want EPERM", err)
 	}
 }
+
+func TestMultiBlockDirectoryStatAndDirtyAtimeFlush(t *testing.T) {
+	imgPath := createExt4Image(t)
+
+	m := mountExt4(t, imgPath, false)
+	ctx := m.ctx
+	if err := m.vfsObj.MkdirAt(ctx, m.creds, m.pop("bigdir"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(bigdir): %v", err)
+	}
+	// Create enough entries to force bigdir to allocate a second 4 KiB block.
+	for i := 0; i < 200; i++ {
+		name := fmt.Sprintf("bigdir/entry-%04d-padding-filename", i)
+		fd, err := m.vfsObj.OpenAt(ctx, m.creds, m.pop(name), &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  0644,
+		})
+		if err != nil {
+			t.Fatalf("OpenAt(%s): %v", name, err)
+		}
+		fd.DecRef(ctx)
+	}
+	// Verify cached stat reflects the grown multi-block directory immediately.
+	st, err := m.vfsObj.StatAt(ctx, m.creds, m.pop("bigdir"), &vfs.StatOptions{Mask: linux.STATX_SIZE | linux.STATX_BLOCKS})
+	if err != nil {
+		t.Fatalf("StatAt(bigdir): %v", err)
+	}
+	if st.Size < 8192 {
+		t.Fatalf("grown dir st_size = %d, want >= 8192", st.Size)
+	}
+	if st.Blocks < 16 {
+		t.Fatalf("grown dir st_blocks = %d, want >= 16", st.Blocks)
+	}
+
+	// Verify syncDirtyPages persists dirtyAtime when a file is written then read
+	// before close/remount.
+	fd, err := m.vfsObj.OpenAt(ctx, m.creds, m.pop("atime_file"), &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(atime_file): %v", err)
+	}
+	if _, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte("hello-atime")), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite: %v", err)
+	}
+	// Set an explicit older atime via SetStat, then read to dirty atime again.
+	oldAtime := linux.StatxTimestamp{Sec: 1700000000, Nsec: 0}
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_ATIME, Atime: oldAtime},
+	}); err != nil {
+		t.Fatalf("SetStat(old atime): %v", err)
+	}
+	buf := make([]byte, 16)
+	if _, err := fd.PRead(ctx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{}); err != nil && err != io.EOF {
+		t.Fatalf("PRead: %v", err)
+	}
+	stBefore, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_ATIME})
+	if err != nil {
+		t.Fatalf("Stat before close: %v", err)
+	}
+	if stBefore.Atime.Sec == oldAtime.Sec {
+		t.Fatalf("expected PRead to update atime from %d", oldAtime.Sec)
+	}
+	fd.DecRef(ctx)
+	m.close()
+
+	// Remount and confirm the updated atime persisted on disk.
+	m2 := mountExt4(t, imgPath, false)
+	defer m2.close()
+	stAfter, err := m2.vfsObj.StatAt(m2.ctx, m2.creds, m2.pop("atime_file"), &vfs.StatOptions{Mask: linux.STATX_ATIME})
+	if err != nil {
+		t.Fatalf("StatAt after remount: %v", err)
+	}
+	if stAfter.Atime.Sec != stBefore.Atime.Sec {
+		t.Fatalf("atime after remount = %d, want %d", stAfter.Atime.Sec, stBefore.Atime.Sec)
+	}
+}

@@ -458,108 +458,88 @@ func (img *Image) updateDirEntryLocked(dir *DiskInode, name string, newIno uint3
 	return linuxerr.ENOENT
 }
 
-// CreateRegularFile creates a new regular file in parentIno inside a JBD2 transaction.
-func (img *Image) CreateRegularFile(parentIno uint32, name string, mode uint16, uid, gid uint32, now time.Time) (*DiskInode, error) {
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return nil, err
-	}
-	img.mu.Lock()
+// CreateRegularFile creates a new regular file in parentIno inside a JBD2
+// transaction and returns the new child and updated parent inodes.
+func (img *Image) CreateRegularFile(parentIno uint32, name string, mode uint16, uid, gid uint32, now time.Time) (child, parent *DiskInode, err error) {
 	if img.readOnly {
-		img.mu.Unlock()
-		return nil, linuxerr.EROFS
+		return nil, nil, linuxerr.EROFS
 	}
+	img.lockForMutation(true /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
-	child, err := img.createRegularFileLocked(parentIno, name, mode, uid, gid, now)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return nil, err
+	child, parent, err = img.createRegularFileLocked(parentIno, name, mode, uid, gid, now)
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
+		return nil, nil, err
 	}
-	if needCommit {
-		if err := img.Commit(); err != nil {
-			return nil, err
-		}
-	}
-	return child, nil
+	return child, parent, nil
 }
 
 // +checklocks:img.mu
-func (img *Image) createRegularFileLocked(parentIno uint32, name string, mode uint16, uid, gid uint32, now time.Time) (*DiskInode, error) {
+func (img *Image) createRegularFileLocked(parentIno uint32, name string, mode uint16, uid, gid uint32, now time.Time) (*DiskInode, *DiskInode, error) {
 	parent, err := img.readInodeLocked(parentIno)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !parent.IsDir() {
-		return nil, linuxerr.ENOTDIR
+		return nil, nil, linuxerr.ENOTDIR
 	}
 	if _, err := img.lookupInDirLocked(parent, name); err == nil {
-		return nil, linuxerr.EEXIST
+		return nil, nil, linuxerr.EEXIST
 	}
 	child, err := img.allocInodeLocked(linux.S_IFREG|(mode&07777), uid, gid, false, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := img.addDirEntryLocked(parent, name, child.Ino, FTRegFile, now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return child, nil
+	return child, parent, nil
 }
 
-// CreateDir creates a new subdirectory in parentIno inside a JBD2 transaction.
-func (img *Image) CreateDir(parentIno uint32, name string, mode uint16, uid, gid uint32, now time.Time) (*DiskInode, error) {
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return nil, err
-	}
-	img.mu.Lock()
+// CreateDir creates a new subdirectory in parentIno inside a JBD2 transaction
+// and returns the new child and updated parent inodes.
+func (img *Image) CreateDir(parentIno uint32, name string, mode uint16, uid, gid uint32, now time.Time) (child, parent *DiskInode, err error) {
 	if img.readOnly {
-		img.mu.Unlock()
-		return nil, linuxerr.EROFS
+		return nil, nil, linuxerr.EROFS
 	}
+	img.lockForMutation(true /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
-	child, err := img.createDirLocked(parentIno, name, mode, uid, gid, now)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return nil, err
+	child, parent, err = img.createDirLocked(parentIno, name, mode, uid, gid, now)
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
+		return nil, nil, err
 	}
-	if needCommit {
-		if err := img.Commit(); err != nil {
-			return nil, err
-		}
-	}
-	return child, nil
+	return child, parent, nil
 }
 
 // +checklocks:img.mu
-func (img *Image) createDirLocked(parentIno uint32, name string, mode uint16, uid, gid uint32, now time.Time) (*DiskInode, error) {
+func (img *Image) createDirLocked(parentIno uint32, name string, mode uint16, uid, gid uint32, now time.Time) (*DiskInode, *DiskInode, error) {
 	parent, err := img.readInodeLocked(parentIno)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !parent.IsDir() {
-		return nil, linuxerr.ENOTDIR
+		return nil, nil, linuxerr.ENOTDIR
 	}
 	if _, err := img.lookupInDirLocked(parent, name); err == nil {
-		return nil, linuxerr.EEXIST
+		return nil, nil, linuxerr.EEXIST
 	}
 
 	child, err := img.allocInodeLocked(linux.S_IFDIR|(mode&07777), uid, gid, true, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	child.LinksCount = 2
 
 	phys, err := img.ensureBlockLocked(child, 0, true /* isMeta */)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	bs := int(img.sb.BlockSize)
 	usable := img.dirUsableBlockSize()
@@ -569,78 +549,68 @@ func (img *Image) createDirLocked(parentIno uint32, name string, mode uint16, ui
 	writeDirEntry(buf[dotLen:], parent.Ino, usable-dotLen, "..", FTDir)
 	img.stampDirBlock(child, buf)
 	if err := img.writeMetaBlockLocked(phys, buf); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	child.Size = uint64(bs)
 	if err := img.writeInodeLocked(child); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if err := img.addDirEntryLocked(parent, name, child.Ino, FTDir, now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := img.incDirLinksLocked(parent); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	parent.Mtime = now
 	parent.Ctime = now
 	if err := img.writeInodeLocked(parent); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return child, nil
+	return child, parent, nil
 }
 
-// CreateSymlink creates a symbolic link in parentIno inside a JBD2 transaction.
-func (img *Image) CreateSymlink(parentIno uint32, name, target string, uid, gid uint32, now time.Time) (*DiskInode, error) {
+// CreateSymlink creates a symbolic link in parentIno inside a JBD2 transaction
+// and returns the new child and updated parent inodes.
+func (img *Image) CreateSymlink(parentIno uint32, name, target string, uid, gid uint32, now time.Time) (child, parent *DiskInode, err error) {
+	if img.readOnly {
+		return nil, nil, linuxerr.EROFS
+	}
 	if len(target) == 0 {
-		return nil, linuxerr.ENOENT
+		return nil, nil, linuxerr.ENOENT
 	}
 	if len(target) > linux.PATH_MAX {
-		return nil, linuxerr.ENAMETOOLONG
+		return nil, nil, linuxerr.ENAMETOOLONG
 	}
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return nil, err
-	}
-	img.mu.Lock()
-	if img.readOnly {
-		img.mu.Unlock()
-		return nil, linuxerr.EROFS
-	}
+	img.lockForMutation(true /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
-	child, err := img.createSymlinkLocked(parentIno, name, target, uid, gid, now)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return nil, err
+	child, parent, err = img.createSymlinkLocked(parentIno, name, target, uid, gid, now)
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
+		return nil, nil, err
 	}
-	if needCommit {
-		if err := img.Commit(); err != nil {
-			return nil, err
-		}
-	}
-	return child, nil
+	return child, parent, nil
 }
 
 // +checklocks:img.mu
-func (img *Image) createSymlinkLocked(parentIno uint32, name, target string, uid, gid uint32, now time.Time) (*DiskInode, error) {
+func (img *Image) createSymlinkLocked(parentIno uint32, name, target string, uid, gid uint32, now time.Time) (*DiskInode, *DiskInode, error) {
 	parent, err := img.readInodeLocked(parentIno)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !parent.IsDir() {
-		return nil, linuxerr.ENOTDIR
+		return nil, nil, linuxerr.ENOTDIR
 	}
 	if _, err := img.lookupInDirLocked(parent, name); err == nil {
-		return nil, linuxerr.EEXIST
+		return nil, nil, linuxerr.EEXIST
 	}
 
 	child, err := img.allocInodeLocked(linux.S_IFLNK|0777, uid, gid, false, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(target) <= FastSymlinkMaxLen {
 		child.Flags &^= InodeExtentsFl
@@ -649,19 +619,19 @@ func (img *Image) createSymlinkLocked(parentIno uint32, name, target string, uid
 		child.Size = uint64(len(target))
 		child.Blocks = 0
 		if err := img.writeInodeLocked(child); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	} else {
 		child.Flags |= InodeExtentsFl
 		initEmptyExtentHeader(child.Block[:], ExtentMaxInodeItems)
 		if _, err := img.writeDataLocked(child, 0, []byte(target), now); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if err := img.addDirEntryLocked(parent, name, child.Ino, FTSymlink, now); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return child, nil
+	return child, parent, nil
 }
 
 // Readlink returns the target of a symbolic link inode.
@@ -689,114 +659,99 @@ func (img *Image) Readlink(ino uint32) (string, error) {
 	return string(buf[:n]), nil
 }
 
-// Link creates a hard link to targetIno inside parentIno inside a JBD2 transaction.
-func (img *Image) Link(parentIno uint32, name string, targetIno uint32, now time.Time) error {
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return err
-	}
-	img.mu.Lock()
+// Link creates a hard link to targetIno inside parentIno inside a JBD2
+// transaction and returns the updated parent and target inodes.
+func (img *Image) Link(parentIno uint32, name string, targetIno uint32, now time.Time) (parent, target *DiskInode, err error) {
 	if img.readOnly {
-		img.mu.Unlock()
-		return linuxerr.EROFS
+		return nil, nil, linuxerr.EROFS
 	}
+	img.lockForMutation(true /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
-		return err
+		return nil, nil, err
 	}
-	err = img.linkLocked(parentIno, name, targetIno, now)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return err
+	parent, target, err = img.linkLocked(parentIno, name, targetIno, now)
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
+		return nil, nil, err
 	}
-	if needCommit {
-		return img.Commit()
-	}
-	return nil
+	return parent, target, nil
 }
 
 // +checklocks:img.mu
-func (img *Image) linkLocked(parentIno uint32, name string, targetIno uint32, now time.Time) error {
+func (img *Image) linkLocked(parentIno uint32, name string, targetIno uint32, now time.Time) (*DiskInode, *DiskInode, error) {
 	parent, err := img.readInodeLocked(parentIno)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if !parent.IsDir() {
-		return linuxerr.ENOTDIR
+		return nil, nil, linuxerr.ENOTDIR
 	}
 	target, err := img.readInodeLocked(targetIno)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if target.IsDir() {
-		return linuxerr.EPERM
+		return nil, nil, linuxerr.EPERM
 	}
 	if target.LinksCount == 0 {
-		return linuxerr.ENOENT
+		return nil, nil, linuxerr.ENOENT
 	}
 	if target.LinksCount >= maxLinks {
-		return linuxerr.EMLINK
+		return nil, nil, linuxerr.EMLINK
 	}
 	if _, err := img.lookupInDirLocked(parent, name); err == nil {
-		return linuxerr.EEXIST
+		return nil, nil, linuxerr.EEXIST
 	}
 	if err := img.addDirEntryLocked(parent, name, target.Ino, ModeToExt4FileType(target.Mode), now); err != nil {
-		return err
+		return nil, nil, err
 	}
 	target.LinksCount++
 	target.Ctime = now
-	return img.writeInodeLocked(target)
+	if err := img.writeInodeLocked(target); err != nil {
+		return nil, nil, err
+	}
+	return parent, target, nil
 }
 
-// Unlink removes a non-directory entry from parentIno inside a JBD2 transaction.
-func (img *Image) Unlink(parentIno uint32, name string, freeIfZero bool, now time.Time) (childIno uint32, remainingLinks uint16, err error) {
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return 0, 0, err
-	}
-	img.mu.Lock()
+// Unlink removes a non-directory entry from parentIno inside a JBD2 transaction
+// and returns the unlinked inode number, remaining link count, and updated parent inode.
+func (img *Image) Unlink(parentIno uint32, name string, freeIfZero bool, now time.Time) (childIno uint32, remainingLinks uint16, parent *DiskInode, err error) {
 	if img.readOnly {
-		img.mu.Unlock()
-		return 0, 0, linuxerr.EROFS
+		return 0, 0, nil, linuxerr.EROFS
 	}
+	img.lockForMutation(false /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
-	childIno, remainingLinks, err = img.unlinkLocked(parentIno, name, freeIfZero, now)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return 0, 0, err
+	childIno, remainingLinks, parent, err = img.unlinkLocked(parentIno, name, freeIfZero, now)
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
+		return 0, 0, nil, err
 	}
-	if needCommit {
-		if err := img.Commit(); err != nil {
-			return 0, 0, err
-		}
-	}
-	return childIno, remainingLinks, nil
+	return childIno, remainingLinks, parent, nil
 }
 
 // +checklocks:img.mu
-func (img *Image) unlinkLocked(parentIno uint32, name string, freeIfZero bool, now time.Time) (uint32, uint16, error) {
+func (img *Image) unlinkLocked(parentIno uint32, name string, freeIfZero bool, now time.Time) (uint32, uint16, *DiskInode, error) {
 	parent, err := img.readInodeLocked(parentIno)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	entry, err := img.lookupInDirLocked(parent, name)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	child, err := img.readInodeLocked(entry.Ino)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	if child.IsDir() {
-		return 0, 0, linuxerr.EISDIR
+		return 0, 0, nil, linuxerr.EISDIR
 	}
 	if _, err := img.removeDirEntryLocked(parent, name, now); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	if child.LinksCount > 0 {
 		child.LinksCount--
@@ -808,123 +763,102 @@ func (img *Image) unlinkLocked(parentIno uint32, name string, freeIfZero bool, n
 		} else {
 			err = img.addOrphanLocked(child)
 		}
-		return child.Ino, 0, err
+		return child.Ino, 0, parent, err
 	}
 	if err := img.writeInodeLocked(child); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
-	return child.Ino, child.LinksCount, nil
+	return child.Ino, child.LinksCount, parent, nil
 }
 
-// RemoveDir removes an empty subdirectory from parentIno inside a JBD2 transaction.
-func (img *Image) RemoveDir(parentIno uint32, name string, freeIfZero bool, now time.Time) (uint32, error) {
+// RemoveDir removes an empty subdirectory from parentIno inside a JBD2
+// transaction and returns the removed inode number and updated parent inode.
+func (img *Image) RemoveDir(parentIno uint32, name string, freeIfZero bool, now time.Time) (childIno uint32, parent *DiskInode, err error) {
+	if img.readOnly {
+		return 0, nil, linuxerr.EROFS
+	}
 	if name == "." {
-		return 0, linuxerr.EINVAL
+		return 0, nil, linuxerr.EINVAL
 	}
 	if name == ".." {
-		return 0, linuxerr.ENOTEMPTY
+		return 0, nil, linuxerr.ENOTEMPTY
 	}
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return 0, err
-	}
-	img.mu.Lock()
-	if img.readOnly {
-		img.mu.Unlock()
-		return 0, linuxerr.EROFS
-	}
+	img.lockForMutation(false /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
-		return 0, err
+		return 0, nil, err
 	}
-	childIno, err := img.removeDirLocked(parentIno, name, freeIfZero, now)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return 0, err
+	childIno, parent, err = img.removeDirLocked(parentIno, name, freeIfZero, now)
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
+		return 0, nil, err
 	}
-	if needCommit {
-		if err := img.Commit(); err != nil {
-			return 0, err
-		}
-	}
-	return childIno, nil
+	return childIno, parent, nil
 }
 
 // +checklocks:img.mu
-func (img *Image) removeDirLocked(parentIno uint32, name string, freeIfZero bool, now time.Time) (uint32, error) {
+func (img *Image) removeDirLocked(parentIno uint32, name string, freeIfZero bool, now time.Time) (uint32, *DiskInode, error) {
 	parent, err := img.readInodeLocked(parentIno)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	entry, err := img.lookupInDirLocked(parent, name)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	child, err := img.readInodeLocked(entry.Ino)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if !child.IsDir() {
-		return 0, linuxerr.ENOTDIR
+		return 0, nil, linuxerr.ENOTDIR
 	}
 	entries, err := img.readDirLocked(child)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	for _, e := range entries {
 		if e.Name != "." && e.Name != ".." {
-			return 0, linuxerr.ENOTEMPTY
+			return 0, nil, linuxerr.ENOTEMPTY
 		}
 	}
 
 	if _, err := img.removeDirEntryLocked(parent, name, now); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	img.decDirLinksLocked(parent)
 	parent.Mtime = now
 	parent.Ctime = now
 	if err := img.writeInodeLocked(parent); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
 	child.LinksCount = 0
 	child.Ctime = now
 	if freeIfZero {
-		return child.Ino, img.freeInodeLocked(child)
+		return child.Ino, parent, img.freeInodeLocked(child)
 	}
-	return child.Ino, img.addOrphanLocked(child)
+	return child.Ino, parent, img.addOrphanLocked(child)
 }
 
 // Rename moves oldParentIno/oldName to newParentIno/newName atomically inside
 // a single JBD2 transaction.
 func (img *Image) Rename(oldParentIno uint32, oldName string, newParentIno uint32, newName string, freeReplacedIfZero bool, now time.Time) (replacedIno uint32, replacedZeroLinks bool, err error) {
+	if img.readOnly {
+		return 0, false, linuxerr.EROFS
+	}
 	if oldParentIno == newParentIno && oldName == newName {
 		return 0, false, nil
 	}
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return 0, false, err
-	}
-	img.mu.Lock()
-	if img.readOnly {
-		img.mu.Unlock()
-		return 0, false, linuxerr.EROFS
-	}
+	img.lockForMutation(true /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
 		return 0, false, err
 	}
 	replacedIno, replacedZeroLinks, err = img.renameLocked(oldParentIno, oldName, newParentIno, newName, freeReplacedIfZero, now)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
 		return 0, false, err
-	}
-	if needCommit {
-		if err := img.Commit(); err != nil {
-			return 0, false, err
-		}
 	}
 	return replacedIno, replacedZeroLinks, nil
 }
@@ -1057,35 +991,23 @@ func (img *Image) renameLocked(oldParentIno uint32, oldName string, newParentIno
 // inside a single JBD2 transaction, updating ".." and parent link counts when
 // either exchanged entry is a directory moved across parents.
 func (img *Image) Exchange(oldParentIno uint32, oldName string, newParentIno uint32, newName string, now time.Time) error {
+	if img.readOnly {
+		return linuxerr.EROFS
+	}
 	if len(oldName) == 0 || len(oldName) > MaxNameLen || len(newName) == 0 || len(newName) > MaxNameLen {
 		return linuxerr.ENAMETOOLONG
 	}
 	if oldParentIno == newParentIno && oldName == newName {
 		return nil
 	}
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return err
-	}
-	img.mu.Lock()
-	if img.readOnly {
-		img.mu.Unlock()
-		return linuxerr.EROFS
-	}
+	img.lockForMutation(false /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
 		return err
 	}
 	err = img.exchangeLocked(oldParentIno, oldName, newParentIno, newName, now)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if needCommit {
-		return img.Commit()
-	}
-	return nil
+	return img.finishOpTxAndUnlock(tx, err)
 }
 
 // +checklocks:img.mu
@@ -1187,29 +1109,17 @@ func (img *Image) exchangeLocked(oldParentIno uint32, oldName string, newParentI
 // FreeInode removes an unlinked inode from the orphan list and frees all of
 // its blocks inside a JBD2 transaction.
 func (img *Image) FreeInode(ino uint32) error {
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return err
-	}
-	img.mu.Lock()
 	if img.readOnly {
-		img.mu.Unlock()
 		return linuxerr.EROFS
 	}
+	img.lockForMutation(false /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
 		return err
 	}
 	err = img.freeInodeByNumLocked(ino)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if needCommit {
-		return img.Commit()
-	}
-	return nil
+	return img.finishOpTxAndUnlock(tx, err)
 }
 
 // +checklocks:img.mu

@@ -17,7 +17,6 @@ package ext4
 import (
 	"encoding/binary"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -44,8 +43,10 @@ type OpenOptions struct {
 	// host fsync barriers (SyncModeFsync).
 	SyncMode SyncMode
 
-	// MaxBatchBlocks caps the dirty metadata blocks in a compound runningTx
-	// before auto-committing. Defaults to min(journalMax/4, 128).
+	// MaxBatchBlocks sets the dirty metadata/revoke block threshold in a compound
+	// runningTx that wakes the background committer (or commits synchronously if
+	// CommitInterval is zero). Synchronous backpressure triggers at 2*MaxBatchBlocks.
+	// Defaults to min(journalMax/4, 256) and is clamped to [1, journalMax/4].
 	MaxBatchBlocks int
 
 	// BufferCacheBlocks sets the bounded metadata buffer cache capacity in blocks.
@@ -96,10 +97,8 @@ type Image struct {
 	activeTx *journalTx // current single-operation scratch (for atomic rollback)
 	// +checklocks:mu
 	uncommittedFree map[uint64]struct{} // blocks freed in runningTx/committingTx, excluded from allocation until commit
-	// pinnedFreeCount mirrors len(uncommittedFree) for lock-free fast-path checks.
-	pinnedFreeCount atomic.Int64
 	// +checklocks:mu
-	commitErr        error
+	commitErr error
 	replayedTxs      int
 	recoveredOrphans int
 	// +checklocks:mu
@@ -174,12 +173,12 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 				return nil, err
 			}
 			img.journal = j
+			maxLog := int(j.sb.maxLen - j.sb.first)
+			maxCap := max(maxLog/4, 1)
 			if img.maxBatchBlocks <= 0 {
-				maxLog := int(j.sb.maxLen - j.sb.first)
-				img.maxBatchBlocks = min(maxLog/4, 256)
-				if img.maxBatchBlocks < 16 {
-					img.maxBatchBlocks = 16
-				}
+				img.maxBatchBlocks = min(maxCap, 256)
+			} else if img.maxBatchBlocks > maxCap {
+				img.maxBatchBlocks = maxCap
 			}
 		}
 	} else if sb.FeatureIncompat&IncompatRecover != 0 {
@@ -234,21 +233,14 @@ func (img *Image) commitLoop(interval time.Duration, stopCh, wakeCh <-chan struc
 		case <-stopCh:
 			return
 		case <-wakeCh:
-			if err := img.Commit(); err != nil {
-				img.mu.Lock()
-				if img.commitErr == nil {
-					img.commitErr = err
-				}
-				img.mu.Unlock()
-			}
 		case <-t.C:
-			if err := img.Commit(); err != nil {
-				img.mu.Lock()
-				if img.commitErr == nil {
-					img.commitErr = err
-				}
-				img.mu.Unlock()
+		}
+		if err := img.Commit(); err != nil {
+			img.mu.Lock()
+			if img.commitErr == nil {
+				img.commitErr = err
 			}
+			img.mu.Unlock()
 		}
 	}
 }
@@ -342,7 +334,8 @@ func (img *Image) Commit() error {
 // under img.mu, runs journal/checkpoint disk I/O without holding img.mu, and
 // publishes the committed state back under img.mu.
 //
-// Preconditions: img.commitMu is held; img.mu is NOT held.
+// +checklocks:img.commitMu
+// +checklocksexclude:img.mu
 func (img *Image) commitRunningTxUnderCommitMu() error {
 	img.mu.Lock()
 	if img.closed || img.readOnly {
@@ -359,20 +352,11 @@ func (img *Image) commitRunningTxUnderCommitMu() error {
 		return nil
 	}
 	tx := img.runningTx
-	if img.journal == nil {
-		err := img.commitTxLocked(tx)
-		if err == nil {
-			img.runningTx = nil
-			for blk := range tx.freedBlocks {
-				delete(img.uncommittedFree, blk)
-			}
-			img.pinnedFreeCount.Store(int64(len(img.uncommittedFree)))
-		}
-		img.mu.Unlock()
-		return err
-	}
 	plan, err := img.prepareCommitPlanLocked(tx)
 	if err != nil {
+		if img.commitErr == nil {
+			img.commitErr = err
+		}
 		img.mu.Unlock()
 		return err
 	}
@@ -453,32 +437,29 @@ func (img *Image) Close() error {
 	img.closed = true
 	firstErr := img.commitErr
 	if !img.readOnly && firstErr == nil {
-		if err := img.commitRunningTxLocked(); err != nil {
-			firstErr = err
-		}
-		if firstErr == nil {
-			if err := img.checkpointAllLocked(nil); err != nil {
-				firstErr = err
-			}
-		}
-		if firstErr == nil {
-			img.sb.WTime = uint32(time.Now().Unix())
-			img.sb.State |= StateValidFS
-			img.sb.FeatureIncompat &^= IncompatRecover
-			if err := img.writeSuperBlockRawLocked(); err != nil {
-				firstErr = err
-			}
-		}
-		if firstErr == nil {
-			if err := img.syncIfNeeded(); err != nil {
-				firstErr = err
-			}
-		}
+		firstErr = img.closeCleanLocked()
 	}
 	if err := img.dev.Close(); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
+}
+
+// +checklocks:img.mu
+func (img *Image) closeCleanLocked() error {
+	if err := img.commitRunningTxLocked(); err != nil {
+		return err
+	}
+	if err := img.checkpointAllLocked(nil); err != nil {
+		return err
+	}
+	img.sb.WTime = uint32(time.Now().Unix())
+	img.sb.State |= StateValidFS
+	img.sb.FeatureIncompat &^= IncompatRecover
+	if err := img.writeSuperBlockRawLocked(); err != nil {
+		return err
+	}
+	return img.syncIfNeeded()
 }
 
 type opTxState struct {
@@ -501,16 +482,50 @@ func (img *Image) snapshotGroupLocked(g uint32) {
 	img.activeTxGroupSnaps[g] = cp
 }
 
-// flushPinnedFreeIfNeeded commits runningTx before a new operation if freed
-// blocks pinned in uncommittedFree account for most remaining free space.
-func (img *Image) flushPinnedFreeIfNeeded() error {
-	if img.commitMode != CommitModeBatched || img.pinnedFreeCount.Load() == 0 {
-		return nil
+// lockForMutation acquires img.mu for a mutating operation. In batched mode it
+// first flushes via img.Commit() (without holding img.mu) if runningTx is at
+// the 2*maxBatchBlocks backpressure ceiling or if mayAlloc is true and blocks
+// pinned in uncommittedFree (from runningTx or committingTx) account for most
+// remaining free space.
+//
+// +checklocksacquire:img.mu
+func (img *Image) lockForMutation(mayAlloc bool) {
+	for {
+		img.mu.Lock()
+		if img.readOnly || img.closed || img.commitErr != nil || img.journal == nil || img.commitMode != CommitModeBatched {
+			return
+		}
+		needCommit := false
+		if img.runningTx != nil && len(img.runningTx.dirtyMeta)+len(img.runningTx.revoked) >= img.maxBatchBlocks*2 {
+			needCommit = true
+		} else if mayAlloc && (img.runningTx != nil || img.committingTx != nil) && len(img.uncommittedFree) > 0 && img.sb.FreeBlocksCount <= uint64(len(img.uncommittedFree))+64 {
+			needCommit = true
+		}
+		if !needCommit {
+			return
+		}
+		img.mu.Unlock()
+		if err := img.Commit(); err != nil {
+			img.mu.Lock()
+			if img.commitErr == nil {
+				img.commitErr = err
+			}
+			return
+		}
 	}
-	img.mu.Lock()
-	need := img.runningTx != nil && len(img.uncommittedFree) > 0 && img.sb.FreeBlocksCount <= uint64(len(img.uncommittedFree))+64
+}
+
+// finishOpTxAndUnlock finishes st, releases img.mu, and triggers a synchronous
+// Commit if batched backpressure requested one.
+//
+// +checklocksrelease:img.mu
+func (img *Image) finishOpTxAndUnlock(st opTxState, opErr error) error {
+	needCommit, err := img.finishOpTxLocked(st, opErr)
 	img.mu.Unlock()
-	if need {
+	if err != nil {
+		return err
+	}
+	if needCommit {
 		return img.Commit()
 	}
 	return nil
@@ -520,6 +535,9 @@ func (img *Image) flushPinnedFreeIfNeeded() error {
 func (img *Image) beginOpTxLocked() (opTxState, error) {
 	if img.activeTx != nil {
 		return opTxState{nested: true}, nil
+	}
+	if img.closed {
+		return opTxState{}, linuxerr.EIO
 	}
 	if img.commitErr != nil {
 		return opTxState{}, img.commitErr
@@ -579,7 +597,6 @@ func (img *Image) finishOpTxLocked(st opTxState, opErr error) (bool, error) {
 	for blk := range opTx.freedBlocks {
 		img.uncommittedFree[blk] = struct{}{}
 	}
-	img.pinnedFreeCount.Store(int64(len(img.uncommittedFree)))
 
 	batchSize := len(img.runningTx.dirtyMeta) + len(img.runningTx.revoked)
 	if batchSize >= img.maxBatchBlocks {
@@ -800,42 +817,26 @@ func (img *Image) readInodeLocked(ino uint32) (*DiskInode, error) {
 
 // WriteInode serializes and persists inode di inside a JBD2 transaction.
 func (img *Image) WriteInode(di *DiskInode) error {
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return err
-	}
-	img.mu.Lock()
 	if img.readOnly {
-		img.mu.Unlock()
 		return linuxerr.EROFS
 	}
+	img.lockForMutation(false /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
 		return err
 	}
 	err = img.writeInodeLocked(di)
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if needCommit {
-		return img.Commit()
-	}
-	return nil
+	return img.finishOpTxAndUnlock(tx, err)
 }
 
 // UpdateInode atomically reads inode ino, runs fn to mutate it, and writes it
 // back inside a single img.mu and JBD2 transaction critical section.
 func (img *Image) UpdateInode(ino uint32, fn func(di *DiskInode) error) (*DiskInode, error) {
-	if err := img.flushPinnedFreeIfNeeded(); err != nil {
-		return nil, err
-	}
-	img.mu.Lock()
 	if img.readOnly {
-		img.mu.Unlock()
 		return nil, linuxerr.EROFS
 	}
+	img.lockForMutation(false /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
@@ -848,15 +849,8 @@ func (img *Image) UpdateInode(ino uint32, fn func(di *DiskInode) error) (*DiskIn
 	if err == nil {
 		err = img.writeInodeLocked(di)
 	}
-	needCommit, err := img.finishOpTxLocked(tx, err)
-	img.mu.Unlock()
-	if err != nil {
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
 		return nil, err
-	}
-	if needCommit {
-		if err := img.Commit(); err != nil {
-			return nil, err
-		}
 	}
 	return di, nil
 }
