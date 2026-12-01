@@ -29,7 +29,8 @@ const (
 	dxRootOff     = 0x20
 	dxNodeOff     = 0x08
 	dxTailSize    = 8
-	dxMaxIndirect = 1 // 2-level HTree: up to ~258k leaf blocks (~25M entries)
+	dxMaxIndirect = 1          // 2-level HTree: up to ~258k leaf blocks (~25M entries)
+	dxMaxBlockNum = 0x00FFFFFF // 24-bit logical block field in dx_entry.block
 )
 
 type dxEntry struct {
@@ -43,39 +44,64 @@ type dxFrame struct {
 	buf     []byte
 	baseOff int
 	limit   uint16
-	entries []dxEntry
-	at      int // selected entry index
+	count   uint16
+	at      int // selected entry index in [0, count)
+}
+
+func (f *dxFrame) entryAt(i int) dxEntry {
+	le := binary.LittleEndian
+	if i == 0 {
+		return dxEntry{
+			hash:  0,
+			block: le.Uint32(f.buf[f.baseOff+4:f.baseOff+8]) & dxMaxBlockNum,
+		}
+	}
+	off := f.baseOff + i*8
+	return dxEntry{
+		hash:  le.Uint32(f.buf[off : off+4]),
+		block: le.Uint32(f.buf[off+4:off+8]) & dxMaxBlockNum,
+	}
+}
+
+func (f *dxFrame) decodeEntries() []dxEntry {
+	entries := make([]dxEntry, f.count)
+	for i := 0; i < int(f.count); i++ {
+		entries[i] = f.entryAt(i)
+	}
+	return entries
 }
 
 // dirHash computes Linux's ext4fs_dirhash (fs/ext4/hash.c) for name using
 // hashVersion and the superblock hash seed, returning (majorHash, minorHash).
-// Bit 0 of majorHash is always cleared because bit 0 in dx_entry.hash marks a
-// hash-collision continuation leaf.
+// Bit 0 of majorHash is cleared (reserved for hash-collision continuation) and
+// 0xfffffffe is remapped to 0xfffffffc (reserved HTree EOF cookie).
 func dirHash(name string, hashVersion uint8, seed [4]uint32, sbFlags uint32) (uint32, uint32, error) {
 	v := hashVersion
 	if sbFlags&SBFlagUnsignedDirHash != 0 && v <= DXHashTea {
 		v += 3
 	}
+	var h, m uint32
 	switch v {
 	case DXHashLegacy:
-		return dxHackHash(name, true /* signed */) &^ 1, 0, nil
+		h = dxHackHash(name, true /* signed */)
 	case DXHashLegacyUnsigned:
-		return dxHackHash(name, false /* signed */) &^ 1, 0, nil
+		h = dxHackHash(name, false /* signed */)
 	case DXHashHalfMD4:
-		h, m := dxHalfMD4Hash(name, seed, true /* signed */)
-		return h &^ 1, m, nil
+		h, m = dxHalfMD4Hash(name, seed, true /* signed */)
 	case DXHashHalfMD4Unsigned:
-		h, m := dxHalfMD4Hash(name, seed, false /* signed */)
-		return h &^ 1, m, nil
+		h, m = dxHalfMD4Hash(name, seed, false /* signed */)
 	case DXHashTea:
-		h, m := dxTeaHash(name, seed, true /* signed */)
-		return h &^ 1, m, nil
+		h, m = dxTeaHash(name, seed, true /* signed */)
 	case DXHashTeaUnsigned:
-		h, m := dxTeaHash(name, seed, false /* signed */)
-		return h &^ 1, m, nil
+		h, m = dxTeaHash(name, seed, false /* signed */)
 	default:
 		return 0, 0, errInvalid("unsupported HTree directory hash version")
 	}
+	h &^= 1
+	if h == 0xfffffffe {
+		h = 0xfffffffc
+	}
+	return h, m, nil
 }
 
 func dxHackHash(name string, signed bool) uint32 {
@@ -235,44 +261,53 @@ func dxMaxEntries(bs, baseOff int, hasCsum bool) uint16 {
 	return uint16(space / 8)
 }
 
-func dxParseEntries(sb *SuperBlock, dir *DiskInode, buf []byte, baseOff int) (limit uint16, entries []dxEntry, err error) {
+// dxVerifyHeader validates dx_countlimit (requiring limit >= 2 and
+// 1 <= count <= limit <= maxLimit) and the dx_tail CRC32C checksum in place.
+func dxVerifyHeader(sb *SuperBlock, dir *DiskInode, buf []byte, baseOff int) (limit, count uint16, err error) {
 	bs := len(buf)
 	if baseOff+8 > bs {
-		return 0, nil, errCorrupt("dx block too short")
+		return 0, 0, errCorrupt("dx block too short")
 	}
 	le := binary.LittleEndian
 	limit = le.Uint16(buf[baseOff : baseOff+2])
-	count := le.Uint16(buf[baseOff+2 : baseOff+4])
+	count = le.Uint16(buf[baseOff+2 : baseOff+4])
 	maxLimit := dxMaxEntries(bs, baseOff, sb.HasMetadataCsum())
-	if count == 0 || count > limit || limit > maxLimit {
-		return 0, nil, errCorrupt("invalid dx_countlimit")
+	if limit < 2 || count == 0 || count > limit || limit > maxLimit {
+		return 0, 0, errCorrupt("invalid dx_countlimit")
 	}
 	if sb.HasMetadataCsum() {
 		tailOff := baseOff + int(limit)*8
 		if tailOff+dxTailSize > bs {
-			return 0, nil, errCorrupt("dx_tail out of bounds")
+			return 0, 0, errCorrupt("dx_tail out of bounds")
 		}
 		entriesEnd := baseOff + int(count)*8
 		got := le.Uint32(buf[tailOff+4 : tailOff+8])
 		want := dxBlockChecksum(sb, dir.Ino, dir.Generation, buf, entriesEnd)
 		if got != want {
-			return 0, nil, errCorrupt("dx block checksum mismatch")
+			return 0, 0, errCorrupt("dx block checksum mismatch")
 		}
 	}
+	return limit, count, nil
+}
 
-	entries = make([]dxEntry, count)
-	entries[0] = dxEntry{
-		hash:  0,
-		block: le.Uint32(buf[baseOff+4 : baseOff+8]) & 0x00FFFFFF,
-	}
-	for i := uint16(1); i < count; i++ {
-		off := baseOff + int(i)*8
-		entries[i] = dxEntry{
-			hash:  le.Uint32(buf[off : off+4]),
-			block: le.Uint32(buf[off+4:off+8]) & 0x00FFFFFF,
+// dxSearchBuf binary-searches the 8-byte LE dx_entry records directly in buf
+// without allocating a slice, returning the largest index in [0, count) whose
+// hash is <= target (entry 0 has implicit hash 0).
+func dxSearchBuf(buf []byte, baseOff int, count uint16, target uint32) int {
+	le := binary.LittleEndian
+	lo, hi := 1, int(count)-1
+	res := 0
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		h := le.Uint32(buf[baseOff+mid*8 : baseOff+mid*8+4])
+		if h <= target {
+			res = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
 		}
 	}
-	return limit, entries, nil
+	return res
 }
 
 func dxWriteEntries(sb *SuperBlock, dir *DiskInode, buf []byte, baseOff int, limit uint16, entries []dxEntry) {
@@ -294,26 +329,9 @@ func dxWriteEntries(sb *SuperBlock, dir *DiskInode, buf []byte, baseOff int, lim
 	}
 }
 
-// dxSearch returns the largest index i in [0, len(entries)) with
-// entries[i].hash <= hash (entry 0 has implicit hash 0).
-func dxSearch(entries []dxEntry, hash uint32) int {
-	lo, hi := 1, len(entries)-1
-	res := 0
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		if entries[mid].hash <= hash {
-			res = mid
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
-	}
-	return res
-}
-
 // dxProbeLocked descends an HTree directory from dx_root (block 0) to the
-// target leaf logical block for name, returning the hash, root indirect_levels,
-// hashVersion, and index frames.
+// target leaf logical block for name using zero-alloc binary search on the
+// raw DX block buffers.
 //
 // +checklocks:img.mu
 func (img *Image) dxProbeLocked(dir *DiskInode, name string) (hash uint32, hashVer uint8, indirect uint8, frames []dxFrame, err error) {
@@ -345,23 +363,24 @@ func (img *Image) dxProbeLocked(dir *DiskInode, name string) (hash uint32, hashV
 		return 0, 0, 0, nil, err
 	}
 
-	limit, entries, err := dxParseEntries(img.sb, dir, rootBuf, dxRootOff)
+	limit, count, err := dxVerifyHeader(img.sb, dir, rootBuf, dxRootOff)
 	if err != nil {
 		return 0, 0, 0, nil, err
 	}
-	at := dxSearch(entries, hash)
+	frames = make([]dxFrame, 0, int(indirect)+1)
+	at := dxSearchBuf(rootBuf, dxRootOff, count, hash)
 	frames = append(frames, dxFrame{
 		lblock:  0,
 		phys:    rootPhys,
 		buf:     rootBuf,
 		baseOff: dxRootOff,
 		limit:   limit,
-		entries: entries,
+		count:   count,
 		at:      at,
 	})
 
 	if indirect == 1 {
-		nodeLBlock := entries[at].block
+		nodeLBlock := frames[0].entryAt(at).block
 		nodePhys, ok, err := img.lookupBlockLocked(dir, nodeLBlock)
 		if err != nil {
 			return 0, 0, 0, nil, err
@@ -373,18 +392,18 @@ func (img *Image) dxProbeLocked(dir *DiskInode, name string) (hash uint32, hashV
 		if err := img.readMetaBlockLocked(nodePhys, nodeBuf); err != nil {
 			return 0, 0, 0, nil, err
 		}
-		nLimit, nEntries, err := dxParseEntries(img.sb, dir, nodeBuf, dxNodeOff)
+		nLimit, nCount, err := dxVerifyHeader(img.sb, dir, nodeBuf, dxNodeOff)
 		if err != nil {
 			return 0, 0, 0, nil, err
 		}
-		nAt := dxSearch(nEntries, hash)
+		nAt := dxSearchBuf(nodeBuf, dxNodeOff, nCount, hash)
 		frames = append(frames, dxFrame{
 			lblock:  nodeLBlock,
 			phys:    nodePhys,
 			buf:     nodeBuf,
 			baseOff: dxNodeOff,
 			limit:   nLimit,
-			entries: nEntries,
+			count:   nCount,
 			at:      nAt,
 		})
 	}
@@ -398,8 +417,8 @@ func (img *Image) dxProbeLocked(dir *DiskInode, name string) (hash uint32, hashV
 func (img *Image) dxNextCollisionLeafLocked(dir *DiskInode, frames []dxFrame) (uint32, bool, error) {
 	bs := int(img.sb.BlockSize)
 	leafFrame := &frames[len(frames)-1]
-	if leafFrame.at+1 < len(leafFrame.entries) {
-		next := leafFrame.entries[leafFrame.at+1]
+	if leafFrame.at+1 < int(leafFrame.count) {
+		next := leafFrame.entryAt(leafFrame.at + 1)
 		if next.hash&1 == 0 {
 			return 0, false, nil
 		}
@@ -411,10 +430,10 @@ func (img *Image) dxNextCollisionLeafLocked(dir *DiskInode, frames []dxFrame) (u
 	}
 	// Advance to the next dx_node in dx_root if it is a continuation node.
 	rootFrame := &frames[0]
-	if rootFrame.at+1 >= len(rootFrame.entries) {
+	if rootFrame.at+1 >= int(rootFrame.count) {
 		return 0, false, nil
 	}
-	nextNode := rootFrame.entries[rootFrame.at+1]
+	nextNode := rootFrame.entryAt(rootFrame.at + 1)
 	if nextNode.hash&1 == 0 {
 		return 0, false, nil
 	}
@@ -430,7 +449,7 @@ func (img *Image) dxNextCollisionLeafLocked(dir *DiskInode, frames []dxFrame) (u
 	if err := img.readMetaBlockLocked(nodePhys, nodeBuf); err != nil {
 		return 0, false, err
 	}
-	nLimit, nEntries, err := dxParseEntries(img.sb, dir, nodeBuf, dxNodeOff)
+	nLimit, nCount, err := dxVerifyHeader(img.sb, dir, nodeBuf, dxNodeOff)
 	if err != nil {
 		return 0, false, err
 	}
@@ -440,10 +459,10 @@ func (img *Image) dxNextCollisionLeafLocked(dir *DiskInode, frames []dxFrame) (u
 		buf:     nodeBuf,
 		baseOff: dxNodeOff,
 		limit:   nLimit,
-		entries: nEntries,
+		count:   nCount,
 		at:      0,
 	}
-	return nEntries[0].block, true, nil
+	return leafFrame.entryAt(0).block, true, nil
 }
 
 // lookupInBlock scans a single linear directory block for name.
@@ -454,7 +473,7 @@ func lookupInBlock(buf []byte, lblock uint32, bs int, name string) (DirEntry, bo
 		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
 		nameLen := int(buf[off+6])
 		ft := buf[off+7]
-		if recLen < 8 || off+recLen > bs {
+		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
 			return DirEntry{}, false, errCorrupt("invalid directory entry rec_len")
 		}
 		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
@@ -507,7 +526,8 @@ func (img *Image) htreeLookupLocked(dir *DiskInode, name string) (DirEntry, erro
 	if err != nil {
 		return DirEntry{}, err
 	}
-	leafLBlock := frames[len(frames)-1].entries[frames[len(frames)-1].at].block
+	leafFrame := &frames[len(frames)-1]
+	leafLBlock := leafFrame.entryAt(leafFrame.at).block
 	buf := make([]byte, bs)
 	for {
 		phys, ok, err := img.lookupBlockLocked(dir, leafLBlock)
@@ -547,11 +567,14 @@ func tryInsertDirEntryInBlock(buf []byte, bs, usable int, childIno uint32, name 
 		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
 		nameLen := int(buf[off+6])
 		ft := buf[off+7]
-		if recLen < 8 || off+recLen > bs {
+		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
 			return false, errCorrupt("invalid directory entry rec_len")
 		}
 		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
 			break
+		}
+		if off+recLen > usable {
+			return false, errCorrupt("directory entry overlaps checksum tail")
 		}
 		if ino == 0 && recLen >= needed {
 			writeDirEntry(buf[off:], childIno, recLen, name, fileType)
@@ -587,11 +610,14 @@ func parseAllBlockEntries(buf []byte, bs, usable int) ([]rawDirEntry, error) {
 		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
 		nameLen := int(buf[off+6])
 		ft := buf[off+7]
-		if recLen < 8 || off+recLen > bs {
+		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
 			return nil, errCorrupt("invalid directory entry rec_len")
 		}
 		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
 			break
+		}
+		if off+recLen > usable {
+			return nil, errCorrupt("directory entry overlaps checksum tail")
 		}
 		if ino != 0 {
 			if 8+nameLen > recLen {
@@ -609,18 +635,22 @@ func parseAllBlockEntries(buf []byte, bs, usable int) ([]rawDirEntry, error) {
 }
 
 // +checklocks:img.mu
-func (img *Image) packDirEntries(dir *DiskInode, entries []rawDirEntry) []byte {
+func (img *Image) packDirEntries(dir *DiskInode, entries []rawDirEntry) ([]byte, error) {
 	bs := int(img.sb.BlockSize)
 	usable := img.dirUsableBlockSize()
 	buf := make([]byte, bs)
 	if len(entries) == 0 {
 		img.initEmptyDirBlock(dir, buf)
 		img.stampDirBlock(dir, buf)
-		return buf
+		return buf, nil
 	}
 	off := 0
 	for i, e := range entries {
-		recLen := dirEntryMinRecLen(len(e.name))
+		minLen := dirEntryMinRecLen(len(e.name))
+		if off+minLen > usable {
+			return nil, errCorrupt("packed directory entries exceed block capacity")
+		}
+		recLen := minLen
 		if i == len(entries)-1 {
 			recLen = usable - off
 		}
@@ -628,7 +658,29 @@ func (img *Image) packDirEntries(dir *DiskInode, entries []rawDirEntry) []byte {
 		off += recLen
 	}
 	img.stampDirBlock(dir, buf)
-	return buf
+	return buf, nil
+}
+
+// allocNextHTreeBlockLocked allocates the next logical directory block and
+// verifies it fits within the 24-bit dx_entry.block range.
+//
+// +checklocks:img.mu
+func (img *Image) allocNextHTreeBlockLocked(dir *DiskInode) (uint32, uint64, error) {
+	bs := uint64(img.sb.BlockSize)
+	if dir.Size > uint64(dxMaxBlockNum)*bs {
+		return 0, 0, linuxerr.ENOSPC
+	}
+	nextLBlock64 := (dir.Size + bs - 1) / bs
+	if nextLBlock64 > dxMaxBlockNum {
+		return 0, 0, linuxerr.ENOSPC
+	}
+	nextLBlock := uint32(nextLBlock64)
+	phys, err := img.ensureBlockLocked(dir, nextLBlock, true /* isMeta */)
+	if err != nil {
+		return 0, 0, err
+	}
+	dir.Size = (nextLBlock64 + 1) * bs
+	return nextLBlock, phys, nil
 }
 
 // convertDirToHTreeLocked promotes a single-block linear directory whose block
@@ -656,11 +708,14 @@ func (img *Image) convertDirToHTreeLocked(dir *DiskInode, blk0Phys uint64, blk0 
 		}
 	}
 
+	leafBuf, err := img.packDirEntries(dir, leafEntries)
+	if err != nil {
+		return err
+	}
 	leafPhys, err := img.ensureBlockLocked(dir, 1, true /* isMeta */)
 	if err != nil {
 		return err
 	}
-	leafBuf := img.packDirEntries(dir, leafEntries)
 	if err := img.writeMetaBlockLocked(leafPhys, leafBuf); err != nil {
 		return err
 	}
@@ -691,12 +746,6 @@ func (img *Image) convertDirToHTreeLocked(dir *DiskInode, blk0Phys uint64, blk0 
 	dir.Size = uint64(2 * bs)
 	dir.Mtime = now
 	dir.Ctime = now
-	if img.sb.FeatureCompat&CompatDirIndex == 0 {
-		img.sb.FeatureCompat |= CompatDirIndex
-		if err := img.writeSuperBlockLocked(); err != nil {
-			return err
-		}
-	}
 	return img.writeInodeLocked(dir)
 }
 
@@ -710,7 +759,7 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 		return err
 	}
 	parentFrame := &frames[len(frames)-1]
-	leafLBlock := parentFrame.entries[parentFrame.at].block
+	leafLBlock := parentFrame.entryAt(parentFrame.at).block
 	leafPhys, ok, err := img.lookupBlockLocked(dir, leafLBlock)
 	if err != nil {
 		return err
@@ -737,9 +786,36 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 		return img.writeInodeLocked(dir)
 	}
 
-	// Leaf block is full: ensure parent DX index frame has space for a new entry
-	// BEFORE splitting the leaf so we never split a leaf without an index slot.
-	if len(parentFrame.entries) >= int(parentFrame.limit) {
+	// Check whether compacting fragmented deleted slots in leafBuf makes room
+	// without splitting (also handles leaf blocks with 0 or 1 live entries).
+	entries, err := parseAllBlockEntries(leafBuf, bs, usable)
+	if err != nil {
+		return err
+	}
+	totalBytes := 0
+	for _, e := range entries {
+		totalBytes += dirEntryMinRecLen(len(e.name))
+	}
+	if totalBytes+dirEntryMinRecLen(len(name)) <= usable {
+		entries = append(entries, rawDirEntry{ino: childIno, name: name, fileType: fileType})
+		compacted, err := img.packDirEntries(dir, entries)
+		if err != nil {
+			return err
+		}
+		if err := img.writeMetaBlockLocked(leafPhys, compacted); err != nil {
+			return err
+		}
+		dir.Mtime = now
+		dir.Ctime = now
+		return img.writeInodeLocked(dir)
+	}
+	if len(entries) < 2 {
+		return errCorrupt("HTree leaf block has fewer than 2 entries and cannot fit new entry")
+	}
+
+	// Leaf block is genuinely full: ensure parent DX index frame has space for a
+	// new entry BEFORE splitting the leaf.
+	if parentFrame.count >= parentFrame.limit {
 		if err := img.dxSplitIndexLocked(dir, indirect, frames); err != nil {
 			return err
 		}
@@ -749,21 +825,30 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 			return err
 		}
 		parentFrame = &frames[len(frames)-1]
-		leafLBlock = parentFrame.entries[parentFrame.at].block
+		leafLBlock = parentFrame.entryAt(parentFrame.at).block
 		leafPhys, ok, err = img.lookupBlockLocked(dir, leafLBlock)
-		if err != nil || !ok {
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return errCorrupt("HTree leaf block missing after index split")
 		}
 		if err := img.readMetaBlockLocked(leafPhys, leafBuf); err != nil {
 			return err
 		}
+		entries, err = parseAllBlockEntries(leafBuf, bs, usable)
+		if err != nil {
+			return err
+		}
+		if len(entries) < 2 {
+			return errCorrupt("HTree leaf block has fewer than 2 entries after index split")
+		}
+		totalBytes = 0
+		for _, e := range entries {
+			totalBytes += dirEntryMinRecLen(len(e.name))
+		}
 	}
 
-	// Parse all active entries in leafBuf, compute hashes, and sort.
-	entries, err := parseAllBlockEntries(leafBuf, bs, usable)
-	if err != nil {
-		return err
-	}
 	for i := range entries {
 		h, m, err := dirHash(entries[i].name, hashVer, img.sb.HashSeed, img.sb.Flags)
 		if err != nil {
@@ -782,11 +867,7 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 		return cmp.Compare(a.name, b.name)
 	})
 
-	// Choose byte-balanced split point so both halves are non-empty and leave room.
-	totalBytes := 0
-	for _, e := range entries {
-		totalBytes += dirEntryMinRecLen(len(e.name))
-	}
+	// Choose byte-balanced split point so both halves are non-empty.
 	acc := 0
 	split := len(entries) / 2
 	for i, e := range entries {
@@ -796,7 +877,7 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 			break
 		}
 	}
-	if split <= 0 {
+	if split < 1 {
 		split = 1
 	}
 	if split >= len(entries) {
@@ -809,15 +890,19 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 		continued = 1
 	}
 
-	newLBlock := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
-	newPhys, err := img.ensureBlockLocked(dir, newLBlock, true /* isMeta */)
+	newLBlock, newPhys, err := img.allocNextHTreeBlockLocked(dir)
 	if err != nil {
 		return err
 	}
-	dir.Size = uint64(newLBlock+1) * uint64(bs)
 
-	leftBuf := img.packDirEntries(dir, entries[:split])
-	rightBuf := img.packDirEntries(dir, entries[split:])
+	leftBuf, err := img.packDirEntries(dir, entries[:split])
+	if err != nil {
+		return err
+	}
+	rightBuf, err := img.packDirEntries(dir, entries[split:])
+	if err != nil {
+		return err
+	}
 
 	// Insert the new entry into the appropriate half.
 	var okIns bool
@@ -832,22 +917,6 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 	if err != nil {
 		return err
 	}
-	if !okIns {
-		// Rare case: a single very long name didn't fit in the chosen half; place
-		// it in the right half if possible after re-splitting or retry recursively.
-		img.stampDirBlock(dir, leftBuf)
-		img.stampDirBlock(dir, rightBuf)
-		if err := img.writeMetaBlockLocked(leafPhys, leftBuf); err != nil {
-			return err
-		}
-		if err := img.writeMetaBlockLocked(newPhys, rightBuf); err != nil {
-			return err
-		}
-		if err := img.dxInsertEntryLocked(dir, parentFrame, dxEntry{hash: splitHash | continued, block: newLBlock}); err != nil {
-			return err
-		}
-		return img.htreeAddEntryLocked(dir, name, childIno, fileType, now)
-	}
 
 	img.stampDirBlock(dir, leftBuf)
 	img.stampDirBlock(dir, rightBuf)
@@ -860,6 +929,10 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 	if err := img.dxInsertEntryLocked(dir, parentFrame, dxEntry{hash: splitHash | continued, block: newLBlock}); err != nil {
 		return err
 	}
+	if !okIns {
+		// Retry on the newly split tree when a long name still did not fit in the chosen half.
+		return img.htreeAddEntryLocked(dir, name, childIno, fileType, now)
+	}
 
 	dir.Mtime = now
 	dir.Ctime = now
@@ -868,18 +941,22 @@ func (img *Image) htreeAddEntryLocked(dir *DiskInode, name string, childIno uint
 
 // +checklocks:img.mu
 func (img *Image) dxInsertEntryLocked(dir *DiskInode, frame *dxFrame, entry dxEntry) error {
+	if frame.count >= frame.limit {
+		return errCorrupt("HTree index block has no room for split entry")
+	}
+	entries := frame.decodeEntries()
 	pos := frame.at + 1
-	entries := append(frame.entries, dxEntry{})
+	entries = append(entries, dxEntry{})
 	copy(entries[pos+1:], entries[pos:])
 	entries[pos] = entry
-	frame.entries = entries
+	frame.count = uint16(len(entries))
 	dxWriteEntries(img.sb, dir, frame.buf, frame.baseOff, frame.limit, entries)
 	return img.writeMetaBlockLocked(frame.phys, frame.buf)
 }
 
 // dxSplitIndexLocked makes room in the bottom DX index frame either by
-// promoting indirect_levels 0 -> 1 (moving dx_root entries to a new dx_node
-// and splitting it) or by splitting a full dx_node and inserting into dx_root.
+// promoting indirect_levels 0 -> 1 (splitting dx_root across two dx_nodes) or
+// by splitting a full dx_node and inserting into dx_root.
 //
 // +checklocks:img.mu
 func (img *Image) dxSplitIndexLocked(dir *DiskInode, indirect uint8, frames []dxFrame) error {
@@ -897,26 +974,23 @@ func (img *Image) dxSplitIndexLocked(dir *DiskInode, indirect uint8, frames []dx
 	}
 
 	if indirect == 0 {
-		// Root (507 entries) is full: split root entries across two new dx_node
-		// blocks and upgrade dx_root to indirect_levels = 1 with 2 entries.
 		root := &frames[0]
-		mid := len(root.entries) / 2
-		leftEntries := root.entries[:mid]
-		rightEntries := root.entries[mid:]
+		if root.limit < 2 || root.count < 2 {
+			return errCorrupt("HTree dx_root cannot be split")
+		}
+		rootEntries := root.decodeEntries()
+		mid := len(rootEntries) / 2
+		leftEntries := rootEntries[:mid]
+		rightEntries := rootEntries[mid:]
 
-		leftLBlock := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
-		leftPhys, err := img.ensureBlockLocked(dir, leftLBlock, true /* isMeta */)
+		leftLBlock, leftPhys, err := img.allocNextHTreeBlockLocked(dir)
 		if err != nil {
 			return err
 		}
-		dir.Size = uint64(leftLBlock+1) * uint64(bs)
-
-		rightLBlock := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
-		rightPhys, err := img.ensureBlockLocked(dir, rightLBlock, true /* isMeta */)
+		rightLBlock, rightPhys, err := img.allocNextHTreeBlockLocked(dir)
 		if err != nil {
 			return err
 		}
-		dir.Size = uint64(rightLBlock+1) * uint64(bs)
 
 		leftBuf := initDXNodeBuf(leftEntries)
 		rightBuf := initDXNodeBuf(rightEntries)
@@ -932,6 +1006,7 @@ func (img *Image) dxSplitIndexLocked(dir *DiskInode, indirect uint8, frames []dx
 			{hash: 0, block: leftLBlock},
 			{hash: rightEntries[0].hash, block: rightLBlock},
 		}
+		root.count = 2
 		dxWriteEntries(img.sb, dir, root.buf, dxRootOff, root.limit, newRootEntries)
 		return img.writeMetaBlockLocked(root.phys, root.buf)
 	}
@@ -939,20 +1014,23 @@ func (img *Image) dxSplitIndexLocked(dir *DiskInode, indirect uint8, frames []dx
 	// indirect == 1: split the full dx_node frame and insert right sibling into dx_root.
 	root := &frames[0]
 	node := &frames[1]
-	if len(root.entries) >= int(root.limit) {
+	if root.count >= root.limit {
 		return linuxerr.ENOSPC
 	}
-	mid := len(node.entries) / 2
-	leftEntries := node.entries[:mid]
-	rightEntries := node.entries[mid:]
+	if node.count < 2 {
+		return errCorrupt("HTree dx_node cannot be split")
+	}
+	nodeEntries := node.decodeEntries()
+	mid := len(nodeEntries) / 2
+	leftEntries := nodeEntries[:mid]
+	rightEntries := nodeEntries[mid:]
 
-	rightLBlock := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
-	rightPhys, err := img.ensureBlockLocked(dir, rightLBlock, true /* isMeta */)
+	rightLBlock, rightPhys, err := img.allocNextHTreeBlockLocked(dir)
 	if err != nil {
 		return err
 	}
-	dir.Size = uint64(rightLBlock+1) * uint64(bs)
 
+	node.count = uint16(len(leftEntries))
 	dxWriteEntries(img.sb, dir, node.buf, dxNodeOff, node.limit, leftEntries)
 	if err := img.writeMetaBlockLocked(node.phys, node.buf); err != nil {
 		return err
@@ -973,7 +1051,8 @@ func (img *Image) htreeRemoveEntryLocked(dir *DiskInode, name string, now time.T
 	if err != nil {
 		return DirEntry{}, err
 	}
-	leafLBlock := frames[len(frames)-1].entries[frames[len(frames)-1].at].block
+	leafFrame := &frames[len(frames)-1]
+	leafLBlock := leafFrame.entryAt(leafFrame.at).block
 	buf := make([]byte, bs)
 
 	for {
@@ -1021,11 +1100,14 @@ func removeDirEntryFromBlock(buf []byte, lblock uint32, bs, usable int, name str
 		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
 		nameLen := int(buf[off+6])
 		ft := buf[off+7]
-		if recLen < 8 || off+recLen > bs {
+		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
 			return DirEntry{}, false, errCorrupt("invalid directory entry rec_len")
 		}
 		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
 			break
+		}
+		if off+recLen > usable {
+			return DirEntry{}, false, errCorrupt("directory entry overlaps checksum tail")
 		}
 		if ino != 0 {
 			if 8+nameLen > recLen {
@@ -1068,7 +1150,7 @@ func (img *Image) htreeUpdateEntryLocked(dir *DiskInode, name string, newIno uin
 		if err := img.readMetaBlockLocked(rootPhys, rootBuf); err != nil {
 			return err
 		}
-		limit, entries, err := dxParseEntries(img.sb, dir, rootBuf, dxRootOff)
+		limit, count, err := dxVerifyHeader(img.sb, dir, rootBuf, dxRootOff)
 		if err != nil {
 			return err
 		}
@@ -1081,7 +1163,12 @@ func (img *Image) htreeUpdateEntryLocked(dir *DiskInode, name string, newIno uin
 		}
 		binary.LittleEndian.PutUint32(rootBuf[off:off+4], newIno)
 		rootBuf[off+7] = newFileType
-		dxWriteEntries(img.sb, dir, rootBuf, dxRootOff, limit, entries)
+		if img.sb.HasMetadataCsum() {
+			tailOff := dxRootOff + int(limit)*8
+			entriesEnd := dxRootOff + int(count)*8
+			binary.LittleEndian.PutUint32(rootBuf[tailOff:tailOff+4], 0)
+			binary.LittleEndian.PutUint32(rootBuf[tailOff+4:tailOff+8], dxBlockChecksum(img.sb, dir.Ino, dir.Generation, rootBuf, entriesEnd))
+		}
 		if err := img.writeMetaBlockLocked(rootPhys, rootBuf); err != nil {
 			return err
 		}
@@ -1094,7 +1181,8 @@ func (img *Image) htreeUpdateEntryLocked(dir *DiskInode, name string, newIno uin
 	if err != nil {
 		return err
 	}
-	leafLBlock := frames[len(frames)-1].entries[frames[len(frames)-1].at].block
+	leafFrame := &frames[len(frames)-1]
+	leafLBlock := leafFrame.entryAt(leafFrame.at).block
 	buf := make([]byte, bs)
 
 	for {
@@ -1138,11 +1226,14 @@ func updateDirEntryInBlock(buf []byte, bs, usable int, name string, newIno uint3
 		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
 		nameLen := int(buf[off+6])
 		ft := buf[off+7]
-		if recLen < 8 || off+recLen > bs {
+		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
 			return false, errCorrupt("invalid directory entry rec_len")
 		}
 		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
 			break
+		}
+		if off+recLen > usable {
+			return false, errCorrupt("directory entry overlaps checksum tail")
 		}
 		if ino != 0 {
 			if 8+nameLen > recLen {

@@ -32,13 +32,6 @@ type BlockDevice interface {
 	Close() error
 }
 
-// holePuncher is an optional interface implemented by sparse-file-backed
-// BlockDevices (such as FileDevice) to reclaim host disk space for freed
-// filesystem data blocks after the freeing transaction has committed.
-type holePuncher interface {
-	PunchHole(off, length int64) error
-}
-
 // FileDevice implements BlockDevice backed by an *os.File (using pread/pwrite/fsync).
 type FileDevice struct {
 	file             *os.File

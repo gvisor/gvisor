@@ -277,3 +277,56 @@ func BenchmarkConcurrentShadowCommits(b *testing.B) {
 	})
 	b.StopTimer()
 }
+
+// BenchmarkHTreeLookupAndInsert measures HTree directory lookup latency on a
+// 2,000-entry directory.
+func BenchmarkHTreeLookupAndInsert(b *testing.B) {
+	imgPath := makeBenchImage(b, 64*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		b.Fatalf("OpenFile: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		b.Fatalf("NewFileDevice: %v", err)
+	}
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode: CommitModeBatched,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		dev.Close()
+		b.Fatalf("OpenWithOptions: %v", err)
+	}
+	defer img.Close()
+
+	now := time.Now()
+	dir, _, err := img.CreateDir(RootIno, "htree_bench", 0755, 0, 0, now)
+	if err != nil {
+		b.Fatalf("CreateDir: %v", err)
+	}
+	target, _, err := img.CreateRegularFile(RootIno, "t", 0644, 0, 0, now)
+	if err != nil {
+		b.Fatalf("CreateRegularFile: %v", err)
+	}
+	const numEntries = 2000
+	names := make([]string, numEntries)
+	for i := 0; i < numEntries; i++ {
+		names[i] = fmt.Sprintf("bench-entry-%05d", i)
+		if _, _, err := img.Link(dir.Ino, names[i], target.Ino, now); err != nil {
+			b.Fatalf("Link(%d): %v", i, err)
+		}
+	}
+	if err := img.Commit(); err != nil {
+		b.Fatalf("Commit: %v", err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := img.Lookup(dir.Ino, names[i%numEntries]); err != nil {
+			b.Fatalf("Lookup: %v", err)
+		}
+	}
+	b.StopTimer()
+}

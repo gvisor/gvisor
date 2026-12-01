@@ -174,6 +174,8 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 				}
 				img.sb = sb
 				img.groups = groups
+				img.groupBlockHint = make([]uint32, sb.GroupCount)
+				img.groupInodeHint = make([]uint32, sb.GroupCount)
 			}
 			if err := img.enableJournalForRWLocked(j); err != nil {
 				return nil, err
@@ -1210,6 +1212,8 @@ func (img *Image) freeBlockRangeLocked(startBlk uint64, count uint32, isMeta boo
 			return err
 		}
 		var groupFreed uint32
+		var runStart uint64
+		var runCount uint32
 		for i := uint64(0); i < inGroup; i++ {
 			blk := cur + i
 			if isMeta {
@@ -1223,12 +1227,26 @@ func (img *Image) freeBlockRangeLocked(startBlk uint64, count uint32, isMeta boo
 				clearBit(bm, b)
 				groupFreed++
 				if !isMeta && img.activeTx != nil {
-					img.activeTx.freedData[blk] = struct{}{}
+					if runCount == 0 {
+						runStart = blk
+						runCount = 1
+					} else if blk == runStart+uint64(runCount) {
+						runCount++
+					} else {
+						img.activeTx.freedData = append(img.activeTx.freedData, blockRange{start: runStart, count: runCount})
+						runStart = blk
+						runCount = 1
+					}
 				}
 			}
 		}
+		if runCount > 0 && img.activeTx != nil {
+			img.activeTx.freedData = append(img.activeTx.freedData, blockRange{start: runStart, count: runCount})
+		}
 		if groupFreed > 0 {
-			if bit < img.groupBlockHint[g] {
+			// In batched mode, freed blocks remain pinned in uncommittedFree until
+			// finalizeCommitLocked; rewinding here would point scans at pinned bits.
+			if (img.commitMode != CommitModeBatched || img.journal == nil) && bit < img.groupBlockHint[g] {
 				img.groupBlockHint[g] = bit
 			}
 			img.snapshotGroupLocked(g)

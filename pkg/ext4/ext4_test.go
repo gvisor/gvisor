@@ -566,7 +566,7 @@ func TestMalformedStructuresNoPanic(t *testing.T) {
 	}
 }
 
-func TestHTreeIndexedDirectoryAndTwoLevelSplit(t *testing.T) {
+func TestHTreeIndexedDirectory(t *testing.T) {
 	imgPath := makePureGoExt4Image(t, 64*1024*1024)
 	img := openImageFile(t, imgPath, false)
 
@@ -881,6 +881,61 @@ func TestExternalXattrBlockAndFree(t *testing.T) {
 		t.Fatalf("expected i_file_acl == 0 after removing all external xattrs, got %d", di2.FileACL)
 	}
 
+	// Verify fast symlink with an external xattr block still reads back cleanly
+	// via Readlink (Linux ext4_inode_is_fast_symlink subtracts ea_blocks).
+	sym, _, err := img2.CreateSymlink(RootIno, "fast_xattr_sym", "short_target", 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateSymlink: %v", err)
+	}
+	if err := img2.SetXattr(sym.Ino, "user.symbig", bigVal, 0, now); err != nil {
+		t.Fatalf("SetXattr(fast symlink): %v", err)
+	}
+	if gotTarget, err := img2.Readlink(sym.Ino); err != nil || gotTarget != "short_target" {
+		t.Fatalf("Readlink(fast symlink + external xattr) = (%q, %v), want %q", gotTarget, err, "short_target")
+	}
+	if _, _, _, err := img2.Unlink(RootIno, "fast_xattr_sym", true, now); err != nil {
+		t.Fatalf("Unlink(fast_xattr_sym): %v", err)
+	}
+
+	// Test CoW on a shared external xattr block (h_refcount == 2) between two inodes.
+	shared1, _, err := img2.CreateRegularFile(RootIno, "shared1", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(shared1): %v", err)
+	}
+	shared2, _, err := img2.CreateRegularFile(RootIno, "shared2", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(shared2): %v", err)
+	}
+	if err := img2.SetXattr(shared1.Ino, "user.shared", bigVal, 0, now); err != nil {
+		t.Fatalf("SetXattr(shared1): %v", err)
+	}
+	img2.lockForMutation(false)
+	tx, err := img2.beginOpTxLocked()
+	if err != nil {
+		img2.mu.Unlock()
+		t.Fatalf("beginOpTxLocked: %v", err)
+	}
+	shareErr := shareExternalXattrBlockLocked(img2, shared1.Ino, shared2.Ino)
+	if err := img2.finishOpTxAndUnlock(tx, shareErr); err != nil {
+		t.Fatalf("shareExternalXattrBlockLocked: %v", err)
+	}
+	// Mutating shared2 must CoW into a new block without altering shared1.
+	if err := img2.SetXattr(shared2.Ino, "user.shared", bigVal2, linux.XATTR_REPLACE, now); err != nil {
+		t.Fatalf("SetXattr(shared2 CoW): %v", err)
+	}
+	if v1, err := img2.GetXattr(shared1.Ino, "user.shared"); err != nil || v1 != bigVal {
+		t.Fatalf("shared1 xattr mutated by CoW: len=%d err=%v", len(v1), err)
+	}
+	if v2, err := img2.GetXattr(shared2.Ino, "user.shared"); err != nil || v2 != bigVal2 {
+		t.Fatalf("shared2 xattr mismatch after CoW: len=%d err=%v", len(v2), err)
+	}
+	if _, _, _, err := img2.Unlink(RootIno, "shared1", true, now); err != nil {
+		t.Fatalf("Unlink(shared1): %v", err)
+	}
+	if _, _, _, err := img2.Unlink(RootIno, "shared2", true, now); err != nil {
+		t.Fatalf("Unlink(shared2): %v", err)
+	}
+
 	// Create a second file with an external xattr block and unlink+free it.
 	f2, _, err := img2.CreateRegularFile(RootIno, "xattr_del.bin", 0644, 0, 0, now)
 	if err != nil {
@@ -899,6 +954,33 @@ func TestExternalXattrBlockAndFree(t *testing.T) {
 		t.Fatalf("Close2: %v", err)
 	}
 	runE2fsckOptional(t, imgPath)
+}
+
+// +checklocks:img.mu
+func shareExternalXattrBlockLocked(img *Image, srcIno, dstIno uint32) error {
+	src, err := img.readInodeLocked(srcIno)
+	if err != nil {
+		return err
+	}
+	dst, err := img.readInodeLocked(dstIno)
+	if err != nil {
+		return err
+	}
+	_, refcount, raw, err := img.parseExternalXattrsLocked(src)
+	if err != nil {
+		return err
+	}
+	le := binary.LittleEndian
+	le.PutUint32(raw[0x04:0x08], refcount+1)
+	if img.sb.HasMetadataCsum() {
+		le.PutUint32(raw[0x10:0x14], xattrBlockChecksum(img.sb, src.FileACL, raw))
+	}
+	if err := img.writeMetaBlockLocked(src.FileACL, raw); err != nil {
+		return err
+	}
+	dst.FileACL = src.FileACL
+	dst.AddFSBlocks(1, img.sb.BlockSize)
+	return img.writeInodeLocked(dst)
 }
 
 func TestSparsePunchHoleReclaimsHostDisk(t *testing.T) {
@@ -950,6 +1032,9 @@ func TestSparsePunchHoleReclaimsHostDisk(t *testing.T) {
 
 // +checklocks:img.mu
 func setupUnwrittenExtentLocked(img *Image, ino uint32, blocks uint32, bs uint64) error {
+	if blocks == 0 || blocks >= ExtentMaxInitLen {
+		return errInvalid("unwritten extent length out of range")
+	}
 	di, err := img.readInodeLocked(ino)
 	if err != nil {
 		return err
@@ -962,7 +1047,18 @@ func setupUnwrittenExtentLocked(img *Image, ino uint32, blocks uint32, bs uint64
 	if _, err := img.dev.WriteAt(garbage, int64(phys*bs)); err != nil {
 		return err
 	}
-	addedMeta, err := img.insertUnwrittenExtentInTreeLocked(di, 0, phys, blocks)
+	path, err := img.findExtentPathLocked(di, 0)
+	if err != nil {
+		return err
+	}
+	leafLvl := &path[len(path)-1]
+	leaves := readNodeLeaves(leafLvl.buf, leafLvl.hdr.entries)
+	leaves = append(leaves, extentLeaf{
+		logical:   0,
+		len:       uint16(blocks) + ExtentMaxInitLen,
+		physStart: phys,
+	})
+	addedMeta, err := img.replaceLeavesInPathLocked(di, path, leaves)
 	if err != nil {
 		return err
 	}
@@ -1042,4 +1138,162 @@ func TestHTreeTwoLevelPromotion(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	runE2fsckOptional(t, imgPath)
+}
+
+func TestHTreeCollisionChainAndMalformedGuards(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	img := openImageFile(t, imgPath, false)
+
+	now := time.Now().Truncate(time.Second)
+	dir, _, err := img.CreateDir(RootIno, "coll", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	f1, _, err := img.CreateRegularFile(RootIno, "t1", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(t1): %v", err)
+	}
+	f2, _, err := img.CreateRegularFile(RootIno, "t2", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(t2): %v", err)
+	}
+
+	// Build a valid 2-leaf HTree with a continuation bit (hash|1) on leaf 2
+	// where "beta" lives in the continuation leaf and "alpha" in leaf 1, then
+	// exercise lookup, update (Rename), and remove across the collision chain.
+	img.lockForMutation(true)
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		img.mu.Unlock()
+		t.Fatalf("beginOpTxLocked: %v", err)
+	}
+	setupErr := setupHTreeCollisionLocked(img, dir.Ino, RootIno, f1.Ino, f2.Ino, now)
+	if err := img.finishOpTxAndUnlock(tx, setupErr); err != nil {
+		t.Fatalf("setupHTreeCollisionLocked: %v", err)
+	}
+
+	ent, err := img.Lookup(dir.Ino, "beta")
+	if err != nil || ent.Ino != f2.Ino {
+		t.Fatalf("Lookup(beta) across collision chain = (%+v, %v), want ino=%d", ent, err, f2.Ino)
+	}
+	// Replace "beta" with "alpha" via Rename to exercise htreeUpdateEntryLocked on continuation leaf.
+	if _, _, err := img.Rename(dir.Ino, "alpha", dir.Ino, "beta", false, now); err != nil {
+		t.Fatalf("Rename across collision chain: %v", err)
+	}
+	ent, err = img.Lookup(dir.Ino, "beta")
+	if err != nil || ent.Ino != f1.Ino {
+		t.Fatalf("post-rename Lookup(beta) = (%+v, %v), want ino=%d", ent, err, f1.Ino)
+	}
+	if _, _, _, err := img.Unlink(dir.Ino, "beta", false, now); err != nil {
+		t.Fatalf("Unlink(beta) across collision chain: %v", err)
+	}
+
+	// Verify malformed extent header (eh_max > capacity or eh_max == 0) is rejected.
+	badExt := make([]byte, 60)
+	le := binary.LittleEndian
+	le.PutUint16(badExt[0:], ExtentMagic)
+	le.PutUint16(badExt[2:], 1)
+	le.PutUint16(badExt[4:], 10) // exceeds 60-byte inode block capacity
+	if _, err := parseExtentHeader(badExt); err == nil {
+		t.Fatalf("expected error for eh_max exceeding buffer capacity")
+	}
+	le.PutUint16(badExt[2:], 0)
+	le.PutUint16(badExt[4:], 0) // eh_max == 0
+	if _, err := parseExtentHeader(badExt); err == nil {
+		t.Fatalf("expected error for eh_max == 0")
+	}
+
+	// Verify malformed dx_countlimit (limit == 1) is rejected without panic.
+	badDX := make([]byte, img.BlockSize())
+	le.PutUint16(badDX[dxRootOff:], 1)   // limit == 1 (< 2)
+	le.PutUint16(badDX[dxRootOff+2:], 1) // count == 1
+	diDir, err := img.ReadInode(dir.Ino)
+	if err != nil {
+		t.Fatalf("ReadInode: %v", err)
+	}
+	sb := img.SuperBlock()
+	if _, _, err := dxVerifyHeader(&sb, diDir, badDX, dxRootOff); err == nil {
+		t.Fatalf("expected error for dx_countlimit.limit == 1")
+	}
+
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
+// +checklocks:img.mu
+func setupHTreeCollisionLocked(img *Image, dirIno, parentIno, ino1, ino2 uint32, now time.Time) error {
+	dir, err := img.readInodeLocked(dirIno)
+	if err != nil {
+		return err
+	}
+	d1, err := img.readInodeLocked(ino1)
+	if err != nil {
+		return err
+	}
+	d2, err := img.readInodeLocked(ino2)
+	if err != nil {
+		return err
+	}
+	bs := int(img.sb.BlockSize)
+	hBeta, _, err := dirHash("beta", DXHashHalfMD4, img.sb.HashSeed, img.sb.Flags)
+	if err != nil {
+		return err
+	}
+	p0, ok, err := img.lookupBlockLocked(dir, 0)
+	if err != nil || !ok {
+		return fmt.Errorf("lookup block 0: ok=%v err=%v", ok, err)
+	}
+	p1, err := img.ensureBlockLocked(dir, 1, true)
+	if err != nil {
+		return err
+	}
+	p2, err := img.ensureBlockLocked(dir, 2, true)
+	if err != nil {
+		return err
+	}
+	leaf1, err := img.packDirEntries(dir, []rawDirEntry{{ino: ino1, name: "alpha", fileType: FTRegFile}})
+	if err != nil {
+		return err
+	}
+	leaf2, err := img.packDirEntries(dir, []rawDirEntry{{ino: ino2, name: "beta", fileType: FTRegFile}})
+	if err != nil {
+		return err
+	}
+	if err := img.writeMetaBlockLocked(p1, leaf1); err != nil {
+		return err
+	}
+	if err := img.writeMetaBlockLocked(p2, leaf2); err != nil {
+		return err
+	}
+
+	rootBuf := make([]byte, bs)
+	dotLen := dirEntryMinRecLen(1)
+	writeDirEntry(rootBuf[0:], dir.Ino, dotLen, ".", FTDir)
+	writeDirEntry(rootBuf[dotLen:], parentIno, bs-dotLen, "..", FTDir)
+	rootBuf[dxRootInfoOff+4] = DXHashHalfMD4
+	rootBuf[dxRootInfoOff+5] = 8
+	rootBuf[dxRootInfoOff+6] = 0
+	rootLimit := dxMaxEntries(bs, dxRootOff, img.sb.HasMetadataCsum())
+	dxWriteEntries(img.sb, dir, rootBuf, dxRootOff, rootLimit, []dxEntry{
+		{hash: 0, block: 1},
+		{hash: hBeta | 1, block: 2},
+	})
+	if err := img.writeMetaBlockLocked(p0, rootBuf); err != nil {
+		return err
+	}
+	d1.LinksCount++
+	if err := img.writeInodeLocked(d1); err != nil {
+		return err
+	}
+	d2.LinksCount++
+	if err := img.writeInodeLocked(d2); err != nil {
+		return err
+	}
+	dir.Flags |= InodeIndexFl
+	dir.Size = uint64(3 * bs)
+	dir.Mtime = now
+	dir.Ctime = now
+	return img.writeInodeLocked(dir)
 }

@@ -683,6 +683,7 @@ func (i *inode) setXattr(ctx context.Context, d *dentry, creds *auth.Credentials
 	}
 	i.ctime = now
 	i.mu.Unlock()
+	i.refreshNonDataFromDisk()
 	d.InotifyWithParent(ctx, linux.IN_ATTRIB, 0, vfs.InodeEvent)
 	return nil
 }
@@ -716,6 +717,7 @@ func (i *inode) removeXattr(ctx context.Context, d *dentry, creds *auth.Credenti
 	}
 	i.ctime = now
 	i.mu.Unlock()
+	i.refreshNonDataFromDisk()
 	d.InotifyWithParent(ctx, linux.IN_ATTRIB, 0, vfs.InodeEvent)
 	return nil
 }

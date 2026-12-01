@@ -566,7 +566,13 @@ func (img *Image) Readlink(ino uint32) (string, error) {
 	if !di.IsSymlink() {
 		return "", linuxerr.EINVAL
 	}
-	if !di.UsesExtents() && di.Blocks == 0 && di.Size <= FastSymlinkMaxLen {
+	// Match Linux fs/ext4/inode.c:ext4_inode_is_fast_symlink(): subtract any
+	// external xattr block (i_file_acl) before checking for zero data blocks.
+	var eaSectors uint64
+	if di.FileACL != 0 {
+		eaSectors = uint64(img.sb.BlockSize / 512)
+	}
+	if !di.UsesExtents() && di.Sectors(img.sb.BlockSize) <= eaSectors && di.Size <= FastSymlinkMaxLen {
 		return string(di.Block[:di.Size]), nil
 	}
 	if di.Size > linux.PATH_MAX {
