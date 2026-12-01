@@ -563,12 +563,13 @@ func (c *Container) finishSubcontainerStart(kernelStarted bool) error {
 	root, err := Load(c.Saver.RootDir, FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID}, LoadOpts{Exact: true, SkipCheck: true})
 	if err == nil {
 		defer func() { _ = root.Saver.close() }()
-		err = root.modify(func() error {
-			if kernelStarted {
-				return root.Sandbox.RestoreAppCPULimit()
-			}
-			return root.Sandbox.MarkCreated()
-		})
+		if kernelStarted {
+			err = root.restoreAppCPULimit()
+		} else {
+			err = root.modify(func() error {
+				return root.Sandbox.MarkCreated()
+			})
+		}
 	}
 	if !kernelStarted && errors.Is(err, os.ErrNotExist) {
 		// The sandbox was deleted before creation finished.
@@ -578,6 +579,19 @@ func (c *Container) finishSubcontainerStart(kernelStarted bool) error {
 		return c.Sandbox.DestroyOverCPULimit(fmt.Errorf("cannot apply the application CPU limit for sandbox %q: %w", c.Sandbox.ID, err))
 	}
 	return nil
+}
+
+// restoreAppCPULimit applies the latest saved CPU limit under the root
+// state-file lock. The change affects only the sandbox cgroup.
+func (c *Container) restoreAppCPULimit() error {
+	if err := c.Saver.lock(); err != nil {
+		return err
+	}
+	defer c.Saver.UnlockOrDie()
+	if err := c.reloadLocked(); err != nil {
+		return err
+	}
+	return c.Sandbox.RestoreAppCPULimit()
 }
 
 // Restore takes a container and replaces its kernel and file system
