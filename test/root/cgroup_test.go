@@ -742,6 +742,78 @@ func pidCgroupPath(pid int, controller string) (string, error) {
 	return "", fmt.Errorf("no %q cgroup for pid %d", controller, pid)
 }
 
+// TestCgroupDevicesLogToDevice checks that the log files of runsc can be device
+// files. With systemd cgroups and with cgroup v1, runsc joins the sandbox
+// cgroup to start the sandbox processes.
+func TestCgroupDevicesLogToDevice(t *testing.T) {
+	conf := postureConfig(t)
+	runsc, err := dockerutil.RuntimePath()
+	if err != nil {
+		t.Fatalf("Cannot find the runsc binary: %v", err)
+	}
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "log-to-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	// The log file is a device file for /dev/random (1:8), which the spec
+	// does not list, so the sandbox device cgroup does not allow it.
+	logDev := filepath.Join(dir, "random")
+	if err := unix.Mknod(logDev, unix.S_IFCHR|0666, int(unix.Mkdev(1, 8))); err != nil {
+		t.Fatalf("Mknod(%q): %v", logDev, err)
+	}
+	f, err := os.OpenFile(logDev, os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("Cannot open device file %q outside the sandbox cgroup: %v", logDev, err)
+	}
+	f.Close()
+
+	for _, tc := range []struct {
+		name    string
+		systemd bool
+	}{
+		{name: "cgroupfs"},
+		{name: "systemd", systemd: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.systemd {
+				if _, err := os.Stat("/run/systemd/system"); err != nil {
+					t.Skipf("systemd is not running: %v", err)
+				}
+			}
+			rootDir, cleanupRoot, err := testutil.SetupRootDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanupRoot()
+			id := testutil.RandomContainerID()
+			cgroupsPath := "/runsc-test-" + id
+			args := []string{"--root", rootDir, "--network=none", "--platform=" + conf.Platform}
+			if tc.systemd {
+				cgroupsPath = "system.slice:runsc-test:" + id
+				args = append(args, "--systemd-cgroup")
+			}
+			spec := testutil.NewSpecWithArgs("true")
+			// The default bind mount of the test temporary directory makes
+			// the sandbox fail to start in this test, and the container
+			// needs no writable directory, so keep only the /etc mount.
+			spec.Mounts = spec.Mounts[:1]
+			spec.Linux = &specs.Linux{CgroupsPath: cgroupsPath}
+
+			bundleDir, cleanupBundle, err := testutil.SetupBundleDir(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanupBundle()
+			defer exec.Command(runsc, append(slices.Clone(args), "delete", "--force", id)...).Run()
+			args = append(args, "--log="+logDev, "--debug", "--debug-log="+logDev, "--panic-log="+logDev, "run", "--bundle", bundleDir, id)
+			if out, err := exec.Command(runsc, args...).CombinedOutput(); err != nil {
+				t.Errorf("runsc run: %v, output: %q", err, out)
+			}
+		})
+	}
+}
+
 // TestCgroupParent sets the "CgroupParent" option and checks that the child and
 // parent's cgroups are created correctly relative to each other.
 func TestCgroupParent(t *testing.T) {

@@ -304,6 +304,10 @@ type Args struct {
 	// Spec is the OCI spec that describes the container.
 	Spec *specs.Spec
 
+	// Donations holds the files to donate to the sandbox process. It must be
+	// set, and must already hold the log files that DonateLogFiles opens.
+	Donations *donation.Agency
+
 	// NvidiaDriverVersion is the NVIDIA driver ABI version for nvproxy, or
 	// empty if nvproxy is disabled.
 	NvidiaDriverVersion string
@@ -1140,6 +1144,46 @@ const sentryExeFD = 3
 
 // LINT.ThenChange(../prewarmer/prewarmer.c)
 
+// logFileOpts returns the options for the log files of the sandbox process.
+func logFileOpts(conf *config.Config, spec *specs.Spec, id string, startTime time.Time) *specutils.LogFileOpts {
+	return &specutils.LogFileOpts{
+		SandboxID: id,
+		CID:       id,
+		Command:   "boot",
+		Timestamp: startTime,
+		Test:      specutils.TestName(conf, spec),
+	}
+}
+
+// DonateLogFiles opens the log files of the sandbox process with the given ID
+// and donates them to donations.
+func DonateLogFiles(conf *config.Config, spec *specs.Spec, id string, donations *donation.Agency) error {
+	if err := donations.DonateLogFile("log-fd", conf.LogFilename, os.O_CREATE|os.O_WRONLY|os.O_APPEND, &log.DefaultFileOpts{}); err != nil {
+		return fmt.Errorf("failed to open or donate log file %q: %w", conf.LogFilename, err)
+	}
+	lfOpts := logFileOpts(conf, spec, id, starttime.Get())
+	if specutils.IsDebugCommand(conf, "boot") {
+		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
+			return fmt.Errorf("donating debug log file: %w", err)
+		}
+	}
+	lfOpts.Command = "panic"
+	if err := donations.DonateDebugLogFile("panic-log-fd", conf.PanicLog, lfOpts); err != nil {
+		return fmt.Errorf("donating panic log file: %w", err)
+	}
+	covFilename := conf.CoverageReport
+	if covFilename == "" {
+		covFilename = os.Getenv("GO_COVERAGE_FILE")
+	}
+	if covFilename != "" && coverage.Available() {
+		lfOpts.Command = "cov"
+		if err := donations.DonateDebugLogFile("coverage-fd", covFilename, lfOpts); err != nil {
+			return fmt.Errorf("donating coverage log file: %w", err)
+		}
+	}
+	return nil
+}
+
 // createSandboxProcess starts the sandbox as a subprocess by running the "boot"
 // command, passing in the bundle dir.
 func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
@@ -1148,7 +1192,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}
 
-	donations := donation.Agency{}
+	donations := args.Donations
 	defer donations.Close()
 
 	// pgalloc.MemoryFile (which provides application memory) sometimes briefly
@@ -1173,41 +1217,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		}
 	}
 
+	lfOpts := logFileOpts(conf, args.Spec, s.ID, s.StartTime)
+
 	//
 	// These flags must come BEFORE the "boot" command in cmd.Args.
 	//
-
-	// Open the log files to pass to the sandbox as FDs.
-	if err := donations.DonateLogFile("log-fd", conf.LogFilename, os.O_CREATE|os.O_WRONLY|os.O_APPEND, &log.DefaultFileOpts{}); err != nil {
-		return fmt.Errorf("failed to opening or donating log file %q: %w", conf.LogFilename, err)
-	}
-	lfOpts := &specutils.LogFileOpts{
-		SandboxID: s.ID,
-		CID:       s.ID,
-		Command:   "boot",
-		Timestamp: s.StartTime,
-		Test:      specutils.TestName(conf, args.Spec),
-	}
-	if specutils.IsDebugCommand(conf, "boot") {
-		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
-			return fmt.Errorf("donating debug log file: %w", err)
-		}
-	}
-	lfOpts.Command = "panic"
-	if err := donations.DonateDebugLogFile("panic-log-fd", conf.PanicLog, lfOpts); err != nil {
-		return fmt.Errorf("donating panic log file: %w", err)
-	}
-	covFilename := conf.CoverageReport
-	if covFilename == "" {
-		covFilename = os.Getenv("GO_COVERAGE_FILE")
-	}
-	if covFilename != "" && coverage.Available() {
-		lfOpts.Command = "cov"
-		if err := donations.DonateDebugLogFile("coverage-fd", covFilename, lfOpts); err != nil {
-			return fmt.Errorf("donating coverage log file: %w", err)
-		}
-	}
-	lfOpts.Command = "boot" // Revert command to "boot".
 
 	sentryBin := sentryBinary(conf)
 	// runsc cannot tell whether the Sentry sidecar uses cgo, so assume it
@@ -1287,7 +1301,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	if err := donations.DonateLogFile("user-log-fd", args.UserLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, lfOpts); err != nil {
 		return err
 	}
-	if err := profile.DonateProfileFDs(conf, &donations, false /* isGofer */, lfOpts); err != nil {
+	if err := profile.DonateProfileFDs(conf, donations, false /* isGofer */, lfOpts); err != nil {
 		return fmt.Errorf("donating profile FDs: %w", err)
 	}
 	if err := donations.DonateLogFile("final-metrics-log-fd", conf.FinalMetricsLog, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, lfOpts); err != nil {
@@ -1340,10 +1354,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		donations.DonateAndClose("fs-restore-fds", files...)
 	}
 
-	if err := s.maybeConfigureSandboxProcessForWorkloadTriggerSave(conf, args, cmd, &donations); err != nil {
+	if err := s.maybeConfigureSandboxProcessForWorkloadTriggerSave(conf, args, cmd, donations); err != nil {
 		return err
 	}
-	if err := s.maybeConfigureSandboxProcessForWorkloadTriggerFSSave(conf, args, cmd, &donations); err != nil {
+	if err := s.maybeConfigureSandboxProcessForWorkloadTriggerFSSave(conf, args, cmd, donations); err != nil {
 		return err
 	}
 
@@ -1412,7 +1426,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 				} else {
 					setUserMappings = true
 				}
-				syncFile, err := ConfigureCmdForRootless(cmd, &donations)
+				syncFile, err := ConfigureCmdForRootless(cmd, donations)
 				if err != nil {
 					return err
 				}
@@ -1447,7 +1461,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		} else if specutils.HasCapabilities(capability.CAP_SYS_ADMIN) || rootlessEUID {
 			log.Infof("Sandbox will be started in minimal chroot")
 			cmd.Args = append(cmd.Args, "--setup-root")
-			if err := donateProcUmounter(conf, &donations); err != nil {
+			if err := donateProcUmounter(conf, donations); err != nil {
 				return err
 			}
 		} else {
@@ -1463,7 +1477,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			log.Infof("Sandbox will be started in new user namespace")
 			nss = append(nss, specs.LinuxNamespace{Type: specs.UserNamespace})
 			cmd.Args = append(cmd.Args, "--setup-root")
-			if err := donateProcUmounter(conf, &donations); err != nil {
+			if err := donateProcUmounter(conf, donations); err != nil {
 				return err
 			}
 

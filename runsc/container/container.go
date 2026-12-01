@@ -457,6 +457,20 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			return parentCgroup, fmt.Errorf("failed to get Nvidia driver version: %w", err)
 		}
 	}
+	// runsc may join the sandbox cgroup below. The device cgroup checks
+	// device files when they are opened, so open the log files first,
+	// outside the device rules of the sandbox.
+	var goferDonations, sandboxDonations donation.Agency
+	defer goferDonations.Close()
+	defer sandboxDonations.Close()
+	if !args.NoRootContainer {
+		if err := c.donateGoferLogFiles(conf, &goferDonations); err != nil {
+			return parentCgroup, fmt.Errorf("opening gofer log files: %w", err)
+		}
+	}
+	if err := sandbox.DonateLogFiles(conf, args.Spec, sandboxID, &sandboxDonations); err != nil {
+		return parentCgroup, fmt.Errorf("opening sandbox log files: %w", err)
+	}
 	if err := cgroup.RunInCgroup(containerCgroup, func(cloneIntoCgroupFD *os.File) error {
 		if cgroup.IsOnlyV2() {
 			hostsettings.ReportCgroupNSDelegate(conf, cgroup.HasNSDelegate())
@@ -479,7 +493,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			mountsFile      *os.File
 		)
 		if !args.NoRootContainer {
-			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits)
+			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, &goferDonations, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits)
 			if err != nil {
 				return fmt.Errorf("cannot create gofer process: %w", err)
 			}
@@ -490,6 +504,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 		sandArgs := &sandbox.Args{
 			ID:                  sandboxID,
 			Spec:                args.Spec,
+			Donations:           &sandboxDonations,
 			BundleDir:           args.BundleDir,
 			ConsoleSocket:       args.ConsoleSocket,
 			UserLog:             args.UserLog,
@@ -649,6 +664,14 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 		if root, loadErr := Load(c.Saver.RootDir, FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID}, LoadOpts{Exact: true, SkipCheck: true, ReadOnly: true}); loadErr == nil {
 			cpuLimits = root.Sandbox.CPULimits
 		}
+		// runsc may join the sandbox cgroup below. The device cgroup checks
+		// device files when they are opened, so open the log files first,
+		// outside the device rules of the sandbox.
+		var goferDonations donation.Agency
+		defer goferDonations.Close()
+		if err := c.donateGoferLogFiles(conf, &goferDonations); err != nil {
+			return fmt.Errorf("opening gofer log files: %w", err)
+		}
 		err = cgroup.RunInCgroup(c.Sandbox.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
 			if err := allowDevices(conf, c.Sandbox.CgroupJSON.Cgroup, c.Spec); err != nil {
 				return err
@@ -660,7 +683,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 				return fmt.Errorf("cannot copy spec file: %w", err)
 			}
 			defer specFile.Close()
-			goferFiles, goferFilestores, devIOFile, mountsFile, err := c.createGoferProcess(conf, specFile, c.Sandbox.MountHints, false /* attached */, cloneIntoCgroupFD, c.Sandbox.CgroupJSON.Cgroup, cpuLimits)
+			goferFiles, goferFilestores, devIOFile, mountsFile, err := c.createGoferProcess(conf, &goferDonations, specFile, c.Sandbox.MountHints, false /* attached */, cloneIntoCgroupFD, c.Sandbox.CgroupJSON.Cgroup, cpuLimits)
 			if err != nil {
 				return err
 			}
@@ -1781,12 +1804,47 @@ func goferEnv(conf *config.Config, environ []string, gomaxprocs int) []string {
 	return append(env, godebug, "GOMAXPROCS="+strconv.Itoa(gomaxprocs))
 }
 
+// goferLogFileOpts returns the options for the log files of the gofer.
+func (c *Container) goferLogFileOpts(conf *config.Config) *specutils.LogFileOpts {
+	// The startTime here can mean one of two things:
+	// - If this is the first gofer started at the same time as the sandbox,
+	//   then this starttime will exactly match the one used by the sandbox
+	//   itself (i.e. `Sandbox.StartTime`). This is desirable, such that the
+	//   first gofer's log filename will have the exact same timestamp as
+	//   the sandbox's log filename timestamp.
+	// - If this is not the first gofer, then this starttime will be later
+	//   than the sandbox start time; this is desirable such that we can
+	//   distinguish the gofer log filenames between each other.
+	// In either case, `starttime.Get` gets us the timestamp we want.
+	return &specutils.LogFileOpts{
+		SandboxID: c.sandboxID(),
+		CID:       c.ID,
+		Command:   "gofer",
+		Timestamp: starttime.Get(),
+		Test:      specutils.TestName(conf, c.Spec),
+	}
+}
+
+// donateGoferLogFiles opens the log files of the gofer and donates them to
+// donations.
+func (c *Container) donateGoferLogFiles(conf *config.Config, donations *donation.Agency) error {
+	if err := donations.DonateLogFile("log-fd", conf.LogFilename, os.O_CREATE|os.O_WRONLY|os.O_APPEND, &log.DefaultFileOpts{}); err != nil {
+		return err
+	}
+	if specutils.IsDebugCommand(conf, "gofer") {
+		return donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, c.goferLogFileOpts(conf))
+	}
+	return nil
+}
+
 // createGoferProcess returns an IO file list and a mounts file on success.
 // The IO file list consists of image files and/or socket files to connect to
 // a gofer endpoint for the mount points using Gofers. The mounts file is the
 // file to read list of mounts after they have been resolved (direct paths,
 // no symlinks), and will be nil if there is no cleaning required for mounts.
-func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, mountHints *sentryapi.PodMountHints, attached bool, cloneIntoCgroupFD *os.File, cg cgroup.Cgroup, cpuLimits *sandbox.CPULimits) ([]*os.File, []*os.File, *os.File, *os.File, error) {
+// donations holds the files to donate to the gofer. It must already hold the
+// log files that donateGoferLogFiles opens.
+func (c *Container) createGoferProcess(conf *config.Config, donations *donation.Agency, specFile *os.File, mountHints *sentryapi.PodMountHints, attached bool, cloneIntoCgroupFD *os.File, cg cgroup.Cgroup, cpuLimits *sandbox.CPULimits) ([]*os.File, []*os.File, *os.File, *os.File, error) {
 	rootfsHint, err := sentryapi.NewRootfsHint(c.Spec)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("error creating rootfs hint: %w", err)
@@ -1839,36 +1897,8 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		return nil, nil, nil, nil, fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}
 
-	donations := donation.Agency{}
 	defer donations.Close()
-
-	if err := donations.DonateLogFile("log-fd", conf.LogFilename, os.O_CREATE|os.O_WRONLY|os.O_APPEND, &log.DefaultFileOpts{}); err != nil {
-		return nil, nil, nil, nil, err
-	}
-
-	// The startTime here can mean one of two things:
-	// - If this is the first gofer started at the same time as the sandbox,
-	//   then this starttime will exactly match the one used by the sandbox
-	//   itself (i.e. `Sandbox.StartTime`). This is desirable, such that the
-	//   first gofer's log filename will have the exact same timestamp as
-	//   the sandbox's log filename timestamp.
-	// - If this is not the first gofer, then this starttime will be later
-	//   than the sandbox start time; this is desirable such that we can
-	//   distinguish the gofer log filenames between each other.
-	// In either case, `starttime.Get` gets us the timestamp we want.
-	lfOpts := &specutils.LogFileOpts{
-		SandboxID: c.sandboxID(),
-		CID:       c.ID,
-		Command:   "gofer",
-		Timestamp: starttime.Get(),
-		Test:      specutils.TestName(conf, c.Spec),
-	}
-
-	if specutils.IsDebugCommand(conf, "gofer") {
-		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
-			return nil, nil, nil, nil, err
-		}
-	}
+	lfOpts := c.goferLogFileOpts(conf)
 
 	// Start with the general config flags.
 	cmd := exec.Command(specutils.ExePath, conf.ToFlags()...)
@@ -1897,7 +1927,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	donations.Donate("spec-fd", specFile)
 
 	// Donate any profile FDs to the gofer.
-	if err := profile.DonateProfileFDs(conf, &donations, true /* isGofer */, lfOpts); err != nil {
+	if err := profile.DonateProfileFDs(conf, donations, true /* isGofer */, lfOpts); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("donating gofer profile fds: %w", err)
 	}
 
@@ -1963,7 +1993,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	// Handle rootfs (index 0)
 	switch {
 	case c.GoferMountConfs[0].ShouldUseLisafs():
-		if err := createLisafsSocketPair(&sandEnds, &donations); err != nil {
+		if err := createLisafsSocketPair(&sandEnds, donations); err != nil {
 			return nil, nil, nil, nil, err
 		}
 
@@ -1984,7 +2014,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 
 		switch {
 		case c.GoferMountConfs[cfgIdx].ShouldUseLisafs():
-			if err := createLisafsSocketPair(&sandEnds, &donations); err != nil {
+			if err := createLisafsSocketPair(&sandEnds, donations); err != nil {
 				return nil, nil, nil, nil, err
 			}
 
@@ -2060,7 +2090,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		} else {
 			setUserMappings = true
 		}
-		usernsSync, err = sandbox.ConfigureCmdForRootless(cmd, &donations)
+		usernsSync, err = sandbox.ConfigureCmdForRootless(cmd, donations)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
