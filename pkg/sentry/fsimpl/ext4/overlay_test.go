@@ -97,7 +97,8 @@ func mountOverlayWithExt4Upper(t *testing.T, imgPath string) (ctx context.Contex
 
 	upperMnt, err := vfsObj.MountDisconnected(baseCtx, creds, "", Name, &vfs.MountOptions{
 		GetFilesystemOptions: vfs.GetFilesystemOptions{
-			Data: fmt.Sprintf("ifd=%d", ifd),
+			Data:          fmt.Sprintf("ifd=%d", ifd),
+			InternalMount: true,
 		},
 	})
 	if err != nil {
@@ -155,10 +156,10 @@ func TestOverlayWithJournaledExt4UpperAndCrashRecovery(t *testing.T) {
 	crashedPath := filepath.Join(t.TempDir(), "crashed_upper.ext4")
 
 	// Phase 1: Mount gVisor overlayfs over (immutable lower, journaled ext4 upper).
-	ctx, creds, vfsObj, _, rootVD, upperFS, cleanup1 := mountOverlayWithExt4Upper(t, imgPath)
-	// Keep all committed JBD2 transactions uncheckpointed in the journal so
-	// snapshotting the raw file simulates a sudden SIGKILL before checkpoint!
-	upperFS.image.SetDeferCheckpoint(true)
+	// Committed JBD2 transactions remain uncheckpointed until the journal ring
+	// fills or unmount runs, so snapshotting the raw file before unmount
+	// simulates a sudden SIGKILL before checkpoint.
+	ctx, creds, vfsObj, _, rootVD, _, cleanup1 := mountOverlayWithExt4Upper(t, imgPath)
 
 	pop := func(p string) *vfs.PathOperation {
 		return &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse(p)}

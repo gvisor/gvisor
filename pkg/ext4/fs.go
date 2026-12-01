@@ -65,21 +65,35 @@ type Image struct {
 
 	// mu serializes on-disk metadata mutations, JBD2 transactions, buffer cache,
 	// and allocator updates.
-	mu               sync.Mutex
-	sb               *SuperBlock
-	groups           []*GroupDesc
-	bufCache         *metaBufferCache
-	scratchBlk       []byte // reusable block-sized scratch under mu
-	groupsSnap       []GroupDesc
-	journal          *jbd2Journal
-	runningTx        *journalTx // open compound transaction (batched mode)
-	activeTx         *journalTx // current single-operation scratch (for atomic rollback)
+	mu sync.Mutex
+	// +checklocks:mu
+	sb *SuperBlock
+	// +checklocks:mu
+	groups []*GroupDesc
+	// +checklocks:mu
+	bufCache *metaBufferCache
+	// +checklocks:mu
+	scratchBlk []byte // reusable block-sized scratch
+	// +checklocks:mu
+	activeTxGroupSnaps map[uint32]GroupDesc // lazy per-group snapshots for op rollback
+	// +checklocks:mu
+	journal *jbd2Journal
+	// +checklocks:mu
+	runningTx *journalTx // open compound transaction (batched mode)
+	// +checklocks:mu
+	activeTx *journalTx // current single-operation scratch (for atomic rollback)
+	// +checklocks:mu
+	uncommittedFree map[uint64]struct{} // blocks freed in runningTx, excluded from allocation until commit
+	// +checklocks:mu
+	commitErr        error
 	replayedTxs      int
 	recoveredOrphans int
-	sbDirty          bool
-	closed           bool
-	stopTicker       chan struct{}
-	tickerDone       chan struct{}
+	// +checklocks:mu
+	closed bool
+	// +checklocks:mu
+	stopTicker chan struct{}
+	// +checklocks:mu
+	tickerDone chan struct{}
 }
 
 // Open opens an ext4 filesystem with default sentry-crash durability options
@@ -101,16 +115,21 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 	}
 
 	img := &Image{
-		dev:            dev,
-		readOnly:       opts.ReadOnly,
-		commitMode:     opts.CommitMode,
-		syncMode:       opts.SyncMode,
-		maxBatchBlocks: opts.MaxBatchBlocks,
-		sb:             sb,
-		groups:         groups,
-		bufCache:       newMetaBufferCache(opts.BufferCacheBlocks, sb.BlockSize),
-		scratchBlk:     make([]byte, sb.BlockSize),
+		dev:                dev,
+		readOnly:           opts.ReadOnly,
+		commitMode:         opts.CommitMode,
+		syncMode:           opts.SyncMode,
+		maxBatchBlocks:     opts.MaxBatchBlocks,
+		sb:                 sb,
+		groups:             groups,
+		bufCache:           newMetaBufferCache(opts.BufferCacheBlocks, sb.BlockSize),
+		scratchBlk:         make([]byte, sb.BlockSize),
+		activeTxGroupSnaps: make(map[uint32]GroupDesc),
+		uncommittedFree:    make(map[uint64]struct{}),
 	}
+
+	img.mu.Lock()
+	defer img.mu.Unlock()
 
 	// Handle JBD2 journal loading & crash recovery.
 	if sb.FeatureCompat&CompatHasJournal != 0 {
@@ -179,30 +198,42 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 		}
 
 		if img.commitMode == CommitModeBatched && img.journal != nil && opts.CommitInterval > 0 {
-			img.stopTicker = make(chan struct{})
-			img.tickerDone = make(chan struct{})
-			go img.commitLoop(opts.CommitInterval)
+			stopCh := make(chan struct{})
+			doneCh := make(chan struct{})
+			img.stopTicker = stopCh
+			img.tickerDone = doneCh
+			go img.commitLoop(opts.CommitInterval, stopCh, doneCh)
 		}
 	}
 
 	return img, nil
 }
 
-func (img *Image) commitLoop(interval time.Duration) {
-	defer close(img.tickerDone)
+func (img *Image) commitLoop(interval time.Duration, stopCh <-chan struct{}, doneCh chan<- struct{}) {
+	defer close(doneCh)
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
-		case <-img.stopTicker:
+		case <-stopCh:
 			return
 		case <-t.C:
-			_ = img.Commit()
+			if err := img.Commit(); err != nil {
+				img.mu.Lock()
+				if img.commitErr == nil {
+					img.commitErr = err
+				}
+				img.mu.Unlock()
+			}
 		}
 	}
 }
 
 func loadSuperAndGroups(dev BlockDevice, readOnly bool) (*SuperBlock, []*GroupDesc, error) {
+	devSize := dev.Size()
+	if devSize < SuperBlockOffset+SuperBlockSize {
+		return nil, nil, errCorrupt("device too small for ext4 superblock")
+	}
 	var rawSB [SuperBlockSize]byte
 	if _, err := dev.ReadAt(rawSB[:], SuperBlockOffset); err != nil {
 		return nil, nil, fmt.Errorf("reading ext4 superblock: %w", err)
@@ -210,6 +241,9 @@ func loadSuperAndGroups(dev BlockDevice, readOnly bool) (*SuperBlock, []*GroupDe
 	sb, err := ParseSuperBlock(rawSB[:])
 	if err != nil {
 		return nil, nil, err
+	}
+	if sb.BlocksCount > uint64(devSize)/uint64(sb.BlockSize) {
+		return nil, nil, errCorrupt("superblock block count exceeds device size")
 	}
 
 	if unsupported := sb.FeatureIncompat &^ SupportedIncompat; unsupported != 0 {
@@ -228,8 +262,11 @@ func loadSuperAndGroups(dev BlockDevice, readOnly bool) (*SuperBlock, []*GroupDe
 	}
 
 	gdtOff := int64(sb.GDTBlock()) * int64(sb.BlockSize)
-	gdtLen := int(sb.GroupCount) * int(sb.DescSize)
-	rawGDT := make([]byte, gdtLen)
+	gdtLen64 := uint64(sb.GroupCount) * uint64(sb.DescSize)
+	if gdtOff < 0 || gdtLen64 > uint64(devSize-gdtOff) {
+		return nil, nil, errCorrupt("group descriptor table exceeds device size")
+	}
+	rawGDT := make([]byte, int(gdtLen64))
 	if _, err := dev.ReadAt(rawGDT, gdtOff); err != nil {
 		return nil, nil, fmt.Errorf("reading ext4 group descriptors: %w", err)
 	}
@@ -246,11 +283,20 @@ func loadSuperAndGroups(dev BlockDevice, readOnly bool) (*SuperBlock, []*GroupDe
 	return sb, groups, nil
 }
 
-// ReadOnly reports whether the image was opened read-only.
-func (img *Image) ReadOnly() bool { return img.readOnly }
-
 // BlockSize returns the filesystem block size in bytes.
-func (img *Image) BlockSize() uint32 { return img.sb.BlockSize }
+func (img *Image) BlockSize() uint32 {
+	img.mu.Lock()
+	defer img.mu.Unlock()
+	return img.sb.BlockSize
+}
+
+// MaxFileSize returns the maximum supported file size in bytes (ext4 32-bit
+// logical block index limit).
+func (img *Image) MaxFileSize() uint64 {
+	img.mu.Lock()
+	defer img.mu.Unlock()
+	return uint64(^uint32(0)) * uint64(img.sb.BlockSize)
+}
 
 // SuperBlock returns a snapshot copy of the superblock.
 func (img *Image) SuperBlock() SuperBlock {
@@ -270,13 +316,20 @@ func (img *Image) Commit() error {
 	return img.commitRunningTxLocked()
 }
 
+// +checklocks:img.mu
 func (img *Image) commitRunningTxLocked() error {
 	if img.runningTx == nil {
 		return nil
 	}
 	tx := img.runningTx
+	if err := img.commitTxLocked(tx); err != nil {
+		return err
+	}
 	img.runningTx = nil
-	return img.commitTxLocked(tx)
+	for blk := range tx.freedBlocks {
+		delete(img.uncommittedFree, blk)
+	}
+	return nil
 }
 
 // Sync commits any open compound transaction, checkpoints uncheckpointed JBD2
@@ -290,14 +343,8 @@ func (img *Image) Sync() error {
 	if err := img.commitRunningTxLocked(); err != nil {
 		return err
 	}
-	if err := img.checkpointAllLocked(); err != nil {
+	if err := img.checkpointAllLocked(nil); err != nil {
 		return err
-	}
-	if img.sbDirty {
-		img.sb.WTime = uint32(time.Now().Unix())
-		if err := img.writeSuperBlockRawLocked(); err != nil {
-			return err
-		}
 	}
 	return img.syncIfNeeded()
 }
@@ -309,6 +356,7 @@ func (img *Image) Close() error {
 	stop := img.stopTicker
 	done := img.tickerDone
 	img.stopTicker = nil
+	img.tickerDone = nil
 	img.mu.Unlock()
 	if stop != nil {
 		close(stop)
@@ -320,12 +368,12 @@ func (img *Image) Close() error {
 		return nil
 	}
 	img.closed = true
-	var firstErr error
+	firstErr := img.commitErr
 	if !img.readOnly {
 		if err := img.commitRunningTxLocked(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		if err := img.checkpointAllLocked(); err != nil && firstErr == nil {
+		if err := img.checkpointAllLocked(nil); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		img.sb.WTime = uint32(time.Now().Unix())
@@ -344,64 +392,103 @@ func (img *Image) Close() error {
 	return firstErr
 }
 
-// withTxLocked executes fn atomically. On error, op-level metadata and SB/GDT
-// state roll back cleanly without affecting any already-staged compound tx.
-// On success, opTx merges into runningTx and commits immediately (PerOp mode)
-// or when runningTx reaches maxBatchBlocks (Batched mode).
-func (img *Image) withTxLocked(fn func() error) error {
-	if img.activeTx != nil {
-		return fn()
-	}
+type opTxState struct {
+	nested bool
+	sbSnap SuperBlock
+	opTx   *journalTx
+}
 
-	sbSnap := *img.sb
-	if len(img.groupsSnap) != len(img.groups) {
-		img.groupsSnap = make([]GroupDesc, len(img.groups))
-		for i, gd := range img.groups {
-			img.groupsSnap[i].Raw = make([]byte, len(gd.Raw))
+// +checklocks:img.mu
+func (img *Image) snapshotGroupLocked(g uint32) {
+	if img.activeTx == nil {
+		return
+	}
+	if _, ok := img.activeTxGroupSnaps[g]; ok {
+		return
+	}
+	gd := img.groups[g]
+	cp := *gd
+	cp.Raw = append([]byte(nil), gd.Raw...)
+	img.activeTxGroupSnaps[g] = cp
+}
+
+// +checklocks:img.mu
+func (img *Image) beginOpTxLocked() (opTxState, error) {
+	if img.activeTx != nil {
+		return opTxState{nested: true}, nil
+	}
+	if img.commitErr != nil {
+		return opTxState{}, img.commitErr
+	}
+	// If uncommitted freed blocks account for most remaining free space, commit
+	// the running batch first so those blocks become safely allocatable.
+	if img.runningTx != nil && len(img.uncommittedFree) > 0 && img.sb.FreeBlocksCount <= uint64(len(img.uncommittedFree))+64 {
+		if err := img.commitRunningTxLocked(); err != nil {
+			return opTxState{}, err
 		}
 	}
-	for i, gd := range img.groups {
-		rawDst := img.groupsSnap[i].Raw
-		img.groupsSnap[i] = *gd
-		copy(rawDst, gd.Raw)
-		img.groupsSnap[i].Raw = rawDst
-	}
-
+	clear(img.activeTxGroupSnaps)
 	opTx := newJournalTx()
 	img.activeTx = opTx
+	return opTxState{
+		sbSnap: *img.sb,
+		opTx:   opTx,
+	}, nil
+}
 
-	if err := fn(); err != nil {
-		img.activeTx = nil
-		*img.sb = sbSnap
-		for i := range img.groupsSnap {
-			rawDst := img.groups[i].Raw
-			*img.groups[i] = img.groupsSnap[i]
-			copy(rawDst, img.groupsSnap[i].Raw)
-			img.groups[i].Raw = rawDst
-		}
-		return err
+// +checklocks:img.mu
+func (img *Image) rollbackOpTxLocked(st opTxState) {
+	*img.sb = st.sbSnap
+	for g, snap := range img.activeTxGroupSnaps {
+		rawDst := img.groups[g].Raw
+		*img.groups[g] = snap
+		copy(rawDst, snap.Raw)
+		img.groups[g].Raw = rawDst
 	}
+	clear(img.activeTxGroupSnaps)
+}
 
+// +checklocks:img.mu
+func (img *Image) finishOpTxLocked(st opTxState, opErr error) error {
+	if st.nested {
+		return opErr
+	}
 	img.activeTx = nil
+	if opErr != nil {
+		img.rollbackOpTxLocked(st)
+		return opErr
+	}
+	opTx := st.opTx
 	if len(opTx.dirtyMeta) == 0 && len(opTx.revoked) == 0 {
+		clear(img.activeTxGroupSnaps)
 		return nil
 	}
 
 	if img.commitMode == CommitModePerOp || img.journal == nil {
-		return img.commitTxLocked(opTx)
+		if err := img.commitTxLocked(opTx); err != nil {
+			img.rollbackOpTxLocked(st)
+			return err
+		}
+		clear(img.activeTxGroupSnaps)
+		return nil
 	}
 
 	// Compound group-commit path (CommitModeBatched).
+	clear(img.activeTxGroupSnaps)
 	if img.runningTx == nil {
 		img.runningTx = newJournalTx()
 	}
 	img.runningTx.mergeFrom(opTx)
+	for blk := range opTx.freedBlocks {
+		img.uncommittedFree[blk] = struct{}{}
+	}
 	if len(img.runningTx.dirtyMeta)+len(img.runningTx.revoked) >= img.maxBatchBlocks {
 		return img.commitRunningTxLocked()
 	}
 	return nil
 }
 
+// +checklocks:img.mu
 func (img *Image) readBlockRaw(blk uint64, buf []byte) error {
 	if blk >= img.sb.BlocksCount {
 		return errCorrupt(fmt.Sprintf("block %d out of range (%d)", blk, img.sb.BlocksCount))
@@ -410,6 +497,7 @@ func (img *Image) readBlockRaw(blk uint64, buf []byte) error {
 	return err
 }
 
+// +checklocks:img.mu
 func (img *Image) writeBlockRaw(blk uint64, buf []byte) error {
 	if img.readOnly {
 		return linuxerr.EROFS
@@ -427,6 +515,8 @@ func (img *Image) writeBlockRaw(blk uint64, buf []byte) error {
 // 3. journal.latestUncheckpted (committed JBD2 txs awaiting checkpoint)
 // 4. bufCache (bounded clean metadata LRU)
 // 5. raw BlockDevice read (populating bufCache)
+//
+// +checklocks:img.mu
 func (img *Image) readMetaBlockLocked(blk uint64, buf []byte) error {
 	if blk >= img.sb.BlocksCount {
 		return errCorrupt(fmt.Sprintf("block %d out of range (%d)", blk, img.sb.BlocksCount))
@@ -459,6 +549,7 @@ func (img *Image) readMetaBlockLocked(blk uint64, buf []byte) error {
 	return nil
 }
 
+// +checklocks:img.mu
 func (img *Image) writeMetaBlockLocked(blk uint64, buf []byte) error {
 	if img.readOnly {
 		return linuxerr.EROFS
@@ -467,9 +558,12 @@ func (img *Image) writeMetaBlockLocked(blk uint64, buf []byte) error {
 		return errCorrupt(fmt.Sprintf("block %d out of range (%d)", blk, img.sb.BlocksCount))
 	}
 	if img.activeTx != nil {
-		cp := make([]byte, img.sb.BlockSize)
+		cp, ok := img.activeTx.dirtyMeta[blk]
+		if !ok {
+			cp = make([]byte, img.sb.BlockSize)
+			img.activeTx.dirtyMeta[blk] = cp
+		}
 		copy(cp, buf[:img.sb.BlockSize])
-		img.activeTx.dirtyMeta[blk] = cp
 		delete(img.activeTx.revoked, blk)
 		return nil
 	}
@@ -480,6 +574,7 @@ func (img *Image) writeMetaBlockLocked(blk uint64, buf []byte) error {
 	return nil
 }
 
+// +checklocks:img.mu
 func (img *Image) writeDataBlockLocked(blk uint64, buf []byte) error {
 	if err := img.writeBlockRaw(blk, buf); err != nil {
 		return err
@@ -490,6 +585,7 @@ func (img *Image) writeDataBlockLocked(blk uint64, buf []byte) error {
 	return nil
 }
 
+// +checklocks:img.mu
 func (img *Image) revokeMetaBlockLocked(blk uint64) {
 	img.bufCache.invalidate(blk)
 	if img.activeTx != nil {
@@ -498,11 +594,13 @@ func (img *Image) revokeMetaBlockLocked(blk uint64) {
 	}
 }
 
+// +checklocks:img.mu
 func (img *Image) superBlockLocation() (blk uint64, offInBlk int) {
 	bs := uint64(img.sb.BlockSize)
 	return SuperBlockOffset / bs, int(SuperBlockOffset % bs)
 }
 
+// +checklocks:img.mu
 func (img *Image) writeSuperBlockRawLocked() error {
 	raw := img.sb.Serialize()
 	if _, err := img.dev.WriteAt(raw, SuperBlockOffset); err != nil {
@@ -515,10 +613,10 @@ func (img *Image) writeSuperBlockRawLocked() error {
 		copy(buf[offInBlk:offInBlk+SuperBlockSize], raw)
 		img.bufCache.put(blk, buf)
 	}
-	img.sbDirty = false
 	return nil
 }
 
+// +checklocks:img.mu
 func (img *Image) writeSuperBlockLocked() error {
 	if img.activeTx == nil {
 		return img.writeSuperBlockRawLocked()
@@ -529,10 +627,10 @@ func (img *Image) writeSuperBlockLocked() error {
 		return err
 	}
 	copy(buf[offInBlk:offInBlk+SuperBlockSize], img.sb.Serialize())
-	img.sbDirty = false
 	return img.writeMetaBlockLocked(blk, buf)
 }
 
+// +checklocks:img.mu
 func (img *Image) writeGroupDescLocked(g uint32) error {
 	raw := img.groups[g].Serialize(img.sb)
 	bs := int64(img.sb.BlockSize)
@@ -547,6 +645,7 @@ func (img *Image) writeGroupDescLocked(g uint32) error {
 	return img.writeMetaBlockLocked(blk, buf)
 }
 
+// +checklocks:img.mu
 func (img *Image) inodeLocation(ino uint32) (group uint32, idx uint32, byteOff int64, err error) {
 	if ino == 0 || ino > img.sb.InodesCount {
 		return 0, 0, 0, errInvalid(fmt.Sprintf("inode %d out of range", ino))
@@ -568,6 +667,7 @@ func (img *Image) ReadInode(ino uint32) (*DiskInode, error) {
 	return img.readInodeLocked(ino)
 }
 
+// +checklocks:img.mu
 func (img *Image) readInodeLocked(ino uint32) (*DiskInode, error) {
 	_, _, byteOff, err := img.inodeLocation(ino)
 	if err != nil {
@@ -590,11 +690,40 @@ func (img *Image) WriteInode(di *DiskInode) error {
 	if img.readOnly {
 		return linuxerr.EROFS
 	}
-	return img.withTxLocked(func() error {
-		return img.writeInodeLocked(di)
-	})
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		return err
+	}
+	err = img.writeInodeLocked(di)
+	return img.finishOpTxLocked(tx, err)
 }
 
+// UpdateInode atomically reads inode ino, runs fn to mutate it, and writes it
+// back inside a single img.mu and JBD2 transaction critical section.
+func (img *Image) UpdateInode(ino uint32, fn func(di *DiskInode) error) (*DiskInode, error) {
+	img.mu.Lock()
+	defer img.mu.Unlock()
+	if img.readOnly {
+		return nil, linuxerr.EROFS
+	}
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		return nil, err
+	}
+	di, err := img.readInodeLocked(ino)
+	if err == nil {
+		err = fn(di)
+	}
+	if err == nil {
+		err = img.writeInodeLocked(di)
+	}
+	if err := img.finishOpTxLocked(tx, err); err != nil {
+		return nil, err
+	}
+	return di, nil
+}
+
+// +checklocks:img.mu
 func (img *Image) writeInodeLocked(di *DiskInode) error {
 	if img.readOnly {
 		return linuxerr.EROFS
@@ -615,6 +744,7 @@ func (img *Image) writeInodeLocked(di *DiskInode) error {
 	return img.writeMetaBlockLocked(blk, buf)
 }
 
+// +checklocks:img.mu
 func (img *Image) blocksInGroup(g uint32) uint32 {
 	start := uint64(img.sb.FirstDataBlock) + uint64(g)*uint64(img.sb.BlocksPerGroup)
 	rem := img.sb.BlocksCount - start
@@ -634,6 +764,7 @@ func isPowerOf(n, base uint32) bool {
 	return n == 1
 }
 
+// +checklocks:img.mu
 func (img *Image) hasBackupSuper(g uint32) bool {
 	if g == 0 {
 		return true
@@ -644,6 +775,7 @@ func (img *Image) hasBackupSuper(g uint32) bool {
 	return g == 1 || isPowerOf(g, 3) || isPowerOf(g, 5) || isPowerOf(g, 7)
 }
 
+// +checklocks:img.mu
 func (img *Image) inodeTableBlocks() uint64 {
 	return (uint64(img.sb.InodesPerGroup)*uint64(img.sb.InodeSize) + uint64(img.sb.BlockSize) - 1) / uint64(img.sb.BlockSize)
 }
@@ -660,6 +792,7 @@ func testBit(bm []byte, bit uint32) bool {
 	return bm[bit/8]&(1<<(bit%8)) != 0
 }
 
+// +checklocks:img.mu
 func (img *Image) loadBlockBitmapLocked(g uint32) ([]byte, error) {
 	gd := img.groups[g]
 	bm := make([]byte, img.sb.BlockSize)
@@ -670,6 +803,7 @@ func (img *Image) loadBlockBitmapLocked(g uint32) ([]byte, error) {
 		return bm, nil
 	}
 
+	img.snapshotGroupLocked(g)
 	groupStart := uint64(img.sb.FirstDataBlock) + uint64(g)*uint64(img.sb.BlocksPerGroup)
 	groupLen := img.blocksInGroup(g)
 
@@ -687,11 +821,18 @@ func (img *Image) loadBlockBitmapLocked(g uint32) ([]byte, error) {
 			setBit(bm, uint32(blk-groupStart))
 		}
 	}
-	markIfInGroup(gd.BlockBitmap)
-	markIfInGroup(gd.InodeBitmap)
+	// Under INCOMPAT_FLEX_BG, a group may host bitmaps and inode tables for
+	// sibling groups; mark metadata blocks belonging to any group that fall
+	// within this group's range.
 	itBlocks := img.inodeTableBlocks()
-	for i := uint64(0); i < itBlocks; i++ {
-		markIfInGroup(gd.InodeTable + i)
+	for _, ogd := range img.groups {
+		markIfInGroup(ogd.BlockBitmap)
+		markIfInGroup(ogd.InodeBitmap)
+		if ogd.InodeTable+itBlocks > groupStart && ogd.InodeTable < groupStart+uint64(groupLen) {
+			for i := uint64(0); i < itBlocks; i++ {
+				markIfInGroup(ogd.InodeTable + i)
+			}
+		}
 	}
 
 	totalBits := img.sb.BlockSize * 8
@@ -703,7 +844,9 @@ func (img *Image) loadBlockBitmapLocked(g uint32) ([]byte, error) {
 	return bm, nil
 }
 
+// +checklocks:img.mu
 func (img *Image) saveBlockBitmapLocked(g uint32, bm []byte) error {
+	img.snapshotGroupLocked(g)
 	gd := img.groups[g]
 	if err := img.writeMetaBlockLocked(gd.BlockBitmap, bm); err != nil {
 		return err
@@ -715,6 +858,7 @@ func (img *Image) saveBlockBitmapLocked(g uint32, bm []byte) error {
 	return img.writeGroupDescLocked(g)
 }
 
+// +checklocks:img.mu
 func (img *Image) loadInodeBitmapLocked(g uint32) ([]byte, error) {
 	gd := img.groups[g]
 	bm := make([]byte, img.sb.BlockSize)
@@ -725,6 +869,7 @@ func (img *Image) loadInodeBitmapLocked(g uint32) ([]byte, error) {
 		return bm, nil
 	}
 
+	img.snapshotGroupLocked(g)
 	if gd.Flags&BGInodeZeroed == 0 {
 		zeroBlk := make([]byte, img.sb.BlockSize)
 		itBlocks := img.inodeTableBlocks()
@@ -744,7 +889,9 @@ func (img *Image) loadInodeBitmapLocked(g uint32) ([]byte, error) {
 	return bm, nil
 }
 
+// +checklocks:img.mu
 func (img *Image) saveInodeBitmapLocked(g uint32, bm []byte) error {
+	img.snapshotGroupLocked(g)
 	gd := img.groups[g]
 	if err := img.writeMetaBlockLocked(gd.InodeBitmap, bm); err != nil {
 		return err
@@ -756,10 +903,25 @@ func (img *Image) saveInodeBitmapLocked(g uint32, bm []byte) error {
 	return img.writeGroupDescLocked(g)
 }
 
+// +checklocks:img.mu
+func (img *Image) isBlockPinnedFreeLocked(blk uint64) bool {
+	if _, ok := img.uncommittedFree[blk]; ok {
+		return true
+	}
+	if img.activeTx != nil {
+		if _, ok := img.activeTx.freedBlocks[blk]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // allocContiguousBlocksLocked allocates up to maxCount contiguous free data
 // blocks in a single block group, updating bitmap/GDT/SB once. If zeroBlocks is
 // true, newly allocated blocks are zeroed on disk (skip when caller will
 // immediately overwrite all bytes of the allocated blocks).
+//
+// +checklocks:img.mu
 func (img *Image) allocContiguousBlocksLocked(hintBlock uint64, maxCount uint32, isMeta, zeroBlocks bool) (uint64, uint32, error) {
 	if img.readOnly {
 		return 0, 0, linuxerr.EROFS
@@ -791,13 +953,14 @@ func (img *Image) allocContiguousBlocksLocked(hintBlock uint64, maxCount uint32,
 		if err != nil {
 			return 0, 0, err
 		}
+		groupBase := uint64(img.sb.FirstDataBlock) + uint64(g)*uint64(img.sb.BlocksPerGroup)
 		limit := img.blocksInGroup(g)
 		startBit := ^uint32(0)
-		if offset == 0 && hasPreferred && preferredBit < limit && !testBit(bm, preferredBit) {
+		if offset == 0 && hasPreferred && preferredBit < limit && !testBit(bm, preferredBit) && !img.isBlockPinnedFreeLocked(groupBase+uint64(preferredBit)) {
 			startBit = preferredBit
 		} else {
 			for b := uint32(0); b < limit; b++ {
-				if !testBit(bm, b) {
+				if !testBit(bm, b) && !img.isBlockPinnedFreeLocked(groupBase+uint64(b)) {
 					startBit = b
 					break
 				}
@@ -807,13 +970,13 @@ func (img *Image) allocContiguousBlocksLocked(hintBlock uint64, maxCount uint32,
 			continue
 		}
 
-		// Extend contiguously up to maxCount free bits.
+		// Extend contiguously up to maxCount free, unpinned bits.
 		got := uint32(1)
-		for got < maxCount && startBit+got < limit && !testBit(bm, startBit+got) {
+		for got < maxCount && startBit+got < limit && !testBit(bm, startBit+got) && !img.isBlockPinnedFreeLocked(groupBase+uint64(startBit+got)) {
 			got++
 		}
 
-		firstBlk := uint64(img.sb.FirstDataBlock) + uint64(g)*uint64(img.sb.BlocksPerGroup) + uint64(startBit)
+		firstBlk := groupBase + uint64(startBit)
 		if zeroBlocks {
 			zero := make([]byte, img.sb.BlockSize)
 			for i := uint32(0); i < got; i++ {
@@ -829,12 +992,12 @@ func (img *Image) allocContiguousBlocksLocked(hintBlock uint64, maxCount uint32,
 			}
 		}
 
+		img.snapshotGroupLocked(g)
 		for i := uint32(0); i < got; i++ {
 			setBit(bm, startBit+i)
 		}
 		gd.FreeBlocksCount -= got
 		img.sb.FreeBlocksCount -= uint64(got)
-		img.sbDirty = true
 		if err := img.saveBlockBitmapLocked(g, bm); err != nil {
 			return 0, 0, err
 		}
@@ -846,41 +1009,83 @@ func (img *Image) allocContiguousBlocksLocked(hintBlock uint64, maxCount uint32,
 	return 0, 0, linuxerr.ENOSPC
 }
 
+// +checklocks:img.mu
 func (img *Image) allocBlockLocked(hintBlock uint64, isMeta bool) (uint64, error) {
 	blk, _, err := img.allocContiguousBlocksLocked(hintBlock, 1, isMeta, true)
 	return blk, err
 }
 
+// +checklocks:img.mu
 func (img *Image) freeBlockLocked(blk uint64, isMeta bool) error {
+	return img.freeBlockRangeLocked(blk, 1, isMeta)
+}
+
+// freeBlockRangeLocked frees count contiguous blocks starting at startBlk,
+// batching bitmap/GDT/SB writes once per affected block group.
+//
+// +checklocks:img.mu
+func (img *Image) freeBlockRangeLocked(startBlk uint64, count uint32, isMeta bool) error {
 	if img.readOnly {
 		return linuxerr.EROFS
 	}
-	if blk < uint64(img.sb.FirstDataBlock) || blk >= img.sb.BlocksCount {
-		return errCorrupt(fmt.Sprintf("freeBlock out of range: %d", blk))
-	}
-	if isMeta {
-		img.revokeMetaBlockLocked(blk)
-	}
-	rel := blk - uint64(img.sb.FirstDataBlock)
-	g := uint32(rel / uint64(img.sb.BlocksPerGroup))
-	bit := uint32(rel % uint64(img.sb.BlocksPerGroup))
-	bm, err := img.loadBlockBitmapLocked(g)
-	if err != nil {
-		return err
-	}
-	if !testBit(bm, bit) {
+	if count == 0 {
 		return nil
 	}
-	clearBit(bm, bit)
-	img.groups[g].FreeBlocksCount++
-	img.sb.FreeBlocksCount++
-	img.sbDirty = true
-	if err := img.saveBlockBitmapLocked(g, bm); err != nil {
-		return err
+	if startBlk < uint64(img.sb.FirstDataBlock) || startBlk > img.sb.BlocksCount || uint64(count) > img.sb.BlocksCount-startBlk {
+		return errCorrupt(fmt.Sprintf("freeBlockRange out of range: %d+%d", startBlk, count))
 	}
-	return img.writeSuperBlockLocked()
+
+	bpg := uint64(img.sb.BlocksPerGroup)
+	var totalFreed uint64
+	rem := uint64(count)
+	cur := startBlk
+	for rem > 0 {
+		rel := cur - uint64(img.sb.FirstDataBlock)
+		g := uint32(rel / bpg)
+		bit := uint32(rel % bpg)
+		inGroup := uint64(img.blocksInGroup(g) - bit)
+		if inGroup > rem {
+			inGroup = rem
+		}
+
+		bm, err := img.loadBlockBitmapLocked(g)
+		if err != nil {
+			return err
+		}
+		var groupFreed uint32
+		for i := uint64(0); i < inGroup; i++ {
+			blk := cur + i
+			if isMeta {
+				img.revokeMetaBlockLocked(blk)
+			}
+			if img.activeTx != nil {
+				img.activeTx.freedBlocks[blk] = struct{}{}
+			}
+			b := bit + uint32(i)
+			if testBit(bm, b) {
+				clearBit(bm, b)
+				groupFreed++
+			}
+		}
+		if groupFreed > 0 {
+			img.snapshotGroupLocked(g)
+			img.groups[g].FreeBlocksCount += groupFreed
+			img.sb.FreeBlocksCount += uint64(groupFreed)
+			totalFreed += uint64(groupFreed)
+			if err := img.saveBlockBitmapLocked(g, bm); err != nil {
+				return err
+			}
+		}
+		cur += inGroup
+		rem -= inGroup
+	}
+	if totalFreed > 0 {
+		return img.writeSuperBlockLocked()
+	}
+	return nil
 }
 
+// +checklocks:img.mu
 func (img *Image) allocInodeLocked(mode uint16, uid, gid uint32, isDir bool, now time.Time) (*DiskInode, error) {
 	if img.readOnly {
 		return nil, linuxerr.EROFS
@@ -913,6 +1118,7 @@ func (img *Image) allocInodeLocked(mode uint16, uid, gid uint32, isDir bool, now
 			continue
 		}
 
+		img.snapshotGroupLocked(g)
 		setBit(bm, bit)
 		gd.FreeInodesCount--
 		if isDir {
@@ -923,7 +1129,6 @@ func (img *Image) allocInodeLocked(mode uint16, uid, gid uint32, isDir bool, now
 			gd.ItableUnused = maxUnused
 		}
 		img.sb.FreeInodesCount--
-		img.sbDirty = true
 		if err := img.saveInodeBitmapLocked(g, bm); err != nil {
 			return nil, err
 		}
@@ -970,6 +1175,7 @@ func (img *Image) allocInodeLocked(mode uint16, uid, gid uint32, isDir bool, now
 	return nil, linuxerr.ENOSPC
 }
 
+// +checklocks:img.mu
 func (img *Image) freeInodeLocked(di *DiskInode) error {
 	if img.readOnly {
 		return linuxerr.EROFS
@@ -999,6 +1205,7 @@ func (img *Image) freeInodeLocked(di *DiskInode) error {
 	if !testBit(bm, bit) {
 		return nil
 	}
+	img.snapshotGroupLocked(g)
 	clearBit(bm, bit)
 	gd := img.groups[g]
 	gd.FreeInodesCount++
@@ -1006,7 +1213,6 @@ func (img *Image) freeInodeLocked(di *DiskInode) error {
 		gd.UsedDirsCount--
 	}
 	img.sb.FreeInodesCount++
-	img.sbDirty = true
 	if err := img.saveInodeBitmapLocked(g, bm); err != nil {
 		return err
 	}

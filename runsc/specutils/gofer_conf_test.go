@@ -199,4 +199,16 @@ func TestGoferMountConfSetGet(t *testing.T) {
 			t.Fatalf("Expected lisafs:anon:size=1719, got %s", s)
 		}
 	})
+	t.Run("Ext4 overlay", func(t *testing.T) {
+		conf := GoferMountConf{}
+		if err := conf.Set("lisafs:ext4:size=512M"); err != nil {
+			t.Fatalf("Expect success: %v", err)
+		}
+		if !conf.IsExt4Overlay() || !conf.IsFilestorePresent() || !conf.ShouldUseOverlayfs() {
+			t.Fatalf("unexpected ext4 GoferMountConf flags: %+v", conf)
+		}
+		if got := conf.String(); got != "lisafs:ext4:size=512M" {
+			t.Fatalf("Expected lisafs:ext4:size=512M, got %s", got)
+		}
+	})
 }

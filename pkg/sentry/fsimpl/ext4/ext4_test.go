@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	ext4pkg "gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
@@ -38,31 +39,32 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
-func findTool(t *testing.T, name string) string {
-	t.Helper()
-	for _, candidate := range []string{"/usr/sbin/" + name, "/sbin/" + name, name} {
-		if path, err := exec.LookPath(candidate); err == nil {
-			return path
-		}
-	}
-	t.Skipf("%s not found in environment", name)
-	return ""
-}
-
 func createExt4Image(t *testing.T) string {
 	t.Helper()
-	mkfs := findTool(t, "mkfs.ext4")
 	imgPath := filepath.Join(t.TempDir(), "vfs.ext4")
-	cmd := exec.Command(mkfs, "-q", "-b", "4096", imgPath, "16M")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("mkfs.ext4 failed: %v\n%s", err, out)
+	f, err := os.OpenFile(imgPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		t.Fatalf("create %s: %v", imgPath, err)
+	}
+	defer f.Close()
+	if err := ext4pkg.FormatFile(f, ext4pkg.FormatOptions{SizeBytes: 16 * 1024 * 1024}); err != nil {
+		t.Fatalf("ext4.FormatFile: %v", err)
 	}
 	return imgPath
 }
 
 func runE2fsck(t *testing.T, imgPath string) {
 	t.Helper()
-	fsck := findTool(t, "e2fsck")
+	var fsck string
+	for _, candidate := range []string{"/usr/sbin/e2fsck", "/sbin/e2fsck", "e2fsck"} {
+		if path, err := exec.LookPath(candidate); err == nil {
+			fsck = path
+			break
+		}
+	}
+	if fsck == "" {
+		return
+	}
 	cmd := exec.Command(fsck, "-fn", imgPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("e2fsck -fn failed: %v\n%s", err, out)
@@ -107,7 +109,8 @@ func mountExt4(t *testing.T, imgPath string, readOnly bool) *mountedExt4 {
 	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
 		ReadOnly: readOnly,
 		GetFilesystemOptions: vfs.GetFilesystemOptions{
-			Data: fmt.Sprintf("ifd=%d%s", ifd, mopt),
+			Data:          fmt.Sprintf("ifd=%d%s", ifd, mopt),
+			InternalMount: true,
 		},
 	}, nil)
 	if err != nil {
@@ -164,7 +167,7 @@ func TestVFSExt4EndToEnd(t *testing.T) {
 	}
 
 	// Test page-cached MAP_SHARED Translate + write + Sync!
-	r := memmap.MappableRange{Start: 0, End: hostarch.PageSize}
+	r := memmap.MappableRange{Start: 0, End: uint64(hostarch.PageSize)}
 	ino := fd.Dentry().Impl().(*dentry).inode
 	ts, err := ino.Translate(ctx, r, r, hostarch.ReadWrite)
 	if err != nil {
@@ -174,7 +177,7 @@ func TestVFSExt4EndToEnd(t *testing.T) {
 		t.Fatalf("CheckTranslateResult: %v", err)
 	}
 	// Mutate first 5 bytes directly through the mapped MemoryFile page.
-	ims, err := ts[0].File.MapInternal(memmap.FileRange{Start: ts[0].Offset, End: ts[0].Offset + hostarch.PageSize}, hostarch.ReadWrite)
+	ims, err := ts[0].File.MapInternal(memmap.FileRange{Start: ts[0].Offset, End: ts[0].Offset + uint64(hostarch.PageSize)}, hostarch.ReadWrite)
 	if err != nil {
 		t.Fatalf("MapInternal: %v", err)
 	}
@@ -294,7 +297,8 @@ func TestPageCacheCoherenceAndBoundedEviction(t *testing.T) {
 	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
 	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
 		GetFilesystemOptions: vfs.GetFilesystemOptions{
-			Data: fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync,page_cache_pages=4", ifd),
+			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync,page_cache_pages=4", ifd),
+			InternalMount: true,
 		},
 	}, nil)
 	if err != nil {
@@ -322,12 +326,12 @@ func TestPageCacheCoherenceAndBoundedEviction(t *testing.T) {
 		t.Fatalf("PWrite: %v", err)
 	}
 	ino := fd.Dentry().Impl().(*dentry).inode
-	r := memmap.MappableRange{Start: 0, End: hostarch.PageSize}
+	r := memmap.MappableRange{Start: 0, End: uint64(hostarch.PageSize)}
 	ts, err := ino.Translate(mctx, r, r, hostarch.ReadWrite)
 	if err != nil {
 		t.Fatalf("Translate: %v", err)
 	}
-	ims, err := ts[0].File.MapInternal(memmap.FileRange{Start: ts[0].Offset, End: ts[0].Offset + hostarch.PageSize}, hostarch.ReadWrite)
+	ims, err := ts[0].File.MapInternal(memmap.FileRange{Start: ts[0].Offset, End: ts[0].Offset + uint64(hostarch.PageSize)}, hostarch.ReadWrite)
 	if err != nil {
 		t.Fatalf("MapInternal: %v", err)
 	}
@@ -390,5 +394,103 @@ func TestPageCacheCoherenceAndBoundedEviction(t *testing.T) {
 		if (err != nil && err != io.EOF) || n != int64(len(want)) || !bytes.Equal(got, want) {
 			t.Fatalf("RO verify %s failed: n=%d err=%v", name, n, err)
 		}
+	}
+}
+
+func TestSecurityAndCoherenceRegressions(t *testing.T) {
+	imgPath := createExt4Image(t)
+	m := mountExt4(t, imgPath, false)
+	defer m.close()
+	ctx := vfs.WithMountNamespace(m.ctx, m.mntns)
+
+	// Make root world-writable sticky directory (01777) for sticky-bit tests.
+	if err := m.vfsObj.SetStatAt(ctx, m.creds, m.pop("/"), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 01777},
+	}); err != nil {
+		t.Fatalf("chmod root 01777: %v", err)
+	}
+
+	userNS := m.creds.UserNamespace
+	unprivA := auth.NewUserCredentials(1000, 1000, nil, nil, userNS)
+	unprivB := auth.NewUserCredentials(2000, 2000, nil, nil, userNS)
+
+	// 1. Unprivileged user cannot set security.capability xattr (CAP_SETFCAP check).
+	fdA, err := m.vfsObj.OpenAt(ctx, unprivA, m.pop("owned_by_a"), &vfs.OpenOptions{
+		Flags: linux.O_CREAT | linux.O_RDWR,
+		Mode:  0755,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(owned_by_a): %v", err)
+	}
+	// Construct a valid VFS_CAP_REVISION_2 payload (magic = 0x02000001 LE).
+	fakeCapBytes := make([]byte, 20)
+	fakeCapBytes[0] = 0x01
+	fakeCapBytes[3] = 0x02
+	fakeCap := string(fakeCapBytes)
+	if err := m.vfsObj.SetXattrAt(ctx, unprivA, m.pop("owned_by_a"), &vfs.SetXattrOptions{
+		Name:  linux.XATTR_SECURITY_CAPABILITY,
+		Value: fakeCap,
+	}); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("unpriv SetXattrAt(security.capability) = %v, want EPERM", err)
+	}
+	if err := fdA.SetXattr(auth.ContextWithCredentials(ctx, unprivA), &vfs.SetXattrOptions{
+		Name:  linux.XATTR_SECURITY_CAPABILITY,
+		Value: fakeCap,
+	}); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("unpriv fsetxattr(security.capability) = %v, want EPERM", err)
+	}
+
+	// 2. Unprivileged owner setting S_ISGID on file owned by another group has S_ISGID stripped.
+	if err := m.vfsObj.SetStatAt(ctx, m.creds, m.pop("owned_by_a"), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_GID, GID: 0},
+	}); err != nil {
+		t.Fatalf("chown gid=0: %v", err)
+	}
+	if err := m.vfsObj.SetStatAt(ctx, unprivA, m.pop("owned_by_a"), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 02755},
+	}); err != nil {
+		t.Fatalf("unpriv chmod 02755: %v", err)
+	}
+	st, err := m.vfsObj.StatAt(ctx, m.creds, m.pop("owned_by_a"), &vfs.StatOptions{Mask: linux.STATX_MODE})
+	if err != nil {
+		t.Fatalf("StatAt: %v", err)
+	}
+	if st.Mode&linux.S_ISGID != 0 {
+		t.Fatalf("S_ISGID was NOT stripped on unprivileged chmod (mode=%#o)", st.Mode)
+	}
+
+	// 3. Sticky bit prevents user B from unlinking or renaming user A's file.
+	if err := m.vfsObj.UnlinkAt(ctx, unprivB, m.pop("owned_by_a")); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("unprivB UnlinkAt in sticky dir = %v, want EPERM", err)
+	}
+	if err := m.vfsObj.RenameAt(ctx, unprivB, m.pop("owned_by_a"), m.pop("stolen"), &vfs.RenameOptions{}); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("unprivB RenameAt in sticky dir = %v, want EPERM", err)
+	}
+
+	// 4. Buffered write must NOT be truncated by SetXattr/LinkAt refreshing metadata.
+	if _, err := fdA.PWrite(ctx, usermem.BytesIOSequence([]byte("buffered-bytes")), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite: %v", err)
+	}
+	if err := m.vfsObj.SetXattrAt(ctx, unprivA, m.pop("owned_by_a"), &vfs.SetXattrOptions{
+		Name:  "user.k",
+		Value: "v",
+	}); err != nil {
+		t.Fatalf("SetXattrAt(user.k): %v", err)
+	}
+	if err := fdA.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	gotBuf := make([]byte, 32)
+	n, err := fdA.PRead(ctx, usermem.BytesIOSequence(gotBuf), 0, vfs.ReadOptions{})
+	if (err != nil && err != io.EOF) || string(gotBuf[:n]) != "buffered-bytes" {
+		t.Fatalf("buffered data lost after SetXattr: got %q err=%v", gotBuf[:n], err)
+	}
+	fdA.DecRef(ctx)
+
+	// 5. InternalMount is required by GetFilesystem.
+	if _, _, err := (FilesystemType{}).GetFilesystem(ctx, m.vfsObj, m.creds, "", vfs.GetFilesystemOptions{
+		Data: "ifd=0",
+	}); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("non-InternalMount GetFilesystem = %v, want EPERM", err)
 	}
 }

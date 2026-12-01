@@ -71,8 +71,3 @@ func (d *FileDevice) Size() int64 {
 func (d *FileDevice) Close() error {
 	return d.file.Close()
 }
-
-// FD returns the underlying host file descriptor.
-func (d *FileDevice) FD() int {
-	return int(d.file.Fd())
-}

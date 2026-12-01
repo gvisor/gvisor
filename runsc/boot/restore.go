@@ -912,6 +912,10 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
 
+	if l.hasExt4Overlay.Load() {
+		return fmt.Errorf("checkpoint/restore is not yet implemented for ext4 overlay upper")
+	}
+
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
 		// This closure is required to capture the final value of err.

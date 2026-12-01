@@ -392,6 +392,15 @@ func TestRootfsHintErrors(t *testing.T) {
 			},
 			error: "invalid directfs value",
 		},
+		{
+			name: "ext4 overlay rejected in OCI annotation",
+			annotations: map[string]string{
+				RootfsPrefix + "source":  imagePath,
+				RootfsPrefix + "type":    erofs.Name,
+				RootfsPrefix + "overlay": "ext4=/tmp/attacker.ext4",
+			},
+			error: "ext4 overlay medium is not allowed",
+		},
 	} {
 		t.Run(tst.name, func(t *testing.T) {
 			spec := &specs.Spec{Annotations: tst.annotations}

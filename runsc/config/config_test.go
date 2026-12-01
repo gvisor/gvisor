@@ -1427,3 +1427,40 @@ func TestIsFlagExplicitlySet(t *testing.T) {
 		})
 	}
 }
+
+func TestOverlay2Ext4(t *testing.T) {
+	for _, tc := range []struct {
+		val     string
+		wantErr bool
+		wantImg string
+		wantSz  string
+	}{
+		{val: "root:ext4=/tmp/upper.ext4", wantImg: "/tmp/upper.ext4"},
+		{val: "root:ext4=/tmp/upper.ext4,size=1G", wantImg: "/tmp/upper.ext4", wantSz: "1G"},
+		{val: "root:ext4=relative.ext4", wantErr: true},
+		{val: "all:ext4=/tmp/upper.ext4", wantErr: true},
+	} {
+		t.Run(tc.val, func(t *testing.T) {
+			var ovl Overlay2
+			err := ovl.Set(tc.val)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Overlay2.Set(%q) = %v, wantErr=%v", tc.val, err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if !ovl.Medium().IsBackedByExt4() {
+				t.Fatalf("expected IsBackedByExt4() == true")
+			}
+			if got := ovl.Medium().Ext4ImagePath(); got != tc.wantImg {
+				t.Errorf("Ext4ImagePath() = %q, want %q", got, tc.wantImg)
+			}
+			if got := ovl.RootOverlaySize(); got != tc.wantSz {
+				t.Errorf("RootOverlaySize() = %q, want %q", got, tc.wantSz)
+			}
+			if got := ovl.String(); got != tc.val {
+				t.Errorf("String() = %q, want %q", got, tc.val)
+			}
+		})
+	}
+}

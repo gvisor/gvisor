@@ -12,25 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ext4 implements a VFS2 ext4 filesystem driver design spike for gVisor.
+// Package ext4 implements a VFS2 ext4 filesystem driver backed by a host image
+// file descriptor and a unified MemoryFile page cache.
 //
 // Lock order:
 //
 //	filesystem.mu
+//	  filesystem.ancestryMu
 //	  inode.mu
-//	    regularFileFD.offMu
+//	regularFileFD.offMu
+//	  inode.writeMu
+//	    mm.activeMu (CopyInTo / CopyOutFrom)
 //	      inode.mapsMu
 //	        inode.dataMu
-//	    filesystem.ancestryMu
+//
+// inode.mu and inode.dataMu are never nested with each other.
+// Dentry and inode DecRef calls are always performed outside filesystem.mu.
 package ext4
 
 import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/cleanup"
@@ -40,9 +48,11 @@ import (
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
@@ -73,6 +83,15 @@ func (FilesystemType) Release(ctx context.Context) {}
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
 func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	if !opts.InternalMount {
+		return nil, nil, linuxerr.EPERM
+	}
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	if mf == nil {
+		ctx.Warningf("ext4.GetFilesystem: context has no MemoryFile")
+		return nil, nil, linuxerr.EINVAL
+	}
+
 	mopts := vfs.GenericParseMountOptions(opts.Data)
 
 	ifdStr, ok := mopts[moptImageFD]
@@ -86,6 +105,15 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		ctx.Warningf("ext4.GetFilesystem: invalid %s=%q", moptImageFD, ifdStr)
 		return nil, nil, linuxerr.EINVAL
 	}
+
+	var cu cleanup.Cleanup
+	defer cu.Clean()
+	fdOwned := true
+	cu.Add(func() {
+		if fdOwned {
+			_ = unix.Close(ifd)
+		}
+	})
 
 	readOnly := false
 	if _, ok := mopts[moptRO]; ok {
@@ -130,10 +158,13 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		maxCachedPages = n
 	}
 
-	var cu cleanup.Cleanup
-	defer cu.Clean()
+	if len(mopts) != 0 {
+		ctx.Warningf("ext4.GetFilesystem: unknown mount options: %v", mopts)
+		return nil, nil, linuxerr.EINVAL
+	}
 
 	f := os.NewFile(uintptr(ifd), "ext4 image")
+	fdOwned = false // os.File now owns ifd
 	dev, err := ext4.NewFileDevice(f)
 	if err != nil {
 		f.Close()
@@ -161,7 +192,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	fs := &filesystem{
-		mf:             pgalloc.MemoryFileFromContext(ctx),
+		mf:             mf,
 		clock:          ktime.RealtimeClockFromContext(ctx),
 		devMinor:       devMinor,
 		mopts:          opts.Data,
@@ -170,18 +201,23 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		maxCachedPages: maxCachedPages,
 		image:          image,
 		inodes:         make(map[uint32]*inode),
+		dying:          make(map[uint32]struct{}),
 	}
+	fs.teardownCond.L = &fs.mu
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
 	cu.Add(func() { fs.vfsfs.DecRef(ctx) })
 
+	fs.mu.Lock()
 	rootInode, err := fs.getOrLoadInodeLocked(ext4.RootIno)
 	if err != nil {
+		fs.mu.Unlock()
 		return nil, nil, err
 	}
 	root := fs.newDentry(rootInode)
 	// Hold one reference for fs itself and return one to the caller.
 	root.IncRef()
 	fs.root = root
+	fs.mu.Unlock()
 
 	cu.Release()
 	return &fs.vfsfs, &root.vfsd, nil
@@ -208,8 +244,15 @@ type filesystem struct {
 	ancestryMu sync.RWMutex
 
 	// inodes maps ext4 inode numbers to live in-memory inodes.
-	// Protected by mu.
+	// +checklocks:mu
 	inodes map[uint32]*inode
+
+	// dying tracks inode numbers currently running their zero-ref teardown
+	// (flushing dirty pages / freeing on-disk inode) so concurrent lookups wait
+	// on teardownCond before reloading from disk.
+	// +checklocks:mu
+	dying        map[uint32]struct{}
+	teardownCond sync.Cond
 
 	// root is the root dentry.
 	root *dentry
@@ -228,8 +271,9 @@ func (fs *filesystem) Release(ctx context.Context) {
 	fs.mu.Lock()
 	liveInodes := make([]*inode, 0, len(fs.inodes))
 	for _, ino := range fs.inodes {
-		ino.IncRef()
-		liveInodes = append(liveInodes, ino)
+		if ino.TryIncRef() {
+			liveInodes = append(liveInodes, ino)
+		}
 	}
 	fs.mu.Unlock()
 
@@ -255,6 +299,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 }
 
+// +checklocks:fs.mu
 func (fs *filesystem) detachSubtreeLocked(d *dentry, toDecRef *[]*dentry) {
 	for name, child := range d.childMap {
 		fs.detachSubtreeLocked(child, toDecRef)
@@ -289,51 +334,93 @@ func (fs *filesystem) statFS() linux.Statfs {
 type inode struct {
 	inodeRefs
 
-	fs  *filesystem
-	ino uint32
+	fs    *filesystem
+	ino   uint32
+	ftype uint16 // immutable file type bits (mode & linux.S_IFMT)
 
-	// writeMu serializes writes (including O_APPEND offset reads + size updates)
-	// and is ordered above mm.activeMu (never acquired by Translate).
+	// Immutable special-file backing objects (non-nil only for S_IFIFO / S_IFSOCK).
+	fifo     *pipe.VFSPipe
+	endpoint transport.BoundEndpoint
+
+	// writeMu serializes writes and truncates (including O_APPEND offset reads
+	// and size updates) and is ordered above mm.activeMu (never acquired by Translate).
 	writeMu sync.Mutex
 
-	// mu protects cached metadata fields, diskSize, dirtyMeta, dirtyBytes,
-	// hasSecCap, and unlinked.
-	mu         sync.Mutex
-	mode       uint16
-	uid        uint32
-	gid        uint32
-	rdevMajor  uint32
-	rdevMinor  uint32
-	size       uint64
-	diskSize   uint64
-	blocks     uint64 // in 512-byte sectors
-	dirtyBytes uint64 // bytes of dirty cached pages pending writeback
-	nlink      uint16
-	atime      time.Time
-	mtime      time.Time
-	ctime      time.Time
-	dirtyMeta  bool
-	hasSecCap  bool
-	unlinked   bool
+	// mu protects cached metadata fields (except size/diskSize/dirtyBytes which
+	// are protected by dataMu). Never nested with dataMu.
+	mu sync.Mutex
+	// +checklocks:mu
+	mode uint16
+	// +checklocks:mu
+	uid uint32
+	// +checklocks:mu
+	gid uint32
+	// +checklocks:mu
+	rdevMajor uint32
+	// +checklocks:mu
+	rdevMinor uint32
+	// +checklocks:mu
+	blocks uint64 // in 512-byte sectors
+	// +checklocks:mu
+	nlink uint16
+	// +checklocks:mu
+	atime time.Time
+	// +checklocks:mu
+	mtime time.Time
+	// +checklocks:mu
+	ctime time.Time
+	// +checklocks:mu
+	dirtyMeta bool
+	// +checklocks:mu
+	metaSeq uint64
+	// +checklocks:mu
+	hasSecCap bool
+	// +checklocks:mu
+	unlinked bool
 
 	// mapsMu protects mappings.
-	mapsMu   sync.Mutex
+	mapsMu sync.Mutex
+	// +checklocks:mapsMu
 	mappings memmap.MappingSet
 
-	// dataMu protects cache and dirty page tracking for memmap.Mappable.
+	// dataMu protects size, diskSize, dirtyBytes, cache, and dirty page tracking
+	// for memmap.Mappable. Never nested with mu.
 	dataMu sync.RWMutex
-	cache  fsutil.FileRangeSet
-	dirty  fsutil.DirtySet
+	// +checklocks:dataMu
+	size uint64
+	// +checklocks:dataMu
+	diskSize uint64
+	// +checklocks:dataMu
+	dirtyBytes uint64 // bytes of dirty cached pages pending writeback
+	// +checklocks:dataMu
+	cache fsutil.FileRangeSet
+	// +checklocks:dataMu
+	dirty fsutil.DirtySet
 
 	locks    vfs.FileLocks
 	watches  vfs.Watches
 	landlock vfs.LandlockFileSlot
 }
 
+// +checklocks:fs.mu
 func (fs *filesystem) getOrLoadInodeLocked(ino uint32) (*inode, error) {
-	if existing, ok := fs.inodes[ino]; ok {
-		existing.IncRef()
-		return existing, nil
+	for {
+		if existing, ok := fs.inodes[ino]; ok {
+			if existing.TryIncRef() {
+				return existing, nil
+			}
+			// existing's refcount just reached 0; mark it dying and wait for its
+			// destructor to finish flushing/freeing before reloading from disk.
+			delete(fs.inodes, ino)
+			fs.dying[ino] = struct{}{}
+			fs.teardownCond.Wait()
+			continue
+		}
+		if _, dying := fs.dying[ino]; dying {
+			fs.teardownCond.Wait()
+			continue
+		}
+		break
 	}
 	di, err := fs.image.ReadInode(ino)
 	if err != nil {
@@ -341,18 +428,28 @@ func (fs *filesystem) getOrLoadInodeLocked(ino uint32) (*inode, error) {
 	}
 	i := fs.registerInodeLocked(di)
 	// Existing on-disk inode might carry security.capability xattr.
+	i.mu.Lock()
 	i.hasSecCap = true
+	i.mu.Unlock()
 	return i, nil
 }
 
+// +checklocks:fs.mu
 func (fs *filesystem) registerInodeLocked(di *ext4.DiskInode) *inode {
+	ft := di.FileType()
 	var rdevMaj, rdevMin uint32
-	if ft := di.FileType(); ft == linux.S_IFCHR || ft == linux.S_IFBLK {
+	if ft == linux.S_IFCHR || ft == linux.S_IFBLK {
 		rdevMaj, rdevMin = ext4.DecodeDev(di)
+	}
+	var fifo *pipe.VFSPipe
+	if ft == linux.S_IFIFO {
+		fifo = pipe.NewVFSPipe(true /* isNamed */, pipe.DefaultPipeSize)
 	}
 	i := &inode{
 		fs:        fs,
 		ino:       di.Ino,
+		ftype:     ft,
+		fifo:      fifo,
 		mode:      di.Mode,
 		uid:       di.UID,
 		gid:       di.GID,
@@ -371,60 +468,82 @@ func (fs *filesystem) registerInodeLocked(di *ext4.DiskInode) *inode {
 	return i
 }
 
-func (i *inode) refreshFromDiskLocked(di *ext4.DiskInode) {
+// refreshNonDataFromDisk refreshes non-size metadata from disk without
+// clobbering unflushed regular-file size or dirty buffered timestamps.
+func (i *inode) refreshNonDataFromDisk() {
+	di, err := i.fs.image.ReadInode(i.ino)
+	if err != nil {
+		return
+	}
+	if !i.isRegular() {
+		i.dataMu.Lock()
+		i.size = di.Size
+		i.diskSize = di.Size
+		i.dataMu.Unlock()
+	}
+	i.mu.Lock()
 	i.mode = di.Mode
 	i.uid = di.UID
 	i.gid = di.GID
-	if ft := di.FileType(); ft == linux.S_IFCHR || ft == linux.S_IFBLK {
+	if i.ftype == linux.S_IFCHR || i.ftype == linux.S_IFBLK {
 		i.rdevMajor, i.rdevMinor = ext4.DecodeDev(di)
 	}
-	i.size = di.Size
-	i.diskSize = di.Size
 	i.blocks = di.Sectors(i.fs.image.BlockSize())
 	i.nlink = di.LinksCount
-	i.atime = di.Atime
-	i.mtime = di.Mtime
-	i.ctime = di.Ctime
+	if !i.dirtyMeta {
+		i.atime = di.Atime
+		i.mtime = di.Mtime
+		i.ctime = di.Ctime
+	} else {
+		if di.Ctime.After(i.ctime) {
+			i.ctime = di.Ctime
+		}
+	}
+	i.mu.Unlock()
 }
 
 // DecRef drops a reference on i, freeing cached pages and (if unlinked) the
 // on-disk inode when the last reference is released.
 func (i *inode) DecRef(ctx context.Context) {
 	i.inodeRefs.DecRef(func() {
-		if !i.unlinked {
-			_ = i.syncDirtyPages(ctx)
-		}
-		i.dataMu.Lock()
-		if i.fs.mf != nil {
-			freed := i.cache.DropAll(i.fs.mf)
-			if freed > 0 {
-				i.fs.cachedPages.Add(-freed)
-			}
-		}
-		i.dirty.RemoveAllAndAccount()
-		i.dataMu.Unlock()
-
 		i.fs.mu.Lock()
 		if cur, ok := i.fs.inodes[i.ino]; ok && cur == i {
 			delete(i.fs.inodes, i.ino)
 		}
+		i.fs.dying[i.ino] = struct{}{}
 		i.fs.mu.Unlock()
 
-		if i.unlinked {
+		i.mu.Lock()
+		unlinked := i.unlinked
+		i.mu.Unlock()
+
+		if !unlinked {
+			_ = i.syncDirtyPages(ctx)
+		}
+		i.dataMu.Lock()
+		freed := i.cache.DropAll(i.fs.mf)
+		if freed > 0 {
+			i.fs.cachedPages.Add(-freed)
+		}
+		i.dirty.RemoveAllAndAccount()
+		i.dirtyBytes = 0
+		i.dataMu.Unlock()
+
+		if unlinked {
 			_ = i.fs.image.FreeInode(i.ino)
 		}
+
+		i.fs.mu.Lock()
+		delete(i.fs.dying, i.ino)
+		i.fs.teardownCond.Broadcast()
+		i.fs.mu.Unlock()
 	})
 }
 
-func (i *inode) fileType() uint16 {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	return i.mode & linux.S_IFMT
-}
-
-func (i *inode) isDir() bool     { return i.fileType() == linux.S_IFDIR }
-func (i *inode) isRegular() bool { return i.fileType() == linux.S_IFREG }
-func (i *inode) isSymlink() bool { return i.fileType() == linux.S_IFLNK }
+func (i *inode) fileType() uint16 { return i.ftype }
+func (i *inode) isDir() bool      { return i.ftype == linux.S_IFDIR }
+func (i *inode) isRegular() bool  { return i.ftype == linux.S_IFREG }
+func (i *inode) isSymlink() bool  { return i.ftype == linux.S_IFLNK }
 
 func (i *inode) touchAtime(mnt *vfs.Mount) {
 	if i.fs.readOnly || mnt == nil || mnt.Options().Flags.NoATime || mnt.ReadOnly() {
@@ -434,6 +553,7 @@ func (i *inode) touchAtime(mnt *vfs.Mount) {
 	i.mu.Lock()
 	i.atime = now
 	i.dirtyMeta = true
+	i.metaSeq++
 	i.mu.Unlock()
 }
 
@@ -446,17 +566,18 @@ func (i *inode) killPriv(now time.Time) {
 		i.mode = newMode
 		i.ctime = now
 		i.dirtyMeta = true
+		i.metaSeq++
 	}
 	checkSecCap := i.hasSecCap
 	i.hasSecCap = false
 	i.mu.Unlock()
 
 	if modeChanged {
-		if di, err := i.fs.image.ReadInode(i.ino); err == nil {
-			di.Mode = newMode
+		_, _ = i.fs.image.UpdateInode(i.ino, func(di *ext4.DiskInode) error {
+			di.Mode = uint16(vfs.ClearSUIDAndSGID(uint32(di.Mode)))
 			di.Ctime = now
-			_ = i.fs.image.WriteInode(di)
-		}
+			return nil
+		})
 	}
 	if checkSecCap {
 		_ = i.fs.image.RemoveXattr(i.ino, linux.XATTR_SECURITY_CAPABILITY, now)
@@ -472,7 +593,132 @@ func (i *inode) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) e
 	return vfs.GenericCheckPermissions(creds, ats, mode, nil, uid, gid)
 }
 
+func (i *inode) listXattr(creds *auth.Credentials, size uint64) ([]string, error) {
+	all, err := i.fs.image.ListXattr(i.ino)
+	if err != nil {
+		return nil, err
+	}
+	haveCap := creds.HasRootCapability(linux.CAP_SYS_ADMIN)
+	names := make([]string, 0, len(all))
+	listSize := 0
+	for _, n := range all {
+		if !haveCap && strings.HasPrefix(n, linux.XATTR_TRUSTED_PREFIX) {
+			continue
+		}
+		names = append(names, n)
+		listSize += len(n) + 1
+	}
+	if size != 0 && uint64(listSize) > size {
+		return nil, linuxerr.ERANGE
+	}
+	return names, nil
+}
+
+func (i *inode) getXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions) (string, error) {
+	i.mu.Lock()
+	mode := linux.FileMode(i.mode)
+	kuid := auth.KUID(i.uid)
+	kgid := auth.KGID(i.gid)
+	i.mu.Unlock()
+
+	if vfs.XattrReadNeedsFilePermission(opts.Name) {
+		if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, nil, kuid, kgid); err != nil {
+			return "", err
+		}
+	}
+	if err := vfs.CheckXattrPermissions(creds, vfs.MayRead, mode, kuid, opts.Name); err != nil {
+		return "", err
+	}
+	val, err := i.fs.image.GetXattr(i.ino, opts.Name)
+	if err != nil {
+		return "", err
+	}
+	if opts.Size != 0 && uint64(len(val)) > opts.Size {
+		return "", linuxerr.ERANGE
+	}
+	if opts.Name == linux.XATTR_SECURITY_CAPABILITY && !opts.RawCapability {
+		return auth.FixupVfsCapDataOnGet(creds, val)
+	}
+	return val, nil
+}
+
+func (i *inode) setXattr(ctx context.Context, d *dentry, creds *auth.Credentials, opts *vfs.SetXattrOptions) error {
+	if i.fs.readOnly {
+		return linuxerr.EROFS
+	}
+	i.mu.Lock()
+	mode := linux.FileMode(i.mode)
+	kuid := auth.KUID(i.uid)
+	kgid := auth.KGID(i.gid)
+	i.mu.Unlock()
+
+	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, nil, kuid, kgid); err != nil {
+		return err
+	}
+	if err := vfs.CheckXattrPermissions(creds, vfs.MayWrite, mode, kuid, opts.Name); err != nil {
+		return err
+	}
+	val := opts.Value
+	if opts.Name == linux.XATTR_SECURITY_CAPABILITY {
+		var err error
+		val, err = auth.FixupVfsCapDataOnSet(creds, val, kuid, kgid)
+		if err != nil {
+			return err
+		}
+	}
+	now := i.fs.now()
+	if err := i.fs.image.SetXattr(i.ino, opts.Name, val, opts.Flags, now); err != nil {
+		return err
+	}
+	i.mu.Lock()
+	if opts.Name == linux.XATTR_SECURITY_CAPABILITY {
+		i.hasSecCap = true
+	}
+	i.ctime = now
+	i.mu.Unlock()
+	d.InotifyWithParent(ctx, linux.IN_ATTRIB, 0, vfs.InodeEvent)
+	return nil
+}
+
+func (i *inode) removeXattr(ctx context.Context, d *dentry, creds *auth.Credentials, name string) error {
+	if i.fs.readOnly {
+		return linuxerr.EROFS
+	}
+	i.mu.Lock()
+	mode := linux.FileMode(i.mode)
+	kuid := auth.KUID(i.uid)
+	kgid := auth.KGID(i.gid)
+	i.mu.Unlock()
+
+	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, nil, kuid, kgid); err != nil {
+		return err
+	}
+	if err := vfs.CheckXattrPermissions(creds, vfs.MayWrite, mode, kuid, name); err != nil {
+		return err
+	}
+	if name == linux.XATTR_SECURITY_CAPABILITY && !creds.HasCapabilityOnFile(linux.CAP_SETFCAP, kuid, kgid) {
+		return linuxerr.EPERM
+	}
+	now := i.fs.now()
+	if err := i.fs.image.RemoveXattr(i.ino, name, now); err != nil {
+		return err
+	}
+	i.mu.Lock()
+	if name == linux.XATTR_SECURITY_CAPABILITY {
+		i.hasSecCap = false
+	}
+	i.ctime = now
+	i.mu.Unlock()
+	d.InotifyWithParent(ctx, linux.IN_ATTRIB, 0, vfs.InodeEvent)
+	return nil
+}
+
 func (i *inode) statTo(stat *linux.Statx) {
+	i.dataMu.RLock()
+	size := i.size
+	dirtyBytes := i.dirtyBytes
+	i.dataMu.RUnlock()
+
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	stat.Mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK |
@@ -484,9 +730,9 @@ func (i *inode) statTo(stat *linux.Statx) {
 	stat.GID = i.gid
 	stat.Mode = i.mode
 	stat.Ino = uint64(i.ino)
-	stat.Size = i.size
+	stat.Size = size
 	blocks := i.blocks
-	if dirtySectors := (i.dirtyBytes + 511) / 512; dirtySectors > blocks {
+	if dirtySectors := (dirtyBytes + 511) / 512; dirtySectors > blocks {
 		blocks = dirtySectors
 	}
 	stat.Blocks = blocks
@@ -506,7 +752,8 @@ type dentry struct {
 	refs atomicbitops.Int64
 
 	parent atomic.Pointer[dentry]
-	name   string
+	// name is protected by inode.fs.ancestryMu.
+	name string
 
 	inode *inode
 
@@ -566,7 +813,7 @@ func (d *dentry) RefType() string { return "ext4.dentry" }
 
 // LeakMessage implements refs.CheckedObject.LeakMessage.
 func (d *dentry) LeakMessage() string {
-	return fmt.Sprintf("[ext4.dentry %p name=%q ino=%d] refs=%d", d, d.name, d.inode.ino, d.refs.Load())
+	return fmt.Sprintf("[ext4.dentry %p ino=%d] refs=%d", d, d.inode.ino, d.refs.Load())
 }
 
 // LogRefs implements refs.CheckedObject.LogRefs.
@@ -577,9 +824,11 @@ func (d *dentry) InotifyWithParent(ctx context.Context, events, cookie uint32, e
 	if d.inode.isDir() {
 		events |= linux.IN_ISDIR
 	}
+	d.inode.fs.ancestryMu.RLock()
 	if parent := d.parent.Load(); parent != nil {
 		parent.inode.watches.Notify(ctx, d.name, events, cookie, et, false)
 	}
+	d.inode.fs.ancestryMu.RUnlock()
 	d.inode.watches.Notify(ctx, "", events, cookie, et, false)
 }
 
@@ -592,14 +841,17 @@ func (d *dentry) LandlockSlot() vfs.LandlockSlot { return &d.inode.landlock }
 // OnZeroWatches implements vfs.DentryImpl.OnZeroWatches.
 func (d *dentry) OnZeroWatches(ctx context.Context) {}
 
-func (d *dentry) insertChildLocked(name string, child *dentry) {
-	if d.childMap == nil {
-		d.childMap = make(map[string]*dentry)
+// +checklocks:fs.mu
+func (fs *filesystem) insertChildLocked(parent *dentry, name string, child *dentry) {
+	if parent.childMap == nil {
+		parent.childMap = make(map[string]*dentry)
 	}
-	d.IncRef() // child's ref on parent
-	child.parent.Store(d)
+	parent.IncRef() // child's ref on parent
+	fs.ancestryMu.Lock()
+	child.parent.Store(parent)
 	child.name = name
-	d.childMap[name] = child
+	fs.ancestryMu.Unlock()
+	parent.childMap[name] = child
 }
 
 // fileDescription is embedded by regularFileFD and directoryFD.
@@ -635,7 +887,7 @@ func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions)
 		return err
 	}
 	defer mnt.EndWrite()
-	return fd.inode().setStat(ctx, auth.CredentialsFromContext(ctx), opts)
+	return fd.inode().setStat(ctx, fd.dentry(), auth.CredentialsFromContext(ctx), opts)
 }
 
 // StatFS implements vfs.FileDescriptionImpl.StatFS.
@@ -645,12 +897,12 @@ func (fd *fileDescription) StatFS(ctx context.Context) (linux.Statfs, error) {
 
 // ListXattr implements vfs.FileDescriptionImpl.ListXattr.
 func (fd *fileDescription) ListXattr(ctx context.Context, size uint64) ([]string, error) {
-	return fd.filesystem().image.ListXattr(fd.inode().ino)
+	return fd.inode().listXattr(auth.CredentialsFromContext(ctx), size)
 }
 
 // GetXattr implements vfs.FileDescriptionImpl.GetXattr.
 func (fd *fileDescription) GetXattr(ctx context.Context, opts vfs.GetXattrOptions) (string, error) {
-	return fd.filesystem().image.GetXattr(fd.inode().ino, opts.Name)
+	return fd.inode().getXattr(auth.CredentialsFromContext(ctx), &opts)
 }
 
 // SetXattr implements vfs.FileDescriptionImpl.SetXattr.
@@ -660,11 +912,7 @@ func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOption
 		return err
 	}
 	defer mnt.EndWrite()
-	if err := fd.filesystem().image.SetXattr(fd.inode().ino, opts.Name, opts.Value, opts.Flags, fd.filesystem().now()); err != nil {
-		return err
-	}
-	fd.inode().refreshMetadataFromDisk()
-	return nil
+	return fd.inode().setXattr(ctx, fd.dentry(), auth.CredentialsFromContext(ctx), &opts)
 }
 
 // RemoveXattr implements vfs.FileDescriptionImpl.RemoveXattr.
@@ -674,11 +922,7 @@ func (fd *fileDescription) RemoveXattr(ctx context.Context, name string) error {
 		return err
 	}
 	defer mnt.EndWrite()
-	if err := fd.filesystem().image.RemoveXattr(fd.inode().ino, name, fd.filesystem().now()); err != nil {
-		return err
-	}
-	fd.inode().refreshMetadataFromDisk()
-	return nil
+	return fd.inode().removeXattr(ctx, fd.dentry(), auth.CredentialsFromContext(ctx), name)
 }
 
 // Sync implements vfs.FileDescriptionImpl.Sync.

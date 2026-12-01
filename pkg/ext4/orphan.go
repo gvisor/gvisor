@@ -14,15 +14,22 @@
 
 package ext4
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // addOrphanLocked prepends an unlinked-but-still-open inode (LinksCount == 0)
 // to the on-disk ext4 orphan list (s_last_orphan -> i_dtime chain).
 //
-// Must be called inside withTxLocked.
+// +checklocks:img.mu
 func (img *Image) addOrphanLocked(di *DiskInode) error {
-	// Guard against duplicate insertion.
-	for cur := img.sb.LastOrphan; cur != 0; {
+	// Guard against duplicate insertion and corrupt cycles.
+	cur := img.sb.LastOrphan
+	for steps := uint32(0); cur != 0; steps++ {
+		if steps >= img.sb.InodesCount {
+			return errCorrupt("cycle in orphan inode list")
+		}
 		if cur == di.Ino {
 			return img.writeInodeLocked(di)
 		}
@@ -35,7 +42,6 @@ func (img *Image) addOrphanLocked(di *DiskInode) error {
 
 	di.Dtime = img.sb.LastOrphan
 	img.sb.LastOrphan = di.Ino
-	img.sbDirty = true
 	if err := img.writeInodeLocked(di); err != nil {
 		return err
 	}
@@ -44,7 +50,7 @@ func (img *Image) addOrphanLocked(di *DiskInode) error {
 
 // removeOrphanLocked removes ino from the on-disk orphan list if present.
 //
-// Must be called inside withTxLocked.
+// +checklocks:img.mu
 func (img *Image) removeOrphanLocked(ino uint32) error {
 	if img.sb.LastOrphan == 0 {
 		return nil
@@ -55,7 +61,6 @@ func (img *Image) removeOrphanLocked(ino uint32) error {
 			return err
 		}
 		img.sb.LastOrphan = di.Dtime
-		img.sbDirty = true
 		return img.writeSuperBlockLocked()
 	}
 
@@ -82,11 +87,15 @@ func (img *Image) removeOrphanLocked(ino uint32) error {
 	return nil
 }
 
-// recoverOrphansLocked walks s_last_orphan on RW mount (after JBD2 replay) and
-// frees every orphaned inode and its allocated blocks.
+// recoverOrphansLocked walks s_last_orphan on RW mount (after JBD2 replay):
+// frees unlinked inodes (LinksCount == 0) and truncates live inodes
+// (LinksCount > 0, e.g. interrupted truncate/DIO) to their recorded i_size.
+//
+// +checklocks:img.mu
 func (img *Image) recoverOrphansLocked() (int, error) {
 	recovered := 0
 	seen := make(map[uint32]bool)
+	now := time.Now()
 	for img.sb.LastOrphan != 0 {
 		ino := img.sb.LastOrphan
 		if seen[ino] {
@@ -94,19 +103,12 @@ func (img *Image) recoverOrphansLocked() (int, error) {
 		}
 		seen[ino] = true
 
-		err := img.withTxLocked(func() error {
-			di, err := img.readInodeLocked(ino)
-			if err != nil {
-				return err
-			}
-			img.sb.LastOrphan = di.Dtime
-			img.sbDirty = true
-			if err := img.writeSuperBlockLocked(); err != nil {
-				return err
-			}
-			return img.freeInodeLocked(di)
-		})
+		tx, err := img.beginOpTxLocked()
 		if err != nil {
+			return recovered, fmt.Errorf("recovering orphan inode %d: %w", ino, err)
+		}
+		err = img.recoverOneOrphanLocked(ino, now)
+		if err := img.finishOpTxLocked(tx, err); err != nil {
 			return recovered, fmt.Errorf("recovering orphan inode %d: %w", ino, err)
 		}
 		recovered++
@@ -118,4 +120,21 @@ func (img *Image) recoverOrphansLocked() (int, error) {
 		}
 	}
 	return recovered, nil
+}
+
+// +checklocks:img.mu
+func (img *Image) recoverOneOrphanLocked(ino uint32, now time.Time) error {
+	di, err := img.readInodeLocked(ino)
+	if err != nil {
+		return err
+	}
+	img.sb.LastOrphan = di.Dtime
+	if err := img.writeSuperBlockLocked(); err != nil {
+		return err
+	}
+	if di.LinksCount == 0 {
+		return img.freeInodeLocked(di)
+	}
+	di.Dtime = 0
+	return img.truncateLocked(di, di.Size, now)
 }

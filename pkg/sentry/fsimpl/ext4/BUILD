@@ -38,7 +38,6 @@ go_library(
         "fstree.go",
         "inode_refs.go",
         "regular_file.go",
-        "save_restore.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
@@ -54,6 +53,7 @@ go_library(
         "//pkg/safemem",
         "//pkg/sentry/fsutil",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/pipe",
         "//pkg/sentry/ktime",
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
@@ -62,6 +62,7 @@ go_library(
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
@@ -76,7 +77,9 @@ go_test(
     embed = [":ext4"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/ext4",
         "//pkg/fspath",
         "//pkg/hostarch",
         "//pkg/sentry/contexttest",

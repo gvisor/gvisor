@@ -134,6 +134,17 @@ go_test(
 )
 
 go_test(
+    name = "ext4_image_test",
+    size = "small",
+    srcs = ["ext4_image_test.go"],
+    embed = [":container"],
+    deps = [
+        "//pkg/ext4",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
     name = "fscheckpoint_compat_test",
     size = "large",
     srcs = [

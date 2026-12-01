@@ -16,6 +16,7 @@ package ext4
 
 import (
 	"io"
+	"math"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -34,22 +35,29 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
-const readaheadBytes = 64 * 1024
+const (
+	readaheadBytes  = 64 * 1024
+	maxIOChunkBytes = 1 * 1024 * 1024
+)
 
 type regularFileFD struct {
 	fileDescription
 
 	offMu sync.Mutex
-	off   int64
+	// +checklocks:offMu
+	off int64
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
-// Flushes dirty page-cache pages on close of a writable file description
-// (close-time writeback into the compound JBD2 transaction).
+// Flushes dirty page-cache pages on close of a writable file description;
+// commits immediately only in CommitModePerOp so CommitModeBatched preserves
+// compound group-commit amortization.
 func (fd *regularFileFD) Release(ctx context.Context) {
 	if fd.vfsfd.IsWritable() {
 		_ = fd.inode().syncDirtyPages(ctx)
-		_ = fd.filesystem().image.Commit()
+		if fd.filesystem().commitMode == ext4.CommitModePerOp {
+			_ = fd.filesystem().image.Commit()
+		}
 	}
 }
 
@@ -68,14 +76,9 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 	}
 
 	ino := fd.inode()
-	if ino.fs.mf == nil {
-		return dst.CopyOutFrom(ctx, &ext4DirectReader{inode: ino, off: uint64(offset)})
-	}
-
-	ino.mu.Lock()
+	ino.dataMu.RLock()
 	fileSize := ino.size
-	diskSize := ino.diskSize
-	ino.mu.Unlock()
+	ino.dataMu.RUnlock()
 
 	if uint64(offset) >= fileSize {
 		return 0, io.EOF
@@ -85,63 +88,84 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		toRead = avail
 	}
 	dst = dst.TakeFirst64(int64(toRead))
-	end := uint64(offset) + toRead
-
-	pgStart := hostarch.PageRoundDown(uint64(offset))
-	pgEnd, ok := hostarch.PageRoundUp(end)
+	filePGEnd, ok := hostarch.PageRoundUp(fileSize)
 	if !ok {
 		return 0, linuxerr.EINVAL
 	}
-	req := memmap.MappableRange{Start: pgStart, End: pgEnd}
 
-	// Pre-populate missing pages before CopyOutFrom so we never hold
-	// ino.dataMu across mm address translation (which may call Translate on
-	// the same inode, e.g. MMapFileTest.SelfRead).
-	ino.dataMu.RLock()
-	needFill := ino.cache.PagesToFill(req, req) > 0
-	ino.dataMu.RUnlock()
-
-	var pagesAlloced uint64
-	if needFill {
-		filePGEnd, _ := hostarch.PageRoundUp(fileSize)
-		optEnd := pgEnd + readaheadBytes
-		if optEnd > filePGEnd || optEnd < pgEnd {
-			optEnd = filePGEnd
+	var total int64
+	curOff := uint64(offset)
+	endAll := curOff + toRead
+	for curOff < endAll {
+		chunkEnd := curOff + maxIOChunkBytes
+		if chunkEnd > endAll || chunkEnd < curOff {
+			chunkEnd = endAll
 		}
-		opt := memmap.MappableRange{Start: pgStart, End: optEnd}
+		pgStart := hostarch.PageRoundDown(curOff)
+		pgEnd, ok := hostarch.PageRoundUp(chunkEnd)
+		if !ok {
+			return total, linuxerr.EINVAL
+		}
+		req := memmap.MappableRange{Start: pgStart, End: pgEnd}
 
-		ino.dataMu.Lock()
-		var fillErr error
-		pagesAlloced, fillErr = ino.fillCacheLocked(ctx, req, opt, diskSize, true /* readFromDisk */)
+		// Pre-populate missing pages in bounded chunks before CopyOutFrom so
+		// we never hold ino.dataMu across mm address translation (which may
+		// invoke Translate on this inode, e.g. MMapFileTest.SelfRead).
+		ino.dataMu.RLock()
+		needFill := ino.cache.PagesToFill(req, req) > 0
+		ino.dataMu.RUnlock()
+
+		var pagesAlloced uint64
+		if needFill {
+			optEnd := pgEnd + readaheadBytes
+			if optEnd > filePGEnd || optEnd < pgEnd {
+				optEnd = filePGEnd
+			}
+			opt := memmap.MappableRange{Start: pgStart, End: optEnd}
+
+			ino.dataMu.Lock()
+			var fillErr error
+			pagesAlloced, fillErr = ino.fillCacheLocked(ctx, req, opt)
+			if pagesAlloced > 0 {
+				ino.fs.cachedPages.Add(pagesAlloced)
+			}
+			ino.dataMu.Unlock()
+			if fillErr != nil && fillErr != io.EOF {
+				return total, fillErr
+			}
+		}
+
+		chunkLen := int64(chunkEnd - curOff)
+		n, err := dst.TakeFirst64(chunkLen).CopyOutFrom(ctx, &pageCacheReader{
+			ctx:   ctx,
+			inode: ino,
+			off:   curOff,
+			end:   chunkEnd,
+		})
+		total += n
+		curOff += uint64(n)
+		dst = dst.DropFirst64(n)
 		if pagesAlloced > 0 {
-			ino.fs.cachedPages.Add(pagesAlloced)
+			ino.fs.evictPageCacheIfNeeded(ctx, ino, req)
 		}
-		ino.dataMu.Unlock()
-		if fillErr != nil && fillErr != io.EOF {
-			return 0, fillErr
+		if err != nil {
+			return total, err
+		}
+		if n < chunkLen {
+			break
 		}
 	}
-
-	n, err := dst.CopyOutFrom(ctx, &pageCacheReader{
-		ctx:      ctx,
-		inode:    ino,
-		off:      uint64(offset),
-		end:      end,
-		diskSize: diskSize,
-	})
-
-	if pagesAlloced > 0 {
-		ino.fs.evictPageCacheIfNeeded(ctx, ino)
+	if total > 0 {
+		ino.touchAtime(fd.vfsfd.Mount())
 	}
-	return n, err
+	return total, nil
 }
 
 type pageCacheReader struct {
-	ctx      context.Context
-	inode    *inode
-	off      uint64
-	end      uint64
-	diskSize uint64
+	ctx   context.Context
+	inode *inode
+	off   uint64
+	end   uint64
 }
 
 // ReadToBlocks implements safemem.Reader.ReadToBlocks.
@@ -162,13 +186,14 @@ func (r *pageCacheReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 			}
 			req := memmap.MappableRange{Start: pgStart, End: pgEnd}
 			r.inode.dataMu.Lock()
-			if alloced, fillErr := r.inode.fillCacheLocked(r.ctx, req, req, r.diskSize, true); alloced > 0 {
+			alloced, fillErr := r.inode.fillCacheLocked(r.ctx, req, req)
+			if alloced > 0 {
 				r.inode.fs.cachedPages.Add(alloced)
-			} else if fillErr != nil && fillErr != io.EOF {
-				r.inode.dataMu.Unlock()
-				return total, fillErr
 			}
 			r.inode.dataMu.Unlock()
+			if fillErr != nil && fillErr != io.EOF {
+				return total, fillErr
+			}
 			r.inode.dataMu.RLock()
 			seg = r.inode.cache.FindSegment(r.off)
 			if !seg.Ok() {
@@ -201,36 +226,6 @@ func (r *pageCacheReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 	}
 	if !dsts.IsEmpty() && r.off >= r.end {
 		return total, io.EOF
-	}
-	return total, nil
-}
-
-type ext4DirectReader struct {
-	inode *inode
-	off   uint64
-}
-
-func (r *ext4DirectReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
-	var total uint64
-	for !dsts.IsEmpty() {
-		blk := dsts.Head()
-		buf := make([]byte, blk.Len())
-		n, err := r.inode.fs.image.ReadData(r.inode.ino, r.off, buf)
-		if n > 0 {
-			copied, cpErr := safemem.Copy(blk, safemem.BlockFromSafeSlice(buf[:n]))
-			r.off += uint64(copied)
-			total += uint64(copied)
-			if cpErr != nil {
-				return total, cpErr
-			}
-		}
-		if err != nil {
-			return total, err
-		}
-		if n < blk.Len() {
-			return total, io.EOF
-		}
-		dsts = dsts.Tail()
 	}
 	return total, nil
 }
@@ -276,9 +271,22 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 
 	ino.writeMu.Lock()
 	if fd.vfsfd.StatusFlags()&linux.O_APPEND != 0 {
-		ino.mu.Lock()
-		offset = int64(ino.size)
-		ino.mu.Unlock()
+		ino.dataMu.RLock()
+		sz := ino.size
+		ino.dataMu.RUnlock()
+		if sz > math.MaxInt64 {
+			ino.writeMu.Unlock()
+			return 0, offset, linuxerr.EFBIG
+		}
+		offset = int64(sz)
+	}
+	maxSize := ino.fs.image.MaxFileSize()
+	if uint64(offset) >= maxSize {
+		ino.writeMu.Unlock()
+		return 0, offset, linuxerr.EFBIG
+	}
+	if avail := maxSize - uint64(offset); uint64(srclen) > avail {
+		srclen = int64(avail)
 	}
 	endOff := offset + srclen
 	if endOff < offset {
@@ -292,102 +300,119 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	}
 	src = src.TakeFirst64(srclen)
 
-	if ino.fs.mf == nil {
-		n, werr := fd.pwriteDirect(ctx, ino, src, uint64(offset))
-		if n > 0 {
-			ino.killPriv(ino.fs.now())
-		}
-		ino.writeMu.Unlock()
-		return n, offset + n, werr
-	}
-
 	start := uint64(offset)
-	end := start + uint64(srclen)
-	pgStart := hostarch.PageRoundDown(start)
-	pgEnd, ok := hostarch.PageRoundUp(end)
-	if !ok {
-		ino.writeMu.Unlock()
-		return 0, offset, linuxerr.EINVAL
-	}
-	mr := memmap.MappableRange{Start: pgStart, End: pgEnd}
+	endAll := start + uint64(srclen)
+	curOff := start
+	var total int64
+	var werr error
+	var totalPagesAlloced uint64
+	var lastRange memmap.MappableRange
 
-	ino.mu.Lock()
-	diskSize := ino.diskSize
-	ino.mu.Unlock()
+	for curOff < endAll {
+		chunkEnd := curOff + maxIOChunkBytes
+		if chunkEnd > endAll || chunkEnd < curOff {
+			chunkEnd = endAll
+		}
+		pgStart := hostarch.PageRoundDown(curOff)
+		pgEnd, ok := hostarch.PageRoundUp(chunkEnd)
+		if !ok {
+			werr = linuxerr.EINVAL
+			break
+		}
+		mr := memmap.MappableRange{Start: pgStart, End: pgEnd}
+		lastRange = mr
 
-	// Avoid reading from disk for full-page overwrites.
-	needDiskRead := start != pgStart || end != pgEnd
-
-	// Pre-populate pages, then unlock dataMu before CopyInTo so mm address
-	// translation (which may invoke Translate on this inode) never deadlocks.
-	ino.dataMu.Lock()
-	pagesAlloced, fillErr := ino.fillCacheLocked(ctx, mr, mr, diskSize, needDiskRead)
-	if pagesAlloced > 0 {
-		ino.fs.cachedPages.Add(pagesAlloced)
-	}
-	ino.dataMu.Unlock()
-	if fillErr != nil && fillErr != io.EOF {
-		ino.writeMu.Unlock()
-		return 0, offset, fillErr
-	}
-
-	w := &pageCacheWriter{
-		ctx:          ctx,
-		inode:        ino,
-		off:          start,
-		end:          end,
-		diskSize:     diskSize,
-		needDiskRead: needDiskRead,
-	}
-	n, werr := src.CopyInTo(ctx, w)
-
-	if n > 0 {
-		writtenEnd := start + uint64(n)
-		dirtyEnd, _ := hostarch.PageRoundUp(writtenEnd)
+		// Pre-populate pages (reading any existing on-disk bytes < diskSize so
+		// EFAULT never zero-corrupts prior file contents), then unlock dataMu
+		// before CopyInTo so mm address translation never deadlocks.
 		ino.dataMu.Lock()
-		ino.dirty.MarkDirty(memmap.MappableRange{Start: pgStart, End: dirtyEnd})
-		var dirtyTotal uint64
-		for seg := ino.dirty.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
-			dirtyTotal += seg.Range().Length()
+		pagesAlloced, fillErr := ino.fillCacheLocked(ctx, mr, mr)
+		if pagesAlloced > 0 {
+			ino.fs.cachedPages.Add(pagesAlloced)
+			totalPagesAlloced += pagesAlloced
 		}
 		ino.dataMu.Unlock()
+		if fillErr != nil && fillErr != io.EOF {
+			werr = fillErr
+			break
+		}
 
+		chunkLen := int64(chunkEnd - curOff)
+		w := &pageCacheWriter{
+			ctx:   ctx,
+			inode: ino,
+			off:   curOff,
+			end:   chunkEnd,
+		}
+		n, cerr := src.TakeFirst64(chunkLen).CopyInTo(ctx, w)
+		if n > 0 {
+			writtenEnd := curOff + uint64(n)
+			dirtyEnd, ok := hostarch.PageRoundUp(writtenEnd)
+			if !ok {
+				werr = linuxerr.EINVAL
+				break
+			}
+			// Advance ino.size and mark dirty atomically under ino.dataMu so a
+			// concurrent syncDirtyPages never sees dirty pages beyond ino.size.
+			ino.dataMu.Lock()
+			if writtenEnd > ino.size {
+				ino.size = writtenEnd
+			}
+			ino.dirty.MarkDirty(memmap.MappableRange{Start: pgStart, End: dirtyEnd})
+			ino.dirtyBytes = computeDirtyBytesLocked(&ino.dirty)
+			ino.dataMu.Unlock()
+
+			total += n
+			curOff += uint64(n)
+			src = src.DropFirst64(n)
+		}
+		if cerr != nil {
+			werr = cerr
+			break
+		}
+		if n < chunkLen {
+			break
+		}
+	}
+
+	if total > 0 {
 		now := ino.fs.now()
 		ino.mu.Lock()
-		if writtenEnd > ino.size {
-			ino.size = writtenEnd
-		}
-		ino.dirtyBytes = dirtyTotal
 		ino.mtime = now
 		ino.ctime = now
 		ino.dirtyMeta = true
+		ino.metaSeq++
 		ino.mu.Unlock()
 
 		ino.killPriv(now)
 
-		// In PerOp eager durability mode, flush dirty pages immediately so every
-		// completed write(2) is durable in the JBD2 log.
-		if ino.fs.commitMode == ext4.CommitModePerOp {
+		statusFlags := fd.vfsfd.StatusFlags()
+		needSync := statusFlags&(linux.O_SYNC|linux.O_DSYNC) != 0 ||
+			opts.Flags&(linux.RWF_SYNC|linux.RWF_DSYNC) != 0
+		if needSync || ino.fs.commitMode == ext4.CommitModePerOp {
 			if serr := ino.syncDirtyPages(ctx); serr != nil && werr == nil {
 				werr = serr
+			}
+			if needSync && werr == nil {
+				if serr := ino.fs.image.Sync(); serr != nil {
+					werr = serr
+				}
 			}
 		}
 	}
 	ino.writeMu.Unlock()
 
-	if pagesAlloced > 0 {
-		ino.fs.evictPageCacheIfNeeded(ctx, ino)
+	if totalPagesAlloced > 0 {
+		ino.fs.evictPageCacheIfNeeded(ctx, ino, lastRange)
 	}
-	return n, offset + n, werr
+	return total, offset + total, werr
 }
 
 type pageCacheWriter struct {
-	ctx          context.Context
-	inode        *inode
-	off          uint64
-	end          uint64
-	diskSize     uint64
-	needDiskRead bool
+	ctx   context.Context
+	inode *inode
+	off   uint64
+	end   uint64
 }
 
 // WriteFromBlocks implements safemem.Writer.WriteFromBlocks.
@@ -406,9 +431,11 @@ func (w *pageCacheWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error)
 				return total, linuxerr.EINVAL
 			}
 			mr := memmap.MappableRange{Start: pgStart, End: pgEnd}
-			if alloced, fillErr := w.inode.fillCacheLocked(w.ctx, mr, mr, w.diskSize, w.needDiskRead); alloced > 0 {
+			alloced, fillErr := w.inode.fillCacheLocked(w.ctx, mr, mr)
+			if alloced > 0 {
 				w.inode.fs.cachedPages.Add(alloced)
-			} else if fillErr != nil && fillErr != io.EOF {
+			}
+			if fillErr != nil && fillErr != io.EOF {
 				w.inode.dataMu.Unlock()
 				return total, fillErr
 			}
@@ -444,47 +471,6 @@ func (w *pageCacheWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error)
 	return total, nil
 }
 
-func (fd *regularFileFD) pwriteDirect(ctx context.Context, ino *inode, src usermem.IOSequence, offset uint64) (int64, error) {
-	w := &ext4DirectWriter{
-		inode: ino,
-		off:   offset,
-		now:   ino.fs.now(),
-	}
-	n, err := src.CopyInTo(ctx, w)
-	if n > 0 {
-		ino.refreshMetadataFromDisk()
-	}
-	return n, err
-}
-
-type ext4DirectWriter struct {
-	inode *inode
-	off   uint64
-	now   time.Time
-}
-
-func (w *ext4DirectWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error) {
-	var total uint64
-	for !srcs.IsEmpty() {
-		blk := srcs.Head()
-		buf := make([]byte, blk.Len())
-		copied, cpErr := safemem.Copy(safemem.BlockFromSafeSlice(buf), blk)
-		if copied > 0 {
-			n, err := w.inode.fs.image.WriteData(w.inode.ino, w.off, buf[:copied], w.now)
-			w.off += uint64(n)
-			total += uint64(n)
-			if err != nil {
-				return total, err
-			}
-		}
-		if cpErr != nil {
-			return total, cpErr
-		}
-		srcs = srcs.Tail()
-	}
-	return total, nil
-}
-
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *regularFileFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	fd.offMu.Lock()
@@ -504,9 +490,10 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 	case linux.SEEK_CUR:
 		offset += fd.off
 	case linux.SEEK_END:
-		fd.inode().mu.Lock()
-		size := fd.inode().size
-		fd.inode().mu.Unlock()
+		ino := fd.inode()
+		ino.dataMu.RLock()
+		size := ino.size
+		ino.dataMu.RUnlock()
 		offset += int64(size)
 	default:
 		return 0, linuxerr.EINVAL
@@ -527,16 +514,23 @@ func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpt
 }
 
 // fillCacheLocked populates missing pages in required (and optionally optional).
-// Pages below diskPGEnd are loaded from ext4 (unless readFromDisk is false for
-// full-page overwrites); pages at or above diskPGEnd are allocated zero-filled.
+// Pages below i.diskSize's rounded-up end are loaded from ext4; pages at or
+// above diskPGEnd are allocated zero-filled.
 //
-// Preconditions: i.dataMu is held for writing.
-func (i *inode) fillCacheLocked(ctx context.Context, required, optional memmap.MappableRange, diskSize uint64, readFromDisk bool) (uint64, error) {
+// +checklocks:i.dataMu
+func (i *inode) fillCacheLocked(ctx context.Context, required, optional memmap.MappableRange) (uint64, error) {
 	if i.cache.PagesToFill(required, required) == 0 {
 		return 0, nil
 	}
-	allocOpts := pgalloc.AllocOpts{Kind: usage.PageCache}
-	diskPGEnd, _ := hostarch.PageRoundUp(diskSize)
+	allocOpts := pgalloc.AllocOpts{
+		Kind:    usage.PageCache,
+		MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx),
+	}
+	diskSize := i.diskSize
+	diskPGEnd, ok := hostarch.PageRoundUp(diskSize)
+	if !ok {
+		return 0, linuxerr.EINVAL
+	}
 
 	var totalPages uint64
 
@@ -550,11 +544,7 @@ func (i *inode) fillCacheLocked(ctx context.Context, required, optional memmap.M
 		if subOpt.End > diskPGEnd {
 			subOpt.End = diskPGEnd
 		}
-		var reader func(context.Context, safemem.BlockSeq, uint64) (uint64, error)
-		if readFromDisk {
-			reader = i.readFromImage
-		}
-		n, err := i.cache.Fill(ctx, subReq, subOpt, diskSize, i.fs.mf, allocOpts, reader)
+		n, err := i.cache.Fill(ctx, subReq, subOpt, diskSize, i.fs.mf, allocOpts, i.readFromImage)
 		totalPages += n
 		if err != nil && err != io.EOF {
 			return totalPages, err
@@ -595,12 +585,21 @@ func (i *inode) readFromImage(ctx context.Context, dsts safemem.BlockSeq, offset
 	return total, nil
 }
 
+func computeDirtyBytesLocked(dirty *fsutil.DirtySet) uint64 {
+	var total uint64
+	for seg := dirty.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		total += seg.Range().Length()
+	}
+	return total
+}
+
 // evictPageCacheIfNeeded keeps total MemoryFile pages across the ext4 mount
-// bounded by fs.maxCachedPages by flushing and dropping unmapped inodes' pages.
+// bounded by fs.maxCachedPages by flushing and dropping unmapped inodes' pages,
+// and if still over budget, dropping cold ranges outside activeRange on activeIno.
 //
 // Preconditions: caller holds NO filesystem or inode locks.
-func (fs *filesystem) evictPageCacheIfNeeded(ctx context.Context, exclude *inode) {
-	if fs.mf == nil || fs.cachedPages.Load() <= fs.maxCachedPages {
+func (fs *filesystem) evictPageCacheIfNeeded(ctx context.Context, activeIno *inode, activeRange memmap.MappableRange) {
+	if fs.cachedPages.Load() <= fs.maxCachedPages {
 		return
 	}
 	target := fs.maxCachedPages / 2
@@ -608,11 +607,12 @@ func (fs *filesystem) evictPageCacheIfNeeded(ctx context.Context, exclude *inode
 	fs.mu.Lock()
 	candidates := make([]*inode, 0, len(fs.inodes))
 	for _, ino := range fs.inodes {
-		if ino == exclude || !ino.isRegular() {
+		if ino == activeIno || !ino.isRegular() {
 			continue
 		}
-		ino.IncRef()
-		candidates = append(candidates, ino)
+		if ino.TryIncRef() {
+			candidates = append(candidates, ino)
+		}
 	}
 	fs.mu.Unlock()
 
@@ -620,8 +620,7 @@ func (fs *filesystem) evictPageCacheIfNeeded(ctx context.Context, exclude *inode
 		if fs.cachedPages.Load() > target {
 			_ = ino.syncDirtyPages(ctx)
 			ino.mapsMu.Lock()
-			hasMappings := !ino.mappings.IsEmpty()
-			if !hasMappings {
+			if ino.mappings.IsEmpty() {
 				ino.dataMu.Lock()
 				if ino.dirty.IsEmpty() {
 					if freed := ino.cache.DropAll(fs.mf); freed > 0 {
@@ -634,33 +633,56 @@ func (fs *filesystem) evictPageCacheIfNeeded(ctx context.Context, exclude *inode
 		}
 		ino.DecRef(ctx)
 	}
-}
 
-func (i *inode) refreshMetadataFromDisk() {
-	di, err := i.fs.image.ReadInode(i.ino)
-	if err != nil {
-		return
+	// If a single large file exceeds the cache budget on its own, flush and
+	// drop its cold cached ranges outside activeRange.
+	if activeIno != nil && activeIno.isRegular() && fs.cachedPages.Load() > target {
+		_ = activeIno.syncDirtyPages(ctx)
+		activeIno.mapsMu.Lock()
+		if activeIno.mappings.IsEmpty() {
+			activeIno.dataMu.Lock()
+			if activeIno.dirty.IsEmpty() {
+				var freed uint64
+				dropRange := func(mr memmap.MappableRange) {
+					if mr.Length() == 0 {
+						return
+					}
+					activeIno.cache.RemoveRangeWith(mr, func(seg fsutil.FileRangeIterator) {
+						fs.mf.DecRef(seg.FileRange())
+						freed += seg.Range().Length() >> hostarch.PageShift
+					})
+				}
+				if activeRange.Start > 0 {
+					dropRange(memmap.MappableRange{Start: 0, End: activeRange.Start})
+				}
+				if activeRange.End < math.MaxUint64 {
+					dropRange(memmap.MappableRange{Start: activeRange.End, End: math.MaxUint64})
+				}
+				if freed > 0 {
+					fs.cachedPages.Add(-freed)
+				}
+			}
+			activeIno.dataMu.Unlock()
+		}
+		activeIno.mapsMu.Unlock()
 	}
-	i.mu.Lock()
-	i.refreshFromDiskLocked(di)
-	i.mu.Unlock()
 }
 
-func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts vfs.SetStatOptions) error {
+func (i *inode) setStat(ctx context.Context, d *dentry, creds *auth.Credentials, opts vfs.SetStatOptions) error {
 	if i.fs.readOnly {
 		return linuxerr.EROFS
 	}
-	stat := opts.Stat
 	i.mu.Lock()
 	mode := linux.FileMode(i.mode)
 	uid := auth.KUID(i.uid)
 	gid := auth.KGID(i.gid)
-	oldSize := i.size
 	i.mu.Unlock()
 
 	if err := vfs.CheckSetStat(ctx, creds, &opts, mode, nil, uid, gid); err != nil {
 		return err
 	}
+	// Read opts.Stat AFTER CheckSetStat so any S_ISGID stripping is preserved.
+	stat := opts.Stat
 
 	now := i.fs.now()
 	if stat.Mask&linux.STATX_SIZE != 0 {
@@ -670,52 +692,47 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts vfs.S
 		if !i.isRegular() {
 			return linuxerr.EINVAL
 		}
-		if err := i.truncate(ctx, stat.Size, oldSize, now); err != nil {
-			return err
-		}
-	} else if i.isRegular() {
-		if err := i.syncDirtyPages(ctx); err != nil {
+		if err := i.truncate(ctx, stat.Size, now); err != nil {
 			return err
 		}
 	}
 
-	di, err := i.fs.image.ReadInode(i.ino)
-	if err != nil {
-		return err
-	}
-	clearSID := opts.ClearPrivs
-	if stat.Mask&linux.STATX_MODE != 0 {
-		di.Mode = (di.Mode & linux.S_IFMT) | (stat.Mode &^ linux.S_IFMT)
+	di, err := i.fs.image.UpdateInode(i.ino, func(di *ext4.DiskInode) error {
+		clearSID := opts.ClearPrivs
+		if stat.Mask&linux.STATX_MODE != 0 {
+			di.Mode = (di.Mode & linux.S_IFMT) | (stat.Mode &^ linux.S_IFMT)
+			if clearSID {
+				di.Mode = uint16(vfs.ClearSUIDAndSGID(uint32(di.Mode)))
+				clearSID = false
+			}
+		}
+		if stat.Mask&linux.STATX_UID != 0 {
+			di.UID = stat.UID
+		}
+		if stat.Mask&linux.STATX_GID != 0 {
+			di.GID = stat.GID
+		}
 		if clearSID {
 			di.Mode = uint16(vfs.ClearSUIDAndSGID(uint32(di.Mode)))
-			clearSID = false
 		}
-	}
-	if stat.Mask&linux.STATX_UID != 0 {
-		di.UID = stat.UID
-	}
-	if stat.Mask&linux.STATX_GID != 0 {
-		di.GID = stat.GID
-	}
-	if clearSID {
-		di.Mode = uint16(vfs.ClearSUIDAndSGID(uint32(di.Mode)))
-	}
-	if stat.Mask&linux.STATX_ATIME != 0 {
-		if stat.Atime.Nsec == linux.UTIME_NOW {
-			di.Atime = now
-		} else if stat.Atime.Nsec != linux.UTIME_OMIT {
-			di.Atime = time.Unix(stat.Atime.Sec, int64(stat.Atime.Nsec))
+		if stat.Mask&linux.STATX_ATIME != 0 {
+			if stat.Atime.Nsec == linux.UTIME_NOW {
+				di.Atime = now
+			} else if stat.Atime.Nsec != linux.UTIME_OMIT {
+				di.Atime = time.Unix(stat.Atime.Sec, int64(stat.Atime.Nsec))
+			}
 		}
-	}
-	if stat.Mask&linux.STATX_MTIME != 0 {
-		if stat.Mtime.Nsec == linux.UTIME_NOW {
-			di.Mtime = now
-		} else if stat.Mtime.Nsec != linux.UTIME_OMIT {
-			di.Mtime = time.Unix(stat.Mtime.Sec, int64(stat.Mtime.Nsec))
+		if stat.Mask&linux.STATX_MTIME != 0 {
+			if stat.Mtime.Nsec == linux.UTIME_NOW {
+				di.Mtime = now
+			} else if stat.Mtime.Nsec != linux.UTIME_OMIT {
+				di.Mtime = time.Unix(stat.Mtime.Sec, int64(stat.Mtime.Nsec))
+			}
 		}
-	}
-	di.Ctime = now
-	if err := i.fs.image.WriteInode(di); err != nil {
+		di.Ctime = now
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	if opts.ClearPrivs {
@@ -727,19 +744,65 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts vfs.S
 			_ = i.fs.image.RemoveXattr(i.ino, linux.XATTR_SECURITY_CAPABILITY, now)
 		}
 	}
+
 	i.mu.Lock()
-	i.refreshFromDiskLocked(di)
+	i.mode = di.Mode
+	i.uid = di.UID
+	i.gid = di.GID
+	i.blocks = di.Sectors(i.fs.image.BlockSize())
+	if stat.Mask&linux.STATX_ATIME != 0 && stat.Atime.Nsec != linux.UTIME_OMIT {
+		i.atime = di.Atime
+	}
+	if stat.Mask&linux.STATX_MTIME != 0 && stat.Mtime.Nsec != linux.UTIME_OMIT {
+		i.mtime = di.Mtime
+	}
+	i.ctime = di.Ctime
 	i.mu.Unlock()
+
+	if d != nil {
+		var events uint32
+		if stat.Mask&(linux.STATX_MODE|linux.STATX_UID|linux.STATX_GID|linux.STATX_ATIME|linux.STATX_MTIME) != 0 {
+			events |= linux.IN_ATTRIB
+		}
+		if stat.Mask&linux.STATX_SIZE != 0 {
+			events |= linux.IN_MODIFY
+		}
+		if events != 0 {
+			d.InotifyWithParent(ctx, events, 0, vfs.InodeEvent)
+		}
+	}
 	return nil
 }
 
-func (i *inode) truncate(ctx context.Context, newSize, oldSize uint64, now time.Time) error {
+func (i *inode) truncate(ctx context.Context, newSize uint64, now time.Time) error {
+	i.writeMu.Lock()
+	defer i.writeMu.Unlock()
+	return i.truncateLocked(ctx, newSize, now)
+}
+
+// +checklocks:i.writeMu
+func (i *inode) truncateLocked(ctx context.Context, newSize uint64, now time.Time) error {
+	if newSize > i.fs.image.MaxFileSize() {
+		return linuxerr.EFBIG
+	}
 	if err := i.syncDirtyPages(ctx); err != nil {
 		return err
 	}
+
+	i.dataMu.Lock()
+	oldSize := i.size
+	i.size = newSize
+	i.dataMu.Unlock()
+
 	if newSize < oldSize {
-		oldPGEnd, _ := hostarch.PageRoundUp(oldSize)
-		newPGEnd, _ := hostarch.PageRoundUp(newSize)
+		oldPGEnd, okOld := hostarch.PageRoundUp(oldSize)
+		newPGEnd, okNew := hostarch.PageRoundUp(newSize)
+		if !okOld || !okNew {
+			return linuxerr.EINVAL
+		}
+		// Invalidate all live mappings AFTER updating i.size (which Translate
+		// checks under i.dataMu) and BEFORE releasing MemoryFile pages in
+		// cache.Truncate, preventing concurrent Translate from faulting freed pages.
 		if newPGEnd < oldPGEnd {
 			i.mapsMu.Lock()
 			i.mappings.Invalidate(memmap.MappableRange{Start: newPGEnd, End: oldPGEnd}, memmap.InvalidateOpts{
@@ -748,41 +811,69 @@ func (i *inode) truncate(ctx context.Context, newSize, oldSize uint64, now time.
 			i.mapsMu.Unlock()
 		}
 		i.dataMu.Lock()
-		if i.fs.mf != nil {
-			if freed := i.cache.Truncate(newSize, i.fs.mf); freed > 0 {
-				i.fs.cachedPages.Add(-freed)
-			}
+		if freed := i.cache.Truncate(newSize, i.fs.mf); freed > 0 {
+			i.fs.cachedPages.Add(-freed)
 		}
-		i.dirty.KeepClean(memmap.MappableRange{Start: newPGEnd, End: oldPGEnd})
+		if newPGEnd < oldPGEnd {
+			i.dirty.KeepClean(memmap.MappableRange{Start: newPGEnd, End: oldPGEnd})
+		}
+		i.dirtyBytes = computeDirtyBytesLocked(&i.dirty)
 		i.dataMu.Unlock()
 	}
+
 	if err := i.fs.image.Truncate(i.ino, newSize, now); err != nil {
+		// Restore in-memory size to match on-disk state if truncate failed.
+		if di, rerr := i.fs.image.ReadInode(i.ino); rerr == nil {
+			i.dataMu.Lock()
+			i.size = di.Size
+			i.diskSize = di.Size
+			i.dataMu.Unlock()
+		}
 		return err
 	}
-	i.refreshMetadataFromDisk()
+
+	i.dataMu.Lock()
+	i.diskSize = newSize
+	i.dataMu.Unlock()
+
+	if di, err := i.fs.image.ReadInode(i.ino); err == nil {
+		i.mu.Lock()
+		i.blocks = di.Sectors(i.fs.image.BlockSize())
+		i.mtime = di.Mtime
+		i.ctime = di.Ctime
+		i.mu.Unlock()
+	}
 	return nil
 }
 
 // syncDirtyPages writes all dirty cached pages and pending size/time metadata
 // for inode i down to ext4 (and into the active/running JBD2 transaction).
 func (i *inode) syncDirtyPages(ctx context.Context) error {
-	if i.fs.mf == nil || i.fs.readOnly || !i.isRegular() {
+	if i.fs.readOnly || !i.isRegular() {
 		return nil
 	}
+
 	i.mu.Lock()
-	fileSize := i.size
-	diskSize := i.diskSize
 	metaDirty := i.dirtyMeta
+	snapSeq := i.metaSeq
+	atime := i.atime
+	mtime := i.mtime
+	ctime := i.ctime
 	i.mu.Unlock()
 
 	i.dataMu.Lock()
+	fileSize := i.size
+	diskSize := i.diskSize
 	hasDirty := !i.dirty.IsEmpty()
-	if !hasDirty && !metaDirty {
+	if !hasDirty && !metaDirty && fileSize <= diskSize {
 		i.dataMu.Unlock()
 		return nil
 	}
 
-	now := i.fs.now()
+	writeTS := mtime
+	if writeTS.IsZero() {
+		writeTS = i.fs.now()
+	}
 	var err error
 	if hasDirty {
 		err = fsutil.SyncDirtyAll(ctx, &i.cache, &i.dirty, fileSize, i.fs.mf,
@@ -790,8 +881,8 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 				var total uint64
 				for !srcs.IsEmpty() {
 					blk := srcs.Head()
-					// Zero-copy slice directly from pgalloc.MemoryFile mapping!
-					n, werr := i.fs.image.WriteData(i.ino, offset+total, blk.ToSlice(), now)
+					// Zero-copy slice directly from pgalloc.MemoryFile mapping.
+					n, werr := i.fs.image.WriteData(i.ino, offset+total, blk.ToSlice(), writeTS)
 					total += uint64(n)
 					if werr != nil {
 						return total, werr
@@ -800,6 +891,7 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 				}
 				return total, nil
 			})
+		i.dirtyBytes = computeDirtyBytesLocked(&i.dirty)
 	}
 	i.dataMu.Unlock()
 	if err != nil {
@@ -807,27 +899,55 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 	}
 
 	// Ensure on-disk i_size reflects sparse extensions even if no tail bytes were dirty.
-	if metaDirty && fileSize > diskSize {
+	if fileSize > diskSize {
 		di, rerr := i.fs.image.ReadInode(i.ino)
-		if rerr == nil && di.Size < fileSize {
-			if terr := i.fs.image.Truncate(i.ino, fileSize, now); terr != nil {
+		if rerr != nil {
+			return rerr
+		}
+		if di.Size < fileSize {
+			if terr := i.fs.image.Truncate(i.ino, fileSize, writeTS); terr != nil {
 				return terr
 			}
 		}
 	}
 
-	di, rerr := i.fs.image.ReadInode(i.ino)
-	if rerr == nil {
-		i.mu.Lock()
-		i.diskSize = di.Size
-		i.blocks = di.Sectors(i.fs.image.BlockSize())
-		i.dirtyBytes = 0
-		if i.size < di.Size {
-			i.size = di.Size
+	var updatedDI *ext4.DiskInode
+	if metaDirty {
+		updatedDI, err = i.fs.image.UpdateInode(i.ino, func(di *ext4.DiskInode) error {
+			if atime.After(di.Atime) {
+				di.Atime = atime
+			}
+			if mtime.After(di.Mtime) {
+				di.Mtime = mtime
+			}
+			if ctime.After(di.Ctime) {
+				di.Ctime = ctime
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		i.dirtyMeta = false
-		i.mu.Unlock()
+	} else {
+		updatedDI, err = i.fs.image.ReadInode(i.ino)
+		if err != nil {
+			return err
+		}
 	}
+
+	i.dataMu.Lock()
+	i.diskSize = updatedDI.Size
+	if i.size < updatedDI.Size {
+		i.size = updatedDI.Size
+	}
+	i.dataMu.Unlock()
+
+	i.mu.Lock()
+	i.blocks = updatedDI.Sectors(i.fs.image.BlockSize())
+	if i.metaSeq == snapSeq {
+		i.dirtyMeta = false
+	}
+	i.mu.Unlock()
 	return nil
 }
 
@@ -842,11 +962,15 @@ func (i *inode) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hosta
 // RemoveMapping implements memmap.Mappable.RemoveMapping.
 func (i *inode) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
 	i.mapsMu.Lock()
-	i.mappings.RemoveMapping(ms, ar, offset, writable)
-	i.mapsMu.Unlock()
-	if writable {
-		_ = i.syncDirtyPages(ctx)
+	unmapped := i.mappings.RemoveMapping(ms, ar, offset, writable)
+	if writable && len(unmapped) > 0 {
+		i.dataMu.Lock()
+		for _, r := range unmapped {
+			i.dirty.AllowClean(r)
+		}
+		i.dataMu.Unlock()
 	}
+	i.mapsMu.Unlock()
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.
@@ -856,15 +980,13 @@ func (i *inode) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, 
 
 // Translate implements memmap.Mappable.Translate.
 func (i *inode) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
-	if i.fs.mf == nil {
-		return nil, &memmap.BusError{linuxerr.ENODEV}
-	}
-	i.mu.Lock()
-	fileSize := i.size
-	diskSize := i.diskSize
-	i.mu.Unlock()
+	i.dataMu.Lock()
+	defer i.dataMu.Unlock()
 
-	pgend, _ := hostarch.PageRoundUp(fileSize)
+	pgend, ok := hostarch.PageRoundUp(i.size)
+	if !ok {
+		return nil, &memmap.BusError{linuxerr.EINVAL}
+	}
 	var beyondEOF bool
 	if required.End > pgend {
 		if required.Start >= pgend {
@@ -877,13 +999,11 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 		optional.End = pgend
 	}
 
-	i.dataMu.Lock()
-	pagesAlloced, err := i.fillCacheLocked(ctx, required, optional, diskSize, true /* readFromDisk */)
+	pagesAlloced, err := i.fillCacheLocked(ctx, required, optional)
 	if pagesAlloced > 0 {
 		i.fs.cachedPages.Add(pagesAlloced)
 	}
 	if err != nil && err != io.EOF {
-		i.dataMu.Unlock()
 		return nil, &memmap.BusError{err}
 	}
 
@@ -908,7 +1028,6 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 		})
 		translatedEnd = mr.End
 	}
-	i.dataMu.Unlock()
 
 	if translatedEnd < required.End {
 		return ts, &memmap.BusError{io.EOF}

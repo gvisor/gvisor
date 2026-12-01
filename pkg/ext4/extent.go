@@ -18,10 +18,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 )
+
+const maxExtentDepth = 5
 
 type extentHeader struct {
 	magic      uint16
@@ -70,6 +73,12 @@ func parseExtentHeader(buf []byte) (extentHeader, error) {
 	}
 	if h.entries > h.max {
 		return extentHeader{}, errCorrupt("extent entries > max")
+	}
+	if h.depth > maxExtentDepth {
+		return extentHeader{}, errCorrupt("extent tree depth exceeds limit")
+	}
+	if ExtentHeaderSize+int(h.entries)*ExtentEntrySize > len(buf) {
+		return extentHeader{}, errCorrupt("extent entries exceed buffer length")
 	}
 	return h, nil
 }
@@ -133,6 +142,7 @@ func writeExtentIdx(buf []byte, idx extentIdx) {
 	le.PutUint16(buf[10:12], 0)
 }
 
+// +checklocks:img.mu
 func (img *Image) maxBlockExtents() uint16 {
 	avail := int(img.sb.BlockSize) - ExtentHeaderSize
 	if img.sb.HasMetadataCsum() {
@@ -141,6 +151,7 @@ func (img *Image) maxBlockExtents() uint16 {
 	return uint16(avail / ExtentEntrySize)
 }
 
+// +checklocks:img.mu
 func (img *Image) stampExtentBlock(di *DiskInode, blkBuf []byte) {
 	if img.sb.HasMetadataCsum() {
 		csum := extentBlockChecksum(img.sb, di.Ino, di.Generation, blkBuf)
@@ -148,6 +159,7 @@ func (img *Image) stampExtentBlock(di *DiskInode, blkBuf []byte) {
 	}
 }
 
+// +checklocks:img.mu
 func (img *Image) verifyExtentBlock(di *DiskInode, blkBuf []byte) error {
 	if img.sb.HasMetadataCsum() {
 		got := binary.LittleEndian.Uint32(blkBuf[len(blkBuf)-ExtentTailSize:])
@@ -160,77 +172,17 @@ func (img *Image) verifyExtentBlock(di *DiskInode, blkBuf []byte) error {
 }
 
 // lookupBlockLocked maps logical block lblock of di to its physical block.
+//
+// +checklocks:img.mu
 func (img *Image) lookupBlockLocked(di *DiskInode, lblock uint32) (uint64, bool, error) {
-	if !di.UsesExtents() {
-		if lblock < 12 {
-			phys := uint64(binary.LittleEndian.Uint32(di.Block[lblock*4:]))
-			if phys == 0 {
-				return 0, false, nil
-			}
-			return phys, true, nil
-		}
-		return 0, false, errInvalid("indirect block maps not supported in spike")
-	}
-
-	node := di.Block[:]
-	var blkBuf []byte
-	for level := 0; level < 6; level++ {
-		hdr, err := parseExtentHeader(node)
-		if err != nil {
-			return 0, false, err
-		}
-		if hdr.depth == 0 {
-			for i := uint16(0); i < hdr.entries; i++ {
-				off := ExtentHeaderSize + int(i)*ExtentEntrySize
-				leaf := parseExtentLeaf(node[off : off+ExtentEntrySize])
-				cnt := leaf.blockCount()
-				if lblock >= leaf.logical && lblock < leaf.logical+cnt {
-					if leaf.isUnwritten() {
-						return 0, false, nil
-					}
-					return leaf.physStart + uint64(lblock-leaf.logical), true, nil
-				}
-				if lblock < leaf.logical {
-					return 0, false, nil
-				}
-			}
-			return 0, false, nil
-		}
-
-		if hdr.entries == 0 {
-			return 0, false, nil
-		}
-		var chosen *extentIdx
-		for i := uint16(0); i < hdr.entries; i++ {
-			off := ExtentHeaderSize + int(i)*ExtentEntrySize
-			idx := parseExtentIdx(node[off : off+ExtentEntrySize])
-			if idx.logical <= lblock {
-				c := idx
-				chosen = &c
-			} else {
-				break
-			}
-		}
-		if chosen == nil {
-			return 0, false, nil
-		}
-		if blkBuf == nil {
-			blkBuf = make([]byte, img.sb.BlockSize)
-		}
-		if err := img.readMetaBlockLocked(chosen.leaf, blkBuf); err != nil {
-			return 0, false, err
-		}
-		if err := img.verifyExtentBlock(di, blkBuf); err != nil {
-			return 0, false, err
-		}
-		node = blkBuf
-	}
-	return 0, false, errCorrupt("extent tree depth exceeds limit")
+	phys, _, found, _, err := img.lookupRunLocked(di, lblock, 1)
+	return phys, found, err
 }
 
+// +checklocks:img.mu
 func (img *Image) collectWritableExtentsLocked(di *DiskInode) ([]extentLeaf, uint64, error) {
 	if !di.UsesExtents() {
-		return nil, 0, errInvalid("cannot mutate non-extent inode in spike")
+		return nil, 0, errInvalid("mutating non-extent inodes is not supported")
 	}
 	hdr, err := parseExtentHeader(di.Block[:])
 	if err != nil {
@@ -267,9 +219,10 @@ func (img *Image) collectWritableExtentsLocked(di *DiskInode) ([]extentLeaf, uin
 		}
 		return out, idx.leaf, nil
 	}
-	return nil, 0, errInvalid("multi-leaf/depth>1 extent tree mutation not implemented in spike")
+	return nil, 0, errInvalid("multi-leaf/depth>1 extent tree mutation is not supported")
 }
 
+// +checklocks:img.mu
 func (img *Image) writeExtentsLocked(di *DiskInode, extents []extentLeaf, leafBlk uint64) (uint64, error) {
 	var dataBlocks uint64
 	for _, e := range extents {
@@ -339,11 +292,17 @@ func (img *Image) writeExtentsLocked(di *DiskInode, extents []extentLeaf, leafBl
 	return dataBlocks + 1, nil
 }
 
+// +checklocks:img.mu
 func (img *Image) ensureBlockLocked(di *DiskInode, lblock uint32, isMeta bool) (uint64, error) {
-	if phys, ok, err := img.lookupBlockLocked(di, lblock); err != nil {
+	phys, _, found, unwritten, err := img.lookupRunLocked(di, lblock, 1)
+	if err != nil {
 		return 0, err
-	} else if ok {
+	}
+	if found {
 		return phys, nil
+	}
+	if unwritten {
+		return 0, linuxerr.EOPNOTSUPP
 	}
 
 	extents, leafBlk, err := img.collectWritableExtentsLocked(di)
@@ -352,10 +311,8 @@ func (img *Image) ensureBlockLocked(di *DiskInode, lblock uint32, isMeta bool) (
 	}
 
 	var hint uint64
-	insertIdx := len(extents)
-	for i, e := range extents {
+	for _, e := range extents {
 		if lblock < e.logical {
-			insertIdx = i
 			break
 		}
 		if lblock == e.logical+e.blockCount() && !e.isUnwritten() {
@@ -363,52 +320,15 @@ func (img *Image) ensureBlockLocked(di *DiskInode, lblock uint32, isMeta bool) (
 		}
 	}
 
-	phys, err := img.allocBlockLocked(hint, isMeta)
+	phys, err = img.allocBlockLocked(hint, isMeta)
 	if err != nil {
 		return 0, err
 	}
 
-	merged := false
-	if insertIdx > 0 {
-		prev := &extents[insertIdx-1]
-		if !prev.isUnwritten() && prev.logical+prev.blockCount() == lblock &&
-			prev.physStart+uint64(prev.blockCount()) == phys &&
-			prev.blockCount() < ExtentMaxInitLen {
-			prev.len++
-			merged = true
-		}
-	}
-	if !merged && insertIdx < len(extents) {
-		next := &extents[insertIdx]
-		if !next.isUnwritten() && lblock+1 == next.logical &&
-			phys+1 == next.physStart &&
-			next.blockCount() < ExtentMaxInitLen {
-			next.logical = lblock
-			next.physStart = phys
-			next.len++
-			merged = true
-		}
-	}
-	if !merged {
-		newLeaf := extentLeaf{logical: lblock, len: 1, physStart: phys}
-		extents = append(extents, extentLeaf{})
-		copy(extents[insertIdx+1:], extents[insertIdx:])
-		extents[insertIdx] = newLeaf
-	} else if insertIdx > 0 && insertIdx < len(extents) {
-		prev := &extents[insertIdx-1]
-		next := extents[insertIdx]
-		if !prev.isUnwritten() && !next.isUnwritten() &&
-			prev.logical+prev.blockCount() == next.logical &&
-			prev.physStart+uint64(prev.blockCount()) == next.physStart &&
-			prev.blockCount()+next.blockCount() <= ExtentMaxInitLen {
-			prev.len += next.len
-			extents = append(extents[:insertIdx], extents[insertIdx+1:]...)
-		}
-	}
+	extents = insertExtentRun(extents, lblock, phys, 1)
 
 	totalBlocks, err := img.writeExtentsLocked(di, extents, leafBlk)
 	if err != nil {
-		_ = img.freeBlockLocked(phys, isMeta)
 		return 0, err
 	}
 	di.SetDataBlockCount(totalBlocks, img.sb.BlockSize)
@@ -429,6 +349,7 @@ func (img *Image) ReadData(ino uint32, offset uint64, dst []byte) (int, error) {
 	return img.readDataLocked(di, offset, dst)
 }
 
+// +checklocks:img.mu
 func (img *Image) readDataLocked(di *DiskInode, offset uint64, dst []byte) (int, error) {
 	if offset >= di.Size {
 		return 0, io.EOF
@@ -442,6 +363,13 @@ func (img *Image) readDataLocked(di *DiskInode, offset uint64, dst []byte) (int,
 	}
 
 	bs := uint64(img.sb.BlockSize)
+	maxBytes := uint64(math.MaxUint32) * bs
+	if offset >= maxBytes {
+		return 0, io.EOF
+	}
+	if uint64(len(dst)) > maxBytes-offset {
+		dst = dst[:maxBytes-offset]
+	}
 	total := 0
 	for total < len(dst) {
 		curOff := offset + uint64(total)
@@ -450,8 +378,8 @@ func (img *Image) readDataLocked(di *DiskInode, offset uint64, dst []byte) (int,
 		remBytes := uint64(len(dst) - total)
 
 		if blkOff == 0 && remBytes >= bs {
-			fullBlocks := uint32(remBytes / bs)
-			phys, runLen, found, err := img.lookupRunLocked(di, lblock, fullBlocks)
+			fullBlocks := uint32(min(remBytes/bs, uint64(math.MaxUint32-lblock)+1))
+			phys, runLen, found, _, err := img.lookupRunLocked(di, lblock, fullBlocks)
 			if err != nil {
 				return total, err
 			}
@@ -496,17 +424,19 @@ func (img *Image) WriteData(ino uint32, offset uint64, src []byte, now time.Time
 	if img.readOnly {
 		return 0, linuxerr.EROFS
 	}
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		return 0, err
+	}
 	var written int
-	err := img.withTxLocked(func() error {
-		di, err := img.readInodeLocked(ino)
-		if err != nil {
-			return err
-		}
-		n, err := img.writeDataLocked(di, offset, src, now)
-		written = n
-		return err
-	})
-	return written, err
+	di, err := img.readInodeLocked(ino)
+	if err == nil {
+		written, err = img.writeDataLocked(di, offset, src, now)
+	}
+	if err := img.finishOpTxLocked(tx, err); err != nil {
+		return 0, err
+	}
+	return written, nil
 }
 
 // insertExtentRun merges a newly allocated contiguous run [lblock, lblock+got)
@@ -562,51 +492,74 @@ func insertExtentRun(extents []extentLeaf, lblock uint32, phys uint64, got uint3
 
 // lookupRunLocked returns the contiguous physical run starting at lblock, up to
 // maxBlocks blocks. If found == false, runLen is the number of consecutive hole
-// blocks up to maxBlocks.
-func (img *Image) lookupRunLocked(di *DiskInode, lblock, maxBlocks uint32) (physStart uint64, runLen uint32, found bool, err error) {
+// lookupRunLocked resolves a contiguous run of mapped, unwritten, or hole
+// blocks starting at lblock up to maxBlocks, validating physical block bounds.
+//
+// +checklocks:img.mu
+func (img *Image) lookupRunLocked(di *DiskInode, lblock, maxBlocks uint32) (physStart uint64, runLen uint32, found bool, unwritten bool, err error) {
 	if maxBlocks == 0 {
-		return 0, 0, false, nil
+		return 0, 0, false, false, nil
 	}
 	if !di.UsesExtents() {
-		phys, ok, err := img.lookupBlockLocked(di, lblock)
-		return phys, 1, ok, err
+		if lblock < 12 {
+			phys := uint64(binary.LittleEndian.Uint32(di.Block[lblock*4:]))
+			if phys == 0 {
+				return 0, 1, false, false, nil
+			}
+			if phys >= img.sb.BlocksCount {
+				return 0, 0, false, false, errCorrupt("direct block out of range")
+			}
+			return phys, 1, true, false, nil
+		}
+		return 0, 0, false, false, errInvalid("indirect block maps are not supported")
 	}
 
 	node := di.Block[:]
 	var blkBuf []byte
-	for level := 0; level < 6; level++ {
+	var expectedDepth uint16
+	for level := 0; level <= maxExtentDepth; level++ {
 		hdr, err := parseExtentHeader(node)
 		if err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, false, err
+		}
+		if level > 0 && hdr.depth != expectedDepth {
+			return 0, 0, false, false, errCorrupt("extent child depth mismatch")
 		}
 		if hdr.depth == 0 {
 			for i := uint16(0); i < hdr.entries; i++ {
 				off := ExtentHeaderSize + int(i)*ExtentEntrySize
 				leaf := parseExtentLeaf(node[off : off+ExtentEntrySize])
 				cnt := leaf.blockCount()
+				if cnt == 0 || uint64(leaf.logical)+uint64(cnt) > math.MaxUint32+1 {
+					return 0, 0, false, false, errCorrupt("invalid extent leaf range")
+				}
 				if lblock >= leaf.logical && lblock < leaf.logical+cnt {
 					avail := (leaf.logical + cnt) - lblock
 					if avail > maxBlocks {
 						avail = maxBlocks
 					}
 					if leaf.isUnwritten() {
-						return 0, avail, false, nil
+						return 0, avail, false, true, nil
 					}
-					return leaf.physStart + uint64(lblock-leaf.logical), avail, true, nil
+					phys := leaf.physStart + uint64(lblock-leaf.logical)
+					if phys < leaf.physStart || phys >= img.sb.BlocksCount || uint64(avail) > img.sb.BlocksCount-phys {
+						return 0, 0, false, false, errCorrupt("extent physical block range out of bounds")
+					}
+					return phys, avail, true, false, nil
 				}
 				if lblock < leaf.logical {
 					gap := leaf.logical - lblock
 					if gap > maxBlocks {
 						gap = maxBlocks
 					}
-					return 0, gap, false, nil
+					return 0, gap, false, false, nil
 				}
 			}
-			return 0, maxBlocks, false, nil
+			return 0, maxBlocks, false, false, nil
 		}
 
 		if hdr.entries == 0 {
-			return 0, maxBlocks, false, nil
+			return 0, maxBlocks, false, false, nil
 		}
 		var chosen *extentIdx
 		for i := uint16(0); i < hdr.entries; i++ {
@@ -616,44 +569,61 @@ func (img *Image) lookupRunLocked(di *DiskInode, lblock, maxBlocks uint32) (phys
 				c := idx
 				chosen = &c
 			} else {
+				// Cap hole length so we never skip past this subsequent sibling subtree.
+				if gap := idx.logical - lblock; gap < maxBlocks {
+					maxBlocks = gap
+				}
 				break
 			}
 		}
 		if chosen == nil {
-			return 0, maxBlocks, false, nil
+			return 0, maxBlocks, false, false, nil
 		}
 		if blkBuf == nil {
 			blkBuf = make([]byte, img.sb.BlockSize)
 		}
 		if err := img.readMetaBlockLocked(chosen.leaf, blkBuf); err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, false, err
 		}
 		if err := img.verifyExtentBlock(di, blkBuf); err != nil {
-			return 0, 0, false, err
+			return 0, 0, false, false, err
 		}
+		expectedDepth = hdr.depth - 1
 		node = blkBuf
 	}
-	return 0, 0, false, errCorrupt("extent tree depth exceeds limit")
+	return 0, 0, false, false, errCorrupt("extent tree depth exceeds limit")
 }
 
+// +checklocks:img.mu
 func (img *Image) writeDataLocked(di *DiskInode, offset uint64, src []byte, now time.Time) (int, error) {
 	if len(src) == 0 {
 		return 0, nil
 	}
 	bs := uint64(img.sb.BlockSize)
+	maxBytes := uint64(math.MaxUint32) * bs
+	if uint64(len(src)) > maxBytes || offset > maxBytes-uint64(len(src)) {
+		return 0, linuxerr.EFBIG
+	}
 	startLBlock := uint32(offset / bs)
-	endLBlock := uint32((offset + uint64(len(src)) + bs - 1) / bs)
+	endLBlock64 := (offset + uint64(len(src)) + bs - 1) / bs
+	if endLBlock64 > math.MaxUint32 {
+		return 0, linuxerr.EFBIG
+	}
+	endLBlock := uint32(endLBlock64)
 
-	// Step 1: Pre-allocate any missing blocks in [startLBlock, endLBlock) in
-	// batched contiguous runs, updating extents/bitmap/GDT/SB once per run.
+	// Pre-allocate missing blocks in [startLBlock, endLBlock) in contiguous runs,
+	// updating extents/bitmap/GDT/SB once per run.
 	var extents []extentLeaf
 	var leafBlk uint64
 	extentsDirty := false
 
 	for lb := startLBlock; lb < endLBlock; {
-		_, runLen, found, err := img.lookupRunLocked(di, lb, endLBlock-lb)
+		_, runLen, found, unwritten, err := img.lookupRunLocked(di, lb, endLBlock-lb)
 		if err != nil {
 			return 0, err
+		}
+		if unwritten {
+			return 0, linuxerr.EOPNOTSUPP
 		}
 		if found {
 			lb += runLen
@@ -665,7 +635,6 @@ func (img *Image) writeDataLocked(di *DiskInode, offset uint64, src []byte, now 
 				return 0, err
 			}
 		}
-		// Pick hint immediately after preceding extent if contiguous.
 		var hint uint64
 		for _, e := range extents {
 			if e.logical >= lb {
@@ -675,12 +644,24 @@ func (img *Image) writeDataLocked(di *DiskInode, offset uint64, src []byte, now 
 				hint = e.physStart + uint64(e.blockCount())
 			}
 		}
-		// Only zero newly allocated blocks if partial-block boundaries exist.
-		partial := (lb == startLBlock && offset%bs != 0) ||
-			(lb+runLen == endLBlock && (offset+uint64(len(src)))%bs != 0)
-		phys, got, err := img.allocContiguousBlocksLocked(hint, runLen, false /* isMeta */, partial)
+		partialFirst := lb == startLBlock && offset%bs != 0
+		partialLast := lb+runLen == endLBlock && (offset+uint64(len(src)))%bs != 0
+		phys, got, err := img.allocContiguousBlocksLocked(hint, runLen, false /* isMeta */, false /* zeroBlocks */)
 		if err != nil {
 			return 0, err
+		}
+		if partialFirst || (partialLast && lb+got == endLBlock) {
+			zero := make([]byte, bs)
+			if partialFirst {
+				if err := img.writeDataBlockLocked(phys, zero); err != nil {
+					return 0, err
+				}
+			}
+			if partialLast && lb+got == endLBlock && (!partialFirst || got > 1) {
+				if err := img.writeDataBlockLocked(phys+uint64(got-1), zero); err != nil {
+					return 0, err
+				}
+			}
 		}
 		extents = insertExtentRun(extents, lb, phys, got)
 		extentsDirty = true
@@ -695,7 +676,7 @@ func (img *Image) writeDataLocked(di *DiskInode, offset uint64, src []byte, now 
 		di.SetDataBlockCount(totalBlocks, img.sb.BlockSize)
 	}
 
-	// Step 2: Write payload directly to contiguous physical runs (1 WriteAt per run!).
+	// Write payload directly to contiguous physical runs (one WriteAt per run).
 	total := 0
 	for total < len(src) {
 		curOff := offset + uint64(total)
@@ -705,7 +686,7 @@ func (img *Image) writeDataLocked(di *DiskInode, offset uint64, src []byte, now 
 
 		if blkOff == 0 && remBytes >= bs {
 			fullBlocks := uint32(remBytes / bs)
-			phys, runLen, found, err := img.lookupRunLocked(di, lblock, fullBlocks)
+			phys, runLen, found, _, err := img.lookupRunLocked(di, lblock, fullBlocks)
 			if err != nil || !found {
 				return total, errCorrupt("allocated block missing during writeData")
 			}
@@ -759,17 +740,24 @@ func (img *Image) Truncate(ino uint32, newSize uint64, now time.Time) error {
 	if img.readOnly {
 		return linuxerr.EROFS
 	}
-	return img.withTxLocked(func() error {
-		di, err := img.readInodeLocked(ino)
-		if err != nil {
-			return err
-		}
-		return img.truncateLocked(di, newSize, now)
-	})
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		return err
+	}
+	di, err := img.readInodeLocked(ino)
+	if err == nil {
+		err = img.truncateLocked(di, newSize, now)
+	}
+	return img.finishOpTxLocked(tx, err)
 }
 
+// +checklocks:img.mu
 func (img *Image) truncateLocked(di *DiskInode, newSize uint64, now time.Time) error {
 	bs := uint64(img.sb.BlockSize)
+	maxBytes := uint64(math.MaxUint32) * bs
+	if newSize > maxBytes {
+		return linuxerr.EFBIG
+	}
 	if newSize < di.Size {
 		keepBlocks := uint32((newSize + bs - 1) / bs)
 		extents, leafBlk, err := img.collectWritableExtentsLocked(di)
@@ -781,19 +769,15 @@ func (img *Image) truncateLocked(di *DiskInode, newSize uint64, now time.Time) e
 		for _, e := range extents {
 			cnt := e.blockCount()
 			if e.logical >= keepBlocks {
-				for b := uint32(0); b < cnt; b++ {
-					if err := img.freeBlockLocked(e.physStart+uint64(b), false /* isMeta */); err != nil {
-						return err
-					}
+				if err := img.freeBlockRangeLocked(e.physStart, cnt, false /* isMeta */); err != nil {
+					return err
 				}
 				continue
 			}
 			if e.logical+cnt > keepBlocks {
 				newCnt := keepBlocks - e.logical
-				for b := newCnt; b < cnt; b++ {
-					if err := img.freeBlockLocked(e.physStart+uint64(b), false /* isMeta */); err != nil {
-						return err
-					}
+				if err := img.freeBlockRangeLocked(e.physStart+uint64(newCnt), cnt-newCnt, false /* isMeta */); err != nil {
+					return err
 				}
 				if e.isUnwritten() {
 					e.len = uint16(newCnt) + ExtentMaxInitLen
@@ -835,26 +819,32 @@ func (img *Image) truncateLocked(di *DiskInode, newSize uint64, now time.Time) e
 	return img.writeInodeLocked(di)
 }
 
+// +checklocks:img.mu
 func (img *Image) freeInodeBlocksLocked(di *DiskInode) error {
+	if di.FileACL != 0 {
+		return errInvalid("freeing inode with external xattr block (i_file_acl) is not supported")
+	}
 	if !di.UsesExtents() {
 		return nil
 	}
-	return img.freeExtentSubtreeLocked(di, di.Block[:], di.IsDir())
+	return img.freeExtentSubtreeLocked(di, di.Block[:], di.IsDir(), -1)
 }
 
-func (img *Image) freeExtentSubtreeLocked(di *DiskInode, node []byte, leafIsMeta bool) error {
+// +checklocks:img.mu
+func (img *Image) freeExtentSubtreeLocked(di *DiskInode, node []byte, leafIsMeta bool, expectedDepth int) error {
 	hdr, err := parseExtentHeader(node)
 	if err != nil {
 		return err
+	}
+	if expectedDepth >= 0 && int(hdr.depth) != expectedDepth {
+		return errCorrupt("extent child depth mismatch during free")
 	}
 	if hdr.depth == 0 {
 		for i := uint16(0); i < hdr.entries; i++ {
 			off := ExtentHeaderSize + int(i)*ExtentEntrySize
 			leaf := parseExtentLeaf(node[off : off+ExtentEntrySize])
-			for b := uint32(0); b < leaf.blockCount(); b++ {
-				if err := img.freeBlockLocked(leaf.physStart+uint64(b), leafIsMeta); err != nil {
-					return err
-				}
+			if err := img.freeBlockRangeLocked(leaf.physStart, leaf.blockCount(), leafIsMeta); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -866,7 +856,10 @@ func (img *Image) freeExtentSubtreeLocked(di *DiskInode, node []byte, leafIsMeta
 		if err := img.readMetaBlockLocked(idx.leaf, buf); err != nil {
 			return err
 		}
-		if err := img.freeExtentSubtreeLocked(di, buf, leafIsMeta); err != nil {
+		if err := img.verifyExtentBlock(di, buf); err != nil {
+			return err
+		}
+		if err := img.freeExtentSubtreeLocked(di, buf, leafIsMeta, int(hdr.depth)-1); err != nil {
 			return err
 		}
 		if err := img.freeBlockLocked(idx.leaf, true /* isMeta */); err != nil {

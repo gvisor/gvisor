@@ -16,7 +16,6 @@ package ext4
 
 import (
 	"bytes"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -65,7 +64,7 @@ func TestPureGoFormatAndE2fsck(t *testing.T) {
 			if err := img.SetXattr(d.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
 				t.Fatalf("SetXattr: %v", err)
 			}
-			if _, err := img.CreateNode(d.Ino, "wh", linux.S_IFCHR|0, 0, 0, 0, 0, now); err != nil {
+			if _, err := img.CreateNode(d.Ino, "wh", linux.S_IFCHR, 0, 0, 0, 0, now); err != nil {
 				t.Fatalf("CreateNode: %v", err)
 			}
 			file, err := img.CreateRegularFile(d.Ino, "hello.bin", 0644, 0, 0, now)
@@ -100,7 +99,6 @@ func TestPureGoFormatAndE2fsck(t *testing.T) {
 			if val, err := ro.GetXattr(dEnt.Ino, "trusted.overlay.opaque"); err != nil || val != "y" {
 				t.Fatalf("GetXattr = (%q, %v)", val, err)
 			}
-			_ = fmt.Sprintf("ok %s", tc.name)
 		})
 	}
 }

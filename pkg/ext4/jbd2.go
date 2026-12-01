@@ -17,7 +17,8 @@ package ext4
 import (
 	"encoding/binary"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -38,6 +39,8 @@ const (
 	jbd2FeatureIncompatCsumV2 = 0x00000008
 	jbd2FeatureIncompatCsumV3 = 0x00000010
 
+	jbd2SupportedIncompat = jbd2FeatureIncompatRevoke | jbd2FeatureIncompat64Bit | jbd2FeatureIncompatCsumV2 | jbd2FeatureIncompatCsumV3
+
 	jbd2CRC32CChksum = 4
 
 	jbd2FlagEscape   = 0x01
@@ -50,6 +53,7 @@ const (
 	jbd2TailSize       = 4
 	jbd2SuperblockSize = 1024
 	jbd2SBCsumOffset   = 0xFC // 252: right before s_users[768] at 0x100
+	maxJournalBlocks   = 1 << 20
 )
 
 // CommitMode controls how filesystem mutations are grouped into JBD2 transactions.
@@ -63,7 +67,7 @@ const (
 
 	// CommitModeBatched coalesces multiple mutations into a compound running
 	// transaction until MaxBatchBlocks dirty blocks accumulate or Commit/Sync/Close
-	// is called (analogous to Linux ext4's 5s commit interval / RFC #17922 close-time).
+	// is called (analogous to Linux ext4's periodic commit interval).
 	CommitModeBatched
 )
 
@@ -72,8 +76,7 @@ type SyncMode int
 
 const (
 	// SyncModeNoFsync relies on ordered pwrite(2) into the host page cache for
-	// sentry-crash durability (SIGKILL / OOM / panic), avoiding fsync overhead
-	// (matching RFC #17922's durability model).
+	// sentry-crash durability (SIGKILL / OOM / panic), avoiding per-commit fsync.
 	SyncModeNoFsync SyncMode = iota
 
 	// SyncModeFsync issues host fsync(2) at every JBD2 data/commit/checkpoint
@@ -131,6 +134,15 @@ func parseJBD2Superblock(buf []byte) (*jbd2Superblock, error) {
 	}
 	if jsb.first == 0 || jsb.maxLen <= jsb.first {
 		return nil, errCorrupt("invalid jbd2 ring geometry")
+	}
+	if jsb.start != 0 && (jsb.start < jsb.first || jsb.start >= jsb.maxLen) {
+		return nil, errCorrupt("jbd2 s_start out of ring bounds")
+	}
+	if unsupported := jsb.featureIncompat &^ jbd2SupportedIncompat; unsupported != 0 {
+		return nil, errInvalid(fmt.Sprintf("unsupported jbd2 incompat features: 0x%x", unsupported))
+	}
+	if jsb.start != 0 && jsb.featureIncompat&jbd2FeatureIncompatCsumV2 != 0 && !jsb.hasCsumV3() {
+		return nil, errInvalid("replaying JBD2 CSUM_V2 journal without CSUM_V3 is not supported")
 	}
 	jsb.csumSeed = rawCRC32C(^uint32(0), jsb.uuid[:])
 
@@ -204,26 +216,24 @@ type jbd2Journal struct {
 	commitsTotal      uint64
 	checkpointsTotal  uint64
 	journalBlocksW    uint64
-
-	// deferCheckpoint forces checkpointing to wait until ring pressure or Sync/Close.
-	deferCheckpoint bool
 }
 
 // journalTx stages metadata block modifications for either a single operation
 // (opTx) or a compound group-committed transaction (runningTx).
 type journalTx struct {
-	seq        uint32
-	dirtyMeta  map[uint64][]byte // fs physical block -> full block contents
-	revoked    map[uint64]bool   // freed metadata blocks requiring revoke records
-	wroteData  bool              // true if ordered file data blocks were written
-	opsCount   int               // number of filesystem operations coalesced into this tx
-	startBlock uint32            // first journal block used by this tx
+	seq         uint32
+	dirtyMeta   map[uint64][]byte   // fs physical block -> full block contents
+	revoked     map[uint64]bool     // freed metadata blocks requiring revoke records
+	freedBlocks map[uint64]struct{} // blocks freed in this tx (pinned until commit)
+	wroteData   bool                // true if ordered file data blocks were written
+	startBlock  uint32              // first journal block used by this tx
 }
 
 func newJournalTx() *journalTx {
 	return &journalTx{
-		dirtyMeta: make(map[uint64][]byte, 8),
-		revoked:   make(map[uint64]bool),
+		dirtyMeta:   make(map[uint64][]byte, 8),
+		revoked:     make(map[uint64]bool),
+		freedBlocks: make(map[uint64]struct{}),
 	}
 }
 
@@ -236,21 +246,25 @@ func (tx *journalTx) mergeFrom(op *journalTx) {
 		delete(tx.dirtyMeta, blk)
 		tx.revoked[blk] = true
 	}
+	for blk := range op.freedBlocks {
+		tx.freedBlocks[blk] = struct{}{}
+	}
 	if op.wroteData {
 		tx.wroteData = true
 	}
-	tx.opsCount++
 }
 
+// +checklocks:img.mu
 func (img *Image) loadJournalLocked() (*jbd2Journal, error) {
 	jInode, err := img.readInodeLocked(JournalIno)
 	if err != nil {
 		return nil, fmt.Errorf("reading journal inode 8: %w", err)
 	}
-	numBlocks := uint32(jInode.Size / uint64(img.sb.BlockSize))
-	if numBlocks < 2 {
-		return nil, errCorrupt("journal inode too small")
+	numBlocks64 := jInode.Size / uint64(img.sb.BlockSize)
+	if numBlocks64 < 2 || numBlocks64 > img.sb.BlocksCount || numBlocks64 > maxJournalBlocks {
+		return nil, errCorrupt("invalid journal inode size")
 	}
+	numBlocks := uint32(numBlocks64)
 
 	phys := make([]uint64, numBlocks)
 	for lb := uint32(0); lb < numBlocks; lb++ {
@@ -289,7 +303,6 @@ func (img *Image) loadJournalLocked() (*jbd2Journal, error) {
 		nextBlock:         startPos,
 		nextSeq:           jsb.sequence,
 		latestUncheckpted: make(map[uint64][]byte),
-		deferCheckpoint:   true, // lazy batched checkpointing (matching Linux JBD2)
 	}, nil
 }
 
@@ -300,15 +313,18 @@ func (j *jbd2Journal) wrap(jblk uint32) uint32 {
 	return jblk
 }
 
+// +checklocks:img.mu
 func (j *jbd2Journal) readJBlock(img *Image, jblk uint32, buf []byte) error {
 	return img.readBlockRaw(j.physBlocks[jblk], buf)
 }
 
+// +checklocks:img.mu
 func (j *jbd2Journal) writeJBlock(img *Image, jblk uint32, buf []byte) error {
 	j.journalBlocksW++
 	return img.writeBlockRaw(j.physBlocks[jblk], buf)
 }
 
+// +checklocks:img.mu
 func (j *jbd2Journal) writeSuperblock(img *Image) error {
 	raw := j.sb.serialize(img.sb.BlockSize)
 	return j.writeJBlock(img, 0, raw)
@@ -342,12 +358,139 @@ type parsedTx struct {
 	revokes []uint64
 }
 
+func tidGeq(a, b uint32) bool {
+	return int32(a-b) >= 0
+}
+
+// +checklocks:img.mu
+func (img *Image) parseDescriptorBlock(j *jbd2Journal, buf []byte, expectedSeq uint32, pos *uint32, visited *uint32, maxLogBlocks uint32, tx *parsedTx) (bool, error) {
+	bs := int(img.sb.BlockSize)
+	be := binary.BigEndian
+	if j.sb.hasCsumV3() {
+		got := be.Uint32(buf[bs-jbd2TailSize:])
+		if got != j.csumMetaBlock(buf, bs-jbd2TailSize) {
+			return false, nil
+		}
+	}
+	tagOff := jbd2HeaderSize
+	limit := bs
+	if j.sb.hasCsumV2OrV3() {
+		limit -= jbd2TailSize
+	}
+	for tagOff < limit {
+		var homeBlk uint64
+		var flags uint32
+		var tagCsum uint32
+		if j.sb.hasCsumV3() {
+			if tagOff+jbd2Tag3Size > limit {
+				return false, nil
+			}
+			lo := uint64(be.Uint32(buf[tagOff : tagOff+4]))
+			flags = be.Uint32(buf[tagOff+4 : tagOff+8])
+			hi := uint64(be.Uint32(buf[tagOff+8 : tagOff+12]))
+			tagCsum = be.Uint32(buf[tagOff+12 : tagOff+16])
+			homeBlk = lo | (hi << 32)
+			tagOff += jbd2Tag3Size
+		} else {
+			tagSize := 8
+			if j.sb.has64Bit() {
+				tagSize = 12
+			}
+			if tagOff+tagSize > limit {
+				return false, nil
+			}
+			lo := uint64(be.Uint32(buf[tagOff : tagOff+4]))
+			flags = uint32(be.Uint16(buf[tagOff+6 : tagOff+8]))
+			var hi uint64
+			if j.sb.has64Bit() {
+				hi = uint64(be.Uint32(buf[tagOff+8 : tagOff+12]))
+			}
+			homeBlk = lo | (hi << 32)
+			tagOff += tagSize
+		}
+		if flags&jbd2FlagSameUUID == 0 {
+			tagOff += 16
+		}
+		if *visited >= maxLogBlocks {
+			return false, nil
+		}
+		dataBlk := make([]byte, bs)
+		if err := j.readJBlock(img, *pos, dataBlk); err != nil {
+			return false, err
+		}
+		*pos = j.wrap(*pos + 1)
+		*visited++
+
+		if flags&jbd2FlagEscape != 0 {
+			be.PutUint32(dataBlk[0:4], jbd2MagicNumber)
+		}
+		if j.sb.hasCsumV3() {
+			if j.csumDataBlock(expectedSeq, dataBlk) != tagCsum {
+				return false, nil
+			}
+		}
+		tx.blocks = append(tx.blocks, parsedTxBlock{
+			homeBlock: homeBlk,
+			data:      dataBlk,
+		})
+		if flags&jbd2FlagLastTag != 0 {
+			break
+		}
+	}
+	return true, nil
+}
+
+func parseRevokeBlock(j *jbd2Journal, buf []byte, bs int, tx *parsedTx) bool {
+	be := binary.BigEndian
+	if j.sb.hasCsumV3() {
+		got := be.Uint32(buf[bs-jbd2TailSize:])
+		if got != j.csumMetaBlock(buf, bs-jbd2TailSize) {
+			return false
+		}
+	}
+	rCount := int(be.Uint32(buf[12:16]))
+	entrySize := 4
+	if j.sb.has64Bit() {
+		entrySize = 8
+	}
+	limit := bs
+	if j.sb.hasCsumV2OrV3() {
+		limit -= jbd2TailSize
+	}
+	if rCount < 16 || rCount > limit {
+		return false
+	}
+	for off := 16; off+entrySize <= rCount; off += entrySize {
+		var blk uint64
+		if entrySize == 8 {
+			blk = be.Uint64(buf[off : off+8])
+		} else {
+			blk = uint64(be.Uint32(buf[off : off+4]))
+		}
+		tx.revokes = append(tx.revokes, blk)
+	}
+	return true
+}
+
+func verifyCommitBlock(j *jbd2Journal, buf []byte) bool {
+	if !j.sb.hasCsumV3() {
+		return true
+	}
+	got := binary.BigEndian.Uint32(buf[16:20])
+	return got == j.csumMetaBlock(buf, 16)
+}
+
 // replayJournalLocked scans the JBD2 circular log from s_start, validates every
 // transaction's commit block and CRC32C checksums, and replays all committed
 // transactions to their home disk blocks (honoring revoke records).
+//
+// +checklocks:img.mu
 func (img *Image) replayJournalLocked(j *jbd2Journal) (int, error) {
 	if j.sb.start == 0 {
 		return 0, nil
+	}
+	if j.sb.start < j.sb.first || j.sb.start >= j.sb.maxLen {
+		return 0, errCorrupt("jbd2 s_start out of ring bounds")
 	}
 
 	bs := int(img.sb.BlockSize)
@@ -364,12 +507,7 @@ func (img *Image) replayJournalLocked(j *jbd2Journal) (int, error) {
 		if err := j.readJBlock(img, pos, buf); err != nil {
 			return 0, err
 		}
-		if be.Uint32(buf[0:4]) != jbd2MagicNumber {
-			break
-		}
-		btype := be.Uint32(buf[4:8])
-		seq := be.Uint32(buf[8:12])
-		if seq != expectedSeq {
+		if be.Uint32(buf[0:4]) != jbd2MagicNumber || be.Uint32(buf[8:12]) != expectedSeq {
 			break
 		}
 
@@ -385,133 +523,22 @@ func (img *Image) replayJournalLocked(j *jbd2Journal) (int, error) {
 				txValid = false
 				break
 			}
-			btype = be.Uint32(buf[4:8])
+			btype := be.Uint32(buf[4:8])
 			pos = j.wrap(pos + 1)
 			visited++
 
 			switch btype {
 			case jbd2DescriptorBlock:
-				if j.sb.hasCsumV3() {
-					got := be.Uint32(buf[bs-jbd2TailSize:])
-					want := j.csumMetaBlock(buf, bs-jbd2TailSize)
-					if got != want {
-						txValid = false
-						break
-					}
+				ok, err := img.parseDescriptorBlock(j, buf, expectedSeq, &pos, &visited, maxLogBlocks, &tx)
+				if err != nil {
+					return 0, err
 				}
-				tagOff := jbd2HeaderSize
-				limit := bs
-				if j.sb.hasCsumV2OrV3() {
-					limit -= jbd2TailSize
-				}
-				for tagOff < limit && txValid {
-					var homeBlk uint64
-					var flags uint32
-					var tagCsum uint32
-					if j.sb.hasCsumV3() {
-						if tagOff+jbd2Tag3Size > limit {
-							txValid = false
-							break
-						}
-						lo := uint64(be.Uint32(buf[tagOff : tagOff+4]))
-						flags = be.Uint32(buf[tagOff+4 : tagOff+8])
-						hi := uint64(be.Uint32(buf[tagOff+8 : tagOff+12]))
-						tagCsum = be.Uint32(buf[tagOff+12 : tagOff+16])
-						homeBlk = lo | (hi << 32)
-						tagOff += jbd2Tag3Size
-					} else {
-						tagSize := 8
-						if j.sb.has64Bit() {
-							tagSize = 12
-						}
-						if tagOff+tagSize > limit {
-							txValid = false
-							break
-						}
-						lo := uint64(be.Uint32(buf[tagOff : tagOff+4]))
-						flags = uint32(be.Uint16(buf[tagOff+6 : tagOff+8]))
-						var hi uint64
-						if j.sb.has64Bit() {
-							hi = uint64(be.Uint32(buf[tagOff+8 : tagOff+12]))
-						}
-						homeBlk = lo | (hi << 32)
-						tagOff += tagSize
-					}
-					if flags&jbd2FlagSameUUID == 0 {
-						tagOff += 16
-					}
-					if visited >= maxLogBlocks {
-						txValid = false
-						break
-					}
-					dataBlk := make([]byte, bs)
-					if err := j.readJBlock(img, pos, dataBlk); err != nil {
-						return 0, err
-					}
-					pos = j.wrap(pos + 1)
-					visited++
-
-					if flags&jbd2FlagEscape != 0 {
-						be.PutUint32(dataBlk[0:4], jbd2MagicNumber)
-					}
-					if j.sb.hasCsumV3() {
-						if got := j.csumDataBlock(expectedSeq, dataBlk); got != tagCsum {
-							txValid = false
-							break
-						}
-					}
-					tx.blocks = append(tx.blocks, parsedTxBlock{
-						homeBlock: homeBlk,
-						data:      dataBlk,
-					})
-					if flags&jbd2FlagLastTag != 0 {
-						break
-					}
-				}
-
+				txValid = ok
 			case jbd2RevokeBlock:
-				if j.sb.hasCsumV3() {
-					got := be.Uint32(buf[bs-jbd2TailSize:])
-					want := j.csumMetaBlock(buf, bs-jbd2TailSize)
-					if got != want {
-						txValid = false
-						break
-					}
-				}
-				rCount := int(be.Uint32(buf[12:16]))
-				entrySize := 4
-				if j.sb.has64Bit() {
-					entrySize = 8
-				}
-				limit := bs
-				if j.sb.hasCsumV2OrV3() {
-					limit -= jbd2TailSize
-				}
-				if rCount < 16 || rCount > limit {
-					txValid = false
-					break
-				}
-				for off := 16; off+entrySize <= rCount; off += entrySize {
-					var blk uint64
-					if entrySize == 8 {
-						blk = be.Uint64(buf[off : off+8])
-					} else {
-						blk = uint64(be.Uint32(buf[off : off+4]))
-					}
-					tx.revokes = append(tx.revokes, blk)
-				}
-
+				txValid = parseRevokeBlock(j, buf, bs, &tx)
 			case jbd2CommitBlock:
-				if j.sb.hasCsumV3() {
-					got := be.Uint32(buf[16:20])
-					want := j.csumMetaBlock(buf, 16)
-					if got != want {
-						txValid = false
-						break
-					}
-				}
-				txComplete = true
-
+				txValid = verifyCommitBlock(j, buf)
+				txComplete = txValid
 			default:
 				txValid = false
 			}
@@ -537,7 +564,7 @@ func (img *Image) replayJournalLocked(j *jbd2Journal) (int, error) {
 
 	for _, tx := range committed {
 		for _, tb := range tx.blocks {
-			if revSeq, ok := revokedAt[tb.homeBlock]; ok && revSeq >= tx.seq {
+			if revSeq, ok := revokedAt[tb.homeBlock]; ok && tidGeq(revSeq, tx.seq) {
 				continue
 			}
 			if err := img.writeBlockRaw(tb.homeBlock, tb.data); err != nil {
@@ -565,6 +592,7 @@ func (img *Image) replayJournalLocked(j *jbd2Journal) (int, error) {
 	return len(committed), nil
 }
 
+// +checklocks:img.mu
 func (img *Image) enableJournalForRWLocked(j *jbd2Journal) error {
 	wantIncompat := uint32(jbd2FeatureIncompatRevoke | jbd2FeatureIncompat64Bit | jbd2FeatureIncompatCsumV3)
 	if j.sb.featureIncompat != wantIncompat || j.sb.checksumType != jbd2CRC32CChksum {
@@ -590,6 +618,8 @@ func (img *Image) syncIfNeeded() error {
 
 // commitTxLocked commits tx to the JBD2 journal using data=ordered ordering
 // (with fsync barriers iff img.syncMode == SyncModeFsync).
+//
+// +checklocks:img.mu
 func (img *Image) commitTxLocked(tx *journalTx) error {
 	if len(tx.dirtyMeta) == 0 && len(tx.revoked) == 0 {
 		return nil
@@ -597,8 +627,7 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 
 	j := img.journal
 	if j == nil {
-		blocks := sortedKeys(tx.dirtyMeta)
-		for _, blk := range blocks {
+		for _, blk := range slices.Sorted(maps.Keys(tx.dirtyMeta)) {
 			data := tx.dirtyMeta[blk]
 			if err := img.writeBlockRaw(blk, data); err != nil {
 				return err
@@ -620,8 +649,8 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 	bs := int(img.sb.BlockSize)
 	be := binary.BigEndian
 
-	metaKeys := sortedKeys(tx.dirtyMeta)
-	revokeKeys := sortedBoolKeys(tx.revoked)
+	metaKeys := slices.Sorted(maps.Keys(tx.dirtyMeta))
+	revokeKeys := slices.Sorted(maps.Keys(tx.revoked))
 	tagsPerDesc := (bs - jbd2HeaderSize - jbd2TailSize) / jbd2Tag3Size
 	numDesc := (len(metaKeys) + tagsPerDesc - 1) / tagsPerDesc
 	numRevoke := 0
@@ -635,9 +664,10 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 		return fmt.Errorf("jbd2 transaction requires %d blocks (journal max %d)", needed, maxLog)
 	}
 
-	// Checkpoint when journal ring doesn't have enough room (or exceeds 75% full).
+	// Checkpoint when journal ring doesn't have enough room (or exceeds 75% full),
+	// skipping any blocks revoked by tx so stale metadata cannot overwrite reused blocks.
 	if j.uncheckptedCount > 0 && (j.freeBlocksLocked() <= needed || j.freeBlocksLocked() < maxLog/4) {
-		if err := img.checkpointAllLocked(); err != nil {
+		if err := img.checkpointAllLocked(tx.revoked); err != nil {
 			return err
 		}
 	}
@@ -769,10 +799,6 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 	for blk := range tx.revoked {
 		delete(j.latestUncheckpted, blk)
 	}
-
-	if !j.deferCheckpoint {
-		return img.checkpointAllLocked()
-	}
 	return nil
 }
 
@@ -795,13 +821,18 @@ func (j *jbd2Journal) freeBlocksLocked() uint32 {
 
 // checkpointAllLocked writes all committed-but-uncheckpointed metadata blocks
 // to their home locations (coalesced), updates the buffer cache, and resets s_start = 0.
-func (img *Image) checkpointAllLocked() error {
+//
+// +checklocks:img.mu
+func (img *Image) checkpointAllLocked(skipBlocks map[uint64]bool) error {
 	j := img.journal
 	if j == nil || j.uncheckptedCount == 0 {
 		return nil
 	}
 
-	for _, blk := range sortedKeys(j.latestUncheckpted) {
+	for _, blk := range slices.Sorted(maps.Keys(j.latestUncheckpted)) {
+		if skipBlocks[blk] {
+			continue
+		}
 		data := j.latestUncheckpted[blk]
 		if err := img.writeBlockRaw(blk, data); err != nil {
 			return err
@@ -822,16 +853,6 @@ func (img *Image) checkpointAllLocked() error {
 		return err
 	}
 	return img.syncIfNeeded()
-}
-
-// SetDeferCheckpoint controls whether committed JBD2 transactions remain
-// uncheckpointed until ring pressure / Sync / Close (true by default).
-func (img *Image) SetDeferCheckpoint(deferCP bool) {
-	img.mu.Lock()
-	defer img.mu.Unlock()
-	if img.journal != nil {
-		img.journal.deferCheckpoint = deferCP
-	}
 }
 
 // ReplayedTransactions returns the number of JBD2 transactions replayed on Open.
@@ -867,22 +888,4 @@ func (img *Image) Stats() JournalStats {
 		st.JournalBlocksW = img.journal.journalBlocksW
 	}
 	return st
-}
-
-func sortedKeys(m map[uint64][]byte) []uint64 {
-	keys := make([]uint64, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	return keys
-}
-
-func sortedBoolKeys(m map[uint64]bool) []uint64 {
-	keys := make([]uint64, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	return keys
 }

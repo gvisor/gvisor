@@ -18,27 +18,21 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
-func makeBenchImage(b *testing.B, sizeStr string) string {
+func makeBenchImage(b *testing.B, sizeBytes uint64) string {
 	b.Helper()
-	var mkfs string
-	for _, c := range []string{"/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4", "mkfs.ext4"} {
-		if p, err := exec.LookPath(c); err == nil {
-			mkfs = p
-			break
-		}
-	}
-	if mkfs == "" {
-		b.Skip("mkfs.ext4 not found")
-	}
 	imgPath := filepath.Join(b.TempDir(), "bench.ext4")
-	if out, err := exec.Command(mkfs, "-q", "-b", "4096", imgPath, sizeStr).CombinedOutput(); err != nil {
-		b.Fatalf("mkfs.ext4 failed: %v\n%s", err, out)
+	f, err := os.OpenFile(imgPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		b.Fatalf("create bench image: %v", err)
+	}
+	defer f.Close()
+	if err := FormatFile(f, FormatOptions{SizeBytes: sizeBytes}); err != nil {
+		b.Fatalf("FormatFile: %v", err)
 	}
 	return imgPath
 }
@@ -62,8 +56,8 @@ func openBenchImage(b *testing.B, imgPath string, opts OpenOptions) *Image {
 	return img
 }
 
-// BenchmarkDiskBackedWrite mirrors RFC #17922's DiskBackedWrite (64B, 4KiB, 32KiB)
-// across JBD2 commit and sync modes.
+// BenchmarkDiskBackedWrite measures ext4 WriteData across JBD2 commit and sync
+// modes for 64B, 4KiB, and 32KiB writes.
 func BenchmarkDiskBackedWrite(b *testing.B) {
 	modes := []struct {
 		name string
@@ -78,7 +72,7 @@ func BenchmarkDiskBackedWrite(b *testing.B) {
 	for _, mode := range modes {
 		for _, sz := range sizes {
 			b.Run(fmt.Sprintf("%s/size=%d", mode.name, sz), func(b *testing.B) {
-				imgPath := makeBenchImage(b, "64M")
+				imgPath := makeBenchImage(b, 64*1024*1024)
 				img := openBenchImage(b, imgPath, mode.opts)
 				defer img.Close()
 
@@ -112,8 +106,8 @@ func BenchmarkDiskBackedWrite(b *testing.B) {
 	}
 }
 
-// BenchmarkOverlayUpperBurst measures a realistic container upper-layer workload:
-// creating + writing 4 KiB + setting xattr + unlinking files.
+// BenchmarkOverlayUpperBurst measures a container upper-layer workload:
+// creating + writing 4 KiB + setting an inline xattr + unlinking files.
 func BenchmarkOverlayUpperBurst(b *testing.B) {
 	modes := []struct {
 		name string
@@ -124,7 +118,7 @@ func BenchmarkOverlayUpperBurst(b *testing.B) {
 	}
 	for _, mode := range modes {
 		b.Run(mode.name, func(b *testing.B) {
-			imgPath := makeBenchImage(b, "64M")
+			imgPath := makeBenchImage(b, 64*1024*1024)
 			img := openBenchImage(b, imgPath, mode.opts)
 			defer img.Close()
 
@@ -133,7 +127,7 @@ func BenchmarkOverlayUpperBurst(b *testing.B) {
 			if err != nil {
 				b.Fatalf("CreateDir: %v", err)
 			}
-			payload := bytes.Repeat([]byte("layer-data-"), 370) // ~4 KiB
+			payload := bytes.Repeat([]byte{0x5A}, 4096)
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -144,6 +138,9 @@ func BenchmarkOverlayUpperBurst(b *testing.B) {
 				}
 				if _, err := img.WriteData(f.Ino, 0, payload, now); err != nil {
 					b.Fatalf("WriteData: %v", err)
+				}
+				if err := img.SetXattr(f.Ino, "user.overlay.origin", "test", 0, now); err != nil {
+					b.Fatalf("SetXattr: %v", err)
 				}
 				if _, _, err := img.Unlink(dir.Ino, name, true, now); err != nil {
 					b.Fatalf("Unlink: %v", err)
@@ -162,10 +159,10 @@ func BenchmarkOverlayUpperBurst(b *testing.B) {
 	}
 }
 
-// BenchmarkJBD2Recovery measures mount-time JBD2 replay latency after a crash
-// with 200 committed-but-uncheckpointed files in the journal.
+// BenchmarkJBD2Recovery measures mount-time JBD2 replay latency against a
+// FileDevice after a crash with 200 committed-but-uncheckpointed files.
 func BenchmarkJBD2Recovery(b *testing.B) {
-	imgPath := makeBenchImage(b, "32M")
+	imgPath := makeBenchImage(b, 32*1024*1024)
 	rawInit, err := os.ReadFile(imgPath)
 	if err != nil {
 		b.Fatalf("ReadFile: %v", err)
@@ -197,14 +194,27 @@ func BenchmarkJBD2Recovery(b *testing.B) {
 		b.Fatalf("Commit: %v", err)
 	}
 	crashed := append([]byte(nil), dev.data...)
+	replayPath := filepath.Join(b.TempDir(), "replay.ext4")
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		d := newCrashRecordingDevice(crashed)
-		b.StartTimer()
-		rec, err := OpenWithOptions(d, OpenOptions{CommitMode: CommitModeBatched, SyncMode: SyncModeNoFsync})
+		if err := os.WriteFile(replayPath, crashed, 0600); err != nil {
+			b.Fatalf("WriteFile: %v", err)
+		}
+		f, err := os.OpenFile(replayPath, os.O_RDWR, 0)
 		if err != nil {
+			b.Fatalf("OpenFile: %v", err)
+		}
+		fdev, err := NewFileDevice(f)
+		if err != nil {
+			f.Close()
+			b.Fatalf("NewFileDevice: %v", err)
+		}
+		b.StartTimer()
+		rec, err := OpenWithOptions(fdev, OpenOptions{CommitMode: CommitModeBatched, SyncMode: SyncModeNoFsync})
+		if err != nil {
+			fdev.Close()
 			b.Fatalf("Open(replay): %v", err)
 		}
 		b.StopTimer()

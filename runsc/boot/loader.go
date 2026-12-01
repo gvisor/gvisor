@@ -258,6 +258,10 @@ type Loader struct {
 	// /sys/devices/virtual/dmi/id/product_name.
 	productName string
 
+	// hasExt4Overlay records whether any container in this sandbox mounted an
+	// ext4 overlay upper layer (for which checkpoint save/restore is unsupported).
+	hasExt4Overlay atomicbitops.Bool
+
 	// rdmaSysfs is the host sysfs snapshot for RDMA device topology, or
 	// nil when disabled.
 	rdmaSysfs *rdma.Snapshot

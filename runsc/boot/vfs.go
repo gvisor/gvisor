@@ -782,6 +782,9 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		if filestoreFD == nil {
 			return nil, nil, fmt.Errorf("ext4 overlay upper layer requires an image FD")
 		}
+		if rootfsUpperTarFD != nil {
+			return nil, nil, fmt.Errorf("rootfs upper tar FD is not supported with ext4 overlay upper layer")
+		}
 		upperOpts.GetFilesystemOptions = vfs.GetFilesystemOptions{
 			InternalMount: true,
 			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync", filestoreFD.Release()),
@@ -790,6 +793,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create ext4 upper layer for overlay, opts: %+v: %v", upperOpts, err)
 		}
+		c.l.hasExt4Overlay.Store(true)
 	} else {
 		// Upper is a tmpfs mount to keep all modifications inside the sandbox.
 		tmpfsOpts := tmpfs.FilesystemOpts{
@@ -1989,6 +1993,9 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 			restoreMnts.fdmap[key] = submount.goferFD.Release()
 		}
 		if submount.filestoreFD != nil {
+			if submount.goferMountConf.IsExt4Overlay() {
+				return fmt.Errorf("checkpoint/restore is not yet implemented for ext4 overlay upper on mount %q", submount.mount.Destination)
+			}
 			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore)
 			if err != nil {
 				return fmt.Errorf("failed to create private memory file for mount %q: %w", submount.mount.Destination, err)

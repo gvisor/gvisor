@@ -16,6 +16,7 @@ package ext4
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 )
 
@@ -50,6 +52,38 @@ func makeExt4Image(t *testing.T, sizeStr string, extraArgs ...string) string {
 		t.Fatalf("mkfs.ext4 %v failed: %v\n%s", args, err, out)
 	}
 	return imgPath
+}
+
+func makePureGoExt4Image(t *testing.T, sizeBytes uint64) string {
+	t.Helper()
+	imgPath := filepath.Join(t.TempDir(), "purego.ext4")
+	f, err := os.OpenFile(imgPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		t.Fatalf("create %s: %v", imgPath, err)
+	}
+	defer f.Close()
+	if err := FormatFile(f, FormatOptions{SizeBytes: sizeBytes}); err != nil {
+		t.Fatalf("FormatFile: %v", err)
+	}
+	return imgPath
+}
+
+func runE2fsckOptional(t *testing.T, imgPath string) {
+	t.Helper()
+	var fsck string
+	for _, candidate := range []string{"/usr/sbin/e2fsck", "/sbin/e2fsck", "e2fsck"} {
+		if path, err := exec.LookPath(candidate); err == nil {
+			fsck = path
+			break
+		}
+	}
+	if fsck == "" {
+		return
+	}
+	cmd := exec.Command(fsck, "-fn", imgPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("e2fsck -fn %s failed: %v\n%s", imgPath, err, out)
+	}
 }
 
 func runE2fsck(t *testing.T, imgPath string) {
@@ -251,9 +285,8 @@ func TestReadWriteAndE2fsck(t *testing.T) {
 				t.Fatalf("Unlink(hello.txt): rem=%d err=%v", rem, err)
 			}
 
-			// 6. Create & remove empty directory (and reject non-empty rmdir).
-			sub, err := img.CreateDir(d2.Ino, "sub", 0755, 0, 0, now)
-			if err != nil {
+			// Create & remove empty directory (and reject non-empty rmdir).
+			if _, err := img.CreateDir(d2.Ino, "sub", 0755, 0, 0, now); err != nil {
 				t.Fatalf("CreateDir(sub): %v", err)
 			}
 			if _, err := img.RemoveDir(RootIno, "dirB", true, now); !linuxerr.Equals(linuxerr.ENOTEMPTY, err) {
@@ -262,7 +295,6 @@ func TestReadWriteAndE2fsck(t *testing.T) {
 			if _, err := img.RemoveDir(d2.Ino, "sub", true, now); err != nil {
 				t.Fatalf("RemoveDir(sub): %v", err)
 			}
-			_ = sub
 
 			// 7. Create enough entries in dirA to force multi-block directory growth.
 			for i := 0; i < 60; i++ {
@@ -302,5 +334,232 @@ func TestReadWriteAndE2fsck(t *testing.T) {
 				t.Fatalf("reopen ReadData mismatch: n=%d err=%v", n, err)
 			}
 		})
+	}
+}
+
+func TestPureGoFormatReadWriteCore(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	now := time.Now().Truncate(time.Second)
+
+	img := openImageFile(t, imgPath, false)
+	f, err := img.CreateRegularFile(RootIno, "file.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	payload := bytes.Repeat([]byte("purego-ext4-"), 512)
+	if n, err := img.WriteData(f.Ino, 0, payload, now); err != nil || n != len(payload) {
+		t.Fatalf("WriteData: n=%d err=%v", n, err)
+	}
+	got := make([]byte, len(payload))
+	if n, err := img.ReadData(f.Ino, 0, got); err != nil || n != len(payload) || !bytes.Equal(got, payload) {
+		t.Fatalf("ReadData mismatch: n=%d err=%v", n, err)
+	}
+
+	// Empty xattr suffix must return EINVAL.
+	if err := img.SetXattr(f.Ino, "user.", "v", 0, now); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("SetXattr(user.) = %v, want EINVAL", err)
+	}
+	if _, err := img.GetXattr(f.Ino, "user."); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("GetXattr(user.) = %v, want EINVAL", err)
+	}
+
+	// Hard link on unlinked inode must fail with ENOENT.
+	if _, _, err := img.Unlink(RootIno, "file.bin", false, now); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	if err := img.Link(RootIno, "revive.bin", f.Ino, now); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Fatalf("Link(unlinked) = %v, want ENOENT", err)
+	}
+	if err := img.FreeInode(f.Ino); err != nil {
+		t.Fatalf("FreeInode: %v", err)
+	}
+
+	// Exceeding ext4 max file size must return EFBIG.
+	f2, err := img.CreateRegularFile(RootIno, "big.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(big.bin): %v", err)
+	}
+	if _, err := img.WriteData(f2.Ino, img.MaxFileSize(), []byte("x"), now); !linuxerr.Equals(linuxerr.EFBIG, err) {
+		t.Fatalf("WriteData(MaxFileSize) = %v, want EFBIG", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
+func TestParseSuperBlock64KiBAndBounds(t *testing.T) {
+	// Build a minimal valid 64 KiB-block ext4 superblock buffer.
+	makeValidSB := func() []byte {
+		raw := make([]byte, SuperBlockSize)
+		le := binary.LittleEndian
+		le.PutUint32(raw[0x00:], 1024)                 // s_inodes_count
+		le.PutUint32(raw[0x04:], 1024)                 // s_blocks_count_lo
+		le.PutUint32(raw[0x18:], 6)                    // s_log_block_size -> 65536
+		le.PutUint32(raw[0x1C:], 6)                    // s_log_cluster_size
+		le.PutUint32(raw[0x20:], 1024)                 // s_blocks_per_group
+		le.PutUint32(raw[0x24:], 1024)                 // s_clusters_per_group
+		le.PutUint32(raw[0x28:], 1024)                 // s_inodes_per_group
+		le.PutUint16(raw[0x38:], SuperMagic)           // s_magic
+		le.PutUint32(raw[0x4C:], 1)                    // s_rev_level
+		le.PutUint16(raw[0x58:], 256)                  // s_inode_size
+		le.PutUint32(raw[0x60:], IncompatExtents|Incompat64Bit)
+		le.PutUint16(raw[0xFE:], DescSize64)           // s_desc_size
+		return raw
+	}
+
+	sb, err := ParseSuperBlock(makeValidSB())
+	if err != nil {
+		t.Fatalf("ParseSuperBlock(64KiB) failed: %v", err)
+	}
+	if sb.BlockSize != 65536 {
+		t.Fatalf("BlockSize = %d, want 65536", sb.BlockSize)
+	}
+
+	// Non-power-of-two desc size must be rejected.
+	badDesc := makeValidSB()
+	binary.LittleEndian.PutUint16(badDesc[0xFE:], 96)
+	if _, err := ParseSuperBlock(badDesc); err == nil {
+		t.Fatalf("expected error for non-power-of-two s_desc_size=96")
+	}
+
+	// s_blocks_per_group > BlockSize*8 must be rejected.
+	badBPG := makeValidSB()
+	binary.LittleEndian.PutUint32(badBPG[0x20:], 65536*8+1)
+	if _, err := ParseSuperBlock(badBPG); err == nil {
+		t.Fatalf("expected error for s_blocks_per_group > BlockSize*8")
+	}
+}
+
+func TestMultiLeafExtentHoleCapping(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	img := openImageFile(t, imgPath, false)
+	defer img.Close()
+
+	now := time.Now().Truncate(time.Second)
+	bs := uint64(img.BlockSize())
+	f, err := img.CreateRegularFile(RootIno, "multileaf.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+
+	// Construct a depth-1 extent tree with 2 leaves separated by a hole:
+	// Leaf 0 covers logical block 0, Leaf 1 covers logical block 10.
+	// Reading a multi-block range [2*bs, 12*bs) starts in the hole after Leaf 0
+	// and MUST stop the hole run at block 10 so block 10's data is read intact.
+	img.mu.Lock()
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		img.mu.Unlock()
+		t.Fatalf("beginOpTxLocked: %v", err)
+	}
+	err = buildMultiLeafTreeLocked(img, f.Ino, bs)
+	err = img.finishOpTxLocked(tx, err)
+	img.mu.Unlock()
+	if err != nil {
+		t.Fatalf("build multi-leaf extent tree: %v", err)
+	}
+
+	// Read from block 2 (hole after leaf 0) through block 10 (start of leaf 1).
+	buf := make([]byte, 9*bs)
+	n, err := img.ReadData(f.Ino, 2*bs, buf)
+	if err != nil && err != io.EOF {
+		t.Fatalf("ReadData: %v", err)
+	}
+	if n != len(buf) {
+		t.Fatalf("ReadData returned %d bytes, want %d", n, len(buf))
+	}
+	for i := uint64(0); i < 8*bs; i++ {
+		if buf[i] != 0 {
+			t.Fatalf("hole byte %d = %d, want 0", i, buf[i])
+		}
+	}
+	if !bytes.Equal(buf[8*bs:], bytes.Repeat([]byte("A"), int(bs))) {
+		t.Fatalf("leaf 1 block 10 data was zeroed/corrupted across hole boundary")
+	}
+}
+
+// +checklocks:img.mu
+func buildMultiLeafTreeLocked(img *Image, ino uint32, bs uint64) error {
+	di, err := img.readInodeLocked(ino)
+	if err != nil {
+		return err
+	}
+	leaf0Blk, err := img.allocBlockLocked(0, true)
+	if err != nil {
+		return err
+	}
+	leaf1Blk, err := img.allocBlockLocked(0, true)
+	if err != nil {
+		return err
+	}
+	data0Blk, err := img.allocBlockLocked(0, false)
+	if err != nil {
+		return err
+	}
+	data10Blk, err := img.allocBlockLocked(0, false)
+	if err != nil {
+		return err
+	}
+	d0 := bytes.Repeat([]byte("0"), int(bs))
+	d10 := bytes.Repeat([]byte("A"), int(bs))
+	if err := img.writeDataBlockLocked(data0Blk, d0); err != nil {
+		return err
+	}
+	if err := img.writeDataBlockLocked(data10Blk, d10); err != nil {
+		return err
+	}
+
+	maxEntries := img.maxBlockExtents()
+	leaf0Buf := make([]byte, bs)
+	writeExtentHeader(leaf0Buf, extentHeader{magic: ExtentMagic, entries: 1, max: maxEntries, depth: 0})
+	writeExtentLeaf(leaf0Buf[ExtentHeaderSize:], extentLeaf{logical: 0, len: 1, physStart: data0Blk})
+	img.stampExtentBlock(di, leaf0Buf)
+	if err := img.writeMetaBlockLocked(leaf0Blk, leaf0Buf); err != nil {
+		return err
+	}
+
+	leaf1Buf := make([]byte, bs)
+	writeExtentHeader(leaf1Buf, extentHeader{magic: ExtentMagic, entries: 1, max: maxEntries, depth: 0})
+	writeExtentLeaf(leaf1Buf[ExtentHeaderSize:], extentLeaf{logical: 10, len: 1, physStart: data10Blk})
+	img.stampExtentBlock(di, leaf1Buf)
+	if err := img.writeMetaBlockLocked(leaf1Blk, leaf1Buf); err != nil {
+		return err
+	}
+
+	clear(di.Block[:])
+	writeExtentHeader(di.Block[:], extentHeader{magic: ExtentMagic, entries: 2, max: 4, depth: 1})
+	writeExtentIdx(di.Block[ExtentHeaderSize:], extentIdx{logical: 0, leaf: leaf0Blk})
+	writeExtentIdx(di.Block[ExtentHeaderSize+ExtentEntrySize:], extentIdx{logical: 10, leaf: leaf1Blk})
+	di.Size = 11 * bs
+	di.Blocks = 4 * (bs / 512)
+	return img.writeInodeLocked(di)
+}
+
+func TestMalformedStructuresNoPanic(t *testing.T) {
+	// Malformed extent header with entries > slice capacity must fail without panic.
+	badExt := make([]byte, 60)
+	le := binary.LittleEndian
+	le.PutUint16(badExt[0:], ExtentMagic)
+	le.PutUint16(badExt[2:], 100) // entries far larger than 60 bytes
+	le.PutUint16(badExt[4:], 100)
+	le.PutUint16(badExt[6:], 0)
+	if _, err := parseExtentHeader(badExt); err == nil {
+		t.Fatalf("expected error for out-of-bounds extent entries")
+	}
+	// Depth > maxExtentDepth must be rejected.
+	le.PutUint16(badExt[2:], 1)
+	le.PutUint16(badExt[4:], 4)
+	le.PutUint16(badExt[6:], 6)
+	if _, err := parseExtentHeader(badExt); err == nil {
+		t.Fatalf("expected error for extent depth > 5")
+	}
+
+	// Oversized symlink (> PATH_MAX) must be rejected.
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	img := openImageFile(t, imgPath, false)
+	defer img.Close()
+	if _, err := img.CreateSymlink(RootIno, "toolong", strings.Repeat("x", linux.PATH_MAX+1), 0, 0, time.Now()); !linuxerr.Equals(linuxerr.ENAMETOOLONG, err) {
+		t.Fatalf("CreateSymlink(>PATH_MAX) = %v, want ENAMETOOLONG", err)
 	}
 }

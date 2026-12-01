@@ -18,13 +18,13 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	ext4pkg "gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -35,20 +35,16 @@ import (
 
 func mountBenchVFS(b *testing.B, moptExtra string) *mountedExt4 {
 	b.Helper()
-	var mkfs string
-	for _, c := range []string{"/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4", "mkfs.ext4"} {
-		if p, err := exec.LookPath(c); err == nil {
-			mkfs = p
-			break
-		}
-	}
-	if mkfs == "" {
-		b.Skip("mkfs.ext4 not found")
-	}
 	imgPath := filepath.Join(b.TempDir(), "vfs_bench.ext4")
-	if out, err := exec.Command(mkfs, "-q", "-b", "4096", imgPath, "64M").CombinedOutput(); err != nil {
-		b.Fatalf("mkfs.ext4: %v\n%s", err, out)
+	cf, err := os.OpenFile(imgPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		b.Fatalf("create bench image: %v", err)
 	}
+	if err := ext4pkg.FormatFile(cf, ext4pkg.FormatOptions{SizeBytes: 64 * 1024 * 1024}); err != nil {
+		cf.Close()
+		b.Fatalf("FormatFile: %v", err)
+	}
+	cf.Close()
 	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
 	if err != nil {
 		b.Fatalf("open: %v", err)
@@ -72,7 +68,10 @@ func mountBenchVFS(b *testing.B, moptExtra string) *mountedExt4 {
 		data += "," + moptExtra
 	}
 	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
-		GetFilesystemOptions: vfs.GetFilesystemOptions{Data: data},
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			Data:          data,
+			InternalMount: true,
+		},
 	}, nil)
 	if err != nil {
 		b.Fatalf("NewMountNamespace: %v", err)
@@ -88,14 +87,16 @@ func mountBenchVFS(b *testing.B, moptExtra string) *mountedExt4 {
 	}
 }
 
-// BenchmarkVFSExt4Write mirrors RFC #17922's DiskBackedWrite at VFS2 level.
+// BenchmarkVFSExt4Write measures VFS2 PWrite throughput in PerOp write-through
+// mode vs. Batched buffered + Sync writeback mode.
 func BenchmarkVFSExt4Write(b *testing.B) {
 	modes := []struct {
 		name  string
 		mopts string
 	}{
 		{"PerOp_NoFsync", "commit=perop,sync=nofsync"},
-		{"Batched_NoFsync", "commit=batched,sync=nofsync"},
+		{"Batched_NoFsync_PageCache", "commit=batched,sync=nofsync"},
+		{"Batched_NoFsync_Writeback", "commit=batched,sync=nofsync,page_cache_pages=256"},
 	}
 	sizes := []int{64, 4096, 32768}
 
@@ -125,17 +126,18 @@ func BenchmarkVFSExt4Write(b *testing.B) {
 						b.Fatalf("PWrite: %v", err)
 					}
 				}
-				if mode.name == "Batched_NoFsync" {
+				if mode.name != "PerOp_NoFsync" {
 					if err := fd.Sync(ctx); err != nil {
 						b.Fatalf("Sync: %v", err)
 					}
 				}
+				b.StopTimer()
 			})
 		}
 	}
 }
 
-// BenchmarkVFSExt4Stat mirrors RFC #17922's TmpfsStat (depth 1 and 8).
+// BenchmarkVFSExt4Stat measures VFS2 StatAt latency at directory depth 1 and 8.
 func BenchmarkVFSExt4Stat(b *testing.B) {
 	for _, depth := range []int{1, 8} {
 		b.Run(fmt.Sprintf("depth=%d", depth), func(b *testing.B) {
@@ -171,6 +173,7 @@ func BenchmarkVFSExt4Stat(b *testing.B) {
 					b.Fatalf("StatAt: %v", err)
 				}
 			}
+			b.StopTimer()
 		})
 	}
 }
@@ -205,6 +208,7 @@ func BenchmarkVFSExt4Read(b *testing.B) {
 					b.Fatalf("PRead: %v", err)
 				}
 			}
+			b.StopTimer()
 		})
 	}
 }
@@ -238,4 +242,5 @@ func BenchmarkVFSExt4CreateWriteCloseUnlink(b *testing.B) {
 			b.Fatalf("UnlinkAt: %v", err)
 		}
 	}
+	b.StopTimer()
 }

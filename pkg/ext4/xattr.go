@@ -59,7 +59,10 @@ func splitXattrName(full string) (uint8, string, error) {
 		}
 		if strings.HasPrefix(full, ns.prefix) {
 			suffix := full[len(ns.prefix):]
-			if len(suffix) == 0 || len(suffix) > 255 {
+			if len(suffix) == 0 {
+				return 0, "", linuxerr.EINVAL
+			}
+			if len(suffix) > 255 {
 				return 0, "", linuxerr.ERANGE
 			}
 			return ns.index, suffix, nil
@@ -114,7 +117,7 @@ func parseInlineXattrs(sb *SuperBlock, di *DiskInode) ([]inlineXattr, error) {
 		valInum := le.Uint32(area[off+4 : off+8])
 		valSize := int(le.Uint32(area[off+8 : off+12]))
 		if valInum != 0 {
-			return nil, errInvalid("EA_INODE xattrs not supported in spike")
+			return nil, errInvalid("EA_INODE xattrs are not supported")
 		}
 		entrySize := align4(xattrEntryBase + nameLen)
 		if off+entrySize > len(area) {
@@ -242,39 +245,47 @@ func (img *Image) SetXattr(ino uint32, name, value string, flags uint32, now tim
 	if img.readOnly {
 		return linuxerr.EROFS
 	}
-	return img.withTxLocked(func() error {
-		di, err := img.readInodeLocked(ino)
-		if err != nil {
-			return err
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		return err
+	}
+	err = img.setXattrLocked(ino, idx, suffix, value, flags, now)
+	return img.finishOpTxLocked(tx, err)
+}
+
+// +checklocks:img.mu
+func (img *Image) setXattrLocked(ino uint32, idx uint8, suffix, value string, flags uint32, now time.Time) error {
+	di, err := img.readInodeLocked(ino)
+	if err != nil {
+		return err
+	}
+	attrs, err := parseInlineXattrs(img.sb, di)
+	if err != nil {
+		return err
+	}
+	found := -1
+	for i, a := range attrs {
+		if a.index == idx && a.suffix == suffix {
+			found = i
+			break
 		}
-		attrs, err := parseInlineXattrs(img.sb, di)
-		if err != nil {
-			return err
-		}
-		found := -1
-		for i, a := range attrs {
-			if a.index == idx && a.suffix == suffix {
-				found = i
-				break
-			}
-		}
-		if flags&linux.XATTR_CREATE != 0 && found >= 0 {
-			return linuxerr.EEXIST
-		}
-		if flags&linux.XATTR_REPLACE != 0 && found < 0 {
-			return linuxerr.ENODATA
-		}
-		if found >= 0 {
-			attrs[found].value = []byte(value)
-		} else {
-			attrs = append(attrs, inlineXattr{index: idx, suffix: suffix, value: []byte(value)})
-		}
-		if err := encodeInlineXattrs(img.sb, di, attrs); err != nil {
-			return err
-		}
-		di.Ctime = now
-		return img.writeInodeLocked(di)
-	})
+	}
+	if flags&linux.XATTR_CREATE != 0 && found >= 0 {
+		return linuxerr.EEXIST
+	}
+	if flags&linux.XATTR_REPLACE != 0 && found < 0 {
+		return linuxerr.ENODATA
+	}
+	if found >= 0 {
+		attrs[found].value = []byte(value)
+	} else {
+		attrs = append(attrs, inlineXattr{index: idx, suffix: suffix, value: []byte(value)})
+	}
+	if err := encodeInlineXattrs(img.sb, di, attrs); err != nil {
+		return err
+	}
+	di.Ctime = now
+	return img.writeInodeLocked(di)
 }
 
 // RemoveXattr deletes extended attribute name from ino inside a JBD2 transaction.
@@ -288,32 +299,40 @@ func (img *Image) RemoveXattr(ino uint32, name string, now time.Time) error {
 	if img.readOnly {
 		return linuxerr.EROFS
 	}
-	return img.withTxLocked(func() error {
-		di, err := img.readInodeLocked(ino)
-		if err != nil {
-			return err
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		return err
+	}
+	err = img.removeXattrLocked(ino, idx, suffix, now)
+	return img.finishOpTxLocked(tx, err)
+}
+
+// +checklocks:img.mu
+func (img *Image) removeXattrLocked(ino uint32, idx uint8, suffix string, now time.Time) error {
+	di, err := img.readInodeLocked(ino)
+	if err != nil {
+		return err
+	}
+	attrs, err := parseInlineXattrs(img.sb, di)
+	if err != nil {
+		return err
+	}
+	found := -1
+	for i, a := range attrs {
+		if a.index == idx && a.suffix == suffix {
+			found = i
+			break
 		}
-		attrs, err := parseInlineXattrs(img.sb, di)
-		if err != nil {
-			return err
-		}
-		found := -1
-		for i, a := range attrs {
-			if a.index == idx && a.suffix == suffix {
-				found = i
-				break
-			}
-		}
-		if found < 0 {
-			return linuxerr.ENODATA
-		}
-		attrs = append(attrs[:found], attrs[found+1:]...)
-		if err := encodeInlineXattrs(img.sb, di, attrs); err != nil {
-			return err
-		}
-		di.Ctime = now
-		return img.writeInodeLocked(di)
-	})
+	}
+	if found < 0 {
+		return linuxerr.ENODATA
+	}
+	attrs = append(attrs[:found], attrs[found+1:]...)
+	if err := encodeInlineXattrs(img.sb, di, attrs); err != nil {
+		return err
+	}
+	di.Ctime = now
+	return img.writeInodeLocked(di)
 }
 
 // EncodeDev encodes Linux (major, minor) into ext4 i_block[0..1] (old/new format).
@@ -341,43 +360,52 @@ func DecodeDev(di *DiskInode) (major, minor uint32) {
 }
 
 // CreateNode creates a special file (char/block device, FIFO, socket) in
-// parentIno inside a JBD2 transaction. Used by overlayfs for whiteout (chr 0/0).
+// parentIno inside a JBD2 transaction.
 func (img *Image) CreateNode(parentIno uint32, name string, mode uint16, uid, gid, major, minor uint32, now time.Time) (*DiskInode, error) {
 	img.mu.Lock()
 	defer img.mu.Unlock()
 	if img.readOnly {
 		return nil, linuxerr.EROFS
 	}
-	var child *DiskInode
-	err := img.withTxLocked(func() error {
-		parent, err := img.readInodeLocked(parentIno)
-		if err != nil {
-			return err
-		}
-		if !parent.IsDir() {
-			return linuxerr.ENOTDIR
-		}
-		if _, err := img.lookupInDirLocked(parent, name); err == nil {
-			return linuxerr.EEXIST
-		}
-		ft := mode & linux.S_IFMT
-		if ft != linux.S_IFCHR && ft != linux.S_IFBLK && ft != linux.S_IFIFO && ft != linux.S_IFSOCK {
-			return linuxerr.EINVAL
-		}
-		child, err = img.allocInodeLocked(mode, uid, gid, false, now)
-		if err != nil {
-			return err
-		}
-		child.Flags &^= InodeExtentsFl
-		if ft == linux.S_IFCHR || ft == linux.S_IFBLK {
-			EncodeDev(child, major, minor)
-		}
-		if err := img.writeInodeLocked(child); err != nil {
-			return err
-		}
-		return img.addDirEntryLocked(parent, name, child.Ino, ModeToExt4FileType(mode), now)
-	})
+	tx, err := img.beginOpTxLocked()
 	if err != nil {
+		return nil, err
+	}
+	child, err := img.createNodeLocked(parentIno, name, mode, uid, gid, major, minor, now)
+	if err := img.finishOpTxLocked(tx, err); err != nil {
+		return nil, err
+	}
+	return child, nil
+}
+
+// +checklocks:img.mu
+func (img *Image) createNodeLocked(parentIno uint32, name string, mode uint16, uid, gid, major, minor uint32, now time.Time) (*DiskInode, error) {
+	parent, err := img.readInodeLocked(parentIno)
+	if err != nil {
+		return nil, err
+	}
+	if !parent.IsDir() {
+		return nil, linuxerr.ENOTDIR
+	}
+	if _, err := img.lookupInDirLocked(parent, name); err == nil {
+		return nil, linuxerr.EEXIST
+	}
+	ft := mode & linux.S_IFMT
+	if ft != linux.S_IFCHR && ft != linux.S_IFBLK && ft != linux.S_IFIFO && ft != linux.S_IFSOCK {
+		return nil, linuxerr.EINVAL
+	}
+	child, err := img.allocInodeLocked(mode, uid, gid, false, now)
+	if err != nil {
+		return nil, err
+	}
+	child.Flags &^= InodeExtentsFl
+	if ft == linux.S_IFCHR || ft == linux.S_IFBLK {
+		EncodeDev(child, major, minor)
+	}
+	if err := img.writeInodeLocked(child); err != nil {
+		return nil, err
+	}
+	if err := img.addDirEntryLocked(parent, name, child.Ino, ModeToExt4FileType(mode), now); err != nil {
 		return nil, err
 	}
 	return child, nil

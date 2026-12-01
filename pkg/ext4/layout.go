@@ -12,17 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ext4 implements an ext4 filesystem on-disk engine for gVisor.
-//
-// This package is a design spike providing a self-contained pure-Go ext4
-// implementation (superblock, 64-bit block group descriptors, CRC32C metadata
-// checksums, inode table, extent trees, linear directories, and bitmap
-// allocation) suitable for validation against e2fsprogs (mkfs.ext4 / e2fsck)
-// and integration into gVisor's VFS2 sentry driver (pkg/sentry/fsimpl/ext4).
+// Package ext4 implements a pure-Go ext4 filesystem on-disk engine (superblock,
+// 64-bit block group descriptors, CRC32C metadata checksums, JBD2 CSUM_V3
+// journaling, orphan recovery, inode tables, extent trees, linear directories,
+// inline xattrs, and bitmap allocation).
 package ext4
 
 import (
 	"encoding/binary"
+	"math"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -96,7 +94,7 @@ const (
 	IncompatEncrypt     = 0x10000
 	IncompatCasefold    = 0x20000
 
-	// SupportedIncompat is the mask of INCOMPAT features handled by this spike.
+	// SupportedIncompat is the mask of INCOMPAT features supported by this engine.
 	SupportedIncompat = IncompatFiletype | IncompatRecover | IncompatExtents | Incompat64Bit | IncompatFlexBG | IncompatCsumSeed
 )
 
@@ -117,8 +115,7 @@ const (
 	ROCompatVerity        = 0x8000
 	ROCompatOrphanPresent = 0x10000
 
-	// SupportedROCompatRW is the mask of RO_COMPAT features safe for RW mounts
-	// in this spike.
+	// SupportedROCompatRW is the mask of RO_COMPAT features safe for RW mounts.
 	SupportedROCompatRW = ROCompatSparseSuper | ROCompatLargeFile | ROCompatHugeFile |
 		ROCompatDirNlink | ROCompatExtraISize | ROCompatMetadataCsum
 )
@@ -251,14 +248,17 @@ func ParseSuperBlock(raw []byte) (*SuperBlock, error) {
 		copy(sb.UUID[:], sb.Raw[0x068:0x078])
 	}
 
-	if sb.InodeSize < MinInodeSize || sb.InodeSize > uint16(sb.BlockSize) || (sb.InodeSize&(sb.InodeSize-1)) != 0 {
+	if sb.InodeSize < MinInodeSize || uint32(sb.InodeSize) > sb.BlockSize || (sb.InodeSize&(sb.InodeSize-1)) != 0 {
 		return nil, errInvalid("invalid inode size")
 	}
 
 	if sb.FeatureIncompat&Incompat64Bit != 0 {
 		sb.DescSize = le.Uint16(sb.Raw[0x0FE:])
-		if sb.DescSize < DescSize64 {
+		if sb.DescSize == 0 {
 			sb.DescSize = DescSize64
+		}
+		if sb.DescSize < DescSize64 || uint32(sb.DescSize) > sb.BlockSize || (sb.DescSize&(sb.DescSize-1)) != 0 {
+			return nil, errInvalid("invalid 64-bit group descriptor size")
 		}
 		blocksHi := uint64(le.Uint32(sb.Raw[0x150:]))
 		rblocksHi := uint64(le.Uint32(sb.Raw[0x154:]))
@@ -279,14 +279,30 @@ func ParseSuperBlock(raw []byte) (*SuperBlock, error) {
 	sb.ChecksumSeed = le.Uint32(sb.Raw[0x270:])
 	sb.Checksum = le.Uint32(sb.Raw[0x3FC:])
 
-	if sb.BlocksPerGroup == 0 || sb.InodesPerGroup == 0 || sb.BlocksCount <= uint64(sb.FirstDataBlock) {
+	maxBitsPerBlock := sb.BlockSize * 8
+	if sb.BlocksPerGroup == 0 || sb.BlocksPerGroup > maxBitsPerBlock ||
+		sb.InodesPerGroup == 0 || sb.InodesPerGroup > maxBitsPerBlock ||
+		sb.BlocksCount <= uint64(sb.FirstDataBlock) {
 		return nil, errCorrupt("invalid group geometry in superblock")
 	}
 	if sb.ClustersPerGrp == 0 {
 		sb.ClustersPerGrp = sb.BlocksPerGroup
 	}
+	if sb.ClustersPerGrp > maxBitsPerBlock {
+		return nil, errCorrupt("clusters per group exceeds bitmap block capacity")
+	}
 	dataBlocks := sb.BlocksCount - uint64(sb.FirstDataBlock)
-	sb.GroupCount = uint32((dataBlocks + uint64(sb.BlocksPerGroup) - 1) / uint64(sb.BlocksPerGroup))
+	if dataBlocks > math.MaxUint64-uint64(sb.BlocksPerGroup)+1 {
+		return nil, errCorrupt("block count overflow")
+	}
+	groupCount64 := (dataBlocks + uint64(sb.BlocksPerGroup) - 1) / uint64(sb.BlocksPerGroup)
+	if groupCount64 == 0 || groupCount64 > math.MaxUint32 {
+		return nil, errCorrupt("group count out of range")
+	}
+	sb.GroupCount = uint32(groupCount64)
+	if sb.InodesCount == 0 || uint64(sb.InodesCount) > groupCount64*uint64(sb.InodesPerGroup) {
+		return nil, errCorrupt("invalid inode count in superblock")
+	}
 
 	if sb.HasMetadataCsum() {
 		if sb.ChecksumType != CsumTypeCRC32C {

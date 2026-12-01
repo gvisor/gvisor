@@ -1438,6 +1438,9 @@ func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Over
 	case specutils.AnonOverlay:
 		return c.createGoferFilestoreInDir(goferRootfs, ovlConf.Medium().HostFileDir())
 	case specutils.Ext4Overlay:
+		if !ovlConf.Medium().IsBackedByExt4() {
+			return nil, fmt.Errorf("ext4 overlay requested without ext4 image path in --overlay2 (%q)", ovlConf.Medium())
+		}
 		return c.openOrFormatExt4Image(ovlConf.Medium().Ext4ImagePath(), goferConf.Size)
 	default:
 		return nil, fmt.Errorf("unexpected upper layer with filestore %s", goferConf)
@@ -1464,23 +1467,35 @@ func parseExt4ImageSize(sizeStr string) (uint64, error) {
 		}
 	}
 	n, err := strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid ext4 overlay size %q: %w", sizeStr, err)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("invalid ext4 overlay size %q", sizeStr)
+	}
+	if n > math.MaxInt64/mult {
+		return 0, fmt.Errorf("ext4 overlay size %q overflows int64", sizeStr)
 	}
 	return n * mult, nil
 }
 
 func (c *Container) openOrFormatExt4Image(imgPath, sizeStr string) (*os.File, error) {
-	f, err := os.OpenFile(imgPath, os.O_RDWR|os.O_CREATE, 0600)
+	fd, err := unix.Open(imgPath, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("opening ext4 overlay image %q: %w", imgPath, err)
 	}
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("stat ext4 overlay image %q: %w", imgPath, err)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("fstat ext4 overlay image %q: %w", imgPath, err)
 	}
-	if info.Size() == 0 {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("ext4 overlay image %q is not a regular file (mode %#o)", imgPath, st.Mode)
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("locking ext4 overlay image %q (already in use?): %w", imgPath, err)
+	}
+	f := os.NewFile(uintptr(fd), imgPath)
+	if st.Size == 0 {
 		sizeBytes, err := parseExt4ImageSize(sizeStr)
 		if err != nil {
 			f.Close()
@@ -1490,12 +1505,13 @@ func (c *Container) openOrFormatExt4Image(imgPath, sizeStr string) (*os.File, er
 			SizeBytes: sizeBytes,
 			Label:     "gvisor-upper",
 		}); err != nil {
+			_ = f.Truncate(0)
 			f.Close()
 			return nil, fmt.Errorf("formatting ext4 overlay image %q: %w", imgPath, err)
 		}
 		log.Infof("Formatted new sparse ext4 overlay image %q (%d bytes)", imgPath, sizeBytes)
 	} else {
-		log.Infof("Reusing existing ext4 overlay image %q (%d bytes)", imgPath, info.Size())
+		log.Infof("Reusing existing ext4 overlay image %q (%d bytes)", imgPath, st.Size)
 	}
 	return f, nil
 }

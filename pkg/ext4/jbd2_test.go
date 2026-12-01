@@ -16,6 +16,7 @@ package ext4
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -82,10 +83,6 @@ func TestJBD2CommittedUncheckpointedReplayByBothGVisorAndE2fsck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	// Defer checkpointing so all committed transactions reside ONLY in the JBD2
-	// journal (home metadata blocks remain untouched) when we simulate a crash.
-	img.SetDeferCheckpoint(true)
-
 	now := time.Now().Truncate(time.Second)
 
 	upper, err := img.CreateDir(RootIno, "upper", 0755, 0, 0, now)
@@ -95,7 +92,7 @@ func TestJBD2CommittedUncheckpointedReplayByBothGVisorAndE2fsck(t *testing.T) {
 	if err := img.SetXattr(upper.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
 		t.Fatalf("SetXattr(opaque): %v", err)
 	}
-	wh, err := img.CreateNode(upper.Ino, "whiteout_file", linux.S_IFCHR|0, 0, 0, 0, 0, now)
+	wh, err := img.CreateNode(upper.Ino, "whiteout_file", linux.S_IFCHR, 0, 0, 0, 0, now)
 	if err != nil {
 		t.Fatalf("CreateNode(whiteout): %v", err)
 	}
@@ -401,7 +398,7 @@ func TestCompoundBatchedJBD2AndRingWrapAround(t *testing.T) {
 
 	// Perform 500 operations (250 creates + 250 writes) in compound batched mode.
 	for i := 0; i < 250; i++ {
-		name := filepath.Base(string([]byte{'f', byte('0' + (i/100)%10), byte('0' + (i/10)%10), byte('0' + i%10)}))
+		name := fmt.Sprintf("f%03d", i)
 		f, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
 		if err != nil {
 			t.Fatalf("CreateRegularFile(%d): %v", i, err)
@@ -444,4 +441,156 @@ func TestCompoundBatchedJBD2AndRingWrapAround(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	runE2fsck(t, path)
+}
+
+func TestJBD2RingWrapAroundReplay(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	rawInit, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	dev := newCrashRecordingDevice(rawInit)
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode: CommitModePerOp,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	now := time.Now().Truncate(time.Second)
+
+	// Position the journal cursor 3 blocks before maxLen so the next committed
+	// transactions wrap across maxLen -> first without triggering a checkpoint.
+	img.mu.Lock()
+	if img.journal == nil {
+		img.mu.Unlock()
+		t.Fatalf("expected JBD2 journal")
+	}
+	startPos := img.journal.sb.maxLen - 3
+	img.journal.nextBlock = startPos
+	img.journal.sb.start = 0
+	if err := img.journal.writeSuperblock(img); err != nil {
+		img.mu.Unlock()
+		t.Fatalf("writeSuperblock: %v", err)
+	}
+	img.mu.Unlock()
+
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("wrap-%d.txt", i)
+		f, err := img.CreateRegularFile(RootIno, name, 0644, 0, 0, now)
+		if err != nil {
+			t.Fatalf("CreateRegularFile(%s): %v", name, err)
+		}
+		if _, err := img.WriteData(f.Ino, 0, []byte(fmt.Sprintf("payload-%d", i)), now); err != nil {
+			t.Fatalf("WriteData(%s): %v", name, err)
+		}
+	}
+
+	img.mu.Lock()
+	jStart, jNext, jMax := img.journal.sb.start, img.journal.nextBlock, img.journal.sb.maxLen
+	img.mu.Unlock()
+	if !(jStart == startPos && jNext < jStart) {
+		t.Fatalf("expected journal ring wrap-around (start=%d next=%d maxLen=%d)", jStart, jNext, jMax)
+	}
+
+	// Simulate sudden crash without Close() or checkpointing.
+	crashed := append([]byte(nil), dev.data...)
+	recDev := newCrashRecordingDevice(crashed)
+	rec, err := OpenWithOptions(recDev, OpenOptions{CommitMode: CommitModePerOp, SyncMode: SyncModeNoFsync})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(replay wrapped): %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("wrap-%d.txt", i)
+		ent, err := rec.Lookup(RootIno, name)
+		if err != nil {
+			t.Fatalf("post-replay Lookup(%s): %v", name, err)
+		}
+		buf := make([]byte, 32)
+		n, err := rec.ReadData(ent.Ino, 0, buf)
+		if err != nil && err != io.EOF {
+			t.Fatalf("post-replay ReadData(%s): %v", name, err)
+		}
+		want := fmt.Sprintf("payload-%d", i)
+		if string(buf[:n]) != want {
+			t.Fatalf("post-replay %s = %q, want %q", name, buf[:n], want)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("rec.Close: %v", err)
+	}
+	crashedPath := filepath.Join(t.TempDir(), "wrapped.ext4")
+	if err := os.WriteFile(crashedPath, recDev.data, 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	runE2fsckOptional(t, crashedPath)
+}
+
+func TestUncommittedBlockReuseSafety(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	rawInit, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	dev := newCrashRecordingDevice(rawInit)
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode:     CommitModeBatched,
+		SyncMode:       SyncModeNoFsync,
+		MaxBatchBlocks: 1024,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	now := time.Now().Truncate(time.Second)
+
+	// Create and commit file A with known data.
+	aPayload := bytes.Repeat([]byte("A"), 4096*4)
+	fA, err := img.CreateRegularFile(RootIno, "a.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(a): %v", err)
+	}
+	if _, err := img.WriteData(fA.Ino, 0, aPayload, now); err != nil {
+		t.Fatalf("WriteData(a): %v", err)
+	}
+	if err := img.Commit(); err != nil {
+		t.Fatalf("Commit(a): %v", err)
+	}
+
+	// In a new UNCOMMITTED transaction, unlink A (freeing its blocks) and create B.
+	// File B must NOT reuse A's freed blocks on disk before the freeing tx commits.
+	if _, _, err := img.Unlink(RootIno, "a.bin", true, now); err != nil {
+		t.Fatalf("Unlink(a): %v", err)
+	}
+	bPayload := bytes.Repeat([]byte("B"), 4096*4)
+	fB, err := img.CreateRegularFile(RootIno, "b.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(b): %v", err)
+	}
+	if _, err := img.WriteData(fB.Ino, 0, bPayload, now); err != nil {
+		t.Fatalf("WriteData(b): %v", err)
+	}
+
+	// Simulate crash BEFORE committing the unlink+B transaction.
+	crashed := append([]byte(nil), dev.data...)
+	rec, err := OpenWithOptions(newCrashRecordingDevice(crashed), OpenOptions{
+		CommitMode: CommitModePerOp,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		t.Fatalf("Open(replay): %v", err)
+	}
+	defer rec.Close()
+
+	entA, err := rec.Lookup(RootIno, "a.bin")
+	if err != nil {
+		t.Fatalf("expected a.bin to survive uncommitted unlink: %v", err)
+	}
+	got := make([]byte, len(aPayload))
+	n, err := rec.ReadData(entA.Ino, 0, got)
+	if err != nil && err != io.EOF {
+		t.Fatalf("ReadData(a): %v", err)
+	}
+	if n != len(aPayload) || !bytes.Equal(got, aPayload) {
+		t.Fatalf("a.bin data was corrupted by premature block reuse before commit")
+	}
 }

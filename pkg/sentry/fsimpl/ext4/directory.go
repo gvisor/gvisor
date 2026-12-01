@@ -27,35 +27,49 @@ type directoryFD struct {
 	fileDescription
 	vfs.DirectoryFileDescriptionDefaultImpl
 
-	mu  sync.Mutex
+	mu sync.Mutex
+	// +checklocks:mu
 	off int64
 }
 
 // IterDirents implements vfs.FileDescriptionImpl.IterDirents.
+// Keys d_off/fd.off by stable on-disk byte offset so unlinking entries between
+// getdents64 calls (e.g. rm -rf) never shifts or skips remaining entries.
 func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallback) error {
 	d := fd.dentry()
+	d.inode.mu.Lock()
+	unlinked := d.inode.unlinked
+	d.inode.mu.Unlock()
+	if unlinked {
+		return nil
+	}
+
 	entries, err := fd.filesystem().image.ReadDir(d.inode.ino)
 	if err != nil {
 		return err
 	}
 
+	d.inode.touchAtime(fd.vfsfd.Mount())
 	d.InotifyWithParent(ctx, linux.IN_ACCESS, 0, vfs.PathEvent)
 
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 
-	for fd.off < int64(len(entries)) {
-		e := entries[fd.off]
+	for _, e := range entries {
+		if int64(e.Offset) < fd.off {
+			continue
+		}
+		nextOff := int64(e.Offset) + 1
 		dirent := vfs.Dirent{
 			Name:    e.Name,
 			Type:    ext4.Ext4FileTypeToDT(e.FileType),
 			Ino:     uint64(e.Ino),
-			NextOff: fd.off + 1,
+			NextOff: nextOff,
 		}
 		if err := cb.Handle(dirent); err != nil {
 			return err
 		}
-		fd.off++
+		fd.off = nextOff
 	}
 	return nil
 }

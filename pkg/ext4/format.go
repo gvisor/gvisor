@@ -284,7 +284,7 @@ func FormatDevice(dev BlockDevice, opts FormatOptions) error {
 	sb.FreeBlocksCount = totalFreeBlocks
 	sb.FreeInodesCount = totalFreeInodes
 
-	// 1. Write Group 0 Block Bitmap.
+	// Write group 0 block bitmap.
 	g0BlkBM := make([]byte, formatBlockSize)
 	g0UsedEnd := uint32(journalStartBlock + uint64(journalBlocks))
 	for b := uint32(0); b < g0UsedEnd; b++ {
@@ -298,7 +298,7 @@ func FormatDevice(dev BlockDevice, opts FormatOptions) error {
 	}
 	groups[0].BlockBitmapCsum = bitmapChecksum(sb, g0BlkBM, int(sb.ClustersPerGrp/8))
 
-	// 2. Write Group 0 Inode Bitmap (inodes 1..10 reserved, padding past inodesPerGroup set).
+	// Write group 0 inode bitmap (inodes 1..10 reserved, padding past inodesPerGroup set).
 	g0InoBM := make([]byte, formatBlockSize)
 	for b := uint32(0); b < GoodOldFirstIno-1; b++ {
 		setBit(g0InoBM, b)
@@ -311,7 +311,7 @@ func FormatDevice(dev BlockDevice, opts FormatOptions) error {
 	}
 	groups[0].InodeBitmapCsum = bitmapChecksum(sb, g0InoBM, int(sb.InodesPerGroup/8))
 
-	// 3. Write Root Directory Block (inode 2: "." and ".." + 12-byte csum tail).
+	// Write root directory block (inode 2: "." and ".." + 12-byte csum tail).
 	rootInode := &DiskInode{
 		Ino:        RootIno,
 		Raw:        make([]byte, formatInodeSize),
@@ -356,7 +356,7 @@ func FormatDevice(dev BlockDevice, opts FormatOptions) error {
 		return err
 	}
 
-	// 4. Build & Write Journal Inode (inode 8) + JBD2 CSUM_V3 Superblock in journal block 0.
+	// Build and write journal inode (inode 8) + JBD2 CSUM_V3 superblock in journal block 0.
 	journalInode := &DiskInode{
 		Ino:        JournalIno,
 		Raw:        make([]byte, formatInodeSize),
@@ -412,13 +412,13 @@ func FormatDevice(dev BlockDevice, opts FormatOptions) error {
 		return err
 	}
 
-	// 5. Serialize GDT once (shared between primary and backup GDT copies).
+	// Serialize GDT once (shared between primary and backup GDT copies).
 	gdtBuf := make([]byte, gdtBlocks*bs)
 	for g, gd := range groups {
 		copy(gdtBuf[g*formatDescSize:], gd.Serialize(sb))
 	}
 
-	// 6. Write Primary Superblock (offset 1024 in block 0) and Primary GDT (block 1).
+	// Write primary superblock (offset 1024 in block 0) and primary GDT (block 1).
 	le.PutUint16(sb.Raw[0x05A:], 0) // s_block_group_nr = 0
 	if _, err := dev.WriteAt(sb.Serialize(), SuperBlockOffset); err != nil {
 		return err
@@ -427,7 +427,7 @@ func FormatDevice(dev BlockDevice, opts FormatOptions) error {
 		return err
 	}
 
-	// 7. Write Sparse-Super Backup Superblocks + Backup GDTs for groups > 0.
+	// Write sparse-super backup superblocks + backup GDTs for groups > 0.
 	backupSB := *sb
 	for g := uint32(1); g < groupCount; g++ {
 		if !hasBackup(g) {

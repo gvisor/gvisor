@@ -1561,6 +1561,9 @@ func (o *Overlay2) Set(v string) error {
 	if err != nil {
 		return err
 	}
+	if next.subMounts && next.medium.IsBackedByExt4() {
+		return fmt.Errorf("--overlay2=all:ext4 is not supported (cannot share one ext4 image across multiple mounts); use --overlay2=root:ext4=<path>")
+	}
 
 	if len(parts) == 2 {
 		sizeArg := parts[1]
