@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -593,4 +594,102 @@ func TestUncommittedBlockReuseSafety(t *testing.T) {
 	if n != len(aPayload) || !bytes.Equal(got, aPayload) {
 		t.Fatalf("a.bin data was corrupted by premature block reuse before commit")
 	}
+}
+
+func TestConcurrentShadowJBD2CommitAndCrashRecovery(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 32*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		t.Fatalf("NewFileDevice: %v", err)
+	}
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode:     CommitModeBatched,
+		SyncMode:       SyncModeNoFsync,
+		MaxBatchBlocks: 16,
+		CommitInterval: 2 * time.Millisecond,
+	})
+	if err != nil {
+		dev.Close()
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	dir, err := img.CreateDir(RootIno, "conc", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+
+	const workers = 4
+	const perWorker = 40
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte{byte('A' + id)}, 4096)
+			for i := 0; i < perWorker; i++ {
+				name := fmt.Sprintf("w%d-f%03d", id, i)
+				fi, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+				if err != nil {
+					errCh <- fmt.Errorf("create %s: %w", name, err)
+					return
+				}
+				if _, err := img.WriteData(fi.Ino, 0, payload, now); err != nil {
+					errCh <- fmt.Errorf("write %s: %w", name, err)
+					return
+				}
+				if i%5 == 0 {
+					if err := img.Commit(); err != nil {
+						errCh <- fmt.Errorf("commit: %w", err)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if err := img.Commit(); err != nil {
+		t.Fatalf("final Commit: %v", err)
+	}
+	// Snapshot image before clean Close to verify JBD2 crash recovery.
+	crashedBytes, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+
+	crashedPath := filepath.Join(t.TempDir(), "shadow_crash.ext4")
+	if err := os.WriteFile(crashedPath, crashedBytes, 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	rec := openImageFile(t, crashedPath, false)
+	dEnt, err := rec.Lookup(RootIno, "conc")
+	if err != nil {
+		t.Fatalf("post-replay Lookup(conc): %v", err)
+	}
+	entries, err := rec.ReadDir(dEnt.Ino)
+	if err != nil {
+		t.Fatalf("post-replay ReadDir(conc): %v", err)
+	}
+	if len(entries) != workers*perWorker+2 {
+		t.Fatalf("post-replay entries = %d, want %d", len(entries), workers*perWorker+2)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("rec.Close: %v", err)
+	}
+	runE2fsckOptional(t, crashedPath)
 }

@@ -454,7 +454,7 @@ func TestMultiLeafExtentHoleCapping(t *testing.T) {
 		t.Fatalf("beginOpTxLocked: %v", err)
 	}
 	err = buildMultiLeafTreeLocked(img, f.Ino, bs)
-	err = img.finishOpTxLocked(tx, err)
+	_, err = img.finishOpTxLocked(tx, err)
 	img.mu.Unlock()
 	if err != nil {
 		t.Fatalf("build multi-leaf extent tree: %v", err)

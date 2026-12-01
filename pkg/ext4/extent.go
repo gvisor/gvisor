@@ -419,13 +419,17 @@ func (img *Image) readDataLocked(di *DiskInode, offset uint64, dst []byte) (int,
 
 // WriteData writes src to inode ino at offset inside a data=ordered JBD2 transaction.
 func (img *Image) WriteData(ino uint32, offset uint64, src []byte, now time.Time) (int, error) {
+	if err := img.flushPinnedFreeIfNeeded(); err != nil {
+		return 0, err
+	}
 	img.mu.Lock()
-	defer img.mu.Unlock()
 	if img.readOnly {
+		img.mu.Unlock()
 		return 0, linuxerr.EROFS
 	}
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
+		img.mu.Unlock()
 		return 0, err
 	}
 	var written int
@@ -433,8 +437,15 @@ func (img *Image) WriteData(ino uint32, offset uint64, src []byte, now time.Time
 	if err == nil {
 		written, err = img.writeDataLocked(di, offset, src, now)
 	}
-	if err := img.finishOpTxLocked(tx, err); err != nil {
+	needCommit, err := img.finishOpTxLocked(tx, err)
+	img.mu.Unlock()
+	if err != nil {
 		return 0, err
+	}
+	if needCommit {
+		if err := img.Commit(); err != nil {
+			return 0, err
+		}
 	}
 	return written, nil
 }
@@ -735,20 +746,32 @@ func (img *Image) writeDataLocked(di *DiskInode, offset uint64, src []byte, now 
 
 // Truncate resizes regular file inode ino to newSize inside a JBD2 transaction.
 func (img *Image) Truncate(ino uint32, newSize uint64, now time.Time) error {
+	if err := img.flushPinnedFreeIfNeeded(); err != nil {
+		return err
+	}
 	img.mu.Lock()
-	defer img.mu.Unlock()
 	if img.readOnly {
+		img.mu.Unlock()
 		return linuxerr.EROFS
 	}
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
+		img.mu.Unlock()
 		return err
 	}
 	di, err := img.readInodeLocked(ino)
 	if err == nil {
 		err = img.truncateLocked(di, newSize, now)
 	}
-	return img.finishOpTxLocked(tx, err)
+	needCommit, err := img.finishOpTxLocked(tx, err)
+	img.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if needCommit {
+		return img.Commit()
+	}
+	return nil
 }
 
 // +checklocks:img.mu

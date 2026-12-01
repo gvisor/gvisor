@@ -855,6 +855,7 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 
 	i.mu.Lock()
 	metaDirty := i.dirtyMeta
+	atimeDirty := i.dirtyAtime
 	snapSeq := i.metaSeq
 	atime := i.atime
 	mtime := i.mtime
@@ -875,6 +876,7 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 		writeTS = i.fs.now()
 	}
 	var err error
+	wroteAnyData := false
 	if hasDirty {
 		err = fsutil.SyncDirtyAll(ctx, &i.cache, &i.dirty, fileSize, i.fs.mf,
 			func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
@@ -884,6 +886,9 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 					// Zero-copy slice directly from pgalloc.MemoryFile mapping.
 					n, werr := i.fs.image.WriteData(i.ino, offset+total, blk.ToSlice(), writeTS)
 					total += uint64(n)
+					if n > 0 {
+						wroteAnyData = true
+					}
 					if werr != nil {
 						return total, werr
 					}
@@ -908,11 +913,15 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 			if terr := i.fs.image.Truncate(i.ino, fileSize, writeTS); terr != nil {
 				return terr
 			}
+			wroteAnyData = true
 		}
 	}
 
+	// Skip redundant UpdateInode if WriteData/Truncate already persisted
+	// writeTS as mtime/ctime and neither atime nor a newer ctime needs flushing.
+	needMetaUpdate := metaDirty && (!wroteAnyData || atimeDirty || ctime.After(writeTS))
 	var updatedDI *ext4.DiskInode
-	if metaDirty {
+	if needMetaUpdate {
 		updatedDI, err = i.fs.image.UpdateInode(i.ino, func(di *ext4.DiskInode) error {
 			if atime.After(di.Atime) {
 				di.Atime = atime
@@ -946,6 +955,7 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 	i.blocks = updatedDI.Sectors(i.fs.image.BlockSize())
 	if i.metaSeq == snapSeq {
 		i.dirtyMeta = false
+		i.dirtyAtime = false
 	}
 	i.mu.Unlock()
 	return nil

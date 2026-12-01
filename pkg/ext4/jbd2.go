@@ -330,21 +330,29 @@ func (j *jbd2Journal) writeSuperblock(img *Image) error {
 	return j.writeJBlock(img, 0, raw)
 }
 
-func (j *jbd2Journal) csumDataBlock(seq uint32, data []byte) uint32 {
+func (jsb *jbd2Superblock) csumDataBlock(seq uint32, data []byte) uint32 {
 	var seqBuf [4]byte
 	binary.BigEndian.PutUint32(seqBuf[:], seq)
-	crc := rawCRC32C(j.sb.csumSeed, seqBuf[:])
+	crc := rawCRC32C(jsb.csumSeed, seqBuf[:])
 	return rawCRC32C(crc, data)
 }
 
-func (j *jbd2Journal) csumMetaBlock(blk []byte, csumOffset int) uint32 {
+func (jsb *jbd2Superblock) csumMetaBlock(blk []byte, csumOffset int) uint32 {
 	var zero [4]byte
-	crc := rawCRC32C(j.sb.csumSeed, blk[:csumOffset])
+	crc := rawCRC32C(jsb.csumSeed, blk[:csumOffset])
 	crc = rawCRC32C(crc, zero[:])
 	if csumOffset+4 < len(blk) {
 		crc = rawCRC32C(crc, blk[csumOffset+4:])
 	}
 	return crc
+}
+
+func (j *jbd2Journal) csumDataBlock(seq uint32, data []byte) uint32 {
+	return j.sb.csumDataBlock(seq, data)
+}
+
+func (j *jbd2Journal) csumMetaBlock(blk []byte, csumOffset int) uint32 {
+	return j.sb.csumMetaBlock(blk, csumOffset)
 }
 
 type parsedTxBlock struct {
@@ -616,39 +624,31 @@ func (img *Image) syncIfNeeded() error {
 	return nil
 }
 
-// commitTxLocked commits tx to the JBD2 journal using data=ordered ordering
-// (with fsync barriers iff img.syncMode == SyncModeFsync).
-//
+// shadowCommitPlan captures an immutable snapshot of a frozen transaction and
+// journal ring parameters so journal/checkpoint disk I/O executes under
+// Image.commitMu without holding Image.mu.
+type shadowCommitPlan struct {
+	bs               uint32
+	blocksCount      uint64
+	physBlocks       []uint64
+	sbCopy           jbd2Superblock
+	tx               *journalTx
+	metaKeys         []uint64
+	revokeKeys       []uint64
+	needCheckpoint   bool
+	checkpointKeys   []uint64
+	checkpointBlocks map[uint64][]byte
+	txSeq            uint32
+	startBlock       uint32
+	endBlock         uint32
+	needSBStartWrite bool
+	writtenJBlocks   uint64
+}
+
 // +checklocks:img.mu
-func (img *Image) commitTxLocked(tx *journalTx) error {
-	if len(tx.dirtyMeta) == 0 && len(tx.revoked) == 0 {
-		return nil
-	}
-
+func (img *Image) prepareCommitPlanLocked(tx *journalTx) (*shadowCommitPlan, error) {
 	j := img.journal
-	if j == nil {
-		for _, blk := range slices.Sorted(maps.Keys(tx.dirtyMeta)) {
-			data := tx.dirtyMeta[blk]
-			if err := img.writeBlockRaw(blk, data); err != nil {
-				return err
-			}
-			img.bufCache.put(blk, data)
-		}
-		return nil
-	}
-
-	// Barrier 0 (data=ordered): ensure new file data blocks are ordered before
-	// metadata commit. In SyncModeNoFsync, prior pwrite(2) calls already placed
-	// them in host page cache; in SyncModeFsync, flush to disk.
-	if tx.wroteData {
-		if err := img.syncIfNeeded(); err != nil {
-			return err
-		}
-	}
-
 	bs := int(img.sb.BlockSize)
-	be := binary.BigEndian
-
 	metaKeys := slices.Sorted(maps.Keys(tx.dirtyMeta))
 	revokeKeys := slices.Sorted(maps.Keys(tx.revoked))
 	tagsPerDesc := (bs - jbd2HeaderSize - jbd2TailSize) / jbd2Tag3Size
@@ -661,23 +661,78 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 	needed := uint32(numDesc + len(metaKeys) + numRevoke + 1)
 	maxLog := j.sb.maxLen - j.sb.first
 	if needed >= maxLog {
-		return fmt.Errorf("jbd2 transaction requires %d blocks (journal max %d)", needed, maxLog)
+		return nil, fmt.Errorf("jbd2 transaction requires %d blocks (journal max %d)", needed, maxLog)
+	}
+
+	plan := &shadowCommitPlan{
+		bs:          img.sb.BlockSize,
+		blocksCount: img.sb.BlocksCount,
+		physBlocks:  j.physBlocks,
+		sbCopy:      *j.sb,
+		tx:          tx,
+		metaKeys:    metaKeys,
+		revokeKeys:  revokeKeys,
+		txSeq:       j.nextSeq,
 	}
 
 	// Checkpoint when journal ring doesn't have enough room (or exceeds 75% full),
 	// skipping any blocks revoked by tx so stale metadata cannot overwrite reused blocks.
 	if j.uncheckptedCount > 0 && (j.freeBlocksLocked() <= needed || j.freeBlocksLocked() < maxLog/4) {
-		if err := img.checkpointAllLocked(tx.revoked); err != nil {
-			return err
+		plan.needCheckpoint = true
+		plan.checkpointBlocks = make(map[uint64][]byte, len(j.latestUncheckpted))
+		for blk, data := range j.latestUncheckpted {
+			if tx.revoked[blk] {
+				continue
+			}
+			plan.checkpointBlocks[blk] = data
 		}
+		plan.checkpointKeys = slices.Sorted(maps.Keys(plan.checkpointBlocks))
+		plan.startBlock = j.sb.first
+		plan.needSBStartWrite = true
+	} else {
+		plan.startBlock = j.nextBlock
+		plan.needSBStartWrite = j.sb.start == 0
+	}
+	return plan, nil
+}
+
+// executeCommitPlan performs all JBD2 journal (and optional pre-commit
+// checkpoint) I/O using only immutable fields in plan. Caller holds commitMu
+// and need not hold img.mu.
+func (img *Image) executeCommitPlan(plan *shadowCommitPlan) error {
+	bs := int(plan.bs)
+	be := binary.BigEndian
+
+	writeRaw := func(blk uint64, data []byte) error {
+		if blk >= plan.blocksCount {
+			return errCorrupt(fmt.Sprintf("block %d out of range (%d)", blk, plan.blocksCount))
+		}
+		_, err := img.dev.WriteAt(data[:bs], int64(blk)*int64(bs))
+		return err
+	}
+	writeJ := func(jblk uint32, data []byte) error {
+		plan.writtenJBlocks++
+		return writeRaw(plan.physBlocks[jblk], data)
+	}
+	wrap := func(jblk uint32) uint32 {
+		if jblk >= plan.sbCopy.maxLen {
+			return plan.sbCopy.first + (jblk - plan.sbCopy.maxLen)
+		}
+		return jblk
 	}
 
-	tx.seq = j.nextSeq
-	tx.startBlock = j.nextBlock
-	if j.sb.start == 0 {
-		j.sb.start = tx.startBlock
-		j.sb.sequence = tx.seq
-		if err := j.writeSuperblock(img); err != nil {
+	if plan.needCheckpoint {
+		for _, blk := range plan.checkpointKeys {
+			if err := writeRaw(blk, plan.checkpointBlocks[blk]); err != nil {
+				return err
+			}
+		}
+		if err := img.syncIfNeeded(); err != nil {
+			return err
+		}
+		plan.sbCopy.start = 0
+		plan.sbCopy.sequence = plan.txSeq
+		if err := writeJ(0, plan.sbCopy.serialize(plan.bs)); err != nil {
 			return err
 		}
 		if err := img.syncIfNeeded(); err != nil {
@@ -685,23 +740,43 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 		}
 	}
 
-	pos := j.nextBlock
-
-	for i := 0; i < len(metaKeys); i += tagsPerDesc {
-		end := i + tagsPerDesc
-		if end > len(metaKeys) {
-			end = len(metaKeys)
+	// Barrier 0 (data=ordered): ensure new file data blocks are ordered before
+	// metadata commit. In SyncModeNoFsync, prior pwrite(2) calls already placed
+	// them in host page cache; in SyncModeFsync, flush to disk.
+	if plan.tx.wroteData {
+		if err := img.syncIfNeeded(); err != nil {
+			return err
 		}
-		batch := metaKeys[i:end]
+	}
+
+	if plan.needSBStartWrite {
+		plan.sbCopy.start = plan.startBlock
+		plan.sbCopy.sequence = plan.txSeq
+		if err := writeJ(0, plan.sbCopy.serialize(plan.bs)); err != nil {
+			return err
+		}
+		if err := img.syncIfNeeded(); err != nil {
+			return err
+		}
+	}
+
+	tagsPerDesc := (bs - jbd2HeaderSize - jbd2TailSize) / jbd2Tag3Size
+	pos := plan.startBlock
+	for i := 0; i < len(plan.metaKeys); i += tagsPerDesc {
+		end := i + tagsPerDesc
+		if end > len(plan.metaKeys) {
+			end = len(plan.metaKeys)
+		}
+		batch := plan.metaKeys[i:end]
 
 		descBlk := make([]byte, bs)
 		be.PutUint32(descBlk[0:4], jbd2MagicNumber)
 		be.PutUint32(descBlk[4:8], jbd2DescriptorBlock)
-		be.PutUint32(descBlk[8:12], tx.seq)
+		be.PutUint32(descBlk[8:12], plan.txSeq)
 
 		escapedData := make([][]byte, len(batch))
 		for idx, homeBlk := range batch {
-			orig := tx.dirtyMeta[homeBlk]
+			orig := plan.tx.dirtyMeta[homeBlk]
 			flags := uint32(jbd2FlagSameUUID)
 			if idx == len(batch)-1 {
 				flags |= jbd2FlagLastTag
@@ -716,7 +791,7 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 			}
 			escapedData[idx] = toWrite
 
-			dataCsum := j.csumDataBlock(tx.seq, orig)
+			dataCsum := plan.sbCopy.csumDataBlock(plan.txSeq, orig)
 			off := jbd2HeaderSize + idx*jbd2Tag3Size
 			be.PutUint32(descBlk[off+0:off+4], uint32(homeBlk))
 			be.PutUint32(descBlk[off+4:off+8], flags)
@@ -724,43 +799,43 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 			be.PutUint32(descBlk[off+12:off+16], dataCsum)
 		}
 
-		descCsum := j.csumMetaBlock(descBlk, bs-jbd2TailSize)
+		descCsum := plan.sbCopy.csumMetaBlock(descBlk, bs-jbd2TailSize)
 		be.PutUint32(descBlk[bs-jbd2TailSize:], descCsum)
 
-		if err := j.writeJBlock(img, pos, descBlk); err != nil {
+		if err := writeJ(pos, descBlk); err != nil {
 			return err
 		}
-		pos = j.wrap(pos + 1)
+		pos = wrap(pos + 1)
 		for _, blkData := range escapedData {
-			if err := j.writeJBlock(img, pos, blkData); err != nil {
+			if err := writeJ(pos, blkData); err != nil {
 				return err
 			}
-			pos = j.wrap(pos + 1)
+			pos = wrap(pos + 1)
 		}
 	}
 
-	if len(revokeKeys) > 0 {
+	if len(plan.revokeKeys) > 0 {
 		revPerBlk := (bs - 16 - jbd2TailSize) / 8
-		for i := 0; i < len(revokeKeys); i += revPerBlk {
+		for i := 0; i < len(plan.revokeKeys); i += revPerBlk {
 			end := i + revPerBlk
-			if end > len(revokeKeys) {
-				end = len(revokeKeys)
+			if end > len(plan.revokeKeys) {
+				end = len(plan.revokeKeys)
 			}
-			batch := revokeKeys[i:end]
+			batch := plan.revokeKeys[i:end]
 			revBlk := make([]byte, bs)
 			be.PutUint32(revBlk[0:4], jbd2MagicNumber)
 			be.PutUint32(revBlk[4:8], jbd2RevokeBlock)
-			be.PutUint32(revBlk[8:12], tx.seq)
+			be.PutUint32(revBlk[8:12], plan.txSeq)
 			be.PutUint32(revBlk[12:16], uint32(16+len(batch)*8))
 			for idx, blk := range batch {
 				be.PutUint64(revBlk[16+idx*8:16+(idx+1)*8], blk)
 			}
-			revCsum := j.csumMetaBlock(revBlk, bs-jbd2TailSize)
+			revCsum := plan.sbCopy.csumMetaBlock(revBlk, bs-jbd2TailSize)
 			be.PutUint32(revBlk[bs-jbd2TailSize:], revCsum)
-			if err := j.writeJBlock(img, pos, revBlk); err != nil {
+			if err := writeJ(pos, revBlk); err != nil {
 				return err
 			}
-			pos = j.wrap(pos + 1)
+			pos = wrap(pos + 1)
 		}
 	}
 
@@ -773,32 +848,82 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 	commitBlk := make([]byte, bs)
 	be.PutUint32(commitBlk[0:4], jbd2MagicNumber)
 	be.PutUint32(commitBlk[4:8], jbd2CommitBlock)
-	be.PutUint32(commitBlk[8:12], tx.seq)
+	be.PutUint32(commitBlk[8:12], plan.txSeq)
 	now := time.Now()
 	be.PutUint64(commitBlk[0x30:0x38], uint64(now.Unix()))
 	be.PutUint32(commitBlk[0x38:0x3C], uint32(now.Nanosecond()))
-	commitCsum := j.csumMetaBlock(commitBlk, 16)
+	commitCsum := plan.sbCopy.csumMetaBlock(commitBlk, 16)
 	be.PutUint32(commitBlk[16:20], commitCsum)
-	if err := j.writeJBlock(img, pos, commitBlk); err != nil {
+	if err := writeJ(pos, commitBlk); err != nil {
 		return err
 	}
-	pos = j.wrap(pos + 1)
+	pos = wrap(pos + 1)
 
-	// Barrier 2: transaction commit record durable!
+	// Barrier 2: transaction commit record durable.
 	if err := img.syncIfNeeded(); err != nil {
 		return err
 	}
+	plan.endBlock = pos
+	return nil
+}
 
-	j.nextBlock = pos
-	j.nextSeq++
+// +checklocks:img.mu
+func (img *Image) finalizeCommitLocked(plan *shadowCommitPlan) {
+	j := img.journal
+	if plan.needCheckpoint {
+		for blk, data := range plan.checkpointBlocks {
+			img.bufCache.put(blk, data)
+		}
+		clear(j.latestUncheckpted)
+		j.uncheckptedCount = 0
+		j.checkpointsTotal++
+	}
+	*j.sb = plan.sbCopy
+	j.nextBlock = plan.endBlock
+	j.nextSeq = plan.txSeq + 1
 	j.commitsTotal++
 	j.uncheckptedCount++
-	for blk, data := range tx.dirtyMeta {
+	j.journalBlocksW += plan.writtenJBlocks
+	for blk, data := range plan.tx.dirtyMeta {
 		j.latestUncheckpted[blk] = data
 	}
-	for blk := range tx.revoked {
+	for blk := range plan.tx.revoked {
 		delete(j.latestUncheckpted, blk)
 	}
+	for blk := range plan.tx.freedBlocks {
+		delete(img.uncommittedFree, blk)
+	}
+	img.pinnedFreeCount.Store(int64(len(img.uncommittedFree)))
+}
+
+// commitTxLocked commits tx synchronously while holding img.mu (used in
+// CommitModePerOp and for non-journaled images).
+//
+// +checklocks:img.mu
+func (img *Image) commitTxLocked(tx *journalTx) error {
+	if len(tx.dirtyMeta) == 0 && len(tx.revoked) == 0 {
+		return nil
+	}
+
+	if img.journal == nil {
+		for _, blk := range slices.Sorted(maps.Keys(tx.dirtyMeta)) {
+			data := tx.dirtyMeta[blk]
+			if err := img.writeBlockRaw(blk, data); err != nil {
+				return err
+			}
+			img.bufCache.put(blk, data)
+		}
+		return nil
+	}
+
+	plan, err := img.prepareCommitPlanLocked(tx)
+	if err != nil {
+		return err
+	}
+	if err := img.executeCommitPlan(plan); err != nil {
+		return err
+	}
+	img.finalizeCommitLocked(plan)
 	return nil
 }
 

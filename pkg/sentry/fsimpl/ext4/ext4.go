@@ -67,7 +67,7 @@ const (
 	moptSync         = "sync"
 	moptPageCachePgs = "page_cache_pages"
 
-	defaultMaxCachedPages = 8192 // 32 MiB at 4 KiB page size
+	defaultMaxCachedPages = 16384 // 64 MiB at 4 KiB page size
 )
 
 // FilesystemType implements vfs.FilesystemType.
@@ -372,6 +372,8 @@ type inode struct {
 	// +checklocks:mu
 	dirtyMeta bool
 	// +checklocks:mu
+	dirtyAtime bool
+	// +checklocks:mu
 	metaSeq uint64
 	// +checklocks:mu
 	hasSecCap bool
@@ -553,7 +555,26 @@ func (i *inode) touchAtime(mnt *vfs.Mount) {
 	i.mu.Lock()
 	i.atime = now
 	i.dirtyMeta = true
+	i.dirtyAtime = true
 	i.metaSeq++
+	i.mu.Unlock()
+}
+
+func (i *inode) touchCMtimeInMem(now time.Time, nlinkDelta int) {
+	i.mu.Lock()
+	i.mtime = now
+	i.ctime = now
+	if nlinkDelta > 0 {
+		if i.nlink >= 65000 {
+			i.nlink = 1
+		} else if i.nlink != 1 {
+			i.nlink++
+		}
+	} else if nlinkDelta < 0 {
+		if i.nlink > 2 {
+			i.nlink--
+		}
+	}
 	i.mu.Unlock()
 }
 

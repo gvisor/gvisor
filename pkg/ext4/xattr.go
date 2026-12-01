@@ -240,17 +240,29 @@ func (img *Image) SetXattr(ino uint32, name, value string, flags uint32, now tim
 	if err != nil {
 		return err
 	}
+	if err := img.flushPinnedFreeIfNeeded(); err != nil {
+		return err
+	}
 	img.mu.Lock()
-	defer img.mu.Unlock()
 	if img.readOnly {
+		img.mu.Unlock()
 		return linuxerr.EROFS
 	}
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
+		img.mu.Unlock()
 		return err
 	}
 	err = img.setXattrLocked(ino, idx, suffix, value, flags, now)
-	return img.finishOpTxLocked(tx, err)
+	needCommit, err := img.finishOpTxLocked(tx, err)
+	img.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if needCommit {
+		return img.Commit()
+	}
+	return nil
 }
 
 // +checklocks:img.mu
@@ -294,17 +306,29 @@ func (img *Image) RemoveXattr(ino uint32, name string, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	if err := img.flushPinnedFreeIfNeeded(); err != nil {
+		return err
+	}
 	img.mu.Lock()
-	defer img.mu.Unlock()
 	if img.readOnly {
+		img.mu.Unlock()
 		return linuxerr.EROFS
 	}
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
+		img.mu.Unlock()
 		return err
 	}
 	err = img.removeXattrLocked(ino, idx, suffix, now)
-	return img.finishOpTxLocked(tx, err)
+	needCommit, err := img.finishOpTxLocked(tx, err)
+	img.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if needCommit {
+		return img.Commit()
+	}
+	return nil
 }
 
 // +checklocks:img.mu
@@ -362,18 +386,29 @@ func DecodeDev(di *DiskInode) (major, minor uint32) {
 // CreateNode creates a special file (char/block device, FIFO, socket) in
 // parentIno inside a JBD2 transaction.
 func (img *Image) CreateNode(parentIno uint32, name string, mode uint16, uid, gid, major, minor uint32, now time.Time) (*DiskInode, error) {
+	if err := img.flushPinnedFreeIfNeeded(); err != nil {
+		return nil, err
+	}
 	img.mu.Lock()
-	defer img.mu.Unlock()
 	if img.readOnly {
+		img.mu.Unlock()
 		return nil, linuxerr.EROFS
 	}
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
+		img.mu.Unlock()
 		return nil, err
 	}
 	child, err := img.createNodeLocked(parentIno, name, mode, uid, gid, major, minor, now)
-	if err := img.finishOpTxLocked(tx, err); err != nil {
+	needCommit, err := img.finishOpTxLocked(tx, err)
+	img.mu.Unlock()
+	if err != nil {
 		return nil, err
+	}
+	if needCommit {
+		if err := img.Commit(); err != nil {
+			return nil, err
+		}
 	}
 	return child, nil
 }

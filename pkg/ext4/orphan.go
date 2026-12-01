@@ -108,7 +108,7 @@ func (img *Image) recoverOrphansLocked() (int, error) {
 			return recovered, fmt.Errorf("recovering orphan inode %d: %w", ino, err)
 		}
 		err = img.recoverOneOrphanLocked(ino, now)
-		if err := img.finishOpTxLocked(tx, err); err != nil {
+		if _, err := img.finishOpTxLocked(tx, err); err != nil {
 			return recovered, fmt.Errorf("recovering orphan inode %d: %w", ino, err)
 		}
 		recovered++

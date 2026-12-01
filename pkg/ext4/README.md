@@ -27,14 +27,14 @@ Container Syscalls
 
 - **Pure-Go on-disk ext4 engine (`pkg/ext4/`):**
   - 64-bit ext4 superblock, 32/64-bit group descriptor tables, 128/256-byte inodes, nanosecond timestamps, exact Linux `ext4_chksum` CRC32C (`metadata_csum` + `csum_seed`).
-  - **JBD2 `CSUM_V3` circular journal** (inode 8): big-endian superblock (`s_checksum` at `0xFC`), descriptor blocks (`JBD2_FLAG_ESCAPE`), revoke blocks, commit blocks, `data=ordered` write barriers, `CommitModeBatched` / `CommitModePerOp`, `SyncModeNoFsync` (sentry-crash durability via host page cache) / `SyncModeFsync` (host power-loss durability), O(1) uncheckpointed lookup, lazy batched checkpointing, background commit ticker (`CommitInterval`), and mount-time `INCOMPAT_RECOVER` replay. Byte-for-byte compatible with host `e2fsck -p -E journal_only` and `e2fsck -fn`.
+  - **JBD2 `CSUM_V3` circular journal** (inode 8): big-endian superblock (`s_checksum` at `0xFC`), descriptor blocks (`JBD2_FLAG_ESCAPE`), revoke blocks, commit blocks, `data=ordered` write barriers, `CommitModeBatched` / `CommitModePerOp`, `SyncModeNoFsync` (sentry-crash durability via host page cache) / `SyncModeFsync` (host power-loss durability), O(1) uncheckpointed lookup, **shadow/frozen JBD2 commit buffers** (journal and pre-commit checkpoint I/O execute under `commitMu` without holding `img.mu`), lazy batched checkpointing, background commit ticker + immediate batch-wakeup channel (`MaxBatchBlocks` default 256), and mount-time `INCOMPAT_RECOVER` replay. Byte-for-byte compatible with host `e2fsck -p -E journal_only` and `e2fsck -fn`.
   - **On-disk orphan inode list (`orphan.go`):** `s_last_orphan` / `i_dtime` chain for open-unlinked inodes, reclaimed on mount by both gVisor and host `e2fsck -p`.
   - **Bounded metadata buffer cache (`bufcache.go`):** Zero-alloc-on-hit intrusive LRU cache of clean metadata blocks.
   - **Overlay primitives (`xattr.go`, `dir.go`, `extent.go`):** `mknod(S_IFCHR, 0, 0)` whiteouts, inline xattrs in 256-byte inode ibody (`trusted.overlay.opaque="y"` with zero extra blocks), arbitrary-depth extent reads, depth 0→1 extent writes/merges/splits with contiguous multi-block allocation (`allocContiguousBlocksLocked`).
   - **Pure-Go formatter (`format.go`):** `FormatFile` / `FormatDevice` creates 4 KiB-block, 256-byte-inode, `64bit`/`extent`/`flex_bg`/`metadata_csum`/`csum_seed`/`sparse_super` + JBD2 `CSUM_V3` images with **zero external `mkfs.ext4` dependency** (1 GiB sparse formatted in ~3.1 ms; verified against `e2fsck -fn`).
 - **VFS2 sentry driver (`pkg/sentry/fsimpl/ext4/`):**
   - Mount options: `ifd=<fd>[,ro][,commit=perop|batched][,sync=nofsync|fsync][,page_cache_pages=N]`.
-  - Unified, bounded `pgalloc.MemoryFile` page cache coherent across `PRead`, `PWrite`, and `Translate` (`mmap`), with close-time writeback and memory-pressure eviction.
+  - Unified, bounded `pgalloc.MemoryFile` page cache (default `16384` pages = 64 MiB) coherent across `PRead`, `PWrite`, and `Translate` (`mmap`), with close-time writeback, coalesced inode timestamp/metadata updates, and memory-pressure eviction.
   - `stateify`-enabled `FilesystemType` (mounted ext4 save/restore is not yet implemented).
 - **`runsc` overlay upper wiring (`runsc/config`, `runsc/specutils`, `runsc/container`, `runsc/boot`):**
   - `--overlay2=root:ext4=/abs/path/to/upper.ext4[,size=1G]`.
@@ -91,21 +91,19 @@ Head-to-head comparison of three overlay upper-layer configurations running real
 
 | Workload | `tmpfs-base` (median wall / inner) | `tmpfs-journal` `#17922` (median wall / inner) | `ext4-batched` (median wall / inner) | Ext4 vs `tmpfs-journal` | Host Disk (`tmpfs-journal` vs `ext4`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`tar xf` 1x gVisor** (4,754 files, 82 MiB) | `698 ms` / `584 ms` | `718 ms` / `621 ms` | `2,126 ms` / `2,022 ms` | **2.96x slower** | `94.1 MiB` (`89M`+`5.1M`) vs `99 MiB` |
-| **`tar xf` 4x gVisor** (19,016 files, 328 MiB) | `2,506 ms` / `2,339 ms` | `2,618 ms` / `2,486 ms` | `8,627 ms` / `8,499 ms` | **3.30x slower** | `374 MiB` (`353M`+`21M`) vs `377 MiB` |
-| **`git clone`** (43 MiB pack + 4,754-file checkout) | `2,297 ms` / `2,174 ms` | `2,364 ms` / `2,264 ms` | `11,485 ms` / `11,375 ms` | **4.86x slower** | `135 MiB` (`132M`+`3.0M`) vs `143 MiB` |
-| **Cold-Start Recovery Remount** (19,016 files, 328 MiB) | N/A | `1,732 ms` / `13 ms` (`~1,719 ms` boot+replay) | **`113 ms`** / `13 ms` (`~100 ms` boot+mount) | **15.3x faster** (`~17x` startup) | — |
+| **`tar xf` 1x gVisor** (4,754 files, 82 MiB) | `721 ms` / `606 ms` | `739 ms` / `627 ms` | **`1,647 ms`** / `1,518 ms` *(was `2,126 ms`)* | **2.23x slower** | `94.1 MiB` (`89M`+`5.1M`) vs `99 MiB` |
+| **`tar xf` 4x gVisor** (19,016 files, 328 MiB) | `2,602 ms` / `2,410 ms` | `2,529 ms` / `2,401 ms` | **`6,949 ms`** / `6,797 ms` *(was `8,627 ms`)* | **2.75x slower** | `375 MiB` (`354M`+`21M`) vs `378 MiB` |
+| **`git clone`** (43 MiB pack + 4,754-file checkout) | `2,314 ms` / `2,189 ms` | `2,349 ms` / `2,236 ms` | **`3,547 ms`** / `3,427 ms` *(was `11,485 ms`)* | **1.51x slower** | `135 MiB` (`132M`+`3.0M`) vs `142 MiB` |
+| **Cold-Start Recovery Remount** (19,016 files, 328 MiB) | N/A | `1,624 ms` / `13 ms` (`~1,611 ms` boot+replay) | **`106 ms`** / `12 ms` (`~94 ms` boot+mount) | **15.3x faster** (`~17x` startup) | — |
 
 All ext4 upper images passed host `/sbin/e2fsck -fn` with **0 errors** after every workload (and dirty `INCOMPAT_RECOVER` recovery of the 19,016-file image after a live `SIGKILL` completed in `100 ms` wall time with `e2fsck -fn` clean).
 
 #### Key Findings from the Containerized Benchmark
 
-1. **Cold-start recovery scales O(1) with upper-layer size (`113 ms` vs `1,732 ms` at 19k files):** Ext4 only replays uncheckpointed JBD2 transactions and loads inodes/dentries lazily on demand, whereas `tmpfs-journal` must replay all upper-layer metadata and `AdoptExisting` every page into Go heap before container start. At 100k–500k files, this gap grows into tens of seconds and gigabytes of pinned metadata RAM.
-2. **Steady-state write/create workloads were 3.0x–4.9x slower in the initial spike snapshot — with clear root causes (several already addressed in follow-up commits):**
-   - **Per-close `image.Commit()` defeated compound batching (fixed in follow-up):** `regularFileFD.Release()` initially called `fd.filesystem().image.Commit()` on every writable file `close()`, forcing ~4,754–19,016 separate JBD2 transactions instead of letting the 100 ms background ticker + `MaxBatchBlocks` coalesce hundreds of files into a single compound commit. `Release()` now commits immediately only in `CommitModePerOp`.
-   - **Small default page cache (`8192` pages = 32 MiB):** During `git clone`, streaming and indexing the 43 MiB packfile exceeds the 32 MiB cap, triggering synchronous writeback/eviction in small chunks and redundant re-reads.
-   - **Linear directory scans (`O(N)`):** Directories with hundreds of entries (e.g., `test/syscalls/linux` with 345 files) perform linear scans on every create/lookup until HTree (`dir_index`) is added.
-   - **Single coarse image mutex (`img.mu`):** Serializes all metadata mutations and concurrent git/tar operations across the image.
+1. **Cold-start recovery scales O(1) with upper-layer size (`106 ms` vs `1,624 ms` at 19k files):** Ext4 only replays uncheckpointed JBD2 transactions and loads inodes/dentries lazily on demand, whereas `tmpfs-journal` must replay all upper-layer metadata and `AdoptExisting` every page into Go heap before container start. At 100k–500k files, this gap grows into tens of seconds and gigabytes of pinned metadata RAM.
+2. **P0 closed most of the `git clone` gap (`11.5 s` → `3.55 s`, 3.24x speedup, now 1.51x of `tmpfs-journal`) and cut `tar xf` time by ~20–23%:**
+   - Gating per-close `image.Commit()` on `CommitModePerOp`, adding shadow/frozen JBD2 commit buffers (`commitMu` decoupled from `img.mu` with asynchronous batch wakeup at `MaxBatchBlocks = 256`), raising the default page cache to 64 MiB (`16384` pages), and eliminating redundant parent-dir `ReadInode` and duplicate `UpdateInode` calls on flush removed the primary stalls.
+   - Remaining gaps on heavy tree extraction (`tar xf` at 2.2x–2.75x) come from linear `O(N)` directory scans on large directories (addressed in P1 via HTree `dir_index`), per-group bitmap scans (addressed in P1 via allocation hints), and coarse `img.mu` serialization (addressed in P2).
 
 ### 2. Microbenchmarks (`go test -bench`, Xeon 2.20 GHz)
 
@@ -125,16 +123,18 @@ All ext4 upper images passed host `/sbin/e2fsck -fn` with **0 errors** after eve
 
 Taking this spike from prototype to a production-quality overlay upper layer breaks down into the following prioritized workstreams (estimated ~11k–16k impl LOC total, ~2–3.5 engineer-months):
 
-### P0: Close the Containerized Write Throughput Gap (Immediate Wins)
+### P0: Close the Containerized Write Throughput Gap *(Implemented)*
 
-1. **Decouple close-time writeback from per-file JBD2 commits:**
-   - *(Done for `Release()`)* Per-close `image.Commit()` is now gated on `CommitModePerOp`, letting the periodic commit ticker, `MaxBatchBlocks`, explicit `fsync(2)`/`sync(2)`, and unmount `Close()` coalesce compound transactions in `commit=batched` mode.
-   - Add **shadow/frozen JBD2 metadata buffers** so a new running transaction can dirty blocks concurrently while the previous committing transaction writes to the journal ring.
-2. **Raise / auto-size the page cache cap and batch writeback:**
-   - Make `page_cache_pages` scale cleanly with container memory (e.g., 64–256 MiB default rather than 32 MiB) and flush dirty pages asynchronously in contiguous runs before hitting hard eviction.
-   - Explore optional `O_DIRECT` backing FDs to avoid host + sentry double caching when desired.
-3. **Eliminate redundant inode write churn on `SetStat`:**
-   - *(Done for `SetStat`)* `SetStat` no longer flushes dirty pages unless `STATX_SIZE` changes and applies updates atomically via `Image.UpdateInode`. Next: coalesce repeated metadata-only `SetStat` updates inside the page/inode cache until commit.
+1. **Decoupled close-time writeback & shadow/frozen JBD2 commits:**
+   - Per-close `image.Commit()` is gated on `CommitModePerOp`.
+   - Shadow/frozen JBD2 commit buffers (`shadowCommitPlan`, `commitMu` -> `img.mu` lock order) execute JBD2 descriptor/payload/revoke/commit and pre-commit checkpoint I/O without holding `img.mu`, allowing concurrent metadata mutations into a fresh `runningTx`.
+   - Full batches (`MaxBatchBlocks` default `256`) signal a buffered background wakeup channel off the syscall critical path, with synchronous backpressure only at `2 * MaxBatchBlocks` or pinned-free block reuse.
+2. **Raised default page cache cap:**
+   - Default `page_cache_pages` raised from `8192` (32 MiB) to `16384` (64 MiB), keeping typical `git clone` packfile indexing resident without premature eviction thrashing.
+3. **Eliminated redundant inode read/write churn:**
+   - `SetStat` skips `syncDirtyPages()` unless `STATX_SIZE` changes and applies updates atomically via `Image.UpdateInode`.
+   - `syncDirtyPages()` tracks `dirtyAtime` and skips the redundant second `UpdateInode` when `WriteData`/`Truncate` already persisted the current timestamps.
+   - Directory mutations (`OpenAt(O_CREAT)`, `MkdirAt`, `MknodAt`, `SymlinkAt`, `UnlinkAt`, `RmdirAt`) update parent directory timestamps/link counts in memory instead of triggering an extra `ReadInode` + CRC32C pass.
 
 ### P1: Scale-Critical On-Disk Ext4 Structures
 
@@ -173,7 +173,7 @@ Taking this spike from prototype to a production-quality overlay upper layer bre
 | :--- | :--- | :--- |
 | **Crash consistency** | Sentry `SIGKILL` (`nofsync`) **or** host power loss (`fsync`) with identical on-disk format. | Sentry `SIGKILL` via host page cache (host crash out of scope). |
 | **Cold-start recovery** | **O(uncheckpointed journal)** — `~100 ms` at 19k files; stays flat at 500k+ files. | **O(all upper metadata)** — `~1.7 s` at 19k files; scales linearly with file count. |
-| **Memory footprint** | **Bounded page & metadata caches** (configurable metadata buffer cache + 32 MiB default page cache; dentry eviction via `DrainDentryCache` is planned in P2). | **Unbounded metadata in RAM** (all upper inodes/dentries stay in Go heap). |
-| **Steady-state write speed** | 3x–4.9x slower in current spike (fixable toward ~1.2–1.8x via P0 batching/caching). | **Near-RAM speed** (~2–6% overhead over unjournaled `tmpfs`). |
+| **Memory footprint** | **Bounded page & metadata caches** (configurable metadata buffer cache + 64 MiB default page cache; dentry eviction via `DrainDentryCache` is planned in P2). | **Unbounded metadata in RAM** (all upper inodes/dentries stay in Go heap). |
+| **Steady-state write speed** | `1.51x` (`git clone`) to `2.23x–2.75x` (`tar xf`) of `tmpfs-journal` after P0; P1 HTree + P2 concurrency narrow the remaining gap. | **Near-RAM speed** (~2–6% overhead over unjournaled `tmpfs`). |
 | **Disk image sizing** | Fixed max virtual size (sparse file); requires `PUNCH_HOLE` trim to shrink. | Grows dynamically from 0 bytes. |
 | **Host ecosystem interop** | Native Linux ext4 (`mount -o loop`, `e2fsck`, `debugfs`, block snapshots). | Custom `.journal` + filestore format (`runsc` tooling). |
