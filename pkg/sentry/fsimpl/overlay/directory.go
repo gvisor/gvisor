@@ -188,6 +188,9 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 //   - d.dirMu must be locked.
 //   - d.isDir().
 func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
+	if d.direntsStale.Swap(false) {
+		d.dirents = nil
+	}
 	// d.copiedUp never changes from 1 to 0, so if it is 1 here, the upper
 	// layer is among the layers merged below.
 	copiedUp := d.isCopiedUp()
