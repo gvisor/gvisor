@@ -27,6 +27,22 @@ var (
 	FooMu sync.Mutex
 )
 
+// ReceiverGuard exercises facts imported for a non-generic method.
+type ReceiverGuard struct {
+	Mu sync.Mutex
+	// +checklocks:Mu
+	Value int
+}
+
+// WithMu invokes fn with the receiver's mutex held.
+//
+// +checklocksexclude:g.Mu
+func (g *ReceiverGuard) WithMu(fn func()) {
+	g.Mu.Lock()
+	defer g.Mu.Unlock()
+	fn()
+}
+
 // StandaloneFoo is a guarded global declared outside a var block.
 //
 // +checklocks:FooMu
@@ -39,6 +55,35 @@ type GenericGuard[T any] struct {
 	Mu sync.Mutex
 	// +checklocks:Mu
 	Value T
+}
+
+// WithMu invokes fn while holding the receiver's mutex.
+//
+// +checklocksexclude:g.Mu
+func (g *GenericGuard[T]) WithMu(fn func()) {
+	g.Mu.Lock()
+	defer g.Mu.Unlock()
+	fn()
+}
+
+func Unlock(*sync.Mutex) {}
+
+// WithDeferredFunction calls a function named Unlock, not a mutex method.
+//
+// +checklocksacquire:g.Mu
+func (g *GenericGuard[T]) WithDeferredFunction(fn func()) {
+	g.Mu.Lock()
+	defer Unlock(&g.Mu)
+	fn()
+}
+
+// WithRead invokes fn while holding the receiver's read lock.
+//
+// +checklocksexclude:g.OtherMu
+func (g *ReadAnyGuard[T]) WithRead(fn func()) {
+	g.OtherMu.RLock()
+	defer g.OtherMu.RUnlock()
+	fn()
 }
 
 // ReadAnyGuard allows readers to hold either mutex; writers need both.
@@ -177,3 +222,13 @@ func RequirePrivateStruct() {}
 // ExcludePrivateStruct requires the private struct's mutex not to be held.
 // +checklocksexclude:privateFieldStruct.mu
 func ExcludePrivateStruct() {}
+
+// Any reports whether visit accepts an element.
+func Any[T any](visit func(T) bool, values []T) bool {
+	for _, v := range values {
+		if visit(v) {
+			return true
+		}
+	}
+	return false
+}
