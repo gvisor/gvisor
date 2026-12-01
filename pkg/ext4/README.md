@@ -20,7 +20,7 @@ Container Syscalls
                  ├─ Atomic compound JBD2 CSUM_V3 journal (jbd2.go)
                  ├─ On-disk orphan inode list & recovery (orphan.go)
                  ├─ Pure-Go ext4.FormatFile / FormatDevice (format.go)
-                 └─ Extents, linear dirs, inline xattrs, 0/0 whiteouts
+                 └─ Depth 0–5 extents, HTree dirs, inline+external xattrs, PUNCH_HOLE trim
 ```
 
 ### What Is Implemented in the Spike
@@ -30,8 +30,12 @@ Container Syscalls
   - **JBD2 `CSUM_V3` circular journal** (inode 8): big-endian superblock (`s_checksum` at `0xFC`), descriptor blocks (`JBD2_FLAG_ESCAPE`), revoke blocks, commit blocks, `data=ordered` write barriers, `CommitModeBatched` / `CommitModePerOp`, `SyncModeNoFsync` (sentry-crash durability via host page cache) / `SyncModeFsync` (host power-loss durability), O(1) uncheckpointed lookup, **shadow/frozen JBD2 commit buffers** (journal and pre-commit checkpoint I/O execute under `commitMu` without holding `img.mu`), lazy batched checkpointing, background commit ticker + immediate batch-wakeup channel (`MaxBatchBlocks` default 256), and mount-time `INCOMPAT_RECOVER` replay. Byte-for-byte compatible with host `e2fsck -p -E journal_only` and `e2fsck -fn`.
   - **On-disk orphan inode list (`orphan.go`):** `s_last_orphan` / `i_dtime` chain for open-unlinked inodes, reclaimed on mount by both gVisor and host `e2fsck -p`.
   - **Bounded metadata buffer cache (`bufcache.go`):** Zero-alloc-on-hit intrusive LRU cache of clean metadata blocks.
-  - **Overlay primitives (`xattr.go`, `dir.go`, `extent.go`):** `mknod(S_IFCHR, 0, 0)` whiteouts, inline xattrs in 256-byte inode ibody (`trusted.overlay.opaque="y"` with zero extra blocks), arbitrary-depth extent reads, depth 0→1 extent writes/merges/splits with contiguous multi-block allocation (`allocContiguousBlocksLocked`).
-  - **Pure-Go formatter (`format.go`):** `FormatFile` / `FormatDevice` creates 4 KiB-block, 256-byte-inode, `64bit`/`extent`/`flex_bg`/`metadata_csum`/`csum_seed`/`sparse_super` + JBD2 `CSUM_V3` images with **zero external `mkfs.ext4` dependency** (1 GiB sparse formatted in ~3.1 ms; verified against `e2fsck -fn`).
+  - **Overlay & scale primitives (`htree.go`, `dir.go`, `extent.go`, `xattr.go`, `device.go`):**
+    - `mknod(S_IFCHR, 0, 0)` whiteouts and inline ibody xattrs (`trusted.overlay.opaque="y"` with zero extra blocks) **plus external xattr blocks (`i_file_acl`)** with Linux `e_hash`/`h_hash`/`h_checksum`, CoW when `h_refcount > 1`, and reclamation on removal/inode free.
+    - **HTree indexed directories (`dir_index`):** Linux `ext4fs_dirhash` (Half-MD4, TEA, Legacy, signed & unsigned), `dx_root`/`dx_node` (`indirect_levels` 0–1, up to ~25M entries), `dx_tail` CRC32C checksums, automatic linear→HTree promotion, leaf & interior splits, and collision-chain traversal.
+    - **Arbitrary-depth extent B-trees (depth 0–5):** In-place O(depth) extent insertion, leaf/interior node splitting, root depth promotion, tree-wide truncation, and **unwritten (`fallocate`) extent conversion** with partial-edge zeroing.
+    - **Sparse host disk reclamation & allocation hints:** Post-commit coalesced `FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE` on `FileDevice` (executed after JBD2 commit while blocks remain pinned in `uncommittedFree`, no seccomp widening required) and per-group free-block/free-inode allocation hints.
+  - **Pure-Go formatter (`format.go`):** `FormatFile` / `FormatDevice` creates 4 KiB-block, 256-byte-inode, `64bit`/`extent`/`flex_bg`/`dir_index`/`metadata_csum`/`csum_seed`/`sparse_super` + JBD2 `CSUM_V3` images with **zero external `mkfs.ext4` dependency** (1 GiB sparse formatted in ~3.1 ms; verified against `e2fsck -fn`).
 - **VFS2 sentry driver (`pkg/sentry/fsimpl/ext4/`):**
   - Mount options: `ifd=<fd>[,ro][,commit=perop|batched][,sync=nofsync|fsync][,page_cache_pages=N]`.
   - Unified, bounded `pgalloc.MemoryFile` page cache (default `16384` pages = 64 MiB) coherent across `PRead`, `PWrite`, and `Translate` (`mmap`), with close-time writeback, coalesced inode timestamp/metadata updates, and memory-pressure eviction.
@@ -91,19 +95,20 @@ Head-to-head comparison of three overlay upper-layer configurations running real
 
 | Workload | `tmpfs-base` (median wall / inner) | `tmpfs-journal` `#17922` (median wall / inner) | `ext4-batched` (median wall / inner) | Ext4 vs `tmpfs-journal` | Host Disk (`tmpfs-journal` vs `ext4`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`tar xf` 1x gVisor** (4,754 files, 82 MiB) | `721 ms` / `606 ms` | `739 ms` / `627 ms` | **`1,647 ms`** / `1,518 ms` *(was `2,126 ms`)* | **2.23x slower** | `94.1 MiB` (`89M`+`5.1M`) vs `99 MiB` |
-| **`tar xf` 4x gVisor** (19,016 files, 328 MiB) | `2,602 ms` / `2,410 ms` | `2,529 ms` / `2,401 ms` | **`6,949 ms`** / `6,797 ms` *(was `8,627 ms`)* | **2.75x slower** | `375 MiB` (`354M`+`21M`) vs `378 MiB` |
-| **`git clone`** (43 MiB pack + 4,754-file checkout) | `2,314 ms` / `2,189 ms` | `2,349 ms` / `2,236 ms` | **`3,547 ms`** / `3,427 ms` *(was `11,485 ms`)* | **1.51x slower** | `135 MiB` (`132M`+`3.0M`) vs `142 MiB` |
-| **Cold-Start Recovery Remount** (19,016 files, 328 MiB) | N/A | `1,624 ms` / `13 ms` (`~1,611 ms` boot+replay) | **`106 ms`** / `12 ms` (`~94 ms` boot+mount) | **15.3x faster** (`~17x` startup) | — |
+| **`tar xf` 1x gVisor** (4,754 files, 82 MiB) | `778 ms` / `646 ms` | `769 ms` / `650 ms` | **`1,594 ms`** / `1,447 ms` *(was `2,126 ms`)* | **2.07x slower** | `94.1 MiB` (`89M`+`5.1M`) vs `99 MiB` |
+| **`tar xf` 4x gVisor** (19,016 files, 328 MiB) | `2,658 ms` / `2,332 ms` | `2,614 ms` / `2,430 ms` | **`5,960 ms`** / `5,816 ms` *(was `8,627 ms`)* | **2.28x slower** | `375 MiB` (`354M`+`21M`) vs `378 MiB` |
+| **`git clone`** (43 MiB pack + 4,754-file checkout) | `2,359 ms` / `2,236 ms` | `2,353 ms` / `2,242 ms` | **`3,131 ms`** / `3,014 ms` *(was `11,485 ms`)* | **1.33x slower** | `135 MiB` (`132M`+`3.0M`) vs `142 MiB` |
+| **Cold-Start Recovery Remount** (19,016 files, 328 MiB) | N/A | `1,640 ms` / `13 ms` (`~1,627 ms` boot+replay) | **`110 ms`** / `14 ms` (`~96 ms` boot+mount) | **14.9x faster** (`~17x` startup) | — |
 
 All ext4 upper images passed host `/sbin/e2fsck -fn` with **0 errors** after every workload (and dirty `INCOMPAT_RECOVER` recovery of the 19,016-file image after a live `SIGKILL` completed in `100 ms` wall time with `e2fsck -fn` clean).
 
 #### Key Findings from the Containerized Benchmark
 
-1. **Cold-start recovery scales O(1) with upper-layer size (`106 ms` vs `1,624 ms` at 19k files):** Ext4 only replays uncheckpointed JBD2 transactions and loads inodes/dentries lazily on demand, whereas `tmpfs-journal` must replay all upper-layer metadata and `AdoptExisting` every page into Go heap before container start. At 100k–500k files, this gap grows into tens of seconds and gigabytes of pinned metadata RAM.
-2. **P0 closed most of the `git clone` gap (`11.5 s` → `3.55 s`, 3.24x speedup vs. the initial spike baseline `9e08b2b58c`, now 1.51x of `tmpfs-journal`) and cut `tar xf` time by ~20–23%:**
-   - Gating per-close `image.Commit()` on `CommitModePerOp`, adding shadow/frozen JBD2 commit buffers (`commitMu` decoupled from `img.mu` with asynchronous batch wakeup at `MaxBatchBlocks = 256` and pre-op backpressure at `2 * MaxBatchBlocks`), raising the default page cache to 64 MiB (`16384` pages), and returning authoritative parent `*DiskInode` metadata from directory mutators (avoiding redundant `ReadInode` + CRC32C passes and duplicate `UpdateInode` calls on flush) removed the primary stalls.
-   - Remaining gaps on heavy tree extraction (`tar xf` at 2.2x–2.75x) come from linear `O(N)` directory scans on large directories (addressed in P1 via HTree `dir_index`), per-group bitmap scans (addressed in P1 via allocation hints), and coarse `img.mu` serialization (addressed in P2).
+1. **Cold-start recovery scales O(1) with upper-layer size (`110 ms` vs `1,640 ms` at 19k files):** Ext4 only replays uncheckpointed JBD2 transactions and loads inodes/dentries lazily on demand, whereas `tmpfs-journal` must replay all upper-layer metadata and `AdoptExisting` every page into Go heap before container start. At 100k–500k files, this gap grows into tens of seconds and gigabytes of pinned metadata RAM.
+2. **P0 + P1 closed most of the write gap vs. initial spike `9e08b2b58c` (`git clone`: `11.5 s` → `3.13 s`, 3.67x speedup, now 1.33x of `tmpfs-journal`; `tar xf` 4x: `8.63 s` → `5.96 s`, 31% faster):**
+   - P0 gated per-close `image.Commit()` on `CommitModePerOp`, added shadow/frozen JBD2 commit buffers (`commitMu` decoupled from `img.mu` with async wakeup at `MaxBatchBlocks = 256` and pre-op backpressure at `2 * MaxBatchBlocks`), raised the default page cache to 64 MiB (`16384` pages), and returned authoritative parent `*DiskInode` metadata from directory mutators.
+   - P1 added HTree (`dir_index`) directories, arbitrary-depth extent B-trees (depth 0–5), external xattr blocks, `FALLOC_FL_PUNCH_HOLE` host disk reclamation, and per-group free-block/free-inode allocation hints, eliminating linear directory and bitmap rescans.
+   - Remaining gaps on heavy tree extraction (`tar xf` at 2.07x–2.28x) come primarily from coarse `img.mu` serialization and per-op metadata copies (addressed in P2).
 
 ### 2. Microbenchmarks (`go test -bench`, Xeon 2.20 GHz)
 
@@ -136,17 +141,16 @@ Taking this spike from prototype to a production-quality overlay upper layer bre
    - `syncDirtyPages()` tracks `dirtyAtime` and skips the redundant second `UpdateInode` when `WriteData`/`Truncate` already persisted the current timestamps.
    - Directory mutations (`CreateRegularFile`, `CreateDir`, `CreateNode`, `CreateSymlink`, `Link`, `Unlink`, `RemoveDir`) return authoritative updated parent `*DiskInode` metadata so the VFS layer refreshes `st_size`, `st_blocks`, `nlink`, and timestamps without an extra `ReadInode` + CRC32C pass.
 
-### P1: Scale-Critical On-Disk Ext4 Structures
+### P1: Scale-Critical On-Disk Ext4 Structures *(Implemented)*
 
 4. **HTree indexed directories (`dir_index`):**
-   - Required for directories with >500 entries (e.g., `node_modules`, `.git/objects`, build caches) to replace O(N) linear directory scans with O(log N) half-MD4 / DX-tree lookups and splits.
-5. **Arbitrary-depth extent B-tree splits & merges:**
-   - Current spike handles arbitrary-depth reads, but write splits stop at depth 1 (~340 fragmented extents/file). Full B-tree node splits/merges (depth 0–5) are required for large or heavily fragmented/random-write files.
+   - Implemented in `pkg/ext4/htree.go`: Linux `ext4fs_dirhash` (Half-MD4, TEA, Legacy; signed & unsigned), `dx_root`/`dx_node` (`indirect_levels` 0–1), `dx_tail` CRC32C checksums, automatic single-block linear→HTree promotion, byte-balanced leaf splits, interior `dx_node` splits, collision-chain probing, and `..` updates on cross-parent directory renames. Validated up to 2-level HTrees (`6,500+` entries) with host `e2fsck -fn`.
+5. **Arbitrary-depth extent B-tree writes (depth 0–5) & unwritten extent conversion:**
+   - Implemented in `pkg/ext4/extent.go`: O(depth) path traversal, in-place leaf/interior node splitting and root depth promotion up to `maxExtentDepth = 5`, tree-wide recursive truncation, and unwritten (`fallocate`) extent conversion with partial-edge zeroing. Validated on depth-2 trees (`1,500+` disjoint extents) and unwritten extent splits with host `e2fsck -fn`.
 6. **External xattr block fallback (`i_file_acl`):**
-   - Inline xattrs in the 256-byte inode ibody fit `trusted.overlay.opaque="y"` with zero extra blocks, but workloads copying up larger xattrs (`security.capability`, `security.selinux`, user xattrs >96 B) require external xattr block allocation and sharing.
-7. **Host disk space reclamation (`FALLOC_FL_PUNCH_HOLE`) & `mballoc`-lite:**
-   - Punch holes in the sparse host image when data extents are freed/truncated (after JBD2 commit/checkpoint) so deleted container files return host disk space.
-   - Maintain a lightweight in-memory free-extent tree per block group to avoid linear bitmap scans on large images.
+   - Implemented in `pkg/ext4/xattr.go`: spills xattrs exceeding inline ibody space into external xattr blocks with Linux entry sorting, `e_hash`, `h_hash`, CRC32C `h_checksum`, CoW on `h_refcount > 1`, and block/sector reclamation on `RemoveXattr` and `FreeInode`.
+7. **Host disk space reclamation (`FALLOC_FL_PUNCH_HOLE`) & per-group allocation hints:**
+   - Implemented in `pkg/ext4/device.go`, `jbd2.go`, `fs.go`: coalesced post-commit `FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE` on `FileDevice` (executed after JBD2 commit while freed blocks remain pinned in `uncommittedFree`) and per-group next-free-block/inode scan hints (`groupBlockHint`/`groupInodeHint`).
 
 ### P2: Concurrency & Lifecycle Integration
 
@@ -174,6 +178,6 @@ Taking this spike from prototype to a production-quality overlay upper layer bre
 | **Crash consistency** | Sentry `SIGKILL` (`nofsync`) **or** host power loss (`fsync`) with identical on-disk format. | Sentry `SIGKILL` via host page cache (host crash out of scope). |
 | **Cold-start recovery** | **O(uncheckpointed journal)** — `~100 ms` at 19k files; stays flat at 500k+ files. | **O(all upper metadata)** — `~1.7 s` at 19k files; scales linearly with file count. |
 | **Memory footprint** | **Bounded page & metadata caches** (configurable metadata buffer cache + 64 MiB default page cache; dentry eviction via `DrainDentryCache` is planned in P2). | **Unbounded metadata in RAM** (all upper inodes/dentries stay in Go heap). |
-| **Steady-state write speed** | `1.51x` (`git clone`) to `2.23x–2.75x` (`tar xf`) of `tmpfs-journal` after P0; P1 HTree + P2 concurrency narrow the remaining gap. | **Near-RAM speed** (~2–6% overhead over unjournaled `tmpfs`). |
-| **Disk image sizing** | Fixed max virtual size (sparse file); requires `PUNCH_HOLE` trim to shrink. | Grows dynamically from 0 bytes. |
+| **Steady-state write speed** | `1.33x` (`git clone`) to `2.07x–2.28x` (`tar xf`) of `tmpfs-journal` after P0+P1; P2 concurrency narrows the remaining gap. | **Near-RAM speed** (~2–6% overhead over unjournaled `tmpfs`). |
+| **Disk image sizing** | Fixed max virtual size (sparse file); automatically reclaims deleted host blocks via post-commit `FALLOC_FL_PUNCH_HOLE`. | Grows dynamically from 0 bytes. |
 | **Host ecosystem interop** | Native Linux ext4 (`mount -o loop`, `e2fsck`, `debugfs`, block snapshots). | Custom `.journal` + filestore format (`runsc` tooling). |

@@ -224,6 +224,7 @@ type journalTx struct {
 	dirtyMeta   map[uint64][]byte   // fs physical block -> full block contents
 	revoked     map[uint64]bool     // freed metadata blocks requiring revoke records
 	freedBlocks map[uint64]struct{} // blocks freed in this tx (pinned until commit)
+	freedData   map[uint64]struct{} // freed non-metadata data blocks eligible for PunchHole post-commit
 	wroteData   bool                // true if ordered file data blocks were written
 }
 
@@ -232,6 +233,7 @@ func newJournalTx() *journalTx {
 		dirtyMeta:   make(map[uint64][]byte, 8),
 		revoked:     make(map[uint64]bool),
 		freedBlocks: make(map[uint64]struct{}),
+		freedData:   make(map[uint64]struct{}),
 	}
 }
 
@@ -246,6 +248,9 @@ func (tx *journalTx) mergeFrom(op *journalTx) {
 	}
 	for blk := range op.freedBlocks {
 		tx.freedBlocks[blk] = struct{}{}
+	}
+	for blk := range op.freedData {
+		tx.freedData[blk] = struct{}{}
 	}
 	if op.wroteData {
 		tx.wroteData = true
@@ -625,6 +630,7 @@ type shadowCommitPlan struct {
 	tx               *journalTx
 	metaKeys         []uint64
 	revokeKeys       []uint64
+	freedDataKeys    []uint64
 	needCheckpoint   bool
 	checkpointKeys   []uint64
 	checkpointBlocks map[uint64][]byte
@@ -658,14 +664,15 @@ func (img *Image) prepareCommitPlanLocked(tx *journalTx) (*shadowCommitPlan, err
 	}
 
 	plan := &shadowCommitPlan{
-		bs:          img.sb.BlockSize,
-		blocksCount: img.sb.BlocksCount,
-		physBlocks:  j.physBlocks,
-		sbCopy:      *j.sb,
-		tx:          tx,
-		metaKeys:    metaKeys,
-		revokeKeys:  revokeKeys,
-		txSeq:       j.nextSeq,
+		bs:            img.sb.BlockSize,
+		blocksCount:   img.sb.BlocksCount,
+		physBlocks:    j.physBlocks,
+		sbCopy:        *j.sb,
+		tx:            tx,
+		metaKeys:      metaKeys,
+		revokeKeys:    revokeKeys,
+		freedDataKeys: slices.Sorted(maps.Keys(tx.freedData)),
+		txSeq:         j.nextSeq,
 	}
 
 	// Checkpoint when journal ring doesn't have enough room (or exceeds 75% full).
@@ -852,7 +859,37 @@ func (img *Image) executeCommitPlan(plan *shadowCommitPlan) error {
 		return err
 	}
 	plan.endBlock = pos
+
+	// Reclaim sparse host blocks for freed data extents now that the freeing
+	// transaction is durable in JBD2 while blocks remain pinned in uncommittedFree.
+	img.punchFreedDataBlocks(plan.bs, plan.freedDataKeys)
 	return nil
+}
+
+// punchFreedDataBlocks coalesces sorted freed data block numbers into
+// contiguous runs and issues best-effort FALLOC_FL_PUNCH_HOLE calls on
+// sparse-file-backed devices.
+func (img *Image) punchFreedDataBlocks(bs uint32, sortedBlocks []uint64) {
+	if len(sortedBlocks) == 0 {
+		return
+	}
+	hp, ok := img.dev.(holePuncher)
+	if !ok {
+		return
+	}
+	bs64 := int64(bs)
+	runStart := sortedBlocks[0]
+	runLen := uint64(1)
+	for i := 1; i < len(sortedBlocks); i++ {
+		if sortedBlocks[i] == runStart+runLen {
+			runLen++
+			continue
+		}
+		_ = hp.PunchHole(int64(runStart)*bs64, int64(runLen)*bs64)
+		runStart = sortedBlocks[i]
+		runLen = 1
+	}
+	_ = hp.PunchHole(int64(runStart)*bs64, int64(runLen)*bs64)
 }
 
 // +checklocks:img.mu
@@ -900,6 +937,10 @@ func (img *Image) commitTxLocked(tx *journalTx) error {
 			}
 			img.bufCache.put(blk, data)
 		}
+		if err := img.syncIfNeeded(); err != nil {
+			return err
+		}
+		img.punchFreedDataBlocks(img.sb.BlockSize, slices.Sorted(maps.Keys(tx.freedData)))
 		return nil
 	}
 

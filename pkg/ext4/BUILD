@@ -15,6 +15,7 @@ go_library(
         "extent.go",
         "format.go",
         "fs.go",
+        "htree.go",
         "jbd2.go",
         "layout.go",
         "orphan.go",
@@ -26,6 +27,7 @@ go_library(
         "//pkg/abi/linux",
         "//pkg/errors/linuxerr",
         "//pkg/sync",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
@@ -42,5 +44,6 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/errors/linuxerr",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

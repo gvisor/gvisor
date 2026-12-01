@@ -17,6 +17,9 @@ package ext4
 import (
 	"io"
 	"os"
+	"sync/atomic"
+
+	"golang.org/x/sys/unix"
 )
 
 // BlockDevice abstracts the underlying block storage for an ext4 filesystem
@@ -29,10 +32,18 @@ type BlockDevice interface {
 	Close() error
 }
 
+// holePuncher is an optional interface implemented by sparse-file-backed
+// BlockDevices (such as FileDevice) to reclaim host disk space for freed
+// filesystem data blocks after the freeing transaction has committed.
+type holePuncher interface {
+	PunchHole(off, length int64) error
+}
+
 // FileDevice implements BlockDevice backed by an *os.File (using pread/pwrite/fsync).
 type FileDevice struct {
-	file *os.File
-	size int64
+	file             *os.File
+	size             int64
+	punchUnsupported atomic.Bool
 }
 
 // NewFileDevice wraps an open *os.File as a BlockDevice.
@@ -70,4 +81,35 @@ func (d *FileDevice) Size() int64 {
 // Close implements BlockDevice.Close.
 func (d *FileDevice) Close() error {
 	return d.file.Close()
+}
+
+// PunchHole deallocates host backing storage for [off, off+length) while
+// preserving the file's virtual size (FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE).
+// Returns nil when the underlying host filesystem does not support hole punching.
+func (d *FileDevice) PunchHole(off, length int64) error {
+	if length <= 0 || off < 0 || d.punchUnsupported.Load() {
+		return nil
+	}
+	conn, err := d.file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sysErr error
+	if ctrlErr := conn.Control(func(fd uintptr) {
+		for {
+			err := unix.Fallocate(int(fd), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, off, length)
+			if err == unix.EINTR {
+				continue
+			}
+			sysErr = err
+			return
+		}
+	}); ctrlErr != nil {
+		return ctrlErr
+	}
+	if sysErr == unix.EOPNOTSUPP || sysErr == unix.ENOSYS {
+		d.punchUnsupported.Store(true)
+		return nil
+	}
+	return sysErr
 }

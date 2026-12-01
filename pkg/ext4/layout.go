@@ -59,6 +59,18 @@ const (
 
 	// Superblock checksum algorithm type.
 	CsumTypeCRC32C = 1
+
+	// HTree directory hash versions (s_def_hash_version / dx_root_info.hash_version).
+	DXHashLegacy          = 0
+	DXHashHalfMD4         = 1
+	DXHashTea             = 2
+	DXHashLegacyUnsigned  = 3
+	DXHashHalfMD4Unsigned = 4
+	DXHashTeaUnsigned     = 5
+
+	// Superblock s_flags bits.
+	SBFlagSignedDirHash   = 0x0001
+	SBFlagUnsignedDirHash = 0x0002
 )
 
 // Feature flags (s_feature_compat).
@@ -191,7 +203,10 @@ type SuperBlock struct {
 	FeatureROCompat uint32
 	UUID            [16]byte
 	LastOrphan      uint32
+	HashSeed        [4]uint32
+	DefHashVersion  uint8
 	WantExtraISize  uint16
+	Flags           uint32
 	ChecksumType    uint8
 	ChecksumSeed    uint32
 	Checksum        uint32
@@ -274,7 +289,12 @@ func ParseSuperBlock(raw []byte) (*SuperBlock, error) {
 	}
 
 	sb.LastOrphan = le.Uint32(sb.Raw[0x0E8:])
+	for i := 0; i < 4; i++ {
+		sb.HashSeed[i] = le.Uint32(sb.Raw[0x0EC+i*4:])
+	}
+	sb.DefHashVersion = sb.Raw[0x0FC]
 	sb.WantExtraISize = le.Uint16(sb.Raw[0x15E:])
+	sb.Flags = le.Uint32(sb.Raw[0x160:])
 	sb.ChecksumType = sb.Raw[0x175]
 	sb.ChecksumSeed = le.Uint32(sb.Raw[0x270:])
 	sb.Checksum = le.Uint32(sb.Raw[0x3FC:])
@@ -346,6 +366,7 @@ func (sb *SuperBlock) Serialize() []byte {
 	le.PutUint32(sb.Raw[0x030:], sb.WTime)
 	le.PutUint16(sb.Raw[0x034:], sb.MntCount)
 	le.PutUint16(sb.Raw[0x03A:], sb.State)
+	le.PutUint32(sb.Raw[0x05C:], sb.FeatureCompat)
 	le.PutUint32(sb.Raw[0x060:], sb.FeatureIncompat)
 	le.PutUint32(sb.Raw[0x0E8:], sb.LastOrphan)
 	if sb.Is64Bit() {
@@ -656,6 +677,25 @@ func (di *DiskInode) Sectors(blockSize uint32) uint64 {
 func (di *DiskInode) SetDataBlockCount(fsBlocks uint64, blockSize uint32) {
 	di.Flags &^= InodeHugeFileFl
 	di.Blocks = fsBlocks * uint64(blockSize/512)
+}
+
+// AddFSBlocks adds delta filesystem blocks to di.Blocks.
+func (di *DiskInode) AddFSBlocks(delta uint64, blockSize uint32) {
+	sectors := di.Sectors(blockSize)
+	di.Flags &^= InodeHugeFileFl
+	di.Blocks = sectors + delta*uint64(blockSize/512)
+}
+
+// SubFSBlocks subtracts delta filesystem blocks from di.Blocks (clamped at 0).
+func (di *DiskInode) SubFSBlocks(delta uint64, blockSize uint32) {
+	sectors := di.Sectors(blockSize)
+	di.Flags &^= InodeHugeFileFl
+	sub := delta * uint64(blockSize/512)
+	if sub >= sectors {
+		di.Blocks = 0
+		return
+	}
+	di.Blocks = sectors - sub
 }
 
 func encodeExt4Time(t time.Time) (lo uint32, extra uint32) {

@@ -90,3 +90,26 @@ func extentBlockChecksum(sb *SuperBlock, ino uint32, gen uint32, block []byte) u
 	seed := inodeSeed(sb, ino, gen)
 	return rawCRC32C(seed, block[:len(block)-ExtentTailSize])
 }
+
+// xattrBlockChecksum computes Linux's ext4_xattr_block_csum: CRC32C over the
+// 64-bit physical block number followed by the xattr block with h_checksum
+// (offset 0x10..0x14) zeroed.
+func xattrBlockChecksum(sb *SuperBlock, blk uint64, block []byte) uint32 {
+	var bbuf [8]byte
+	binary.LittleEndian.PutUint64(bbuf[:], blk)
+	crc := rawCRC32C(sb.CsumSeed, bbuf[:])
+	var zero [4]byte
+	crc = rawCRC32C(crc, block[:0x10])
+	crc = rawCRC32C(crc, zero[:])
+	return rawCRC32C(crc, block[0x14:])
+}
+
+// dxBlockChecksum computes Linux's ext4_dx_csum for HTree dx_root and dx_node
+// blocks: CRC32C over inode seed, bytes [0 : entriesEnd], and the 8-byte
+// dx_tail with dt_checksum zeroed.
+func dxBlockChecksum(sb *SuperBlock, ino uint32, gen uint32, block []byte, entriesEnd int) uint32 {
+	seed := inodeSeed(sb, ino, gen)
+	crc := rawCRC32C(seed, block[:entriesEnd])
+	var zeroTail [8]byte
+	return rawCRC32C(crc, zeroTail[:])
+}

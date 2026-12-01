@@ -15,7 +15,9 @@
 package ext4
 
 import (
+	"cmp"
 	"encoding/binary"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,8 +26,13 @@ import (
 )
 
 const (
-	xattrMagic     = 0xEA020000
-	xattrEntryBase = 16
+	xattrMagic           = 0xEA020000
+	xattrEntryBase       = 16
+	xattrBlockHeaderSize = 32
+
+	xattrNameHashShift  = 5
+	xattrValueHashShift = 16
+	xattrBlockHashShift = 16
 
 	xattrIndexUser            = 1
 	xattrIndexPosixACLAccess  = 2
@@ -189,6 +196,200 @@ func encodeInlineXattrs(sb *SuperBlock, di *DiskInode, attrs []inlineXattr) erro
 	return nil
 }
 
+// xattrEntryHash matches Linux fs/ext4/xattr.c:ext4_xattr_hash_entry.
+func xattrEntryHash(suffix string, value []byte) uint32 {
+	var hash uint32
+	for i := 0; i < len(suffix); i++ {
+		hash = (hash << xattrNameHashShift) ^ (hash >> (32 - xattrNameHashShift)) ^ uint32(suffix[i])
+	}
+	if len(value) > 0 {
+		padded := align4(len(value))
+		for off := 0; off < padded; off += 4 {
+			var word uint32
+			for b := 0; b < 4 && off+b < len(value); b++ {
+				word |= uint32(value[off+b]) << (8 * b)
+			}
+			hash = (hash << xattrValueHashShift) ^ (hash >> (32 - xattrValueHashShift)) ^ word
+		}
+	}
+	return hash
+}
+
+func xattrBlockHash(hashes []uint32) uint32 {
+	var h uint32
+	for _, eh := range hashes {
+		if eh == 0 {
+			return 0
+		}
+		h = (h << xattrBlockHashShift) ^ (h >> (32 - xattrBlockHashShift)) ^ eh
+	}
+	return h
+}
+
+// parseExternalXattrsLocked reads and validates the external xattr block
+// pointed to by di.FileACL, returning its entries and h_refcount.
+//
+// +checklocks:img.mu
+func (img *Image) parseExternalXattrsLocked(di *DiskInode) ([]inlineXattr, uint32, []byte, error) {
+	if di.FileACL == 0 {
+		return nil, 0, nil, nil
+	}
+	bs := int(img.sb.BlockSize)
+	buf := make([]byte, bs)
+	if err := img.readMetaBlockLocked(di.FileACL, buf); err != nil {
+		return nil, 0, nil, err
+	}
+	le := binary.LittleEndian
+	if le.Uint32(buf[0x00:0x04]) != xattrMagic {
+		return nil, 0, nil, errCorrupt("bad external xattr block magic")
+	}
+	refcount := le.Uint32(buf[0x04:0x08])
+	blocks := le.Uint32(buf[0x08:0x0C])
+	if blocks != 1 || refcount == 0 {
+		return nil, 0, nil, errCorrupt("invalid external xattr block header")
+	}
+	if img.sb.HasMetadataCsum() {
+		got := le.Uint32(buf[0x10:0x14])
+		want := xattrBlockChecksum(img.sb, di.FileACL, buf)
+		if got != want {
+			return nil, 0, nil, errCorrupt("external xattr block checksum mismatch")
+		}
+	}
+
+	var out []inlineXattr
+	off := xattrBlockHeaderSize
+	for off+4 <= bs {
+		if le.Uint32(buf[off:off+4]) == 0 {
+			break
+		}
+		if off+xattrEntryBase > bs {
+			return nil, 0, nil, errCorrupt("truncated external xattr entry")
+		}
+		nameLen := int(buf[off+0])
+		nameIdx := buf[off+1]
+		valOff := int(le.Uint16(buf[off+2 : off+4]))
+		valInum := le.Uint32(buf[off+4 : off+8])
+		valSize := int(le.Uint32(buf[off+8 : off+12]))
+		if valInum != 0 {
+			return nil, 0, nil, errInvalid("EA_INODE xattrs are not supported")
+		}
+		entrySize := align4(xattrEntryBase + nameLen)
+		if off+entrySize > bs {
+			return nil, 0, nil, errCorrupt("external xattr name out of bounds")
+		}
+		suffix := string(buf[off+xattrEntryBase : off+xattrEntryBase+nameLen])
+		if valSize > 0 && (valOff < xattrBlockHeaderSize || valOff+valSize > bs) {
+			return nil, 0, nil, errCorrupt("external xattr value out of bounds")
+		}
+		val := make([]byte, valSize)
+		if valSize > 0 {
+			copy(val, buf[valOff:valOff+valSize])
+		}
+		out = append(out, inlineXattr{
+			index:  nameIdx,
+			suffix: suffix,
+			value:  val,
+		})
+		off += entrySize
+	}
+	return out, refcount, buf, nil
+}
+
+// encodeExternalXattrBlock serializes attrs into a full block-sized ext4
+// external xattr block with Linux-compatible entry ordering, e_hash, h_hash,
+// and CRC32C h_checksum.
+func encodeExternalXattrBlock(sb *SuperBlock, blk uint64, refcount uint32, attrs []inlineXattr) ([]byte, error) {
+	bs := int(sb.BlockSize)
+	sorted := make([]inlineXattr, len(attrs))
+	copy(sorted, attrs)
+	slices.SortFunc(sorted, func(a, b inlineXattr) int {
+		if c := cmp.Compare(a.index, b.index); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(len(a.suffix), len(b.suffix)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.suffix, b.suffix)
+	})
+
+	entriesBytes := 4 // uint32(0) terminator
+	valuesBytes := 0
+	for _, a := range sorted {
+		entriesBytes += align4(xattrEntryBase + len(a.suffix))
+		valuesBytes += align4(len(a.value))
+	}
+	if xattrBlockHeaderSize+entriesBytes+valuesBytes > bs {
+		return nil, linuxerr.ENOSPC
+	}
+
+	buf := make([]byte, bs)
+	le := binary.LittleEndian
+	le.PutUint32(buf[0x00:0x04], xattrMagic)
+	le.PutUint32(buf[0x04:0x08], refcount)
+	le.PutUint32(buf[0x08:0x0C], 1) // h_blocks
+
+	valCursor := bs
+	off := xattrBlockHeaderSize
+	hashes := make([]uint32, len(sorted))
+	for i, a := range sorted {
+		var valOff uint16
+		if len(a.value) > 0 {
+			valAligned := align4(len(a.value))
+			valCursor -= valAligned
+			copy(buf[valCursor:valCursor+len(a.value)], a.value)
+			valOff = uint16(valCursor)
+		}
+		eh := xattrEntryHash(a.suffix, a.value)
+		hashes[i] = eh
+		buf[off+0] = uint8(len(a.suffix))
+		buf[off+1] = a.index
+		le.PutUint16(buf[off+2:off+4], valOff)
+		le.PutUint32(buf[off+4:off+8], 0) // e_value_inum
+		le.PutUint32(buf[off+8:off+12], uint32(len(a.value)))
+		le.PutUint32(buf[off+12:off+16], eh)
+		copy(buf[off+xattrEntryBase:], a.suffix)
+		off += align4(xattrEntryBase + len(a.suffix))
+	}
+	le.PutUint32(buf[0x0C:0x10], xattrBlockHash(hashes))
+	if sb.HasMetadataCsum() {
+		le.PutUint32(buf[0x10:0x14], xattrBlockChecksum(sb, blk, buf))
+	}
+	return buf, nil
+}
+
+// freeExternalXattrBlockLocked decrements h_refcount on di.FileACL (freeing the
+// block when refcount drops to 0), clears di.FileACL, and subtracts 1 fs block
+// from di.Blocks.
+//
+// +checklocks:img.mu
+func (img *Image) freeExternalXattrBlockLocked(di *DiskInode) error {
+	if di.FileACL == 0 {
+		return nil
+	}
+	blk := di.FileACL
+	_, refcount, raw, err := img.parseExternalXattrsLocked(di)
+	if err != nil {
+		return err
+	}
+	if refcount > 1 {
+		le := binary.LittleEndian
+		le.PutUint32(raw[0x04:0x08], refcount-1)
+		if img.sb.HasMetadataCsum() {
+			le.PutUint32(raw[0x10:0x14], xattrBlockChecksum(img.sb, blk, raw))
+		}
+		if err := img.writeMetaBlockLocked(blk, raw); err != nil {
+			return err
+		}
+	} else {
+		if err := img.freeBlockLocked(blk, true /* isMeta */); err != nil {
+			return err
+		}
+	}
+	di.FileACL = 0
+	di.SubFSBlocks(1, img.sb.BlockSize)
+	return nil
+}
+
 // GetXattr returns the value of extended attribute name on ino.
 func (img *Image) GetXattr(ino uint32, name string) (string, error) {
 	idx, suffix, err := splitXattrName(name)
@@ -210,6 +411,17 @@ func (img *Image) GetXattr(ino uint32, name string) (string, error) {
 			return string(a.value), nil
 		}
 	}
+	if di.FileACL != 0 {
+		extAttrs, _, _, err := img.parseExternalXattrsLocked(di)
+		if err != nil {
+			return "", err
+		}
+		for _, a := range extAttrs {
+			if a.index == idx && a.suffix == suffix {
+				return string(a.value), nil
+			}
+		}
+	}
 	return "", linuxerr.ENODATA
 }
 
@@ -225,8 +437,20 @@ func (img *Image) ListXattr(ino uint32) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(attrs))
+	var extAttrs []inlineXattr
+	if di.FileACL != 0 {
+		extAttrs, _, _, err = img.parseExternalXattrsLocked(di)
+		if err != nil {
+			return nil, err
+		}
+	}
+	names := make([]string, 0, len(attrs)+len(extAttrs))
 	for _, a := range attrs {
+		if full, ok := joinXattrName(a.index, a.suffix); ok {
+			names = append(names, full)
+		}
+	}
+	for _, a := range extAttrs {
 		if full, ok := joinXattrName(a.index, a.suffix); ok {
 			names = append(names, full)
 		}
@@ -243,7 +467,7 @@ func (img *Image) SetXattr(ino uint32, name, value string, flags uint32, now tim
 	if err != nil {
 		return err
 	}
-	img.lockForMutation(false /* mayAlloc */)
+	img.lockForMutation(true /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
@@ -253,36 +477,118 @@ func (img *Image) SetXattr(ino uint32, name, value string, flags uint32, now tim
 	return img.finishOpTxAndUnlock(tx, err)
 }
 
+func findXattrIndex(attrs []inlineXattr, idx uint8, suffix string) int {
+	for i, a := range attrs {
+		if a.index == idx && a.suffix == suffix {
+			return i
+		}
+	}
+	return -1
+}
+
+// +checklocks:img.mu
+func (img *Image) writeExternalXattrsLocked(di *DiskInode, extAttrs []inlineXattr, oldRefcount uint32, oldRaw []byte) error {
+	if len(extAttrs) == 0 {
+		return img.freeExternalXattrBlockLocked(di)
+	}
+	if di.FileACL != 0 && oldRefcount == 1 {
+		blkBuf, err := encodeExternalXattrBlock(img.sb, di.FileACL, 1, extAttrs)
+		if err != nil {
+			return err
+		}
+		return img.writeMetaBlockLocked(di.FileACL, blkBuf)
+	}
+
+	// Allocate a fresh external xattr block (either first external xattr or CoW
+	// from a shared block with h_refcount > 1).
+	newBlk, err := img.allocBlockLocked(0, true /* isMeta */)
+	if err != nil {
+		return err
+	}
+	blkBuf, err := encodeExternalXattrBlock(img.sb, newBlk, 1, extAttrs)
+	if err != nil {
+		return err
+	}
+	if err := img.writeMetaBlockLocked(newBlk, blkBuf); err != nil {
+		return err
+	}
+	if di.FileACL != 0 {
+		// Decrement h_refcount on the previously shared block; di.Blocks already
+		// counts 1 fs block for the external xattr block.
+		oldBlk := di.FileACL
+		le := binary.LittleEndian
+		le.PutUint32(oldRaw[0x04:0x08], oldRefcount-1)
+		if img.sb.HasMetadataCsum() {
+			le.PutUint32(oldRaw[0x10:0x14], xattrBlockChecksum(img.sb, oldBlk, oldRaw))
+		}
+		if err := img.writeMetaBlockLocked(oldBlk, oldRaw); err != nil {
+			return err
+		}
+	} else {
+		di.AddFSBlocks(1, img.sb.BlockSize)
+	}
+	di.FileACL = newBlk
+	if img.sb.FeatureCompat&CompatExtAttr == 0 {
+		img.sb.FeatureCompat |= CompatExtAttr
+		if err := img.writeSuperBlockLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // +checklocks:img.mu
 func (img *Image) setXattrLocked(ino uint32, idx uint8, suffix, value string, flags uint32, now time.Time) error {
 	di, err := img.readInodeLocked(ino)
 	if err != nil {
 		return err
 	}
-	attrs, err := parseInlineXattrs(img.sb, di)
+	inlineAttrs, err := parseInlineXattrs(img.sb, di)
 	if err != nil {
 		return err
 	}
-	found := -1
-	for i, a := range attrs {
-		if a.index == idx && a.suffix == suffix {
-			found = i
-			break
-		}
+	extAttrs, extRef, extRaw, err := img.parseExternalXattrsLocked(di)
+	if err != nil {
+		return err
 	}
-	if flags&linux.XATTR_CREATE != 0 && found >= 0 {
+
+	inIdx := findXattrIndex(inlineAttrs, idx, suffix)
+	exIdx := findXattrIndex(extAttrs, idx, suffix)
+	exists := inIdx >= 0 || exIdx >= 0
+	if flags&linux.XATTR_CREATE != 0 && exists {
 		return linuxerr.EEXIST
 	}
-	if flags&linux.XATTR_REPLACE != 0 && found < 0 {
+	if flags&linux.XATTR_REPLACE != 0 && !exists {
 		return linuxerr.ENODATA
 	}
-	if found >= 0 {
-		attrs[found].value = []byte(value)
-	} else {
-		attrs = append(attrs, inlineXattr{index: idx, suffix: suffix, value: []byte(value)})
+
+	// Remove any existing copy from both locations before placing the new value.
+	extChanged := false
+	if inIdx >= 0 {
+		inlineAttrs = append(inlineAttrs[:inIdx], inlineAttrs[inIdx+1:]...)
 	}
-	if err := encodeInlineXattrs(img.sb, di, attrs); err != nil {
-		return err
+	if exIdx >= 0 {
+		extAttrs = append(extAttrs[:exIdx], extAttrs[exIdx+1:]...)
+		extChanged = true
+	}
+
+	entry := inlineXattr{index: idx, suffix: suffix, value: []byte(value)}
+	// Prefer inline ibody when it fits; spill to external xattr block otherwise.
+	inlineTry := append(append([]inlineXattr(nil), inlineAttrs...), entry)
+	if err := encodeInlineXattrs(img.sb, di, inlineTry); err == nil {
+		if extChanged {
+			if err := img.writeExternalXattrsLocked(di, extAttrs, extRef, extRaw); err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := encodeInlineXattrs(img.sb, di, inlineAttrs); err != nil && len(inlineAttrs) > 0 {
+			return err
+		}
+		extAttrs = append(extAttrs, entry)
+		if err := img.writeExternalXattrsLocked(di, extAttrs, extRef, extRaw); err != nil {
+			return err
+		}
 	}
 	di.Ctime = now
 	return img.writeInodeLocked(di)
@@ -297,7 +603,7 @@ func (img *Image) RemoveXattr(ino uint32, name string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	img.lockForMutation(false /* mayAlloc */)
+	img.lockForMutation(true /* mayAlloc */)
 	tx, err := img.beginOpTxLocked()
 	if err != nil {
 		img.mu.Unlock()
@@ -313,26 +619,33 @@ func (img *Image) removeXattrLocked(ino uint32, idx uint8, suffix string, now ti
 	if err != nil {
 		return err
 	}
-	attrs, err := parseInlineXattrs(img.sb, di)
+	inlineAttrs, err := parseInlineXattrs(img.sb, di)
 	if err != nil {
 		return err
 	}
-	found := -1
-	for i, a := range attrs {
-		if a.index == idx && a.suffix == suffix {
-			found = i
-			break
+	if inIdx := findXattrIndex(inlineAttrs, idx, suffix); inIdx >= 0 {
+		inlineAttrs = append(inlineAttrs[:inIdx], inlineAttrs[inIdx+1:]...)
+		if err := encodeInlineXattrs(img.sb, di, inlineAttrs); err != nil {
+			return err
+		}
+		di.Ctime = now
+		return img.writeInodeLocked(di)
+	}
+	if di.FileACL != 0 {
+		extAttrs, extRef, extRaw, err := img.parseExternalXattrsLocked(di)
+		if err != nil {
+			return err
+		}
+		if exIdx := findXattrIndex(extAttrs, idx, suffix); exIdx >= 0 {
+			extAttrs = append(extAttrs[:exIdx], extAttrs[exIdx+1:]...)
+			if err := img.writeExternalXattrsLocked(di, extAttrs, extRef, extRaw); err != nil {
+				return err
+			}
+			di.Ctime = now
+			return img.writeInodeLocked(di)
 		}
 	}
-	if found < 0 {
-		return linuxerr.ENODATA
-	}
-	attrs = append(attrs[:found], attrs[found+1:]...)
-	if err := encodeInlineXattrs(img.sb, di, attrs); err != nil {
-		return err
-	}
-	di.Ctime = now
-	return img.writeInodeLocked(di)
+	return linuxerr.ENODATA
 }
 
 // EncodeDev encodes Linux (major, minor) into ext4 i_block[0..1] (old/new format).

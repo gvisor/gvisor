@@ -179,117 +179,452 @@ func (img *Image) lookupBlockLocked(di *DiskInode, lblock uint32) (uint64, bool,
 	return phys, found, err
 }
 
-// +checklocks:img.mu
-func (img *Image) collectWritableExtentsLocked(di *DiskInode) ([]extentLeaf, uint64, error) {
-	if !di.UsesExtents() {
-		return nil, 0, errInvalid("mutating non-extent inodes is not supported")
+// extentPathLevel captures one level along a root-to-leaf walk of an extent tree.
+type extentPathLevel struct {
+	blk uint64 // 0 for root inside di.Block[:], else physical metadata block
+	buf []byte // di.Block[:] for level 0, or full block buffer
+	hdr extentHeader
+	idx int // selected child index for interior levels
+}
+
+func readNodeLeaves(buf []byte, entries uint16) []extentLeaf {
+	out := make([]extentLeaf, entries)
+	for i := uint16(0); i < entries; i++ {
+		off := ExtentHeaderSize + int(i)*ExtentEntrySize
+		out[i] = parseExtentLeaf(buf[off : off+ExtentEntrySize])
 	}
-	hdr, err := parseExtentHeader(di.Block[:])
-	if err != nil {
-		return nil, 0, err
+	return out
+}
+
+func writeNodeLeaves(buf []byte, maxEntries uint16, leaves []extentLeaf) {
+	clear(buf)
+	writeExtentHeader(buf, extentHeader{
+		magic:   ExtentMagic,
+		entries: uint16(len(leaves)),
+		max:     maxEntries,
+		depth:   0,
+	})
+	for i, e := range leaves {
+		off := ExtentHeaderSize + i*ExtentEntrySize
+		writeExtentLeaf(buf[off:off+ExtentEntrySize], e)
 	}
-	if hdr.depth == 0 {
-		out := make([]extentLeaf, hdr.entries)
-		for i := uint16(0); i < hdr.entries; i++ {
-			off := ExtentHeaderSize + int(i)*ExtentEntrySize
-			out[i] = parseExtentLeaf(di.Block[off : off+ExtentEntrySize])
-		}
-		return out, 0, nil
+}
+
+func readNodeIndices(buf []byte, entries uint16) []extentIdx {
+	out := make([]extentIdx, entries)
+	for i := uint16(0); i < entries; i++ {
+		off := ExtentHeaderSize + int(i)*ExtentEntrySize
+		out[i] = parseExtentIdx(buf[off : off+ExtentEntrySize])
 	}
-	if hdr.depth == 1 && hdr.entries == 1 {
-		idx := parseExtentIdx(di.Block[ExtentHeaderSize : ExtentHeaderSize+ExtentEntrySize])
-		buf := make([]byte, img.sb.BlockSize)
-		if err := img.readMetaBlockLocked(idx.leaf, buf); err != nil {
-			return nil, 0, err
-		}
-		if err := img.verifyExtentBlock(di, buf); err != nil {
-			return nil, 0, err
-		}
-		lhdr, err := parseExtentHeader(buf)
-		if err != nil {
-			return nil, 0, err
-		}
-		if lhdr.depth != 0 {
-			return nil, 0, errCorrupt("expected depth 0 in leaf extent block")
-		}
-		out := make([]extentLeaf, lhdr.entries)
-		for i := uint16(0); i < lhdr.entries; i++ {
-			off := ExtentHeaderSize + int(i)*ExtentEntrySize
-			out[i] = parseExtentLeaf(buf[off : off+ExtentEntrySize])
-		}
-		return out, idx.leaf, nil
+	return out
+}
+
+func writeNodeIndices(buf []byte, maxEntries, depth uint16, indices []extentIdx) {
+	clear(buf)
+	writeExtentHeader(buf, extentHeader{
+		magic:   ExtentMagic,
+		entries: uint16(len(indices)),
+		max:     maxEntries,
+		depth:   depth,
+	})
+	for i, idx := range indices {
+		off := ExtentHeaderSize + i*ExtentEntrySize
+		writeExtentIdx(buf[off:off+ExtentEntrySize], idx)
 	}
-	return nil, 0, errInvalid("multi-leaf/depth>1 extent tree mutation is not supported")
 }
 
 // +checklocks:img.mu
-func (img *Image) writeExtentsLocked(di *DiskInode, extents []extentLeaf, leafBlk uint64) (uint64, error) {
-	var dataBlocks uint64
-	for _, e := range extents {
-		dataBlocks += uint64(e.blockCount())
+func (img *Image) persistExtentLevelLocked(di *DiskInode, blk uint64, buf []byte) error {
+	if blk == 0 {
+		return nil
+	}
+	img.stampExtentBlock(di, buf)
+	return img.writeMetaBlockLocked(blk, buf)
+}
+
+// findExtentPathLocked walks di's extent tree from root (depth D) down to the
+// leaf node (depth 0) that contains or would contain lblock.
+//
+// +checklocks:img.mu
+func (img *Image) findExtentPathLocked(di *DiskInode, lblock uint32) ([]extentPathLevel, error) {
+	if !di.UsesExtents() {
+		return nil, errInvalid("mutating non-extent inodes is not supported")
+	}
+	hdr, err := parseExtentHeader(di.Block[:])
+	if err != nil {
+		return nil, err
+	}
+	// Normalize an empty interior root back to depth 0.
+	if hdr.depth > 0 && hdr.entries == 0 {
+		initEmptyExtentHeader(di.Block[:], ExtentMaxInodeItems)
+		hdr, _ = parseExtentHeader(di.Block[:])
 	}
 
-	if len(extents) <= ExtentMaxInodeItems {
-		if leafBlk != 0 {
-			if err := img.freeBlockLocked(leafBlk, true /* isMeta */); err != nil {
+	path := make([]extentPathLevel, 0, hdr.depth+1)
+	curBlk := uint64(0)
+	curBuf := di.Block[:]
+	curHdr := hdr
+
+	for level := 0; level <= maxExtentDepth; level++ {
+		if curHdr.depth == 0 {
+			path = append(path, extentPathLevel{
+				blk: curBlk,
+				buf: curBuf,
+				hdr: curHdr,
+			})
+			return path, nil
+		}
+		if curHdr.entries == 0 {
+			return nil, errCorrupt("empty interior extent node")
+		}
+		chosen := 0
+		for i := uint16(0); i < curHdr.entries; i++ {
+			off := ExtentHeaderSize + int(i)*ExtentEntrySize
+			idx := parseExtentIdx(curBuf[off : off+ExtentEntrySize])
+			if idx.logical <= lblock {
+				chosen = int(i)
+			} else {
+				break
+			}
+		}
+		path = append(path, extentPathLevel{
+			blk: curBlk,
+			buf: curBuf,
+			hdr: curHdr,
+			idx: chosen,
+		})
+
+		off := ExtentHeaderSize + chosen*ExtentEntrySize
+		chosenIdx := parseExtentIdx(curBuf[off : off+ExtentEntrySize])
+		childBuf := make([]byte, img.sb.BlockSize)
+		if err := img.readMetaBlockLocked(chosenIdx.leaf, childBuf); err != nil {
+			return nil, err
+		}
+		if err := img.verifyExtentBlock(di, childBuf); err != nil {
+			return nil, err
+		}
+		childHdr, err := parseExtentHeader(childBuf)
+		if err != nil {
+			return nil, err
+		}
+		if childHdr.depth != curHdr.depth-1 {
+			return nil, errCorrupt("extent child depth mismatch")
+		}
+		curBlk = chosenIdx.leaf
+		curBuf = childBuf
+		curHdr = childHdr
+	}
+	return nil, errCorrupt("extent tree depth exceeds limit")
+}
+
+// +checklocks:img.mu
+func (img *Image) updateExtentIndexKeysLocked(di *DiskInode, path []extentPathLevel, newFirstLogical uint32) error {
+	for lvl := len(path) - 2; lvl >= 0; lvl-- {
+		p := &path[lvl]
+		off := ExtentHeaderSize + p.idx*ExtentEntrySize
+		idx := parseExtentIdx(p.buf[off : off+ExtentEntrySize])
+		if idx.logical == newFirstLogical {
+			return nil
+		}
+		idx.logical = newFirstLogical
+		writeExtentIdx(p.buf[off:off+ExtentEntrySize], idx)
+		if err := img.persistExtentLevelLocked(di, p.blk, p.buf); err != nil {
+			return err
+		}
+		if p.idx != 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
+// replaceLeavesInPathLocked writes leaves into the leaf node at path[len-1],
+// splitting leaf and interior nodes (up to maxExtentDepth) as needed, and
+// returns the count of newly allocated extent tree metadata blocks.
+//
+// +checklocks:img.mu
+func (img *Image) replaceLeavesInPathLocked(di *DiskInode, path []extentPathLevel, leaves []extentLeaf) (uint64, error) {
+	leafLvl := &path[len(path)-1]
+	if len(leaves) <= int(leafLvl.hdr.max) {
+		writeNodeLeaves(leafLvl.buf, leafLvl.hdr.max, leaves)
+		if err := img.persistExtentLevelLocked(di, leafLvl.blk, leafLvl.buf); err != nil {
+			return 0, err
+		}
+		if len(leaves) > 0 && len(path) > 1 {
+			if err := img.updateExtentIndexKeysLocked(di, path, leaves[0].logical); err != nil {
 				return 0, err
 			}
-			leafBlk = 0
 		}
-		clear(di.Block[:])
-		writeExtentHeader(di.Block[:], extentHeader{
-			magic:   ExtentMagic,
-			entries: uint16(len(extents)),
-			max:     ExtentMaxInodeItems,
-			depth:   0,
-		})
-		for i, e := range extents {
-			off := ExtentHeaderSize + i*ExtentEntrySize
-			writeExtentLeaf(di.Block[off:off+ExtentEntrySize], e)
-		}
-		return dataBlocks, nil
+		return 0, nil
 	}
 
-	maxLeaf := int(img.maxBlockExtents())
-	if len(extents) > maxLeaf {
-		return 0, linuxerr.ENOSPC
-	}
-	if leafBlk == 0 {
-		var err error
-		leafBlk, err = img.allocBlockLocked(0, true /* isMeta */)
+	maxBlock := img.maxBlockExtents()
+	if len(path) == 1 {
+		// Root leaf in di.Block[:] overflowed 4 entries: promote depth 0 -> 1.
+		leafBlk, err := img.allocBlockLocked(0, true /* isMeta */)
 		if err != nil {
 			return 0, err
 		}
+		leafBuf := make([]byte, img.sb.BlockSize)
+		writeNodeLeaves(leafBuf, maxBlock, leaves)
+		if err := img.persistExtentLevelLocked(di, leafBlk, leafBuf); err != nil {
+			return 0, err
+		}
+		writeNodeIndices(di.Block[:], ExtentMaxInodeItems, 1, []extentIdx{
+			{logical: leaves[0].logical, leaf: leafBlk},
+		})
+		return 1, nil
 	}
 
-	leafBuf := make([]byte, img.sb.BlockSize)
-	writeExtentHeader(leafBuf, extentHeader{
-		magic:   ExtentMagic,
-		entries: uint16(len(extents)),
-		max:     uint16(maxLeaf),
-		depth:   0,
-	})
-	for i, e := range extents {
-		off := ExtentHeaderSize + i*ExtentEntrySize
-		writeExtentLeaf(leafBuf[off:off+ExtentEntrySize], e)
+	// Non-root leaf block overflowed: split in half and propagate right sibling up.
+	mid := len(leaves) / 2
+	leftLeaves := leaves[:mid]
+	rightLeaves := leaves[mid:]
+
+	writeNodeLeaves(leafLvl.buf, leafLvl.hdr.max, leftLeaves)
+	if err := img.persistExtentLevelLocked(di, leafLvl.blk, leafLvl.buf); err != nil {
+		return 0, err
 	}
-	img.stampExtentBlock(di, leafBuf)
-	if err := img.writeMetaBlockLocked(leafBlk, leafBuf); err != nil {
+	if err := img.updateExtentIndexKeysLocked(di, path, leftLeaves[0].logical); err != nil {
 		return 0, err
 	}
 
-	clear(di.Block[:])
-	writeExtentHeader(di.Block[:], extentHeader{
-		magic:   ExtentMagic,
-		entries: 1,
-		max:     ExtentMaxInodeItems,
-		depth:   1,
-	})
-	writeExtentIdx(di.Block[ExtentHeaderSize:ExtentHeaderSize+ExtentEntrySize], extentIdx{
-		logical: extents[0].logical,
-		leaf:    leafBlk,
-	})
-	return dataBlocks + 1, nil
+	rightBlk, err := img.allocBlockLocked(leafLvl.blk+1, true /* isMeta */)
+	if err != nil {
+		return 0, err
+	}
+	rightBuf := make([]byte, img.sb.BlockSize)
+	writeNodeLeaves(rightBuf, maxBlock, rightLeaves)
+	if err := img.persistExtentLevelLocked(di, rightBlk, rightBuf); err != nil {
+		return 0, err
+	}
+	addedMeta := uint64(1)
+	promoted := extentIdx{logical: rightLeaves[0].logical, leaf: rightBlk}
+
+	for lvl := len(path) - 2; lvl >= 0; lvl-- {
+		p := &path[lvl]
+		indices := readNodeIndices(p.buf, p.hdr.entries)
+		insertPos := p.idx + 1
+		indices = append(indices, extentIdx{})
+		copy(indices[insertPos+1:], indices[insertPos:])
+		indices[insertPos] = promoted
+
+		if len(indices) <= int(p.hdr.max) {
+			writeNodeIndices(p.buf, p.hdr.max, p.hdr.depth, indices)
+			if err := img.persistExtentLevelLocked(di, p.blk, p.buf); err != nil {
+				return addedMeta, err
+			}
+			return addedMeta, nil
+		}
+
+		// Interior node overflowed: split in half.
+		imid := len(indices) / 2
+		leftIdx := indices[:imid]
+		rightIdx := indices[imid:]
+
+		if lvl == 0 {
+			if p.hdr.depth >= maxExtentDepth {
+				return addedMeta, linuxerr.ENOSPC
+			}
+			leftBlk, err := img.allocBlockLocked(0, true /* isMeta */)
+			if err != nil {
+				return addedMeta, err
+			}
+			leftBuf := make([]byte, img.sb.BlockSize)
+			writeNodeIndices(leftBuf, maxBlock, p.hdr.depth, leftIdx)
+			if err := img.persistExtentLevelLocked(di, leftBlk, leftBuf); err != nil {
+				return addedMeta, err
+			}
+			addedMeta++
+
+			newRightBlk, err := img.allocBlockLocked(leftBlk+1, true /* isMeta */)
+			if err != nil {
+				return addedMeta, err
+			}
+			newRightBuf := make([]byte, img.sb.BlockSize)
+			writeNodeIndices(newRightBuf, maxBlock, p.hdr.depth, rightIdx)
+			if err := img.persistExtentLevelLocked(di, newRightBlk, newRightBuf); err != nil {
+				return addedMeta, err
+			}
+			addedMeta++
+
+			writeNodeIndices(di.Block[:], ExtentMaxInodeItems, p.hdr.depth+1, []extentIdx{
+				{logical: leftIdx[0].logical, leaf: leftBlk},
+				{logical: rightIdx[0].logical, leaf: newRightBlk},
+			})
+			return addedMeta, nil
+		}
+
+		writeNodeIndices(p.buf, p.hdr.max, p.hdr.depth, leftIdx)
+		if err := img.persistExtentLevelLocked(di, p.blk, p.buf); err != nil {
+			return addedMeta, err
+		}
+		newRightBlk, err := img.allocBlockLocked(p.blk+1, true /* isMeta */)
+		if err != nil {
+			return addedMeta, err
+		}
+		newRightBuf := make([]byte, img.sb.BlockSize)
+		writeNodeIndices(newRightBuf, maxBlock, p.hdr.depth, rightIdx)
+		if err := img.persistExtentLevelLocked(di, newRightBlk, newRightBuf); err != nil {
+			return addedMeta, err
+		}
+		addedMeta++
+		promoted = extentIdx{logical: rightIdx[0].logical, leaf: newRightBlk}
+	}
+	return addedMeta, nil
+}
+
+// insertExtentInTreeLocked inserts [lblock, lblock+got) -> [phys, phys+got)
+// into di's extent B-tree and returns the number of new extent metadata blocks.
+//
+// +checklocks:img.mu
+func (img *Image) insertExtentInTreeLocked(di *DiskInode, lblock uint32, phys uint64, got uint32) (uint64, error) {
+	path, err := img.findExtentPathLocked(di, lblock)
+	if err != nil {
+		return 0, err
+	}
+	leafLvl := &path[len(path)-1]
+	leaves := readNodeLeaves(leafLvl.buf, leafLvl.hdr.entries)
+	leaves = insertExtentRun(leaves, lblock, phys, got)
+	return img.replaceLeavesInPathLocked(di, path, leaves)
+}
+
+// insertUnwrittenExtentInTreeLocked inserts an unwritten extent run into di's
+// extent B-tree (used for fallocate/preallocation and testing).
+//
+// +checklocks:img.mu
+func (img *Image) insertUnwrittenExtentInTreeLocked(di *DiskInode, lblock uint32, phys uint64, got uint32) (uint64, error) {
+	path, err := img.findExtentPathLocked(di, lblock)
+	if err != nil {
+		return 0, err
+	}
+	leafLvl := &path[len(path)-1]
+	leaves := readNodeLeaves(leafLvl.buf, leafLvl.hdr.entries)
+	insertIdx := len(leaves)
+	for i, e := range leaves {
+		if lblock < e.logical {
+			insertIdx = i
+			break
+		}
+	}
+	newLeaf := extentLeaf{
+		logical:   lblock,
+		len:       uint16(got) + ExtentMaxInitLen,
+		physStart: phys,
+	}
+	leaves = append(leaves, extentLeaf{})
+	copy(leaves[insertIdx+1:], leaves[insertIdx:])
+	leaves[insertIdx] = newLeaf
+	return img.replaceLeavesInPathLocked(di, path, leaves)
+}
+
+// coalesceWrittenLeaves merges adjacent written extents that are contiguous in
+// both logical and physical block space and fit within ExtentMaxInitLen.
+func coalesceWrittenLeaves(leaves []extentLeaf) []extentLeaf {
+	if len(leaves) <= 1 {
+		return leaves
+	}
+	out := leaves[:1]
+	for i := 1; i < len(leaves); i++ {
+		prev := &out[len(out)-1]
+		cur := leaves[i]
+		if !prev.isUnwritten() && !cur.isUnwritten() &&
+			prev.logical+prev.blockCount() == cur.logical &&
+			prev.physStart+uint64(prev.blockCount()) == cur.physStart &&
+			prev.blockCount()+cur.blockCount() <= ExtentMaxInitLen {
+			prev.len += cur.len
+			continue
+		}
+		out = append(out, cur)
+	}
+	return out
+}
+
+// convertUnwrittenRangeLocked converts unwritten extents overlapping
+// [lblock, lblock+length) into written extents, splitting leading/trailing
+// unwritten edges as needed, and returns any newly allocated extent metadata blocks.
+//
+// +checklocks:img.mu
+func (img *Image) convertUnwrittenRangeLocked(di *DiskInode, lblock, length uint32) (uint64, error) {
+	var totalMeta uint64
+	for length > 0 {
+		path, err := img.findExtentPathLocked(di, lblock)
+		if err != nil {
+			return totalMeta, err
+		}
+		leafLvl := &path[len(path)-1]
+		leaves := readNodeLeaves(leafLvl.buf, leafLvl.hdr.entries)
+		target := -1
+		for i, e := range leaves {
+			cnt := e.blockCount()
+			if lblock >= e.logical && lblock < e.logical+cnt {
+				target = i
+				break
+			}
+		}
+		if target < 0 || !leaves[target].isUnwritten() {
+			return totalMeta, errCorrupt("expected unwritten extent during conversion")
+		}
+		e := leaves[target]
+		eEnd := e.logical + e.blockCount()
+		convEnd := min(lblock+length, eEnd)
+		convLen := convEnd - lblock
+
+		var repl [3]extentLeaf
+		nRepl := 0
+		if lblock > e.logical {
+			repl[nRepl] = extentLeaf{
+				logical:   e.logical,
+				len:       uint16(lblock-e.logical) + ExtentMaxInitLen,
+				physStart: e.physStart,
+			}
+			nRepl++
+		}
+		repl[nRepl] = extentLeaf{
+			logical:   lblock,
+			len:       uint16(convLen),
+			physStart: e.physStart + uint64(lblock-e.logical),
+		}
+		nRepl++
+		if convEnd < eEnd {
+			repl[nRepl] = extentLeaf{
+				logical:   convEnd,
+				len:       uint16(eEnd-convEnd) + ExtentMaxInitLen,
+				physStart: e.physStart + uint64(convEnd-e.logical),
+			}
+			nRepl++
+		}
+
+		updated := make([]extentLeaf, 0, len(leaves)-1+nRepl)
+		updated = append(updated, leaves[:target]...)
+		updated = append(updated, repl[:nRepl]...)
+		updated = append(updated, leaves[target+1:]...)
+		updated = coalesceWrittenLeaves(updated)
+
+		addedMeta, err := img.replaceLeavesInPathLocked(di, path, updated)
+		if err != nil {
+			return totalMeta, err
+		}
+		totalMeta += addedMeta
+		lblock = convEnd
+		length -= convLen
+	}
+	return totalMeta, nil
+}
+
+// prevExtentHintLocked returns a physical block allocation hint immediately
+// following the written extent ending at lblock, if present.
+//
+// +checklocks:img.mu
+func (img *Image) prevExtentHintLocked(di *DiskInode, lblock uint32) uint64 {
+	if lblock == 0 {
+		return 0
+	}
+	phys, _, found, _, err := img.lookupRunLocked(di, lblock-1, 1)
+	if err == nil && found {
+		return phys + 1
+	}
+	return 0
 }
 
 // +checklocks:img.mu
@@ -302,36 +637,40 @@ func (img *Image) ensureBlockLocked(di *DiskInode, lblock uint32, isMeta bool) (
 		return phys, nil
 	}
 	if unwritten {
-		return 0, linuxerr.EOPNOTSUPP
-	}
-
-	extents, leafBlk, err := img.collectWritableExtentsLocked(di)
-	if err != nil {
-		return 0, err
-	}
-
-	var hint uint64
-	for _, e := range extents {
-		if lblock < e.logical {
-			break
+		zero := make([]byte, img.sb.BlockSize)
+		if isMeta {
+			if err := img.writeMetaBlockLocked(phys, zero); err != nil {
+				return 0, err
+			}
+		} else {
+			if err := img.writeDataBlockLocked(phys, zero); err != nil {
+				return 0, err
+			}
 		}
-		if lblock == e.logical+e.blockCount() && !e.isUnwritten() {
-			hint = e.physStart + uint64(e.blockCount())
+		addedMeta, err := img.convertUnwrittenRangeLocked(di, lblock, 1)
+		if err != nil {
+			return 0, err
 		}
+		if addedMeta > 0 {
+			di.AddFSBlocks(addedMeta, img.sb.BlockSize)
+		}
+		if err := img.writeInodeLocked(di); err != nil {
+			return 0, err
+		}
+		return phys, nil
 	}
 
+	hint := img.prevExtentHintLocked(di, lblock)
 	phys, err = img.allocBlockLocked(hint, isMeta)
 	if err != nil {
 		return 0, err
 	}
 
-	extents = insertExtentRun(extents, lblock, phys, 1)
-
-	totalBlocks, err := img.writeExtentsLocked(di, extents, leafBlk)
+	addedMeta, err := img.insertExtentInTreeLocked(di, lblock, phys, 1)
 	if err != nil {
 		return 0, err
 	}
-	di.SetDataBlockCount(totalBlocks, img.sb.BlockSize)
+	di.AddFSBlocks(1+addedMeta, img.sb.BlockSize)
 	if err := img.writeInodeLocked(di); err != nil {
 		return 0, err
 	}
@@ -538,12 +877,12 @@ func (img *Image) lookupRunLocked(di *DiskInode, lblock, maxBlocks uint32) (phys
 					if avail > maxBlocks {
 						avail = maxBlocks
 					}
-					if leaf.isUnwritten() {
-						return 0, avail, false, true, nil
-					}
 					phys := leaf.physStart + uint64(lblock-leaf.logical)
 					if phys < leaf.physStart || phys >= img.sb.BlocksCount || uint64(avail) > img.sb.BlocksCount-phys {
 						return 0, 0, false, false, errCorrupt("extent physical block range out of bounds")
+					}
+					if leaf.isUnwritten() {
+						return phys, avail, false, true, nil
 					}
 					return phys, avail, true, false, nil
 				}
@@ -611,69 +950,69 @@ func (img *Image) writeDataLocked(di *DiskInode, offset uint64, src []byte, now 
 	}
 	endLBlock := uint32(endLBlock64)
 
-	// Pre-allocate missing blocks in [startLBlock, endLBlock) in contiguous runs,
-	// updating extents/bitmap/GDT/SB once per run.
-	var extents []extentLeaf
-	var leafBlk uint64
-	extentsDirty := false
-
+	// Pre-allocate missing blocks and convert unwritten extents in
+	// [startLBlock, endLBlock) in contiguous runs.
 	for lb := startLBlock; lb < endLBlock; {
-		_, runLen, found, unwritten, err := img.lookupRunLocked(di, lb, endLBlock-lb)
+		phys, runLen, found, unwritten, err := img.lookupRunLocked(di, lb, endLBlock-lb)
 		if err != nil {
 			return 0, err
-		}
-		if unwritten {
-			return 0, linuxerr.EOPNOTSUPP
 		}
 		if found {
 			lb += runLen
 			continue
 		}
-		if !extentsDirty {
-			extents, leafBlk, err = img.collectWritableExtentsLocked(di)
+		partialFirst := lb == startLBlock && offset%bs != 0
+		partialLast := lb+runLen == endLBlock && (offset+uint64(len(src)))%bs != 0
+
+		if unwritten {
+			if partialFirst || partialLast {
+				zero := make([]byte, bs)
+				if partialFirst {
+					if err := img.writeDataBlockLocked(phys, zero); err != nil {
+						return 0, err
+					}
+				}
+				if partialLast && (!partialFirst || runLen > 1) {
+					if err := img.writeDataBlockLocked(phys+uint64(runLen-1), zero); err != nil {
+						return 0, err
+					}
+				}
+			}
+			addedMeta, err := img.convertUnwrittenRangeLocked(di, lb, runLen)
 			if err != nil {
 				return 0, err
 			}
-		}
-		var hint uint64
-		for _, e := range extents {
-			if e.logical >= lb {
-				break
+			if addedMeta > 0 {
+				di.AddFSBlocks(addedMeta, img.sb.BlockSize)
 			}
-			if lb == e.logical+e.blockCount() && !e.isUnwritten() {
-				hint = e.physStart + uint64(e.blockCount())
-			}
+			lb += runLen
+			continue
 		}
-		partialFirst := lb == startLBlock && offset%bs != 0
-		partialLast := lb+runLen == endLBlock && (offset+uint64(len(src)))%bs != 0
-		phys, got, err := img.allocContiguousBlocksLocked(hint, runLen, false /* isMeta */, false /* zeroBlocks */)
+
+		hint := img.prevExtentHintLocked(di, lb)
+		newPhys, got, err := img.allocContiguousBlocksLocked(hint, runLen, false /* isMeta */, false /* zeroBlocks */)
 		if err != nil {
 			return 0, err
 		}
 		if partialFirst || (partialLast && lb+got == endLBlock) {
 			zero := make([]byte, bs)
 			if partialFirst {
-				if err := img.writeDataBlockLocked(phys, zero); err != nil {
+				if err := img.writeDataBlockLocked(newPhys, zero); err != nil {
 					return 0, err
 				}
 			}
 			if partialLast && lb+got == endLBlock && (!partialFirst || got > 1) {
-				if err := img.writeDataBlockLocked(phys+uint64(got-1), zero); err != nil {
+				if err := img.writeDataBlockLocked(newPhys+uint64(got-1), zero); err != nil {
 					return 0, err
 				}
 			}
 		}
-		extents = insertExtentRun(extents, lb, phys, got)
-		extentsDirty = true
-		lb += got
-	}
-
-	if extentsDirty {
-		totalBlocks, err := img.writeExtentsLocked(di, extents, leafBlk)
+		addedMeta, err := img.insertExtentInTreeLocked(di, lb, newPhys, got)
 		if err != nil {
 			return 0, err
 		}
-		di.SetDataBlockCount(totalBlocks, img.sb.BlockSize)
+		di.AddFSBlocks(uint64(got)+addedMeta, img.sb.BlockSize)
+		lb += got
 	}
 
 	// Write payload directly to contiguous physical runs (one WriteAt per run).
@@ -760,39 +1099,16 @@ func (img *Image) truncateLocked(di *DiskInode, newSize uint64, now time.Time) e
 	}
 	if newSize < di.Size {
 		keepBlocks := uint32((newSize + bs - 1) / bs)
-		extents, leafBlk, err := img.collectWritableExtentsLocked(di)
+		if !di.UsesExtents() {
+			return errInvalid("truncating non-extent inodes is not supported")
+		}
+		_, _, freedBlocks, err := img.truncateExtentNodeLocked(di, 0, di.Block[:], -1, keepBlocks)
 		if err != nil {
 			return err
 		}
-
-		var kept []extentLeaf
-		for _, e := range extents {
-			cnt := e.blockCount()
-			if e.logical >= keepBlocks {
-				if err := img.freeBlockRangeLocked(e.physStart, cnt, false /* isMeta */); err != nil {
-					return err
-				}
-				continue
-			}
-			if e.logical+cnt > keepBlocks {
-				newCnt := keepBlocks - e.logical
-				if err := img.freeBlockRangeLocked(e.physStart+uint64(newCnt), cnt-newCnt, false /* isMeta */); err != nil {
-					return err
-				}
-				if e.isUnwritten() {
-					e.len = uint16(newCnt) + ExtentMaxInitLen
-				} else {
-					e.len = uint16(newCnt)
-				}
-			}
-			kept = append(kept, e)
+		if freedBlocks > 0 {
+			di.SubFSBlocks(freedBlocks, img.sb.BlockSize)
 		}
-
-		totalBlocks, err := img.writeExtentsLocked(di, kept, leafBlk)
-		if err != nil {
-			return err
-		}
-		di.SetDataBlockCount(totalBlocks, img.sb.BlockSize)
 
 		if rem := newSize % bs; rem != 0 {
 			lastLBlock := uint32(newSize / bs)
@@ -819,10 +1135,143 @@ func (img *Image) truncateLocked(di *DiskInode, newSize uint64, now time.Time) e
 	return img.writeInodeLocked(di)
 }
 
+// truncateExtentNodeLocked recursively removes or trims extents >= keepBlocks
+// across an arbitrary-depth extent tree (depth 0..5), freeing vacated data and
+// interior/leaf metadata blocks, and returning the remaining entry count, new
+// leftmost logical key, and total freed filesystem blocks.
+//
+// +checklocks:img.mu
+func (img *Image) truncateExtentNodeLocked(di *DiskInode, blk uint64, buf []byte, expectedDepth int, keepBlocks uint32) (uint16, uint32, uint64, error) {
+	hdr, err := parseExtentHeader(buf)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if expectedDepth >= 0 && int(hdr.depth) != expectedDepth {
+		return 0, 0, 0, errCorrupt("extent child depth mismatch during truncate")
+	}
+	if hdr.depth == 0 {
+		leaves := readNodeLeaves(buf, hdr.entries)
+		var kept []extentLeaf
+		var freed uint64
+		changed := false
+		for _, e := range leaves {
+			cnt := e.blockCount()
+			if e.logical >= keepBlocks {
+				if err := img.freeBlockRangeLocked(e.physStart, cnt, false /* isMeta */); err != nil {
+					return 0, 0, freed, err
+				}
+				freed += uint64(cnt)
+				changed = true
+				continue
+			}
+			if e.logical+cnt > keepBlocks {
+				newCnt := keepBlocks - e.logical
+				dropCnt := cnt - newCnt
+				if err := img.freeBlockRangeLocked(e.physStart+uint64(newCnt), dropCnt, false /* isMeta */); err != nil {
+					return 0, 0, freed, err
+				}
+				freed += uint64(dropCnt)
+				if e.isUnwritten() {
+					e.len = uint16(newCnt) + ExtentMaxInitLen
+				} else {
+					e.len = uint16(newCnt)
+				}
+				changed = true
+			}
+			kept = append(kept, e)
+		}
+		if len(kept) == 0 && blk != 0 {
+			if err := img.freeBlockLocked(blk, true /* isMeta */); err != nil {
+				return 0, 0, freed, err
+			}
+			return 0, 0, freed + 1, nil
+		}
+		if changed {
+			writeNodeLeaves(buf, hdr.max, kept)
+			if err := img.persistExtentLevelLocked(di, blk, buf); err != nil {
+				return 0, 0, freed, err
+			}
+		}
+		var firstLog uint32
+		if len(kept) > 0 {
+			firstLog = kept[0].logical
+		}
+		return uint16(len(kept)), firstLog, freed, nil
+	}
+
+	indices := readNodeIndices(buf, hdr.entries)
+	var keptIdx []extentIdx
+	var freed uint64
+	changed := false
+	childBuf := make([]byte, img.sb.BlockSize)
+
+	for i, idx := range indices {
+		if idx.logical >= keepBlocks {
+			if err := img.readMetaBlockLocked(idx.leaf, childBuf); err != nil {
+				return 0, 0, freed, err
+			}
+			if err := img.verifyExtentBlock(di, childBuf); err != nil {
+				return 0, 0, freed, err
+			}
+			subFreed, err := img.freeExtentSubtreeCountLocked(di, childBuf, false /* leafIsMeta */, int(hdr.depth)-1)
+			if err != nil {
+				return 0, 0, freed, err
+			}
+			if err := img.freeBlockLocked(idx.leaf, true /* isMeta */); err != nil {
+				return 0, 0, freed, err
+			}
+			freed += subFreed + 1
+			changed = true
+			continue
+		}
+		// Only descend if this child's logical range can reach keepBlocks.
+		if i == len(indices)-1 || indices[i+1].logical >= keepBlocks {
+			if err := img.readMetaBlockLocked(idx.leaf, childBuf); err != nil {
+				return 0, 0, freed, err
+			}
+			if err := img.verifyExtentBlock(di, childBuf); err != nil {
+				return 0, 0, freed, err
+			}
+			childEntries, childFirst, subFreed, err := img.truncateExtentNodeLocked(di, idx.leaf, childBuf, int(hdr.depth)-1, keepBlocks)
+			if err != nil {
+				return 0, 0, freed, err
+			}
+			freed += subFreed
+			if childEntries == 0 {
+				changed = true
+				continue
+			}
+			if childFirst != idx.logical {
+				idx.logical = childFirst
+				changed = true
+			}
+		}
+		keptIdx = append(keptIdx, idx)
+	}
+
+	if len(keptIdx) == 0 {
+		if blk != 0 {
+			if err := img.freeBlockLocked(blk, true /* isMeta */); err != nil {
+				return 0, 0, freed, err
+			}
+			return 0, 0, freed + 1, nil
+		}
+		initEmptyExtentHeader(buf, ExtentMaxInodeItems)
+		return 0, 0, freed, nil
+	}
+	if changed {
+		writeNodeIndices(buf, hdr.max, hdr.depth, keptIdx)
+		if err := img.persistExtentLevelLocked(di, blk, buf); err != nil {
+			return 0, 0, freed, err
+		}
+	}
+	return uint16(len(keptIdx)), keptIdx[0].logical, freed, nil
+}
+
 // +checklocks:img.mu
 func (img *Image) freeInodeBlocksLocked(di *DiskInode) error {
-	if di.FileACL != 0 {
-		return errInvalid("freeing inode with external xattr block (i_file_acl) is not supported")
+	if err := img.freeExternalXattrBlockLocked(di); err != nil {
+		return err
 	}
 	if !di.UsesExtents() {
 		return nil
@@ -832,39 +1281,50 @@ func (img *Image) freeInodeBlocksLocked(di *DiskInode) error {
 
 // +checklocks:img.mu
 func (img *Image) freeExtentSubtreeLocked(di *DiskInode, node []byte, leafIsMeta bool, expectedDepth int) error {
+	_, err := img.freeExtentSubtreeCountLocked(di, node, leafIsMeta, expectedDepth)
+	return err
+}
+
+// +checklocks:img.mu
+func (img *Image) freeExtentSubtreeCountLocked(di *DiskInode, node []byte, leafIsMeta bool, expectedDepth int) (uint64, error) {
 	hdr, err := parseExtentHeader(node)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if expectedDepth >= 0 && int(hdr.depth) != expectedDepth {
-		return errCorrupt("extent child depth mismatch during free")
+		return 0, errCorrupt("extent child depth mismatch during free")
 	}
+	var freed uint64
 	if hdr.depth == 0 {
 		for i := uint16(0); i < hdr.entries; i++ {
 			off := ExtentHeaderSize + int(i)*ExtentEntrySize
 			leaf := parseExtentLeaf(node[off : off+ExtentEntrySize])
-			if err := img.freeBlockRangeLocked(leaf.physStart, leaf.blockCount(), leafIsMeta); err != nil {
-				return err
+			cnt := leaf.blockCount()
+			if err := img.freeBlockRangeLocked(leaf.physStart, cnt, leafIsMeta); err != nil {
+				return freed, err
 			}
+			freed += uint64(cnt)
 		}
-		return nil
+		return freed, nil
 	}
 	buf := make([]byte, img.sb.BlockSize)
 	for i := uint16(0); i < hdr.entries; i++ {
 		off := ExtentHeaderSize + int(i)*ExtentEntrySize
 		idx := parseExtentIdx(node[off : off+ExtentEntrySize])
 		if err := img.readMetaBlockLocked(idx.leaf, buf); err != nil {
-			return err
+			return freed, err
 		}
 		if err := img.verifyExtentBlock(di, buf); err != nil {
-			return err
+			return freed, err
 		}
-		if err := img.freeExtentSubtreeLocked(di, buf, leafIsMeta, int(hdr.depth)-1); err != nil {
-			return err
+		sub, err := img.freeExtentSubtreeCountLocked(di, buf, leafIsMeta, int(hdr.depth)-1)
+		if err != nil {
+			return freed, err
 		}
 		if err := img.freeBlockLocked(idx.leaf, true /* isMeta */); err != nil {
-			return err
+			return freed, err
 		}
+		freed += sub + 1
 	}
-	return nil
+	return freed, nil
 }

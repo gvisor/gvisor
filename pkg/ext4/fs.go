@@ -82,6 +82,10 @@ type Image struct {
 	// +checklocks:mu
 	groups []*GroupDesc
 	// +checklocks:mu
+	groupBlockHint []uint32 // per-group next-free-block scan hint
+	// +checklocks:mu
+	groupInodeHint []uint32 // per-group next-free-inode scan hint
+	// +checklocks:mu
 	bufCache *metaBufferCache
 	// +checklocks:mu
 	scratchBlk []byte // reusable block-sized scratch
@@ -135,6 +139,8 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 		maxBatchBlocks:     opts.MaxBatchBlocks,
 		sb:                 sb,
 		groups:             groups,
+		groupBlockHint:     make([]uint32, sb.GroupCount),
+		groupInodeHint:     make([]uint32, sb.GroupCount),
 		bufCache:           newMetaBufferCache(opts.BufferCacheBlocks, sb.BlockSize),
 		scratchBlk:         make([]byte, sb.BlockSize),
 		activeTxGroupSnaps: make(map[uint32]GroupDesc),
@@ -559,6 +565,8 @@ func (img *Image) rollbackOpTxLocked(st opTxState) {
 		*img.groups[g] = snap
 		copy(rawDst, snap.Raw)
 		img.groups[g].Raw = rawDst
+		img.groupBlockHint[g] = 0
+		img.groupInodeHint[g] = 0
 	}
 	clear(img.activeTxGroupSnaps)
 }
@@ -1091,10 +1099,22 @@ func (img *Image) allocContiguousBlocksLocked(hintBlock uint64, maxCount uint32,
 		if offset == 0 && hasPreferred && preferredBit < limit && !testBit(bm, preferredBit) && !img.isBlockPinnedFreeLocked(groupBase+uint64(preferredBit)) {
 			startBit = preferredBit
 		} else {
-			for b := uint32(0); b < limit; b++ {
+			hintBit := img.groupBlockHint[g]
+			if hintBit >= limit {
+				hintBit = 0
+			}
+			for b := hintBit; b < limit; b++ {
 				if !testBit(bm, b) && !img.isBlockPinnedFreeLocked(groupBase+uint64(b)) {
 					startBit = b
 					break
+				}
+			}
+			if startBit == ^uint32(0) && hintBit > 0 {
+				for b := uint32(0); b < hintBit; b++ {
+					if !testBit(bm, b) && !img.isBlockPinnedFreeLocked(groupBase+uint64(b)) {
+						startBit = b
+						break
+					}
 				}
 			}
 		}
@@ -1107,6 +1127,11 @@ func (img *Image) allocContiguousBlocksLocked(hintBlock uint64, maxCount uint32,
 		for got < maxCount && startBit+got < limit && !testBit(bm, startBit+got) && !img.isBlockPinnedFreeLocked(groupBase+uint64(startBit+got)) {
 			got++
 		}
+		nextHint := startBit + got
+		if nextHint >= limit {
+			nextHint = 0
+		}
+		img.groupBlockHint[g] = nextHint
 
 		firstBlk := groupBase + uint64(startBit)
 		if zeroBlocks {
@@ -1197,9 +1222,15 @@ func (img *Image) freeBlockRangeLocked(startBlk uint64, count uint32, isMeta boo
 			if testBit(bm, b) {
 				clearBit(bm, b)
 				groupFreed++
+				if !isMeta && img.activeTx != nil {
+					img.activeTx.freedData[blk] = struct{}{}
+				}
 			}
 		}
 		if groupFreed > 0 {
+			if bit < img.groupBlockHint[g] {
+				img.groupBlockHint[g] = bit
+			}
 			img.snapshotGroupLocked(g)
 			img.groups[g].FreeBlocksCount += groupFreed
 			img.sb.FreeBlocksCount += uint64(groupFreed)
@@ -1235,20 +1266,37 @@ func (img *Image) allocInodeLocked(mode uint16, uid, gid uint32, isDir bool, now
 		if err != nil {
 			return nil, err
 		}
-		startBit := uint32(0)
+		minBit := uint32(0)
 		if g == 0 && img.sb.FirstIno > 1 {
-			startBit = img.sb.FirstIno - 1
+			minBit = img.sb.FirstIno - 1
+		}
+		hintBit := img.groupInodeHint[g]
+		if hintBit < minBit || hintBit >= img.sb.InodesPerGroup {
+			hintBit = minBit
 		}
 		bit := ^uint32(0)
-		for b := startBit; b < img.sb.InodesPerGroup; b++ {
+		for b := hintBit; b < img.sb.InodesPerGroup; b++ {
 			if !testBit(bm, b) {
 				bit = b
 				break
 			}
 		}
+		if bit == ^uint32(0) && hintBit > minBit {
+			for b := minBit; b < hintBit; b++ {
+				if !testBit(bm, b) {
+					bit = b
+					break
+				}
+			}
+		}
 		if bit == ^uint32(0) {
 			continue
 		}
+		nextHint := bit + 1
+		if nextHint >= img.sb.InodesPerGroup {
+			nextHint = minBit
+		}
+		img.groupInodeHint[g] = nextHint
 
 		img.snapshotGroupLocked(g)
 		setBit(bm, bit)
@@ -1339,6 +1387,9 @@ func (img *Image) freeInodeLocked(di *DiskInode) error {
 	}
 	img.snapshotGroupLocked(g)
 	clearBit(bm, bit)
+	if bit < img.groupInodeHint[g] {
+		img.groupInodeHint[g] = bit
+	}
 	gd := img.groups[g]
 	gd.FreeInodesCount++
 	if isDir && gd.UsedDirsCount > 0 {

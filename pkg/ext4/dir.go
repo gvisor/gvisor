@@ -193,6 +193,9 @@ func (img *Image) Lookup(dirIno uint32, name string) (DirEntry, error) {
 
 // +checklocks:img.mu
 func (img *Image) lookupInDirLocked(dir *DiskInode, name string) (DirEntry, error) {
+	if dir.Flags&InodeIndexFl != 0 {
+		return img.htreeLookupLocked(dir, name)
+	}
 	bs := int(img.sb.BlockSize)
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
 	buf := make([]byte, bs)
@@ -208,32 +211,12 @@ func (img *Image) lookupInDirLocked(dir *DiskInode, name string) (DirEntry, erro
 		if err := img.readMetaBlockLocked(phys, buf); err != nil {
 			return DirEntry{}, err
 		}
-		off := 0
-		for off+8 <= bs {
-			ino := binary.LittleEndian.Uint32(buf[off : off+4])
-			recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-			nameLen := int(buf[off+6])
-			ft := buf[off+7]
-			if recLen < 8 || off+recLen > bs {
-				return DirEntry{}, errCorrupt("invalid directory entry rec_len")
-			}
-			if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-				break
-			}
-			if ino != 0 {
-				if 8+nameLen > recLen {
-					return DirEntry{}, errCorrupt("directory entry name_len exceeds rec_len")
-				}
-				if nameLen == len(name) && string(buf[off+8:off+8+nameLen]) == name {
-					return DirEntry{
-						Ino:      ino,
-						Name:     name,
-						FileType: ft,
-						Offset:   uint64(lblock)*uint64(bs) + uint64(off),
-					}, nil
-				}
-			}
-			off += recLen
+		ent, found, err := lookupInBlock(buf, lblock, bs, name)
+		if err != nil {
+			return DirEntry{}, err
+		}
+		if found {
+			return ent, nil
 		}
 	}
 	return DirEntry{}, linuxerr.ENOENT
@@ -245,14 +228,14 @@ func (img *Image) addDirEntryLocked(dir *DiskInode, name string, childIno uint32
 		return linuxerr.ENAMETOOLONG
 	}
 	if dir.Flags&InodeIndexFl != 0 {
-		return errInvalid("mutating HTree-indexed directories (EXT4_INDEX_FL) is not supported")
+		return img.htreeAddEntryLocked(dir, name, childIno, fileType, now)
 	}
 
 	bs := int(img.sb.BlockSize)
 	usable := img.dirUsableBlockSize()
-	needed := dirEntryMinRecLen(len(name))
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
 	buf := make([]byte, bs)
+	var blk0Phys uint64
 
 	for lblock := uint32(0); lblock < numBlocks; lblock++ {
 		phys, ok, err := img.lookupBlockLocked(dir, lblock)
@@ -262,51 +245,33 @@ func (img *Image) addDirEntryLocked(dir *DiskInode, name string, childIno uint32
 		if !ok {
 			continue
 		}
+		if lblock == 0 {
+			blk0Phys = phys
+		}
 		if err := img.readMetaBlockLocked(phys, buf); err != nil {
 			return err
 		}
-
-		off := 0
-		for off+8 <= usable {
-			ino := binary.LittleEndian.Uint32(buf[off : off+4])
-			recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-			nameLen := int(buf[off+6])
-			ft := buf[off+7]
-			if recLen < 8 || off+recLen > bs {
-				return errCorrupt("invalid directory entry rec_len")
-			}
-			if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-				break
-			}
-
-			if ino == 0 && recLen >= needed {
-				writeDirEntry(buf[off:], childIno, recLen, name, fileType)
-				img.stampDirBlock(dir, buf)
-				if err := img.writeMetaBlockLocked(phys, buf); err != nil {
-					return err
-				}
-				dir.Mtime = now
-				dir.Ctime = now
-				return img.writeInodeLocked(dir)
-			}
-
-			if ino != 0 {
-				actualLen := dirEntryMinRecLen(nameLen)
-				slack := recLen - actualLen
-				if slack >= needed {
-					binary.LittleEndian.PutUint16(buf[off+4:off+6], encodeRecLen(actualLen))
-					writeDirEntry(buf[off+actualLen:], childIno, slack, name, fileType)
-					img.stampDirBlock(dir, buf)
-					if err := img.writeMetaBlockLocked(phys, buf); err != nil {
-						return err
-					}
-					dir.Mtime = now
-					dir.Ctime = now
-					return img.writeInodeLocked(dir)
-				}
-			}
-			off += recLen
+		inserted, err := tryInsertDirEntryInBlock(buf, bs, usable, childIno, name, fileType)
+		if err != nil {
+			return err
 		}
+		if inserted {
+			img.stampDirBlock(dir, buf)
+			if err := img.writeMetaBlockLocked(phys, buf); err != nil {
+				return err
+			}
+			dir.Mtime = now
+			dir.Ctime = now
+			return img.writeInodeLocked(dir)
+		}
+	}
+
+	// Promote single-block linear directories to HTree (dir_index) when block 0 fills.
+	if numBlocks == 1 && blk0Phys != 0 && img.sb.FeatureCompat&CompatDirIndex != 0 {
+		if err := img.convertDirToHTreeLocked(dir, blk0Phys, buf, now); err != nil {
+			return err
+		}
+		return img.htreeAddEntryLocked(dir, name, childIno, fileType, now)
 	}
 
 	phys, err := img.ensureBlockLocked(dir, numBlocks, true /* isMeta */)
@@ -337,7 +302,7 @@ func writeDirEntry(dst []byte, ino uint32, recLen int, name string, fileType uin
 // +checklocks:img.mu
 func (img *Image) removeDirEntryLocked(dir *DiskInode, name string, now time.Time) (DirEntry, error) {
 	if dir.Flags&InodeIndexFl != 0 {
-		return DirEntry{}, errInvalid("mutating HTree-indexed directories (EXT4_INDEX_FL) is not supported")
+		return img.htreeRemoveEntryLocked(dir, name, now)
 	}
 
 	bs := int(img.sb.BlockSize)
@@ -356,48 +321,21 @@ func (img *Image) removeDirEntryLocked(dir *DiskInode, name string, now time.Tim
 		if err := img.readMetaBlockLocked(phys, buf); err != nil {
 			return DirEntry{}, err
 		}
-
-		prevOff := -1
-		off := 0
-		for off+8 <= usable {
-			ino := binary.LittleEndian.Uint32(buf[off : off+4])
-			recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-			nameLen := int(buf[off+6])
-			ft := buf[off+7]
-			if recLen < 8 || off+recLen > bs {
-				return DirEntry{}, errCorrupt("invalid directory entry rec_len")
+		removed, found, err := removeDirEntryFromBlock(buf, lblock, bs, usable, name)
+		if err != nil {
+			return DirEntry{}, err
+		}
+		if found {
+			img.stampDirBlock(dir, buf)
+			if err := img.writeMetaBlockLocked(phys, buf); err != nil {
+				return DirEntry{}, err
 			}
-			if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-				break
+			dir.Mtime = now
+			dir.Ctime = now
+			if err := img.writeInodeLocked(dir); err != nil {
+				return DirEntry{}, err
 			}
-			if ino != 0 {
-				if 8+nameLen > recLen {
-					return DirEntry{}, errCorrupt("directory entry name_len exceeds rec_len")
-				}
-				if nameLen == len(name) && string(buf[off+8:off+8+nameLen]) == name {
-					removed := DirEntry{Ino: ino, Name: name, FileType: ft, Offset: uint64(lblock)*uint64(bs) + uint64(off)}
-					if prevOff >= 0 {
-						prevRecLen := decodeRecLen(binary.LittleEndian.Uint16(buf[prevOff+4 : prevOff+6]))
-						binary.LittleEndian.PutUint16(buf[prevOff+4:prevOff+6], encodeRecLen(prevRecLen+recLen))
-					} else {
-						binary.LittleEndian.PutUint32(buf[off:off+4], 0)
-						buf[off+6] = 0
-						buf[off+7] = 0
-					}
-					img.stampDirBlock(dir, buf)
-					if err := img.writeMetaBlockLocked(phys, buf); err != nil {
-						return DirEntry{}, err
-					}
-					dir.Mtime = now
-					dir.Ctime = now
-					if err := img.writeInodeLocked(dir); err != nil {
-						return DirEntry{}, err
-					}
-					return removed, nil
-				}
-			}
-			prevOff = off
-			off += recLen
+			return removed, nil
 		}
 	}
 	return DirEntry{}, linuxerr.ENOENT
@@ -406,7 +344,7 @@ func (img *Image) removeDirEntryLocked(dir *DiskInode, name string, now time.Tim
 // +checklocks:img.mu
 func (img *Image) updateDirEntryLocked(dir *DiskInode, name string, newIno uint32, newFileType uint8, now time.Time) error {
 	if dir.Flags&InodeIndexFl != 0 {
-		return errInvalid("mutating HTree-indexed directories (EXT4_INDEX_FL) is not supported")
+		return img.htreeUpdateEntryLocked(dir, name, newIno, newFileType, now)
 	}
 	bs := int(img.sb.BlockSize)
 	usable := img.dirUsableBlockSize()
@@ -424,35 +362,18 @@ func (img *Image) updateDirEntryLocked(dir *DiskInode, name string, newIno uint3
 		if err := img.readMetaBlockLocked(phys, buf); err != nil {
 			return err
 		}
-		off := 0
-		for off+8 <= usable {
-			ino := binary.LittleEndian.Uint32(buf[off : off+4])
-			recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-			nameLen := int(buf[off+6])
-			ft := buf[off+7]
-			if recLen < 8 || off+recLen > bs {
-				return errCorrupt("invalid directory entry rec_len")
+		updated, err := updateDirEntryInBlock(buf, bs, usable, name, newIno, newFileType)
+		if err != nil {
+			return err
+		}
+		if updated {
+			img.stampDirBlock(dir, buf)
+			if err := img.writeMetaBlockLocked(phys, buf); err != nil {
+				return err
 			}
-			if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-				break
-			}
-			if ino != 0 {
-				if 8+nameLen > recLen {
-					return errCorrupt("directory entry name_len exceeds rec_len")
-				}
-				if nameLen == len(name) && string(buf[off+8:off+8+nameLen]) == name {
-					binary.LittleEndian.PutUint32(buf[off:off+4], newIno)
-					buf[off+7] = newFileType
-					img.stampDirBlock(dir, buf)
-					if err := img.writeMetaBlockLocked(phys, buf); err != nil {
-						return err
-					}
-					dir.Mtime = now
-					dir.Ctime = now
-					return img.writeInodeLocked(dir)
-				}
-			}
-			off += recLen
+			dir.Mtime = now
+			dir.Ctime = now
+			return img.writeInodeLocked(dir)
 		}
 	}
 	return linuxerr.ENOENT

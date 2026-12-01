@@ -26,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 )
@@ -562,4 +564,482 @@ func TestMalformedStructuresNoPanic(t *testing.T) {
 	if _, _, err := img.CreateSymlink(RootIno, "toolong", strings.Repeat("x", linux.PATH_MAX+1), 0, 0, time.Now()); !linuxerr.Equals(linuxerr.ENAMETOOLONG, err) {
 		t.Fatalf("CreateSymlink(>PATH_MAX) = %v, want ENAMETOOLONG", err)
 	}
+}
+
+func TestHTreeIndexedDirectoryAndTwoLevelSplit(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 64*1024*1024)
+	img := openImageFile(t, imgPath, false)
+
+	now := time.Now().Truncate(time.Second)
+	dir, _, err := img.CreateDir(RootIno, "htree", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	parent2, _, err := img.CreateDir(RootIno, "dest", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir(dest): %v", err)
+	}
+
+	// 1,200 files promotes linear -> HTree and exercises many leaf splits.
+	const total = 1200
+	inodes := make(map[string]uint32, total)
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("entry-%05d-htree-name", i)
+		fi, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+		if err != nil {
+			t.Fatalf("CreateRegularFile(%s): %v", name, err)
+		}
+		inodes[name] = fi.Ino
+	}
+
+	// Verify EXT4_INDEX_FL was set on dir.
+	di, err := img.ReadInode(dir.Ino)
+	if err != nil {
+		t.Fatalf("ReadInode(htree): %v", err)
+	}
+	if di.Flags&InodeIndexFl == 0 {
+		t.Fatalf("expected EXT4_INDEX_FL set on 1200-entry dir")
+	}
+
+	// Verify O(log N) lookup of every entry plus "." and "..".
+	if dot, err := img.Lookup(dir.Ino, "."); err != nil || dot.Ino != dir.Ino {
+		t.Fatalf("Lookup(.) = %+v, err=%v", dot, err)
+	}
+	if dotdot, err := img.Lookup(dir.Ino, ".."); err != nil || dotdot.Ino != RootIno {
+		t.Fatalf("Lookup(..) = %+v, err=%v", dotdot, err)
+	}
+	for name, wantIno := range inodes {
+		ent, err := img.Lookup(dir.Ino, name)
+		if err != nil || ent.Ino != wantIno {
+			t.Fatalf("Lookup(%s) = (%+v, %v), want ino=%d", name, ent, err, wantIno)
+		}
+	}
+
+	// Rename an entry inside the HTree dir and move the HTree dir itself across
+	// parents (updating ".." in dx_root and re-stamping dx_tail checksum).
+	if _, _, err := img.Rename(dir.Ino, "entry-00010-htree-name", dir.Ino, "renamed-00010", true, now); err != nil {
+		t.Fatalf("Rename within HTree dir: %v", err)
+	}
+	if _, _, err := img.Rename(RootIno, "htree", parent2.Ino, "htree_moved", true, now); err != nil {
+		t.Fatalf("Rename HTree dir across parents: %v", err)
+	}
+	if dotdot, err := img.Lookup(dir.Ino, ".."); err != nil || dotdot.Ino != parent2.Ino {
+		t.Fatalf("post-move Lookup(..) = %+v, err=%v, want %d", dotdot, err, parent2.Ino)
+	}
+
+	// Unlink half the entries, then insert 300 replacements.
+	for i := 0; i < total; i += 2 {
+		if i == 10 {
+			continue
+		}
+		name := fmt.Sprintf("entry-%05d-htree-name", i)
+		if _, _, _, err := img.Unlink(dir.Ino, name, true, now); err != nil {
+			t.Fatalf("Unlink(%s): %v", name, err)
+		}
+	}
+	for i := 0; i < 300; i++ {
+		name := fmt.Sprintf("replacement-%05d", i)
+		if _, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now); err != nil {
+			t.Fatalf("CreateRegularFile(%s): %v", name, err)
+		}
+	}
+
+	// Verify ReadDir sees exact live entry count (+ "." and "..").
+	entries, err := img.ReadDir(dir.Ino)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	wantCount := (total - (total/2 - 1)) + 300 + 2
+	if len(entries) != wantCount {
+		t.Fatalf("ReadDir len = %d, want %d", len(entries), wantCount)
+	}
+
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
+func TestArbitraryDepthExtentBTreeAndTruncate(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 64*1024*1024)
+	img := openImageFile(t, imgPath, false)
+
+	now := time.Now().Truncate(time.Second)
+	bs := uint64(img.BlockSize())
+	f, _, err := img.CreateRegularFile(RootIno, "deep_extents.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+
+	// Write 1,500 disjoint 1-block extents at even logical blocks (0, 2, 4, ...).
+	// A 4 KiB extent leaf holds 340 extents and root holds 4 indices (1,360 leaves
+	// max at depth 1), so 1,500 disjoint extents forces depth 0 -> 1 -> 2!
+	const numExtents = 1500
+	blkData := make([]byte, bs)
+	for i := 0; i < numExtents; i++ {
+		lblock := uint64(i * 2)
+		binary.LittleEndian.PutUint32(blkData[0:4], uint32(i+1))
+		binary.LittleEndian.PutUint32(blkData[bs-4:bs], uint32(i+1)^0xA5A55A5A)
+		if _, err := img.WriteData(f.Ino, lblock*bs, blkData, now); err != nil {
+			t.Fatalf("WriteData(extent %d): %v", i, err)
+		}
+	}
+
+	di, err := img.ReadInode(f.Ino)
+	if err != nil {
+		t.Fatalf("ReadInode: %v", err)
+	}
+	hdr, err := parseExtentHeader(di.Block[:])
+	if err != nil {
+		t.Fatalf("parseExtentHeader: %v", err)
+	}
+	if hdr.depth < 2 {
+		t.Fatalf("expected extent tree depth >= 2 for %d disjoint extents, got %d", numExtents, hdr.depth)
+	}
+
+	// Verify reads of written extents and intervening holes.
+	got := make([]byte, bs)
+	for i := 0; i < numExtents; i += 37 {
+		lblock := uint64(i * 2)
+		n, err := img.ReadData(f.Ino, lblock*bs, got)
+		if err != nil || n != int(bs) {
+			t.Fatalf("ReadData(%d): n=%d err=%v", i, n, err)
+		}
+		if binary.LittleEndian.Uint32(got[0:4]) != uint32(i+1) || binary.LittleEndian.Uint32(got[bs-4:bs]) != uint32(i+1)^0xA5A55A5A {
+			t.Fatalf("data mismatch at extent %d", i)
+		}
+		// Odd block should be a zero hole.
+		n, err = img.ReadData(f.Ino, (lblock+1)*bs, got)
+		if err != nil && err != io.EOF {
+			t.Fatalf("ReadData(hole %d): %v", i, err)
+		}
+		for _, b := range got[:n] {
+			if b != 0 {
+				t.Fatalf("non-zero byte in hole after extent %d", i)
+			}
+		}
+	}
+
+	// Truncate halfway through the depth-2 tree and verify e2fsck clean.
+	halfSize := uint64(750*2) * bs
+	if err := img.Truncate(f.Ino, halfSize, now); err != nil {
+		t.Fatalf("Truncate(half): %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close after half truncate: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+
+	// Reopen, verify surviving extent 749, then truncate to 0 and re-verify e2fsck.
+	img2 := openImageFile(t, imgPath, false)
+	if n, err := img2.ReadData(f.Ino, uint64(749*2)*bs, got); err != nil || n != int(bs) || binary.LittleEndian.Uint32(got[0:4]) != 750 {
+		t.Fatalf("post-truncate ReadData(749): n=%d err=%v val=%d", n, err, binary.LittleEndian.Uint32(got[0:4]))
+	}
+	if err := img2.Truncate(f.Ino, 0, now); err != nil {
+		t.Fatalf("Truncate(0): %v", err)
+	}
+	if err := img2.Close(); err != nil {
+		t.Fatalf("Close after zero truncate: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
+func TestUnwrittenExtentConversion(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	img := openImageFile(t, imgPath, false)
+
+	now := time.Now().Truncate(time.Second)
+	bs := uint64(img.BlockSize())
+	f, _, err := img.CreateRegularFile(RootIno, "falloc.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+
+	// Preallocate a 10-block unwritten extent [0..10) with non-zero garbage on
+	// disk to verify reads return zeros and partial-edge conversion zeroes edges.
+	img.lockForMutation(true)
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		img.mu.Unlock()
+		t.Fatalf("beginOpTxLocked: %v", err)
+	}
+	opErr := setupUnwrittenExtentLocked(img, f.Ino, 10, bs)
+	if err := img.finishOpTxAndUnlock(tx, opErr); err != nil {
+		t.Fatalf("setup unwritten extent: %v", err)
+	}
+
+	// Reading unwritten extent must return all zeros.
+	full := make([]byte, 10*bs)
+	if n, err := img.ReadData(f.Ino, 0, full); err != nil || n != len(full) {
+		t.Fatalf("ReadData(unwritten): n=%d err=%v", n, err)
+	}
+	for i, b := range full {
+		if b != 0 {
+			t.Fatalf("unwritten byte %d = 0x%x, want 0", i, b)
+		}
+	}
+
+	// Write 4096 bytes starting at offset 3*bs + 512 (splitting into leading
+	// unwritten [0..3), written [3..5), trailing unwritten [5..10) with partial
+	// zeroed edges in block 3 [0..512) and block 4 [512..4096)).
+	payload := bytes.Repeat([]byte{0x5A}, int(bs))
+	writeOff := 3*bs + 512
+	if _, err := img.WriteData(f.Ino, writeOff, payload, now); err != nil {
+		t.Fatalf("WriteData over unwritten extent: %v", err)
+	}
+	if n, err := img.ReadData(f.Ino, 0, full); err != nil || n != len(full) {
+		t.Fatalf("ReadData(post-convert): n=%d err=%v", n, err)
+	}
+	for i := uint64(0); i < 10*bs; i++ {
+		want := byte(0)
+		if i >= writeOff && i < writeOff+uint64(len(payload)) {
+			want = 0x5A
+		}
+		if full[i] != want {
+			t.Fatalf("byte %d = 0x%x, want 0x%x", i, full[i], want)
+		}
+	}
+
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
+func TestExternalXattrBlockAndFree(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	img := openImageFile(t, imgPath, false)
+
+	now := time.Now().Truncate(time.Second)
+	f, _, err := img.CreateRegularFile(RootIno, "xattr.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	baseFree := img.SuperBlock().FreeBlocksCount
+
+	// Inline xattr fits in ibody.
+	if err := img.SetXattr(f.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
+		t.Fatalf("SetXattr(inline): %v", err)
+	}
+	// Large 2,500-byte xattr spills to external xattr block (i_file_acl).
+	bigVal := strings.Repeat("X", 2500)
+	if err := img.SetXattr(f.Ino, "user.big", bigVal, linux.XATTR_CREATE, now); err != nil {
+		t.Fatalf("SetXattr(big): %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		if err := img.SetXattr(f.Ino, fmt.Sprintf("user.k%d", i), fmt.Sprintf("val-%d", i), 0, now); err != nil {
+			t.Fatalf("SetXattr(k%d): %v", i, err)
+		}
+	}
+
+	di, err := img.ReadInode(f.Ino)
+	if err != nil {
+		t.Fatalf("ReadInode: %v", err)
+	}
+	if di.FileACL == 0 {
+		t.Fatalf("expected non-zero i_file_acl after large xattr")
+	}
+	gotBig, err := img.GetXattr(f.Ino, "user.big")
+	if err != nil || gotBig != bigVal {
+		t.Fatalf("GetXattr(user.big): len=%d err=%v", len(gotBig), err)
+	}
+	names, err := img.ListXattr(f.Ino)
+	if err != nil || len(names) != 10 {
+		t.Fatalf("ListXattr = %v (err=%v), want 10 attrs", names, err)
+	}
+	// Replace existing external xattr with a different value.
+	bigVal2 := strings.Repeat("Y", 2600)
+	if err := img.SetXattr(f.Ino, "user.big", bigVal2, linux.XATTR_REPLACE, now); err != nil {
+		t.Fatalf("SetXattr(replace big): %v", err)
+	}
+
+	// Verify e2fsck approves external xattr block hash, checksum, and i_blocks.
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+
+	// Reopen, verify value survived, remove all external xattrs (should free
+	// i_file_acl), and test FreeInode freeing an external xattr block directly.
+	img2 := openImageFile(t, imgPath, false)
+	if v, err := img2.GetXattr(f.Ino, "user.big"); err != nil || v != bigVal2 {
+		t.Fatalf("post-remount GetXattr(user.big): len=%d err=%v", len(v), err)
+	}
+	if err := img2.RemoveXattr(f.Ino, "user.big", now); err != nil {
+		t.Fatalf("RemoveXattr(user.big): %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		if err := img2.RemoveXattr(f.Ino, fmt.Sprintf("user.k%d", i), now); err != nil {
+			t.Fatalf("RemoveXattr(k%d): %v", i, err)
+		}
+	}
+	di2, err := img2.ReadInode(f.Ino)
+	if err != nil {
+		t.Fatalf("ReadInode after remove: %v", err)
+	}
+	if di2.FileACL != 0 {
+		t.Fatalf("expected i_file_acl == 0 after removing all external xattrs, got %d", di2.FileACL)
+	}
+
+	// Create a second file with an external xattr block and unlink+free it.
+	f2, _, err := img2.CreateRegularFile(RootIno, "xattr_del.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(xattr_del): %v", err)
+	}
+	if err := img2.SetXattr(f2.Ino, "user.payload", bigVal, 0, now); err != nil {
+		t.Fatalf("SetXattr(xattr_del): %v", err)
+	}
+	if _, _, _, err := img2.Unlink(RootIno, "xattr_del.bin", true, now); err != nil {
+		t.Fatalf("Unlink(xattr_del): %v", err)
+	}
+	if gotFree := img2.SuperBlock().FreeBlocksCount; gotFree != baseFree {
+		t.Fatalf("FreeBlocksCount = %d, want %d (external xattr block leaked)", gotFree, baseFree)
+	}
+	if err := img2.Close(); err != nil {
+		t.Fatalf("Close2: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
+func TestSparsePunchHoleReclaimsHostDisk(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 32*1024*1024)
+	img := openImageFile(t, imgPath, false)
+
+	now := time.Now().Truncate(time.Second)
+	f, _, err := img.CreateRegularFile(RootIno, "reclaim.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	data := bytes.Repeat([]byte{0x42}, 8*1024*1024)
+	if _, err := img.WriteData(f.Ino, 0, data, now); err != nil {
+		t.Fatalf("WriteData(8MiB): %v", err)
+	}
+	if err := img.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	var stBefore unix.Stat_t
+	if err := unix.Stat(imgPath, &stBefore); err != nil {
+		t.Fatalf("Stat before unlink: %v", err)
+	}
+
+	if _, _, _, err := img.Unlink(RootIno, "reclaim.bin", true, now); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	if err := img.Commit(); err != nil {
+		t.Fatalf("Commit after unlink: %v", err)
+	}
+	var stAfter unix.Stat_t
+	if err := unix.Stat(imgPath, &stAfter); err != nil {
+		t.Fatalf("Stat after unlink: %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+
+	// On host filesystems supporting FALLOC_FL_PUNCH_HOLE (ext4/xfs/tmpfs/btrfs),
+	// host allocated bytes should drop by roughly the 8 MiB file size.
+	if fdev, ok := img.dev.(*FileDevice); ok && !fdev.punchUnsupported.Load() {
+		reclaimedBytes := (stBefore.Blocks - stAfter.Blocks) * 512
+		if reclaimedBytes < 6*1024*1024 {
+			t.Fatalf("expected >= 6 MiB host disk reclaimed by PUNCH_HOLE, got %d bytes (before=%d after=%d blocks)",
+				reclaimedBytes, stBefore.Blocks, stAfter.Blocks)
+		}
+	}
+}
+
+// +checklocks:img.mu
+func setupUnwrittenExtentLocked(img *Image, ino uint32, blocks uint32, bs uint64) error {
+	di, err := img.readInodeLocked(ino)
+	if err != nil {
+		return err
+	}
+	phys, got, err := img.allocContiguousBlocksLocked(0, blocks, false, false)
+	if err != nil || got != blocks {
+		return fmt.Errorf("alloc %d contiguous blocks: got=%d err=%v", blocks, got, err)
+	}
+	garbage := bytes.Repeat([]byte{0xEE}, int(uint64(blocks)*bs))
+	if _, err := img.dev.WriteAt(garbage, int64(phys*bs)); err != nil {
+		return err
+	}
+	addedMeta, err := img.insertUnwrittenExtentInTreeLocked(di, 0, phys, blocks)
+	if err != nil {
+		return err
+	}
+	di.AddFSBlocks(uint64(blocks)+addedMeta, img.sb.BlockSize)
+	di.Size = uint64(blocks) * bs
+	return img.writeInodeLocked(di)
+}
+
+func TestHTreeTwoLevelPromotion(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 128*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		t.Fatalf("NewFileDevice: %v", err)
+	}
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode: CommitModeBatched,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		dev.Close()
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	dir, _, err := img.CreateDir(RootIno, "twolevel", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	// Use 240-byte filenames (16 entries/4KiB leaf) so ~6,500 hard links to a
+	// single target exceed dx_root's 507-leaf cap and promote indirect_levels 0->1.
+	target, _, err := img.CreateRegularFile(RootIno, "target", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	pad := strings.Repeat("p", 230)
+	const total = 6500
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("e%05d_%s", i, pad)
+		if _, _, err := img.Link(dir.Ino, name, target.Ino, now); err != nil {
+			t.Fatalf("Link(%d): %v", i, err)
+		}
+	}
+
+	// Verify indirect_levels == 1 in dx_root block 0.
+	img.mu.Lock()
+	di, err := img.readInodeLocked(dir.Ino)
+	if err != nil {
+		img.mu.Unlock()
+		t.Fatalf("readInodeLocked: %v", err)
+	}
+	_, _, indirect, _, err := img.dxProbeLocked(di, fmt.Sprintf("e%05d_%s", total-1, pad))
+	img.mu.Unlock()
+	if err != nil {
+		t.Fatalf("dxProbeLocked: %v", err)
+	}
+	if indirect != 1 {
+		t.Fatalf("expected 2-level HTree (indirect_levels=1), got %d", indirect)
+	}
+
+	// Spot-check lookups across the 2-level tree and unlink a few entries.
+	for _, idx := range []int{0, 1, 1234, 3456, 5678, total - 1} {
+		name := fmt.Sprintf("e%05d_%s", idx, pad)
+		ent, err := img.Lookup(dir.Ino, name)
+		if err != nil || ent.Ino != target.Ino {
+			t.Fatalf("Lookup(%d) = (%+v, %v), want ino=%d", idx, ent, err, target.Ino)
+		}
+	}
+	if _, _, _, err := img.Unlink(dir.Ino, fmt.Sprintf("e%05d_%s", 3456, pad), false, now); err != nil {
+		t.Fatalf("Unlink in 2-level HTree: %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
 }

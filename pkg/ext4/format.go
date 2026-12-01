@@ -173,7 +173,7 @@ func FormatDevice(dev BlockDevice, opts FormatOptions) error {
 		FirstIno:        GoodOldFirstIno,
 		InodeSize:       formatInodeSize,
 		DescSize:        formatDescSize,
-		FeatureCompat:   CompatHasJournal | CompatExtAttr,
+		FeatureCompat:   CompatHasJournal | CompatExtAttr | CompatDirIndex,
 		FeatureIncompat: IncompatFiletype | IncompatExtents | Incompat64Bit | IncompatFlexBG | IncompatCsumSeed,
 		FeatureROCompat: ROCompatSparseSuper | ROCompatLargeFile | ROCompatHugeFile | ROCompatDirNlink | ROCompatExtraISize | ROCompatMetadataCsum,
 		UUID:            fsUUID,
