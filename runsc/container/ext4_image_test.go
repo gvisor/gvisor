@@ -134,14 +134,45 @@ func TestOpenOrFormatExt4ImageInDir(t *testing.T) {
 	}
 	fReopen.Close()
 
-	// Symlink directory must be rejected (O_NOFOLLOW).
+	// Symlink directory (with and without trailing slash) must be rejected (O_NOFOLLOW).
 	symDir := filepath.Join(t.TempDir(), "symdir")
 	if err := os.Symlink(dir, symDir); err != nil {
 		t.Fatalf("Symlink: %v", err)
 	}
-	if fSym, err := c1.openOrFormatExt4ImageInDir(symDir, "16M"); err == nil {
-		fSym.Close()
-		t.Fatalf("expected symlink ext4-dir to be rejected")
+	for _, candidate := range []string{symDir, symDir + "/"} {
+		if fSym, err := c1.openOrFormatExt4ImageInDir(candidate, "16M"); err == nil {
+			fSym.Close()
+			t.Fatalf("expected symlink ext4-dir %q to be rejected", candidate)
+		}
+	}
+
+	// Hard-linked pre-created file must be rejected (st.Nlink != 1).
+	hlTarget := filepath.Join(dir, "hardlink-target")
+	if err := os.WriteFile(hlTarget, nil, 0600); err != nil {
+		t.Fatalf("WriteFile(hardlink-target): %v", err)
+	}
+	hlName := filepath.Join(dir, ".gvisor.ext4.ctr-hl")
+	if err := os.Link(hlTarget, hlName); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	cHL := Container{ID: "ctr-hl"}
+	if fHL, err := cHL.openOrFormatExt4ImageInDir(dir, "16M"); err == nil {
+		fHL.Close()
+		t.Fatalf("expected hard-linked ext4-dir image to be rejected")
+	}
+
+	// Pre-created overly permissive (0644) file in ext4-dir must be rejected.
+	permPath := filepath.Join(dir, ".gvisor.ext4.ctr-perm")
+	if err := os.WriteFile(permPath, nil, 0644); err != nil {
+		t.Fatalf("WriteFile(ctr-perm): %v", err)
+	}
+	if err := os.Chmod(permPath, 0644); err != nil {
+		t.Fatalf("Chmod(ctr-perm): %v", err)
+	}
+	cPerm := Container{ID: "ctr-perm"}
+	if fPerm, err := cPerm.openOrFormatExt4ImageInDir(dir, "16M"); err == nil {
+		fPerm.Close()
+		t.Fatalf("expected 0644 pre-created ext4-dir image to be rejected")
 	}
 
 	// Traversal or empty container ID must be rejected.

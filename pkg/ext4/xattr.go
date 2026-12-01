@@ -227,15 +227,24 @@ func xattrBlockHash(hashes []uint32) uint32 {
 }
 
 // parseExternalXattrsLocked reads and validates the external xattr block
-// pointed to by di.FileACL, returning its entries and h_refcount.
+// pointed to by di.FileACL, returning its entries and h_refcount. If keepRaw is
+// false, the temporary block buffer is returned to img.blkPool and nil is returned
+// for the raw slice.
 //
 // +checklocksread:img.mu
-func (img *Image) parseExternalXattrsLocked(di *DiskInode) ([]xattrEntry, uint32, []byte, error) {
+func (img *Image) parseExternalXattrsLocked(di *DiskInode, keepRaw bool) ([]xattrEntry, uint32, []byte, error) {
 	if di.FileACL == 0 {
 		return nil, 0, nil, nil
 	}
 	bs := int(img.sb.BlockSize)
-	buf := make([]byte, bs)
+	var buf []byte
+	if keepRaw {
+		buf = make([]byte, bs)
+	} else {
+		bp := img.getBlockBuf()
+		defer img.putBlockBuf(bp)
+		buf = *bp
+	}
 	if err := img.readMetaBlockLocked(di.FileACL, buf); err != nil {
 		return nil, 0, nil, err
 	}
@@ -291,6 +300,9 @@ func (img *Image) parseExternalXattrsLocked(di *DiskInode) ([]xattrEntry, uint32
 			value:  val,
 		})
 		off += entrySize
+	}
+	if !keepRaw {
+		return out, refcount, nil, nil
 	}
 	return out, refcount, buf, nil
 }
@@ -367,7 +379,7 @@ func (img *Image) freeExternalXattrBlockLocked(di *DiskInode) error {
 		return nil
 	}
 	blk := di.FileACL
-	_, refcount, raw, err := img.parseExternalXattrsLocked(di)
+	_, refcount, raw, err := img.parseExternalXattrsLocked(di, true /* keepRaw */)
 	if err != nil {
 		return err
 	}
@@ -412,7 +424,7 @@ func (img *Image) GetXattr(ino uint32, name string) (string, error) {
 		}
 	}
 	if di.FileACL != 0 {
-		extAttrs, _, _, err := img.parseExternalXattrsLocked(di)
+		extAttrs, _, _, err := img.parseExternalXattrsLocked(di, false /* keepRaw */)
 		if err != nil {
 			return "", err
 		}
@@ -439,7 +451,7 @@ func (img *Image) ListXattr(ino uint32) ([]string, error) {
 	}
 	var extAttrs []xattrEntry
 	if di.FileACL != 0 {
-		extAttrs, _, _, err = img.parseExternalXattrsLocked(di)
+		extAttrs, _, _, err = img.parseExternalXattrsLocked(di, false /* keepRaw */)
 		if err != nil {
 			return nil, err
 		}
@@ -547,7 +559,7 @@ func (img *Image) setXattrLocked(ino uint32, idx uint8, suffix, value string, fl
 	if err != nil {
 		return err
 	}
-	extAttrs, extRef, extRaw, err := img.parseExternalXattrsLocked(di)
+	extAttrs, extRef, extRaw, err := img.parseExternalXattrsLocked(di, true /* keepRaw */)
 	if err != nil {
 		return err
 	}
@@ -632,7 +644,7 @@ func (img *Image) removeXattrLocked(ino uint32, idx uint8, suffix string, now ti
 		return img.writeInodeLocked(di)
 	}
 	if di.FileACL != 0 {
-		extAttrs, extRef, extRaw, err := img.parseExternalXattrsLocked(di)
+		extAttrs, extRef, extRaw, err := img.parseExternalXattrsLocked(di, true /* keepRaw */)
 		if err != nil {
 			return err
 		}

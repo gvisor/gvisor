@@ -29,7 +29,7 @@ Container Syscalls
   - 64-bit ext4 superblock, 32/64-bit group descriptor tables, 128/256-byte inodes, nanosecond timestamps, exact Linux `ext4_chksum` CRC32C (`metadata_csum` + `csum_seed`).
   - **JBD2 `CSUM_V3` circular journal** (inode 8): big-endian superblock (`s_checksum` at `0xFC`), descriptor blocks (`JBD2_FLAG_ESCAPE`), revoke blocks, commit blocks, `data=ordered` write barriers, `CommitModeBatched` / `CommitModePerOp`, `SyncModeNoFsync` (sentry-crash durability via host page cache) / `SyncModeFsync` (host power-loss durability), O(1) uncheckpointed lookup, **shadow/frozen JBD2 commit buffers** (journal and pre-commit checkpoint I/O execute under `commitMu` without holding `img.mu`), lazy batched checkpointing, background commit ticker + immediate batch-wakeup channel (`MaxBatchBlocks` default 256), and mount-time `INCOMPAT_RECOVER` replay. Byte-for-byte compatible with host `e2fsck -p -E journal_only` and `e2fsck -fn`.
   - **On-disk orphan inode list (`orphan.go`):** `s_last_orphan` / `i_dtime` chain for open-unlinked inodes, reclaimed on mount by both gVisor and host `e2fsck -p` (with `SkipOrphanRecovery` for checkpoint restore where open-unlinked inodes stay live).
-  - **Concurrent read paths & bounded metadata buffer cache (`bufcache.go`, `fs.go`):** Lock hierarchy `commitMu -> mu (sync.RWMutex) -> bufCache.mu`, allowing concurrent `ReadData`/`Lookup`/`ReadDir`/`ReadInode`/`Readlink`/`GetXattr`/`ListXattr` readers with pooled per-read scratch buffers and a thread-safe zero-alloc-on-hit intrusive LRU cache of clean metadata blocks.
+  - **Concurrent read paths & bounded metadata buffer cache (`bufcache.go`, `fs.go`):** Lock hierarchy `commitMu -> mu (sync.RWMutex) -> bufCache.shards[i].mu` (16 LRU shards), allowing concurrent `ReadData`/`Lookup`/`ReadDir`/`ReadInode`/`Readlink`/`GetXattr`/`ListXattr` readers with pooled per-read scratch buffers (`blkPool`) and a thread-safe zero-alloc-on-hit intrusive LRU cache of clean metadata blocks.
   - **Overlay & scale primitives (`htree.go`, `dir.go`, `extent.go`, `xattr.go`, `device.go`):**
     - `mknod(S_IFCHR, 0, 0)` whiteouts and inline ibody xattrs (`trusted.overlay.opaque="y"` with zero extra blocks) **plus external xattr blocks (`i_file_acl`)** with Linux `e_hash`/`h_hash`/`h_checksum`, CoW when `h_refcount > 1`, and reclamation on removal/inode free.
     - **HTree indexed directories (`dir_index`):** Linux `ext4fs_dirhash` (Half-MD4, TEA, Legacy, signed & unsigned), `dx_root`/`dx_node` (`indirect_levels` 0–1, up to ~25M entries), `dx_tail` CRC32C checksums, automatic linear→HTree promotion, leaf & interior splits, and collision-chain traversal.
@@ -39,11 +39,11 @@ Container Syscalls
 - **VFS2 sentry driver (`pkg/sentry/fsimpl/ext4/`):**
   - Mount options: `ifd=<fd>[,ro][,commit=perop|batched][,sync=nofsync|fsync][,page_cache_pages=N][,dentry_cache_size=N]`.
   - Unified, bounded `pgalloc.MemoryFile` page cache (default `16384` pages = 64 MiB) coherent across `PRead`, `PWrite`, and `Translate` (`mmap`), with close-time writeback, coalesced inode timestamp/metadata updates, and memory-pressure eviction.
-  - **Bounded LRU dentry cache & `DrainDentryCache`:** Intrusive LRU dentry cache (default `4096` cached non-root dentries, configurable via `dentry_cache_size`) evicting unreferenced, unwatched leaf dentries on insertion/lookup and bottom-up via `DrainDentryCache`.
-  - **Checkpoint Save/Restore (`save_restore.go`):** Full `stateify` support (`FilesystemImplSaveRestoreExtension`: `PrepareSave` drains dentry cache, flushes dirty pages, checkpoints JBD2, and drops clean unmapped page-cache pages; `CompleteRestore` reopens the image FD keyed by `UpperResourceID`, validates the ext4 superblock UUID, and preserves open-unlinked inodes via `SkipOrphanRecovery`).
+  - **Bounded LRU dentry cache & `DrainDentryCache`:** `ilist`-backed intrusive LRU dentry cache (default `4096` cached non-root dentries, configurable via `dentry_cache_size`) with constant-bounded eviction scans (`maxEvictScan = 32`) and an O(N) parent-frontier bottom-up `DrainDentryCache`, pinning open FDs, mounts, active inotify watches, and bound Unix domain sockets.
+  - **Checkpoint Save/Restore (`save_restore.go`):** Full `stateify` support (`FilesystemImplSaveRestoreExtension`: `PrepareSave` drains the dentry cache, flushes dirty pages, checkpoints JBD2, drops clean unmapped page-cache pages, and sets `savedFrozen` so non-resume exit teardown preserves open-unlinked inodes on disk; `CompleteRestore` verifies the superblock UUID via `ExpectedUUID` before any journal replay or RW mutation and preserves open-unlinked inodes via `SkipOrphanRecovery`).
 - **`runsc` overlay upper wiring (`runsc/config`, `runsc/specutils`, `runsc/container`, `runsc/boot`):**
-  - `--overlay2=root:ext4=/abs/path/to/upper.ext4[,size=1G]` (explicit image path) and `--overlay2=root:ext4-dir=/abs/dir[,size=1G]` (per-container image `<dir>/.gvisor.ext4.<containerID>`).
-  - Auto-formats empty/new sparse upper images via `ext4.FormatFile`, enforces `O_NOFOLLOW`/`Openat2` (`RESOLVE_BENEATH`/`RESOLVE_NO_SYMLINKS`), `S_IFREG`, and exclusive `flock`, reuses existing images on restart/crash recovery and checkpoint/restore (`configureRestore`), and mounts `ext4` (`commit=batched,sync=nofsync`) as the overlay upper layer.
+  - `--overlay2=root:ext4=/abs/path/to/upper.ext4[,size=1G]` (explicit image path) and `--overlay2=root:ext4-dir=/abs/dir[,size=1G]` (per-container image `<dir>/.gvisor.ext4.<containerID>`; retained across restarts, crash recovery, and checkpoint/restore—callers should use unique container IDs and prune retired images).
+  - Auto-formats empty/new sparse upper images via `ext4.FormatFile`, enforces `path.Clean` + `O_NOFOLLOW`/`Openat2` (`RESOLVE_BENEATH`/`RESOLVE_NO_SYMLINKS`), `S_IFREG`, exclusive `flock`, post-lock `Fstat` (`Nlink == 1`, plus `Uid == euid` and `0600` mode checks for `ext4-dir`), reuses existing images on restart/crash recovery and checkpoint/restore (`configureRestore`), and mounts `ext4` (`commit=batched,sync=nofsync`) as the overlay upper layer.
 
 ---
 
@@ -121,6 +121,7 @@ All ext4 upper images passed host `/sbin/e2fsck -fn` with **0 errors** after eve
 | **VFS Read 4 KiB / 32 KiB (cached)** | — | `423 ns` (9.68 GB/s) / `1,450 ns` (22.6 GB/s) | — |
 | **VFS Stat (depth=1 / depth=8)** | `520 ns` / `1,124 ns` | `414 ns` / `1,183 ns` (0 allocs) | — |
 | **Direct `pkg/ext4` 32 KiB Flush** | — | `20.6 µs` (1.59 GB/s) | `44.8 µs` (731 MB/s) |
+| **Direct `pkg/ext4` Parallel `Lookup` + 4 KiB `ReadData` (1 / 4 CPUs)** | — | `7.76 µs` → `4.58 µs` (**1.69x** scaling) | — |
 | **JBD2 Replay (200 uncheckpointed files)** | — | `0.19 ms` | — |
 
 ---
@@ -156,15 +157,15 @@ Taking this spike from prototype to a production-quality overlay upper layer bre
 ### P2: Concurrency & Lifecycle Integration *(Implemented)*
 
 8. **Finer-grained read concurrency & bounded dentry cache:**
-   - Converted `Image.mu` to `sync.RWMutex` with a dedicated `metaBufferCache.mu` (`commitMu -> mu -> bufCache.mu`) and pooled per-read block buffers (`blkPool`) so `ReadData`, `Lookup`, `ReadDir`, `ReadInode`, `Readlink`, `GetXattr`, `ListXattr`, and `Stats` run concurrently alongside shadow JBD2 commits.
-   - Implemented an intrusive bounded LRU dentry cache (`dentry_cache_size`, default `4096`) and bottom-up `DrainDentryCache` in `pkg/sentry/fsimpl/ext4/`.
+   - Converted `Image.mu` to `sync.RWMutex` with a 16-shard `metaBufferCache` (`commitMu -> mu -> bufCache.shards[i].mu`) and pooled per-read block buffers (`blkPool`) so `ReadData`, `Lookup`, `ReadDir`, `ReadInode`, `Readlink`, `GetXattr`, `ListXattr`, and `Stats` run concurrently alongside shadow JBD2 commits (`1.69x` parallel scaling at 4 CPUs on `BenchmarkConcurrentReadDataAndLookup`).
+   - Implemented an `ilist`-backed bounded LRU dentry cache (`dentry_cache_size`, default `4096`, `maxEvictScan = 32`) and an O(N) parent-frontier bottom-up `DrainDentryCache` in `pkg/sentry/fsimpl/ext4/`, preserving mounts, open FDs, inotify watches, and bound Unix domain sockets.
    - *(Future follow-up: per-block-group allocator locks and per-inode write locks for concurrent mutators.)*
 9. **Save/Restore (`stateify`) & `runsc` Restore Wiring:**
-   - Implemented `vfs.FilesystemImplSaveRestoreExtension` (`PrepareSave`, `BeforeResume`, `CompleteRestore`) and `stateify` serialization for `filesystem`, `inode`, `dentry`, `regularFileFD`, and `directoryFD` in `pkg/sentry/fsimpl/ext4/save_restore.go`.
-   - Wired `UpperResourceID` (`"ext4-upper:" + dst`) into `runsc/boot/vfs.go` mount and `configureRestore` (keeping ext4 upper FDs distinct from lower gofer FDs in `restoreMounts.fdmap`), verifying ext4 superblock UUID on restore and preserving open-unlinked inodes via `SkipOrphanRecovery`.
+   - Implemented `vfs.FilesystemImplSaveRestoreExtension` (`PrepareSave`, `BeforeResume`, `CompleteRestore`) and `stateify` serialization (including lossless `savedTime` timestamps and `savedFrozen` post-checkpoint exit teardown protection) for `filesystem`, `inode`, `dentry`, `regularFileFD`, and `directoryFD` in `pkg/sentry/fsimpl/ext4/save_restore.go`.
+   - Wired distinct `ext4UpperResourceID` (`"ext4-upper:" + dst`) keys into `runsc/boot/vfs.go` mount and `configureRestore`, verifying ext4 superblock UUID via `ExpectedUUID` before any journal replay or RW mutation and preserving open-unlinked inodes via `SkipOrphanRecovery`.
    - *(Future follow-up: `runsc tar rootfs-upper` and `runsc fscheckpoint` interop.)*
 10. **Containerized `runsc` UX & Lifecycle:**
-    - Added `--overlay2=root:ext4-dir=/abs/dir[,size=1G]` storing per-container images at `<dir>/.gvisor.ext4.<containerID>` via `O_NOFOLLOW` + `Openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`), `S_IFREG`, and exclusive `flock`, enabling a single runtime flag across multi-container/multi-sandbox hosts while preserving images across crash/restart and checkpoint/restore. (Rejected in untrusted OCI annotations.)
+    - Added `--overlay2=root:ext4-dir=/abs/dir[,size=1G]` storing per-container images at `<dir>/.gvisor.ext4.<containerID>` via `path.Clean` + `O_NOFOLLOW` + `Openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`), `S_IFREG`, exclusive `flock`, and post-lock `Fstat` (`Nlink == 1`, `Uid == euid`, `0600` mode). Images persist across crash/restart and checkpoint/restore (not unlinked on `runsc delete`; operators should use unique container IDs and garbage-collect retired images). Rejected in untrusted OCI annotations.
 
 ### P3: Hardening & Verification
 
@@ -182,6 +183,6 @@ Taking this spike from prototype to a production-quality overlay upper layer bre
 | **Crash consistency** | Sentry `SIGKILL` (`nofsync`) **or** host power loss (`fsync`) with identical on-disk format. | Sentry `SIGKILL` via host page cache (host crash out of scope). |
 | **Cold-start recovery** | **O(uncheckpointed journal)** — `~100 ms` at 19k files; stays flat at 500k+ files. | **O(all upper metadata)** — `~1.7 s` at 19k files; scales linearly with file count. |
 | **Memory footprint** | **Bounded page, metadata & dentry caches** (configurable metadata buffer cache, 64 MiB default page cache, and bounded LRU dentry cache with `DrainDentryCache`). | **Unbounded metadata in RAM** (all upper inodes/dentries stay in Go heap). |
-| **Steady-state write speed** | `1.33x` (`git clone`) to `2.07x–2.28x` (`tar xf`) of `tmpfs-journal` after P0+P1; P2 concurrency narrows the remaining gap. | **Near-RAM speed** (~2–6% overhead over unjournaled `tmpfs`). |
+| **Steady-state write speed** | `1.33x` (`git clone`) to `2.07x–2.28x` (`tar xf`) of `tmpfs-journal` after P0+P1; per-block-group/per-inode write locks remain a future optimization. | **Near-RAM speed** (~2–6% overhead over unjournaled `tmpfs`). |
 | **Disk image sizing** | Fixed max virtual size (sparse file); automatically reclaims deleted host blocks via post-commit `FALLOC_FL_PUNCH_HOLE`. | Grows dynamically from 0 bytes. |
 | **Host ecosystem interop** | Native Linux ext4 (`mount -o loop`, `e2fsck`, `debugfs`, block snapshots). | Custom `.journal` + filestore format (`runsc` tooling). |

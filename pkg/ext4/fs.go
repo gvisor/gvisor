@@ -16,12 +16,17 @@ package ext4
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sync"
 )
+
+// ErrUUIDMismatch is returned by OpenWithOptions when ExpectedUUID is set and
+// does not match the on-disk superblock UUID (before any RW writes or replay).
+var ErrUUIDMismatch = errors.New("ext4 superblock UUID mismatch")
 
 func errCorrupt(msg string) error {
 	return fmt.Errorf("ext4 corrupt: %s: %w", msg, linuxerr.EUCLEAN)
@@ -56,11 +61,15 @@ type OpenOptions struct {
 	// Zero disables the background ticker (commits happen on MaxBatchBlocks/Commit/Sync/Close).
 	CommitInterval time.Duration
 
-	// SkipOrphanRecovery skips reclaiming s_last_orphan inodes on RW Open.
-	// Used by checkpoint/restore (CompleteRestore) where open-unlinked inodes
-	// remain live in restored in-memory VFS state and will be freed via
-	// FreeInode when their last restored reference closes.
+	// SkipOrphanRecovery skips reclaiming s_last_orphan inodes on RW Open so
+	// callers retaining live references to open-unlinked inodes can reclaim
+	// them later via FreeInode.
 	SkipOrphanRecovery bool
+
+	// ExpectedUUID, if non-nil, requires the on-disk superblock UUID to match
+	// before any journal replay or RW superblock mutation occurs, returning an
+	// error wrapping ErrUUIDMismatch otherwise.
+	ExpectedUUID *[16]byte
 }
 
 // Image represents an open ext4 filesystem image backed by a BlockDevice.
@@ -138,6 +147,9 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 	sb, groups, err := loadSuperAndGroups(dev, opts.ReadOnly)
 	if err != nil {
 		return nil, err
+	}
+	if opts.ExpectedUUID != nil && sb.UUID != *opts.ExpectedUUID {
+		return nil, fmt.Errorf("%w: got %x, want %x", ErrUUIDMismatch, sb.UUID, *opts.ExpectedUUID)
 	}
 
 	img := &Image{

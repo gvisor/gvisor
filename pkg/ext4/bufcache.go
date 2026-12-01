@@ -18,7 +18,10 @@ import "gvisor.dev/gvisor/pkg/sync"
 
 // defaultBufferCacheBlocks is the default metadata buffer cache capacity
 // (2048 blocks = 8 MiB for 4 KiB blocks).
-const defaultBufferCacheBlocks = 2048
+const (
+	defaultBufferCacheBlocks = 2048
+	numBufferCacheShards     = 16 // power of 2
+)
 
 type metaCacheNode struct {
 	blk  uint64
@@ -27,13 +30,7 @@ type metaCacheNode struct {
 	next *metaCacheNode
 }
 
-// metaBufferCache is a thread-safe, bounded, zero-alloc-on-hit intrusive LRU
-// cache of clean on-disk metadata blocks. Dirty/uncheckpointed blocks live in
-// activeTx / runningTx / committingTx / latestUncheckpted maps and update this
-// cache upon checkpoint.
-//
-// Lock order: Image.commitMu -> Image.mu -> metaBufferCache.mu.
-type metaBufferCache struct {
+type metaBufferShard struct {
 	cap       int
 	blockSize uint32
 
@@ -50,115 +47,153 @@ type metaBufferCache struct {
 	misses uint64
 }
 
+// metaBufferCache is a sharded, thread-safe, bounded, zero-alloc-on-hit
+// intrusive LRU cache of clean on-disk metadata blocks. Dirty/uncheckpointed
+// blocks live in activeTx / runningTx / committingTx / latestUncheckpted maps
+// and update this cache upon checkpoint.
+//
+// Lock order: Image.commitMu -> Image.mu -> metaBufferCache.shards[i].mu.
+type metaBufferCache struct {
+	shards [numBufferCacheShards]metaBufferShard
+}
+
 func newMetaBufferCache(capacity int, blockSize uint32) *metaBufferCache {
 	if capacity <= 0 {
 		capacity = defaultBufferCacheBlocks
 	}
-	return &metaBufferCache{
-		cap:       capacity,
-		blockSize: blockSize,
-		entries:   make(map[uint64]*metaCacheNode, min(capacity, 256)),
+	c := &metaBufferCache{}
+	baseCap := capacity / numBufferCacheShards
+	rem := capacity % numBufferCacheShards
+	for i := range c.shards {
+		sc := baseCap
+		if i < rem {
+			sc++
+		}
+		if sc < 1 {
+			sc = 1
+		}
+		c.shards[i] = metaBufferShard{
+			cap:       sc,
+			blockSize: blockSize,
+			entries:   make(map[uint64]*metaCacheNode, min(sc, 32)),
+		}
 	}
+	return c
+}
+
+func (c *metaBufferCache) shard(blk uint64) *metaBufferShard {
+	return &c.shards[blk&(numBufferCacheShards-1)]
 }
 
 func (c *metaBufferCache) get(blk uint64, dst []byte) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	n, ok := c.entries[blk]
+	s := c.shard(blk)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.entries[blk]
 	if !ok {
-		c.misses++
+		s.misses++
 		return false
 	}
-	c.hits++
-	c.moveToFrontLocked(n)
-	copy(dst[:c.blockSize], n.data)
+	s.hits++
+	s.moveToFrontLocked(n)
+	copy(dst[:s.blockSize], n.data)
 	return true
 }
 
 func (c *metaBufferCache) put(blk uint64, src []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if n, ok := c.entries[blk]; ok {
-		copy(n.data, src[:c.blockSize])
-		c.moveToFrontLocked(n)
+	s := c.shard(blk)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n, ok := s.entries[blk]; ok {
+		copy(n.data, src[:s.blockSize])
+		s.moveToFrontLocked(n)
 		return
 	}
 	var n *metaCacheNode
-	if len(c.entries) >= c.cap && c.tail != nil {
+	if len(s.entries) >= s.cap && s.tail != nil {
 		// Reuse the LRU node and its byte slice to avoid allocation.
-		n = c.tail
-		c.unlinkLocked(n)
-		delete(c.entries, n.blk)
+		n = s.tail
+		s.unlinkLocked(n)
+		delete(s.entries, n.blk)
 		n.blk = blk
-		copy(n.data, src[:c.blockSize])
+		copy(n.data, src[:s.blockSize])
 	} else {
 		n = &metaCacheNode{
 			blk:  blk,
-			data: make([]byte, c.blockSize),
+			data: make([]byte, s.blockSize),
 		}
-		copy(n.data, src[:c.blockSize])
+		copy(n.data, src[:s.blockSize])
 	}
-	c.entries[blk] = n
-	c.pushFrontLocked(n)
+	s.entries[blk] = n
+	s.pushFrontLocked(n)
 }
 
 func (c *metaBufferCache) invalidate(blk uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	n, ok := c.entries[blk]
+	s := c.shard(blk)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.entries[blk]
 	if !ok {
 		return
 	}
-	c.unlinkLocked(n)
-	delete(c.entries, blk)
+	s.unlinkLocked(n)
+	delete(s.entries, blk)
 }
 
 func (c *metaBufferCache) clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	clear(c.entries)
-	c.head = nil
-	c.tail = nil
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		clear(s.entries)
+		s.head = nil
+		s.tail = nil
+		s.mu.Unlock()
+	}
 }
 
 func (c *metaBufferCache) stats() (hits, misses uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.hits, c.misses
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		hits += s.hits
+		misses += s.misses
+		s.mu.Unlock()
+	}
+	return hits, misses
 }
 
-// +checklocks:c.mu
-func (c *metaBufferCache) moveToFrontLocked(n *metaCacheNode) {
-	if c.head == n {
+// +checklocks:s.mu
+func (s *metaBufferShard) moveToFrontLocked(n *metaCacheNode) {
+	if s.head == n {
 		return
 	}
-	c.unlinkLocked(n)
-	c.pushFrontLocked(n)
+	s.unlinkLocked(n)
+	s.pushFrontLocked(n)
 }
 
-// +checklocks:c.mu
-func (c *metaBufferCache) pushFrontLocked(n *metaCacheNode) {
+// +checklocks:s.mu
+func (s *metaBufferShard) pushFrontLocked(n *metaCacheNode) {
 	n.prev = nil
-	n.next = c.head
-	if c.head != nil {
-		c.head.prev = n
+	n.next = s.head
+	if s.head != nil {
+		s.head.prev = n
 	} else {
-		c.tail = n
+		s.tail = n
 	}
-	c.head = n
+	s.head = n
 }
 
-// +checklocks:c.mu
-func (c *metaBufferCache) unlinkLocked(n *metaCacheNode) {
+// +checklocks:s.mu
+func (s *metaBufferShard) unlinkLocked(n *metaCacheNode) {
 	if n.prev != nil {
 		n.prev.next = n.next
 	} else {
-		c.head = n.next
+		s.head = n.next
 	}
 	if n.next != nil {
 		n.next.prev = n.prev
 	} else {
-		c.tail = n.prev
+		s.tail = n.prev
 	}
 	n.prev = nil
 	n.next = nil

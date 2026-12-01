@@ -1445,7 +1445,10 @@ const (
 
 	// Ext4DirOverlayPrefix is the prefix for a crash-consistent JBD2-journaled
 	// ext4 overlay upper layer stored as a per-container image file inside a
-	// host directory (<dir>/.gvisor.ext4.<containerID>).
+	// host directory (<dir>/.gvisor.ext4.<containerID>). Images are retained
+	// across container restarts, crash recovery, and checkpoint/restore (not
+	// unlinked on delete); callers should use unique container IDs and garbage-
+	// collect retired images in <dir>.
 	Ext4DirOverlayPrefix = "ext4-dir="
 )
 
@@ -1501,20 +1504,26 @@ func (m OverlayMedium) HostFileDir() string {
 // ext4 image file (explicit path or per-container image in a host directory)
 // as its upper layer.
 func (m OverlayMedium) IsBackedByExt4() bool {
-	return strings.HasPrefix(string(m), Ext4OverlayPrefix) || m.IsBackedByExt4Dir()
+	return m.IsBackedByExt4File() || m.IsBackedByExt4Dir()
+}
+
+// IsBackedByExt4File indicates whether the overlaid mount uses an explicit
+// host ext4 image file path (ext4=<path>).
+func (m OverlayMedium) IsBackedByExt4File() bool {
+	return strings.HasPrefix(string(m), Ext4OverlayPrefix)
 }
 
 // IsBackedByExt4Dir indicates whether the overlaid mount stores a per-container
-// JBD2-journaled ext4 image inside a host directory.
+// JBD2-journaled ext4 image inside a host directory (ext4-dir=<dir>).
 func (m OverlayMedium) IsBackedByExt4Dir() bool {
 	return strings.HasPrefix(string(m), Ext4DirOverlayPrefix)
 }
 
 // Ext4ImagePath returns the host path to the ext4 upper-layer image file.
 //
-// Precondition: strings.HasPrefix(string(m), Ext4OverlayPrefix).
+// Precondition: m.IsBackedByExt4File().
 func (m OverlayMedium) Ext4ImagePath() string {
-	if !strings.HasPrefix(string(m), Ext4OverlayPrefix) {
+	if !m.IsBackedByExt4File() {
 		panic(fmt.Sprintf("ext4 overlay medium = %q does not have %v prefix", m, Ext4OverlayPrefix))
 	}
 	return strings.TrimPrefix(string(m), Ext4OverlayPrefix)

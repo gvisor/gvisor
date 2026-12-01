@@ -16,6 +16,7 @@ package ext4
 
 import (
 	goContext "context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -29,6 +30,33 @@ import (
 )
 
 var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
+
+// savedTime preserves full time.Time precision (including zero values and ext4
+// timestamps past year 2262) without UnixNano int64 overflow.
+//
+// +stateify savable
+type savedTime struct {
+	sec  int64
+	nsec int32
+	zero bool
+}
+
+func toSavedTime(t time.Time) savedTime {
+	if t.IsZero() {
+		return savedTime{zero: true}
+	}
+	return savedTime{
+		sec:  t.Unix(),
+		nsec: int32(t.Nanosecond()),
+	}
+}
+
+func fromSavedTime(s savedTime) time.Time {
+	if s.zero {
+		return time.Time{}
+	}
+	return time.Unix(s.sec, int64(s.nsec))
+}
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
@@ -65,11 +93,17 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 		ino.mapsMu.Unlock()
 		ino.DecRef(ctx)
 	}
+	// Freeze on-disk mutations (such as FreeInode on open-unlinked inodes)
+	// during post-checkpoint exit teardown; cleared by BeforeResume when
+	// resuming the checkpointed sandbox.
+	fs.savedFrozen.Store(true)
 	return nil
 }
 
 // BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
-func (fs *filesystem) BeforeResume(ctx context.Context) {}
+func (fs *filesystem) BeforeResume(ctx context.Context) {
+	fs.savedFrozen.Store(false)
+}
 
 // CompleteRestore implements vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
 func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
@@ -80,6 +114,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	if !ok {
 		return fmt.Errorf("no image FD available for ext4 filesystem with unique ID %+v", fs.iopts.UniqueID)
 	}
+	if fd < 0 {
+		return fmt.Errorf("invalid image FD %d for ext4 filesystem with unique ID %+v", fd, fs.iopts.UniqueID)
+	}
 	// Take ownership of fd so restore cleanup cannot double-close it on later errors.
 	delete(fdmap, fs.iopts.UniqueID)
 
@@ -89,22 +126,21 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		_ = f.Close()
 		return fmt.Errorf("ext4.NewFileDevice on restore: %w", err)
 	}
+	expectedUUID := fs.sbUUID
 	image, err := ext4.OpenWithOptions(dev, ext4.OpenOptions{
 		ReadOnly:           fs.readOnly,
 		CommitMode:         ext4.CommitMode(fs.commitMode),
 		SyncMode:           ext4.SyncMode(fs.syncMode),
 		CommitInterval:     time.Duration(fs.commitIntervalNS),
 		SkipOrphanRecovery: true,
+		ExpectedUUID:       &expectedUUID,
 	})
 	if err != nil {
 		_ = dev.Close()
-		return fmt.Errorf("ext4.OpenWithOptions on restore: %w", err)
-	}
-	if got := image.SuperBlock().UUID; got != fs.sbUUID {
-		_ = image.Close()
-		return vfs.ErrCorruption{
-			Err: fmt.Errorf("ext4 image UUID mismatch on restore: got %x, want %x", got, fs.sbUUID),
+		if errors.Is(err, ext4.ErrUUIDMismatch) {
+			return vfs.ErrCorruption{Err: err}
 		}
+		return fmt.Errorf("ext4.OpenWithOptions on restore: %w", err)
 	}
 	fs.image = image
 	return nil
@@ -125,44 +161,47 @@ func (fs *filesystem) afterLoad(ctx goContext.Context) {
 // +checklocks:fs.mu
 func (fs *filesystem) rebuildLRULocked(d *dentry) {
 	for _, child := range d.childMap {
+		if child == nil || child == fs.root || child.inLRU {
+			continue
+		}
 		fs.lruPushFrontLocked(child)
 		fs.rebuildLRULocked(child)
 	}
 }
 
-func (i *inode) saveAtime() int64 {
+func (i *inode) saveAtime() savedTime {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.atime.UnixNano()
+	return toSavedTime(i.atime)
 }
 
-func (i *inode) loadAtime(_ goContext.Context, ns int64) {
+func (i *inode) loadAtime(_ goContext.Context, s savedTime) {
 	i.mu.Lock()
-	i.atime = time.Unix(0, ns)
+	i.atime = fromSavedTime(s)
 	i.mu.Unlock()
 }
 
-func (i *inode) saveMtime() int64 {
+func (i *inode) saveMtime() savedTime {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.mtime.UnixNano()
+	return toSavedTime(i.mtime)
 }
 
-func (i *inode) loadMtime(_ goContext.Context, ns int64) {
+func (i *inode) loadMtime(_ goContext.Context, s savedTime) {
 	i.mu.Lock()
-	i.mtime = time.Unix(0, ns)
+	i.mtime = fromSavedTime(s)
 	i.mu.Unlock()
 }
 
-func (i *inode) saveCtime() int64 {
+func (i *inode) saveCtime() savedTime {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.ctime.UnixNano()
+	return toSavedTime(i.ctime)
 }
 
-func (i *inode) loadCtime(_ goContext.Context, ns int64) {
+func (i *inode) loadCtime(_ goContext.Context, s savedTime) {
 	i.mu.Lock()
-	i.ctime = time.Unix(0, ns)
+	i.ctime = fromSavedTime(s)
 	i.mu.Unlock()
 }
 

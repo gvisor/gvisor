@@ -856,7 +856,12 @@ func (img *Image) lookupRunLocked(di *DiskInode, lblock, maxBlocks uint32) (phys
 	}
 
 	node := di.Block[:]
-	var blkBuf []byte
+	var blkBufPtr *[]byte
+	defer func() {
+		if blkBufPtr != nil {
+			img.putBlockBuf(blkBufPtr)
+		}
+	}()
 	var expectedDepth uint16
 	for level := 0; level <= maxExtentDepth; level++ {
 		hdr, err := parseExtentHeader(node)
@@ -920,9 +925,10 @@ func (img *Image) lookupRunLocked(di *DiskInode, lblock, maxBlocks uint32) (phys
 		if chosen == nil {
 			return 0, maxBlocks, false, false, nil
 		}
-		if blkBuf == nil {
-			blkBuf = make([]byte, img.sb.BlockSize)
+		if blkBufPtr == nil {
+			blkBufPtr = img.getBlockBuf()
 		}
+		blkBuf := *blkBufPtr
 		if err := img.readMetaBlockLocked(chosen.leaf, blkBuf); err != nil {
 			return 0, 0, false, false, err
 		}

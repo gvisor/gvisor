@@ -224,28 +224,64 @@ func (fs *filesystem) resolve(ctx context.Context, rp *vfs.ResolvingPath) (*dent
 }
 
 // DrainDentryCache implements vfs.FilesystemImpl.DrainDentryCache.
-// It iteratively evicts all clean, unreferenced, unmounted, unwatched cached
-// dentries bottom-up (dropping references outside fs.mu between passes).
+// It evicts all clean, unreferenced, unwatched, non-socket cached dentries
+// bottom-up in O(N) time using a parent-frontier walk bounded by tree depth
+// (dropping references outside fs.mu between levels so it cannot livelock under
+// concurrent lookups).
 func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
-	for {
-		var toDrop []*dentry
-		fs.mu.Lock()
-		for cur := fs.lruTail; cur != nil; {
-			prev := cur.lruPrev
-			if fs.isEvictableLocked(cur) {
-				parent := cur.parent.Load()
-				fs.lruRemoveLocked(cur)
-				delete(parent.childMap, cur.name)
-				toDrop = append(toDrop, cur)
+	var toDrop []*dentry
+	var candidates []*dentry
+	seen := make(map[*dentry]struct{})
+
+	fs.mu.Lock()
+	for cur := fs.lru.Back(); cur != nil; {
+		prev := cur.Prev()
+		if fs.isEvictableLocked(cur) {
+			parent := cur.parent.Load()
+			fs.lruRemoveLocked(cur)
+			delete(parent.childMap, cur.name)
+			toDrop = append(toDrop, cur)
+			if parent != fs.root {
+				if _, ok := seen[parent]; !ok {
+					seen[parent] = struct{}{}
+					candidates = append(candidates, parent)
+				}
 			}
-			cur = prev
+		}
+		cur = prev
+	}
+	fs.mu.Unlock()
+	dropDentries(ctx, toDrop)
+
+	for len(candidates) > 0 {
+		toDrop = toDrop[:0]
+		var nextCandidates []*dentry
+		clear(seen)
+
+		fs.mu.Lock()
+		for _, p := range candidates {
+			if !p.inLRU || !fs.isEvictableLocked(p) {
+				continue
+			}
+			parent := p.parent.Load()
+			fs.lruRemoveLocked(p)
+			delete(parent.childMap, p.name)
+			toDrop = append(toDrop, p)
+			if parent != fs.root {
+				if _, ok := seen[parent]; !ok {
+					seen[parent] = struct{}{}
+					nextCandidates = append(nextCandidates, parent)
+				}
+			}
 		}
 		fs.mu.Unlock()
 		if len(toDrop) == 0 {
 			return nil
 		}
 		dropDentries(ctx, toDrop)
+		candidates = nextCandidates
 	}
+	return nil
 }
 
 // Sync implements vfs.FilesystemImpl.Sync.

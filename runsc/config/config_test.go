@@ -1458,15 +1458,15 @@ func TestOverlay2Ext4(t *testing.T) {
 				t.Fatalf("expected IsBackedByExt4() == true")
 			}
 			if tc.wantDir != "" {
-				if !ovl.Medium().IsBackedByExt4Dir() {
-					t.Fatalf("expected IsBackedByExt4Dir() == true")
+				if !ovl.Medium().IsBackedByExt4Dir() || ovl.Medium().IsBackedByExt4File() {
+					t.Fatalf("expected IsBackedByExt4Dir()==true && IsBackedByExt4File()==false")
 				}
 				if got := ovl.Medium().Ext4ImageDir(); got != tc.wantDir {
 					t.Errorf("Ext4ImageDir() = %q, want %q", got, tc.wantDir)
 				}
 			} else {
-				if ovl.Medium().IsBackedByExt4Dir() {
-					t.Fatalf("expected IsBackedByExt4Dir() == false")
+				if ovl.Medium().IsBackedByExt4Dir() || !ovl.Medium().IsBackedByExt4File() {
+					t.Fatalf("expected IsBackedByExt4File()==true && IsBackedByExt4Dir()==false")
 				}
 				if got := ovl.Medium().Ext4ImagePath(); got != tc.wantImg {
 					t.Errorf("Ext4ImagePath() = %q, want %q", got, tc.wantImg)

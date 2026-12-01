@@ -788,8 +788,8 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		upperOpts.GetFilesystemOptions = vfs.GetFilesystemOptions{
 			InternalMount: true,
 			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync", filestoreFD.Release()),
-			InternalData: &ext4.FilesystemOpts{
-				UniqueID: ext4.UpperResourceID(c.containerName, dst),
+			InternalData: ext4.FilesystemOpts{
+				UniqueID: ext4UpperResourceID(c.containerName, dst),
 			},
 		}
 		upper, err = c.l.k.VFS().MountDisconnected(ctx, creds, "" /* source */, ext4.Name, &upperOpts)
@@ -1945,6 +1945,16 @@ func (c *containerMounter) makeMountPoint(
 	return nil
 }
 
+// ext4UpperResourceID returns a checkpoint.ResourceID for an ext4 overlay upper
+// layer that stays distinct from the lower gofer mount's key in
+// restoreMounts.fdmap.
+func ext4UpperResourceID(containerName, dst string) checkpoint.ResourceID {
+	return checkpoint.ResourceID{
+		ContainerName: containerName,
+		Path:          "ext4-upper:" + dst,
+	}
+}
+
 // configureRestore returns an updated context.Context including filesystem
 // state used by restore defined by conf.
 func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
@@ -1955,7 +1965,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 
 	if rootfsConf := c.goferMountConfs[0]; rootfsConf.IsFilestorePresent() {
 		if rootfsConf.IsExt4Overlay() {
-			ext4Key := ext4.UpperResourceID(c.containerName, "/")
+			ext4Key := ext4UpperResourceID(c.containerName, "/")
 			restoreMnts.fdmap[ext4Key] = c.goferFilestoreFDs.remove()
 		} else {
 			mf, loaded, err := createPrivateMemoryFile(c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore"), rootKey, c.containerID, c.l.fsRestore)
@@ -1998,7 +2008,7 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 		}
 		if submount.filestoreFD != nil {
 			if submount.goferMountConf.IsExt4Overlay() {
-				ext4Key := ext4.UpperResourceID(c.containerName, submount.mount.Destination)
+				ext4Key := ext4UpperResourceID(c.containerName, submount.mount.Destination)
 				restoreMnts.fdmap[ext4Key] = submount.filestoreFD.Release()
 			} else {
 				mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore)

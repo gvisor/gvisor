@@ -134,7 +134,9 @@ func (img *Image) ReadDir(dirIno uint32) ([]DirEntry, error) {
 func (img *Image) readDirLocked(dir *DiskInode) ([]DirEntry, error) {
 	bs := int(img.sb.BlockSize)
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
-	buf := make([]byte, bs)
+	bp := img.getBlockBuf()
+	defer img.putBlockBuf(bp)
+	buf := *bp
 	var entries []DirEntry
 
 	for lblock := uint32(0); lblock < numBlocks; lblock++ {
@@ -198,7 +200,9 @@ func (img *Image) lookupInDirLocked(dir *DiskInode, name string) (DirEntry, erro
 	}
 	bs := int(img.sb.BlockSize)
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
-	buf := make([]byte, bs)
+	bp := img.getBlockBuf()
+	defer img.putBlockBuf(bp)
+	buf := *bp
 
 	for lblock := uint32(0); lblock < numBlocks; lblock++ {
 		phys, ok, err := img.lookupBlockLocked(dir, lblock)

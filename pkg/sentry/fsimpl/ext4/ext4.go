@@ -73,8 +73,8 @@ const (
 	defaultMaxCachedDentries = 4096
 )
 
-// FilesystemOpts may be passed as vfs.GetFilesystemOptions.InternalData to
-// FilesystemType.GetFilesystem.
+// FilesystemOpts may be passed by value as vfs.GetFilesystemOptions.InternalData
+// to FilesystemType.GetFilesystem.
 //
 // +stateify savable
 type FilesystemOpts struct {
@@ -82,16 +82,6 @@ type FilesystemOpts struct {
 	// restore so CompleteRestore can retrieve the reopened image FD from
 	// vfs.RestoreFilesystemFDMapFromContext.
 	UniqueID checkpoint.ResourceID
-}
-
-// UpperResourceID returns the checkpoint.ResourceID used for an ext4 overlay
-// upper layer mounted at dst in containerName. The "ext4-upper:" prefix keeps
-// the key distinct from the lower gofer mount's FD entry in restoreMounts.fdmap.
-func UpperResourceID(containerName, dst string) checkpoint.ResourceID {
-	return checkpoint.ResourceID{
-		ContainerName: containerName,
-		Path:          "ext4-upper:" + dst,
-	}
 }
 
 // FilesystemType implements vfs.FilesystemType.
@@ -195,8 +185,8 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 
 	var iopts FilesystemOpts
 	if opts.InternalData != nil {
-		if d, ok := opts.InternalData.(*FilesystemOpts); ok {
-			iopts = *d
+		if d, ok := opts.InternalData.(FilesystemOpts); ok {
+			iopts = d
 		} else {
 			ctx.Warningf("ext4.GetFilesystem: invalid InternalData type %T", opts.InternalData)
 			return nil, nil, linuxerr.EINVAL
@@ -311,13 +301,16 @@ type filesystem struct {
 	dying        map[uint32]struct{} `state:"nosave"`
 	teardownCond sync.Cond           `state:"nosave"`
 
-	// Bounded intrusive LRU of cached non-root dentries (head=MRU, tail=LRU).
+	// Bounded intrusive LRU of cached non-root dentries (Front=MRU, Back=LRU).
 	// +checklocks:mu
-	lruHead *dentry `state:"nosave"`
-	// +checklocks:mu
-	lruTail *dentry `state:"nosave"`
+	lru dentryList `state:"nosave"`
 	// +checklocks:mu
 	lruCount uint64 `state:"nosave"`
+
+	// savedFrozen is set in PrepareSave and cleared in BeforeResume so a
+	// non-resume checkpoint teardown does not free open-unlinked inodes on disk
+	// before restore reopens the image.
+	savedFrozen atomicbitops.Bool `state:"nosave"`
 
 	// root is the root dentry.
 	root *dentry
@@ -343,7 +336,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 	fs.mu.Unlock()
 
 	for _, ino := range liveInodes {
-		if fs.image != nil {
+		if fs.image != nil && !fs.savedFrozen.Load() {
 			_ = ino.syncDirtyPages(ctx)
 		}
 		ino.DecRef(ctx)
@@ -436,11 +429,11 @@ type inode struct {
 	// +checklocks:mu
 	nlink uint16
 	// +checklocks:mu
-	atime time.Time `state:".(int64)"`
+	atime time.Time `state:".(savedTime)"`
 	// +checklocks:mu
-	mtime time.Time `state:".(int64)"`
+	mtime time.Time `state:".(savedTime)"`
 	// +checklocks:mu
-	ctime time.Time `state:".(int64)"`
+	ctime time.Time `state:".(savedTime)"`
 	// +checklocks:mu
 	dirtyMeta bool
 	// +checklocks:mu
@@ -595,7 +588,8 @@ func (i *inode) DecRef(ctx context.Context) {
 		unlinked := i.unlinked
 		i.mu.Unlock()
 
-		if !unlinked && i.fs.image != nil {
+		frozen := i.fs.savedFrozen.Load()
+		if !unlinked && i.fs.image != nil && !frozen {
 			_ = i.syncDirtyPages(ctx)
 		}
 		i.dataMu.Lock()
@@ -607,7 +601,7 @@ func (i *inode) DecRef(ctx context.Context) {
 		i.dirtyBytes = 0
 		i.dataMu.Unlock()
 
-		if unlinked && i.fs.image != nil {
+		if unlinked && i.fs.image != nil && !frozen {
 			_ = i.fs.image.FreeInode(i.ino)
 		}
 
@@ -844,9 +838,8 @@ type dentry struct {
 	childMap map[string]*dentry
 
 	// Intrusive LRU list links for bounded dentry cache eviction. Protected by fs.mu.
-	lruPrev *dentry `state:"nosave"`
-	lruNext *dentry `state:"nosave"`
-	inLRU   bool    `state:"nosave"`
+	dentryEntry `state:"nosave"`
+	inLRU       bool `state:"nosave"`
 }
 
 // newDentry creates a dentry taking ownership of the caller's reference on ino.
@@ -929,19 +922,14 @@ func (d *dentry) LandlockSlot() vfs.LandlockSlot { return &d.inode.landlock }
 // OnZeroWatches implements vfs.DentryImpl.OnZeroWatches.
 func (d *dentry) OnZeroWatches(ctx context.Context) {}
 
+const maxEvictScan = 32
+
 // +checklocks:fs.mu
 func (fs *filesystem) lruPushFrontLocked(d *dentry) {
 	if d.inLRU || d == fs.root {
 		return
 	}
-	d.lruPrev = nil
-	d.lruNext = fs.lruHead
-	if fs.lruHead != nil {
-		fs.lruHead.lruPrev = d
-	} else {
-		fs.lruTail = d
-	}
-	fs.lruHead = d
+	fs.lru.PushFront(d)
 	d.inLRU = true
 	fs.lruCount++
 }
@@ -951,34 +939,23 @@ func (fs *filesystem) lruRemoveLocked(d *dentry) {
 	if !d.inLRU {
 		return
 	}
-	if d.lruPrev != nil {
-		d.lruPrev.lruNext = d.lruNext
-	} else {
-		fs.lruHead = d.lruNext
-	}
-	if d.lruNext != nil {
-		d.lruNext.lruPrev = d.lruPrev
-	} else {
-		fs.lruTail = d.lruPrev
-	}
-	d.lruPrev = nil
-	d.lruNext = nil
+	fs.lru.Remove(d)
 	d.inLRU = false
 	fs.lruCount--
 }
 
 // +checklocks:fs.mu
 func (fs *filesystem) lruTouchLocked(d *dentry) {
-	if !d.inLRU || fs.lruHead == d {
+	if !d.inLRU || fs.lru.Front() == d {
 		return
 	}
-	fs.lruRemoveLocked(d)
-	fs.lruPushFrontLocked(d)
+	fs.lru.Remove(d)
+	fs.lru.PushFront(d)
 }
 
 // isEvictableLocked reports whether cached dentry d can be evicted from its
-// parent's childMap without losing mounts, active inotify watches, child
-// dentries, or external references.
+// parent's childMap without losing mounts, active inotify watches, bound Unix
+// domain sockets, child dentries, or external references.
 //
 // +checklocks:fs.mu
 func (fs *filesystem) isEvictableLocked(d *dentry) bool {
@@ -988,17 +965,23 @@ func (fs *filesystem) isEvictableLocked(d *dentry) bool {
 	if len(d.childMap) != 0 {
 		return false
 	}
+	// Check refs == 1 BEFORE watches.Size() so that under fs.mu no external
+	// holder can concurrently call Inotify.AddWatch and drop its ref between
+	// the two checks, and so pinned dentries avoid locking watches.mu.
+	if d.refs.Load() != 1 {
+		return false
+	}
+	if d.inode.endpoint != nil {
+		return false
+	}
 	if d.inode.watches.Size() != 0 {
 		return false
 	}
-	// Under fs.mu, refs == 1 proves the sole reference is the tree ref in
-	// parent.childMap[d.name]: no mount point, open FD, CWD, or other external
-	// holder owns a ref, and no concurrent lookup can IncRef while fs.mu is held.
-	return d.refs.Load() == 1
+	return true
 }
 
 // evictDentriesLocked evicts oldest clean leaf dentries until lruCount is at or
-// below maxCachedDentries (or a bounded scan sees only pinned dentries).
+// below maxCachedDentries (or a constant-bounded scan sees only pinned dentries).
 // Evicted dentries are appended to toDrop so callers release their refs outside
 // fs.mu.
 //
@@ -1007,13 +990,13 @@ func (fs *filesystem) evictDentriesLocked(keep *dentry, toDrop *[]*dentry) {
 	if fs.maxCachedDentries == 0 || fs.lruCount <= fs.maxCachedDentries {
 		return
 	}
-	maxScan := (fs.lruCount - fs.maxCachedDentries) + 32
-	if maxScan > fs.lruCount {
-		maxScan = fs.lruCount
-	}
+	maxScan := min(fs.lruCount, maxEvictScan)
 	var scanned uint64
-	for fs.lruCount > fs.maxCachedDentries && scanned < maxScan && fs.lruTail != nil {
-		d := fs.lruTail
+	for fs.lruCount > fs.maxCachedDentries && scanned < maxScan {
+		d := fs.lru.Back()
+		if d == nil {
+			break
+		}
 		scanned++
 		if d == keep || !fs.isEvictableLocked(d) {
 			// Move pinned dentry to MRU so subsequent evictions don't stall on it.

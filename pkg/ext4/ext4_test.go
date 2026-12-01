@@ -966,7 +966,7 @@ func shareExternalXattrBlockLocked(img *Image, srcIno, dstIno uint32) error {
 	if err != nil {
 		return err
 	}
-	_, refcount, raw, err := img.parseExternalXattrsLocked(src)
+	_, refcount, raw, err := img.parseExternalXattrsLocked(src, true /* keepRaw */)
 	if err != nil {
 		return err
 	}

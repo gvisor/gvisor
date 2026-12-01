@@ -330,3 +330,70 @@ func BenchmarkHTreeLookupAndInsert(b *testing.B) {
 	}
 	b.StopTimer()
 }
+
+// BenchmarkConcurrentReadDataAndLookup measures parallel RLock Lookup + ReadData
+// scaling across sharded metaBufferCache and pooled scratch buffers.
+func BenchmarkConcurrentReadDataAndLookup(b *testing.B) {
+	imgPath := makeBenchImage(b, 64*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		b.Fatalf("OpenFile: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		b.Fatalf("NewFileDevice: %v", err)
+	}
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode: CommitModeBatched,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		dev.Close()
+		b.Fatalf("OpenWithOptions: %v", err)
+	}
+	defer img.Close()
+
+	now := time.Now()
+	dir, _, err := img.CreateDir(RootIno, "par_reads", 0755, 0, 0, now)
+	if err != nil {
+		b.Fatalf("CreateDir: %v", err)
+	}
+	const numFiles = 256
+	names := make([]string, numFiles)
+	inos := make([]uint32, numFiles)
+	payload := make([]byte, 4096)
+	for i := 0; i < numFiles; i++ {
+		names[i] = fmt.Sprintf("f-%04d", i)
+		fi, _, err := img.CreateRegularFile(dir.Ino, names[i], 0644, 0, 0, now)
+		if err != nil {
+			b.Fatalf("CreateRegularFile(%d): %v", i, err)
+		}
+		if _, err := img.WriteData(fi.Ino, 0, payload, now); err != nil {
+			b.Fatalf("WriteData(%d): %v", i, err)
+		}
+		inos[i] = fi.Ino
+	}
+	if err := img.Sync(); err != nil {
+		b.Fatalf("Sync: %v", err)
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		buf := make([]byte, 4096)
+		i := 0
+		for pb.Next() {
+			idx := i % numFiles
+			if _, err := img.Lookup(dir.Ino, names[idx]); err != nil {
+				b.Errorf("Lookup(%d): %v", idx, err)
+				return
+			}
+			if _, err := img.ReadData(inos[idx], 0, buf); err != nil {
+				b.Errorf("ReadData(%d): %v", idx, err)
+				return
+			}
+			i++
+		}
+	})
+	b.StopTimer()
+}

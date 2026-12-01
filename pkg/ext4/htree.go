@@ -508,7 +508,9 @@ func (img *Image) htreeLookupLocked(dir *DiskInode, name string) (DirEntry, erro
 		if !ok {
 			return DirEntry{}, linuxerr.ENOENT
 		}
-		buf := make([]byte, bs)
+		bp := img.getBlockBuf()
+		defer img.putBlockBuf(bp)
+		buf := *bp
 		if err := img.readMetaBlockLocked(phys, buf); err != nil {
 			return DirEntry{}, err
 		}
@@ -528,7 +530,9 @@ func (img *Image) htreeLookupLocked(dir *DiskInode, name string) (DirEntry, erro
 	}
 	leafFrame := &frames[len(frames)-1]
 	leafLBlock := leafFrame.entryAt(leafFrame.at).block
-	buf := make([]byte, bs)
+	bp := img.getBlockBuf()
+	defer img.putBlockBuf(bp)
+	buf := *bp
 	for {
 		phys, ok, err := img.lookupBlockLocked(dir, leafLBlock)
 		if err != nil {

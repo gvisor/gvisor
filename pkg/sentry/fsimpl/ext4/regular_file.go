@@ -54,10 +54,11 @@ type regularFileFD struct {
 // commits immediately only in CommitModePerOp so CommitModeBatched preserves
 // compound group-commit amortization.
 func (fd *regularFileFD) Release(ctx context.Context) {
-	if fd.vfsfd.IsWritable() && fd.filesystem().image != nil {
+	fs := fd.filesystem()
+	if fd.vfsfd.IsWritable() && fs.image != nil && !fs.savedFrozen.Load() {
 		_ = fd.inode().syncDirtyPages(ctx)
-		if ext4.CommitMode(fd.filesystem().commitMode) == ext4.CommitModePerOp {
-			_ = fd.filesystem().image.Commit()
+		if ext4.CommitMode(fs.commitMode) == ext4.CommitModePerOp {
+			_ = fs.image.Commit()
 		}
 	}
 }

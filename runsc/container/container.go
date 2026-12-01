@@ -1441,7 +1441,7 @@ func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Over
 		switch {
 		case ovlConf.Medium().IsBackedByExt4Dir():
 			return c.openOrFormatExt4ImageInDir(ovlConf.Medium().Ext4ImageDir(), goferConf.Size)
-		case ovlConf.Medium().IsBackedByExt4():
+		case ovlConf.Medium().IsBackedByExt4File():
 			return c.openOrFormatExt4Image(ovlConf.Medium().Ext4ImagePath(), goferConf.Size)
 		default:
 			return nil, fmt.Errorf("ext4 overlay requested without ext4 image path in --overlay2 (%q)", ovlConf.Medium())
@@ -1485,16 +1485,18 @@ func (c *Container) openOrFormatExt4Image(imgPath, sizeStr string) (*os.File, er
 	if err != nil {
 		return nil, fmt.Errorf("opening ext4 overlay image %q: %w", imgPath, err)
 	}
-	return finalizeExt4ImageFD(fd, imgPath, sizeStr)
+	return finalizeExt4ImageFD(fd, imgPath, sizeStr, false /* enforcePrivateMode */)
 }
 
 func (c *Container) openOrFormatExt4ImageInDir(imgDir, sizeStr string) (*os.File, error) {
 	if c.ID == "" || strings.Contains(c.ID, "/") || c.ID == "." || c.ID == ".." {
 		return nil, fmt.Errorf("invalid container ID %q for ext4-dir overlay image", c.ID)
 	}
-	dirFD, err := unix.Open(imgDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	// Strip any trailing slash so O_NOFOLLOW rejects symlink directories on Linux.
+	cleanDir := path.Clean(imgDir)
+	dirFD, err := unix.Open(cleanDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, fmt.Errorf("opening ext4 overlay directory %q: %w", imgDir, err)
+		return nil, fmt.Errorf("opening ext4 overlay directory %q: %w", cleanDir, err)
 	}
 	defer unix.Close(dirFD)
 
@@ -1505,12 +1507,12 @@ func (c *Container) openOrFormatExt4ImageInDir(imgDir, sizeStr string) (*os.File
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("opening ext4 overlay image %q in %q: %w", fileName, imgDir, err)
+		return nil, fmt.Errorf("opening ext4 overlay image %q in %q: %w", fileName, cleanDir, err)
 	}
-	return finalizeExt4ImageFD(fd, path.Join(imgDir, fileName), sizeStr)
+	return finalizeExt4ImageFD(fd, path.Join(cleanDir, fileName), sizeStr, true /* enforcePrivateMode */)
 }
 
-func finalizeExt4ImageFD(fd int, imgPath, sizeStr string) (*os.File, error) {
+func finalizeExt4ImageFD(fd int, imgPath, sizeStr string, enforcePrivateMode bool) (*os.File, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		_ = unix.Close(fd)
@@ -1523,6 +1525,26 @@ func finalizeExt4ImageFD(fd int, imgPath, sizeStr string) (*os.File, error) {
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("locking ext4 overlay image %q (already in use?): %w", imgPath, err)
+	}
+	// Re-stat after acquiring the exclusive flock so size, link count, owner,
+	// and permissions cannot be stale from a concurrent formatter.
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("post-lock fstat ext4 overlay image %q: %w", imgPath, err)
+	}
+	if st.Nlink != 1 {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("ext4 overlay image %q has unexpected link count %d (want 1)", imgPath, st.Nlink)
+	}
+	if enforcePrivateMode {
+		if st.Uid != uint32(os.Geteuid()) {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("ext4 overlay image %q is owned by uid %d (want %d)", imgPath, st.Uid, os.Geteuid())
+		}
+		if st.Mode&0077 != 0 {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("ext4 overlay image %q has overly permissive mode %#o (want 0600)", imgPath, st.Mode&07777)
+		}
 	}
 	f := os.NewFile(uintptr(fd), imgPath)
 	if st.Size == 0 {

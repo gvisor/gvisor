@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -84,11 +85,19 @@ type mountedExt4 struct {
 
 func mountExt4(t *testing.T, imgPath string, readOnly bool) *mountedExt4 {
 	t.Helper()
+	return mountExt4WithOpts(t, imgPath, readOnly, "")
+}
+
+func mountExt4WithOpts(t *testing.T, imgPath string, readOnly bool, extraMopts string) *mountedExt4 {
+	t.Helper()
 	flags := os.O_RDWR
 	mopt := ""
 	if readOnly {
 		flags = os.O_RDONLY
 		mopt = ",ro"
+	}
+	if extraMopts != "" {
+		mopt += "," + extraMopts
 	}
 	f, err := os.OpenFile(imgPath, flags, 0)
 	if err != nil {
@@ -574,60 +583,13 @@ func TestMultiBlockDirectoryStatAndDirtyAtimeFlush(t *testing.T) {
 	}
 }
 
-func mountExt4WithOpts(t *testing.T, imgPath string, readOnly bool, extraMopts string, internalData any) *mountedExt4 {
-	t.Helper()
-	flags := os.O_RDWR
-	mopt := ""
-	if readOnly {
-		flags = os.O_RDONLY
-		mopt = ",ro"
-	}
-	if extraMopts != "" {
-		mopt += "," + extraMopts
-	}
-	f, err := os.OpenFile(imgPath, flags, 0)
-	if err != nil {
-		t.Fatalf("open image: %v", err)
-	}
-	ifd, err := unix.Dup(int(f.Fd()))
-	f.Close()
-	if err != nil {
-		t.Fatalf("dup image fd: %v", err)
-	}
-
-	ctx := contexttest.RootContext(t)
-	mf := pgalloc.MemoryFileFromContext(ctx)
-	creds := auth.CredentialsFromContext(ctx)
-	vfsObj := &vfs.VirtualFilesystem{}
-	if err := vfsObj.Init(ctx); err != nil {
-		t.Fatalf("vfs.Init: %v", err)
-	}
-	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
-	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
-		ReadOnly: readOnly,
-		GetFilesystemOptions: vfs.GetFilesystemOptions{
-			Data:          fmt.Sprintf("ifd=%d%s", ifd, mopt),
-			InternalMount: true,
-			InternalData:  internalData,
-		},
-	}, nil)
-	if err != nil {
-		t.Fatalf("NewMountNamespace: %v", err)
-	}
-	rootVD := mntns.Root(ctx)
-	return &mountedExt4{
-		ctx:    ctx,
-		creds:  creds,
-		vfsObj: vfsObj,
-		mntns:  mntns,
-		rootVD: rootVD,
-		mf:     mf,
-	}
+type stubBoundEndpoint struct {
+	transport.BoundEndpoint
 }
 
 func TestDentryCacheLRUEvictionAndDrain(t *testing.T) {
 	imgPath := createExt4Image(t)
-	m := mountExt4WithOpts(t, imgPath, false, "dentry_cache_size=8", nil)
+	m := mountExt4WithOpts(t, imgPath, false, "dentry_cache_size=8")
 	defer m.close()
 	ctx := vfs.WithMountNamespace(m.ctx, m.mntns)
 	fs := m.rootVD.Mount().Filesystem().Impl().(*filesystem)
@@ -637,6 +599,15 @@ func TestDentryCacheLRUEvictionAndDrain(t *testing.T) {
 	}
 	if err := m.vfsObj.MkdirAt(ctx, m.creds, m.pop("a/b"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
 		t.Fatalf("MkdirAt(a/b): %v", err)
+	}
+	// Create a bound Unix domain socket; its in-memory BoundEndpoint must never
+	// be evicted by LRU pressure or DrainDentryCache.
+	sockEP := &stubBoundEndpoint{}
+	if err := m.vfsObj.MknodAt(ctx, m.creds, m.pop("a/b/service.sock"), &vfs.MknodOptions{
+		Mode:     linux.S_IFSOCK | 0755,
+		Endpoint: sockEP,
+	}); err != nil {
+		t.Fatalf("MknodAt(service.sock): %v", err)
 	}
 	// Pin one file with an open FD so it (and its ancestor chain a, a/b) cannot be evicted.
 	pinnedFD, err := m.vfsObj.OpenAt(ctx, m.creds, m.pop("a/b/pinned"), &vfs.OpenOptions{
@@ -676,19 +647,30 @@ func TestDentryCacheLRUEvictionAndDrain(t *testing.T) {
 		t.Fatalf("LRU dentry cache exceeded bound: lruCount=%d, want <= 9", lruBeforeDrain)
 	}
 
-	// DrainDentryCache must evict all unpinned entries while keeping pinned chain (a, a/b, pinned).
+	// DrainDentryCache must evict all unpinned entries while keeping pinned chain
+	// (a, a/b, pinned) AND the bound socket (service.sock).
 	if err := fs.DrainDentryCache(ctx); err != nil {
 		t.Fatalf("DrainDentryCache: %v", err)
 	}
 	fs.mu.Lock()
 	lruWithPinned := fs.lruCount
 	fs.mu.Unlock()
-	if lruWithPinned != 3 {
-		t.Fatalf("lruCount after drain with pinned FD = %d, want 3 (a, a/b, pinned)", lruWithPinned)
+	if lruWithPinned != 4 {
+		t.Fatalf("lruCount after drain with pinned FD + bound socket = %d, want 4 (a, a/b, pinned, service.sock)", lruWithPinned)
 	}
 
-	// Close the pinned FD and drain again: all non-root dentries must be evicted bottom-up.
+	// Bound socket endpoint must still be reachable after LRU churn and drain.
+	gotEP, err := m.vfsObj.BoundEndpointAt(ctx, m.creds, m.pop("a/b/service.sock"), &vfs.BoundEndpointOptions{})
+	if err != nil || gotEP != sockEP {
+		t.Fatalf("BoundEndpointAt(service.sock) = (%v, %v), want (%v, nil)", gotEP, err, sockEP)
+	}
+
+	// Close the pinned FD and unlink the socket, then drain again: all non-root
+	// dentries must be evicted bottom-up.
 	pinnedFD.DecRef(ctx)
+	if err := m.vfsObj.UnlinkAt(ctx, m.creds, m.pop("a/b/service.sock")); err != nil {
+		t.Fatalf("UnlinkAt(service.sock): %v", err)
+	}
 	if err := fs.DrainDentryCache(ctx); err != nil {
 		t.Fatalf("DrainDentryCache (all unpinned): %v", err)
 	}
@@ -718,7 +700,7 @@ func TestDentryCacheLRUEvictionAndDrain(t *testing.T) {
 
 func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	imgPath := createExt4Image(t)
-	uid := UpperResourceID("c0", "/")
+	uid := checkpoint.ResourceID{ContainerName: "c0", Path: "ext4-upper:/"}
 
 	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
 	if err != nil {
@@ -742,7 +724,7 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 		GetFilesystemOptions: vfs.GetFilesystemOptions{
 			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync", ifd),
 			InternalMount: true,
-			InternalData:  &FilesystemOpts{UniqueID: uid},
+			InternalData:  FilesystemOpts{UniqueID: uid},
 		},
 	})
 	if err != nil {
@@ -784,7 +766,8 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	}
 	unlinkCtx := vfs.WithMountNamespace(ctx, dummyMntns)
 
-	// 1. Create a regular file, write data, and advance its FD offset to 6.
+	// 1. Create a regular file, write data, set a post-2262 timestamp (year 2300)
+	// to verify savedTime avoids int64 UnixNano overflow, and seek to offset 6.
 	fileFD, err := vfsObj.OpenAt(ctx, creds, pop("hello.txt"), &vfs.OpenOptions{
 		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
 		Mode:  0644,
@@ -794,6 +777,12 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	}
 	if _, err := fileFD.Write(ctx, usermem.BytesIOSequence([]byte("hello world!")), vfs.WriteOptions{}); err != nil {
 		t.Fatalf("Write(hello.txt): %v", err)
+	}
+	futureMtime := linux.StatxTimestamp{Sec: 10413792000, Nsec: 123456789} // year 2300
+	if err := fileFD.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MTIME, Mtime: futureMtime},
+	}); err != nil {
+		t.Fatalf("SetStat(future mtime): %v", err)
 	}
 	if _, err := fileFD.Seek(ctx, 6, linux.SEEK_SET); err != nil {
 		t.Fatalf("Seek(hello.txt): %v", err)
@@ -809,7 +798,7 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	}
 
 	// 3. Create an open-unlinked file (recorded on s_last_orphan on disk) and
-	// verify CompleteRestore preserves it via SkipOrphanRecovery.
+	// verify non-resume checkpoint teardown + CompleteRestore preserves it in place.
 	orphanFD, err := vfsObj.OpenAt(ctx, creds, pop("orphan.txt"), &vfs.OpenOptions{
 		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
 		Mode:  0600,
@@ -829,7 +818,8 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	// leaked across the checkpoint boundary.
 	rootVD.DecRef(ctx)
 
-	// PrepareSave + state.Save.
+	// PrepareSave + state.Save WITHOUT BeforeResume (simulating default
+	// `runsc checkpoint` exit teardown where FDs close before process exit).
 	if err := vfsObj.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
 		t.Fatalf("PrepareSave: %v", err)
 	}
@@ -838,18 +828,8 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	if _, err := state.Save(ctx, &saved, &objs); err != nil {
 		t.Fatalf("state.Save: %v", err)
 	}
-	vfsObj.BeforeResume(ctx)
-
-	// Snapshot the image bytes at checkpoint time (simulating container image
-	// persisted across sandbox stop and restart), then cleanly close original mount.
-	snapshotPath := filepath.Join(t.TempDir(), "restored.ext4")
-	imgBytes, err := os.ReadFile(imgPath)
-	if err != nil {
-		t.Fatalf("ReadFile(imgPath): %v", err)
-	}
-	if err := os.WriteFile(snapshotPath, imgBytes, 0600); err != nil {
-		t.Fatalf("WriteFile(snapshotPath): %v", err)
-	}
+	// Tear down the checkpointed mount directly on imgPath (no BeforeResume);
+	// savedFrozen must prevent orphanFD.DecRef from freeing the open-unlinked inode!
 	fileFD.DecRef(ctx)
 	dirFD.DecRef(ctx)
 	orphanFD.DecRef(ctx)
@@ -857,8 +837,13 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	vfsObj.Release(ctx)
 	mf.Destroy()
 
-	// Verify UUID mismatch rejection on restore first.
+	// Verify UUID mismatch rejection on restore leaves the mismatched image
+	// byte-for-byte untouched on disk (ExpectedUUID checked before RW writes).
 	wrongImgPath := createExt4Image(t)
+	wrongBefore, err := os.ReadFile(wrongImgPath)
+	if err != nil {
+		t.Fatalf("ReadFile(wrongImgPath before): %v", err)
+	}
 	wrongF, err := os.OpenFile(wrongImgPath, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatalf("open wrong image: %v", err)
@@ -892,15 +877,23 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	wrongVFS.Release(rCtxWrong)
 	rMFWrong.Destroy()
 
-	// Restore with the matching ext4 image snapshot.
-	rf, err := os.OpenFile(snapshotPath, os.O_RDWR, 0)
+	wrongAfter, err := os.ReadFile(wrongImgPath)
 	if err != nil {
-		t.Fatalf("open snapshot: %v", err)
+		t.Fatalf("ReadFile(wrongImgPath after): %v", err)
+	}
+	if !bytes.Equal(wrongBefore, wrongAfter) {
+		t.Fatalf("mismatched ext4 image was modified on disk during failed CompleteRestore")
+	}
+
+	// Restore in place from the SAME imgPath after non-resume teardown.
+	rf, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open imgPath for restore: %v", err)
 	}
 	rfd, err := unix.Dup(int(rf.Fd()))
 	rf.Close()
 	if err != nil {
-		t.Fatalf("dup snapshot fd: %v", err)
+		t.Fatalf("dup restore fd: %v", err)
 	}
 	rCtx := contexttest.RootContext(t)
 	rMF := pgalloc.MemoryFileFromContext(rCtx)
@@ -925,7 +918,14 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	rMnt.Root().IncRef()
 	rRoot := vfs.MakeVirtualDentry(rMnt, rMnt.Root())
 
-	// Verify restored fileFD kept offset 6 and reads "world!".
+	// Verify restored fileFD kept offset 6, reads "world!", and kept year-2300 mtime.
+	stRestored, err := rFileFD.Stat(rCtx, vfs.StatOptions{Mask: linux.STATX_MTIME})
+	if err != nil {
+		t.Fatalf("restored Stat(hello.txt): %v", err)
+	}
+	if stRestored.Mtime.Sec != futureMtime.Sec {
+		t.Fatalf("restored mtime.Sec = %d, want %d", stRestored.Mtime.Sec, futureMtime.Sec)
+	}
 	buf := make([]byte, 32)
 	n, err := rFileFD.Read(rCtx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
 	if err != nil && err != io.EOF {
@@ -935,7 +935,7 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("restored Read(hello.txt) = %q, want %q", string(buf[:n]), "world!")
 	}
 
-	// Verify restored open-unlinked orphanFD still reads its payload and can be written.
+	// Verify restored open-unlinked orphanFD still reads its payload in place.
 	n, err = rOrphanFD.PRead(rCtx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{})
 	if err != nil && err != io.EOF {
 		t.Fatalf("restored PRead(orphan.txt): %v", err)
@@ -961,7 +961,7 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	}
 	newFD.DecRef(rCtx)
 
-	// Closing rOrphanFD should reclaim the unlinked inode from s_last_orphan cleanly.
+	// Closing rOrphanFD should now reclaim the unlinked inode from s_last_orphan cleanly.
 	rFileFD.DecRef(rCtx)
 	rDirFD.DecRef(rCtx)
 	rOrphanFD.DecRef(rCtx)
@@ -970,5 +970,5 @@ func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
 	rVFS.Release(rCtx)
 	rMF.Destroy()
 
-	runE2fsck(t, snapshotPath)
+	runE2fsck(t, imgPath)
 }

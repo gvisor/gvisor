@@ -19,6 +19,18 @@ go_template_instance(
 )
 
 go_template_instance(
+    name = "dentry_list",
+    out = "dentry_list.go",
+    package = "ext4",
+    prefix = "dentry",
+    template = "//pkg/ilist:generic_list",
+    types = {
+        "Element": "*dentry",
+        "Linker": "*dentry",
+    },
+)
+
+go_template_instance(
     name = "inode_refs",
     out = "inode_refs.go",
     package = "ext4",
@@ -32,6 +44,7 @@ go_template_instance(
 go_library(
     name = "ext4",
     srcs = [
+        "dentry_list.go",
         "directory.go",
         "ext4.go",
         "filesystem.go",
@@ -91,6 +104,7 @@ go_test(
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
+        "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",
         "//pkg/state",
         "//pkg/usermem",
