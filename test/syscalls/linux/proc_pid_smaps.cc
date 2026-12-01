@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include <fcntl.h>
-#include <linux/capability.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -40,7 +39,6 @@
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
-#include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
@@ -277,10 +275,7 @@ TEST(ProcPidSmapsTest, ForkCopyOnWriteLocked) {
   size_t const region_bytes = kPages * kPageSize;
   struct rlimit rlim = {};
   ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
-  bool const can_mlock =
-      rlim.rlim_cur >= region_bytes ||
-      ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_IPC_LOCK));
-  SKIP_IF(!can_mlock);
+  SKIP_IF(rlim.rlim_cur < region_bytes);
 
   Mapping const guarded = ASSERT_NO_ERRNO_AND_VALUE(
       MmapAnon((kPages + 2) * kPageSize, PROT_NONE, MAP_PRIVATE | MAP_STACK));
