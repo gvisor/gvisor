@@ -86,7 +86,7 @@ func (r *Restore) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&r.direct, "direct", false, "deprecated, use --direct-io=on")
 	f.Var(&r.directIO, "direct-io", "use O_DIRECT for reading checkpoint pages file. Values: auto|on|off (default auto). auto enables it for GPU restores if the filesystem supports it.")
 	f.BoolVar(&r.background, "background", true, "allow image loading to continue after restore exits (requires uncompressed checkpoint)")
-	f.Var(&r.backgroundLoad, "background-load", "how to load the image after restore exits. Values: eager|lazy (default eager). eager loads all pages as fast as possible. lazy requires --background and loads pages only when the application faults on them or the next checkpoint needs them; the image must stay available and unchanged until then.")
+	f.Var(&r.backgroundLoad, "background-load", "page loading mode: eager|lazy (default eager). lazy loads ranges on demand and requires --background and a separate pages file. Keep the image available and unchanged until the next checkpoint completes or the sandbox exits.")
 
 	// Unimplemented flags necessary for compatibility with docker.
 

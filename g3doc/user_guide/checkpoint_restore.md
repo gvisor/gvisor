@@ -109,9 +109,9 @@ This can dramatically reduce the "Time to First Instruction" for large
 applications.
 
 `--background-load=eager|lazy` controls how background restore reads pages.
-`eager` (the default) reads all pages in the background. `lazy` reads a page
-only when the application accesses it, or when the next checkpoint needs it;
-untouched pages are never read. `lazy` requires `--background` and an
+`eager` (the default) reads all pages in the background. `lazy` reads ranges
+on demand. A page fault can also load neighboring pages. The next checkpoint
+loads any pages it still needs. Lazy loading requires `--background` and an
 uncompressed checkpoint with a separate pages file.
 
 Note that when background restore is enabled, the sandbox may continue to have
@@ -127,11 +127,15 @@ With `--background-load=lazy`, loading completes only when every page has been
 read or discarded, which may not happen until the next checkpoint. Until then,
 the snapshot files must remain available and unchanged:
 
--   Deleting or truncating the pages file fails pending page reads and kills
-    the sandbox.
+-   On a local POSIX filesystem, unlinking the pages file leaves the open FD
+    readable. Truncating the file, or deleting a backing object from remote
+    storage, can cause a later page read to fail and terminate the sandbox.
 -   Overwriting the pages file (for example, reusing a fixed object-storage
     prefix for a new checkpoint) can silently load wrong page contents into the
     running application. Use a distinct location for each checkpoint.
+-   Remote reads must use credentials that remain valid until loading completes.
+    Use refreshable credentials: a short-lived static access token can expire
+    before a cold-page read and terminate the sandbox.
 
 You can use `runsc wait --restore` to wait until the sandbox is ready. With
 `--background-load=eager`, async page loading has completed at that point, and

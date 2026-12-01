@@ -638,8 +638,7 @@ const (
 	// BackgroundLoadEager loads all pages as fast as possible.
 	BackgroundLoadEager BackgroundLoad = iota
 
-	// BackgroundLoadLazy loads pages only when the application faults on
-	// them or the next checkpoint needs them. The pages file must stay
+	// BackgroundLoadLazy loads ranges on demand. The pages file must stay
 	// available while there are still unloaded pages.
 	BackgroundLoadLazy
 )
@@ -675,6 +674,9 @@ func (b BackgroundLoad) String() string {
 
 // Restore sends the restore call for a container in the sandbox.
 func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, backgroundLoad BackgroundLoad, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+	if backgroundLoad == BackgroundLoadLazy && !background {
+		return fmt.Errorf("lazy page loading requires background restore")
+	}
 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
 	if err := hostsettings.Handle(conf); err != nil {
 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
@@ -695,7 +697,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 
 	opt := sentryapi.RestoreOpts{
 		Background:     background,
-		LazyLoad:       background && backgroundLoad == BackgroundLoadLazy,
+		LazyLoad:       backgroundLoad == BackgroundLoadLazy,
 		SplitFSRestore: s.FSRestore,
 	}
 	defer func() {

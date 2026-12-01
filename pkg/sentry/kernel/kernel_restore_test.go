@@ -106,6 +106,7 @@ func TestAsyncMFLoaderClosesMetadataAfterLoad(t *testing.T) {
 	if err := src.SaveTo(context.Background(), &meta, &pgalloc.SaveOpts{PagesFile: apfs}); err != nil {
 		t.Fatalf("SaveTo: %v", err)
 	}
+	mainMetadataLen := meta.Len()
 	// Append empty private-MemoryFile metadata, as kernel saves do.
 	if _, err := state.Save(context.Background(), &meta, &privateMemoryFileMetadata{}); err != nil {
 		t.Fatalf("state.Save: %v", err)
@@ -143,6 +144,52 @@ func TestAsyncMFLoaderClosesMetadataAfterLoad(t *testing.T) {
 	}
 	if want := bytes.Repeat([]byte{1}, int(pageSize)); !bytes.Equal(buf, want) {
 		t.Error("loaded page does not match saved contents")
+	}
+
+	for _, tc := range []struct {
+		name        string
+		metadata    []byte
+		kickPrivate bool
+		abort       bool
+	}{
+		{"MissingPrivateMetadata", meta.Bytes()[:mainMetadataLen], true, false},
+		{"AbortBeforePrivate", meta.Bytes(), false, true},
+		{"AbortAfterMetadata", meta.Bytes(), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := newRestoreTestMemoryFile(t)
+			metadata := &countingReadCloser{Reader: bytes.NewReader(tc.metadata)}
+			loader := NewAsyncMFLoader(metadata, stateio.NewIOReader(bytes.NewReader(pages.Bytes()), pageSize, 1, 1), dst, nil, pgalloc.AsyncPagesFileLoadOpts{Lazy: true})
+			if err := loader.WaitMainMFStart(); err != nil {
+				t.Fatalf("WaitMainMFStart: %v", err)
+			}
+			if tc.kickPrivate {
+				loader.KickoffPrivate(context.Background(), nil)
+				if tc.abort {
+					if err := loader.WaitMetadata(); err != nil {
+						t.Fatalf("WaitMetadata: %v", err)
+					}
+				}
+			}
+			if tc.abort {
+				loader.Abort()
+			}
+			select {
+			case <-loader.loadDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("page loader did not exit after failed restore")
+			}
+			if err := loader.Wait(); err == nil {
+				t.Error("Wait succeeded after failed restore")
+			}
+			if got := metadata.closes.Load(); got != 1 {
+				t.Errorf("metadata reader closed %d times, want 1", got)
+			}
+			if err := dst.AwaitLoadAll(); err == nil {
+				t.Error("unloaded pages are available after failed restore")
+			}
+			dst.DecRef(fr)
+		})
 	}
 }
 

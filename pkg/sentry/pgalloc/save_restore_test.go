@@ -51,25 +51,25 @@ func openSaveTestFile(tb testing.TB, dir string) *os.File {
 	return file
 }
 
-func newSaveTestMemoryFileWithOpts(t *testing.T, dir string, opts MemoryFileOpts) *MemoryFile {
-	t.Helper()
-	file := openSaveTestFile(t, dir)
+func newSaveTestMemoryFileWithOpts(tb testing.TB, dir string, opts MemoryFileOpts) *MemoryFile {
+	tb.Helper()
+	file := openSaveTestFile(tb, dir)
 	opts.DelayedEviction = DelayedEvictionDisabled
 	opts.DisableMemoryAccounting = true
 	f, err := NewMemoryFile(file, opts)
 	if err != nil {
 		file.Close()
-		t.Fatalf("NewMemoryFile: %v", err)
+		tb.Fatalf("NewMemoryFile: %v", err)
 	}
-	t.Cleanup(f.Destroy)
+	tb.Cleanup(f.Destroy)
 	return f
 }
 
 // newSaveTestMemoryFile returns a MemoryFile backed by a file in dir, or by a
 // memfd if dir is empty.
-func newSaveTestMemoryFile(t *testing.T, dir string, diskBacked bool) *MemoryFile {
-	t.Helper()
-	return newSaveTestMemoryFileWithOpts(t, dir, MemoryFileOpts{DiskBackedFile: diskBacked})
+func newSaveTestMemoryFile(tb testing.TB, dir string, diskBacked bool) *MemoryFile {
+	tb.Helper()
+	return newSaveTestMemoryFileWithOpts(tb, dir, MemoryFileOpts{DiskBackedFile: diskBacked})
 }
 
 func allocateSaveTestPages(t *testing.T, f *MemoryFile) memmap.FileRange {
@@ -349,8 +349,8 @@ func TestSaveToPreservesContents(t *testing.T) {
 	}
 }
 
-func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byte) {
-	t.Helper()
+func saveTestPageFiles(tb testing.TB, f *MemoryFile, exclude bool) ([]byte, []byte) {
+	tb.Helper()
 	var metadata bytes.Buffer
 	var pages bytes.Buffer
 	saveDone := make(chan error, 1)
@@ -359,7 +359,7 @@ func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byt
 		func(err error) { saveDone <- err },
 	)
 	if err != nil {
-		t.Fatalf("StartAsyncPagesFileSave: %v", err)
+		tb.Fatalf("StartAsyncPagesFileSave: %v", err)
 	}
 	saveErr := f.SaveTo(context.Background(), &metadata, &SaveOpts{
 		ExcludeCommittedZeroPages: exclude,
@@ -368,13 +368,13 @@ func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byt
 	apfs.MemoryFilesDone()
 	asyncErr := <-saveDone
 	if saveErr != nil {
-		t.Fatalf("SaveTo: %v", saveErr)
+		tb.Fatalf("SaveTo: %v", saveErr)
 	}
 	if asyncErr != nil {
-		t.Fatalf("asynchronous page save: %v", asyncErr)
+		tb.Fatalf("asynchronous page save: %v", asyncErr)
 	}
 	if got, want := uint64(pages.Len()), f.knownCommittedBytes; got != want {
-		t.Fatalf("pages file length is %d, want %d", got, want)
+		tb.Fatalf("pages file length is %d, want %d", got, want)
 	}
 	return metadata.Bytes(), pages.Bytes()
 }
@@ -1043,6 +1043,67 @@ func TestAsyncPageLoadLazyUnthrottle(t *testing.T) {
 	}
 	if err := <-loadDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// BenchmarkAsyncPageLoad measures loading a checkpoint with eager background
+// reads and with lazy reads drained by AwaitLoadAll.
+func BenchmarkAsyncPageLoad(b *testing.B) {
+	const size = 16 << 20
+	src := newSaveTestMemoryFile(b, "", false)
+	fr, err := src.Allocate(size, AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		b.Fatalf("Allocate: %v", err)
+	}
+	b.Cleanup(func() { src.DecRef(fr) })
+	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, size), int64(fr.Start)); err != nil {
+		b.Fatalf("Pwrite: %v", err)
+	}
+	metadata, pages := saveTestPageFiles(b, src, false)
+
+	for _, lazy := range []bool{false, true} {
+		b.Run(fmt.Sprintf("lazy=%t", lazy), func(b *testing.B) {
+			b.SetBytes(size)
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				file := openSaveTestFile(b, "")
+				dst, err := NewMemoryFile(file, MemoryFileOpts{
+					DelayedEviction:         DelayedEvictionDisabled,
+					DisableMemoryAccounting: true,
+				})
+				if err != nil {
+					file.Close()
+					b.Fatalf("NewMemoryFile: %v", err)
+				}
+				loadDone := make(chan error, 1)
+				apfl, err := StartAsyncPagesFileLoad(
+					stateio.NewIOReader(bytes.NewReader(pages), 1<<20, 128 /* maxRanges */, 4 /* maxParallel */),
+					func(err error) { loadDone <- err }, nil, AsyncPagesFileLoadOpts{Lazy: lazy})
+				if err != nil {
+					dst.Destroy()
+					b.Fatalf("StartAsyncPagesFileLoad: %v", err)
+				}
+
+				b.StartTimer()
+				loadErr := dst.LoadFrom(context.Background(), bytes.NewReader(metadata), &LoadOpts{PagesFile: apfl})
+				apfl.MemoryFilesDone()
+				if lazy && loadErr == nil {
+					loadErr = dst.AwaitLoadAll()
+				}
+				asyncErr := <-loadDone
+				b.StopTimer()
+				if loadErr != nil {
+					dst.Destroy()
+					b.Fatalf("LoadFrom: %v", loadErr)
+				}
+				if asyncErr != nil {
+					dst.Destroy()
+					b.Fatalf("async page load: %v", asyncErr)
+				}
+				dst.DecRef(fr)
+				dst.Destroy()
+			}
+		})
 	}
 }
 
