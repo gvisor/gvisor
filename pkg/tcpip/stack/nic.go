@@ -448,6 +448,8 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 		// Prevent packets from going down to the link before shutting the link down.
 		n.qDisc.Close()
 		ep.Attach(nil)
+		// Resolution callbacks may re-enter the stack.
+		n.linkResQueue.wait()
 		if closeLinkEndpoint {
 			ep.Close()
 		}
