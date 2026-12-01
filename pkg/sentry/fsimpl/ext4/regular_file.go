@@ -94,42 +94,41 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 	}
 	req := memmap.MappableRange{Start: pgStart, End: pgEnd}
 
-	// Fast path: all requested pages are already in i.cache (RLock, zero syscalls).
+	// Pre-populate missing pages before CopyOutFrom so we never hold
+	// ino.dataMu across mm address translation (which may call Translate on
+	// the same inode, e.g. MMapFileTest.SelfRead).
 	ino.dataMu.RLock()
-	if ino.cache.PagesToFill(req, req) == 0 {
-		n, err := dst.CopyOutFrom(ctx, &pageCacheReader{
-			inode: ino,
-			off:   uint64(offset),
-			end:   end,
-		})
-		ino.dataMu.RUnlock()
-		return n, err
-	}
+	needFill := ino.cache.PagesToFill(req, req) > 0
 	ino.dataMu.RUnlock()
 
-	// Slow path: populate missing pages from ext4 (with readahead up to fileSize).
-	filePGEnd, _ := hostarch.PageRoundUp(fileSize)
-	optEnd := pgEnd + readaheadBytes
-	if optEnd > filePGEnd || optEnd < pgEnd {
-		optEnd = filePGEnd
-	}
-	opt := memmap.MappableRange{Start: pgStart, End: optEnd}
+	var pagesAlloced uint64
+	if needFill {
+		filePGEnd, _ := hostarch.PageRoundUp(fileSize)
+		optEnd := pgEnd + readaheadBytes
+		if optEnd > filePGEnd || optEnd < pgEnd {
+			optEnd = filePGEnd
+		}
+		opt := memmap.MappableRange{Start: pgStart, End: optEnd}
 
-	ino.dataMu.Lock()
-	pagesAlloced, fillErr := ino.fillCacheLocked(ctx, req, opt, diskSize, true /* readFromDisk */)
-	if pagesAlloced > 0 {
-		ino.fs.cachedPages.Add(pagesAlloced)
-	}
-	if fillErr != nil && fillErr != io.EOF {
+		ino.dataMu.Lock()
+		var fillErr error
+		pagesAlloced, fillErr = ino.fillCacheLocked(ctx, req, opt, diskSize, true /* readFromDisk */)
+		if pagesAlloced > 0 {
+			ino.fs.cachedPages.Add(pagesAlloced)
+		}
 		ino.dataMu.Unlock()
-		return 0, fillErr
+		if fillErr != nil && fillErr != io.EOF {
+			return 0, fillErr
+		}
 	}
+
 	n, err := dst.CopyOutFrom(ctx, &pageCacheReader{
-		inode: ino,
-		off:   uint64(offset),
-		end:   end,
+		ctx:      ctx,
+		inode:    ino,
+		off:      uint64(offset),
+		end:      end,
+		diskSize: diskSize,
 	})
-	ino.dataMu.Unlock()
 
 	if pagesAlloced > 0 {
 		ino.fs.evictPageCacheIfNeeded(ctx, ino)
@@ -138,19 +137,44 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 }
 
 type pageCacheReader struct {
-	inode *inode
-	off   uint64
-	end   uint64
+	ctx      context.Context
+	inode    *inode
+	off      uint64
+	end      uint64
+	diskSize uint64
 }
 
 // ReadToBlocks implements safemem.Reader.ReadToBlocks.
-// Preconditions: inode.dataMu is held (read or write); all pages in [off, end) are in cache.
+// Acquires inode.dataMu internally (after mm has resolved user mappings) to
+// preserve lock ordering: mm.activeMu -> inode.dataMu.
 func (r *pageCacheReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 	var total uint64
 	for !dsts.IsEmpty() && r.off < r.end {
+		r.inode.dataMu.RLock()
 		seg := r.inode.cache.FindSegment(r.off)
 		if !seg.Ok() {
-			return total, io.EOF
+			r.inode.dataMu.RUnlock()
+			// Page was concurrently evicted; refill this range.
+			pgStart := hostarch.PageRoundDown(r.off)
+			pgEnd, ok := hostarch.PageRoundUp(r.end)
+			if !ok {
+				return total, linuxerr.EINVAL
+			}
+			req := memmap.MappableRange{Start: pgStart, End: pgEnd}
+			r.inode.dataMu.Lock()
+			if alloced, fillErr := r.inode.fillCacheLocked(r.ctx, req, req, r.diskSize, true); alloced > 0 {
+				r.inode.fs.cachedPages.Add(alloced)
+			} else if fillErr != nil && fillErr != io.EOF {
+				r.inode.dataMu.Unlock()
+				return total, fillErr
+			}
+			r.inode.dataMu.Unlock()
+			r.inode.dataMu.RLock()
+			seg = r.inode.cache.FindSegment(r.off)
+			if !seg.Ok() {
+				r.inode.dataMu.RUnlock()
+				return total, io.EOF
+			}
 		}
 		segEnd := seg.End()
 		if segEnd > r.end {
@@ -160,9 +184,11 @@ func (r *pageCacheReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 		fr := seg.FileRangeOf(memmap.MappableRange{Start: r.off, End: r.off + avail})
 		ims, err := r.inode.fs.mf.MapInternal(fr, hostarch.Read)
 		if err != nil {
+			r.inode.dataMu.RUnlock()
 			return total, err
 		}
 		n, cpErr := safemem.CopySeq(dsts, ims)
+		r.inode.dataMu.RUnlock()
 		r.off += n
 		total += n
 		dsts = dsts.DropFirst64(n)
@@ -222,35 +248,66 @@ func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts 
 // Writes directly into the unified pgalloc.MemoryFile page cache (zero host
 // syscalls on hot buffered writes in batched mode; write-through in per-op mode).
 func (fd *regularFileFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
+	n, _, err := fd.pwrite(ctx, src, offset, opts)
+	return n, err
+}
+
+func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
 	if offset < 0 {
-		return 0, linuxerr.EINVAL
+		return 0, offset, linuxerr.EINVAL
 	}
-	if opts.Flags&^linux.RWF_HIPRI != 0 {
-		return 0, linuxerr.EOPNOTSUPP
+	if opts.Flags&^(linux.RWF_HIPRI|linux.RWF_DSYNC|linux.RWF_SYNC) != 0 {
+		return 0, offset, linuxerr.EOPNOTSUPP
 	}
-	if src.NumBytes() == 0 {
-		return 0, nil
+	srclen := src.NumBytes()
+	if srclen == 0 {
+		return 0, offset, nil
 	}
 	mnt := fd.vfsfd.Mount()
 	if err := mnt.CheckBeginWrite(); err != nil {
-		return 0, err
+		return 0, offset, err
 	}
 	defer mnt.EndWrite()
 
 	ino := fd.inode()
 	if ino.fs.readOnly {
-		return 0, linuxerr.EROFS
+		return 0, offset, linuxerr.EROFS
 	}
+
+	ino.writeMu.Lock()
+	if fd.vfsfd.StatusFlags()&linux.O_APPEND != 0 {
+		ino.mu.Lock()
+		offset = int64(ino.size)
+		ino.mu.Unlock()
+	}
+	endOff := offset + srclen
+	if endOff < offset {
+		ino.writeMu.Unlock()
+		return 0, offset, linuxerr.EINVAL
+	}
+	srclen, err = vfs.CheckLimit(ctx, offset, srclen)
+	if err != nil {
+		ino.writeMu.Unlock()
+		return 0, offset, err
+	}
+	src = src.TakeFirst64(srclen)
+
 	if ino.fs.mf == nil {
-		return fd.pwriteDirect(ctx, ino, src, uint64(offset))
+		n, werr := fd.pwriteDirect(ctx, ino, src, uint64(offset))
+		if n > 0 {
+			ino.killPriv(ino.fs.now())
+		}
+		ino.writeMu.Unlock()
+		return n, offset + n, werr
 	}
 
 	start := uint64(offset)
-	end := start + uint64(src.NumBytes())
+	end := start + uint64(srclen)
 	pgStart := hostarch.PageRoundDown(start)
 	pgEnd, ok := hostarch.PageRoundUp(end)
 	if !ok {
-		return 0, linuxerr.EINVAL
+		ino.writeMu.Unlock()
+		return 0, offset, linuxerr.EINVAL
 	}
 	mr := memmap.MappableRange{Start: pgStart, End: pgEnd}
 
@@ -261,69 +318,105 @@ func (fd *regularFileFD) PWrite(ctx context.Context, src usermem.IOSequence, off
 	// Avoid reading from disk for full-page overwrites.
 	needDiskRead := start != pgStart || end != pgEnd
 
+	// Pre-populate pages, then unlock dataMu before CopyInTo so mm address
+	// translation (which may invoke Translate on this inode) never deadlocks.
 	ino.dataMu.Lock()
 	pagesAlloced, fillErr := ino.fillCacheLocked(ctx, mr, mr, diskSize, needDiskRead)
 	if pagesAlloced > 0 {
 		ino.fs.cachedPages.Add(pagesAlloced)
 	}
+	ino.dataMu.Unlock()
 	if fillErr != nil && fillErr != io.EOF {
-		ino.dataMu.Unlock()
-		return 0, fillErr
+		ino.writeMu.Unlock()
+		return 0, offset, fillErr
 	}
 
 	w := &pageCacheWriter{
-		inode: ino,
-		off:   start,
-		end:   end,
+		ctx:          ctx,
+		inode:        ino,
+		off:          start,
+		end:          end,
+		diskSize:     diskSize,
+		needDiskRead: needDiskRead,
 	}
-	n, err := src.CopyInTo(ctx, w)
+	n, werr := src.CopyInTo(ctx, w)
+
 	if n > 0 {
 		writtenEnd := start + uint64(n)
 		dirtyEnd, _ := hostarch.PageRoundUp(writtenEnd)
+		ino.dataMu.Lock()
 		ino.dirty.MarkDirty(memmap.MappableRange{Start: pgStart, End: dirtyEnd})
-	}
-	ino.dataMu.Unlock()
+		var dirtyTotal uint64
+		for seg := ino.dirty.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+			dirtyTotal += seg.Range().Length()
+		}
+		ino.dataMu.Unlock()
 
-	if n > 0 {
 		now := ino.fs.now()
 		ino.mu.Lock()
-		if writtenEnd := start + uint64(n); writtenEnd > ino.size {
+		if writtenEnd > ino.size {
 			ino.size = writtenEnd
 		}
+		ino.dirtyBytes = dirtyTotal
 		ino.mtime = now
 		ino.ctime = now
 		ino.dirtyMeta = true
 		ino.mu.Unlock()
 
+		ino.killPriv(now)
+
 		// In PerOp eager durability mode, flush dirty pages immediately so every
 		// completed write(2) is durable in the JBD2 log.
 		if ino.fs.commitMode == ext4.CommitModePerOp {
-			if serr := ino.syncDirtyPages(ctx); serr != nil && err == nil {
-				err = serr
+			if serr := ino.syncDirtyPages(ctx); serr != nil && werr == nil {
+				werr = serr
 			}
 		}
 	}
+	ino.writeMu.Unlock()
 
 	if pagesAlloced > 0 {
 		ino.fs.evictPageCacheIfNeeded(ctx, ino)
 	}
-	return n, err
+	return n, offset + n, werr
 }
 
 type pageCacheWriter struct {
-	inode *inode
-	off   uint64
-	end   uint64
+	ctx          context.Context
+	inode        *inode
+	off          uint64
+	end          uint64
+	diskSize     uint64
+	needDiskRead bool
 }
 
 // WriteFromBlocks implements safemem.Writer.WriteFromBlocks.
-// Preconditions: inode.dataMu is held for writing; all pages in [off, end) are in cache.
+// Acquires inode.dataMu internally (after mm has resolved user mappings) to
+// preserve lock ordering: mm.activeMu -> inode.dataMu.
 func (w *pageCacheWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error) {
 	var total uint64
 	for !srcs.IsEmpty() && w.off < w.end {
+		w.inode.dataMu.Lock()
 		seg := w.inode.cache.FindSegment(w.off)
 		if !seg.Ok() {
-			return total, linuxerr.EIO
+			pgStart := hostarch.PageRoundDown(w.off)
+			pgEnd, ok := hostarch.PageRoundUp(w.end)
+			if !ok {
+				w.inode.dataMu.Unlock()
+				return total, linuxerr.EINVAL
+			}
+			mr := memmap.MappableRange{Start: pgStart, End: pgEnd}
+			if alloced, fillErr := w.inode.fillCacheLocked(w.ctx, mr, mr, w.diskSize, w.needDiskRead); alloced > 0 {
+				w.inode.fs.cachedPages.Add(alloced)
+			} else if fillErr != nil && fillErr != io.EOF {
+				w.inode.dataMu.Unlock()
+				return total, fillErr
+			}
+			seg = w.inode.cache.FindSegment(w.off)
+			if !seg.Ok() {
+				w.inode.dataMu.Unlock()
+				return total, linuxerr.EIO
+			}
 		}
 		segEnd := seg.End()
 		if segEnd > w.end {
@@ -333,9 +426,11 @@ func (w *pageCacheWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error)
 		fr := seg.FileRangeOf(memmap.MappableRange{Start: w.off, End: w.off + avail})
 		ims, err := w.inode.fs.mf.MapInternal(fr, hostarch.Write)
 		if err != nil {
+			w.inode.dataMu.Unlock()
 			return total, err
 		}
 		n, cpErr := safemem.CopySeq(ims, srcs)
+		w.inode.dataMu.Unlock()
 		w.off += n
 		total += n
 		srcs = srcs.DropFirst64(n)
@@ -393,14 +488,9 @@ func (w *ext4DirectWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *regularFileFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	fd.offMu.Lock()
-	defer fd.offMu.Unlock()
-	if fd.vfsfd.StatusFlags()&linux.O_APPEND != 0 {
-		fd.inode().mu.Lock()
-		fd.off = int64(fd.inode().size)
-		fd.inode().mu.Unlock()
-	}
-	n, err := fd.PWrite(ctx, src, fd.off, opts)
-	fd.off += n
+	n, finalOff, err := fd.pwrite(ctx, src, fd.off, opts)
+	fd.off = finalOff
+	fd.offMu.Unlock()
 	return n, err
 }
 
@@ -574,6 +664,9 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts vfs.S
 
 	now := i.fs.now()
 	if stat.Mask&linux.STATX_SIZE != 0 {
+		if i.isDir() {
+			return linuxerr.EISDIR
+		}
 		if !i.isRegular() {
 			return linuxerr.EINVAL
 		}
@@ -590,14 +683,22 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts vfs.S
 	if err != nil {
 		return err
 	}
+	clearSID := opts.ClearPrivs
 	if stat.Mask&linux.STATX_MODE != 0 {
 		di.Mode = (di.Mode & linux.S_IFMT) | (stat.Mode &^ linux.S_IFMT)
+		if clearSID {
+			di.Mode = uint16(vfs.ClearSUIDAndSGID(uint32(di.Mode)))
+			clearSID = false
+		}
 	}
 	if stat.Mask&linux.STATX_UID != 0 {
 		di.UID = stat.UID
 	}
 	if stat.Mask&linux.STATX_GID != 0 {
 		di.GID = stat.GID
+	}
+	if clearSID {
+		di.Mode = uint16(vfs.ClearSUIDAndSGID(uint32(di.Mode)))
 	}
 	if stat.Mask&linux.STATX_ATIME != 0 {
 		if stat.Atime.Nsec == linux.UTIME_NOW {
@@ -616,6 +717,15 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts vfs.S
 	di.Ctime = now
 	if err := i.fs.image.WriteInode(di); err != nil {
 		return err
+	}
+	if opts.ClearPrivs {
+		i.mu.Lock()
+		checkSecCap := i.hasSecCap
+		i.hasSecCap = false
+		i.mu.Unlock()
+		if checkSecCap {
+			_ = i.fs.image.RemoveXattr(i.ino, linux.XATTR_SECURITY_CAPABILITY, now)
+		}
 	}
 	i.mu.Lock()
 	i.refreshFromDiskLocked(di)
@@ -711,6 +821,7 @@ func (i *inode) syncDirtyPages(ctx context.Context) error {
 		i.mu.Lock()
 		i.diskSize = di.Size
 		i.blocks = di.Sectors(i.fs.image.BlockSize())
+		i.dirtyBytes = 0
 		if i.size < di.Size {
 			i.size = di.Size
 		}

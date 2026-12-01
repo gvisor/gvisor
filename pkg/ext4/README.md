@@ -54,6 +54,16 @@ bazel test \
   //runsc/specutils:specutils_test
 ```
 
+### Linux Syscall Tests (`_overlay_ext4`)
+
+20 core filesystem syscall test suites (`chmod`, `creat`, `fsync`, `getdents`, `link`, `lseek`, `mkdir`, `mknod`, `mmap`, `open_create`, `open`, `read`, `rename`, `stat`, `symlink`, `truncate`, `unlink`, `utimes`, `write`, `xattr`) are wired with `add_ext4_overlay = True` in `test/syscalls/BUILD` (tagged `ext4`, running `--overlay2=root:ext4=<tmp>/upper.ext4,size=512M` via `test/runner`):
+
+```bash
+bazel test --build_tests_only --test_tag_filters=ext4 //test/syscalls:all
+```
+
+*(Note: on workstations where `$HOME` is `0700`, pass `--test_env=TEST_TMPDIR=/tmp` so non-root subtests such as `LinkTest.PermissionDenied` and `XattrTest.WriteRemovesSecurityCapability` can traverse `$TEST_TMPDIR`.)*
+
 ### Live OCI Container Run
 
 ```bash

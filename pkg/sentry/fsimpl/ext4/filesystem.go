@@ -92,6 +92,9 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 	}
 	if child.inode.isSymlink() && rp.ShouldFollowSymlink() {
 		target, err := fs.image.Readlink(child.inode.ino)
+		if err == nil {
+			child.inode.touchAtime(rp.Mount())
+		}
 		child.DecRef(ctx)
 		if err != nil {
 			return nil, false, err
@@ -577,7 +580,12 @@ func (fs *filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (st
 		return "", err
 	}
 	defer d.DecRef(ctx)
-	return fs.image.Readlink(d.inode.ino)
+	target, err := fs.image.Readlink(d.inode.ino)
+	if err != nil {
+		return "", err
+	}
+	d.inode.touchAtime(rp.Mount())
+	return target, nil
 }
 
 // LinkAt implements vfs.FilesystemImpl.LinkAt.
@@ -591,6 +599,22 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 	targetD := vd.Dentry().Impl().(*dentry)
 	if targetD.inode.isDir() {
 		return linuxerr.EPERM
+	}
+	targetD.inode.mu.Lock()
+	targetMode := linux.FileMode(targetD.inode.mode)
+	targetUID := auth.KUID(targetD.inode.uid)
+	targetGID := auth.KGID(targetD.inode.gid)
+	targetNlink := targetD.inode.nlink
+	targetD.inode.mu.Unlock()
+	linkCreds := auth.CredentialsFromContext(ctx)
+	if linkCreds == nil {
+		linkCreds = rp.Credentials()
+	}
+	if err := vfs.MayLink(linkCreds, targetMode, nil, targetUID, targetGID); err != nil {
+		return err
+	}
+	if targetNlink == 0 {
+		return linuxerr.ENOENT
 	}
 
 	fs.mu.Lock()
@@ -804,9 +828,13 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if fs.readOnly {
 		return linuxerr.EROFS
 	}
-	if opts.Flags != 0 {
+	if opts.Flags&^(linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE) != 0 {
 		return linuxerr.EINVAL
 	}
+	if opts.Flags&(linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE) == linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE {
+		return linuxerr.EINVAL
+	}
+	exchange := opts.Flags&linux.RENAME_EXCHANGE != 0
 	if rp.Mount() != oldParentVD.Mount() {
 		return linuxerr.EXDEV
 	}
@@ -841,6 +869,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 	if oldName == "." || oldName == ".." || newName == "." || newName == ".." {
 		fs.mu.Unlock()
+		if opts.Flags&linux.RENAME_NOREPLACE != 0 {
+			return linuxerr.EEXIST
+		}
 		return linuxerr.EBUSY
 	}
 	oldParentDir := oldParentVD.Dentry().Impl().(*dentry)
@@ -860,6 +891,10 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 	defer src.DecRef(ctx)
 
+	if opts.MustBeDir && !src.inode.isDir() {
+		fs.mu.Unlock()
+		return linuxerr.ENOTDIR
+	}
 	if src.inode.isDir() && genericIsAncestorDentry(fs, src, newParentDir) {
 		fs.mu.Unlock()
 		return linuxerr.EINVAL
@@ -869,6 +904,20 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if existing, err := fs.lookupLocked(newParentDir, newName); err == nil {
 		dst = existing
 		defer dst.DecRef(ctx)
+		if opts.Flags&linux.RENAME_NOREPLACE != 0 {
+			fs.mu.Unlock()
+			return linuxerr.EEXIST
+		}
+		if exchange {
+			if dst.inode.isDir() && genericIsAncestorDentry(fs, dst, oldParentDir) {
+				fs.mu.Unlock()
+				return linuxerr.EINVAL
+			}
+			if rp.MustBeDir() && !dst.inode.isDir() {
+				fs.mu.Unlock()
+				return linuxerr.ENOTDIR
+			}
+		}
 		if dst.inode == src.inode {
 			fs.mu.Unlock()
 			return nil
@@ -876,6 +925,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	} else if !linuxerr.Equals(linuxerr.ENOENT, err) {
 		fs.mu.Unlock()
 		return err
+	} else if exchange {
+		fs.mu.Unlock()
+		return linuxerr.ENOENT
 	}
 
 	if err := rp.Mount().CheckBeginWrite(); err != nil {
@@ -895,6 +947,34 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err != nil {
 		fs.mu.Unlock()
 		return err
+	}
+
+	if exchange {
+		if err := fs.image.Exchange(oldParentDir.inode.ino, oldName, newParentDir.inode.ino, newName, fs.now()); err != nil {
+			vfsObj.AbortRenameDentry(&handle, &src.vfsd, dstVFSD)
+			fs.mu.Unlock()
+			return err
+		}
+		vfsObj.RenameBegin(&handle)
+		if oldParentDir.childMap == nil {
+			oldParentDir.childMap = make(map[string]*dentry)
+		}
+		if newParentDir.childMap == nil {
+			newParentDir.childMap = make(map[string]*dentry)
+		}
+		genericSetParentAndName(fs, src, newParentDir, newName)
+		genericSetParentAndName(fs, dst, oldParentDir, oldName)
+		newParentDir.childMap[newName] = src
+		oldParentDir.childMap[oldName] = dst
+		oldParentDir.inode.refreshMetadataFromDisk()
+		if newParentDir != oldParentDir {
+			newParentDir.inode.refreshMetadataFromDisk()
+		}
+		src.inode.refreshMetadataFromDisk()
+		dst.inode.refreshMetadataFromDisk()
+		vfsObj.CommitRenameExchangeDentry(&handle, &src.vfsd, dstVFSD)
+		fs.mu.Unlock()
+		return nil
 	}
 
 	_, replacedZero, err := fs.image.Rename(oldParentDir.inode.ino, oldName, newParentDir.inode.ino, newName, false /* freeReplacedIfZero */, fs.now())
@@ -1038,6 +1118,11 @@ func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 	if err := fs.image.SetXattr(d.inode.ino, opts.Name, opts.Value, opts.Flags, fs.now()); err != nil {
 		return err
 	}
+	if opts.Name == linux.XATTR_SECURITY_CAPABILITY {
+		d.inode.mu.Lock()
+		d.inode.hasSecCap = true
+		d.inode.mu.Unlock()
+	}
 	d.inode.refreshMetadataFromDisk()
 	return nil
 }
@@ -1060,6 +1145,11 @@ func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 	defer rp.Mount().EndWrite()
 	if err := fs.image.RemoveXattr(d.inode.ino, name, fs.now()); err != nil {
 		return err
+	}
+	if name == linux.XATTR_SECURITY_CAPABILITY {
+		d.inode.mu.Lock()
+		d.inode.hasSecCap = false
+		d.inode.mu.Unlock()
 	}
 	d.inode.refreshMetadataFromDisk()
 	return nil

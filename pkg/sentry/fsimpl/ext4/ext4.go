@@ -292,22 +292,29 @@ type inode struct {
 	fs  *filesystem
 	ino uint32
 
-	// mu protects cached metadata fields, diskSize, dirtyMeta, and unlinked.
-	mu        sync.Mutex
-	mode      uint16
-	uid       uint32
-	gid       uint32
-	rdevMajor uint32
-	rdevMinor uint32
-	size      uint64
-	diskSize  uint64
-	blocks    uint64 // in 512-byte sectors
-	nlink     uint16
-	atime     time.Time
-	mtime     time.Time
-	ctime     time.Time
-	dirtyMeta bool
-	unlinked  bool
+	// writeMu serializes writes (including O_APPEND offset reads + size updates)
+	// and is ordered above mm.activeMu (never acquired by Translate).
+	writeMu sync.Mutex
+
+	// mu protects cached metadata fields, diskSize, dirtyMeta, dirtyBytes,
+	// hasSecCap, and unlinked.
+	mu         sync.Mutex
+	mode       uint16
+	uid        uint32
+	gid        uint32
+	rdevMajor  uint32
+	rdevMinor  uint32
+	size       uint64
+	diskSize   uint64
+	blocks     uint64 // in 512-byte sectors
+	dirtyBytes uint64 // bytes of dirty cached pages pending writeback
+	nlink      uint16
+	atime      time.Time
+	mtime      time.Time
+	ctime      time.Time
+	dirtyMeta  bool
+	hasSecCap  bool
+	unlinked   bool
 
 	// mapsMu protects mappings.
 	mapsMu   sync.Mutex
@@ -332,7 +339,10 @@ func (fs *filesystem) getOrLoadInodeLocked(ino uint32) (*inode, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fs.registerInodeLocked(di), nil
+	i := fs.registerInodeLocked(di)
+	// Existing on-disk inode might carry security.capability xattr.
+	i.hasSecCap = true
+	return i, nil
 }
 
 func (fs *filesystem) registerInodeLocked(di *ext4.DiskInode) *inode {
@@ -416,6 +426,43 @@ func (i *inode) isDir() bool     { return i.fileType() == linux.S_IFDIR }
 func (i *inode) isRegular() bool { return i.fileType() == linux.S_IFREG }
 func (i *inode) isSymlink() bool { return i.fileType() == linux.S_IFLNK }
 
+func (i *inode) touchAtime(mnt *vfs.Mount) {
+	if i.fs.readOnly || mnt == nil || mnt.Options().Flags.NoATime || mnt.ReadOnly() {
+		return
+	}
+	now := i.fs.now()
+	i.mu.Lock()
+	i.atime = now
+	i.dirtyMeta = true
+	i.mu.Unlock()
+}
+
+func (i *inode) killPriv(now time.Time) {
+	i.mu.Lock()
+	oldMode := i.mode
+	newMode := uint16(vfs.ClearSUIDAndSGID(uint32(oldMode)))
+	modeChanged := newMode != oldMode
+	if modeChanged {
+		i.mode = newMode
+		i.ctime = now
+		i.dirtyMeta = true
+	}
+	checkSecCap := i.hasSecCap
+	i.hasSecCap = false
+	i.mu.Unlock()
+
+	if modeChanged {
+		if di, err := i.fs.image.ReadInode(i.ino); err == nil {
+			di.Mode = newMode
+			di.Ctime = now
+			_ = i.fs.image.WriteInode(di)
+		}
+	}
+	if checkSecCap {
+		_ = i.fs.image.RemoveXattr(i.ino, linux.XATTR_SECURITY_CAPABILITY, now)
+	}
+}
+
 func (i *inode) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
 	i.mu.Lock()
 	mode := linux.FileMode(i.mode)
@@ -438,7 +485,11 @@ func (i *inode) statTo(stat *linux.Statx) {
 	stat.Mode = i.mode
 	stat.Ino = uint64(i.ino)
 	stat.Size = i.size
-	stat.Blocks = i.blocks
+	blocks := i.blocks
+	if dirtySectors := (i.dirtyBytes + 511) / 512; dirtySectors > blocks {
+		blocks = dirtySectors
+	}
+	stat.Blocks = blocks
 	stat.Atime = linux.StatxTimestamp{Sec: i.atime.Unix(), Nsec: uint32(i.atime.Nanosecond())}
 	stat.Mtime = linux.StatxTimestamp{Sec: i.mtime.Unix(), Nsec: uint32(i.mtime.Nanosecond())}
 	stat.Ctime = linux.StatxTimestamp{Sec: i.ctime.Unix(), Nsec: uint32(i.ctime.Nanosecond())}

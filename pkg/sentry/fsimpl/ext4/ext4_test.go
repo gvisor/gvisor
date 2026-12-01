@@ -96,9 +96,9 @@ func mountExt4(t *testing.T, imgPath string, readOnly bool) *mountedExt4 {
 		t.Fatalf("dup image fd: %v", err)
 	}
 
-	ctx := contexttest.Context(t)
+	ctx := contexttest.RootContext(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
-	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	creds := auth.CredentialsFromContext(ctx)
 	vfsObj := &vfs.VirtualFilesystem{}
 	if err := vfsObj.Init(ctx); err != nil {
 		t.Fatalf("vfs.Init: %v", err)
@@ -284,9 +284,9 @@ func TestPageCacheCoherenceAndBoundedEviction(t *testing.T) {
 		t.Fatalf("dup: %v", err)
 	}
 
-	ctx := contexttest.Context(t)
+	ctx := contexttest.RootContext(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
-	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	creds := auth.CredentialsFromContext(ctx)
 	vfsObj := &vfs.VirtualFilesystem{}
 	if err := vfsObj.Init(ctx); err != nil {
 		t.Fatalf("vfs.Init: %v", err)

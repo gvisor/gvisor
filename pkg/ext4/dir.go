@@ -803,6 +803,117 @@ func (img *Image) Rename(oldParentIno uint32, oldName string, newParentIno uint3
 	return replacedIno, replacedZeroLinks, err
 }
 
+// Exchange atomically swaps two existing directory entries (RENAME_EXCHANGE)
+// inside a single JBD2 transaction, updating ".." and parent link counts when
+// either exchanged entry is a directory moved across parents.
+func (img *Image) Exchange(oldParentIno uint32, oldName string, newParentIno uint32, newName string, now time.Time) error {
+	img.mu.Lock()
+	defer img.mu.Unlock()
+	if img.readOnly {
+		return linuxerr.EROFS
+	}
+	if len(oldName) == 0 || len(oldName) > MaxNameLen || len(newName) == 0 || len(newName) > MaxNameLen {
+		return linuxerr.ENAMETOOLONG
+	}
+	if oldParentIno == newParentIno && oldName == newName {
+		return nil
+	}
+	return img.withTxLocked(func() error {
+		oldParent, err := img.readInodeLocked(oldParentIno)
+		if err != nil {
+			return err
+		}
+		if !oldParent.IsDir() {
+			return linuxerr.ENOTDIR
+		}
+		newParent := oldParent
+		if newParentIno != oldParentIno {
+			newParent, err = img.readInodeLocked(newParentIno)
+			if err != nil {
+				return err
+			}
+			if !newParent.IsDir() {
+				return linuxerr.ENOTDIR
+			}
+		}
+
+		srcEntry, err := img.lookupInDirLocked(oldParent, oldName)
+		if err != nil {
+			return err
+		}
+		dstEntry, err := img.lookupInDirLocked(newParent, newName)
+		if err != nil {
+			return err
+		}
+		if srcEntry.Ino == dstEntry.Ino {
+			return nil
+		}
+
+		srcInode, err := img.readInodeLocked(srcEntry.Ino)
+		if err != nil {
+			return err
+		}
+		dstInode, err := img.readInodeLocked(dstEntry.Ino)
+		if err != nil {
+			return err
+		}
+
+		srcFT := ModeToExt4FileType(srcInode.Mode)
+		dstFT := ModeToExt4FileType(dstInode.Mode)
+
+		if err := img.updateDirEntryLocked(oldParent, oldName, dstInode.Ino, dstFT, now); err != nil {
+			return err
+		}
+		if oldParentIno == newParentIno {
+			newParent = oldParent
+		}
+		if err := img.updateDirEntryLocked(newParent, newName, srcInode.Ino, srcFT, now); err != nil {
+			return err
+		}
+
+		if oldParentIno != newParentIno {
+			if srcInode.IsDir() {
+				if err := img.updateDirEntryLocked(srcInode, "..", newParentIno, FTDir, now); err != nil {
+					return err
+				}
+			}
+			if dstInode.IsDir() {
+				if err := img.updateDirEntryLocked(dstInode, "..", oldParentIno, FTDir, now); err != nil {
+					return err
+				}
+			}
+			if srcInode.IsDir() && !dstInode.IsDir() {
+				if oldParent.LinksCount > 0 {
+					oldParent.LinksCount--
+				}
+				newParent.LinksCount++
+			} else if !srcInode.IsDir() && dstInode.IsDir() {
+				if newParent.LinksCount > 0 {
+					newParent.LinksCount--
+				}
+				oldParent.LinksCount++
+			}
+			if err := img.writeInodeLocked(oldParent); err != nil {
+				return err
+			}
+			if err := img.writeInodeLocked(newParent); err != nil {
+				return err
+			}
+		} else {
+			if err := img.writeInodeLocked(oldParent); err != nil {
+				return err
+			}
+		}
+
+		srcInode.Ctime = now
+		if err := img.writeInodeLocked(srcInode); err != nil {
+			return err
+		}
+		dstInode.Ctime = now
+		return img.writeInodeLocked(dstInode)
+	})
+}
+
 // FreeInode removes an unlinked inode from the orphan list and frees all of
 // its blocks inside a JBD2 transaction.
 func (img *Image) FreeInode(ino uint32) error {
