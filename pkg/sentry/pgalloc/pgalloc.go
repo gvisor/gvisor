@@ -1280,10 +1280,6 @@ func (f *MemoryFile) FirstSharedRange(fr memmap.FileRange) (memmap.FileRange, bo
 // by SharedBytes.
 const PSSShift = 12
 
-// sharedBytesYieldSegments is the maximum number of unfree segments
-// SharedBytes visits per f.mu lock acquisition.
-const sharedBytesYieldSegments = 1024
-
 // SharedBytes returns the number of bytes in fr on which more than one
 // non-loader reference is held, and the sum over those pages of the page size
 // divided by the page's reference count, in units of 2^-PSSShift bytes.
@@ -1306,54 +1302,35 @@ func (f *MemoryFile) SharedBytes(fr memmap.FileRange) (shared, pss uint64) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	segs := 0
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unfree := &f.unfreeSmall
 		if chunk.huge {
 			unfree = &f.unfreeHuge
 		}
-		pos := chunkFR.Start
-		ufseg := unfree.FindSegment(pos)
-		for {
-			if !ufseg.Ok() {
-				panic(fmt.Sprintf("missing unfree segment at %#x in %v", pos, fr))
-			}
-			segEnd := min(ufseg.End(), chunkFR.End)
+		unfree.VisitFullRange(chunkFR, func(ufseg unfreeIterator) bool {
 			if refs := ufseg.ValuePtr().refs; refs > 1 {
+				segFR := ufseg.Range().Intersect(chunkFR)
 				if f.asyncLoadTempRefs.IsEmpty() {
-					add(segEnd-pos, refs)
+					add(segFR.Length(), refs)
 				} else {
-					cur := pos
-					for tseg := f.asyncLoadTempRefs.LowerBoundSegment(cur); tseg.Ok() && tseg.Start() < segEnd; tseg = tseg.NextSegment() {
+					cur := segFR.Start
+					for tseg := f.asyncLoadTempRefs.LowerBoundSegment(cur); tseg.Ok() && tseg.Start() < segFR.End; tseg = tseg.NextSegment() {
 						if tseg.Start() > cur {
 							add(tseg.Start()-cur, refs)
 							cur = tseg.Start()
 						}
-						tEnd := min(tseg.End(), segEnd)
+						tEnd := min(tseg.End(), segFR.End)
 						add(tEnd-cur, refs-1)
 						cur = tEnd
 					}
-					if cur < segEnd {
-						add(segEnd-cur, refs)
+					if cur < segFR.End {
+						add(segFR.End-cur, refs)
 					}
 				}
 			}
-			pos = segEnd
-			segs++
-			if segs >= sharedBytesYieldSegments {
-				segs = 0
-				f.mu.Unlock()
-				f.mu.Lock()
-				if pos >= chunkFR.End {
-					return true
-				}
-				ufseg = unfree.FindSegment(pos)
-			} else if pos >= chunkFR.End {
-				return true
-			} else {
-				ufseg, _ = ufseg.NextNonEmpty()
-			}
-		}
+			return true
+		})
+		return true
 	})
 	return shared, pss
 }
