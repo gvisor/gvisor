@@ -924,3 +924,149 @@ func TestShadowCommitPreOpBackpressureBoundsRunningTx(t *testing.T) {
 	}
 	runE2fsckOptional(t, imgPath)
 }
+
+func TestConcurrentReadersWritersAndShadowCommits(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		t.Fatalf("NewFileDevice: %v", err)
+	}
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode:        CommitModeBatched,
+		SyncMode:          SyncModeNoFsync,
+		MaxBatchBlocks:    16,
+		BufferCacheBlocks: 16, // Small cache to force concurrent misses + evictions.
+		CommitInterval:    2 * time.Millisecond,
+	})
+	if err != nil {
+		dev.Close()
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	dir, _, err := img.CreateDir(RootIno, "rw", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	// Seed enough entries to promote dir to HTree plus a regular file, xattr, and symlink.
+	const seedFiles = 180
+	var readInos []uint32
+	expected := make(map[uint32][]byte)
+	for i := 0; i < seedFiles; i++ {
+		name := fmt.Sprintf("seed-%04d", i)
+		fi, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+		if err != nil {
+			t.Fatalf("CreateRegularFile(%s): %v", name, err)
+		}
+		if i < 12 {
+			data := bytes.Repeat([]byte{byte('A' + i)}, 10000)
+			if _, err := img.WriteData(fi.Ino, 0, data, now); err != nil {
+				t.Fatalf("WriteData(%s): %v", name, err)
+			}
+			if err := img.SetXattr(fi.Ino, "user.tag", name, 0, now); err != nil {
+				t.Fatalf("SetXattr(%s): %v", name, err)
+			}
+			readInos = append(readInos, fi.Ino)
+			expected[fi.Ino] = data
+		}
+	}
+	sym, _, err := img.CreateSymlink(dir.Ino, "link0", "seed-0000", 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateSymlink: %v", err)
+	}
+
+	const numReaders = 8
+	const numWriters = 4
+	var wg sync.WaitGroup
+	errCh := make(chan error, numReaders+numWriters)
+
+	for r := 0; r < numReaders; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			buf := make([]byte, 10000)
+			part := make([]byte, 777)
+			for iter := 0; iter < 100; iter++ {
+				ino := readInos[(id+iter)%len(readInos)]
+				want := expected[ino]
+				n, err := img.ReadData(ino, 0, buf)
+				if err != nil || n != len(want) || !bytes.Equal(buf[:n], want) {
+					errCh <- fmt.Errorf("reader %d aligned ReadData(%d): n=%d err=%v", id, ino, n, err)
+					return
+				}
+				n, err = img.ReadData(ino, 333, part)
+				if err != nil || n != len(part) || !bytes.Equal(part[:n], want[333:333+len(part)]) {
+					errCh <- fmt.Errorf("reader %d partial ReadData(%d): n=%d err=%v", id, ino, n, err)
+					return
+				}
+				name := fmt.Sprintf("seed-%04d", (id+iter)%len(readInos))
+				ent, err := img.Lookup(dir.Ino, name)
+				if err != nil || ent.Ino != ino {
+					errCh <- fmt.Errorf("reader %d Lookup(%s): ent=%+v err=%v", id, name, ent, err)
+					return
+				}
+				val, err := img.GetXattr(ino, "user.tag")
+				if err != nil || val != name {
+					errCh <- fmt.Errorf("reader %d GetXattr(%d): got %q want %q err=%v", id, ino, val, name, err)
+					return
+				}
+				if iter%10 == 0 {
+					if _, err := img.ListXattr(ino); err != nil {
+						errCh <- fmt.Errorf("reader %d ListXattr: %v", id, err)
+						return
+					}
+					if target, err := img.Readlink(sym.Ino); err != nil || target != "seed-0000" {
+						errCh <- fmt.Errorf("reader %d Readlink: got %q err=%v", id, target, err)
+						return
+					}
+					if _, err := img.ReadDir(dir.Ino); err != nil {
+						errCh <- fmt.Errorf("reader %d ReadDir: %v", id, err)
+						return
+					}
+					_ = img.Stats()
+				}
+			}
+		}(r)
+	}
+
+	for w := 0; w < numWriters; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte{byte('0' + id)}, 4096)
+			for iter := 0; iter < 40; iter++ {
+				name := fmt.Sprintf("w%d-%03d", id, iter)
+				fi, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+				if err != nil {
+					errCh <- fmt.Errorf("writer %d CreateRegularFile(%s): %v", id, name, err)
+					return
+				}
+				if _, err := img.WriteData(fi.Ino, 0, payload, now); err != nil {
+					errCh <- fmt.Errorf("writer %d WriteData(%s): %v", id, name, err)
+					return
+				}
+				if iter%2 == 1 {
+					if _, _, _, err := img.Unlink(dir.Ino, name, true, now); err != nil {
+						errCh <- fmt.Errorf("writer %d Unlink(%s): %v", id, name, err)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}

@@ -1049,11 +1049,12 @@ type JournalStats struct {
 
 // Stats returns current journal and metadata buffer cache counters.
 func (img *Image) Stats() JournalStats {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
+	hits, misses := img.bufCache.stats()
 	st := JournalStats{
-		CacheHits:   img.bufCache.hits,
-		CacheMisses: img.bufCache.misses,
+		CacheHits:   hits,
+		CacheMisses: misses,
 	}
 	if img.journal != nil {
 		st.CommitsTotal = img.journal.commitsTotal

@@ -162,7 +162,7 @@ func (img *Image) stampExtentBlock(di *DiskInode, blkBuf []byte) {
 	}
 }
 
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) verifyExtentBlock(di *DiskInode, blkBuf []byte) error {
 	if img.sb.HasMetadataCsum() {
 		got := binary.LittleEndian.Uint32(blkBuf[len(blkBuf)-ExtentTailSize:])
@@ -176,7 +176,7 @@ func (img *Image) verifyExtentBlock(di *DiskInode, blkBuf []byte) error {
 
 // lookupBlockLocked maps logical block lblock of di to its physical block.
 //
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) lookupBlockLocked(di *DiskInode, lblock uint32) (uint64, bool, error) {
 	phys, _, found, _, err := img.lookupRunLocked(di, lblock, 1)
 	return phys, found, err
@@ -678,8 +678,8 @@ func (img *Image) ensureBlockLocked(di *DiskInode, lblock uint32, isMeta bool) (
 
 // ReadData reads up to len(dst) bytes from inode ino starting at offset.
 func (img *Image) ReadData(ino uint32, offset uint64, dst []byte) (int, error) {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	di, err := img.readInodeLocked(ino)
 	if err != nil {
 		return 0, err
@@ -687,7 +687,7 @@ func (img *Image) ReadData(ino uint32, offset uint64, dst []byte) (int, error) {
 	return img.readDataLocked(di, offset, dst)
 }
 
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) readDataLocked(di *DiskInode, offset uint64, dst []byte) (int, error) {
 	if offset >= di.Size {
 		return 0, io.EOF
@@ -744,11 +744,16 @@ func (img *Image) readDataLocked(di *DiskInode, offset uint64, dst []byte) (int,
 		if !found {
 			clear(dst[total : total+int(toRead)])
 		} else {
-			buf := img.scratchBlk
-			if err := img.readBlockRaw(phys, buf); err != nil {
+			bp := img.getBlockBuf()
+			buf := *bp
+			err := img.readBlockRaw(phys, buf)
+			if err == nil {
+				copy(dst[total:total+int(toRead)], buf[blkOff:blkOff+toRead])
+			}
+			img.putBlockBuf(bp)
+			if err != nil {
 				return total, err
 			}
-			copy(dst[total:total+int(toRead)], buf[blkOff:blkOff+toRead])
 		}
 		total += int(toRead)
 	}
@@ -828,12 +833,10 @@ func insertExtentRun(extents []extentLeaf, lblock uint32, phys uint64, got uint3
 	return extents
 }
 
-// lookupRunLocked returns the contiguous physical run starting at lblock, up to
-// maxBlocks blocks. If found == false, runLen is the number of consecutive hole
 // lookupRunLocked resolves a contiguous run of mapped, unwritten, or hole
 // blocks starting at lblock up to maxBlocks, validating physical block bounds.
 //
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) lookupRunLocked(di *DiskInode, lblock, maxBlocks uint32) (physStart uint64, runLen uint32, found bool, unwritten bool, err error) {
 	if maxBlocks == 0 {
 		return 0, 0, false, false, nil

@@ -788,12 +788,14 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		upperOpts.GetFilesystemOptions = vfs.GetFilesystemOptions{
 			InternalMount: true,
 			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync", filestoreFD.Release()),
+			InternalData: &ext4.FilesystemOpts{
+				UniqueID: ext4.UpperResourceID(c.containerName, dst),
+			},
 		}
 		upper, err = c.l.k.VFS().MountDisconnected(ctx, creds, "" /* source */, ext4.Name, &upperOpts)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create ext4 upper layer for overlay, opts: %+v: %v", upperOpts, err)
 		}
-		c.l.hasExt4Overlay.Store(true)
 	} else {
 		// Upper is a tmpfs mount to keep all modifications inside the sandbox.
 		tmpfsOpts := tmpfs.FilesystemOpts{
@@ -1953,15 +1955,17 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 
 	if rootfsConf := c.goferMountConfs[0]; rootfsConf.IsFilestorePresent() {
 		if rootfsConf.IsExt4Overlay() {
-			return fmt.Errorf("checkpoint/restore is not yet implemented for ext4 overlay upper")
-		}
-		mf, loaded, err := createPrivateMemoryFile(c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore"), rootKey, c.containerID, c.l.fsRestore)
-		if err != nil {
-			return fmt.Errorf("failed to create private memory file for mount rootfs: %w", err)
-		}
-		restoreMnts.mfmap[rootKey] = mf
-		if loaded {
-			restoreMnts.fsCheckpointedMfs[rootKey] = struct{}{}
+			ext4Key := ext4.UpperResourceID(c.containerName, "/")
+			restoreMnts.fdmap[ext4Key] = c.goferFilestoreFDs.remove()
+		} else {
+			mf, loaded, err := createPrivateMemoryFile(c.goferFilestoreFDs.removeAsFD().ReleaseToFile("overlay-filestore"), rootKey, c.containerID, c.l.fsRestore)
+			if err != nil {
+				return fmt.Errorf("failed to create private memory file for mount rootfs: %w", err)
+			}
+			restoreMnts.mfmap[rootKey] = mf
+			if loaded {
+				restoreMnts.fsCheckpointedMfs[rootKey] = struct{}{}
+			}
 		}
 	}
 	// prepareMounts() consumes the remaining FDs for submounts.
@@ -1994,15 +1998,17 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 		}
 		if submount.filestoreFD != nil {
 			if submount.goferMountConf.IsExt4Overlay() {
-				return fmt.Errorf("checkpoint/restore is not yet implemented for ext4 overlay upper on mount %q", submount.mount.Destination)
-			}
-			mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore)
-			if err != nil {
-				return fmt.Errorf("failed to create private memory file for mount %q: %w", submount.mount.Destination, err)
-			}
-			restoreMnts.mfmap[key] = mf
-			if loaded {
-				restoreMnts.fsCheckpointedMfs[key] = struct{}{}
+				ext4Key := ext4.UpperResourceID(c.containerName, submount.mount.Destination)
+				restoreMnts.fdmap[ext4Key] = submount.filestoreFD.Release()
+			} else {
+				mf, loaded, err := createPrivateMemoryFile(submount.filestoreFD.ReleaseToFile("overlay-filestore"), key, c.containerID, c.l.fsRestore)
+				if err != nil {
+					return fmt.Errorf("failed to create private memory file for mount %q: %w", submount.mount.Destination, err)
+				}
+				restoreMnts.mfmap[key] = mf
+				if loaded {
+					restoreMnts.fsCheckpointedMfs[key] = struct{}{}
+				}
 			}
 		}
 	}

@@ -55,6 +55,12 @@ type OpenOptions struct {
 	// CommitInterval controls background JBD2 commit frequency in CommitModeBatched.
 	// Zero disables the background ticker (commits happen on MaxBatchBlocks/Commit/Sync/Close).
 	CommitInterval time.Duration
+
+	// SkipOrphanRecovery skips reclaiming s_last_orphan inodes on RW Open.
+	// Used by checkpoint/restore (CompleteRestore) where open-unlinked inodes
+	// remain live in restored in-memory VFS state and will be freed via
+	// FreeInode when their last restored reference closes.
+	SkipOrphanRecovery bool
 }
 
 // Image represents an open ext4 filesystem image backed by a BlockDevice.
@@ -63,6 +69,7 @@ type OpenOptions struct {
 //
 //	commitMu
 //	  mu
+//	    bufCache.mu
 type Image struct {
 	dev            BlockDevice
 	readOnly       bool
@@ -70,13 +77,17 @@ type Image struct {
 	syncMode       SyncMode
 	maxBatchBlocks int
 	commitWakeCh   chan struct{} // buffered(1), signals commitLoop when batch fills
+	bufCache       *metaBufferCache
+	blkPool        sync.Pool // pools *[]byte of length sb.BlockSize for concurrent readers
 
 	// commitMu serializes shadow JBD2 commits and checkpoints so journal I/O
 	// runs without holding mu.
 	commitMu sync.Mutex
 
-	// mu serializes on-disk metadata mutations, buffer cache, and allocator updates.
-	mu sync.Mutex
+	// mu protects on-disk metadata state, staged transaction views, and
+	// allocator updates. Read-only operations acquire RLock for concurrent
+	// pread/lookup/readdir/xattr access; mutations acquire Lock.
+	mu sync.RWMutex
 	// +checklocks:mu
 	sb *SuperBlock
 	// +checklocks:mu
@@ -86,9 +97,7 @@ type Image struct {
 	// +checklocks:mu
 	groupInodeHint []uint32 // per-group next-free-inode scan hint
 	// +checklocks:mu
-	bufCache *metaBufferCache
-	// +checklocks:mu
-	scratchBlk []byte // reusable block-sized scratch
+	scratchBlk []byte // reusable block-sized scratch for exclusive write paths only
 	// +checklocks:mu
 	activeTxGroupSnaps map[uint32]GroupDesc // lazy per-group snapshots for op rollback
 	// +checklocks:mu
@@ -210,7 +219,7 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 		}
 
 		// Reclaim any open-unlinked inodes recorded on s_last_orphan before crash.
-		if img.sb.LastOrphan != 0 {
+		if img.sb.LastOrphan != 0 && !opts.SkipOrphanRecovery {
 			recovered, err := img.recoverOrphansLocked()
 			if err != nil {
 				return nil, fmt.Errorf("orphan recovery failed: %w", err)
@@ -309,24 +318,40 @@ func loadSuperAndGroups(dev BlockDevice, readOnly bool) (*SuperBlock, []*GroupDe
 
 // BlockSize returns the filesystem block size in bytes.
 func (img *Image) BlockSize() uint32 {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	return img.sb.BlockSize
 }
 
 // MaxFileSize returns the maximum supported file size in bytes (ext4 32-bit
 // logical block index limit).
 func (img *Image) MaxFileSize() uint64 {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	return uint64(^uint32(0)) * uint64(img.sb.BlockSize)
 }
 
 // SuperBlock returns a snapshot copy of the superblock.
 func (img *Image) SuperBlock() SuperBlock {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	return *img.sb
+}
+
+// +checklocksread:img.mu
+func (img *Image) getBlockBuf() *[]byte {
+	if p := img.blkPool.Get(); p != nil {
+		bp := p.(*[]byte)
+		if uint32(len(*bp)) == img.sb.BlockSize {
+			return bp
+		}
+	}
+	b := make([]byte, img.sb.BlockSize)
+	return &b
+}
+
+func (img *Image) putBlockBuf(bp *[]byte) {
+	img.blkPool.Put(bp)
 }
 
 // Commit flushes any open compound running transaction into the JBD2 journal
@@ -623,7 +648,7 @@ func (img *Image) finishOpTxLocked(st opTxState, opErr error) (bool, error) {
 	return false, nil
 }
 
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) readBlockRaw(blk uint64, buf []byte) error {
 	if blk >= img.sb.BlocksCount {
 		return errCorrupt(fmt.Sprintf("block %d out of range (%d)", blk, img.sb.BlocksCount))
@@ -652,7 +677,7 @@ func (img *Image) writeBlockRaw(blk uint64, buf []byte) error {
 // 5. bufCache (bounded clean metadata LRU)
 // 6. raw BlockDevice read (populating bufCache)
 //
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) readMetaBlockLocked(blk uint64, buf []byte) error {
 	if blk >= img.sb.BlocksCount {
 		return errCorrupt(fmt.Sprintf("block %d out of range (%d)", blk, img.sb.BlocksCount))
@@ -787,7 +812,7 @@ func (img *Image) writeGroupDescLocked(g uint32) error {
 	return img.writeMetaBlockLocked(blk, buf)
 }
 
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) inodeLocation(ino uint32) (group uint32, idx uint32, byteOff int64, err error) {
 	if ino == 0 || ino > img.sb.InodesCount {
 		return 0, 0, 0, errInvalid(fmt.Sprintf("inode %d out of range", ino))
@@ -804,12 +829,12 @@ func (img *Image) inodeLocation(ino uint32) (group uint32, idx uint32, byteOff i
 
 // ReadInode loads and verifies inode ino from buffer cache / staged JBD2 state.
 func (img *Image) ReadInode(ino uint32) (*DiskInode, error) {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	return img.readInodeLocked(ino)
 }
 
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) readInodeLocked(ino uint32) (*DiskInode, error) {
 	_, _, byteOff, err := img.inodeLocation(ino)
 	if err != nil {
@@ -818,7 +843,9 @@ func (img *Image) readInodeLocked(ino uint32) (*DiskInode, error) {
 	bs := int64(img.sb.BlockSize)
 	blk := uint64(byteOff / bs)
 	offInBlk := int(byteOff % bs)
-	buf := img.scratchBlk
+	bp := img.getBlockBuf()
+	defer img.putBlockBuf(bp)
+	buf := *bp
 	if err := img.readMetaBlockLocked(blk, buf); err != nil {
 		return nil, err
 	}

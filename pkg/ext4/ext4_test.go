@@ -1159,7 +1159,7 @@ func TestHTreeCollisionChainAndMalformedGuards(t *testing.T) {
 	}
 
 	// Build a valid 2-leaf HTree with a continuation bit (hash|1) on leaf 2
-	// where "beta" lives in the continuation leaf and "alpha" in leaf 1, then
+	// where highName lives in the continuation leaf and lowName in leaf 1, then
 	// exercise lookup, update (Rename), and remove across the collision chain.
 	img.lockForMutation(true)
 	tx, err := img.beginOpTxLocked()
@@ -1167,25 +1167,25 @@ func TestHTreeCollisionChainAndMalformedGuards(t *testing.T) {
 		img.mu.Unlock()
 		t.Fatalf("beginOpTxLocked: %v", err)
 	}
-	setupErr := setupHTreeCollisionLocked(img, dir.Ino, RootIno, f1.Ino, f2.Ino, now)
+	lowName, highName, setupErr := setupHTreeCollisionLocked(img, dir.Ino, RootIno, f1.Ino, f2.Ino, now)
 	if err := img.finishOpTxAndUnlock(tx, setupErr); err != nil {
 		t.Fatalf("setupHTreeCollisionLocked: %v", err)
 	}
 
-	ent, err := img.Lookup(dir.Ino, "beta")
+	ent, err := img.Lookup(dir.Ino, highName)
 	if err != nil || ent.Ino != f2.Ino {
-		t.Fatalf("Lookup(beta) across collision chain = (%+v, %v), want ino=%d", ent, err, f2.Ino)
+		t.Fatalf("Lookup(%s) across collision chain = (%+v, %v), want ino=%d", highName, ent, err, f2.Ino)
 	}
-	// Replace "beta" with "alpha" via Rename to exercise htreeUpdateEntryLocked on continuation leaf.
-	if _, _, err := img.Rename(dir.Ino, "alpha", dir.Ino, "beta", false, now); err != nil {
+	// Replace highName with lowName via Rename to exercise htreeUpdateEntryLocked on continuation leaf.
+	if _, _, err := img.Rename(dir.Ino, lowName, dir.Ino, highName, false, now); err != nil {
 		t.Fatalf("Rename across collision chain: %v", err)
 	}
-	ent, err = img.Lookup(dir.Ino, "beta")
+	ent, err = img.Lookup(dir.Ino, highName)
 	if err != nil || ent.Ino != f1.Ino {
-		t.Fatalf("post-rename Lookup(beta) = (%+v, %v), want ino=%d", ent, err, f1.Ino)
+		t.Fatalf("post-rename Lookup(%s) = (%+v, %v), want ino=%d", highName, ent, err, f1.Ino)
 	}
-	if _, _, _, err := img.Unlink(dir.Ino, "beta", false, now); err != nil {
-		t.Fatalf("Unlink(beta) across collision chain: %v", err)
+	if _, _, _, err := img.Unlink(dir.Ino, highName, false, now); err != nil {
+		t.Fatalf("Unlink(%s) across collision chain: %v", highName, err)
 	}
 
 	// Verify malformed extent header (eh_max > capacity or eh_max == 0) is rejected.
@@ -1223,49 +1223,59 @@ func TestHTreeCollisionChainAndMalformedGuards(t *testing.T) {
 }
 
 // +checklocks:img.mu
-func setupHTreeCollisionLocked(img *Image, dirIno, parentIno, ino1, ino2 uint32, now time.Time) error {
+func setupHTreeCollisionLocked(img *Image, dirIno, parentIno, ino1, ino2 uint32, now time.Time) (lowName, highName string, err error) {
 	dir, err := img.readInodeLocked(dirIno)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	d1, err := img.readInodeLocked(ino1)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	d2, err := img.readInodeLocked(ino2)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	bs := int(img.sb.BlockSize)
+	hAlpha, _, err := dirHash("alpha", DXHashHalfMD4, img.sb.HashSeed, img.sb.Flags)
+	if err != nil {
+		return "", "", err
+	}
 	hBeta, _, err := dirHash("beta", DXHashHalfMD4, img.sb.HashSeed, img.sb.Flags)
 	if err != nil {
-		return err
+		return "", "", err
+	}
+	lowName, highName = "alpha", "beta"
+	hHigh := hBeta
+	if hAlpha > hBeta {
+		lowName, highName = "beta", "alpha"
+		hHigh = hAlpha
 	}
 	p0, ok, err := img.lookupBlockLocked(dir, 0)
 	if err != nil || !ok {
-		return fmt.Errorf("lookup block 0: ok=%v err=%v", ok, err)
+		return "", "", fmt.Errorf("lookup block 0: ok=%v err=%v", ok, err)
 	}
 	p1, err := img.ensureBlockLocked(dir, 1, true)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	p2, err := img.ensureBlockLocked(dir, 2, true)
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	leaf1, err := img.packDirEntries(dir, []rawDirEntry{{ino: ino1, name: "alpha", fileType: FTRegFile}})
+	leaf1, err := img.packDirEntries(dir, []rawDirEntry{{ino: ino1, name: lowName, fileType: FTRegFile}})
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	leaf2, err := img.packDirEntries(dir, []rawDirEntry{{ino: ino2, name: "beta", fileType: FTRegFile}})
+	leaf2, err := img.packDirEntries(dir, []rawDirEntry{{ino: ino2, name: highName, fileType: FTRegFile}})
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	if err := img.writeMetaBlockLocked(p1, leaf1); err != nil {
-		return err
+		return "", "", err
 	}
 	if err := img.writeMetaBlockLocked(p2, leaf2); err != nil {
-		return err
+		return "", "", err
 	}
 
 	rootBuf := make([]byte, bs)
@@ -1278,22 +1288,25 @@ func setupHTreeCollisionLocked(img *Image, dirIno, parentIno, ino1, ino2 uint32,
 	rootLimit := dxMaxEntries(bs, dxRootOff, img.sb.HasMetadataCsum())
 	dxWriteEntries(img.sb, dir, rootBuf, dxRootOff, rootLimit, []dxEntry{
 		{hash: 0, block: 1},
-		{hash: hBeta | 1, block: 2},
+		{hash: hHigh | 1, block: 2},
 	})
 	if err := img.writeMetaBlockLocked(p0, rootBuf); err != nil {
-		return err
+		return "", "", err
 	}
 	d1.LinksCount++
 	if err := img.writeInodeLocked(d1); err != nil {
-		return err
+		return "", "", err
 	}
 	d2.LinksCount++
 	if err := img.writeInodeLocked(d2); err != nil {
-		return err
+		return "", "", err
 	}
 	dir.Flags |= InodeIndexFl
 	dir.Size = uint64(3 * bs)
 	dir.Mtime = now
 	dir.Ctime = now
-	return img.writeInodeLocked(dir)
+	if err := img.writeInodeLocked(dir); err != nil {
+		return "", "", err
+	}
+	return lowName, highName, nil
 }

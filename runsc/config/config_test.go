@@ -1433,12 +1433,17 @@ func TestOverlay2Ext4(t *testing.T) {
 		val     string
 		wantErr bool
 		wantImg string
+		wantDir string
 		wantSz  string
 	}{
 		{val: "root:ext4=/tmp/upper.ext4", wantImg: "/tmp/upper.ext4"},
 		{val: "root:ext4=/tmp/upper.ext4,size=1G", wantImg: "/tmp/upper.ext4", wantSz: "1G"},
 		{val: "root:ext4=relative.ext4", wantErr: true},
 		{val: "all:ext4=/tmp/upper.ext4", wantErr: true},
+		{val: "root:ext4-dir=/var/lib/gvisor-ext4", wantDir: "/var/lib/gvisor-ext4"},
+		{val: "root:ext4-dir=/var/lib/gvisor-ext4,size=2G", wantDir: "/var/lib/gvisor-ext4", wantSz: "2G"},
+		{val: "root:ext4-dir=relative/dir", wantErr: true},
+		{val: "all:ext4-dir=/var/lib/gvisor-ext4", wantErr: true},
 	} {
 		t.Run(tc.val, func(t *testing.T) {
 			var ovl Overlay2
@@ -1452,8 +1457,20 @@ func TestOverlay2Ext4(t *testing.T) {
 			if !ovl.Medium().IsBackedByExt4() {
 				t.Fatalf("expected IsBackedByExt4() == true")
 			}
-			if got := ovl.Medium().Ext4ImagePath(); got != tc.wantImg {
-				t.Errorf("Ext4ImagePath() = %q, want %q", got, tc.wantImg)
+			if tc.wantDir != "" {
+				if !ovl.Medium().IsBackedByExt4Dir() {
+					t.Fatalf("expected IsBackedByExt4Dir() == true")
+				}
+				if got := ovl.Medium().Ext4ImageDir(); got != tc.wantDir {
+					t.Errorf("Ext4ImageDir() = %q, want %q", got, tc.wantDir)
+				}
+			} else {
+				if ovl.Medium().IsBackedByExt4Dir() {
+					t.Fatalf("expected IsBackedByExt4Dir() == false")
+				}
+				if got := ovl.Medium().Ext4ImagePath(); got != tc.wantImg {
+					t.Errorf("Ext4ImagePath() = %q, want %q", got, tc.wantImg)
+				}
 			}
 			if got := ovl.RootOverlaySize(); got != tc.wantSz {
 				t.Errorf("RootOverlaySize() = %q, want %q", got, tc.wantSz)

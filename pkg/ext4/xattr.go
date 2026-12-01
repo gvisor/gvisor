@@ -229,7 +229,7 @@ func xattrBlockHash(hashes []uint32) uint32 {
 // parseExternalXattrsLocked reads and validates the external xattr block
 // pointed to by di.FileACL, returning its entries and h_refcount.
 //
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) parseExternalXattrsLocked(di *DiskInode) ([]xattrEntry, uint32, []byte, error) {
 	if di.FileACL == 0 {
 		return nil, 0, nil, nil
@@ -396,8 +396,8 @@ func (img *Image) GetXattr(ino uint32, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	di, err := img.readInodeLocked(ino)
 	if err != nil {
 		return "", err
@@ -427,8 +427,8 @@ func (img *Image) GetXattr(ino uint32, name string) (string, error) {
 
 // ListXattr returns all extended attribute names stored on ino.
 func (img *Image) ListXattr(ino uint32) ([]string, error) {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	di, err := img.readInodeLocked(ino)
 	if err != nil {
 		return nil, err

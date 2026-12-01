@@ -95,3 +95,61 @@ func TestOpenOrFormatExt4ImageHardening(t *testing.T) {
 		t.Fatalf("expected FIFO ext4 image path to be rejected")
 	}
 }
+
+func TestOpenOrFormatExt4ImageInDir(t *testing.T) {
+	dir := t.TempDir()
+
+	// Two containers sharing the same ext4-dir get distinct per-container images.
+	c1 := Container{ID: "ctr-alpha"}
+	c2 := Container{ID: "ctr-beta"}
+	f1, err := c1.openOrFormatExt4ImageInDir(dir, "16M")
+	if err != nil {
+		t.Fatalf("openOrFormatExt4ImageInDir(c1): %v", err)
+	}
+	f2, err := c2.openOrFormatExt4ImageInDir(dir, "16M")
+	if err != nil {
+		f1.Close()
+		t.Fatalf("openOrFormatExt4ImageInDir(c2): %v", err)
+	}
+	// Concurrent open for the same container ID must fail with flock contention.
+	if fDup, err := c1.openOrFormatExt4ImageInDir(dir, "16M"); err == nil {
+		fDup.Close()
+		f1.Close()
+		f2.Close()
+		t.Fatalf("expected flock contention on duplicate container ID")
+	}
+	f1.Close()
+	f2.Close()
+
+	// Verify both images exist at expected per-container paths and can be reopened.
+	for _, id := range []string{"ctr-alpha", "ctr-beta"} {
+		wantPath := filepath.Join(dir, ".gvisor.ext4."+id)
+		if _, err := os.Stat(wantPath); err != nil {
+			t.Fatalf("expected image at %q: %v", wantPath, err)
+		}
+	}
+	fReopen, err := c1.openOrFormatExt4ImageInDir(dir, "16M")
+	if err != nil {
+		t.Fatalf("reopen c1 image: %v", err)
+	}
+	fReopen.Close()
+
+	// Symlink directory must be rejected (O_NOFOLLOW).
+	symDir := filepath.Join(t.TempDir(), "symdir")
+	if err := os.Symlink(dir, symDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if fSym, err := c1.openOrFormatExt4ImageInDir(symDir, "16M"); err == nil {
+		fSym.Close()
+		t.Fatalf("expected symlink ext4-dir to be rejected")
+	}
+
+	// Traversal or empty container ID must be rejected.
+	for _, badID := range []string{"", ".", "..", "a/b", "../escape"} {
+		bad := Container{ID: badID}
+		if fBad, err := bad.openOrFormatExt4ImageInDir(dir, "16M"); err == nil {
+			fBad.Close()
+			t.Fatalf("expected bad container ID %q to be rejected", badID)
+		}
+	}
+}

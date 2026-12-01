@@ -401,6 +401,15 @@ func TestRootfsHintErrors(t *testing.T) {
 			},
 			error: "ext4 overlay medium is not allowed",
 		},
+		{
+			name: "ext4-dir overlay rejected in OCI annotation",
+			annotations: map[string]string{
+				RootfsPrefix + "source":  imagePath,
+				RootfsPrefix + "type":    erofs.Name,
+				RootfsPrefix + "overlay": "ext4-dir=/tmp/attacker-dir",
+			},
+			error: "ext4 overlay medium is not allowed",
+		},
 	} {
 		t.Run(tst.name, func(t *testing.T) {
 			spec := &specs.Spec{Annotations: tst.annotations}

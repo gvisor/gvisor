@@ -40,10 +40,11 @@ const (
 	maxIOChunkBytes = 1 * 1024 * 1024
 )
 
+// +stateify savable
 type regularFileFD struct {
 	fileDescription
 
-	offMu sync.Mutex
+	offMu sync.Mutex `state:"nosave"`
 	// +checklocks:offMu
 	off int64
 }
@@ -53,9 +54,9 @@ type regularFileFD struct {
 // commits immediately only in CommitModePerOp so CommitModeBatched preserves
 // compound group-commit amortization.
 func (fd *regularFileFD) Release(ctx context.Context) {
-	if fd.vfsfd.IsWritable() {
+	if fd.vfsfd.IsWritable() && fd.filesystem().image != nil {
 		_ = fd.inode().syncDirtyPages(ctx)
-		if fd.filesystem().commitMode == ext4.CommitModePerOp {
+		if ext4.CommitMode(fd.filesystem().commitMode) == ext4.CommitModePerOp {
 			_ = fd.filesystem().image.Commit()
 		}
 	}
@@ -389,7 +390,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		statusFlags := fd.vfsfd.StatusFlags()
 		needSync := statusFlags&(linux.O_SYNC|linux.O_DSYNC) != 0 ||
 			opts.Flags&(linux.RWF_SYNC|linux.RWF_DSYNC) != 0
-		if needSync || ino.fs.commitMode == ext4.CommitModePerOp {
+		if needSync || ext4.CommitMode(ino.fs.commitMode) == ext4.CommitModePerOp {
 			if serr := ino.syncDirtyPages(ctx); serr != nil && werr == nil {
 				werr = serr
 			}

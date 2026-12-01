@@ -1438,10 +1438,14 @@ func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Over
 	case specutils.AnonOverlay:
 		return c.createGoferFilestoreInDir(goferRootfs, ovlConf.Medium().HostFileDir())
 	case specutils.Ext4Overlay:
-		if !ovlConf.Medium().IsBackedByExt4() {
+		switch {
+		case ovlConf.Medium().IsBackedByExt4Dir():
+			return c.openOrFormatExt4ImageInDir(ovlConf.Medium().Ext4ImageDir(), goferConf.Size)
+		case ovlConf.Medium().IsBackedByExt4():
+			return c.openOrFormatExt4Image(ovlConf.Medium().Ext4ImagePath(), goferConf.Size)
+		default:
 			return nil, fmt.Errorf("ext4 overlay requested without ext4 image path in --overlay2 (%q)", ovlConf.Medium())
 		}
-		return c.openOrFormatExt4Image(ovlConf.Medium().Ext4ImagePath(), goferConf.Size)
 	default:
 		return nil, fmt.Errorf("unexpected upper layer with filestore %s", goferConf)
 	}
@@ -1481,6 +1485,32 @@ func (c *Container) openOrFormatExt4Image(imgPath, sizeStr string) (*os.File, er
 	if err != nil {
 		return nil, fmt.Errorf("opening ext4 overlay image %q: %w", imgPath, err)
 	}
+	return finalizeExt4ImageFD(fd, imgPath, sizeStr)
+}
+
+func (c *Container) openOrFormatExt4ImageInDir(imgDir, sizeStr string) (*os.File, error) {
+	if c.ID == "" || strings.Contains(c.ID, "/") || c.ID == "." || c.ID == ".." {
+		return nil, fmt.Errorf("invalid container ID %q for ext4-dir overlay image", c.ID)
+	}
+	dirFD, err := unix.Open(imgDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("opening ext4 overlay directory %q: %w", imgDir, err)
+	}
+	defer unix.Close(dirFD)
+
+	fileName := ".gvisor.ext4." + c.ID
+	fd, err := unix.Openat2(dirFD, fileName, &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
+		Mode:    0600,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("opening ext4 overlay image %q in %q: %w", fileName, imgDir, err)
+	}
+	return finalizeExt4ImageFD(fd, path.Join(imgDir, fileName), sizeStr)
+}
+
+func finalizeExt4ImageFD(fd int, imgPath, sizeStr string) (*os.File, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		_ = unix.Close(fd)

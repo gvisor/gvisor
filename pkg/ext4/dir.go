@@ -118,8 +118,8 @@ func (img *Image) initEmptyDirBlock(dir *DiskInode, blkBuf []byte) {
 
 // ReadDir returns all active directory entries in dirIno.
 func (img *Image) ReadDir(dirIno uint32) ([]DirEntry, error) {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	dir, err := img.readInodeLocked(dirIno)
 	if err != nil {
 		return nil, err
@@ -130,7 +130,7 @@ func (img *Image) ReadDir(dirIno uint32) ([]DirEntry, error) {
 	return img.readDirLocked(dir)
 }
 
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) readDirLocked(dir *DiskInode) ([]DirEntry, error) {
 	bs := int(img.sb.BlockSize)
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
@@ -179,8 +179,8 @@ func (img *Image) readDirLocked(dir *DiskInode) ([]DirEntry, error) {
 
 // Lookup searches dirIno for a direct child named name.
 func (img *Image) Lookup(dirIno uint32, name string) (DirEntry, error) {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	dir, err := img.readInodeLocked(dirIno)
 	if err != nil {
 		return DirEntry{}, err
@@ -191,7 +191,7 @@ func (img *Image) Lookup(dirIno uint32, name string) (DirEntry, error) {
 	return img.lookupInDirLocked(dir, name)
 }
 
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) lookupInDirLocked(dir *DiskInode, name string) (DirEntry, error) {
 	if dir.Flags&InodeIndexFl != 0 {
 		return img.htreeLookupLocked(dir, name)
@@ -557,8 +557,8 @@ func (img *Image) createSymlinkLocked(parentIno uint32, name, target string, uid
 
 // Readlink returns the target of a symbolic link inode.
 func (img *Image) Readlink(ino uint32) (string, error) {
-	img.mu.Lock()
-	defer img.mu.Unlock()
+	img.mu.RLock()
+	defer img.mu.RUnlock()
 	di, err := img.readInodeLocked(ino)
 	if err != nil {
 		return "", err

@@ -23,11 +23,12 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
+// +stateify savable
 type directoryFD struct {
 	fileDescription
 	vfs.DirectoryFileDescriptionDefaultImpl
 
-	mu sync.Mutex
+	mu sync.Mutex `state:"nosave"`
 	// +checklocks:mu
 	off int64
 }

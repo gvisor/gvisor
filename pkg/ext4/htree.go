@@ -333,7 +333,7 @@ func dxWriteEntries(sb *SuperBlock, dir *DiskInode, buf []byte, baseOff int, lim
 // target leaf logical block for name using zero-alloc binary search on the
 // raw DX block buffers.
 //
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) dxProbeLocked(dir *DiskInode, name string) (hash uint32, hashVer uint8, indirect uint8, frames []dxFrame, err error) {
 	bs := int(img.sb.BlockSize)
 	rootPhys, ok, err := img.lookupBlockLocked(dir, 0)
@@ -413,7 +413,7 @@ func (img *Image) dxProbeLocked(dir *DiskInode, name string) (hash uint32, hashV
 // dxNextCollisionLeafLocked advances frames to the next leaf block if and only
 // if the next HTree entry carries the hash-collision continuation bit (bit 0).
 //
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) dxNextCollisionLeafLocked(dir *DiskInode, frames []dxFrame) (uint32, bool, error) {
 	bs := int(img.sb.BlockSize)
 	leafFrame := &frames[len(frames)-1]
@@ -497,7 +497,7 @@ func lookupInBlock(buf []byte, lblock uint32, bs int, name string) (DirEntry, bo
 	return DirEntry{}, false, nil
 }
 
-// +checklocks:img.mu
+// +checklocksread:img.mu
 func (img *Image) htreeLookupLocked(dir *DiskInode, name string) (DirEntry, error) {
 	bs := int(img.sb.BlockSize)
 	if name == "." || name == ".." {

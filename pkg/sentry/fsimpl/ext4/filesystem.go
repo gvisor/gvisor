@@ -74,11 +74,13 @@ func checkDeleteSticky(creds *auth.Credentials, parent, child *inode) error {
 }
 
 // lookupLocked returns a ref'd child dentry for name inside parent directory d.
-// Any intermediate inode references to drop outside fs.mu are appended to toDropIno.
+// Any evicted dentries or intermediate inode references to drop outside fs.mu
+// are appended to toDrop/toDropIno.
 //
 // +checklocks:fs.mu
-func (fs *filesystem) lookupLocked(d *dentry, name string, toDropIno *[]*inode) (*dentry, error) {
+func (fs *filesystem) lookupLocked(d *dentry, name string, toDrop *[]*dentry, toDropIno *[]*inode) (*dentry, error) {
 	if child, ok := d.childMap[name]; ok {
+		fs.lruTouchLocked(child)
 		child.IncRef()
 		return child, nil
 	}
@@ -93,6 +95,7 @@ func (fs *filesystem) lookupLocked(d *dentry, name string, toDropIno *[]*inode) 
 	// getOrLoadInodeLocked may have dropped fs.mu while waiting for a dying inode.
 	if child, ok := d.childMap[name]; ok {
 		*toDropIno = append(*toDropIno, ino)
+		fs.lruTouchLocked(child)
 		child.IncRef()
 		return child, nil
 	}
@@ -100,6 +103,7 @@ func (fs *filesystem) lookupLocked(d *dentry, name string, toDropIno *[]*inode) 
 	fs.insertChildLocked(d, name, child)
 	// Child starts with 1 tree ref in childMap; add 1 ref for caller.
 	child.IncRef()
+	fs.evictDentriesLocked(child, toDrop)
 	return child, nil
 }
 
@@ -139,7 +143,7 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 	if len(name) > ext4.MaxNameLen {
 		return nil, false, linuxerr.ENAMETOOLONG
 	}
-	child, err := fs.lookupLocked(d, name, toDropIno)
+	child, err := fs.lookupLocked(d, name, toDrop, toDropIno)
 	if err != nil {
 		return nil, false, err
 	}
@@ -220,8 +224,28 @@ func (fs *filesystem) resolve(ctx context.Context, rp *vfs.ResolvingPath) (*dent
 }
 
 // DrainDentryCache implements vfs.FilesystemImpl.DrainDentryCache.
+// It iteratively evicts all clean, unreferenced, unmounted, unwatched cached
+// dentries bottom-up (dropping references outside fs.mu between passes).
 func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
-	return linuxerr.EOPNOTSUPP
+	for {
+		var toDrop []*dentry
+		fs.mu.Lock()
+		for cur := fs.lruTail; cur != nil; {
+			prev := cur.lruPrev
+			if fs.isEvictableLocked(cur) {
+				parent := cur.parent.Load()
+				fs.lruRemoveLocked(cur)
+				delete(parent.childMap, cur.name)
+				toDrop = append(toDrop, cur)
+			}
+			cur = prev
+		}
+		fs.mu.Unlock()
+		if len(toDrop) == 0 {
+			return nil
+		}
+		dropDentries(ctx, toDrop)
+	}
 }
 
 // Sync implements vfs.FilesystemImpl.Sync.
@@ -237,13 +261,17 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 
 	var firstErr error
 	for _, ino := range live {
-		if err := ino.syncDirtyPages(ctx); err != nil && firstErr == nil {
-			firstErr = err
+		if fs.image != nil {
+			if err := ino.syncDirtyPages(ctx); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 		ino.DecRef(ctx)
 	}
-	if err := fs.image.Sync(); err != nil && firstErr == nil {
-		firstErr = err
+	if fs.image != nil {
+		if err := fs.image.Sync(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	return firstErr
 }
@@ -484,6 +512,7 @@ afterTrailingSymlink:
 	newChild := fs.newDentry(ino)
 	fs.insertChildLocked(parentDir, name, newChild)
 	newChild.IncRef()
+	fs.evictDentriesLocked(newChild, &toDrop)
 	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
@@ -549,6 +578,7 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	ino := fs.registerInodeLocked(di)
 	child := fs.newDentry(ino)
 	fs.insertChildLocked(parentDir, name, child)
+	fs.evictDentriesLocked(child, &toDrop)
 	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
@@ -625,6 +655,7 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	}
 	child := fs.newDentry(ino)
 	fs.insertChildLocked(parentDir, name, child)
+	fs.evictDentriesLocked(child, &toDrop)
 	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
@@ -682,6 +713,7 @@ func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 	ino := fs.registerInodeLocked(di)
 	child := fs.newDentry(ino)
 	fs.insertChildLocked(parentDir, name, child)
+	fs.evictDentriesLocked(child, &toDrop)
 	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
 
@@ -775,6 +807,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 	targetD.inode.IncRef()
 	newChild := fs.newDentry(targetD.inode)
 	fs.insertChildLocked(parentDir, name, newChild)
+	fs.evictDentriesLocked(newChild, &toDrop)
 	targetD.inode.applyDiskMeta(targetDI)
 	parentDir.inode.applyDiskMeta(parentDI)
 	fs.mu.Unlock()
@@ -817,7 +850,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		fs.mu.Unlock()
 		return linuxerr.EISDIR
 	}
-	child, err := fs.lookupLocked(parentDir, name, &toDropIno)
+	child, err := fs.lookupLocked(parentDir, name, &toDrop, &toDropIno)
 	if err != nil {
 		fs.mu.Unlock()
 		return err
@@ -860,6 +893,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	}
 
 	delete(parentDir.childMap, name)
+	fs.lruRemoveLocked(child)
 	toDrop = append(toDrop, child) // drop tree ref outside fs.mu
 	child.inode.mu.Lock()
 	child.inode.nlink = remLinks
@@ -913,7 +947,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		fs.mu.Unlock()
 		return linuxerr.ENOTEMPTY
 	}
-	child, err := fs.lookupLocked(parentDir, name, &toDropIno)
+	child, err := fs.lookupLocked(parentDir, name, &toDrop, &toDropIno)
 	if err != nil {
 		fs.mu.Unlock()
 		return err
@@ -951,6 +985,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	}
 
 	delete(parentDir.childMap, name)
+	fs.lruRemoveLocked(child)
 	toDrop = append(toDrop, child) // drop tree ref outside fs.mu
 	child.inode.mu.Lock()
 	child.inode.nlink = 0
@@ -1022,7 +1057,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 
-	src, err := fs.lookupLocked(oldParentDir, oldName, &toDropIno)
+	src, err := fs.lookupLocked(oldParentDir, oldName, &toDrop, &toDropIno)
 	if err != nil {
 		fs.mu.Unlock()
 		return err
@@ -1043,7 +1078,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 
 	var dst *dentry
-	if existing, err := fs.lookupLocked(newParentDir, newName, &toDropIno); err == nil {
+	if existing, err := fs.lookupLocked(newParentDir, newName, &toDrop, &toDropIno); err == nil {
 		dst = existing
 		toDrop = append(toDrop, dst)
 		if opts.Flags&linux.RENAME_NOREPLACE != 0 {
@@ -1118,6 +1153,8 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		genericSetParentAndName(fs, dst, oldParentDir, oldName)
 		newParentDir.childMap[newName] = src
 		oldParentDir.childMap[oldName] = dst
+		fs.lruTouchLocked(src)
+		fs.lruTouchLocked(dst)
 		oldParentDir.inode.refreshNonDataFromDisk()
 		if newParentDir != oldParentDir {
 			newParentDir.inode.refreshNonDataFromDisk()
@@ -1143,6 +1180,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	delete(oldParentDir.childMap, oldName)
 	if dst != nil {
 		delete(newParentDir.childMap, newName)
+		fs.lruRemoveLocked(dst)
 		toDrop = append(toDrop, dst)
 		dst.inode.mu.Lock()
 		if replacedZero {
@@ -1162,6 +1200,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 	genericSetParentAndName(fs, src, newParentDir, newName)
 	newParentDir.childMap[newName] = src
+	fs.lruTouchLocked(src)
 	oldParentDir.inode.refreshNonDataFromDisk()
 	if newParentDir != oldParentDir {
 		newParentDir.inode.refreshNonDataFromDisk()

@@ -31,11 +31,13 @@ import (
 	ext4pkg "gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -570,4 +572,403 @@ func TestMultiBlockDirectoryStatAndDirtyAtimeFlush(t *testing.T) {
 	if stAfter.Atime.Sec != stBefore.Atime.Sec {
 		t.Fatalf("atime after remount = %d, want %d", stAfter.Atime.Sec, stBefore.Atime.Sec)
 	}
+}
+
+func mountExt4WithOpts(t *testing.T, imgPath string, readOnly bool, extraMopts string, internalData any) *mountedExt4 {
+	t.Helper()
+	flags := os.O_RDWR
+	mopt := ""
+	if readOnly {
+		flags = os.O_RDONLY
+		mopt = ",ro"
+	}
+	if extraMopts != "" {
+		mopt += "," + extraMopts
+	}
+	f, err := os.OpenFile(imgPath, flags, 0)
+	if err != nil {
+		t.Fatalf("open image: %v", err)
+	}
+	ifd, err := unix.Dup(int(f.Fd()))
+	f.Close()
+	if err != nil {
+		t.Fatalf("dup image fd: %v", err)
+	}
+
+	ctx := contexttest.RootContext(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("vfs.Init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
+		ReadOnly: readOnly,
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			Data:          fmt.Sprintf("ifd=%d%s", ifd, mopt),
+			InternalMount: true,
+			InternalData:  internalData,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	rootVD := mntns.Root(ctx)
+	return &mountedExt4{
+		ctx:    ctx,
+		creds:  creds,
+		vfsObj: vfsObj,
+		mntns:  mntns,
+		rootVD: rootVD,
+		mf:     mf,
+	}
+}
+
+func TestDentryCacheLRUEvictionAndDrain(t *testing.T) {
+	imgPath := createExt4Image(t)
+	m := mountExt4WithOpts(t, imgPath, false, "dentry_cache_size=8", nil)
+	defer m.close()
+	ctx := vfs.WithMountNamespace(m.ctx, m.mntns)
+	fs := m.rootVD.Mount().Filesystem().Impl().(*filesystem)
+
+	if err := m.vfsObj.MkdirAt(ctx, m.creds, m.pop("a"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(a): %v", err)
+	}
+	if err := m.vfsObj.MkdirAt(ctx, m.creds, m.pop("a/b"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(a/b): %v", err)
+	}
+	// Pin one file with an open FD so it (and its ancestor chain a, a/b) cannot be evicted.
+	pinnedFD, err := m.vfsObj.OpenAt(ctx, m.creds, m.pop("a/b/pinned"), &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(pinned): %v", err)
+	}
+	if _, err := pinnedFD.PWrite(ctx, usermem.BytesIOSequence([]byte("pinned-data")), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite(pinned): %v", err)
+	}
+
+	const totalFiles = 40
+	for i := 0; i < totalFiles; i++ {
+		name := fmt.Sprintf("a/b/f-%02d", i)
+		fd, err := m.vfsObj.OpenAt(ctx, m.creds, m.pop(name), &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  0644,
+		})
+		if err != nil {
+			t.Fatalf("OpenAt(%s): %v", name, err)
+		}
+		payload := fmt.Sprintf("payload-%02d", i)
+		if _, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte(payload)), 0, vfs.WriteOptions{}); err != nil {
+			fd.DecRef(ctx)
+			t.Fatalf("PWrite(%s): %v", name, err)
+		}
+		fd.DecRef(ctx)
+	}
+
+	fs.mu.Lock()
+	lruBeforeDrain := fs.lruCount
+	fs.mu.Unlock()
+	// Bound is 8; allow +1 for the just-inserted kept entry.
+	if lruBeforeDrain > 9 {
+		t.Fatalf("LRU dentry cache exceeded bound: lruCount=%d, want <= 9", lruBeforeDrain)
+	}
+
+	// DrainDentryCache must evict all unpinned entries while keeping pinned chain (a, a/b, pinned).
+	if err := fs.DrainDentryCache(ctx); err != nil {
+		t.Fatalf("DrainDentryCache: %v", err)
+	}
+	fs.mu.Lock()
+	lruWithPinned := fs.lruCount
+	fs.mu.Unlock()
+	if lruWithPinned != 3 {
+		t.Fatalf("lruCount after drain with pinned FD = %d, want 3 (a, a/b, pinned)", lruWithPinned)
+	}
+
+	// Close the pinned FD and drain again: all non-root dentries must be evicted bottom-up.
+	pinnedFD.DecRef(ctx)
+	if err := fs.DrainDentryCache(ctx); err != nil {
+		t.Fatalf("DrainDentryCache (all unpinned): %v", err)
+	}
+	fs.mu.Lock()
+	lruEmpty := fs.lruCount
+	rootChildren := len(fs.root.childMap)
+	fs.mu.Unlock()
+	if lruEmpty != 0 || rootChildren != 0 {
+		t.Fatalf("expected empty dentry cache after drain, got lruCount=%d rootChildren=%d", lruEmpty, rootChildren)
+	}
+
+	// Re-lookup an evicted file from disk and confirm its data is intact.
+	fd, err := m.vfsObj.OpenAt(ctx, m.creds, m.pop("a/b/f-00"), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		t.Fatalf("re-open a/b/f-00: %v", err)
+	}
+	buf := make([]byte, 32)
+	n, err := fd.PRead(ctx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{})
+	fd.DecRef(ctx)
+	if err != nil && err != io.EOF {
+		t.Fatalf("re-read a/b/f-00: %v", err)
+	}
+	if string(buf[:n]) != "payload-00" {
+		t.Fatalf("re-read a/b/f-00 = %q, want %q", string(buf[:n]), "payload-00")
+	}
+}
+
+func TestCheckpointSaveRestoreRoundTrip(t *testing.T) {
+	imgPath := createExt4Image(t)
+	uid := UpperResourceID("c0", "/")
+
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open image: %v", err)
+	}
+	ifd, err := unix.Dup(int(f.Fd()))
+	f.Close()
+	if err != nil {
+		t.Fatalf("dup image fd: %v", err)
+	}
+
+	ctx := contexttest.RootContext(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("vfs.Init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	mnt, err := vfsObj.MountDisconnected(ctx, creds, "", Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync", ifd),
+			InternalMount: true,
+			InternalData:  &FilesystemOpts{UniqueID: uid},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MountDisconnected: %v", err)
+	}
+	mnt.IncRef()
+	mnt.Root().IncRef()
+	rootVD := vfs.MakeVirtualDentry(mnt, mnt.Root())
+	pop := func(path string) *vfs.PathOperation {
+		return &vfs.PathOperation{
+			Root:  rootVD,
+			Start: rootVD,
+			Path:  fspath.Parse(path),
+		}
+	}
+
+	// UnlinkAt queries MountNamespaceFromContext to check mountpoints; attach an
+	// ephemeral MountNamespace to ctx without linking mnt.ns (since
+	// namespaceDefaultRefs without nsfs is unsavable).
+	dummyMntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			Data: func() string {
+				df, derr := os.OpenFile(createExt4Image(t), os.O_RDWR, 0)
+				if derr != nil {
+					t.Fatalf("open dummy image: %v", derr)
+				}
+				dfd, derr := unix.Dup(int(df.Fd()))
+				df.Close()
+				if derr != nil {
+					t.Fatalf("dup dummy fd: %v", derr)
+				}
+				return fmt.Sprintf("ifd=%d", dfd)
+			}(),
+			InternalMount: true,
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace(dummy): %v", err)
+	}
+	unlinkCtx := vfs.WithMountNamespace(ctx, dummyMntns)
+
+	// 1. Create a regular file, write data, and advance its FD offset to 6.
+	fileFD, err := vfsObj.OpenAt(ctx, creds, pop("hello.txt"), &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(hello.txt): %v", err)
+	}
+	if _, err := fileFD.Write(ctx, usermem.BytesIOSequence([]byte("hello world!")), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("Write(hello.txt): %v", err)
+	}
+	if _, err := fileFD.Seek(ctx, 6, linux.SEEK_SET); err != nil {
+		t.Fatalf("Seek(hello.txt): %v", err)
+	}
+
+	// 2. Create a subdirectory and hold an open directoryFD.
+	if err := vfsObj.MkdirAt(ctx, creds, pop("sub"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(sub): %v", err)
+	}
+	dirFD, err := vfsObj.OpenAt(ctx, creds, pop("sub"), &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_DIRECTORY})
+	if err != nil {
+		t.Fatalf("OpenAt(sub): %v", err)
+	}
+
+	// 3. Create an open-unlinked file (recorded on s_last_orphan on disk) and
+	// verify CompleteRestore preserves it via SkipOrphanRecovery.
+	orphanFD, err := vfsObj.OpenAt(ctx, creds, pop("orphan.txt"), &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0600,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(orphan.txt): %v", err)
+	}
+	if _, err := orphanFD.PWrite(ctx, usermem.BytesIOSequence([]byte("orphan-alive")), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite(orphan.txt): %v", err)
+	}
+	if err := vfsObj.UnlinkAt(unlinkCtx, creds, pop("orphan.txt")); err != nil {
+		t.Fatalf("UnlinkAt(orphan.txt): %v", err)
+	}
+	dummyMntns.DecRef(ctx)
+
+	// Release rootVD before state.Save so mnt has no unreferenced extra ref
+	// leaked across the checkpoint boundary.
+	rootVD.DecRef(ctx)
+
+	// PrepareSave + state.Save.
+	if err := vfsObj.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
+		t.Fatalf("PrepareSave: %v", err)
+	}
+	var saved bytes.Buffer
+	objs := []any{vfsObj, mnt, fileFD, dirFD, orphanFD}
+	if _, err := state.Save(ctx, &saved, &objs); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	vfsObj.BeforeResume(ctx)
+
+	// Snapshot the image bytes at checkpoint time (simulating container image
+	// persisted across sandbox stop and restart), then cleanly close original mount.
+	snapshotPath := filepath.Join(t.TempDir(), "restored.ext4")
+	imgBytes, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatalf("ReadFile(imgPath): %v", err)
+	}
+	if err := os.WriteFile(snapshotPath, imgBytes, 0600); err != nil {
+		t.Fatalf("WriteFile(snapshotPath): %v", err)
+	}
+	fileFD.DecRef(ctx)
+	dirFD.DecRef(ctx)
+	orphanFD.DecRef(ctx)
+	mnt.DecRef(ctx)
+	vfsObj.Release(ctx)
+	mf.Destroy()
+
+	// Verify UUID mismatch rejection on restore first.
+	wrongImgPath := createExt4Image(t)
+	wrongF, err := os.OpenFile(wrongImgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open wrong image: %v", err)
+	}
+	wrongFD, err := unix.Dup(int(wrongF.Fd()))
+	wrongF.Close()
+	if err != nil {
+		t.Fatalf("dup wrong image fd: %v", err)
+	}
+	rCtxWrong := contexttest.RootContext(t)
+	rMFWrong := pgalloc.MemoryFileFromContext(rCtxWrong)
+	rCtxWrong = context.WithValues(rCtxWrong, map[any]any{
+		vfs.CtxRestoreFilesystemFDMap: map[checkpoint.ResourceID]int{uid: wrongFD},
+	})
+	var loadedWrong []any
+	if _, err := state.Load(rCtxWrong, bytes.NewReader(saved.Bytes()), &loadedWrong); err != nil {
+		t.Fatalf("state.Load (wrong UUID): %v", err)
+	}
+	wrongVFS := loadedWrong[0].(*vfs.VirtualFilesystem)
+	wrongMnt := loadedWrong[1].(*vfs.Mount)
+	wrongFileFD := loadedWrong[2].(*vfs.FileDescription)
+	wrongDirFD := loadedWrong[3].(*vfs.FileDescription)
+	wrongOrphanFD := loadedWrong[4].(*vfs.FileDescription)
+	if err := wrongVFS.CompleteRestore(rCtxWrong, &vfs.CompleteRestoreOptions{}); err == nil {
+		t.Fatalf("CompleteRestore unexpectedly succeeded with mismatched image UUID")
+	}
+	wrongFileFD.DecRef(rCtxWrong)
+	wrongDirFD.DecRef(rCtxWrong)
+	wrongOrphanFD.DecRef(rCtxWrong)
+	wrongMnt.DecRef(rCtxWrong)
+	wrongVFS.Release(rCtxWrong)
+	rMFWrong.Destroy()
+
+	// Restore with the matching ext4 image snapshot.
+	rf, err := os.OpenFile(snapshotPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open snapshot: %v", err)
+	}
+	rfd, err := unix.Dup(int(rf.Fd()))
+	rf.Close()
+	if err != nil {
+		t.Fatalf("dup snapshot fd: %v", err)
+	}
+	rCtx := contexttest.RootContext(t)
+	rMF := pgalloc.MemoryFileFromContext(rCtx)
+	rCreds := auth.CredentialsFromContext(rCtx)
+	rCtx = context.WithValues(rCtx, map[any]any{
+		vfs.CtxRestoreFilesystemFDMap: map[checkpoint.ResourceID]int{uid: rfd},
+	})
+
+	var loaded []any
+	if _, err := state.Load(rCtx, bytes.NewReader(saved.Bytes()), &loaded); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	rVFS := loaded[0].(*vfs.VirtualFilesystem)
+	rMnt := loaded[1].(*vfs.Mount)
+	rFileFD := loaded[2].(*vfs.FileDescription)
+	rDirFD := loaded[3].(*vfs.FileDescription)
+	rOrphanFD := loaded[4].(*vfs.FileDescription)
+	if err := rVFS.CompleteRestore(rCtx, &vfs.CompleteRestoreOptions{}); err != nil {
+		t.Fatalf("CompleteRestore: %v", err)
+	}
+	rMnt.IncRef()
+	rMnt.Root().IncRef()
+	rRoot := vfs.MakeVirtualDentry(rMnt, rMnt.Root())
+
+	// Verify restored fileFD kept offset 6 and reads "world!".
+	buf := make([]byte, 32)
+	n, err := rFileFD.Read(rCtx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil && err != io.EOF {
+		t.Fatalf("restored Read(hello.txt): %v", err)
+	}
+	if string(buf[:n]) != "world!" {
+		t.Fatalf("restored Read(hello.txt) = %q, want %q", string(buf[:n]), "world!")
+	}
+
+	// Verify restored open-unlinked orphanFD still reads its payload and can be written.
+	n, err = rOrphanFD.PRead(rCtx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{})
+	if err != nil && err != io.EOF {
+		t.Fatalf("restored PRead(orphan.txt): %v", err)
+	}
+	if string(buf[:n]) != "orphan-alive" {
+		t.Fatalf("restored PRead(orphan.txt) = %q, want %q", string(buf[:n]), "orphan-alive")
+	}
+
+	// Verify continued RW mutations after restore.
+	newFD, err := rVFS.OpenAt(rCtx, rCreds, &vfs.PathOperation{
+		Root:  rRoot,
+		Start: rRoot,
+		Path:  fspath.Parse("sub/after_restore.txt"),
+	}, &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(sub/after_restore.txt): %v", err)
+	}
+	if _, err := newFD.Write(rCtx, usermem.BytesIOSequence([]byte("post-restore")), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("Write(after_restore.txt): %v", err)
+	}
+	newFD.DecRef(rCtx)
+
+	// Closing rOrphanFD should reclaim the unlinked inode from s_last_orphan cleanly.
+	rFileFD.DecRef(rCtx)
+	rDirFD.DecRef(rCtx)
+	rOrphanFD.DecRef(rCtx)
+	rRoot.DecRef(rCtx)
+	rMnt.DecRef(rCtx)
+	rVFS.Release(rCtx)
+	rMF.Destroy()
+
+	runE2fsck(t, snapshotPath)
 }

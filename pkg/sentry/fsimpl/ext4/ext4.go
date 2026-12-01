@@ -46,6 +46,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
@@ -61,14 +62,37 @@ import (
 const Name = "ext4"
 
 const (
-	moptImageFD      = "ifd"
-	moptRO           = "ro"
-	moptCommit       = "commit"
-	moptSync         = "sync"
-	moptPageCachePgs = "page_cache_pages"
+	moptImageFD          = "ifd"
+	moptRO               = "ro"
+	moptCommit           = "commit"
+	moptSync             = "sync"
+	moptPageCachePgs     = "page_cache_pages"
+	moptDentryCacheSize  = "dentry_cache_size"
 
-	defaultMaxCachedPages = 16384 // 64 MiB at 4 KiB page size
+	defaultMaxCachedPages    = 16384 // 64 MiB at 4 KiB page size
+	defaultMaxCachedDentries = 4096
 )
+
+// FilesystemOpts may be passed as vfs.GetFilesystemOptions.InternalData to
+// FilesystemType.GetFilesystem.
+//
+// +stateify savable
+type FilesystemOpts struct {
+	// UniqueID uniquely identifies this ext4 mount across checkpoint save and
+	// restore so CompleteRestore can retrieve the reopened image FD from
+	// vfs.RestoreFilesystemFDMapFromContext.
+	UniqueID checkpoint.ResourceID
+}
+
+// UpperResourceID returns the checkpoint.ResourceID used for an ext4 overlay
+// upper layer mounted at dst in containerName. The "ext4-upper:" prefix keeps
+// the key distinct from the lower gofer mount's FD entry in restoreMounts.fdmap.
+func UpperResourceID(containerName, dst string) checkpoint.ResourceID {
+	return checkpoint.ResourceID{
+		ContainerName: containerName,
+		Path:          "ext4-upper:" + dst,
+	}
+}
 
 // FilesystemType implements vfs.FilesystemType.
 //
@@ -158,6 +182,27 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		maxCachedPages = n
 	}
 
+	maxCachedDentries := uint64(defaultMaxCachedDentries)
+	if v, ok := mopts[moptDentryCacheSize]; ok {
+		delete(mopts, moptDentryCacheSize)
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || n == 0 {
+			ctx.Warningf("ext4.GetFilesystem: invalid %s=%q", moptDentryCacheSize, v)
+			return nil, nil, linuxerr.EINVAL
+		}
+		maxCachedDentries = n
+	}
+
+	var iopts FilesystemOpts
+	if opts.InternalData != nil {
+		if d, ok := opts.InternalData.(*FilesystemOpts); ok {
+			iopts = *d
+		} else {
+			ctx.Warningf("ext4.GetFilesystem: invalid InternalData type %T", opts.InternalData)
+			return nil, nil, linuxerr.EINVAL
+		}
+	}
+
 	if len(mopts) != 0 {
 		ctx.Warningf("ext4.GetFilesystem: unknown mount options: %v", mopts)
 		return nil, nil, linuxerr.EINVAL
@@ -192,16 +237,21 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	fs := &filesystem{
-		mf:             mf,
-		clock:          ktime.RealtimeClockFromContext(ctx),
-		devMinor:       devMinor,
-		mopts:          opts.Data,
-		readOnly:       readOnly,
-		commitMode:     commitMode,
-		maxCachedPages: maxCachedPages,
-		image:          image,
-		inodes:         make(map[uint32]*inode),
-		dying:          make(map[uint32]struct{}),
+		mf:                mf,
+		clock:             ktime.RealtimeClockFromContext(ctx),
+		devMinor:          devMinor,
+		mopts:             opts.Data,
+		iopts:             iopts,
+		sbUUID:            image.SuperBlock().UUID,
+		readOnly:          readOnly,
+		commitMode:        int(commitMode),
+		syncMode:          int(syncMode),
+		commitIntervalNS:  int64(commitInterval),
+		maxCachedPages:    maxCachedPages,
+		maxCachedDentries: maxCachedDentries,
+		image:             image,
+		inodes:            make(map[uint32]*inode),
+		dying:             make(map[uint32]struct{}),
 	}
 	fs.teardownCond.L = &fs.mu
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
@@ -224,24 +274,31 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 }
 
 // filesystem implements vfs.FilesystemImpl.
+//
+// +stateify savable
 type filesystem struct {
 	vfsfs vfs.Filesystem
 
-	mf             *pgalloc.MemoryFile
-	clock          ktime.Clock
-	devMinor       uint32
-	mopts          string
-	readOnly       bool
-	commitMode     ext4.CommitMode
-	maxCachedPages uint64
-	cachedPages    atomicbitops.Uint64
-	image          *ext4.Image
+	mf                *pgalloc.MemoryFile `state:"nosave"`
+	clock             ktime.Clock         `state:"nosave"`
+	devMinor          uint32
+	mopts             string
+	iopts             FilesystemOpts
+	sbUUID            [16]byte
+	readOnly          bool
+	commitMode        int
+	syncMode          int
+	commitIntervalNS  int64
+	maxCachedPages    uint64
+	cachedPages       atomicbitops.Uint64
+	maxCachedDentries uint64
+	image             *ext4.Image `state:"nosave"`
 
-	// mu serializes dentry tree and inode table mutations.
-	mu sync.Mutex
+	// mu serializes dentry tree, LRU dentry cache, and inode table mutations.
+	mu sync.Mutex `state:"nosave"`
 
 	// ancestryMu is required by genericfstree.
-	ancestryMu sync.RWMutex
+	ancestryMu sync.RWMutex `state:"nosave"`
 
 	// inodes maps ext4 inode numbers to live in-memory inodes.
 	// +checklocks:mu
@@ -251,8 +308,16 @@ type filesystem struct {
 	// (flushing dirty pages / freeing on-disk inode) so concurrent lookups wait
 	// on teardownCond before reloading from disk.
 	// +checklocks:mu
-	dying        map[uint32]struct{}
-	teardownCond sync.Cond
+	dying        map[uint32]struct{} `state:"nosave"`
+	teardownCond sync.Cond           `state:"nosave"`
+
+	// Bounded intrusive LRU of cached non-root dentries (head=MRU, tail=LRU).
+	// +checklocks:mu
+	lruHead *dentry `state:"nosave"`
+	// +checklocks:mu
+	lruTail *dentry `state:"nosave"`
+	// +checklocks:mu
+	lruCount uint64 `state:"nosave"`
 
 	// root is the root dentry.
 	root *dentry
@@ -278,7 +343,9 @@ func (fs *filesystem) Release(ctx context.Context) {
 	fs.mu.Unlock()
 
 	for _, ino := range liveInodes {
-		_ = ino.syncDirtyPages(ctx)
+		if fs.image != nil {
+			_ = ino.syncDirtyPages(ctx)
+		}
 		ino.DecRef(ctx)
 	}
 
@@ -295,7 +362,9 @@ func (fs *filesystem) Release(ctx context.Context) {
 		fs.root = nil
 	}
 
-	_ = fs.image.Close()
+	if fs.image != nil {
+		_ = fs.image.Close()
+	}
 	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 }
 
@@ -303,6 +372,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 func (fs *filesystem) detachSubtreeLocked(d *dentry, toDecRef *[]*dentry) {
 	for name, child := range d.childMap {
 		fs.detachSubtreeLocked(child, toDecRef)
+		fs.lruRemoveLocked(child)
 		delete(d.childMap, name)
 		*toDecRef = append(*toDecRef, child)
 	}
@@ -331,6 +401,8 @@ func (fs *filesystem) statFS() linux.Statfs {
 }
 
 // inode represents an in-memory ext4 inode.
+//
+// +stateify savable
 type inode struct {
 	inodeRefs
 
@@ -344,11 +416,11 @@ type inode struct {
 
 	// writeMu serializes writes and truncates (including O_APPEND offset reads
 	// and size updates) and is ordered above mm.activeMu (never acquired by Translate).
-	writeMu sync.Mutex
+	writeMu sync.Mutex `state:"nosave"`
 
 	// mu protects cached metadata fields (except size/diskSize/dirtyBytes which
 	// are protected by dataMu). Never nested with dataMu.
-	mu sync.Mutex
+	mu sync.Mutex `state:"nosave"`
 	// +checklocks:mu
 	mode uint16
 	// +checklocks:mu
@@ -364,11 +436,11 @@ type inode struct {
 	// +checklocks:mu
 	nlink uint16
 	// +checklocks:mu
-	atime time.Time
+	atime time.Time `state:".(int64)"`
 	// +checklocks:mu
-	mtime time.Time
+	mtime time.Time `state:".(int64)"`
 	// +checklocks:mu
-	ctime time.Time
+	ctime time.Time `state:".(int64)"`
 	// +checklocks:mu
 	dirtyMeta bool
 	// +checklocks:mu
@@ -381,13 +453,13 @@ type inode struct {
 	unlinked bool
 
 	// mapsMu protects mappings.
-	mapsMu sync.Mutex
+	mapsMu sync.Mutex `state:"nosave"`
 	// +checklocks:mapsMu
 	mappings memmap.MappingSet
 
 	// dataMu protects size, diskSize, dirtyBytes, cache, and dirty page tracking
 	// for memmap.Mappable. Never nested with mu.
-	dataMu sync.RWMutex
+	dataMu sync.RWMutex `state:"nosave"`
 	// +checklocks:dataMu
 	size uint64
 	// +checklocks:dataMu
@@ -523,7 +595,7 @@ func (i *inode) DecRef(ctx context.Context) {
 		unlinked := i.unlinked
 		i.mu.Unlock()
 
-		if !unlinked {
+		if !unlinked && i.fs.image != nil {
 			_ = i.syncDirtyPages(ctx)
 		}
 		i.dataMu.Lock()
@@ -535,7 +607,7 @@ func (i *inode) DecRef(ctx context.Context) {
 		i.dirtyBytes = 0
 		i.dataMu.Unlock()
 
-		if unlinked {
+		if unlinked && i.fs.image != nil {
 			_ = i.fs.image.FreeInode(i.ino)
 		}
 
@@ -755,12 +827,14 @@ func (i *inode) statTo(stat *linux.Statx) {
 }
 
 // dentry implements vfs.DentryImpl.
+//
+// +stateify savable
 type dentry struct {
 	vfsd vfs.Dentry
 
 	refs atomicbitops.Int64
 
-	parent atomic.Pointer[dentry]
+	parent atomic.Pointer[dentry] `state:".(*dentry)"`
 	// name is protected by inode.fs.ancestryMu.
 	name string
 
@@ -768,6 +842,11 @@ type dentry struct {
 
 	// childMap caches looked-up/created children. Protected by fs.mu.
 	childMap map[string]*dentry
+
+	// Intrusive LRU list links for bounded dentry cache eviction. Protected by fs.mu.
+	lruPrev *dentry `state:"nosave"`
+	lruNext *dentry `state:"nosave"`
+	inLRU   bool    `state:"nosave"`
 }
 
 // newDentry creates a dentry taking ownership of the caller's reference on ino.
@@ -851,6 +930,104 @@ func (d *dentry) LandlockSlot() vfs.LandlockSlot { return &d.inode.landlock }
 func (d *dentry) OnZeroWatches(ctx context.Context) {}
 
 // +checklocks:fs.mu
+func (fs *filesystem) lruPushFrontLocked(d *dentry) {
+	if d.inLRU || d == fs.root {
+		return
+	}
+	d.lruPrev = nil
+	d.lruNext = fs.lruHead
+	if fs.lruHead != nil {
+		fs.lruHead.lruPrev = d
+	} else {
+		fs.lruTail = d
+	}
+	fs.lruHead = d
+	d.inLRU = true
+	fs.lruCount++
+}
+
+// +checklocks:fs.mu
+func (fs *filesystem) lruRemoveLocked(d *dentry) {
+	if !d.inLRU {
+		return
+	}
+	if d.lruPrev != nil {
+		d.lruPrev.lruNext = d.lruNext
+	} else {
+		fs.lruHead = d.lruNext
+	}
+	if d.lruNext != nil {
+		d.lruNext.lruPrev = d.lruPrev
+	} else {
+		fs.lruTail = d.lruPrev
+	}
+	d.lruPrev = nil
+	d.lruNext = nil
+	d.inLRU = false
+	fs.lruCount--
+}
+
+// +checklocks:fs.mu
+func (fs *filesystem) lruTouchLocked(d *dentry) {
+	if !d.inLRU || fs.lruHead == d {
+		return
+	}
+	fs.lruRemoveLocked(d)
+	fs.lruPushFrontLocked(d)
+}
+
+// isEvictableLocked reports whether cached dentry d can be evicted from its
+// parent's childMap without losing mounts, active inotify watches, child
+// dentries, or external references.
+//
+// +checklocks:fs.mu
+func (fs *filesystem) isEvictableLocked(d *dentry) bool {
+	if d == fs.root || d.parent.Load() == nil {
+		return false
+	}
+	if len(d.childMap) != 0 {
+		return false
+	}
+	if d.inode.watches.Size() != 0 {
+		return false
+	}
+	// Under fs.mu, refs == 1 proves the sole reference is the tree ref in
+	// parent.childMap[d.name]: no mount point, open FD, CWD, or other external
+	// holder owns a ref, and no concurrent lookup can IncRef while fs.mu is held.
+	return d.refs.Load() == 1
+}
+
+// evictDentriesLocked evicts oldest clean leaf dentries until lruCount is at or
+// below maxCachedDentries (or a bounded scan sees only pinned dentries).
+// Evicted dentries are appended to toDrop so callers release their refs outside
+// fs.mu.
+//
+// +checklocks:fs.mu
+func (fs *filesystem) evictDentriesLocked(keep *dentry, toDrop *[]*dentry) {
+	if fs.maxCachedDentries == 0 || fs.lruCount <= fs.maxCachedDentries {
+		return
+	}
+	maxScan := (fs.lruCount - fs.maxCachedDentries) + 32
+	if maxScan > fs.lruCount {
+		maxScan = fs.lruCount
+	}
+	var scanned uint64
+	for fs.lruCount > fs.maxCachedDentries && scanned < maxScan && fs.lruTail != nil {
+		d := fs.lruTail
+		scanned++
+		if d == keep || !fs.isEvictableLocked(d) {
+			// Move pinned dentry to MRU so subsequent evictions don't stall on it.
+			fs.lruTouchLocked(d)
+			continue
+		}
+		parent := d.parent.Load()
+		fs.lruRemoveLocked(d)
+		delete(parent.childMap, d.name)
+		*toDrop = append(*toDrop, d)
+	}
+}
+
+// +checklocks:fs.mu
 func (fs *filesystem) insertChildLocked(parent *dentry, name string, child *dentry) {
 	if parent.childMap == nil {
 		parent.childMap = make(map[string]*dentry)
@@ -861,9 +1038,12 @@ func (fs *filesystem) insertChildLocked(parent *dentry, name string, child *dent
 	child.name = name
 	fs.ancestryMu.Unlock()
 	parent.childMap[name] = child
+	fs.lruPushFrontLocked(child)
 }
 
 // fileDescription is embedded by regularFileFD and directoryFD.
+//
+// +stateify savable
 type fileDescription struct {
 	vfsfd vfs.FileDescription
 	vfs.FileDescriptionDefaultImpl
