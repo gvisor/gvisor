@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/dev"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -49,6 +50,9 @@ const (
 // number of GPUs or more, so only do this if at least one GPU device file is
 // open, which is indicative of GPU usage.
 func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
+	if err := rejectNvproxyRenderNodeSpecs(l.root.conf, l.GetContainerSpecs()); err != nil {
+		return err
+	}
 	if !nvproxy.AnyFrontendDevicesOpen(l.k.VFS()) {
 		return nil
 	}
@@ -243,4 +247,38 @@ func (l *Loader) createNvproxyDeviceFilesAfterRestoreFor(ctx context.Context, co
 			log.Warningf("Failed to create device file %s in container %q: %v", pathname, contName, err)
 		}
 	}
+}
+
+// rejectNvproxyRenderNodeSpecs rejects checkpoint and restore of containers
+// with DRM render nodes and the NVIDIA display capability. Render node files
+// cannot be reopened or remapped safely.
+func rejectNvproxyRenderNodeSpecs(conf *config.Config, containerSpecs map[string]*specs.Spec) error {
+	for contName, spec := range containerSpecs {
+		if !specutils.NVProxyEnabled(spec, conf) || len(renderNodeDevicesInSpec(spec)) == 0 {
+			continue
+		}
+		caps, err := specutils.NVProxyDriverCapsAllowed(conf)
+		if err != nil {
+			return err
+		}
+		if caps&nvconf.CapDisplay != 0 {
+			return fmt.Errorf("checkpoint and restore of container %q with DRM render nodes and the NVIDIA display capability is not supported", contName)
+		}
+	}
+	return nil
+}
+
+// renderNodeDevicesInSpec returns the DRM character devices in spec whose
+// numbers can be render nodes, and none for a nil spec.
+func renderNodeDevicesInSpec(spec *specs.Spec) []specs.LinuxDevice {
+	if spec == nil || spec.Linux == nil {
+		return nil
+	}
+	var devs []specs.LinuxDevice
+	for _, d := range spec.Linux.Devices {
+		if specutils.IsDRMRenderNodeDevice(d) {
+			devs = append(devs, d)
+		}
+	}
+	return devs
 }

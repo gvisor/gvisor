@@ -1980,10 +1980,12 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry) error {
 	if info.spec.Linux != nil {
 		// Register vfio control device early if TPUv5 is enabled, so that
-		// subsequent TPU devices can find the tpuproxy object.
+		// subsequent TPU devices can find the tpuproxy object. A DRM
+		// character device is never a TPU, whatever its path in the
+		// container.
 		tpuv5Enabled := false
 		for _, dev := range info.spec.Linux.Devices {
-			if tpuproxy.TPUv5DeviceRegex.MatchString(dev.Path) {
+			if !specutils.IsDRMCharDevice(dev) && tpuproxy.TPUv5DeviceRegex.MatchString(dev.Path) {
 				tpuv5Enabled = true
 				break
 			}
@@ -2077,6 +2079,9 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 	default:
 		return fmt.Errorf("specified device at %q has invalid type %q", devSpec.Path, devSpec.Type)
 	}
+	if specutils.IsDRMCharDevice(devSpec) {
+		return createDRMDeviceFile(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
+	}
 	// Convert host-assigned device major numbers to sentry-assigned ones.
 	if strings.HasPrefix(devSpec.Path, "/dev/vfio") || strings.HasPrefix(devSpec.Path, "/dev/accel") {
 		if devSpec.Path == "/dev/vfio/vfio" {
@@ -2112,6 +2117,23 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		if nvMajor != 0 && major != nvMajor {
 			major = nvMajor
 			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
+		}
+	}
+	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)
+}
+
+// createDRMDeviceFile creates the device file of devSpec, a DRM character
+// device in the container spec numbered major and minor. If the number can be
+// a render node's, it first registers the nvproxy render node device for that
+// number, which nvproxy does only with the display capability. The device
+// number alone selects the device, whatever devSpec's path in the container,
+// as the dev gofer exposes render nodes by number, so no path makes it a TPU,
+// VFIO or other NVIDIA device. It returns an error if another device has the
+// number.
+func createDRMDeviceFile(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode) error {
+	if specutils.IsDRMRenderNodeDevice(devSpec) {
+		if err := nvproxy.RegisterDRMRenderNode(vfsObj, major, minor); err != nil {
+			return fmt.Errorf("registering render node %q: %w", devSpec.Path, err)
 		}
 	}
 	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)

@@ -36,10 +36,17 @@ var expectGVisor = flag.Bool("expect-gvisor", false, "require the probe results 
 // displayProbe opens the render node in argv[1] and /dev/nvidia-modeset, and
 // prints one "key value" line per result.
 const displayProbe = `
-import ctypes, errno, os, sys
+import ctypes, errno, os, queue, signal, sys, threading, time
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+libc.read.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+libc.read.restype = ctypes.c_ssize_t
+libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
+libc.pread.restype = ctypes.c_ssize_t
+
+signal.signal(signal.SIGUSR1, lambda signum, frame: None)
+signal.siginterrupt(signal.SIGUSR1, True)
 
 def ioctl(fd, cmd, arg):
     if libc.ioctl(fd, cmd, arg) < 0:
@@ -49,6 +56,52 @@ def ioctl(fd, cmd, arg):
 def iowr(nr, size):
     return (3 << 30) | (size << 16) | (ord("d") << 8) | nr
 
+def interrupt_result(fd, op):
+    results = queue.Queue()
+    started = threading.Event()
+    def worker():
+        buf = ctypes.create_string_buffer(1)
+        started.set()
+        ctypes.set_errno(0)
+        if op == "read":
+            ret = libc.read(fd, buf, 1)
+        else:
+            ret = libc.pread(fd, buf, 1, 0)
+        results.put((ret, ctypes.get_errno()))
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    if not started.wait(1):
+        return "NOT_STARTED"
+    ident = thread.ident
+    native_id = thread.native_id
+    deadline = time.monotonic() + 2
+    sleeping = False
+    while time.monotonic() < deadline:
+        try:
+            with open("/proc/self/task/%d/status" % native_id) as status:
+                sleeping = any("S (sleeping)" in line for line in status)
+        except FileNotFoundError:
+            pass
+        if sleeping:
+            break
+        try:
+            ret, err = results.get_nowait()
+            return "EARLY_%s" % errno.errorcode.get(err, ret)
+        except queue.Empty:
+            pass
+    if not sleeping:
+        signal.pthread_kill(ident, signal.SIGUSR1)
+        return "NOT_BLOCKED"
+    signal.pthread_kill(ident, signal.SIGUSR1)
+    try:
+        ret, err = results.get(timeout=2)
+    except queue.Empty:
+        return "TIMEOUT"
+    thread.join(timeout=1)
+    if ret >= 0:
+        return "RET_%d" % ret
+    return errno.errorcode.get(err, str(err))
+
 class DRMVersion(ctypes.Structure):
     _fields_ = [("major", ctypes.c_int), ("minor", ctypes.c_int),
                 ("patchlevel", ctypes.c_int),
@@ -56,7 +109,7 @@ class DRMVersion(ctypes.Structure):
                 ("date_len", ctypes.c_size_t), ("date", ctypes.c_void_p),
                 ("desc_len", ctypes.c_size_t), ("desc", ctypes.c_void_p)]
 
-def probe_render_node(path):
+def probe_render_node(path, extended):
     try:
         fd = os.open(path, os.O_RDWR)
     except OSError as e:
@@ -68,6 +121,9 @@ def probe_render_node(path):
     version = DRMVersion(name_len=len(name), name=ctypes.addressof(name))
     print("version", ioctl(fd, iowr(0x00, ctypes.sizeof(DRMVersion)), ctypes.byref(version)))
     print("version_name", name.value.decode())
+    if extended:
+        print("read_interrupted", interrupt_result(fd, "read"))
+        print("pread_interrupted", interrupt_result(fd, "pread"))
     os.close(fd)
 
 def probe_modeset():
@@ -79,7 +135,7 @@ def probe_modeset():
     print("modeset_open OK")
     os.close(fd)
 
-probe_render_node(sys.argv[1])
+probe_render_node(sys.argv[1], len(sys.argv) > 2 and sys.argv[2] == "gvisor")
 probe_modeset()
 `
 
@@ -103,6 +159,14 @@ func nvidiaRenderNode(t *testing.T) string {
 	return ""
 }
 
+// otherRenderNodePath returns a render node path other than hostPath.
+func otherRenderNodePath(hostPath string) string {
+	if hostPath == "/dev/dri/renderD128" {
+		return "/dev/dri/renderD129"
+	}
+	return "/dev/dri/renderD128"
+}
+
 // displayAllowed returns true if the runtime's flags allow the display driver
 // capability.
 func displayAllowed() (bool, error) {
@@ -119,11 +183,13 @@ func displayAllowed() (bool, error) {
 
 // TestDisplayDevices checks that a container requesting the display capability
 // starts, and probes the NVIDIA render node and /dev/nvidia-modeset in it, with
-// runc and with gVisor. The test maps both host devices into the container,
-// since libnvidia-container never provides a render node, so the runc results
-// show what the host devices do. gVisor fails with ENXIO to open a device that
-// nvproxy does not serve. --expect-gvisor selects the gVisor results, and then
-// the test also fails unless the runtime allows the display capability.
+// runc and with gVisor. The render node has a different path in the container,
+// so the test does not depend on the host path. The test maps both host devices
+// into the container explicitly, since libnvidia-container never provides a
+// render node, and requires both devices to open. With gVisor, the probe also
+// checks that read and pread block until interrupted. --expect-gvisor selects
+// the gVisor results, and then the test also fails unless the runtime allows
+// the display capability.
 func TestDisplayDevices(t *testing.T) {
 	ctx := context.Background()
 	renderNode := nvidiaRenderNode(t)
@@ -155,14 +221,19 @@ func TestDisplayDevices(t *testing.T) {
 	}
 	opts.Image = "basic/python"
 	opts.Entrypoint = []string{"python3"}
-	for _, dev := range []string{renderNode, "/dev/nvidia-modeset"} {
-		opts.Devices = append(opts.Devices, container.DeviceMapping{
-			PathOnHost:        dev,
-			PathInContainer:   dev,
-			CgroupPermissions: "rwm",
-		})
+	containerRenderNode := otherRenderNodePath(renderNode)
+	probeMode := "native"
+	if isGVisor {
+		probeMode = "gvisor"
 	}
-	out, err := c.Run(ctx, opts, "-c", displayProbe, renderNode)
+	for _, dev := range []container.DeviceMapping{
+		{PathOnHost: renderNode, PathInContainer: containerRenderNode},
+		{PathOnHost: "/dev/nvidia-modeset", PathInContainer: "/dev/nvidia-modeset"},
+	} {
+		dev.CgroupPermissions = "rwm"
+		opts.Devices = append(opts.Devices, dev)
+	}
+	out, err := c.Run(ctx, opts, "-c", displayProbe, containerRenderNode, probeMode)
 	if err != nil {
 		t.Fatalf("failed to run the probe: %v, output:\n%s", err, out)
 	}
@@ -190,7 +261,11 @@ func TestDisplayDevices(t *testing.T) {
 				"version_name": "nvidia-drm",
 			},
 			gVisorWant: map[string]string{
-				"render_open": "ENXIO",
+				"render_open":       "OK",
+				"version":           "OK",
+				"version_name":      "nvidia-drm",
+				"read_interrupted":  "EINTR",
+				"pread_interrupted": "EINTR",
 			},
 		},
 		{

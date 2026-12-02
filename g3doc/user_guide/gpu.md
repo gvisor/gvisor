@@ -252,12 +252,20 @@ gets its GPUs from the NVIDIA container runtime hook. gVisor emulates it
 without the host device, so its ioctls, reads, writes and mmap fail, and
 modesetting through NVKMS is not supported.
 
+With the `display` capability, gVisor also exposes the render nodes
+(`/dev/dri/renderD*`) of `nvidia-drm` that are in the container spec, and not
+the spec's render nodes of other drivers. NVIDIA's OpenGL, Vulkan, EGL and
+NvFBC libraries use a render node to identify the GPU when one is present.
+Applications can identify the GPU behind a render node, but GEM buffers, PRIME
+and dma-buf import and export, sync objects and explicit synchronization are
+not supported, whatever the host's `nvidia-drm` supports. Containers with
+these render nodes cannot be checkpointed or restored.
+
 Some unsupported NVIDIA device files are:
 
 -   `/dev/nvidia-caps/*`: Controls `nvidia-capabilities`, which is mainly used
     by Multi-instance GPUs (MIGs).
--   `/dev/nvidia-drm`: Plugs into Linux's Direct Rendering Manager (DRM)
-    subsystem.
+-   `/dev/dri/card*`: The primary nodes of `nvidia-drm`, used for modesetting.
 
 ### Supported `ioctl` Set {#ioctls}
 
