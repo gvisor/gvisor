@@ -1065,6 +1065,7 @@ func (e *Endpoint) Abort() {
 	e.LockUser()
 	defer e.UnlockUser()
 	defer e.purgeReadQueue()
+	defer e.ops.CloseErrQueue()
 	// Reset all connected endpoints.
 	switch state := e.EndpointState(); {
 	case state.connected():
@@ -1083,6 +1084,10 @@ func (e *Endpoint) Abort() {
 // +checklocksexclude:e.pendingProcessingMu
 func (e *Endpoint) Close() {
 	e.LockUser()
+	// Close the error queue even when the endpoint is already closed, as
+	// when restore closed it, so that its payloads are released once the
+	// application closes the socket.
+	e.ops.CloseErrQueue()
 	if e.closed {
 		e.UnlockUser()
 		return
@@ -3529,6 +3534,12 @@ func (e *Endpoint) computeTCPSendBufferSize() int64 {
 // GetAcceptConn implements tcpip.SocketOptionsHandler.
 func (e *Endpoint) GetAcceptConn() bool {
 	return EndpointState(e.State()) == StateListen
+}
+
+// ReceiveBufferUsed implements tcpip.SocketOptionsHandler. It returns the
+// memory that received segments hold, which the receive buffer bounds.
+func (e *Endpoint) ReceiveBufferUsed() int64 {
+	return int64(e.receiveMemUsed())
 }
 
 // getExperimentOptionValue returns the experiment option value set on the
