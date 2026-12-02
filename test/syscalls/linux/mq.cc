@@ -16,16 +16,22 @@
 #include <linux/capability.h>
 #include <mqueue.h>
 #include <sched.h>
+#include <sys/inotify.h>
+#include <sys/mount.h>
 #include <sys/poll.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <ostream>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -38,6 +44,7 @@
 #include "test/util/linux_capability_util.h"
 #include "test/util/mount_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/rlimit_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -49,6 +56,52 @@ ABSL_FLAG(int32_t, scratch_uid, 65534, "scratch UID");
 namespace gvisor {
 namespace testing {
 namespace {
+
+using ::testing::ElementsAre;
+using ::testing::Gt;
+using ::testing::IsEmpty;
+using ::testing::UnorderedElementsAre;
+
+struct InotifyEvent {
+  int wd;
+  uint32_t mask;
+  std::string name;
+
+  bool operator==(const InotifyEvent& other) const {
+    return wd == other.wd && mask == other.mask && name == other.name;
+  }
+};
+
+void PrintTo(const InotifyEvent& ev, std::ostream* os) {
+  *os << absl::StrFormat("{wd=%d, mask=0x%x, name=%s}", ev.wd, ev.mask,
+                         ev.name);
+}
+
+PosixErrorOr<std::vector<InotifyEvent>> ReadInotifyEvents(int fd) {
+  std::vector<InotifyEvent> events;
+  alignas(struct inotify_event) char buf[4096];
+  for (;;) {
+    ssize_t n = RetryEINTR(read)(fd, buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EAGAIN) {
+        return events;
+      }
+      return PosixError(errno, "read(inotify)");
+    }
+    if (n == 0) {
+      return events;
+    }
+    for (const char* p = buf; p < buf + n;) {
+      const auto* ev = reinterpret_cast<const struct inotify_event*>(p);
+      std::string name;
+      if (ev->len > 0) {
+        name = std::string(ev->name);
+      }
+      events.push_back(InotifyEvent{ev->wd, ev->mask, name});
+      p += sizeof(*ev) + ev->len;
+    }
+  }
+}
 
 // PosixQueue is a RAII class used to automatically clean POSIX message queues.
 class PosixQueue {
@@ -395,6 +448,280 @@ TEST(MqTest, UnlinkAsFile) {
   // Trying to unlink again should fail.
   EXPECT_THAT(MqUnlink(queue.name()), PosixErrorIs(ENOENT));
   queue.release();
+}
+
+// Test that mq_unlink(2) removes the queue file from a mounted mqueue
+// filesystem, and that a new queue with the same name replaces it.
+TEST(MqTest, MqUnlinkRemovesFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("none", dir.path(), "mqueue", 0, "", 0));
+
+  const std::string name = "/" + NextTempBasename();
+  const std::string path = JoinPath(dir.path(), name);
+
+  PosixQueue queue1 = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+  const struct stat stat1 = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+  ASSERT_NO_ERRNO(MqClose(queue1.release()));
+  ASSERT_NO_ERRNO(MqUnlink(name));
+  EXPECT_THAT(Stat(path), PosixErrorIs(ENOENT));
+
+  // A file descriptor that open(2) returned stays usable after mq_unlink(2).
+  char buf[64];
+  EXPECT_THAT(read(fd.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(Gt(0)));
+
+  PosixQueue queue2 = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+  const struct stat stat2 = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+  EXPECT_NE(stat1.st_ino, stat2.st_ino);
+
+  // unlink(2) of the file removes the new queue.
+  ASSERT_NO_ERRNO(UnlinkAt(FileDescriptor(), path, 0));
+  EXPECT_THAT(MqUnlink(name), PosixErrorIs(ENOENT));
+  ASSERT_NO_ERRNO(MqClose(queue2.release()));
+}
+
+// Test that mq_unlink(2) fails with EBUSY if the queue file is a mount point,
+// and that it does not change the queue or the mount.
+TEST(MqTest, MqUnlinkMountPoint) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("none", dir.path(), "mqueue", 0, "", 0));
+
+  const std::string name = "/" + NextTempBasename();
+  const std::string path = JoinPath(dir.path(), name);
+
+  PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+  auto const file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const struct stat file_stat = ASSERT_NO_ERRNO_AND_VALUE(Stat(file.path()));
+  {
+    auto const bind =
+        ASSERT_NO_ERRNO_AND_VALUE(Mount(file.path(), path, "", MS_BIND, "", 0));
+    EXPECT_THAT(MqUnlink(name), PosixErrorIs(EBUSY));
+
+    // The queue and the bind mount stay.
+    PosixQueue queue2 = ASSERT_NO_ERRNO_AND_VALUE(MqOpen(name, O_RDWR));
+    ASSERT_NO_ERRNO(MqClose(queue2.release()));
+    const struct stat path_stat = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+    EXPECT_EQ(path_stat.st_dev, file_stat.st_dev);
+    EXPECT_EQ(path_stat.st_ino, file_stat.st_ino);
+  }
+
+  // After umount(2), mq_unlink(2) removes the queue and its file.
+  ASSERT_NO_ERRNO(MqClose(queue.release()));
+  ASSERT_NO_ERRNO(MqUnlink(name));
+  EXPECT_THAT(Stat(path), PosixErrorIs(ENOENT));
+}
+
+// Test that unlinking a queue keeps an inotify watch on the queue file alive
+// while any queue descriptor or file descriptor remains open, and tears the
+// watch down on final close.
+TEST(MqTest, MqUnlinkPreservesWatchWhileOpen) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("none", dir.path(), "mqueue", 0, "", 0));
+
+  // mq_unlink(2) with a live mq_open(2) descriptor.
+  {
+    const std::string base = NextTempBasename();
+    const std::string name = "/" + base;
+    const std::string path = JoinPath(dir.path(), name);
+
+    PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+        MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+    FileDescriptor ifd(inotify_init1(IN_NONBLOCK));
+    ASSERT_THAT(ifd.get(), SyscallSucceeds());
+    int dir_wd =
+        inotify_add_watch(ifd.get(), dir.path().c_str(), IN_ALL_EVENTS);
+    ASSERT_THAT(dir_wd, SyscallSucceeds());
+    int wd = inotify_add_watch(ifd.get(), path.c_str(), IN_ALL_EVENTS);
+    ASSERT_THAT(wd, SyscallSucceeds());
+
+    // A failed exclusive mq_open(2) must not emit inotify events.
+    EXPECT_THAT(MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr),
+                PosixErrorIs(EEXIST));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                IsEmpty());
+
+    ASSERT_NO_ERRNO(MqUnlink(name));
+    EXPECT_THAT(Stat(path), PosixErrorIs(ENOENT));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                UnorderedElementsAre(InotifyEvent{wd, IN_ATTRIB, ""},
+                                     InotifyEvent{dir_wd, IN_DELETE, base}));
+
+    ASSERT_NO_ERRNO(MqClose(queue.release()));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{dir_wd, IN_CLOSE_WRITE, base},
+                            InotifyEvent{wd, IN_CLOSE_WRITE, ""},
+                            InotifyEvent{wd, IN_DELETE_SELF, ""},
+                            InotifyEvent{wd, IN_IGNORED, ""}));
+  }
+
+  // mq_unlink(2) with both an mq_open(2) descriptor and an open(2) fd.
+  {
+    const std::string name = "/" + NextTempBasename();
+    const std::string path = JoinPath(dir.path(), name);
+
+    PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+        MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+    FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    FileDescriptor ifd(inotify_init1(IN_NONBLOCK));
+    ASSERT_THAT(ifd.get(), SyscallSucceeds());
+    int wd = inotify_add_watch(ifd.get(), path.c_str(), IN_ALL_EVENTS);
+    ASSERT_THAT(wd, SyscallSucceeds());
+
+    ASSERT_NO_ERRNO(MqUnlink(name));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{wd, IN_ATTRIB, ""}));
+
+    ASSERT_NO_ERRNO(MqClose(queue.release()));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{wd, IN_CLOSE_WRITE, ""}));
+
+    fd.reset();
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{wd, IN_CLOSE_NOWRITE, ""},
+                            InotifyEvent{wd, IN_DELETE_SELF, ""},
+                            InotifyEvent{wd, IN_IGNORED, ""}));
+  }
+
+  // mq_unlink(2) with both an open(2) fd and an mq_open(2) descriptor, closing
+  // the open(2) fd first.
+  {
+    const std::string name = "/" + NextTempBasename();
+    const std::string path = JoinPath(dir.path(), name);
+
+    PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+        MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+    FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    FileDescriptor ifd(inotify_init1(IN_NONBLOCK));
+    ASSERT_THAT(ifd.get(), SyscallSucceeds());
+    int wd = inotify_add_watch(ifd.get(), path.c_str(), IN_ALL_EVENTS);
+    ASSERT_THAT(wd, SyscallSucceeds());
+
+    ASSERT_NO_ERRNO(MqUnlink(name));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{wd, IN_ATTRIB, ""}));
+
+    fd.reset();
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{wd, IN_CLOSE_NOWRITE, ""}));
+
+    ASSERT_NO_ERRNO(MqClose(queue.release()));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{wd, IN_CLOSE_WRITE, ""},
+                            InotifyEvent{wd, IN_DELETE_SELF, ""},
+                            InotifyEvent{wd, IN_IGNORED, ""}));
+  }
+
+  // unlink(2) on the queue file with a live mq_open(2) descriptor.
+  {
+    const std::string name = "/" + NextTempBasename();
+    const std::string path = JoinPath(dir.path(), name);
+
+    PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+        MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+    FileDescriptor ifd(inotify_init1(IN_NONBLOCK));
+    ASSERT_THAT(ifd.get(), SyscallSucceeds());
+    int wd = inotify_add_watch(ifd.get(), path.c_str(), IN_ALL_EVENTS);
+    ASSERT_THAT(wd, SyscallSucceeds());
+
+    ASSERT_NO_ERRNO(UnlinkAt(FileDescriptor(), path, 0));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{wd, IN_ATTRIB, ""}));
+
+    ASSERT_NO_ERRNO(MqClose(queue.release()));
+    EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+                ElementsAre(InotifyEvent{wd, IN_CLOSE_WRITE, ""},
+                            InotifyEvent{wd, IN_DELETE_SELF, ""},
+                            InotifyEvent{wd, IN_IGNORED, ""}));
+  }
+}
+
+// Test that mq_unlink(2) tears down an inotify watch on the queue file when no
+// descriptor is open on the queue.
+TEST(MqTest, MqUnlinkRemovesWatchWhenClosed) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("none", dir.path(), "mqueue", 0, "", 0));
+
+  const std::string name = "/" + NextTempBasename();
+  const std::string path = JoinPath(dir.path(), name);
+
+  PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+  ASSERT_NO_ERRNO(MqClose(queue.release()));
+
+  FileDescriptor ifd(inotify_init1(IN_NONBLOCK));
+  ASSERT_THAT(ifd.get(), SyscallSucceeds());
+  int wd = inotify_add_watch(ifd.get(), path.c_str(), IN_ALL_EVENTS);
+  ASSERT_THAT(wd, SyscallSucceeds());
+
+  ASSERT_NO_ERRNO(MqUnlink(name));
+  EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+              ElementsAre(InotifyEvent{wd, IN_ATTRIB, ""},
+                          InotifyEvent{wd, IN_DELETE_SELF, ""},
+                          InotifyEvent{wd, IN_IGNORED, ""}));
+}
+
+// Test that mq_open(2) of an existing queue that fails with EMFILE emits no
+// inotify events, while closing an installed descriptor still does.
+TEST(MqTest, OpenEMFILEEmitsNoEvents) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mnt =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("none", dir.path(), "mqueue", 0, "", 0));
+
+  const std::string base = NextTempBasename();
+  const std::string name = "/" + base;
+  const std::string path = JoinPath(dir.path(), name);
+
+  PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(name, O_RDWR | O_CREAT | O_EXCL, 0777, nullptr));
+  FileDescriptor ifd(inotify_init1(IN_NONBLOCK));
+  ASSERT_THAT(ifd.get(), SyscallSucceeds());
+  int dir_wd = inotify_add_watch(ifd.get(), dir.path().c_str(), IN_ALL_EVENTS);
+  ASSERT_THAT(dir_wd, SyscallSucceeds());
+  int wd = inotify_add_watch(ifd.get(), path.c_str(), IN_ALL_EVENTS);
+  ASSERT_THAT(wd, SyscallSucceeds());
+
+  // Limit the FD table to the FDs below the lowest free FD.
+  FileDescriptor probe = ASSERT_NO_ERRNO_AND_VALUE(ifd.Dup());
+  const int next_fd = probe.get();
+  probe.reset();
+  {
+    Cleanup reset_limit = ASSERT_NO_ERRNO_AND_VALUE(
+        ScopedSetSoftRlimit(RLIMIT_NOFILE, static_cast<rlim_t>(next_fd)));
+    for (int oflag : {O_RDWR, O_RDWR | O_CREAT}) {
+      EXPECT_THAT(mq_open(name.c_str(), oflag, 0777, nullptr),
+                  SyscallFailsWithErrno(EMFILE));
+    }
+  }
+  EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+              IsEmpty());
+
+  // Closing an installed descriptor emits a close event. Whether a successful
+  // mq_open(2) emits IN_OPEN events depends on the kernel version, so drain
+  // its events before the close.
+  PosixQueue queue2 = ASSERT_NO_ERRNO_AND_VALUE(MqOpen(name, O_RDWR));
+  ASSERT_NO_ERRNO(ReadInotifyEvents(ifd.get()));
+  ASSERT_NO_ERRNO(MqClose(queue2.release()));
+  EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadInotifyEvents(ifd.get())),
+              ElementsAre(InotifyEvent{dir_wd, IN_CLOSE_WRITE, base},
+                          InotifyEvent{wd, IN_CLOSE_WRITE, ""}));
 }
 
 // Test read(2) from an empty queue.
