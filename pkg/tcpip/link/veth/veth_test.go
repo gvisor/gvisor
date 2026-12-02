@@ -57,6 +57,18 @@ func (*testNetworkDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *st
 	panic("not implemented")
 }
 
+type retainingNetworkDispatcher struct {
+	ch chan *stack.PacketBuffer
+}
+
+func (d *retainingNetworkDispatcher) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	d.ch <- pkt.IncRef()
+}
+
+func (*retainingNetworkDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {
+	panic("not implemented")
+}
+
 func TestWritePacket(t *testing.T) {
 	const (
 		localLinkAddr  = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x06")
@@ -98,6 +110,34 @@ func TestWritePacket(t *testing.T) {
 	}
 	if got := eth.Type(); got != netProto {
 		t.Errorf("got eth.Type() = %d, want = %d", got, netProto)
+	}
+}
+
+// TestWritePacketsPreservesTransportChecksumSuppression checks that looped-back
+// packets retain deliberate checksum suppression.
+func TestWritePacketsPreservesTransportChecksumSuppression(t *testing.T) {
+	veth1, veth2 := veth.NewPair(1500, veth.DefaultBacklogSize)
+	defer veth1.Close()
+	defer veth2.Close()
+	var wg sync.WaitGroup
+	sink := &testNetworkDispatcher{ch: make(chan *stack.PacketBuffer, 1), wg: &wg}
+	veth2.Attach(sink)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{})
+	pkt.TransportChecksumSuppressed = true
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	if n, err := veth1.WritePackets(pkts); err != nil || n != 1 {
+		t.Fatalf("WritePackets() = (%d, %v), want (1, nil)", n, err)
+	}
+	pkt.DecRef()
+	select {
+	case delivered := <-sink.ch:
+		defer delivered.DecRef()
+		if !delivered.TransportChecksumSuppressed {
+			t.Error("TransportChecksumSuppressed = false, want true")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the looped-back packet")
 	}
 }
 
@@ -189,6 +229,115 @@ func TestMTU(t *testing.T) {
 		if want, v := mtu, e.MTU(); want != v {
 			t.Errorf("MTU() = %v, want %v", v, want)
 		}
+	}
+}
+
+func TestWritePacketsPreservesAdditionalUDPWriteResults(t *testing.T) {
+	veth1, veth2 := veth.NewPair(1500, veth.DefaultBacklogSize)
+	defer veth1.Close()
+	defer veth2.Close()
+	sink := &retainingNetworkDispatcher{ch: make(chan *stack.PacketBuffer, 1)}
+	veth2.Attach(sink)
+	primaryReleased := 0
+	secondaryReleased := 0
+	primary := stack.NewUDPWriteResult()
+	secondary := stack.NewUDPWriteResult()
+	primaryPacket := stack.NewPacketBuffer(stack.PacketBufferOptions{OnRelease: func() { primaryReleased++ }})
+	primaryPacket.TransportProtocolNumber = header.UDPProtocolNumber
+	primaryPacket.GSOOptions.UDPWriteForWrite().WriteResult = primary
+	secondaryPacket := stack.NewPacketBuffer(stack.PacketBufferOptions{OnRelease: func() { secondaryReleased++ }})
+	secondaryPacket.GSOOptions.UDPWriteForWrite().WriteResult = secondary
+	stack.MergeFragment(primaryPacket, secondaryPacket)
+	secondaryPacket.DecRef()
+	var pkts stack.PacketBufferList
+	pkts.PushBack(primaryPacket)
+	if n, err := veth1.WritePackets(pkts); err != nil || n != 1 {
+		t.Fatalf("WritePackets() = (%d, %v), want (1, nil)", n, err)
+	}
+	primaryPacket.DecRef()
+	if primaryReleased != 0 || secondaryReleased != 0 {
+		t.Fatalf("owner releases before the terminal copy = primary %d, secondary %d, want both 0", primaryReleased, secondaryReleased)
+	}
+	select {
+	case delivered := <-sink.ch:
+		if delivered.GSOOptions.UDPWriteForRead().WriteResult != primary {
+			t.Error("veth changed the primary UDP write result")
+		}
+		if got := delivered.GSOOptions.UDPWriteForRead().AdditionalWriteResults; len(got) != 1 || got[0] != secondary {
+			t.Errorf("veth additional UDP write results = %v, want the secondary result", got)
+		}
+		if primaryReleased != 0 || secondaryReleased != 0 {
+			t.Errorf("owner releases with terminal copy live = primary %d, secondary %d, want both 0", primaryReleased, secondaryReleased)
+		}
+		delivered.DecRef()
+		if primaryReleased != 1 || secondaryReleased != 1 {
+			t.Errorf("owner releases after terminal copy release = primary %d, secondary %d, want both 1", primaryReleased, secondaryReleased)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the looped-back packet")
+	}
+}
+
+func newSameStackVethPair(t *testing.T) *stack.Stack {
+	t.Helper()
+	veth1, veth2 := veth.NewPair(1500, veth.DefaultBacklogSize)
+	s := stack.New(stack.Options{})
+	if err := s.CreateNIC(1, ethernet.New(veth1)); err != nil {
+		s.Destroy()
+		t.Fatalf("CreateNIC(1): %v", err)
+	}
+	if err := s.CreateNIC(2, ethernet.New(veth2)); err != nil {
+		s.Destroy()
+		t.Fatalf("CreateNIC(2): %v", err)
+	}
+	return s
+}
+
+func TestSameStackVethPairTeardown(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		teardown func(*stack.Stack) tcpip.Error
+	}{
+		{
+			name: "RemoveNIC",
+			teardown: func(s *stack.Stack) tcpip.Error {
+				return s.RemoveNIC(1)
+			},
+		},
+		{
+			name: "Wait",
+			teardown: func(s *stack.Stack) tcpip.Error {
+				s.Wait()
+				return nil
+			},
+		},
+		{
+			name: "Destroy",
+			teardown: func(s *stack.Stack) tcpip.Error {
+				s.Destroy()
+				return nil
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newSameStackVethPair(t)
+			done := make(chan tcpip.Error, 1)
+			go func() {
+				done <- test.teardown(s)
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s: %v", test.name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s blocked after closing the peer in the same stack", test.name)
+			}
+			if s.HasNIC(1) || s.HasNIC(2) {
+				t.Fatalf("NICs remain after %s: first=%t second=%t", test.name, s.HasNIC(1), s.HasNIC(2))
+			}
+			s.Destroy()
+		})
 	}
 }
 

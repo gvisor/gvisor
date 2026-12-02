@@ -45,6 +45,14 @@ const (
 var _ LinkAddressResolver = (*fwdTestNetworkEndpoint)(nil)
 var _ NetworkEndpoint = (*fwdTestNetworkEndpoint)(nil)
 
+var fwdTestLinkResolutionFailureHook func(*PacketBuffer)
+
+func (*fwdTestNetworkEndpoint) HandleLinkResolutionFailure(pkt *PacketBuffer) {
+	if hook := fwdTestLinkResolutionFailureHook; hook != nil {
+		hook(pkt)
+	}
+}
+
 // fwdTestNetworkEndpoint is a network-layer protocol endpoint.
 // Headers of this protocol are fwdTestNetHeaderLen bytes, but we currently only
 // use the first three: destination address, source address, and transport
@@ -64,8 +72,8 @@ type fwdTestNetworkEndpoint struct {
 	}
 }
 
-func (*fwdTestNetworkEndpoint) Enable() tcpip.Error {
-	return nil
+func (f *fwdTestNetworkEndpoint) Enable() tcpip.Error {
+	return f.proto.enableErr
 }
 
 func (*fwdTestNetworkEndpoint) Enabled() bool {
@@ -108,7 +116,7 @@ func (f *fwdTestNetworkEndpoint) HandlePacket(pkt *PacketBuffer) {
 		Payload:            pkt.ToBuffer(),
 	})
 	// TODO(gvisor.dev/issue/1085) Decrease the TTL field in forwarded packets.
-	_ = r.WriteHeaderIncludedPacket(pkt)
+	_ = r.WriteHeaderIncludedPacket(NetworkHeaderParams{}, pkt)
 }
 
 // EndpointHeaderSize implements NetworkEndpoint.EndpointHeaderSize.
@@ -138,7 +146,7 @@ func (f *fwdTestNetworkEndpoint) WritePacket(r *Route, params NetworkHeaderParam
 	return f.nic.WritePacket(r, pkt)
 }
 
-func (f *fwdTestNetworkEndpoint) WriteHeaderIncludedPacket(r *Route, pkt *PacketBuffer) tcpip.Error {
+func (f *fwdTestNetworkEndpoint) WriteHeaderIncludedPacket(r *Route, params NetworkHeaderParams, pkt *PacketBuffer) tcpip.Error {
 	// The network header should not already be populated.
 	if _, ok := pkt.NetworkHeader().Consume(fwdTestNetHeaderLen); !ok {
 		return &tcpip.ErrMalformedHeader{}
@@ -172,6 +180,7 @@ var _ NetworkProtocol = (*fwdTestNetworkProtocol)(nil)
 type fwdTestNetworkProtocol struct {
 	stack *Stack
 
+	enableErr              tcpip.Error
 	neigh                  *neighborCache
 	addrResolveDelay       time.Duration
 	onLinkAddressResolved  func(*neighborCache, tcpip.Address, tcpip.LinkAddress)
@@ -351,7 +360,7 @@ func (*fwdTestLinkEndpoint) Close() {}
 // SetOnCloseAction implements stack.LinkEndpoint.SetOnCloseAction.
 func (*fwdTestLinkEndpoint) SetOnCloseAction(func()) {}
 
-func fwdTestNetFactory(t *testing.T, proto *fwdTestNetworkProtocol) (*faketime.ManualClock, *fwdTestLinkEndpoint, *fwdTestLinkEndpoint) {
+func fwdTestNetFactory(t testing.TB, proto *fwdTestNetworkProtocol) (*faketime.ManualClock, *fwdTestLinkEndpoint, *fwdTestLinkEndpoint) {
 	clock := faketime.NewManualClock()
 	// Create a stack with the network protocol and two NICs.
 	s := New(Options{

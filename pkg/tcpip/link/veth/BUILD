@@ -29,6 +29,7 @@ go_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/atomicbitops",
         "//pkg/sync",
         "//pkg/sync/locking",
         "//pkg/tcpip",
@@ -51,6 +52,22 @@ go_test(
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/ethernet",
         "//pkg/tcpip/link/veth",
+        "//pkg/tcpip/stack",
+    ],
+)
+
+go_test(
+    name = "veth_internal_test",
+    size = "small",
+    srcs = ["backlog_test.go"],
+    embed = [":veth"],
+    deps = [
+        "//pkg/state",
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/link/ethernet",
+        "//pkg/tcpip/link/packetsocket",
+        "//pkg/tcpip/link/waitable",
         "//pkg/tcpip/stack",
     ],
 )

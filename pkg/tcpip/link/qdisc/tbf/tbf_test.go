@@ -16,6 +16,7 @@ package tbf_test
 
 import (
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,8 @@ type fakeEndpoint struct {
 	packetsWritten int
 	packetsWanted  int // 0 disables the done signal
 	done           chan struct{}
+	pauseAfterDone bool
+	release        chan struct{}
 }
 
 // +checklocksexclude:e.mu
@@ -72,6 +75,9 @@ func (e *fakeEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Err
 		}
 	}
 	e.mu.Unlock()
+	if e.pauseAfterDone {
+		<-e.release
+	}
 	return n, nil
 }
 
@@ -160,6 +166,51 @@ func pollMax(t *testing.T, ep *fakeEndpoint, limit int, d time.Duration) int {
 	}
 	got, _ := ep.snapshot()
 	return got
+}
+
+func TestWritePacketRetainedParentBound(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		parents int
+		wantErr tcpip.Error
+	}{
+		{name: "full UDP write", parents: 127},
+		{name: "excess parent", parents: 128, wantErr: &tcpip.ErrNoBufferSpace{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pkt := newPkt(header.UDPMaximumPacketSize)
+			pkt.TransportProtocolNumber = header.UDPProtocolNumber
+			pkt.GSOOptions.UDPWriteForWrite().WriteResult = stack.NewUDPWriteResult()
+			for i := 0; i < test.parents; i++ {
+				next := stack.CloneForUDPWrite(pkt)
+				pkt.DecRef()
+				pkt = next
+			}
+			lower := &fakeEndpoint{mtu: 1500}
+			qdisc, err := tbf.New(lower, &faketime.NullClock{}, 1, header.UDPMaximumPacketSize, 1)
+			if err != nil {
+				t.Fatalf("tbf.New: %v", err)
+			}
+			defer qdisc.Close()
+			qdisc.(stack.PausableQueueingDiscipline).Pause()
+			writeErr := qdisc.WritePacket(pkt)
+			pkt.DecRef()
+			if got, want := reflect.TypeOf(writeErr), reflect.TypeOf(test.wantErr); got != want {
+				t.Fatalf("WritePacket error = %T %v, want %T", writeErr, writeErr, test.wantErr)
+			}
+			packets := qdisc.(stack.PendingUDPWriteQueueingDiscipline).PendingUDPWritePackets()
+			wantPackets := 1
+			if test.wantErr != nil {
+				wantPackets = 0
+			}
+			if len(packets) != wantPackets {
+				t.Fatalf("queued packets = %d, want %d", len(packets), wantPackets)
+			}
+			for _, queued := range packets {
+				queued.DecRef()
+			}
+		})
+	}
 }
 
 // TestNewValidation covers the rejected-configuration paths in tbf.New.
@@ -803,9 +854,9 @@ func benchmarkWritePacket(b *testing.B, rate uint64) {
 	}
 }
 
-// BenchmarkWritePacketUnshaped measures the per-call overhead of TBF when
-// the bucket never empties: the fast path through WritePacket plus the
-// cost of waking the dispatcher.
+// BenchmarkWritePacketUnshaped measures the per-call overhead of TBF with a
+// high token rate. NullClock stops refill, so longer runs also include
+// full-queue rejection.
 func BenchmarkWritePacketUnshaped(b *testing.B) {
 	benchmarkWritePacket(b, 1<<40)
 }
@@ -815,6 +866,355 @@ func BenchmarkWritePacketUnshaped(b *testing.B) {
 // from firing so we measure the WritePacket cost in isolation.
 func BenchmarkWritePacketShaped(b *testing.B) {
 	benchmarkWritePacket(b, 1<<10)
+}
+
+func TestPauseDoesNotDrainAfterReturn(t *testing.T) {
+	ep := &fakeEndpoint{
+		mtu: 1500, maxHeaderLength: 14,
+		done:           make(chan struct{}),
+		packetsWanted:  tbf.BatchSize,
+		pauseAfterDone: true,
+		release:        make(chan struct{}),
+	}
+	d, err := tbf.New(ep, &faketime.NullClock{}, 1<<40, 1<<20, tbf.BatchSize*2)
+	if err != nil {
+		t.Fatalf("tbf.New: %v", err)
+	}
+	defer func() {
+		select {
+		case <-ep.release:
+		default:
+			close(ep.release)
+		}
+		d.Close()
+	}()
+	pausable := d.(stack.PausableQueueingDiscipline)
+	pausable.Pause()
+	for i := 0; i < tbf.BatchSize*2; i++ {
+		pkt := newPkt(1)
+		if err := d.WritePacket(pkt); err != nil {
+			t.Fatalf("WritePacket(%d): %v", i, err)
+		}
+		pkt.DecRef()
+	}
+	pausable.Resume()
+	select {
+	case <-ep.done:
+	case <-time.After(time.Second):
+		t.Fatal("first lower write did not start")
+	}
+	pauseReturned := make(chan struct{})
+	go func() {
+		pausable.Pause()
+		close(pauseReturned)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for !pausable.Paused() {
+		if time.Now().After(deadline) {
+			t.Fatal("Pause did not take effect")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-pauseReturned:
+		t.Error("Pause returned before releasing the active lower write")
+	case <-time.After(10 * time.Millisecond):
+	}
+	close(ep.release)
+	select {
+	case <-pauseReturned:
+	case <-time.After(time.Second):
+		t.Fatal("Pause did not return after releasing the active lower write")
+	}
+	deadline = time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if got, _ := ep.snapshot(); got != tbf.BatchSize {
+			t.Fatalf("packets after Pause = %d, want %d", got, tbf.BatchSize)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got, _ := ep.snapshot(); got != tbf.BatchSize {
+		t.Fatalf("packets after Pause = %d, want %d", got, tbf.BatchSize)
+	}
+}
+
+func TestPauseDuringTrailingWriteCanResume(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ep := &fakeEndpoint{
+		mtu: 1500, maxHeaderLength: 14,
+		done:           make(chan struct{}),
+		packetsWanted:  1,
+		pauseAfterDone: true,
+		release:        make(chan struct{}),
+	}
+	d, err := tbf.New(ep, clock, 1500, 1514, 2)
+	if err != nil {
+		t.Fatalf("tbf.New: %v", err)
+	}
+	defer func() {
+		select {
+		case <-ep.release:
+		default:
+			close(ep.release)
+		}
+		d.Close()
+	}()
+	pausable := d.(stack.PausableQueueingDiscipline)
+	pausable.Pause()
+	for i := 0; i < 2; i++ {
+		pkt := newPkt(1000)
+		if err := d.WritePacket(pkt); err != nil {
+			t.Fatalf("WritePacket(%d): %v", i, err)
+		}
+		pkt.DecRef()
+	}
+	pausable.Resume()
+	select {
+	case <-ep.done:
+	case <-time.After(time.Second):
+		t.Fatal("trailing lower write did not start")
+	}
+	pauseReturned := make(chan struct{})
+	go func() {
+		pausable.Pause()
+		close(pauseReturned)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for !pausable.Paused() {
+		if time.Now().After(deadline) {
+			t.Fatal("Pause did not take effect")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-pauseReturned:
+		t.Error("Pause returned before releasing the trailing lower write")
+	case <-time.After(10 * time.Millisecond):
+	}
+	close(ep.release)
+	select {
+	case <-pauseReturned:
+	case <-time.After(time.Second):
+		t.Fatal("Pause did not return after releasing the trailing lower write")
+	}
+	pausable.Resume()
+	clock.Advance(time.Second)
+	if !waitForPackets(t, ep, 2, time.Second) {
+		t.Error("queued packet did not drain after resuming from a trailing-write pause")
+	}
+	closed := make(chan struct{})
+	go func() {
+		d.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after a trailing-write pause")
+	}
+}
+
+func TestMergedWriteChargesRetainedParentBound(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		independentWrites int
+	}{
+		{name: "current packet", independentWrites: 128},
+		{name: "extra aggregate", independentWrites: 129},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const (
+				segmentSize      = 508
+				segmentsPerWrite = 128
+				payloadSize      = segmentSize * segmentsPerWrite
+				chargeSize       = payloadSize + header.IPv4MinimumSize + header.UDPMinimumSize
+			)
+			released := 0
+			defer func() {
+				if released != test.independentWrites {
+					t.Errorf("aggregate release count = %d, want %d", released, test.independentWrites)
+				}
+			}()
+			var merged *stack.PacketBuffer
+			for i := 0; i < test.independentWrites; i++ {
+				original := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
+					Payload:            buffer.MakeWithData(make([]byte, payloadSize)),
+					OnRelease: func() {
+						released++
+					},
+				})
+				original.NetworkProtocolNumber = header.IPv4ProtocolNumber
+				original.TransportProtocolNumber = header.UDPProtocolNumber
+				udp := header.UDP(original.TransportHeader().Push(header.UDPMinimumSize))
+				udp.Encode(&header.UDPFields{SrcPort: 1000, DstPort: 2000, Length: uint16(header.UDPMinimumSize + payloadSize)})
+				ip := header.IPv4(original.NetworkHeader().Push(header.IPv4MinimumSize))
+				ip.Encode(&header.IPv4Fields{
+					TotalLength: uint16(chargeSize),
+					TTL:         64,
+					Protocol:    uint8(header.UDPProtocolNumber),
+					SrcAddr:     tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
+					DstAddr:     tcpip.AddrFrom4([4]byte{192, 0, 2, 2}),
+				})
+				ip.SetChecksum(^ip.CalculateChecksum())
+				result := stack.NewUDPWriteResult()
+				result.SendBufferCharge = chargeSize
+				original.GSOOptions = stack.GSO{
+					Type: stack.GSOGvisor,
+					MSS:  segmentSize,
+					UDPWrite: &stack.UDPWriteGSO{
+						WriteResult:              result,
+						WriteResultPayloadShared: true,
+					},
+				}
+				segments := stack.SegmentUDPGSO(original)
+				if len(segments) != segmentsPerWrite {
+					t.Fatalf("SegmentUDPGSO returned %d segments, want %d", len(segments), segmentsPerWrite)
+				}
+				original.DecRef()
+				var fragment *stack.PacketBuffer
+				for i, segment := range segments {
+					if i == 0 {
+						fragment = stack.CloneForUDPWrite(segment)
+					}
+					segment.DecRef()
+				}
+				if merged == nil {
+					merged = fragment
+				} else {
+					stack.MergeFragment(merged, fragment)
+					fragment.DecRef()
+				}
+			}
+			if got := merged.Data().Size(); got > 65535 {
+				t.Fatalf("merged payload size = %d, exceeds IPv4's limit", got)
+			}
+			defer merged.DecRef()
+			actualRetained := int64(merged.MemSize()) + int64(merged.GSOOptions.UDPWriteForRead().WriteResultRetainedParentMemSize)
+			stack.ForEachUDPWriteResult(merged, func(result *stack.UDPWriteResult) {
+				actualRetained += result.SendBufferCharge
+			})
+			const maxRetained = int64(128 * (header.UDPMaximumPacketSize + stack.PacketBufferStructSize))
+			if actualRetained <= maxRetained {
+				t.Fatalf("probe fixture retained %d bytes, want more than cap %d", actualRetained, maxRetained)
+			}
+			ep := &fakeEndpoint{mtu: 1500, maxHeaderLength: 14}
+			d, err := tbf.New(ep, &faketime.NullClock{}, 1<<40, 1<<20, 1)
+			if err != nil {
+				t.Fatalf("tbf.New: %v", err)
+			}
+			defer d.Close()
+			d.(stack.PausableQueueingDiscipline).Pause()
+			writeErr := d.WritePacket(merged)
+			if writeErr == nil {
+				t.Fatalf("WritePacket accepted %d aggregates retaining at least %d bytes with recorded parent charge %d and merged payload %d, want ErrNoBufferSpace", test.independentWrites, test.independentWrites*(chargeSize+stack.PacketBufferStructSize), merged.GSOOptions.UDPWriteForRead().WriteResultRetainedParentMemSize, merged.Data().Size())
+			}
+			if _, ok := writeErr.(*tcpip.ErrNoBufferSpace); !ok {
+				t.Fatalf("WritePacket error = %T %v, want ErrNoBufferSpace", writeErr, writeErr)
+			}
+		})
+	}
+}
+
+func TestMergedWriteBelowBoundAdmission(t *testing.T) {
+	merged := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte{1})})
+	merged.TransportProtocolNumber = header.UDPProtocolNumber
+	merged.GSOOptions.UDPWriteForWrite().WriteResult = stack.NewUDPWriteResult()
+	merged.GSOOptions.UDPWriteForWrite().WriteResult.SendBufferCharge = 100
+	fragment := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte{2})})
+	fragment.TransportProtocolNumber = header.UDPProtocolNumber
+	fragment.GSOOptions.UDPWriteForWrite().WriteResult = stack.NewUDPWriteResult()
+	fragment.GSOOptions.UDPWriteForWrite().WriteResult.SendBufferCharge = 200
+	stack.MergeFragment(merged, fragment)
+	fragment.DecRef()
+	defer merged.DecRef()
+	if got := len(merged.GSOOptions.UDPWriteForRead().AdditionalWriteResults); got != 1 {
+		t.Fatalf("additional write results = %d, want 1", got)
+	}
+	retained := int64(stack.UDPWriteCurrentMemSize(merged)) + int64(merged.GSOOptions.UDPWriteForRead().WriteResultRetainedParentMemSize)
+	stack.ForEachUDPWriteResult(merged, func(result *stack.UDPWriteResult) {
+		retained += result.SendBufferCharge
+	})
+	const maxRetained = int64(128 * (header.UDPMaximumPacketSize + stack.PacketBufferStructSize))
+	if retained > maxRetained {
+		t.Fatalf("retained size = %d, want at most %d", retained, maxRetained)
+	}
+	ep := &fakeEndpoint{mtu: 1500, maxHeaderLength: 14}
+	d, err := tbf.New(ep, &faketime.NullClock{}, 1<<40, 1<<20, 1)
+	if err != nil {
+		t.Fatalf("tbf.New: %v", err)
+	}
+	defer d.Close()
+	d.(stack.PausableQueueingDiscipline).Pause()
+	if err := d.WritePacket(merged); err != nil {
+		t.Fatalf("WritePacket rejected below-bound merged write: %v", err)
+	}
+	packets := d.(stack.PendingUDPWriteQueueingDiscipline).PendingUDPWritePackets()
+	if len(packets) != 1 {
+		t.Fatalf("queued packets = %d, want 1", len(packets))
+	}
+	for _, pkt := range packets {
+		pkt.DecRef()
+	}
+}
+
+func TestFreshSharedSegmentAdmission(t *testing.T) {
+	const (
+		segmentSize      = header.UDPMaximumPacketSize - header.IPv4MinimumSize - header.UDPMinimumSize
+		segmentsPerWrite = 128
+		payloadSize      = segmentSize * segmentsPerWrite
+		chargeSize       = payloadSize + header.IPv4MinimumSize + header.UDPMinimumSize
+	)
+	original := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
+		Payload:            buffer.MakeWithData(make([]byte, payloadSize)),
+	})
+	original.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	original.TransportProtocolNumber = header.UDPProtocolNumber
+	udp := header.UDP(original.TransportHeader().Push(header.UDPMinimumSize))
+	udp.Encode(&header.UDPFields{SrcPort: 1000, DstPort: 2000, Length: uint16((header.UDPMinimumSize + payloadSize) % (1 << 16))})
+	ip := header.IPv4(original.NetworkHeader().Push(header.IPv4MinimumSize))
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(chargeSize % (1 << 16)), TTL: 64, Protocol: uint8(header.UDPProtocolNumber),
+		SrcAddr: tcpip.AddrFrom4([4]byte{192, 0, 2, 1}), DstAddr: tcpip.AddrFrom4([4]byte{192, 0, 2, 2}),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	result := stack.NewUDPWriteResult()
+	result.SendBufferCharge = chargeSize
+	original.GSOOptions = stack.GSO{
+		Type: stack.GSOGvisor, MSS: segmentSize,
+		UDPWrite: &stack.UDPWriteGSO{WriteResult: result, WriteResultPayloadShared: true},
+	}
+	segments := stack.SegmentUDPGSO(original)
+	if len(segments) != segmentsPerWrite {
+		t.Fatalf("SegmentUDPGSO returned %d segments, want %d", len(segments), segmentsPerWrite)
+	}
+	segment := segments[0]
+	for _, other := range segments[1:] {
+		other.DecRef()
+	}
+	original.DecRef()
+	defer segment.DecRef()
+	independentCharge := segment.MemSize() - int(segment.Data().Size())
+	actualCharge := stack.UDPWriteCurrentMemSize(segment)
+	parentCharge := segment.GSOOptions.UDPWriteForRead().WriteResultRetainedParentMemSize
+	correctRetained := int64(independentCharge+parentCharge) + result.SendBufferCharge
+	const maxRetained = int64(128 * (header.UDPMaximumPacketSize + stack.PacketBufferStructSize))
+	if actualCharge != independentCharge {
+		t.Errorf("UDPWriteCurrentMemSize=%d, want %d for a segment sharing aggregate payload", actualCharge, independentCharge)
+	}
+	if correctRetained > maxRetained {
+		t.Fatalf("correctRetained=%d exceeds cap=%d", correctRetained, maxRetained)
+	}
+	linkEP, err := tbf.New(&fakeEndpoint{mtu: 1500, maxHeaderLength: 14}, faketime.NewManualClock(), 1, 70000, 1)
+	if err != nil {
+		t.Fatalf("tbf.New: %v", err)
+	}
+	defer linkEP.Close()
+	linkEP.(stack.PausableQueueingDiscipline).Pause()
+	if err := linkEP.WritePacket(segment); err != nil {
+		t.Fatalf("TBF rejected fresh shared segment with correctRetained=%d cap=%d: %v", correctRetained, maxRetained, err)
+	}
 }
 
 func TestMain(m *testing.M) {

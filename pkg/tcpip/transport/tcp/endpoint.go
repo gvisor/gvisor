@@ -654,7 +654,11 @@ type Endpoint struct {
 func calculateAdvertisedMSS(userMSS uint16, r *stack.Route) uint16 {
 	// The maximum possible MSS is dependent on the route.
 	// TODO(b/143359391): Respect TCP Min and Max size.
-	maxMSS := uint16(r.MTU() - header.TCPMinimumSize)
+	mtu := r.MTU()
+	if mtu < header.TCPMinimumSize {
+		return 0
+	}
+	maxMSS := uint16(mtu - header.TCPMinimumSize)
 
 	if userMSS != 0 && userMSS < maxMSS {
 		return userMSS
@@ -828,6 +832,15 @@ func (e *Endpoint) setRecentTimestamp(recentTS uint32) {
 // recentTimestamp returns the value of the recentTS field.
 func (e *Endpoint) recentTimestamp() uint32 {
 	return e.RecentTS
+}
+
+// calculateDontFragment reports whether a packet sets DF. WANT clears DF when
+// the route MTU is locked.
+func calculateDontFragment(pmtud tcpip.PMTUDStrategy, route *stack.Route) bool {
+	if pmtud == tcpip.PMTUDiscoveryWant && route != nil && route.HasLockedMTU() {
+		return false
+	}
+	return pmtud == tcpip.PMTUDiscoveryWant || pmtud == tcpip.PMTUDiscoveryDo || pmtud == tcpip.PMTUDiscoveryProbe
 }
 
 // TODO(gvisor.dev/issue/6974): Remove once tcp endpoints are composed with a

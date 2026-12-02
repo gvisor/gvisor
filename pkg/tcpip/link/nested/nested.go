@@ -188,6 +188,21 @@ func (e *Endpoint) SetOnCloseAction(action func()) {
 	e.child.SetOnCloseAction(action)
 }
 
+// ValidateCheckpoint forwards checkpoint validation to a child that requires it.
+func (e *Endpoint) ValidateCheckpoint(generation uint64) error {
+	if child, ok := e.child.(stack.CheckpointValidator); ok {
+		return child.ValidateCheckpoint(generation)
+	}
+	return nil
+}
+
+// ResumeCheckpoint forwards checkpoint resumption to the child.
+func (e *Endpoint) ResumeCheckpoint(generation uint64) {
+	if child, ok := e.child.(stack.CheckpointValidator); ok {
+		child.ResumeCheckpoint(generation)
+	}
+}
+
 // Child returns the child endpoint.
 func (e *Endpoint) Child() stack.LinkEndpoint {
 	return e.child

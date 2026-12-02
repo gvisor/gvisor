@@ -1079,23 +1079,18 @@ func SendMMsg(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	return uintptr(count), nil, nil
 }
 
+// isOversizedIPv4UDPWrite reports whether size exceeds the largest IPv4 UDP
+// payload accepted before destination and control-message validation.
+func isOversizedIPv4UDPWrite(s socket.Socket, size int64) bool {
+	family, socketType, protocol := s.Type()
+	return family == linux.AF_INET && socketType == linux.SOCK_DGRAM && (protocol == 0 || protocol == linux.IPPROTO_UDP) && size > 0xffff
+}
+
 func sendSingleMsg(t *kernel.Task, s socket.Socket, file *vfs.FileDescription, msgPtr hostarch.Addr, flags int32) (uintptr, error) {
 	// Capture the message header.
 	var msg MessageHeader64
 	if _, err := msg.CopyIn(t, msgPtr); err != nil {
 		return 0, err
-	}
-
-	var controlData []byte
-	if msg.ControlLen > 0 {
-		// Put an upper bound to prevent large allocations.
-		if msg.ControlLen > maxControlLen {
-			return 0, linuxerr.ENOBUFS
-		}
-		controlData = make([]byte, msg.ControlLen)
-		if _, err := t.CopyInBytes(hostarch.Addr(msg.Control), controlData); err != nil {
-			return 0, err
-		}
 	}
 
 	// Read the destination address if one is specified.
@@ -1116,7 +1111,20 @@ func sendSingleMsg(t *kernel.Task, s socket.Socket, file *vfs.FileDescription, m
 	if err != nil {
 		return 0, err
 	}
-
+	var controlData []byte
+	if msg.ControlLen > 0 {
+		// Put an upper bound to prevent large allocations.
+		if msg.ControlLen > maxControlLen {
+			return 0, linuxerr.ENOBUFS
+		}
+		controlData = make([]byte, msg.ControlLen)
+		if _, err := t.CopyInBytes(hostarch.Addr(msg.Control), controlData); err != nil {
+			return 0, err
+		}
+	}
+	if isOversizedIPv4UDPWrite(s, src.NumBytes()) {
+		return 0, linuxerr.EMSGSIZE
+	}
 	controlMessages, err := control.Parse(t, s, controlData, t.Arch().Width())
 	if err != nil {
 		return 0, err
@@ -1162,7 +1170,6 @@ func sendTo(t *kernel.Task, fd int32, bufPtr hostarch.Addr, bufLen uint64, flags
 	if !ok {
 		return 0, linuxerr.ENOTSOCK
 	}
-
 	if (file.StatusFlags() & linux.SOCK_NONBLOCK) != 0 {
 		flags |= linux.MSG_DONTWAIT
 	}
@@ -1177,6 +1184,9 @@ func sendTo(t *kernel.Task, fd int32, bufPtr hostarch.Addr, bufLen uint64, flags
 		}
 	}
 
+	if isOversizedIPv4UDPWrite(s, int64(bl)) {
+		return 0, linuxerr.EMSGSIZE
+	}
 	src, err := t.SingleIOSequence(bufPtr, bl, usermem.IOOpts{})
 	if err != nil {
 		return 0, err

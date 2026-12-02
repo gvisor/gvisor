@@ -41,6 +41,7 @@ go_test(
         "//pkg/refs",
         "//pkg/sync",
         "//pkg/tcpip",
+        "//pkg/tcpip/header",
         "//pkg/tcpip/stack",
     ],
 )

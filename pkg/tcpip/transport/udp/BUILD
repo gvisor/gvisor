@@ -29,6 +29,7 @@ go_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/atomicbitops",
         "//pkg/buffer",
         "//pkg/log",
         "//pkg/sleep",
@@ -47,9 +48,38 @@ go_library(
 )
 
 go_test(
+    name = "udp_test",
+    size = "small",
+    srcs = ["receive_memory_test.go"],
+    embed = [":udp"],
+    deps = [
+        "//pkg/buffer",
+        "//pkg/state",
+        "//pkg/tcpip",
+        "//pkg/tcpip/faketime",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/link/ethernet",
+        "//pkg/tcpip/link/loopback",
+        "//pkg/tcpip/link/pipe",
+        "//pkg/tcpip/link/qdisc/fifo",
+        "//pkg/tcpip/link/qdisc/tbf",
+        "//pkg/tcpip/network/arp",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/network/ipv6",
+        "//pkg/tcpip/prependable",
+        "//pkg/tcpip/stack",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
     name = "udp_x_test",
     size = "small",
-    srcs = ["udp_test.go"],
+    srcs = [
+        "explicit_nic_demux_test.go",
+        "udp_test.go",
+    ],
     deps = [
         ":udp",
         "//pkg/buffer",
@@ -61,6 +91,8 @@ go_test(
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/channel",
         "//pkg/tcpip/link/loopback",
+        "//pkg/tcpip/link/qdisc/fifo",
+        "//pkg/tcpip/link/qdisc/tbf",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/stack",
@@ -69,5 +101,6 @@ go_test(
         "//pkg/tcpip/transport/icmp",
         "//pkg/tcpip/transport/testing/context",
         "//pkg/waiter",
+        "@com_github_google_go_cmp//cmp:go_default_library",
     ],
 )

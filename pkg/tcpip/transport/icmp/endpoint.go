@@ -81,6 +81,9 @@ type endpoint struct {
 	mu sync.RWMutex `state:"nosave"`
 	// +checklocks:mu
 	ident uint16
+	// registeredBindToDevice is the device binding of the current demux registration.
+	// +checklocks:mu
+	registeredBindToDevice tcpip.NICID
 }
 
 func newEndpoint(s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, waiterQueue *waiter.Queue) (tcpip.Endpoint, tcpip.Error) {
@@ -324,7 +327,7 @@ func (e *endpoint) prepareForWrite(opts tcpip.WriteOptions) (network.WriteContex
 		}
 	}
 
-	ctx, err := e.net.AcquireContextForWrite(opts)
+	ctx, err := e.net.AcquireContextForWriteAndThen(opts, e.updateConnectedRouteRegistration)
 	return ctx, e.ident, err
 }
 
@@ -450,6 +453,19 @@ func send6(s *stack.Stack, ctx *network.WriteContext, ident uint16, data *buffer
 	if data.Size() < header.ICMPv6EchoMinimumSize {
 		return &tcpip.ErrInvalidEndpointState{}
 	}
+	if ctx.IPv6DisallowLocalFragmentation() {
+		mtu := ctx.MTU()
+		if ctx.UsesDeviceMTU(header.IPv6ProtocolNumber) {
+			deviceMTU := ctx.DeviceMTU()
+			if deviceMTU < header.IPv6MinimumSize {
+				return &tcpip.ErrMessageTooLong{}
+			}
+			mtu = deviceMTU - header.IPv6MinimumSize
+		}
+		if data.Size()+ctx.ExperimentHeaderLength() > int(mtu) {
+			return &tcpip.ErrMessageTooLong{}
+		}
+	}
 
 	pkt := ctx.TryNewPacketBuffer(header.ICMPv6MinimumSize+int(maxHeaderLength), buffer.Buffer{})
 	if pkt == nil {
@@ -469,6 +485,9 @@ func send6(s *stack.Stack, ctx *network.WriteContext, ident uint16, data *buffer
 	}
 
 	pkt.Data().AppendView(data.Clone())
+	if ctx.IPv6DisallowLocalFragmentation() {
+		pkt.GSOOptions.UDPWriteForWrite().IPv6DisallowLocalFragmentation = true
+	}
 	pktData := pkt.Data()
 	icmpv6.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
 		Header:      icmpv6,
@@ -503,21 +522,24 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	defer e.mu.Unlock()
 
 	ident := e.ident
+	var registeredBindToDevice tcpip.NICID
 	err := e.net.ConnectAndThen(addr, func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error {
 		nextID.LocalPort = ident
 
-		nextID, err := e.registerWithStack(netProto, nextID)
+		nextID, bindToDevice, err := e.registerWithStack(netProto, nextID)
 		if err != nil {
 			return err
 		}
 
 		ident = nextID.LocalPort
+		registeredBindToDevice = bindToDevice
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	e.ident = ident
+	e.registeredBindToDevice = registeredBindToDevice
 
 	e.rcvMu.Lock()
 	e.rcvReady = true
@@ -575,12 +597,32 @@ func (*endpoint) Accept(*tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, tcpi
 	return nil, nil, &tcpip.ErrNotSupported{}
 }
 
-func (e *endpoint) registerWithStack(netProto tcpip.NetworkProtocolNumber, id stack.TransportEndpointID) (stack.TransportEndpointID, tcpip.Error) {
+// updateConnectedRouteRegistration moves the endpoint's transport registration
+// to nextID while preserving the previous registration on failure.
+//
+// +checklocks:e.mu
+func (e *endpoint) updateConnectedRouteRegistration(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error {
+	previousID.LocalPort = e.ident
+	nextID.LocalPort = e.ident
+	netProtos := []tcpip.NetworkProtocolNumber{netProto}
+	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
+	if previousID == nextID && bindToDevice == e.registeredBindToDevice {
+		return nil
+	}
+	if err := e.stack.RegisterTransportEndpoint(netProtos, e.transProto, nextID, e, ports.Flags{}, bindToDevice); err != nil {
+		return err
+	}
+	e.stack.UnregisterTransportEndpoint(netProtos, e.transProto, previousID, e, ports.Flags{}, e.registeredBindToDevice)
+	e.registeredBindToDevice = bindToDevice
+	return nil
+}
+
+func (e *endpoint) registerWithStack(netProto tcpip.NetworkProtocolNumber, id stack.TransportEndpointID) (stack.TransportEndpointID, tcpip.NICID, tcpip.Error) {
 	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
 	if id.LocalPort != 0 {
 		// The endpoint already has a local port, just attempt to
 		// register it.
-		return id, e.stack.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{netProto}, e.transProto, id, e, ports.Flags{}, bindToDevice)
+		return id, bindToDevice, e.stack.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{netProto}, e.transProto, id, e, ports.Flags{}, bindToDevice)
 	}
 
 	// We need to find a port for the endpoint.
@@ -597,7 +639,7 @@ func (e *endpoint) registerWithStack(netProto tcpip.NetworkProtocolNumber, id st
 		}
 	})
 
-	return id, err
+	return id, bindToDevice, err
 }
 
 // +checklocks:e.mu
@@ -609,23 +651,26 @@ func (e *endpoint) bindLocked(addr tcpip.FullAddress) tcpip.Error {
 	}
 
 	var ident uint16
+	var registeredBindToDevice tcpip.NICID
 	err := e.net.BindAndThen(addr, func(boundNetProto tcpip.NetworkProtocolNumber, boundAddr tcpip.Address) tcpip.Error {
 		id := stack.TransportEndpointID{
 			LocalPort:    addr.Port,
 			LocalAddress: addr.Addr,
 		}
-		id, err := e.registerWithStack(boundNetProto, id)
+		id, bindToDevice, err := e.registerWithStack(boundNetProto, id)
 		if err != nil {
 			return err
 		}
 
 		ident = id.LocalPort
+		registeredBindToDevice = bindToDevice
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	e.ident = ident
+	e.registeredBindToDevice = registeredBindToDevice
 
 	e.rcvMu.Lock()
 	e.rcvReady = true

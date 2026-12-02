@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"reflect"
 	"sync/atomic"
 	"time"
 
@@ -93,6 +94,33 @@ type Stack struct {
 	// routeTable is a list of routes sorted by prefix length, longest (most specific) first.
 	// +checklocks:routeMu
 	routeTable tcpip.RouteList `state:"nosave"`
+
+	// routeGeneration changes whenever the route table changes.
+	routeGeneration atomicbitops.Uint64 `state:"nosave"`
+
+	// checkpointValidationMu protects the active checkpoint attempt.
+	checkpointValidationMu sync.Mutex `state:"nosave"`
+	// checkpointValidationGeneration is nonzero while validators are gated.
+	checkpointValidationGeneration uint64 `state:"nosave"`
+	// checkpointValidators records validators entered by the active attempt.
+	checkpointValidators []CheckpointValidator `state:"nosave"`
+
+	// routeFallbackSelectedForTest is called after forwarding fallback selection.
+	routeFallbackSelectedForTest func() `state:"nosave"`
+
+	// nicMoveDestinationCreatedForTest is called after destination creation.
+	nicMoveDestinationCreatedForTest func() `state:"nosave"`
+
+	// nicLifecycleMu serializes NIC creation with removal cleanup.
+	nicLifecycleMu sync.Mutex `state:"nosave"`
+	// nicLifecycleChanged wakes creators waiting for removal cleanup to finish.
+	nicLifecycleChanged *sync.Cond `state:"nosave"`
+	// removingNICs links move reservations by NIC ID, newest first.
+	// +checklocks:nicLifecycleMu
+	removingNICs map[tcpip.NICID]*nicRemoval
+	// cleaningNICs links ordinary removal cleanup by NIC ID, newest first.
+	// +checklocks:nicLifecycleMu
+	cleaningNICs map[tcpip.NICID]*nicRemoval `state:"nosave"`
 
 	mu stackRWMutex `state:"nosave"`
 	// +checklocks:mu
@@ -451,6 +479,8 @@ func New(opts Options) *Stack {
 		transportProtocols:              make(map[tcpip.TransportProtocolNumber]*transportProtocolState),
 		networkProtocols:                make(map[tcpip.NetworkProtocolNumber]NetworkProtocol),
 		nics:                            make(map[tcpip.NICID]*nic),
+		removingNICs:                    make(map[tcpip.NICID]*nicRemoval),
+		cleaningNICs:                    make(map[tcpip.NICID]*nicRemoval),
 		preservedNICs:                   make(map[tcpip.NICID]*nic),
 		packetEndpointWriteSupported:    opts.AllowPacketEndpointWrite,
 		defaultForwardingEnabled:        make(map[tcpip.NetworkProtocolNumber]struct{}),
@@ -483,6 +513,7 @@ func New(opts Options) *Stack {
 		tsOffsetSecret:        secureRNG.Uint32(),
 		allowLiveTCPMigration: opts.AllowLiveTCPMigration,
 	}
+	s.nicLifecycleChanged = sync.NewCond(&s.nicLifecycleMu)
 	s.SetNFTables(opts.NFTables)
 
 	// Add specified network protocols.
@@ -919,6 +950,17 @@ func (s *Stack) SetPortRange(start uint16, end uint16) tcpip.Error {
 	return s.PortManager.SetPortRange(start, end)
 }
 
+// setRouteTableLocked assigns the route table and takes ownership of it.
+//
+// +checklocks:s.routeMu
+func (s *Stack) setRouteTableLocked(table []tcpip.Route) {
+	s.routeGeneration.Add(1)
+	s.routeTable.Reset()
+	for _, r := range table {
+		s.addRouteLocked(&r)
+	}
+}
+
 // SetRouteTable assigns the route table to be used by this stack. It
 // specifies which NIC to use for given destination address ranges.
 //
@@ -926,21 +968,47 @@ func (s *Stack) SetPortRange(start uint16, end uint16) tcpip.Error {
 func (s *Stack) SetRouteTable(table []tcpip.Route) {
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
-	s.routeTable.Reset()
-	for _, r := range table {
-		s.addRouteLocked(&r)
+	s.setRouteTableLocked(table)
+}
+
+// getRouteTableLocked returns the route table which is currently in use.
+//
+// +checklocks:s.routeMu
+func (s *Stack) getRouteTableLocked() []tcpip.Route {
+	table := make([]tcpip.Route, 0)
+	for r := s.routeTable.Front(); r != nil; r = r.Next() {
+		table = append(table, *r)
 	}
+	return table
+}
+
+// getRouteTableRLocked returns the route table which is currently in use.
+//
+// +checklocksread:s.routeMu
+func (s *Stack) getRouteTableRLocked() []tcpip.Route {
+	table := make([]tcpip.Route, 0)
+	for r := s.routeTable.Front(); r != nil; r = r.Next() {
+		table = append(table, *r)
+	}
+	return table
 }
 
 // GetRouteTable returns the route table which is currently in use.
 func (s *Stack) GetRouteTable() []tcpip.Route {
 	s.routeMu.RLock()
 	defer s.routeMu.RUnlock()
-	table := make([]tcpip.Route, 0)
-	for r := s.routeTable.Front(); r != nil; r = r.Next() {
-		table = append(table, *r)
-	}
-	return table
+	return s.getRouteTableRLocked()
+}
+
+// RouteGeneration returns the current route-table generation.
+func (s *Stack) RouteGeneration() uint64 {
+	return s.routeGeneration.Load()
+}
+
+// SetRouteFallbackSelectedForTest installs a one-shot barrier after forwarding
+// fallback selection.
+func (s *Stack) SetRouteFallbackSelectedForTest(hook func()) {
+	s.routeFallbackSelectedForTest = hook
 }
 
 // AddRoute appends a route to the route table.
@@ -952,6 +1020,7 @@ func (s *Stack) AddRoute(route tcpip.Route) {
 
 // +checklocks:s.routeMu
 func (s *Stack) addRouteLocked(route *tcpip.Route) {
+	s.routeGeneration.Add(1)
 	routePrefix := route.Destination.Prefix()
 	n := s.routeTable.Front()
 	for ; n != nil; n = n.Next() {
@@ -982,6 +1051,9 @@ func (s *Stack) removeRoutesLocked(match func(tcpip.Route) bool) int {
 			count++
 		}
 		route = next
+	}
+	if count != 0 {
+		s.routeGeneration.Add(1)
 	}
 	return count
 }
@@ -1101,12 +1173,278 @@ func (s *Stack) GetNICByID(id tcpip.NICID) (*nic, tcpip.Error) {
 	return n, nil
 }
 
+// nicRemoval tracks a NIC through removal cleanup and retains its link identity
+// after a successful move.
+//
+// +stateify savable
+type nicRemoval struct {
+	id    tcpip.NICID
+	owner *Stack `state:"nosave"`
+	nic   *nic   `state:"nosave"`
+	// link is the network link whose identity is reserved by this removal.
+	link NetworkLinkEndpoint
+	// previous is the source reservation reclaimed after this NIC's removal.
+	//
+	// +checklocks:nicMoveHistoryMu
+	previous *nicRemoval
+	// next is the older reservation for the same NIC ID.
+	next *nicRemoval
+	// moveSucceeded indicates that a visible destination owns the source reservation.
+	moveSucceeded bool
+	// restoredActiveDestination records destination afterLoad independently of
+	// source afterLoad resetting the saved operation status.
+	restoredActiveDestination bool `state:"nosave"`
+	// closeReady indicates that detach and queue cleanup finished and the final
+	// link close may run. Different-link creation may proceed at this point.
+	closeReady bool `state:"nosave"`
+}
+
+// nicMoveHistoryMu protects source links between completed move reservations.
+var nicMoveHistoryMu sync.Mutex
+
+// readNICRemovalPrevious returns removal's previous source reservation.
+func readNICRemovalPrevious(removal *nicRemoval) *nicRemoval {
+	nicMoveHistoryMu.Lock()
+	defer nicMoveHistoryMu.Unlock()
+	return removal.previous
+}
+
+// removeNICReservationFromMapLocked unlinks removal from its owner's map.
+//
+// +checklocks:s.nicLifecycleMu
+func removeNICReservationFromMapLocked(s *Stack, removal *nicRemoval) {
+	if s.removingNICs[removal.id] == removal {
+		if removal.next == nil {
+			delete(s.removingNICs, removal.id)
+		} else {
+			s.removingNICs[removal.id] = removal.next
+		}
+		return
+	}
+	for current := s.removingNICs[removal.id]; current != nil; current = current.next {
+		if current.next == removal {
+			current.next = removal.next
+			return
+		}
+	}
+}
+
+// removeNICCleanupFromMapLocked unlinks removal from its owner's ordinary
+// cleanup list.
+//
+// +checklocks:s.nicLifecycleMu
+func removeNICCleanupFromMapLocked(s *Stack, removal *nicRemoval) {
+	if s.cleaningNICs[removal.id] == removal {
+		if removal.next == nil {
+			delete(s.cleaningNICs, removal.id)
+		} else {
+			s.cleaningNICs[removal.id] = removal.next
+		}
+		return
+	}
+	for current := s.cleaningNICs[removal.id]; current != nil; current = current.next {
+		if current.next == removal {
+			current.next = removal.next
+			return
+		}
+	}
+}
+
+// afterNICReservationOwnerCaptureForTest runs after the owner is captured.
+var afterNICReservationOwnerCaptureForTest func()
+
+// releaseNICReservation removes removal from its owner's reservation map.
+func releaseNICReservation(removal *nicRemoval) {
+	if removal == nil {
+		return
+	}
+	nicMoveHistoryMu.Lock()
+	owner := removal.owner
+	nicMoveHistoryMu.Unlock()
+	if owner == nil {
+		// An owner omitted from a partial checkpoint has no restored map to update.
+		return
+	}
+	if afterNICReservationOwnerCaptureForTest != nil {
+		afterNICReservationOwnerCaptureForTest()
+	}
+	owner.nicLifecycleMu.Lock()
+	defer owner.nicLifecycleMu.Unlock()
+	removeNICReservationFromMapLocked(owner, removal)
+	owner.nicLifecycleChanged.Broadcast()
+}
+
+// releaseNICReservationChain releases every reservation linked from start.
+func releaseNICReservationChain(start *nicRemoval) {
+	releaseNICReservationChainThrough(start, nil)
+}
+
+// releaseNICReservationChainThrough releases reservations from start through
+// the inclusive target, or all reservations when target is nil.
+func releaseNICReservationChainThrough(start, target *nicRemoval) {
+	for current := start; current != nil; {
+		nicMoveHistoryMu.Lock()
+		next := current.previous
+		nicMoveHistoryMu.Unlock()
+		releaseNICReservation(current)
+		if current == target {
+			return
+		}
+		current = next
+	}
+}
+
+// nicRemovalChainContains reports whether target occurs in start's history.
+func nicRemovalChainContains(start, target *nicRemoval) bool {
+	nicMoveHistoryMu.Lock()
+	defer nicMoveHistoryMu.Unlock()
+	for current := start; current != nil; current = current.previous {
+		if current == target {
+			return true
+		}
+	}
+	return false
+}
+
+// sameLinkEndpoint reports whether a and b have the same comparable dynamic
+// value.
+func sameLinkEndpoint(a, b NetworkLinkEndpoint) bool {
+	typeA, typeB := reflect.TypeOf(a), reflect.TypeOf(b)
+	return typeA != nil && typeA == typeB && typeA.Comparable() && a == b
+}
+
 // CreateNICWithOptions creates a NIC with the provided id, LinkEndpoint, and
 // NICOptions. See the documentation on type NICOptions for details on how
 // NICs can be configured.
 //
 // LinkEndpoint.Attach will be called to bind ep with a NetworkDispatcher.
 func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOptions) tcpip.Error {
+	s.nicLifecycleMu.Lock()
+	defer s.nicLifecycleMu.Unlock()
+	if err := s.waitForNICRemoval(id, ep); err != nil {
+		return err
+	}
+	return s.createNICWithOptionsLocked(id, ep, opts)
+}
+
+// waitForNICRemoval waits for id's cleanup and rejects same-link recreation
+// after a successful move to another stack.
+//
+// +checklocks:s.nicLifecycleMu
+func (s *Stack) waitForNICRemoval(id tcpip.NICID, ep LinkEndpoint) tcpip.Error {
+	for {
+		waitForMove := false
+		for _, removals := range s.removingNICs {
+			for removal := removals; removal != nil; removal = removal.next {
+				if removal.id == id && !removal.moveSucceeded {
+					waitForMove = true
+				}
+				if !sameLinkEndpoint(removal.link, ep) {
+					continue
+				}
+				if removal.moveSucceeded {
+					return &tcpip.ErrDuplicateNICID{}
+				}
+			}
+		}
+		waitForCleanup := false
+		for cleanup := s.cleaningNICs[id]; cleanup != nil; cleanup = cleanup.next {
+			if !cleanup.closeReady || sameLinkEndpoint(cleanup.link, ep) {
+				waitForCleanup = true
+			}
+		}
+		for _, removals := range s.cleaningNICs {
+			for cleanup := removals; cleanup != nil; cleanup = cleanup.next {
+				if sameLinkEndpoint(cleanup.link, ep) {
+					waitForCleanup = true
+				}
+			}
+		}
+		if !waitForMove && !waitForCleanup {
+			return nil
+		}
+		s.nicLifecycleChanged.Wait()
+	}
+}
+
+// createNICWithOptionsForMove creates a NIC with a source move reservation and
+// returns an earlier matching reservation when a reverse move succeeds.
+func (s *Stack) createNICWithOptionsForMove(id tcpip.NICID, ep LinkEndpoint, opts NICOptions, sourceRemoval *nicRemoval, destinationCreated *bool) (_ *nicRemoval, err tcpip.Error) {
+	s.nicLifecycleMu.Lock()
+	defer func() {
+		if err != nil {
+			movedNIC, lookupErr := s.GetNICByID(id)
+			*destinationCreated = lookupErr == nil && movedNIC.movedFrom == sourceRemoval
+		}
+		s.nicLifecycleMu.Unlock()
+	}()
+	createMovedNIC := func() (*nicRemoval, tcpip.Error) {
+		if err := s.createNICWithOptionsAndHistoryLocked(id, ep, opts, sourceRemoval); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	for {
+		waitForCleanup := false
+		for cleanup := s.cleaningNICs[id]; cleanup != nil; cleanup = cleanup.next {
+			if !cleanup.closeReady || sameLinkEndpoint(cleanup.link, ep) {
+				waitForCleanup = true
+				break
+			}
+		}
+		for _, removals := range s.cleaningNICs {
+			for cleanup := removals; cleanup != nil; cleanup = cleanup.next {
+				if sameLinkEndpoint(cleanup.link, ep) {
+					waitForCleanup = true
+					break
+				}
+			}
+		}
+		if waitForCleanup {
+			s.nicLifecycleChanged.Wait()
+			continue
+		}
+		var sameLinkRemoval *nicRemoval
+		for _, removals := range s.removingNICs {
+			for current := removals; current != nil; current = current.next {
+				if sameLinkEndpoint(current.link, ep) {
+					sameLinkRemoval = current
+					break
+				}
+			}
+			if sameLinkRemoval != nil {
+				break
+			}
+		}
+		if sameLinkRemoval == nil {
+			// A reciprocal move owns a different link and does not need this ID's
+			// outgoing cleanup to finish before destination creation.
+			return createMovedNIC()
+		}
+		if nicRemovalChainContains(readNICRemovalPrevious(sourceRemoval), sameLinkRemoval) {
+			if _, err := createMovedNIC(); err != nil {
+				return nil, err
+			}
+			removeNICReservationFromMapLocked(s, sameLinkRemoval)
+			s.nicLifecycleChanged.Broadcast()
+			return sameLinkRemoval, nil
+		}
+		return nil, &tcpip.ErrDuplicateNICID{}
+	}
+}
+
+// createNICWithOptionsLocked creates a NIC with the provided configuration.
+//
+// +checklocks:s.nicLifecycleMu
+func (s *Stack) createNICWithOptionsLocked(id tcpip.NICID, ep LinkEndpoint, opts NICOptions) tcpip.Error {
+	return s.createNICWithOptionsAndHistoryLocked(id, ep, opts, nil)
+}
+
+// createNICWithOptionsAndHistoryLocked creates a NIC and links it to its source
+// move reservation.
+//
+// +checklocks:s.nicLifecycleMu
+func (s *Stack) createNICWithOptionsAndHistoryLocked(id tcpip.NICID, ep LinkEndpoint, opts NICOptions, sourceRemoval *nicRemoval) tcpip.Error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -1119,6 +1457,16 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 	}
 	if _, ok := s.preservedNICs[id]; ok {
 		return &tcpip.ErrDuplicateNICID{}
+	}
+	for _, existingNIC := range s.nics {
+		if existingNIC.movedFrom != nil && sameLinkEndpoint(existingNIC.NetworkLinkEndpoint, ep) {
+			return &tcpip.ErrDuplicateNICID{}
+		}
+	}
+	for _, existingNIC := range s.preservedNICs {
+		if existingNIC.movedFrom != nil && sameLinkEndpoint(existingNIC.NetworkLinkEndpoint, ep) {
+			return &tcpip.ErrDuplicateNICID{}
+		}
 	}
 
 	// Make sure name is unique, unless unnamed.
@@ -1136,6 +1484,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 	}
 
 	n := newNIC(s, id, ep, opts)
+	n.movedFrom = sourceRemoval
 	for proto := range s.defaultForwardingEnabled {
 		if _, err := n.setForwarding(proto, true); err != nil {
 			panic(fmt.Sprintf("newNIC(%d, ...).setForwarding(%d, true): %s", id, proto, err))
@@ -1233,48 +1582,110 @@ func (s *Stack) CheckNIC(id tcpip.NICID) bool {
 
 // RemoveNIC removes NIC and all related routes from the network stack.
 func (s *Stack) RemoveNIC(id tcpip.NICID) tcpip.Error {
-	s.mu.Lock()
-	deferAct, err := s.removeNICLocked(id, true /* closeLinkEndpoint */)
-	s.mu.Unlock()
+	nic, err := s.beginNICRemoval(id)
+	if err != nil {
+		return err
+	}
+	deferAct, err := nic.remove(true /* closeLinkEndpoint */)
+	s.markNICRemovalCloseReady(id, nic)
 	if deferAct != nil {
 		deferAct()
 	}
+	s.finishNICRemoval(id, nic, false /* moveSucceeded */)
 	return err
 }
 
-// removeNICLocked removes NIC and all related routes from the network stack.
+// beginNICRemoval removes id from the NIC map and reserves it through cleanup.
+// It returns ErrUnknownNICID when id is absent.
+func (s *Stack) beginNICRemoval(id tcpip.NICID) (*nic, tcpip.Error) {
+	s.nicLifecycleMu.Lock()
+	defer s.nicLifecycleMu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nic, err := s.removeNICLocked(id)
+	if err == nil {
+		s.detachNICLinkLocked(nic)
+		nicMoveHistoryMu.Lock()
+		removal := &nicRemoval{id: id, owner: s, nic: nic, link: nic.NetworkLinkEndpoint, previous: nic.movedFrom, next: s.cleaningNICs[id]}
+		s.cleaningNICs[id] = removal
+		nicMoveHistoryMu.Unlock()
+	}
+	return nic, err
+}
+
+// detachNICLinkLocked detaches nic from its link endpoint before another
+// coordinator assignment can be made.
 //
 // +checklocks:s.mu
-func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(), tcpip.Error) {
+func (s *Stack) detachNICLinkLocked(nic *nic) {
+	nic.NetworkLinkEndpoint.Attach(nil)
+}
+
+// removeNICLocked detaches NIC and all related routes from the network stack.
+// The caller must call nic.remove after releasing s.mu.
+//
+// +checklocks:s.mu
+func (s *Stack) removeNICLocked(id tcpip.NICID) (*nic, tcpip.Error) {
+	nic, err := s.removeNICFromMapLocked(id)
+	if err != nil {
+		return nic, err
+	}
+	s.routeMu.Lock()
+	defer s.routeMu.Unlock()
+	s.removeNICRoutesLocked(id)
+	return nic, nil
+}
+
+// removeNICForSaveLocked detaches NIC and all related routes during a save
+// reservation. The caller must hold s.mu and s.routeMu.
+//
+// +checklocks:s.mu
+// +checklocks:s.routeMu
+func (s *Stack) removeNICForSaveLocked(id tcpip.NICID) (*nic, tcpip.Error) {
+	nic, err := s.removeNICFromMapLocked(id)
+	if err != nil {
+		return nic, err
+	}
+	s.removeNICRoutesLocked(id)
+	return nic, nil
+}
+
+// removeNICFromMapLocked detaches NIC from the NIC maps without changing the
+// route table.
+//
+// +checklocks:s.mu
+func (s *Stack) removeNICFromMapLocked(id tcpip.NICID) (*nic, tcpip.Error) {
 	nic, ok := s.nics[id]
 	if !ok {
 		return nil, &tcpip.ErrUnknownNICID{}
 	}
-	delete(s.nics, id)
-	delete(s.preservedNICs, id)
-
 	if nic.Primary != nil {
 		b := nic.Primary.NetworkLinkEndpoint.(CoordinatorNIC)
 		if err := b.DelNIC(nic); err != nil {
-			return nil, err
+			return nic, err
 		}
 	}
+	delete(s.nics, id)
+	delete(s.preservedNICs, id)
+	if s.loopbackNIC == nic {
+		s.loopbackNIC = nil
+	}
+	return nic, nil
+}
 
-	// Remove routes in-place. n tracks the number of routes written.
-	s.routeMu.Lock()
+// removeNICRoutesLocked removes all routes that reference id.
+//
+// +checklocks:s.routeMu
+func (s *Stack) removeNICRoutesLocked(id tcpip.NICID) {
 	for r := s.routeTable.Front(); r != nil; {
 		next := r.Next()
 		if r.NIC == id {
 			s.routeTable.Remove(r)
+			s.routeGeneration.Add(1)
 		}
 		r = next
 	}
-	s.routeMu.Unlock()
-
-	if s.loopbackNIC == nic {
-		s.loopbackNIC = nil
-	}
-	return nic.remove(closeLinkEndpoint)
 }
 
 // GetNICCoordinatorID returns the ID of the coordinator device of a NIC.
@@ -1618,7 +2029,7 @@ func (s *Stack) NewRouteForMulticast(nicID tcpip.NICID, remoteAddr tcpip.Address
 	}
 
 	if addressEndpoint := s.getAddressEP(nic, tcpip.Address{} /* localAddr */, remoteAddr, tcpip.Address{} /* srcHint */, netProto); addressEndpoint != nil {
-		return constructAndValidateRoute(netProto, addressEndpoint, nic, nic, tcpip.Address{} /* gateway */, tcpip.Address{} /* localAddr */, remoteAddr, s.handleLocal, false /* multicastLoop */, 0 /* mtu */)
+		return constructAndValidateRoute(netProto, addressEndpoint, nic, nic, tcpip.Address{} /* gateway */, tcpip.Address{} /* localAddr */, remoteAddr, s.handleLocal, false /* multicastLoop */, 0 /* mtu */, false /* mtuLocked */)
 	}
 	return nil
 }
@@ -1768,14 +2179,14 @@ func isNICForwarding(nic *nic, proto tcpip.NetworkProtocolNumber) bool {
 // endpoint.
 //
 // +checklocksread:s.mu
-func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, localAddr, remoteAddr, srcHint, gateway tcpip.Address, netProto tcpip.NetworkProtocolNumber, multicastLoop bool, mtu uint32) *Route {
+func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, localAddr, remoteAddr, srcHint, gateway tcpip.Address, netProto tcpip.NetworkProtocolNumber, multicastLoop bool, mtu uint32, mtuLocked bool) *Route {
 	for _, aNIC := range s.nics {
 		addressEndpoint := s.getAddressEP(aNIC, localAddr, remoteAddr, srcHint, netProto)
 		if addressEndpoint == nil {
 			continue
 		}
 
-		if r := constructAndValidateRoute(netProto, addressEndpoint, aNIC /* localAddressNIC */, outgoingNIC, gateway, localAddr, remoteAddr, s.handleLocal, multicastLoop, mtu); r != nil {
+		if r := constructAndValidateRoute(netProto, addressEndpoint, aNIC /* localAddressNIC */, outgoingNIC, gateway, localAddr, remoteAddr, s.handleLocal, multicastLoop, mtu, mtuLocked); r != nil {
 			return r
 		}
 	}
@@ -1829,7 +2240,8 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr tcpip.Address, n
 					addressEndpoint,
 					s.handleLocal,
 					multicastLoop,
-					0, /* mtu */
+					0,     /* mtu */
+					false, /* mtuLocked */
 				), nil
 			}
 		}
@@ -1842,109 +2254,134 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr tcpip.Address, n
 
 	onlyGlobalAddresses := !header.IsV6LinkLocalUnicastAddress(localAddr) && !isLinkLocal
 
-	// Find a route to the remote with the route table.
-	var chosenRoute tcpip.Route
-	if r := func() *Route {
-		s.routeMu.RLock()
-		defer s.routeMu.RUnlock()
+	for {
+		// Find a route to the remote with the route table.
+		var chosenRoute tcpip.Route
+		var chosenRouteGeneration uint64
+		if r := func() *Route {
+			s.routeMu.RLock()
+			defer s.routeMu.RUnlock()
+			chosenRouteGeneration = s.routeGeneration.Load()
 
-		for route := s.routeTable.Front(); route != nil; route = route.Next() {
-			if remoteAddr.BitLen() != 0 && !route.Destination.Contains(remoteAddr) {
-				continue
-			}
-
-			nic, ok := s.nics[route.NIC]
-			if !ok || !nic.Enabled() {
-				continue
-			}
-
-			if id == 0 || id == route.NIC {
-				if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, route.SourceHint, netProto); addressEndpoint != nil {
-					var gateway tcpip.Address
-					if needRoute {
-						gateway = route.Gateway
-					}
-					r := constructAndValidateRoute(netProto, addressEndpoint, nic /* outgoingNIC */, nic /* outgoingNIC */, gateway, localAddr, remoteAddr, s.handleLocal, multicastLoop, route.MTU)
-					if r == nil {
-						panic(fmt.Sprintf("non-forwarding route validation failed with route table entry = %#v, id = %d, localAddr = %s, remoteAddr = %s", route, id, localAddr, remoteAddr))
-					}
-					return r
-				}
-			}
-
-			// If the stack has forwarding enabled, we haven't found a valid route to
-			// the remote address yet, and we are routing locally generated traffic,
-			// keep track of the first valid route. We keep iterating because we
-			// prefer routes that let us use a local address that is assigned to the
-			// outgoing interface. There is no requirement to do this from any RFC
-			// but simply a choice made to better follow a strong host model which
-			// the netstack follows at the time of writing.
-			//
-			// Note that for incoming traffic that we are forwarding (for which the
-			// NIC and local address are unspecified), we do not keep iterating, as
-			// there is no reason to prefer routes that let us use a local address
-			// when routing forwarded (as opposed to locally-generated) traffic.
-			locallyGenerated := (id != 0 || localAddr != tcpip.Address{})
-			if onlyGlobalAddresses && chosenRoute.Equal(tcpip.Route{}) && isNICForwarding(nic, netProto) {
-				if locallyGenerated {
-					chosenRoute = *route
+			for route := s.routeTable.Front(); route != nil; route = route.Next() {
+				if remoteAddr.BitLen() != 0 && !route.Destination.Contains(remoteAddr) {
 					continue
 				}
 
-				if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, localAddr, remoteAddr, route.SourceHint, route.Gateway, netProto, multicastLoop, route.MTU); r != nil {
-					return r
+				nic, ok := s.nics[route.NIC]
+				if !ok || !nic.Enabled() {
+					continue
 				}
-			}
-		}
 
-		return nil
-	}(); r != nil {
-		return r, nil
-	}
+				if id == 0 || id == route.NIC {
+					if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, route.SourceHint, netProto); addressEndpoint != nil {
+						var gateway tcpip.Address
+						if needRoute {
+							gateway = route.Gateway
+						}
+						r := constructAndValidateRoute(netProto, addressEndpoint, nic /* outgoingNIC */, nic /* outgoingNIC */, gateway, localAddr, remoteAddr, s.handleLocal, multicastLoop, route.MTU, route.MTULocked)
+						if r == nil {
+							panic(fmt.Sprintf("non-forwarding route validation failed with route table entry = %#v, id = %d, localAddr = %s, remoteAddr = %s", route, id, localAddr, remoteAddr))
+						}
+						return r
+					}
+				}
 
-	if !chosenRoute.Equal(tcpip.Route{}) {
-		// At this point we know the stack has forwarding enabled since chosenRoute is
-		// only set when forwarding is enabled.
-		nic, ok := s.nics[chosenRoute.NIC]
-		if !ok {
-			// If the route's NIC was invalid, we should not have chosen the route.
-			panic(fmt.Sprintf("chosen route must have a valid NIC with ID = %d", chosenRoute.NIC))
-		}
+				// If the stack has forwarding enabled, we haven't found a valid route to
+				// the remote address yet, and we are routing locally generated traffic,
+				// keep track of the first valid route. We keep iterating because we
+				// prefer routes that let us use a local address that is assigned to the
+				// outgoing interface. There is no requirement to do this from any RFC
+				// but simply a choice made to better follow a strong host model which
+				// the netstack follows.
+				//
+				// Note that for incoming traffic that we are forwarding (for which the
+				// NIC and local address are unspecified), we do not keep iterating, as
+				// there is no reason to prefer routes that let us use a local address
+				// when routing forwarded (as opposed to locally-generated) traffic.
+				locallyGenerated := (id != 0 || localAddr != tcpip.Address{})
+				if onlyGlobalAddresses && chosenRoute.Equal(tcpip.Route{}) && isNICForwarding(nic, netProto) {
+					if locallyGenerated {
+						chosenRoute = *route
+						continue
+					}
 
-		var gateway tcpip.Address
-		if needRoute {
-			gateway = chosenRoute.Gateway
-		}
-
-		// Use the specified NIC to get the local address endpoint.
-		if id != 0 {
-			if aNIC, ok := s.nics[id]; ok {
-				if addressEndpoint := s.getAddressEP(aNIC, localAddr, remoteAddr, chosenRoute.SourceHint, netProto); addressEndpoint != nil {
-					if r := constructAndValidateRoute(netProto, addressEndpoint, aNIC /* localAddressNIC */, nic /* outgoingNIC */, gateway, localAddr, remoteAddr, s.handleLocal, multicastLoop, chosenRoute.MTU); r != nil {
-						return r, nil
+					if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, localAddr, remoteAddr, route.SourceHint, route.Gateway, netProto, multicastLoop, route.MTU, route.MTULocked); r != nil {
+						return r
 					}
 				}
 			}
 
-			return nil, &tcpip.ErrNetworkUnreachable{}
+			return nil
+		}(); r != nil {
+			return r, nil
 		}
 
-		if id == 0 {
-			// If an interface is not specified, try to find a NIC that holds the local
-			// address endpoint to construct a route.
-			if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, localAddr, remoteAddr, chosenRoute.SourceHint, gateway, netProto, multicastLoop, chosenRoute.MTU); r != nil {
-				return r, nil
+		if !chosenRoute.Equal(tcpip.Route{}) && s.routeFallbackSelectedForTest != nil {
+			hook := s.routeFallbackSelectedForTest
+			s.routeFallbackSelectedForTest = nil
+			hook()
+		}
+
+		if !chosenRoute.Equal(tcpip.Route{}) {
+			r, err, retry := func() (*Route, tcpip.Error, bool) {
+				s.routeMu.RLock()
+				defer s.routeMu.RUnlock()
+				if s.routeGeneration.Load() != chosenRouteGeneration {
+					return nil, nil, true
+				}
+
+				// At this point we know the stack has forwarding enabled since chosenRoute is
+				// only set when forwarding is enabled.
+				nic, ok := s.nics[chosenRoute.NIC]
+				if !ok {
+					// If the route's NIC was invalid, we should not have chosen the route.
+					panic(fmt.Sprintf("chosen route must have a valid NIC with ID = %d", chosenRoute.NIC))
+				}
+
+				var gateway tcpip.Address
+				if needRoute {
+					gateway = chosenRoute.Gateway
+				}
+
+				// Use the specified NIC to get the local address endpoint.
+				if id != 0 {
+					if aNIC, ok := s.nics[id]; ok {
+						if addressEndpoint := s.getAddressEP(aNIC, localAddr, remoteAddr, chosenRoute.SourceHint, netProto); addressEndpoint != nil {
+							if r := constructAndValidateRoute(netProto, addressEndpoint, aNIC /* localAddressNIC */, nic /* outgoingNIC */, gateway, localAddr, remoteAddr, s.handleLocal, multicastLoop, chosenRoute.MTU, chosenRoute.MTULocked); r != nil {
+								return r, nil, false
+							}
+						}
+					}
+
+					return nil, &tcpip.ErrNetworkUnreachable{}, false
+				}
+
+				if id == 0 {
+					// If an interface is not specified, try to find a NIC that holds the local
+					// address endpoint to construct a route.
+					if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, localAddr, remoteAddr, chosenRoute.SourceHint, gateway, netProto, multicastLoop, chosenRoute.MTU, chosenRoute.MTULocked); r != nil {
+						return r, nil, false
+					}
+				}
+				return nil, nil, false
+			}()
+			if retry {
+				continue
+			}
+			if r != nil || err != nil {
+				return r, err
 			}
 		}
-	}
 
-	if needRoute {
+		if needRoute {
+			return nil, &tcpip.ErrNetworkUnreachable{}
+		}
+		if header.IsV6LoopbackAddress(remoteAddr) {
+			return nil, &tcpip.ErrBadLocalAddress{}
+		}
 		return nil, &tcpip.ErrNetworkUnreachable{}
 	}
-	if header.IsV6LoopbackAddress(remoteAddr) {
-		return nil, &tcpip.ErrBadLocalAddress{}
-	}
-	return nil, &tcpip.ErrNetworkUnreachable{}
 }
 
 // CheckNetworkProtocol checks if a given network protocol is enabled in the
@@ -2207,16 +2644,19 @@ func (s *Stack) RegisterResumableEndpoint(e ResumableEndpoint) {
 	s.resumableEndpoints = append(s.resumableEndpoints, e)
 }
 
-// RegisteredEndpoints returns all endpoints which are currently registered.
-func (s *Stack) RegisteredEndpoints() []TransportEndpoint {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+func (s *Stack) registeredEndpointsLocked() []TransportEndpoint {
 	var es []TransportEndpoint
 	for _, e := range s.demux.protocol {
 		es = append(es, e.transportEndpoints()...)
 	}
 	return es
+}
+
+// RegisteredEndpoints returns all endpoints which are currently registered.
+func (s *Stack) RegisteredEndpoints() []TransportEndpoint {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.registeredEndpointsLocked()
 }
 
 // CleanupEndpoints returns endpoints currently in the cleanup state.
@@ -2279,34 +2719,84 @@ func (s *Stack) Wait() {
 	}
 
 	deferActs := make([]func(), 0)
+	var nics []*nic
 
-	s.mu.Lock()
-	for id, n := range s.nics {
+	s.mu.RLock()
+	for id := range s.nics {
+		nics = append(nics, s.nics[id])
+	}
+	s.mu.RUnlock()
+	removedNICs := make([]*nic, 0, len(nics))
+	for _, n := range nics {
+		removedNIC, err := s.beginNICRemoval(n.ID())
+		if err != nil {
+			if removedNIC != nil {
+				removedNIC.NetworkLinkEndpoint.Wait()
+			}
+			continue
+		}
+		removedNICs = append(removedNICs, removedNIC)
 		// Remove NIC to ensure that qDisc goroutines are correctly
 		// terminated on stack teardown.
-		act, _ := s.removeNICLocked(id, true /* closeLinkEndpoint */)
-		n.NetworkLinkEndpoint.Wait()
+		act, _ := removedNIC.remove(true /* closeLinkEndpoint */)
+		removedNIC.NetworkLinkEndpoint.Wait()
 		if act != nil {
 			deferActs = append(deferActs, act)
 		}
 	}
-	s.mu.Unlock()
 
+	for _, n := range removedNICs {
+		s.markNICRemovalCloseReady(n.ID(), n)
+	}
 	for _, act := range deferActs {
 		act()
 	}
+	for _, n := range removedNICs {
+		s.finishNICRemoval(n.ID(), n, false /* moveSucceeded */)
+	}
+}
+
+// detachCompletedNICMoves releases completed move reservations from their
+// source stacks while preserving link identity history.
+func (s *Stack) detachCompletedNICMoves() {
+	s.nicLifecycleMu.Lock()
+	nicMoveHistoryMu.Lock()
+	defer nicMoveHistoryMu.Unlock()
+	defer s.nicLifecycleMu.Unlock()
+	for id, removals := range s.removingNICs {
+		for current := removals; current != nil; current = current.next {
+			if current.moveSucceeded {
+				current.owner = nil
+				current.nic = nil
+			}
+		}
+		delete(s.removingNICs, id)
+	}
+	s.nicLifecycleChanged.Broadcast()
 }
 
 // Destroy destroys the stack with all endpoints.
 func (s *Stack) Destroy() {
 	s.Close()
 	s.Wait()
+	s.detachCompletedNICMoves()
 }
 
 // Pause pauses any protocol level background workers.
 func (s *Stack) Pause() {
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
+	}
+	var pauses []PausableQueueingDiscipline
+	s.mu.RLock()
+	for _, networkInterface := range s.nics {
+		if q, ok := networkInterface.qDisc.(PausableQueueingDiscipline); ok {
+			pauses = append(pauses, q)
+		}
+	}
+	s.mu.RUnlock()
+	for _, qdisc := range pauses {
+		qdisc.Pause()
 	}
 }
 
@@ -2362,7 +2852,34 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 func (s *Stack) Restore() {
 	// RestoredEndpoint.Restore() may call other methods on s, so we can't hold
 	// s.mu while restoring the endpoints.
+	var unfinishedMoves []*nicRemoval
+	s.nicLifecycleMu.Lock()
+	for _, removal := range s.removingNICs {
+		for current := removal; current != nil; current = current.next {
+			if !current.moveSucceeded {
+				unfinishedMoves = append(unfinishedMoves, current)
+			}
+		}
+	}
+	s.nicLifecycleMu.Unlock()
+	// A restored unfinished move has no live operation to complete it. Release
+	// those reservations after all owners have been restored so same-link
+	// creation can proceed.
+	for _, removal := range unfinishedMoves {
+		releaseNICReservation(removal)
+		releaseNICReservationChain(readNICRemovalPrevious(removal))
+	}
 	s.mu.Lock()
+	for _, nic := range s.preservedNICs {
+		// Rehome reservation history whose owner stack is absent from the
+		// restored state. Active NICs retain link identity without releasing into
+		// an absent stack.
+		for current := nic.movedFrom; current != nil; current = readNICRemovalPrevious(current) {
+			if current.owner == nil {
+				current.owner = s
+			}
+		}
+	}
 	for id, nic := range s.preservedNICs {
 		nic.stack = s
 		s.nics[id] = nic
@@ -2380,6 +2897,47 @@ func (s *Stack) Restore() {
 	}
 	preservedRoutes := s.preservedRoutes
 	s.preservedRoutes = nil
+	eps := s.restoredEndpoints
+	s.restoredEndpoints = nil
+	var pendingQueues [][]pendingPacket
+	var qdiscPending []pendingPacket
+	for _, nic := range s.nics {
+		nic.linkResQueue.mu.Lock()
+		for _, resolver := range nic.linkAddrResolvers {
+			resolver.neigh.mu.Lock()
+			for _, entry := range resolver.neigh.mu.cache {
+				entry.mu.Lock()
+				if len(entry.mu.pendingPackets) != 0 {
+					pendingQueues = append(pendingQueues, entry.mu.pendingPackets)
+				}
+				entry.mu.Unlock()
+			}
+			resolver.neigh.mu.Unlock()
+		}
+		nic.linkResQueue.mu.Unlock()
+		if q, ok := nic.qDisc.(PendingUDPWriteQueueingDiscipline); ok {
+			for _, pkt := range q.PendingUDPWritePackets() {
+				defer pkt.DecRef()
+				qdiscPending = append(qdiscPending, pendingPacket{pkt: pkt})
+			}
+		}
+	}
+	if len(qdiscPending) != 0 {
+		pendingQueues = append(pendingQueues, qdiscPending)
+	}
+	var networkPending []pendingPacket
+	for _, protocol := range s.networkProtocols {
+		if p, ok := protocol.(PendingUDPWriteNetworkProtocol); ok {
+			for _, pkt := range p.PendingUDPWritePackets() {
+				defer pkt.DecRef()
+				networkPending = append(networkPending, pendingPacket{pkt: pkt})
+			}
+		}
+	}
+	if len(networkPending) != 0 {
+		pendingQueues = append(pendingQueues, networkPending)
+	}
+	writeRestoreState := newUDPWriteRestoreState(pendingQueues)
 	for _, nic := range s.nics {
 		nic.linkResQueue.mu.Lock()
 		for _, resolver := range nic.linkAddrResolvers {
@@ -2397,6 +2955,7 @@ func (s *Stack) Restore() {
 					if len(entry.mu.pendingPackets) != 0 {
 						nic.linkResQueue.mu.packets[ch] = entry.mu.pendingPackets
 						nic.linkResQueue.mu.cancelChans = append(nic.linkResQueue.mu.cancelChans, ch)
+						s.restoreUDPWriteResults(entry.mu.pendingPackets, writeRestoreState)
 						entry.mu.pendingPackets = nil
 					}
 					entry.scheduleMulticastProbeLocked()
@@ -2407,8 +2966,8 @@ func (s *Stack) Restore() {
 		}
 		nic.linkResQueue.mu.Unlock()
 	}
-	eps := s.restoredEndpoints
-	s.restoredEndpoints = nil
+	s.restoreUDPWriteResults(networkPending, writeRestoreState)
+	s.restoreUDPWriteResults(qdiscPending, writeRestoreState)
 	s.mu.Unlock()
 	for _, r := range preservedRoutes {
 		s.AddRoute(r)
@@ -2421,14 +2980,34 @@ func (s *Stack) Restore() {
 	// protocol level background workers.
 	tcpip.AsyncLoading.Wait()
 
+	// Restore network protocol timers only after the stack clock and packet
+	// ownership are ready.
+	for _, p := range s.networkProtocols {
+		if r, ok := p.(RestorableNetworkProtocol); ok {
+			r.Restore()
+		}
+	}
+
 	// Now restore any protocol level background workers.
 	for _, p := range s.transportProtocols {
 		p.proto.Restore()
+	}
+	var qdiscRestores []RestorableQueueingDiscipline
+	s.mu.RLock()
+	for _, nic := range s.nics {
+		if q, ok := nic.qDisc.(RestorableQueueingDiscipline); ok {
+			qdiscRestores = append(qdiscRestores, q)
+		}
+	}
+	s.mu.RUnlock()
+	for _, qdisc := range qdiscRestores {
+		qdisc.Restore(s.clock)
 	}
 }
 
 // Resume resumes the stack after a save.
 func (s *Stack) Resume() {
+	s.resumeCheckpointValidation()
 	s.mu.Lock()
 	for _, nic := range s.preservedNICs {
 		for _, resolver := range nic.linkAddrResolvers {
@@ -2450,6 +3029,17 @@ func (s *Stack) Resume() {
 	// Now resume any protocol level background workers.
 	for _, p := range s.transportProtocols {
 		p.proto.Resume()
+	}
+	var resumes []PausableQueueingDiscipline
+	s.mu.RLock()
+	for _, networkInterface := range s.nics {
+		if q, ok := networkInterface.qDisc.(PausableQueueingDiscipline); ok {
+			resumes = append(resumes, q)
+		}
+	}
+	s.mu.RUnlock()
+	for _, qdisc := range resumes {
+		qdisc.Resume()
 	}
 }
 
@@ -2861,14 +3451,17 @@ func (s *Stack) PacketEndpointWriteSupported() bool {
 
 // SetNICStack moves the network device to the specified network namespace.
 func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Error) {
+	s.nicLifecycleMu.Lock()
 	s.mu.Lock()
 	nic, ok := s.nics[id]
 	if !ok {
 		s.mu.Unlock()
+		s.nicLifecycleMu.Unlock()
 		return 0, &tcpip.ErrUnknownNICID{}
 	}
 	if s == peer {
 		s.mu.Unlock()
+		s.nicLifecycleMu.Unlock()
 		return id, nil
 	}
 
@@ -2881,17 +3474,131 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 		MaxMTU:    nic.maxMTU,
 	}
 
-	deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)
+	nicToRemove, err := s.removeNICLocked(id)
+	var removal *nicRemoval
+	if err == nil {
+		s.detachNICLinkLocked(nicToRemove)
+		removal = &nicRemoval{id: id, owner: s, nic: nicToRemove, link: nicToRemove.NetworkLinkEndpoint, previous: nicToRemove.movedFrom}
+		nicMoveHistoryMu.Lock()
+		removal.next = s.removingNICs[id]
+		s.removingNICs[id] = removal
+		nicMoveHistoryMu.Unlock()
+	}
 	s.mu.Unlock()
+	s.nicLifecycleMu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	deferAct, err := nicToRemove.remove(false /* closeLinkEndpoint */)
 	if deferAct != nil {
 		deferAct()
 	}
 	if err != nil {
+		s.finishNICMove(removal, err, nil)
 		return 0, err
 	}
 
-	id = tcpip.NICID(peer.NextNICID())
-	return id, peer.CreateNICWithOptions(id, linkEp, opts)
+	newID := tcpip.NICID(peer.NextNICID())
+	var destinationCreated bool
+	reverseRemoval, moveErr := peer.createNICWithOptionsForMove(newID, linkEp, opts, removal, &destinationCreated)
+	if peer.nicMoveDestinationCreatedForTest != nil {
+		hook := peer.nicMoveDestinationCreatedForTest
+		peer.nicMoveDestinationCreatedForTest = nil
+		hook()
+	}
+	if moveErr != nil && destinationCreated {
+		s.retainNICMoveForDestination(removal)
+		return newID, moveErr
+	}
+	s.finishNICMove(removal, moveErr, reverseRemoval)
+	return newID, moveErr
+}
+
+// markNICRemovalCloseReady permits different-link creation while nic's final
+// link close runs.
+func (s *Stack) markNICRemovalCloseReady(id tcpip.NICID, nic *nic) {
+	s.nicLifecycleMu.Lock()
+	defer s.nicLifecycleMu.Unlock()
+	for removal := s.cleaningNICs[id]; removal != nil; removal = removal.next {
+		if removal.nic == nic {
+			removal.closeReady = true
+			break
+		}
+	}
+	s.nicLifecycleChanged.Broadcast()
+}
+
+// finishNICRemoval releases id after ordinary or failed removal, retains a
+// successful move's link reservation, and wakes creators waiting for cleanup.
+func (s *Stack) finishNICRemoval(id tcpip.NICID, nic *nic, moveSucceeded bool) {
+	var previous *nicRemoval
+	s.nicLifecycleMu.Lock()
+	for removal := s.cleaningNICs[id]; removal != nil; removal = removal.next {
+		if removal.nic != nic {
+			continue
+		}
+		removal.moveSucceeded = moveSucceeded
+		previous = readNICRemovalPrevious(removal)
+		if !moveSucceeded {
+			removeNICCleanupFromMapLocked(s, removal)
+		}
+		break
+	}
+	s.nicLifecycleChanged.Broadcast()
+	s.nicLifecycleMu.Unlock()
+	if !moveSucceeded {
+		releaseNICReservationChain(previous)
+	}
+}
+
+// retainNICMoveForDestination records a visible destination as the owner of
+// removal's source history.
+func (s *Stack) retainNICMoveForDestination(removal *nicRemoval) {
+	s.nicLifecycleMu.Lock()
+	defer s.nicLifecycleMu.Unlock()
+	for current := s.removingNICs[removal.id]; current != nil; current = current.next {
+		if current == removal {
+			current.moveSucceeded = true
+			break
+		}
+	}
+	s.nicLifecycleChanged.Broadcast()
+}
+
+// finishNICMove records a move result and collapses any earlier reservation
+// matched by a successful reverse move.
+func (s *Stack) finishNICMove(removal *nicRemoval, moveErr tcpip.Error, reverseRemoval *nicRemoval) {
+	if moveErr != nil {
+		releaseNICReservation(removal)
+		releaseNICReservationChain(readNICRemovalPrevious(removal))
+		return
+	}
+	s.nicLifecycleMu.Lock()
+	for current := s.removingNICs[removal.id]; current != nil; current = current.next {
+		if current == removal {
+			current.moveSucceeded = true
+			break
+		}
+	}
+	if reverseRemoval != nil {
+		nicMoveHistoryMu.Lock()
+		if removal.previous == reverseRemoval {
+			removal.previous = reverseRemoval.previous
+		} else {
+			for current := removal.previous; current != nil; current = current.previous {
+				if current.previous == reverseRemoval {
+					current.previous = reverseRemoval.previous
+					break
+				}
+			}
+		}
+		nicMoveHistoryMu.Unlock()
+	}
+	s.nicLifecycleChanged.Broadcast()
+	s.nicLifecycleMu.Unlock()
+	if reverseRemoval != nil {
+		releaseNICReservation(reverseRemoval)
+	}
 }
 
 // SetRemoveConf sets the removeConf in stack to the given value.

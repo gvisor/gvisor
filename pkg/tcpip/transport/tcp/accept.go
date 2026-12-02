@@ -591,7 +591,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			seq:       cookie,
 			ack:       s.sequenceNumber + 1,
 			rcvWnd:    ctx.rcvWnd,
-			df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
+			df:        calculateDontFragment(e.pmtud, route),
 			expOptVal: e.getExperimentOptionValue(route),
 		}
 		// Linux counts a SYN cookie when it is generated, even if output fails.

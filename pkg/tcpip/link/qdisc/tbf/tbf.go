@@ -18,6 +18,7 @@
 package tbf
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -36,9 +37,13 @@ const (
 	BatchSize = 47
 
 	qDiscClosed = 1
+	qDiscPaused = 1
 )
 
 var _ stack.QueueingDiscipline = (*discipline)(nil)
+var _ stack.PendingUDPWriteQueueingDiscipline = (*discipline)(nil)
+var _ stack.PausableQueueingDiscipline = (*discipline)(nil)
+var _ stack.RestorableQueueingDiscipline = (*discipline)(nil)
 
 // +stateify savable
 type discipline struct {
@@ -52,11 +57,14 @@ type discipline struct {
 	// Shutdown state.
 	wg     sync.WaitGroup `state:"nosave"`
 	closed atomicbitops.Int32
+	paused atomicbitops.Int32 `state:"nosave"`
 
 	// Wakers driving dispatchLoop.
-	newPacketWaker sleep.Waker `state:"nosave"`
-	tokenWaker     sleep.Waker `state:"nosave"`
-	closeWaker     sleep.Waker `state:"nosave"`
+	newPacketWaker sleep.Waker   `state:"nosave"`
+	tokenWaker     sleep.Waker   `state:"nosave"`
+	closeWaker     sleep.Waker   `state:"nosave"`
+	resumeWaker    sleep.Waker   `state:"nosave"`
+	writeDone      chan struct{} `state:"nosave"`
 
 	mu queueMutex `state:"nosave"`
 	// +checklocks:mu
@@ -82,12 +90,13 @@ func (d *discipline) dispatchLoop() {
 	s.AddWaker(&d.newPacketWaker)
 	s.AddWaker(&d.tokenWaker)
 	s.AddWaker(&d.closeWaker)
+	s.AddWaker(&d.resumeWaker)
 	defer s.Done()
 
 	var batch stack.PacketBufferList
 	for {
 		switch w := s.Fetch(true); w {
-		case &d.newPacketWaker, &d.tokenWaker:
+		case &d.newPacketWaker, &d.tokenWaker, &d.resumeWaker:
 		case &d.closeWaker:
 			if d.watchdog != nil {
 				d.watchdog.Stop()
@@ -104,6 +113,10 @@ func (d *discipline) dispatchLoop() {
 		}
 
 		d.mu.Lock()
+		if d.paused.Load() == qDiscPaused {
+			d.mu.Unlock()
+			continue
+		}
 		for pkt := d.queue.PeekFront(); pkt != nil; pkt = d.queue.PeekFront() {
 			pktLen := pkt.Size()
 			now := d.clock.NowMonotonic()
@@ -131,19 +144,30 @@ func (d *discipline) dispatchLoop() {
 			if possiblyAnotherPacket {
 				continue
 			}
+			d.writeDone = make(chan struct{})
 			d.mu.Unlock()
-			_, _ = d.lower.WritePackets(batch)
+			d.writeBatch(&batch)
 			batch.Reset()
 			d.mu.Lock()
+			close(d.writeDone)
+			if d.paused.Load() == qDiscPaused {
+				break
+			}
 		}
 		if batch.Len() > 0 {
+			d.writeDone = make(chan struct{})
 			d.mu.Unlock()
-			_, _ = d.lower.WritePackets(batch)
+			d.writeBatch(&batch)
 			batch.Reset()
 			d.mu.Lock()
+			close(d.writeDone)
 		}
 		d.mu.Unlock()
 	}
+}
+
+func (d *discipline) writeBatch(batch *stack.PacketBufferList) {
+	_, _ = d.lower.WritePackets(*batch)
 }
 
 // New creates a new TBF queueing discipline that will rate-limit lower to
@@ -193,12 +217,35 @@ func New(lower stack.LinkEndpoint, clock tcpip.Clock, rate uint64, burst, queueL
 		timeCheckpoint: clock.NowMonotonic(),
 	}
 	d.queue.Init(int(queueLen))
+	d.writeDone = make(chan struct{})
+	close(d.writeDone)
+	d.startDispatcher()
+	return d, nil
+}
+
+// afterLoad restores dispatcher runtime state that is not serialized.
+func (d *discipline) afterLoad(context.Context) {
+	d.writeDone = make(chan struct{})
+	close(d.writeDone)
+}
+
+// startDispatcher starts the queue worker with its current pause state.
+func (d *discipline) startDispatcher() {
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		d.dispatchLoop()
 	}()
-	return d, nil
+}
+
+// Restore implements stack.RestorableQueueingDiscipline.
+func (d *discipline) Restore(clock tcpip.Clock) {
+	if d.closed.Load() == qDiscClosed {
+		return
+	}
+	d.clock = clock
+	d.paused.Store(qDiscPaused)
+	d.startDispatcher()
 }
 
 // WritePacket implements stack.QueueingDiscipline.WritePacket.
@@ -207,6 +254,9 @@ func (d *discipline) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
 		return &tcpip.ErrClosedForSend{}
 	}
 
+	if stack.IsUDPGSO(pkt) && uint32(pkt.Size()) > d.burst {
+		return stack.WriteUDPSegments(pkt, d.WritePacket)
+	}
 	if uint32(pkt.Size()) > d.burst {
 		// if the burst parameter is not smaller than the expected packet size,
 		// oversize packets should be impossible with New's GSO check
@@ -218,7 +268,7 @@ func (d *discipline) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
 		d.mu.Unlock()
 		return &tcpip.ErrClosedForSend{}
 	}
-	haveSpace := d.queue.HasSpace()
+	haveSpace := d.queue.HasSpaceForPacket(pkt)
 	if haveSpace {
 		d.queue.PushBack(pkt.IncRef())
 	}
@@ -231,9 +281,38 @@ func (d *discipline) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
 	return nil
 }
 
+// Pause implements stack.PausableQueueingDiscipline.Pause.
+func (d *discipline) Pause() {
+	d.mu.Lock()
+	d.paused.Store(qDiscPaused)
+	d.mu.Unlock()
+	<-d.writeDone
+}
+
+// Paused implements stack.PausableQueueingDiscipline.Paused.
+func (d *discipline) Paused() bool {
+	return d.paused.Load() == qDiscPaused
+}
+
+// Resume implements stack.PausableQueueingDiscipline.Resume.
+func (d *discipline) Resume() {
+	d.paused.Store(0)
+	d.resumeWaker.Assert()
+}
+
+// PendingUDPWritePackets implements stack.PendingUDPWriteQueueingDiscipline.
+func (d *discipline) PendingUDPWritePackets() []*stack.PacketBuffer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.queue.Packets()
+}
+
 // Close implements stack.QueueingDiscipline.Close.
 func (d *discipline) Close() {
 	d.closed.Store(qDiscClosed)
 	d.closeWaker.Assert()
 	d.wg.Wait()
+	d.mu.Lock()
+	d.queue.DecRef()
+	d.mu.Unlock()
 }

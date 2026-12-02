@@ -30,6 +30,139 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+func TestSendSynTCPRejectsZeroMSS(t *testing.T) {
+	const nicID tcpip.NICID = 1
+	link := channel.New(1, 1500, "")
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	defer ep.Close()
+	route, err := s.FindRoute(nicID, local, local, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	defer route.Release()
+	if err := ep.sendSynTCP(route, tcpFields{flags: header.TCPFlagSyn}, header.TCPSynOptions{MSS: 0}); err != nil {
+		t.Fatalf("sendSynTCP: %v", err)
+	}
+	if got := ep.stats.SegmentsSent.Value(); got != 0 {
+		t.Errorf("SegmentsSent = %d, want 0 with a zero MSS", got)
+	}
+	if pkt := link.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("zero-MSS send emitted a packet")
+	}
+}
+
+func TestCalculateAdvertisedMSS(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		fullMTU uint32
+		want    uint16
+	}{
+		{name: "below TCP header", fullMTU: 39, want: 0},
+		{name: "at TCP header", fullMTU: 40, want: 0},
+		{name: "above TCP header", fullMTU: 41, want: 1},
+		{name: "normal", fullMTU: 1500, want: 1460},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const nicID tcpip.NICID = 1
+			link := channel.New(1, test.fullMTU, "")
+			defer link.Close()
+			s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+			defer s.Destroy()
+			local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+			if err := s.CreateNIC(nicID, link); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+			if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID, MTU: test.fullMTU}})
+			route, err := s.FindRoute(nicID, local, local, ipv4.ProtocolNumber, false /* multicastLoop */)
+			if err != nil {
+				t.Fatalf("FindRoute: %v", err)
+			}
+			defer route.Release()
+			if got := calculateAdvertisedMSS(0, route); got != test.want {
+				t.Errorf("calculateAdvertisedMSS = %d, want %d for full route MTU %d", got, test.want, test.fullMTU)
+			}
+		})
+	}
+}
+
+func TestSendSynTCPUsesNormalMTU(t *testing.T) {
+	const advertisedMSS = 1460
+	const nicID tcpip.NICID = 1
+	link := channel.New(1, 1500, "")
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	defer ep.Close()
+	route, err := s.FindRoute(nicID, local, local, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	defer route.Release()
+	if err := ep.sendSynTCP(route, tcpFields{flags: header.TCPFlagSyn}, header.TCPSynOptions{MSS: advertisedMSS}); err != nil {
+		t.Fatalf("sendSynTCP: %v", err)
+	}
+	pkt := link.Read()
+	if pkt == nil {
+		t.Fatal("normal-MTU send emitted no SYN")
+	}
+	defer pkt.DecRef()
+	tcp := header.TCP(pkt.TransportHeader().Slice())
+	if got := header.ParseSynOptions(tcp.Options(), false /* isAck */).MSS; got != advertisedMSS {
+		t.Errorf("SYN MSS = %d, want %d", got, advertisedMSS)
+	}
+}
+
 // TestCloseReleasesErrorsAfterRestoreClosedTheEndpoint checks that a connected
 // endpoint that restore closed for want of a route keeps its queued error
 // readable, and that Close then releases the error. The leak check in TestMain
@@ -243,5 +376,246 @@ func TestProcessorRetriesUnlockedEndpoint(t *testing.T) {
 	close(resume)
 	if yielded := <-done; yielded || processed != 1 {
 		t.Errorf("after listener unlocked: yielded=%t, processed=%d, want false, 1", yielded, processed)
+	}
+}
+
+func TestPassiveZeroMSSRetransmitDoesNotCount(t *testing.T) {
+	const nicID tcpip.NICID = 1
+	link := channel.New(1, 39, "")
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	defer ep.Close()
+	route, err := s.FindRoute(nicID, local, local, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	ep.mu.Lock()
+	ep.route = route
+	h := ep.newPassiveHandshake(0, 0, header.TCPSynOptions{MSS: 0}, 0)
+	h.sendSYNOpts.MSS = 0
+	beforeStack := s.Stats().TCP.Retransmits.Value()
+	beforeEndpoint := ep.stats.SendErrors.Retransmits.Value()
+	err = h.retransmitHandlerLocked()
+	ep.mu.Unlock()
+	if err != nil {
+		t.Fatalf("retransmitHandlerLocked: %v", err)
+	}
+	if got := s.Stats().TCP.Retransmits.Value() - beforeStack; got != 0 {
+		t.Errorf("stack retransmits delta = %d, want 0 with zero MSS", got)
+	}
+	if got := ep.stats.SendErrors.Retransmits.Value() - beforeEndpoint; got != 0 {
+		t.Errorf("endpoint retransmits delta = %d, want 0 with zero MSS", got)
+	}
+	if got := ep.stats.SegmentsSent.Value(); got != 0 {
+		t.Errorf("SegmentsSent = %d, want 0 with zero MSS", got)
+	}
+	if pkt := link.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("zero-MSS retransmit emitted a packet")
+	}
+}
+
+func TestActiveZeroMSSRetransmitDoesNotCount(t *testing.T) {
+	const nicID tcpip.NICID = 1
+	link := channel.New(1, 39, "")
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	defer ep.Close()
+	route, err := s.FindRoute(nicID, local, local, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	ep.mu.Lock()
+	ep.route = route
+	h := ep.newHandshake()
+	ep.setEndpointState(StateSynSent)
+	h.sendSYNOpts.MSS = 0
+	beforeStack := s.Stats().TCP.Retransmits.Value()
+	beforeEndpoint := ep.stats.SendErrors.Retransmits.Value()
+	err = h.retransmitHandlerLocked()
+	ep.mu.Unlock()
+	if err != nil {
+		t.Fatalf("retransmitHandlerLocked: %v", err)
+	}
+	if got := s.Stats().TCP.Retransmits.Value() - beforeStack; got != 0 {
+		t.Errorf("stack retransmits delta = %d, want 0 with zero MSS", got)
+	}
+	if got := ep.stats.SendErrors.Retransmits.Value() - beforeEndpoint; got != 0 {
+		t.Errorf("endpoint retransmits delta = %d, want 0 with zero MSS", got)
+	}
+	if got := ep.stats.SegmentsSent.Value(); got != 0 {
+		t.Errorf("SegmentsSent = %d, want 0 with zero MSS", got)
+	}
+	if pkt := link.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("zero-MSS retransmit emitted a packet")
+	}
+}
+
+func TestActiveZeroMSSRecoversAfterMTUIncrease(t *testing.T) {
+	const nicID tcpip.NICID = 1
+	clock := faketime.NewManualClock()
+	link := channel.New(4, 39, "")
+	s := stack.New(stack.Options{
+		Clock:              clock,
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remote := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	route, err := s.FindRoute(nicID, local, remote, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	route.ResolveWith(tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02"))
+	route.Release()
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	defer ep.Close()
+	err = ep.Connect(tcpip.FullAddress{Addr: remote, Port: 8080})
+	if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+		t.Fatalf("Connect = %v, want ErrConnectStarted", err)
+	}
+	if pkt := link.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("initial zero-MSS handshake emitted a SYN")
+	}
+	if err := s.SetNICMTU(nicID, 1500); err != nil {
+		t.Fatalf("SetNICMTU: %v", err)
+	}
+	clock.Advance(InitialRTO)
+	pkt := link.Read()
+	if pkt == nil {
+		t.Fatal("no SYN after the route MTU became usable")
+	}
+	defer pkt.DecRef()
+	tcp := header.TCP(pkt.TransportHeader().Slice())
+	if got := header.ParseSynOptions(tcp.Options(), false /* isAck */).MSS; got != 1460 {
+		t.Errorf("SYN MSS after MTU increase = %d, want 1460", got)
+	}
+}
+
+func TestPassiveZeroMSSRecoversAfterMTUIncrease(t *testing.T) {
+	const nicID tcpip.NICID = 1
+	clock := faketime.NewManualClock()
+	link := channel.New(4, 39, "")
+	s := stack.New(stack.Options{
+		Clock:              clock,
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remote := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	route, err := s.FindRoute(nicID, local, remote, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	route.ResolveWith(tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02"))
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		route.Release()
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	defer ep.Close()
+	ep.mu.Lock()
+	ep.route = route
+	h := ep.newPassiveHandshake(0, 0, header.TCPSynOptions{MSS: 0}, 0)
+	h.start()
+	ep.mu.Unlock()
+	if pkt := link.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("initial zero-MSS handshake emitted a SYN-ACK")
+	}
+	if err := s.SetNICMTU(nicID, 1500); err != nil {
+		t.Fatalf("SetNICMTU: %v", err)
+	}
+	clock.Advance(InitialRTO)
+	pkt := link.Read()
+	if pkt == nil {
+		t.Fatal("no SYN-ACK after the route MTU became usable")
+	}
+	defer pkt.DecRef()
+	tcp := header.TCP(pkt.TransportHeader().Slice())
+	if got, want := tcp.Flags(), header.TCPFlagSyn|header.TCPFlagAck; got != want {
+		t.Fatalf("packet flags = %v, want %v", got, want)
+	}
+	if got := header.ParseSynOptions(tcp.Options(), true /* isAck */).MSS; got != 1460 {
+		t.Errorf("SYN-ACK MSS after MTU increase = %d, want 1460", got)
 	}
 }

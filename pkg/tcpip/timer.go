@@ -180,17 +180,20 @@ func (j *Job) Schedule(d time.Duration) {
 
 // Restore rebinds a loaded Job's lock and callback and schedules any pending
 // instance at its saved monotonic deadline. Completed, canceled, and never
-// scheduled Jobs remain unscheduled.
+// scheduled Jobs remain unscheduled. Restore reports whether it scheduled an
+// instance.
 //
 // Restore must be called only on a quiescent Job loaded from a checkpoint,
 // after its clock is restored and before any other use of the Job. l must be
 // locked, and f must not attempt to lock l.
-func (j *Job) Restore(l sync.Locker, f func()) {
+func (j *Job) Restore(l sync.Locker, f func()) bool {
 	j.locker = l
 	j.fn = f
-	if j.instance.done != nil && !*j.instance.done {
-		j.Schedule(j.instance.deadline.Sub(j.clock.NowMonotonic()))
+	if j.instance.done == nil || *j.instance.done {
+		return false
 	}
+	j.Schedule(j.instance.deadline.Sub(j.clock.NowMonotonic()))
+	return true
 }
 
 // NewJob returns a new Job that can be used to schedule f to run in its own

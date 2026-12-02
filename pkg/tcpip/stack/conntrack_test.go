@@ -359,6 +359,48 @@ func genTCPPacket(opts genTCPOpts) *PacketBuffer {
 	return pkt
 }
 
+func TestUDPChecksumSuppressionDoesNotSkipPreroutingValidation(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		suppressed bool
+		skip       bool
+		wantTuple  bool
+	}{
+		{name: "ordinary invalid prerouting", wantTuple: false},
+		{name: "suppressed invalid prerouting", suppressed: true, wantTuple: false},
+		{name: "suppressed output", suppressed: true, skip: true, wantTuple: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pkt := NewPacketBuffer(PacketBufferOptions{ReserveHeaderBytes: header.IPv6MinimumSize + header.UDPMinimumSize})
+			defer pkt.DecRef()
+			pkt.NetworkProtocolNumber = header.IPv6ProtocolNumber
+			pkt.TransportProtocolNumber = header.UDPProtocolNumber
+			pkt.TransportChecksumSuppressed = test.suppressed
+			udp := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
+			udp.Encode(&header.UDPFields{SrcPort: 1234, DstPort: 5678, Length: header.UDPMinimumSize})
+			ip := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+			ip.Encode(&header.IPv6Fields{
+				PayloadLength:     header.UDPMinimumSize,
+				TransportProtocol: header.UDPProtocolNumber,
+				HopLimit:          64,
+				SrcAddr:           testutil.MustParse6("fd00::1"),
+				DstAddr:           testutil.MustParse6("fd00::2"),
+			})
+			ct := ConnTrack{clock: faketime.NewManualClock()}
+			ct.init()
+			got := ct.getConnAndUpdate(pkt, test.skip)
+			if (got != nil) != test.wantTuple {
+				t.Errorf("getConnAndUpdate() returned tuple = %t, want %t", got != nil, test.wantTuple)
+			}
+			wantTuples := 0
+			if test.wantTuple {
+				wantTuples = 1
+			}
+			ct.checkNumTuples(t, wantTuples)
+		})
+	}
+}
+
 // checkNumTuples checks that there are exactly want tuples tracked by
 // conntrack.
 func (ct *ConnTrack) checkNumTuples(t *testing.T, want int) {

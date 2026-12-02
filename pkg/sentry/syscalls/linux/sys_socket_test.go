@@ -18,8 +18,10 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/socket"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -64,5 +66,39 @@ func TestFDsToHostFilesClosesRemainingFDs(t *testing.T) {
 	}
 	if n, err := unix.Read(peer, make([]byte, 1)); n != 0 || err != nil {
 		t.Errorf("Read from peer = (%d, %v), want EOF: FD %d after the failed import was not closed", n, err, sock)
+	}
+}
+
+type oversizedWriteTestSocket struct {
+	socket.Socket
+	family     int
+	socketType linux.SockType
+	protocol   int
+}
+
+func (s oversizedWriteTestSocket) Type() (int, linux.SockType, int) {
+	return s.family, s.socketType, s.protocol
+}
+
+func TestOversizedIPv4UDPWriteAcceptsDefaultProtocol(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		family     int
+		socketType linux.SockType
+		protocol   int
+		want       bool
+	}{
+		{name: "default protocol", family: linux.AF_INET, socketType: linux.SOCK_DGRAM, protocol: 0, want: true},
+		{name: "UDP", family: linux.AF_INET, socketType: linux.SOCK_DGRAM, protocol: linux.IPPROTO_UDP, want: true},
+		{name: "IPv6", family: linux.AF_INET6, socketType: linux.SOCK_DGRAM, protocol: linux.IPPROTO_UDP, want: false},
+		{name: "stream", family: linux.AF_INET, socketType: linux.SOCK_STREAM, protocol: linux.IPPROTO_UDP, want: false},
+		{name: "TCP", family: linux.AF_INET, socketType: linux.SOCK_DGRAM, protocol: linux.IPPROTO_TCP, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := oversizedWriteTestSocket{family: test.family, socketType: test.socketType, protocol: test.protocol}
+			if got := isOversizedIPv4UDPWrite(s, 65536); got != test.want {
+				t.Errorf("isOversizedIPv4UDPWrite(family %d, socket type %d, protocol %d, 65536) = %t, want %t", test.family, test.socketType, test.protocol, got, test.want)
+			}
+		})
 	}
 }

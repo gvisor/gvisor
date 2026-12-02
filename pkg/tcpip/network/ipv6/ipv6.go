@@ -248,6 +248,13 @@ type endpoint struct {
 	dad endpointDAD
 }
 
+// Restore rebinds and arms protocol timers after the stack clock and packet
+// ownership are restored.
+func (p *protocol) Restore() {
+	p.fragmentation.Restore()
+	p.multicastRouteTable.Restore()
+}
+
 // Restore implements stack.RestorableNetworkEndpoint.
 func (e *endpoint) Restore() {
 	e.mu.Lock()
@@ -813,7 +820,7 @@ func packetMustBeFragmented(pkt *stack.PacketBuffer, networkMTU uint32) bool {
 // fragments left to be processed. The IP header must already be present in the
 // original packet. The transport header protocol number is required to avoid
 // parsing the IPv6 extension headers.
-func (e *endpoint) handleFragments(r *stack.Route, networkMTU uint32, pkt *stack.PacketBuffer, transProto tcpip.TransportProtocolNumber, handler func(*stack.PacketBuffer) tcpip.Error) (int, int, tcpip.Error) {
+func (e *endpoint) handleFragments(fragmentReserve int, networkMTU uint32, pkt *stack.PacketBuffer, transProto tcpip.TransportProtocolNumber, handler func(*stack.PacketBuffer) tcpip.Error) (int, int, tcpip.Error) {
 	networkHeader := header.IPv6(pkt.NetworkHeader().Slice())
 
 	// TODO(gvisor.dev/issue/3912): Once the Authentication or ESP Headers are
@@ -835,7 +842,7 @@ func (e *endpoint) handleFragments(r *stack.Route, networkMTU uint32, pkt *stack
 		return 0, 1, &tcpip.ErrMessageTooLong{}
 	}
 
-	pf := fragmentation.MakePacketFragmenter(pkt, fragmentPayloadLen, calculateFragmentReserve(pkt))
+	pf := fragmentation.MakePacketFragmenter(pkt, fragmentPayloadLen, fragmentReserve)
 	defer pf.Release()
 	id := e.getFragmentID()
 
@@ -889,6 +896,10 @@ func recalculateChecksum(pkt *stack.PacketBuffer) tcpip.Error {
 			return &tcpip.ErrMalformedHeader{}
 		}
 		udp := header.UDP(transportHeader)
+		if pkt.TransportChecksumSuppressed {
+			udp.SetChecksum(0)
+			return nil
+		}
 		xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, netHdr.SourceAddress(), netHdr.DestinationAddress(), payloadLength)
 		xsum = checksum.Combine(xsum, pkt.Data().Checksum())
 		udp.SetChecksum(0)
@@ -946,7 +957,7 @@ func (e *endpoint) WritePacket(r *stack.Route, params stack.NetworkHeaderParams,
 	// other hosts.
 	if netHeader := header.IPv6(pkt.NetworkHeader().Slice()); dstAddr != netHeader.DestinationAddress() {
 		newDstAddr := netHeader.DestinationAddress()
-		if ep := e.protocol.findEndpointWithAddress(newDstAddr); ep != nil {
+		if ep := e.protocol.findEndpointWithAddress(newDstAddr); ep != nil && !stack.IsUDPGSO(pkt) && !pkt.GSOOptions.UDPWriteForRead().IPv6DisallowLocalFragmentation {
 			// Since we rewrote the packet but it is being routed back to us, we
 			// can safely assume the checksum is valid.
 			ep.handleLocalPacket(pkt, true /* canSkipRXChecksum */)
@@ -968,7 +979,7 @@ func (e *endpoint) WritePacket(r *stack.Route, params stack.NetworkHeaderParams,
 		// If the original route did not require a checksum but the new one does,
 		// we must calculate the full checksum; otherwise, NAT should have already
 		// done it.
-		if !r.RequiresTXTransportChecksum() && newRoute.RequiresTXTransportChecksum() {
+		if dnatRequiresFullChecksum(r.RequiresTXTransportChecksum(), newRoute.RequiresTXTransportChecksum(), newRoute.Loop()&stack.PacketLoop != 0) {
 			if err := recalculateChecksum(pkt); err != nil {
 				e.stats.ip.OutgoingPacketErrors.Increment()
 				return err // Drop the packet
@@ -984,18 +995,52 @@ func (e *endpoint) WritePacket(r *stack.Route, params stack.NetworkHeaderParams,
 			e.stats.ip.OutgoingPacketErrors.Increment()
 			return &tcpip.ErrUnknownNICID{}
 		}
-		return forwardToEp.writePacket(r, pkt, params.Protocol, true /* headerIncluded */)
+		return forwardToEp.writePacket(r, pkt, params, true /* headerIncluded */)
 	}
 
-	return e.writePacket(r, pkt, params.Protocol, false /* headerIncluded */)
+	return e.writePacket(r, pkt, params, false /* headerIncluded */)
 }
 
-func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol tcpip.TransportProtocolNumber, headerIncluded bool) tcpip.Error {
+// dnatRequiresFullChecksum reports whether the new route or local delivery requires NAT to complete a transport checksum.
+func dnatRequiresFullChecksum(originalRouteRequiresChecksum, newRouteRequiresChecksum, newRoutePacketLoop bool) bool {
+	return !originalRouteRequiresChecksum && (newRouteRequiresChecksum || newRoutePacketLoop)
+}
+
+func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, params stack.NetworkHeaderParams, headerIncluded bool) tcpip.Error {
+	if stack.IsUDPGSO(pkt) && (r.Loop()&stack.PacketLoop != 0 || e.nic.IsLoopback()) {
+		if pkt.GSOOptions.UDPWriteForRead().UseDeviceMTU && e.nic.ID() != pkt.GSOOptions.UDPWriteForRead().DeviceMTUNICID {
+			pkt.GSOOptions.UDPWriteForWrite().DeviceMTU = e.nic.MTU()
+			pkt.GSOOptions.UDPWriteForWrite().DeviceMTUNICID = e.nic.ID()
+		}
+		stack.SetUDPEgressMTU(pkt, r)
+		networkMTU, _ := e.udpGSONetworkMTU(pkt)
+		if err := e.CheckUDPPacketMTU(pkt); err != nil {
+			stack.SetUDPMessageTooLongRoute(pkt, r, networkMTU)
+			return err
+		}
+	}
 	if r.Loop()&stack.PacketLoop != 0 {
+		if !stack.IsUDPGSO(pkt) && pkt.GSOOptions.UDPWriteForRead().IPv6DisallowLocalFragmentation {
+			networkMTU, err := e.ordinaryUDPNetworkMTU(r, pkt, params)
+			if err != nil {
+				if _, ok := err.(*tcpip.ErrMessageTooLong); ok {
+					stack.SetUDPMessageTooLongRoute(pkt, r, networkMTU)
+				}
+				return err
+			}
+			if packetMustBeFragmented(pkt, networkMTU) {
+				stack.SetUDPMessageTooLongRoute(pkt, r, networkMTU)
+				e.reportUDPOutgoingPacketError(pkt)
+				return &tcpip.ErrMessageTooLong{}
+			}
+		}
 		// If the packet was generated by the stack (not a raw/packet endpoint
 		// where a packet may be written with the header included), then we can
 		// safely assume the checksum is valid.
 		e.handleLocalPacket(pkt, !headerIncluded /* canSkipRXChecksum */)
+		if stack.IsUDPGSO(pkt) {
+			e.stats.ip.PacketsSent.Increment()
+		}
 	}
 	if r.Loop()&stack.PacketOut == 0 {
 		return nil
@@ -1018,43 +1063,219 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol
 		}
 	}
 
-	stats := e.stats.ip
-	networkMTU, err := calculateNetworkMTU(e.nic.MTU(), uint32(len(pkt.NetworkHeader().Slice())))
-	if err != nil {
-		stats.OutgoingPacketErrors.Increment()
+	if stack.IsUDPGSO(pkt) {
+		if pkt.GSOOptions.UDPWriteForRead().UseDeviceMTU && e.nic.ID() != pkt.GSOOptions.UDPWriteForRead().DeviceMTUNICID {
+			pkt.GSOOptions.UDPWriteForWrite().DeviceMTU = e.nic.MTU()
+			pkt.GSOOptions.UDPWriteForWrite().DeviceMTUNICID = e.nic.ID()
+		}
+		stack.SetUDPEgressMTU(pkt, r)
+		networkMTU, _ := e.udpGSONetworkMTU(pkt)
+		err := e.nic.WritePacket(r, pkt)
+		if err == nil && r.Loop()&stack.PacketLoop == 0 && !pkt.NetworkPacketInfo.IsForwardedPacket {
+			e.stats.ip.PacketsSent.Increment()
+		}
+		if _, ok := err.(*tcpip.ErrMessageTooLong); ok {
+			stack.SetUDPMessageTooLongRoute(pkt, r, networkMTU)
+		}
 		return err
 	}
+	networkMTU, err := e.ordinaryUDPNetworkMTU(r, pkt, params)
+	if err != nil {
+		if _, ok := err.(*tcpip.ErrMessageTooLong); ok {
+			stack.SetUDPMessageTooLongRoute(pkt, r, networkMTU)
+		}
+		return err
+	}
+	err = e.writePacketWithFragments(pkt, params.Protocol, networkMTU, calculateFragmentReserve(pkt), func(pkt *stack.PacketBuffer) tcpip.Error {
+		return e.nic.WritePacket(r, pkt)
+	})
+	if _, ok := err.(*tcpip.ErrMessageTooLong); ok {
+		stack.SetUDPMessageTooLongRoute(pkt, r, networkMTU)
+	}
+	return err
+}
 
-	if packetMustBeFragmented(pkt, networkMTU) {
+// ordinaryUDPNetworkMTU returns the route or outgoing-device MTU available to a
+// standalone datagram after its IP header.
+func (e *endpoint) ordinaryUDPNetworkMTU(r *stack.Route, pkt *stack.PacketBuffer, params stack.NetworkHeaderParams) (uint32, tcpip.Error) {
+	fullMTU := r.FullMTU()
+	if pkt.GSOOptions.UDPWriteForRead().UseDeviceMTU {
+		if e.nic.ID() != pkt.GSOOptions.UDPWriteForRead().DeviceMTUNICID {
+			pkt.GSOOptions.UDPWriteForWrite().DeviceMTU = e.nic.MTU()
+			pkt.GSOOptions.UDPWriteForWrite().DeviceMTUNICID = e.nic.ID()
+		}
+		fullMTU = pkt.GSOOptions.UDPWriteForRead().DeviceMTU
+	} else if params.UseDeviceMTU {
+		if e.nic.ID() != params.DeviceMTUNICID {
+			params.DeviceMTU = e.nic.MTU()
+			params.DeviceMTUNICID = e.nic.ID()
+		}
+		fullMTU = params.DeviceMTU
+	}
+	networkHeaderSize := uint32(len(pkt.NetworkHeader().Slice()))
+	networkMTU, err := calculateNetworkMTU(fullMTU, networkHeaderSize)
+	if _, ok := err.(*tcpip.ErrInvalidEndpointState); ok && r.HasConfiguredMTU() {
+		if fullMTU < networkHeaderSize {
+			if r.Loop() != stack.PacketLoop && !e.nic.IsLoopback() {
+				err = &tcpip.ErrMessageTooLong{}
+			}
+		} else {
+			// A configured route MTU below the IPv6 minimum still permits packets
+			// that fit without fragmentation. The fragment path enforces its own minimum.
+			networkMTU = fullMTU - networkHeaderSize
+			err = nil
+		}
+	}
+	if err != nil {
+		if pkt.TransportProtocolNumber == header.UDPProtocolNumber {
+			pkt.GSOOptions.UDPWriteForWrite().EgressFullMTU = fullMTU
+		}
+		e.stats.ip.OutgoingPacketErrors.Increment()
+		return 0, err
+	}
+	return networkMTU, nil
+}
+
+func (e *endpoint) udpGSONetworkMTU(pkt *stack.PacketBuffer) (uint32, tcpip.Error) {
+	extraHeaderBytes := uint32(len(pkt.NetworkHeader().Slice())) - header.IPv6MinimumSize
+	networkMTU := pkt.GSOOptions.UDPWriteForRead().EgressMTU
+	if pkt.GSOOptions.UDPWriteForRead().UseDeviceMTU {
+		networkMTU = pkt.GSOOptions.UDPWriteForRead().DeviceMTU
+		if networkMTU < header.IPv6MinimumSize {
+			return 0, &tcpip.ErrMessageTooLong{}
+		}
+		networkMTU -= header.IPv6MinimumSize
+	}
+	if networkMTU <= extraHeaderBytes {
+		return 0, &tcpip.ErrMessageTooLong{}
+	}
+	return networkMTU - extraHeaderBytes, nil
+}
+
+func (e *endpoint) reportUDPOutgoingPacketError(pkt *stack.PacketBuffer) {
+	if pkt.GSOOptions.UDPWriteForRead().WriteResult == nil && len(pkt.GSOOptions.UDPWriteForRead().AdditionalWriteResults) == 0 {
+		e.stats.ip.OutgoingPacketErrors.Increment()
+		return
+	}
+	stack.ForEachUDPWriteResult(pkt, func(result *stack.UDPWriteResult) {
+		result.ReportOutgoingPacketError(e.stats.ip.OutgoingPacketErrors.Increment)
+	})
+}
+
+func checkIPv6UDPPacketMTU(pkt *stack.PacketBuffer, networkMTU uint32) tcpip.Error {
+	if !stack.UDPDataExceedsMTU(pkt, networkMTU) {
+		return nil
+	}
+	if (pkt.GSOOptions.UDPWriteForRead().WriteResult != nil && !pkt.GSOOptions.UDPWriteForRead().IPv6AllowLocalFragmentation) || pkt.GSOOptions.UDPWriteForRead().IPv6DisallowLocalFragmentation {
+		return &tcpip.ErrMessageTooLong{}
+	}
+	if networkMTU < header.IPv6FragmentHeaderSize+header.IPv6FragmentExtHdrFragmentOffsetBytesPerUnit {
+		return &tcpip.ErrMessageTooLong{}
+	}
+	return nil
+}
+
+// CheckUDPPacketMTU returns ErrMessageTooLong when a UDP datagram exceeds the
+// selected MTU and may not be fragmented.
+func (e *endpoint) CheckUDPPacketMTU(pkt *stack.PacketBuffer) tcpip.Error {
+	networkMTU, err := e.udpGSONetworkMTU(pkt)
+	if err != nil {
+		e.reportUDPOutgoingPacketError(pkt)
+		return err
+	}
+	if err := checkIPv6UDPPacketMTU(pkt, networkMTU); err != nil {
+		e.reportUDPOutgoingPacketError(pkt)
+		return err
+	}
+	return nil
+}
+
+// HasFittingUDPSegment reports whether at least one segment fits the selected
+// MTU without fragmentation.
+func (e *endpoint) HasFittingUDPSegment(pkt *stack.PacketBuffer) bool {
+	networkMTU, err := e.udpGSONetworkMTU(pkt)
+	return err == nil && stack.UDPAnySegmentFitsMTU(pkt, networkMTU)
+}
+
+// WritePacketWithFragments writes a standalone UDP datagram with any required
+// IP fragmentation.
+func (e *endpoint) WritePacketWithFragments(pkt *stack.PacketBuffer) tcpip.Error {
+	networkMTU, err := e.udpGSONetworkMTU(pkt)
+	if err != nil {
+		e.reportUDPOutgoingPacketError(pkt)
+		return err
+	}
+	if err := checkIPv6UDPPacketMTU(pkt, networkMTU); err != nil {
+		e.reportUDPOutgoingPacketError(pkt)
+		return err
+	}
+	egressRoute := pkt.EgressRoute
+	fragmentReserve := max(calculateFragmentReserve(pkt), int(e.nic.MaxHeaderLength())+header.IPv6MinimumSize+header.IPv6FragmentHeaderSize)
+	return e.writePacketWithFragments(pkt, pkt.TransportProtocolNumber, networkMTU, fragmentReserve, func(pkt *stack.PacketBuffer) tcpip.Error {
+		if headroom := int(e.nic.MaxHeaderLength()) - pkt.AvailableHeaderBytes(); headroom > 0 {
+			pkt.ReserveAdditionalHeaderBytes(headroom)
+		}
+		pkt.EgressRoute = egressRoute
+		return e.nic.WritePacketToRemote(egressRoute.RemoteLinkAddress, pkt)
+	})
+}
+
+func (e *endpoint) writePacketWithFragments(pkt *stack.PacketBuffer, protocol tcpip.TransportProtocolNumber, networkMTU uint32, fragmentReserve int, writePacket func(*stack.PacketBuffer) tcpip.Error) tcpip.Error {
+	stats := e.stats.ip
+	countPacket := pkt.GSOOptions.UDPWriteForRead().WriteResult == nil || pkt.NetworkPacketInfo.IsForwardedPacket
+	mustFragment := packetMustBeFragmented(pkt, networkMTU)
+	if mustFragment && (pkt.GSOOptions.UDPWriteForRead().WriteResult != nil && !pkt.GSOOptions.UDPWriteForRead().IPv6AllowLocalFragmentation || pkt.GSOOptions.UDPWriteForRead().IPv6DisallowLocalFragmentation) {
+		e.reportUDPOutgoingPacketError(pkt)
+		return &tcpip.ErrMessageTooLong{}
+	}
+	if mustFragment {
+		if networkMTU < header.IPv6FragmentHeaderSize+header.IPv6FragmentExtHdrFragmentOffsetBytesPerUnit {
+			e.reportUDPOutgoingPacketError(pkt)
+			return &tcpip.ErrMessageTooLong{}
+		}
 		if pkt.NetworkPacketInfo.IsForwardedPacket {
 			// As per RFC 2460, section 4.5:
 			//   Unlike IPv4, fragmentation in IPv6 is performed only by source nodes,
 			//   not by routers along a packet's delivery path.
 			return &tcpip.ErrMessageTooLong{}
 		}
-		sent, remain, err := e.handleFragments(r, networkMTU, pkt, protocol, func(fragPkt *stack.PacketBuffer) tcpip.Error {
+		sent, remain, err := e.handleFragments(fragmentReserve, networkMTU, pkt, protocol, func(fragPkt *stack.PacketBuffer) tcpip.Error {
 			// TODO(gvisor.dev/issue/3884): Evaluate whether we want to send each
 			// fragment one by one using WritePacket() (current strategy) or if we
 			// want to create a PacketBufferList from the fragments and feed it to
 			// WritePackets(). It'll be faster but cost more memory.
-			return e.nic.WritePacket(r, fragPkt)
+			return writePacket(fragPkt)
 		})
-		stats.PacketsSent.IncrementBy(uint64(sent))
-		stats.OutgoingPacketErrors.IncrementBy(uint64(remain))
+		if countPacket {
+			stats.PacketsSent.IncrementBy(uint64(sent))
+		}
+		if pkt.GSOOptions.UDPWriteForRead().WriteResult != nil {
+			if remain > 0 {
+				e.reportUDPOutgoingPacketError(pkt)
+			}
+		} else {
+			stats.OutgoingPacketErrors.IncrementBy(uint64(remain))
+		}
 		return err
 	}
 
-	if err := e.nic.WritePacket(r, pkt); err != nil {
-		stats.OutgoingPacketErrors.Increment()
+	if err := writePacket(pkt); err != nil {
+		if pkt.GSOOptions.UDPWriteForRead().WriteResult != nil {
+			e.reportUDPOutgoingPacketError(pkt)
+		} else {
+			stats.OutgoingPacketErrors.Increment()
+		}
 		return err
 	}
 
-	stats.PacketsSent.Increment()
+	if countPacket {
+		stats.PacketsSent.Increment()
+	}
 	return nil
 }
 
 // WriteHeaderIncludedPacket implements stack.NetworkEndpoint.
-func (e *endpoint) WriteHeaderIncludedPacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Error {
+func (e *endpoint) WriteHeaderIncludedPacket(r *stack.Route, params stack.NetworkHeaderParams, pkt *stack.PacketBuffer) tcpip.Error {
 	// The packet already has an IP header, but there are a few required checks.
 	h, ok := pkt.Data().PullUp(header.IPv6MinimumSize)
 	if !ok {
@@ -1082,7 +1303,8 @@ func (e *endpoint) WriteHeaderIncludedPacket(r *stack.Route, pkt *stack.PacketBu
 		return &tcpip.ErrMalformedHeader{}
 	}
 
-	return e.writePacket(r, pkt, proto, true /* headerIncluded */)
+	params.Protocol = proto
+	return e.writePacket(r, pkt, params, true /* headerIncluded */)
 }
 
 func validateAddressesForForwarding(h header.IPv6) ip.ForwardingError {
@@ -1239,7 +1461,7 @@ func (e *endpoint) forwardPacketWithRoute(route *stack.Route, pkt *stack.PacketB
 		return &ip.ErrUnknownOutputEndpoint{}
 	}
 
-	switch err := forwardToEp.writePacket(route, newPkt, newPkt.TransportProtocolNumber, true /* headerIncluded */); err.(type) {
+	switch err := forwardToEp.writePacket(route, newPkt, stack.NetworkHeaderParams{Protocol: newPkt.TransportProtocolNumber}, true /* headerIncluded */); err.(type) {
 	case nil:
 		return nil
 	case *tcpip.ErrMessageTooLong:
@@ -1349,7 +1571,7 @@ func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum 
 
 	pkt = pkt.CloneToInbound()
 	defer pkt.DecRef()
-	pkt.RXChecksumValidated = canSkipRXChecksum
+	pkt.RXChecksumValidated = canSkipRXChecksum && !pkt.TransportChecksumSuppressed
 
 	hView, ok := e.protocol.parseAndValidate(pkt)
 	if !ok {
@@ -1705,8 +1927,12 @@ func (e *endpoint) processExtensionHeaders(h header.IPv6, pkt *stack.PacketBuffe
 	// Clone the pkt here because fragment header processing can replace this
 	// packet with a new one that has an extra reference. Cloning here
 	// keeps it so this method owns the packet either way so the packet can always
-	// be DecRef'd after processing is done.
+	// be DecRef'd after processing is done. Preserve the original write's
+	// release chain when reassembly retains the processing clone.
 	processingPkt := pkt.Clone()
+	if pkt.GSOOptions.UDPWriteForRead().WriteResult != nil {
+		processingPkt.RetainUntilRelease(pkt, true)
+	}
 	defer func() {
 		processingPkt.DecRef()
 		it.Release()
@@ -2506,6 +2732,8 @@ func (e *endpoint) Stats() stack.NetworkEndpointStats {
 }
 
 var _ stack.NetworkProtocol = (*protocol)(nil)
+var _ stack.RestorableNetworkProtocol = (*protocol)(nil)
+var _ stack.PendingUDPWriteNetworkProtocol = (*protocol)(nil)
 var _ stack.MulticastForwardingNetworkProtocol = (*protocol)(nil)
 var _ stack.RejectIPv6WithHandler = (*protocol)(nil)
 var _ fragmentation.TimeoutHandler = (*protocol)(nil)
@@ -2562,6 +2790,12 @@ type protocol struct {
 // Number returns the ipv6 protocol number.
 func (p *protocol) Number() tcpip.NetworkProtocolNumber {
 	return ProtocolNumber
+}
+
+// PendingUDPWritePackets implements stack.PendingUDPWriteNetworkProtocol.
+func (p *protocol) PendingUDPWritePackets() []*stack.PacketBuffer {
+	packets := p.multicastRouteTable.PendingPackets()
+	return append(packets, p.fragmentation.PendingUDPWritePackets()...)
 }
 
 // ParseAddresses implements stack.NetworkProtocol.
@@ -3057,6 +3291,44 @@ func (e *endpoint) getFragmentID() uint32 {
 	return id
 }
 
+// lastExtensionHeaderOffset returns the offset of the last extension header in
+// ipHeaders, or the base header offset when no extension header is present. It
+// returns -1 when the extension-header chain is malformed.
+func lastExtensionHeaderOffset(ipHeaders header.IPv6) int {
+	offset := header.IPv6MinimumSize
+	previous := offset
+	nextHeader := header.IPv6ExtensionHeaderIdentifier(ipHeaders.NextHeader())
+	for nextHeader != header.IPv6NoNextHeaderIdentifier {
+		if offset >= len(ipHeaders) {
+			switch nextHeader {
+			case header.IPv6HopByHopOptionsExtHdrIdentifier, header.IPv6RoutingExtHdrIdentifier, header.IPv6DestinationOptionsExtHdrIdentifier, header.IPv6FragmentExtHdrIdentifier, header.IPv6ExperimentExtHdrIdentifier:
+				return -1
+			default:
+				return previous
+			}
+		}
+		var length int
+		switch header.IPv6ExtensionHeaderIdentifier(nextHeader) {
+		case header.IPv6HopByHopOptionsExtHdrIdentifier, header.IPv6RoutingExtHdrIdentifier, header.IPv6DestinationOptionsExtHdrIdentifier:
+			if offset+2 > len(ipHeaders) {
+				return -1
+			}
+			length = (int(ipHeaders[offset+1]) + 1) * 8
+		case header.IPv6FragmentExtHdrIdentifier, header.IPv6ExperimentExtHdrIdentifier:
+			length = 8
+		default:
+			return previous
+		}
+		if length == 0 || offset+length > len(ipHeaders) {
+			return -1
+		}
+		previous = offset
+		nextHeader = header.IPv6ExtensionHeaderIdentifier(ipHeaders[offset])
+		offset += length
+	}
+	return previous
+}
+
 func buildNextFragment(pf *fragmentation.PacketFragmenter, originalIPHeaders header.IPv6, transportProto tcpip.TransportProtocolNumber, id uint32) (*stack.PacketBuffer, bool) {
 	fragPkt, offset, copied, more := pf.BuildNextFragment()
 	fragPkt.NetworkProtocolNumber = ProtocolNumber
@@ -3079,7 +3351,14 @@ func buildNextFragment(pf *fragmentation.PacketFragmenter, originalIPHeaders hea
 
 	nextHeader, _ := s.Serialize(transportProto, fragmentIPHeaders[originalIPHeadersLength:])
 
-	fragmentIPHeaders.SetNextHeader(nextHeader)
+	if originalIPHeadersLength > header.IPv6MinimumSize {
+		if previous := lastExtensionHeaderOffset(originalIPHeaders); previous >= 0 {
+			fragmentIPHeaders[previous] = uint8(header.IPv6FragmentHeader)
+		}
+		fragmentIPHeaders.SetNextHeader(originalIPHeaders.NextHeader())
+	} else {
+		fragmentIPHeaders.SetNextHeader(nextHeader)
+	}
 	fragmentIPHeaders.SetPayloadLength(uint16(copied + fragmentIPHeadersLength - header.IPv6MinimumSize))
 
 	return fragPkt, more

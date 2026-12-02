@@ -52,6 +52,7 @@ go_test(
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/channel",
         "//pkg/tcpip/link/sniffer",
+        "//pkg/tcpip/network/internal/fragmentation",
         "//pkg/tcpip/network/internal/testutil",
         "//pkg/tcpip/prependable",
         "//pkg/tcpip/stack",

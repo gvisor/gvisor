@@ -16,6 +16,7 @@
 package multicast
 
 import (
+	"container/heap"
 	"errors"
 	"fmt"
 	"sync"
@@ -54,6 +55,9 @@ type RouteTable struct {
 	pendingMu sync.RWMutex `state:"nosave"`
 	// +checklocks:pendingMu
 	pendingRoutes map[stack.UnicastSourceAndMulticastDestination]PendingRoute
+	// pendingExpirations orders pending routes by expiration for cleanup.
+	// +checklocks:pendingMu
+	pendingExpirations pendingRouteExpirationHeap `state:"nosave"`
 	// cleanupPendingRoutesTimer is a timer that triggers a routine to remove
 	// pending routes that are expired.
 	// +checklocks:pendingMu
@@ -126,8 +130,8 @@ type PendingRoute struct {
 
 	// expiration is the timestamp at which the pending route should be expired.
 	//
-	// If this value is before the current time, then this pending route will
-	// be dropped.
+	// If this value is at or before the current time, then this pending route
+	// will be dropped.
 	expiration tcpip.MonotonicTime
 }
 
@@ -138,7 +142,37 @@ func (p *PendingRoute) releasePackets() {
 }
 
 func (p *PendingRoute) isExpired(currentTime tcpip.MonotonicTime) bool {
-	return currentTime.After(p.expiration)
+	return !currentTime.Before(p.expiration)
+}
+
+// pendingRouteExpiration identifies one pending route by key and expiration.
+type pendingRouteExpiration struct {
+	key        stack.UnicastSourceAndMulticastDestination
+	expiration tcpip.MonotonicTime
+}
+
+// pendingRouteExpirationHeap orders pending routes from earliest to latest
+// expiration.
+type pendingRouteExpirationHeap []pendingRouteExpiration
+
+func (h pendingRouteExpirationHeap) Len() int { return len(h) }
+
+func (h pendingRouteExpirationHeap) Less(i, j int) bool {
+	return h[i].expiration.Before(h[j].expiration)
+}
+
+func (h pendingRouteExpirationHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h *pendingRouteExpirationHeap) Push(value any) {
+	*h = append(*h, value.(pendingRouteExpiration))
+}
+
+func (h *pendingRouteExpirationHeap) Pop() any {
+	old := *h
+	last := len(old) - 1
+	value := old[last]
+	*h = old[:last]
+	return value
 }
 
 const (
@@ -232,6 +266,21 @@ func (r *RouteTable) Close() {
 		delete(r.pendingRoutes, key)
 		route.releasePackets()
 	}
+	r.pendingExpirations = nil
+}
+
+// PendingPackets returns owning references to packets held by pending routes.
+// The caller must release each reference.
+func (r *RouteTable) PendingPackets() []*stack.PacketBuffer {
+	r.pendingMu.RLock()
+	defer r.pendingMu.RUnlock()
+	var packets []*stack.PacketBuffer
+	for _, route := range r.pendingRoutes {
+		for _, pkt := range route.packets {
+			packets = append(packets, pkt.IncRef())
+		}
+	}
+	return packets
 }
 
 // maybeStopCleanupRoutine stops the pending routes cleanup routine if no
@@ -241,12 +290,17 @@ func (r *RouteTable) Close() {
 //
 // +checklocks:r.pendingMu
 func (r *RouteTable) maybeStopCleanupRoutineLocked() bool {
+	if len(r.pendingRoutes) == 0 {
+		r.pendingExpirations = nil
+	}
 	if !r.isCleanupRoutineRunning {
 		return true
 	}
 
 	if len(r.pendingRoutes) == 0 {
-		r.cleanupPendingRoutesTimer.Stop()
+		if r.cleanupPendingRoutesTimer != nil {
+			r.cleanupPendingRoutesTimer.Stop()
+		}
 		r.isCleanupRoutineRunning = false
 		return true
 	}
@@ -254,20 +308,95 @@ func (r *RouteTable) maybeStopCleanupRoutineLocked() bool {
 	return false
 }
 
+// removePendingExpirationsLocked removes every expiration for key.
+//
+// +checklocks:r.pendingMu
+func (r *RouteTable) removePendingExpirationsLocked(key stack.UnicastSourceAndMulticastDestination) {
+	for i := len(r.pendingExpirations) - 1; i >= 0; i-- {
+		if r.pendingExpirations[i].key == key {
+			heap.Remove(&r.pendingExpirations, i)
+		}
+	}
+}
+
+// popPendingExpirationLocked removes stale expiration entries and returns the
+// earliest live pending route expiration.
+//
+// +checklocks:r.pendingMu
+func (r *RouteTable) popPendingExpirationLocked() (pendingRouteExpiration, bool) {
+	for len(r.pendingExpirations) != 0 {
+		item := heap.Pop(&r.pendingExpirations).(pendingRouteExpiration)
+		if route, ok := r.pendingRoutes[item.key]; ok && route.expiration == item.expiration {
+			return item, true
+		}
+	}
+	return pendingRouteExpiration{}, false
+}
+
+var routeTableVisitHook func()
+
+// nextCleanupIntervalLocked returns the time until the earliest pending route
+// expires, or zero if that expiration has passed.
+//
+// +checklocks:r.pendingMu
+func (r *RouteTable) nextCleanupIntervalLocked() time.Duration {
+	now := r.config.Clock.NowMonotonic()
+	item, ok := r.popPendingExpirationLocked()
+	if !ok {
+		return 0
+	}
+	if routeTableVisitHook != nil {
+		routeTableVisitHook()
+	}
+	heap.Push(&r.pendingExpirations, item)
+	if !now.Before(item.expiration) {
+		return 0
+	}
+	return item.expiration.Sub(now)
+}
+
+// Restore restarts expiration after the stack clock and packet ownership are
+// restored.
+func (r *RouteTable) Restore() {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if len(r.pendingRoutes) == 0 {
+		r.isCleanupRoutineRunning = false
+		return
+	}
+	r.pendingExpirations = nil
+	for key, route := range r.pendingRoutes {
+		heap.Push(&r.pendingExpirations, pendingRouteExpiration{key: key, expiration: route.expiration})
+	}
+	interval := r.nextCleanupIntervalLocked()
+	r.cleanupPendingRoutesTimer = r.config.Clock.AfterFunc(interval, r.cleanupPendingRoutes)
+	r.isCleanupRoutineRunning = true
+}
+
 func (r *RouteTable) cleanupPendingRoutes() {
 	currentTime := r.config.Clock.NowMonotonic()
 	r.pendingMu.Lock()
 	defer r.pendingMu.Unlock()
 
-	for key, route := range r.pendingRoutes {
-		if route.isExpired(currentTime) {
-			delete(r.pendingRoutes, key)
-			route.releasePackets()
+	for {
+		item, ok := r.popPendingExpirationLocked()
+		if !ok {
+			break
 		}
+		route := r.pendingRoutes[item.key]
+		if !route.isExpired(currentTime) {
+			heap.Push(&r.pendingExpirations, item)
+			break
+		}
+		if routeTableVisitHook != nil {
+			routeTableVisitHook()
+		}
+		delete(r.pendingRoutes, item.key)
+		route.releasePackets()
 	}
 
 	if stopped := r.maybeStopCleanupRoutineLocked(); !stopped {
-		r.cleanupPendingRoutesTimer.Reset(DefaultCleanupInterval)
+		r.cleanupPendingRoutesTimer.Reset(r.nextCleanupIntervalLocked())
 	}
 }
 
@@ -352,8 +481,11 @@ func (r *RouteTable) GetRouteOrInsertPending(key stack.UnicastSourceAndMulticast
 		// https://github.com/torvalds/linux/blob/ae085d7f936/net/ipv4/ipmr.c#L1147
 		return GetRouteResult{}, false
 	}
-	pendingRoute.packets = append(pendingRoute.packets, pkt.Clone())
+	pendingRoute.packets = append(pendingRoute.packets, stack.CloneForUDPWrite(pkt))
 	r.pendingRoutes[key] = pendingRoute
+	if getRouteResultState == NoRouteFoundAndPendingInserted {
+		heap.Push(&r.pendingExpirations, pendingRouteExpiration{key: key, expiration: pendingRoute.expiration})
+	}
 
 	if !r.isCleanupRoutineRunning {
 		// The cleanup routine isn't running, but should be. Start it.
@@ -390,6 +522,7 @@ func (r *RouteTable) AddInstalledRoute(key stack.UnicastSourceAndMulticastDestin
 	r.pendingMu.Lock()
 	pendingRoute, ok := r.pendingRoutes[key]
 	delete(r.pendingRoutes, key)
+	r.removePendingExpirationsLocked(key)
 	// No need to reset the timer here. The cleanup routine is responsible for
 	// doing so.
 	_ = r.maybeStopCleanupRoutineLocked()

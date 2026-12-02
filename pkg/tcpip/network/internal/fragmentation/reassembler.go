@@ -15,7 +15,9 @@
 package fragmentation
 
 import (
+	"bytes"
 	"cmp"
+	"context"
 	"math"
 	"slices"
 
@@ -64,6 +66,37 @@ type reassembler struct {
 	holes []hole
 	// +checklocks:mu
 	filled int
+	// completed is set when a complete packet is constructed and prevents
+	// duplicate completions before release marks done.
+	// +checklocks:mu
+	completed bool
+	// returned is the completed packet saved while its owning Process call is
+	// outside the fragmentation lock.
+	// +checklocks:mu
+	returned *stack.PacketBuffer
+	// returnedRestoreClaimRequired allows only the restored Process call to
+	// claim returned. It is cleared after that claim or release.
+	// +checklocks:mu
+	returnedRestoreClaimRequired bool `state:"nosave"`
+	// completedMemConsumed is the final fragment charge that has not yet been
+	// added to the owning Fragmentation's memory total.
+	// +checklocks:mu
+	completedMemConsumed int
+	// completedStoredPkt is the final fragment whose packet and UDP write
+	// charges have not yet been added to the owning Fragmentation.
+	// +checklocks:mu
+	completedStoredPkt *stack.PacketBuffer
+	// completedFirst and completedLast are the final fragment's offset bounds.
+	// +checklocks:mu
+	completedFirst uint16
+	// +checklocks:mu
+	completedLast uint16
+	// completedMore is the final fragment's more-fragments flag.
+	// +checklocks:mu
+	completedMore bool
+	// completedProto is the final fragment's protocol value.
+	// +checklocks:mu
+	completedProto uint8
 	// +checklocks:mu
 	done      bool
 	createdAt tcpip.MonotonicTime
@@ -85,19 +118,73 @@ func newReassembler(id FragmentID, clock tcpip.Clock) *reassembler {
 	return r
 }
 
+// afterLoad makes a saved completed packet available to the restored Process
+// call without permitting live duplicate completions. It reconnects every saved
+// fragment parent release in merge order.
+func (r *reassembler) afterLoad(context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.completed && r.returned != nil {
+		r.returned.GSOOptions.UDPWriteForWrite().WriteResultRestoredCompleted = true
+		for i, h := range r.holes {
+			parent := h.pkt
+			if parent != nil && (parent.GSOOptions.UDPWriteForRead().WriteResult != nil || len(parent.GSOOptions.UDPWriteForRead().AdditionalWriteResults) != 0) {
+				if i != 0 {
+					parent.IncRef()
+				}
+				stack.RestoreUDPWriteParentRelease(r.returned, parent)
+			}
+		}
+	}
+	r.returnedRestoreClaimRequired = r.completed && r.returned != nil
+}
+
+// restoredCompletionClaimPending reports whether a restored Process still needs
+// to claim the completed packet.
+func (r *reassembler) restoredCompletionClaimPending() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.returnedRestoreClaimRequired && r.returned != nil
+}
+
+// restoredCompletionMatches reports whether pkt is the final fragment whose
+// completed reassembly was saved.
+//
+// +checklocks:r.mu
+func (r *reassembler) restoredCompletionMatches(first, last uint16, more bool, proto uint8, pkt *stack.PacketBuffer) bool {
+	if first != r.completedFirst || last != r.completedLast || more != r.completedMore || proto != r.completedProto {
+		return false
+	}
+	data := r.returned.Data().AsRange()
+	return int(last) < data.Size() && bytes.Equal(pkt.Data().AsRange().ToSlice(), data.SubRange(int(first)).Capped(int(last-first)+1).ToSlice())
+}
+
 // +checklocksexclude:r.mu
-func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *stack.PacketBuffer) (*stack.PacketBuffer, uint8, bool, int, error) {
+func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *stack.PacketBuffer) (*stack.PacketBuffer, uint8, bool, int, *stack.PacketBuffer, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.done {
-		// A concurrent goroutine might have already reassembled
-		// the packet and emptied the heap while this goroutine
-		// was waiting on the mutex. We don't have to do anything in this case.
-		return nil, 0, false, 0, nil
+		return nil, 0, false, 0, nil, nil
+	}
+	if r.completed && r.returnedRestoreClaimRequired {
+		if !r.restoredCompletionMatches(first, last, more, proto, pkt) {
+			return nil, 0, false, 0, nil, nil
+		}
+		resPkt := r.returned
+		r.returned = nil
+		r.returnedRestoreClaimRequired = false
+		return resPkt, r.proto, true /* done */, 0, nil, nil
+	}
+	if r.completed {
+		// A concurrent goroutine might have already constructed or reassembled
+		// the packet while this goroutine was waiting on the mutex. We don't
+		// have to do anything in this case.
+		return nil, 0, false, 0, nil, nil
 	}
 
 	var holeFound bool
 	var memConsumed int
+	var storedPkt *stack.PacketBuffer
 	for i := range r.holes {
 		currentHole := &r.holes[i]
 
@@ -117,12 +204,12 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
 		// https://github.com/torvalds/linux/blob/38525c6/net/ipv4/inet_fragment.c#L349
 		if first < currentHole.first || currentHole.last < last {
 			// Incoming fragment only partially fits in the free hole.
-			return nil, 0, false, 0, ErrFragmentOverlap
+			return nil, 0, false, 0, nil, ErrFragmentOverlap
 		}
 		if !more {
 			if !currentHole.final || currentHole.filled && currentHole.last != last {
 				// We have another final fragment, which does not perfectly overlap.
-				return nil, 0, false, 0, ErrFragmentConflict
+				return nil, 0, false, 0, nil, ErrFragmentConflict
 			}
 		}
 
@@ -138,9 +225,9 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
 		if currentHole.filled {
 			// Incoming fragment is a subset of an existing fragment.
 			if first != currentHole.first || last != currentHole.last {
-				return nil, 0, false, 0, ErrFragmentOverlap
+				return nil, 0, false, 0, nil, ErrFragmentOverlap
 			}
-			// Incoming fragment is a duplicate.
+			// Incoming fragment is an equal-range duplicate.
 			// Not dropping packet in case of duplicates.
 			continue
 		}
@@ -164,16 +251,17 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
 			})
 			currentHole.final = false
 		}
-		memConsumed = pkt.MemSize()
-		r.memSize += memConsumed
 		// Update the current hole to precisely match the incoming fragment.
 		r.holes[i] = hole{
 			first:  first,
 			last:   last,
 			filled: true,
 			final:  currentHole.final,
-			pkt:    pkt.Clone(),
+			pkt:    stack.CloneForUDPWrite(pkt),
 		}
+		storedPkt = r.holes[i].pkt
+		memConsumed = storedPkt.MemSize() + storedPkt.GSOOptions.UDPWriteForRead().WriteResultRetainedParentMemSize
+		r.memSize += memConsumed
 		r.filled++
 		// For IPv6, it is possible to have different Protocol values between
 		// fragments of a packet (because, unlike IPv4, the Protocol is not used to
@@ -187,30 +275,38 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
 			if r.pkt != nil {
 				r.pkt.DecRef()
 			}
-			r.pkt = pkt.Clone()
+			r.pkt = r.holes[i].pkt.IncRef()
 			r.proto = proto
 		}
 		break
 	}
 	if !holeFound {
 		// Incoming fragment is beyond end.
-		return nil, 0, false, 0, ErrFragmentConflict
+		return nil, 0, false, 0, nil, ErrFragmentConflict
 	}
 
 	// Check if all the holes have been filled and we are ready to reassemble.
 	if r.filled < len(r.holes) {
-		return nil, 0, false, memConsumed, nil
+		return nil, 0, false, memConsumed, storedPkt, nil
 	}
 
 	slices.SortFunc(r.holes, func(a, b hole) int {
 		return cmp.Compare(a.first, b.first)
 	})
 
-	resPkt := r.holes[0].pkt.Clone()
+	resPkt := stack.CloneForUDPWrite(r.holes[0].pkt)
 	for i := 1; i < len(r.holes); i++ {
 		stack.MergeFragment(resPkt, r.holes[i].pkt)
 	}
-	return resPkt, r.proto, true /* done */, memConsumed, nil
+	r.returned = resPkt
+	r.completedMemConsumed = memConsumed
+	r.completedStoredPkt = storedPkt
+	r.completedFirst = first
+	r.completedLast = last
+	r.completedMore = more
+	r.completedProto = proto
+	r.completed = true
+	return resPkt, r.proto, true /* done */, memConsumed, storedPkt, nil
 }
 
 // +checklocksexclude:r.mu

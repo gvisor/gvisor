@@ -76,6 +76,8 @@ type Endpoint struct {
 	ipv6TClass uint8
 	// +checklocks:mu
 	pmtud tcpip.PMTUDStrategy
+	// +checklocks:mu
+	ipv6Pmtud tcpip.PMTUDStrategy
 
 	// Lock ordering: mu > infoMu.
 	infoMu sync.RWMutex `state:"nosave"`
@@ -232,15 +234,107 @@ func (e *Endpoint) calculateTTL(route *stack.Route) uint8 {
 
 // WriteContext holds the context for a write.
 type WriteContext struct {
-	e     *Endpoint
-	route *stack.Route
-	ttl   uint8
-	tos   uint8
-	df    bool
+	e                              *Endpoint
+	route                          *stack.Route
+	ttl                            uint8
+	tos                            uint8
+	df                             bool
+	pmtudWant                      bool
+	ipv4DisallowLocalFragmentation bool
+	ipv4GSOAllowLocalFragmentation bool
+	ipv6AllowLocalFragmentation    bool
+	ipv6DisallowLocalFragmentation bool
+	deviceMTUNetProto              tcpip.NetworkProtocolNumber
+	deviceMTU                      uint32
+	deviceMTUNICID                 tcpip.NICID
+
+	// expOptVal is the experiment option value that WritePacket carries in
+	// each packet's network header, or 0 if it carries none.
+	expOptVal uint16
 }
 
 func (c *WriteContext) MTU() uint32 {
 	return c.route.MTU()
+}
+
+// FullMTU returns the selected route's full MTU.
+func (c *WriteContext) FullMTU() uint32 {
+	return c.route.FullMTU()
+}
+
+// ConfiguredMTU returns the full MTU supplied for the selected route.
+func (c *WriteContext) ConfiguredMTU() uint32 {
+	return c.route.ConfiguredMTU()
+}
+
+// HasConfiguredMTU reports whether the selected route has an explicitly
+// configured MTU.
+func (c *WriteContext) HasConfiguredMTU() bool {
+	return c.route.HasConfiguredMTU()
+}
+
+// PMTUDiscoveryWant reports whether the write uses IP_PMTUDISC_WANT.
+func (c *WriteContext) PMTUDiscoveryWant() bool {
+	return c.pmtudWant
+}
+
+// IPv4DontFragment reports whether the write sets the IPv4 DF flag.
+func (c *WriteContext) IPv4DontFragment() bool {
+	return c.df
+}
+
+// IPv4DisallowLocalFragmentation reports whether the write uses
+// IP_PMTUDISC_DO, PROBE or INTERFACE and prohibits local fragmentation.
+func (c *WriteContext) IPv4DisallowLocalFragmentation() bool {
+	return c.ipv4DisallowLocalFragmentation
+}
+
+// IPv4GSOAllowLocalFragmentation reports whether IPv4 UDP GSO permits local
+// fragmentation for this write.
+func (c *WriteContext) IPv4GSOAllowLocalFragmentation() bool {
+	return c.ipv4GSOAllowLocalFragmentation
+}
+
+// IPv6AllowLocalFragmentation reports whether the write permits source
+// fragmentation of IPv6 UDP segments.
+func (c *WriteContext) IPv6AllowLocalFragmentation() bool {
+	return c.ipv6AllowLocalFragmentation
+}
+
+// IPv6DisallowLocalFragmentation reports whether the write uses
+// IPV6_PMTUDISC_DO, PROBE, or INTERFACE and prohibits local fragmentation.
+func (c *WriteContext) IPv6DisallowLocalFragmentation() bool {
+	return c.ipv6DisallowLocalFragmentation
+}
+
+// UsesDeviceMTU reports whether writes through netProto use the outgoing
+// device's MTU.
+func (c *WriteContext) UsesDeviceMTU(netProto tcpip.NetworkProtocolNumber) bool {
+	return c.deviceMTUNetProto == netProto
+}
+
+// DeviceMTU returns the outgoing device's MTU captured for this write.
+func (c *WriteContext) DeviceMTU() uint32 {
+	return c.deviceMTU
+}
+
+// DeviceMTUNICID returns the outgoing NIC whose MTU was captured for this write.
+func (c *WriteContext) DeviceMTUNICID() tcpip.NICID {
+	return c.deviceMTUNICID
+}
+
+// ExperimentHeaderLength returns the length of the IPv4 option or IPv6
+// extension header that WritePacket adds to each packet to carry the
+// experiment option value, or 0 if it adds none. MTU does not leave room for
+// it.
+func (c *WriteContext) ExperimentHeaderLength() int {
+	if c.expOptVal == 0 {
+		return 0
+	}
+	if c.route.NetProto() == header.IPv6ProtocolNumber {
+		return header.IPv6ExperimentHdrLength
+	}
+	return header.IPv4OptionExperimentLength
 }
 
 // Release releases held resources.
@@ -318,12 +412,8 @@ func (c *WriteContext) newPacketBufferLocked(reserveHdrBytes int, data buffer.Bu
 	// This matches Linux behaviour:
 	// https://github.com/torvalds/linux/blob/38d741cb70b/include/net/sock.h#L2519
 	// https://github.com/torvalds/linux/blob/38d741cb70b/net/core/sock.c#L2588
-	var expOptVal uint16
-	if nic, err := c.e.stack.GetNICByID(c.route.OutgoingNIC()); err == nil && nic.GetExperimentIPOptionEnabled() {
-		expOptVal = c.e.ops.GetExperimentOptionValue()
-	}
-	if c.route.NetProto() == header.IPv6ProtocolNumber && expOptVal != 0 {
-		reserveHdrBytes += header.IPv6ExperimentHdrLength
+	if c.route.NetProto() == header.IPv6ProtocolNumber {
+		reserveHdrBytes += c.ExperimentHeaderLength()
 	}
 	pktSize := int64(reserveHdrBytes) + int64(data.Size())
 	e.sendBufferSizeInUse += pktSize
@@ -333,21 +423,36 @@ func (c *WriteContext) newPacketBufferLocked(reserveHdrBytes int, data buffer.Bu
 		Payload:            data,
 		Mark:               mark,
 		OnRelease: func() {
-			e.sendBufferSizeInUseMu.Lock()
-			if got := e.sendBufferSizeInUse; got < pktSize {
-				e.sendBufferSizeInUseMu.Unlock()
-				panic(fmt.Sprintf("e.sendBufferSizeInUse=(%d) < pktSize(=%d)", got, pktSize))
-			}
-			e.sendBufferSizeInUse -= pktSize
-			signal := e.hasSendSpaceRLocked()
-			e.sendBufferSizeInUseMu.Unlock()
-
-			// Let waiters know if we now have space in the send buffer.
-			if signal {
-				e.waiterQueue.Notify(waiter.WritableEvents)
-			}
+			e.releaseSendBufferCharge(pktSize)
 		},
 	})
+}
+
+// RestoreSendBufferCharge restores an in-flight send-buffer charge and returns
+// the function that releases it.
+func (e *Endpoint) RestoreSendBufferCharge(pktSize int64) func() {
+	e.sendBufferSizeInUseMu.Lock()
+	e.sendBufferSizeInUse += pktSize
+	e.sendBufferSizeInUseMu.Unlock()
+	return func() {
+		e.releaseSendBufferCharge(pktSize)
+	}
+}
+
+func (e *Endpoint) releaseSendBufferCharge(pktSize int64) {
+	e.sendBufferSizeInUseMu.Lock()
+	if got := e.sendBufferSizeInUse; got < pktSize {
+		e.sendBufferSizeInUseMu.Unlock()
+		panic(fmt.Sprintf("e.sendBufferSizeInUse=(%d) < pktSize(=%d)", got, pktSize))
+	}
+	e.sendBufferSizeInUse -= pktSize
+	signal := e.hasSendSpaceRLocked()
+	e.sendBufferSizeInUseMu.Unlock()
+
+	// Let waiters know if we now have space in the send buffer.
+	if signal {
+		e.waiterQueue.Notify(waiter.WritableEvents)
+	}
 }
 
 // WritePacket attempts to write the packet.
@@ -356,22 +461,27 @@ func (c *WriteContext) WritePacket(pkt *stack.PacketBuffer, headerIncluded bool)
 	pkt.Owner = c.e.owner
 	c.e.mu.RUnlock()
 
-	if headerIncluded {
-		return c.route.WriteHeaderIncludedPacket(pkt)
-	}
-
-	var expOptVal uint16
-	if nic, err := c.e.stack.GetNICByID(c.route.OutgoingNIC()); err == nil && nic.GetExperimentIPOptionEnabled() {
-		expOptVal = c.e.ops.GetExperimentOptionValue()
-	}
-
-	err := c.route.WritePacket(stack.NetworkHeaderParams{
+	params := stack.NetworkHeaderParams{
 		Protocol:              c.e.transProto,
 		TTL:                   c.ttl,
 		TOS:                   c.tos,
 		DF:                    c.df,
-		ExperimentOptionValue: expOptVal,
-	}, pkt)
+		ExperimentOptionValue: c.expOptVal,
+		UseDeviceMTU:          c.UsesDeviceMTU(c.route.NetProto()),
+		DeviceMTU:             c.deviceMTU,
+		DeviceMTUNICID:        c.deviceMTUNICID,
+	}
+	if headerIncluded {
+		return c.route.WriteHeaderIncludedPacket(params, pkt)
+	}
+
+	err := c.route.WritePacket(params, pkt)
+	if err == nil {
+		if result := pkt.GSOOptions.UDPWriteForRead().WriteResult; result != nil {
+			stats := c.e.stack.Stats()
+			result.Submitted(&stats.UDP)
+		}
+	}
 
 	if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
 		var recvErr bool
@@ -420,8 +530,51 @@ func (e *Endpoint) hasSendSpaceRLocked() bool {
 	return e.ops.GetSendBufferSize() > e.sendBufferSizeInUse
 }
 
+func (e *Endpoint) refreshConnectedRouteAndThen(nicID tcpip.NICID, f func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error) tcpip.Error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.State() != transport.DatagramEndpointStateConnected || e.connectedRoute.RouteGeneration() == e.stack.RouteGeneration() {
+		return nil
+	}
+	info := e.Info()
+	localAddr := info.ID.LocalAddress
+	if !e.wasBound {
+		localAddr = tcpip.Address{}
+	}
+	route, refreshedNICID, err := e.connectRouteWithFallbackRLocked(nicID, localAddr, localAddr, tcpip.FullAddress{Addr: info.ID.RemoteAddress}, e.effectiveNetProto)
+	if err != nil && !e.wasBound {
+		route, refreshedNICID, err = e.connectRouteWithFallbackRLocked(nicID, tcpip.Address{}, tcpip.Address{}, tcpip.FullAddress{Addr: info.ID.RemoteAddress}, e.effectiveNetProto)
+	}
+	if err != nil {
+		return err
+	}
+	nextInfo := info
+	if !e.wasBound {
+		// Automatically selected transport identities follow the refreshed route.
+		nextInfo.ID.LocalAddress = route.LocalAddress()
+	}
+	nextInfo.RegisterNICID = refreshedNICID
+	if f != nil {
+		if err := f(route.NetProto(), info.ID, nextInfo.ID); err != nil {
+			route.Release()
+			return err
+		}
+	}
+	previousRoute := e.connectedRoute
+	e.connectedRoute = route
+	e.setInfo(nextInfo)
+	previousRoute.Release()
+	return nil
+}
+
 // AcquireContextForWrite acquires a WriteContext.
 func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext, tcpip.Error) {
+	return e.AcquireContextForWriteAndThen(opts, nil)
+}
+
+// AcquireContextForWriteAndThen acquires a WriteContext and calls f before a
+// stale connected route's transport identity is replaced.
+func (e *Endpoint) AcquireContextForWriteAndThen(opts tcpip.WriteOptions, f func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error) (WriteContext, tcpip.Error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
@@ -439,6 +592,33 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 	}
 
 	ipv6PktInfoValid := e.effectiveNetProto == header.IPv6ProtocolNumber && opts.ControlMessages.HasIPv6PacketInfo
+	explicitTo := opts.To
+	if explicitTo != nil {
+		if to, _, err := e.checkV4Mapped(*explicitTo, false /* bind */); err == nil {
+			explicitTo = &to
+		}
+	}
+	explicitConnectedDestination := explicitTo != nil && e.State() == transport.DatagramEndpointStateConnected && explicitTo.Addr == e.connectedRoute.RemoteAddress()
+	explicitDestinationUsesDifferentNIC := explicitConnectedDestination && explicitTo.NIC != 0 && explicitTo.NIC != e.Info().RegisterNICID
+	if (opts.To == nil || explicitConnectedDestination) && !explicitDestinationUsesDifferentNIC && e.State() == transport.DatagramEndpointStateConnected && !ipv6PktInfoValid && e.connectedRoute.RouteGeneration() != e.stack.RouteGeneration() {
+		refreshNIC := tcpip.NICID(e.ops.GetBindToDevice())
+		if refreshNIC == 0 {
+			refreshNIC = e.Info().RegisterNICID
+		}
+		e.mu.RUnlock()
+		err := e.refreshConnectedRouteAndThen(refreshNIC, f)
+		e.mu.RLock()
+		if err != nil {
+			return WriteContext{}, err
+		}
+		if e.State() == transport.DatagramEndpointStateClosed {
+			return WriteContext{}, &tcpip.ErrInvalidEndpointState{}
+		}
+		if e.writeShutdown {
+			return WriteContext{}, &tcpip.ErrClosedForSend{}
+		}
+		ipv6PktInfoValid = e.effectiveNetProto == header.IPv6ProtocolNumber && opts.ControlMessages.HasIPv6PacketInfo
+	}
 
 	route := e.connectedRoute
 	to := opts.To
@@ -544,7 +724,13 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 			return WriteContext{}, err
 		}
 
-		route, _, err = e.connectRouteRLocked(nicID, localAddr, dst, netProto)
+		// Temporary routes without transport registration select their own source.
+		// Registered transports preserve the connected source for reply demux.
+		fallbackLocalAddr := e.Info().ID.LocalAddress
+		if explicitDestinationUsesDifferentNIC && !e.wasBound && f == nil {
+			fallbackLocalAddr = tcpip.Address{}
+		}
+		route, _, err = e.connectRouteWithFallbackRLocked(nicID, localAddr, fallbackLocalAddr, dst, netProto)
 		if err != nil {
 			return WriteContext{}, err
 		}
@@ -577,27 +763,56 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 	}
 
 	// Set the DF (Don't Fragment) bit based on the PMTUD strategy,
-	// matching TCP behavior in connect.go.
-	// Note: In gVisor, WANT and DO are treated identically (both set DF).
-	// Linux kernel differentiates them (WANT allows local fragmentation,
-	// DO returns EMSGSIZE), but gVisor's IPv4 layer always allows local
-	// fragmentation for locally-generated packets regardless of DF
-	// (see gvisor.dev/issue/5919).
+	// matching TCP behavior in connect.go. DO sets DF and WANT sets DF unless
+	// the route MTU is locked. WANT permits local fragmentation. DO, PROBE and
+	// INTERFACE reject local fragmentation when the selected MTU is too small.
+	// UDP GSO uses pmtudWant when it creates IPv4 segments.
 	//
-	// PROBE also sets DF, matching Linux ip_dont_fragment(). In Linux,
-	// PROBE differs from DO only in that it ignores incoming ICMP
-	// "Fragmentation Needed" messages (i.e. does not update the cached
-	// route PMTU). Since gVisor does not implement ICMP-based PMTU
-	// feedback for transport sockets, PROBE and DO are functionally
-	// equivalent here.
-	df := e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe
+	// PROBE also sets DF. UDP GSO uses the outgoing device MTU for PROBE,
+	// INTERFACE and OMIT and the selected route MTU for DO. IPv6 WANT, DONT
+	// and OMIT permit local fragmentation. Other transport behavior matches
+	// DO because gVisor does not implement ICMP-based PMTU feedback.
+	pmtud := e.pmtud
+	if route.NetProto() == header.IPv6ProtocolNumber {
+		pmtud = e.ipv6Pmtud
+	}
+	df := pmtud == tcpip.PMTUDiscoveryWant || pmtud == tcpip.PMTUDiscoveryDo || pmtud == tcpip.PMTUDiscoveryProbe
+	if pmtud == tcpip.PMTUDiscoveryWant && route.HasLockedMTU() {
+		df = false
+	}
+
+	// Read the experiment option value once so that every packet of the write
+	// is checked, reserved and sent with the same header.
+	var expOptVal uint16
+	if nic, err := e.stack.GetNICByID(route.OutgoingNIC()); err == nil && nic.GetExperimentIPOptionEnabled() {
+		expOptVal = e.ops.GetExperimentOptionValue()
+	}
+	var deviceMTUNetProto tcpip.NetworkProtocolNumber
+	var deviceMTU uint32
+	var deviceMTUNICID tcpip.NICID
+	if pmtud >= tcpip.PMTUDiscoveryProbe {
+		deviceMTUNetProto = route.NetProto()
+		deviceMTUNICID = route.OutgoingNIC()
+		if nic, err := e.stack.GetNICByID(route.OutgoingNIC()); err == nil {
+			deviceMTU = nic.MTU()
+		}
+	}
 
 	return WriteContext{
-		e:     e,
-		route: route,
-		ttl:   ttl,
-		tos:   tos,
-		df:    df,
+		e:                              e,
+		route:                          route,
+		ttl:                            ttl,
+		tos:                            tos,
+		df:                             df,
+		pmtudWant:                      pmtud == tcpip.PMTUDiscoveryWant,
+		ipv4DisallowLocalFragmentation: route.NetProto() == header.IPv4ProtocolNumber && (pmtud == tcpip.PMTUDiscoveryDo || pmtud == tcpip.PMTUDiscoveryProbe || pmtud == tcpip.PMTUDiscoveryInterface),
+		ipv4GSOAllowLocalFragmentation: route.NetProto() == header.IPv4ProtocolNumber && pmtud != tcpip.PMTUDiscoveryDo && pmtud != tcpip.PMTUDiscoveryProbe,
+		ipv6AllowLocalFragmentation:    route.NetProto() == header.IPv6ProtocolNumber && (pmtud == tcpip.PMTUDiscoveryWant || pmtud == tcpip.PMTUDiscoveryDont || pmtud == tcpip.PMTUDiscoveryOmit),
+		ipv6DisallowLocalFragmentation: route.NetProto() == header.IPv6ProtocolNumber && (pmtud == tcpip.PMTUDiscoveryDo || pmtud == tcpip.PMTUDiscoveryProbe || pmtud == tcpip.PMTUDiscoveryInterface),
+		deviceMTUNetProto:              deviceMTUNetProto,
+		deviceMTU:                      deviceMTU,
+		deviceMTUNICID:                 deviceMTUNICID,
+		expOptVal:                      expOptVal,
 	}, nil
 }
 
@@ -633,8 +848,19 @@ func (e *Endpoint) Disconnect() {
 //
 // +checklocksread:e.mu
 func (e *Endpoint) connectRouteRLocked(nicID tcpip.NICID, localAddr tcpip.Address, addr tcpip.FullAddress, netProto tcpip.NetworkProtocolNumber) (*stack.Route, tcpip.NICID, tcpip.Error) {
+	return e.connectRouteWithFallbackRLocked(nicID, localAddr, e.Info().ID.LocalAddress, addr, netProto)
+}
+
+// connectRouteWithFallbackRLocked establishes a route like connectRouteRLocked
+// but uses fallbackLocalAddr when localAddr is unspecified.
+//
+// +checklocksread:e.mu
+func (e *Endpoint) connectRouteWithFallbackRLocked(nicID tcpip.NICID, localAddr tcpip.Address, fallbackLocalAddr tcpip.Address, addr tcpip.FullAddress, netProto tcpip.NetworkProtocolNumber) (*stack.Route, tcpip.NICID, tcpip.Error) {
+	if e.isBroadcastOrMulticast(nicID, netProto, localAddr) {
+		localAddr = tcpip.Address{}
+	}
 	if localAddr.BitLen() == 0 {
-		localAddr = e.Info().ID.LocalAddress
+		localAddr = fallbackLocalAddr
 		if e.isBroadcastOrMulticast(nicID, netProto, localAddr) {
 			// A packet can only originate from a unicast address (i.e., an interface).
 			localAddr = tcpip.Address{}
@@ -864,17 +1090,17 @@ func (e *Endpoint) GetRemoteAddress() (tcpip.FullAddress, bool) {
 // SetSockOptInt sets the socket option.
 func (e *Endpoint) SetSockOptInt(opt tcpip.SockOptInt, v int) tcpip.Error {
 	switch opt {
-	case tcpip.MTUDiscoverOption:
-		// Store PMTU discovery settings. The DF bit on outgoing
-		// packets is set accordingly in AcquireContextForWrite.
-		// PROBE is accepted alongside DO/WANT/DONT. In Linux,
-		// PROBE sets DF but ignores ICMP-based PMTU updates;
-		// since gVisor lacks ICMP PMTU feedback, it behaves
-		// identically to DO.
+	case tcpip.MTUDiscoverOption, tcpip.IPv6MTUDiscoverOption:
+		// Store PMTU discovery settings and the family that supplied them. The
+		// DF bit on outgoing packets is set accordingly in AcquireContextForWrite.
 		switch tcpip.PMTUDStrategy(v) {
-		case tcpip.PMTUDiscoveryWant, tcpip.PMTUDiscoveryDont, tcpip.PMTUDiscoveryDo, tcpip.PMTUDiscoveryProbe:
+		case tcpip.PMTUDiscoveryWant, tcpip.PMTUDiscoveryDont, tcpip.PMTUDiscoveryDo, tcpip.PMTUDiscoveryProbe, tcpip.PMTUDiscoveryInterface, tcpip.PMTUDiscoveryOmit:
 			e.mu.Lock()
-			e.pmtud = tcpip.PMTUDStrategy(v)
+			if opt == tcpip.IPv6MTUDiscoverOption {
+				e.ipv6Pmtud = tcpip.PMTUDStrategy(v)
+			} else {
+				e.pmtud = tcpip.PMTUDStrategy(v)
+			}
 			e.mu.Unlock()
 		default:
 			return &tcpip.ErrNotSupported{}
@@ -933,6 +1159,12 @@ func (e *Endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 	case tcpip.MTUDiscoverOption:
 		e.mu.Lock()
 		v := int(e.pmtud)
+		e.mu.Unlock()
+		return v, nil
+
+	case tcpip.IPv6MTUDiscoverOption:
+		e.mu.Lock()
+		v := int(e.ipv6Pmtud)
 		e.mu.Unlock()
 		return v, nil
 

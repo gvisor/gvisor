@@ -538,7 +538,7 @@ func (e *endpoint) sendICMPEchoReply(replyData *buffer.View, ipHdr header.IPv4, 
 		panic("expected to parse ICMPv4 header we just created")
 	}
 
-	if err := outgoingEP.writePacket(r, replyPkt); err != nil {
+	if err := outgoingEP.writePacket(r, replyPkt, stack.NetworkHeaderParams{}); err != nil {
 		sent.dropped.Increment()
 		return
 	}

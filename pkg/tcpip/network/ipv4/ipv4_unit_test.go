@@ -52,6 +52,160 @@ func calculateZeroChecksumUDPPayload(r *stack.Route, srcPort, dstPort uint16, pa
 	return payload
 }
 
+func TestConfiguredMTUBelowIPv4HeaderRejectsHeaderOnlyPacket(t *testing.T) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{NewProtocol}})
+	defer s.Destroy()
+	link := testutil.NewMockLinkEndpoint(1500, nil, math.MaxInt32)
+	if err := s.CreateNIC(1, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	src := tcpip.AddrFrom4([4]byte{16, 0, 0, 1})
+	dst := tcpip.AddrFrom4([4]byte{16, 0, 0, 2})
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ProtocolNumber, AddressWithPrefix: src.WithPrefix()}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: dst.WithPrefix().Subnet(), NIC: 1, MTU: header.IPv4MinimumSize - 1}})
+	r, err := s.FindRoute(1, src, dst, ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	defer r.Release()
+	ipBytes := make([]byte, header.IPv4MinimumSize)
+	header.IPv4(ipBytes).Encode(&header.IPv4Fields{
+		TotalLength: header.IPv4MinimumSize,
+		TTL:         64,
+		Protocol:    99,
+		SrcAddr:     src,
+		DstAddr:     dst,
+	})
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(ipBytes)})
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = 99
+	outgoingErrorsBefore := s.Stats().IP.OutgoingPacketErrors.Value()
+	if err := r.WriteHeaderIncludedPacket(stack.NetworkHeaderParams{}, pkt); err == nil {
+		t.Fatal("WriteHeaderIncludedPacket emitted a header-only packet exceeding configured MTU 19")
+	} else if _, ok := err.(*tcpip.ErrMessageTooLong); !ok {
+		t.Fatalf("WriteHeaderIncludedPacket error = %T %v, want ErrMessageTooLong", err, err)
+	}
+	if got := len(link.WrittenPackets); got != 0 {
+		t.Fatalf("link writes = %d, want 0", got)
+	}
+	if got := s.Stats().IP.OutgoingPacketErrors.Value() - outgoingErrorsBefore; got != 1 {
+		t.Errorf("OutgoingPacketErrors delta = %d, want 1", got)
+	}
+}
+
+func TestHeaderIncludedBelowIPv4MinimumMTURejectsPacket(t *testing.T) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{NewProtocol}})
+	defer s.Destroy()
+	link := testutil.NewMockLinkEndpoint(header.IPv4MinimumMTU-1, nil, math.MaxInt32)
+	if err := s.CreateNIC(1, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	src := tcpip.AddrFrom4([4]byte{16, 0, 0, 1})
+	dst := tcpip.AddrFrom4([4]byte{16, 0, 0, 2})
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ProtocolNumber, AddressWithPrefix: src.WithPrefix()}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: dst.WithPrefix().Subnet(), NIC: 1}})
+	r, err := s.FindRoute(1, src, dst, ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	defer r.Release()
+	ipBytes := make([]byte, header.IPv4MinimumSize)
+	header.IPv4(ipBytes).Encode(&header.IPv4Fields{
+		TotalLength: header.IPv4MinimumSize,
+		TTL:         64,
+		Protocol:    99,
+		SrcAddr:     src,
+		DstAddr:     dst,
+	})
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(ipBytes)})
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = 99
+	if err := r.WriteHeaderIncludedPacket(stack.NetworkHeaderParams{}, pkt); err == nil {
+		t.Fatal("WriteHeaderIncludedPacket emitted a packet below the IPv4 minimum MTU")
+	} else if _, ok := err.(*tcpip.ErrInvalidEndpointState); !ok {
+		t.Fatalf("WriteHeaderIncludedPacket error = %T %v, want ErrInvalidEndpointState", err, err)
+	}
+	if got := len(link.WrittenPackets); got != 0 {
+		t.Fatalf("link writes = %d, want 0", got)
+	}
+}
+
+func TestPacketLoopUsesFinalRouteForGSODF(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		nicMTU           uint32
+		initialFragment  bool
+		wantDontFragment bool
+	}{
+		{name: "smallerFinalRoute", nicMTU: 1500, initialFragment: false, wantDontFragment: false},
+		{name: "largerFinalRoute", nicMTU: 3000, initialFragment: true, wantDontFragment: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+				HandleLocal:        true,
+			})
+			defer s.Destroy()
+			link := testutil.NewMockLinkEndpoint(test.nicMTU, nil, math.MaxInt32)
+			if err := s.CreateNIC(1, link); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+			local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+			if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ProtocolNumber, AddressWithPrefix: local.WithPrefix()}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: local.WithPrefix().Subnet(), NIC: 1}})
+			r, err := s.FindRoute(1, local, local, ProtocolNumber, false)
+			if err != nil {
+				t.Fatalf("FindRoute: %v", err)
+			}
+			defer r.Release()
+			if r.Loop()&stack.PacketLoop == 0 {
+				t.Fatal("test route is not PacketLoop")
+			}
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
+				Payload:            buffer.MakeWithData(make([]byte, 2800)),
+			})
+			defer pkt.DecRef()
+			pkt.TransportProtocolNumber = header.UDPProtocolNumber
+			header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize)).Encode(&header.UDPFields{Length: 2808})
+			var initialFlags uint8
+			if !test.initialFragment {
+				initialFlags = header.IPv4FlagDontFragment
+			}
+			header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize)).Encode(&header.IPv4Fields{
+				TotalLength: 2820,
+				TTL:         64,
+				Protocol:    uint8(header.UDPProtocolNumber),
+				SrcAddr:     local,
+				DstAddr:     local,
+				Flags:       initialFlags,
+			})
+			pkt.GSOOptions.Type = stack.GSOGvisor
+			pkt.GSOOptions.MSS = 1400
+			pkt.GSOOptions.UDPWriteForWrite().IPv4PMTUDiscoveryWant = true
+			pkt.GSOOptions.UDPWriteForWrite().IPv4FragmentSegments = test.initialFragment
+			networkEP, err := s.GetNetworkEndpoint(1, ProtocolNumber)
+			if err != nil {
+				t.Fatalf("GetNetworkEndpoint: %v", err)
+			}
+			if err := networkEP.(*endpoint).writePacketPostRouting(r, pkt, false, stack.NetworkHeaderParams{}); err != nil {
+				t.Fatalf("writePacketPostRouting: %v", err)
+			}
+			gotDF := header.IPv4(pkt.NetworkHeader().Slice()).Flags()&header.IPv4FlagDontFragment != 0
+			if gotDF != test.wantDontFragment {
+				t.Errorf("PacketLoop DF = %t, want %t for final NIC MTU %d", gotDF, test.wantDontFragment, test.nicMTU)
+			}
+		})
+	}
+}
+
 func TestRecalculateChecksum(t *testing.T) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{NewProtocol},
@@ -293,5 +447,44 @@ func TestRecalculateChecksum(t *testing.T) {
 				t.Errorf("got checksum = 0x%04x, want 0x%04x", gotChecksum, test.wantChecksum)
 			}
 		})
+	}
+}
+
+func TestUDPOutgoingPacketErrorReportsEveryWriteOwner(t *testing.T) {
+	e := &endpoint{}
+	var global tcpip.IPStats
+	e.stats.localStats.IP.OutgoingPacketErrors = &tcpip.StatCounter{}
+	global.OutgoingPacketErrors = &tcpip.StatCounter{}
+	e.stats.ip.Init(&e.stats.localStats.IP, &global)
+	first := stack.NewUDPWriteResult()
+	second := stack.NewUDPWriteResult()
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
+		Payload:            buffer.MakeWithData(make([]byte, 100)),
+	})
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	pkt.TransportHeader().Push(header.UDPMinimumSize)
+	pkt.NetworkHeader().Push(header.IPv4MinimumSize)
+	header.IPv4(pkt.NetworkHeader().Slice()).SetFlagsFragmentOffset(header.IPv4FlagDontFragment, 0)
+	pkt.GSOOptions = stack.GSO{
+		Type: stack.GSOGvisor, MSS: 100,
+		UDPWrite: &stack.UDPWriteGSO{
+			EgressMTU: 60, WriteResult: first, AdditionalWriteResults: []*stack.UDPWriteResult{second},
+		},
+	}
+	for i := 0; i < 2; i++ {
+		if err := e.CheckUDPPacketMTU(pkt); err == nil {
+			t.Fatal("CheckUDPPacketMTU succeeded, want EMSGSIZE")
+		}
+	}
+	if got := e.stats.localStats.IP.OutgoingPacketErrors.Value(); got != 2 {
+		t.Errorf("local OutgoingPacketErrors = %d, want 2, one per write", got)
+	}
+	if got := global.OutgoingPacketErrors.Value(); got != 2 {
+		t.Errorf("global OutgoingPacketErrors = %d, want 2, one per write", got)
+	}
+	if !first.OutgoingPacketErrorReported.Load() || !second.OutgoingPacketErrorReported.Load() {
+		t.Errorf("reported flags = (%t, %t), want (true, true)", first.OutgoingPacketErrorReported.Load(), second.OutgoingPacketErrorReported.Load())
 	}
 }

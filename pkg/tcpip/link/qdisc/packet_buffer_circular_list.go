@@ -15,11 +15,14 @@
 // Package qdisc provides shared building blocks used by queueing disciplines.
 package qdisc
 
-import "gvisor.dev/gvisor/pkg/tcpip/stack"
+import (
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+)
 
-// PacketBufferCircularList is a slice-backed circular list. All operations are
-// O(1) unless otherwise noted. It only allocates once, during the call to
-// Init().
+// PacketBufferCircularList is a slice-backed circular list. Operations are
+// O(1) unless otherwise noted. Initialization allocates the backing slice,
+// and Packets allocates a result slice.
 //
 // Users should call Init() before using PacketBufferCircularList.
 //
@@ -47,6 +50,23 @@ func (pl *PacketBufferCircularList) Length() int {
 //go:nosplit
 func (pl *PacketBufferCircularList) HasSpace() bool {
 	return pl.size < len(pl.pbs)
+}
+
+// HasSpaceForPacket returns whether pl has space and pkt's current independent
+// storage, original writes, and ancestors retain no more than 128 maximum-sized
+// UDP packets and packet buffers.
+// It runs in O(n) time over retained UDP write results.
+//
+//go:nosplit
+func (pl *PacketBufferCircularList) HasSpaceForPacket(pkt *stack.PacketBuffer) bool {
+	const maxRetainedMemSize = int64(128 * (header.UDPMaximumPacketSize + stack.PacketBufferStructSize))
+	retainedMemSize := int64(stack.UDPWriteCurrentMemSize(pkt)) + int64(pkt.GSOOptions.UDPWriteForRead().WriteResultRetainedParentMemSize)
+	stack.ForEachUDPWriteResult(pkt, func(result *stack.UDPWriteResult) {
+		if result.SendBufferCharge > 0 {
+			retainedMemSize += result.SendBufferCharge
+		}
+	})
+	return pl.HasSpace() && retainedMemSize <= maxRetainedMemSize
 }
 
 // IsEmpty returns whether the list is empty.
@@ -95,14 +115,24 @@ func (pl *PacketBufferCircularList) RemoveFront() *stack.PacketBuffer {
 	return ret
 }
 
+// Packets returns owning references to all packets in queue order. The caller
+// must release each reference. It runs in O(n) time and allocates a result slice.
+func (pl *PacketBufferCircularList) Packets() []*stack.PacketBuffer {
+	packets := make([]*stack.PacketBuffer, pl.size)
+	for i := 0; i < pl.size; i++ {
+		packets[i] = pl.pbs[(pl.head+i)%len(pl.pbs)].IncRef()
+	}
+	return packets
+}
+
 // DecRef decreases the reference count on each stack.PacketBuffer stored in
-// the list.
+// the list and empties the list.
 //
 // NOTE: runs in O(n) time.
 //
 //go:nosplit
 func (pl *PacketBufferCircularList) DecRef() {
-	for i := 0; i < pl.size; i++ {
-		pl.pbs[(pl.head+i)%len(pl.pbs)].DecRef()
+	for !pl.IsEmpty() {
+		pl.RemoveFront().DecRef()
 	}
 }

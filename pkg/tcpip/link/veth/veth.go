@@ -16,6 +16,11 @@
 package veth
 
 import (
+	"context"
+	"errors"
+	"sync"
+
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -23,6 +28,10 @@ import (
 
 // DefaultBacklogSize is the default size of a veth device's buffer.
 const DefaultBacklogSize = 1000
+
+var writePacketsDeliveryRetainedForTest func()
+var writePacketsDeliveryStartForTest func()
+var validateCheckpointForTest func()
 
 var _ stack.LinkEndpoint = (*Endpoint)(nil)
 var _ stack.GSOEndpoint = (*Endpoint)(nil)
@@ -34,12 +43,45 @@ type veth struct {
 	// +checklocks:mu
 	closed bool
 
-	backlogQueue chan vethPacket `state:"nosave"`
+	backlogQueue     chan vethPacket `state:"nosave"`
+	backlogQueueSize uint32
+	// outstandingDeliveryCount counts queued writes and deliveries that have not
+	// released their final packet reference.
+	outstandingDeliveryCount atomicbitops.Int64 `state:"nosave"`
+
+	// checkpointGenerations tracks independent checkpoint write-gate owners.
+	// An empty map leaves writes ungated.
+	checkpointGenerations sync.Map `state:"nosave"`
 
 	// +checklocks:mu
 	mtu uint32
 
 	endpoints [2]Endpoint
+}
+
+// addCheckpointGeneration installs generation and reports whether generation is
+// nonzero. Independent generations may be active together.
+func (v *veth) addCheckpointGeneration(generation uint64) bool {
+	if generation == 0 {
+		return false
+	}
+	v.checkpointGenerations.Store(generation, generation)
+	return true
+}
+
+// removeCheckpointGeneration releases only generation's write gate.
+func (v *veth) removeCheckpointGeneration(generation uint64) {
+	v.checkpointGenerations.Delete(generation)
+}
+
+// checkpointWritesBlocked reports whether any checkpoint generation is active.
+func (v *veth) checkpointWritesBlocked() bool {
+	blocked := false
+	v.checkpointGenerations.Range(func(_, _ any) bool {
+		blocked = true
+		return false
+	})
+	return blocked
 }
 
 // close shuts down both endpoints, invoking close callbacks after unlocking.
@@ -96,11 +138,64 @@ type Endpoint struct {
 	onCloseAction func() `state:"nosave"`
 }
 
+// ValidateCheckpoint implements stack.CheckpointValidator.
+func (e *Endpoint) ValidateCheckpoint(generation uint64) error {
+	if generation == 0 {
+		return errors.New("invalid checkpoint generation")
+	}
+	if !e.veth.addCheckpointGeneration(generation) {
+		return errors.New("veth checkpoint is already in progress")
+	}
+	e.veth.mu.RLock()
+	defer e.veth.mu.RUnlock()
+	if len(e.veth.backlogQueue) != 0 || e.veth.outstandingDeliveryCount.Load() != 0 {
+		e.veth.removeCheckpointGeneration(generation)
+		return errors.New("veth backlog is not serializable")
+	}
+	if hook := validateCheckpointForTest; hook != nil {
+		hook()
+	}
+	return nil
+}
+
+// ResumeCheckpoint implements stack.CheckpointValidator.
+func (e *Endpoint) ResumeCheckpoint(generation uint64) {
+	e.veth.removeCheckpointGeneration(generation)
+}
+
+// startDelivery delivers queued packets until the backlog closes.
+func (v *veth) startDelivery() {
+	go func() {
+		for t := range v.backlogQueue {
+			t.e.InjectInbound(t.protocol, t.pkt)
+			t.pkt.DecRef()
+			v.outstandingDeliveryCount.Add(-1)
+		}
+	}()
+}
+
+// afterLoad reconstructs the backlog and its delivery worker.
+func (v *veth) afterLoad(context.Context) {
+	backlogQueueSize := v.backlogQueueSize
+	if backlogQueueSize == 0 {
+		backlogQueueSize = DefaultBacklogSize
+	}
+	v.backlogQueue = make(chan vethPacket, backlogQueueSize)
+	v.startDelivery()
+	v.mu.Lock()
+	closed := v.closed
+	v.mu.Unlock()
+	if closed {
+		close(v.backlogQueue)
+	}
+}
+
 // NewPair creates a new veth pair.
 func NewPair(mtu, backlogQueueSize uint32) (*Endpoint, *Endpoint) {
 	veth := veth{
-		backlogQueue: make(chan vethPacket, backlogQueueSize),
-		mtu:          mtu,
+		backlogQueue:     make(chan vethPacket, backlogQueueSize),
+		backlogQueueSize: backlogQueueSize,
+		mtu:              mtu,
 		endpoints: [2]Endpoint{
 			{
 				linkAddr: tcpip.GetRandMacAddr(),
@@ -116,13 +211,7 @@ func NewPair(mtu, backlogQueueSize uint32) (*Endpoint, *Endpoint) {
 	b.peer = a
 	a.veth = &veth
 	b.veth = &veth
-	go func() {
-		for t := range veth.backlogQueue {
-			t.e.InjectInbound(t.protocol, t.pkt)
-			t.pkt.DecRef()
-		}
-
-	}()
+	veth.startDelivery()
 	return a, b
 }
 
@@ -188,7 +277,7 @@ func (e *Endpoint) SetMTU(mtu uint32) {
 
 // Capabilities implements stack.LinkEndpoint.Capabilities.
 func (e *Endpoint) Capabilities() stack.LinkEndpointCapabilities {
-	return stack.CapabilityRXChecksumOffload | stack.CapabilitySaveRestore | stack.CapabilityTXChecksumOffload
+	return stack.CapabilityRXChecksumOffload | stack.CapabilitySaveRestore | stack.CapabilityTXChecksumOffload | stack.CapabilityDetachUDPWriteCharge
 }
 
 // GSOMaxSize implements stack.GSOEndpoint.
@@ -230,19 +319,27 @@ func (e *Endpoint) SetLinkAddress(addr tcpip.LinkAddress) {
 //
 // +checklocksexclude:e.veth.mu
 func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	e.veth.outstandingDeliveryCount.Add(1)
+	defer e.veth.outstandingDeliveryCount.Add(-1)
 	e.veth.mu.RLock()
 	defer e.veth.mu.RUnlock()
 
+	if hook := writePacketsDeliveryStartForTest; hook != nil {
+		hook()
+	}
 	if e.veth.closed {
 		return 0, nil
+	}
+	if e.veth.checkpointWritesBlocked() {
+		return 0, &tcpip.ErrWouldBlock{}
 	}
 
 	n := 0
 	for _, pkt := range pkts.AsSlice() {
-		// In order to properly loop back to the inbound side we must create a
-		// fresh packet that only contains the underlying payload with no headers
-		// or struct fields set. We must deep clone the payload to avoid
-		// two goroutines writing to the same buffer.
+		// Create a fresh packet with the underlying payload and no headers.
+		// Preserve transport checksum suppression, the transport protocol and UDP
+		// write metadata. Deep clone the payload to avoid two goroutines writing
+		// to the same buffer.
 		//
 		// TODO(b/240580913): Remove this once IP headers use reference counted
 		// views instead of raw byte slices.
@@ -250,7 +347,18 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: payload.DeepClone(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+		if pkt.TransportProtocolNumber == header.UDPProtocolNumber && (pkt.GSOOptions.UDPWriteForRead().WriteResult != nil || len(pkt.GSOOptions.UDPWriteForRead().AdditionalWriteResults) != 0) {
+			newPkt.GSOOptions.UDPWriteForWrite().WriteResult = pkt.GSOOptions.UDPWriteForRead().WriteResult
+			newPkt.GSOOptions.UDPWriteForWrite().AdditionalWriteResults = pkt.GSOOptions.UDPWriteForRead().AdditionalWriteResults
+			newPkt.RetainUntilRelease(pkt, false)
+		}
 		payload.Release()
+		e.veth.outstandingDeliveryCount.Add(1)
+		if hook := writePacketsDeliveryRetainedForTest; hook != nil {
+			hook()
+		}
 		select {
 		case (e.veth.backlogQueue) <- vethPacket{
 			e:        e.peer,
@@ -260,6 +368,7 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 			n++
 		default:
 			newPkt.DecRef()
+			e.veth.outstandingDeliveryCount.Add(-1)
 			return n, &tcpip.ErrNoBufferSpace{}
 		}
 	}

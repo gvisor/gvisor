@@ -285,7 +285,7 @@ func RejectWithTCPReset(pkt *stack.PacketBuffer, netProto tcpip.NetworkProtocolN
 	defer rstPkt.DecRef()
 
 	// TODO: b/521536712 - Add support for mark propagation.
-	if err := route.WriteHeaderIncludedPacket(rstPkt); err != nil {
+	if err := route.WriteHeaderIncludedPacket(stack.NetworkHeaderParams{}, rstPkt); err != nil {
 		return err
 	}
 

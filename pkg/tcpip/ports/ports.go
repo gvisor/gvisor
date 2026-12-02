@@ -401,6 +401,24 @@ func (pm *PortManager) reserveSpecificPortLocked(res Reservation, portSpecified 
 	return true
 }
 
+// ReplacePortReservation atomically replaces a specified port reservation and
+// restores the previous reservation when the next one is unavailable.
+//
+// +checklocksexclude:pm.mu
+func (pm *PortManager) ReplacePortReservation(previousReservation, nextReservation Reservation) bool {
+	if previousReservation.Port == 0 || nextReservation.Port == 0 {
+		return false
+	}
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.releasePortLocked(previousReservation)
+	if !pm.reserveSpecificPortLocked(nextReservation, true /* portSpecified */) {
+		pm.reserveSpecificPortLocked(previousReservation, true /* portSpecified */)
+		return false
+	}
+	return true
+}
+
 // ReserveTuple adds a port reservation for the tuple on all given protocol.
 //
 // +checklocksexclude:pm.mu

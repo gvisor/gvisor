@@ -24,7 +24,9 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -34,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/tbf"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -129,6 +132,252 @@ func TestBindToDeviceOption(t *testing.T) {
 				t.Errorf("got bindToDevice = %d, want = %d", bindToDevice, testAction.getBindToDevice)
 			}
 		})
+	}
+}
+
+func TestConnectedRouteMoveUpdatesTransportRegistration(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		netProto      tcpip.NetworkProtocolNumber
+		factory       stack.NetworkProtocolFactory
+		firstLocal    tcpip.Address
+		secondLocal   tcpip.Address
+		remoteAddress tcpip.Address
+	}{
+		{
+			name:          "IPv4",
+			netProto:      ipv4.ProtocolNumber,
+			factory:       ipv4.NewProtocol,
+			firstLocal:    tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
+			secondLocal:   tcpip.AddrFrom4([4]byte{198, 51, 100, 1}),
+			remoteAddress: tcpip.AddrFrom4([4]byte{203, 0, 113, 2}),
+		},
+		{
+			name:          "IPv6",
+			netProto:      ipv6.ProtocolNumber,
+			factory:       ipv6.NewProtocol,
+			firstLocal:    tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+			secondLocal:   tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1}),
+			remoteAddress: tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const (
+				firstNIC  = 1
+				secondNIC = 2
+			)
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{test.factory},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			for _, nic := range []struct {
+				id      tcpip.NICID
+				address tcpip.Address
+			}{
+				{id: firstNIC, address: test.firstLocal},
+				{id: secondNIC, address: test.secondLocal},
+			} {
+				if err := s.CreateNIC(nic.id, channel.New(1, 1500, "")); err != nil {
+					t.Fatalf("CreateNIC(%d): %v", nic.id, err)
+				}
+				if err := s.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{Protocol: test.netProto, AddressWithPrefix: nic.address.WithPrefix()}, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d): %v", nic.id, err)
+				}
+			}
+			remote := tcpip.FullAddress{Addr: test.remoteAddress, Port: 4242}
+			s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: firstNIC, MTU: 1500}})
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, test.netProto, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			if err := ep.Connect(remote); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			oldLocal, err := ep.GetLocalAddress()
+			if err != nil {
+				t.Fatalf("GetLocalAddress before route move: %v", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: secondNIC, MTU: 1500}})
+			if _, err := ep.Write(bytes.NewReader([]byte{'x'}), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write after route move: %v", err)
+			}
+			newLocal, err := ep.GetLocalAddress()
+			if err != nil {
+				t.Fatalf("GetLocalAddress after route move: %v", err)
+			}
+			if newLocal.Addr != test.secondLocal {
+				t.Fatalf("refreshed local address = %v, want %v", newLocal.Addr, test.secondLocal)
+			}
+			newID := stack.TransportEndpointID{LocalAddress: newLocal.Addr, LocalPort: newLocal.Port, RemoteAddress: remote.Addr, RemotePort: remote.Port}
+			oldID := stack.TransportEndpointID{LocalAddress: oldLocal.Addr, LocalPort: oldLocal.Port, RemoteAddress: remote.Addr, RemotePort: remote.Port}
+			if got := s.FindTransportEndpoint(test.netProto, udp.ProtocolNumber, newID, secondNIC); got == nil {
+				t.Error("new-source demux lookup = nil, want the connected endpoint")
+			}
+			if got := s.FindTransportEndpoint(test.netProto, udp.ProtocolNumber, oldID, secondNIC); got != nil {
+				t.Error("old-source demux lookup still returns an endpoint")
+			}
+		})
+	}
+}
+
+func TestConnectedRouteMoveAfterBindToDeviceChange(t *testing.T) {
+	const (
+		firstNIC  = 1
+		secondNIC = 2
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	firstLocal := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	secondLocal := firstLocal
+	var firstLink, secondLink *channel.Endpoint
+	for _, nic := range []struct {
+		id      tcpip.NICID
+		address tcpip.Address
+	}{
+		{id: firstNIC, address: firstLocal},
+		{id: secondNIC, address: secondLocal},
+	} {
+		link := channel.New(1, 1500, "")
+		if nic.id == firstNIC {
+			firstLink = link
+		} else {
+			secondLink = link
+		}
+		if err := s.CreateNIC(nic.id, link); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", nic.id, err)
+		}
+		if err := s.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: nic.address.WithPrefix()}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d): %v", nic.id, err)
+		}
+	}
+	remote := tcpip.FullAddress{Addr: tcpip.AddrFrom4([4]byte{203, 0, 113, 2}), Port: 4242}
+	s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: firstNIC, MTU: 1500}})
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.SocketOptions().SetBindToDevice(firstNIC); err != nil {
+		t.Fatalf("SetBindToDevice(%d): %v", firstNIC, err)
+	}
+	if err := ep.Connect(remote); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if err := ep.SocketOptions().SetBindToDevice(secondNIC); err != nil {
+		t.Fatalf("SetBindToDevice(%d): %v", secondNIC, err)
+	}
+	// A generation change with the old route still installed must not split
+	// the output device from its transport demux registration.
+	s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: firstNIC, MTU: 1500}})
+	if _, err := ep.Write(bytes.NewReader([]byte{'x'}), tcpip.WriteOptions{}); err != nil {
+		if _, ok := err.(*tcpip.ErrNetworkUnreachable); !ok {
+			t.Fatalf("Write after bind-to-device change with the old route: %T %v, want ErrNetworkUnreachable", err, err)
+		}
+		for _, link := range []*channel.Endpoint{firstLink, secondLink} {
+			if pkt := link.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Error("failed write emitted a packet")
+			}
+		}
+	} else {
+		localAddr, err := ep.GetLocalAddress()
+		if err != nil {
+			t.Fatalf("GetLocalAddress after bind-to-device change: %v", err)
+		}
+		id := stack.TransportEndpointID{LocalAddress: localAddr.Addr, LocalPort: localAddr.Port, RemoteAddress: remote.Addr, RemotePort: remote.Port}
+		if pkt := firstLink.Read(); pkt != nil {
+			pkt.DecRef()
+			if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber, id, firstNIC); got == nil {
+				t.Error("write used the first NIC after its demux registration was removed")
+			}
+		} else {
+			pkt := secondLink.Read()
+			if pkt == nil {
+				t.Fatal("write emitted no packet on either NIC")
+			}
+			pkt.DecRef()
+		}
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: secondNIC, MTU: 1500}})
+	if _, err := ep.Write(bytes.NewReader([]byte{'x'}), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write after route move: %v", err)
+	}
+	newLocal, err := ep.GetLocalAddress()
+	if err != nil {
+		t.Fatalf("GetLocalAddress after route move: %v", err)
+	}
+	if newLocal.Addr != secondLocal {
+		t.Fatalf("refreshed local address = %v, want %v", newLocal.Addr, secondLocal)
+	}
+	newID := stack.TransportEndpointID{LocalAddress: newLocal.Addr, LocalPort: newLocal.Port, RemoteAddress: remote.Addr, RemotePort: remote.Port}
+	if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber, newID, secondNIC); got == nil {
+		t.Error("new-source demux lookup on the newly bound NIC = nil, want the connected endpoint")
+	}
+	if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber, newID, 0); got != nil {
+		t.Error("new-source demux lookup retained the old zero device binding")
+	}
+}
+
+func TestConnectedWildcardBoundRouteMoveKeepsDemux(t *testing.T) {
+	const (
+		firstNIC  = 1
+		secondNIC = 2
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	firstLocal := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	secondLocal := tcpip.AddrFrom4([4]byte{198, 51, 100, 1})
+	for _, nic := range []struct {
+		id      tcpip.NICID
+		address tcpip.Address
+	}{
+		{id: firstNIC, address: firstLocal},
+		{id: secondNIC, address: secondLocal},
+	} {
+		if err := s.CreateNIC(nic.id, channel.New(1, 1500, "")); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", nic.id, err)
+		}
+		if err := s.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: nic.address.WithPrefix()}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d): %v", nic.id, err)
+		}
+	}
+	remote := tcpip.FullAddress{Addr: tcpip.AddrFrom4([4]byte{203, 0, 113, 2}), Port: 4242}
+	s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: firstNIC, MTU: 1500}})
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.Bind(tcpip.FullAddress{}); err != nil {
+		t.Fatalf("Bind wildcard: %v", err)
+	}
+	if err := ep.Connect(remote); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	local, err := ep.GetLocalAddress()
+	if err != nil {
+		t.Fatalf("GetLocalAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: secondNIC, MTU: 1500}})
+	if _, err := ep.Write(bytes.NewReader([]byte{'x'}), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write after wildcard-bound route move: %v", err)
+	}
+	for _, id := range []stack.TransportEndpointID{
+		{LocalAddress: firstLocal, LocalPort: local.Port, RemoteAddress: remote.Addr, RemotePort: remote.Port},
+		{LocalAddress: secondLocal, LocalPort: local.Port, RemoteAddress: remote.Addr, RemotePort: remote.Port},
+		{LocalPort: local.Port, RemoteAddress: remote.Addr, RemotePort: remote.Port},
+	} {
+		if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber, id, secondNIC); got == nil {
+			t.Errorf("demux lookup with local address %v = nil, want wildcard-bound endpoint", id.LocalAddress)
+		}
 	}
 }
 
@@ -603,7 +852,7 @@ func testWriteSucceedsAndGetReceivedSrcPort(c *context.Context, flow context.Tes
 
 // TODO(https://gvisor.dev/issue/5623): Extract the test write methods in the
 // testing context.
-func testWriteNoVerify(c *context.Context, flow context.TestFlow, setDest bool) []byte {
+func testWriteNoVerifyWithOptions(c *context.Context, flow context.TestFlow, setDest, noCheck6Tx bool) []byte {
 	c.T.Helper()
 	// Take a snapshot of the stats to validate them at the end of the test.
 	var epstats tcpip.TransportEndpointStats
@@ -617,6 +866,7 @@ func testWriteNoVerify(c *context.Context, flow context.TestFlow, setDest bool) 
 			To: &tcpip.FullAddress{Addr: writeDstAddr, Port: h.Dst.Port},
 		}
 	}
+	writeOpts.ControlMessages.NoCheck6Tx = noCheck6Tx
 
 	var r bytes.Reader
 	payload := newRandomPayload(arbitraryPayloadSize)
@@ -630,6 +880,10 @@ func testWriteNoVerify(c *context.Context, flow context.TestFlow, setDest bool) 
 	}
 	c.CheckEndpointWriteStats(1, &epstats, err)
 	return payload
+}
+
+func testWriteNoVerify(c *context.Context, flow context.TestFlow, setDest bool) []byte {
+	return testWriteNoVerifyWithOptions(c, flow, setDest, false)
 }
 
 // TODO(https://gvisor.dev/issue/5623): Extract the test write methods in the
@@ -1172,6 +1426,69 @@ func TestWriteIncrementsPacketsSent(t *testing.T) {
 	var want uint64 = 2
 	if got := c.Stack.Stats().UDP.PacketsSent.Value(); got != want {
 		c.T.Fatalf("Write did not increment PacketsSent: got %v, want %v", got, want)
+	}
+}
+
+func TestNoCheck6Tx(t *testing.T) {
+	for _, noCheck6Tx := range []bool{true, false} {
+		t.Run(fmt.Sprintf("noCheck6Tx:%t", noCheck6Tx), func(t *testing.T) {
+			c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6})
+			defer c.Cleanup()
+			flow := context.UnicastV6
+			c.CreateEndpointForFlow(flow, udp.ProtocolNumber)
+			testWriteNoVerifyWithOptions(c, flow, true /* setDest */, noCheck6Tx)
+			pkt := c.LinkEP.Read()
+			if pkt == nil {
+				t.Fatal("Packet wasn't written out")
+			}
+			defer pkt.DecRef()
+			if got := pkt.TransportChecksumSuppressed; got != noCheck6Tx {
+				t.Errorf("TransportChecksumSuppressed = %t, want %t", got, noCheck6Tx)
+			}
+			view := pkt.ToView()
+			defer view.Release()
+			flow.CheckerFn()(c.T, view, checker.UDP(checker.NoChecksum(noCheck6Tx)))
+		})
+	}
+}
+
+// TestNoCheck6TxLocalDelivery checks that a deliberately zero-checksum IPv6
+// datagram is not accepted by an ordinary receiver.
+func TestNoCheck6TxLocalDelivery(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV6, udp.ProtocolNumber)
+	if err := c.EP.Bind(tcpip.FullAddress{Addr: context.StackV6Addr, Port: context.StackPort}); err != nil {
+		t.Fatalf("receiver Bind() failed: %v", err)
+	}
+	sender, err := c.Stack.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &c.WQ)
+	if err != nil {
+		t.Fatalf("sender NewEndpoint() failed: %v", err)
+	}
+	defer sender.Close()
+	if err := sender.Connect(tcpip.FullAddress{Addr: context.StackV6Addr, Port: context.StackPort}); err != nil {
+		t.Fatalf("sender Connect() failed: %v", err)
+	}
+	for _, write := range []struct {
+		payload    byte
+		noCheck6Tx bool
+	}{
+		{payload: 'A', noCheck6Tx: true},
+		{payload: 'B', noCheck6Tx: false},
+	} {
+		reader := bytes.NewReader([]byte{write.payload})
+		n, err := sender.Write(reader, tcpip.WriteOptions{ControlMessages: tcpip.SendableControlMessages{NoCheck6Tx: write.noCheck6Tx}})
+		if err != nil || n != 1 {
+			t.Fatalf("Write(%q) = %d, %v, want 1, nil", write.payload, n, err)
+		}
+	}
+	var received bytes.Buffer
+	result, err := c.EP.Read(&received, tcpip.ReadOptions{})
+	if err != nil {
+		t.Fatalf("receiver Read() failed: %v", err)
+	}
+	if result.Count != 1 || !bytes.Equal(received.Bytes(), []byte{'B'}) {
+		t.Errorf("receiver got %q with count %d, want only B", received.Bytes(), result.Count)
 	}
 }
 
@@ -2487,6 +2804,857 @@ func TestRestoreWithoutRouteKeepsErrorQueueReadable(t *testing.T) {
 	}
 }
 
+// gsoTestMTU is the link MTU of the UDP_SEGMENT tests.
+const gsoTestMTU = 1500
+
+// newGSOTestContext returns a context with a gsoTestMTU link and an endpoint
+// for flow. If experimentOption is true, the endpoint carries an experiment
+// option in each packet's network header.
+func newGSOTestContext(t *testing.T, flow context.TestFlow, experimentOption bool) *context.Context {
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+		MTU:                      gsoTestMTU,
+		HandleLocal:              true,
+		EnableExperimentIPOption: experimentOption,
+	})
+	c.CreateEndpointForFlow(flow, udp.ProtocolNumber)
+	if experimentOption {
+		c.EP.SocketOptions().SetExperimentOptionValue(0x1234)
+	}
+	return c
+}
+
+// writeWithGSO writes payload to flow's destination as a UDP_SEGMENT write in
+// segments of gsoSize bytes.
+func writeWithGSO(c *context.Context, flow context.TestFlow, payload []byte, gsoSize uint16) (int64, tcpip.Error) {
+	var r bytes.Reader
+	r.Reset(payload)
+	opts := getWriteOptionsForFlow(flow)
+	opts.ControlMessages.GSOSize = gsoSize
+	return c.EP.Write(&r, opts)
+}
+
+// sentDatagram is a datagram that left on the link.
+type sentDatagram struct {
+	payload       string
+	fragmented    bool
+	checksumValid bool
+	dontFragment  bool
+}
+
+// readSentIPv4IDs returns the ID of every IPv4 packet that left on c's link,
+// in order.
+func readSentIPv4IDs(t *testing.T, c *context.Context) []uint16 {
+	t.Helper()
+	var ids []uint16
+	for {
+		pkt := c.LinkEP.Read()
+		if pkt == nil {
+			return ids
+		}
+		if networkProtocol := pkt.NetworkProtocolNumber; networkProtocol != header.IPv4ProtocolNumber {
+			pkt.DecRef()
+			t.Fatalf("sent network protocol = %d, want IPv4", networkProtocol)
+		}
+		v := pkt.ToView()
+		ids = append(ids, header.IPv4(v.AsSlice()).ID())
+		v.Release()
+		pkt.DecRef()
+	}
+}
+
+// readSentDatagrams returns the datagrams of every packet that left on c's
+// link, in order.
+func readSentDatagrams(t *testing.T, c *context.Context) []sentDatagram {
+	t.Helper()
+	var sent []sentDatagram
+	for {
+		pkt := c.LinkEP.Read()
+		if pkt == nil {
+			return sent
+		}
+		v := pkt.ToView()
+		b := v.AsSlice()
+		var d sentDatagram
+		var src, dst tcpip.Address
+		var transport []byte
+		if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
+			ip := header.IPv4(b)
+			src, dst = ip.SourceAddress(), ip.DestinationAddress()
+			d.fragmented = ip.More() || ip.FragmentOffset() != 0
+			d.dontFragment = ip.Flags()&header.IPv4FlagDontFragment != 0
+			transport = ip.Payload()
+		} else {
+			ip := header.IPv6(b)
+			src, dst = ip.SourceAddress(), ip.DestinationAddress()
+			next := ip.NextHeader()
+			transport = ip.Payload()
+			for next != uint8(header.UDPProtocolNumber) {
+				hdrLen := (int(transport[1]) + 1) * 8
+				if next == uint8(header.IPv6FragmentExtHdrIdentifier) {
+					d.fragmented = true
+					hdrLen = 8
+				}
+				next = transport[0]
+				transport = transport[hdrLen:]
+			}
+		}
+		u := header.UDP(transport)
+		if !d.fragmented {
+			d.payload = string(u.Payload())
+			d.checksumValid = u.IsChecksumValid(src, dst, checksum.Checksum(u.Payload(), 0))
+		}
+		sent = append(sent, d)
+		v.Release()
+		pkt.DecRef()
+	}
+}
+
+type filterObservation struct {
+	packetSize   int
+	udpLength    uint16
+	dontFragment bool
+}
+
+type recordingFilterMatcher struct {
+	observations *[]filterObservation
+}
+
+func (*recordingFilterMatcher) Name() string {
+	return "recordingFilterMatcher"
+}
+
+func (m *recordingFilterMatcher) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
+	dontFragment := false
+	if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
+		dontFragment = header.IPv4(pkt.NetworkHeader().Slice()).Flags()&header.IPv4FlagDontFragment != 0
+	}
+	*m.observations = append(*m.observations, filterObservation{
+		packetSize:   pkt.Size(),
+		udpLength:    header.UDP(pkt.TransportHeader().Slice()).Length(),
+		dontFragment: dontFragment,
+	})
+	return true, false
+}
+
+// TestWriteWithGSOTraversesFiltersAsAggregate checks that output filters see
+// one aggregate before the NIC emits standalone datagrams.
+func TestWriteWithGSOTraversesFiltersAsAggregate(t *testing.T) {
+	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+		t.Run(flow.String(), func(t *testing.T) {
+			c := newGSOTestContext(t, flow, false)
+			defer c.Cleanup()
+			if flow.IsV4() {
+				if err := c.EP.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryWant)); err != nil {
+					t.Fatalf("SetSockOptInt(MTUDiscoverOption, PMTUDiscoveryWant) failed: %s", err)
+				}
+			}
+			var output, postrouting []filterObservation
+			outputMatcher := &recordingFilterMatcher{observations: &output}
+			postroutingMatcher := &recordingFilterMatcher{observations: &postrouting}
+			var chains [stack.NumHooks]int
+			for i := range chains {
+				chains[i] = stack.HookUnset
+			}
+			chains[stack.Output] = 0
+			chains[stack.Postrouting] = 1
+			table := stack.Table{
+				Rules: []stack.Rule{
+					{Matchers: []stack.Matcher{outputMatcher}, Target: &stack.AcceptTarget{NetworkProtocol: flow.NetProto()}},
+					{Matchers: []stack.Matcher{postroutingMatcher}, Target: &stack.AcceptTarget{NetworkProtocol: flow.NetProto()}},
+				},
+				BuiltinChains: chains,
+				Underflows:    chains,
+			}
+			c.Stack.IPTables().ForceReplaceTable(stack.MangleID, table, !flow.IsV4())
+			payload := newRandomPayload(2000)
+			if n, err := writeWithGSO(c, flow, payload, 1000); err != nil || n != int64(len(payload)) {
+				t.Fatalf("writeWithGSO() = (%d, %v), want (%d, nil)", n, err, len(payload))
+			}
+			headerSize := header.IPv4MinimumSize
+			if !flow.IsV4() {
+				headerSize = header.IPv6MinimumSize
+			}
+			wantObservation := filterObservation{
+				packetSize: headerSize + header.UDPMinimumSize + len(payload),
+				udpLength:  uint16(header.UDPMinimumSize + len(payload)),
+			}
+			if diff := cmp.Diff([]filterObservation{wantObservation}, output, cmp.AllowUnexported(filterObservation{})); diff != "" {
+				t.Errorf("output observations mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff([]filterObservation{wantObservation}, postrouting, cmp.AllowUnexported(filterObservation{})); diff != "" {
+				t.Errorf("postrouting observations mismatch (-want +got):\n%s", diff)
+			}
+			sent := readSentDatagrams(t, c)
+			if got := len(sent); got != 2 {
+				t.Errorf("sent %d datagrams, want 2", got)
+			}
+			for i, datagram := range sent {
+				if datagram.dontFragment {
+					t.Errorf("datagram %d has DF set, want clear", i)
+				}
+			}
+		})
+	}
+}
+
+// gsoHeaderCases are the flows and network headers that the UDP_SEGMENT MTU
+// tests run with, each with the length of the headers beside a datagram's
+// payload.
+var gsoHeaderCases = []struct {
+	flow             context.TestFlow
+	experimentOption bool
+	headersLen       int
+}{
+	{flow: context.UnicastV4, headersLen: header.IPv4MinimumSize + header.UDPMinimumSize},
+	{flow: context.UnicastV4in6, headersLen: header.IPv4MinimumSize + header.UDPMinimumSize},
+	{flow: context.UnicastV6, headersLen: header.IPv6MinimumSize + header.UDPMinimumSize},
+	{flow: context.UnicastV4, experimentOption: true, headersLen: header.IPv4MinimumSize + header.IPv4OptionExperimentLength + header.UDPMinimumSize},
+	{flow: context.UnicastV6, experimentOption: true, headersLen: header.IPv6MinimumSize + header.IPv6ExperimentHdrLength + header.UDPMinimumSize},
+}
+
+// TestWriteWithGSOFillsTheMTU checks that a UDP_SEGMENT write splits into
+// unfragmented datagrams with valid checksums when each segment fills the MTU
+// beside its headers, and fails with ErrMessageTooLong when a segment is one
+// byte larger.
+func TestWriteWithGSOFillsTheMTU(t *testing.T) {
+	for _, tc := range gsoHeaderCases {
+		t.Run(fmt.Sprintf("%s/experimentOption=%t", tc.flow, tc.experimentOption), func(t *testing.T) {
+			c := newGSOTestContext(t, tc.flow, tc.experimentOption)
+			defer c.Cleanup()
+
+			gsoSize := gsoTestMTU - tc.headersLen
+			payload := newRandomPayload(2*gsoSize + 7)
+			if n, err := writeWithGSO(c, tc.flow, payload, uint16(gsoSize)); err != nil || n != int64(len(payload)) {
+				t.Fatalf("writeWithGSO(_, _, %d bytes, %d) = (%d, %s), want (%d, nil)", len(payload), gsoSize, n, err, len(payload))
+			}
+			want := []sentDatagram{
+				{payload: string(payload[:gsoSize]), checksumValid: true},
+				{payload: string(payload[gsoSize : 2*gsoSize]), checksumValid: true},
+				{payload: string(payload[2*gsoSize:]), checksumValid: true},
+			}
+			got := readSentDatagrams(t, c)
+			if len(got) != len(want) {
+				t.Fatalf("sent %d datagrams, want %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("datagram %d: fragmented %t, checksum valid %t, %d bytes, want an unfragmented datagram with a valid checksum and the write's bytes %d to %d", i, got[i].fragmented, got[i].checksumValid, len(got[i].payload), i*gsoSize, i*gsoSize+len(want[i].payload))
+				}
+			}
+
+			payload = newRandomPayload(2 * (gsoSize + 1))
+			if _, err := writeWithGSO(c, tc.flow, payload, uint16(gsoSize+1)); !cmpError(err, &tcpip.ErrMessageTooLong{}) {
+				t.Errorf("writeWithGSO(_, _, %d bytes, %d) failed with %v, want %s", len(payload), gsoSize+1, err, &tcpip.ErrMessageTooLong{})
+			}
+			if got := readSentDatagrams(t, c); len(got) != 0 {
+				t.Errorf("a failed write sent %d datagrams, want 0", len(got))
+			}
+		})
+	}
+}
+
+// TestShortWriteWithOversizedGSOSegmentIsOneDatagram checks that a UDP_SEGMENT
+// write that fills the MTU beside its headers leaves as one datagram when its
+// segment size is larger than the MTU allows, as Linux 6.14 and later check
+// the smaller of the write and the segment size against the MTU.
+func TestShortWriteWithOversizedGSOSegmentIsOneDatagram(t *testing.T) {
+	for _, tc := range gsoHeaderCases {
+		t.Run(fmt.Sprintf("%s/experimentOption=%t", tc.flow, tc.experimentOption), func(t *testing.T) {
+			c := newGSOTestContext(t, tc.flow, tc.experimentOption)
+			defer c.Cleanup()
+
+			payload := newRandomPayload(gsoTestMTU - tc.headersLen)
+			gsoSize := len(payload) + 1
+			if n, err := writeWithGSO(c, tc.flow, payload, uint16(gsoSize)); err != nil || n != int64(len(payload)) {
+				t.Fatalf("writeWithGSO(_, _, %d bytes, %d) = (%d, %s), want (%d, nil)", len(payload), gsoSize, n, err, len(payload))
+			}
+			want := sentDatagram{payload: string(payload), checksumValid: true, dontFragment: tc.flow.IsV4()}
+			got := readSentDatagrams(t, c)
+			if len(got) != 1 {
+				t.Fatalf("sent %d datagrams, want 1", len(got))
+			}
+			if got[0] != want {
+				t.Errorf("sent a datagram with fragmented %t, checksum valid %t and %d bytes, want an unfragmented datagram with a valid checksum and the write's %d bytes", got[0].fragmented, got[0].checksumValid, len(got[0].payload), len(payload))
+			}
+		})
+	}
+}
+
+// TestWriteWithGSOSegmentLimit checks that a UDP_SEGMENT write may split into
+// at most 128 datagrams.
+func TestWriteWithGSOSegmentLimit(t *testing.T) {
+	const gsoSize = 10
+	for _, tc := range []struct {
+		segments int
+		wantErr  tcpip.Error
+	}{
+		{segments: 128},
+		{segments: 129, wantErr: &tcpip.ErrInvalidOptionValue{}},
+	} {
+		for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+			t.Run(fmt.Sprintf("%s/segments=%d", flow, tc.segments), func(t *testing.T) {
+				c := newGSOTestContext(t, flow, false)
+				defer c.Cleanup()
+
+				payload := newRandomPayload(tc.segments * gsoSize)
+				if _, err := writeWithGSO(c, flow, payload, gsoSize); !cmpError(err, tc.wantErr) {
+					t.Fatalf("writeWithGSO(_, _, %d bytes, %d) failed with %v, want %v", len(payload), gsoSize, err, tc.wantErr)
+				}
+				wantSent := tc.segments
+				if tc.wantErr != nil {
+					wantSent = 0
+				}
+				if got := len(readSentDatagrams(t, c)); got != wantSent {
+					t.Errorf("sent %d datagrams, want %d", got, wantSent)
+				}
+			})
+		}
+	}
+}
+
+// TestWriteWithGSOCountsOneDatagram checks that the stack counts a UDP_SEGMENT
+// write that sends several datagrams as one sent datagram, as Linux counts
+// OutDatagrams once for the GSO packet.
+func TestWriteWithGSOCountsOneDatagram(t *testing.T) {
+	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+		t.Run(flow.String(), func(t *testing.T) {
+			c := newGSOTestContext(t, flow, false)
+			defer c.Cleanup()
+
+			before := c.Stack.Stats().UDP.PacketsSent.Value()
+			beforeIP := c.Stack.Stats().IP.PacketsSent.Value()
+			payload := newRandomPayload(300)
+			if _, err := writeWithGSO(c, flow, payload, 100); err != nil {
+				t.Fatalf("writeWithGSO(_, _, %d bytes, 100) failed: %s", len(payload), err)
+			}
+			if got := len(readSentDatagrams(t, c)); got != 3 {
+				t.Fatalf("sent %d datagrams, want 3", got)
+			}
+			if got := c.Stack.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+				t.Errorf("UDP.PacketsSent grew by %d, want 1", got)
+			}
+			if got := c.Stack.Stats().IP.PacketsSent.Value() - beforeIP; got != 1 {
+				t.Errorf("IP.PacketsSent grew by %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestWriteWithGSOCountsOneDatagramOnLoopback checks that local aggregate
+// delivery counts one datagram without using NIC segmentation.
+func TestWriteWithGSOCountsOneDatagramOnLoopback(t *testing.T) {
+	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+		t.Run(flow.String(), func(t *testing.T) {
+			c := newGSOTestContext(t, flow, false)
+			defer c.Cleanup()
+			before := c.Stack.Stats().UDP.PacketsSent.Value()
+			beforeIP := c.Stack.Stats().IP.PacketsSent.Value()
+			opts := getWriteOptionsForFlow(flow)
+			if flow.IsV4() {
+				opts.To.Addr = context.StackAddr
+			} else {
+				opts.To.Addr = context.StackV6Addr
+			}
+			opts.ControlMessages.GSOSize = 100
+			payload := newRandomPayload(300)
+			if n, err := c.EP.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+				t.Errorf("Write() = (%d, %v), want (%d, nil)", n, err, len(payload))
+			}
+			if got := c.Stack.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+				t.Errorf("PacketsSent grew by %d, want 1", got)
+			}
+			if got := c.Stack.Stats().IP.PacketsSent.Value() - beforeIP; got != 1 {
+				t.Errorf("IP.PacketsSent grew by %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestWriteWithGSOCountsOneDatagramOnMulticastAndBroadcast checks that a
+// locally and externally delivered aggregate is counted only once.
+func TestWriteWithGSOCountsOneDatagramOnMulticastAndBroadcast(t *testing.T) {
+	for _, flow := range []context.TestFlow{context.MulticastV4, context.MulticastV6, context.Broadcast} {
+		t.Run(flow.String(), func(t *testing.T) {
+			c := newGSOTestContext(t, flow, false)
+			defer c.Cleanup()
+			before := c.Stack.Stats().UDP.PacketsSent.Value()
+			beforeIP := c.Stack.Stats().IP.PacketsSent.Value()
+			payload := newRandomPayload(300)
+			if n, err := writeWithGSO(c, flow, payload, 100); n != int64(len(payload)) || err != nil {
+				t.Errorf("writeWithGSO() = (%d, %v), want (%d, nil)", n, err, len(payload))
+			}
+			if got := c.Stack.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+				t.Errorf("PacketsSent grew by %d, want 1", got)
+			}
+			if got := c.Stack.Stats().IP.PacketsSent.Value() - beforeIP; got != 1 {
+				t.Errorf("IP.PacketsSent grew by %d, want 1", got)
+			}
+		})
+	}
+}
+
+type notifyingLinkEndpoint struct {
+	stack.LinkEndpoint
+	written chan int
+	release chan struct{}
+}
+
+func (l *notifyingLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	n, err := l.LinkEndpoint.WritePackets(pkts)
+	if n > 0 {
+		l.written <- n
+		if l.release != nil {
+			<-l.release
+		}
+	}
+	return n, err
+}
+
+func testWriteWithGSOCountsOneDatagramWithTBF(t *testing.T, flow context.TestFlow, failBeforeRelease bool) {
+	link := &notifyingLinkEndpoint{written: make(chan int, 3), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseLink := func() {
+		releaseOnce.Do(func() {
+			close(link.release)
+		})
+	}
+	var qdisc stack.QueueingDiscipline
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol}, context.Options{
+		MTU:         gsoTestMTU,
+		HandleLocal: true,
+		LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+			link.LinkEndpoint = ep
+			return link
+		},
+		QDiscFactory: func(ep stack.LinkEndpoint) stack.QueueingDiscipline {
+			var err error
+			qdisc, err = tbf.New(ep, &faketime.NullClock{}, 1<<30, 1<<16, 16)
+			if err != nil {
+				t.Fatalf("tbf.New: %v", err)
+			}
+			return qdisc
+		},
+	})
+	defer c.Cleanup()
+	defer releaseLink()
+	c.CreateEndpointForFlow(flow, udp.ProtocolNumber)
+	before := c.Stack.Stats().UDP.PacketsSent.Value()
+	payload := newRandomPayload(300)
+	if n, err := writeWithGSO(c, flow, payload, 100); n != int64(len(payload)) || err != nil {
+		t.Errorf("writeWithGSO() = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	for got := 0; got < 3; {
+		select {
+		case n := <-link.written:
+			got += n
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for a lower-layer write")
+		}
+		if failBeforeRelease {
+			return
+		}
+		select {
+		case link.release <- struct{}{}:
+		case <-time.After(time.Second):
+			t.Fatal("timed out releasing a lower-layer write")
+		}
+	}
+	releaseLink()
+	qdisc.Close()
+	if got := len(readSentDatagrams(t, c)); got != 3 {
+		t.Errorf("sent %d datagrams, want 3", got)
+	}
+	if got := c.Stack.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+		t.Errorf("PacketsSent grew by %d, want 1", got)
+	}
+}
+
+func TestLoopbackTBFAllowsAggregateWithMTUSizedBurst(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	link := loopback.New()
+	link.SetMTU(gsoTestMTU)
+	burst := uint32(gsoTestMTU) + uint32(link.MaxHeaderLength())
+	qdisc, err := tbf.New(link, &faketime.NullClock{}, 1<<30, burst, 16)
+	if err != nil {
+		t.Fatalf("tbf.New with largest standalone packet burst %d: %v", burst, err)
+	}
+	if err := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: qdisc}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	receiver, receiverErr := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if receiverErr != nil {
+		t.Fatalf("receiver NewEndpoint: %v", receiverErr)
+	}
+	defer receiver.Close()
+	if err := receiver.Bind(tcpip.FullAddress{Addr: localAddr, Port: 2000}); err != nil {
+		t.Fatalf("receiver.Bind: %v", err)
+	}
+	sender, senderErr := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if senderErr != nil {
+		t.Fatalf("sender NewEndpoint: %v", senderErr)
+	}
+	defer sender.Close()
+	if err := sender.Connect(tcpip.FullAddress{Addr: localAddr, Port: 2000}); err != nil {
+		t.Fatalf("sender.Connect: %v", err)
+	}
+	qdisc.(stack.PausableQueueingDiscipline).Pause()
+	defer qdisc.(stack.PausableQueueingDiscipline).Resume()
+	payload := newRandomPayload(2800)
+	opts := tcpip.WriteOptions{ControlMessages: tcpip.SendableControlMessages{GSOSize: 1400}}
+	if n, err := sender.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+		t.Fatalf("loopback write with MTU-sized TBF burst = (%d, %T %v), want (%d, nil)", n, err, err, len(payload))
+	}
+	pending := qdisc.(stack.PendingUDPWriteQueueingDiscipline).PendingUDPWritePackets()
+	defer func() {
+		for _, pkt := range pending {
+			pkt.DecRef()
+		}
+	}()
+	sizes := make([]int, 0, len(pending))
+	for _, pkt := range pending {
+		sizes = append(sizes, pkt.Size())
+	}
+	if len(sizes) != 2 || sizes[0] != 1428 || sizes[1] != 1428 {
+		t.Errorf("admitted packet sizes = %v, want two standalone 1428-byte packets with burst %d", sizes, burst)
+	}
+}
+
+// TestWriteWithGSOCountsOneDatagramWithTBF checks aggregate emission through
+// TBF and one UDP datagram statistic.
+func TestWriteWithGSOCountsOneDatagramWithTBF(t *testing.T) {
+	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+		t.Run(flow.String(), func(t *testing.T) {
+			testWriteWithGSOCountsOneDatagramWithTBF(t, flow, false)
+		})
+	}
+}
+
+// TestWriteWithGSOCleanupReleasesTBF checks that abandoning a dispatcher token
+// releases it before context cleanup waits for the dispatcher.
+func TestWriteWithGSOCleanupReleasesTBF(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		testWriteWithGSOCountsOneDatagramWithTBF(t, context.UnicastV4, true)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for TBF failure cleanup")
+	}
+}
+
+// TestWriteWithGSOUsesTBF proves that the TBF factory is installed by closing
+// it and requiring the write to fail with ErrClosedForSend.
+func TestWriteWithGSOUsesTBF(t *testing.T) {
+	link := &notifyingLinkEndpoint{written: make(chan int, 3)}
+	var qdisc stack.QueueingDiscipline
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol}, context.Options{
+		MTU:         gsoTestMTU,
+		HandleLocal: true,
+		LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+			link.LinkEndpoint = ep
+			return link
+		},
+		QDiscFactory: func(ep stack.LinkEndpoint) stack.QueueingDiscipline {
+			var err error
+			qdisc, err = tbf.New(ep, &faketime.NullClock{}, 1<<30, 1<<16, 16)
+			if err != nil {
+				t.Fatalf("tbf.New: %v", err)
+			}
+			return qdisc
+		},
+	})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+	qdisc.Close()
+	payload := newRandomPayload(300)
+	if n, err := writeWithGSO(c, context.UnicastV4, payload, 100); n != 0 || !cmpError(err, &tcpip.ErrClosedForSend{}) {
+		t.Errorf("writeWithGSO() = (%d, %v), want (0, closed for send)", n, err)
+	}
+}
+
+// refusingLinkEndpoint is a link endpoint that writes packets while accept is
+// above zero, taking one from accept for each, and refuses every other write
+// with refuseErr. refused counts the packets it refuses.
+type refusingLinkEndpoint struct {
+	stack.LinkEndpoint
+	accept    int
+	refuseErr tcpip.Error
+	refused   int
+}
+
+// WritePackets implements stack.LinkEndpoint.WritePackets.
+func (l *refusingLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	if l.accept < pkts.Len() {
+		l.refused += pkts.Len()
+		return 0, l.refuseErr
+	}
+	l.accept -= pkts.Len()
+	return l.LinkEndpoint.WritePackets(pkts)
+}
+
+// TestWriteWithGSORefusedSegment checks that a UDP_SEGMENT write attempts every
+// datagram after a refusal and returns the first error. With IP_RECVERR, a full
+// link queue fails the write with ErrNoBufferSpace at the first refused
+// datagram. A link that reports a full queue as ErrWouldBlock also fails with
+// ErrNoBufferSpace because the payload is already read.
+func TestWriteWithGSORefusedSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		refuseErr   tcpip.Error
+		recvErr     bool
+		wantErr     tcpip.Error
+		wantRefused int
+	}{
+		{name: "full queue with IP_RECVERR", refuseErr: &tcpip.ErrNoBufferSpace{}, recvErr: true, wantErr: &tcpip.ErrNoBufferSpace{}, wantRefused: 2},
+		{name: "full queue", refuseErr: &tcpip.ErrNoBufferSpace{}, wantRefused: 2},
+		{name: "would block", refuseErr: &tcpip.ErrWouldBlock{}, wantErr: &tcpip.ErrNoBufferSpace{}, wantRefused: 2},
+	} {
+		for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, flow), func(t *testing.T) {
+				link := &refusingLinkEndpoint{accept: math.MaxInt, refuseErr: tc.refuseErr}
+				c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol}, context.Options{
+					MTU:         gsoTestMTU,
+					HandleLocal: true,
+					LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+						link.LinkEndpoint = ep
+						return link
+					},
+				})
+				defer c.Cleanup()
+				c.CreateEndpointForFlow(flow, udp.ProtocolNumber)
+				c.EP.SocketOptions().SetIPv4RecvError(tc.recvErr)
+				c.EP.SocketOptions().SetIPv6RecvError(tc.recvErr)
+
+				link.accept = 1
+				payload := newRandomPayload(300)
+				wantN := int64(len(payload))
+				if tc.wantErr != nil {
+					wantN = 0
+				}
+				if n, err := writeWithGSO(c, flow, payload, 100); n != wantN || !cmpError(err, tc.wantErr) {
+					t.Errorf("writeWithGSO(_, _, %d bytes, 100) = (%d, %v), want (%d, %v)", len(payload), n, err, wantN, tc.wantErr)
+				}
+				if link.refused != tc.wantRefused {
+					t.Errorf("the link refused %d datagrams, want %d", link.refused, tc.wantRefused)
+				}
+				if got := len(readSentDatagrams(t, c)); got != 1 {
+					t.Errorf("sent %d datagrams, want 1", got)
+				}
+			})
+		}
+	}
+}
+
+// TestWriteWithGSOAllDroppedDoesNotCountFailedDatagram checks that a GSO write
+// does not count a sent datagram when every segment is refused by the link.
+func TestWriteWithGSOAllDroppedDoesNotCountFailedDatagram(t *testing.T) {
+	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+		t.Run(flow.String(), func(t *testing.T) {
+			link := &refusingLinkEndpoint{refuseErr: &tcpip.ErrNoBufferSpace{}}
+			c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol}, context.Options{
+				MTU:         gsoTestMTU,
+				HandleLocal: true,
+				LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+					link.LinkEndpoint = ep
+					return link
+				},
+			})
+			defer c.Cleanup()
+			c.CreateEndpointForFlow(flow, udp.ProtocolNumber)
+			before := c.Stack.Stats().UDP.PacketsSent.Value()
+			endpointStats := c.EP.Stats().(*tcpip.TransportEndpointStats)
+			beforeEndpoint := endpointStats.PacketsSent.Value()
+			payload := newRandomPayload(300)
+			if n, err := writeWithGSO(c, flow, payload, 100); n != int64(len(payload)) || err != nil {
+				t.Errorf("writeWithGSO() = (%d, %v), want (%d, nil)", n, err, len(payload))
+			}
+			if got := len(readSentDatagrams(t, c)); got != 0 {
+				t.Errorf("sent %d datagrams, want 0", got)
+			}
+			if got := c.Stack.Stats().UDP.PacketsSent.Value() - before; got != 0 {
+				t.Errorf("stack PacketsSent increased by %d, want 0", got)
+			}
+			if got := endpointStats.PacketsSent.Value() - beforeEndpoint; got != 0 {
+				t.Errorf("endpoint PacketsSent increased by %d, want 0", got)
+			}
+		})
+	}
+}
+
+// linkWriteNotifier calls onWrite with the number of packets written to a
+// channel link so far, after each packet it writes.
+type linkWriteNotifier struct {
+	written int
+	onWrite func(written int)
+}
+
+// WriteNotify implements channel.Notification.
+func (n *linkWriteNotifier) WriteNotify() {
+	n.written++
+	n.onWrite(n.written)
+}
+
+// TestWriteWithGSOChecksumsEverySegment checks that every datagram of an IPv4
+// UDP_SEGMENT write carries a checksum when SO_NO_CHECK is set while the
+// write's datagrams leave, as Linux reads SO_NO_CHECK once for the GSO packet.
+func TestWriteWithGSOChecksumsEverySegment(t *testing.T) {
+	for _, setAfter := range []int{1, 2} {
+		for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV4in6} {
+			t.Run(fmt.Sprintf("%s/setAfter=%d", flow, setAfter), func(t *testing.T) {
+				c := newGSOTestContext(t, flow, false)
+				defer c.Cleanup()
+				notifier := &linkWriteNotifier{onWrite: func(written int) {
+					if written == setAfter {
+						c.EP.SocketOptions().SetNoChecksum(true)
+					}
+				}}
+				c.LinkEP.AddNotify(notifier)
+
+				payload := newRandomPayload(300)
+				if n, err := writeWithGSO(c, flow, payload, 100); err != nil || n != int64(len(payload)) {
+					t.Fatalf("writeWithGSO(_, _, %d bytes, 100) = (%d, %s), want (%d, nil)", len(payload), n, err, len(payload))
+				}
+				got := readSentDatagrams(t, c)
+				if len(got) != 3 {
+					t.Fatalf("sent %d datagrams, want 3", len(got))
+				}
+				for i, d := range got {
+					if !d.checksumValid {
+						t.Errorf("datagram %d has no valid checksum", i)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestOversizedWriteReportsLargestPacket checks the size that the EMSGSIZE
+// error of a write too large for one IP packet reports. Linux reports the
+// route MTU, capped at the largest IP packet, or the largest IP packet for a
+// UDP_SEGMENT write, less any IP options or IPv6 extension headers.
+func TestOversizedWriteReportsLargestPacket(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		flow             context.TestFlow
+		routeMTU         uint32
+		gsoSize          uint16
+		experimentOption bool
+		writeSize        int
+		wantInfo         uint32
+	}{
+		{name: "link MTU", flow: context.UnicastV4, writeSize: 65508, wantInfo: gsoTestMTU},
+		{name: "link MTU", flow: context.UnicastV4in6, writeSize: 65508, wantInfo: gsoTestMTU},
+		{name: "link MTU", flow: context.UnicastV6, writeSize: 65528, wantInfo: gsoTestMTU},
+		{name: "route MTU", flow: context.UnicastV4, routeMTU: 1400, writeSize: 65508, wantInfo: 1400},
+		{name: "route MTU", flow: context.UnicastV6, routeMTU: 1400, writeSize: 65528, wantInfo: 1400},
+		{name: "sub-header route MTU", flow: context.UnicastV6, routeMTU: 20, writeSize: 65528, wantInfo: 20},
+		{name: "extension header exceeds route MTU", flow: context.UnicastV6, routeMTU: 1, experimentOption: true, writeSize: 65528, wantInfo: 0},
+		{name: "segmented", flow: context.UnicastV4, gsoSize: 1000, writeSize: 65508, wantInfo: 65535},
+		{name: "segmented", flow: context.UnicastV6, gsoSize: 1000, writeSize: 65528, wantInfo: 65575},
+		{name: "experiment option", flow: context.UnicastV4, experimentOption: true, writeSize: 65507, wantInfo: gsoTestMTU - header.IPv4OptionExperimentLength},
+		{name: "experiment option", flow: context.UnicastV6, experimentOption: true, writeSize: 65527, wantInfo: gsoTestMTU - header.IPv6ExperimentHdrLength},
+		{name: "segmented experiment option", flow: context.UnicastV4, gsoSize: 1000, experimentOption: true, writeSize: 65507, wantInfo: 65535 - header.IPv4OptionExperimentLength},
+		{name: "segmented experiment option", flow: context.UnicastV6, gsoSize: 1000, experimentOption: true, writeSize: 65527, wantInfo: 65575 - header.IPv6ExperimentHdrLength},
+	} {
+		t.Run(fmt.Sprintf("%s/%s", tc.name, tc.flow), func(t *testing.T) {
+			c := newGSOTestContext(t, tc.flow, tc.experimentOption)
+			defer c.Cleanup()
+			if tc.routeMTU != 0 {
+				c.Stack.SetRouteTable([]tcpip.Route{
+					{Destination: header.IPv4EmptySubnet, NIC: context.NICID, MTU: tc.routeMTU},
+					{Destination: header.IPv6EmptySubnet, NIC: context.NICID, MTU: tc.routeMTU},
+				})
+			}
+			c.EP.SocketOptions().SetIPv4RecvError(true)
+			c.EP.SocketOptions().SetIPv6RecvError(true)
+
+			payload := newRandomPayload(tc.writeSize)
+			if _, err := writeWithGSO(c, tc.flow, payload, tc.gsoSize); !cmpError(err, &tcpip.ErrMessageTooLong{}) {
+				t.Fatalf("writeWithGSO(_, _, %d bytes, %d) failed with %v, want %s", len(payload), tc.gsoSize, err, &tcpip.ErrMessageTooLong{})
+			}
+			sockErr := c.EP.SocketOptions().DequeueErr()
+			if sockErr == nil {
+				t.Fatal("the write queued no error")
+			}
+			if got := sockErr.Cause.Info(); got != tc.wantInfo {
+				t.Errorf("the queued error reports %d bytes, want %d", got, tc.wantInfo)
+			}
+		})
+	}
+}
+
+// TestOversizedWriteReportsTinyDeviceMTU checks that a local EMSGSIZE error
+// retains the selected full MTU when it is smaller than the base IPv6 header or
+// the minimum IPv6 MTU.
+func TestOversizedWriteReportsTinyDeviceMTU(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		pmtud              tcpip.PMTUDStrategy
+		configuredRouteMTU uint32
+		deviceMTU          uint32
+		wantInfo           uint32
+	}{
+		{name: "device", pmtud: tcpip.PMTUDiscoveryProbe, configuredRouteMTU: 1400, deviceMTU: 20, wantInfo: 20},
+		{name: "unconfigured below header", pmtud: tcpip.PMTUDiscoveryDo, deviceMTU: 20, wantInfo: 20},
+		{name: "unconfigured below IPv6 minimum", pmtud: tcpip.PMTUDiscoveryDo, deviceMTU: 1200, wantInfo: 1200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changing := &changingMTUEndpoint{}
+			c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+				MTU:         gsoTestMTU,
+				HandleLocal: true,
+				LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+					changing.LinkEndpoint = ep
+					return changing
+				},
+			})
+			defer c.Cleanup()
+			c.CreateEndpointForFlow(context.UnicastV6, udp.ProtocolNumber)
+			if tc.configuredRouteMTU != 0 {
+				c.Stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv6EmptySubnet, NIC: context.NICID, MTU: tc.configuredRouteMTU}})
+			}
+			if err := c.EP.SetSockOptInt(tcpip.IPv6MTUDiscoverOption, int(tc.pmtud)); err != nil {
+				t.Fatalf("SetSockOptInt(IPv6MTUDiscoverOption, %d): %v", tc.pmtud, err)
+			}
+			c.EP.SocketOptions().SetIPv6RecvError(true)
+			changing.values = []uint32{tc.deviceMTU}
+			payload := newRandomPayload(65528)
+			if _, err := writeWithGSO(c, context.UnicastV6, payload, 0); !cmpError(err, &tcpip.ErrMessageTooLong{}) {
+				t.Fatalf("writeWithGSO() failed with %v, want %s", err, &tcpip.ErrMessageTooLong{})
+			}
+			sockErr := c.EP.SocketOptions().DequeueErr()
+			if sockErr == nil {
+				t.Fatal("the write queued no error")
+			}
+			if got := sockErr.Cause.Info(); got != tc.wantInfo {
+				t.Errorf("the queued error reports %d bytes, want %d", got, tc.wantInfo)
+			}
+		})
+	}
+}
+
+// cmpError reports whether err has the same type as want, or both are nil.
+func cmpError(err, want tcpip.Error) bool {
+	if want == nil {
+		return err == nil
+	}
+	return err != nil && fmt.Sprintf("%T", err) == fmt.Sprintf("%T", want)
+}
+
 // TestQueuedErrorsAreReleased checks that a socket releases the payloads of
 // the errors on its error queue when it closes or turns IP_RECVERR off. The
 // leak check in TestMain fails the package when one is not released.
@@ -2526,6 +3694,307 @@ func TestQueuedErrorsAreReleased(t *testing.T) {
 				t.Errorf("ErrQueueSize() = %d, want 0", size)
 			}
 		})
+	}
+}
+
+type incrementingUint16Reader struct {
+	next uint16
+	step uint16
+}
+
+func (r *incrementingUint16Reader) Read(p []byte) (int, error) {
+	if len(p) >= 2 {
+		binary.NativeEndian.PutUint16(p[:2], r.next)
+		for i := 2; i < len(p); i++ {
+			p[i] = 0
+		}
+	}
+	r.next += r.step
+	return len(p), nil
+}
+
+func TestUDPGSOReconnectionReseedsIPv4ID(t *testing.T) {
+	rng := &incrementingUint16Reader{next: 100, step: 100}
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+		MTU:         gsoTestMTU,
+		HandleLocal: true,
+		SecureRNG:   rng,
+	})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+	remote := *getWriteOptionsForFlow(context.UnicastV4).To
+	for i := 0; i < 3; i++ {
+		wantID := rng.next
+		if i != 1 {
+			wantID += rng.step
+		}
+		if i == 2 {
+			if err := c.EP.Disconnect(); err != nil {
+				t.Fatalf("Disconnect: %v", err)
+			}
+		}
+		if err := c.EP.Connect(remote); err != nil {
+			t.Fatalf("Connect(%d): %v", i, err)
+		}
+		payload := make([]byte, 100)
+		if n, err := writeWithGSO(c, context.UnicastV4, payload, 100); err != nil || n != int64(len(payload)) {
+			t.Fatalf("writeWithGSO(%d) = (%d, %v), want (%d, nil)", i, n, err, len(payload))
+		}
+		ids := readSentIPv4IDs(t, c)
+		if len(ids) != 1 {
+			t.Fatalf("write %d sent %d datagrams, want 1", i, len(ids))
+		}
+		if got := ids[0]; got != wantID {
+			t.Errorf("write %d IPv4 ID = %d, want reseeded ID %d", i, got, wantID)
+		}
+	}
+}
+
+type changingMTUEndpoint struct {
+	stack.LinkEndpoint
+	values []uint32
+	calls  int
+}
+
+func (e *changingMTUEndpoint) MTU() uint32 {
+	if len(e.values) == 0 {
+		return 1500
+	}
+	i := e.calls
+	if i >= len(e.values) {
+		i = len(e.values) - 1
+	}
+	e.calls++
+	return e.values[i]
+}
+
+func TestFinalRouteErrorUsesRejectedMTU(t *testing.T) {
+	changing := &changingMTUEndpoint{}
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+		MTU:         gsoTestMTU,
+		HandleLocal: true,
+		LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+			changing.LinkEndpoint = ep
+			return changing
+		},
+	})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+	if err := c.EP.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDo)); err != nil {
+		t.Fatalf("SetSockOptInt: %v", err)
+	}
+	c.EP.SocketOptions().SetIPv4RecvError(true)
+	changing.values = []uint32{1500, 1500, 1280, 1500}
+	if _, err := writeWithGSO(c, context.UnicastV4, newRandomPayload(1400), 1400); !cmpError(err, &tcpip.ErrMessageTooLong{}) {
+		t.Fatalf("write error = %v, want ErrMessageTooLong", err)
+	}
+	sockErr := c.EP.SocketOptions().DequeueErr()
+	if sockErr == nil {
+		t.Fatal("final-route rejection queued no extended error")
+	}
+	if got := sockErr.Cause.Info(); got != 1280 {
+		t.Errorf("ee_info = %d, want rejection MTU 1280; MTU calls = %d", got, changing.calls)
+	}
+}
+
+func TestDeviceMTUReadOnceForQueuedError(t *testing.T) {
+	changing := &changingMTUEndpoint{}
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+		MTU:         1500,
+		HandleLocal: true,
+		LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+			changing.LinkEndpoint = ep
+			return changing
+		},
+	})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV6, udp.ProtocolNumber)
+	c.Stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv6EmptySubnet, NIC: context.NICID, MTU: 1400}})
+	if err := c.EP.SetSockOptInt(tcpip.IPv6MTUDiscoverOption, int(tcpip.PMTUDiscoveryProbe)); err != nil {
+		t.Fatalf("SetSockOptInt(IPv6MTUDiscoverOption, PROBE): %v", err)
+	}
+	c.EP.SocketOptions().SetIPv6RecvError(true)
+	changing.values = []uint32{1280, 1500}
+	if _, err := writeWithGSO(c, context.UnicastV6, make([]byte, 65528), 0); !cmpError(err, &tcpip.ErrMessageTooLong{}) {
+		t.Fatalf("oversized write error = %v, want ErrMessageTooLong", err)
+	}
+	sockErr := c.EP.SocketOptions().DequeueErr()
+	if sockErr == nil {
+		t.Fatal("oversized write queued no error")
+	}
+	if got := sockErr.Cause.Info(); got != 1280 {
+		t.Errorf("queued error MTU = %d, want first snapshot 1280; MTU calls = %d", got, changing.calls)
+	}
+	if changing.calls != 1 {
+		t.Errorf("DeviceMTU calls = %d, want 1", changing.calls)
+	}
+}
+
+func TestIPv4GSODeviceMTUSnapshotAcrossValidation(t *testing.T) {
+	changing := &changingMTUEndpoint{}
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+		MTU:         1500,
+		HandleLocal: true,
+		LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+			changing.LinkEndpoint = ep
+			return changing
+		},
+	})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+	c.Stack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: context.NICID, MTU: 1400}})
+	if err := c.EP.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryProbe)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, PROBE): %v", err)
+	}
+	changing.values = []uint32{1500, 60}
+	payload := make([]byte, 100)
+	n, err := writeWithGSO(c, context.UnicastV4, payload, 100)
+	if err != nil || n != int64(len(payload)) {
+		t.Fatalf("writeWithGSO() = (%d, %v), want (%d, nil) with one MTU snapshot", n, err, len(payload))
+	}
+	if changing.calls != 1 {
+		t.Errorf("DeviceMTU calls = %d, want 1", changing.calls)
+	}
+}
+
+func TestGSODeviceMTUSnapshotAcrossSegmentation(t *testing.T) {
+	for _, tc := range []struct {
+		flow      context.TestFlow
+		wantCalls int
+	}{
+		{flow: context.UnicastV4, wantCalls: 4},
+		{flow: context.UnicastV6, wantCalls: 3},
+	} {
+		t.Run(tc.flow.String(), func(t *testing.T) {
+			changing := &changingMTUEndpoint{}
+			c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+				MTU:         1500,
+				HandleLocal: true,
+				LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+					changing.LinkEndpoint = ep
+					return changing
+				},
+			})
+			defer c.Cleanup()
+			c.CreateEndpointForFlow(tc.flow, udp.ProtocolNumber)
+			if tc.flow.IsV4() {
+				if err := c.EP.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryProbe)); err != nil {
+					t.Fatalf("SetSockOptInt(MTUDiscoverOption, PROBE): %v", err)
+				}
+			} else {
+				if err := c.EP.SetSockOptInt(tcpip.IPv6MTUDiscoverOption, int(tcpip.PMTUDiscoveryProbe)); err != nil {
+					t.Fatalf("SetSockOptInt(IPv6MTUDiscoverOption, PROBE): %v", err)
+				}
+			}
+			changing.values = []uint32{1500, 1500, 1280}
+			payload := make([]byte, 2800)
+			callsBeforeWrite := changing.calls
+			n, err := writeWithGSO(c, tc.flow, payload, 1400)
+			datagrams := readSentDatagrams(t, c)
+			if err != nil || n != int64(len(payload)) {
+				t.Fatalf("writeWithGSO() = (%d, %v), want (%d, nil) with one MTU snapshot", n, err, len(payload))
+			}
+			if len(datagrams) != 2 {
+				t.Fatalf("sent datagrams = %d, want 2", len(datagrams))
+			}
+			for i, datagram := range datagrams {
+				if datagram.fragmented || len(datagram.payload) != 1400 {
+					t.Errorf("datagram %d fragmented = %t, payload bytes = %d, want false, 1400", i, datagram.fragmented, len(datagram.payload))
+				}
+			}
+			if got := changing.calls - callsBeforeWrite; got != tc.wantCalls {
+				t.Errorf("DeviceMTU calls during write = %d, want %d", got, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestConnectedRouteRefreshAfterBindToDeviceTransition(t *testing.T) {
+	for _, initial := range []tcpip.NICID{0, 1} {
+		t.Run(fmt.Sprintf("device-%d-to-%d", initial, 1-initial), func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			if err := s.CreateNIC(1, channel.New(1, 1500, "")); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+			local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+			if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: local.WithPrefix(),
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			remote := tcpip.FullAddress{Addr: tcpip.AddrFrom4([4]byte{192, 0, 2, 2}), Port: 4242}
+			s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: 1}})
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			if err := ep.SocketOptions().SetBindToDevice(int32(initial)); err != nil {
+				t.Fatalf("SetBindToDevice(%d): %v", initial, err)
+			}
+			if err := ep.Connect(remote); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			next := tcpip.NICID(1) - initial
+			if err := ep.SocketOptions().SetBindToDevice(int32(next)); err != nil {
+				t.Fatalf("SetBindToDevice(%d): %v", next, err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: 1}})
+			if _, err := ep.Write(bytes.NewReader([]byte{'x'}), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write after device transition %d to %d: %v", initial, next, err)
+			}
+			localAddr, err := ep.GetLocalAddress()
+			if err != nil {
+				t.Fatalf("GetLocalAddress: %v", err)
+			}
+			id := stack.TransportEndpointID{LocalAddress: localAddr.Addr, LocalPort: localAddr.Port, RemoteAddress: remote.Addr, RemotePort: remote.Port}
+			if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber, id, next); got == nil {
+				t.Errorf("demux lookup on new device %d = nil, want connected endpoint", next)
+			}
+			if next != 0 {
+				if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber, id, initial); got != nil {
+					t.Errorf("demux lookup on old device %d retained the connected endpoint", initial)
+				}
+			}
+
+		})
+	}
+}
+
+func TestFinalRouteErrorUsesOneMTUSnapshot(t *testing.T) {
+	changing := &changingMTUEndpoint{}
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+		MTU:         gsoTestMTU,
+		HandleLocal: true,
+		LinkEndpointWrapper: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+			changing.LinkEndpoint = ep
+			return changing
+		},
+	})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+	if err := c.EP.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDo)); err != nil {
+		t.Fatalf("SetSockOptInt: %v", err)
+	}
+	c.EP.SocketOptions().SetIPv4RecvError(true)
+	changing.values = []uint32{1500, 1500, 19, 1500}
+	if _, err := writeWithGSO(c, context.UnicastV4, newRandomPayload(1400), 1400); !cmpError(err, &tcpip.ErrMessageTooLong{}) {
+		t.Fatalf("write error = %v, want ErrMessageTooLong", err)
+	}
+	sockErr := c.EP.SocketOptions().DequeueErr()
+	if sockErr == nil {
+		t.Fatal("final-route rejection queued no extended error")
+	}
+	if got := sockErr.Cause.Info(); got != 19 {
+		t.Errorf("ee_info = %d, want the MTU that rejected the write, 19; MTU calls = %d", got, changing.calls)
+	}
+	if got := changing.calls; got != 3 {
+		t.Errorf("DeviceMTU calls = %d, want 3", got)
 	}
 }
 

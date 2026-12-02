@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/internal/fragmentation"
 	iptestutil "gvisor.dev/gvisor/pkg/tcpip/network/internal/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -1275,6 +1276,70 @@ func udpGen(payload []byte, multiplier uint8, src, dst tcpip.Address) []byte {
 	sum = checksum.Checksum(payload, sum)
 	u.SetChecksum(^u.CalculateChecksum(sum))
 	return hdr.View()
+}
+
+func TestIPv6ReassemblyRetainsUDPWriteAggregate(t *testing.T) {
+	const (
+		linkAddr = tcpip.LinkAddress("\x0a\x0b\x0c\x0d\x0e\x0e")
+		nicID    = 1
+	)
+	c := newTestContext()
+	s := c.s
+	e := channel.New(1, 1500, linkAddr)
+	defer e.Close()
+	if err := s.CreateNIC(nicID, e); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{Protocol: ProtocolNumber, AddressWithPrefix: addr2.WithPrefix()}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv6EmptySubnet, NIC: nicID}})
+
+	hdr := prependable.New(header.IPv6MinimumSize + header.IPv6FragmentHeaderSize)
+	ip := header.IPv6(hdr.Prepend(header.IPv6MinimumSize + header.IPv6FragmentHeaderSize))
+	fragmentFields := header.IPv6SerializableFragmentExtHdr{FragmentOffset: 0, M: true, Identification: 99}
+	fields := header.IPv6Fields{
+		PayloadLength:     header.IPv6FragmentHeaderSize + 16,
+		TransportProtocol: header.UDPProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           addr1,
+		DstAddr:           addr2,
+	}
+	fields.ExtensionHeaders = append(fields.ExtensionHeaders, &fragmentFields)
+	ip.Encode(&fields)
+	payload := make([]byte, 16)
+	header.UDP(payload[:header.UDPMinimumSize]).Encode(&header.UDPFields{SrcPort: 1000, DstPort: 2000, Length: 16})
+	released := 0
+	defer func() {
+		c.cleanup()
+		if released != 1 {
+			t.Errorf("aggregate releases after stack destruction = %d, want 1", released)
+		}
+	}()
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(append(hdr.View(), payload...)),
+		OnRelease: func() {
+			released++
+		},
+	})
+	pkt.NetworkProtocolNumber = ProtocolNumber
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	pkt.GSOOptions.UDPWriteForWrite().WriteResult = &stack.UDPWriteResult{SendBufferCharge: 60}
+	pkt.GSOOptions.UDPWriteForWrite().WriteResultPayloadShared = true
+	e.InjectInbound(ProtocolNumber, pkt)
+	protocol := s.NetworkProtocolInstance(ProtocolNumber).(stack.PendingUDPWriteNetworkProtocol)
+	pending := protocol.PendingUDPWritePackets()
+	for _, pendingPkt := range pending {
+		pendingPkt.DecRef()
+	}
+	if len(pending) != 1 {
+		pkt.DecRef()
+		t.Fatalf("pending fragments = %d, want 1", len(pending))
+	}
+	pkt.DecRef()
+	if released != 0 {
+		t.Errorf("aggregate released while IPv6 reassembly retains a fragment = %d, want 0", released)
+	}
 }
 
 func TestReceiveIPv6Fragments(t *testing.T) {
@@ -2985,6 +3050,42 @@ func TestFragmentationWritePacket(t *testing.T) {
 	}
 }
 
+func TestOrdinaryTCPHasNoUDPWriteMetadata(t *testing.T) {
+	ctx := newTestContext()
+	defer ctx.cleanup()
+	ep := iptestutil.NewMockLinkEndpoint(1500, nil, math.MaxInt32)
+	defer ep.Close()
+	r := buildRoute(t, ctx, ep)
+	defer r.Release()
+	pkt := iptestutil.MakeRandPkt(header.TCPMinimumSize, extraHeaderReserve+header.IPv6MinimumSize, []int{20}, header.IPv6ProtocolNumber)
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = header.TCPProtocolNumber
+	if err := r.WritePacket(stack.NetworkHeaderParams{Protocol: tcp.ProtocolNumber, TTL: 42}, pkt); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+	if got := pkt.GSOOptions.UDPWrite; got != nil {
+		t.Fatalf("ordinary TCP acquired UDP write metadata: udpWrite=%+v route=%+v", got, got.MessageTooLongRoute)
+	}
+}
+
+func TestSuccessfulOrdinaryUDPHasNoWriteMetadata(t *testing.T) {
+	ctx := newTestContext()
+	defer ctx.cleanup()
+	ep := iptestutil.NewMockLinkEndpoint(1500, nil, math.MaxInt32)
+	defer ep.Close()
+	r := buildRoute(t, ctx, ep)
+	defer r.Release()
+	pkt := iptestutil.MakeRandPkt(header.UDPMinimumSize, extraHeaderReserve+header.IPv6MinimumSize, []int{20}, header.IPv6ProtocolNumber)
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	if err := r.WritePacket(stack.NetworkHeaderParams{Protocol: udp.ProtocolNumber, TTL: 42}, pkt); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+	if got := pkt.GSOOptions.UDPWrite; got != nil {
+		t.Fatalf("successful ordinary UDP acquired write metadata: udpWrite=%+v route=%+v", got, got.MessageTooLongRoute)
+	}
+}
+
 // TestFragmentationErrors checks that errors are returned from WritePacket
 // correctly.
 func TestFragmentationErrors(t *testing.T) {
@@ -4687,6 +4788,113 @@ func TestRecalculateChecksum(t *testing.T) {
 
 			if gotChecksum != test.wantChecksum {
 				t.Errorf("got checksum = 0x%04x, want 0x%04x", gotChecksum, test.wantChecksum)
+			}
+		})
+	}
+}
+
+func TestUDPOutgoingPacketErrorReportsEveryWriteOwner(t *testing.T) {
+	e := &endpoint{}
+	var global tcpip.IPStats
+	e.stats.localStats.IP.OutgoingPacketErrors = &tcpip.StatCounter{}
+	global.OutgoingPacketErrors = &tcpip.StatCounter{}
+	e.stats.ip.Init(&e.stats.localStats.IP, &global)
+	first := stack.NewUDPWriteResult()
+	second := stack.NewUDPWriteResult()
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv6MinimumSize + header.UDPMinimumSize,
+		Payload:            buffer.MakeWithData(make([]byte, 100)),
+	})
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	pkt.TransportHeader().Push(header.UDPMinimumSize)
+	pkt.NetworkHeader().Push(header.IPv6MinimumSize)
+	pkt.GSOOptions = stack.GSO{
+		Type: stack.GSOGvisor, MSS: 100,
+		UDPWrite: &stack.UDPWriteGSO{
+			EgressMTU: 60, WriteResult: first, AdditionalWriteResults: []*stack.UDPWriteResult{second},
+		},
+	}
+	for i := 0; i < 2; i++ {
+		if err := e.CheckUDPPacketMTU(pkt); err == nil {
+			t.Fatal("CheckUDPPacketMTU succeeded, want EMSGSIZE")
+		}
+	}
+	if got := e.stats.localStats.IP.OutgoingPacketErrors.Value(); got != 2 {
+		t.Errorf("local OutgoingPacketErrors = %d, want 2, one per write", got)
+	}
+	if got := global.OutgoingPacketErrors.Value(); got != 2 {
+		t.Errorf("global OutgoingPacketErrors = %d, want 2, one per write", got)
+	}
+	if !first.OutgoingPacketErrorReported.Load() || !second.OutgoingPacketErrorReported.Load() {
+		t.Errorf("reported flags = (%t, %t), want (true, true)", first.OutgoingPacketErrorReported.Load(), second.OutgoingPacketErrorReported.Load())
+	}
+}
+
+func TestLastExtensionHeaderOffsetRejectsTruncatedExtension(t *testing.T) {
+	ipHeaders := make(header.IPv6, header.IPv6MinimumSize)
+	ipHeaders.SetNextHeader(uint8(header.IPv6ExperimentExtHdrIdentifier))
+	if got := lastExtensionHeaderOffset(ipHeaders); got != -1 {
+		t.Errorf("lastExtensionHeaderOffset(missing extension header) = %d, want -1", got)
+	}
+}
+
+func TestFragmentPreservesExperimentHeaderOrder(t *testing.T) {
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: 64})
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = udp.ProtocolNumber
+	header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize)).Encode(&header.UDPFields{
+		SrcPort: 1000,
+		DstPort: 2000,
+		Length:  header.UDPMinimumSize,
+	})
+	originalIPHeaders := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize + header.IPv6ExperimentHdrLength))
+	originalIPHeaders.Encode(&header.IPv6Fields{
+		TransportProtocol: udp.ProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           addr1,
+		DstAddr:           addr2,
+		ExtensionHeaders:  header.IPv6ExtHdrSerializer{&header.IPv6ExperimentExtHdr{Value: 0x1234}},
+	})
+	fragmenter := fragmentation.MakePacketFragmenter(pkt, 8, 64)
+	defer fragmenter.Release()
+	fragment, more := buildNextFragment(&fragmenter, originalIPHeaders, udp.ProtocolNumber, 1)
+	if more {
+		t.Fatal("empty UDP payload produced another fragment")
+	}
+	defer fragment.DecRef()
+	got := fragment.NetworkHeader().Slice()
+	if len(got) != header.IPv6MinimumSize+header.IPv6ExperimentHdrLength+header.IPv6FragmentHeaderSize {
+		t.Fatalf("fragment header length = %d", len(got))
+	}
+	if got[6] != uint8(header.IPv6ExperimentExtHdrIdentifier) {
+		t.Errorf("base Next Header = %d, want experiment %d", got[6], header.IPv6ExperimentExtHdrIdentifier)
+	}
+	if got[header.IPv6MinimumSize] != uint8(header.IPv6FragmentExtHdrIdentifier) {
+		t.Errorf("experiment Next Header = %d, want fragment %d", got[header.IPv6MinimumSize], header.IPv6FragmentExtHdrIdentifier)
+	}
+	if got[header.IPv6MinimumSize+header.IPv6ExperimentHdrLength] != uint8(udp.ProtocolNumber) {
+		t.Errorf("fragment Next Header = %d, want UDP %d", got[header.IPv6MinimumSize+header.IPv6ExperimentHdrLength], udp.ProtocolNumber)
+	}
+}
+
+func TestDNATRequiresFullChecksum(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		originalRequires   bool
+		newRouteRequires   bool
+		newRoutePacketLoop bool
+		wantFullChecksum   bool
+	}{
+		{name: "bothOffloaded", originalRequires: false, newRouteRequires: false, newRoutePacketLoop: false, wantFullChecksum: false},
+		{name: "newRouteRequires", originalRequires: false, newRouteRequires: true, newRoutePacketLoop: false, wantFullChecksum: true},
+		{name: "localDelivery", originalRequires: false, newRouteRequires: false, newRoutePacketLoop: true, wantFullChecksum: true},
+		{name: "originalRouteRequires", originalRequires: true, newRouteRequires: false, newRoutePacketLoop: false, wantFullChecksum: false},
+		{name: "bothRequire", originalRequires: true, newRouteRequires: true, newRoutePacketLoop: true, wantFullChecksum: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := dnatRequiresFullChecksum(test.originalRequires, test.newRouteRequires, test.newRoutePacketLoop); got != test.wantFullChecksum {
+				t.Errorf("dnatRequiresFullChecksum(%t, %t, %t) = %t, want %t", test.originalRequires, test.newRouteRequires, test.newRoutePacketLoop, got, test.wantFullChecksum)
 			}
 		})
 	}

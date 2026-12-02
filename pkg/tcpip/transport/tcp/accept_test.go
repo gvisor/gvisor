@@ -247,3 +247,85 @@ func TestListenerShrinkingBacklogUsesCookies(t *testing.T) {
 		}
 	}
 }
+
+func TestSynCookieResponseClearsDFOnLockedRoute(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	link := channel.New(1, 1500, "")
+	s := stack.New(stack.Options{
+		Clock:              faketime.NewManualClock(),
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(s.Destroy)
+	t.Cleanup(link.Close)
+	const nicID tcpip.NICID = 1
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remote := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID, MTU: 1400, MTULocked: true}})
+	alwaysUseSynCookies := tcpip.TCPAlwaysUseSynCookies(true)
+	if err := s.SetTransportProtocolOption(ProtocolNumber, &alwaysUseSynCookies); err != nil {
+		t.Fatalf("SetTransportProtocolOption(TCPAlwaysUseSynCookies=true): %v", err)
+	}
+	var wq waiter.Queue
+	endpoint, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	listener := endpoint.(*Endpoint)
+	t.Cleanup(listener.Close)
+	if err := listener.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryWant)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption): %v", err)
+	}
+	const listenPort uint16 = 8080
+	if err := listener.Bind(tcpip.FullAddress{Port: listenPort}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if err := listener.Listen(1); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+
+	b := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
+	ip := header.IPv4(b)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(b)),
+		TTL:         64,
+		Protocol:    uint8(ProtocolNumber),
+		SrcAddr:     remote,
+		DstAddr:     local,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	tcp := header.TCP(b[header.IPv4MinimumSize:])
+	tcp.Encode(&header.TCPFields{
+		SrcPort:    40000,
+		DstPort:    listenPort,
+		SeqNum:     100,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn,
+		WindowSize: 65535,
+	})
+	pseudo := header.PseudoHeaderChecksum(ProtocolNumber, remote, local, header.TCPMinimumSize)
+	tcp.SetChecksum(^tcp.CalculateChecksum(pseudo))
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b)})
+	defer pkt.DecRef()
+	link.InjectInbound(ipv4.ProtocolNumber, pkt)
+
+	response := link.ReadContext(ctx)
+	if response == nil {
+		t.Fatalf("no SYN-ACK: %v", ctx.Err())
+	}
+	defer response.DecRef()
+	responseIP := header.IPv4(response.NetworkHeader().Slice())
+	if df := responseIP.Flags()&header.IPv4FlagDontFragment != 0; df {
+		t.Errorf("SYN-ACK DF = true on locked route, want false")
+	}
+}

@@ -13,11 +13,16 @@
 // limitations under the License.
 
 #include <arpa/inet.h>
+#ifdef __linux__
+#include <linux/capability.h>
+#endif
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
 #include <netinet/udp.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -26,12 +31,16 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/capability_util.h"
 #include "test/util/file_descriptor.h"
+#ifdef __linux__
+#include "test/util/linux_capability_util.h"
+#endif
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
@@ -401,6 +410,50 @@ TEST_F(RawHDRINCL, SendAndReceiveIPHdrIncl) {
                 SyscallFailsWithErrno(EAGAIN));
   }
 }
+
+#ifdef __linux__
+TEST_F(RawHDRINCL, DeviceMTUBoundary) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  struct ifreq ifr = {};
+  strncpy(ifr.ifr_name, "lo", IFNAMSIZ);
+  ASSERT_THAT(ioctl(socket_, SIOCGIFFLAGS, &ifr), SyscallSucceeds());
+  ifr.ifr_flags |= IFF_UP;
+  ASSERT_THAT(ioctl(socket_, SIOCSIFFLAGS, &ifr), SyscallSucceeds());
+  constexpr int pmtud = IP_PMTUDISC_PROBE;
+  ASSERT_THAT(
+      setsockopt(socket_, SOL_IP, IP_MTU_DISCOVER, &pmtud, sizeof(pmtud)),
+      SyscallSucceeds());
+  for (const size_t packet_size : {size_t{65535}, size_t{65536}}) {
+    SCOPED_TRACE(packet_size);
+    std::vector<char> packet(packet_size, 0);
+    struct iphdr ip = LoopbackHeader();
+    ip.tot_len = htons(static_cast<uint16_t>(packet_size));
+    memcpy(packet.data(), &ip, sizeof(ip));
+    if (packet_size == 65535) {
+      EXPECT_THAT(
+          sendto(socket_, packet.data(), packet.size(), 0,
+                 reinterpret_cast<struct sockaddr*>(&addr_), sizeof(addr_)),
+          SyscallSucceedsWithValue(packet_size));
+    } else {
+      EXPECT_THAT(
+          sendto(socket_, packet.data(), packet.size(), 0,
+                 reinterpret_cast<struct sockaddr*>(&addr_), sizeof(addr_)),
+          SyscallFailsWithErrno(EMSGSIZE));
+    }
+  }
+  for (const int value : {IP_PMTUDISC_INTERFACE, IP_PMTUDISC_OMIT}) {
+    SCOPED_TRACE(value);
+    ASSERT_THAT(
+        setsockopt(socket_, SOL_IP, IP_MTU_DISCOVER, &value, sizeof(value)),
+        SyscallSucceeds());
+    int got = -1;
+    socklen_t got_len = sizeof(got);
+    ASSERT_THAT(getsockopt(socket_, SOL_IP, IP_MTU_DISCOVER, &got, &got_len),
+                SyscallSucceeds());
+    EXPECT_EQ(got, value);
+  }
+}
+#endif
 
 }  // namespace
 

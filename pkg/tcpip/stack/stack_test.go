@@ -19,6 +19,7 @@ package stack_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"net"
@@ -31,18 +32,22 @@ import (
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func TestClockResolution(t *testing.T) {
@@ -276,7 +281,7 @@ func (*fakeNetworkEndpoint) WritePackets(*stack.Route, stack.PacketBufferList, s
 	panic("not implemented")
 }
 
-func (*fakeNetworkEndpoint) WriteHeaderIncludedPacket(*stack.Route, *stack.PacketBuffer) tcpip.Error {
+func (*fakeNetworkEndpoint) WriteHeaderIncludedPacket(*stack.Route, stack.NetworkHeaderParams, *stack.PacketBuffer) tcpip.Error {
 	return &tcpip.ErrNotSupported{}
 }
 
@@ -4696,6 +4701,779 @@ func TestRemoveRoutes(t *testing.T) {
 	}
 }
 
+func TestFindRouteFallbackReplacementBeforeConstruction(t *testing.T) {
+	const (
+		nicID1 = 1
+		nicID2 = 2
+	)
+	localAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{203, 0, 113, 2})
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	ep1 := channel.New(4, 1500, "")
+	if err := s.CreateNIC(nicID1, ep1); err != nil {
+		t.Fatalf("CreateNIC(%d): %v", nicID1, err)
+	}
+	ep2 := channel.New(4, 1500, "")
+	if err := s.CreateNIC(nicID2, ep2); err != nil {
+		t.Fatalf("CreateNIC(%d): %v", nicID2, err)
+	}
+	if err := s.AddProtocolAddress(nicID1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: localAddr.WithPrefix(),
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
+	route := tcpip.Route{Destination: remoteAddr.WithPrefix().Subnet(), NIC: nicID2, MTU: 1500}
+	s.SetRouteTable([]tcpip.Route{route})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.Bind(tcpip.FullAddress{NIC: nicID1, Addr: localAddr}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteAddr, Port: 42}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	unrelatedAddr := tcpip.AddrFrom4([4]byte{203, 0, 113, 99})
+	s.AddRoute(tcpip.Route{Destination: unrelatedAddr.WithPrefix().Subnet(), NIC: nicID2})
+
+	selected := make(chan struct{})
+	resume := make(chan struct{})
+	resumed := false
+	release := func() {
+		if !resumed {
+			close(resume)
+			resumed = true
+		}
+	}
+	defer release()
+	s.SetRouteFallbackSelectedForTest(func() {
+		close(selected)
+		<-resume
+	})
+	payload := make([]byte, 2800)
+	writeDone := make(chan struct{})
+	var written int64
+	var writeErr tcpip.Error
+	go func() {
+		written, writeErr = ep.Write(bytes.NewReader(payload), tcpip.WriteOptions{
+			ControlMessages: tcpip.SendableControlMessages{GSOSize: 1400},
+		})
+		close(writeDone)
+	}()
+	select {
+	case <-selected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("fallback selection did not reach the test barrier")
+	}
+	route.MTU = 1280
+	s.ReplaceRoute(route)
+	release()
+	select {
+	case <-writeDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("write did not finish after fallback construction resumed")
+	}
+	if _, ok := writeErr.(*tcpip.ErrMessageTooLong); !ok || written != 0 {
+		t.Errorf("Write = (%d, %v), want (0, ErrMessageTooLong)", written, writeErr)
+	}
+	for {
+		pkt := ep2.Read()
+		if pkt == nil {
+			break
+		}
+		pkt.DecRef()
+		t.Error("write emitted a packet after the route MTU changed to 1280")
+	}
+}
+
+type removeBlockingQDisc struct {
+	stack.QueueingDiscipline
+	closeStarted chan struct{}
+	resumeClose  chan struct{}
+}
+
+func (q *removeBlockingQDisc) Close() {
+	close(q.closeStarted)
+	<-q.resumeClose
+	q.QueueingDiscipline.Close()
+}
+
+type recreateOnCloseLink struct {
+	stack.LinkEndpoint
+	owner       *stack.Stack
+	id          tcpip.NICID
+	replacement stack.LinkEndpoint
+	result      chan<- tcpip.Error
+}
+
+func (l *recreateOnCloseLink) Close() {
+	l.result <- l.owner.CreateNIC(l.id, l.replacement)
+	l.LinkEndpoint.Close()
+}
+
+func TestRemoveNICCloseCanRecreateSameID(t *testing.T) {
+	s := stack.New(stack.Options{})
+	recreateResult := make(chan tcpip.Error, 1)
+	link := &recreateOnCloseLink{
+		LinkEndpoint: channel.New(1, 1500, ""),
+		owner:        s,
+		id:           1,
+		replacement:  channel.New(1, 1500, ""),
+		result:       recreateResult,
+	}
+	if err := s.CreateNIC(1, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	removeDone := make(chan tcpip.Error, 1)
+	go func() { removeDone <- s.RemoveNIC(1) }()
+	select {
+	case err := <-recreateResult:
+		if err != nil {
+			t.Fatalf("CreateNIC from Close: %v", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("RemoveNIC and same-ID CreateNIC deadlocked inside LinkEndpoint.Close")
+	}
+	select {
+	case err := <-removeDone:
+		if err != nil {
+			t.Fatalf("RemoveNIC: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RemoveNIC did not return after Close recreation completed")
+	}
+	s.Destroy()
+}
+
+type closeBlockingLink struct {
+	stack.LinkEndpoint
+	closeStarted chan struct{}
+	resumeClose  chan struct{}
+	once         sync.Once
+}
+
+func (l *closeBlockingLink) Close() {
+	l.once.Do(func() { close(l.closeStarted) })
+	<-l.resumeClose
+	l.LinkEndpoint.Close()
+}
+
+func TestRemoveNICRecreationWaitsForLinkClose(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	link := &closeBlockingLink{
+		LinkEndpoint: channel.New(1, 1500, ""),
+		closeStarted: make(chan struct{}),
+		resumeClose:  make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resume := func() { resumeOnce.Do(func() { close(link.resumeClose) }) }
+	defer resume()
+	if err := s.CreateNIC(1, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	removeDone := make(chan tcpip.Error, 1)
+	go func() { removeDone <- s.RemoveNIC(1) }()
+	select {
+	case <-link.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("RemoveNIC did not enter link Close")
+	}
+	recreateDone := make(chan tcpip.Error, 1)
+	go func() { recreateDone <- s.CreateNIC(1, link) }()
+	var recreateErr tcpip.Error
+	recreatedBeforeClose := false
+	select {
+	case recreateErr = <-recreateDone:
+		recreatedBeforeClose = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	resume()
+	select {
+	case err := <-removeDone:
+		if err != nil {
+			t.Errorf("RemoveNIC: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RemoveNIC did not finish after link Close resumed")
+	}
+	if !recreatedBeforeClose {
+		select {
+		case recreateErr = <-recreateDone:
+		case <-time.After(time.Second):
+			t.Fatal("CreateNIC did not finish after link Close")
+		}
+	}
+	if recreatedBeforeClose {
+		t.Error("CreateNIC completed before the old link Close finished")
+	}
+	if recreateErr != nil {
+		t.Errorf("CreateNIC: %v", recreateErr)
+	}
+}
+
+func TestRemoveNICDifferentIDSameLinkWaitsForClose(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	link := &closeBlockingLink{
+		LinkEndpoint: channel.New(1, 1500, ""),
+		closeStarted: make(chan struct{}),
+		resumeClose:  make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resume := func() { resumeOnce.Do(func() { close(link.resumeClose) }) }
+	defer resume()
+	if err := s.CreateNIC(1, link); err != nil {
+		t.Fatalf("CreateNIC(1): %v", err)
+	}
+	removeDone := make(chan tcpip.Error, 1)
+	go func() { removeDone <- s.RemoveNIC(1) }()
+	select {
+	case <-link.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("RemoveNIC did not enter link Close")
+	}
+	recreateDone := make(chan tcpip.Error, 1)
+	go func() { recreateDone <- s.CreateNIC(2, link) }()
+	select {
+	case err := <-recreateDone:
+		resume()
+		if err == nil {
+			t.Fatal("CreateNIC(2) succeeded while the old link Close was blocked")
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+	resume()
+	select {
+	case err := <-removeDone:
+		if err != nil {
+			t.Errorf("RemoveNIC: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RemoveNIC did not finish after link Close resumed")
+	}
+	select {
+	case err := <-recreateDone:
+		if err != nil {
+			t.Errorf("CreateNIC(2) after Close: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CreateNIC(2) remained blocked after link Close")
+	}
+}
+
+type detachNotifyLink struct {
+	stack.LinkEndpoint
+	detached chan struct{}
+	once     sync.Once
+}
+
+func (l *detachNotifyLink) Attach(dispatcher stack.NetworkDispatcher) {
+	l.LinkEndpoint.Attach(dispatcher)
+	if dispatcher == nil {
+		l.once.Do(func() { close(l.detached) })
+	}
+}
+
+func TestSetNICStackRejectsMovedLinkRecreation(t *testing.T) {
+	destination := stack.New(stack.Options{})
+	destinationLink := channel.New(1, 1500, "")
+	qdisc := &removeBlockingQDisc{
+		QueueingDiscipline: fifo.New(destinationLink, 1, 1),
+		closeStarted:       make(chan struct{}),
+		resumeClose:        make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resume := func() { resumeOnce.Do(func() { close(qdisc.resumeClose) }) }
+	defer resume()
+	if err := destination.CreateNICWithOptions(1, destinationLink, stack.NICOptions{Name: "destination-old", QDisc: qdisc}); err != nil {
+		t.Fatalf("destination CreateNICWithOptions: %v", err)
+	}
+	destinationRemoveDone := make(chan tcpip.Error, 1)
+	go func() { destinationRemoveDone <- destination.RemoveNIC(1) }()
+	select {
+	case <-qdisc.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("destination RemoveNIC did not reach qdisc close")
+	}
+	source := stack.New(stack.Options{})
+	movedLink := &detachNotifyLink{LinkEndpoint: channel.New(1, 1500, ""), detached: make(chan struct{})}
+	if err := source.CreateNICWithOptions(1, movedLink, stack.NICOptions{Name: "moved-link"}); err != nil {
+		t.Fatalf("source CreateNICWithOptions: %v", err)
+	}
+	moveDone := make(chan tcpip.Error, 1)
+	go func() {
+		_, err := source.SetNICStack(1, destination)
+		moveDone <- err
+	}()
+	select {
+	case <-movedLink.detached:
+	case <-time.After(time.Second):
+		t.Fatal("source SetNICStack did not detach the moved link")
+	}
+	recreateDone := make(chan tcpip.Error, 1)
+	go func() {
+		recreateDone <- source.CreateNICWithOptions(1, movedLink, stack.NICOptions{Name: "source-recreated"})
+	}()
+	select {
+	case err := <-recreateDone:
+		t.Fatalf("source recreation finished before destination creation: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	resume()
+	select {
+	case err := <-moveDone:
+		if err != nil {
+			t.Fatalf("SetNICStack: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SetNICStack did not finish after destination cleanup resumed")
+	}
+	select {
+	case err := <-recreateDone:
+		if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+			t.Fatalf("source recreation error = %T %v, want ErrDuplicateNICID", err, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("source recreation did not finish after SetNICStack")
+	}
+	if source.CheckNIC(1) {
+		t.Error("source owns a NIC after same-link recreation was rejected")
+	}
+	if got := destination.GetLinkEndpointByName("moved-link"); got != movedLink {
+		t.Errorf("destination moved link = %p, want %p", got, movedLink)
+	}
+	if !movedLink.IsAttached() {
+		t.Error("moved link is detached after destination creation")
+	}
+	source.Destroy()
+	destination.Destroy()
+}
+
+func TestRemoveNICRecreationWaitsForCleanup(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	link := channel.New(1, 1500, "")
+	qdisc := &removeBlockingQDisc{
+		QueueingDiscipline: fifo.New(link, 1, 1),
+		closeStarted:       make(chan struct{}),
+		resumeClose:        make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resume := func() {
+		resumeOnce.Do(func() {
+			close(qdisc.resumeClose)
+		})
+	}
+	defer resume()
+	if err := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: qdisc}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	removeDone := make(chan tcpip.Error, 1)
+	go func() {
+		removeDone <- s.RemoveNIC(1)
+	}()
+	select {
+	case <-qdisc.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("RemoveNIC did not reach qdisc close")
+	}
+	recreateDone := make(chan tcpip.Error, 1)
+	go func() {
+		recreateDone <- s.CreateNIC(1, link)
+	}()
+	var recreateErr tcpip.Error
+	recreatedBeforeCleanup := false
+	select {
+	case recreateErr = <-recreateDone:
+		recreatedBeforeCleanup = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	resume()
+	var removeErr tcpip.Error
+	select {
+	case removeErr = <-removeDone:
+	case <-time.After(time.Second):
+		t.Fatal("RemoveNIC did not finish after qdisc close resumed")
+	}
+	if removeErr != nil {
+		t.Errorf("RemoveNIC: %v", removeErr)
+	}
+	if !recreatedBeforeCleanup {
+		select {
+		case recreateErr = <-recreateDone:
+		case <-time.After(time.Second):
+			t.Fatal("CreateNIC did not finish after old NIC cleanup")
+		}
+	}
+	if recreatedBeforeCleanup {
+		t.Error("CreateNIC completed before old NIC cleanup finished")
+	}
+	if recreateErr != nil {
+		t.Errorf("CreateNIC: %v", recreateErr)
+	}
+	if !link.IsAttached() {
+		t.Error("old NIC cleanup detached the replacement NIC")
+	}
+}
+
+func TestSetNICStackRejectsCompletedMovedLinkRecreation(t *testing.T) {
+	source := stack.New(stack.Options{})
+	defer source.Destroy()
+	destination := stack.New(stack.Options{})
+	defer destination.Destroy()
+	link := channel.New(1, 1500, "")
+	if err := source.CreateNIC(1, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if _, err := source.SetNICStack(1, destination); err != nil {
+		t.Fatalf("SetNICStack: %v", err)
+	}
+	if err := source.CreateNIC(1, link); err == nil {
+		t.Fatal("same-link source recreation succeeded after the completed move, want ErrDuplicateNICID")
+	} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+		t.Fatalf("same-link source recreation error = %T %v, want ErrDuplicateNICID", err, err)
+	}
+}
+
+func TestSetNICStackAllowsDifferentLinkRecreationAfterMove(t *testing.T) {
+	source := stack.New(stack.Options{})
+	defer source.Destroy()
+	destination := stack.New(stack.Options{})
+	defer destination.Destroy()
+	movedLink := channel.New(1, 1500, "")
+	if err := source.CreateNIC(1, movedLink); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if _, err := source.SetNICStack(1, destination); err != nil {
+		t.Fatalf("SetNICStack: %v", err)
+	}
+	replacementLink := channel.New(1, 1500, "")
+	if err := source.CreateNIC(1, replacementLink); err != nil {
+		t.Fatalf("different-link source recreation after the completed move: %v", err)
+	}
+	if _, err := source.GetNICByID(1); err != nil {
+		t.Fatalf("source replacement NIC lookup: %v", err)
+	}
+}
+
+func TestMovedLinkReservationSurvivesReplacementRemoval(t *testing.T) {
+	source := stack.New(stack.Options{})
+	defer source.Destroy()
+	destination := stack.New(stack.Options{})
+	defer destination.Destroy()
+	movedLink := channel.New(1, 1500, "")
+	if err := source.CreateNIC(1, movedLink); err != nil {
+		t.Fatalf("source CreateNIC(moved): %v", err)
+	}
+	movedID, err := source.SetNICStack(1, destination)
+	if err != nil {
+		t.Fatalf("SetNICStack: %v", err)
+	}
+	replacementLink := channel.New(1, 1500, "")
+	if err := source.CreateNIC(1, replacementLink); err != nil {
+		t.Fatalf("source CreateNIC(replacement): %v", err)
+	}
+	if err := source.RemoveNIC(1); err != nil {
+		t.Fatalf("source RemoveNIC(replacement): %v", err)
+	}
+	if err := source.CreateNIC(1, movedLink); err == nil {
+		t.Fatal("same-link source recreation succeeded after replacement removal, want ErrDuplicateNICID")
+	} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+		t.Fatalf("same-link source recreation error = %T %v, want ErrDuplicateNICID", err, err)
+	}
+	if !destination.CheckNIC(movedID) {
+		t.Fatal("destination no longer owns the moved NIC")
+	}
+	if !movedLink.IsAttached() {
+		t.Fatal("moved link is detached after rejected recreation")
+	}
+}
+
+func TestSetNICStackRecreationWaitsForCleanup(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		differentLink bool
+	}{
+		{name: "same link"},
+		{name: "different link", differentLink: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := stack.New(stack.Options{})
+			defer source.Destroy()
+			destination := stack.New(stack.Options{})
+			defer destination.Destroy()
+			link := channel.New(1, 1500, "")
+			qdisc := &removeBlockingQDisc{
+				QueueingDiscipline: fifo.New(link, 1, 1),
+				closeStarted:       make(chan struct{}),
+				resumeClose:        make(chan struct{}),
+			}
+			var resumeOnce sync.Once
+			resume := func() {
+				resumeOnce.Do(func() {
+					close(qdisc.resumeClose)
+				})
+			}
+			defer resume()
+			if err := source.CreateNICWithOptions(1, link, stack.NICOptions{Name: "move-race", QDisc: qdisc}); err != nil {
+				t.Fatalf("CreateNICWithOptions: %v", err)
+			}
+			if err := destination.CreateNICWithOptions(99, channel.New(1, 1500, ""), stack.NICOptions{Name: "move-race"}); err != nil {
+				t.Fatalf("destination CreateNICWithOptions: %v", err)
+			}
+			moveDone := make(chan tcpip.Error, 1)
+			go func() {
+				_, err := source.SetNICStack(1, destination)
+				moveDone <- err
+			}()
+			select {
+			case <-qdisc.closeStarted:
+			case <-time.After(time.Second):
+				t.Fatal("SetNICStack did not reach qdisc close")
+			}
+			replacementLink := link
+			if test.differentLink {
+				replacementLink = channel.New(1, 1500, "")
+			}
+			recreateDone := make(chan tcpip.Error, 1)
+			go func() {
+				recreateDone <- source.CreateNIC(1, replacementLink)
+			}()
+			var recreateErr tcpip.Error
+			recreatedBeforeCleanup := false
+			select {
+			case recreateErr = <-recreateDone:
+				recreatedBeforeCleanup = true
+			case <-time.After(100 * time.Millisecond):
+			}
+			resume()
+			select {
+			case moveErr := <-moveDone:
+				if moveErr == nil {
+					t.Error("SetNICStack unexpectedly succeeded despite the destination name conflict")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("SetNICStack did not finish after qdisc close resumed")
+			}
+			if !recreatedBeforeCleanup {
+				select {
+				case recreateErr = <-recreateDone:
+				case <-time.After(time.Second):
+					t.Fatal("CreateNIC did not finish after old NIC cleanup")
+				}
+			}
+			if recreatedBeforeCleanup {
+				t.Error("CreateNIC completed before SetNICStack old NIC cleanup finished")
+			}
+			if recreateErr != nil {
+				t.Errorf("CreateNIC: %v", recreateErr)
+			}
+			if !replacementLink.IsAttached() {
+				t.Error("old SetNICStack cleanup detached the replacement NIC")
+			}
+		})
+	}
+}
+
+func TestReciprocalSetNICStackDoesNotDeadlock(t *testing.T) {
+	type moveResult struct {
+		id  tcpip.NICID
+		err tcpip.Error
+	}
+	newBlockingQDisc := func(link *channel.Endpoint) *removeBlockingQDisc {
+		return &removeBlockingQDisc{
+			QueueingDiscipline: fifo.New(link, 1, 1),
+			closeStarted:       make(chan struct{}),
+			resumeClose:        make(chan struct{}),
+		}
+	}
+	stackA := stack.New(stack.Options{})
+	stackB := stack.New(stack.Options{})
+	linkA := channel.New(1, 1500, "")
+	linkB := channel.New(1, 1500, "")
+	qdiscA := newBlockingQDisc(linkA)
+	qdiscB := newBlockingQDisc(linkB)
+	if err := stackA.CreateNICWithOptions(1, linkA, stack.NICOptions{Name: "move-a", QDisc: qdiscA}); err != nil {
+		t.Fatalf("stackA.CreateNICWithOptions: %v", err)
+	}
+	if err := stackB.CreateNICWithOptions(1, linkB, stack.NICOptions{Name: "move-b", QDisc: qdiscB}); err != nil {
+		t.Fatalf("stackB.CreateNICWithOptions: %v", err)
+	}
+	var resumeA, resumeB sync.Once
+	resume := func() {
+		resumeA.Do(func() { close(qdiscA.resumeClose) })
+		resumeB.Do(func() { close(qdiscB.resumeClose) })
+	}
+	defer resume()
+	done := make(chan moveResult, 2)
+	go func() {
+		id, err := stackA.SetNICStack(1, stackB)
+		done <- moveResult{id: id, err: err}
+	}()
+	go func() {
+		id, err := stackB.SetNICStack(1, stackA)
+		done <- moveResult{id: id, err: err}
+	}()
+	for _, closeStarted := range []chan struct{}{qdiscA.closeStarted, qdiscB.closeStarted} {
+		select {
+		case <-closeStarted:
+		case <-time.After(time.Second):
+			t.Fatal("reciprocal SetNICStack did not reach both qdisc close calls")
+		}
+	}
+	resume()
+	for completed := 0; completed < 2; completed++ {
+		select {
+		case result := <-done:
+			if result.err != nil {
+				t.Errorf("SetNICStack(%d) = %v", result.id, result.err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("reciprocal SetNICStack deadlocked after both local cleanups completed")
+		}
+	}
+	stackA.Destroy()
+	stackB.Destroy()
+}
+
+func TestStackWaitNICRecreationWaitsForCleanup(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	link := channel.New(1, 1500, "")
+	qdisc := &removeBlockingQDisc{
+		QueueingDiscipline: fifo.New(link, 1, 1),
+		closeStarted:       make(chan struct{}),
+		resumeClose:        make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resume := func() { resumeOnce.Do(func() { close(qdisc.resumeClose) }) }
+	defer resume()
+	if err := s.CreateNICWithOptions(1, link, stack.NICOptions{QDisc: qdisc}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	waitDone := make(chan struct{})
+	go func() {
+		s.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-qdisc.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Stack.Wait did not reach qdisc close")
+	}
+	recreateDone := make(chan tcpip.Error, 1)
+	go func() { recreateDone <- s.CreateNIC(1, link) }()
+	var recreateErr tcpip.Error
+	recreatedBeforeCleanup := false
+	select {
+	case recreateErr = <-recreateDone:
+		recreatedBeforeCleanup = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	resume()
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("Stack.Wait did not finish after qdisc close resumed")
+	}
+	if !recreatedBeforeCleanup {
+		select {
+		case recreateErr = <-recreateDone:
+		case <-time.After(time.Second):
+			t.Fatal("CreateNIC did not finish after old NIC cleanup")
+		}
+	}
+	if recreatedBeforeCleanup {
+		t.Error("CreateNIC completed before Stack.Wait old NIC cleanup finished")
+	}
+	if recreateErr != nil {
+		t.Errorf("CreateNIC: %v", recreateErr)
+	}
+	if !link.IsAttached() {
+		t.Error("Stack.Wait old NIC cleanup detached the replacement NIC")
+	}
+}
+
+func restoreStackWithNICForLifecycleTest(t *testing.T) *stack.Stack {
+	t.Helper()
+	s := stack.New(stack.Options{})
+	link := channel.New(1, 1500, "")
+	link.LinkEPCapabilities |= stack.CapabilitySaveRestore
+	if err := s.CreateNICWithOptions(1, link, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		s.Destroy()
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	original := [1]any{s}
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, &original); err != nil {
+		s.Destroy()
+		t.Fatalf("state.Save: %v", err)
+	}
+	s.Destroy()
+	restoredRoots := [1]any{stack.New(stack.Options{})}
+	if _, err := state.Load(context.Background(), &saved, &restoredRoots); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	restored := restoredRoots[0].(*stack.Stack)
+	restored.ResetConfig()
+	restored.Restore()
+	return restored
+}
+
+func TestNICLifecycleStateRestore(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T, *stack.Stack)
+	}{
+		{
+			name: "RemoveNIC",
+			run: func(t *testing.T, restored *stack.Stack) {
+				if err := restored.RemoveNIC(1); err != nil {
+					t.Fatalf("RemoveNIC: %v", err)
+				}
+			},
+		},
+		{
+			name: "Wait",
+			run: func(t *testing.T, restored *stack.Stack) {
+				restored.Wait()
+			},
+		},
+		{
+			name: "SetNICStack",
+			run: func(t *testing.T, restored *stack.Stack) {
+				destination := stack.New(stack.Options{})
+				defer destination.Destroy()
+				id, err := restored.SetNICStack(1, destination)
+				if err != nil {
+					t.Fatalf("SetNICStack: %v", err)
+				}
+				if !destination.HasNIC(id) {
+					t.Fatalf("destination NIC %d missing after SetNICStack", id)
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			restored := restoreStackWithNICForLifecycleTest(t)
+			test.run(t, restored)
+			restored.Destroy()
+		})
+	}
+}
+
 func TestFindRouteWithForwarding(t *testing.T) {
 	const (
 		nicID1 = 1
@@ -6168,4 +6946,880 @@ func TestNetworkProtocolEnabled(t *testing.T) {
 		t.Fatalf("SetNICNetworkProtocolEnabled(%d, ipv6, true): %s", nicID1, err)
 	}
 	checkState(false /* wantGlobal */, false /* wantDefault */, map[tcpip.NICID]bool{nicID1: true, nicID2: false})
+}
+
+func TestPauseResumeConcurrentNICMutation(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 200; i++ {
+			s.Pause()
+			s.Resume()
+		}
+	}()
+	successfulMutations := 0
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 200; i++ {
+			id := tcpip.NICID(i%8 + 1)
+			if err := s.CreateNICWithOptions(id, loopback.New(), stack.NICOptions{QDisc: fifo.New(loopback.New(), 1, 1)}); err != nil {
+				t.Errorf("CreateNICWithOptions(%d): %v", id, err)
+				return
+			}
+			if err := s.RemoveNIC(id); err != nil {
+				t.Errorf("RemoveNIC(%d): %v", id, err)
+				return
+			}
+			successfulMutations++
+		}
+	}()
+	close(start)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent NIC mutation did not finish")
+	}
+	if successfulMutations != 200 {
+		t.Errorf("successful NIC create/remove mutations = %d, want 200", successfulMutations)
+	}
+}
+
+type pauseQDisc struct {
+	stack.QueueingDiscipline
+	pauseStarted chan struct{}
+}
+
+func (q *pauseQDisc) Pause() {
+	close(q.pauseStarted)
+	q.QueueingDiscipline.(stack.PausableQueueingDiscipline).Pause()
+}
+
+func (q *pauseQDisc) Resume() {
+	q.QueueingDiscipline.(stack.PausableQueueingDiscipline).Resume()
+}
+
+func (q *pauseQDisc) Paused() bool {
+	return q.QueueingDiscipline.(stack.PausableQueueingDiscipline).Paused()
+}
+
+type mtuWriter struct {
+	stack       *stack.Stack
+	entered     chan struct{}
+	start       chan struct{}
+	mtuTimedOut chan bool
+	mtuDone     chan struct{}
+}
+
+func (w *mtuWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	close(w.entered)
+	<-w.start
+	go func() {
+		_ = w.stack.SetNICMTU(1, 1500)
+		close(w.mtuDone)
+	}()
+	select {
+	case <-w.mtuDone:
+		w.mtuTimedOut <- false
+	case <-time.After(100 * time.Millisecond):
+		w.mtuTimedOut <- true
+	}
+	return pkts.Len(), nil
+}
+
+func TestPauseLockOrdering(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	lower := &mtuWriter{
+		stack:       s,
+		entered:     make(chan struct{}),
+		start:       make(chan struct{}),
+		mtuTimedOut: make(chan bool, 1),
+		mtuDone:     make(chan struct{}),
+	}
+	defer func() {
+		select {
+		case <-lower.start:
+		default:
+			close(lower.start)
+		}
+	}()
+	qdisc := &pauseQDisc{
+		QueueingDiscipline: fifo.New(lower, 1, 1),
+		pauseStarted:       make(chan struct{}),
+	}
+	if err := s.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{QDisc: qdisc}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte{1})})
+	defer pkt.DecRef()
+	if err := qdisc.WritePacket(pkt); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+	select {
+	case <-lower.entered:
+	case <-time.After(time.Second):
+		t.Fatal("lower write did not start")
+	}
+	pauseReturned := make(chan struct{})
+	go func() {
+		s.Pause()
+		close(pauseReturned)
+	}()
+	select {
+	case <-qdisc.pauseStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Stack.Pause did not reach the qdisc")
+	}
+	close(lower.start)
+	select {
+	case <-pauseReturned:
+	case <-time.After(time.Second):
+		t.Fatal("Stack.Pause did not return after the bounded lower write")
+	}
+	var timedOut bool
+	select {
+	case timedOut = <-lower.mtuTimedOut:
+	case <-time.After(time.Second):
+		t.Fatal("lower write did not report its SetNICMTU outcome")
+	}
+	select {
+	case <-lower.mtuDone:
+	case <-time.After(time.Second):
+		t.Fatal("SetNICMTU did not finish after Stack.Pause returned")
+	}
+	s.Resume()
+	if timedOut {
+		t.Error("SetNICMTU remained blocked until the lower-write timeout while Stack.Pause waited for that write")
+	}
+}
+
+type disableNICWriter struct {
+	stack       *stack.Stack
+	entered     chan struct{}
+	start       chan struct{}
+	disableDone chan tcpip.Error
+}
+
+func (w *disableNICWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	close(w.entered)
+	<-w.start
+	w.disableDone <- w.stack.DisableNIC(1)
+	return pkts.Len(), nil
+}
+
+func TestPauseLockOrderingDisableNIC(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	lower := &disableNICWriter{
+		stack:       s,
+		entered:     make(chan struct{}),
+		start:       make(chan struct{}),
+		disableDone: make(chan tcpip.Error, 1),
+	}
+	defer func() {
+		select {
+		case <-lower.start:
+		default:
+			close(lower.start)
+		}
+	}()
+	qdisc := &pauseQDisc{
+		QueueingDiscipline: fifo.New(lower, 1, 1),
+		pauseStarted:       make(chan struct{}),
+	}
+	if err := s.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{QDisc: qdisc}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte{1})})
+	defer pkt.DecRef()
+	if err := qdisc.WritePacket(pkt); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+	select {
+	case <-lower.entered:
+	case <-time.After(time.Second):
+		t.Fatal("lower write did not start")
+	}
+	pauseReturned := make(chan struct{})
+	go func() {
+		s.Pause()
+		close(pauseReturned)
+	}()
+	select {
+	case <-qdisc.pauseStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Stack.Pause did not reach the qdisc")
+	}
+	close(lower.start)
+	select {
+	case err := <-lower.disableDone:
+		if err != nil {
+			t.Fatalf("DisableNIC: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DisableNIC deadlocked with Stack.Pause waiting for its caller")
+	}
+	select {
+	case <-pauseReturned:
+	case <-time.After(time.Second):
+		t.Fatal("Stack.Pause did not return")
+	}
+	s.Resume()
+}
+
+type hasNICWriter struct {
+	stack   *stack.Stack
+	entered chan struct{}
+	start   chan struct{}
+	hasDone chan bool
+}
+
+func (w *hasNICWriter) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	close(w.entered)
+	<-w.start
+	w.hasDone <- w.stack.HasNIC(2)
+	return pkts.Len(), nil
+}
+
+func TestPauseRemoveOtherNIC(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	lower := &hasNICWriter{stack: s, entered: make(chan struct{}), start: make(chan struct{}), hasDone: make(chan bool, 1)}
+	defer func() {
+		select {
+		case <-lower.start:
+		default:
+			close(lower.start)
+		}
+	}()
+	qdisc1 := &pauseQDisc{QueueingDiscipline: fifo.New(lower, 1, 1), pauseStarted: make(chan struct{})}
+	qdisc2 := &pauseQDisc{QueueingDiscipline: fifo.New(loopback.New(), 1, 1), pauseStarted: make(chan struct{})}
+	if err := s.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{QDisc: qdisc1}); err != nil {
+		t.Fatalf("CreateNICWithOptions(1): %v", err)
+	}
+	if err := s.CreateNICWithOptions(2, loopback.New(), stack.NICOptions{QDisc: qdisc2}); err != nil {
+		t.Fatalf("CreateNICWithOptions(2): %v", err)
+	}
+	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 2})
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte{1})})
+	defer pkt.DecRef()
+	if err := qdisc1.WritePacket(pkt); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+	select {
+	case <-lower.entered:
+	case <-time.After(time.Second):
+		t.Fatal("lower write did not start")
+	}
+	pauseReturned := make(chan struct{})
+	go func() {
+		s.Pause()
+		close(pauseReturned)
+	}()
+	select {
+	case <-qdisc1.pauseStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Stack.Pause did not reach NIC 1")
+	}
+	generation := s.RouteGeneration()
+	removeReturned := make(chan tcpip.Error, 1)
+	go func() {
+		removeReturned <- s.RemoveNIC(2)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for s.RouteGeneration() == generation {
+		if time.Now().After(deadline) {
+			t.Fatal("RemoveNIC did not reach the NIC removal critical section")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(lower.start)
+	select {
+	case <-lower.hasDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HasNIC deadlocked with Stack.Pause and RemoveNIC")
+	}
+	select {
+	case err := <-removeReturned:
+		if err != nil {
+			t.Fatalf("RemoveNIC: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemoveNIC did not return")
+	}
+	select {
+	case <-pauseReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stack.Pause did not return")
+	}
+	s.Resume()
+}
+
+type retainLink struct {
+	stack.LinkEndpoint
+	packets chan *stack.PacketBuffer
+}
+
+func (l *retainLink) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	n := 0
+	for _, pkt := range pkts.AsSlice() {
+		l.packets <- pkt.IncRef()
+		n++
+	}
+	return n, nil
+}
+
+func TestLoopbackBridgeForwardingRetainsUDPWriteAggregate(t *testing.T) {
+	const (
+		sourceNICID = tcpip.NICID(1)
+		destNICID   = tcpip.NICID(2)
+		bridgeNICID = tcpip.NICID(3)
+		protocol    = tcpip.NetworkProtocolNumber(55)
+	)
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	source := ethernet.New(loopback.New())
+	source.SetLinkAddress("\x02\x00\x00\x00\x00\x01")
+	dest := &retainLink{
+		LinkEndpoint: channel.New(1, 1500, "\x02\x00\x00\x00\x00\x02"),
+		packets:      make(chan *stack.PacketBuffer, 1),
+	}
+	bridge := stack.NewBridgeEndpoint(1500)
+	if err := s.CreateNIC(sourceNICID, source); err != nil {
+		t.Fatalf("CreateNIC(source): %v", err)
+	}
+	if err := s.CreateNIC(destNICID, dest); err != nil {
+		t.Fatalf("CreateNIC(destination): %v", err)
+	}
+	if err := s.CreateNIC(bridgeNICID, bridge); err != nil {
+		t.Fatalf("CreateNIC(bridge): %v", err)
+	}
+	for _, nicID := range []tcpip.NICID{sourceNICID, destNICID} {
+		if err := s.SetNICCoordinator(nicID, bridgeNICID); err != nil {
+			t.Fatalf("SetNICCoordinator(%d): %v", nicID, err)
+		}
+	}
+
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.EthernetMinimumSize,
+		Payload:            buffer.MakeWithData([]byte("udp")),
+		OnRelease: func() {
+			released++
+		},
+	})
+	pkt.NetworkProtocolNumber = protocol
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	pkt.GSOOptions.UDPWriteForWrite().WriteResult = stack.NewUDPWriteResult()
+	source.AddHeader(pkt)
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	if n, err := source.WritePackets(pkts); n != 1 || err != nil {
+		t.Fatalf("WritePackets = (%d, %v), want (1, nil)", n, err)
+	}
+	var forwarded *stack.PacketBuffer
+	select {
+	case forwarded = <-dest.packets:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for bridge forwarding")
+	}
+	if forwarded == nil {
+		t.Fatal("bridge did not forward the loopback packet")
+	}
+	if got := forwarded.TransportProtocolNumber; got != header.UDPProtocolNumber {
+		t.Errorf("forwarded transport protocol = %d, want UDP %d", got, header.UDPProtocolNumber)
+	}
+	pkt.DecRef()
+	beforeForwardRelease := released
+	forwarded.DecRef()
+	afterForwardRelease := released
+	if beforeForwardRelease != 0 {
+		t.Errorf("aggregate released with forwarded packet = %d, want 0", beforeForwardRelease)
+	}
+	if afterForwardRelease != 1 {
+		t.Errorf("aggregate release count after forwarded release = %d, want 1", afterForwardRelease)
+	}
+}
+
+func TestLoopbackBridgeSegmentsUDPGSO(t *testing.T) {
+	const (
+		sourceNICID = tcpip.NICID(1)
+		destNICID   = tcpip.NICID(2)
+		bridgeNICID = tcpip.NICID(3)
+		mtu         = 128
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	source := ethernet.NewWithNetworkMTU(loopback.New())
+	source.SetMTU(mtu)
+	source.SetLinkAddress("\x02\x00\x00\x00\x00\x01")
+	dest := channel.New(4, mtu, "\x02\x00\x00\x00\x00\x02")
+	bridge := stack.NewBridgeEndpoint(mtu)
+	if err := s.CreateNIC(sourceNICID, source); err != nil {
+		t.Fatalf("CreateNIC(source): %v", err)
+	}
+	if err := s.CreateNIC(destNICID, dest); err != nil {
+		t.Fatalf("CreateNIC(destination): %v", err)
+	}
+	if err := s.CreateNIC(bridgeNICID, bridge); err != nil {
+		t.Fatalf("CreateNIC(bridge): %v", err)
+	}
+	for _, nicID := range []tcpip.NICID{sourceNICID, destNICID} {
+		if err := s.SetNICCoordinator(nicID, bridgeNICID); err != nil {
+			t.Fatalf("SetNICCoordinator(%d): %v", nicID, err)
+		}
+	}
+	localAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	if err := s.AddProtocolAddress(sourceNICID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: localAddr.WithPrefix(),
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: sourceNICID}})
+	var senderQueue waiter.Queue
+	sender, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &senderQueue)
+	if err != nil {
+		t.Fatalf("NewEndpoint(sender): %v", err)
+	}
+	defer sender.Close()
+	remoteAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	if n, err := sender.Write(bytes.NewReader(make([]byte, 300)), tcpip.WriteOptions{
+		To:              &tcpip.FullAddress{Addr: remoteAddr, Port: 2000},
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: 100},
+	}); err != nil || n != 300 {
+		t.Fatalf("Write = (%d, %v), want (300, nil)", n, err)
+	}
+	for i := 0; i < 3; i++ {
+		pkt := dest.Read()
+		if pkt == nil {
+			t.Fatalf("segment %d missing", i)
+		}
+		raw := pkt.Data().AsRange().ToSlice()
+		pkt.DecRef()
+		if len(raw) < header.EthernetMinimumSize+header.IPv4MinimumSize {
+			t.Fatalf("segment %d has %d bytes, want an Ethernet IPv4 frame", i, len(raw))
+		}
+		ip := header.IPv4(raw[header.EthernetMinimumSize:])
+		if got := ip.TotalLength(); got != mtu {
+			t.Errorf("segment %d IPv4 total length = %d, want %d", i, got, mtu)
+		}
+		udpHeader := header.UDP(ip.Payload())
+		if got := udpHeader.Length(); got != 108 {
+			t.Errorf("segment %d UDP length = %d, want 108", i, got)
+		}
+	}
+	if pkt := dest.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("got an extra frame, want three standalone segments")
+	}
+}
+
+type loopbackGSOPacketCapture struct {
+	packets chan *stack.PacketBuffer
+}
+
+func (c *loopbackGSOPacketCapture) HandlePacket(_ tcpip.NICID, _ tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	c.packets <- pkt.IncRef()
+}
+
+func (c *loopbackGSOPacketCapture) releasePackets() {
+	for {
+		select {
+		case pkt := <-c.packets:
+			pkt.DecRef()
+		default:
+			return
+		}
+	}
+}
+
+func TestLoopbackGSOIPv4HeaderChecksum(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	if err := s.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{DeliverLinkPackets: true}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	localAddr := tcpip.AddrFrom4([4]byte{127, 0, 0, 1})
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: localAddr.WithPrefix(),
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	capture := &loopbackGSOPacketCapture{packets: make(chan *stack.PacketBuffer, 16)}
+	defer capture.releasePackets()
+	if err := s.RegisterPacketEndpoint(1, header.EthernetProtocolAll, capture); err != nil {
+		t.Fatalf("RegisterPacketEndpoint: %v", err)
+	}
+	var receiverQueue waiter.Queue
+	receiver, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &receiverQueue)
+	if err != nil {
+		t.Fatalf("NewEndpoint(receiver): %v", err)
+	}
+	defer receiver.Close()
+	if err := receiver.Bind(tcpip.FullAddress{Addr: localAddr, Port: 2000}); err != nil {
+		t.Fatalf("Bind(receiver): %v", err)
+	}
+	var senderQueue waiter.Queue
+	sender, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &senderQueue)
+	if err != nil {
+		t.Fatalf("NewEndpoint(sender): %v", err)
+	}
+	defer sender.Close()
+	if err := sender.Connect(tcpip.FullAddress{Addr: localAddr, Port: 2000}); err != nil {
+		t.Fatalf("Connect(sender): %v", err)
+	}
+	if n, err := sender.Write(bytes.NewReader(make([]byte, 300)), tcpip.WriteOptions{
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: 100},
+	}); err != nil || n != 300 {
+		t.Fatalf("Write = (%d, %v), want (300, nil)", n, err)
+	}
+	var pkt *stack.PacketBuffer
+	select {
+	case pkt = <-capture.packets:
+	case <-time.After(time.Second):
+		t.Fatal("no outbound aggregate captured")
+	}
+	defer pkt.DecRef()
+	raw := pkt.Data().AsRange().ToSlice()
+	if len(raw) < header.IPv4MinimumSize {
+		t.Fatalf("captured packet has %d bytes, want an IPv4 header", len(raw))
+	}
+	ip := header.IPv4(raw)
+	if got, want := ip.CalculateChecksum(), uint16(0xffff); got != want {
+		t.Errorf("captured IPv4 header checksum sum = %#x, want %#x; stored checksum = %#x", got, want, ip.Checksum())
+	}
+}
+
+func TestNonHeadMoveCompletionRejectsRecreation(t *testing.T) {
+	source := stack.New(stack.Options{})
+	defer source.Destroy()
+	firstDestination := stack.New(stack.Options{})
+	defer firstDestination.Destroy()
+	secondDestination := stack.New(stack.Options{})
+	defer secondDestination.Destroy()
+
+	originalLink := channel.New(1, 1500, "")
+	qdisc := &removeBlockingQDisc{
+		QueueingDiscipline: fifo.New(originalLink, 1, 1),
+		closeStarted:       make(chan struct{}),
+		resumeClose:        make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resume := func() { resumeOnce.Do(func() { close(qdisc.resumeClose) }) }
+	defer resume()
+	if err := source.CreateNICWithOptions(1, originalLink, stack.NICOptions{Name: "original", QDisc: qdisc}); err != nil {
+		t.Fatalf("CreateNICWithOptions(original): %v", err)
+	}
+	type moveResult struct {
+		id  tcpip.NICID
+		err tcpip.Error
+	}
+	firstMoveDone := make(chan moveResult, 1)
+	go func() {
+		id, err := source.SetNICStack(1, firstDestination)
+		firstMoveDone <- moveResult{id: id, err: err}
+	}()
+	select {
+	case <-qdisc.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first SetNICStack did not reach qdisc Close")
+	}
+
+	replacementLink := channel.New(1, 1500, "")
+	replacementCreateDone := make(chan tcpip.Error, 1)
+	go func() {
+		replacementCreateDone <- source.CreateNICWithOptions(1, replacementLink, stack.NICOptions{Name: "replacement"})
+	}()
+	recreatedBeforeFirstMove := false
+	select {
+	case err := <-replacementCreateDone:
+		if err != nil {
+			t.Fatalf("different-link replacement creation during first move: %v", err)
+		}
+		recreatedBeforeFirstMove = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	resume()
+	if recreatedBeforeFirstMove {
+		t.Error("different-link replacement creation completed before the first move finished")
+	}
+
+	if !recreatedBeforeFirstMove {
+		if err := <-replacementCreateDone; err != nil {
+			t.Fatalf("different-link replacement creation after first move: %v", err)
+		}
+	}
+	secondMoveDone := make(chan moveResult, 1)
+	go func() {
+		id, err := source.SetNICStack(1, secondDestination)
+		secondMoveDone <- moveResult{id: id, err: err}
+	}()
+	select {
+	case result := <-secondMoveDone:
+		if result.err != nil {
+			t.Fatalf("second SetNICStack: %v", result.err)
+		}
+	case <-time.After(time.Second):
+		resume()
+		t.Fatal("second SetNICStack blocked")
+	}
+
+	resume()
+	var firstMove moveResult
+	select {
+	case firstMove = <-firstMoveDone:
+		if firstMove.err != nil {
+			t.Fatalf("first SetNICStack: %v", firstMove.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first SetNICStack did not finish")
+	}
+	recreateDone := make(chan tcpip.Error, 1)
+	go func() { recreateDone <- source.CreateNIC(1, originalLink) }()
+	select {
+	case err := <-recreateDone:
+		if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+			t.Fatalf("recreation after two completed moves = %T %v, want ErrDuplicateNICID", err, err)
+		}
+		return
+	case <-time.After(2 * time.Second):
+	}
+
+	if err := firstDestination.RemoveNIC(firstMove.id); err != nil {
+		t.Fatalf("cleanup RemoveNIC(%d): %v", firstMove.id, err)
+	}
+	select {
+	case <-recreateDone:
+	case <-time.After(time.Second):
+		t.Fatal("recreation remained blocked after first destination removal")
+	}
+	t.Fatal("recreation of the first moved link blocked after its move completed behind a newer same-ID move")
+}
+
+func TestRestoredMoveReservationRejectsRecreation(t *testing.T) {
+	source := stack.New(stack.Options{})
+	destination := stack.New(stack.Options{})
+	link := channel.New(1, 1500, "")
+	link.LinkEPCapabilities |= stack.CapabilitySaveRestore
+	if err := source.CreateNICWithOptions(1, link, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	movedID, err := source.SetNICStack(1, destination)
+	if err != nil {
+		t.Fatalf("SetNICStack: %v", err)
+	}
+	if err := source.CreateNICWithOptions(1, link, stack.NICOptions{Name: "duplicate", Kind: "tun"}); err == nil {
+		t.Fatal("same-link source recreation succeeded before save")
+	} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+		t.Fatalf("pre-save recreation error = %T %v, want ErrDuplicateNICID", err, err)
+	}
+	originalRoots := [2]any{source, destination}
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, &originalRoots); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	source.Destroy()
+	destination.Destroy()
+
+	restoredRoots := [2]any{stack.New(stack.Options{}), stack.New(stack.Options{})}
+	if _, err := state.Load(context.Background(), &saved, &restoredRoots); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	restoredSource := restoredRoots[0].(*stack.Stack)
+	restoredDestination := restoredRoots[1].(*stack.Stack)
+	defer restoredSource.Destroy()
+	defer restoredDestination.Destroy()
+	restoredSource.ResetConfig()
+	restoredDestination.ResetConfig()
+	restoredSource.Restore()
+	restoredDestination.Restore()
+	restoredLink := restoredDestination.GetLinkEndpointByName("tun")
+	if restoredLink == nil {
+		t.Fatal("restored destination has no moved link")
+	}
+	if !restoredDestination.CheckNIC(movedID) {
+		t.Fatalf("restored destination does not own NIC %d", movedID)
+	}
+	if err := restoredSource.CreateNICWithOptions(1, restoredLink, stack.NICOptions{Name: "duplicate", Kind: "tun"}); err == nil {
+		t.Fatal("same-link source recreation succeeded after restore while destination still owns the moved NIC")
+	} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+		t.Fatalf("post-restore recreation error = %T %v, want ErrDuplicateNICID", err, err)
+	}
+}
+
+func TestDestinationOnlyRestoreRemove(t *testing.T) {
+	source := stack.New(stack.Options{})
+	destination := stack.New(stack.Options{})
+	link := channel.New(1, 1500, "")
+	link.LinkEPCapabilities |= stack.CapabilitySaveRestore
+	if err := source.CreateNICWithOptions(1, link, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	movedID, err := source.SetNICStack(1, destination)
+	if err != nil {
+		t.Fatalf("SetNICStack: %v", err)
+	}
+	originalRoots := [1]any{destination}
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, &originalRoots); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	source.Destroy()
+	destination.Destroy()
+
+	restoredRoots := [1]any{stack.New(stack.Options{})}
+	if _, err := state.Load(context.Background(), &saved, &restoredRoots); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	restoredDestination := restoredRoots[0].(*stack.Stack)
+	restoredDestination.ResetConfig()
+	restoredDestination.Restore()
+	restoredLink := restoredDestination.GetLinkEndpointByName("tun")
+	if restoredLink == nil {
+		t.Fatal("restored destination has no moved link")
+	}
+	if err := restoredDestination.CreateNICWithOptions(movedID+1, restoredLink, stack.NICOptions{Name: "duplicate", Kind: "tun"}); err == nil {
+		t.Fatal("same-link creation succeeded after destination-only restore while the moved NIC remains active")
+	} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+		t.Fatalf("same-link creation error = %T %v, want ErrDuplicateNICID", err, err)
+	}
+	if err := restoredDestination.RemoveNIC(movedID); err != nil {
+		t.Fatalf("RemoveNIC after destination-only restore: %v", err)
+	}
+	restoredDestination.Destroy()
+}
+
+func TestPartialRestoreRetainsLoadedMoveReservation(t *testing.T) {
+	source := stack.New(stack.Options{})
+	intermediate := stack.New(stack.Options{})
+	destination := stack.New(stack.Options{})
+	link := channel.New(1, 1500, "")
+	link.LinkEPCapabilities |= stack.CapabilitySaveRestore
+	if err := source.CreateNICWithOptions(1, link, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	intermediateID, err := source.SetNICStack(1, intermediate)
+	if err != nil {
+		t.Fatalf("first SetNICStack: %v", err)
+	}
+	movedID, err := intermediate.SetNICStack(intermediateID, destination)
+	if err != nil {
+		t.Fatalf("second SetNICStack: %v", err)
+	}
+	originalRoots := [2]any{source, destination}
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, &originalRoots); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	source.Destroy()
+	intermediate.Destroy()
+	destination.Destroy()
+
+	restoredRoots := [2]any{stack.New(stack.Options{}), stack.New(stack.Options{})}
+	if _, err := state.Load(context.Background(), &saved, &restoredRoots); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	restoredSource := restoredRoots[0].(*stack.Stack)
+	restoredDestination := restoredRoots[1].(*stack.Stack)
+	defer restoredSource.Destroy()
+	defer restoredDestination.Destroy()
+	restoredSource.ResetConfig()
+	restoredDestination.ResetConfig()
+	restoredSource.Restore()
+	restoredDestination.Restore()
+	restoredLink := restoredDestination.GetLinkEndpointByName("tun")
+	if restoredLink == nil {
+		t.Fatal("restored destination has no moved link")
+	}
+	if err := restoredSource.CreateNICWithOptions(1, restoredLink, stack.NICOptions{Name: "duplicate", Kind: "tun"}); err == nil {
+		t.Fatal("loaded source reservation was discarded with an absent intermediate owner")
+	} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+		t.Fatalf("recreation before destination removal = %T %v, want ErrDuplicateNICID", err, err)
+	}
+	if err := restoredDestination.RemoveNIC(movedID); err != nil {
+		t.Fatalf("RemoveNIC after partial restore: %v", err)
+	}
+	if err := restoredSource.CreateNICWithOptions(1, restoredLink, stack.NICOptions{Name: "recreated", Kind: "tun"}); err != nil {
+		t.Fatalf("source recreation after destination removal: %v", err)
+	}
+}
+
+func TestOverlappingRemovalCleanupPreservesFirstLink(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	originalLink := &closeBlockingLink{
+		LinkEndpoint: channel.New(1, 1500, ""),
+		closeStarted: make(chan struct{}),
+		resumeClose:  make(chan struct{}),
+	}
+	var resumeOnce sync.Once
+	resume := func() { resumeOnce.Do(func() { close(originalLink.resumeClose) }) }
+	defer resume()
+	if err := s.CreateNIC(1, originalLink); err != nil {
+		t.Fatalf("CreateNIC(original): %v", err)
+	}
+	firstRemoveDone := make(chan tcpip.Error, 1)
+	go func() { firstRemoveDone <- s.RemoveNIC(1) }()
+	select {
+	case <-originalLink.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first RemoveNIC did not enter link Close")
+	}
+
+	replacementLink := channel.New(1, 1500, "")
+	if err := s.CreateNIC(1, replacementLink); err != nil {
+		t.Fatalf("different-link creation during first Close: %v", err)
+	}
+	if err := s.RemoveNIC(1); err != nil {
+		t.Fatalf("different-link RemoveNIC: %v", err)
+	}
+
+	recreateDone := make(chan tcpip.Error, 1)
+	go func() { recreateDone <- s.CreateNIC(1, originalLink) }()
+	select {
+	case err := <-recreateDone:
+		resume()
+		if err == nil {
+			t.Fatal("same-link recreation succeeded while the first link Close was still blocked")
+		}
+		t.Fatalf("same-link recreation returned %T %v before first Close finished, want a blocking wait", err, err)
+	case <-time.After(time.Second):
+	}
+	resume()
+	select {
+	case err := <-firstRemoveDone:
+		if err != nil {
+			t.Fatalf("first RemoveNIC: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first RemoveNIC did not finish")
+	}
+	select {
+	case err := <-recreateDone:
+		if err != nil {
+			t.Fatalf("same-link recreation after first Close: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("same-link recreation did not finish after first Close")
+	}
 }

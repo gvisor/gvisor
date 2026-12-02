@@ -125,6 +125,29 @@ TEST_P(PingSocketPayloadTest, PayloadTooLarge) {
 INSTANTIATE_TEST_SUITE_P(IP, PingSocketPayloadTest,
                          ::testing::Values(AF_INET, AF_INET6));
 
+TEST(PingSocket, IPv6PMTUDiscoverRoundTrips) {
+  // hostinet does not implement IPV6_MTU_DISCOVER.
+  SKIP_IF(IsRunningWithHostinet());
+  auto result = Socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+  if (!result.ok()) {
+    ASSERT_EQ(result.error().errno_value(), EACCES);
+    GTEST_SKIP() << "ping socket not supported";
+  }
+  const FileDescriptor& ping = result.ValueOrDie();
+  for (int value : {IP_PMTUDISC_INTERFACE, IP_PMTUDISC_OMIT}) {
+    SCOPED_TRACE(value);
+    ASSERT_THAT(setsockopt(ping.get(), SOL_IPV6, IPV6_MTU_DISCOVER, &value,
+                           sizeof(value)),
+                SyscallSucceeds());
+    int got = -1;
+    socklen_t got_len = sizeof(got);
+    ASSERT_THAT(
+        getsockopt(ping.get(), SOL_IPV6, IPV6_MTU_DISCOVER, &got, &got_len),
+        SyscallSucceeds());
+    EXPECT_EQ(got, value);
+  }
+}
+
 TEST(PingSocket, ReceiveTOS) {
   PosixErrorOr<FileDescriptor> result =
       Socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);

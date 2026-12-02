@@ -80,6 +80,36 @@ func TestRemoveRouteRemovesFirstMatchOnly(t *testing.T) {
 	if err := delRoute(); err != syserr.ErrNoProcess {
 		t.Fatalf("third RemoveRoute = %v, want %v", err, syserr.ErrNoProcess)
 	}
+
+	routeWithOversizedMTU := func(typ uint16, flags uint16) *nlmsg.Message {
+		msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{
+			Type:  typ,
+			Flags: flags,
+		})
+		msg.Put(&linux.RouteMessage{
+			Family: linux.AF_INET,
+			DstLen: 24,
+			Type:   linux.RTN_UNICAST,
+		})
+		msg.PutAttr(linux.RTA_DST, primitive.AsByteSlice([]byte{10, 0, 0, 0}))
+		var metrics nlmsg.NestedAttr
+		metrics.PutAttr(linux.RTAX_MTU, primitive.AllocateUint32(65521))
+		msg.PutNestedAttr(linux.RTA_METRICS, metrics)
+		return msg
+	}
+	if err := s.NewRoute(context.Background(), routeWithOversizedMTU(linux.RTM_NEWROUTE, linux.NLM_F_CREATE)); err != nil {
+		t.Fatalf("NewRoute with RTAX_MTU 65521 failed: %v", err)
+	}
+	routes := s.Stack.GetRouteTable()
+	if len(routes) != 1 || routes[0].MTU != 65520 {
+		t.Fatalf("route table after oversized-MTU NewRoute = %v, want one route with clamped MTU 65520", routes)
+	}
+	if err := s.RemoveRoute(context.Background(), routeWithOversizedMTU(linux.RTM_DELROUTE, 0)); err != nil {
+		t.Fatalf("RemoveRoute with original RTAX_MTU 65521 = %v, want success", err)
+	}
+	if got := s.Stack.GetRouteTable(); len(got) != 0 {
+		t.Fatalf("route table after oversized-MTU RemoveRoute = %v, want empty", got)
+	}
 }
 
 // While external networking is paused, bringing a non-loopback interface up

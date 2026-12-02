@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
@@ -83,6 +84,184 @@ func addNICWithDefaultRoute(t *testing.T, s *stack.Stack, id tcpip.NICID, name s
 func writePayload(buf []byte) {
 	for i := range buf {
 		buf[i] = byte(i)
+	}
+}
+
+func TestConnectedRouteMoveUpdatesTransportRegistration(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		netProto      tcpip.NetworkProtocolNumber
+		transProto    tcpip.TransportProtocolNumber
+		factory       stack.NetworkProtocolFactory
+		transFactory  stack.TransportProtocolFactory
+		firstLocal    tcpip.Address
+		secondLocal   tcpip.Address
+		remoteAddress tcpip.Address
+	}{
+		{
+			name:          "IPv4",
+			netProto:      ipv4.ProtocolNumber,
+			transProto:    icmp.ProtocolNumber4,
+			factory:       ipv4.NewProtocol,
+			transFactory:  icmp.NewProtocol4,
+			firstLocal:    tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
+			secondLocal:   tcpip.AddrFrom4([4]byte{198, 51, 100, 1}),
+			remoteAddress: tcpip.AddrFrom4([4]byte{203, 0, 113, 2}),
+		},
+		{
+			name:          "IPv6",
+			netProto:      ipv6.ProtocolNumber,
+			transProto:    icmp.ProtocolNumber6,
+			factory:       ipv6.NewProtocol,
+			transFactory:  icmp.NewProtocol6,
+			firstLocal:    tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+			secondLocal:   tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1}),
+			remoteAddress: tcpip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const (
+				firstNIC  = 1
+				secondNIC = 2
+			)
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{test.factory},
+				TransportProtocols: []stack.TransportProtocolFactory{test.transFactory},
+			})
+			defer s.Destroy()
+			for _, nic := range []struct {
+				id      tcpip.NICID
+				address tcpip.Address
+			}{
+				{id: firstNIC, address: test.firstLocal},
+				{id: secondNIC, address: test.secondLocal},
+			} {
+				if err := s.CreateNIC(nic.id, channel.New(1, 1500, "")); err != nil {
+					t.Fatalf("CreateNIC(%d): %v", nic.id, err)
+				}
+				if err := s.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{Protocol: test.netProto, AddressWithPrefix: nic.address.WithPrefix()}, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d): %v", nic.id, err)
+				}
+			}
+			remote := tcpip.FullAddress{Addr: test.remoteAddress}
+			s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: firstNIC, MTU: 1500}})
+			ep, err := s.NewEndpoint(test.transProto, test.netProto, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			if err := ep.Connect(remote); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			oldLocal, err := ep.GetLocalAddress()
+			if err != nil {
+				t.Fatalf("GetLocalAddress before route move: %v", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: secondNIC, MTU: 1500}})
+			var request []byte
+			switch test.netProto {
+			case ipv4.ProtocolNumber:
+				request = make([]byte, header.ICMPv4MinimumSize)
+				header.ICMPv4(request).SetType(header.ICMPv4Echo)
+			case ipv6.ProtocolNumber:
+				request = make([]byte, header.ICMPv6MinimumSize)
+				header.ICMPv6(request).SetType(header.ICMPv6EchoRequest)
+			}
+			if _, err := ep.Write(bytes.NewReader(request), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write after route move: %v", err)
+			}
+			newLocal, err := ep.GetLocalAddress()
+			if err != nil {
+				t.Fatalf("GetLocalAddress after route move: %v", err)
+			}
+			if newLocal.Addr != test.secondLocal {
+				t.Fatalf("refreshed local address = %v, want %v", newLocal.Addr, test.secondLocal)
+			}
+			newID := stack.TransportEndpointID{LocalAddress: newLocal.Addr, LocalPort: newLocal.Port, RemoteAddress: remote.Addr}
+			oldID := stack.TransportEndpointID{LocalAddress: oldLocal.Addr, LocalPort: oldLocal.Port, RemoteAddress: remote.Addr}
+			if got := s.FindTransportEndpoint(test.netProto, test.transProto, newID, secondNIC); got == nil {
+				t.Error("new-source demux lookup = nil, want the connected endpoint")
+			}
+			if got := s.FindTransportEndpoint(test.netProto, test.transProto, oldID, secondNIC); got != nil {
+				t.Error("old-source demux lookup still returns an endpoint")
+			}
+		})
+	}
+}
+
+func TestConnectedRouteMoveAfterBindToDeviceChange(t *testing.T) {
+	const (
+		firstNIC  = 1
+		secondNIC = 2
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4},
+	})
+	defer s.Destroy()
+	firstLocal := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	secondLocal := firstLocal
+	for _, nic := range []struct {
+		id      tcpip.NICID
+		address tcpip.Address
+	}{
+		{id: firstNIC, address: firstLocal},
+		{id: secondNIC, address: secondLocal},
+	} {
+		if err := s.CreateNIC(nic.id, channel.New(1, 1500, "")); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", nic.id, err)
+		}
+		if err := s.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: nic.address.WithPrefix()}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d): %v", nic.id, err)
+		}
+	}
+	remote := tcpip.FullAddress{Addr: tcpip.AddrFrom4([4]byte{203, 0, 113, 2})}
+	s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: firstNIC, MTU: 1500}})
+	ep, err := s.NewEndpoint(icmp.ProtocolNumber4, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.SocketOptions().SetBindToDevice(firstNIC); err != nil {
+		t.Fatalf("SetBindToDevice(%d): %v", firstNIC, err)
+	}
+	if err := ep.Connect(remote); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	oldLocal, err := ep.GetLocalAddress()
+	if err != nil {
+		t.Fatalf("GetLocalAddress before route move: %v", err)
+	}
+	if err := ep.SocketOptions().SetBindToDevice(secondNIC); err != nil {
+		t.Fatalf("SetBindToDevice(%d): %v", secondNIC, err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: remote.Addr.WithPrefix().Subnet(), NIC: secondNIC, MTU: 1500}})
+	request := make([]byte, header.ICMPv4MinimumSize)
+	header.ICMPv4(request).SetType(header.ICMPv4Echo)
+	if _, err := ep.Write(bytes.NewReader(request), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write after route move: %v", err)
+	}
+	newLocal, err := ep.GetLocalAddress()
+	if err != nil {
+		t.Fatalf("GetLocalAddress after route move: %v", err)
+	}
+	if newLocal.Addr != secondLocal {
+		t.Fatalf("refreshed local address = %v, want %v", newLocal.Addr, secondLocal)
+	}
+	newID := stack.TransportEndpointID{LocalAddress: newLocal.Addr, LocalPort: newLocal.Port, RemoteAddress: remote.Addr}
+	oldID := stack.TransportEndpointID{LocalAddress: oldLocal.Addr, LocalPort: oldLocal.Port, RemoteAddress: remote.Addr}
+	if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, icmp.ProtocolNumber4, newID, secondNIC); got == nil {
+		t.Error("new-source demux lookup on the newly bound NIC = nil, want the connected endpoint")
+	}
+	if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, icmp.ProtocolNumber4, newID, firstNIC); got != nil {
+		t.Error("new-source demux lookup on the previously bound NIC unexpectedly returns an endpoint")
+	}
+	if oldID != newID {
+		for _, nic := range []tcpip.NICID{firstNIC, secondNIC} {
+			if got := s.FindTransportEndpoint(ipv4.ProtocolNumber, icmp.ProtocolNumber4, oldID, nic); got != nil {
+				t.Errorf("old-source demux lookup on NIC %d still returns an endpoint", nic)
+			}
+		}
 	}
 }
 
@@ -445,9 +624,72 @@ func TestReceiveControlMessages(t *testing.T) {
 	}
 }
 
+func TestICMPv4PMTUDProbeUsesDeviceMTU(t *testing.T) {
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{icmp.NewProtocol4}, context.Options{MTU: 1500, HandleLocal: true})
+	defer c.Cleanup()
+	c.Stack.SetRouteTable([]tcpip.Route{{
+		Destination: tcpip.Address(remoteV4Addr).WithPrefix().Subnet(),
+		NIC:         context.NICID,
+		MTU:         1280,
+	}})
+	c.CreateEndpoint(ipv4.ProtocolNumber, icmp.ProtocolNumber4)
+	if err := c.EP.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryProbe)); err != nil {
+		t.Fatalf("SetSockOptInt(PMTUDiscoveryProbe): %v", err)
+	}
+	if err := c.EP.Connect(tcpip.FullAddress{Addr: remoteV4Addr}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	request := make([]byte, 1400)
+	header.ICMPv4(request).SetType(header.ICMPv4Echo)
+	n, err := c.EP.Write(bytes.NewReader(request), tcpip.WriteOptions{})
+	if err != nil || n != int64(len(request)) {
+		t.Fatalf("Write = %d, %v, want %d, nil", n, err, len(request))
+	}
+	pkt := c.LinkEP.Read()
+	if pkt == nil {
+		t.Fatal("Write emitted no packet")
+	}
+	wantPacketSize := header.IPv4MinimumSize + len(request)
+	if got := pkt.Size(); got != wantPacketSize {
+		t.Errorf("packet size = %d, want one unfragmented packet of %d bytes", got, wantPacketSize)
+	}
+	if got := pkt.GSOOptions.UDPWrite; got != nil {
+		t.Errorf("ICMP output acquired UDP write metadata: %+v", got)
+	}
+	pkt.DecRef()
+	if extra := c.LinkEP.Read(); extra != nil {
+		extra.DecRef()
+		t.Error("Write emitted an extra fragment")
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
 	refs.DoLeakCheck()
 	os.Exit(code)
+}
+
+func TestICMPv6PMTUDRejectsAboveRouteMTU(t *testing.T) {
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{icmp.NewProtocol6}, context.Options{MTU: 1500, HandleLocal: true})
+	defer c.Cleanup()
+	c.Stack.SetRouteTable([]tcpip.Route{{Destination: context.TestV6Addr.WithPrefix().Subnet(), NIC: context.NICID, MTU: 1280}})
+	c.CreateEndpoint(header.IPv6ProtocolNumber, icmp.ProtocolNumber6)
+	if err := c.EP.SetSockOptInt(tcpip.IPv6MTUDiscoverOption, int(tcpip.PMTUDiscoveryDo)); err != nil {
+		t.Fatalf("SetSockOptInt(IPv6MTUDiscoverOption): %v", err)
+	}
+	if err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestV6Addr}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	request := make([]byte, 1400)
+	header.ICMPv6(request).SetType(header.ICMPv6EchoRequest)
+	if n, err := c.EP.Write(bytes.NewReader(request), tcpip.WriteOptions{}); err == nil {
+		t.Fatalf("Write = (%d, nil), want ErrMessageTooLong", n)
+	} else if _, ok := err.(*tcpip.ErrMessageTooLong); !ok {
+		t.Fatalf("Write error = %T %v, want ErrMessageTooLong", err, err)
+	}
+	if pkt := c.LinkEP.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("rejected ICMPv6 write emitted a packet")
+	}
 }

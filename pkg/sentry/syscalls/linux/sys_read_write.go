@@ -330,6 +330,9 @@ func Writev(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 }
 
 func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	if s, ok := file.Impl().(socket.Socket); ok && isOversizedIPv4UDPWrite(s, src.NumBytes()) {
+		return 0, linuxerr.EMSGSIZE
+	}
 	n, err := file.Write(t, src, opts)
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		return n, err

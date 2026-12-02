@@ -15,6 +15,8 @@
 package multicast
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -23,6 +25,8 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/state"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -189,6 +193,197 @@ func TestGetRouteResultStates(t *testing.T) {
 	}
 }
 
+func restoredManualClock(t *testing.T, table *RouteTable) *faketime.ManualClock {
+	t.Helper()
+	clock, ok := table.config.Clock.(*faketime.ManualClock)
+	if !ok {
+		t.Fatalf("restored clock has type %T, want *faketime.ManualClock", table.config.Clock)
+	}
+	return clock
+}
+
+func saveLoadRouteTable(t *testing.T, table *RouteTable) *RouteTable {
+	t.Helper()
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, table); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	restored := new(RouteTable)
+	if _, err := state.Load(context.Background(), &saved, restored); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	return restored
+}
+
+func hasCleanupTimer(table *RouteTable) bool {
+	table.pendingMu.RLock()
+	defer table.pendingMu.RUnlock()
+	return table.cleanupPendingRoutesTimer != nil
+}
+
+func stopCleanupTimer(table *RouteTable) {
+	table.pendingMu.Lock()
+	defer table.pendingMu.Unlock()
+	table.cleanupPendingRoutesTimer.Stop()
+}
+
+func TestRestorePendingRouteDefersCleanupArming(t *testing.T) {
+	table := RouteTable{}
+	defer table.Close()
+	if err := table.Init(defaultConfig()); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	if hasCleanupTimer(&table) {
+		t.Fatal("cleanup timer was armed before a pending route was inserted")
+	}
+	pkt := newPacketBuffer("pending")
+	defer pkt.DecRef()
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("table.GetRouteOrInsertPending rejected a packet")
+	}
+	if !hasCleanupTimer(&table) {
+		t.Fatal("cleanup timer was not armed after a pending route was inserted")
+	}
+	restored := saveLoadRouteTable(t, &table)
+	defer restored.Close()
+	if hasCleanupTimer(restored) {
+		t.Fatal("cleanup timer was armed by state load before post-clock restore")
+	}
+	restored.Restore()
+	if !hasCleanupTimer(restored) {
+		t.Error("cleanup timer was not armed by post-clock restore")
+	}
+}
+
+func TestRestoreExpiresPendingRouteAtSavedDeadline(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		beforeRestore    time.Duration
+		beforeExpiration time.Duration
+	}{
+		{name: "future", beforeRestore: DefaultPendingRouteExpiration - time.Second, beforeExpiration: time.Second},
+		{name: "elapsed", beforeRestore: DefaultPendingRouteExpiration + time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			table := RouteTable{}
+			defer table.Close()
+			if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+				t.Fatalf("table.Init: %v", err)
+			}
+			pkt := newPacketBuffer("pending")
+			defer pkt.DecRef()
+			if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+				t.Fatal("table.GetRouteOrInsertPending rejected a packet")
+			}
+			stopCleanupTimer(&table)
+			restored := saveLoadRouteTable(t, &table)
+			defer restored.Close()
+			restoredClock := restoredManualClock(t, restored)
+			restoredClock.Advance(test.beforeRestore)
+			restored.Restore()
+			restoredClock.Advance(test.beforeExpiration / 2)
+			restored.pendingMu.RLock()
+			_, ok := restored.pendingRoutes[defaultRouteKey]
+			restored.pendingMu.RUnlock()
+			if test.beforeExpiration != 0 && !ok {
+				t.Fatal("restored pending route expired before its saved expiration")
+			}
+			restoredClock.Advance(test.beforeExpiration - test.beforeExpiration/2)
+			restored.pendingMu.RLock()
+			_, ok = restored.pendingRoutes[defaultRouteKey]
+			restored.pendingMu.RUnlock()
+			if ok {
+				t.Fatal("restored pending route survived its saved expiration")
+			}
+		})
+	}
+}
+
+func TestRestoreUsesEarliestPendingRouteExpiration(t *testing.T) {
+	clock := faketime.NewManualClock()
+	table := RouteTable{}
+	defer table.Close()
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	firstKey := stack.UnicastSourceAndMulticastDestination{
+		Source:      testutil.MustParse4("192.0.2.1"),
+		Destination: testutil.MustParse4("224.0.0.1"),
+	}
+	secondKey := stack.UnicastSourceAndMulticastDestination{
+		Source:      testutil.MustParse4("192.0.2.2"),
+		Destination: testutil.MustParse4("224.0.0.2"),
+	}
+	for i, key := range []stack.UnicastSourceAndMulticastDestination{firstKey, secondKey} {
+		pkt := newPacketBuffer("pending")
+		if _, ok := table.GetRouteOrInsertPending(key, pkt); !ok {
+			t.Fatalf("GetRouteOrInsertPending(%d) rejected a packet", i)
+		}
+		pkt.DecRef()
+		if i == 0 {
+			clock.Advance(time.Second)
+		}
+	}
+	stopCleanupTimer(&table)
+	restored := saveLoadRouteTable(t, &table)
+	defer restored.Close()
+	restoredClock := restoredManualClock(t, restored)
+	restoredClock.Advance(6 * time.Second)
+	restored.Restore()
+	restoredClock.Advance(3 * time.Second)
+	restored.pendingMu.RLock()
+	_, firstPending := restored.pendingRoutes[firstKey]
+	_, secondPending := restored.pendingRoutes[secondKey]
+	restored.pendingMu.RUnlock()
+	if firstPending {
+		t.Fatal("earliest pending route survived its saved expiration")
+	}
+	if !secondPending {
+		t.Fatal("later pending route expired at the earliest route's expiration")
+	}
+	restoredClock.Advance(DefaultCleanupInterval)
+	restored.pendingMu.RLock()
+	_, secondPending = restored.pendingRoutes[secondKey]
+	restored.pendingMu.RUnlock()
+	if secondPending {
+		t.Fatal("later pending route survived its saved expiration")
+	}
+}
+
+func TestPendingRouteRetainsUDPWriteAggregate(t *testing.T) {
+	table := RouteTable{}
+	defer table.Close()
+	if err := table.Init(defaultConfig()); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData([]byte("udp")),
+		OnRelease: func() {
+			released++
+		},
+	})
+	pkt.TransportProtocolNumber = 17
+	pkt.GSOOptions.UDPWriteForWrite().WriteResult = stack.NewUDPWriteResult()
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("table.GetRouteOrInsertPending rejected a packet")
+	}
+	pkt.DecRef()
+	if released != 0 {
+		t.Fatalf("aggregate released with a pending multicast copy = %d, want 0", released)
+	}
+	pending := table.AddInstalledRoute(defaultRouteKey, table.NewInstalledRoute(defaultRoute))
+	if len(pending) != 1 {
+		t.Fatalf("pending packet count = %d, want 1", len(pending))
+	}
+	pending[0].DecRef()
+	if released != 1 {
+		t.Errorf("aggregate released after pending copy release = %d, want 1", released)
+	}
+}
+
 func TestPendingRouteExpiration(t *testing.T) {
 	pkt := newPacketBuffer("foo")
 	defer pkt.DecRef()
@@ -204,7 +399,7 @@ func TestPendingRouteExpiration(t *testing.T) {
 			advanceBeforeInsert: DefaultCleanupInterval / 2,
 			// The time is advanced far enough to run the cleanup routine, but not
 			// far enough to expire the route.
-			advanceAfterInsert: DefaultCleanupInterval,
+			advanceAfterInsert: DefaultCleanupInterval - 1,
 			wantPendingRoute:   true,
 		},
 		{
@@ -272,12 +467,12 @@ func TestAddInstalledRouteWithPending(t *testing.T) {
 	}{
 		{
 			name:    "not expired",
-			advance: DefaultPendingRouteExpiration,
+			advance: DefaultPendingRouteExpiration - 1,
 			want:    []*stack.PacketBuffer{pkt},
 		},
 		{
-			name:    "expired",
-			advance: DefaultPendingRouteExpiration + 1,
+			name:    "expired at expiration",
+			advance: DefaultPendingRouteExpiration,
 			want:    nil,
 		},
 	}
@@ -299,7 +494,7 @@ func TestAddInstalledRouteWithPending(t *testing.T) {
 			}
 
 			// Disable the cleanup routine.
-			table.cleanupPendingRoutesTimer.Stop()
+			stopCleanupTimer(&table)
 
 			clock.Advance(test.advance)
 
@@ -510,9 +705,324 @@ func TestSetLastUsedTimestamp(t *testing.T) {
 	}
 }
 
+type cleanupAdvanceClock struct {
+	*faketime.ManualClock
+	mu            sync.Mutex
+	advanceOnRead bool
+}
+
+func (c *cleanupAdvanceClock) NowMonotonic() tcpip.MonotonicTime {
+	now := c.ManualClock.NowMonotonic()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.advanceOnRead {
+		c.advanceOnRead = false
+		c.ManualClock.Advance(DefaultPendingRouteExpiration + time.Second)
+	}
+	return now
+}
+
+func (c *cleanupAdvanceClock) advanceOnNextRead() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.advanceOnRead = true
+}
+
+func TestCleanupReschedulesPastExpirationAfterClockAdvance(t *testing.T) {
+	clock := &cleanupAdvanceClock{ManualClock: faketime.NewManualClock()}
+	table := RouteTable{}
+	defer table.Close()
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	pkt := newPacketBuffer("pending")
+	defer pkt.DecRef()
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("table.GetRouteOrInsertPending rejected a packet")
+	}
+	stopCleanupTimer(&table)
+	clock.advanceOnNextRead()
+	table.cleanupPendingRoutes()
+	clock.RunImmediatelyScheduledJobs()
+	pending := table.PendingPackets()
+	for _, pkt := range pending {
+		pkt.DecRef()
+	}
+	if got := len(pending); got != 0 {
+		t.Errorf("pending packets after clock advanced during cleanup = %d, want 0", got)
+	}
+}
+
+func TestInstallingLastPendingRouteClearsExpirationHistory(t *testing.T) {
+	clock := faketime.NewManualClock()
+	table := RouteTable{}
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	defer table.Close()
+	pkt := newPacketBuffer("pending")
+	defer pkt.DecRef()
+	for i := 0; i < 4; i++ {
+		if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+			t.Fatalf("pending route insertion %d rejected a packet", i)
+		}
+		pending := table.AddInstalledRoute(defaultRouteKey, table.NewInstalledRoute(defaultRoute))
+		for _, pkt := range pending {
+			pkt.DecRef()
+		}
+		if !table.RemoveInstalledRoute(defaultRouteKey) {
+			t.Fatalf("installed route %d was not removed", i)
+		}
+		table.pendingMu.RLock()
+		history := len(table.pendingExpirations)
+		table.pendingMu.RUnlock()
+		if history != 0 {
+			t.Fatalf("expiration history after installing last pending route %d = %d, want 0", i, history)
+		}
+	}
+}
+
+func TestCleanupReplacedPendingRouteUsesNewExpiration(t *testing.T) {
+	clock := faketime.NewManualClock()
+	table := RouteTable{}
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	defer table.Close()
+	pkt := newPacketBuffer("pending")
+	defer pkt.DecRef()
+	anchorKey := defaultRouteKey
+	anchorKey.Destination = tcpip.AddrFrom4([4]byte{224, 0, 0, 99})
+	if _, ok := table.GetRouteOrInsertPending(anchorKey, pkt); !ok {
+		t.Fatal("anchor pending route insertion rejected a packet")
+	}
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("first pending route insertion rejected a packet")
+	}
+	stopCleanupTimer(&table)
+	pending := table.AddInstalledRoute(defaultRouteKey, table.NewInstalledRoute(defaultRoute))
+	for _, pkt := range pending {
+		pkt.DecRef()
+	}
+	if !table.RemoveInstalledRoute(defaultRouteKey) {
+		t.Fatal("installed route was not removed")
+	}
+	clock.Advance(time.Second)
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("replacement pending route insertion rejected a packet")
+	}
+	stopCleanupTimer(&table)
+
+	clock.Advance(DefaultPendingRouteExpiration - time.Second)
+	table.cleanupPendingRoutes()
+	table.pendingMu.Lock()
+	interval := table.nextCleanupIntervalLocked()
+	_, ok := table.pendingRoutes[defaultRouteKey]
+	table.pendingMu.Unlock()
+	if interval != time.Second {
+		t.Errorf("cleanup interval at replaced route's old expiration = %v, want %v", interval, time.Second)
+	}
+	if !ok {
+		t.Error("replacement pending route expired at its predecessor's expiration")
+	}
+
+	stopCleanupTimer(&table)
+	clock.Advance(time.Second)
+	table.cleanupPendingRoutes()
+	packets := table.PendingPackets()
+	for _, pkt := range packets {
+		pkt.DecRef()
+	}
+	if len(packets) != 0 {
+		t.Errorf("replacement route survived its own expiration with %d packets", len(packets))
+	}
+}
+
+type pendingSnapshotOwner struct{}
+
+func (*pendingSnapshotOwner) RestorePendingUDPWrite(int64) func() {
+	return func() {}
+}
+
+func TestPendingPacketSnapshotSurvivesCleanup(t *testing.T) {
+	clock := faketime.NewManualClock()
+	table := RouteTable{}
+	defer table.Close()
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	owner := &pendingSnapshotOwner{}
+	result := stack.NewUDPWriteResultForEndpointStats(&tcpip.TransportEndpointStats{})
+	result.WriteOwner = owner
+	result.SendBufferCharge = 100
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(make([]byte, 100)),
+		OnRelease: func() {
+			released++
+			result.WriteOwner = nil
+		},
+	})
+	pkt.TransportProtocolNumber = 17
+	pkt.GSOOptions.UDPWriteForWrite().WriteResult = result
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("table.GetRouteOrInsertPending rejected a packet")
+	}
+	pkt.DecRef()
+	if released != 0 {
+		t.Fatalf("aggregate released with pending copy = %d, want 0", released)
+	}
+	packets := table.PendingPackets()
+	if len(packets) != 1 {
+		t.Fatalf("snapshot packet count = %d, want 1", len(packets))
+	}
+	stopCleanupTimer(&table)
+	clock.Advance(DefaultPendingRouteExpiration + time.Second)
+	table.cleanupPendingRoutes()
+	if released != 0 {
+		t.Errorf("snapshot packet released during cleanup = %d, want 0 while snapshot is in use", released)
+	}
+	result = packets[0].GSOOptions.UDPWriteForRead().WriteResult
+	if result == nil || result.WriteOwner == nil {
+		t.Error("snapshot lost its write owner after pending-route cleanup")
+	}
+	packets[0].DecRef()
+	if released != 1 {
+		t.Errorf("aggregate releases after snapshot release = %d, want 1", released)
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
 	refs.DoLeakCheck()
 	os.Exit(code)
+}
+
+func TestMulticastCleanupVisitCountsAreLinear(t *testing.T) {
+	clock := faketime.NewManualClock()
+	table := RouteTable{}
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	defer table.Close()
+	pkt := newPacketBuffer("pending")
+	defer pkt.DecRef()
+	visits := 0
+	routeTableVisitHook = func() { visits++ }
+	defer func() { routeTableVisitHook = nil }()
+	for i := 0; i < 4; i++ {
+		key := defaultRouteKey
+		key.Destination = tcpip.AddrFrom4([4]byte{224, 0, 0, byte(i + 1)})
+		if _, ok := table.GetRouteOrInsertPending(key, pkt); !ok {
+			t.Fatalf("insert route %d rejected", i)
+		}
+		if i < 3 {
+			clock.Advance(time.Nanosecond)
+		}
+	}
+	wantVisits := []int{2, 2, 2, 1}
+	totalVisits := 0
+	for step, want := range wantVisits {
+		visits = 0
+		advance := time.Nanosecond
+		if step == 0 {
+			advance = DefaultPendingRouteExpiration - 3*time.Nanosecond
+		}
+		clock.Advance(advance)
+		table.pendingMu.RLock()
+		pending := len(table.pendingRoutes)
+		table.pendingMu.RUnlock()
+		if pending != 3-step {
+			t.Errorf("step %d pending routes = %d, want %d", step, pending, 3-step)
+		}
+		if visits != want {
+			t.Errorf("step %d route visits = %d, want %d", step, visits, want)
+		}
+		totalVisits += visits
+	}
+	if totalVisits != 7 {
+		t.Errorf("total route visits = %d, want 7", totalVisits)
+	}
+}
+
+func TestPendingExpirationHistoryTracksLiveRoutes(t *testing.T) {
+	clock := faketime.NewManualClock()
+	table := RouteTable{}
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	defer table.Close()
+	pkt := newPacketBuffer("pending")
+	defer pkt.DecRef()
+	anchorKey := defaultRouteKey
+	anchorKey.Destination = tcpip.AddrFrom4([4]byte{224, 0, 0, 99})
+	if _, ok := table.GetRouteOrInsertPending(anchorKey, pkt); !ok {
+		t.Fatal("anchor pending route insertion rejected a packet")
+	}
+	stopCleanupTimer(&table)
+
+	const cycles = 8
+	for i := 0; i < cycles; i++ {
+		clock.Advance(time.Millisecond)
+		if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+			t.Fatalf("pending route insertion %d rejected a packet", i)
+		}
+		stopCleanupTimer(&table)
+		pending := table.AddInstalledRoute(defaultRouteKey, table.NewInstalledRoute(defaultRoute))
+		for _, pkt := range pending {
+			pkt.DecRef()
+		}
+		if !table.RemoveInstalledRoute(defaultRouteKey) {
+			t.Fatalf("installed route %d was not removed", i)
+		}
+	}
+
+	table.pendingMu.RLock()
+	pendingRoutes := len(table.pendingRoutes)
+	history := len(table.pendingExpirations)
+	table.pendingMu.RUnlock()
+	if pendingRoutes != 1 {
+		t.Fatalf("live pending routes = %d, want 1", pendingRoutes)
+	}
+	if history != pendingRoutes {
+		t.Fatalf("expiration history with one live anchor = %d entries after %d install/remove cycles, want %d", history, cycles, pendingRoutes)
+	}
+}
+
+func BenchmarkAddInstalledRouteWithLiveAnchor(b *testing.B) {
+	clock := faketime.NewManualClock()
+	table := RouteTable{}
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		b.Fatalf("table.Init: %v", err)
+	}
+	defer table.Close()
+	pkt := newPacketBuffer("pending")
+	defer pkt.DecRef()
+	anchorKey := defaultRouteKey
+	anchorKey.Destination = tcpip.AddrFrom4([4]byte{224, 0, 0, 99})
+	if _, ok := table.GetRouteOrInsertPending(anchorKey, pkt); !ok {
+		b.Fatal("anchor pending route insertion rejected a packet")
+	}
+	stopCleanupTimer(&table)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		clock.Advance(time.Millisecond)
+		if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+			b.Fatalf("pending route insertion %d rejected a packet", i)
+		}
+		stopCleanupTimer(&table)
+		pending := table.AddInstalledRoute(defaultRouteKey, table.NewInstalledRoute(defaultRoute))
+		for _, pkt := range pending {
+			pkt.DecRef()
+		}
+		if !table.RemoveInstalledRoute(defaultRouteKey) {
+			b.Fatalf("installed route %d was not removed", i)
+		}
+	}
+	b.StopTimer()
+	table.pendingMu.RLock()
+	history := len(table.pendingExpirations)
+	table.pendingMu.RUnlock()
+	b.ReportMetric(float64(history), "expiration_entries")
 }

@@ -218,7 +218,12 @@ func (e *EndpointWithDestinationCheck) DeliverNetworkPacket(proto tcpip.NetworkP
 // SetupRouterStack creates the NICs, sets forwarding, adds addresses and sets
 // the route table for a stack that should operate as a router.
 func SetupRouterStack(t *testing.T, s *stack.Stack, ep1, ep2 stack.LinkEndpoint) {
+	SetupRouterStackWithOptions(t, s, ep1, ep2, stack.NICOptions{})
+}
 
+// SetupRouterStackWithOptions creates a router stack with additional NIC
+// options. NIC names are assigned by the router setup.
+func SetupRouterStackWithOptions(t *testing.T, s *stack.Stack, ep1, ep2 stack.LinkEndpoint, nicOptions stack.NICOptions) {
 	if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
 		t.Fatalf("s.SetForwardingDefaultAndAllNICs(%d): %s", ipv4.ProtocolNumber, err)
 	}
@@ -246,7 +251,8 @@ func SetupRouterStack(t *testing.T, s *stack.Stack, ep1, ep2 stack.LinkEndpoint)
 			addresses: [2]tcpip.ProtocolAddress{RouterNIC2IPv4Addr, RouterNIC2IPv6Addr},
 		},
 	} {
-		opts := stack.NICOptions{Name: setup.nicName}
+		opts := nicOptions
+		opts.Name = setup.nicName
 		if err := s.CreateNICWithOptions(setup.nicID, setup.ep, opts); err != nil {
 			t.Fatalf("s.CreateNICWithOptions(%d, _, %#v): %s", setup.nicID, opts, err)
 		}

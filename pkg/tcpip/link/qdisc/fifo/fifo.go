@@ -18,6 +18,8 @@
 package fifo
 
 import (
+	"context"
+
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/sleep"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -27,6 +29,9 @@ import (
 )
 
 var _ stack.QueueingDiscipline = (*discipline)(nil)
+var _ stack.PendingUDPWriteQueueingDiscipline = (*discipline)(nil)
+var _ stack.PausableQueueingDiscipline = (*discipline)(nil)
+var _ stack.RestorableQueueingDiscipline = (*discipline)(nil)
 
 const (
 	// BatchSize is the number of packets to write in each syscall. It is 47
@@ -35,6 +40,7 @@ const (
 	BatchSize = 47
 
 	qDiscClosed = 1
+	qDiscPaused = 1
 )
 
 // discipline represents a QueueingDiscipline which implements a FIFO queue for
@@ -49,6 +55,7 @@ type discipline struct {
 	dispatchers []queueDispatcher
 
 	closed atomicbitops.Int32
+	paused atomicbitops.Int32 `state:"nosave"`
 }
 
 // queueDispatcher is responsible for dispatching all outbound packets in its
@@ -63,8 +70,11 @@ type queueDispatcher struct {
 	// +checklocks:mu
 	queue qdisc.PacketBufferCircularList
 
-	newPacketWaker sleep.Waker `state:"nosave"`
-	closeWaker     sleep.Waker `state:"nosave"`
+	newPacketWaker sleep.Waker         `state:"nosave"`
+	closeWaker     sleep.Waker         `state:"nosave"`
+	resumeWaker    sleep.Waker         `state:"nosave"`
+	paused         *atomicbitops.Int32 `state:"nosave"`
+	writeDone      chan struct{}       `state:"nosave"`
 }
 
 // New creates a new fifo queuing discipline with the n queues with maximum
@@ -79,27 +89,57 @@ func New(lower stack.LinkWriter, n int, queueLen int) stack.QueueingDiscipline {
 	for i := range d.dispatchers {
 		qd := &d.dispatchers[i]
 		qd.lower = lower
+		qd.paused = &d.paused
+		qd.writeDone = make(chan struct{})
+		close(qd.writeDone)
 		qd.queue.Init(queueLen)
+	}
+	d.startDispatchers()
+	return d
+}
 
+// afterLoad restores dispatcher runtime state that is not serialized.
+func (d *discipline) afterLoad(context.Context) {
+	for i := range d.dispatchers {
+		qd := &d.dispatchers[i]
+		qd.paused = &d.paused
+		qd.writeDone = make(chan struct{})
+		close(qd.writeDone)
+	}
+}
+
+// startDispatchers starts all queue workers with their current pause state.
+func (d *discipline) startDispatchers() {
+	for i := range d.dispatchers {
+		qd := &d.dispatchers[i]
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
 			qd.dispatchLoop()
 		}()
 	}
-	return d
+}
+
+// Restore implements stack.RestorableQueueingDiscipline.
+func (d *discipline) Restore(tcpip.Clock) {
+	if d.closed.Load() == qDiscClosed {
+		return
+	}
+	d.paused.Store(qDiscPaused)
+	d.startDispatchers()
 }
 
 func (qd *queueDispatcher) dispatchLoop() {
 	s := sleep.Sleeper{}
 	s.AddWaker(&qd.newPacketWaker)
 	s.AddWaker(&qd.closeWaker)
+	s.AddWaker(&qd.resumeWaker)
 	defer s.Done()
 
 	var batch stack.PacketBufferList
 	for {
 		switch w := s.Fetch(true); w {
-		case &qd.newPacketWaker:
+		case &qd.newPacketWaker, &qd.resumeWaker:
 		case &qd.closeWaker:
 			qd.mu.Lock()
 			for p := qd.queue.RemoveFront(); p != nil; p = qd.queue.RemoveFront() {
@@ -112,15 +152,24 @@ func (qd *queueDispatcher) dispatchLoop() {
 			panic("unknown waker")
 		}
 		qd.mu.Lock()
+		if qd.paused.Load() == qDiscPaused {
+			qd.mu.Unlock()
+			continue
+		}
 		for pkt := qd.queue.RemoveFront(); pkt != nil; pkt = qd.queue.RemoveFront() {
 			batch.PushBack(pkt)
 			if batch.Len() < BatchSize && !qd.queue.IsEmpty() {
 				continue
 			}
+			qd.writeDone = make(chan struct{})
 			qd.mu.Unlock()
 			_, _ = qd.lower.WritePackets(batch)
 			batch.Reset()
 			qd.mu.Lock()
+			close(qd.writeDone)
+			if qd.paused.Load() == qDiscPaused {
+				break
+			}
 		}
 		qd.mu.Unlock()
 	}
@@ -142,7 +191,7 @@ func (d *discipline) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
 		qd.mu.Unlock()
 		return &tcpip.ErrClosedForSend{}
 	}
-	haveSpace := qd.queue.HasSpace()
+	haveSpace := qd.queue.HasSpaceForPacket(pkt)
 	if haveSpace {
 		qd.queue.PushBack(pkt.IncRef())
 	}
@@ -154,10 +203,55 @@ func (d *discipline) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
 	return nil
 }
 
+// Pause implements stack.PausableQueueingDiscipline.Pause.
+func (d *discipline) Pause() {
+	d.paused.Store(qDiscPaused)
+	for i := range d.dispatchers {
+		qd := &d.dispatchers[i]
+		qd.mu.Lock()
+		d.paused.Store(qDiscPaused)
+		qd.mu.Unlock()
+	}
+	for i := range d.dispatchers {
+		<-d.dispatchers[i].writeDone
+	}
+}
+
+// Paused implements stack.PausableQueueingDiscipline.Paused.
+func (d *discipline) Paused() bool {
+	return d.paused.Load() == qDiscPaused
+}
+
+// Resume implements stack.PausableQueueingDiscipline.Resume.
+func (d *discipline) Resume() {
+	d.paused.Store(0)
+	for i := range d.dispatchers {
+		d.dispatchers[i].resumeWaker.Assert()
+	}
+}
+
+// PendingUDPWritePackets implements stack.PendingUDPWriteQueueingDiscipline.
+func (d *discipline) PendingUDPWritePackets() []*stack.PacketBuffer {
+	var packets []*stack.PacketBuffer
+	for i := range d.dispatchers {
+		qd := &d.dispatchers[i]
+		qd.mu.Lock()
+		packets = append(packets, qd.queue.Packets()...)
+		qd.mu.Unlock()
+	}
+	return packets
+}
+
 func (d *discipline) Close() {
 	d.closed.Store(qDiscClosed)
 	for i := range d.dispatchers {
 		d.dispatchers[i].closeWaker.Assert()
 	}
 	d.wg.Wait()
+	for i := range d.dispatchers {
+		qd := &d.dispatchers[i]
+		qd.mu.Lock()
+		qd.queue.DecRef()
+		qd.mu.Unlock()
+	}
 }

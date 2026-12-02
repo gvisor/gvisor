@@ -79,7 +79,7 @@ func (*testIPv6Endpoint) WritePacket(*Route, NetworkHeaderParams, *PacketBuffer)
 
 // WriteHeaderIncludedPacket implements
 // NetworkEndpoint.WriteHeaderIncludedPacket.
-func (*testIPv6Endpoint) WriteHeaderIncludedPacket(*Route, *PacketBuffer) tcpip.Error {
+func (*testIPv6Endpoint) WriteHeaderIncludedPacket(*Route, NetworkHeaderParams, *PacketBuffer) tcpip.Error {
 	// Our tests don't use this so we don't support it.
 	return &tcpip.ErrNotSupported{}
 }

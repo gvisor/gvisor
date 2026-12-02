@@ -1804,7 +1804,7 @@ func TestWriteHeaderIncludedPacket(t *testing.T) {
 						pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 							Payload: test.pktGen(t, subTest.srcAddr),
 						})
-						err := r.WriteHeaderIncludedPacket(pkt)
+						err := r.WriteHeaderIncludedPacket(stack.NetworkHeaderParams{}, pkt)
 						pkt.DecRef()
 						if diff := cmp.Diff(test.expectedErr, err); diff != "" {
 							t.Fatalf("unexpected error from r.WriteHeaderIncludedPacket(_), (-want, +got):\n%s", diff)

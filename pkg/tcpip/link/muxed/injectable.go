@@ -172,3 +172,30 @@ func NewInjectableEndpoint(routes map[tcpip.Address]stack.InjectableLinkEndpoint
 		routes: routes,
 	}
 }
+
+// ValidateCheckpoint returns the first child checkpoint validation error and
+// releases gates acquired by earlier children on failure.
+func (m *InjectableEndpoint) ValidateCheckpoint(generation uint64) error {
+	var validated []stack.CheckpointValidator
+	for _, endpoint := range m.routes {
+		if validator, ok := endpoint.(stack.CheckpointValidator); ok {
+			if err := validator.ValidateCheckpoint(generation); err != nil {
+				for _, prior := range validated {
+					prior.ResumeCheckpoint(generation)
+				}
+				return err
+			}
+			validated = append(validated, validator)
+		}
+	}
+	return nil
+}
+
+// ResumeCheckpoint forwards checkpoint resumption to every child validator.
+func (m *InjectableEndpoint) ResumeCheckpoint(generation uint64) {
+	for _, endpoint := range m.routes {
+		if validator, ok := endpoint.(stack.CheckpointValidator); ok {
+			validator.ResumeCheckpoint(generation)
+		}
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"math"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -66,6 +67,8 @@ type endpoint struct {
 	net         network.Endpoint
 	stats       tcpip.TransportEndpointStats
 	ops         tcpip.SocketOptions
+	// nextIPv4ID is the next ID reserved for this endpoint's GSO segments.
+	nextIPv4ID atomicbitops.Uint32
 
 	// The following fields are used to manage the receive queue.
 	rcvMu sync.Mutex `state:"nosave"`
@@ -127,6 +130,8 @@ func newEndpoint(s *stack.Stack, netProto tcpip.NetworkProtocolNumber, waiterQue
 		stack:       s,
 		waiterQueue: waiterQueue,
 	}
+	rng := s.SecureRNG()
+	e.nextIPv4ID.Store(uint32(rng.Uint16()))
 	e.ops.InitHandler(e, e.stack, tcpip.GetStackSendBufferLimits, tcpip.GetStackReceiveBufferLimits)
 	e.ops.SetMulticastLoop(true)
 	e.ops.SetSendBufferSize(32*1024, false /* notify */)
@@ -417,10 +422,15 @@ func (e *endpoint) Preflight(opts tcpip.WriteOptions) tcpip.Error {
 // +checklocksexclude:e.mu
 // +checklocksexclude:e.lastErrorMu
 func (e *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcpip.Error) {
-	n, err := e.write(p, opts)
+	n, err, emitted := e.write(p, opts)
 	switch err.(type) {
 	case nil:
-		e.stats.PacketsSent.Increment()
+		if emitted {
+			// Ordinary writes count one datagram. GSO counts after
+			// aggregate IP submission.
+			e.stack.Stats().UDP.PacketsSent.Increment()
+			e.stats.PacketsSent.Increment()
+		}
 	case *tcpip.ErrMessageTooLong, *tcpip.ErrInvalidOptionValue:
 		e.stats.WriteErrors.InvalidArgs.Increment()
 	case *tcpip.ErrClosedForSend:
@@ -457,6 +467,10 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 
 	dst, connected := e.net.GetRemoteAddress()
 	dst.Port = e.remotePort
+	var connectedPort uint16
+	if connected {
+		connectedPort = e.remotePort
+	}
 	if opts.To != nil {
 		if opts.To.Port == 0 {
 			// Port 0 is an invalid port to send to.
@@ -468,64 +482,333 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 		return udpPacketInfo{}, &tcpip.ErrDestinationRequired{}
 	}
 
-	ctx, err := e.net.AcquireContextForWrite(opts)
+	ctx, err := e.net.AcquireContextForWriteAndThen(opts, func(_ tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error {
+		// The callback runs synchronously while prepareForWrite holds e.mu.
+		// checklocks cannot propagate the captured lock into a passed callback.
+		previousID.LocalPort = e.localPort                            // +checklocksignore
+		previousID.RemotePort = e.remotePort                          // +checklocksignore
+		nextID.LocalPort = e.localPort                                // +checklocksignore
+		nextID.RemotePort = e.remotePort                              // +checklocksignore
+		return e.updateConnectedRouteRegistration(previousID, nextID) // +checklocksignore
+	})
 	if err != nil {
 		return udpPacketInfo{}, err
 	}
 
-	if p.Len() > header.UDPMaximumPacketSize {
-		// Native linux behaviour differs for IPv4 and IPv6 packets; IPv4 packet
-		// errors aren't report to the error queue at all.
-		if ctx.PacketInfo().NetProto == header.IPv6ProtocolNumber {
-			so := e.SocketOptions()
-			if so.GetIPv6RecvError() && so.QueueLocalErr(
-				&tcpip.ErrMessageTooLong{},
-				e.net.NetProto(),
-				uint32(p.Len()),
-				dst,
-				nil,
-			) {
-				e.waiterQueue.Notify(waiter.EventErr)
-			}
-		}
+	if p.Len() > math.MaxUint16 && ctx.PacketInfo().NetProto == header.IPv4ProtocolNumber {
 		ctx.Release()
 		return udpPacketInfo{}, &tcpip.ErrMessageTooLong{}
 	}
+	if err := checkMinimumIPv4MTU(&ctx, ctx.PacketInfo()); err != nil {
+		ctx.Release()
+		return udpPacketInfo{}, err
+	}
+	if p.Len() > maxWriteSize(&ctx) {
+		e.queueMessageTooLong(&ctx, dst, connectedPort, p.Len(), opts.ControlMessages.GSOSize)
+		ctx.Release()
+		return udpPacketInfo{}, &tcpip.ErrMessageTooLong{}
+	}
+	if opts.ControlMessages.GSOSize == 0 && (ctx.IPv4DisallowLocalFragmentation() || ctx.IPv6DisallowLocalFragmentation()) {
+		mtu, err := selectedUDPMTU(&ctx, ctx.PacketInfo())
+		if err != nil {
+			ctx.Release()
+			return udpPacketInfo{}, err
+		}
+		if p.Len()+header.UDPMinimumSize+ctx.ExperimentHeaderLength() > int(mtu) {
+			e.queueMessageTooLong(&ctx, dst, connectedPort, p.Len(), opts.ControlMessages.GSOSize)
+			ctx.Release()
+			return udpPacketInfo{}, &tcpip.ErrMessageTooLong{}
+		}
+	}
 
 	return udpPacketInfo{
-		ctx:        ctx,
-		localPort:  e.localPort,
-		remotePort: dst.Port,
+		ctx:           ctx,
+		localPort:     e.localPort,
+		remotePort:    dst.Port,
+		destination:   dst,
+		connectedPort: connectedPort,
+		noChecksum:    e.ops.GetNoChecksum(),
+		noCheck6Tx:    opts.ControlMessages.NoCheck6Tx,
 	}, nil
 }
 
 // +checklocksexclude:e.rcvMu
 // +checklocksexclude:e.mu
 // +checklocksexclude:e.lastErrorMu
-func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcpip.Error) {
+func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcpip.Error, bool) {
 	// prepareForWrite releases e.mu before sending. Loopback delivery is
 	// synchronous, so an ICMP response can reenter onICMPError, which takes
 	// e.mu.RLock(). Holding e.mu for a send can deadlock, including if a writer
 	// is waiting when onICMPError tries to take a second read lock.
 
 	if err := e.LastError(); err != nil {
-		return 0, err
+		return 0, err, false
 	}
 
 	udpInfo, err := e.prepareForWrite(p, opts)
 	if err != nil {
-		return 0, err
+		return 0, err, false
 	}
 	defer udpInfo.ctx.Release()
 
 	dataSz := p.Len()
 	pktInfo := udpInfo.ctx.PacketInfo()
+	if gsoSize := int(opts.ControlMessages.GSOSize); gsoSize > 0 {
+		return e.writeSegments(udpInfo, pktInfo, p, gsoSize)
+	}
 	pkt, err := udpInfo.ctx.TryNewPacketBufferFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), p)
 	if err != nil {
-		return 0, err
+		return 0, err, false
 	}
 	defer pkt.DecRef()
+	if err := e.sendPacket(udpInfo, pktInfo, pkt); err != nil {
+		return 0, err, false
+	}
+	return int64(dataSz), nil, true
+}
 
+// maxWriteSize returns the largest write whose datagram, with its UDP header
+// and any experiment option header, fits in one packet of ctx's network
+// protocol. An IPv4 packet's total length counts its IPv4 header, and an IPv6
+// packet's payload length does not count its IPv6 header.
+func maxWriteSize(ctx *network.WriteContext) int {
+	size := math.MaxUint16 - header.UDPMinimumSize - ctx.ExperimentHeaderLength()
+	if ctx.PacketInfo().NetProto == header.IPv4ProtocolNumber {
+		size -= header.IPv4MinimumSize
+	}
+	return size
+}
+
+// queueMessageTooLong queues an MTU error for ctx's selected route.
+func (e *endpoint) queueMessageTooLong(ctx *network.WriteContext, dst tcpip.FullAddress, connectedPort uint16, dataSz int, gsoSize uint16) {
+	pktInfo := ctx.PacketInfo()
+	e.queueMessageTooLongForRoute(ctx, dst, connectedPort, dataSz, gsoSize, &tcpip.MessageTooLongRoute{
+		MTU:              ctx.MTU(),
+		FullMTU:          ctx.FullMTU(),
+		ConfiguredMTU:    ctx.ConfiguredMTU(),
+		DeviceMTU:        ctx.DeviceMTU(),
+		UsesDeviceMTU:    ctx.UsesDeviceMTU(pktInfo.NetProto),
+		HasConfiguredMTU: ctx.HasConfiguredMTU(),
+	})
+}
+
+// queueMessageTooLongForRoute queues the local EMSGSIZE error that Linux queues
+// when IP_RECVERR or IPV6_RECVERR is set and a write of dataSz bytes does not
+// fit in one packet. An unconfigured final output route reports its full MTU.
+// Other writes report the largest packet less any experiment option header.
+// That packet is the largest IP packet for a UDP_SEGMENT write, and otherwise
+// the device MTU for PROBE, INTERFACE and OMIT or the route MTU for other PMTUD
+// strategies, capped at the largest IP packet. The error uses the socket
+// family's ABI and the initial route-resolved destination address, in v4-mapped
+// form for an IPv6 socket, such as loopback for a wildcard dst.
+// IPv4 and v4-mapped errors carry connectedPort, which is 0 on an unconnected
+// socket. Other IPv6 errors carry the port of dst. An IPv4 write larger than 0xffff bytes queues
+// nothing. The queue notifies EventErr when it accepts the error.
+func (e *endpoint) queueMessageTooLongForRoute(ctx *network.WriteContext, dst tcpip.FullAddress, connectedPort uint16, dataSz int, gsoSize uint16, finalRoute *tcpip.MessageTooLongRoute) {
+	pktInfo := ctx.PacketInfo()
+	netProto := pktInfo.NetProto
+	socketNetProto := e.net.NetProto()
+	dst.Addr = pktInfo.RemoteAddress
+	if socketNetProto == header.IPv6ProtocolNumber && netProto == header.IPv4ProtocolNumber {
+		var mappedAddress [16]byte
+		mappedAddress[10] = 0xff
+		mappedAddress[11] = 0xff
+		copy(mappedAddress[12:], pktInfo.RemoteAddress.AsSlice())
+		dst.Addr = tcpip.AddrFrom16(mappedAddress)
+	}
+	dst.NIC = 0
+	var recvErr bool
+	var netHeaderSize, maxPacketSize uint32
+	switch netProto {
+	case header.IPv4ProtocolNumber:
+		if dataSz > math.MaxUint16 {
+			return
+		}
+		recvErr = e.ops.GetIPv4RecvError()
+		netHeaderSize = header.IPv4MinimumSize
+		maxPacketSize = math.MaxUint16
+		dst.Port = connectedPort
+	case header.IPv6ProtocolNumber:
+		recvErr = e.ops.GetIPv6RecvError()
+		netHeaderSize = header.IPv6MinimumSize
+		maxPacketSize = math.MaxUint16 + header.IPv6MinimumSize
+	}
+	if !recvErr {
+		return
+	}
+	networkHeaderSize := netHeaderSize
+	unconfiguredRoute := !finalRoute.UsesDeviceMTU && !finalRoute.HasConfiguredMTU
+	unconfiguredFinalRoute := finalRoute.NetworkHeaderLength != 0 && unconfiguredRoute
+	if unconfiguredFinalRoute {
+		networkHeaderSize = finalRoute.NetworkHeaderLength
+	}
+	packetSize := min(finalRoute.MTU+networkHeaderSize, maxPacketSize)
+	if finalRoute.UsesDeviceMTU {
+		packetSize = min(finalRoute.DeviceMTU, maxPacketSize)
+	} else if finalRoute.HasConfiguredMTU {
+		packetSize = min(finalRoute.ConfiguredMTU, maxPacketSize)
+	}
+	if unconfiguredRoute {
+		packetSize = min(finalRoute.FullMTU, maxPacketSize)
+	}
+	if gsoSize != 0 && dataSz > maxWriteSize(ctx) {
+		packetSize = maxPacketSize
+	}
+	info := packetSize
+	if !unconfiguredFinalRoute {
+		info = uint32(max(int64(packetSize)-int64(ctx.ExperimentHeaderLength()), 0))
+	}
+	if e.ops.QueueLocalErr(&tcpip.ErrMessageTooLong{}, socketNetProto, info, dst, nil) {
+		e.waiterQueue.Notify(waiter.EventErr)
+	}
+}
+
+// checkMinimumIPv4MTU returns ErrNetworkUnreachable when the full IPv4 MTU
+// selected for a write is below the minimum MTU.
+func checkMinimumIPv4MTU(ctx *network.WriteContext, pktInfo network.WritePacketInfo) tcpip.Error {
+	if pktInfo.NetProto != header.IPv4ProtocolNumber {
+		return nil
+	}
+	mtu := ctx.MTU() + header.IPv4MinimumSize
+	if ctx.UsesDeviceMTU(pktInfo.NetProto) {
+		mtu = ctx.DeviceMTU()
+	}
+	if mtu < header.IPv4MinimumMTU {
+		return &tcpip.ErrNetworkUnreachable{}
+	}
+	return nil
+}
+
+// selectedUDPMTU returns the route payload MTU, or the device payload MTU for
+// strategies that use the outgoing device. It returns ErrMessageTooLong when
+// the device MTU is smaller than the base network header.
+func selectedUDPMTU(ctx *network.WriteContext, pktInfo network.WritePacketInfo) (uint32, tcpip.Error) {
+	mtu := ctx.MTU()
+	if !ctx.UsesDeviceMTU(pktInfo.NetProto) {
+		return mtu, nil
+	}
+	minimumHeaderSize := uint32(header.IPv4MinimumSize)
+	if pktInfo.NetProto == header.IPv6ProtocolNumber {
+		minimumHeaderSize = header.IPv6MinimumSize
+	}
+	deviceMTU := ctx.DeviceMTU()
+	if deviceMTU < minimumHeaderSize {
+		return 0, &tcpip.ErrMessageTooLong{}
+	}
+	return deviceMTU - minimumHeaderSize, nil
+}
+
+// checkGSO checks a UDP_SEGMENT write of dataSz bytes with gsoSize bytes per
+// segment as Linux does, where noChecksum is the checksum suppression value that the
+// write is sent with. It returns ErrMessageTooLong when a segment with its UDP
+// header and any experiment option header exceeds the selected MTU, which
+// already leaves out the IP header. PMTUDISC_PROBE, INTERFACE and OMIT use the
+// device MTU. It returns ErrInvalidOptionValue when the address family's
+// checksum suppression option is set.
+func checkGSO(ctx *network.WriteContext, pktInfo network.WritePacketInfo, noChecksum, noCheck6Tx bool, dataSz, gsoSize int) tcpip.Error {
+	mtu, err := selectedUDPMTU(ctx, pktInfo)
+	if err != nil {
+		return err
+	}
+	if ctx.ExperimentHeaderLength()+header.UDPMinimumSize+min(dataSz, gsoSize) > int(mtu) {
+		return &tcpip.ErrMessageTooLong{}
+	}
+	if pktInfo.NetProto == header.IPv4ProtocolNumber && noChecksum || pktInfo.NetProto == header.IPv6ProtocolNumber && noCheck6Tx {
+		return &tcpip.ErrInvalidOptionValue{}
+	}
+	return nil
+}
+
+// reserveConnectedIPv4ID reserves one ID per segment in a GSO aggregate from
+// this connected endpoint. Returned base IDs wrap at 16 bits.
+func (e *endpoint) reserveConnectedIPv4ID(segmentCount uint32) uint16 {
+	return uint16(e.nextIPv4ID.Add(segmentCount) - segmentCount)
+}
+
+// newUnconnectedIPv4BaseID returns a fresh nonzero base ID for one unconnected
+// DF-clear or locally fragmented GSO aggregate.
+func (e *endpoint) newUnconnectedIPv4BaseID() uint16 {
+	rng := e.stack.SecureRNG()
+	id := rng.Uint16()
+	for id == 0 {
+		id = rng.Uint16()
+	}
+	return id
+}
+
+// writeSegments sends one aggregate packet and returns the payload size. The
+// NIC splits remote output after filtering and route resolution. Local delivery
+// can instead be segmented at the UDP receive boundary.
+func (e *endpoint) writeSegments(udpInfo udpPacketInfo, pktInfo network.WritePacketInfo, p tcpip.Payloader, gsoSize int) (int64, tcpip.Error, bool) {
+	dataSz := p.Len()
+	pkt, err := udpInfo.ctx.TryNewPacketBufferFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), p)
+	if err != nil {
+		return 0, err, false
+	}
+	defer pkt.DecRef()
+	var baseID uint16
+	segmentCount := uint32(max(1, (dataSz+gsoSize-1)/gsoSize))
+	writeErr := checkGSO(&udpInfo.ctx, pktInfo, udpInfo.noChecksum, udpInfo.noCheck6Tx, dataSz, gsoSize)
+	if writeErr == nil && dataSz > gsoSize*maxGSOSegments {
+		writeErr = &tcpip.ErrInvalidOptionValue{}
+	}
+	if pktInfo.NetProto == header.IPv4ProtocolNumber && e.net.State() == transport.DatagramEndpointStateConnected {
+		if writeErr != nil {
+			segmentCount = 1
+		}
+		baseID = e.reserveConnectedIPv4ID(segmentCount)
+	}
+	if writeErr != nil {
+		return 0, writeErr, false
+	}
+	fragmentSegments := pktInfo.NetProto == header.IPv4ProtocolNumber &&
+		udpInfo.ctx.PMTUDiscoveryWant() &&
+		dataSz+header.UDPMinimumSize+udpInfo.ctx.ExperimentHeaderLength() > int(udpInfo.ctx.MTU())
+	allowLocalFragmentation := udpInfo.ctx.IPv4GSOAllowLocalFragmentation()
+	if pktInfo.NetProto == header.IPv4ProtocolNumber && e.net.State() != transport.DatagramEndpointStateConnected &&
+		(!udpInfo.ctx.IPv4DontFragment() || udpInfo.ctx.PMTUDiscoveryWant() || fragmentSegments) {
+		baseID = e.newUnconnectedIPv4BaseID()
+	}
+	writeResult := stack.NewUDPWriteResultForEndpointStats(&e.stats)
+	writeResult.WriteOwner = e
+	writeResult.SendBufferCharge = int64(pkt.ReservedHeaderBytes()) + int64(pkt.Data().Size())
+	pkt.GSOOptions = stack.GSO{
+		Type: stack.GSOGvisor,
+		MSS:  uint16(gsoSize),
+		UDPWrite: &stack.UDPWriteGSO{
+			IPv4PMTUDiscoveryWant:       udpInfo.ctx.PMTUDiscoveryWant(),
+			IPv4FragmentSegments:        fragmentSegments,
+			IPv4AllowLocalFragmentation: allowLocalFragmentation,
+			IPv6AllowLocalFragmentation: udpInfo.ctx.IPv6AllowLocalFragmentation(),
+			IPv4BaseID:                  baseID,
+			UseDeviceMTU:                udpInfo.ctx.UsesDeviceMTU(pktInfo.NetProto),
+			DeviceMTU:                   udpInfo.ctx.DeviceMTU(),
+			DeviceMTUNICID:              udpInfo.ctx.DeviceMTUNICID(),
+			WriteResult:                 writeResult,
+			WriteResultPayloadShared:    true,
+		},
+	}
+	switch pktInfo.NetProto {
+	case header.IPv4ProtocolNumber:
+		pkt.GSOOptions.L3HdrLen = uint16(header.IPv4MinimumSize + udpInfo.ctx.ExperimentHeaderLength())
+
+	case header.IPv6ProtocolNumber:
+		pkt.GSOOptions.L3HdrLen = uint16(header.IPv6MinimumSize + udpInfo.ctx.ExperimentHeaderLength())
+
+	default:
+		panic(fmt.Sprintf("unsupported UDP network protocol %d", pktInfo.NetProto))
+	}
+	if err := e.sendPacket(udpInfo, pktInfo, pkt); err != nil {
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			return 0, &tcpip.ErrNoBufferSpace{}, false
+		}
+		return 0, err, false
+	}
+	return int64(dataSz), nil, false
+}
+
+// sendPacket adds a UDP header to a packet and writes it to the network layer.
+func (e *endpoint) sendPacket(udpInfo udpPacketInfo, pktInfo network.WritePacketInfo, pkt *stack.PacketBuffer) tcpip.Error {
 	// Initialize the UDP header.
 	udp := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
 	pkt.TransportProtocolNumber = ProtocolNumber
@@ -537,12 +820,18 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 		Length:  length,
 	})
 
+	if pktInfo.NetProto == header.IPv6ProtocolNumber && udpInfo.noCheck6Tx {
+		pkt.TransportChecksumSuppressed = true
+	}
+
 	// Set the checksum field unless TX checksum offload is enabled.
 	// On IPv4, UDP checksum is optional, and a zero value indicates the
 	// transmitter skipped the checksum generation (RFC768).
-	// On IPv6, UDP checksum is not optional (RFC2460 Section 8.1).
+	// On IPv6, UDP checksum is required unless UDP_NO_CHECK6_TX is set
+	// (RFC2460 Section 8.1).
 	if pktInfo.RequiresTXTransportChecksum &&
-		(!e.ops.GetNoChecksum() || pktInfo.NetProto == header.IPv6ProtocolNumber) {
+		(pktInfo.NetProto == header.IPv4ProtocolNumber && !udpInfo.noChecksum ||
+			pktInfo.NetProto == header.IPv6ProtocolNumber && !udpInfo.noCheck6Tx) {
 		xsum := udp.CalculateChecksum(checksum.Combine(
 			header.PseudoHeaderChecksum(ProtocolNumber, pktInfo.LocalAddress, pktInfo.RemoteAddress, length),
 			pkt.Data().Checksum(),
@@ -571,14 +860,27 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 		}
 		udp.SetChecksum(xsum)
 	}
-	if err := udpInfo.ctx.WritePacket(pkt, false /* headerIncluded */); err != nil {
-		e.stack.Stats().UDP.PacketSendErrors.Increment()
-		return 0, err
+	if udpInfo.ctx.UsesDeviceMTU(pktInfo.NetProto) {
+		pkt.GSOOptions.UDPWriteForWrite().UseDeviceMTU = true
+		pkt.GSOOptions.UDPWriteForWrite().DeviceMTU = udpInfo.ctx.DeviceMTU()
+		pkt.GSOOptions.UDPWriteForWrite().DeviceMTUNICID = udpInfo.ctx.DeviceMTUNICID()
 	}
-
-	// Track count of packets sent.
-	e.stack.Stats().UDP.PacketsSent.Increment()
-	return int64(dataSz), nil
+	if udpInfo.ctx.IPv4DisallowLocalFragmentation() {
+		pkt.GSOOptions.UDPWriteForWrite().IPv4DisallowLocalFragmentation = true
+	}
+	if udpInfo.ctx.IPv6DisallowLocalFragmentation() {
+		pkt.GSOOptions.UDPWriteForWrite().IPv6DisallowLocalFragmentation = true
+	}
+	if err := udpInfo.ctx.WritePacket(pkt, false /* headerIncluded */); err != nil {
+		if _, ok := err.(*tcpip.ErrMessageTooLong); ok {
+			if finalRoute := pkt.GSOOptions.UDPWriteForRead().MessageTooLongRoute; finalRoute != nil {
+				e.queueMessageTooLongForRoute(&udpInfo.ctx, udpInfo.destination, udpInfo.connectedPort, pkt.Data().Size(), pkt.GSOOptions.MSS, finalRoute)
+			}
+		}
+		e.stack.Stats().UDP.PacketSendErrors.Increment()
+		return err
+	}
+	return nil
 }
 
 // OnReuseAddressSet implements tcpip.SocketOptionsHandler.
@@ -650,11 +952,25 @@ func (e *endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 	return e.net.GetSockOpt(opt)
 }
 
+// maxGSOSegments is the most datagrams one UDP_SEGMENT write may be split
+// into, Linux's UDP_MAX_SEGMENTS.
+const maxGSOSegments = 128
+
 // udpPacketInfo holds information needed to send a UDP packet.
 type udpPacketInfo struct {
-	ctx        network.WriteContext
-	localPort  uint16
-	remotePort uint16
+	ctx           network.WriteContext
+	localPort     uint16
+	remotePort    uint16
+	destination   tcpip.FullAddress
+	connectedPort uint16
+
+	// noChecksum is the SO_NO_CHECK value that every datagram of the write
+	// is checked and sent with.
+	noChecksum bool
+
+	// noCheck6Tx is the UDP_NO_CHECK6_TX value that every datagram of the
+	// write is checked and sent with.
+	noCheck6Tx bool
 }
 
 // Disconnect implements tcpip.Endpoint.
@@ -726,7 +1042,9 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	var connectedNetProto tcpip.NetworkProtocolNumber
 	err := e.net.ConnectAndThen(addr, func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error {
+		connectedNetProto = netProto
 		// ConnectAndThen invokes this callback synchronously while Connect
 		// holds e.mu. checklocks cannot propagate the captured lock into
 		// a passed callback, so only the guarded accesses and call are ignored.
@@ -766,6 +1084,10 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	})
 	if err != nil {
 		return err
+	}
+	if connectedNetProto == header.IPv4ProtocolNumber {
+		rng := e.stack.SecureRNG()
+		e.nextIPv4ID.Store(uint32(rng.Uint16()))
 	}
 
 	e.rcvMu.Lock()
@@ -829,6 +1151,45 @@ func (*endpoint) Listen(int) tcpip.Error {
 // Accept is not supported by UDP, it just fails.
 func (*endpoint) Accept(*tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, tcpip.Error) {
 	return nil, nil, &tcpip.ErrNotSupported{}
+}
+
+var updateConnectedRouteRegistrationAfterReplaceForTest func()
+
+// updateConnectedRouteRegistration moves the endpoint's port reservation and
+// transport registration to nextID while preserving the previous registration
+// on failure.
+//
+// +checklocks:e.mu
+func (e *endpoint) updateConnectedRouteRegistration(previousID, nextID stack.TransportEndpointID) tcpip.Error {
+	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
+	if previousID == nextID && bindToDevice == e.boundBindToDevice {
+		return nil
+	}
+	nextReservation := ports.Reservation{
+		Networks:     e.effectiveNetProtos,
+		Transport:    ProtocolNumber,
+		Addr:         nextID.LocalAddress,
+		Port:         nextID.LocalPort,
+		Flags:        e.boundPortFlags,
+		BindToDevice: bindToDevice,
+		Dest:         tcpip.FullAddress{},
+	}
+	previousReservation := nextReservation
+	previousReservation.Addr = previousID.LocalAddress
+	previousReservation.BindToDevice = e.boundBindToDevice
+	if err := e.stack.RegisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, nextID, e, e.boundPortFlags, bindToDevice); err != nil {
+		return err
+	}
+	if !e.stack.ReplacePortReservation(previousReservation, nextReservation) {
+		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, nextID, e, e.boundPortFlags, bindToDevice)
+		if updateConnectedRouteRegistrationAfterReplaceForTest != nil {
+			updateConnectedRouteRegistrationAfterReplaceForTest()
+		}
+		return &tcpip.ErrPortInUse{}
+	}
+	e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, previousID, e, e.boundPortFlags, e.boundBindToDevice)
+	e.boundBindToDevice = bindToDevice
+	return nil
 }
 
 // registerWithStack registers id, reserving a port if needed.
@@ -1004,6 +1365,22 @@ func (e *endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 //
 // +checklocksexclude:e.rcvMu
 func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketBuffer) {
+	if segments := stack.SegmentUDPGSO(pkt); segments != nil {
+		for _, segment := range segments {
+			e.handlePacketWithClone(id, segment, (*stack.PacketBuffer).DeepClone)
+			segment.DecRef()
+		}
+		return
+	}
+	if pkt.GSOOptions.UDPWriteForRead().WriteResult != nil {
+		e.handlePacketWithClone(id, pkt, (*stack.PacketBuffer).DeepClone)
+		return
+	}
+	e.handlePacketWithClone(id, pkt, (*stack.PacketBuffer).Clone)
+}
+
+// +checklocksexclude:e.rcvMu
+func (e *endpoint) handlePacketWithClone(id stack.TransportEndpointID, pkt *stack.PacketBuffer, clonePacket func(*stack.PacketBuffer) *stack.PacketBuffer) {
 	// Get the header then trim it from the view.
 	hdr := header.UDP(pkt.TransportHeader().Slice())
 	netHdr := pkt.Network()
@@ -1065,10 +1442,12 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 			Addr: id.LocalAddress,
 			Port: hdr.DestinationPort(),
 		},
-		// We need to clone the packet because ReadTo modifies the write index of
-		// the underlying buffer. Clone does not copy the data, just the metadata.
-		pkt: pkt.Clone(),
+		// Cloning keeps the receive queue's write index independent of the
+		// incoming packet.
+		pkt: clonePacket(pkt),
 	}
+	// Receive-owned packets do not retain the sender's transmit completion state.
+	packet.pkt.GSOOptions.UDPWrite = nil
 	e.rcvList.PushBack(packet)
 	e.rcvBufSize += packet.pkt.MemSize()
 
@@ -1140,7 +1519,7 @@ func (e *endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 				Addr: id.LocalAddress,
 				Port: e.localPort,
 			},
-			NetProto: pkt.NetworkProtocolNumber,
+			NetProto: e.net.NetProto(),
 		})
 		e.mu.RUnlock()
 	}
@@ -1178,6 +1557,12 @@ func (e *endpoint) Info() tcpip.EndpointInfo {
 	info.ID.LocalPort = e.localPort
 	info.ID.RemotePort = e.remotePort
 	return &info
+}
+
+// RestorePendingUDPWrite restores a pending write's send-buffer charge and
+// returns the function that releases it.
+func (e *endpoint) RestorePendingUDPWrite(charge int64) func() {
+	return e.net.RestoreSendBufferCharge(charge)
 }
 
 // Stats returns a pointer to the endpoint stats.

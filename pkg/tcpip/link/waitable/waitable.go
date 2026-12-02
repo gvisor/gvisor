@@ -192,3 +192,18 @@ func (e *Endpoint) SetOnCloseAction(action func()) {
 func (e *Endpoint) Close() {
 	e.lower.Close()
 }
+
+// ValidateCheckpoint forwards checkpoint validation to the lower endpoint.
+func (e *Endpoint) ValidateCheckpoint(generation uint64) error {
+	if lower, ok := e.lower.(stack.CheckpointValidator); ok {
+		return lower.ValidateCheckpoint(generation)
+	}
+	return nil
+}
+
+// ResumeCheckpoint forwards checkpoint resumption to the lower endpoint.
+func (e *Endpoint) ResumeCheckpoint(generation uint64) {
+	if lower, ok := e.lower.(stack.CheckpointValidator); ok {
+		lower.ResumeCheckpoint(generation)
+	}
+}

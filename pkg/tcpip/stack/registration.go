@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -404,6 +405,13 @@ type NetworkHeaderParams struct {
 	// ExperimentOptionValue is a 16 bit value that is set for the IP experiment
 	// option headers if it is not zero.
 	ExperimentOptionValue uint16
+
+	// UseDeviceMTU selects the outgoing device MTU instead of the route MTU.
+	UseDeviceMTU bool
+	// DeviceMTU is the outgoing device MTU for this write.
+	DeviceMTU uint32
+	// DeviceMTUNICID identifies the device whose MTU is used for this write.
+	DeviceMTUNICID tcpip.NICID
 }
 
 // GroupAddressableEndpoint is an endpoint that supports group addressing.
@@ -926,7 +934,7 @@ type NetworkEndpoint interface {
 
 	// WriteHeaderIncludedPacket writes a packet that includes a network
 	// header to the given destination address. It may modify pkt.
-	WriteHeaderIncludedPacket(r *Route, pkt *PacketBuffer) tcpip.Error
+	WriteHeaderIncludedPacket(r *Route, params NetworkHeaderParams, pkt *PacketBuffer) tcpip.Error
 
 	// HandlePacket is called by the link layer when new packets arrive to
 	// this network endpoint. It sets pkt.NetworkHeader.
@@ -951,6 +959,15 @@ type RestorableNetworkEndpoint interface {
 	NetworkEndpoint
 
 	// Restore restores the network endpoint after a checkpoint load.
+	Restore()
+}
+
+// RestorableNetworkProtocol is a network protocol that needs to restore state
+// after being loaded from a checkpoint.
+type RestorableNetworkProtocol interface {
+	NetworkProtocol
+
+	// Restore restores the network protocol after a checkpoint load.
 	Restore()
 }
 
@@ -1036,6 +1053,62 @@ type NetworkProtocol interface {
 	//		does not encapsulate anything).
 	//	- Whether pkt.Data was large enough to parse and set pkt.NetworkHeader.
 	Parse(pkt *PacketBuffer) (proto tcpip.TransportProtocolNumber, hasTransportHdr bool, ok bool)
+}
+
+// checkpointGenerationAllocator allocates process-wide checkpoint generations.
+var checkpointGenerationAllocator atomicbitops.Uint64
+
+// nextCheckpointGeneration returns a nonzero generation for one checkpoint
+// attempt across all Stacks and shared link endpoints.
+func nextCheckpointGeneration() uint64 {
+	for {
+		if generation := checkpointGenerationAllocator.Add(1); generation != 0 {
+			return generation
+		}
+	}
+}
+
+// CheckpointValidator validates link state before a checkpoint.
+type CheckpointValidator interface {
+	// ValidateCheckpoint returns an error when the link cannot be checkpointed
+	// without losing packets. Successful validation gates new packet acceptance
+	// until ResumeCheckpoint with the same generation.
+	ValidateCheckpoint(generation uint64) error
+
+	// ResumeCheckpoint releases the gate owned by generation. Releasing another
+	// generation is a no-op.
+	ResumeCheckpoint(generation uint64)
+}
+
+// PendingUDPWriteNetworkProtocol is a network protocol with queued packets that
+// can retain UDP send-buffer ownership.
+type PendingUDPWriteNetworkProtocol interface {
+	// PendingUDPWritePackets returns owning references to packets held by the
+	// protocol. The caller must release each reference.
+	PendingUDPWritePackets() []*PacketBuffer
+}
+
+// PendingUDPWriteQueueingDiscipline is a queueing discipline with queued packets
+// that can retain UDP send-buffer ownership.
+type PendingUDPWriteQueueingDiscipline interface {
+	// PendingUDPWritePackets returns owning references to packets held by the
+	// queueing discipline. The caller must release each reference.
+	PendingUDPWritePackets() []*PacketBuffer
+}
+
+// PausableQueueingDiscipline is a queueing discipline whose dispatcher can be
+// paused without draining its queue.
+type PausableQueueingDiscipline interface {
+	Pause()
+	Resume()
+	Paused() bool
+}
+
+// RestorableQueueingDiscipline is a queueing discipline whose dispatcher is
+// reconstructed after restored packet ownership is attached. Restored
+// dispatchers remain paused until Resume.
+type RestorableQueueingDiscipline interface {
+	Restore(clock tcpip.Clock)
 }
 
 // UnicastSourceAndMulticastDestination is a tuple that represents a unicast
@@ -1181,6 +1254,9 @@ const (
 	CapabilityResolutionRequired
 	CapabilitySaveRestore
 	CapabilityLoopback
+	// CapabilityDetachUDPWriteCharge indicates that network input ends the
+	// sender's UDP send-buffer ownership.
+	CapabilityDetachUDPWriteCharge
 )
 
 // LinkWriter is an interface that supports sending packets via a data-link
@@ -1430,6 +1506,14 @@ type DuplicateAddressDetector interface {
 	DuplicateAddressProtocol() tcpip.NetworkProtocolNumber
 }
 
+// UDPPacketFragmentWriter validates and writes a standalone UDP datagram with
+// any required IP fragmentation.
+type UDPPacketFragmentWriter interface {
+	CheckUDPPacketMTU(*PacketBuffer) tcpip.Error
+	HasFittingUDPSegment(*PacketBuffer) bool
+	WritePacketWithFragments(*PacketBuffer) tcpip.Error
+}
+
 // LinkAddressResolver handles link address resolution for a network protocol.
 type LinkAddressResolver interface {
 	// LinkAddressRequest sends a request for the link address of the target
@@ -1474,8 +1558,8 @@ const (
 	GSOTCPv4
 	GSOTCPv6
 
-	// GSOGvisor is used for gVisor GSO segments which have to be sent by
-	// endpoint.WritePackets.
+	// GSOGvisor is used for gVisor GSO segments sent by the NIC or delivered
+	// and segmented locally.
 	GSOGvisor
 )
 
@@ -1497,6 +1581,125 @@ type GSO struct {
 
 	// MaxSize is maximum GSO packet size.
 	MaxSize uint32
+
+	// UDPWrite contains UDP segmentation and device-MTU write metadata.
+	UDPWrite *UDPWriteGSO
+}
+
+// UDPWriteGSO contains segmentation, device-MTU, and ownership metadata for a
+// transport write.
+//
+// +stateify savable
+type UDPWriteGSO struct {
+	// WriteResult tracks send-buffer ownership for a UDP GSO write.
+	WriteResult *UDPWriteResult
+
+	// AdditionalWriteResults tracks later UDP write owners merged into this packet.
+	AdditionalWriteResults []*UDPWriteResult
+
+	// WriteResultPayloadShared indicates that this packet's payload is represented
+	// by the original write's SendBufferCharge. Independent live copies leave it
+	// false. Restored pending queues reconstruct it for the first intact,
+	// non-forwarded GSO packet for each write result.
+	WriteResultPayloadShared bool `state:"nosave"`
+
+	// WriteResultPendingClone indicates that this link-resolution clone retains a
+	// live parent packet. Restored packets have no live parent and leave it false.
+	WriteResultPendingClone bool `state:"nosave"`
+
+	// WriteResultRestoredCompleted identifies a completed reassembly output that
+	// needs one restored charge for every merged owner.
+	WriteResultRestoredCompleted bool `state:"nosave"`
+
+	// WriteResultParentPayloadShared indicates that this packet shares payload
+	// backing with its retained parent. Restored packets leave it false.
+	WriteResultParentPayloadShared bool `state:"nosave"`
+
+	// WriteResultRetainedParentMemSize tracks all ancestors retained behind
+	// this packet, excluding the original write's send-buffer charge. Restored
+	// packets have no live parents and leave it zero.
+	WriteResultRetainedParentMemSize int `state:"nosave"`
+
+	// IPv4PMTUDiscoveryWant indicates that final-route output selects DF from
+	// aggregate size and route lock state.
+	IPv4PMTUDiscoveryWant bool
+
+	// IPv4FragmentSegments indicates that DF must be clear on IPv4 UDP
+	// segments so that downstream routers can fragment them.
+	IPv4FragmentSegments bool
+
+	// IPv4AllowLocalFragmentation indicates that IPv4 UDP segments may be
+	// fragmented locally even when DF is set.
+	IPv4AllowLocalFragmentation bool
+
+	// IPv4DisallowLocalFragmentation indicates that an ordinary or zero-GSO UDP
+	// write uses IP_PMTUDISC_DO, PROBE, or INTERFACE and may not be fragmented
+	// locally. UDP GSO permits fragmentation according to
+	// IPv4AllowLocalFragmentation and route MTU.
+	IPv4DisallowLocalFragmentation bool
+
+	// IPv6AllowLocalFragmentation indicates that IPv6 UDP segments may be
+	// fragmented locally.
+	IPv6AllowLocalFragmentation bool
+
+	// IPv6DisallowLocalFragmentation indicates that a UDP write uses
+	// IPV6_PMTUDISC_DO, PROBE, or INTERFACE and may not be fragmented locally.
+	IPv6DisallowLocalFragmentation bool
+
+	// IPv4BaseID is the first ID reserved for a GSO aggregate by its socket.
+	IPv4BaseID uint16
+
+	// UseDeviceMTU indicates that GSO validation and fragmentation use the
+	// outgoing device MTU instead of the selected route MTU.
+	UseDeviceMTU bool
+
+	// DeviceMTU is the outgoing device MTU captured for one UDP write.
+	DeviceMTU uint32
+
+	// DeviceMTUNICID identifies the device whose MTU is captured in DeviceMTU.
+	DeviceMTUNICID tcpip.NICID
+
+	// EgressMTU is the selected route payload MTU for GSO segmentation.
+	EgressMTU uint32
+
+	// EgressFullMTU is the selected route MTU including the base network header.
+	EgressFullMTU uint32
+
+	// EgressRoute identifies the route whose MTU was captured.
+	EgressRoute *Route `state:"nosave"`
+
+	// MessageTooLongRoute is the final output route for local MTU error reporting.
+	MessageTooLongRoute *tcpip.MessageTooLongRoute `state:"nosave"`
+}
+
+var emptyUDPWriteGSO UDPWriteGSO
+
+// UDPWriteForRead returns UDP write metadata for reading without allocating it.
+func (g *GSO) UDPWriteForRead() *UDPWriteGSO {
+	if g.UDPWrite == nil {
+		return &emptyUDPWriteGSO
+	}
+	return g.UDPWrite
+}
+
+// UDPWriteForWrite returns UDP write metadata for modification, allocating it
+// if needed.
+func (g *GSO) UDPWriteForWrite() *UDPWriteGSO {
+	if g.UDPWrite == nil {
+		g.UDPWrite = new(UDPWriteGSO)
+	}
+	return g.UDPWrite
+}
+
+// Clone returns a shallow copy of g with an independent UDP write metadata
+// struct. AdditionalWriteResults retains its slice header.
+func (g GSO) Clone() GSO {
+	clone := g
+	if g.UDPWrite != nil {
+		udpWrite := *g.UDPWrite
+		clone.UDPWrite = &udpWrite
+	}
+	return clone
 }
 
 // SupportedGSO is the type of segmentation offloading supported.

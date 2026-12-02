@@ -341,6 +341,28 @@ func (*ErrMalformedHeader) IgnoreStats() bool {
 }
 func (*ErrMalformedHeader) String() string { return "header is malformed" }
 
+// MessageTooLongRoute describes the output route selected before a datagram
+// was rejected for exceeding its MTU.
+//
+// +stateify savable
+type MessageTooLongRoute struct {
+	// MTU is the route payload MTU excluding the base IP header.
+	MTU uint32
+	// FullMTU is the full route MTU including the base IP header.
+	FullMTU uint32
+	// NetworkHeaderLength is the final output packet's network-header length.
+	// Zero selects the base IP header length.
+	NetworkHeaderLength uint32
+	// ConfiguredMTU is the full MTU explicitly configured for the route.
+	ConfiguredMTU uint32
+	// DeviceMTU is the full MTU of the outgoing device.
+	DeviceMTU uint32
+	// UsesDeviceMTU indicates that the write selects the outgoing device MTU.
+	UsesDeviceMTU bool
+	// HasConfiguredMTU indicates that ConfiguredMTU was explicitly supplied.
+	HasConfiguredMTU bool
+}
+
 // ErrMessageTooLong indicates the operation encountered a message whose length
 // exceeds the maximum permitted.
 //

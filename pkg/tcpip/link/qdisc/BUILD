@@ -11,6 +11,7 @@ go_library(
     importpath = "gvisor.dev/gvisor/pkg/tcpip/link/qdisc",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/tcpip/header",
         "//pkg/tcpip/stack",
     ],
 )
