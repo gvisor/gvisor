@@ -244,6 +244,9 @@ type Loader struct {
 	// restore is allowed to proceed in the background while the sandbox runs.
 	restoreDone *sync.Cond
 
+	// postResumeWG tracks active background postResume goroutines.
+	postResumeWG sync.WaitGroup
+
 	// sandboxID is the ID for the whole sandbox.
 	sandboxID string
 
@@ -361,6 +364,13 @@ type Loader struct {
 	//
 	// +checklocks:mu
 	restoreErr error
+
+	// postResumeOp tracks the active or most recent post resume attempt.
+	// +checklocks:mu
+	postResumeOp *postResumeOp
+	// postResumeDisabled stops new postResume work during Destroy.
+	// +checklocks:mu
+	postResumeDisabled bool
 
 	// savings contains the restore savings (eg CPU and wall time saved).
 	//
@@ -1207,17 +1217,22 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
 	}
+	// Stop new postResume goroutines before waiting for active ones.
+	l.postResumeDisabled = true
 	l.mu.Unlock()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
 	// is stopped, since its stop sequence requires all pending RPCs to complete.
-	l.k.SignalAllCheckpointWaiters(fmt.Errorf("Loader destroyed"))
-	l.k.SignalAllFSSaveWaiters(fmt.Errorf("Loader destroyed"))
+	l.k.SignalAllCheckpointWaiters(errLoaderDestroyed)
+	l.k.SignalAllFSSaveWaiters(errLoaderDestroyed)
 
 	// Stop the control server. This will indirectly stop any
 	// long-running control operations that are in flight, e.g.
 	// profiling operations.
 	l.ctrl.stop()
+
+	// Wait for active postResume to finish before releasing the kernel.
+	l.postResumeWG.Wait()
 
 	// Release all kernel resources. This is only safe after we can no longer
 	// save/restore.
@@ -2329,6 +2344,85 @@ func (l *Loader) waitRestore() error {
 	log.Infof("Waiting for the sandbox to restore")
 	l.restoreDone.Wait()
 	return l.restoreErr
+}
+
+var errLoaderDestroyed = errors.New("Loader destroyed")
+
+// postResumeOp tracks one asynchronous checkpoint post resume attempt.
+type postResumeOp struct {
+	done chan struct{}
+	err  error
+}
+
+// finish records op's result and wakes its waiters. Must be called once.
+func (op *postResumeOp) finish(err error) {
+	op.err = err
+	close(op.done)
+}
+
+// waitRestoreIfInProgress waits for an active restore or returns its failure.
+// +checklocksexclude:l.mu
+func (l *Loader) waitRestoreIfInProgress() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
+	if l.state == created || l.state == restoringUnstarted {
+		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
+	}
+	for l.state == restoringStarted {
+		log.Infof("Waiting for the sandbox to restore")
+		l.restoreDone.Wait()
+	}
+	return l.restoreErr
+}
+
+// startAsyncPostResume starts a background postResume goroutine.
+// +checklocksexclude:l.mu
+func (l *Loader) startAsyncPostResume() error {
+	l.mu.Lock()
+	if l.postResumeDisabled {
+		l.mu.Unlock()
+		return errLoaderDestroyed
+	}
+	op := &postResumeOp{done: make(chan struct{})}
+	l.postResumeOp = op
+	// Add to postResumeWG before unlocking so Destroy waits for it.
+	l.postResumeWG.Add(1)
+	l.mu.Unlock()
+	go l.postResume(op)
+	return nil
+}
+
+// waitPostResumeForSave waits for an active post resume before saving.
+// +checklocksexclude:l.mu
+func (l *Loader) waitPostResumeForSave() error {
+	l.mu.Lock()
+	op := l.postResumeOp
+	disabled := l.postResumeDisabled
+	l.mu.Unlock()
+	if op != nil {
+		<-op.done
+		if op.err != nil {
+			return op.err
+		}
+	}
+	if disabled {
+		return errLoaderDestroyed
+	}
+	return nil
+}
+
+// waitPostResume waits for the latest post resume at call time to finish.
+// +checklocksexclude:l.mu
+func (l *Loader) waitPostResume() error {
+	l.mu.Lock()
+	op := l.postResumeOp
+	l.mu.Unlock()
+	if op == nil {
+		return nil
+	}
+	<-op.done
+	return op.err
 }
 
 // +checklocksexclude:l.mu

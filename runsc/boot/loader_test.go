@@ -16,6 +16,7 @@ package boot
 
 import (
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -37,9 +39,11 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
@@ -2826,4 +2830,332 @@ func TestGoferMonitorKillsRunningContainer(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("running container did not exit after gofer disconnect")
 	}
+}
+
+// startTestPostResumeOp installs an active test postResumeOp on l.
+func startTestPostResumeOp(l *Loader) *postResumeOp {
+	op := &postResumeOp{done: make(chan struct{})}
+	l.mu.Lock()
+	l.postResumeOp = op
+	l.mu.Unlock()
+	return op
+}
+
+// TestWaitPostResumeBlocksUntilFinished checks wait ordering and error replay.
+func TestWaitPostResumeBlocksUntilFinished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Loader{}
+		if err := l.waitPostResume(); err != nil {
+			t.Fatalf("waitPostResume() before start = %v, want nil", err)
+		}
+
+		// Start an active op and block a waiter on it.
+		op := startTestPostResumeOp(l)
+		waitErr := make(chan error, 1)
+		go func() {
+			waitErr <- l.waitPostResume()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waitPostResume() returned before finish: %v", err)
+		default:
+		}
+
+		// Complete the op with an error and verify both waiter and replay see it.
+		wantErr := fmt.Errorf("resume failed")
+		op.finish(wantErr)
+
+		if err := <-waitErr; err != wantErr {
+			t.Fatalf("waitPostResume() while running = %v, want %v", err, wantErr)
+		}
+		if err := l.waitPostResume(); err != wantErr {
+			t.Fatalf("waitPostResume() after completion = %v, want %v", err, wantErr)
+		}
+	})
+}
+
+// TestWaitPostResumeBindsToArrivalAttempt keeps A's waiter isolated from B.
+func TestWaitPostResumeBindsToArrivalAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Loader{}
+		opA := startTestPostResumeOp(l)
+
+		// Start A's waiter and checkpoint B while checkpoint A is active.
+		waitA := make(chan error, 1)
+		go func() {
+			waitA <- l.waitPostResume()
+		}()
+		waitB := make(chan error, 1)
+		go func() {
+			waitB <- l.waitPostResumeForSave()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitA:
+			t.Fatalf("waitPostResume() returned before A finished: %v", err)
+		case err := <-waitB:
+			t.Fatalf("waitPostResumeForSave() returned before A finished: %v", err)
+		default:
+		}
+
+		// Finish A and install an already failed B under l.mu atomically.
+		errB := fmt.Errorf("resume B failed")
+		opB := &postResumeOp{done: make(chan struct{})}
+		opB.finish(errB)
+		l.mu.Lock()
+		opA.finish(nil /* err */)
+		l.postResumeOp = opB
+		l.mu.Unlock()
+
+		// A's waiter must receive A's nil result, while new waiters see B's error.
+		if err := <-waitB; err != nil {
+			t.Fatalf("waitPostResumeForSave(B) = %v, want nil", err)
+		}
+		if err := <-waitA; err != nil {
+			t.Fatalf("waitPostResume(A) = %v, want nil", err)
+		}
+		if err := l.waitPostResume(); err != errB {
+			t.Fatalf("waitPostResume(B) = %v, want %v", err, errB)
+		}
+	})
+}
+
+// TestWaitPostResumeDestroyKeepsPriorError keeps prior errors on destroy.
+func TestWaitPostResumeDestroyKeepsPriorError(t *testing.T) {
+	l := &Loader{}
+	op := startTestPostResumeOp(l)
+	wantErr := fmt.Errorf("resume failed")
+	op.finish(wantErr)
+
+	l.mu.Lock()
+	l.postResumeDisabled = true
+	l.mu.Unlock()
+	if err := l.waitPostResume(); err != wantErr {
+		t.Fatalf("waitPostResume() = %v, want %v", err, wantErr)
+	}
+	if err := l.waitPostResumeForSave(); err != wantErr {
+		t.Fatalf("waitPostResumeForSave() = %v, want %v", err, wantErr)
+	}
+}
+
+// TestWaitPostResumeDestroyWhenNoResumes rejects new saves after destroy.
+func TestWaitPostResumeDestroyWhenNoResumes(t *testing.T) {
+	l := &Loader{}
+	l.mu.Lock()
+	l.postResumeDisabled = true
+	l.mu.Unlock()
+	if err := l.waitPostResume(); err != nil {
+		t.Fatalf("waitPostResume() = %v, want nil", err)
+	}
+	if err := l.waitPostResumeForSave(); err != errLoaderDestroyed {
+		t.Fatalf("waitPostResumeForSave() = %v, want %v", err, errLoaderDestroyed)
+	}
+	if err := l.startAsyncPostResume(); err != errLoaderDestroyed {
+		t.Fatalf("startAsyncPostResume() = %v, want %v", err, errLoaderDestroyed)
+	}
+}
+
+// startTestLoader boots a minimal Loader with no root container.
+func startTestLoader(t *testing.T) (*Loader, func()) {
+	t.Helper()
+	log.SetLevel(log.Warning)
+	t.Cleanup(func() { log.SetLevel(log.Debug) })
+
+	conf := testConfig()
+	sock := fmt.Sprintf("\x00loader-test.%010d", rand.Int())
+	fd, err := server.CreateSocket(sock)
+	if err != nil {
+		t.Fatalf("CreateSocket: %v", err)
+	}
+	l, err := New(Args{
+		ID:               "foo",
+		Spec:             &specs.Spec{},
+		Conf:             conf,
+		ControllerFD:     fd,
+		DevGoferFD:       -1,
+		NumCPU:           2,
+		PodInitConfigFD:  -1,
+		ExecFD:           -1,
+		ProcSelfFD:       procSelfFD,
+		RootfsUpperTarFD: -1,
+		CPUDMALatencyFD:  -1,
+		NoRootContainer:  true,
+	})
+	if err != nil {
+		unix.Close(fd)
+		t.Fatalf("New: %v", err)
+	}
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		l.Destroy()
+		t.Fatalf("Run: %v", err)
+	}
+	return l, func() {
+		l.noRootContainer.stop()
+		l.WaitExit()
+		l.Destroy()
+	}
+}
+
+// TestPostResumeCheckpointGenRace checks CheckpointGen across saves.
+func TestPostResumeCheckpointGenRace(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	const iterations = 40
+	for i := 0; i < iterations; i++ {
+		saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+		err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+		_ = saveOpts.Close()
+		if err != nil {
+			t.Fatalf("save %d failed: %v", i, err)
+		}
+	}
+	if err := l.waitPostResume(); err != nil {
+		t.Fatalf("waitPostResume() = %v, want nil", err)
+	}
+	if got := l.k.CheckpointGen().Count; got != iterations {
+		t.Fatalf("CheckpointGen().Count = %d, want %d", got, iterations)
+	}
+}
+
+// TestSaveWithOptsAfterRestoreFailed checks saves fail after restore errors.
+func TestSaveWithOptsAfterRestoreFailed(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	wantErr := fmt.Errorf("restore failed")
+	l.mu.Lock()
+	l.state = restoreFailed
+	l.restoreErr = wantErr
+	l.mu.Unlock()
+
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	_ = saveOpts.Close()
+	if err != wantErr {
+		t.Fatalf("early restoreFailed saveWithOpts() = %v, want %v", err, wantErr)
+	}
+
+	// Simulate mid-restore failure with an uninitialized Kernel.
+	origK := l.k
+	l.k = &kernel.Kernel{Platform: origK.Platform}
+	defer func() { l.k = origK }()
+
+	saveOpts = state.SaveOpts{Resume: true, Destination: io.Discard}
+	err = l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	_ = saveOpts.Close()
+	if err != wantErr {
+		t.Fatalf("mid-restoreFailed saveWithOpts() = %v, want %v", err, wantErr)
+	}
+}
+
+// testCtrlStopper signals when the control server begins stopping.
+type testCtrlStopper struct {
+	stopped chan struct{}
+}
+
+// Stop implements urpc.Stopper.
+func (s *testCtrlStopper) Stop() {
+	close(s.stopped)
+}
+
+// TestSaveWithOptsRestoringUnstartedFailsFast checks restoringUnstarted fails.
+func TestSaveWithOptsRestoringUnstartedFailsFast(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	l.mu.Lock()
+	l.state = restoringUnstarted
+	l.mu.Unlock()
+
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	_ = saveOpts.Close()
+	if err == nil || !strings.Contains(err.Error(), "cannot checkpoint sandbox in state restoringUnstarted") {
+		t.Fatalf("saveWithOpts() = %v, want restoringUnstarted state error", err)
+	}
+}
+
+// TestDestroyWaitsForPostResumeAndKeepsError checks Destroy waits on WG.
+func TestDestroyWaitsForPostResumeAndKeepsError(t *testing.T) {
+	l, stop := startTestLoader(t)
+	destroyed := false
+	defer func() {
+		if !destroyed {
+			stop()
+		}
+	}()
+
+	// Stop the loader's tasks before Destroy runs k.Release().
+	l.noRootContainer.stop()
+	l.WaitExit()
+
+	// Simulate an active background postResume blocked on release.
+	release := make(chan struct{})
+	wantErr := fmt.Errorf("resume failed")
+	op := startTestPostResumeOp(l)
+	l.postResumeWG.Add(1)
+	go func() {
+		defer l.postResumeWG.Done()
+		<-release
+		op.finish(wantErr)
+	}()
+
+	// Observe ctrl.stop() running before Destroy waits for postResumeWG.
+	ctrlStopped := make(chan struct{})
+	l.ctrl.srv.Register(&testCtrlStopper{stopped: ctrlStopped})
+
+	destroyed = true
+	destroyDone := make(chan struct{})
+	go func() {
+		l.Destroy()
+		close(destroyDone)
+	}()
+
+	// Confirm the control listener stops before the worker finishes.
+	<-ctrlStopped
+	select {
+	case <-destroyDone:
+		close(release)
+		t.Fatal("Destroy() returned before background postResume exited")
+	default:
+	}
+
+	// Release the worker and verify Destroy finishes keeping its real error.
+	close(release)
+	<-destroyDone
+
+	if got := l.waitPostResume(); got != wantErr {
+		t.Fatalf("waitPostResume() after Destroy = %v, want %v", got, wantErr)
+	}
+}
+
+// TestWaitRestoreIfInProgressBlocksOnRestoringStarted checks restore wait.
+func TestWaitRestoreIfInProgressBlocksOnRestoringStarted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Loader{state: restoringStarted}
+		l.restoreDone = sync.NewCond(&l.mu)
+		// Skip background heap release goroutine since l.k is nil in this unit test.
+		l.startupHeapReleasePending.Store(true)
+		cm := &containerManager{l: l}
+
+		waitErr := make(chan error, 1)
+		go func() {
+			waitErr <- l.waitRestoreIfInProgress()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waitRestoreIfInProgress() returned before restore done: %v", err)
+		default:
+		}
+
+		// Completing restore wakes the waiter with nil.
+		cm.onRestoreDone(sentryapi.Savings{})
+		if err := <-waitErr; err != nil {
+			t.Fatalf("waitRestoreIfInProgress() = %v, want nil", err)
+		}
+	})
 }
