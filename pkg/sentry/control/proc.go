@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/bpf"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/log"
@@ -74,8 +75,13 @@ type ExecArgs struct {
 	SeccompFilter *kernel.SyscallFilter
 }
 
-// Exec runs a new task.
+// Exec runs a new task. It does not support args.SeccompFilters: a Sentry
+// that does not know the field ignores it, so only a control method that such
+// a Sentry does not have may take it.
 func (proc *Proc) Exec(args *ExecArgs, waitStatus *uint32) error {
+	if len(args.SeccompFilters) > 0 {
+		return fmt.Errorf("Proc.Exec does not support seccomp filters")
+	}
 	newTG, _, _, err := proc.execAsync(args)
 	if err != nil {
 		return err
@@ -97,6 +103,11 @@ func ExecAsync(proc *Proc, args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadID
 // newly created thread group and its PID. If the stdio FDs are TTYs, then a
 // TTYFileOperations that wraps the TTY is also returned.
 func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadID, *host.TTYFileDescription, error) {
+	filters, err := compileSeccompFilters(args.SeccompFilter, args.SeccompFilters)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+
 	creds := auth.NewUserCredentials(
 		args.KUID,
 		args.KGID,
@@ -126,7 +137,7 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 		WorkingDirectory:     args.WorkingDirectory,
 		MountNamespace:       args.MountNamespace,
 		Credentials:          creds,
-		NoNewPrivs:           args.NoNewPrivileges,
+		NoNewPrivs:           args.NoNewPrivileges || len(args.SeccompFilters) > 0,
 		Umask:                0022,
 		Limits:               limitSet,
 		MaxSymlinkTraversals: linux.MaxSymlinkTraversals,
@@ -243,11 +254,8 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 		return nil, 0, nil, err
 	}
 
-	if args.SeccompFilter != nil {
-		task := tg.Leader()
-		if err := task.AppendSyscallFilter(*args.SeccompFilter, true); err != nil {
-			return nil, 0, nil, fmt.Errorf("appending seccomp filters: %w", err)
-		}
+	if err := tg.Leader().AppendSyscallFilters(filters, true); err != nil {
+		return nil, 0, nil, fmt.Errorf("appending seccomp filters: %w", err)
 	}
 
 	// Start the newly created process.
@@ -435,4 +443,44 @@ func (proc *Proc) SignalProcess(args *SignalProcessArgs, _ *struct{}) error {
 		return fmt.Errorf("no such process with PID %d", args.PID)
 	}
 	return proc.Kernel.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(args.Signo)})
+}
+
+// compileSeccompFilters returns the filters to install on a new process: oci
+// if it is not nil, then the compiled classic BPF programs of
+// controlapi.ExecArgs.SeccompFilters. Each program must hold 1 to
+// bpf.MaxInstructions struct sock_filter entries in host byte order and pass
+// the BPF checker. All filters must also fit in the combined length limit of a
+// task, with the programs counted before optimization. This is stricter than
+// Task.AppendSyscallFilters, which counts compiled lengths.
+func compileSeccompFilters(oci *kernel.SyscallFilter, programs [][]byte) ([]kernel.SyscallFilter, error) {
+	var ins linux.BPFInstruction
+	size := ins.SizeBytes()
+	var filters []kernel.SyscallFilter
+	var lengths []int
+	if oci != nil {
+		filters = append(filters, *oci)
+		lengths = append(lengths, oci.ProgramLength())
+	}
+	for i, program := range programs {
+		if len(program) == 0 || len(program)%size != 0 || len(program)/size > bpf.MaxInstructions {
+			return nil, fmt.Errorf("seccomp filter %d: size is %d bytes, want a multiple of %d bytes from %d to %d bytes", i, len(program), size, size, bpf.MaxInstructions*size)
+		}
+		lengths = append(lengths, len(program)/size)
+	}
+	if err := kernel.CheckSyscallFiltersLength(lengths...); err != nil {
+		return nil, fmt.Errorf("seccomp filters: combined length is more than the limit of a task: %w", err)
+	}
+	for i, program := range programs {
+		insns := make([]bpf.Instruction, 0, len(program)/size)
+		for b := program; len(b) > 0; {
+			b = ins.UnmarshalBytes(b)
+			insns = append(insns, bpf.Instruction(ins))
+		}
+		compiled, err := bpf.Compile(insns, true /* optimize */)
+		if err != nil {
+			return nil, fmt.Errorf("seccomp filter %d: invalid BPF program: %w", i, err)
+		}
+		filters = append(filters, kernel.NewSyscallFilter(compiled))
+	}
+	return filters, nil
 }
