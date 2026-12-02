@@ -8,6 +8,7 @@ package(
 go_library(
     name = "ext4",
     srcs = [
+        "alloc.go",
         "bufcache.go",
         "checksum.go",
         "device.go",
@@ -15,10 +16,12 @@ go_library(
         "extent.go",
         "format.go",
         "fs.go",
+        "hash.go",
         "htree.go",
         "jbd2.go",
         "layout.go",
         "orphan.go",
+        "tx.go",
         "xattr.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/ext4",

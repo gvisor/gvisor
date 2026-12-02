@@ -44,12 +44,15 @@ go_template_instance(
 go_library(
     name = "ext4",
     srcs = [
+        "dentry.go",
         "dentry_list.go",
         "directory.go",
         "ext4.go",
         "filesystem.go",
         "fstree.go",
+        "inode.go",
         "inode_refs.go",
+        "mappable.go",
         "regular_file.go",
         "save_restore.go",
     ],

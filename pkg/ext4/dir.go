@@ -61,28 +61,6 @@ func (img *Image) decDirLinksLocked(dir *DiskInode) {
 	}
 }
 
-func align4(n int) int {
-	return (n + 3) &^ 3
-}
-
-func dirEntryMinRecLen(nameLen int) int {
-	return align4(8 + nameLen)
-}
-
-func decodeRecLen(raw uint16) int {
-	if raw == 0xFFFF {
-		return 65536
-	}
-	return int(raw)
-}
-
-func encodeRecLen(n int) uint16 {
-	if n == 65536 {
-		return 0xFFFF
-	}
-	return uint16(n)
-}
-
 // +checklocks:img.mu
 func (img *Image) dirUsableBlockSize() int {
 	bs := int(img.sb.BlockSize)
@@ -114,6 +92,148 @@ func (img *Image) initEmptyDirBlock(dir *DiskInode, blkBuf []byte) {
 	binary.LittleEndian.PutUint32(blkBuf[0:4], 0)
 	binary.LittleEndian.PutUint16(blkBuf[4:6], encodeRecLen(usable))
 	img.stampDirBlock(dir, blkBuf)
+}
+
+type dirBlockRecord struct {
+	off     int
+	ino     uint32
+	recLen  int
+	nameLen int
+	ft      uint8
+}
+
+type dirBlockIter struct {
+	buf    []byte
+	bs     int
+	usable int
+	off    int
+}
+
+func (it *dirBlockIter) next() (dirBlockRecord, bool, error) {
+	if it.off+8 > it.usable {
+		return dirBlockRecord{}, false, nil
+	}
+	off := it.off
+	ino := binary.LittleEndian.Uint32(it.buf[off : off+4])
+	recLen := decodeRecLen(binary.LittleEndian.Uint16(it.buf[off+4 : off+6]))
+	nameLen := int(it.buf[off+6])
+	ft := it.buf[off+7]
+	if recLen < 8 || recLen%4 != 0 || off+recLen > it.bs {
+		return dirBlockRecord{}, false, errCorrupt("invalid directory entry rec_len")
+	}
+	if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
+		return dirBlockRecord{}, false, nil
+	}
+	if off+recLen > it.usable {
+		return dirBlockRecord{}, false, errCorrupt("directory entry overlaps checksum tail")
+	}
+	if ino != 0 && 8+nameLen > recLen {
+		return dirBlockRecord{}, false, errCorrupt("directory entry name_len exceeds rec_len")
+	}
+	it.off = off + recLen
+	return dirBlockRecord{
+		off:     off,
+		ino:     ino,
+		recLen:  recLen,
+		nameLen: nameLen,
+		ft:      ft,
+	}, true, nil
+}
+
+// lookupInBlock scans a single linear directory block for name.
+func lookupInBlock(buf []byte, lblock uint32, bs int, name string) (DirEntry, bool, error) {
+	it := dirBlockIter{buf: buf, bs: bs, usable: bs}
+	for {
+		rec, ok, err := it.next()
+		if err != nil {
+			return DirEntry{}, false, err
+		}
+		if !ok {
+			return DirEntry{}, false, nil
+		}
+		if rec.ino != 0 && rec.nameLen == len(name) && string(buf[rec.off+8:rec.off+8+rec.nameLen]) == name {
+			return DirEntry{
+				Ino:      rec.ino,
+				Name:     name,
+				FileType: rec.ft,
+				Offset:   uint64(lblock)*uint64(bs) + uint64(rec.off),
+			}, true, nil
+		}
+	}
+}
+
+// tryInsertDirEntryInBlock attempts to insert (childIno, name, fileType) into
+// an existing directory leaf block buffer by reusing deleted space or slack.
+func tryInsertDirEntryInBlock(buf []byte, bs, usable int, childIno uint32, name string, fileType uint8) (bool, error) {
+	needed := dirEntryMinRecLen(len(name))
+	it := dirBlockIter{buf: buf, bs: bs, usable: usable}
+	for {
+		rec, ok, err := it.next()
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+		if rec.ino == 0 && rec.recLen >= needed {
+			writeDirEntry(buf[rec.off:], childIno, rec.recLen, name, fileType)
+			return true, nil
+		}
+		if rec.ino != 0 {
+			actualLen := dirEntryMinRecLen(rec.nameLen)
+			slack := rec.recLen - actualLen
+			if slack >= needed {
+				binary.LittleEndian.PutUint16(buf[rec.off+4:rec.off+6], encodeRecLen(actualLen))
+				writeDirEntry(buf[rec.off+actualLen:], childIno, slack, name, fileType)
+				return true, nil
+			}
+		}
+	}
+}
+
+func removeDirEntryFromBlock(buf []byte, lblock uint32, bs, usable int, name string) (DirEntry, bool, error) {
+	prevOff := -1
+	it := dirBlockIter{buf: buf, bs: bs, usable: usable}
+	for {
+		rec, ok, err := it.next()
+		if err != nil {
+			return DirEntry{}, false, err
+		}
+		if !ok {
+			return DirEntry{}, false, nil
+		}
+		if rec.ino != 0 && rec.nameLen == len(name) && string(buf[rec.off+8:rec.off+8+rec.nameLen]) == name {
+			removed := DirEntry{Ino: rec.ino, Name: name, FileType: rec.ft, Offset: uint64(lblock)*uint64(bs) + uint64(rec.off)}
+			if prevOff >= 0 {
+				prevRecLen := decodeRecLen(binary.LittleEndian.Uint16(buf[prevOff+4 : prevOff+6]))
+				binary.LittleEndian.PutUint16(buf[prevOff+4:prevOff+6], encodeRecLen(prevRecLen+rec.recLen))
+			} else {
+				binary.LittleEndian.PutUint32(buf[rec.off:rec.off+4], 0)
+				buf[rec.off+6] = 0
+				buf[rec.off+7] = 0
+			}
+			return removed, true, nil
+		}
+		prevOff = rec.off
+	}
+}
+
+func updateDirEntryInBlock(buf []byte, bs, usable int, name string, newIno uint32, newFileType uint8) (bool, error) {
+	it := dirBlockIter{buf: buf, bs: bs, usable: usable}
+	for {
+		rec, ok, err := it.next()
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+		if rec.ino != 0 && rec.nameLen == len(name) && string(buf[rec.off+8:rec.off+8+rec.nameLen]) == name {
+			binary.LittleEndian.PutUint32(buf[rec.off:rec.off+4], newIno)
+			buf[rec.off+7] = newFileType
+			return true, nil
+		}
+	}
 }
 
 // ReadDir returns all active directory entries in dirIno.
@@ -150,30 +270,23 @@ func (img *Image) readDirLocked(dir *DiskInode) ([]DirEntry, error) {
 		if err := img.readMetaBlockLocked(phys, buf); err != nil {
 			return nil, err
 		}
-		off := 0
-		for off+8 <= bs {
-			ino := binary.LittleEndian.Uint32(buf[off : off+4])
-			recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-			nameLen := int(buf[off+6])
-			ft := buf[off+7]
-			if recLen < 8 || off+recLen > bs {
-				return nil, errCorrupt("invalid directory entry rec_len")
+		it := dirBlockIter{buf: buf, bs: bs, usable: bs}
+		for {
+			rec, ok, err := it.next()
+			if err != nil {
+				return nil, err
 			}
-			if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
+			if !ok {
 				break
 			}
-			if ino != 0 {
-				if 8+nameLen > recLen {
-					return nil, errCorrupt("directory entry name_len exceeds rec_len")
-				}
+			if rec.ino != 0 {
 				entries = append(entries, DirEntry{
-					Ino:      ino,
-					Name:     string(buf[off+8 : off+8+nameLen]),
-					FileType: ft,
-					Offset:   uint64(lblock)*uint64(bs) + uint64(off),
+					Ino:      rec.ino,
+					Name:     string(buf[rec.off+8 : rec.off+8+rec.nameLen]),
+					FileType: rec.ft,
+					Offset:   uint64(lblock)*uint64(bs) + uint64(rec.off),
 				})
 			}
-			off += recLen
 		}
 	}
 	return entries, nil
@@ -292,15 +405,6 @@ func (img *Image) addDirEntryLocked(dir *DiskInode, name string, childIno uint32
 	dir.Mtime = now
 	dir.Ctime = now
 	return img.writeInodeLocked(dir)
-}
-
-func writeDirEntry(dst []byte, ino uint32, recLen int, name string, fileType uint8) {
-	binary.LittleEndian.PutUint32(dst[0:4], ino)
-	binary.LittleEndian.PutUint16(dst[4:6], encodeRecLen(recLen))
-	dst[6] = uint8(len(name))
-	dst[7] = fileType
-	copy(dst[8:], name)
-	clear(dst[8+len(name) : align4(8+len(name))])
 }
 
 // +checklocks:img.mu

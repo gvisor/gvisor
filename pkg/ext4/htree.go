@@ -17,7 +17,6 @@ package ext4
 import (
 	"cmp"
 	"encoding/binary"
-	"math/bits"
 	"slices"
 	"time"
 
@@ -69,188 +68,6 @@ func (f *dxFrame) decodeEntries() []dxEntry {
 		entries[i] = f.entryAt(i)
 	}
 	return entries
-}
-
-// dirHash computes Linux's ext4fs_dirhash (fs/ext4/hash.c) for name using
-// hashVersion and the superblock hash seed, returning (majorHash, minorHash).
-// Bit 0 of majorHash is cleared (reserved for hash-collision continuation) and
-// 0xfffffffe is remapped to 0xfffffffc (reserved HTree EOF cookie).
-func dirHash(name string, hashVersion uint8, seed [4]uint32, sbFlags uint32) (uint32, uint32, error) {
-	v := hashVersion
-	if sbFlags&SBFlagUnsignedDirHash != 0 && v <= DXHashTea {
-		v += 3
-	}
-	var h, m uint32
-	switch v {
-	case DXHashLegacy:
-		h = dxHackHash(name, true /* signed */)
-	case DXHashLegacyUnsigned:
-		h = dxHackHash(name, false /* signed */)
-	case DXHashHalfMD4:
-		h, m = dxHalfMD4Hash(name, seed, true /* signed */)
-	case DXHashHalfMD4Unsigned:
-		h, m = dxHalfMD4Hash(name, seed, false /* signed */)
-	case DXHashTea:
-		h, m = dxTeaHash(name, seed, true /* signed */)
-	case DXHashTeaUnsigned:
-		h, m = dxTeaHash(name, seed, false /* signed */)
-	default:
-		return 0, 0, errInvalid("unsupported HTree directory hash version")
-	}
-	h &^= 1
-	if h == 0xfffffffe {
-		h = 0xfffffffc
-	}
-	return h, m, nil
-}
-
-func dxHackHash(name string, signed bool) uint32 {
-	var hash0 uint32 = 0x12a3fe2d
-	var hash1 uint32 = 0x37abe8f9
-	for i := 0; i < len(name); i++ {
-		var c uint32
-		if signed {
-			c = uint32(int32(int8(name[i])))
-		} else {
-			c = uint32(name[i])
-		}
-		h := hash1 + (hash0 ^ (c * 7152373))
-		if h&0x80000000 != 0 {
-			h -= 0x7fffffff
-		}
-		hash1 = hash0
-		hash0 = h
-	}
-	return hash0 << 1
-}
-
-// str2HashBuf matches Linux fs/ext4/hash.c:str2hashbuf_{signed,unsigned}.
-func str2HashBuf(s string, dst []uint32, signed bool) {
-	n := len(s)
-	pad := uint32(n) | (uint32(n) << 8)
-	pad |= pad << 16
-	val := pad
-	maxLen := len(dst) * 4
-	if n > maxLen {
-		n = maxLen
-	}
-	pos := 0
-	for i := 0; i < n; i++ {
-		if signed {
-			val = uint32(int32(int8(s[i]))) + (val << 8)
-		} else {
-			val = uint32(s[i]) + (val << 8)
-		}
-		if i%4 == 3 {
-			dst[pos] = val
-			pos++
-			val = pad
-		}
-	}
-	if pos < len(dst) {
-		dst[pos] = val
-		pos++
-	}
-	for pos < len(dst) {
-		dst[pos] = pad
-		pos++
-	}
-}
-
-func initHashBuf(seed [4]uint32) [4]uint32 {
-	if seed[0] != 0 || seed[1] != 0 || seed[2] != 0 || seed[3] != 0 {
-		return seed
-	}
-	return [4]uint32{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476}
-}
-
-// halfMD4Transform matches Linux lib/halfmd4.c:half_md4_transform.
-func halfMD4Transform(buf *[4]uint32, in *[8]uint32) {
-	a, b, c, d := buf[0], buf[1], buf[2], buf[3]
-
-	f := func(x, y, z uint32) uint32 { return z ^ (x & (y ^ z)) }
-	g := func(x, y, z uint32) uint32 { return (x & y) + ((x ^ y) & z) }
-	h := func(x, y, z uint32) uint32 { return x ^ y ^ z }
-
-	// Round 1.
-	a = bits.RotateLeft32(a+f(b, c, d)+in[0], 3)
-	d = bits.RotateLeft32(d+f(a, b, c)+in[1], 7)
-	c = bits.RotateLeft32(c+f(d, a, b)+in[2], 11)
-	b = bits.RotateLeft32(b+f(c, d, a)+in[3], 19)
-	a = bits.RotateLeft32(a+f(b, c, d)+in[4], 3)
-	d = bits.RotateLeft32(d+f(a, b, c)+in[5], 7)
-	c = bits.RotateLeft32(c+f(d, a, b)+in[6], 11)
-	b = bits.RotateLeft32(b+f(c, d, a)+in[7], 19)
-
-	// Round 2 (K = 013240474631 octal = 0x5a827999).
-	const k2 = 0x5a827999
-	a = bits.RotateLeft32(a+g(b, c, d)+in[1]+k2, 3)
-	d = bits.RotateLeft32(d+g(a, b, c)+in[3]+k2, 5)
-	c = bits.RotateLeft32(c+g(d, a, b)+in[5]+k2, 9)
-	b = bits.RotateLeft32(b+g(c, d, a)+in[7]+k2, 13)
-	a = bits.RotateLeft32(a+g(b, c, d)+in[0]+k2, 3)
-	d = bits.RotateLeft32(d+g(a, b, c)+in[2]+k2, 5)
-	c = bits.RotateLeft32(c+g(d, a, b)+in[4]+k2, 9)
-	b = bits.RotateLeft32(b+g(c, d, a)+in[6]+k2, 13)
-
-	// Round 3 (K = 015666365641 octal = 0x6ed9eba1).
-	const k3 = 0x6ed9eba1
-	a = bits.RotateLeft32(a+h(b, c, d)+in[3]+k3, 3)
-	d = bits.RotateLeft32(d+h(a, b, c)+in[7]+k3, 9)
-	c = bits.RotateLeft32(c+h(d, a, b)+in[2]+k3, 11)
-	b = bits.RotateLeft32(b+h(c, d, a)+in[6]+k3, 15)
-	a = bits.RotateLeft32(a+h(b, c, d)+in[1]+k3, 3)
-	d = bits.RotateLeft32(d+h(a, b, c)+in[5]+k3, 9)
-	c = bits.RotateLeft32(c+h(d, a, b)+in[0]+k3, 11)
-	b = bits.RotateLeft32(b+h(c, d, a)+in[4]+k3, 15)
-
-	buf[0] += a
-	buf[1] += b
-	buf[2] += c
-	buf[3] += d
-}
-
-func dxHalfMD4Hash(name string, seed [4]uint32, signed bool) (uint32, uint32) {
-	buf := initHashBuf(seed)
-	var in [8]uint32
-	for p := name; len(p) > 0; {
-		str2HashBuf(p, in[:], signed)
-		halfMD4Transform(&buf, &in)
-		if len(p) <= 32 {
-			break
-		}
-		p = p[32:]
-	}
-	return buf[1], buf[2]
-}
-
-// teaTransform matches Linux fs/ext4/hash.c:TEA_transform.
-func teaTransform(buf *[4]uint32, in *[4]uint32) {
-	const delta = 0x9E3779B9
-	b0, b1 := buf[0], buf[1]
-	a, b, c, d := in[0], in[1], in[2], in[3]
-	var sum uint32
-	for i := 0; i < 16; i++ {
-		sum += delta
-		b0 += ((b1 << 4) + a) ^ (b1 + sum) ^ ((b1 >> 5) + b)
-		b1 += ((b0 << 4) + c) ^ (b0 + sum) ^ ((b0 >> 5) + d)
-	}
-	buf[0] += b0
-	buf[1] += b1
-}
-
-func dxTeaHash(name string, seed [4]uint32, signed bool) (uint32, uint32) {
-	buf := initHashBuf(seed)
-	var in [4]uint32
-	for p := name; len(p) > 0; {
-		str2HashBuf(p, in[:], signed)
-		teaTransform(&buf, &in)
-		if len(p) <= 16 {
-			break
-		}
-		p = p[16:]
-	}
-	return buf[0], buf[1]
 }
 
 func dxMaxEntries(bs, baseOff int, hasCsum bool) uint16 {
@@ -465,38 +282,6 @@ func (img *Image) dxNextCollisionLeafLocked(dir *DiskInode, frames []dxFrame) (u
 	return leafFrame.entryAt(0).block, true, nil
 }
 
-// lookupInBlock scans a single linear directory block for name.
-func lookupInBlock(buf []byte, lblock uint32, bs int, name string) (DirEntry, bool, error) {
-	off := 0
-	for off+8 <= bs {
-		ino := binary.LittleEndian.Uint32(buf[off : off+4])
-		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-		nameLen := int(buf[off+6])
-		ft := buf[off+7]
-		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
-			return DirEntry{}, false, errCorrupt("invalid directory entry rec_len")
-		}
-		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-			break
-		}
-		if ino != 0 {
-			if 8+nameLen > recLen {
-				return DirEntry{}, false, errCorrupt("directory entry name_len exceeds rec_len")
-			}
-			if nameLen == len(name) && string(buf[off+8:off+8+nameLen]) == name {
-				return DirEntry{
-					Ino:      ino,
-					Name:     name,
-					FileType: ft,
-					Offset:   uint64(lblock)*uint64(bs) + uint64(off),
-				}, true, nil
-			}
-		}
-		off += recLen
-	}
-	return DirEntry{}, false, nil
-}
-
 // +checklocksread:img.mu
 func (img *Image) htreeLookupLocked(dir *DiskInode, name string) (DirEntry, error) {
 	bs := int(img.sb.BlockSize)
@@ -561,43 +346,6 @@ func (img *Image) htreeLookupLocked(dir *DiskInode, name string) (DirEntry, erro
 	}
 }
 
-// tryInsertDirEntryInBlock attempts to insert (childIno, name, fileType) into
-// an existing directory leaf block buffer by reusing deleted space or slack.
-func tryInsertDirEntryInBlock(buf []byte, bs, usable int, childIno uint32, name string, fileType uint8) (bool, error) {
-	needed := dirEntryMinRecLen(len(name))
-	off := 0
-	for off+8 <= usable {
-		ino := binary.LittleEndian.Uint32(buf[off : off+4])
-		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-		nameLen := int(buf[off+6])
-		ft := buf[off+7]
-		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
-			return false, errCorrupt("invalid directory entry rec_len")
-		}
-		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-			break
-		}
-		if off+recLen > usable {
-			return false, errCorrupt("directory entry overlaps checksum tail")
-		}
-		if ino == 0 && recLen >= needed {
-			writeDirEntry(buf[off:], childIno, recLen, name, fileType)
-			return true, nil
-		}
-		if ino != 0 {
-			actualLen := dirEntryMinRecLen(nameLen)
-			slack := recLen - actualLen
-			if slack >= needed {
-				binary.LittleEndian.PutUint16(buf[off+4:off+6], encodeRecLen(actualLen))
-				writeDirEntry(buf[off+actualLen:], childIno, slack, name, fileType)
-				return true, nil
-			}
-		}
-		off += recLen
-	}
-	return false, nil
-}
-
 type rawDirEntry struct {
 	ino      uint32
 	name     string
@@ -608,34 +356,23 @@ type rawDirEntry struct {
 
 func parseAllBlockEntries(buf []byte, bs, usable int) ([]rawDirEntry, error) {
 	var out []rawDirEntry
-	off := 0
-	for off+8 <= usable {
-		ino := binary.LittleEndian.Uint32(buf[off : off+4])
-		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-		nameLen := int(buf[off+6])
-		ft := buf[off+7]
-		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
-			return nil, errCorrupt("invalid directory entry rec_len")
+	it := dirBlockIter{buf: buf, bs: bs, usable: usable}
+	for {
+		rec, ok, err := it.next()
+		if err != nil {
+			return nil, err
 		}
-		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-			break
+		if !ok {
+			return out, nil
 		}
-		if off+recLen > usable {
-			return nil, errCorrupt("directory entry overlaps checksum tail")
-		}
-		if ino != 0 {
-			if 8+nameLen > recLen {
-				return nil, errCorrupt("directory entry name_len exceeds rec_len")
-			}
+		if rec.ino != 0 {
 			out = append(out, rawDirEntry{
-				ino:      ino,
-				name:     string(buf[off+8 : off+8+nameLen]),
-				fileType: ft,
+				ino:      rec.ino,
+				name:     string(buf[rec.off+8 : rec.off+8+rec.nameLen]),
+				fileType: rec.ft,
 			})
 		}
-		off += recLen
 	}
-	return out, nil
 }
 
 // +checklocks:img.mu
@@ -1096,46 +833,6 @@ func (img *Image) htreeRemoveEntryLocked(dir *DiskInode, name string, now time.T
 	}
 }
 
-func removeDirEntryFromBlock(buf []byte, lblock uint32, bs, usable int, name string) (DirEntry, bool, error) {
-	prevOff := -1
-	off := 0
-	for off+8 <= usable {
-		ino := binary.LittleEndian.Uint32(buf[off : off+4])
-		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-		nameLen := int(buf[off+6])
-		ft := buf[off+7]
-		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
-			return DirEntry{}, false, errCorrupt("invalid directory entry rec_len")
-		}
-		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-			break
-		}
-		if off+recLen > usable {
-			return DirEntry{}, false, errCorrupt("directory entry overlaps checksum tail")
-		}
-		if ino != 0 {
-			if 8+nameLen > recLen {
-				return DirEntry{}, false, errCorrupt("directory entry name_len exceeds rec_len")
-			}
-			if nameLen == len(name) && string(buf[off+8:off+8+nameLen]) == name {
-				removed := DirEntry{Ino: ino, Name: name, FileType: ft, Offset: uint64(lblock)*uint64(bs) + uint64(off)}
-				if prevOff >= 0 {
-					prevRecLen := decodeRecLen(binary.LittleEndian.Uint16(buf[prevOff+4 : prevOff+6]))
-					binary.LittleEndian.PutUint16(buf[prevOff+4:prevOff+6], encodeRecLen(prevRecLen+recLen))
-				} else {
-					binary.LittleEndian.PutUint32(buf[off:off+4], 0)
-					buf[off+6] = 0
-					buf[off+7] = 0
-				}
-				return removed, true, nil
-			}
-		}
-		prevOff = off
-		off += recLen
-	}
-	return DirEntry{}, false, nil
-}
-
 // +checklocks:img.mu
 func (img *Image) htreeUpdateEntryLocked(dir *DiskInode, name string, newIno uint32, newFileType uint8, now time.Time) error {
 	bs := int(img.sb.BlockSize)
@@ -1221,35 +918,4 @@ func (img *Image) htreeUpdateEntryLocked(dir *DiskInode, name string, newIno uin
 		}
 		leafLBlock = nextBlk
 	}
-}
-
-func updateDirEntryInBlock(buf []byte, bs, usable int, name string, newIno uint32, newFileType uint8) (bool, error) {
-	off := 0
-	for off+8 <= usable {
-		ino := binary.LittleEndian.Uint32(buf[off : off+4])
-		recLen := decodeRecLen(binary.LittleEndian.Uint16(buf[off+4 : off+6]))
-		nameLen := int(buf[off+6])
-		ft := buf[off+7]
-		if recLen < 8 || recLen%4 != 0 || off+recLen > bs {
-			return false, errCorrupt("invalid directory entry rec_len")
-		}
-		if ino == 0 && ft == FTChecksum && recLen == DirEntryTailSize {
-			break
-		}
-		if off+recLen > usable {
-			return false, errCorrupt("directory entry overlaps checksum tail")
-		}
-		if ino != 0 {
-			if 8+nameLen > recLen {
-				return false, errCorrupt("directory entry name_len exceeds rec_len")
-			}
-			if nameLen == len(name) && string(buf[off+8:off+8+nameLen]) == name {
-				binary.LittleEndian.PutUint32(buf[off:off+4], newIno)
-				buf[off+7] = newFileType
-				return true, nil
-			}
-		}
-		off += recLen
-	}
-	return false, nil
 }

@@ -223,67 +223,6 @@ func (fs *filesystem) resolve(ctx context.Context, rp *vfs.ResolvingPath) (*dent
 	return d, err
 }
 
-// DrainDentryCache implements vfs.FilesystemImpl.DrainDentryCache.
-// It evicts all clean, unreferenced, unwatched, non-socket cached dentries
-// bottom-up in O(N) time using a parent-frontier walk bounded by tree depth
-// (dropping references outside fs.mu between levels so it cannot livelock under
-// concurrent lookups).
-func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
-	var toDrop []*dentry
-	var candidates []*dentry
-	seen := make(map[*dentry]struct{})
-
-	fs.mu.Lock()
-	for cur := fs.lru.Back(); cur != nil; {
-		prev := cur.Prev()
-		if fs.isEvictableLocked(cur) {
-			parent := cur.parent.Load()
-			fs.lruRemoveLocked(cur)
-			delete(parent.childMap, cur.name)
-			toDrop = append(toDrop, cur)
-			if parent != fs.root {
-				if _, ok := seen[parent]; !ok {
-					seen[parent] = struct{}{}
-					candidates = append(candidates, parent)
-				}
-			}
-		}
-		cur = prev
-	}
-	fs.mu.Unlock()
-	dropDentries(ctx, toDrop)
-
-	for len(candidates) > 0 {
-		toDrop = toDrop[:0]
-		var nextCandidates []*dentry
-		clear(seen)
-
-		fs.mu.Lock()
-		for _, p := range candidates {
-			if !p.inLRU || !fs.isEvictableLocked(p) {
-				continue
-			}
-			parent := p.parent.Load()
-			fs.lruRemoveLocked(p)
-			delete(parent.childMap, p.name)
-			toDrop = append(toDrop, p)
-			if parent != fs.root {
-				if _, ok := seen[parent]; !ok {
-					seen[parent] = struct{}{}
-					nextCandidates = append(nextCandidates, parent)
-				}
-			}
-		}
-		fs.mu.Unlock()
-		if len(toDrop) == 0 {
-			return nil
-		}
-		dropDentries(ctx, toDrop)
-		candidates = nextCandidates
-	}
-	return nil
-}
-
 // Sync implements vfs.FilesystemImpl.Sync.
 func (fs *filesystem) Sync(ctx context.Context) error {
 	fs.mu.Lock()
@@ -564,6 +503,35 @@ afterTrailingSymlink:
 	return &fd.vfsfd, nil
 }
 
+// prepareCreateLocked resolves the parent directory of rp, checks write/exec
+// permission, validates the target name, and acquires a mount write reference.
+// On success, the caller must call rp.Mount().EndWrite(). The parent dentry is
+// appended to toDrop so callers release it outside fs.mu.
+//
+// +checklocks:fs.mu
+func (fs *filesystem) prepareCreateLocked(ctx context.Context, rp *vfs.ResolvingPath, toDrop *[]*dentry, toDropIno *[]*inode) (*dentry, string, error) {
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), toDrop, toDropIno)
+	if err != nil {
+		return nil, "", err
+	}
+	*toDrop = append(*toDrop, parentDir)
+
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		return nil, "", err
+	}
+	name := rp.Component()
+	if name == "." || name == ".." {
+		return nil, "", linuxerr.EEXIST
+	}
+	if len(name) > ext4.MaxNameLen {
+		return nil, "", linuxerr.ENAMETOOLONG
+	}
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		return nil, "", err
+	}
+	return parentDir, name, nil
+}
+
 // MkdirAt implements vfs.FilesystemImpl.MkdirAt.
 func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MkdirOptions) error {
 	if fs.readOnly {
@@ -577,27 +545,8 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	}()
 
 	fs.mu.Lock()
-	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), &toDrop, &toDropIno)
+	parentDir, name, err := fs.prepareCreateLocked(ctx, rp, &toDrop, &toDropIno)
 	if err != nil {
-		fs.mu.Unlock()
-		return err
-	}
-	toDrop = append(toDrop, parentDir)
-
-	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		fs.mu.Unlock()
-		return err
-	}
-	name := rp.Component()
-	if name == "." || name == ".." {
-		fs.mu.Unlock()
-		return linuxerr.EEXIST
-	}
-	if len(name) > ext4.MaxNameLen {
-		fs.mu.Unlock()
-		return linuxerr.ENAMETOOLONG
-	}
-	if err := rp.Mount().CheckBeginWrite(); err != nil {
 		fs.mu.Unlock()
 		return err
 	}
@@ -651,27 +600,8 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	}()
 
 	fs.mu.Lock()
-	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), &toDrop, &toDropIno)
+	parentDir, name, err := fs.prepareCreateLocked(ctx, rp, &toDrop, &toDropIno)
 	if err != nil {
-		fs.mu.Unlock()
-		return err
-	}
-	toDrop = append(toDrop, parentDir)
-
-	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		fs.mu.Unlock()
-		return err
-	}
-	name := rp.Component()
-	if name == "." || name == ".." {
-		fs.mu.Unlock()
-		return linuxerr.EEXIST
-	}
-	if len(name) > ext4.MaxNameLen {
-		fs.mu.Unlock()
-		return linuxerr.ENAMETOOLONG
-	}
-	if err := rp.Mount().CheckBeginWrite(); err != nil {
 		fs.mu.Unlock()
 		return err
 	}
@@ -712,27 +642,8 @@ func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 	}()
 
 	fs.mu.Lock()
-	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), &toDrop, &toDropIno)
+	parentDir, name, err := fs.prepareCreateLocked(ctx, rp, &toDrop, &toDropIno)
 	if err != nil {
-		fs.mu.Unlock()
-		return err
-	}
-	toDrop = append(toDrop, parentDir)
-
-	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		fs.mu.Unlock()
-		return err
-	}
-	name := rp.Component()
-	if name == "." || name == ".." {
-		fs.mu.Unlock()
-		return linuxerr.EEXIST
-	}
-	if len(name) > ext4.MaxNameLen {
-		fs.mu.Unlock()
-		return linuxerr.ENAMETOOLONG
-	}
-	if err := rp.Mount().CheckBeginWrite(); err != nil {
 		fs.mu.Unlock()
 		return err
 	}

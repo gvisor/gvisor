@@ -20,6 +20,7 @@ package ext4
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"time"
 
@@ -756,4 +757,332 @@ func Ext4FileTypeToDT(ft uint8) uint8 {
 	default:
 		return linux.DT_UNKNOWN
 	}
+}
+
+func isPowerOf(n, base uint32) bool {
+	if n == 0 {
+		return false
+	}
+	for n%base == 0 {
+		n /= base
+	}
+	return n == 1
+}
+
+func setBit(bm []byte, bit uint32) {
+	bm[bit/8] |= 1 << (bit % 8)
+}
+
+func clearBit(bm []byte, bit uint32) {
+	bm[bit/8] &^= 1 << (bit % 8)
+}
+
+func testBit(bm []byte, bit uint32) bool {
+	return bm[bit/8]&(1<<(bit%8)) != 0
+}
+
+func align4(n int) int {
+	return (n + 3) &^ 3
+}
+
+func dirEntryMinRecLen(nameLen int) int {
+	return align4(8 + nameLen)
+}
+
+func decodeRecLen(raw uint16) int {
+	if raw == 0xFFFF {
+		return 65536
+	}
+	return int(raw)
+}
+
+func encodeRecLen(n int) uint16 {
+	if n == 65536 {
+		return 0xFFFF
+	}
+	return uint16(n)
+}
+
+func writeDirEntry(dst []byte, ino uint32, recLen int, name string, fileType uint8) {
+	binary.LittleEndian.PutUint32(dst[0:4], ino)
+	binary.LittleEndian.PutUint16(dst[4:6], encodeRecLen(recLen))
+	dst[6] = uint8(len(name))
+	dst[7] = fileType
+	copy(dst[8:], name)
+	clear(dst[8+len(name) : align4(8+len(name))])
+}
+
+const maxExtentDepth = 5
+
+type extentHeader struct {
+	magic      uint16
+	entries    uint16
+	max        uint16
+	depth      uint16
+	generation uint32
+}
+
+type extentLeaf struct {
+	logical   uint32
+	len       uint16 // > ExtentMaxInitLen => unwritten (actual len = len - ExtentMaxInitLen)
+	physStart uint64
+}
+
+func (e extentLeaf) isUnwritten() bool {
+	return e.len > ExtentMaxInitLen
+}
+
+func (e extentLeaf) blockCount() uint32 {
+	if e.len > ExtentMaxInitLen {
+		return uint32(e.len - ExtentMaxInitLen)
+	}
+	return uint32(e.len)
+}
+
+type extentIdx struct {
+	logical uint32
+	leaf    uint64
+}
+
+func parseExtentHeader(buf []byte) (extentHeader, error) {
+	if len(buf) < ExtentHeaderSize {
+		return extentHeader{}, errCorrupt("extent header too short")
+	}
+	le := binary.LittleEndian
+	h := extentHeader{
+		magic:      le.Uint16(buf[0:2]),
+		entries:    le.Uint16(buf[2:4]),
+		max:        le.Uint16(buf[4:6]),
+		depth:      le.Uint16(buf[6:8]),
+		generation: le.Uint32(buf[8:12]),
+	}
+	if h.magic != ExtentMagic {
+		return extentHeader{}, errCorrupt(fmt.Sprintf("bad extent magic 0x%x", h.magic))
+	}
+	if h.max == 0 {
+		return extentHeader{}, errCorrupt("extent header max == 0")
+	}
+	if h.entries > h.max {
+		return extentHeader{}, errCorrupt("extent entries > max")
+	}
+	if h.depth > maxExtentDepth {
+		return extentHeader{}, errCorrupt("extent tree depth exceeds limit")
+	}
+	if ExtentHeaderSize+int(h.max)*ExtentEntrySize > len(buf) {
+		return extentHeader{}, errCorrupt("extent header max exceeds buffer length")
+	}
+	return h, nil
+}
+
+func writeExtentHeader(buf []byte, h extentHeader) {
+	le := binary.LittleEndian
+	le.PutUint16(buf[0:2], h.magic)
+	le.PutUint16(buf[2:4], h.entries)
+	le.PutUint16(buf[4:6], h.max)
+	le.PutUint16(buf[6:8], h.depth)
+	le.PutUint32(buf[8:12], h.generation)
+}
+
+func initEmptyExtentHeader(buf []byte, maxEntries uint16) {
+	clear(buf)
+	writeExtentHeader(buf, extentHeader{
+		magic:   ExtentMagic,
+		entries: 0,
+		max:     maxEntries,
+		depth:   0,
+	})
+}
+
+func parseExtentLeaf(buf []byte) extentLeaf {
+	le := binary.LittleEndian
+	logical := le.Uint32(buf[0:4])
+	length := le.Uint16(buf[4:6])
+	startHi := uint64(le.Uint16(buf[6:8]))
+	startLo := uint64(le.Uint32(buf[8:12]))
+	return extentLeaf{
+		logical:   logical,
+		len:       length,
+		physStart: startLo | (startHi << 32),
+	}
+}
+
+func writeExtentLeaf(buf []byte, e extentLeaf) {
+	le := binary.LittleEndian
+	le.PutUint32(buf[0:4], e.logical)
+	le.PutUint16(buf[4:6], e.len)
+	le.PutUint16(buf[6:8], uint16(e.physStart>>32))
+	le.PutUint32(buf[8:12], uint32(e.physStart))
+}
+
+func parseExtentIdx(buf []byte) extentIdx {
+	le := binary.LittleEndian
+	logical := le.Uint32(buf[0:4])
+	leafLo := uint64(le.Uint32(buf[4:8]))
+	leafHi := uint64(le.Uint16(buf[8:10]))
+	return extentIdx{
+		logical: logical,
+		leaf:    leafLo | (leafHi << 32),
+	}
+}
+
+func writeExtentIdx(buf []byte, idx extentIdx) {
+	le := binary.LittleEndian
+	le.PutUint32(buf[0:4], idx.logical)
+	le.PutUint32(buf[4:8], uint32(idx.leaf))
+	le.PutUint16(buf[8:10], uint16(idx.leaf>>32))
+	le.PutUint16(buf[10:12], 0)
+}
+
+// JBD2 on-disk constants (all JBD2 fields are big-endian).
+const (
+	JournalIno = 8
+
+	jbd2MagicNumber = 0xC03B3998
+
+	jbd2DescriptorBlock = 1
+	jbd2CommitBlock     = 2
+	jbd2SuperblockV1    = 3
+	jbd2SuperblockV2    = 4
+	jbd2RevokeBlock     = 5
+
+	jbd2FeatureIncompatRevoke = 0x00000001
+	jbd2FeatureIncompat64Bit  = 0x00000002
+	jbd2FeatureIncompatCsumV2 = 0x00000008
+	jbd2FeatureIncompatCsumV3 = 0x00000010
+
+	jbd2SupportedIncompat = jbd2FeatureIncompatRevoke | jbd2FeatureIncompat64Bit | jbd2FeatureIncompatCsumV2 | jbd2FeatureIncompatCsumV3
+
+	jbd2CRC32CChksum = 4
+
+	jbd2FlagEscape   = 0x01
+	jbd2FlagSameUUID = 0x02
+	jbd2FlagDeleted  = 0x04
+	jbd2FlagLastTag  = 0x08
+
+	jbd2HeaderSize     = 12
+	jbd2Tag3Size       = 16
+	jbd2TailSize       = 4
+	jbd2SuperblockSize = 1024
+	jbd2SBCsumOffset   = 0xFC // 252: right before s_users[768] at 0x100
+	maxJournalBlocks   = 1 << 20
+)
+
+// jbd2Superblock represents the parsed JBD2 superblock in journal block 0.
+type jbd2Superblock struct {
+	raw             [jbd2SuperblockSize]byte
+	blockType       uint32
+	blockSize       uint32
+	maxLen          uint32
+	first           uint32
+	sequence        uint32
+	start           uint32
+	errno           uint32
+	featureCompat   uint32
+	featureIncompat uint32
+	featureROCompat uint32
+	uuid            [16]byte
+	checksumType    uint8
+	checksum        uint32
+	csumSeed        uint32
+}
+
+func parseJBD2Superblock(buf []byte) (*jbd2Superblock, error) {
+	if len(buf) < jbd2SuperblockSize {
+		return nil, errCorrupt("jbd2 superblock too short")
+	}
+	be := binary.BigEndian
+	magic := be.Uint32(buf[0:4])
+	if magic != jbd2MagicNumber {
+		return nil, errCorrupt(fmt.Sprintf("bad jbd2 magic 0x%x", magic))
+	}
+	jsb := &jbd2Superblock{
+		blockType:       be.Uint32(buf[4:8]),
+		blockSize:       be.Uint32(buf[12:16]),
+		maxLen:          be.Uint32(buf[16:20]),
+		first:           be.Uint32(buf[20:24]),
+		sequence:        be.Uint32(buf[24:28]),
+		start:           be.Uint32(buf[28:32]),
+		errno:           be.Uint32(buf[32:36]),
+		featureCompat:   be.Uint32(buf[36:40]),
+		featureIncompat: be.Uint32(buf[40:44]),
+		featureROCompat: be.Uint32(buf[44:48]),
+		checksumType:    buf[80],
+		checksum:        be.Uint32(buf[jbd2SBCsumOffset : jbd2SBCsumOffset+4]),
+	}
+	copy(jsb.raw[:], buf[:jbd2SuperblockSize])
+	copy(jsb.uuid[:], buf[48:64])
+
+	if jsb.blockType != jbd2SuperblockV1 && jsb.blockType != jbd2SuperblockV2 {
+		return nil, errCorrupt(fmt.Sprintf("unexpected jbd2 superblock type %d", jsb.blockType))
+	}
+	if jsb.first == 0 || jsb.maxLen <= jsb.first {
+		return nil, errCorrupt("invalid jbd2 ring geometry")
+	}
+	if jsb.start != 0 && (jsb.start < jsb.first || jsb.start >= jsb.maxLen) {
+		return nil, errCorrupt("jbd2 s_start out of ring bounds")
+	}
+	if unsupported := jsb.featureIncompat &^ jbd2SupportedIncompat; unsupported != 0 {
+		return nil, errInvalid(fmt.Sprintf("unsupported jbd2 incompat features: 0x%x", unsupported))
+	}
+	if jsb.start != 0 && jsb.featureIncompat&jbd2FeatureIncompatCsumV2 != 0 && !jsb.hasCsumV3() {
+		return nil, errInvalid("replaying JBD2 CSUM_V2 journal without CSUM_V3 is not supported")
+	}
+	jsb.csumSeed = rawCRC32C(^uint32(0), jsb.uuid[:])
+
+	if jsb.hasCsumV2OrV3() {
+		if jsb.checksumType != jbd2CRC32CChksum {
+			return nil, errInvalid(fmt.Sprintf("unsupported jbd2 checksum type %d", jsb.checksumType))
+		}
+		if got := jsb.computeChecksum(); got != jsb.checksum {
+			return nil, errCorrupt(fmt.Sprintf("jbd2 superblock checksum mismatch: got 0x%x want 0x%x", got, jsb.checksum))
+		}
+	}
+	return jsb, nil
+}
+
+func (jsb *jbd2Superblock) hasCsumV3() bool {
+	return jsb.featureIncompat&jbd2FeatureIncompatCsumV3 != 0
+}
+
+func (jsb *jbd2Superblock) hasCsumV2OrV3() bool {
+	return jsb.featureIncompat&(jbd2FeatureIncompatCsumV2|jbd2FeatureIncompatCsumV3) != 0
+}
+
+func (jsb *jbd2Superblock) has64Bit() bool {
+	return jsb.featureIncompat&jbd2FeatureIncompat64Bit != 0
+}
+
+func (jsb *jbd2Superblock) computeChecksum() uint32 {
+	var tmp [jbd2SuperblockSize]byte
+	copy(tmp[:], jsb.raw[:])
+	tmp[jbd2SBCsumOffset] = 0
+	tmp[jbd2SBCsumOffset+1] = 0
+	tmp[jbd2SBCsumOffset+2] = 0
+	tmp[jbd2SBCsumOffset+3] = 0
+	return rawCRC32C(^uint32(0), tmp[:])
+}
+
+func (jsb *jbd2Superblock) serialize(blockSize uint32) []byte {
+	be := binary.BigEndian
+	be.PutUint32(jsb.raw[0:4], jbd2MagicNumber)
+	be.PutUint32(jsb.raw[4:8], jsb.blockType)
+	be.PutUint32(jsb.raw[8:12], 0)
+	be.PutUint32(jsb.raw[12:16], jsb.blockSize)
+	be.PutUint32(jsb.raw[16:20], jsb.maxLen)
+	be.PutUint32(jsb.raw[20:24], jsb.first)
+	be.PutUint32(jsb.raw[24:28], jsb.sequence)
+	be.PutUint32(jsb.raw[28:32], jsb.start)
+	be.PutUint32(jsb.raw[32:36], jsb.errno)
+	be.PutUint32(jsb.raw[36:40], jsb.featureCompat)
+	be.PutUint32(jsb.raw[40:44], jsb.featureIncompat)
+	be.PutUint32(jsb.raw[44:48], jsb.featureROCompat)
+	copy(jsb.raw[48:64], jsb.uuid[:])
+	jsb.raw[80] = jsb.checksumType
+	if jsb.hasCsumV2OrV3() {
+		jsb.checksum = jsb.computeChecksum()
+		be.PutUint32(jsb.raw[jbd2SBCsumOffset:jbd2SBCsumOffset+4], jsb.checksum)
+	}
+	out := make([]byte, blockSize)
+	copy(out, jsb.raw[:])
+	return out
 }
