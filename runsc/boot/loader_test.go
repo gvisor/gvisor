@@ -16,6 +16,7 @@ package boot
 
 import (
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"net"
@@ -37,9 +38,11 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
@@ -3312,5 +3315,288 @@ func TestRestoreHostFSAccess(t *testing.T) {
 				t.Errorf("restoreHostFSAccess() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// markPostResumeRunning marks a bare test Loader as running postResume.
+func markPostResumeRunning(l *Loader) {
+	l.mu.Lock()
+	l.pendingResumes--
+	l.postResumeRunning = true
+	l.postResumeErr = nil
+	l.mu.Unlock()
+}
+
+// newPostResumeTestLoader returns a bare Loader with postResumeCond set.
+func newPostResumeTestLoader() *Loader {
+	l := &Loader{}
+	l.postResumeCond = sync.NewCond(&l.mu)
+	return l
+}
+
+// TestWaitPostResumeBlocksUntilFinished checks wait ordering and error replay.
+func TestWaitPostResumeBlocksUntilFinished(t *testing.T) {
+	l := newPostResumeTestLoader()
+	if err := l.waitPostResume(); err != nil {
+		t.Fatalf("waitPostResume() before start = %v, want nil", err)
+	}
+
+	l.incPendingResumes()
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- l.waitPostResume()
+	}()
+	// A queued save must not wait on itself before post resume starts.
+	if err := l.waitPostResumeRunning(); err != nil {
+		t.Fatalf("waitPostResumeRunning() during save = %v, want nil", err)
+	}
+	select {
+	case err := <-waitErr:
+		t.Fatalf("waitPostResume() returned during active save: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	markPostResumeRunning(l)
+	wantErr := fmt.Errorf("resume failed")
+	l.finishPostResume(wantErr)
+
+	if err := <-waitErr; err != wantErr {
+		t.Fatalf("waitPostResume() while running = %v, want %v", err, wantErr)
+	}
+	if err := l.waitPostResume(); err != wantErr {
+		t.Fatalf("waitPostResume() after completion = %v, want %v", err, wantErr)
+	}
+}
+
+// TestWaitPostResumeDestroyKeepsPriorError keeps prior errors on destroy.
+func TestWaitPostResumeDestroyKeepsPriorError(t *testing.T) {
+	l := newPostResumeTestLoader()
+	l.incPendingResumes()
+	markPostResumeRunning(l)
+	wantErr := fmt.Errorf("resume failed")
+	l.finishPostResume(wantErr)
+
+	l.incPendingResumes()
+	l.mu.Lock()
+	l.disablePostResumeLocked(fmt.Errorf("Loader destroyed"))
+	l.mu.Unlock()
+	if err := l.waitPostResume(); err != wantErr {
+		t.Fatalf("waitPostResume() = %v, want %v", err, wantErr)
+	}
+	if err := l.waitPostResumeRunning(); err != wantErr {
+		t.Fatalf("waitPostResumeRunning() = %v, want %v", err, wantErr)
+	}
+	l.incPendingResumes()
+	if err := l.startAsyncPostResume(); err != wantErr {
+		t.Fatalf("startAsyncPostResume() = %v, want %v", err, wantErr)
+	}
+}
+
+// TestWaitPostResumeDestroyWhenNoResumes rejects new saves after destroy.
+func TestWaitPostResumeDestroyWhenNoResumes(t *testing.T) {
+	l := newPostResumeTestLoader()
+	l.mu.Lock()
+	l.disablePostResumeLocked(fmt.Errorf("Loader destroyed"))
+	l.mu.Unlock()
+	if err := l.waitPostResume(); err != nil {
+		t.Fatalf("waitPostResume() = %v, want nil", err)
+	}
+	if err := l.waitPostResumeRunning(); err == nil || err.Error() != "Loader destroyed" {
+		t.Fatalf("waitPostResumeRunning() = %v, want %q", err, "Loader destroyed")
+	}
+	l.incPendingResumes()
+	if err := l.startAsyncPostResume(); err == nil || err.Error() != "Loader destroyed" {
+		t.Fatalf("startAsyncPostResume() = %v, want %q", err, "Loader destroyed")
+	}
+}
+
+// TestRestoreCallbacksAfterFailure checks late callbacks keep restoreFailed.
+func TestRestoreCallbacksAfterFailure(t *testing.T) {
+	l := &Loader{state: restoringStarted}
+	l.restoreDone = sync.NewCond(&l.mu)
+	cm := &containerManager{l: l}
+
+	wantErr := fmt.Errorf("Loader destroyed")
+	l.mu.Lock()
+	l.failRestoreLocked(wantErr)
+	l.mu.Unlock()
+
+	cm.onRestoreDone(sentryapi.Savings{})
+	cm.onRestoreFailed(fmt.Errorf("late failure"))
+	l.mu.Lock()
+	gotState, gotErr := l.state, l.restoreErr
+	l.mu.Unlock()
+	if gotState != restoreFailed || gotErr != wantErr {
+		t.Fatalf("state/err after late callbacks = (%s, %v), want (%s, %v)", gotState, gotErr, restoreFailed, wantErr)
+	}
+
+	early := &Loader{state: created}
+	early.restoreDone = sync.NewCond(&early.mu)
+	earlyCM := &containerManager{l: early}
+	earlyErr := fmt.Errorf("early failure")
+	earlyCM.onRestoreFailed(earlyErr)
+	early.mu.Lock()
+	gotState, gotErr = early.state, early.restoreErr
+	early.mu.Unlock()
+	if gotState != restoreFailed || gotErr != earlyErr {
+		t.Fatalf("early failure state/err = (%s, %v), want (%s, %v)", gotState, gotErr, restoreFailed, earlyErr)
+	}
+}
+
+// startTestLoader boots a minimal Loader with no root container.
+func startTestLoader(t *testing.T) (*Loader, func()) {
+	t.Helper()
+	log.SetLevel(log.Warning)
+	t.Cleanup(func() { log.SetLevel(log.Debug) })
+
+	conf := testConfig()
+	sock := fmt.Sprintf("\x00loader-test.%010d", rand.Int())
+	fd, err := server.CreateSocket(sock)
+	if err != nil {
+		t.Fatalf("CreateSocket: %v", err)
+	}
+	l, err := New(Args{
+		ID:               "foo",
+		Spec:             &specs.Spec{},
+		Conf:             conf,
+		ControllerFD:     fd,
+		DevGoferFD:       -1,
+		NumCPU:           2,
+		PodInitConfigFD:  -1,
+		ExecFD:           -1,
+		ProcSelfFD:       procSelfFD,
+		RootfsUpperTarFD: -1,
+		CPUDMALatencyFD:  -1,
+		NoRootContainer:  true,
+	})
+	if err != nil {
+		unix.Close(fd)
+		t.Fatalf("New: %v", err)
+	}
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		l.Destroy()
+		t.Fatalf("Run: %v", err)
+	}
+	return l, func() {
+		l.noRootContainer.stop()
+		l.WaitExit()
+		l.Destroy()
+	}
+}
+
+// TestPostResumeCheckpointGenRace checks CheckpointGen across saves.
+func TestPostResumeCheckpointGenRace(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	const iterations = 40
+	for i := 0; i < iterations; i++ {
+		saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+		err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+		_ = saveOpts.Close()
+		if err != nil {
+			t.Fatalf("save %d failed: %v", i, err)
+		}
+	}
+	if err := l.waitPostResume(); err != nil {
+		t.Fatalf("waitPostResume() = %v, want nil", err)
+	}
+	if got := l.k.CheckpointGen().Count; got != iterations {
+		t.Fatalf("CheckpointGen().Count = %d, want %d", got, iterations)
+	}
+}
+
+// TestSaveWithOptsAfterRestoreFailed checks saves fail after restore errors.
+func TestSaveWithOptsAfterRestoreFailed(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	wantErr := fmt.Errorf("restore failed")
+	l.mu.Lock()
+	l.failRestoreLocked(wantErr)
+	l.mu.Unlock()
+
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	_ = saveOpts.Close()
+	if err != wantErr {
+		t.Fatalf("early restoreFailed saveWithOpts() = %v, want %v", err, wantErr)
+	}
+
+	// Simulate mid-restore failure with an uninitialized Kernel.
+	origK := l.k
+	l.k = &kernel.Kernel{Platform: origK.Platform}
+	defer func() { l.k = origK }()
+
+	saveOpts = state.SaveOpts{Resume: true, Destination: io.Discard}
+	err = l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	_ = saveOpts.Close()
+	if err != wantErr {
+		t.Fatalf("mid-restoreFailed saveWithOpts() = %v, want %v", err, wantErr)
+	}
+}
+
+// TestDestroyWaitsForPostResumeAndKeepsError checks Destroy waits on WG.
+func TestDestroyWaitsForPostResumeAndKeepsError(t *testing.T) {
+	l, stop := startTestLoader(t)
+	destroyed := false
+	defer func() {
+		if !destroyed {
+			stop()
+		}
+	}()
+
+	// Stop the loader's tasks before Destroy runs k.Release().
+	l.noRootContainer.stop()
+	l.WaitExit()
+
+	// Simulate an active background postResume blocked on release.
+	release := make(chan struct{})
+	l.mu.Lock()
+	l.postResumeRunning = true
+	l.postResumeWG.Add(1)
+	l.mu.Unlock()
+	go func() {
+		defer l.postResumeWG.Done()
+		<-release
+		l.finishPostResume(nil)
+	}()
+
+	// Observe SignalAllCheckpointWaiters so we know Destroy moved past it.
+	signaled := make(chan struct{})
+	l.k.CheckpointWait.Register(func(_ kernel.CheckpointGeneration, _ error) {
+		close(signaled)
+	}, 1 /* count */)
+
+	destroyDone := make(chan struct{})
+	go func() {
+		l.Destroy()
+		close(destroyDone)
+	}()
+
+	select {
+	case <-signaled:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for Destroy to signal checkpoint waiters")
+	}
+
+	// Confirm Destroy stays blocked until the background worker exits.
+	select {
+	case <-destroyDone:
+		close(release)
+		t.Fatal("Destroy() returned before background postResume exited")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Release the worker and verify Destroy finishes keeping its error.
+	close(release)
+	<-destroyDone
+	destroyed = true
+
+	got := l.waitPostResume()
+	if got == nil || got.Error() != "Loader destroyed" {
+		t.Fatalf("waitPostResume() after Destroy = %v, want %q", got, "Loader destroyed")
 	}
 }

@@ -603,15 +603,23 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.lifecycleCPUs.releaseForRestore()
 	cm.l.mu.Lock()
-	cm.l.state = restoreFailed
-	cm.l.restoreErr = err
+	// Keep the existing failure if Destroy already failed the restore.
+	if cm.l.state == restoreFailed {
+		cm.l.mu.Unlock()
+		return
+	}
+	cm.l.failRestoreLocked(err)
 	cm.l.mu.Unlock()
-	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
 }
 
 func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
 	cm.l.mu.Lock()
+	// Ignore late completion if Destroy already marked the restore failed.
+	if !cm.l.isRestoringLocked() {
+		cm.l.mu.Unlock()
+		return
+	}
 	cm.l.state = restored
 	cm.l.savings = s
 	cm.l.mu.Unlock()
@@ -742,6 +750,14 @@ func (cm *containerManager) WaitCheckpoint(*struct{}, *struct{}) error {
 	log.Debugf("containerManager.WaitCheckpoint")
 	err := cm.l.k.WaitForCheckpoint()
 	log.Debugf("containerManager.WaitCheckpoint done, err = %v", err)
+	return err
+}
+
+// WaitPostResume waits for the latest checkpoint post resume work to finish.
+func (cm *containerManager) WaitPostResume(*struct{}, *struct{}) error {
+	log.Debugf("containerManager.WaitPostResume")
+	err := cm.l.waitPostResume()
+	log.Debugf("containerManager.WaitPostResume done, err = %v", err)
 	return err
 }
 
