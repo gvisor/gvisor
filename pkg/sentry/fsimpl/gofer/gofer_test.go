@@ -672,7 +672,10 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 	if err != nil {
 		t.Fatalf("clientSock.Release: %v", err)
 	}
-	data := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,cache=remote_revalidating", sockFD, sockFD)
+	data := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d", sockFD, sockFD)
+	if !strings.Contains(extraOpts, "cache=") {
+		data += ",cache=remote_revalidating"
+	}
 	if extraOpts != "" {
 		data += "," + extraOpts
 	}
@@ -1098,4 +1101,45 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SetProcSelfFD") {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
 	}
+}
+
+func TestOverlayDentryCacheLimit(t *testing.T) {
+	dummyStat := lisafs.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+		Mode: linux.S_IFREG | 0644,
+		Ino:  2,
+	}
+	for _, tc := range []struct {
+		name      string
+		extraData string
+		wantLimit uint64
+	}{
+		{"exclusive default", "cache=fscache", defaultMaxCachedDentries},
+		{"writethrough default", "cache=fscache_writethrough", defaultMaxCachedDentries},
+		{"exclusive dcache=5000", "cache=fscache,dcache=5000", 5000},
+		{"exclusive dcache=10", "cache=fscache,dcache=10", 10},
+		{"exclusive dcache=0", "cache=fscache,dcache=0", 0},
+		{"shared", "cache=remote_revalidating,dcache=5000", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, root := mountTestLisafsFSWithOpts(t, dummyStat, tc.extraData)
+			limiter := root.Mount().Filesystem().Impl().(vfs.FilesystemImplOverlayDentryCacheLimit)
+			if got := limiter.OverlayDentryCacheLimit(); got != tc.wantLimit {
+				t.Errorf("OverlayDentryCacheLimit() = %d, want %d", got, tc.wantLimit)
+			}
+		})
+	}
+
+	t.Run("global", func(t *testing.T) {
+		prev := globalDentryCache
+		globalDentryCache = nil
+		t.Cleanup(func() { globalDentryCache = prev })
+		SetDentryCacheSize(100)
+
+		_, _, _, _, root := mountTestLisafsFSWithOpts(t, dummyStat, "cache=fscache,dcache=42")
+		limiter := root.Mount().Filesystem().Impl().(vfs.FilesystemImplOverlayDentryCacheLimit)
+		if got := limiter.OverlayDentryCacheLimit(); got != 0 {
+			t.Errorf("OverlayDentryCacheLimit() = %d, want 0", got)
+		}
+	})
 }

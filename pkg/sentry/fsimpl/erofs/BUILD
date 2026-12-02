@@ -86,7 +86,10 @@ go_library(
 go_test(
     name = "erofs_test",
     size = "small",
-    srcs = ["regular_file_test.go"],
+    srcs = [
+        "erofs_test.go",
+        "regular_file_test.go",
+    ],
     embed = [":erofs"],
     deps = [
         "//pkg/abi/linux",

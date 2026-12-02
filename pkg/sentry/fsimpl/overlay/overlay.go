@@ -20,6 +20,7 @@
 //
 //	directoryFD.mu / regularFileFD.mu
 //		filesystem.renameMu
+//			filesystem.dentryCache.mu
 //			dentry.dirMu
 //		    dentry.copyMu
 //		      filesystem.devMu
@@ -209,6 +210,24 @@ type filesystem struct {
 	// restoredDentries holds live dentries decoded during state.Load until
 	// CompleteRestore drains it.
 	restoredDentries []*dentry `state:"nosave"`
+
+	// dentryCache holds dentries that had no references when they were last
+	// dropped, so that path resolution can reuse them and destroying them can
+	// be batched under one renameMu write lock.
+	dentryCache dentryCache
+
+	// maxCachedDentries is the maximum number of unreferenced dentries kept in
+	// dentryCache. Zero disables caching. maxCachedDentries is immutable.
+	maxCachedDentries uint64
+
+	// released is set once the filesystem is released; dentries are then
+	// destroyed as soon as they lose their last reference.
+	released atomicbitops.Bool
+
+	// lowerDecRefs, if not nil, collects the lower layer references of
+	// destroyed dentries so that they are dropped together once renameMu is
+	// unlocked. lowerDecRefs is protected by renameMu.
+	lowerDecRefs *[]vfs.VirtualDentry `state:"nosave"`
 }
 
 func layerStackDepth(vd vfs.VirtualDentry) int {
@@ -254,6 +273,40 @@ func (d *dentry) mapsLockIndex() mapslockNameIndex {
 
 func (d *dentry) dataLockIndex() datalockNameIndex {
 	return datalockNameIndex(d.fs.depthIndex())
+}
+
+// dentryCache is an LRU cache of unreferenced dentries; an overflow evicts a
+// quarter of the capacity at once.
+//
+// +stateify savable
+type dentryCache struct {
+	// mu protects the below fields and dentry.cached.
+	mu sync.Mutex `state:"nosave"`
+	// dentries contains all dentries with 0 references, most recently used
+	// first. Due to race conditions, it may also contain dentries with non-zero
+	// references.
+	dentries dentryList
+	// dentriesLen is the number of dentries in dentries.
+	dentriesLen uint64
+	// evicting is set while a goroutine runs overflow eviction.
+	evicting bool `state:"nosave"`
+}
+
+func computeMaxCachedDentries(opts FilesystemOptions, internalMount bool) uint64 {
+	if !internalMount || len(opts.LowerRoots) != 1 {
+		return 0
+	}
+	if opts.UpperRoot.Ok() {
+		if _, ok := opts.UpperRoot.Mount().Filesystem().Impl().(vfs.FilesystemImplOverlayDentryCacheLimit); ok {
+			// Cache-limited upper layers are not marked evictable on overlay
+			// eviction; disable caching rather than double-cache them.
+			return 0
+		}
+	}
+	if limiter, ok := opts.LowerRoots[0].Mount().Filesystem().Impl().(vfs.FilesystemImplOverlayDentryCacheLimit); ok {
+		return limiter.OverlayDentryCacheLimit()
+	}
+	return 0
 }
 
 // +stateify savable
@@ -559,16 +612,17 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	fs := &filesystem{
-		opts:            fsopts,
-		creds:           creds.Fork(),
-		xattrPrefix:     xattrPrefix,
-		xattrOpaque:     xattrPrefix + "opaque",
-		dirDevMinor:     dirDevMinor,
-		lowerDevMinors:  make(map[layerDevNumber]uint32),
-		dirInoCache:     make(map[layerDevNoAndIno]uint64),
-		maxFilenameLen:  linux.NAME_MAX,
-		stackDepth:      stackDepth,
-		creatorLandlock: creatorLandlock,
+		opts:              fsopts,
+		creds:             creds.Fork(),
+		xattrPrefix:       xattrPrefix,
+		xattrOpaque:       xattrPrefix + "opaque",
+		dirDevMinor:       dirDevMinor,
+		lowerDevMinors:    make(map[layerDevNumber]uint32),
+		dirInoCache:       make(map[layerDevNoAndIno]uint64),
+		maxFilenameLen:    linux.NAME_MAX,
+		stackDepth:        stackDepth,
+		creatorLandlock:   creatorLandlock,
+		maxCachedDentries: computeMaxCachedDentries(fsopts, opts.InternalMount),
 	}
 	if fsopts.UpperRoot.Ok() {
 		fs.landlockDetachDeleted = layerDetachesDeleted(fsopts.UpperRoot)
@@ -768,6 +822,8 @@ func clonePrivateMount(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds
 
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	fs.released.Store(true)
+	fs.drainDentryCache(ctx)
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	vfsObj.PutAnonBlockDevMinor(fs.dirDevMinor)
 	for _, lowerDevMinor := range fs.lowerDevMinors {
@@ -908,6 +964,11 @@ type dentry struct {
 	dirents         []vfs.Dirent `state:"nosave"`
 	direntsCopiedUp bool         `state:"nosave"`
 
+	// direntsFDs is the number of directoryFDs holding dirents. dirents is nil
+	// when it is zero, so a listing does not outlive the FDs that read it.
+	// direntsFDs is protected by dirMu.
+	direntsFDs int
+
 	// direntsStale is set without dirMu when copy-up changes a child's inode
 	// number; getDirentsLocked then rebuilds dirents.
 	direntsStale atomicbitops.Bool
@@ -925,6 +986,20 @@ type dentry struct {
 	// inlineLowerVDs backs lowerVDs in the common case where len(lowerVDs) <=
 	// len(inlineLowerVDs).
 	inlineLowerVDs [1]vfs.VirtualDentry
+
+	// cached is true if d is in fs.dentryCache.dentries. cached is protected
+	// by fs.dentryCache.mu.
+	cached bool
+
+	// dentryEntry links d into fs.dentryCache.dentries. It is protected by
+	// fs.dentryCache.mu.
+	dentryEntry
+
+	// fdMappable is true if wrappedMappable is owned by an underlying open
+	// file description (such as gofer's specialFileFD under
+	// disable_file_handle_sharing). Dentries with fdMappable set are dropped
+	// at zero references so a later open obtains a live mappable.
+	fdMappable atomicbitops.Bool
 
 	// devMajor, devMinor, and ino are the device major/minor and inode numbers
 	// used by this dentry. These fields are protected by copyMu.
@@ -1050,10 +1125,14 @@ func (d *dentry) DecRef(ctx context.Context) {
 		refs.LogDecRef(d, r)
 	}
 	if r == 0 {
-		idx := d.fs.renameLockIndex()
-		d.fs.renameMu.NestedLock(idx)
-		d.checkDropLocked(ctx)
-		d.fs.renameMu.NestedUnlock(idx)
+		if d.fs.maxCachedDentries == 0 {
+			idx := d.fs.renameLockIndex()
+			d.fs.renameMu.NestedLock(idx)
+			d.checkDropLocked(ctx)
+			d.fs.renameMu.NestedUnlock(idx)
+		} else {
+			d.fs.cacheOrDrop(ctx, []*dentry{d})
+		}
 	} else if r < 0 {
 		panic("overlay.dentry.DecRef() called without holding a reference")
 	}
@@ -1068,6 +1147,197 @@ func (d *dentry) decRefLocked(ctx context.Context) {
 		d.checkDropLocked(ctx)
 	} else if r < 0 {
 		panic("overlay.dentry.decRefLocked() called without holding a reference")
+	}
+}
+
+// cacheOrDrop is called with fs.renameMu unlocked after the dentries in ds
+// may have lost their last reference. When caching is disabled
+// (fs.maxCachedDentries == 0), unreferenced unwatched dentries are destroyed
+// directly. Otherwise, reachable unreferenced dentries move to the front of
+// the cache, the rest are destroyed, and an overflow evicts least recently
+// used dentries.
+func (fs *filesystem) cacheOrDrop(ctx context.Context, ds []*dentry) {
+	if fs.maxCachedDentries == 0 {
+		checkAny := false
+		for _, d := range ds {
+			if d.refs.Load() == 0 {
+				checkAny = true
+				break
+			}
+		}
+		if checkAny {
+			idx := fs.renameLockIndex()
+			fs.renameMu.NestedLock(idx)
+			for _, d := range ds {
+				d.checkDropLocked(ctx)
+			}
+			fs.renameMu.NestedUnlock(idx)
+		}
+		return
+	}
+	var dropBuf [4]*dentry
+	toDrop := dropBuf[:0]
+	fs.dentryCache.mu.Lock()
+	released := fs.released.Load()
+	for i, d := range ds {
+		if d.refs.Load() != 0 {
+			fs.removeFromCacheLocked(d)
+			continue
+		}
+		// Non-directory upper files are not cached: they can have unlinked
+		// open-FD aliases or set-ID clears that bypass overlay, and caching
+		// copied-up files pins hidden lowerVDs. Lower special files open
+		// directly to a layer FD whose fchmod/fchown bypasses overlay, and
+		// FD-owned mappables are released when the underlying open closes.
+		drop := released || d.fdMappable.Load() || d.vfsd.IsDead() || d.vfsd.IsEvictable()
+		if !drop {
+			mode := linux.FileMode(d.mode.Load())
+			if !mode.IsDir() {
+				drop = d.isCopiedUp() || mode.IsSpecialFile()
+			}
+		}
+		if drop {
+			fs.removeFromCacheLocked(d)
+			if len(toDrop) == cap(toDrop) && len(toDrop) == len(dropBuf) {
+				grown := make([]*dentry, len(toDrop), len(toDrop)+len(ds)-i)
+				copy(grown, toDrop)
+				toDrop = grown
+			}
+			toDrop = append(toDrop, d)
+			continue
+		}
+		if d.cached {
+			fs.dentryCache.dentries.Remove(d) // immediate move to front below
+		} else {
+			d.cached = true
+			fs.dentryCache.dentriesLen++
+		}
+		fs.dentryCache.dentries.PushFront(d)
+	}
+	evict := fs.dentryCache.dentriesLen > fs.maxCachedDentries && !fs.dentryCache.evicting
+	if evict {
+		fs.dentryCache.evicting = true
+	}
+	fs.dentryCache.mu.Unlock()
+	if len(toDrop) == 0 && !evict {
+		return
+	}
+	var lowers []vfs.VirtualDentry
+	idx := fs.renameLockIndex()
+	fs.renameMu.NestedLock(idx)
+	fs.lowerDecRefs = &lowers
+	for _, d := range toDrop {
+		d.checkDropLocked(ctx)
+	}
+	if evict {
+		fs.evictCachedLocked(ctx, fs.maxCachedDentries-fs.maxCachedDentries/4)
+	}
+	fs.lowerDecRefs = nil
+	fs.renameMu.NestedUnlock(idx)
+	decRefLowers(ctx, lowers)
+}
+
+// lowerBatchDecRefer is implemented by lower filesystems, like fsimpl/gofer,
+// that can drop references on many of their dentries under one lock.
+type lowerBatchDecRefer interface {
+	DecRefDentries(ctx context.Context, ds []*vfs.Dentry)
+}
+
+// decRefLowers drops the references in vds, in one batch per lower filesystem
+// that supports it.
+func decRefLowers(ctx context.Context, vds []vfs.VirtualDentry) {
+	if len(vds) == 0 {
+		return
+	}
+	if len(vds) == 1 {
+		vds[0].DecRef(ctx)
+		return
+	}
+	batches := make(map[lowerBatchDecRefer][]*vfs.Dentry)
+	for _, vd := range vds {
+		if lowerFS, ok := vd.Mount().Filesystem().Impl().(lowerBatchDecRefer); ok {
+			batches[lowerFS] = append(batches[lowerFS], vd.Dentry())
+		} else {
+			vd.Dentry().DecRef(ctx)
+		}
+	}
+	for lowerFS, ds := range batches {
+		lowerFS.DecRefDentries(ctx, ds)
+	}
+	for _, vd := range vds {
+		vd.Mount().DecRef(ctx)
+	}
+}
+
+// Preconditions: fs.dentryCache.mu must be locked.
+func (fs *filesystem) removeFromCacheLocked(d *dentry) {
+	if d.cached {
+		fs.dentryCache.dentries.Remove(d)
+		fs.dentryCache.dentriesLen--
+		d.cached = false
+	}
+}
+
+// evictCachedLocked destroys least recently used cached dentries until keep
+// remain while the cache exceeds fs.maxCachedDentries, then clears
+// fs.dentryCache.evicting.
+//
+// +checklocks:fs.renameMu
+func (fs *filesystem) evictCachedLocked(ctx context.Context, keep uint64) {
+	fs.dentryCache.mu.Lock()
+	for fs.dentryCache.dentriesLen > fs.maxCachedDentries {
+		var victims []*dentry
+		for fs.dentryCache.dentriesLen > keep {
+			d := fs.dentryCache.dentries.Back()
+			fs.removeFromCacheLocked(d)
+			victims = append(victims, d)
+		}
+		fs.dentryCache.mu.Unlock()
+		for _, d := range victims {
+			d.checkDropLocked(ctx)
+		}
+		fs.dentryCache.mu.Lock()
+	}
+	fs.dentryCache.evicting = false
+	fs.dentryCache.mu.Unlock()
+}
+
+// drainDentryCache evicts all unreferenced, unwatched dentries currently in
+// fs.dentryCache and drops their lower layer references in batches outside
+// fs.renameMu.
+func (fs *filesystem) drainDentryCache(ctx context.Context) {
+	if fs.maxCachedDentries == 0 {
+		return
+	}
+	var lowers []vfs.VirtualDentry
+	idx := fs.renameLockIndex()
+	fs.renameMu.NestedLock(idx)
+	fs.lowerDecRefs = &lowers
+	fs.evictAllCachedLocked(ctx)
+	fs.lowerDecRefs = nil
+	fs.renameMu.NestedUnlock(idx)
+	decRefLowers(ctx, lowers)
+}
+
+// evictAllCachedLocked destroys all unreferenced, unwatched dentries currently
+// in fs.dentryCache without disturbing fs.dentryCache.evicting.
+//
+// +checklocks:fs.renameMu
+func (fs *filesystem) evictAllCachedLocked(ctx context.Context) {
+	fs.dentryCache.mu.Lock()
+	if fs.dentryCache.dentriesLen == 0 {
+		fs.dentryCache.mu.Unlock()
+		return
+	}
+	victims := make([]*dentry, 0, fs.dentryCache.dentriesLen)
+	for fs.dentryCache.dentriesLen > 0 {
+		d := fs.dentryCache.dentries.Back()
+		fs.removeFromCacheLocked(d)
+		victims = append(victims, d)
+	}
+	fs.dentryCache.mu.Unlock()
+	for _, d := range victims {
+		d.checkDropLocked(ctx)
 	}
 }
 
@@ -1112,16 +1382,32 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
 
+	d.fs.dentryCache.mu.Lock()
+	d.fs.removeFromCacheLocked(d)
+	d.fs.dentryCache.mu.Unlock()
+
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)
 	}
+	parent := d.parent.Load()
 	for _, lowerVD := range d.lowerVDs {
-		lowerVD.DecRef(ctx)
+		if d.fs.maxCachedDentries > 0 && parent != nil {
+			// Non-root lower dentries are reachable again only through a new
+			// overlay dentry, so the lower filesystem need not cache a second
+			// copy. Checking parent != nil preserves lower layer roots on
+			// unmount and failed lookups.
+			lowerVD.Dentry().MarkEvictable()
+		}
+		if d.fs.lowerDecRefs != nil {
+			*d.fs.lowerDecRefs = append(*d.fs.lowerDecRefs, lowerVD)
+		} else {
+			lowerVD.DecRef(ctx)
+		}
 	}
 
 	d.watches.HandleDeletion(ctx)
 
-	if parent := d.parent.Load(); parent != nil {
+	if parent != nil {
 		dirIdx := parent.dirLockIndex(dirLockD1)
 		parent.dirMu.NestedLock(dirIdx)
 		if !d.vfsd.IsDead() {

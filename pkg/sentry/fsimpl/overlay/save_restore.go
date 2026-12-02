@@ -68,6 +68,7 @@ func (d *dentry) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
+	fs.drainDentryCache(ctx)
 	return nil
 }
 

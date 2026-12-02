@@ -106,7 +106,10 @@ type FilesystemImplStackDepth interface {
 	StackDepth() int
 }
 
-// PrepareSave prepares all filesystems for serialization.
+// PrepareSave prepares all filesystems for serialization. Filesystems are
+// visited in descending FilesystemImplStackDepth.StackDepth order (0 if
+// unimplemented) so layered filesystems release cached references before
+// underlying filesystems prepare to save.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
 	fss := vfs.GetFilesystems()
 	defer func() {
@@ -115,6 +118,15 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 		}
 	}()
 	vfs.detachDeletedLandlockObjects(ctx, fss)
+	stackDepth := func(fs *Filesystem) int {
+		if sd, ok := fs.impl.(FilesystemImplStackDepth); ok {
+			return sd.StackDepth()
+		}
+		return 0
+	}
+	slices.SortFunc(fss, func(a, b *Filesystem) int {
+		return cmp.Compare(stackDepth(b), stackDepth(a))
+	})
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.PrepareSave(ctx, opts); err != nil {

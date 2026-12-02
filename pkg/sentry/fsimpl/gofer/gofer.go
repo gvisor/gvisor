@@ -1873,6 +1873,45 @@ func (d *dentry) DecRef(ctx context.Context) {
 	}
 }
 
+// DecRefDentries drops a reference on each of ds, which must belong to fs, and
+// destroys those that become evictable as one batch, so that renameMu is not
+// locked once per dentry.
+func (fs *filesystem) DecRefDentries(ctx context.Context, ds []*vfs.Dentry) {
+	var toDestroy *[]*dentry
+	fs.renameMu.Lock()
+	for _, vd := range ds {
+		d := vd.Impl().(*dentry)
+		if d.decRefNoCaching() != 0 {
+			continue
+		}
+		if d.vfsd.IsEvictable() && !d.vfsd.IsDead() {
+			if d.unlinkForEvictionLocked(ctx) { // +checklocksforce: d.inode.fs == fs.
+				if d.prepareDestroyLocked(ctx) { // +checklocksforce: d.inode.fs == fs.
+					toDestroy = appendDentry(toDestroy, d)
+				}
+				if parent := d.parent.Load(); parent != nil && parent.decRefNoCaching() == 0 {
+					parent.checkCachingLocked(ctx, true /* renameMuWriteLocked */, false /* keepRenameMu */)
+				}
+			}
+		} else {
+			d.checkCachingLocked(ctx, true /* renameMuWriteLocked */, false /* keepRenameMu */)
+		}
+	}
+	fs.renameMu.Unlock()
+	destroyDisconnectedBatch(ctx, toDestroy)
+}
+
+var _ vfs.FilesystemImplOverlayDentryCacheLimit = (*filesystem)(nil)
+
+// OverlayDentryCacheLimit implements
+// vfs.FilesystemImplOverlayDentryCacheLimit.OverlayDentryCacheLimit.
+func (fs *filesystem) OverlayDentryCacheLimit() uint64 {
+	if fs.dentryCache.isGlobal || fs.opts.interop == InteropModeShared {
+		return 0
+	}
+	return fs.dentryCache.maxCachedDentries
+}
+
 // decRefNoCaching decrements d's reference count without calling
 // d.checkCachingLocked, even if d's reference count reaches 0; callers are
 // responsible for ensuring that d.checkCachingLocked will be called later.
