@@ -17,6 +17,7 @@ package root
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -947,6 +948,7 @@ func TestSubcontainerExitAndRemoveWithGrouping(t *testing.T) {
 	// Wait for CRI to observe the container exit. On containerd 2.4+, a failed
 	// shim Shutdown RPC causes containerd to retry task deletion indefinitely
 	// and never mark the container as CONTAINER_EXITED.
+	// See https://github.com/gvisor/gvisor/commit/5066e07d0c32.
 	if err := testutil.Poll(func() error {
 		state, err := criContainerState(crictl, shortContID)
 		if err != nil {
@@ -1094,12 +1096,16 @@ func TestConcurrentContainersWithGrouping(t *testing.T) {
 				return
 			}
 			if _, err := crictl.Start(contID); err != nil {
-				_ = crictl.Rm(contID)
+				if rmErr := crictl.Rm(contID); rmErr != nil {
+					err = fmt.Errorf("%w (cleanup Rm: %w)", err, rmErr)
+				}
 				workerErrs <- fmt.Errorf("worker %d Start: %w", idx, err)
 				return
 			}
 			if _, err := crictl.Exec(contID, "true"); err != nil {
-				_ = crictl.StopContainer(contID)
+				if stopErr := crictl.StopContainer(contID); stopErr != nil {
+					err = fmt.Errorf("%w (cleanup StopContainer: %w)", err, stopErr)
+				}
 				workerErrs <- fmt.Errorf("worker %d Exec: %w", idx, err)
 				return
 			}
@@ -1127,26 +1133,47 @@ func TestConcurrentContainersWithGrouping(t *testing.T) {
 	}
 }
 
-// countProcessFDs returns the total number of open FDs for pid, the number of
-// inotify FDs, and any FD targets matching the given substring.
-func inspectProcessFDs(pid string, matchSubstr string) (total int, inotifyCount int, matched []string, err error) {
+// inspectProcessFDs returns the total number of open FDs for pid, the number of
+// inotify FDs, and FD targets that match any of the given substrings.
+func inspectProcessFDs(pid string, matchSubstrs ...string) (total int, inotifyCount int, matched []string, err error) {
 	fdDir := filepath.Join("/proc", pid, "fd")
 	entries, err := os.ReadDir(fdDir)
 	if err != nil {
 		return 0, 0, nil, err
 	}
+	skipped := false
 	for _, e := range entries {
 		target, err := os.Readlink(filepath.Join(fdDir, e.Name()))
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				// The FD closed between ReadDir and Readlink.
+				skipped = true
+				continue
+			}
+			return 0, 0, nil, err
 		}
 		total++
-		if strings.Contains(target, "inotify") {
+		if target == "anon_inode:inotify" {
 			inotifyCount++
 		}
-		if matchSubstr != "" && strings.Contains(target, matchSubstr) {
-			matched = append(matched, target)
+		for _, substr := range matchSubstrs {
+			if substr != "" && strings.Contains(target, substr) {
+				matched = append(matched, target)
+				break
+			}
 		}
+	}
+	if skipped {
+		recheck, err := os.ReadDir(fdDir)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		if len(recheck) == 0 {
+			return 0, 0, nil, fmt.Errorf("process %s has no open FDs", pid)
+		}
+	}
+	if total == 0 {
+		return 0, 0, nil, fmt.Errorf("process %s has no open FDs", pid)
 	}
 	return total, inotifyCount, matched, nil
 }
@@ -1206,13 +1233,13 @@ func TestSubcontainerRestartsWithGrouping(t *testing.T) {
 	}
 	initialShimPID := initialShims[0]
 
-	baseFDs, baseInotify, _, err := inspectProcessFDs(initialShimPID, "")
+	baseFDs, baseInotify, _, err := inspectProcessFDs(initialShimPID)
 	if err != nil {
 		t.Fatalf("inspectProcessFDs(%s) before restarts: %v", initialShimPID, err)
 	}
 
 	const iterations = 5
-	var lastRemovedContID string
+	removedContIDs := make([]string, 0, iterations)
 	for i := 0; i < iterations; i++ {
 		restartSpec := SimpleSpec(fmt.Sprintf("restarting-%d", i), "basic/busybox", []string{"sleep", "1000"}, nil)
 		restartSpecFile, restartCleanup, err := testutil.WriteTmpFile(fmt.Sprintf("restartSpec-%d", i), restartSpec)
@@ -1226,7 +1253,9 @@ func TestSubcontainerRestartsWithGrouping(t *testing.T) {
 			t.Fatalf("iteration %d: Create failed: %v", i, err)
 		}
 		if _, err := crictl.Start(contID); err != nil {
-			_ = crictl.Rm(contID)
+			if rmErr := crictl.Rm(contID); rmErr != nil {
+				t.Logf("iteration %d: cleanup Rm(%s): %v", i, contID, rmErr)
+			}
 			restartCleanup()
 			t.Fatalf("iteration %d: Start failed: %v", i, err)
 		}
@@ -1234,7 +1263,7 @@ func TestSubcontainerRestartsWithGrouping(t *testing.T) {
 			restartCleanup()
 			t.Fatalf("iteration %d: StopContainer failed: %v", i, err)
 		}
-		lastRemovedContID = contID
+		removedContIDs = append(removedContIDs, contID)
 		restartCleanup()
 	}
 
@@ -1244,20 +1273,32 @@ func TestSubcontainerRestartsWithGrouping(t *testing.T) {
 	}
 	if shimsAfter[0] != initialShimPID {
 		t.Errorf("shim PID changed across sub-container restarts: got %s, want %s", shimsAfter[0], initialShimPID)
-	}
-
-	afterFDs, afterInotify, leakedLogFDs, err := inspectProcessFDs(initialShimPID, lastRemovedContID)
-	if err != nil {
-		t.Fatalf("inspectProcessFDs(%s) after restarts: %v", initialShimPID, err)
-	}
-	t.Logf("Shim FDs before=%d (inotify=%d), after %d restarts=%d (inotify=%d)",
-		baseFDs, baseInotify, iterations, afterFDs, afterInotify)
-	if len(leakedLogFDs) > 0 {
-		t.Errorf("shim still holds open FDs for removed container %s: %v", lastRemovedContID, leakedLogFDs)
-	}
-	if afterInotify > baseInotify {
-		t.Errorf("shim leaked %d inotify FDs across %d sub-container restarts (before=%d, after=%d)",
-			afterInotify-baseInotify, iterations, baseInotify, afterInotify)
+	} else {
+		var afterFDs, afterInotify int
+		inspected := false
+		if err := testutil.Poll(func() error {
+			inspected = false
+			fds, inotify, leakedFDs, err := inspectProcessFDs(initialShimPID, removedContIDs...)
+			if err != nil {
+				return fmt.Errorf("inspectProcessFDs(%s) after restarts: %w", initialShimPID, err)
+			}
+			afterFDs, afterInotify, inspected = fds, inotify, true
+			var errs []error
+			if len(leakedFDs) > 0 {
+				errs = append(errs, fmt.Errorf("shim still holds open FDs for removed containers: %v", leakedFDs))
+			}
+			if afterInotify > baseInotify {
+				errs = append(errs, fmt.Errorf("shim leaked %d inotify FDs across %d sub-container restarts (before=%d, after=%d)",
+					afterInotify-baseInotify, iterations, baseInotify, afterInotify))
+			}
+			return errors.Join(errs...)
+		}, 5*time.Second); err != nil {
+			t.Error(err)
+		}
+		if inspected {
+			t.Logf("Shim FDs before=%d (inotify=%d), after %d restarts=%d (inotify=%d)",
+				baseFDs, baseInotify, iterations, afterFDs, afterInotify)
+		}
 	}
 
 	if _, err := crictl.Exec(sidecarID, "true"); err != nil {
