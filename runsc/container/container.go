@@ -1698,6 +1698,23 @@ func shouldCreateDeviceGofer(spec *specs.Spec, conf *config.Config) bool {
 	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf)
 }
 
+// shouldCreateDeviceNodes indicates whether the process that starts the
+// gofer creates the devices that the gofer exposes, instead of the gofer
+// mounting the host's. It does only on cgroup v2, where the sandbox's
+// device cgroup allows creating them, and in the initial user namespace,
+// where mknod(2) of a device is permitted.
+func shouldCreateDeviceNodes(spec *specs.Spec, conf *config.Config) bool {
+	if !cgroup.IsOnlyV2() || !shouldCreateDeviceGofer(spec, conf) {
+		return false
+	}
+	initial, err := inInitialUserNS()
+	if err != nil {
+		log.Warningf("Not creating devices, as the user namespace is unknown: %v", err)
+		return false
+	}
+	return initial
+}
+
 // shouldSpawnGofer indicates whether the gofer process should be spawned.
 func shouldSpawnGofer(spec *specs.Spec, conf *config.Config, goferConfs []specutils.GoferMountConf) bool {
 	// Lisafs mounts need the gofer.
@@ -1940,7 +1957,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	})
 	defer cu.Clean()
 
-	willNeedHostRPC, err := goferWillNeedHostRPC(c.Spec)
+	willNeedHostRPC, err := goferWillNeedHostRPC(c.Spec, conf)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("cannot determine whether the gofer needs gofer-to-host RPCs: %w", err)
 	}
@@ -1964,7 +1981,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 				return
 			}
 			s := urpc.NewServer()
-			s.Register(&goferToHostRPC{goferPID: pid})
+			s.Register(&goferToHostRPC{goferPID: pid, spec: c.Spec, conf: conf})
 			s.Handle(rpcServ)
 		}()
 	}
@@ -2710,12 +2727,33 @@ func modifySpecForDirectfs(conf *config.Config, spec *specs.Spec) error {
 // goferWillNeedHostRPC returns whether the gofer may need its setup process,
 // e.g. to open mounts that it cannot open itself (which need capabilities in
 // the initial user namespace, or different permissions).
-func goferWillNeedHostRPC(spec *specs.Spec) (bool, error) {
+func goferWillNeedHostRPC(spec *specs.Spec, conf *config.Config) (bool, error) {
+	// The gofer asks for the devices it exposes to be created.
+	if shouldCreateDeviceNodes(spec, conf) {
+		return true, nil
+	}
 	if slices.ContainsFunc(spec.Mounts, func(m specs.Mount) bool {
 		return specutils.IsIDMappedMount(m) || strings.HasPrefix(m.Source, "/proc/")
 	}) {
 		return true, nil
 	}
+	initial, err := inInitialUserNS()
+	if err != nil {
+		return false, err
+	}
+	if !initial {
+		return true, nil
+	}
+	allIDs := []specs.LinuxIDMapping{{ContainerID: 0, HostID: 0, Size: math.MaxUint32}}
+	if _, ok := specutils.GetNS(specs.UserNamespace, spec); ok {
+		return !slices.Equal(spec.Linux.UIDMappings, allIDs) || !slices.Equal(spec.Linux.GIDMappings, allIDs), nil
+	}
+	return false, nil
+}
+
+// inInitialUserNS returns whether this process runs in the initial user
+// namespace, which maps all IDs to themselves.
+func inInitialUserNS() (bool, error) {
 	allIDs := []specs.LinuxIDMapping{{ContainerID: 0, HostID: 0, Size: math.MaxUint32}}
 	for _, mapFileName := range []string{"uid_map", "gid_map"} {
 		mappings, err := getIdentityMapping(mapFileName)
@@ -2723,13 +2761,10 @@ func goferWillNeedHostRPC(spec *specs.Spec) (bool, error) {
 			return false, err
 		}
 		if !slices.Equal(mappings, allIDs) {
-			return true, nil
+			return false, nil
 		}
 	}
-	if _, ok := specutils.GetNS(specs.UserNamespace, spec); ok {
-		return !slices.Equal(spec.Linux.UIDMappings, allIDs) || !slices.Equal(spec.Linux.GIDMappings, allIDs), nil
-	}
-	return false, nil
+	return true, nil
 }
 
 func getIdentityMapping(mapFileName string) ([]specs.LinuxIDMapping, error) {
