@@ -427,47 +427,6 @@ func (d *LandlockDomain) deniedAccessFSDeferred(ctx context.Context, vd VirtualD
 	return denied
 }
 
-// parentlessDeniedAccessFS returns the rights in reqAccessFS that d denies on
-// file, as deniedAccessFS does for a file whose dentry has no parent although
-// the file belongs to directory dir, such as a message queue opened by name
-// through mq_open(2), whose dentry is not linked into its mqueue filesystem's
-// tree. Rules on the file itself apply, and then the ancestor walk runs from
-// dir. It returns 0 if d allows them all. It treats deferred as CheckAccessFS
-// does.
-//
-// Preconditions: d != nil. file != nil. dir.Ok(). file is a dentry of
-// dir.Mount()'s filesystem. The caller holds references on file and on dir.
-func (d *LandlockDomain) parentlessDeniedAccessFS(ctx context.Context, file *Dentry, dir VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) uint64 {
-	if dir.mount.IsInternal() || reqAccessFS&d.handledAccessFSUnion == 0 {
-		return 0
-	}
-	if len(d.rules) == 0 {
-		return reqAccessFS & d.handledAccessFSUnion
-	}
-	if deferred == nil {
-		var local DeferredDecRefs
-		denied := d.parentlessDeniedAccessFSDeferred(ctx, file, dir, reqAccessFS, &local)
-		local.Release(ctx)
-		return denied
-	}
-	return d.parentlessDeniedAccessFSDeferred(ctx, file, dir, reqAccessFS, deferred)
-}
-
-// parentlessDeniedAccessFSDeferred is parentlessDeniedAccessFS for a non-nil
-// deferred, after the checks that need no ancestor walk.
-func (d *LandlockDomain) parentlessDeniedAccessFSDeferred(ctx context.Context, file *Dentry, dir VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) uint64 {
-	state := landlockCheckStatePool.Get().(*landlockCheckState)
-	var denied uint64
-	state.init(d, reqAccessFS)
-	if state.visitObject(file.LookupLandlockObject()) && !walkLandlockMounts(ctx, &state.walk, dir.mount, dir.dentry, deferred) {
-		denied = state.unmetAccessFS()
-	}
-	state.dom = nil
-	state.walk.root = nil
-	landlockCheckStatePool.Put(state)
-	return denied
-}
-
 // CheckLandlock checks the filesystem rights in reqAccessFS on file d, reached
 // through rp.Mount(), against the Landlock domain of rp's credentials, as
 // LandlockDomain.CheckAccessFS does. rp owns the references that the ancestor

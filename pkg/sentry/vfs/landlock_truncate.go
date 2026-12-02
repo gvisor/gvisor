@@ -80,30 +80,28 @@ func (fd *FileDescription) SetLandlockDeniedAccess(denied uint64) {
 	fd.landlockDeniedAccess = uint16(denied & landlockFDAccessFS)
 }
 
-// CheckParentlessFileOpen checks an open of regular file file that needs the
-// rights in reqAccessFS, for a file whose dentry has no parent although the
-// file belongs to directory dir (see parentlessDeniedAccessFS). It returns
-// EACCES if d denies any of the rights. Otherwise, if the open is writable, it
-// returns whether d denies LANDLOCK_ACCESS_FS_TRUNCATE on file, which it finds
-// in the same walk. A nil d allows all access, and files reached through
-// internal mounts are always allowed.
+// CheckFileOpen checks an open of regular file vd, outside of path
+// resolution, that needs the rights in reqAccessFS. It returns EACCES if d
+// denies any of the rights. Otherwise, if the open is writable, it returns
+// whether d denies LANDLOCK_ACCESS_FS_TRUNCATE on vd, which it finds in the
+// same walk. A nil d allows all access, and files reached through internal
+// mounts are always allowed.
 //
 // The walk takes references on the mounts and mount points that it crosses,
 // which it treats as CheckAccessFS does with deferred.
 //
-// Preconditions: file is a dentry of dir.Mount()'s filesystem. The caller
-// holds references on file and on dir, if dir.Ok().
-func (d *LandlockDomain) CheckParentlessFileOpen(ctx context.Context, file *Dentry, dir VirtualDentry, reqAccessFS uint64, writable bool, deferred *DeferredDecRefs) (bool, error) {
+// Preconditions: The caller holds a reference on vd, if vd.Ok().
+func (d *LandlockDomain) CheckFileOpen(ctx context.Context, vd VirtualDentry, reqAccessFS uint64, writable bool, deferred *DeferredDecRefs) (bool, error) {
 	if d == nil {
 		return false, nil
 	}
-	if file == nil || !dir.Ok() {
+	if !vd.Ok() {
 		return false, linuxerr.EACCES
 	}
 	if writable {
 		reqAccessFS |= linux.LANDLOCK_ACCESS_FS_TRUNCATE
 	}
-	denied := d.parentlessDeniedAccessFS(ctx, file, dir, reqAccessFS, deferred)
+	denied := d.deniedAccessFS(ctx, vd, reqAccessFS, deferred)
 	if denied&^linux.LANDLOCK_ACCESS_FS_TRUNCATE != 0 {
 		return false, linuxerr.EACCES
 	}
