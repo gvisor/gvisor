@@ -57,14 +57,17 @@ func MqOpen(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	if err != nil {
 		return 0, nil, err
 	}
-	defer queue.DecRef(t)
 
 	fd, err := t.NewFDFrom(0, queue, kernel.FDFlags{
 		CloseOnExec: flag&linux.O_CLOEXEC != 0,
 	})
 	if err != nil {
+		// The caller never receives a descriptor for queue, so releasing it
+		// must not generate a close event.
+		queue.DecRefUnpublished(t)
 		return 0, nil, err
 	}
+	queue.DecRef(t)
 	return uintptr(fd), nil, nil
 }
 
