@@ -56,6 +56,7 @@
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
@@ -775,6 +776,39 @@ TEST(OverlayTest, OverlayRejectedAsUpperLayer) {
               PosixErrorIs(EINVAL));
 }
 
+// fchmod(2) on an open FD whose original hard link was unlinked updates the
+// mode reported by stat(2) on the surviving name even though nlink == 1.
+TEST(OverlayTest, UnlinkedHardlinkFchmodVisibleInStat) {
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  // Gofer cannot preserve hard-link identity for an open unlinked FD across
+  // save/restore.
+  DisableSave ds;
+  if (!ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(dir.path()))) {
+    ds.reset();
+  }
+  const std::string a = JoinPath(dir.path(), "a");
+  const std::string b = JoinPath(dir.path(), "b");
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(a, O_CREAT | O_EXCL | O_RDWR, 0600));
+  ASSERT_THAT(link(a.c_str(), b.c_str()), SyscallSucceeds());
+  ASSERT_THAT(unlink(a.c_str()), SyscallSucceeds());
+
+  // Look up the surviving link while its link count is 1 before modifying the
+  // file through the open descriptor.
+  struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Stat(b));
+  EXPECT_EQ(st.st_nlink, 1U);
+  EXPECT_EQ(st.st_mode & 07777, 0600);
+
+  ASSERT_THAT(fchmod(fd.get(), 0644), SyscallSucceeds());
+  st = ASSERT_NO_ERRNO_AND_VALUE(Stat(b));
+  EXPECT_EQ(st.st_mode & 07777, 0644);
+
+  fd.reset();
+  st = ASSERT_NO_ERRNO_AND_VALUE(Stat(b));
+  EXPECT_EQ(st.st_mode & 07777, 0644);
+}
+
 // Linux resolves relative pathnames in overlayfs mount options against the
 // working directory of the mounting process.
 TEST(OverlayTest, RelativePaths) {
@@ -1017,6 +1051,51 @@ TEST_F(OverlayFileTest, ReadonlyOpenDoesNotCopyUp) {
   EXPECT_THAT(open(MergedPath("file").c_str(), O_RDWR),
               SyscallFailsWithErrno(EROFS));
   EXPECT_THAT(Exists(UpperPath("file")), IsPosixErrorOkAndHolds(false));
+}
+
+// fchmod(2) on an open FIFO through an overlay updates the mode reported by
+// stat(2) on the path.
+TEST_F(OverlayFileTest, FchmodFifoVisibleInStat) {
+  ASSERT_NO_ERRNO(MountOverlay());
+
+  const std::string fifo = MergedPath("fifo");
+  ASSERT_THAT(mkfifo(fifo.c_str(), 0600), SyscallSucceeds());
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(fifo, O_RDWR | O_NONBLOCK));
+  ASSERT_THAT(fchmod(fd.get(), 0644), SyscallSucceeds());
+
+  struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Stat(fifo));
+  EXPECT_EQ(st.st_mode & 07777, 0644);
+
+  fd.reset();
+  st = ASSERT_NO_ERRNO_AND_VALUE(Stat(fifo));
+  EXPECT_EQ(st.st_mode & 07777, 0644);
+}
+
+// A failing write clears set-ID bits on the upper layer; stat(2) after closing
+// the descriptor reports the cleared mode.
+TEST_F(OverlayFileTest, FailedWriteClearsSetidVisibleAfterClose) {
+  ASSERT_NO_ERRNO(MountOverlay());
+
+  Mapping unmapped = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+
+  for (mode_t setid_mode : {mode_t{04755}, mode_t{02755}, mode_t{06755}}) {
+    SCOPED_TRACE(absl::StrCat("mode=", setid_mode));
+    const std::string path = MergedPath(absl::StrCat("setid_", setid_mode));
+    FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_CREAT | O_RDWR, 0755));
+    ASSERT_THAT(fchmod(fd.get(), setid_mode), SyscallSucceeds());
+
+    // Drop CAP_FSETID so the kernel clears S_ISUID and S_ISGID on write.
+    AutoCapability cap(CAP_FSETID, false);
+    EXPECT_THAT(write(fd.get(), unmapped.ptr(), 1),
+                SyscallFailsWithErrno(EFAULT));
+    fd.reset();
+
+    struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+    EXPECT_EQ(st.st_mode & 07777, 0755);
+  }
 }
 
 // Roots the overlay under /tmp so UNIX socket paths fit in sockaddr_un.

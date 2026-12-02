@@ -263,6 +263,14 @@ func (fs *filesystem) Release(ctx context.Context) {
 	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 }
 
+var _ vfs.FilesystemImplOverlayDentryCacheLimit = (*filesystem)(nil)
+
+// OverlayDentryCacheLimit implements
+// vfs.FilesystemImplOverlayDentryCacheLimit.OverlayDentryCacheLimit.
+func (fs *filesystem) OverlayDentryCacheLimit() uint64 {
+	return fs.maxCachedDentries
+}
+
 func (fs *filesystem) statFS() linux.Statfs {
 	blockSize := int64(fs.image.BlockSize())
 	return linux.Statfs{

@@ -7361,3 +7361,59 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		}
 	}
 }
+
+// TestOverlayDisableFileHandleSharingMmap checks that sequential mmap, munmap,
+// close, reopen, and remap works on an overlay-wrapped gofer bind mount with
+// disable_file_handle_sharing.
+func TestOverlayDisableFileHandleSharingMmap(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "overlay-mmap-reopen")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		t.Fatalf("unix.Statfs(%q): %v", dir, err)
+	}
+	if st.Type == unix.OVERLAYFS_SUPER_MAGIC {
+		// gofer rejects disable_file_handle_sharing together with
+		// overlayfs_stale_read, which sandboxsetup adds for host overlayfs.
+		t.Skip("skipping: test temp dir is on host overlayfs")
+	}
+	const want = "hello-mmap"
+	if err := os.WriteFile(path.Join(dir, "file"), []byte(want+"\n"), 0644); err != nil {
+		t.Fatalf("os.WriteFile() failed: %v", err)
+	}
+	dstDir, err := os.MkdirTemp(testutil.TmpDir(), "overlay-mmap-dst")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dstDir)
+	dst := path.Join(dstDir, "vol")
+
+	for _, directfs := range []bool{true, false} {
+		t.Run(fmt.Sprintf("directfs=%t", directfs), func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			conf.DirectFS = directfs
+			conf.FileAccessMounts = config.FileAccessExclusive
+			if err := conf.Overlay2.Set("all:memory"); err != nil {
+				t.Fatalf("Overlay2.Set failed: %v", err)
+			}
+			spec := testutil.NewSpecWithArgs(app, "mmap-reopen", "--path="+path.Join(dst, "file"), "--want="+want, "--copy-up")
+			spec.Root.Readonly = false
+			spec.Mounts = append(spec.Mounts, specs.Mount{
+				Destination: dst,
+				Source:      dir,
+				Type:        "bind",
+				Options:     []string{"rw", "disable_file_handle_sharing"},
+			})
+			if err := run(spec, conf); err != nil {
+				t.Fatalf("mmap-reopen failed: %v", err)
+			}
+		})
+	}
+}

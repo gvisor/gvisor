@@ -1,5 +1,5 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(default_applicable_licenses = ["//:license"])
@@ -115,6 +115,18 @@ declare_mutex(
 )
 
 go_template_instance(
+    name = "dentry_list",
+    out = "dentry_list.go",
+    package = "overlay",
+    prefix = "dentry",
+    template = "//pkg/ilist:generic_list",
+    types = {
+        "Element": "*dentry",
+        "Linker": "*dentry",
+    },
+)
+
+go_template_instance(
     name = "fstree",
     out = "fstree.go",
     package = "overlay",
@@ -133,6 +145,7 @@ go_library(
         "copy_up.go",
         "create_creds_mutex.go",
         "data_rwmutex.go",
+        "dentry_list.go",
         "dev_mutex.go",
         "dir_cache_mutex.go",
         "dir_fd_mutex.go",
@@ -172,5 +185,22 @@ go_library(
         "//pkg/sync/locking",
         "//pkg/usermem",
         "//pkg/waiter",
+    ],
+)
+
+go_test(
+    name = "overlay_test",
+    size = "small",
+    srcs = ["overlay_test.go"],
+    embed = [":overlay"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/fspath",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/vfs",
     ],
 )

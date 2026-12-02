@@ -15,8 +15,10 @@
 package vfs
 
 import (
+	"cmp"
 	goContext "context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/context"
@@ -63,7 +65,20 @@ type FilesystemImplSaveRestoreExtension interface {
 	CompleteRestore(ctx context.Context, opts CompleteRestoreOptions) error
 }
 
-// PrepareSave prepares all filesystems for serialization.
+// FilesystemImplStackDepth is an optional extension to FilesystemImpl for
+// layered filesystems whose dentries hold references on underlying
+// filesystems.
+type FilesystemImplStackDepth interface {
+	// StackDepth returns the stacking depth of this filesystem, strictly
+	// greater than any underlying layer it holds references on (0 for
+	// non-layered filesystems).
+	StackDepth() int
+}
+
+// PrepareSave prepares all filesystems for serialization. Filesystems are
+// visited in descending FilesystemImplStackDepth.StackDepth order (0 if
+// unimplemented) so layered filesystems release cached references before
+// underlying filesystems prepare to save.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
 	// Landlock rulesets and domains cannot be saved yet.
 	if n := vfs.landlockLive.Load(); n != 0 {
@@ -75,6 +90,15 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 			fs.DecRef(ctx)
 		}
 	}()
+	stackDepth := func(fs *Filesystem) int {
+		if sd, ok := fs.impl.(FilesystemImplStackDepth); ok {
+			return sd.StackDepth()
+		}
+		return 0
+	}
+	slices.SortFunc(fss, func(a, b *Filesystem) int {
+		return cmp.Compare(stackDepth(b), stackDepth(a))
+	})
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.PrepareSave(ctx, opts); err != nil {

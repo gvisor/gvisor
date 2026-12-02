@@ -543,6 +543,10 @@ func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*den
 	if err != nil {
 		return err
 	}
+	if d.direntsFDs == 0 {
+		// No directoryFD holds the listing, so it must not stay cached.
+		d.dirents = nil
+	}
 	for _, dirent := range dirents {
 		if dirent.Name == "." || dirent.Name == ".." {
 			continue
@@ -553,6 +557,9 @@ func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*den
 		}
 		if err := child.copyUpLocked(ctx); err != nil {
 			return err
+		}
+		if !child.isDir() {
+			*ds = appendDentry(*ds, child)
 		}
 		if child.isDir() {
 			// Each level of the recursion holds the dirMu of a directory and
