@@ -31,3 +31,11 @@ const (
 	X86_PF_RSVD
 	X86_PF_INSTR
 )
+
+// x86 trap numbers, from arch/x86/include/asm/trapnr.h.
+const (
+	X86_TRAP_NMI = 2
+	X86_TRAP_GP  = 13
+	X86_TRAP_PF  = 14
+	X86_TRAP_AC  = 17
+)

@@ -308,7 +308,14 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 			region := trace.StartRegion(t.traceContext, faultRegion)
 			addr := hostarch.Addr(info.Addr())
-			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
+			faultAccess := at
+			if at.Execute && t.Arch().InstructionFetchNeedsReadFault() {
+				// A not-present instruction fetch is handled as a read. The
+				// original access type is retained for the signal metadata.
+				faultAccess = hostarch.Read
+			}
+			t.Arch().RecordPageFault(at, addr)
+			err := t.MemoryManager().HandleUserFault(t, addr, faultAccess, hostarch.Addr(t.Arch().Stack()))
 			region.End()
 			if err == nil {
 				// The fault was handled appropriately.
@@ -365,6 +372,10 @@ func (app *runApp) execute(t *Task) taskRunState {
 				sig = linux.SIGBUS
 				info.Signo = int32(linux.SIGBUS)
 			}
+		} else if sig == linux.SIGSEGV {
+			t.Arch().RecordTrap()
+		} else if sig == linux.SIGBUS {
+			t.Arch().RecordBusTrap(hostarch.Addr(info.Addr()), info.Code)
 		}
 
 		switch sig {

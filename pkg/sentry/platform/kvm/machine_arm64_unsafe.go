@@ -425,6 +425,10 @@ func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
 	return false
 }
 
+// setPlatformTrap does nothing on arm64, whose signal frames carry no x86
+// trap number or error code.
+func (c *vCPU) setPlatformTrap(ac *arch.Context64) {}
+
 // SwitchToUser checks user registers, then switches to user mode.
 func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	if !checkUserRegs(switchOpts.Registers, info) {

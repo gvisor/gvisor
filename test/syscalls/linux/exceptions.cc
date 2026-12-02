@@ -12,14 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <errno.h>
+#include <poll.h>
+#include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/platform_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/signal_util.h"
@@ -384,6 +397,377 @@ TEST(ExceptionTest, AlignmentCheck) {
         }
       },
       ::testing::KilledBySignal(SIGBUS), "");
+}
+
+// x86 trap numbers and page fault error code bits. See Linux's
+// arch/x86/include/asm/trapnr.h and arch/x86/include/asm/trap_pf.h.
+constexpr greg_t kTrapGeneralProtection = 13;
+constexpr greg_t kTrapPageFault = 14;
+constexpr greg_t kTrapAlignmentCheck = 17;
+constexpr greg_t kPageFaultProtection = 1 << 0;
+constexpr greg_t kPageFaultWrite = 1 << 1;
+constexpr greg_t kPageFaultUser = 1 << 2;
+constexpr greg_t kPageFaultInstructionFetch = 1 << 4;
+
+// kKernelAddress is a canonical address in the kernel half of the address
+// space.
+char* const kKernelAddress = reinterpret_cast<char*>(0xffff800000000000);
+
+sigjmp_buf fault_jmp;
+volatile int fault_signo;
+volatile greg_t fault_trapno;
+volatile greg_t fault_err;
+volatile greg_t fault_cr2;
+
+void RecordFault(int signo, siginfo_t*, void* ucontext) {
+  const ucontext_t* uc = static_cast<const ucontext_t*>(ucontext);
+  fault_signo = signo;
+  fault_trapno = uc->uc_mcontext.gregs[REG_TRAPNO];
+  fault_err = uc->uc_mcontext.gregs[REG_ERR];
+  fault_cr2 = uc->uc_mcontext.gregs[REG_CR2];
+  if (signo == SIGBUS) {
+    ClearAlignmentCheck();
+  }
+  siglongjmp(fault_jmp, 1);
+}
+
+// Calls fn(arg), which must raise signo, and returns the trap number and the
+// error code in the signal frame of the signo handler. Both SIGSEGV and
+// SIGBUS are caught so an unexpected signal does not kill the test process.
+//
+// The ptrace platform cannot get the host's fault error code, and does not
+// tell page faults from general protection faults, so callers skip on it.
+PosixErrorOr<std::pair<greg_t, greg_t>> FaultTrapnoAndErr(void (*fn)(char*),
+                                                          char* arg,
+                                                          int signo) {
+  struct sigaction sa = {};
+  sa.sa_sigaction = RecordFault;
+  sa.sa_flags = SA_SIGINFO;
+  ASSIGN_OR_RETURN_ERRNO(auto cleanup_segv, ScopedSigaction(SIGSEGV, sa));
+  ASSIGN_OR_RETURN_ERRNO(auto cleanup_bus, ScopedSigaction(SIGBUS, sa));
+  if (sigsetjmp(fault_jmp, 1) == 0) {
+    fn(arg);
+    return PosixError(EINVAL, "no fault signal");
+  }
+  return std::make_pair(fault_trapno, fault_err);
+}
+
+void ReadByte(char* p) { (void)*reinterpret_cast<volatile char*>(p); }
+
+void WriteByte(char* p) { *reinterpret_cast<volatile char*>(p) = 1; }
+
+void AlignmentCheckIgnoringArg(char*) {
+  char array[16];
+  SetAlignmentCheck();
+  uint64_t* ptr = reinterpret_cast<uint64_t*>(&array[1]);
+  asm volatile("mov %0, 0(%0)\r\n" : : "r"(ptr) : "ax");
+  ClearAlignmentCheck();
+}
+
+void CallAddress(char* p) { reinterpret_cast<void (*)()>(p)(); }
+
+void HaltIgnoringArg(char*) { Halt(); }
+
+// Int0x29IgnoringArg executes int $0x29, which Windows uses for __fastfail.
+void Int0x29IgnoringArg(char*) { asm volatile("int $0x29"); }
+
+// Int0x2cIgnoringArg executes int $0x2c, which Windows uses for assertions.
+void Int0x2cIgnoringArg(char*) { asm volatile("int $0x2c"); }
+
+TEST(ExceptionTest, PageFaultTrapnoAndErr) {
+  SKIP_IF(GvisorPlatform() == Platform::kPtrace);
+  Mapping none =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  // A read of a shared memfd mapping past the end of the file raises SIGBUS
+  // from a page fault.
+  int const memfd = memfd_create("trapno", 0);
+  ASSERT_THAT(memfd, SyscallSucceeds());
+  FileDescriptor fd(memfd);
+  Mapping past_eof = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
+      nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+
+  struct Case {
+    const char* name;
+    void (*fn)(char*);
+    char* addr;
+    int signo;
+    greg_t want_err;
+  };
+  const Case cases[] = {
+      {"read", ReadByte, static_cast<char*>(none.ptr()), SIGSEGV,
+       kPageFaultUser},
+      {"write", WriteByte, static_cast<char*>(none.ptr()), SIGSEGV,
+       kPageFaultUser | kPageFaultWrite},
+      {"instruction fetch", CallAddress, static_cast<char*>(none.ptr()),
+       SIGSEGV, kPageFaultUser | kPageFaultInstructionFetch},
+      {"kernel address read", ReadByte, kKernelAddress, SIGSEGV,
+       kPageFaultUser | kPageFaultProtection},
+      {"kernel address write", WriteByte, kKernelAddress, SIGSEGV,
+       kPageFaultUser | kPageFaultWrite | kPageFaultProtection},
+      {"read past end of shared file", ReadByte,
+       static_cast<char*>(past_eof.ptr()), SIGBUS, kPageFaultUser},
+      {"write past end of shared file", WriteByte,
+       static_cast<char*>(past_eof.ptr()), SIGBUS,
+       kPageFaultUser | kPageFaultWrite},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_EQ(
+        ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(c.fn, c.addr, c.signo)),
+        std::make_pair(kTrapPageFault, c.want_err));
+    EXPECT_EQ(fault_signo, c.signo);
+  }
+}
+
+TEST(ExceptionTest, InstructionFetchReadFirstTrapnoAndErr) {
+  SKIP_IF(GvisorPlatform() == Platform::kPtrace);
+  int const memfd = memfd_create("read-first", 0);
+  ASSERT_THAT(memfd, SyscallSucceeds());
+  FileDescriptor fd(memfd);
+  ASSERT_THAT(ftruncate(fd.get(), kPageSize), SyscallSucceeds());
+  Mapping file = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_SHARED, fd.get(), 0));
+
+  struct Case {
+    const char* name;
+    char* addr;
+    int signo;
+    greg_t want_err;
+  };
+  const Case cases[] = {
+      {"present non-executable page", static_cast<char*>(file.ptr()), SIGSEGV,
+       kPageFaultUser | kPageFaultInstructionFetch | kPageFaultProtection},
+      {"past end of file", static_cast<char*>(file.ptr()) + kPageSize, SIGBUS,
+       kPageFaultUser | kPageFaultInstructionFetch},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(
+                  FaultTrapnoAndErr(CallAddress, c.addr, c.signo)),
+              std::make_pair(kTrapPageFault, c.want_err));
+    EXPECT_EQ(fault_signo, c.signo);
+    EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(c.addr));
+  }
+}
+
+TEST(ExceptionTest, PresentPageFaultTrapnoAndErr) {
+  SKIP_IF(GvisorPlatform() == Platform::kPtrace);
+  Mapping read_only =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_READ, MAP_PRIVATE));
+  char* const addr = static_cast<char*>(read_only.ptr());
+  ReadByte(addr);
+
+  EXPECT_EQ(
+      ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(WriteByte, addr, SIGSEGV)),
+      std::make_pair(kTrapPageFault, greg_t{kPageFaultUser | kPageFaultWrite |
+                                            kPageFaultProtection}));
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(addr));
+}
+
+greg_t ExpectedWriteFaultErr() {
+  if (GvisorPlatform() == Platform::kPtrace) {
+    return kPageFaultUser;
+  }
+  return kPageFaultUser | kPageFaultWrite;
+}
+
+TEST(ExceptionTest, DirectPageFaultBusErrorCr2) {
+  SKIP_IF(getenv("DIRECT_BUS_MEMFD_FD") == nullptr);
+  int const memfd = atoi(getenv("DIRECT_BUS_MEMFD_FD"));
+  int const request_fd = atoi(getenv("DIRECT_BUS_REQUEST_FD"));
+  int const ack_fd = atoi(getenv("DIRECT_BUS_ACK_FD"));
+  if (const char* host_tty_fd = getenv("TEST_HOST_PTY_FD");
+      host_tty_fd != nullptr) {
+    ASSERT_EQ(isatty(atoi(host_tty_fd)), 1);
+  }
+  FileDescriptor fd(memfd);
+  Mapping past_eof = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, fd.get(), 0));
+  char* const addr_b = static_cast<char*>(past_eof.ptr());
+  ReadByte(addr_b);
+
+  Mapping none =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  char* const addr_a = static_cast<char*>(none.ptr());
+  ASSERT_NE(addr_a, addr_b);
+  EXPECT_EQ(
+      ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(WriteByte, addr_a, SIGSEGV)),
+      std::make_pair(kTrapPageFault, ExpectedWriteFaultErr()));
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(addr_a));
+
+  char request = 1;
+  ASSERT_THAT(RetryEINTR(write)(request_fd, &request, 1),
+              SyscallSucceedsWithValue(1));
+  struct pollfd ack_poll = {.fd = ack_fd, .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&ack_poll, 1, 5000),
+              SyscallSucceedsWithValue(1));
+  ASSERT_TRUE(ack_poll.revents & POLLIN);
+  char ack;
+  ASSERT_THAT(RetryEINTR(read)(ack_fd, &ack, 1), SyscallSucceedsWithValue(1));
+
+  std::pair<greg_t, greg_t> want{kTrapPageFault, kPageFaultUser};
+  if (GvisorPlatform() == Platform::kPtrace) {
+    want = {kTrapAlignmentCheck, 0};
+  } else if (GvisorPlatform() == Platform::kKVM ||
+             GvisorPlatform() == Platform::kSlimVM) {
+    // NMI SIGBUS has no access type, so only the current address is preserved.
+    want = {0, 0};
+  }
+  EXPECT_EQ(
+      ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(ReadByte, addr_b, SIGBUS)),
+      want);
+  EXPECT_EQ(fault_signo, SIGBUS);
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(addr_b));
+}
+
+TEST(ExceptionTest, AlignmentCheckTrapnoAndErrAfterHandledWriteFault) {
+  SKIP_IF(PlatformSupportAlignmentCheck() != PlatformSupport::Allowed);
+
+  Mapping none =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(
+                WriteByte, static_cast<char*>(none.ptr()), SIGSEGV)),
+            std::make_pair(kTrapPageFault, ExpectedWriteFaultErr()));
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(none.ptr()));
+
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(
+                FaultTrapnoAndErr(AlignmentCheckIgnoringArg, nullptr, SIGBUS)),
+            std::make_pair(kTrapAlignmentCheck, greg_t{0}));
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(none.ptr()));
+}
+
+TEST(ExceptionTest, GeneralProtectionFaultCr2AfterHandledWriteFault) {
+  SKIP_IF(GvisorPlatform() == Platform::kPtrace);
+  Mapping none =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(
+                WriteByte, static_cast<char*>(none.ptr()), SIGSEGV)),
+            std::make_pair(kTrapPageFault, ExpectedWriteFaultErr()));
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(none.ptr()));
+
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(
+                FaultTrapnoAndErr(HaltIgnoringArg, nullptr, SIGSEGV)),
+            std::make_pair(kTrapGeneralProtection, greg_t{0}));
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(none.ptr()));
+}
+
+TEST(ExceptionTest, GeneralProtectionFaultCr2AfterDemandFault) {
+  Mapping demand = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  char* const addr = static_cast<char*>(demand.ptr());
+  ReadByte(addr);
+
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(
+                FaultTrapnoAndErr(HaltIgnoringArg, nullptr, SIGSEGV)),
+            std::make_pair(kTrapGeneralProtection, greg_t{0}));
+  EXPECT_EQ(fault_signo, SIGSEGV);
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(addr));
+}
+
+void RaiseSegv(char*) { kill(getpid(), SIGSEGV); }
+
+int CheckInheritedFault(void* arg) {
+  char* const addr = static_cast<char*>(arg);
+  auto got = FaultTrapnoAndErr(RaiseSegv, nullptr, SIGSEGV);
+  if (!got.ok()) {
+    return 1;
+  }
+  const auto want = std::make_pair(kTrapPageFault, ExpectedWriteFaultErr());
+  if (got.ValueOrDie() != want || fault_signo != SIGSEGV ||
+      fault_cr2 != reinterpret_cast<greg_t>(addr)) {
+    return 1;
+  }
+  return 0;
+}
+
+TEST(ExceptionTest, ForkInheritsFaultMetadata) {
+  // A runsc child can populate its new address space before it observes CR2.
+  // Context64.Fork covers inheritance without an intervening demand fault.
+  SKIP_IF(IsRunningOnRunsc());
+  Mapping none =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  char* const addr = static_cast<char*>(none.ptr());
+  EXPECT_EQ(
+      ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(WriteByte, addr, SIGSEGV)),
+      std::make_pair(kTrapPageFault, ExpectedWriteFaultErr()));
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(addr));
+
+  pid_t const child = fork();
+  if (child == 0) {
+    _exit(CheckInheritedFault(addr));
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status = 0;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+}
+
+TEST(ExceptionTest, CloneInheritsFaultMetadata) {
+  Mapping none =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  char* const addr = static_cast<char*>(none.ptr());
+  Mapping stack = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(4 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_STACK));
+  memset(stack.ptr(), 0, stack.len());
+  // Populate the clone and child code paths so successful demand faults do
+  // not replace the inherited CR2 before it is observed.
+  pid_t const warm_child =
+      clone(CheckInheritedFault, stack.endptr(), CLONE_VM | SIGCHLD, addr);
+  ASSERT_THAT(warm_child, SyscallSucceeds());
+  int warm_status = 0;
+  ASSERT_THAT(RetryEINTR(waitpid)(warm_child, &warm_status, 0),
+              SyscallSucceedsWithValue(warm_child));
+
+  EXPECT_EQ(
+      ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(WriteByte, addr, SIGSEGV)),
+      std::make_pair(kTrapPageFault, ExpectedWriteFaultErr()));
+  EXPECT_EQ(fault_cr2, reinterpret_cast<greg_t>(addr));
+  pid_t const child =
+      clone(CheckInheritedFault, stack.endptr(), CLONE_VM | SIGCHLD, addr);
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status = 0;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+}
+
+// HostUsesFRED returns whether the host runner reports active FRED use.
+bool HostUsesFRED() {
+  const char* active = getenv("GVISOR_HOST_FRED");
+  return active != nullptr && strcmp(active, "1") == 0;
+}
+
+TEST(ExceptionTest, GeneralProtectionFaultTrapnoAndErr) {
+  SKIP_IF(GvisorPlatform() == Platform::kPtrace);
+
+  struct Case {
+    const char* name;
+    void (*fn)(char*);
+    greg_t want_err;
+  };
+  // An int instruction through a gate that user mode may not use has error
+  // code (vector << 3) | 2 on IDT hosts. FRED can report error code 0 instead.
+  const Case cases[] = {
+      {"hlt", HaltIgnoringArg, 0},
+      {"int $0x29", Int0x29IgnoringArg, (0x29 << 3) | 2},
+      {"int $0x2c", Int0x2cIgnoringArg, (0x2c << 3) | 2},
+  };
+  const bool zero_allowed = HostUsesFRED();
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto got =
+        ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(c.fn, nullptr, SIGSEGV));
+    if (zero_allowed) {
+      EXPECT_THAT(got,
+                  ::testing::AnyOf(::testing::Eq(std::make_pair(
+                                       kTrapGeneralProtection, c.want_err)),
+                                   ::testing::Eq(std::make_pair(
+                                       kTrapGeneralProtection, greg_t{0}))));
+    } else {
+      EXPECT_EQ(got, std::make_pair(kTrapGeneralProtection, c.want_err));
+    }
+  }
 }
 
 TEST(ExceptionTest, Int3Normal) {

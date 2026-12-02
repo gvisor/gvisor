@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -151,6 +152,163 @@ func addHostKernelVersionEnv(env []string) []string {
 	return env
 }
 
+// hostFREDActive returns whether Linux reports FRED as active in cpuinfo.
+func hostFREDActive(cpuinfo string) bool {
+	for _, line := range strings.Split(cpuinfo, "\n") {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(name) != "flags" {
+			continue
+		}
+		for _, feature := range strings.Fields(value) {
+			if feature == "fred" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hostFREDEnvironment caches the active host FRED state for the runner lifetime.
+var hostFREDEnvironment = sync.OnceValue(func() string {
+	active := "0"
+	if cpuinfo, err := os.ReadFile("/proc/cpuinfo"); err == nil && hostFREDActive(string(cpuinfo)) {
+		active = "1"
+	}
+	return "GVISOR_HOST_FRED=" + active
+})
+
+// addHostFREDEnv adds GVISOR_HOST_FRED with the active host FRED state.
+func addHostFREDEnv(env []string) []string {
+	return append(env, hostFREDEnvironment())
+}
+
+const (
+	directBusTestName     = "ExceptionTest.DirectPageFaultBusErrorCr2"
+	directBusFirstGuestFD = 110
+	directBusSyncTimeout  = 5000
+)
+
+// directBusFiles owns the host side of the external-truncation protocol.
+type directBusFiles struct {
+	memfd        *os.File
+	requestRead  *os.File
+	requestWrite *os.File
+	ackRead      *os.File
+	ackWrite     *os.File
+	done         chan error
+}
+
+// directBusRequested reports whether args include the direct-SIGBUS test.
+func directBusRequested(args []string) bool {
+	for _, arg := range args {
+		if strings.Contains(arg, directBusTestName) {
+			return true
+		}
+	}
+	return false
+}
+
+// newDirectBusFiles returns nil unless args include the direct-SIGBUS test.
+func newDirectBusFiles(args []string) (files *directBusFiles, err error) {
+	if !directBusRequested(args) {
+		return nil, nil
+	}
+	files = new(directBusFiles)
+	ownedFiles := files
+	defer func() {
+		if err != nil {
+			ownedFiles.close()
+			files = nil
+		}
+	}()
+	fd, err := unix.MemfdCreate("direct-bus", 0)
+	if err != nil {
+		return nil, fmt.Errorf("memfd_create: %w", err)
+	}
+	files.memfd = os.NewFile(uintptr(fd), "direct-bus")
+	if err = unix.Ftruncate(fd, 4096); err != nil {
+		return nil, fmt.Errorf("ftruncate memfd: %w", err)
+	}
+	if files.requestRead, files.requestWrite, err = os.Pipe(); err != nil {
+		return nil, fmt.Errorf("request pipe: %w", err)
+	}
+	if files.ackRead, files.ackWrite, err = os.Pipe(); err != nil {
+		return nil, fmt.Errorf("ack pipe: %w", err)
+	}
+	return files, nil
+}
+
+// directBusEnvironment returns the direct-SIGBUS protocol descriptors.
+func directBusEnvironment(firstFD int) []string {
+	return []string{
+		fmt.Sprintf("DIRECT_BUS_MEMFD_FD=%d", firstFD),
+		fmt.Sprintf("DIRECT_BUS_REQUEST_FD=%d", firstFD+1),
+		fmt.Sprintf("DIRECT_BUS_ACK_FD=%d", firstFD+2),
+	}
+}
+
+// guestFiles returns files in their consecutive guest descriptor order.
+func (d *directBusFiles) guestFiles() []*os.File {
+	return []*os.File{d.memfd, d.requestWrite, d.ackRead}
+}
+
+// start begins host-side truncation after the guest populates and seeds its mappings.
+func (d *directBusFiles) start() {
+	d.done = make(chan error, 1)
+	go func() {
+		d.done <- d.truncateOnRequest()
+	}()
+}
+
+// truncateOnRequest invalidates the retained host memfd and acknowledges the guest.
+func (d *directBusFiles) truncateOnRequest() error {
+	pollFDs := []unix.PollFd{{Fd: int32(d.requestRead.Fd()), Events: unix.POLLIN}}
+	n, err := unix.Poll(pollFDs, directBusSyncTimeout)
+	if err != nil {
+		return fmt.Errorf("poll request: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("timeout waiting for direct-SIGBUS request")
+	}
+	if pollFDs[0].Revents&unix.POLLIN == 0 {
+		return fmt.Errorf("unexpected request poll events %#x", pollFDs[0].Revents)
+	}
+	var request [1]byte
+	n, err = d.requestRead.Read(request[:])
+	if err != nil {
+		return fmt.Errorf("read request: %w", err)
+	}
+	if n != 1 || request[0] != 1 {
+		return fmt.Errorf("invalid request length %d or byte %v", n, request)
+	}
+	if err := unix.Ftruncate(int(d.memfd.Fd()), 0); err != nil {
+		return fmt.Errorf("truncate memfd: %w", err)
+	}
+	if _, err := d.ackWrite.Write([]byte{1}); err != nil {
+		return fmt.Errorf("write acknowledgement: %w", err)
+	}
+	return nil
+}
+
+// wait closes the runner's guest ends and waits for the truncation result.
+func (d *directBusFiles) wait() error {
+	if d.done == nil {
+		return nil
+	}
+	d.requestWrite.Close()
+	d.ackRead.Close()
+	return <-d.done
+}
+
+// close releases all direct-SIGBUS descriptors.
+func (d *directBusFiles) close() {
+	for _, file := range []*os.File{d.memfd, d.requestRead, d.requestWrite, d.ackRead, d.ackWrite} {
+		if file != nil {
+			file.Close()
+		}
+	}
+}
+
 // runTestCaseNative runs the test case directly on the host machine.
 func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *testing.T) {
 	// These tests might be running in parallel, so make sure they have a
@@ -178,6 +336,7 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 	}
 	env = removeShardAndXMLEnvVars(env, tc)
 	env = addHostKernelVersionEnv(env)
+	env = addHostFREDEnv(env)
 
 	if *addHostUDS {
 		socketDir, cleanup, err := uds.CreateBoundUDSTree("/tmp")
@@ -219,7 +378,7 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 		env = append(env, fmt.Sprintf("%s=%s", platformSupportEnvVar, *platformSupport))
 	}
 
-	var hostTTYFile *os.File
+	var extraFiles []*os.File
 	if *addHostTTY {
 		ptmx, pts, err := pty.Open()
 		if err != nil {
@@ -227,17 +386,26 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 		}
 		defer ptmx.Close()
 		defer pts.Close()
-		hostTTYFile = pts
+		extraFiles = append(extraFiles, pts)
 		// Passed as first extra file, so it will be FD hostPTYHostFD.
 		env = append(env, fmt.Sprintf("TEST_HOST_PTY_FD=%d", hostPTYHostFD))
+	}
+
+	directBus, err := newDirectBusFiles(args)
+	if err != nil {
+		t.Fatalf("failed to set up direct-SIGBUS test: %v", err)
+	}
+	if directBus != nil {
+		defer directBus.close()
+		firstFD := 3 + len(extraFiles)
+		extraFiles = append(extraFiles, directBus.guestFiles()...)
+		env = append(env, directBusEnvironment(firstFD)...)
 	}
 
 	args = append(args, gtest.TestFlags...)
 	log.Infof("Executing: %v", append([]string{testBin}, args...))
 	cmd := exec.Command(testBin, args...)
-	if hostTTYFile != nil {
-		cmd.ExtraFiles = append(cmd.ExtraFiles, hostTTYFile)
-	}
+	cmd.ExtraFiles = extraFiles
 	cmd.Env = env
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -268,8 +436,17 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 		}
 	}
 
-	if err := cmd.Run(); err != nil {
-		t.Errorf("test %q failed: %v", tc.FullName(), err)
+	if directBus != nil {
+		directBus.start()
+	}
+	cmdErr := cmd.Run()
+	if directBus != nil {
+		if syncErr := directBus.wait(); cmdErr == nil && syncErr != nil {
+			cmdErr = syncErr
+		}
+	}
+	if cmdErr != nil {
+		t.Errorf("test %q failed: %v", tc.FullName(), cmdErr)
 	}
 }
 
@@ -360,9 +537,31 @@ func deleteSandbox(args []string, id string) error {
 // runsc logs will be saved to a path in TEST_UNDECLARED_OUTPUTS_DIR.
 //
 // Returns an error if the sandboxed application exits non-zero.
-func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
+func runRunsc(tc *gtest.TestCase, spec *specs.Spec) (retErr error) {
 	var extraFiles []*os.File
 	var passFDArgs []string
+	var directBus *directBusFiles
+	if !*save && !*saveResume {
+		var err error
+		directBus, err = newDirectBusFiles(spec.Process.Args)
+		if err != nil {
+			return fmt.Errorf("failed to set up direct-SIGBUS test: %v", err)
+		}
+		if directBus != nil {
+			defer func() {
+				if syncErr := directBus.wait(); retErr == nil && syncErr != nil {
+					retErr = syncErr
+				}
+				directBus.close()
+			}()
+			for i, file := range directBus.guestFiles() {
+				hostFD := 3 + len(extraFiles)
+				extraFiles = append(extraFiles, file)
+				passFDArgs = append(passFDArgs, fmt.Sprintf("--pass-fd=%d:%d", hostFD, directBusFirstGuestFD+i))
+			}
+			spec.Process.Env = append(spec.Process.Env, directBusEnvironment(directBusFirstGuestFD)...)
+		}
+	}
 
 	if *addHostTTY {
 		ptmx, pts, err := pty.Open()
@@ -371,8 +570,9 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		}
 		defer ptmx.Close()
 		defer pts.Close()
+		hostFD := 3 + len(extraFiles)
 		extraFiles = append(extraFiles, pts)
-		passFDArgs = append(passFDArgs, fmt.Sprintf("--pass-fd=%d:%d", hostPTYHostFD, hostPTYGuestFD))
+		passFDArgs = append(passFDArgs, fmt.Sprintf("--pass-fd=%d:%d", hostFD, hostPTYGuestFD))
 		spec.Process.Env = append(spec.Process.Env, fmt.Sprintf("TEST_HOST_PTY_FD=%d", hostPTYGuestFD))
 	}
 
@@ -664,6 +864,9 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		signal.Run()
 	}()
 
+	if directBus != nil {
+		directBus.start()
+	}
 	if *save {
 		err = cmd.Run()
 		if err != nil {
@@ -1067,6 +1270,7 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	)
 	env := append(os.Environ(), platformVar+"="+*platform, networkVar+"="+*network, runtimeVar+"=runsc")
 	env = addHostKernelVersionEnv(env)
+	env = addHostFREDEnv(env)
 	if *platformSupport != "" {
 		env = append(env, fmt.Sprintf("%s=%s", platformSupportEnvVar, *platformSupport))
 	}

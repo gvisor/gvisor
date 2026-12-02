@@ -109,3 +109,43 @@ func TestPrintCheckpointDir(t *testing.T) {
 		})
 	}
 }
+
+func TestHostFREDActive(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cpuinfo string
+		want    bool
+	}{
+		{name: "active", cpuinfo: "flags\t\t: fpu fred xsave\n", want: true},
+		{name: "active on later CPU", cpuinfo: "flags\t\t: fpu\n\nflags\t\t: fpu fred\n", want: true},
+		{name: "inactive", cpuinfo: "flags\t\t: fpu xsave\n", want: false},
+		{name: "similar feature names", cpuinfo: "flags\t\t: fred_x fred1 notfred\n", want: false},
+		{name: "not a flags line", cpuinfo: "fred\t\t: fred\n", want: false},
+		{name: "empty", cpuinfo: "", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hostFREDActive(tc.cpuinfo); got != tc.want {
+				t.Fatalf("hostFREDActive() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDirectBusRequested(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "exact", args: []string{"--gtest_filter=ExceptionTest.DirectPageFaultBusErrorCr2"}, want: true},
+		{name: "among tests", args: []string{"--gtest_filter=ExceptionTest.PageFaultTrapnoAndErr:ExceptionTest.DirectPageFaultBusErrorCr2"}, want: true},
+		{name: "other test", args: []string{"--gtest_filter=ExceptionTest.PageFaultTrapnoAndErr"}, want: false},
+		{name: "no filter", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := directBusRequested(tc.args); got != tc.want {
+				t.Fatalf("directBusRequested(%v) = %t, want %t", tc.args, got, tc.want)
+			}
+		})
+	}
+}

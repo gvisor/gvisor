@@ -34,6 +34,21 @@ type State struct {
 
 	// Our floating point state.
 	fpState fpu.State `state:"wait"`
+
+	// faultTrapno and faultErr are the trap number and error code of the
+	// last exception. SignalSetup copies them to the frame of every SIGSEGV
+	// and SIGBUS.
+	faultTrapno uint64
+	faultErr    uint64
+
+	// faultAddr is CR2 of the last page fault.
+	faultAddr uint64
+
+	// platformTrapno and platformTrapErr are the trap number and error code
+	// of the last exception that the platform observed in the application,
+	// or 0 if the platform does not report them.
+	platformTrapno  uint64 `state:"nosave"`
+	platformTrapErr uint64 `state:"nosave"`
 }
 
 // afterLoad is invoked by stateify.

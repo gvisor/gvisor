@@ -81,6 +81,9 @@ type vCPUArchState struct {
 
 	// signalStack is the signal stack of the last thread bound to this vCPU.
 	signalStack linux.SignalStack
+
+	// userVector is the vector returned by the most recent user-mode switch.
+	userVector ring0.Vector
 }
 
 const (
@@ -389,6 +392,16 @@ func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
 	return false
 }
 
+// setPlatformTrap forwards the vector and error code from the last guest
+// exception.
+func (c *vCPU) setPlatformTrap(ac *arch.Context64) {
+	trapErr, user := c.ErrorCode()
+	if !user {
+		trapErr = 0
+	}
+	ac.SetPlatformTrap(uint64(c.userVector), uint64(trapErr))
+}
+
 // SwitchToUser checks user registers, then switches to user mode.
 func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	if !checkUserRegs(switchOpts.Registers, info) {
@@ -418,6 +431,7 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	bluepill(c)
 	vector = c.CPU.SwitchToUser(switchOpts)
 	exitsyscall()
+	c.userVector = vector
 
 	switch vector {
 	case ring0.Syscall, ring0.SyscallInt80:
