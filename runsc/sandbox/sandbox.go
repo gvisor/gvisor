@@ -61,6 +61,7 @@ import (
 	"gvisor.dev/gvisor/runsc/boot/procfs"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/console"
 	"gvisor.dev/gvisor/runsc/donation"
@@ -326,6 +327,9 @@ type Args struct {
 	// File that connects to a gofer endpoint for a device mount point at /dev.
 	DevIOFile *os.File
 
+	// DevGoferOrdinaryDirectFS is the ordinary donation decision made during setup.
+	DevGoferOrdinaryDirectFS bool
+
 	// GoferFilestoreFiles are the regular files that will back the overlayfs or
 	// tmpfs mount if a gofer mount is to be overlaid.
 	GoferFilestoreFiles []*os.File
@@ -556,6 +560,15 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	}
 	payload.Files = append(payload.Files, goferFiles...)
 
+	ordinaryDirectFS := false
+	if devIOFile != nil {
+		var err error
+		ordinaryDirectFS, err = sandboxsetup.DevGoferNeedsOrdinaryDirectFS(spec, conf)
+		if err != nil {
+			return false, fmt.Errorf("checking ordinary dev gofer DirectFS: %w", err)
+		}
+	}
+
 	// Start running the container.
 	args := sentryapi.StartArgs{
 		Spec:                        spec,
@@ -563,6 +576,7 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 		CID:                         cid,
 		NumGoferFilestoreFDs:        len(goferFilestores),
 		IsDevIoFilePresent:          devIOFile != nil,
+		DevGoferOrdinaryDirectFS:    ordinaryDirectFS,
 		GoferMountConfs:             goferConfs,
 		IsRootfsUpperTarFilePresent: rootfsUpperTarFile != nil,
 		FilePayload:                 payload,
@@ -859,15 +873,25 @@ func (s *Sandbox) RestoreSubcontainer(spec *specs.Spec, conf *config.Config, cid
 	}
 	payload.Files = append(payload.Files, goferFiles...)
 
+	ordinaryDirectFS := false
+	if devIOFile != nil {
+		var err error
+		ordinaryDirectFS, err = sandboxsetup.DevGoferNeedsOrdinaryDirectFS(spec, conf)
+		if err != nil {
+			return false, fmt.Errorf("checking ordinary dev gofer DirectFS: %w", err)
+		}
+	}
+
 	// Start running the container.
 	args := sentryapi.StartArgs{
-		Spec:                 spec,
-		Conf:                 conf,
-		CID:                  cid,
-		NumGoferFilestoreFDs: len(goferFilestoreFiles),
-		IsDevIoFilePresent:   devIOFile != nil,
-		GoferMountConfs:      goferMountConf,
-		FilePayload:          payload,
+		Spec:                     spec,
+		Conf:                     conf,
+		CID:                      cid,
+		NumGoferFilestoreFDs:     len(goferFilestoreFiles),
+		IsDevIoFilePresent:       devIOFile != nil,
+		DevGoferOrdinaryDirectFS: ordinaryDirectFS,
+		GoferMountConfs:          goferMountConf,
+		FilePayload:              payload,
 	}
 	var reply sentryapi.RestoreReply
 	if err := s.call(sentryapi.ContMgrRestoreSubcontainer, &args, &reply); err != nil {
@@ -1304,6 +1328,9 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	// If there is a gofer, sends all socket ends to the sandbox.
 	donations.DonateAndClose("io-fds", args.IOFiles...)
 	donations.DonateAndClose("dev-io-fd", args.DevIOFile)
+	if args.DevGoferOrdinaryDirectFS {
+		cmd.Args = append(cmd.Args, "--dev-gofer-ordinary-directfs")
+	}
 	donations.DonateAndClose("gofer-filestore-fds", args.GoferFilestoreFiles...)
 	donations.DonateAndClose("mounts-fd", args.MountsFile)
 	var pinRing *os.File
