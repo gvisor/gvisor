@@ -1626,6 +1626,12 @@ func (c *Container) reloadLocked() error {
 	return nil
 }
 
+// ReadOnly returns true if the container was loaded with LoadOpts.ReadOnly,
+// in which case operations that change it panic.
+func (c *Container) ReadOnly() bool {
+	return !c.allowWrite
+}
+
 // requireAllowWrite panics if the container was loaded read-only.
 // Meant to be called on a codepath where `c` is expected to be writable,
 // i.e. it being non-writable is a logic flow bug, not a runtime bug,
