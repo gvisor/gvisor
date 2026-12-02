@@ -47,6 +47,8 @@ header ?= echo --- $(1) >&2
 # runsc/testutil.MangleImage. Names are mangled in this way to ensure that all
 # tests are using locally-defined images (that are consistent and idempotent).
 REMOTE_IMAGE_PREFIX ?= us-central1-docker.pkg.dev/gvisor-presubmit/gvisor-presubmit-images
+# Optional extra destinations for push targets, separated by spaces.
+ADDITIONAL_REMOTE_IMAGE_PREFIXES ?=
 LOCAL_IMAGE_PREFIX  ?= gvisor.dev/images
 BAZEL_IMAGE_CONTEXTS := \
   benchmarks_alpine=//images:benchmark_alpine_context \
@@ -153,17 +155,17 @@ image_inputs = $(wildcard $(call path,$(1))/image.tar $(call path,$(1))/Dockerfi
 # The tag construct is used to memoize the image generated (see README.md).
 # This scheme is used to enable aggressive caching in a central repository, but
 # ensuring that images will always be sourced using the local files.
-tag = $(shell cd images && find $(subst _,/,$(1)) -type f | sort -f -d | xargs -n 1 sha256sum | sha256sum - | cut -c 1-16)
-remote_image = $(REMOTE_IMAGE_PREFIX)/$(subst _,/,$(1))_$(ARCH)
+tag = $(or $(2),$(shell cd images && find $(subst _,/,$(1)) -type f | sort -f -d | xargs -n 1 sha256sum | sha256sum - | cut -c 1-16))
+remote_image = $(or $(2),$(REMOTE_IMAGE_PREFIX))/$(subst _,/,$(1))_$(ARCH)
 local_image = $(LOCAL_IMAGE_PREFIX)/$(subst _,/,$(1))
 
 # tag tags a local image. This applies both the hash-based tag from above to
 # ensure that caching works as expected, as well as the "latest" tag that is
 # used by the tests.
 local_tag = \
-  docker tag $(call remote_image,$(1)):$(call tag,$(1)) $(call local_image,$(1)):$(call tag,$(1)) >&2
+  docker tag $(call remote_image,$(1)):$(call tag,$(1),$(2)) $(call local_image,$(1)):$(call tag,$(1),$(2)) >&2
 latest_tag = \
-  docker tag $(call local_image,$(1)):$(call tag,$(1)) $(call local_image,$(1)):latest >&2
+  docker tag $(call local_image,$(1)):$(call tag,$(1),$(2)) $(call local_image,$(1)):latest >&2
 tag_exists = \
   docker image inspect $(call local_image,$(1)):$(call tag,$(1)) &>/dev/null
 cached_image = $(if $(call image_inputs,$(1)),$(shell \
@@ -173,7 +175,7 @@ tag-%: ## Tag a local image.
 	@$(call local_tag,$*) && $(call latest_tag,$*)
 
 image_manifest = \
-	docker run --rm gcr.io/go-containerregistry/crane manifest $(call remote_image,$(1)):$(call tag,$(1))
+	docker run --rm gcr.io/go-containerregistry/crane manifest $(1)
 
 # pull forces the image to be pulled.
 pull = \
@@ -184,27 +186,25 @@ pull = \
 pull-%: register-cross ## Force a repull of the image.
 	@$(call pull,$*)
 
-# rebuild builds the image locally. Only the "remote" tag will be applied. Note
-# we need to explicitly repull the base layer in order to ensure that the
-# architecture is correct. Note that we use the term "rebuild" here to avoid
-# conflicting with the bazel "build" terminology, which is used elsewhere.
+# rebuild builds or loads an image locally and applies both remote and local
+# tags. The second argument can supply a precomputed hash.
 rebuild = \
   $(call header,REBUILD $(1)) && \
   (if [ -f "$(call path,$(1))/image.tar" ]; then \
     docker load --input "$(call path,$(1))/image.tar" >&2 && \
-    docker tag "gvisor.dev/images/$(subst _,/,$(1)):latest" "$(call remote_image,$(1)):$(call tag,$(1))" >&2 && \
-    docker tag "$(call remote_image,$(1)):$(call tag,$(1))" "$(call remote_image,$(1)):latest" >&2; \
+    docker tag "gvisor.dev/images/$(subst _,/,$(1)):latest" "$(call remote_image,$(1)):$(call tag,$(1),$(2))" >&2 && \
+    docker tag "$(call remote_image,$(1)):$(call tag,$(1),$(2))" "$(call remote_image,$(1)):latest" >&2; \
   else \
   (T=$$(mktemp -d) && cp -a $(call path,$(1))/* $$T && \
   set -x && docker build $(DOCKER_PLATFORM_ARGS) $(DOCKER_BUILD_ARGS) \
     -f "$$T/$(call dockerfile,$(1))" \
-    -t "$(call remote_image,$(1)):$(call tag,$(1))" \
+    -t "$(call remote_image,$(1)):$(call tag,$(1),$(2))" \
     -t "$(call remote_image,$(1))":latest \
     $$T >&2 && \
   rm -rf $$T); \
   fi) && \
-  $(call local_tag,$(1)) && \
-  $(call latest_tag,$(1))
+  $(call local_tag,$(1),$(2)) && \
+  $(call latest_tag,$(1),$(2))
 rebuild-%: register-cross ## Force rebuild an image locally.
 	@$(call rebuild,$*)
 
@@ -230,25 +230,34 @@ load-%: $$(if $$(call cached_image,$$*),tag-$$*,register-cross) ## Pull or build
 	fi
 
 test-%: register-cross ## Build an image locally if the remote doesn't exist.
-	@($(call image_manifest,$*)) >&2 || ($(call rebuild,$*))
+	@($(call image_manifest,"$(call remote_image,$*):$(call tag,$*)")) >&2 || ($(call rebuild,$*))
 
 local-image-%: register-cross ## Print current 'image:tag' for a local image.
 	echo "$(call local_image,$*):$(call tag,$*)"
 
-# push pushes the remote image, after validating that the tag doesn't exist
-# yet. Note that this generic rule will match the fully-expanded remote image
-# tag.
-# If DOCKER_PUSH_AS_LATEST is set to true, this also marks this image as being
-# the latest one on the remote repository.
+# Check each registry independently so a retry can fill any missing image.
+# Build or load the image only once, and only if at least one registry needs it.
 DOCKER_PUSH_AS_LATEST ?= false
 push-%:
-	$(call image_manifest,$*) >&2 || \
-	( $(call rebuild,$*) && \
-	  docker image push $(call remote_image,$*):$(call tag,$*) >&2 && \
-	  ( test $(DOCKER_PUSH_AS_LATEST) '!=' true || \
-	    docker image push $(call remote_image,$*):latest >&2 \
-	  ) \
-	)
+	@set -eu; \
+	tag="$(call tag,$*)"; \
+	tags=("$$tag"); \
+	if [ "$(DOCKER_PUSH_AS_LATEST)" = true ]; then tags+=(latest); fi; \
+	primary="$(call remote_image,$*)"; \
+	rebuilt=false; \
+	for image in "$$primary" $(foreach prefix,$(ADDITIONAL_REMOTE_IMAGE_PREFIXES),"$(call remote_image,$*,$(prefix))"); do \
+	  if $(call image_manifest,"$$image:$$tag") >&2; then continue; fi; \
+	  if [ "$$rebuilt" = false ]; then \
+	    $(call rebuild,$*,$$tag) || exit $$?; \
+	    rebuilt=true; \
+	  fi; \
+	  for version in "$${tags[@]}"; do \
+	    if [ "$$image" != "$$primary" ]; then \
+	      docker tag "$$primary:$$tag" "$$image:$$version" >&2; \
+	    fi; \
+	    docker image push "$$image:$$version" >&2; \
+	  done; \
+	done
 
 # register-cross registers the necessary qemu binaries for cross-compilation.
 # This may be used by any target that may execute containers that are not the

@@ -114,6 +114,13 @@ go_cov(
 )
 
 py_test(
+    name = "images_test",
+    srcs = ["images_test.py"],
+    args = ["$(rootpath :images.mk)"],
+    data = ["images.mk"],
+)
+
+py_test(
     name = "lint_test",
     srcs = ["lint_test.py"],
     args = ["$(rootpath :lint.sh)"],
