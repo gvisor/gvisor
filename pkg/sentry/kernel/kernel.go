@@ -1264,6 +1264,13 @@ func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, async
 	if !ok {
 		return fmt.Errorf("rootfs is not an overlayfs")
 	}
+	if prep, ok := root.Mount().Filesystem().Impl().(interface {
+		PrepareExtractUpperLayer(ctx context.Context) error
+	}); ok {
+		if err := prep.PrepareExtractUpperLayer(ctx); err != nil {
+			return fmt.Errorf("failed to prepare rootfs lower layer for tar: %w", err)
+		}
+	}
 	if err := ts.TarUpperLayer(ctx, outFD); err != nil {
 		return fmt.Errorf("failed to serialize rootfs upper layer to tar: %v", err)
 	}

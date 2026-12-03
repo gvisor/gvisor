@@ -18,6 +18,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -1489,6 +1490,12 @@ type Overlay2 struct {
 	// Empty means use default.
 	// Size is applied to each overlay independently and not shared by overlays.
 	size string
+	// metacopy makes the root overlay copy up only metadata when a regular
+	// file's metadata changes, like Linux overlayfs' metacopy=on. See
+	// overlay.FilesystemOptions.Metacopy.
+	metacopy bool
+	// metacopyMinSize is overlay.FilesystemOptions.MetacopyMinSize.
+	metacopyMinSize uint64
 }
 
 func defaultOverlay2() *Overlay2 {
@@ -1497,11 +1504,8 @@ func defaultOverlay2() *Overlay2 {
 }
 
 func setOverlay2Err(v string) error {
-	return fmt.Errorf("expected format is --overlay2={mount}:{medium}[,size={size}], got %q", v)
+	return fmt.Errorf("expected format is --overlay2={mount}:{medium}[,size={size}][,metacopy=on|off][,metacopy_min_size={bytes}], got %q", v)
 }
-
-// `--overlay2=...` param `size=`.
-const overlay2SizeEq = "size="
 
 // Set implements flag.Value. Set(String()) should be idempotent.
 // On error, the receiver is unchanged.
@@ -1536,15 +1540,43 @@ func (o *Overlay2) Set(v string) error {
 		return err
 	}
 
-	if len(parts) == 2 {
-		sizeArg := parts[1]
-		size, cut := strings.CutPrefix(sizeArg, overlay2SizeEq)
-		if !cut {
+	hasMinSize := false
+	for _, opt := range parts[1:] {
+		key, val, ok := strings.Cut(opt, "=")
+		if !ok {
 			return setOverlay2Err(v)
 		}
-		next.size = size
-	} else if len(parts) > 2 {
-		return setOverlay2Err(v)
+		switch key {
+		case "size":
+			next.size = val
+		case "metacopy":
+			switch val {
+			case "on":
+				next.metacopy = true
+			case "off":
+				next.metacopy = false
+			default:
+				return setOverlay2Err(v)
+			}
+		case "metacopy_min_size":
+			n, err := strconv.ParseUint(val, 10, 64)
+			if err != nil {
+				return setOverlay2Err(v)
+			}
+			next.metacopyMinSize = n
+			hasMinSize = true
+		default:
+			return setOverlay2Err(v)
+		}
+	}
+	if next.metacopy && next.medium == NoOverlay {
+		return fmt.Errorf("--overlay2 metacopy=on requires an overlay medium, got %q", v)
+	}
+	if next.metacopy && next.subMounts {
+		return fmt.Errorf("--overlay2 metacopy=on applies only to the root mount, got %q", v)
+	}
+	if hasMinSize && !next.metacopy {
+		return fmt.Errorf("--overlay2 metacopy_min_size requires metacopy=on, got %q", v)
 	}
 
 	*o = next
@@ -1571,12 +1603,17 @@ func (o Overlay2) String() string {
 		panic("invalid state of subMounts = true and rootMount = false")
 	}
 
-	var sizeSuffix string
+	res += ":" + o.medium.String()
 	if o.size != "" {
-		sizeSuffix = fmt.Sprintf(",%s%s", overlay2SizeEq, o.size)
+		res += ",size=" + o.size
 	}
-
-	return res + ":" + o.medium.String() + sizeSuffix
+	if o.metacopy {
+		res += ",metacopy=on"
+	}
+	if o.metacopyMinSize != 0 {
+		res += ",metacopy_min_size=" + strconv.FormatUint(o.metacopyMinSize, 10)
+	}
+	return res
 }
 
 // Enabled returns true if the overlay option is enabled for any mounts.
@@ -1598,6 +1635,40 @@ func (o *Overlay2) RootOverlaySize() string {
 		return ""
 	}
 	return o.size
+}
+
+// RootOverlayMetacopy returns whether the root overlay copies up only metadata
+// on metadata changes, and the minimum regular file size for metacopy.
+func (o *Overlay2) RootOverlayMetacopy() (bool, uint64) {
+	if !o.rootMount || !o.metacopy {
+		return false, 0
+	}
+	return true, o.metacopyMinSize
+}
+
+type overlay2JSON struct {
+	Value string `json:"value,omitempty"`
+}
+
+// MarshalJSON implements json.Marshaler, preserving {} for zero values.
+func (o Overlay2) MarshalJSON() ([]byte, error) {
+	if !o.rootMount && !o.subMounts {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(overlay2JSON{Value: o.String()})
+}
+
+// UnmarshalJSON implements json.Unmarshaler, accepting legacy {} as zero.
+func (o *Overlay2) UnmarshalJSON(data []byte) error {
+	var v overlay2JSON
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if v.Value == "" {
+		*o = Overlay2{}
+		return nil
+	}
+	return o.Set(v.Value)
 }
 
 // SubMountOverlayMedium returns the overlay medium config of submounts.

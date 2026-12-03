@@ -439,6 +439,105 @@ func TestDiskBackedWriteHostFault(t *testing.T) {
 	}
 }
 
+// TestMetacopyFileOps verifies FillDataFrom (metadata preservation, redirect
+// clearing, and ENOSPC rollback) and TruncateAndClearLowerRedirect.
+func TestMetacopyFileOps(t *testing.T) {
+	ctx := contexttest.Context(t)
+	data := bytes.Repeat([]byte("abcdefgh"), 2*int(hostarch.PageSize)/8)
+
+	setup := func(t *testing.T, maxPages uint64) (dst, src *vfs.FileDescription) {
+		t.Helper()
+		var err error
+		src, cleanupSrc, err := newFileFD(ctx, 0644)
+		if err != nil {
+			t.Fatalf("newFileFD(src): %v", err)
+		}
+		t.Cleanup(func() { src.DecRef(ctx); cleanupSrc() })
+		if _, err := src.Write(ctx, usermem.BytesIOSequence(data), vfs.WriteOptions{}); err != nil {
+			t.Fatalf("src.Write: %v", err)
+		}
+		_, _ = src.Seek(ctx, 0, linux.SEEK_SET)
+
+		dst, cleanupDst, err := newFileFD(ctx, 0644)
+		if err != nil {
+			t.Fatalf("newFileFD(dst): %v", err)
+		}
+		t.Cleanup(func() { dst.DecRef(ctx); cleanupDst() })
+		if err := dst.SetStat(ctx, vfs.SetStatOptions{
+			Stat: linux.Statx{Mask: linux.STATX_MODE | linux.STATX_MTIME, Mode: 04750, Mtime: linux.StatxTimestamp{Sec: 1000000}},
+		}); err != nil {
+			t.Fatalf("dst.SetStat: %v", err)
+		}
+		rf := dst.Impl().(*regularFileFD)
+		rf.SetLowerRedirect("/lower/f")
+		rf.inode().xattrs.SetRawXattrs(map[string]string{linux.XATTR_SECURITY_CAPABILITY: "capval"})
+		if maxPages > 0 {
+			rf.inode().fs.maxSizeInPages = maxPages
+		}
+		return dst, src
+	}
+
+	for _, tc := range []struct {
+		name       string
+		maxPages   uint64
+		wantENOSPC bool
+		wantSize   uint64
+		wantRed    string
+	}{
+		{name: "fill_success", wantSize: uint64(len(data)), wantRed: ""},
+		{name: "enospc_rollback", maxPages: 1, wantENOSPC: true, wantSize: 0, wantRed: "/lower/f"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst, src := setup(t, tc.maxPages)
+			before, _ := dst.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_MODE | linux.STATX_MTIME | linux.STATX_CTIME})
+			err := dst.Impl().(*regularFileFD).FillDataFrom(ctx, src, uint64(len(data)))
+			if tc.wantENOSPC {
+				if !linuxerr.Equals(linuxerr.ENOSPC, err) {
+					t.Fatalf("FillDataFrom = %v, want ENOSPC", err)
+				}
+			} else if err != nil {
+				t.Fatalf("FillDataFrom = %v, want nil", err)
+			}
+			got, _ := dst.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_MODE | linux.STATX_MTIME | linux.STATX_CTIME | linux.STATX_SIZE})
+			if got.Mode&07777 != 04750 || got.Mtime != before.Mtime || got.Ctime != before.Ctime || got.Size != tc.wantSize {
+				t.Fatalf("stat = (%#o %v %v %d), want (04750 %v %v %d)", got.Mode&07777, got.Mtime, got.Ctime, got.Size, before.Mtime, before.Ctime, tc.wantSize)
+			}
+			rf := dst.Impl().(*regularFileFD).inode().impl.(*regularFile)
+			if rf.inode.xattrs.RawXattrs()[linux.XATTR_SECURITY_CAPABILITY] != "capval" {
+				t.Fatalf("security.capability lost")
+			}
+			if red := dst.VirtualDentry().Dentry().Impl().(*dentry).LowerRedirect(); red != tc.wantRed {
+				t.Fatalf("LowerRedirect = %q, want %q", red, tc.wantRed)
+			}
+			if tc.wantENOSPC {
+				if pages := rf.inode.fs.pagesUsed.Load(); pages != 0 {
+					t.Fatalf("pagesUsed = %d, want 0", pages)
+				}
+			} else {
+				buf := make([]byte, len(data))
+				if n, err := dst.PRead(ctx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{}); err != nil || n != int64(len(data)) || !bytes.Equal(buf, data) {
+					t.Fatalf("PRead mismatch: n=%d err=%v", n, err)
+				}
+			}
+		})
+	}
+
+	t.Run("truncate_and_clear", func(t *testing.T) {
+		dst, _ := setup(t, 0)
+		before, _ := dst.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_MTIME | linux.STATX_CTIME})
+		if err := dst.Impl().(*regularFileFD).TruncateAndClearLowerRedirect(); err != nil {
+			t.Fatalf("TruncateAndClearLowerRedirect: %v", err)
+		}
+		if red := dst.VirtualDentry().Dentry().Impl().(*dentry).LowerRedirect(); red != "" {
+			t.Fatalf("LowerRedirect = %q, want empty", red)
+		}
+		after, _ := dst.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_MTIME | linux.STATX_CTIME | linux.STATX_SIZE})
+		if after.Size != 0 || after.Mtime.ToNsec() <= before.Mtime.ToNsec() {
+			t.Fatalf("after truncate: size=%d mtime=%v (before=%v)", after.Size, after.Mtime, before.Mtime)
+		}
+	})
+}
+
 // BenchmarkDiskBackedWrite measures overwrites of populated pages of a file in
 // a disk-backed MemoryFile. The writes are smaller than hostWriteThreshold, so
 // they are copied through the internal mappings of the MemoryFile.

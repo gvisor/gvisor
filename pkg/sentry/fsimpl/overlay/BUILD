@@ -93,6 +93,13 @@ declare_rwmutex(
 )
 
 declare_rwmutex(
+    name = "tar_rwmutex",
+    out = "tar_rwmutex.go",
+    package = "overlay",
+    prefix = "tar",
+)
+
+declare_rwmutex(
     name = "data_rwmutex",
     out = "data_rwmutex.go",
     nested_lock_names = [
@@ -146,6 +153,7 @@ go_library(
         "rename_rwmutex.go",
         "req_file_fd_mutex.go",
         "save_restore.go",
+        "tar_rwmutex.go",
     ],
     imports = [
         "gvisor.dev/gvisor/pkg/sentry/checkpoint",

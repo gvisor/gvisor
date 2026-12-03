@@ -27,8 +27,31 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
+const (
+	copiedUpNone uint32 = iota
+	copiedUpFull        // == 1, matching legacy copiedUp == 1
+	copiedUpMetacopy
+)
+
+// metacopyFile is implemented by upper-layer regular file descriptions on
+// metacopy-enabled mounts (tmpfs).
+type metacopyFile interface {
+	SetLowerRedirect(redirect string)
+	TruncateAndClearLowerRedirect() error
+	FillDataFrom(ctx context.Context, src *vfs.FileDescription, sizeHint uint64) error
+}
+
 func (d *dentry) isCopiedUp() bool {
-	return d.copiedUp.Load() != 0
+	return d.copiedUp.Load() != copiedUpNone
+}
+
+func (d *dentry) isMetacopy() bool {
+	return d.copiedUp.Load() == copiedUpMetacopy
+}
+
+// isDataCopiedUp returns true if d's data is on the upper layer.
+func (d *dentry) isDataCopiedUp() bool {
+	return d.copiedUp.Load() == copiedUpFull
 }
 
 func (d *dentry) isOnLower() bool {
@@ -48,19 +71,22 @@ func (d *dentry) canBeCopiedUp() bool {
 }
 
 // copyUpLocked ensures that d exists on the upper layer, i.e. d.upperVD.Ok().
+// If fs.opts.Metacopy is true, a regular file's data stays on the lower layer.
 //
 // Preconditions: filesystem.renameMu must be locked.
 func (d *dentry) copyUpLocked(ctx context.Context) error {
-	return d.copyUpMaybeSyntheticMountpointLocked(ctx, false /* forSyntheticMountpoint */, false /* skipData */, false /* mayUnlockRenameMu */)
+	return d.doCopyUpLocked(ctx, false /* forSyntheticMountpoint */, true /* metacopy */, false /* skipData */, false /* mayUnlockRenameMu */)
 }
 
 // copyUpForTruncateLocked is copyUpLocked for an open with O_TRUNC, which
 // truncates the upper file right after copy-up, so regular file data is not
-// copied. Compare Linux's fs/overlayfs/copy_up.c:ovl_copy_up_flags().
+// copied. It returns true if it already truncated a metacopy upper file before
+// clearing the metacopy state. Compare Linux's
+// fs/overlayfs/copy_up.c:ovl_copy_up_flags().
 //
 // Preconditions: filesystem.renameMu must be locked.
-func (d *dentry) copyUpForTruncateLocked(ctx context.Context) error {
-	return d.copyUpMaybeSyntheticMountpointLocked(ctx, false /* forSyntheticMountpoint */, true /* skipData */, false /* mayUnlockRenameMu */)
+func (d *dentry) copyUpForTruncateLocked(ctx context.Context) (bool, error) {
+	return d.doCopyUpDataLocked(ctx, true /* skipData */, false /* mayUnlockRenameMu */)
 }
 
 // copyUpForWriteLocked is copyUpLocked for a write operation. It may
@@ -70,10 +96,37 @@ func (d *dentry) copyUpForTruncateLocked(ctx context.Context) error {
 // Preconditions: filesystem.renameMu must be locked for reading, and the
 // caller must hold a reference on d.
 func (d *dentry) copyUpForWriteLocked(ctx context.Context) error {
-	return d.copyUpMaybeSyntheticMountpointLocked(ctx, false /* forSyntheticMountpoint */, false /* skipData */, true /* mayUnlockRenameMu */)
+	_, err := d.doCopyUpDataLocked(ctx, false /* skipData */, true /* mayUnlockRenameMu */)
+	return err
 }
 
-func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSyntheticMountpoint, skipData, mayUnlockRenameMu bool) error {
+// copyUpForSetStatLocked is copyUpForWriteLocked for a setattr with opts,
+// which needs regular file data on the upper layer only to truncate.
+//
+// Preconditions: filesystem.renameMu must be locked for reading, and the
+// caller must hold a reference on d.
+func (d *dentry) copyUpForSetStatLocked(ctx context.Context, opts *vfs.SetStatOptions) error {
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		if opts.Stat.Size == 0 {
+			_, err := d.copyUpForTruncateLocked(ctx)
+			return err
+		}
+		return d.copyUpForWriteLocked(ctx)
+	}
+	return d.doCopyUpLocked(ctx, false /* forSyntheticMountpoint */, true /* metacopy */, false /* skipData */, true /* mayUnlockRenameMu */)
+}
+
+// doCopyUpLocked creates d on the upper layer if it is not there already. A
+// regular file's data is copied with it unless skipData is true, or metacopy
+// and fs.opts.Metacopy are true, in which case the data stays on the lower
+// layer. forSyntheticMountpoint is passed to the upper layer when creating
+// directories. If mayUnlockRenameMu is true, filesystem.renameMu may be
+// temporarily unlocked while copying data.
+//
+// Preconditions: filesystem.renameMu must be locked. If mayUnlockRenameMu is
+// true, filesystem.renameMu must be locked for reading, and the caller must
+// hold a reference on d.
+func (d *dentry) doCopyUpLocked(ctx context.Context, forSyntheticMountpoint, metacopy, skipData, mayUnlockRenameMu bool) error {
 	// Fast path.
 	if d.isCopiedUp() {
 		return nil
@@ -93,7 +146,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		// d is a filesystem root with no upper layer.
 		return linuxerr.EROFS
 	}
-	if err := parent.copyUpMaybeSyntheticMountpointLocked(ctx, forSyntheticMountpoint, false /* skipData */, false /* mayUnlockRenameMu */); err != nil {
+	if err := parent.doCopyUpLocked(ctx, forSyntheticMountpoint, false /* metacopy */, false /* skipData */, false /* mayUnlockRenameMu */); err != nil {
 		return err
 	}
 
@@ -123,7 +176,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 	const timestampsMask = linux.STATX_ATIME | linux.STATX_MTIME
 	oldStat, err := vfsObj.StatAt(ctx, d.fs.creds, &oldpop, &vfs.StatOptions{
-		Mask: timestampsMask,
+		Mask: timestampsMask | linux.STATX_SIZE,
 	})
 	if err != nil {
 		return err
@@ -131,6 +184,17 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 
 	// Perform copy-up.
 	ftype := d.mode.Load() & linux.S_IFMT
+	isRegularFile := ftype == linux.S_IFREG
+	bigEnough := d.fs.opts.MetacopyMinSize == 0 || (oldStat.Mask&linux.STATX_SIZE != 0 && oldStat.Size >= d.fs.opts.MetacopyMinSize)
+	metacopy = metacopy && d.fs.opts.Metacopy && isRegularFile && bigEnough
+	var redirect string
+	if metacopy {
+		var err error
+		redirect, err = vfsObj.PathnameReachable(ctx, d.fs.opts.LowerRoots[0], d.lowerVDs[0])
+		if err != nil {
+			metacopy = false
+		}
+	}
 	newpop := vfs.PathOperation{
 		Root:  parent.upperVD,
 		Start: parent.upperVD,
@@ -155,23 +219,32 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 	switch ftype {
 	case linux.S_IFREG:
-		oldFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &oldpop, &vfs.OpenOptions{
-			Flags: linux.O_RDONLY,
-		})
-		if err != nil {
-			return err
+		openMode := linux.FileMode(d.mode.RacyLoad() &^ linux.S_IFMT)
+		if metacopy {
+			// Serialize initial metacopy creation with TarUpperLayer so live
+			// tar export never observes an uninitialized or root-owned file.
+			d.fs.tarMu.RLock()
+			defer d.fs.tarMu.RUnlock()
+			openMode = 0
 		}
-		defer oldFD.DecRef(ctx)
 		newFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &newpop, &vfs.OpenOptions{
 			Flags: linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL,
 			// d.mode can be read because d.copyMu is locked.
-			Mode: linux.FileMode(d.mode.RacyLoad() &^ linux.S_IFMT),
+			Mode: openMode,
 		})
 		if err != nil {
 			return err
 		}
 		defer newFD.DecRef(ctx)
-		if !skipData {
+		if !metacopy && !skipData {
+			oldFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &oldpop, &vfs.OpenOptions{
+				Flags: linux.O_RDONLY,
+			})
+			if err != nil {
+				cleanupUndoCopyUp()
+				return err
+			}
+			defer oldFD.DecRef(ctx)
 			// While copying data, free renameMu.
 			if mayUnlockRenameMu {
 				d.fs.renameMu.NestedRUnlock(d.fs.renameLockIndex())
@@ -182,7 +255,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 				return err
 			}
 		}
-		if d.wrappedMappable != nil {
+		if d.wrappedMappable != nil && !metacopy {
 			// We may have memory mappings of the file on the lower layer.
 			// Switch to mapping the file on the upper layer instead.
 			mmapOpts = &memmap.MMapOpts{
@@ -225,6 +298,9 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		} else {
 			cleanupUndoCopyUp()
 			return err
+		}
+		if metacopy {
+			newFD.Impl().(metacopyFile).SetLowerRedirect(redirect)
 		}
 		d.upperVD = newFD.VirtualDentry()
 		d.upperVD.IncRef()
@@ -385,14 +461,19 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.devMinor.Store(upperStat.DevMinor)
 		d.ino.Store(upperStat.Ino)
 
-		// Lower level dentries for non-directories are no longer accessible from
-		// the overlayfs anymore after copyup. Ask filesystems to release their
-		// resources whenever possible.
-		for _, lowerDentry := range d.lowerVDs {
-			lowerDentry.Dentry().MarkEvictable()
+		if !metacopy {
+			d.markLowerEvictable()
 		}
 	}
 
+	return d.finishCopyUpLocked(ctx, mmapOpts, metacopy, skipData, true /* initial */)
+}
+
+// finishCopyUpLocked migrates memory mappings of d's lower layer file to
+// mmapOpts.Mappable (if set) and publishes d's copy-up state.
+//
+// Preconditions: d.copyMu must be locked for writing.
+func (d *dentry) finishCopyUpLocked(ctx context.Context, mmapOpts *memmap.MMapOpts, metacopy, skipData, initial bool) error {
 	if mmapOpts != nil && mmapOpts.Mappable != nil {
 		mapsIdx := d.mapsLockIndex()
 		d.mapsMu.NestedLock(mapsIdx)
@@ -453,15 +534,122 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.lowerMappings.RemoveAll()
 	}
 
+	targetState := copiedUpFull
+	if metacopy {
+		targetState = copiedUpMetacopy
+	}
+	if !initial {
+		d.copiedUp.Store(targetState)
+		d.markLowerEvictable()
+		return nil
+	}
 	// Marking d copied up makes LandlockSlot return the upper file's slot.
 	// The file keeps its Landlock object: the upper file's slot holds it
 	// before d is marked copied up, atomically with object creation.
 	lowerSlot := d.cachedLandlockSlot(&d.landlockLower, d.lowerVDs[0], d.landlockLinked)
 	upperSlot := d.cachedLandlockSlot(&d.landlockUpper, d.upperVD, false /* byName */)
 	d.fs.vfsfs.ShareLandlockObject(lowerSlot, upperSlot, func() {
-		d.copiedUp.Store(1)
+		d.copiedUp.Store(targetState)
 	})
 	return nil
+}
+
+// markLowerEvictable frees lower dentry cache when a lower file's data is
+// copied up. Does not apply to metacopy!
+func (d *dentry) markLowerEvictable() {
+	for _, lowerDentry := range d.lowerVDs {
+		lowerDentry.Dentry().MarkEvictable()
+	}
+}
+
+// doCopyUpDataLocked ensures d and its regular file data are on the upper
+// layer, or drops its data if skipData is true (returning truncated=true if
+// this call truncated a metacopy upper file). If mayUnlockRenameMu is true,
+// filesystem.renameMu may be temporarily unlocked while copying data. Compare
+// Linux's fs/overlayfs/copy_up.c:ovl_copy_up_meta_inode_data().
+//
+// Preconditions: filesystem.renameMu must be locked. If mayUnlockRenameMu is
+// true, filesystem.renameMu must be locked for reading, and the caller must
+// hold a reference on d.
+func (d *dentry) doCopyUpDataLocked(ctx context.Context, skipData, mayUnlockRenameMu bool) (bool, error) {
+	if err := d.doCopyUpLocked(ctx, false /* forSyntheticMountpoint */, false /* metacopy */, skipData, mayUnlockRenameMu); err != nil {
+		return false, err
+	}
+	if !d.isMetacopy() {
+		return false, nil
+	}
+	ctx = auth.ContextWithCredentials(ctx, d.fs.creds)
+	d.copyMu.Lock()
+	renameMuUnlocked := false
+	defer func() {
+		d.copyMu.Unlock()
+		if renameMuUnlocked {
+			d.fs.renameMu.NestedRLock(d.fs.renameLockIndex())
+		}
+	}()
+	if !d.isMetacopy() {
+		// Raced with another call to d.doCopyUpDataLocked().
+		return false, nil
+	}
+
+	vfsObj := d.fs.vfsfs.VirtualFilesystem()
+	upperPop := vfs.PathOperation{
+		Root:  d.upperVD,
+		Start: d.upperVD,
+	}
+	upperFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &upperPop, &vfs.OpenOptions{
+		Flags: linux.O_WRONLY,
+	})
+	if err != nil {
+		return false, err
+	}
+	defer upperFD.DecRef(ctx)
+	mf := upperFD.Impl().(metacopyFile)
+	if skipData {
+		if err := mf.TruncateAndClearLowerRedirect(); err != nil {
+			return false, err
+		}
+	} else {
+		lowerFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &vfs.PathOperation{
+			Root:  d.lowerVDs[0],
+			Start: d.lowerVDs[0],
+		}, &vfs.OpenOptions{
+			Flags: linux.O_RDONLY,
+		})
+		if err != nil {
+			return false, err
+		}
+		defer lowerFD.DecRef(ctx)
+		var sizeHint uint64
+		if st, err := lowerFD.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_SIZE}); err == nil && st.Mask&linux.STATX_SIZE != 0 {
+			sizeHint = st.Size
+		}
+		if mayUnlockRenameMu {
+			d.fs.renameMu.NestedRUnlock(d.fs.renameLockIndex())
+			renameMuUnlocked = true
+		}
+		if err := mf.FillDataFrom(ctx, lowerFD, sizeHint); err != nil {
+			return false, err
+		}
+	}
+
+	var mmapOpts *memmap.MMapOpts
+	if d.wrappedMappable != nil {
+		mmapOpts = &memmap.MMapOpts{
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := upperFD.ConfigureMMap(ctx, mmapOpts); err != nil {
+			return false, err
+		}
+		if mmapOpts.MappingIdentity != nil {
+			mmapOpts.MappingIdentity.DecRef(ctx)
+		}
+	}
+	if err := d.finishCopyUpLocked(ctx, mmapOpts, false /* metacopy */, skipData, false /* initial */); err != nil {
+		return false, err
+	}
+	return skipData, nil
 }
 
 // mustCopyXattr returns true if a copy-up failure on the given xattr must

@@ -110,6 +110,13 @@ type regularFile struct {
 	// Readers that do not require consistency (like Stat) may read the
 	// value atomically without holding either lock.
 	size atomicbitops.Uint64
+
+	// lowerRedirect is an optional overlay-private lower-layer pathname holding
+	// this file's data while it is a metacopy placeholder. Empty for ordinary
+	// tmpfs files. Protected by inode.mu.
+	//
+	// +checklocks:inode.mu
+	lowerRedirect string
 }
 
 // newRegularFile creates a new regular file.
@@ -668,6 +675,97 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	f.inode.xattrs.KillPriv()
 	putRegularFileReadWriter(rw)
 	return n, n + offset, err
+}
+
+// SetLowerRedirect records the lower-layer pathname backing this metacopy
+// placeholder.
+func (fd *regularFileFD) SetLowerRedirect(redirect string) {
+	f := fd.inode().impl.(*regularFile)
+	f.inode.mu.Lock()
+	f.lowerRedirect = redirect
+	f.inode.mu.Unlock()
+}
+
+// TruncateAndClearLowerRedirect truncates fd to 0, updates mtime/ctime, and
+// clears its lowerRedirect atomically under inode.mu.
+func (fd *regularFileFD) TruncateAndClearLowerRedirect() error {
+	mnt := fd.vfsfd.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+
+	f := fd.inode().impl.(*regularFile)
+	f.inode.mu.Lock()
+	defer f.inode.mu.Unlock()
+	if err := f.truncateNoTimeUpdateLocked(0); err != nil {
+		return err
+	}
+	f.inode.touchCMtimeLocked()
+	f.lowerRedirect = ""
+	return nil
+}
+
+// FillDataFrom copies data from src into fd without updating inode metadata
+// (timestamps, set-ID bits, or capabilities) and clears its lowerRedirect
+// atomically on completion. On error, all allocated pages are discarded and
+// size is reset to 0 while preserving metadata and lowerRedirect.
+func (fd *regularFileFD) FillDataFrom(ctx context.Context, src *vfs.FileDescription, sizeHint uint64) error {
+	mnt := fd.vfsfd.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+
+	f := fd.inode().impl.(*regularFile)
+	discard := func() {
+		f.inode.mu.Lock()
+		defer f.inode.mu.Unlock()
+		if f.size.RacyLoad() > 0 {
+			_ = f.truncateNoTimeUpdateLocked(0)
+		}
+		// A failed first write can leave allocated ranges in f.data while
+		// f.size is still 0, which truncateNoTimeUpdateLocked(0) skips.
+		f.dataMu.Lock()
+		decPages := f.data.Truncate(0, f.inode.fs.mf)
+		f.dataMu.Unlock()
+		f.inode.fs.unaccountPages(decPages)
+	}
+
+	bufSize := min(max(sizeHint, uint64(hostarch.PageSize)), 128*1024)
+	buf := usermem.BytesIOSequence(make([]byte, bufSize))
+	var off int64
+	for {
+		readN, readErr := src.Read(ctx, buf, vfs.ReadOptions{})
+		if readErr != nil && readErr != io.EOF {
+			discard()
+			return readErr
+		}
+		chunk := buf.TakeFirst64(readN)
+		for chunk.NumBytes() != 0 {
+			f.inode.mu.Lock()
+			rw := getRegularFileReadWriter(f, off, pgalloc.MemoryCgroupIDFromContext(ctx))
+			writeN, writeErr := chunk.CopyInTo(ctx, rw)
+			putRegularFileReadWriter(rw)
+			f.inode.mu.Unlock()
+			off += writeN
+			chunk = chunk.DropFirst64(writeN)
+			if writeErr != nil {
+				discard()
+				return writeErr
+			}
+			if writeN == 0 {
+				discard()
+				return io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			f.inode.mu.Lock()
+			f.lowerRedirect = ""
+			f.inode.mu.Unlock()
+			return nil
+		}
+	}
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.
