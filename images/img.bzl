@@ -4,7 +4,13 @@ load("@rules_img//img:image.bzl", "image_manifest")
 load("@rules_img//img:layer.bzl", "file_metadata", "image_layer")
 load("@rules_img//img:load.bzl", "image_load")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files")
+load("@with_cfg.bzl//:with_cfg.bzl", "with_cfg")
 load("//tools:defs.bzl", "pkg_tar")
+
+optimized_files, _optimized_files_transition = with_cfg(native.filegroup).extend(
+    "copt",
+    ["-O2"],
+).build()
 
 def image_outputs(name, image, image_name):
     """Exposes a Docker-save archive and Make's content-addressed context.
