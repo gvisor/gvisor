@@ -38,6 +38,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/abi/linux/errno"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/eventchannel"
@@ -465,6 +466,11 @@ type sock struct {
 	//
 	// +checklocks:readMu
 	sockOptInq bool
+
+	// udpGSOSize corresponds to UDP_SEGMENT. It is the payload size of each
+	// datagram a write is split into when the write carries no UDP_SEGMENT
+	// control message, and zero sends each write as one datagram.
+	udpGSOSize atomicbitops.Uint32
 }
 
 var _ = socket.Socket(&sock{})
@@ -592,7 +598,10 @@ func (s *sock) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Write
 		n, err = s.Endpoint.Write(&s.readWriter, tcpip.WriteOptions{})
 		s.mu.Unlock()
 	default:
-		n, err = s.Endpoint.Write(src.Reader(ctx), tcpip.WriteOptions{})
+		writeOpts := tcpip.WriteOptions{
+			ControlMessages: tcpip.SendableControlMessages{GSOSize: uint16(s.udpGSOSize.Load())},
+		}
+		n, err = s.Endpoint.Write(src.Reader(ctx), writeOpts)
 	}
 	if _, ok := err.(*tcpip.ErrWouldBlock); ok {
 		return 0, linuxerr.ErrWouldBlock
@@ -708,7 +717,15 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 
 	case linux.SOL_PACKET:
 		return s.getSockOptPacket(t, s.Endpoint, name, outPtr, outLen)
-	case linux.SOL_UDP, linux.SOL_RAW:
+
+	case linux.SOL_UDP:
+		if name == linux.UDP_SEGMENT && s.isUDP() {
+			// Copy out at most outLen bytes of the value, as
+			// udp_lib_getsockopt() does.
+			return truncateInt32Result(primitive.Int32(s.udpGSOSize.Load()), outLen)
+		}
+
+	case linux.SOL_RAW:
 		// Not supported.
 	}
 
@@ -767,11 +784,34 @@ func (s *sock) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) *s
 	case linux.SOL_PACKET:
 		return s.setSockOptPacket(t, s.Endpoint, name, optVal)
 
-	case linux.SOL_UDP, linux.SOL_RAW:
+	case linux.SOL_UDP:
+		// Only UDP sockets have SOL_UDP options.
+		if !s.isUDP() {
+			return syserr.ErrProtocolNotAvailable
+		}
+		if name == linux.UDP_SEGMENT {
+			if len(optVal) < sizeOfInt32 {
+				return syserr.ErrInvalidArgument
+			}
+			v := int32(hostarch.ByteOrder.Uint32(optVal))
+			if v < 0 || v > math.MaxUint16 {
+				return syserr.ErrInvalidArgument
+			}
+			s.udpGSOSize.Store(uint32(v))
+			return nil
+		}
+
+	case linux.SOL_RAW:
 		// Not supported.
 	}
 
 	return nil
+}
+
+// isUDP reports whether the socket is an IPv4 or IPv6 UDP socket.
+func (s *sock) isUDP() bool {
+	return (s.family == linux.AF_INET || s.family == linux.AF_INET6) &&
+		s.skType == linux.SOCK_DGRAM && s.protocol == linux.IPPROTO_UDP
 }
 
 // minSockAddrLen returns the minimum length in bytes of a socket address for
@@ -3246,11 +3286,16 @@ func (s *sock) netstackToLinuxControlMessages(cm tcpip.ReceivableControlMessages
 }
 
 func (s *sock) linuxToNetstackControlMessages(cm socket.ControlMessages) tcpip.SendableControlMessages {
+	gsoSize := uint16(s.udpGSOSize.Load())
+	if cm.IP.HasGSOSize {
+		gsoSize = cm.IP.GSOSize
+	}
 	return tcpip.SendableControlMessages{
 		HasTTL:      cm.IP.HasTTL,
 		TTL:         uint8(cm.IP.TTL),
 		HasHopLimit: cm.IP.HasHopLimit,
 		HopLimit:    uint8(cm.IP.HopLimit),
+		GSOSize:     gsoSize,
 	}
 }
 
@@ -3275,25 +3320,19 @@ func (s *sock) dequeueErr() *tcpip.SockError {
 	}
 
 	// Update socket error to reflect ICMP errors in queue.
-	if nextErr := so.PeekErr(); nextErr != nil && nextErr.Cause.Origin().IsICMPErr() {
+	nextErr := so.PeekErr()
+	if nextErr != nil && nextErr.Cause.Origin().IsICMPErr() {
 		so.SetLastError(nextErr.Err)
 	} else if err.Cause.Origin().IsICMPErr() {
 		so.SetLastError(nil)
 	}
-	return err
-}
-
-// addrFamilyFromNetProto returns the address family identifier for the given
-// network protocol.
-func addrFamilyFromNetProto(net tcpip.NetworkProtocolNumber) int {
-	switch net {
-	case header.IPv4ProtocolNumber:
-		return linux.AF_INET
-	case header.IPv6ProtocolNumber:
-		return linux.AF_INET6
-	default:
-		panic(fmt.Sprintf("invalid net proto for addr family inference: %d", net))
+	// Notify EventErr while the queue holds another error, as
+	// sock_dequeue_err_skb() calls sk_error_report(), so that an
+	// edge-triggered epoll reports the error that remains.
+	if nextErr != nil {
+		s.Queue.Notify(waiter.EventErr)
 	}
+	return err
 }
 
 // recvErr handles MSG_ERRQUEUE for recvmsg(2).
@@ -3317,7 +3356,9 @@ func (s *sock) recvErr(t *kernel.Task, dst usermem.IOSequence) (int, int, linux.
 
 	// The original destination address of the datagram that caused the error is
 	// supplied via msg_name.  -- recvmsg(2)
-	dstAddr, dstAddrLen := socket.ConvertAddress(addrFamilyFromNetProto(sockErr.NetProto), sockErr.Dst)
+	// An AF_INET6 socket gets a v4-mapped address for an IPv4 error, as
+	// ipv6_recv_error() gives it.
+	dstAddr, dstAddrLen := socket.ConvertAddress(s.family, sockErr.Dst)
 	cmgs := socket.ControlMessages{IP: socket.NewIPControlMessages(s.family, tcpip.ReceivableControlMessages{SockErr: sockErr})}
 	return n, msgFlags, dstAddr, dstAddrLen, cmgs, syserr.FromError(err)
 }

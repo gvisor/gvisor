@@ -82,8 +82,10 @@ func errOriginToLinux(origin tcpip.SockErrOrigin) uint8 {
 }
 
 // sockErrCmsgToLinux converts SockError control message from tcpip format to
-// Linux format.
-func sockErrCmsgToLinux(sockErr *tcpip.SockError) linux.SockErrCMsg {
+// Linux format for a socket of the given family. An AF_INET6 socket gets an
+// IPV6_RECVERR message even for an IPv4 error, with a v4-mapped offender, as
+// ipv6_recv_error() builds it.
+func sockErrCmsgToLinux(family int, sockErr *tcpip.SockError) linux.SockErrCMsg {
 	if sockErr == nil {
 		return nil
 	}
@@ -96,15 +98,15 @@ func sockErrCmsgToLinux(sockErr *tcpip.SockError) linux.SockErrCMsg {
 		Info:   sockErr.Cause.Info(),
 	}
 
-	switch sockErr.NetProto {
-	case header.IPv4ProtocolNumber:
+	switch family {
+	case linux.AF_INET:
 		errMsg := &linux.SockErrCMsgIPv4{SockExtendedErr: ee}
 		if len(sockErr.Offender.Addr.AsSlice()) > 0 {
 			addr, _ := ConvertAddress(linux.AF_INET, sockErr.Offender)
 			errMsg.Offender = *addr.(*linux.SockAddrInet)
 		}
 		return errMsg
-	case header.IPv6ProtocolNumber:
+	case linux.AF_INET6:
 		errMsg := &linux.SockErrCMsgIPv6{SockExtendedErr: ee}
 		if len(sockErr.Offender.Addr.AsSlice()) > 0 {
 			addr, _ := ConvertAddress(linux.AF_INET6, sockErr.Offender)
@@ -112,7 +114,7 @@ func sockErrCmsgToLinux(sockErr *tcpip.SockError) linux.SockErrCMsg {
 		}
 		return errMsg
 	default:
-		panic(fmt.Sprintf("invalid net proto for creating SockErrCMsg: %d", sockErr.NetProto))
+		panic(fmt.Sprintf("invalid family for creating SockErrCMsg: %d", family))
 	}
 }
 
@@ -140,7 +142,7 @@ func NewIPControlMessages(family int, cmgs tcpip.ReceivableControlMessages) IPCo
 		PacketInfo:         packetInfoToLinux(cmgs.PacketInfo),
 		HasIPv6PacketInfo:  cmgs.HasIPv6PacketInfo,
 		OriginalDstAddress: orgDstAddr,
-		SockErr:            sockErrCmsgToLinux(cmgs.SockErr),
+		SockErr:            sockErrCmsgToLinux(family, cmgs.SockErr),
 	}
 
 	if cm.HasIPv6PacketInfo {
@@ -210,6 +212,12 @@ type IPControlMessages struct {
 
 	// SockErr is the dequeued socket error on recvmsg(MSG_ERRQUEUE).
 	SockErr linux.SockErrCMsg
+
+	// HasGSOSize indicates whether GSOSize is set.
+	HasGSOSize bool
+
+	// GSOSize is the UDP_SEGMENT size of a UDP write.
+	GSOSize uint16
 }
 
 // Release releases Unix domain socket credentials and rights.

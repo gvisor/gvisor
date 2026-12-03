@@ -232,6 +232,7 @@ func (e *endpoint) closeLocked() {
 		p.pkt.DecRef()
 	}
 	e.rcvMu.Unlock()
+	e.ops.CloseErrQueue()
 
 	e.net.Shutdown()
 	e.net.Close()
@@ -409,6 +410,9 @@ func (e *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	n, err := e.write(p, opts)
 	switch err.(type) {
 	case nil:
+		// A UDP_SEGMENT write counts as one datagram, as Linux counts the
+		// GSO packet that it builds for the write.
+		e.stack.Stats().UDP.PacketsSent.Increment()
 		e.stats.PacketsSent.Increment()
 	case *tcpip.ErrMessageTooLong, *tcpip.ErrInvalidOptionValue:
 		e.stats.WriteErrors.InvalidArgs.Increment()
@@ -446,6 +450,10 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 
 	dst, connected := e.net.GetRemoteAddress()
 	dst.Port = e.remotePort
+	var connectedPort uint16
+	if connected {
+		connectedPort = e.remotePort
+	}
 	if opts.To != nil {
 		if opts.To.Port == 0 {
 			// Port 0 is an invalid port to send to.
@@ -462,21 +470,8 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 		return udpPacketInfo{}, err
 	}
 
-	if p.Len() > header.UDPMaximumPacketSize {
-		// Native linux behaviour differs for IPv4 and IPv6 packets; IPv4 packet
-		// errors aren't report to the error queue at all.
-		if ctx.PacketInfo().NetProto == header.IPv6ProtocolNumber {
-			so := e.SocketOptions()
-			if so.GetIPv6RecvError() {
-				so.QueueLocalErr(
-					&tcpip.ErrMessageTooLong{},
-					e.net.NetProto(),
-					uint32(p.Len()),
-					dst,
-					nil,
-				)
-			}
-		}
+	if p.Len() > maxWriteSize(&ctx) {
+		e.queueMessageTooLong(&ctx, dst, connectedPort, p.Len(), opts.ControlMessages.GSOSize)
 		ctx.Release()
 		return udpPacketInfo{}, &tcpip.ErrMessageTooLong{}
 	}
@@ -485,6 +480,7 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 		ctx:        ctx,
 		localPort:  e.localPort,
 		remotePort: dst.Port,
+		noChecksum: e.ops.GetNoChecksum(),
 	}, nil
 }
 
@@ -509,12 +505,134 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 
 	dataSz := p.Len()
 	pktInfo := udpInfo.ctx.PacketInfo()
+	if gsoSize := int(opts.ControlMessages.GSOSize); gsoSize > 0 {
+		if err := checkGSO(&udpInfo.ctx, pktInfo, udpInfo.noChecksum, dataSz, gsoSize); err != nil {
+			return 0, err
+		}
+		if dataSz > gsoSize {
+			return e.writeSegments(udpInfo, pktInfo, p, gsoSize)
+		}
+	}
 	pkt, err := udpInfo.ctx.TryNewPacketBufferFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), p)
 	if err != nil {
 		return 0, err
 	}
 	defer pkt.DecRef()
+	if err := e.sendPacket(udpInfo, pktInfo, pkt); err != nil {
+		return 0, err
+	}
+	return int64(dataSz), nil
+}
 
+// maxWriteSize returns the largest write whose datagram, with its UDP header
+// and any experiment option header, fits in one packet of ctx's network
+// protocol. An IPv4 packet's total length counts its IPv4 header, and an IPv6
+// packet's payload length does not count its IPv6 header.
+func maxWriteSize(ctx *network.WriteContext) int {
+	size := math.MaxUint16 - header.UDPMinimumSize - ctx.ExperimentHeaderLength()
+	if ctx.PacketInfo().NetProto == header.IPv4ProtocolNumber {
+		size -= header.IPv4MinimumSize
+	}
+	return size
+}
+
+// queueMessageTooLong queues the local EMSGSIZE error that Linux queues when
+// IP_RECVERR or IPV6_RECVERR is set and a write of dataSz bytes does not fit
+// in one packet. The error reports the largest packet the write could have
+// used, less any experiment option header, as Linux leaves out IP options and
+// IPv6 extension headers. That packet is the largest IP packet for a
+// UDP_SEGMENT write, and otherwise the route MTU capped at the largest IP
+// packet. The error carries the destination address that ctx's route
+// resolves, such as the loopback address for a wildcard dst, as Linux takes it
+// from the flow. An IPv4 error carries connectedPort, which is 0 on an
+// unconnected socket, as ip_local_error() takes inet_dport, and an IPv6 error
+// carries the port of dst as ipv6_local_error() does. Like Linux, it queues
+// nothing for an IPv4 write larger than 0xffff bytes, which udp_sendmsg()
+// refuses before building a packet. It notifies EventErr when it queues the
+// error.
+func (e *endpoint) queueMessageTooLong(ctx *network.WriteContext, dst tcpip.FullAddress, connectedPort uint16, dataSz int, gsoSize uint16) {
+	pktInfo := ctx.PacketInfo()
+	netProto := pktInfo.NetProto
+	dst.Addr = pktInfo.RemoteAddress
+	var recvErr bool
+	var netHeaderSize, maxPacketSize uint32
+	switch netProto {
+	case header.IPv4ProtocolNumber:
+		if dataSz > math.MaxUint16 {
+			return
+		}
+		recvErr = e.ops.GetIPv4RecvError()
+		netHeaderSize = header.IPv4MinimumSize
+		maxPacketSize = math.MaxUint16
+		dst.Port = connectedPort
+	case header.IPv6ProtocolNumber:
+		recvErr = e.ops.GetIPv6RecvError()
+		netHeaderSize = header.IPv6MinimumSize
+		maxPacketSize = math.MaxUint16 + header.IPv6MinimumSize
+	}
+	if !recvErr {
+		return
+	}
+	packetSize := min(ctx.MTU()+netHeaderSize, maxPacketSize)
+	if gsoSize != 0 {
+		packetSize = maxPacketSize
+	}
+	info := packetSize - uint32(ctx.ExperimentHeaderLength())
+	if e.ops.QueueLocalErr(&tcpip.ErrMessageTooLong{}, netProto, info, dst, nil) {
+		e.waiterQueue.Notify(waiter.EventErr)
+	}
+}
+
+// checkGSO checks a UDP_SEGMENT write of dataSz bytes in gsoSize segments as
+// Linux does, where noChecksum is the SO_NO_CHECK value that the write is sent
+// with. It returns ErrMessageTooLong when a segment with its UDP header and
+// any experiment option header exceeds the route MTU, which already leaves
+// out the IP header. It returns ErrInvalidOptionValue when the write needs
+// more than maxGSOSegments segments or, over IPv4, noChecksum is set.
+func checkGSO(ctx *network.WriteContext, pktInfo network.WritePacketInfo, noChecksum bool, dataSz, gsoSize int) tcpip.Error {
+	if ctx.ExperimentHeaderLength()+header.UDPMinimumSize+min(dataSz, gsoSize) > int(ctx.MTU()) {
+		return &tcpip.ErrMessageTooLong{}
+	}
+	if dataSz > gsoSize*maxGSOSegments {
+		return &tcpip.ErrInvalidOptionValue{}
+	}
+	if pktInfo.NetProto == header.IPv4ProtocolNumber && noChecksum {
+		return &tcpip.ErrInvalidOptionValue{}
+	}
+	return nil
+}
+
+// writeSegments sends the payload as datagrams of gsoSize bytes, the last
+// holding what remains, and returns the payload size. It stops at the first
+// datagram the network layer refuses and returns that error, after the
+// datagrams before it have left. It returns ErrNoBufferSpace in place of
+// ErrWouldBlock, since the payload is already read and a retry would send
+// nothing.
+func (e *endpoint) writeSegments(udpInfo udpPacketInfo, pktInfo network.WritePacketInfo, p tcpip.Payloader, gsoSize int) (int64, tcpip.Error) {
+	dataSz := p.Len()
+	pkts, err := udpInfo.ctx.TryNewPacketBuffersFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), p, gsoSize)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		for _, pkt := range pkts {
+			pkt.DecRef()
+		}
+	}()
+	for _, pkt := range pkts {
+		if err := e.sendPacket(udpInfo, pktInfo, pkt); err != nil {
+			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+				return 0, &tcpip.ErrNoBufferSpace{}
+			}
+			return 0, err
+		}
+	}
+	return int64(dataSz), nil
+}
+
+// sendPacket adds the UDP header to a packet holding one datagram's payload
+// and writes it to the network layer.
+func (e *endpoint) sendPacket(udpInfo udpPacketInfo, pktInfo network.WritePacketInfo, pkt *stack.PacketBuffer) tcpip.Error {
 	// Initialize the UDP header.
 	udp := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
 	pkt.TransportProtocolNumber = ProtocolNumber
@@ -531,7 +649,7 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	// transmitter skipped the checksum generation (RFC768).
 	// On IPv6, UDP checksum is not optional (RFC2460 Section 8.1).
 	if pktInfo.RequiresTXTransportChecksum &&
-		(!e.ops.GetNoChecksum() || pktInfo.NetProto == header.IPv6ProtocolNumber) {
+		(!udpInfo.noChecksum || pktInfo.NetProto == header.IPv6ProtocolNumber) {
 		xsum := udp.CalculateChecksum(checksum.Combine(
 			header.PseudoHeaderChecksum(ProtocolNumber, pktInfo.LocalAddress, pktInfo.RemoteAddress, length),
 			pkt.Data().Checksum(),
@@ -562,12 +680,9 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	}
 	if err := udpInfo.ctx.WritePacket(pkt, false /* headerIncluded */); err != nil {
 		e.stack.Stats().UDP.PacketSendErrors.Increment()
-		return 0, err
+		return err
 	}
-
-	// Track count of packets sent.
-	e.stack.Stats().UDP.PacketsSent.Increment()
-	return int64(dataSz), nil
+	return nil
 }
 
 // OnReuseAddressSet implements tcpip.SocketOptionsHandler.
@@ -600,6 +715,15 @@ func (e *endpoint) HasNIC(id int32) bool {
 	return e.stack.HasNIC(tcpip.NICID(id))
 }
 
+// ReceiveBufferUsed implements tcpip.SocketOptionsHandler.
+//
+// +checklocksexclude:e.rcvMu
+func (e *endpoint) ReceiveBufferUsed() int64 {
+	e.rcvMu.Lock()
+	defer e.rcvMu.Unlock()
+	return int64(e.rcvBufSize)
+}
+
 // SetSockOpt implements tcpip.Endpoint.
 func (e *endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 	return e.net.SetSockOpt(opt)
@@ -630,11 +754,19 @@ func (e *endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 	return e.net.GetSockOpt(opt)
 }
 
+// maxGSOSegments is the most datagrams one UDP_SEGMENT write may be split
+// into, Linux's UDP_MAX_SEGMENTS.
+const maxGSOSegments = 128
+
 // udpPacketInfo holds information needed to send a UDP packet.
 type udpPacketInfo struct {
 	ctx        network.WriteContext
 	localPort  uint16
 	remotePort uint16
+
+	// noChecksum is the SO_NO_CHECK value that every datagram of the write
+	// is checked and sent with.
+	noChecksum bool
 }
 
 // Disconnect implements tcpip.Endpoint.
@@ -971,7 +1103,9 @@ func (e *endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 	e.lastErrorMu.Lock()
 	hasError := e.lastError != nil
 	e.lastErrorMu.Unlock()
-	if hasError {
+	// A queued error also reports EventErr, as datagram_poll() reports
+	// EPOLLERR for a non-empty error queue.
+	if hasError || e.ops.ErrQueueSize() > 0 {
 		result |= waiter.EventErr
 	}
 	return result
@@ -1019,8 +1153,9 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 	}
 
 	rcvBufSize := e.ops.GetReceiveBufferSize()
-	// Drop the packet if our buffer is currently full.
-	if e.frozen || e.rcvBufSize >= int(rcvBufSize) {
+	// Drop the packet if our buffer is currently full. Queued errors share
+	// the buffer, as in Linux.
+	if e.frozen || int64(e.rcvBufSize)+e.ops.ErrQueueSize() >= rcvBufSize {
 		e.rcvMu.Unlock()
 		e.stack.Stats().UDP.ReceiveBufferErrors.Increment()
 		e.stats.ReceiveErrors.ReceiveBufferOverflow.Increment()

@@ -34,8 +34,11 @@
 #include <linux/errqueue.h>
 #include <linux/filter.h>
 #include <netinet/ip.h>
+#include <sys/epoll.h>
 #endif  // __linux__
+#include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/udp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -56,12 +59,20 @@
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
+
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
 
 namespace {
 
@@ -2086,6 +2097,1026 @@ TEST_P(UdpSocketTest, SetPMTUD) {
   EXPECT_THAT(
       setsockopt(bind_.get(), SOL_IP, IP_MTU_DISCOVER, &invalid, length),
       SyscallFails());
+}
+
+#ifdef __linux__
+// Reads the next error on fd's error queue without blocking. Returns EAGAIN or
+// EWOULDBLOCK when the queue is empty.
+PosixError DequeueError(int fd) {
+  char data[1];
+  struct iovec iov = {.iov_base = data, .iov_len = sizeof(data)};
+  char control[CMSG_SPACE(sizeof(sock_extended_err) +
+                          sizeof(struct sockaddr_in6))];
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      RetryEINTR(recvmsg)(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT));
+  return NoError();
+}
+
+// Returns whether err is the error of a non-blocking read with nothing to read.
+bool IsWouldBlock(const PosixError& err) {
+  return err.errno_value() == EAGAIN || err.errno_value() == EWOULDBLOCK;
+}
+
+// Reads every error queued on fd and returns how many there were. Returns any
+// error other than EAGAIN or EWOULDBLOCK that a read fails with.
+PosixErrorOr<int> ReadErrors(int fd) {
+  for (int n = 0;; n++) {
+    const PosixError err = DequeueError(fd);
+    if (IsWouldBlock(err)) {
+      return n;
+    }
+    RETURN_IF_ERRNO(err);
+  }
+}
+
+// Sets IP_RECVERR or IPV6_RECVERR, as fits family, on fd.
+PosixError SetRecvErr(int fd, int family) {
+  int one = 1;
+  RETURN_ERROR_IF_SYSCALL_FAIL(setsockopt(
+      fd, family == AF_INET ? SOL_IP : SOL_IPV6,
+      family == AF_INET ? IP_RECVERR : IPV6_RECVERR, &one, sizeof(one)));
+  return NoError();
+}
+
+// SmallReceiveBufferPair is an AF_INET6 UDP socket with a 4096-byte SO_RCVBUF
+// and IPV6_RECVERR set, and a peer. The two are connected to each other over
+// loopback. The error queue tests use IPv6, whose oversized writes queue an
+// EMSGSIZE error.
+struct SmallReceiveBufferPair {
+  FileDescriptor sock;
+  FileDescriptor peer;
+};
+
+// Returns a new SmallReceiveBufferPair.
+PosixErrorOr<SmallReceiveBufferPair> NewSmallReceiveBufferPair() {
+  SmallReceiveBufferPair p;
+  ASSIGN_OR_RETURN_ERRNO(p.sock, Socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP));
+  ASSIGN_OR_RETURN_ERRNO(p.peer, Socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP));
+  struct sockaddr_in6 sock_addr = {};
+  sock_addr.sin6_family = AF_INET6;
+  sock_addr.sin6_addr = in6addr_loopback;
+  struct sockaddr_in6 peer_addr = sock_addr;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      bind(p.sock.get(), AsSockAddr(&sock_addr), sizeof(sock_addr)));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      bind(p.peer.get(), AsSockAddr(&peer_addr), sizeof(peer_addr)));
+  socklen_t len = sizeof(sock_addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockname(p.sock.get(), AsSockAddr(&sock_addr), &len));
+  len = sizeof(peer_addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockname(p.peer.get(), AsSockAddr(&peer_addr), &len));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      connect(p.sock.get(), AsSockAddr(&peer_addr), sizeof(peer_addr)));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      connect(p.peer.get(), AsSockAddr(&sock_addr), sizeof(sock_addr)));
+  int rcvbuf = 4096;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      setsockopt(p.sock.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)));
+  RETURN_IF_ERRNO(SetRecvErr(p.sock.get(), AF_INET6));
+  return p;
+}
+
+// Makes count writes on p.sock too large for one IPv6 packet. Each queues an
+// EMSGSIZE error while the receive buffer has room.
+PosixError QueueOversizedWriteErrors(const SmallReceiveBufferPair& p,
+                                     int count) {
+  std::vector<char> data(65536);
+  for (int i = 0; i < count; i++) {
+    const ssize_t n = send(p.sock.get(), data.data(), data.size(), 0);
+    if (n >= 0) {
+      return PosixError(EINVAL, "oversized write succeeded");
+    }
+    if (errno != EMSGSIZE) {
+      return PosixError(errno, "oversized write did not fail with EMSGSIZE");
+    }
+  }
+  return NoError();
+}
+
+// Sends count datagrams of len bytes from p.peer to p.sock.
+PosixError SendDatagrams(const SmallReceiveBufferPair& p, int count,
+                         size_t len) {
+  std::vector<char> data(len);
+  for (int i = 0; i < count; i++) {
+    RETURN_ERROR_IF_SYSCALL_FAIL(send(p.peer.get(), data.data(), len, 0));
+  }
+  return NoError();
+}
+
+// Reads every datagram waiting on fd and returns how many there were. Returns
+// any error other than EAGAIN or EWOULDBLOCK that a read fails with.
+PosixErrorOr<int> ReadDatagrams(int fd) {
+  char buf[1];
+  for (int n = 0;; n++) {
+    if (RetryEINTR(recv)(fd, buf, sizeof(buf), MSG_DONTWAIT) >= 0) {
+      continue;
+    }
+    const PosixError err(errno, "recv");
+    if (IsWouldBlock(err)) {
+      return n;
+    }
+    return err;
+  }
+}
+
+// The error queue takes errors only while they fit in the receive buffer, as
+// sock_queue_err_skb() drops an error that would reach SO_RCVBUF, and has room
+// again once they are read.
+TEST(UdpErrorQueueTest, StopsAtTheReceiveBuffer) {
+  SmallReceiveBufferPair p =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  constexpr int kWrites = 1000;
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, kWrites));
+  const int queued = ASSERT_NO_ERRNO_AND_VALUE(ReadErrors(p.sock.get()));
+  EXPECT_GT(queued, 0);
+  EXPECT_LT(queued, kWrites);
+
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, 1));
+  EXPECT_NO_ERRNO(DequeueError(p.sock.get()));
+}
+
+// Received datagrams and queued errors share the receive buffer, as Linux
+// charges both to sk_rmem_alloc. Waiting datagrams leave room for fewer
+// errors than an empty receive queue.
+TEST(UdpErrorQueueTest, QueuedDatagramsLeaveLessRoomForErrors) {
+  SmallReceiveBufferPair empty =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(empty, 1000));
+  const int fit_beside_no_datagrams =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadErrors(empty.sock.get()));
+
+  SmallReceiveBufferPair full =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(SendDatagrams(full, 100, 1000));
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(full, 1000));
+  EXPECT_THAT(ReadErrors(full.sock.get()),
+              IsPosixErrorOkAndHolds(::testing::Lt(fit_beside_no_datagrams)));
+}
+
+// Received datagrams and queued errors share the receive buffer, as Linux
+// charges both to sk_rmem_alloc. Queued errors leave room for fewer datagrams
+// than an empty error queue.
+TEST(UdpErrorQueueTest, QueuedErrorsLeaveLessRoomForDatagrams) {
+  SmallReceiveBufferPair empty =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(SendDatagrams(empty, 100, 10));
+  const int fit_beside_no_errors =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadDatagrams(empty.sock.get()));
+
+  SmallReceiveBufferPair full =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(full, 1000));
+  ASSERT_NO_ERRNO(SendDatagrams(full, 100, 10));
+  EXPECT_THAT(ReadDatagrams(full.sock.get()),
+              IsPosixErrorOkAndHolds(::testing::Lt(fit_beside_no_errors)));
+}
+
+// Returns an AF_INET UDP socket with a 4096-byte SO_RCVBUF and IP_RECVERR set,
+// connected to a loopback port that no socket is bound to, so that each
+// datagram it sends draws an ICMP port unreachable error.
+PosixErrorOr<FileDescriptor> NewSmallReceiveBufferSocketToUnboundPort() {
+  FileDescriptor sock;
+  ASSIGN_OR_RETURN_ERRNO(sock, Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  {
+    FileDescriptor unbound;
+    ASSIGN_OR_RETURN_ERRNO(unbound, Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        bind(unbound.get(), AsSockAddr(&addr), sizeof(addr)));
+    socklen_t len = sizeof(addr);
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        getsockname(unbound.get(), AsSockAddr(&addr), &len));
+  }
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      connect(sock.get(), AsSockAddr(&addr), sizeof(addr)));
+  int rcvbuf = 4096;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      setsockopt(sock.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)));
+  RETURN_IF_ERRNO(SetRecvErr(sock.get(), AF_INET));
+  return sock;
+}
+
+// Sends count datagrams of len bytes on fd, which is connected to an unbound
+// port, and waits after each until its ICMP error sets SO_ERROR, which reading
+// SO_ERROR clears. Returns ETIMEDOUT when an error takes over 10 seconds.
+PosixError SendDrawingIcmpErrors(int fd, int count, size_t len) {
+  std::vector<char> data(len);
+  for (int i = 0; i < count; i++) {
+    RETURN_ERROR_IF_SYSCALL_FAIL(send(fd, data.data(), data.size(), 0));
+    const absl::Time deadline = absl::Now() + absl::Seconds(10);
+    for (;;) {
+      int err = 0;
+      socklen_t optlen = sizeof(err);
+      RETURN_ERROR_IF_SYSCALL_FAIL(
+          getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &optlen));
+      if (err == ECONNREFUSED) {
+        break;
+      }
+      if (err != 0) {
+        return PosixError(err, "SO_ERROR");
+      }
+      if (absl::Now() > deadline) {
+        return PosixError(ETIMEDOUT, "no ICMP error");
+      }
+      absl::SleepFor(absl::Milliseconds(1));
+    }
+  }
+  return NoError();
+}
+
+// An ICMP error charges the receive buffer for the datagram it quotes, as
+// Linux charges the truesize of the ICMP packet, so fewer errors that quote
+// large datagrams fit than local errors, which quote nothing.
+TEST(UdpErrorQueueTest, QuotedDatagramsLeaveRoomForFewerErrors) {
+  SmallReceiveBufferPair local =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(local, 1000));
+  const int local_errors =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadErrors(local.sock.get()));
+
+  const FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferSocketToUnboundPort());
+  // Each error quotes as much of its 1000-byte datagram as fits in a 576-byte
+  // ICMP packet. Twice as many errors are drawn as local errors fit.
+  ASSERT_NO_ERRNO(SendDrawingIcmpErrors(sock.get(), 2 * local_errors, 1000));
+  const int icmp_errors = ASSERT_NO_ERRNO_AND_VALUE(ReadErrors(sock.get()));
+  EXPECT_GT(icmp_errors, 0);
+  EXPECT_LT(icmp_errors, local_errors);
+}
+
+// poll reports POLLERR while the error queue holds an error, as
+// datagram_poll() does.
+TEST(UdpErrorQueueTest, QueuedErrorRaisesPollErr) {
+  SmallReceiveBufferPair p =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  struct Case {
+    const char* name;
+    int queue_writes;
+    bool read_errors;
+    bool want_pollerr;
+  };
+  const Case cases[] = {
+      {"empty queue", 0, false, false},
+      {"queued error", 1, false, true},
+      {"error read", 0, true, false},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, c.queue_writes));
+    if (c.read_errors) {
+      ASSERT_THAT(ReadErrors(p.sock.get()), IsPosixErrorOkAndHolds(1));
+    }
+    struct pollfd pfd = {.fd = p.sock.get(), .events = POLLIN | POLLOUT};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+    EXPECT_EQ((pfd.revents & POLLERR) != 0, c.want_pollerr)
+        << "revents " << pfd.revents;
+  }
+}
+
+// Turning IPV6_RECVERR off empties the error queue and frees the receive
+// buffer that its errors held, as Linux purges sk_error_queue then. poll stops
+// reporting POLLERR, and datagrams have the whole receive buffer again.
+TEST(UdpErrorQueueTest, RecvErrOffFreesTheReceiveBuffer) {
+  SmallReceiveBufferPair empty =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(SendDatagrams(empty, 100, 10));
+  const int fit_beside_no_errors =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadDatagrams(empty.sock.get()));
+
+  SmallReceiveBufferPair p =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, 1000));
+  int zero = 0;
+  ASSERT_THAT(
+      setsockopt(p.sock.get(), SOL_IPV6, IPV6_RECVERR, &zero, sizeof(zero)),
+      SyscallSucceeds());
+  struct pollfd pfd = {.fd = p.sock.get(), .events = POLLIN | POLLOUT};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents & POLLERR, 0) << "revents " << pfd.revents;
+  ASSERT_NO_ERRNO(SendDatagrams(p, 100, 10));
+  EXPECT_THAT(ReadDatagrams(p.sock.get()),
+              IsPosixErrorOkAndHolds(fit_beside_no_errors));
+}
+
+// An edge-triggered epoll reports EPOLLERR again when a read from the error
+// queue leaves another error queued, as sock_dequeue_err_skb() calls
+// sk_error_report() when the queue still holds an error.
+TEST(UdpErrorQueueTest, ReadLeavingAnErrorRaisesEdgeTriggeredEpollErr) {
+  // hostinet passes the host socket's events to epoll asynchronously, so an
+  // edge-triggered epoll can report an event in a later wait than Linux does.
+  SKIP_IF(IsRunningWithHostinet());
+  // Restore marks every epoll interest ready, so an edge-triggered epoll
+  // reports a queued error again after a save.
+  const DisableSave ds;
+  SmallReceiveBufferPair p =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  const int epfd = epoll_create1(EPOLL_CLOEXEC);
+  ASSERT_THAT(epfd, SyscallSucceeds());
+  const FileDescriptor epoll_fd(epfd);
+  struct epoll_event event = {.events = EPOLLIN | EPOLLET};
+  ASSERT_THAT(epoll_ctl(epoll_fd.get(), EPOLL_CTL_ADD, p.sock.get(), &event),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, 2));
+
+  struct Step {
+    const char* name;
+    int read_errors;
+    bool want_epollerr;
+  };
+  const Step steps[] = {
+      {"two errors queued", 0, true},
+      {"no event since the last wait", 0, false},
+      {"one of two errors read", 1, true},
+      {"no event since the read", 0, false},
+      {"last error read", 1, false},
+  };
+  for (const Step& s : steps) {
+    SCOPED_TRACE(s.name);
+    for (int i = 0; i < s.read_errors; i++) {
+      ASSERT_NO_ERRNO(DequeueError(p.sock.get()));
+    }
+    struct epoll_event got = {};
+    const int n = RetryEINTR(epoll_wait)(epoll_fd.get(), &got, 1, 0);
+    ASSERT_THAT(n, SyscallSucceeds());
+    EXPECT_EQ(n == 1 && (got.events & EPOLLERR) != 0, s.want_epollerr)
+        << n << " events " << got.events;
+  }
+}
+#endif  // __linux__
+
+// Sends len bytes counting up from 0 on fd with a UDP_SEGMENT control
+// message of gso_size, and returns what sendmsg returns.
+ssize_t SendWithSegmentSize(int fd, size_t len, uint16_t gso_size) {
+  std::vector<char> data(len);
+  for (size_t i = 0; i < len; i++) {
+    data[i] = static_cast<char>(i);
+  }
+  struct iovec iov = {.iov_base = data.data(), .iov_len = data.size()};
+  char control[CMSG_SPACE(sizeof(uint16_t))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_UDP;
+  cmsg->cmsg_type = UDP_SEGMENT;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+  memcpy(CMSG_DATA(cmsg), &gso_size, sizeof(gso_size));
+  return sendmsg(fd, &msg, 0);
+}
+
+// Receives the next datagram on fd and checks that it is the want bytes that
+// start at offset in the counting payload SendWithSegmentSize sends.
+void ExpectDatagram(int fd, size_t offset, size_t want) {
+  std::vector<char> buf(want + 1);
+  ASSERT_THAT(RecvTimeout(fd, buf.data(), buf.size(), 1 /*timeout*/),
+              IsPosixErrorOkAndHolds(want));
+  for (size_t i = 0; i < want; i++) {
+    ASSERT_EQ(buf[i], static_cast<char>(offset + i)) << "byte " << i;
+  }
+}
+
+TEST_P(UdpSocketTest, SegmentOptionIsZeroByDefault) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  int v = -1;
+  socklen_t optlen = sizeof(v);
+  ASSERT_THAT(getsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(v, 0);
+}
+
+TEST_P(UdpSocketTest, SegmentOptionRoundTrips) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  int v = 1200;
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, sizeof(v)),
+              SyscallSucceeds());
+  int got = 0;
+  socklen_t optlen = sizeof(got);
+  ASSERT_THAT(getsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &got, &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(got, v);
+}
+
+// setsockopt with an optlen shorter than an int fails with EINVAL, as
+// udp_lib_setsockopt() checks optlen before the option. hostinet sockets,
+// which do not implement UDP_SEGMENT, check it too.
+TEST_P(UdpSocketTest, SegmentOptionRefusesShortOptlen) {
+  int v = 100;
+  for (socklen_t optlen : {0, 2}) {
+    EXPECT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, optlen),
+                SyscallFailsWithErrno(EINVAL))
+        << optlen;
+  }
+}
+
+TEST_P(UdpSocketTest, SegmentOptionRefusesValuesOutsideU16) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  for (int v : {-1, 65536}) {
+    EXPECT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, sizeof(v)),
+                SyscallFailsWithErrno(EINVAL))
+        << v;
+  }
+}
+
+// getsockopt with an optlen shorter than an int copies out that many bytes of
+// the value and reports that length.
+TEST_P(UdpSocketTest, SegmentOptionTruncatesToShortOptlen) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  int v = 1200;
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, sizeof(v)),
+              SyscallSucceeds());
+  uint16_t got = 0;
+  socklen_t optlen = sizeof(got);
+  ASSERT_THAT(getsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &got, &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(optlen, sizeof(got));
+  EXPECT_EQ(got, 1200);
+}
+
+TEST_P(UdpSocketTest, SegmentOptionSplitsSends) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  int v = 100;
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, sizeof(v)),
+              SyscallSucceeds());
+
+  std::vector<char> data(250);
+  for (size_t i = 0; i < data.size(); i++) {
+    data[i] = static_cast<char>(i);
+  }
+  ASSERT_THAT(send(sock_.get(), data.data(), data.size(), 0),
+              SyscallSucceedsWithValue(data.size()));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 0, 100));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 100, 100));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 200, 50));
+}
+
+TEST_P(UdpSocketTest, SegmentControlMessageSplitsSends) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), 300, 100),
+              SyscallSucceedsWithValue(300));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 0, 100));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 100, 100));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 200, 100));
+  char buf[1];
+  EXPECT_THAT(RetryEINTR(recv)(bind_.get(), buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST_P(UdpSocketTest, SegmentSendNoLargerThanTheSegmentIsOneDatagram) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), 100, 100),
+              SyscallSucceedsWithValue(100));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 0, 100));
+  char buf[1];
+  EXPECT_THAT(RetryEINTR(recv)(bind_.get(), buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST_P(UdpSocketTest, SegmentControlMessageOverridesOption) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  int v = 100;
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, sizeof(v)),
+              SyscallSucceeds());
+
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), 250, 0),
+              SyscallSucceedsWithValue(250));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 0, 250));
+}
+
+TEST_P(UdpSocketTest, SegmentSendSplitsIntoManySegments) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  // 64 segments is the smallest UDP_MAX_SEGMENTS Linux has had.
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), 64 * 10, 10),
+              SyscallSucceedsWithValue(64 * 10));
+  for (size_t i = 0; i < 64; i++) {
+    ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), i * 10, 10));
+  }
+}
+
+TEST_P(UdpSocketTest, SegmentSendRefusesMoreThanMaxSegments) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  // 129 segments exceeds every UDP_MAX_SEGMENTS Linux has had.
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), 129 * 10, 10),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_P(UdpSocketTest, SegmentFillsTheMtuBesideItsHeaders) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "An IPv4 segment that fills the loopback MTU exceeds the "
+                    "largest IPv4 UDP payload";
+  }
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  int rcvbuf = 1 << 20;
+  ASSERT_THAT(
+      setsockopt(bind_.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+      SyscallSucceeds());
+  struct ifreq ifr = {};
+  strncpy(ifr.ifr_name, "lo", sizeof(ifr.ifr_name));
+  ASSERT_THAT(ioctl(sock_.get(), SIOCGIFMTU, &ifr), SyscallSucceeds());
+
+  // The largest segment leaves room for the 40-byte IPv6 and 8-byte UDP
+  // headers within the MTU.
+  ASSERT_LE(ifr.ifr_mtu, 65535 + 48);
+  const uint16_t gso_size = ifr.ifr_mtu - 48;
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), gso_size + 1, gso_size),
+              SyscallSucceedsWithValue(gso_size + 1));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 0, gso_size));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), gso_size, 1));
+}
+
+TEST_P(UdpSocketTest, SegmentLargerThanTheMtuFails) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "An IPv4 segment that fills the loopback MTU exceeds the "
+                    "largest IPv4 UDP payload";
+  }
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  struct ifreq ifr = {};
+  strncpy(ifr.ifr_name, "lo", sizeof(ifr.ifr_name));
+  ASSERT_THAT(ioctl(sock_.get(), SIOCGIFMTU, &ifr), SyscallSucceeds());
+  ASSERT_LE(ifr.ifr_mtu, 65535 + 47);
+
+  // One byte more than fits beside the 40-byte IPv6 and 8-byte UDP headers.
+  // Linux before 6.14, and stable kernels without that release's fix to the
+  // segment size check in udp_v6_send_skb(), fail with EINVAL.
+  const uint16_t gso_size = ifr.ifr_mtu - 47;
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), gso_size + 1, gso_size),
+              SyscallFailsWithErrno(IsRunningOnGvisor()
+                                        ? ::testing::Matcher<int>(EMSGSIZE)
+                                        : ::testing::AnyOf(EMSGSIZE, EINVAL)));
+}
+
+// A send no larger than what fits beside its headers leaves as one datagram
+// when its segment size is larger than the MTU allows, as Linux 6.14 checks
+// the smaller of the send and the segment size against the MTU.
+TEST_P(UdpSocketTest, ShortSendWithSegmentLargerThanTheMtuIsOneDatagram) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "An IPv4 segment that fills the loopback MTU exceeds the "
+                    "largest IPv4 UDP payload";
+  }
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  int rcvbuf = 1 << 20;
+  ASSERT_THAT(
+      setsockopt(bind_.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+      SyscallSucceeds());
+  struct ifreq ifr = {};
+  strncpy(ifr.ifr_name, "lo", sizeof(ifr.ifr_name));
+  ASSERT_THAT(ioctl(sock_.get(), SIOCGIFMTU, &ifr), SyscallSucceeds());
+  ASSERT_LE(ifr.ifr_mtu, 65535 + 47);
+
+  // The send fills the MTU beside the 40-byte IPv6 and 8-byte UDP headers, and
+  // the segment size is one byte larger. Linux before 6.14, and stable kernels
+  // without that release's fix to the segment size check in
+  // udp_v6_send_skb(), fail with EINVAL.
+  const size_t len = ifr.ifr_mtu - 48;
+  const ssize_t n = SendWithSegmentSize(sock_.get(), len, len + 1);
+  if (n < 0 && errno == EINVAL && !IsRunningOnGvisor()) {
+    GTEST_SKIP() << "This kernel checks the segment size against the MTU";
+  }
+  ASSERT_THAT(n, SyscallSucceedsWithValue(len));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 0, len));
+  char buf[1];
+  EXPECT_THAT(RetryEINTR(recv)(bind_.get(), buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST_P(UdpSocketTest, SegmentOptionSplitsWrites) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  int v = 100;
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, sizeof(v)),
+              SyscallSucceeds());
+
+  std::vector<char> data(150);
+  for (size_t i = 0; i < data.size(); i++) {
+    data[i] = static_cast<char>(i);
+  }
+  ASSERT_THAT(write(sock_.get(), data.data(), data.size()),
+              SyscallSucceedsWithValue(data.size()));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 0, 100));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(bind_.get(), 100, 50));
+}
+
+TEST_P(UdpSocketTest, MalformedUdpControlMessageFails) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  // UDP_GRO is a receive option, so it is unknown as a control message.
+  constexpr int kUdpGro = 104;
+  struct Case {
+    const char* name;
+    int type;
+    size_t data_len;
+  };
+  const Case cases[] = {
+      {"no data", UDP_SEGMENT, 0},
+      {"one byte", UDP_SEGMENT, 1},
+      {"int", UDP_SEGMENT, sizeof(int)},
+      {"eight bytes", UDP_SEGMENT, 8},
+      {"unknown type", kUdpGro, sizeof(uint16_t)},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    char data[200] = {};
+    struct iovec iov = {.iov_base = data, .iov_len = sizeof(data)};
+    char control[CMSG_SPACE(8)] = {};
+    struct msghdr msg = {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = CMSG_SPACE(c.data_len);
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_UDP;
+    cmsg->cmsg_type = c.type;
+    cmsg->cmsg_len = CMSG_LEN(c.data_len);
+    uint64_t gso_size = 100;
+    memcpy(CMSG_DATA(cmsg), &gso_size, c.data_len);
+    EXPECT_THAT(sendmsg(sock_.get(), &msg, 0), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
+TEST_P(UdpSocketTest, SegmentSendRefusesNoCheckOverIPv4) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  if (GetParam() != AF_INET) {
+    GTEST_SKIP() << "SO_NO_CHECK only affects UDP_SEGMENT over IPv4";
+  }
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  int v = 1;
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_NO_CHECK, &v, sizeof(v)),
+              SyscallSucceeds());
+  int gso_size = 100;
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &gso_size,
+                         sizeof(gso_size)),
+              SyscallSucceeds());
+
+  char data[300] = {};
+  EXPECT_THAT(send(sock_.get(), data, sizeof(data), 0),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_P(UdpSocketTest, SegmentSendLargerThanOneIPPacketFails) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  // The largest write is the payload of one IP packet beside the 8-byte UDP
+  // header, and over IPv4 the 20-byte IPv4 header too. 2000-byte segments
+  // split it into at most 33, within the 64 that Linux before 6.9 allows.
+  const size_t max = GetParam() == AF_INET ? 65507 : 65527;
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), max + 1, 2000),
+              SyscallFailsWithErrno(EMSGSIZE));
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), max, 2000),
+              SyscallSucceedsWithValue(max));
+}
+
+TEST_P(UdpSocketTest, SegmentOptionIsUnavailableWithHostinet) {
+  // hostinet sockets do not pass a UDP_SEGMENT control message to the host.
+  SKIP_IF(!IsRunningWithHostinet());
+  int v = 100;
+  EXPECT_THAT(setsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, sizeof(v)),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+  socklen_t optlen = sizeof(v);
+  EXPECT_THAT(getsockopt(sock_.get(), SOL_UDP, UDP_SEGMENT, &v, &optlen),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), 300, 100),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+#ifdef __linux__
+// One byte more than the payload of one IP packet of family beside the 8-byte
+// UDP header, and over IPv4 the 20-byte IPv4 header too.
+size_t OversizedWriteLength(int family) {
+  return family == AF_INET ? 65508 : 65528;
+}
+
+// QueuedError is an error read from a socket's error queue.
+struct QueuedError {
+  // level and type are those of the control message holding the error.
+  int level;
+  int type;
+  sock_extended_err err;
+  // offender is the address that follows err in the control message.
+  sockaddr_storage offender;
+  // addr is the address that recvmsg returns in msg_name.
+  sockaddr_storage addr;
+};
+
+// Reads the next error on fd's error queue without blocking and returns it
+// decoded. Returns EAGAIN or EWOULDBLOCK when the queue is empty, and EINVAL
+// when the read carries no error control message.
+PosixErrorOr<QueuedError> ReadQueuedError(int fd) {
+  QueuedError q = {};
+  char data[1];
+  struct iovec iov = {.iov_base = data, .iov_len = sizeof(data)};
+  char control[CMSG_SPACE(sizeof(sock_extended_err) +
+                          sizeof(struct sockaddr_in6))] = {};
+  struct msghdr msg = {};
+  msg.msg_name = &q.addr;
+  msg.msg_namelen = sizeof(q.addr);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      RetryEINTR(recvmsg)(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT));
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  if (cmsg == nullptr || cmsg->cmsg_len < CMSG_LEN(sizeof(q.err))) {
+    return PosixError(EINVAL, "no error control message");
+  }
+  q.level = cmsg->cmsg_level;
+  q.type = cmsg->cmsg_type;
+  memcpy(&q.err, CMSG_DATA(cmsg), sizeof(q.err));
+  memcpy(
+      &q.offender, CMSG_DATA(cmsg) + sizeof(q.err),
+      std::min(cmsg->cmsg_len - CMSG_LEN(sizeof(q.err)), sizeof(q.offender)));
+  return q;
+}
+
+// A write too large for one IP packet queues an EMSGSIZE error with
+// IP_RECVERR or IPV6_RECVERR set. The error reports the largest packet the
+// write could have used. That is the largest IP packet for a UDP_SEGMENT
+// write, and otherwise the route MTU, which is the loopback MTU here, capped at
+// the largest IP packet.
+TEST_P(UdpSocketTest, OversizedWriteQueuesMessageTooLong) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  const bool v4 = GetParam() == AF_INET;
+  ASSERT_NO_ERRNO(SetRecvErr(sock_.get(), GetParam()));
+  struct ifreq ifr = {};
+  strncpy(ifr.ifr_name, "lo", sizeof(ifr.ifr_name));
+  ASSERT_THAT(ioctl(sock_.get(), SIOCGIFMTU, &ifr), SyscallSucceeds());
+
+  // IP_MAX_MTU, or IP6_MAX_MTU with its 40-byte IPv6 header.
+  const uint32_t max_packet = v4 ? 65535 : 65575;
+  struct Case {
+    const char* name;
+    uint16_t gso_size;
+    uint32_t want_info;
+  };
+  const Case cases[] = {
+      {"segmented", 2000, max_packet},
+      {"unsegmented", 0,
+       std::min(static_cast<uint32_t>(ifr.ifr_mtu), max_packet)},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_THAT(SendWithSegmentSize(
+                    sock_.get(), OversizedWriteLength(GetParam()), c.gso_size),
+                SyscallFailsWithErrno(EMSGSIZE));
+
+    QueuedError q = ASSERT_NO_ERRNO_AND_VALUE(ReadQueuedError(sock_.get()));
+    EXPECT_EQ(q.level, v4 ? SOL_IP : SOL_IPV6);
+    EXPECT_EQ(q.type, v4 ? IP_RECVERR : IPV6_RECVERR);
+    EXPECT_EQ(q.err.ee_errno, EMSGSIZE);
+    EXPECT_EQ(q.err.ee_origin, SO_EE_ORIGIN_LOCAL);
+    EXPECT_EQ(q.err.ee_info, c.want_info);
+  }
+}
+
+// The EMSGSIZE error of an oversized write carries the destination address
+// that the route resolves, which is the loopback address for a wildcard
+// destination, and a port. Over IPv4 the port is the connected port, or 0 on
+// an unconnected socket, as ip_local_error() takes inet_dport. Over IPv6 it
+// is the destination port, as ipv6_local_error() takes it from the flow.
+TEST_P(UdpSocketTest, OversizedWriteErrorCarriesDestination) {
+  const bool v4 = GetParam() == AF_INET;
+  ASSERT_NO_ERRNO(BindLoopback());
+  const uint16_t connected_port = ntohs(*Port(&bind_addr_storage_));
+  const std::string loopback = GetAddrStr(bind_addr_);
+  // Nothing is sent, so the other port need not be free.
+  const uint16_t other_port = connected_port == 4242 ? 4243 : 4242;
+  struct sockaddr_storage other = bind_addr_storage_;
+  SetPort(&other, htons(other_port));
+  struct sockaddr_storage any = InetAnyAddr();
+  SetPort(&any, htons(other_port));
+  struct Case {
+    const char* name;
+    bool connect;
+    // to is the sendto destination, or nullptr to send to the connected peer.
+    const struct sockaddr_storage* to;
+    uint16_t want_port;
+  };
+  const Case cases[] = {
+      {"unconnected sendto", false, &other,
+       static_cast<uint16_t>(v4 ? 0 : other_port)},
+      {"unconnected sendto wildcard", false, &any,
+       static_cast<uint16_t>(v4 ? 0 : other_port)},
+      {"connected send", true, nullptr, connected_port},
+      {"connected sendto", true, &other, v4 ? connected_port : other_port},
+  };
+  std::vector<char> data(OversizedWriteLength(GetParam()));
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    FileDescriptor s =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_DGRAM, IPPROTO_UDP));
+    ASSERT_NO_ERRNO(SetRecvErr(s.get(), GetParam()));
+    if (c.connect) {
+      ASSERT_THAT(connect(s.get(), bind_addr_, addrlen_), SyscallSucceeds());
+    }
+    if (c.to != nullptr) {
+      EXPECT_THAT(sendto(s.get(), data.data(), data.size(), 0, AsSockAddr(c.to),
+                         addrlen_),
+                  SyscallFailsWithErrno(EMSGSIZE));
+    } else {
+      EXPECT_THAT(send(s.get(), data.data(), data.size(), 0),
+                  SyscallFailsWithErrno(EMSGSIZE));
+    }
+
+    QueuedError q = ASSERT_NO_ERRNO_AND_VALUE(ReadQueuedError(s.get()));
+    EXPECT_EQ(q.err.ee_errno, EMSGSIZE);
+    ASSERT_EQ(q.addr.ss_family, GetParam());
+    EXPECT_EQ(GetAddrStr(AsSockAddr(&q.addr)), loopback);
+    EXPECT_EQ(ntohs(*Port(&q.addr)), c.want_port);
+  }
+}
+
+// An AF_INET6 socket reports the errors of its IPv4 traffic, which IP_RECVERR
+// enables, in IPV6_RECVERR control messages with v4-mapped addresses, as
+// ipv6_recv_error() does.
+TEST_P(UdpSocketTest, V4MappedErrorsUseIPv6ControlMessages) {
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "Only AF_INET6 sockets have v4-mapped peers";
+  }
+  // Bind and close a socket to find a port that nothing listens on.
+  FileDescriptor closed =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP));
+  struct sockaddr_in6 peer = {.sin6_family = AF_INET6};
+  ASSERT_EQ(inet_pton(AF_INET6, "::ffff:127.0.0.1", &peer.sin6_addr), 1);
+  ASSERT_THAT(bind(closed.get(), AsSockAddr(&peer), sizeof(peer)),
+              SyscallSucceeds());
+  socklen_t peerlen = sizeof(peer);
+  ASSERT_THAT(getsockname(closed.get(), AsSockAddr(&peer), &peerlen),
+              SyscallSucceeds());
+  closed.reset();
+
+  struct Case {
+    const char* name;
+    size_t len;
+    uint32_t want_errno;
+    uint8_t want_origin;
+    int want_offender_family;
+  };
+  const Case cases[] = {
+      {"oversized write", OversizedWriteLength(AF_INET), EMSGSIZE,
+       SO_EE_ORIGIN_LOCAL, AF_UNSPEC},
+      {"port unreachable", 10, ECONNREFUSED, SO_EE_ORIGIN_ICMP, AF_INET6},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    FileDescriptor s =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP));
+    ASSERT_NO_ERRNO(SetRecvErr(s.get(), AF_INET));
+    ASSERT_THAT(connect(s.get(), AsSockAddr(&peer), sizeof(peer)),
+                SyscallSucceeds());
+    std::vector<char> data(c.len);
+    if (c.want_errno == EMSGSIZE) {
+      EXPECT_THAT(send(s.get(), data.data(), data.size(), 0),
+                  SyscallFailsWithErrno(EMSGSIZE));
+    } else {
+      ASSERT_THAT(send(s.get(), data.data(), data.size(), 0),
+                  SyscallSucceedsWithValue(data.size()));
+      struct pollfd pfd = {.fd = s.get(), .events = POLLIN};
+      ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, IcmpTimeoutMillis()),
+                  SyscallSucceedsWithValue(1));
+      ASSERT_NE(pfd.revents & POLLERR, 0);
+    }
+
+    QueuedError q = ASSERT_NO_ERRNO_AND_VALUE(ReadQueuedError(s.get()));
+    EXPECT_EQ(q.level, SOL_IPV6);
+    EXPECT_EQ(q.type, IPV6_RECVERR);
+    EXPECT_EQ(q.err.ee_errno, c.want_errno);
+    EXPECT_EQ(q.err.ee_origin, c.want_origin);
+    EXPECT_EQ(q.offender.ss_family, c.want_offender_family);
+    ASSERT_EQ(q.addr.ss_family, AF_INET6);
+    auto* addr = reinterpret_cast<struct sockaddr_in6*>(&q.addr);
+    EXPECT_EQ(memcmp(&addr->sin6_addr, &peer.sin6_addr, sizeof(in6_addr)), 0);
+    EXPECT_EQ(addr->sin6_port, peer.sin6_port);
+  }
+}
+#endif  // __linux__
+
+// Sends 300 bytes on fd with a SOL_UDP UDP_SEGMENT control message holding
+// an int, which a UDP socket refuses, and returns what sendmsg returns.
+ssize_t SendWithIntSegmentSize(int fd) {
+  char data[300] = {};
+  struct iovec iov = {.iov_base = data, .iov_len = sizeof(data)};
+  char control[CMSG_SPACE(sizeof(int))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_UDP;
+  cmsg->cmsg_type = UDP_SEGMENT;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  int gso_size = 100;
+  memcpy(CMSG_DATA(cmsg), &gso_size, sizeof(gso_size));
+  return sendmsg(fd, &msg, 0);
+}
+
+TEST_P(UdpSocketTest, OtherSocketsIgnoreUdpControlMessages) {
+  struct Case {
+    const char* name;
+    SocketPairKind kind;
+  };
+  const Case cases[] = {
+      {"tcp", GetParam() == AF_INET ? IPv4TCPAcceptBindSocketPair(0)
+                                    : IPv6TCPAcceptBindSocketPair(0)},
+      {"unix stream", UnixDomainSocketPair(SOCK_STREAM)},
+      {"unix datagram", UnixDomainSocketPair(SOCK_DGRAM)},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    auto sockets = ASSERT_NO_ERRNO_AND_VALUE(c.kind.Create());
+    EXPECT_THAT(SendWithIntSegmentSize(sockets->first_fd()),
+                SyscallSucceedsWithValue(300));
+  }
+}
+
+TEST_P(UdpSocketTest, TcpSocketsHaveNoUdpOptions) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(
+      (GetParam() == AF_INET ? IPv4TCPAcceptBindSocketPair(0)
+                             : IPv6TCPAcceptBindSocketPair(0))
+          .Create());
+  struct Case {
+    const char* name;
+    int optname;
+    socklen_t optlen;
+  };
+  const Case cases[] = {
+      {"UDP_SEGMENT", UDP_SEGMENT, sizeof(int)},
+      {"UDP_SEGMENT with a short optlen", UDP_SEGMENT, 2},
+      {"UDP_CORK", UDP_CORK, sizeof(int)},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    int v = 100;
+    EXPECT_THAT(
+        setsockopt(sockets->first_fd(), SOL_UDP, c.optname, &v, c.optlen),
+        SyscallFailsWithErrno(ENOPROTOOPT));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, UdpSocketTest,
