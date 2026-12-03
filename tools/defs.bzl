@@ -82,7 +82,7 @@ save_restore_platforms = _save_restore_platforms
 # Tags.
 local_test_tags = _local_test_tags
 
-def go_binary(name, nogo = True, pure = False, static = False, x_defs = None, **kwargs):
+def go_binary(name, nogo = True, pure = False, static = False, static_pie = False, x_defs = None, **kwargs):
     """Wraps the standard go_binary.
 
     Args:
@@ -90,22 +90,28 @@ def go_binary(name, nogo = True, pure = False, static = False, x_defs = None, **
       nogo: enable nogo analysis.
       pure: build a pure Go (no CGo) binary.
       static: build a static binary.
+      static_pie: build a static position-independent executable, which the
+        kernel loads at a random address. Requires pure and not static.
       x_defs: additional linker definitions.
       **kwargs: standard go_binary arguments.
     """
+
+    # Pass static_pie only if it is set, such that other implementations of
+    # the bazeldefs do not need to support it for other binaries.
+    static_pie_kwargs = {"static_pie": True} if static_pie else {}
     _go_binary(
         name = name,
         pure = pure,
         static = static,
         x_defs = x_defs,
-        **kwargs
+        **dict(kwargs, **static_pie_kwargs)
     )
     if nogo:
         nogo_test(
             name = name + "_nogo",
             config = "//:nogo_config",
             srcs = kwargs.get("srcs", []),
-            deps = [_go_binary_nogo_dep(name, noasan = kwargs.get("noasan", False))],
+            deps = [_go_binary_nogo_dep(name, noasan = kwargs.get("noasan", False), **static_pie_kwargs)],
             tags = ["nogo"],
         )
 

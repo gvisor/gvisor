@@ -31,6 +31,7 @@ import (
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/coretag"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -44,7 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
-	"gvisor.dev/gvisor/pkg/sentry/syscalls/linux"
+	slinux "gvisor.dev/gvisor/pkg/sentry/syscalls/linux"
 	"gvisor.dev/gvisor/pkg/tcpip/nftables"
 	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
@@ -349,6 +350,55 @@ func (b *Boot) willReexec() bool {
 	return false
 }
 
+// randomizeVASpace is the host setting that controls address space layout
+// randomization (ASLR).
+const randomizeVASpace = "/proc/sys/kernel/randomize_va_space"
+
+// addressRandomizationWarnings returns warnings if the personality of the
+// process or the host setting randomizeVASpace disables address space layout
+// randomization (ASLR), or if either cannot be checked. persona and
+// personaErr are the results of personality(0xffffffff), which returns the
+// personality of the process. readSetting reads randomizeVASpace.
+func addressRandomizationWarnings(persona uintptr, personaErr error, readSetting func() ([]byte, error)) []string {
+	var warnings []string
+	switch {
+	case personaErr != nil:
+		warnings = append(warnings, fmt.Sprintf("SECURITY: Cannot check whether the address of the Sentry is random: personality failed: %v", personaErr))
+	case persona&linux.ADDR_NO_RANDOMIZE != 0:
+		warnings = append(warnings, "SECURITY: The personality of the Sentry has ADDR_NO_RANDOMIZE, which disables address space layout randomization (ASLR) for the Sentry. Start runsc without ADDR_NO_RANDOMIZE (for example, without setarch -R).")
+	}
+	val, err := readSetting()
+	switch {
+	case err != nil:
+		warnings = append(warnings, fmt.Sprintf("SECURITY: Cannot check host setting %q: %v", randomizeVASpace, err))
+	case strings.TrimSpace(string(val)) == "0":
+		warnings = append(warnings, fmt.Sprintf("SECURITY: Host setting %q is 0, which disables address space layout randomization (ASLR) for the Sentry. It is recommended to change it to 2.", randomizeVASpace))
+	}
+	return warnings
+}
+
+// warnIfAddressNotRandom logs the warnings of addressRandomizationWarnings
+// for this process. It also logs the address of a function: with the address
+// of that function in the binary, this gives the load address of the Sentry,
+// which is necessary to map other addresses in logs to the binary.
+func warnIfAddressNotRandom() {
+	// The personality is inherited on exec, thus the Sentry has the
+	// personality that runsc was started with.
+	persona, _, errno := unix.RawSyscall(unix.SYS_PERSONALITY, 0xffffffff, 0, 0)
+	var personaErr error
+	if errno != 0 {
+		personaErr = errno
+	}
+	for _, w := range addressRandomizationWarnings(persona, personaErr, func() ([]byte, error) { return os.ReadFile(randomizeVASpace) }) {
+		log.Warningf("%s", w)
+	}
+	if pc, _, _, ok := runtime.Caller(0); ok {
+		if f := runtime.FuncForPC(pc); f != nil {
+			log.Infof("Function %s of the Sentry is at %#x.", f.Name(), f.Entry())
+		}
+	}
+}
+
 // Execute implements subcommands.Command.Execute.  It starts a sandbox in a
 // waiting state.
 func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
@@ -480,6 +530,10 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	// After an exec, only the synchronization FD survives.
 	umountProc := func() { sandboxsetup.UmountProc(b.procMountSyncFD) }
 	if b.setUpRoot {
+		// This must run before the chroot, which hides /proc/sys. A
+		// re-executed Sentry does not set up the root again, thus this logs
+		// only once.
+		warnIfAddressNotRandom()
 		if err := setUpChroot(spec, conf, timer); err != nil {
 			util.Fatalf("error setting up chroot: %v", err)
 		}
@@ -706,7 +760,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		}
 	}
 
-	linux.SetAFSSyscallPanic(conf.TestOnlyAFSSyscallPanic)
+	slinux.SetAFSSyscallPanic(conf.TestOnlyAFSSyscallPanic)
 
 	var rdmaSnap *rdma.Snapshot
 	if specutils.RDMAEnabled(spec, conf) {
