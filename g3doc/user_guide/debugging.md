@@ -60,7 +60,6 @@ As of writing, the supported flags include:
 *   `--profiling-metrics-log`
 *   `--user-log`
 *   `--final-metrics-log`
-*   `--pod-init-config`
 *   `--profile-block`
 *   `--profile-cpu`
 *   `--profile-heap`

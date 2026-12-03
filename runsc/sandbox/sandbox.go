@@ -530,9 +530,9 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	var rootfsUpperTarFile *os.File
 	if path := specutils.RootfsTarUpperPath(spec); path != "" {
 		var err error
-		rootfsUpperTarFile, err = os.OpenFile(path, rootfsUpperTarFlags(path), 0644)
+		rootfsUpperTarFile, err = donation.OpenInputFile(path, rootfsUpperTarFlags(path))
 		if err != nil {
-			return false, fmt.Errorf("opening rootfs upper tar file: %v", err)
+			return false, fmt.Errorf("opening rootfs upper tar file: %w", err)
 		}
 	}
 	if rootfsUpperTarFile != nil {
@@ -1329,7 +1329,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return fmt.Errorf("donating boot times log file: %w", err)
 	}
 	rootfsTarPath := specutils.RootfsTarUpperPath(args.Spec)
-	if err := donations.DonateLogFile("rootfs-upper-tar-fd", rootfsTarPath, rootfsUpperTarFlags(rootfsTarPath), lfOpts); err != nil {
+	if err := donations.DonateInputFile("rootfs-upper-tar-fd", rootfsTarPath, rootfsUpperTarFlags(rootfsTarPath)); err != nil {
 		return fmt.Errorf("donating rootfs tar file: %w", err)
 	}
 
@@ -1349,7 +1349,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 
 	donations.Donate("spec-fd", args.SpecFile)
 
-	if err := donations.DonateLogFile("pod-init-config-fd", conf.PodInitConfig, os.O_RDONLY, lfOpts); err != nil {
+	if err := donations.DonateInputFile("pod-init-config-fd", conf.PodInitConfig, os.O_RDONLY); err != nil {
 		return err
 	}
 	donations.DonateAndClose("sink-fds", args.SinkFiles...)
