@@ -849,11 +849,13 @@ type dentry struct {
 	// If this dentry represents a directory, children maps the names of
 	// children for which dentries have been instantiated to those dentries,
 	// and dirents (if not nil) is a cache of dirents as returned by
-	// directoryFDs representing this directory. children is protected by
-	// dirMu.
-	dirMu    dirMutex `state:"nosave"`
-	children map[string]*dentry
-	dirents  []vfs.Dirent `state:"nosave"`
+	// directoryFDs representing this directory. direntsCopiedUp is true if
+	// dirents was read after this dentry was copied up. children, dirents,
+	// and direntsCopiedUp are protected by dirMu.
+	dirMu           dirMutex `state:"nosave"`
+	children        map[string]*dentry
+	dirents         []vfs.Dirent `state:"nosave"`
+	direntsCopiedUp bool         `state:"nosave"`
 
 	// upperVD and lowerVDs are the files from the overlay filesystem's layers
 	// that comprise the file on the overlay filesystem.

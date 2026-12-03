@@ -4175,6 +4175,63 @@ TEST(LandlockV1Test, OverlayDirectoryFsyncChecksCreatorDomainOnUpperDir) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, OverlayRewoundDirectoryChecksCreatorDomainAfterCopyUp) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+
+  // How the descriptor returns to the start: with an absolute seek, with a
+  // relative seek, or with an absolute seek followed by a seek to offset 1
+  // before the next read.
+  enum class Rewind { kSet, kCur, kSetThenOne };
+  for (Rewind rewind : {Rewind::kSet, Rewind::kCur, Rewind::kSetThenOne}) {
+    const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      const std::string lower = JoinPath(root.path(), "lower");
+      const std::string work = JoinPath(root.path(), "work");
+      int mfd = MountOverlayCreatedUnder(
+          root.path(),
+          [&] { TEST_PCHECK(mkdir(JoinPath(lower, "d").c_str(), 0755) == 0); },
+          [&] {
+            int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_DIR);
+            AddPathRule(ruleset, lower, LANDLOCK_ACCESS_FS_READ_DIR);
+            AddPathRule(ruleset, work, LANDLOCK_ACCESS_FS_READ_DIR);
+            EnforceOrDie(ruleset);
+          });
+      int dfd = openat(mfd, "d", O_RDONLY | O_DIRECTORY);
+      TEST_PCHECK(dfd >= 0);
+      char buf[1024];
+      // Read d while it is only in the lower layer.
+      TEST_PCHECK(syscall(SYS_getdents64, dfd, buf, sizeof(buf)) > 0);
+      // Copy d up, then read it again from the start: the entries now come
+      // from the upper directory, which the creator may not read.
+      TEST_PCHECK(fchmodat(mfd, "d", 0750, 0) == 0);
+      const off_t pos = lseek(dfd, 0, SEEK_CUR);
+      TEST_PCHECK(pos > 0);
+      if (rewind == Rewind::kCur) {
+        TEST_PCHECK(lseek(dfd, -pos, SEEK_CUR) == 0);
+      } else {
+        TEST_PCHECK(lseek(dfd, 0, SEEK_SET) == 0);
+      }
+      if (rewind == Rewind::kSetThenOne) {
+        TEST_PCHECK(lseek(dfd, 1, SEEK_SET) == 1);
+      }
+      int result = ClassifyErrno(
+          syscall(SYS_getdents64, dfd, buf, sizeof(buf)) < 0 ? -1 : 0);
+      if (result != kErrAcces || rewind == Rewind::kSetThenOne) {
+        _exit(result);
+      }
+      // The failed read leaves no entries for a read from a nonzero offset.
+      TEST_PCHECK(lseek(dfd, 1, SEEK_SET) == 1);
+      _exit(ClassifyErrno(
+          syscall(SYS_getdents64, dfd, buf, sizeof(buf)) < 0 ? -1 : 0));
+    }));
+    SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
+        << "rewind " << static_cast<int>(rewind) << ": exit status " << status;
+  }
+}
+
 }  // namespace
 }  // namespace testing
 
