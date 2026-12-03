@@ -180,6 +180,7 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
+//
 // +checklocks:d.dirMu
 func (d *dentry) getDirentsLocked(ctx context.Context, ds **[]*dentry) ([]vfs.Dirent, error) {
 	epoch := d.direntsEpoch.Load()

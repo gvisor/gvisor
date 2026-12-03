@@ -106,12 +106,15 @@ func TestOriginPaths(t *testing.T) {
 			b := &overlayOrigin{upperPaths: map[string]struct{}{"/b/file": {}}}
 			unrelated := &overlayOrigin{upperPaths: map[string]struct{}{"/another/file": {}}}
 			fs := filesystem{}
+			fs.dirInoCacheMu.Lock()
 			for name, origin := range map[string]*overlayOrigin{
 				"/a/file": a, "/alias": a, "/b/file": b, "/another/file": unrelated,
 			} {
 				fs.addUpperOriginPathLocked(name, origin)
 			}
+			fs.dirInoCacheMu.Unlock()
 			fs.renameOriginPaths(tc.oldName, tc.newName, tc.directory, tc.exchange)
+			fs.dirInoCacheMu.Lock()
 			for origin, names := range map[*overlayOrigin][]string{a: tc.wantA, b: tc.wantB, unrelated: {"/another/file"}} {
 				if len(origin.upperPaths) != len(names) {
 					t.Fatalf("paths = %v, want %v", origin.upperPaths, names)
@@ -122,10 +125,13 @@ func TestOriginPaths(t *testing.T) {
 					}
 				}
 			}
+			fs.dirInoCacheMu.Unlock()
 			fs.unlinkOriginPath("/alias")
+			fs.dirInoCacheMu.Lock()
 			if _, ok := a.upperPaths["/alias"]; ok || fs.upperOriginPaths["/alias"] != nil {
 				t.Error("unlinked alias remains indexed")
 			}
+			fs.dirInoCacheMu.Unlock()
 		})
 	}
 }

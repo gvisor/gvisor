@@ -102,7 +102,7 @@ func (fs *filesystem) renameMuRUnlockAndCheckDrop(ctx context.Context, dsp **[]*
 	if checkAny {
 		fs.renameMu.NestedLock(idx)
 		for _, d := range ds {
-			d.checkDropLocked(ctx)
+			d.checkDropLocked(ctx) // +checklocksforce: d belongs to fs, whose renameMu is held.
 		}
 		fs.renameMu.NestedUnlock(idx)
 	}
@@ -117,7 +117,7 @@ func (fs *filesystem) renameMuUnlockAndCheckDrop(ctx context.Context, ds **[]*de
 		return
 	}
 	for _, d := range **ds {
-		d.checkDropLocked(ctx)
+		d.checkDropLocked(ctx) // +checklocksforce: d belongs to fs, whose renameMu is held.
 	}
 	fs.renameMu.NestedUnlock(idx)
 	putDentrySlice(*ds)
@@ -337,11 +337,11 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 	})
 
 	if lookupErr != nil {
-		child.destroyLocked(ctx)
+		child.destroyLocked(ctx) // +checklocksforce: child is private and has no parent.
 		return nil, topLookupLayer, lookupErr
 	}
 	if !topLookupLayer.existsInOverlay() {
-		child.destroyLocked(ctx)
+		child.destroyLocked(ctx) // +checklocksforce: child is private and has no parent.
 		return nil, topLookupLayer, linuxerr.ENOENT
 	}
 
@@ -1296,7 +1296,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// If renamed is a directory, all of its descendants need to be copied-up
 	// before they're renamed on the upper layer.
 	if renamed.isDir() {
-		if err := renamed.copyUpDescendantsLocked(ctx, &ds); err != nil {
+		renamedDirIdx := renamed.dirLockIndex(dirLockD1Renamed)
+		renamed.dirMu.NestedLock(renamedDirIdx)
+		err := renamed.copyUpDescendantsLocked(ctx, &ds)
+		renamed.dirMu.NestedUnlock(renamedDirIdx)
+		if err != nil {
 			return err
 		}
 	}

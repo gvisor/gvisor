@@ -587,6 +587,8 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
+//
+// +checklocks:d.dirMu
 func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) error {
 	return d.copyUpDescendantsAtDepthLocked(ctx, ds, 0)
 }
@@ -596,6 +598,7 @@ func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) er
 // being copied up, so it is 0 for that directory itself.
 //
 // Preconditions: Same as copyUpDescendantsLocked.
+// +checklocks:d.dirMu
 func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*dentry, depth int) error {
 	dirents, err := d.getDirentsLocked(ctx, ds)
 	if err != nil {
@@ -628,7 +631,7 @@ func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*den
 				child.dirMu.NestedUnlock(dirIdx)
 			} else {
 				child.dirMu.LockBypass()
-				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1)
+				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1) // +checklocksforce: LockBypass holds child.dirMu.
 				child.dirMu.UnlockBypass()
 			}
 			if err != nil {

@@ -171,9 +171,9 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 			lowerMask |= linux.STATX_TYPE
 		}
 		lowerStat, err := fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
-			Root:  origin.lower,
-			Start: origin.lower,
-			Path:  fspath.Parse(origin.lowerPath),
+			Root:         origin.lower,
+			Start:        origin.lower,
+			Path:         fspath.Parse(origin.lowerPath),
 			ResolveFlags: linux.RESOLVE_NO_SYMLINKS,
 		}, restoreStatOptions(origin.lower, lowerMask))
 		if origin.lowerPath != "" && unavailableOriginPath(err) {
@@ -471,16 +471,16 @@ func (fs *filesystem) originPathSubtreeLocked(path string, visit func(string, *o
 	if node == nil {
 		return
 	}
-	var walk func(*originPathIndexNode)
-	walk = func(node *originPathIndexNode) {
+	var walk func(*originPathIndexNode, map[string]*overlayOrigin)
+	walk = func(node *originPathIndexNode, origins map[string]*overlayOrigin) {
 		if node.path != "" {
-			visit(node.path, fs.upperOriginPaths[node.path])
+			visit(node.path, origins[node.path])
 		}
 		for _, child := range node.children {
-			walk(child)
+			walk(child, origins)
 		}
 	}
-	walk(node)
+	walk(node, fs.upperOriginPaths)
 }
 
 // originPathNodeLocked finds a path without allocating path components.

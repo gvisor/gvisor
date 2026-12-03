@@ -1043,7 +1043,7 @@ func (d *dentry) decRefLocked(ctx context.Context) {
 		refs.LogDecRef(d, r)
 	}
 	if r == 0 {
-		d.checkDropLocked(ctx)
+		d.checkDropLocked(ctx) // +checklocksforce: decRefLocked requires d.fs.renameMu.
 	} else if r < 0 {
 		panic("overlay.dentry.decRefLocked() called without holding a reference")
 	}
@@ -1053,6 +1053,7 @@ func (d *dentry) decRefLocked(ctx context.Context) {
 // becomes deleted.
 //
 // Preconditions: d.fs.renameMu must be locked for writing.
+// +checklocks:d.fs.renameMu
 func (d *dentry) checkDropLocked(ctx context.Context) {
 	// Dentries with a positive reference count must be retained. (The only way
 	// to obtain a reference on a dentry with zero references is via path
@@ -1079,6 +1080,7 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 // Preconditions:
 //   - d.fs.renameMu must be locked for writing.
 //   - d.refs == 0.
+//
 // +checklocks:d.fs.renameMu
 func (d *dentry) destroyLocked(ctx context.Context) {
 	switch d.refs.Load() {
