@@ -17,9 +17,12 @@ package gofer
 import (
 	"errors"
 	"fmt"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -96,6 +99,290 @@ func TestDestroyIdempotent(t *testing.T) {
 	}
 	child.checkCachingLocked(ctx, true /* renameMuWriteLocked */, false /* keepRenameMu */)
 	child.checkCachingLocked(ctx, true /* renameMuWriteLocked */, false /* keepRenameMu */)
+}
+
+func dentryCacheLen(cache *dentryCache) uint64 {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.dentriesLen
+}
+
+func dentryCacheEvicting(cache *dentryCache) bool {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.evicting
+}
+
+func inSyncableDentries(fs *filesystem, target *dentry) bool {
+	fs.syncMu.Lock()
+	defer fs.syncMu.Unlock()
+	for elem := fs.syncableDentries.Front(); elem != nil; elem = elem.Next() {
+		if elem.d == target {
+			return true
+		}
+	}
+	return false
+}
+
+func newDentryCacheTest(ctx context.Context, t *testing.T, cache *dentryCache) (*filesystem, func(parent *dentry, ino uint64) *dentry) {
+	t.Helper()
+	fs := &filesystem{
+		mf:                pgalloc.MemoryFileFromContext(ctx),
+		inoByKey:          make(map[inoKey]uint64),
+		inodeByKey:        make(map[inoKey]*inode),
+		clock:             ktime.RealtimeClockFromContext(ctx),
+		devMinorByHostDev: map[uint64]uint32{0: 1},
+		dentryCache:       cache,
+		client:            &lisafs.Client{},
+	}
+	var id uint64
+	return fs, func(parent *dentry, ino uint64) *dentry {
+		t.Helper()
+		id++
+		st := lisafs.Statx{Mask: linux.STATX_TYPE | linux.STATX_MODE, Mode: linux.S_IFDIR | 0777}
+		if ino != 0 {
+			st = lisafs.Statx{Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE, Mode: linux.S_IFREG | 0644, Ino: ino}
+		}
+		d, err := fs.newLisafsDentry(ctx, &lisafs.Inode{ControlFD: lisafs.InvalidFDID, Stat: st})
+		if err != nil {
+			t.Fatalf("newLisafsDentry: %v", err)
+		}
+		if parent != nil {
+			parent.opMu.Lock()
+			parent.childrenMu.Lock()
+			parent.cacheNewChildLocked(d, fmt.Sprint(id))
+			parent.childrenMu.Unlock()
+			parent.opMu.Unlock()
+		}
+		return d
+	}
+}
+
+func TestDentryCacheOverflow(t *testing.T) {
+	t.Run("batch_and_parents", func(t *testing.T) {
+		ctx := contexttest.Context(t)
+		fs, newD := newDentryCacheTest(ctx, t, &dentryCache{maxCachedDentries: 8})
+		root := newD(nil, 0)
+		p0, p1 := newD(root, 0), newD(root, 0)
+		leaves := []*dentry{newD(p0, 0), newD(p1, 0)}
+		for len(leaves) <= 8 {
+			leaves = append(leaves, newD(root, 0))
+		}
+		fs.renameMu.Lock()
+		defer fs.renameMu.Unlock()
+		for _, d := range leaves {
+			d.checkCachingLocked(ctx, true, false)
+		}
+		// Evicting leaves[0..1] returns p0,p1 to cache, so leaves[0..4] evict to reach 6.
+		if got := dentryCacheLen(fs.dentryCache); got != 6 {
+			t.Fatalf("dentriesLen=%d, want 6", got)
+		}
+		for i, p := range []*dentry{p0, p1} {
+			if got := p.refs.Load(); got != 0 {
+				t.Errorf("p%d.refs=%d, want 0", i, got)
+			}
+		}
+		for i, d := range leaves {
+			want := int64(0)
+			if i < 5 {
+				want = -1
+			}
+			if got := d.refs.Load(); got != want {
+				t.Errorf("leaves[%d].refs=%d, want %d", i, got, want)
+			}
+		}
+		// Refilling to 8 triggers no eviction.
+		for range 2 {
+			newD(root, 0).checkCachingLocked(ctx, true, false)
+		}
+		if got := dentryCacheLen(fs.dentryCache); got != 8 || leaves[5].refs.Load() != 0 {
+			t.Errorf("after refill: len=%d leaves[5].refs=%d, want 8, 0", dentryCacheLen(fs.dentryCache), leaves[5].refs.Load())
+		}
+	})
+
+	for _, dcache := range []uint64{0, 3} {
+		t.Run(fmt.Sprintf("small_%d", dcache), func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			fs, newD := newDentryCacheTest(ctx, t, &dentryCache{maxCachedDentries: dcache})
+			root := newD(nil, 0)
+			leaves := make([]*dentry, dcache+1)
+			fs.renameMu.Lock()
+			defer fs.renameMu.Unlock()
+			for i := range leaves {
+				leaves[i] = newD(root, 0)
+				leaves[i].checkCachingLocked(ctx, true, false)
+			}
+			if got := dentryCacheLen(fs.dentryCache); got != dcache {
+				t.Fatalf("dentriesLen=%d, want %d", got, dcache)
+			}
+			if leaves[0].refs.Load() != -1 || (dcache > 0 && leaves[1].refs.Load() != 0) {
+				t.Errorf("unexpected leaf refs for dcache=%d", dcache)
+			}
+		})
+	}
+
+	t.Run("referenced_tail", func(t *testing.T) {
+		ctx := contexttest.Context(t)
+		fs, newD := newDentryCacheTest(ctx, t, &dentryCache{maxCachedDentries: 8})
+		root := newD(nil, 0)
+		leaves := make([]*dentry, 10)
+		for i := range leaves {
+			leaves[i] = newD(root, 0)
+		}
+		for _, d := range leaves[:8] {
+			d.checkCachingLocked(ctx, false, false)
+		}
+		leaves[0].IncRef()
+		// Removing stale tail restores len=8 without draining to 6.
+		leaves[8].checkCachingLocked(ctx, false, false)
+		if got := dentryCacheLen(fs.dentryCache); got != 8 || leaves[1].refs.Load() != 0 || dentryCacheEvicting(fs.dentryCache) {
+			t.Fatalf("stale tail: len=%d leaves[1]=%d evicting=%t", got, leaves[1].refs.Load(), dentryCacheEvicting(fs.dentryCache))
+		}
+		// Next overflow hits unreferenced leaves[1] and drains to 6.
+		leaves[9].checkCachingLocked(ctx, false, false)
+		if got := dentryCacheLen(fs.dentryCache); got != 6 || leaves[3].refs.Load() != -1 || leaves[4].refs.Load() != 0 {
+			t.Errorf("real overflow: len=%d leaves[3]=%d leaves[4]=%d", got, leaves[3].refs.Load(), leaves[4].refs.Load())
+		}
+	})
+}
+
+func TestGlobalDentryCacheOverflow(t *testing.T) {
+	ctx := contexttest.Context(t)
+	cache := &dentryCache{isGlobal: true, maxCachedDentries: 8}
+	fs1, newD1 := newDentryCacheTest(ctx, t, cache)
+	fs2, newD2 := newDentryCacheTest(ctx, t, cache)
+	root1, root2 := newD1(nil, 0), newD2(nil, 0)
+	var leaves2 []*dentry
+	fs2.renameMu.Lock()
+	for range 4 {
+		d := newD2(root2, 0)
+		leaves2 = append(leaves2, d)
+		d.checkCachingLocked(ctx, true, false)
+	}
+	fs2.renameMu.Unlock()
+	fs1.renameMu.Lock()
+	for range 5 {
+		newD1(root1, 0).checkCachingLocked(ctx, true, false)
+	}
+	fs1.renameMu.Unlock()
+	// Global cache evicts only the single oldest foreign victim.
+	if got := dentryCacheLen(cache); got != 8 || leaves2[0].refs.Load() != -1 || leaves2[1].refs.Load() != 0 {
+		t.Errorf("global overflow: len=%d l0=%d l1=%d, want 8, -1, 0", got, leaves2[0].refs.Load(), leaves2[1].refs.Load())
+	}
+}
+
+func TestDentryCacheConcurrentOverflow(t *testing.T) {
+	setup := func(t *testing.T, n int) (context.Context, *filesystem, []*dentry, chan struct{}) {
+		t.Helper()
+		ctx := contexttest.Context(t)
+		fs, newD := newDentryCacheTest(ctx, t, &dentryCache{maxCachedDentries: 8})
+		root := newD(nil, 0)
+		leaves := make([]*dentry, n)
+		for i := range leaves {
+			leaves[i] = newD(root, 0)
+		}
+		for _, d := range leaves[:8] {
+			d.checkCachingLocked(ctx, false, false)
+		}
+		fs.renameMu.RLock()
+		done := make(chan struct{})
+		go func() {
+			leaves[8].checkCachingLocked(ctx, false, false)
+			close(done)
+		}()
+		for dentryCacheLen(fs.dentryCache) < 9 {
+			runtime.Gosched()
+		}
+		return ctx, fs, leaves, done
+	}
+
+	t.Run("stale_should_evict", func(t *testing.T) {
+		ctx, fs, leaves, done := setup(t, 9)
+		for _, d := range leaves[:2] {
+			d.IncRef()
+			d.checkCachingLocked(ctx, false, false)
+		}
+		fs.renameMu.RUnlock()
+		<-done
+		if got := dentryCacheLen(fs.dentryCache); got != 7 || leaves[2].refs.Load() != 0 || dentryCacheEvicting(fs.dentryCache) {
+			t.Errorf("stale: len=%d leaves[2]=%d evicting=%t", got, leaves[2].refs.Load(), dentryCacheEvicting(fs.dentryCache))
+		}
+	})
+
+	t.Run("single_evictor", func(t *testing.T) {
+		ctx, fs, leaves, g1Done := setup(t, 10)
+		g2Done := make(chan struct{})
+		go func() {
+			leaves[9].checkCachingLocked(ctx, false, false)
+			close(g2Done)
+		}()
+		select {
+		case <-g2Done:
+		case <-time.After(2 * time.Second):
+			fs.renameMu.RUnlock()
+			<-g1Done
+			<-g2Done
+			t.Fatal("second overflower blocked on renameMu.Lock()")
+		}
+		fs.renameMu.RUnlock()
+		<-g1Done
+		if got := dentryCacheLen(fs.dentryCache); got != 6 || dentryCacheEvicting(fs.dentryCache) {
+			t.Errorf("single_evictor: len=%d evicting=%t, want 6, false", got, dentryCacheEvicting(fs.dentryCache))
+		}
+	})
+}
+
+func TestDentryCacheDeepParentChain(t *testing.T) {
+	prev := debug.SetMaxStack(1 << 20)
+	defer debug.SetMaxStack(prev)
+	ctx := contexttest.Context(t)
+	fs, newD := newDentryCacheTest(ctx, t, &dentryCache{maxCachedDentries: 0})
+	root := newD(nil, 0)
+	root.IncRef()
+	cur := root
+	for range 2000 {
+		cur = newD(cur, 0)
+	}
+	cur.checkCachingLocked(ctx, false, false)
+	if got := dentryCacheLen(fs.dentryCache); got != 0 || root.refs.Load() != 1 || dentryCacheEvicting(fs.dentryCache) {
+		t.Errorf("deep chain: len=%d root.refs=%d evicting=%t", got, root.refs.Load(), dentryCacheEvicting(fs.dentryCache))
+	}
+}
+
+func TestDentryCacheBatchHardLinks(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fs, newD := newDentryCacheTest(ctx, t, &dentryCache{maxCachedDentries: 8})
+	root := newD(nil, 0)
+
+	// One hard link evicted (!destroyInode) while sibling stays cached.
+	link1, link2 := newD(root, 42), newD(root, 42)
+	shared := link1.inode
+	link1.checkCachingLocked(ctx, false, false)
+	for range 6 {
+		newD(root, 0).checkCachingLocked(ctx, false, false)
+	}
+	link2.checkCachingLocked(ctx, false, false)
+	newD(root, 0).checkCachingLocked(ctx, false, false)
+	if link1.refs.Load() != -1 || inSyncableDentries(fs, link1) || link2.refs.Load() != 0 || !inSyncableDentries(fs, link2) || shared.refs.ReadRefs() != 1 {
+		t.Fatalf("partial hard-link eviction: l1=%d l2=%d inodeRefs=%d", link1.refs.Load(), link2.refs.Load(), shared.refs.ReadRefs())
+	}
+
+	// Both hard links evicted in one batch (destroys shared inode once).
+	fs2, newD2 := newDentryCacheTest(ctx, t, &dentryCache{maxCachedDentries: 8})
+	root2 := newD2(nil, 0)
+	a, b := newD2(root2, 43), newD2(root2, 43)
+	shared2 := a.inode
+	a.checkCachingLocked(ctx, false, false)
+	b.checkCachingLocked(ctx, false, false)
+	for range 7 {
+		newD2(root2, 0).checkCachingLocked(ctx, false, false)
+	}
+	fs2.inodeMu.Lock()
+	_, inMap := fs2.inodeByKey[shared2.inoKey]
+	fs2.inodeMu.Unlock()
+	if a.refs.Load() != -1 || b.refs.Load() != -1 || shared2.refs.ReadRefs() != 0 || inMap || inSyncableDentries(fs2, a) || inSyncableDentries(fs2, b) {
+		t.Errorf("full hard-link batch: a=%d b=%d inodeRefs=%d inMap=%t", a.refs.Load(), b.refs.Load(), shared2.refs.ReadRefs(), inMap)
+	}
 }
 
 func TestStringFixedCache(t *testing.T) {
@@ -385,7 +672,10 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 	if err != nil {
 		t.Fatalf("clientSock.Release: %v", err)
 	}
-	data := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,cache=remote_revalidating", sockFD, sockFD)
+	data := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d", sockFD, sockFD)
+	if !strings.Contains(extraOpts, "cache=") {
+		data += ",cache=remote_revalidating"
+	}
 	if extraOpts != "" {
 		data += "," + extraOpts
 	}
@@ -811,4 +1101,45 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SetProcSelfFD") {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
 	}
+}
+
+func TestOverlayDentryCacheLimit(t *testing.T) {
+	dummyStat := lisafs.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+		Mode: linux.S_IFREG | 0644,
+		Ino:  2,
+	}
+	for _, tc := range []struct {
+		name      string
+		extraData string
+		wantLimit uint64
+	}{
+		{"exclusive default", "cache=fscache", defaultMaxCachedDentries},
+		{"writethrough default", "cache=fscache_writethrough", defaultMaxCachedDentries},
+		{"exclusive dcache=5000", "cache=fscache,dcache=5000", 5000},
+		{"exclusive dcache=10", "cache=fscache,dcache=10", 10},
+		{"exclusive dcache=0", "cache=fscache,dcache=0", 0},
+		{"shared", "cache=remote_revalidating,dcache=5000", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, root := mountTestLisafsFSWithOpts(t, dummyStat, tc.extraData)
+			limiter := root.Mount().Filesystem().Impl().(vfs.FilesystemImplOverlayDentryCacheLimit)
+			if got := limiter.OverlayDentryCacheLimit(); got != tc.wantLimit {
+				t.Errorf("OverlayDentryCacheLimit() = %d, want %d", got, tc.wantLimit)
+			}
+		})
+	}
+
+	t.Run("global", func(t *testing.T) {
+		prev := globalDentryCache
+		globalDentryCache = nil
+		t.Cleanup(func() { globalDentryCache = prev })
+		SetDentryCacheSize(100)
+
+		_, _, _, _, root := mountTestLisafsFSWithOpts(t, dummyStat, "cache=fscache,dcache=42")
+		limiter := root.Mount().Filesystem().Impl().(vfs.FilesystemImplOverlayDentryCacheLimit)
+		if got := limiter.OverlayDentryCacheLimit(); got != 0 {
+			t.Errorf("OverlayDentryCacheLimit() = %d, want 0", got)
+		}
+	})
 }

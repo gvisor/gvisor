@@ -15,13 +15,39 @@
 package overlay
 
 import (
-	"context"
+	goContext "context"
 
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
-func (d *dentry) afterLoad(context.Context) {
+var (
+	_ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
+	_ vfs.FilesystemImplStackDepth           = (*filesystem)(nil)
+)
+
+// StackDepth implements vfs.FilesystemImplStackDepth.StackDepth.
+func (fs *filesystem) StackDepth() int {
+	return fs.stackDepth
+}
+
+// PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
+func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
+	fs.drainDentryCache(ctx)
+	return nil
+}
+
+// BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
+func (fs *filesystem) BeforeResume(context.Context) {}
+
+// CompleteRestore implements
+// vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
+func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOptions) error {
+	return nil
+}
+
+func (d *dentry) afterLoad(goContext.Context) {
 	if d.refs.Load() != -1 {
 		refs.Register(d)
 	}
@@ -33,7 +59,7 @@ func (d *dentry) saveParent() *dentry {
 }
 
 // loadParent is called by stateify.
-func (d *dentry) loadParent(_ context.Context, parent *dentry) {
+func (d *dentry) loadParent(_ goContext.Context, parent *dentry) {
 	d.parent.Store(parent)
 }
 
@@ -43,7 +69,7 @@ func (d *dentry) saveAccessACL() *vfs.PosixACL {
 }
 
 // loadAccessACL is called by stateify.
-func (d *dentry) loadAccessACL(_ context.Context, accessACL *vfs.PosixACL) {
+func (d *dentry) loadAccessACL(_ goContext.Context, accessACL *vfs.PosixACL) {
 	d.accessACL.Store(accessACL)
 }
 
@@ -53,6 +79,6 @@ func (d *dentry) saveDefaultACL() *vfs.PosixACL {
 }
 
 // loadDefaultACL is called by stateify.
-func (d *dentry) loadDefaultACL(_ context.Context, defaultACL *vfs.PosixACL) {
+func (d *dentry) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 	d.defaultACL.Store(defaultACL)
 }

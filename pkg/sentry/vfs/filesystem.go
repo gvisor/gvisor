@@ -646,3 +646,11 @@ type MountRootPathProvider interface {
 	// MountRootPath returns the root path of the mount rooted at vd in mountinfo.
 	MountRootPath(ctx context.Context, vd VirtualDentry) string
 }
+
+// FilesystemImplOverlayDentryCacheLimit may be implemented by a
+// FilesystemImpl that maintains a per-mount dentry cache and allows an
+// internal single-lower overlay above it to assume its cache budget.
+// Returning 0 disables overlay dentry caching.
+type FilesystemImplOverlayDentryCacheLimit interface {
+	OverlayDentryCacheLimit() uint64
+}

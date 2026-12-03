@@ -73,9 +73,8 @@ func putDentrySlice(ds *[]*dentry) {
 	dentrySlicePool.Put(ds)
 }
 
-// renameMuRUnlockAndCheckDrop calls fs.renameMu.RUnlock(), then calls
-// dentry.checkDropLocked on all dentries in *dsp with fs.renameMu locked for
-// writing.
+// renameMuRUnlockAndCheckDrop calls fs.renameMu.RUnlock(), then caches or
+// destroys the dentries in *dsp that have no references.
 //
 // dsp is a pointer-to-pointer since defer evaluates its arguments immediately,
 // but dentry slices are allocated lazily, and it's much easier to say "defer
@@ -89,23 +88,7 @@ func (fs *filesystem) renameMuRUnlockAndCheckDrop(ctx context.Context, dsp **[]*
 	if *dsp == nil {
 		return
 	}
-	ds := **dsp
-	// Only go through calling dentry.checkDropLocked() (which requires
-	// re-locking renameMu) if we actually have any dentries with zero refs.
-	checkAny := false
-	for i := range ds {
-		if ds[i].refs.Load() == 0 {
-			checkAny = true
-			break
-		}
-	}
-	if checkAny {
-		fs.renameMu.NestedLock(idx)
-		for _, d := range ds {
-			d.checkDropLocked(ctx)
-		}
-		fs.renameMu.NestedUnlock(idx)
-	}
+	fs.cacheOrDrop(ctx, **dsp)
 	putDentrySlice(*dsp)
 }
 
@@ -1303,6 +1286,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err := renamed.copyUpLocked(ctx); err != nil {
 		return err
 	}
+	if !renamed.isDir() {
+		ds = appendDentry(ds, renamed)
+	}
 	// If renamed is a directory, all of its descendants need to be copied-up
 	// before they're renamed on the upper layer.
 	if renamed.isDir() {
@@ -1320,6 +1306,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		// descendants if it's a directory) must be copied-up too.
 		if err := replaced.copyUpLocked(ctx); err != nil {
 			return err
+		}
+		if !replaced.isDir() {
+			ds = appendDentry(ds, replaced)
 		}
 		if replaced.isDir() {
 			replacedDirIdx := replaced.dirLockIndex(dirLockD1Replaced)
@@ -2070,6 +2059,9 @@ func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 	}
 
 	err = fs.setXattrLocked(ctx, d, rp.Mount(), rp.Credentials(), &opts)
+	if !d.isDir() && d.isCopiedUp() {
+		ds = appendDentry(ds, d)
+	}
 	if err == nil {
 		d.InotifyWithParent(withDropList(ctx, &ds), linux.IN_ATTRIB, 0 /* cookie */, vfs.InodeEvent)
 	}
@@ -2127,6 +2119,9 @@ func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 	}
 
 	err = fs.removeXattrLocked(ctx, d, rp.Mount(), rp.Credentials(), name)
+	if !d.isDir() && d.isCopiedUp() {
+		ds = appendDentry(ds, d)
+	}
 	if err == nil {
 		d.InotifyWithParent(withDropList(ctx, &ds), linux.IN_ATTRIB, 0 /* cookie */, vfs.InodeEvent)
 	}
@@ -2202,6 +2197,9 @@ func (fs *filesystem) SetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, 
 		return nil, 0, err
 	}
 	newACL, mode, err := fs.setPosixACLLocked(ctx, d, rp.Credentials(), rp.Mount(), t, acl, clearSGID)
+	if !d.isDir() && d.isCopiedUp() {
+		ds = appendDentry(ds, d)
+	}
 	return newACL, mode, err
 }
 
