@@ -311,11 +311,16 @@ func (fd *directoryFD) Seek(ctx context.Context, offset int64, whence int32) (in
 
 // Sync implements vfs.FileDescriptionImpl.Sync. Forwards sync to the upper
 // layer, if there is one. The lower layer doesn't need to sync because it
-// never changes.
+// never changes. Syncing the upper layer directory opens it for reading,
+// which needs LANDLOCK_ACCESS_FS_READ_DIR on it from d.fs's creator's domain
+// (see filesystem.checkLayerAccess).
 func (fd *directoryFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	d := fd.dentry()
 	if !d.isCopiedUp() {
 		return nil
+	}
+	if err := d.fs.checkLayerAccess(ctx, d.upperVD, linux.LANDLOCK_ACCESS_FS_READ_DIR); err != nil {
+		return err
 	}
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
 	pop := vfs.PathOperation{

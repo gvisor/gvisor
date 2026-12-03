@@ -40,6 +40,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -4073,6 +4074,104 @@ TEST(LandlockV1Test, TiocgptpeerViaBindMountedPtmxNeedsNoSearchOnParent) {
     _exit(ClassifyErrno(replica < 0 ? -1 : 0));
   }));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrOk)
+      << "exit status " << status;
+}
+
+// Exits after a failure, with errno set, to create an overlay: with
+// kUnsupported if the host Linux kernel lacks a facility that the overlay
+// needs, and with kSetup otherwise. gVisor supports the overlays that the
+// tests below create, so every failure on gVisor is a setup failure.
+[[noreturn]] void ExitOverlayCreationFailed() {
+  const bool missing = !IsRunningOnGvisor() &&
+                       (errno == ENOSYS || errno == ENODEV || errno == EPERM ||
+                        errno == EINVAL || errno == EOPNOTSUPP);
+  _exit(missing ? kUnsupported : kSetup);
+}
+
+// Mounts a private tmpfs on root, creates root/{lower,upper,work}, and
+// returns an fsmount(2) descriptor for an overlay of them that a child
+// process created with FSCONFIG_CMD_CREATE after running restrict(), so that
+// the child's domain is the overlay's creator domain. setup() runs before
+// the overlay is configured. Must be called in a forked process. If the
+// overlay cannot be created, exits as ExitOverlayCreationFailed() does; if
+// restrict() exits, or the child is killed by a signal, exits with the
+// child's exit status, or with kSetup for a signal.
+int MountOverlayCreatedUnder(const std::string& root,
+                             const std::function<void()>& setup,
+                             const std::function<void()>& restrict) {
+  TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+  TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
+  TEST_PCHECK(mount("tmpfs", root.c_str(), "tmpfs", 0, nullptr) == 0);
+  const std::string lower = JoinPath(root, "lower");
+  const std::string upper = JoinPath(root, "upper");
+  const std::string work = JoinPath(root, "work");
+  for (const std::string& dir : {lower, upper, work}) {
+    TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+  }
+  setup();
+  int fs_fd = syscall(SYS_fsopen, "overlay", 0);
+  if (fs_fd < 0 ||
+      syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "lowerdir",
+              lower.c_str(), 0) != 0 ||
+      syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "upperdir",
+              upper.c_str(), 0) != 0 ||
+      syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "workdir", work.c_str(),
+              0) != 0) {
+    ExitOverlayCreationFailed();
+  }
+  pid_t pid = fork();
+  TEST_PCHECK(pid >= 0);
+  if (pid == 0) {
+    restrict();
+    if (syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr, nullptr,
+                0) != 0) {
+      ExitOverlayCreationFailed();
+    }
+    _exit(0);
+  }
+  int creator_status;
+  TEST_PCHECK(waitpid(pid, &creator_status, 0) == pid);
+  if (!WIFEXITED(creator_status)) {
+    _exit(kSetup);
+  }
+  if (WEXITSTATUS(creator_status) != 0) {
+    _exit(WEXITSTATUS(creator_status));
+  }
+  int mfd = syscall(SYS_fsmount, fs_fd, 0, 0);
+  TEST_PCHECK(mfd >= 0);
+  close(fs_fd);
+  return mfd;
+}
+
+TEST(LandlockV1Test, OverlayDirectoryFsyncChecksCreatorDomainOnUpperDir) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string work = JoinPath(root.path(), "work");
+    // The overlay's creator may read the lower and work directories, but not
+    // the upper directories.
+    int mfd = MountOverlayCreatedUnder(
+        root.path(),
+        [&] { TEST_PCHECK(mkdir(JoinPath(lower, "d").c_str(), 0755) == 0); },
+        [&] {
+          int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_DIR);
+          AddPathRule(ruleset, lower, LANDLOCK_ACCESS_FS_READ_DIR);
+          AddPathRule(ruleset, work, LANDLOCK_ACCESS_FS_READ_DIR);
+          EnforceOrDie(ruleset);
+        });
+    int dfd = openat(mfd, "d", O_RDONLY | O_DIRECTORY);
+    TEST_PCHECK(dfd >= 0);
+    // Copy d up. fsync(2) of dfd then syncs the upper directory, which the
+    // creator's domain does not allow to be read.
+    TEST_PCHECK(fchmodat(mfd, "d", 0750, 0) == 0);
+    _exit(ClassifyErrno(fsync(dfd)));
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
       << "exit status " << status;
 }
 
