@@ -44,14 +44,7 @@ declare_mutex(
     prefix = "dir",
 )
 
-declare_mutex(
-    name = "dev_mutex",
-    out = "dev_mutex.go",
-    package = "overlay",
-    prefix = "dev",
-)
-
-declare_mutex(
+declare_rwmutex(
     name = "dir_cache_mutex",
     out = "dir_cache_mutex.go",
     package = "overlay",
@@ -139,7 +132,6 @@ go_library(
         "copy_up.go",
         "create_creds_mutex.go",
         "data_rwmutex.go",
-        "dev_mutex.go",
         "dir_cache_mutex.go",
         "dir_fd_mutex.go",
         "dir_mutex.go",

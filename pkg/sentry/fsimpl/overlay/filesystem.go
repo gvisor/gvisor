@@ -205,9 +205,6 @@ func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name s
 //   - fs.renameMu must be locked.
 //   - parent.dirMu must be locked.
 func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name string) (*dentry, lookupLayer, error) {
-	if err := fs.ensureDirInoCache(ctx); err != nil {
-		return nil, lookupLayerNone, err
-	}
 	childPath := fspath.Parse(name)
 	child := fs.newDentry()
 	topLookupLayer := lookupLayerNone
@@ -700,6 +697,10 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			Start: parent.upperVD,
 			Path:  fspath.Parse(childName),
 		}
+		upperPath, err := fs.upperOriginPath(ctx, parent.upperVD, childName)
+		if err != nil {
+			return err
+		}
 		if haveUpperWhiteout {
 			if err := vfsObj.UnlinkAt(ctx, fs.creds, &newpop); err != nil {
 				return err
@@ -715,6 +716,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			}
 			return err
 		}
+		old.linkOriginPath(upperPath)
 		old.watches.Notify(withDropList(ctx, ds), "", linux.IN_ATTRIB, 0 /* cookie */, vfs.InodeEvent, false /* unlinked */)
 		return nil
 	})
@@ -1337,6 +1339,17 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		Path:  fspath.Parse(newName),
 	}
 
+	oldOriginPath, err := fs.upperOriginPath(ctx, oldParent.upperVD, oldName)
+	if err != nil {
+		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+		return err
+	}
+	newOriginPath, err := fs.upperOriginPath(ctx, newParent.upperVD, newName)
+	if err != nil {
+		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+		return err
+	}
+
 	needRecreateWhiteouts := false
 	cleanupRecreateWhiteouts := func() {
 		if !needRecreateWhiteouts {
@@ -1425,6 +1438,8 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 
+	fs.renameOriginPaths(oldOriginPath, newOriginPath, renamed.isDir() || (exchange && replaced.isDir()), exchange)
+
 	if exchange {
 		// Below this point, renamed is at newpop and replaced is at oldpop.
 		// Commit the exchange, update the overlay filesystem tree, and abandon
@@ -1445,9 +1460,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		// merged into the destination. RenameAt has already succeeded, so a
 		// failure here is an unrecoverable overlay inconsistency.
 		if renamed.isDir() {
-		renamed.renamedLowerDir = len(renamed.lowerVDs) != 0
-	}
-	if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
+			renamed.renamedLowerDir = len(renamed.lowerVDs) != 0
+		}
+		if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 				Name:  fs.xattrOpaque,
 				Value: "y",
@@ -1774,9 +1789,6 @@ func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts 
 
 // StatAt implements vfs.FilesystemImpl.StatAt.
 func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.StatOptions) (linux.Statx, error) {
-	if err := fs.ensureDirInoCache(ctx); err != nil {
-		return linux.Statx{}, err
-	}
 	var d *dentry
 	if rp.Done() {
 		d = rp.Start().Impl().(*dentry)
@@ -1937,6 +1949,11 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		Start: parent.upperVD,
 		Path:  fspath.Parse(name),
 	}
+	upperPath, err := fs.upperOriginPath(ctx, parent.upperVD, name)
+	if err != nil {
+		vfsObj.AbortDeleteDentry(&child.vfsd)
+		return err
+	}
 	switch childLayer {
 	case lookupLayerUpper:
 		// Remove the existing file on the upper layer.
@@ -1961,6 +1978,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		}
 	}
 
+	fs.unlinkOriginPath(upperPath)
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	delete(parent.children, name)
 	if !child.isDir() {

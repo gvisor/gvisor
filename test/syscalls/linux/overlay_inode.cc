@@ -16,12 +16,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,7 @@
 #include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -150,6 +153,257 @@ TEST(OverlayInode, StableIdentity) {
     EXPECT_EQ(DirentIno(merged_sub, "file"), after.st_ino);
   }
 }
+
+// A directory listing concurrent with copy-up uses the identity of the file
+// exposed by stat, including while regular file contents are being copied.
+TEST(OverlayInode, ConcurrentCopyUpReaddir) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(mount("", base.path().c_str(), "tmpfs", 0, ""),
+              SyscallSucceeds());
+  auto umount_base = Cleanup(
+      [&base] { EXPECT_THAT(umount(base.path().c_str()), SyscallSucceeds()); });
+  const std::string lower = JoinPath(base.path(), "lower");
+  const std::string upper = JoinPath(base.path(), "upper");
+  const std::string work = JoinPath(base.path(), "work");
+  const std::string merged = JoinPath(base.path(), "merged");
+  for (const std::string& dir : {lower, upper, work, merged}) {
+    ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  }
+  constexpr int kFiles = 16;
+  for (int i = 0; i < kFiles; i++) {
+    const FileDescriptor created = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(JoinPath(lower, std::to_string(i)), O_CREAT | O_WRONLY, 0644));
+    ASSERT_THAT(ftruncate(created.get(), 4 << 20), SyscallSucceeds());
+  }
+  ASSERT_THAT(mount("overlay", merged.c_str(), "overlay", 0,
+                    absl::StrCat("lowerdir=", lower, ",upperdir=", upper,
+                                 ",workdir=", work)
+                        .c_str()),
+              SyscallSucceeds());
+  auto umount_merged = Cleanup(
+      [&merged] { EXPECT_THAT(umount(merged.c_str()), SyscallSucceeds()); });
+  std::vector<ino_t> inodes;
+  for (int i = 0; i < kFiles; i++) {
+    struct stat st;
+    ASSERT_THAT(stat(JoinPath(merged, std::to_string(i)).c_str(), &st),
+                SyscallSucceeds());
+    inodes.push_back(st.st_ino);
+  }
+  std::atomic<bool> start(false);
+  std::atomic<bool> done(false);
+  ScopedThread writer([&] {
+    while (!start.load()) {
+      sched_yield();
+    }
+    for (int i = 0; i < kFiles; i++) {
+      const int fd =
+          open(JoinPath(merged, std::to_string(i)).c_str(), O_WRONLY);
+      EXPECT_THAT(fd, SyscallSucceeds());
+      if (fd >= 0) {
+        EXPECT_THAT(close(fd), SyscallSucceeds());
+      }
+    }
+    done.store(true);
+  });
+  start.store(true);
+  do {
+    for (int i = 0; i < kFiles; i++) {
+      EXPECT_EQ(DirentIno(merged, std::to_string(i)), inodes[i]);
+    }
+  } while (!done.load());
+  writer.Join();
+  for (int i = 0; i < kFiles; i++) {
+    struct stat st;
+    ASSERT_THAT(stat(JoinPath(merged, std::to_string(i)).c_str(), &st),
+                SyscallSucceeds());
+    EXPECT_EQ(st.st_ino, inodes[i]);
+    EXPECT_EQ(DirentIno(merged, std::to_string(i)), st.st_ino);
+  }
+}
+
+// A failed data copy leaves the lower identity usable, and a later truncating
+// open can copy up the file without retaining the failed upper origin.
+TEST(OverlayInode, CopyUpNoSpaceRollback) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(mount("", base.path().c_str(), "tmpfs", 0, ""),
+              SyscallSucceeds());
+  auto umount_base = Cleanup(
+      [&base] { EXPECT_THAT(umount(base.path().c_str()), SyscallSucceeds()); });
+  const std::string lower = JoinPath(base.path(), "lower");
+  const std::string upperfs = JoinPath(base.path(), "upperfs");
+  const std::string merged = JoinPath(base.path(), "merged");
+  for (const std::string& dir : {lower, upperfs, merged}) {
+    ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  }
+  ASSERT_THAT(mount("", upperfs.c_str(), "tmpfs", 0, "size=4096"),
+              SyscallSucceeds());
+  auto umount_upper = Cleanup(
+      [&upperfs] { EXPECT_THAT(umount(upperfs.c_str()), SyscallSucceeds()); });
+  const std::string upper = JoinPath(upperfs, "upper");
+  const std::string work = JoinPath(upperfs, "work");
+  for (const std::string& dir : {upper, work}) {
+    ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  }
+  {
+    const FileDescriptor created = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(JoinPath(lower, "file"), O_CREAT | O_WRONLY, 0644));
+    const std::string data(16384, 'x');
+    ASSERT_THAT(write(created.get(), data.data(), data.size()),
+                SyscallSucceedsWithValue(data.size()));
+  }
+  ASSERT_THAT(mount("overlay", merged.c_str(), "overlay", 0,
+                    absl::StrCat("lowerdir=", lower, ",upperdir=", upper,
+                                 ",workdir=", work)
+                        .c_str()),
+              SyscallSucceeds());
+  auto umount_merged = Cleanup(
+      [&merged] { EXPECT_THAT(umount(merged.c_str()), SyscallSucceeds()); });
+  const std::string file = JoinPath(merged, "file");
+  const FileDescriptor held = ASSERT_NO_ERRNO_AND_VALUE(Open(file, O_RDONLY));
+  struct stat before;
+  ASSERT_THAT(fstat(held.get(), &before), SyscallSucceeds());
+  EXPECT_THAT(open(file.c_str(), O_WRONLY), SyscallFailsWithErrno(ENOSPC));
+  struct stat after;
+  ASSERT_THAT(stat(file.c_str(), &after), SyscallSucceeds());
+  EXPECT_EQ(before.st_dev, after.st_dev);
+  EXPECT_EQ(before.st_ino, after.st_ino);
+  EXPECT_EQ(before.st_size, after.st_size);
+  EXPECT_EQ(DirentIno(merged, "file"), after.st_ino);
+  const FileDescriptor truncated =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file, O_WRONLY | O_TRUNC));
+  ASSERT_THAT(fstat(truncated.get(), &after), SyscallSucceeds());
+  EXPECT_EQ(after.st_size, 0);
+}
+
+// Identities remain consistent when an overlay uses another overlay as its
+// lower layer, including files with and without an open descriptor at restore.
+TEST(OverlayInode, StackedRestoreIdentity) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const TempPath base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(mount("", base.path().c_str(), "tmpfs", 0, ""),
+              SyscallSucceeds());
+  auto umount_base = Cleanup(
+      [&base] { EXPECT_THAT(umount(base.path().c_str()), SyscallSucceeds()); });
+  const std::string lower = JoinPath(base.path(), "lower");
+  const std::string inner = JoinPath(base.path(), "inner");
+  const std::string outer = JoinPath(base.path(), "outer");
+  const std::string inner_upper = JoinPath(base.path(), "inner_upper");
+  const std::string inner_work = JoinPath(base.path(), "inner_work");
+  const std::string outer_upper = JoinPath(base.path(), "outer_upper");
+  const std::string outer_work = JoinPath(base.path(), "outer_work");
+  for (const std::string& dir : {lower, inner, outer, inner_upper, inner_work,
+                                 outer_upper, outer_work}) {
+    ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  }
+  for (const std::string& name : {"held", "unheld"}) {
+    const FileDescriptor created = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(JoinPath(lower, name), O_CREAT | O_WRONLY, 0644));
+  }
+  ASSERT_NO_FATAL_FAILURE(MountOverlay(
+      inner, absl::StrCat("lowerdir=", lower, ",upperdir=", inner_upper,
+                          ",workdir=", inner_work)));
+  auto umount_inner = Cleanup(
+      [&inner] { EXPECT_THAT(umount(inner.c_str()), SyscallSucceeds()); });
+  for (const std::string& name : {"held", "unheld"}) {
+    const FileDescriptor copied =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(JoinPath(inner, name), O_RDWR));
+  }
+  ASSERT_NO_FATAL_FAILURE(MountOverlay(
+      outer, absl::StrCat("lowerdir=", inner, ",upperdir=", outer_upper,
+                          ",workdir=", outer_work)));
+  auto umount_outer = Cleanup(
+      [&outer] { EXPECT_THAT(umount(outer.c_str()), SyscallSucceeds()); });
+  const FileDescriptor held =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(JoinPath(outer, "held"), O_RDWR));
+  {
+    const FileDescriptor copied =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(JoinPath(outer, "unheld"), O_RDWR));
+  }
+  struct stat held_before;
+  struct stat unheld_before;
+  ASSERT_THAT(fstat(held.get(), &held_before), SyscallSucceeds());
+  ASSERT_THAT(stat(JoinPath(outer, "unheld").c_str(), &unheld_before),
+              SyscallSucceeds());
+  const ino_t held_dirent_before = DirentIno(outer, "held");
+  const ino_t unheld_dirent_before = DirentIno(outer, "unheld");
+  for (int restore = 0; restore < 2; restore++) {
+    MaybeSave();
+    struct stat st;
+    ASSERT_THAT(fstat(held.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_dev, held_before.st_dev);
+    EXPECT_EQ(st.st_ino, held_before.st_ino);
+    EXPECT_EQ(DirentIno(outer, "held"), held_dirent_before);
+    ASSERT_THAT(stat(JoinPath(outer, "unheld").c_str(), &st),
+                SyscallSucceeds());
+    EXPECT_EQ(st.st_dev, unheld_before.st_dev);
+    EXPECT_EQ(st.st_ino, unheld_before.st_ino);
+    EXPECT_EQ(DirentIno(outer, "unheld"), unheld_dirent_before);
+  }
+}
+
+class OverlayInodeOriginPaths : public ::testing::TestWithParam<bool> {};
+
+// Copy-up identity follows a parent rename and survives through another hard
+// link after the copied-up name and its last open descriptor are removed.
+TEST_P(OverlayInodeOriginPaths, RenamedParentAndHardLink) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const TempPath base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  SKIP_IF(!GetParam() && ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(base.path())));
+  Cleanup umount_base;
+  if (GetParam()) {
+    ASSERT_THAT(mount("", base.path().c_str(), "tmpfs", 0, ""),
+                SyscallSucceeds());
+    umount_base = Cleanup([&base] {
+      EXPECT_THAT(umount(base.path().c_str()), SyscallSucceeds());
+    });
+  }
+  const std::string lower = JoinPath(base.path(), "lower");
+  const std::string upper = JoinPath(base.path(), "upper");
+  const std::string work = JoinPath(base.path(), "work");
+  const std::string merged = JoinPath(base.path(), "merged");
+  for (const std::string& dir :
+       {lower, upper, work, merged, JoinPath(lower, "sub")}) {
+    ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  }
+  {
+    const FileDescriptor created = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(JoinPath(lower, "sub/file"), O_CREAT | O_WRONLY, 0644));
+  }
+  ASSERT_NO_FATAL_FAILURE(
+      MountOverlay(merged, absl::StrCat("lowerdir=", lower, ",upperdir=", upper,
+                                        ",workdir=", work)));
+  auto umount_merged = Cleanup(
+      [&merged] { EXPECT_THAT(umount(merged.c_str()), SyscallSucceeds()); });
+  FileDescriptor held =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(JoinPath(merged, "sub/file"), O_RDWR));
+  struct stat before;
+  ASSERT_THAT(fstat(held.get(), &before), SyscallSucceeds());
+  const int renamed = rename(JoinPath(merged, "sub").c_str(),
+                             JoinPath(merged, "moved").c_str());
+  if (renamed != 0) {
+    ASSERT_FALSE(IsRunningOnGvisor());
+    ASSERT_THAT(renamed, SyscallFailsWithErrno(EXDEV));
+    return;
+  }
+  const std::string file = JoinPath(merged, "moved/file");
+  const std::string alias = JoinPath(merged, "moved/alias");
+  ASSERT_THAT(link(file.c_str(), alias.c_str()), SyscallSucceeds());
+  ASSERT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  held.reset();
+  MaybeSave();
+  struct stat after;
+  ASSERT_THAT(stat(alias.c_str(), &after), SyscallSucceeds());
+  EXPECT_EQ(before.st_dev, after.st_dev);
+  EXPECT_EQ(before.st_ino, after.st_ino);
+  EXPECT_EQ(DirentIno(JoinPath(merged, "moved"), "alias"), after.st_ino);
+}
+
+INSTANTIATE_TEST_SUITE_P(WithAndWithoutTmpfs, OverlayInodeOriginPaths,
+                         ::testing::Bool());
 
 // Checks that directory entry inodes match stat for subdirectories of a
 // directory that both layers supply. The subdirectories come from the lower

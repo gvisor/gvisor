@@ -16,6 +16,7 @@ package overlay
 
 import (
 	goContext "context"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -25,6 +26,29 @@ import (
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+var _ vfs.FilesystemImplRestoreDependenciesExtension = (*filesystem)(nil)
+
+// CompleteRestoreDependencies implements
+// vfs.FilesystemImplRestoreDependenciesExtension.CompleteRestoreDependencies.
+func (fs *filesystem) CompleteRestoreDependencies(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
+	fs.restoreDirInos.Do(func() {
+		layers := append([]vfs.VirtualDentry{fs.opts.UpperRoot}, fs.opts.LowerRoots...)
+		for _, layer := range layers {
+			if !layer.Ok() {
+				continue
+			}
+			if ext, ok := layer.Mount().Filesystem().Impl().(vfs.FilesystemImplRestoreDependenciesExtension); ok {
+				if err := ext.CompleteRestoreDependencies(ctx, opts); err != nil {
+					fs.restoreIdentityErr = err
+					return
+				}
+			}
+		}
+		fs.restoreIdentityErr = fs.rebuildRestoredDirInos(ctx)
+	})
+	return fs.restoreIdentityErr
+}
 
 func (d *dentry) afterLoad(goContext.Context) {
 	if d.refs.Load() != -1 {
@@ -43,11 +67,9 @@ func (d *dentry) afterLoad(goContext.Context) {
 func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 	fs.dirInoCacheMu.Lock()
 	pending := fs.restoredDentries
-	fs.restoredDentries = nil
 	origins := fs.dirInoCache
-	// Pin the layer while it is stated. destroyLocked drops its own layer
-	// references only after it takes dirInoCacheMu, so the pin is still held
-	// when that DecRef runs.
+	// Keep layer references valid while rebuilding identities. Tasks have not
+	// resumed, so no dentry can change layers during this pass.
 	type pinnedLayer struct {
 		d  *dentry
 		vd vfs.VirtualDentry
@@ -70,19 +92,71 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 			pin.vd.DecRef(ctx)
 		}
 	}()
+	pinnedOrigins := make(map[*overlayOrigin]vfs.VirtualDentry, min(len(pins), len(origins)))
+	for _, pin := range pins {
+		pin.d.fs.dirInoCacheMu.RLock()
+		origin := pin.d.origin
+		pin.d.fs.dirInoCacheMu.RUnlock()
+		if origin != nil {
+			pinnedOrigins[origin] = pin.vd
+		}
+	}
 
-	// Only copy-up origins require saved state. Their upper references identify
-	// the current objects even when the backing filesystem changed at restore.
+	// Rebuild keys from restored upper objects and derive their identities
+	// from lower origins.
 	rebuilt := make(map[layerDevNoAndIno]*overlayOrigin, len(origins))
 	identities := make(map[overlayIdentity]struct{}, len(origins))
 	var discarded []*overlayOrigin
+	fs.dirInoCacheMu.Lock()
 	for _, origin := range origins {
-		stat, err := fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
-			Root:  origin.upper,
-			Start: origin.upper,
-		}, &vfs.StatOptions{Mask: linux.STATX_INO})
+		origin.liveDentries = 0
+	}
+	fs.dirInoCacheMu.Unlock()
+	for _, origin := range origins {
+		var stat linux.Statx
+		var err error
+		found := false
+		if origin.upperPaths == nil {
+			stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
+				Root: origin.upper, Start: origin.upper,
+			}, &vfs.StatOptions{Mask: linux.STATX_INO})
+			found = err == nil
+		} else {
+			for name := range origin.upperPaths {
+				stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
+					Root: origin.upper, Start: origin.upper, Path: fspath.Parse(name),
+				}, &vfs.StatOptions{Mask: linux.STATX_INO | linux.STATX_TYPE})
+				if linuxerr.Equals(linuxerr.ENOENT, err) || linuxerr.Equals(linuxerr.ENOTDIR, err) {
+					delete(origin.upperPaths, name)
+					err = nil
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if stat.Mask&linux.STATX_TYPE == 0 || stat.Mode&linux.S_IFMT != origin.lowerType {
+					delete(origin.upperPaths, name)
+					continue
+				}
+				found = true
+				break
+			}
+			if !found {
+				// Open, unlinked aliases retain the actual upper object.
+				if vd, ok := pinnedOrigins[origin]; ok {
+					stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
+						Root: vd, Start: vd,
+					}, &vfs.StatOptions{Mask: linux.STATX_INO})
+					found = err == nil
+				}
+			}
+		}
 		if err != nil {
 			return err
+		}
+		if !found {
+			discarded = append(discarded, origin)
+			continue
 		}
 		if stat.Mask&linux.STATX_INO == 0 {
 			return linuxerr.EREMOTE
@@ -100,13 +174,17 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 			Start: origin.lower,
 			Path:  fspath.Parse(origin.lowerPath),
 		}, &vfs.StatOptions{Mask: lowerMask})
+		if origin.lowerPath != "" && (linuxerr.Equals(linuxerr.ENOENT, err) || linuxerr.Equals(linuxerr.ENOTDIR, err)) {
+			discarded = append(discarded, origin)
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		if lowerStat.Mask&lowerMask != lowerMask || (origin.lowerPath != "" && lowerStat.Mode&linux.S_IFMT != origin.lowerType) {
+		if lowerStat.Mask&lowerMask != lowerMask {
 			return linuxerr.EREMOTE
 		}
-		if lowerStat.Nlink != 1 {
+		if lowerStat.Nlink != 1 || (origin.lowerPath != "" && lowerStat.Mode&linux.S_IFMT != origin.lowerType) {
 			// Other lower names can now expose the origin. The independent
 			// upper file must use its own identity instead of that origin.
 			discarded = append(discarded, origin)
@@ -126,6 +204,13 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 	}
 	fs.dirInoCacheMu.Lock()
 	fs.dirInoCache = rebuilt
+	fs.upperOriginPaths = make(map[string]*overlayOrigin)
+	for _, origin := range rebuilt {
+		for name := range origin.upperPaths {
+			fs.upperOriginPaths[name] = origin
+		}
+	}
+	fs.restoredDentries = nil
 	fs.dirInoCacheMu.Unlock()
 	for _, origin := range discarded {
 		origin.upper.DecRef(ctx)
@@ -133,6 +218,9 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 	}
 
 	for _, pin := range pins {
+		pin.d.fs.dirInoCacheMu.Lock()
+		pin.d.origin = nil
+		pin.d.fs.dirInoCacheMu.Unlock()
 		key, ok := pin.d.statLayerIdentity(ctx, pin.vd)
 		if !ok {
 			return linuxerr.EREMOTE
@@ -145,13 +233,14 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 // dropUnlinkedOrigin releases copy-up metadata after the last link and overlay
 // reference disappear. The layer references are still held by d.
 func (d *dentry) dropUnlinkedOrigin(ctx context.Context) {
-	d.fs.dirInoCacheMu.Lock()
+	d.fs.dirInoCacheMu.RLock()
 	origin := d.origin
-	d.origin = nil
+	d.fs.dirInoCacheMu.RUnlock()
 	if origin == nil {
-		d.fs.dirInoCacheMu.Unlock()
 		return
 	}
+	d.fs.dirInoCacheMu.Lock()
+	d.origin = nil
 	origin.liveDentries--
 	haveAliases := origin.liveDentries != 0
 	d.fs.dirInoCacheMu.Unlock()
@@ -173,6 +262,11 @@ func (d *dentry) dropUnlinkedOrigin(ctx context.Context) {
 	ok := d.fs.dirInoCache[key] == origin && origin.liveDentries == 0
 	if ok {
 		delete(d.fs.dirInoCache, key)
+		for name := range origin.upperPaths {
+			if d.fs.upperOriginPaths[name] == origin {
+				delete(d.fs.upperOriginPaths, name)
+			}
+		}
 	}
 	d.fs.dirInoCacheMu.Unlock()
 	if ok {
@@ -254,4 +348,105 @@ func (d *dentry) saveDefaultACL() *vfs.PosixACL {
 // loadDefaultACL is called by stateify.
 func (d *dentry) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 	d.defaultACL.Store(defaultACL)
+}
+
+// upperOriginPath returns the pathname of a child on a Gofer upper layer.
+func (fs *filesystem) upperOriginPath(ctx context.Context, parent vfs.VirtualDentry, name string) (string, error) {
+	if _, ok := parent.Mount().Filesystem().Impl().(interface {
+		OverlayOriginPathOptions() (bool, bool)
+	}); !ok {
+		return "", nil
+	}
+	fs.dirInoCacheMu.RLock()
+	empty := len(fs.upperOriginPaths) == 0
+	fs.dirInoCacheMu.RUnlock()
+	if empty {
+		return "", nil
+	}
+	root := vfs.MakeVirtualDentry(parent.Mount(), parent.Mount().Root())
+	base, err := fs.vfsfs.VirtualFilesystem().PathnameReachable(ctx, root, parent)
+	if err != nil {
+		return "", err
+	}
+	if base == "" {
+		return "", linuxerr.EREMOTE
+	}
+	return strings.TrimSuffix(base, "/") + "/" + name, nil
+}
+
+// linkOriginPath records another name for an existing copy-up origin.
+func (d *dentry) linkOriginPath(name string) {
+	if name == "" {
+		return
+	}
+	d.fs.dirInoCacheMu.Lock()
+	defer d.fs.dirInoCacheMu.Unlock()
+	if origin := d.origin; origin != nil && origin.upperPaths != nil {
+		origin.upperPaths[name] = struct{}{}
+		d.fs.upperOriginPaths[name] = origin
+	}
+}
+
+func (fs *filesystem) unlinkOriginPath(name string) {
+	if name == "" {
+		return
+	}
+	fs.dirInoCacheMu.Lock()
+	if origin := fs.upperOriginPaths[name]; origin != nil {
+		delete(origin.upperPaths, name)
+		delete(fs.upperOriginPaths, name)
+	}
+	fs.dirInoCacheMu.Unlock()
+}
+
+// renameOriginPaths follows both file names and directory descendants. Both
+// sides of an exchange are updated from their original paths.
+func (fs *filesystem) renameOriginPaths(oldName, newName string, directory, exchange bool) {
+	if oldName == "" || newName == "" {
+		return
+	}
+	fs.dirInoCacheMu.Lock()
+	defer fs.dirInoCacheMu.Unlock()
+	if len(fs.upperOriginPaths) == 0 {
+		return
+	}
+	if origin := fs.upperOriginPaths[oldName]; !directory && origin != nil && origin == fs.upperOriginPaths[newName] {
+		return
+	}
+	moved := make(map[string]*overlayOrigin)
+	move := func(name string, origin *overlayOrigin) {
+		var dest string
+		switch {
+		case name == oldName || (directory && strings.HasPrefix(name, oldName+"/")):
+			dest = newName + strings.TrimPrefix(name, oldName)
+		case name == newName || (directory && strings.HasPrefix(name, newName+"/")):
+			if exchange {
+				dest = oldName + strings.TrimPrefix(name, newName)
+			}
+		default:
+			return
+		}
+		delete(origin.upperPaths, name)
+		delete(fs.upperOriginPaths, name)
+		if dest != "" {
+			moved[dest] = origin
+		}
+	}
+	if directory {
+		for name, origin := range fs.upperOriginPaths {
+			move(name, origin)
+		}
+	} else {
+		oldOrigin, newOrigin := fs.upperOriginPaths[oldName], fs.upperOriginPaths[newName]
+		if oldOrigin != nil {
+			move(oldName, oldOrigin)
+		}
+		if newOrigin != nil {
+			move(newName, newOrigin)
+		}
+	}
+	for name, origin := range moved {
+		origin.upperPaths[name] = struct{}{}
+		fs.upperOriginPaths[name] = origin
+	}
 }

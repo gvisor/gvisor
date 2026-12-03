@@ -82,3 +82,46 @@ func TestIdentityEncodingDoesNotCollide(t *testing.T) {
 		}
 	}
 }
+
+func TestOriginPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		oldName   string
+		newName   string
+		directory bool
+		exchange  bool
+		wantA     []string
+		wantB     []string
+	}{
+		{"rename", "/a/file", "/b/file", false, false, []string{"/b/file", "/alias"}, nil},
+		{"exchange", "/a/file", "/b/file", false, true, []string{"/b/file", "/alias"}, []string{"/a/file"}},
+		{"same_origin", "/a/file", "/alias", false, false, []string{"/a/file", "/alias"}, []string{"/b/file"}},
+		{"directory", "/a", "/new", true, false, []string{"/new/file", "/alias"}, []string{"/b/file"}},
+		{"directory_exchange", "/a", "/b", true, true, []string{"/b/file", "/alias"}, []string{"/a/file"}},
+		{"file_directory_exchange", "/a/file", "/b", true, true, []string{"/b", "/alias"}, []string{"/a/file/file"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &overlayOrigin{upperPaths: map[string]struct{}{"/a/file": {}, "/alias": {}}}
+			b := &overlayOrigin{upperPaths: map[string]struct{}{"/b/file": {}}}
+			unrelated := &overlayOrigin{upperPaths: map[string]struct{}{"/another/file": {}}}
+			fs := filesystem{upperOriginPaths: map[string]*overlayOrigin{
+				"/a/file": a, "/alias": a, "/b/file": b, "/another/file": unrelated,
+			}}
+			fs.renameOriginPaths(tc.oldName, tc.newName, tc.directory, tc.exchange)
+			for origin, names := range map[*overlayOrigin][]string{a: tc.wantA, b: tc.wantB, unrelated: {"/another/file"}} {
+				if len(origin.upperPaths) != len(names) {
+					t.Fatalf("paths = %v, want %v", origin.upperPaths, names)
+				}
+				for _, name := range names {
+					if _, ok := origin.upperPaths[name]; !ok || fs.upperOriginPaths[name] != origin {
+						t.Errorf("missing origin at %q", name)
+					}
+				}
+			}
+			fs.unlinkOriginPath("/alias")
+			if _, ok := a.upperPaths["/alias"]; ok || fs.upperOriginPaths["/alias"] != nil {
+				t.Error("unlinked alias remains indexed")
+			}
+		})
+	}
+}

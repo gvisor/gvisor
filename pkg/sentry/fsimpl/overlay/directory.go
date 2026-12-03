@@ -33,7 +33,7 @@ func isDirOrUnknown(direntType uint8) bool {
 // hasLowerDirChildLocked reports whether d has a child dentry for a directory
 // that a lower layer supplies.
 //
-// Preconditions: d.dirMu must be locked.
+// +checklocks:d.dirMu
 func (d *dentry) hasLowerDirChildLocked() bool {
 	for _, child := range d.children {
 		if child.isDir() && len(child.lowerVDs) != 0 {
@@ -129,7 +129,7 @@ type directoryFD struct {
 
 	mu      directoryFDMutex `state:"nosave"`
 	off     int64
-	dirents []vfs.Dirent
+	dirents []vfs.Dirent `state:"nosave"`
 }
 
 func (fd *directoryFD) lockIndex() directoryFDlockNameIndex {
@@ -181,9 +181,6 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 //   - d.dirMu must be locked.
 //   - d.isDir().
 func (d *dentry) getDirentsLocked(ctx context.Context, ds **[]*dentry) ([]vfs.Dirent, error) {
-	if err := d.fs.ensureDirInoCache(ctx); err != nil {
-		return nil, err
-	}
 	epoch := d.direntsEpoch.Load()
 	if d.dirents != nil && epoch == d.direntsEpochCached {
 		return d.dirents, nil
@@ -272,11 +269,11 @@ func (d *dentry) getDirentsLocked(ctx context.Context, ds **[]*dentry) ([]vfs.Di
 
 		// Convert a layer's entries under one lock, after IterDirents releases
 		// its filesystem locks. No layer operations run under dirInoCacheMu.
-		d.fs.dirInoCacheMu.Lock()
+		d.fs.dirInoCacheMu.RLock()
 		for i := firstDirent; i < len(dirents); i++ {
 			dirents[i].Ino = d.fs.identityForLocked(layerDevNoAndIno{dev, dirents[i].Ino}).ino
 		}
-		d.fs.dirInoCacheMu.Unlock()
+		d.fs.dirInoCacheMu.RUnlock()
 
 		for _, dirent := range maybeWhiteouts {
 			stat, err := vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
@@ -316,6 +313,18 @@ func (d *dentry) getDirentsLocked(ctx context.Context, ds **[]*dentry) ([]vfs.Di
 	// that a rename moves to a name that only the upper layer supplies keeps
 	// its lower layer inode while its dentry exists.
 	childInoDiffers := false
+	// Copy-up can create the upper name before it publishes the file's
+	// identity. Existing children serialize that publication with copyMu.
+	// No child lookup is needed for names without a live overlay dentry.
+	for i := 2; i < len(dirents); i++ {
+		child := d.children[dirents[i].Name]
+		if child == nil || child.isDir() {
+			continue
+		}
+		child.copyMu.RLock()
+		dirents[i].Ino = child.ino.Load()
+		child.copyMu.RUnlock()
+	}
 	if len(mergedNames) != 0 || d.hasLowerDirChildLocked() {
 		for i := 2; i < len(dirents); i++ {
 			if !isDirOrUnknown(dirents[i].Type) {

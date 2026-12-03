@@ -17,19 +17,19 @@ package fs_test
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
-)
 
-var (
-	runsc    = flag.String("runsc", os.Getenv("RUNTIME"), "runsc binary for overlay identity benchmarks")
-	directfs = flag.Bool("directfs", true, "enable DirectFS")
+	"github.com/docker/docker/api/types/mount"
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/test/dockerutil"
+	"gvisor.dev/gvisor/test/benchmarks/harness"
 )
 
 type measurement struct {
@@ -46,7 +46,8 @@ func workload() error {
 	if err != nil {
 		return err
 	}
-	if os.Args[4] == "readdir-dirs" {
+	operation := strings.TrimSuffix(os.Args[4], "+origins")
+	if operation == "readdir-dirs" {
 		// Copy up the directory so that its upper and lower layers are merged.
 		marker := filepath.Join(os.Args[2], "marker")
 		if err := os.WriteFile(marker, nil, 0644); err != nil {
@@ -56,10 +57,24 @@ func workload() error {
 			return err
 		}
 	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(os.Args[2], &fs); err != nil {
+		return err
+	}
+	if fs.Type != 0x794c7630 {
+		return fmt.Errorf("workload requires an overlaid bind mount; configure the runtime with --overlay2=all:memory")
+	}
+	if operation != os.Args[4] {
+		for i := 0; i < 1000; i++ {
+			if err := os.Chmod(filepath.Join(os.Args[2], "..", "origins", strconv.Itoa(i)), 0600); err != nil {
+				return err
+			}
+		}
+	}
 	var result measurement
 	for iteration := 0; iteration < 2; iteration++ {
 		start := time.Now()
-		switch os.Args[4] {
+		switch operation {
 		case "readdir", "readdir-dirs":
 			f, err := os.Open(os.Args[2])
 			if err != nil {
@@ -79,6 +94,33 @@ func workload() error {
 		case "stat":
 			for i := 0; i < count; i++ {
 				if _, err := os.Stat(filepath.Join(os.Args[2], strconv.Itoa(i))); err != nil {
+					return err
+				}
+			}
+		case "stat-parallel":
+			const workers = 8
+			errors := make(chan error, workers)
+			var wg sync.WaitGroup
+			for worker := 0; worker < workers; worker++ {
+				wg.Add(1)
+				go func(worker int) {
+					defer wg.Done()
+					for i := worker; i < count; i += workers {
+						if _, err := os.Stat(filepath.Join(os.Args[2], strconv.Itoa(i))); err != nil {
+							errors <- err
+							return
+						}
+					}
+				}(worker)
+			}
+			wg.Wait()
+			close(errors)
+			for err := range errors {
+				return err
+			}
+		case "copyup":
+			for i := 0; i < count; i++ {
+				if err := os.Chmod(filepath.Join(os.Args[2], strconv.Itoa(i)), 0600); err != nil {
 					return err
 				}
 			}
@@ -106,17 +148,28 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	if err := harness.Init(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	os.Exit(m.Run())
 }
 
 func benchmarkIdentity(b *testing.B, operation string, counts []int) {
-	if *runsc == "" {
-		b.Fatal("set -runsc to an absolute runtime binary path")
+	for _, populated := range []bool{false, true} {
+		b.Run(fmt.Sprintf("origins=%t", populated), func(b *testing.B) {
+			benchmarkIdentityWithOrigins(b, operation, counts, populated)
+		})
 	}
-	if os.Geteuid() != 0 {
-		b.Fatal("run as root to create the sandbox namespaces")
+}
+
+func benchmarkIdentityWithOrigins(b *testing.B, operation string, counts []int, populated bool) {
+	machine, err := harness.GetMachine()
+	if err != nil {
+		b.Fatal(err)
 	}
-	// A copy outside bazel-bin can be executed from the sandbox's rootfs.
+	defer machine.CleanUp()
+	// Copy the workload binary into a bind mount with executable permissions.
 	base, err := os.MkdirTemp("/tmp", "overlay-identity-benchmark-")
 	if err != nil {
 		b.Fatal(err)
@@ -141,8 +194,23 @@ func benchmarkIdentity(b *testing.B, operation string, counts []int) {
 				b.Fatal(err)
 			}
 			defer os.RemoveAll(dir)
+			entries := filepath.Join(dir, "entries")
+			if err := os.Mkdir(entries, 0755); err != nil {
+				b.Fatal(err)
+			}
+			if populated {
+				origins := filepath.Join(dir, "origins")
+				if err := os.Mkdir(origins, 0755); err != nil {
+					b.Fatal(err)
+				}
+				for i := 0; i < 1000; i++ {
+					if err := os.WriteFile(filepath.Join(origins, strconv.Itoa(i)), nil, 0644); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
 			for i := 0; i < count; i++ {
-				name := filepath.Join(dir, strconv.Itoa(i))
+				name := filepath.Join(entries, strconv.Itoa(i))
 				if operation == "readdir-dirs" {
 					err = os.Mkdir(name, 0755)
 				} else {
@@ -153,19 +221,50 @@ func benchmarkIdentity(b *testing.B, operation string, counts []int) {
 				}
 			}
 			var first, second int64
+			var memory, rss uint64
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-				cmd := exec.CommandContext(ctx, *runsc, "--root="+filepath.Join(base, "state"),
-					"--network=none", "--platform=systrap", "--directfs="+strconv.FormatBool(*directfs),
-					"do", "--quiet", "--cwd=/", app, "overlay-identity-workload", dir, strconv.Itoa(count), operation)
-				out, err := cmd.CombinedOutput()
+				container := machine.GetContainer(ctx, b)
+				opts := dockerutil.RunOpts{
+					Image:  "basic/alpine",
+					Mounts: []mount.Mount{{Type: mount.TypeBind, Source: dir, Target: "/data"}},
+				}
+				if err := container.CopyFiles(&opts, "/workload", app); err != nil {
+					container.CleanUp(ctx)
+					cancel()
+					b.Fatal(err)
+				}
+				workloadOperation := operation
+				if populated {
+					workloadOperation += "+origins"
+				}
+				if err := container.Spawn(ctx, opts, "sleep", "120"); err != nil {
+					container.CleanUp(ctx)
+					cancel()
+					b.Fatal(err)
+				}
+				out, err := container.Exec(ctx, dockerutil.ExecOpts{}, "/workload/workload", "overlay-identity-workload", "/data/entries", strconv.Itoa(count), workloadOperation)
+				if err == nil {
+					stats, statsErr := container.Stats(ctx)
+					if statsErr != nil {
+						err = statsErr
+					} else {
+						memory += stats.MemoryStats.Usage
+						if anon, ok := stats.MemoryStats.Stats["anon"]; ok {
+							rss += anon
+						} else {
+							rss += stats.MemoryStats.Stats["rss"]
+						}
+					}
+				}
+				container.CleanUp(ctx)
 				cancel()
 				if err != nil {
 					b.Fatalf("workload failed: %v: %s", err, out)
 				}
 				var result measurement
-				if err := json.Unmarshal(out, &result); err != nil {
+				if err := json.Unmarshal([]byte(out), &result); err != nil {
 					b.Fatalf("invalid workload output: %v: %s", err, out)
 				}
 				first += result.FirstNS
@@ -173,6 +272,8 @@ func benchmarkIdentity(b *testing.B, operation string, counts []int) {
 			}
 			b.ReportMetric(float64(first)/float64(b.N), "ns/op")
 			b.ReportMetric(float64(second)/float64(b.N), "second-ns/op")
+			b.ReportMetric(float64(memory)/float64(b.N), "cgroup-memory-bytes")
+			b.ReportMetric(float64(rss)/float64(b.N), "cgroup-rss-bytes")
 		})
 	}
 }
@@ -189,4 +290,14 @@ func BenchmarkOverlayReaddirDirs(b *testing.B) {
 
 func BenchmarkOverlayStat(b *testing.B) {
 	benchmarkIdentity(b, "stat", []int{20000, 100000, 200000})
+}
+
+func BenchmarkOverlayStatParallel(b *testing.B) {
+	benchmarkIdentity(b, "stat-parallel", []int{20000, 100000, 200000})
+}
+
+// BenchmarkOverlayCopyUp measures the first metadata copy-up and a subsequent
+// metadata update of the same files.
+func BenchmarkOverlayCopyUp(b *testing.B) {
+	benchmarkIdentity(b, "copyup", []int{1000, 10000})
 }
