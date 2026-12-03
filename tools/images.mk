@@ -69,6 +69,7 @@ BAZEL_IMAGE_CONTEXTS := \
   benchmarks_nginx=//images/benchmarks:nginx_context \
   benchmarks_profile-helper=//images/benchmarks/profile-helper:profile_helper_context \
   benchmarks_redis=//images/basic:benchmark_redis_context \
+  benchmarks_wrk2=//images/benchmarks/wrk2:wrk2_context \
   compatibility_gitea_gitea=//images/compatibility:gitea_context \
   compatibility_gitea_postgres=//images/compatibility:gitea_postgres_context \
   compatibility_kafka_kafka=//images/compatibility:kafka_context \

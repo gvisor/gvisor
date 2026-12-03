@@ -21,7 +21,8 @@ go_binary(
 
 executable_image(
     name = "profile_helper",
-    base = "@profile_helper_ubuntu",
+    # The profiling DaemonSet runs GNU rm --one-file-system on a host mount.
+    base = "@benchmark_ubuntu",
     executables = {"/usr/bin/profilehelper": ":profilehelper"},
     image_name = "benchmarks/profile-helper",
 )
