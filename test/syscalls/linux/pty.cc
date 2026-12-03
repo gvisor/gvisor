@@ -354,6 +354,97 @@ TEST(BasicPtyTest, OpenNOCTTY) {
   ASSERT_THAT(ioctl(replica.get(), TIOCNOTTY), SyscallFailsWithErrno(ENOTTY));
 }
 
+// A new pty is locked: its replica cannot be opened until TIOCSPTLCK on the
+// master clears the lock, as unlockpt(3) does.
+TEST(BasicPtyTest, ReplicaLockedOnOpen) {
+  FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NOCTTY));
+  int index = -1;
+  ASSERT_THAT(ioctl(master.get(), TIOCGPTN, &index), SyscallSucceeds());
+  const std::string path = absl::StrCat("/dev/pts/", index);
+
+  int locked = -1;
+  ASSERT_THAT(ioctl(master.get(), TIOCGPTLCK, &locked), SyscallSucceeds());
+  EXPECT_EQ(locked, 1);
+  EXPECT_THAT(open(path.c_str(), O_RDWR | O_NOCTTY),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(open(path.c_str(), O_RDONLY | O_NOCTTY),
+              SyscallFailsWithErrno(EIO));
+  // An O_PATH open does not open the terminal.
+  EXPECT_NO_ERRNO(Open(path, O_PATH));
+
+  FileDescriptor other =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NOCTTY));
+  int unlock = 0;
+  ASSERT_THAT(ioctl(master.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  ASSERT_THAT(ioctl(master.get(), TIOCGPTLCK, &locked), SyscallSucceeds());
+  EXPECT_EQ(locked, 0);
+  EXPECT_NO_ERRNO(Open(path, O_RDWR | O_NOCTTY));
+
+  // Each pty has its own lock.
+  ASSERT_THAT(ioctl(other.get(), TIOCGPTLCK, &locked), SyscallSucceeds());
+  EXPECT_EQ(locked, 1);
+}
+
+// TIOCSPTLCK with any nonzero value locks the pty again after a replica has
+// been opened.
+TEST(BasicPtyTest, RelockReplica) {
+  FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NOCTTY));
+  int index = ASSERT_NO_ERRNO_AND_VALUE(ReplicaID(master));  // Unlocks the pty.
+  const std::string path = absl::StrCat("/dev/pts/", index);
+  FileDescriptor replica =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDWR | O_NOCTTY));
+
+  for (int lock : {1, 2, -1}) {
+    SCOPED_TRACE(absl::StrCat("lock = ", lock));
+    ASSERT_THAT(ioctl(master.get(), TIOCSPTLCK, &lock), SyscallSucceeds());
+    int locked = -1;
+    ASSERT_THAT(ioctl(master.get(), TIOCGPTLCK, &locked), SyscallSucceeds());
+    EXPECT_EQ(locked, 1);
+    EXPECT_THAT(open(path.c_str(), O_RDWR | O_NOCTTY),
+                SyscallFailsWithErrno(EIO));
+
+    int unlock = 0;
+    ASSERT_THAT(ioctl(master.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    EXPECT_NO_ERRNO(Open(path, O_RDWR | O_NOCTTY));
+  }
+}
+
+// With a bad address, TIOCSPTLCK and TIOCGPTLCK fail with EFAULT, and the lock
+// does not change.
+TEST(BasicPtyTest, PtyLockBadAddress) {
+  FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NOCTTY));
+
+  EXPECT_THAT(ioctl(master.get(), TIOCSPTLCK, nullptr),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(ioctl(master.get(), TIOCGPTLCK, nullptr),
+              SyscallFailsWithErrno(EFAULT));
+
+  int locked = -1;
+  ASSERT_THAT(ioctl(master.get(), TIOCGPTLCK, &locked), SyscallSucceeds());
+  EXPECT_EQ(locked, 1);
+}
+
+// TIOCSPTLCK and TIOCGPTLCK apply only to the master.
+TEST(BasicPtyTest, PtyLockOnReplica) {
+  FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NOCTTY));
+  FileDescriptor replica =
+      ASSERT_NO_ERRNO_AND_VALUE(OpenReplica(master, O_RDWR | O_NOCTTY));
+
+  int lock = 1;
+  EXPECT_THAT(ioctl(replica.get(), TIOCSPTLCK, &lock),
+              SyscallFailsWithErrno(ENOTTY));
+  int locked = -1;
+  EXPECT_THAT(ioctl(replica.get(), TIOCGPTLCK, &locked),
+              SyscallFailsWithErrno(ENOTTY));
+
+  ASSERT_THAT(ioctl(master.get(), TIOCGPTLCK, &locked), SyscallSucceeds());
+  EXPECT_EQ(locked, 0);
+}
+
 TEST(BasicPtyTest, TIOCGPTPEERSucceeds) {
   FileDescriptor master = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR));
   int index = ASSERT_NO_ERRNO_AND_VALUE(ReplicaID(master));
@@ -428,6 +519,33 @@ TEST(BasicPtyTest, TIOCGPTPEERNoctty) {
   // Opening the peer with O_NOCTTY won't make it our controlling TTY, and
   // therefore we are unable to give it up.
   ASSERT_THAT(ioctl(replica.get(), TIOCNOTTY), SyscallFailsWithErrno(ENOTTY));
+}
+
+// TIOCGPTPEER opens the replica, so it fails while the pty is locked, except
+// for O_PATH, which does not open the tty.
+TEST(BasicPtyTest, TIOCGPTPEERLocked) {
+  FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NOCTTY));
+
+  EXPECT_THAT(ioctl(master.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY),
+              SyscallFailsWithErrno(EIO));
+
+  int path_peer = -1;
+  ASSERT_THAT(path_peer = ioctl(master.get(), TIOCGPTPEER, O_PATH | O_CLOEXEC),
+              SyscallSucceeds());
+  FileDescriptor path(path_peer);
+  struct stat st;
+  ASSERT_THAT(fstat(path.get(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  char c;
+  EXPECT_THAT(read(path.get(), &c, 1), SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(fcntl(path.get(), F_GETFD), SyscallSucceedsWithValue(FD_CLOEXEC));
+
+  ASSERT_NO_ERRNO(ReplicaID(master));  // Unlock the pty.
+  int peer = -1;
+  ASSERT_THAT(peer = ioctl(master.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY),
+              SyscallSucceeds());
+  FileDescriptor replica(peer);
 }
 
 // The replica entry in /dev/pts/ disappears when the master is closed, even if
@@ -632,6 +750,36 @@ TEST(BasicPtyTest, OpenDevTTY) {
         TEST_CHECK_NO_ERRNO_AND_VALUE(OpenReplica(master, O_RDWR | O_NONBLOCK));
 
     // Terminal now available at /dev/tty.
+    FileDescriptor devtty =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(Open("/dev/tty", O_RDWR | O_NONBLOCK));
+  };
+
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// /dev/tty opens the replica of the controlling terminal, so it fails while
+// that pty is locked.
+TEST(BasicPtyTest, OpenDevTTYLocked) {
+  // Run in a forked process, so that the controlling terminal of the main test
+  // process stays unset.
+  const auto rest = [&] {
+    TEST_PCHECK(setsid() >= 0);
+    // The child is the session leader, so it gets SIGHUP when the master is
+    // closed.
+    TEST_PCHECK(signal(SIGHUP, SIG_IGN) != SIG_ERR);
+
+    FileDescriptor master =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR));
+    // Opening the replica without O_NOCTTY sets the controlling terminal.
+    FileDescriptor replica =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(OpenReplica(master, O_RDWR | O_NONBLOCK));
+
+    int lock = 1;
+    TEST_PCHECK(ioctl(master.get(), TIOCSPTLCK, &lock) == 0);
+    TEST_CHECK_ERRNO(open("/dev/tty", O_RDWR | O_NONBLOCK), EIO);
+
+    int unlock = 0;
+    TEST_PCHECK(ioctl(master.get(), TIOCSPTLCK, &unlock) == 0);
     FileDescriptor devtty =
         TEST_CHECK_NO_ERRNO_AND_VALUE(Open("/dev/tty", O_RDWR | O_NONBLOCK));
   };

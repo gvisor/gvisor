@@ -195,8 +195,19 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		_, err := nP.CopyOut(t, args[2].Pointer())
 		return 0, err
 	case linux.TIOCSPTLCK:
-		// For now just pretend we implement pty locking.
+		var lock primitive.Int32
+		if _, err := lock.CopyIn(t, args[2].Pointer()); err != nil {
+			return 0, err
+		}
+		mfd.t.locked.Store(lock != 0)
 		return 0, nil
+	case linux.TIOCGPTLCK:
+		var lock primitive.Int32
+		if mfd.t.locked.Load() {
+			lock = 1
+		}
+		_, err := lock.CopyOut(t, args[2].Pointer())
+		return 0, err
 	case linux.TIOCGWINSZ:
 		return 0, mfd.t.ld.windowSize(t, args)
 	case linux.TIOCSWINSZ:
@@ -280,9 +291,21 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		if t.LandlockDomain() != nil {
 			return 0, linuxerr.EACCES
 		}
-		replica, err := mfd.t.OpenTTY(t, masterMnt, replicaD.Dentry(), vfs.OpenOptions{
-			Flags: flags & ^uint32(linux.O_CLOEXEC),
-		})
+		// Linux opens the peer with dentry_open() (drivers/tty/pty.c
+		// ptm_open_peer(), L626). For O_PATH that only installs an empty file
+		// (fs/open.c do_dentry_open(), L915-917) and never calls the tty
+		// driver's open, so an O_PATH peer is not subject to TIOCSPTLCK and
+		// does not become the controlling terminal.
+		var replica *vfs.FileDescription
+		if flags&linux.O_PATH != 0 {
+			replica, err = t.Kernel().VFS().OpenAt(t, t.Credentials(), &pop, &vfs.OpenOptions{
+				Flags: flags & ^uint32(linux.O_CLOEXEC),
+			})
+		} else {
+			replica, err = mfd.t.OpenTTY(t, masterMnt, replicaD.Dentry(), vfs.OpenOptions{
+				Flags: flags & ^uint32(linux.O_CLOEXEC),
+			})
+		}
 		if err != nil {
 			return 0, err
 		}

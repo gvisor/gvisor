@@ -24,6 +24,7 @@ import (
 	"sync"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
@@ -300,8 +301,9 @@ func (i *rootInode) allocateTerminal(ctx context.Context, creds *auth.Credential
 
 	// Create the new terminal and replica.
 	t := &Terminal{
-		n:    idx,
-		root: i,
+		n:      idx,
+		root:   i,
+		locked: atomicbitops.FromBool(true),
 	}
 	t.masterKTTY = kernel.NewTTY(idx, t)
 	t.replicaKTTY = kernel.NewTTY(idx, t)
