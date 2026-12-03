@@ -1,5 +1,5 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(default_applicable_licenses = ["//:license"])
@@ -12,13 +12,19 @@ licenses(["notice"])
 # (stackDepth == 2), so outer locks ("d2") precede inner locks ("d1"). Within a
 # single overlay mount, dir_mutex further distinguishes multiple directory
 # dentries locked simultaneously during rename and directory copy-up
-# ("dK" -> "dKnew" -> "dKreplaced" -> "dKchild").
+# ("dK" -> "dKnew" -> "dKreplaced" -> "dKrenamed" -> "dKchild").
 
 declare_rwmutex(
     name = "ancestry_rwmutex",
     out = "ancestry_rwmutex.go",
     package = "overlay",
     prefix = "ancestry",
+)
+
+go_test(
+    name = "identity_test",
+    srcs = ["identity_test.go"],
+    embed = [":overlay"],
 )
 
 declare_mutex(
@@ -28,24 +34,19 @@ declare_mutex(
         "d1",
         "d1new",
         "d1replaced",
+        "d1renamed",
         "d1child",
         "d2",
         "d2new",
         "d2replaced",
+        "d2renamed",
         "d2child",
     ],
     package = "overlay",
     prefix = "dir",
 )
 
-declare_mutex(
-    name = "dev_mutex",
-    out = "dev_mutex.go",
-    package = "overlay",
-    prefix = "dev",
-)
-
-declare_mutex(
+declare_rwmutex(
     name = "dir_cache_mutex",
     out = "dir_cache_mutex.go",
     package = "overlay",
@@ -133,7 +134,6 @@ go_library(
         "copy_up.go",
         "create_creds_mutex.go",
         "data_rwmutex.go",
-        "dev_mutex.go",
         "dir_cache_mutex.go",
         "dir_fd_mutex.go",
         "dir_mutex.go",

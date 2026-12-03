@@ -63,6 +63,13 @@ type FilesystemImplSaveRestoreExtension interface {
 	CompleteRestore(ctx context.Context, opts CompleteRestoreOptions) error
 }
 
+// FilesystemImplRestoreDependenciesExtension completes state that depends on
+// other filesystems. It runs after all CompleteRestore calls. Implementations
+// must complete their dependencies first and tolerate repeated calls.
+type FilesystemImplRestoreDependenciesExtension interface {
+	CompleteRestoreDependencies(ctx context.Context, opts CompleteRestoreOptions) error
+}
+
 // PrepareSave prepares all filesystems for serialization.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
 	// Landlock rulesets and domains cannot be saved yet.
@@ -119,6 +126,13 @@ func (vfs *VirtualFilesystem) CompleteRestore(ctx context.Context, opts *Complet
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.CompleteRestore(ctx, *opts); err != nil {
 				return PrependErrMsg(fmt.Sprintf("failed to complete restore for filesystem type %q", fs.fsType.Name()), err)
+			}
+		}
+	}
+	for _, fs := range fss {
+		if ext, ok := fs.impl.(FilesystemImplRestoreDependenciesExtension); ok {
+			if err := ext.CompleteRestoreDependencies(ctx, *opts); err != nil {
+				return PrependErrMsg(fmt.Sprintf("failed to restore dependencies for filesystem type %q", fs.fsType.Name()), err)
 			}
 		}
 	}

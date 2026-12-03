@@ -36,6 +36,18 @@ benchmark_test(
 )
 
 benchmark_test(
+    name = "overlay_identity_test",
+    srcs = ["overlay_identity_test.go"],
+    use_for_pgo = False,
+    deps = [
+        "//pkg/test/dockerutil",
+        "//test/benchmarks/harness",
+        "@com_github_docker_docker//api/types/mount:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+benchmark_test(
     name = "rubydev_test",
     srcs = ["rubydev_test.go"],
     use_for_pgo = True,

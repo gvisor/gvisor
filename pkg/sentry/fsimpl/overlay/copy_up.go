@@ -100,10 +100,18 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	d.copyMu.Lock()
 	// Can free renameMu when copying data, but must reclaim it to exit cleanly.
 	renameMuUnlocked := false
+	// A listing can observe an upper entry before its origin is published.
+	invalidateDirents := false
 	defer func() {
 		d.copyMu.Unlock()
 		if renameMuUnlocked {
 			d.fs.renameMu.NestedRLock(d.fs.renameLockIndex())
+		}
+		if invalidateDirents {
+			// The caller may already hold parent.dirMu. dirMu is not
+			// recursive, so bump the listing epoch and let the next
+			// readdir rebuild it.
+			parent.direntsEpoch.Add(1)
 		}
 	}()
 	if d.upperVD.Ok() {
@@ -123,7 +131,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 	const timestampsMask = linux.STATX_ATIME | linux.STATX_MTIME
 	oldStat, err := vfsObj.StatAt(ctx, d.fs.creds, &oldpop, &vfs.StatOptions{
-		Mask: timestampsMask,
+		Mask: timestampsMask | linux.STATX_NLINK | linux.STATX_INO,
 	})
 	if err != nil {
 		return err
@@ -131,6 +139,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 
 	// Perform copy-up.
 	ftype := d.mode.Load() & linux.S_IFMT
+	invalidateDirents = ftype != linux.S_IFDIR
 	newpop := vfs.PathOperation{
 		Root:  parent.upperVD,
 		Start: parent.upperVD,
@@ -138,7 +147,28 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 	// Used during copy-up of memory-mapped regular files.
 	var mmapOpts *memmap.MMapOpts
+	var copyUpOriginKey layerDevNoAndIno
+	originalIdentity := overlayIdentity{d.devMajor.Load(), d.devMinor.Load(), d.ino.Load()}
+	var committedIdentity overlayIdentity
+	identityPending := false
 	cleanupUndoCopyUp := func() {
+		d.devMajor.Store(originalIdentity.major)
+		d.devMinor.Store(originalIdentity.minor)
+		d.ino.Store(originalIdentity.ino)
+		d.fs.dirInoCacheMu.Lock()
+		origin := d.origin
+		if origin != nil {
+			delete(d.fs.dirInoCache, copyUpOriginKey)
+			for name := range origin.upperPaths {
+				d.fs.removeUpperOriginPathLocked(name)
+			}
+			d.origin = nil
+		}
+		d.fs.dirInoCacheMu.Unlock()
+		if origin != nil {
+			origin.upper.DecRef(ctx)
+			origin.lower.DecRef(ctx)
+		}
 		var err error
 		if ftype == linux.S_IFDIR {
 			err = vfsObj.RmdirAt(ctx, d.fs.creds, &newpop)
@@ -152,6 +182,47 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			d.upperVD.DecRef(ctx)
 			d.upperVD = vfs.VirtualDentry{}
 		}
+	}
+	// Record an upper identity before copying data can release renameMu.
+	// This also lets ancestor renames update a Gofer upper origin's path.
+	setIdentity := func() error {
+		upperStat, err := vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
+			Root:  d.upperVD,
+			Start: d.upperVD,
+		}, &vfs.StatOptions{
+			Mask: linux.STATX_INO,
+		})
+		if err != nil {
+			return err
+		}
+		const lowerMask = linux.STATX_NLINK | linux.STATX_INO
+		if upperStat.Mask&linux.STATX_INO == 0 || oldStat.Mask&lowerMask != lowerMask {
+			return linuxerr.EREMOTE
+		}
+		upperKey := layerDevNoAndIno{
+			layerDevNumber: layerDevNumber{upperStat.DevMajor, upperStat.DevMinor},
+			ino:            upperStat.Ino,
+		}
+		if oldStat.Nlink == 1 {
+			copyUpOriginKey = upperKey
+			if err := d.aliasIno(ctx, upperKey, oldStat.Ino); err != nil {
+				return err
+			}
+			committedIdentity = originalIdentity
+		} else {
+			committedIdentity = d.fs.identityFor(upperKey)
+		}
+		// Keep the old identity visible while data is copied. A concurrent
+		// directory listing can use it without waiting for the copy to finish.
+		identityPending = true
+
+		// Lower level dentries for non-directories are no longer accessible from
+		// the overlayfs anymore after copyup. Ask filesystems to release their
+		// resources whenever possible.
+		for _, lowerDentry := range d.lowerVDs {
+			lowerDentry.Dentry().MarkEvictable()
+		}
+		return nil
 	}
 	switch ftype {
 	case linux.S_IFREG:
@@ -171,6 +242,12 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			return err
 		}
 		defer newFD.DecRef(ctx)
+		d.upperVD = newFD.VirtualDentry()
+		d.upperVD.IncRef()
+		if err := setIdentity(); err != nil {
+			cleanupUndoCopyUp()
+			return err
+		}
 		if !skipData {
 			// While copying data, free renameMu.
 			if mayUnlockRenameMu {
@@ -226,8 +303,6 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			cleanupUndoCopyUp()
 			return err
 		}
-		d.upperVD = newFD.VirtualDentry()
-		d.upperVD.IncRef()
 
 	case linux.S_IFDIR:
 		if err := vfsObj.MkdirAt(ctx, d.fs.creds, &newpop, &vfs.MkdirOptions{
@@ -364,32 +439,10 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		return err
 	}
 
-	// Update the dentry's device and inode numbers (except for directories,
-	// for which these remain overlay-assigned).
-	if ftype != linux.S_IFDIR {
-		upperStat, err := vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
-			Root:  d.upperVD,
-			Start: d.upperVD,
-		}, &vfs.StatOptions{
-			Mask: linux.STATX_INO,
-		})
-		if err != nil {
+	if ftype != linux.S_IFDIR && ftype != linux.S_IFREG {
+		if err := setIdentity(); err != nil {
 			cleanupUndoCopyUp()
 			return err
-		}
-		if upperStat.Mask&linux.STATX_INO == 0 {
-			cleanupUndoCopyUp()
-			return linuxerr.EREMOTE
-		}
-		d.devMajor.Store(upperStat.DevMajor)
-		d.devMinor.Store(upperStat.DevMinor)
-		d.ino.Store(upperStat.Ino)
-
-		// Lower level dentries for non-directories are no longer accessible from
-		// the overlayfs anymore after copyup. Ask filesystems to release their
-		// resources whenever possible.
-		for _, lowerDentry := range d.lowerVDs {
-			lowerDentry.Dentry().MarkEvictable()
 		}
 	}
 
@@ -414,6 +467,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 							upperMappable.RemoveMapping(ctx, m.MappingSpace, m.AddrRange, mr.Start, m.Writable)
 						}
 					}
+					cleanupUndoCopyUp()
 					return err
 				}
 				added[m] = struct{}{}
@@ -458,6 +512,11 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	// before d is marked copied up, atomically with object creation.
 	lowerSlot := d.cachedLandlockSlot(&d.landlockLower, d.lowerVDs[0], d.landlockLinked)
 	upperSlot := d.cachedLandlockSlot(&d.landlockUpper, d.upperVD, false /* byName */)
+	if identityPending {
+		d.devMajor.Store(committedIdentity.major)
+		d.devMinor.Store(committedIdentity.minor)
+		d.ino.Store(committedIdentity.ino)
+	}
 	d.fs.vfsfs.ShareLandlockObject(lowerSlot, upperSlot, func() {
 		d.copiedUp.Store(1)
 	})
@@ -528,6 +587,8 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
+//
+// +checklocks:d.dirMu
 func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) error {
 	return d.copyUpDescendantsAtDepthLocked(ctx, ds, 0)
 }
@@ -537,8 +598,9 @@ func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) er
 // being copied up, so it is 0 for that directory itself.
 //
 // Preconditions: Same as copyUpDescendantsLocked.
+// +checklocks:d.dirMu
 func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*dentry, depth int) error {
-	dirents, err := d.getDirentsLocked(ctx)
+	dirents, err := d.getDirentsLocked(ctx, ds)
 	if err != nil {
 		return err
 	}
@@ -569,7 +631,7 @@ func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*den
 				child.dirMu.NestedUnlock(dirIdx)
 			} else {
 				child.dirMu.LockBypass()
-				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1)
+				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1) // +checklocksforce: LockBypass holds child.dirMu.
 				child.dirMu.UnlockBypass()
 			}
 			if err != nil {

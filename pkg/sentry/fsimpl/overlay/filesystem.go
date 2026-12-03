@@ -102,7 +102,7 @@ func (fs *filesystem) renameMuRUnlockAndCheckDrop(ctx context.Context, dsp **[]*
 	if checkAny {
 		fs.renameMu.NestedLock(idx)
 		for _, d := range ds {
-			d.checkDropLocked(ctx)
+			d.checkDropLocked(ctx) // +checklocksforce: d belongs to fs, whose renameMu is held.
 		}
 		fs.renameMu.NestedUnlock(idx)
 	}
@@ -117,7 +117,7 @@ func (fs *filesystem) renameMuUnlockAndCheckDrop(ctx context.Context, ds **[]*de
 		return
 	}
 	for _, d := range **ds {
-		d.checkDropLocked(ctx)
+		d.checkDropLocked(ctx) // +checklocksforce: d belongs to fs, whose renameMu is held.
 	}
 	fs.renameMu.NestedUnlock(idx)
 	putDentrySlice(*ds)
@@ -337,37 +337,22 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 	})
 
 	if lookupErr != nil {
-		child.destroyLocked(ctx)
+		child.destroyLocked(ctx) // +checklocksforce: child is private and has no parent.
 		return nil, topLookupLayer, lookupErr
 	}
 	if !topLookupLayer.existsInOverlay() {
-		child.destroyLocked(ctx)
+		child.destroyLocked(ctx) // +checklocksforce: child is private and has no parent.
 		return nil, topLookupLayer, linuxerr.ENOENT
 	}
 
-	// Device and inode numbers were copied from the topmost layer above for
-	// non-directories. They were copied from the bottommost layer for
-	// directories. Override them if necessary. We can use RacyLoad() because
-	// child is still being initialized.
-	if child.isDir() {
-		orig := layerDevNoAndIno{
-			layerDevNumber: layerDevNumber{child.devMajor.RacyLoad(), child.devMinor.RacyLoad()},
-			ino:            child.ino.RacyLoad(),
-		}
-		child.ino.Store(fs.newDirIno(orig))
-		child.dirInoHash = orig
-		child.devMajor = atomicbitops.FromUint32(linux.UNNAMED_MAJOR)
-		child.devMinor = atomicbitops.FromUint32(fs.dirDevMinor)
-	} else if !child.upperVD.Ok() {
-		childDevMinor, err := fs.getLowerDevMinor(child.devMajor.RacyLoad(), child.devMinor.RacyLoad())
-		if err != nil {
-			ctx.Infof("overlay.filesystem.lookupLocked: failed to map lower layer device number (%d, %d) to an overlay-specific device number: %v", child.devMajor.RacyLoad(), child.devMinor.RacyLoad(), err)
-			child.destroyLocked(ctx)
-			return nil, topLookupLayer, err
-		}
-		child.devMajor = atomicbitops.FromUint32(linux.UNNAMED_MAJOR)
-		child.devMinor = atomicbitops.FromUint32(childDevMinor)
-	}
+	// devMajor, devMinor, and ino currently hold the layer identity: the
+	// bottom layer for a directory, the top layer for any other file.
+	// Derive the overlay identity from this layer identity.
+	// RacyLoad is safe because child is still being initialized.
+	child.assignOverlayIdentity(ctx, layerDevNoAndIno{
+		layerDevNumber: layerDevNumber{child.devMajor.RacyLoad(), child.devMinor.RacyLoad()},
+		ino:            child.ino.RacyLoad(),
+	})
 
 	parent.IncRef()
 	child.parent.Store(parent)
@@ -712,6 +697,10 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			Start: parent.upperVD,
 			Path:  fspath.Parse(childName),
 		}
+		upperPath, err := fs.upperOriginPath(ctx, parent.upperVD, childName)
+		if err != nil {
+			return err
+		}
 		if haveUpperWhiteout {
 			if err := vfsObj.UnlinkAt(ctx, fs.creds, &newpop); err != nil {
 				return err
@@ -727,6 +716,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			}
 			return err
 		}
+		old.linkOriginPath(upperPath)
 		old.watches.Notify(withDropList(ctx, ds), "", linux.IN_ATTRIB, 0 /* cookie */, vfs.InodeEvent, false /* unlinked */)
 		return nil
 	})
@@ -1306,7 +1296,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// If renamed is a directory, all of its descendants need to be copied-up
 	// before they're renamed on the upper layer.
 	if renamed.isDir() {
-		if err := renamed.copyUpDescendantsLocked(ctx, &ds); err != nil {
+		renamedDirIdx := renamed.dirLockIndex(dirLockD1Renamed)
+		renamed.dirMu.NestedLock(renamedDirIdx)
+		err := renamed.copyUpDescendantsLocked(ctx, &ds)
+		renamed.dirMu.NestedUnlock(renamedDirIdx)
+		if err != nil {
 			return err
 		}
 	}
@@ -1347,6 +1341,17 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		Root:  newParent.upperVD,
 		Start: newParent.upperVD,
 		Path:  fspath.Parse(newName),
+	}
+
+	oldOriginPath, err := fs.upperOriginPath(ctx, oldParent.upperVD, oldName)
+	if err != nil {
+		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+		return err
+	}
+	newOriginPath, err := fs.upperOriginPath(ctx, newParent.upperVD, newName)
+	if err != nil {
+		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+		return err
 	}
 
 	needRecreateWhiteouts := false
@@ -1437,6 +1442,8 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 
+	fs.renameOriginPaths(oldOriginPath, newOriginPath, renamed.isDir() || (exchange && replaced.isDir()), exchange)
+
 	if exchange {
 		// Below this point, renamed is at newpop and replaced is at oldpop.
 		// Commit the exchange, update the overlay filesystem tree, and abandon
@@ -1456,6 +1463,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		// made opaque after they are moved to prevent lower layers from being
 		// merged into the destination. RenameAt has already succeeded, so a
 		// failure here is an unrecoverable overlay inconsistency.
+		if renamed.isDir() {
+			renamed.renamedLowerDir = len(renamed.lowerVDs) != 0 // +checklocksforce: renamed.fs is fs, whose renameMu is held.
+		}
 		if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 				Name:  fs.xattrOpaque,
@@ -1463,6 +1473,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			}); err != nil {
 				panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to make exchanged directory opaque: %v", err))
 			}
+		}
+		if replaced.isDir() {
+			replaced.renamedLowerDir = len(replaced.lowerVDs) != 0 // +checklocksforce: replaced.fs is fs, whose renameMu is held.
 		}
 		if replaced.isDir() && len(replaced.lowerVDs) > 0 && len(oldParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &oldpop, &vfs.SetXattrOptions{
@@ -1517,6 +1530,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 	}
 	// As with RENAME_EXCHANGE above, make a renamed merge directory opaque.
+	if renamed.isDir() {
+		renamed.renamedLowerDir = len(renamed.lowerVDs) != 0 // +checklocksforce: renamed.fs is fs, whose renameMu is held.
+	}
 	if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 		if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 			Name:  fs.xattrOpaque,
@@ -1668,7 +1684,6 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	delete(parent.children, name)
-	fs.releaseDirIno(child.dirInoHash)
 	ds = appendDentry(ds, child)
 	parent.dirents = nil
 	nctx := withDropList(ctx, &ds)
@@ -1938,6 +1953,11 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		Start: parent.upperVD,
 		Path:  fspath.Parse(name),
 	}
+	upperPath, err := fs.upperOriginPath(ctx, parent.upperVD, name)
+	if err != nil {
+		vfsObj.AbortDeleteDentry(&child.vfsd)
+		return err
+	}
 	switch childLayer {
 	case lookupLayerUpper:
 		// Remove the existing file on the upper layer.
@@ -1962,6 +1982,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		}
 	}
 
+	fs.unlinkOriginPath(upperPath)
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	delete(parent.children, name)
 	if !child.isDir() {

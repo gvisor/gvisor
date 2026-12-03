@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1365,6 +1366,48 @@ func TestCheckpointRestoreCreateMountPoint(t *testing.T) {
 // TestCheckpointRestoreInodeNumbers checks that files on a bind mount keep
 // their device and inode numbers across checkpoint/restore.
 func TestCheckpointRestoreInodeNumbers(t *testing.T) {
+	testCheckpointRestoreInodeNumbers(t, "" /* overlayMount */, true /* directfs */, false /* copyUp */, config.InodeNumbersPassthrough)
+}
+
+// configureOverlayInodeRoot makes paths under TEST_TMPDIR part of the root
+// overlay rather than the writable bind mount installed by NewSpecWithArgs.
+func configureOverlayInodeRoot(t *testing.T, spec *specs.Spec, conf *config.Config) {
+	t.Helper()
+	if err := conf.Overlay2.Set("root:memory"); err != nil {
+		t.Fatal(err)
+	}
+	spec.Root.Readonly = false
+	spec.Mounts = slices.DeleteFunc(spec.Mounts, func(m specs.Mount) bool {
+		return m.Destination == testutil.TmpDir()
+	})
+}
+
+// TestCheckpointRestoreOverlayUnopenedInodeNumbers checks identities of lower
+// rootfs files that have no open file description at checkpoint.
+func TestCheckpointRestoreOverlayUnopenedInodeNumbers(t *testing.T) {
+	for _, directfs := range []bool{false, true} {
+		t.Run(fmt.Sprintf("directfs=%t", directfs), func(t *testing.T) {
+			testCheckpointRestoreInodeNumbers(t, "root" /* overlayMount */, directfs, false /* copyUp */, config.InodeNumbersPassthrough)
+		})
+	}
+}
+
+// TestCheckpointRestoreOverlayCopiedUpInodeNumbers checks that copy-up origins
+// preserve identities across restore without retaining lower host handles.
+func TestCheckpointRestoreOverlayCopiedUpInodeNumbers(t *testing.T) {
+	for _, mount := range []string{"root", "bind", "gofer-upper"} {
+		for _, directfs := range []bool{false, true} {
+			for _, inodeNumbers := range []config.InodeNumbers{config.InodeNumbersPassthrough, config.InodeNumbersVirtual} {
+				t.Run(fmt.Sprintf("mount=%s/directfs=%t/inode-numbers=%s", mount, directfs, inodeNumbers), func(t *testing.T) {
+					testCheckpointRestoreInodeNumbers(t, mount, directfs, true /* copyUp */, inodeNumbers)
+				})
+			}
+		}
+	}
+}
+
+func testCheckpointRestoreInodeNumbers(t *testing.T, overlayMount string, directfs, copyUp bool, inodeNumbers config.InodeNumbers) {
+	t.Helper()
 	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
 	if err != nil {
 		t.Fatalf("os.MkdirTemp() failed: %v", err)
@@ -1380,13 +1423,73 @@ func TestCheckpointRestoreInodeNumbers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "file"), nil, 0666); err != nil {
 		t.Fatalf("os.WriteFile() failed: %v", err)
 	}
+	lowerInfo, err := os.Stat(filepath.Join(src, "file"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	dst := filepath.Join(dir, "mnt")
 	file := filepath.Join(dst, "file")
+	files := []string{file}
 
 	spec, conf := sleepSpecConf(t)
+	conf.DirectFS = directfs
+	conf.InodeNumbers = inodeNumbers
+	conf.DCache = 32
 	// Keep the file open so that its dentry is checkpointed.
 	spec.Process.Args = []string{"/bin/sh", "-c", "exec 3<" + file + "; exec sleep 1000"}
-	spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dst, Source: src, Type: "bind"})
+	if overlayMount != "" {
+		if err := conf.Overlay2.Set("all:memory"); err != nil {
+			t.Fatal(err)
+		}
+		switch overlayMount {
+		case "root":
+			configureOverlayInodeRoot(t, spec, conf)
+			dst = src
+		case "bind":
+			conf.FileAccessMounts = config.FileAccessShared
+			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dst, Source: src, Type: "bind"})
+		}
+		if overlayMount == "gofer-upper" {
+			if err := conf.Overlay2.Set("none"); err != nil {
+				t.Fatal(err)
+			}
+			conf.FileAccessMounts = config.FileAccessShared
+			for _, name := range []string{"upper", "work", "mnt"} {
+				if err := os.Mkdir(filepath.Join(dir, name), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		file = filepath.Join(dst, "file")
+		files = []string{file}
+		for i := 0; i < 10000; i++ {
+			path := filepath.Join(src, fmt.Sprint(i))
+			if err := os.WriteFile(path, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, filepath.Join(dst, fmt.Sprint(i)))
+		}
+		// Two files survive through FDs; the other files must be stable without
+		// their overlay dentries being retained.
+		spec.Process.Args = []string{"/bin/sh", "-c", "exec 3<" + file + "; exec 4<" + files[1] + "; exec sleep 1000"}
+		if overlayMount == "gofer-upper" {
+			opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,userxattr", src, filepath.Join(dir, "upper"), filepath.Join(dir, "work"))
+			spec.Process.Args = []string{"/bin/sh", "-c", `mount -n -t overlay overlay -o "$1" "$2" && exec 3<"$3" && exec 4<"$4" && exec sleep 1000`, "overlay", opts, dst, file, files[1]}
+		}
+
+	} else {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dst, Source: src, Type: "bind"})
+	}
+	statArgs := append([]string{"/usr/bin/stat", "-c", "%n %d %i"}, files...)
+	if overlayMount != "" {
+		// Hash the complete manifest in the guest so it cannot fill the exec
+		// output pipe while the caller waits for the process to finish.
+		statArgs = []string{"/bin/bash", "-o", "pipefail", "-c",
+			`cd "$1" && shift && /usr/bin/stat -c '%n %d %i' "$@" | /usr/bin/sha256sum`, "stat", dst}
+		for _, file := range files {
+			statArgs = append(statArgs, filepath.Base(file))
+		}
+	}
 
 	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
 	if err != nil {
@@ -1407,10 +1510,60 @@ func TestCheckpointRestoreInodeNumbers(t *testing.T) {
 	if err := cont.Start(conf); err != nil {
 		t.Fatalf("error starting container: %v", err)
 	}
-	if err := waitForProcessCount(cont, 1); err != nil {
+	if err := waitForProcess(cont, newProcessBuilder().Cmd("sleep").Process()); err != nil {
 		t.Fatal(err)
 	}
-	before, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/stat", "-c", "%d %i", file)
+	if copyUp {
+		// Bound the Sentry and Gofer independently. Guest RLIMIT_NOFILE does
+		// not constrain the host descriptors retained by either process.
+		pids := []int{cont.SandboxPid(), cont.GoferPid.Load()}
+		beforeFDs := make([]int, len(pids))
+		for i, pid := range pids {
+			limit := unix.Rlimit{Cur: 4096, Max: 4096}
+			if err := unix.Prlimit(pid, unix.RLIMIT_NOFILE, &limit, nil); err != nil {
+				t.Fatal(err)
+			}
+			fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeFDs[i] = len(fds)
+		}
+		for start := 0; start < len(files); start += 1000 {
+			end := min(start+1000, len(files))
+			args := append([]string{"0600"}, files[start:end]...)
+			if out, err := executeCombinedOutput(conf, cont, nil, "/bin/chmod", args...); err != nil {
+				t.Fatalf("copy-up files %d..%d: %v\n%s", start, end, err, out)
+			}
+			for i, pid := range pids {
+				fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Allow descriptors for the chmod executable, its libraries,
+				// and normal executor activity, but not one per copied-up file.
+				wantMax := beforeFDs[i] + 128
+				if overlayMount == "gofer-upper" {
+					// Both layers can populate Gofer handle caches.
+					wantMax += 128
+				}
+				if got := len(fds); got > wantMax {
+					t.Fatalf("pid %d retains %d FDs after copying up %d files, want <= %d", pid, got, end, wantMax)
+				}
+				t.Logf("pid %d: %d FDs after %d copy-ups (baseline %d)", pid, len(fds), end, beforeFDs[i])
+			}
+		}
+	}
+	if copyUp {
+		st, err := os.Stat(filepath.Join(src, "file"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode() != lowerInfo.Mode() {
+			t.Fatal("copy-up changed the lower file on the host")
+		}
+	}
+	before, err := executeCombinedOutput(conf, cont, nil, statArgs[0], statArgs[1:]...)
 	if err != nil {
 		t.Fatalf("stat failed: %v", err)
 	}
@@ -1432,13 +1585,33 @@ func TestCheckpointRestoreInodeNumbers(t *testing.T) {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
-	after, err := executeCombinedOutput(conf, cont2, nil, "/usr/bin/stat", "-c", "%d %i", file)
+	after, err := executeCombinedOutput(conf, cont2, nil, statArgs[0], statArgs[1:]...)
 	if err != nil {
 		t.Fatalf("stat failed: %v", err)
 	}
 	if !bytes.Equal(before, after) {
 		t.Errorf("device and inode numbers changed across restore: before %q, after %q", before, after)
 	}
+	if copyUp {
+		imageDir := t.TempDir()
+		if err := cont2.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+			t.Fatal(err)
+		}
+		cont2.Destroy()
+		cont3, err := New(conf, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cont3.Destroy()
+		if err := cont3.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			t.Fatal(err)
+		}
+		after, err := executeCombinedOutput(conf, cont3, nil, statArgs[0], statArgs[1:]...)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("identity after second restore: got %q, want %q, error %v", after, before, err)
+		}
+	}
+
 }
 
 // TestCheckpointRestoreFileTypeChanged checks that restore fails if a file that
@@ -1531,6 +1704,246 @@ func testCheckpointRestoreFileTypeChanged(t *testing.T, fileAccess config.FileAc
 	}
 	if !strings.Contains(err.Error(), "file type validation failed") {
 		t.Errorf("restore failed with %v, want file type validation error", err)
+	}
+}
+
+// hostRecreateWithRecycledIno removes aPath and bPath, then creates bPath so
+// that it receives the device and inode in want. aPath is created afterwards.
+// It reports whether the host filesystem reused that inode.
+func hostRecreateWithRecycledIno(t *testing.T, aPath, bPath string, want unix.Stat_t) bool {
+	t.Helper()
+	const tries = 32
+	for i := 0; i < tries; i++ {
+		if err := os.Remove(aPath); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("remove %s: %v", aPath, err)
+		}
+		if err := os.Remove(bPath); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("remove %s: %v", bPath, err)
+		}
+		if err := os.WriteFile(bPath, []byte("b\n"), 0644); err != nil {
+			t.Fatalf("write %s: %v", bPath, err)
+		}
+		var st unix.Stat_t
+		if err := unix.Stat(bPath, &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.Ino == want.Ino && st.Dev == want.Dev {
+			if err := os.WriteFile(aPath, []byte("a\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// TestCheckpointRestoreRecycledOverlayInode checks that two overlay files keep
+// distinct device and inode numbers when the host reuses an inode number
+// between checkpoint and restore.
+func TestCheckpointRestoreRecycledOverlayInode(t *testing.T) {
+	testCheckpointRestoreOverlayCollision(t, false /* linkOrigin */, true /* directfs */)
+}
+
+// TestCheckpointRestoreOverlayOriginHardLink checks that an independent upper
+// file is not identified as a lower hard link added between save and restore.
+func TestCheckpointRestoreOverlayOriginHardLink(t *testing.T) {
+	for _, directfs := range []bool{false, true} {
+		t.Run(fmt.Sprintf("directfs=%t", directfs), func(t *testing.T) {
+			testCheckpointRestoreOverlayCollision(t, true /* linkOrigin */, directfs)
+		})
+	}
+}
+
+func testCheckpointRestoreOverlayCollision(t *testing.T, linkOrigin, directfs bool) {
+	t.Helper()
+	base, err := os.MkdirTemp(testutil.TmpDir(), "gvisor-overlay-ino")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(base)
+	if err := os.Chmod(base, 0755); err != nil {
+		t.Fatal(err)
+	}
+	aPath := filepath.Join(base, "a")
+	bPath := filepath.Join(base, "b")
+	if err := os.WriteFile(aPath, []byte("a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte("b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var want unix.Stat_t
+	if err := unix.Stat(aPath, &want); err != nil {
+		t.Fatal(err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	conf.DirectFS = directfs
+	configureOverlayInodeRoot(t, spec, conf)
+	// A read-only root is not wrapped in an overlay. The files live on the
+	// root overlay; the fixture removes the tmp bind mount.
+	spec.Root.Readonly = false
+	// Keep a open so its dentry is checkpointed.
+	spec.Process.Args = []string{"/bin/sh", "-c", "exec 3<" + aPath + "; exec sleep 1000"}
+	if linkOrigin {
+		spec.Process.Args = []string{"/bin/sh", "-c", "echo upper > " + aPath + "; exec 3<" + aPath + "; exec sleep 1000"}
+	}
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	if err := waitForProcess(cont, newProcessBuilder().Cmd("sleep").Process()); err != nil {
+		t.Fatal(err)
+	}
+
+	imageDir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-overlay-ino")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(imageDir)
+	if err := cont.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+		t.Fatalf("error checkpointing container to file: %v", err)
+	}
+
+	// Close the held file so the host can reuse its inode, then give that
+	// inode to b before restore.
+	cont.Destroy()
+	cont = nil
+	if linkOrigin {
+		if err := os.Remove(bPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(aPath, bPath); err != nil {
+			t.Fatal(err)
+		}
+	} else if !hostRecreateWithRecycledIno(t, aPath, bPath, want) {
+		t.Skip("host filesystem did not reuse the inode number")
+	}
+
+	cont2, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont2.Destroy()
+	if err := cont2.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring container: %v", err)
+	}
+
+	statA, err := executeCombinedOutput(conf, cont2, nil, "/usr/bin/stat", "-c", "%d %i", aPath)
+	if err != nil {
+		t.Fatalf("stat %s failed: %v\n%s", aPath, err, statA)
+	}
+	statB, err := executeCombinedOutput(conf, cont2, nil, "/usr/bin/stat", "-c", "%d %i", bPath)
+	if err != nil {
+		t.Fatalf("stat %s failed: %v\n%s", bPath, err, statB)
+	}
+	if bytes.Equal(statA, statB) {
+		t.Errorf("overlay files share one device and inode after restore: %q", statA)
+	}
+}
+
+// TestCheckpointRestoreOverlayLink checks that a hard link created after
+// restore shares the overlay inode of an upper file that stayed open across
+// checkpoint.
+func TestCheckpointRestoreOverlayLink(t *testing.T) {
+	base, err := os.MkdirTemp(testutil.TmpDir(), "gvisor-overlay-link")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(base)
+	if err := os.Chmod(base, 0755); err != nil {
+		t.Fatal(err)
+	}
+	aPath := filepath.Join(base, "a")
+	bPath := filepath.Join(base, "b")
+
+	spec, conf := sleepSpecConf(t)
+	configureOverlayInodeRoot(t, spec, conf)
+	// A read-only root is not wrapped in an overlay. The shell creates a on
+	// the upper layer and keeps it open so its dentry is checkpointed.
+	spec.Root.Readonly = false
+	spec.Process.Args = []string{"/bin/sh", "-c", "echo upper > " + aPath + "; exec 3<" + aPath + "; exec sleep 1000"}
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	if err := waitForProcess(cont, newProcessBuilder().Cmd("sleep").Process()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/stat", "-c", "%d %i", aPath)
+	if err != nil {
+		t.Fatalf("stat failed: %v\n%s", err, before)
+	}
+
+	imageDir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-overlay-link")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(imageDir)
+	if err := cont.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+		t.Fatalf("error checkpointing container to file: %v", err)
+	}
+
+	cont.Destroy()
+	cont = nil
+
+	cont2, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont2.Destroy()
+	if err := cont2.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring container: %v", err)
+	}
+
+	if out, err := executeCombinedOutput(conf, cont2, nil, "/bin/ln", aPath, bPath); err != nil {
+		t.Fatalf("ln failed: %v\n%s", err, out)
+	}
+	statA, err := executeCombinedOutput(conf, cont2, nil, "/usr/bin/stat", "-c", "%d %i", aPath)
+	if err != nil {
+		t.Fatalf("stat %s failed: %v\n%s", aPath, err, statA)
+	}
+	statB, err := executeCombinedOutput(conf, cont2, nil, "/usr/bin/stat", "-c", "%d %i", bPath)
+	if err != nil {
+		t.Fatalf("stat %s failed: %v\n%s", bPath, err, statB)
+	}
+	if !bytes.Equal(before, statA) {
+		t.Errorf("overlay inode changed across restore: before %q, after %q", before, statA)
+	}
+	if !bytes.Equal(statA, statB) {
+		t.Errorf("hard link does not share the overlay inode after restore: %q and %q", statA, statB)
 	}
 }
 
@@ -3387,5 +3800,128 @@ func TestCheckpointRestoreCrossEngineChained(t *testing.T) {
 				})
 			})
 		})
+	}
+}
+
+// TestCheckpointRestoreOverlayChangedOrigin checks that an unavailable lower
+// origin does not prevent access to copied-up files or unrelated paths.
+func TestCheckpointRestoreOverlayChangedOrigin(t *testing.T) {
+	for _, root := range []bool{false, true} {
+		for _, directfs := range []bool{false, true} {
+			changes := []string{"removed", "directory", "symlink"}
+			if !root {
+				changes = append(changes, "parent-symlink")
+			}
+			for _, change := range changes {
+				t.Run(fmt.Sprintf("root=%t/directfs=%t/change=%s", root, directfs, change), func(t *testing.T) {
+					base := t.TempDir()
+					if err := os.Chmod(base, 0755); err != nil {
+						t.Fatal(err)
+					}
+					file := filepath.Join(base, "file")
+					other := filepath.Join(base, "b", "file")
+					if change == "parent-symlink" {
+						if err := os.Mkdir(filepath.Join(base, "a"), 0755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Mkdir(filepath.Join(base, "b"), 0755); err != nil {
+							t.Fatal(err)
+						}
+						file = filepath.Join(base, "a", "file")
+						if err := os.WriteFile(other, []byte("other lower\n"), 0644); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.WriteFile(file, []byte("lower\n"), 0644); err != nil {
+						t.Fatal(err)
+					}
+					spec, conf := sleepSpecConf(t)
+					conf.DirectFS = directfs
+					if root {
+						configureOverlayInodeRoot(t, spec, conf)
+					} else {
+						if err := conf.Overlay2.Set("all:memory"); err != nil {
+							t.Fatal(err)
+						}
+						conf.FileAccessMounts = config.FileAccessShared
+						spec.Mounts = append(spec.Mounts, specs.Mount{Destination: base, Source: base, Type: "bind"})
+					}
+					spec.Process.Args = []string{"/bin/sh", "-c", `echo upper > "$1" && exec sleep 1000`, "overlay", file}
+					_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer cleanup()
+					args := Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir}
+					cont, err := New(conf, args)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer cont.Destroy()
+					if err := cont.Start(conf); err != nil {
+						t.Fatal(err)
+					}
+					if err := waitForProcess(cont, newProcessBuilder().Cmd("sleep").Process()); err != nil {
+						t.Fatal(err)
+					}
+					imageDir := t.TempDir()
+					if err := cont.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+						t.Fatal(err)
+					}
+					cont.Destroy()
+					if err := os.Remove(file); err != nil {
+						t.Fatal(err)
+					}
+					switch change {
+					case "directory":
+						if err := os.Mkdir(file, 0755); err != nil {
+							t.Fatal(err)
+						}
+					case "symlink":
+						if err := os.Symlink("absent", file); err != nil {
+							t.Fatal(err)
+						}
+					case "parent-symlink":
+						if err := os.Remove(filepath.Dir(file)); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink("b", filepath.Dir(file)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					cont, err = New(conf, args)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer cont.Destroy()
+					if err := cont.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+						t.Fatal(err)
+					}
+					if out, err := executeCombinedOutput(conf, cont, nil, "/bin/cat", file); err != nil || string(out) != "upper\n" {
+						t.Fatalf("copied-up content = %q, error = %v", out, err)
+					}
+					if change == "parent-symlink" {
+						copiedStat, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/stat", "-c", "%d:%i", file)
+						if err != nil {
+							t.Fatalf("stat copied-up file: %v: %s", err, copiedStat)
+						}
+						otherStat, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/stat", "-c", "%d:%i", other)
+						if err != nil {
+							t.Fatalf("stat other lower file: %v: %s", err, otherStat)
+						}
+						if bytes.Equal(copiedStat, otherStat) {
+							t.Fatalf("independent files share an identity: %s", copiedStat)
+						}
+					}
+					created := filepath.Join(base, "after")
+					if out, err := executeCombinedOutput(conf, cont, nil, "/bin/touch", created); err != nil {
+						t.Fatalf("new operation failed: %v: %s", err, out)
+					}
+					if _, err := os.Stat(created); !os.IsNotExist(err) {
+						t.Fatalf("overlay write reached the lower host path: %v", err)
+					}
+				})
+			}
+		}
 	}
 }
