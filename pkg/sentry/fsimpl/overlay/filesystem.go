@@ -1460,7 +1460,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		// merged into the destination. RenameAt has already succeeded, so a
 		// failure here is an unrecoverable overlay inconsistency.
 		if renamed.isDir() {
-			renamed.renamedLowerDir = len(renamed.lowerVDs) != 0
+			renamed.renamedLowerDir = len(renamed.lowerVDs) != 0 // +checklocksforce: renamed.fs is fs, whose renameMu is held.
 		}
 		if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
@@ -1471,7 +1471,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			}
 		}
 		if replaced.isDir() {
-			replaced.renamedLowerDir = len(replaced.lowerVDs) != 0
+			replaced.renamedLowerDir = len(replaced.lowerVDs) != 0 // +checklocksforce: replaced.fs is fs, whose renameMu is held.
 		}
 		if replaced.isDir() && len(replaced.lowerVDs) > 0 && len(oldParent.lowerVDs) > 0 {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &oldpop, &vfs.SetXattrOptions{
@@ -1527,7 +1527,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 	// As with RENAME_EXCHANGE above, make a renamed merge directory opaque.
 	if renamed.isDir() {
-		renamed.renamedLowerDir = len(renamed.lowerVDs) != 0
+		renamed.renamedLowerDir = len(renamed.lowerVDs) != 0 // +checklocksforce: renamed.fs is fs, whose renameMu is held.
 	}
 	if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
 		if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{

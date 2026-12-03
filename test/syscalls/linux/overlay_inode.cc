@@ -239,7 +239,8 @@ TEST(OverlayInode, CopyUpNoSpaceRollback) {
   for (const std::string& dir : {lower, upperfs, merged}) {
     ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
   }
-  ASSERT_THAT(mount("", upperfs.c_str(), "tmpfs", 0, "size=4096"),
+  const std::string size = absl::StrCat("size=", getpagesize());
+  ASSERT_THAT(mount("", upperfs.c_str(), "tmpfs", 0, size.c_str()),
               SyscallSucceeds());
   auto umount_upper = Cleanup(
       [&upperfs] { EXPECT_THAT(umount(upperfs.c_str()), SyscallSucceeds()); });
@@ -251,7 +252,7 @@ TEST(OverlayInode, CopyUpNoSpaceRollback) {
   {
     const FileDescriptor created = ASSERT_NO_ERRNO_AND_VALUE(
         Open(JoinPath(lower, "file"), O_CREAT | O_WRONLY, 0644));
-    const std::string data(16384, 'x');
+    const std::string data(4 * getpagesize(), 'x');
     ASSERT_THAT(write(created.get(), data.data(), data.size()),
                 SyscallSucceedsWithValue(data.size()));
   }
@@ -299,7 +300,7 @@ TEST(OverlayInode, StackedRestoreIdentity) {
                                  outer_upper, outer_work}) {
     ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
   }
-  for (const std::string& name : {"held", "unheld"}) {
+  for (const char* name : {"held", "unheld"}) {
     const FileDescriptor created = ASSERT_NO_ERRNO_AND_VALUE(
         Open(JoinPath(lower, name), O_CREAT | O_WRONLY, 0644));
   }
@@ -308,7 +309,7 @@ TEST(OverlayInode, StackedRestoreIdentity) {
                           ",workdir=", inner_work)));
   auto umount_inner = Cleanup(
       [&inner] { EXPECT_THAT(umount(inner.c_str()), SyscallSucceeds()); });
-  for (const std::string& name : {"held", "unheld"}) {
+  for (const char* name : {"held", "unheld"}) {
     const FileDescriptor copied =
         ASSERT_NO_ERRNO_AND_VALUE(Open(JoinPath(inner, name), O_RDWR));
   }

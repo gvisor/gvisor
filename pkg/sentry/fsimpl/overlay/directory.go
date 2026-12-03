@@ -180,6 +180,7 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
+// +checklocks:d.dirMu
 func (d *dentry) getDirentsLocked(ctx context.Context, ds **[]*dentry) ([]vfs.Dirent, error) {
 	epoch := d.direntsEpoch.Load()
 	if d.dirents != nil && epoch == d.direntsEpochCached {
@@ -313,17 +314,14 @@ func (d *dentry) getDirentsLocked(ctx context.Context, ds **[]*dentry) ([]vfs.Di
 	// that a rename moves to a name that only the upper layer supplies keeps
 	// its lower layer inode while its dentry exists.
 	childInoDiffers := false
-	// Copy-up can create the upper name before it publishes the file's
-	// identity. Existing children serialize that publication with copyMu.
-	// No child lookup is needed for names without a live overlay dentry.
+	// A child that is being copied up retains its previous identity until
+	// commit. An epoch change invalidates this listing if commit races it.
 	for i := 2; i < len(dirents); i++ {
 		child := d.children[dirents[i].Name]
 		if child == nil || child.isDir() {
 			continue
 		}
-		child.copyMu.RLock()
 		dirents[i].Ino = child.ino.Load()
-		child.copyMu.RUnlock()
 	}
 	if len(mergedNames) != 0 || d.hasLowerDirChildLocked() {
 		for i := 2; i < len(dirents); i++ {

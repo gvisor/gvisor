@@ -149,6 +149,8 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	var mmapOpts *memmap.MMapOpts
 	var copyUpOriginKey layerDevNoAndIno
 	originalIdentity := overlayIdentity{d.devMajor.Load(), d.devMinor.Load(), d.ino.Load()}
+	var committedIdentity overlayIdentity
+	identityPending := false
 	cleanupUndoCopyUp := func() {
 		d.devMajor.Store(originalIdentity.major)
 		d.devMinor.Store(originalIdentity.minor)
@@ -158,7 +160,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		if origin != nil {
 			delete(d.fs.dirInoCache, copyUpOriginKey)
 			for name := range origin.upperPaths {
-				delete(d.fs.upperOriginPaths, name)
+				d.fs.removeUpperOriginPathLocked(name)
 			}
 			d.origin = nil
 		}
@@ -206,9 +208,13 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			if err := d.aliasIno(ctx, upperKey, oldStat.Ino); err != nil {
 				return err
 			}
+			committedIdentity = originalIdentity
 		} else {
-			d.assignOverlayIdentity(ctx, upperKey)
+			committedIdentity = d.fs.identityFor(upperKey)
 		}
+		// Keep the old identity visible while data is copied. A concurrent
+		// directory listing can use it without waiting for the copy to finish.
+		identityPending = true
 
 		// Lower level dentries for non-directories are no longer accessible from
 		// the overlayfs anymore after copyup. Ask filesystems to release their
@@ -506,6 +512,11 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	// before d is marked copied up, atomically with object creation.
 	lowerSlot := d.cachedLandlockSlot(&d.landlockLower, d.lowerVDs[0], d.landlockLinked)
 	upperSlot := d.cachedLandlockSlot(&d.landlockUpper, d.upperVD, false /* byName */)
+	if identityPending {
+		d.devMajor.Store(committedIdentity.major)
+		d.devMinor.Store(committedIdentity.minor)
+		d.ino.Store(committedIdentity.ino)
+	}
 	d.fs.vfsfs.ShareLandlockObject(lowerSlot, upperSlot, func() {
 		d.copiedUp.Store(1)
 	})

@@ -97,6 +97,7 @@ func TestOriginPaths(t *testing.T) {
 		{"exchange", "/a/file", "/b/file", false, true, []string{"/b/file", "/alias"}, []string{"/a/file"}},
 		{"same_origin", "/a/file", "/alias", false, false, []string{"/a/file", "/alias"}, []string{"/b/file"}},
 		{"directory", "/a", "/new", true, false, []string{"/new/file", "/alias"}, []string{"/b/file"}},
+		{"unrelated_directory", "/empty", "/new", true, false, []string{"/a/file", "/alias"}, []string{"/b/file"}},
 		{"directory_exchange", "/a", "/b", true, true, []string{"/b/file", "/alias"}, []string{"/a/file"}},
 		{"file_directory_exchange", "/a/file", "/b", true, true, []string{"/b", "/alias"}, []string{"/a/file/file"}},
 	} {
@@ -104,16 +105,19 @@ func TestOriginPaths(t *testing.T) {
 			a := &overlayOrigin{upperPaths: map[string]struct{}{"/a/file": {}, "/alias": {}}}
 			b := &overlayOrigin{upperPaths: map[string]struct{}{"/b/file": {}}}
 			unrelated := &overlayOrigin{upperPaths: map[string]struct{}{"/another/file": {}}}
-			fs := filesystem{upperOriginPaths: map[string]*overlayOrigin{
+			fs := filesystem{}
+			for name, origin := range map[string]*overlayOrigin{
 				"/a/file": a, "/alias": a, "/b/file": b, "/another/file": unrelated,
-			}}
+			} {
+				fs.addUpperOriginPathLocked(name, origin)
+			}
 			fs.renameOriginPaths(tc.oldName, tc.newName, tc.directory, tc.exchange)
 			for origin, names := range map[*overlayOrigin][]string{a: tc.wantA, b: tc.wantB, unrelated: {"/another/file"}} {
 				if len(origin.upperPaths) != len(names) {
 					t.Fatalf("paths = %v, want %v", origin.upperPaths, names)
 				}
 				for _, name := range names {
-					if _, ok := origin.upperPaths[name]; !ok || fs.upperOriginPaths[name] != origin {
+					if _, ok := origin.upperPaths[name]; !ok || fs.upperOriginPaths[name] != origin || fs.originPathNodeLocked(name) == nil {
 						t.Errorf("missing origin at %q", name)
 					}
 				}

@@ -139,6 +139,9 @@ type filesystem struct {
 	// upperOriginPaths indexes named origins on Gofer upper layers.
 	// +checklocks:dirInoCacheMu
 	upperOriginPaths map[string]*overlayOrigin `state:"nosave"`
+	// upperOriginPathRoot indexes aliases by path components.
+	// +checklocks:dirInoCacheMu
+	upperOriginPathRoot originPathIndexNode `state:"nosave"`
 
 	// restoredDentries holds dentries decoded by restore until their identities
 	// can be derived from the restored layers. restoreDirInos also rekeys the
@@ -651,6 +654,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 	origins := fs.dirInoCache
 	fs.dirInoCache = nil
 	fs.upperOriginPaths = nil
+	fs.upperOriginPathRoot = originPathIndexNode{}
 	fs.dirInoCacheMu.Unlock()
 	for _, origin := range origins {
 		origin.upper.DecRef(ctx)
@@ -783,11 +787,8 @@ func (d *dentry) aliasIno(ctx context.Context, orig layerDevNoAndIno, lowerIno u
 	}
 	fs.dirInoCache[orig] = origin
 	if len(upperPaths) != 0 {
-		if fs.upperOriginPaths == nil {
-			fs.upperOriginPaths = make(map[string]*overlayOrigin)
-		}
 		for name := range upperPaths {
-			fs.upperOriginPaths[name] = origin
+			fs.addUpperOriginPathLocked(name, origin)
 		}
 	}
 	d.origin = origin
@@ -1078,6 +1079,7 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 // Preconditions:
 //   - d.fs.renameMu must be locked for writing.
 //   - d.refs == 0.
+// +checklocks:d.fs.renameMu
 func (d *dentry) destroyLocked(ctx context.Context) {
 	switch d.refs.Load() {
 	case 0:

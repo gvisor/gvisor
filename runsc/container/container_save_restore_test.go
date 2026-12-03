@@ -1441,10 +1441,11 @@ func testCheckpointRestoreInodeNumbers(t *testing.T, overlayMount string, direct
 		if err := conf.Overlay2.Set("all:memory"); err != nil {
 			t.Fatal(err)
 		}
-		if overlayMount == "root" {
+		switch overlayMount {
+		case "root":
 			configureOverlayInodeRoot(t, spec, conf)
 			dst = src
-		} else if overlayMount == "bind" {
+		case "bind":
 			conf.FileAccessMounts = config.FileAccessShared
 			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dst, Source: src, Type: "bind"})
 		}
@@ -1483,8 +1484,11 @@ func testCheckpointRestoreInodeNumbers(t *testing.T, overlayMount string, direct
 	if overlayMount != "" {
 		// Hash the complete manifest in the guest so it cannot fill the exec
 		// output pipe while the caller waits for the process to finish.
-		statArgs = append([]string{"/bin/bash", "-o", "pipefail", "-c",
-			`/usr/bin/stat -c '%n %d %i' "$@" | /usr/bin/sha256sum`, "stat"}, files...)
+		statArgs = []string{"/bin/bash", "-o", "pipefail", "-c",
+			`cd "$1" && shift && /usr/bin/stat -c '%n %d %i' "$@" | /usr/bin/sha256sum`, "stat", dst}
+		for _, file := range files {
+			statArgs = append(statArgs, filepath.Base(file))
+		}
 	}
 
 	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
@@ -3804,13 +3808,30 @@ func TestCheckpointRestoreCrossEngineChained(t *testing.T) {
 func TestCheckpointRestoreOverlayChangedOrigin(t *testing.T) {
 	for _, root := range []bool{false, true} {
 		for _, directfs := range []bool{false, true} {
-			for _, change := range []string{"removed", "directory", "symlink"} {
+			changes := []string{"removed", "directory", "symlink"}
+			if !root {
+				changes = append(changes, "parent-symlink")
+			}
+			for _, change := range changes {
 				t.Run(fmt.Sprintf("root=%t/directfs=%t/change=%s", root, directfs, change), func(t *testing.T) {
 					base := t.TempDir()
 					if err := os.Chmod(base, 0755); err != nil {
 						t.Fatal(err)
 					}
 					file := filepath.Join(base, "file")
+					other := filepath.Join(base, "b", "file")
+					if change == "parent-symlink" {
+						if err := os.Mkdir(filepath.Join(base, "a"), 0755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Mkdir(filepath.Join(base, "b"), 0755); err != nil {
+							t.Fatal(err)
+						}
+						file = filepath.Join(base, "a", "file")
+						if err := os.WriteFile(other, []byte("other lower\n"), 0644); err != nil {
+							t.Fatal(err)
+						}
+					}
 					if err := os.WriteFile(file, []byte("lower\n"), 0644); err != nil {
 						t.Fatal(err)
 					}
@@ -3860,6 +3881,13 @@ func TestCheckpointRestoreOverlayChangedOrigin(t *testing.T) {
 						if err := os.Symlink("absent", file); err != nil {
 							t.Fatal(err)
 						}
+					case "parent-symlink":
+						if err := os.Remove(filepath.Dir(file)); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink("b", filepath.Dir(file)); err != nil {
+							t.Fatal(err)
+						}
 					}
 					cont, err = New(conf, args)
 					if err != nil {
@@ -3871,6 +3899,19 @@ func TestCheckpointRestoreOverlayChangedOrigin(t *testing.T) {
 					}
 					if out, err := executeCombinedOutput(conf, cont, nil, "/bin/cat", file); err != nil || string(out) != "upper\n" {
 						t.Fatalf("copied-up content = %q, error = %v", out, err)
+					}
+					if change == "parent-symlink" {
+						copiedStat, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/stat", "-c", "%d:%i", file)
+						if err != nil {
+							t.Fatalf("stat copied-up file: %v: %s", err, copiedStat)
+						}
+						otherStat, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/stat", "-c", "%d:%i", other)
+						if err != nil {
+							t.Fatalf("stat other lower file: %v: %s", err, otherStat)
+						}
+						if bytes.Equal(copiedStat, otherStat) {
+							t.Fatalf("independent files share an identity: %s", copiedStat)
+						}
 					}
 					created := filepath.Join(base, "after")
 					if out, err := executeCombinedOutput(conf, cont, nil, "/bin/touch", created); err != nil {

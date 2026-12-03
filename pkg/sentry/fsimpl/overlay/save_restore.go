@@ -119,14 +119,15 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 		if origin.upperPaths == nil {
 			stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
 				Root: origin.upper, Start: origin.upper,
-			}, &vfs.StatOptions{Mask: linux.STATX_INO})
+			}, restoreStatOptions(origin.upper, linux.STATX_INO))
 			found = err == nil
 		} else {
 			for name := range origin.upperPaths {
 				stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
 					Root: origin.upper, Start: origin.upper, Path: fspath.Parse(name),
-				}, &vfs.StatOptions{Mask: linux.STATX_INO | linux.STATX_TYPE})
-				if linuxerr.Equals(linuxerr.ENOENT, err) || linuxerr.Equals(linuxerr.ENOTDIR, err) {
+					ResolveFlags: linux.RESOLVE_NO_SYMLINKS,
+				}, restoreStatOptions(origin.upper, linux.STATX_INO|linux.STATX_TYPE))
+				if unavailableOriginPath(err) {
 					delete(origin.upperPaths, name)
 					err = nil
 					continue
@@ -146,7 +147,7 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 				if vd, ok := pinnedOrigins[origin]; ok {
 					stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
 						Root: vd, Start: vd,
-					}, &vfs.StatOptions{Mask: linux.STATX_INO})
+					}, restoreStatOptions(vd, linux.STATX_INO))
 					found = err == nil
 				}
 			}
@@ -173,8 +174,9 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 			Root:  origin.lower,
 			Start: origin.lower,
 			Path:  fspath.Parse(origin.lowerPath),
-		}, &vfs.StatOptions{Mask: lowerMask})
-		if origin.lowerPath != "" && (linuxerr.Equals(linuxerr.ENOENT, err) || linuxerr.Equals(linuxerr.ENOTDIR, err)) {
+			ResolveFlags: linux.RESOLVE_NO_SYMLINKS,
+		}, restoreStatOptions(origin.lower, lowerMask))
+		if origin.lowerPath != "" && unavailableOriginPath(err) {
 			discarded = append(discarded, origin)
 			continue
 		}
@@ -205,9 +207,10 @@ func (fs *filesystem) rebuildRestoredDirInos(ctx context.Context) error {
 	fs.dirInoCacheMu.Lock()
 	fs.dirInoCache = rebuilt
 	fs.upperOriginPaths = make(map[string]*overlayOrigin)
+	fs.upperOriginPathRoot = originPathIndexNode{}
 	for _, origin := range rebuilt {
 		for name := range origin.upperPaths {
-			fs.upperOriginPaths[name] = origin
+			fs.addUpperOriginPathLocked(name, origin)
 		}
 	}
 	fs.restoredDentries = nil
@@ -264,7 +267,7 @@ func (d *dentry) dropUnlinkedOrigin(ctx context.Context) {
 		delete(d.fs.dirInoCache, key)
 		for name := range origin.upperPaths {
 			if d.fs.upperOriginPaths[name] == origin {
-				delete(d.fs.upperOriginPaths, name)
+				d.fs.removeUpperOriginPathLocked(name)
 			}
 		}
 	}
@@ -300,9 +303,7 @@ func (d *dentry) statLayerIdentity(ctx context.Context, vd vfs.VirtualDentry) (l
 	stat, err := d.fs.vfsfs.VirtualFilesystem().StatAt(ctx, d.fs.creds, &vfs.PathOperation{
 		Root:  vd,
 		Start: vd,
-	}, &vfs.StatOptions{
-		Mask: linux.STATX_INO,
-	})
+	}, restoreStatOptions(vd, linux.STATX_INO))
 	if err != nil {
 		log.Warningf("overlay: failed to read layer identity for %q: %v", d.name, err)
 		return layerDevNoAndIno{}, false
@@ -314,6 +315,22 @@ func (d *dentry) statLayerIdentity(ctx context.Context, vd vfs.VirtualDentry) (l
 		layerDevNumber: layerDevNumber{stat.DevMajor, stat.DevMinor},
 		ino:            stat.Ino,
 	}, true
+}
+
+// restoreStatOptions avoids guest-served metadata requests while tasks are
+// stopped. Gofer attributes must be refreshed against the restored host tree.
+func restoreStatOptions(vd vfs.VirtualDentry, mask uint32) *vfs.StatOptions {
+	opts := &vfs.StatOptions{Mask: mask}
+	if _, ok := vd.Mount().Filesystem().Impl().(interface {
+		OverlayOriginPathOptions() (bool, bool)
+	}); !ok {
+		opts.Sync = linux.AT_STATX_DONT_SYNC
+	}
+	return opts
+}
+
+func unavailableOriginPath(err error) bool {
+	return linuxerr.Equals(linuxerr.ENOENT, err) || linuxerr.Equals(linuxerr.ENOTDIR, err) || linuxerr.Equals(linuxerr.ELOOP, err)
 }
 
 func (fd *directoryFD) afterLoad(goContext.Context) {
@@ -383,7 +400,7 @@ func (d *dentry) linkOriginPath(name string) {
 	defer d.fs.dirInoCacheMu.Unlock()
 	if origin := d.origin; origin != nil && origin.upperPaths != nil {
 		origin.upperPaths[name] = struct{}{}
-		d.fs.upperOriginPaths[name] = origin
+		d.fs.addUpperOriginPathLocked(name, origin)
 	}
 }
 
@@ -394,9 +411,91 @@ func (fs *filesystem) unlinkOriginPath(name string) {
 	fs.dirInoCacheMu.Lock()
 	if origin := fs.upperOriginPaths[name]; origin != nil {
 		delete(origin.upperPaths, name)
-		delete(fs.upperOriginPaths, name)
+		fs.removeUpperOriginPathLocked(name)
 	}
 	fs.dirInoCacheMu.Unlock()
+}
+
+// originPathIndexNode indexes an alias by its path components. path is set
+// only for a named origin; directory nodes may have children without a path.
+type originPathIndexNode struct {
+	children map[string]*originPathIndexNode
+	path     string
+}
+
+// addUpperOriginPathLocked indexes an origin name.
+// +checklocks:fs.dirInoCacheMu
+func (fs *filesystem) addUpperOriginPathLocked(name string, origin *overlayOrigin) {
+	if fs.upperOriginPaths == nil {
+		fs.upperOriginPaths = make(map[string]*overlayOrigin)
+	}
+	fs.upperOriginPaths[name] = origin
+	node := &fs.upperOriginPathRoot
+	for _, component := range strings.Split(strings.TrimPrefix(name, "/"), "/") {
+		if node.children == nil {
+			node.children = make(map[string]*originPathIndexNode)
+		}
+		child := node.children[component]
+		if child == nil {
+			child = &originPathIndexNode{}
+			node.children[component] = child
+		}
+		node = child
+	}
+	node.path = name
+}
+
+// removeUpperOriginPathLocked removes a name from the path indexes.
+// +checklocks:fs.dirInoCacheMu
+func (fs *filesystem) removeUpperOriginPathLocked(name string) {
+	delete(fs.upperOriginPaths, name)
+	removeOriginPathIndexNode(&fs.upperOriginPathRoot, strings.Split(strings.TrimPrefix(name, "/"), "/"))
+}
+
+// removeOriginPathIndexNode reports whether node has no indexed aliases.
+func removeOriginPathIndexNode(node *originPathIndexNode, components []string) bool {
+	if len(components) == 0 {
+		node.path = ""
+	} else if child := node.children[components[0]]; child != nil {
+		if removeOriginPathIndexNode(child, components[1:]) {
+			delete(node.children, components[0])
+		}
+	}
+	return node.path == "" && len(node.children) == 0
+}
+
+// originPathSubtreeLocked visits names beneath path, including path itself.
+// +checklocks:fs.dirInoCacheMu
+func (fs *filesystem) originPathSubtreeLocked(path string, visit func(string, *overlayOrigin)) {
+	node := fs.originPathNodeLocked(path)
+	if node == nil {
+		return
+	}
+	var walk func(*originPathIndexNode)
+	walk = func(node *originPathIndexNode) {
+		if node.path != "" {
+			visit(node.path, fs.upperOriginPaths[node.path])
+		}
+		for _, child := range node.children {
+			walk(child)
+		}
+	}
+	walk(node)
+}
+
+// originPathNodeLocked finds a path without allocating path components.
+// +checklocks:fs.dirInoCacheMu
+func (fs *filesystem) originPathNodeLocked(path string) *originPathIndexNode {
+	node := &fs.upperOriginPathRoot
+	path = strings.TrimPrefix(path, "/")
+	for {
+		component, rest, more := strings.Cut(path, "/")
+		node = node.children[component]
+		if node == nil || !more {
+			return node
+		}
+		path = rest
+	}
 }
 
 // renameOriginPaths follows both file names and directory descendants. Both
@@ -413,6 +512,9 @@ func (fs *filesystem) renameOriginPaths(oldName, newName string, directory, exch
 	if origin := fs.upperOriginPaths[oldName]; !directory && origin != nil && origin == fs.upperOriginPaths[newName] {
 		return
 	}
+	if directory && fs.originPathNodeLocked(oldName) == nil && fs.originPathNodeLocked(newName) == nil {
+		return
+	}
 	moved := make(map[string]*overlayOrigin)
 	move := func(name string, origin *overlayOrigin) {
 		var dest string
@@ -427,13 +529,18 @@ func (fs *filesystem) renameOriginPaths(oldName, newName string, directory, exch
 			return
 		}
 		delete(origin.upperPaths, name)
-		delete(fs.upperOriginPaths, name)
+		fs.removeUpperOriginPathLocked(name)
 		if dest != "" {
 			moved[dest] = origin
 		}
 	}
 	if directory {
-		for name, origin := range fs.upperOriginPaths {
+		// Snapshot both sides before changing the prefix index.
+		fs.originPathSubtreeLocked(oldName, func(name string, origin *overlayOrigin) { moved[name] = origin })
+		fs.originPathSubtreeLocked(newName, func(name string, origin *overlayOrigin) { moved[name] = origin })
+		candidates := moved
+		moved = make(map[string]*overlayOrigin, len(candidates))
+		for name, origin := range candidates {
 			move(name, origin)
 		}
 	} else {
@@ -447,6 +554,6 @@ func (fs *filesystem) renameOriginPaths(oldName, newName string, directory, exch
 	}
 	for name, origin := range moved {
 		origin.upperPaths[name] = struct{}{}
-		fs.upperOriginPaths[name] = origin
+		fs.addUpperOriginPathLocked(name, origin)
 	}
 }
