@@ -5329,6 +5329,7 @@ cc_binary(
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
         "//test/util:fs_util",
+        "//test/util:memory_util",
         "//test/util:posix_error",
         "//test/util:save_util",
         "//test/util:test_main",
