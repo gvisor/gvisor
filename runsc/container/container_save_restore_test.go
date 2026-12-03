@@ -2327,6 +2327,55 @@ func TestSplitFSCheckpointRestoreOnlyFS(t *testing.T) {
 	}
 }
 
+// TestFileOpsFSRestore checks that a container that starts from a filesystem
+// checkpoint does not apply its file operations again, because the checkpoint
+// already holds their result, but still closes their descriptors.
+func TestFileOpsFSRestore(t *testing.T) {
+	if !testutil.IsCheckpointSupported() {
+		t.Skip("Checkpoint not supported")
+	}
+	conf := testutil.TestConfig(t)
+	conf.FileOpsAnnotation = config.FileOpsAnnotationEnabled
+	checkpointDir := makeTempDir(t, "file-ops-checkpoint")
+	// The tmpfs is at the path of its host source directory, which exists
+	// in the read-only root.
+	mnt := makeTempDir(t, "tmpfs-source")
+	ops := fmt.Sprintf(`[{"chmod": {"path": %q, "mode": 448}}, {"symlink": {"target": "x", "path": "%s/l"}}, {"file": {"fd": 5, "path": "%s/f", "mode": 420}}]`, mnt, mnt, mnt)
+	passData := func(args *Args) {
+		args.PassFiles = map[int]*os.File{5: newFileOpsData(t, "ops")}
+	}
+
+	// The application undoes each operation.
+	script := fmt.Sprintf(`cd %q && chmod 755 . && rm l && echo app > f && echo done > done; while true; do sleep 1; done`, mnt)
+	spec := testutil.NewSpecWithArgs("bash", "-c", script)
+	addTmpfsMount(spec, "test-tmpfs", mnt, mnt)
+	spec.Annotations[specutils.AnnotationFileOps] = ops
+	cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), passData)
+	waitForGuestFiles(t, conf, cont, mnt+"/done")
+	if err := cont.Checkpoint(conf, checkpointDir, sandbox.CheckpointOpts{SplitFSCheckpointPaths: []string{allTmpfs}}); err != nil {
+		t.Fatalf("error checkpointing container: %v", err)
+	}
+	onlyFSDir := copyCheckpointFiles(t, checkpointDir, "only-fs-dir", prefixedFSCheckpointFiles(checkpointfiles.FSCheckpointDir))
+
+	specFresh := testutil.NewSpecWithArgs("sleep", "100")
+	addTmpfsMount(specFresh, "test-tmpfs", mnt, mnt)
+	specFresh.Annotations[specutils.AnnotationFileOps] = ops
+	contFresh := startContainer(t, conf, specFresh, setupBundle(t, conf, specFresh), func(args *Args) {
+		args.FSRestoreImagePaths = []string{onlyFSDir}
+		passData(args)
+	})
+	if err := contFresh.WaitFSRestore(); err != nil {
+		t.Fatalf("error waiting for filesystem restore: %v", err)
+	}
+	out, err := executeCombinedOutput(conf, contFresh, nil, "/bin/sh", "-c", fmt.Sprintf(`cd %q && stat -c %%a . && { test -e l || echo no-link; } && cat f && { test -e /proc/1/fd/5 || echo closed; }`, mnt))
+	if err != nil {
+		t.Fatalf("error checking the restored files: %v, output: %s", err, out)
+	}
+	if got, want := string(out), "755\nno-link\napp\nclosed\n"; got != want {
+		t.Errorf("restored files: got %q, want %q", got, want)
+	}
+}
+
 // TestFSCheckpointRootMtime checks that a filesystem restore keeps the mtime of
 // the root directory with --overlay2=root:self. The restored sandbox creates a
 // whiteout in the root directory to hide its filestore, and this must not

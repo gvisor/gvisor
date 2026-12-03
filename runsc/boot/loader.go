@@ -1997,6 +1997,10 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	// CreateProcess takes a reference on fdTable if successful. We won't need
 	// ours either way.
 	info.procArgs.FDTable = fdTable
+	defer func() {
+		fdTable.DecRef(ctx)
+		info.procArgs.FDTable = nil
+	}()
 
 	if ttyFile != nil {
 		info.procArgs.TTY = ttyFile.TTY()
@@ -2085,8 +2089,6 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating process: %w", err)
 	}
-	// CreateProcess takes a reference on FDTable if successful.
-	info.procArgs.FDTable.DecRef(ctx)
 
 	// Install seccomp filters with the new task if there are any.
 	filter, err := buildOCISeccompFilter(info.conf, info.spec)

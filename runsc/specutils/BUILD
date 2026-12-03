@@ -9,6 +9,7 @@ go_library(
     name = "specutils",
     srcs = [
         "cri.go",
+        "file_ops.go",
         "fs.go",
         "gofer_conf.go",
         "hooks.go",
@@ -43,6 +44,7 @@ go_test(
     name = "specutils_test",
     size = "small",
     srcs = [
+        "file_ops_test.go",
         "gofer_conf_test.go",
         "specutils_test.go",
     ],

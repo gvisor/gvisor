@@ -15,6 +15,7 @@ go_library(
         "controller.go",
         "debug.go",
         "events.go",
+        "file_ops.go",
         "fscheckpoint.go",
         "lifecyclecpus.go",
         "limits.go",
@@ -154,6 +155,7 @@ go_library(
         "//pkg/timing",
         "//pkg/unet",
         "//pkg/urpc",
+        "//pkg/usermem",
         "//runsc/boot/filter",
         "//runsc/boot/portforward",
         "//runsc/boot/pprof",
@@ -177,6 +179,7 @@ go_test(
     size = "small",
     srcs = [
         "compat_test.go",
+        "file_ops_test.go",
         "fscheckpoint_test.go",
         "lifecyclecpus_test.go",
         "loader_test.go",

@@ -259,6 +259,11 @@ func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *container
 	if err != nil {
 		return fmt.Errorf("failed to setupFS: %w", err)
 	}
+	cu := cleanup.Make(func() {
+		mns.DecRef(rootCtx)
+		procArgs.MountNamespace = nil
+	})
+	defer cu.Clean()
 	procArgs.MountNamespace = mns
 
 	// If cgroups are mounted, then only check for the cgroup mounts per
@@ -272,6 +277,12 @@ func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *container
 			}
 			if procArgs.InitialCgroups == nil {
 				procArgs.InitialCgroups = make(map[kernel.Cgroup]struct{}, len(kernel.CgroupCtrls))
+				cu.Add(func() {
+					for cg := range procArgs.InitialCgroups {
+						cg.Dentry.DecRef(ctx)
+					}
+					procArgs.InitialCgroups = nil
+				})
 			}
 			procArgs.InitialCgroups[cg] = struct{}{}
 		}
@@ -293,8 +304,16 @@ func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *container
 			procArgs.WorkingDirectory, err)
 	}
 
+	// The file operations come after the mounts, the device files and the
+	// working directory, so that these steps, which use rootCreds, do not
+	// follow the links that the operations create.
+	if err := applyContainerFileOps(info, mntr, procArgs, mnsRoot); err != nil {
+		return err
+	}
+
 	// We are executing a file directly. Do not resolve the executable path.
 	if procArgs.File != nil {
+		cu.Release()
 		return nil
 	}
 	// Resolve the executable path from working dir and environment.
@@ -304,6 +323,7 @@ func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *container
 	}
 	procArgs.Filename = resolved
 	procArgs.StartupTimeline.Reached("executable path resolved")
+	cu.Release()
 	return nil
 }
 
