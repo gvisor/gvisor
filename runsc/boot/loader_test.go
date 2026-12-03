@@ -105,6 +105,22 @@ func testSpec() *specs.Spec {
 	}
 }
 
+// testLoaderArgs uses -1 for absent descriptors because 0 is a valid FD.
+func testLoaderArgs(id string, conf *config.Config, spec *specs.Spec) Args {
+	return Args{
+		ID:               id,
+		Spec:             spec,
+		Conf:             conf,
+		ControllerFD:     -1,
+		DevGoferFD:       -1,
+		PodInitConfigFD:  -1,
+		ExecFD:           -1,
+		ProcSelfFD:       procSelfFD,
+		RootfsUpperTarFD: -1,
+		CPUDMALatencyFD:  -1,
+	}
+}
+
 // startGofer starts a new gofer routine serving 'root' path. It returns the
 // sandbox side of the connection, and a function that when called will stop the
 // gofer.
@@ -197,21 +213,11 @@ func createLoaderWithArgs(conf *config.Config, spec *specs.Spec, setArgs func(*A
 		stdio = append(stdio, newFd)
 	}
 
-	args := Args{
-		ID:               "foo",
-		Spec:             spec,
-		Conf:             conf,
-		ControllerFD:     fd,
-		GoferFDs:         goferFDs,
-		DevGoferFD:       -1,
-		StdioFDs:         stdio,
-		GoferMountConfs:  mountConfs,
-		PodInitConfigFD:  -1,
-		ExecFD:           -1,
-		ProcSelfFD:       procSelfFD,
-		RootfsUpperTarFD: -1,
-		CPUDMALatencyFD:  -1,
-	}
+	args := testLoaderArgs("foo", conf, spec)
+	args.ControllerFD = fd
+	args.GoferFDs = goferFDs
+	args.StdioFDs = stdio
+	args.GoferMountConfs = mountConfs
 	setArgs(&args)
 	errCu.Release()
 	l, err := New(args)
@@ -459,16 +465,7 @@ func TestHostnetWithRawSockets(t *testing.T) {
 	conf.EnableRaw = true
 
 	// Creating loader should fail.
-	l, err := New(Args{
-		ID:               "should-fail",
-		Spec:             testSpec(),
-		Conf:             conf,
-		DevGoferFD:       -1,
-		PodInitConfigFD:  -1,
-		ExecFD:           -1,
-		RootfsUpperTarFD: -1,
-		CPUDMALatencyFD:  -1,
-	})
+	l, err := New(testLoaderArgs("should-fail", conf, testSpec()))
 	if err == nil {
 		l.Destroy()
 		t.Fatalf("expected loader.New() to fail but it did not")
@@ -3325,20 +3322,11 @@ func startTestLoader(t *testing.T) (*Loader, func()) {
 	if err != nil {
 		t.Fatalf("CreateSocket: %v", err)
 	}
-	l, err := New(Args{
-		ID:               "foo",
-		Spec:             &specs.Spec{},
-		Conf:             conf,
-		ControllerFD:     fd,
-		DevGoferFD:       -1,
-		NumCPU:           2,
-		PodInitConfigFD:  -1,
-		ExecFD:           -1,
-		ProcSelfFD:       procSelfFD,
-		RootfsUpperTarFD: -1,
-		CPUDMALatencyFD:  -1,
-		NoRootContainer:  true,
-	})
+	args := testLoaderArgs("foo", conf, &specs.Spec{})
+	args.ControllerFD = fd
+	args.NumCPU = 2
+	args.NoRootContainer = true
+	l, err := New(args)
 	if err != nil {
 		unix.Close(fd)
 		t.Fatalf("New: %v", err)
