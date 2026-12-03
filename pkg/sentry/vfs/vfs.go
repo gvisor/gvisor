@@ -630,6 +630,12 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 			// See https://github.com/torvalds/linux/commit/7b8c9d7bb4570ee4800642009c8f2d9756004552,
 			// merged in Linux 6.5.
 			fdCleanup.Release()
+			if opts.SpecialFileVD.Ok() && fd.VirtualDentry() == opts.SpecialFileVD {
+				// fd names the file of the filesystem that set
+				// opts.SpecialFileVD, which returns fd from its own open;
+				// that open generates the events.
+				return fd, nil
+			}
 			fd.Dentry().InotifyWithParent(ctx, linux.IN_OPEN, 0, PathEvent)
 			if opts.Flags&linux.O_TRUNC != 0 && !fd.IsCreated() {
 				fd.Dentry().InotifyWithParent(ctx, linux.IN_MODIFY, 0, PathEvent)

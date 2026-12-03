@@ -387,6 +387,27 @@ func (p *Pipe) wClose() {
 	}
 }
 
+// release releases a reader of the pipe if readable, and a writer if
+// writable, and notifies waiters.
+func (p *Pipe) release(readable, writable bool) {
+	var event waiter.EventMask
+	if readable {
+		p.rClose()
+		event |= waiter.WritableEvents
+		if !p.HasReaders() {
+			event |= waiter.EventErr
+		}
+	}
+	if writable {
+		p.wClose()
+		event |= waiter.ReadableEvents | waiter.EventHUp
+	}
+	if event == 0 {
+		panic("invalid pipe flags: must be readable, writable, or both")
+	}
+	p.queue.Notify(event)
+}
+
 // HasReaders returns whether the pipe has any active readers.
 func (p *Pipe) HasReaders() bool {
 	return p.readers.Load() > 0

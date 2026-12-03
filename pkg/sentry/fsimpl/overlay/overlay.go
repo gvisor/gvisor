@@ -18,11 +18,12 @@
 //
 // Lock order:
 //
-//	directoryFD.mu / regularFileFD.mu
+//	directoryFD.mu / regularFileFD.mu / specialFileFD.mu
 //		filesystem.renameMu
 //			dentry.dirMu
 //		    dentry.copyMu
 //		      filesystem.devMu
+//		      filesystem.fifoMu
 //		      *** "memmap.Mappable/MappingIdentity locks" below this point
 //		      dentry.mapsMu
 //		        *** "memmap.Mappable locks taken by Translate" below this point
@@ -202,6 +203,13 @@ type filesystem struct {
 	// if the filesystem of any layer detaches the LandlockObjects of deleted
 	// files before a checkpoint. landlockDetachDeleted is immutable.
 	landlockDetachDeleted bool
+
+	// fifos maps the device and inode numbers of layer FIFOs to the pipes
+	// that their names share; see dentry.fifo. fifos is protected by
+	// fifoMu. CompleteRestore rebuilds it, since the layers' inode
+	// numbers may change across a checkpoint.
+	fifoMu fifoMutex                  `state:"nosave"`
+	fifos  map[layerDevNoAndIno]*fifo `state:"nosave"`
 
 	// restoredDentries holds live dentries decoded during state.Load until
 	// CompleteRestore drains it.
@@ -531,6 +539,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		dirDevMinor:     dirDevMinor,
 		lowerDevMinors:  make(map[layerDevNumber]uint32),
 		dirInoCache:     make(map[layerDevNoAndIno]uint64),
+		fifos:           make(map[layerDevNoAndIno]*fifo),
 		maxFilenameLen:  linux.NAME_MAX,
 		stackDepth:      stackDepth,
 		creatorLandlock: creatorLandlock,
@@ -910,6 +919,23 @@ type dentry struct {
 
 	locks vfs.FileLocks
 
+	// fifo is the pipe and advisory locks of the file if it is a FIFO that
+	// the overlay opens with its own pipe; see openSpecialFile. As in Linux,
+	// it is separate from the pipe of the layer file. If the FIFO was on the
+	// upper layer when the dentry was created, or the overlay has no upper
+	// layer, all names of that layer file share one fifo, which
+	// filesystem.fifos maps fifoKey to. Otherwise the dentry has its own fifo.
+	// fifo and fifoKeyed are immutable. fifoKey is protected by
+	// filesystem.fifoMu.
+	fifo      *fifo
+	fifoKey   layerDevNoAndIno
+	fifoKeyed bool
+
+	// rdevMajor and rdevMinor are the device number of the file if it is a
+	// character or block device. rdevMajor and rdevMinor are immutable.
+	rdevMajor uint32
+	rdevMinor uint32
+
 	// writeCount tracks write access to the file represented by this dentry,
 	// and is used to prevent a file from being written while it is being
 	// executed. See vfs.WriteCount.
@@ -1055,6 +1081,9 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
 
+	if d.fifoKeyed {
+		d.fs.releaseFIFO(d)
+	}
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)
 	}
@@ -1356,6 +1385,13 @@ func (d *dentry) statInternalTo(ctx context.Context, opts *vfs.StatOptions, stat
 	stat.Ino = d.ino.Load()
 	stat.DevMajor = d.devMajor.Load()
 	stat.DevMinor = d.devMinor.Load()
+	if ftype := d.mode.Load() & linux.S_IFMT; ftype == linux.S_IFCHR || ftype == linux.S_IFBLK {
+		// Report the device number even if the layer is not asked for any
+		// fields, so that an overlay stacked on this one does not mistake a
+		// device file for a whiteout.
+		stat.RdevMajor = d.rdevMajor
+		stat.RdevMinor = d.rdevMinor
+	}
 }
 
 // Preconditions: d.copyMu must be locked for writing.
