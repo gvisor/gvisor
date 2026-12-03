@@ -15,12 +15,12 @@
 package boot
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -1107,12 +1107,18 @@ func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, erro
 		return nil, err
 	}
 
-	// Sort the mounts so that we don't place children before parents.
-	sort.Slice(mounts, func(i, j int) bool {
-		return len(mounts[i].mount.Destination) < len(mounts[j].mount.Destination)
-	})
+	sortMounts(mounts)
 
 	return mounts, nil
+}
+
+// sortMounts sorts mounts by destination length so that parents come before
+// children. Mounts with destinations of the same length keep their spec order,
+// so that a later mount hides an earlier mount at the same destination.
+func sortMounts(mounts []mountInfo) {
+	slices.SortStableFunc(mounts, func(a, b mountInfo) int {
+		return cmp.Compare(len(a.mount.Destination), len(b.mount.Destination))
+	})
 }
 
 // getPathMode returns file mode for the specified path.
