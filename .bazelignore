@@ -1,2 +1,3 @@
 bazel-gvisor
 external/tools/plugin-stack/upstream
+images/benchmarks/wrk2/upstream

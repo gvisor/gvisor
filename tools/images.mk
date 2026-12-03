@@ -52,6 +52,7 @@ BAZEL_IMAGE_CONTEXTS := \
   benchmarks_profile-helper=//images/benchmarks/profile-helper:profile_helper_context \
   benchmarks_alpine=//images:benchmark_alpine_context \
   benchmarks_hackbench=//images/benchmarks/hackbench:hackbench_context \
+  benchmarks_wrk2=//images/benchmarks/wrk2:wrk2_context \
   basic_alpine=//images/basic:alpine_context \
   basic_busybox=//images/basic:busybox_context \
   basic_fsstress=//images/basic:fsstress_context \
