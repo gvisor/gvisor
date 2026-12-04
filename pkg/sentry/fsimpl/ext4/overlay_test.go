@@ -15,6 +15,7 @@
 package ext4
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -27,12 +28,14 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/overlay"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -260,3 +263,173 @@ func TestOverlayWithJournaledExt4UpperAndCrashRecovery(t *testing.T) {
 	runE2fsck(t, crashedPath)
 }
 
+func openDupExt4ImageFD(t *testing.T, path string, flags int) int {
+	t.Helper()
+	f, err := os.OpenFile(path, flags, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	fd, err := unix.Dup(int(f.Fd()))
+	f.Close()
+	if err != nil {
+		t.Fatalf("dup %s: %v", path, err)
+	}
+	return fd
+}
+
+func TestOverlayExt4CheckpointSaveRestore(t *testing.T) {
+	// Seed a read-only ext4 lower layer and a writable ext4 upper layer so both
+	// overlay layers support stateify save/restore via RestoreFilesystemFDMap.
+	lowerImgPath := createExt4Image(t)
+	{
+		lm := mountExt4(t, lowerImgPath, false)
+		lfd, err := lm.vfsObj.OpenAt(lm.ctx, lm.creds, lm.pop("base.txt"), &vfs.OpenOptions{
+			Flags: linux.O_CREAT | linux.O_WRONLY,
+			Mode:  0644,
+		})
+		if err != nil {
+			t.Fatalf("lower OpenAt(base.txt): %v", err)
+		}
+		if _, err := lfd.Write(lm.ctx, usermem.BytesIOSequence([]byte("immutable-lower")), vfs.WriteOptions{}); err != nil {
+			t.Fatalf("lower Write(base.txt): %v", err)
+		}
+		lfd.DecRef(lm.ctx)
+		lm.close()
+	}
+
+	imgPath := createExt4Image(t)
+	lowerUID := checkpoint.ResourceID{ContainerName: "c0", Path: "ext4-lower:/"}
+	upperUID := checkpoint.ResourceID{ContainerName: "c0", Path: "ext4-upper:/"}
+
+	ctx := contexttest.RootContext(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("vfs.Init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	vfsObj.MustRegisterFilesystemType(overlay.Name, &overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+	lowerMnt, err := vfsObj.MountDisconnected(ctx, creds, "", Name, &vfs.MountOptions{
+		ReadOnly: true,
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			Data:          fmt.Sprintf("ifd=%d,ro", openDupExt4ImageFD(t, lowerImgPath, os.O_RDONLY)),
+			InternalMount: true,
+			InternalData:  FilesystemOpts{UniqueID: lowerUID},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MountDisconnected(lower ext4): %v", err)
+	}
+	lowerVD := vfs.MakeVirtualDentry(lowerMnt, lowerMnt.Root())
+	lowerVD.IncRef()
+	lowerMnt.DecRef(ctx)
+
+	upperMnt, err := vfsObj.MountDisconnected(ctx, creds, "", Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			Data:          fmt.Sprintf("ifd=%d,commit=batched,sync=nofsync", openDupExt4ImageFD(t, imgPath, os.O_RDWR)),
+			InternalMount: true,
+			InternalData:  FilesystemOpts{UniqueID: upperUID},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MountDisconnected(upper ext4): %v", err)
+	}
+	upperVD := vfs.MakeVirtualDentry(upperMnt, upperMnt.Root())
+	upperVD.IncRef()
+	upperMnt.DecRef(ctx)
+
+	ovlMnt, err := vfsObj.MountDisconnected(ctx, creds, "", overlay.Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalData: overlay.FilesystemOptions{
+				UpperRoot:  upperVD,
+				LowerRoots: []vfs.VirtualDentry{lowerVD},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MountDisconnected(overlay): %v", err)
+	}
+	upperVD.DecRef(ctx)
+	lowerVD.DecRef(ctx)
+
+	ovlMnt.IncRef()
+	ovlMnt.Root().IncRef()
+	rootVD := vfs.MakeVirtualDentry(ovlMnt, ovlMnt.Root())
+
+	// Copy-up base.txt and keep an open FD across checkpoint/restore.
+	fd, err := vfsObj.OpenAt(ctx, creds, pathOp(rootVD, "base.txt"), &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_APPEND})
+	if err != nil {
+		t.Fatalf("overlay OpenAt(base.txt): %v", err)
+	}
+	if _, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("+before-ckpt")), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("overlay Write(base.txt): %v", err)
+	}
+	if _, err := fd.Seek(ctx, 0, linux.SEEK_SET); err != nil {
+		t.Fatalf("Seek(base.txt): %v", err)
+	}
+
+	rootVD.DecRef(ctx)
+	if err := vfsObj.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
+		t.Fatalf("PrepareSave: %v", err)
+	}
+	var saved bytes.Buffer
+	objs := []any{vfsObj, ovlMnt, fd}
+	if _, err := state.Save(ctx, &saved, &objs); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	fd.DecRef(ctx)
+	ovlMnt.DecRef(ctx)
+	vfsObj.Release(ctx)
+	mf.Destroy()
+
+	// Restore overlay + ext4 upper in place from the same imgPath.
+	rCtx := contexttest.RootContext(t)
+	rMF := pgalloc.MemoryFileFromContext(rCtx)
+	rCreds := auth.CredentialsFromContext(rCtx)
+	rCtx = context.WithValues(rCtx, map[any]any{
+		vfs.CtxRestoreFilesystemFDMap: map[checkpoint.ResourceID]int{
+			lowerUID: openDupExt4ImageFD(t, lowerImgPath, os.O_RDONLY),
+			upperUID: openDupExt4ImageFD(t, imgPath, os.O_RDWR),
+		},
+	})
+	var loaded []any
+	if _, err := state.Load(rCtx, bytes.NewReader(saved.Bytes()), &loaded); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	rVFS := loaded[0].(*vfs.VirtualFilesystem)
+	rOvlMnt := loaded[1].(*vfs.Mount)
+	rFD := loaded[2].(*vfs.FileDescription)
+	if err := rVFS.CompleteRestore(rCtx, &vfs.CompleteRestoreOptions{}); err != nil {
+		t.Fatalf("CompleteRestore: %v", err)
+	}
+	rOvlMnt.IncRef()
+	rOvlMnt.Root().IncRef()
+	rRoot := vfs.MakeVirtualDentry(rOvlMnt, rOvlMnt.Root())
+
+	// Verify restored open FD on copied-up file reads expected contents.
+	buf := make([]byte, 64)
+	n, err := rFD.Read(rCtx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil && err != io.EOF {
+		t.Fatalf("restored Read(base.txt): %v", err)
+	}
+	if string(buf[:n]) != "immutable-lower+before-ckpt" {
+		t.Fatalf("restored base.txt = %q, want %q", string(buf[:n]), "immutable-lower+before-ckpt")
+	}
+	// Verify post-restore write through overlay persists to ext4 upper.
+	if _, err := rFD.Write(rCtx, usermem.BytesIOSequence([]byte("+after-restore")), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("post-restore Write(base.txt): %v", err)
+	}
+	rFD.DecRef(rCtx)
+	if got := readAllVFS(t, rCtx, rCreds, rVFS, rRoot, "base.txt"); got != "immutable-lower+before-ckpt+after-restore" {
+		t.Fatalf("post-restore base.txt = %q, want %q", got, "immutable-lower+before-ckpt+after-restore")
+	}
+
+	rRoot.DecRef(rCtx)
+	rOvlMnt.DecRef(rCtx)
+	rVFS.Release(rCtx)
+	rMF.Destroy()
+
+	runE2fsck(t, imgPath)
+}
