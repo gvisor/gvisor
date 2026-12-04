@@ -205,8 +205,8 @@ governance-regen: ## Regenerates the files derived from governance/maintainers.y
 	@$(call wrapper,$(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //:governance-regen)
 .PHONY: governance-regen
 
-governance-check: ## Checks that the files derived from governance data are in sync.
-	@$(call test,//:governance-check)
+governance-check: ## Checks generated governance files and source license headers.
+	@$(call test,//:governance-check //tools/licensecheck/headers:headers_test)
 .PHONY: governance-check
 
 gazelle-check: ## Checks that the BUILD files of the packages in tools/gazelle.bzl match gazelle output.
