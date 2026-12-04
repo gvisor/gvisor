@@ -17,6 +17,7 @@ package mqfs
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
@@ -34,11 +35,12 @@ const (
 // RegistryImpl is not thread-safe, so it is the responsibility of the user
 // (the containing mq.Registry) to protect using a lock.
 //
+// Lock ordering: mq.Registry.mu -> kernfs.Filesystem.mu.
+//
 // +stateify savable
 type RegistryImpl struct {
-	// root is the root dentry of the mq filesystem. Its main usage is to
-	// retrieve the root inode, which we use to add, remove, and lookup message
-	// queues.
+	// root is the root dentry of the mq filesystem. Queue dentries are
+	// looked up, inserted, and unlinked as children of root.
 	//
 	// We hold a reference on root and release when the registry is destroyed.
 	root *kernfs.Dentry
@@ -84,21 +86,38 @@ func NewRegistryImpl(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *
 }
 
 // Get implements mq.RegistryImpl.Get.
-func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessType, block bool, flags uint32, open bool) (*vfs.FileDescription, bool, error) {
-	inode, err := r.root.Inode().(*rootInode).Lookup(ctx, name)
+func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessType, block bool, flags uint32, action mq.ExistingQueueAction) (*vfs.FileDescription, bool, error) {
+	d, err := r.root.LookupChild(ctx, name)
 	if err != nil {
 		return nil, false, nil
 	}
+	defer d.DecRef(ctx)
 
-	qInode := inode.(*queueInode)
-	if err := qInode.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), perm(access)); err != nil {
+	// A child of root may be a synthetic mountpoint directory, which
+	// Filesystem.MkdirAt creates without adding it to the root inode.
+	qInode, ok := d.Inode().(*queueInode)
+	if !ok {
+		if d.Inode().Mode().IsDir() {
+			return nil, false, linuxerr.EISDIR
+		}
+		return nil, false, linuxerr.EACCES
+	}
+	creds := auth.CredentialsFromContext(ctx)
+	if err := qInode.CheckPermissions(ctx, creds, perm(access)); err != nil {
 		return nil, false, err
 	}
-	if !open {
+	if action == mq.CheckExistingQueue {
 		return nil, true, nil
 	}
 
-	fd, err := r.newFD(ctx, qInode.queue, qInode, access, block, flags)
+	if err := r.checkLandlockOpen(ctx, creds, d, access); err != nil {
+		return nil, false, err
+	}
+	view, err := mq.NewView(qInode.queue, access, block)
+	if err != nil {
+		return nil, false, err
+	}
+	fd, err := r.newFD(ctx, d, qInode, view, flags)
 	if err != nil {
 		return nil, false, err
 	}
@@ -107,13 +126,36 @@ func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessTyp
 
 // New implements mq.RegistryImpl.New.
 func (r *RegistryImpl) New(ctx context.Context, name string, q *mq.Queue, access mq.AccessType, block bool, perm linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
-	root := r.root.Inode().(*rootInode)
-	qInode := r.fs.newQueueInode(ctx, auth.CredentialsFromContext(ctx), q, perm).(*queueInode)
-	err := root.Insert(name, qInode)
+	creds := auth.CredentialsFromContext(ctx)
+	view, err := mq.NewView(q, access, block)
 	if err != nil {
 		return nil, err
 	}
-	return r.newFD(ctx, q, qInode, access, block, flags)
+
+	root := r.root.Inode().(*rootInode)
+	qInode := r.fs.newQueueInode(ctx, creds, q, perm).(*queueInode)
+	d, err := r.root.InsertChild(ctx, name, qInode, func() error {
+		return root.Insert(name, qInode)
+	})
+	if err != nil {
+		qInode.DecRef(ctx)
+		return nil, err
+	}
+	defer d.DecRef(ctx)
+
+	// As on Linux, the queue is created before the open is checked, so the
+	// queue remains if Landlock denies the open.
+	if err := r.checkLandlockOpen(ctx, creds, d, access); err != nil {
+		return nil, err
+	}
+	fd, err := r.newFD(ctx, d, qInode, view, flags)
+	if err != nil {
+		if uerr := r.root.UnlinkChild(ctx, name, qInode); uerr != nil {
+			ctx.Warningf("mqfs: failed to remove queue %q after a failed open: %v", name, uerr)
+		}
+		return nil, err
+	}
+	return fd, nil
 }
 
 // Unlink implements mq.RegistryImpl.Unlink.
@@ -132,7 +174,11 @@ func (r *RegistryImpl) Unlink(ctx context.Context, name string) error {
 	if err := vfs.CheckDeleteSticky(creds, root.Mode(), root.UID(), inode.UID(), inode.GID()); err != nil {
 		return err
 	}
-	return root.Unlink(ctx, name, inode)
+	// UnlinkChild returns EBUSY if a mount uses the child dentry as a mount
+	// point in the mount namespace of the caller. Otherwise, it removes the
+	// queue inode and the child dentry so that path lookups do not find the
+	// removed queue.
+	return r.root.UnlinkChild(ctx, name, inode)
 }
 
 // Destroy implements mq.RegistryImpl.Destroy.
@@ -141,31 +187,23 @@ func (r *RegistryImpl) Destroy(ctx context.Context) {
 	r.mount.DecRef(ctx)
 }
 
-// newFD returns a new file description created using the given queue and
-// inode, after it checks the open against the caller's Landlock domain.
-func (r *RegistryImpl) newFD(ctx context.Context, q *mq.Queue, inode *queueInode, access mq.AccessType, block bool, flags uint32) (*vfs.FileDescription, error) {
-	creds := auth.CredentialsFromContext(ctx)
-	var dentry kernfs.Dentry
-	dentry.Init(&r.fs.Filesystem, inode)
-	defer dentry.DecRef(ctx)
+// checkLandlockOpen checks that the Landlock domain of creds allows opening
+// the queue at d with access. The check applies the rules on d and on the
+// root of the filesystem, and stops there, since r.mount has no parent. Rules
+// can name these files only through a mount of the filesystem at a path.
+//
+// Preconditions: d is a dentry of r's filesystem. The caller holds a
+// reference on d.
+func (r *RegistryImpl) checkLandlockOpen(ctx context.Context, creds *auth.Credentials, d *kernfs.Dentry, access mq.AccessType) error {
+	vd := vfs.MakeVirtualDentry(r.mount, d.VFSDentry())
+	return vfs.LandlockDomainOf(creds).CheckAccessFS(ctx, vd, landlockAccessFS(access), nil /* deferred */)
+}
 
-	// The queue's dentry has no parent, so the check applies the rules on the
-	// queue and then those on the root of the filesystem. It stops there,
-	// since r.mount has no parent. Rules can name these files only through a
-	// mount of the filesystem at a path.
-	root := vfs.MakeVirtualDentry(r.mount, r.root.VFSDentry())
-	if err := vfs.LandlockDomainOf(creds).CheckParentlessFileAccessFS(ctx, dentry.VFSDentry(), root, landlockAccessFS(access), nil /* deferred */); err != nil {
-		return nil, err
-	}
-
-	view, err := mq.NewView(q, access, block)
-	if err != nil {
-		return nil, err
-	}
-
+// newFD returns a new file description backed by the given dentry, inode, and
+// queue view.
+func (r *RegistryImpl) newFD(ctx context.Context, d *kernfs.Dentry, inode *queueInode, view mq.View, flags uint32) (*vfs.FileDescription, error) {
 	fd := &queueFD{queue: view}
-	err = fd.Init(r.mount, &dentry, inode.queue, inode.Locks(), flags, creds)
-	if err != nil {
+	if err := fd.Init(r.mount, d, inode.queue, inode.Locks(), flags, auth.CredentialsFromContext(ctx)); err != nil {
 		return nil, err
 	}
 	return &fd.vfsfd, nil
