@@ -20,6 +20,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
@@ -156,28 +157,69 @@ func (v *vma) loadRealPerms(_ goContext.Context, b int) {
 	}
 }
 
-func (p *pma) saveFile() checkpoint.ResourceID {
-	mf, ok := p.file.(*pgalloc.MemoryFile)
+// saveMemoryFile validates and returns the checkpoint ResourceID for f.
+func saveMemoryFile(f memmap.File, kind string) checkpoint.ResourceID {
+	mf, ok := f.(*pgalloc.MemoryFile)
 	if !ok {
-		// InvalidateUnsavable should have caused all such pmas to be
-		// invalidated.
-		panic(fmt.Sprintf("Can't save pma with non-MemoryFile of type %T", p.file))
+		panic(fmt.Sprintf("Can't save %s with non-MemoryFile of type %T", kind, f))
 	}
 	if !mf.IsSavable() {
-		panic(fmt.Sprintf("Can't save pma because its MemoryFile is not savable: %v", mf))
+		panic(fmt.Sprintf("Can't save %s because its MemoryFile is not savable: %v", kind, mf))
 	}
 	return mf.ResourceID()
 }
 
-func (p *pma) loadFile(ctx goContext.Context, resourceID checkpoint.ResourceID) {
+// loadMemoryFile resolves a checkpoint ResourceID back to a MemoryFile.
+func loadMemoryFile(ctx goContext.Context, resourceID checkpoint.ResourceID, kind string) *pgalloc.MemoryFile {
 	if !resourceID.Ok() {
-		p.file = pgalloc.MemoryFileFromContext(ctx)
-		return
+		mf := pgalloc.MemoryFileFromContext(ctx)
+		if mf == nil {
+			panic(fmt.Sprintf("can't restore %s because CtxMemoryFile was not set", kind))
+		}
+		return mf
 	}
 	mfmap := pgalloc.MemoryFileMapFromContext(ctx)
-	mf, ok := mfmap[resourceID]
-	if !ok {
-		panic(fmt.Sprintf("can't restore pma because its MemoryFile's resource ID %q was not found in CtxMemoryFileMap", resourceID))
+	mf := mfmap[resourceID]
+	if mf == nil {
+		panic(fmt.Sprintf("can't restore %s because its MemoryFile's resource ID %q was not found in CtxMemoryFileMap", kind, resourceID))
 	}
-	p.file = mf
+	return mf
+}
+
+func (p *pma) saveFile() checkpoint.ResourceID {
+	// InvalidateUnsavable should have caused all non-MemoryFile pmas to be
+	// invalidated.
+	return saveMemoryFile(p.file, "pma" /* kind */)
+}
+
+func (p *pma) loadFile(ctx goContext.Context, resourceID checkpoint.ResourceID) {
+	p.file = loadMemoryFile(ctx, resourceID, "pma" /* kind */)
+}
+
+// savedMemoryFile encodes a nullable MemoryFile for PinnedRange stateify.
+//
+// +stateify savable
+type savedMemoryFile struct {
+	present bool
+	id      checkpoint.ResourceID
+}
+
+// saveFile implements stateify custom saving for PinnedRange.File.
+func (pr *PinnedRange) saveFile() savedMemoryFile {
+	if pr.File == nil {
+		return savedMemoryFile{}
+	}
+	return savedMemoryFile{
+		present: true,
+		id:      saveMemoryFile(pr.File, "PinnedRange" /* kind */),
+	}
+}
+
+// loadFile implements stateify custom loading for PinnedRange.File.
+func (pr *PinnedRange) loadFile(ctx goContext.Context, saved savedMemoryFile) {
+	if !saved.present {
+		pr.File = nil
+		return
+	}
+	pr.File = loadMemoryFile(ctx, saved.id, "PinnedRange" /* kind */)
 }
