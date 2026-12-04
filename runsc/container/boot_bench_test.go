@@ -15,10 +15,15 @@
 package container
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,10 +37,15 @@ import (
 )
 
 // Raw sandbox boot benchmarks. They boot containers that run
-// `test_app echo ready` on a minimal root filesystem and report boot
-// durations computed from the startup timeline that `runsc boot` exports.
+// `test_app echo ready` on a minimal root filesystem via the `runsc` CLI and
+// report boot durations computed from host timestamps and the startup timeline
+// that `runsc boot` exports.
 
-const readyMsg = "ready"
+const (
+	readyMsg        = "ready"
+	cliTimeout      = 60 * time.Second
+	exitWaitTimeout = 5 * time.Second
+)
 
 // testPlatforms must be provided by the BUILD rule, or defaults to systrap.
 var testPlatforms = flag.String("test_platforms", "systrap", "Platforms to test with.")
@@ -95,9 +105,93 @@ func minimalSpec(root string, conf *config.Config) *specs.Spec {
 	return spec
 }
 
-// bootMinimal boots the minimal container at root once with conf, runs it to
-// completion, and returns the startup timeline that the sandbox exported.
-func bootMinimal(tb testing.TB, conf config.Config, root string) *timing.ExportedTimeline {
+// bootResult holds host-side CLI timestamps and the Sentry-exported startup
+// timeline for a single sandbox boot.
+type bootResult struct {
+	// createExecStart is the host time recorded immediately before invoking
+	// `runsc create`.
+	createExecStart time.Time
+	// startExecEnd is the host time recorded immediately after `runsc start`
+	// exits.
+	startExecEnd time.Time
+	// tl is the startup timeline exported by `runsc boot` to --boot-times-log.
+	tl *timing.ExportedTimeline
+}
+
+func invalidTimelineReason(tl *timing.ExportedTimeline) string {
+	if tl.InvalidReason != "" {
+		return tl.InvalidReason
+	}
+	for i := range tl.Children {
+		if reason := invalidTimelineReason(&tl.Children[i]); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+func validateTimeline(tl *timing.ExportedTimeline) error {
+	if tl == nil {
+		return fmt.Errorf("missing startup timeline")
+	}
+	if reason := invalidTimelineReason(tl); tl.Start.IsZero() || tl.End.IsZero() || reason != "" {
+		return fmt.Errorf("invalid startup timeline %q: start=%v end=%v reason=%q", tl.Name, tl.Start, tl.End, reason)
+	}
+	return nil
+}
+
+// runCLIWithFileStderr runs the runsc binary with stderr redirected to a
+// regular file. Child processes (the Sentry and gofer) inherit FD 2 from
+// `runsc create`, so using a pipe or bytes.Buffer for cmd.Stderr would block
+// cmd.Run until those children exit.
+func runCLIWithFileStderr(errPath string, extraFiles []*os.File, args ...string) error {
+	errFile, err := os.OpenFile(errPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("open stderr file %q: %w", errPath, err)
+	}
+	defer errFile.Close()
+
+	// Leaving Stdin and Stdout nil connects them to os.DevNull without pipes.
+	ctx, cancel := context.WithTimeout(context.Background(), cliTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, specutils.ExePath, args...)
+	cmd.Stderr = errFile
+	cmd.ExtraFiles = extraFiles
+
+	if runErr := cmd.Run(); runErr != nil {
+		data, _ := os.ReadFile(errPath)
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w (%w; stderr: %s)", runErr, ctx.Err(), strings.TrimSpace(string(data)))
+		}
+		return fmt.Errorf("%w (stderr: %s)", runErr, strings.TrimSpace(string(data)))
+	}
+	return nil
+}
+
+func readPIDFile(path string) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(b)))
+}
+
+func loadSandboxPIDs(rootDir, cid string) (sentryPID int, sentryID uint64, goferPID int, goferID uint64, err error) {
+	cont, err := Load(rootDir, FullID{SandboxID: cid, ContainerID: cid}, LoadOpts{
+		Exact:     true,
+		SkipCheck: true,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return cont.Sandbox.Pid.Load(), cont.Sandbox.PidIdentity, cont.GoferPid.Load(), cont.GoferPidIdentity, nil
+}
+
+// bootMinimal boots the minimal container at root once via the `runsc` CLI
+// (`create`, `start`, and `delete --force`), runs it to completion, and returns
+// the host timestamps and startup timeline that the sandbox exported.
+func bootMinimal(tb testing.TB, conf config.Config, root string) bootResult {
 	tb.Helper()
 	spec := minimalSpec(root, &conf)
 	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &conf)
@@ -106,147 +200,295 @@ func bootMinimal(tb testing.TB, conf config.Config, root string) *timing.Exporte
 	}
 	defer cleanup()
 	conf.BootTimesLog = filepath.Join(bundleDir, "boot-times.json")
+
+	cid := testutil.RandomContainerID()
+	pidFile := filepath.Join(bundleDir, "sandbox.pid")
+	createStderr := filepath.Join(bundleDir, "create.stderr")
+	baseFlags := slices.Clip(conf.ToFlags())
+
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		tb.Fatalf("os.Pipe: %v", err)
 	}
 	defer stdoutR.Close()
 	defer stdoutW.Close()
+
+	createArgs := append(baseFlags,
+		"create",
+		"--bundle="+bundleDir,
+		"--pid-file="+pidFile,
+		"--pass-fd=3:1",
+		cid,
+	)
+	startArgs := append(baseFlags, "start", cid)
+
+	var created bool
+	defer func() {
+		// Always attempt `delete --force` once `create` starts so a timed-out
+		// or failed partial create does not orphan detached Sentry/gofer PIDs.
+		delArgs := append(baseFlags, "delete", "--force", cid)
+		if err := runCLIWithFileStderr(filepath.Join(bundleDir, "delete.stderr"), nil, delArgs...); err != nil {
+			if created {
+				tb.Errorf("runsc delete --force: %v", err)
+			} else {
+				tb.Logf("ignoring runsc delete --force error after failed create (container may not exist): %v", err)
+			}
+		}
+	}()
+
+	createExecStart := time.Now()
+	err = runCLIWithFileStderr(createStderr, []*os.File{stdoutW}, createArgs...)
+	stdoutW.Close()
+	if err != nil {
+		tb.Fatalf("runsc create: %v", err)
+	}
+	created = true
+
+	if err := runCLIWithFileStderr(filepath.Join(bundleDir, "start.stderr"), nil, startArgs...); err != nil {
+		tb.Fatalf("runsc start: %v", err)
+	}
+	startExecEnd := time.Now()
+
+	readCreateStderr := func() string {
+		data, _ := os.ReadFile(createStderr)
+		return strings.TrimSpace(string(data))
+	}
+
+	sentryPID, err := readPIDFile(pidFile)
+	if err != nil || sentryPID <= 0 {
+		tb.Fatalf("readPIDFile(%q): pid=%d err=%v", pidFile, sentryPID, err)
+	}
+	stateSentryPID, sentryID, goferPID, goferID, err := loadSandboxPIDs(conf.RootDir, cid)
+	if err != nil {
+		tb.Fatalf("loadSandboxPIDs(%q): %v", cid, err)
+	}
+	if stateSentryPID != sentryPID {
+		tb.Fatalf("pid file reports %d, state file reports %d", sentryPID, stateSentryPID)
+	}
+	if goferPID <= 0 {
+		tb.Fatalf("loadSandboxPIDs(%q): invalid gofer pid %d", cid, goferPID)
+	}
+
 	if err := stdoutR.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		tb.Fatalf("SetReadDeadline: %v", err)
 	}
-	args := Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      spec,
-		BundleDir: bundleDir,
-		Attached:  true,
-		PassFiles: map[int]*os.File{
-			1: stdoutW, // redirect container's stdout to pipe writer
-		},
+	var out strings.Builder
+	buf := make([]byte, 64)
+	for !strings.Contains(out.String(), readyMsg) {
+		n, rerr := stdoutR.Read(buf)
+		if n > 0 {
+			_, _ = out.Write(buf[:n])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			tb.Fatalf("waiting for the container's output: %v (got %q; create.stderr: %s)", rerr, out.String(), readCreateStderr())
+		}
+	}
+	if !strings.Contains(out.String(), readyMsg) {
+		tb.Fatalf("container stdout = %q, want substring %q (create.stderr: %s)", out.String(), readyMsg, readCreateStderr())
 	}
 
-	cont, err := New(&conf, args)
-	if err != nil {
-		tb.Fatalf("New: %v", err)
+	// Wait for both Sentry and gofer to exit naturally before the deferred
+	// `runsc delete --force` sends SIGKILL so exit outputs finish flushing.
+	if err := specutils.WaitForNonChildExit(sentryPID, sentryID, exitWaitTimeout); err != nil {
+		tb.Fatalf("waiting for sentry pid %d: %v (create.stderr: %s)", sentryPID, err, readCreateStderr())
 	}
-	defer func() {
-		if err := cont.Destroy(); err != nil {
-			tb.Fatalf("Destroy: %v", err)
-		}
-	}()
-	stdoutW.Close()
-	if err := cont.Start(&conf); err != nil {
-		tb.Fatalf("Start: %v", err)
+	if err := specutils.WaitForNonChildExit(goferPID, goferID, exitWaitTimeout); err != nil {
+		tb.Fatalf("waiting for gofer pid %d: %v (create.stderr: %s)", goferPID, err, readCreateStderr())
 	}
-	if _, err := io.ReadFull(stdoutR, make([]byte, 1)); err != nil {
-		tb.Fatalf("waiting for the container's output: %v", err)
-	}
-	ws, err := cont.Wait()
-	if err != nil {
-		tb.Fatalf("Wait: %v", err)
-	}
-	if ws.ExitStatus() != 0 {
-		tb.Fatalf("bad exit status: %v", ws)
-	}
+
 	tl, err := timing.ReadExportedTimeline(conf.BootTimesLog)
 	if err != nil {
 		tb.Fatalf("ReadExportedTimeline: %v", err)
 	}
-	return tl
+	if err := validateTimeline(tl); err != nil {
+		tb.Fatal(err)
+	}
+	return bootResult{
+		createExecStart: createExecStart,
+		startExecEnd:    startExecEnd,
+		tl:              tl,
+	}
 }
 
-// activeBootTime returns the duration from process start until the kernel is
-// started, excluding the wait for the start signal.
-func activeBootTime(tl *timing.ExportedTimeline) (time.Duration, error) {
-	beforeWait, err := tl.Reached("control server started")
-	if err != nil {
-		return 0, err
-	}
-	afterWait, err := tl.Reached("start signal received")
-	if err != nil {
-		return 0, err
-	}
-	started, err := tl.Reached("kernel started")
-	if err != nil {
-		return 0, err
-	}
-	return beforeWait.Sub(tl.Start) + started.Sub(afterWait), nil
+// bootPhase defines a named sub-benchmark metric derived from a bootResult.
+type bootPhase struct {
+	name   string
+	metric func(bootResult) (time.Duration, error)
 }
 
-// loaderNewTime returns the duration of boot.New.
-func loaderNewTime(tl *timing.ExportedTimeline) (time.Duration, error) {
-	start, err := tl.Reached("creating loader")
-	if err != nil {
-		return 0, err
+// LINT.IfChange
+
+// runscCreateTime returns the host-side duration from spawning `runsc create`
+// until it records Sentry spawn via starttime.SpawnEnviron.
+func runscCreateTime(r bootResult) (time.Duration, error) {
+	if r.tl == nil || r.tl.Start.IsZero() {
+		return 0, fmt.Errorf("missing startup timeline start time")
 	}
-	end, err := tl.Reached("loader created")
-	if err != nil {
-		return 0, err
+	if r.createExecStart.IsZero() {
+		return 0, fmt.Errorf("missing createExecStart timestamp")
 	}
-	return end.Sub(start), nil
+	return r.tl.Start.Sub(r.createExecStart), nil
 }
 
-// loaderRunTime returns the duration of Loader.Run (start signal to kernel
-// started).
-func loaderRunTime(tl *timing.ExportedTimeline) (time.Duration, error) {
-	start, err := tl.Reached("start signal received")
+// sentrySpawnTime returns the duration from Sentry process spawn until Go code
+// starts executing in main.
+func sentrySpawnTime(r bootResult) (time.Duration, error) {
+	if r.tl == nil || r.tl.Start.IsZero() {
+		return 0, fmt.Errorf("missing startup timeline start time")
+	}
+	end, err := r.tl.Reached("Go code running")
 	if err != nil {
 		return 0, err
 	}
-	end, err := tl.Reached("kernel started")
-	if err != nil {
-		return 0, err
-	}
-	return end.Sub(start), nil
+	return end.Sub(r.tl.Start), nil
 }
 
-// reportTimes extracts and reports metric durations from tls.
-func reportTimes(b *testing.B, tls []*timing.ExportedTimeline, metric func(*timing.ExportedTimeline) (time.Duration, error)) {
+// phaseBetween returns a metric extractor for the duration between two named
+// midpoints in the Sentry startup timeline.
+func phaseBetween(startName, endName string) func(bootResult) (time.Duration, error) {
+	return func(r bootResult) (time.Duration, error) {
+		if r.tl == nil {
+			return 0, fmt.Errorf("missing startup timeline")
+		}
+		start, err := r.tl.Reached(startName)
+		if err != nil {
+			return 0, err
+		}
+		end, err := r.tl.Reached(endName)
+		if err != nil {
+			return 0, err
+		}
+		return end.Sub(start), nil
+	}
+}
+
+// bootPhases lists the sibling phase sub-benchmarks reported from each Boot
+// run. Because sandbox.New returns before "control server started", the
+// `runsc create` exit tail and `runsc start` CLI spawn overlap concurrently
+// with Sentry startup, so WaitForStart covers metrics setup, control server
+// startup, and waiting for `runsc start`.
+var bootPhases = []bootPhase{
+	{name: "RunscCreate", metric: runscCreateTime},
+	{name: "SentrySpawn", metric: sentrySpawnTime},
+	{name: "SentrySetup", metric: phaseBetween("Go code running", "creating loader")},
+	{name: "New", metric: phaseBetween("creating loader", "loader created")},
+	{name: "WaitForStart", metric: phaseBetween("loader created", "start signal received")},
+	{name: "Run", metric: phaseBetween("start signal received", "kernel started")},
+}
+
+// LINT.ThenChange(../starttime/starttime.go, ../cmd/sentry/sentrycmd/boot.go, ../boot/loader.go)
+
+// e2eBootTime returns the end-to-end wall-clock duration from spawning
+// `runsc create` until `runsc start` exits.
+func e2eBootTime(r bootResult) (time.Duration, error) {
+	if r.createExecStart.IsZero() || r.startExecEnd.IsZero() {
+		return 0, fmt.Errorf("missing outer boot timestamps: createExecStart=%v startExecEnd=%v", r.createExecStart, r.startExecEnd)
+	}
+	return r.startExecEnd.Sub(r.createExecStart), nil
+}
+
+// reportTimes extracts and reports metric durations from results, failing the
+// benchmark if any sample is missing or has a non-positive duration (for
+// example, from a backward wall-clock step).
+func reportTimes(b *testing.B, name string, results []bootResult, metric func(bootResult) (time.Duration, error)) {
 	b.Helper()
-	if len(tls) == 0 {
-		b.Fatal("no startup timelines: the Boot sub-benchmark did not run")
+	if len(results) == 0 {
+		b.Fatal("no startup timelines: the Boot sub-benchmark did not run or failed")
 	}
-	samples := make([]time.Duration, 0, len(tls))
+	samples := make([]time.Duration, 0, len(results))
 	var total time.Duration
-	for _, tl := range tls {
-		d, err := metric(tl)
+	for i, r := range results {
+		d, err := metric(r)
 		if err != nil {
 			b.Fatal(err)
+		}
+		if d <= 0 {
+			b.Fatalf("phase %s sample %d had non-positive duration %v (possible clock step)", name, i, d)
 		}
 		samples = append(samples, d)
 		total += d
 	}
-	// Report the sandbox-measured durations instead of the local process runtime.
-	b.ReportMetric(float64(total.Nanoseconds())/float64(len(tls)), "ns/op")
+	// Report the measured durations instead of the local process runtime.
+	b.ReportMetric(float64(total.Nanoseconds())/float64(len(results)), "ns/op")
 	testutil.ReportPercentiles(b, samples)
+}
+
+// newPhaseSubBenchmark returns a b.Run callback that reports phase metrics from
+// the corresponding Boot invocation in runs.
+func newPhaseSubBenchmark(runs [][]bootResult, phase bootPhase) func(*testing.B) {
+	runIdx := 0
+	return func(b *testing.B) {
+		var results []bootResult
+		if runIdx < len(runs) {
+			results = runs[runIdx]
+		}
+		runIdx++
+		// Use b.Loop so testing.B runs this callback once per (-count, -cpu) run.
+		for b.Loop() {
+		}
+		reportTimes(b, phase.name, results, phase.metric)
+	}
 }
 
 // BenchmarkSandboxBoot measures sandbox startup durations across platforms:
 //
-//   - Boot: Total active boot duration (process start to kernel start).
-//   - New:  Loader creation (boot.New).
-//   - Run:  Loader startup (Loader.Run).
+//   - Boot:         End-to-end wall-clock time from `runsc create` spawn to
+//     `runsc start` exit.
+//   - RunscCreate:  Host-side `runsc create` setup before Sentry spawn.
+//   - SentrySpawn:  Namespace creation, prewarmer, ELF load, and Go init.
+//   - SentrySetup:  Sentry initialization before boot.New.
+//   - New:          Loader creation (boot.New).
+//   - WaitForStart: Metrics setup, control server start, and wait for
+//     `runsc start`.
+//   - Run:          Loader startup (Loader.Run).
 //
-// Containers are booted in the "Boot" sub-benchmark. "New" and "Run" reuse
-// those startup timelines to measure individual phases of the same boots.
+// Boot runs one throwaway warm-up boot per variant, then runs N timed boots
+// (for example, 30 boots with -test.benchtime=30x). The remaining six
+// sub-benchmarks do not boot containers again; each reads those same N results
+// and reports statistics for its own phase. Pass a fixed iteration count (such
+// as -test.benchtime=30x) so each phase sub-benchmark prints the same N as
+// Boot.
 func BenchmarkSandboxBoot(b *testing.B) {
 	root := setupMinimalRootfs(b)
 	for _, bc := range bootConfigs(b, func() *config.Config { return testutil.ConfigForBenchmark(b) }) {
 		b.Run(bc.Name, func(b *testing.B) {
-			var timelines []*timing.ExportedTimeline
+			// With -test.count=K, Go runs Boot K times before running each phase
+			// sub-benchmark K times. Store one slice per Boot run (runs[0..K-1]) so
+			// each phase run reads its matching Boot run instead of only the last.
+			var (
+				warmed bool
+				runs   [][]bootResult
+			)
 			b.Run("Boot", func(b *testing.B) {
-				timelines = make([]*timing.ExportedTimeline, 0, b.N)
-				for i := 0; i < b.N; i++ {
-					timelines = append(timelines, bootMinimal(b, *bc.Conf, root))
+				// Reserve this run's slot upfront so a failed Boot run leaves a nil
+				// entry instead of shifting later -test.count runs out of alignment.
+				runIdx := len(runs)
+				runs = append(runs, nil)
+				if !warmed {
+					_ = bootMinimal(b, *bc.Conf, root)
+					if b.Failed() {
+						return
+					}
+					warmed = true
 				}
-				reportTimes(b, timelines, activeBootTime)
+				var results []bootResult
+				for b.Loop() {
+					results = append(results, bootMinimal(b, *bc.Conf, root))
+					if b.Failed() {
+						return
+					}
+				}
+				reportTimes(b, "Boot", results, e2eBootTime)
+				if !b.Failed() {
+					runs[runIdx] = results
+				}
 			})
-			b.Run("New", func(b *testing.B) {
-				reportTimes(b, timelines, loaderNewTime)
-			})
-			b.Run("Run", func(b *testing.B) {
-				reportTimes(b, timelines, loaderRunTime)
-			})
+			for _, phase := range bootPhases {
+				b.Run(phase.name, newPhaseSubBenchmark(runs, phase))
+			}
 		})
 	}
 }
