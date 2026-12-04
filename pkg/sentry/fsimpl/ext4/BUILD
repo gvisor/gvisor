@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
@@ -48,6 +48,7 @@ go_library(
         "dentry_list.go",
         "directory.go",
         "ext4.go",
+        "filesystem.go",
         "fstree.go",
         "inode.go",
         "inode_ops.go",
@@ -78,6 +79,35 @@ go_library(
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/sync",
+        "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "ext4_test",
+    size = "small",
+    srcs = [
+        "mount_ro_test.go",
+    ],
+    embed = [":ext4"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/ext4",
+        "//pkg/fspath",
+        "//pkg/hostarch",
+        "//pkg/sentry/checkpoint",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/overlay",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/socket/unix/transport",
+        "//pkg/sentry/vfs",
+        "//pkg/state",
         "//pkg/usermem",
         "@org_golang_x_sys//unix:go_default_library",
     ],
