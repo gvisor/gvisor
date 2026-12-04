@@ -914,23 +914,42 @@ func (l *Loader) save(o *controlapi.SaveOpts) error {
 
 // saveWithOpts saves the kernel with the given options.
 func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
+	// Track before saveMu so WaitPostResume covers queued saves.
+	if saveOpts.Resume {
+		l.incPendingResumes()
+	}
 	// Fully serialize save operations, including post-save cleanup. See
 	// Loader.saveMu.
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
 
 	hasFSSave := saveOpts.FSSaveOpts != nil
+	// Use a flag so panics in control.Save do not start postResume.
+	saved := false
 	defer func() {
 		// This closure is required to capture the final value of err.
-		if err == nil && saveOpts.Resume {
-			go l.postResume()
+		if saved && saveOpts.Resume {
+			if postErr := l.startAsyncPostResume(); postErr != nil {
+				l.k.OnCheckpointAttempt(postErr)
+			}
 		} else {
+			if saveOpts.Resume {
+				l.decPendingResumes()
+			}
 			l.k.OnCheckpointAttempt(err)
 		}
 		if hasFSSave {
 			l.k.SignalAllFSSaveWaiters(err)
 		}
 	}()
+
+	if err := l.waitRestoreIfInProgress(); err != nil {
+		return err
+	}
+	// Wait only on postResumeRunning so queued saves do not deadlock.
+	if err := l.waitPostResumeRunning(); err != nil {
+		return fmt.Errorf("previous post resume failed: %w", err)
+	}
 
 	hostFS, err := l.hostFSAccessForSave()
 	if err != nil {
@@ -972,16 +991,24 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	}
 
 	defer l.stopIfKilled()
-	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	if err := control.Save(l.k, l.watchdog, saveOpts, execOpts); err != nil {
+		return err
+	}
+	saved = true
+	return nil
 }
 
 // postResume runs post-resume work and then completes the checkpoint attempt.
 func (l *Loader) postResume() {
-	err := control.PostResume(l.k, nil)
+	defer l.postResumeWG.Done()
+	err := control.PostResume(l.k, nil /* timeline */)
+	// Record checkpoint completion before unblocking the next save.
 	l.k.OnCheckpointAttempt(err)
+	l.finishPostResume(err)
 	if err != nil {
 		log.Warningf("Killing the sandbox after post resume work failed: %v", err)
 		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.stopIfKilled()
 	}
 }
 

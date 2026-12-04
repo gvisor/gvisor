@@ -244,6 +244,12 @@ type Loader struct {
 	// restore is allowed to proceed in the background while the sandbox runs.
 	restoreDone *sync.Cond
 
+	// postResumeCond wakes waiters when async post resume completes.
+	postResumeCond *sync.Cond
+
+	// postResumeWG tracks active background postResume goroutines.
+	postResumeWG sync.WaitGroup
+
 	// sandboxID is the ID for the whole sandbox.
 	sandboxID string
 
@@ -361,6 +367,19 @@ type Loader struct {
 	//
 	// +checklocks:mu
 	restoreErr error
+
+	// pendingResumes counts resuming saves waiting to start postResume.
+	// +checklocks:mu
+	pendingResumes int
+	// postResumeRunning is true while postResume runs in background.
+	// +checklocks:mu
+	postResumeRunning bool
+	// postResumeErr holds the latest completed or canceled result.
+	// +checklocks:mu
+	postResumeErr error
+	// postResumeDisabled stops new postResume work during Destroy.
+	// +checklocks:mu
+	postResumeDisabled bool
 
 	// savings contains the restore savings (eg CPU and wall time saved).
 	//
@@ -738,6 +757,7 @@ func New(args Args) (*Loader, error) {
 		fsSaveCheckpointGofer: args.FSSaveCheckpointGofer,
 	}
 	l.restoreDone = sync.NewCond(&l.mu)
+	l.postResumeCond = sync.NewCond(&l.mu)
 
 	if args.NumCPU == 0 {
 		args.NumCPU = runtime.NumCPU()
@@ -1207,6 +1227,12 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
 	}
+	// Fail active restores so RPCs exit before stopping controller.
+	if l.isRestoringLocked() {
+		l.failRestoreLocked(fmt.Errorf("Loader destroyed"))
+	}
+	// Reject new postResume work and wake active waiters before stopping.
+	l.disablePostResumeLocked(fmt.Errorf("Loader destroyed"))
 	l.mu.Unlock()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
@@ -1218,6 +1244,9 @@ func (l *Loader) Destroy() {
 	// long-running control operations that are in flight, e.g.
 	// profiling operations.
 	l.ctrl.stop()
+
+	// Wait for background postResume before releasing the kernel.
+	l.postResumeWG.Wait()
 
 	// Release all kernel resources. This is only safe after we can no longer
 	// save/restore.
@@ -2318,6 +2347,134 @@ func (l *Loader) waitRestore() error {
 	log.Infof("Waiting for the sandbox to restore")
 	l.restoreDone.Wait()
 	return l.restoreErr
+}
+
+// isRestoringLocked reports whether a restore is currently in progress.
+// +checklocks:l.mu
+func (l *Loader) isRestoringLocked() bool {
+	return l.state == restoringUnstarted || l.state == restoringStarted
+}
+
+// failRestoreLocked marks a restore as failed and wakes all waiters.
+// +checklocks:l.mu
+func (l *Loader) failRestoreLocked(err error) {
+	l.state = restoreFailed
+	l.restoreErr = err
+	l.restoreDone.Broadcast()
+}
+
+// waitRestoreIfInProgress waits for restore or returns its failure.
+// +checklocksexclude:l.mu
+func (l *Loader) waitRestoreIfInProgress() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for l.isRestoringLocked() {
+		log.Infof("Waiting for the sandbox to restore")
+		l.restoreDone.Wait()
+	}
+	return l.restoreErr
+}
+
+// incPendingResumes records a pending resume before post resume starts.
+// +checklocksexclude:l.mu
+func (l *Loader) incPendingResumes() {
+	l.mu.Lock()
+	l.pendingResumes++
+	l.mu.Unlock()
+}
+
+// decPendingResumes clears a pending resume that did not spawn post resume.
+// +checklocksexclude:l.mu
+func (l *Loader) decPendingResumes() {
+	l.mu.Lock()
+	l.pendingResumes--
+	l.postResumeCond.Broadcast()
+	l.mu.Unlock()
+}
+
+// startAsyncPostResume starts a background postResume goroutine.
+// +checklocksexclude:l.mu
+func (l *Loader) startAsyncPostResume() error {
+	l.mu.Lock()
+	l.pendingResumes--
+	if l.postResumeDisabled {
+		// Keep any prior failure; otherwise return Destroy's error.
+		postErr := l.postResumeErr
+		if postErr == nil {
+			postErr = fmt.Errorf("Loader destroyed")
+		}
+		l.postResumeCond.Broadcast()
+		l.mu.Unlock()
+		return postErr
+	}
+	l.postResumeRunning = true
+	l.postResumeErr = nil
+	// Add to postResumeWG before unlocking so Destroy waits for it.
+	l.postResumeWG.Add(1)
+	l.mu.Unlock()
+	go l.postResume()
+	return nil
+}
+
+// disablePostResumeLocked disables post resume and wakes waiters.
+// +checklocks:l.mu
+func (l *Loader) disablePostResumeLocked(err error) {
+	l.postResumeDisabled = true
+	if l.pendingResumes > 0 || l.postResumeRunning {
+		// Keep an earlier failure while a queued save is still waking.
+		if l.postResumeErr != nil {
+			err = l.postResumeErr
+		}
+		l.finishPostResumeLocked(err)
+	}
+}
+
+// finishPostResume records the post resume result and wakes all waiters.
+// +checklocksexclude:l.mu
+func (l *Loader) finishPostResume(err error) {
+	l.mu.Lock()
+	// Do not overwrite the error recorded by Destroy.
+	if !l.postResumeDisabled {
+		l.finishPostResumeLocked(err)
+	}
+	l.mu.Unlock()
+}
+
+// finishPostResumeLocked records the post resume result and wakes all waiters.
+// +checklocks:l.mu
+func (l *Loader) finishPostResumeLocked(err error) {
+	l.postResumeRunning = false
+	l.postResumeErr = err
+	l.postResumeCond.Broadcast()
+}
+
+// waitPostResumeRunning waits for an active postResume goroutine.
+// +checklocksexclude:l.mu
+func (l *Loader) waitPostResumeRunning() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for !l.postResumeDisabled && l.postResumeRunning {
+		l.postResumeCond.Wait()
+	}
+	if l.postResumeErr != nil {
+		return l.postResumeErr
+	}
+	// Reject new saves after Destroy even with no active postResume.
+	if l.postResumeDisabled {
+		return fmt.Errorf("Loader destroyed")
+	}
+	return nil
+}
+
+// waitPostResume waits for the latest async post resume to finish.
+// +checklocksexclude:l.mu
+func (l *Loader) waitPostResume() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for !l.postResumeDisabled && (l.pendingResumes > 0 || l.postResumeRunning) {
+		l.postResumeCond.Wait()
+	}
+	return l.postResumeErr
 }
 
 // +checklocksexclude:l.mu
