@@ -10,6 +10,9 @@ go_library(
     srcs = [
         "checksum.go",
         "device.go",
+        "extent_layout.go",
+        "inode_layout.go",
+        "jbd2_layout.go",
         "superblock.go",
         "wire.go",
     ],
@@ -17,6 +20,7 @@ go_library(
     marshal = True,
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/errors/linuxerr",
         "@org_golang_x_sys//unix:go_default_library",
     ],
