@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -81,6 +82,80 @@ func (f *Agency) DonateDebugLogFile(flag, logPattern string, opts log.FileOpts) 
 		return nil
 	}
 	file, err := specutils.OpenDebugLogFile(logPattern, opts)
+	if err != nil {
+		return err
+	}
+	f.DonateAndClose(flag, file)
+	return nil
+}
+
+// OpenInputFile opens an existing regular read-only input file not on a
+// kernel-control filesystem using flags.
+func OpenInputFile(path string, flags int) (*os.File, error) {
+	if flags&(unix.O_WRONLY|unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_APPEND|unix.O_PATH) != 0 {
+		return nil, fmt.Errorf("opening %q: invalid input file flags %#x", path, flags)
+	}
+	// Probe with O_PATH first so device or kernel-FS open() callbacks do not run.
+	probeFlags := unix.O_PATH | unix.O_CLOEXEC | (flags & unix.O_NOFOLLOW)
+	var (
+		probeFD int
+		err     error
+	)
+	for {
+		probeFD, err = unix.Open(path, probeFlags, 0)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("opening %q: %w", path, err)
+	}
+	err = validateInputFD(probeFD, flags)
+	_ = unix.Close(probeFD)
+	if err != nil {
+		return nil, fmt.Errorf("opening %q: %w", path, err)
+	}
+
+	file, err := os.OpenFile(path, flags|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("opening %q: %w", path, err)
+	}
+	if err := validateInputFD(int(file.Fd()), flags); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("opening %q: %w", path, err)
+	}
+	if flags&unix.O_NONBLOCK == 0 {
+		if _, err := unix.FcntlInt(file.Fd(), unix.F_SETFL, flags); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("clearing O_NONBLOCK on %q: %w", path, err)
+		}
+	}
+	return file, nil
+}
+
+func validateInputFD(fd int, flags int) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG:
+		return log.ValidateFS(fd)
+	case unix.S_IFLNK:
+		if flags&unix.O_NOFOLLOW != 0 {
+			return unix.ELOOP
+		}
+	}
+	return fmt.Errorf("not a regular file")
+}
+
+// DonateInputFile is similar to DonateAndClose but opens path with
+// OpenInputFile. It is a no-op if path is empty.
+func (f *Agency) DonateInputFile(flag, path string, flags int) error {
+	if len(path) == 0 {
+		return nil
+	}
+	file, err := OpenInputFile(path, flags)
 	if err != nil {
 		return err
 	}
