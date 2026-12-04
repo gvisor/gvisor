@@ -16,6 +16,8 @@ go_library(
         "extent.go",
         "format.go",
         "fs.go",
+        "hash.go",
+        "htree.go",
         "jbd2.go",
         "layout.go",
         "orphan.go",
