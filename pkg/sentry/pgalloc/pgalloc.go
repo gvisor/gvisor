@@ -1802,7 +1802,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 			// unlock f.mu while mincore runs.
 			lastCommitSeq := f.commitSeq
 			f.commitSeq++
-			f.mu.Unlock() // +checklocksforce
+			f.mu.Unlock()
 			err := mincore(s, buf)
 			f.mu.Lock()
 			if err != nil {

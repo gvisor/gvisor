@@ -355,7 +355,7 @@ func (i *directfsInode) updateMetadataLocked(h handle) error {
 	err := unix.Statx(int(h.fd), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat)
 	if handleMuRLocked {
 		// handleMu must be released before updateMetadataFromStatxLocked().
-		i.handleMu.RUnlock() // +checklocksforce: complex case.
+		i.handleMu.RUnlock()
 	}
 	if err != nil {
 		return err
@@ -951,7 +951,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 			}
 			// The file at this path has changed or no longer exists. Mark the
 			// dentry invalidated.
-			d.invalidate(ctx, vfsObj, ds) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
+			d.invalidate(ctx, vfsObj, ds)
 			return nil
 		}
 
