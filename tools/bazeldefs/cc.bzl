@@ -40,6 +40,41 @@ cc_flags_supplier = rule(
     implementation = _cc_flags_supplier_impl,
 )
 
+def _kcfi_transition_impl(settings, _attr):
+    toolchains = settings["//command_line_option:extra_toolchains"]
+    copts = settings["//command_line_option:copt"]
+    if settings["//tools:kcfi"]:
+        # The last --extra_toolchains entry has the highest priority.
+        toolchains = toolchains + ["@llvm//toolchain:all"]
+        copts = copts + [
+            "-fsanitize=kcfi",
+            # Clang does not know some GCC warning options set in .bazelrc.
+            "-Wno-unknown-warning-option",
+        ]
+    return {
+        "//command_line_option:copt": copts,
+        "//command_line_option:extra_toolchains": toolchains,
+        # Reset the flag so that a nested transition does not add the
+        # toolchain and copts again.
+        "//tools:kcfi": False,
+    }
+
+# kcfi_transition builds a target with the hermetic Clang toolchain and the KCFI
+# sanitizer if //tools:kcfi is set. The GCC toolchain cannot build with KCFI.
+kcfi_transition = transition(
+    implementation = _kcfi_transition_impl,
+    inputs = [
+        "//command_line_option:copt",
+        "//command_line_option:extra_toolchains",
+        "//tools:kcfi",
+    ],
+    outputs = [
+        "//command_line_option:copt",
+        "//command_line_option:extra_toolchains",
+        "//tools:kcfi",
+    ],
+)
+
 def cc_grpc_library(name, **kwargs):
     _cc_grpc_library(name = name, grpc_only = True, **kwargs)
 

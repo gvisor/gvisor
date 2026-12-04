@@ -4205,9 +4205,10 @@ TEST(NetlinkRouteTest, LinkInfoKind) {
        {std::pair{"veth1", "veth"}, std::pair{"veth2", "veth"},
         std::pair{"br0", "bridge"}, std::pair{"lo", ""}}) {
     SCOPED_TRACE(name);
-    auto link = std::find_if(links.begin(), links.end(), [&](const Link& link) {
-      return link.name == name;
-    });
+    auto link = std::find_if(links.begin(), links.end(),
+                             [link_name = name](const Link& link) {
+                               return link.name == link_name;
+                             });
     ASSERT_NE(link, links.end());
     EXPECT_EQ(link->kind, kind);
 

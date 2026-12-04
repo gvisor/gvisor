@@ -1,6 +1,6 @@
 """Defines a rule for syscall test targets."""
 
-load("//tools:defs.bzl", "default_platform", "platform_capabilities", "platforms", "save_restore_platforms")
+load("//tools:defs.bzl", "default_platform", "kcfi_transition", "platform_capabilities", "platforms", "save_restore_platforms")
 
 # Maps platform names to a GVISOR_PLATFORM_SUPPORT environment variable consumed by platform_util.cc
 _platform_support_env_vars = {
@@ -37,7 +37,7 @@ def _runner_test_impl(ctx):
     runfiles = ctx.runfiles(
         transitive_files = depset(transitive = [
             target.data_runfiles.files
-            for target in (ctx.attr.runner, ctx.attr.test)
+            for target in [ctx.attr.runner] + ctx.attr.test
             if hasattr(target, "data_runfiles")
         ]),
         files = ctx.files.runner + ctx.files.test,
@@ -54,8 +54,10 @@ _runner_test = rule(
         "runner": attr.label(
             default = "//test/runner:runner",
         ),
+        # An attribute with a transition is a list of targets.
         "test": attr.label(
             mandatory = True,
+            cfg = kcfi_transition,
         ),
         "runner_args": attr.string_list(),
         "requires_atime": attr.bool(

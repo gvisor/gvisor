@@ -221,6 +221,16 @@ void TestInit(int* argc, char*** argv);
     if (expr) GTEST_SKIP() << #expr; \
   } while (0)
 
+// NO_SANITIZE_CFI disables the indirect call checks of the Clang CFI and KCFI
+// sanitizers in a function. Use it on functions that make indirect calls to
+// code that is not built with these sanitizers, such as libc, the VDSO, or
+// machine code written to memory.
+#if defined(__clang__)
+#define NO_SANITIZE_CFI __attribute__((no_sanitize("cfi", "kcfi")))
+#else
+#define NO_SANITIZE_CFI
+#endif
+
 // Platform contains platform names.
 namespace Platform {
 constexpr char kNative[] = "native";
@@ -549,8 +559,9 @@ struct RetryEINTRImpl {
 
   explicit constexpr RetryEINTRImpl(F f) : f(std::move(f)) {}
 
+  // f is often a libc function, which has no KCFI type hash.
   template <typename... Args>
-  auto operator()(Args&&... args) const
+  NO_SANITIZE_CFI auto operator()(Args&&... args) const
       -> decltype(f(std::forward<Args>(args)...)) {
     while (true) {
       errno = 0;
