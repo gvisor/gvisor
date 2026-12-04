@@ -716,6 +716,10 @@ TEST(SimpleStatTest, AnonDeviceAllocatesUniqueInodesAcrossSaveRestore) {
 #define STATX_TYPE 0x00000001U
 #endif  // STATX_TYPE
 
+#ifndef STATX_BLOCKS
+#define STATX_BLOCKS 0x00000400U
+#endif  // STATX_BLOCKS
+
 #ifndef STATX_ALL
 #define STATX_ALL 0x00000fffU
 #endif  // STATX_ALL
@@ -1145,6 +1149,61 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<MountRootBackend>& info) -> std::string {
       return info.param.name;
     });
+
+TEST(StatSparseTest, TmpfsSparseBlocks) {
+  const TempPath path =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn("/dev/shm"));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsTmpfs(path.path())));
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDWR));
+  const blkcnt_t kBlocksPerPage = kPageSize / 512;
+
+  auto expect_blocks = [&](const char* step, blkcnt_t want) {
+    SCOPED_TRACE(step);
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_blocks, want);
+    struct kernel_statx stx;
+    int ret = statx(fd.get(), "", AT_EMPTY_PATH, STATX_BLOCKS, &stx);
+    if (!IsRunningOnGvisor() && ret < 0 && errno == ENOSYS) {
+      return;
+    }
+    ASSERT_THAT(ret, SyscallSucceeds());
+    EXPECT_EQ(stx.stx_blocks, static_cast<uint64_t>(want));
+  };
+
+  expect_blocks("empty", 0);
+
+  // Sparse truncate allocates no blocks.
+  ASSERT_THAT(ftruncate(fd.get(), 16 * kPageSize), SyscallSucceeds());
+  struct stat grown_st;
+  ASSERT_THAT(fstat(fd.get(), &grown_st), SyscallSucceeds());
+  SKIP_IF(!IsRunningOnGvisor() &&
+          grown_st.st_blksize != static_cast<blksize_t>(kPageSize));
+  expect_blocks("sparse grow", 0);
+
+  // Writing one byte allocates one page.
+  const char kByte = 'A';
+  ASSERT_THAT(pwrite(fd.get(), &kByte, 1, 8 * kPageSize),
+              SyscallSucceedsWithValue(1));
+  expect_blocks("write page 8", kBlocksPerPage);
+
+  ASSERT_THAT(pwrite(fd.get(), &kByte, 1, 0), SyscallSucceedsWithValue(1));
+  expect_blocks("write page 0", 2 * kBlocksPerPage);
+
+  // fallocate allocates blocks for the requested range.
+  ASSERT_THAT(RetryEINTR(fallocate)(fd.get(), 0, 2 * kPageSize, 4 * kPageSize),
+              SyscallSucceeds());
+  expect_blocks("fallocate 4 pages", 6 * kBlocksPerPage);
+
+  // Shrinking frees pages past the new EOF.
+  ASSERT_THAT(ftruncate(fd.get(), kPageSize), SyscallSucceeds());
+  expect_blocks("shrink to 1 page", kBlocksPerPage);
+
+  ASSERT_THAT(ftruncate(fd.get(), 0), SyscallSucceeds());
+  expect_blocks("shrink to 0", 0);
+}
 
 }  // namespace
 
