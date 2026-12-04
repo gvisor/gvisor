@@ -24,11 +24,13 @@
 //		        Locks acquired by FilesystemImpls between Prepare{Delete,Rename}Dentry and Commit{Delete,Rename*}Dentry
 //		          Locks acquired by FilesystemImpl.PrependPath, FilesystemImpl.IsDescendant, FilesystemImpl.WalkAncestors, DentryImpl.InotifyWithParent (typically genericfstree.Filesystem.ancestryMu)
 //		      VirtualFilesystem.filesystemsMu
+//		    VirtualFilesystem.dynCharDevMajorMu
 //		    fdnotifier.notifier.mu
 //		      EpollInstance.readyMu
 //		    Inotify.mu
 //		      Watches.mu
 //		        Inotify.evMu
+//	VirtualFilesystem.devicesMu (ForEachDevice callbacks may acquire FilesystemImpl locks)
 //	VirtualFilesystem.fsTypesMu
 //
 // Locking Dentry.mu in multiple Dentries requires holding
@@ -131,10 +133,13 @@ type VirtualFilesystem struct {
 	//
 	// dynCharDevMajorShared maps keys passed to
 	// GetSharedDynamicCharDevMajor() to the major number allocated for that
-	// key. dynCharDevMajorShared is protected by dynCharDevMajorMu.
-	dynCharDevMajorMu     sync.Mutex `state:"nosave"`
-	dynCharDevMajorUsed   map[uint32]struct{}
-	dynCharDevMajorShared map[SharedDynamicCharDevMajorKey]uint32
+	// key. dynCharDevMajorSharedMinors tracks allocated minor numbers per shared
+	// key for GetSharedDynamicCharDevNumber(). Both are protected by
+	// dynCharDevMajorMu.
+	dynCharDevMajorMu           sync.Mutex `state:"nosave"`
+	dynCharDevMajorUsed         map[uint32]struct{}
+	dynCharDevMajorShared       map[SharedDynamicCharDevMajorKey]uint32
+	dynCharDevMajorSharedMinors map[SharedDynamicCharDevMajorKey]*dynMinorPool
 
 	// anonBlockDevMinor contains all allocated anonymous block device minor
 	// numbers. anonBlockDevMinorNext is a lower bound for the smallest
@@ -197,6 +202,7 @@ func (vfs *VirtualFilesystem) Init(ctx context.Context) error {
 	vfs.devices = make(map[devTuple]*registeredDevice)
 	vfs.dynCharDevMajorUsed = make(map[uint32]struct{})
 	vfs.dynCharDevMajorShared = make(map[SharedDynamicCharDevMajorKey]uint32)
+	vfs.dynCharDevMajorSharedMinors = make(map[SharedDynamicCharDevMajorKey]*dynMinorPool)
 	vfs.anonBlockDevMinorNext = 1
 	vfs.anonBlockDevMinor = make(map[uint32]struct{})
 	vfs.fsTypes = make(map[string]*registeredFilesystemType)
