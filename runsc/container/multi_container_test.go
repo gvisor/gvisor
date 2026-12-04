@@ -1251,6 +1251,87 @@ func TestMultiContainerSanity(t *testing.T) {
 	}
 }
 
+// TestMultiContainerPortRangeSysctl checks that a subcontainer's
+// net.ipv4.ip_local_port_range sysctl is applied at subcontainer start. All
+// containers in the sandbox share the root network namespace, so the range is
+// visible from every container. See gvisor.dev/issue/18102.
+func TestMultiContainerPortRangeSysctl(t *testing.T) {
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			rootDir, cleanup, err := testutil.SetupRootDir()
+			if err != nil {
+				t.Fatalf("error creating root dir: %v", err)
+			}
+			defer cleanup()
+			conf.RootDir = rootDir
+			conf.Network = config.NetworkSandbox
+
+			// The subcontainer narrows the shared namespace's port range.
+			podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+			podSpecs[1].Linux = &specs.Linux{
+				Sysctl: map[string]string{
+					"net.ipv4.ip_local_port_range": "10000 10100",
+				},
+			}
+			containers, cleanup, err := startContainers(conf, podSpecs, ids)
+			if err != nil {
+				t.Fatalf("error starting containers: %v", err)
+			}
+			defer cleanup()
+
+			for _, cont := range containers {
+				out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", "cat /proc/sys/net/ipv4/ip_local_port_range")
+				if err != nil {
+					t.Fatalf("error reading ip_local_port_range: %v", err)
+				}
+				if got := strings.Join(strings.Fields(string(out)), " "); got != "10000 10100" {
+					t.Errorf("ip_local_port_range = %q, want %q", got, "10000 10100")
+				}
+			}
+		})
+	}
+}
+
+// TestMultiContainerPortRangeSysctlInvalid checks that a subcontainer with an
+// invalid net.ipv4.ip_local_port_range sysctl fails to start.
+func TestMultiContainerPortRangeSysctlInvalid(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	rootDir, cleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("error creating root dir: %v", err)
+	}
+	defer cleanup()
+	conf.RootDir = rootDir
+	conf.Network = config.NetworkSandbox
+
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	podSpecs[1].Linux = &specs.Linux{
+		Sysctl: map[string]string{
+			"net.ipv4.ip_local_port_range": "40000 30000",
+		},
+	}
+	_, cleanup, err = startContainers(conf, podSpecs[:1], ids[:1])
+	if err != nil {
+		t.Fatalf("error starting root container: %v", err)
+	}
+	defer cleanup()
+
+	bundleDir, cleanup, err := testutil.SetupBundleDir(podSpecs[1])
+	if err != nil {
+		t.Fatalf("error setting up bundle: %v", err)
+	}
+	defer cleanup()
+	c, err := New(conf, Args{ID: ids[1], Spec: podSpecs[1], BundleDir: bundleDir})
+	if err != nil {
+		t.Fatalf("error creating subcontainer: %v", err)
+	}
+	defer c.Destroy()
+
+	if err := c.Start(conf); err == nil {
+		t.Errorf("subcontainer started with invalid sysctl, want error")
+	}
+}
+
 // TestMultiContainerSpecChangeAfterCreate checks that changes to a
 // subcontainer's config.json after create don't affect the subcontainer.
 func TestMultiContainerSpecChangeAfterCreate(t *testing.T) {

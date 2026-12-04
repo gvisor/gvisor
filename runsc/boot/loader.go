@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"runtime"
 	runtimedebug "runtime/debug"
@@ -901,6 +902,9 @@ func New(args Args) (*Loader, error) {
 	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
 	if err != nil {
 		return nil, fmt.Errorf("creating network: %w", err)
+	}
+	if err := setPortRangeFromSpec(netns.Stack(), args.Spec); err != nil {
+		return nil, err
 	}
 	args.StartupTimer.Reached("network stack created")
 
@@ -1813,6 +1817,14 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		return err
 	}
 
+	// Subcontainers share the sandbox's root network namespace, so apply the
+	// sysctl to the root stack. Like a write to
+	// /proc/sys/net/ipv4/ip_local_port_range from within the container, this
+	// affects the whole namespace.
+	if err := setPortRangeFromSpec(l.k.RootNetworkNamespace().Stack(), spec); err != nil {
+		return err
+	}
+
 	// Create credentials. We reuse the root user namespace because the
 	// sentry currently supports only 1 mount namespace, which is tied to a
 	// single user namespace. Thus we must run in the same user namespace
@@ -2388,6 +2400,57 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 	l.k.WaitExited()
 
 	return l.k.GlobalInit().ExitStatus()
+}
+
+// portRangeSysctl is the OCI sysctl that configures the ephemeral port range.
+const portRangeSysctl = "net.ipv4.ip_local_port_range"
+
+// setPortRangeFromSpec applies the net.ipv4.ip_local_port_range sysctl from
+// spec to s, if present. If the sysctl is absent, s keeps its current port
+// range. On restore, the port range is loaded from the saved state instead;
+// specutils already requires the sysctl map to be unchanged across restores.
+func setPortRangeFromSpec(s inet.Stack, spec *specs.Spec) error {
+	if spec.Linux == nil || spec.Linux.Sysctl == nil {
+		return nil
+	}
+	val, ok := spec.Linux.Sysctl[portRangeSysctl]
+	if !ok {
+		return nil
+	}
+	start, end, err := parsePortRange(val)
+	if err != nil {
+		return fmt.Errorf("setting %s=%q: %w", portRangeSysctl, val, err)
+	}
+	if err := s.SetPortRange(start, end); err != nil {
+		return fmt.Errorf("setting %s=%q: %w", portRangeSysctl, val, err)
+	}
+	return nil
+}
+
+// parsePortRange parses a net.ipv4.ip_local_port_range sysctl value: two
+// whitespace-separated port numbers. It applies the same validation as writes
+// to /proc/sys/net/ipv4/ip_local_port_range: both ports must fit in a uint16
+// and the start must not exceed the end.
+func parsePortRange(val string) (uint16, uint16, error) {
+	fields := strings.Fields(val)
+	if len(fields) != 2 {
+		return 0, 0, fmt.Errorf("expected two space-separated port numbers, got %q", val)
+	}
+	start, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("parsing start port: %w", err)
+	}
+	end, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("parsing end port: %w", err)
+	}
+	if start < 0 || start > math.MaxUint16 || end < 0 || end > math.MaxUint16 {
+		return 0, 0, fmt.Errorf("port numbers must be in [0, %d]", math.MaxUint16)
+	}
+	if start > end {
+		return 0, 0, fmt.Errorf("start port %d exceeds end port %d", start, end)
+	}
+	return uint16(start), uint16(end), nil
 }
 
 func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider) (*inet.Namespace, error) {
