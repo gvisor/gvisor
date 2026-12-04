@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"testing"
 
@@ -475,7 +476,6 @@ func BenchmarkSaveToDiskBacked(b *testing.B) {
 					DelayedEviction:         DelayedEvictionDisabled,
 					DisableMemoryAccounting: true,
 					DiskBackedFile:          true,
-					DecommitOnDestroy:       true,
 				})
 				if err != nil {
 					b.Fatalf("NewMemoryFile: %v", err)
@@ -562,5 +562,108 @@ func TestAsyncLoadShortRead(t *testing.T) {
 	}
 	if !dst.HasUniqueRef(fr) {
 		t.Error("page loader still holds a reference after reporting EIO")
+	}
+}
+
+// mappedFileReader serves reads from pages through its own shared mapping of
+// the destination file, as the checkpoint gofer does, and holds them until
+// release is closed.
+type mappedFileReader struct {
+	pages   []byte
+	release chan struct{}
+	mapping []byte
+	reads   []func() stateio.Completion
+}
+
+func (r *mappedFileReader) Close() error                    { return unix.Munmap(r.mapping) }
+func (r *mappedFileReader) MaxReadBytes() uint64            { return uint64(hostarch.PageSize) }
+func (r *mappedFileReader) MaxRanges() int                  { return 1 }
+func (r *mappedFileReader) MaxParallel() int                { return 1 }
+func (r *mappedFileReader) NeedRegisterDestinationFD() bool { return true }
+
+func (r *mappedFileReader) RegisterDestinationFD(fd int32, size uint64, _ []stateio.ClientFileRangeSetting) (stateio.DestinationFile, error) {
+	var err error
+	r.mapping, err = unix.Mmap(int(fd), 0, int(size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	return r, err
+}
+
+func (r *mappedFileReader) AddRead(id int, off int64, _ stateio.DestinationFile, fr memmap.FileRange, _ []byte) {
+	r.reads = append(r.reads, func() stateio.Completion {
+		return stateio.Completion{ID: id, N: uint64(copy(r.mapping[fr.Start:fr.End], r.pages[off:]))}
+	})
+}
+
+func (r *mappedFileReader) AddReadv(int, int64, uint64, stateio.DestinationFile, []memmap.FileRange, []unix.Iovec) {
+	panic("unused with MaxRanges() == 1")
+}
+
+func (r *mappedFileReader) Wait(cs []stateio.Completion, _ int) (_ []stateio.Completion, err error) {
+	<-r.release
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("write through mapping faulted: %v", p)
+		}
+	}()
+	for _, read := range r.reads {
+		cs = append(cs, read())
+	}
+	r.reads = nil
+	return cs, nil
+}
+
+// TestDestroyDuringAsyncLoad checks that destroying a disk-backed MemoryFile
+// while pages are still being loaded into it through another mapping releases
+// its blocks without truncating it.
+func TestDestroyDuringAsyncLoad(t *testing.T) {
+	src := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, src)
+	pwritePage(t, src, fr, 2, 1)
+	meta, pages := saveTestPageFiles(t, src, false)
+
+	reader := &mappedFileReader{pages: pages, release: make(chan struct{})}
+	done := make(chan error, 1)
+	loader, err := StartAsyncPagesFileLoad(reader, func(err error) { done <- err }, nil, AsyncPagesFileLoadOpts{})
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileLoad: %v", err)
+	}
+	dst := newSaveTestMemoryFile(t, t.TempDir(), true)
+	if err := dst.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader}); err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	loader.MemoryFilesDone()
+	if !dst.IsAsyncLoading() {
+		t.Fatal("async page loading finished before Destroy")
+	}
+	// Destroy closes the file, so inspect it through a duplicate.
+	fd, err := unix.Dup(dst.FD())
+	if err != nil {
+		t.Fatalf("Dup: %v", err)
+	}
+	defer unix.Close(fd)
+	// Allocate a block outside the page being loaded.
+	pwritePage(t, dst, fr, 5, 1)
+	var before, after unix.Stat_t
+	if err := unix.Fstat(fd, &before); err != nil {
+		t.Fatalf("Fstat: %v", err)
+	}
+
+	dst.Destroy()
+	waitDestroyed(t, dst)
+	if err := unix.Fstat(fd, &after); err != nil {
+		t.Fatalf("Fstat: %v", err)
+	}
+	if after.Blocks >= before.Blocks {
+		t.Errorf("allocated blocks after Destroy: got %d, want fewer than %d", after.Blocks, before.Blocks)
+	}
+	close(reader.release)
+	if err := <-done; err != nil {
+		t.Errorf("async page load: %v", err)
+	}
+	if err := unix.Fstat(fd, &after); err != nil {
+		t.Fatalf("Fstat: %v", err)
+	}
+	if after.Size == 0 {
+		t.Error("file was truncated while pages were still being loaded")
 	}
 }

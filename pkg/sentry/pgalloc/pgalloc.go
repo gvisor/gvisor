@@ -358,11 +358,6 @@ type MemoryFileOpts struct {
 	// no effect unless DelayedEviction is DelayedEvictionEnabled.
 	UseHostMemcgPressure bool
 
-	// DecommitOnDestroy indicates whether the entire host file should be
-	// decommitted on destruction. This is appropriate for host filesystem based
-	// files that need to be explicitly cleaned up to release disk space.
-	DecommitOnDestroy bool
-
 	// If DisableIMAWorkAround is true, NewMemoryFile will not call
 	// hostmm.IMAWorkAroundForMemFile().
 	DisableIMAWorkAround bool
@@ -510,18 +505,6 @@ func (f *MemoryFile) releaserDestroyLocked() {
 		panic("destroyed is no longer set")
 	}
 
-	if f.opts.DecommitOnDestroy {
-		if chunks := f.chunksLoad(); len(chunks) != 0 {
-			if err := f.decommitFile(memmap.FileRange{0, uint64(len(chunks)) * chunkSize}); err != nil {
-				panic(fmt.Sprintf("failed to decommit entire memory file during destruction: %v", err))
-			}
-		}
-	}
-
-	f.file.Close()
-	// Ensure that any attempts to use f.file.Fd() fail instead of getting a fd
-	// that has possibly been reassigned.
-	f.file = nil
 	chunks := f.chunksLoad()
 	for i := range chunks {
 		chunk := &chunks[i]
@@ -531,6 +514,27 @@ func (f *MemoryFile) releaserDestroyLocked() {
 		}
 		chunk.mapping = 0
 	}
+
+	// The file is truncated (instead of decommitted) to release disk space,
+	// since some filesystems (XFS, and ext4 on older kernels) write back dirty
+	// pages before punching a hole.
+	if f.opts.DiskBackedFile && len(chunks) != 0 {
+		if f.IsAsyncLoading() {
+			// The pages file reader may still write through its own mapping of
+			// the file (e.g. in the checkpoint gofer), which would fault after
+			// truncation.
+			if err := f.decommitFile(memmap.FileRange{0, uint64(len(chunks)) * chunkSize}); err != nil {
+				log.Warningf("Failed to decommit memory file during destruction: %v", err)
+			}
+		} else if err := f.file.Truncate(0); err != nil {
+			log.Warningf("Failed to truncate memory file during destruction: %v", err)
+		}
+	}
+
+	f.file.Close()
+	// Ensure that any attempts to use f.file.Fd() fail instead of getting a fd
+	// that has possibly been reassigned.
+	f.file = nil
 }
 
 // AllocOpts are options used in MemoryFile.Allocate.
