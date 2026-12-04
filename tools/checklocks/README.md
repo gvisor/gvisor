@@ -348,6 +348,15 @@ func foo(ts *testStruct) {
 }
 ```
 
+On an individual line, `+checklocksignore` suppresses a diagnostic without
+changing the lock state. The analyzer reports a line-level ignore that
+suppresses no diagnostic or a force that has no effect. It checks for these
+unused directives after visiting all function and closure contexts.
+
+Nogo suppresses unused directive reports in generated files. A directive in a
+shared template can be necessary in one instantiation and unused in another.
+Checklocks still checks lock requirements in every instantiation.
+
 In general, both annotations should be highly discouraged. It should be possible
 to avoid their use by factoring functions in such a way that annotations can be
 applied consistently and without the need for ignoring and forcing.

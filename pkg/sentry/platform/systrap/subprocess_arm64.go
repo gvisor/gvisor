@@ -174,6 +174,11 @@ func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *ar
 	}
 }
 
+// PostFork implements platform.AddressSpace.PostFork.
+func (s *subprocess) PostFork() {
+	s.usertrap.PostFork()
+}
+
 func sigErrorToAccessType(sigError uint64) hostarch.AccessType {
 	return hostarch.ESRAccessType(sigError)
 }

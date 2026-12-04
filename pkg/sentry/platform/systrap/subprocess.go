@@ -1348,11 +1348,6 @@ func (s *subprocess) PreFork() {
 	s.usertrap.PreFork()
 }
 
-// PostFork implements platform.AddressSpace.PostFork.
-func (s *subprocess) PostFork() {
-	s.usertrap.PostFork() // +checklocksforce: PreFork acquires, above.
-}
-
 // PrepareForPtrace implements platform.AddressSpace.PrepareForPtrace.
 func (s *subprocess) PrepareForPtrace(ctx pkgcontext.Context, mm platform.MemoryManager) error {
 	if err := s.usertrap.UnpatchSyscalls(ctx, mm); err != nil {
