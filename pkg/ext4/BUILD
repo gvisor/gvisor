@@ -8,7 +8,9 @@ package(
 go_library(
     name = "ext4",
     srcs = [
+        "checksum.go",
         "device.go",
+        "superblock.go",
         "wire.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/ext4",
@@ -24,6 +26,7 @@ go_test(
     name = "ext4_test",
     size = "small",
     srcs = [
+        "superblock_test.go",
         "wire_test.go",
     ],
     embed = [":ext4"],
