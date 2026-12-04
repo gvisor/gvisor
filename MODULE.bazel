@@ -102,6 +102,10 @@ kernel_headers.configure(default_version = "6.18")
 use_repo(kernel_headers, "kernel_headers")
 
 ### Repo rules
+license_header_sources = use_repo_rule("//tools:license_header_sources.bzl", "license_header_sources")
+
+license_header_sources(name = "license_header_sources")
+
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
 http_archive(
