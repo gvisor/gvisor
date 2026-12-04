@@ -382,6 +382,12 @@ func (r *restorer) restore(l *Loader) error {
 	if err := specutils.RestoreValidateSpec(r.checkpointedSpecs, l.GetContainerSpecs(), l.root.conf); err != nil {
 		return fmt.Errorf("failed to handle restore spec validation: %w", err)
 	}
+	if err := rejectNvproxyRenderNodeSpecs(l.root.conf, l.GetContainerSpecs()); err != nil {
+		return err
+	}
+	if err := rejectNvproxyRenderNodeSpecs(l.root.conf, r.checkpointedSpecs); err != nil {
+		return err
+	}
 	if l.root.conf.Network != config.NetworkSandbox && l.root.conf.Network != config.NetworkNone && l.root.conf.Network != config.NetworkHost {
 		return fmt.Errorf("checkpoint not supported when using %s networking", l.root.conf.Network)
 	}

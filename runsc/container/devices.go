@@ -27,6 +27,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
@@ -38,6 +39,10 @@ import (
 // runsc, the sentry and the gofer open on behalf of a container with the given
 // spec.
 func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceRule, error) {
+	return sandboxDeviceRulesWithRenderNodeCheck(conf, spec, sandboxsetup.IsHostNvidiaRenderNode)
+}
+
+func sandboxDeviceRulesWithRenderNodeCheck(conf *config.Config, spec *specs.Spec, isNvidiaRenderNode func(major, minor int64) bool) ([]cgroup.DeviceRule, error) {
 	rules := []cgroup.DeviceRule{
 		// runsc runs in the sandbox cgroup while it spawns the sandbox processes
 		// when it cannot clone them directly into the cgroup, and opens
@@ -79,9 +84,21 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 			return nil, err
 		}
 	}
+	// With display, the gofer opens the host render node that has the number
+	// of a DRM device in the spec, whatever the device's path in the container.
 	if spec.Linux != nil {
 		filter := newSpecDeviceFilter(conf, spec)
+		renderNodes, err := nvproxyRenderNodesEnabled(conf, spec)
+		if err != nil {
+			return nil, err
+		}
 		for _, dev := range spec.Linux.Devices {
+			if renderNodes && specutils.IsDRMRenderNodeDevice(dev) && isNvidiaRenderNode(dev.Major, dev.Minor) {
+				rules = append(rules, cgroup.DeviceRule{Type: "c", Major: dev.Major, Minor: dev.Minor, Access: "rw"})
+				if !filter.hooks {
+					continue
+				}
+			}
 			if !filter.needsHostAccess(&dev) {
 				continue
 			}
@@ -154,6 +171,32 @@ func (f *specDeviceFilter) needsHostAccess(dev *specs.LinuxDevice) bool {
 
 // errNotDevice is wrapped by errors for paths that are not devices.
 var errNotDevice = errors.New("not a device")
+
+// nvproxyRenderNodesEnabled returns true if nvproxy proxies the render nodes
+// in spec, which it does with the display driver capability.
+func nvproxyRenderNodesEnabled(conf *config.Config, spec *specs.Spec) (bool, error) {
+	if !specutils.NVProxyEnabled(spec, conf) {
+		return false, nil
+	}
+	caps, err := specutils.NVProxyDriverCapsAllowed(conf)
+	if err != nil {
+		return false, err
+	}
+	return caps&nvconf.CapDisplay != 0, nil
+}
+
+// nvproxyRenderNodesRequested returns true if nvproxy proxies a verified
+// NVIDIA render node in spec. It returns false if the allowed driver
+// capabilities do not parse, which nvproxy registration in the sentry reports.
+func nvproxyRenderNodesRequested(conf *config.Config, spec *specs.Spec, isNvidiaRenderNode func(major, minor int64) bool) bool {
+	if spec.Linux == nil {
+		return false
+	}
+	enabled, err := nvproxyRenderNodesEnabled(conf, spec)
+	return err == nil && enabled && slices.ContainsFunc(spec.Linux.Devices, func(dev specs.LinuxDevice) bool {
+		return specutils.IsDRMRenderNodeDevice(dev) && isNvidiaRenderNode(dev.Major, dev.Minor)
+	})
+}
 
 // deviceRuleForPath returns an error that wraps errNotDevice for a path that
 // is not a device.

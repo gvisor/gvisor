@@ -2016,10 +2016,12 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry) error {
 	if info.spec.Linux != nil {
 		// Register vfio control device early if TPUv5 is enabled, so that
-		// subsequent TPU devices can find the tpuproxy object.
+		// subsequent TPU devices can find the tpuproxy object. A DRM
+		// character device is never a TPU, whatever its path in the
+		// container.
 		tpuv5Enabled := false
 		for _, dev := range info.spec.Linux.Devices {
-			if tpuproxy.TPUv5DeviceRegex.MatchString(dev.Path) {
+			if !specutils.IsDRMCharDevice(dev) && tpuproxy.TPUv5DeviceRegex.MatchString(dev.Path) {
 				tpuv5Enabled = true
 				break
 			}
@@ -2041,17 +2043,6 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		if info.nvproxyDevInfo == nil {
 			return fmt.Errorf("container requests GPU functionality via the NVIDIA hook, but nvproxy is not enabled in the sandbox")
 		}
-		// When using nvidia-container-runtime-hook, devices are not injected into
-		// spec.Linux.Devices. So manually create appropriate device files.
-		nvidiaDevs := []specs.LinuxDevice{
-			{Path: "/dev/nvidiactl", Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: nvgpu.NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE},
-			{Path: "/dev/nvidia-uvm", Type: "c", Major: int64(info.nvproxyDevInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_PRIMARY_MINOR_NUMBER},
-		}
-		if info.nvproxyDevInfo.HaveUVMTools {
-			nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: "/dev/nvidia-uvm-tools", Type: "c", Major: int64(info.nvproxyDevInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_TOOLS_MINOR_NUMBER})
-		}
-		// There is no nvidia-container-cli flag to enable fabric-imex-mgmt, so
-		// we never create a /dev/nvidia-caps/nvidia-cap# file for it here.
 		devClient := devutil.GoferClientFromContext(ctx)
 		if devClient == nil {
 			return fmt.Errorf("dev gofer client not found in context")
@@ -2060,8 +2051,9 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		if err != nil {
 			return err
 		}
-		for _, minor := range minors {
-			nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: fmt.Sprintf("/dev/nvidia%d", minor), Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: int64(minor)})
+		nvidiaDevs, err := nvidiaHookDevices(info.spec, info.conf, info.nvproxyDevInfo, minors)
+		if err != nil {
+			return err
 		}
 		for _, nvidiaDev := range nvidiaDevs {
 			if err := createDeviceFile(ctx, creds, info, vfsObj, root, nvidiaDev); err != nil {
@@ -2070,6 +2062,36 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		}
 	}
 	return nil
+}
+
+// nvidiaHookDevices returns the NVIDIA device files to create for a container
+// that gets its GPUs from the NVIDIA container runtime hook, which does not add
+// them to spec.Linux.Devices. minors are the minor numbers of the host's
+// regular NVIDIA devices.
+func nvidiaHookDevices(spec *specs.Spec, conf *config.Config, devInfo *nvproxy.DeviceInfo, minors []uint32) ([]specs.LinuxDevice, error) {
+	nvidiaDevs := []specs.LinuxDevice{
+		{Path: "/dev/nvidiactl", Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: nvgpu.NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE},
+		{Path: "/dev/nvidia-uvm", Type: "c", Major: int64(devInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_PRIMARY_MINOR_NUMBER},
+	}
+	if devInfo.HaveUVMTools {
+		nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: "/dev/nvidia-uvm-tools", Type: "c", Major: int64(devInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_TOOLS_MINOR_NUMBER})
+	}
+	// There is no nvidia-container-cli flag to enable fabric-imex-mgmt, so
+	// we never create a /dev/nvidia-caps/nvidia-cap# file for it here.
+	for _, minor := range minors {
+		nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: fmt.Sprintf("/dev/nvidia%d", minor), Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: int64(minor)})
+	}
+	// Create /dev/nvidia-modeset for a container that gets display, whether or
+	// not nvidia-container-cli mounted the host's, since nvproxy emulates it
+	// without the host device.
+	driverCaps, err := specutils.NVProxyDriverCapsFromEnv(spec, conf)
+	if err != nil {
+		return nil, fmt.Errorf("NVIDIA driver capabilities: %w", err)
+	}
+	if driverCaps&nvconf.CapDisplay != 0 {
+		nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: "/dev/nvidia-modeset", Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: nvgpu.NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE})
+	}
+	return nvidiaDevs, nil
 }
 
 func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice) error {
@@ -2092,6 +2114,9 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		mode |= linux.S_IFIFO
 	default:
 		return fmt.Errorf("specified device at %q has invalid type %q", devSpec.Path, devSpec.Type)
+	}
+	if specutils.IsDRMCharDevice(devSpec) {
+		return createDRMDeviceFile(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
 	}
 	// Convert host-assigned device major numbers to sentry-assigned ones.
 	if strings.HasPrefix(devSpec.Path, "/dev/vfio") || strings.HasPrefix(devSpec.Path, "/dev/accel") {
@@ -2128,6 +2153,23 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		if nvMajor != 0 && major != nvMajor {
 			major = nvMajor
 			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
+		}
+	}
+	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)
+}
+
+// createDRMDeviceFile creates the device file of devSpec, a DRM character
+// device in the container spec numbered major and minor. If the number can be
+// a render node's, it first registers the nvproxy render node device for that
+// number, which nvproxy does only with the display capability. The device
+// number alone selects the device, whatever devSpec's path in the container,
+// as the dev gofer exposes render nodes by number, so no path makes it a TPU,
+// VFIO or other NVIDIA device. It returns an error if another device has the
+// number.
+func createDRMDeviceFile(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode) error {
+	if specutils.IsDRMRenderNodeDevice(devSpec) {
+		if err := nvproxy.RegisterDRMRenderNode(vfsObj, major, minor); err != nil {
+			return fmt.Errorf("registering render node %q: %w", devSpec.Path, err)
 		}
 	}
 	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)

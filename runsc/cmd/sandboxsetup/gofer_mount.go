@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
@@ -235,11 +236,17 @@ func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.G
 				return fmt.Errorf("setting rootfs propagation on %q: %w", root, err)
 			}
 		}
-		if err := SetupMounts(conf, spec.Mounts, root, procPath, mountConfs, mountOpener); err != nil {
-			return fmt.Errorf("setting up mounts: %w", err)
-		}
+		var prepareDevices, setupDevices func() error
 		if devIoFD >= 0 {
-			return SetupDev(spec, conf, root, procPath)
+			renderNodePaths, err := nvidiaRenderNodePathsToBind(spec, conf, IsHostNvidiaRenderNode)
+			if err != nil {
+				return err
+			}
+			prepareDevices = func() error { return prepareCanonicalRenderNodes(renderNodePaths, root) }
+			setupDevices = func() error { return setupDevWithRenderNodePaths(spec, conf, root, procPath, renderNodePaths) }
+		}
+		if err := SetupMounts(conf, spec.Mounts, root, procPath, mountConfs, mountOpener, prepareDevices, setupDevices); err != nil {
+			return fmt.Errorf("setting up mounts: %w", err)
 		}
 		return nil
 	}
@@ -428,7 +435,19 @@ func safeSetupAndMoveMount(srcFileFD int, src, dst, procPath string) error {
 // configuration, and mount iteration starts at index 1.
 // mountOpener is called when the gofer process cannot directly access a mount
 // source. It may be nil if all mounts are directly accessible.
-func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath string, mountConfs []specutils.GoferMountConf, mountOpener MountOpener) (retErr error) {
+// prepareDevices creates canonical render-node destination files after OCI
+// mounts and before deferred mount flags run. It may be nil.
+// setupDevices mounts devices after deferred mount flags run. It may be nil.
+func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath string, mountConfs []specutils.GoferMountConf, mountOpener MountOpener, prepareDevices, setupDevices func() error) (retErr error) {
+	if setupDevices != nil {
+		defer func() {
+			if retErr == nil {
+				if err := setupDevices(); err != nil {
+					retErr = err
+				}
+			}
+		}()
+	}
 	mountIdx := 1 // First index is for rootfs.
 	for _, m := range mounts {
 		if !specutils.HasMountConfig(m) {
@@ -553,6 +572,11 @@ func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath strin
 			}
 		}
 	}
+	if prepareDevices != nil {
+		if err := prepareDevices(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -569,6 +593,106 @@ func ShouldExposeNvidiaDevice(path string) bool {
 	}
 	nvidiaDevPathReg := regexp.MustCompile(`^/dev/nvidia(\d+)$`)
 	return nvidiaDevPathReg.MatchString(path)
+}
+
+// sysfsDevCharDir is the sysfs directory that links each character device
+// number to its device.
+const sysfsDevCharDir = "/sys/dev/char"
+
+// drmRenderNodePath returns the path of the render node numbered minor in
+// devDir, as the kernel names it in /dev on the host and as nvproxy opens it
+// from the dev gofer.
+func drmRenderNodePath(devDir string, minor int64) string {
+	return filepath.Join(devDir, "dri", fmt.Sprintf("renderD%d", minor))
+}
+
+// nvidiaRenderNodePathsToBind returns the paths in /dev of the host render
+// nodes that the dev gofer binds for spec and conf, those that
+// nvidiaRenderNodePaths returns for isNvidiaRenderNode. It returns none unless
+// nvproxy is enabled with the display capability, and an error if the allowed
+// driver capabilities do not parse.
+func nvidiaRenderNodePathsToBind(spec *specs.Spec, conf *config.Config, isNvidiaRenderNode func(major, minor int64) bool) ([]string, error) {
+	if spec.Linux == nil || !specutils.NVProxyEnabled(spec, conf) {
+		return nil, nil
+	}
+	caps, err := specutils.NVProxyDriverCapsAllowed(conf)
+	if err != nil {
+		return nil, err
+	}
+	if caps&nvconf.CapDisplay == 0 {
+		return nil, nil
+	}
+	return nvidiaRenderNodePaths(spec.Linux.Devices, isNvidiaRenderNode), nil
+}
+
+// nvidiaRenderNodePaths returns the paths in /dev of the render nodes among
+// devs, the devices in the container spec, that are DRM character devices
+// with a render node's minor number and for whose number isNvidiaRenderNode
+// returns true, each once. A render node's path is drmRenderNodePath of its
+// device number in the spec, whatever its path in the container, since a
+// runtime can give a host device another name in the container.
+func nvidiaRenderNodePaths(devs []specs.LinuxDevice, isNvidiaRenderNode func(major, minor int64) bool) []string {
+	var paths []string
+	for _, dev := range devs {
+		if !specutils.IsDRMRenderNodeDevice(dev) {
+			continue
+		}
+		path := drmRenderNodePath("/dev", dev.Minor)
+		if slices.Contains(paths, path) {
+			continue
+		}
+		if !isNvidiaRenderNode(dev.Major, dev.Minor) {
+			log.Warningf("Not exposing %q, whose device %d:%d is not an nvidia-drm render node on the host", dev.Path, dev.Major, dev.Minor)
+			continue
+		}
+		paths = append(paths, path)
+	}
+	return paths
+}
+
+// hostDeviceHasNumber returns true if path on the host is the character device
+// major and minor.
+func hostDeviceHasNumber(path string, major, minor int64) bool {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFCHR {
+		return false
+	}
+	return int64(unix.Major(st.Rdev)) == major && int64(unix.Minor(st.Rdev)) == minor
+}
+
+// sysfsDeviceIsNvidiaRenderNode returns true if sysfsDevChar links the
+// character device major and minor to a DRM render node, which the kernel
+// names renderD followed by its minor number, whose device is bound to the
+// nvidia driver. nvidia-drm render nodes are children of the GPU's PCI
+// device, which the nvidia driver binds. Render nodes have minor numbers from
+// 128 to 191. From Linux 6.12, once those are taken, they also get minor
+// numbers from 192 up that they share with primary nodes, so only the name
+// tells them apart.
+func sysfsDeviceIsNvidiaRenderNode(sysfsDevChar string, major, minor int64) bool {
+	link := filepath.Join(sysfsDevChar, fmt.Sprintf("%d:%d", major, minor))
+	node, err := os.Readlink(link)
+	if err != nil || filepath.Base(node) != fmt.Sprintf("renderD%d", minor) {
+		return false
+	}
+	driver, err := os.Readlink(filepath.Join(link, "device", "driver"))
+	if err != nil {
+		return false
+	}
+	return filepath.Base(driver) == "nvidia"
+}
+
+// hostRenderNodeIsNvidia returns true if the render node file in devDir for
+// the character device major and minor has that number, and sysfsDevChar
+// links the number to a render node bound to the nvidia driver.
+func hostRenderNodeIsNvidia(devDir, sysfsDevChar string, major, minor int64) bool {
+	return hostDeviceHasNumber(drmRenderNodePath(devDir, minor), major, minor) && sysfsDeviceIsNvidiaRenderNode(sysfsDevChar, major, minor)
+}
+
+// IsHostNvidiaRenderNode returns true if the host's /dev holds the render node
+// of the character device major and minor and the device is bound to the
+// nvidia driver.
+func IsHostNvidiaRenderNode(major, minor int64) bool {
+	return hostRenderNodeIsNvidia("/dev", sysfsDevCharDir, major, minor)
 }
 
 // ShouldExposeVFIODevice returns true if path refers to a VFIO device
@@ -600,8 +724,9 @@ func ShouldExposeRDMADevice(path string) bool {
 	return strings.HasPrefix(path, "/dev/infiniband/uverbs")
 }
 
-// ShouldExposeDevice returns true if an enabled device proxy uses the device
-// at path. These devices are mounted in the gofer's /dev directory.
+// ShouldExposeDevice returns true if an enabled device proxy uses a device
+// selected by its path in the container spec. Number-selected render nodes use
+// separate mounts.
 func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy bool) bool {
 	return (nvproxy && ShouldExposeNvidiaDevice(path)) ||
 		(tpuproxy && ShouldExposeTpuDevice(path)) ||
@@ -610,6 +735,34 @@ func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy bool) bool {
 
 // SetupDev mounts devices from the OCI spec into the gofer's /dev directory.
 func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) error {
+	renderNodePaths, err := nvidiaRenderNodePathsToBind(spec, conf, IsHostNvidiaRenderNode)
+	if err != nil {
+		return err
+	}
+	return setupDevWithRenderNodePaths(spec, conf, root, procPath, renderNodePaths)
+}
+
+// prepareCanonicalRenderNodes creates the destination files for canonical
+// render nodes without mounting devices or staging a directory tree.
+func prepareCanonicalRenderNodes(renderNodePaths []string, root string) error {
+	for _, path := range renderNodePaths {
+		dst, err := ResolveSymlinks(root, path)
+		if err != nil {
+			return fmt.Errorf("resolving symlinks to %q: %v", path, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0777); err != nil {
+			return fmt.Errorf("creating parent directory for %q: %v", path, err)
+		}
+		if err := specutils.CreateMountPointFile(dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setupDevWithRenderNodePaths mounts devices from the OCI spec using the
+// canonical render-node paths already selected for the spec.
+func setupDevWithRenderNodePaths(spec *specs.Spec, conf *config.Config, root, procPath string, renderNodePaths []string) error {
 	if err := os.MkdirAll(filepath.Join(root, "dev"), 0777); err != nil {
 		return fmt.Errorf("creating dev directory: %v", err)
 	}
@@ -621,19 +774,37 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 	tpuproxyEnabled := specutils.TPUProxyEnabled(spec, conf)
 	rdmaproxyEnabled := specutils.RDMAEnabled(spec, conf)
 	for _, dev := range spec.Linux.Devices {
+		if len(renderNodePaths) != 0 && specutils.IsDRMRenderNodeDevice(dev) && slices.Contains(renderNodePaths, drmRenderNodePath("/dev", dev.Minor)) {
+			// A verified render node uses its canonical host path, even when
+			// its guest path matches another proxied device.
+			continue
+		}
 		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
 			continue
 		}
-		// The rootfs may contain symlinks at dev.Path; resolve them within
-		// root so the mount point is never created outside the rootfs.
-		dst, err := ResolveSymlinks(root, dev.Path)
-		if err != nil {
-			return fmt.Errorf("resolving symlinks to %q: %v", dev.Path, err)
+		if err := mountHostDevice(dev.Path, root, procPath); err != nil {
+			return err
 		}
-		log.Infof("Mounting device %q as bind mount at %q", dev.Path, dst)
-		if err := specutils.SafeSetupAndMount(dev.Path, dst, "bind", unix.MS_BIND, procPath); err != nil {
-			return fmt.Errorf("mounting %q: %v", dev.Path, err)
+	}
+	for _, path := range renderNodePaths {
+		if err := mountHostDevice(path, root, procPath); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// mountHostDevice binds the host device at path to the same path under root.
+func mountHostDevice(path, root, procPath string) error {
+	// Resolve symlinks at path within root, so that a symlink in the rootfs
+	// never places the mount point outside the rootfs.
+	dst, err := ResolveSymlinks(root, path)
+	if err != nil {
+		return fmt.Errorf("resolving symlinks to %q: %v", path, err)
+	}
+	log.Infof("Mounting device %q as bind mount at %q", path, dst)
+	if err := specutils.SafeSetupAndMount(path, dst, "bind", unix.MS_BIND, procPath); err != nil {
+		return fmt.Errorf("mounting %q: %v", path, err)
 	}
 	return nil
 }

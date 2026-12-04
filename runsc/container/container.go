@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/console"
 	"gvisor.dev/gvisor/runsc/donation"
@@ -1720,7 +1721,11 @@ func (c *Container) waitForStopped() error {
 // shouldCreateDeviceGofer indicates whether a device gofer connection should
 // be created.
 func shouldCreateDeviceGofer(spec *specs.Spec, conf *config.Config) bool {
-	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf)
+	return shouldCreateDeviceGoferWithRenderNodeCheck(spec, conf, sandboxsetup.IsHostNvidiaRenderNode)
+}
+
+func shouldCreateDeviceGoferWithRenderNodeCheck(spec *specs.Spec, conf *config.Config, isNvidiaRenderNode func(major, minor int64) bool) bool {
+	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf) || nvproxyRenderNodesRequested(conf, spec, isNvidiaRenderNode)
 }
 
 // shouldSpawnGofer indicates whether the gofer process should be spawned.

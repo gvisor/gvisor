@@ -226,26 +226,46 @@ Vulkan requires `graphics` capability, CUDA requires `compute`, while
 NVENC/NVDEC requires `video`.
 
 `nvproxy` supports the following driver capabilities: `compute`, `utility`,
-`graphics` and `video`. By default, `nvproxy` only allows `compute` and
-`utility`. If additional capabilities are required, then please set runsc flag
-`--nvproxy-allowed-driver-capabilities` with a comma-separated list of
-capabilities to allow. Allowing additional capabilities broadens the host driver
-surface exposed to the sandbox, so provision this flag conservatively. Passing
-"all" will allow all supported capabilities. If `NVIDIA_DRIVER_CAPABILITIES=all`
-then all allowed capabilities will be used.
+`graphics`, `video`, `ngx`, `display` and `profiling`. By default, `nvproxy`
+only allows `compute` and `utility`. If additional capabilities are required,
+then please set runsc flag `--nvproxy-allowed-driver-capabilities` with a
+comma-separated list of capabilities to allow. Allowing additional capabilities
+broadens the host driver surface exposed to the sandbox, so provision this flag
+conservatively. Passing "all" will allow all supported capabilities except
+privileged ones, such as `display` and `profiling`, which must be named. This
+differs from the NVIDIA Container Toolkit, where "all" includes `display`.
+Allowing `display` also requires allowing `graphics`. If
+`NVIDIA_DRIVER_CAPABILITIES=all` then all allowed capabilities will be used.
+
+The `display` capability is for workloads that present Vulkan to an X server,
+including a virtual one such as Xvfb, or that run an X server on the NVIDIA
+driver (`nvidia_drv.so`) in the sandbox. OpenGL presented to Xvfb through
+VirtualGL's EGL back end does not need it.
 
 ### Supported Device Files {#device-files}
 
 gVisor only exposes `/dev/nvidiactl`, `/dev/nvidia-uvm` and `/dev/nvidia#`.
 
+With the `display` capability allowed, `/dev/nvidia-modeset` can also be opened
+if it is in the container spec, or if the container requests `display` and
+gets its GPUs from the NVIDIA container runtime hook. gVisor emulates it
+without the host device, so its ioctls, reads, writes and mmap fail, and
+modesetting through NVKMS is not supported.
+
+With the `display` capability, gVisor also exposes the render nodes
+(`/dev/dri/renderD*`) of `nvidia-drm` that are in the container spec, and not
+the spec's render nodes of other drivers. NVIDIA's OpenGL, Vulkan, EGL and
+NvFBC libraries use a render node to identify the GPU when one is present.
+Applications can identify the GPU behind a render node, but GEM buffers, PRIME
+and dma-buf import and export, sync objects and explicit synchronization are
+not supported, whatever the host's `nvidia-drm` supports. Containers with
+these render nodes cannot be checkpointed or restored.
+
 Some unsupported NVIDIA device files are:
 
 -   `/dev/nvidia-caps/*`: Controls `nvidia-capabilities`, which is mainly used
     by Multi-instance GPUs (MIGs).
--   `/dev/nvidia-drm`: Plugs into Linux's Direct Rendering Manager (DRM)
-    subsystem.
--   `/dev/nvidia-modeset`: Enables `DRIVER_MODESET` capability in `nvidia-drm`
-    devices.
+-   `/dev/dri/card*`: The primary nodes of `nvidia-drm`, used for modesetting.
 
 ### Supported `ioctl` Set {#ioctls}
 
