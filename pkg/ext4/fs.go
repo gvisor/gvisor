@@ -131,10 +131,23 @@ type Image struct {
 	// +checklocks:mu
 	journal *jbd2Journal
 	// +checklocks:mu
+	runningTx *journalTx // open compound transaction (batched mode)
+	// +checklocks:mu
+	committingTx *journalTx // frozen transaction currently writing to JBD2 ring
+	// +checklocks:mu
+	activeTx *journalTx // current single-operation scratch (for atomic rollback)
+	// +checklocks:mu
 	uncommittedFree map[uint64]struct{} // blocks freed in runningTx/committingTx, excluded from allocation until commit
-	replayedTxs     int
+	// +checklocks:mu
+	commitErr error
+	replayedTxs      int
+	recoveredOrphans int
 	// +checklocks:mu
 	closed bool
+	// +checklocks:mu
+	stopTicker chan struct{}
+	// +checklocks:mu
+	tickerDone chan struct{}
 }
 
 // Open opens an ext4 filesystem with default sentry-crash durability options
@@ -170,6 +183,7 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 		groupInodeHint:     make([]uint32, sb.GroupCount),
 		bufCache:           newMetaBufferCache(opts.BufferCacheBlocks, sb.BlockSize),
 		scratchBlk:         make([]byte, sb.BlockSize),
+		activeTxGroupSnaps: make(map[uint32]GroupDesc),
 		uncommittedFree:    make(map[uint64]struct{}),
 	}
 
@@ -219,7 +233,56 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 		return nil, errInvalid("INCOMPAT_RECOVER set without COMPAT_HAS_JOURNAL")
 	}
 
+	if !opts.ReadOnly {
+		now := uint32(time.Now().Unix())
+		img.sb.MTime = now
+		img.sb.WTime = now
+		img.sb.MntCount++
+		img.sb.State &^= StateValidFS
+		if img.journal != nil {
+			img.sb.FeatureIncompat |= IncompatRecover
+		}
+		if err := img.writeSuperBlockRawLocked(); err != nil {
+			return nil, err
+		}
+		if err := img.syncIfNeeded(); err != nil {
+			return nil, err
+		}
+
+
+		if img.commitMode == CommitModeBatched && img.journal != nil && opts.CommitInterval > 0 {
+			stopCh := make(chan struct{})
+			doneCh := make(chan struct{})
+			wakeCh := make(chan struct{}, 1)
+			img.commitWakeCh = wakeCh
+			img.stopTicker = stopCh
+			img.tickerDone = doneCh
+			go img.commitLoop(opts.CommitInterval, stopCh, wakeCh, doneCh)
+		}
+	}
+
 	return img, nil
+}
+
+func (img *Image) commitLoop(interval time.Duration, stopCh, wakeCh <-chan struct{}, doneCh chan<- struct{}) {
+	defer close(doneCh)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-wakeCh:
+		case <-t.C:
+		}
+		if err := img.Commit(); err != nil {
+			img.mu.Lock()
+			if img.commitErr == nil {
+				img.commitErr = err
+			}
+			img.mu.Unlock()
+		}
+	}
 }
 
 func loadSuperAndGroups(dev BlockDevice, readOnly bool) (*SuperBlock, []*GroupDesc, error) {
@@ -314,15 +377,145 @@ func (img *Image) putBlockBuf(bp *[]byte) {
 	img.blkPool.Put(bp)
 }
 
-// Close closes the underlying BlockDevice.
+// Commit flushes any open compound running transaction into the JBD2 journal
+// using shadow/frozen commit buffers so journal I/O executes without holding
+// img.mu.
+func (img *Image) Commit() error {
+	img.commitMu.Lock()
+	defer img.commitMu.Unlock()
+	return img.commitRunningTxUnderCommitMu()
+}
+
+// commitRunningTxUnderCommitMu freezes img.runningTx into img.committingTx
+// under img.mu, runs journal/checkpoint disk I/O without holding img.mu, and
+// publishes the committed state back under img.mu.
+//
+// +checklocks:img.commitMu
+// +checklocksexclude:img.mu
+func (img *Image) commitRunningTxUnderCommitMu() error {
+	img.mu.Lock()
+	if img.closed || img.readOnly {
+		img.mu.Unlock()
+		return nil
+	}
+	if img.commitErr != nil {
+		err := img.commitErr
+		img.mu.Unlock()
+		return err
+	}
+	if img.runningTx == nil {
+		img.mu.Unlock()
+		return nil
+	}
+	tx := img.runningTx
+	plan, err := img.prepareCommitPlanLocked(tx)
+	if err != nil {
+		if img.commitErr == nil {
+			img.commitErr = err
+		}
+		img.mu.Unlock()
+		return err
+	}
+	img.runningTx = nil
+	img.committingTx = tx
+	img.mu.Unlock()
+
+	// Execute all journal & checkpoint disk I/O without holding img.mu so
+	// concurrent metadata operations can stage into a fresh runningTx.
+	if err := img.executeCommitPlan(plan); err != nil {
+		img.mu.Lock()
+		if img.commitErr == nil {
+			img.commitErr = err
+		}
+		img.mu.Unlock()
+		return err
+	}
+
+	img.mu.Lock()
+	img.finalizeCommitLocked(plan)
+	img.committingTx = nil
+	img.mu.Unlock()
+	return nil
+}
+
+// +checklocks:img.mu
+func (img *Image) commitRunningTxLocked() error {
+	if img.runningTx == nil {
+		return nil
+	}
+	tx := img.runningTx
+	if err := img.commitTxLocked(tx); err != nil {
+		return err
+	}
+	img.runningTx = nil
+	return nil
+}
+
+// Sync commits any open compound transaction, checkpoints uncheckpointed JBD2
+// transactions to home blocks, and syncs dev (if SyncModeFsync).
+func (img *Image) Sync() error {
+	img.commitMu.Lock()
+	defer img.commitMu.Unlock()
+	if err := img.commitRunningTxUnderCommitMu(); err != nil {
+		return err
+	}
+	img.mu.Lock()
+	defer img.mu.Unlock()
+	if img.closed || img.readOnly {
+		return nil
+	}
+	if err := img.checkpointAllLocked(nil); err != nil {
+		return err
+	}
+	return img.syncIfNeeded()
+}
+
+// Close commits and checkpoints the JBD2 journal, marks the filesystem clean,
+// syncs, and closes the underlying device.
 func (img *Image) Close() error {
+	img.mu.Lock()
+	stop := img.stopTicker
+	done := img.tickerDone
+	img.stopTicker = nil
+	img.tickerDone = nil
+	img.mu.Unlock()
+	if stop != nil {
+		close(stop)
+		<-done
+	}
+	img.commitMu.Lock()
+	defer img.commitMu.Unlock()
 	img.mu.Lock()
 	defer img.mu.Unlock()
 	if img.closed {
 		return nil
 	}
 	img.closed = true
-	return img.dev.Close()
+	firstErr := img.commitErr
+	if !img.readOnly && firstErr == nil {
+		firstErr = img.closeCleanLocked()
+	}
+	if err := img.dev.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// +checklocks:img.mu
+func (img *Image) closeCleanLocked() error {
+	if err := img.commitRunningTxLocked(); err != nil {
+		return err
+	}
+	if err := img.checkpointAllLocked(nil); err != nil {
+		return err
+	}
+	img.sb.WTime = uint32(time.Now().Unix())
+	img.sb.State |= StateValidFS
+	img.sb.FeatureIncompat &^= IncompatRecover
+	if err := img.writeSuperBlockRawLocked(); err != nil {
+		return err
+	}
+	return img.syncIfNeeded()
 }
 
 // +checklocksread:img.mu
@@ -363,4 +556,65 @@ func (img *Image) readInodeLocked(ino uint32) (*DiskInode, error) {
 		return nil, err
 	}
 	return ParseInode(img.sb, ino, buf[offInBlk:offInBlk+int(img.sb.InodeSize)])
+}
+
+// WriteInode serializes and persists inode di inside a JBD2 transaction.
+func (img *Image) WriteInode(di *DiskInode) error {
+	if img.readOnly {
+		return linuxerr.EROFS
+	}
+	img.lockForMutation(false /* mayAlloc */)
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		img.mu.Unlock()
+		return err
+	}
+	err = img.writeInodeLocked(di)
+	return img.finishOpTxAndUnlock(tx, err)
+}
+
+// UpdateInode atomically reads inode ino, runs fn to mutate it, and writes it
+// back inside a single img.mu and JBD2 transaction critical section.
+func (img *Image) UpdateInode(ino uint32, fn func(di *DiskInode) error) (*DiskInode, error) {
+	if img.readOnly {
+		return nil, linuxerr.EROFS
+	}
+	img.lockForMutation(false /* mayAlloc */)
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		img.mu.Unlock()
+		return nil, err
+	}
+	di, err := img.readInodeLocked(ino)
+	if err == nil {
+		err = fn(di)
+	}
+	if err == nil {
+		err = img.writeInodeLocked(di)
+	}
+	if err := img.finishOpTxAndUnlock(tx, err); err != nil {
+		return nil, err
+	}
+	return di, nil
+}
+
+// +checklocks:img.mu
+func (img *Image) writeInodeLocked(di *DiskInode) error {
+	if img.readOnly {
+		return linuxerr.EROFS
+	}
+	_, _, byteOff, err := img.inodeLocation(di.Ino)
+	if err != nil {
+		return err
+	}
+	bs := int64(img.sb.BlockSize)
+	blk := uint64(byteOff / bs)
+	offInBlk := int(byteOff % bs)
+	buf := img.scratchBlk
+	if err := img.readMetaBlockLocked(blk, buf); err != nil {
+		return err
+	}
+	raw := di.Serialize(img.sb)
+	copy(buf[offInBlk:offInBlk+len(raw)], raw)
+	return img.writeMetaBlockLocked(blk, buf)
 }
