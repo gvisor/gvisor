@@ -45,14 +45,14 @@ func IoSetup(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	id, err := t.MemoryManager().NewAIOContext(t, uint32(nrEvents))
+	id, aio, err := t.MemoryManager().NewAIOContext(t, uint32(nrEvents), &t.Kernel().AIORequests)
 	if err != nil {
 		return 0, nil, err
 	}
 
 	// Copy out the new ID.
 	if _, err := primitive.CopyUint64Out(t, idAddr, id); err != nil {
-		t.MemoryManager().DestroyAIOContext(t, id)
+		t.MemoryManager().AbortAIOContext(t, aio)
 		return 0, nil, err
 	}
 
@@ -69,11 +69,8 @@ func IoDestroy(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	// Drain completed requests amd wait for pending requests until there are no
-	// more.
+	// Destruction discards completions. Wait for operations already in flight.
 	for {
-		ctx.Drain()
-
 		ch := ctx.WaitChannel()
 		if ch == nil {
 			// No more requests, we're done.
@@ -100,9 +97,9 @@ func IoGetevents(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	ctx, ok := t.MemoryManager().LookupAIOContext(t, id)
-	if !ok {
-		return 0, nil, linuxerr.EINVAL
+	ctx, err := t.MemoryManager().LookupAIOContext(t, id)
+	if err != nil {
+		return 0, nil, err
 	}
 
 	// Setup the timeout.
@@ -123,16 +120,16 @@ func IoGetevents(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 	// Loop over all requests.
 	for count := int32(0); count < events; count++ {
 		// Get a request, per semantics.
-		var v any
+		var ev *linux.IOEvent
 		if count >= minEvents {
 			var ok bool
-			v, ok = ctx.PopRequest()
+			ev, ok = ctx.PopRequest()
 			if !ok {
 				return uintptr(count), nil, nil
 			}
 		} else {
 			var err error
-			v, err = waitForRequest(ctx, t, haveDeadline, deadline)
+			ev, err = waitForRequest(ctx, t, haveDeadline, deadline)
 			if err != nil {
 				if count > 0 || linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
 					return uintptr(count), nil, nil
@@ -140,8 +137,6 @@ func IoGetevents(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 				return 0, nil, linuxerr.ConvertIntr(err, linuxerr.EINTR)
 			}
 		}
-
-		ev := v.(*linux.IOEvent)
 
 		// Copy out the result.
 		if _, err := ev.CopyOut(t, eventsAddr); err != nil {
@@ -160,7 +155,7 @@ func IoGetevents(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 	return uintptr(events), nil, nil
 }
 
-func waitForRequest(ctx *mm.AIOContext, t *kernel.Task, haveDeadline bool, deadline ktime.Time) (any, error) {
+func waitForRequest(ctx *mm.AIOContext, t *kernel.Task, haveDeadline bool, deadline ktime.Time) (*linux.IOEvent, error) {
 	for {
 		if v, ok := ctx.PopRequest(); ok {
 			// Request was readily available. Just return it.
@@ -309,9 +304,9 @@ func submitCallback(t *kernel.Task, id uint64, cb *linux.IOCallback, cbAddr host
 	}
 
 	// Prepare the request.
-	aioCtx, ok := t.MemoryManager().LookupAIOContext(t, id)
-	if !ok {
-		return linuxerr.EINVAL
+	aioCtx, err := t.MemoryManager().LookupAIOContext(t, id)
+	if err != nil {
+		return err
 	}
 	if err := aioCtx.Prepare(); err != nil {
 		return err

@@ -415,6 +415,9 @@ type MMapOpts struct {
 	// backing the mapping and unmaps the pages from the platform.AddressSpace.
 	EagerForkCopy bool
 
+	// DontFork omits this mapping when the memory manager is forked.
+	DontFork bool
+
 	// If Sealed is true, the application may not unmap, remap, change the
 	// protections of, discard the contents of, madvise, or map over the
 	// mapping. Attempts to do so fail with EPERM. This is reserved for

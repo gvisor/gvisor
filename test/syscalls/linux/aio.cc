@@ -17,6 +17,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -34,6 +35,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "test/syscalls/linux/file_base.h"
 #include "test/util/cleanup.h"
@@ -120,6 +122,30 @@ class AIOTest : public FileTest {
  protected:
   aio_context_t ctx_;
 };
+
+TEST_F(AIOTest, ReservedEvents) {
+  constexpr char kAioNr[] = "/proc/sys/fs/aio-nr";
+  const std::string before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kAioNr));
+  Mapping output =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_READ, MAP_PRIVATE));
+  ASSERT_THAT(syscall(__NR_io_setup, 3, output.ptr()),
+              SyscallFailsWithErrno(EFAULT));
+
+  ASSERT_THAT(SetupContext(3), SyscallSucceeds());
+  int64_t initial, live;
+  ASSERT_TRUE(absl::SimpleAtoi(before, &initial));
+  ASSERT_TRUE(
+      absl::SimpleAtoi(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kAioNr)), &live));
+  EXPECT_GE(live, 3);
+  ASSERT_THAT(DestroyContext(), SyscallSucceeds());
+  ctx_ = 0;
+
+  // Native runners can share this system-wide counter with unrelated tests.
+  if (IsRunningOnGvisor()) {
+    EXPECT_EQ(live, initial + 3);
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kAioNr)), before);
+  }
+}
 
 TEST_F(AIOTest, ReadPartialFault) {
   ASSERT_THAT(SetupContext(128), SyscallSucceeds());
@@ -218,21 +244,35 @@ TEST_F(AIOTest, BasicWrite) {
     struct io_event io_events[0];
   };
 
-  // Setup a context that is 128 entries deep.
-  ASSERT_THAT(SetupContext(128), SyscallSucceeds());
+  // A direct reap must free the only request slot before the next submit.
+  ASSERT_THAT(SetupContext(1), SyscallSucceeds());
 
-  // Check that 'ctx_' points to a valid address. libaio uses it to check if
-  // aio implementation uses aio_ring. gVisor doesn't and returns all zeroes.
-  // Linux implements aio_ring, so skip the zeroes check.
-  //
-  // TODO(gvisor.dev/issue/204): Remove when gVisor implements aio_ring.
-  auto ring = reinterpret_cast<struct aio_ring*>(ctx_);
-  auto magic = IsRunningOnGvisor() ? 0 : AIO_RING_MAGIC;
-  EXPECT_EQ(ring->magic, magic);
+  auto* ring = reinterpret_cast<struct aio_ring*>(ctx_);
+  ASSERT_EQ(ring->magic, AIO_RING_MAGIC);
+  ASSERT_EQ(ring->header_length, sizeof(*ring));
+  ASSERT_GT(ring->nr, 1u);
 
   struct iocb cb = CreateCallback();
   struct iocb* cbs[1] = {&cb};
 
+  // Wait for publication via eventfd, then reap the first write directly.
+  const FileDescriptor notify(eventfd(0, EFD_CLOEXEC));
+  ASSERT_THAT(notify.get(), SyscallSucceeds());
+  cb.aio_flags = IOCB_FLAG_RESFD;
+  cb.aio_resfd = notify.get();
+  ASSERT_THAT(Submit(1, cbs), SyscallSucceedsWithValue(1));
+  eventfd_t count;
+  ASSERT_THAT(eventfd_read(notify.get(), &count), SyscallSucceeds());
+  ASSERT_EQ(count, 1);
+  const unsigned head = ring->head;
+  ASSERT_LT(head, ring->nr);
+  ASSERT_NE(head, __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE));
+  EXPECT_EQ(ring->io_events[head].data, cb.aio_data);
+  EXPECT_EQ(ring->io_events[head].res, strlen(kData));
+  __atomic_store_n(&ring->head, (head + 1) % ring->nr, __ATOMIC_RELEASE);
+
+  cb.aio_flags = 0;
+  cb.aio_data++;
   // Submit the request.
   ASSERT_THAT(Submit(1, cbs), SyscallSucceedsWithValue(1));
 
@@ -241,9 +281,11 @@ TEST_F(AIOTest, BasicWrite) {
   ASSERT_THAT(GetEvents(1, 1, events, nullptr), SyscallSucceedsWithValue(1));
 
   // Verify that it is as expected.
-  EXPECT_EQ(events[0].data, 0x123);
+  EXPECT_EQ(events[0].data, cb.aio_data);
   EXPECT_EQ(events[0].obj, reinterpret_cast<long>(&cb));
   EXPECT_EQ(events[0].res, strlen(kData));
+
+  ASSERT_THAT(GetEvents(0, 1, events, nullptr), SyscallSucceedsWithValue(0));
 
   // Verify that the file contains the contents.
   char verify_buf[sizeof(kData)] = {};
@@ -416,6 +458,29 @@ TEST_F(AIOTest, MremapExpansion) {
   // before it hits the VM_DONTEXPAND check in vma_to_resize(), so we should no
   // longer munmap it (another thread may have created a mapping there).
   dst.release();
+}
+
+TEST_F(AIOTest, ForkAdvice) {
+  ASSERT_THAT(SetupContext(128), SyscallSucceeds());
+  void* ring = reinterpret_cast<void*>(ctx_);
+  ASSERT_THAT(madvise(ring, kPageSize, MADV_DONTFORK), SyscallSucceeds());
+  const int ret = madvise(ring, kPageSize, MADV_DOFORK);
+  if (ret == 0 && !IsRunningOnGvisor()) {
+    GTEST_SKIP() << "Older Linux kernels allow MADV_DOFORK on AIO rings.";
+  }
+  ASSERT_THAT(ret, SyscallFailsWithErrno(EINVAL));
+  const pid_t child = fork();
+  ASSERT_THAT(child, SyscallSucceeds());
+  if (child == 0) {
+    const bool unmapped =
+        mprotect(ring, kPageSize, PROT_READ) == -1 && errno == ENOMEM;
+    _exit(unmapped ? 0 : 1);
+  }
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
 // Tests that AIO calls fail if context's address is inaccessible.
