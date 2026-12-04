@@ -42,3 +42,24 @@ files.
 Templates that share a directory with a Go package must not be Go
 source inputs to the standard Go tool. Generic templates use `.go.tmpl` names;
 rendered runtime templates are under `templates/`.
+
+## Consumer regression test
+
+Run:
+
+```sh
+tools/go_sources/netstack_test.sh
+```
+
+This creates a temporary consumer module, replaces `gvisor.dev/gvisor` with the
+current checkout, runs `go get -u ./...`, and builds and links the consumer for
+Linux amd64 and arm64 with cgo disabled. The consumer imports the selected
+netstack entry points. The test does not invoke Bazel or regenerate sources.
+It checks the source layout and transitive module updates that a normal Go
+consumer sees. It does not promise that all repository packages or Bazel-only
+tests work with the Go tool.
+
+The `netstack` job in `.github/workflows/go.yml` runs this test separately from
+the synthetic Go-branch tests. It requires network access because it tests the
+latest transitive module versions. The generated-file checks run in Bazel and
+do not update dependencies.

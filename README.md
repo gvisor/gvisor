@@ -136,14 +136,18 @@ bazelisk test --macos_sdk_version=$(xcrun --show-sdk-version) -- //tools/nogo/..
 
 ### Using `go get`
 
-This project uses [bazel][bazel] to build and manage dependencies. A synthetic
-`go` branch is maintained that is compatible with standard `go` tooling for
-convenience. This is useful for external packages and libraries that depend on
-gVisor subpackages (e.g. userspace networking via Netstack) to import gVisor Go
-code into their Go projects.
+This project uses [bazel][bazel] to build and manage dependencies. The selected
+[Netstack packages and their dependencies](tools/go_sources/README.md) include
+checked-in generated sources for standard Go builds on Linux amd64 and arm64.
+These packages can be imported from `master`, which `@latest` resolves:
 
-Select this branch explicitly with the `go` branch query. `@latest` resolves
-`master`, which requires Bazel and is not compatible with standard Go tooling:
+```sh
+go get gvisor.dev/gvisor/pkg/tcpip/transport/tcp@latest
+```
+
+Other gVisor packages may still require generated sources that are not checked
+in. A synthetic `go` branch contains exported sources for these packages. Select
+it explicitly with the `go` branch query:
 
 ```sh
 go get gvisor.dev/gvisor/pkg/tcpip/transport/tcp@go
