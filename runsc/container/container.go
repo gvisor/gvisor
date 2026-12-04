@@ -2616,10 +2616,8 @@ func (c *Container) setupCgroupForRoot(conf *config.Config, spec *specs.Spec, cp
 	if cpuLimits != nil {
 		res = cpuLimits.CreationResources(res)
 	}
-	var err error
-	parentCgroup, err = cgroupInstall(conf, parentCgroup, res)
-	if parentCgroup == nil || err != nil {
-		return nil, nil, err
+	if err := parentCgroup.Install(res); err != nil {
+		return nil, nil, fmt.Errorf("configuring cgroup: %w", err)
 	}
 	if !cgroup.IsOnlyV2() {
 		// A cgroup v1 devices controller cannot stop allowing all devices once
@@ -2665,31 +2663,11 @@ func (c *Container) setupCgroupForSubcontainer(conf *config.Config, spec *specs.
 	// does not create the directory) while keeping the existing cgroupfs
 	// behavior for v1 / non-systemd v2.
 	if err := cgroup.InstallSubcontainerCompatDir(cg, spec.Linux.Resources); err != nil {
-		return nil, handleCgroupInstallErr(conf, "subcontainer cgroup", err)
-	}
-	return cg, nil
-}
-
-// handleCgroupInstallErr maps an error from a cgroup install operation. In
-// rootless mode, permission errors and EROFS mean we lack permission to
-// configure cgroups, which is non-fatal: it logs and returns nil so the caller
-// proceeds without a cgroup. All other errors are wrapped with what.
-func handleCgroupInstallErr(conf *config.Config, what string, err error) error {
-	if (errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EROFS)) && conf.Rootless {
-		log.Warningf("Skipping %s configuration in rootless mode: %v", what, err)
-		return nil
-	}
-	return fmt.Errorf("configuring %s: %v", what, err)
-}
-
-// cgroupInstall creates cgroups dir structure and sets their respective
-// resources. In case of success, returns the cgroups instance and nil error.
-// For rootless, it's possible that cgroups operations fail, in this case the
-// error is suppressed and a nil cgroups instance is returned to indicate that
-// no cgroups was configured.
-func cgroupInstall(conf *config.Config, cg cgroup.Cgroup, res *specs.LinuxResources) (cgroup.Cgroup, error) {
-	if err := cg.Install(res); err != nil {
-		return nil, handleCgroupInstallErr(conf, "cgroup", err)
+		if conf.Rootless && (errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EROFS)) {
+			log.Warningf("SECURITY: Skipping subcontainer compatibility cgroup setup in rootless mode: %v", err)
+			return nil, nil
+		}
+		return nil, fmt.Errorf("configuring subcontainer cgroup: %w", err)
 	}
 	return cg, nil
 }

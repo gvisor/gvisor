@@ -669,9 +669,15 @@ func TestCgroupDevicesShared(t *testing.T) {
 	}
 }
 
-// TestCgroupDevicesAtCreate checks that the sandbox is confined once
-// `runsc create` returns, before the container can be started.
+// TestCgroupDevicesAtCreate checks the sandbox device policy and memory limit
+// once `runsc create` returns, before the container can be started.
 func TestCgroupDevicesAtCreate(t *testing.T) {
+	for _, policy := range []string{"enforce", "best-effort", "skip"} {
+		t.Run(policy, func(t *testing.T) { testCgroupDevicesAtCreate(t, policy) })
+	}
+}
+
+func testCgroupDevicesAtCreate(t *testing.T, policy string) {
 	conf := postureConfig(t)
 	runsc, err := dockerutil.RuntimePath()
 	if err != nil {
@@ -682,7 +688,10 @@ func TestCgroupDevicesAtCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanupRoot()
-	bundleDir, cleanupBundle, err := testutil.SetupBundleDir(testutil.NewSpecWithArgs("sleep", "1000"))
+	spec := testutil.NewSpecWithArgs("sleep", "1000")
+	memoryLimit := int64(256 << 20)
+	spec.Linux = &specs.Linux{Resources: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: &memoryLimit}}}
+	bundleDir, cleanupBundle, err := testutil.SetupBundleDir(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +707,7 @@ func TestCgroupDevicesAtCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stdio.Close()
-	create := exec.Command(runsc, "--root", rootDir, "--network=none", "--platform="+conf.Platform, "create", "--bundle", bundleDir, id)
+	create := exec.Command(runsc, "--root", rootDir, "--network=none", "--platform="+conf.Platform, "--device-cgroup="+policy, "create", "--bundle", bundleDir, id)
 	create.Stdin, create.Stdout, create.Stderr = stdio, stdio, stdio
 	if err := create.Run(); err != nil {
 		out, _ := os.ReadFile(stdio.Name())
@@ -715,12 +724,45 @@ func TestCgroupDevicesAtCreate(t *testing.T) {
 	if err := json.Unmarshal(out, &state); err != nil {
 		t.Fatalf("parsing %q: %v", out, err)
 	}
-	got, err := sandboxposture.DeviceCgroupOf(state.Pid, procPath())
-	if err != nil {
-		t.Fatalf("Sandbox after create, state %s: %v", out, err)
+	controller, file := "memory", "memory.limit_in_bytes"
+	if cgroup.IsOnlyV2() {
+		controller, file = "", "memory.max"
 	}
-	if got != sandboxposture.DeviceCgroupConfined {
-		t.Errorf("Sandbox %d after create: device cgroup is %s, want %s", state.Pid, got, sandboxposture.DeviceCgroupConfined)
+	dir, err := pidCgroupPath(state.Pid, controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit, err := os.ReadFile(filepath.Join(dir, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(limit)), strconv.FormatInt(memoryLimit, 10); got != want {
+		t.Errorf("%s = %q, want %q", file, got, want)
+	}
+	if cgroup.IsOnlyV2() {
+		cgDir, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cgDir.Close()
+		// Query this cgroup directly. Ancestors can impose device restrictions
+		// even when runsc skips installing its own filter.
+		result, err := link.QueryPrograms(link.QueryOptions{Target: int(cgDir.Fd()), Attach: ebpf.AttachCGroupDevice})
+		if err != nil {
+			t.Fatalf("querying device filters: %v", err)
+		}
+		if got, want := len(result.Programs) != 0, policy != "skip"; got != want {
+			t.Errorf("attached device filter: got %t, want %t", got, want)
+		}
+	}
+	if policy != "skip" {
+		got, err := sandboxposture.DeviceCgroupOf(state.Pid, procPath())
+		if err != nil {
+			t.Fatalf("Sandbox after create, state %s: %v", out, err)
+		}
+		if got != sandboxposture.DeviceCgroupConfined {
+			t.Errorf("Sandbox %d after create: device cgroup is %s, want %s", state.Pid, got, sandboxposture.DeviceCgroupConfined)
+		}
 	}
 	checkCgroupNamespaceRoot(t, "Sandbox", state.Pid)
 }

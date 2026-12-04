@@ -50,7 +50,8 @@ standard "rootful" code paths.
 *   Save/restore functionality is not supported.
 *   gVisor's Netstack is not supported, meaning you have to use the host network
     for external connectivity.
-*   Configuration errors related to cgroups are ignored.
+*   To run without a writable cgroup, set `--ignore-cgroups`. For delegated
+    cgroups, see [Host device restrictions](#host-device-restrictions).
 
 ### Method 2: Caller-Configured Userns (Docker / Podman)
 
@@ -79,6 +80,19 @@ non-root user and explicitly specify the user namespace mappings within the OCI
 *   Like `rootlesskit`, `runsc` will attempt to invoke `SETUID` binaries like
     `newuidmap(1)` to set up the multi-user namespace mappings.
 *   This method currently lacks support for network namespacing.
+
+## Host device restrictions
+
+On cgroup v2, a rootless runtime may have permission to set memory and CPU
+limits but lack permission to install a device filter. By default, `runsc`
+refuses to start if it cannot install the filter. With
+`--device-cgroup=best-effort`, the sandbox can keep its resource limits and
+start without the filter. This weakens isolation because the sandbox and gofer
+may be able to access more host devices. Running rootful with the filter
+enforced provides stronger device isolation.
+
+For containerd, set `device-cgroup = "best-effort"` under `[runsc_config]` in
+the [runsc shim configuration](/docs/user_guide/containerd/configuration/).
 
 ## Advanced: Running in Strict, Unprivileged Environments (No `setuid`)
 
