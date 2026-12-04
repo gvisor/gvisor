@@ -2695,6 +2695,11 @@ func (p *protocol) Close() {
 	p.multicastRouteTable.Close()
 }
 
+// Restore restarts fragment expiration after the stack has restored its routes.
+func (p *protocol) Restore() {
+	p.fragmentation.RestartReleaseJob()
+}
+
 func validateUnicastSourceAndMulticastDestination(addresses stack.UnicastSourceAndMulticastDestination) tcpip.Error {
 	if !header.IsV6UnicastAddress(addresses.Source) || header.IsV6LinkLocalUnicastAddress(addresses.Source) {
 		return &tcpip.ErrBadAddress{}
