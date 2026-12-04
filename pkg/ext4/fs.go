@@ -249,6 +249,14 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 			return nil, err
 		}
 
+		// Reclaim any open-unlinked inodes recorded on s_last_orphan before crash.
+		if img.sb.LastOrphan != 0 && !opts.SkipOrphanRecovery {
+			recovered, err := img.recoverOrphansLocked()
+			if err != nil {
+				return nil, fmt.Errorf("orphan recovery failed: %w", err)
+			}
+			img.recoveredOrphans = recovered
+		}
 
 		if img.commitMode == CommitModeBatched && img.journal != nil && opts.CommitInterval > 0 {
 			stopCh := make(chan struct{})
