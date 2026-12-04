@@ -172,16 +172,26 @@ func MakeDeviceRemapping(oldIDs, newIDs []DeviceRemapID) (*DeviceRemapping, erro
 	return dr, nil
 }
 
-// beforeSave is invoked by stateify.
-func (nvp *nvproxy) beforeSave() {
+// checkRestorable verifies that all tracked RM objects can be restored.
+//
+// Preconditions: The sandbox is paused.
+func (nvp *nvproxy) checkRestorable() error {
 	// No need to hold any locks since the sandbox is paused.
 	// This avoids lock inversion between nvp.clientsMu and rootClient.objsMu.
 	for _, client := range nvp.clients {
 		for _, obj := range client.resources {
 			if _, ok := obj.impl.(restorableObjectImpl); !ok {
-				panic(fmt.Sprintf("nvproxy: object handle %v:%v (class %v, type %T) is not restorable", client.handle, obj.handle, obj.class, obj.impl))
+				return fmt.Errorf("nvproxy: object handle %v:%v (class %v, type %T) is not restorable", client.handle, obj.handle, obj.class, obj.impl)
 			}
 		}
+	}
+	return nil
+}
+
+// beforeSave is invoked by stateify.
+func (nvp *nvproxy) beforeSave() {
+	if err := nvp.checkRestorable(); err != nil {
+		panic(err.Error())
 	}
 }
 

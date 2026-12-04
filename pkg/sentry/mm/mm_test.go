@@ -892,6 +892,46 @@ func TestForkCopyFailure(t *testing.T) {
 	}
 }
 
+// TestDontForkMMapOpt checks that MMapOpts.DontFork omits the VMA on Fork.
+func TestDontForkMMapOpt(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	// Map one DontFork page and write a known pattern into the parent.
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+		DontFork: true,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	want := bytes.Repeat([]byte{'D'}, pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, want, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+
+	// Fork and verify the child lacks the mapping while the parent retains it.
+	mm2, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork got err %v want nil", err)
+	}
+	defer mm2.DecUsers(ctx)
+	if _, err := mm2.CopyIn(ctx, addr, make([]byte, 8), usermem.IOOpts{}); err != linuxerr.EFAULT {
+		t.Errorf("child CopyIn got err %v want EFAULT", err)
+	}
+	got := make([]byte, pageSizeInt)
+	if _, err := mm.CopyIn(ctx, addr, got, usermem.IOOpts{}); err != nil {
+		t.Fatalf("parent CopyIn got err %v want nil", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("parent data mismatch: got %q..., want %q...", got[:4], want[:4])
+	}
+}
+
 // TestEagerForkCopy tests that Fork gives the child a copy of pages in
 // EagerForkCopy mappings immediately, so that later writes by the parent do
 // not break COW, replacing the pages mapped by the parent.

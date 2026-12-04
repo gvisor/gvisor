@@ -15,6 +15,8 @@
 package nvproxy
 
 import (
+	"errors"
+
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
@@ -28,8 +30,24 @@ import (
 func (fd *uvmFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
 	// UVM_VALIDATE_VA_RANGE, and probably other ioctls, expect that
 	// application mmaps of /dev/nvidia-uvm are immediately visible to the
-	// driver.
+	// driver. Set DontFork to match VM_DONTCOPY.
+	// Ref: kernel-open/nvidia-uvm/uvm.c:uvm_mmap().
+	opts.DontFork = true
 	return vfs.GenericProxyDeviceConfigureMMap(&fd.vfsfd, fd, opts)
+}
+
+// AddMapping implements memmap.Mappable.AddMapping.
+func (fd *uvmFD) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
+	return nil
+}
+
+// RemoveMapping implements memmap.Mappable.RemoveMapping.
+func (fd *uvmFD) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
+}
+
+// CopyMapping implements memmap.Mappable.CopyMapping.
+func (fd *uvmFD) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, dstAR hostarch.AddrRange, offset uint64, writable bool) error {
+	return nil
 }
 
 // Translate implements memmap.Mappable.Translate.
@@ -42,6 +60,15 @@ func (fd *uvmFD) Translate(ctx context.Context, required, optional memmap.Mappab
 			Perms:  hostarch.AnyAccess,
 		},
 	}, nil
+}
+
+// InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
+func (fd *uvmFD) InvalidateUnsavable(ctx context.Context) error {
+	// UVM mappings cannot be invalidated without destroying managed memory
+	// (kernel-open/nvidia-uvm/uvm.c:uvm_vm_close_managed() ->
+	// uvm_va_range.c:uvm_va_range_destroy_managed()), nor restored on a
+	// fresh uninitialized UVM FD (uvm.c:uvm_open(), uvm_mmap()).
+	return errors.New("nvproxy UVM mappings are not savable")
 }
 
 // uvmFDMemmapFile implements fsutil.MmapFile by extending
