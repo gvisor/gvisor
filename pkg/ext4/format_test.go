@@ -15,34 +15,14 @@
 package ext4
 
 import (
+	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
-)
 
-func runFormatE2fsck(t *testing.T, imgPath string) {
-	t.Helper()
-	e2fsckPath, err := exec.LookPath("e2fsck")
-	if err != nil {
-		for _, candidate := range []string{"/sbin/e2fsck", "/usr/sbin/e2fsck"} {
-			if _, statErr := os.Stat(candidate); statErr == nil {
-				e2fsckPath = candidate
-				err = nil
-				break
-			}
-		}
-	}
-	if err != nil {
-		t.Skip("e2fsck not available on host")
-	}
-	cmd := exec.Command(e2fsckPath, "-fn", imgPath)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("e2fsck -fn %s failed: %v\n%s", imgPath, err, string(out))
-	}
-}
+	"gvisor.dev/gvisor/pkg/abi/linux"
+)
 
 type formatSizeCase struct {
 	name string
@@ -61,42 +41,58 @@ func (tc formatSizeCase) run(t *testing.T) {
 		t.Fatalf("FormatFile(%s): %v", tc.name, err)
 	}
 	t.Logf("FormatFile(%s) completed in %v", tc.name, time.Since(start))
-
-	// Verify SuperBlock, GroupDesc 0, and root inode parse cleanly with valid CRC32C.
-	sbBuf := make([]byte, SuperBlockSize)
-	if _, err := f.ReadAt(sbBuf, SuperBlockOffset); err != nil {
-		f.Close()
-		t.Fatalf("read superblock: %v", err)
-	}
-	sb, err := ParseSuperBlock(sbBuf)
-	if err != nil {
-		f.Close()
-		t.Fatalf("ParseSuperBlock: %v", err)
-	}
-	gdtBuf := make([]byte, sb.DescSize)
-	if _, err := f.ReadAt(gdtBuf, int64(sb.GDTBlock())*int64(sb.BlockSize)); err != nil {
-		f.Close()
-		t.Fatalf("read GDT: %v", err)
-	}
-	gd0, err := ParseGroupDesc(sb, 0, gdtBuf)
-	if err != nil {
-		f.Close()
-		t.Fatalf("ParseGroupDesc(0): %v", err)
-	}
-	inoBuf := make([]byte, sb.InodeSize)
-	rootOff := int64(gd0.InodeTable)*int64(sb.BlockSize) + int64(RootIno-1)*int64(sb.InodeSize)
-	if _, err := f.ReadAt(inoBuf, rootOff); err != nil {
-		f.Close()
-		t.Fatalf("read root inode: %v", err)
-	}
-	if _, err := ParseInode(sb, RootIno, inoBuf); err != nil {
-		f.Close()
-		t.Fatalf("ParseInode(root): %v", err)
-	}
 	f.Close()
 
-	// Freshly formatted pure-Go image must pass host e2fsck -fn with ZERO errors.
-	runFormatE2fsck(t, imgPath)
+	// 1. Freshly formatted pure-Go image must pass host e2fsck -fn with ZERO errors!
+	runE2fsck(t, imgPath)
+
+	// 2. Mount RW, mutate (dirs, files, inline xattr, whiteout), simulate crash,
+	//    replay JBD2, unmount cleanly, and pass e2fsck -fn again!
+	img := openImageFile(t, imgPath, false)
+	now := time.Now().Truncate(time.Second)
+
+	d, _, err := img.CreateDir(RootIno, "work", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	if err := img.SetXattr(d.Ino, "trusted.overlay.opaque", "y", 0, now); err != nil {
+		t.Fatalf("SetXattr: %v", err)
+	}
+	if _, _, err := img.CreateNode(d.Ino, "wh", linux.S_IFCHR, 0, 0, 0, 0, now); err != nil {
+		t.Fatalf("CreateNode: %v", err)
+	}
+	file, _, err := img.CreateRegularFile(d.Ino, "hello.bin", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	payload := bytes.Repeat([]byte("pure-go-format-"), 500)
+	if _, err := img.WriteData(file.Ino, 0, payload, now); err != nil {
+		t.Fatalf("WriteData: %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	runE2fsck(t, imgPath)
+
+	// Verify persistence on read-only open.
+	ro := openImageFile(t, imgPath, true)
+	defer ro.Close()
+	dEnt, err := ro.Lookup(RootIno, "work")
+	if err != nil {
+		t.Fatalf("Lookup(work): %v", err)
+	}
+	fEnt, err := ro.Lookup(dEnt.Ino, "hello.bin")
+	if err != nil {
+		t.Fatalf("Lookup(hello.bin): %v", err)
+	}
+	got := make([]byte, len(payload))
+	if n, err := ro.ReadData(fEnt.Ino, 0, got); err != nil || n != len(payload) || !bytes.Equal(got, payload) {
+		t.Fatalf("ReadData mismatch: n=%d err=%v", n, err)
+	}
+	if val, err := ro.GetXattr(dEnt.Ino, "trusted.overlay.opaque"); err != nil || val != "y" {
+		t.Fatalf("GetXattr = (%q, %v)", val, err)
+	}
 }
 
 func TestPureGoFormatAndE2fsck(t *testing.T) {

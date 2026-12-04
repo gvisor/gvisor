@@ -229,6 +229,9 @@ func (img *Image) truncateExtentNodeLocked(di *DiskInode, blk uint64, buf []byte
 
 // +checklocks:img.mu
 func (img *Image) freeInodeBlocksLocked(di *DiskInode) error {
+	if err := img.freeExternalXattrBlockLocked(di); err != nil {
+		return err
+	}
 	if !di.UsesExtents() {
 		return nil
 	}
