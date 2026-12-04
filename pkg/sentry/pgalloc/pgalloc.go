@@ -207,6 +207,10 @@ type MemoryFile struct {
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
 
+	// asyncReadRefs tracks background reads with temporary references.
+	// Wait only after AwaitLoadAll succeeds, when new reads cannot start.
+	asyncReadRefs sync.WaitGroup
+
 	// file is the backing file. The file pointer is immutable.
 	file *os.File
 
@@ -1101,21 +1105,43 @@ func tryPopulate(b safemem.Block) bool {
 	return tryPopulateMlock(b)
 }
 
-// Decommit uncommits the given pages, causing them to become zeroed.
+// Decommit attempts to uncommit the given pages in place, causing them to
+// become zeroed. During normal checkpoint loading, if an in-flight read or
+// decommit of an unloaded page overlaps fr, Decommit returns false without
+// changing fr or its loading state.
+// The caller must then invalidate its mappings and drop its references to fr,
+// while ensuring that every in-flight read retains an independent reference.
+// Background reads hold temporary references for this purpose. Awaited reads
+// require an independent reference held by a waiter. An in-progress decommit
+// retains its caller's reference until it returns.
+// Otherwise Decommit returns true. If loading failed, unloaded pages remain
+// inaccessible even after Decommit returns.
 //
 // Preconditions:
 //   - fr.Start and fr.End must be page-aligned.
 //   - fr.Length() > 0.
 //   - At least one reference must be held on all pages in fr.
-func (f *MemoryFile) Decommit(fr memmap.FileRange) {
+func (f *MemoryFile) Decommit(fr memmap.FileRange) bool {
+	return f.decommit(fr, f.decommitOrManuallyZero)
+}
+
+func (f *MemoryFile) decommit(fr memmap.FileRange, zero func(memmap.FileRange)) bool {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
-	f.decommitOrManuallyZero(fr)
+	amfl := f.asyncPageLoad.Load()
+	var decommitting bool
+	if amfl != nil {
+		var ok bool
+		decommitting, ok = amfl.beginDecommit(fr)
+		if !ok {
+			return false
+		}
+	}
+	zero(fr)
 
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.memAcct.MutateFullRange(fr, func(maseg memAcctIterator) bool {
 		ma := maseg.ValuePtr()
 		if ma.knownCommitted {
@@ -1131,6 +1157,12 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 		ma.commitSeq = f.commitSeq
 		return true
 	})
+	f.mu.Unlock()
+
+	if decommitting {
+		amfl.completeDecommit(fr)
+	}
+	return true
 }
 
 func (f *MemoryFile) commitFile(fr memmap.FileRange) error {
@@ -1312,9 +1344,8 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 	}
 
 	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	haveWaste := false
+	var amflToFinish *asyncMemoryFileLoad
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unwaste := &f.unwasteSmall
 		unfree := &f.unfreeSmall
@@ -1345,8 +1376,9 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 					return true
 				})
 				// Cancel any pending async load on waste pages.
-				if apl := f.asyncPageLoad.Load(); apl != nil {
-					apl.cancelWasteLoad(wasteFR)
+				// apl.f is f, whose mu is held throughout the mutation.
+				if apl := f.asyncPageLoad.Load(); apl != nil && apl.cancelWasteLoad(wasteFR) { // +checklocksignore
+					amflToFinish = apl
 				}
 			}
 			return true
@@ -1354,11 +1386,16 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 		return true
 	})
 
-	// Wake the releaser if we marked any pages as waste. Leave this until just
-	// before unlocking f.mu.
+	// Wake the releaser if we marked any pages as waste.
 	if haveWaste && !f.haveWaste {
 		f.haveWaste = true
 		f.releaseCond.Signal()
+	}
+	f.mu.Unlock()
+
+	// finish takes amflsMu, which precedes f.mu in the lock order.
+	if amflToFinish != nil {
+		amflToFinish.finish()
 	}
 }
 
