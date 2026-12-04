@@ -129,6 +129,9 @@ type Image struct {
 	// +checklocks:mu
 	activeTxGroupSnaps map[uint32]GroupDesc // lazy per-group snapshots for op rollback
 	// +checklocks:mu
+	journal *jbd2Journal
+	replayedTxs int
+	// +checklocks:mu
 	closed bool
 }
 
@@ -165,6 +168,52 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 		groupInodeHint:     make([]uint32, sb.GroupCount),
 		bufCache:           newMetaBufferCache(opts.BufferCacheBlocks, sb.BlockSize),
 		scratchBlk:         make([]byte, sb.BlockSize),
+	}
+
+	img.mu.Lock()
+	defer img.mu.Unlock()
+
+	// Handle JBD2 journal loading & crash recovery.
+	if sb.FeatureCompat&CompatHasJournal != 0 {
+		if opts.ReadOnly {
+			if sb.FeatureIncompat&IncompatRecover != 0 {
+				return nil, fmt.Errorf("dirty journal (INCOMPAT_RECOVER) requires rw mount for replay: %w", linuxerr.EROFS)
+			}
+		} else {
+			j, err := img.loadJournalLocked()
+			if err != nil {
+				return nil, err
+			}
+			replayed, err := img.replayJournalLocked(j)
+			if err != nil {
+				return nil, fmt.Errorf("jbd2 replay failed: %w", err)
+			}
+			img.replayedTxs = replayed
+			if replayed > 0 {
+				img.bufCache.clear()
+				sb, groups, err = loadSuperAndGroups(dev, opts.ReadOnly)
+				if err != nil {
+					return nil, fmt.Errorf("reloading superblock after jbd2 replay: %w", err)
+				}
+				img.sb = sb
+				img.groups = groups
+				img.groupBlockHint = make([]uint32, sb.GroupCount)
+				img.groupInodeHint = make([]uint32, sb.GroupCount)
+			}
+			if err := img.enableJournalForRWLocked(j); err != nil {
+				return nil, err
+			}
+			img.journal = j
+			maxLog := int(j.sb.maxLen - j.sb.first)
+			maxCap := max(maxLog/4, 1)
+			if img.maxBatchBlocks <= 0 {
+				img.maxBatchBlocks = min(maxCap, 256)
+			} else if img.maxBatchBlocks > maxCap {
+				img.maxBatchBlocks = maxCap
+			}
+		}
+	} else if sb.FeatureIncompat&IncompatRecover != 0 {
+		return nil, errInvalid("INCOMPAT_RECOVER set without COMPAT_HAS_JOURNAL")
 	}
 
 	return img, nil

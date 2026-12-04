@@ -17,6 +17,7 @@ go_library(
         "fs.go",
         "inode_layout.go",
         "jbd2_layout.go",
+        "jbd2_replay.go",
         "superblock.go",
         "tx.go",
         "wire.go",
