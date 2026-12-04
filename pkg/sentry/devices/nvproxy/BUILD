@@ -42,6 +42,8 @@ go_template_instance(
 go_library(
     name = "nvproxy",
     srcs = [
+        "drm.go",
+        "drm_unsafe.go",
         "fds_mutex.go",
         "frontend.go",
         "frontend_mmap.go",
@@ -49,6 +51,7 @@ go_library(
         "frontend_mmap_unsafe.go",
         "frontend_unsafe.go",
         "handlers.go",
+        "modeset.go",
         "nvproxy.go",
         "nvproxy_unsafe.go",
         "object.go",
@@ -98,17 +101,32 @@ go_library(
         "//pkg/usermem",
         "//pkg/waiter",
         "@org_golang_x_sys//unix:go_default_library",
+        "@org_golang_x_time//rate:go_default_library",
     ],
 )
 
 go_test(
     name = "nvproxy_test",
-    srcs = ["nvproxy_test.go"],
+    srcs = [
+        "drm_test.go",
+        "modeset_test.go",
+        "nvproxy_test.go",
+    ],
     embed = [":nvproxy"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
         "//pkg/seccomp",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/contexttest",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/vfs",
+        "//pkg/usermem",
+        "//pkg/waiter",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

@@ -93,6 +93,88 @@ func TestSandboxDeviceRules(t *testing.T) {
 	}
 }
 
+// TestRenderNodeCgroupRulesFollowTheSpecNumber checks that with display the
+// sandbox cgroup allows the DRM character devices in the spec whose numbers
+// can be render nodes by the spec's device numbers, which name the host
+// devices whatever their paths in the container, and not the host device at
+// the container path. Other DRM devices get the rule of the host device at
+// their container path, as devices that nvproxy does not serve do. The host
+// has /dev/zero, character device 1 5.
+func TestRenderNodeCgroupRulesFollowTheSpecNumber(t *testing.T) {
+	renderNode := cgroup.DeviceRule{Type: "c", Major: 226, Minor: 128, Access: "rw"}
+	zero := cgroup.DeviceRule{Type: "c", Major: 1, Minor: 5, Access: "rw"}
+	for _, c := range []struct {
+		name    string
+		caps    string
+		path    string
+		typ     string
+		minor   int64
+		want    []cgroup.DeviceRule
+		notWant []cgroup.DeviceRule
+	}{
+		{name: "host renderD128 at renderD129 in the container", caps: "all,display", path: "/dev/dri/renderD129", typ: "c", minor: 128, want: []cgroup.DeviceRule{renderNode}},
+		{name: "host renderD128 at /dev/zero in the container", caps: "all,display", path: "/dev/zero", typ: "c", minor: 128, want: []cgroup.DeviceRule{renderNode}, notWant: []cgroup.DeviceRule{zero}},
+		{name: "unbuffered character device", caps: "all,display", path: "/dev/zero", typ: "u", minor: 128, want: []cgroup.DeviceRule{renderNode}, notWant: []cgroup.DeviceRule{zero}},
+		{name: "primary node", caps: "all,display", path: "/dev/zero", typ: "c", minor: 0, want: []cgroup.DeviceRule{zero}, notWant: []cgroup.DeviceRule{{Type: "c", Major: 226, Minor: 0, Access: "rw"}}},
+		{name: "minor number beyond the DRM character device", caps: "all,display", path: "/dev/zero", typ: "c", minor: 300, want: []cgroup.DeviceRule{zero}, notWant: []cgroup.DeviceRule{{Type: "c", Major: 226, Minor: 300, Access: "rw"}}},
+		{name: "without display", caps: "all", path: "/dev/zero", typ: "c", minor: 128, want: []cgroup.DeviceRule{zero}, notWant: []cgroup.DeviceRule{renderNode}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			conf.CharacterDevicePolicy = config.CharDevPassthrough
+			conf.NVProxy = true
+			conf.NVProxyAllowedDriverCapabilities = c.caps
+			spec := &specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: c.path, Type: c.typ, Major: 226, Minor: c.minor},
+			}}}
+			rules, err := sandboxDeviceRulesWithRenderNodeCheck(conf, spec, func(major, minor int64) bool { return true })
+			if err != nil {
+				t.Fatalf("sandboxDeviceRulesWithRenderNodeCheck() failed: %v", err)
+			}
+			for _, r := range c.want {
+				if !slices.Contains(rules, r) {
+					t.Errorf("sandboxDeviceRules() = %v, want it to contain %v", rules, r)
+				}
+			}
+			for _, r := range c.notWant {
+				if slices.Contains(rules, r) {
+					t.Errorf("sandboxDeviceRules() = %v, want it not to contain %v", rules, r)
+				}
+			}
+		})
+	}
+}
+
+// TestRenderNodeCgroupRulesWithCreateContainerHook checks that a
+// CreateContainer hook retains host-path access when a verified render node
+// also needs its canonical rule.
+func TestRenderNodeCgroupRulesWithCreateContainerHook(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.CharacterDevicePolicy = config.CharDevEmulatedOnly
+	conf.NVProxy = true
+	conf.NVProxyAllowedDriverCapabilities = "display"
+	spec := &specs.Spec{
+		Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+			{Path: "/dev/zero", Type: "c", Major: 226, Minor: 128},
+		}},
+		Hooks: &specs.Hooks{CreateContainer: []specs.Hook{{Path: "/bin/true"}}},
+	}
+	rules, err := sandboxDeviceRulesWithRenderNodeCheck(conf, spec, func(major, minor int64) bool {
+		return major == 226 && minor == 128
+	})
+	if err != nil {
+		t.Fatalf("sandboxDeviceRulesWithRenderNodeCheck() failed: %v", err)
+	}
+	for _, want := range []cgroup.DeviceRule{
+		{Type: "c", Major: 226, Minor: 128, Access: "rw"},
+		{Type: "c", Major: 1, Minor: 5, Access: "rw"},
+	} {
+		if !slices.Contains(rules, want) {
+			t.Errorf("sandboxDeviceRulesWithRenderNodeCheck() = %v, want it to contain %v", rules, want)
+		}
+	}
+}
+
 func TestSpecDeviceFilter(t *testing.T) {
 	char := func(path string) specs.LinuxDevice {
 		return specs.LinuxDevice{Path: path, Type: "c"}
@@ -149,6 +231,143 @@ func TestSpecDeviceFilter(t *testing.T) {
 			filter := newSpecDeviceFilter(conf, spec)
 			if got := filter.needsHostAccess(&tc.dev); got != tc.want {
 				t.Errorf("needsHostAccess(%+v) = %t, want %t", tc.dev, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDeviceGoferForRenderNode checks that a container whose spec maps a DRM
+// character device with a render node's minor number with display gets a dev
+// gofer connection, through which the sentry opens the host render node, even
+// without any other GPU request. Other DRM devices get none, since the dev
+// gofer serves no node for them.
+func TestDeviceGoferForRenderNode(t *testing.T) {
+	renderNode := specs.LinuxDevice{Path: "/dev/dri/renderD128", Type: "c", Major: 226, Minor: 128}
+	movedRenderNode := specs.LinuxDevice{Path: "/dev/gpu/render", Type: "c", Major: 226, Minor: 128}
+	unbufferedRenderNode := specs.LinuxDevice{Path: "/dev/dri/renderD128", Type: "u", Major: 226, Minor: 128}
+	lastRenderNode := specs.LinuxDevice{Path: "/dev/dri/renderD255", Type: "c", Major: 226, Minor: 255}
+	primaryNode := specs.LinuxDevice{Path: "/dev/dri/card0", Type: "c", Major: 226, Minor: 0}
+	controlNodeMinor := specs.LinuxDevice{Path: "/dev/dri/renderD127", Type: "c", Major: 226, Minor: 127}
+	beyondDRM := specs.LinuxDevice{Path: "/dev/dri/renderD300", Type: "c", Major: 226, Minor: 300}
+	blockDevice := specs.LinuxDevice{Path: "/dev/dri/renderD128", Type: "b", Major: 226, Minor: 128}
+	zero := specs.LinuxDevice{Path: "/dev/zero", Type: "c", Major: 1, Minor: 5}
+	for _, c := range []struct {
+		name    string
+		nvproxy bool
+		caps    string
+		devs    []specs.LinuxDevice
+		want    bool
+	}{
+		{name: "render node with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{renderNode}, want: true},
+		{name: "render node at another path with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{movedRenderNode}, want: true},
+		{name: "render node without display", nvproxy: true, caps: "graphics", devs: []specs.LinuxDevice{renderNode}, want: false},
+		{name: "render node without nvproxy", nvproxy: false, caps: "graphics,display", devs: []specs.LinuxDevice{renderNode}, want: false},
+		{name: "no DRM device with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{zero}, want: false},
+		{name: "unbuffered render node with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{unbufferedRenderNode}, want: true},
+		{name: "largest render node minor with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{lastRenderNode}, want: true},
+		{name: "primary node with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{primaryNode}, want: false},
+		{name: "minor below the render nodes with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{controlNodeMinor}, want: false},
+		{name: "minor beyond the DRM character device with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{beyondDRM}, want: false},
+		{name: "block device with a DRM number with display", nvproxy: true, caps: "graphics,display", devs: []specs.LinuxDevice{blockDevice}, want: false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			conf.NVProxy = c.nvproxy
+			conf.NVProxyAllowedDriverCapabilities = c.caps
+			spec := &specs.Spec{Linux: &specs.Linux{Devices: c.devs}}
+			if got := shouldCreateDeviceGoferWithRenderNodeCheck(spec, conf, func(major, minor int64) bool { return true }); got != c.want {
+				t.Errorf("shouldCreateDeviceGoferWithRenderNodeCheck() = %t, want %t", got, c.want)
+			}
+		})
+	}
+}
+
+// TestRenderNodeParentDecisionsRequireNvidiaDriver checks that the sandbox
+// cgroup and dev gofer use verified NVIDIA render nodes. Other drivers follow
+// the configured character device policy, including the default emulated-only
+// policy.
+func TestRenderNodeParentDecisionsRequireNvidiaDriver(t *testing.T) {
+	renderNode := func(path string, minor int64) specs.LinuxDevice {
+		return specs.LinuxDevice{Path: path, Type: "c", Major: 226, Minor: minor}
+	}
+	renderRule := func(minor int64) cgroup.DeviceRule {
+		return cgroup.DeviceRule{Type: "c", Major: 226, Minor: minor, Access: "rw"}
+	}
+	zeroRule := cgroup.DeviceRule{Type: "c", Major: 1, Minor: 5, Access: "rw"}
+	for _, c := range []struct {
+		name         string
+		policy       config.CharacterDevicePolicy
+		caps         string
+		devs         []specs.LinuxDevice
+		nvidiaMinors []int64
+		want         []cgroup.DeviceRule
+		wantGofer    bool
+	}{
+		{
+			name:         "mixed drivers with the default policy",
+			policy:       config.CharDevEmulatedOnly,
+			caps:         "graphics,display",
+			devs:         []specs.LinuxDevice{renderNode("/dev/gpu0", 128), renderNode("/dev/gpu1", 129)},
+			nvidiaMinors: []int64{128},
+			want:         []cgroup.DeviceRule{renderRule(128)},
+			wantGofer:    true,
+		},
+		{
+			name:      "Intel with the default policy",
+			policy:    config.CharDevEmulatedOnly,
+			caps:      "graphics,display",
+			devs:      []specs.LinuxDevice{renderNode("/dev/dri/renderD128", 128)},
+			wantGofer: false,
+		},
+		{
+			name:         "NVIDIA with the default policy",
+			policy:       config.CharDevEmulatedOnly,
+			caps:         "graphics,display",
+			devs:         []specs.LinuxDevice{renderNode("/dev/gpu0", 128)},
+			nvidiaMinors: []int64{128},
+			want:         []cgroup.DeviceRule{renderRule(128)},
+			wantGofer:    true,
+		},
+		{
+			name:      "Intel follows passthrough policy",
+			policy:    config.CharDevPassthrough,
+			caps:      "graphics,display",
+			devs:      []specs.LinuxDevice{renderNode("/dev/zero", 128)},
+			want:      []cgroup.DeviceRule{zeroRule},
+			wantGofer: false,
+		},
+		{
+			name:         "mixed drivers without display",
+			policy:       config.CharDevEmulatedOnly,
+			caps:         "graphics",
+			devs:         []specs.LinuxDevice{renderNode("/dev/gpu0", 128), renderNode("/dev/gpu1", 129)},
+			nvidiaMinors: []int64{128},
+			wantGofer:    false,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			conf.CharacterDevicePolicy = c.policy
+			conf.NVProxy = true
+			conf.NVProxyAllowedDriverCapabilities = c.caps
+			spec := &specs.Spec{Linux: &specs.Linux{Devices: c.devs}}
+			isNvidia := func(major, minor int64) bool {
+				return major == 226 && slices.Contains(c.nvidiaMinors, minor)
+			}
+			rules, err := sandboxDeviceRulesWithRenderNodeCheck(conf, spec, isNvidia)
+			if err != nil {
+				t.Fatalf("sandboxDeviceRulesWithRenderNodeCheck() failed: %v", err)
+			}
+			base, err := sandboxDeviceRulesWithRenderNodeCheck(conf, &specs.Spec{}, isNvidia)
+			if err != nil {
+				t.Fatalf("sandboxDeviceRulesWithRenderNodeCheck() for an empty spec failed: %v", err)
+			}
+			want := append(slices.Clone(base), c.want...)
+			if !slices.Equal(rules, want) {
+				t.Errorf("sandboxDeviceRulesWithRenderNodeCheck() = %v, want %v", rules, want)
+			}
+			if got := shouldCreateDeviceGoferWithRenderNodeCheck(spec, conf, isNvidia); got != c.wantGofer {
+				t.Errorf("shouldCreateDeviceGoferWithRenderNodeCheck() = %t, want %t", got, c.wantGofer)
 			}
 		})
 	}
