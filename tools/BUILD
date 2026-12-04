@@ -13,6 +13,13 @@ bool_setting(
     visibility = ["//:sandbox"],
 )
 
+# Build the C++ binaries of syscall tests with Clang and the KCFI sanitizer.
+bool_flag(
+    name = "kcfi",
+    build_setting_default = False,
+    visibility = ["//:sandbox"],
+)
+
 config_setting(
     name = "debug",
     values = {"compilation_mode": "dbg"},
