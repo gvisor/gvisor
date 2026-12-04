@@ -1,6 +1,7 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
 load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
+load("//tools/go_sources:defs.bzl", "go_generated_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -244,4 +245,29 @@ go_test(
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],
+)
+
+go_generated_sources(
+    name = "update_generated_sources",
+    files = {
+        "zz_generated_accept_mutex.go": ":accept_mutex",
+        "zz_generated_dispatcher_mutex.go": ":dispatcher_mutex",
+        "zz_generated_ep_queue_mutex.go": ":ep_queue_mutex",
+        "zz_generated_forwarder_mutex.go": ":forwarder_mutex",
+        "zz_generated_forwarder_request_mutex.go": ":forwarder_request_mutex",
+        "zz_generated_hasher_mutex.go": ":hasher_mutex",
+        "zz_generated_keepalive_mutex.go": ":keepalive_mutex",
+        "zz_generated_last_error_mutex.go": ":last_error_mutex",
+        "zz_generated_pending_processing_mutex.go": ":pending_processing_mutex",
+        "zz_generated_protocol_mutex.go": ":protocol_mutex",
+        "zz_generated_rcv_queue_mutex.go": ":rcv_queue_mutex",
+        "zz_generated_rtt_mutex.go": ":rtt_mutex",
+        "zz_generated_segment_queue_mutex.go": ":segment_queue_mutex",
+        "zz_generated_snd_queue_mutex.go": ":snd_queue_mutex",
+        "zz_generated_tcp_endpoint_list.go": ":tcp_endpoint_list",
+        "zz_generated_tcp_segment_list.go": ":tcp_segment_list",
+        "zz_generated_tcp_segment_refs.go": ":tcp_segment_refs",
+        "zz_generated_tcp_state_autogen.go": ":tcp_state_autogen",
+        "zz_generated_tcp_unsafe_state_autogen.go": ":tcp_unsafe_state_autogen",
+    },
 )

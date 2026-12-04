@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools/go_sources:defs.bzl", "go_generated_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -37,4 +38,11 @@ go_test(
         "//pkg/waiter",
         "@org_golang_x_net//nettest:go_default_library",
     ],
+)
+
+go_generated_sources(
+    name = "update_generated_sources",
+    files = {
+        "zz_generated_gonet_state_autogen.go": ":gonet_state_autogen",
+    },
 )

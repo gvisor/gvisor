@@ -263,6 +263,7 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
         arch_suffixes = arch_transition_impl(dict(), dict()).keys()
         for file in template_srcs:
             file_base, suffix = file.split(".tmpl.")
+            file_base = file_base.rpartition("/")[2]
             arch_key = "default"  # Used if no matching arch is set.
             rule_base = file_base
             for arch in arch_suffixes:
