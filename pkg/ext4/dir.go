@@ -342,11 +342,15 @@ func (img *Image) addDirEntryLocked(dir *DiskInode, name string, childIno uint32
 	if len(name) == 0 || len(name) > MaxNameLen {
 		return linuxerr.ENAMETOOLONG
 	}
+	if dir.Flags&InodeIndexFl != 0 {
+		return img.htreeAddEntryLocked(dir, name, childIno, fileType, now)
+	}
 
 	bs := int(img.sb.BlockSize)
 	usable := img.dirUsableBlockSize()
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
 	buf := make([]byte, bs)
+	var blk0Phys uint64
 
 	for lblock := uint32(0); lblock < numBlocks; lblock++ {
 		phys, ok, err := img.lookupBlockLocked(dir, lblock)
@@ -355,6 +359,9 @@ func (img *Image) addDirEntryLocked(dir *DiskInode, name string, childIno uint32
 		}
 		if !ok {
 			continue
+		}
+		if lblock == 0 {
+			blk0Phys = phys
 		}
 		if err := img.readMetaBlockLocked(phys, buf); err != nil {
 			return err
@@ -372,6 +379,14 @@ func (img *Image) addDirEntryLocked(dir *DiskInode, name string, childIno uint32
 			dir.Ctime = now
 			return img.writeInodeLocked(dir)
 		}
+	}
+
+	// Promote single-block linear directories to HTree (dir_index) when block 0 fills.
+	if numBlocks == 1 && blk0Phys != 0 && img.sb.FeatureCompat&CompatDirIndex != 0 {
+		if err := img.convertDirToHTreeLocked(dir, blk0Phys, buf, now); err != nil {
+			return err
+		}
+		return img.htreeAddEntryLocked(dir, name, childIno, fileType, now)
 	}
 
 	phys, err := img.ensureBlockLocked(dir, numBlocks, true /* isMeta */)
@@ -392,6 +407,10 @@ func (img *Image) addDirEntryLocked(dir *DiskInode, name string, childIno uint32
 
 // +checklocks:img.mu
 func (img *Image) removeDirEntryLocked(dir *DiskInode, name string, now time.Time) (DirEntry, error) {
+	if dir.Flags&InodeIndexFl != 0 {
+		return img.htreeRemoveEntryLocked(dir, name, now)
+	}
+
 	bs := int(img.sb.BlockSize)
 	usable := img.dirUsableBlockSize()
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
@@ -430,6 +449,9 @@ func (img *Image) removeDirEntryLocked(dir *DiskInode, name string, now time.Tim
 
 // +checklocks:img.mu
 func (img *Image) updateDirEntryLocked(dir *DiskInode, name string, newIno uint32, newFileType uint8, now time.Time) error {
+	if dir.Flags&InodeIndexFl != 0 {
+		return img.htreeUpdateEntryLocked(dir, name, newIno, newFileType, now)
+	}
 	bs := int(img.sb.BlockSize)
 	usable := img.dirUsableBlockSize()
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
@@ -462,3 +484,5 @@ func (img *Image) updateDirEntryLocked(dir *DiskInode, name string, newIno uint3
 	}
 	return linuxerr.ENOENT
 }
+
+// CreateRegularFile creates a new regular file in parentIno inside a JBD2

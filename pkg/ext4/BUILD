@@ -21,6 +21,7 @@ go_library(
         "fs.go",
         "hash.go",
         "htree.go",
+        "htree_write.go",
         "inode_layout.go",
         "jbd2_commit.go",
         "jbd2_layout.go",
