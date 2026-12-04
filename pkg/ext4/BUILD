@@ -8,13 +8,17 @@ package(
 go_library(
     name = "ext4",
     srcs = [
+        "bufcache.go",
         "checksum.go",
         "device.go",
         "extent_layout.go",
+        "extent_read.go",
         "format.go",
+        "fs.go",
         "inode_layout.go",
         "jbd2_layout.go",
         "superblock.go",
+        "tx.go",
         "wire.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/ext4",
@@ -23,6 +27,7 @@ go_library(
     deps = [
         "//pkg/abi/linux",
         "//pkg/errors/linuxerr",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -32,8 +37,14 @@ go_test(
     size = "small",
     srcs = [
         "format_test.go",
+        "read_test.go",
         "superblock_test.go",
         "wire_test.go",
     ],
     embed = [":ext4"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/errors/linuxerr",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
