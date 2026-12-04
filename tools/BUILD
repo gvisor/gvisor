@@ -1,4 +1,4 @@
-load("@bazel_skylib//rules:common_settings.bzl", "bool_setting")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "bool_setting")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//tools:defs.bzl", "bzl_library", "go_cov", "gotsan_flag_values", "gotsan_values", "select_goarch")
 
@@ -9,6 +9,13 @@ package(
 
 bool_setting(
     name = "export_go_sources",
+    build_setting_default = False,
+    visibility = ["//:sandbox"],
+)
+
+# Build the C++ binaries of syscall tests with Clang and the KCFI sanitizer.
+bool_flag(
+    name = "kcfi",
     build_setting_default = False,
     visibility = ["//:sandbox"],
 )

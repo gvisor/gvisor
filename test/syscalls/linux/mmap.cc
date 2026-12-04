@@ -40,7 +40,6 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/base/attributes.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_split.h"
 #include "test/util/cleanup.h"
@@ -716,9 +715,7 @@ const uint8_t machine_code[] = {
 };
 #endif
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI uint32_t CallFunc(uint32_t (*func)(void)) {
-  return func();
-}
+NO_SANITIZE_CFI uint32_t CallFunc(uint32_t (*func)(void)) { return func(); }
 
 // PROT_EXEC allows code execution
 TEST_F(MMapTest, ProtExec) {
