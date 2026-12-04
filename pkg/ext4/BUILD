@@ -16,6 +16,7 @@ go_library(
         "format.go",
         "fs.go",
         "inode_layout.go",
+        "jbd2_commit.go",
         "jbd2_layout.go",
         "jbd2_replay.go",
         "superblock.go",
