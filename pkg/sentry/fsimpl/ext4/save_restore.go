@@ -16,11 +16,20 @@ package ext4
 
 import (
 	goContext "context"
+	"errors"
+	"fmt"
+	"os"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
 
 // savedTime preserves full time.Time precision (including zero values and ext4
 // timestamps past year 2262) without UnixNano int64 overflow.
@@ -47,6 +56,94 @@ func fromSavedTime(s savedTime) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(s.sec, int64(s.nsec))
+}
+
+// PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
+func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
+	if len(fs.iopts.UniqueID.Path) == 0 {
+		return fmt.Errorf("ext4.filesystem with no UniqueID cannot be saved")
+	}
+	if err := fs.DrainDentryCache(ctx); err != nil {
+		return err
+	}
+	if err := fs.Sync(ctx); err != nil {
+		return err
+	}
+	// Drop clean, unmapped page-cache pages after Sync so checkpoints don't
+	// duplicate data already persisted in the ext4 image.
+	fs.mu.Lock()
+	live := make([]*inode, 0, len(fs.inodes))
+	for _, ino := range fs.inodes {
+		if ino.isRegular() && ino.TryIncRef() {
+			live = append(live, ino)
+		}
+	}
+	fs.mu.Unlock()
+	for _, ino := range live {
+		ino.mapsMu.Lock()
+		if ino.mappings.IsEmpty() {
+			ino.dataMu.Lock()
+			if ino.dirty.IsEmpty() {
+				if freed := ino.cache.DropAll(fs.mf); freed > 0 {
+					fs.cachedPages.Add(-freed)
+				}
+			}
+			ino.dataMu.Unlock()
+		}
+		ino.mapsMu.Unlock()
+		ino.DecRef(ctx)
+	}
+	// Freeze on-disk mutations (such as FreeInode on open-unlinked inodes)
+	// during post-checkpoint exit teardown; cleared by BeforeResume when
+	// resuming the checkpointed sandbox.
+	fs.savedFrozen.Store(true)
+	return nil
+}
+
+// BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
+func (fs *filesystem) BeforeResume(ctx context.Context) {
+	fs.savedFrozen.Store(false)
+}
+
+// CompleteRestore implements vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
+func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
+	fs.clock = ktime.RealtimeClockFromContext(ctx)
+
+	fdmap := vfs.RestoreFilesystemFDMapFromContext(ctx)
+	fd, ok := fdmap[fs.iopts.UniqueID]
+	if !ok {
+		return fmt.Errorf("no image FD available for ext4 filesystem with unique ID %+v", fs.iopts.UniqueID)
+	}
+	if fd < 0 {
+		return fmt.Errorf("invalid image FD %d for ext4 filesystem with unique ID %+v", fd, fs.iopts.UniqueID)
+	}
+	// Take ownership of fd so restore cleanup cannot double-close it on later errors.
+	delete(fdmap, fs.iopts.UniqueID)
+
+	f := os.NewFile(uintptr(fd), "ext4 image")
+	dev, err := ext4.NewFileDevice(f)
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("ext4.NewFileDevice on restore: %w", err)
+	}
+	expectedUUID := fs.sbUUID
+	image, err := ext4.OpenWithOptions(dev, ext4.OpenOptions{
+		ReadOnly:           fs.readOnly,
+		CommitMode:         ext4.CommitMode(fs.commitMode),
+		SyncMode:           ext4.SyncMode(fs.syncMode),
+		CommitInterval:     time.Duration(fs.commitIntervalNS),
+		SkipOrphanRecovery: true,
+		ExpectedUUID:       &expectedUUID,
+	})
+	if err != nil {
+		_ = dev.Close()
+		if errors.Is(err, ext4.ErrUUIDMismatch) {
+			return vfs.ErrCorruption{Err: err}
+		}
+		return fmt.Errorf("ext4.OpenWithOptions on restore: %w", err)
+	}
+	fs.image = image
+	return nil
 }
 
 // afterLoad is called by stateify.
