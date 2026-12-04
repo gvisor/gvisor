@@ -44,6 +44,59 @@ cc_flags_supplier = rule(
     implementation = _cc_flags_supplier_impl,
 )
 
+def _kcfi_transition_impl(settings, _attr):
+    toolchains = settings["//command_line_option:extra_toolchains"]
+    copts = settings["//command_line_option:copt"]
+    if settings["//tools:kcfi"]:
+        # The last --extra_toolchains entry has the highest priority.
+        toolchains = toolchains + ["@llvm//toolchain:all"]
+        copts = copts + [
+            "-fsanitize=kcfi",
+            # Clang does not know some GCC warning options set in .bazelrc.
+            "-Wno-unknown-warning-option",
+        ]
+    return {
+        "//command_line_option:copt": copts,
+        "//command_line_option:extra_toolchains": toolchains,
+        # Reset the flag so that a nested transition does not add the
+        # toolchain and copts again.
+        "//tools:kcfi": False,
+    }
+
+# kcfi_transition builds a target with the hermetic Clang toolchain and the KCFI
+# sanitizer if //tools:kcfi is set. The GCC toolchain cannot build with KCFI.
+kcfi_transition = transition(
+    implementation = _kcfi_transition_impl,
+    inputs = [
+        "//command_line_option:copt",
+        "//command_line_option:extra_toolchains",
+        "//tools:kcfi",
+    ],
+    outputs = [
+        "//command_line_option:copt",
+        "//command_line_option:extra_toolchains",
+        "//tools:kcfi",
+    ],
+)
+
+def _kcfi_executable_impl(ctx):
+    [binary] = ctx.attr.binary
+    executable = binary[DefaultInfo].files_to_run.executable
+    out = ctx.actions.declare_file(ctx.label.name + "/" + executable.basename)
+    ctx.actions.symlink(output = out, target_file = executable, is_executable = True)
+    runfiles = ctx.runfiles(files = [out]).merge(binary[DefaultInfo].default_runfiles)
+    return [DefaultInfo(files = depset([out]), executable = out, runfiles = runfiles)]
+
+kcfi_executable = rule(
+    implementation = _kcfi_executable_impl,
+    doc = "Exposes an executable built through kcfi_transition, with its runfiles.",
+    executable = True,
+    attrs = {
+        "binary": attr.label(cfg = kcfi_transition, executable = True, mandatory = True),
+        "_allowlist_function_transition": attr.label(default = transition_allowlist),
+    },
+)
+
 def cc_grpc_library(name, **kwargs):
     _cc_grpc_library(name = name, grpc_only = True, **kwargs)
 
