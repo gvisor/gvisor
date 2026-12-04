@@ -19,6 +19,8 @@ go_library(
         "extent_write.go",
         "format.go",
         "fs.go",
+        "hash.go",
+        "htree.go",
         "inode_layout.go",
         "jbd2_commit.go",
         "jbd2_layout.go",
