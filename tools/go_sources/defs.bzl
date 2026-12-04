@@ -1,0 +1,178 @@
+"""Checks the generated sources in a Go library dependency closure."""
+
+load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
+load("@bazel_skylib//lib:shell.bzl", "shell")
+load("@io_bazel_rules_go//go:def.bzl", "GoInfo")
+
+_GoSourcesInfo = provider(
+    "Generated Go and assembly sources in a library dependency closure.",
+    fields = {"generated": "Depset of generated source files."},
+)
+
+def _go_sources_aspect_impl(target, ctx):
+    transitive = []
+    for name in ["deps", "embed"]:
+        for dep in getattr(ctx.rule.attr, name, []):
+            if _GoSourcesInfo in dep:
+                transitive.append(dep[_GoSourcesInfo].generated)
+    generated = []
+    if GoInfo in target and target[GoInfo].importpath.startswith("gvisor.dev/gvisor/"):
+        generated = [f for f in target[GoInfo].srcs if not f.is_source]
+    return [_GoSourcesInfo(generated = depset(generated, transitive = transitive))]
+
+_go_sources_aspect = aspect(
+    implementation = _go_sources_aspect_impl,
+    attr_aspects = ["deps", "embed"],
+)
+
+def _export_config(_settings, _attr):
+    return {"//tools:export_go_sources": True}
+
+_export_transition = transition(
+    implementation = _export_config,
+    inputs = [],
+    outputs = ["//tools:export_go_sources"],
+)
+
+_CommittedSourcesInfo = provider(
+    "Committed generated sources covered by freshness tests.",
+    fields = {"mapped": "List of publication destination paths."},
+)
+
+def _committed_sources_impl(ctx):
+    return [
+        DefaultInfo(files = depset(ctx.files.srcs)),
+        _CommittedSourcesInfo(mapped = [ctx.label.package + "/" + p for p in ctx.attr.mapped]),
+    ]
+
+_committed_sources = rule(
+    implementation = _committed_sources_impl,
+    attrs = {
+        "mapped": attr.string_list(),
+        "srcs": attr.label_list(allow_files = True),
+    },
+)
+
+def _go_sources_test_impl(ctx):
+    generated = depset(transitive = [dep[_GoSourcesInfo].generated for dep in ctx.attr.deps]).to_list()
+    expected = {f.owner.package + "/zz_generated_" + f.basename: True for f in generated}
+    actual = {f.short_path: True for f in ctx.files.srcs}
+    mapped = {p: True for target in ctx.attr.srcs for p in target[_CommittedSourcesInfo].mapped}
+    unmapped = sorted([p for p in expected if p not in mapped])
+    obsolete = sorted([p for p in mapped if p not in expected])
+    missing = sorted([p for p in expected if p not in actual])
+    stale = sorted([p for p in actual if p not in expected])
+    message = ""
+    if unmapped:
+        message += "Missing netstack generation mappings:\n" + "\n".join(unmapped) + "\n"
+    if obsolete:
+        message += "Stale netstack generation mappings:\n" + "\n".join(obsolete) + "\n"
+    if missing:
+        message += "Missing netstack generated sources:\n" + "\n".join(missing) + "\n"
+    if stale:
+        message += "Stale netstack generated sources:\n" + "\n".join(stale) + "\n"
+    ctx.actions.write(
+        output = ctx.outputs.executable,
+        content = "#!/bin/sh\nprintf '%%s\\n' %s\nexit %d\n" % (shell.quote(message), 1 if message else 0),
+    )
+    return [DefaultInfo()]
+
+_go_sources_test = rule(
+    implementation = _go_sources_test_impl,
+    test = True,
+    attrs = {
+        "deps": attr.label_list(aspects = [_go_sources_aspect], cfg = _export_transition),
+        "srcs": attr.label_list(providers = [_CommittedSourcesInfo]),
+        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+    },
+)
+
+def go_generated_sources_suite(name, deps, packages):
+    """Creates update and test targets for a selected Go dependency closure.
+
+    Args:
+        name: Update target name. Tests have the suffix _tests.
+        deps: Go library roots that define the published dependency closure.
+        packages: Bazel packages with go_generated_sources declarations.
+    """
+    write_source_files(
+        name = name,
+        additional_update_targets = [p + ":update_generated_sources" for p in packages],
+    )
+    _go_sources_test(
+        name = name + "_inventory_test",
+        deps = deps,
+        srcs = [p + ":update_generated_sources_files" for p in packages],
+    )
+    native.test_suite(
+        name = name + "_tests",
+        tests = [name + "_inventory_test"] + [p + ":update_generated_sources_tests" for p in packages],
+    )
+
+def _generated_file_impl(ctx):
+    files = [f for f in ctx.files.src if f.basename == ctx.attr.basename]
+    if len(files) != 1:
+        fail("expected one %s in %s, got %s" % (ctx.attr.basename, ctx.attr.src.label, files))
+    if files[0].owner.package != ctx.label.package:
+        fail("generated sources must belong to %s" % ctx.label.package)
+
+    # Keep Bazel's original output names distinct from the committed copies.
+    # The marker also identifies outputs from generators that omit a header.
+    output = ctx.actions.declare_file(ctx.label.name + "/" + ctx.attr.basename)
+    command = "(printf '// Code generated by Bazel. DO NOT EDIT.\\n\\n'; cat \"$1\")"
+    if ctx.attr.basename.endswith(".go"):
+        command += " | \"$3\" -format-only"
+    ctx.actions.run_shell(
+        inputs = files,
+        tools = [ctx.attr._formatter[DefaultInfo].files_to_run],
+        outputs = [output],
+        arguments = [files[0].path, output.path, ctx.executable._formatter.path],
+        command = command + " > \"$2\"",
+        mnemonic = "GoPublishSource",
+    )
+    return [DefaultInfo(files = depset([output]))]
+
+_generated_file = rule(
+    implementation = _generated_file_impl,
+    attrs = {
+        "src": attr.label(cfg = _export_transition),
+        "basename": attr.string(),
+        "_formatter": attr.label(
+            default = "@org_golang_x_tools//cmd/goimports",
+            executable = True,
+            cfg = "exec",
+        ),
+        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+    },
+)
+
+def go_generated_sources(name, files):
+    """Publishes generated Go sources and creates byte-for-byte freshness tests.
+
+    Args:
+        name: Update target name.
+        files: Map from committed filenames to generator outputs.
+    """
+    published = {}
+    for i, (out, src) in enumerate(files.items()):
+        if not out.startswith("zz_generated_") or "/" in out:
+            fail("expected a zz_generated_ filename, got %s" % out)
+        generated_file = name + "_file_%d" % i
+        _generated_file(
+            name = generated_file,
+            src = src,
+            basename = out.removeprefix("zz_generated_"),
+        )
+        published[out] = ":" + generated_file
+    write_source_files(
+        name = name,
+        files = published,
+        suggested_update_target = "//pkg/tcpip:generated_sources",
+        visibility = ["//:sandbox"],
+    )
+    _committed_sources(
+        name = name + "_files",
+        mapped = files.keys(),
+        srcs = native.glob(["zz_generated_*.go", "zz_generated_*.s"], allow_empty = True),
+        visibility = ["//:sandbox"],
+    )

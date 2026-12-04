@@ -333,6 +333,8 @@ run_binary(
 # runs //:gazelle_check to enforce this. To fix them, run:
 #   make gazelle-fix
 #
+# Committed netstack snapshots are not inputs to Bazel Go libraries.
+# gazelle:exclude **/zz_generated_*
 # gazelle:prefix gvisor.dev/gvisor
 # gazelle:go_naming_convention import
 # gazelle:go_naming_convention_external go_default_library
