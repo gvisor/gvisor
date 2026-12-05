@@ -460,6 +460,21 @@ func hostFilesystemFilters(access HostFSAccess, vars precompiledseccomp.Values) 
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
 		},
+		// The Sentry uses numeric names in the procfs fd directory.
+		// Absolute paths are confined by its chroot.
+		unix.SYS_GETXATTRAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.EqualTo(0), // Follow the procfs magic link.
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(16), // sizeof(struct xattr_args).
+		},
+		unix.SYS_LISTXATTRAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.EqualTo(0), // Follow the procfs magic link.
+		},
 		unix.SYS_FGETXATTR: seccomp.PerArg{
 			seccomp.NonNegativeFD{},
 			seccomp.AnyValue{},
@@ -498,6 +513,25 @@ func hostFilesystemFilters(access HostFSAccess, vars precompiledseccomp.Values) 
 			seccomp.NonNegativeFD{},
 			seccomp.AnyValue{},
 		},
+		unix.SYS_SETXATTRAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.EqualTo(0), // Follow the procfs magic link.
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(16), // sizeof(struct xattr_args).
+		},
+		unix.SYS_REMOVEXATTRAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.EqualTo(0), // Follow the procfs magic link.
+		},
+		unix.SYS_UTIMENSAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.AnyValue{},
+			seccomp.EqualTo(0),
+		},
 		unix.SYS_FCHMODAT: seccomp.PerArg{
 			seccomp.EqualTo(procSelfFD),
 			seccomp.AnyValue{},
@@ -508,13 +542,6 @@ func hostFilesystemFilters(access HostFSAccess, vars precompiledseccomp.Values) 
 		return rules
 	}
 	return rules.Merge(seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-		// Directfs gives a path to utimensat(2) only for a symlink.
-		unix.SYS_UTIMENSAT: seccomp.PerArg{
-			seccomp.EqualTo(procSelfFD),
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-		},
 		unix.SYS_UNLINKAT: seccomp.PerArg{
 			seccomp.NonNegativeFD{},
 			seccomp.AnyValue{},

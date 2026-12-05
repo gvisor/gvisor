@@ -17,6 +17,8 @@ package gofer
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -38,6 +40,112 @@ import (
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+func TestDirectfsControlFDOpenFlags(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(dir, "fifo"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	procFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(procFD)
+	savedFD, savedUsePath := procSelfFD, usePathControlFD
+	defer func() { procSelfFD, usePathControlFD = savedFD, savedUsePath }()
+	SetProcSelfFD(procFD)
+	dirFD, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dirFD)
+	var parentStat unix.Statx_t
+	if err := unix.Statx(dirFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &parentStat); err != nil {
+		t.Fatal(err)
+	}
+	parent := directfsInode{
+		inode:     inode{inoKey: inoKeyFromUnixStatx(&parentStat)},
+		controlFD: dirFD,
+	}
+	for _, usePath := range []bool{true, false} {
+		t.Run(fmt.Sprintf("usePath=%t", usePath), func(t *testing.T) {
+			usePathControlFD = usePath
+			for _, tc := range []struct {
+				name string
+				path bool
+			}{
+				{name: "file", path: usePath},
+				{name: "dir", path: usePath},
+				{name: "fifo", path: false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var stat unix.Statx_t
+					fd, isAutofs, err := parent.openChildControlFD(tc.name, 0, &stat)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer unix.Close(fd)
+					if isAutofs {
+						t.Errorf("isAutofs = true, want false")
+					}
+					flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := flags&unix.O_PATH != 0; got != tc.path {
+						t.Errorf("O_PATH = %t, want %t (flags %#x)", got, tc.path, flags)
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("normalizeDonatedRootFD", func(t *testing.T) {
+		usePathControlFD = false
+		rawFD, err := unix.Openat(dirFD, "file", unix.O_PATH|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd := normalizeDonatedRootFD(rawFD, unix.S_IFREG|0600)
+		defer unix.Close(fd)
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if flags&unix.O_PATH != 0 {
+			t.Errorf("normalized root FD still has O_PATH (flags %#x)", flags)
+		}
+	})
+
+	t.Run("normalizeDonatedRootFD_reopenFailure", func(t *testing.T) {
+		usePathControlFD = false
+		prevProc := procSelfFD
+		procSelfFD = dirFD // Valid dir FD without numeric FD entries forces reopenFD to fail.
+		defer func() { procSelfFD = prevProc }()
+		rawFD, err := unix.Openat(dirFD, "file", unix.O_PATH|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd := normalizeDonatedRootFD(rawFD, unix.S_IFREG|0600)
+		defer unix.Close(fd)
+		if fd != rawFD {
+			t.Errorf("normalizeDonatedRootFD returned FD %d, want original %d", fd, rawFD)
+		}
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if flags&unix.O_PATH == 0 {
+			t.Errorf("fallback root FD lost O_PATH (flags %#x)", flags)
+		}
+	})
+}
 
 func TestDestroyIdempotent(t *testing.T) {
 	ctx := contexttest.Context(t)

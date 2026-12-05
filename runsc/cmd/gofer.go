@@ -577,6 +577,7 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 		EGID:               egid,
 		Groups:             groups,
 		CanSetGroups:       canSetGroups,
+		NoHostFSAccess:     hostFS == filter.HostFSNone,
 	}
 	narrowFsgoferConf := *fsgoferConf
 	narrowFsgoferConf.RejectDirOrSymlinkRoot = true

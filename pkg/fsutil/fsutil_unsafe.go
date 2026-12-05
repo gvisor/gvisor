@@ -16,14 +16,123 @@ package fsutil
 
 import (
 	"bytes"
+	"strconv"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/syserr"
 )
 
 // UnixDirentMaxSize is the maximum size of unix.Dirent in bytes.
 var UnixDirentMaxSize = int(unsafe.Sizeof(unix.Dirent{}))
+
+// SupportsProcXattrs reports whether the host kernel and outer seccomp policy
+// allow the Linux 6.13+ *xattrat(2) syscalls with procFD, an open handle to
+// the procfs fd directory.
+func SupportsProcXattrs(procFD int) bool {
+	if procFD < 0 {
+		return false
+	}
+	// Avoid invoking *xattrat(2) on kernels older than 6.13 so strict outer
+	// seccomp policies (e.g. SECCOMP_RET_KILL on unknown syscalls) do not
+	// terminate startup.
+	if ver, err := hostos.KernelVersion(); err != nil || ver.LessThan(6, 13) {
+		return false
+	}
+	// With lookup flags zero, the empty pathname always fails without
+	// accessing a file. A parent seccomp policy can reject a subset of
+	// the xattrat syscalls, so check each operation.
+	const name = "user.gvisor_probe"
+	if _, err := procXattr(unix.SYS_GETXATTRAT, procFD, "", name, nil, 0); err != unix.ENOENT {
+		return false
+	}
+	if _, err := procXattr(unix.SYS_SETXATTRAT, procFD, "", name, nil, 0); err != unix.ENOENT {
+		return false
+	}
+	if _, err := listProcXattr(procFD, "", nil); err != unix.ENOENT {
+		return false
+	}
+	return removeProcXattr(procFD, "", name) == unix.ENOENT
+}
+
+// GetProcXattr reads a file's xattr through its procfs magic link.
+func GetProcXattr(procFD, fd int, name string, value []byte) (int, error) {
+	return procXattr(unix.SYS_GETXATTRAT, procFD, strconv.Itoa(fd), name, value, 0)
+}
+
+// SetProcXattr sets a file's xattr through its procfs magic link.
+func SetProcXattr(procFD, fd int, name string, value []byte, flags uint32) error {
+	_, err := procXattr(unix.SYS_SETXATTRAT, procFD, strconv.Itoa(fd), name, value, flags)
+	return err
+}
+
+type xattrArgs struct {
+	// The kernel's __aligned_u64 pointer has the size and alignment of
+	// a pointer on the supported 64-bit host architectures.
+	value *byte
+	size  uint32
+	flags uint32
+}
+
+func procXattr(sysno uintptr, procFD int, path, name string, value []byte, flags uint32) (int, error) {
+	pathPtr, err := unix.BytePtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	namePtr, err := unix.BytePtrFromString(name)
+	if err != nil {
+		return 0, err
+	}
+	args := xattrArgs{
+		value: unsafe.SliceData(value),
+		size:  uint32(len(value)),
+		flags: flags,
+	}
+	n, _, errno := unix.Syscall6(sysno, uintptr(procFD), uintptr(unsafe.Pointer(pathPtr)), 0, uintptr(unsafe.Pointer(namePtr)), uintptr(unsafe.Pointer(&args)), unsafe.Sizeof(args))
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(n), nil
+}
+
+// ListProcXattr lists a file's xattrs through its procfs magic link.
+func ListProcXattr(procFD, fd int, value []byte) (int, error) {
+	return listProcXattr(procFD, strconv.Itoa(fd), value)
+}
+
+func listProcXattr(procFD int, name string, value []byte) (int, error) {
+	path, err := unix.BytePtrFromString(name)
+	if err != nil {
+		return 0, err
+	}
+	n, _, errno := unix.Syscall6(unix.SYS_LISTXATTRAT, uintptr(procFD), uintptr(unsafe.Pointer(path)), 0, uintptr(unsafe.Pointer(unsafe.SliceData(value))), uintptr(len(value)), 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(n), nil
+}
+
+// RemoveProcXattr removes a file's xattr through its procfs magic link.
+func RemoveProcXattr(procFD, fd int, name string) error {
+	return removeProcXattr(procFD, strconv.Itoa(fd), name)
+}
+
+func removeProcXattr(procFD int, pathname, name string) error {
+	path, err := unix.BytePtrFromString(pathname)
+	if err != nil {
+		return err
+	}
+	namePtr, err := unix.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	_, _, errno := unix.Syscall6(unix.SYS_REMOVEXATTRAT, uintptr(procFD), uintptr(unsafe.Pointer(path)), 0, uintptr(unsafe.Pointer(namePtr)), 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
 
 // Utimensat is a convenience wrapper to make the utimensat(2) syscall. It
 // additionally handles empty name.

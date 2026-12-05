@@ -255,25 +255,42 @@ var udsCreateSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule
 
 // hostFSReadSyscalls are the syscalls with which the gofer reads directories,
 // symlinks and the metadata of host files, and sets the size of a file.
-var hostFSReadSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-	unix.SYS_FGETXATTR: seccomp.PerArg{
-		seccomp.NonNegativeFD{},
-		seccomp.AnyValue{},
-		seccomp.AnyValue{},
-		seccomp.AnyValue{},
-	},
-	unix.SYS_FLISTXATTR: seccomp.PerArg{
-		seccomp.NonNegativeFD{},
-		seccomp.AnyValue{},
-		seccomp.AnyValue{},
-	},
-	unix.SYS_FSTATFS: seccomp.MatchAll{},
-	// Used by flipcall.PacketWindowAllocator.Allocate() for the channels of
-	// a lisafs connection, and to change the size of a host file.
-	unix.SYS_FTRUNCATE:  seccomp.MatchAll{},
-	unix.SYS_GETDENTS64: seccomp.MatchAll{},
-	unix.SYS_READLINKAT: seccomp.MatchAll{},
-})
+func hostFSReadSyscalls(procSelfFD uint32) seccomp.SyscallRules {
+	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+		// The Gofer uses numeric names in the procfs fd directory.
+		// Absolute paths are confined by its chroot.
+		unix.SYS_GETXATTRAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.EqualTo(0), // Follow the procfs magic link.
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(16), // sizeof(struct xattr_args).
+		},
+		unix.SYS_LISTXATTRAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.EqualTo(0), // Follow the procfs magic link.
+		},
+		unix.SYS_FGETXATTR: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+		},
+		unix.SYS_FLISTXATTR: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+		},
+		unix.SYS_FSTATFS: seccomp.MatchAll{},
+		// Used by flipcall.PacketWindowAllocator.Allocate() for the channels of
+		// a lisafs connection, and to change the size of a host file.
+		unix.SYS_FTRUNCATE:  seccomp.MatchAll{},
+		unix.SYS_GETDENTS64: seccomp.MatchAll{},
+		unix.SYS_READLINKAT: seccomp.MatchAll{},
+	})
+}
 
 // hostFSReadWriteExistingFilesSyscalls are the syscalls with which the gofer
 // changes the metadata of host files and allocates space for them.
@@ -310,11 +327,32 @@ func hostFSReadWriteExistingFilesSyscalls(procSelfFD uint32) seccomp.SyscallRule
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
 		},
-		unix.SYS_UTIMENSAT: seccomp.PerArg{
-			seccomp.NonNegativeFD{},
-			seccomp.EqualTo(0),
+		unix.SYS_SETXATTRAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.EqualTo(0), // Follow the procfs magic link.
 			seccomp.AnyValue{},
-			seccomp.EqualTo(0),
+			seccomp.AnyValue{},
+			seccomp.EqualTo(16), // sizeof(struct xattr_args).
+		},
+		unix.SYS_REMOVEXATTRAT: seccomp.PerArg{
+			seccomp.EqualTo(procSelfFD),
+			seccomp.AnyValue{}, // Pathname.
+			seccomp.EqualTo(0), // Follow the procfs magic link.
+		},
+		unix.SYS_UTIMENSAT: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.EqualTo(0),
+				seccomp.AnyValue{},
+				seccomp.EqualTo(0),
+			},
+			seccomp.PerArg{
+				seccomp.EqualTo(procSelfFD),
+				seccomp.AnyValue{}, // Pathname.
+				seccomp.AnyValue{},
+				seccomp.EqualTo(0),
+			},
 		},
 	})
 }

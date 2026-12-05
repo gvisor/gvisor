@@ -160,8 +160,8 @@ func (opt Options) Vars() precompiledseccomp.Values {
 	vars := precompiledseccomp.Values{}
 	vars.SetUint64(filter.SelfPIDVarName, uint64(os.Getpid()))
 	switch opt.HostFS {
-	case HostFSNone, HostFSReadOnly:
-	case HostFSReadWriteExistingFiles, HostFSReadWrite:
+	case HostFSNone:
+	case HostFSReadOnly, HostFSReadWriteExistingFiles, HostFSReadWrite:
 		vars[procSelfFDVarName] = opt.ProcSelfFD
 	default:
 		panic(fmt.Sprintf("unknown HostFSAccess: %v", opt.HostFS))
@@ -203,7 +203,7 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	}
 	s.Merge(filter.InstrumentationFilters())
 	if opt.HostFS >= HostFSReadOnly {
-		s.Merge(hostFSReadSyscalls)
+		s.Merge(hostFSReadSyscalls(vars[procSelfFDVarName]))
 	}
 	if opt.HostFS >= HostFSReadWriteExistingFiles {
 		s.Merge(hostFSReadWriteExistingFilesSyscalls(vars[procSelfFDVarName]))

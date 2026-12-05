@@ -61,6 +61,37 @@ constexpr int kNobodyUID = 65534;
 
 class XattrTest : public FileTest {};
 
+TEST_F(XattrTest, FileDescriptorXattrsAfterUnlink) {
+  // The FUSE test server resolves xattrs by pathname and cannot operate
+  // on an unlinked inode.
+  SKIP_IF(absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE");
+  if (IsRunningOnRunsc()) {
+    const auto host = ASSERT_NO_ERRNO_AND_VALUE(GetHostKernelVersion());
+    // Gofer needs the host xattrat syscalls to keep addressing the
+    // original inode after unlink.
+    SKIP_IF(host.major < 6 || (host.major == 6 && host.minor < 13));
+  }
+  const DisableSave disable_save;  // Restore recreates the unlinked inode.
+  const char* path = test_file_name_.c_str();
+  const char name[] = "user.test";
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_WRONLY));
+  ASSERT_THAT(unlink(path), SyscallSucceeds());
+  auto replacement =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_CREAT | O_EXCL | O_RDWR, 0600));
+  ASSERT_THAT(fsetxattr(fd.get(), name, "v", 1, XATTR_CREATE),
+              SyscallSucceeds());
+  char value = 0;
+  EXPECT_THAT(fgetxattr(fd.get(), name, &value, 1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(value, 'v');
+  ASSERT_THAT(flistxattr(fd.get(), nullptr, 0), SyscallSucceeds());
+  EXPECT_THAT(fgetxattr(replacement.get(), name, nullptr, 0),
+              SyscallFailsWithErrno(ENODATA));
+  ASSERT_THAT(fremovexattr(fd.get(), name), SyscallSucceeds());
+  EXPECT_THAT(fgetxattr(fd.get(), name, nullptr, 0),
+              SyscallFailsWithErrno(ENODATA));
+}
+
 TEST_F(XattrTest, XattrNonexistentFile) {
   const char* path = "/does/not/exist";
   const char* name = "user.test";
