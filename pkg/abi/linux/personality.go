@@ -28,3 +28,10 @@ const (
 // from parent task to child task. However, this is not the case for all
 // personality bits. If adding more, check PER_CLEAR_ON_SETID and ensure that
 // these are cleared on suid/sgid execs.
+
+// Personality flags that change the memory layout of a process, used by
+// personality(2), from include/uapi/linux/personality.h. The kernel clears
+// these on suid and sgid execs (PER_CLEAR_ON_SETID).
+const (
+	ADDR_NO_RANDOMIZE = 0x0040000
+)
