@@ -471,7 +471,10 @@ def _annotated_targets(build: Build):
           (a.get("body") or {}).get("html") or ""
       )
       for job_id, t in by_job.items():
-        targets.setdefault(job_id, []).extend(t)
+        job_targets = targets.setdefault(job_id, [])
+        for entry in t:
+          if entry not in job_targets:
+            job_targets.append(entry)
       unattributed.extend(without_job)
   return targets, unattributed
 
@@ -535,9 +538,20 @@ def _add_log(
   lines = clean_log(raw)
   info["log"] = analyze_log(lines, excerpt_lines)
   statuses = target_statuses(lines)
+  output_omitted = any(
+      "exceeds maximum size of --experimental_ui_max_stdouterr_bytes=" in line
+      for line in lines
+  )
   for t in info.get("annotated_targets", []):
     if t["target"] in statuses:
       t["status"] = statuses[t["target"]]
+    if output_omitted and t.get("status") in ("FAILED", "TIMEOUT"):
+      try:
+        raw = _fetch(t["test_log_url"])
+      except Error as e:
+        t["log_error"] = str(e)
+      else:
+        t["log"] = analyze_log(clean_log(raw), excerpt_lines)
 
 
 def failed(
@@ -655,7 +669,8 @@ def _parse_args(argv):
       help=(
           "download the log of each failed attempt whose retry did not"
           " finish, and add the failure lines, the end of the command output,"
-          " and the Bazel status of the annotated targets"
+          " and the Bazel status of the annotated targets. If Bazel omitted"
+          " oversized output, also read linked failure logs for that job"
       ),
   )
   p.add_argument(

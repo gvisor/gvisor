@@ -528,6 +528,32 @@ class FailedTest(unittest.TestCase):
         [_BUILD.job_log_url(_job_id(n)) for n in [2, 5, 8, 10]],
     )
 
+  def test_logs_fetch_omitted_output(self):
+    responses = _build_responses()
+    annotations = responses[_BUILD.data_url("annotations")]["records"]
+    annotations.append(annotations[0])
+    job = _job_id(2)
+    url = _artifact_url(job, "container")
+    responses[_BUILD.job_log_url(job)] = (
+        b"stdout (/x/stdout) exceeds maximum size of "
+        b"--experimental_ui_max_stdouterr_bytes=1048576 bytes; skipping\n"
+        b"//runsc/container:container_test  FAILED in 3.0s\n"
+    )
+    responses[url] = (
+        b"--- FAIL: TestRestore (0.00s)\n"
+        b"    restore_test.go:42: bad checkpoint\n"
+    )
+    jobs = self.failed(responses, logs=True, excerpt_lines=0)["jobs"]
+    container = next(j for j in jobs if j["url"].endswith(job))
+    self.assertEqual(len(container["annotated_targets"]), 1)
+    self.assertEqual(
+        container["annotated_targets"][0]["log"]["failure_lines"],
+        [
+            "--- FAIL: TestRestore (0.00s)",
+            "    restore_test.go:42: bad checkpoint",
+        ],
+    )
+
   def test_logs_all_attempts(self):
     fetch = FakeFetch(_build_responses())
     with mock.patch.object(buildkite, "_fetch", fetch):
