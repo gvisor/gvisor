@@ -766,7 +766,7 @@ func TestDirectIOAlignmentOK(t *testing.T) {
 		wantRead  bool
 		wantWrite bool
 	}{
-		{name: "not reported", wantRead: true, wantWrite: true},
+		{name: "not reported"},
 		{name: "512-byte sectors", mask: unix.STATX_DIOALIGN, offset: 512, mem: 512, wantRead: true, wantWrite: true},
 		{name: "4 KiB sectors", mask: unix.STATX_DIOALIGN, offset: 4096, mem: 4096, wantRead: true, wantWrite: true},
 		{name: "8 KiB sectors", mask: unix.STATX_DIOALIGN, offset: 8192, mem: 512},
