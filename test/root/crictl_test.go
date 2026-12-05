@@ -17,6 +17,7 @@ package root
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -867,6 +868,733 @@ func TestExecWithGrouping(t *testing.T) {
 	// Stop everything.
 	if err := crictl.StopPodAndContainers(podID, []string{contID1, contID2}); err != nil {
 		t.Errorf("failed to stop pod and containers: %v", err)
+	}
+}
+
+// criContainerState returns the CRI state string (e.g. "CONTAINER_RUNNING",
+// "CONTAINER_EXITED") reported by `crictl inspect`.
+func criContainerState(cc *criutil.Crictl, contID string) (string, error) {
+	return cc.InspectGoTemplate(contID, `{{.status.state}}`)
+}
+
+// TestSubcontainerExitAndRemoveWithGrouping verifies that when one container
+// in a grouped pod exits naturally and is removed, containerd's internal
+// Delete/Shutdown sequence succeeds, the container transitions to
+// CONTAINER_EXITED (rather than staying stuck in CONTAINER_RUNNING), the
+// shared shim stays alive for the remaining containers, and new containers can
+// still be started in the pod.
+func TestSubcontainerExitAndRemoveWithGrouping(t *testing.T) {
+	crictl, cleanup, err := setup(t, true /* enableGrouping */)
+	if err != nil {
+		t.Fatalf("failed to setup crictl: %v", err)
+	}
+	defer cleanup()
+
+	if err := crictl.Import("basic/busybox"); err != nil {
+		t.Fatalf("failed to import image: %v", err)
+	}
+
+	sbSpec := Sandbox(testutil.RandomID("exit-rm-grouping"))
+	sbSpecFile, specCleanup, err := testutil.WriteTmpFile("sbSpec", sbSpec)
+	if err != nil {
+		t.Fatalf("failed to write sandbox spec: %v", err)
+	}
+	defer specCleanup()
+
+	podID, err := crictl.RunPod(containerdRuntime, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to run pod: %v", err)
+	}
+
+	// Start a long-running sibling container in the pod.
+	longSpec := SimpleSpec("long-running", "basic/busybox", []string{"sleep", "1000"}, nil)
+	longSpecFile, longCleanup, err := testutil.WriteTmpFile("longSpec", longSpec)
+	if err != nil {
+		t.Fatalf("failed to write long container spec: %v", err)
+	}
+	defer longCleanup()
+
+	longContID, err := crictl.Create(podID, longSpecFile, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to create long-running container: %v", err)
+	}
+	if _, err := crictl.Start(longContID); err != nil {
+		t.Fatalf("failed to start long-running container: %v", err)
+	}
+	remainingConts := []string{longContID}
+	defer func() {
+		if err := crictl.StopPodAndContainers(podID, remainingConts); err != nil {
+			t.Errorf("failed to stop pod and containers: %v", err)
+		}
+	}()
+
+	// Start a short-lived container that exits immediately (simulating an init
+	// container or a job container with restartPolicy: Never).
+	shortSpec := SimpleSpec("short-lived", "basic/busybox", []string{"sh", "-c", "exit 0"}, nil)
+	shortSpecFile, shortCleanup, err := testutil.WriteTmpFile("shortSpec", shortSpec)
+	if err != nil {
+		t.Fatalf("failed to write short container spec: %v", err)
+	}
+	defer shortCleanup()
+
+	shortContID, err := crictl.Create(podID, shortSpecFile, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to create short-lived container: %v", err)
+	}
+	if _, err := crictl.Start(shortContID); err != nil {
+		t.Fatalf("failed to start short-lived container: %v", err)
+	}
+
+	// Wait for CRI to observe the container exit. On containerd 2.4+, a failed
+	// shim Shutdown RPC causes containerd to retry task deletion indefinitely
+	// and never mark the container as CONTAINER_EXITED.
+	// See https://github.com/gvisor/gvisor/commit/5066e07d0c32.
+	if err := testutil.Poll(func() error {
+		state, err := criContainerState(crictl, shortContID)
+		if err != nil {
+			return err
+		}
+		if state != "CONTAINER_EXITED" {
+			return fmt.Errorf("short-lived container state = %q, want CONTAINER_EXITED", state)
+		}
+		return nil
+	}, 20*time.Second); err != nil {
+		t.Fatalf("short-lived container did not transition to CONTAINER_EXITED: %v", err)
+	}
+
+	// Remove the exited container while the pod and sibling container remain up.
+	if err := crictl.Rm(shortContID); err != nil {
+		t.Fatalf("failed to remove exited container %s: %v", shortContID, err)
+	}
+
+	// The shared pod shim must still be alive (exactly 1 shim process), and the
+	// sibling container must still be running and responsive.
+	if count, err := countShimProcesses(t, podID); err != nil {
+		t.Fatalf("failed to count shim processes for podID %s: %v", podID, err)
+	} else if count != 1 {
+		t.Fatalf("got %d shim processes for podID %s after subcontainer removal, want 1", count, podID)
+	}
+	if state, err := criContainerState(crictl, longContID); err != nil {
+		t.Fatalf("failed to inspect long-running container: %v", err)
+	} else if state != "CONTAINER_RUNNING" {
+		t.Fatalf("long-running container state = %q, want CONTAINER_RUNNING", state)
+	}
+	if _, err := crictl.Exec(longContID, "true"); err != nil {
+		t.Fatalf("exec in long-running container failed after sibling removal: %v", err)
+	}
+
+	// Verify a new container can still be created and started in the same pod.
+	nextSpec := SimpleSpec("next-cont", "basic/busybox", []string{"sleep", "1000"}, nil)
+	nextSpecFile, nextCleanup, err := testutil.WriteTmpFile("nextSpec", nextSpec)
+	if err != nil {
+		t.Fatalf("failed to write next container spec: %v", err)
+	}
+	defer nextCleanup()
+
+	nextContID, err := crictl.Create(podID, nextSpecFile, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to create container after sibling removal: %v", err)
+	}
+	if _, err := crictl.Start(nextContID); err != nil {
+		t.Fatalf("failed to start container after sibling removal: %v", err)
+	}
+	remainingConts = append(remainingConts, nextContID)
+}
+
+// TestConcurrentContainersWithGrouping verifies that creating, starting,
+// exec'ing, and stopping multiple sub-containers concurrently in a grouped pod
+// does not block or break status queries/execs on an already running container.
+func TestConcurrentContainersWithGrouping(t *testing.T) {
+	crictl, cleanup, err := setup(t, true /* enableGrouping */)
+	if err != nil {
+		t.Fatalf("failed to setup crictl: %v", err)
+	}
+	defer cleanup()
+
+	if err := crictl.Import("basic/busybox"); err != nil {
+		t.Fatalf("failed to import image: %v", err)
+	}
+
+	sbSpec := Sandbox(testutil.RandomID("concurrent-grouping"))
+	sbSpecFile, specCleanup, err := testutil.WriteTmpFile("sbSpec", sbSpec)
+	if err != nil {
+		t.Fatalf("failed to write sandbox spec: %v", err)
+	}
+	defer specCleanup()
+
+	podID, err := crictl.RunPod(containerdRuntime, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to run pod: %v", err)
+	}
+
+	baseSpec := SimpleSpec("base-cont", "basic/busybox", []string{"sleep", "1000"}, nil)
+	baseSpecFile, baseCleanup, err := testutil.WriteTmpFile("baseSpec", baseSpec)
+	if err != nil {
+		t.Fatalf("failed to write base container spec: %v", err)
+	}
+	defer baseCleanup()
+
+	baseContID, err := crictl.Create(podID, baseSpecFile, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to create base container: %v", err)
+	}
+	if _, err := crictl.Start(baseContID); err != nil {
+		t.Fatalf("failed to start base container: %v", err)
+	}
+	defer func() {
+		if err := crictl.StopPodAndContainers(podID, []string{baseContID}); err != nil {
+			t.Errorf("failed to stop pod and base container: %v", err)
+		}
+	}()
+
+	// Continuously query state and exec on baseContID while sibling containers
+	// are concurrently created, started, and removed.
+	stopPoller := make(chan struct{})
+	pollerErr := make(chan error, 1)
+	go func() {
+		defer close(pollerErr)
+		for {
+			select {
+			case <-stopPoller:
+				return
+			default:
+			}
+			state, err := criContainerState(crictl, baseContID)
+			if err != nil {
+				pollerErr <- fmt.Errorf("inspecting base container during concurrent creates: %w", err)
+				return
+			}
+			if state != "CONTAINER_RUNNING" {
+				pollerErr <- fmt.Errorf("base container state = %q, want CONTAINER_RUNNING", state)
+				return
+			}
+			if _, err := crictl.Exec(baseContID, "true"); err != nil {
+				pollerErr <- fmt.Errorf("exec on base container during concurrent creates: %w", err)
+				return
+			}
+		}
+	}()
+
+	const numWorkers = 4
+	var wg sync.WaitGroup
+	workerErrs := make(chan error, numWorkers)
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			spec := SimpleSpec(fmt.Sprintf("worker-%d", idx), "basic/busybox", []string{"sleep", "1000"}, nil)
+			specFile, clean, err := testutil.WriteTmpFile(fmt.Sprintf("workerSpec-%d", idx), spec)
+			if err != nil {
+				workerErrs <- fmt.Errorf("worker %d WriteTmpFile: %w", idx, err)
+				return
+			}
+			defer clean()
+
+			contID, err := crictl.Create(podID, specFile, sbSpecFile)
+			if err != nil {
+				workerErrs <- fmt.Errorf("worker %d Create: %w", idx, err)
+				return
+			}
+			if _, err := crictl.Start(contID); err != nil {
+				if rmErr := crictl.Rm(contID); rmErr != nil {
+					err = fmt.Errorf("%w (cleanup Rm: %w)", err, rmErr)
+				}
+				workerErrs <- fmt.Errorf("worker %d Start: %w", idx, err)
+				return
+			}
+			if _, err := crictl.Exec(contID, "true"); err != nil {
+				if stopErr := crictl.StopContainer(contID); stopErr != nil {
+					err = fmt.Errorf("%w (cleanup StopContainer: %w)", err, stopErr)
+				}
+				workerErrs <- fmt.Errorf("worker %d Exec: %w", idx, err)
+				return
+			}
+			if err := crictl.StopContainer(contID); err != nil {
+				workerErrs <- fmt.Errorf("worker %d StopContainer: %w", idx, err)
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(stopPoller)
+	close(workerErrs)
+
+	for err := range workerErrs {
+		t.Errorf("concurrent container worker failed: %v", err)
+	}
+	if err := <-pollerErr; err != nil {
+		t.Errorf("base container poller failed: %v", err)
+	}
+
+	if count, err := countShimProcesses(t, podID); err != nil {
+		t.Fatalf("failed to count shim processes for podID %s: %v", podID, err)
+	} else if count != 1 {
+		t.Errorf("got %d shim processes for podID %s, want 1", count, podID)
+	}
+}
+
+// inspectProcessFDs returns the total number of open FDs for pid, the number of
+// inotify FDs, and FD targets that match any of the given substrings.
+func inspectProcessFDs(pid string, matchSubstrs ...string) (total int, inotifyCount int, matched []string, err error) {
+	fdDir := filepath.Join("/proc", pid, "fd")
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	skipped := false
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(fdDir, e.Name()))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// The FD closed between ReadDir and Readlink.
+				skipped = true
+				continue
+			}
+			return 0, 0, nil, err
+		}
+		total++
+		if target == "anon_inode:inotify" {
+			inotifyCount++
+		}
+		for _, substr := range matchSubstrs {
+			if substr != "" && strings.Contains(target, substr) {
+				matched = append(matched, target)
+				break
+			}
+		}
+	}
+	if skipped {
+		recheck, err := os.ReadDir(fdDir)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		if len(recheck) == 0 {
+			return 0, 0, nil, fmt.Errorf("process %s has no open FDs", pid)
+		}
+	}
+	if total == 0 {
+		return 0, 0, nil, fmt.Errorf("process %s has no open FDs", pid)
+	}
+	return total, inotifyCount, matched, nil
+}
+
+// TestSubcontainerRestartsWithGrouping verifies that repeatedly creating,
+// starting, stopping, and removing a sub-container inside a grouped pod (as in
+// CrashLoopBackOff) keeps the single shared shim process alive with the same
+// PID, does not leak FDs (such as per-container shim log files or cgroup
+// inotify watches) after containers are removed, and does not disrupt sibling
+// containers.
+func TestSubcontainerRestartsWithGrouping(t *testing.T) {
+	crictl, cleanup, err := setup(t, true /* enableGrouping */)
+	if err != nil {
+		t.Fatalf("failed to setup crictl: %v", err)
+	}
+	defer cleanup()
+
+	if err := crictl.Import("basic/busybox"); err != nil {
+		t.Fatalf("failed to import image: %v", err)
+	}
+
+	sbSpec := Sandbox(testutil.RandomID("restarts-grouping"))
+	sbSpecFile, specCleanup, err := testutil.WriteTmpFile("sbSpec", sbSpec)
+	if err != nil {
+		t.Fatalf("failed to write sandbox spec: %v", err)
+	}
+	defer specCleanup()
+
+	podID, err := crictl.RunPod(containerdRuntime, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to run pod: %v", err)
+	}
+
+	baseSpec := SimpleSpec("sidecar", "basic/busybox", []string{"sleep", "1000"}, nil)
+	baseSpecFile, baseCleanup, err := testutil.WriteTmpFile("baseSpec", baseSpec)
+	if err != nil {
+		t.Fatalf("failed to write sidecar spec: %v", err)
+	}
+	defer baseCleanup()
+
+	sidecarID, err := crictl.Create(podID, baseSpecFile, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to create sidecar container: %v", err)
+	}
+	if _, err := crictl.Start(sidecarID); err != nil {
+		t.Fatalf("failed to start sidecar container: %v", err)
+	}
+	defer func() {
+		if err := crictl.StopPodAndContainers(podID, []string{sidecarID}); err != nil {
+			t.Errorf("failed to stop pod and sidecar: %v", err)
+		}
+	}()
+
+	initialShims, err := getShimPIDs(podID)
+	if err != nil || len(initialShims) != 1 {
+		t.Fatalf("getShimPIDs(%s) = %v, %v; want 1 shim PID", podID, initialShims, err)
+	}
+	initialShimPID := initialShims[0]
+
+	baseFDs, baseInotify, _, err := inspectProcessFDs(initialShimPID)
+	if err != nil {
+		t.Fatalf("inspectProcessFDs(%s) before restarts: %v", initialShimPID, err)
+	}
+
+	const iterations = 5
+	removedContIDs := make([]string, 0, iterations)
+	for i := 0; i < iterations; i++ {
+		restartSpec := SimpleSpec(fmt.Sprintf("restarting-%d", i), "basic/busybox", []string{"sleep", "1000"}, nil)
+		restartSpecFile, restartCleanup, err := testutil.WriteTmpFile(fmt.Sprintf("restartSpec-%d", i), restartSpec)
+		if err != nil {
+			t.Fatalf("iteration %d: WriteTmpFile failed: %v", i, err)
+		}
+
+		contID, err := crictl.Create(podID, restartSpecFile, sbSpecFile)
+		if err != nil {
+			restartCleanup()
+			t.Fatalf("iteration %d: Create failed: %v", i, err)
+		}
+		if _, err := crictl.Start(contID); err != nil {
+			if rmErr := crictl.Rm(contID); rmErr != nil {
+				t.Logf("iteration %d: cleanup Rm(%s): %v", i, contID, rmErr)
+			}
+			restartCleanup()
+			t.Fatalf("iteration %d: Start failed: %v", i, err)
+		}
+		if err := crictl.StopContainer(contID); err != nil {
+			restartCleanup()
+			t.Fatalf("iteration %d: StopContainer failed: %v", i, err)
+		}
+		removedContIDs = append(removedContIDs, contID)
+		restartCleanup()
+	}
+
+	shimsAfter, err := getShimPIDs(podID)
+	if err != nil || len(shimsAfter) != 1 {
+		t.Fatalf("getShimPIDs(%s) after restarts = %v, %v; want 1 shim PID", podID, shimsAfter, err)
+	}
+	if shimsAfter[0] != initialShimPID {
+		t.Errorf("shim PID changed across sub-container restarts: got %s, want %s", shimsAfter[0], initialShimPID)
+	} else {
+		var afterFDs, afterInotify int
+		inspected := false
+		if err := testutil.Poll(func() error {
+			inspected = false
+			fds, inotify, leakedFDs, err := inspectProcessFDs(initialShimPID, removedContIDs...)
+			if err != nil {
+				return fmt.Errorf("inspectProcessFDs(%s) after restarts: %w", initialShimPID, err)
+			}
+			afterFDs, afterInotify, inspected = fds, inotify, true
+			var errs []error
+			if len(leakedFDs) > 0 {
+				errs = append(errs, fmt.Errorf("shim still holds open FDs for removed containers: %v", leakedFDs))
+			}
+			if afterInotify > baseInotify {
+				errs = append(errs, fmt.Errorf("shim leaked %d inotify FDs across %d sub-container restarts (before=%d, after=%d)",
+					afterInotify-baseInotify, iterations, baseInotify, afterInotify))
+			}
+			return errors.Join(errs...)
+		}, 5*time.Second); err != nil {
+			t.Error(err)
+		}
+		if inspected {
+			t.Logf("Shim FDs before=%d (inotify=%d), after %d restarts=%d (inotify=%d)",
+				baseFDs, baseInotify, iterations, afterFDs, afterInotify)
+		}
+	}
+
+	if _, err := crictl.Exec(sidecarID, "true"); err != nil {
+		t.Errorf("sidecar container not responsive after sibling restarts: %v", err)
+	}
+}
+
+// TestTTYContainersRecreateWithGrouping verifies that multiple TTY-enabled
+// sub-containers sharing a grouped shim's console platform can output logs
+// independently, and that removing all TTY sub-containers does not close or
+// break the shared console platform for subsequent TTY containers in the pod.
+func TestTTYContainersRecreateWithGrouping(t *testing.T) {
+	crictl, cleanup, err := setup(t, true /* enableGrouping */)
+	if err != nil {
+		t.Fatalf("failed to setup crictl: %v", err)
+	}
+	defer cleanup()
+
+	if err := crictl.Import("basic/busybox"); err != nil {
+		t.Fatalf("failed to import image: %v", err)
+	}
+
+	sbSpec := Sandbox(testutil.RandomID("tty-grouping"))
+	sbSpecFile, specCleanup, err := testutil.WriteTmpFile("sbSpec", sbSpec)
+	if err != nil {
+		t.Fatalf("failed to write sandbox spec: %v", err)
+	}
+	defer specCleanup()
+
+	podID, err := crictl.RunPod(containerdRuntime, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to run pod: %v", err)
+	}
+	var activeConts []string
+	defer func() {
+		if err := crictl.StopPodAndContainers(podID, activeConts); err != nil {
+			t.Errorf("failed to stop pod and containers: %v", err)
+		}
+	}()
+
+	startTTYContainer := func(name, msg string) string {
+		t.Helper()
+		spec := SimpleSpec(name, "basic/busybox", []string{"sh", "-c", `echo "$1" && sleep 1000`, "--", msg}, map[string]any{
+			"tty":   true,
+			"stdin": true,
+		})
+		specFile, clean, err := testutil.WriteTmpFile(name, spec)
+		if err != nil {
+			t.Fatalf("WriteTmpFile(%s): %v", name, err)
+		}
+		defer clean()
+
+		contID, err := crictl.Create(podID, specFile, sbSpecFile)
+		if err != nil {
+			t.Fatalf("Create(%s): %v", name, err)
+		}
+		if _, err := crictl.Start(contID); err != nil {
+			t.Fatalf("Start(%s): %v", name, err)
+		}
+		if err := testutil.Poll(func() error {
+			out, err := crictl.Logs(contID)
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(out, msg) {
+				return fmt.Errorf("logs for %s = %q, want substring %q", name, out, msg)
+			}
+			return nil
+		}, 10*time.Second); err != nil {
+			t.Fatalf("waiting for TTY logs on %s: %v", name, err)
+		}
+		return contID
+	}
+
+	tty1 := startTTYContainer("tty-1", "hello-from-tty-1")
+	tty2 := startTTYContainer("tty-2", "hello-from-tty-2")
+
+	// Stop and remove both TTY containers, then start a third TTY container to
+	// ensure the shared console platform in runscService was not closed when the
+	// previous TTY containers were deleted.
+	if err := crictl.StopContainer(tty1); err != nil {
+		t.Fatalf("StopContainer(tty1): %v", err)
+	}
+	if err := crictl.StopContainer(tty2); err != nil {
+		t.Fatalf("StopContainer(tty2): %v", err)
+	}
+
+	tty3 := startTTYContainer("tty-3", "hello-from-tty-3")
+	activeConts = append(activeConts, tty3)
+}
+
+// TestMultiContainerPauseResumeAndResourcesWithGrouping verifies that pause,
+// resume, and in-place resource updates in a grouped pod only affect the
+// targeted sub-container and do not bleed into sibling containers sharing the
+// shim.
+func TestMultiContainerPauseResumeAndResourcesWithGrouping(t *testing.T) {
+	crictl, cleanup, err := setup(t, true /* enableGrouping */)
+	if err != nil {
+		t.Fatalf("failed to setup crictl: %v", err)
+	}
+	defer cleanup()
+
+	if err := crictl.Import("basic/busybox"); err != nil {
+		t.Fatalf("failed to import image: %v", err)
+	}
+
+	sbSpec := Sandbox(testutil.RandomID("multi-res-grouping"))
+	sbSpecFile, specCleanup, err := testutil.WriteTmpFile("sbSpec", sbSpec)
+	if err != nil {
+		t.Fatalf("failed to write sandbox spec: %v", err)
+	}
+	defer specCleanup()
+
+	podID, err := crictl.RunPod(containerdRuntime, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to run pod: %v", err)
+	}
+
+	const (
+		cont1InitMem    = int64(64 * 1024 * 1024)
+		cont1UpdatedMem = int64(96 * 1024 * 1024)
+		cont2InitMem    = int64(128 * 1024 * 1024)
+	)
+
+	spec1 := SimpleSpec("cont1", "basic/busybox", []string{"sleep", "1000"}, map[string]any{
+		"linux": map[string]any{
+			"resources": map[string]any{"memory_limit_in_bytes": cont1InitMem},
+		},
+	})
+	specFile1, clean1, err := testutil.WriteTmpFile("spec1", spec1)
+	if err != nil {
+		t.Fatalf("WriteTmpFile(spec1): %v", err)
+	}
+	defer clean1()
+
+	spec2 := SimpleSpec("cont2", "basic/busybox", []string{"sleep", "1000"}, map[string]any{
+		"linux": map[string]any{
+			"resources": map[string]any{"memory_limit_in_bytes": cont2InitMem},
+		},
+	})
+	specFile2, clean2, err := testutil.WriteTmpFile("spec2", spec2)
+	if err != nil {
+		t.Fatalf("WriteTmpFile(spec2): %v", err)
+	}
+	defer clean2()
+
+	contID1, err := crictl.Create(podID, specFile1, sbSpecFile)
+	if err != nil {
+		t.Fatalf("Create(cont1): %v", err)
+	}
+	if _, err := crictl.Start(contID1); err != nil {
+		t.Fatalf("Start(cont1): %v", err)
+	}
+
+	contID2, err := crictl.Create(podID, specFile2, sbSpecFile)
+	if err != nil {
+		t.Fatalf("Create(cont2): %v", err)
+	}
+	if _, err := crictl.Start(contID2); err != nil {
+		t.Fatalf("Start(cont2): %v", err)
+	}
+	defer func() {
+		if err := crictl.StopPodAndContainers(podID, []string{contID1, contID2}); err != nil {
+			t.Errorf("failed to stop pod and containers: %v", err)
+		}
+	}()
+
+	// Pause cont1 and verify cont2 remains RUNNING and responsive to exec.
+	if err := crictl.PauseContainer(contID1); err != nil {
+		t.Fatalf("PauseContainer(cont1): %v", err)
+	}
+	if st1, err := crictl.ContainerStatusCTR(contID1); err != nil || st1 != "PAUSED" {
+		t.Fatalf("cont1 status after pause = %q, %v; want PAUSED", st1, err)
+	}
+	if st2, err := crictl.ContainerStatusCTR(contID2); err != nil || st2 != "RUNNING" {
+		t.Fatalf("cont2 status while cont1 paused = %q, %v; want RUNNING", st2, err)
+	}
+	if _, err := crictl.Exec(contID2, "true"); err != nil {
+		t.Fatalf("exec on cont2 while cont1 paused failed: %v", err)
+	}
+
+	if err := crictl.ResumeContainer(contID1); err != nil {
+		t.Fatalf("ResumeContainer(cont1): %v", err)
+	}
+	if st1, err := crictl.ContainerStatusCTR(contID1); err != nil || st1 != "RUNNING" {
+		t.Fatalf("cont1 status after resume = %q, %v; want RUNNING", st1, err)
+	}
+
+	// Update cont1 memory limit and verify cont2's memory limit is untouched.
+	if err := crictl.UpdateContainerResources(contID1, cont1UpdatedMem); err != nil {
+		t.Fatalf("UpdateContainerResources(cont1): %v", err)
+	}
+	if got1, err := criInspectMemoryLimitBytes(crictl, contID1); err != nil || got1 != cont1UpdatedMem {
+		t.Errorf("cont1 memory limit after update = %d, %v; want %d", got1, err, cont1UpdatedMem)
+	}
+	if got2, err := criInspectMemoryLimitBytes(crictl, contID2); err != nil || got2 != cont2InitMem {
+		t.Errorf("cont2 memory limit after cont1 update = %d, %v; want %d", got2, err, cont2InitMem)
+	}
+}
+
+// TestMultiContainerExitCodesWithGrouping verifies that distinct exit statuses
+// across multiple sub-containers in a grouped pod are routed to the right
+// container without affecting running siblings.
+func TestMultiContainerExitCodesWithGrouping(t *testing.T) {
+	crictl, cleanup, err := setup(t, true /* enableGrouping */)
+	if err != nil {
+		t.Fatalf("failed to setup crictl: %v", err)
+	}
+	defer cleanup()
+
+	if err := crictl.Import("basic/busybox"); err != nil {
+		t.Fatalf("failed to import image: %v", err)
+	}
+
+	sbSpec := Sandbox(testutil.RandomID("exit-codes-grouping"))
+	sbSpecFile, specCleanup, err := testutil.WriteTmpFile("sbSpec", sbSpec)
+	if err != nil {
+		t.Fatalf("failed to write sandbox spec: %v", err)
+	}
+	defer specCleanup()
+
+	podID, err := crictl.RunPod(containerdRuntime, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to run pod: %v", err)
+	}
+
+	runSpec := SimpleSpec("running", "basic/busybox", []string{"sleep", "1000"}, nil)
+	runSpecFile, runClean, err := testutil.WriteTmpFile("runSpec", runSpec)
+	if err != nil {
+		t.Fatalf("WriteTmpFile(runSpec): %v", err)
+	}
+	defer runClean()
+
+	runContID, err := crictl.Create(podID, runSpecFile, sbSpecFile)
+	if err != nil {
+		t.Fatalf("Create(running): %v", err)
+	}
+	if _, err := crictl.Start(runContID); err != nil {
+		t.Fatalf("Start(running): %v", err)
+	}
+	allConts := []string{runContID}
+	defer func() {
+		if err := crictl.StopPodAndContainers(podID, allConts); err != nil {
+			t.Errorf("failed to stop pod and containers: %v", err)
+		}
+	}()
+
+	for _, tc := range []struct {
+		name     string
+		cmd      []string
+		wantCode string
+	}{
+		{name: "exit-0", cmd: []string{"sh", "-c", "exit 0"}, wantCode: "0"},
+		{name: "exit-42", cmd: []string{"sh", "-c", "exit 42"}, wantCode: "42"},
+		{name: "exit-sigkill", cmd: []string{"sh", "-c", "kill -9 $$"}, wantCode: "137"},
+	} {
+		spec := SimpleSpec(tc.name, "basic/busybox", tc.cmd, nil)
+		specFile, clean, err := testutil.WriteTmpFile(tc.name, spec)
+		if err != nil {
+			t.Fatalf("WriteTmpFile(%s): %v", tc.name, err)
+		}
+		defer clean()
+
+		contID, err := crictl.Create(podID, specFile, sbSpecFile)
+		if err != nil {
+			t.Fatalf("Create(%s): %v", tc.name, err)
+		}
+		allConts = append(allConts, contID)
+		if _, err := crictl.Start(contID); err != nil {
+			t.Fatalf("Start(%s): %v", tc.name, err)
+		}
+
+		if err := testutil.Poll(func() error {
+			state, err := criContainerState(crictl, contID)
+			if err != nil {
+				return err
+			}
+			if state != "CONTAINER_EXITED" {
+				return fmt.Errorf("%s state = %q, want CONTAINER_EXITED", tc.name, state)
+			}
+			return nil
+		}, 20*time.Second); err != nil {
+			t.Fatalf("waiting for %s to exit: %v", tc.name, err)
+		}
+
+		gotCode, err := crictl.InspectGoTemplate(contID, `{{.status.exitCode}}`)
+		if err != nil {
+			t.Fatalf("inspecting exitCode for %s: %v", tc.name, err)
+		}
+		if gotCode != tc.wantCode {
+			t.Errorf("%s exitCode = %q, want %q", tc.name, gotCode, tc.wantCode)
+		}
+	}
+
+	if state, err := criContainerState(crictl, runContID); err != nil || state != "CONTAINER_RUNNING" {
+		t.Errorf("running sibling state = %q, %v; want CONTAINER_RUNNING", state, err)
 	}
 }
 
