@@ -22,7 +22,9 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -563,4 +565,96 @@ func TestAsyncLoadShortRead(t *testing.T) {
 	if !dst.HasUniqueRef(fr) {
 		t.Error("page loader still holds a reference after reporting EIO")
 	}
+}
+
+// shutdownPageReader holds the first page in flight while the second read fails.
+type shutdownPageReader struct {
+	io.ReaderAt
+	release <-chan struct{}
+}
+
+func (r shutdownPageReader) ReadAt(p []byte, off int64) (int, error) {
+	if off == int64(hostarch.PageSize) {
+		return 0, io.ErrUnexpectedEOF
+	}
+	<-r.release
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+func TestDecommitDuringAsyncLoad(t *testing.T) {
+	// With two reads in flight, the first must drain even if the second fails.
+	t.Run("inflight", func(t *testing.T) { testDecommitDuringAsyncLoad(t, 2, 0, linuxerr.EIO) })
+	// With a single read slot, discarding the second page must skip its failing read.
+	t.Run("unstarted", func(t *testing.T) { testDecommitDuringAsyncLoad(t, 1, 1, nil) })
+}
+
+func testDecommitDuringAsyncLoad(t *testing.T, maxParallel int, discardPage uint64, wantErr error) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newSaveTestMemoryFile(t, "", false)
+		fr := allocateSaveTestPages(t, src)
+		pwritePage(t, src, fr, 0, 42)
+		pwritePage(t, src, fr, 1, 99)
+		pwritePage(t, src, fr, 2, 7)
+		meta, pages := saveTestPageFiles(t, src, false)
+
+		page := uint64(hostarch.PageSize)
+		release := make(chan struct{})
+		dst := newSaveTestMemoryFile(t, "", false)
+		other := newSaveTestMemoryFile(t, "", false)
+		reader := stateio.NewIOReader(shutdownPageReader{bytes.NewReader(pages), release}, page, 1, maxParallel)
+		done := make(chan error, 1)
+		loader, err := StartAsyncPagesFileLoad(reader, func(err error) { done <- err }, nil, AsyncPagesFileLoadOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dst.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader}); err != nil {
+			close(release)
+			loader.MemoryFilesDone()
+			<-done
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { dst.DecRef(fr) })
+		synctest.Wait() // The first read is held until release.
+
+		var workers sync.WaitGroup
+		var loadErr error
+		if wantErr == linuxerr.EIO {
+			workers.Go(func() {
+				loadErr = other.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader})
+				if loadErr == nil {
+					t.Cleanup(func() { other.DecRef(fr) })
+				}
+			})
+		}
+
+		start := fr.Start + discardPage*page
+		returned := false
+		workers.Go(func() {
+			dst.Decommit(memmap.FileRange{Start: start, End: start + page})
+			returned = true
+		})
+		synctest.Wait()
+		if wantErr == linuxerr.EIO && loadErr != linuxerr.EIO {
+			t.Errorf("new LoadFrom while reader is draining: got %v, want EIO", loadErr)
+		}
+		if returned != (wantErr == nil) {
+			t.Errorf("Decommit returned before releasing the read: got %t, want %t", returned, wantErr == nil)
+		}
+		close(release)
+		workers.Wait()
+		loader.MemoryFilesDone()
+		if err := <-done; err != wantErr {
+			t.Fatalf("restore error: got %v, want %v", err, wantErr)
+		}
+		got := make([]byte, 3*page)
+		if _, err := dst.file.ReadAt(got, int64(fr.Start)); err != nil {
+			t.Fatal(err)
+		}
+		if b := got[discardPage*page+17]; b != 0 {
+			t.Errorf("discarded byte: got %d, want 0", b)
+		}
+		if b := got[2*page+17]; wantErr == nil && b != 7 {
+			t.Errorf("neighboring page: got %d, want 7", b)
+		}
+	})
 }
