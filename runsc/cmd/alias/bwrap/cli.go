@@ -16,7 +16,9 @@ package bwrap
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,6 +37,8 @@ import (
 const (
 	flagBind          = "bind"
 	flagRoBind        = "ro-bind"
+	flagBindTry       = "bind-try"
+	flagRoBindTry     = "ro-bind-try"
 	flagTmpfs         = "tmpfs"
 	flagUnshareNet    = "unshare-net"
 	flagChdir         = "chdir"
@@ -76,6 +80,8 @@ type Cli struct {
 	// Placeholders for bwrap flags.
 	bind          string
 	roBind        string
+	bindTry       string
+	roBindTry     string
 	tmpfs         string
 	unshareNet    bool
 	chdir         string
@@ -123,6 +129,8 @@ func (*Cli) Usage() string {
 func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.bind, flagBind, "", "Bind mount SRC to DEST.")
 	f.StringVar(&c.roBind, flagRoBind, "", "Read-only bind mount SRC to DEST.")
+	f.StringVar(&c.bindTry, flagBindTry, "", "Bind mount SRC to DEST, or skip the mount if SRC does not exist.")
+	f.StringVar(&c.roBindTry, flagRoBindTry, "", "Read-only bind mount SRC to DEST, or skip the mount if SRC does not exist.")
 	f.StringVar(&c.tmpfs, flagTmpfs, "", "Mount tmpfs at DEST.")
 	f.BoolVar(&c.unshareNet, flagUnshareNet, false, "Unshare network namespace.")
 	f.StringVar(&c.chdir, flagChdir, "", "Change directory to DIR.")
@@ -166,11 +174,20 @@ func (c *Cli) FetchSpec(_ *config.Config, _ *flag.FlagSet) (string, *specs.Spec,
 }
 
 // parseBwrapArgs parses the bwrap arguments and returns a bwrapConfig struct.
+// It makes no host changes.
 func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
+	return parseArgs(bwrapArgs, nil)
+}
+
+// parseArgs parses the bwrap arguments. If makeDir is set, parseArgs calls
+// it for each --dir that a bind mount backs, when it reads that flag.
+func parseArgs(bwrapArgs []string, makeDir func(HostDir) error) (*bwrapConfig, error) {
 	cfg := &bwrapConfig{
-		Env: os.Environ(),
-		UID: -1,
-		GID: -1,
+		Env:     os.Environ(),
+		UID:     -1,
+		GID:     -1,
+		args:    bwrapArgs,
+		makeDir: makeDir,
 	}
 	var err error
 	for i := 0; i < len(bwrapArgs); {
@@ -205,10 +222,8 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 		// Parse the flags.
 		strippedArg := strings.TrimPrefix(arg, "--")
 		switch strippedArg {
-		case flagBind:
-			i, err = cfg.parseBind(bwrapArgs, i)
-		case flagRoBind:
-			i, err = cfg.parseRoBind(bwrapArgs, i)
+		case flagBind, flagRoBind, flagBindTry, flagRoBindTry:
+			i, err = cfg.parseBindMount(bwrapArgs, i)
 		case flagTmpfs:
 			i, err = cfg.parseTmpfs(bwrapArgs, i)
 		case flagUnshareNet:
@@ -293,27 +308,73 @@ func (c *Cli) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 Flags parsing functions below.
 */
 
-func (c *bwrapConfig) parseBind(args []string, i int) (int, error) {
+// parseBindMount handles --bind, --ro-bind, --bind-try and --ro-bind-try.
+// The -try forms skip the mount when SRC does not exist. Other errors with
+// SRC fail. When the parse applies each --dir on the host, a -try flag also
+// mounts a SRC that an earlier --dir creates.
+func (c *bwrapConfig) parseBindMount(args []string, i int) (int, error) {
+	name := strings.TrimPrefix(args[i], "--")
+	readOnly := name == flagRoBind || name == flagRoBindTry
+	try := name == flagBindTry || name == flagRoBindTry
 	if i+2 >= len(args) {
-		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagBind)
+		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", name)
 	}
-	mnt, err := c.newMount(args[i+1], args[i+2], sandbox.MountTypeBind, false /* readOnly */)
+	src, dst := args[i+1], args[i+2]
+	// Check SRC before DEST, so that a -try flag with a missing SRC skips
+	// the mount whatever DEST is.
+	source, err := bindSource(src)
+	if try && errors.Is(err, fs.ErrNotExist) {
+		return i + 3, nil
+	}
 	if err != nil {
 		return i, err
 	}
-	c.Mounts = append(c.Mounts, mnt)
-	return i + 3, nil
-}
-
-func (c *bwrapConfig) parseRoBind(args []string, i int) (int, error) {
-	if i+2 >= len(args) {
-		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagRoBind)
+	// SRC as given decides whether the mount includes submounts, so that a
+	// symlink to "/" does not change that decision. filepath.Abs spells a
+	// relative SRC from $PWD when $PWD names the working directory, so a
+	// $PWD that spells "/" through a symlink does not make it "/" either.
+	absSrc, err := filepath.Abs(src)
+	if err != nil {
+		return i, fmt.Errorf("bwrap: Can't get absolute path for source path %v: %v", src, err)
 	}
-	mnt, err := c.newMount(args[i+1], args[i+2], sandbox.MountTypeBind, true /* readOnly */)
+	mnt, err := c.newBindMount(source, dst, readOnly, source == "/" && absSrc == "/")
 	if err != nil {
 		return i, err
 	}
+	idx := len(c.Mounts)
 	c.Mounts = append(c.Mounts, mnt)
+	// Keep the spellings of SRC that name source for mapCWD. For a relative
+	// SRC, SRC made absolute against getcwd(2) can differ from absSrc, for
+	// example when $PWD goes through a symlink. It stands for SRC as given
+	// when absSrc does not name source: when SRC has ".." after a symlink,
+	// cleaning ".." lexically can collapse it before following the symlink
+	// and name a different host path.
+	names := func(path string) bool {
+		if path == source {
+			return true
+		}
+		resolved, err := bindSource(path)
+		return err == nil && resolved == source
+	}
+	var spelling bindSpelling
+	if names(absSrc) {
+		spelling.given = absSrc
+	}
+	if !filepath.IsAbs(src) {
+		if physSrc, err := absFromPhysicalCWD(src); err == nil && physSrc != absSrc && names(physSrc) {
+			if spelling.given == "" {
+				spelling.given = physSrc
+			} else {
+				spelling.physical = physSrc
+			}
+		}
+	}
+	if spelling != (bindSpelling{}) {
+		if c.bindSrc == nil {
+			c.bindSrc = make(map[int]bindSpelling)
+		}
+		c.bindSrc[idx] = spelling
+	}
 	return i + 3, nil
 }
 
@@ -321,7 +382,7 @@ func (c *bwrapConfig) parseTmpfs(args []string, i int) (int, error) {
 	if i+1 >= len(args) {
 		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagTmpfs)
 	}
-	mnt, err := c.newMount("", args[i+1], sandbox.MountTypeTmpfs, false /* readOnly */)
+	mnt, err := c.newMount(args[i+1], sandbox.MountTypeTmpfs)
 	if err != nil {
 		return i, err
 	}
@@ -333,8 +394,9 @@ func (c *bwrapConfig) parseTmpfs(args []string, i int) (int, error) {
 // parseDir handles --dir DEST. It is a no-op
 // when DEST exists, otherwise a mkdir in whatever filesystem holds DEST. When
 // a bind mount declared before --dir covers DEST, that filesystem is on the
-// host, so do() applies the same rules to the host path. Otherwise DEST lives
-// in a sandbox filesystem that runsc cannot reach before the sandbox starts.
+// host, so setupHost applies the same rules to the host path. Otherwise DEST
+// lives in a sandbox filesystem that runsc cannot reach before the sandbox
+// starts.
 // DEST already exists there if an earlier mount sits at or below it, so --dir
 // does nothing. If not, an empty tmpfs mounted at DEST stands in for the
 // directory.
@@ -349,13 +411,18 @@ func (c *bwrapConfig) parseDir(args []string, i int) (int, error) {
 		if perms != nil {
 			dir.Perms = *perms
 		}
+		if c.makeDir != nil {
+			if err := c.makeDir(dir); err != nil {
+				return i, fmt.Errorf("bwrap: Can't mkdir %s: %v", dst, err)
+			}
+		}
 		c.HostDirs = append(c.HostDirs, dir)
 		return i + 2, nil
 	}
 	if c.hasMountAtOrBelow(dst) {
 		return i + 2, nil
 	}
-	mnt, err := c.newMount("", dst, sandbox.MountTypeTmpfs, false /* readOnly */)
+	mnt, err := c.newMount(dst, sandbox.MountTypeTmpfs)
 	if err != nil {
 		return i, err
 	}
@@ -456,7 +523,7 @@ func (c *bwrapConfig) parseProc(args []string, i int) (int, error) {
 			return i + 2, nil
 		}
 	}
-	mnt, err := c.newMount("", dst, sandbox.MountTypeProc, false /* readOnly */)
+	mnt, err := c.newMount(dst, sandbox.MountTypeProc)
 	if err != nil {
 		return i, err
 	}
@@ -479,11 +546,11 @@ func (c *bwrapConfig) parseDev(args []string, i int) (int, error) {
 			return i + 2, nil
 		}
 	}
-	dev, err := c.newMount("", dst, sandbox.MountTypeDevtmpfs, false /* readOnly */)
+	dev, err := c.newMount(dst, sandbox.MountTypeDevtmpfs)
 	if err != nil {
 		return i, err
 	}
-	pts, err := c.newMount("", filepath.Join(dst, "pts"), sandbox.MountTypeDevpts, false /* readOnly */)
+	pts, err := c.newMount(filepath.Join(dst, "pts"), sandbox.MountTypeDevpts)
 	if err != nil {
 		return i, err
 	}
