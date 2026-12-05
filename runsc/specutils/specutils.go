@@ -238,6 +238,10 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 	default:
 	}
 
+	if err := validateFileOps(spec, conf, noRootContainer); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -1339,6 +1343,7 @@ func Features() *features.Features {
 		annotations["dev.gvisor.container-name-remap."] = ""
 		annotations[AnnotationRootfsUpperTar] = ""
 		annotations[AnnotationProductName] = ""
+		annotations[AnnotationFileOps] = ""
 		annotations["dev.gvisor.internal.seccomp."] = ""
 		annotations["dev.gvisor.internal.seccomp.cont"] = "RuntimeDefault"
 		annotations[AnnotationTPU] = ""
@@ -1357,6 +1362,7 @@ func Features() *features.Features {
 		unsafeAnnotations = append(unsafeAnnotations,
 			"dev.gvisor.container-name-remap.",
 			AnnotationRootfsUpperTar,
+			AnnotationFileOps,
 			"dev.gvisor.internal.seccomp.",
 			AnnotationTPU,
 			AnnotationCPUFeatures,

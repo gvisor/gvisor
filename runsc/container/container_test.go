@@ -978,6 +978,830 @@ func TestProductName(t *testing.T) {
 	}
 }
 
+// fileOpsCase is a container test case for the file operations annotation.
+type fileOpsCase struct {
+	name string
+	// ops is the annotation value. "$B" stands for the host directory of
+	// the bind mount.
+	ops string
+	// data is the data of the files that --pass-fd gives as fds 5, 6, ...
+	data []string
+	// pass returns the files that --pass-fd gives, by guest descriptor,
+	// instead of data.
+	pass func(t *testing.T) map[int]*os.File
+	// mntMode is the mode of a tmpfs at /mnt, if not empty.
+	mntMode string
+	// rootOverlay makes the root writable with an overlay in memory.
+	rootOverlay bool
+	// nonRoot runs the container as 1000:1000 with caps, by default none.
+	nonRoot bool
+	caps    []string
+	// ambient also makes caps inheritable and ambient.
+	ambient bool
+	cwd     string
+	// pathPrefix is added at the start of PATH.
+	pathPrefix string
+	// bind is "rw" or "ro" to bind a new host directory at the same path in
+	// the container.
+	bind string
+	// hostSetup prepares the host directory before the start.
+	hostSetup func(t *testing.T, dir string)
+	// hostFifo lets the gofer open host named pipes.
+	hostFifo bool
+	// argv is the command of the container, by default "/bin/sh -c script".
+	argv []string
+	// script runs in the container and must succeed.
+	script  string
+	wantErr string
+	// hostCheck checks the host directory after the container exits, also
+	// when the start fails.
+	hostCheck func(t *testing.T, dir string)
+}
+
+// fileOpsTestConfig returns a test configuration that enables the file
+// operations annotation.
+func fileOpsTestConfig(t *testing.T) *config.Config {
+	conf := testutil.TestConfig(t)
+	conf.FileOpsAnnotation = config.FileOpsAnnotationEnabled
+	return conf
+}
+
+// newFileOpsData returns a file that holds data.
+func newFileOpsData(t *testing.T, data string) *os.File {
+	f, err := os.CreateTemp(t.TempDir(), "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if _, err := f.WriteString(data); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// writeFileOpsHostFile returns a hostSetup function that writes a file.
+func writeFileOpsHostFile(name, data string, mode os.FileMode) func(t *testing.T, dir string) {
+	return func(t *testing.T, dir string) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(data), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// checkFileOpsHostFile returns a hostCheck function that checks the data and
+// mode of a file.
+func checkFileOpsHostFile(name, data string, mode os.FileMode) func(t *testing.T, dir string) {
+	return func(t *testing.T, dir string) {
+		p := filepath.Join(dir, name)
+		got, err := os.ReadFile(p)
+		if err != nil || string(got) != data {
+			t.Errorf("os.ReadFile(%q) = %q, %v, want %q", p, got, err, data)
+		}
+		if info, err := os.Lstat(p); err != nil || info.Mode() != mode {
+			t.Errorf("os.Lstat(%q) = %v, %v, want mode %v", p, info, err, mode)
+		}
+	}
+}
+
+// runFileOpsCases runs each case in a new container with the configuration
+// that newConf returns.
+func runFileOpsCases(t *testing.T, newConf func(t *testing.T) *config.Config, cases []fileOpsCase) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := ""
+			if tc.bind != "" {
+				dir = t.TempDir()
+				if tc.hostSetup != nil {
+					tc.hostSetup(t, dir)
+				}
+			}
+			argv := tc.argv
+			if argv == nil {
+				script := strings.ReplaceAll(tc.script, "$B", dir)
+				if script == "" {
+					script = "true"
+				}
+				argv = []string{"/bin/sh", "-c", script}
+			}
+			spec := testutil.NewSpecWithArgs(argv...)
+			if tc.pathPrefix != "" {
+				spec.Process.Env = []string{"PATH=" + tc.pathPrefix + ":" + os.Getenv("PATH")}
+			}
+			if tc.mntMode != "" {
+				spec.Mounts = append(spec.Mounts, specs.Mount{Type: "tmpfs", Destination: "/mnt", Options: []string{"mode=" + tc.mntMode}})
+			}
+			if tc.bind != "" {
+				spec.Mounts = append(spec.Mounts, specs.Mount{Type: "bind", Source: dir, Destination: dir, Options: []string{tc.bind}})
+			}
+			spec.Annotations = map[string]string{specutils.AnnotationFileOps: strings.ReplaceAll(tc.ops, "$B", dir)}
+			if tc.nonRoot {
+				spec.Process.User = specs.User{UID: 1000, GID: 1000}
+				spec.Process.Capabilities = &specs.LinuxCapabilities{
+					Bounding:  tc.caps,
+					Effective: tc.caps,
+					Permitted: tc.caps,
+				}
+				if tc.ambient {
+					spec.Process.Capabilities.Inheritable = tc.caps
+					spec.Process.Capabilities.Ambient = tc.caps
+				}
+			}
+			if tc.cwd != "" {
+				spec.Process.Cwd = tc.cwd
+			}
+			conf := newConf(t)
+			if tc.hostFifo {
+				conf.HostFifo = config.HostFifoOpen
+			}
+			if tc.rootOverlay {
+				spec.Root.Readonly = false
+				conf.Overlay2.Set("root:memory")
+			}
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+
+			args := Args{
+				ID:        testutil.RandomContainerID(),
+				Spec:      spec,
+				BundleDir: bundleDir,
+				Attached:  true,
+			}
+			if tc.pass != nil {
+				args.PassFiles = tc.pass(t)
+			} else if len(tc.data) > 0 {
+				args.PassFiles = make(map[int]*os.File)
+				for i, d := range tc.data {
+					args.PassFiles[5+i] = newFileOpsData(t, d)
+				}
+			}
+			ws, err := Run(conf, args)
+			if tc.hostCheck != nil {
+				defer tc.hostCheck(t, dir)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("running container got error %v, want error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("running container: %v", err)
+			}
+			if !ws.Exited() || ws.ExitStatus() != 0 {
+				t.Fatalf("container failed, waitStatus: %v", ws)
+			}
+		})
+	}
+}
+
+// TestFileOpsSymlink checks the symlink operation, in a tmpfs mount and in a
+// writable root with an overlay.
+func TestFileOpsSymlink(t *testing.T) {
+	runFileOpsCases(t, fileOpsTestConfig, []fileOpsCase{
+		{
+			name:    "Created",
+			ops:     `[{"dir": {"path": "/mnt/a/b", "mode": 448}}, {"symlink": {"target": "../x", "path": "/mnt/a/b/l"}}, {"symlink": {"target": "../x", "path": "/mnt/a/b/l"}}]`,
+			mntMode: "0755",
+			script:  `test "$(readlink /mnt/a/b/l)" = ../x && test "$(stat -c '%a %u' /mnt/a /mnt/a/b | tr '\n' ' ')" = "700 0 700 0 "`,
+		},
+		{
+			// The symlink is in "/", in the overlay's upper layer, and the
+			// host root does not change.
+			name:        "WritableRoot",
+			ops:         `[{"dir": {"path": "/gvisor-file-ops-test/var", "mode": 493}}, {"symlink": {"target": "/run", "path": "/gvisor-file-ops-test/var/run"}}]`,
+			rootOverlay: true,
+			script:      `test "$(readlink /gvisor-file-ops-test/var/run)" = /run && test "$(stat -c '%a' /gvisor-file-ops-test/var)" = 755`,
+			hostCheck: func(t *testing.T, _ string) {
+				if _, err := os.Lstat("/gvisor-file-ops-test"); !os.IsNotExist(err) {
+					t.Errorf("os.Lstat(%q) = %v, want ENOENT", "/gvisor-file-ops-test", err)
+				}
+			},
+		},
+		{
+			name:    "MissingParent",
+			ops:     `[{"symlink": {"target": "x", "path": "/mnt/a/l"}}]`,
+			mntMode: "0755",
+			wantErr: `entry 0 (symlink "/mnt/a/l"): no such file or directory`,
+		},
+		{
+			name:    "CreatedByNonRootUser",
+			ops:     `[{"dir": {"path": "/mnt/a", "mode": 493}}, {"symlink": {"target": "x", "path": "/mnt/a/l"}}]`,
+			mntMode: "1777",
+			nonRoot: true,
+			script:  `test "$(readlink /mnt/a/l)" = x && test "$(stat -c '%a %u %g' /mnt/a)" = "755 1000 1000"`,
+		},
+		{
+			name:    "NoWritePermission",
+			ops:     `[{"symlink": {"target": "x", "path": "/mnt/l"}}]`,
+			mntMode: "0755",
+			nonRoot: true,
+			wantErr: "permission denied",
+		},
+		{
+			name:    "ReadOnlyRoot",
+			ops:     `[{"symlink": {"target": "x", "path": "/gvisor-symlink-test"}}]`,
+			wantErr: "read-only file system",
+		},
+		{
+			name:    "NotASymlink",
+			ops:     `[{"symlink": {"target": "x", "path": "/mnt"}}]`,
+			mntMode: "0755",
+			wantErr: "a file that is not a symlink is already there",
+		},
+		{
+			name:    "OtherTarget",
+			ops:     `[{"symlink": {"target": "x", "path": "/mnt/l"}}, {"symlink": {"target": "y", "path": "/mnt/l"}}]`,
+			mntMode: "0755",
+			wantErr: `entry 1 (symlink "/mnt/l"): a symlink to "x" is already there`,
+		},
+		{
+			// The working directory is created before the links, so a link
+			// cannot steer where it is created.
+			name:    "WorkingDirectoryFirst",
+			ops:     `[{"symlink": {"target": "/etc", "path": "/mnt/l"}}]`,
+			mntMode: "1777",
+			nonRoot: true,
+			cwd:     "/mnt/l/x",
+			wantErr: "not a symlink",
+		},
+		{
+			// The executable path is resolved after the operations, so PATH
+			// can go through a link that they create.
+			name:       "BeforeExecutablePath",
+			ops:        `[{"dir": {"path": "/mnt/bin", "mode": 493}}, {"symlink": {"target": "/bin/sh", "path": "/mnt/bin/gvisor-file-ops-sh"}}]`,
+			mntMode:    "0755",
+			pathPrefix: "/mnt/bin",
+			argv:       []string{"gvisor-file-ops-sh", "-c", "true"},
+		},
+	})
+}
+
+// TestFileOpsDir checks the dir operation.
+func TestFileOpsDir(t *testing.T) {
+	runFileOpsCases(t, fileOpsTestConfig, []fileOpsCase{
+		{
+			// Directories that are already there, also through a symlink,
+			// keep their mode.
+			name:    "ExistingKeepMode",
+			ops:     `[{"dir": {"path": "/mnt/real/sub", "mode": 448}}, {"symlink": {"target": "real", "path": "/mnt/l"}}, {"dir": {"path": "/mnt/l/sub/new", "mode": 493}}, {"dir": {"path": "/mnt/l", "mode": 0}}, {"dir": {"path": "/", "mode": 0}}]`,
+			mntMode: "0755",
+			script:  `test "$(stat -c '%a' /mnt /mnt/real /mnt/real/sub /mnt/real/sub/new | tr '\n' ' ')" = "755 700 700 755 "`,
+		},
+		{
+			name:    "StickyBit",
+			ops:     `[{"dir": {"path": "/mnt/a", "mode": 1023}}]`,
+			mntMode: "0755",
+			script:  `test "$(stat -c '%a' /mnt/a)" = 1777`,
+		},
+		{
+			name:    "AtFile",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/f", "mode": 420}}, {"dir": {"path": "/mnt/f/d", "mode": 493}}]`,
+			data:    []string{"x"},
+			mntMode: "0755",
+			wantErr: `entry 1 (dir "/mnt/f/d"): "/mnt/f" is not a directory`,
+		},
+		{
+			name:    "AtDanglingSymlink",
+			ops:     `[{"symlink": {"target": "missing", "path": "/mnt/l"}}, {"dir": {"path": "/mnt/l", "mode": 493}}]`,
+			mntMode: "0755",
+			wantErr: "file exists",
+		},
+		{
+			name:    "ReadOnlyRoot",
+			ops:     `[{"dir": {"path": "/gvisor-dir-test", "mode": 493}}]`,
+			wantErr: "read-only file system",
+		},
+	})
+}
+
+// TestFileOpsChmod checks the chmod operation.
+func TestFileOpsChmod(t *testing.T) {
+	runFileOpsCases(t, fileOpsTestConfig, []fileOpsCase{
+		{
+			name:    "Chmod",
+			ops:     `[{"chmod": {"path": "/mnt", "mode": 448}}]`,
+			mntMode: "0755",
+			script:  `test "$(stat -c '%a' /mnt)" = 700`,
+		},
+		{
+			name:    "SpecialBits",
+			ops:     `[{"chmod": {"path": "/mnt", "mode": 4095}}]`,
+			mntMode: "0755",
+			script:  `test "$(stat -c '%a' /mnt)" = 7777`,
+		},
+		{
+			name:    "Missing",
+			ops:     `[{"chmod": {"path": "/mnt/a", "mode": 493}}, {"dir": {"path": "/mnt/a", "mode": 448}}]`,
+			mntMode: "0755",
+			wantErr: "no such file or directory",
+		},
+		{
+			name:    "ByOwner",
+			ops:     `[{"dir": {"path": "/mnt/a", "mode": 448}}, {"chmod": {"path": "/mnt/a", "mode": 488}}]`,
+			mntMode: "1777",
+			nonRoot: true,
+			script:  `test "$(stat -c '%a %u' /mnt/a)" = "750 1000"`,
+		},
+		{
+			name:    "NotOwner",
+			ops:     `[{"chmod": {"path": "/mnt", "mode": 448}}]`,
+			mntMode: "1777",
+			nonRoot: true,
+			wantErr: "operation not permitted",
+		},
+		{
+			name:    "Symlink",
+			ops:     `[{"symlink": {"target": "/mnt", "path": "/mnt/l"}}, {"chmod": {"path": "/mnt/l", "mode": 448}}]`,
+			mntMode: "0755",
+			wantErr: "is a symlink",
+		},
+		{
+			name:    "ReadOnlyRoot",
+			ops:     `[{"chmod": {"path": "/", "mode": 448}}]`,
+			wantErr: "read-only file system",
+		},
+		{
+			name:    "ProcNotOwner",
+			ops:     `[{"chmod": {"path": "/proc", "mode": 448}}]`,
+			nonRoot: true,
+			wantErr: "operation not permitted",
+		},
+	})
+}
+
+// TestFileOpsFile checks the file operation.
+func TestFileOpsFile(t *testing.T) {
+	runFileOpsCases(t, fileOpsTestConfig, []fileOpsCase{
+		{
+			name:    "File",
+			ops:     `[{"dir": {"path": "/mnt/a", "mode": 488}}, {"file": {"fd": 5, "path": "/mnt/a/x", "mode": 416}}]`,
+			data:    []string{"hello"},
+			mntMode: "0755",
+			script:  `test "$(cat /mnt/a/x)" = hello && test "$(stat -c '%a %u' /mnt/a /mnt/a/x | tr '\n' ' ')" = "750 0 640 0 " && test ! -e /proc/self/fd/5`,
+		},
+		{
+			name:    "ByNonRootUser",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 438}}]`,
+			data:    []string{""},
+			mntMode: "1777",
+			nonRoot: true,
+			script:  `test "$(stat -c '%a %u %g %s' /mnt/x)" = "666 1000 1000 0"`,
+		},
+		{
+			// Without ambient capabilities, a non-root program loses its
+			// capabilities at execve(2), and so do the operations.
+			name:    "CapabilitiesLostAtExec",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 438}}]`,
+			data:    []string{""},
+			mntMode: "0755",
+			nonRoot: true,
+			caps:    []string{"CAP_DAC_OVERRIDE"},
+			wantErr: `entry 0 (file "/mnt/x"): permission denied`,
+		},
+		{
+			// A capability that the program keeps after execve(2) applies
+			// to the operations too.
+			name:    "AmbientCapabilityKept",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 438}}]`,
+			data:    []string{""},
+			mntMode: "0755",
+			nonRoot: true,
+			caps:    []string{"CAP_DAC_OVERRIDE"},
+			ambient: true,
+			script:  `test "$(stat -c '%u' /mnt/x)" = 1000`,
+		},
+		{
+			name:    "MissingParent",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/a/x", "mode": 420}}]`,
+			data:    []string{"x"},
+			mntMode: "0755",
+			wantErr: "no such file or directory",
+		},
+		{
+			name:    "NotPassed",
+			ops:     `[{"file": {"fd": 6, "path": "/mnt/x", "mode": 438}}]`,
+			data:    []string{""},
+			mntMode: "0755",
+			wantErr: "fd 6 is not one that --pass-fd gives",
+		},
+		{
+			name: "NotRegular",
+			ops:  `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 438}}]`,
+			pass: func(t *testing.T) map[int]*os.File {
+				r, w, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { r.Close(); w.Close() })
+				return map[int]*os.File{5: r}
+			},
+			mntMode: "0755",
+			wantErr: "fd 5 does not refer to a regular file",
+		},
+		{
+			name: "WriteOnly",
+			ops:  `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 420}}]`,
+			pass: func(t *testing.T) map[int]*os.File {
+				f, err := os.OpenFile(filepath.Join(t.TempDir(), "wo"), os.O_WRONLY|os.O_CREATE, 0600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { f.Close() })
+				return map[int]*os.File{5: f}
+			},
+			mntMode: "0755",
+			wantErr: "fd 5 is not open for reading",
+		},
+		{
+			// A failure in a later operation stops the start.
+			name:    "ReadOnlyRoot",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 438}}, {"file": {"fd": 6, "path": "/gvisor-file-test", "mode": 438}}]`,
+			data:    []string{"", ""},
+			mntMode: "0755",
+			wantErr: `entry 1 (file "/gvisor-file-test"): read-only file system`,
+		},
+		{
+			// The second file truncates the first one, which keeps its
+			// mode, and the chmod comes after both.
+			name:    "TwiceThenChmod",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 420}}, {"file": {"fd": 6, "path": "/mnt/x", "mode": 384}}, {"chmod": {"path": "/mnt/x", "mode": 416}}]`,
+			data:    []string{"long data", "new"},
+			mntMode: "0755",
+			script:  `test "$(cat /mnt/x)" = new && test "$(stat -c '%a' /mnt/x)" = 640`,
+		},
+		{
+			// A path goes through the links of earlier operations.
+			name:    "ThroughSymlink",
+			ops:     `[{"dir": {"path": "/mnt/real", "mode": 493}}, {"symlink": {"target": "real", "path": "/mnt/l"}}, {"file": {"fd": 5, "path": "/mnt/l/y", "mode": 420}}]`,
+			data:    []string{"y"},
+			mntMode: "0755",
+			script:  `test "$(cat /mnt/real/y)" = y`,
+		},
+		{
+			name:    "AtSymlink",
+			ops:     `[{"symlink": {"target": "t", "path": "/mnt/l"}}, {"file": {"fd": 5, "path": "/mnt/l", "mode": 420}}]`,
+			data:    []string{"x"},
+			mntMode: "0755",
+			wantErr: "a symlink is already there, which is not followed",
+		},
+		{
+			name:    "AtDirectory",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt", "mode": 420}}]`,
+			data:    []string{"x"},
+			mntMode: "0755",
+			wantErr: "is a directory",
+		},
+		{
+			name:    "AtCharDevice",
+			ops:     `[{"file": {"fd": 5, "path": "/dev/null", "mode": 420}}]`,
+			data:    []string{"x"},
+			wantErr: "a file that is not a regular file is already there",
+		},
+		{
+			name:    "SpecialBits",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 4095}}]`,
+			data:    []string{"hello"},
+			mntMode: "0755",
+			script:  `test "$(cat /mnt/x)" = hello && test "$(stat -c '%a' /mnt/x)" = 7777`,
+		},
+		{
+			// Overwriting an existing set-user-ID file clears its special
+			// bits even when the new data is empty.
+			name:    "TruncateClearsSpecialBits",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/x", "mode": 2541}}, {"file": {"fd": 6, "path": "/mnt/x", "mode": 420}}]`,
+			data:    []string{"old", ""},
+			mntMode: "0755",
+			script:  `test "$(stat -c '%s %a' /mnt/x)" = "0 755"`,
+		},
+		{
+			// Copy across multiple 64 KiB chunks.
+			name:    "Large",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/big", "mode": 420}}]`,
+			data:    []string{strings.Repeat("0123456789abcdef", 9000)},
+			mntMode: "0755",
+			script:  `test "$(wc -c < /mnt/big)" -eq 144000 && test "$(head -c 16 /mnt/big)" = 0123456789abcdef && test "$(tail -c 16 /mnt/big)" = 0123456789abcdef`,
+		},
+		{
+			name:    "ModeZero",
+			ops:     `[{"file": {"fd": 5, "path": "/mnt/zero", "mode": 0}}]`,
+			data:    []string{"secret"},
+			mntMode: "1777",
+			nonRoot: true,
+			script:  `test "$(stat -c '%a %s' /mnt/zero)" = "0 6"`,
+		},
+	})
+}
+
+// TestFileOpsBind checks the operations on a host directory that a bind mount
+// gives.
+func TestFileOpsBind(t *testing.T) {
+	addHostSymlink := func(target, name string) func(t *testing.T, dir string) {
+		return func(t *testing.T, dir string) {
+			if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	runFileOpsCases(t, fileOpsTestConfig, []fileOpsCase{
+		{
+			name: "Symlink",
+			ops:  `[{"dir": {"path": "$B/sub", "mode": 448}}, {"symlink": {"target": "../t", "path": "$B/sub/l"}}]`,
+			bind: "rw",
+			hostCheck: func(t *testing.T, dir string) {
+				p := filepath.Join(dir, "sub", "l")
+				if got, err := os.Readlink(p); err != nil || got != "../t" {
+					t.Errorf("os.Readlink(%q) = %q, %v, want \"../t\"", p, got, err)
+				}
+				if info, err := os.Lstat(filepath.Dir(p)); err != nil || info.Mode() != os.ModeDir|0700 {
+					t.Errorf("os.Lstat(%q) = %v, %v, want a directory with mode 0700", filepath.Dir(p), info, err)
+				}
+			},
+		},
+		{
+			name:      "Chmod",
+			ops:       `[{"chmod": {"path": "$B/f", "mode": 384}}]`,
+			bind:      "rw",
+			hostSetup: writeFileOpsHostFile("f", "data", 0644),
+			hostCheck: checkFileOpsHostFile("f", "data", 0600),
+		},
+		{
+			name:      "File",
+			ops:       `[{"file": {"fd": 5, "path": "$B/x", "mode": 416}}]`,
+			data:      []string{"host data"},
+			bind:      "rw",
+			hostCheck: checkFileOpsHostFile("x", "host data", 0640),
+		},
+		{
+			name:      "FileTruncatesExisting",
+			ops:       `[{"file": {"fd": 5, "path": "$B/f", "mode": 438}}]`,
+			data:      []string{"new"},
+			bind:      "rw",
+			hostSetup: writeFileOpsHostFile("f", "old data that is longer", 0604),
+			script:    `test "$(cat $B/f)" = new`,
+			hostCheck: checkFileOpsHostFile("f", "new", 0604),
+		},
+		{
+			name:      "FileSpecialBits",
+			ops:       `[{"file": {"fd": 5, "path": "$B/x", "mode": 4095}}]`,
+			data:      []string{"hello"},
+			bind:      "rw",
+			hostCheck: checkFileOpsHostFile("x", "hello", os.ModeSetuid|os.ModeSetgid|os.ModeSticky|0777),
+		},
+		{
+			name: "FileModeZero",
+			ops:  `[{"file": {"fd": 5, "path": "$B/zero", "mode": 0}}]`,
+			data: []string{"secret"},
+			bind: "rw",
+			hostCheck: func(t *testing.T, dir string) {
+				p := filepath.Join(dir, "zero")
+				if info, err := os.Lstat(p); err != nil || info.Mode() != 0 || info.Size() != 6 {
+					t.Errorf("os.Lstat(%q) = %v, %v, want mode 0 size 6", p, info, err)
+				}
+			},
+		},
+		{
+			name:      "ReadOnlyChmod",
+			ops:       `[{"chmod": {"path": "$B/f", "mode": 384}}]`,
+			bind:      "ro",
+			hostSetup: writeFileOpsHostFile("f", "data", 0644),
+			wantErr:   "read-only file system",
+			hostCheck: checkFileOpsHostFile("f", "data", 0644),
+		},
+		{
+			name:      "ReadOnlyFile",
+			ops:       `[{"file": {"fd": 5, "path": "$B/f", "mode": 438}}]`,
+			data:      []string{"new"},
+			bind:      "ro",
+			hostSetup: writeFileOpsHostFile("f", "data", 0644),
+			wantErr:   "read-only file system",
+			hostCheck: checkFileOpsHostFile("f", "data", 0644),
+		},
+		{
+			// A host symlink at the path is not followed, so the host file
+			// that it points to does not change.
+			name: "HostSymlinkChmod",
+			ops:  `[{"chmod": {"path": "$B/l", "mode": 384}}]`,
+			bind: "rw",
+			hostSetup: func(t *testing.T, dir string) {
+				writeFileOpsHostFile("f", "data", 0644)(t, dir)
+				addHostSymlink(filepath.Join(dir, "f"), "l")(t, dir)
+			},
+			wantErr:   "is a symlink",
+			hostCheck: checkFileOpsHostFile("f", "data", 0644),
+		},
+		{
+			name: "HostSymlinkFile",
+			ops:  `[{"file": {"fd": 5, "path": "$B/l", "mode": 438}}]`,
+			data: []string{"new"},
+			bind: "rw",
+			hostSetup: func(t *testing.T, dir string) {
+				writeFileOpsHostFile("f", "data", 0644)(t, dir)
+				addHostSymlink(filepath.Join(dir, "f"), "l")(t, dir)
+			},
+			wantErr:   "a symlink is already there, which is not followed",
+			hostCheck: checkFileOpsHostFile("f", "data", 0644),
+		},
+		{
+			name:      "HostSymlinkSame",
+			ops:       `[{"symlink": {"target": "f", "path": "$B/l"}}]`,
+			bind:      "ro",
+			hostSetup: addHostSymlink("f", "l"),
+			script:    `test "$(readlink $B/l)" = f`,
+		},
+		{
+			// The sandbox resolves an absolute host symlink in a parent
+			// inside the container's root. There, the host directory
+			// "outside", next to the bind, is in the read-only root, so it
+			// does not change.
+			name: "HostSymlinkParent",
+			ops:  `[{"file": {"fd": 5, "path": "$B/d/x", "mode": 438}}]`,
+			data: []string{"new"},
+			bind: "rw",
+			hostSetup: func(t *testing.T, dir string) {
+				out := filepath.Join(filepath.Dir(dir), "outside")
+				if err := os.Mkdir(out, 0777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(out, 0777); err != nil {
+					t.Fatal(err)
+				}
+				addHostSymlink(out, "d")(t, dir)
+			},
+			wantErr: "read-only file system",
+			hostCheck: func(t *testing.T, dir string) {
+				p := filepath.Join(filepath.Dir(dir), "outside", "x")
+				if _, err := os.Lstat(p); !os.IsNotExist(err) {
+					t.Errorf("os.Lstat(%q) = %v, want ENOENT", p, err)
+				}
+			},
+		},
+		{
+			// A named pipe at the path is not opened, so it cannot block
+			// the start, even when the gofer may open host named pipes.
+			name: "NamedPipe",
+			ops:  `[{"file": {"fd": 5, "path": "$B/p", "mode": 438}}]`,
+			data: []string{"x"},
+			bind: "rw",
+			hostSetup: func(t *testing.T, dir string) {
+				if err := unix.Mkfifo(filepath.Join(dir, "p"), 0666); err != nil {
+					t.Fatal(err)
+				}
+			},
+			hostFifo: true,
+			wantErr:  "a file that is not a regular file is already there",
+		},
+		{
+			// An O_PATH source descriptor fails before the existing file is
+			// truncated.
+			name: "FileOPathDoesNotTruncate",
+			ops:  `[{"file": {"fd": 5, "path": "$B/f", "mode": 420}}]`,
+			pass: func(t *testing.T) map[int]*os.File {
+				p := filepath.Join(t.TempDir(), "src")
+				if err := os.WriteFile(p, []byte("ignored"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				fd, err := unix.Open(p, unix.O_PATH|unix.O_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f := os.NewFile(uintptr(fd), p)
+				t.Cleanup(func() { f.Close() })
+				return map[int]*os.File{5: f}
+			},
+			bind:      "rw",
+			hostSetup: writeFileOpsHostFile("f", "keep me", 0644),
+			wantErr:   "reading fd 5: ",
+			hostCheck: checkFileOpsHostFile("f", "keep me", 0644),
+		},
+	})
+}
+
+// TestFileOpsConfigs checks all operations in a tmpfs mount and in a bind
+// mount with several filesystem configurations.
+func TestFileOpsConfigs(t *testing.T) {
+	const ops = `[{"dir": {"path": "/mnt/d", "mode": 448}}, {"symlink": {"target": "f", "path": "/mnt/d/l"}}, {"file": {"fd": 5, "path": "/mnt/d/f", "mode": 416}}, {"chmod": {"path": "/mnt/d/f", "mode": 3456}},` +
+		` {"dir": {"path": "$B/d", "mode": 448}}, {"symlink": {"target": "f", "path": "$B/d/l"}}, {"file": {"fd": 6, "path": "$B/d/f", "mode": 416}}, {"chmod": {"path": "$B/d/f", "mode": 3456}}, {"file": {"fd": 7, "path": "$B/old", "mode": 420}}]`
+	const script = `for d in /mnt/d $B/d; do test "$(cat $d/l)" = data && test "$(stat -c '%a' $d $d/f | tr '\n' ' ')" = "700 6600 " || exit 1; done && test "$(cat $B/old)" = new`
+	for _, c := range []struct {
+		name string
+		set  func(conf *config.Config)
+	}{
+		{name: "Default", set: func(*config.Config) {}},
+		{name: "NoDirectFS", set: func(conf *config.Config) { conf.DirectFS = false }},
+		{name: "NoOverlay", set: func(conf *config.Config) { conf.Overlay2.Set("none") }},
+		{name: "OverlayMemory", set: func(conf *config.Config) { conf.Overlay2.Set("all:memory") }},
+		{name: "SharedRoot", set: func(conf *config.Config) {
+			conf.FileAccess = config.FileAccessShared
+			conf.Overlay2.Set("none")
+		}},
+		{name: "ExclusiveMounts", set: func(conf *config.Config) { conf.FileAccessMounts = config.FileAccessExclusive }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			newConf := func(t *testing.T) *config.Config {
+				conf := fileOpsTestConfig(t)
+				c.set(conf)
+				return conf
+			}
+			runFileOpsCases(t, newConf, []fileOpsCase{{
+				name:      "AllOperations",
+				ops:       ops,
+				data:      []string{"data", "data", "new"},
+				mntMode:   "0755",
+				bind:      "rw",
+				hostSetup: writeFileOpsHostFile("old", "old data that is longer", 0644),
+				script:    script,
+			}})
+		})
+	}
+}
+
+// TestFileOpsDisabled checks that the annotation needs
+// --file-ops-annotation=enabled.
+func TestFileOpsDisabled(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("/bin/true")
+	spec.Annotations[specutils.AnnotationFileOps] = `[{"chmod": {"path": "/tmp", "mode": 448}}]`
+	conf := testutil.TestConfig(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+	if _, err := specutils.ReadSpec(bundleDir, specutils.SpecOpts{Conf: conf}); err == nil || !strings.Contains(err.Error(), "--file-ops-annotation=enabled") {
+		t.Errorf("specutils.ReadSpec() error = %v, want error naming --file-ops-annotation=enabled", err)
+	}
+	// The sandbox reads the spec in the same way, and does not start.
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+		Attached:  true,
+	}
+	if ws, err := Run(conf, args); err == nil {
+		t.Errorf("running container got status %v, want error", ws)
+	}
+}
+
+// TestFileOpsMultiContainer checks that a pod's pause container skips the
+// operations, and that a subcontainer applies them.
+func TestFileOpsMultiContainer(t *testing.T) {
+	rootDir, cleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("error creating root dir: %v", err)
+	}
+	defer cleanup()
+	conf := fileOpsTestConfig(t)
+	conf.RootDir = rootDir
+
+	podSpecs, ids := createSpecs(sleepCmd, []string{"/bin/sh", "-c", `test "$(readlink /mnt/a/l)" = x && test "$(stat -c '%a' /mnt/a)" = 700`})
+	// The pause container would fail if it applied this.
+	podSpecs[0].Annotations[specutils.AnnotationFileOps] = `[{"chmod": {"path": "/gvisor-file-ops-missing", "mode": 448}}]`
+	podSpecs[1].Mounts = append(podSpecs[1].Mounts, specs.Mount{Type: "tmpfs", Destination: "/mnt"})
+	podSpecs[1].Annotations[specutils.AnnotationFileOps] = `[{"dir": {"path": "/mnt/a", "mode": 448}}, {"symlink": {"target": "x", "path": "/mnt/a/l"}}]`
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+	ws, err := containers[1].Wait()
+	if err != nil {
+		t.Fatalf("error waiting for the subcontainer: %v", err)
+	}
+	if !ws.Exited() || ws.ExitStatus() != 0 {
+		t.Fatalf("subcontainer failed, waitStatus: %v", ws)
+	}
+}
+
+// TestFileOpsMagicLink checks that the operations do not follow a magic link
+// in /proc to the root of another container. The magic link check and the
+// ptrace access check of procfs both stop the chmod.
+func TestFileOpsMagicLink(t *testing.T) {
+	rootDir, cleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("error creating root dir: %v", err)
+	}
+	defer cleanup()
+	conf := fileOpsTestConfig(t)
+	conf.RootDir = rootDir
+
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	podSpecs[1].Annotations[specutils.AnnotationFileOps] = `[{"chmod": {"path": "/proc/1/root/etc", "mode": 448}}]`
+	_, cleanup, err = startContainers(conf, podSpecs, ids)
+	if err == nil {
+		cleanup()
+		t.Fatalf("starting containers succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), `entry 0 (chmod "/proc/1/root/etc"): `) {
+		t.Errorf("starting containers got error %v, want an error from the chmod", err)
+	}
+}
+
 // Test the we can execute the application with different path formats.
 func TestExePath(t *testing.T) {
 	// Create two directories that will be prepended to PATH.
