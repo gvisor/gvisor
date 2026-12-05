@@ -1737,7 +1737,35 @@ func TestCheckpointPaused(t *testing.T) {
 // TestCheckpointSandboxReapedElsewhere checks that checkpoint succeeds when
 // something other than runsc reaps the sandbox process, and that Wait then
 // does not report an exit status.
+//
+// The test ignores SIGCHLD, and signal.Reset does not undo signal.Ignore. To
+// keep SIGCHLD handled for later tests, the test does its work in a
+// subprocess.
 func TestCheckpointSandboxReapedElsewhere(t *testing.T) {
+	const childEnv = "CHECKPOINT_REAPED_ELSEWHERE_CHILD"
+	if os.Getenv(childEnv) == "" {
+		cmd := exec.Command("/proc/self/exe", "-test.run=^TestCheckpointSandboxReapedElsewhere$", "-test.v")
+		for _, env := range os.Environ() {
+			// Don't let the subprocess write the parent's test output files
+			// or apply test sharding.
+			name, _, _ := strings.Cut(env, "=")
+			switch name {
+			case "TEST_PREMATURE_EXIT_FILE", "XML_OUTPUT_FILE", "TEST_TOTAL_SHARDS", "TEST_SHARD_INDEX", "TEST_SHARD_STATUS_FILE":
+				continue
+			}
+			cmd.Env = append(cmd.Env, env)
+		}
+		cmd.Env = append(cmd.Env, childEnv+"=1", "RUNTIME="+specutils.ExePath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("subprocess failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "--- PASS: TestCheckpointSandboxReapedElsewhere") {
+			t.Fatalf("subprocess did not run the test:\n%s", out)
+		}
+		return
+	}
+
 	conf := testutil.TestConfig(t)
 	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
 	if err != nil {
@@ -1771,7 +1799,6 @@ func TestCheckpointSandboxReapedElsewhere(t *testing.T) {
 	// While SIGCHLD is ignored, the kernel reaps exited children, so the
 	// sandbox exit status is lost.
 	signal.Ignore(unix.SIGCHLD)
-	defer signal.Reset(unix.SIGCHLD)
 	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
 		t.Fatalf("error checkpointing container: %v", err)
 	}

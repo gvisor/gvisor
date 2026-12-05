@@ -263,10 +263,10 @@ type Sandbox struct {
 	// statusMu protects status and statusUnknown.
 	statusMu sync.Mutex `nojson:"true"`
 
-	// status is the exit status of a sandbox process. It's only set if the
-	// child==true and the sandbox was waited on. This field allows for multiple
-	// threads to wait on sandbox and get the exit code, since Linux will return
-	// WaitStatus to one of the waiters only.
+	// status is the exit status of a sandbox process. It's only valid if
+	// child==true, the sandbox was waited on, and statusUnknown is false. This
+	// field allows for multiple threads to wait on sandbox and get the exit
+	// code, since Linux will return WaitStatus to one of the waiters only.
 	//
 	// +checklocks:statusMu
 	status unix.WaitStatus `nojson:"true"`
