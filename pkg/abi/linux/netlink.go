@@ -184,6 +184,21 @@ const (
 	NETLINK_DUMP_STRICT_CHK  = 12
 )
 
+// ControlMessageNetlinkPacketInfo is a NETLINK_PKTINFO socket control message.
+//
+// ControlMessageNetlinkPacketInfo represents struct nl_pktinfo from
+// uapi/linux/netlink.h.
+//
+// +marshal
+type ControlMessageNetlinkPacketInfo struct {
+	_     structs.HostLayout
+	Group uint32
+}
+
+// SizeOfControlMessageNetlinkPacketInfo is the size of a NETLINK_PKTINFO
+// control message.
+const SizeOfControlMessageNetlinkPacketInfo = 4
+
 // NetlinkErrorMessage is struct nlmsgerr, from uapi/linux/netlink.h.
 //
 // +marshal

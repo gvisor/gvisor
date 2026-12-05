@@ -17,6 +17,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 
 #include "gmock/gmock.h"
@@ -183,6 +184,67 @@ TEST_P(NetlinkTest, GetReceiveTimeout) {
               SyscallSucceeds());
   EXPECT_EQ(tv.tv_sec, tv_to_set.tv_sec);
   EXPECT_EQ(tv.tv_usec, tv_to_set.tv_usec);
+}
+
+TEST_P(NetlinkTest, PktInfoSockOpt) {
+  const int protocol = GetParam();
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_NETLINK, SOCK_RAW, protocol));
+
+  auto get_pktinfo = [&fd]() {
+    int val = -1;
+    socklen_t len = sizeof(val);
+    EXPECT_THAT(getsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &val, &len),
+                SyscallSucceeds());
+    EXPECT_EQ(len, sizeof(val));
+    return val;
+  };
+
+  // The option is disabled by default.
+  EXPECT_EQ(get_pktinfo(), 0);
+
+  // Any nonzero value enables the option, and getsockopt returns 1.
+  constexpr int kEnable = 42;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+  EXPECT_EQ(get_pktinfo(), 1);
+
+  // Zero disables the option.
+  constexpr int kDisable = 0;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kDisable,
+                         sizeof(kDisable)),
+              SyscallSucceeds());
+  EXPECT_EQ(get_pktinfo(), 0);
+}
+
+TEST_P(NetlinkTest, PktInfoSockOptShortLength) {
+  const int protocol = GetParam();
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_NETLINK, SOCK_RAW, protocol));
+
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+
+  // getsockopt fails if the buffer is smaller than an int.
+  int val = -1;
+  socklen_t len = sizeof(val) - 1;
+  EXPECT_THAT(getsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &val, &len),
+              SyscallFailsWithErrno(EINVAL));
+
+  // setsockopt with a value smaller than an int disables the option.
+  constexpr char kShortEnable = 1;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kShortEnable,
+                         sizeof(kShortEnable)),
+              SyscallSucceeds());
+  len = sizeof(val);
+  ASSERT_THAT(getsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &val, &len),
+              SyscallSucceeds());
+  EXPECT_EQ(val, 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(ProtocolTest, NetlinkTest,
