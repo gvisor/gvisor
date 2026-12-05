@@ -15,10 +15,18 @@
 package container
 
 import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/runsc/config"
@@ -32,7 +40,15 @@ func TestMinimalBoot(t *testing.T) {
 	root := setupMinimalRootfs(t)
 	for _, bc := range bootConfigs(t, func() *config.Config { return testutil.TestConfig(t) }) {
 		t.Run(bc.Name, func(t *testing.T) {
-			res := bootMinimal(t, *bc.Conf, root)
+			conf := *bc.Conf
+			sharedRoot, sharedRootCleanup, err := testutil.SetupRootDir()
+			if err != nil {
+				t.Fatalf("SetupRootDir: %v", err)
+			}
+			defer sharedRootCleanup()
+			conf.SharedRootDir = sharedRoot
+
+			res := bootMinimal(t, conf, root)
 			tl := res.tl
 			if tl.Start.IsZero() || tl.End.IsZero() {
 				t.Fatalf("startup timeline %q has zero bounds: Start=%v End=%v", tl.Name, tl.Start, tl.End)
@@ -81,6 +97,23 @@ func TestMinimalBoot(t *testing.T) {
 				}
 				if d <= 0 {
 					t.Errorf("phase %s = %v, want > 0", phase.name, d)
+				}
+			}
+
+			// Verify SharedRootDir retains the pinned null gofer netns after
+			// bootMinimal's per-boot RootDir cleanup and releases it on shared
+			// root cleanup.
+			if conf.GoferNetworkNamespace == config.GoferNetworkNamespaceNull {
+				nsPath := nullNetNSPath(&conf)
+				nsFile, err := openNullNetNS(nsPath)
+				if err != nil {
+					t.Errorf("openNullNetNS(%q) after bootMinimal: %v", nsPath, err)
+				} else {
+					_ = nsFile.Close()
+				}
+				sharedRootCleanup()
+				if _, err := os.Stat(nsPath); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("stat(%q) after sharedRootCleanup = %v, want ErrNotExist", nsPath, err)
 				}
 			}
 		})
@@ -286,4 +319,138 @@ func TestPhaseSubBenchmark(t *testing.T) {
 			t.Errorf("missing Boot succeeded with N=%d, want failure", res.N)
 		}
 	})
+}
+
+const (
+	envRepeatFailureHelper = "BOOT_TEST_REPEAT_FAILURE_HELPER"
+	envReclaimRole         = "BOOT_TEST_RECLAIM_ROLE"
+	envReclaimPIDFile      = "BOOT_TEST_RECLAIM_PID_FILE"
+)
+
+// BenchmarkRepeatFailureHelper is invoked as a subprocess by
+// TestRunSubBenchmarkPropagatesRepeatFailure.
+func BenchmarkRepeatFailureHelper(b *testing.B) {
+	if os.Getenv(envRepeatFailureHelper) != "1" {
+		b.Skip("helper benchmark invoked by TestRunSubBenchmarkPropagatesRepeatFailure")
+	}
+	var call int
+	runSubBenchmark(b, "Sub", func(b *testing.B) {
+		call++
+		for b.Loop() {
+		}
+		if call == 2 {
+			b.Fatal("injected failure on repeat 2")
+		}
+	})
+}
+
+// TestRunSubBenchmarkPropagatesRepeatFailure verifies that a failure on a
+// repetition after the first (-test.count=3) causes the benchmark binary to
+// exit non-zero even though Go's testing.B drops the parent pointer on repeats.
+func TestRunSubBenchmarkPropagatesRepeatFailure(t *testing.T) {
+	cmd := exec.CommandContext(
+		t.Context(),
+		os.Args[0],
+		"-test.run=^$",
+		"-test.bench=^BenchmarkRepeatFailureHelper$",
+		"-test.benchtime=1x",
+		"-test.count=3",
+	)
+	cmd.Env = append(os.Environ(), envRepeatFailureHelper+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected non-zero exit when repeat 2 fails, got success:\n%s", out)
+	}
+	if !strings.Contains(string(out), "injected failure on repeat 2") {
+		t.Fatalf("expected injected repeat failure message, got err=%v:\n%s", err, out)
+	}
+}
+
+// TestReclaimChildrenHelper is invoked as a subprocess by TestReclaimChildren.
+func TestReclaimChildrenHelper(t *testing.T) {
+	switch os.Getenv(envReclaimRole) {
+	case "":
+		return
+	case "parent":
+		gc := exec.Command(os.Args[0], "-test.run=^TestReclaimChildrenHelper$")
+		gc.Env = append(os.Environ(), envReclaimRole+"=grandchild")
+		gc.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+		if err := gc.Start(); err != nil {
+			t.Fatalf("start grandchild: %v", err)
+		}
+		if err := os.WriteFile(os.Getenv(envReclaimPIDFile), []byte(strconv.Itoa(gc.Process.Pid)), 0644); err != nil {
+			_ = unix.Kill(gc.Process.Pid, unix.SIGKILL)
+			t.Fatalf("write grandchild pid: %v", err)
+		}
+		time.Sleep(60 * time.Second)
+	case "grandchild":
+		time.Sleep(60 * time.Second)
+	default:
+		t.Fatalf("unexpected %s=%q", envReclaimRole, os.Getenv(envReclaimRole))
+	}
+}
+
+// TestReclaimChildren verifies that detached descendants orphaned when an
+// intermediate child is SIGKILLed are reparented via PR_SET_CHILD_SUBREAPER
+// and killed and reaped by reclaimChildren.
+func TestReclaimChildren(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	parent := exec.Command(os.Args[0], "-test.run=^TestReclaimChildrenHelper$")
+	parent.Env = append(os.Environ(),
+		envReclaimRole+"=parent",
+		envReclaimPIDFile+"="+pidFile,
+	)
+	if err := parent.Start(); err != nil {
+		t.Fatalf("start parent: %v", err)
+	}
+	var parentWaited bool
+	defer func() {
+		if !parentWaited {
+			_ = parent.Process.Kill()
+			_ = parent.Wait()
+		}
+		_ = reclaimChildren(time.Second)
+	}()
+
+	var gcPID int
+	err := testutil.Poll(func() error {
+		pid, rerr := readPIDFile(pidFile)
+		if rerr != nil || pid <= 0 {
+			return errors.New("waiting for grandchild pid file")
+		}
+		gcPID = pid
+		return nil
+	}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("waiting for grandchild pid: %v", err)
+	}
+
+	// Simulate CommandContext killing `runsc create` with SIGKILL before it
+	// publishes container state.
+	if err := parent.Process.Kill(); err != nil {
+		t.Fatalf("kill parent: %v", err)
+	}
+	waitErr := parent.Wait()
+	parentWaited = true
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("parent.Wait() = %v, want *exec.ExitError (SIGKILL)", waitErr)
+	}
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); !ok || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("parent exited with %v (sys=%T), want SIGKILL", exitErr, exitErr.Sys())
+	}
+
+	if err := unix.Kill(gcPID, 0); err != nil {
+		t.Fatalf("expected detached grandchild %d to survive parent SIGKILL, got %v", gcPID, err)
+	}
+
+	if err := reclaimChildren(exitWaitTimeout); err != nil {
+		t.Fatalf("reclaimChildren: %v", err)
+	}
+	if err := unix.Kill(gcPID, 0); !errors.Is(err, unix.ESRCH) {
+		t.Errorf("kill(%d, 0) after reclaimChildren = %v, want ESRCH", gcPID, err)
+	}
+	if pid, err := unix.Wait4(-1, nil, unix.WNOHANG|unix.WALL, nil); !errors.Is(err, unix.ECHILD) {
+		t.Errorf("wait4 after reclaimChildren = (%d, %v), want ECHILD", pid, err)
+	}
 }

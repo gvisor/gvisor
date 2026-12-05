@@ -15,6 +15,7 @@
 package container
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/timing"
@@ -55,6 +57,13 @@ func TestMain(m *testing.M) {
 	log.SetLevel(log.Warning)
 	if err := specutils.MaybeRunAsRoot(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error running as root: %v\n", err)
+		os.Exit(123)
+	}
+	// Become a child subreaper so detached Sentry/gofer descendants spawned by
+	// `runsc create` are reparented here if `create` exits or is killed before
+	// publishing the container state file.
+	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+		fmt.Fprintf(os.Stderr, "Error setting PR_SET_CHILD_SUBREAPER: %v\n", err)
 		os.Exit(123)
 	}
 	os.Exit(m.Run())
@@ -176,6 +185,86 @@ func readPIDFile(path string) (int, error) {
 	return strconv.Atoi(strings.TrimSpace(string(b)))
 }
 
+// listDirectChildren returns PIDs in /proc whose PPid equals parentPID.
+func listDirectChildren(parentPID int) ([]int, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	var children []int
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || pid == parentPID {
+			continue
+		}
+		stat, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+		if err != nil {
+			continue // Process exited while scanning.
+		}
+		// /proc/<pid>/stat format: "<pid> (<comm>) <state> <ppid> ..."
+		// Use LastIndexByte because <comm> may contain spaces or ')'.
+		rparen := bytes.LastIndexByte(stat, ')')
+		if rparen < 0 || rparen+1 >= len(stat) {
+			continue
+		}
+		fields := strings.Fields(string(stat[rparen+1:]))
+		if len(fields) < 2 {
+			continue
+		}
+		ppid, err := strconv.Atoi(fields[1])
+		if err == nil && ppid == parentPID {
+			children = append(children, pid)
+		}
+	}
+	return children, nil
+}
+
+// reclaimChildren reaps all exited child processes and kills and reaps any
+// surviving descendants reparented here via PR_SET_CHILD_SUBREAPER.
+// Callers must ensure no expected child process (such as an active exec.Cmd)
+// is still running.
+func reclaimChildren(timeout time.Duration) error {
+	myPID := os.Getpid()
+	deadline := time.Now().Add(timeout)
+	for {
+		for {
+			pid, err := unix.Wait4(-1, nil, unix.WNOHANG|unix.WALL, nil)
+			if err == unix.EINTR {
+				continue
+			}
+			if err == unix.ECHILD {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("wait4: %w", err)
+			}
+			if pid == 0 {
+				break // At least one child is still alive.
+			}
+		}
+		children, err := listDirectChildren(myPID)
+		if err != nil {
+			return fmt.Errorf("listDirectChildren: %w", err)
+		}
+		var lastKillErr error
+		for _, pid := range children {
+			if kerr := unix.Kill(pid, unix.SIGKILL); kerr != nil && kerr != unix.ESRCH {
+				lastKillErr = kerr
+			}
+		}
+		if time.Now().After(deadline) {
+			if lastKillErr != nil {
+				return fmt.Errorf("timed out after %v waiting for child processes %v to exit (last kill error: %w)", timeout, children, lastKillErr)
+			}
+			return fmt.Errorf("timed out after %v waiting for child processes %v to exit", timeout, children)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func loadSandboxPIDs(rootDir, cid string) (sentryPID int, sentryID uint64, goferPID int, goferID uint64, err error) {
 	cont, err := Load(rootDir, FullID{SandboxID: cid, ContainerID: cid}, LoadOpts{
 		Exact:     true,
@@ -224,8 +313,10 @@ func bootMinimal(tb testing.TB, conf config.Config, root string) bootResult {
 
 	var created bool
 	defer func() {
-		// Always attempt `delete --force` once `create` starts so a timed-out
-		// or failed partial create does not orphan detached Sentry/gofer PIDs.
+		// Always attempt `delete --force` once `create` starts, then kill and
+		// reap any reparented descendants in case `create` was killed before
+		// publishing the container state file (when `delete --force` sees
+		// ENOENT and succeeds without signaling Sentry or gofer).
 		delArgs := append(baseFlags, "delete", "--force", cid)
 		if err := runCLIWithFileStderr(filepath.Join(bundleDir, "delete.stderr"), nil, delArgs...); err != nil {
 			if created {
@@ -233,6 +324,9 @@ func bootMinimal(tb testing.TB, conf config.Config, root string) bootResult {
 			} else {
 				tb.Logf("ignoring runsc delete --force error after failed create (container may not exist): %v", err)
 			}
+		}
+		if err := reclaimChildren(exitWaitTimeout); err != nil {
+			tb.Errorf("reclaimChildren: %v", err)
 		}
 	}()
 
@@ -292,6 +386,9 @@ func bootMinimal(tb testing.TB, conf config.Config, root string) bootResult {
 
 	// Wait for both Sentry and gofer to exit naturally before the deferred
 	// `runsc delete --force` sends SIGKILL so exit outputs finish flushing.
+	// WaitForNonChildExit remains safe after PR_SET_CHILD_SUBREAPER reparents
+	// them: pidfd_open + poll(POLLIN) reports ready on exited zombies, and
+	// the deferred reclaimChildren call reaps them.
 	if err := specutils.WaitForNonChildExit(sentryPID, sentryID, exitWaitTimeout); err != nil {
 		tb.Fatalf("waiting for sentry pid %d: %v (create.stderr: %s)", sentryPID, err, readCreateStderr())
 	}
@@ -433,6 +530,23 @@ func newPhaseSubBenchmark(runs [][]bootResult, phase bootPhase) func(*testing.B)
 	}
 }
 
+// runSubBenchmark runs name under parent and propagates failures from all
+// repetitions. Go's testing.B creates repeat instances (-test.count > 1 or
+// multiple -test.cpu values) without setting parent, so a failing repeat after
+// the first would otherwise let the benchmark binary exit 0. Inspecting each
+// *testing.B after parent.Run returns also catches failures recorded after fn
+// returns (b.Cleanup, race detection, or b.Loop checks).
+func runSubBenchmark(parent *testing.B, name string, fn func(*testing.B)) {
+	var subs []*testing.B
+	ok := parent.Run(name, func(b *testing.B) {
+		subs = append(subs, b)
+		fn(b)
+	})
+	if !ok || slices.ContainsFunc(subs, (*testing.B).Failed) {
+		parent.Fail()
+	}
+}
+
 // BenchmarkSandboxBoot measures sandbox startup durations across platforms:
 //
 //   - Boot:         End-to-end wall-clock time from `runsc create` spawn to
@@ -455,6 +569,19 @@ func BenchmarkSandboxBoot(b *testing.B) {
 	root := setupMinimalRootfs(b)
 	for _, bc := range bootConfigs(b, func() *config.Config { return testutil.ConfigForBenchmark(b) }) {
 		b.Run(bc.Name, func(b *testing.B) {
+			// Give each variant a private SharedRootDir that outlives individual
+			// boots so the warm-up boot pins the shared null gofer network
+			// namespace once instead of recreating it on every measured boot.
+			conf := *bc.Conf
+			if conf.SharedRootDir == "" {
+				sharedRoot, sharedRootCleanup, err := testutil.SetupRootDir()
+				if err != nil {
+					b.Fatalf("SetupRootDir: %v", err)
+				}
+				defer sharedRootCleanup()
+				conf.SharedRootDir = sharedRoot
+			}
+
 			// With -test.count=K, Go runs Boot K times before running each phase
 			// sub-benchmark K times. Store one slice per Boot run (runs[0..K-1]) so
 			// each phase run reads its matching Boot run instead of only the last.
@@ -462,13 +589,13 @@ func BenchmarkSandboxBoot(b *testing.B) {
 				warmed bool
 				runs   [][]bootResult
 			)
-			b.Run("Boot", func(b *testing.B) {
+			runSubBenchmark(b, "Boot", func(b *testing.B) {
 				// Reserve this run's slot upfront so a failed Boot run leaves a nil
 				// entry instead of shifting later -test.count runs out of alignment.
 				runIdx := len(runs)
 				runs = append(runs, nil)
 				if !warmed {
-					_ = bootMinimal(b, *bc.Conf, root)
+					_ = bootMinimal(b, conf, root)
 					if b.Failed() {
 						return
 					}
@@ -476,7 +603,7 @@ func BenchmarkSandboxBoot(b *testing.B) {
 				}
 				var results []bootResult
 				for b.Loop() {
-					results = append(results, bootMinimal(b, *bc.Conf, root))
+					results = append(results, bootMinimal(b, conf, root))
 					if b.Failed() {
 						return
 					}
@@ -487,7 +614,7 @@ func BenchmarkSandboxBoot(b *testing.B) {
 				}
 			})
 			for _, phase := range bootPhases {
-				b.Run(phase.name, newPhaseSubBenchmark(runs, phase))
+				runSubBenchmark(b, phase.name, newPhaseSubBenchmark(runs, phase))
 			}
 		})
 	}
