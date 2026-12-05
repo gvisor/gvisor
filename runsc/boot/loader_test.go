@@ -567,6 +567,34 @@ func createMountTestcases() []*CreateMountTestcase {
 			},
 			expectedPaths: []string{"/proc", "/sys", "/sys/bar", "/tmp", "/tmp/baz", "/dev/goo"},
 		},
+		{
+			name: "same destination with trailing slash",
+			spec: specs.Spec{
+				Root: &specs.Root{
+					Path:     os.TempDir(),
+					Readonly: true,
+				},
+				Mounts: []specs.Mount{
+					{
+						Destination: "/proc",
+						Type:        "tmpfs",
+					},
+					{
+						Destination: "/vol",
+						Type:        "tmpfs",
+					},
+					{
+						Destination: "/vol/cache/",
+						Type:        "tmpfs",
+					},
+					{
+						Destination: "/vol/cache",
+						Type:        "tmpfs",
+					},
+				},
+			},
+			expectedPaths: []string{"/proc", "/vol", "/vol/cache"},
+		},
 	}
 
 	return testCases
