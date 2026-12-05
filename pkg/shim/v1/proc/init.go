@@ -523,6 +523,18 @@ func (p *Init) setExited(status int) {
 	close(p.waitBlock)
 }
 
+// AbortCreate deletes a created process that has not been published to containerd.
+func (p *Init) AbortCreate(ctx context.Context) error {
+	var closeErr error
+	if !p.Sandbox {
+		// Start would normally close these writers after passing them to runsc.
+		if closer, ok := p.io.(runc.StartCloser); ok {
+			closeErr = closer.CloseAfterStart()
+		}
+	}
+	return errors.Join(closeErr, p.Delete(ctx))
+}
+
 // Delete deletes the init process.
 func (p *Init) Delete(ctx context.Context) error {
 	defer p.closeExitedSandboxPidfd()
