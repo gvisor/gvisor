@@ -26,19 +26,12 @@ Create `/etc/containerd/runsc.toml` with the following content:
 ```toml
 binary_name = "/usr/local/bin/runsc"
 
-# grouping must be true so that sub-containers (app containers) attach to the
-# sandbox shim started for the pause container, rather than starting their own.
-grouping = true
-
 [runsc_config]
   debug-log = "/var/log/runsc/%ID%.log"
 ```
 
 -   `binary_name`: path to the `runsc` binary. This is distinct from the shim
     binary path configured in CRI-O below.
--   `grouping = true`: required for Kubernetes-style pod semantics. Without it,
-    each container launches an independent shim that cannot find the sandbox,
-    causing container start failures.
 -   `[runsc_config]`: additional `runsc` runtime flags. The defaults are
     recommended for most environments; `debug-log` is optional and useful for
     troubleshooting. To select a non-default platform (e.g. KVM), see
