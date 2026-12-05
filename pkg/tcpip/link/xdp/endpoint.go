@@ -48,13 +48,12 @@ type endpoint struct {
 	// caps holds the endpoint capabilities.
 	caps stack.LinkEndpointCapabilities
 
-	// closed is a function to be called when the FD's peer (if any) closes
-	// its end of the communication pipe.
+	// closed is Options.ClosedFunc.
 	// TODO(b/341946753): Restore when netstack is savable.
 	closed func(tcpip.Error) `state:"nosave"`
 
 	mu endpointRWMutex `state:"nosave"`
-	// +checkloks:mu
+	// +checklocks:mu
 	networkDispatcher stack.NetworkDispatcher
 
 	// wg keeps track of running goroutines.
@@ -77,8 +76,9 @@ type Options struct {
 	// FD is used to read/write packets.
 	FD int
 
-	// ClosedFunc is a function to be called when an endpoint's peer (if
-	// any) closes its end of the communication pipe.
+	// ClosedFunc is called when the dispatch goroutine exits: on a poll
+	// error or when the endpoint is detached. The error is nil unless polling
+	// failed.
 	ClosedFunc func(tcpip.Error)
 
 	// Address is the link address for this endpoint.
@@ -180,36 +180,35 @@ func New(opts *Options) (stack.LinkEndpoint, error) {
 // Attach implements stack.LinkEndpoint.Attach.
 func (ep *endpoint) Attach(networkDispatcher stack.NetworkDispatcher) {
 	ep.mu.Lock()
-	defer ep.mu.Unlock()
 	// nil means the NIC is being removed.
-	if networkDispatcher == nil && ep.IsAttached() {
+	if networkDispatcher == nil && ep.networkDispatcher != nil {
 		ep.stopFD.Stop()
-		ep.Wait()
 		ep.networkDispatcher = nil
+		ep.mu.Unlock()
+		ep.Wait()
 		return
 	}
+	defer ep.mu.Unlock()
 	if networkDispatcher != nil && ep.networkDispatcher == nil {
 		ep.networkDispatcher = networkDispatcher
+		ep.stopFD.Reset()
 		// Link endpoints are not savable. When transportation endpoints are
 		// saved, they stop sending outgoing packets and all incoming packets
 		// are rejected.
 		ep.wg.Add(1)
 		go func() { // S/R-SAFE: See above.
 			defer ep.wg.Done()
-			for {
-				cont, err := ep.dispatch()
-				if err != nil || !cont {
-					if ep.closed != nil {
-						ep.closed(err)
-					}
-					return
-				}
+			err := ep.dispatch()
+			if ep.closed != nil {
+				ep.closed(err)
 			}
 		}()
 	}
 }
 
 // IsAttached implements stack.LinkEndpoint.IsAttached.
+//
+// +checklocksexclude:ep.mu
 func (ep *endpoint) IsAttached() bool {
 	ep.mu.RLock()
 	defer ep.mu.RUnlock()
@@ -338,7 +337,9 @@ func (ep *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error)
 	return pkts.Len(), nil
 }
 
-func (ep *endpoint) dispatch() (bool, tcpip.Error) {
+// dispatch delivers received packets until the endpoint is detached or polling
+// fails.
+func (ep *endpoint) dispatch() tcpip.Error {
 	var views []*buffer.View
 
 	for {
@@ -347,15 +348,23 @@ func (ep *endpoint) dispatch() (bool, tcpip.Error) {
 			if errno == unix.EINTR {
 				continue
 			}
-			return !stopped, tcpip.TranslateErrno(errno)
+			return tcpip.TranslateErrno(errno)
 		}
 		if stopped {
-			return true, nil
+			return nil
 		}
 
 		// Avoid the cost of the poll syscall if possible by peeking
 		// until there are no packets left.
 		for {
+			ep.mu.RLock()
+			d := ep.networkDispatcher
+			ep.mu.RUnlock()
+			if d == nil {
+				// The endpoint is detaching.
+				return nil
+			}
+
 			// We can receive multiple packets at once.
 			nReceived, rxIndex := ep.control.RX.Peek()
 
@@ -383,9 +392,6 @@ func (ep *endpoint) dispatch() (bool, tcpip.Error) {
 			ep.control.UMEM.Unlock()
 
 			// Process each packet.
-			ep.mu.RLock()
-			d := ep.networkDispatcher
-			ep.mu.RUnlock()
 			for i := uint32(0); i < nReceived; i++ {
 				view := views[i]
 				data := view.AsSlice()
