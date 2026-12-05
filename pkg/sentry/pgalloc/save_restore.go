@@ -120,7 +120,7 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 }
 
 func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
-	if pb.Version != 1 {
+	if pb.Version != 1 && pb.Version != 2 {
 		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
 	}
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
@@ -172,7 +172,10 @@ type SaveOpts struct {
 	// and possibly-committed pages to find zero pages, whose contents are
 	// saved implicitly rather than explicitly to reduce checkpoint size. If
 	// ExcludeCommittedZeroPages is false, SaveTo() will scan only
-	// possibly-committed pages to find zero pages.
+	// possibly-committed pages to find zero pages. Disk-backed MemoryFiles on
+	// hosts with pages larger than subpageSize are an exception: SaveTo()
+	// reads all of their committed pages, and saves only the blocks that
+	// contain non-zero bytes (see subpageSize).
 	//
 	// Enabling ExcludeCommittedZeroPages will usually increase the time taken
 	// by SaveTo() (due to the larger number of pages that must be scanned),
@@ -184,6 +187,68 @@ type SaveOpts struct {
 	// returns, so SaveTo() may leave zero pages that are already committed on
 	// the host in place rather than decommit them.
 	ExitAfterSaving bool
+}
+
+// subpageSize is the size of the blocks in which SaveTo() saves the pages of a
+// disk-backed MemoryFile to a pages file. SaveTo() does not save blocks that
+// contain only zero bytes. When pages are large, most of such a MemoryFile is
+// zero bytes, because each small file occupies a page of its own.
+//
+// subpageSize has no effect unless it is less than hostarch.PageSize. Only
+// tests mutate subpageSize.
+var subpageSize uint64 = 4096
+
+// appendSavedRun appends fr, which starts at or after prevEnd, to runs in the
+// encoding of MemoryFileMetadataProto.saved_runs. fr and prevEnd must be
+// aligned to blockSize.
+func appendSavedRun(runs []uint64, prevEnd uint64, fr memmap.FileRange, blockSize uint64) []uint64 {
+	return append(runs, (fr.Start-prevEnd)/blockSize, fr.Length()/blockSize)
+}
+
+// decodeSavedRuns returns the ranges that runs, encoded as
+// MemoryFileMetadataProto.saved_runs, describes.
+func decodeSavedRuns(runs []uint64, blockSize uint64) ([]memmap.FileRange, error) {
+	if len(runs) == 0 {
+		return nil, nil
+	}
+	if blockSize == 0 || blockSize > uint64(hostarch.PageSize) || uint64(hostarch.PageSize)%blockSize != 0 {
+		return nil, fmt.Errorf("invalid saved block size %d", blockSize)
+	}
+	if len(runs)%2 != 0 {
+		return nil, fmt.Errorf("saved runs have odd length %d", len(runs))
+	}
+	maxBlocks := math.MaxUint64 / blockSize
+	frs := make([]memmap.FileRange, 0, len(runs)/2)
+	var end uint64 // in blocks
+	for i := 0; i < len(runs); i += 2 {
+		gap, length := runs[i], runs[i+1]
+		if length == 0 || gap > maxBlocks-end || length > maxBlocks-end-gap {
+			return nil, fmt.Errorf("invalid saved run %d (%d blocks after block %d, %d blocks long)", i/2, gap, end, length)
+		}
+		start := end + gap
+		end = start + length
+		frs = append(frs, memmap.FileRange{start * blockSize, end * blockSize})
+	}
+	return frs, nil
+}
+
+// checkSavedRanges returns an error unless each of frs, which are sorted and
+// do not overlap, is contained in a single known-committed segment of
+// f.memAcct.
+func (f *MemoryFile) checkSavedRanges(frs []memmap.FileRange) error {
+	for maseg := f.memAcct.FirstSegment(); maseg.Ok() && len(frs) != 0; maseg = maseg.NextSegment() {
+		if !maseg.ValuePtr().knownCommitted {
+			continue
+		}
+		maFR := maseg.Range()
+		for len(frs) != 0 && maFR.IsSupersetOf(frs[0]) {
+			frs = frs[1:]
+		}
+	}
+	if len(frs) != 0 {
+		return fmt.Errorf("saved range [%#x, %#x) is not in known-committed pages", frs[0].Start, frs[0].End)
+	}
+	return nil
 }
 
 // SaveTo writes f's state to the given stream.
@@ -384,6 +449,47 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	// usage.
 	decommitZeroPages := !opts.ExitAfterSaving || dataSeeker == nil
 	zeroPage := make([]byte, hostarch.PageSize)
+	// See subpageSize.
+	var (
+		savedRuns  []uint64
+		savedEnd   uint64
+		savedBytes uint64
+		zeroBlock  memmap.FileRange
+	)
+	subpages := amfs != nil && f.opts.DiskBackedFile && subpageSize < uint64(hostarch.PageSize)
+	writeBlocks := asyncWritePages
+	if subpages {
+		asyncWritePages = func(fr memmap.FileRange) {
+			var run memmap.FileRange
+			writeRun := func() {
+				if run.Length() != 0 {
+					writeBlocks(run)
+					savedRuns = appendSavedRun(savedRuns, savedEnd, run, subpageSize)
+					savedEnd = run.End
+					savedBytes += run.Length()
+				}
+			}
+			f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+				bs := chunk.sliceAt(chunkFR)
+				for i := uint64(0); i < uint64(len(bs)); i += subpageSize {
+					block := memmap.FileRange{chunkFR.Start + i, chunkFR.Start + i + subpageSize}
+					switch {
+					case bytes.Equal(bs[i:i+subpageSize], zeroPage[:subpageSize]):
+						// Zero blocks are saved implicitly.
+						queuedPageBytes += subpageSize
+						zeroBlock = block
+					case run.End == block.Start:
+						run.End = block.End
+					default:
+						writeRun()
+						run = block
+					}
+				}
+				return true
+			})
+			writeRun()
+		}
+	}
 	// f.mu is unlocked below, allowing concurrent calls to f.UpdateUsage() to
 	// observe pages that we transiently commit (for comparisons to zero) or
 	// leave committed (if opts.ExcludeCommittedZeroPages is true). Set
@@ -533,6 +639,16 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		return fmt.Errorf("async page save queued %d bytes, but metadata describes %d bytes", queuedPageBytes, f.knownCommittedBytes)
 	}
 	pb := f.exportMetadataProto()
+	if subpages {
+		// Pad the saved blocks to a page boundary, so that the pages of the
+		// next MemoryFile are page-aligned in the pages file.
+		for ; savedBytes%uint64(hostarch.PageSize) != 0; savedBytes += subpageSize {
+			writeBlocks(zeroBlock)
+		}
+		pb.Version = 2
+		pb.SavedRuns = savedRuns
+		pb.SavedBlockSize = subpageSize
+	}
 	data, err := proto.Marshal(pb)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metadata: %w", err)
@@ -839,7 +955,7 @@ func (apfs *AsyncPagesFileSave) enqueueCurOp() {
 // Preconditions:
 // - apfs.canEnqueue() == true.
 // - mfr.Length() > 0.
-// - mfr must be page-aligned.
+// - mfr must be aligned to subpageSize.
 func (apfs *AsyncPagesFileSave) enqueueRange(mfr apsRange) uint64 {
 	for {
 		if apfs.curOp == nil {
@@ -872,7 +988,7 @@ func (apfs *AsyncPagesFileSave) enqueueRange(mfr apsRange) uint64 {
 //
 // Preconditions:
 // - mfr.Length() > 0.
-// - mfr must be page-aligned.
+// - mfr must be aligned to subpageSize.
 func (apfs *AsyncPagesFileSave) combine(mfr apsRange) uint64 {
 	op := apfs.curOp
 	if op.total != 0 {
@@ -1216,6 +1332,22 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	}
 	defer madviseWG.Wait()
 
+	// Check the saved runs before this MemoryFile is registered with async
+	// page loading, which may start reading them.
+	var savedRanges []memmap.FileRange
+	if pb.Version == 2 {
+		if opts.PagesFile == nil {
+			return fmt.Errorf("MemoryFileMetadataProto version 2 requires a pages file")
+		}
+		var err error
+		if savedRanges, err = decodeSavedRuns(pb.SavedRuns, pb.SavedBlockSize); err != nil {
+			return err
+		}
+		if err := f.checkSavedRanges(savedRanges); err != nil {
+			return err
+		}
+	}
+
 	// Register this MemoryFile with async page loading if a pages file has
 	// been provided.
 	var amfl *asyncMemoryFileLoad
@@ -1290,11 +1422,22 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 				amfl.minUnloaded.Store(maFR.Start)
 			}
 			amfl.pf.mu.Lock()
-			amfl.unloaded.InsertRange(maFR, aplUnloadedInfo{
-				off: opts.PagesFileOffset,
-			})
+			if pb.Version == 1 {
+				amfl.unloaded.InsertRange(maFR, aplUnloadedInfo{
+					off: opts.PagesFileOffset,
+				})
+				opts.PagesFileOffset += amount
+			}
+			// checkSavedRanges() has checked that this consumes all of
+			// savedRanges.
+			for ; len(savedRanges) != 0 && maFR.IsSupersetOf(savedRanges[0]); savedRanges = savedRanges[1:] {
+				fr := savedRanges[0]
+				amfl.unloaded.InsertRange(fr, aplUnloadedInfo{
+					off: opts.PagesFileOffset,
+				})
+				opts.PagesFileOffset += fr.Length()
+			}
 			amfl.pf.mu.Unlock()
-			opts.PagesFileOffset += amount
 			amfl.pf.lfStatus.Notify(aplLFPending)
 		} else {
 			// Verify header.
@@ -1331,6 +1474,8 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			usage.MemoryAccounting.Inc(amount, maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
 		}
 	}
+	// Skip the padding that follows saved ranges.
+	opts.PagesFileOffset = hostarch.MustPageRoundUp(opts.PagesFileOffset)
 	durPages := time.Duration(gohacks.Nanotime() - timePagesStart)
 	if amfl != nil {
 		log.Infof("MemoryFile(%p): loaded page file offsets in %s; async loading %d bytes", f, durPages, f.knownCommittedBytes)
@@ -1458,8 +1603,9 @@ type asyncMemoryFileLoad struct {
 	// minUnloaded is the MemoryFile offset of the first unloaded byte.
 	minUnloaded atomicbitops.Uint64
 
-	// unloaded tracks pages in the MemoryFile that have not been loaded.
-	// unloaded is protected by pf.mu.
+	// unloaded tracks ranges of the MemoryFile that have not been loaded.
+	// Segments are aligned to subpageSize. Segments that are not started
+	// only adjoin at page boundaries. unloaded is protected by pf.mu.
 	unloaded aplUnloadedSet
 
 	// lfDone is true if MemoryFile.LoadFrom() has finished inserting into
@@ -1540,6 +1686,11 @@ type aplOp struct {
 
 func (op *aplOp) off() int64 {
 	return int64(op.end - op.total)
+}
+
+// pageRange returns the pages that contain fr.
+func pageRange(fr memmap.FileRange) memmap.FileRange {
+	return memmap.FileRange{hostarch.PageRoundDown(fr.Start), hostarch.MustPageRoundUp(fr.End)}
 }
 
 // AsyncPagesFileLoadOpts contains options to StartAsyncPagesFileLoad.
@@ -1626,8 +1777,8 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 		return nil
 	}
 
-	// fr might not be page-aligned; everything else involved in async page
-	// loading requires page-aligned FileRanges.
+	// fr might not be page-aligned; amfl.unloaded must only be split at page
+	// boundaries here.
 	fr.Start = hostarch.PageRoundDown(fr.Start)
 	fr.End = hostarch.MustPageRoundUp(fr.End)
 
@@ -1721,7 +1872,7 @@ func (apfl *AsyncPagesFileLoad) enqueueCurOp() {
 // Preconditions:
 // - apfl.canEnqueue() == true.
 // - fr.Length() > 0.
-// - fr must be page-aligned.
+// - fr must be aligned to subpageSize.
 func (apfl *AsyncPagesFileLoad) enqueueRange(amfl *asyncMemoryFileLoad, fr memmap.FileRange, off uint64, tempRef bool) uint64 {
 	for {
 		if apfl.curOp == nil {
@@ -1754,7 +1905,7 @@ func (apfl *AsyncPagesFileLoad) enqueueRange(amfl *asyncMemoryFileLoad, fr memma
 //
 // Preconditions:
 // - fr.Length() > 0.
-// - fr must be page-aligned.
+// - fr must be aligned to subpageSize.
 func (apfl *AsyncPagesFileLoad) combine(amfl *asyncMemoryFileLoad, fr memmap.FileRange, off uint64, tempRef bool) uint64 {
 	op := apfl.curOp
 	if op.total != 0 {
@@ -1842,7 +1993,10 @@ func (apfl *AsyncPagesFileLoad) main() {
 	collectRefs := func(op *aplOp) {
 		if op.tempRef {
 			for _, fr := range op.frs {
-				decRefs = append(decRefs, aplFileRange{op.amfl, fr})
+				// References are held on whole pages. Ranges that combine()
+				// merged adjoin at page boundaries, so each page gets back
+				// the references that were taken when its ranges started.
+				decRefs = append(decRefs, aplFileRange{op.amfl, pageRange(fr)})
 			}
 		}
 	}
@@ -2049,7 +2203,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 					ulseg = amfl.unloaded.SplitAfter(ulseg, ulFR.End)
 					ulseg.ValuePtr().started = true
 					amfl.minUnstarted = ulFR.End
-					amfl.f.incRefLocked(ulFR)
+					amfl.f.incRefLocked(pageRange(ulFR))
 					if (throttled && partial) || !apfl.canEnqueue() {
 						apfl.mu.Unlock()
 						amfl.f.mu.Unlock()
