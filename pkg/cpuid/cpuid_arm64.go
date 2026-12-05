@@ -30,8 +30,6 @@ import (
 // a set of flags(HWCAP/HWCAP2) bits, exposed in the auxiliary vector. See
 // Documentation/arm64/elf_hwcaps.rst for more info.
 //
-// Currently, only the HWCAP bits are supported.
-//
 // +stateify savable
 type FeatureSet struct {
 	hwCap      hwCap
@@ -87,6 +85,9 @@ func (fs FeatureSet) ExtendedStateSize() (size, align uint) {
 
 // HasFeature checks for the presence of a feature.
 func (fs FeatureSet) HasFeature(feature Feature) bool {
+	if feature >= arm64HWCap2Offset {
+		return fs.hwCap.hwCap2&(1<<(feature-arm64HWCap2Offset)) != 0
+	}
 	return fs.hwCap.hwCap1&(1<<feature) != 0
 }
 
@@ -123,10 +124,38 @@ func (fs FeatureSet) WriteCPUInfoTo(cpu, numCPU uint, freqMHz float64, w io.Writ
 	fmt.Fprintf(w, "\n") // The /proc/cpuinfo file ends with an extra newline.
 }
 
-var archIgnoredFeatures []Feature
+// Check HWCAP2 against the guest allowlist instead of comparing named features.
+var archIgnoredFeatures = []Feature{
+	ARM64FeatureDCPODP,
+	ARM64FeatureSVE2,
+	ARM64FeatureSVEAES,
+	ARM64FeatureSVEPMULL,
+	ARM64FeatureSVEBITPERM,
+	ARM64FeatureSVESHA3,
+	ARM64FeatureSVESM4,
+	ARM64FeatureFLAGM2,
+	ARM64FeatureFRINT,
+	ARM64FeatureSVEI8MM,
+	ARM64FeatureSVEF32MM,
+	ARM64FeatureSVEF64MM,
+	ARM64FeatureSVEBF16,
+	ARM64FeatureI8MM,
+	ARM64FeatureBF16,
+	ARM64FeatureDGH,
+	ARM64FeatureRNG,
+	ARM64FeatureBTI,
+	ARM64FeatureMTE,
+	ARM64FeatureECV,
+	ARM64FeatureAFP,
+	ARM64FeatureRPRES,
+}
 
-// archCheckHostCompatible is a noop on arm64.
-func (FeatureSet) archCheckHostCompatible(FeatureSet) error {
+func (fs FeatureSet) archCheckHostCompatible(hfs FeatureSet) error {
+	if missing := fs.AllowedHWCap2() &^ hfs.AllowedHWCap2(); missing != 0 {
+		return &ErrIncompatible{
+			reason: fmt.Sprintf("missing guest HWCAP2 bits: %#x", missing),
+		}
+	}
 	return nil
 }
 
