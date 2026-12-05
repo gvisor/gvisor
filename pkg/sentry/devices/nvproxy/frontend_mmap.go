@@ -70,6 +70,9 @@ type frontendFDMemmapFile struct {
 	mmapLength   uint64              `state:"nosave"`
 	mmapInternal uintptr             `state:"nosave"`
 	memType      hostarch.MemoryType `state:"nosave"`
+	// closed is set by Close as it unmaps mmapInternal, before it closes
+	// hostFD.
+	closed bool `state:"nosave"`
 }
 
 // SetFD implements fsutil.MmapFile.SetFD.
@@ -80,11 +83,27 @@ func (mf *frontendFDMemmapFile) SetFD(fd int) {
 // Close implements io.Closer.Close for mf.MmapFileRefs.Closer.
 func (mf *frontendFDMemmapFile) Close() error {
 	var munmapErr, closeErr error
+	// mmapMu excludes rootClient.cpuMappingValidLocked and storeUint32s,
+	// which check closed for clients and timers that hold no reference on mf.
+	mf.mmapMu.Lock()
+	mf.closed = true
 	if mf.mmapInternal != 0 {
 		if _, _, errno := unix.RawSyscall(unix.SYS_MUNMAP, mf.mmapInternal, uintptr(mf.mmapLength), 0); errno != 0 {
 			munmapErr = fmt.Errorf("munmap failed: %w", errno)
 		}
 		mf.mmapInternal = 0
+	}
+	// Unlock mmapMu before the rest of Close, which locks the objsMu of
+	// clients, since objsMu is ordered before mmapMu.
+	mf.mmapMu.Unlock()
+	// Closing the host FD frees the clients it owns in the driver, after
+	// which the driver may hand out their handles again. Unregister the
+	// clients first so that no thread can use a stale client, and no new
+	// client can be shadowed by one, once the handles are reusable.
+	for client := range mf.clients {
+		client.objsMu.Lock()
+		client.unregisterLocked()
+		client.objsMu.Unlock()
 	}
 	if mf.hostFD >= 0 {
 		if err := unix.Close(int(mf.hostFD)); err != nil {
@@ -112,6 +131,14 @@ func (mf *frontendFDMemmapFile) MemoryType() hostarch.MemoryType {
 	mf.mmapMu.Lock()
 	defer mf.mmapMu.Unlock()
 	return mf.memType
+}
+
+// isClosed returns true if mf has been closed, after which it no longer maps
+// memory.
+func (mf *frontendFDMemmapFile) isClosed() bool {
+	mf.mmapMu.Lock()
+	defer mf.mmapMu.Unlock()
+	return mf.closed
 }
 
 // DataFD implements memmap.File.DataFD.

@@ -33,6 +33,13 @@ type object struct {
 	parent nvgpu.Handle
 	impl   objectImpl
 
+	// vaSpace is the handle of the VA space of a channel, channel group,
+	// context share or virtual memory object, as RM's KernelChannel,
+	// KernelChannelGroupApi, KernelCtxShareApi and VirtualMemory keep it in
+	// hVASpace, or of the channel of a GF100_TIMED_SEMAPHORE_SW. It is set
+	// before nvproxy.objAdd() and is immutable.
+	vaSpace nvgpu.Handle
+
 	// The driver tracks parent/child relationships and "arbitrary dependency"
 	// relationships between objects separately; we treat parent/child
 	// relationships as equivalent to other dependencies. These fields are
@@ -78,8 +85,15 @@ func (nvp *nvproxy) objAdd(ctx context.Context, client *rootClient, h nvgpu.Hand
 	o.handle = h
 	o.parent = parentH
 	o.impl = oi
-	if _, ok := client.resources[h]; ok {
-		ctx.Warningf("nvproxy: handle %v:%v already in use", client.handle, h)
+	if old, ok := client.resources[h]; ok {
+		if _, ok := old.impl.(*timedSemaphore); ok {
+			// RM does not know the handles of objects that exist only in
+			// nvproxy, so it can give one to a new object, through any
+			// ioctl that allocates. The new object replaces the old one.
+			nvp.objFree(ctx, client, h)
+		} else {
+			ctx.Warningf("nvproxy: handle %v:%v already in use", client.handle, h)
+		}
 	}
 	client.resources[h] = o
 
@@ -135,8 +149,15 @@ func (c *rootClient) objAddDep(h1, h2 nvgpu.Handle) {
 	objDep(o1, o2)
 }
 
+// objDep records that o1 depends on o2. Nothing depends on a
+// GF100_TIMED_SEMAPHORE_SW, which RM does not know, so a dependency on one is
+// not recorded, and an object that replaces one takes nothing from it.
+//
 // Precondition: objsMu for clients of both o1 and o2 must be locked.
 func objDep(o1, o2 *object) {
+	if _, ok := o2.impl.(*timedSemaphore); ok {
+		return
+	}
 	if o1.deps == nil {
 		o1.deps = make(map[*object]struct{})
 	}
@@ -181,6 +202,19 @@ func (nvp *nvproxy) getClientWithLock(ctx context.Context, clientH nvgpu.Handle)
 		return nil, nil
 	}
 	return client, client.objsMu.Unlock
+}
+
+// fileMayUseClient returns true if RM lets the callers of fd use client, as
+// src/nvidia/src/kernel/rmapi/client.c:rmclientValidate_IMPL() decides with
+// PDB_PROP_SYS_VALIDATE_CLIENT_HANDLE_STRICT, which every supported driver
+// sets by default. RM refuses every other caller with NV_ERR_INVALID_CLIENT.
+// The file that RM identifies fd's callers by must be the one that it
+// identified the client's allocator by. RM checks ioctls that nvproxy
+// forwards itself, so nvproxy checks only the ones it handles without RM.
+func (nvp *nvproxy) fileMayUseClient(fd *frontendFD, client *rootClient) bool {
+	nvp.clientsMu.RLock()
+	defer nvp.clientsMu.RUnlock()
+	return client.controlFile == fd.controlFileLocked()
 }
 
 // getClientsWithLock returns the rootClients with the given handles.
@@ -261,6 +295,11 @@ func (nvp *nvproxy) objFree(ctx context.Context, client *rootClient, h nvgpu.Han
 		deferRelease := o2.impl.Release(ctx)
 		if deferRelease != nil {
 			deferReleases = append(deferReleases, deferRelease)
+		}
+		// RM unmaps CPU mappings made in the context of a device or
+		// subdevice as it frees it.
+		if o2.class == nvgpu.NV01_DEVICE_0 || o2.class == nvgpu.NV20_SUBDEVICE_0 {
+			o2.client.unmapContextCPUMappingsLocked(o2)
 		}
 		for o3 := range o2.deps {
 			delete(o3.rdeps, o2)
@@ -370,6 +409,29 @@ type rootClient struct {
 	resources    map[nvgpu.Handle]*object
 	released     bool
 
+	// kernelDMAMappings and cpuMappings record the client's GPU mappings
+	// with NVOS46_FLAGS_KERNEL_MAPPING_ENABLE and its CPU mappings, with the
+	// display capability only, so that nvproxy can make writes that RM makes
+	// through its kernel mappings. Each is pruned of stale entries when it
+	// reaches its PruneAt length. They are protected by objsMu.
+	kernelDMAMappings        []kernelDMAMapping `state:"nosave"`
+	kernelDMAMappingsPruneAt int                `state:"nosave"`
+	cpuMappings              []cpuMapping       `state:"nosave"`
+	cpuMappingsPruneAt       int                `state:"nosave"`
+
+	// timedSemaphores is the number of GF100_TIMED_SEMAPHORE_SW objects the
+	// client holds, and nextTimedSemaphoreHandle the handle from which
+	// nvproxy looks for one to give a semaphore allocated with no handle.
+	// They are protected by objsMu.
+	timedSemaphores          int
+	nextTimedSemaphoreHandle uint32
+
+	// controlFile is the file that RM identified the client's allocator by,
+	// and keeps in RmClient.pOSInfo. It is set before the client is added to
+	// nvproxy.clients, and again by setRestoredControlFile when the client is
+	// restored, and is otherwise immutable.
+	controlFile *frontendFD `state:"nosave"`
+
 	params capturedRmAllocParams
 }
 
@@ -382,12 +444,26 @@ func newRootClient[Params any](fd *frontendFD, ioctlParams *nvgpu.NVOS64_PARAMET
 
 // Release implements objectImpl.Release.
 func (c *rootClient) Release(ctx context.Context) func() {
+	c.unregisterLocked()
+	return nil
+}
+
+// unregisterLocked marks c as released and removes it from the client
+// registries. It is idempotent.
+//
+// The driver allows a new client to take c's handle as soon as the driver
+// has freed c, which happens before c is released here, so nvp.clients may
+// already refer to c's successor; only remove the entry if it is still c.
+//
+// Precondition: c.objsMu must be locked.
+func (c *rootClient) unregisterLocked() {
 	c.released = true
 	c.nvp.clientsMu.Lock()
 	defer c.nvp.clientsMu.Unlock()
 	delete(c.params.fd.clients, c)
-	delete(c.nvp.clients, c.handle)
-	return nil
+	if c.nvp.clients[c.handle] == c {
+		delete(c.nvp.clients, c.handle)
+	}
 }
 
 // Precondition: c.objsMu must be locked.
