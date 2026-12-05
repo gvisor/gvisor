@@ -2341,6 +2341,15 @@ func (k *Kernel) SetMemoryFile(mf *pgalloc.MemoryFile) {
 	k.mf = mf
 }
 
+// DiscardBeforeLoad releases resources acquired by a kernel whose restore
+// failed before LoadFrom. Asynchronous access to its MemoryFile must have
+// stopped, and the kernel must no longer be accessible through the loader.
+func (k *Kernel) DiscardBeforeLoad() {
+	k.cleanupDevGofers()
+	k.mf.DestroyAfterLoad()
+	k.mf = nil
+}
+
 // MemoryFile returns the MemoryFile that provides application memory.
 func (k *Kernel) MemoryFile() *pgalloc.MemoryFile {
 	return k.mf

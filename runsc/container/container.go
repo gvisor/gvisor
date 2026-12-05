@@ -479,7 +479,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			mountsFile      *os.File
 		)
 		if !args.NoRootContainer {
-			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits)
+			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, c.Spec, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits, nil)
 			if err != nil {
 				return fmt.Errorf("cannot create gofer process: %w", err)
 			}
@@ -554,7 +554,23 @@ func (c *Container) createSubcontainer(conf *config.Config, spec *specs.Spec) er
 // Start starts running the containerized process inside the sandbox.
 func (c *Container) Start(conf *config.Config) error {
 	log.Debugf("Start container, cid: %s", c.ID)
-	return c.startImpl(conf, "start", c.Sandbox.StartRoot, c.Sandbox.StartSubcontainer)
+	prepareSub := func(_ *specs.Spec, _ *os.File, status *sentryapi.RestoreStatus) error {
+		if !c.Sandbox.DeferCheckpoint {
+			return nil
+		}
+		if status == nil {
+			var err error
+			status, err = c.Sandbox.RestoreStatus()
+			if err != nil {
+				return err
+			}
+		}
+		if status == nil || !status.CheckpointBound {
+			return errors.New(sentryapi.CheckpointNotBoundMessage)
+		}
+		return nil
+	}
+	return c.startImpl(conf, "start", c.Sandbox.StartRoot, prepareSub, c.Sandbox.StartSubcontainer)
 }
 
 // finishSubcontainerStart applies the application CPU limit under the root
@@ -596,19 +612,86 @@ func (c *Container) restoreAppCPULimit() error {
 
 // Restore takes a container and replaces its kernel and file system
 // to restore a container from its state file.
-func (c *Container) Restore(conf *config.Config, imagePath string, directIO sandbox.DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+func (c *Container) Restore(conf *config.Config, imagePath string, directIO sandbox.DirectIO, background, deferCheckpoint bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
 	log.Debugf("Restore container, cid: %s", c.ID)
 
 	restore := func(conf *config.Config, spec *specs.Spec) error {
-		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, directIO, background, networkArgs)
+		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, directIO, background, deferCheckpoint, networkArgs)
 	}
-	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
+	var checkpoint *sentryapi.RestoreOpts
+	defer func() {
+		if checkpoint != nil {
+			for _, file := range checkpoint.Files {
+				_ = file.Close()
+			}
+		}
+	}()
+	prepareSub := func(spec *specs.Spec, cloneIntoCgroupFD *os.File, _ *sentryapi.RestoreStatus) error {
+		if deferCheckpoint {
+			return fmt.Errorf("defer-checkpoint requires the root container")
+		}
+		if c.Sandbox.DeferCheckpoint {
+			checkpoint = &sentryapi.RestoreOpts{Background: background}
+			return c.Sandbox.PrepareSubcontainerRestore(conf, spec, imagePath, directIO, cloneIntoCgroupFD, checkpoint)
+		}
+		return nil
+	}
+	restoreSubcontainer := func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error) {
+		return c.Sandbox.RestoreSubcontainer(spec, conf, cid, stdios, goferFiles, goferFilestores, devIOFile, goferConfs, checkpoint)
+	}
+	return c.startImpl(conf, "restore", restore, prepareSub, restoreSubcontainer)
 }
 
-func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
+type prepareSubcontainer func(spec *specs.Spec, cloneIntoCgroupFD *os.File, status *sentryapi.RestoreStatus) error
+
+func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, prepareSub prepareSubcontainer, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
 	if err := c.modify(func() error {
-		return c.startLocked(conf, action, startRoot, startSub)
+		var cpuLimits *sandbox.CPULimits
+		var restoreStatus *sentryapi.RestoreStatus
+		if c.Status == Created && c.Sandbox != nil && !c.IsSandboxRoot() {
+			// A child saves a copy of its sandbox metadata at creation. Read
+			// the current restore mode and limits from the root state file.
+			cpuLimits = c.Sandbox.CPULimits
+			rootID := FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID}
+			root, err := Load(c.Saver.RootDir, rootID, LoadOpts{Exact: true, SkipCheck: true, ReadOnly: true})
+			var rootStatePending bool
+			if err == nil {
+				rootStatePending = root.Sandbox.NoRootContainer && root.Status == Created && !root.Sandbox.Restored && !root.Sandbox.DeferCheckpoint
+				cpuLimits = root.Sandbox.CPULimits
+				c.Sandbox.DeferCheckpoint = root.Sandbox.DeferCheckpoint
+			}
+			if rootStatePending || (err != nil && c.Sandbox.NoRootContainer) {
+				// A failed poststart hook can leave a started no-root sandbox
+				// marked Created. Ask the Sentry when the root mode is ambiguous.
+				var statusErr error
+				restoreStatus, statusErr = c.Sandbox.RestoreStatus()
+				if statusErr != nil {
+					return fmt.Errorf("checking sandbox restore status before %s: %w", action, statusErr)
+				}
+				if rootStatePending && restoreStatus != nil {
+					// Deferred preparation has finished in the Sentry but the
+					// root has yet to publish it. Retry before creating a gofer.
+					return fmt.Errorf("sandbox %q is not ready: retry after starting the root container or preparing its restore", root.ID)
+				}
+				c.Sandbox.DeferCheckpoint = restoreStatus != nil
+			}
+		}
+		return c.startLocked(conf, action, cpuLimits, restoreStatus, startRoot, prepareSub, startSub)
 	}); err != nil {
+		if c.Sandbox != nil {
+			if failure := c.Sandbox.RestoreFailure(); failure != nil {
+				return failure
+			}
+			if c.Status == Stopped && c.Sandbox.NoRootContainer {
+				// CheckStopped can observe a failed Sentry while it is
+				// still cleaning up, before the error record is written.
+				_, statusErr := c.Sandbox.RestoreStatus()
+				var remoteErr urpc.RemoteError
+				if errors.As(statusErr, &remoteErr) {
+					return statusErr
+				}
+			}
+		}
 		return err
 	}
 
@@ -623,10 +706,10 @@ func (c *Container) startImpl(conf *config.Config, action string, startRoot func
 	return c.adjustGoferOOMScoreAdj()
 }
 
-// startLocked starts the container with startRoot or startSub.
+// startLocked starts the container after preparing any child restore inputs.
 //
 // Preconditions: c.Saver is locked.
-func (c *Container) startLocked(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
+func (c *Container) startLocked(conf *config.Config, action string, cpuLimits *sandbox.CPULimits, restoreStatus *sentryapi.RestoreStatus, startRoot func(conf *config.Config, spec *specs.Spec) error, prepareSub prepareSubcontainer, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
 	if err := c.requireStatus(action, Created); err != nil {
 		if c.Status == Stopped && c.IsSandboxRoot() {
 			if running, runErr := c.IsSandboxRunning(); runErr == nil && !running {
@@ -658,27 +741,67 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 			}
 		}
 	} else {
+		spec := c.Spec
+		var warnFilestores cleanup.Cleanup
+		var warnings *cleanup.Cleanup
+		var accepted bool
+		if c.Sandbox.DeferCheckpoint {
+			savedSpec, savedMounts, savedConfs := c.Spec, c.Spec.Mounts, c.GoferMountConfs
+			warnings = &warnFilestores
+			defer func() {
+				if !accepted {
+					warnFilestores.Clean()
+					savedSpec.Mounts = savedMounts
+					c.Spec, c.GoferMountConfs = savedSpec, savedConfs
+				}
+			}()
+		}
+		if action == "restore" && c.Sandbox.DeferCheckpoint {
+			// A deferred sandbox may precreate children before their volumes are
+			// assigned. Refresh only the mounts, retaining the create-time process
+			// and other settings. Do this before computing the Gofer configuration,
+			// since the Gofer also reads the bundle spec.
+			// Parse with a copy so bundle annotations don't change this request.
+			bundleConf := *conf
+			bundleSpec, err := specutils.ReadSpec(c.BundleDir, specutils.SpecOpts{Conf: &bundleConf})
+			if err != nil {
+				return fmt.Errorf("reading deferred restore mounts: %w", err)
+			}
+			mounts := bundleSpec.Mounts
+			*bundleSpec = *spec
+			bundleSpec.Mounts = mounts
+			spec = bundleSpec
+		}
+		// The terminal was already set up during create. In deferred mode,
+		// reject invalid stdios before binding or creating child filestores.
+		var stdios []*os.File
+		if !spec.Process.Terminal {
+			stdios = []*os.File{os.Stdin, os.Stdout, os.Stderr}
+		}
+		if c.Sandbox.DeferCheckpoint {
+			if err := sandbox.ValidateStdios(stdios); err != nil {
+				return err
+			}
+		}
 		// Join cgroup to start gofer process to ensure it's part of the cgroup from
 		// the start (and all their children processes).
-		var subStarted, kernelStarted bool
-		// c.Sandbox is a copy taken when this subcontainer was created, and
-		// Update only changes the root container's state.
-		cpuLimits := c.Sandbox.CPULimits
-		if root, loadErr := Load(c.Saver.RootDir, FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID}, LoadOpts{Exact: true, SkipCheck: true, ReadOnly: true}); loadErr == nil {
-			cpuLimits = root.Sandbox.CPULimits
-		}
+		var prepared, subStarted, kernelStarted bool
 		err = cgroup.RunInCgroup(c.Sandbox.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
-			if err := allowDevices(conf, c.Sandbox.CgroupJSON.Cgroup, c.Spec); err != nil {
+			if err := prepareSub(spec, cloneIntoCgroupFD, restoreStatus); err != nil {
+				return err
+			}
+			prepared = c.Sandbox.DeferCheckpoint
+			if err := allowDevices(conf, c.Sandbox.CgroupJSON.Cgroup, spec); err != nil {
 				return err
 			}
 
 			// Create the gofer process.
-			specFile, err := specutils.CopySpec(c.Spec)
+			specFile, err := specutils.CopySpec(spec)
 			if err != nil {
 				return fmt.Errorf("cannot copy spec file: %w", err)
 			}
 			defer specFile.Close()
-			goferFiles, goferFilestores, devIOFile, mountsFile, err := c.createGoferProcess(conf, specFile, c.Sandbox.MountHints, false /* attached */, cloneIntoCgroupFD, c.Sandbox.CgroupJSON.Cgroup, cpuLimits)
+			goferFiles, goferFilestores, devIOFile, mountsFile, err := c.createGoferProcess(conf, spec, specFile, c.Sandbox.MountHints, false /* attached */, cloneIntoCgroupFD, c.Sandbox.CgroupJSON.Cgroup, cpuLimits, warnings)
 			if err != nil {
 				return err
 			}
@@ -707,17 +830,14 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 				}
 			}
 
-			// Setup stdios if the container is not using terminal. Otherwise TTY was
-			// already setup in create.
-			var stdios []*os.File
-			if !c.Spec.Process.Terminal {
-				stdios = []*os.File{os.Stdin, os.Stdout, os.Stderr}
-			}
-
 			subStarted = true // Set to `true` even if `startSub` below fails.
 			kernelStarted, err = startSub(c.Spec, conf, c.ID, stdios, goferFiles, goferFilestores, devIOFile, c.GoferMountConfs)
+			accepted = err == nil
 			return err
 		})
+		if err != nil && prepared && !subStarted {
+			err = c.Sandbox.FailDeferredRestore(err)
+		}
 		// In a sandbox with no root container, the first subcontainer starting
 		// marks the creation of the sandbox, even if it fails, as user code
 		// may have started running.
@@ -949,6 +1069,11 @@ func (c *Container) WaitCheckpoint() error {
 func (c *Container) WaitRestore() error {
 	log.Debugf("Waiting for restore to complete in container, cid: %s", c.ID)
 	if err := c.CheckSandboxRunning(); err != nil {
+		if c.Sandbox != nil {
+			if failure := c.Sandbox.RestoreFailure(); failure != nil {
+				return failure
+			}
+		}
 		return err
 	}
 	return c.Sandbox.WaitRestore()
@@ -1304,8 +1429,7 @@ func (c *Container) sandboxID() string {
 }
 
 func (c *Container) forEachSelfMount(fn func(mountSrc string)) {
-	if c.GoferMountConfs == nil {
-		// Container not started? Skip.
+	if len(c.GoferMountConfs) == 0 {
 		return
 	}
 	if c.GoferMountConfs[0].IsSelfBacked() {
@@ -1358,9 +1482,9 @@ func createGoferConf(overlayMedium config.OverlayMedium, overlaySize string, mou
 	}
 }
 
-// initGoferConfs initializes c.GoferMountConfs with all the gofer configs that
-// dictate how each gofer mount should be configured.
-func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints, rootfsHint *sentryapi.RootfsHint) error {
+// initGoferConfs installs the spec and its gofer mount configs together after
+// all configs have been built.
+func (c *Container) initGoferConfs(spec *specs.Spec, ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints, rootfsHint *sentryapi.RootfsHint) error {
 	// Handle root mount first.
 	overlayMedium := ovlConf.RootOverlayMedium()
 	overlaySize := ovlConf.RootOverlaySize()
@@ -1372,35 +1496,35 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 		}
 		overlaySize = rootfsHint.Size
 	}
-	if c.Spec.Root.Readonly {
+	if spec.Root.Readonly {
 		overlayMedium = config.NoOverlay
 	}
-	goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, c.Spec.Root.Path)
+	goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, spec.Root.Path)
 	if err != nil {
 		return err
 	}
 	if rootfsHint != nil {
 		goferConf.SuppressDirectFS = rootfsHint.SuppressDirectFS
 	}
-	c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
+	goferConfs := specutils.GoferMountConfFlags{goferConf}
 
 	// Handle sub mounts.
-	for i := range c.Spec.Mounts {
-		if !specutils.HasMountConfig(c.Spec.Mounts[i]) {
+	for _, mount := range spec.Mounts {
+		if !specutils.HasMountConfig(mount) {
 			continue
 		}
 		// Determine mount type: Bind for gofer mounts, "erofs" for EROFS mounts
 		mountType := sentryapi.Bind
-		if specutils.IsErofsMount(c.Spec.Mounts[i]) {
+		if specutils.IsErofsMount(mount) {
 			mountType = "erofs"
 		}
 
 		overlayMedium := ovlConf.SubMountOverlayMedium()
 		overlaySize := ovlConf.SubMountOverlaySize()
-		if specutils.IsReadonlyMount(c.Spec.Mounts[i].Options) {
+		if specutils.IsReadonlyMount(mount.Options) {
 			overlayMedium = config.NoOverlay
 		}
-		hint := mountHints.FindMount(c.Spec.Mounts[i].Source)
+		hint := mountHints.FindMount(mount.Source)
 		if hint != nil && hint.IsSandboxLocal() {
 			// Note that we want overlayMedium=self even if this is a read-only mount so that
 			// the shared mount is created correctly. Future containers may mount this writably.
@@ -1410,15 +1534,16 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 			}
 			overlaySize = ""
 		}
-		goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, c.Spec.Mounts[i].Source)
+		goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, mount.Source)
 		if err != nil {
 			return err
 		}
 		if hint != nil && hint.SuppressDirectFS {
 			goferConf.SuppressDirectFS = true
 		}
-		c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
+		goferConfs = append(goferConfs, goferConf)
 	}
+	c.Spec, c.GoferMountConfs = spec, goferConfs
 	return nil
 }
 
@@ -1426,7 +1551,7 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 // tmpfs/overlayfs mounts that will overlay some gofer mounts.
 //
 // Precondition: gofer process must be running.
-func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints) ([]*os.File, error) {
+func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints, warnings *cleanup.Cleanup) ([]*os.File, error) {
 	var goferFilestores []*os.File
 	// NOTE(gvisor.dev/issue/9834): Create the filestores in the gofer mount
 	// namespace, so that they don't prevent the host mount points from being
@@ -1436,7 +1561,7 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 
 	// Handle rootfs first.
 	rootfsConf := c.GoferMountConfs[0]
-	filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, rootfsConf, c.Spec.Root.Path, mountHints)
+	filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, rootfsConf, c.Spec.Root.Path, mountHints, warnings)
 	if err != nil {
 		return nil, err
 	}
@@ -1452,8 +1577,11 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 		}
 		mountConf := c.GoferMountConfs[mountIdx]
 		mountIdx++
-		filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, mountConf, m.Source, mountHints)
+		filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, mountConf, m.Source, mountHints, warnings)
 		if err != nil {
+			for _, f := range goferFilestores {
+				_ = f.Close()
+			}
 			return nil, err
 		}
 		if filestore != nil {
@@ -1468,13 +1596,13 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 	return goferFilestores, nil
 }
 
-func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Overlay2, goferConf specutils.GoferMountConf, mountSrc string, mountHints *sentryapi.PodMountHints) (*os.File, error) {
+func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Overlay2, goferConf specutils.GoferMountConf, mountSrc string, mountHints *sentryapi.PodMountHints, warnings *cleanup.Cleanup) (*os.File, error) {
 	if !goferConf.IsFilestorePresent() {
 		return nil, nil
 	}
 	switch goferConf.Upper {
 	case specutils.SelfOverlay:
-		return c.createGoferFilestoreInSelf(goferRootfs, mountSrc, mountHints)
+		return c.createGoferFilestoreInSelf(goferRootfs, mountSrc, mountHints, warnings)
 	case specutils.AnonOverlay:
 		return c.createGoferFilestoreInDir(goferRootfs, ovlConf.Medium().HostFileDir())
 	default:
@@ -1482,7 +1610,7 @@ func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Over
 	}
 }
 
-func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc string, mountHints *sentryapi.PodMountHints) (*os.File, error) {
+func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc string, mountHints *sentryapi.PodMountHints, warnings *cleanup.Cleanup) (*os.File, error) {
 	// Create the self filestore file.
 	createFlags := unix.O_RDWR | unix.O_CREAT | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 	if hint := mountHints.FindMount(mountSrc); hint == nil || !hint.ShouldShareMount() {
@@ -1513,6 +1641,11 @@ func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc stri
 			return nil, fmt.Errorf("%q mount source already has a filestore file %q; repeated submounts are not supported with overlay optimizations", mountSrc, fileName)
 		}
 		return nil, fmt.Errorf("failed to create filestore file %q inside %q: %v", fileName, mountSrc, err)
+	}
+	if warnings != nil && createFlags&unix.O_EXCL != 0 {
+		warnings.Add(func() {
+			log.Warningf("Leaving self-backed filestore %q for container %q after a failed setup", path.Join(mountSrc, fileName), c.ID)
+		})
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(filestoreFD, &stat); err != nil {
@@ -1586,7 +1719,6 @@ func (c *Container) modify(fn func() error) error {
 		return err
 	}
 	if err := fn(); err != nil {
-		// fn may have changed c without saving it, so reload it next time.
 		c.Saver.setLoaded(nil)
 		return err
 	}
@@ -1613,8 +1745,10 @@ func (c *Container) reloadLocked() error {
 	}
 	c.Spec = saved.Spec
 	if c.GoferMountConfs == nil {
-		c.GoferPid.Store(saved.GoferPid.Load())
-		c.GoferPidIdentity = saved.GoferPidIdentity
+		if !c.goferIsChild {
+			c.GoferPid.Store(saved.GoferPid.Load())
+			c.GoferPidIdentity = saved.GoferPidIdentity
+		}
 		c.GoferMountConfs = saved.GoferMountConfs
 	}
 	if c.Sandbox != nil && saved.Sandbox != nil {
@@ -1622,6 +1756,7 @@ func (c *Container) reloadLocked() error {
 		c.Sandbox.CPULimits = saved.Sandbox.CPULimits
 		c.Sandbox.RegisteredMetrics = saved.Sandbox.RegisteredMetrics
 		c.Sandbox.Restored = saved.Sandbox.Restored
+		c.Sandbox.DeferCheckpoint = saved.Sandbox.DeferCheckpoint
 	}
 	return nil
 }
@@ -1830,12 +1965,12 @@ func goferEnv(conf *config.Config, environ []string, gomaxprocs int) []string {
 // a gofer endpoint for the mount points using Gofers. The mounts file is the
 // file to read list of mounts after they have been resolved (direct paths,
 // no symlinks), and will be nil if there is no cleaning required for mounts.
-func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, mountHints *sentryapi.PodMountHints, attached bool, cloneIntoCgroupFD *os.File, cg cgroup.Cgroup, cpuLimits *sandbox.CPULimits) ([]*os.File, []*os.File, *os.File, *os.File, error) {
-	rootfsHint, err := sentryapi.NewRootfsHint(c.Spec)
+func (c *Container) createGoferProcess(conf *config.Config, spec *specs.Spec, specFile *os.File, mountHints *sentryapi.PodMountHints, attached bool, cloneIntoCgroupFD *os.File, cg cgroup.Cgroup, cpuLimits *sandbox.CPULimits, warnings *cleanup.Cleanup) ([]*os.File, []*os.File, *os.File, *os.File, error) {
+	rootfsHint, err := sentryapi.NewRootfsHint(spec)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("error creating rootfs hint: %w", err)
 	}
-	if err := c.initGoferConfs(conf.GetOverlay2(), mountHints, rootfsHint); err != nil {
+	if err := c.initGoferConfs(spec, conf.GetOverlay2(), mountHints, rootfsHint); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("error initializing gofer confs: %w", err)
 	}
 	configureGPU := specutils.GPUFunctionalityRequestedViaHook(c.Spec, conf)
@@ -1960,7 +2095,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			devSandEnd.Close()
 		}
 		for _, f := range slices.Concat(sandEnds, goferFilestores) {
-			f.Close()
+			_ = f.Close()
 		}
 	})
 	defer cu.Clean()
@@ -2186,7 +2321,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			return nil, nil, nil, nil, fmt.Errorf("setting up nvproxy for gofer: %w", err)
 		}
 	}
-	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints)
+	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints, warnings)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("creating gofer filestore files: %w", err)
 	}

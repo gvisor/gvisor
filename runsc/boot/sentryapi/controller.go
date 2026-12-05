@@ -47,6 +47,23 @@ type CreateArgs struct {
 // ContMgrStartSubcontainer starts a sub-container inside a running sandbox.
 const ContMgrStartSubcontainer = "containerManager.StartSubcontainer"
 
+// ContMgrRestoreStatus checks whether a deferred restore has a checkpoint.
+const ContMgrRestoreStatus = "containerManager.RestoreStatus"
+
+// RestoreStatusArgs optionally checks whether a child can join the restore.
+type RestoreStatusArgs struct {
+	ForChildRestore bool
+	CheckpointDir   *CheckpointDirectory
+}
+
+// RestoreStatus reports whether a deferred restore has a checkpoint.
+type RestoreStatus struct {
+	CheckpointBound bool
+}
+
+// CheckpointNotBoundMessage is returned when a child must supply the checkpoint.
+const CheckpointNotBoundMessage = "checkpoint has not been supplied; restore the subcontainer with --image-path instead of start"
+
 // StartArgs contains arguments to the Start method.
 type StartArgs struct {
 	// Spec is the spec of the container to start.
@@ -71,6 +88,10 @@ type StartArgs struct {
 
 	// IsRootfsUpperTarFilePresent indicates whether the rootfs upper tar file is present.
 	IsRootfsUpperTarFilePresent bool
+
+	// Checkpoint identifies the bound checkpoint for a deferred child restore.
+	// It is nil for starts and ordinary child restores.
+	Checkpoint *RestoreOpts
 
 	// FilePayload contains, in order:
 	//   * stdin, stdout, and stderr (optional: if terminal is disabled).
@@ -110,6 +131,10 @@ type PortForwardOpts struct {
 // ContMgrRestore restores a container from a statefile.
 const ContMgrRestore = "containerManager.Restore"
 
+// ContMgrBindDeferredCheckpoint provides the validated checkpoint before Gofer
+// setup, or reports a failure preparing a child for an already bound restore.
+const ContMgrBindDeferredCheckpoint = "containerManager.BindDeferredCheckpoint"
+
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
 	// FilePayload contains, in order:
@@ -121,6 +146,22 @@ type RestoreOpts struct {
 	HavePagesFile  bool
 	HaveDeviceFile bool
 	Background     bool
+
+	// DeferCheckpoint prepares a no-root restore without checkpoint files.
+	// FilePayload contains only the write FD for the terminal restore error.
+	// Checkpoint binding is performed separately.
+	DeferCheckpoint bool
+
+	// CheckpointDir identifies the opened host checkpoint directory. If a
+	// child supplies a directory, it must match the one used for binding.
+	CheckpointDir *CheckpointDirectory `json:",omitempty"`
+
+	// ReuseCheckpoint reuses a bound checkpoint without sending any files.
+	ReuseCheckpoint bool `json:",omitempty"`
+
+	// ChildSetupError fails a bound restore when host-side child setup fails.
+	// A request with this field has no file payload.
+	ChildSetupError string `json:",omitempty"`
 
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
 	// domain socket connected to a URPC server implementing
@@ -134,11 +175,33 @@ type RestoreOpts struct {
 	SplitFSRestore bool `json:"split_fsrestore"`
 }
 
-// RestoreReply is the reply of ContMgrRestore and ContMgrRestoreSubcontainer.
+// CheckpointDirectory identifies a host directory by device and inode.
+type CheckpointDirectory struct {
+	Dev uint64
+	Ino uint64
+}
+
+// RestoreReply reports whether a restore RPC or a translated child start started the kernel.
 type RestoreReply struct {
 	// KernelStarted is set when the call restored the last container, which
 	// starts the kernel.
 	KernelStarted bool
+}
+
+// NumFiles returns the number of payload FDs required by these restore options.
+// A nil receiver or a request to reuse the checkpoint has no payload FDs.
+func (o *RestoreOpts) NumFiles() int {
+	if o == nil || o.ReuseCheckpoint {
+		return 0
+	}
+	n := 1 // State file or checkpoint Gofer socket.
+	if o.HavePagesFile && !o.UseCheckpointGofer {
+		n += 2
+	}
+	if o.HaveDeviceFile {
+		n++
+	}
+	return n
 }
 
 // ContMgrRestoreSubcontainer restores a container from a statefile.

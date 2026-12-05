@@ -58,6 +58,9 @@ type Restore struct {
 	// uncompressed for background to work; if the checkpoint is compressed,
 	// background has no effect.
 	background bool
+
+	// deferCheckpoint prepares a no-root sandbox without binding a checkpoint.
+	deferCheckpoint bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -78,11 +81,12 @@ func (*Restore) Usage() string {
 // SetFlags implements subcommands.Command.SetFlags.
 func (r *Restore) SetFlags(f *flag.FlagSet) {
 	r.Create.SetFlags(f)
-	f.StringVar(&r.imagePath, "image-path", "", "directory path to saved container image")
+	f.StringVar(&r.imagePath, "image-path", "", "directory path to saved container image (optional only for a pre-created child after deferred checkpoint binding)")
 	f.BoolVar(&r.detach, "detach", false, "detach from the container's process")
 	f.BoolVar(&r.direct, "direct", false, "deprecated, use --direct-io=on")
 	f.Var(&r.directIO, "direct-io", "use O_DIRECT for reading checkpoint pages file. Values: auto|on|off (default auto). auto enables it for GPU restores if the filesystem supports it.")
 	f.BoolVar(&r.background, "background", true, "allow image loading to continue after restore exits (requires uncompressed checkpoint)")
+	f.BoolVar(&r.deferCheckpoint, "defer-checkpoint", false, "prepare a no-root sandbox without checkpoint files and return immediately; image-path must be omitted")
 
 	// Unimplemented flags necessary for compatibility with docker.
 
@@ -114,12 +118,24 @@ func (r *Restore) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *spec
 		return "", nil, fmt.Errorf("loading container: %w", err)
 	}
 
+	if err := r.checkCreateImagePath(); err != nil {
+		return "", nil, err
+	}
 	// Container not found. Fallback to reading spec from bundle.
 	return r.Create.FetchSpec(conf, f)
 }
 
+func (r *Restore) checkCreateImagePath() error {
+	if !r.deferCheckpoint && r.imagePath == "" {
+		return fmt.Errorf("--image-path is required when restore creates a container; to omit it, pre-create the child with runsc create and bind the deferred checkpoint first")
+	}
+	return nil
+}
+
 // Execute implements subcommands.Command.Execute.
 func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+	const imagePathRequired = "--image-path is required unless the child is pre-created and the deferred checkpoint is bound"
+
 	if f.NArg() != 1 {
 		f.Usage()
 		return subcommands.ExitUsageError
@@ -137,8 +153,13 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 	if bundleDir == "" {
 		bundleDir = getwdOrDie()
 	}
-	if r.imagePath == "" {
-		return util.Errorf("image-path flag must be provided")
+	if r.deferCheckpoint {
+		if r.imagePath != "" {
+			return util.Errorf("image-path cannot be used with defer-checkpoint")
+		}
+		if len(r.fsRestoreImagePaths) != 0 {
+			return util.Errorf("fs-restore-image-path cannot be used with defer-checkpoint")
+		}
 	}
 	if r.direct && r.directIO == sandbox.DirectIOAuto {
 		r.directIO = sandbox.DirectIOOn
@@ -154,7 +175,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 		ConsoleSocket:       r.consoleSocket,
 		PIDFile:             r.pidFile,
 		UserLog:             r.userLog,
-		Attached:            !r.detach,
+		Attached:            !r.detach && !r.deferCheckpoint,
 		FSRestoreImagePaths: []string(r.fsRestoreImagePaths),
 		FSRestoreDirect:     r.fsRestoreDirect || r.directIO == sandbox.DirectIOOn,
 		CheckpointDirPath:   r.imagePath,
@@ -166,6 +187,12 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 	if err != nil {
 		if err != os.ErrNotExist {
 			return util.Errorf("loading container: %v", err)
+		}
+		if err := r.checkCreateImagePath(); err != nil {
+			return util.Errorf("%v", err)
+		}
+		if r.deferCheckpoint && !r.noRootContainer {
+			return util.Errorf("defer-checkpoint requires no-root-container when creating a sandbox")
 		}
 
 		log.Warningf("Container not found, creating new one, cid: %s, spec from: %s", id, bundleDir)
@@ -195,6 +222,18 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 			c.Destroy()
 		})
 	} else {
+		if !r.deferCheckpoint && r.imagePath == "" {
+			if c.IsSandboxRoot() || c.Sandbox == nil || !c.Sandbox.NoRootContainer {
+				return util.Errorf("%s", imagePathRequired)
+			}
+			status, err := c.Sandbox.RestoreStatus()
+			if err != nil {
+				return util.Errorf("checking deferred restore status: %v", err)
+			}
+			if status == nil || !status.CheckpointBound {
+				return util.Errorf("%s", imagePathRequired)
+			}
+		}
 		if len(r.passFDs) != 0 {
 			return util.Errorf("pass-fd must be supplied when creating the container, not when restoring an existing container")
 		}
@@ -202,7 +241,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 	}
 
 	log.Debugf("Restore: %v", r.imagePath)
-	err = c.Restore(conf, r.imagePath, r.directIO, r.background, nil /* networkArgs */)
+	err = c.Restore(conf, r.imagePath, r.directIO, r.background, r.deferCheckpoint, nil /* networkArgs */)
 	if err != nil {
 		return util.Errorf("restoring container: %v", err)
 	}

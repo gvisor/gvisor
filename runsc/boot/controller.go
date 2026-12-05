@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -44,7 +45,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
+	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/procfs"
@@ -195,7 +198,11 @@ func (cm *containerManager) CreateSubcontainer(args *sentryapi.CreateArgs, _ *st
 			return fmt.Errorf("error dup'ing TTY file: %w", err)
 		}
 	}
-	return cm.l.createSubcontainer(args.CID, tty)
+	err := cm.l.createSubcontainer(args.CID, tty)
+	if err != nil && tty != nil {
+		_ = tty.Close()
+	}
+	return err
 }
 
 // StartSubcontainer runs a created container within a sandbox.
@@ -216,6 +223,11 @@ func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, reply *
 	}
 	cm.l.mu.Lock()
 	state := cm.l.state
+	if state == restoreFailed && restoreProgress(cm.l.restoreProgress.Load()) == restoreProgressFailed {
+		err := cm.l.restoreErr
+		cm.l.mu.Unlock()
+		return err
+	}
 	cm.l.mu.Unlock()
 	if state != started && state != restored {
 		if state == restoringUnstarted {
@@ -360,26 +372,75 @@ func (cm *containerManager) PortForward(opts *sentryapi.PortForwardOpts, _ *stru
 	return nil
 }
 
-// Restore loads a container from a statefile.
-// The container's current kernel is destroyed, a restore environment is
-// created, and the kernel is recreated with the restore state file. The
-// container then sends the signal to start.
-func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.RestoreReply) (retErr error) {
+// Restore prepares a restore session and registers the root container. Deferred
+// restores prepare a no-root sandbox without checkpoint files; a subsequent
+// RestoreSubcontainer request supplies them. Subcontainers must be restored
+// after this call returns.
+func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.RestoreReply) error {
 	timer := starttime.Timer("Restore")
 	timer.Reached("cm.Restore RPC")
 	log.Debugf("containerManager.Restore")
 
 	cm.l.mu.Lock()
-	cu := cleanup.Make(cm.l.mu.Unlock)
-	defer cu.Clean()
-
-	if cm.l.state != created {
-		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
+	r, err := cm.prepareRestoreLocked(o, timer)
+	startupWatchdog := cm.l.watchdog
+	cm.l.mu.Unlock()
+	if err != nil {
+		if r != nil {
+			cm.l.lifecycleCPUs.releaseForRestore()
+			r.releaseCheckpoint()
+			r.stopAfterFailure(err)
+		}
+		return err
 	}
+
+	// Pause the kernel while we build a new one.
+	cm.l.k.Pause()
+	if o.DeferCheckpoint {
+		// The container count stays at zero until the checkpoint is bound.
+		timer.Reached("checkpoint deferred")
+	}
+	reply.KernelStarted, err = r.restoreContainerInfo(&cm.l.root, nil)
+	if err == nil && o.DeferCheckpoint {
+		startupWatchdog.MarkStartupComplete()
+		// The root registration still uses totalContainers after appending
+		// the root. Publish readiness after it has returned.
+		cm.l.mu.Lock()
+		cm.l.restoreProgress.Store(uint32(restoreUnbound))
+		cm.l.mu.Unlock()
+	}
+	return err
+}
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) prepareRestoreLocked(o *sentryapi.RestoreOpts, timer *timing.Timer) (_ *restorer, retErr error) {
+	if cm.l.state != created {
+		return nil, fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
+	}
+	if o.DeferCheckpoint {
+		if !cm.l.noRootContainer.enabled {
+			return nil, errors.New("deferring checkpoint files requires no-root mode")
+		}
+		if len(o.Files) != 1 {
+			return nil, errors.New("deferred restore requires one error record FD")
+		}
+	}
+	r := &restorer{cm: cm, timer: timer, deferred: o.DeferCheckpoint}
+	if r.deferred {
+		fd, err := o.ReleaseFD(0)
+		if err != nil {
+			return nil, fmt.Errorf("opening deferred restore error record: %w", err)
+		}
+		r.failureFile = fd.ReleaseToFile("deferred restore error record")
+	}
+	cm.restorer = r
 	defer func() {
 		if retErr != nil {
-			cu.Clean() // Release `cm.l.mu` as onRestoreFailed will acquire it.
-			cm.onRestoreFailed(fmt.Errorf("Restore failed: %w", retErr))
+			err := fmt.Errorf("Restore failed: %w", retErr)
+			cm.failRestoreLocked(err)
+			if r.deferred {
+				retErr = err
+			}
 		}
 	}()
 	cm.l.lifecycleCPUs.holdForRestore()
@@ -389,22 +450,47 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	// checkpoint without split-fsrestore enabled is not supported.
 	if (cm.l.fsRestore != nil) != o.SplitFSRestore {
 		if o.SplitFSRestore {
-			return fmt.Errorf("split filesystem restore requested, but sandbox was created without filesystem restore files")
+			return r, fmt.Errorf("split filesystem restore requested, but sandbox was created without filesystem restore files")
 		}
-		return fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
+		return r, fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
 	}
 
+	// Create the main MemoryFile without requiring checkpoint files, and
+	// retain it for checkpoint binding.
+	var err error
+	r.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
+	if err != nil {
+		return r, fmt.Errorf("creating memory file: %v", err)
+	}
+	timer.Reached("created MemoryFile")
+
+	if !o.DeferCheckpoint {
+		if err := r.initCheckpoint(o, cm.l.noRootContainer.enabled); err != nil {
+			return r, err
+		}
+		// Checkpoint initialization is already complete for subsequent children.
+		r.checkpointInit = func() error { return nil }
+	}
+
+	cm.l.state = restoringUnstarted
+	return r, nil
+}
+
+// initCheckpoint sets up checkpoint readers and memory loading, and validates
+// checkpoint metadata. The main MemoryFile must already exist. Ordinary restores
+// call this from Restore; deferred restores use checkpointInit before registering
+// subcontainers.
+func (r *restorer) initCheckpoint(o *sentryapi.RestoreOpts, noRoot bool) error {
 	if len(o.Files) == 0 {
 		return fmt.Errorf("at least one file must be passed to Restore")
 	}
-
-	readerCPUs := cm.l.lifecycleCPUs.num
+	readerCPUs := r.cm.l.lifecycleCPUs.num
 	if o.Background {
 		// Most page reads run after the application starts, under its CPU
 		// limit.
-		readerCPUs = cm.l.root.applicationCores
+		readerCPUs = r.cm.l.root.applicationCores
 	}
-	stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(o, readerCPUs)
+	stateFile, pagesMetadata, pagesFile, err := r.getRestoreReaders(o, readerCPUs)
 	if err != nil {
 		return err
 	}
@@ -419,54 +505,37 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 			pagesFile.Close()
 		}
 	}()
+	timer := r.timer
 	timer.Reached("got restore readers")
-
-	cm.restorer = &restorer{
-		cm:         cm,
-		background: o.Background,
-		timer:      timer,
-	}
-
-	// Create the main MemoryFile.
-	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
-	if err != nil {
-		return fmt.Errorf("creating memory file: %v", err)
-	}
-	timer.Reached("created MemoryFile")
+	// The request supplying the checkpoint determines the loading policy.
+	// In deferred restores, this may differ from the root preparation request.
+	r.background = o.Background
 
 	if o.HavePagesFile {
 		// This immediately starts loading the main MemoryFile asynchronously.
 		// For background restore, throttle page loading until the kernel is
 		// restored, so that restore does not wait behind page reads.
-		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
+		r.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, r.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: r.background}) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
 		timer.Reached("created async MF loader")
 	}
 
-	cm.restorer.stateFile, cm.restorer.metadata, err = state.NewStatefileReader(stateFile /* transfers ownership on success */, nil)
+	r.stateFile, r.metadata, err = state.NewStatefileReader(stateFile /* transfers ownership on success */, nil)
 	if err != nil {
 		return fmt.Errorf("creating statefile reader: %w", err)
 	}
 	stateFile = nil
 	timer.Reached("created statefile reader")
 
-	cm.l.state = restoringUnstarted
-
-	// Release `cm.l.mu`.
-	cu.Clean()
-
 	if o.HaveDeviceFile {
-		cm.restorer.deviceFile, err = o.ReleaseFD(len(o.Files) - 1)
+		r.deviceFile, err = o.ReleaseFD(len(o.Files) - 1)
 		if err != nil {
 			return err
 		}
 	}
 
-	// Pause the kernel while we build a new one.
-	cm.l.k.Pause()
-
-	countStr, ok := cm.restorer.metadata[ContainerCountKey]
+	countStr, ok := r.metadata[ContainerCountKey]
 	if !ok {
 		return errors.New("container count not present in state file")
 	}
@@ -477,10 +546,10 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	if count < 1 {
 		return fmt.Errorf("invalid container count value: %v", count)
 	}
-	cm.restorer.totalContainers = count
-	log.Infof("Restoring a total of %d containers", cm.restorer.totalContainers)
+	r.totalContainers = count
+	log.Infof("Restoring a total of %d containers", r.totalContainers)
 
-	containerSpecs, ok := cm.restorer.metadata[ContainerSpecsKey]
+	containerSpecs, ok := r.metadata[ContainerSpecsKey]
 	if !ok {
 		return fmt.Errorf("container specs not found in metadata during restore")
 	}
@@ -488,26 +557,25 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	if err != nil {
 		return err
 	}
-	cm.restorer.checkpointedSpecs = specs
+	r.checkpointedSpecs = specs
 
-	checkpointVersion := cm.restorer.metadata[VersionKey]
+	checkpointVersion := r.metadata[VersionKey]
 	currentVersion := version.Version()
 	if checkpointVersion != currentVersion {
 		return fmt.Errorf("runsc version does not match across checkpoint restore, checkpoint: %v current: %v", checkpointVersion, currentVersion)
 	}
-	if saved := cm.restorer.metadata[noRootContainerKey] == "true"; saved != cm.l.noRootContainer.enabled {
-		return fmt.Errorf("checkpoint taken with no-root-container=%t cannot be restored with no-root-container=%t", saved, cm.l.noRootContainer.enabled)
+	if saved := r.metadata[noRootContainerKey] == "true"; saved != noRoot {
+		return fmt.Errorf("checkpoint taken with no-root-container=%t cannot be restored with no-root-container=%t", saved, noRoot)
 	}
 	timer.Reached("restorer initialized")
-	reply.KernelStarted, err = cm.restorer.restoreContainerInfo(cm.l, &cm.l.root)
-	return err
+	return nil
 }
 
 // getRestoreReaders returns readers for the checkpoint files
 // (appropriate for `cpus` CPUs).
-func getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+func (r *restorer) getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
 	if o.UseCheckpointGofer {
-		return getRestoreReadersForCheckpointGofer(o)
+		return r.getRestoreReadersForCheckpointGofer(o)
 	}
 	return getRestoreReadersForLocalCheckpointFiles(o, cpus)
 }
@@ -551,7 +619,7 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 		nil
 }
 
-func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+func (r *restorer) getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
 	clientFD, err := unix.Dup(int(o.Files[0].Fd()))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
@@ -566,6 +634,20 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 		return nil, nil, nil, fmt.Errorf("failed to create stateipc client: %w", err)
 	}
 	defer afc.DecRef()
+	if r.deferred {
+		r.cm.l.mu.Lock()
+		if r.cm.l.state == restoreFailed {
+			err := r.cm.l.restoreErr
+			r.cm.l.mu.Unlock()
+			_ = clientSock.Shutdown()
+			return nil, nil, nil, err
+		}
+		r.checkpointGoferShutdown = clientSock.Shutdown
+		r.cm.l.mu.Unlock()
+	} else {
+		// Ordinary checkpoint initialization already holds l.mu.
+		r.checkpointGoferShutdown = clientSock.Shutdown
+	}
 
 	stateFileAsync, err := afc.OpenRead(checkpointfiles.StateFileName)
 	if err != nil {
@@ -600,37 +682,214 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 	return stateFile, pagesMetadata, pagesFile, nil
 }
 
-func (cm *containerManager) onRestoreFailed(err error) {
-	cm.l.lifecycleCPUs.releaseForRestore()
-	cm.l.mu.Lock()
+// failRestoreLocked publishes the first failure and detaches the session.
+//
+// +checklocks:cm.l.mu
+func (cm *containerManager) failRestoreLocked(err error) {
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
-	cm.l.mu.Unlock()
-	cm.l.restoreDone.Broadcast()
+	if cm.restorer != nil && cm.restorer.deferred {
+		cm.l.restoreProgress.Store(uint32(restoreProgressFailed))
+	}
 	cm.restorer = nil
+	cm.l.restoreDone.Broadcast()
+}
+
+// onRestoreFailed publishes an error from a restore request or from kernel
+// restore. Once kernel restore has been claimed, only that operation can fail
+// the session.
+//
+// +checklocksexclude:cm.l.mu
+func (cm *containerManager) onRestoreFailed(err error, fromKernelRestore bool) error {
+	cm.l.mu.Lock()
+	if cm.l.state == restoreFailed {
+		err = cm.l.restoreErr
+		cm.l.mu.Unlock()
+		return err
+	}
+	r := cm.restorer
+	if cm.l.state == restored || (r != nil && r.loading && !fromKernelRestore) {
+		cm.l.mu.Unlock()
+		return err
+	}
+	var shutdown, checkpointInit func() error
+	if r != nil && !fromKernelRestore {
+		shutdown = cm.takeCheckpointGoferShutdownLocked(r)
+		checkpointInit = r.checkpointInit
+	}
+	cm.failRestoreLocked(err)
+	cm.l.mu.Unlock()
+	if shutdown != nil {
+		_ = shutdown()
+	}
+	cm.l.lifecycleCPUs.releaseForRestore()
+	// Kernel restore retains ownership of checkpoint cleanup.
+	if r != nil && !fromKernelRestore {
+		// A child may still be initializing the checkpoint outside cm.l.mu.
+		if checkpointInit != nil {
+			checkpointInit()
+		}
+		r.releaseCheckpoint()
+		r.stopAfterFailure(err)
+	}
+	return err
 }
 
 func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
 	cm.l.mu.Lock()
+	if cm.l.state != restoringStarted {
+		cm.l.mu.Unlock()
+		return
+	}
 	cm.l.state = restored
 	cm.l.savings = s
-	cm.l.mu.Unlock()
-	cm.l.restoreDone.Broadcast()
+	r := cm.restorer
 	cm.restorer = nil
+	cm.l.restoreDone.Broadcast()
+	cm.l.mu.Unlock()
+	if r != nil && r.failureFile != nil {
+		_ = r.failureFile.Close()
+	}
 	cm.l.releaseStartupHeapWhenIdle()
+}
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) checkChildRestoreLocked() error {
+	if cm.l.state == restoreFailed {
+		return cm.l.restoreErr
+	}
+	if cm.l.state != restoringUnstarted {
+		return fmt.Errorf("sandbox is not being restored, cannot restore subcontainer: state=%s", cm.l.state)
+	}
+	if cm.restorer.loading {
+		return errors.New("sandbox kernel restore has already started")
+	}
+	return nil
+}
+
+var errCheckpointDirectoryMismatch = errors.New("checkpoint directory differs from the checkpoint already bound to the sandbox")
+
+var errDeferredRestoreNotReady = errors.New("sandbox is not ready: retry after starting the root container or preparing its restore")
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) deferredRestoreNotReadyLocked(progress restoreProgress) bool {
+	return progress == restoreInactive && ((cm.l.noRootContainer.enabled && cm.l.state == created) ||
+		(cm.l.state == restoringUnstarted && cm.restorer.deferred))
+}
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) checkChildRestoreDirectoryLocked(dir *sentryapi.CheckpointDirectory) error {
+	if cm.l.state == restoreFailed {
+		return cm.l.restoreErr
+	}
+	r := cm.restorer
+	if dir != nil && r != nil && r.checkpointInit != nil && r.checkpointDir != *dir {
+		return errCheckpointDirectoryMismatch
+	}
+	return cm.checkChildRestoreLocked()
+}
+
+// RestoreStatus reports deferred restore progress. A nil reply indicates that
+// deferred restore was not prepared. A child restore checks that it can still
+// join the bound session before starting its gofer.
+func (cm *containerManager) RestoreStatus(args *sentryapi.RestoreStatusArgs, reply **sentryapi.RestoreStatus) error {
+	if !args.ForChildRestore && restoreProgress(cm.l.restoreProgress.Load()) == restoreCheckpointBound {
+		*reply = &sentryapi.RestoreStatus{CheckpointBound: true}
+		return nil
+	}
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	for {
+		progress := restoreProgress(cm.l.restoreProgress.Load())
+		if cm.deferredRestoreNotReadyLocked(progress) {
+			return errDeferredRestoreNotReady
+		}
+		if progress == restoreInactive {
+			return nil
+		}
+		if progress == restoreProgressFailed {
+			return cm.l.restoreErr
+		}
+		if args.ForChildRestore {
+			if err := cm.checkChildRestoreDirectoryLocked(args.CheckpointDir); err != nil {
+				return err
+			}
+		}
+		if progress == restoreCheckpointBound || cm.restorer.checkpointInit == nil {
+			*reply = &sentryapi.RestoreStatus{CheckpointBound: progress == restoreCheckpointBound}
+			return nil
+		}
+		// A donor is initializing the checkpoint. Join it before allowing
+		// another child to create its gofer, without holding the loader lock.
+		checkpointInit := cm.restorer.checkpointInit
+		cm.l.mu.Unlock()
+		err := checkpointInit()
+		cm.l.mu.Lock()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// BindDeferredCheckpoint binds a checkpoint before child Gofer setup.
+func (cm *containerManager) BindDeferredCheckpoint(o *sentryapi.RestoreOpts, _ *struct{}) error {
+	cm.l.mu.Lock()
+	if o.ChildSetupError != "" {
+		r := cm.restorer
+		canFail := cm.l.state == restoringUnstarted && r != nil && r.deferred && r.checkpointInit != nil && !r.loading
+		failure := cm.l.restoreErr
+		cm.l.mu.Unlock()
+		if !canFail {
+			return failure
+		}
+		return cm.onRestoreFailed(fmt.Errorf("preparing deferred restore child: %s", o.ChildSetupError), false)
+	}
+	if cm.deferredRestoreNotReadyLocked(restoreProgress(cm.l.restoreProgress.Load())) {
+		cm.l.mu.Unlock()
+		return errDeferredRestoreNotReady
+	}
+	err := cm.checkChildRestoreLocked()
+	if err == nil && !cm.restorer.deferred {
+		err = errors.New("sandbox was not prepared for deferred checkpoint restore")
+	}
+	var r *restorer
+	if err == nil {
+		if o.NumFiles() == 0 || o.NumFiles() != len(o.Files) {
+			err = errors.New("invalid deferred checkpoint file count")
+		} else {
+			r, err = cm.bindCheckpointLocked(o)
+		}
+	}
+	cm.l.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	// Keep the donated payload open until the one-time initialization finishes.
+	return r.checkpointInit()
 }
 
 func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) (retErr error) {
 	log.Debugf("containerManager.RestoreSubcontainer, cid: %s, args: %+v", args.CID, args)
+	var dir *sentryapi.CheckpointDirectory
+	if args.Checkpoint != nil {
+		dir = args.Checkpoint.CheckpointDir
+	}
 	cm.l.mu.Lock()
-	state := cm.l.state
+	err := cm.checkChildRestoreDirectoryLocked(dir)
+	if err == nil {
+		if len(cm.restorer.containers) == 0 {
+			err = errors.New("restore the sandbox before restoring subcontainers")
+		} else if cm.restorer.checkpointInit == nil {
+			err = errors.New(sentryapi.CheckpointNotBoundMessage)
+		}
+	}
 	cm.l.mu.Unlock()
-	if state != restoringUnstarted {
-		return fmt.Errorf("sandbox is not being restored, cannot restore subcontainer: state=%s", state)
+	if err != nil {
+		return err
 	}
 	defer func() {
-		if retErr != nil {
-			cm.onRestoreFailed(fmt.Errorf("RestoreSubcontainer failed: %w", retErr))
+		if retErr != nil && !errors.Is(retErr, errCheckpointDirectoryMismatch) {
+			retErr = cm.onRestoreFailed(fmt.Errorf("RestoreSubcontainer failed: %w", retErr), false)
 		}
 	}()
 
@@ -643,6 +902,9 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 	}
 	if args.CID == "" {
 		return errors.New("start argument missing container ID")
+	}
+	if args.Checkpoint.NumFiles() != 0 {
+		return errors.New("checkpoint files must be bound before restoring the child")
 	}
 	expectedFDs := 1 // At least one FD for the root filesystem.
 	expectedFDs += args.NumGoferFilestoreFDs
@@ -659,54 +921,101 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 		return fmt.Errorf("restore arguments must contain at least %d FDs, but only got %d", expectedFDs, len(args.Files))
 	}
 
+	r, containerFiles, err := cm.initCheckpointSubcontainer(args)
+	if err != nil {
+		return err
+	}
+
 	// All validation passed, logs the spec for debugging.
 	specutils.LogSpecDebug(args.Spec, args.Conf.OCISeccomp)
 
-	goferFiles := args.Files
-	var stdios []*fd.FD
-	if !args.Spec.Process.Terminal {
-		// When not using a terminal, stdios come as the first 3 files in the
-		// payload.
-		var err error
-		stdios, err = fd.NewFromFiles(goferFiles[:3])
-		if err != nil {
-			return fmt.Errorf("error dup'ing stdio files: %w", err)
-		}
-		goferFiles = goferFiles[3:]
-	}
-
-	var goferFilestoreFDs []*fd.FD
-	for i := 0; i < args.NumGoferFilestoreFDs; i++ {
-		overlayFilestoreFD, err := fd.NewFromFile(goferFiles[i])
-		if err != nil {
-			return fmt.Errorf("error dup'ing overlay filestore file: %w", err)
-		}
-		goferFilestoreFDs = append(goferFilestoreFDs, overlayFilestoreFD)
-	}
-	goferFiles = goferFiles[args.NumGoferFilestoreFDs:]
-
-	var devGoferFD *fd.FD
-	if args.IsDevIoFilePresent {
-		var err error
-		devGoferFD, err = fd.NewFromFile(goferFiles[0])
-		if err != nil {
-			return fmt.Errorf("error dup'ing dev gofer file: %w", err)
-		}
-		goferFiles = goferFiles[1:]
-	}
-
-	goferFDs, err := fd.NewFromFiles(goferFiles)
-	if err != nil {
-		return fmt.Errorf("error dup'ing gofer files: %w", err)
-	}
-
-	reply.KernelStarted, err = cm.restorer.restoreSubcontainer(args.Spec, args.Conf, cm.l, args.CID, stdios, goferFDs, goferFilestoreFDs, devGoferFD, args.GoferMountConfs)
+	reply.KernelStarted, err = r.restoreSubcontainer(args, containerFiles)
 	if err != nil {
 		log.Debugf("containerManager.RestoreSubcontainer failed, cid: %s, args: %+v, err: %v", args.CID, args, err)
 		return err
 	}
 	log.Debugf("Container restored, cid: %s", args.CID)
 	return nil
+}
+
+// initCheckpointSubcontainer verifies the bound checkpoint and joins its
+// existing initialization without taking ownership of the child files.
+//
+// +checklocksexclude:cm.l.mu
+func (cm *containerManager) initCheckpointSubcontainer(args *sentryapi.StartArgs) (*restorer, []*os.File, error) {
+	var dir *sentryapi.CheckpointDirectory
+	if args.Checkpoint != nil {
+		dir = args.Checkpoint.CheckpointDir
+	}
+
+	cm.l.mu.Lock()
+	err := cm.checkChildRestoreDirectoryLocked(dir)
+	r := cm.restorer
+	cm.l.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := r.checkpointInit(); err != nil {
+		return nil, nil, err
+	}
+	return r, args.Files, nil
+}
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) bindCheckpointLocked(o *sentryapi.RestoreOpts) (*restorer, error) {
+	var dir *sentryapi.CheckpointDirectory
+	if o != nil {
+		dir = o.CheckpointDir
+	}
+	if err := cm.checkChildRestoreDirectoryLocked(dir); err != nil {
+		return nil, err
+	}
+	r := cm.restorer
+	if r.checkpointInit != nil {
+		return r, nil
+	}
+	if o.NumFiles() == 0 {
+		return nil, errors.New(sentryapi.CheckpointNotBoundMessage)
+	}
+	if o.CheckpointDir == nil {
+		return nil, errors.New("deferred checkpoint binding requires a checkpoint directory")
+	}
+	r.checkpointDir = *o.CheckpointDir
+	noRoot := cm.l.noRootContainer.enabled
+	r.checkpointInit = sync.OnceValue(func() error {
+		cm.l.mu.Lock()
+		err := cm.checkChildRestoreLocked()
+		cm.l.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		err = r.initCheckpoint(o, noRoot)
+		if err == nil && r.totalContainers < 2 {
+			err = fmt.Errorf("deferred checkpoint restore requires at least 2 containers, got %d", r.totalContainers)
+		}
+		cm.l.mu.Lock()
+		if cm.l.state == restoreFailed {
+			err = cm.l.restoreErr
+			cm.l.mu.Unlock()
+			return err
+		}
+		if err != nil {
+			err = fmt.Errorf("initializing deferred checkpoint: %w", err)
+			// Publish failure before OnceValue releases its waiters.
+			cm.failRestoreLocked(err)
+			cm.l.mu.Unlock()
+			cm.l.lifecycleCPUs.releaseForRestore()
+			r.releaseCheckpoint()
+			r.stopAfterFailure(err)
+			return err
+		}
+		if r.deferred {
+			cm.l.restoreProgress.Store(uint32(restoreCheckpointBound))
+		}
+		cm.l.mu.Unlock()
+		return nil
+	})
+	return r, nil
 }
 
 // Pause pauses all tasks, blocking until they are stopped.
