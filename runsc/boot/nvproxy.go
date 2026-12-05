@@ -57,6 +57,9 @@ func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
 	if err != nil {
 		return fmt.Errorf("failed to get nvproxy device IDs: %w", err)
 	}
+	// Record the identities that applications see, in host minor order so
+	// that a restore onto the same GPUs is a no-op.
+	nvproxy.MapDeviceRemapIDsToApp(l.k.VFS(), ids)
 	if err := nvproxy.CheckDevicesRemappable(ids); err != nil {
 		return fmt.Errorf("nvproxy device is not remappable: %w", err)
 	}
@@ -237,7 +240,8 @@ func (l *Loader) createNvproxyDeviceFilesAfterRestoreFor(ctx context.Context, co
 	defer rootVD.DecRef(ctx)
 	vfsObj := l.k.VFS()
 	creds := auth.CredentialsFromContext(ctx)
-	for minor := range minors {
+	for hostMinor := range minors {
+		minor := nvproxy.AppDeviceMinor(vfsObj, hostMinor)
 		pathname := fmt.Sprintf("/dev/nvidia%d", minor)
 		if err := dev.CreateDeviceFile(ctx, vfsObj, creds, rootVD, pathname, nvgpu.NV_MAJOR_DEVICE_NUMBER, minor, linux.FileMode(linux.S_IFCHR|0o666), nil /* uid */, nil /* gid */); err != nil {
 			log.Warningf("Failed to create device file %s in container %q: %v", pathname, contName, err)

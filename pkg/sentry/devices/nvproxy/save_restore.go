@@ -56,7 +56,30 @@ func AnyFrontendDevicesOpen(vfsObj *vfs.VirtualFilesystem) bool {
 	return len(nvp.frontendFDs) != 0
 }
 
-// DeviceRemapID identifies a device for remapping across save/restore.
+// AppDeviceMinor returns the minor number that applications in vfsObj see for
+// the NVIDIA device with host minor number hostMinor.
+func AppDeviceMinor(vfsObj *vfs.VirtualFilesystem, hostMinor uint32) uint32 {
+	if nvp := nvproxyFromVFS(vfsObj); nvp != nil {
+		return nvp.appMinors.toApp(hostMinor)
+	}
+	return hostMinor
+}
+
+// MapDeviceRemapIDsToApp replaces the host minor numbers and GPU IDs in ids
+// with those that applications in vfsObj see.
+func MapDeviceRemapIDsToApp(vfsObj *vfs.VirtualFilesystem, ids []DeviceRemapID) {
+	nvp := nvproxyFromVFS(vfsObj)
+	if nvp == nil {
+		return
+	}
+	for i := range ids {
+		ids[i].Minor = nvp.appMinors.toApp(ids[i].Minor)
+		ids[i].GPUID = nvp.appGPUIDs.toApp(ids[i].GPUID)
+	}
+}
+
+// DeviceRemapID identifies a device for remapping across save/restore. In
+// checkpoint metadata, Minor and GPUID are those that applications saw.
 type DeviceRemapID struct {
 	// Minor is the minor device number. This is assigned by
 	// kernel-open/nvidia/nv-pci.c:nv_pci_probe() =>
@@ -172,6 +195,17 @@ func MakeDeviceRemapping(oldIDs, newIDs []DeviceRemapID) (*DeviceRemapping, erro
 	return dr, nil
 }
 
+// keepAppIdentities makes each restored GPU keep the minor number and GPU ID
+// of the GPU it replaces, since libcuda reattaches GPUs by these.
+func (nvp *nvproxy) keepAppIdentities(dr *DeviceRemapping) {
+	nvp.appMinors = make(appIdentities)
+	nvp.appGPUIDs = make(appIdentities)
+	for oldID, newID := range dr.NewDeviceByOld {
+		nvp.appMinors.set(oldID.Minor, newID.Minor)
+		nvp.appGPUIDs.set(oldID.GPUID, newID.GPUID)
+	}
+}
+
 // beforeSave is invoked by stateify.
 func (nvp *nvproxy) beforeSave() {
 	// No need to hold any locks since the sandbox is paused.
@@ -194,27 +228,8 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 	}
 	nvp.abi = abiEntry.cons()
 	if dr := DeviceRemappingFromContext(ctx); dr != nil {
-		// Remap frontendFDs to their new frontendDevices.
-		// frontendFD.vfsfd.VirtualDentry() will still point to the original
-		// dentry, so e.g. /proc/[pid]/fd/ will be incorrect, but we don't have
-		// a way to get the correct dentry, which may not even exist
-		// (frontendFDs might have been opened from application-created device
-		// special files in any filesystem not mounted nodev).
-		func() {
-			nvp.fdsMu.Lock()
-			defer nvp.fdsMu.Unlock()
-			for fd := range nvp.frontendFDs {
-				oldMinor := fd.dev.minor
-				if oldMinor > nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX {
-					continue
-				}
-				oldDev, ok := dr.OldDeviceByMinor[oldMinor]
-				if !ok {
-					panic(fmt.Sprintf("nvproxy: remapping does not contain a saved device with minor number %d: %+v", oldMinor, dr))
-				}
-				fd.dev = nvp.regularDevs[dr.NewDeviceByOld[oldDev].Minor]
-			}
-		}()
+		// Must precede frontendFD.load(), which opens devices by host minor.
+		nvp.keepAppIdentities(dr)
 		// Remap objects to their new devices.
 		// Calls to CheckDevicesRemappable() already checked that all subdevice
 		// instances are 0, so we don't need to update any NV20_SUBDEVICE_0

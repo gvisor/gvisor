@@ -447,6 +447,10 @@ func ctrlClientSystemGetP2PCaps(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS5
 	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
 		return 0, err
 	}
+	origGPUIDs := ctrlParams.GpuIDs
+	for i, id := range origGPUIDs {
+		ctrlParams.GpuIDs[i] = fi.fd.dev.nvp.appGPUIDs.toHost(id)
+	}
 
 	origBusPeerIDs := ctrlParams.BusPeerIDs
 	busPeerIDs, busPeerIDsBuf, ok := ctrlClientSystemGetP2PCapsInitializeArray(origBusPeerIDs, ctrlParams.GpuCount)
@@ -457,6 +461,7 @@ func ctrlClientSystemGetP2PCaps(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS5
 
 	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
 	ctrlParams.BusPeerIDs = origBusPeerIDs
+	ctrlParams.GpuIDs = origGPUIDs
 	if err != nil {
 		return n, err
 	}
@@ -477,6 +482,10 @@ func ctrlClientSystemGetP2PCapsV550(fi *frontendIoctlState, ioctlParams *nvgpu.N
 	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
 		return 0, err
 	}
+	origGPUIDs := ctrlParams.GpuIDs
+	for i, id := range origGPUIDs {
+		ctrlParams.GpuIDs[i] = fi.fd.dev.nvp.appGPUIDs.toHost(id)
+	}
 
 	origBusPeerIDs := ctrlParams.BusPeerIDs
 	busPeerIDs, busPeerIDsBuf, ok := ctrlClientSystemGetP2PCapsInitializeArray(origBusPeerIDs, ctrlParams.GpuCount)
@@ -495,6 +504,7 @@ func ctrlClientSystemGetP2PCapsV550(fi *frontendIoctlState, ioctlParams *nvgpu.N
 	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
 	ctrlParams.BusPeerIDs = origBusPeerIDs
 	ctrlParams.BusEgmPeerIDs = origBusEgmPeerIDs
+	ctrlParams.GpuIDs = origGPUIDs
 	if err != nil {
 		return n, err
 	}

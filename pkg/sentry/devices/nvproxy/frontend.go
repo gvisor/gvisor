@@ -54,7 +54,7 @@ func (dev *frontendDevice) basename() string {
 	if dev.isCtlDevice() {
 		return "nvidiactl"
 	}
-	return fmt.Sprintf("nvidia%d", dev.minor)
+	return fmt.Sprintf("nvidia%d", dev.nvp.appMinors.toHost(dev.minor))
 }
 
 // Open implements vfs.Device.Open.
@@ -401,6 +401,77 @@ func frontendIoctlBytes(fi *frontendIoctlState) (uintptr, error) {
 	return n, nil
 }
 
+// frontendCardInfo implements NV_ESC_CARD_INFO with the minor numbers and
+// GPU IDs that the application sees.
+func frontendCardInfo(fi *frontendIoctlState) (uintptr, error) {
+	nvp := fi.fd.dev.nvp
+	if len(nvp.appMinors) == 0 || fi.ioctlParamsSize == 0 {
+		return frontendIoctlBytes(fi)
+	}
+	cards := make([]byte, fi.ioctlParamsSize)
+	if _, err := fi.t.CopyInBytes(fi.ioctlParamsAddr, cards); err != nil {
+		return 0, err
+	}
+	n, err := frontendIoctlInvokeNoStatus(fi, &cards[0])
+	if err != nil {
+		return n, err
+	}
+	var card nvgpu.IoctlCardInfo
+	size := card.SizeBytes()
+	for off := 0; off+size <= len(cards); off += size {
+		card.UnmarshalBytes(cards[off:])
+		// Unused entries are zero, and minor 0 may be remapped.
+		if card.Valid != 0 {
+			card.MinorNumber = nvp.appMinors.toApp(card.MinorNumber)
+			card.GPUID = nvp.appGPUIDs.toApp(card.GPUID)
+			card.MarshalBytes(cards[off:])
+		}
+	}
+	_, err = fi.t.CopyOutBytes(fi.ioctlParamsAddr, cards)
+	return n, err
+}
+
+// gpuIDField locates count GPU IDs, stride bytes apart, from byte offset off in
+// an RM control's parameters.
+type gpuIDField struct {
+	off, count, stride int
+}
+
+// rmControlGPUIDs returns a handler like rmControlSimple that also translates
+// the GPU IDs in fields.
+func rmControlGPUIDs(fields ...gpuIDField) func(*frontendIoctlState, *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+	return func(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+		nvp := fi.fd.dev.nvp
+		if len(nvp.appGPUIDs) == 0 || ioctlParams.ParamsSize == 0 || ioctlParams.Params == 0 || ioctlParams.ParamsSize > nvgpu.RMAPI_PARAM_COPY_MAX_PARAMS_SIZE {
+			return rmControlSimple(fi, ioctlParams)
+		}
+		ctrlParams := make([]byte, ioctlParams.ParamsSize)
+		if _, err := fi.t.CopyInBytes(addrFromP64(ioctlParams.Params), ctrlParams); err != nil {
+			return 0, err
+		}
+		mapIDs := func(f func(uint32) uint32) {
+			for _, fld := range fields {
+				for i := range fld.count {
+					off := fld.off + i*fld.stride
+					if off+4 > len(ctrlParams) {
+						break
+					}
+					hostarch.ByteOrder.PutUint32(ctrlParams[off:], f(hostarch.ByteOrder.Uint32(ctrlParams[off:])))
+				}
+			}
+		}
+		mapIDs(nvp.appGPUIDs.toHost)
+		n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams[0])
+		if err != nil {
+			return n, err
+		}
+		// toApp undoes toHost, so input GPU IDs return unchanged.
+		mapIDs(nvp.appGPUIDs.toApp)
+		_, err = fi.t.CopyOutBytes(addrFromP64(ioctlParams.Params), ctrlParams)
+		return n, err
+	}
+}
+
 func rmNumaInfo(fi *frontendIoctlState) (uintptr, error) {
 	// The CPU topology seen by the host driver differs from the CPU
 	// topology presented by the sentry to the application, so reject this
@@ -429,6 +500,23 @@ func frontendRegisterFD(fi *frontendIoctlState) (uintptr, error) {
 	ioctlParams.CtlFD = ctlFile.hostFD
 	// The returned ctl_fd can't change, so skip copying out.
 	return frontendIoctlInvokeNoStatus(fi, &ioctlParams)
+}
+
+// frontendAttachGPUsToFD implements NV_ESC_ATTACH_GPUS_TO_FD with the GPU IDs
+// that the application sees.
+func frontendAttachGPUsToFD(fi *frontendIoctlState) (uintptr, error) {
+	nvp := fi.fd.dev.nvp
+	if len(nvp.appGPUIDs) == 0 || fi.ioctlParamsSize == 0 {
+		return frontendIoctlBytes(fi)
+	}
+	gpuIDs := make([]byte, fi.ioctlParamsSize)
+	if _, err := fi.t.CopyInBytes(fi.ioctlParamsAddr, gpuIDs); err != nil {
+		return 0, err
+	}
+	for off := 0; off+4 <= len(gpuIDs); off += 4 {
+		hostarch.ByteOrder.PutUint32(gpuIDs[off:], nvp.appGPUIDs.toHost(hostarch.ByteOrder.Uint32(gpuIDs[off:])))
+	}
+	return frontendIoctlInvokeNoStatus(fi, &gpuIDs[0])
 }
 
 // frontendExportToDMABufFD handles NV_ESC_EXPORT_TO_DMABUF_FD. CUDA uses this
@@ -1387,7 +1475,10 @@ func ctrlGpuGetIDInfo(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETE
 	// See src/nvidia/src/kernel/gpu_mgr/gpu_mgr.c::gpumgrGetGpuIdInfo().
 	ctrlParams.SzName = 0
 
+	origGPUID := ctrlParams.GpuID
+	ctrlParams.GpuID = fi.fd.dev.nvp.appGPUIDs.toHost(origGPUID)
 	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
+	ctrlParams.GpuID = origGPUID
 	if err != nil {
 		return n, err
 	}
