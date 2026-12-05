@@ -399,7 +399,7 @@ func (d *dentry) restoreDescendantsRecursive(ctx context.Context, opts *vfs.Comp
 		if err := child.restoreFile(ctx, opts); err != nil { // +checklocksforce: child shares fs.
 			return err
 		}
-		if err := child.restoreDescendantsRecursive(ctx, opts); err != nil { // +checklocksforce: child shares fs.
+		if err := child.restoreDescendantsRecursive(ctx, opts); err != nil { // child shares fs.
 			return err
 		}
 	}

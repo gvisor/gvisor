@@ -287,7 +287,7 @@ func (i *lisafsInode) updateMetadataLocked(ctx context.Context, h handle) error 
 	err := h.fdLisa.StatTo(ctx, &stat)
 	if handleMuRLocked {
 		// handleMu must be released before updateMetadataFromStatxLocked().
-		i.handleMu.RUnlock() // +checklocksforce: complex case.
+		i.handleMu.RUnlock()
 	}
 	if err != nil {
 		return err
@@ -430,7 +430,7 @@ func (i *lisafsInode) getRemoteChildAndWalkPathLocked(ctx context.Context, rp re
 	curParentUnlock := func() {
 		curParent.childrenMu.Unlock()
 		if curParent != startParent {
-			curParent.opMu.RUnlock() // +checklocksforce: locked via curParentLock().
+			curParent.opMu.RUnlock() // locked via curParentLock().
 		}
 	}
 	var ret *dentry
@@ -443,7 +443,7 @@ func (i *lisafsInode) getRemoteChildAndWalkPathLocked(ctx context.Context, rp re
 
 		curParentLock()
 		// Did we race with another walk + cache operation?
-		child, ok := curParent.children[names[i]] // +checklocksforce: locked via curParentLock()
+		child, ok := curParent.children[names[i]] // locked via curParentLock().
 		if ok && child != nil {
 			// We raced. Clean up the new inode and proceed with
 			// the cached child.
