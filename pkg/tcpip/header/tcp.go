@@ -90,6 +90,10 @@ const (
 	TCPOptionTS            = 8
 	TCPOptionSACKPermitted = 4
 	TCPOptionSACK          = 5
+	// TCPOptionMD5 is the TCP MD5 Signature option, RFC 2385.
+	TCPOptionMD5 = 19
+	// TCPOptionAO is the TCP Authentication Option, RFC 5925.
+	TCPOptionAO = 29
 )
 
 // Option Lengths.
@@ -98,6 +102,10 @@ const (
 	TCPOptionTSLength            = 10
 	TCPOptionWSLength            = 3
 	TCPOptionSackPermittedLength = 2
+	TCPOptionMD5Length           = 18
+	// TCPOptionAOMinimumLength is the length of a TCP-AO option without its
+	// MAC: kind, length, KeyID and RNextKeyID.
+	TCPOptionAOMinimumLength = 4
 )
 
 // TCPFields contains the fields of a TCP packet. It is used to describe the
@@ -573,6 +581,59 @@ func ParseTCPOptions(b []byte) TCPOptions {
 		}
 	}
 	return opts
+}
+
+// TCPAuthOption is the location, in the options of a segment, of the option
+// that authenticates the segment.
+type TCPAuthOption struct {
+	// Kind is the kind of the option, or zero if the segment has none.
+	Kind uint8
+
+	// Offset is the offset of the option in the options.
+	Offset int
+
+	// Length is the value of the length field of the option.
+	Length int
+}
+
+// ParseTCPAuthOption finds the option that authenticates a segment in the
+// provided options. It returns false if an option is malformed, or if there
+// is more than one option that authenticates the segment. Per RFC 5925
+// section 2.2, a segment has one TCP-AO option, and not a TCP MD5 option
+// also.
+func ParseTCPAuthOption(opts []byte) (TCPAuthOption, bool) {
+	var auth TCPAuthOption
+	limit := len(opts)
+	for i := 0; i < limit; {
+		switch opts[i] {
+		case TCPOptionEOL:
+			return auth, true
+		case TCPOptionNOP:
+			i++
+			continue
+		}
+		if i+2 > limit {
+			return TCPAuthOption{}, false
+		}
+		l := int(opts[i+1])
+		if l < 2 || i+l > limit {
+			return TCPAuthOption{}, false
+		}
+		switch opts[i] {
+		case TCPOptionMD5:
+			if auth.Kind != 0 || l != TCPOptionMD5Length {
+				return TCPAuthOption{}, false
+			}
+			auth = TCPAuthOption{Kind: TCPOptionMD5, Offset: i, Length: l}
+		case TCPOptionAO:
+			if auth.Kind != 0 || l < TCPOptionAOMinimumLength {
+				return TCPAuthOption{}, false
+			}
+			auth = TCPAuthOption{Kind: TCPOptionAO, Offset: i, Length: l}
+		}
+		i += l
+	}
+	return auth, true
 }
 
 // EncodeMSSOption encodes the MSS TCP option with the provided MSS values in

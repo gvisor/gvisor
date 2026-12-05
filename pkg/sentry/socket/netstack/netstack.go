@@ -339,6 +339,12 @@ var Metrics = tcpip.Stats{
 		SpuriousRTORecovery:                mustCreateMetric("/netstack/tcp/spurious_rto_recovery", "Number of times the connection entered RTO spuriously."),
 		DelayedACKs:                        mustCreateMetric("/netstack/tcp/delayed_acks", "Number of ACKs sent by the delayed ACK timer."),
 		ForwardMaxInFlightDrop:             mustCreateMetric("/netstack/tcp/forward_max_in_flight_drop", "Number of connection requests dropped due to exceeding in-flight limit."),
+		MD5NotFound:                        mustCreateMetric("/netstack/tcp/md5_not_found", "Number of segments dropped because they have no TCP MD5 option and the endpoint has a TCP MD5 key for the peer."),
+		MD5Failure:                         mustCreateMetric("/netstack/tcp/md5_failure", "Number of segments dropped because their TCP MD5 signature is incorrect."),
+		AORequired:                         mustCreateMetric("/netstack/tcp/ao_required", "Number of segments dropped because they have no TCP-AO option and the endpoint has a TCP-AO key for the peer."),
+		AOKeyNotFound:                      mustCreateMetric("/netstack/tcp/ao_key_not_found", "Number of segments dropped because they have a TCP-AO option with a KeyID that no TCP-AO key for the peer has."),
+		AOBad:                              mustCreateMetric("/netstack/tcp/ao_bad", "Number of segments dropped because their TCP-AO MAC is incorrect."),
+		AODroppedICMP:                      mustCreateMetric("/netstack/tcp/ao_dropped_icmp", "Number of ICMP errors that TCP-AO connections ignored."),
 	},
 	UDP: tcpip.UDPStats{
 		PacketsReceived:          mustCreateMetric("/netstack/udp/packets_received", "Number of UDP datagrams received via HandlePacket."),

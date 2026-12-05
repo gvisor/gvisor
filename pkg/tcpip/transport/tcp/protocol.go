@@ -190,10 +190,26 @@ func (p *protocol) HandleUnknownDestinationPacket(id stack.TransportEndpointID, 
 	}
 
 	if !s.flags.Contains(header.TCPFlagRst) {
-		replyWithReset(p.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
+		replyWithReset(p.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit, p.listenerAuthKeys(s))
 	}
 
 	return stack.UnknownDestinationPacketHandled
+}
+
+// listenerAuthKeys returns the keys for the reset that answers s, a segment
+// that belongs to no endpoint. If s has an option that authenticates it, they
+// are the keys of the endpoint that listens on the source port of s. A stack
+// that lost a connection that it opened to a peer can thus reset the
+// connection, if it also accepts connections from the peer on that port.
+func (p *protocol) listenerAuthKeys(s *segment) *authKeys {
+	if opt, ok := header.ParseTCPAuthOption(s.options); !ok || opt.Kind == 0 {
+		return nil
+	}
+	id := stack.TransportEndpointID{LocalAddress: s.id.LocalAddress, LocalPort: s.id.RemotePort}
+	if ep, ok := p.stack.FindTransportEndpoint(s.pkt.NetworkProtocolNumber, ProtocolNumber, id, s.pkt.NICID).(*Endpoint); ok && ep.EndpointState() == StateListen {
+		return ep.authKeys.Load()
+	}
+	return nil
 }
 
 func (p *protocol) tsOffset(src, dst tcpip.Address) tcp.TSOffset {
@@ -217,7 +233,22 @@ func (p *protocol) tsOffset(src, dst tcpip.Address) tcp.TSOffset {
 //
 // If the relevant TTL has its reset value (0 for ipv4TTL, -1 for ipv6HopLimit),
 // then the route's default TTL will be used.
-func replyWithReset(st *stack.Stack, s *segment, tos, ipv4TTL uint8, ipv6HopLimit int16) tcpip.Error {
+//
+// keys has the keys of the endpoint that replies, and can be nil. If the
+// endpoint has a TCP MD5 key for the peer, the reset has a signature, and is
+// sent only if s has the signature of that key. If the endpoint has TCP-AO
+// keys for the peer, no reset is sent.
+func replyWithReset(st *stack.Stack, s *segment, tos, ipv4TTL uint8, ipv6HopLimit int16, keys *authKeys) tcpip.Error {
+	auth, ok := resetSigner(keys, s)
+	if !ok {
+		return nil
+	}
+	var opts []byte
+	if auth != nil {
+		opts = make([]byte, auth.optionLen())
+		auth.encode(opts)
+	}
+
 	net := s.pkt.Network()
 	// TODO: b/528377510 - Verify if passing the NICID is correct.
 	route, err := st.FindRoute(s.pkt.NICID, net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
@@ -254,7 +285,7 @@ func replyWithReset(st *stack.Stack, s *segment, tos, ipv4TTL uint8, ipv6HopLimi
 	if s.ep != nil {
 		expOptVal = s.ep.getExperimentOptionValue(route)
 	}
-	hdrSize := header.TCPMinimumSize + int(route.MaxHeaderLength())
+	hdrSize := header.TCPMinimumSize + int(route.MaxHeaderLength()) + len(opts)
 	if route.NetProto() == header.IPv6ProtocolNumber && expOptVal != 0 {
 		hdrSize += header.IPv6ExperimentHdrLength
 	}
@@ -269,7 +300,9 @@ func replyWithReset(st *stack.Stack, s *segment, tos, ipv4TTL uint8, ipv6HopLimi
 		seq:       seq,
 		ack:       ack,
 		rcvWnd:    0,
+		opts:      opts,
 		expOptVal: expOptVal,
+		auth:      auth,
 	}, p, stack.GSO{}, nil /* PacketOwner */)
 }
 
