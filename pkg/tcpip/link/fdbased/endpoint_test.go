@@ -597,6 +597,13 @@ func TestIovecBufferSkipVnetHdr(t *testing.T) {
 	}
 }
 
+func TestIovecBufferReleaseTwice(t *testing.T) {
+	b := newIovecBuffer(BufConfig, false /* skipsVnetHdr */)
+	b.nextIovecs()
+	b.release()
+	b.release()
+}
+
 // fakeNetworkDispatcher delivers packets to pkts.
 type fakeNetworkDispatcher struct {
 	pkts []*stack.PacketBuffer
