@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/runsc/flag"
 )
 
@@ -349,6 +350,11 @@ func TestInvalidFlags(t *testing.T) {
 			value: "invalid",
 			error: "invalid netgofer mode",
 		},
+		{
+			name:  "app-memory-accounting",
+			value: "invalid",
+			error: "invalid memory accounting mode",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -397,6 +403,26 @@ func TestValidationFail(t *testing.T) {
 				"qdisc-tbf-burst": "4294967296",
 			},
 			error: "qdisc-tbf-burst must be <=",
+		},
+		{
+			name:  "fault-alloc-align-shift:below-min",
+			flags: map[string]string{"fault-alloc-align-shift": "-2"},
+			error: "fault-alloc-align-shift must be in the range",
+		},
+		{
+			name:  "fault-copy-align-shift:below-min",
+			flags: map[string]string{"fault-copy-align-shift": "-2"},
+			error: "fault-copy-align-shift must be in the range",
+		},
+		{
+			name:  "fault-alloc-align-shift:above-max",
+			flags: map[string]string{"fault-alloc-align-shift": fmt.Sprint(hostarch.AddrBits)},
+			error: "fault-alloc-align-shift must be in the range",
+		},
+		{
+			name:  "fault-copy-align-shift:above-max",
+			flags: map[string]string{"fault-copy-align-shift": fmt.Sprint(hostarch.AddrBits)},
+			error: "fault-copy-align-shift must be in the range",
 		},
 		{
 			name: "qdisc-tbf-without-rate",

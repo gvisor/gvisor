@@ -136,12 +136,18 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	f.chunks.Store(&chunks)
 
 	f.memAcct.RemoveAll()
+	var acctAllocatedBytes uint64
 	for _, s := range pb.MemAcct {
-		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfo{
+		fr := memmap.FileRange{Start: s.Start, End: s.End}
+		f.memAcct.InsertRange(fr, memAcctInfo{
 			kind:           usage.MemoryKind(s.Kind),
 			memCgID:        s.MemCgId,
 			knownCommitted: s.KnownCommitted,
 		})
+		acctAllocatedBytes += fr.Length()
+	}
+	if f.opts.MemoryAccounting == MemoryAccountingAllocated {
+		f.acctAllocatedBytes.Store(acctAllocatedBytes)
 	}
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {
@@ -334,14 +340,14 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 				ma.knownCommitted = true
 				ma.commitSeq = 0
 				f.knownCommittedBytes += amount
-				if !f.opts.DisableMemoryAccounting {
+				if f.opts.MemoryAccounting == MemoryAccountingCommitted {
 					usage.MemoryAccounting.Inc(amount, ma.kind, ma.memCgID)
 				}
 			} else {
 				ma.knownCommitted = false
 				ma.commitSeq = f.commitSeq
 				f.knownCommittedBytes -= amount
-				if !f.opts.DisableMemoryAccounting {
+				if f.opts.MemoryAccounting == MemoryAccountingCommitted {
 					usage.MemoryAccounting.Dec(amount, ma.kind, ma.memCgID)
 				}
 			}
@@ -1275,6 +1281,9 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	minUnloadedInit := false
 	for maseg := f.memAcct.FirstSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
 		if !maseg.ValuePtr().knownCommitted {
+			if f.opts.MemoryAccounting == MemoryAccountingAllocated {
+				usage.MemoryAccounting.Inc(maseg.Range().Length(), maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
+			}
 			continue
 		}
 		maFR := maseg.Range()
@@ -1327,7 +1336,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 		// these segments are marked as "known committed", and will be skipped
 		// over on accounting scans.
 		f.knownCommittedBytes += amount
-		if !f.opts.DisableMemoryAccounting {
+		if f.opts.MemoryAccounting != MemoryAccountingDisabled {
 			usage.MemoryAccounting.Inc(amount, maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
 		}
 	}
