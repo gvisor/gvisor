@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"math/bits"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -90,7 +91,11 @@ const (
 // This is not exhaustive, unused features are not listed.
 const (
 	FeatureIncompatChunkedFile = 0x4
-	FeatureIncompatSupported   = FeatureIncompatChunkedFile
+	// FeatureIncompatDeviceTable is also Linux's
+	// EROFS_FEATURE_INCOMPAT_COMPR_HEAD2. Compressed images also set
+	// EROFS_FEATURE_INCOMPAT_LZ4_0PADDING (0x1), which is refused.
+	FeatureIncompatDeviceTable = 0x8
+	FeatureIncompatSupported   = FeatureIncompatChunkedFile | FeatureIncompatDeviceTable
 )
 
 // Sizes of on-disk structures in bytes.
@@ -101,6 +106,7 @@ const (
 	DirentSize        = 12
 	BlockMapEntrySize = 4
 	ChunkIndexSize    = 8
+	DeviceSlotSize    = 128
 )
 
 // Chunk formats of chunk-based inodes.
@@ -222,6 +228,19 @@ type ChunkIndex struct {
 	StartBlkLo uint32
 }
 
+// DeviceSlot represents an on-disk device table entry, which describes one
+// extra device of an image.
+//
+// +marshal
+type DeviceSlot struct {
+	Tag       [64]uint8
+	BlocksLo  uint32
+	UniAddrLo uint32
+	BlocksHi  uint16
+	UniAddrHi uint16
+	Reserved  [52]uint8
+}
+
 // Nid returns the inode number of the inode referenced by this dirent.
 func (d *Dirent) Nid() uint64 {
 	// EROFS on-disk structures are always in little endian.
@@ -236,6 +255,27 @@ type Image struct {
 	src   *os.File `state:"nosave"`
 	bytes []byte   `state:"nosave"`
 	sb    SuperBlock
+
+	// devices are the image's extra devices, in device table order. The data
+	// of each device with blocks is in the image file at its unified address.
+	devices []device `state:"nosave"`
+
+	// deviceIDMask masks the device IDs in chunk indexes.
+	deviceIDMask uint16 `state:"nosave"`
+
+	// totalBlocks is the total number of blocks of the image and its extra
+	// devices.
+	totalBlocks uint64 `state:"nosave"`
+}
+
+// device is an extra device of an image, as the device table describes it.
+type device struct {
+	// uniAddr is the device's first block in the image's unified address
+	// space, or 0 if it has none.
+	uniAddr uint32
+
+	// blocks is the number of blocks of the device.
+	blocks uint32
 }
 
 // OpenImage returns an Image providing access to the contents in the image file src.
@@ -260,6 +300,9 @@ func OpenImage(src *os.File) (*Image, error) {
 	if err := i.initSuperBlock(); err != nil {
 		return nil, err
 	}
+	if err := i.initDevices(); err != nil {
+		return nil, err
+	}
 	cu.Release()
 	return i, nil
 }
@@ -280,9 +323,9 @@ func (i *Image) BlockSize() uint32 {
 	return i.sb.BlockSize()
 }
 
-// Blocks returns the total blocks of this image.
-func (i *Image) Blocks() uint32 {
-	return i.sb.Blocks
+// TotalBlocks returns the total blocks of this image and its extra devices.
+func (i *Image) TotalBlocks() uint64 {
+	return i.totalBlocks
 }
 
 // RootNid returns the root inode number of this image.
@@ -338,6 +381,67 @@ func (i *Image) verifyChecksum() error {
 	}
 
 	return nil
+}
+
+// initDevices reads the image's extra devices from the device table.
+func (i *Image) initDevices() error {
+	i.totalBlocks = uint64(i.sb.Blocks)
+	if i.sb.FeatureIncompat&FeatureIncompatDeviceTable == 0 || i.sb.ExtraDevices == 0 {
+		return nil
+	}
+	n := i.sb.ExtraDevices
+	// Like Linux, ignore device ID bits above those needed to hold n.
+	i.deviceIDMask = uint16(uint32(1)<<bits.Len16(n) - 1)
+	fileBlocks := uint64(len(i.bytes)) >> i.sb.BlockSizeBits
+	i.devices = make([]device, n)
+	for k := range i.devices {
+		var slot DeviceSlot
+		if err := i.unmarshalAt(&slot, (uint64(i.sb.DevTableSlotOff)+uint64(k))*DeviceSlotSize); err != nil {
+			// Refuse the image rather than read the missing slot as zeroes.
+			return fmt.Errorf("device table slot %d is past the end of the image", k+1)
+		}
+		// The high halves of the slot's fields are used only by 48-bit
+		// images, which are refused.
+		//
+		// Unlike Linux, which reads whatever is at a device's unified
+		// addresses, refuse a device whose data isn't in the image file. A
+		// device without blocks mounts as on Linux, and mapDev fails reads
+		// of its chunks.
+		if slot.BlocksLo != 0 {
+			if slot.UniAddrLo == 0 {
+				return fmt.Errorf("extra device %d has no unified address", k+1)
+			}
+			if end := uint64(slot.UniAddrLo) + uint64(slot.BlocksLo); end > fileBlocks {
+				return fmt.Errorf("extra device %d ends at block %d, past the image's %d blocks", k+1, end, fileBlocks)
+			}
+		}
+		i.devices[k] = device{uniAddr: slot.UniAddrLo, blocks: slot.BlocksLo}
+		i.totalBlocks += uint64(slot.BlocksLo)
+	}
+	return nil
+}
+
+// mapDev returns the block of the image file that holds the n blocks from
+// block blk of device dev, or false if the image has no device dev or the
+// blocks run past the device's end. Like Linux without backing files, an extra
+// device's blocks are in the image file at the device's unified address.
+//
+// Unlike Linux, which reads whatever is at the unified addresses past a
+// device's end, mapDev refuses blocks past it, which belong to another device
+// or to none, such as the blocks of a device without blocks whose data is in
+// another file.
+func (i *Image) mapDev(dev uint16, blk, n uint64) (uint64, bool) {
+	if dev == 0 {
+		return blk, true
+	}
+	if int(dev) > len(i.devices) {
+		return 0, false
+	}
+	d := i.devices[dev-1]
+	if blk+n > uint64(d.blocks) {
+		return 0, false
+	}
+	return uint64(d.uniAddr) + blk, true
 }
 
 // FD returns the host FD of underlying image file.
@@ -753,22 +857,29 @@ func (i *Inode) chunkEntrySize() uint64 {
 	return BlockMapEntrySize
 }
 
-// chunkBlockAddr returns the block address in the chunk map entry at offset
-// off in the image.
-func (i *Inode) chunkBlockAddr(off uint64) (uint32, error) {
+// deviceAddrShift is the bit position of the device in a device address, which
+// holds the device in the bits from deviceAddrShift up and the block below
+// them. 48 bits leave room for the chunk offsets added to a 32-bit block
+// address.
+const deviceAddrShift = 48
+
+// chunkAddr returns the device address in the chunk map entry at offset off in
+// the image. Without extra devices, the device ID mask is 0, so the device ID
+// is ignored.
+func (i *Inode) chunkAddr(off uint64) (uint64, error) {
 	if !i.image.checkRange(off, i.chunkEntrySize()) {
 		log.Warningf("Chunk map out of range at inode (nid=%v)", i.Nid())
 		return 0, linuxerr.EUCLEAN
 	}
 	if i.chunkFormat&ChunkFormatIndexes != 0 {
-		// Without the device table feature, the device ID is always ignored.
-		return (*ChunkIndex)(i.image.pointerAt(off)).StartBlkLo, nil
+		idx := (*ChunkIndex)(i.image.pointerAt(off))
+		return uint64(idx.DeviceID&i.image.deviceIDMask)<<deviceAddrShift | uint64(idx.StartBlkLo), nil
 	}
-	return *(*uint32)(i.image.pointerAt(off)), nil
+	return uint64(*(*uint32)(i.image.pointerAt(off))), nil
 }
 
 // mapChunks returns the extent containing offset off of a chunk-based inode.
-// Like Linux, it merges adjacent chunks that are contiguous in the image or
+// Like Linux, it merges adjacent chunks that are contiguous on one device or
 // are all holes, scanning only the map entries within one block.
 //
 // Precondition: off < i.size.
@@ -779,21 +890,23 @@ func (i *Inode) mapChunks(off uint64) (Extent, error) {
 	first := off >> bits
 	pos := i.dataOff + first*unit
 	end := min((pos+blockMask+1)&^blockMask, i.dataOff+((i.size-1)>>bits+1)*unit)
-	addr, err := i.chunkBlockAddr(pos)
+	addr, err := i.chunkAddr(pos)
 	if err != nil {
 		return Extent{}, err
 	}
+	// Like Linux, a null block address is a hole whatever its device ID.
+	hole := uint32(addr) == NullAddr
 	n := uint64(1)
 	for ; pos+n*unit < end; n++ {
-		next, err := i.chunkBlockAddr(pos + n*unit)
+		next, err := i.chunkAddr(pos + n*unit)
 		if err != nil {
 			return Extent{}, err
 		}
-		want := uint64(NullAddr)
-		if addr != NullAddr {
-			want = uint64(addr) + n<<(i.chunkFormat&ChunkFormatBlkBits)
-		}
-		if uint64(next) != want {
+		if hole {
+			if uint32(next) != NullAddr {
+				break
+			}
+		} else if next != addr+n<<(i.chunkFormat&ChunkFormatBlkBits) || uint32(next) == NullAddr {
 			break
 		}
 	}
@@ -801,8 +914,18 @@ func (i *Inode) mapChunks(off uint64) (Extent, error) {
 	if rest := i.size - e.Off; rest < e.Length {
 		e.Length = (rest + blockMask) &^ blockMask
 	}
-	if addr != NullAddr {
-		e.ImageOff = i.image.sb.BlockAddrToOffset(addr)
+	if !hole {
+		dev := uint16(addr >> deviceAddrShift)
+		devBlk := addr & (1<<deviceAddrShift - 1)
+		blocks := e.Length >> i.image.sb.BlockSizeBits
+		blk, ok := i.image.mapDev(dev, devBlk, blocks)
+		if !ok {
+			// An unknown device, or a run of chunks that reaches past its
+			// device's end, fails reads of this run, not the mount.
+			log.Warningf("Chunks at blocks [%d, %d) of device %d are past the end of the device or of the device table at inode (nid=%v)", devBlk, devBlk+blocks, dev, i.Nid())
+			return Extent{}, linuxerr.EIO
+		}
+		e.ImageOff = blk << i.image.sb.BlockSizeBits
 		e.Mapped = true
 	}
 	return e, nil
