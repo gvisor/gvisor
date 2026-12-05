@@ -357,6 +357,20 @@ func TestSpecInvalid(t *testing.T) {
 			error: "",
 		},
 		{
+			name: "subcontainer with empty sandbox ID",
+			spec: specs.Spec{
+				Root: &specs.Root{Path: "/"},
+				Process: &specs.Process{
+					Args: []string{"/bin/true"},
+				},
+				Annotations: map[string]string{
+					ContainerdContainerTypeAnnotation: ContainerdContainerTypeContainer,
+					ContainerdSandboxIDAnnotation:     "",
+				},
+			},
+			error: "no sandbox ID set",
+		},
+		{
 			name: "no root",
 			spec: specs.Spec{
 				Process: &specs.Process{
@@ -1852,6 +1866,69 @@ func TestOpenRegularFile(t *testing.T) {
 			defer f.Close()
 			if got, err := io.ReadAll(f); err != nil || string(got) != "data" {
 				t.Errorf("reading OpenRegularFile(%q) = %q, %v, want %q", tc.path, got, err, "data")
+			}
+		})
+	}
+}
+
+// TestSandboxID verifies the sandbox ID that is found in the containerd and
+// CRI-O annotations.
+func TestSandboxID(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		wantID      string
+		wantOK      bool
+	}{
+		{
+			name:        "containerd",
+			annotations: map[string]string{ContainerdSandboxIDAnnotation: "sb"},
+			wantID:      "sb",
+			wantOK:      true,
+		},
+		{
+			name:        "crio",
+			annotations: map[string]string{CRIOSandboxIDAnnotation: "sb"},
+			wantID:      "sb",
+			wantOK:      true,
+		},
+		{
+			name: "containerd takes precedence over crio",
+			annotations: map[string]string{
+				ContainerdSandboxIDAnnotation: "containerd-sb",
+				CRIOSandboxIDAnnotation:       "crio-sb",
+			},
+			wantID: "containerd-sb",
+			wantOK: true,
+		},
+		{
+			name: "empty containerd falls back to crio",
+			annotations: map[string]string{
+				ContainerdSandboxIDAnnotation: "",
+				CRIOSandboxIDAnnotation:       "crio-sb",
+			},
+			wantID: "crio-sb",
+			wantOK: true,
+		},
+		{
+			name: "all empty",
+			annotations: map[string]string{
+				ContainerdSandboxIDAnnotation: "",
+				CRIOSandboxIDAnnotation:       "",
+			},
+		},
+		{
+			name:        "none",
+			annotations: map[string]string{"other": "sb"},
+		},
+		{
+			name: "nil",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &specs.Spec{Annotations: tc.annotations}
+			if id, ok := SandboxID(spec); id != tc.wantID || ok != tc.wantOK {
+				t.Errorf("SandboxID(%v) = %q, %t, want %q, %t", tc.annotations, id, ok, tc.wantID, tc.wantOK)
 			}
 		})
 	}
