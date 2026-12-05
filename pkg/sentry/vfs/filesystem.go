@@ -604,6 +604,19 @@ type TarSerializer interface {
 	TarUpperLayer(ctx context.Context, outFD *os.File) error
 }
 
+// SentrySpecialFileFilesystemImpl is an optional extension of FilesystemImpl
+// for filesystems whose FIFOs and device special files are sentry pipes and
+// devices registered with VirtualFilesystem.
+type SentrySpecialFileFilesystemImpl interface {
+	// IsSentrySpecialFile returns true if opening d, a FIFO or device special
+	// file on the filesystem, opens a sentry pipe or the device that
+	// VirtualFilesystem registers for d's device number, after permission
+	// checks that only d's mode, owner and ACL decide. A filesystem that
+	// presents another filesystem's files as its own, such as overlay, may
+	// then open its own pipe or the device itself instead of opening d.
+	IsSentrySpecialFile(d *Dentry) bool
+}
+
 // PrependPathAtVFSRootError is returned by implementations of
 // FilesystemImpl.PrependPath() when they encounter the contextual VFS root.
 //

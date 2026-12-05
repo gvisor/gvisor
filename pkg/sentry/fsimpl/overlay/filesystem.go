@@ -314,6 +314,10 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			child.devMajor = atomicbitops.FromUint32(stat.DevMajor)
 			child.devMinor = atomicbitops.FromUint32(stat.DevMinor)
 			child.ino = atomicbitops.FromUint64(stat.Ino)
+			if ftype := stat.Mode & linux.S_IFMT; ftype == linux.S_IFCHR || ftype == linux.S_IFBLK {
+				child.rdevMajor = stat.RdevMajor
+				child.rdevMinor = stat.RdevMinor
+			}
 			child.landlockLinked = statMask&linux.STATX_NLINK != 0 && !isDir && stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink > 1
 		}
 
@@ -373,6 +377,9 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 		}
 		child.devMajor = atomicbitops.FromUint32(linux.UNNAMED_MAJOR)
 		child.devMinor = atomicbitops.FromUint32(childDevMinor)
+	}
+	if child.mode.RacyLoad()&linux.S_IFMT == linux.S_IFIFO && isSentrySpecialFile(child.topLayer()) {
+		fs.initFIFO(child)
 	}
 
 	parent.IncRef()
@@ -642,7 +649,8 @@ func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds
 		return nil
 	}
 	// copyMu may not be held, so read the atomic copied-up flag rather than upperVD.
-	if !d.isCopiedUp() && !d.canBeCopiedUp() {
+	// The overlay opens a FIFO with its own pipe without copying it up.
+	if !d.isCopiedUp() && !d.canBeCopiedUp() && !isSentrySpecialFile(d.topLayer()) {
 		// A lower layer file that can not be copied up, can not be written to.
 		// Error out here. Don't give the application false hopes.
 		return linuxerr.EACCES
@@ -978,7 +986,8 @@ func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath
 		return nil
 	}
 	// copyMu may not be held, so read the atomic copied-up flag rather than upperVD.
-	if !d.isCopiedUp() && !d.canBeCopiedUp() {
+	// The overlay opens a FIFO with its own pipe without copying it up.
+	if !d.isCopiedUp() && !d.canBeCopiedUp() && !isSentrySpecialFile(d.topLayer()) {
 		return linuxerr.EPERM
 	}
 	if linux.FileMode(d.mode.Load()).IsSpecialFile() {
@@ -1025,6 +1034,9 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 		if err := d.fs.checkLayerOpen(ctx, layerVD, opts); err != nil {
 			return nil, err
 		}
+	}
+	if ftype == linux.S_IFIFO || ftype == linux.S_IFCHR || ftype == linux.S_IFBLK {
+		return d.openSpecialFile(ctx, rp, layerVD, opts)
 	}
 	layerFD, err := rp.VirtualFilesystem().OpenAt(ctx, d.fs.creds, &vfs.PathOperation{
 		Root:  layerVD,

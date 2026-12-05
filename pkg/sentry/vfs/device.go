@@ -145,7 +145,11 @@ func (vfs *VirtualFilesystem) OpenDeviceSpecialFile(ctx context.Context, mnt *Mo
 	if !ok {
 		return nil, linuxerr.ENXIO
 	}
-	return rd.dev.Open(ctx, mnt, d, *opts)
+	// mnt and d already reflect opts.SpecialFileVD, which must not apply to
+	// any file that the device opens in turn.
+	devOpts := *opts
+	devOpts.SpecialFileVD = VirtualDentry{}
+	return rd.dev.Open(ctx, mnt, d, devOpts)
 }
 
 // GetDynamicCharDevMajor allocates and returns an unused major device number

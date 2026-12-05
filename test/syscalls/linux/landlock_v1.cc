@@ -4076,6 +4076,120 @@ TEST(LandlockV1Test, TiocgptpeerViaBindMountedPtmxNeedsNoSearchOnParent) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, OverlaySpecialFileRuleNamesTheOverlayFile) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) == 0);
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string upper = JoinPath(root.path(), "upper");
+    const std::string work = JoinPath(root.path(), "work");
+    const std::string merged = JoinPath(root.path(), "merged");
+    for (const std::string& dir : {lower, upper, work, merged}) {
+      TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+    }
+    const std::string lower_fifo = JoinPath(lower, "p");
+    const std::string merged_fifo = JoinPath(merged, "p");
+    TEST_PCHECK(mkfifo(lower_fifo.c_str(), 0644) == 0);
+    const std::string opts = absl::StrCat(
+        "lowerdir=", lower, ",upperdir=", upper, ",workdir=", work);
+    if (mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0) {
+      _exit(kUnsupported);
+    }
+
+    // The rule is added through a non-O_PATH descriptor of the overlay's
+    // FIFO, so it must name the overlay's file, not the lower layer's.
+    int fifo_fd = open(merged_fifo.c_str(), O_RDONLY | O_NONBLOCK);
+    TEST_PCHECK(fifo_fd >= 0);
+    int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE);
+    landlock_path_beneath_attr attr = {
+        .allowed_access = LANDLOCK_ACCESS_FS_READ_FILE,
+        .parent_fd = fifo_fd,
+    };
+    TEST_PCHECK(
+        landlock_add_rule(ruleset, LANDLOCK_RULE_PATH_BENEATH, &attr, 0) == 0);
+    close(fifo_fd);
+    EnforceOrDie(ruleset);
+
+    auto try_open = [](const std::string& path) {
+      int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+      ChildResult res = ClassifyFs(fd);
+      if (fd >= 0) {
+        close(fd);
+      }
+      return res;
+    };
+    const int merged_res = try_open(merged_fifo);
+    const int lower_res = try_open(lower_fifo);
+    if (merged_res != kAllowed || lower_res != kDenied) {
+      fprintf(stderr, "merged fifo %d, lower fifo %d\n", merged_res, lower_res);
+      _exit(kOther);
+    }
+    _exit(kAllowed);
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, OverlaySpecialFileDescriptorNamesTheOverlayFile) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) == 0);
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string upper = JoinPath(root.path(), "upper");
+    const std::string work = JoinPath(root.path(), "work");
+    const std::string merged = JoinPath(root.path(), "merged");
+    for (const std::string& dir : {lower, upper, work, merged}) {
+      TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+    }
+    const std::string merged_fifo = JoinPath(merged, "p");
+    TEST_PCHECK(mkfifo(JoinPath(lower, "p").c_str(), 0644) == 0);
+    const std::string opts = absl::StrCat(
+        "lowerdir=", lower, ",upperdir=", upper, ",workdir=", work);
+    if (mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0) {
+      _exit(kUnsupported);
+    }
+
+    // A non-O_PATH descriptor of the overlay's FIFO shows the overlay's
+    // path and metadata, and reopening it goes through the overlay.
+    const int fifo_fd = open(merged_fifo.c_str(), O_RDONLY | O_NONBLOCK);
+    TEST_PCHECK(fifo_fd >= 0);
+    const std::string proc_fd = absl::StrCat("/proc/self/fd/", fifo_fd);
+    const PosixErrorOr<std::string> link = ReadLink(proc_fd);
+    TEST_CHECK(link.ok() && link.ValueOrDie() == merged_fifo);
+    struct stat path_st, fd_st, reopened_st;
+    TEST_PCHECK(stat(merged_fifo.c_str(), &path_st) == 0);
+    TEST_PCHECK(fstat(fifo_fd, &fd_st) == 0);
+    TEST_CHECK(fd_st.st_dev == path_st.st_dev);
+    TEST_CHECK(fd_st.st_ino == path_st.st_ino);
+    const int reopened_fd = open(proc_fd.c_str(), O_RDONLY | O_NONBLOCK);
+    TEST_PCHECK(reopened_fd >= 0);
+    TEST_PCHECK(fstat(reopened_fd, &reopened_st) == 0);
+    TEST_CHECK(reopened_st.st_dev == path_st.st_dev);
+    TEST_CHECK(reopened_st.st_ino == path_st.st_ino);
+    close(reopened_fd);
+    close(fifo_fd);
+    _exit(0);
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "exit status " << status;
+}
+
 }  // namespace
 }  // namespace testing
 
