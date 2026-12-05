@@ -1314,7 +1314,7 @@ func (d *dentry) openSocketByConnecting(ctx context.Context, opts *vfs.OpenOptio
 	// Note that special value of linux.SockType = 0 is interpreted by lisafs
 	// as "do not care about the socket type". Analogous to p9.AnonymousSocket.
 	d.inode.fs.renameMu.RLock()
-	sockFD, err := d.connect(ctx, 0 /* sockType */)
+	sockFD, err := d.connect(ctx, 0 /* sockType */, true /* blocking */)
 	d.inode.fs.renameMu.RUnlock()
 	if err != nil {
 		return nil, err
