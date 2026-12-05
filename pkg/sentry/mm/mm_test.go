@@ -16,6 +16,7 @@ package mm
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -47,15 +48,15 @@ var (
 	pageSizeInt  = int(hostarch.PageSize)
 )
 
-func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapDirection arch.MmapDirection) *MemoryManager {
+func testMemoryManagerWithMmapDirection(ctx context.Context, tb testing.TB, mmapDirection arch.MmapDirection) *MemoryManager {
 	p := platform.FromContext(ctx)
 	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx))
 	if err != nil {
-		t.Fatalf("failed to create MemoryManager: %s", err)
+		tb.Fatalf("failed to create MemoryManager: %s", err)
 	}
 	minAddr, ok := p.MinUserAddress().RoundUp()
 	if !ok {
-		t.Fatalf("MinUserAddress %#x overflows when rounded up", p.MinUserAddress())
+		tb.Fatalf("MinUserAddress %#x overflows when rounded up", p.MinUserAddress())
 	}
 	maxAddr := p.MaxUserAddress().RoundDown()
 	mm.layout = arch.MmapLayout{
@@ -68,8 +69,8 @@ func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapD
 	return mm
 }
 
-func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
-	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
+func testMemoryManager(ctx context.Context, tb testing.TB) *MemoryManager {
+	return testMemoryManagerWithMmapDirection(ctx, tb, arch.MmapBottomUp)
 }
 
 // +checklocksexclude:mm.mappingMu
@@ -1145,7 +1146,7 @@ func (g *gatedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return g.ReaderAt.ReadAt(p, off)
 }
 
-func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
+func newTestMemoryFile(t *testing.T, huge bool) *pgalloc.MemoryFile {
 	memfd, err := memutil.CreateMemFD("mm-test-memory", 0)
 	if err != nil {
 		t.Fatalf("CreateMemFD: got err %v, want nil", err)
@@ -1153,6 +1154,7 @@ func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	memfile := os.NewFile(uintptr(memfd), "mm-test-memory")
 	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
 		DisableMemoryAccounting: true,
+		ExpectHugepages:         huge,
 	})
 	if err != nil {
 		memfile.Close()
@@ -1171,7 +1173,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	)
 	ctx := contexttest.Context(t)
 
-	src := newTestMemoryFile(t)
+	src := newTestMemoryFile(t, false)
 	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatalf("Allocate got err %v want nil", err)
@@ -1193,7 +1195,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 		t.Fatalf("async page save got err %v want nil", err)
 	}
 
-	mf := newTestMemoryFile(t)
+	mf := newTestMemoryFile(t, false)
 	gate := make(chan struct{})
 	loadDone := make(chan error, 1)
 	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), gated, gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
@@ -1262,6 +1264,253 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	}
 	if want := bytes.Repeat([]byte{1}, len(b)); !bytes.Equal(b, want) {
 		t.Errorf("CopyIn got %v want %v", b, want)
+	}
+}
+
+func TestDecommitHugePageInterior(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := newTestMemoryFile(t, true)
+	hugeSize := uint64(hostarch.HugePageSize)
+	fr, err := mf.Allocate(3*hugeSize, pgalloc.AllocOpts{Kind: usage.Anonymous, Huge: true})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	mm.mf = mf // mm has no mappings yet.
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   fr.Length(),
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	if !hostarch.IsHugePageAligned(addr) {
+		t.Fatalf("MMap returned non-hugepage-aligned address %#x", addr)
+	}
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(fr.Length())}
+	mm.activeMu.Lock()
+	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
+		file:           mf,
+		off:            fr.Start,
+		translatePerms: hostarch.AnyAccess,
+		effectivePerms: hostarch.ReadWrite,
+		maxPerms:       hostarch.AnyAccess,
+		private:        true,
+		huge:           true,
+	})
+	mm.addRSSLocked(ar)
+	mm.activeMu.Unlock()
+
+	// Leave partial pages at both edges and drop the complete huge page between
+	// them. The edges remain mapped, but the interior PMA must be removed.
+	if err := mm.Decommit(addr+pageSizeAddr, fr.Length()-2*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	mm.activeMu.Lock()
+	gotRSS := mm.curRSS
+	middleMapped := mm.pmas.FindSegment(addr + hostarch.Addr(hugeSize)).Ok()
+	headMapped := mm.pmas.FindSegment(addr).Ok()
+	tailMapped := mm.pmas.FindSegment(ar.End - pageSizeAddr).Ok()
+	mm.activeMu.Unlock()
+	if gotRSS != 2*hugeSize {
+		t.Errorf("RSS after decommit: got %d, want %d", gotRSS, 2*hugeSize)
+	}
+	if middleMapped {
+		t.Error("complete interior huge page still has a PMA")
+	}
+	if !headMapped || !tailMapped {
+		t.Errorf("partial edges lost their PMAs: head=%t tail=%t", headMapped, tailMapped)
+	}
+}
+
+// TestDecommitDuringAsyncPageLoad checks that decommitting part of a
+// hugepage-backed private anonymous mapping while its MemoryFile is still
+// loading discards the checkpoint contents: a subsequent fault must return
+// zeroes, not the saved contents. Decommitting loaded pages preserves their huge
+// PMA even if other checkpoint pages are still cold.
+func TestDecommitDuringAsyncPageLoad(t *testing.T) {
+	for _, lazy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lazy=%t", lazy), func(t *testing.T) {
+			testDecommitDuringAsyncPageLoad(t, lazy)
+		})
+	}
+}
+
+func testDecommitDuringAsyncPageLoad(t *testing.T, lazy bool) {
+	// MMap eagerly populates anonymous mappings of at most HugePageSize bytes,
+	// which would allocate pmas over the restored pages; map two huge pages so
+	// that the pma can be inserted manually below.
+	hugeSize := uint64(hostarch.HugePageSize)
+	size := 2 * hugeSize
+	ctx := contexttest.Context(t)
+
+	src := newTestMemoryFile(t, true)
+	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous, Huge: true})
+	if err != nil {
+		t.Fatalf("Allocate got err %v want nil", err)
+	}
+	if !hostarch.IsHugePageAligned(fr.Start) {
+		t.Fatalf("Allocate returned non-hugepage-aligned offset %#x", fr.Start)
+	}
+	// Write only the pages checked below. A huge page can span 512 MiB.
+	page := bytes.Repeat([]byte{1}, pageSizeInt)
+	for _, off := range []uint64{0, pageSize, hugeSize - pageSize, hugeSize, hugeSize + pageSize, hugeSize + 2*pageSize, hugeSize + 3*pageSize, hugeSize + 4*pageSize} {
+		if _, err := unix.Pwrite(src.FD(), page, int64(fr.Start+off)); err != nil {
+			t.Fatalf("Pwrite at %#x: %v", off, err)
+		}
+	}
+	var metadata, pages bytes.Buffer
+	saveDone := make(chan error, 1)
+	apfs, err := pgalloc.StartAsyncPagesFileSave(stateio.NewIOWriter(&pages, 1<<20, 1, 1), func(err error) { saveDone <- err })
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileSave got err %v want nil", err)
+	}
+	if err := src.SaveTo(ctx, &metadata, &pgalloc.SaveOpts{PagesFile: apfs}); err != nil {
+		t.Fatalf("SaveTo got err %v want nil", err)
+	}
+	apfs.MemoryFilesDone()
+	if err := <-saveDone; err != nil {
+		t.Fatalf("async page save got err %v want nil", err)
+	}
+
+	// Control which checkpoint pages are loaded before the decommit.
+	mf := newTestMemoryFile(t, true)
+	gate := make(chan struct{})
+	loadDone := make(chan error, 1)
+	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), 0, gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{Lazy: lazy, Throttled: !lazy})
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
+	}
+	if err := mf.LoadFrom(ctx, &metadata, &pgalloc.LoadOpts{PagesFile: apfl}); err != nil {
+		t.Fatalf("LoadFrom got err %v want nil", err)
+	}
+	apfl.MemoryFilesDone()
+
+	// Map the restored pages with a single huge COW PMA with one reference.
+	mm := testMemoryManager(ctx, t)
+	mm.mf = mf // mm has no mappings yet.
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   size,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	ar := hostarch.AddrRange{addr, addr + hostarch.Addr(size)}
+	mm.activeMu.Lock()
+	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
+		file:           mf,
+		off:            fr.Start,
+		translatePerms: hostarch.AnyAccess,
+		effectivePerms: hostarch.Read,
+		maxPerms:       hostarch.ReadExecute,
+		private:        true,
+		huge:           true,
+		needCOW:        true,
+	})
+	mm.addRSSLocked(ar)
+	mm.activeMu.Unlock()
+
+	// Discard the tail of the first huge page and the head of the second.
+	// For lazy restore, load only the second edge before decommit.
+	discardStart := addr + pageSizeAddr
+	boundary := addr + hostarch.Addr(hugeSize)
+	discardEnd := boundary + 2*pageSizeAddr
+	// Split the VMA inside the second edge. The single PMA spans both VMAs.
+	vmaSplit := boundary + pageSizeAddr
+	if err := mm.MProtect(vmaSplit, uint64(ar.End-vmaSplit), hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if lazy {
+		close(gate)
+		hot := fr.Start + hugeSize
+		if _, err := mf.DataFD(memmap.FileRange{Start: hot, End: hot + 2*pageSize}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mm.Decommit(discardStart, uint64(discardEnd-discardStart)); err != nil {
+		t.Fatal(err)
+	}
+	if !lazy {
+		close(gate)
+	}
+	mm.activeMu.Lock()
+	coldMapped := mm.pmas.FindSegment(discardStart).Ok()
+	right := mm.pmas.FindSegment(boundary)
+	rightHuge := right.Ok() && right.ValuePtr().huge
+	if tail := mm.pmas.FindSegment(discardEnd); !tail.Ok() || tail.ValuePtr().effectivePerms.Write {
+		t.Error("decommit did not preserve the read-only tail")
+	}
+	mm.activeMu.Unlock()
+	if coldMapped || rightHuge != lazy {
+		t.Errorf("after decommit: cold edge mapped=%t, second edge huge=%t (loaded=%t)", coldMapped, rightHuge, lazy)
+	}
+
+	checkPage := func(at hostarch.Addr, want []byte) {
+		t.Helper()
+		got := make([]byte, pageSizeInt)
+		if _, err := mm.CopyIn(ctx, at, got, usermem.IOOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("incorrect contents at %#x, want page filled with %d", at, want[0])
+		}
+	}
+	zero := make([]byte, pageSizeInt)
+	if lazy {
+		// Decommit a loaded page within one huge page while other pages remain
+		// cold. The PMA must remain huge and subsequent reads must return zeroes.
+		sameHuge := discardEnd + pageSizeAddr
+		hot := fr.Start + uint64(sameHuge-addr)
+		if _, err := mf.DataFD(memmap.FileRange{Start: hot, End: hot + pageSize}); err != nil {
+			t.Fatal(err)
+		}
+		checkPage(sameHuge, page)
+		if err := mm.Decommit(sameHuge, pageSize); err != nil {
+			t.Fatal(err)
+		}
+		mm.activeMu.Lock()
+		pseg := mm.pmas.FindSegment(sameHuge)
+		keptHuge := pseg.Ok() && pseg.ValuePtr().huge
+		mm.activeMu.Unlock()
+		if !keptHuge {
+			t.Error("decommitting a loaded page within one huge page split its PMA")
+		}
+		checkPage(sameHuge, zero)
+	}
+	checkPage(discardStart, zero)
+	checkPage(boundary, zero)
+	checkPage(addr, page)
+	checkPage(discardEnd, page)
+	if err := mf.AwaitLoadAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-loadDone; err != nil {
+		t.Fatal(err)
+	}
+	// Late reads must not restore discarded data into the mapping.
+	checkPage(boundary-pageSizeAddr, zero)
+	checkPage(discardEnd-pageSizeAddr, zero)
+
+	// Once loading has completed, partial decommit keeps the huge PMA and
+	// zeroes the page in place without affecting neighboring data.
+	if err := mm.Decommit(discardEnd, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	checkPage(discardEnd, zero)
+	checkPage(discardEnd+2*pageSizeAddr, page)
+	mm.activeMu.Lock()
+	pseg := mm.pmas.FindSegment(discardEnd)
+	keptHuge := pseg.Ok() && pseg.ValuePtr().huge
+	mm.activeMu.Unlock()
+	if !keptHuge {
+		t.Error("decommit after loading did not keep the huge PMA intact")
 	}
 }
 
@@ -1381,5 +1630,72 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 			}
 		}
 		putByteSlicePtr(s)
+	}
+}
+
+// BenchmarkDecommitHugePage measures decommitting the middle of a sparse huge
+// page without asynchronous loading while retaining mappings to both edges.
+func BenchmarkDecommitHugePage(b *testing.B) {
+	ctx := contexttest.Context(b)
+	memfd, err := memutil.CreateMemFD("mm-benchmark-memory", 0)
+	if err != nil {
+		b.Fatalf("CreateMemFD: %v", err)
+	}
+	memfile := os.NewFile(uintptr(memfd), "mm-benchmark-memory")
+	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
+		DisableMemoryAccounting: true,
+		ExpectHugepages:         true,
+	})
+	if err != nil {
+		memfile.Close()
+		b.Fatalf("NewMemoryFile: %v", err)
+	}
+	b.Cleanup(mf.Destroy)
+
+	hugeSize := uint64(hostarch.HugePageSize)
+	fr, err := mf.Allocate(2*hugeSize, pgalloc.AllocOpts{Kind: usage.Anonymous, Huge: true, Mode: pgalloc.AllocateUncommitted})
+	if err != nil {
+		b.Fatalf("Allocate: %v", err)
+	}
+	b.Cleanup(func() { mf.DecRef(fr) })
+	mm := testMemoryManager(ctx, b)
+	defer mm.DecUsers(ctx)
+	mm.mf = mf // mm has no mappings yet.
+	b.StopTimer()
+
+	for i := 0; i < b.N; i++ {
+		addr, err := mm.MMap(ctx, memmap.MMapOpts{
+			Length:   fr.Length(),
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.AnyAccess,
+		})
+		if err != nil {
+			b.Fatalf("MMap: %v", err)
+		}
+		ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(fr.Length())}
+		mf.IncRef(fr, 0 /* memCgID */)
+		mm.activeMu.Lock()
+		mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
+			file:           mf,
+			off:            fr.Start,
+			translatePerms: hostarch.AnyAccess,
+			effectivePerms: hostarch.ReadWrite,
+			maxPerms:       hostarch.AnyAccess,
+			private:        true,
+			huge:           true,
+		})
+		mm.addRSSLocked(ar)
+		mm.activeMu.Unlock()
+
+		b.StartTimer()
+		err = mm.Decommit(addr+pageSizeAddr, hugeSize-2*pageSize)
+		b.StopTimer()
+		if err != nil {
+			b.Fatalf("Decommit: %v", err)
+		}
+		if err := mm.MUnmap(ctx, addr, fr.Length()); err != nil {
+			b.Fatalf("MUnmap: %v", err)
+		}
 	}
 }

@@ -70,7 +70,7 @@ func restoreContainers(conf *config.Config, specs []*specs.Spec, ids []string, i
 		cu.Add(func() { cont.Destroy() })
 		containers = append(containers, cont)
 
-		if err := cont.Restore(conf, imagePath, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		if err := cont.Restore(conf, imagePath, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 			return nil, nil, fmt.Errorf("error restoring container: %v", err)
 		}
 
@@ -1755,11 +1755,11 @@ func testMultiContainerCheckpointRestoreStartSubcontainer(t *testing.T, conf *co
 			t.Fatalf("error updating the root container's CPU limit: %v", err)
 		}
 	}
-	if err := restored[0].Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := restored[0].Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring the root container: %v", err)
 	}
 	if explicitRestore {
-		err = restored[1].Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+		err = restored[1].Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */)
 	} else {
 		err = restored[1].Start(conf)
 	}
@@ -1783,6 +1783,199 @@ func testMultiContainerCheckpointRestoreStartSubcontainer(t *testing.T, conf *co
 	if got, want := strings.TrimSpace(string(cpuMax)), "50000 100000"; got != want {
 		t.Errorf("sandbox cpu.max is %q after the last container was restored, want %q", got, want)
 	}
+}
+
+// TestLazyRestoreStartSubcontainer checks that cold checkpoint pages do not
+// prevent a restored sandbox from starting another container, and that a later
+// page loading error terminates the sandbox.
+func TestLazyRestoreStartSubcontainer(t *testing.T) {
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			testLazyRestoreStartSubcontainer(t, conf)
+		})
+	}
+}
+
+func testLazyRestoreStartSubcontainer(t *testing.T, conf *config.Config) {
+	setupTestRootDir(t, conf)
+	dir := checkpointDir(t)
+	ready := filepath.Join(dir, "ready")
+	command := fmt.Sprintf("dd if=/dev/urandom of=/cold/data bs=1M count=128 status=none && echo ready > %q && exec /bin/sleep 1000", ready)
+	podSpecs, ids := createSpecs([]string{"/bin/sh", "-c", command})
+	podSpecs[0].Mounts = append(podSpecs[0].Mounts, specs.Mount{Type: "tmpfs", Destination: "/cold"})
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting sandbox: %v", err)
+	}
+	defer cleanup()
+	if err := testutil.Poll(func() error {
+		_, err := os.Stat(ready)
+		return err
+	}, 10*time.Second); err != nil {
+		t.Fatalf("waiting for cold pages: %v", err)
+	}
+	if err := containers[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
+		t.Fatalf("checkpointing sandbox: %v", err)
+	}
+	if err := containers[0].Destroy(); err != nil {
+		t.Fatalf("destroying original sandbox: %v", err)
+	}
+
+	restored := newContainer(t, conf, podSpecs[0], newBundleDir(t, podSpecs[0]), func(args *Args) {
+		args.CheckpointDirPath = dir
+	})
+	defer restored.Destroy()
+	if err := restored.Restore(conf, dir, sandbox.DirectIOOff, true /* background */, sandbox.BackgroundLoadLazy, nil /* networkArgs */); err != nil {
+		t.Fatalf("restoring sandbox: %v", err)
+	}
+	readyDone := make(chan error, 1)
+	go func() { readyDone <- restored.WaitRestore() }()
+	select {
+	case err := <-readyDone:
+		if err != nil {
+			t.Fatalf("waiting for restored sandbox: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("restore did not complete with untouched cold pages")
+	}
+
+	childSpec := testutil.NewSpecWithArgs(sleepCmd...)
+	childSpec.Annotations[specutils.ContainerdContainerTypeAnnotation] = specutils.ContainerdContainerTypeContainer
+	childSpec.Annotations[specutils.ContainerdSandboxIDAnnotation] = restored.Sandbox.ID
+	_, cleanupChild, err := startContainers(conf, []*specs.Spec{childSpec}, []string{testutil.RandomContainerID()})
+	if err != nil {
+		t.Fatalf("starting new container after lazy restore: %v", err)
+	}
+	defer cleanupChild()
+
+	// The untouched tmpfs data must still depend on the checkpoint. Truncate
+	// the pages file, then read that data to fail a load after restore succeeds.
+	if err := os.Truncate(filepath.Join(dir, checkpointfiles.PagesFileName), 0); err != nil {
+		t.Fatalf("truncating checkpoint pages: %v", err)
+	}
+	failed := make(chan error, 1)
+	go func() {
+		ws, err := execute(conf, restored, "/bin/dd", "if=/cold/data", "of=/dev/null", "bs=1M", "status=none")
+		if err == nil && ws.Exited() && ws.ExitStatus() == 0 {
+			failed <- fmt.Errorf("cold pages were readable after truncating the checkpoint")
+			return
+		}
+		ws, err = restored.Wait()
+		if err == nil && !killedBySIGKILL(ws) {
+			err = fmt.Errorf("sandbox exited with %v, want SIGKILL after page loading failed", ws)
+		}
+		failed <- err
+	}()
+	select {
+	case err := <-failed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("sandbox did not terminate after page loading failed")
+	}
+}
+
+// TestLazyRestoreColdData checks that cold pages left unloaded by a lazy
+// restore keep their checkpoint contents, and that checkpointing a lazily
+// restored sandbox drains them into a self-contained checkpoint.
+func TestLazyRestoreColdData(t *testing.T) {
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			testLazyRestoreColdData(t, conf)
+		})
+	}
+}
+
+func testLazyRestoreColdData(t *testing.T, conf *config.Config) {
+	setupTestRootDir(t, conf)
+	dir := checkpointDir(t)
+	ready := filepath.Join(dir, "ready")
+	command := fmt.Sprintf("dd if=/dev/urandom of=/cold/data bs=1M count=128 status=none && echo ready > %q && exec /bin/sleep 1000", ready)
+	podSpecs, ids := createSpecs([]string{"/bin/sh", "-c", command})
+	podSpecs[0].Mounts = append(podSpecs[0].Mounts, specs.Mount{Type: "tmpfs", Destination: "/cold"})
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting sandbox: %v", err)
+	}
+	defer cleanup()
+	if err := testutil.Poll(func() error {
+		_, err := os.Stat(ready)
+		return err
+	}, 10*time.Second); err != nil {
+		t.Fatalf("waiting for cold pages: %v", err)
+	}
+	sum, err := executeCombinedOutput(conf, containers[0], nil, "/bin/sh", "-c", "md5sum /cold/data")
+	if err != nil {
+		t.Fatalf("checksumming cold pages: %v", err)
+	}
+	if err := containers[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
+		t.Fatalf("checkpointing sandbox: %v", err)
+	}
+	if err := containers[0].Destroy(); err != nil {
+		t.Fatalf("destroying original sandbox: %v", err)
+	}
+
+	restoreLazy := func(t *testing.T) *Container {
+		t.Helper()
+		restored := newContainer(t, conf, podSpecs[0], newBundleDir(t, podSpecs[0]), func(args *Args) {
+			args.CheckpointDirPath = dir
+		})
+		if err := restored.Restore(conf, dir, sandbox.DirectIOOff, true /* background */, sandbox.BackgroundLoadLazy, nil /* networkArgs */); err != nil {
+			t.Fatalf("restoring sandbox: %v", err)
+		}
+		readyDone := make(chan error, 1)
+		go func() { readyDone <- restored.WaitRestore() }()
+		select {
+		case err := <-readyDone:
+			if err != nil {
+				t.Fatalf("waiting for restored sandbox: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("restore did not complete with untouched cold pages")
+		}
+		return restored
+	}
+	checkColdData := func(t *testing.T, restored *Container) {
+		t.Helper()
+		got, err := executeCombinedOutput(conf, restored, nil, "/bin/sh", "-c", "md5sum /cold/data")
+		if err != nil {
+			t.Fatalf("checksumming restored cold pages: %v", err)
+		}
+		if string(got) != string(sum) {
+			t.Errorf("restored cold pages checksum %q, want %q", got, sum)
+		}
+	}
+
+	t.Run("ReadAfterRestore", func(t *testing.T) {
+		checkColdData(t, restoreLazy(t))
+	})
+
+	t.Run("CheckpointAfterRestore", func(t *testing.T) {
+		restored := restoreLazy(t)
+		// Checkpoint without reading the cold pages; saving must load them.
+		dir2 := checkpointDir(t)
+		if err := restored.Checkpoint(conf, dir2, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
+			t.Fatalf("checkpointing lazily restored sandbox: %v", err)
+		}
+		if err := restored.Destroy(); err != nil {
+			t.Fatalf("destroying lazily restored sandbox: %v", err)
+		}
+		// The new checkpoint must not depend on the old pages file.
+		if err := os.Truncate(filepath.Join(dir, checkpointfiles.PagesFileName), 0); err != nil {
+			t.Fatalf("truncating old checkpoint pages: %v", err)
+		}
+		restored2 := newContainer(t, conf, podSpecs[0], newBundleDir(t, podSpecs[0]), func(args *Args) {
+			args.CheckpointDirPath = dir2
+		})
+		if err := restored2.Restore(conf, dir2, sandbox.DirectIOOff, true /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
+			t.Fatalf("restoring second checkpoint: %v", err)
+		}
+		if err := restored2.WaitRestore(); err != nil {
+			t.Fatalf("waiting for second restore: %v", err)
+		}
+		checkColdData(t, restored2)
+	})
 }
 
 // restoreNoRootContainer restores imagePath into a new sandbox sbID with no root
@@ -1809,7 +2002,7 @@ func restoreSandbox(t *testing.T, conf *config.Config, imagePath string, sbSpec 
 			t.Fatalf("error creating container %q: %v", id, err)
 		}
 		t.Cleanup(func() { c.Destroy() })
-		if err := c.Restore(conf, imagePath, sandbox.DirectIOOff, background, nil /* networkArgs */); err != nil {
+		if err := c.Restore(conf, imagePath, sandbox.DirectIOOff, background, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 			t.Fatalf("error restoring container %q: %v", id, err)
 		}
 		return c
@@ -1896,7 +2089,7 @@ func TestCheckpointRestoreNoRootContainer(t *testing.T) {
 		}
 		defer c.Destroy()
 		const want = "no-root-container=true cannot be restored with no-root-container=false"
-		if err := c.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err == nil || !strings.Contains(err.Error(), want) {
+		if err := c.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("Restore() = %v, want error containing %q", err, want)
 		}
 	})
@@ -2068,7 +2261,7 @@ func TestCheckpointRestoreRootContainerIntoNoRootContainer(t *testing.T) {
 	}
 	defer sb.Destroy()
 	const want = "no-root-container=false cannot be restored with no-root-container=true"
-	if err := sb.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err == nil || !strings.Contains(err.Error(), want) {
+	if err := sb.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("Restore() = %v, want error containing %q", err, want)
 	}
 }
@@ -2100,7 +2293,7 @@ func TestCheckpointRestoreNoRootContainerFailedRestore(t *testing.T) {
 			t.Fatalf("error creating container %q: %v", id, err)
 		}
 		t.Cleanup(func() { c.Destroy() })
-		return c, c.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+		return c, c.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */)
 	}
 	newSbID := testutil.RandomContainerID()
 	sb2, err := restore(noRootContainerSandboxSpec(), newSbID, true /* noRootContainer */)
