@@ -17,6 +17,7 @@ package nvproxy
 import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -29,6 +30,10 @@ import (
 type openOnlyDevice struct {
 	nvp     *nvproxy
 	relpath string
+
+	// capSet is the capability set that the device registration requires, or 0
+	// if none.
+	capSet nvconf.DriverCaps
 }
 
 // Open implements vfs.Device.Open.
@@ -47,6 +52,9 @@ func (dev *openOnlyDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.D
 	}); err != nil {
 		unix.Close(int(fd.hostFD))
 		return nil, err
+	}
+	if dev.capSet != 0 && !dev.nvp.capSetUsed(dev.capSet) {
+		dev.nvp.noteCapSetOpen(ctx, dev.capSet, dev.relpath)
 	}
 	return &fd.vfsfd, nil
 }

@@ -59,8 +59,12 @@ func (h frontendIoctlHandler) handle(fi *frontendIoctlState) (uintptr, error) {
 	if h.handler == nil {
 		return 0, &errUndefinedHandler
 	}
-	if h.capSet&fi.fd.dev.nvp.capsEnabled == 0 {
+	nvp := fi.fd.dev.nvp
+	if h.capSet&nvp.capsEnabled == 0 {
 		return 0, &errMissingCapability
+	}
+	if !nvp.capSetUsed(h.capSet) {
+		nvp.noteCapSetUse(fi.ctx, h.capSet, "frontend ioctl", uint64(fi.nr))
 	}
 	return h.handler(fi)
 }
@@ -89,8 +93,12 @@ func (h controlCmdHandler) handle(fi *frontendIoctlState, params *nvgpu.NVOS54_P
 	if h.handler == nil {
 		return 0, &errUndefinedHandler
 	}
-	if h.capSet&fi.fd.dev.nvp.capsEnabled == 0 {
+	nvp := fi.fd.dev.nvp
+	if h.capSet&nvp.capsEnabled == 0 {
 		return 0, &errMissingCapability
+	}
+	if !nvp.capSetUsed(h.capSet) {
+		nvp.noteCapSetUse(fi.ctx, h.capSet, "control command", uint64(params.Cmd))
 	}
 	return h.handler(fi, params)
 }
@@ -119,8 +127,12 @@ func (h allocationClassHandler) handle(fi *frontendIoctlState, ioctlParams *nvgp
 	if h.handler == nil {
 		return 0, &errUndefinedHandler
 	}
-	if h.capSet&fi.fd.dev.nvp.capsEnabled == 0 {
+	nvp := fi.fd.dev.nvp
+	if h.capSet&nvp.capsEnabled == 0 {
 		return 0, &errMissingCapability
+	}
+	if !nvp.capSetUsed(h.capSet) {
+		nvp.noteCapSetUse(fi.ctx, h.capSet, "allocation class", uint64(ioctlParams.HClass))
 	}
 	return h.handler(fi, ioctlParams, isNVOS64)
 }
@@ -149,8 +161,12 @@ func (h uvmIoctlHandler) handle(ui *uvmIoctlState) (uintptr, error) {
 	if h.handler == nil {
 		return 0, &errUndefinedHandler
 	}
-	if h.capSet&ui.nvp.capsEnabled == 0 {
+	nvp := ui.nvp
+	if h.capSet&nvp.capsEnabled == 0 {
 		return 0, &errMissingCapability
+	}
+	if !nvp.capSetUsed(h.capSet) {
+		nvp.noteCapSetUse(ui.ctx, h.capSet, "uvm ioctl", uint64(ui.cmd))
 	}
 	return h.handler(ui)
 }

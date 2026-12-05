@@ -31,6 +31,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -77,6 +78,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		}
 		log.Warningf("NVIDIA driver version %s is not officially supported", opts.DriverVersion)
 	}
+	log.Infof("nvproxy: enabled driver capability set: [%v]", opts.DriverCaps)
 	if opts.DriverCaps == 0 {
 		log.Warningf("nvproxy: NVIDIA driver capability set is empty; all GPU operations will fail")
 	}
@@ -149,6 +151,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		if err := vfsObj.RegisterDevice(vfs.CharDevice, capsDevMajor, opts.HostSettings.FabricIMEXManagementDevMinor, &openOnlyDevice{
 			nvp:     nvp,
 			relpath: fmt.Sprintf("nvidia-caps/nvidia-cap%d", opts.HostSettings.FabricIMEXManagementDevMinor),
+			capSet:  nvconf.CapFabricIMEXManagement,
 		}, &vfs.RegisterDeviceOptions{
 			GroupName: "nvidia-caps",
 		}); err != nil {
@@ -160,6 +163,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 			if err := vfsObj.RegisterDevice(vfs.CharDevice, capsDevMajor, opts.HostSettings.MNCCManagementDevMinor, &openOnlyDevice{
 				nvp:     nvp,
 				relpath: fmt.Sprintf("nvidia-caps/nvidia-cap%d", opts.HostSettings.MNCCManagementDevMinor),
+				capSet:  nvconf.CapFabricIMEXManagement,
 			}, &vfs.RegisterDeviceOptions{
 				GroupName: "nvidia-caps",
 			}); err != nil {
@@ -237,9 +241,18 @@ func DeviceInfoFromVFS(vfsObj *vfs.VirtualFilesystem) *DeviceInfo {
 
 // +stateify savable
 type nvproxy struct {
-	abi                    *driverABI `state:"nosave"`
-	version                nvconf.DriverVersion
-	capsEnabled            nvconf.DriverCaps
+	abi         *driverABI `state:"nosave"`
+	version     nvconf.DriverVersion
+	capsEnabled nvconf.DriverCaps
+
+	// capSetsUsed is a bitset, indexed by nvconf.DriverCaps value, of the
+	// capability sets of the handlers and capability-gated devices that the
+	// application used. It has one bit for each nvconf.DriverCaps value up to
+	// nvconf.ValidCapabilities. A handler operation is marked when it passes
+	// the capability check, before the handler runs. capSetsUsed is not saved,
+	// so the first use of each set is logged again after restore.
+	capSetsUsed [uint(nvconf.ValidCapabilities)/64 + 1]atomicbitops.Uint64 `state:"nosave"`
+
 	useDevGofer            bool
 	procDriverNvidiaParams string
 	devInfo                DeviceInfo
@@ -250,6 +263,60 @@ type nvproxy struct {
 
 	clientsMu sync.RWMutex `state:"nosave"`
 	clients   map[nvgpu.Handle]*rootClient
+}
+
+// capSetUsedIndex returns the capSetsUsed word index and bit for capSet.
+// The index is derived from the DriverCaps value masked with
+// nvconf.ValidCapabilities, so it is always in range.
+func capSetUsedIndex(capSet nvconf.DriverCaps) (int, uint64) {
+	capSet &= nvconf.ValidCapabilities
+	return int(uint(capSet) / 64), uint64(1) << (uint(capSet) % 64)
+}
+
+// capSetUsed returns whether capSet is marked as used.
+//
+// +checkescape
+func (nvp *nvproxy) capSetUsed(capSet nvconf.DriverCaps) bool {
+	index, bit := capSetUsedIndex(capSet)
+	return nvp.capSetsUsed[index].Load()&bit != 0
+}
+
+// markCapSetUsed sets the bit for capSet and returns true only for the call
+// that set it.
+func (nvp *nvproxy) markCapSetUsed(capSet nvconf.DriverCaps) bool {
+	index, bit := capSetUsedIndex(capSet)
+	word := &nvp.capSetsUsed[index]
+	for {
+		old := word.Load()
+		if old&bit != 0 {
+			return false
+		}
+		if word.CompareAndSwap(old, old|bit) {
+			return true
+		}
+	}
+}
+
+// noteCapSetUse records a handler operation and logs it if it is the first use
+// of capSet. It is not inlined, which keeps its logging code out of the code
+// that runs for each operation.
+//
+//go:noinline
+func (nvp *nvproxy) noteCapSetUse(ctx context.Context, capSet nvconf.DriverCaps, op string, num uint64) {
+	if nvp.markCapSetUsed(capSet) {
+		ctx.Infof("nvproxy: first use of driver capability set [%v]: %s %#x", capSet, op, num)
+	}
+}
+
+// noteCapSetOpen records a device open and logs it if it is the first use of
+// capSet. relpath is relative to /dev. It is not inlined, which keeps its
+// logging code out of the code that runs for each operation.
+//
+//go:noinline
+func (nvp *nvproxy) noteCapSetOpen(ctx context.Context, capSet nvconf.DriverCaps, relpath string) {
+	if nvp.markCapSetUsed(capSet) {
+		ctx.Infof("nvproxy: first use of driver capability set [%v]: open of %s", capSet, relpath)
+	}
 }
 
 func nvproxyFromVFS(vfsObj *vfs.VirtualFilesystem) *nvproxy {
