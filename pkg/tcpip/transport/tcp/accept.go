@@ -220,6 +220,12 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	n.maybeEnableTimestamp(rcvdSynOpts)
 	n.maybeEnableSACKPermitted(rcvdSynOpts)
 
+	if l.listenEP != nil {
+		// The endpoint has the keys of the listening endpoint, and the
+		// connection those for its peer. initGSO depends on them.
+		n.authKeys.Store(l.listenEP.authKeys.Load())
+		n.setConnAuthLocked()
+	}
 	n.initGSO()
 
 	// Bootstrap the auto tuning algorithm. Starting at zero will result in
@@ -484,6 +490,12 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		}
 	}
 
+	signed, ok := e.checkListenAuth(s)
+	if !ok {
+		e.stack.Stats().DroppedPackets.Increment()
+		return nil
+	}
+
 	e.rcvQueueMu.Lock()
 	rcvClosed := e.RcvClosed
 	e.rcvQueueMu.Unlock()
@@ -493,7 +505,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		// RFC 793 section 3.4 page 35 (figure 12) outlines that a RST
 		// must be sent in response to a SYN-ACK while in the listen
 		// state to prevent completing a handshake from an old SYN.
-		return replyWithReset(e.stack, s, e.sendTOS, e.ipv4TTL, e.ipv6HopLimit)
+		return replyWithReset(e.stack, s, e.sendTOS, e.ipv4TTL, e.ipv6HopLimit, e.authKeys.Load())
 	}
 
 	switch {
@@ -516,7 +528,12 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			if err := e.stack.TransportProtocolOption(header.TCPProtocolNumber, &alwaysUseSynCookies); err != nil {
 				panic(fmt.Sprintf("TransportProtocolOption(%d, %T) = %s", header.TCPProtocolNumber, alwaysUseSynCookies, err))
 			}
-			if alwaysUseSynCookies {
+			// A peer that has a key gets no SYN cookie, and its SYN does
+			// not count against the limit below: only the peer can send
+			// it. The segments of a connection that starts with a cookie
+			// have a valid signature when another party sends them again,
+			// because the cookie follows from the SYN.
+			if bool(alwaysUseSynCookies) && !signed {
 				return true, nil
 			}
 			e.acceptMu.Lock()
@@ -529,11 +546,17 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			//
 			// Listen may shrink the capacity without removing pending handshakes,
 			// so use SYN cookies when the pending count is at or above the limit.
-			if len(e.acceptQueue.pendingEndpoints) >= e.acceptQueue.capacity-1 {
+			if len(e.acceptQueue.pendingEndpoints) >= e.acceptQueue.capacity-1 && !signed {
 				return true, nil
 			}
 
-			h, err := ctx.startHandshake(s, opts, &waiter.Queue{}, e.owner)
+			// A signature and a timestamp leave room for one SACK block at
+			// most. Grant SACK and not the timestamp.
+			hsOpts := opts
+			if signed && opts.SACKPermitted && e.protocol.sackPermitted() {
+				hsOpts.TS = false
+			}
+			h, err := ctx.startHandshake(s, hsOpts, &waiter.Queue{}, e.owner)
 			if err != nil {
 				e.stack.Stats().TCP.FailedConnectionAttempts.Increment()
 				e.stats.FailedConnectionAttempts.Increment()
@@ -600,6 +623,13 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		return e.sendSynTCP(route, fields, synOpts)
 
 	case s.flags.Contains(header.TCPFlagAck):
+		if signed {
+			// The peer got no SYN cookie, and so this is not the ACK of
+			// one.
+			e.stack.Stats().DroppedPackets.Increment()
+			return replyWithReset(e.stack, s, e.sendTOS, e.ipv4TTL, e.ipv6HopLimit, e.authKeys.Load())
+		}
+
 		iss := s.ackNumber - 1
 		irs := s.sequenceNumber - 1
 
@@ -633,7 +663,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			// The only time we should reach here when a connection
 			// was opened and closed really quickly and a delayed
 			// ACK was received from the sender.
-			return replyWithReset(e.stack, s, e.sendTOS, e.ipv4TTL, e.ipv6HopLimit)
+			return replyWithReset(e.stack, s, e.sendTOS, e.ipv4TTL, e.ipv6HopLimit, e.authKeys.Load())
 		}
 
 		// Keep hold of acceptMu until the new endpoint is in the accept queue (or
