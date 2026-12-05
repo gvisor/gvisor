@@ -16,8 +16,10 @@ package sandbox_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -93,6 +95,53 @@ func TestSandboxOptions(t *testing.T) {
 
 	if got := sb.Bundle(); !strings.HasPrefix(got, runtimeDir) {
 		t.Errorf("sb.Bundle() = %v; want prefix %v", got, runtimeDir)
+	}
+}
+
+func TestDeferredStart(t *testing.T) {
+	ctx := context.Background()
+	sb, err := sandbox.New(ctx, sandbox.WithDeferredStart())
+	if err != nil {
+		t.Fatalf("failed to create sandbox: %v", err)
+	}
+	defer func() {
+		if err := sb.Close(ctx); err != nil {
+			t.Fatalf("failed to clean up sandbox: %v", err)
+		}
+	}()
+
+	// The sandbox process runs `runsc boot`, unlike the gofer process.
+	pid := sb.PID()
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		t.Fatalf("sb.PID() = %d, which is not a running process: %v", pid, err)
+	}
+	if args := strings.Split(string(data), "\x00"); !slices.Contains(args, "boot") {
+		t.Errorf("sb.PID() = %d, whose command line is %q, want a runsc boot command", pid, args)
+	}
+
+	// The init process has not started, so no command runs yet.
+	if res, err := sb.Exec(ctx, []string{"/bin/true"}); err == nil && (res.ExitCode == 0 || !strings.Contains(res.Stderr, "not started")) {
+		t.Errorf("Exec before Start = %+v, want a failure because the sandbox has not started", res)
+	}
+	if err := sb.Start(ctx); err != nil {
+		t.Fatalf("sb.Start() failed: %v", err)
+	}
+	if got, want := strings.TrimSpace(execOutput(ctx, t, sb, "echo", "started")), "started"; got != want {
+		t.Errorf("Exec after Start = %q, want %q", got, want)
+	}
+}
+
+func TestDeferredStartWithSnapshot(t *testing.T) {
+	ctx := context.Background()
+	snapshot := &sandbox.Snapshot{ID: "snapshot"}
+	sb, err := sandbox.New(ctx, sandbox.WithDeferredStart(), sandbox.WithSnapshot(snapshot))
+	if err == nil {
+		sb.Close(ctx)
+		t.Fatalf("New with WithDeferredStart and WithSnapshot succeeded, want an error")
+	}
+	if !strings.Contains(err.Error(), "deferred start") {
+		t.Errorf("New with WithDeferredStart and WithSnapshot failed with %q, want an error about the deferred start", err)
 	}
 }
 
