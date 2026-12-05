@@ -302,8 +302,11 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 		// Was it a fault that we should handle internally? If so, this wasn't
 		// an application-generated signal and we should continue execution
-		// normally.
-		if at.Any() {
+		// normally. A platform gives an access type to each fault that it
+		// takes as a page fault. A SIGBUS from a page fault goes straight to
+		// signal delivery: handling it again could map the same page beyond
+		// the end of its file.
+		if sig == linux.SIGSEGV && at.Any() {
 			faultCounter.Increment()
 
 			region := trace.StartRegion(t.traceContext, faultRegion)
@@ -367,6 +370,10 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// legitimate and force it (work around the signal being ignored or
 			// blocked) like Linux does. Conveniently, this is even the correct
 			// behavior for SIGTRAP from single-stepping.
+			//
+			// Like Linux's trap handlers, record the cause only for a fault that
+			// raises a signal.
+			t.Arch().RecordFault(at.Any())
 			t.forceSignal(linux.Signal(sig), false /* unconditional */)
 			t.SendSignal(info)
 

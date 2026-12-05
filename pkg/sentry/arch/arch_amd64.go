@@ -106,6 +106,10 @@ const (
 // +stateify savable
 type Context64 struct {
 	State
+
+	// trapNo is the exception vector of the last fault that raised a signal,
+	// as in Linux's thread.trap_nr. It is 0 if the vector is not known.
+	trapNo uint64
 }
 
 // Arch implements Context.Arch.
