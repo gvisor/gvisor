@@ -603,11 +603,28 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.lifecycleCPUs.releaseForRestore()
 	cm.l.mu.Lock()
+	prevState := cm.l.state
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
+	// Mark the root container and any already-created sub-containers as failed
+	// because the entire restore is abandoned (cm.restorer = nil below).
+	for eid := range cm.l.processes {
+		cm.l.failedToStart[eid.cid] = struct{}{}
+	}
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
+	if prevState == created || prevState == restoringUnstarted {
+		// Unblock WaitForStartSignal so Loader.Run() can proceed and return the
+		// restore error, allowing the sandbox process to exit instead of hanging
+		// forever. Receiving from startResultChan lets Loader.Run() complete its
+		// handshake before exiting (note: this goroutine blocks if nothing calls
+		// WaitForStartSignal, e.g. in unit tests).
+		go func() {
+			cm.startChan <- struct{}{}
+			<-cm.startResultChan
+		}()
+	}
 }
 
 func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
