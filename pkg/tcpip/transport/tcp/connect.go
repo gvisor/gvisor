@@ -320,6 +320,12 @@ func (h *handshake) synSentState(s *segment) tcpip.Error {
 
 	// Parse the SYN options.
 	rcvSynOpts := parseSynSegmentOptions(s)
+	if !h.sendSYNOpts.TS {
+		// The endpoint did not ask for timestamps, and so the connection
+		// does not have them, per RFC 7323 section 3.2. The peer can ask
+		// for them in the SYN of a simultaneous open.
+		rcvSynOpts.TS = false
+	}
 
 	// Remember if the Timestamp option was negotiated.
 	h.ep.maybeEnableTimestamp(rcvSynOpts)
@@ -375,6 +381,7 @@ func (h *handshake) synSentState(s *segment) tcpip.Error {
 		rcvWnd:    h.rcvWnd,
 		df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 		expOptVal: h.ep.getExperimentOptionValue(h.ep.route),
+		auth:      h.ep.sendAuthLocked(),
 	}, synOpts)
 	return nil
 }
@@ -407,8 +414,9 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 	if !h.checkAck(s) && h.listenEP != nil {
 		iss := s.ackNumber - 1
 		data, ok := h.listenEP.listenCtx.isCookieValid(s.id, iss, s.sequenceNumber-1)
-		if !ok || int(data) >= len(mssTable) {
-			// This isn't a valid cookie.
+		if !ok || int(data) >= len(mssTable) || h.ep.signedLocked() {
+			// This isn't a valid cookie, or the peer has a key and so got
+			// no cookie.
 			// RFC 793, page 72 (https://datatracker.ietf.org/doc/html/rfc793#page-72):
 			//   If the segment acknowledgment is not acceptable, form a reset segment,
 			//        <SEQ=SEG.ACK><CTL=RST>
@@ -466,6 +474,7 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 			rcvWnd:    h.rcvWnd,
 			df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: h.ep.getExperimentOptionValue(h.ep.route),
+			auth:      h.ep.sendAuthLocked(),
 		}, synOpts)
 		return nil
 	}
@@ -544,10 +553,21 @@ func (h *handshake) handleSegment(s *segment) tcpip.Error {
 // +checklocksexclude:h.ep.pendingProcessingMu
 // +checklocksexclude:h.listenEP.listenCtx.hasherMu
 func (h *handshake) processSegments() tcpip.Error {
+	if h.listenerAuthChangedLocked() {
+		// The handshake ends, and the segments in the queue go to the
+		// listening endpoint, which checks them with the keys that it has
+		// now.
+		return &tcpip.ErrAborted{}
+	}
 	for i := 0; i < maxSegmentsPerWake; i++ {
 		s := h.ep.segmentQueue.dequeue()
 		if s == nil {
 			return nil
+		}
+		if !h.ep.segmentAuthenticLocked(s) {
+			h.ep.stack.Stats().DroppedPackets.Increment()
+			s.DecRef()
+			continue
 		}
 
 		err := h.handleSegment(s)
@@ -582,6 +602,11 @@ func (h *handshake) start() {
 		SACKPermitted: h.ep.protocol.sackPermitted(),
 		MSS:           h.ep.amss,
 	}
+	if h.ep.signedLocked() && synOpts.SACKPermitted {
+		// A signature and a timestamp leave room for one SACK block at
+		// most. Ask for SACK and not for the timestamp.
+		synOpts.TS = false
+	}
 
 	// start() is also called in a listen context so we want to make sure we only
 	// send the TS/SACK option when we received the TS/SACK in the initial SYN.
@@ -606,6 +631,7 @@ func (h *handshake) start() {
 		rcvWnd:    h.rcvWnd,
 		df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 		expOptVal: h.ep.getExperimentOptionValue(h.ep.route),
+		auth:      h.ep.sendAuthLocked(),
 	}, synOpts)
 }
 
@@ -644,6 +670,7 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 			rcvWnd:    h.rcvWnd,
 			df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(e.route),
+			auth:      e.sendAuthLocked(),
 		}, h.sendSYNOpts)
 		// Linux charges an active SYN when it attempts retransmission. A
 		// passive connection inherits only successfully retransmitted SYN-ACKs.
@@ -675,6 +702,7 @@ func (h *handshake) transitionToStateEstablishedLocked(s *segment) {
 	// receive window scaling if the peer doesn't support it
 	// (indicated by a negative send window scale).
 	initSender(h.ep, h.iss, h.ackNum-1, h.sndWnd, h.mss, h.sndWndScale)
+	h.ep.aoEstablishLocked(h.iss, h.ackNum-1)
 
 	// Use the final handshake ACK's ingress time (s.rcvdTime) rather than the
 	// current clock to seed the initial RTT/RTO. If the ACK was delayed inside
@@ -770,7 +798,9 @@ func putOptions(options []byte) {
 	optionPool.Put(optionsToArray(options))
 }
 
-func makeSynOptions(opts header.TCPSynOptions) []byte {
+// makeSynOptions makes the options of a SYN or SYN-ACK. If auth is not nil,
+// the options start with its option.
+func makeSynOptions(opts header.TCPSynOptions, auth segmentSigner) []byte {
 	// Emulate linux option order. This is as follows:
 	//
 	// if md5: NOP NOP MD5SIG 18 md5sig(16)
@@ -788,9 +818,14 @@ func makeSynOptions(opts header.TCPSynOptions) []byte {
 	//	cookie(variable) [padding to four bytes]
 	//
 	options := getOptions()
+	offset := 0
+	if auth != nil {
+		auth.encode(options)
+		offset = auth.optionLen()
+	}
 
 	// Always encode the mss.
-	offset := header.EncodeMSSOption(uint32(opts.MSS), options)
+	offset += header.EncodeMSSOption(uint32(opts.MSS), options[offset:])
 
 	// Special ordering is required here. If both TS and SACK are enabled,
 	// then the SACK option precedes TS, with no padding. If they are
@@ -837,6 +872,10 @@ type tcpFields struct {
 	txHash    uint32
 	df        bool
 	expOptVal uint16
+
+	// auth signs the segment, or is nil. Its option is the first option in
+	// opts.
+	auth segmentSigner
 }
 
 func (e *Endpoint) countRetransmits(packets uint64) {
@@ -845,7 +884,7 @@ func (e *Endpoint) countRetransmits(packets uint64) {
 }
 
 func (e *Endpoint) sendSynTCP(r *stack.Route, tf tcpFields, opts header.TCPSynOptions) tcpip.Error {
-	tf.opts = makeSynOptions(opts)
+	tf.opts = makeSynOptions(opts, tf.auth)
 	hdrSize := header.TCPMinimumSize + int(r.MaxHeaderLength()) + len(tf.opts)
 	if r.NetProto() == header.IPv6ProtocolNumber && tf.expOptVal != 0 {
 		hdrSize += header.IPv6ExperimentHdrLength
@@ -888,6 +927,9 @@ func buildTCPHdr(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso stac
 		WindowSize: uint16(tf.rcvWnd),
 	})
 	copy(tcp[header.TCPMinimumSize:], tf.opts)
+	if tf.auth != nil {
+		tf.auth.sign(r.LocalAddress(), r.RemoteAddress(), tcp, pkt.Data())
+	}
 
 	xsum := r.PseudoHeaderChecksum(ProtocolNumber, uint16(pkt.Size()))
 	// Only calculate the checksum if offloading isn't supported.
@@ -900,6 +942,12 @@ func buildTCPHdr(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso stac
 	} else if r.RequiresTXTransportChecksum() {
 		xsum = checksum.Combine(xsum, pkt.Data().Checksum())
 		tcp.SetChecksum(^tcp.CalculateChecksum(xsum))
+		if tf.auth != nil && tcp.Checksum() == 0 {
+			// A TCP-AO segment does not leave with a checksum of zero.
+			if aoAvoidZeroChecksum(tf.auth, r.LocalAddress(), r.RemoteAddress(), tcp, pkt.Data()) {
+				tcp.SetChecksum(^tcp.CalculateChecksum(xsum))
+			}
+		}
 	}
 }
 
@@ -997,12 +1045,13 @@ func sendTCP(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso stack.GS
 	return nil
 }
 
-// makeOptions makes an options slice.
+// makeOptions makes an options slice. It leaves the first authLen bytes for
+// the option of a signature.
 //
 // +checklocks:e.mu
-func (e *Endpoint) makeOptions(sackBlocks []header.SACKBlock) []byte {
+func (e *Endpoint) makeOptions(sackBlocks []header.SACKBlock, authLen int) []byte {
 	options := getOptions()
-	offset := 0
+	offset := authLen
 
 	// N.B. the ordering here matches the ordering used by Linux internally
 	// and described in the raw makeOptions function. We don't include
@@ -1024,7 +1073,9 @@ func (e *Endpoint) makeOptions(sackBlocks []header.SACKBlock) []byte {
 		offset += header.EncodeNOP(options[offset:])
 		offset += header.EncodeTSOption(e.tsValNow(), e.recentTimestamp(), options[offset:])
 	}
-	if e.SACKPermitted && len(sackBlocks) > 0 {
+	// Leave out the SACK blocks when a signature leaves less than the 12
+	// bytes of one block with its padding.
+	if e.SACKPermitted && len(sackBlocks) > 0 && len(options)-offset >= 12 {
 		offset += header.EncodeNOP(options[offset:])
 		offset += header.EncodeNOP(options[offset:])
 		offset += header.EncodeSACKBlocks(sackBlocks, options[offset:])
@@ -1065,7 +1116,15 @@ func (e *Endpoint) currentSACKBlocks(flags header.TCPFlags) []header.SACKBlock {
 //
 // +checklocks:e.mu
 func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq, ack seqnum.Value, rcvWnd seqnum.Size, sackBlocks []header.SACKBlock) tcpip.Error {
-	options := e.makeOptions(sackBlocks)
+	auth := e.sendAuthLocked()
+	authLen := 0
+	if auth != nil {
+		authLen = auth.optionLen()
+	}
+	options := e.makeOptions(sackBlocks, authLen)
+	if auth != nil {
+		auth.encode(options)
+	}
 	defer putOptions(options)
 	hdrSize := header.TCPMinimumSize + int(e.route.MaxHeaderLength()) + len(options)
 	expOptVal := e.getExperimentOptionValue(e.route)
@@ -1085,6 +1144,7 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq, 
 		// PROBE sets DF like DO; see network/endpoint.go for details.
 		df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
 		expOptVal: expOptVal,
+		auth:      auth,
 	}, pkt, e.gso)
 }
 
@@ -1189,7 +1249,7 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
 	}
 	if ep == nil {
 		if !s.flags.Contains(header.TCPFlagRst) {
-			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
+			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit, e.authKeys.Load())
 		}
 		return
 	}
@@ -1284,6 +1344,7 @@ func (e *Endpoint) handleReset(s *segment) (ok bool, err tcpip.Error) {
 // +checklocksexclude:e.snd.rtt.rttMutex
 func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 	sndUna := e.snd.SndUna
+	var accepted, dropped bool
 	for i := 0; i < maxSegmentsPerWake; i++ {
 		if state := e.EndpointState(); state.closed() || state == StateTimeWait || state == StateError {
 			return nil
@@ -1292,6 +1353,13 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 		if s == nil {
 			break
 		}
+		if !e.segmentAuthenticLocked(s) {
+			e.stack.Stats().DroppedPackets.Increment()
+			s.DecRef()
+			dropped = true
+			continue
+		}
+		accepted = true
 		cont, err := e.handleSegmentLocked(s)
 		s.DecRef()
 		if err != nil {
@@ -1322,7 +1390,10 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 		}
 	}
 
-	e.resetKeepaliveTimer(true /* receivedData */)
+	// Segments that are not authentic do not show that the peer is alive.
+	if accepted || !dropped {
+		e.resetKeepaliveTimer(true /* receivedData */)
+	}
 
 	return nil
 }
@@ -1523,6 +1594,11 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
 		s := e.segmentQueue.dequeue()
 		if s == nil {
 			break
+		}
+		if !e.segmentAuthenticLocked(s) {
+			e.stack.Stats().DroppedPackets.Increment()
+			s.DecRef()
+			continue
 		}
 		extTW, newSyn := e.rcv.handleTimeWaitSegment(s)
 		if newSyn {
