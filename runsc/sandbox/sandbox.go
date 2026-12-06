@@ -985,8 +985,15 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 	// (stdio, --pass-fd and --exec-fd) to the sandbox as they are, even
 	// directories.
 	conn.CheckFiles = nil
+	method := sentryapi.ContMgrExecuteAsync
+	if len(args.SeccompFilters) > 0 {
+		method = sentryapi.ContMgrExecuteAsyncWithSeccomp
+	}
 	var pid int32
-	if err := conn.Call(sentryapi.ContMgrExecuteAsync, args, &pid); err != nil {
+	if err := conn.Call(method, args, &pid); err != nil {
+		if method != sentryapi.ContMgrExecuteAsync && strings.Contains(err.Error(), urpc.ErrUnknownMethod.Error()) {
+			return 0, fmt.Errorf("executing command %q in sandbox: the sandbox does not support %s: %w", args, method, err)
+		}
 		return 0, fmt.Errorf("executing command %q in sandbox: %w", args, err)
 	}
 	return pid, nil
