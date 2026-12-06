@@ -623,6 +623,11 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 	case *ssa.ChangeType:
 		// Ditto, disregard.
 		return l.valueAndObject(x.X)
+	case *ssa.MakeInterface:
+		// Boxing preserves the identity of the contained mutex.
+		return l.valueAndObject(x.X)
+	case *ssa.ChangeInterface:
+		return l.valueAndObject(x.X)
 	case *ssa.UnOp:
 		if value, ok := l.loaded[x]; ok {
 			return value.key, value.object

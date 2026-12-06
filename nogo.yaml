@@ -125,6 +125,10 @@ analyzers:
     external: # Enabled.
   checklocks:
     checklocks_tests: # Enabled.
+    generated:
+      suppress:
+        # A directive in a shared template can be necessary in another instance.
+        - "^unused line checklocks(force|ignore)$"
     internal:
       exclude:
         - "^-$" # b/181776900: analyzer fails on buildkite.

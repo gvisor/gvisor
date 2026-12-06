@@ -120,9 +120,9 @@ type IndirectValues = atomicfields.Values
 
 var privateFieldMu sync.Mutex
 
-var privateFieldStruct struct {
+var privateFieldStruct = new(struct {
 	mu sync.Mutex
-}
+})
 
 var (
 	// +checklocks:privateFieldMu

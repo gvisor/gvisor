@@ -43,6 +43,24 @@ var (
 // +checklocks:globalMu
 var standaloneGlobal int
 
+var globalLocker sync.Locker = new(sync.Mutex)
+
+// +checklocks:globalLocker
+var interfaceGuardedGlobal int
+
+func testGlobalLocker() {
+	mu := new(sync.Mutex)
+	globalLocker = mu
+	mu.Lock()
+	interfaceGuardedGlobal = 1
+	globalLocker.Unlock()
+
+	mu.Lock()
+	globalLocker = new(sync.Mutex)
+	interfaceGuardedGlobal = 2 // +checklocksfail
+	mu.Unlock()
+}
+
 // +checkatomic
 var standaloneAtomicGlobal int32
 

@@ -137,6 +137,10 @@ therefore guard exported fields and functions: callers can acquire and release
 it through functions with `+checklocksacquire` and `+checklocksrelease`, even
 though they cannot name the lock directly.
 
+When a guard is selected through a pointer or interface, it must keep selecting
+the same lock while that lock is held. Checklocks tracks stores it analyzes,
+but it does not infer stores performed by ordinary named callees.
+
 Like atomic access enforcement, checks may be elided on newly allocated objects.
 
 ### Global Variable Annotations
@@ -347,6 +351,15 @@ func foo(ts *testStruct) {
   ts.guardedField = 1 // +checklocksforce: don't care about locking.
 }
 ```
+
+On an individual line, `+checklocksignore` suppresses a diagnostic without
+changing the lock state. The analyzer reports a line-level ignore that
+suppresses no diagnostic or a force that has no effect. It checks for these
+unused directives after visiting all function and closure contexts.
+
+Nogo suppresses unused directive reports in generated files. A directive in a
+shared template can be necessary in one instantiation and unused in another.
+Checklocks still checks lock requirements in every instantiation.
 
 In general, both annotations should be highly discouraged. It should be possible
 to avoid their use by factoring functions in such a way that annotations can be

@@ -132,6 +132,41 @@ func TestDeclaredFactsErrors(t *testing.T) {
 	}
 }
 
+func TestUnusedChecklocksDirectives(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "sample.go")
+	if err := os.WriteFile(source, []byte(`package sample
+type item struct{ value int }
+func consume(*int) {}
+func f(s *item) {
+	defer consume(&s.value) // +checklocksforce
+	_ = s.value // +checklocksignore
+}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	i := &importer{
+		fset:      token.NewFileSet(),
+		cache:     make(map[string]*importerEntry),
+		analyzers: make(map[*analysis.Analyzer]analyzer),
+	}
+	for a, runner := range allAnalyzers {
+		if a.Name == "checklocks" {
+			register(i.analyzers, runner)
+		}
+	}
+	_, findings, _, err := i.checkPackage("sample", []string{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[int]string)
+	for _, f := range findings {
+		got[f.Position.Line] = f.Message
+	}
+	if len(findings) != 2 || got[5] != "unused line checklocksforce" || got[6] != "unused line checklocksignore" {
+		t.Fatalf("findings = %v, want one unused force on line 5 and one unused ignore on line 6", findings)
+	}
+}
+
 func TestDeprecatedImportedMethods(t *testing.T) {
 	for _, exported := range []bool{false, true} {
 		for _, indirect := range []bool{false, true} {
