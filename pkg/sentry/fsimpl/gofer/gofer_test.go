@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
@@ -33,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -212,9 +214,10 @@ func TestXattrCacheList(t *testing.T) {
 }
 
 type recycledInoConnImpl struct {
-	mu         sync.Mutex
-	rootStat   lisafs.Statx
-	targetStat lisafs.Statx
+	mu          sync.Mutex
+	rootStat    lisafs.Statx
+	targetStat  lisafs.Statx
+	nextBindIno uint64
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -227,6 +230,17 @@ func (s *recycledInoConnImpl) setTargetStat(st lisafs.Statx) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.targetStat = st
+}
+
+func (s *recycledInoConnImpl) allocBindIno() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nextBindIno == 0 {
+		return 42
+	}
+	ino := s.nextBindIno
+	s.nextBindIno++
+	return ino
 }
 
 // +checklocksread:c.server.renameMu
@@ -250,6 +264,8 @@ func (s *recycledInoConnImpl) SupportedMessages() []lisafs.MID {
 		lisafs.Walk,
 		lisafs.WalkStat,
 		lisafs.OpenAt,
+		lisafs.BindAt,
+		lisafs.UnlinkAt,
 		lisafs.Close,
 		lisafs.Flush,
 	}
@@ -273,13 +289,7 @@ func (fd *recycledInoControlFD) Stat() (lisafs.Statx, error) {
 	return fd.stat, nil
 }
 
-// +checklocksread:fd.ControlFD.conn.server.renameMu
-// +checklocksexclude:fd.ControlFD.conn.fdsMu
-func (fd *recycledInoControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Statx, error) {
-	if !fd.isRoot || (name != "target" && name != "target_link") {
-		return nil, lisafs.Statx{}, unix.ENOENT
-	}
-	st := fd.connImpl.getTargetStat()
+func (fd *recycledInoControlFD) newChildFD(name string, st lisafs.Statx, isRoot bool) *recycledInoControlFD {
 	var childNode *lisafs.Node
 	fd.Node().WithChildrenMu(func() {
 		childNode = fd.Node().LookupChildLocked(name)
@@ -290,11 +300,31 @@ func (fd *recycledInoControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Sta
 			childNode.IncRef()
 		}
 	})
-	child := &recycledInoControlFD{connImpl: fd.connImpl, stat: st}
+	child := &recycledInoControlFD{connImpl: fd.connImpl, isRoot: isRoot, stat: st}
 	// Conn returns fd.ControlFD.conn, whose server rename lock is required
 	// on entry; checklocks does not retain that identity across the getter.
 	child.Init(fd.Conn(), childNode, linux.FileMode(st.Mode), child) // +checklocksignore
-	return child.FD(), st, nil
+	return child
+}
+
+// +checklocksread:fd.ControlFD.conn.server.renameMu
+// +checklocksexclude:fd.ControlFD.conn.fdsMu
+func (fd *recycledInoControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Statx, error) {
+	if !fd.isRoot {
+		return nil, lisafs.Statx{}, unix.ENOENT
+	}
+	if name == "alias_a" || name == "alias_b" {
+		st := fd.connImpl.rootStat
+		return fd.newChildFD(name, st, true /* isRoot */).FD(), st, nil
+	}
+	if name != "target" && name != "target_link" {
+		return nil, lisafs.Statx{}, unix.ENOENT
+	}
+	st := fd.connImpl.getTargetStat()
+	if st.Mask == 0 {
+		return nil, lisafs.Statx{}, unix.ENOENT
+	}
+	return fd.newChildFD(name, st, false /* isRoot */).FD(), st, nil
 }
 
 func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat func(lisafs.Statx)) error {
@@ -308,10 +338,16 @@ func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat fun
 			}
 			continue
 		}
-		if curIsRoot && (comp == "target" || comp == "target_link") {
-			recordStat(fd.connImpl.getTargetStat())
-			curIsRoot = false
+		if curIsRoot && (comp == "alias_a" || comp == "alias_b") {
+			recordStat(fd.connImpl.rootStat)
 			continue
+		}
+		if curIsRoot && (comp == "target" || comp == "target_link") {
+			if st := fd.connImpl.getTargetStat(); st.Mask != 0 {
+				recordStat(st)
+				curIsRoot = false
+				continue
+			}
 		}
 		break
 	}
@@ -322,6 +358,51 @@ func (fd *recycledInoControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) 
 	ofd := &recycledInoOpenFD{stat: fd.stat}
 	ofd.Init(fd.FD(), flags, ofd)
 	return &ofd.OpenFD, -1, nil
+}
+
+type recycledInoBoundSocketFD struct {
+	lisafs.BoundSocketFD
+	lisafs.BoundSocketFDImpl
+}
+
+func (s *recycledInoBoundSocketFD) FD() *lisafs.BoundSocketFD {
+	return &s.BoundSocketFD
+}
+
+func (s *recycledInoBoundSocketFD) Close() {
+}
+
+func (fd *recycledInoControlFD) BindAt(name string, sockType uint32, mode linux.FileMode, uid lisafs.UID, gid lisafs.GID) (*lisafs.ControlFD, lisafs.Statx, *lisafs.BoundSocketFD, int, error) {
+	if !fd.isRoot || name != "target" {
+		return nil, lisafs.Statx{}, nil, -1, unix.EPERM
+	}
+	if fd.connImpl.getTargetStat().Mask != 0 {
+		return nil, lisafs.Statx{}, nil, -1, unix.EADDRINUSE
+	}
+	sockFD, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0 /* protocol */)
+	if err != nil {
+		return nil, lisafs.Statx{}, nil, -1, err
+	}
+	st := lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+		Mode:     linux.S_IFSOCK | (uint16(mode) &^ linux.S_IFMT),
+		DevMajor: 0,
+		DevMinor: 1,
+		Ino:      fd.connImpl.allocBindIno(),
+	}
+	fd.connImpl.setTargetStat(st)
+	child := fd.newChildFD(name, st, false /* isRoot */)
+	bsFD := &recycledInoBoundSocketFD{}
+	bsFD.Init(child.FD(), bsFD)
+	return child.FD(), st, bsFD.FD(), sockFD, nil
+}
+
+func (fd *recycledInoControlFD) Unlink(name string, flags uint32) error {
+	if !fd.isRoot || name != "target" {
+		return unix.ENOENT
+	}
+	fd.connImpl.setTargetStat(lisafs.Statx{})
+	return nil
 }
 
 type recycledInoOpenFD struct {
@@ -399,6 +480,7 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 		t.Fatalf("NewMountNamespace: %v", err)
 	}
 	t.Cleanup(func() { mntns.DecRef(ctx) })
+	ctx = vfs.WithMountNamespace(ctx, mntns)
 
 	root := mntns.Root(ctx)
 	t.Cleanup(func() { root.DecRef(ctx) })
@@ -796,6 +878,258 @@ func TestValidateRestoredFileType(t *testing.T) {
 				t.Errorf("validateRestoredFileType(%#o, %d, %d) = %v, want vfs.ErrCorruption", test.restoredMode, test.restoredRdev[0], test.restoredRdev[1], err)
 			}
 		})
+	}
+}
+
+type testHostBoundEndpoint struct {
+	transport.Endpoint
+	transport.BoundEndpoint
+}
+
+func (*testHostBoundEndpoint) Type() linux.SockType               { return linux.SOCK_STREAM }
+func (*testHostBoundEndpoint) Passcred() bool                     { return false }
+func (*testHostBoundEndpoint) Release(context.Context)            {}
+func (*testHostBoundEndpoint) ResetBoundSocketFD(context.Context) {}
+func (*testHostBoundEndpoint) SetBoundSocketFD(ctx context.Context, bsFD transport.BoundSocketFD) error {
+	bsFD.Close(ctx)
+	return nil
+}
+
+func newTestFS(ctx context.Context) *filesystem {
+	return &filesystem{
+		mf:                pgalloc.MemoryFileFromContext(ctx),
+		inoByKey:          make(map[inoKey]uint64),
+		inodeByKey:        make(map[inoKey]*inode),
+		clock:             ktime.RealtimeClockFromContext(ctx),
+		devMinorByHostDev: map[uint64]uint32{0: 1},
+		dentryCache:       &dentryCache{maxCachedDentries: 0},
+		client:            &lisafs.Client{},
+	}
+}
+
+func testSockStat(ino uint64) lisafs.Statx {
+	return lisafs.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+		Mode: linux.S_IFSOCK | 0777,
+		Ino:  ino,
+	}
+}
+
+func checkBoundSocketDentry(t *testing.T, label string, d *dentry, wantEP transport.BoundEndpoint, wantRef bool) {
+	t.Helper()
+	if got := d.inode.boundEndpoint(); got != wantEP {
+		t.Fatalf("%s endpoint = %p, want %p", label, got, wantEP)
+	}
+	if d.hasEndpointRef != wantRef {
+		t.Fatalf("%s hasEndpointRef = %v, want %v", label, d.hasEndpointRef, wantRef)
+	}
+	wantRefs := int64(0)
+	if wantRef {
+		wantRefs = 1
+	}
+	if got := d.refs.Load(); got != wantRefs {
+		t.Fatalf("%s refs = %d, want %d", label, got, wantRefs)
+	}
+}
+
+// TestBoundSocketLookupSharesInode verifies that looking up an already bound
+// socket shares its inode and pins both dentries.
+func TestBoundSocketLookupSharesInode(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fs := newTestFS(ctx)
+	sockStat := testSockStat(42 /* ino */)
+	ep := &testHostBoundEndpoint{}
+
+	bound, err := fs.newLisafsDentryForBoundSocket(ctx, &lisafs.Inode{ControlFD: 1, Stat: sockStat}, ep)
+	if err != nil {
+		t.Fatalf("bind dentry: %v", err)
+	}
+	defer bound.destroyDisconnected(ctx, false /* destroyInode */)
+
+	walked, err := fs.newLisafsDentry(ctx, &lisafs.Inode{ControlFD: 2, Stat: sockStat})
+	if err != nil {
+		t.Fatalf("walk dentry: %v", err)
+	}
+	defer walked.destroyDisconnected(ctx, false /* destroyInode */)
+
+	if walked.inode != bound.inode {
+		t.Fatalf("walked and bound should share one inode")
+	}
+	checkBoundSocketDentry(t, "bound", bound, ep, true /* wantRef */)
+	checkBoundSocketDentry(t, "walked", walked, ep, true /* wantRef */)
+}
+
+// TestBoundSocketWalkBeforeBind verifies that a walk before bind shares the
+// inode once bind attaches the endpoint, without pinning the walked dentry.
+func TestBoundSocketWalkBeforeBind(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fs := newTestFS(ctx)
+	sockStat := testSockStat(42 /* ino */)
+	ep := &testHostBoundEndpoint{}
+
+	walked, err := fs.newLisafsDentry(ctx, &lisafs.Inode{ControlFD: 1, Stat: sockStat})
+	if err != nil {
+		t.Fatalf("walk dentry: %v", err)
+	}
+	defer walked.destroyDisconnected(ctx, false /* destroyInode */)
+
+	bound, err := fs.newLisafsDentryForBoundSocket(ctx, &lisafs.Inode{ControlFD: 2, Stat: sockStat}, ep)
+	if err != nil {
+		t.Fatalf("bind dentry: %v", err)
+	}
+	defer bound.destroyDisconnected(ctx, false /* destroyInode */)
+
+	if bound.inode != walked.inode {
+		t.Fatalf("bound and walked should share one inode")
+	}
+	checkBoundSocketDentry(t, "walked", walked, ep, false /* wantRef */)
+	checkBoundSocketDentry(t, "bound", bound, ep, true /* wantRef */)
+}
+
+// TestBoundSocketRecycledIno verifies that binding a new socket on a recycled
+// inode number allocates a separate inode instead of overwriting the old endpoint.
+func TestBoundSocketRecycledIno(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fs := newTestFS(ctx)
+	sockStat := testSockStat(42 /* ino */)
+	ep1, ep2 := &testHostBoundEndpoint{}, &testHostBoundEndpoint{}
+
+	first, err := fs.newLisafsDentryForBoundSocket(ctx, &lisafs.Inode{ControlFD: 1, Stat: sockStat}, ep1)
+	if err != nil {
+		t.Fatalf("first bind: %v", err)
+	}
+	defer first.destroyDisconnected(ctx, false /* destroyInode */)
+
+	second, err := fs.newLisafsDentryForBoundSocket(ctx, &lisafs.Inode{ControlFD: 2, Stat: sockStat}, ep2)
+	if err != nil {
+		t.Fatalf("second bind: %v", err)
+	}
+	defer second.destroyDisconnected(ctx, false /* destroyInode */)
+
+	if second.inode == first.inode {
+		t.Fatalf("second bind must not reuse first bound socket inode")
+	}
+	checkBoundSocketDentry(t, "first", first, ep1, true /* wantRef */)
+	checkBoundSocketDentry(t, "second", second, ep2, true /* wantRef */)
+	if got := fs.inodeByKey[inoKeyFromStatx(&sockStat)]; got != second.inode {
+		t.Fatalf("inodeByKey = %p, want %p", got, second.inode)
+	}
+}
+
+// TestBindEndpointOnRegularFileFails verifies that attaching a bound socket
+// endpoint to a regular file fails.
+func TestBindEndpointOnRegularFileFails(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fs := newTestFS(ctx)
+	regStat := lisafs.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode: linux.S_IFREG | 0666,
+		Ino:  42,
+	}
+
+	d, err := fs.newLisafsDentryForBoundSocket(ctx, &lisafs.Inode{ControlFD: 1, Stat: regStat}, &testHostBoundEndpoint{})
+	if err == nil {
+		d.destroyDisconnected(ctx, false /* destroyInode */)
+		t.Fatalf("newLisafsDentryForBoundSocket(regular file) succeeded, want error")
+	}
+}
+
+// TestBindAtAliasRace stresses concurrent bind, connect, O_PATH open, and
+// unlink across two directory aliases with distinct host inode numbers.
+func TestBindAtAliasRace(t *testing.T) {
+	ctx, creds, connImpl, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{})
+	creds = auth.NewRootCredentials(creds.UserNamespace)
+	connImpl.nextBindIno = 100
+
+	popA := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("alias_a/target")}
+	popB := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("alias_b/target")}
+	epA, epB := &testHostBoundEndpoint{}, &testHostBoundEndpoint{}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if bep, err := vfsObj.BoundEndpointAt(ctx, creds, &popB, &vfs.BoundEndpointOptions{Addr: "/alias_b/target"}); err == nil {
+				_, isRemote := bep.(*endpoint)
+				if bep != epA && bep != epB && !isRemote {
+					bep.Release(ctx)
+					t.Errorf("BoundEndpointAt() = %T (%p), want epA, epB, or *endpoint", bep, bep)
+					return
+				}
+				bep.Release(ctx)
+			}
+			if fd, err := vfsObj.OpenAt(ctx, creds, &popB, &vfs.OpenOptions{Flags: linux.O_PATH}); err == nil {
+				fd.DecRef(ctx)
+			}
+		}
+	}()
+	defer func() {
+		close(done)
+		wg.Wait()
+	}()
+
+	for i := 0; i < 200; i++ {
+		ep := epA
+		if i%2 == 1 {
+			ep = epB
+		}
+		if err := vfsObj.MknodAt(ctx, creds, &popA, &vfs.MknodOptions{Mode: linux.S_IFSOCK | 0777, Endpoint: ep}); err != nil {
+			t.Fatalf("MknodAt(iter %d): %v", i, err)
+		}
+		gotA, err := vfsObj.BoundEndpointAt(ctx, creds, &popA, &vfs.BoundEndpointOptions{Addr: "/alias_a/target"})
+		if err != nil || gotA != ep {
+			t.Fatalf("BoundEndpointAt(alias_a, iter %d) = (%p, %v), want (%p, nil)", i, gotA, err, ep)
+		}
+		gotA.Release(ctx)
+		gotB, err := vfsObj.BoundEndpointAt(ctx, creds, &popB, &vfs.BoundEndpointOptions{Addr: "/alias_b/target"})
+		if err != nil || gotB != ep {
+			t.Fatalf("BoundEndpointAt(alias_b, iter %d) = (%p, %v), want (%p, nil)", i, gotB, err, ep)
+		}
+		gotB.Release(ctx)
+		if err := vfsObj.UnlinkAt(ctx, creds, &popA); err != nil {
+			t.Fatalf("UnlinkAt(iter %d): %v", i, err)
+		}
+	}
+}
+
+// TestBindAtRecycledInodeWithPinnedFD verifies that binding a new socket on a
+// recycled inode number preserves the previous socket's endpoint on an open O_PATH FD.
+func TestBindAtRecycledInodeWithPinnedFD(t *testing.T) {
+	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{})
+	creds = auth.NewRootCredentials(creds.UserNamespace)
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+
+	ep1 := &testHostBoundEndpoint{}
+	if err := vfsObj.MknodAt(ctx, creds, &pop, &vfs.MknodOptions{Mode: linux.S_IFSOCK | 0777, Endpoint: ep1}); err != nil {
+		t.Fatalf("MknodAt(ep1): %v", err)
+	}
+	pinnedFD, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_PATH})
+	if err != nil {
+		t.Fatalf("OpenAt(O_PATH): %v", err)
+	}
+	defer pinnedFD.DecRef(ctx)
+	if err := vfsObj.UnlinkAt(ctx, creds, &pop); err != nil {
+		t.Fatalf("UnlinkAt(ep1): %v", err)
+	}
+
+	ep2 := &testHostBoundEndpoint{}
+	if err := vfsObj.MknodAt(ctx, creds, &pop, &vfs.MknodOptions{Mode: linux.S_IFSOCK | 0777, Endpoint: ep2}); err != nil {
+		t.Fatalf("MknodAt(ep2): %v", err)
+	}
+	got, err := vfsObj.BoundEndpointAt(ctx, creds, &pop, &vfs.BoundEndpointOptions{Addr: "/target"})
+	if err != nil || got != ep2 {
+		t.Fatalf("BoundEndpointAt(ep2) = (%p, %v), want (%p, nil)", got, err, ep2)
+	}
+	got.Release(ctx)
+	if gotEP := pinnedFD.Dentry().Impl().(*dentry).inode.boundEndpoint(); gotEP != ep1 {
+		t.Fatalf("pinned inode.endpoint = %p, want %p", gotEP, ep1)
 	}
 }
 
