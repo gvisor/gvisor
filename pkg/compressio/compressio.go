@@ -969,13 +969,13 @@ func (w *Writer) Close() (err error) {
 	// Schedule any remaining partial buffer; we pass w.flush directly here
 	// because the final buffer is guaranteed to not be an inline buffer.
 	if w.buf.Len() > 0 {
-		if err := w.schedule(newChunk(nil, nil, nil, w.buf), w.flush); err != nil {
+		if err := w.schedule(newChunk(nil, nil, nil, w.buf), w.flush); err != nil { // +checklocksignore=to call flush, but not held: schedule invokes flush with w.mu held.
 			return err
 		}
 	}
 
 	// Flush all scheduled buffers; see above.
-	if err := w.schedule(nil, w.flush); err != nil {
+	if err := w.schedule(nil, w.flush); err != nil { // +checklocksignore=to call flush, but not held: schedule invokes flush with w.mu held.
 		return err
 	}
 

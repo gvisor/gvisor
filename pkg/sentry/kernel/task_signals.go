@@ -1058,7 +1058,7 @@ func (t *Task) initiateGroupStop(info *linux.SignalInfo) {
 // +checklocks:tg.signalHandlers.mu
 func (tg *ThreadGroup) endGroupStopLocked(broadcast bool) {
 	// Discard all previously-queued stop signals.
-	linux.ForEachSignal(StopSignals, tg.discardSpecificLocked)
+	linux.ForEachSignal(StopSignals, tg.discardSpecificLocked) // +checklocksignore=to call discardSpecificLocked, but not held: ForEachSignal calls it while signalHandlers.mu is held.
 	// Unsetting groupStopDequeued will cause racing calls to initiateGroupStop
 	// to recognize that the group stop has been cancelled.
 	tg.groupStopDequeued = false
