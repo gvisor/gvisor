@@ -379,9 +379,27 @@ func TestFilterCapabilities(t *testing.T) {
 				t.Fatalf("Filters(%q) returned a non-Or rule for SYS_IOCTL: %v (type: %T)", caps.String(), ioctlRules, ioctlRules)
 			}
 			wantTotalIoctls := wantFrontendIoctls + wantUvmIoctls
+			if caps&nvconf.CapDisplay != 0 {
+				wantTotalIoctls += len(drmHostIoctls())
+			}
 			if gotTotalIoctls := len(ioctlOr); gotTotalIoctls != wantTotalIoctls {
 				t.Errorf("Filters(%q) returned %d total ioctl rules, expected %d", caps.String(), gotTotalIoctls, wantTotalIoctls)
 			}
 		})
+	}
+}
+
+// TestPopularCapabilitySetsHaveDistinctFilters checks that no two popular
+// capability sets have the same seccomp filters, since runsc precompiles a
+// seccomp program for every popular capability set.
+func TestPopularCapabilitySetsHaveDistinctFilters(t *testing.T) {
+	capsByFilters := make(map[string]nvconf.DriverCaps)
+	for _, caps := range nvconf.PopularCapabilitySets() {
+		filters := Filters(caps).String()
+		if other, ok := capsByFilters[filters]; ok {
+			t.Errorf("capability sets %q and %q have the same seccomp filters", other.String(), caps.String())
+			continue
+		}
+		capsByFilters[filters] = caps
 	}
 }
