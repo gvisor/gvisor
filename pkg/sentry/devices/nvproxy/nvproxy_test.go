@@ -385,3 +385,33 @@ func TestFilterCapabilities(t *testing.T) {
 		})
 	}
 }
+
+func TestKeepAppIdentities(t *testing.T) {
+	// Saved GPU 0 is renumbered on the restore host, and saved GPU 1 is
+	// replaced by another GPU.
+	dr, err := MakeDeviceRemapping(
+		[]DeviceRemapID{{Minor: 0, GPUID: 0x1800}, {Minor: 1, GPUID: 0x2a00}},
+		[]DeviceRemapID{{Minor: 1, GPUID: 0x1800}, {Minor: 2, GPUID: 0xba00}},
+	)
+	if err != nil {
+		t.Fatalf("MakeDeviceRemapping: %v", err)
+	}
+	var nvp nvproxy
+	nvp.keepAppIdentities(dr)
+	for app, host := range map[uint32]uint32{0: 1, 1: 2, 2: 0, 7: 7} {
+		if got := nvp.appMinors.toHost(app); got != host {
+			t.Errorf("appMinors.toHost(%d) = %d, want %d", app, got, host)
+		}
+		if got := nvp.appMinors.toApp(host); got != app {
+			t.Errorf("appMinors.toApp(%d) = %d, want %d", host, got, app)
+		}
+	}
+	for app, host := range map[uint32]uint32{0x1800: 0x1800, 0x2a00: 0xba00, 0xba00: 0x2a00, 0xc000: 0xc000} {
+		if got := nvp.appGPUIDs.toHost(app); got != host {
+			t.Errorf("appGPUIDs.toHost(%#x) = %#x, want %#x", app, got, host)
+		}
+		if got := nvp.appGPUIDs.toApp(host); got != app {
+			t.Errorf("appGPUIDs.toApp(%#x) = %#x, want %#x", host, got, app)
+		}
+	}
+}

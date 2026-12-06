@@ -98,7 +98,6 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 			nvp:   nvp,
 			minor: minor,
 		}
-		nvp.regularDevs[minor] = dev
 		if err := vfsObj.RegisterDevice(vfs.CharDevice, nvgpu.NV_MAJOR_DEVICE_NUMBER, minor, dev, &vfs.RegisterDeviceOptions{
 			GroupName: "nvidia",
 		}); err != nil {
@@ -243,13 +242,46 @@ type nvproxy struct {
 	useDevGofer            bool
 	procDriverNvidiaParams string
 	devInfo                DeviceInfo
-	regularDevs            [nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1]*frontendDevice
 
 	fdsMu       fdsMutex `state:"nosave"`
 	frontendFDs map[*frontendFD]struct{}
 
 	clientsMu sync.RWMutex `state:"nosave"`
 	clients   map[nvgpu.Handle]*rootClient
+
+	// appMinors and appGPUIDs map the minor numbers and GPU IDs that
+	// applications see to the host's. They are empty unless the sandbox was
+	// restored, and do not change while tasks run.
+	appMinors appIdentities `state:"nosave"`
+	appGPUIDs appIdentities `state:"nosave"`
+}
+
+// appIdentities maps the minor numbers or GPU IDs that applications see to the
+// host's. Identities without an entry map to themselves. Its values are a
+// permutation of its keys, so toApp undoes toHost.
+type appIdentities map[uint32]uint32
+
+func (m appIdentities) toHost(app uint32) uint32 {
+	if host, ok := m[app]; ok {
+		return host
+	}
+	return app
+}
+
+func (m appIdentities) toApp(host uint32) uint32 {
+	for app, h := range m {
+		if h == host {
+			return app
+		}
+	}
+	return host
+}
+
+// set maps app to host. The identity that mapped to host takes app's old host
+// identity, so m stays a permutation.
+func (m appIdentities) set(app, host uint32) {
+	m[m.toApp(host)] = m.toHost(app)
+	m[app] = host
 }
 
 func nvproxyFromVFS(vfsObj *vfs.VirtualFilesystem) *nvproxy {

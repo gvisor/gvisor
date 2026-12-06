@@ -2032,6 +2032,15 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 
 		// Create any device files specified in the spec.
 		for _, dev := range info.spec.Linux.Devices {
+			if dev.Type == "c" && dev.Major == nvgpu.NV_MAJOR_DEVICE_NUMBER && dev.Minor >= 0 && dev.Minor <= nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX {
+				// Applications see restored GPUs by their saved identities.
+				if minor := int64(nvproxy.AppDeviceMinor(vfsObj, uint32(dev.Minor))); minor != dev.Minor {
+					if dev.Path == fmt.Sprintf("/dev/nvidia%d", dev.Minor) {
+						dev.Path = fmt.Sprintf("/dev/nvidia%d", minor)
+					}
+					dev.Minor = minor
+				}
+			}
 			if err := createDeviceFile(ctx, creds, info, vfsObj, root, dev); err != nil {
 				return err
 			}
@@ -2060,7 +2069,8 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		if err != nil {
 			return err
 		}
-		for _, minor := range minors {
+		for _, hostMinor := range minors {
+			minor := nvproxy.AppDeviceMinor(vfsObj, hostMinor)
 			nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: fmt.Sprintf("/dev/nvidia%d", minor), Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: int64(minor)})
 		}
 		for _, nvidiaDev := range nvidiaDevs {
