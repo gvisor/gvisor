@@ -257,3 +257,10 @@ networking between devices and servers.
 
 Wordfully provides grammar checking, rephrasing, and tone suggestions. It uses
 gVisor to isolate containerized backend workloads.
+
+--------------------------------------------------------------------------------
+
+### [Simafri](https://www.simafri.com/en/)
+
+Simafri provides VPS and managed VPS hosting. It uses gVisor, through a
+Kubernetes RuntimeClass, to sandbox the containers of its uptime monitoring.
