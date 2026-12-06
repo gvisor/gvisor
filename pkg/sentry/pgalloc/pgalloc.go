@@ -171,6 +171,9 @@ type MemoryFile struct {
 	// isSaving is true during f.SaveTo() to prevent concurrent calls to
 	// f.UpdateUsage() from marking pages as committed.
 	//
+	// saveSeq counts saves started, including saves that finish while an
+	// UpdateUsage() sample is in flight.
+	//
 	// All of these fields are protected by mu.
 	memAcct             memAcctSet
 	knownCommittedBytes uint64
@@ -178,6 +181,7 @@ type MemoryFile struct {
 	nextCommitScan      time.Time
 	ongoingCommitScan   atomicbitops.Bool
 	isSaving            bool
+	saveSeq             uint64
 
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//
@@ -1713,7 +1717,7 @@ func (f *MemoryFile) UpdateUsage(memCgIDs map[uint32]struct{}) error {
 		}
 		f.ongoingCommitScan.Store(true)
 	}
-	err = f.updateUsageLocked(memCgIDs)
+	err = f.updateUsageLocked(memCgIDs, mincore)
 	if memCgIDs == nil {
 		f.ongoingCommitScan.Store(false)
 	}
@@ -1735,10 +1739,12 @@ func (f *MemoryFile) UpdateUsage(memCgIDs map[uint32]struct{}) error {
 
 // updateUsageLocked attempts to detect commitment of previously-uncommitted
 // pages, and updates memory accounting to reflect newly-committed pages.
+// sampleMincore is called without f.mu and can be wrapped in tests to control
+// when a sample is reconciled.
 //
 // Precondition: f.mu must be held; it may be unlocked and reacquired.
 // +checklocks:f.mu
-func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
+func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}, sampleMincore func([]byte, []byte) error) error {
 	// Track if anything changed to elide the merge. f.SaveTo() holds an
 	// iterator into f.memAcct across f.mu unlocks, so don't merge while saving.
 	changedAny := false
@@ -1751,6 +1757,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 	// Reused mincore buffer.
 	var buf []byte
 
+	saveSeq := f.saveSeq
 	maseg := f.memAcct.FirstSegment()
 	unscannedStart := uint64(0)
 	for maseg.Ok() {
@@ -1803,22 +1810,27 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 			lastCommitSeq := f.commitSeq
 			f.commitSeq++
 			f.mu.Unlock() // +checklocksforce
-			err := mincore(s, buf)
+			err := sampleMincore(s, buf)
 			f.mu.Lock()
 			if err != nil {
 				checkErr = err
 				return false
 			}
 
-			// Reconcile internal state with buf. Since we temporarily dropped
-			// f.mu, f.isSaving and f.memAcct may have changed, and maseg/ma
-			// are no longer valid. If wasCommitted is false, then we are
-			// marking ranges that are now committed; otherwise, we are marking
-			// ranges that are now uncommitted.
 			if f.isSaving {
 				checkErr = updateUsageDuringSaveErr{}
 				return false
 			}
+			unscannedStart = chunkFR.End
+			// A save can decommit pages and reset commitSeq before we
+			// reacquire f.mu. Discard this sample and scan the next range.
+			if currentSaveSeq := f.saveSeq; currentSaveSeq != saveSeq {
+				saveSeq = currentSaveSeq
+				return false
+			}
+
+			// Reconcile internal state with buf using a fresh iterator, since
+			// f.memAcct may have changed while f.mu was unlocked.
 			maseg = f.memAcct.LowerBoundSegment(chunkFR.Start)
 			for i := 0; i < bufLen; {
 				if buf[i]&0x1 == 0 {
@@ -1861,17 +1873,13 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 				i = j + 1
 			}
 
-			// Don't continue to the next chunk, since while f.mu was unlocked
-			// its memory accounting state could have changed completely.
-			// Instead, continue the outer loop with the first segment after
-			// chunkFR.End.
-			maseg = f.memAcct.LowerBoundSegment(chunkFR.End)
-			unscannedStart = chunkFR.End
 			return false
 		})
 		if checkErr != nil {
 			return checkErr
 		}
+		// Re-evaluate scan eligibility starting after the sampled range.
+		maseg = f.memAcct.LowerBoundSegment(unscannedStart)
 	}
 
 	return nil

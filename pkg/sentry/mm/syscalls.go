@@ -1227,7 +1227,8 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 	//	- If we would invalidate only part of a huge page backing a private
 	//	anonymous mapping that we own (is not copy-on-write), use
 	//	MemoryFile.Decommit() instead to keep the allocated huge page intact for
-	//	future use.
+	//	future use. If the range contains unloaded pages, invalidate the PMA so that
+	//	pending checkpoint reads cannot restore discarded data to the mapping.
 	didUnmapAS := false
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
 	vseg := mm.vmas.LowerBoundSegment(ar.Start)
@@ -1250,71 +1251,35 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 		}
 		for pseg.Ok() && pseg.Start() < vsegAR.End {
 			pma := pseg.ValuePtr()
-			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
-				psegAR := pseg.Range().Intersect(vsegAR)
-				if !psegAR.IsHugePageAligned() {
-					firstHugeStart := psegAR.Start.HugeRoundDown()
-					firstHugeEnd := firstHugeStart + hostarch.Addr(hostarch.HugePageSize)
-					lastWholeHugeEnd := psegAR.End.HugeRoundDown()
-					if firstHugeStart != psegAR.Start {
-						// psegAR.Start is not hugepage-aligned.
-						if psegAR.End <= firstHugeEnd {
-							// All of psegAR falls within a single huge page.
-							mm.mf.Decommit(pseg.fileRangeOf(psegAR))
-							pseg = pseg.NextSegment()
-							continue
-						}
-						if firstHugeEnd == lastWholeHugeEnd && lastWholeHugeEnd != psegAR.End {
-							// All of psegAR falls within two huge pages, and
-							// psegAR.End is also not hugepage-aligned. The
-							// logic below would handle this correctly, but
-							// would make two separate calls to
-							// MemoryFile.Decommit() for the first and last
-							// huge pages respectively.
-							mm.mf.Decommit(pseg.fileRangeOf(psegAR))
-							pseg = pseg.NextSegment()
-							continue
-						}
-						mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{psegAR.Start, firstHugeEnd}))
-						psegAR.Start = firstHugeEnd
-					}
-					// Drop whole huge pages between psegAR.Start (which after the above
-					// is either firstHugeStart or firstHugeEnd) and lastWholeHugeEnd
-					// normally.
-					if psegAR.Start < lastWholeHugeEnd {
-						pseg = mm.pmas.Isolate(pseg, hostarch.AddrRange{psegAR.Start, lastWholeHugeEnd})
-						pma = pseg.ValuePtr()
-						if !didUnmapAS {
-							// Unmap all of ar, not just pseg.Range(), to minimize host
-							// syscalls. AddressSpace mappings must be removed before
-							// pma.file.DecRef().
-							mm.unmapASLocked(ar)
-							didUnmapAS = true
-						}
-						pma.file.DecRef(pseg.fileRange())
-						mm.removeRSSLocked(pseg.Range())
-						pseg = mm.pmas.Remove(pseg).NextSegment()
-					}
-					if lastWholeHugeEnd != psegAR.End {
-						// psegAR.End is not hugepage-aligned.
-						mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{lastWholeHugeEnd, psegAR.End}))
-						pseg = pseg.NextSegment()
-					}
+			psegAR := pseg.Range().Intersect(vsegAR)
+			drop := psegAR
+			if vma.mappable == nil && pma.huge && !psegAR.IsHugePageAligned() {
+				// Only ownership of the discarded range matters. Leave COW
+				// permissions alone, since the PMA may span several VMAs.
+				if !pma.needCOW || mm.mf.HasUniqueRef(pseg.fileRangeOf(psegAR)) {
+					drop = mm.decommitHugePageLocked(pseg, psegAR)
+				}
+			}
+			if drop.Length() != 0 {
+				pseg = mm.pmas.Isolate(pseg, drop)
+				if !didUnmapAS {
+					// Remove AddressSpace mappings before dropping page references.
+					mm.unmapASLocked(ar)
+					didUnmapAS = true
+				}
+				pseg.ValuePtr().file.DecRef(pseg.fileRange())
+				mm.removeRSSLocked(drop)
+				pseg = mm.pmas.Remove(pseg).NextSegment()
+				if drop.End == psegAR.End {
 					continue
 				}
 			}
-			pseg = mm.pmas.Isolate(pseg, vsegAR)
-			pma = pseg.ValuePtr()
-			if !didUnmapAS {
-				// Unmap all of ar, not just pseg.Range(), to minimize host
-				// syscalls. AddressSpace mappings must be removed before
-				// pma.file.DecRef().
-				mm.unmapASLocked(ar)
-				didUnmapAS = true
+			// The rest of this PMA was decommitted in place. If it spans
+			// another VMA, keep the iterator for the next outer iteration.
+			if pseg.End() > vsegAR.End {
+				break
 			}
-			pma.file.DecRef(pseg.fileRange())
-			mm.removeRSSLocked(pseg.Range())
-			pseg = mm.pmas.Remove(pseg).NextSegment()
+			pseg = pseg.NextSegment()
 		}
 		if ar.End <= vseg.End() {
 			break
@@ -1334,6 +1299,44 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 		return linuxerr.ENOMEM
 	}
 	return nil
+}
+
+// decommitHugePageLocked decommits loaded partial huge pages at the edges of ar
+// in place and returns the range that must be invalidated. Without asynchronous
+// loading, all pages are considered loaded. If ar contains no whole huge page,
+// it is entirely decommitted in place and the returned range is empty.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) decommitHugePageLocked(pseg pmaIterator, ar hostarch.AddrRange) hostarch.AddrRange {
+	headEnd := min(ar.Start.MustHugeRoundUp(), ar.End)
+	tailStart := max(ar.End.HugeRoundDown(), ar.Start)
+	if !mm.mf.IsAsyncLoading() && headEnd >= tailStart {
+		mm.mf.Decommit(pseg.fileRangeOf(ar))
+		return hostarch.AddrRange{}
+	}
+	if headEnd > tailStart {
+		// Both edges refer to the same partial huge page.
+		tailStart = ar.End
+	}
+	drop := ar
+	if headEnd > ar.Start && !mm.mf.HasUnloadedPages(pseg.fileRangeOf(hostarch.AddrRange{ar.Start, headEnd})) {
+		drop.Start = headEnd
+	}
+	if tailStart < ar.End && !mm.mf.HasUnloadedPages(pseg.fileRangeOf(hostarch.AddrRange{tailStart, ar.End})) {
+		drop.End = tailStart
+	}
+	if drop.Length() == 0 {
+		// Adjacent loaded edges can be decommitted in a single operation.
+		mm.mf.Decommit(pseg.fileRangeOf(ar))
+		return drop
+	}
+	if ar.Start < drop.Start {
+		mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{ar.Start, drop.Start}))
+	}
+	if drop.End < ar.End {
+		mm.mf.Decommit(pseg.fileRangeOf(hostarch.AddrRange{drop.End, ar.End}))
+	}
+	return drop
 }
 
 // madviseMutateVMAs is similar to mm.vmas.MutateRange(), but:

@@ -115,6 +115,7 @@ go_test(
         "pidfile_test.go",
         "ps_test.go",
         "read_test.go",
+        "restore_test.go",
         "sandboxexec_test.go",
         "spec_test.go",
         "statefile_fixture_test.go",
