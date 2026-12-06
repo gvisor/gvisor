@@ -17,6 +17,7 @@ package runsc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -54,6 +55,7 @@ import (
 	taskServer "gvisor.dev/gvisor/pkg/shim/v1/taskserver"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -159,6 +161,9 @@ type runscService struct {
 	// A nil pointer or empty command selects the default.
 	versionCommand atomic.Pointer[string]
 
+	// initialCgroup is the unified cgroup inherited by this shim before placement.
+	initialCgroup atomic.Pointer[string]
+
 	shutdown shutdown.Service
 }
 
@@ -258,6 +263,7 @@ func hasPodCgroupParent(bundle, cgPath string) bool {
 // +checklocksexclude:s.mu
 func (s *runscService) CreateWithFSRestore(ctx context.Context, rfs *extension.CreateWithFSRestoreRequest) (*task.CreateTaskResponse, error) {
 	c, err := NewContainer(ctx, s.platform, &ContainerConfig{
+		initialCgroup:      &s.initialCgroup,
 		ID:                 rfs.Create.ID,
 		Bundle:             rfs.Create.Bundle,
 		Rootfs:             rfs.Create.Rootfs,
@@ -808,7 +814,7 @@ func getTopic(e any) string {
 	return runtime.TaskUnknownTopic
 }
 
-func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateConfig, options *Options, rootfs string) (*proc.Init, error) {
+func createInit(ctx context.Context, workDir, namespace string, platform stdio.Platform, r *proc.CreateConfig, options *Options, rootfs string, initial *atomic.Pointer[string]) (*proc.Init, error) {
 	spec, err := utils.ReadSpec(r.Bundle)
 	if err != nil {
 		return nil, fmt.Errorf("read oci spec: %w", err)
@@ -819,6 +825,25 @@ func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateC
 		return nil, fmt.Errorf("update volume annotations: %w", err)
 	}
 	updated = setPodCgroup(spec) || updated
+	if initial != nil {
+		if initial.Load() == nil && options.ShimCgroup != "" {
+			inherited, err := cgroup.CurrentUnifiedPath()
+			if err != nil {
+				return nil, fmt.Errorf("read shim's initial cgroup: %w", err)
+			}
+			initial.CompareAndSwap(nil, &inherited)
+		}
+		if inherited := initial.Load(); inherited != nil && spec.Linux != nil {
+			if path, ok := anchorCgroup(spec.Linux.CgroupsPath, *inherited); ok {
+				spec.Linux.CgroupsPath = path
+				updated = true
+			}
+			if path, ok := anchorCgroup(spec.Annotations[cgroupParentAnnotation], *inherited); ok {
+				spec.Annotations[cgroupParentAnnotation] = path
+				updated = true
+			}
+		}
+	}
 
 	if updated {
 		if err := utils.WriteSpec(r.Bundle, spec); err != nil {
@@ -848,7 +873,94 @@ func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateC
 	// spec or the pod sandbox spec.
 	p.FuseAbort = utils.FuseAbortOnTeardown(spec, r.Bundle)
 	p.Monitor = reaper.Default
+	var target *os.File
+	if options.ShimCgroup != "" {
+		target, err = openShimCgroup(r.Bundle, options.ShimCgroup, spec.Linux)
+		if err != nil {
+			return nil, fmt.Errorf("open shim cgroup %q: %w", options.ShimCgroup, err)
+		}
+		if target != nil {
+			defer target.Close()
+		}
+	}
+	if err := p.Create(ctx, r); err != nil {
+		return nil, err
+	}
+	// runsc resolves relative OCI cgroup paths from its own placement during
+	// create. Move the shim after that, before the caller can start the task.
+	if target != nil {
+		if _, err := target.WriteString("0"); err != nil {
+			return nil, errors.Join(fmt.Errorf("join shim cgroup %q: %w", options.ShimCgroup, err), p.AbortCreate(context.WithoutCancel(ctx)))
+		}
+	}
 	return p, nil
+}
+
+// anchorCgroup mirrors the unified cgroupfs resolution in runsc/cgroup.new.
+func anchorCgroup(path, inherited string) (string, bool) {
+	if path == "" || filepath.IsAbs(path) || cgroup.LikelySystemdPath(path) {
+		return path, false
+	}
+	return filepath.Join(filepath.Dir(inherited), path), true
+}
+
+// openShimCgroup opens the configured group before runsc creates the workload.
+// Only the bootstrap bundle controls placement of a shared shim.
+func openShimCgroup(bundle, target string, linux *specs.Linux) (*os.File, error) {
+	bootstrap, err := os.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	taskBundle, err := os.Stat(bundle)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(bootstrap, taskBundle) {
+		return nil, nil
+	}
+	path, err := shimCgroupPath(target, linux)
+	if err != nil {
+		return nil, err
+	}
+	cg, err := cgroup.NewFromPath(path, false)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenFile(filepath.Join(cg.MakePath(""), "cgroup.procs"), os.O_WRONLY, 0)
+}
+
+// shimCgroupPath resolves a configured leaf against the OCI cgroup parent.
+// Only the operator can select the leaf. The caller never creates it.
+func shimCgroupPath(target string, linux *specs.Linux) (string, error) {
+	if filepath.IsAbs(target) {
+		if err := cgroupsv2.VerifyGroupPath(target); err != nil || target == "/" {
+			return "", fmt.Errorf("invalid shim cgroup path %q", target)
+		}
+		return target, nil
+	}
+	if !filepath.IsLocal(target) || target == "." || filepath.Base(target) != target || linux == nil {
+		return "", fmt.Errorf("expected an absolute cgroup or a sibling name, got %q", target)
+	}
+	workload := linux.CgroupsPath
+	if !filepath.IsAbs(workload) {
+		// systemd represents the container scope as slice:prefix:name.
+		parts := strings.Split(workload, ":")
+		if len(parts) != 3 || parts[1] == "" || parts[2] == "" || strings.Contains(workload, "/") {
+			return "", fmt.Errorf("no explicit cgroup parent in %q", workload)
+		}
+		parent, err := cgroup.SystemdSlicePath(parts[0])
+		if err != nil {
+			return "", err
+		}
+		workload = filepath.Join(parent, parts[1]+"-"+parts[2]+".scope")
+	}
+	if err := cgroupsv2.VerifyGroupPath(workload); err != nil {
+		return "", err
+	}
+	if filepath.Dir(workload) == "/" || filepath.Base(workload) == target {
+		return "", fmt.Errorf("expected a distinct sibling of workload cgroup %q", workload)
+	}
+	return filepath.Join(filepath.Dir(workload), target), nil
 }
 
 // setPodCgroup searches for the pod cgroup path inside the container's cgroup

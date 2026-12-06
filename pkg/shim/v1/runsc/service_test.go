@@ -388,6 +388,59 @@ func TestContainerUpdateNilResources(t *testing.T) {
 	}
 }
 
+func TestShimCgroupPath(t *testing.T) {
+	for _, tc := range []struct{ target, workload, want string }{
+		{"/services/shims", "", "/services/shims"},
+		{"shim", "/pods/a/workload", "/pods/a/shim"},
+		{"shim", "/pods/b/workload", "/pods/b/shim"},
+		{"shim", "pods-a.slice:cri:workload", "/pods.slice/pods-a.slice/shim"},
+		{"foo-shim.scope", "pods-a.slice:foo:shim", ""},
+		{"shim", "pods--a.slice:cri:workload", ""},
+		{"shim", "-.slice:cri:workload", ""},
+		{"shim", "/workload", ""},
+		{"shim", "relative/workload", ""},
+		{"shim", "/pods/a/shim", ""},
+		{"shim", "/pods/a/../b/workload", ""},
+		{"../shim", "/pods/a/workload", ""},
+		{"/", "", ""},
+	} {
+		t.Run(tc.target+"_"+tc.workload, func(t *testing.T) {
+			got, err := shimCgroupPath(tc.target, &specs.Linux{CgroupsPath: tc.workload})
+			if got != tc.want || (err != nil) != (tc.want == "") {
+				t.Errorf("shimCgroupPath(%q, %q) = %q, %v; want %q", tc.target, tc.workload, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestGroupedTaskCannotMoveShim(t *testing.T) {
+	if file, err := openShimCgroup(t.TempDir(), "/no-such-shim-cgroup", nil); file != nil || err != nil {
+		t.Errorf("grouped task opened shim target: %v, %v", file, err)
+	}
+	if _, err := openShimCgroup(".", "/no-such-shim-cgroup", nil); err == nil {
+		t.Error("bootstrap task accepted a missing cgroup")
+	}
+}
+
+func TestAnchorCgroup(t *testing.T) {
+	for _, tc := range []struct {
+		path, want string
+		changed    bool
+	}{
+		{"work/app", "/launch/work/app", true},
+		{"", "", false},
+		{"/pod/app", "/pod/app", false},
+		{"pods.slice:cri:app", "pods.slice:cri:app", false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			got, changed := anchorCgroup(tc.path, "/launch/driver")
+			if got != tc.want || changed != tc.changed {
+				t.Errorf("anchorCgroup(%q) = (%q, %t), want (%q, %t)", tc.path, got, changed, tc.want, tc.changed)
+			}
+		})
+	}
+}
+
 func TestCgroupPath(t *testing.T) {
 	for _, tc := range []struct {
 		name string

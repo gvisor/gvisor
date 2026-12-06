@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/BurntSushi/toml"
 	cgroups "github.com/containerd/cgroups/v3"
@@ -75,6 +76,7 @@ type Container struct {
 
 // ContainerConfig contains configuration for creating a container.
 type ContainerConfig struct {
+	initialCgroup      *atomic.Pointer[string]
 	ID                 string
 	Bundle             string
 	Rootfs             []*types.Mount
@@ -107,6 +109,9 @@ func NewContainer(ctx context.Context, platform stdio.Platform, conf *ContainerC
 				return nil, fmt.Errorf("decode config file %q: %w", path, err)
 			}
 		}
+	}
+	if opts.ShimCgroup != "" && cgroups.Mode() != cgroups.Unified {
+		return nil, fmt.Errorf("shim_cgroup %q requires a unified cgroup v2 hierarchy", opts.ShimCgroup)
 	}
 
 	if len(opts.LogLevel) != 0 {
@@ -202,11 +207,8 @@ func NewContainer(ctx context.Context, platform stdio.Platform, conf *ContainerC
 		FSRestoreDirect:    conf.FSRestoreDirect,
 	}
 
-	process, err := newInit(filepath.Join(conf.Bundle, "work"), ns, platform, config, &opts, st.Rootfs)
+	process, err := createInit(ctx, filepath.Join(conf.Bundle, "work"), ns, platform, config, &opts, st.Rootfs, conf.initialCgroup)
 	if err != nil {
-		return nil, err
-	}
-	if err := process.Create(ctx, config); err != nil {
 		return nil, err
 	}
 	// Set up cgroup mode.

@@ -991,6 +991,39 @@ func (p *outputTestIO) Stdout() io.ReadCloser { return p.output }
 func (*outputTestIO) Stderr() io.ReadCloser   { return io.NopCloser(strings.NewReader("")) }
 func (p *outputTestIO) Close() error          { return p.output.Close() }
 
+func TestAbortCreateDeletesTaskWithOutputPipes(t *testing.T) {
+	bundle := t.TempDir()
+	t.Setenv("TEST_BUNDLE", bundle)
+	runtime := filepath.Join(bundle, "runsc")
+	const script = `#!/bin/sh
+for arg do
+	case "$arg" in
+		create) printf %s "$$" > "$TEST_BUNDLE/init.pid" ;;
+		delete) touch "$TEST_BUNDLE/deleted" ;;
+	esac
+done
+`
+	if err := os.WriteFile(runtime, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := New("test", &runsccmd.Runsc{Command: runtime, Root: bundle}, stdio.Stdio{Stdout: os.DevNull, Stderr: os.DevNull})
+	p.Bundle = bundle
+	p.IoUID = os.Geteuid()
+	p.IoGID = os.Getegid()
+	t.Cleanup(p.closeIO)
+	if err := p.Create(t.Context(), &CreateConfig{ID: p.id, Bundle: bundle, Stdout: os.DevNull, Stderr: os.DevNull}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := p.AbortCreate(ctx); err != nil {
+		t.Fatalf("AbortCreate: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "deleted")); err != nil {
+		t.Fatalf("runtime delete did not run: %v", err)
+	}
+}
+
 func TestDeleteClosesBlockedOutputPipe(t *testing.T) {
 	p := newRuntimeWedgedInit(t)
 	p.Sandbox = true
