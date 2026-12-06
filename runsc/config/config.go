@@ -527,6 +527,10 @@ type Config struct {
 	// should be allowed.
 	AllowRootfsTarAnnotation bool `flag:"allow-rootfs-tar-annotation"`
 
+	// FileOpsAnnotation controls whether the dev.gvisor.file-ops annotation
+	// can be set. See FileOpsAnnotationMode.
+	FileOpsAnnotation FileOpsAnnotationMode `flag:"file-ops-annotation"`
+
 	// ControlRPCStopTimeout is the grace period given to in-flight RPCs on
 	// the sandbox control (urpc) socket when the sandbox is shutting down.
 	// New RPCs are rejected immediately, but ongoing RPCs are allowed to run
@@ -2035,6 +2039,57 @@ func (m LandlockMode) String() string {
 		return "enabled"
 	default:
 		panic(fmt.Sprintf("invalid landlock mode %d", m))
+	}
+}
+
+// FileOpsAnnotationMode tells whether the dev.gvisor.file-ops annotation can be
+// set.
+type FileOpsAnnotationMode int
+
+// FileOpsAnnotationMode values.
+const (
+	// FileOpsAnnotationDisabled makes a spec that sets the annotation
+	// invalid.
+	FileOpsAnnotationDisabled FileOpsAnnotationMode = iota
+
+	// FileOpsAnnotationEnabled lets the annotation change the container's
+	// filesystem before its init process starts.
+	FileOpsAnnotationEnabled
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (m *FileOpsAnnotationMode) Set(v string) error {
+	switch v {
+	case "disabled":
+		*m = FileOpsAnnotationDisabled
+	case "enabled":
+		*m = FileOpsAnnotationEnabled
+	default:
+		return fmt.Errorf("invalid file-ops-annotation mode %q (must be one of: disabled, enabled)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to m.
+// Useful in flag declaration line.
+func (m FileOpsAnnotationMode) Ptr() *FileOpsAnnotationMode {
+	return &m
+}
+
+// Get implements flag.Getter.
+func (m *FileOpsAnnotationMode) Get() any {
+	return *m
+}
+
+// String implements flag.Value.
+func (m FileOpsAnnotationMode) String() string {
+	switch m {
+	case FileOpsAnnotationDisabled:
+		return "disabled"
+	case FileOpsAnnotationEnabled:
+		return "enabled"
+	default:
+		panic(fmt.Sprintf("invalid file-ops-annotation mode %d", m))
 	}
 }
 

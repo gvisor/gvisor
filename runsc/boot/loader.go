@@ -1943,6 +1943,10 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	defer fdTable.DecRef(ctx)
 	info.procArgs.StartupTimeline.Reached("FD table created")
 	info.procArgs.FDTable = fdTable
+	defer func() {
+		fdTable.DecRef(ctx)
+		info.procArgs.FDTable = nil
+	}()
 
 	if ttyFile != nil {
 		info.procArgs.TTY = ttyFile.TTY()
