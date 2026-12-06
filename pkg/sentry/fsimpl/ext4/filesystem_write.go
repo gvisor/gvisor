@@ -1,0 +1,761 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ext4
+
+import (
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/ext4"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+)
+
+// OpenAt implements vfs.FilesystemImpl.OpenAt.
+func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if opts.Flags&linux.O_TMPFILE != 0 {
+		return nil, linuxerr.EOPNOTSUPP
+	}
+
+	if opts.Flags&linux.O_CREAT == 0 {
+		d, err := fs.resolve(ctx, rp)
+		if err != nil {
+			return nil, err
+		}
+		defer d.DecRef(ctx)
+		return fs.openDentry(ctx, d, rp, &opts)
+	}
+
+	mustCreate := opts.Flags&linux.O_EXCL != 0
+	drops := deferredDrops{ctx: ctx}
+	defer drops.release()
+
+	fs.mu.Lock()
+	start := rp.Start().Impl().(*dentry)
+	if rp.Done() {
+		fs.mu.Unlock()
+		if rp.MustBeDir() {
+			return nil, linuxerr.EISDIR
+		}
+		if mustCreate {
+			return nil, linuxerr.EEXIST
+		}
+		return fs.openDentry(ctx, start, rp, &opts)
+	}
+
+afterTrailingSymlink:
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, start, &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return nil, err
+	}
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		drops.dentries = append(drops.dentries, parentDir)
+		fs.mu.Unlock()
+		return nil, err
+	}
+	if rp.MustBeDir() {
+		drops.dentries = append(drops.dentries, parentDir)
+		fs.mu.Unlock()
+		return nil, linuxerr.EISDIR
+	}
+	name := rp.Component()
+	child, followedSymlink, err := fs.stepLocked(ctx, rp, parentDir, &drops.dentries, &drops.inodes)
+	if followedSymlink {
+		if child != nil {
+			drops.dentries = append(drops.dentries, child)
+		}
+		if mustCreate {
+			drops.dentries = append(drops.dentries, parentDir)
+			fs.mu.Unlock()
+			return nil, linuxerr.EEXIST
+		}
+		if err != nil {
+			drops.dentries = append(drops.dentries, parentDir)
+			fs.mu.Unlock()
+			return nil, err
+		}
+		start = parentDir
+		drops.dentries = append(drops.dentries, parentDir)
+		goto afterTrailingSymlink
+	}
+
+	if err == nil {
+		drops.dentries = append(drops.dentries, parentDir)
+		fs.mu.Unlock()
+		defer child.DecRef(ctx)
+		if mustCreate {
+			return nil, linuxerr.EEXIST
+		}
+		if rp.MustBeDir() && !child.inode.isDir() {
+			return nil, linuxerr.ENOTDIR
+		}
+		return fs.openDentry(ctx, child, rp, &opts)
+	}
+
+	if !linuxerr.Equals(linuxerr.ENOENT, err) {
+		drops.dentries = append(drops.dentries, parentDir)
+		fs.mu.Unlock()
+		return nil, err
+	}
+
+	// Create new regular file.
+	if fs.readOnly {
+		drops.dentries = append(drops.dentries, parentDir)
+		fs.mu.Unlock()
+		return nil, linuxerr.EROFS
+	}
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		drops.dentries = append(drops.dentries, parentDir)
+		fs.mu.Unlock()
+		return nil, err
+	}
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		drops.dentries = append(drops.dentries, parentDir)
+		fs.mu.Unlock()
+		return nil, err
+	}
+	defer rp.Mount().EndWrite()
+
+	creds := rp.Credentials()
+	now := fs.now()
+	uid, gid, mode := initOwnerAndMode(parentDir.inode, creds, uint16(opts.Mode&^linux.S_IFMT), false /* isDir */)
+	di, parentDI, err := fs.image.CreateRegularFile(parentDir.inode.ino, name, mode, uid, gid, now)
+	if err != nil {
+		drops.dentries = append(drops.dentries, parentDir)
+		fs.mu.Unlock()
+		return nil, err
+	}
+	ino := fs.registerInodeLocked(di)
+	newChild := fs.newDentry(ino)
+	fs.insertChildLocked(parentDir, name, newChild)
+	newChild.IncRef()
+	fs.evictDentriesLocked(newChild, &drops.dentries)
+	parentDir.inode.applyDiskMeta(parentDI)
+	fs.mu.Unlock()
+
+	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.InodeEvent, false)
+	drops.dentries = append(drops.dentries, parentDir)
+	defer newChild.DecRef(ctx)
+
+	var fd regularFileFD
+	fd.LockFD.Init(&newChild.inode.locks)
+	if err := fd.vfsfd.Init(&fd, opts.Flags, creds, rp.Mount(), &newChild.vfsd, &vfs.FileDescriptionOptions{}); err != nil {
+		return nil, err
+	}
+	return &fd.vfsfd, nil
+}
+
+// prepareCreateLocked resolves the parent directory of rp, checks write/exec
+// permission, validates the target name, and acquires a mount write reference.
+// On success, the caller must call rp.Mount().EndWrite(). The parent dentry is
+// appended to toDrop so callers release it outside fs.mu.
+//
+// +checklocks:fs.mu
+func (fs *filesystem) prepareCreateLocked(ctx context.Context, rp *vfs.ResolvingPath, toDrop *[]*dentry, toDropIno *[]*inode) (*dentry, string, error) {
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), toDrop, toDropIno)
+	if err != nil {
+		return nil, "", err
+	}
+	*toDrop = append(*toDrop, parentDir)
+
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		return nil, "", err
+	}
+	name := rp.Component()
+	if name == "." || name == ".." {
+		return nil, "", linuxerr.EEXIST
+	}
+	if len(name) > ext4.MaxNameLen {
+		return nil, "", linuxerr.ENAMETOOLONG
+	}
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		return nil, "", err
+	}
+	return parentDir, name, nil
+}
+
+// MkdirAt implements vfs.FilesystemImpl.MkdirAt.
+func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MkdirOptions) error {
+	if fs.readOnly {
+		return linuxerr.EROFS
+	}
+	drops := deferredDrops{ctx: ctx}
+	defer drops.release()
+
+	fs.mu.Lock()
+	parentDir, name, err := fs.prepareCreateLocked(ctx, rp, &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	defer rp.Mount().EndWrite()
+
+	creds := rp.Credentials()
+	now := fs.now()
+	uid, gid, mode := initOwnerAndMode(parentDir.inode, creds, uint16(opts.Mode&^linux.S_IFMT), true /* isDir */)
+	di, parentDI, err := fs.image.CreateDir(parentDir.inode.ino, name, mode, uid, gid, now)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	ino := fs.registerInodeLocked(di)
+	child := fs.newDentry(ino)
+	fs.insertChildLocked(parentDir, name, child)
+	fs.evictDentriesLocked(child, &drops.dentries)
+	parentDir.inode.applyDiskMeta(parentDI)
+	fs.mu.Unlock()
+
+	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE|linux.IN_ISDIR, 0, vfs.InodeEvent, false)
+	return nil
+}
+
+// MknodAt implements vfs.FilesystemImpl.MknodAt.
+func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MknodOptions) error {
+	if fs.readOnly {
+		return linuxerr.EROFS
+	}
+	ft := opts.Mode & linux.S_IFMT
+	if ft == linux.S_IFREG || ft == 0 {
+		fd, err := fs.OpenAt(ctx, rp, vfs.OpenOptions{
+			Flags: linux.O_CREAT | linux.O_EXCL | linux.O_RDONLY,
+			Mode:  opts.Mode &^ linux.S_IFMT,
+		})
+		if err != nil {
+			return err
+		}
+		fd.DecRef(ctx)
+		return nil
+	}
+	if ft != linux.S_IFCHR && ft != linux.S_IFBLK && ft != linux.S_IFIFO && ft != linux.S_IFSOCK {
+		return linuxerr.EINVAL
+	}
+
+	drops := deferredDrops{ctx: ctx}
+	defer drops.release()
+
+	fs.mu.Lock()
+	parentDir, name, err := fs.prepareCreateLocked(ctx, rp, &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	defer rp.Mount().EndWrite()
+
+	creds := rp.Credentials()
+	now := fs.now()
+	uid, gid, mode := initOwnerAndMode(parentDir.inode, creds, uint16(opts.Mode), false /* isDir */)
+	di, parentDI, err := fs.image.CreateNode(parentDir.inode.ino, name, mode, uid, gid, opts.DevMajor, opts.DevMinor, now)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	ino := fs.registerInodeLocked(di)
+	if ft == linux.S_IFSOCK {
+		ino.endpoint = opts.Endpoint
+	}
+	child := fs.newDentry(ino)
+	fs.insertChildLocked(parentDir, name, child)
+	fs.evictDentriesLocked(child, &drops.dentries)
+	parentDir.inode.applyDiskMeta(parentDI)
+	fs.mu.Unlock()
+
+	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.InodeEvent, false)
+	return nil
+}
+
+// SymlinkAt implements vfs.FilesystemImpl.SymlinkAt.
+func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, target string) error {
+	if fs.readOnly {
+		return linuxerr.EROFS
+	}
+	drops := deferredDrops{ctx: ctx}
+	defer drops.release()
+
+	fs.mu.Lock()
+	parentDir, name, err := fs.prepareCreateLocked(ctx, rp, &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	defer rp.Mount().EndWrite()
+
+	creds := rp.Credentials()
+	now := fs.now()
+	uid, gid, _ := initOwnerAndMode(parentDir.inode, creds, 0777, false /* isDir */)
+	di, parentDI, err := fs.image.CreateSymlink(parentDir.inode.ino, name, target, uid, gid, now)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	ino := fs.registerInodeLocked(di)
+	child := fs.newDentry(ino)
+	fs.insertChildLocked(parentDir, name, child)
+	fs.evictDentriesLocked(child, &drops.dentries)
+	parentDir.inode.applyDiskMeta(parentDI)
+	fs.mu.Unlock()
+
+	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.InodeEvent, false)
+	return nil
+}
+
+// LinkAt implements vfs.FilesystemImpl.LinkAt.
+func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.VirtualDentry) error {
+	if fs.readOnly {
+		return linuxerr.EROFS
+	}
+	if rp.Mount() != vd.Mount() {
+		return linuxerr.EXDEV
+	}
+	targetD := vd.Dentry().Impl().(*dentry)
+	if targetD.inode.isDir() {
+		return linuxerr.EPERM
+	}
+	targetD.inode.mu.Lock()
+	targetMode := linux.FileMode(targetD.inode.mode)
+	targetUID := auth.KUID(targetD.inode.uid)
+	targetGID := auth.KGID(targetD.inode.gid)
+	targetD.inode.mu.Unlock()
+	linkCreds := auth.CredentialsFromContext(ctx)
+	if linkCreds == nil {
+		linkCreds = rp.Credentials()
+	}
+	if err := vfs.MayLink(linkCreds, targetMode, nil, targetUID, targetGID); err != nil {
+		return err
+	}
+
+	drops := deferredDrops{ctx: ctx}
+	defer drops.release()
+
+	fs.mu.Lock()
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	drops.dentries = append(drops.dentries, parentDir)
+
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	targetD.inode.mu.Lock()
+	unlinked := targetD.inode.unlinked || targetD.inode.nlink == 0
+	targetD.inode.mu.Unlock()
+	if unlinked {
+		fs.mu.Unlock()
+		return linuxerr.ENOENT
+	}
+
+	name := rp.Component()
+	if name == "." || name == ".." {
+		fs.mu.Unlock()
+		return linuxerr.EEXIST
+	}
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	defer rp.Mount().EndWrite()
+
+	parentDI, targetDI, err := fs.image.Link(parentDir.inode.ino, name, targetD.inode.ino, fs.now())
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	targetD.inode.IncRef()
+	newChild := fs.newDentry(targetD.inode)
+	fs.insertChildLocked(parentDir, name, newChild)
+	fs.evictDentriesLocked(newChild, &drops.dentries)
+	targetD.inode.applyDiskMeta(targetDI)
+	parentDir.inode.applyDiskMeta(parentDI)
+	fs.mu.Unlock()
+
+	targetD.inode.watches.Notify(ctx, "", linux.IN_ATTRIB, 0, vfs.InodeEvent, false)
+	parentDir.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.InodeEvent, false)
+	return nil
+}
+
+// UnlinkAt implements vfs.FilesystemImpl.UnlinkAt.
+func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error {
+	if fs.readOnly {
+		return linuxerr.EROFS
+	}
+	drops := deferredDrops{ctx: ctx}
+	defer drops.release()
+
+	fs.mu.Lock()
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	drops.dentries = append(drops.dentries, parentDir)
+
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	name := rp.Component()
+	if name == "." || name == ".." {
+		fs.mu.Unlock()
+		return linuxerr.EISDIR
+	}
+	child, err := fs.lookupLocked(parentDir, name, &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	drops.dentries = append(drops.dentries, child)
+
+	if err := checkDeleteSticky(rp.Credentials(), parentDir.inode, child.inode); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	if child.inode.isDir() {
+		fs.mu.Unlock()
+		return linuxerr.EISDIR
+	}
+	if rp.MustBeDir() {
+		fs.mu.Unlock()
+		return linuxerr.ENOTDIR
+	}
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	defer rp.Mount().EndWrite()
+
+	vfsObj := rp.VirtualFilesystem()
+	mntns := vfs.MountNamespaceFromContext(ctx)
+	defer mntns.DecRef(ctx)
+	if err := vfsObj.PrepareDeleteDentry(mntns, &child.vfsd); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+
+	// Defer on-disk inode free to child.inode.DecRef when last reference closes.
+	now := fs.now()
+	_, remLinks, parentDI, err := fs.image.Unlink(parentDir.inode.ino, name, false /* freeIfZero */, now)
+	if err != nil {
+		vfsObj.AbortDeleteDentry(&child.vfsd)
+		fs.mu.Unlock()
+		return err
+	}
+
+	delete(parentDir.childMap, name)
+	fs.lruRemoveLocked(child)
+	drops.dentries = append(drops.dentries, child) // drop tree ref outside fs.mu
+	child.inode.mu.Lock()
+	child.inode.nlink = remLinks
+	child.inode.ctime = now
+	if remLinks == 0 {
+		child.inode.unlinked = true
+	}
+	child.inode.mu.Unlock()
+	parentDir.inode.applyDiskMeta(parentDI)
+	drops.refs = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
+	fs.mu.Unlock()
+
+	vfs.InotifyRemoveChild(ctx, &child.inode.watches, &parentDir.inode.watches, name)
+	return nil
+}
+
+// RmdirAt implements vfs.FilesystemImpl.RmdirAt.
+func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error {
+	if fs.readOnly {
+		return linuxerr.EROFS
+	}
+	drops := deferredDrops{ctx: ctx}
+	defer drops.release()
+
+	fs.mu.Lock()
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	drops.dentries = append(drops.dentries, parentDir)
+
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	name := rp.Component()
+	if name == "." {
+		fs.mu.Unlock()
+		return linuxerr.EINVAL
+	}
+	if name == ".." {
+		fs.mu.Unlock()
+		return linuxerr.ENOTEMPTY
+	}
+	child, err := fs.lookupLocked(parentDir, name, &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	drops.dentries = append(drops.dentries, child)
+
+	if err := checkDeleteSticky(rp.Credentials(), parentDir.inode, child.inode); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	if !child.inode.isDir() {
+		fs.mu.Unlock()
+		return linuxerr.ENOTDIR
+	}
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	defer rp.Mount().EndWrite()
+
+	vfsObj := rp.VirtualFilesystem()
+	mntns := vfs.MountNamespaceFromContext(ctx)
+	defer mntns.DecRef(ctx)
+	if err := vfsObj.PrepareDeleteDentry(mntns, &child.vfsd); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+
+	now := fs.now()
+	_, parentDI, err := fs.image.RemoveDir(parentDir.inode.ino, name, false /* freeIfZero */, now)
+	if err != nil {
+		vfsObj.AbortDeleteDentry(&child.vfsd)
+		fs.mu.Unlock()
+		return err
+	}
+
+	delete(parentDir.childMap, name)
+	fs.lruRemoveLocked(child)
+	drops.dentries = append(drops.dentries, child) // drop tree ref outside fs.mu
+	child.inode.mu.Lock()
+	child.inode.nlink = 0
+	child.inode.ctime = now
+	child.inode.unlinked = true
+	child.inode.mu.Unlock()
+	parentDir.inode.applyDiskMeta(parentDI)
+	drops.refs = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
+	fs.mu.Unlock()
+
+	parentDir.inode.watches.Notify(ctx, name, linux.IN_DELETE|linux.IN_ISDIR, 0, vfs.InodeEvent, true)
+	return nil
+}
+
+// RenameAt implements vfs.FilesystemImpl.RenameAt.
+func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldParentVD vfs.VirtualDentry, oldName string, opts vfs.RenameOptions) error {
+	if fs.readOnly {
+		return linuxerr.EROFS
+	}
+	if opts.Flags&^(linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE) != 0 {
+		return linuxerr.EINVAL
+	}
+	if opts.Flags&(linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE) == linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE {
+		return linuxerr.EINVAL
+	}
+	exchange := opts.Flags&linux.RENAME_EXCHANGE != 0
+	if rp.Mount() != oldParentVD.Mount() {
+		return linuxerr.EXDEV
+	}
+
+	drops := deferredDrops{ctx: ctx}
+	defer drops.release()
+
+	fs.mu.Lock()
+	newParentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry), &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	drops.dentries = append(drops.dentries, newParentDir)
+
+	newName := rp.Component()
+	if len(newName) > ext4.MaxNameLen {
+		fs.mu.Unlock()
+		return linuxerr.ENAMETOOLONG
+	}
+	if oldName == "." || oldName == ".." || newName == "." || newName == ".." {
+		fs.mu.Unlock()
+		if opts.Flags&linux.RENAME_NOREPLACE != 0 {
+			return linuxerr.EEXIST
+		}
+		return linuxerr.EBUSY
+	}
+	oldParentDir := oldParentVD.Dentry().Impl().(*dentry)
+	if err := oldParentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	if err := newParentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+
+	src, err := fs.lookupLocked(oldParentDir, oldName, &drops.dentries, &drops.inodes)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	drops.dentries = append(drops.dentries, src)
+
+	if err := checkDeleteSticky(rp.Credentials(), oldParentDir.inode, src.inode); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	if opts.MustBeDir && !src.inode.isDir() {
+		fs.mu.Unlock()
+		return linuxerr.ENOTDIR
+	}
+	if src.inode.isDir() && genericIsAncestorDentry(fs, src, newParentDir) {
+		fs.mu.Unlock()
+		return linuxerr.EINVAL
+	}
+
+	var dst *dentry
+	if existing, err := fs.lookupLocked(newParentDir, newName, &drops.dentries, &drops.inodes); err == nil {
+		dst = existing
+		drops.dentries = append(drops.dentries, dst)
+		if opts.Flags&linux.RENAME_NOREPLACE != 0 {
+			fs.mu.Unlock()
+			return linuxerr.EEXIST
+		}
+		if err := checkDeleteSticky(rp.Credentials(), newParentDir.inode, dst.inode); err != nil {
+			fs.mu.Unlock()
+			return err
+		}
+		if exchange {
+			if dst.inode.isDir() && genericIsAncestorDentry(fs, dst, oldParentDir) {
+				fs.mu.Unlock()
+				return linuxerr.EINVAL
+			}
+			if rp.MustBeDir() && !dst.inode.isDir() {
+				fs.mu.Unlock()
+				return linuxerr.ENOTDIR
+			}
+		} else if rp.MustBeDir() && !dst.inode.isDir() {
+			fs.mu.Unlock()
+			return linuxerr.ENOTDIR
+		}
+		if dst.inode == src.inode {
+			fs.mu.Unlock()
+			return nil
+		}
+	} else if !linuxerr.Equals(linuxerr.ENOENT, err) {
+		fs.mu.Unlock()
+		return err
+	} else if exchange {
+		fs.mu.Unlock()
+		return linuxerr.ENOENT
+	} else if rp.MustBeDir() && !src.inode.isDir() {
+		fs.mu.Unlock()
+		return linuxerr.ENOTDIR
+	}
+
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	defer rp.Mount().EndWrite()
+
+	vfsObj := rp.VirtualFilesystem()
+	mntns := vfs.MountNamespaceFromContext(ctx)
+	defer mntns.DecRef(ctx)
+	var dstVFSD *vfs.Dentry
+	if dst != nil {
+		dstVFSD = &dst.vfsd
+	}
+	handle, err := vfsObj.PrepareRenameDentry(mntns, &src.vfsd, dstVFSD)
+	if err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+
+	if exchange {
+		if err := fs.image.Exchange(oldParentDir.inode.ino, oldName, newParentDir.inode.ino, newName, fs.now()); err != nil {
+			vfsObj.AbortRenameDentry(&handle, &src.vfsd, dstVFSD)
+			fs.mu.Unlock()
+			return err
+		}
+		vfsObj.RenameBegin(&handle)
+		if oldParentDir.childMap == nil {
+			oldParentDir.childMap = make(map[string]*dentry)
+		}
+		if newParentDir.childMap == nil {
+			newParentDir.childMap = make(map[string]*dentry)
+		}
+		genericSetParentAndName(fs, src, newParentDir, newName)
+		genericSetParentAndName(fs, dst, oldParentDir, oldName)
+		newParentDir.childMap[newName] = src
+		oldParentDir.childMap[oldName] = dst
+		fs.lruTouchLocked(src)
+		fs.lruTouchLocked(dst)
+		oldParentDir.inode.refreshNonDataFromDisk()
+		if newParentDir != oldParentDir {
+			newParentDir.inode.refreshNonDataFromDisk()
+		}
+		src.inode.refreshNonDataFromDisk()
+		dst.inode.refreshNonDataFromDisk()
+		vfsObj.CommitRenameExchangeDentry(&handle, &src.vfsd, dstVFSD)
+		fs.mu.Unlock()
+
+		vfs.InotifyRename(ctx, &src.inode.watches, &oldParentDir.inode.watches, &newParentDir.inode.watches, oldName, newName, src.inode.isDir())
+		vfs.InotifyRename(ctx, &dst.inode.watches, &newParentDir.inode.watches, &oldParentDir.inode.watches, newName, oldName, dst.inode.isDir())
+		return nil
+	}
+
+	_, replacedZero, err := fs.image.Rename(oldParentDir.inode.ino, oldName, newParentDir.inode.ino, newName, false /* freeReplacedIfZero */, fs.now())
+	if err != nil {
+		vfsObj.AbortRenameDentry(&handle, &src.vfsd, dstVFSD)
+		fs.mu.Unlock()
+		return err
+	}
+
+	vfsObj.RenameBegin(&handle)
+	delete(oldParentDir.childMap, oldName)
+	if dst != nil {
+		delete(newParentDir.childMap, newName)
+		fs.lruRemoveLocked(dst)
+		drops.dentries = append(drops.dentries, dst)
+		dst.inode.mu.Lock()
+		if replacedZero {
+			dst.inode.nlink = 0
+			dst.inode.unlinked = true
+		} else if dst.inode.nlink > 0 {
+			dst.inode.nlink--
+		}
+		dst.inode.mu.Unlock()
+	}
+	if newParentDir.childMap == nil {
+		newParentDir.childMap = make(map[string]*dentry)
+	}
+	if newParentDir != oldParentDir {
+		newParentDir.IncRef()
+		drops.dentries = append(drops.dentries, oldParentDir)
+	}
+	genericSetParentAndName(fs, src, newParentDir, newName)
+	newParentDir.childMap[newName] = src
+	fs.lruTouchLocked(src)
+	oldParentDir.inode.refreshNonDataFromDisk()
+	if newParentDir != oldParentDir {
+		newParentDir.inode.refreshNonDataFromDisk()
+	}
+	src.inode.refreshNonDataFromDisk()
+	drops.refs = vfsObj.CommitRenameReplaceDentry(ctx, &handle, &src.vfsd, dstVFSD)
+	fs.mu.Unlock()
+
+	vfs.InotifyRename(ctx, &src.inode.watches, &oldParentDir.inode.watches, &newParentDir.inode.watches, oldName, newName, src.inode.isDir())
+	return nil
+}
