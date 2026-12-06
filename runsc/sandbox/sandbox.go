@@ -1162,7 +1162,24 @@ func sentryGODEBUG(conf *config.Config) []string {
 	} else if conf.ProfileHeapRate != 0 {
 		godebug = append(godebug, "memprofilerate="+strconv.Itoa(conf.ProfileHeapRate))
 	}
+	if conf.GCTrace > 0 {
+		godebug = append(godebug, fmt.Sprintf("gctrace=%d", conf.GCTrace))
+	}
 	return godebug
+}
+
+// configurePanicLog donates --panic-log-fd (owned by donations) and returns it
+// for initial cmd.Stderr before boot dups --panic-log-fd onto FD 2.
+func configurePanicLog(donations *donation.Agency, conf *config.Config, lfOpts *specutils.LogFileOpts) (*os.File, error) {
+	if conf.PanicLog == "" {
+		return nil, nil
+	}
+	f, err := specutils.OpenDebugLogFile(conf.PanicLog, lfOpts)
+	if err != nil {
+		return nil, err
+	}
+	donations.DonateAndClose("panic-log-fd", f)
+	return f, nil
 }
 
 // sentryExeFD is the FD at which the prewarmer inherits the Sentry binary.
@@ -1226,7 +1243,8 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		}
 	}
 	lfOpts.Command = "panic"
-	if err := donations.DonateDebugLogFile("panic-log-fd", conf.PanicLog, lfOpts); err != nil {
+	panicLogStderr, err := configurePanicLog(&donations, conf, lfOpts)
+	if err != nil {
 		return fmt.Errorf("donating panic log file: %w", err)
 	}
 	covFilename := conf.CoverageReport
@@ -1600,6 +1618,9 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 		}
+	}
+	if panicLogStderr != nil {
+		cmd.Stderr = panicLogStderr
 	}
 	if err := s.configureStdios(conf, stdios[:]); err != nil {
 		return fmt.Errorf("configuring stdios: %w", err)
