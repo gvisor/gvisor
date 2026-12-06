@@ -18,6 +18,7 @@ go_library(
         "//runsc:__subpackages__",
     ],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/abi/tpu",
         "//pkg/coretag",
         "//pkg/cpuid",
@@ -56,9 +57,13 @@ go_library(
 go_test(
     name = "sentrycmd_test",
     size = "small",
-    srcs = ["chroot_test.go"],
+    srcs = [
+        "boot_test.go",
+        "chroot_test.go",
+    ],
     embed = [":sentrycmd"],
     deps = [
+        "//pkg/abi/linux",
         "//runsc/config",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
