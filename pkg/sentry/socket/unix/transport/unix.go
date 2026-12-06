@@ -100,6 +100,10 @@ type ControlMessages struct {
 
 	// Credentials is a control message containing Unix credentials.
 	Credentials CredentialsControlMessage
+
+	// NetlinkGroup is the number (not the bitmask) of the multicast group
+	// that a netlink message is sent to, or 0 for a unicast netlink message.
+	NetlinkGroup uint32
 }
 
 // Empty returns true iff the ControlMessages does not contain either
@@ -108,13 +112,12 @@ func (c *ControlMessages) Empty() bool {
 	return c.Rights == nil && c.Credentials == nil
 }
 
-// Clone clones both the credentials and the rights.
+// Clone returns a copy of c. The copy holds its own reference to the rights.
 func (c *ControlMessages) Clone() ControlMessages {
-	cm := ControlMessages{}
+	cm := *c
 	if c.Rights != nil {
 		cm.Rights = c.Rights.Clone()
 	}
-	cm.Credentials = c.Credentials
 	return cm
 }
 

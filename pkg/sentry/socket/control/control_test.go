@@ -78,3 +78,17 @@ func TestParseRightsNegativeLength(t *testing.T) {
 	}
 
 }
+
+// TestPackControlMessagesNoAllocs checks that PackControlMessages does not
+// allocate when there is no control message to pack.
+func TestPackControlMessagesNoAllocs(t *testing.T) {
+	buf := make([]byte, 0, 64)
+	var cmsgs socket.ControlMessages
+	allocs := testing.AllocsPerRun(100, func() {
+		// PackControlMessages does not use the task if cmsgs is empty.
+		buf = PackControlMessages(nil, cmsgs, buf[:0])
+	})
+	if allocs != 0 {
+		t.Errorf("PackControlMessages allocated %v times per call, want 0", allocs)
+	}
+}

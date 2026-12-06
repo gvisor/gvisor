@@ -298,6 +298,31 @@ func PackIPv6PacketInfo(t *kernel.Task, packetInfo *linux.ControlMessageIPv6Pack
 	)
 }
 
+// PackNetlinkPacketInfo packs a NETLINK_PKTINFO socket control message.
+//
+// If the unused capacity of buf is smaller than a control message header,
+// PackNetlinkPacketInfo writes nothing. Otherwise, as in Linux, it writes as
+// much of the control message as fits, and sets cmsg_len to the number of
+// bytes that it writes. It then extends buf over the alignment padding, up to
+// the capacity of buf, and sets the padding to zero. Linux leaves the padding
+// unchanged instead.
+func PackNetlinkPacketInfo(t *kernel.Task, packetInfo linux.ControlMessageNetlinkPacketInfo, buf []byte) []byte {
+	start := len(buf)
+	if cap(buf)-start < linux.SizeOfControlMessageHeader {
+		return buf
+	}
+	var data [linux.SizeOfControlMessageNetlinkPacketInfo]byte
+	packetInfo.MarshalBytes(data[:])
+	length := min(linux.SizeOfControlMessageHeader+len(data), cap(buf)-start)
+	buf = putUint64(buf, uint64(length))
+	buf = putUint32(buf, linux.SOL_NETLINK)
+	buf = putUint32(buf, linux.NETLINK_PKTINFO)
+	copy(buf[len(buf):start+length], data[:])
+	buf = buf[:min(start+cmsgSpace(t, len(data)), cap(buf))]
+	clear(buf[start+length:])
+	return buf
+}
+
 // PackOriginalDstAddress packs an IP_RECVORIGINALDSTADDR socket control message.
 func PackOriginalDstAddress(t *kernel.Task, originalDstAddress linux.SockAddr, buf []byte) []byte {
 	var level uint32
@@ -359,12 +384,17 @@ func PackControlMessages(t *kernel.Task, cmsgs socket.ControlMessages, buf []byt
 		buf = PackHopLimit(t, cmsgs.IP.HopLimit, buf)
 	}
 
+	// Copy each packet info to a local variable. If this function takes the
+	// address of a field of cmsgs, all of cmsgs moves to the heap on every
+	// call.
 	if cmsgs.IP.HasIPPacketInfo {
-		buf = PackIPPacketInfo(t, &cmsgs.IP.PacketInfo, buf)
+		packetInfo := cmsgs.IP.PacketInfo
+		buf = PackIPPacketInfo(t, &packetInfo, buf)
 	}
 
 	if cmsgs.IP.HasIPv6PacketInfo {
-		buf = PackIPv6PacketInfo(t, &cmsgs.IP.IPv6PacketInfo, buf)
+		packetInfo := cmsgs.IP.IPv6PacketInfo
+		buf = PackIPv6PacketInfo(t, &packetInfo, buf)
 	}
 
 	if cmsgs.IP.OriginalDstAddress != nil {
@@ -373,6 +403,10 @@ func PackControlMessages(t *kernel.Task, cmsgs socket.ControlMessages, buf []byt
 
 	if cmsgs.IP.SockErr != nil {
 		buf = PackSockExtendedErr(t, cmsgs.IP.SockErr, buf)
+	}
+
+	if cmsgs.Netlink.HasPacketInfo {
+		buf = PackNetlinkPacketInfo(t, cmsgs.Netlink.PacketInfo, buf)
 	}
 
 	return buf
@@ -426,6 +460,10 @@ func CmsgsSpace(t *kernel.Task, cmsgs socket.ControlMessages) int {
 
 	if cmsgs.IP.SockErr != nil {
 		space += cmsgSpace(t, cmsgs.IP.SockErr.SizeBytes())
+	}
+
+	if cmsgs.Netlink.HasPacketInfo {
+		space += cmsgSpace(t, linux.SizeOfControlMessageNetlinkPacketInfo)
 	}
 
 	return space

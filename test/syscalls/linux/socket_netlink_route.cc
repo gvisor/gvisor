@@ -48,6 +48,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -71,6 +72,7 @@
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 #include "test/util/timer_util.h"
 
 // Tests for NETLINK_ROUTE sockets.
@@ -5922,6 +5924,1038 @@ TEST(NetlinkRouteTest, LinkMulticastGroupNoSelfBroadcast) {
         /*expect_nlmsgerr=*/false));
   }
   EXPECT_TRUE(got_broadcast) << "Did not get the broadcast.";
+}
+
+// PktInfoDatagram describes a received netlink datagram.
+struct PktInfoDatagram {
+  // types are the types of the netlink messages in the datagram.
+  std::vector<uint16_t> types;
+
+  // group is the group of the NETLINK_PKTINFO control message of the
+  // datagram, if the datagram has one.
+  std::optional<uint32_t> group;
+};
+
+// RecvPktInfoDatagram waits up to timeout_ms for a datagram on fd and receives
+// it with the recvmsg flags. It fails if the datagram or its control data is
+// truncated, or if the control data is neither empty nor one NETLINK_PKTINFO
+// control message.
+PosixErrorOr<PktInfoDatagram> RecvPktInfoDatagram(const FileDescriptor& fd,
+                                                  int timeout_ms,
+                                                  int flags = 0) {
+  struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
+  const int ready = RetryEINTR(poll)(&pfd, 1, timeout_ms);
+  if (ready < 0) {
+    return PosixError(errno, "poll");
+  }
+  if (ready == 0) {
+    return PosixError(ETIMEDOUT, "no datagram");
+  }
+
+  std::vector<char> buf(32 * 1024);
+  struct iovec iov = {
+      .iov_base = buf.data(),
+      .iov_len = buf.size(),
+  };
+  char control[CMSG_SPACE(sizeof(struct nl_pktinfo))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+
+  int len = RetryEINTR(recvmsg)(fd.get(), &msg, flags);
+  if (len < 0) {
+    return PosixError(errno, "recvmsg");
+  }
+  if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+    return PosixError(EMSGSIZE, "datagram or control message truncated");
+  }
+
+  PktInfoDatagram d;
+  if (msg.msg_controllen != 0) {
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    if (cmsg == nullptr || cmsg->cmsg_level != SOL_NETLINK ||
+        cmsg->cmsg_type != NETLINK_PKTINFO ||
+        cmsg->cmsg_len != CMSG_LEN(sizeof(struct nl_pktinfo)) ||
+        CMSG_NXTHDR(&msg, cmsg) != nullptr) {
+      return PosixError(EINVAL, "control data is not one NETLINK_PKTINFO");
+    }
+    struct nl_pktinfo info;
+    memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
+    d.group = info.group;
+  }
+
+  for (struct nlmsghdr* hdr = reinterpret_cast<struct nlmsghdr*>(buf.data());
+       NLMSG_OK(hdr, len); hdr = NLMSG_NEXT(hdr, len)) {
+    d.types.push_back(hdr->nlmsg_type);
+  }
+  return d;
+}
+
+// SendGetLinkToGroups sends an RTM_GETLINK request for the loopback interface
+// on fd to the kernel and to the multicast groups in the nl_groups bitmask.
+PosixError SendGetLinkToGroups(const FileDescriptor& fd, uint32_t nl_groups) {
+  ASSIGN_OR_RETURN_ERRNO(const Link lo, LoopbackLink());
+  struct request {
+    struct nlmsghdr hdr;
+    struct ifinfomsg ifm;
+  };
+  struct request req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_GETLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST;
+  req.hdr.nlmsg_seq = kSeq;
+  req.ifm.ifi_family = AF_UNSPEC;
+  req.ifm.ifi_index = lo.index;
+  struct sockaddr_nl dst_addr = {
+      .nl_family = AF_NETLINK,
+      .nl_pid = 0,
+      .nl_groups = nl_groups,
+  };
+  RETURN_ERROR_IF_SYSCALL_FAIL(sendto(fd.get(), &req, sizeof(req), 0,
+                                      AsSockAddr(&dst_addr), sizeof(dst_addr)));
+  return NoError();
+}
+
+// With NETLINK_PKTINFO enabled, each multicast notification carries a
+// NETLINK_PKTINFO control message with the number, not the bitmask, of the
+// group that the notification is sent to. A socket without NETLINK_PKTINFO
+// receives the same notifications without a control message.
+TEST_P(NetlinkRouteIpInvariantTest, PktInfoAddressMulticast) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const int family = GetParam();
+  const bool v4 = family == AF_INET;
+  const uint32_t addr_group = v4 ? RTNLGRP_IPV4_IFADDR : RTNLGRP_IPV6_IFADDR;
+  const uint32_t route_group = v4 ? RTNLGRP_IPV4_ROUTE : RTNLGRP_IPV6_ROUTE;
+  const int prefixlen = v4 ? 24 : 64;
+  std::string addr(v4 ? sizeof(in_addr) : sizeof(in6_addr), '\0');
+  ASSERT_EQ(inet_pton(family, v4 ? "10.0.2.1" : "2001:db8:2::1", addr.data()),
+            1);
+
+  // Both sockets are members of addr_group and route_group. Only pktinfo_fd
+  // enables NETLINK_PKTINFO.
+  FileDescriptor pktinfo_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  FileDescriptor plain_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  for (const FileDescriptor* fd : {&pktinfo_fd, &plain_fd}) {
+    for (const uint32_t group : {addr_group, route_group}) {
+      ASSERT_THAT(setsockopt(fd->get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                             &group, sizeof(group)),
+                  SyscallSucceeds());
+    }
+  }
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(pktinfo_fd.get(), SOL_NETLINK, NETLINK_PKTINFO,
+                         &kEnable, sizeof(kEnable)),
+              SyscallSucceeds());
+
+  FileDescriptor control_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(control_fd, lo.index, family, prefixlen,
+                                   addr.data(), addr.size()));
+  auto cleanup = Cleanup([&] {
+    EXPECT_NO_ERRNO(LinkDelLocalAddr(control_fd, lo.index, family, prefixlen,
+                                     addr.data(), addr.size()));
+  });
+
+  // Adding the address sends an RTM_NEWADDR to addr_group, and an RTM_NEWROUTE
+  // for its prefix route to route_group.
+  constexpr int kPollTimeoutMs = 1000;
+  for (const FileDescriptor* fd : {&pktinfo_fd, &plain_fd}) {
+    const bool pktinfo = fd == &pktinfo_fd;
+    const std::optional<uint32_t> want_addr_group =
+        pktinfo ? std::optional<uint32_t>(addr_group) : std::nullopt;
+    const std::optional<uint32_t> want_route_group =
+        pktinfo ? std::optional<uint32_t>(route_group) : std::nullopt;
+    bool got_addr = false;
+    bool got_route = false;
+    while (!got_addr || !got_route) {
+      const PktInfoDatagram d =
+          ASSERT_NO_ERRNO_AND_VALUE(RecvPktInfoDatagram(*fd, kPollTimeoutMs));
+      for (const uint16_t type : d.types) {
+        if (type == RTM_NEWADDR) {
+          EXPECT_EQ(d.group, want_addr_group);
+          got_addr = true;
+        } else if (type == RTM_NEWROUTE) {
+          EXPECT_EQ(d.group, want_route_group);
+          got_route = true;
+        }
+      }
+    }
+  }
+}
+
+// Link notifications carry a NETLINK_PKTINFO control message with
+// RTNLGRP_LINK, both for a changed link (RTM_NEWLINK) and for a deleted link
+// (RTM_DELLINK).
+TEST(NetlinkRouteTest, PktInfoLinkMulticast) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  // Running the test in an ephemeral netns allows it to not interfere with
+  // other tests that also want to create veth pairs with the same names.
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  FileDescriptor control_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  VethRequest veth_req = GetVethRequest(kSeq, "veth1", "veth2");
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(control_fd, kSeq, &veth_req,
+                                           veth_req.hdr.nlmsg_len));
+  const int veth1 = if_nametoindex("veth1");
+  ASSERT_NE(veth1, 0);
+
+  // fd joins RTNLGRP_LINK after the veth pair is created, so that it does not
+  // receive the notifications for the creation.
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(netlinkRouteSocketInLinkGroup());
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+
+  // Waits for a datagram that contains a message of type want_type. Each
+  // datagram must carry RTNLGRP_LINK.
+  constexpr int kPollTimeoutMs = 1000;
+  auto expect_link_event = [&](uint16_t want_type) {
+    bool got = false;
+    while (!got) {
+      const PktInfoDatagram d =
+          ASSERT_NO_ERRNO_AND_VALUE(RecvPktInfoDatagram(fd, kPollTimeoutMs));
+      EXPECT_EQ(d.group, std::optional<uint32_t>(RTNLGRP_LINK));
+      for (const uint16_t type : d.types) {
+        if (type == want_type) {
+          got = true;
+        }
+      }
+    }
+  };
+
+  // Bringing the loopback interface up sends an RTM_NEWLINK. It is down in a
+  // new network namespace.
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  ASSERT_EQ(lo.flags & IFF_UP, 0);
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+  expect_link_event(RTM_NEWLINK);
+
+  // Deleting veth1 sends an RTM_DELLINK.
+  struct request {
+    struct nlmsghdr hdr;
+    struct ifinfomsg ifm;
+  };
+  struct request del_req = {};
+  del_req.hdr.nlmsg_len = sizeof(del_req);
+  del_req.hdr.nlmsg_type = RTM_DELLINK;
+  del_req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  del_req.hdr.nlmsg_seq = kSeq + 1;
+  del_req.ifm.ifi_family = AF_UNSPEC;
+  del_req.ifm.ifi_index = veth1;
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(control_fd, kSeq + 1, &del_req,
+                                           sizeof(del_req)));
+  expect_link_event(RTM_DELLINK);
+}
+
+// A message that userspace sends to a multicast group carries a NETLINK_PKTINFO
+// control message with the number of the group, followed by the
+// SCM_CREDENTIALS control message.
+TEST(NetlinkRouteTest, PktInfoUserToUserMulticast) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  // The number of this group (5) is different from its bitmask (0x10).
+  constexpr int kGroup = RTNLGRP_IPV4_IFADDR;
+
+  FileDescriptor recv_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &kGroup, sizeof(kGroup)),
+              SyscallSucceeds());
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_SOCKET, SO_PASSCRED, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+
+  FileDescriptor send_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const uint32_t send_port =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkPortID(send_fd.get()));
+
+  // Send an RTM_GETLINK request to the kernel and to kGroup.
+  ASSERT_NO_ERRNO(SendGetLinkToGroups(send_fd, RTMGRP_IPV4_IFADDR));
+
+  constexpr int kPollTimeoutMs = 1000;
+  struct pollfd pfd = {.fd = recv_fd.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kPollTimeoutMs),
+              SyscallSucceedsWithValue(1))
+      << "the member of kGroup did not receive the message";
+
+  std::vector<char> buf(4096);
+  struct iovec iov = {
+      .iov_base = buf.data(),
+      .iov_len = buf.size(),
+  };
+  char control[CMSG_SPACE(sizeof(struct nl_pktinfo)) +
+               CMSG_SPACE(sizeof(struct ucred))] = {};
+  struct sockaddr_nl from_addr = {};
+  struct msghdr msg = {};
+  msg.msg_name = &from_addr;
+  msg.msg_namelen = sizeof(from_addr);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+
+  int len;
+  ASSERT_THAT(len = RetryEINTR(recvmsg)(recv_fd.get(), &msg, 0),
+              SyscallSucceeds());
+  ASSERT_EQ(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC), 0);
+  const struct nlmsghdr* hdr = reinterpret_cast<struct nlmsghdr*>(buf.data());
+  ASSERT_TRUE(NLMSG_OK(hdr, len));
+  EXPECT_EQ(hdr->nlmsg_type, RTM_GETLINK);
+  EXPECT_EQ(from_addr.nl_pid, send_port);
+
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  ASSERT_NE(cmsg, nullptr);
+  EXPECT_EQ(cmsg->cmsg_level, SOL_NETLINK);
+  EXPECT_EQ(cmsg->cmsg_type, NETLINK_PKTINFO);
+  ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct nl_pktinfo)));
+  struct nl_pktinfo info;
+  memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
+  EXPECT_EQ(info.group, static_cast<uint32_t>(kGroup));
+
+  cmsg = CMSG_NXTHDR(&msg, cmsg);
+  ASSERT_NE(cmsg, nullptr);
+  EXPECT_EQ(cmsg->cmsg_level, SOL_SOCKET);
+  EXPECT_EQ(cmsg->cmsg_type, SCM_CREDENTIALS);
+  ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct ucred)));
+  struct ucred creds;
+  memcpy(&creds, CMSG_DATA(cmsg), sizeof(creds));
+  EXPECT_EQ(creds.pid, getpid());
+  EXPECT_EQ(CMSG_NXTHDR(&msg, cmsg), nullptr);
+}
+
+// MSG_PEEK returns the NETLINK_PKTINFO control message with the group of the
+// datagram, and a later recvmsg returns it again.
+TEST(NetlinkRouteTest, PktInfoPeek) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  constexpr int kGroup = RTNLGRP_IPV4_IFADDR;
+  FileDescriptor recv_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &kGroup, sizeof(kGroup)),
+              SyscallSucceeds());
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+
+  FileDescriptor send_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(SendGetLinkToGroups(send_fd, RTMGRP_IPV4_IFADDR));
+
+  constexpr int kPollTimeoutMs = 1000;
+  for (const int flags : {static_cast<int>(MSG_PEEK), 0}) {
+    SCOPED_TRACE(absl::StrFormat("flags = %#x", flags));
+    const PktInfoDatagram d = ASSERT_NO_ERRNO_AND_VALUE(
+        RecvPktInfoDatagram(recv_fd, kPollTimeoutMs, flags));
+    ASSERT_EQ(d.types.size(), 1u);
+    EXPECT_EQ(d.types[0], RTM_GETLINK);
+    EXPECT_EQ(d.group, std::optional<uint32_t>(kGroup));
+  }
+}
+
+// With NETLINK_PKTINFO enabled, each datagram of a dump response, including the
+// NLMSG_DONE datagram, carries a NETLINK_PKTINFO control message with group 0.
+TEST(NetlinkRouteTest, PktInfoUnicast) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+
+  struct request {
+    struct nlmsghdr hdr;
+    struct ifinfomsg ifm;
+  };
+
+  struct request req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_GETLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+  req.hdr.nlmsg_seq = kSeq;
+  req.ifm.ifi_family = AF_UNSPEC;
+  ASSERT_NO_ERRNO(NetlinkRequest(fd, &req, sizeof(req)));
+
+  constexpr int kPollTimeoutMs = 1000;
+  bool done = false;
+  while (!done) {
+    const PktInfoDatagram d =
+        ASSERT_NO_ERRNO_AND_VALUE(RecvPktInfoDatagram(fd, kPollTimeoutMs));
+    EXPECT_EQ(d.group, std::optional<uint32_t>(0));
+    for (const uint16_t type : d.types) {
+      ASSERT_NE(type, NLMSG_ERROR);
+      if (type == NLMSG_DONE) {
+        done = true;
+      }
+    }
+  }
+}
+
+// If the control buffer cannot hold the NETLINK_PKTINFO control message,
+// recvmsg sets MSG_CTRUNC. If the buffer holds a struct cmsghdr, recvmsg writes
+// as much of the control message as fits, and sets cmsg_len to the number of
+// bytes that it writes.
+TEST(NetlinkRouteTest, PktInfoControlTruncated) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+
+  constexpr size_t kLen = CMSG_LEN(sizeof(struct nl_pktinfo));
+  constexpr size_t kSpace = CMSG_SPACE(sizeof(struct nl_pktinfo));
+  struct Case {
+    bool with_name_and_control;
+    size_t controllen;
+  };
+  for (const Case& c : std::vector<Case>{
+           // Neither a name nor a control buffer.
+           {false, 0},
+           {true, 0},
+           {true, sizeof(struct cmsghdr) - 1},
+           {true, sizeof(struct cmsghdr)},
+           {true, kLen - 1},
+           {true, kLen},
+           {true, kLen + 1},
+           {true, kSpace - 1},
+           {true, kSpace},
+           {true, kSpace + 8},
+       }) {
+    SCOPED_TRACE(absl::StrFormat("with_name_and_control = %d, controllen = %d",
+                                 c.with_name_and_control, c.controllen));
+    // Each RTM_GETLINK request for the loopback interface gets one
+    // RTM_NEWLINK datagram in response.
+    ASSERT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+
+    std::vector<char> buf(32 * 1024);
+    struct iovec iov = {
+        .iov_base = buf.data(),
+        .iov_len = buf.size(),
+    };
+    // The control buffer starts filled with 0xff, so that the test can tell
+    // which bytes of the control message recvmsg writes. The group of a
+    // unicast reply is 0.
+    alignas(struct cmsghdr) unsigned char control[kSpace + 8];
+    memset(control, 0xff, sizeof(control));
+    struct sockaddr_nl from_addr = {};
+    struct msghdr msg = {};
+    if (c.with_name_and_control) {
+      msg.msg_name = &from_addr;
+      msg.msg_namelen = sizeof(from_addr);
+      msg.msg_control = control;
+    }
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_controllen = c.controllen;
+    ASSERT_THAT(RetryEINTR(recvmsg)(fd.get(), &msg, 0), SyscallSucceeds());
+    EXPECT_EQ(msg.msg_flags & MSG_TRUNC, 0);
+    EXPECT_EQ(msg.msg_flags & MSG_CTRUNC, c.controllen < kLen ? MSG_CTRUNC : 0);
+
+    // recvmsg writes no byte at or after msg_controllen.
+    for (size_t i = msg.msg_controllen; i < sizeof(control); i++) {
+      SCOPED_TRACE(absl::StrFormat("control[%d]", i));
+      EXPECT_EQ(control[i], 0xff);
+    }
+
+    // If the buffer holds a struct cmsghdr, recvmsg writes as much of the
+    // control message as fits. msg_controllen includes the padding after the
+    // control message, up to the end of the buffer.
+    if (c.controllen < sizeof(struct cmsghdr)) {
+      EXPECT_EQ(msg.msg_controllen, 0u);
+      continue;
+    }
+    EXPECT_EQ(msg.msg_controllen, std::min(c.controllen, kSpace));
+    struct cmsghdr cmsg;
+    memcpy(&cmsg, control, sizeof(cmsg));
+    EXPECT_EQ(cmsg.cmsg_level, SOL_NETLINK);
+    EXPECT_EQ(cmsg.cmsg_type, NETLINK_PKTINFO);
+    const size_t cmsg_len = std::min(c.controllen, kLen);
+    EXPECT_EQ(cmsg.cmsg_len, cmsg_len);
+    // The test does not check the padding from kLen to msg_controllen: Linux
+    // leaves it unchanged, and gVisor sets it to zero.
+    for (size_t i = sizeof(struct cmsghdr); i < kLen; i++) {
+      SCOPED_TRACE(absl::StrFormat("control[%d]", i));
+      EXPECT_EQ(control[i], i < cmsg_len ? 0 : 0xff);
+    }
+  }
+}
+
+// recvmsg without a control buffer sets MSG_CTRUNC only if SO_PASSCRED or
+// NETLINK_PKTINFO requests a control message, whether or not there is a name
+// buffer and whether or not the data buffer can hold the datagram.
+TEST(NetlinkRouteTest, CtruncWithoutControlBuffer) {
+  for (bool passcred : {false, true}) {
+    for (bool pktinfo : {false, true}) {
+      for (bool with_name : {false, true}) {
+        for (size_t iov_len : {0, 32 * 1024}) {
+          SCOPED_TRACE(absl::StrFormat(
+              "passcred = %d, pktinfo = %d, with_name = %d, iov_len = %d",
+              passcred, pktinfo, with_name, iov_len));
+          FileDescriptor fd =
+              ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+          const int enable_passcred = passcred;
+          ASSERT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_PASSCRED,
+                                 &enable_passcred, sizeof(enable_passcred)),
+                      SyscallSucceeds());
+          const int enable_pktinfo = pktinfo;
+          ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO,
+                                 &enable_pktinfo, sizeof(enable_pktinfo)),
+                      SyscallSucceeds());
+          ASSERT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+
+          std::vector<char> buf(iov_len);
+          struct iovec iov = {
+              .iov_base = buf.data(),
+              .iov_len = buf.size(),
+          };
+          struct sockaddr_nl from_addr = {};
+          struct msghdr msg = {};
+          if (with_name) {
+            msg.msg_name = &from_addr;
+            msg.msg_namelen = sizeof(from_addr);
+          }
+          msg.msg_iov = &iov;
+          msg.msg_iovlen = 1;
+          ASSERT_THAT(RetryEINTR(recvmsg)(fd.get(), &msg, 0),
+                      SyscallSucceeds());
+          EXPECT_EQ(msg.msg_flags & MSG_TRUNC, iov_len == 0 ? MSG_TRUNC : 0);
+          EXPECT_EQ(msg.msg_flags & MSG_CTRUNC,
+                    passcred || pktinfo ? MSG_CTRUNC : 0);
+          EXPECT_EQ(msg.msg_controllen, 0u);
+        }
+      }
+    }
+  }
+}
+
+// A recvmsg without a control buffer that blocks until a datagram arrives does
+// not set MSG_CTRUNC if neither SO_PASSCRED nor NETLINK_PKTINFO is enabled.
+// CtruncWithoutControlBuffer covers the other cases.
+TEST(NetlinkRouteTest, CtruncWithoutControlBufferBlocking) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const struct timeval kTimeout = {.tv_sec = 5};
+  ASSERT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &kTimeout,
+                         sizeof(kTimeout)),
+              SyscallSucceeds());
+
+  // The reply arrives while recvmsg blocks.
+  ScopedThread sender([&] {
+    absl::SleepFor(absl::Milliseconds(100));
+    EXPECT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+  });
+  std::vector<char> buf(32 * 1024);
+  struct iovec iov = {
+      .iov_base = buf.data(),
+      .iov_len = buf.size(),
+  };
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  ASSERT_THAT(RetryEINTR(recvmsg)(fd.get(), &msg, 0), SyscallSucceeds());
+  sender.Join();
+  EXPECT_EQ(msg.msg_flags & MSG_TRUNC, 0);
+  EXPECT_EQ(msg.msg_flags & MSG_CTRUNC, 0);
+}
+
+// PasscredDatagram describes a datagram that RecvPasscredDatagram received.
+struct PasscredDatagram {
+  int flags;
+  size_t controllen;
+
+  // creds holds the credentials of the SCM_CREDENTIALS control message, if
+  // the control data is one complete SCM_CREDENTIALS control message.
+  std::optional<struct ucred> creds;
+};
+
+// RecvPasscredDatagram waits up to 1 second for a datagram on fd and receives
+// it with the recvmsg flags. If with_control is false, it gives neither a name
+// nor a control buffer to recvmsg.
+PosixErrorOr<PasscredDatagram> RecvPasscredDatagram(const FileDescriptor& fd,
+                                                    bool with_control,
+                                                    int flags) {
+  struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
+  const int ready = RetryEINTR(poll)(&pfd, 1, 1000);
+  if (ready < 0) {
+    return PosixError(errno, "poll");
+  }
+  if (ready == 0) {
+    return PosixError(ETIMEDOUT, "no datagram");
+  }
+
+  std::vector<char> buf(32 * 1024);
+  struct iovec iov = {
+      .iov_base = buf.data(),
+      .iov_len = buf.size(),
+  };
+  char control[CMSG_SPACE(sizeof(struct ucred))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  if (with_control) {
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+  }
+  RETURN_ERROR_IF_SYSCALL_FAIL(RetryEINTR(recvmsg)(fd.get(), &msg, flags));
+
+  PasscredDatagram d = {
+      .flags = msg.msg_flags,
+      .controllen = msg.msg_controllen,
+  };
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  if (cmsg != nullptr && cmsg->cmsg_level == SOL_SOCKET &&
+      cmsg->cmsg_type == SCM_CREDENTIALS &&
+      cmsg->cmsg_len == CMSG_LEN(sizeof(struct ucred)) &&
+      CMSG_NXTHDR(&msg, cmsg) == nullptr) {
+    struct ucred creds;
+    memcpy(&creds, CMSG_DATA(cmsg), sizeof(creds));
+    d.creds = creds;
+  }
+  return d;
+}
+
+// recvmsg checks SO_PASSCRED when it receives a datagram, not when the
+// datagram is queued. A MSG_PEEK without SO_PASSCRED leaves the credentials of
+// the datagram for a later recvmsg.
+TEST(NetlinkRouteTest, PasscredCheckedAtRecv) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  constexpr int kEnable = 1;
+  constexpr int kDisable = 0;
+
+  // kernel_creds holds the credentials of a response that is received with
+  // the option.
+  std::optional<struct ucred> kernel_creds;
+  for (const bool with_control : {false, true}) {
+    SCOPED_TRACE(absl::StrFormat("with_control = %d", with_control));
+
+    // Queue a response, then enable the option.
+    ASSERT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+    ASSERT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_PASSCRED, &kEnable,
+                           sizeof(kEnable)),
+                SyscallSucceeds());
+    PasscredDatagram d =
+        ASSERT_NO_ERRNO_AND_VALUE(RecvPasscredDatagram(fd, with_control, 0));
+    if (with_control) {
+      EXPECT_EQ(d.flags & MSG_CTRUNC, 0);
+      ASSERT_TRUE(d.creds.has_value());
+      // The sender is the kernel, which is PID 0.
+      EXPECT_EQ(d.creds->pid, 0);
+      kernel_creds = d.creds;
+    } else {
+      EXPECT_EQ(d.flags & MSG_CTRUNC, MSG_CTRUNC);
+    }
+
+    // Queue a response, then disable the option.
+    ASSERT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+    ASSERT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_PASSCRED, &kDisable,
+                           sizeof(kDisable)),
+                SyscallSucceeds());
+    d = ASSERT_NO_ERRNO_AND_VALUE(RecvPasscredDatagram(fd, with_control, 0));
+    EXPECT_EQ(d.flags & MSG_CTRUNC, 0);
+    EXPECT_EQ(d.controllen, 0u);
+  }
+
+  // Peek at a response without the option, then receive it with the option.
+  ASSERT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+  for (const bool with_control : {false, true}) {
+    SCOPED_TRACE(absl::StrFormat("peek, with_control = %d", with_control));
+    const PasscredDatagram d = ASSERT_NO_ERRNO_AND_VALUE(
+        RecvPasscredDatagram(fd, with_control, MSG_PEEK));
+    EXPECT_EQ(d.flags & MSG_CTRUNC, 0);
+    EXPECT_EQ(d.controllen, 0u);
+  }
+  ASSERT_THAT(
+      setsockopt(fd.get(), SOL_SOCKET, SO_PASSCRED, &kEnable, sizeof(kEnable)),
+      SyscallSucceeds());
+  const PasscredDatagram d = ASSERT_NO_ERRNO_AND_VALUE(
+      RecvPasscredDatagram(fd, /*with_control=*/true, 0));
+  EXPECT_EQ(d.flags & MSG_CTRUNC, 0);
+  // The PID of the kernel (0) does not identify the credentials of the
+  // response, so compare all of the credentials.
+  ASSERT_TRUE(d.creds.has_value());
+  ASSERT_TRUE(kernel_creds.has_value());
+  EXPECT_EQ(d.creds->pid, kernel_creds->pid);
+  EXPECT_EQ(d.creds->uid, kernel_creds->uid);
+  EXPECT_EQ(d.creds->gid, kernel_creds->gid);
+}
+
+// If the control buffer cannot hold the NETLINK_PKTINFO control message of a
+// multicast datagram, recvmsg writes as much of the control message as fits,
+// including the first bytes of the group number.
+TEST(NetlinkRouteTest, PktInfoMulticastControlTruncated) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  constexpr int kGroup = RTNLGRP_IPV4_IFADDR;
+  FileDescriptor recv_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &kGroup, sizeof(kGroup)),
+              SyscallSucceeds());
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+  FileDescriptor send_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  constexpr size_t kLen = CMSG_LEN(sizeof(struct nl_pktinfo));
+  constexpr size_t kSpace = CMSG_SPACE(sizeof(struct nl_pktinfo));
+  const struct nl_pktinfo kInfo = {.group = kGroup};
+  unsigned char want[sizeof(kInfo)];
+  memcpy(want, &kInfo, sizeof(kInfo));
+  for (size_t controllen = sizeof(struct cmsghdr); controllen <= kSpace;
+       controllen++) {
+    SCOPED_TRACE(absl::StrFormat("controllen = %d", controllen));
+    ASSERT_NO_ERRNO(SendGetLinkToGroups(send_fd, RTMGRP_IPV4_IFADDR));
+    struct pollfd pfd = {.fd = recv_fd.get(), .events = POLLIN};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+
+    std::vector<char> buf(4096);
+    struct iovec iov = {
+        .iov_base = buf.data(),
+        .iov_len = buf.size(),
+    };
+    alignas(struct cmsghdr) unsigned char control[kSpace];
+    memset(control, 0xff, sizeof(control));
+    struct msghdr msg = {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = controllen;
+    ASSERT_THAT(RetryEINTR(recvmsg)(recv_fd.get(), &msg, 0), SyscallSucceeds());
+    EXPECT_EQ(msg.msg_flags & MSG_TRUNC, 0);
+    EXPECT_EQ(msg.msg_flags & MSG_CTRUNC, controllen < kLen ? MSG_CTRUNC : 0);
+    EXPECT_EQ(msg.msg_controllen, controllen);
+    struct cmsghdr cmsg;
+    memcpy(&cmsg, control, sizeof(cmsg));
+    EXPECT_EQ(cmsg.cmsg_level, SOL_NETLINK);
+    EXPECT_EQ(cmsg.cmsg_type, NETLINK_PKTINFO);
+    const size_t cmsg_len = std::min(controllen, kLen);
+    EXPECT_EQ(cmsg.cmsg_len, cmsg_len);
+    for (size_t i = sizeof(struct cmsghdr); i < kLen; i++) {
+      SCOPED_TRACE(absl::StrFormat("control[%d]", i));
+      EXPECT_EQ(control[i],
+                i < cmsg_len ? want[i - sizeof(struct cmsghdr)] : 0xff);
+    }
+  }
+}
+
+// With NETLINK_PKTINFO and SO_PASSCRED, the SCM_CREDENTIALS control message
+// follows the padding of the NETLINK_PKTINFO control message. If the control
+// buffer ends before the end of the SCM_CREDENTIALS header, recvmsg writes
+// only NETLINK_PKTINFO.
+TEST(NetlinkRouteTest, PktInfoAndPasscredControlTruncated) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      setsockopt(fd.get(), SOL_SOCKET, SO_PASSCRED, &kEnable, sizeof(kEnable)),
+      SyscallSucceeds());
+
+  constexpr size_t kPktInfoLen = CMSG_LEN(sizeof(struct nl_pktinfo));
+  constexpr size_t kPktInfoSpace = CMSG_SPACE(sizeof(struct nl_pktinfo));
+  constexpr size_t kCredsLen = CMSG_LEN(sizeof(struct ucred));
+  constexpr size_t kCredsSpace = CMSG_SPACE(sizeof(struct ucred));
+  for (const size_t controllen : {
+           kPktInfoLen,
+           kPktInfoLen + 1,
+           kPktInfoSpace,
+           kPktInfoSpace + 1,
+           kPktInfoSpace + sizeof(struct cmsghdr) - 1,
+           kPktInfoSpace + sizeof(struct cmsghdr),
+           kPktInfoSpace + kCredsLen - 4,
+           kPktInfoSpace + kCredsLen,
+           kPktInfoSpace + kCredsSpace,
+           kPktInfoSpace + kCredsSpace + 8,
+       }) {
+    SCOPED_TRACE(absl::StrFormat("controllen = %d", controllen));
+    ASSERT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+
+    std::vector<char> buf(32 * 1024);
+    struct iovec iov = {
+        .iov_base = buf.data(),
+        .iov_len = buf.size(),
+    };
+    constexpr size_t kControlSize = kPktInfoSpace + kCredsSpace + 8;
+    alignas(struct cmsghdr) unsigned char control[kControlSize];
+    memset(control, 0xff, sizeof(control));
+    struct msghdr msg = {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = controllen;
+    ASSERT_THAT(RetryEINTR(recvmsg)(fd.get(), &msg, 0), SyscallSucceeds());
+    EXPECT_EQ(msg.msg_flags & MSG_TRUNC, 0);
+    EXPECT_EQ(msg.msg_flags & MSG_CTRUNC,
+              controllen < kPktInfoSpace + kCredsLen ? MSG_CTRUNC : 0);
+
+    struct cmsghdr cmsg;
+    memcpy(&cmsg, control, sizeof(cmsg));
+    EXPECT_EQ(cmsg.cmsg_level, SOL_NETLINK);
+    EXPECT_EQ(cmsg.cmsg_type, NETLINK_PKTINFO);
+    EXPECT_EQ(cmsg.cmsg_len, kPktInfoLen);
+
+    if (controllen < kPktInfoSpace + sizeof(struct cmsghdr)) {
+      EXPECT_EQ(msg.msg_controllen, std::min(controllen, kPktInfoSpace));
+      continue;
+    }
+    EXPECT_EQ(msg.msg_controllen,
+              std::min(controllen, kPktInfoSpace + kCredsSpace));
+    memcpy(&cmsg, control + kPktInfoSpace, sizeof(cmsg));
+    EXPECT_EQ(cmsg.cmsg_level, SOL_SOCKET);
+    EXPECT_EQ(cmsg.cmsg_type, SCM_CREDENTIALS);
+    EXPECT_EQ(cmsg.cmsg_len, std::min(controllen - kPktInfoSpace, kCredsLen));
+  }
+}
+
+// A recvmsg that blocks until a datagram arrives returns the NETLINK_PKTINFO
+// control message with the group of the datagram.
+TEST(NetlinkRouteTest, PktInfoBlockingRecv) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  constexpr int kGroup = RTNLGRP_IPV4_IFADDR;
+  FileDescriptor recv_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &kGroup, sizeof(kGroup)),
+              SyscallSucceeds());
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+  const struct timeval kTimeout = {.tv_sec = 5};
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &kTimeout,
+                         sizeof(kTimeout)),
+              SyscallSucceeds());
+  FileDescriptor send_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  // The datagram arrives while recvmsg blocks.
+  ScopedThread sender([&] {
+    absl::SleepFor(absl::Milliseconds(200));
+    EXPECT_NO_ERRNO(SendGetLinkToGroups(send_fd, RTMGRP_IPV4_IFADDR));
+  });
+
+  std::vector<char> buf(4096);
+  struct iovec iov = {
+      .iov_base = buf.data(),
+      .iov_len = buf.size(),
+  };
+  char control[CMSG_SPACE(sizeof(struct nl_pktinfo))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  int len;
+  ASSERT_THAT(len = RetryEINTR(recvmsg)(recv_fd.get(), &msg, 0),
+              SyscallSucceeds());
+  sender.Join();
+  EXPECT_EQ(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC), 0);
+  const struct nlmsghdr* hdr = reinterpret_cast<struct nlmsghdr*>(buf.data());
+  ASSERT_TRUE(NLMSG_OK(hdr, len));
+  EXPECT_EQ(hdr->nlmsg_type, RTM_GETLINK);
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  ASSERT_NE(cmsg, nullptr);
+  EXPECT_EQ(cmsg->cmsg_level, SOL_NETLINK);
+  EXPECT_EQ(cmsg->cmsg_type, NETLINK_PKTINFO);
+  ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct nl_pktinfo)));
+  struct nl_pktinfo info;
+  memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
+  EXPECT_EQ(info.group, static_cast<uint32_t>(kGroup));
+}
+
+// recvmsg with MSG_PEEK | MSG_TRUNC and an empty buffer returns the length of
+// the datagram and the NETLINK_PKTINFO control message with its group, and
+// leaves the datagram queued. A later recvmsg returns the same group.
+TEST(NetlinkRouteTest, PktInfoPeekLength) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  constexpr int kGroup = RTNLGRP_IPV4_IFADDR;
+  FileDescriptor recv_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &kGroup, sizeof(kGroup)),
+              SyscallSucceeds());
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+  FileDescriptor send_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(SendGetLinkToGroups(send_fd, RTMGRP_IPV4_IFADDR));
+  struct pollfd pfd = {.fd = recv_fd.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+
+  constexpr int kDatagramLen =
+      sizeof(struct nlmsghdr) + sizeof(struct ifinfomsg);
+  std::vector<char> buf(kDatagramLen);
+  for (const bool peek : {true, false}) {
+    SCOPED_TRACE(absl::StrFormat("peek = %d", peek));
+    struct iovec iov = {
+        .iov_base = peek ? nullptr : buf.data(),
+        .iov_len = peek ? 0 : buf.size(),
+    };
+    char control[CMSG_SPACE(sizeof(struct nl_pktinfo))] = {};
+    struct sockaddr_nl from_addr = {};
+    struct msghdr msg = {};
+    msg.msg_name = &from_addr;
+    msg.msg_namelen = sizeof(from_addr);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    ASSERT_THAT(RetryEINTR(recvmsg)(recv_fd.get(), &msg,
+                                    MSG_TRUNC | (peek ? MSG_PEEK : 0)),
+                SyscallSucceedsWithValue(kDatagramLen));
+    EXPECT_EQ(msg.msg_flags & MSG_TRUNC, peek ? MSG_TRUNC : 0);
+    EXPECT_EQ(msg.msg_flags & MSG_CTRUNC, 0);
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    ASSERT_NE(cmsg, nullptr);
+    EXPECT_EQ(cmsg->cmsg_level, SOL_NETLINK);
+    EXPECT_EQ(cmsg->cmsg_type, NETLINK_PKTINFO);
+    ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct nl_pktinfo)));
+    struct nl_pktinfo info;
+    memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
+    EXPECT_EQ(info.group, static_cast<uint32_t>(kGroup));
+    EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0),
+                SyscallSucceedsWithValue(peek ? 1 : 0));
+  }
+}
+
+// A recvmsg with an empty buffer consumes the datagram, sets MSG_TRUNC, and
+// returns the NETLINK_PKTINFO control message with the group of the datagram.
+// With no datagram queued, it fails with EAGAIN (MSG_DONTWAIT) and returns no
+// control message.
+TEST(NetlinkRouteTest, PktInfoZeroLengthRecv) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  constexpr int kGroup = RTNLGRP_IPV4_IFADDR;
+  FileDescriptor recv_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &kGroup, sizeof(kGroup)),
+              SyscallSucceeds());
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(recv_fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+
+  char buf[1] = {};
+  struct iovec iov = {
+      .iov_base = buf,
+      .iov_len = 0,
+  };
+  char control[CMSG_SPACE(sizeof(struct nl_pktinfo)) + 8] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+
+  // Empty queue.
+  EXPECT_THAT(RetryEINTR(recvmsg)(recv_fd.get(), &msg, MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
+
+  FileDescriptor send_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(SendGetLinkToGroups(send_fd, RTMGRP_IPV4_IFADDR));
+  struct pollfd pfd = {.fd = recv_fd.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+
+  msg.msg_controllen = sizeof(control);
+  ASSERT_THAT(RetryEINTR(recvmsg)(recv_fd.get(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC), MSG_TRUNC);
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  ASSERT_NE(cmsg, nullptr);
+  EXPECT_EQ(cmsg->cmsg_level, SOL_NETLINK);
+  EXPECT_EQ(cmsg->cmsg_type, NETLINK_PKTINFO);
+  ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct nl_pktinfo)));
+  struct nl_pktinfo info;
+  memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
+  EXPECT_EQ(info.group, static_cast<uint32_t>(kGroup));
+}
+
+// recvmsg checks NETLINK_PKTINFO when it receives a datagram, not when the
+// datagram is queued.
+TEST(NetlinkRouteTest, PktInfoCheckedAtRecv) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  constexpr int kPollTimeoutMs = 1000;
+
+  // Queue a response, then enable the option.
+  ASSERT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+  constexpr int kEnable = 1;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kEnable,
+                         sizeof(kEnable)),
+              SyscallSucceeds());
+  PktInfoDatagram d =
+      ASSERT_NO_ERRNO_AND_VALUE(RecvPktInfoDatagram(fd, kPollTimeoutMs));
+  EXPECT_EQ(d.group, std::optional<uint32_t>(0));
+
+  // Queue a response, then disable the option.
+  ASSERT_NO_ERRNO(SendGetLinkToGroups(fd, 0));
+  constexpr int kDisable = 0;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_PKTINFO, &kDisable,
+                         sizeof(kDisable)),
+              SyscallSucceeds());
+  d = ASSERT_NO_ERRNO_AND_VALUE(RecvPktInfoDatagram(fd, kPollTimeoutMs));
+  EXPECT_EQ(d.group, std::nullopt);
 }
 
 TEST(NetlinkRouteTest, NonGetRequestsRequireCapNetAdmin) {
