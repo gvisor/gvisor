@@ -16,6 +16,7 @@ package boot
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -270,4 +271,31 @@ func TestParseMountOption(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSortMounts(t *testing.T) {
+	t.Run("StabilityAndParentOrder", func(t *testing.T) {
+		mounts := []mountInfo{
+			{mount: &specs.Mount{Source: "child", Destination: "/a/b/c"}},
+		}
+		var want []string
+		// Use more than 12 equal-length entries so an unstable sort leaves its
+		// insertion-sort base case.
+		for i := range 20 {
+			src := strconv.Itoa(i)
+			mounts = append(mounts, mountInfo{mount: &specs.Mount{Source: src, Destination: "/a/b"}})
+			want = append(want, src)
+		}
+		mounts = append(mounts, mountInfo{mount: &specs.Mount{Source: "root", Destination: "/"}})
+		want = append(append([]string{"root"}, want...), "child")
+
+		sortMounts(mounts)
+		got := make([]string, 0, len(mounts))
+		for _, m := range mounts {
+			got = append(got, m.mount.Source)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("sortMounts() = %q, want %q", got, want)
+		}
+	})
 }
