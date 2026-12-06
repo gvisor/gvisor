@@ -977,8 +977,10 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		return false, false, hostarch.NoAccess, corruptedSharedMemoryErr(fmt.Sprintf("unknown context state: %v", ctxState))
 	}
 
+	// The stub keeps the error code of a host page fault for a SIGSEGV or a
+	// SIGBUS, so either gets an access type only from a page fault.
 	at = hostarch.NoAccess
-	if c.signalInfo.Signo == int32(linux.SIGSEGV) {
+	if c.signalInfo.Signo == int32(linux.SIGSEGV) || c.signalInfo.Signo == int32(linux.SIGBUS) {
 		at = sigErrorToAccessType(ctx.shared.SigError)
 	}
 	return false, false, at, nil
