@@ -522,7 +522,7 @@ func (pc *passContext) checkGlobalAccess(inst ssa.Instruction, g *ssa.Global, ls
 	}, g, g, g.Object(), ls, isWrite)
 }
 
-func (pc *passContext) checkCall(call callCommon, lff *lockFunctionFacts, ls *lockState) {
+func (pc *passContext) checkCall(call callCommon, pos token.Pos, lff *lockFunctionFacts, ls *lockState) {
 	// See: https://godoc.org/golang.org/x/tools/go/ssa#CallCommon
 	//
 	// "invoke" mode: Method is non-nil, and Value is the underlying value.
@@ -530,7 +530,7 @@ func (pc *passContext) checkCall(call callCommon, lff *lockFunctionFacts, ls *lo
 		var nlff lockFunctionFacts
 		pc.importLockFunctionFacts(fn, &nlff)
 		nlff.Ignore = nlff.Ignore || lff.Ignore // Inherit ignore.
-		pc.checkFunctionCall(call, fn, &nlff, ls)
+		pc.checkFunctionCall(call, pos, fn, &nlff, ls)
 		return
 	}
 
@@ -560,26 +560,26 @@ func (pc *passContext) checkCall(call callCommon, lff *lockFunctionFacts, ls *lo
 			tf := obj.(*types.Func)
 			pc.importLockFunctionFacts(tf, &nlff)
 			nlff.Ignore = nlff.Ignore || lff.Ignore // See above.
-			pc.checkFunctionCall(call, tf, &nlff, ls)
+			pc.checkFunctionCall(call, pos, tf, &nlff, ls)
 		} else {
 			// Anonymous functions have no facts, and cannot be
 			// annotated.  We don't check for violations using the
 			// function facts, since they cannot exist. Instead, we
 			// do a fresh analysis using the current lock state.
-			ls.returnFrom(pc.checkFunction(call, fn, &nlff, ls, true /* force */))
+			ls.returnFrom(pc.checkFunction(call, pos, fn, &nlff, ls, true /* force */))
 		}
 	case *ssa.MakeClosure:
 		// Note that creating and then invoking closures locally is
 		// allowed, but analysis of passing closures is done when
 		// checking individual instructions.
-		pc.checkClosure(call, fn, lff, ls)
+		pc.checkClosure(call, pos, fn, lff, ls)
 	default:
 		return
 	}
 }
 
 // postFunctionCallUpdate updates all conditions.
-func (pc *passContext) postFunctionCallUpdate(call callCommon, lff *lockFunctionFacts, ls *lockState) {
+func (pc *passContext) postFunctionCallUpdate(call callCommon, pos token.Pos, lff *lockFunctionFacts, ls *lockState) {
 	// Release all locks not still held.
 	for fieldName, fg := range lff.HeldOnEntry {
 		if _, ok := lff.HeldOnExit[fieldName]; ok {
@@ -588,12 +588,12 @@ func (pc *passContext) postFunctionCallUpdate(call callCommon, lff *lockFunction
 		r := fg.Resolver.resolveCall(pc, ls, call.Common().Args, call.Value())
 		if !r.valid() {
 			// See above: this cannot be forced.
-			pc.maybeFail(call.Pos(), "field %s cannot be resolved", fieldName)
+			pc.maybeFail(pos, "field %s cannot be resolved", fieldName)
 			continue
 		}
 		if s, ok := ls.unlockField(r, fg.Exclusive); !ok && !lff.Ignore {
-			if _, ok := pc.forced[pc.positionKey(call.Pos())]; !ok && !lff.Ignore {
-				pc.maybeFail(call.Pos(), "attempt to release %s (%s), but not held (locks: %s)", fieldName, s, ls.String())
+			if _, ok := pc.forced[pc.positionKey(pos)]; !ok && !lff.Ignore {
+				pc.maybeFail(pos, "attempt to release %s (%s), but not held (locks: %s)", fieldName, s, ls.String())
 			}
 		}
 	}
@@ -606,12 +606,12 @@ func (pc *passContext) postFunctionCallUpdate(call callCommon, lff *lockFunction
 		// Acquire the lock per the annotation.
 		r := fg.Resolver.resolveCall(pc, ls, call.Common().Args, call.Value())
 		if !r.valid() {
-			pc.maybeFail(call.Pos(), "field %s cannot be resolved", fieldName)
+			pc.maybeFail(pos, "field %s cannot be resolved", fieldName)
 			continue
 		}
 		if s, ok := ls.lockField(r, fg.Exclusive); !ok && !lff.Ignore {
-			if _, ok := pc.forced[pc.positionKey(call.Pos())]; !ok && !lff.Ignore {
-				pc.maybeFail(call.Pos(), "attempt to acquire %s (%s), but already held (locks: %s)", fieldName, s, ls.String())
+			if _, ok := pc.forced[pc.positionKey(pos)]; !ok && !lff.Ignore {
+				pc.maybeFail(pos, "attempt to acquire %s (%s), but already held (locks: %s)", fieldName, s, ls.String())
 			}
 		}
 	}
@@ -630,7 +630,7 @@ func exclusiveStr(exclusive bool) string {
 // referrers are checked by checkFieldAccess using the lock state at the field
 // access, not at a later use of a retained field address. Direct global atomic
 // operations are checked at their consuming instructions.
-func (pc *passContext) checkFunctionCall(call callCommon, fn *types.Func, lff *lockFunctionFacts, ls *lockState) {
+func (pc *passContext) checkFunctionCall(call callCommon, callPos token.Pos, fn *types.Func, lff *lockFunctionFacts, ls *lockState) {
 	// Extract the "receiver" properly.
 	var args []ssa.Value
 	if call.Common().Method != nil {
@@ -642,7 +642,6 @@ func (pc *passContext) checkFunctionCall(call callCommon, fn *types.Func, lff *l
 		args = call.Common().Args
 	}
 
-	callPos := call.Pos()
 	posKey := pc.positionKey(callPos)
 	_, forced := pc.forced[posKey]
 	callValue := call.Value()
@@ -689,7 +688,7 @@ func (pc *passContext) checkFunctionCall(call callCommon, fn *types.Func, lff *l
 	}
 
 	// Update all lock state accordingly.
-	pc.postFunctionCallUpdate(call, lff, ls)
+	pc.postFunctionCallUpdate(call, callPos, lff, ls)
 
 	// Check if it's a method dispatch for something in the sync package.
 	// See: https://godoc.org/golang.org/x/tools/go/ssa#Function
@@ -731,7 +730,7 @@ func (pc *passContext) checkFunctionCall(call callCommon, fn *types.Func, lff *l
 
 // checkClosure forks the lock state, and creates a binding for the FreeVars of
 // the closure. This allows the analysis to resolve the closure.
-func (pc *passContext) checkClosure(call callCommon, fn *ssa.MakeClosure, lff *lockFunctionFacts, ls *lockState) {
+func (pc *passContext) checkClosure(call callCommon, pos token.Pos, fn *ssa.MakeClosure, lff *lockFunctionFacts, ls *lockState) {
 	clls := ls.fork()
 	clfn := fn.Fn.(*ssa.Function)
 	for i, fv := range clfn.FreeVars {
@@ -744,7 +743,7 @@ func (pc *passContext) checkClosure(call callCommon, fn *ssa.MakeClosure, lff *l
 	nlff := lockFunctionFacts{
 		Ignore: lff.Ignore, // Inherit ignore.
 	}
-	ls.returnFrom(pc.checkFunction(call, clfn, &nlff, clls, true /* force */))
+	ls.returnFrom(pc.checkFunction(call, pos, clfn, &nlff, clls, true /* force */))
 }
 
 // directInvocation distinguishes calling a function from passing it to a call.
@@ -762,13 +761,17 @@ func directInvocation(inst ssa.Instruction, fn ssa.Value) bool {
 
 // checkEscapedFunction checks a function without borrowing its caller's locks,
 // even if an earlier inline invocation already analyzed it with those locks.
-func (pc *passContext) checkEscapedFunction(fn *ssa.Function, lff *lockFunctionFacts) {
-	if _, ok := pc.escapedFunctions[fn]; ok {
+func (pc *passContext) checkEscapedFunction(fn *ssa.Function, lff *lockFunctionFacts, pos token.Pos) {
+	key := functionKey{fn: fn}
+	if fn.Synthetic != "" {
+		key.pos = pos
+	}
+	if _, ok := pc.escapedFunctions[key]; ok {
 		return
 	}
-	pc.escapedFunctions[fn] = struct{}{}
+	pc.escapedFunctions[key] = struct{}{}
 	nlff := lockFunctionFacts{Ignore: lff.Ignore}
-	pc.checkFunction(nil, fn, &nlff, nil, true /* force */)
+	pc.checkFunction(nil, pos, fn, &nlff, nil, true /* force */)
 }
 
 // freshAlloc indicates that v has been allocated within the local scope. There
@@ -820,7 +823,7 @@ type callCommon interface {
 
 // checkInstruction checks the legality the single instruction based on the
 // current lockState.
-func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionFacts, ls *lockState) (*ssa.Return, *lockState) {
+func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionFacts, ls *lockState, implicitPos token.Pos) (*ssa.Return, *lockState) {
 	// Globals are values, not instructions. Check each use with the current
 	// instruction's lock state.
 	var stackLocal [16]*ssa.Value
@@ -832,7 +835,7 @@ func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionF
 		if fn, ok := (*v).(*ssa.Function); ok && fn.Object() == nil {
 			// Capturing functions are handled by MakeClosure below.
 			if _, closure := inst.(*ssa.MakeClosure); !closure && !directInvocation(inst, fn) {
-				pc.checkEscapedFunction(fn, lff)
+				pc.checkEscapedFunction(fn, lff, inst.Pos())
 			}
 		}
 		g, ok := (*v).(*ssa.Global)
@@ -869,35 +872,33 @@ func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionF
 			pc.checkFieldAccess(x, x.X, x.Field, ls, isWrite(x))
 		}
 	case *ssa.Call:
-		pc.checkCall(x, lff, ls)
+		pos := x.Pos()
+		if !pos.IsValid() && enableWrappers {
+			pos = implicitPos
+		}
+		pc.checkCall(x, pos, lff, ls)
 	case *ssa.Defer:
 		ls.pushDefer(x)
 	case *ssa.RunDefers:
 		for d := ls.popDefer(); d != nil; d = ls.popDefer() {
-			pc.checkCall(d, lff, ls)
+			pc.checkCall(d, d.Pos(), lff, ls)
 		}
 	case *ssa.MakeClosure:
-		if refs := x.Referrers(); refs != nil {
-			var (
-				calls    int
-				nonCalls int
-			)
+		clfn := x.Fn.(*ssa.Function)
+		if refs := x.Referrers(); refs != nil && len(*refs) != 0 {
 			for _, ref := range *refs {
-				if directInvocation(ref, x) {
-					calls++
-				} else {
-					nonCalls++
+				if !directInvocation(ref, x) {
+					// Check each escape so an inline ignore applies to one use.
+					pos := ref.Pos()
+					if !pos.IsValid() {
+						pos = x.Pos()
+					}
+					pc.checkEscapedFunction(clfn, lff, pos)
 				}
 			}
-			if calls > 0 && nonCalls == 0 {
-				return nil, nil
-			}
+			return nil, nil
 		}
-		// Analyze the closure without bindings. This means that we
-		// assume no lock facts or have any existing lock state. Only
-		// trivial closures are acceptable in this case.
-		clfn := x.Fn.(*ssa.Function)
-		pc.checkEscapedFunction(clfn, lff)
+		pc.checkEscapedFunction(clfn, lff, x.Pos())
 	case *ssa.Return:
 		return x, ls // Valid return state.
 	}
@@ -964,7 +965,7 @@ func (pc *passContext) checkBasicBlock(fn *ssa.Function, block *ssa.BasicBlock, 
 	}
 	ls := parent.fork()
 	for _, inst := range block.Instrs {
-		rv, rls = pc.checkInstruction(inst, lff, ls)
+		rv, rls = pc.checkInstruction(inst, lff, ls, implicitPos)
 		if rls != nil {
 			// Inline calls transfer their locks back to the caller. Only
 			// standalone analysis checks a function's exit contract.
@@ -1040,7 +1041,7 @@ func (pc *passContext) checkBasicBlock(fn *ssa.Function, block *ssa.BasicBlock, 
 }
 
 // checkFunction checks a function invocation, typically starting with nil lockState.
-func (pc *passContext) checkFunction(call callCommon, fn *ssa.Function, lff *lockFunctionFacts, parent *lockState, force bool) *lockState {
+func (pc *passContext) checkFunction(call callCommon, callPos token.Pos, fn *ssa.Function, lff *lockFunctionFacts, parent *lockState, force bool) *lockState {
 	defer func() {
 		// Mark this function as checked. This is used by the top-level
 		// loop to ensure that all anonymous functions are scanned, if
@@ -1104,7 +1105,11 @@ func (pc *passContext) checkFunction(call callCommon, fn *ssa.Function, lff *loc
 	seen := make(map[*ssa.BasicBlock][]*lockState)
 	var result *lockState
 	if len(fn.Blocks) > 0 {
-		result = pc.checkBasicBlock(fn, fn.Blocks[0], lff, ls, seen, nil, fn.Pos(), parent != nil)
+		pos := fn.Pos()
+		if fn.Synthetic != "" && callPos.IsValid() {
+			pos = callPos
+		}
+		result = pc.checkBasicBlock(fn, fn.Blocks[0], lff, ls, seen, nil, pos, parent != nil)
 	}
 
 	// Scan the recover block. Locks are not tracked across a panic.

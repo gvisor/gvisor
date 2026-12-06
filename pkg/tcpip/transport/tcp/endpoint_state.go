@@ -181,14 +181,14 @@ func (e *Endpoint) closeEndpointAtRestore() {
 // +checklocksexclude:e.pendingProcessingMu
 func (e *Endpoint) Restore(s *stack.Stack) {
 	if !e.EndpointState().closed() {
-		e.keepalive.timer.init(s.Clock(), timerHandler(e, e.keepaliveTimerExpired))
+		e.keepalive.timer.init(s.Clock(), timerHandler(e, e.keepaliveTimerExpired)) // +checklocksignore=to call keepaliveTimerExpired, but not held: timerHandler holds the endpoint mutex when invoking the callback.
 	}
 	if snd := e.snd; snd != nil {
-		snd.resendTimer.init(s.Clock(), timerHandler(e, e.snd.retransmitTimerExpired))
-		snd.reorderTimer.init(s.Clock(), timerHandler(e, e.snd.rc.reorderTimerExpired))
-		snd.probeTimer.init(s.Clock(), timerHandler(e, e.snd.probeTimerExpired))
-		snd.corkTimer.init(s.Clock(), timerHandler(e, e.snd.corkTimerExpired))
-		snd.ackTimer.init(s.Clock(), timerHandler(e, e.snd.ackTimerExpired))
+		snd.resendTimer.init(s.Clock(), timerHandler(e, e.snd.retransmitTimerExpired))  // +checklocksignore=to call retransmitTimerExpired, but not held: timerHandler holds the endpoint mutex when invoking the callback.
+		snd.reorderTimer.init(s.Clock(), timerHandler(e, e.snd.rc.reorderTimerExpired)) // +checklocksignore=to call reorderTimerExpired, but not held: timerHandler holds the endpoint mutex when invoking the callback.
+		snd.probeTimer.init(s.Clock(), timerHandler(e, e.snd.probeTimerExpired))        // +checklocksignore=to call probeTimerExpired, but not held: timerHandler holds the endpoint mutex when invoking the callback.
+		snd.corkTimer.init(s.Clock(), timerHandler(e, e.snd.corkTimerExpired))          // +checklocksignore=to call corkTimerExpired, but not held: timerHandler holds the endpoint mutex when invoking the callback.
+		snd.ackTimer.init(s.Clock(), timerHandler(e, e.snd.ackTimerExpired))            // +checklocksignore=to call ackTimerExpired, but not held: timerHandler holds the endpoint mutex when invoking the callback.
 	}
 	e.ops.InitHandler(e, e.stack, GetTCPSendBufferLimits, GetTCPReceiveBufferLimits)
 	e.segmentQueue.thaw()
@@ -340,7 +340,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 				return
 			}
 			e.route = r
-			timer, err := newBackoffTimer(e.stack.Clock(), InitialRTO, MaxRTO, timerHandler(e, e.h.retransmitHandlerLocked))
+			timer, err := newBackoffTimer(e.stack.Clock(), InitialRTO, MaxRTO, timerHandler(e, e.h.retransmitHandlerLocked)) // +checklocksignore=to call retransmitHandlerLocked, but not held: timerHandler holds the endpoint mutex when invoking the callback.
 			if err != nil {
 				panic(fmt.Sprintf("newBackOffTimer(_, %s, %s, _) failed: %s", InitialRTO, MaxRTO, err))
 			}

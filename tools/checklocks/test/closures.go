@@ -505,6 +505,20 @@ func testAnonymousEscaped(tc *oneGuardStruct) {
 	tc.mu.Unlock()
 }
 
+// +checklocks:tc.mu
+func (tc *oneGuardStruct) requiresLock() {
+	tc.guardedField = 1
+}
+
+func testBoundMethodEscapes(tc *oneGuardStruct) {
+	callback := tc.requiresLock
+	tc.mu.Lock()
+	callClosure(callback) // +checklocksignore=to call requiresLock, but not held: The synchronous caller holds tc.mu.
+	tc.mu.Unlock()
+	callClosure(callback)        // +checklocksfail=must hold tc.mu exclusively
+	callClosure(tc.requiresLock) // +checklocksfail=must hold tc.mu exclusively
+}
+
 //go:noinline
 func callClosure(fn func()) {
 	fn()
