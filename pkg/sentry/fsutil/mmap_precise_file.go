@@ -142,7 +142,7 @@ func (f *MmapPreciseFile) DecRef(fr memmap.FileRange) {
 		fr.Start = rseg.End()
 		if *refs == 0 {
 			f.mapsMu.Lock()
-			f.mappings.RemoveRangeWith(rseg.Range(), f.unmapSegmentLocked)
+			f.mappings.RemoveRangeWith(rseg.Range(), f.unmapSegmentLocked) // +checklocksignore=to call unmapSegmentLocked, but not held: RemoveRangeWith calls it before mapsMu is released.
 			f.mapsMu.Unlock()
 			gap = f.refs.RemoveRange(rseg.Range())
 		}
