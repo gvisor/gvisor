@@ -1,6 +1,7 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
 load("//tools:defs.bzl", "go_library", "go_test", "most_shards")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
+load("//tools/go_sources:defs.bzl", "go_generated_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -369,4 +370,37 @@ go_test(
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/stack",
     ],
+)
+
+go_generated_sources(
+    name = "update_generated_sources",
+    files = {
+        "zz_generated_address_state_mutex.go": ":address_state_mutex",
+        "zz_generated_address_state_refs.go": ":address_state_refs",
+        "zz_generated_addressable_endpoint_state_mutex.go": ":addressable_endpoint_state_mutex",
+        "zz_generated_bridge_mutex.go": ":bridge_mutex",
+        "zz_generated_bucket_mutex.go": ":bucket_mutex",
+        "zz_generated_cleanup_endpoints_mutex.go": ":cleanup_endpoints_mutex",
+        "zz_generated_conn_mutex.go": ":conn_mutex",
+        "zz_generated_conn_track_mutex.go": ":conn_track_mutex",
+        "zz_generated_endpoints_by_nic_mutex.go": ":endpoints_by_nic_mutex",
+        "zz_generated_iptables_mutex.go": ":iptables_mutex",
+        "zz_generated_multi_port_endpoint_mutex.go": ":multi_port_endpoint_mutex",
+        "zz_generated_neighbor_cache_mutex.go": ":neighbor_cache_mutex",
+        "zz_generated_neighbor_entry_list.go": ":neighbor_entry_list",
+        "zz_generated_neighbor_entry_mutex.go": ":neighbor_entry_mutex",
+        "zz_generated_nic_mutex.go": ":nic_mutex",
+        "zz_generated_packet_buffer_refs.go": ":packet_buffer_refs",
+        "zz_generated_packet_endpoint_list_mutex.go": ":packet_endpoint_list_mutex",
+        "zz_generated_packet_eps_mutex.go": ":packet_eps_mutex",
+        "zz_generated_packets_pending_link_resolution_mutex.go": ":packets_pending_link_resolution_mutex",
+        "zz_generated_route_mutex.go": ":route_mutex",
+        "zz_generated_route_stack_mutex.go": ":route_stack_mutex",
+        "zz_generated_stack_mutex.go": ":stack_mutex",
+        "zz_generated_stack_state_autogen.go": ":stack_state_autogen",
+        "zz_generated_stack_unsafe_state_autogen.go": ":stack_unsafe_state_autogen",
+        "zz_generated_state_conn_mutex.go": ":state_conn_mutex",
+        "zz_generated_transport_endpoints_mutex.go": ":transport_endpoints_mutex",
+        "zz_generated_tuple_list.go": ":tuple_list",
+    },
 )

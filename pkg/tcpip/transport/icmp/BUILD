@@ -1,5 +1,6 @@
 load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
+load("//tools/go_sources:defs.bzl", "go_generated_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -64,4 +65,12 @@ go_test(
         "//pkg/tcpip/transport/testing/context",
         "//pkg/waiter",
     ],
+)
+
+go_generated_sources(
+    name = "update_generated_sources",
+    files = {
+        "zz_generated_icmp_packet_list.go": ":icmp_packet_list",
+        "zz_generated_icmp_state_autogen.go": ":icmp_state_autogen",
+    },
 )

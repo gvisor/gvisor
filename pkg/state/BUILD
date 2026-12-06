@@ -1,5 +1,6 @@
 load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
+load("//tools/go_sources:defs.bzl", "go_generated_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -116,4 +117,14 @@ go_test(
     ],
     embed = [":state"],
     deps = ["//pkg/state/wire"],
+)
+
+go_generated_sources(
+    name = "update_generated_sources",
+    files = {
+        "zz_generated_addr_range.go": ":addr_range",
+        "zz_generated_addr_set.go": ":addr_set",
+        "zz_generated_deferred_list.go": ":deferred_list",
+        "zz_generated_ods_list.go": ":ods_list",
+    },
 )

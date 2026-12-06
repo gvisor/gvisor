@@ -1,6 +1,7 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
 load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
+load("//tools/go_sources:defs.bzl", "go_generated_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -86,4 +87,16 @@ go_test(
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],
+)
+
+go_generated_sources(
+    name = "update_generated_sources",
+    files = {
+        "zz_generated_endpoint_mutex.go": ":endpoint_mutex",
+        "zz_generated_endpoint_rcv_mutex.go": ":endpoint_rcv_mutex",
+        "zz_generated_last_error_mutex.go": ":last_error_mutex",
+        "zz_generated_packet_list.go": ":packet_list",
+        "zz_generated_packet_mmap_mutex.go": ":packet_mmap_mutex",
+        "zz_generated_packet_state_autogen.go": ":packet_state_autogen",
+    },
 )
