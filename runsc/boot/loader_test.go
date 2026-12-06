@@ -307,6 +307,101 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 }
 
+func TestRestoreFailureDoesNotWaitForCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		borrowPause bool
+	}{
+		{name: "opening-output"},
+		{name: "paused-CUDA-helper", borrowPause: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testSpec()
+			spec.Process.Args = []string{"/bin/sleep", "60"}
+			l, cleanup, err := createLoader(testConfig(), spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+			go func() { <-l.ctrl.manager.startResultChan }()
+			if err := l.Run(); err != nil {
+				t.Fatal(err)
+			}
+
+			l.mu.Lock()
+			l.setStateLocked(restoringReady)
+			l.noRootContainer = noRootContainer{enabled: true, exit: make(chan struct{})}
+			l.mu.Unlock()
+			l.lockFullCheckpoint()
+			defer l.unlockFullCheckpoint()
+
+			var returnPause func()
+			cm := l.ctrl.manager
+			if tc.borrowPause {
+				if err := cm.Pause(nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				paused, err := l.unpauseForCUDA()
+				if err != nil {
+					t.Fatal(err)
+				}
+				returnPause = paused.Clean
+				defer returnPause()
+				if l.k.IsPaused() {
+					t.Fatal("CUDA preparation did not release the first pause")
+				}
+				// The operator can pause a running CUDA helper separately
+				// while the original stop is still released.
+				if err := cm.Pause(nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			r := &restorer{cm: cm}
+			wantErr := fmt.Errorf("reading restored pages")
+			finished := make(chan struct{})
+			go func() {
+				r.failPostRestore(l.k, wantErr)
+				close(finished)
+			}()
+			select {
+			case <-finished:
+			case <-time.After(5 * time.Second):
+				t.Fatal("restore teardown waited for the checkpoint")
+			}
+			select {
+			case <-l.noRootContainer.exit:
+			default:
+				t.Fatal("restore failure did not stop the sandbox")
+			}
+			if err := l.waitRestore(); err != wantErr {
+				t.Errorf("WaitRestore() = %v, want %v", err, wantErr)
+			}
+			if returnPause != nil {
+				returnPause()
+			}
+			if l.k.IsPaused() {
+				t.Fatal("sandbox is still paused after restore failure")
+			}
+			exited := make(chan linux.WaitStatus, 1)
+			go func() {
+				tg := l.k.GlobalInit()
+				tg.WaitExited()
+				exited <- tg.ExitStatus()
+			}()
+			select {
+			case got := <-exited:
+				if !got.Signaled() || got.TerminationSignal() != linux.SIGKILL {
+					t.Errorf("workload exited with %v, want SIGKILL", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("workload did not exit after restore failure")
+			}
+		})
+	}
+}
+
 // watchStartupHeapReleases replaces l.freeOSMemory. It returns a channel that
 // receives a value for each release.
 func watchStartupHeapReleases(l *Loader) <-chan struct{} {
@@ -366,7 +461,7 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	// Put the loader in the state that a restore leaves it in after the
 	// restored kernel starts (see containerManager.Restore and Loader.run).
 	l.mu.Lock()
-	l.state = restoringStarted
+	l.setStateLocked(restoringReady)
 	l.mu.Unlock()
 	l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
 	// A second trigger while the release is pending doesn't add a release.
@@ -2196,8 +2291,8 @@ func TestHostFSAccessForSave(t *testing.T) {
 			want:     filter.HostFSReadOnly,
 		},
 		{
-			name:     "restoringStarted returns installed level",
-			state:    restoringStarted,
+			name:     "restoringReady returns installed level",
+			state:    restoringReady,
 			directFS: true,
 			hostFS:   filter.HostFSReadWriteExistingFiles,
 			want:     filter.HostFSReadWriteExistingFiles,
@@ -2250,9 +2345,11 @@ func TestHostFSAccessForSave(t *testing.T) {
 			conf.DisableSeccomp = tc.disableSeccomp
 			l := &Loader{
 				root:   containerInfo{conf: conf},
-				state:  tc.state,
 				hostFS: tc.hostFS,
 			}
+			l.mu.Lock()
+			l.setStateLocked(tc.state)
+			l.mu.Unlock()
 			got, err := l.hostFSAccessForSave()
 			if tc.wantErr {
 				if err == nil {
