@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
@@ -905,6 +906,7 @@ func TestPrepareSeccompFilters(t *testing.T) {
 		called := false
 		l := &Loader{
 			root:               containerInfo{conf: conf},
+			k:                  &kernel.Kernel{Platform: &systrap.Systrap{}},
 			procSelfFD:         dupFD,
 			PreSeccompCallback: func() { called = true },
 		}
