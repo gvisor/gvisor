@@ -1413,6 +1413,11 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 func (mm *MemoryManager) SetDontFork(addr hostarch.Addr, length uint64, dontfork bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	return mm.madviseMutateVMAs(addr, length, func(vseg vmaIterator) error {
+		if !dontfork {
+			if _, ok := vseg.ValuePtr().mappable.(*aioMappable); ok {
+				return linuxerr.EINVAL
+			}
+		}
 		vseg.ValuePtr().dontfork = dontfork
 		return nil
 	})

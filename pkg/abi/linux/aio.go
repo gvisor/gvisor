@@ -19,6 +19,9 @@ import (
 	"structs"
 )
 
+// AIOMaxNr is the default system-wide limit on reserved AIO requests.
+const AIOMaxNr = 65536
+
 // AIORing is struct aio_ring, from fs/aio.c, without the trailing
 // variable-length array.
 type AIORing struct {

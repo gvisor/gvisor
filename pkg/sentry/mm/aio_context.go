@@ -16,9 +16,11 @@ package mm
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -34,7 +36,10 @@ type aioManager struct {
 	// contexts is the set of asynchronous I/O contexts.
 	//
 	// +checklocks:mu
-	contexts map[uint64]*AIOContext
+	contexts map[uint32]*AIOContext
+
+	// +checklocks:mu
+	nextRingID uint32
 }
 
 // +checklocksexclude:mm.aioManager.mu
@@ -42,70 +47,40 @@ func (mm *MemoryManager) destroyAIOManager(ctx context.Context) {
 	mm.aioManager.mu.Lock()
 	defer mm.aioManager.mu.Unlock()
 
-	for id := range mm.aioManager.contexts {
-		mm.destroyAIOContextLocked(ctx, id)
+	for id, aio := range mm.aioManager.contexts {
+		delete(mm.aioManager.contexts, id)
+		aio.destroy(ctx)
 	}
 }
 
-// newAIOContext creates a new context for asynchronous I/O.
-//
-// Returns false if 'id' is currently in use.
-//
 // +checklocksexclude:a.mu
-func (a *aioManager) newAIOContext(events uint32, id uint64) bool {
+func (a *aioManager) newAIOContext(events uint32, addr uint64, ring *aioMappable, view safemem.BlockSeq, reserved *atomicbitops.Int32) *AIOContext {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	if _, ok := a.contexts[id]; ok {
-		return false
+	for a.contexts[a.nextRingID] != nil {
+		a.nextRingID++
 	}
-
-	a.contexts[id] = &AIOContext{
+	id := a.nextRingID
+	a.nextRingID++
+	ring.IncRef()
+	ring.id = id
+	ringHeader(view).ID = id
+	aio := &AIOContext{
+		reserved: reserved,
+		ring:     ring, addr: addr, view: view,
 		requestReady:   make(chan struct{}, 1),
 		maxOutstanding: events,
 	}
-	return true
+	a.contexts[id] = aio
+	return aio
 }
 
-// destroyAIOContextLocked destroys an asynchronous I/O context while holding
-// mm.aioManager.mu. It returns the context for draining without waiting for
-// pending requests to complete.
-//
-// Nil is returned if the context does not exist.
-//
-// The caller must not hold the target context's mu. checklocks cannot name
-// that mutex in this contract because the context comes from the map.
-//
-// +checklocks:mm.aioManager.mu
-func (mm *MemoryManager) destroyAIOContextLocked(ctx context.Context, id uint64) *AIOContext {
-	aioCtx, ok := mm.aioManager.contexts[id]
-	if !ok {
-		return nil
+// +checklocks:a.mu
+func (a *aioManager) lookupLocked(id uint32, addr uint64) *AIOContext {
+	if aio := a.contexts[id]; aio != nil && aio.addr == addr {
+		return aio
 	}
-
-	delete(mm.aioManager.contexts, id)
-	aioCtx.destroy()
-	return aioCtx
-}
-
-// lookupAIOContext looks up the given context.
-//
-// Returns false if context does not exist.
-//
-// +checklocksexclude:a.mu
-func (a *aioManager) lookupAIOContext(id uint64) (*AIOContext, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	ctx, ok := a.contexts[id]
-	return ctx, ok
-}
-
-// ioResult is a completed I/O operation.
-//
-// +stateify savable
-type ioResult struct {
-	data any
-	ioEntry
+	return nil
 }
 
 // AIOContext is a single asynchronous I/O context.
@@ -119,21 +94,22 @@ type AIOContext struct {
 
 	mu aioContextMutex `state:"nosave"`
 
-	// results is the set of completed requests.
-	//
+	// ring holds a reference until destruction, even if userspace unmaps it.
+	ring *aioMappable
+	// addr is the current handle, protected by aioManager.mu.
+	addr uint64
 	// +checklocks:mu
-	results ioList
-
-	// maxOutstanding is the maximum number of outstanding entries; this value
-	// is immutable.
+	view safemem.BlockSeq `state:"nosave"`
+	// head and tail are validated indices. Only the shared head is input.
+	// +checklocks:mu
+	head uint32
+	// +checklocks:mu
+	tail uint32
+	// +checklocks:mu
+	pending        uint32
 	maxOutstanding uint32
-
-	// outstanding is the number of requests outstanding; this will effectively
-	// be the number of entries in the result list or that are expected to be
-	// added to the result list.
-	//
-	// +checklocks:mu
-	outstanding uint32
+	// reserved is the kernel-wide count to which maxOutstanding was charged.
+	reserved *atomicbitops.Int32
 
 	// dead is set when the context is destroyed.
 	//
@@ -144,16 +120,19 @@ type AIOContext struct {
 // destroy marks the context dead.
 //
 // +checklocksexclude:aio.mu
-func (aio *AIOContext) destroy() {
+func (aio *AIOContext) destroy(ctx context.Context) {
 	aio.mu.Lock()
 	defer aio.mu.Unlock()
 	aio.dead = true
+	aio.view = safemem.BlockSeq{}
+	aio.ring.DecRef(ctx)
+	aio.reserved.Add(-int32(aio.maxOutstanding))
 	aio.checkForDone()
 }
 
 // +checklocks:aio.mu
 func (aio *AIOContext) checkForDone() {
-	if aio.dead && aio.outstanding == 0 {
+	if aio.dead && aio.pending == 0 {
 		close(aio.requestReady)
 		aio.requestReady = nil
 	}
@@ -170,11 +149,12 @@ func (aio *AIOContext) Prepare() error {
 		// Context died after the caller looked it up.
 		return linuxerr.EINVAL
 	}
-	if aio.outstanding >= aio.maxOutstanding {
+	aio.refreshHead()
+	if aio.pending+aio.available() >= aio.maxOutstanding {
 		// Context is busy.
 		return linuxerr.EAGAIN
 	}
-	aio.outstanding++
+	aio.pending++
 	return nil
 }
 
@@ -182,40 +162,72 @@ func (aio *AIOContext) Prepare() error {
 // any blocking. Returns false if no request is available.
 //
 // +checklocksexclude:aio.mu
-func (aio *AIOContext) PopRequest() (any, bool) {
+func (aio *AIOContext) PopRequest() (*linux.IOEvent, bool) {
 	aio.mu.Lock()
 	defer aio.mu.Unlock()
-
-	// Is there anything ready?
-	if e := aio.results.Front(); e != nil {
-		if aio.outstanding == 0 {
-			panic("AIOContext outstanding is going negative")
-		}
-		aio.outstanding--
-		aio.results.Remove(e)
-		aio.checkForDone()
-		return e.data, true
+	if aio.dead {
+		return nil, false
 	}
-	return nil, false
+	aio.refreshHead()
+	if aio.head == aio.tail {
+		return nil, false
+	}
+	var ev linux.IOEvent
+	ev.UnmarshalUnsafe(aio.eventSlot(aio.head))
+	aio.head = aio.next(aio.head)
+	ringHead(aio.view).Store(aio.head)
+	return &ev, true
 }
 
-// FinishRequest finishes a pending request. It queues up the data
-// and notifies listeners.
+// FinishRequest publishes the record before waking either kind of waiter.
 //
 // +checklocksexclude:aio.mu
-func (aio *AIOContext) FinishRequest(data any) {
+func (aio *AIOContext) FinishRequest(ev *linux.IOEvent) {
 	aio.mu.Lock()
 	defer aio.mu.Unlock()
-
-	// Push to the list and notify opportunistically. The channel notify
-	// here is guaranteed to be safe because outstanding must be non-zero.
-	// The requestReady channel is only closed when outstanding reaches zero.
-	aio.results.PushBack(&ioResult{data: data})
-
+	aio.pending--
+	if aio.dead {
+		aio.checkForDone()
+		return
+	}
+	ev.MarshalUnsafe(aio.eventSlot(aio.tail))
+	aio.tail = aio.next(aio.tail)
+	ringTail(aio.view).Store(aio.tail)
 	select {
 	case aio.requestReady <- struct{}{}:
 	default:
 	}
+}
+
+// +checklocks:aio.mu
+func (aio *AIOContext) refreshHead() {
+	head := ringHead(aio.view).Load()
+	if head < aio.ring.slots() && aio.distance(aio.head, head) <= aio.available() {
+		aio.head = head
+	}
+}
+
+func (aio *AIOContext) distance(from, to uint32) uint32 {
+	if to >= from {
+		return to - from
+	}
+	return aio.ring.slots() - from + to
+}
+
+// +checklocks:aio.mu
+func (aio *AIOContext) available() uint32 { return aio.distance(aio.head, aio.tail) }
+
+func (aio *AIOContext) next(i uint32) uint32 {
+	if i+1 == aio.ring.slots() {
+		return 0
+	}
+	return i + 1
+}
+
+// +checklocks:aio.mu
+func (aio *AIOContext) eventSlot(i uint32) []byte {
+	// Both the header and each event are 32 bytes; no slot crosses a page.
+	return aio.view.DropFirst(linux.AIORingSize + int(i)*linux.IOEventSize).Head().TakeFirst(linux.IOEventSize).ToSlice()
 }
 
 // WaitChannel returns a channel that is notified when an AIO request is
@@ -245,29 +257,7 @@ func (aio *AIOContext) CancelPendingRequest() {
 	aio.mu.Lock()
 	defer aio.mu.Unlock()
 
-	if aio.outstanding == 0 {
-		panic("AIOContext outstanding is going negative")
-	}
-	aio.outstanding--
-	aio.checkForDone()
-}
-
-// Drain drops all completed requests. Pending requests remain untouched.
-//
-// +checklocksexclude:aio.mu
-func (aio *AIOContext) Drain() {
-	aio.mu.Lock()
-	defer aio.mu.Unlock()
-
-	if aio.outstanding == 0 {
-		return
-	}
-	size := uint32(aio.results.Len())
-	if aio.outstanding < size {
-		panic("AIOContext outstanding is going negative")
-	}
-	aio.outstanding -= size
-	aio.results.Reset()
+	aio.pending--
 	aio.checkForDone()
 }
 
@@ -280,14 +270,20 @@ type aioMappable struct {
 
 	aioMappableRefs
 
+	// id is assigned while registering the context under aioManager.mu.
+	id uint32
 	mf *pgalloc.MemoryFile `state:"nosave"`
 	fr memmap.FileRange
 }
 
-var aioRingBufferSize = uint64(hostarch.Addr(linux.AIORingSize).MustRoundUp())
+func (m *aioMappable) slots() uint32 {
+	return uint32((m.fr.Length() - linux.AIORingSize) / uint64(linux.IOEventSize))
+}
 
-func newAIOMappable(ctx context.Context, mf *pgalloc.MemoryFile) (*aioMappable, error) {
-	fr, err := mf.Allocate(aioRingBufferSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+func newAIOMappable(ctx context.Context, mf *pgalloc.MemoryFile, events uint32) (*aioMappable, error) {
+	// One extra slot distinguishes a full ring from an empty one.
+	length := hostarch.Addr(linux.AIORingSize + (int(events)+1)*linux.IOEventSize).MustRoundUp()
+	fr, err := mf.Allocate(uint64(length), pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +324,7 @@ func (m *aioMappable) Msync(ctx context.Context, mr memmap.MappableRange) error 
 func (m *aioMappable) AddMapping(_ context.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, _ bool) error {
 	// Don't allow mappings to be expanded (in Linux, fs/aio.c:aio_ring_mmap()
 	// sets VM_DONTEXPAND).
-	if offset != 0 || uint64(ar.Length()) != aioRingBufferSize {
+	if offset != 0 || uint64(ar.Length()) != m.fr.Length() {
 		return linuxerr.EFAULT
 	}
 	return nil
@@ -339,14 +335,10 @@ func (m *aioMappable) RemoveMapping(context.Context, memmap.MappingSpace, hostar
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.
-//
-// The caller must not hold ms's AIO manager mutex or the source context's
-// mutex. checklocks cannot express these entry exclusions through the
-// interface-typed mapping space and the context map lookup.
 func (m *aioMappable) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, dstAR hostarch.AddrRange, offset uint64, _ bool) error {
 	// Don't allow mappings to be expanded (in Linux, fs/aio.c:aio_ring_mmap()
 	// sets VM_DONTEXPAND).
-	if offset != 0 || uint64(dstAR.Length()) != aioRingBufferSize {
+	if offset != 0 || srcAR.Length() < dstAR.Length() || uint64(dstAR.Length()) != m.fr.Length() {
 		return linuxerr.EFAULT
 	}
 	// Require that the mapping correspond to a live AIOContext. Compare
@@ -358,19 +350,11 @@ func (m *aioMappable) CopyMapping(ctx context.Context, ms memmap.MappingSpace, s
 	am := &mm.aioManager
 	am.mu.Lock()
 	defer am.mu.Unlock()
-	oldID := uint64(srcAR.Start)
-	aioCtx, ok := am.contexts[oldID]
-	if !ok {
+	aio := am.lookupLocked(m.id, uint64(srcAR.Start))
+	if aio == nil || aio.ring != m {
 		return linuxerr.EINVAL
 	}
-	aioCtx.mu.Lock()
-	defer aioCtx.mu.Unlock()
-	if aioCtx.dead {
-		return linuxerr.EINVAL
-	}
-	// Use the new ID for the AIOContext.
-	am.contexts[uint64(dstAR.Start)] = aioCtx
-	delete(am.contexts, oldID)
+	aio.addr = uint64(dstAR.Start)
 	return nil
 }
 
@@ -405,35 +389,50 @@ func (m *aioMappable) InvalidateUnsavable(ctx context.Context) error {
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 // +checklocksexclude:mm.aioManager.mu
-func (mm *MemoryManager) NewAIOContext(ctx context.Context, events uint32) (uint64, error) {
-	// libaio get_ioevents() expects context "handle" to be a valid address.
-	// libaio peeks inside looking for a magic number. This function allocates
-	// a page per context and keeps it set to zeroes to ensure it will not
-	// match AIO_RING_MAGIC and make libaio happy.
-	m, err := newAIOMappable(ctx, mm.mf)
+func (mm *MemoryManager) NewAIOContext(ctx context.Context, events uint32, reserved *atomicbitops.Int32) (uint64, *AIOContext, error) {
+	if events == 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	for {
+		used := reserved.Load()
+		if events > uint32(linux.AIOMaxNr-used) {
+			return 0, nil, linuxerr.EAGAIN
+		}
+		if reserved.CompareAndSwap(used, used+int32(events)) {
+			break
+		}
+	}
+	addr, aio, err := mm.createAIOContext(ctx, events, reserved)
 	if err != nil {
-		return 0, err
+		reserved.Add(-int32(events))
+	}
+	return addr, aio, err
+}
+
+func (mm *MemoryManager) createAIOContext(ctx context.Context, events uint32, reserved *atomicbitops.Int32) (uint64, *AIOContext, error) {
+	m, err := newAIOMappable(ctx, mm.mf, events)
+	if err != nil {
+		return 0, nil, err
 	}
 	defer m.DecRef(ctx)
+	view, err := m.mf.MapInternal(m.fr, hostarch.ReadWrite)
+	if err != nil {
+		return 0, nil, err
+	}
+	*ringHeader(view) = linux.AIORing{Nr: m.slots(), Magic: linux.AIO_RING_MAGIC, CompatFeatures: 1, HeaderLength: linux.AIORingSize}
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:          aioRingBufferSize,
+		Length:          m.fr.Length(),
 		MappingIdentity: m,
 		Mappable:        m,
-		// Linux uses "do_mmap_pgoff(..., PROT_READ | PROT_WRITE, ...)" in
-		// fs/aio.c:aio_setup_ring(). Since we don't implement AIO_RING_MAGIC,
-		// user mode should not write to this page.
-		Perms:    hostarch.Read,
-		MaxPerms: hostarch.Read,
+		DontFork:        true,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.ReadWrite,
 	})
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	id := uint64(addr)
-	if !mm.aioManager.newAIOContext(events, id) {
-		mm.MUnmap(ctx, addr, aioRingBufferSize)
-		return 0, linuxerr.EINVAL
-	}
-	return id, nil
+	return id, mm.aioManager.newAIOContext(events, id, m, view, reserved), nil
 }
 
 // DestroyAIOContext destroys an asynchronous I/O context. It returns the
@@ -443,51 +442,84 @@ func (mm *MemoryManager) NewAIOContext(ctx context.Context, events uint32) (uint
 // +checklocksexclude:mm.activeMu
 // +checklocksexclude:mm.aioManager.mu
 func (mm *MemoryManager) DestroyAIOContext(ctx context.Context, id uint64) *AIOContext {
-	if !mm.isValidAddr(ctx, id) {
+	ringID, err := mm.aioRingID(ctx, id)
+	if err != nil {
 		return nil
 	}
 
-	// Only unmaps after it assured that the address is a valid aio context to
-	// prevent random memory from been unmapped.
-	//
-	// Note: It's possible to unmap this address and map something else into
-	// the same address. Then it would be unmapping memory that it doesn't own.
-	// This is, however, the way Linux implements AIO. Keeps the same [weird]
-	// semantics in case anyone relies on it.
-	mm.MUnmap(ctx, hostarch.Addr(id), aioRingBufferSize)
-
-	mm.aioManager.mu.Lock()
-	defer mm.aioManager.mu.Unlock()
-	return mm.destroyAIOContextLocked(ctx, id)
+	return mm.destroyAIOContext(ctx, ringID, func(aio *AIOContext) bool { return aio.addr == id })
 }
 
-// LookupAIOContext looks up the given context. It returns false if the context
-// does not exist.
+// AbortAIOContext rolls back setup if copying the handle to the caller failed.
+// The mapping or its user-writable header may already have changed.
+func (mm *MemoryManager) AbortAIOContext(ctx context.Context, aio *AIOContext) {
+	mm.destroyAIOContext(ctx, aio.ring.id, func(registered *AIOContext) bool { return registered == aio })
+}
+
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+// +checklocksexclude:mm.aioManager.mu
+func (mm *MemoryManager) destroyAIOContext(ctx context.Context, ringID uint32, matches func(*AIOContext) bool) *AIOContext {
+	// Serialize removal with mremap and address reuse by a new context.
+	mm.mappingMu.Lock()
+	mm.aioManager.mu.Lock()
+	aio := mm.aioManager.contexts[ringID]
+	if aio == nil || !matches(aio) {
+		mm.aioManager.mu.Unlock()
+		mm.mappingMu.Unlock()
+		return nil
+	}
+	delete(mm.aioManager.contexts, ringID)
+	aio.destroy(ctx)
+	mm.aioManager.mu.Unlock()
+	var dropped []memmap.MappingIdentity
+	ar, ok := hostarch.Addr(aio.addr).ToRange(aio.ring.fr.Length())
+	if ok && !mm.isSealedLocked(ar) {
+		_, dropped = mm.unmapLocked(ctx, ar, dropped)
+	}
+	mm.mappingMu.Unlock()
+	for _, identity := range dropped {
+		identity.DecRef(ctx)
+	}
+	return aio
+}
+
+// LookupAIOContext returns the context and makes its ring available to the sentry.
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 // +checklocksexclude:mm.aioManager.mu
-func (mm *MemoryManager) LookupAIOContext(ctx context.Context, id uint64) (*AIOContext, bool) {
-	aioCtx, ok := mm.aioManager.lookupAIOContext(id)
-	if !ok {
-		return nil, false
+func (mm *MemoryManager) LookupAIOContext(ctx context.Context, id uint64) (*AIOContext, error) {
+	ringID, err := mm.aioRingID(ctx, id)
+	if err != nil {
+		return nil, linuxerr.EINVAL
 	}
-
-	// Protect against 'id' that is inaccessible.
-	if !mm.isValidAddr(ctx, id) {
-		return nil, false
+	mm.aioManager.mu.Lock()
+	aio := mm.aioManager.lookupLocked(ringID, id)
+	mm.aioManager.mu.Unlock()
+	if aio == nil {
+		return nil, linuxerr.EINVAL
 	}
-
-	return aioCtx, true
+	aio.mu.Lock()
+	defer aio.mu.Unlock()
+	if aio.dead {
+		return nil, linuxerr.EINVAL
+	}
+	// Rebuild the internal mapping lazily after checkpoint restore.
+	if aio.view.IsEmpty() {
+		view, err := aio.ring.mf.MapInternal(aio.ring.fr, hostarch.ReadWrite)
+		if err != nil {
+			return nil, err
+		}
+		aio.view = view
+	}
+	return aio, nil
 }
 
-// isValidAddr determines if the address `id` is valid. (Linux also reads 4
-// bytes from id).
-//
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) isValidAddr(ctx context.Context, id uint64) bool {
+func (mm *MemoryManager) aioRingID(ctx context.Context, addr uint64) (uint32, error) {
 	var buf [4]byte
-	_, err := mm.CopyIn(ctx, hostarch.Addr(id), buf[:], usermem.IOOpts{})
-	return err == nil
+	_, err := mm.CopyIn(ctx, hostarch.Addr(addr), buf[:], usermem.IOOpts{})
+	return hostarch.ByteOrder.Uint32(buf[:]), err
 }
