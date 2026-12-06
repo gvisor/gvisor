@@ -95,23 +95,20 @@ func TestSegmentCoalescedTCP(t *testing.T) {
 			pkt := newForwardedTCPPacket(t, payload, 100, parseTCP)
 			defer pkt.DecRef()
 
-			segs, ok := ip.SegmentCoalescedTCP(pkt, 1000, 0, setIPv4Length)
-			if !ok {
-				t.Fatal("ip.SegmentCoalescedTCP(...) = _, false, want _, true")
-			}
-			defer segs.DecRef()
-
 			wantSizes := []int{100, 100, 50}
-			if got := segs.Len(); got != len(wantSizes) {
-				t.Fatalf("got %d segments, want %d", got, len(wantSizes))
-			}
-			off := 0
-			for i, seg := range segs.AsSlice() {
+			i, off := 0, 0
+			sent, remain, ok, err := ip.SegmentCoalescedTCP(pkt, 1000, 0, setIPv4Length, func(seg *stack.PacketBuffer) tcpip.Error {
+				defer func() { i++ }()
+				if i >= len(wantSizes) {
+					t.Errorf("got more than %d segments", len(wantSizes))
+					return nil
+				}
 				v := stack.PayloadSince(seg.NetworkHeader())
 				defer v.Release()
 				ipHdr := header.IPv4(v.AsSlice())
 				if !ipHdr.IsValid(len(v.AsSlice())) || !ipHdr.IsChecksumValid() {
-					t.Fatalf("segment %d: invalid IPv4 header %x", i, []byte(ipHdr))
+					t.Errorf("segment %d: invalid IPv4 header %x", i, []byte(ipHdr))
+					return nil
 				}
 				tcpHdr := header.TCP(ipHdr.Payload())
 				if got, want := tcpHdr.SequenceNumber(), uint32(segmentTestSeqNum+off); got != want {
@@ -125,8 +122,44 @@ func TestSegmentCoalescedTCP(t *testing.T) {
 					t.Errorf("segment %d: invalid TCP checksum", i)
 				}
 				off += wantSizes[i]
+				return nil
+			})
+			if !ok || err != nil {
+				t.Fatalf("ip.SegmentCoalescedTCP(...) = _, _, %t, %v, want _, _, true, nil", ok, err)
+			}
+			if sent != len(wantSizes) || remain != 0 || i != len(wantSizes) {
+				t.Errorf("got sent, remain = %d, %d after %d writes, want %d, 0 after %d writes", sent, remain, i, len(wantSizes), len(wantSizes))
 			}
 		})
+	}
+}
+
+func TestSegmentCoalescedTCPReleasesEachSegmentAfterWrite(t *testing.T) {
+	pkt := newForwardedTCPPacket(t, make([]byte, 400), 100, true)
+	defer pkt.DecRef()
+
+	var held []*stack.PacketBuffer
+	defer func() {
+		for _, seg := range held {
+			seg.DecRef()
+		}
+	}()
+	_, _, ok, err := ip.SegmentCoalescedTCP(pkt, 1000, 0, setIPv4Length, func(seg *stack.PacketBuffer) tcpip.Error {
+		// By the time the next segment is written, only this test should
+		// still hold the previous one.
+		if n := len(held); n > 0 {
+			if got := held[n-1].ReadRefs(); got != 1 {
+				t.Errorf("segment %d: got %d references while writing the next one, want 1", n-1, got)
+			}
+		}
+		held = append(held, seg.IncRef())
+		return nil
+	})
+	if !ok || err != nil {
+		t.Fatalf("ip.SegmentCoalescedTCP(...) = _, _, %t, %v, want _, _, true, nil", ok, err)
+	}
+	if got := len(held); got != 4 {
+		t.Errorf("got %d segments, want 4", got)
 	}
 }
 
@@ -150,30 +183,33 @@ func TestSegmentCoalescedTCPDoesNotSegment(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			pkt := newForwardedTCPPacket(t, make([]byte, 250), test.groSegmentSize, true)
 			defer pkt.DecRef()
-			if segs, ok := ip.SegmentCoalescedTCP(pkt, test.maxTransportLen, 0, setIPv4Length); ok {
-				segs.DecRef()
-				t.Fatal("ip.SegmentCoalescedTCP(...) = _, true, want _, false")
+			calls := 0
+			_, _, ok, _ := ip.SegmentCoalescedTCP(pkt, test.maxTransportLen, 0, setIPv4Length, func(*stack.PacketBuffer) tcpip.Error {
+				calls++
+				return nil
+			})
+			if ok || calls != 0 {
+				t.Fatalf("ip.SegmentCoalescedTCP(...) = _, _, %t, _ after %d writes, want _, _, false, _ after 0 writes", ok, calls)
 			}
 		})
 	}
 }
 
-func TestWriteSegmentsStopsAtFirstError(t *testing.T) {
+func TestSegmentCoalescedTCPStopsAtFirstError(t *testing.T) {
 	pkt := newForwardedTCPPacket(t, make([]byte, 400), 100, true)
 	defer pkt.DecRef()
-	segs, ok := ip.SegmentCoalescedTCP(pkt, 1000, 0, setIPv4Length)
-	if !ok {
-		t.Fatal("ip.SegmentCoalescedTCP(...) = _, false, want _, true")
-	}
 
 	calls := 0
-	sent, remain, err := ip.WriteSegments(segs, func(*stack.PacketBuffer) tcpip.Error {
+	sent, remain, ok, err := ip.SegmentCoalescedTCP(pkt, 1000, 0, setIPv4Length, func(*stack.PacketBuffer) tcpip.Error {
 		calls++
 		if calls == 2 {
 			return &tcpip.ErrNoBufferSpace{}
 		}
 		return nil
 	})
+	if !ok {
+		t.Fatal("ip.SegmentCoalescedTCP(...) = _, _, false, _, want _, _, true, _")
+	}
 	if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok {
 		t.Errorf("got err = %v, want %s", err, &tcpip.ErrNoBufferSpace{})
 	}

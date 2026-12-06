@@ -806,16 +806,16 @@ func packetMustBeFragmented(pkt *stack.PacketBuffer, networkMTU uint32) bool {
 //
 // Only packets whose TCP header directly follows the fixed IPv6 header are
 // segmented.
-func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reserveHeaderBytes int) (stack.PacketBufferList, bool) {
+func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reserveHeaderBytes int, write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
 	if !pkt.NetworkPacketInfo.IsForwardedPacket || pkt.GROSegmentSize == 0 {
-		return stack.PacketBufferList{}, false
+		return 0, 0, false, nil
 	}
 	if header.IPv6(pkt.NetworkHeader().Slice()).NextHeader() != uint8(header.TCPProtocolNumber) {
-		return stack.PacketBufferList{}, false
+		return 0, 0, false, nil
 	}
 	return ip.SegmentCoalescedTCP(pkt, networkMTU, reserveHeaderBytes, func(_ int, netHdr []byte, transportLen int) {
 		header.IPv6(netHdr).SetPayloadLength(uint16(transportLen))
-	})
+	}, write)
 }
 
 // handleFragments fragments pkt and calls the handler function on each
@@ -1036,10 +1036,9 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol
 	}
 
 	if packetMustBeFragmented(pkt, networkMTU) {
-		if segs, ok := segmentForwardedGROPacket(pkt, networkMTU, int(r.MaxHeaderLength())); ok {
-			sent, remain, err := ip.WriteSegments(segs, func(seg *stack.PacketBuffer) tcpip.Error {
-				return e.nic.WritePacket(r, seg)
-			})
+		if sent, remain, ok, err := segmentForwardedGROPacket(pkt, networkMTU, int(r.MaxHeaderLength()), func(seg *stack.PacketBuffer) tcpip.Error {
+			return e.nic.WritePacket(r, seg)
+		}); ok {
 			stats.PacketsSent.IncrementBy(uint64(sent))
 			stats.OutgoingPacketErrors.IncrementBy(uint64(remain))
 			return err

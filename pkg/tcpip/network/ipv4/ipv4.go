@@ -697,10 +697,9 @@ func (e *endpoint) writePacketPostRouting(r *stack.Route, pkt *stack.PacketBuffe
 	}
 
 	if packetMustBeFragmented(pkt, networkMTU) {
-		if segs, ok := segmentForwardedGROPacket(pkt, networkMTU, int(r.MaxHeaderLength())); ok {
-			sent, remain, err := ip.WriteSegments(segs, func(seg *stack.PacketBuffer) tcpip.Error {
-				return e.nic.WritePacket(r, seg)
-			})
+		if sent, remain, ok, err := segmentForwardedGROPacket(pkt, networkMTU, int(r.MaxHeaderLength()), func(seg *stack.PacketBuffer) tcpip.Error {
+			return e.nic.WritePacket(r, seg)
+		}); ok {
 			stats.PacketsSent.IncrementBy(uint64(sent))
 			stats.OutgoingPacketErrors.IncrementBy(uint64(remain))
 			return err
@@ -2083,13 +2082,13 @@ func packetMustBeFragmented(pkt *stack.PacketBuffer, networkMTU uint32) bool {
 // offload coalesced, if its segments fit networkMTU. Receive offload, not the
 // sender, made the packet this large, so it is segmented rather than
 // fragmented or dropped, whether or not DF is set.
-func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reserveHeaderBytes int) (stack.PacketBufferList, bool) {
+func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reserveHeaderBytes int, write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
 	if !pkt.NetworkPacketInfo.IsForwardedPacket || pkt.GROSegmentSize == 0 {
-		return stack.PacketBufferList{}, false
+		return 0, 0, false, nil
 	}
 	h := header.IPv4(pkt.NetworkHeader().Slice())
 	if h.TransportProtocol() != header.TCPProtocolNumber || h.More() || h.FragmentOffset() != 0 {
-		return stack.PacketBufferList{}, false
+		return 0, 0, false, nil
 	}
 	id := h.ID()
 	return ip.SegmentCoalescedTCP(pkt, networkMTU, reserveHeaderBytes, func(i int, netHdr []byte, transportLen int) {
@@ -2098,7 +2097,7 @@ func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reser
 		h.SetID(id + uint16(i))
 		h.SetChecksum(0)
 		h.SetChecksum(^h.CalculateChecksum())
-	})
+	}, write)
 }
 
 // Options holds options to configure a new protocol.

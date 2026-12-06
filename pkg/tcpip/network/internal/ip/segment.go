@@ -33,32 +33,36 @@ import (
 // network header, and the length of its TCP header and payload, and must
 // update the network header's length and checksum.
 //
-// It returns false, and no packets, if pkt has no valid TCP header or if a
-// segment's TCP header and payload would exceed maxTransportLen. Otherwise the
-// caller owns the returned packets.
-func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserveHeaderBytes int, setNetworkLength func(i int, netHdr []byte, transportLen int)) (stack.PacketBufferList, bool) {
-	var segs stack.PacketBufferList
+// Each segment is passed to write as soon as it is built and released after
+// write returns, so at most one segment exists at a time. Segmentation stops
+// at the first error from write.
+//
+// It returns ok false, without calling write, if pkt has no valid TCP header
+// or if a segment's TCP header and payload would exceed maxTransportLen.
+// Otherwise it returns ok true, the number of segments written, and the number
+// not written, which includes the one that failed.
+func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserveHeaderBytes int, setNetworkLength func(i int, netHdr []byte, transportLen int), write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
 	mss := int(pkt.GROSegmentSize)
 	if mss == 0 {
-		return segs, false
+		return 0, 0, false, nil
 	}
 
 	tcpHdr := header.TCP(pkt.TransportHeader().Slice())
 	if len(tcpHdr) == 0 {
-		b, ok := pkt.Data().PullUp(header.TCPMinimumSize)
-		if !ok {
-			return segs, false
+		b, pulled := pkt.Data().PullUp(header.TCPMinimumSize)
+		if !pulled {
+			return 0, 0, false, nil
 		}
-		if b, ok = pkt.Data().PullUp(int(header.TCP(b).DataOffset())); !ok {
-			return segs, false
+		if b, pulled = pkt.Data().PullUp(int(header.TCP(b).DataOffset())); !pulled {
+			return 0, 0, false, nil
 		}
 		tcpHdr = header.TCP(b)
 	}
 	if len(tcpHdr) < header.TCPMinimumSize || int(tcpHdr.DataOffset()) != len(tcpHdr) {
-		return segs, false
+		return 0, 0, false, nil
 	}
 	if uint32(len(tcpHdr)+mss) > maxTransportLen {
-		return segs, false
+		return 0, 0, false, nil
 	}
 
 	payload := pkt.Data().ToBuffer()
@@ -66,6 +70,7 @@ func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserv
 	if len(pkt.TransportHeader().Slice()) == 0 {
 		payload.TrimFront(int64(len(tcpHdr)))
 	}
+	total := (int(payload.Size()) + mss - 1) / mss
 
 	netHdr := pkt.NetworkHeader().Slice()
 	seq := tcpHdr.SequenceNumber()
@@ -109,20 +114,11 @@ func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserv
 		segTCP.SetChecksum(0)
 		segTCP.SetChecksum(^segTCP.CalculateChecksum(xsum))
 
-		segs.PushBack(seg)
-	}
-	return segs, true
-}
-
-// WriteSegments calls write for each packet in segs, stopping at the first
-// error, and then releases segs. It returns the number of packets written and
-// the number not written, which includes the one that failed.
-func WriteSegments(segs stack.PacketBufferList, write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, err tcpip.Error) {
-	defer segs.DecRef()
-	for i, seg := range segs.AsSlice() {
-		if err := write(seg); err != nil {
-			return i, segs.Len() - i, err
+		writeErr := write(seg)
+		seg.DecRef()
+		if writeErr != nil {
+			return i, total - i, true, writeErr
 		}
 	}
-	return segs.Len(), 0, nil
+	return total, 0, true, nil
 }
