@@ -1,5 +1,5 @@
-load("@rules_foreign_cc//foreign_cc:defs.bzl", "make")
 load("@//external/tools/plugin-stack:toolchain.bzl", "plugin_toolchain")
+load("@rules_foreign_cc//foreign_cc:defs.bzl", "make")
 
 exports_files(glob(["dpdk/dpdk-v18.11_patches/*.patch"]))
 
@@ -13,9 +13,10 @@ filegroup(
         "mk/**",
     ]),
 )
+
 config_setting(
     name = "plugin_tldk_condition",
-    values = {"define": "plugin_tldk=true"},
+    flag_values = {"@//tools:plugin_tldk": "true"},
 )
 
 plugin_toolchain(

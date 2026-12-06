@@ -1,4 +1,4 @@
-load("@bazel_skylib//rules:common_settings.bzl", "bool_setting")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "bool_setting")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//tools:defs.bzl", "bzl_library", "go_cov", "gotsan_flag_values", "gotsan_values", "select_goarch")
 
@@ -11,6 +11,12 @@ bool_setting(
     name = "export_go_sources",
     build_setting_default = False,
     visibility = ["//:sandbox"],
+)
+
+bool_flag(
+    name = "plugin_tldk",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
