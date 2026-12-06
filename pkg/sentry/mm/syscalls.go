@@ -45,6 +45,7 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	// Don't bother trying existingPMAsLocked; in most cases, if we did have
 	// existing pmas, we wouldn't have faulted.
 
+retry:
 	// Ensure that we have a usable vma. Here and below, since we are only
 	// asking for a single page, there is no possibility of partial success,
 	// and any error is immediately fatal.
@@ -62,6 +63,19 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	if err != nil {
 		mm.activeMu.Unlock()
 		return err
+	}
+
+	if mf, fr, ok := mm.unloadedMapRangeLocked(pseg, ar); ok {
+		// Wait for async page loading without holding activeMu, so that other
+		// faults and syscalls don't wait for it.
+		mf.IncRef(fr, 0)
+		mm.activeMu.Unlock()
+		err := mf.AwaitLoad(fr)
+		mf.DecRef(fr)
+		if err != nil {
+			return err
+		}
+		goto retry
 	}
 
 	// Downgrade to a read-lock on activeMu since we don't need to mutate pmas
