@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -407,6 +408,17 @@ type Config struct {
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
+	// FaultAllocAlignShift is mm.MemoryManagerOpts.FaultAllocAlignShift, or -1
+	// for unspecified default behavior.
+	FaultAllocAlignShift int `flag:"fault-alloc-align-shift"`
+
+	// FaultCopyAlignShift is mm.MemoryManagerOpts.FaultCopyAlignShift, or -1
+	// for unspecified default behavior.
+	FaultCopyAlignShift int `flag:"fault-copy-align-shift"`
+
+	// AppMemoryAccounting controls application memory accounting behavior.
+	AppMemoryAccounting AppMemoryAccounting `flag:"app-memory-accounting"`
+
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
@@ -649,6 +661,17 @@ func (c *Config) Validate() error {
 	}
 	if c.TBFBurst > maxQDiscTBFBurst {
 		return fmt.Errorf("qdisc-tbf-burst must be <= %d, got: %d", maxQDiscTBFBurst, c.TBFBurst)
+	}
+	for _, shift := range []struct {
+		flag  string
+		value int
+	}{
+		{"fault-alloc-align-shift", c.FaultAllocAlignShift},
+		{"fault-copy-align-shift", c.FaultCopyAlignShift},
+	} {
+		if shift.value < -1 || shift.value >= int(hostarch.AddrBits) {
+			return fmt.Errorf("%s must be in the range [-1, %d), got: %d", shift.flag, hostarch.AddrBits, shift.value)
+		}
 	}
 	if c.QDisc == QDiscTBF {
 		if c.TBFRate == 0 {
@@ -1931,6 +1954,54 @@ func (p RestoreSpecValidationPolicy) String() string {
 		return "enforce"
 	default:
 		panic(fmt.Sprintf("invalid restore spec validation policy %d", p))
+	}
+}
+
+// AppMemoryAccounting is the type of Config.AppMemoryAccounting.
+type AppMemoryAccounting int
+
+// AppMemoryAccounting values.
+const (
+	// AppMemoryAccountingCommitted represents pgalloc.MemoryAccountingCommitted.
+	AppMemoryAccountingCommitted AppMemoryAccounting = iota
+
+	// AppMemoryAccountingAllocated represents pgalloc.MemoryAccountingAllocated.
+	AppMemoryAccountingAllocated
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *AppMemoryAccounting) Set(v string) error {
+	switch v {
+	case "committed":
+		*p = AppMemoryAccountingCommitted
+	case "allocated":
+		*p = AppMemoryAccountingAllocated
+	default:
+		return fmt.Errorf("invalid memory accounting mode %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to `p`.
+// Useful in flag declaration line.
+func (p AppMemoryAccounting) Ptr() *AppMemoryAccounting {
+	return &p
+}
+
+// Get implements flag.Get.
+func (p *AppMemoryAccounting) Get() any {
+	return *p
+}
+
+// String implements flag.String.
+func (p AppMemoryAccounting) String() string {
+	switch p {
+	case AppMemoryAccountingCommitted:
+		return "committed"
+	case AppMemoryAccountingAllocated:
+		return "allocated"
+	default:
+		panic(fmt.Sprintf("invalid memory accounting mode %d", p))
 	}
 }
 
