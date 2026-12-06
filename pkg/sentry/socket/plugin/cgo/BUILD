@@ -7,7 +7,7 @@ package(
 
 config_setting(
     name = "network_plugins",
-    values = {"define": "network_plugins=true"},
+    flag_values = {"//tools:plugin_tldk": "true"},
 )
 
 go_library(
