@@ -102,6 +102,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:chmod_test",
@@ -194,6 +195,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:creat_test",
@@ -298,6 +300,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:fsync_test",
@@ -323,6 +326,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     shard_count = most_shards,
@@ -429,12 +433,14 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:link_test",
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:lseek_test",
@@ -463,12 +469,14 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:mkdir_test",
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:mknod_test",
@@ -494,6 +502,7 @@ syscall_test(
 
 syscall_test(
     size = "medium",
+    add_ext4_overlay = True,
     shard_count = more_shards,
     test = "//test/syscalls/linux:mmap_test",
 )
@@ -538,12 +547,14 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:open_create_test",
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     shard_count = more_shards,
@@ -743,6 +754,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:read_test",
@@ -769,6 +781,7 @@ syscall_test(
 
 syscall_test(
     size = "medium",
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:rename_test",
@@ -1225,6 +1238,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     # TODO(b/323000153): Enable S/R only for the overlay variant.
@@ -1246,6 +1260,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     requires_atime = True,
@@ -1311,6 +1326,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:truncate_test",
@@ -1352,6 +1368,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:unlink_test",
@@ -1362,6 +1379,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     test = "//test/syscalls/linux:utimes_test",
 )
 
@@ -1405,6 +1423,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:write_test",
@@ -1460,6 +1479,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_ext4_overlay = True,
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:xattr_test",
