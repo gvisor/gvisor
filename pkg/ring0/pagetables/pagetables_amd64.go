@@ -112,3 +112,40 @@ type PTEs [entriesPerPage]PTE
 func newPTEs() *PTEs {
 	return new(PTEs)
 }
+
+// fillNew fills a new table with super pages when the mapping covers all of it
+// and the physical address is aligned to size. This avoids an atomic store per
+// entry: the KVM platform maps the whole lower half of the address space
+// (~131k 1GiB entries) every time it creates a VM.
+//
+//go:nosplit
+func (v *mapVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool {
+	p := v.physical + (start - v.target)
+	if end-start != size*entriesPerPage || p&(size-1) != 0 || !v.opts.AccessType.Any() {
+		return false
+	}
+	var tmpl PTE
+	tmpl.SetSuper()
+	tmpl.Set(0, v.opts)
+	bits := uintptr(tmpl)
+	for i := range entries {
+		entries[i] = PTE(bits | p)
+		p += size
+	}
+	return true
+}
+
+// fillNew is never called for unmap: it does not allocate.
+//
+//go:nosplit
+func (*unmapVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool { return false }
+
+// fillNew is never called for empty: it does not allocate.
+//
+//go:nosplit
+func (*emptyVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool { return false }
+
+// fillNew is never called for lookup: it does not allocate.
+//
+//go:nosplit
+func (*lookupVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool { return false }
