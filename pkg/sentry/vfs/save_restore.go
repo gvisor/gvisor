@@ -330,4 +330,7 @@ func (vfs *VirtualFilesystem) afterLoad(goContext.Context) {
 	if vfs.dynCharDevMajorShared == nil {
 		vfs.dynCharDevMajorShared = make(map[SharedDynamicCharDevMajorKey]uint32)
 	}
+	if vfs.dynCharDevMajorSharedMinors == nil {
+		vfs.dynCharDevMajorSharedMinors = make(map[SharedDynamicCharDevMajorKey]*dynMinorPool)
+	}
 }

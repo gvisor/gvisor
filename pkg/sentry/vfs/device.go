@@ -101,6 +101,28 @@ func (vfs *VirtualFilesystem) RegisterDevice(kind DeviceKind, major, minor uint3
 	return nil
 }
 
+// UnregisterDevice removes the Device registered for (kind, major, minor) if
+// it matches dev. It returns true if the registration was removed.
+//
+// UnregisterDevice does not release dynamic device numbers; callers that
+// allocated (major, minor) via GetDynamicCharDevMajor or
+// GetSharedDynamicCharDevNumber must call UnregisterDevice before releasing
+// them. Because OpenDeviceSpecialFile releases devicesMu before calling
+// Device.Open and a released dynamic number may immediately be reused, an
+// in-flight open may still invoke dev.Open after UnregisterDevice returns, and
+// Device.Open must not look itself up by (major, minor).
+func (vfs *VirtualFilesystem) UnregisterDevice(kind DeviceKind, major, minor uint32, dev Device) bool {
+	tup := devTuple{kind, major, minor}
+	vfs.devicesMu.Lock()
+	defer vfs.devicesMu.Unlock()
+	existing, ok := vfs.devices[tup]
+	if !ok || existing.dev != dev {
+		return false
+	}
+	delete(vfs.devices, tup)
+	return true
+}
+
 // ForEachDevice calls the given callback for each registered device.
 func (vfs *VirtualFilesystem) ForEachDevice(cb func(pathname string, kind DeviceKind, major, minor uint32, perms uint16) error) error {
 	vfs.devicesMu.Lock()
@@ -140,8 +162,8 @@ func (vfs *VirtualFilesystem) GetRegisteredDevice(kind DeviceKind, major, minor 
 func (vfs *VirtualFilesystem) OpenDeviceSpecialFile(ctx context.Context, mnt *Mount, d *Dentry, kind DeviceKind, major, minor uint32, opts *OpenOptions) (*FileDescription, error) {
 	tup := devTuple{kind, major, minor}
 	vfs.devicesMu.RLock()
-	defer vfs.devicesMu.RUnlock()
 	rd, ok := vfs.devices[tup]
+	vfs.devicesMu.RUnlock()
 	if !ok {
 		return nil, linuxerr.ENXIO
 	}
@@ -185,7 +207,25 @@ const (
 	CheckpointDeviceMajorKey SharedDynamicCharDevMajorKey = iota
 	// FSCheckpointDeviceMajorKey is used for /proc/gvisor/fscheckpoint.
 	FSCheckpointDeviceMajorKey
+	// CUSEDeviceMajorKey is used for CUSE character devices that request both
+	// a dynamic major and a dynamic minor (dev_major == dev_minor == 0). Unlike
+	// Linux (which allocates one dynamic major per such device, with minor 0),
+	// these devices share this major with sequential minors, so userspace must
+	// discover (major, minor) via stat(2) on /dev/<name> rather than
+	// /proc/devices. CUSE devices that request a nonzero minor with a zero
+	// major get their own major from GetDynamicCharDevMajor and keep the
+	// requested minor, as in Linux.
+	CUSEDeviceMajorKey
 )
+
+// dynMinorPool tracks allocated 20-bit minor numbers under a shared dynamic
+// major number.
+//
+// +stateify savable
+type dynMinorPool struct {
+	next uint32
+	used map[uint32]struct{}
+}
 
 // GetSharedDynamicCharDevMajor returns the major device number associated with
 // key, allocating one on first use. All callers passing the same key receive
@@ -206,6 +246,11 @@ const (
 func (vfs *VirtualFilesystem) GetSharedDynamicCharDevMajor(key SharedDynamicCharDevMajorKey) (uint32, error) {
 	vfs.dynCharDevMajorMu.Lock()
 	defer vfs.dynCharDevMajorMu.Unlock()
+	return vfs.getSharedDynamicCharDevMajorLocked(key)
+}
+
+// Preconditions: vfs.dynCharDevMajorMu must be locked.
+func (vfs *VirtualFilesystem) getSharedDynamicCharDevMajorLocked(key SharedDynamicCharDevMajorKey) (uint32, error) {
 	if major, ok := vfs.dynCharDevMajorShared[key]; ok {
 		return major, nil
 	}
@@ -215,6 +260,57 @@ func (vfs *VirtualFilesystem) GetSharedDynamicCharDevMajor(key SharedDynamicChar
 	}
 	vfs.dynCharDevMajorShared[key] = major
 	return major, nil
+}
+
+// GetSharedDynamicCharDevNumber allocates a (major, minor) character device
+// number pair under the shared dynamic major for key. The returned pair should
+// be released with PutSharedDynamicCharDevNumber after calling
+// UnregisterDevice.
+//
+// A given SharedDynamicCharDevMajorKey must be used exclusively with either
+// GetSharedDynamicCharDevMajor or GetSharedDynamicCharDevNumber, and callers
+// must never register an explicit (major, minor) under a shared dynamic major.
+func (vfs *VirtualFilesystem) GetSharedDynamicCharDevNumber(key SharedDynamicCharDevMajorKey) (uint32, uint32, error) {
+	vfs.dynCharDevMajorMu.Lock()
+	defer vfs.dynCharDevMajorMu.Unlock()
+	major, err := vfs.getSharedDynamicCharDevMajorLocked(key)
+	if err != nil {
+		return 0, 0, err
+	}
+	pool := vfs.dynCharDevMajorSharedMinors[key]
+	if pool == nil {
+		pool = &dynMinorPool{used: make(map[uint32]struct{})}
+		vfs.dynCharDevMajorSharedMinors[key] = pool
+	} else if pool.used == nil {
+		pool.used = make(map[uint32]struct{})
+	}
+	const maxDevMinor = (1 << 20) - 1
+	for minor := pool.next; minor <= maxDevMinor; minor++ {
+		if _, ok := pool.used[minor]; !ok {
+			pool.used[minor] = struct{}{}
+			pool.next = minor + 1
+			return major, minor, nil
+		}
+	}
+	return 0, 0, linuxerr.EMFILE
+}
+
+// PutSharedDynamicCharDevNumber releases a minor device number returned by
+// GetSharedDynamicCharDevNumber for key.
+func (vfs *VirtualFilesystem) PutSharedDynamicCharDevNumber(key SharedDynamicCharDevMajorKey, major, minor uint32) {
+	vfs.dynCharDevMajorMu.Lock()
+	defer vfs.dynCharDevMajorMu.Unlock()
+	if sharedMajor, ok := vfs.dynCharDevMajorShared[key]; !ok || sharedMajor != major {
+		return
+	}
+	pool := vfs.dynCharDevMajorSharedMinors[key]
+	if pool == nil {
+		return
+	}
+	delete(pool.used, minor)
+	if minor < pool.next {
+		pool.next = minor
+	}
 }
 
 // PutDynamicCharDevMajor deallocates a major device number returned by a
