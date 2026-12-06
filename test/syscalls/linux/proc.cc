@@ -1789,9 +1789,7 @@ TEST(ProcCpuinfo, DeniesWriteRoot) {
 }
 
 #if defined(__aarch64__)
-// On arm64, /proc/cpuinfo and AT_HWCAP both come from elf_hwcap, so the
-// Features line must name exactly the HWCAP bits that getauxval(AT_HWCAP)
-// reports. Names are hwcap_str in arch/arm64/kernel/cpuinfo.c, indexed by bit.
+// Each known feature on arm64 must agree with its bit in the auxiliary vector.
 TEST(ProcCpuinfo, FeaturesMatchAtHwcap) {
   static const char* const kHwcapNames[32] = {
       "fp",       "asimd", "evtstrm", "aes",    "pmull",   "sha1",
@@ -1800,6 +1798,12 @@ TEST(ProcCpuinfo, FeaturesMatchAtHwcap) {
       "sm3",      "sm4",   "asimddp", "sha512", "sve",     "asimdfhm",
       "dit",      "uscat", "ilrcpc",  "flagm",  "ssbs",    "sb",
       "paca",     "pacg",
+  };
+  static const char* const kHwcap2Names[22] = {
+      "dcpodp",  "sve2",   "sveaes", "svepmull", "svebitperm", "svesha3",
+      "svesm4",  "flagm2", "frint",  "svei8mm",  "svef32mm",   "svef64mm",
+      "svebf16", "i8mm",   "bf16",   "dgh",      "rng",        "bti",
+      "mte",     "ecv",    "afp",    "rpres",
   };
 
   std::string proc_cpuinfo =
@@ -1826,6 +1830,14 @@ TEST(ProcCpuinfo, FeaturesMatchAtHwcap) {
     EXPECT_EQ(features.contains(kHwcapNames[bit]), (hwcap & (1UL << bit)) != 0)
         << "feature " << kHwcapNames[bit] << " (HWCAP bit " << bit
         << "), AT_HWCAP=" << absl::StrFormat("%#x", hwcap) << ", cpuinfo:\n"
+        << proc_cpuinfo;
+  }
+  const unsigned long hwcap2 = getauxval(AT_HWCAP2);  // NOLINT
+  for (int bit = 0; bit < 22; bit++) {
+    EXPECT_EQ(features.contains(kHwcap2Names[bit]),
+              (hwcap2 & (1UL << bit)) != 0)
+        << "feature " << kHwcap2Names[bit] << " (HWCAP2 bit " << bit
+        << "), AT_HWCAP2=" << absl::StrFormat("%#x", hwcap2) << ", cpuinfo:\n"
         << proc_cpuinfo;
   }
 }

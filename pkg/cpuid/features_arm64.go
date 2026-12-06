@@ -129,39 +129,93 @@ const (
 	ARM64FeatureFLAGM
 )
 
+// Reserve the first two 32-bit feature blocks for AT_HWCAP.
+const arm64HWCap2Offset = 64
+
+// HWCAP2 features in AT_HWCAP2 bit order.
+const (
+	ARM64FeatureDCPODP Feature = arm64HWCap2Offset + iota
+	ARM64FeatureSVE2
+	ARM64FeatureSVEAES
+	ARM64FeatureSVEPMULL
+	ARM64FeatureSVEBITPERM
+	ARM64FeatureSVESHA3
+	ARM64FeatureSVESM4
+	ARM64FeatureFLAGM2
+	ARM64FeatureFRINT
+	ARM64FeatureSVEI8MM
+	ARM64FeatureSVEF32MM
+	ARM64FeatureSVEF64MM
+	ARM64FeatureSVEBF16
+	ARM64FeatureI8MM
+	ARM64FeatureBF16
+	ARM64FeatureDGH
+	ARM64FeatureRNG
+	ARM64FeatureBTI
+	ARM64FeatureMTE
+	ARM64FeatureECV
+	ARM64FeatureAFP
+	ARM64FeatureRPRES
+)
+
 var allFeatures = map[Feature]allFeatureInfo{
-	ARM64FeatureFP:       {"fp", true},
-	ARM64FeatureASIMD:    {"asimd", true},
-	ARM64FeatureEVTSTRM:  {"evtstrm", true},
-	ARM64FeatureAES:      {"aes", true},
-	ARM64FeaturePMULL:    {"pmull", true},
-	ARM64FeatureSHA1:     {"sha1", true},
-	ARM64FeatureSHA2:     {"sha2", true},
-	ARM64FeatureCRC32:    {"crc32", true},
-	ARM64FeatureATOMICS:  {"atomics", true},
-	ARM64FeatureFPHP:     {"fphp", true},
-	ARM64FeatureASIMDHP:  {"asimdhp", true},
-	ARM64FeatureCPUID:    {"cpuid", true},
-	ARM64FeatureASIMDRDM: {"asimdrdm", true},
-	ARM64FeatureJSCVT:    {"jscvt", true},
-	ARM64FeatureFCMA:     {"fcma", true},
-	ARM64FeatureLRCPC:    {"lrcpc", true},
-	ARM64FeatureDCPOP:    {"dcpop", true},
-	ARM64FeatureSHA3:     {"sha3", true},
-	ARM64FeatureSM3:      {"sm3", true},
-	ARM64FeatureSM4:      {"sm4", true},
-	ARM64FeatureASIMDDP:  {"asimddp", true},
-	ARM64FeatureSHA512:   {"sha512", true},
-	ARM64FeatureSVE:      {"sve", true},
-	ARM64FeatureASIMDFHM: {"asimdfhm", true},
-	ARM64FeatureDIT:      {"dit", true},
-	ARM64FeatureUSCAT:    {"uscat", true},
-	ARM64FeatureILRCPC:   {"ilrcpc", true},
-	ARM64FeatureFLAGM:    {"flagm", true},
+	ARM64FeatureFP:         {"fp", true},
+	ARM64FeatureASIMD:      {"asimd", true},
+	ARM64FeatureEVTSTRM:    {"evtstrm", true},
+	ARM64FeatureAES:        {"aes", true},
+	ARM64FeaturePMULL:      {"pmull", true},
+	ARM64FeatureSHA1:       {"sha1", true},
+	ARM64FeatureSHA2:       {"sha2", true},
+	ARM64FeatureCRC32:      {"crc32", true},
+	ARM64FeatureATOMICS:    {"atomics", true},
+	ARM64FeatureFPHP:       {"fphp", true},
+	ARM64FeatureASIMDHP:    {"asimdhp", true},
+	ARM64FeatureCPUID:      {"cpuid", true},
+	ARM64FeatureASIMDRDM:   {"asimdrdm", true},
+	ARM64FeatureJSCVT:      {"jscvt", true},
+	ARM64FeatureFCMA:       {"fcma", true},
+	ARM64FeatureLRCPC:      {"lrcpc", true},
+	ARM64FeatureDCPOP:      {"dcpop", true},
+	ARM64FeatureSHA3:       {"sha3", true},
+	ARM64FeatureSM3:        {"sm3", true},
+	ARM64FeatureSM4:        {"sm4", true},
+	ARM64FeatureASIMDDP:    {"asimddp", true},
+	ARM64FeatureSHA512:     {"sha512", true},
+	ARM64FeatureSVE:        {"sve", true},
+	ARM64FeatureASIMDFHM:   {"asimdfhm", true},
+	ARM64FeatureDIT:        {"dit", true},
+	ARM64FeatureUSCAT:      {"uscat", true},
+	ARM64FeatureILRCPC:     {"ilrcpc", true},
+	ARM64FeatureFLAGM:      {"flagm", true},
+	ARM64FeatureDCPODP:     {"dcpodp", true},
+	ARM64FeatureSVE2:       {"sve2", true},
+	ARM64FeatureSVEAES:     {"sveaes", true},
+	ARM64FeatureSVEPMULL:   {"svepmull", true},
+	ARM64FeatureSVEBITPERM: {"svebitperm", true},
+	ARM64FeatureSVESHA3:    {"svesha3", true},
+	ARM64FeatureSVESM4:     {"svesm4", true},
+	ARM64FeatureFLAGM2:     {"flagm2", true},
+	ARM64FeatureFRINT:      {"frint", true},
+	ARM64FeatureSVEI8MM:    {"svei8mm", true},
+	ARM64FeatureSVEF32MM:   {"svef32mm", true},
+	ARM64FeatureSVEF64MM:   {"svef64mm", true},
+	ARM64FeatureSVEBF16:    {"svebf16", true},
+	ARM64FeatureI8MM:       {"i8mm", true},
+	ARM64FeatureBF16:       {"bf16", true},
+	ARM64FeatureDGH:        {"dgh", true},
+	ARM64FeatureRNG:        {"rng", true},
+	ARM64FeatureBTI:        {"bti", true},
+	ARM64FeatureMTE:        {"mte", true},
+	ARM64FeatureECV:        {"ecv", true},
+	ARM64FeatureAFP:        {"afp", true},
+	ARM64FeatureRPRES:      {"rpres", true},
 }
 
 func archFlagOrder(fn func(Feature)) {
-	for i := 0; i < len(allFeatures); i++ {
-		fn(Feature(i))
+	for f := ARM64FeatureFP; f <= ARM64FeatureFLAGM; f++ {
+		fn(f)
+	}
+	for f := ARM64FeatureDCPODP; f <= ARM64FeatureRPRES; f++ {
+		fn(f)
 	}
 }
