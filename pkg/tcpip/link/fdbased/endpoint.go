@@ -56,8 +56,12 @@ import (
 
 // linkDispatcher reads packets from the link FD and dispatches them to the
 // NetworkDispatcher.
+//
+// A dispatcher is reused across attachments of its endpoint: each attachment
+// calls prepare(), runs dispatch() until it stops, then calls release().
 type linkDispatcher interface {
 	Stop()
+	prepare()
 	dispatch() (bool, tcpip.Error)
 	release()
 	close()
@@ -128,11 +132,13 @@ type endpoint struct {
 	// caps holds the endpoint capabilities.
 	caps stack.LinkEndpointCapabilities
 
-	// closed is a function to be called when the FD's peer (if any) closes
-	// its end of the communication pipe.
+	// closed is Options.ClosedFunc.
 	closed func(tcpip.Error) `state:"nosave"`
 
 	inboundDispatchers []linkDispatcher
+
+	// detaching is set while Attach(nil) stops the dispatch goroutines.
+	detaching atomicbitops.Bool `state:"nosave"`
 
 	mu endpointRWMutex `state:"nosave"`
 	// +checklocks:mu
@@ -190,8 +196,9 @@ type Options struct {
 	// ethernet frames instead of IP packets.
 	EthernetHeader bool
 
-	// ClosedFunc is a function to be called when an endpoint's peer (if
-	// any) closes its end of the communication pipe.
+	// ClosedFunc is called when a dispatch goroutine exits: on a read error,
+	// when the FD's peer closes, or when the endpoint is detached. The error
+	// is nil unless a read failed.
 	ClosedFunc func(tcpip.Error)
 
 	// Address is the link address for this endpoint. Only used if
@@ -493,6 +500,7 @@ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
 
 	// nil means the NIC is being removed.
 	if dispatcher == nil && e.dispatcher != nil {
+		e.detaching.Store(true)
 		for _, dispatcher := range e.inboundDispatchers {
 			dispatcher.Stop()
 		}
@@ -505,10 +513,12 @@ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
 	defer e.mu.Unlock()
 	if dispatcher != nil && e.dispatcher == nil {
 		e.dispatcher = dispatcher
+		e.detaching.Store(false)
 		// Link endpoints are not savable. When transportation endpoints are
 		// saved, they stop sending outgoing packets and all incoming packets
 		// are rejected.
 		for i := range e.inboundDispatchers {
+			e.inboundDispatchers[i].prepare()
 			e.wg.Add(1)
 			go func(i int) { // S/R-SAFE: See above.
 				e.dispatchLoop(e.inboundDispatchers[i])
@@ -893,7 +903,9 @@ func (e *endpoint) InjectOutbound(dest tcpip.Address, packet *buffer.View) tcpip
 func (e *endpoint) dispatchLoop(inboundDispatcher linkDispatcher) tcpip.Error {
 	for {
 		cont, err := inboundDispatcher.dispatch()
-		if err != nil || !cont {
+		// The FD may stay readable, so check detaching rather than wait for
+		// dispatch to see the stop event.
+		if err != nil || !cont || e.detaching.Load() {
 			if e.closed != nil {
 				e.closed(err)
 			}
