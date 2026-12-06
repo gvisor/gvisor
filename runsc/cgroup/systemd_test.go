@@ -18,9 +18,11 @@ package cgroup
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	systemdDbus "github.com/coreos/go-systemd/v22/dbus"
@@ -34,6 +36,85 @@ var (
 	defaultProps         = []systemdDbus.Property{}
 	mandatoryControllers = []string{"cpu", "cpuset", "io", "memory", "pids"}
 )
+
+func TestCPUUpdateResourcesSystemd(t *testing.T) {
+	app := specs.LinuxCPU{Quota: int64Ptr(50000), Period: uint64Ptr(20000)}
+	for _, tc := range []struct {
+		name, cpuMax string
+		cpu          *specs.LinuxCPU
+		readPeriod   bool
+		targetCPUMax string
+		parentCPUMax string
+		wantErr      string
+		wantPeriod   uint64
+		wantQuota    uint64
+	}{
+		{name: "unified", cpuMax: "50000 100000", wantPeriod: 100000, wantQuota: 500000},
+		{name: "systemd rounds small quota", cpuMax: "500 100000", wantPeriod: 100000, wantQuota: 10000},
+		{name: "unified overrides OCI", cpuMax: "10000 40000", cpu: &app, wantPeriod: 40000, wantQuota: 250000},
+		{name: "quota only", cpuMax: "10000", wantPeriod: 20000, wantQuota: 500000},
+		{name: "quota only uses target period", cpuMax: "50000", readPeriod: true, targetCPUMax: "max 20000", parentCPUMax: "max 100000", wantPeriod: 20000, wantQuota: 2500000},
+		{name: "quota only for a new scope", cpuMax: "50000", readPeriod: true, parentCPUMax: "max 20000", wantPeriod: DefaultCPUPeriod, wantQuota: 500000},
+		{name: "quota only with invalid target period", cpuMax: "50000", readPeriod: true, targetCPUMax: "max 0", parentCPUMax: "max 100000", wantErr: "reading the current cpu.max period"},
+		{name: "max only", cpuMax: "max", wantPeriod: 20000, wantQuota: math.MaxUint64},
+		{name: "max with period", cpuMax: "max 40000", wantPeriod: 40000, wantQuota: math.MaxUint64},
+		{name: "explicit OCI cancellation", cpu: &specs.LinuxCPU{Quota: int64Ptr(-1)}, wantPeriod: 20000, wantQuota: math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &specs.LinuxResources{CPU: tc.cpu, Unified: map[string]string{"memory.high": "1024"}}
+			if tc.cpuMax != "" {
+				res.Unified["cpu.max"] = tc.cpuMax
+			}
+			cg := CreateMockSystemdCgroup()
+			previous := app
+			if tc.readPeriod {
+				scope := &cgroupSystemd{
+					Name: "target", Parent: "test.slice", ScopePrefix: "runsc",
+					cgroupV2: cgroupV2{Mountpoint: t.TempDir()},
+				}
+				scope.Path = filepath.Join(expandSlice(scope.Parent), scope.unitName())
+				path := scope.MakePath("")
+				if err := os.MkdirAll(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(path), "cpu.max"), []byte(tc.parentCPUMax), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.targetCPUMax != "" {
+					if err := os.WriteFile(filepath.Join(path, "cpu.max"), []byte(tc.targetCPUMax), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cg = scope
+				previous = specs.LinuxCPU{}
+			}
+			got, err := CPUUpdateResources(cg, res, previous)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("CPUUpdateResources() error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			props, err := (&cpu2{}).generateProperties(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []systemdDbus.Property{
+				newProp("CPUQuotaPeriodUSec", tc.wantPeriod),
+				newProp("CPUQuotaPerSecUSec", tc.wantQuota),
+			}
+			if diff := cmp.Diff(want, props, cmp.Comparer(func(a, b dbus.Variant) bool { return a.String() == b.String() })); diff != "" {
+				t.Errorf("systemd CPU properties (-want +got):\n%s", diff)
+			}
+			if got.Unified["cpu.max"] != "" || got.Unified["memory.high"] != "1024" || res.Unified["cpu.max"] != tc.cpuMax {
+				t.Fatalf("unexpected Unified after normalization: input=%v output=%v", res.Unified, got.Unified)
+			}
+		})
+	}
+}
 
 func TestIsValidSlice(t *testing.T) {
 	for _, tc := range []struct {

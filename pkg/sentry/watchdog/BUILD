@@ -26,6 +26,7 @@ go_test(
     ],
     embed = [":watchdog"],
     deps = [
+        "//pkg/metric",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],
 )

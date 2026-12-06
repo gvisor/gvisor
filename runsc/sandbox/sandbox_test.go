@@ -15,6 +15,7 @@
 package sandbox
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -33,6 +34,41 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
+
+func TestRestoreFailureRecordSize(t *testing.T) {
+	s := &Sandbox{ID: "sandbox", NoRootContainer: true, rootDir: t.TempDir()}
+	for _, tc := range []struct {
+		name    string
+		message string
+		tooLong bool
+	}{
+		{name: "normal", message: "invalid checkpoint"},
+		{name: "at_limit", message: strings.Repeat("x", maxRestoreFailureSize-3)},
+		{name: "over_limit", message: strings.Repeat("x", maxRestoreFailureSize-2), tooLong: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.Create(s.restoreFailurePath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = json.NewEncoder(f).Encode(tc.message)
+			if closeErr := f.Close(); closeErr != nil || err != nil {
+				t.Fatalf("writing restore failure record: encode=%v, close=%v", err, closeErr)
+			}
+			got := s.RestoreFailure()
+			if tc.tooLong {
+				if want := fmt.Sprintf("sandbox restore failure record exceeds %d bytes", maxRestoreFailureSize); got == nil || got.Error() != want {
+					t.Fatalf("oversized record should return %q, got %T", want, got)
+				}
+				return
+			}
+			var remoteErr urpc.RemoteError
+			if !errors.As(got, &remoteErr) || remoteErr.Message != tc.message {
+				t.Fatalf("RestoreFailure() did not replay the %d-byte message, got %T", len(tc.message), got)
+			}
+		})
+	}
+}
 
 func TestGetGCSURIFromImagePath(t *testing.T) {
 	tmpDir := t.TempDir()

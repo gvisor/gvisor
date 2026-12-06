@@ -274,8 +274,15 @@ type Sandbox struct {
 	// Checkpointed will be true when the sandbox has been checkpointed.
 	Checkpointed bool `json:"checkpointed"`
 
-	// Restored will be true when the sandbox has been restored.
+	// Restored is set after the root restore RPC succeeds. Kernel restoration
+	// may still be waiting for subcontainers.
 	Restored bool `json:"restored"`
+
+	// DeferCheckpoint is true when the sandbox was prepared for a deferred
+	// checkpoint restore. It remains set in serialized container metadata so
+	// child restores can supply checkpoint files and refresh their bundle mounts
+	// before creating Gofers.
+	DeferCheckpoint bool `json:"deferCheckpoint,omitempty"`
 
 	// savingsMu protects the cached time saved by restoration.
 	savingsMu sync.Mutex `nojson:"true"`
@@ -404,6 +411,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		StartTime:           starttime.Get(),
 		NoRootContainer:     args.NoRootContainer,
 		Creating:            args.NoRootContainer && args.CPULimits != nil,
+		rootDir:             conf.RootDir,
 	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
@@ -455,7 +463,7 @@ func (s *Sandbox) CreateSubcontainer(conf *config.Config, cid string, tty *os.Fi
 		FilePayload: urpc.FilePayload{Files: files},
 	}
 	if err := s.call(sentryapi.ContMgrCreateSubcontainer, &args, nil); err != nil {
-		return fmt.Errorf("creating sub-container %q: %w", cid, err)
+		return fmt.Errorf("creating sub-container %q: %w", cid, s.withRestoreFailure(err))
 	}
 	return nil
 }
@@ -517,13 +525,71 @@ func (s *Sandbox) StartRoot(conf *config.Config, spec *specs.Spec) error {
 	return s.applyAppCPULimit(cpuPhaseCreation)
 }
 
+// RestoreStatus reports deferred restore progress or nil if the sandbox has
+// not been prepared for deferred restore.
+func (s *Sandbox) RestoreStatus() (*sentryapi.RestoreStatus, error) {
+	status, err := s.restoreStatus(&sentryapi.RestoreStatusArgs{WaitForCheckpointInit: true})
+	return status, s.withRestoreFailure(err)
+}
+
+// RestoreStatusSnapshot reads the Sentry phase without joining checkpoint
+// initialization or reading the checkpoint failure record.
+func (s *Sandbox) RestoreStatusSnapshot() (*sentryapi.RestoreStatus, error) {
+	return s.restoreStatus(nil)
+}
+
+func (s *Sandbox) restoreStatus(args *sentryapi.RestoreStatusArgs) (*sentryapi.RestoreStatus, error) {
+	var status *sentryapi.RestoreStatus
+	err := s.call(sentryapi.ContMgrRestoreStatus, args, &status)
+	return status, err
+}
+
+func (s *Sandbox) restoreFailurePath() string {
+	return filepath.Join(s.rootDir, fmt.Sprintf("%s.%d.%d.restore-error", s.ID, s.StartTime.UnixNano(), s.PidIdentity))
+}
+
+// A restore failure record contains one JSON-encoded error message. Limit the
+// encoded size because the sandbox can write to the file directly.
+const maxRestoreFailureSize = 64 << 10
+
+// RestoreFailure returns the terminal deferred restore error, including after
+// the Sentry has exited. The record belongs to this sandbox instance.
+func (s *Sandbox) RestoreFailure() error {
+	if !s.NoRootContainer || s.rootDir == "" {
+		return nil
+	}
+	f, err := os.Open(s.restoreFailurePath())
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxRestoreFailureSize+1))
+	if len(data) > maxRestoreFailureSize {
+		return fmt.Errorf("sandbox restore failure record exceeds %d bytes", maxRestoreFailureSize)
+	}
+	var message string
+	if err == nil && json.Unmarshal(data, &message) == nil && message != "" {
+		return urpc.RemoteError{Message: message}
+	}
+	return nil
+}
+
+func (s *Sandbox) withRestoreFailure(err error) error {
+	if err != nil {
+		if failure := s.RestoreFailure(); failure != nil {
+			return failure
+		}
+	}
+	return err
+}
+
 // StartSubcontainer starts running a sub-container inside the sandbox.
 // It reports whether the restored kernel started.
 func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error) {
 	log.Debugf("Start sub-container %q in sandbox %q, PID: %d", cid, s.ID, s.Pid.Load())
 
 	if err := s.configureStdios(conf, stdios); err != nil {
-		return false, err
+		return false, s.failChildSetup(err)
 	}
 	s.fixPidns(spec)
 
@@ -532,7 +598,7 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 		var err error
 		rootfsUpperTarFile, err = os.OpenFile(path, rootfsUpperTarFlags(path), 0644)
 		if err != nil {
-			return false, fmt.Errorf("opening rootfs upper tar file: %v", err)
+			return false, s.failChildSetup(fmt.Errorf("opening rootfs upper tar file: %w", err))
 		}
 	}
 	if rootfsUpperTarFile != nil {
@@ -570,8 +636,8 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	// A sub-container started in a restoring sandbox is restored instead, and
 	// may be the last container that the restore was waiting for.
 	var reply sentryapi.RestoreReply
-	if err := s.call(sentryapi.ContMgrStartSubcontainer, &args, &reply); err != nil {
-		return false, fmt.Errorf("starting sub-container %v: %w", spec.Process.Args, err)
+	if err := s.callSubcontainerStart(sentryapi.ContMgrStartSubcontainer, &args, &reply); err != nil {
+		return false, fmt.Errorf("starting sub-container %v: %w", spec.Process.Args, s.withRestoreFailure(err))
 	}
 	return reply.KernelStarted, nil
 }
@@ -630,8 +696,19 @@ func (d DirectIO) String() string {
 }
 
 // Restore sends the restore call for a container in the sandbox.
-func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background, deferCheckpoint bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
+	if deferCheckpoint {
+		if !s.NoRootContainer || !specutils.IsRootContainer(spec) {
+			return fmt.Errorf("defer-checkpoint requires the root container of a no-root sandbox")
+		}
+		if imagePath != "" {
+			return fmt.Errorf("image-path cannot be used with defer-checkpoint")
+		}
+		if s.FSRestore {
+			return fmt.Errorf("defer-checkpoint does not support split filesystem restore")
+		}
+	}
 	if err := hostsettings.Handle(conf); err != nil {
 		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
 	}
@@ -645,33 +722,23 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		log.Warningf("PERF: [Lifecycle CPU] Restore will run under the creation CPU limit: %v. This affects gVisor restore speed.", err)
 	}
 
-	if !s.FSRestore && HasFSCheckpointManifest(imagePath) {
-		return fmt.Errorf("cannot restore split filesystem checkpoint: sandbox was created without filesystem restore support")
-	}
-
 	opt := sentryapi.RestoreOpts{
-		Background:     background,
-		SplitFSRestore: s.FSRestore,
+		Background:      background,
+		SplitFSRestore:  s.FSRestore,
+		DeferCheckpoint: deferCheckpoint,
 	}
 	defer func() {
 		for _, f := range opt.FilePayload.Files {
 			_ = f.Close()
 		}
 	}()
-	if directIO == DirectIOAuto && !specutils.NVProxyEnabled(spec, conf) {
-		directIO = DirectIOOff
-	}
-	if err := s.setRestoreOpts(conf, imagePath, directIO, &opt); err != nil {
-		return err
-	}
-
-	// If the platform needs a device FD we must pass it in.
-	if deviceFile, err := deviceFileForPlatform(conf.Platform, conf.PlatformDeviceFor(conf.Platform)); err != nil {
-		return err
-	} else if deviceFile != nil {
-		defer deviceFile.Close()
-		opt.HaveDeviceFile = true
-		opt.FilePayload.Files = append(opt.FilePayload.Files, deviceFile.ReleaseToFile("device file"))
+	if !deferCheckpoint {
+		if directIO == DirectIOAuto && !specutils.NVProxyEnabled(spec, conf) {
+			directIO = DirectIOOff
+		}
+		if err := s.setRestoreOpts(conf, imagePath, directIO, false, nil, &opt); err != nil {
+			return err
+		}
 	}
 
 	conn, err := s.sandboxConnect()
@@ -708,6 +775,13 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		return err
 	}
 
+	if deferCheckpoint {
+		f, err := os.OpenFile(s.restoreFailurePath(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return fmt.Errorf("creating deferred restore error record: %w", err)
+		}
+		opt.Files = []*os.File{f}
+	}
 	// Restore the container and start the root container.
 	var reply sentryapi.RestoreReply
 	if err := conn.Call(sentryapi.ContMgrRestore, &opt, &reply); err != nil {
@@ -721,23 +795,51 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	}
 	s.RegisteredMetrics = registeredMetrics
 	s.Restored = true
+	if deferCheckpoint {
+		s.DeferCheckpoint = true
+	}
 	if !reply.KernelStarted {
 		return nil
 	}
 	return s.applyAppCPULimit(cpuPhaseLifecycle)
 }
 
-func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, directIO DirectIO, opt *sentryapi.RestoreOpts) error {
-	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-reads")
+// setRestoreOpts opens checkpoint files and the optional platform device.
+// The caller must close files added to opt, including when an error is returned.
+func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, directIO DirectIO, deferred bool, cloneIntoCgroupFD *os.File, opt *sentryapi.RestoreOpts) error {
+	if !deferred && !s.FSRestore && HasFSCheckpointManifest(imagePath) {
+		return fmt.Errorf("cannot restore split filesystem checkpoint: sandbox was created without filesystem restore support")
+	}
+
+	runInCgroup := func(fn func(*os.File) error) error {
+		if deferred {
+			// Reuse the cgroup already set up for the child gofer.
+			return fn(cloneIntoCgroupFD)
+		}
+		return cgroup.RunInCgroup(s.CgroupJSON.Cgroup, fn)
+	}
+	clientSockFile, err := s.openCheckpointGoferSocket(conf, imagePath, runInCgroup, deferred, "-allow-checkpoint-reads")
 	if err != nil {
 		return err
 	}
 	if clientSockFile == nil {
-		return s.setRestoreOptsForLocalCheckpointFiles(conf, imagePath, directIO, opt)
+		if err := s.setRestoreOptsForLocalCheckpointFiles(imagePath, directIO, deferred, opt); err != nil {
+			return err
+		}
+	} else {
+		log.Infof("Restoring from GCS via checkpoint gofer")
+		opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
+		opt.UseCheckpointGofer = true
 	}
-	log.Infof("Restoring from GCS via checkpoint gofer")
-	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
-	opt.UseCheckpointGofer = true
+
+	// The platform device must follow the checkpoint files in the payload.
+	if deviceFile, err := deviceFileForPlatform(conf.Platform, conf.PlatformDeviceFor(conf.Platform)); err != nil {
+		return err
+	} else if deviceFile != nil {
+		defer deviceFile.Close()
+		opt.HaveDeviceFile = true
+		opt.FilePayload.Files = append(opt.FilePayload.Files, deviceFile.ReleaseToFile("device file"))
+	}
 	return nil
 }
 
@@ -793,26 +895,53 @@ func openCheckpointFile(dirFD int, dir, name string, flags int) (*os.File, error
 
 // openPagesFile opens the checkpoint pages file for reading. Its contents are
 // page-aligned, so it can be opened with O_DIRECT.
-func openPagesFile(dirFD int, imagePath string, directIO DirectIO) (*os.File, error) {
+func openPagesFile(dirFD int, imagePath string, directIO DirectIO, openFile func(int, string, string, int) (*os.File, error)) (*os.File, error) {
 	if directIO != DirectIOOff {
-		pf, err := openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesFileName, unix.O_RDONLY|unix.O_DIRECT)
+		pf, err := openFile(dirFD, imagePath, checkpointfiles.PagesFileName, unix.O_RDONLY|unix.O_DIRECT)
 		if err == nil || directIO == DirectIOOn || !errors.Is(err, unix.EINVAL) {
 			return pf, err
 		}
 		// EINVAL means that the filesystem does not support O_DIRECT.
 		log.Infof("PERF: Reading pages file %q through the page cache: O_DIRECT is not supported", path.Join(imagePath, checkpointfiles.PagesFileName))
 	}
-	return openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesFileName, unix.O_RDONLY)
+	return openFile(dirFD, imagePath, checkpointfiles.PagesFileName, unix.O_RDONLY)
 }
 
-func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, imagePath string, directIO DirectIO, opt *sentryapi.RestoreOpts) error {
+// checkRestoreFile checks the type of a file opened with O_NONBLOCK so a FIFO
+// cannot block the caller in open. Leave a regular file in blocking mode.
+func checkRestoreFile(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular checkpoint file", f.Name())
+	}
+	return unix.SetNonblock(int(f.Fd()), false)
+}
+
+func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(imagePath string, directIO DirectIO, deferred bool, opt *sentryapi.RestoreOpts) error {
 	dirFD, err := openRestoreDir(imagePath)
 	if err != nil {
 		return fmt.Errorf("opening checkpoint directory %q failed: %w", imagePath, err)
 	}
 	defer unix.Close(dirFD)
 
-	sf, err := openCheckpointFile(dirFD, imagePath, checkpointfiles.StateFileName, unix.O_RDONLY)
+	openFile := openCheckpointFile
+	if deferred {
+		openFile = func(dirFD int, dir, name string, flags int) (*os.File, error) {
+			f, err := openCheckpointFile(dirFD, dir, name, flags|unix.O_NONBLOCK)
+			if err != nil {
+				return nil, err
+			}
+			if err := checkRestoreFile(f); err != nil {
+				f.Close()
+				return nil, err
+			}
+			return f, nil
+		}
+	}
+	sf, err := openFile(dirFD, imagePath, checkpointfiles.StateFileName, unix.O_RDONLY)
 	if err != nil {
 		return fmt.Errorf("opening state file %q failed: %w", path.Join(imagePath, checkpointfiles.StateFileName), err)
 	}
@@ -820,9 +949,9 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 
 	// If either the pages metadata file or pages file exist, both must exist,
 	// and we must pass them in.
-	if pmf, err := openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesMetadataFileName, unix.O_RDONLY); err == nil {
+	if pmf, err := openFile(dirFD, imagePath, checkpointfiles.PagesMetadataFileName, unix.O_RDONLY); err == nil {
 		opt.FilePayload.Files = append(opt.FilePayload.Files, pmf)
-		pf, err := openPagesFile(dirFD, imagePath, directIO)
+		pf, err := openPagesFile(dirFD, imagePath, directIO, openFile)
 		if err != nil {
 			return fmt.Errorf("opening pages file %q failed: %w", path.Join(imagePath, checkpointfiles.PagesFileName), err)
 		}
@@ -836,13 +965,120 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
 	return nil
 }
 
-// RestoreSubcontainer sends the restore call for a sub-container in the sandbox.
-// It reports whether the restored kernel started.
-func (s *Sandbox) RestoreSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestoreFiles []*os.File, devIOFile *os.File, goferMountConf []specutils.GoferMountConf) (bool, error) {
+// PrepareSubcontainerRestore validates the deferred checkpoint before creating
+// child filestores. Only a child that may bind the checkpoint opens its files.
+// The caller must be in the child gofer's cgroup or provide its clone FD.
+// The caller closes all files added to checkpoint, even on error.
+func (s *Sandbox) PrepareSubcontainerRestore(conf *config.Config, spec *specs.Spec, imagePath string, directIO DirectIO, cloneIntoCgroupFD *os.File, checkpoint *sentryapi.RestoreOpts) error {
+	if s.FSRestore {
+		return fmt.Errorf("deferred checkpoint restore does not support split filesystem restore")
+	}
+	var dirFD int
+	if imagePath != "" {
+		// Resolve the original path in the filesystem and pin that directory
+		// for the identity check and any subsequent checkpoint file opens.
+		var err error
+		dirFD, err = unix.Open(imagePath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("opening deferred checkpoint directory %q: %w", imagePath, err)
+		}
+		defer unix.Close(dirFD)
+		var stat unix.Stat_t
+		if err := unix.Fstat(dirFD, &stat); err != nil {
+			return fmt.Errorf("stat checkpoint directory %q: %w", imagePath, err)
+		}
+		checkpoint.CheckpointDir = &sentryapi.CheckpointDirectory{Dev: uint64(stat.Dev), Ino: stat.Ino}
+	}
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return s.withRestoreFailure(err)
+	}
+	defer conn.Close()
+	var status *sentryapi.RestoreStatus
+	if err := conn.Call(sentryapi.ContMgrRestoreStatus, &sentryapi.RestoreStatusArgs{
+		ForChildRestore:       true,
+		CheckpointDir:         checkpoint.CheckpointDir,
+		WaitForCheckpointInit: true,
+	}, &status); err != nil {
+		return s.withRestoreFailure(err)
+	}
+	if status != nil && status.CheckpointBound {
+		checkpoint.ReuseCheckpoint = true
+		return nil
+	}
+	if imagePath == "" {
+		return errors.New(sentryapi.CheckpointNotBoundMessage)
+	}
+	dirPath := fmt.Sprintf("/proc/self/fd/%d", dirFD)
+	if prefixes, err := discoverFSCheckpointPrefixes(dirPath); err != nil {
+		log.Warningf("Checking for split filesystem manifests in checkpoint directory %q: %v", imagePath, err)
+	} else if len(prefixes) != 0 {
+		return fmt.Errorf("cannot restore split filesystem checkpoint in deferred mode")
+	}
+	if directIO == DirectIOAuto && !specutils.NVProxyEnabled(spec, conf) {
+		directIO = DirectIOOff
+	}
+	if err := s.setRestoreOpts(conf, dirPath, directIO, true, cloneIntoCgroupFD, checkpoint); err != nil {
+		return fmt.Errorf("opening deferred checkpoint %q: %w", imagePath, err)
+	}
+	// Bind before starting the Gofer. Another donor may have bound a
+	// different directory after the status check.
+	if err := conn.Call(sentryapi.ContMgrBindDeferredCheckpoint, checkpoint, nil); err != nil {
+		return s.withRestoreFailure(err)
+	}
+	checkpoint.FilePayload.Close()
+	checkpoint.Files = nil
+	checkpoint.ReuseCheckpoint = true
+	return nil
+}
+
+// FailDeferredRestore reports a host-side setup failure after preflight.
+func (s *Sandbox) FailDeferredRestore(cause error) error {
+	opts := &sentryapi.RestoreOpts{ChildSetupError: cause.Error()}
+	err := s.withRestoreFailure(s.call(sentryapi.ContMgrBindDeferredCheckpoint, opts, nil))
+	var remoteErr urpc.RemoteError
+	if errors.As(err, &remoteErr) {
+		return err
+	}
+	return cause
+}
+
+func (s *Sandbox) failChildSetup(err error) error {
+	if s.DeferCheckpoint {
+		return s.FailDeferredRestore(err)
+	}
+	return err
+}
+
+func (s *Sandbox) callSubcontainerStart(method string, args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) error {
+	if !s.DeferCheckpoint {
+		return s.call(method, args, reply)
+	}
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return s.FailDeferredRestore(err)
+	}
+	defer conn.Close()
+	// CheckFiles runs before the request is sent. Report only failures
+	// known to be local, since a lost RPC reply may follow registration.
+	var checkErr error
+	conn.CheckFiles = func(files []*os.File) error {
+		checkErr = checkNotDirectories(files)
+		return checkErr
+	}
+	err = conn.Call(method, args, reply)
+	if checkErr != nil || errors.Is(err, urpc.ErrTooManyFiles) {
+		return s.FailDeferredRestore(err)
+	}
+	return err
+}
+
+// RestoreSubcontainer restores a child and reports whether it started the kernel.
+func (s *Sandbox) RestoreSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestoreFiles []*os.File, devIOFile *os.File, goferMountConf []specutils.GoferMountConf, checkpoint *sentryapi.RestoreOpts) (bool, error) {
 	log.Debugf("Restore sub-container %q in sandbox %q, PID: %d", cid, s.ID, s.Pid.Load())
 
 	if err := s.configureStdios(conf, stdios); err != nil {
-		return false, err
+		return false, s.failChildSetup(err)
 	}
 	s.fixPidns(spec)
 
@@ -869,9 +1105,10 @@ func (s *Sandbox) RestoreSubcontainer(spec *specs.Spec, conf *config.Config, cid
 		GoferMountConfs:      goferMountConf,
 		FilePayload:          payload,
 	}
+	args.Checkpoint = checkpoint
 	var reply sentryapi.RestoreReply
-	if err := s.call(sentryapi.ContMgrRestoreSubcontainer, &args, &reply); err != nil {
-		return false, fmt.Errorf("starting sub-container %v: %w", spec.Process.Args, err)
+	if err := s.callSubcontainerStart(sentryapi.ContMgrRestoreSubcontainer, &args, &reply); err != nil {
+		return false, fmt.Errorf("starting sub-container %v: %w", spec.Process.Args, s.withRestoreFailure(err))
 	}
 	return reply.KernelStarted, nil
 }
@@ -1088,6 +1325,11 @@ func (s *Sandbox) call(method string, arg, result any) error {
 
 func (s *Sandbox) connError(err error) error {
 	return fmt.Errorf("connecting to control server at PID %d: %v", s.Pid.Load(), err)
+}
+
+// ValidateStdios checks stdio files without changing their ownership.
+func ValidateStdios(stdios []*os.File) error {
+	return checkNotDirectories(stdios)
 }
 
 // checkNotDirectories returns an error if a non-nil file in files is a
@@ -1954,6 +2196,9 @@ func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 	}
 	if !s.child {
 		if s.NoRootContainer && s.IsRootContainer(cid) {
+			if s.RestoreFailure() != nil {
+				return unix.WaitStatus(linux.WaitStatusExit(1)), nil
+			}
 			return unix.WaitStatus(0), nil
 		}
 		return unix.WaitStatus(0), fmt.Errorf("sandbox no longer running and its exit status is unavailable")
@@ -1988,7 +2233,7 @@ func (s *Sandbox) WaitCheckpoint() error {
 // WaitRestore waits for the Kernel to have been successfully restored.
 func (s *Sandbox) WaitRestore() error {
 	log.Debugf("Waiting for restore to complete in sandbox %q", s.ID)
-	return s.call(sentryapi.ContMgrWaitRestore, nil, nil)
+	return s.withRestoreFailure(s.call(sentryapi.ContMgrWaitRestore, nil, nil))
 }
 
 // WaitFSCheckpoint waits for a filesystem checkpoint to have successfully been
@@ -2043,6 +2288,11 @@ func (s *Sandbox) destroy() error {
 
 	s.stopNetgofer()
 
+	if s.NoRootContainer && s.rootDir != "" {
+		if err := os.Remove(s.restoreFailurePath()); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("removing deferred restore error record: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -2440,6 +2690,7 @@ func discoverFSCheckpointPrefixes(dir string) ([]string, error) {
 	if dir == "" {
 		return nil, nil
 	}
+
 	var prefixes []string
 	suffix := "_" + checkpointfiles.FSCheckpointManifestFileName
 	err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
@@ -2814,15 +3065,33 @@ func getGCSURIFromImagePath(imagePath string) string {
 // checkpoint gofer and returns an os.File representing a socket connected to
 // it. Otherwise, it returns nil.
 func (s *Sandbox) maybeStartCheckpointGoferAndGetSocket(conf *config.Config, cg cgroup.Cgroup, imagePath string, extraFlags ...string) (*os.File, error) {
+	return s.openCheckpointGoferSocket(conf, imagePath, func(fn func(*os.File) error) error {
+		return cgroup.RunInCgroup(cg, fn)
+	}, false /* deferred */, extraFlags...)
+}
+
+func (s *Sandbox) openCheckpointGoferSocket(conf *config.Config, imagePath string, runInCgroup func(func(*os.File) error) error, deferred bool, extraFlags ...string) (*os.File, error) {
 	gcsOptsPath := path.Join(imagePath, checkpointGCSOptsFileName)
-	gcsOptsFile, err := os.Open(gcsOptsPath)
+	flags := os.O_RDONLY
+	if deferred {
+		flags |= unix.O_NONBLOCK
+	}
+	gcsOptsFile, err := os.OpenFile(gcsOptsPath, flags, 0)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
+			if deferred {
+				return nil, err
+			}
 			log.Warningf("Failed to open %q: %v", gcsOptsPath, err)
 		}
 		return nil, nil
 	}
 	defer gcsOptsFile.Close()
+	if deferred {
+		if err := checkRestoreFile(gcsOptsFile); err != nil {
+			return nil, err
+		}
+	}
 	// Pass /dev/null as the checkpoint gofer's standard streams to avoid
 	// polluting this process' logs. The checkpoint gofer accepts flags like
 	// -debug-log, which are plumbed through to it by passing conf.ToFlags()
@@ -2838,7 +3107,7 @@ func (s *Sandbox) maybeStartCheckpointGoferAndGetSocket(conf *config.Config, cg 
 	}
 	defer unix.Close(socketFDs[1])
 	clientSockFile := os.NewFile(uintptr(socketFDs[0]), "checkpointgofer-socket")
-	err = cgroup.RunInCgroup(cg, func(cloneIntoCgroupFD *os.File) error {
+	err = runInCgroup(func(cloneIntoCgroupFD *os.File) error {
 		argv := append([]string{"runsc-checkpointgofer"}, conf.ToFlags()...)
 		extraFiles := []uintptr{devNullFile.Fd(), devNullFile.Fd(), devNullFile.Fd(), uintptr(socketFDs[1]), gcsOptsFile.Fd()}
 

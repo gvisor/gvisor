@@ -31,6 +31,102 @@ var (
 `
 )
 
+func TestCPUQuotaForRollback(t *testing.T) {
+	dir := t.TempDir()
+	cg := &cgroupV2{Mountpoint: dir, Path: "/target"}
+	if err := os.Mkdir(cg.MakePath(""), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, cpuLimitCgroup), []byte("100000 100000"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(cg.MakePath(""), cpuLimitCgroup)
+	if err := os.WriteFile(target, []byte("max 20000"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	applied := &specs.LinuxResources{CPU: &specs.LinuxCPU{Quota: int64Ptr(100000)}}
+	maxOnly := map[string]string{cpuLimitCgroup: "max"}
+	for _, tc := range []struct {
+		name     string
+		previous *specs.LinuxResources
+		app      specs.LinuxCPU
+	}{
+		{name: "no saved limits"},
+		{name: "saved unified quota only", previous: &specs.LinuxResources{Unified: maxOnly}},
+		{name: "saved unified quota with zero periods", previous: &specs.LinuxResources{Unified: maxOnly, CPU: &specs.LinuxCPU{Period: uint64Ptr(0)}}, app: specs.LinuxCPU{Quota: int64Ptr(-1), Period: uint64Ptr(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CPUQuotaForRollback(cg, applied, tc.previous, tc.app)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Quota == nil || *got.Quota != -1 || got.Period == nil || *got.Period != 20000 {
+				t.Fatalf("CPUQuotaForRollback() = %+v, want target cpu.max of max 20000", got)
+			}
+		})
+	}
+	if err := os.WriteFile(target, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name              string
+		applied, previous *specs.LinuxResources
+		app               specs.LinuxCPU
+	}{
+		{name: "no cpu.max write", applied: &specs.LinuxResources{CPU: &specs.LinuxCPU{Shares: uint64Ptr(512)}}},
+		{name: "saved spec", applied: applied, previous: applied},
+		{name: "saved app", applied: applied, app: *applied.CPU},
+		{name: "saved unified quota and period", applied: applied, previous: &specs.LinuxResources{Unified: map[string]string{cpuLimitCgroup: "max 20000"}}},
+		{name: "saved unified quota with spec period", applied: applied, previous: &specs.LinuxResources{Unified: maxOnly, CPU: &specs.LinuxCPU{Period: uint64Ptr(20000)}}},
+		{name: "saved unified quota with app period", applied: applied, previous: &specs.LinuxResources{Unified: maxOnly}, app: specs.LinuxCPU{Period: uint64Ptr(20000)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := CPUQuotaForRollback(cg, tc.applied, tc.previous, tc.app); err != nil || got != tc.app {
+				t.Fatalf("CPUQuotaForRollback() = (%+v, %v), want saved app resources %+v without reading cpu.max", got, err, tc.app)
+			}
+		})
+	}
+}
+
+func TestCPUUpdateResourcesBurst(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, cpuBurstCgroup), []byte("50000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cg := &cgroupV2{Mountpoint: dir, Path: "/"}
+	for _, tc := range []struct {
+		name, cpuMax, burst string
+		appliedQuota        int64
+		wantErr             bool
+	}{
+		{name: "burst equals quota", cpuMax: "50000 100000"},
+		{name: "cancel quota", cpuMax: "max 100000"},
+		{name: "burst raised with quota", cpuMax: "60000 100000", burst: "60001", wantErr: true},
+		{name: "lower quota and burst", cpuMax: "25000 100000", burst: "10000", appliedQuota: 100000},
+		{name: "current burst exceeds updated quota", cpuMax: "25000 100000", burst: "10000", appliedQuota: 40000, wantErr: true},
+		{name: "invalid number with canceled quota", cpuMax: "max 100000", burst: "1_000", wantErr: true},
+		{name: "kernel base detection", cpuMax: "50000 100000", burst: "+0xC350\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &specs.LinuxResources{Unified: map[string]string{cpuLimitCgroup: tc.cpuMax}}
+			if tc.burst != "" {
+				res.Unified[cpuBurstCgroup] = tc.burst
+			}
+			app, err := CPUUpdateResources(cg, res, specs.LinuxCPU{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			applied := *app
+			if tc.appliedQuota != 0 {
+				applied.CPU = &specs.LinuxCPU{Quota: int64Ptr(tc.appliedQuota)}
+			}
+			if err := ValidateRestoreCPUBurst(cg, app, &applied); (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateRestoreCPUBurst() error = %v, want error: %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestIO(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

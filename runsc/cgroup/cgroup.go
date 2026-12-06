@@ -642,14 +642,21 @@ func (c *CgroupJSON) MarshalJSON() ([]byte, error) {
 	return nil, nil
 }
 
+func validateV1Resources(res *specs.LinuxResources) error {
+	if res != nil && len(res.Unified) > 0 {
+		return errors.New("unified resources are only supported with cgroupv2")
+	}
+	return nil
+}
+
 // Install creates and configures cgroups according to 'res'. If cgroup path
 // already exists, it means that the caller has already provided a
 // pre-configured cgroups, and 'res' is ignored.
 func (c *cgroupV1) Install(res *specs.LinuxResources) error {
 	log.Debugf("Installing cgroup path %q", c.Name)
 
-	if res != nil && len(res.Unified) > 0 {
-		return fmt.Errorf("unified resources are only supported with cgroupv2")
+	if err := validateV1Resources(res); err != nil {
+		return err
 	}
 
 	// Clean up partially created cgroups on error. Errors during cleanup itself
@@ -699,8 +706,8 @@ func (c *cgroupV1) Install(res *specs.LinuxResources) error {
 func (c *cgroupV1) Update(res *specs.LinuxResources) error {
 	log.Debugf("Updating cgroup resources for %q", c.Name)
 
-	if res != nil && len(res.Unified) > 0 {
-		return fmt.Errorf("unified resources are only supported with cgroupv2")
+	if err := validateV1Resources(res); err != nil {
+		return err
 	}
 
 	for key, ctrlr := range controllers {

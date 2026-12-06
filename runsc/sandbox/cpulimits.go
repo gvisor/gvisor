@@ -83,18 +83,27 @@ func NewCPULimits(creation, lifecycle config.SandboxCPUPolicy, res *specs.LinuxR
 
 // CreationResources returns a copy of `res` with the creation CPU limit.
 func (l *CPULimits) CreationResources(res *specs.LinuxResources) *specs.LinuxResources {
+	return withCPUQuota(res, l.Creation)
+}
+
+// LifecycleResources returns a copy of res with the lifecycle CPU limit.
+func (l *CPULimits) LifecycleResources(res *specs.LinuxResources) *specs.LinuxResources {
+	return withCPUQuota(res, l.Lifecycle)
+}
+
+func withCPUQuota(res *specs.LinuxResources, limit specs.LinuxCPU) *specs.LinuxResources {
 	var cpu specs.LinuxCPU
 	if res.CPU != nil {
 		cpu = *res.CPU
 	}
-	cpu.Quota, cpu.Period = l.Creation.Quota, l.Creation.Period
-	creationRes := *res
-	creationRes.CPU = &cpu
+	cpu.Quota, cpu.Period = limit.Quota, limit.Period
+	out := *res
+	out.CPU = &cpu
 	if _, ok := res.Unified["cpu.max"]; ok {
-		creationRes.Unified = maps.Clone(res.Unified)
-		delete(creationRes.Unified, "cpu.max")
+		out.Unified = maps.Clone(res.Unified)
+		delete(out.Unified, "cpu.max")
 	}
-	return &creationRes
+	return &out
 }
 
 // lifecycleCPUNum returns the number of CPUs that the lifecycle CPU limit lets
