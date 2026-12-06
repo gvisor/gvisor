@@ -3541,3 +3541,147 @@ func TestCheckpointRestoreCrossEngineChained(t *testing.T) {
 		})
 	}
 }
+
+// startResumeHookContainer writes script and starts a container using it.
+func startResumeHookContainer(t *testing.T, dir, script string) (*Container, *config.Config, sandbox.CheckpointOpts, error) {
+	hookPath := filepath.Join(dir, "hook.sh")
+	if err := os.WriteFile(hookPath, []byte(script), 0777 /* perm */); err != nil {
+		return nil, nil, sandbox.CheckpointOpts{}, fmt.Errorf("os.WriteFile failed: %w", err)
+	}
+	spec, conf := sleepSpecConf(t)
+	conf.FileAccessMounts = config.FileAccessShared
+	spec.Mounts = append(spec.Mounts, specs.Mount{Source: dir, Destination: dir, Type: "bind"})
+	cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), nil /* mutateArgs */)
+	opts := sandbox.CheckpointOpts{
+		Resume:                     true,
+		SaveRestoreExecArgv:        hookPath,
+		SaveRestoreExecTimeout:     controlapi.DefaultSaveRestoreExecTimeout,
+		SaveRestoreExecContainerID: cont.ID,
+	}
+	return cont, conf, opts, nil
+}
+
+// waitPostResumeWithSentinel checks WaitPostResume blocks on sentinelPath.
+func waitPostResumeWithSentinel(cont *Container, sentinelPath string) error {
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cont.WaitPostResume()
+	}()
+	select {
+	case err := <-waitCh:
+		return fmt.Errorf("WaitPostResume() returned before creating sentinel file: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := os.WriteFile(sentinelPath, nil /* data */, 0666 /* perm */); err != nil {
+		return fmt.Errorf("creating sentinel file failed: %w", err)
+	}
+	return <-waitCh
+}
+
+// TestWaitPostResumeBeforeCheckpoint checks nil return before checkpoint.
+func TestWaitPostResumeBeforeCheckpoint(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), nil /* mutateArgs */)
+	if err := cont.WaitPostResume(); err != nil {
+		t.Fatalf("WaitPostResume() before checkpoint = %v, want nil", err)
+	}
+}
+
+// TestWaitPostResumeBlocksUntilDone checks waiting on a blocked resume hook.
+func TestWaitPostResumeBlocksUntilDone(t *testing.T) {
+	dir := makeTempDir(t, "wait-post-resume-sentinel")
+	sentinelPath := filepath.Join(dir, "release")
+	hookLog := filepath.Join(dir, "hook.log")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}" = "resume" ]; then
+	while [ ! -f %q ]; do sleep 1; done
+fi
+echo "${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}" >> %q
+`, sentinelPath, hookLog)
+
+	cont, conf, opts, err := startResumeHookContainer(t, dir, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cont.Checkpoint(conf, makeTempDir(t, "wait-post-resume-img"), opts); err != nil {
+		t.Fatalf("Checkpoint(Resume=true) failed: %v", err)
+	}
+	got, err := os.ReadFile(hookLog)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+	}
+	if string(got) != "save\n" {
+		t.Fatalf("hook log before creating sentinel file = %q, want %q", got, "save\n")
+	}
+	if err := waitPostResumeWithSentinel(cont, sentinelPath); err != nil {
+		t.Fatalf("WaitPostResume() failed: %v", err)
+	}
+	got, err = os.ReadFile(hookLog)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+	}
+	if string(got) != "save\nresume\n" {
+		t.Fatalf("hook log after WaitPostResume() = %q, want %q", got, "save\nresume\n")
+	}
+	if err := cont.WaitPostResume(); err != nil {
+		t.Fatalf("second WaitPostResume() after completion = %v, want nil", err)
+	}
+}
+
+// TestWaitPostResumeSequentialCheckpoints checks hook order across saves.
+func TestWaitPostResumeSequentialCheckpoints(t *testing.T) {
+	const count = 4
+	dir := makeTempDir(t, "wait-post-resume-seq")
+	hookLog := filepath.Join(dir, "hook.log")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}" = "resume" ]; then
+	sleep 0.2
+fi
+echo "${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}" >> %q
+`, hookLog)
+
+	cont, conf, opts, err := startResumeHookContainer(t, dir, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < count; i++ {
+		if err := cont.Checkpoint(conf, makeTempDir(t, fmt.Sprintf("wait-post-resume-seq-%d", i)), opts); err != nil {
+			t.Fatalf("checkpoint %d failed: %v", i+1, err)
+		}
+	}
+	if err := cont.WaitPostResume(); err != nil {
+		t.Fatalf("WaitPostResume() failed: %v", err)
+	}
+	got, err := os.ReadFile(hookLog)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+	}
+	want := strings.Repeat("save\nresume\n", count)
+	if string(got) != want {
+		t.Fatalf("hook log = %q, want %q", got, want)
+	}
+}
+
+// TestWaitPostResumeFailingHook checks failing resume hook returns error.
+func TestWaitPostResumeFailingHook(t *testing.T) {
+	dir := makeTempDir(t, "wait-post-resume-fail")
+	sentinelPath := filepath.Join(dir, "release")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}" = "resume" ]; then
+	while [ ! -f %q ]; do sleep 1; done
+	exit 1
+fi
+`, sentinelPath)
+
+	cont, conf, opts, err := startResumeHookContainer(t, dir, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cont.Checkpoint(conf, makeTempDir(t, "wait-post-resume-fail-img"), opts); err != nil {
+		t.Fatalf("Checkpoint(Resume=true) failed: %v", err)
+	}
+	err = waitPostResumeWithSentinel(cont, sentinelPath)
+	if err == nil || !strings.Contains(err.Error(), "exited with non-zero status") {
+		t.Fatalf("WaitPostResume() = %v, want non-zero exit status error", err)
+	}
+}

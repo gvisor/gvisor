@@ -745,6 +745,14 @@ func (cm *containerManager) WaitCheckpoint(*struct{}, *struct{}) error {
 	return err
 }
 
+// WaitPostResume waits for the latest checkpoint post resume work to finish.
+func (cm *containerManager) WaitPostResume(*struct{}, *struct{}) error {
+	log.Debugf("containerManager.WaitPostResume")
+	err := cm.l.waitPostResume()
+	log.Debugf("containerManager.WaitPostResume done, err = %v", err)
+	return err
+}
+
 func (cm *containerManager) WaitRestore(*struct{}, *struct{}) error {
 	log.Debugf("containerManager.WaitRestore")
 	err := cm.l.waitRestore()
