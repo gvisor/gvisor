@@ -191,9 +191,6 @@ func init() {
 		}
 	}
 
-	// Template rendering does not require all analyzers.
+	// Template rendering reads constants, offsets, sizes, and alignments.
 	register(renderAnalyzers, &plainAnalyzer{checkconst.Analyzer})
-	for _, a := range staticcheck.Analyzers {
-		register(renderAnalyzers, &plainAnalyzer{a.Analyzer})
-	}
 }
