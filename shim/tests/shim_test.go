@@ -19,8 +19,10 @@ package shim_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +33,7 @@ import (
 	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"gvisor.dev/gvisor/shim/shimutils"
@@ -575,6 +578,77 @@ func TestExecContainer(t *testing.T) {
 
 			if err := killAndWaitForContainer(t.Context(), client, sandbox.ID(), containerd); err != nil {
 				t.Fatalf("failed to kill sandbox: %v", err)
+			}
+		})
+	}
+}
+
+func TestCreateRootContainerTTY(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		specTTY bool
+		wantErr string
+	}{
+		{name: "mismatch", wantErr: "process.terminal"},
+		{name: "valid-tty", specTTY: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			containerd := shimutils.NewMockContainerd(t, nil, nil)
+			spec := shimutils.NewSandboxSpec()
+			spec.Process.Terminal = tc.specTTY
+			cont, err := shimutils.NewContainer(spec, containerd)
+			if err != nil {
+				t.Fatalf("failed to create container spec: %v", err)
+			}
+			if err := containerd.StartShim(t, cont); err != nil {
+				t.Fatalf("failed to start shim: %v", err)
+			}
+			client := containerd.GetClient(t)
+			opts, err := containerd.GetRuntimeOptions()
+			if err != nil {
+				t.Fatalf("failed to get runtime options: %v", err)
+			}
+			stdoutPath := filepath.Join(t.TempDir(), "stdout.fifo")
+			if err := unix.Mkfifo(stdoutPath, 0o600); err != nil {
+				t.Fatalf("Mkfifo: %v", err)
+			}
+			fifoFile, err := os.OpenFile(stdoutPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatalf("OpenFile fifo: %v", err)
+			}
+			t.Cleanup(func() { _ = fifoFile.Close() })
+			createCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			resp, err := client.Create(createCtx, &task.CreateTaskRequest{
+				ID:       cont.ID(),
+				Bundle:   cont.Bundle(),
+				Terminal: true,
+				Stdout:   stdoutPath,
+				Options:  opts,
+			})
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatal("Create succeeded with Terminal=true and process.terminal=false, want error")
+				}
+				if errors.Is(err, context.DeadlineExceeded) || createCtx.Err() != nil {
+					t.Fatalf("Create timed out before returning expected error: %v", err)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Create error = %v, want error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Create with valid TTY failed: %v", err)
+			}
+			if resp.Pid == 0 {
+				t.Fatal("created task PID is 0")
+			}
+			if err := startAndWaitForContainer(t.Context(), client, cont.ID(), containerd); err != nil {
+				t.Fatalf("failed to start container: %v", err)
+			}
+			if err := killAndWaitForContainer(t.Context(), client, cont.ID(), containerd); err != nil {
+				t.Fatalf("failed to kill container: %v", err)
 			}
 		})
 	}
