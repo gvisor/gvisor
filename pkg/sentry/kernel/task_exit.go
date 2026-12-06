@@ -1019,6 +1019,11 @@ type WaitOptions struct {
 	// constraints as SpecificTID apply.)
 	SpecificPGID ProcessGroupID
 
+	// If SpecificProcessGroupOriginator is non-nil, only members of a process
+	// group created by that thread group are eligible. This identity survives
+	// an empty process group being recreated by the same thread group.
+	SpecificProcessGroupOriginator *ThreadGroup
+
 	// Terminology note: Per waitpid(2), "a clone child is one which delivers
 	// no signal, or a signal other than SIGCHLD to its parent upon
 	// termination." In Linux, termination signal is technically a per-task
@@ -1063,20 +1068,18 @@ type WaitOptions struct {
 //
 // +checklocksread:t.tg.pidns.owner.mu
 func (o *WaitOptions) matchesTask(t *Task, pidns *PIDNamespace, tracee bool) bool {
-	if o.SpecificTID != 0 && o.SpecificTID != pidns.tids[t] {
-		return false
-	}
-	if o.SpecificPGID != 0 && o.SpecificPGID != pidns.pgids[t.tg.processGroup] {
-		return false
-	}
-	if o.SpecificThreadGroup != nil && o.SpecificThreadGroup != t.tg {
+	tg := t.tg
+	if o.SpecificTID != 0 && o.SpecificTID != pidns.tids[t] ||
+		o.SpecificPGID != 0 && o.SpecificPGID != pidns.pgids[tg.processGroup] ||
+		o.SpecificProcessGroupOriginator != nil && o.SpecificProcessGroupOriginator != tg.processGroup.originator ||
+		o.SpecificThreadGroup != nil && o.SpecificThreadGroup != tg {
 		return false
 	}
 	// Tracees are always eligible.
 	if tracee {
 		return true
 	}
-	if t == t.tg.leader && t.tg.terminationSignal == linux.SIGCHLD {
+	if t == tg.leader && tg.terminationSignal == linux.SIGCHLD {
 		return o.NonCloneTasks
 	}
 	return o.CloneTasks

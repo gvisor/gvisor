@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <ctime>
 #include <functional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -40,6 +41,7 @@
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
@@ -51,13 +53,9 @@
 
 using ::testing::UnorderedElementsAre;
 
-// These unit tests focus on the wait4(2) system call, but include a basic
-// checks for the i386 waitpid(2) syscall, which is a subset of wait4(2).
+// These tests cover wait4(2), waitid(2), and waitpid(2).
 //
-// NOTE(b/22640830,b/27680907,b/29049891): Some functionality is not tested as
-// it is not currently supported by gVisor:
-// * Process groups.
-// * Core dump status (WCOREDUMP).
+// Core dump status (WCOREDUMP) is not tested.
 //
 // Tests for waiting on stopped/continued children are in sigstop.cc.
 
@@ -158,6 +156,24 @@ int CloneAndExit(int64_t sleep, uintptr_t stack, int extra_flags) {
 // Simple wrappers around wait4(2) and waitid(2) that ignore interrupts.
 constexpr auto Wait4 = RetryEINTR(wait4);
 constexpr auto Waitid = RetryEINTR(waitid);
+
+pid_t ForkAndExitInNewProcessGroup(int exit_code) {
+  pid_t child = fork();
+  if (child == 0) {
+    TEST_PCHECK(setpgid(0, 0) == 0);
+    _exit(exit_code);
+  }
+  return child;
+}
+
+Cleanup ReapChildOnFailure(pid_t child) {
+  return Cleanup([child] {
+    if (Wait4(child, nullptr, WNOHANG, nullptr) == 0) {
+      kill(child, SIGKILL);
+      Wait4(child, nullptr, 0, nullptr);
+    }
+  });
+}
 
 // Fixture for tests parameterized by a function that waits for any child to
 // exit with the given options, checks that it exited with the given code, and
@@ -795,6 +811,183 @@ TEST(WaitTest, WaitidWNOWAIT) {
 
   EXPECT_THAT(Waitid(P_PID, child, &info, WEXITED),
               SyscallFailsWithErrno(ECHILD));
+}
+
+TEST(WaitTest, WaitidZeroPgidWithoutSameGroupChild) {
+  const pid_t child = ForkAndExitInNewProcessGroup(42);
+  ASSERT_THAT(child, SyscallSucceeds());
+  const auto reap_child = ReapChildOnFailure(child);
+
+  siginfo_t info = {};
+  ASSERT_THAT(Waitid(P_PID, child, &info, WEXITED | WNOWAIT),
+              SyscallSucceeds());
+  ASSERT_EQ(42, info.si_status);
+  EXPECT_THAT(Waitid(P_PGID, 0, &info, WEXITED), SyscallFailsWithErrno(ECHILD));
+  EXPECT_THAT(Waitid(P_PGID, getpgrp(), &info, WEXITED | WNOHANG),
+              SyscallFailsWithErrno(ECHILD));
+  EXPECT_THAT(Wait4(0, nullptr, WNOHANG, nullptr),
+              SyscallFailsWithErrno(ECHILD));
+
+  ASSERT_THAT(Waitid(P_PGID, child, &info, WEXITED | WNOWAIT),
+              SyscallSucceeds());
+  EXPECT_EQ(child, info.si_pid);
+  EXPECT_EQ(CLD_EXITED, info.si_code);
+  EXPECT_EQ(42, info.si_status);
+
+  int status;
+  ASSERT_THAT(Wait4(-child, &status, 0, nullptr),
+              SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(42, WEXITSTATUS(status));
+}
+
+TEST(WaitTest, WaitidZeroPgidWithRunningSameGroupChild) {
+  const pid_t other = ForkAndExitInNewProcessGroup(43);
+  ASSERT_THAT(other, SyscallSucceeds());
+  const auto reap_other = ReapChildOnFailure(other);
+
+  int pipe_fds[2];
+  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+  FileDescriptor reader(pipe_fds[0]);
+  FileDescriptor writer(pipe_fds[1]);
+  const pid_t child = fork();
+  if (child == 0) {
+    TEST_PCHECK(close(writer.get()) == 0);
+    char byte;
+    TEST_PCHECK(RetryEINTR(read)(reader.get(), &byte, 1) == 0);
+    _exit(42);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  const auto reap_child = ReapChildOnFailure(child);
+  reader.reset();
+
+  siginfo_t info = {};
+  ASSERT_THAT(Waitid(P_PID, other, &info, WEXITED | WNOWAIT),
+              SyscallSucceeds());
+  ASSERT_EQ(43, info.si_status);
+  // The preceding wait set si_pid. A non-blocking wait with no matching
+  // event must clear it.
+  ASSERT_THAT(Waitid(P_PGID, 0, &info, WEXITED | WNOHANG), SyscallSucceeds());
+  EXPECT_EQ(0, info.si_pid);
+
+  writer.reset();
+  ASSERT_THAT(Waitid(P_PGID, 0, &info, WEXITED | WNOWAIT), SyscallSucceeds());
+  EXPECT_EQ(child, info.si_pid);
+  EXPECT_EQ(CLD_EXITED, info.si_code);
+  EXPECT_EQ(42, info.si_status);
+  ASSERT_THAT(Waitid(P_PGID, 0, &info, WEXITED), SyscallSucceeds());
+  EXPECT_EQ(child, info.si_pid);
+  EXPECT_EQ(CLD_EXITED, info.si_code);
+  EXPECT_EQ(42, info.si_status);
+
+  ASSERT_THAT(Waitid(P_PID, other, &info, WEXITED), SyscallSucceeds());
+  EXPECT_EQ(other, info.si_pid);
+  EXPECT_EQ(CLD_EXITED, info.si_code);
+  EXPECT_EQ(43, info.si_status);
+}
+
+TEST(WaitTest, WaitidZeroPgidWithRecreatedGroup) {
+  const DisableSave ds;  // Keep the wait blocked while changing process groups.
+
+  int pipe_fds[2];
+  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+  FileDescriptor reader(pipe_fds[0]);
+  FileDescriptor writer(pipe_fds[1]);
+
+  const pid_t original_group = getpgrp();
+  const pid_t waiter = fork();
+  if (waiter == 0) {
+    TEST_PCHECK(close(writer.get()) == 0);
+    const pid_t child = fork();
+    TEST_PCHECK(child >= 0);
+    if (child == 0) {
+      char byte;
+      TEST_PCHECK(RetryEINTR(read)(reader.get(), &byte, 1) == 1);
+      // The waiter has already left. Leaving now empties the group.
+      TEST_PCHECK(setpgid(0, original_group) == 0);
+      TEST_PCHECK(setpgid(0, 0) == 0);
+      _exit(42);
+    }
+
+    TEST_PCHECK(setpgid(child, child) == 0);
+    TEST_PCHECK(setpgid(0, child) == 0);
+    siginfo_t info = {};
+    TEST_PCHECK(Waitid(P_PGID, 0, &info, WEXITED) == 0);
+    TEST_CHECK(info.si_pid == child);
+    TEST_CHECK(info.si_code == CLD_EXITED);
+    TEST_CHECK(info.si_status == 42);
+    _exit(0);
+  }
+  ASSERT_THAT(waiter, SyscallSucceeds());
+  const auto reap_waiter = ReapChildOnFailure(waiter);
+  reader.reset();
+
+  // After joining its child's group, the waiter can only sleep in waitid.
+  // The child stays alive and in the group until it reads from the pipe.
+  const std::string stat_path = absl::StrCat("/proc/", waiter, "/stat");
+  const absl::Time deadline = absl::Now() + absl::Seconds(5);
+  bool sleeping = false;
+  while (!sleeping && absl::Now() < deadline) {
+    const pid_t group = getpgid(waiter);
+    ASSERT_THAT(group, SyscallSucceeds());
+    if (group != original_group) {
+      auto contents = GetContents(stat_path);
+      ASSERT_NO_ERRNO(contents);
+      const std::string& stat = contents.ValueOrDie();
+      const size_t end = stat.rfind(')');
+      sleeping = end != std::string::npos && end + 2 < stat.size() &&
+                 stat[end + 2] == 'S';
+    }
+    if (!sleeping) {
+      absl::SleepFor(absl::Milliseconds(1));
+    }
+  }
+  ASSERT_TRUE(sleeping);
+  ASSERT_THAT(setpgid(waiter, original_group), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(write)(writer.get(), "x", 1),
+              SyscallSucceedsWithValue(1));
+
+  int status;
+  ASSERT_THAT(Wait4(waiter, &status, 0, nullptr),
+              SyscallSucceedsWithValue(waiter));
+  EXPECT_EQ(0, status);
+}
+
+TEST(WaitTest, WaitidZeroPgidInNestedPidNamespace) {
+  alignas(16) char stack[64 * 1024];
+  const pid_t init = clone(
+      +[](void*) -> int {
+        TEST_PCHECK(getpgid(0) == 0);
+
+        const pid_t other = ForkAndExitInNewProcessGroup(43);
+        TEST_PCHECK(other > 0);
+        const pid_t child = ForkAndExit(42, 0);
+        TEST_PCHECK(child > 0);
+
+        siginfo_t info = {};
+        TEST_PCHECK(Waitid(P_PID, other, &info, WEXITED | WNOWAIT) == 0);
+        TEST_CHECK(info.si_status == 43);
+        TEST_PCHECK(Waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0);
+        TEST_CHECK(info.si_status == 42);
+
+        TEST_PCHECK(Waitid(P_PGID, 0, &info, WEXITED) == 0);
+        TEST_CHECK(info.si_pid == child);
+        TEST_CHECK(info.si_status == 42);
+        TEST_CHECK_ERRNO(Waitid(P_PGID, 0, &info, WEXITED), ECHILD);
+
+        TEST_PCHECK(Waitid(P_PID, other, &info, WEXITED) == 0);
+        TEST_CHECK(info.si_status == 43);
+        return 0;
+      },
+      stack + sizeof(stack), CLONE_NEWPID | SIGCHLD, nullptr);
+  if (init == -1 && errno == EPERM) {
+    GTEST_SKIP() << "Cannot create a PID namespace";
+  }
+  ASSERT_THAT(init, SyscallSucceeds());
+
+  int status;
+  ASSERT_THAT(Wait4(init, &status, 0, nullptr), SyscallSucceedsWithValue(init));
+  EXPECT_EQ(0, status);
 }
 
 // waitpid(pid, status, options) is equivalent to
