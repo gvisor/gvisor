@@ -1691,8 +1691,7 @@ TEST(ProcSelfFdInfo, ReadDoesNotDelayClose) {
   const FileDescriptor rfd(fds[0]);
   FileDescriptor wfd(fds[1]);
 
-  ASSERT_NO_ERRNO_AND_VALUE(
-      GetContents(absl::StrCat("/proc/self/fdinfo/", wfd.get())));
+  ASSERT_NO_ERRNO(GetContents(absl::StrCat("/proc/self/fdinfo/", wfd.get())));
   ASSERT_THAT(close(wfd.release()), SyscallSucceeds());
 
   // The write end is closed, so the reader sees EOF rather than EAGAIN.
