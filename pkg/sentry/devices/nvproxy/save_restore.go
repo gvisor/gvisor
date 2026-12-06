@@ -187,6 +187,7 @@ func (nvp *nvproxy) beforeSave() {
 
 // afterLoad is invoked by stateify.
 func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
+	log.Infof("nvproxy: enabled driver capability set: [%v]", nvp.capsEnabled)
 	Init()
 	abiEntry, ok := abis[nvp.version]
 	if !ok {
