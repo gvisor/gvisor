@@ -18,9 +18,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/lisafs/testsuite"
 	"gvisor.dev/gvisor/pkg/log"
@@ -128,6 +130,12 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 
 			client, _, hostFD, err := lisafs.NewClient(clientSock)
 			if hostFD >= 0 {
+				if tc.name == "allow regular file" && fs.ConnectionOpts(false).XattrOnDeleted {
+					flags, flagsErr := unix.FcntlInt(uintptr(hostFD), unix.F_GETFL, 0)
+					if flagsErr != nil || flags&unix.O_PATH == 0 {
+						t.Errorf("regular mount point F_GETFL = %#x, %v, want O_PATH", flags, flagsErr)
+					}
+				}
 				_ = unix.Close(hostFD)
 			}
 			if client != nil {
@@ -152,5 +160,109 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 				t.Errorf("NewClient(%q) hostFD=%d with DonateMountPointFD=true, want >= 0", tc.path, hostFD)
 			}
 		})
+	}
+}
+
+func TestRegularControlFDXattrsAfterUnlink(t *testing.T) {
+	opts := fs.ConnectionOpts(false)
+	if !opts.XattrOnDeleted {
+		t.Skip("proc FD xattr syscalls are unavailable")
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	serverSock, clientSock, err := unet.SocketPair(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := lisafs.NewServer()
+	defer server.Destroy()
+	conn, err := server.CreateConnection(serverSock, dir, opts, fs.NewConnectionImpl(&fs.Config{}))
+	if err != nil {
+		clientSock.Close()
+		serverSock.Close()
+		t.Fatal(err)
+	}
+	server.StartConnection(conn)
+	defer server.Wait()
+	defer clientSock.Close()
+	client, root, _, err := lisafs.NewClient(clientSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	parent := client.NewFD(root.ControlFD)
+	defer parent.Close(ctx, true)
+
+	const childName, attr = "file", "user.gvisor"
+	child, openFD, hostFD, err := parent.OpenCreateAt(ctx, childName, unix.O_WRONLY, 0000, lisafs.NoUID, lisafs.NoGID)
+	if err != nil {
+		t.Fatalf("OpenCreateAt(O_WRONLY, 0000): %v", err)
+	}
+	control := client.NewFD(child.ControlFD)
+	defer control.Close(ctx, true)
+	defer client.CloseFD(ctx, openFD, true)
+	if hostFD >= 0 {
+		defer unix.Close(hostFD)
+	}
+	if got := child.Stat.Mode & 0777; got != 0 {
+		t.Errorf("creation mode = %#o, want 0000", got)
+	}
+	if err := os.Chmod(filepath.Join(dir, childName), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.UnlinkAt(ctx, childName, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, childName), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.SetXattr(ctx, attr, "value", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := control.GetXattr(ctx, attr, 0); err != nil || got != "value" {
+		t.Errorf("GetXattr = %q, %v, want value", got, err)
+	}
+	if got, err := control.ListXattr(ctx, 0); err != nil || !slices.Contains(got, attr) {
+		t.Errorf("ListXattr = %v, %v, want it to contain %s", got, err, attr)
+	}
+	if _, err := unix.Getxattr(filepath.Join(dir, childName), attr, nil); err != unix.ENODATA {
+		t.Errorf("attribute on replacement file = %v, want ENODATA", err)
+	}
+	if err := control.RemoveXattr(ctx, attr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.GetXattr(ctx, attr, 0); !errors.Is(err, unix.ENODATA) {
+		t.Errorf("GetXattr after removal = %v, want ENODATA", err)
+	}
+
+	// Verify directory O_PATH control FDs also support xattrs after rmdir
+	// without touching a replacement directory at the same path.
+	const dirName, dirAttr = "dir", "user.gvisor_dir"
+	subInode, err := parent.MkdirAt(ctx, dirName, 0700, lisafs.NoUID, lisafs.NoGID)
+	if err != nil {
+		t.Fatalf("MkdirAt: %v", err)
+	}
+	sub := client.NewFD(subInode.ControlFD)
+	defer sub.Close(ctx, true)
+	if err := parent.UnlinkAt(ctx, dirName, unix.AT_REMOVEDIR); err != nil {
+		t.Fatalf("UnlinkAt(AT_REMOVEDIR): %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, dirName), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.SetXattr(ctx, dirAttr, "dval", 0); err != nil {
+		t.Fatalf("removed dir SetXattr: %v", err)
+	}
+	if got, err := sub.GetXattr(ctx, dirAttr, 0); err != nil || got != "dval" {
+		t.Errorf("removed dir GetXattr = %q, %v, want dval", got, err)
+	}
+	if got, err := sub.ListXattr(ctx, 0); err != nil || !slices.Contains(got, dirAttr) {
+		t.Errorf("removed dir ListXattr = %v, %v, want %s", got, err, dirAttr)
+	}
+	if _, err := unix.Getxattr(filepath.Join(dir, dirName), dirAttr, nil); err != unix.ENODATA {
+		t.Errorf("attribute on replacement dir = %v, want ENODATA", err)
+	}
+	if err := sub.RemoveXattr(ctx, dirAttr); err != nil {
+		t.Fatalf("removed dir RemoveXattr: %v", err)
 	}
 }

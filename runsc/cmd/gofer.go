@@ -389,13 +389,14 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	hasExtensions := len(extension.Registered()) > 0
 	hostFS, udsCreateEnabled := goferFilterAccess(conf.DirectFS, conf.GetHostUDS().AllowCreate(), hasExtensions, cfgs)
 	opts := filter.Options{
-		UDSOpenEnabled:   conf.GetHostUDS().AllowOpen(),
-		UDSCreateEnabled: udsCreateEnabled,
-		ProfileEnabled:   profileOpts.Enabled(),
-		HostFS:           hostFS,
-		ProcSelfFD:       uint32(procSelfFD),
-		CgoEnabled:       config.CgoEnabled,
-		VendorSyscalls:   filter.HostVendorSyscalls(),
+		UDSOpenEnabled:    conf.GetHostUDS().AllowOpen(),
+		UDSCreateEnabled:  udsCreateEnabled,
+		ProfileEnabled:    profileOpts.Enabled(),
+		HostFS:            hostFS,
+		ProcSelfFD:        uint32(procSelfFD),
+		UsePathControlFDs: fsgofer.UsesPathControlFDs(),
+		CgoEnabled:        config.CgoEnabled,
+		VendorSyscalls:    filter.HostVendorSyscalls(),
 	}
 	for _, e := range extension.Registered() {
 		opts.ExtraRules = append(opts.ExtraRules, e.SeccompRules())
@@ -577,6 +578,7 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 		EGID:               egid,
 		Groups:             groups,
 		CanSetGroups:       canSetGroups,
+		NoHostFSAccess:     hostFS == filter.HostFSNone,
 	}
 	narrowFsgoferConf := *fsgoferConf
 	narrowFsgoferConf.RejectDirOrSymlinkRoot = true

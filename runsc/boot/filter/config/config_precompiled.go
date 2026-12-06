@@ -99,7 +99,12 @@ func optionsToPrecompile() ([]Options, error) {
 			readOnly.HostFS = HostFSReadOnly
 			none := opt
 			none.HostFS = HostFSNone
-			return []Options{readWrite, readWriteExistingFiles, readOnly, none}, nil
+			opts := []Options{readWrite, readWriteExistingFiles, readOnly, none}
+			for _, pathOpt := range []Options{readWrite, readWriteExistingFiles, readOnly} {
+				pathOpt.UsePathControlFDs = true
+				opts = append(opts, pathOpt)
+			}
+			return opts, nil
 		},
 
 		// Expand NVProxy and its possible configurations.

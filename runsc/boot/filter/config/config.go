@@ -88,16 +88,18 @@ type Options struct {
 	HostNetwork           bool
 	HostNetworkRawSockets bool
 	HostFS                HostFSAccess
-	ProcSelfFD            uint32
-	ProfileEnable         bool
-	NVProxy               bool
-	NVProxyCaps           nvconf.DriverCaps
-	TPUProxy              bool
-	RDMAProxy             bool
-	ControllerFD          uint32
-	CgoEnabled            bool
-	PluginNetwork         bool
-	VendorSyscalls        precompiledseccomp.VarSyscallNumbers
+	// UsePathControlFDs adds the pathname syscalls needed by O_PATH control FDs.
+	UsePathControlFDs bool
+	ProcSelfFD        uint32
+	ProfileEnable     bool
+	NVProxy           bool
+	NVProxyCaps       nvconf.DriverCaps
+	TPUProxy          bool
+	RDMAProxy         bool
+	ControllerFD      uint32
+	CgoEnabled        bool
+	PluginNetwork     bool
+	VendorSyscalls    precompiledseccomp.VarSyscallNumbers
 }
 
 // vendorSyscalls is the set of vendor-specific syscalls that the Sentry may
@@ -133,6 +135,7 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "HostNetwork=%t ", opt.HostNetwork)
 	fmt.Fprintf(&sb, "HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets)
 	fmt.Fprintf(&sb, "HostFS=%v ", opt.HostFS)
+	fmt.Fprintf(&sb, "UsePathControlFDs=%t ", opt.HostFS != HostFSNone && opt.UsePathControlFDs)
 	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
 	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
 	fmt.Fprintf(&sb, "NVProxy=%t ", opt.NVProxy)
@@ -225,7 +228,7 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 		s.Merge(cpuProfilerFilters())
 	}
 	if opt.HostFS != HostFSNone {
-		s.Merge(hostFilesystemFilters(opt.HostFS, vars))
+		s.Merge(hostFilesystemFilters(opt.HostFS, opt.UsePathControlFDs, vars))
 	}
 	if opt.NVProxy {
 		s.Merge(nvproxy.Filters(opt.NVProxyCaps))

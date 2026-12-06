@@ -93,6 +93,7 @@ func TestOptionsConfigKey(t *testing.T) {
 	type mutateFn func(opt *Options)
 
 	defaultOpt := Options{
+		HostFS:         HostFSReadOnly,
 		Platform:       (&systrap.Systrap{}).SeccompInfo(),
 		VendorSyscalls: precompiledseccomp.VarSyscallNumbers{"test": 1000},
 	}
@@ -111,6 +112,7 @@ func TestOptionsConfigKey(t *testing.T) {
 		},
 		"HostNetwork":           func(opt *Options) { opt.HostNetwork = !opt.HostNetwork },
 		"HostNetworkRawSockets": func(opt *Options) { opt.HostNetworkRawSockets = !opt.HostNetworkRawSockets },
+		"UsePathControlFDs":     func(opt *Options) { opt.UsePathControlFDs = !opt.UsePathControlFDs },
 		"HostFS":                func(opt *Options) { opt.HostFS = (opt.HostFS + 1) % (HostFSReadWrite + 1) },
 		"ProfileEnable":         func(opt *Options) { opt.ProfileEnable = !opt.ProfileEnable },
 		"NVProxy":               func(opt *Options) { opt.NVProxy = !opt.NVProxy },
@@ -304,13 +306,20 @@ func TestHostFSAccess(t *testing.T) {
 		reopenFlags = unix.O_CLOEXEC | unix.O_NOCTTY
 	)
 	atFDCWD := int64(linux.AT_FDCWD)
-	compiled := make(map[HostFSAccess]bpf.Program)
+	type filterMode struct {
+		hostFS            HostFSAccess
+		usePathControlFDs bool
+	}
+	compiled := make(map[filterMode]bpf.Program)
 	for hostFS := HostFSNone; hostFS < never; hostFS++ {
-		compiled[hostFS] = compileFilter(t, Options{
-			HostFS:     hostFS,
-			ProcSelfFD: procSelfFD,
-			Platform:   (&systrap.Systrap{}).SeccompInfo(),
-		})
+		for _, usePath := range []bool{false, true} {
+			compiled[filterMode{hostFS, usePath}] = compileFilter(t, Options{
+				HostFS:            hostFS,
+				ProcSelfFD:        procSelfFD,
+				UsePathControlFDs: usePath,
+				Platform:          (&systrap.Systrap{}).SeccompInfo(),
+			})
+		}
 	}
 	instrumentation := instrumentationFilters()
 	for _, tc := range []struct {
@@ -339,6 +348,17 @@ func TestHostFSAccess(t *testing.T) {
 		{"readlinkat", unix.SYS_READLINKAT, [6]uint64{dirFD, ptr, ptr, 128}, HostFSReadOnly},
 		{"statx by name", unix.SYS_STATX, [6]uint64{dirFD, ptr, unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS, ptr}, HostFSReadOnly},
 		{"fstatat", archFstatAtSysNo(), [6]uint64{dirFD, ptr, ptr, unix.AT_SYMLINK_NOFOLLOW}, HostFSReadOnly},
+		{"getxattrat", unix.SYS_GETXATTRAT, [6]uint64{procSelfFD, ptr, 0, ptr, ptr, 16}, HostFSReadOnly},
+		{"getxattrat other FD", unix.SYS_GETXATTRAT, [6]uint64{dirFD, ptr, 0, ptr, ptr, 16}, never},
+		{"getxattrat high FD bits", unix.SYS_GETXATTRAT, [6]uint64{(1 << 32) | procSelfFD, ptr, 0, ptr, ptr, 16}, never},
+		{"getxattrat no follow", unix.SYS_GETXATTRAT, [6]uint64{procSelfFD, ptr, unix.AT_SYMLINK_NOFOLLOW, ptr, ptr, 16}, never},
+		{"getxattrat invalid size", unix.SYS_GETXATTRAT, [6]uint64{procSelfFD, ptr, 0, ptr, ptr, 32}, never},
+		{"listxattrat", unix.SYS_LISTXATTRAT, [6]uint64{procSelfFD, ptr, 0, ptr, 128}, HostFSReadOnly},
+		{"listxattrat other FD", unix.SYS_LISTXATTRAT, [6]uint64{dirFD, ptr, 0, ptr, 128}, never},
+		{"setxattrat", unix.SYS_SETXATTRAT, [6]uint64{procSelfFD, ptr, 0, ptr, ptr, 16}, HostFSReadWriteExistingFiles},
+		{"setxattrat other FD", unix.SYS_SETXATTRAT, [6]uint64{dirFD, ptr, 0, ptr, ptr, 16}, never},
+		{"removexattrat", unix.SYS_REMOVEXATTRAT, [6]uint64{procSelfFD, ptr, 0, ptr}, HostFSReadWriteExistingFiles},
+		{"removexattrat other FD", unix.SYS_REMOVEXATTRAT, [6]uint64{dirFD, ptr, 0, ptr}, never},
 		{"fgetxattr", unix.SYS_FGETXATTR, [6]uint64{dirFD, ptr, ptr, 128}, HostFSReadOnly},
 		{"flistxattr", unix.SYS_FLISTXATTR, [6]uint64{dirFD, ptr, 128}, HostFSReadOnly},
 		{"fsetxattr", unix.SYS_FSETXATTR, [6]uint64{dirFD, ptr, ptr, 8, 0}, HostFSReadOnly},
@@ -347,7 +367,8 @@ func TestHostFSAccess(t *testing.T) {
 		{"fchmodat", unix.SYS_FCHMODAT, [6]uint64{procSelfFD, ptr, 0o644}, HostFSReadWriteExistingFiles},
 		{"fchmodat outside procSelfFD", unix.SYS_FCHMODAT, [6]uint64{dirFD, ptr, 0o644}, never},
 		{"fchownat", unix.SYS_FCHOWNAT, [6]uint64{dirFD, ptr, 1, 1, unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW}, HostFSReadWriteExistingFiles},
-		{"utimensat by name", unix.SYS_UTIMENSAT, [6]uint64{procSelfFD, ptr, ptr, 0}, HostFSReadWrite},
+		{"utimensat by name", unix.SYS_UTIMENSAT, [6]uint64{procSelfFD, ptr, ptr, 0}, HostFSReadWriteExistingFiles},
+		{"utimensat proc FD with flags", unix.SYS_UTIMENSAT, [6]uint64{procSelfFD, ptr, ptr, unix.AT_SYMLINK_NOFOLLOW}, never},
 		{"utimensat by name outside procSelfFD", unix.SYS_UTIMENSAT, [6]uint64{dirFD, ptr, ptr, 0}, never},
 		{"mkdirat", unix.SYS_MKDIRAT, [6]uint64{dirFD, ptr, 0o755}, HostFSReadWrite},
 		{"mknodat", unix.SYS_MKNODAT, [6]uint64{dirFD, ptr, unix.S_IFREG | 0o644, 0}, HostFSReadWrite},
@@ -359,9 +380,21 @@ func TestHostFSAccess(t *testing.T) {
 		// Instrumentation such as -race can allow a syscall for every
 		// configuration.
 		_, instrumented := instrumentation.Get(tc.sysno).(seccomp.MatchAll)
-		for hostFS, program := range compiled {
-			if allowed, want := filterAllows(t, program, tc.sysno, tc.args), instrumented || hostFS >= tc.from; allowed != want {
-				t.Errorf("HostFS=%v %s: allowed=%t, want %t", hostFS, tc.name, allowed, want)
+		for mode, program := range compiled {
+			from := tc.from
+			if !mode.usePathControlFDs {
+				switch tc.sysno {
+				case unix.SYS_GETXATTRAT, unix.SYS_LISTXATTRAT, unix.SYS_SETXATTRAT, unix.SYS_REMOVEXATTRAT:
+					from = never
+				case unix.SYS_UTIMENSAT:
+					if tc.name == "utimensat by name" {
+						from = HostFSReadWrite
+					}
+				}
+			}
+			want := instrumented || mode.hostFS >= from
+			if allowed := filterAllows(t, program, tc.sysno, tc.args); allowed != want {
+				t.Errorf("HostFS=%v UsePathControlFDs=%t %s: allowed=%t, want %t", mode.hostFS, mode.usePathControlFDs, tc.name, allowed, want)
 			}
 		}
 	}
