@@ -764,3 +764,114 @@ func TestRenameConcurrentWithPathAndInotify(t *testing.T) {
 	close(done)
 	<-exited
 }
+
+type keptFile struct {
+	file
+}
+
+func (fs *filesystem) newKeptFile(ctx context.Context, creds *auth.Credentials, content string) kernfs.Inode {
+	f := &keptFile{}
+	f.content = content
+	f.DynamicBytesFile.Init(ctx, creds, 0 /* devMajor */, 0 /* devMinor */, fs.NextIno(), f, 0777)
+	return f
+}
+
+func (*keptFile) Keep() bool {
+	return true
+}
+
+func TestChildDentryLifecycleAndInotify(t *testing.T) {
+	var testFS *filesystem
+	var rootInode *dir
+	sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+		testFS = fs
+		rootInode = fs.newDir(ctx, creds, 0755, nil).(*dir)
+		return rootInode
+	})
+	defer sys.Destroy()
+	ctx := vfs.WithMountNamespace(sys.Ctx, sys.MntNs)
+
+	rootD := sys.Root.Dentry().Impl().(*kernfs.Dentry)
+
+	inotifyFD, err := vfs.NewInotifyFD(ctx, sys.VFS, linux.O_NONBLOCK)
+	if err != nil {
+		t.Fatalf("NewInotifyFD failed: %v", err)
+	}
+	defer inotifyFD.DecRef(ctx)
+	ino := inotifyFD.Impl().(*vfs.Inotify)
+	dirWD := ino.AddWatch(rootD.VFSDentry(), linux.IN_ALL_EVENTS)
+
+	// InsertChild inserts a kept child, emits IN_CREATE, and rejects duplicates.
+	childInode := testFS.newKeptFile(ctx, sys.Creds, staticFileContent)
+	childD, err := rootD.InsertChild(ctx, "a", childInode, func() error {
+		return rootInode.OrderedChildren.Insert("a", childInode)
+	})
+	if err != nil {
+		t.Fatalf("InsertChild(a) failed: %v", err)
+	}
+	if _, err := rootD.InsertChild(ctx, "a", childInode, func() error {
+		return rootInode.OrderedChildren.Insert("a", childInode)
+	}); !linuxerr.Equals(linuxerr.EEXIST, err) {
+		t.Fatalf("duplicate InsertChild(a) = %v, want EEXIST", err)
+	}
+	got := readInotifyEvents(t, ctx, inotifyFD)
+	want := []inotifyEvent{{WD: dirWD, Mask: linux.IN_CREATE, Name: "a"}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("unexpected inotify events after InsertChild (-want +got):\n%s", diff)
+	}
+
+	// LookupChild returns the same cached dentry.
+	lookedUp, err := rootD.LookupChild(ctx, "a")
+	if err != nil {
+		t.Fatalf("LookupChild(a) failed: %v", err)
+	}
+	if lookedUp != childD {
+		t.Fatalf("LookupChild(a) returned %p, want %p", lookedUp, childD)
+	}
+	lookedUp.DecRef(ctx)
+
+	// UnlinkChild while childD is still referenced keeps watches alive until
+	// childD's last reference is dropped.
+	fileWD := ino.AddWatch(childD.VFSDentry(), linux.IN_ALL_EVENTS)
+	if err := rootD.UnlinkChild(ctx, "a", childInode); err != nil {
+		t.Fatalf("UnlinkChild(a) failed: %v", err)
+	}
+	if _, err := rootD.LookupChild(ctx, "a"); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Fatalf("LookupChild(a) after unlink = %v, want ENOENT", err)
+	}
+	got = readInotifyEvents(t, ctx, inotifyFD)
+	want = []inotifyEvent{
+		{WD: fileWD, Mask: linux.IN_ATTRIB},
+		{WD: dirWD, Mask: linux.IN_DELETE, Name: "a"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("unexpected inotify events after UnlinkChild (-want +got):\n%s", diff)
+	}
+
+	childD.InotifyWithParent(ctx, linux.IN_CLOSE_WRITE, 0, vfs.PathEvent)
+	childD.DecRef(ctx)
+	got = readInotifyEvents(t, ctx, inotifyFD)
+	want = []inotifyEvent{
+		{WD: dirWD, Mask: linux.IN_CLOSE_WRITE, Name: "a"},
+		{WD: fileWD, Mask: linux.IN_CLOSE_WRITE},
+		{WD: fileWD, Mask: linux.IN_DELETE_SELF},
+		{WD: fileWD, Mask: linux.IN_IGNORED},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("unexpected inotify events on final DecRef (-want +got):\n%s", diff)
+	}
+
+	// UnlinkChild on an uncached child still emits IN_DELETE on the parent.
+	uncached := testFS.newKeptFile(ctx, sys.Creds, staticFileContent)
+	if err := rootInode.OrderedChildren.Insert("b", uncached); err != nil {
+		t.Fatalf("OrderedChildren.Insert(b) failed: %v", err)
+	}
+	if err := rootD.UnlinkChild(ctx, "b", uncached); err != nil {
+		t.Fatalf("UnlinkChild(b) failed: %v", err)
+	}
+	got = readInotifyEvents(t, ctx, inotifyFD)
+	want = []inotifyEvent{{WD: dirWD, Mask: linux.IN_DELETE, Name: "b"}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("unexpected inotify events after uncached UnlinkChild (-want +got):\n%s", diff)
+	}
+}

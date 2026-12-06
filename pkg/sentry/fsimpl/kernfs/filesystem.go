@@ -1327,10 +1327,26 @@ func (fs *Filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if d.isDir() {
 		return linuxerr.EISDIR
 	}
-	virtfs := rp.VirtualFilesystem()
 	parentDentry := d.parent.Load()
 	parentDentry.dirMu.Lock()
 	defer parentDentry.dirMu.Unlock()
+	return fs.unlinkLocked(ctx, rp.VirtualFilesystem(), parentDentry, d)
+}
+
+// unlinkLocked removes the non-directory file of d from the directory of
+// parent. If d is a mount point in the mount namespace of the caller,
+// unlinkLocked returns EBUSY and does not change the file or the mount.
+//
+// Preconditions:
+//   - ctx must have a vfs.MountNamespace.
+//   - fs.mu must be locked for writing.
+//   - parent.dirMu must be locked.
+//   - parent must be the parent of d, and d must hold a tree reference in
+//     parent.children.
+//   - d must not be a directory.
+//
+// Postconditions: Caller must call fs.processDeferredDecRefs*.
+func (fs *Filesystem) unlinkLocked(ctx context.Context, virtfs *vfs.VirtualFilesystem, parent, d *Dentry) error {
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
 	vfsd := d.VFSDentry()
@@ -1338,19 +1354,19 @@ func (fs *Filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return err
 	}
 	name := d.name // +checklocksignore: d.fs == fs and fs.mu is held for writing.
-	if err := parentDentry.inode.Unlink(ctx, name, d.inode); err != nil {
+	if err := parent.inode.Unlink(ctx, name, d.inode); err != nil {
 		virtfs.AbortDeleteDentry(vfsd)
 		return err
 	}
-	delete(parentDentry.children, name)
-	vfs.InotifyRemoveChild(ctx, d.inode.Watches(), parentDentry.inode.Watches(), name)
-	// Defer decref so that fs.mu and parentDentry.dirMu are unlocked by then.
+	delete(parent.children, name)
+	d.setDeleted()
+	vfs.InotifyRemoveChild(ctx, d.inode.Watches(), parent.inode.Watches(), name)
+	// Defer decref so that fs.mu and parent.dirMu are unlocked by then.
 	fs.deferDecRef(d)
 	rcs := virtfs.CommitDeleteDentry(ctx, vfsd)
 	for _, rc := range rcs {
 		fs.deferDecRef(rc)
 	}
-	d.setDeleted()
 	return nil
 }
 
