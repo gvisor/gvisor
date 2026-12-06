@@ -168,16 +168,15 @@ func createLoader(conf *config.Config, spec *specs.Spec) (*Loader, func(), error
 		mountConfs = append(mountConfs, specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.NoOverlay})
 	}
 
-	// Loader takes ownership of stdio.
+	// The test runner can supply stdio that the loader cannot import.
 	var stdio []int
-	for _, f := range []*os.File{os.Stdin, os.Stdout, os.Stderr} {
-		fd := int(f.Fd())
-		newFd, err := unix.Dup(fd)
+	for _, mode := range []int{unix.O_RDONLY, unix.O_WRONLY, unix.O_WRONLY} {
+		fd, err := unix.Open(os.DevNull, mode|unix.O_CLOEXEC, 0)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to dup FD %d: %w", fd, err)
+			return nil, nil, fmt.Errorf("open %s for container stdio: %w", os.DevNull, err)
 		}
-		errCu.Add(func() { unix.Close(newFd) })
-		stdio = append(stdio, newFd)
+		errCu.Add(func() { unix.Close(fd) })
+		stdio = append(stdio, fd)
 	}
 
 	args := Args{
