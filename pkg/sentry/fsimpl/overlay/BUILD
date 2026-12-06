@@ -64,6 +64,20 @@ declare_mutex(
 )
 
 declare_mutex(
+    name = "special_file_fd_mutex",
+    out = "special_file_fd_mutex.go",
+    package = "overlay",
+    prefix = "specialFileFD",
+)
+
+declare_mutex(
+    name = "fifo_mutex",
+    out = "fifo_mutex.go",
+    package = "overlay",
+    prefix = "fifo",
+)
+
+declare_mutex(
     name = "dir_fd_mutex",
     out = "dir_fd_mutex.go",
     nested_lock_names = [
@@ -138,6 +152,7 @@ go_library(
         "dir_fd_mutex.go",
         "dir_mutex.go",
         "directory.go",
+        "fifo_mutex.go",
         "filesystem.go",
         "fstree.go",
         "maps_mutex.go",
@@ -146,6 +161,8 @@ go_library(
         "rename_rwmutex.go",
         "req_file_fd_mutex.go",
         "save_restore.go",
+        "special_file.go",
+        "special_file_fd_mutex.go",
     ],
     imports = [
         "gvisor.dev/gvisor/pkg/sentry/checkpoint",
@@ -165,6 +182,7 @@ go_library(
         "//pkg/sentry/arch",
         "//pkg/sentry/fsimpl/lock",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/pipe",
         "//pkg/sentry/memmap",
         "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",

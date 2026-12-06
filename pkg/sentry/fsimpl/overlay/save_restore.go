@@ -121,6 +121,11 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		orig layerDevNoAndIno
 	}
 	var dirUpdates []dirUpdate
+	type fifoUpdate struct {
+		d   *dentry
+		key layerDevNoAndIno
+	}
+	var fifoUpdates []fifoUpdate
 
 	for _, d := range restoredDentries {
 		isDir := d.isDir()
@@ -170,6 +175,15 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		d.devMinor.Store(devMinor)
 		d.ino.Store(stat.Ino)
 		d.copyMu.Unlock()
+		if d.fifoKeyed {
+			fifoUpdates = append(fifoUpdates, fifoUpdate{
+				d: d,
+				key: layerDevNoAndIno{
+					layerDevNumber: layerDevNumber{devMajor, devMinor},
+					ino:            stat.Ino,
+				},
+			})
+		}
 	}
 
 	// Re-key live directories in two phases so a directory moving onto another
@@ -189,5 +203,15 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		fs.dirInoCache[u.orig] = u.d.ino.Load()
 	}
 	fs.dirInoCacheMu.Unlock()
+
+	// Key the shared pipes of layer FIFOs by the layers' current
+	// device and inode numbers.
+	fs.fifoMu.Lock()
+	fs.fifos = make(map[layerDevNoAndIno]*fifo)
+	for _, u := range fifoUpdates {
+		u.d.fifoKey = u.key
+		fs.fifos[u.key] = u.d.fifo
+	}
+	fs.fifoMu.Unlock()
 	return nil
 }

@@ -1185,6 +1185,19 @@ func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
 	return &child.vfsd
 }
 
+var _ vfs.SentrySpecialFileFilesystemImpl = (*filesystem)(nil)
+
+// IsSentrySpecialFile implements
+// vfs.SentrySpecialFileFilesystemImpl.IsSentrySpecialFile.
+func (fs *filesystem) IsSentrySpecialFile(vd *vfs.Dentry) bool {
+	switch vd.Impl().(*dentry).inode.impl.(type) {
+	case *namedPipe, *deviceFile:
+		return true
+	default:
+		return false
+	}
+}
+
 // MountOptions implements vfs.FilesystemImpl.MountOptions.
 func (fs *filesystem) MountOptions() string {
 	return fs.mopts

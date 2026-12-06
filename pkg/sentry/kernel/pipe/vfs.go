@@ -91,11 +91,6 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 		return nil, linuxerr.ENXIO
 	}
 
-	fd, err := vp.newFD(mnt, vfsd, statusFlags, locks, auth.CredentialsFromContext(ctx))
-	if err != nil {
-		return nil, err
-	}
-
 	// Named pipes have special blocking semantics during open:
 	//
 	// "Normally, opening the FIFO blocks until the other end is opened also. A
@@ -106,6 +101,11 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 	// FIFO for read and write will succeed both in blocking and nonblocking
 	// mode. POSIX leaves this behavior undefined. This can be used to open a
 	// FIFO for writing while there are no readers available." - fifo(7)
+	//
+	// The file description is created only once the open has completed, so
+	// that an open that fails while waiting for a peer generates no inotify
+	// events for a description that was never opened.
+	var initialWriters int32
 	switch {
 	case readable && writable:
 		vp.pipe.rOpen()
@@ -115,14 +115,14 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 	case readable:
 		generation, hasWriter := vp.pipe.rOpen()
 		if vp.pipe.isNamed && nonblocking && !hasWriter {
-			fd.initialWriters = generation
+			initialWriters = generation
 		}
 		// If this pipe is being opened as blocking and there's no
 		// writer, we have to wait for a writer to open the other end.
 		for vp.pipe.isNamed && !nonblocking && !hasWriter && !vp.pipe.HasWriters() &&
 			generation == vp.pipe.writerGeneration.Load() {
 			if !ctx.BlockOn((*waitWriters)(&vp.pipe), waiter.EventInternal) {
-				fd.vfsfd.DecRef(ctx)
+				vp.pipe.release(readable, writable)
 				return nil, linuxerr.EINTR
 			}
 		}
@@ -133,7 +133,7 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 		for vp.pipe.isNamed && !nonblocking && !vp.pipe.HasReaders() &&
 			tReaders == vp.pipe.totalReaders.Load() {
 			if !ctx.BlockOn((*waitReaders)(&vp.pipe), waiter.EventInternal) {
-				fd.vfsfd.DecRef(ctx)
+				vp.pipe.release(readable, writable)
 				return nil, linuxerr.EINTR
 			}
 		}
@@ -142,6 +142,12 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 		panic("invalid pipe flags: must be readable, writable, or both")
 	}
 
+	fd, err := vp.newFD(mnt, vfsd, statusFlags, locks, auth.CredentialsFromContext(ctx))
+	if err != nil {
+		vp.pipe.release(readable, writable)
+		return nil, err
+	}
+	fd.initialWriters = initialWriters
 	return &fd.vfsfd, nil
 }
 
@@ -195,23 +201,7 @@ func (fd *VFSPipeFD) Pipe() *Pipe {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *VFSPipeFD) Release(context.Context) {
-	var event waiter.EventMask
-	if fd.vfsfd.IsReadable() {
-		fd.pipe.rClose()
-		event |= waiter.WritableEvents
-		if !fd.pipe.HasReaders() {
-			event |= waiter.EventErr
-		}
-	}
-	if fd.vfsfd.IsWritable() {
-		fd.pipe.wClose()
-		event |= waiter.ReadableEvents | waiter.EventHUp
-	}
-	if event == 0 {
-		panic("invalid pipe flags: must be readable, writable, or both")
-	}
-
-	fd.pipe.queue.Notify(event)
+	fd.pipe.release(fd.vfsfd.IsReadable(), fd.vfsfd.IsWritable())
 }
 
 // Readiness implements waiter.Waitable.Readiness.

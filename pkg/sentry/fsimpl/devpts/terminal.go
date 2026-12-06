@@ -73,10 +73,15 @@ func (t *Terminal) OpenTTY(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry
 		inode: ri,
 	}
 	fd.LockFD.Init(&ri.locks)
+	_, isDevpts := mnt.Filesystem().Impl().(*filesystem)
 	if err := fd.vfsfd.Init(fd, opts.Flags, tsk.Credentials(), mnt, vfsd, &vfs.FileDescriptionOptions{
 		DenyPRead:   true,
 		DenyPWrite:  true,
 		SpecialFile: true,
+		// If the terminal is opened through a node in another filesystem,
+		// such as /dev/tty, its metadata is that of the node, as for
+		// device special files.
+		UseDentryMetadata: !isDevpts,
 	}); err != nil {
 		return nil, err
 	}
