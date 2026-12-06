@@ -77,7 +77,9 @@ func TestSandboxOptions(t *testing.T) {
 		return result
 	}
 
-	cwd, err := os.Getwd()
+	// The cfg has no supplied SRC spellings, so the working directory maps
+	// through bind mounts by its path from getcwd(2), which has no symlinks.
+	cwd, err := unix.Getwd()
 	if err != nil {
 		t.Fatalf("Failed to get current working directory: %v", err)
 	}
@@ -222,6 +224,34 @@ func TestSandboxOptions(t *testing.T) {
 	}
 }
 
+// TestSandboxOptionsCheckFirst checks that prepareSandbox rejects bad
+// options before it creates host directories.
+func TestSandboxOptionsCheckFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		errContains string
+	}{
+		{name: "UIDWithoutUnshareUser", args: []string{"--uid", "5"}, errContains: "requires --unshare-user"},
+		{name: "UnknownCap", args: []string{"--cap-add", "BOGUS"}, errContains: "unknown cap"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hostDir := filepath.Join(t.TempDir(), "new")
+			cfg, err := parseBwrapArgs(append(tc.args, "--bind", filepath.Dir(hostDir), "/mnt", "--dir", "/mnt/new", "true"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.runscConfig = &config.Config{}
+			if _, err := cfg.prepareSandbox(); err == nil || !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("prepareSandbox() error = %v, want error containing %q", err, tc.errContains)
+			}
+			if _, err := os.Stat(hostDir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("host directory after rejected options: got %v, want %v", err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
 func TestSandboxOptionsSudoIDs(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -274,16 +304,22 @@ func TestSandboxOptionsSudoIDs(t *testing.T) {
 					}
 				}
 			}
-			cfg := bwrapConfig{UnshareUser: true, runscConfig: &config.Config{}}
+			cfg := &bwrapConfig{UnshareUser: true}
+			hostDir := filepath.Join(t.TempDir(), "new")
 			if tc.wantErr != nil {
-				cfg.HostDirs = []HostDir{{Path: filepath.Join(t.TempDir(), "new"), Perms: 0700}}
+				var err error
+				cfg, err = parseBwrapArgs([]string{"--unshare-user", "--bind", filepath.Dir(hostDir), "/mnt", "--dir", "/mnt/new", "true"})
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
+			cfg.runscConfig = &config.Config{}
 			opts, err := cfg.prepareSandbox()
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("prepareSandbox() error = %v, want %v", err, tc.wantErr)
 			}
 			if tc.wantErr != nil {
-				if _, err := os.Stat(cfg.HostDirs[0].Path); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(hostDir); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("host directory after rejected IDs: got %v, want %v", err, os.ErrNotExist)
 				}
 				return
@@ -427,8 +463,22 @@ func TestSubDirPath(t *testing.T) {
 
 // TestParseFlags tests the parsing of bwrap flags.
 func TestParseFlags(t *testing.T) {
-	// mntSrc is a host directory for --bind and --ro-bind sources.
-	mntSrc := t.TempDir()
+	// mntSrc is a host directory for bind mount sources. Bind mount sources
+	// are resolved paths, so mntSrc has no symlinks.
+	mntSrc, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// mntSrcFile is a regular file inside mntSrc.
+	mntSrcFile := filepath.Join(mntSrc, "file")
+	if err := os.WriteFile(mntSrcFile, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// mntSrcDangling is a symlink inside mntSrc to a missing path.
+	mntSrcDangling := filepath.Join(mntSrc, "dangling")
+	if err := os.Symlink(filepath.Join(mntSrc, "missing"), mntSrcDangling); err != nil {
+		t.Fatal(err)
+	}
 	// rootBind is the mount --ro-bind / / produces.
 	rootBind := sandbox.Mount{Type: sandbox.MountTypeBind, Source: "/", Destination: "/", ReadOnly: true, Recursive: true, Private: true, NoSuid: true, NoDev: true}
 
@@ -891,6 +941,140 @@ func TestParseFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "BindTry",
+			args: []string{"--bind-try", mntSrc, "/mnt", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/mnt"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			name: "RoBindTry",
+			args: []string{"--ro-bind-try", mntSrc, "/mnt", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/mnt", ReadOnly: true}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// A missing SRC drops the mount, and parsing carries on with the
+			// next flag.
+			name: "BindTryMissingSource",
+			args: []string{"--bind-try", mntSrc + "/missing", "/mnt", "--ro-bind-try", mntSrc + "/missing", "/opt", "--tmpfs", "/tmp", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/tmp"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// A dangling symlink is a missing SRC.
+			name: "BindTryDanglingSymlink",
+			args: []string{"--bind-try", mntSrcDangling, "/mnt", "--ro-bind-try", mntSrcDangling, "/opt", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// SRC is checked first, so DEST does not matter when SRC is
+			// missing.
+			name: "BindTryMissingSourceEmptyDest",
+			args: []string{"--bind-try", mntSrc + "/missing", "", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// --bind and --ro-bind need SRC to exist when the command line is
+			// parsed.
+			name:        "BindSourceFromDir",
+			args:        []string{"--bind", mntSrc, "/mnt", "--dir", "/mnt/new", "--ro-bind", mntSrc + "/new", "/opt", "bash"},
+			errContains: "Can't find source path",
+		},
+		{
+			// SRC is checked as given, so a ".." after a missing component
+			// does not reach the existing mntSrc.
+			name:        "BindMissingDotDot",
+			args:        []string{"--bind", mntSrc + "/missing/..", "/mnt", "bash"},
+			errContains: "Can't find source path",
+		},
+		{
+			name: "BindTryMissingDotDot",
+			args: []string{"--bind-try", mntSrc + "/missing/..", "/mnt", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:        "BindFileWithSlash",
+			args:        []string{"--ro-bind", mntSrcFile + "/", "/mnt", "bash"},
+			errContains: "not a directory",
+		},
+		{
+			name:        "BindEmptyDest",
+			args:        []string{"--bind", mntSrc, "", "bash"},
+			errContains: "destination path is empty",
+		},
+		{
+			name:        "BindTryEmptyDest",
+			args:        []string{"--bind-try", mntSrc, "", "bash"},
+			errContains: "destination path is empty",
+		},
+		{
+			// Only a missing SRC is skipped. A path through a regular file
+			// fails with ENOTDIR.
+			name:        "BindTryNotDir",
+			args:        []string{"--ro-bind-try", mntSrcFile + "/child", "/mnt", "bash"},
+			errContains: "not a directory",
+		},
+		{
+			name:        "BindMissingSource",
+			args:        []string{"--bind", mntSrc + "/missing", "/mnt", "bash"},
+			errContains: "Can't find source path",
+		},
+		{
+			name:        "BindDanglingSymlink",
+			args:        []string{"--ro-bind", mntSrcDangling, "/mnt", "bash"},
+			errContains: "Can't find source path",
+		},
+		{
+			name:        "BindEmptySource",
+			args:        []string{"--bind", "", "/mnt", "bash"},
+			errContains: "source path is empty",
+		},
+		{
+			name:        "BindTryEmptySource",
+			args:        []string{"--ro-bind-try", "", "/mnt", "bash"},
+			errContains: "source path is empty",
+		},
+		{
+			name:        "MissingBindTryArgs",
+			args:        []string{"--bind-try", mntSrc},
+			errContains: "--bind-try takes 2 arguments",
+		},
+		{
+			name:        "MissingRoBindTryArgs",
+			args:        []string{"--ro-bind-try", mntSrc},
+			errContains: "--ro-bind-try takes 2 arguments",
+		},
+		{
 			name: "Version",
 			args: []string{"--version"},
 			wantCfg: &bwrapConfig{
@@ -1017,6 +1201,401 @@ func TestParseFlags(t *testing.T) {
 	}
 }
 
+// TestBindSource checks the bind mount sources after setupHost. The kernel
+// looks up SRC, so a ".." goes to the parent of the directory that the
+// symlinks before it point to, and the mount source is the host path that it
+// finds. setupHost applies each --dir before it looks up the -try sources
+// after it. In args, wantMounts and wantHostDirs, ROOT is a new host
+// directory for each case.
+func TestBindSource(t *testing.T) {
+	// newRoot creates the host directory tree for one case.
+	newRoot := func(t *testing.T) string {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{"releases/v1", "releases/v2", "real/sub", "other", "data"} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, file := range []string{"releases/v1/data", "file"} {
+			if err := os.WriteFile(filepath.Join(root, file), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for link, target := range map[string]string{
+			"current":    "releases/v1",
+			"c2":         "current",
+			"c3":         "c2",
+			"datalink":   "releases/v1/data",
+			"alias":      "real",
+			"rootlink":   "/",
+			"dangling":   "missing",
+			"real/up":    "../other",
+			"real/dead":  "gone",
+			"real/later": "made",
+			"real/odd":   "nothere/../sub",
+		} {
+			if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root
+	}
+	realBind := sandbox.Mount{Type: sandbox.MountTypeBind, Source: "ROOT/real", Destination: "/mnt"}
+
+	tests := []struct {
+		name string
+		// dir is the working directory, relative to ROOT, if set.
+		dir string
+		// setup, if set, changes the host before the parse.
+		setup func(t *testing.T, root string)
+		// unprivileged reports whether the case needs a caller that is not
+		// root.
+		unprivileged bool
+		args         []string
+		wantMounts   []sandbox.Mount
+		wantHostDirs []HostDir
+		// wantEnv, if set, is the environment after the parse.
+		wantEnv     []string
+		errContains string
+	}{
+		{
+			name:       "TryDotDotAfterSymlink",
+			args:       []string{"--ro-bind-try", "ROOT/current/..", "/opt", "bash"},
+			wantMounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "ROOT/releases", Destination: "/opt", ReadOnly: true}},
+		},
+		{
+			name:       "BindDotDotAfterSymlink",
+			args:       []string{"--bind", "ROOT/current/../v2", "/opt", "bash"},
+			wantMounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "ROOT/releases/v2", Destination: "/opt"}},
+		},
+		{
+			name:       "DotDotAfterSymlinkChain",
+			args:       []string{"--ro-bind-try", "ROOT/c3/..", "/opt", "bash"},
+			wantMounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "ROOT/releases", Destination: "/opt", ReadOnly: true}},
+		},
+		{
+			name:       "SymlinkToFile",
+			args:       []string{"--ro-bind-try", "ROOT/datalink", "/opt/data", "bash"},
+			wantMounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "ROOT/releases/v1/data", Destination: "/opt/data", ReadOnly: true}},
+		},
+		{
+			name:        "DotDotAfterSymlinkToFile",
+			args:        []string{"--ro-bind-try", "ROOT/datalink/..", "/opt", "bash"},
+			errContains: "not a directory",
+		},
+		{
+			// The working directory is a symlinked path in $PWD.
+			name:       "RelativeDotDot",
+			dir:        "current",
+			args:       []string{"--ro-bind-try", "..", "/opt", "--ro-bind", "../v2", "/srv", "bash"},
+			wantMounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "ROOT/releases", Destination: "/opt", ReadOnly: true}, {Type: sandbox.MountTypeBind, Source: "ROOT/releases/v2", Destination: "/srv", ReadOnly: true}},
+		},
+		{
+			// Only SRC "/" mounts the submounts of the host root.
+			name:       "HostRoot",
+			args:       []string{"--ro-bind-try", "/", "/opt", "bash"},
+			wantMounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "/", Destination: "/opt", ReadOnly: true, Recursive: true, Private: true, NoSuid: true, NoDev: true}},
+		},
+		{
+			// A symlink to "/" mounts the root directory without its
+			// submounts.
+			name: "SymlinkToRoot",
+			args: []string{"--ro-bind", "ROOT/rootlink", "/opt", "--bind-try", "ROOT/rootlink", "/srv", "bash"},
+			wantMounts: []sandbox.Mount{
+				{Type: sandbox.MountTypeBind, Source: "/", Destination: "/opt", ReadOnly: true},
+				{Type: sandbox.MountTypeBind, Source: "/", Destination: "/srv"},
+			},
+		},
+		{
+			// $PWD spells the host root through a symlink, so a relative
+			// SRC for the working directory mounts it without submounts.
+			name: "RelativeSymlinkToRoot",
+			dir:  "rootlink",
+			args: []string{"--ro-bind", ".", "/opt", "--bind-try", "./", "/srv", "bash"},
+			wantMounts: []sandbox.Mount{
+				{Type: sandbox.MountTypeBind, Source: "/", Destination: "/opt", ReadOnly: true},
+				{Type: sandbox.MountTypeBind, Source: "/", Destination: "/srv"},
+			},
+		},
+		{
+			// SRC is spelled through a symlink to the directory that --dir
+			// creates.
+			name:         "TrySourceFromDirThroughSymlink",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/new", "--ro-bind-try", "ROOT/alias/new", "/mnt/new", "bash"},
+			wantMounts:   []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/new", Destination: "/mnt/new", ReadOnly: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755}},
+		},
+		{
+			// The bind mount behind --dir is spelled through a symlink.
+			name:         "TrySourceFromDirUnderSymlinkBind",
+			args:         []string{"--bind", "ROOT/alias", "/mnt", "--dir", "/mnt/new", "--ro-bind-try", "ROOT/real/new", "/mnt/new", "bash"},
+			wantMounts:   []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/new", Destination: "/mnt/new", ReadOnly: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755}},
+		},
+		{
+			name:         "TrySourceFromDirRelative",
+			dir:          "alias",
+			args:         []string{"--bind", ".", "/mnt", "--dir", "/mnt/new", "--ro-bind-try", "new", "/opt", "bash"},
+			wantMounts:   []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/new", Destination: "/opt", ReadOnly: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755}},
+		},
+		{
+			name:         "TrySourceFromDirDotDot",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/a/b", "--ro-bind-try", "ROOT/alias/a/b/..", "/mnt/a", "bash"},
+			wantMounts:   []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/a", Destination: "/mnt/a", ReadOnly: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/a/b", Path: "ROOT/real/a/b", Perms: 0755}},
+		},
+		{
+			// A ".." after a directory that no --dir creates goes through a
+			// missing directory, so the mount is skipped.
+			name:         "TrySourceFromDirMissingDotDot",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/new", "--ro-bind-try", "ROOT/alias/new/sub/..", "/mnt/new", "--ro-bind-try", "ROOT/alias/x/../new", "/opt", "bash"},
+			wantMounts:   []sandbox.Mount{realBind},
+			wantHostDirs: []HostDir{{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755}},
+		},
+		{
+			// SRC is a dangling symlink to the directory that --dir
+			// creates.
+			name:         "TrySourceFromDirDanglingSymlink",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/made", "--ro-bind-try", "ROOT/real/later", "/mnt/made", "bash"},
+			wantMounts:   []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/made", Destination: "/mnt/made", ReadOnly: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/made", Path: "ROOT/real/made", Perms: 0755}},
+		},
+		{
+			// The second --dir goes through a symlink to the directory that
+			// the first --dir creates.
+			name:       "TrySourceFromDirThroughEarlierDir",
+			args:       []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/made", "--dir", "/mnt/later/new", "--ro-bind-try", "ROOT/real/made/new", "/opt", "bash"},
+			wantMounts: []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/made/new", Destination: "/opt", ReadOnly: true}},
+			wantHostDirs: []HostDir{
+				{Dest: "/mnt/made", Path: "ROOT/real/made", Perms: 0755},
+				{Dest: "/mnt/later/new", Path: "ROOT/real/later/new", Perms: 0755},
+			},
+		},
+		{
+			// --dir does not create the directory at a dangling symlink.
+			name:         "TrySourceFromDirAtDanglingSymlink",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/later", "--ro-bind-try", "ROOT/real/later", "/opt", "--ro-bind-try", "ROOT/real/made", "/srv", "bash"},
+			wantMounts:   []sandbox.Mount{realBind},
+			wantHostDirs: []HostDir{{Dest: "/mnt/later", Path: "ROOT/real/later", Perms: 0755}},
+		},
+		{
+			// SRC with a trailing "/" or "/." also goes through the dangling
+			// symlink at the --dir path, so the mounts are skipped.
+			name:         "TrySourceFromDirAtDanglingSymlinkSlash",
+			args:         []string{"--bind", "ROOT", "/mnt", "--dir", "/mnt/dangling", "--ro-bind-try", "ROOT/dangling/", "/opt", "--bind-try", "ROOT/dangling/.", "/srv", "bash"},
+			wantMounts:   []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "ROOT", Destination: "/mnt"}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/dangling", Path: "ROOT/dangling", Perms: 0755}},
+		},
+		{
+			// The symlink target goes through real/nothere, which no --dir
+			// creates.
+			name:       "TrySourceSymlinkThroughMissingDir",
+			args:       []string{"--ro-bind-try", "ROOT/real/odd", "/opt", "bash"},
+			wantMounts: nil,
+		},
+		{
+			name:         "TrySourceSymlinkThroughCreatedDir",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/nothere", "--ro-bind-try", "ROOT/real/odd", "/opt", "bash"},
+			wantMounts:   []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/sub", Destination: "/opt", ReadOnly: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/nothere", Path: "ROOT/real/nothere", Perms: 0755}},
+		},
+		{
+			// --dir creates a parent of SRC, not SRC.
+			name:         "TrySourceBelowDir",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/new", "--ro-bind-try", "ROOT/real/new/sub", "/opt", "bash"},
+			wantMounts:   []sandbox.Mount{realBind},
+			wantHostDirs: []HostDir{{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755}},
+		},
+		{
+			// --dir creates SRC as a parent of its own directory.
+			name:         "TrySourceAboveDir",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/new/sub", "--ro-bind-try", "ROOT/real/new", "/opt", "bash"},
+			wantMounts:   []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/new", Destination: "/opt", ReadOnly: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/new/sub", Path: "ROOT/real/new/sub", Perms: 0755}},
+		},
+		{
+			// A --dir below a sibling with the same prefix does not create
+			// SRC.
+			name:         "TrySourceFromSiblingDir",
+			args:         []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/newdir", "--ro-bind-try", "ROOT/real/new", "/opt", "bash"},
+			wantMounts:   []sandbox.Mount{realBind},
+			wantHostDirs: []HostDir{{Dest: "/mnt/newdir", Path: "ROOT/real/newdir", Perms: 0755}},
+		},
+		{
+			// A --dir declared after the -try flag does not count.
+			name:         "TrySourceFromLaterDir",
+			args:         []string{"--ro-bind-try", "ROOT/real/new", "/opt", "--bind", "ROOT/real", "/mnt", "--dir", "/mnt/new", "bash"},
+			wantMounts:   []sandbox.Mount{realBind},
+			wantHostDirs: []HostDir{{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755}},
+		},
+		{
+			// A --dir that exists under a read-only bind creates nothing.
+			name:         "TrySourceFromReadOnlyDir",
+			args:         []string{"--ro-bind", "ROOT/real", "/mnt", "--dir", "/mnt/sub", "--bind-try", "ROOT/real/sub/new", "/opt", "bash"},
+			wantMounts:   []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "ROOT/real", Destination: "/mnt", ReadOnly: true}},
+			wantHostDirs: []HostDir{{Dest: "/mnt/sub", Path: "ROOT/real/sub", ReadOnly: true, Perms: 0755}},
+		},
+		{
+			// A --dir after a -try mount whose SRC an earlier --dir creates is
+			// on the host below that SRC.
+			name:       "DirBelowTrySourceFromDir",
+			args:       []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/new", "--bind-try", "ROOT/real/new", "/opt", "--dir", "/opt/sub", "bash"},
+			wantMounts: []sandbox.Mount{realBind, {Type: sandbox.MountTypeBind, Source: "ROOT/real/new", Destination: "/opt"}},
+			wantHostDirs: []HostDir{
+				{Dest: "/mnt/new", Path: "ROOT/real/new", Perms: 0755},
+				{Dest: "/opt/sub", Path: "ROOT/real/new/sub", Perms: 0755},
+			},
+		},
+		{
+			// --clearenv sets PWD from the mounts, which include the -try
+			// mount whose SRC goes through the directory that --dir creates.
+			name:         "ClearEnvAfterTrySourceFromDir",
+			dir:          "real/sub",
+			args:         []string{"--bind", "ROOT/other", "/x", "--dir", "/x/new", "--bind-try", "ROOT/other/new/../../real/sub", "/opt", "--clearenv", "bash"},
+			wantMounts:   []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "ROOT/other", Destination: "/x"}, {Type: sandbox.MountTypeBind, Source: "ROOT/real/sub", Destination: "/opt"}},
+			wantHostDirs: []HostDir{{Dest: "/x/new", Path: "ROOT/other/new", Perms: 0755}},
+			wantEnv:      []string{"PWD=/opt"},
+		},
+		{
+			// The kernel follows /proc/self/root to the root of the process,
+			// not to the path that readlink returns.
+			name:        "BindProcObjectLink",
+			args:        []string{"--ro-bind", "/proc/self/root/ROOT", "/opt", "bash"},
+			errContains: "procfs link",
+		},
+		{
+			name:        "TryProcObjectLink",
+			args:        []string{"--ro-bind-try", "/proc/self/root/ROOT/missing", "/opt", "bash"},
+			errContains: "procfs link",
+		},
+		{
+			// /proc/self is a plain symlink in the root of procfs.
+			name:       "BindProcSelf",
+			args:       []string{"--ro-bind", "/proc/self/..", "/opt", "bash"},
+			wantMounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "/proc", Destination: "/opt", ReadOnly: true}},
+		},
+		{
+			// The --dir below the dangling symlink fails, so setupHost
+			// fails.
+			name:        "TrySourceFromDirBelowDanglingSymlink",
+			args:        []string{"--bind", "ROOT/real", "/mnt", "--dir", "/mnt/dead/new", "--ro-bind-try", "ROOT/alias/dead/new", "/opt", "bash"},
+			errContains: "Can't mkdir /mnt/dead/new",
+		},
+		{
+			// The path that the kernel gives for a deleted directory does
+			// not name it.
+			name: "DeletedWorkingDir",
+			dir:  "data",
+			setup: func(t *testing.T, root string) {
+				if err := os.Remove(filepath.Join(root, "data")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			args:        []string{"--bind", ".", "/mnt", "bash"},
+			errContains: "does not name the source",
+		},
+		{
+			// The kernel checks the search permission on each directory.
+			name: "SearchPermission",
+			setup: func(t *testing.T, root string) {
+				locked := filepath.Join(root, "locked")
+				if err := os.Mkdir(locked, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.Chmod(locked, 0755); err != nil {
+						t.Error(err)
+					}
+				})
+			},
+			unprivileged: true,
+			args:         []string{"--ro-bind-try", "ROOT/locked/../data", "/opt", "bash"},
+			errContains:  "permission denied",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unprivileged && os.Geteuid() == 0 {
+				t.Skip("root bypasses directory permissions")
+			}
+			root := newRoot(t)
+			expand := func(s string) string { return strings.ReplaceAll(s, "ROOT", root) }
+			if tc.dir != "" {
+				t.Chdir(filepath.Join(root, tc.dir))
+			}
+			if tc.setup != nil {
+				tc.setup(t, root)
+			}
+			var args []string
+			for _, arg := range tc.args {
+				args = append(args, expand(arg))
+			}
+			cfg, err := parseBwrapArgs(args)
+			if err == nil {
+				err = cfg.setupHost(-1, -1)
+			}
+			if tc.errContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errContains) {
+					t.Fatalf("got error %v, want error containing %q", err, tc.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			var wantMounts []sandbox.Mount
+			for _, m := range tc.wantMounts {
+				m.Source = expand(m.Source)
+				wantMounts = append(wantMounts, m)
+			}
+			var wantHostDirs []HostDir
+			for _, d := range tc.wantHostDirs {
+				d.Path = expand(d.Path)
+				wantHostDirs = append(wantHostDirs, d)
+			}
+			if diff := cmp.Diff(wantMounts, cfg.Mounts, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Mounts mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(wantHostDirs, cfg.HostDirs, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("HostDirs mismatch (-want +got):\n%s", diff)
+			}
+			if tc.wantEnv != nil {
+				if diff := cmp.Diff(tc.wantEnv, cfg.Env); diff != "" {
+					t.Errorf("Env mismatch (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+
+	// current points to releases/v1, one level deeper than current itself, so
+	// enough ".." segments clean lexically to "/" while the kernel stops at
+	// the top-level directory of root. That mount must not get host-root
+	// submount options.
+	t.Run("DotDotCleanedToRootNotHostRoot", func(t *testing.T) {
+		root := newRoot(t)
+		dir := filepath.Join(root, "current")
+		t.Chdir(dir)
+		depth := strings.Count(dir, "/")
+		relSrc := strings.TrimSuffix(strings.Repeat("../", depth), "/")
+		topDir := "/" + strings.Split(root, "/")[1]
+		wantMounts := []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: topDir, Destination: "/opt", ReadOnly: true}}
+		for _, src := range []string{relSrc, dir + "/" + relSrc} {
+			cfg, err := parseBwrapArgs([]string{"--ro-bind", src, "/opt", "bash"})
+			if err != nil {
+				t.Fatalf("parseBwrapArgs(%q) failed: %v", src, err)
+			}
+			if diff := cmp.Diff(wantMounts, cfg.Mounts, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("src %q Mounts mismatch (-want +got):\n%s", src, diff)
+			}
+		}
+	})
+}
+
 // TestHostPath checks which mount, if any, backs a sandbox path.
 func TestHostPath(t *testing.T) {
 	cfg := &bwrapConfig{Mounts: []sandbox.Mount{
@@ -1061,9 +1640,557 @@ func TestHostPath(t *testing.T) {
 	}
 }
 
-// TestMakeHostDirs checks that --dir behaves on the host as bubblewrap's
-// --dir does inside the sandbox.
-func TestMakeHostDirs(t *testing.T) {
+// TestMapCWD checks that the host working directory maps to the sandbox path
+// of the bind that contains it, when a symlink is in the path of the bind
+// source, of the working directory, or of both. An explicit --chdir path
+// that a SRC as given contains maps without a host lookup, so the sandbox
+// looks up the rest of the path. In args, dir and want, ROOT is a new host
+// directory for each case.
+func TestMapCWD(t *testing.T) {
+	tests := []struct {
+		name string
+		// dir is the working directory, if set.
+		dir string
+		// pwd, if set, is $PWD. Otherwise $PWD is dir, if set.
+		pwd  string
+		args []string
+		want string
+		// wantEnv, if set, is the environment after the parse.
+		wantEnv []string
+	}{
+		{
+			// $PWD names the working directory through a symlink, so its
+			// spelling matches the writable bind before the physical path
+			// matches the broader read-only bind.
+			name: "ImplicitCWDPrefersPWDSpelling",
+			dir:  "ROOT/deep",
+			args: []string{"--bind", "ROOT/deep", "/work", "--ro-bind", "ROOT/real", "/sources"},
+			want: "/work",
+		},
+		{
+			name: "RelativeChdirPrefersPWDSpelling",
+			dir:  "ROOT/deep",
+			args: []string{"--bind", "ROOT/deep", "/work", "--ro-bind", "ROOT/real", "/sources", "--chdir", "hostrel"},
+			want: "/work/hostrel",
+		},
+		{
+			name: "RelativeDotBindPrefersPWDSpelling",
+			dir:  "ROOT/deep",
+			args: []string{"--ro-bind", "ROOT/real", "/sources", "--bind", ".", "/work"},
+			want: "/work",
+		},
+		{
+			name:    "ClearEnvImplicitCWDPrefersPWDSpelling",
+			dir:     "ROOT/deep",
+			args:    []string{"--bind", "ROOT/deep", "/work", "--ro-bind", "ROOT/real", "/sources", "--clearenv"},
+			want:    "/work",
+			wantEnv: []string{"PWD=/work"},
+		},
+		{
+			// $PWD does not name the working directory, so it is not used.
+			name: "ImplicitCWDIgnoresWrongPWD",
+			dir:  "ROOT/real/child",
+			pwd:  "ROOT/other",
+			args: []string{"--ro-bind", "ROOT/other", "/other", "--bind", "ROOT/real", "/work"},
+			want: "/work/child",
+		},
+		{
+			// $PWD names the working directory only through the kernel
+			// lookup of "..", which lexical matching cannot follow.
+			name: "ImplicitCWDIgnoresUncleanPWD",
+			dir:  "ROOT/real/child",
+			pwd:  "ROOT/real/deep/..",
+			args: []string{"--ro-bind", "ROOT/real", "/sources", "--bind", "ROOT/real/child", "/work"},
+			want: "/sources/child",
+		},
+		{
+			name: "ChdirThroughSymlinkBind",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--chdir", "ROOT/current/child"},
+			want: "/work/child",
+		},
+		{
+			name: "ChdirThroughSymlink",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--chdir", "ROOT/current/child"},
+			want: "/work/child",
+		},
+		{
+			name: "ChdirResolved",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--chdir", "ROOT/real/child"},
+			want: "/work/child",
+		},
+		{
+			name: "RelativeChdirThroughSymlink",
+			dir:  "ROOT",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--chdir", "current/child"},
+			want: "/work/child",
+		},
+		{
+			name: "ImplicitCWDThroughSymlink",
+			dir:  "ROOT/current/child",
+			args: []string{"--ro-bind", "ROOT/current", "/work"},
+			want: "/work/child",
+		},
+		{
+			// The host has no missing directory, and the resolved bind source
+			// contains the path as given.
+			name: "ChdirMissing",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--chdir", "ROOT/real/missing"},
+			want: "/work/missing",
+		},
+		{
+			// The lookup fails at the procfs link, and no bind source
+			// contains the path as given.
+			name: "ChdirProcfsLink",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--chdir", "/proc/self/cwd"},
+			want: "/",
+		},
+		{
+			name: "ChdirOutsideBinds",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--chdir", "ROOT/other"},
+			want: "/",
+		},
+		{
+			// SRC as given contains the path as given, so the sandbox
+			// follows the symlink.
+			name: "ChdirThroughSymlinkOutsideBinds",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--chdir", "ROOT/real/abs"},
+			want: "/work/abs",
+		},
+		{
+			// The symlink cur is below a second bind in the sandbox, so
+			// the sandbox must follow it, not the host.
+			name: "ChdirThroughSymlinkBelowNestedBind",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--ro-bind", "ROOT/other", "/work/child", "--chdir", "ROOT/real/child/cur"},
+			want: "/work/child/cur",
+		},
+		{
+			// The bind source uses a symlink and --chdir uses the same
+			// symlink, with cur below a second bind.
+			name: "ChdirThroughSymlinkBindBelowNestedBind",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--ro-bind", "ROOT/other", "/work/child", "--chdir", "ROOT/current/child/cur"},
+			want: "/work/child/cur",
+		},
+		{
+			// The bind source uses a symlink and --chdir uses the resolved
+			// host path, with cur below a second bind.
+			name: "ChdirResolvedThroughSymlinkBelowNestedBind",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--ro-bind", "ROOT/other", "/work/child", "--chdir", "ROOT/real/child/cur"},
+			want: "/work/child/cur",
+		},
+		{
+			// The host has no build directory, so the lookup fails, but
+			// SRC as given contains the path as given.
+			name: "ChdirToTmpfsThroughSymlinkBind",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--tmpfs", "/work/build", "--chdir", "ROOT/current/build"},
+			want: "/work/build",
+		},
+		{
+			// deep points to real/child, so deep/.. resolves to real while
+			// cleaning it lexically gives ROOT. That cleaned path must not
+			// capture a sibling bind.
+			name: "BindDotDotAfterSymlinkChdirSibling",
+			args: []string{"--ro-bind", "ROOT/deep/..", "/work", "--ro-bind", "ROOT/other", "/other", "--chdir", "ROOT/other"},
+			want: "/other",
+		},
+		{
+			name: "BindDotDotAfterSymlinkChdirOutside",
+			args: []string{"--ro-bind", "ROOT/deep/..", "/work", "--chdir", "ROOT/other"},
+			want: "/",
+		},
+		{
+			name: "BindDotDotAfterSymlinkChdirResolved",
+			args: []string{"--ro-bind", "ROOT/deep/..", "/work", "--chdir", "ROOT/real/child"},
+			want: "/work/child",
+		},
+		{
+			name: "BindDotDotAfterSymlinkChdirThroughDotDot",
+			args: []string{"--ro-bind", "ROOT/deep/..", "/work", "--chdir", "ROOT/deep/../child"},
+			want: "/work/child",
+		},
+		{
+			name: "BindDotDotAfterSymlinkChdirThroughDotDotBeforeRoot",
+			args: []string{"--ro-bind", "ROOT/deep/..", "/work", "--ro-bind", "/", "/", "--chdir", "ROOT/deep/../child"},
+			want: "ROOT/real/child",
+		},
+		{
+			// --chdir has ".." after a symlink, so the kernel resolves it
+			// instead of cleaning ".." lexically.
+			name: "ChdirDotDotAfterSymlinkUnderRoot",
+			args: []string{"--ro-bind", "/", "/", "--chdir", "ROOT/deep/.."},
+			want: "ROOT/real",
+		},
+		{
+			name: "ChdirDotDotAfterSymlinkInsideBind",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--chdir", "ROOT/real/deep/.."},
+			want: "/work/child",
+		},
+		{
+			// ".." after a missing directory fails lookup instead of
+			// collapsing lexically to the parent bind.
+			name: "ChdirDotDotAfterMissing",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--chdir", "ROOT/real/missing/.."},
+			want: "/",
+		},
+		{
+			// Supplied bind spellings match in command-line order before
+			// resolved aliases.
+			name: "BindSymlinkBeforeRootChdirResolved",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--ro-bind", "/", "/", "--chdir", "ROOT/real/child"},
+			want: "ROOT/real/child",
+		},
+		{
+			name: "BindSymlinkBeforeRootChdirTyped",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--ro-bind", "/", "/", "--chdir", "ROOT/current/child"},
+			want: "/work/child",
+		},
+		{
+			name: "BindDotDotAfterSymlinkBeforeRootChdirResolved",
+			args: []string{"--ro-bind", "ROOT/deep/..", "/work", "--ro-bind", "/", "/", "--chdir", "ROOT/real/child"},
+			want: "ROOT/real/child",
+		},
+		{
+			name: "BindSymlinkBeforeRealChdirResolved",
+			args: []string{"--ro-bind", "ROOT/current", "/first", "--ro-bind", "ROOT/real", "/second", "--chdir", "ROOT/real/child"},
+			want: "/second/child",
+		},
+		{
+			name: "BindRealBeforeSymlinkChdirTyped",
+			args: []string{"--ro-bind", "ROOT/real", "/first", "--bind", "ROOT/current", "/second", "--chdir", "ROOT/current/child"},
+			want: "/second/child",
+		},
+		{
+			name: "BindSymlinkBeforeRealImplicitCWD",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/current", "/snapshot", "--bind", "ROOT/real", "/work"},
+			want: "/work/child",
+		},
+		{
+			name: "BindSymlinkToRootBeforeRealChdir",
+			args: []string{"--ro-bind", "ROOT/rootlink", "/opt", "--bind", "ROOT/real", "/work", "--chdir", "ROOT/real/child"},
+			want: "/work/child",
+		},
+		{
+			name: "BindSymlinkNestedBeforeRootChdirResolved",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--ro-bind", "ROOT/other", "/work/child", "--ro-bind", "/", "/", "--chdir", "ROOT/real/child/cur"},
+			want: "ROOT/real/child/cur",
+		},
+		{
+			name: "BindSymlinkNestedBeforeRootChdirTyped",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--ro-bind", "ROOT/other", "/work/child", "--ro-bind", "/", "/", "--chdir", "ROOT/current/child/cur"},
+			want: "/work/child/cur",
+		},
+		{
+			// Leading ".." resolves against the physical working directory and
+			// leaves the missing suffix for the sandbox.
+			name: "RelativeDotDotChdirToMissing",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "../build"},
+			want: "/work/build",
+		},
+		{
+			name: "RelativeDotDotChdirToMissingNested",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "../build/sub"},
+			want: "/work/build/sub",
+		},
+		{
+			name: "RelativeDoubleDotDotChdirToMissing",
+			dir:  "ROOT/real/child/hostrel",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "../../build"},
+			want: "/work/build",
+		},
+		{
+			name: "RelativeDotDotChdirToMissingFromSymlinkedPWD",
+			dir:  "ROOT/deep",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "../build"},
+			want: "/work/build",
+		},
+		{
+			name: "RelativeDotDotChdirToMissingPrefersSuppliedBind",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/current", "/snapshot", "--bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "../build"},
+			want: "/work/build",
+		},
+		{
+			// Suffix after ".." stays unresolved so the sandbox looks up cur
+			// under the nested bind.
+			name: "RelativeDotDotChdirBelowNestedBind",
+			dir:  "ROOT/real/child/hostrel",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--ro-bind", "ROOT/other", "/work/child", "--chdir", "../cur"},
+			want: "/work/child/cur",
+		},
+		{
+			name: "ChdirSymlinkDotDotToMissing",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "ROOT/current/child/../build"},
+			want: "/work/build",
+		},
+		{
+			name: "ChdirDeepSymlinkDotDotToMissing",
+			args: []string{"--ro-bind", "ROOT/current", "/work", "--tmpfs", "/work/build", "--chdir", "ROOT/deep/../build"},
+			want: "/work/build",
+		},
+		{
+			name: "ChdirThroughSymlinkToMissing",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "ROOT/current/build"},
+			want: "/work/build",
+		},
+		{
+			name: "RelativeDotDotThroughSymlinkToMissing",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "../../current/build"},
+			want: "/work/build",
+		},
+		{
+			// Symlink above the bind resolves into the bind, leaving symlinks
+			// and overlaid entries below the bind for the sandbox.
+			name: "ChdirThroughSymlinkAboveNestedBind",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--ro-bind", "ROOT/other", "/work/child", "--chdir", "ROOT/current/child/cur"},
+			want: "/work/child/cur",
+		},
+		{
+			name: "RelativeDotDotThroughSymlinkAboveNestedBind",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--ro-bind", "ROOT/other", "/work/child", "--chdir", "../../current/child/cur"},
+			want: "/work/child/cur",
+		},
+		{
+			name: "ChdirThroughSymlinkToSymlinkOutsideBinds",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--chdir", "ROOT/current/abs"},
+			want: "/work/abs",
+		},
+		{
+			name: "ChdirThroughSymlinkOverHostFile",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/file", "--chdir", "ROOT/current/file/sub"},
+			want: "/work/file/sub",
+		},
+		{
+			// A relative SRC keeps its $PWD spelling, so the working
+			// directory maps to its bind before the root bind.
+			name: "RelativeDotBindBeforeRootFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--bind", ".", "/work", "--ro-bind", "/", "/"},
+			want: "/work",
+		},
+		{
+			name: "RelativeDotBindBeforeRootChdirFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--bind", ".", "/work", "--ro-bind", "/", "/", "--chdir", "child"},
+			want: "/work/child",
+		},
+		{
+			name: "RelativeDotDotBindBeforeRootChdirFromSymlinkedPWD",
+			dir:  "ROOT/deep",
+			args: []string{"--bind", "../child", "/work", "--ro-bind", "/", "/", "--chdir", "../child"},
+			want: "/work",
+		},
+		{
+			// Only the getcwd(2) spelling of "." contains the physical
+			// path that ".." reaches, and the root bind's SRC as given
+			// contains it, so the root bind wins.
+			name: "RelativeDotBindBeforeRootDotDotChdirFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--bind", ".", "/work", "--ro-bind", "/", "/", "--chdir", "../real/child"},
+			want: "ROOT/real/child",
+		},
+		{
+			name: "RelativeDotBindBeforeRootPhysicalChdirFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--bind", ".", "/work", "--ro-bind", "/", "/", "--chdir", "ROOT/real/child"},
+			want: "ROOT/real/child",
+		},
+		{
+			// No SRC as given contains the path that ".." reaches. The
+			// getcwd(2) spelling of "." does, and wins over the resolved
+			// source of the earlier symlink bind.
+			name: "RelativeDotBindAfterSymlinkBindDotDotChdirFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--ro-bind", "ROOT/deep", "/snapshot", "--bind", ".", "/work", "--chdir", "../real/child"},
+			want: "/work/child",
+		},
+		{
+			name: "RelativeDotBindAfterSymlinkBindPhysicalChdirFromSymlinkedPWD",
+			dir:  "ROOT/deep",
+			args: []string{"--ro-bind", "ROOT/current", "/snapshot", "--bind", ".", "/work", "--chdir", "ROOT/real/child/hostrel"},
+			want: "/work/hostrel",
+		},
+		{
+			// The later bind's SRC as given contains --chdir, so it wins
+			// over the getcwd(2) spelling of "." from a symlinked $PWD,
+			// as it does when the first SRC is $PWD itself.
+			name: "RelativeDotBindBeforeChdirBindFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--ro-bind", ".", "/src", "--bind", "ROOT/real/child", "/out", "--chdir", "ROOT/real/child"},
+			want: "/out",
+		},
+		{
+			name: "PWDBindBeforeChdirBindFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--ro-bind", "ROOT/current", "/src", "--bind", "ROOT/real/child", "/out", "--chdir", "ROOT/real/child"},
+			want: "/out",
+		},
+		{
+			name: "RelativeDotBindBeforeChdirBindBelowFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--ro-bind", ".", "/src", "--bind", "ROOT/real/child", "/out", "--chdir", "ROOT/real/child/hostrel"},
+			want: "/out/hostrel",
+		},
+		{
+			// A relative --chdir keeps the $PWD spelling, which "." as
+			// given contains.
+			name: "RelativeDotBindBeforeRelativeChdirBindFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--ro-bind", ".", "/src", "--bind", "ROOT/real/child", "/out", "--chdir", "child"},
+			want: "/src/child",
+		},
+		{
+			// No ".." in --chdir follows a symlink, so --chdir cleaned as
+			// text names the same directory and keeps the bind of that
+			// spelling.
+			name: "ChdirDotDotNotAfterSymlinkKeepsSymlinkBind",
+			args: []string{"--bind", "ROOT/current", "/work", "--ro-bind", "/", "/", "--chdir", "ROOT/current/child/.."},
+			want: "/work",
+		},
+		{
+			name: "RelativeChdirDotDotNotAfterSymlinkFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--bind", ".", "/work", "--ro-bind", "/", "/", "--chdir", "child/.."},
+			want: "/work",
+		},
+		{
+			name: "RelativeChdirDotDotSuffixNotAfterSymlinkFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--bind", ".", "/work", "--ro-bind", "/", "/", "--chdir", "child/../child/hostrel"},
+			want: "/work/child/hostrel",
+		},
+		{
+			// A $PWD with "//" or a trailing "/" still names the working
+			// directory without "..", so its spelling is used.
+			name: "ImplicitCWDPrefersDoubleSlashPWDSpelling",
+			dir:  "ROOT/deep",
+			pwd:  "/ROOT/deep",
+			args: []string{"--bind", "ROOT/deep", "/work", "--ro-bind", "ROOT/real", "/sources"},
+			want: "/work",
+		},
+		{
+			name: "RelativeChdirPrefersTrailingSlashPWDSpelling",
+			dir:  "ROOT/deep",
+			pwd:  "ROOT/deep/",
+			args: []string{"--bind", "ROOT/deep", "/work", "--ro-bind", "ROOT/real", "/sources", "--chdir", "hostrel"},
+			want: "/work/hostrel",
+		},
+		{
+			name: "RelativeChdirDotDotAfterMissing",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--chdir", "missing/.."},
+			want: "/",
+		},
+		{
+			name: "RelativeChdirDotDotAfterMissingWithSuffix",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "missing/../build"},
+			want: "/",
+		},
+		{
+			name: "ChdirProcfsLinkWithMissingSuffix",
+			dir:  "ROOT/real/child",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--chdir", "/proc/self/cwd/missing"},
+			want: "/",
+		},
+		{
+			// A relative --chdir with ".." resolves from getcwd(2), not
+			// symlinked $PWD.
+			name: "RelativeChdirDotDotFromSymlinkedPWD",
+			dir:  "ROOT/deep",
+			args: []string{"--ro-bind", "/", "/", "--chdir", ".."},
+			want: "ROOT/real",
+		},
+		{
+			name: "RelativeChdirToTmpfsFromSymlinkedPWD",
+			dir:  "ROOT/deep",
+			args: []string{"--ro-bind", "ROOT/real/child", "/work", "--tmpfs", "/work/build", "--chdir", "build"},
+			want: "/work/build",
+		},
+		{
+			name: "RelativeChdirBelowNestedBindFromSymlinkedPWD",
+			dir:  "ROOT/current",
+			args: []string{"--ro-bind", "ROOT/real", "/work", "--ro-bind", "ROOT/other", "/work/child", "--chdir", "child/cur"},
+			want: "/work/child/cur",
+		},
+		{
+			name:    "ClearEnvChdirThroughSymlinkBind",
+			args:    []string{"--ro-bind", "ROOT/current", "/work", "--chdir", "ROOT/current/child", "--clearenv"},
+			want:    "/work/child",
+			wantEnv: []string{"PWD=/work/child"},
+		},
+		{
+			name:    "ClearEnvRelativeDotDotChdirToMissing",
+			dir:     "ROOT/real/child",
+			args:    []string{"--ro-bind", "ROOT/real", "/work", "--tmpfs", "/work/build", "--chdir", "../build", "--clearenv"},
+			want:    "/work/build",
+			wantEnv: []string{"PWD=/work/build"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{"real/child/hostrel", "other"} {
+				if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(root, "real", "file"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			for link, target := range map[string]string{
+				"current":        "real",
+				"deep":           "real/child",
+				"rootlink":       "/",
+				"real/abs":       filepath.Join(root, "other"),
+				"real/deep":      "child/hostrel",
+				"real/child/cur": "hostrel",
+			} {
+				if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expand := func(s string) string { return strings.ReplaceAll(s, "ROOT", root) }
+			if tc.dir != "" {
+				t.Chdir(expand(tc.dir))
+			}
+			if tc.pwd != "" {
+				t.Setenv("PWD", expand(tc.pwd))
+			}
+			var args []string
+			for _, arg := range tc.args {
+				args = append(args, expand(arg))
+			}
+			cfg, err := parseBwrapArgs(append(args, "true"))
+			if err != nil {
+				t.Fatalf("parseBwrapArgs(%q) failed: %v", args, err)
+			}
+			got, err := cfg.mapCWD()
+			if err != nil {
+				t.Fatalf("mapCWD() failed: %v", err)
+			}
+			if want := expand(tc.want); got != want {
+				t.Errorf("mapCWD() = %q, want %q", got, want)
+			}
+			if tc.wantEnv != nil {
+				if diff := cmp.Diff(tc.wantEnv, cfg.Env); diff != "" {
+					t.Errorf("Env mismatch (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+// TestHostDirMake checks that --dir applies its rules to the host
+// directory.
+func TestHostDirMake(t *testing.T) {
 	// bubblewrap clears its umask while it sets up the sandbox, so a
 	// restrictive one must not change the modes below.
 	oldMask := unix.Umask(077)
@@ -1164,7 +2291,7 @@ func TestMakeHostDirs(t *testing.T) {
 			ro:             true,
 			perms:          0755,
 			wantParentMode: 0700,
-			errContains:    "Can't mkdir /mnt/new: read-only file system",
+			errContains:    "read-only file system",
 		},
 		{
 			name: "ExistsAsFile",
@@ -1176,7 +2303,7 @@ func TestMakeHostDirs(t *testing.T) {
 			},
 			perms:          0755,
 			wantParentMode: 0700,
-			errContains:    "Can't mkdir /mnt/file: not a directory",
+			errContains:    "not a directory",
 		},
 	}
 
@@ -1188,20 +2315,20 @@ func TestMakeHostDirs(t *testing.T) {
 			}
 			rel := tc.setup(t, root)
 			path := filepath.Join(root, rel)
-			cfg := &bwrapConfig{HostDirs: []HostDir{{
+			d := HostDir{
 				Dest:     filepath.Join("/mnt", rel),
 				Path:     path,
 				ReadOnly: tc.ro,
 				Perms:    tc.perms,
-			}}}
+			}
 
-			err := cfg.makeHostDirs(-1, -1)
+			err := d.make(-1, -1)
 			if tc.errContains != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.errContains) {
-					t.Fatalf("makeHostDirs() = %v, want error containing %q", err, tc.errContains)
+					t.Fatalf("make() = %v, want error containing %q", err, tc.errContains)
 				}
 			} else if err != nil {
-				t.Fatalf("makeHostDirs() = %v, want nil", err)
+				t.Fatalf("make() = %v, want nil", err)
 			}
 
 			info, err := os.Stat(path)

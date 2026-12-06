@@ -95,9 +95,34 @@ type bwrapConfig struct {
 	hasArgv0    bool
 	nextPerms   *uint32
 
+	// args is the bwrap command line.
+	args []string
+	// bindSrc maps a bind mount index in Mounts to the spellings of its SRC
+	// that name Mounts[i].Source.
+	bindSrc map[int]bindSpelling
+	// makeDir, if set, applies a --dir that a bind mount backs on the host
+	// when the parser reads that flag. It is nil for the first parse, which
+	// makes no host changes.
+	makeDir func(HostDir) error
+
 	// PrintVersion reports whether to print the version instead of running a
 	// command.
 	PrintVersion bool
+}
+
+// bindSpelling holds spellings of a bind mount's SRC that are clean,
+// absolute, and name the mount's source. mapCWD matches a host directory
+// against every bind's given spelling, in command-line order, before any
+// physical spelling.
+type bindSpelling struct {
+	// given is filepath.Abs(SRC). For a relative SRC whose filepath.Abs
+	// does not name the source, it is SRC made absolute against getcwd(2)
+	// instead. It is empty if neither names the source.
+	given string
+	// physical, for a relative SRC, is SRC made absolute against getcwd(2)
+	// when that names the source and differs from given. It is empty
+	// otherwise.
+	physical string
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -121,32 +146,97 @@ func defaultMounts() []sandbox.Mount {
 	}
 }
 
-// newMount creates a mount for the sandbox bindings.
-func (c *bwrapConfig) newMount(src, dst string, mountType sandbox.MountType, readOnly bool) (sandbox.Mount, error) {
+// newMount creates a mount of a type that has no host source, such as tmpfs
+// or proc. newBindMount creates bind mounts.
+func (c *bwrapConfig) newMount(dst string, mountType sandbox.MountType) (sandbox.Mount, error) {
 	if dst == "" {
 		return sandbox.Mount{}, fmt.Errorf("bwrap: destination path is empty")
 	}
-	dst = filepath.Clean(dst)
-	if mountType != sandbox.MountTypeBind {
-		return sandbox.Mount{Type: mountType, Destination: dst}, nil
-	}
-	absSrc, err := filepath.Abs(src)
-	if err != nil {
-		return sandbox.Mount{}, fmt.Errorf("bwrap: Can't get absolute path for source path %v: %v", src, err)
-	}
-	if _, err := os.Stat(src); err != nil {
-		return sandbox.Mount{}, fmt.Errorf("bwrap: Can't find source path %v: %v", absSrc, err)
+	return sandbox.Mount{Type: mountType, Destination: filepath.Clean(dst)}, nil
+}
+
+// newBindMount creates a bind mount for the sandbox bindings. source is the
+// host path from bindSource. hostRoot reports whether SRC, as given on the
+// command line, is the host root. Only then does the mount include the
+// submounts of source, with rbind, rprivate, nosuid and nodev.
+func (c *bwrapConfig) newBindMount(source, dst string, readOnly, hostRoot bool) (sandbox.Mount, error) {
+	if dst == "" {
+		return sandbox.Mount{}, fmt.Errorf("bwrap: destination path is empty")
 	}
 	m := sandbox.Mount{
 		Type:        sandbox.MountTypeBind,
-		Source:      absSrc,
-		Destination: dst,
+		Source:      source,
+		Destination: filepath.Clean(dst),
 		ReadOnly:    readOnly,
 	}
-	if absSrc == "/" {
+	if hostRoot {
 		m.Recursive, m.Private, m.NoSuid, m.NoDev = true, true, true, true
 	}
 	return m, nil
+}
+
+// bindSource looks up the bind mount source src and returns its host path,
+// which has no symlinks, "." or "..". The kernel does the lookup from the
+// working directory, so symlinks, ".." and search permissions apply as for
+// any other path. RESOLVE_NO_MAGICLINKS makes the lookup fail with ELOOP at
+// a procfs link to a kernel object, such as /proc/PID/root. The kernel
+// follows such a link to the object, which can be in a different mount
+// namespace, and no host path names that object. The error wraps the error
+// of the lookup, so only a missing src gives ENOENT.
+//
+// The result shows the host filesystem at the time of the call. The mount
+// looks up the result path again, so a later change, such as a rename of a
+// directory in the result, can change the directory at the result path.
+func bindSource(src string) (string, error) {
+	// Reject an empty SRC before openat2 (which returns ENOENT), so -try
+	// flags fail instead of silently skipping an unset variable.
+	if src == "" {
+		return "", fmt.Errorf("bwrap: source path is empty")
+	}
+	how := &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_MAGICLINKS,
+	}
+	var (
+		fd  int
+		err error
+	)
+	for {
+		fd, err = unix.Openat2(unix.AT_FDCWD, src, how)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err == unix.ELOOP {
+		return "", fmt.Errorf("bwrap: Can't find source path %v: %w (a symlink loop, or a procfs link to a kernel object, such as /proc/PID/root)", src, err)
+	}
+	if err != nil {
+		return "", fmt.Errorf("bwrap: Can't find source path %v: %w", src, err)
+	}
+	defer unix.Close(fd)
+	path, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		return "", fmt.Errorf("bwrap: Can't get the host path of source path %v: %v", src, err)
+	}
+	// The path from the kernel does not always name the file. Examples are a
+	// deleted file, for which the path ends in " (deleted)", and a file in a
+	// mount that is not below the root of this process. An O_PATH lookup
+	// does not start an automount at the last component, so the check does
+	// not start one either.
+	var fdStat, pathStat unix.Stat_t
+	if err := unix.Fstat(fd, &fdStat); err != nil {
+		return "", fmt.Errorf("bwrap: Can't stat source path %v: %v", src, err)
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("bwrap: Can't get the host path of source path %v: %q is not an absolute path", src, path)
+	}
+	if err := unix.Fstatat(unix.AT_FDCWD, path, &pathStat, unix.AT_NO_AUTOMOUNT|unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return "", fmt.Errorf("bwrap: Can't get the host path of source path %v: %q does not name the source: %v", src, path, err)
+	}
+	if pathStat.Dev != fdStat.Dev || pathStat.Ino != fdStat.Ino {
+		return "", fmt.Errorf("bwrap: Can't get the host path of source path %v: %q does not name the source", src, path)
+	}
+	return path, nil
 }
 
 // getRootMount returns the root mount if it exists.
@@ -192,28 +282,208 @@ func (c *bwrapConfig) subDirPath(parent, child string) (string, bool) {
 	return filepath.Join(parent, filepath.Join(childParts[len(parentParts):]...)), true
 }
 
-// mapCWD maps the current working directory to the sandbox directory.
-// Follows similar logic as bwrap.
+// absFromPhysicalCWD returns path as a clean absolute path, resolving a
+// relative path against getcwd(2) rather than $PWD.
+func absFromPhysicalCWD(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path), nil
+	}
+	cwd, err := unix.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cwd, path), nil
+}
+
+// mapCWD maps c.Chdir, or the working directory when c.Chdir is empty, to
+// the corresponding sandbox directory through the bind mounts, or "/" if no
+// bind covers it.
+//
+// The host directory can have more than one spelling: as given (a relative
+// path from $PWD when $PWD names the working directory), and with symlinks
+// and ".." resolved. mapCWD tries the given spellings of the directory
+// against every bind's given spelling of SRC, in command-line order, then
+// against the physical spellings of relative SRCs, then the resolved
+// directory against the resolved sources. A ".." in c.Chdir is resolved on
+// the host through its last "..", and the cleaned spelling is used only
+// when it names the same directory. Last, mapChdirWalking follows symlinks
+// in c.Chdir one at a time.
 func (c *bwrapConfig) mapCWD() (string, error) {
-	cwd := ""
-	if c.Chdir != "" {
-		cwd = c.Chdir
-	} else {
-		hostCWD, err := os.Getwd()
+	var (
+		chdir  string
+		stopAt = "/"
+	)
+	if prefix, suffix, hasDD := splitLastDotDot(c.Chdir); hasDD {
+		// Resolve through the last ".." with openat2(2) so symlinks and
+		// missing components before ".." follow kernel lookup rules relative
+		// to the physical working directory, leaving the remaining suffix for
+		// mount matching and sandbox lookup.
+		resolvedPrefix, err := bindSource(prefix)
 		if err != nil {
-			return "", fmt.Errorf("failed to get current working directory: %v", err)
+			return "/", nil
 		}
-		cwd = hostCWD
+		stopAt = resolvedPrefix
+		chdir = joinParts(resolvedPrefix, suffix)
+		// The prefix cleaned as text, the way SRC is, still spells it when no
+		// ".." in it follows a symlink.
+		var lexPrefix string
+		if filepath.IsAbs(prefix) {
+			lexPrefix = filepath.Clean(prefix)
+		} else if wd := pwdPath(""); wd != "" {
+			lexPrefix = filepath.Join(wd, prefix)
+		}
+		if lexPrefix != "" && lexPrefix != resolvedPrefix {
+			if resolved, err := bindSource(lexPrefix); err == nil && resolved == resolvedPrefix {
+				if cwd, ok := c.mapToSuppliedBind(joinParts(lexPrefix, suffix), chdir); ok {
+					return cwd, nil
+				}
+			}
+		}
+	} else if filepath.IsAbs(c.Chdir) {
+		chdir = filepath.Clean(c.Chdir)
+	} else {
+		// c.Chdir is empty or relative without "..". Match it below the
+		// working directory as $PWD spells it, then as getcwd(2) spells
+		// it, which has no symlinks.
+		var physical string
+		hostCWD, cwdErr := unix.Getwd()
+		if cwdErr == nil {
+			physical = filepath.Join(hostCWD, c.Chdir)
+		}
+		if cwd, ok := c.mapToSuppliedBind(pwdPath(c.Chdir), physical); ok {
+			return cwd, nil
+		}
+		if cwdErr != nil {
+			return "", fmt.Errorf("failed to get current working directory: %v", cwdErr)
+		}
+		stopAt = hostCWD
+		chdir = physical
+	}
+	if cwd, ok := c.mapToBind(chdir); ok {
+		return cwd, nil
+	}
+	if cwd, ok := c.mapChdirWalking(chdir, stopAt); ok {
+		return cwd, nil
+	}
+	return "/", nil
+}
+
+// pwdPath returns rel, a relative path without "..", below the working
+// directory as os.Getwd spells it, cleaned. That is $PWD when $PWD names the
+// working directory, so a shell that enters a directory through a symlink
+// keeps the bind of that spelling. A $PWD with a ".." component is not used,
+// since cleaning ".." lexically can name a different directory. pwdPath
+// returns "" if os.Getwd fails, for example because the working directory is
+// not searchable, so that the caller uses getcwd(2) alone.
+func pwdPath(rel string) string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for _, part := range strings.Split(wd, "/") {
+		if part == ".." {
+			return ""
+		}
+	}
+	return filepath.Join(wd, rel)
+}
+
+// joinParts joins dir and the path components in parts.
+func joinParts(dir string, parts []string) string {
+	return filepath.Join(append([]string{dir}, parts...)...)
+}
+
+// splitLastDotDot splits path after its last ".." component into the prefix
+// ending at that ".." and the remaining path components, which contain no "..".
+func splitLastDotDot(path string) (prefix string, suffix []string, ok bool) {
+	parts := strings.Split(path, "/")
+	last := -1
+	for i, part := range parts {
+		if part == ".." {
+			last = i
+		}
+	}
+	if last == -1 {
+		return "", nil, false
+	}
+	return strings.Join(parts[:last+1], "/"), parts[last+1:], true
+}
+
+// mapChdirWalking walks components of chdir below the symlink-free prefix
+// stopAt with bindSource. Whenever a component resolves through a symlink, it
+// tries mapping the resolved prefix joined with the remaining suffix before
+// descending further, so symlinks below the matched bind stay for sandbox
+// lookup. Both chdir and stopAt must be clean, absolute, ".."-free paths with
+// chdir at or below stopAt.
+func (c *bwrapConfig) mapChdirWalking(chdir, stopAt string) (string, bool) {
+	if chdir == stopAt {
+		return "", false
+	}
+	rel := strings.TrimPrefix(chdir, stopAt)
+	rel = strings.TrimPrefix(rel, "/")
+	parts := strings.Split(rel, "/")
+	cur := stopAt
+	for i, part := range parts {
+		next := filepath.Join(cur, part)
+		resolved, err := bindSource(next)
+		if err != nil {
+			return "", false
+		}
+		if resolved != next {
+			if cwd, ok := c.mapToBind(joinParts(resolved, parts[i+1:])); ok {
+				return cwd, true
+			}
+		}
+		cur = resolved
+	}
+	return "", false
+}
+
+// mapToBind maps a clean, absolute, ".."-free host path to the same relative
+// path below a bind mount's destination. It tries the supplied spellings of
+// SRC first, as mapToSuppliedBind does, then the resolved bind sources in
+// command-line order.
+func (c *bwrapConfig) mapToBind(path string) (string, bool) {
+	if cwd, ok := c.mapToSuppliedBind(path); ok {
+		return cwd, true
 	}
 	for _, m := range c.Mounts {
 		if m.Source == "" {
 			continue
 		}
-		if path, ok := c.subDirPath(m.Source, cwd); ok {
-			return filepath.Join(m.Destination, strings.TrimPrefix(path, m.Source)), nil
+		if sub, ok := c.subDirPath(m.Source, path); ok {
+			return filepath.Join(m.Destination, strings.TrimPrefix(sub, m.Source)), true
 		}
 	}
-	return "/", nil
+	return "", false
+}
+
+// mapToSuppliedBind maps the first of paths, which are clean and absolute,
+// that a supplied spelling of SRC contains to the same relative path below
+// that bind's destination. It tries each bind's given spelling, in
+// command-line order, for each path in turn, and only then the physical
+// spellings, the same way. Empty paths are skipped.
+func (c *bwrapConfig) mapToSuppliedBind(paths ...string) (string, bool) {
+	for _, spellingOf := range []func(bindSpelling) string{
+		func(s bindSpelling) string { return s.given },
+		func(s bindSpelling) string { return s.physical },
+	} {
+		for _, path := range paths {
+			if path == "" {
+				continue
+			}
+			for i, m := range c.Mounts {
+				src := spellingOf(c.bindSrc[i])
+				if m.Source == "" || src == "" {
+					continue
+				}
+				if sub, ok := c.subDirPath(src, path); ok {
+					return filepath.Join(m.Destination, strings.TrimPrefix(sub, src)), true
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 // hostPath maps a sandbox path to the host path behind it. Mounts stack in
@@ -292,7 +562,7 @@ func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) []sandbox.Option {
 	}
 }
 
-// prepareSandbox validates the sandbox options before creating host directories.
+// prepareSandbox validates the sandbox options before it makes host changes.
 func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	if c.UID != -1 && !c.UnshareUser {
 		return nil, fmt.Errorf("bwrap: Specifying --uid requires --unshare-user")
@@ -301,9 +571,53 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 		return nil, fmt.Errorf("bwrap: Specifying --gid requires --unshare-user")
 	}
 
+	var namespaces []specs.LinuxNamespace
+	var userOpts []sandbox.Option
+	// Leave ownership unchanged without a user namespace. Otherwise the mapped
+	// user must own new host directories so it can enter them even with mode 0700.
+	dirUID, dirGID := -1, -1
+	if c.UnshareUser {
+		sudoUID, err := getEnvID("SUDO_UID", uint32(os.Getuid()))
+		if err != nil {
+			return nil, err
+		}
+		sudoGID, err := getEnvID("SUDO_GID", uint32(os.Getgid()))
+		if err != nil {
+			return nil, err
+		}
+		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
+		userOpts = c.userNamespace(sudoUID, sudoGID)
+		dirUID, dirGID = int(sudoUID), int(sudoGID)
+	}
+
+	caps := specutils.AllCapabilities()
+	for _, capOp := range c.CapOps {
+		normCap, err := normalizeCap(capOp.Cap)
+		if err != nil {
+			return nil, err
+		}
+		switch capOp.Type {
+		case CapOpAdd:
+			addCapability(caps, normCap)
+		case CapOpDrop:
+			dropCapability(caps, normCap)
+		}
+	}
+
+	// Check the working directory before the host changes. setupHost can
+	// change the mounts, so mapCWD runs again when it does.
 	cwd, err := c.mapCWD()
 	if err != nil {
 		return nil, fmt.Errorf("failed to map current working directory: %v", err)
+	}
+	if len(c.HostDirs) > 0 {
+		if err := c.setupHost(dirUID, dirGID); err != nil {
+			return nil, err
+		}
+		cwd, err = c.mapCWD()
+		if err != nil {
+			return nil, fmt.Errorf("failed to map current working directory: %v", err)
+		}
 	}
 
 	network := sandbox.NetworkModeHost
@@ -341,63 +655,40 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 	mounts = append(mounts, defaultMounts()...)
 	mounts = append(mounts, c.Mounts...)
 	opts = append(opts, sandbox.WithMount(mounts...))
-
-	var namespaces []specs.LinuxNamespace
-	// Leave ownership unchanged without a user namespace. Otherwise the mapped
-	// user must own new host directories so it can enter them even with mode 0700.
-	dirUID, dirGID := -1, -1
-	if c.UnshareUser {
-		sudoUID, err := getEnvID("SUDO_UID", uint32(os.Getuid()))
-		if err != nil {
-			return nil, err
-		}
-		sudoGID, err := getEnvID("SUDO_GID", uint32(os.Getgid()))
-		if err != nil {
-			return nil, err
-		}
-		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
-		opts = append(opts, c.userNamespace(sudoUID, sudoGID)...)
-		dirUID, dirGID = int(sudoUID), int(sudoGID)
-	}
+	opts = append(opts, userOpts...)
 	opts = append(opts, sandbox.WithNamespaces(namespaces...))
-
-	caps := specutils.AllCapabilities()
-	for _, capOp := range c.CapOps {
-		normCap, err := normalizeCap(capOp.Cap)
-		if err != nil {
-			return nil, err
-		}
-		switch capOp.Type {
-		case CapOpAdd:
-			addCapability(caps, normCap)
-		case CapOpDrop:
-			dropCapability(caps, normCap)
-		}
-	}
 	opts = append(opts, sandbox.WithCapabilities(caps))
-
-	if err := c.makeHostDirs(dirUID, dirGID); err != nil {
-		return nil, err
-	}
 	return opts, nil
 }
 
-// makeHostDirs applies every --dir that a bind mount backs, as bubblewrap's
-// --dir would inside the sandbox: an existing directory is left as it
-// is, a missing one is created along with its parents, and a missing one
-// under a read-only bind fails with EROFS. The directories outlive the
-// sandbox, as they do with bubblewrap.
-func (c *bwrapConfig) makeHostDirs(uid, gid int) error {
-	for _, d := range c.HostDirs {
-		if err := d.make(uid, gid); err != nil {
-			return fmt.Errorf("bwrap: Can't mkdir %s: %v", d.Dest, err)
-		}
+// setupHost makes the host changes that the command line asks for. The
+// first parse makes no host changes, so that a command line that fails the
+// first parse, or that has --version, leaves the host as it is. The changes
+// occur in command-line order: setupHost parses the command line again, and
+// creates the host directories of each --dir when it reads that flag. Thus
+// a -try bind looks up SRC after each earlier --dir has run, and the flags
+// after it use the result. If this parse fails, the directories that it
+// created stay on the host. uid:gid owns the new directories. c must come
+// from parseBwrapArgs.
+func (c *bwrapConfig) setupHost(uid, gid int) error {
+	// Without host directories, the command line makes no host changes, and
+	// the first parse gives the result.
+	if len(c.HostDirs) == 0 {
+		return nil
 	}
+	h, err := parseArgs(c.args, func(d HostDir) error { return d.make(uid, gid) })
+	if err != nil {
+		return err
+	}
+	h.runscConfig, h.makeDir = c.runscConfig, nil
+	*c = *h
 	return nil
 }
 
-// make creates d on the host unless it already exists. Every directory it
-// creates is handed to uid:gid.
+// make applies the --dir d on the host: an existing directory is left as it
+// is, a missing one is created along with its parents, and a missing one
+// under a read-only bind fails with EROFS. The directories outlive the
+// sandbox. Every directory that make creates is handed to uid:gid.
 func (d HostDir) make(uid, gid int) error {
 	if info, err := os.Stat(d.Path); err == nil {
 		if !info.IsDir() {
