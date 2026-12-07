@@ -11,7 +11,7 @@ Zach Koopmans        | [@zkoopmans](https://github.com/zkoopmans)               
 Ayush Ranjan         | [@ayushr2](https://github.com/ayushr2)                       | Modal
 Nayana Bidari        | [@nybidari](https://github.com/nybidari)                     | Google
 Etienne Perot        | [@etienneperot](https://github.com/etienneperot)             | Google
-Lucas Manning        | [@manninglucas](https://github.com/manninglucas)             | Google
+Lucas Manning        | [@manninglucas](https://github.com/manninglucas)             | Google DeepMind
 Jing Chen            | [@milantracy](https://github.com/milantracy)                 | Google
 Konstantin Bogomolov | [@konstantin-s-bogom](https://github.com/konstantin-s-bogom) | Google
 Jimmy Tran           | [@trantoji](https://github.com/trantoji)                     | Google
