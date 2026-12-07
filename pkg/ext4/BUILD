@@ -24,6 +24,7 @@ go_library(
         "jbd2_commit.go",
         "jbd2_layout.go",
         "jbd2_replay.go",
+        "namespace.go",
         "orphan.go",
         "superblock.go",
         "tx.go",
