@@ -145,6 +145,7 @@ go_library(
     srcs = [
         "accept.go",
         "accept_mutex.go",
+        "auth.go",
         "connect.go",
         "connect_unsafe.go",
         "cubic.go",
@@ -218,6 +219,7 @@ go_test(
     size = "small",
     srcs = [
         "accept_test.go",
+        "auth_test.go",
         "cubic_test.go",
         "endpoint_test.go",
         "main_test.go",
