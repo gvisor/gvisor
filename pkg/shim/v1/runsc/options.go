@@ -88,6 +88,10 @@ type Options struct {
 	// EnableHibernateServer indicates if the hibernate server should be started.
 	EnableHibernateServer bool `toml:"enable_hibernate_server" json:"enableHibernateServer"`
 
+	// ApplyCRISandboxLimits applies CPU and memory limits from a direct CRI
+	// caller to the sandbox's systemd scope.
+	ApplyCRISandboxLimits bool `toml:"apply_cri_sandbox_limits" json:"applyCRISandboxLimits"`
+
 	// RunscConfig is a key/value map of all runsc flags.
 	RunscConfig map[string]string `toml:"runsc_config" json:"runscConfig"`
 }

@@ -36,6 +36,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/errdefs"
 	typeurl "github.com/containerd/typeurl/v2"
+	"github.com/google/go-cmp/cmp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
@@ -787,6 +788,68 @@ func TestContainerUpdateNilResources(t *testing.T) {
 	err := c.Update(t.Context(), &task.UpdateTaskRequest{ID: "x", Resources: nil})
 	if !errors.Is(err, errdefs.ErrInvalidArgument) {
 		t.Fatalf("Update(nil Resources): %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestNewInitCRISandboxLimits(t *testing.T) {
+	pause := &specs.LinuxResources{CPU: &specs.LinuxCPU{Shares: new(uint64(2))}}
+	limited := &specs.LinuxResources{
+		CPU:    &specs.LinuxCPU{Shares: new(uint64(2)), Quota: new(int64(66000)), Period: new(uint64(100000))},
+		Memory: &specs.LinuxMemory{Limit: new(int64(2147483648))},
+	}
+	memoryOnly := &specs.LinuxResources{CPU: pause.CPU, Memory: limited.Memory}
+	explicit := &specs.LinuxResources{
+		CPU:    &specs.LinuxCPU{Quota: new(int64(-1))},
+		Memory: &specs.LinuxMemory{Limit: new(int64(1 << 30))},
+	}
+	for _, tc := range []struct {
+		name          string
+		enabled       bool
+		cgroupfs      bool
+		containerType string
+		quota         string
+		resources     *specs.LinuxResources
+		want          *specs.LinuxResources
+	}{
+		{"default", false, false, "sandbox", "66000", pause, pause},
+		{"opt-in", true, false, "sandbox", "66000", pause, limited},
+		{"cgroupfs", true, true, "sandbox", "66000", pause, pause},
+		{"workload container", true, false, "container", "66000", pause, pause},
+		{"explicit limits", true, false, "sandbox", "66000", explicit, explicit},
+		{"invalid quota", true, false, "sandbox", "9223372036854775807", pause, memoryOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := t.TempDir()
+			spec := &specs.Spec{
+				Annotations: map[string]string{
+					specutils.ContainerdContainerTypeAnnotation: tc.containerType,
+					"io.kubernetes.cri.sandbox-cpu-quota":       tc.quota,
+					"io.kubernetes.cri.sandbox-cpu-period":      "100000",
+					"io.kubernetes.cri.sandbox-memory":          "2147483648",
+				},
+				Linux: &specs.Linux{CgroupsPath: "test.slice:cri-containerd:sandbox", Resources: tc.resources},
+			}
+			if tc.cgroupfs {
+				spec.Linux.CgroupsPath = "/kubepods/pod123/sandbox"
+			}
+			if err := utils.WriteSpec(bundle, spec); err != nil {
+				t.Fatal(err)
+			}
+			opts := &Options{
+				ApplyCRISandboxLimits: tc.enabled,
+				RunscConfig:           map[string]string{"systemd-cgroup": strconv.FormatBool(!tc.cgroupfs)},
+			}
+			if _, err := newInit(bundle, "test", nil, &proc.CreateConfig{ID: "test", Bundle: bundle}, opts, bundle); err != nil {
+				t.Fatalf("newInit: %v", err)
+			}
+			got, err := utils.ReadSpec(bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, got.Linux.Resources); diff != "" {
+				t.Errorf("unexpected OCI resources (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
