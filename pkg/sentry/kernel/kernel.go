@@ -303,6 +303,14 @@ type Kernel struct {
 	// +checkatomic
 	userSysCPUClock atomicbitops.Int64
 
+	containerCPUMu sync.Mutex `state:"nosave"`
+
+	// containerCPU keeps lifetime task charges and host allocations across
+	// short-lived runsc clients and checkpoints.
+	//
+	// +checklocks:containerCPUMu
+	containerCPU containerCPUAccounting
+
 	// uniqueID is used to generate unique identifiers.
 	//
 	// +checkatomic
@@ -435,6 +443,12 @@ type Kernel struct {
 	//
 	// +checklocks:extMu
 	containerNames map[string]string
+
+	// containerCgroupIDs keeps guest cgroup directory names stable when restore
+	// changes runtime container IDs. Only containers with guest cgroups own an entry.
+	//
+	// +checklocks:extMu
+	containerCgroupIDs map[string]string
 
 	// containerEnvs stores the initial environment variables of each container
 	// based on its container ID.
@@ -925,9 +939,13 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		log.Infof("Pausing root network namespace took [%s].", time.Since(netstackPauseStart))
 	}
 
-	// Save the kernel state.
+	// Save the kernel state. Event RPCs can update CPU accounting while
+	// checkpointing; hold its mutex for the generated state serializer.
+	// The CPU clock ticker has already stopped in quiescePausedAnd.
 	kernelStart := time.Now()
+	k.containerCPUMu.Lock()
 	stats, err := state.Save(ctx, stateFile, k)
+	k.containerCPUMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -2797,12 +2815,64 @@ func (k *Kernel) RegisterContainerName(cid, containerName string) {
 	k.containerNames[cid] = containerName
 }
 
+// RegisterContainerCgroup reserves a guest cgroup directory so that a new
+// container cannot reuse a restored container's physical directory name.
+func (k *Kernel) RegisterContainerCgroup(cid string) error {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	for owner, id := range k.containerCgroupIDs {
+		if id == cid && owner != cid {
+			return fmt.Errorf("guest cgroup %q belongs to container %q", cid, owner)
+		}
+	}
+	if id, ok := k.containerCgroupIDs[cid]; ok && id != cid {
+		return fmt.Errorf("container %q already owns guest cgroup %q", cid, id)
+	}
+	if k.containerCgroupIDs == nil {
+		k.containerCgroupIDs = make(map[string]string)
+	}
+	k.containerCgroupIDs[cid] = cid
+	return nil
+}
+
+// ContainerCgroupID resolves the guest directory preserved across restores.
+// A container without its own guest cgroup has no entry.
+func (k *Kernel) ContainerCgroupID(cid string) (string, bool) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	id, ok := k.containerCgroupIDs[cid]
+	return id, ok
+}
+
+// UnregisterContainerCgroup releases a directory name after container cleanup.
+func (k *Kernel) UnregisterContainerCgroup(cid string) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	delete(k.containerCgroupIDs, cid)
+}
+
 // RestoreContainerMapping remaps old container IDs to new ones after a restore.
 // containerIDs maps "name -> new container ID". Note that container names remain
 // constant between restore sessions.
 func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
+	k.containerCPUMu.Lock()
+	k.containerCPU.lifetime = remapContainerCPUValues(k.containerCPU.lifetime, k.containerNames, containerIDs)
+	k.containerCPU.guestPrev = remapContainerCPUValues(k.containerCPU.guestPrev, k.containerNames, containerIDs)
+	k.containerCPU.cgroupPrev = remapContainerCPUValues(k.containerCPU.cgroupPrev, k.containerNames, containerIDs)
+	k.containerCPU.allocated = remapContainerCPUValues(k.containerCPU.allocated, k.containerNames, containerIDs)
+	k.containerCPUMu.Unlock()
+
+	newCgroupIDs := make(map[string]string, len(k.containerCgroupIDs))
+	for oldCID, id := range k.containerCgroupIDs {
+		if name, ok := k.containerNames[oldCID]; ok {
+			if newCID, ok := containerIDs[name]; ok {
+				newCgroupIDs[newCID] = id
+			}
+		}
+	}
+	k.containerCgroupIDs = newCgroupIDs
 
 	newContainerEnvs := make(map[string][]string, len(k.containerEnvs))
 	for oldCID, env := range k.containerEnvs {

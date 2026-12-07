@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	fspb "gvisor.dev/gvisor/pkg/sentry/fscheckpoint/fscheckpoint_proto_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -1153,9 +1155,21 @@ func TestFSCheckpointSharedVolume(t *testing.T) {
 // TestMultiContainerSharedVolumeCheckpointRestore tests that checkpoint/restore works
 // with multi-containers sharing an overlay filestore volume.
 func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
+	for _, mode := range []string{"none", "v1", "v2"} {
+		t.Run(mode, func(t *testing.T) {
+			testMultiContainerSharedVolumeCheckpointRestore(t, mode)
+		})
+	}
+}
+
+func testMultiContainerSharedVolumeCheckpointRestore(t *testing.T, cgroupMode string) {
 	compression := statefile.CompressionLevelNone
 
 	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV1
+	if cgroupMode == "v2" {
+		conf.InSandboxCgroup = config.InSandboxCgroupV2
+	}
 	// Enable host-backed overlay.
 	tempDir, err := os.MkdirTemp(testutil.TmpDir(), "overlay-filestore")
 	if err != nil {
@@ -1230,6 +1244,11 @@ func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
 		testAppSleepArgv,
 		testAppSleepArgv,
 	)
+	if cgroupMode != "none" {
+		for _, spec := range testSpecs {
+			spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"})
+		}
+	}
 
 	testSpecs[0].Annotations["dev.gvisor.spec.mount.shared-vol.share"] = "pod"
 	testSpecs[0].Annotations["dev.gvisor.spec.mount.shared-vol.type"] = "tmpfs"
@@ -1298,8 +1317,92 @@ func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
 		t.Fatalf("Error verifying shared volume from sub-container 2 before checkpoint, ws: %v, err: %v", ws, err)
 	}
 
-	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: compression}); err != nil {
-		t.Fatalf("error checkpointing container: %v", err)
+	// Establish a non-zero CPU history before saving it. Each exec exits
+	// before the Event snapshot, so its charge must survive reaping.
+	for i := 0; i < 16; i++ {
+		if ws, err := execute(conf, conts[1], "/app", "fsTreeVerify", "--depth=1", "--file-per-level=1", "--file-size=10", "--target-dir=/shared/sub", "--seed=456"); err != nil || ws != 0 {
+			t.Fatalf("CPU warmup exec %d before checkpoint: status=%v, err=%v", i, ws, err)
+		}
+	}
+	readGuestCPU := func(cont *Container) uint64 {
+		t.Helper()
+		// Checkpoints preserve the guest directory even when runtime IDs change.
+		file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + ids[1], Name: "cpuacct.usage"}
+		if cgroupMode == "v2" {
+			file.Controller, file.Name = "cpu", "cpu.stat"
+		}
+		raw, err := cont.Sandbox.CgroupsReadControlFile(file)
+		if err != nil {
+			t.Fatalf("reading saved guest cgroup: %v", err)
+		}
+		value := strings.TrimSpace(raw)
+		scale := uint64(1)
+		if cgroupMode == "v2" {
+			value = ""
+			scale = 1000
+			for _, line := range strings.Split(raw, "\n") {
+				if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "usage_usec" {
+					value = fields[1]
+					break
+				}
+			}
+		}
+		usage, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			t.Fatalf("parsing saved guest cgroup %q: %v", raw, err)
+		}
+		return usage * scale
+	}
+	beforeCPU, err := conts[1].Event()
+	if err != nil {
+		t.Fatalf("Event before checkpoint: %v", err)
+	}
+	beforeGuest := beforeCPU.ContainerUsage[conts[1].ID]
+	beforeExposed := beforeCPU.Event.Data.CPU.Usage.Total
+	if beforeGuest == 0 || beforeExposed == 0 {
+		t.Fatalf("CPU before checkpoint is zero: guest=%d exposed=%d", beforeGuest, beforeExposed)
+	}
+
+	// Exercise Event RPC while the real kernel checkpoint serializes CPU
+	// accounting. The RPC can run in a different client goroutine from SaveTo.
+	ready := make(chan error, 1)
+	stopEvents := make(chan struct{})
+	type eventResults struct{ attempts, successes, errors int }
+	eventsDone := make(chan eventResults, 1)
+	go func() {
+		_, err := conts[1].Event()
+		ready <- err
+		var results eventResults
+		for {
+			select {
+			case <-stopEvents:
+				eventsDone <- results
+				return
+			default:
+			}
+			results.attempts++
+			if _, err := conts[1].Event(); err != nil {
+				// Checkpoint may briefly reject an Event RPC.
+				results.errors++
+			} else {
+				results.successes++
+			}
+		}
+	}()
+	if err := <-ready; err != nil {
+		close(stopEvents)
+		<-eventsDone
+		t.Fatalf("initial Event before checkpoint: %v", err)
+	}
+	checkpointErr := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: compression})
+	close(stopEvents)
+	results := <-eventsDone
+	if results.attempts == 0 {
+		t.Error("no Event RPC attempted during checkpoint")
+	}
+	t.Logf("Event RPCs during checkpoint: %d attempted, %d succeeded, %d rejected", results.attempts, results.successes, results.errors)
+	if checkpointErr != nil {
+		t.Fatalf("error checkpointing container: %v", checkpointErr)
 	}
 
 	newIds := make([]string, 0, len(ids))
@@ -1345,6 +1448,43 @@ func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {
 	}
 	if ws, err := execute(conf, newConts[2], "/app", "fsTreeVerify", "--depth=1", "--file-per-level=1", "--file-size=10", "--target-dir=/shared/sub", "--seed=456"); err != nil || ws != 0 {
 		t.Fatalf("Error verifying shared volume sub-dir from sub-container 2 after restore, ws: %v, err: %v", ws, err)
+	}
+
+	// Without a sandbox host cgroup, the first restored Event must retain
+	// guest CPU accrued since Kernel.Start, including this warmup.
+	for i := 0; i < 16; i++ {
+		if ws, err := execute(conf, newConts[1], "/app", "fsTreeVerify", "--depth=1", "--file-per-level=1", "--file-size=10", "--target-dir=/shared/sub", "--seed=456"); err != nil || ws != 0 {
+			t.Fatalf("CPU warmup exec %d after restore: status=%v, err=%v", i, ws, err)
+		}
+	}
+	var beforeEventGuest uint64
+	if cgroupMode != "none" {
+		beforeEventGuest = readGuestCPU(newConts[1])
+	}
+	afterCPU, err := newConts[1].Event()
+	if err != nil {
+		t.Fatalf("Event after restore: %v", err)
+	}
+	afterGuest, ok := afterCPU.ContainerUsage[newConts[1].ID]
+	if !ok {
+		t.Fatalf("restored guest usage missing new ID %q: %v", newConts[1].ID, afterCPU.ContainerUsage)
+	}
+	if _, old := afterCPU.ContainerUsage[conts[1].ID]; old {
+		t.Fatalf("restored guest usage retained old ID %q: %v", conts[1].ID, afterCPU.ContainerUsage)
+	}
+	if cgroupMode != "none" {
+		afterEventGuest := readGuestCPU(newConts[1])
+		if afterGuest < beforeEventGuest || afterGuest > afterEventGuest {
+			t.Fatalf("restored Event guest %d outside saved cgroup samples [%d, %d]", afterGuest, beforeEventGuest, afterEventGuest)
+		}
+	}
+	afterExposed := afterCPU.Event.Data.CPU.Usage.Total
+	if afterGuest <= beforeGuest || afterExposed <= beforeExposed {
+		t.Fatalf("restore lost saved or new CPU: guest %d -> %d, exposed %d -> %d", beforeGuest, afterGuest, beforeExposed, afterExposed)
+	}
+	idleCPU, err := newConts[1].Event()
+	if err != nil || idleCPU.Event.Data.CPU.Usage.Total < afterExposed {
+		t.Fatalf("idle Event after restore lost CPU: event=%+v, err=%v", idleCPU, err)
 	}
 
 	for _, c := range newConts {

@@ -1550,6 +1550,15 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 	)
 
 	if specHasCgroupMount(info.spec) {
+		if err := l.k.RegisterContainerCgroup(info.cid); err != nil {
+			return nil, err
+		}
+		keepMapping := false
+		defer func() {
+			if !keepMapping {
+				l.k.UnregisterContainerCgroup(info.cid)
+			}
+		}()
 		root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
 		pop := vfs.PathOperation{
 			Root:  root,
@@ -1574,6 +1583,7 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 			return nil, fmt.Errorf("container cgroup %q is not a cgroup", info.cid)
 		}
 		info.procArgs.InitialCgroupV2 = cg
+		keepMapping = true
 	} else {
 		// No cgroup mount in the spec, no per-container cgroup.
 		cg = l.k.Cgroup2FS().RootCgroup()
@@ -1639,13 +1649,20 @@ func (l *Loader) findCgroupNamespace(path string) *kernel.CgroupNamespace {
 //
 // +checklocks:l.mu
 func (l *Loader) removeContainerCgroup2(cid string) {
-	if l.cgroup2Mount == nil {
+	id, owned := l.k.ContainerCgroupID(cid)
+	if !owned || !l.k.Cgroup2FS().EverMounted() {
 		return
 	}
 	ctx := l.k.SupervisorContext()
+	mnt := l.cgroup2Mount
+	if mnt == nil {
+		// Full restore loads the hierarchy without rebuilding Loader's mount.
+		mnt = cgroup2fs.NewInternalMount(l.k)
+		defer mnt.DecRef(ctx)
+	}
 	creds := auth.NewRootCredentials(l.k.RootUserNamespace())
-	root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
-	if err := l.removeCgroup2Subtree(ctx, creds, root, cid); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
+	root := vfs.MakeVirtualDentry(mnt, mnt.Root())
+	if err := l.removeCgroup2Subtree(ctx, creds, root, id); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
 		log.Warningf("Failed to remove cgroup of container %q: %v", cid, err)
 	}
 }
@@ -1730,6 +1747,15 @@ func (l *Loader) mountCgroupMounts(conf *config.Config, creds *auth.Credentials)
 // with containerID as the directory name and then bind mounts this directory
 // inside the container's mount namespace.
 func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, submount *mountInfo) error {
+	if err := c.l.k.RegisterContainerCgroup(c.containerID); err != nil {
+		return err
+	}
+	keepMapping := false
+	defer func() {
+		if !keepMapping {
+			c.l.k.UnregisterContainerCgroup(c.containerID)
+		}
+	}()
 	root := mns.Root(ctx)
 	defer root.DecRef(ctx)
 
@@ -1793,6 +1819,7 @@ func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs
 		}
 	}
 	c.cgroupsMounted = true
+	keepMapping = true
 	return nil
 }
 

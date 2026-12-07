@@ -279,7 +279,12 @@ type Loader struct {
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
 
-	// saveMu serializes save operations. Saves can be requested concurrently:
+	// eventMu excludes Event's kernel reads from kernel replacement during
+	// restore. It is acquired before saveMu and mu.
+	eventMu sync.RWMutex
+
+	// saveMu serializes save operations and Event cgroup/CPU snapshots.
+	// Saves can be requested concurrently:
 	// autosave in save-resume mode is triggered by any task executing the
 	// trigger syscall, and checkpoints may be requested concurrently via the
 	// control API. Overlapping saves race: post-save cleanup
@@ -2139,6 +2144,7 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	}
 
 	// No more failure from this point on.
+	l.k.RetireContainerCPU(cid)
 
 	// Remove all container thread groups from the map.
 	for key, ep := range l.processes {
@@ -2149,11 +2155,10 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	}
 	// Cleanup the device gofer.
 	l.k.RemoveDevGofer(l.k.ContainerName(cid))
-	l.unregisterContainerLocked(cid)
-
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
 		l.removeContainerCgroup2(cid)
 	}
+	l.unregisterContainerLocked(cid)
 
 	log.Debugf("Container destroyed, cid: %s", cid)
 	return nil
@@ -3025,6 +3030,7 @@ func (l *Loader) registerContainerNameLocked(spec *specs.Spec, cid, containerNam
 //
 // +checklocks:l.mu
 func (l *Loader) unregisterContainerLocked(cid string) {
+	l.k.UnregisterContainerCgroup(cid)
 	containerName := l.k.ContainerName(cid)
 	if l.containerIDs[containerName] == cid {
 		delete(l.containerIDs, containerName)

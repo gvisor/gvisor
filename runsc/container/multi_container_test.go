@@ -16,6 +16,7 @@ package container
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -3591,11 +3592,12 @@ func TestMultiContainerHomeEnvDir(t *testing.T) {
 }
 
 func TestMultiContainerEvent(t *testing.T) {
-	tests := []string{"enableCgroups", "enableCgroupsV2", "disableCgroups"}
+	tests := []string{"enableCgroups", "enableCgroupsV2", "enableCgroupsMixedMounts", "enableCgroupsV2MixedMounts", "disableCgroups", "enableCgroupsHost"}
 	for _, name := range tests {
 		t.Run(name, func(t *testing.T) {
+			host := name == "enableCgroupsHost"
 			conf := testutil.TestConfig(t)
-			if name == "enableCgroupsV2" {
+			if name == "enableCgroupsV2" || name == "enableCgroupsV2MixedMounts" {
 				conf.InSandboxCgroup = config.InSandboxCgroupV2
 			}
 			rootDir, cleanup, err := testutil.SetupRootDir()
@@ -3615,14 +3617,68 @@ func TestMultiContainerEvent(t *testing.T) {
 			// /bin/true can legitimately report zero CPU usage.
 			quick := []string{"/bin/sh", "-c", "i=0; while [ \"$i\" -lt 50000 ]; do i=$((i+1)); done"}
 			podSpecs, ids := createSpecs(sleep, busy, quick)
-			if name == "enableCgroups" || name == "enableCgroupsV2" {
+			if host {
+				if podSpecs[0].Linux == nil {
+					podSpecs[0].Linux = &specs.Linux{}
+				}
+				// Match a pod parent with the sandbox process in its child cgroup.
+				sandboxCgroup := "/event-" + ids[0]
+				hostCgroup, err := cgroup.NewFromPath(sandboxCgroup, false)
+				if err != nil {
+					t.Fatalf("creating sandbox host cgroup: %v", err)
+				}
+				// UID 0 in a user namespace does not grant host cgroup access.
+				checkHostAccess := func(operation string, err error) {
+					t.Helper()
+					if err == nil {
+						return
+					}
+					if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+						t.Skipf("sandbox host cgroup is unavailable while %s: %v", operation, err)
+					}
+					t.Fatalf("%s: %v", operation, err)
+				}
+				checkHostAccess("installing sandbox host cgroup", hostCgroup.Install(nil))
+				t.Cleanup(func() {
+					if err := hostCgroup.Uninstall(); err != nil {
+						t.Errorf("removing sandbox host cgroup: %v", err)
+					}
+				})
+				// Device access needs privileges beyond creating a cgroup.
+				// Remove the probe before v1 configures its parent, and leave the
+				// sandbox cgroup to exercise its own device filter installation.
+				func() {
+					probe, err := cgroup.NewFromPath(path.Join(sandboxCgroup, "device-probe"), false)
+					if err != nil {
+						t.Fatalf("creating device probe cgroup: %v", err)
+					}
+					checkHostAccess("installing device probe cgroup", probe.Install(nil))
+					defer func() {
+						if err := probe.Uninstall(); err != nil {
+							t.Fatalf("removing device probe cgroup: %v", err)
+						}
+					}()
+					rules, err := sandboxDeviceRules(conf, podSpecs[0])
+					if err != nil {
+						t.Fatalf("determining sandbox device rules: %v", err)
+					}
+					checkHostAccess("configuring host cgroup devices", probe.AllowDevices(rules))
+				}()
+				podSpecs[0].Annotations[cgroupParentAnnotation] = sandboxCgroup
+				podSpecs[0].Linux.CgroupsPath = path.Join(sandboxCgroup, "sandbox")
+			}
+			if name != "disableCgroups" {
 				mnt := specs.Mount{
 					Destination: "/sys/fs/cgroup",
 					Type:        "cgroup",
 					Options:     nil,
 				}
-				podSpecs[0].Mounts = append(podSpecs[0].Mounts, mnt)
-				podSpecs[1].Mounts = append(podSpecs[1].Mounts, mnt)
+				// Like the CRI pause container, containers may not mount
+				// cgroups.
+				if !strings.HasSuffix(name, "MixedMounts") {
+					podSpecs[0].Mounts = append(podSpecs[0].Mounts, mnt)
+					podSpecs[1].Mounts = append(podSpecs[1].Mounts, mnt)
+				}
 				podSpecs[2].Mounts = append(podSpecs[2].Mounts, mnt)
 			}
 			containers, cleanup, err := startContainers(conf, podSpecs, ids)
@@ -3630,6 +3686,23 @@ func TestMultiContainerEvent(t *testing.T) {
 				t.Fatalf("error starting containers: %v", err)
 			}
 			defer cleanup()
+			if host {
+				if containers[0].Sandbox.CgroupJSON.Cgroup == nil {
+					t.Fatal("sandbox host CPU accounting is not configured")
+				}
+				cg, err := containers[0].Sandbox.NewCGroup()
+				if err != nil || cg == nil {
+					t.Fatalf("sandbox host cgroup is not configured: cgroup=%v, err=%v", cg, err)
+				}
+				if got, want := cg.MakePath("cpuacct"), "/event-"+ids[0]; !strings.Contains(got, want) {
+					t.Fatalf("sandbox process CPU cgroup %q does not contain expected sandbox path %q", got, want)
+				}
+				usage, err := cg.CPUUsage()
+				if err != nil || usage == 0 {
+					t.Fatalf("sandbox host CPU is unreadable or zero: usage=%d, err=%v", usage, err)
+				}
+				t.Logf("host-backed Event: sandbox cgroup=%s, CPU=%d", cg.MakePath("cpuacct"), usage)
+			}
 
 			t.Logf("Running container sleep %s", containers[0].ID)
 			t.Logf("Running container busy %s", containers[1].ID)
@@ -3680,17 +3753,89 @@ func TestMultiContainerEvent(t *testing.T) {
 					}
 				}
 
-				if name == "enableCgroupsV2" {
-					// In cgroup v2, cpu.stat accumulates CPU usage even after tasks exit.
-					if exited := ret.ContainerUsage[containers[2].ID]; exited == 0 {
-						t.Errorf("Exited container in cgroup v2 should report non-zero CPU usage, got: %d", exited)
-					}
-				} else {
-					// Without cgroup v2, sentry accounting only counts live thread groups.
-					if exited := ret.ContainerUsage[containers[2].ID]; exited != 0 {
-						t.Errorf("Exited container should report 0 CPU usage, got: %d", exited)
+				// CPU used before the process exited must remain charged to its container.
+				if exited := ret.ContainerUsage[containers[2].ID]; exited == 0 {
+					t.Errorf("Exited container should retain non-zero CPU usage, got: %d", exited)
+				}
+			}
+
+			// Completed execs must keep their CPU charge in this still-live
+			// container after each process has been reaped.
+			before, err := containers[0].Event()
+			if err != nil {
+				t.Fatalf("Event before repeated execs: %v", err)
+			}
+			lastGuest := before.ContainerUsage[containers[0].ID]
+			lastCPU := before.Event.Data.CPU.Usage.Total
+			initialCPU := lastCPU
+			readGuestCPUUsage := func() uint64 {
+				t.Helper()
+				file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + containers[0].ID, Name: "cpuacct.usage"}
+				if conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+					file.Controller = "cpu"
+					file.Name = "cpu.stat"
+				}
+				raw, err := containers[0].Sandbox.CgroupsReadControlFile(file)
+				if err != nil {
+					t.Fatalf("reading guest %s: %v", file.Name, err)
+				}
+				value := strings.TrimSpace(raw)
+				scale := uint64(1)
+				if conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+					value = ""
+					scale = 1000 // cpu.stat reports microseconds; Event reports nanoseconds.
+					for _, line := range strings.Split(raw, "\n") {
+						if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "usage_usec" {
+							value = fields[1]
+							break
+						}
 					}
 				}
+				usage, err := strconv.ParseUint(value, 10, 64)
+				if err != nil {
+					t.Fatalf("parsing guest %s %q: %v", file.Name, raw, err)
+				}
+				return usage * scale
+			}
+			// Mixed-mount pause containers intentionally have no cgroup file.
+			hasGuestCPUFile := name == "enableCgroups" || name == "enableCgroupsV2" || host
+			var lastCgroupCPU uint64
+			if hasGuestCPUFile {
+				lastCgroupCPU = readGuestCPUUsage()
+			}
+			for round := 0; round < 2; round++ {
+				if ws, err := execute(conf, containers[0], quick[0], quick[1:]...); err != nil || ws != 0 {
+					t.Fatalf("CPU-burning exec %d: status=%v, err=%v", round, ws, err)
+				}
+				var beforeEventCPU uint64
+				if hasGuestCPUFile {
+					beforeEventCPU = readGuestCPUUsage()
+				}
+				ret, err := containers[0].Event()
+				if err != nil {
+					t.Fatalf("Event after CPU-burning exec %d: %v", round, err)
+				}
+				guest := ret.ContainerUsage[containers[0].ID]
+				cpu := ret.Event.Data.CPU.Usage.Total
+				if guest <= lastGuest || cpu < lastCPU {
+					t.Fatalf("exec %d lost CPU: guest %d -> %d, exposed %d -> %d", round, lastGuest, guest, lastCPU, cpu)
+				}
+				if hasGuestCPUFile {
+					usage := readGuestCPUUsage()
+					if usage <= lastCgroupCPU || guest < beforeEventCPU || guest > usage {
+						t.Fatalf("guest cgroup CPU after exec %d = %d, previous=%d, Event guest=%d outside [%d, %d]", round, usage, lastCgroupCPU, guest, beforeEventCPU, usage)
+					}
+					t.Logf("exec %d: guest cgroup CPU %d -> %d, Event guest=%d in [%d, %d]", round, lastCgroupCPU, usage, guest, beforeEventCPU, usage)
+					lastCgroupCPU = usage
+				}
+				lastGuest, lastCPU = guest, cpu
+			}
+			if lastCPU <= initialCPU {
+				t.Fatalf("completed execs did not increase exposed CPU: %d -> %d", initialCPU, lastCPU)
+			}
+			idle, err := containers[0].Event()
+			if err != nil || idle.Event.Data.CPU.Usage.Total < lastCPU {
+				t.Fatalf("idle Event lost completed exec CPU: event=%+v, err=%v", idle, err)
 			}
 
 			// Check that CPU reported by busy container is higher than sleep.
@@ -3722,9 +3867,37 @@ func TestMultiContainerEvent(t *testing.T) {
 			if err := containers[1].Destroy(); err != nil {
 				t.Fatalf("container.Destroy: %v", err)
 			}
+			if name == "enableCgroups" || host {
+				file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + containers[1].ID, Name: "cpuacct.usage"}
+				if _, err := containers[0].Sandbox.CgroupsReadControlFile(file); err != nil {
+					t.Fatalf("reading retained v1 cgroup after Destroy: %v", err)
+				}
+				postDestroy, err := containers[0].Event()
+				if err != nil {
+					t.Fatalf("Event after Destroy: %v", err)
+				}
+				if _, ok := postDestroy.ContainerUsage[containers[1].ID]; ok {
+					t.Fatalf("destroyed container %q reappeared in CPU accounting: %v", containers[1].ID, postDestroy.ContainerUsage)
+				}
+			}
 			for _, cont := range containers[1:] {
 				if _, err := cont.Event(); err == nil {
 					t.Errorf("Container.Event() should have failed, cid: %q, state: %v", cont.ID, cont.Status)
+				}
+			}
+
+			// Destroyed containers stay registered in the sandbox, and with
+			// cgroup v2 their cgroup is removed.
+			ret, err := containers[0].Event()
+			if err != nil {
+				t.Fatalf("Container.Event(%q): %v", containers[0].ID, err)
+			}
+			if destroyed, ok := ret.ContainerUsage[containers[1].ID]; ok {
+				t.Errorf("Destroyed container should not report CPU usage, got: %d", destroyed)
+			}
+			if name != "disableCgroups" {
+				if exited := ret.ContainerUsage[containers[2].ID]; exited == 0 {
+					t.Errorf("Exited container should report non-zero CPU usage after another container is destroyed, got: %d", exited)
 				}
 			}
 		})

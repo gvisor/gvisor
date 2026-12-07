@@ -225,13 +225,15 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 	// Set cgroups to the new exec task if cgroups are mounted.
 	cgroupRegistry := proc.Kernel.CgroupRegistry()
 	initialCgrps := map[kernel.Cgroup]struct{}{}
-	for _, ctrl := range kernel.CgroupCtrls {
-		cg, err := cgroupRegistry.FindCgroup(ctx, ctrl, "/"+args.ContainerID)
-		if err != nil {
-			log.Warningf("cgroup mount for controller %v not found", ctrl)
-			continue
+	if id, ok := proc.Kernel.ContainerCgroupID(args.ContainerID); ok {
+		for _, ctrl := range kernel.CgroupCtrls {
+			cg, err := cgroupRegistry.FindCgroup(ctx, ctrl, "/"+id)
+			if err != nil {
+				log.Warningf("cgroup mount for controller %v not found", ctrl)
+				continue
+			}
+			initialCgrps[cg] = struct{}{}
 		}
-		initialCgrps[cg] = struct{}{}
 	}
 	if len(initialCgrps) > 0 {
 		initArgs.InitialCgroups = initialCgrps
@@ -375,15 +377,7 @@ func ttyName(tty *kernel.TTY) string {
 
 // ContainerUsage retrieves per-container CPU usage.
 func ContainerUsage(kr *kernel.Kernel) map[string]uint64 {
-	cusage := make(map[string]uint64)
-	for _, tg := range kr.TaskSet().Root.ThreadGroups() {
-		// We want each tg's usage including reaped children.
-		cid := tg.Leader().ContainerID()
-		stats := tg.CPUStats()
-		stats.Accumulate(tg.JoinedChildCPUStats())
-		cusage[cid] += uint64(stats.UserTime.Nanoseconds()) + uint64(stats.SysTime.Nanoseconds())
-	}
-	return cusage
+	return kr.ContainerCPUUsage()
 }
 
 // unpackFiles unpacks the file descriptor map and, if applicable, the file
