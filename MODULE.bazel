@@ -65,6 +65,9 @@ single_version_override(
     patches = [
         "//tools:rules_cgo.patch",
         "//tools:rules_go_export.patch",
+        # Instrument the Go sources that protobuf rules generate, which
+        # rules_go otherwise leaves out of coverage.
+        "//tools:rules_go_coverage.patch",
     ],
     version = "0.66.0",
 )

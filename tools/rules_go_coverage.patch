@@ -1,0 +1,27 @@
+# Apply each library's coverage selection to its own generated Go sources,
+# including protobufs. Embedded libraries retain their separate coverage
+# selection when their GoInfo is merged.
+
+diff --git a/go/private/context.bzl b/go/private/context.bzl
+--- a/go/private/context.bzl
++++ b/go/private/context.bzl
+@@ -421,7 +421,7 @@
+     #TODO: stop collapsing a depset in this line...
+     attr_srcs = [f for t in getattr(attr, "srcs", []) for f in as_iterable(t.files)]
+     srcs = attr_srcs + generated_srcs
+-    cover_srcs = attr_srcs if coverage_instrumented else []
++    cover_srcs = srcs if coverage_instrumented else []
+     if go.coverage_enabled:
+         cover_srcs = cover_srcs + _generated_cover_srcs
+     embedsrcs = [f for t in getattr(attr, "embedsrcs", []) for f in as_iterable(t.files)]
+diff --git a/proto/def.bzl b/proto/def.bzl
+--- a/proto/def.bzl
++++ b/proto/def.bzl
+@@ -167,7 +167,6 @@
+         ctx.attr,
+         resolver = _proto_library_to_source,
+         generated_srcs = go_srcs,
+-        coverage_instrumented = False,
+     )
+     providers = [go_info]
+     output_groups = {
