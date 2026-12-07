@@ -46,9 +46,11 @@ go_library(
     srcs = [
         "dentry.go",
         "dentry_list.go",
+        "directory.go",
         "ext4.go",
         "fstree.go",
         "inode.go",
+        "inode_ops.go",
         "inode_refs.go",
         "mappable.go",
         "save_restore.go",
