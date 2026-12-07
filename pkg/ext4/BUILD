@@ -15,6 +15,7 @@ go_library(
         "ext4.go",
         "extent_layout.go",
         "extent_read.go",
+        "extent_write.go",
         "format.go",
         "fs.go",
         "inode_layout.go",
