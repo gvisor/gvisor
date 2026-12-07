@@ -28,6 +28,7 @@ go_library(
         "orphan.go",
         "superblock.go",
         "tx.go",
+        "xattr.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/ext4",
     visibility = ["//visibility:public"],
@@ -44,7 +45,10 @@ go_test(
     name = "ext4_test",
     size = "small",
     srcs = [
+        "bench_test.go",
+        "ext4_test.go",
         "format_test.go",
+        "jbd2_test.go",
         "read_test.go",
         "superblock_test.go",
     ],
