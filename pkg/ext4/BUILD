@@ -12,6 +12,7 @@ go_library(
         "bufcache.go",
         "checksum.go",
         "device.go",
+        "dir.go",
         "ext4.go",
         "extent_layout.go",
         "extent_read.go",
