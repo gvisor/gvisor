@@ -21,6 +21,7 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -648,6 +649,26 @@ type Endpoint struct {
 	//
 	// +checklocks:mu
 	pmtud tcpip.PMTUDStrategy
+
+	// authKeys has the keys that socket options set on the endpoint, to
+	// authenticate segments. The value that it points to is immutable.
+	authKeys atomic.Pointer[authKeys] `state:".(*authKeys)"`
+
+	// md5 signs and checks the segments of a connection that has a TCP MD5
+	// key. It is nil for other connections.
+	//
+	// +checklocks:mu
+	md5 *md5Signer
+
+	// ao is the TCP-AO state of a connection that has TCP-AO keys. It is
+	// nil for other connections.
+	//
+	// +checklocks:mu
+	ao *aoConn
+
+	// aoEstablished is true when the handshake of a connection that has
+	// TCP-AO keys is complete.
+	aoEstablished atomicbitops.Bool
 
 	// terminateAtRestore indicates whether the endpoint must be terminated
 	// upon restore. This applies specifically when the snapshots are taken
@@ -2170,6 +2191,18 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 		e.deferAccept = time.Duration(*v)
 		e.UnlockUser()
 
+	case *tcpip.TCPMD5SigOption:
+		return e.setMD5Sig(v)
+
+	case *tcpip.TCPAOAddKeyOption:
+		return e.addAOKey(v)
+
+	case *tcpip.TCPAODelKeyOption:
+		return e.delAOKey(v)
+
+	case *tcpip.TCPAORNextKeyOption:
+		return e.setAORNextKey(uint8(*v))
+
 	case *tcpip.SocketDetachFilterOption:
 		return nil
 
@@ -2353,6 +2386,20 @@ func (e *Endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 		e.LockUser()
 		*o = tcpip.TCPDeferAcceptOption(e.deferAccept)
 		e.UnlockUser()
+
+	case *tcpip.TCPAOCurrentKeyOption:
+		current, _, err := e.aoKeyIDs()
+		if err != nil {
+			return err
+		}
+		*o = tcpip.TCPAOCurrentKeyOption(current)
+
+	case *tcpip.TCPAORNextKeyOption:
+		_, rnext, err := e.aoKeyIDs()
+		if err != nil {
+			return err
+		}
+		*o = tcpip.TCPAORNextKeyOption(rnext)
 
 	case *tcpip.OriginalDestinationOption:
 		e.LockUser()
@@ -2645,6 +2692,10 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		e.boundNetProtos = e.boundNetProtos[:1]
 	}
 
+	if handshake {
+		// A restored connection has the keys that it was saved with.
+		e.setConnAuthLocked()
+	}
 	e.initGSO()
 
 	// Connect in the restore phase does not perform handshake. Restore its
@@ -3152,6 +3203,10 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 		}
 	}
 
+	if e.aoIgnoresError(transErr.Kind(), pkt.NetworkProtocolNumber) {
+		return
+	}
+
 	// TODO(gvisor.dev/issues/5270): Handle all transport errors.
 	switch transErr.Kind() {
 	case stack.PacketTooBigTransportError:
@@ -3378,7 +3433,7 @@ func (e *Endpoint) maybeEnableSACKPermitted(synOpts header.TCPSynOptions) {
 // +checklocks:e.mu
 func (e *Endpoint) maxOptionSize() (size int) {
 	var maxSackBlocks [header.TCPMaxSACKBlocks]header.SACKBlock
-	options := e.makeOptions(maxSackBlocks[:])
+	options := e.makeOptions(maxSackBlocks[:], e.authOptionLenLocked())
 	size = len(options)
 	putOptions(options)
 
@@ -3444,7 +3499,13 @@ func (e *Endpoint) initHostGSO() {
 	e.gso.MaxSize = e.route.GSOMaxSize()
 }
 
+// +checklocks:e.mu
 func (e *Endpoint) initGSO() {
+	if e.signedLocked() {
+		// Each segment has its own signature.
+		e.gso = stack.GSO{}
+		return
+	}
 	if e.route.HasHostGSOCapability() {
 		e.initHostGSO()
 	} else if e.route.HasGVisorGSOCapability() {

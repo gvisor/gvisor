@@ -139,6 +139,19 @@ func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *st
 	return s, nil
 }
 
+// tcpHeader returns the TCP header of a received segment, with its options.
+//
+// s.options is a slice of the packet that the segment was made from, and
+// s.pkt is a clone of that packet. Getting a header from s.pkt can copy the
+// clone to memory of its own, and the memory of the original packet is free
+// for reuse when the original is released. tcpHeader thus also sets s.options
+// to the options in the header that it returns.
+func (s *segment) tcpHeader() header.TCP {
+	hdr := header.TCP(s.pkt.TransportHeader().Slice())
+	s.options = hdr[header.TCPMinimumSize:]
+	return hdr
+}
+
 func newOutgoingSegment(id stack.TransportEndpointID, clock tcpip.Clock, buf buffer.Buffer, mark uint32) *segment {
 	s := newSegment()
 	s.id = id
