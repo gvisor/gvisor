@@ -533,6 +533,100 @@ func TestMalformedStructuresNoPanic(t *testing.T) {
 	}
 }
 
+func TestHTreeIndexedDirectory(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 64*1024*1024)
+	img := openImageFile(t, imgPath, false)
+
+	now := time.Now().Truncate(time.Second)
+	dir, _, err := img.CreateDir(ext4abi.RootIno, "htree", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	parent2, _, err := img.CreateDir(ext4abi.RootIno, "dest", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir(dest): %v", err)
+	}
+
+	// 1,200 files promotes linear -> HTree and exercises many leaf splits.
+	const total = 1200
+	inodes := make(map[string]uint32, total)
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("entry-%05d-htree-name", i)
+		fi, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now)
+		if err != nil {
+			t.Fatalf("CreateRegularFile(%s): %v", name, err)
+		}
+		inodes[name] = fi.Ino
+	}
+
+	// Verify EXT4_INDEX_FL was set on dir.
+	di, err := img.ReadInode(dir.Ino)
+	if err != nil {
+		t.Fatalf("ReadInode(htree): %v", err)
+	}
+	if di.Flags&ext4abi.InodeIndexFl == 0 {
+		t.Fatalf("expected EXT4_INDEX_FL set on 1200-entry dir")
+	}
+
+	// Verify O(log N) lookup of every entry plus "." and "..".
+	if dot, err := img.Lookup(dir.Ino, "."); err != nil || dot.Ino != dir.Ino {
+		t.Fatalf("Lookup(.) = %+v, err=%v", dot, err)
+	}
+	if dotdot, err := img.Lookup(dir.Ino, ".."); err != nil || dotdot.Ino != ext4abi.RootIno {
+		t.Fatalf("Lookup(..) = %+v, err=%v", dotdot, err)
+	}
+	for name, wantIno := range inodes {
+		ent, err := img.Lookup(dir.Ino, name)
+		if err != nil || ent.Ino != wantIno {
+			t.Fatalf("Lookup(%s) = (%+v, %v), want ino=%d", name, ent, err, wantIno)
+		}
+	}
+
+	// Rename an entry inside the HTree dir and move the HTree dir itself across
+	// parents (updating ".." in dx_root and re-stamping dx_tail checksum).
+	if _, _, err := img.Rename(dir.Ino, "entry-00010-htree-name", dir.Ino, "renamed-00010", true, now); err != nil {
+		t.Fatalf("Rename within HTree dir: %v", err)
+	}
+	if _, _, err := img.Rename(ext4abi.RootIno, "htree", parent2.Ino, "htree_moved", true, now); err != nil {
+		t.Fatalf("Rename HTree dir across parents: %v", err)
+	}
+	if dotdot, err := img.Lookup(dir.Ino, ".."); err != nil || dotdot.Ino != parent2.Ino {
+		t.Fatalf("post-move Lookup(..) = %+v, err=%v, want %d", dotdot, err, parent2.Ino)
+	}
+
+	// Unlink half the entries, then insert 300 replacements.
+	for i := 0; i < total; i += 2 {
+		if i == 10 {
+			continue
+		}
+		name := fmt.Sprintf("entry-%05d-htree-name", i)
+		if _, _, _, err := img.Unlink(dir.Ino, name, true, now); err != nil {
+			t.Fatalf("Unlink(%s): %v", name, err)
+		}
+	}
+	for i := 0; i < 300; i++ {
+		name := fmt.Sprintf("replacement-%05d", i)
+		if _, _, err := img.CreateRegularFile(dir.Ino, name, 0644, 0, 0, now); err != nil {
+			t.Fatalf("CreateRegularFile(%s): %v", name, err)
+		}
+	}
+
+	// Verify ReadDir sees exact live entry count (+ "." and "..").
+	entries, err := img.ReadDir(dir.Ino)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	wantCount := (total - (total/2 - 1)) + 300 + 2
+	if len(entries) != wantCount {
+		t.Fatalf("ReadDir len = %d, want %d", len(entries), wantCount)
+	}
+
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
 func TestArbitraryDepthExtentBTreeAndTruncate(t *testing.T) {
 	imgPath := makePureGoExt4Image(t, 64*1024*1024)
 	img := openImageFile(t, imgPath, false)
@@ -938,4 +1032,248 @@ func setupUnwrittenExtentLocked(img *Image, ino uint32, blocks uint32, bs uint64
 	di.AddFSBlocks(uint64(blocks)+addedMeta, img.sb.BlockSize)
 	di.Size = uint64(blocks) * bs
 	return img.writeInodeLocked(di)
+}
+
+func TestHTreeTwoLevelPromotion(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 128*1024*1024)
+	f, err := os.OpenFile(imgPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	dev, err := NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		t.Fatalf("NewFileDevice: %v", err)
+	}
+	img, err := OpenWithOptions(dev, OpenOptions{
+		CommitMode: CommitModeBatched,
+		SyncMode:   SyncModeNoFsync,
+	})
+	if err != nil {
+		dev.Close()
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	dir, _, err := img.CreateDir(ext4abi.RootIno, "twolevel", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	// Use 240-byte filenames (16 entries/4KiB leaf) so ~6,500 hard links to a
+	// single target exceed dx_root's 507-leaf cap and promote indirect_levels 0->1.
+	target, _, err := img.CreateRegularFile(ext4abi.RootIno, "target", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile: %v", err)
+	}
+	pad := strings.Repeat("p", 230)
+	const total = 6500
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("e%05d_%s", i, pad)
+		if _, _, err := img.Link(dir.Ino, name, target.Ino, now); err != nil {
+			t.Fatalf("Link(%d): %v", i, err)
+		}
+	}
+
+	// Verify indirect_levels == 1 in dx_root block 0.
+	img.mu.Lock()
+	di, err := img.readInodeLocked(dir.Ino)
+	if err != nil {
+		img.mu.Unlock()
+		t.Fatalf("readInodeLocked: %v", err)
+	}
+	_, _, indirect, _, err := img.dxProbeLocked(di, fmt.Sprintf("e%05d_%s", total-1, pad))
+	img.mu.Unlock()
+	if err != nil {
+		t.Fatalf("dxProbeLocked: %v", err)
+	}
+	if indirect != 1 {
+		t.Fatalf("expected 2-level HTree (indirect_levels=1), got %d", indirect)
+	}
+
+	// Spot-check lookups across the 2-level tree and unlink a few entries.
+	for _, idx := range []int{0, 1, 1234, 3456, 5678, total - 1} {
+		name := fmt.Sprintf("e%05d_%s", idx, pad)
+		ent, err := img.Lookup(dir.Ino, name)
+		if err != nil || ent.Ino != target.Ino {
+			t.Fatalf("Lookup(%d) = (%+v, %v), want ino=%d", idx, ent, err, target.Ino)
+		}
+	}
+	if _, _, _, err := img.Unlink(dir.Ino, fmt.Sprintf("e%05d_%s", 3456, pad), false, now); err != nil {
+		t.Fatalf("Unlink in 2-level HTree: %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
+func TestHTreeCollisionChainAndMalformedGuards(t *testing.T) {
+	imgPath := makePureGoExt4Image(t, 16*1024*1024)
+	img := openImageFile(t, imgPath, false)
+
+	now := time.Now().Truncate(time.Second)
+	dir, _, err := img.CreateDir(ext4abi.RootIno, "coll", 0755, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateDir: %v", err)
+	}
+	f1, _, err := img.CreateRegularFile(ext4abi.RootIno, "t1", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(t1): %v", err)
+	}
+	f2, _, err := img.CreateRegularFile(ext4abi.RootIno, "t2", 0644, 0, 0, now)
+	if err != nil {
+		t.Fatalf("CreateRegularFile(t2): %v", err)
+	}
+
+	// Build a valid 2-leaf HTree with a continuation bit (hash|1) on leaf 2
+	// where highName lives in the continuation leaf and lowName in leaf 1, then
+	// exercise lookup, update (Rename), and remove across the collision chain.
+	img.lockForMutation(true)
+	tx, err := img.beginOpTxLocked()
+	if err != nil {
+		img.mu.Unlock()
+		t.Fatalf("beginOpTxLocked: %v", err)
+	}
+	lowName, highName, setupErr := setupHTreeCollisionLocked(img, dir.Ino, ext4abi.RootIno, f1.Ino, f2.Ino, now)
+	if err := img.finishOpTxAndUnlock(tx, setupErr); err != nil {
+		t.Fatalf("setupHTreeCollisionLocked: %v", err)
+	}
+
+	ent, err := img.Lookup(dir.Ino, highName)
+	if err != nil || ent.Ino != f2.Ino {
+		t.Fatalf("Lookup(%s) across collision chain = (%+v, %v), want ino=%d", highName, ent, err, f2.Ino)
+	}
+	// Replace highName with lowName via Rename to exercise htreeUpdateEntryLocked on continuation leaf.
+	if _, _, err := img.Rename(dir.Ino, lowName, dir.Ino, highName, false, now); err != nil {
+		t.Fatalf("Rename across collision chain: %v", err)
+	}
+	ent, err = img.Lookup(dir.Ino, highName)
+	if err != nil || ent.Ino != f1.Ino {
+		t.Fatalf("post-rename Lookup(%s) = (%+v, %v), want ino=%d", highName, ent, err, f1.Ino)
+	}
+	if _, _, _, err := img.Unlink(dir.Ino, highName, false, now); err != nil {
+		t.Fatalf("Unlink(%s) across collision chain: %v", highName, err)
+	}
+
+	// Verify malformed extent header (eh_max > capacity or eh_max == 0) is rejected.
+	badExt := make([]byte, 60)
+	le := binary.LittleEndian
+	le.PutUint16(badExt[0:], ext4abi.ExtentMagic)
+	le.PutUint16(badExt[2:], 1)
+	le.PutUint16(badExt[4:], 10) // exceeds 60-byte inode block capacity
+	if _, err := parseExtentHeader(badExt); err == nil {
+		t.Fatalf("expected error for eh_max exceeding buffer capacity")
+	}
+	le.PutUint16(badExt[2:], 0)
+	le.PutUint16(badExt[4:], 0) // eh_max == 0
+	if _, err := parseExtentHeader(badExt); err == nil {
+		t.Fatalf("expected error for eh_max == 0")
+	}
+
+	// Verify malformed dx_countlimit (limit == 1) is rejected without panic.
+	badDX := make([]byte, img.BlockSize())
+	le.PutUint16(badDX[ext4abi.DXRootOff:], 1)   // limit == 1 (< 2)
+	le.PutUint16(badDX[ext4abi.DXRootOff+2:], 1) // count == 1
+	diDir, err := img.ReadInode(dir.Ino)
+	if err != nil {
+		t.Fatalf("ReadInode: %v", err)
+	}
+	sb := img.SuperBlock()
+	if _, _, err := dxVerifyHeader(&sb, diDir, badDX, ext4abi.DXRootOff); err == nil {
+		t.Fatalf("expected error for dx_countlimit.limit == 1")
+	}
+
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	runE2fsckOptional(t, imgPath)
+}
+
+// +checklocks:img.mu
+func setupHTreeCollisionLocked(img *Image, dirIno, parentIno, ino1, ino2 uint32, now time.Time) (lowName, highName string, err error) {
+	dir, err := img.readInodeLocked(dirIno)
+	if err != nil {
+		return "", "", err
+	}
+	d1, err := img.readInodeLocked(ino1)
+	if err != nil {
+		return "", "", err
+	}
+	d2, err := img.readInodeLocked(ino2)
+	if err != nil {
+		return "", "", err
+	}
+	bs := int(img.sb.BlockSize)
+	hAlpha, _, err := dirHash("alpha", ext4abi.DXHashHalfMD4, img.sb.HashSeed, img.sb.Flags)
+	if err != nil {
+		return "", "", err
+	}
+	hBeta, _, err := dirHash("beta", ext4abi.DXHashHalfMD4, img.sb.HashSeed, img.sb.Flags)
+	if err != nil {
+		return "", "", err
+	}
+	lowName, highName = "alpha", "beta"
+	hHigh := hBeta
+	if hAlpha > hBeta {
+		lowName, highName = "beta", "alpha"
+		hHigh = hAlpha
+	}
+	p0, ok, err := img.lookupBlockLocked(dir, 0)
+	if err != nil || !ok {
+		return "", "", fmt.Errorf("lookup block 0: ok=%v err=%v", ok, err)
+	}
+	p1, err := img.ensureBlockLocked(dir, 1, true)
+	if err != nil {
+		return "", "", err
+	}
+	p2, err := img.ensureBlockLocked(dir, 2, true)
+	if err != nil {
+		return "", "", err
+	}
+	leaf1, err := img.packDirEntries(dir, []rawDirEntry{{ino: ino1, name: lowName, fileType: ext4abi.FTRegFile}})
+	if err != nil {
+		return "", "", err
+	}
+	leaf2, err := img.packDirEntries(dir, []rawDirEntry{{ino: ino2, name: highName, fileType: ext4abi.FTRegFile}})
+	if err != nil {
+		return "", "", err
+	}
+	if err := img.writeMetaBlockLocked(p1, leaf1); err != nil {
+		return "", "", err
+	}
+	if err := img.writeMetaBlockLocked(p2, leaf2); err != nil {
+		return "", "", err
+	}
+
+	rootBuf := make([]byte, bs)
+	dotLen := dirEntryMinRecLen(1)
+	writeDirEntry(rootBuf[0:], dir.Ino, dotLen, ".", ext4abi.FTDir)
+	writeDirEntry(rootBuf[dotLen:], parentIno, bs-dotLen, "..", ext4abi.FTDir)
+	rootBuf[ext4abi.DXRootInfoOff+4] = ext4abi.DXHashHalfMD4
+	rootBuf[ext4abi.DXRootInfoOff+5] = 8
+	rootBuf[ext4abi.DXRootInfoOff+6] = 0
+	rootLimit := dxMaxEntries(bs, ext4abi.DXRootOff, img.sb.HasMetadataCsum())
+	dxWriteEntries(img.sb, dir, rootBuf, ext4abi.DXRootOff, rootLimit, []dxEntry{
+		{hash: 0, block: 1},
+		{hash: hHigh | 1, block: 2},
+	})
+	if err := img.writeMetaBlockLocked(p0, rootBuf); err != nil {
+		return "", "", err
+	}
+	d1.LinksCount++
+	if err := img.writeInodeLocked(d1); err != nil {
+		return "", "", err
+	}
+	d2.LinksCount++
+	if err := img.writeInodeLocked(d2); err != nil {
+		return "", "", err
+	}
+	dir.Flags |= ext4abi.InodeIndexFl
+	dir.Size = uint64(3 * bs)
+	dir.Mtime = now
+	dir.Ctime = now
+	if err := img.writeInodeLocked(dir); err != nil {
+		return "", "", err
+	}
+	return lowName, highName, nil
 }
