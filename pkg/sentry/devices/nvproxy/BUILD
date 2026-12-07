@@ -51,6 +51,7 @@ go_library(
         "frontend_mmap_unsafe.go",
         "frontend_unsafe.go",
         "handlers.go",
+        "nvcaps.go",
         "nvproxy.go",
         "nvproxy_unsafe.go",
         "object.go",
@@ -105,14 +106,19 @@ go_library(
 
 go_test(
     name = "nvproxy_test",
-    srcs = ["nvproxy_test.go"],
+    srcs = [
+        "nvcaps_test.go",
+        "nvproxy_test.go",
+    ],
     embed = [":nvproxy"],
     deps = [
         "//pkg/abi/nvgpu",
         "//pkg/context",
+        "//pkg/errors/linuxerr",
         "//pkg/log",
         "//pkg/seccomp",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/vfs",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

@@ -2803,6 +2803,16 @@ func (k *Kernel) cleanupDevGofers() {
 	k.devGofers = nil
 }
 
+// ExcludeSave calls f with k.extMu held, so that no call to SaveTo is in
+// progress while f runs. f must not call a method of k that takes k.extMu.
+//
+// +checklocksexclude:k.extMu
+func (k *Kernel) ExcludeSave(f func()) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	f()
+}
+
 // RegisterContainerName registers a container name for a given container ID.
 func (k *Kernel) RegisterContainerName(cid, containerName string) {
 	k.extMu.Lock()

@@ -90,6 +90,8 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		capsEnabled:            opts.DriverCaps,
 		useDevGofer:            opts.UseDevGofer,
 		procDriverNvidiaParams: opts.HostSettings.ProcDriverNvidiaParams,
+		nvcaps:                 make(map[uint32]nvconf.NVCap),
+		containerNVCaps:        make(map[string]map[string]struct{}),
 		frontendFDs:            make(map[*frontendFD]struct{}),
 		clients:                make(map[nvgpu.Handle]*rootClient),
 	}
@@ -141,15 +143,17 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		nvp.devInfo.HaveUVMTools = true
 	}
 
+	// RegisterNVCaps registers the devices of nvcaps after Register returns,
+	// so their major number is always allocated.
+	capsDevMajor, err := vfsObj.GetDynamicCharDevMajor()
+	if err != nil {
+		return nil, fmt.Errorf("allocating device major number for nvidia-caps: %w", err)
+	}
+	nvp.devInfo.CapsDevMajor = capsDevMajor
 	if opts.DriverCaps&nvconf.CapFabricIMEXManagement != 0 {
 		if !opts.HostSettings.HaveFabricIMEXManagement {
 			return nil, fmt.Errorf("driver capability %s is enabled, but fabric-imex-mgmt device minor number is unavailable", nvconf.CapFabricIMEXManagement)
 		}
-		capsDevMajor, err := vfsObj.GetDynamicCharDevMajor()
-		if err != nil {
-			return nil, fmt.Errorf("allocating device major number for nvidia-caps: %w", err)
-		}
-		nvp.devInfo.CapsDevMajor = capsDevMajor
 		if err := vfsObj.RegisterDevice(vfs.CharDevice, capsDevMajor, opts.HostSettings.FabricIMEXManagementDevMinor, &openOnlyDevice{
 			nvp:     nvp,
 			relpath: fmt.Sprintf("nvidia-caps/nvidia-cap%d", opts.HostSettings.FabricIMEXManagementDevMinor),
@@ -199,8 +203,8 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 //
 // +stateify savable
 type DeviceInfo struct {
-	// CapsDevMajor is nvidia-caps' device major number. If CapsDevMajor is 0,
-	// nvidia-caps is not enabled.
+	// CapsDevMajor is nvidia-caps' device major number. It might not match
+	// the host's value.
 	CapsDevMajor uint32
 
 	// If HaveFabricIMEXManagement is true, FabricIMEXManagementDevMinor is the
@@ -248,6 +252,26 @@ type nvproxy struct {
 	procDriverNvidiaParams string
 	devInfo                DeviceInfo
 	regularDevs            [nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1]*frontendDevice
+
+	// nvcapsMu protects nvcaps.
+	nvcapsMu sync.RWMutex `state:"nosave"`
+
+	// nvcaps are the nvcaps whose devices are registered, keyed by
+	// their device minor number.
+	//
+	// +checklocks:nvcapsMu
+	nvcaps map[uint32]nvconf.NVCap
+
+	// containerNVCapsMu protects containerNVCaps. Opening a device takes
+	// it: it must not be held while calling into the VFS. It may be taken
+	// with nvcapsMu held.
+	containerNVCapsMu sync.RWMutex `state:"nosave"`
+
+	// containerNVCaps are the paths of the nvcaps that each container has,
+	// keyed by the container's name.
+	//
+	// +checklocks:containerNVCapsMu
+	containerNVCaps map[string]map[string]struct{}
 
 	fdsMu       fdsMutex `state:"nosave"`
 	frontendFDs map[*frontendFD]struct{}
@@ -311,6 +335,11 @@ type hasCtrlInfoListPtr[T any] interface {
 type hasPOsEventPtr[T any] interface {
 	marshalPtr[T]
 	nvgpu.HasPOsEvent
+}
+
+type hasCapDescriptorPtr[T any] interface {
+	marshalPtr[T]
+	nvgpu.HasCapDescriptor
 }
 
 // NvidiaDeviceFD is an interface that should be implemented by all

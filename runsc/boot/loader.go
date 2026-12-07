@@ -1882,6 +1882,26 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		nvproxyDevInfo:     l.root.nvproxyDevInfo,
 		rootfsUpperTarFD:   rootfsUpperTarFD,
 	}
+	if specutils.NVProxyEnabled(spec, conf) && info.nvproxyDevInfo != nil {
+		// The nvcaps of a subcontainer are not known when the sandbox
+		// starts, so they are registered now.
+		nvcaps, err := nvidiaNVCaps(spec, info.nvidiaHostSettings.NVCaps)
+		if err != nil {
+			return fmt.Errorf("NVIDIA nvcaps: %w", err)
+		}
+		// A checkpoint saves the nvcaps and the devices.
+		l.k.ExcludeSave(func() {
+			err = nvproxy.RegisterNVCaps(l.k.VFS(), containerName, nvcaps)
+		})
+		if err != nil {
+			return fmt.Errorf("registering nvcaps: %w", err)
+		}
+		cu.Add(func() {
+			l.k.ExcludeSave(func() {
+				nvproxy.UnregisterContainerNVCaps(l.k.VFS(), containerName)
+			})
+		})
+	}
 	var err error
 	info.procArgs, err = createProcessArgs(cid, spec, conf, creds, l.k, pidns)
 	if err != nil {
@@ -3138,6 +3158,10 @@ func (l *Loader) unregisterContainerLocked(cid string) {
 	if l.containerIDs[containerName] == cid {
 		delete(l.containerIDs, containerName)
 		delete(l.containerSpecs, containerName)
+		// A checkpoint saves the nvcaps.
+		l.k.ExcludeSave(func() {
+			nvproxy.UnregisterContainerNVCaps(l.k.VFS(), containerName)
+		})
 	}
 }
 
