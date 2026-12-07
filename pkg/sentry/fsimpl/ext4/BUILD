@@ -49,6 +49,7 @@ go_library(
         "directory.go",
         "ext4.go",
         "filesystem.go",
+        "filesystem_write.go",
         "fstree.go",
         "inode.go",
         "inode_ops.go",
@@ -89,7 +90,10 @@ go_test(
     name = "ext4_test",
     size = "small",
     srcs = [
+        "bench_test.go",
+        "ext4_test.go",
         "mount_ro_test.go",
+        "overlay_test.go",
     ],
     embed = [":ext4"],
     deps = [
