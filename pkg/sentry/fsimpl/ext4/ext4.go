@@ -31,12 +31,16 @@
 package ext4
 
 import (
+	"os"
+	"strconv"
 	"time"
 
+	"golang.org/x/sys/unix"
 	ext4abi "gvisor.dev/gvisor/pkg/abi/ext4"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -48,6 +52,18 @@ import (
 
 // Name is the filesystem type name registered with VFS.
 const Name = "ext4"
+
+const (
+	moptImageFD          = "ifd"
+	moptRO               = "ro"
+	moptCommit           = "commit"
+	moptSync             = "sync"
+	moptPageCachePgs     = "page_cache_pages"
+	moptDentryCacheSize  = "dentry_cache_size"
+
+	defaultMaxCachedPages    = 16384 // 64 MiB at 4 KiB page size
+	defaultMaxCachedDentries = 4096
+)
 
 // FilesystemOpts may be passed by value as vfs.GetFilesystemOptions.InternalData
 // to FilesystemType.GetFilesystem.
@@ -61,6 +77,204 @@ type FilesystemOpts struct {
 }
 
 // FilesystemType implements vfs.FilesystemType.
+//
+// +stateify savable
+type FilesystemType struct{}
+
+// Name implements vfs.FilesystemType.Name.
+func (FilesystemType) Name() string { return Name }
+
+// Release implements vfs.FilesystemType.Release.
+func (FilesystemType) Release(ctx context.Context) {}
+
+type mountCleanup struct {
+	ctx      context.Context
+	ifd      int
+	fdOwned  bool
+	image    *ext4.Image
+	vfsfs    *vfs.Filesystem
+	released bool
+}
+
+func (c *mountCleanup) clean() {
+	if c.released {
+		return
+	}
+	if c.vfsfs != nil {
+		c.vfsfs.DecRef(c.ctx)
+		return
+	}
+	if c.image != nil {
+		_ = c.image.Close()
+		return
+	}
+	if c.fdOwned {
+		_ = unix.Close(c.ifd)
+	}
+}
+
+// GetFilesystem implements vfs.FilesystemType.GetFilesystem.
+func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	if !opts.InternalMount {
+		return nil, nil, linuxerr.EPERM
+	}
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	if mf == nil {
+		ctx.Warningf("ext4.GetFilesystem: context has no MemoryFile")
+		return nil, nil, linuxerr.EINVAL
+	}
+
+	mopts := vfs.GenericParseMountOptions(opts.Data)
+
+	ifdStr, ok := mopts[moptImageFD]
+	if !ok {
+		ctx.Warningf("ext4.GetFilesystem: missing %s=<fd> mount option", moptImageFD)
+		return nil, nil, linuxerr.EINVAL
+	}
+	delete(mopts, moptImageFD)
+	ifd, err := strconv.Atoi(ifdStr)
+	if err != nil || ifd < 0 {
+		ctx.Warningf("ext4.GetFilesystem: invalid %s=%q", moptImageFD, ifdStr)
+		return nil, nil, linuxerr.EINVAL
+	}
+
+	mc := mountCleanup{ctx: ctx, ifd: ifd, fdOwned: true}
+	defer mc.clean()
+
+	readOnly := false
+	if _, ok := mopts[moptRO]; ok {
+		readOnly = true
+		delete(mopts, moptRO)
+	}
+	commitMode := ext4.CommitModePerOp
+	if v, ok := mopts[moptCommit]; ok {
+		delete(mopts, moptCommit)
+		switch v {
+		case "perop":
+			commitMode = ext4.CommitModePerOp
+		case "batched":
+			commitMode = ext4.CommitModeBatched
+		default:
+			ctx.Warningf("ext4.GetFilesystem: invalid %s=%q", moptCommit, v)
+			return nil, nil, linuxerr.EINVAL
+		}
+	}
+	syncMode := ext4.SyncModeNoFsync
+	if v, ok := mopts[moptSync]; ok {
+		delete(mopts, moptSync)
+		switch v {
+		case "nofsync":
+			syncMode = ext4.SyncModeNoFsync
+		case "fsync":
+			syncMode = ext4.SyncModeFsync
+		default:
+			ctx.Warningf("ext4.GetFilesystem: invalid %s=%q", moptSync, v)
+			return nil, nil, linuxerr.EINVAL
+		}
+	}
+
+	maxCachedPages := uint64(defaultMaxCachedPages)
+	if v, ok := mopts[moptPageCachePgs]; ok {
+		delete(mopts, moptPageCachePgs)
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || n == 0 {
+			ctx.Warningf("ext4.GetFilesystem: invalid %s=%q", moptPageCachePgs, v)
+			return nil, nil, linuxerr.EINVAL
+		}
+		maxCachedPages = n
+	}
+
+	maxCachedDentries := uint64(defaultMaxCachedDentries)
+	if v, ok := mopts[moptDentryCacheSize]; ok {
+		delete(mopts, moptDentryCacheSize)
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || n == 0 {
+			ctx.Warningf("ext4.GetFilesystem: invalid %s=%q", moptDentryCacheSize, v)
+			return nil, nil, linuxerr.EINVAL
+		}
+		maxCachedDentries = n
+	}
+
+	var iopts FilesystemOpts
+	if opts.InternalData != nil {
+		if d, ok := opts.InternalData.(FilesystemOpts); ok {
+			iopts = d
+		} else {
+			ctx.Warningf("ext4.GetFilesystem: invalid InternalData type %T", opts.InternalData)
+			return nil, nil, linuxerr.EINVAL
+		}
+	}
+
+	if len(mopts) != 0 {
+		ctx.Warningf("ext4.GetFilesystem: unknown mount options: %v", mopts)
+		return nil, nil, linuxerr.EINVAL
+	}
+
+	f := os.NewFile(uintptr(ifd), "ext4 image")
+	mc.fdOwned = false // os.File now owns ifd
+	dev, err := ext4.NewFileDevice(f)
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	var commitInterval time.Duration
+	if commitMode == ext4.CommitModeBatched {
+		commitInterval = 100 * time.Millisecond
+	}
+	image, err := ext4.OpenWithOptions(dev, ext4.OpenOptions{
+		ReadOnly:       readOnly,
+		CommitMode:     commitMode,
+		SyncMode:       syncMode,
+		CommitInterval: commitInterval,
+	})
+	if err != nil {
+		dev.Close()
+		return nil, nil, err
+	}
+	mc.image = image
+
+	devMinor, err := vfsObj.GetAnonBlockDevMinor()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	fs := &filesystem{
+		mf:                mf,
+		clock:             ktime.RealtimeClockFromContext(ctx),
+		devMinor:          devMinor,
+		mopts:             opts.Data,
+		iopts:             iopts,
+		sbUUID:            image.SuperBlock().UUID,
+		readOnly:          readOnly,
+		commitMode:        int(commitMode),
+		syncMode:          int(syncMode),
+		commitIntervalNS:  int64(commitInterval),
+		maxCachedPages:    maxCachedPages,
+		maxCachedDentries: maxCachedDentries,
+		image:             image,
+		inodes:            make(map[uint32]*inode),
+		dying:             make(map[uint32]struct{}),
+	}
+	fs.teardownCond.L = &fs.mu
+	fs.vfsfs.Init(vfsObj, &fstype, fs)
+	mc.vfsfs = &fs.vfsfs
+	mc.image = nil
+
+	fs.mu.Lock()
+	rootInode, err := fs.getOrLoadInodeLocked(ext4abi.RootIno)
+	if err != nil {
+		fs.mu.Unlock()
+		return nil, nil, err
+	}
+	root := fs.newDentry(rootInode)
+	// Hold one reference for fs itself and return one to the caller.
+	root.IncRef()
+	fs.root = root
+	fs.mu.Unlock()
+
+	mc.released = true
+	return &fs.vfsfs, &root.vfsd, nil
+}
 
 // filesystem implements vfs.FilesystemImpl.
 //
@@ -122,6 +336,43 @@ func (fs *filesystem) now() time.Time {
 	return time.Now()
 }
 
+// Release implements vfs.FilesystemImpl.Release.
+func (fs *filesystem) Release(ctx context.Context) {
+	// Flush any dirty mapped pages across all live inodes before tearing down.
+	fs.mu.Lock()
+	liveInodes := make([]*inode, 0, len(fs.inodes))
+	for _, ino := range fs.inodes {
+		if ino.TryIncRef() {
+			liveInodes = append(liveInodes, ino)
+		}
+	}
+	fs.mu.Unlock()
+
+	for _, ino := range liveInodes {
+		if fs.image != nil && !fs.savedFrozen.Load() {
+			_ = ino.syncDirtyPages(ctx)
+		}
+		ino.DecRef(ctx)
+	}
+
+	// Tear down all cached dentries bottom-up.
+	if fs.root != nil {
+		fs.mu.Lock()
+		var toDecRef []*dentry
+		fs.detachSubtreeLocked(fs.root, &toDecRef)
+		fs.mu.Unlock()
+		for _, d := range toDecRef {
+			d.DecRef(ctx)
+		}
+		fs.root.DecRef(ctx)
+		fs.root = nil
+	}
+
+	if fs.image != nil {
+		_ = fs.image.Close()
+	}
+	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
+}
 
 func (fs *filesystem) statFS() linux.Statfs {
 	sb := fs.image.SuperBlock()
@@ -155,7 +406,7 @@ type fileDescription struct {
 }
 
 func (fd *fileDescription) filesystem() *filesystem {
-	return fd.dentry().inode.fs
+	return fd.vfsfd.Mount().Filesystem().Impl().(*filesystem)
 }
 
 func (fd *fileDescription) dentry() *dentry {
