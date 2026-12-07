@@ -23,6 +23,7 @@ go_library(
         "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
         "//pkg/cleanup",
+        "//pkg/ext4",
         "//pkg/log",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/hostmm",
@@ -130,6 +131,17 @@ go_test(
         "//runsc/boot/sentryapi",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+    ],
+)
+
+go_test(
+    name = "ext4_image_test",
+    size = "small",
+    srcs = ["ext4_image_test.go"],
+    embed = [":container"],
+    deps = [
+        "//pkg/ext4",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 

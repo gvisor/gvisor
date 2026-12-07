@@ -62,6 +62,7 @@ var (
 	fusefs             = flag.Bool("fusefs", false, "mounts a fusefs for /tmp")
 	fileAccess         = flag.String("file-access", "exclusive", "mounts root in exclusive or shared mode")
 	overlay            = flag.Bool("overlay", false, "wrap filesystem mounts with writable tmpfs overlay")
+	ext4Overlay        = flag.Bool("ext4-overlay", false, "wrap rootfs mount with a writable ext4 overlay upper layer")
 	container          = flag.Bool("container", false, "run tests in their own namespaces (user ns, network ns, etc), pretending to be root. Implicitly enabled if network=host, or if using network namespaces")
 	setupContainerPath = flag.String("setup-container", "", "path to setup_container binary (for use with --container)")
 	trace              = flag.Bool("trace", false, "enables all trace points")
@@ -376,7 +377,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		spec.Process.Env = append(spec.Process.Env, fmt.Sprintf("TEST_HOST_PTY_FD=%d", hostPTYGuestFD))
 	}
 
-	if *overlay {
+	if *overlay || *ext4Overlay {
 		for _, kv := range spec.Process.Env {
 			xmlPath, ok := strings.CutPrefix(kv, "XML_OUTPUT_FILE=")
 			if !ok || xmlPath == "" {
@@ -442,7 +443,10 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	} else {
 		args = append(args, "-net-raw")
 	}
-	if *overlay {
+	if *ext4Overlay {
+		ext4Image := filepath.Join(rootDir, "upper.ext4")
+		args = append(args, fmt.Sprintf("-overlay2=root:ext4=%s,size=512M", ext4Image))
+	} else if *overlay {
 		args = append(args, "-overlay2=all:dir=/tmp")
 	} else {
 		args = append(args, "-overlay2=none")
