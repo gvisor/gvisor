@@ -12,6 +12,7 @@ go_library(
         "device.go",
         "ext4.go",
         "extent_layout.go",
+        "format.go",
         "inode_layout.go",
         "jbd2_layout.go",
         "superblock.go",
@@ -30,6 +31,7 @@ go_test(
     name = "ext4_test",
     size = "small",
     srcs = [
+        "format_test.go",
         "superblock_test.go",
     ],
     embed = [":ext4"],
