@@ -1246,7 +1246,8 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 		}
 	case linux.S_IFIFO:
 		if d.inode.isSynthetic() {
-			return d.inode.pipe.Open(ctx, mnt, &d.vfsd, opts.Flags, &d.inode.locks)
+			fdMnt, fdDentry := opts.SpecialFileMountAndDentry(mnt, &d.vfsd)
+			return d.inode.pipe.Open(ctx, fdMnt, fdDentry, opts.Flags, &d.inode.locks)
 		}
 		if d.inode.fs.opts.disableFifoOpen {
 			logRejectedFifoOpenOnce.Do(func() {
@@ -1268,7 +1269,8 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 			emulate = rp.VirtualFilesystem().IsDeviceRegistered(vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor)
 		}
 		if emulate {
-			return rp.VirtualFilesystem().OpenDeviceSpecialFile(ctx, mnt, &d.vfsd, vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor, opts)
+			fdMnt, fdDentry := opts.SpecialFileMountAndDentry(mnt, &d.vfsd)
+			return rp.VirtualFilesystem().OpenDeviceSpecialFile(ctx, fdMnt, fdDentry, vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor, opts)
 		}
 	case linux.S_IFBLK:
 		// This should be unreachable: block devices are rejected at walk time

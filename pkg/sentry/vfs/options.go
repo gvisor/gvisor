@@ -160,6 +160,32 @@ type OpenOptions struct {
 	// on the file, that the file is a regular file, and that the mount doesn't
 	// have MS_NOEXEC set.
 	FileExec bool
+
+	// If SpecialFileVD is set and FilesystemImpl.OpenAt() opens a FIFO or a
+	// device special file, the returned FileDescription's mount and dentry
+	// are SpecialFileVD's instead of the opened file's. The opened file still
+	// determines everything else, such as permission checks and the pipe or
+	// device that backs the FileDescription. A filesystem that presents
+	// another filesystem's files as its own, such as overlay, sets
+	// SpecialFileVD to its own file when it opens the other filesystem's
+	// file, so that the open yields a single FileDescription that names its
+	// own file. FilesystemImpls that cannot do this for a file ignore
+	// SpecialFileVD; see OpenOptions.SpecialFileMountAndDentry.
+	//
+	// SpecialFileVD does not hold references; the caller of
+	// VirtualFilesystem.OpenAt() holds them while it runs.
+	SpecialFileVD VirtualDentry `state:"nosave"`
+}
+
+// SpecialFileMountAndDentry returns the mount and dentry that
+// FilesystemImpl.OpenAt() gives the FileDescription of a FIFO or device
+// special file that it opens at mnt and d: those of opts.SpecialFileVD if it
+// is set, and mnt and d otherwise.
+func (opts *OpenOptions) SpecialFileMountAndDentry(mnt *Mount, d *Dentry) (*Mount, *Dentry) {
+	if opts.SpecialFileVD.Ok() {
+		return opts.SpecialFileVD.mount, opts.SpecialFileVD.dentry
+	}
+	return mnt, d
 }
 
 // ReadOptions contains options to FileDescription.PRead(),
