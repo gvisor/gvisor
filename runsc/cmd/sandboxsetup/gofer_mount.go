@@ -625,8 +625,9 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 	nvproxyEnabled := specutils.NVProxyEnabled(spec, conf)
 	tpuproxyEnabled := specutils.TPUProxyEnabled(spec, conf)
 	rdmaproxyEnabled := specutils.RDMAEnabled(spec, conf)
+	nvcapMinors := specutils.NVCapDeviceMinorsAllowed(spec, conf)
 	for _, dev := range spec.Linux.Devices {
-		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
+		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) && !specutils.NVCapDeviceAllowed(dev.Path, nvcapMinors) {
 			continue
 		}
 		// The rootfs may contain symlinks at dev.Path; resolve them within

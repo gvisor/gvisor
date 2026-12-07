@@ -287,15 +287,16 @@ type restorer struct {
 func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
 	containerName := r.registerContainer(l, spec, cid)
 	info := &containerInfo{
-		cid:               cid,
-		containerName:     containerName,
-		conf:              conf,
-		spec:              spec,
-		stdioFDs:          stdioFDs,
-		goferFDs:          goferFDs,
-		devGoferFD:        devGoferFD,
-		goferFilestoreFDs: goferFilestoreFDs,
-		goferMountConfs:   goferMountConfs,
+		cid:                cid,
+		containerName:      containerName,
+		conf:               conf,
+		spec:               spec,
+		stdioFDs:           stdioFDs,
+		goferFDs:           goferFDs,
+		devGoferFD:         devGoferFD,
+		goferFilestoreFDs:  goferFilestoreFDs,
+		goferMountConfs:    goferMountConfs,
+		nvidiaHostSettings: l.root.nvidiaHostSettings,
 	}
 	return r.restoreContainerInfo(l, info)
 }

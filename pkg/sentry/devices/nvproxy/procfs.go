@@ -46,6 +46,11 @@ func ProcfsInfoFromVFS(vfsObj *vfs.VirtualFilesystem) *ProcfsInfo {
 	if nvp.devInfo.HaveMNCCManagement {
 		procfsInfo.StaticFiles["capabilities/mncc-mgmt"] = procfsCapability(nvp.devInfo.MNCCManagementDevMinor, 0o400)
 	}
+	nvp.nvcapsMu.RLock()
+	defer nvp.nvcapsMu.RUnlock()
+	for _, c := range nvp.nvcaps {
+		procfsInfo.StaticFiles["capabilities/"+c.path] = procfsCapability(c.minor, c.mode)
+	}
 	return procfsInfo
 }
 

@@ -17,6 +17,7 @@ package nvproxy
 import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -29,6 +30,10 @@ import (
 type openOnlyDevice struct {
 	nvp     *nvproxy
 	relpath string
+
+	// nvcapPath is the path of the nvcap that the device is of
+	// (nvconf.NVCap.Path), or empty if it is of none.
+	nvcapPath string
 }
 
 // Open implements vfs.Device.Open.
@@ -41,6 +46,11 @@ func (dev *openOnlyDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.D
 	if err != nil {
 		return nil, err
 	}
+	if dev.nvcapPath != "" && !dev.nvp.containerHasNVCap(fd.containerName, dev.nvcapPath) {
+		unix.Close(int(fd.hostFD))
+		ctx.Warningf("nvproxy: container %q does not have the nvcap %q", fd.containerName, dev.nvcapPath)
+		return nil, linuxerr.EPERM
+	}
 	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, vfsd, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
 		SpecialFile:       true,
@@ -52,6 +62,8 @@ func (dev *openOnlyDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.D
 }
 
 // openOnlyFD implements vfs.FileDescriptionImpl for openOnlyDevice.
+//
+// +stateify savable
 type openOnlyFD struct {
 	vfsfd vfs.FileDescription
 	vfs.FileDescriptionDefaultImpl

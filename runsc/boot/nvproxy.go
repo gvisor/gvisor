@@ -76,6 +76,11 @@ func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
 
 // +checklocks:l.mu
 func (r *restorer) prepareNvproxyRestoreContextLocked(ctx context.Context, l *Loader) (context.Context, error) {
+	containerNVCaps, err := r.restoredContainerNVCaps()
+	if err != nil {
+		return ctx, err
+	}
+	ctx = context.WithValue(ctx, nvproxy.CtxContainerNVCaps, containerNVCaps)
 	if idsJSON, ok := r.metadata[nvproxyDeviceRemapIDsKey]; ok {
 		var oldIDs []nvproxy.DeviceRemapID
 		if err := json.Unmarshal([]byte(idsJSON), &oldIDs); err != nil {
@@ -99,6 +104,23 @@ func (r *restorer) prepareNvproxyRestoreContextLocked(ctx context.Context, l *Lo
 		}
 	}
 	return ctx, nil
+}
+
+// restoredContainerNVCaps returns the nvcaps that the spec of each restored
+// container gives to it on this host.
+func (r *restorer) restoredContainerNVCaps() (nvproxy.ContainerNVCaps, error) {
+	containerNVCaps := make(nvproxy.ContainerNVCaps)
+	for _, cont := range r.containers {
+		if cont.nvidiaHostSettings == nil || !specutils.NVProxyEnabled(cont.spec, cont.conf) {
+			continue
+		}
+		nvcaps, err := nvidiaNVCaps(cont.spec, cont.nvidiaHostSettings.NVCaps)
+		if err != nil {
+			return nil, fmt.Errorf("NVIDIA nvcaps of container %q: %w", cont.containerName, err)
+		}
+		containerNVCaps[cont.containerName] = nvcaps
+	}
+	return containerNVCaps, nil
 }
 
 func getNvproxyDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[string]*specs.Spec, conf *config.Config) ([]nvproxy.DeviceRemapID, error) {

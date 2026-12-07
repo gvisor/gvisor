@@ -344,6 +344,25 @@ func (o *rmAllocObject) Release(ctx context.Context) func() {
 	return nil
 }
 
+// nvcapObject is an objectImpl tracking a driver object whose allocation
+// parameters have the file descriptor of an nvcap device. The device is
+// opened again when the object is restored.
+//
+// +stateify savable
+type nvcapObject struct {
+	object
+
+	params        capturedRmAllocParams
+	nvcapDevice   *openOnlyDevice
+	containerName string
+}
+
+// Release implements objectImpl.Release.
+func (o *nvcapObject) Release(ctx context.Context) func() {
+	// no-op
+	return nil
+}
+
 // miscObject is an objectImpl tracking a driver object allocated by something
 // other than an invocation of NV_ESC_RM_ALLOC, whose class is not represented
 // by a more specific type.

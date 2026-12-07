@@ -732,6 +732,14 @@ type NV00F1_ALLOCATION_PARAMETERS struct {
 	Pad1     [6]byte
 }
 
+// HasCapDescriptor is a type constraint for allocation parameter structs
+// containing a capDescriptor field, the file descriptor of a capability
+// device. It must be translated from a sandbox FD to a host FD.
+type HasCapDescriptor interface {
+	GetCapDescriptor() uint64
+	SetCapDescriptor(uint64)
+}
+
 // NV00F8_ALLOCATION_PARAMETERS is the alloc param type for NV_MEMORY_FABRIC,
 // from src/common/sdk/nvidia/inc/class/cl00f8.h.
 //

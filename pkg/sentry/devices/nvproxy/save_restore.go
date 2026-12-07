@@ -18,6 +18,7 @@ import (
 	goContext "context"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
@@ -25,6 +26,8 @@ import (
 	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/marshal"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -33,7 +36,59 @@ type saveRestoreGoogleContextID int
 const (
 	// CtxDeviceRemapping is a Context.Value key for a DeviceRemapping.
 	CtxDeviceRemapping saveRestoreGoogleContextID = iota
+
+	// CtxContainerNVCaps is a Context.Value key for a ContainerNVCaps.
+	CtxContainerNVCaps
 )
+
+// ContainerNVCaps are the nvcaps that each container of a restored sandbox
+// has, keyed by the container's name.
+type ContainerNVCaps map[string][]nvconf.NVCap
+
+// has returns true if the container named containerName has the nvcap with
+// the given path, and the device of the nvcap is at devicePath.
+func (cn ContainerNVCaps) has(containerName, path, devicePath string) bool {
+	return slices.ContainsFunc(cn[containerName], func(c nvconf.NVCap) bool {
+		return c.Path == path && c.DevicePath() == devicePath
+	})
+}
+
+// anyHas returns true if a container has the nvcap with the given path, and
+// the device of the nvcap is at devicePath.
+func (cn ContainerNVCaps) anyHas(path, devicePath string) bool {
+	for containerName := range cn {
+		if cn.has(containerName, path, devicePath) {
+			return true
+		}
+	}
+	return false
+}
+
+// containerNVCapsFromContext returns the ContainerNVCaps associated with ctx.
+// Without one, no container has an nvcap.
+func containerNVCapsFromContext(ctx goContext.Context) ContainerNVCaps {
+	if cn := ctx.Value(CtxContainerNVCaps); cn != nil {
+		return cn.(ContainerNVCaps)
+	}
+	return nil
+}
+
+// checkRestoredNVCapDevice returns an error if the container named
+// containerName, which has an open file or an object of the nvcap of dev in
+// the checkpoint, does not have the nvcap now.
+func checkRestoredNVCapDevice(ctx goContext.Context, containerName string, dev *openOnlyDevice) error {
+	now := containerNVCapsFromContext(ctx)
+	has := now.has(containerName, dev.nvcapPath, dev.relpath)
+	if !dev.nvp.useDevGofer {
+		// Files do not have the name of the container that opened them,
+		// and there is one container.
+		has = now.anyHas(dev.nvcapPath, dev.relpath)
+	}
+	if !has {
+		return fmt.Errorf("container %q uses the nvcap %q in the checkpoint, but does not have it now", containerName, dev.nvcapPath)
+	}
+	return nil
+}
 
 // DeviceRemappingFromContext returns the DeviceRemapping associated with ctx,
 // or nil if no such DeviceRemapping exists.
@@ -181,6 +236,9 @@ func (nvp *nvproxy) beforeSave() {
 			if _, ok := obj.impl.(restorableObjectImpl); !ok {
 				panic(fmt.Sprintf("nvproxy: object handle %v:%v (class %v, type %T) is not restorable", client.handle, obj.handle, obj.class, obj.impl))
 			}
+			if o, ok := obj.impl.(*nvcapObject); ok && !nvp.containerHasNVCap(o.containerName, o.nvcapDevice.nvcapPath) {
+				panic(fmt.Sprintf("nvproxy: object handle %v:%v (class %v) of the nvcap %q is not restorable: container %q no longer has the nvcap", client.handle, obj.handle, obj.class, o.nvcapDevice.nvcapPath, o.containerName))
+			}
 		}
 	}
 }
@@ -193,6 +251,7 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 		panic(fmt.Sprintf("driver version %q not found in abis map", nvp.version))
 	}
 	nvp.abi = abiEntry.cons()
+	nvp.restoreContainerNVCaps(containerNVCapsFromContext(ctx))
 	if dr := DeviceRemappingFromContext(ctx); dr != nil {
 		// Remap frontendFDs to their new frontendDevices.
 		// frontendFD.vfsfd.VirtualDentry() will still point to the original
@@ -349,6 +408,23 @@ func (fd *uvmToolsFD) afterLoad(ctx goContext.Context) {
 	}
 }
 
+// beforeSave is invoked by stateify.
+func (fd *openOnlyFD) beforeSave() {
+	if path := fd.dev.nvcapPath; path != "" && !fd.dev.nvp.containerHasNVCap(fd.containerName, path) {
+		panic(fmt.Sprintf("nvproxy: open file of the nvcap %q is not restorable: container %q no longer has the nvcap", path, fd.containerName))
+	}
+}
+
+// afterLoad is invoked by stateify.
+func (fd *openOnlyFD) afterLoad(ctx goContext.Context) {
+	if fd.dev.nvcapPath != "" {
+		if err := checkRestoredNVCapDevice(ctx, fd.containerName, fd.dev); err != nil {
+			panic(fmt.Sprintf("nvproxy: %v", err))
+		}
+	}
+	fd.hostFD = openHostDevFileForRestore(ctx, fd.dev.relpath, fd.dev.nvp.useDevGofer, fd.containerName, fd.vfsfd.StatusFlags())
+}
+
 // openHostDevFileForRestore differs from openHostDevFile in the following ways:
 //   - The context passed to restore is not bound to a specific container, so
 //     devutil.CtxDevGoferClient is not set. Instead, a container name is passed by the
@@ -357,24 +433,37 @@ func (fd *uvmToolsFD) afterLoad(ctx goContext.Context) {
 //   - Restore is unable to propagate errors except via panics, so
 //     openHostDevFileForRestore panics on failure rather than restoring an error.
 func openHostDevFileForRestore(ctx goContext.Context, relpath string, useDevGofer bool, containerName string, openFlags uint32) int32 {
+	hostFD, err := tryOpenHostDevFileForRestore(ctx, relpath, useDevGofer, containerName, openFlags)
+	if err != nil {
+		panic(err.Error())
+	}
+	return hostFD
+}
+
+// tryOpenHostDevFileForRestore is openHostDevFileForRestore, except that it
+// returns an error if the device cannot be opened.
+func tryOpenHostDevFileForRestore(ctx goContext.Context, relpath string, useDevGofer bool, containerName string, openFlags uint32) (int32, error) {
 	if useDevGofer {
 		clientProvider := devutil.GoferClientProviderFromContext(ctx)
 		if clientProvider == nil {
-			panic("devutil.CtxDevGoferClientProvider is not set")
+			return -1, fmt.Errorf("devutil.CtxDevGoferClientProvider is not set")
 		}
 		devClient := clientProvider.GetDevGoferClient(containerName)
+		if devClient == nil {
+			return -1, fmt.Errorf("container %q has no device gofer", containerName)
+		}
 		hostFD, err := devClient.OpenAt(ctx.(context.Context), relpath, openFlags)
 		if err != nil {
-			panic(fmt.Sprintf("failed to open device gofer %s: %v", relpath, err))
+			return -1, fmt.Errorf("failed to open device gofer %s: %w", relpath, err)
 		}
-		return int32(hostFD)
+		return int32(hostFD), nil
 	}
 	abspath := filepath.Join("/dev", relpath)
 	hostFD, err := unix.Openat(-1, abspath, int(openFlags&unix.O_ACCMODE|unix.O_NOFOLLOW), 0)
 	if err != nil {
-		panic(fmt.Sprintf("failed to open host %s: %v", abspath, err))
+		return -1, fmt.Errorf("failed to open host %s: %w", abspath, err)
 	}
-	return int32(hostFD)
+	return int32(hostFD), nil
 }
 
 type restorableObjectImpl interface {
@@ -387,6 +476,57 @@ type restorableObjectImpl interface {
 // Restore implements restorableObjectImpl.Restore.
 func (o *rmAllocObject) Restore(ctx goContext.Context) error {
 	return o.params.restore()
+}
+
+// Restore implements restorableObjectImpl.Restore.
+func (o *nvcapObject) Restore(ctx goContext.Context) error {
+	if o.nvcapDevice == nil || o.nvcapDevice.nvcapPath == "" || o.nvcapDevice.nvp != o.nvp {
+		return fmt.Errorf("invalid nvcap device for allocation class %v", o.class)
+	}
+	if err := checkRestoredNVCapDevice(ctx, o.containerName, o.nvcapDevice); err != nil {
+		return err
+	}
+	capFD, err := tryOpenHostDevFileForRestore(ctx, o.nvcapDevice.relpath, o.nvcapDevice.nvp.useDevGofer, o.containerName, unix.O_RDONLY)
+	if err != nil {
+		return fmt.Errorf("nvcap %q: %w", o.nvcapDevice.nvcapPath, err)
+	}
+	defer unix.Close(int(capFD))
+
+	params, err := o.restoreParams(capFD)
+	if err != nil {
+		return err
+	}
+	return params.restore()
+}
+
+// nvcapAllocParams is the type of the allocation parameters of a class that
+// rmAllocNVCap handles.
+type nvcapAllocParams interface {
+	marshal.Marshallable
+	nvgpu.HasCapDescriptor
+}
+
+// newNVCapAllocParams has a function for each class that rmAllocNVCap
+// handles, which returns empty allocation parameters of the class.
+var newNVCapAllocParams = map[nvgpu.ClassID]func() nvcapAllocParams{}
+
+// restoreParams returns the allocation parameters with the host file
+// descriptor capFD of the nvcap device.
+func (o *nvcapObject) restoreParams(capFD int32) (capturedRmAllocParams, error) {
+	newAllocParams, ok := newNVCapAllocParams[o.class]
+	if !ok {
+		return capturedRmAllocParams{}, fmt.Errorf("allocation class %v has no nvcap", o.class)
+	}
+	allocParams := newAllocParams()
+	if len(o.params.allocParams) != allocParams.SizeBytes() {
+		return capturedRmAllocParams{}, fmt.Errorf("allocation class %v has %d bytes of parameters, want %d", o.class, len(o.params.allocParams), allocParams.SizeBytes())
+	}
+	allocParams.UnmarshalBytes(o.params.allocParams)
+	allocParams.SetCapDescriptor(uint64(capFD))
+	params := o.params
+	params.allocParams = make([]byte, allocParams.SizeBytes())
+	allocParams.MarshalBytes(params.allocParams)
+	return params, nil
 }
 
 // Restore implements restorableObjectImpl.Restore.

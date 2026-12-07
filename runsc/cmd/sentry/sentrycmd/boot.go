@@ -234,10 +234,12 @@ type Boot struct {
 
 	// These correspond to fields in nvconf.HostSettings, which is not used
 	// here because nvconf.HostSettings.FabricIMEXManagementDevMinor in
-	// particular is uint32 and there is no flag.Uint32Var().
+	// particular is uint32 and there is no flag.Uint32Var(). hostNVCaps is
+	// JSON-encoded.
 	procDriverNvidiaParams             string
 	nvidiaFabricIMEXManagementDevMinor int64
 	nvidiaMNCCManagementDevMinor       int64
+	hostNVCaps                         string
 
 	// uid and gid are the user and group IDs to switch to after setting up the
 	// user namespace.
@@ -330,6 +332,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&b.nvidiaDriverVersion, "nvidia-driver-version", "", "Nvidia driver ABI version to use, or 'latest' for the newest supported one")
 	f.StringVar(&b.procDriverNvidiaParams, "nvidia-host-params", "", "value of /proc/driver/nvidia/params on the host")
 	f.Int64Var(&b.nvidiaFabricIMEXManagementDevMinor, "nvidia-fabric-imex-mgmt-minor", -1, "DeviceFileMinor in /proc/driver/nvidia/capabilities/fabric-imex-mgmt on the host")
+	f.StringVar(&b.hostNVCaps, "nvidia-host-nvcaps", "", "JSON-encoded nvcaps in /proc/driver/nvidia/capabilities on the host that the containers of the sandbox may have")
 	f.Int64Var(&b.nvidiaMNCCManagementDevMinor, "nvidia-mncc-mgmt-minor", -1, "DeviceFileMinor in /proc/driver/nvidia/capabilities/mncc-mgmt on the host")
 }
 
@@ -457,14 +460,26 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	if specutils.NVProxyEnabled(spec, conf) {
 		if b.procDriverNvidiaParams == "" {
 			driverCaps, driverCapsErr := specutils.NVProxyDriverCapsAllowed(conf)
+			if driverCapsErr != nil {
+				driverCaps = 0
+			}
 			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
-				WantFabricIMEXManagement: driverCapsErr == nil && driverCaps&nvconf.CapFabricIMEXManagement != 0,
+				DriverCaps:               driverCaps,
+				WantFabricIMEXManagement: driverCaps&nvconf.CapFabricIMEXManagement != 0,
 			})
 			if err != nil {
 				log.Warningf("Failed to get nvconf.HostSettings: %v", err)
 			} else {
 				b.procDriverNvidiaParams = nvhs.ProcDriverNvidiaParams
 				argOverride["nvidia-host-params"] = nvhs.ProcDriverNvidiaParams
+				if len(nvhs.NVCaps) != 0 {
+					encoded, err := json.Marshal(nvhs.NVCaps)
+					if err != nil {
+						util.Fatalf("Failed to encode the nvcaps: %v", err)
+					}
+					b.hostNVCaps = string(encoded)
+					argOverride["nvidia-host-nvcaps"] = b.hostNVCaps
+				}
 				if nvhs.HaveFabricIMEXManagement {
 					b.nvidiaFabricIMEXManagementDevMinor = int64(nvhs.FabricIMEXManagementDevMinor)
 					argOverride["nvidia-fabric-imex-mgmt-minor"] = strconv.FormatUint(uint64(nvhs.FabricIMEXManagementDevMinor), 10)
@@ -706,6 +721,12 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 			util.Fatalf("Failed to parse nvidia driver version: %v", err)
 		}
 	}
+	var hostNVCaps []nvconf.NVCap
+	if b.hostNVCaps != "" {
+		if err := json.Unmarshal([]byte(b.hostNVCaps), &hostNVCaps); err != nil {
+			util.Fatalf("Failed to parse --nvidia-host-nvcaps: %v", err)
+		}
+	}
 
 	linux.SetAFSSyscallPanic(conf.TestOnlyAFSSyscallPanic)
 
@@ -751,6 +772,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		NvidiaDriverVersion: nvidiaDriverVersion,
 		NvidiaHostSettings: &nvconf.HostSettings{
 			ProcDriverNvidiaParams:       b.procDriverNvidiaParams,
+			NVCaps:                       hostNVCaps,
 			HaveFabricIMEXManagement:     b.nvidiaFabricIMEXManagementDevMinor >= 0,
 			FabricIMEXManagementDevMinor: uint32(b.nvidiaFabricIMEXManagementDevMinor),
 			HaveMNCCManagement:           b.nvidiaMNCCManagementDevMinor >= 0,

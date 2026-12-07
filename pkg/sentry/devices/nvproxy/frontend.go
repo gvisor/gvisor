@@ -1731,6 +1731,54 @@ func rmAllocContextShareV620(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_P
 	})
 }
 
+// rmAllocNVCap returns the handler of a class whose allocation parameters
+// have the file descriptor of an nvcap, which isAllowed accepts by its path.
+// The host driver takes the host's file descriptor of the nvcap in its place.
+func rmAllocNVCap[Params any, PtrParams hasCapDescriptorPtr[Params]](isAllowed func(nvcapPath string) bool) func(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+	return func(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+		var allocParamsValue Params
+		allocParams := PtrParams(&allocParamsValue)
+		if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+			return 0, err
+		}
+		return rmAllocNVCapParams(fi, ioctlParams, isNVOS64, allocParams, isAllowed)
+	}
+}
+
+// rmAllocNVCapParams is rmAllocNVCap for allocation parameters that are
+// already copied in.
+func rmAllocNVCapParams[Params any, PtrParams hasCapDescriptorPtr[Params]](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool, allocParams PtrParams, isAllowed func(nvcapPath string) bool) (uintptr, error) {
+	origCapDescriptor := allocParams.GetCapDescriptor()
+	capsFile, release, err := nvcapFile(fi, origCapDescriptor, isAllowed)
+	// The host driver fails the allocation with this status when the file
+	// descriptor is not of the nvcap that the class needs.
+	if err != nil {
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
+	}
+	defer release()
+	allocParams.SetCapDescriptor(uint64(capsFile.hostFD))
+
+	n, err := rmAllocInvoke(fi, ioctlParams, allocParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params) {
+		// The host file descriptor is not kept across a checkpoint.
+		// Restore opens the nvcap device again.
+		PtrParams(allocParams).SetCapDescriptor(origCapDescriptor)
+		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, &nvcapObject{
+			params:        captureRmAllocParams(fi.fd, ioctlParams, rightsRequested, allocParams),
+			nvcapDevice:   capsFile.dev,
+			containerName: fi.fd.containerName,
+		}, ioctlParams.HObjectParent)
+	})
+	if err != nil {
+		return n, err
+	}
+
+	allocParams.SetCapDescriptor(origCapDescriptor)
+	if _, err := allocParams.CopyOut(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
 func rmAllocIMEXSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
 	var allocParams nvgpu.NV00F1_ALLOCATION_PARAMETERS
 	// As in rmAllocSimpleParams(), the driver ignores ioctlParams.ParamsSize and

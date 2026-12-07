@@ -10,6 +10,7 @@ go_library(
         "caps.go",
         "hostdriver_unsafe.go",
         "hostsettings.go",
+        "nvcaps.go",
         "nvconf.go",
         "version.go",
     ],
@@ -29,6 +30,10 @@ go_library(
 go_test(
     name = "nvconf_test",
     size = "small",
-    srcs = ["caps_test.go"],
+    srcs = [
+        "caps_test.go",
+        "hostsettings_test.go",
+        "nvcaps_test.go",
+    ],
     embed = [":nvconf"],
 )

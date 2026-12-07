@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 
@@ -29,6 +30,10 @@ import (
 type HostSettings struct {
 	// ProcDriverNvidiaParams is the contents of /proc/driver/nvidia/params.
 	ProcDriverNvidiaParams string
+
+	// NVCaps are the nvcaps of the host driver that the containers of the
+	// sandbox may have, which HostSettingsOptions selects.
+	NVCaps []NVCap
 
 	// If HaveFabricIMEXManagement is true, FabricIMEXManagementDevMinor is the
 	// device minor number advertised in
@@ -44,6 +49,10 @@ type HostSettings struct {
 
 // HostSettingsOptions holds arguments to GetHostSettings.
 type HostSettingsOptions struct {
+	// DriverCaps are the driver capabilities that the sandbox may have.
+	// The returned HostSettings has the nvcaps that they allow.
+	DriverCaps DriverCaps
+
 	// If WantFabricIMEXManagement is true, ensure that
 	// HaveFabricIMEXManagement and FabricIMEXManagementDevMinor are set in the
 	// returned HostSettings.
@@ -52,11 +61,18 @@ type HostSettingsOptions struct {
 
 // GetHostSettings returns HostSettings.
 func GetHostSettings(opts HostSettingsOptions) (*HostSettings, error) {
+	return getHostSettings(opts, "/proc/driver/nvidia")
+}
+
+// getHostSettings returns HostSettings from the files in procDriverNvidia,
+// which is /proc/driver/nvidia on a host.
+func getHostSettings(opts HostSettingsOptions, procDriverNvidia string) (*HostSettings, error) {
 	settings := &HostSettings{}
 
-	params, err := os.ReadFile("/proc/driver/nvidia/params")
+	paramsPath := filepath.Join(procDriverNvidia, "params")
+	params, err := os.ReadFile(paramsPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read /proc/driver/nvidia/params: %w", err)
+		return nil, fmt.Errorf("failed to read %s: %w", paramsPath, err)
 	}
 	settings.ProcDriverNvidiaParams = string(params)
 
@@ -93,7 +109,43 @@ func GetHostSettings(opts HostSettingsOptions) (*HostSettings, error) {
 		}
 	}
 
+	var nvcaps []NVCap
+	if opts.wantsNVCaps() {
+		nvcaps, err = ReadNVCaps(filepath.Join(procDriverNvidia, "capabilities"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	settings.NVCaps = allowedNVCaps(nvcaps, opts.DriverCaps)
+
 	return settings, nil
+}
+
+// wantsNVCaps returns true if the options can put an nvcap in HostSettings.
+func (opts HostSettingsOptions) wantsNVCaps() bool {
+	for _, driverCap := range nvcapDriverCap {
+		if opts.DriverCaps&driverCap != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// nvcapDriverCap has the driver capability that guards an nvcap, by the
+// path of the nvcap. A sandbox must be allowed the driver capability for one
+// of its containers to have the nvcap.
+var nvcapDriverCap = map[string]DriverCaps{}
+
+// allowedNVCaps returns the nvcaps in nvcaps that the driver capabilities
+// driverCaps allow.
+func allowedNVCaps(nvcaps []NVCap, driverCaps DriverCaps) []NVCap {
+	var allowed []NVCap
+	for _, c := range nvcaps {
+		if nvcapDriverCap[c.Path]&driverCaps != 0 {
+			allowed = append(allowed, c)
+		}
+	}
+	return allowed
 }
 
 // IMEXChannelCount returns the number of IMEX channels indicated by

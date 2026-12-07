@@ -20,6 +20,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -267,6 +268,91 @@ func TestParseMountOption(t *testing.T) {
 			}
 			if ok != tc.wantOK {
 				t.Errorf("parseMountOption(%q) = %t, want %t", tc.opt, ok, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestNvidiaNVCaps(t *testing.T) {
+	cap7 := nvconf.NVCap{Path: "cap7", Minor: 7, Mode: 0o400}
+	cap8 := nvconf.NVCap{Path: "cap8", Minor: 8, Mode: 0o400}
+	hostNVCaps := []nvconf.NVCap{cap7, cap8}
+	allDevices := &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}}}
+	for _, tc := range []struct {
+		name    string
+		spec    specs.Spec
+		want    []nvconf.NVCap
+		wantErr bool
+	}{
+		{name: "no linux section"},
+		{
+			name: "no nvcap device",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidia0", Type: "c", Minor: 0}}}},
+		},
+		{
+			name: "nvcap devices",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap8", Type: "c", Minor: 8},
+				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 7},
+				{Path: "/dev/nvidia-caps/nvidia-cap8", Type: "c", Minor: 8},
+			}}},
+			want: []nvconf.NVCap{cap7, cap8},
+		},
+		{
+			name: "only the listed nvcap",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 7},
+			}}},
+			want: []nvconf.NVCap{cap7},
+		},
+		{
+			name: "minor mismatch",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 8},
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "non-character device",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "b", Minor: 7},
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "device of an nvcap that the container may not have",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1},
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "privileged",
+			spec: specs.Spec{Linux: &specs.Linux{
+				Resources: allDevices,
+				Devices: []specs.LinuxDevice{
+					{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1},
+					{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 7},
+				},
+			}},
+			want: []nvconf.NVCap{cap7},
+		},
+		{
+			name: "some devices allowed",
+			spec: specs.Spec{Linux: &specs.Linux{
+				Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Type: "c", Access: "rwm"}}},
+				Devices:   []specs.LinuxDevice{{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1}},
+			}},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := nvidiaNVCaps(&tc.spec, hostNVCaps)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("nvidiaNVCaps() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("nvidiaNVCaps() = %v, want %v", got, tc.want)
 			}
 		})
 	}

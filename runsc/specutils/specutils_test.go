@@ -831,6 +831,103 @@ func TestNvidiaDriverCapabilities(t *testing.T) {
 	}
 }
 
+func TestNvidiaNVCapDeviceMinor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		want uint32
+		ok   bool
+	}{
+		{name: "zero", path: "/dev/nvidia-caps/nvidia-cap0", want: 0, ok: true},
+		{name: "nvcap", path: "/dev/nvidia-caps/nvidia-cap42", want: 42, ok: true},
+		{name: "maximum minor", path: "/dev/nvidia-caps/nvidia-cap4294967295", want: 4294967295, ok: true},
+		{name: "overflow", path: "/dev/nvidia-caps/nvidia-cap4294967296"},
+		{name: "wrong directory", path: "/dev/nvidia-cap42"},
+		{name: "path traversal", path: "/dev/nvidia-caps/../nvidia-cap42"},
+		{name: "trailing component", path: "/dev/nvidia-caps/nvidia-cap42/other"},
+		{name: "empty suffix", path: "/dev/nvidia-caps/nvidia-cap"},
+		{name: "leading zero", path: "/dev/nvidia-caps/nvidia-cap042"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := NVCapDeviceMinor(tc.path)
+			if got != tc.want || ok != tc.ok {
+				t.Errorf("NVCapDeviceMinor(%q) = (%d, %t), want (%d, %t)", tc.path, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestNVCapDeviceMinorsAllowed(t *testing.T) {
+	old := nvidiaHostSettings
+	defer func() { nvidiaHostSettings = old }()
+	nvidiactl := specs.LinuxDevice{Path: "/dev/nvidiactl"}
+	cap7 := specs.LinuxDevice{Path: "/dev/nvidia-caps/nvidia-cap7"}
+	for _, tc := range []struct {
+		name      string
+		noNVProxy bool
+		devices   []specs.LinuxDevice
+		nvcaps    []nvconf.NVCap
+		err       error
+		// want are the minor numbers that are allowed, of 1 and 7.
+		want []uint32
+	}{
+		{name: "enabled nvcap", devices: []specs.LinuxDevice{nvidiactl, cap7}, nvcaps: []nvconf.NVCap{{Path: "enabled", Minor: 7}}, want: []uint32{7}},
+		{name: "no nvcap enabled", devices: []specs.LinuxDevice{nvidiactl, cap7}},
+		{name: "host settings unavailable", devices: []specs.LinuxDevice{nvidiactl, cap7}, err: fmt.Errorf("no driver")},
+		// The host is not asked when the spec lists no nvcap device.
+		{name: "no nvcap device", devices: []specs.LinuxDevice{nvidiactl}, err: fmt.Errorf("unexpected call")},
+		{name: "nvproxy not enabled", noNVProxy: true, devices: []specs.LinuxDevice{cap7}, err: fmt.Errorf("unexpected call")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nvidiaHostSettings = func(nvconf.HostSettingsOptions) (*nvconf.HostSettings, error) {
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return &nvconf.HostSettings{NVCaps: tc.nvcaps}, nil
+			}
+			spec := &specs.Spec{Linux: &specs.Linux{Devices: tc.devices}}
+			minors := NVCapDeviceMinorsAllowed(spec, &config.Config{NVProxy: !tc.noNVProxy})
+			var got []uint32
+			for _, minor := range []uint32{1, 7} {
+				if NVCapDeviceAllowed(fmt.Sprintf("/dev/nvidia-caps/nvidia-cap%d", minor), minors) {
+					got = append(got, minor)
+				}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("the nvcap devices with the minors %v are allowed, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAllDevicesAllowed(t *testing.T) {
+	major := int64(195)
+	wildcard := int64(-1)
+	for _, tc := range []struct {
+		name  string
+		linux *specs.Linux
+		want  bool
+	}{
+		{name: "no linux section"},
+		{name: "no resources", linux: &specs.Linux{}},
+		{name: "every device", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}}}}, want: true},
+		{name: "every device, type a", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Type: "a", Access: "rwm"}}}}, want: true},
+		{name: "every device, wildcard numbers", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Type: "a", Major: &wildcard, Minor: &wildcard, Access: "rwm"}}}}, want: true},
+		{name: "every device denied", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: false, Access: "rwm"}}}}},
+		{name: "every device, then one denied", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}, {Allow: false, Type: "c", Major: &major, Access: "rwm"}}}}},
+		{name: "every device denied, then allowed", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: false, Access: "rwm"}, {Allow: true, Access: "rwm"}}}}, want: true},
+		{name: "every device, mknod only", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Type: "a", Access: "m"}}}}},
+		{name: "character devices", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Type: "c", Access: "rwm"}}}}},
+		{name: "one major", linux: &specs.Linux{Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Major: &major, Access: "rwm"}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AllDevicesAllowed(&specs.Spec{Linux: tc.linux}); got != tc.want {
+				t.Errorf("AllDevicesAllowed() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRootfsUpperTarPath(t *testing.T) {
 	for _, tc := range []struct {
 		name string

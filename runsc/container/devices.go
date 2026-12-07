@@ -140,6 +140,9 @@ type specDeviceFilter struct {
 	// devGofer is true if the container has a dev gofer.
 	// A spec with no root filesystem starts no gofer.
 	devGofer bool
+	// nvcapMinors are the minor numbers of the nvcap devices that the gofer
+	// mounts for the dev gofer.
+	nvcapMinors map[uint32]struct{}
 }
 
 func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter {
@@ -150,6 +153,7 @@ func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter
 		tpuproxy:    specutils.TPUProxyEnabled(spec, conf),
 		rdmaproxy:   specutils.RDMAEnabled(spec, conf),
 		devGofer:    spec.Root != nil && shouldCreateDeviceGofer(spec, conf),
+		nvcapMinors: specutils.NVCapDeviceMinorsAllowed(spec, conf),
 	}
 }
 
@@ -163,7 +167,7 @@ func (f *specDeviceFilter) needsHostAccess(dev *specs.LinuxDevice) bool {
 		return true
 	}
 	// Device proxies use the devices that the gofer mounts for the dev gofer.
-	return f.devGofer && sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy)
+	return f.devGofer && (sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy) || specutils.NVCapDeviceAllowed(dev.Path, f.nvcapMinors))
 }
 
 // errNotDevice is wrapped by errors for paths that are not devices.

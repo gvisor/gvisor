@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path"
@@ -2141,6 +2142,10 @@ func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, 
 	if err != nil {
 		return fmt.Errorf("NVIDIA driver capabilities: %w", err)
 	}
+	nvcaps, err := nvidiaNVCaps(info.spec, info.nvidiaHostSettings.NVCaps)
+	if err != nil {
+		return fmt.Errorf("NVIDIA nvcaps: %w", err)
+	}
 	devInfo, err := nvproxy.Register(vfsObj, &nvproxy.Options{
 		DriverVersion:          nvidiaDriverVersion,
 		DriverCaps:             driverCaps,
@@ -2151,6 +2156,49 @@ func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, 
 	if err != nil {
 		return fmt.Errorf("registering nvproxy driver: %w", err)
 	}
+	if err := nvproxy.RegisterNVCaps(vfsObj, info.containerName, nvcaps); err != nil {
+		return fmt.Errorf("registering nvcaps: %w", err)
+	}
 	info.nvproxyDevInfo = devInfo
 	return nil
+}
+
+// nvidiaNVCaps returns the nvcaps in hostNVCaps, those that the containers
+// of the sandbox may have, that the container with the given spec has: the
+// ones whose devices the spec lists.
+func nvidiaNVCaps(spec *specs.Spec, hostNVCaps []nvconf.NVCap) ([]nvconf.NVCap, error) {
+	byMinor := make(map[uint32]nvconf.NVCap)
+	for _, c := range hostNVCaps {
+		byMinor[c.Minor] = c
+	}
+	var nvcaps []nvconf.NVCap
+	// A spec that lists every device of the host did not choose the nvcap
+	// devices that are in it.
+	allDevices := specutils.AllDevicesAllowed(spec)
+	if spec.Linux != nil {
+		for _, device := range spec.Linux.Devices {
+			minor, ok := specutils.NVCapDeviceMinor(device.Path)
+			if !ok {
+				continue
+			}
+			if device.Type != "c" && device.Type != "u" {
+				return nil, fmt.Errorf("nvcap device %q has invalid type %q", device.Path, device.Type)
+			}
+			if device.Minor != int64(minor) {
+				return nil, fmt.Errorf("nvcap device %q has minor %d, want %d", device.Path, device.Minor, minor)
+			}
+			c, ok := byMinor[minor]
+			if !ok {
+				if allDevices {
+					// The container may not have the nvcap, and the device
+					// is not exposed to the sandbox.
+					continue
+				}
+				return nil, fmt.Errorf("nvcap device %q is not allowed: gVisor does not support its nvcap, its driver capability is not in --nvproxy-allowed-driver-capabilities, or the host driver does not have it", device.Path)
+			}
+			nvcaps = append(nvcaps, c)
+		}
+	}
+	slices.SortFunc(nvcaps, func(a, b nvconf.NVCap) int { return cmp.Compare(a.Minor, b.Minor) })
+	return slices.Compact(nvcaps), nil
 }
