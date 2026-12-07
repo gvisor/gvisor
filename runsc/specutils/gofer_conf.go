@@ -39,6 +39,10 @@ const (
 	// tmpfs backed by a host file in an anonymous directory.
 	AnonOverlay
 
+	// Ext4Overlay indicates that this gofer mount should be overlaid with a
+	// JBD2-journaled ext4 filesystem backed by a host image file.
+	Ext4Overlay
+
 	// UpperMax indicates the number of the valid upper layer types.
 	UpperMax
 )
@@ -54,6 +58,8 @@ func (u GoferMountConfUpperType) String() string {
 		return "self"
 	case AnonOverlay:
 		return "anon"
+	case Ext4Overlay:
+		return "ext4"
 	}
 	panic(fmt.Sprintf("Invalid gofer mount config upper layer type: %d", u))
 }
@@ -69,6 +75,8 @@ func (u *GoferMountConfUpperType) Set(v string) error {
 		*u = SelfOverlay
 	case "anon":
 		*u = AnonOverlay
+	case "ext4":
+		*u = Ext4Overlay
 	default:
 		return fmt.Errorf("invalid gofer mount config upper layer type: %s", v)
 	}
@@ -182,12 +190,17 @@ func (g *GoferMountConf) Set(v string) error {
 
 // IsFilestorePresent returns true if a filestore file was associated with this.
 func (g GoferMountConf) IsFilestorePresent() bool {
-	return g.Upper == SelfOverlay || g.Upper == AnonOverlay
+	return g.Upper == SelfOverlay || g.Upper == AnonOverlay || g.Upper == Ext4Overlay
 }
 
 // IsSelfBacked returns true if this mount is backed by a filestore in itself.
 func (g GoferMountConf) IsSelfBacked() bool {
 	return g.Upper == SelfOverlay
+}
+
+// IsExt4Overlay returns true if this mount uses an ext4 image as its upper layer.
+func (g GoferMountConf) IsExt4Overlay() bool {
+	return g.Upper == Ext4Overlay
 }
 
 // ShouldUseOverlayfs returns true if an overlayfs should be applied.
