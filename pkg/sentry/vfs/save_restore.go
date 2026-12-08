@@ -118,14 +118,8 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 		}
 	}()
 	vfs.detachDeletedLandlockObjects(ctx, fss)
-	stackDepth := func(fs *Filesystem) int {
-		if sd, ok := fs.impl.(FilesystemImplStackDepth); ok {
-			return sd.StackDepth()
-		}
-		return 0
-	}
 	slices.SortFunc(fss, func(a, b *Filesystem) int {
-		return cmp.Compare(stackDepth(b), stackDepth(a))
+		return cmp.Compare(filesystemStackDepth(b), filesystemStackDepth(a))
 	})
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
