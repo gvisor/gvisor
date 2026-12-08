@@ -2763,9 +2763,12 @@ func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
 	}
 	defer unix.Close(fds[0])
 
+	l.mu.Lock()
+	monitorID := l.processes[execID{cid: "foo"}].goferMonitorID
+	l.mu.Unlock()
 	killed := make(chan bool, 1)
 	go func() {
-		killed <- l.monitorGofer("foo", fds[0])
+		killed <- l.monitorGofer("foo", fds[0], monitorID)
 	}()
 	if err := unix.Close(fds[1]); err != nil {
 		t.Fatalf("Close peer: %v", err)
@@ -2825,5 +2828,66 @@ func TestGoferMonitorKillsRunningContainer(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("running container did not exit after gofer disconnect")
+	}
+}
+
+func TestGoferMonitorSkipsReusedContainer(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "1000"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("creating loader: %v", err)
+	}
+	defer cleanup()
+	defer l.Destroy()
+	started := make(chan struct{})
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		close(started)
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("starting loader: %v", err)
+	}
+	<-started
+	defer func() {
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.WaitExit()
+	}()
+	if !l.k.HasNonExitingContainerTasks("foo") {
+		t.Fatal("replacement has no running task")
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	if err := unix.Close(fds[1]); err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	instance := l.processes[execID{cid: "foo"}]
+	monitorID := instance.goferMonitorID
+	replacement := *instance
+	replacement.goferMonitorID = 0
+	l.processes[execID{cid: "foo"}] = &replacement
+	info := &containerInfo{cid: "foo", goferMountConfs: []specutils.GoferMountConf{{Lower: specutils.Erofs}}}
+	l.startGoferMonitor(info)
+	replacementID := replacement.goferMonitorID
+	l.mu.Unlock()
+	if monitorID == 0 || replacementID == 0 || replacementID == monitorID {
+		t.Fatal("container instances did not receive distinct gofer monitor IDs")
+	}
+	// Both a prior container and a prior failed start have stale monitors.
+	if l.monitorGofer("foo", fds[0], monitorID) {
+		t.Fatal("old container's gofer monitor killed the replacement")
+	}
+	l.mu.Lock()
+	l.startGoferMonitor(info)
+	l.mu.Unlock()
+	if l.monitorGofer("foo", fds[0], replacementID) {
+		t.Fatal("old start attempt's gofer monitor killed the replacement")
+	}
+	if !l.k.HasNonExitingContainerTasks("foo") {
+		t.Fatal("replacement stopped after the old gofer disconnected")
 	}
 }
