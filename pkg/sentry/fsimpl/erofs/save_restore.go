@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/erofs"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -151,6 +152,15 @@ func (d *dentry) restoreInode(restored map[*inode]struct{}) error {
 	if i.IsRegular() && (ino.Size() != i.Size() || ino.Mtime() != i.Mtime() || ino.MtimeNsec() != i.MtimeNsec()) {
 		return fmt.Errorf("size or mtime changed from %d and %d.%09d to %d and %d.%09d", i.Size(), i.Mtime(), i.MtimeNsec(), ino.Size(), ino.Mtime(), ino.MtimeNsec())
 	}
+	// The copy of the tail-packed inline data, if any, is of the inode that i
+	// was. Its translations were invalidated before the checkpoint, so
+	// inode.Translate copies the tail of ino when it is next mapped.
+	i.inlineTailMu.Lock()
+	if i.inlineTail.Length() != 0 {
+		i.fs.memoryFile.DecRef(i.inlineTail)
+		i.inlineTail = memmap.FileRange{}
+	}
+	i.inlineTailMu.Unlock()
 	i.Inode = ino
 	restored[i] = struct{}{}
 	ib.inodeMap[nid] = i

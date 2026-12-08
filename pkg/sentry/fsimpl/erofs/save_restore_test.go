@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -233,6 +234,53 @@ func TestRestoreIncompatibleImage(t *testing.T) {
 			if _, ok := err.(vfs.ErrCorruption); !ok || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("CompleteRestore: got %v, want a vfs.ErrCorruption containing %q", err, tc.want)
 			}
+		})
+	}
+}
+
+// TestRestoreInlineTail restores a mapped file onto a rebuild of its image
+// that adds tail-packed inline data to the file, removes it, or packs another
+// part of the file, and maps the file again.
+func TestRestoreInlineTail(t *testing.T) {
+	data := make([]byte, 2*hostarch.PageSize+800)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	end, _ := hostarch.PageRoundUp(uint64(len(data)))
+	want := make([]byte, end)
+	copy(want, data)
+	plain := newTestImage(0, erofs.InodeCompact{Format: erofs.InodeDataLayoutFlatPlain << erofs.InodeDataLayoutBit, Size: uint32(len(data)), RawBlockAddr: 4})
+	copy(plain[4*hostarch.PageSize:], data)
+	// The tail is the part of the file after its last whole block: 800 bytes
+	// with blocks of one page, and all of the file with blocks of four.
+	inline, inlineLargeBlocks := newInlineTailImage(uint8(hostarch.PageShift), data), newInlineTailImage(uint8(hostarch.PageShift)+2, data)
+	for _, tc := range []struct {
+		name          string
+		before, after []byte
+	}{
+		{"inline tail added", plain, inline},
+		{"inline tail removed", inline, plain},
+		{"block size changed", inlineLargeBlocks, inline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			r := memmap.MappableRange{Start: 0, End: end}
+			fds := openTestPaths(t, ctx, tc.before, "file")
+			fd := fds[1].Impl().(*regularFileFD)
+			checkMapping(t, fd, r, want)
+			// A restored inode has the references of the checkpointed one. Here
+			// that one lives on, so take the reference of the restored inode.
+			i := fd.inode()
+			i.inlineTailMu.Lock()
+			if i.inlineTail.Length() != 0 {
+				i.fs.memoryFile.IncRef(i.inlineTail, 0 /* memCgID */)
+			}
+			i.inlineTailMu.Unlock()
+			_, fds, err := restoreTestFDs(t, ctx, fds, tc.after)
+			if err != nil {
+				t.Fatalf("CompleteRestore: %v", err)
+			}
+			checkMapping(t, fds[0].Impl().(*regularFileFD), r, want)
 		})
 	}
 }
