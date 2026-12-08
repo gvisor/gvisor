@@ -15,9 +15,11 @@
 package dockerutil
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +29,7 @@ import (
 	"time"
 
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 )
 
 func TestWaitExitStatusBeforeStart(t *testing.T) {
@@ -69,6 +72,59 @@ func TestWaitExitStatusBeforeStart(t *testing.T) {
 				t.Fatalf("WaitExitStatus() = %d, %v; want %d, nil", got, err, tc.exitCode)
 			}
 		})
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestExecToCanceled(t *testing.T) {
+	const wantStdout, wantStderr = "partial output", "warning"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.43/containers/test/exec":
+			fmt.Fprint(w, `{"Id":"test"}`)
+		case "/v1.43/exec/test/start":
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("Hijack() failed: %v", err)
+				return
+			}
+			defer conn.Close()
+			fmt.Fprint(conn, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+			fmt.Fprint(stdcopy.NewStdWriter(conn, stdcopy.Stdout), wantStdout)
+			fmt.Fprint(stdcopy.NewStdWriter(conn, stdcopy.Stderr), wantStderr)
+			// The process runs until the client disconnects, which ends
+			// the copy with or without an error.
+			_, _ = io.Copy(io.Discard, conn)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	c, err := client.NewClientWithOpts(client.WithHost("tcp://"+server.Listener.Addr().String()), client.WithVersion("1.43"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	err = (&Container{client: c, id: "test"}).ExecTo(ctx, &stdout, writerFunc(func(p []byte) (int, error) {
+		defer cancel()
+		return stderr.Write(p)
+	}), ExecOpts{}, "test")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("ExecTo() = %v, want %v", err, context.Canceled)
+	}
+	if got := stdout.String(); got != wantStdout {
+		t.Errorf("stdout = %q, want %q", got, wantStdout)
+	}
+	if got := stderr.String(); got != wantStderr {
+		t.Errorf("stderr = %q, want %q", got, wantStderr)
 	}
 }
 
