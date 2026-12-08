@@ -231,17 +231,36 @@ NVENC/NVDEC requires `video`.
 `--nvproxy-allowed-driver-capabilities` with a comma-separated list of
 capabilities to allow. Allowing additional capabilities broadens the host driver
 surface exposed to the sandbox, so provision this flag conservatively. Passing
-"all" will allow all supported capabilities. If `NVIDIA_DRIVER_CAPABILITIES=all`
-then all allowed capabilities will be used.
+"all" will allow all supported capabilities other than the ones below. If
+`NVIDIA_DRIVER_CAPABILITIES=all` then all allowed capabilities will be used.
+
+`nvproxy` also supports the following capabilities, which are not capabilities
+of the NVIDIA Container Toolkit. They give the sandbox access to more
+privileged functions of the host driver, so "all" does not include them: each
+one must be named in `--nvproxy-allowed-driver-capabilities`.
+
+-   `fabric-imex-mgmt`: management of the NVLink fabric and of memory that is
+    imported and exported across nodes, which the `nvidia-imex` daemon needs.
+-   `profiling`: access to the hardware performance counters of the GPU, which
+    profilers such as Nsight Compute and Nsight Systems need.
+-   `rdma`: export of GPU memory for GPUDirect RDMA. `--rdmaproxy` allows it
+    implicitly.
+
+Allowing `fabric-imex-mgmt` does not give the capability to every container of
+the sandbox. The driver guards it with a `/dev/nvidia-caps/nvidia-cap#` device,
+and only a container whose spec lists that device has the capability. The
+legacy NVIDIA container runtime hook lists no device, so with it only a
+privileged container, whose spec lists every device of the host, can have the
+capability.
 
 ### Supported Device Files {#device-files}
 
-gVisor only exposes `/dev/nvidiactl`, `/dev/nvidia-uvm` and `/dev/nvidia#`.
+gVisor exposes `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia#`, and the
+`/dev/nvidia-caps/nvidia-cap#` devices that the container may use: those that
+the allowed driver capabilities enable, such as `fabric-imex-mgmt`.
 
 Some unsupported NVIDIA device files are:
 
--   `/dev/nvidia-caps/*`: Controls `nvidia-capabilities`, which is mainly used
-    by Multi-instance GPUs (MIGs).
 -   `/dev/nvidia-drm`: Plugs into Linux's Direct Rendering Manager (DRM)
     subsystem.
 -   `/dev/nvidia-modeset`: Enables `DRIVER_MODESET` capability in `nvidia-drm`

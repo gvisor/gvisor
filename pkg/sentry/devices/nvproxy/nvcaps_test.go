@@ -400,3 +400,16 @@ func TestRegisterNVCapsConcurrent(t *testing.T) {
 		t.Errorf("/proc/driver/nvidia has the nvcaps %v, want %v", got, want)
 	}
 }
+
+func TestIsMNCCNVCap(t *testing.T) {
+	for path, want := range map[string]bool{
+		nvconf.NVCapMNCCManagement:       true,
+		nvconf.NVCapFabricIMEXManagement: true,
+		"mig/monitor":                    false,
+		"":                               false,
+	} {
+		if got := isMNCCNVCap(path); got != want {
+			t.Errorf("isMNCCNVCap(%q) = %t, want %t", path, got, want)
+		}
+	}
+}

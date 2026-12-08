@@ -146,34 +146,6 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		return nil, fmt.Errorf("allocating device major number for nvidia-caps: %w", err)
 	}
 	nvp.devInfo.CapsDevMajor = capsDevMajor
-	if opts.DriverCaps&nvconf.CapFabricIMEXManagement != 0 {
-		if !opts.HostSettings.HaveFabricIMEXManagement {
-			return nil, fmt.Errorf("driver capability %s is enabled, but fabric-imex-mgmt device minor number is unavailable", nvconf.CapFabricIMEXManagement)
-		}
-		if err := vfsObj.RegisterDevice(vfs.CharDevice, capsDevMajor, opts.HostSettings.FabricIMEXManagementDevMinor, &openOnlyDevice{
-			nvp:     nvp,
-			relpath: fmt.Sprintf("nvidia-caps/nvidia-cap%d", opts.HostSettings.FabricIMEXManagementDevMinor),
-		}, &vfs.RegisterDeviceOptions{
-			GroupName: "nvidia-caps",
-		}); err != nil {
-			return nil, err
-		}
-		nvp.devInfo.HaveFabricIMEXManagement = true
-		nvp.devInfo.FabricIMEXManagementDevMinor = opts.HostSettings.FabricIMEXManagementDevMinor
-		if opts.HostSettings.HaveMNCCManagement {
-			if err := vfsObj.RegisterDevice(vfs.CharDevice, capsDevMajor, opts.HostSettings.MNCCManagementDevMinor, &openOnlyDevice{
-				nvp:     nvp,
-				relpath: fmt.Sprintf("nvidia-caps/nvidia-cap%d", opts.HostSettings.MNCCManagementDevMinor),
-			}, &vfs.RegisterDeviceOptions{
-				GroupName: "nvidia-caps",
-			}); err != nil {
-				return nil, err
-			}
-			nvp.devInfo.HaveMNCCManagement = true
-			nvp.devInfo.MNCCManagementDevMinor = opts.HostSettings.MNCCManagementDevMinor
-		}
-	}
-
 	if imexChannelCount := opts.HostSettings.IMEXChannelCount(); imexChannelCount != 0 {
 		capsIMEXChannelsDevMajor, err := vfsObj.GetDynamicCharDevMajor()
 		if err != nil {
@@ -202,18 +174,6 @@ type DeviceInfo struct {
 	// CapsDevMajor is nvidia-caps' device major number. It might not match
 	// the host's value.
 	CapsDevMajor uint32
-
-	// If HaveFabricIMEXManagement is true, FabricIMEXManagementDevMinor is the
-	// fabric-imex-mgmt capability's device minor number, which matches the
-	// value on the host. (Its device major number is CapsDevMajor, which must
-	// be non-zero and might not match the host's value.)
-	HaveFabricIMEXManagement     bool
-	FabricIMEXManagementDevMinor uint32
-
-	// If HaveMNCCManagement is true, MNCCManagementDevMinor is the mncc-mgmt
-	// capability's device minor number, which matches the value on the host.
-	HaveMNCCManagement     bool
-	MNCCManagementDevMinor uint32
 
 	// CapsIMEXChannelsDevMajor is nvidia-caps-imex-channels's device major
 	// number. If CapsIMEXChannelsDevMajor is 0, nvidia-caps-imex-channels is

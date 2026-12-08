@@ -232,14 +232,10 @@ type Boot struct {
 	// for the newest supported one.
 	nvidiaDriverVersion string
 
-	// These correspond to fields in nvconf.HostSettings, which is not used
-	// here because nvconf.HostSettings.FabricIMEXManagementDevMinor in
-	// particular is uint32 and there is no flag.Uint32Var(). hostNVCaps is
+	// These correspond to fields in nvconf.HostSettings. hostNVCaps is
 	// JSON-encoded.
-	procDriverNvidiaParams             string
-	nvidiaFabricIMEXManagementDevMinor int64
-	nvidiaMNCCManagementDevMinor       int64
-	hostNVCaps                         string
+	procDriverNvidiaParams string
+	hostNVCaps             string
 
 	// uid and gid are the user and group IDs to switch to after setting up the
 	// user namespace.
@@ -331,9 +327,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	// Nvidia driver properties.
 	f.StringVar(&b.nvidiaDriverVersion, "nvidia-driver-version", "", "Nvidia driver ABI version to use, or 'latest' for the newest supported one")
 	f.StringVar(&b.procDriverNvidiaParams, "nvidia-host-params", "", "value of /proc/driver/nvidia/params on the host")
-	f.Int64Var(&b.nvidiaFabricIMEXManagementDevMinor, "nvidia-fabric-imex-mgmt-minor", -1, "DeviceFileMinor in /proc/driver/nvidia/capabilities/fabric-imex-mgmt on the host")
 	f.StringVar(&b.hostNVCaps, "nvidia-host-nvcaps", "", "JSON-encoded nvcaps in /proc/driver/nvidia/capabilities on the host that the containers of the sandbox may have")
-	f.Int64Var(&b.nvidiaMNCCManagementDevMinor, "nvidia-mncc-mgmt-minor", -1, "DeviceFileMinor in /proc/driver/nvidia/capabilities/mncc-mgmt on the host")
 }
 
 // willReexec returns true if this boot process will re-execute itself to
@@ -463,10 +457,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 			if driverCapsErr != nil {
 				driverCaps = 0
 			}
-			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
-				DriverCaps:               driverCaps,
-				WantFabricIMEXManagement: driverCaps&nvconf.CapFabricIMEXManagement != 0,
-			})
+			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{DriverCaps: driverCaps})
 			if err != nil {
 				log.Warningf("Failed to get nvconf.HostSettings: %v", err)
 			} else {
@@ -479,14 +470,6 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 					}
 					b.hostNVCaps = string(encoded)
 					argOverride["nvidia-host-nvcaps"] = b.hostNVCaps
-				}
-				if nvhs.HaveFabricIMEXManagement {
-					b.nvidiaFabricIMEXManagementDevMinor = int64(nvhs.FabricIMEXManagementDevMinor)
-					argOverride["nvidia-fabric-imex-mgmt-minor"] = strconv.FormatUint(uint64(nvhs.FabricIMEXManagementDevMinor), 10)
-				}
-				if nvhs.HaveMNCCManagement {
-					b.nvidiaMNCCManagementDevMinor = int64(nvhs.MNCCManagementDevMinor)
-					argOverride["nvidia-mncc-mgmt-minor"] = strconv.FormatUint(uint64(nvhs.MNCCManagementDevMinor), 10)
 				}
 			}
 		}
@@ -771,12 +754,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		ProfileOpts:         profile.MakeOpts(&b.profileFDs, conf.ProfileGCInterval),
 		NvidiaDriverVersion: nvidiaDriverVersion,
 		NvidiaHostSettings: &nvconf.HostSettings{
-			ProcDriverNvidiaParams:       b.procDriverNvidiaParams,
-			NVCaps:                       hostNVCaps,
-			HaveFabricIMEXManagement:     b.nvidiaFabricIMEXManagementDevMinor >= 0,
-			FabricIMEXManagementDevMinor: uint32(b.nvidiaFabricIMEXManagementDevMinor),
-			HaveMNCCManagement:           b.nvidiaMNCCManagementDevMinor >= 0,
-			MNCCManagementDevMinor:       uint32(b.nvidiaMNCCManagementDevMinor),
+			ProcDriverNvidiaParams: b.procDriverNvidiaParams,
+			NVCaps:                 hostNVCaps,
 		},
 		HostTHP:                  b.hostTHP,
 		SaveFDs:                  b.saveFDs.GetFDs(),

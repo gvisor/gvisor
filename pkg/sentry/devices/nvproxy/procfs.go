@@ -40,12 +40,6 @@ func ProcfsInfoFromVFS(vfsObj *vfs.VirtualFilesystem) *ProcfsInfo {
 			"params": nvp.procDriverNvidiaParams,
 		},
 	}
-	if nvp.devInfo.HaveFabricIMEXManagement {
-		procfsInfo.StaticFiles["capabilities/fabric-imex-mgmt"] = procfsCapability(nvp.devInfo.FabricIMEXManagementDevMinor, 0o400)
-	}
-	if nvp.devInfo.HaveMNCCManagement {
-		procfsInfo.StaticFiles["capabilities/mncc-mgmt"] = procfsCapability(nvp.devInfo.MNCCManagementDevMinor, 0o400)
-	}
 	nvp.nvcapsMu.RLock()
 	defer nvp.nvcapsMu.RUnlock()
 	for _, c := range nvp.nvcaps {

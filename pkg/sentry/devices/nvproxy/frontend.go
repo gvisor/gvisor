@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -1788,16 +1789,12 @@ func rmAllocIMEXSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAME
 	}
 
 	origCapDescriptor := allocParams.CapDescriptor
-	capsFileGeneric, _ := fi.t.FDTable().Get(int32(allocParams.CapDescriptor))
-	if capsFileGeneric == nil {
-		return 0, linuxerr.EINVAL
+	capsFile, release, err := nvcapFile(fi, allocParams.CapDescriptor, nvcapPathIs(nvconf.NVCapFabricIMEXManagement))
+	if err != nil {
+		// As the host driver does for another file descriptor.
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
 	}
-	defer capsFileGeneric.DecRef(fi.ctx)
-	capsFile, ok := capsFileGeneric.Impl().(*openOnlyFD)
-	if !ok {
-		fi.ctx.Warningf("nvproxy: rmAllocIMEXSession got capDescriptor file of incompatible type %T", capsFileGeneric.Impl())
-		return 0, linuxerr.EINVAL
-	}
+	defer release()
 	allocParams.CapDescriptor = uint64(capsFile.hostFD)
 
 	origEventFD := allocParams.POsEvent
@@ -1827,6 +1824,13 @@ func rmAllocIMEXSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAME
 	return n, nil
 }
 
+// isMNCCNVCap returns true for the path of an nvcap that an MNCC session
+// may be allocated with. Drivers without the mncc-mgmt nvcap have the class
+// too, so fabric-imex-mgmt is accepted and the host driver decides.
+func isMNCCNVCap(nvcapPath string) bool {
+	return nvcapPath == nvconf.NVCapMNCCManagement || nvcapPath == nvconf.NVCapFabricIMEXManagement
+}
+
 func rmAllocMNCCSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
 	var allocParams nvgpu.NV77CC_ALLOC_PARAMETERS
 	if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
@@ -1834,16 +1838,12 @@ func rmAllocMNCCSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAME
 	}
 
 	origCapDescriptor := allocParams.CapDescriptor
-	capsFileGeneric, _ := fi.t.FDTable().Get(int32(allocParams.CapDescriptor))
-	if capsFileGeneric == nil {
-		return 0, linuxerr.EINVAL
+	capsFile, release, err := nvcapFile(fi, allocParams.CapDescriptor, isMNCCNVCap)
+	if err != nil {
+		// As the host driver does for another file descriptor.
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
 	}
-	defer capsFileGeneric.DecRef(fi.ctx)
-	capsFile, ok := capsFileGeneric.Impl().(*openOnlyFD)
-	if !ok {
-		fi.ctx.Warningf("nvproxy: rmAllocMNCCSession got capDescriptor file of incompatible type %T", capsFileGeneric.Impl())
-		return 0, linuxerr.EINVAL
-	}
+	defer release()
 	allocParams.CapDescriptor = uint64(capsFile.hostFD)
 
 	n, err := rmAllocInvoke(fi, ioctlParams, &allocParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV77CC_ALLOC_PARAMETERS) {
