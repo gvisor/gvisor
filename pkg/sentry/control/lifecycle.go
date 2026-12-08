@@ -540,11 +540,11 @@ func (l *Lifecycle) IsContainerRunning(args *ContainerArgs, isRunning *bool) err
 	return nil
 }
 
-// GetContainerRootPID returns the PID of the container's init process in the
-// sandbox's root PID namespace.
+// GetContainerInitRootPID returns the PID of the container's init process in
+// the sandbox's root PID namespace.
 //
 // +checklocksexclude:l.mu
-func (l *Lifecycle) GetContainerRootPID(args *ContainerArgs, pid *int32) error {
+func (l *Lifecycle) GetContainerInitRootPID(args *ContainerArgs, pid *int32) error {
 	l.mu.RLock()
 	c, ok := l.containerMap[args.ContainerID]
 	l.mu.RUnlock()
