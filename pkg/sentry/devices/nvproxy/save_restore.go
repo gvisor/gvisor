@@ -263,6 +263,9 @@ func (nvp *nvproxy) beforeSave() {
 					panic(fmt.Sprintf("nvproxy: object handle %v:%v (class %v) of the nvcap %q is not restorable: container %q no longer has the nvcap", client.handle, obj.handle, obj.class, o.nvcapDevice.nvcapPath, o.containerName))
 				}
 			}
+			if obj.class == nvgpu.AMPERE_SMC_PARTITION_REF && client.sharesDeviceOf(obj) {
+				panic(fmt.Sprintf("nvproxy: MIG subscription %v:%v of a device that shares another client is not restorable", client.handle, obj.handle))
+			}
 		}
 	}
 }
@@ -535,7 +538,10 @@ type nvcapAllocParams interface {
 // nvcapAllocParamsByClass has a function for each class that
 // rmAllocNVCapParams handles, which returns empty allocation parameters of
 // the class.
-var nvcapAllocParamsByClass = map[nvgpu.ClassID]func() nvcapAllocParams{}
+var nvcapAllocParamsByClass = map[nvgpu.ClassID]func() nvcapAllocParams{
+	nvgpu.AMPERE_SMC_PARTITION_REF:      func() nvcapAllocParams { return &nvgpu.NVC637_ALLOCATION_PARAMETERS{} },
+	nvgpu.AMPERE_SMC_EXEC_PARTITION_REF: func() nvcapAllocParams { return &nvgpu.NVC638_ALLOCATION_PARAMETERS{} },
+}
 
 // restoreParams returns the allocation parameters with the host file
 // descriptor capFD of the nvcap device.

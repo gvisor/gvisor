@@ -1199,6 +1199,20 @@ func rmControlSimple(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETER
 	return n, nil
 }
 
+// rmAllocMIGGPUInstance subscribes to a MIG GPU instance. A subscription for
+// device profiling is refused: the driver grants it without an nvcap, so a
+// container could not be limited to its own MIG devices.
+func rmAllocMIGGPUInstance(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+	var allocParams nvgpu.NVC637_ALLOCATION_PARAMETERS
+	if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+		return 0, err
+	}
+	if allocParams.SwizzID == nvgpu.NVC637_DEVICE_PROFILING_SWIZZID {
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
+	}
+	return rmAllocNVCapParams(fi, ioctlParams, isNVOS64, &allocParams, nvconf.IsMIGNVCapPath)
+}
+
 func ctrlHasFrontendFD[Params any, PtrParams hasFrontendFDPtr[Params]](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
 	var ctrlParamsValue Params
 	ctrlParams := PtrParams(&ctrlParamsValue)
@@ -1708,6 +1722,18 @@ func rmAllocRootClient(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMET
 	})
 }
 
+// eventParent returns the handle of the object that the driver makes the
+// parent of a new event. If HParentClient is the client, the parent is
+// HObjectParent. Otherwise the parent is the client, and HObjectParent is
+// only the source of the event; see
+// src/nvidia/src/kernel/rmapi/rmapi_specific.c:rmapiFixupAllocParams().
+func eventParent(ioctlParams *nvgpu.NVOS64_PARAMETERS, allocParams *nvgpu.NV0005_ALLOC_PARAMETERS) nvgpu.Handle {
+	if allocParams.HParentClient != ioctlParams.HRoot {
+		return ioctlParams.HRoot
+	}
+	return ioctlParams.HObjectParent
+}
+
 func rmAllocEventOSEvent(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
 	var allocParams nvgpu.NV0005_ALLOC_PARAMETERS
 	if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
@@ -1729,7 +1755,7 @@ func rmAllocEventOSEvent(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAM
 		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
 	n, err := rmAllocInvoke(fi, ioctlParams, &allocParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV0005_ALLOC_PARAMETERS) {
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, &miscObject{}, ioctlParams.HObjectParent)
+		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, &miscObject{}, eventParent(ioctlParams, allocParams))
 	})
 	if err != nil {
 		return n, err
@@ -1790,9 +1816,9 @@ func rmAllocChannelGroup(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAM
 		// group's (the graphics context is freed when the channel group is).
 		// Channels, context shares, and graphics objects depend on this
 		// graphics context rather than the channel group. Consequently, if MIG
-		// is enabled, these might not depend on the channel group at all.
-		// Since nvproxy currently does not support MIG, we represent these
-		// dependencies as unconditionally on the channel group instead.
+		// is enabled, these might not depend on the channel group at all. Keep
+		// the channel-group dependency as a conservative lifetime constraint
+		// for both partitioned and unpartitioned GPUs.
 	})
 }
 

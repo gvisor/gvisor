@@ -274,80 +274,145 @@ func TestParseMountOption(t *testing.T) {
 }
 
 func TestNvidiaNVCaps(t *testing.T) {
-	cap7 := nvconf.NVCap{Path: "cap7", Minor: 7, Mode: 0o400}
-	cap8 := nvconf.NVCap{Path: "cap8", Minor: 8, Mode: 0o400}
-	hostNVCaps := []nvconf.NVCap{cap7, cap8}
+	gi1 := nvconf.NVCap{Path: "gpu0/mig/gi1/access", Minor: 11, Mode: 0o400}
+	ci2 := nvconf.NVCap{Path: "gpu0/mig/gi1/ci2/access", Minor: 12, Mode: 0o400}
+	fabricIMEXMgmt := nvconf.NVCap{Path: nvconf.NVCapFabricIMEXManagement, Minor: 7, Mode: 0o400}
+	hostSettings := &nvconf.HostSettings{NVCaps: []nvconf.NVCap{gi1, ci2}}
 	allDevices := &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}}}
+	hostSettingsWithFabric := &nvconf.HostSettings{NVCaps: []nvconf.NVCap{fabricIMEXMgmt, gi1, ci2}}
 	for _, tc := range []struct {
-		name    string
-		spec    specs.Spec
-		want    []nvconf.NVCap
-		wantErr bool
+		name     string
+		spec     specs.Spec
+		settings *nvconf.HostSettings
+		want     []nvconf.NVCap
+		wantErr  bool
 	}{
-		{name: "no linux section"},
 		{
-			name: "no nvcap device",
-			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidia0", Type: "c", Minor: 0}}}},
+			name: "direct nvcap devices",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap12", Type: "c", Minor: 12},
+				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+				{Path: "/dev/nvidia-caps/nvidia-cap12", Type: "c", Minor: 12},
+			}}},
+			settings: hostSettings,
+			want:     []nvconf.NVCap{gi1, ci2},
 		},
 		{
-			name: "nvcap devices",
-			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
-				{Path: "/dev/nvidia-caps/nvidia-cap8", Type: "c", Minor: 8},
-				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 7},
-				{Path: "/dev/nvidia-caps/nvidia-cap8", Type: "c", Minor: 8},
-			}}},
-			want: []nvconf.NVCap{cap7, cap8},
+			name: "MIG devices in the spec with void visible devices",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=void"}},
+				Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+					{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+					{Path: "/dev/nvidia-caps/nvidia-cap12", Type: "c", Minor: 12},
+				}},
+			},
+			settings: hostSettings,
+			want:     []nvconf.NVCap{gi1, ci2},
 		},
 		{
-			name: "only the listed nvcap",
+			name:     "no linux section",
+			settings: hostSettingsWithFabric,
+		},
+		{
+			name: "fabric nvcap without MIG",
 			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
 				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 7},
 			}}},
-			want: []nvconf.NVCap{cap7},
+			settings: &nvconf.HostSettings{NVCaps: []nvconf.NVCap{fabricIMEXMgmt}},
+			want:     []nvconf.NVCap{fabricIMEXMgmt},
+		},
+		{
+			name: "fabric nvcap device not listed",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap12", Type: "c", Minor: 12},
+				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+			}}},
+			settings: hostSettingsWithFabric,
+			want:     []nvconf.NVCap{gi1, ci2},
+		},
+		{
+			name: "fabric and MIG nvcaps coexist",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 7},
+				{Path: "/dev/nvidia-caps/nvidia-cap12", Type: "c", Minor: 12},
+				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+			}}},
+			settings: hostSettingsWithFabric,
+			want:     []nvconf.NVCap{fabricIMEXMgmt, gi1, ci2},
 		},
 		{
 			name: "minor mismatch",
 			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
-				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 8},
+				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 12},
 			}}},
-			wantErr: true,
+			settings: hostSettings,
+			wantErr:  true,
 		},
 		{
 			name: "non-character device",
 			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
-				{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "b", Minor: 7},
+				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "b", Minor: 11},
 			}}},
-			wantErr: true,
+			settings: hostSettings,
+			wantErr:  true,
 		},
 		{
-			name: "device of an nvcap that the container may not have",
+			name: "non-MIG nvcap device",
 			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
 				{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1},
 			}}},
-			wantErr: true,
+			settings: hostSettings,
+			wantErr:  true,
 		},
 		{
-			name: "privileged",
+			name: "missing host nvcap metadata",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+			}}},
+			settings: &nvconf.HostSettings{},
+			wantErr:  true,
+		},
+		{
+			name: "privileged without MIG",
 			spec: specs.Spec{Linux: &specs.Linux{
 				Resources: allDevices,
 				Devices: []specs.LinuxDevice{
 					{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1},
-					{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 7},
+					{Path: "/dev/nvidia-caps/nvidia-cap2", Type: "c", Minor: 2},
 				},
 			}},
-			want: []nvconf.NVCap{cap7},
+			settings: &nvconf.HostSettings{},
 		},
 		{
-			name: "some devices allowed",
+			name: "privileged with MIG",
+			spec: specs.Spec{Linux: &specs.Linux{
+				Resources: allDevices,
+				Devices: []specs.LinuxDevice{
+					{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1},
+					{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+					{Path: "/dev/nvidia-caps/nvidia-cap12", Type: "c", Minor: 12},
+				},
+			}},
+			settings: hostSettings,
+			want:     []nvconf.NVCap{gi1, ci2},
+		},
+		{
+			name: "unlisted nvcap device with some devices allowed",
 			spec: specs.Spec{Linux: &specs.Linux{
 				Resources: &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Type: "c", Access: "rwm"}}},
 				Devices:   []specs.LinuxDevice{{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1}},
 			}},
-			wantErr: true,
+			settings: hostSettings,
+			wantErr:  true,
+		},
+		{
+			name:     "regular gpu",
+			spec:     specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidia0", Type: "c", Minor: 0}}}},
+			settings: hostSettings,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := nvidiaNVCaps(&tc.spec, hostNVCaps)
+			got, err := nvidiaNVCaps(&tc.spec, tc.settings.NVCaps)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("nvidiaNVCaps() error = %v, wantErr %t", err, tc.wantErr)
 			}

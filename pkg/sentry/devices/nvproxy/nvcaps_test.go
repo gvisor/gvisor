@@ -437,10 +437,24 @@ func TestSaveRestoreChecksNVCaps(t *testing.T) {
 	client := &rootClient{resources: map[nvgpu.Handle]*object{{Val: 1}: &obj.object}}
 	obj.impl = obj
 	obj.nvp = nvp
+	obj.class = nvgpu.AMPERE_SMC_EXEC_PARTITION_REF
 	nvp.clients[nvgpu.Handle{Val: 1}] = client
 	if !panics(nvp.beforeSave) {
 		t.Errorf("nvproxy.beforeSave() succeeded for an object of an nvcap that the container no longer has")
 	}
+	if err := RegisterNVCaps(vfsObj, "a", []nvconf.NVCap{gi1, gi2}); err != nil {
+		t.Fatalf("RegisterNVCaps(): %v", err)
+	}
+	if panics(nvp.beforeSave) {
+		t.Errorf("nvproxy.beforeSave() panicked for an object of an nvcap that the container has")
+	}
+	// Restore cannot make the allocation parameters of the class.
+	obj.class = nvgpu.NV01_ROOT
+	if !panics(nvp.beforeSave) {
+		t.Errorf("nvproxy.beforeSave() succeeded for an nvcap object of a class that nvcapAllocParamsByClass does not have")
+	}
+	obj.class = nvgpu.AMPERE_SMC_EXEC_PARTITION_REF
+	UnregisterContainerNVCaps(vfsObj, "a")
 	ctx = context.WithValue(context.Background(), CtxContainerNVCaps, ContainerNVCaps{"a": {gi1}})
 	if err := obj.Restore(ctx); err == nil || !strings.Contains(err.Error(), "does not have it now") {
 		t.Errorf("nvcapObject.Restore() = %v for a container that does not have the nvcap, want an error with %q", err, "does not have it now")
