@@ -694,3 +694,35 @@ func BenchmarkFrontendIoctlHandle(b *testing.B) {
 		}
 	})
 }
+
+func TestMIGMonitorSessionRestoreParams(t *testing.T) {
+	params := nvgpu.NVC640_ALLOCATION_PARAMETERS{CapDescriptor: 7}
+	original := make([]byte, params.SizeBytes())
+	params.MarshalBytes(original)
+	obj := &nvcapObject{
+		object: object{class: nvgpu.AMPERE_SMC_MONITOR_SESSION},
+		params: capturedRmAllocParams{allocParams: original},
+	}
+	if _, ok := any(obj).(restorableObjectImpl); !ok {
+		t.Fatal("nvcapObject does not support checkpoint restore")
+	}
+	restored, err := obj.restoreParams(23)
+	if err != nil {
+		t.Fatalf("restoreParams() failed: %v", err)
+	}
+	var got, saved nvgpu.NVC640_ALLOCATION_PARAMETERS
+	got.UnmarshalBytes(restored.allocParams)
+	saved.UnmarshalBytes(original)
+	if got.CapDescriptor != 23 || saved.CapDescriptor != 7 {
+		t.Errorf("restored = %+v, saved = %+v", got, saved)
+	}
+
+	for _, invalid := range []*nvcapObject{
+		{object: object{class: nvgpu.NV01_DEVICE_0}, params: capturedRmAllocParams{allocParams: original}},
+		{object: object{class: nvgpu.AMPERE_SMC_MONITOR_SESSION}, params: capturedRmAllocParams{allocParams: make([]byte, 4)}},
+	} {
+		if _, err := invalid.restoreParams(23); err == nil {
+			t.Errorf("restoreParams() accepted class %v with %d bytes of parameters", invalid.class, len(invalid.params.allocParams))
+		}
+	}
+}

@@ -145,3 +145,16 @@ func TestFabricIMEXManagementNVCaps(t *testing.T) {
 		tc.run(t)
 	}
 }
+
+func TestMIGMonitorNVCaps(t *testing.T) {
+	fabricIMEXMgmt := NVCap{Path: NVCapFabricIMEXManagement, Minor: 7, Mode: 256}
+	migConfig := NVCap{Path: "mig/config", Minor: 1, Mode: 256}
+	migMonitor := NVCap{Path: NVCapMIGMonitor, Minor: 2, Mode: 292}
+	for _, tc := range []allowedNVCapsTest{
+		{name: "driver capability not allowed", nvcaps: []NVCap{migConfig, migMonitor}, driverCaps: CapCompute},
+		{name: "mig-monitor", nvcaps: []NVCap{migConfig, migMonitor}, driverCaps: CapCompute | CapMIGMonitor, want: []NVCap{migMonitor}},
+		{name: "mig-monitor and fabric-imex-mgmt", nvcaps: []NVCap{migConfig, migMonitor, fabricIMEXMgmt}, driverCaps: CapMIGMonitor | CapFabricIMEXManagement, want: []NVCap{migMonitor, fabricIMEXMgmt}},
+	} {
+		tc.run(t)
+	}
+}

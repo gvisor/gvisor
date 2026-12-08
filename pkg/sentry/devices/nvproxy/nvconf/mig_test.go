@@ -45,11 +45,13 @@ func TestGetHostSettingsMIG(t *testing.T) {
 		"params":                               testParams,
 		"capabilities/fabric-imex-mgmt":        testNVCap7,
 		"capabilities/mig/config":              testNVCap1,
+		"capabilities/mig/monitor":             "DeviceFileMinor: 2\nDeviceFileMode: 292\nDeviceFileModify: 1\n",
 		"capabilities/gpu0/mig/gi1/access":     gpuInstance,
 		"capabilities/gpu0/mig/gi1/ci0/access": computeInstance,
 		"capabilities/gpu0/mig/gi2/access":     otherInstance,
 	})
 	fabricIMEXMgmt := NVCap{Path: NVCapFabricIMEXManagement, Minor: 7, Mode: 256}
+	migMonitor := NVCap{Path: NVCapMIGMonitor, Minor: 2, Mode: 292}
 	gi1 := NVCap{Path: "gpu0/mig/gi1/access", Minor: 11, Mode: 256}
 	ci0 := NVCap{Path: "gpu0/mig/gi1/ci0/access", Minor: 12, Mode: 292}
 	gi2 := NVCap{Path: "gpu0/mig/gi2/access", Minor: 21, Mode: 256}
@@ -61,6 +63,8 @@ func TestGetHostSettingsMIG(t *testing.T) {
 	}{
 		{name: "MIG", opts: HostSettingsOptions{WantMIGNVCaps: true}, want: []NVCap{gi1, ci0, gi2}},
 		{name: "MIG and fabric-imex-mgmt", opts: HostSettingsOptions{WantMIGNVCaps: true, DriverCaps: CapFabricIMEXManagement}, want: []NVCap{fabricIMEXMgmt, gi1, ci0, gi2}},
+		{name: "mig-monitor", opts: HostSettingsOptions{DriverCaps: CapMIGMonitor}, want: []NVCap{migMonitor}},
+		{name: "mig-monitor and MIG", opts: HostSettingsOptions{DriverCaps: CapMIGMonitor, WantMIGNVCaps: true}, want: []NVCap{migMonitor, gi1, ci0, gi2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := getHostSettings(tc.opts, dir)

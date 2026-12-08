@@ -18,6 +18,11 @@ import (
 	"regexp"
 )
 
+// NVCapMIGMonitor is the path of the nvcap that CapMIGMonitor enables. Its
+// holder sees the memory use and events of a whole GPU in MIG mode, not only
+// those of the MIG instances that it subscribes to.
+const NVCapMIGMonitor = "mig/monitor"
+
 // migNVCapRegex matches the paths of the nvcaps that grant access
 // to a MIG GPU instance (gpu<N>/mig/gi<N>/access) or to a compute instance
 // of one (gpu<N>/mig/gi<N>/ci<N>/access).

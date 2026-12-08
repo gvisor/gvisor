@@ -98,6 +98,7 @@ func (opts HostSettingsOptions) wantsNVCaps() bool {
 var nvcapDriverCap = map[string]DriverCaps{
 	NVCapFabricIMEXManagement: CapFabricIMEXManagement,
 	NVCapMNCCManagement:       CapFabricIMEXManagement,
+	NVCapMIGMonitor:           CapMIGMonitor,
 }
 
 // allowedNVCaps returns the nvcaps in nvcaps that the driver capabilities

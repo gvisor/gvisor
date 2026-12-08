@@ -104,6 +104,7 @@ const (
 	TURING_COMPUTE_A                 = 0x0000c5c0
 	AMPERE_SMC_PARTITION_REF         = 0x0000c637
 	AMPERE_SMC_EXEC_PARTITION_REF    = 0x0000c638
+	AMPERE_SMC_MONITOR_SESSION       = 0x0000c640
 	HOPPER_USERMODE_A                = 0x0000c661
 	AMPERE_A                         = 0x0000c697
 	NVC6B0_VIDEO_DECODER             = 0x0000c6b0
@@ -786,6 +787,25 @@ func (p *NVC638_ALLOCATION_PARAMETERS) GetCapDescriptor() uint64 {
 
 // SetCapDescriptor implements HasCapDescriptor.SetCapDescriptor.
 func (p *NVC638_ALLOCATION_PARAMETERS) SetCapDescriptor(fd uint64) {
+	p.CapDescriptor = fd
+}
+
+// NVC640_ALLOCATION_PARAMETERS is the alloc params type for
+// AMPERE_SMC_MONITOR_SESSION, from src/common/sdk/nvidia/inc/class/clc640.h.
+//
+// +marshal
+type NVC640_ALLOCATION_PARAMETERS struct {
+	_             structs.HostLayout
+	CapDescriptor uint64
+}
+
+// GetCapDescriptor implements HasCapDescriptor.GetCapDescriptor.
+func (p *NVC640_ALLOCATION_PARAMETERS) GetCapDescriptor() uint64 {
+	return p.CapDescriptor
+}
+
+// SetCapDescriptor implements HasCapDescriptor.SetCapDescriptor.
+func (p *NVC640_ALLOCATION_PARAMETERS) SetCapDescriptor(fd uint64) {
 	p.CapDescriptor = fd
 }
 

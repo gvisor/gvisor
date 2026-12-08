@@ -279,6 +279,8 @@ func TestNvidiaNVCaps(t *testing.T) {
 	fabricIMEXMgmt := nvconf.NVCap{Path: nvconf.NVCapFabricIMEXManagement, Minor: 7, Mode: 0o400}
 	hostSettings := &nvconf.HostSettings{NVCaps: []nvconf.NVCap{gi1, ci2}}
 	allDevices := &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}}}
+	migMonitor := nvconf.NVCap{Path: nvconf.NVCapMIGMonitor, Minor: 2, Mode: 0o444}
+	hostSettingsWithMonitor := &nvconf.HostSettings{NVCaps: []nvconf.NVCap{migMonitor, gi1, ci2}}
 	hostSettingsWithFabric := &nvconf.HostSettings{NVCaps: []nvconf.NVCap{fabricIMEXMgmt, gi1, ci2}}
 	for _, tc := range []struct {
 		name     string
@@ -371,6 +373,43 @@ func TestNvidiaNVCaps(t *testing.T) {
 			}}},
 			settings: &nvconf.HostSettings{},
 			wantErr:  true,
+		},
+		{
+			name: "mig/monitor device",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap2", Type: "c", Minor: 2},
+				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+			}}},
+			settings: hostSettingsWithMonitor,
+			want:     []nvconf.NVCap{migMonitor, gi1},
+		},
+		{
+			name: "mig/monitor device without the driver capability",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap2", Type: "c", Minor: 2},
+			}}},
+			settings: hostSettings,
+			wantErr:  true,
+		},
+		{
+			name: "mig/monitor is not requested",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+			}}},
+			settings: hostSettingsWithMonitor,
+			want:     []nvconf.NVCap{gi1},
+		},
+		{
+			name: "privileged with mig/monitor",
+			spec: specs.Spec{Linux: &specs.Linux{
+				Resources: allDevices,
+				Devices: []specs.LinuxDevice{
+					{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1},
+					{Path: "/dev/nvidia-caps/nvidia-cap2", Type: "c", Minor: 2},
+				},
+			}},
+			settings: &nvconf.HostSettings{NVCaps: []nvconf.NVCap{migMonitor}},
+			want:     []nvconf.NVCap{migMonitor},
 		},
 		{
 			name: "privileged without MIG",

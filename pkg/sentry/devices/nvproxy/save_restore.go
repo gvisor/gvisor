@@ -514,6 +514,7 @@ type nvcapAllocParams interface {
 var newNVCapAllocParams = map[nvgpu.ClassID]func() nvcapAllocParams{
 	nvgpu.AMPERE_SMC_PARTITION_REF:      func() nvcapAllocParams { return &nvgpu.NVC637_ALLOCATION_PARAMETERS{} },
 	nvgpu.AMPERE_SMC_EXEC_PARTITION_REF: func() nvcapAllocParams { return &nvgpu.NVC638_ALLOCATION_PARAMETERS{} },
+	nvgpu.AMPERE_SMC_MONITOR_SESSION:    func() nvcapAllocParams { return &nvgpu.NVC640_ALLOCATION_PARAMETERS{} },
 }
 
 // restoreParams returns the allocation parameters with the host file

@@ -563,6 +563,7 @@ func Init() {
 
 					nvgpu.AMPERE_SMC_PARTITION_REF:      allocHandler(rmAllocMIGGPUInstance, compUtil),
 					nvgpu.AMPERE_SMC_EXEC_PARTITION_REF: allocHandler(rmAllocNVCap[nvgpu.NVC638_ALLOCATION_PARAMETERS](nvconf.IsMIGNVCapPath), compUtil),
+					nvgpu.AMPERE_SMC_MONITOR_SESSION:    allocHandler(rmAllocNVCap[nvgpu.NVC640_ALLOCATION_PARAMETERS](nvcapPathIs(nvconf.NVCapMIGMonitor)), nvconf.CapMIGMonitor),
 				},
 
 				getInfo: func() *DriverABIInfo {
@@ -942,6 +943,7 @@ func Init() {
 
 							nvgpu.AMPERE_SMC_PARTITION_REF:      ioctlInfo("AMPERE_SMC_PARTITION_REF", nvgpu.NVC637_ALLOCATION_PARAMETERS{}),
 							nvgpu.AMPERE_SMC_EXEC_PARTITION_REF: ioctlInfo("AMPERE_SMC_EXEC_PARTITION_REF", nvgpu.NVC638_ALLOCATION_PARAMETERS{}),
+							nvgpu.AMPERE_SMC_MONITOR_SESSION:    ioctlInfo("AMPERE_SMC_MONITOR_SESSION", nvgpu.NVC640_ALLOCATION_PARAMETERS{}),
 						},
 						UvmConstants: map[string]uint64{},
 					}

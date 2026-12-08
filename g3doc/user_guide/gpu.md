@@ -245,13 +245,15 @@ one must be named in `--nvproxy-allowed-driver-capabilities`.
     profilers such as Nsight Compute and Nsight Systems need.
 -   `rdma`: export of GPU memory for GPUDirect RDMA. `--rdmaproxy` allows it
     implicitly.
+-   `mig-monitor`: monitoring of a whole GPU that is in MIG mode, rather than
+    of the MIG instances that are assigned to the container. See [MIG](#mig).
 
-Allowing `fabric-imex-mgmt` does not give the capability to every container of
-the sandbox. The driver guards it with a `/dev/nvidia-caps/nvidia-cap#` device,
-and only a container whose spec lists that device has the capability. The
-legacy NVIDIA container runtime hook lists no device, so with it only a
-privileged container, whose spec lists every device of the host, can have the
-capability.
+Allowing `fabric-imex-mgmt` or `mig-monitor` does not give the capability to
+every container of the sandbox. The driver guards each of them with a
+`/dev/nvidia-caps/nvidia-cap#` device, and only a container whose spec lists
+that device has the capability. The legacy NVIDIA container runtime hook lists
+no device, so with it only a privileged container, whose spec lists every
+device of the host, can have either capability.
 
 ### Supported Device Files {#device-files}
 
@@ -289,6 +291,24 @@ instances of other containers, which it cannot open. gVisor assigns the
 instances when the container starts, so this also works in Kubernetes, which
 starts the pause container of a pod before the GPU resources of the
 application containers are assigned.
+
+A workload that is assigned a MIG instance only sees the memory use and the
+error events of that instance. A monitoring workload needs those of the whole
+GPU, which the `mig/monitor` capability of the driver grants. To give it to a
+container, allow the `mig-monitor` driver capability, which is not part of
+"all":
+
+```
+--nvproxy-allowed-driver-capabilities=compute,utility,mig-monitor
+```
+
+The container spec must also list the device of the `mig/monitor` capability:
+the other containers of the sandbox do not have it. The legacy NVIDIA container
+runtime hook lists no device, so with it only a privileged container, whose
+spec lists every device of the host, can have the capability. The capability
+does not show the processes of other sandboxes, because the driver only reports
+processes that the sandbox can see. It does not list the MIG instances of the
+GPU, or give access to them.
 
 MIG support has the following limitations:
 
