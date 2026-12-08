@@ -1,4 +1,5 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_setting")
+load("@go_host_compatible_sdk_label//:defs.bzl", "HOST_COMPATIBLE_SDK")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//tools:defs.bzl", "bzl_library", "go_cov", "gotsan_flag_values", "gotsan_values", "select_goarch")
 
@@ -91,16 +92,16 @@ go_cov(
     srcs = [
         "build_go_cover_toolchain.sh",
         "go-allow-internal.patch",
-        "@go_sdk//:files",
-        "@go_sdk//:host_compatible_root_file",
+        HOST_COMPATIBLE_SDK,
+        HOST_COMPATIBLE_SDK.same_package_label("files"),
         # Needed by make.bash.
-        "@go_sdk//:lib/time/zoneinfo.zip",
+        HOST_COMPATIBLE_SDK.same_package_label("lib/time/zoneinfo.zip"),
     ],
     outs = ["go_cover_toolchain.tar.gz"],
     cmd = "\"$(execpath build_go_cover_toolchain.sh)\" \"$@\" " +
           "\"$(execpath go-allow-internal.patch)\" " +
-          "\"$(execpath @go_sdk//:host_compatible_root_file)\" " +
-          # @go_sdk is for the host's arch, so cross-compilation is not
+          "\"$(execpath %s)\" " % HOST_COMPATIBLE_SDK +
+          # The SDK is for the host's arch, so cross-compilation is not
           # supported. The script fails upon target-arch mismatch.
           select_goarch(),
     # Only needed for coverage builds.
