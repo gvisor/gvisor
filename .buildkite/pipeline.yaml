@@ -253,6 +253,7 @@ steps:
     retry:
       <<: *retry_settings
     label: ":screwdriver: GPU Tests"
+    parallelism: 2
     commands:
       - make sudo TARGETS=//tools/gpu:main ARGS="install --latest"
       - make gpu-all-tests
