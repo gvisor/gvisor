@@ -140,9 +140,11 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 // stacked on others before the filesystems they are built on, in decreasing
 // LandlockStackDepth, so that an overlay drops the references that its
 // detached objects hold on files of its layers before the layers'
-// filesystems detach their own objects. Whether a file counts as deleted does
-// not depend on this order, since an overlay asks its layers' filesystems
-// about its layer files.
+// filesystems detach their own objects. An overlay that caches the dentry of
+// a detached object holds those references until its own PrepareSave, which
+// runs before its layers' filesystems prepare. Whether a file counts as
+// deleted does not depend on this order, since an overlay asks its layers'
+// filesystems about its layer files.
 func (vfs *VirtualFilesystem) detachDeletedLandlockObjects(ctx context.Context, fss []*Filesystem) {
 	type detaching struct {
 		fs  *Filesystem

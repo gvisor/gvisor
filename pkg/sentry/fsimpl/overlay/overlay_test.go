@@ -38,6 +38,7 @@ type limitedFSOpts struct {
 	limit         uint64
 	depth         int
 	onPrepareSave func()
+	deleted       func(*vfs.Dentry) bool
 }
 
 type limitedFS struct {
@@ -47,6 +48,7 @@ type limitedFS struct {
 	limit         uint64
 	depth         int
 	onPrepareSave func()
+	deleted       func(*vfs.Dentry) bool
 }
 
 func (fstype limitedFSType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
@@ -55,7 +57,7 @@ func (fstype limitedFSType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virtu
 	if err != nil {
 		return nil, nil, err
 	}
-	fs := &limitedFS{FilesystemImpl: inner.Impl(), inner: inner, limit: o.limit, depth: o.depth, onPrepareSave: o.onPrepareSave}
+	fs := &limitedFS{FilesystemImpl: inner.Impl(), inner: inner, limit: o.limit, depth: o.depth, onPrepareSave: o.onPrepareSave, deleted: o.deleted}
 	fs.vfsfs.Init(vfsObj, fstype, fs)
 	return &fs.vfsfs, root, nil
 }
@@ -63,6 +65,9 @@ func (fstype limitedFSType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virtu
 func (fs *limitedFS) Release(ctx context.Context)                                       { fs.inner.DecRef(ctx) }
 func (fs *limitedFS) OverlayDentryCacheLimit() uint64                                   { return fs.limit }
 func (fs *limitedFS) StackDepth() int                                                   { return fs.depth }
+func (fs *limitedFS) LandlockDetachDeletedOnSave() bool                                 { return fs.deleted != nil }
+func (fs *limitedFS) LandlockFileDeletedOnSave(d *vfs.Dentry) bool                      { return fs.deleted(d) }
+func (fs *limitedFS) LandlockStackDepth() int                                           { return fs.depth }
 func (fs *limitedFS) BeforeResume(context.Context)                                      {}
 func (fs *limitedFS) CompleteRestore(context.Context, vfs.CompleteRestoreOptions) error { return nil }
 func (fs *limitedFS) PrepareSave(context.Context, vfs.PrepareSaveOptions) error {
@@ -344,9 +349,10 @@ func TestPrepareSaveDrainsOverlayBeforeLower(t *testing.T) {
 			defer e.close()
 			_, upper := e.mount(tmpfs.Name, nil, false)
 			var (
-				ovlFS *filesystem
-				ovlVD vfs.VirtualDentry
-				order []int
+				ovlFS        *filesystem
+				ovlVD        vfs.VirtualDentry
+				order        []int
+				deletedLower *vfs.Dentry
 			)
 			e.mount("limited", limitedFSOpts{depth: 2, onPrepareSave: func() {
 				order = append(order, 2)
@@ -355,13 +361,14 @@ func TestPrepareSaveDrainsOverlayBeforeLower(t *testing.T) {
 				}
 			}}, false)
 			_, lower := e.mount("limited", limitedFSOpts{
-				limit: 1000,
+				limit:   1000,
+				deleted: func(d *vfs.Dentry) bool { return d == deletedLower },
 				onPrepareSave: func() {
 					order = append(order, 0)
 					root := ovlVD.Dentry().Impl().(*dentry)
 					sub := childOf(root, "sub")
 					if cacheLen(ovlFS) != 0 || childOf(root, "unpinned") != nil || sub == nil ||
-						childOf(sub, "live") == nil || childOf(sub, "watched") == nil || childOf(sub, "cached") != nil {
+						childOf(sub, "live") == nil || childOf(sub, "watched") == nil || childOf(sub, "cached") != nil || childOf(sub, "ruled") != nil {
 						t.Errorf("iter %d: unexpected state during lower PrepareSave (cacheLen=%d)", iter, cacheLen(ovlFS))
 					}
 				},
@@ -369,7 +376,7 @@ func TestPrepareSaveDrainsOverlayBeforeLower(t *testing.T) {
 			for _, d := range []string{"sub", "unpinned"} {
 				e.must("MkdirAt "+d, e.vfsObj.MkdirAt(e.ctx, e.creds, e.pop(lower, d), &vfs.MkdirOptions{Mode: 0755}))
 			}
-			e.mknod(lower, linux.S_IFREG|0644, "sub/live", "sub/watched", "sub/cached", "unpinned/g00")
+			e.mknod(lower, linux.S_IFREG|0644, "sub/live", "sub/watched", "sub/cached", "sub/ruled", "unpinned/g00")
 			var clean func()
 			ovlVD, ovlFS, clean = e.mountOverlay(upper, []vfs.VirtualDentry{lower}, true)
 			defer clean()
@@ -382,6 +389,14 @@ func TestPrepareSaveDrainsOverlayBeforeLower(t *testing.T) {
 			watchedVD := e.get(ovlVD, "sub/watched")
 			_ = inotifyFD.Impl().(*vfs.Inotify).AddWatch(watchedVD.Dentry(), linux.IN_ATTRIB)
 			watchedVD.DecRef(e.ctx)
+			// A Landlock object holds the only reference on an overlay file
+			// whose lower file counts as deleted; PrepareSave detaches it.
+			ruledVD := e.get(ovlVD, "sub/ruled")
+			obj, err := ovlVD.Mount().Filesystem().LandlockObject(ruledVD.Dentry())
+			e.must("LandlockObject", err)
+			defer obj.DecRef(e.ctx)
+			deletedLower = ruledVD.Dentry().Impl().(*dentry).lowerVDs[0].Dentry()
+			ruledVD.DecRef(e.ctx)
 			e.stat(ovlVD, "sub/cached")
 			e.stat(ovlVD, "unpinned/g00")
 
