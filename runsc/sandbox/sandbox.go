@@ -1887,24 +1887,13 @@ func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) 
 // yet.
 func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFromQuota bool) (int, int64, int64, error) {
 	cpuNum := cgCPUNum
-	var cpuQuota, cpuPeriod int64
+	var app *specs.LinuxCPU
 	if limits != nil {
-		if limits.App.Quota != nil {
-			cpuQuota = *limits.App.Quota
-		}
-		if limits.App.Period != nil && *limits.App.Period <= math.MaxInt64 {
-			cpuPeriod = int64(*limits.App.Period)
-		} else if cpuQuota > 0 {
-			cpuPeriod = cgroup.DefaultCPUPeriod
-		}
-	} else if cg != nil {
-		var err error
-		if cpuQuota, err = cg.CPUQuota(); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw cpu quota from cgroups: %v", err)
-		}
-		if cpuPeriod, err = cg.CPUPeriod(); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw cpu period from cgroups: %v", err)
-		}
+		app = &limits.App
+	}
+	cpuQuota, cpuPeriod, err := cgroup.EffectiveCPUQuota(cg, app)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("getting CPU bandwidth from cgroups: %w", err)
 	}
 	if cpuNumFromQuota && cpuQuota > 0 && cpuPeriod > 0 {
 		// Dropping below 2 CPUs can trigger application to disable

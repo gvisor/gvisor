@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -299,6 +300,63 @@ func readCPUQuotaAndPeriod(path string) (int64, int64, error) {
 	return ParseCPUMax(cpuMax)
 }
 
+// EffectiveCPUQuota returns the quota and period for guest sizing. If app is
+// set, it supplies the leaf quota and period while the leaf has a temporary
+// startup limit. On cgroup v2, ancestors can impose a tighter limit.
+func EffectiveCPUQuota(cg Cgroup, app *specs.LinuxCPU) (quota, period int64, err error) {
+	var unified *cgroupV2
+	switch c := cg.(type) {
+	case *cgroupV2:
+		unified = c
+	case *cgroupSystemd:
+		unified = &c.cgroupV2
+	}
+	switch {
+	case app != nil:
+		if app.Quota != nil {
+			quota = *app.Quota
+		}
+		if app.Period != nil && *app.Period <= math.MaxInt64 {
+			period = int64(*app.Period)
+		} else if quota > 0 {
+			period = DefaultCPUPeriod
+		}
+	case unified != nil:
+		quota, period, err = readCPUQuotaAndPeriod(unified.MakePath(""))
+		if err != nil {
+			return 0, 0, err
+		}
+	case cg != nil:
+		quota, err = cg.CPUQuota()
+		if err != nil {
+			return 0, 0, err
+		}
+		period, err = cg.CPUPeriod()
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	if unified != nil {
+		for path := range unified.parentPaths {
+			q, p, err := readCPUQuotaAndPeriod(path)
+			if err != nil {
+				return 0, 0, err
+			}
+			if q > 0 && (quota <= 0 || period <= 0 || lowerCPURate(q, p, quota, period)) {
+				quota, period = q, p
+			}
+		}
+	}
+	return quota, period, nil
+}
+
+// lowerCPURate compares two positive quota and period pairs without overflow.
+func lowerCPURate(quota, period, otherQuota, otherPeriod int64) bool {
+	hi, lo := bits.Mul64(uint64(quota), uint64(otherPeriod))
+	otherHi, otherLo := bits.Mul64(uint64(otherQuota), uint64(period))
+	return hi < otherHi || (hi == otherHi && lo < otherLo)
+}
+
 // CPUQuota returns the raw CFS CPU quota in microseconds.
 // A value of -1 means unlimited.
 func (c *cgroupV2) CPUQuota() (int64, error) {
@@ -401,35 +459,47 @@ func (c *cgroupV2) NumCPU() (int, error) {
 	return countCpuset(strings.TrimSpace(cpuset))
 }
 
-func getMemoryLimit(path string) (string, error) {
+func getMemoryLimit(path string) (uint64, error) {
 	limStr, err := getValue(path, memoryLimitCgroup)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(limStr), nil
-}
-
-// MemoryLimit returns the memory limit.
-func (c *cgroupV2) MemoryLimit() (uint64, error) {
-	limStr, err := getMemoryLimit(c.MakePath(""))
 	if err != nil {
 		return 0, err
 	}
-	// In cgroupv2+systemd, limits are set in the parent slice rather
-	// than the leaf node. Check the parent to see if this is the case.
+	limStr = strings.TrimSpace(limStr)
 	if limStr == maxLimitStr {
-		parentLimStr, err := getMemoryLimit(filepath.Dir(c.MakePath("")))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return 0, err
-		}
-		if parentLimStr != "" {
-			limStr = parentLimStr
-		}
-		if limStr == maxLimitStr {
-			return math.MaxUint64, nil
-		}
+		return math.MaxUint64, nil
 	}
 	return strconv.ParseUint(limStr, 10, 64)
+}
+
+// MemoryLimit returns the lowest memory limit in the cgroup hierarchy.
+func (c *cgroupV2) MemoryLimit() (uint64, error) {
+	limit, err := getMemoryLimit(c.MakePath(""))
+	if err != nil {
+		return 0, err
+	}
+	for path := range c.parentPaths {
+		parentLimit, err := getMemoryLimit(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		limit = min(limit, parentLimit)
+	}
+	return limit, nil
+}
+
+// parentPaths visits ancestors up to and including the cgroup mount point.
+func (c *cgroupV2) parentPaths(yield func(string) bool) {
+	root := filepath.Clean(c.Mountpoint)
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	for path := c.MakePath(""); path != root && strings.HasPrefix(path, prefix); {
+		path = filepath.Dir(path)
+		if !yield(path) {
+			return
+		}
+	}
 }
 
 // MakePath builds a path to the given controller.
