@@ -17,18 +17,22 @@ package pgalloc
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	pgallocpb "gvisor.dev/gvisor/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 )
 
@@ -295,10 +299,179 @@ func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byt
 	if asyncErr != nil {
 		t.Fatalf("asynchronous page save: %v", asyncErr)
 	}
-	if got, want := uint64(pages.Len()), f.knownCommittedBytes; got != want {
+	subpages := f.opts.DiskBackedFile && subpageSize < uint64(hostarch.PageSize)
+	if got, want := uint64(pages.Len()), f.knownCommittedBytes; got != want && !subpages {
 		t.Fatalf("pages file length is %d, want %d", got, want)
 	}
 	return metadata.Bytes(), pages.Bytes()
+}
+
+// TestSavedRuns checks that decodeSavedRuns returns the ranges that
+// appendSavedRun encoded, and rejects encodings that do not describe ranges.
+func TestSavedRuns(t *testing.T) {
+	const block = 1024
+	want := []memmap.FileRange{
+		{0, block},
+		{3 * block, 5 * block},
+		{5 * block, 6 * block},
+		{2 * uint64(hostarch.PageSize), 2*uint64(hostarch.PageSize) + block},
+		{1 << 40, 1<<40 + 3*block},
+	}
+	var runs []uint64
+	var end uint64
+	for _, fr := range want {
+		runs = appendSavedRun(runs, end, fr, block)
+		end = fr.End
+	}
+	got, err := decodeSavedRuns(runs, block)
+	if err != nil {
+		t.Fatalf("decodeSavedRuns(%v): %v", runs, err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("decodeSavedRuns(%v) = %v, want %v", runs, got, want)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		runs      []uint64
+		blockSize uint64
+	}{
+		{"zero block size", []uint64{0, 1}, 0},
+		{"block size larger than a page", []uint64{0, 1}, 2 * uint64(hostarch.PageSize)},
+		{"block size that does not divide a page", []uint64{0, 1}, 3000},
+		{"odd length", []uint64{0, 1, 2}, block},
+		{"empty run", []uint64{0, 1, 2, 0}, block},
+		{"overflowing gap", []uint64{0, 1, math.MaxUint64 / block, 1}, block},
+		{"overflowing length", []uint64{1, math.MaxUint64 / block}, block},
+	} {
+		if frs, err := decodeSavedRuns(tc.runs, tc.blockSize); err == nil {
+			t.Errorf("%s: decodeSavedRuns(%v, %d) = %v, want error", tc.name, tc.runs, tc.blockSize, frs)
+		}
+	}
+}
+
+// TestAsyncSaveToSubpages checks that SaveTo saves only the non-zero blocks of
+// a disk-backed MemoryFile to a pages file, and that LoadFrom restores them.
+func TestAsyncSaveToSubpages(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	defer func(old uint64) { subpageSize = old }(subpageSize)
+	subpageSize = page / 4
+
+	dir := t.TempDir()
+	f := newSaveTestMemoryFile(t, dir, true /* diskBacked */)
+	fr := allocateSaveTestPages(t, f)
+	// Blocks that contain non-zero bytes: the first block of page 1, all of
+	// page 2, two discontiguous blocks of page 3, and a run from the last
+	// block of page 5 to the first block of page 8. That run is longer than
+	// the largest read, so a read ends in the middle of a page.
+	want := make([]byte, fr.Length())
+	blocks := []uint64{4, 8, 9, 10, 11, 12, 14}
+	for block := uint64(23); block <= 32; block++ {
+		blocks = append(blocks, block)
+	}
+	for _, block := range blocks {
+		want[block*subpageSize+17] = byte(block)
+	}
+	if _, err := unix.Pwrite(f.FD(), want, int64(fr.Start)); err != nil {
+		t.Fatalf("Pwrite: %v", err)
+	}
+	metadata, pages := saveTestPageFiles(t, f, false)
+	// 17 blocks, padded to a page boundary.
+	if got, want := uint64(len(pages)), 5*page; got != want {
+		t.Fatalf("pages file length is %d, want %d", got, want)
+	}
+
+	for _, maxRanges := range []int{1, 8} {
+		restored := newSaveTestMemoryFile(t, dir, true /* diskBacked */)
+		loadDone := make(chan error, 1)
+		apfl, err := StartAsyncPagesFileLoad(
+			stateio.NewIOReader(bytes.NewReader(pages), 2*page, maxRanges, 2 /* maxParallel */),
+			func(err error) { loadDone <- err },
+			nil,
+			AsyncPagesFileLoadOpts{},
+		)
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileLoad: %v", err)
+		}
+		opts := LoadOpts{PagesFile: apfl}
+		loadErr := restored.LoadFrom(context.Background(), bytes.NewReader(metadata), &opts)
+		apfl.MemoryFilesDone()
+		if asyncErr := <-loadDone; loadErr != nil || asyncErr != nil {
+			t.Fatalf("maxRanges=%d: LoadFrom: %v, asynchronous page load: %v", maxRanges, loadErr, asyncErr)
+		}
+		t.Cleanup(func() { restored.DecRef(fr) })
+		if got, want := opts.PagesFileOffset, uint64(len(pages)); got != want {
+			t.Errorf("maxRanges=%d: PagesFileOffset after LoadFrom is %d, want %d", maxRanges, got, want)
+		}
+		restored.forEachMappingSlice(fr, func(bs []byte) {
+			if !bytes.Equal(bs, want) {
+				t.Errorf("maxRanges=%d: restored contents differ from saved contents", maxRanges)
+			}
+		})
+		if !restored.HasUniqueRef(fr) {
+			t.Errorf("maxRanges=%d: page loader still holds a reference", maxRanges)
+		}
+	}
+}
+
+// TestLoadFromRejectsSavedRunOutsideCommittedPages checks that LoadFrom
+// rejects a saved run outside known-committed pages before it registers the
+// MemoryFile with async page loading, and passes the error to DoneCallback.
+func TestLoadFromRejectsSavedRunOutsideCommittedPages(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	defer func(old uint64) { subpageSize = old }(subpageSize)
+	subpageSize = page / 4
+
+	dir := t.TempDir()
+	f := newSaveTestMemoryFile(t, dir, true /* diskBacked */)
+	fr := allocateSaveTestPages(t, f)
+	pwritePage(t, f, fr, 2, 1)
+	metadata, pages := saveTestPageFiles(t, f, false)
+
+	// Append a run that starts after the end of the allocated pages.
+	var pb pgallocpb.MemoryFileMetadataProto
+	if err := proto.Unmarshal(metadata[8:], &pb); err != nil {
+		t.Fatalf("proto.Unmarshal: %v", err)
+	}
+	if pb.Version != 2 {
+		t.Fatalf("metadata version is %d, want 2", pb.Version)
+	}
+	pb.SavedRuns = append(pb.SavedRuns, 16*page/subpageSize, 1)
+	data, err := proto.Marshal(&pb)
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	metadata = append(binary.LittleEndian.AppendUint64(nil, uint64(len(data))), data...)
+
+	restored := newSaveTestMemoryFile(t, dir, true /* diskBacked */)
+	loadDone := make(chan error, 1)
+	apfl, err := StartAsyncPagesFileLoad(
+		stateio.NewIOReader(bytes.NewReader(pages), page, 1 /* maxRanges */, 2 /* maxParallel */),
+		func(err error) { loadDone <- err },
+		nil,
+		AsyncPagesFileLoadOpts{},
+	)
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileLoad: %v", err)
+	}
+	var doneErrs []error
+	loadErr := restored.LoadFrom(context.Background(), bytes.NewReader(metadata), &LoadOpts{
+		PagesFile:    apfl,
+		DoneCallback: func(err error) { doneErrs = append(doneErrs, err) },
+	})
+	apfl.MemoryFilesDone()
+	if asyncErr := <-loadDone; asyncErr != nil {
+		t.Errorf("asynchronous page load: %v", asyncErr)
+	}
+	if loadErr == nil {
+		t.Fatal("LoadFrom succeeded, want error")
+	}
+	if len(doneErrs) != 1 || doneErrs[0] == nil {
+		t.Errorf("DoneCallback calls: %v, want one with an error", doneErrs)
+	}
+	if restored.asyncPageLoad.Load() != nil {
+		t.Error("MemoryFile is registered with async page loading")
+	}
 }
 
 func TestAsyncSaveToPreservesContents(t *testing.T) {
@@ -578,6 +751,54 @@ func (r *blockingPageReader) Wait(cs []stateio.Completion, minCompletions int) (
 	}
 	<-r.release
 	return r.AsyncReader.Wait(cs, minCompletions)
+}
+
+func TestAsyncLoadTempRefsOverlap(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	f := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, f)
+	amfl := asyncMemoryFileLoad{
+		f:                f,
+		partialPageReads: make(map[uint64]int),
+	}
+	sharedPage := memmap.FileRange{fr.Start + 2*page, fr.Start + 3*page}
+	// The first read covers two partial pages and the whole page between
+	// them. The second read covers another part of the last page.
+	first := memmap.FileRange{fr.Start + page/2, sharedPage.Start + page/4}
+	second := memmap.FileRange{sharedPage.Start + page/2, sharedPage.End}
+	// Two more reads start and end inside one other page.
+	innerPage := memmap.FileRange{fr.Start + 4*page, fr.Start + 5*page}
+	third := memmap.FileRange{innerPage.Start + page/8, innerPage.Start + page/4}
+	fourth := memmap.FileRange{innerPage.Start + page/2, innerPage.End - page/8}
+	f.mu.Lock()
+	amfl.incTempRefsLocked(first)
+	amfl.incTempRefsLocked(second)
+	amfl.incTempRefsLocked(third)
+	amfl.incTempRefsLocked(fourth)
+	f.mu.Unlock()
+	if got := amfl.partialPageReads[sharedPage.Start]; got != 2 {
+		t.Errorf("in-flight reads for shared page: got %d, want 2", got)
+	}
+	if got := amfl.partialPageReads[innerPage.Start]; got != 2 {
+		t.Errorf("in-flight reads for inner page: got %d, want 2", got)
+	}
+	if shared, pss := f.SharedBytes(fr); shared != 0 || pss != 0 {
+		t.Errorf("SharedBytes with only loader references: got (%d, %d), want (0, 0)", shared, pss)
+	}
+
+	amfl.decTempRefs(first)
+	if !f.HasUniqueRef(memmap.FileRange{fr.Start, sharedPage.Start}) || f.HasUniqueRef(sharedPage) {
+		t.Error("only the shared page should still have a temporary reference")
+	}
+	amfl.decTempRefs(second)
+	amfl.decTempRefs(third)
+	if !f.HasUniqueRef(memmap.FileRange{fr.Start, innerPage.Start}) || f.HasUniqueRef(innerPage) {
+		t.Error("only the inner page should still have a temporary reference")
+	}
+	amfl.decTempRefs(fourth)
+	if len(amfl.partialPageReads) != 0 || !f.HasUniqueRef(fr) {
+		t.Error("page loader still holds a reference after all reads finish")
+	}
 }
 
 func TestSharedBytesDiscountsAsyncLoadTempRef(t *testing.T) {
