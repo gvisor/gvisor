@@ -648,7 +648,8 @@ func (d *dentry) doCopyUpDataLocked(ctx context.Context, skipData, mayUnlockRena
 		Start: d.upperVD,
 	}
 	upperFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &upperPop, &vfs.OpenOptions{
-		Flags: linux.O_WRONLY,
+		// As in doCopyUpLocked, ConfigureMMap needs the FD to be readable.
+		Flags: linux.O_RDWR,
 	})
 	if err != nil {
 		return false, err
