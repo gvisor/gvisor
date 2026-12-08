@@ -605,7 +605,8 @@ const (
 	DirectIOAuto DirectIO = iota
 
 	// DirectIOOn always uses O_DIRECT. Restore fails if the filesystem holding
-	// the pages file does not support it.
+	// the pages file does not support it, or needs O_DIRECT I/O to be aligned
+	// to more than pagesFileBlockSize bytes.
 	DirectIOOn
 
 	// DirectIOOff never uses O_DIRECT.
@@ -807,13 +808,66 @@ func openCheckpointFile(dirFD int, dir, name string, flags int) (*os.File, error
 	return os.NewFile(uintptr(fd), filepath.Join(dir, name)), nil
 }
 
+// pagesFileBlockSize is the smallest unit in which the sentry writes and reads
+// the checkpoint pages file: a page on hosts with 4 KiB pages, and a 4 KiB
+// block of a disk-backed MemoryFile on hosts with larger pages.
+const pagesFileBlockSize = 4096
+
+// directIOAlignmentOK returns true if O_DIRECT I/O in units of
+// pagesFileBlockSize meets the alignment reported in stx, or if stx does not
+// report it.
+func directIOAlignmentOK(stx *unix.Statx_t) bool {
+	if stx.Mask&unix.STATX_DIOALIGN == 0 {
+		return true
+	}
+	return stx.Dio_offset_align != 0 && pagesFileBlockSize%stx.Dio_offset_align == 0 &&
+		stx.Dio_mem_align != 0 && pagesFileBlockSize%stx.Dio_mem_align == 0
+}
+
+// directIOAligned returns true if O_DIRECT I/O on f in units of
+// pagesFileBlockSize meets f's alignment requirements, or if the kernel does not
+// report them.
+func directIOAligned(f *os.File) bool {
+	var stx unix.Statx_t
+	if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_DIOALIGN, &stx); err != nil {
+		return true
+	}
+	return directIOAlignmentOK(&stx)
+}
+
+// clearDirectIO turns off O_DIRECT on f.
+func clearDirectIO(f *os.File) error {
+	flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
+	if err != nil {
+		return err
+	}
+	_, err = unix.FcntlInt(f.Fd(), unix.F_SETFL, flags&^unix.O_DIRECT)
+	return err
+}
+
 // openPagesFile opens the checkpoint pages file for reading. Its contents are
-// page-aligned, so it can be opened with O_DIRECT.
+// aligned to pagesFileBlockSize, so it can be opened with O_DIRECT unless the
+// file needs larger alignment.
 func openPagesFile(dirFD int, imagePath string, directIO DirectIO) (*os.File, error) {
 	if directIO != DirectIOOff {
 		pf, err := openCheckpointFile(dirFD, imagePath, checkpointfiles.PagesFileName, unix.O_RDONLY|unix.O_DIRECT)
-		if err == nil || directIO == DirectIOOn || !errors.Is(err, unix.EINVAL) {
-			return pf, err
+		if err == nil {
+			if directIOAligned(pf) {
+				return pf, nil
+			}
+			if directIO == DirectIOOn {
+				pf.Close()
+				return nil, fmt.Errorf("O_DIRECT on pages file %q needs alignment larger than %d bytes", path.Join(imagePath, checkpointfiles.PagesFileName), pagesFileBlockSize)
+			}
+			log.Infof("PERF: Reading pages file %q through the page cache: O_DIRECT needs alignment larger than %d bytes", path.Join(imagePath, checkpointfiles.PagesFileName), pagesFileBlockSize)
+			if err := clearDirectIO(pf); err != nil {
+				pf.Close()
+				return nil, fmt.Errorf("turning off O_DIRECT on pages file %q: %w", path.Join(imagePath, checkpointfiles.PagesFileName), err)
+			}
+			return pf, nil
+		}
+		if directIO == DirectIOOn || !errors.Is(err, unix.EINVAL) {
+			return nil, err
 		}
 		// EINVAL means that the filesystem does not support O_DIRECT.
 		log.Infof("PERF: Reading pages file %q through the page cache: O_DIRECT is not supported", path.Join(imagePath, checkpointfiles.PagesFileName))
@@ -2431,7 +2485,8 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 		pagesFilePath := filepath.Join(path, checkpointfiles.PagesFileName)
 		pagesWriteFlags := os.O_CREATE | os.O_EXCL | os.O_RDWR
 		if direct {
-			// The writes will be page-aligned, so it can be opened with O_DIRECT.
+			// The writes will be aligned to pagesFileBlockSize, so it can be
+			// opened with O_DIRECT unless the file needs larger alignment.
 			pagesWriteFlags |= syscall.O_DIRECT
 		}
 		f, err := os.OpenFile(pagesFilePath, pagesWriteFlags, 0644)
@@ -2439,6 +2494,12 @@ func createSaveFiles(path string, direct bool, compression statefile.Compression
 			return nil, fmt.Errorf("creating checkpoint pages file %q: %w", pagesFilePath, err)
 		}
 		files = append(files, f)
+		if direct && !directIOAligned(f) {
+			log.Infof("PERF: Writing pages file %q through the page cache: O_DIRECT needs alignment larger than %d bytes", pagesFilePath, pagesFileBlockSize)
+			if err := clearDirectIO(f); err != nil {
+				return nil, fmt.Errorf("turning off O_DIRECT on checkpoint pages file %q: %w", pagesFilePath, err)
+			}
+		}
 	}
 
 	clean.Release()
