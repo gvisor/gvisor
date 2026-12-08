@@ -1,5 +1,6 @@
 load("//tools:defs.bzl", "go_binary", "go_cov")
 load("//tools:deps.bzl", "deps_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -166,3 +167,5 @@ deps_test(
         ":gvisor_sentry_plugin_stack",
     ],
 )
+
+starlark_sources()

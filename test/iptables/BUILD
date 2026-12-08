@@ -1,5 +1,6 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -82,3 +83,5 @@ sh_test(
     ],
     visibility = ["//:sandbox"],
 )
+
+starlark_sources()

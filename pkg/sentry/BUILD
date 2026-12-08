@@ -1,3 +1,5 @@
+load("//tools:starlark_sources.bzl", "starlark_sources")
+
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
@@ -16,3 +18,5 @@ package_group(
         "//tools/go_marshal/...",
     ],
 )
+
+starlark_sources()

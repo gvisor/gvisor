@@ -1,6 +1,7 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_setting")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//tools:defs.bzl", "bzl_library", "go_cov", "gotsan_flag_values", "gotsan_values", "select_goarch")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -120,3 +121,5 @@ py_test(
         "//:.clang-format",
     ],
 )
+
+starlark_sources()

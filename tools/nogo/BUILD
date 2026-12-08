@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "bzl_library", "go_binary", "go_reset_target", "select_goarch", "select_goos")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//tools/nogo:defs.bzl", "nogo_stdlib", "nogo_target")
 
 package(
@@ -39,3 +40,5 @@ bzl_library(
     srcs = ["defs.bzl"],
     visibility = ["//visibility:private"],
 )
+
+starlark_sources()

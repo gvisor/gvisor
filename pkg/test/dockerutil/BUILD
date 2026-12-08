@@ -1,5 +1,6 @@
 load("@bazel_lib//lib:copy_file.bzl", "copy_file")
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -67,3 +68,5 @@ go_test(
     tags = ["manual"],
     visibility = ["//:sandbox"],
 )
+
+starlark_sources()

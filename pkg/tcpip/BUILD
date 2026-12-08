@@ -1,5 +1,6 @@
 load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools:deps.bzl", "deps_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
@@ -145,3 +146,5 @@ go_test(
         "//pkg/tcpip/faketime",
     ],
 )
+
+starlark_sources()

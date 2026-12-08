@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -20,3 +21,5 @@ go_library(
         "//pkg/sentry/kernel",
     ],
 )
+
+starlark_sources()
