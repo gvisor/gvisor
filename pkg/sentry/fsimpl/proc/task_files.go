@@ -600,6 +600,9 @@ func (fd *memFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 		return 0, nil
 	}
 	m := fd.mm
+	if t := kernel.TaskFromContext(ctx); t != nil && !t.InitPtraceAllowsMM(m) {
+		return 0, linuxerr.EACCES
+	}
 	if m == nil || !m.IncUsers() {
 		return 0, nil
 	}
@@ -627,6 +630,9 @@ func (fd *memFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 		return 0, nil
 	}
 	m := fd.mm
+	if t := kernel.TaskFromContext(ctx); t != nil && !t.InitPtraceAllowsMM(m) {
+		return 0, linuxerr.EACCES
+	}
 	if m == nil || !m.IncUsers() {
 		return 0, nil
 	}

@@ -112,25 +112,28 @@ const (
 //
 // +checklocksexclude:target.mu
 func (t *Task) CanTrace(target *Task, attach bool) bool {
-	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
-	return t.canTraceWithMM(target, attach, targetMM, targetUserDumpable)
+	targetMM, targetUserDumpable, targetFDTable := target.ptraceTargetState()
+	return t.canTraceWithMM(target, attach, targetMM, targetUserDumpable, targetFDTable)
 }
 
-// memoryManagerAndUserDumpable returns t's MemoryManager and, for use when it
-// is nil, the dumpability it had when it was released.
-func (t *Task) memoryManagerAndUserDumpable() (*mm.MemoryManager, bool) {
+// ptraceTargetState snapshots t's MemoryManager, cached dumpability, and
+// FDTable under t.mu.
+func (t *Task) ptraceTargetState() (*mm.MemoryManager, bool, *FDTable) {
 	var targetMM *mm.MemoryManager
 	var targetUserDumpable bool
+	var targetFDTable *FDTable
 	t.WithMuLocked(func(t *Task) {
 		targetMM = t.MemoryManager()
 		targetUserDumpable = t.userDumpable
+		targetFDTable = t.fdTable
 	})
-	return targetMM, targetUserDumpable
+	return targetMM, targetUserDumpable, targetFDTable
 }
 
-// canTraceWithMM implements CanTrace, performing the dumpability check
-// against the given targetMM and targetUserDumpable.
-func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool) bool {
+// canTraceWithMM implements CanTrace, performing the init-ptrace and
+// dumpability checks against the given targetMM, targetUserDumpable, and
+// targetFDTable.
+func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool, targetFDTable *FDTable) bool {
 	// "If the calling thread and the target thread are in the same thread
 	// group, access is always allowed." - ptrace(2)
 	//
@@ -141,6 +144,9 @@ func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryMana
 	// the same ->mm."
 	if t.tg == target.tg {
 		return true
+	}
+	if !t.initPtraceAllowed(target, attach, targetMM, targetFDTable) {
+		return false
 	}
 
 	if !t.canTraceStandardWithMM(target, attach, targetMM, targetUserDumpable) {
@@ -172,14 +178,14 @@ func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryMana
 //
 // +checklocksexclude:target.mu
 func (t *Task) CanTraceAndGetMM(target *Task, attach bool) (*mm.MemoryManager, error) {
-	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
+	targetMM, targetUserDumpable, targetFDTable := target.ptraceTargetState()
 	if targetMM == nil {
 		return nil, linuxerr.ESRCH
 	}
 	if !targetMM.IncUsers() {
 		return nil, linuxerr.EFAULT
 	}
-	if !t.canTraceWithMM(target, attach, targetMM, targetUserDumpable) {
+	if !t.canTraceWithMM(target, attach, targetMM, targetUserDumpable, targetFDTable) {
 		// canTraceWithMM holds no locks on return, so dropping what may be
 		// the last reference to the MemoryManager is safe here.
 		targetMM.DecUsers(t)
@@ -196,8 +202,12 @@ func (t *Task) canTraceLocked(target *Task, attach bool) bool {
 	if t.tg == target.tg {
 		return true
 	}
+	targetMM, targetUserDumpable, targetFDTable := target.ptraceTargetState()
+	if !t.initPtraceAllowed(target, attach, targetMM, targetFDTable) {
+		return false
+	}
 
-	if !t.canTraceStandard(target, attach) {
+	if !t.canTraceStandardWithMM(target, attach, targetMM, targetUserDumpable) {
 		return false
 	}
 	if !t.landlockMayTrace(target) {
@@ -212,13 +222,68 @@ func (t *Task) canTraceLocked(target *Task, attach bool) bool {
 	return true
 }
 
-// canTraceStandard performs standard ptrace access checks as defined by
-// kernel/ptrace.c:__ptrace_may_access as well as the commoncap LSM
-// implementation of the security_ptrace_access_check() interface, which is
-// always invoked.
+// initPtraceAllowed reports whether the kernel's InitPtracePolicy permits t to
+// trace target.
+//
+// Preconditions: t.tg != target.tg.
+func (t *Task) initPtraceAllowed(target *Task, attach bool, targetMM *mm.MemoryManager, targetFDTable *FDTable) bool {
+	if !attach || t.k.initPtrace == InitPtraceAllow {
+		return true
+	}
+	if t.tg == t.k.globalInit {
+		return true
+	}
+	if target.tg == t.k.globalInit {
+		return false
+	}
+	if targetMM != nil && targetMM == t.k.globalInitMM.Load() {
+		return false
+	}
+	if targetFDTable != nil && targetFDTable.globalInitRefs.Load() > 0 {
+		return false
+	}
+	return true
+}
+
+// InitPtraceAllowsMM reports whether the kernel's InitPtracePolicy permits t
+// to access memory manager m through an already-open handle such as
+// /proc/[pid]/mem.
+//
+// +checklocksexclude:t.mu
+func (t *Task) InitPtraceAllowsMM(m *mm.MemoryManager) bool {
+	if t.k.initPtrace == InitPtraceAllow || t.tg == t.k.globalInit {
+		return true
+	}
+	if m == nil || m != t.k.globalInitMM.Load() {
+		return true
+	}
+	var ownMM *mm.MemoryManager
+	t.WithMuLocked(func(t *Task) {
+		ownMM = t.MemoryManager()
+	})
+	return ownMM == m
+}
+
+// InitPtraceAllowsProcFD reports whether the kernel's InitPtracePolicy permits
+// t to traverse target's /proc/[pid]/fd/[fd] symlinks.
 //
 // +checklocksexclude:target.mu
-func (t *Task) canTraceStandard(target *Task, attach bool) bool {
+func (t *Task) InitPtraceAllowsProcFD(target *Task) bool {
+	if t.k.initPtrace == InitPtraceAllow || t.tg == target.tg || t.tg == t.k.globalInit {
+		return true
+	}
+	if target.tg == t.k.globalInit {
+		return false
+	}
+	targetMM, _, targetFDTable := target.ptraceTargetState()
+	return t.initPtraceAllowed(target, true /* attach */, targetMM, targetFDTable)
+}
+
+// canTraceStandardWithMM performs standard ptrace access checks as defined by
+// kernel/ptrace.c:__ptrace_may_access as well as the commoncap LSM
+// implementation of the security_ptrace_access_check() interface, which is
+// always invoked, using the given targetMM and targetUserDumpable.
+func (t *Task) canTraceStandardWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool) bool {
 	// """
 	// TODO(gvisor.dev/issue/260): 1. If the access mode specifies
 	// PTRACE_MODE_FSCREDS (ED: snipped, doesn't exist until Linux 4.5).
@@ -262,14 +327,6 @@ func (t *Task) canTraceStandard(target *Task, attach bool) bool {
 	// PTRACE_MODE_READ and PTRACE_MODE_ATTACH. (ED: From earlier in this
 	// section: "the commoncap LSM ... is always invoked".)
 	// """
-	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
-	return t.canTraceStandardWithMM(target, attach, targetMM, targetUserDumpable)
-}
-
-// canTraceStandardWithMM is the same as canTraceStandard, but performs the
-// dumpability check against the given targetMM and targetUserDumpable rather
-// than fetching them from target.
-func (t *Task) canTraceStandardWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool) bool {
 	callerCreds := t.Credentials()
 	targetCreds := target.Credentials()
 	hasPtraceCapInTargetNS := callerCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, targetCreds.UserNamespace)
@@ -646,6 +703,12 @@ func (t *Task) ptraceTraceme() error {
 	if !t.parent.landlockMayTrace(t) {
 		return linuxerr.EPERM
 	}
+	if t.parent.tg != t.tg {
+		targetMM, _, targetFDTable := t.ptraceTargetState()
+		if !t.parent.initPtraceAllowed(t, true /* attach */, targetMM, targetFDTable) {
+			return linuxerr.EPERM
+		}
+	}
 	if !t.canTracemeLocked() {
 		return linuxerr.EPERM
 	}
@@ -666,7 +729,7 @@ func (t *Task) ptraceTraceme() error {
 // to call after t has released its MemoryManager or after the address space has
 // already been prepared.
 func (t *Task) prepareForPtrace(ctx context.Context) error {
-	targetMM, _ := t.memoryManagerAndUserDumpable()
+	targetMM, _, _ := t.ptraceTargetState()
 	if targetMM == nil || !targetMM.IncUsers() {
 		return nil
 	}
@@ -828,6 +891,10 @@ func (t *Task) forgetTracerLocked() {
 	// Unset t.trapStopPending, which might have been set by PTRACE_INTERRUPT. If
 	// it wasn't, it will be reset via t.groupStopPending after the following.
 	t.trapStopPending = false
+	// Unset t.trapNotifyPending, which might have been set by a group stop
+	// transition while PTRACE_SEIZEd. Leaving it set with no tracer would cause
+	// runInterrupt to park the task in a spurious groupStop.
+	t.trapNotifyPending = false
 	// If t's thread group is in a group stop and t is eligible to participate,
 	// make it do so. This is essentially the reverse of the special case in
 	// ptraceAttach, which converts a group stop to a ptrace stop. ("Handling
