@@ -224,7 +224,7 @@ func (d *dentry) doCopyUpLocked(ctx context.Context, forSyntheticMountpoint, met
 	}
 	switch ftype {
 	case linux.S_IFREG:
-		if !skipData && d.fs.creatorLandlock != nil {
+		if !metacopy && !skipData && d.fs.creatorLandlock != nil {
 			if err := d.checkCopyUpData(ctx, parent, &oldStat); err != nil {
 				return err
 			}
@@ -627,6 +627,22 @@ func (d *dentry) doCopyUpDataLocked(ctx context.Context, skipData, mayUnlockRena
 	}
 
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
+	if !skipData && d.fs.creatorLandlock != nil {
+		// The data that doCopyUpLocked left on the lower layer is copied
+		// here, so the check that it skipped is made here.
+		lowerStat, err := vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
+			Root:  d.lowerVDs[0],
+			Start: d.lowerVDs[0],
+		}, &vfs.StatOptions{
+			Mask: linux.STATX_SIZE,
+		})
+		if err != nil {
+			return false, err
+		}
+		if err := d.checkCopyUpData(ctx, d.parent.Load(), &lowerStat); err != nil {
+			return false, err
+		}
+	}
 	upperPop := vfs.PathOperation{
 		Root:  d.upperVD,
 		Start: d.upperVD,

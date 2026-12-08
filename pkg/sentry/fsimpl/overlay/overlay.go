@@ -967,6 +967,9 @@ func (fs *filesystem) openMetacopyLower(ctx context.Context, redirect string) (i
 	if size < 0 {
 		return nil, 0, fmt.Errorf("lower layer file %q has invalid size %d", redirect, st.Size)
 	}
+	if err := fs.checkLayerAccess(ctx, lowerVD, linux.LANDLOCK_ACCESS_FS_READ_FILE); err != nil {
+		return nil, 0, err
+	}
 	fd, err := fs.vfsfs.VirtualFilesystem().OpenAt(ctx, fs.creds, &vfs.PathOperation{
 		Root:  lowerVD,
 		Start: lowerVD,
