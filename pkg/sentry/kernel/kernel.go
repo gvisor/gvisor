@@ -1219,6 +1219,15 @@ func (k *Kernel) LoadFrom(ctx context.Context, r io.Reader, asyncMFLoader *Async
 //
 // Preconditions: k is not in use.
 func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, asyncMFLoader *AsyncMFLoader, timeReady chan struct{}, clocks sentrytime.Clocks, outFD *os.File) error {
+	return k.ExtractContainerRootfsUpperLayer(ctx, r, asyncMFLoader, timeReady, clocks, "", outFD)
+}
+
+// ExtractContainerRootfsUpperLayer partially restores the kernel state and
+// extracts the specified container's rootfs upper layer to the provided file.
+// When containerID is empty, extracts the global init container's rootfs.
+//
+// Preconditions: k is not in use.
+func (k *Kernel) ExtractContainerRootfsUpperLayer(ctx context.Context, r io.Reader, asyncMFLoader *AsyncMFLoader, timeReady chan struct{}, clocks sentrytime.Clocks, containerID string, outFD *os.File) error {
 	loadStart := time.Now()
 
 	k.runningTasksCond.L = &k.runningTasksMu
@@ -1266,11 +1275,29 @@ func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, async
 
 	log.Infof("Overall load took [%s] after async work", time.Since(loadStart))
 
-	// Now call TarRootfsUpperLayer on the root filesystem
-	mntns := k.GlobalInitMountNamespace()
-	if mntns == nil {
-		return fmt.Errorf("cannot serialize rootfs upper layer: sandbox has no root mount namespace")
+	// Now call TarUpperLayer on the target container's root filesystem.
+	var mntns *vfs.MountNamespace
+	if containerID == "" {
+		if tg := k.GlobalInit(); tg != nil {
+			if leader := tg.Leader(); leader != nil {
+				mntns = leader.GetMountNamespace()
+			}
+		}
+		if mntns == nil {
+			return fmt.Errorf("cannot serialize rootfs upper layer: sandbox has no root mount namespace")
+		}
+	} else {
+		for _, tg := range k.RootPIDNamespace().ThreadGroups() {
+			if leader := tg.Leader(); leader != nil && tg.IsContainerInit() && leader.ContainerID() == containerID {
+				mntns = leader.GetMountNamespace()
+				break
+			}
+		}
+		if mntns == nil {
+			return fmt.Errorf("cannot serialize rootfs upper layer: failed to find mount namespace for container %q", containerID)
+		}
 	}
+	defer mntns.DecRef(ctx)
 	root := mntns.Root(ctx)
 	defer root.DecRef(ctx)
 	ts, ok := root.Mount().Filesystem().Impl().(vfs.TarSerializer)
