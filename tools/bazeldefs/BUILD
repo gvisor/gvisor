@@ -32,7 +32,23 @@ bzl_library(
     name = "go_bzl",
     srcs = ["go.bzl"],
     visibility = ["//visibility:private"],
+    deps = [
+        ":defs_bzl",
+        ":test_architectures_bzl",
+    ],
+)
+
+bzl_library(
+    name = "test_architectures_bzl",
+    srcs = ["test_architectures.bzl"],
+    visibility = ["//visibility:private"],
     deps = [":defs_bzl"],
+)
+
+config_setting(
+    name = "multi_arch_test_workers",
+    define_values = {"multi_arch_test_workers": "true"},
+    visibility = ["//visibility:public"],
 )
 
 # Keep Go's pure/cgo mode in its build settings, not the target platform:
