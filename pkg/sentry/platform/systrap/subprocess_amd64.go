@@ -207,6 +207,11 @@ func setArchSpecificRegs(msgSelf uint64, regs *arch.Registers) {
 func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {
 }
 
+// PostFork implements platform.AddressSpace.PostFork.
+func (s *subprocess) PostFork() {
+	s.usertrap.PostFork() // +checklocksforce: PreFork acquires the lock.
+}
+
 func sigErrorToAccessType(sigError uint64) hostarch.AccessType {
 	switch {
 	case sigError&linux.X86_PF_WRITE != 0:

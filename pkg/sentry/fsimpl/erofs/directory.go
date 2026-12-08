@@ -66,7 +66,7 @@ func (i *inode) lookup(name string) (uint64, error) {
 	// Lazily fetch dirents.
 	if i.dirMu.TryRLock() {
 		dirents = i.dirents // +checklocksforce: TryRLock.
-		i.dirMu.RUnlock()   // +checklocksforce: TryRLock.
+		i.dirMu.RUnlock()
 	}
 
 	if dirents == nil {
