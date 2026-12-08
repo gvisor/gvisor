@@ -48,6 +48,7 @@ import (
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -214,6 +215,226 @@ func TestSignalUnkillablePolicyRestore(t *testing.T) {
 				}
 				if !killedBySIGKILL(ws) {
 					t.Fatalf("expected container killed by SIGKILL under policy=none after restore, got %v (status=%d)", ws, ws.ExitStatus())
+				}
+			})
+		})
+	}
+}
+
+// TestInitPtracePolicyRestore verifies that restore-time InitPtracePolicy
+// configuration is applied across checkpoint and restore, both when preserving
+// the policy and when changing it at restore time.
+func TestInitPtracePolicyRestore(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name                string
+				savePolicy          config.InitPtracePolicy
+				restorePolicy       config.InitPtracePolicy
+				explicitRestoreFlag bool
+				expectAttach        string
+			}{
+				{
+					name:          "DenyAttachPreserved",
+					savePolicy:    config.InitPtraceDenyAttach,
+					restorePolicy: config.InitPtraceDenyAttach,
+					expectAttach:  "deny",
+				},
+				{
+					name:          "AllowToDenyAttachOnRestore",
+					savePolicy:    config.InitPtraceAllow,
+					restorePolicy: config.InitPtraceDenyAttach,
+					expectAttach:  "deny",
+				},
+				{
+					name:          "DenyAttachPreservedWhenRestoreOmitsFlag",
+					savePolicy:    config.InitPtraceDenyAttach,
+					restorePolicy: config.InitPtraceAllow,
+					// Omitting --init-ptrace-policy on restore preserves a checkpointed
+					// deny-attach policy instead of silently downgrading to allow.
+					expectAttach: "deny",
+				},
+				{
+					name:                "DenyAttachToExplicitAllowOnRestore",
+					savePolicy:          config.InitPtraceDenyAttach,
+					restorePolicy:       config.InitPtraceAllow,
+					explicitRestoreFlag: true,
+					expectAttach:        "allow",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					saveConf := *conf
+					saveConf.InitPtracePolicy = tc.savePolicy
+
+					spec := testutil.NewSpecWithArgs("/bin/sh", "-c", "exec 0</dev/null; exec sleep 1000")
+					_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &saveConf)
+					if err != nil {
+						t.Fatalf("error setting up container: %v", err)
+					}
+					defer cleanup()
+
+					args := Args{
+						ID:        testutil.RandomContainerID(),
+						Spec:      spec,
+						BundleDir: bundleDir,
+					}
+					cont, err := New(&saveConf, args)
+					if err != nil {
+						t.Fatalf("error creating container: %v", err)
+					}
+					defer cont.Destroy()
+					if err := cont.Start(&saveConf); err != nil {
+						t.Fatalf("error starting container: %v", err)
+					}
+					if err := waitForProcessCount(cont, 1); err != nil {
+						t.Fatalf("timed out waiting for init process: %v", err)
+					}
+
+					dir := checkpointDir(t)
+					if err := cont.Checkpoint(&saveConf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+						t.Fatalf("error checkpointing container: %v", err)
+					}
+					cont.Destroy()
+					cont = nil
+
+					restoreConf := saveConf
+					restoreConf.InitPtracePolicy = tc.restorePolicy
+					if tc.explicitRestoreFlag {
+						fs := flag.NewFlagSet("test-restore", flag.ContinueOnError)
+						config.RegisterFlags(fs)
+						restoreFlags := append(restoreConf.ToFlags(), "--init-ptrace-policy="+tc.restorePolicy.String())
+						if err := fs.Parse(restoreFlags); err != nil {
+							t.Fatalf("fs.Parse(%v) failed: %v", restoreFlags, err)
+						}
+						parsedConf, err := config.NewFromFlags(fs)
+						if err != nil {
+							t.Fatalf("config.NewFromFlags failed: %v", err)
+						}
+						restoreConf = *parsedConf
+					}
+					cont2, err := New(&restoreConf, args)
+					if err != nil {
+						t.Fatalf("error creating restored container: %v", err)
+					}
+					defer cont2.Destroy()
+
+					if err := cont2.Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+						t.Fatalf("error restoring container: %v", err)
+					}
+					if err := waitForProcessCount(cont2, 1); err != nil {
+						t.Fatalf("timed out waiting for restored init process: %v", err)
+					}
+
+					if out, err := executeCombinedOutput(&restoreConf, cont2, nil, app, "ptrace-probe", "--pid=1", "--expect-attach="+tc.expectAttach); err != nil {
+						t.Fatalf("ptrace-probe on PID 1 failed after restore: %v, output: %s", err, out)
+					}
+				})
+			}
+
+			t.Run("AllowToDenyAttachDetachesTracerAndBlocksPreOpenedMem", func(t *testing.T) {
+				saveConf := *conf
+				saveConf.InitPtracePolicy = config.InitPtraceAllow
+
+				workDir, err := os.MkdirTemp(testutil.TmpDir(), "ptrace-restore")
+				if err != nil {
+					t.Fatalf("os.MkdirTemp failed: %v", err)
+				}
+				defer os.RemoveAll(workDir)
+				if err := os.Chmod(workDir, 0777); err != nil {
+					t.Fatalf("os.Chmod failed: %v", err)
+				}
+				var (
+					pidPath    = filepath.Join(workDir, "peer.pid")
+					readyPath  = filepath.Join(workDir, "ready")
+					resultPath = filepath.Join(workDir, "result")
+					logPath    = filepath.Join(workDir, "peer.log")
+				)
+				// Spawn the peer as a child of PID 1 (not via runsc exec, whose
+				// OriginExec processes are killed on restore). Wait for PID 1 to
+				// exec sleep before opening /proc/1/mem so the FD binds to
+				// sleep's MemoryManager.
+				initCmd := fmt.Sprintf(
+					"exec 0</dev/null; (while [ \"$(cat /proc/1/comm)\" != sleep ]; do :; done; exec %q ptrace-probe --pid=1 --hold-mem-ready=%q --hold-mem-result=%q) 1>%q 2>&1 & echo $! > %q; exec sleep 1000",
+					app, readyPath, resultPath, logPath, pidPath,
+				)
+				spec := testutil.NewSpecWithArgs("/bin/sh", "-c", initCmd)
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &saveConf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+
+				args := Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				}
+				cont, err := New(&saveConf, args)
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(&saveConf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+				if err := testutil.Poll(func() error {
+					_, err := os.Stat(readyPath)
+					return err
+				}, 10*time.Second); err != nil {
+					peerLog, _ := os.ReadFile(logPath)
+					t.Fatalf("timed out waiting for peer to attach and open /proc/1/mem: %v (peer log: %s)", err, peerLog)
+				}
+				pidBytes, err := os.ReadFile(pidPath)
+				if err != nil {
+					t.Fatalf("reading peer PID: %v", err)
+				}
+				peerPID, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+				if err != nil {
+					t.Fatalf("parsing peer PID %q: %v", pidBytes, err)
+				}
+
+				dir := checkpointDir(t)
+				if err := cont.Checkpoint(&saveConf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+					t.Fatalf("error checkpointing container: %v", err)
+				}
+				cont.Destroy()
+				cont = nil
+
+				restoreConf := saveConf
+				restoreConf.InitPtracePolicy = config.InitPtraceDenyAttach
+				cont2, err := New(&restoreConf, args)
+				if err != nil {
+					t.Fatalf("error creating restored container: %v", err)
+				}
+				defer cont2.Destroy()
+				if err := cont2.Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+					t.Fatalf("error restoring container: %v", err)
+				}
+
+				if out, err := executeCombinedOutput(&restoreConf, cont2, nil, "/bin/sh", "-c", "grep -q '^TracerPid:[[:space:]]*0$' /proc/1/status"); err != nil {
+					t.Fatalf("PID 1 still traced after deny-attach restore: %v, output: %s", err, out)
+				}
+				if err := cont2.SignalProcess(unix.SIGUSR1, int32(peerPID)); err != nil {
+					t.Fatalf("signaling restored peer %d: %v", peerPID, err)
+				}
+				var result string
+				if err := testutil.Poll(func() error {
+					out, err := os.ReadFile(resultPath)
+					if err != nil {
+						return err
+					}
+					result = strings.TrimSpace(string(out))
+					return nil
+				}, 10*time.Second); err != nil {
+					peerLog, _ := os.ReadFile(logPath)
+					t.Fatalf("timed out waiting for post-restore peer check result: %v (peer log: %s)", err, peerLog)
+				}
+				if result != "ok" {
+					t.Fatalf("post-restore pre-opened /proc/1/mem & detach check failed: %s", result)
 				}
 			})
 		})

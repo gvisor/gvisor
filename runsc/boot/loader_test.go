@@ -804,6 +804,29 @@ func TestSignalUnkillablePolicyMapping(t *testing.T) {
 	}
 }
 
+func TestInitPtracePolicyMapping(t *testing.T) {
+	for _, tc := range []struct {
+		confPolicy   config.InitPtracePolicy
+		kernelPolicy kernel.InitPtracePolicy
+	}{
+		{config.InitPtraceAllow, kernel.InitPtraceAllow},
+		{config.InitPtraceDenyAttach, kernel.InitPtraceDenyAttach},
+	} {
+		if got := initPtracePolicy(tc.confPolicy); got != tc.kernelPolicy {
+			t.Errorf("initPtracePolicy(%d) = %v, want %v", tc.confPolicy, got, tc.kernelPolicy)
+		}
+	}
+
+	t.Run("InvalidPanics", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Errorf("expected panic for invalid policy, got none")
+			}
+		}()
+		_ = initPtracePolicy(config.InitPtracePolicy(-1))
+	})
+}
+
 func TestRunRecordsHostFS(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -1052,6 +1052,10 @@ func (t *Task) Unshare(flags int32) error {
 		newFSContext = nil
 	}
 	if newFDTable != nil {
+		if t.tg == t.k.globalInit {
+			newFDTable.globalInitRefs.Add(1)
+			t.fdTable.globalInitRefs.Add(-1)
+		}
 		t.fdTable, newFDTable = newFDTable, t.fdTable
 	}
 	if newChildPIDNS != nil {
@@ -1084,6 +1088,10 @@ func (t *Task) UnshareFdTable(maxFd int32) {
 	t.mu.Lock()
 	oldFDTable := t.fdTable
 	t.fdTable = oldFDTable.Fork(t, maxFd)
+	if t.tg == t.k.globalInit {
+		t.fdTable.globalInitRefs.Add(1)
+		oldFDTable.globalInitRefs.Add(-1)
+	}
 	t.mu.Unlock()
 
 	oldFDTable.DecRef(t)

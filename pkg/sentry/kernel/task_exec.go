@@ -389,6 +389,9 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	t.mu.Lock()
 	oldImage := t.image
 	t.image = *r.image
+	if t.tg == t.k.globalInit {
+		t.k.globalInitMM.Store(r.image.MemoryManager)
+	}
 	t.mu.Unlock()
 
 	// Don't hold t.mu while calling t.image.release(), that may

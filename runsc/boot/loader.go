@@ -973,6 +973,7 @@ func New(args Args) (*Loader, error) {
 		MaxFDLimit:           maxFDLimit,
 		Cgroup2FSInit:        cgroup2fs.NewFilesystem,
 		SignalUnkillable:     signalUnkillablePolicy(args.Conf.SignalUnkillablePolicy),
+		InitPtrace:           initPtracePolicy(args.Conf.InitPtracePolicy),
 		DumpGoroutinesSignal: linux.Signal(args.Conf.DumpGoroutinesSignal),
 	}); err != nil {
 		return nil, fmt.Errorf("initializing kernel: %w", err)
@@ -1014,6 +1015,9 @@ func New(args Args) (*Loader, error) {
 		l.root.procArgs = procArgs
 	} else {
 		l.k.RootPIDNamespace().ReserveInitTID()
+		if args.Conf.InitPtracePolicy == config.InitPtraceDenyAttach {
+			log.Warningf("SECURITY: --init-ptrace-policy=deny-attach has no effect with --no-root-container (no root PID namespace init process).")
+		}
 	}
 	args.StartupTimer.Reached("process args created")
 
@@ -3195,5 +3199,18 @@ func signalUnkillablePolicy(p config.SignalUnkillablePolicy) kernel.SignalUnkill
 		return kernel.SignalUnkillableNone
 	default:
 		return kernel.SignalUnkillableNone
+	}
+}
+
+// initPtracePolicy maps the runsc config init-ptrace policy to the
+// corresponding kernel policy.
+func initPtracePolicy(p config.InitPtracePolicy) kernel.InitPtracePolicy {
+	switch p {
+	case config.InitPtraceDenyAttach:
+		return kernel.InitPtraceDenyAttach
+	case config.InitPtraceAllow:
+		return kernel.InitPtraceAllow
+	default:
+		panic(fmt.Sprintf("invalid init ptrace policy %d", p))
 	}
 }

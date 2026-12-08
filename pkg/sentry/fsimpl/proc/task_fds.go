@@ -234,6 +234,9 @@ func (s *fdSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDen
 	if !kernel.ContextCanTrace(ctx, s.task, false) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
+	if t := kernel.TaskFromContext(ctx); t != nil && !t.InitPtraceAllowsProcFD(s.task) {
+		return vfs.VirtualDentry{}, "", linuxerr.EACCES
+	}
 	file, _ := s.task.GetFileAndFlags(s.fd)
 	if file == nil {
 		return vfs.VirtualDentry{}, "", linuxerr.ENOENT

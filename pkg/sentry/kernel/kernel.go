@@ -41,6 +41,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -194,6 +195,12 @@ type Kernel struct {
 	// signals under Linux SIGNAL_UNKILLABLE semantics (see SignalUnkillablePolicy).
 	signalUnkillable SignalUnkillablePolicy
 
+	// initPtrace controls PTRACE_MODE_ATTACH access and /proc/[pid]/fd/*
+	// symlink traversal against the root PID namespace init process from other
+	// thread groups (see InitPtracePolicy). Mutable before Start via
+	// SetInitPtracePolicy; immutable thereafter.
+	initPtrace InitPtracePolicy
+
 	// dumpGoroutinesSignal is the signal that triggers a non-fatal goroutine
 	// stack dump. If 0, goroutine dumping on signal is disabled.
 	dumpGoroutinesSignal linux.Signal
@@ -217,6 +224,10 @@ type Kernel struct {
 	// SupervisorContext caller contract. checklocks cannot express this
 	// publication rule or carry that contract into a Value callback.
 	globalInit *ThreadGroup
+
+	// globalInitMM is the MemoryManager currently in use by globalInit, or nil
+	// if globalInit has not been created or has exited.
+	globalInitMM atomic.Pointer[mm.MemoryManager] `state:".(*mm.MemoryManager)"`
 
 	// syslog is the kernel log.
 	syslog syslog
@@ -523,6 +534,28 @@ const (
 	SignalUnkillableLinux
 )
 
+// InitPtracePolicy controls whether other thread groups may attach to or
+// traverse /proc/[pid]/fd/* symlinks of the root PID namespace init process.
+type InitPtracePolicy int
+
+// InitPtracePolicy values.
+const (
+	// InitPtraceAllow leaves ptrace access checks for the root PID namespace
+	// init process unchanged.
+	InitPtraceAllow InitPtracePolicy = iota
+
+	// InitPtraceDenyAttach denies PTRACE_MODE_ATTACH operations (including
+	// ptrace(2) attach, seize, and traceme, /proc/[pid]/mem opens and I/O on
+	// pre-opened handles, process_vm_readv(2), process_vm_writev(2), and
+	// pidfd_getfd(2)) as well as /proc/[pid]/fd/* symlink traversal against
+	// the root PID namespace init process and any other thread group sharing
+	// its MemoryManager or FDTable, regardless of CAP_SYS_PTRACE. Read-only
+	// /proc metadata (such as /proc/1/maps and readlink on /proc/1/fd/*),
+	// same-thread-group access, and tracing of unrelated peers or child PID
+	// namespace init processes are unaffected.
+	InitPtraceDenyAttach
+)
+
 // InitKernelArgs holds arguments to Init.
 type InitKernelArgs struct {
 	// FeatureSet is the emulated CPU feature set.
@@ -581,6 +614,11 @@ type InitKernelArgs struct {
 	// signals under Linux SIGNAL_UNKILLABLE semantics.
 	SignalUnkillable SignalUnkillablePolicy
 
+	// InitPtrace controls PTRACE_MODE_ATTACH access and /proc/[pid]/fd/*
+	// symlink traversal against the root PID namespace init process from other
+	// thread groups.
+	InitPtrace InitPtracePolicy
+
 	// DumpGoroutinesSignal is the signal that triggers a non-fatal goroutine
 	// stack dump. If 0, goroutine dumping on signal is disabled.
 	DumpGoroutinesSignal linux.Signal
@@ -608,6 +646,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 
 	k.featureSet = args.FeatureSet
 	k.signalUnkillable = args.SignalUnkillable
+	k.initPtrace = args.InitPtrace
 	k.dumpGoroutinesSignal = args.DumpGoroutinesSignal
 	k.timekeeper = args.Timekeeper
 	k.tasks = newTaskSet(args.RootPIDNamespace)
@@ -1659,6 +1698,10 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 	// A namespace with a reserved init TID never gets a global init.
 	if k.globalInit == nil && !k.tasks.Root.noInit {
 		k.globalInit = tg
+		k.globalInitMM.Store(t.MemoryManager())
+		if fdt := t.FDTable(); fdt != nil {
+			fdt.globalInitRefs.Add(1)
+		}
 	}
 	return tg, tgid, nil
 }
@@ -2207,6 +2250,48 @@ func (k *Kernel) GlobalInit() *ThreadGroup {
 // configuration before the kernel is started.
 func (k *Kernel) SetSignalUnkillablePolicy(p SignalUnkillablePolicy) {
 	k.signalUnkillable = p
+}
+
+// SetInitPtracePolicy sets the init ptrace policy.
+//
+// Preconditions: k must not be started.
+func (k *Kernel) SetInitPtracePolicy(p InitPtracePolicy) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	if k.started {
+		panic("SetInitPtracePolicy called after Kernel.Start")
+	}
+	if p != InitPtraceAllow && p != InitPtraceDenyAttach {
+		panic(fmt.Sprintf("invalid init ptrace policy %d", p))
+	}
+	k.initPtrace = p
+	if p != InitPtraceDenyAttach || k.globalInit == nil || k.tasks == nil {
+		return
+	}
+	k.tasks.mu.Lock()
+	defer k.tasks.mu.Unlock()
+	var toDetach []*Task
+	for task := range k.tasks.Root.tids {
+		tracer := task.Tracer()
+		if tracer == nil || tracer.tg == task.tg {
+			continue
+		}
+		taskMM, _, taskFDT := task.ptraceTargetState()
+		if !tracer.initPtraceAllowed(task, true /* attach */, taskMM, taskFDT) {
+			toDetach = append(toDetach, task)
+		}
+	}
+	for _, task := range toDetach {
+		tracer := task.Tracer()
+		if tracer == nil {
+			continue
+		}
+		task.ptraceCode = 0
+		// Every task in k.tasks.Root.tids belongs to the locked k.tasks
+		// TaskSet; checklocks cannot follow that relationship to task.
+		task.forgetTracerLocked() // +checklocksignore
+		delete(tracer.ptraceTracees, task)
+	}
 }
 
 // GlobalInitMountNamespace returns the mount namespace of the global init task

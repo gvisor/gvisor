@@ -41,6 +41,9 @@ func TestDefault(t *testing.T) {
 	if c.UseNetworkProxy() {
 		t.Errorf("UseNetworkProxy()=true, want false")
 	}
+	if c.InitPtracePolicy != InitPtraceAllow {
+		t.Errorf("InitPtracePolicy=%v, want allow", c.InitPtracePolicy)
+	}
 
 	// All defaults doesn't require setting flags.
 	flags := c.ToFlags()
@@ -326,6 +329,11 @@ func TestInvalidFlags(t *testing.T) {
 			name:  "ref-leak-mode",
 			value: "invalid",
 			error: "invalid ref leak mode",
+		},
+		{
+			name:  "init-ptrace-policy",
+			value: "invalid",
+			error: "invalid init-ptrace policy",
 		},
 		{
 			name:  "host-uds",
@@ -1348,6 +1356,90 @@ func TestSignalUnkillablePolicy(t *testing.T) {
 			}
 		}()
 		_ = SignalUnkillablePolicy(-1).String()
+	})
+}
+
+func TestInitPtracePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		val     string
+		want    InitPtracePolicy
+		wantErr bool
+	}{
+		{val: "allow", want: InitPtraceAllow},
+		{val: "deny-attach", want: InitPtraceDenyAttach},
+		{val: "invalid", wantErr: true},
+	} {
+		t.Run(tc.val, func(t *testing.T) {
+			var p InitPtracePolicy
+			err := p.Set(tc.val)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("p.Set(%q) succeeded, want error", tc.val)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("p.Set(%q) failed: %v", tc.val, err)
+			}
+			if p != tc.want {
+				t.Errorf("got %v, want %v", p, tc.want)
+			}
+			if p.String() != tc.val {
+				t.Errorf("p.String() = %q, want %q", p.String(), tc.val)
+			}
+			if p.Get() != tc.want {
+				t.Errorf("p.Get() = %v, want %v", p.Get(), tc.want)
+			}
+			if *p.Ptr() != tc.want {
+				t.Errorf("*p.Ptr() = %v, want %v", *p.Ptr(), tc.want)
+			}
+		})
+	}
+
+	t.Run("InvalidStringPanics", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Errorf("expected panic for invalid policy string, got none")
+			}
+		}()
+		_ = InitPtracePolicy(-1).String()
+	})
+
+	t.Run("FlagsRoundTripAndOverrideRejected", func(t *testing.T) {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterFlags(fs)
+		if err := fs.Set("init-ptrace-policy", "deny-attach"); err != nil {
+			t.Fatalf("fs.Set failed: %v", err)
+		}
+		c, err := NewFromFlags(fs)
+		if err != nil {
+			t.Fatalf("NewFromFlags failed: %v", err)
+		}
+		if c.InitPtracePolicy != InitPtraceDenyAttach {
+			t.Fatalf("c.InitPtracePolicy = %v, want %v", c.InitPtracePolicy, InitPtraceDenyAttach)
+		}
+		if !slices.Contains(c.ToFlags(), "--init-ptrace-policy=deny-attach") {
+			t.Errorf("ToFlags() = %v, want --init-ptrace-policy=deny-attach", c.ToFlags())
+		}
+		if err := c.Override(fs, "init-ptrace-policy", "allow", false); err == nil {
+			t.Errorf("Override(init-ptrace-policy) succeeded without allowFlagOverride, want error")
+		}
+
+		fsAllow := flag.NewFlagSet("test-allow", flag.ContinueOnError)
+		RegisterFlags(fsAllow)
+		if err := fsAllow.Set("init-ptrace-policy", "allow"); err != nil {
+			t.Fatalf("fsAllow.Set failed: %v", err)
+		}
+		cAllow, err := NewFromFlags(fsAllow)
+		if err != nil {
+			t.Fatalf("NewFromFlags(allow) failed: %v", err)
+		}
+		if !cAllow.IsFlagExplicitlySet("init-ptrace-policy") {
+			t.Errorf("IsFlagExplicitlySet(init-ptrace-policy) = false, want true")
+		}
+		if !slices.Contains(cAllow.ToFlags(), "--init-ptrace-policy=allow") {
+			t.Errorf("ToFlags() = %v, want --init-ptrace-policy=allow", cAllow.ToFlags())
+		}
 	})
 }
 

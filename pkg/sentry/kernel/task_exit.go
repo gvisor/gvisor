@@ -341,6 +341,9 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	t.unstopVforkParent()
 
 	t.FSContext().DecRef(t)
+	if t.tg == t.k.globalInit && t.fdTable != nil {
+		t.fdTable.globalInitRefs.Add(-1)
+	}
 	t.fdTable.DecRef(t)
 
 	// Detach task from all cgroups. This must happen before potentially the
@@ -840,6 +843,9 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 			}
 		} else if tc == 0 {
 			t.tg.pidWithinNS.Store(0)
+			if t.tg == t.k.globalInit {
+				t.k.globalInitMM.Store(nil)
+			}
 			t.tg.processGroup.decRefWithParent(t.tg.parentPG())
 			t.notifyPIDFDsOnDeathLocked()
 		}

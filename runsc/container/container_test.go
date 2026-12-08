@@ -1954,6 +1954,86 @@ func TestSignalUnkillablePolicyFaultKillsInit(t *testing.T) {
 	}
 }
 
+// TestInitPtracePolicy verifies InitPtracePolicy enforcement against root PID 1:
+//   - Under InitPtraceDenyAttach, a root peer with CAP_SYS_PTRACE cannot
+//     perform PTRACE_MODE_ATTACH operations or traverse /proc/1/fd/* symlinks
+//     against PID 1, while read-only metadata (/proc/1/maps and readlink on
+//     /proc/1/fd/*), attaching to non-init root PID namespace peers, and
+//     attaching to child PID namespace inits continue to succeed.
+//   - Under InitPtraceAllow, a root peer with CAP_SYS_PTRACE can attach to and
+//     traverse /proc/1/fd/* of PID 1.
+func TestInitPtracePolicy(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+	startSleep := func(t *testing.T, conf *config.Config, policy config.InitPtracePolicy) (*Container, *config.Config) {
+		t.Helper()
+		testConf := *conf
+		testConf.InitPtracePolicy = policy
+		spec := testutil.NewSpecWithArgs("/bin/sh", "-c", "exec 0</dev/null; exec sleep 1000")
+		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
+		if err != nil {
+			t.Fatalf("error setting up container: %v", err)
+		}
+		t.Cleanup(cleanup)
+		cont, err := New(&testConf, Args{
+			ID:        testutil.RandomContainerID(),
+			Spec:      spec,
+			BundleDir: bundleDir,
+		})
+		if err != nil {
+			t.Fatalf("error creating container: %v", err)
+		}
+		t.Cleanup(func() { cont.Destroy() })
+		if err := cont.Start(&testConf); err != nil {
+			t.Fatalf("error starting container: %v", err)
+		}
+		if err := waitForProcessCount(cont, 1); err != nil {
+			t.Fatalf("timed out waiting for init process: %v", err)
+		}
+		return cont, &testConf
+	}
+
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			t.Run("DenyAttachBlocksInitAndAllowsPeersAndChildPIDNS", func(t *testing.T) {
+				cont, testConf := startSleep(t, conf, config.InitPtraceDenyAttach)
+				if out, err := executeCombinedOutput(testConf, cont, nil, app, "ptrace-probe", "--pid=1", "--expect-attach=deny"); err != nil {
+					t.Fatalf("ptrace-probe on PID 1 failed: %v, output: %s", err, out)
+				}
+				if out, err := executeCombinedOutput(testConf, cont, nil, app, "ptrace-probe", "--child-pidns", "--expect-attach=allow"); err != nil {
+					t.Fatalf("ptrace-probe on child pidns init failed: %v, output: %s", err, out)
+				}
+				// Start a non-init peer in the root PID namespace and verify attach succeeds.
+				devNull, err := os.Open(os.DevNull)
+				if err != nil {
+					t.Fatalf("opening %s: %v", os.DevNull, err)
+				}
+				peerPID, err := cont.Execute(testConf, &controlapi.ExecArgs{
+					Filename:    "/bin/sleep",
+					Argv:        []string{"sleep", "1000"},
+					FilePayload: controlapi.NewFilePayload(map[int]*os.File{0: devNull}, nil),
+				})
+				devNull.Close()
+				if err != nil {
+					t.Fatalf("starting non-init peer: %v", err)
+				}
+				if out, err := executeCombinedOutput(testConf, cont, nil, app, "ptrace-probe", fmt.Sprintf("--pid=%d", peerPID), "--expect-attach=allow"); err != nil {
+					t.Fatalf("ptrace-probe on non-init peer %d failed: %v, output: %s", peerPID, err, out)
+				}
+			})
+
+			t.Run("AllowPolicyPermitsPeerAttach", func(t *testing.T) {
+				cont, testConf := startSleep(t, conf, config.InitPtraceAllow)
+				if out, err := executeCombinedOutput(testConf, cont, nil, app, "ptrace-probe", "--pid=1", "--expect-attach=allow"); err != nil {
+					t.Fatalf("ptrace-probe on PID 1 failed under allow policy: %v, output: %s", err, out)
+				}
+			})
+		})
+	}
+}
+
 // startHostinetSRServer starts a TCP server and returns its address, a
 // channel signaled when it observes a connection closing, and a stop func.
 func startHostinetSRServer(t *testing.T) (string, chan struct{}, func()) {
