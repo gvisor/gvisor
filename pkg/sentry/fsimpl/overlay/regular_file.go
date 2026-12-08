@@ -225,6 +225,15 @@ func (fd *regularFileFD) SetStat(ctx context.Context, opts vfs.SetStatOptions) e
 			return err
 		}
 	}
+	if d.fs.creatorLandlock != nil {
+		// The change is made on the upper file, so it needs the rights of
+		// switching fd to the copied-up file, like read(2) does.
+		wrappedFD, err := fd.getCurrentFD(ctx)
+		if err != nil {
+			return err
+		}
+		wrappedFD.DecRef(ctx)
+	}
 	// Changes to d's attributes are serialized by d.copyMu.
 	d.copyMu.Lock()
 	defer d.copyMu.Unlock()

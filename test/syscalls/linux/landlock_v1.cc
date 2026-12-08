@@ -3947,6 +3947,52 @@ TEST(LandlockV1Test, OverlayMmapAfterCopyUpChecksCreatorDomainOnUpperFile) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, OverlayFchmodAfterCopyUpChecksCreatorDomainOnUpperFile) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) == 0);
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string upper = JoinPath(root.path(), "upper");
+    const std::string work = JoinPath(root.path(), "work");
+    for (const std::string& dir : {lower, upper, work}) {
+      TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+    }
+    int fd = open(JoinPath(lower, "f").c_str(), O_CREAT | O_WRONLY, 0644);
+    TEST_PCHECK(fd >= 0);
+    TEST_PCHECK(write(fd, "LOW!", 4) == 4);
+    close(fd);
+    // The overlay's creator may copy lower files up, but not read upper files.
+    constexpr uint64_t kRW =
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    int mfd = OverlayFromLandlockedCreator(lower, upper, work, kRW,
+                                           {lower, work}, kRW);
+    int ro = openat(mfd, "f", O_RDONLY);
+    if (ro < 0) {
+      perror("openat(f)");
+      _exit(kOther);
+    }
+    // fchmod(2) copies f up. gVisor then switches the descriptor to the upper
+    // file, which the creator's domain does not allow to be read; Linux
+    // changes the upper file without opening it.
+    int rc = fchmod(ro, 0600);
+    if (IsRunningOnGvisor() ? (rc == 0 || errno != EACCES) : rc != 0) {
+      fprintf(stderr, "fchmod: %d, %s\n", rc, strerror(errno));
+      _exit(kOther);
+    }
+    _exit(kAllowed);
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
 TEST(LandlockV1Test, OverlayTruncateToZeroChecksCreatorDomainOnLowerFile) {
   SKIP_IF(LandlockAbiVersion() < 1);
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
