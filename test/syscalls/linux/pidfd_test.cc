@@ -162,8 +162,9 @@ pid_t leader_tid_word = 1;
 
 // WaitForLeaderTidClear blocks until the kernel has cleared leader_tid_word.
 void WaitForLeaderTidClear() {
+  const std::atomic_ref tid(leader_tid_word);
   while (true) {
-    const pid_t v = __atomic_load_n(&leader_tid_word, __ATOMIC_ACQUIRE);
+    const pid_t v = tid.load(std::memory_order_acquire);
     if (v == 0) {
       return;
     }

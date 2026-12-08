@@ -5885,6 +5885,8 @@ cc_binary(
     name = "pidfd_test",
     testonly = 1,
     srcs = ["pidfd_test.cc"],
+    # std::atomic_ref requires C++20.
+    copts = ["-std=c++20"],
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
