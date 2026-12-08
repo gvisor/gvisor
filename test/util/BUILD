@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "cc_library", "cc_test", "coreutil", "default_net_util", "gbenchmark", "gbenchmark_internal", "select_gtest", "select_system")
+load("//tools:defs.bzl", "LINUX_TEST_ARCHITECTURES", "cc_library", "cc_test", "coreutil", "default_net_util", "gbenchmark", "gbenchmark_internal", "select_gtest", "select_system")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -283,6 +283,21 @@ cc_library(
         ":posix_error",
         ":save_util",
         ":test_util",
+    ],
+)
+
+cc_test(
+    name = "signal_util_test",
+    size = "small",
+    srcs = ["signal_util_test.cc"],
+    # Fault and FixupFault have separate inline assembly for amd64 and arm64,
+    # so every build runs this test on both.
+    architectures = LINUX_TEST_ARCHITECTURES,
+    deps = select_gtest() + [
+        ":cleanup",
+        ":posix_error",
+        ":signal_util",
+        ":test_main",
     ],
 )
 

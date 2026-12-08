@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "bzl_library")
+load("//tools:defs.bzl", "bool_flag", "bzl_library")
 load(":exec.bzl", "remote_linux_platform")
 
 package(
@@ -49,10 +49,43 @@ bzl_library(
 )
 
 bzl_library(
+    name = "cc_bzl",
+    srcs = ["cc.bzl"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":defs_bzl",
+        ":test_architectures_bzl",
+    ],
+)
+
+bzl_library(
     name = "go_bzl",
     srcs = ["go.bzl"],
     visibility = ["//visibility:private"],
+    deps = [
+        ":defs_bzl",
+        ":test_architectures_bzl",
+    ],
+)
+
+bzl_library(
+    name = "test_architectures_bzl",
+    srcs = ["test_architectures.bzl"],
+    visibility = ["//visibility:private"],
     deps = [":defs_bzl"],
+)
+
+# Set when the configuration registers an execution platform for each
+# architecture in LINUX_ARCHITECTURES. Without it, a test variant for an
+# architecture other than the host's is incompatible.
+bool_flag(
+    name = "all_architecture_executors",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "all_architecture_executors_enabled",
+    flag_values = {":all_architecture_executors": "true"},
 )
 
 # Keep Go's pure/cgo mode in its build settings, not the target platform:
