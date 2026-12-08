@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "cc_binary", "go_library", "grpcpp")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -31,3 +32,5 @@ go_library(
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
+
+starlark_sources()

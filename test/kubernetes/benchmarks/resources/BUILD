@@ -1,3 +1,5 @@
+load("//tools:starlark_sources.bzl", "starlark_sources")
+
 package(
     default_applicable_licenses = ["//:license"],
     default_visibility = ["//test/kubernetes:__subpackages__"],
@@ -11,3 +13,5 @@ filegroup(
         "//test/kubernetes/benchmarks:__subpackages__",
     ],
 )
+
+starlark_sources()

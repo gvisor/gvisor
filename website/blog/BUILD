@@ -1,3 +1,4 @@
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//website:defs.bzl", "doc", "docs")
 
 package(
@@ -233,3 +234,5 @@ docs(
         for rule in existing_rules()
     ],
 )
+
+starlark_sources()

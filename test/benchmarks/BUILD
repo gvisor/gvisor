@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "bzl_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -12,3 +13,5 @@ bzl_library(
         "//:sandbox",
     ],
 )
+
+starlark_sources()

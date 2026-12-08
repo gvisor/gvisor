@@ -2,6 +2,7 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("//tools:arch.bzl", "select_arch")
 load("//tools:defs.bzl", "pkg_deb", "pkg_tar", "version")
 load("//tools:release.bzl", "SIDECARS", "release_archives", "release_layout", "release_tars")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -130,3 +131,5 @@ release_tars(
     bins = RELEASE_TAR_EXTRA_BINS,
     flavor = "race-coverage",
 )
+
+starlark_sources()

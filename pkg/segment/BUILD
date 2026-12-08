@@ -1,3 +1,4 @@
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//tools/go_generics:defs.bzl", "go_template")
 
 package(
@@ -32,3 +33,5 @@ go_template(
         "Functions",
     ],
 )
+
+starlark_sources()

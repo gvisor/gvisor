@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_binary", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -23,3 +24,5 @@ go_binary(
     visibility = ["//test:__subpackages__"],
     deps = [":proctor"],
 )
+
+starlark_sources()

@@ -1,4 +1,5 @@
 load("//test/packetimpact/runner:defs.bzl", "ALL_TESTS", "packetimpact_go_test", "packetimpact_testbench", "validate_all_tests")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -480,3 +481,5 @@ test_suite(
     ],
     tests = existing_rules(),
 )
+
+starlark_sources()

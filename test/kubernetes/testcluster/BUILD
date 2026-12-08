@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -46,3 +47,5 @@ go_test(
         "@io_k8s_apimachinery//pkg/api/resource:go_default_library",
     ],
 )
+
+starlark_sources()

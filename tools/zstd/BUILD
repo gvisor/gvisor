@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "cc_binary")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -11,3 +12,5 @@ cc_binary(
     visibility = ["//debian:__pkg__"],
     deps = ["@llvm_zstd//:zstd"],
 )
+
+starlark_sources()

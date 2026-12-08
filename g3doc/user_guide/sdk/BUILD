@@ -1,4 +1,5 @@
 load("@rules_python//python:py_test.bzl", "py_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//website:defs.bzl", "doc")
 
 package(
@@ -51,3 +52,5 @@ py_test(
         "//sandboxexec/sandbox/python:gvisor/sandbox.py",
     ],
 )
+
+starlark_sources()

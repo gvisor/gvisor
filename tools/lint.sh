@@ -196,7 +196,7 @@ go_files() { git ls-files -z -- '*.go' "$@"; }
 doc_files() { git ls-files -z -- '*.md' '*.html'; }
 cc_files() { git ls-files -z -- '*.c' '*.cc' '*.h'; }
 bazel_files() {
-  git ls-files -z -- 'BUILD' '*/BUILD' '*.bzl' 'WORKSPACE' 'MODULE.bazel'
+  git ls-files -z -- 'BUILD' '*/BUILD' '*.bzl' 'BUILD.bazel' '*/BUILD.bazel' 'WORKSPACE' 'MODULE.bazel' 'REPO.bazel'
 }
 
 declare -a FAILED=()
@@ -294,43 +294,16 @@ check_clang_tidy() {
     --jobs="$(nproc 2> /dev/null || echo 1)"
 }
 
-# Native rule loads (native-sh-test, native-sh-binary, native-proto) are
-# excluded because rules_shell / proto_library.bzl loads are not used here.
 check_buildifier() {
+  if [[ "${FIX}" -eq 0 ]]; then
+    run_bazel test --test_output=errors //tools/format:starlark_format_test
+    return
+  fi
   local buildifier
   buildifier="$(bazel_binary @buildifier_prebuilt//:buildifier)"
+  # Keep the fix warnings in sync with tools/format/defs.bzl.
   local -r warnings="-duplicated-name,-list-append,-native-py,-native-sh-binary,-native-sh-library,-native-sh-test,-native-proto"
-  if [[ "${FIX}" -eq 1 ]]; then
-    bazel_files | xargs -0 "${buildifier}" --mode=fix --lint=fix --warnings="${warnings}"
-    return 0
-  fi
-  local output status=0
-  output="$(bazel_files | xargs -0 "${buildifier}" --mode=check --lint=warn --warnings="${warnings}" 2>&1)" || status=$?
-  if [[ -z "${output}" ]]; then
-    return "${status}"
-  fi
-  local unformatted
-  unformatted="$(printf '%s\n' "${output}" | sed -n 's/^\(.*\) # reformat$/\1/p')"
-  local lint_warnings
-  lint_warnings="$(printf '%s\n' "${output}" | grep -v ' # reformat$' || true)"
-  local rc="${status}"
-  if [[ -n "${unformatted}" ]]; then
-    local file
-    while IFS= read -r file; do
-      # -path lets buildifier infer the file type from stdin, so the diff
-      # matches what --mode=fix would write.
-      diff -u --label "${file}" --label "${file} (formatted)" \
-        "${file}" <("${buildifier}" -path="${file}" < "${file}") || true
-    done <<< "${unformatted}"
-    echo
-    echo "Run \`make lint-fix\` to reformat these files." >&2
-    rc=1
-  fi
-  if [[ -n "${lint_warnings}" ]]; then
-    echo "${lint_warnings}" >&2
-    rc=1
-  fi
-  return "${rc}"
+  bazel_files | xargs -0 "${buildifier}" --mode=fix --lint=fix --warnings="${warnings}"
 }
 
 check_actions() {

@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "bzl_library", "go_binary", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -44,3 +45,5 @@ bzl_library(
     srcs = ["defs.bzl"],
     deps = ["//tools:defs_bzl"],
 )
+
+starlark_sources()
