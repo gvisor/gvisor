@@ -922,8 +922,10 @@ func testDeepCopyForForwardingPreservesSourceHeader(t *testing.T, withTransport 
 	data := makeView(40)
 
 	payload := concatViews(network, data)
+	var wantTransport []byte
 	if withTransport {
 		payload = concatViews(network, transport, data)
+		wantTransport = transport
 	}
 	pk := NewPacketBuffer(PacketBufferOptions{
 		Payload: buffer.MakeWithData(payload),
@@ -948,29 +950,30 @@ func testDeepCopyForForwardingPreservesSourceHeader(t *testing.T, withTransport 
 	defer newPk.DecRef()
 
 	// The source packet's backing storage must not move during the copy.
-	if got := pk.NetworkHeader().Slice(); &got[0] != &networkSlice[0] {
+	if got := pk.NetworkHeader().Slice(); len(got) != len(networkSlice) || &got[0] != &networkSlice[0] {
 		t.Error("network header backing moved during DeepCopyForForwarding")
 	}
 	if withTransport {
-		if got := pk.TransportHeader().Slice(); &got[0] != &transportSlice[0] {
+		if got := pk.TransportHeader().Slice(); len(got) != len(transportSlice) || &got[0] != &transportSlice[0] {
 			t.Error("transport header backing moved during DeepCopyForForwarding")
 		}
 	}
 
 	// The new packet must carry the same header bytes, on independent storage.
-	if got := newPk.NetworkHeader().Slice(); !bytes.Equal(got, network) {
-		t.Errorf("new packet network header = %d bytes, want %d", len(got), len(network))
-	} else if &got[0] == &networkSlice[0] {
+	gotNet := newPk.NetworkHeader().Slice()
+	if !bytes.Equal(gotNet, network) {
+		t.Fatalf("new packet network header = %x, want %x", gotNet, network)
+	}
+	if &gotNet[0] == &networkSlice[0] {
 		t.Error("new packet network header aliases the source backing storage")
 	}
-	if withTransport {
-		if got := newPk.TransportHeader().Slice(); !bytes.Equal(got, transport) {
-			t.Errorf("new packet transport header = %d bytes, want %d", len(got), len(transport))
-		} else if &got[0] == &transportSlice[0] {
-			t.Error("new packet transport header aliases the source backing storage")
-		}
-	} else if got := newPk.TransportHeader().Slice(); len(got) != 0 {
-		t.Errorf("new packet transport header = %d bytes, want 0", len(got))
+
+	gotTrans := newPk.TransportHeader().Slice()
+	if !bytes.Equal(gotTrans, wantTransport) {
+		t.Fatalf("new packet transport header = %x, want %x", gotTrans, wantTransport)
+	}
+	if withTransport && &gotTrans[0] == &transportSlice[0] {
+		t.Error("new packet transport header aliases the source backing storage")
 	}
 }
 
