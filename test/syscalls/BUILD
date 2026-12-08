@@ -467,6 +467,10 @@ syscall_test(
 )
 
 syscall_test(
+    test = "//test/syscalls/linux:memfd_test",
+)
+
+syscall_test(
     # The test populates 512 MiB and keeps the mapping across restore.
     size = "enormous",
     test = "//test/syscalls/linux:memory_accounting_test",
@@ -898,6 +902,25 @@ syscall_test(
     save = False,
     shard_count = most_shards,
     test = "//test/syscalls/linux:socket_abstract_test",
+)
+
+syscall_test(
+    size = "large",
+    container = True,
+    # Takes too long to run with S/R.
+    save = False,
+    shard_count = more_shards,
+    test = "//test/syscalls/linux:socket_bind_to_device_distribution_test",
+)
+
+syscall_test(
+    container = True,
+    test = "//test/syscalls/linux:socket_bind_to_device_sequence_test",
+)
+
+syscall_test(
+    container = True,
+    test = "//test/syscalls/linux:socket_bind_to_device_test",
 )
 
 syscall_test(
