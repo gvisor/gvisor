@@ -1878,6 +1878,13 @@ func TestCheckpointRestoreEROFSRebuilt(t *testing.T) {
 			} else if !strings.Contains(string(got), "added\n") {
 				t.Errorf("root directory lists %q, want it to list the file that the rebuild added", got)
 			}
+			// The image has a new device number. The overlay reports it for the
+			// program, which is in use, as for a file that it first looks up now.
+			if got, err := executeCombinedOutput(conf, cont2, nil, "/busybox", "stat", "-c", "%d", "/busybox", "/added"); err != nil {
+				t.Fatalf("error getting device numbers: %v", err)
+			} else if devs := strings.Fields(string(got)); len(devs) != 2 || devs[0] != devs[1] {
+				t.Errorf("stat reports device numbers %q for the program and the file that the rebuild added, want the same one for both", got)
+			}
 
 			// The application has the program mapped, so it cannot be restored
 			// onto an image in which the program is another file.
