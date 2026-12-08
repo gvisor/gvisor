@@ -425,10 +425,52 @@ func TestSubDirPath(t *testing.T) {
 	}
 }
 
+// TestBindTryMapCWD tests that a working directory below a symlinked -try
+// source maps to the destination.
+func TestBindTryMapCWD(t *testing.T) {
+	tree := t.TempDir()
+	if err := os.Mkdir(filepath.Join(tree, "real"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tree, "link")
+	if err := os.Symlink("real", link); err != nil {
+		t.Fatal(err)
+	}
+	c := &bwrapConfig{Chdir: link}
+	if _, err := c.parseBind([]string{"--" + flagBindTry, link, "/d"}, 0, flagBindTry); err != nil {
+		t.Fatalf("parseBind: %v", err)
+	}
+	if got, err := c.mapCWD(); err != nil || got != "/d" {
+		t.Errorf("mapCWD() = %q, %v, want \"/d\", nil", got, err)
+	}
+}
+
 // TestParseFlags tests the parsing of bwrap flags.
 func TestParseFlags(t *testing.T) {
 	// mntSrc is a host directory for --bind and --ro-bind sources.
 	mntSrc := t.TempDir()
+	// dangling is a symlink to a path that does not exist.
+	dangling := filepath.Join(t.TempDir(), "dangling")
+	if err := os.Symlink("missing", dangling); err != nil {
+		t.Fatal(err)
+	}
+	// In tree, stable/current is a symlink to releases/v1/bin, so the kernel
+	// resolves stable/current/../share to releases/v1/share, where a lexical
+	// clean gives stable/share. stable/only exists only for a lexical clean.
+	// tree is a physical path, as the kernel reports one.
+	tree, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"releases/v1/bin", "releases/v1/share", "stable/share", "stable/only"} {
+		if err := os.MkdirAll(filepath.Join(tree, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(tree, "releases/v1/bin"), filepath.Join(tree, "stable/current")); err != nil {
+		t.Fatal(err)
+	}
+	realShare := filepath.Join(tree, "releases/v1/share")
 	// rootBind is the mount --ro-bind / / produces.
 	rootBind := sandbox.Mount{Type: sandbox.MountTypeBind, Source: "/", Destination: "/", ReadOnly: true, Recursive: true, Private: true, NoSuid: true, NoDev: true}
 
@@ -889,6 +931,107 @@ func TestParseFlags(t *testing.T) {
 				GID:  -1,
 				Args: []string{"bash"},
 			},
+		},
+		{
+			// An existing SRC adds a rw or ro bind mount; a missing SRC is
+			// skipped at parse time even after an earlier --dir for that path.
+			name: "BindTry",
+			args: []string{"--bind", mntSrc, "/mnt", "--dir", "/mnt/new", "--ro-bind-try", mntSrc + "/new", "/y", "--bind-try", mntSrc, "/rw", "--ro-bind-try", mntSrc, "/ro", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/mnt"},
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/rw"},
+					{Type: sandbox.MountTypeBind, Source: mntSrc, Destination: "/ro", ReadOnly: true},
+				},
+				HostDirs: []HostDir{
+					{Dest: "/mnt/new", Path: mntSrc + "/new", Perms: 0755},
+				},
+				Args: []string{"bash"},
+			},
+		},
+		{
+			// SRC is missing or is a dangling symlink, so runsc skips the mount.
+			// runsc skips a missing SRC before checking DEST, so an empty DEST
+			// does not matter. A skipped mount does not back DEST, so --dir
+			// must not create a host directory under the missing SRC.
+			name: "BindTryMissingSource",
+			args: []string{"--bind-try", mntSrc + "/missing", "/mnt", "--dir", "/mnt/new", "--ro-bind-try", dangling, "", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeTmpfs, Destination: "/mnt/new"}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// An existing SRC gets the same options as with --bind.
+			name: "BindTryRootSource",
+			args: []string{"--bind-try", "/", "/mnt", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:    os.Environ(),
+				UID:    -1,
+				GID:    -1,
+				Mounts: []sandbox.Mount{{Type: sandbox.MountTypeBind, Source: "/", Destination: "/mnt", Recursive: true, Private: true, NoSuid: true, NoDev: true}},
+				Args:   []string{"bash"},
+			},
+		},
+		{
+			// A -try SRC names the directory that the kernel resolves, for the
+			// existence check and for the mount. A SRC that names that
+			// directory as typed keeps its spelling.
+			name: "BindTrySourceResolved",
+			args: []string{"--ro-bind-try", tree + "/stable/current/../share", "/a", "--bind-try", tree + "/stable/current/../share", "/b", "--bind-try", tree + "/stable/current/../only", "/c", "--bind-try", tree + "/stable/current", "/d", "bash"},
+			wantCfg: &bwrapConfig{
+				Env: os.Environ(),
+				UID: -1,
+				GID: -1,
+				Mounts: []sandbox.Mount{
+					{Type: sandbox.MountTypeBind, Source: realShare, Destination: "/a", ReadOnly: true},
+					{Type: sandbox.MountTypeBind, Source: realShare, Destination: "/b"},
+					{Type: sandbox.MountTypeBind, Source: tree + "/stable/current", Destination: "/d"},
+				},
+				Args: []string{"bash"},
+			},
+		},
+		{
+			name:        "BindTryEmptySource",
+			args:        []string{"--bind-try", "", "/mnt", "bash"},
+			errContains: "--bind-try does not support an empty SRC",
+		},
+		{
+			name:        "RoBindTryEmptySource",
+			args:        []string{"--ro-bind-try", "", "/mnt", "bash"},
+			errContains: "--ro-bind-try does not support an empty SRC",
+		},
+		{
+			// A missing SRC is reported before an empty DEST, as in bwrap.
+			name:        "BindMissingSourceEmptyDest",
+			args:        []string{"--bind", mntSrc + "/missing", "", "bash"},
+			errContains: "Can't find source path",
+		},
+		{
+			name:        "BindTryEmptyDest",
+			args:        []string{"--bind-try", mntSrc, "", "bash"},
+			errContains: "destination path is empty",
+		},
+		{
+			name:        "BindTrySourceNotDir",
+			args:        []string{"--ro-bind-try", "/dev/null/x", "/mnt", "bash"},
+			errContains: "Can't find source path /dev/null/x: stat /dev/null/x: not a directory",
+		},
+		{
+			name:        "MissingBindTryArg",
+			args:        []string{"--bind-try", "/mnt"},
+			errContains: "--bind-try takes 2 arguments",
+		},
+		{
+			name:        "MissingRoBindTryArg",
+			args:        []string{"--ro-bind-try", "/mnt"},
+			errContains: "--ro-bind-try takes 2 arguments",
 		},
 		{
 			name: "Version",
