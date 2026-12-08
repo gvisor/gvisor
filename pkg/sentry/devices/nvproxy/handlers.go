@@ -62,7 +62,6 @@ func (h frontendIoctlHandler) handle(fi *frontendIoctlState) (uintptr, error) {
 	if h.capSet&fi.fd.dev.nvp.capsEnabled == 0 {
 		return 0, &errMissingCapability
 	}
-	fi.fd.dev.nvp.capSetsUsed.record(h.capSet)
 	return h.handler(fi)
 }
 
@@ -93,7 +92,6 @@ func (h controlCmdHandler) handle(fi *frontendIoctlState, params *nvgpu.NVOS54_P
 	if h.capSet&fi.fd.dev.nvp.capsEnabled == 0 {
 		return 0, &errMissingCapability
 	}
-	fi.fd.dev.nvp.capSetsUsed.record(h.capSet)
 	return h.handler(fi, params)
 }
 
@@ -124,7 +122,6 @@ func (h allocationClassHandler) handle(fi *frontendIoctlState, ioctlParams *nvgp
 	if h.capSet&fi.fd.dev.nvp.capsEnabled == 0 {
 		return 0, &errMissingCapability
 	}
-	fi.fd.dev.nvp.capSetsUsed.record(h.capSet)
 	return h.handler(fi, ioctlParams, isNVOS64)
 }
 
@@ -155,6 +152,5 @@ func (h uvmIoctlHandler) handle(ui *uvmIoctlState) (uintptr, error) {
 	if h.capSet&ui.nvp.capsEnabled == 0 {
 		return 0, &errMissingCapability
 	}
-	ui.nvp.capSetsUsed.record(h.capSet)
 	return h.handler(ui)
 }

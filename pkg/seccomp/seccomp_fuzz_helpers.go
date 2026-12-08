@@ -125,7 +125,7 @@ func (hns halfNotSet) InterestingValues() []uint32 {
 
 // InterestingValues implements `halfValueMatcher.InterestingValues`.
 func (hmeq halfMaskedEqual) InterestingValues() []uint32 {
-	return []uint32{uint32(hmeq.mask), uint32(hmeq.mask + 1), uint32(hmeq.value)}
+	return []uint32{uint32(hmeq.mask), uint32(hmeq.mask + 1)}
 }
 
 // InterestingValues implements `halfValueMatcher.InterestingValues`.

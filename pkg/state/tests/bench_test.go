@@ -151,16 +151,10 @@ var allAlgos = map[string]struct {
 	Save   func(context.Context, io.Writer, any) (state.Stats, error)
 	Load   func(context.Context, io.Reader, any) (state.Stats, error)
 	MaxPtr int
-	Legacy bool
 }{
 	"state": {
 		Save: state.Save,
 		Load: state.Load,
-	},
-	"wire": {
-		Save:   state.Save,
-		Load:   state.Load,
-		Legacy: true,
 	},
 	"gob": {
 		Save: gobSave,
@@ -169,12 +163,9 @@ var allAlgos = map[string]struct {
 }
 
 func BenchmarkEncoding(b *testing.B) {
-	previous := state.GraphEngineEnabled()
-	b.Cleanup(func() { state.EnableGraphEngine(previous) })
 	for objName, objInfo := range allObjects {
 		for algoName, algoInfo := range allAlgos {
 			b.Run(fmt.Sprintf("%s/%s", objName, algoName), func(b *testing.B) {
-				state.EnableGraphEngine(!algoInfo.Legacy)
 				v := objInfo.New(1024)
 				b.ReportAllocs()
 				for b.Loop() {
@@ -188,12 +179,9 @@ func BenchmarkEncoding(b *testing.B) {
 }
 
 func BenchmarkDecoding(b *testing.B) {
-	previous := state.GraphEngineEnabled()
-	b.Cleanup(func() { state.EnableGraphEngine(previous) })
 	for objName, objInfo := range allObjects {
 		for algoName, algoInfo := range allAlgos {
 			b.Run(fmt.Sprintf("%s/%s", objName, algoName), func(b *testing.B) {
-				state.EnableGraphEngine(!algoInfo.Legacy)
 				v := objInfo.New(1024)
 				buf := new(bytes.Buffer)
 				if _, err := algoInfo.Save(context.Background(), buf, v); err != nil {

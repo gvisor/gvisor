@@ -31,26 +31,32 @@ import (
 // Since streams don't describe the types of fields, they can only be printed
 // by the binary that saved them. Objects are decoded without running their
 // load callbacks.
-func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error) {
-	defer recoverState(&err)
+func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) error {
+	return safely(func() {
+		printGraph(w, data, int(graph), asHTML)
+	})
+}
+
+// printGraph prints a single object graph.
+func printGraph(w io.Writer, data []byte, graph int, asHTML bool) {
 	ds := graphDecodeState{ctx: context.Background(), in: decBuf{b: data}, noCallbacks: true}
 	d := &ds.in
 	if magic := d.uint32(); magic != streamMagic {
-		return stateError(fmt.Errorf("invalid stream: bad magic %#x", magic))
+		Failf("invalid stream: bad magic %#x", magic)
 	}
 	if f := d.uint64(); f != schemaFingerprint() {
-		return stateError(fmt.Errorf("the state was saved by a binary with different types"))
+		Failf("the state was saved by a binary with different types")
 	}
 	ds.readTypes()
 	// Peek at the root type to allocate the root.
 	pos := d.pos
 	d.count(1)
 	if d.byte()&^objInexact != objKindValue {
-		return stateError(fmt.Errorf("invalid root object"))
+		Failf("invalid root object")
 	}
 	rootType := ds.typeAt(d.uvarint())
 	if uint64(rootType.size) > maxDecodeObjectBytes {
-		return stateError(fmt.Errorf("root object %v (%d bytes) exceeds limit", rootType.typ, rootType.size))
+		Failf("root object %v (%d bytes) exceeds limit", rootType.typ, rootType.size)
 	}
 	d.pos = pos
 	root := reflect.New(rootType.typ).UnsafePointer()
@@ -58,29 +64,38 @@ func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error)
 	ds.readTargets()
 	ds.decodeObjects()
 	if d.pos != len(d.b) {
-		return stateError(fmt.Errorf("%d bytes of trailing data", len(d.b)-d.pos))
+		Failf("%d bytes of trailing data", len(d.b)-d.pos)
 	}
 
-	p := printer{w: w, ds: &ds, graph: int(graph), html: asHTML}
+	p := printer{w: w, ds: &ds, graph: graph, html: asHTML}
 	p.index()
 	for i := range ds.objs {
+		o := &ds.objs[i]
 		name := p.objName(i)
 		if asHTML {
-			if err := p.printf("<a name=\"%s\"></a>", name); err != nil {
-				return err
+			fmt.Fprintf(w, "<a name=\"%s\"></a>", name)
+		}
+		fmt.Fprintf(w, "%s = ", name)
+		ti := o.ti
+		if o.exact != nil {
+			ti = o.exact
+		}
+		switch o.kind {
+		case objKindValue:
+			p.value(reflect.NewAt(ti.typ, o.base).Elem(), 0)
+		case objKindArray:
+			n := int(o.size / ti.size)
+			p.value(reflect.NewAt(reflect.ArrayOf(n, ti.typ), o.base).Elem(), 0)
+		case objKindMap:
+			if o.mapType == nil {
+				fmt.Fprint(w, "map(unreferenced)")
+				break
 			}
+			m := o.base
+			p.mapValue(reflect.NewAt(o.mapType.typ, unsafe.Pointer(&m)).Elem(), 0)
 		}
-		if err := p.printf("%s = ", name); err != nil {
-			return err
-		}
-		if err := p.object(&ds.objs[i]); err != nil {
-			return err
-		}
-		if err := p.write("\n"); err != nil {
-			return err
-		}
+		fmt.Fprint(w, "\n")
 	}
-	return nil
 }
 
 // printer prints decoded objects.
@@ -177,100 +192,71 @@ func (p *printer) indent(depth int) string {
 	return strings.Repeat("\t", depth)
 }
 
-func (p *printer) write(s string) error {
-	_, err := io.WriteString(p.w, s)
-	return err
-}
-
-func (p *printer) printf(format string, args ...any) error {
-	_, err := fmt.Fprintf(p.w, format, args...)
-	return err
-}
-
-func (p *printer) object(o *decObject) error {
-	ti := o.ti
-	if o.exact != nil {
-		ti = o.exact
-	}
-	switch o.kind {
-	case objKindValue:
-		return p.value(reflect.NewAt(ti.typ, o.base).Elem(), 0)
-	case objKindArray:
-		n := int(o.size / ti.size)
-		return p.value(reflect.NewAt(reflect.ArrayOf(n, ti.typ), o.base).Elem(), 0)
-	case objKindMap:
-		if o.mapType == nil {
-			return p.write("map(unreferenced)")
-		}
-		m := o.base
-		return p.mapValue(reflect.NewAt(o.mapType.typ, unsafe.Pointer(&m)).Elem(), 0)
-	}
-	return nil
-}
-
-func (p *printer) value(v reflect.Value, depth int) error {
+func (p *printer) value(v reflect.Value, depth int) {
+	w := p.w
 	switch v.Kind() {
 	case reflect.Bool:
-		return p.printf("%v", v.Bool())
+		fmt.Fprintf(w, "%v", v.Bool())
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return p.printf("%d", v.Int())
+		fmt.Fprintf(w, "%d", v.Int())
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return p.printf("%du", v.Uint())
+		fmt.Fprintf(w, "%du", v.Uint())
 	case reflect.Float32, reflect.Float64:
-		return p.printf("%v", v.Float())
+		fmt.Fprintf(w, "%v", v.Float())
 	case reflect.Complex64, reflect.Complex128:
-		return p.printf("%v", v.Complex())
+		fmt.Fprintf(w, "%v", v.Complex())
 	case reflect.String:
-		return p.write(p.text(fmt.Sprintf("%q", v.String())))
+		fmt.Fprint(w, p.text(fmt.Sprintf("%q", v.String())))
 	case reflect.Pointer:
 		if v.IsNil() {
-			return p.write("nil")
+			fmt.Fprint(w, "nil")
+			return
 		}
-		return p.write(p.ref(v.Pointer(), v.Type().Elem()))
+		fmt.Fprint(w, p.ref(v.Pointer(), v.Type().Elem()))
 	case reflect.Slice:
 		if v.IsNil() {
-			return p.write("nil")
+			fmt.Fprint(w, "nil")
+			return
 		}
-		return p.printf("%s[:%d:%d]", p.ref(v.Pointer(), v.Type().Elem()), v.Len(), v.Cap())
+		fmt.Fprintf(w, "%s[:%d:%d]", p.ref(v.Pointer(), v.Type().Elem()), v.Len(), v.Cap())
 	case reflect.Array:
 		if v.Type().Elem().Kind() == reflect.Uint8 {
 			b := make([]byte, v.Len())
 			for i := range b {
 				b[i] = byte(v.Index(i).Uint())
 			}
-			return p.printf("%x", b)
+			fmt.Fprintf(w, "%x", b)
+			return
 		}
-		if err := p.write("["); err != nil {
-			return err
-		}
+		fmt.Fprint(w, "[")
 		for i := 0; i < v.Len(); i++ {
 			if i > 0 {
-				if err := p.write(", "); err != nil {
-					return err
-				}
+				fmt.Fprint(w, ", ")
 			}
-			if err := p.value(v.Index(i), depth); err != nil {
-				return err
-			}
+			p.value(v.Index(i), depth)
 		}
-		return p.write("]")
+		fmt.Fprint(w, "]")
 	case reflect.Map:
 		if v.IsNil() {
-			return p.write("nil")
+			fmt.Fprint(w, "nil")
+			return
 		}
 		m := v.UnsafePointer()
 		if i, ok := p.maps[m]; ok {
-			return p.write(p.link(i, p.objName(i)))
+			fmt.Fprint(w, p.link(i, p.objName(i)))
+			return
 		}
 		if _, ok := p.inlineMaps[m]; ok {
-			return p.write(p.text(fmt.Sprintf("%v{...}", v.Type())))
+			fmt.Fprint(w, p.text(fmt.Sprintf("%v{...}", v.Type())))
+			return
 		}
 		p.inlineMaps[m] = struct{}{}
-		defer delete(p.inlineMaps, m)
-		return p.mapValue(v, depth)
+		p.mapValue(v, depth)
+		delete(p.inlineMaps, m)
 	case reflect.Interface:
 		if v.IsNil() {
-			return p.write("interface(nil)")
+			fmt.Fprint(w, "interface(nil)")
+			return
 		}
 		if v.CanAddr() {
 			v = reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
@@ -281,17 +267,14 @@ func (p *printer) value(v reflect.Value, depth int) error {
 			cp.Set(e)
 			e = cp
 		}
-		if err := p.write(p.text(fmt.Sprintf("interface(%v){", e.Type()))); err != nil {
-			return err
-		}
-		if err := p.value(e, depth); err != nil {
-			return err
-		}
-		return p.write("}")
+		fmt.Fprint(w, p.text(fmt.Sprintf("interface(%v){", e.Type())))
+		p.value(e, depth)
+		fmt.Fprint(w, "}")
 	case reflect.Struct:
 		t := v.Type()
 		if t == reflect.TypeFor[struct{}]() || t.NumField() == 0 {
-			return p.write("struct{}")
+			fmt.Fprint(w, "struct{}")
+			return
 		}
 		ti := typeInfoOf(t)
 		if ti.structKind == structBinary {
@@ -301,11 +284,10 @@ func (p *printer) value(v reflect.Value, depth int) error {
 			} else if v.CanInterface() {
 				c.Elem().Set(v)
 			}
-			return p.write(p.text(fmt.Sprintf("%v", c.Elem().Interface())))
+			fmt.Fprint(w, p.text(fmt.Sprintf("%v", c.Elem().Interface())))
+			return
 		}
-		if err := p.write(p.text(t.String()) + "{\n"); err != nil {
-			return err
-		}
+		fmt.Fprint(w, p.text(t.String())+"{\n")
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
 			if f.Name == "_" {
@@ -315,31 +297,23 @@ func (p *printer) value(v reflect.Value, depth int) error {
 			case "nosave", "manual", "ignore":
 				continue
 			}
-			if err := p.printf("%s%s: ", p.indent(depth+1), f.Name); err != nil {
-				return err
-			}
+			fmt.Fprintf(w, "%s%s: ", p.indent(depth+1), f.Name)
 			fv := v.Field(i)
 			switch fv.Kind() {
 			case reflect.Func, reflect.Chan, reflect.UnsafePointer:
-				if err := p.write("(not printed)"); err != nil {
-					return err
-				}
+				fmt.Fprint(w, "(not printed)")
 			default:
-				if err := p.value(fv, depth+1); err != nil {
-					return err
-				}
+				p.value(fv, depth+1)
 			}
-			if err := p.write(",\n"); err != nil {
-				return err
-			}
+			fmt.Fprint(w, ",\n")
 		}
-		return p.printf("%s}", p.indent(depth))
+		fmt.Fprintf(w, "%s}", p.indent(depth))
 	default:
-		return p.write(p.text(fmt.Sprintf("(%v)", v.Type())))
+		fmt.Fprint(w, p.text(fmt.Sprintf("(%v)", v.Type())))
 	}
 }
 
-func (p *printer) mapValue(v reflect.Value, depth int) error {
+func (p *printer) mapValue(v reflect.Value, depth int) {
 	if !v.CanInterface() {
 		// Maps reached through unexported fields are read-only, and
 		// reflect does not permit copying their entries out. A map value
@@ -347,9 +321,8 @@ func (p *printer) mapValue(v reflect.Value, depth int) error {
 		m := v.UnsafePointer()
 		v = reflect.NewAt(v.Type(), unsafe.Pointer(&m)).Elem()
 	}
-	if err := p.write(p.text(v.Type().String()) + "{\n"); err != nil {
-		return err
-	}
+	w := p.w
+	fmt.Fprint(w, p.text(v.Type().String())+"{\n")
 	type mapEntry struct {
 		key, val string
 	}
@@ -364,13 +337,9 @@ func (p *printer) mapValue(v reflect.Value, depth int) error {
 		kb.Reset()
 		eb.Reset()
 		sub.w = &kb
-		if err := sub.value(k, depth+1); err != nil {
-			return err
-		}
+		sub.value(k, depth+1)
 		sub.w = &eb
-		if err := sub.value(e, depth+1); err != nil {
-			return err
-		}
+		sub.value(e, depth+1)
 		entries = append(entries, mapEntry{key: kb.String(), val: eb.String()})
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -381,9 +350,7 @@ func (p *printer) mapValue(v reflect.Value, depth int) error {
 	})
 	indent := p.indent(depth + 1)
 	for _, entry := range entries {
-		if err := p.printf("%s%s: %s,\n", indent, entry.key, entry.val); err != nil {
-			return err
-		}
+		fmt.Fprintf(w, "%s%s: %s,\n", indent, entry.key, entry.val)
 	}
-	return p.printf("%s}", p.indent(depth))
+	fmt.Fprintf(w, "%s}", p.indent(depth))
 }

@@ -1453,13 +1453,13 @@ func (fd *openFDLisa) Getdent64(count uint32, seek0 bool, recordDirent func(lisa
 			if virtualInos {
 				// The client also wants the device ID, which incurs an
 				// additional syscall per dirent.
-				var stat unix.Statx_t
-				if err := unix.Statx(fd.hostFD, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_INO, &stat); err != nil {
+				stat, err := fsutil.StatAt(fd.hostFD, name)
+				if err != nil {
 					log.Warningf("Getdent64: skipping file %q with failed stat, err: %v", path.Join(fd.ControlFD().FD().Node().FilePath(), name), err)
 					return
 				}
-				dirent.DevMinor = primitive.Uint32(stat.Dev_minor)
-				dirent.DevMajor = primitive.Uint32(stat.Dev_major)
+				dirent.DevMinor = primitive.Uint32(unix.Minor(stat.Dev))
+				dirent.DevMajor = primitive.Uint32(unix.Major(stat.Dev))
 			}
 			recordDirent(dirent)
 			bytesRead += int(reclen)

@@ -17,13 +17,11 @@ package container
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,158 +49,8 @@ const (
 	exitWaitTimeout = 5 * time.Second
 )
 
-var (
-	// testPlatforms must be provided by the BUILD rule, or defaults to systrap.
-	testPlatforms = flag.String("test_platforms", "systrap", "Platforms to test with.")
-	bootOutputDir = flag.String("boot-output-dir", "", "If set, write flags.json and per-boot boot-<NNNN>.timeline.json files under <dir>/<variant>/. The variant directory must be absent or empty.")
-)
-
-// excludedSnapshotFlags holds runsc config flags with per-run or per-boot
-// filesystem paths that are excluded from canonical flag snapshots so baseline
-// hashes stay identical across runs.
-var excludedSnapshotFlags = map[string]bool{
-	"TESTONLY-autosave-image-path": true,
-	"boot-times-log":               true,
-	"coverage-report":              true,
-	"debug-log":                    true,
-	"final-metrics-log":            true,
-	"log":                          true,
-	"panic-log":                    true,
-	"pcap-log":                     true,
-	"profile-block":                true,
-	"profile-cpu":                  true,
-	"profile-heap":                 true,
-	"profile-mutex":                true,
-	"profiling-metrics-log":        true,
-	"root":                         true,
-	"shared-root":                  true,
-	"trace":                        true,
-}
-
-type bootOpts struct {
-	outDir     string
-	bootIdx    int
-	enablePerf bool
-}
-
-// bootTimelineRecord wraps Sentry's exported startup timeline with the outer
-// host-side CLI timestamps recorded around `runsc create` and `runsc start`.
-type bootTimelineRecord struct {
-	CreateExecStart time.Time                `json:"create_exec_start"`
-	StartExecStart  time.Time                `json:"start_exec_start"`
-	StartExecEnd    time.Time                `json:"start_exec_end"`
-	Timeline        *timing.ExportedTimeline `json:"timeline"`
-}
-
-// bootFlagsSnapshot records a variant's canonical base runsc flags (with
-// excludedSnapshotFlags stripped) so override_flags and runsc_flags hashes stay
-// identical across runs.
-type bootFlagsSnapshot struct {
-	Variant       string            `json:"variant"`
-	OverrideFlags map[string]string `json:"override_flags"`
-	RunscFlags    map[string]string `json:"runsc_flags"`
-}
-
-func snapshotBootFlags(variant string, conf *config.Config) (bootFlagsSnapshot, error) {
-	fs := flag.NewFlagSet("defaults", flag.ContinueOnError)
-	config.RegisterFlags(fs)
-	resolved := make(map[string]string)
-	// Walk Config's `flag`-tagged fields (matching config.NewFromFlags) rather
-	// than fs.VisitAll so retired non-Config flags in flags_graveyard.go are
-	// excluded.
-	st := reflect.TypeFor[config.Config]()
-	for i := range st.NumField() {
-		name, ok := st.Field(i).Tag.Lookup("flag")
-		if !ok || excludedSnapshotFlags[name] {
-			continue
-		}
-		fl := fs.Lookup(name)
-		if fl == nil {
-			return bootFlagsSnapshot{}, fmt.Errorf("config flag %q not registered", name)
-		}
-		resolved[name] = fl.DefValue
-	}
-	overrides := make(map[string]string)
-	for _, arg := range conf.ToFlags() {
-		kv, hasPrefix := strings.CutPrefix(arg, "--")
-		name, val, hasEq := strings.Cut(kv, "=")
-		if !hasPrefix || !hasEq {
-			return bootFlagsSnapshot{}, fmt.Errorf("unexpected ToFlags entry %q", arg)
-		}
-		if excludedSnapshotFlags[name] {
-			continue
-		}
-		resolved[name] = val
-		overrides[name] = val
-	}
-	// PlatformConfigs mutates Platform and Overlay2 directly on Config rather
-	// than via FlagSet, so pin both in overrides even when matching defaults.
-	for _, name := range []string{"platform", "overlay2"} {
-		if val, ok := resolved[name]; ok {
-			overrides[name] = val
-		}
-	}
-	return bootFlagsSnapshot{
-		Variant:       variant,
-		OverrideFlags: overrides,
-		RunscFlags:    resolved,
-	}, nil
-}
-
-// writeNewFile creates path exclusively (failing if it already exists,
-// including as a symlink or FIFO), writes data with a trailing newline, and
-// closes the file.
-func writeNewFile(path string, data []byte) (err error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-	if err != nil {
-		return fmt.Errorf("create %q: %w", path, err)
-	}
-	defer func() {
-		if cerr := f.Close(); cerr != nil && err == nil {
-			err = fmt.Errorf("close %q: %w", path, cerr)
-		}
-	}()
-	if _, err := f.Write(append(slices.Clip(data), '\n')); err != nil {
-		return fmt.Errorf("write %q: %w", path, err)
-	}
-	return nil
-}
-
-func writeBootFlagsSnapshot(outDir, variant string, conf *config.Config) error {
-	if err := os.MkdirAll(outDir, 0755); err != nil {
-		return fmt.Errorf("MkdirAll(%q): %w", outDir, err)
-	}
-	entries, err := os.ReadDir(outDir)
-	if err != nil {
-		return fmt.Errorf("ReadDir(%q): %w", outDir, err)
-	}
-	if len(entries) > 0 {
-		return fmt.Errorf("output directory %q is not empty; pass a fresh --boot-output-dir per run", outDir)
-	}
-	snap, err := snapshotBootFlags(variant, conf)
-	if err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal flags snapshot: %w", err)
-	}
-	return writeNewFile(filepath.Join(outDir, "flags.json"), data)
-}
-
-func writeBootTimeline(path string, r bootResult) error {
-	rec := bootTimelineRecord{
-		CreateExecStart: r.createExecStart.UTC(),
-		StartExecStart:  r.startExecStart.UTC(),
-		StartExecEnd:    r.startExecEnd.UTC(),
-		Timeline:        r.tl,
-	}
-	data, err := json.Marshal(rec)
-	if err != nil {
-		return fmt.Errorf("marshal boot timeline: %w", err)
-	}
-	return writeNewFile(path, data)
-}
+// testPlatforms must be provided by the BUILD rule, or defaults to systrap.
+var testPlatforms = flag.String("test_platforms", "systrap", "Platforms to test with.")
 
 func TestMain(m *testing.M) {
 	config.RegisterFlags(flag.CommandLine)
@@ -272,9 +120,6 @@ type bootResult struct {
 	// createExecStart is the host time recorded immediately before invoking
 	// `runsc create`.
 	createExecStart time.Time
-	// startExecStart is the host time recorded immediately before invoking
-	// `runsc start`.
-	startExecStart time.Time
 	// startExecEnd is the host time recorded immediately after `runsc start`
 	// exits.
 	startExecEnd time.Time
@@ -435,15 +280,8 @@ func loadSandboxPIDs(rootDir, cid string) (sentryPID int, sentryID uint64, gofer
 // bootMinimal boots the minimal container at root once via the `runsc` CLI
 // (`create`, `start`, and `delete --force`), runs it to completion, and returns
 // the host timestamps and startup timeline that the sandbox exported.
-func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) bootResult {
+func bootMinimal(tb testing.TB, conf config.Config, root string) bootResult {
 	tb.Helper()
-	var timelinePath string
-	if opts.outDir != "" {
-		if err := os.MkdirAll(opts.outDir, 0755); err != nil {
-			tb.Fatalf("MkdirAll(%q): %v", opts.outDir, err)
-		}
-		timelinePath = filepath.Join(opts.outDir, fmt.Sprintf("boot-%04d.timeline.json", opts.bootIdx))
-	}
 	spec := minimalSpec(root, &conf)
 	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &conf)
 	if err != nil {
@@ -492,30 +330,18 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 		}
 	}()
 
-	var createExecStart, startExecStart, startExecEnd time.Time
-	runCreateAndStart := func() {
-		createExecStart = time.Now()
-		err := runCLIWithFileStderr(createStderr, []*os.File{stdoutW}, createArgs...)
-		stdoutW.Close()
-		if err != nil {
-			tb.Fatalf("runsc create: %v", err)
-		}
-		created = true
+	createExecStart := time.Now()
+	err = runCLIWithFileStderr(createStderr, []*os.File{stdoutW}, createArgs...)
+	stdoutW.Close()
+	if err != nil {
+		tb.Fatalf("runsc create: %v", err)
+	}
+	created = true
 
-		startExecStart = time.Now()
-		if err := runCLIWithFileStderr(filepath.Join(bundleDir, "start.stderr"), nil, startArgs...); err != nil {
-			tb.Fatalf("runsc start: %v", err)
-		}
-		startExecEnd = time.Now()
+	if err := runCLIWithFileStderr(filepath.Join(bundleDir, "start.stderr"), nil, startArgs...); err != nil {
+		tb.Fatalf("runsc start: %v", err)
 	}
-	if opts.enablePerf {
-		testutil.WithPerf(tb, runCreateAndStart)
-		if tb.Failed() {
-			return bootResult{}
-		}
-	} else {
-		runCreateAndStart()
-	}
+	startExecEnd := time.Now()
 
 	readCreateStderr := func() string {
 		data, _ := os.ReadFile(createStderr)
@@ -577,18 +403,11 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 	if err := validateTimeline(tl); err != nil {
 		tb.Fatal(err)
 	}
-	res := bootResult{
+	return bootResult{
 		createExecStart: createExecStart,
-		startExecStart:  startExecStart,
 		startExecEnd:    startExecEnd,
 		tl:              tl,
 	}
-	if timelinePath != "" {
-		if err := writeBootTimeline(timelinePath, res); err != nil {
-			tb.Fatalf("writeBootTimeline: %v", err)
-		}
-	}
-	return res
 }
 
 // bootPhase defines a named sub-benchmark metric derived from a bootResult.
@@ -746,17 +565,9 @@ func runSubBenchmark(parent *testing.B, name string, fn func(*testing.B)) {
 // and reports statistics for its own phase. Pass a fixed iteration count (such
 // as -test.benchtime=30x) so each phase sub-benchmark prints the same N as
 // Boot.
-//
-// Pass --boot-output-dir to write per-variant flags.json and per-boot
-// boot-<NNNN>.timeline.json files, and set PERF_CTL_FIFO and PERF_ACK_FIFO to
-// enable external `perf` recording only during measured boots.
 func BenchmarkSandboxBoot(b *testing.B) {
-	benchmarkSandboxBoot(b, testutil.ConfigForBenchmark)
-}
-
-func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config) {
 	root := setupMinimalRootfs(b)
-	for _, bc := range bootConfigs(b, func() *config.Config { return newConf(b) }) {
+	for _, bc := range bootConfigs(b, func() *config.Config { return testutil.ConfigForBenchmark(b) }) {
 		b.Run(bc.Name, func(b *testing.B) {
 			// Give each variant a private SharedRootDir that outlives individual
 			// boots so the warm-up boot pins the shared null gofer network
@@ -771,33 +582,20 @@ func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config)
 				conf.SharedRootDir = sharedRoot
 			}
 
-			var variantOutDir string
-			if *bootOutputDir != "" {
-				variantOutDir = filepath.Join(*bootOutputDir, bc.Name)
-			}
-
 			// With -test.count=K, Go runs Boot K times before running each phase
 			// sub-benchmark K times. Store one slice per Boot run (runs[0..K-1]) so
 			// each phase run reads its matching Boot run instead of only the last.
 			var (
-				warmed     bool
-				wroteFlags bool
-				bootIdx    int
-				runs       [][]bootResult
+				warmed bool
+				runs   [][]bootResult
 			)
 			runSubBenchmark(b, "Boot", func(b *testing.B) {
 				// Reserve this run's slot upfront so a failed Boot run leaves a nil
 				// entry instead of shifting later -test.count runs out of alignment.
 				runIdx := len(runs)
 				runs = append(runs, nil)
-				if variantOutDir != "" && !wroteFlags {
-					if err := writeBootFlagsSnapshot(variantOutDir, bc.Name, &conf); err != nil {
-						b.Fatalf("writeBootFlagsSnapshot: %v", err)
-					}
-					wroteFlags = true
-				}
 				if !warmed {
-					_ = bootMinimal(b, conf, root, bootOpts{})
+					_ = bootMinimal(b, conf, root)
 					if b.Failed() {
 						return
 					}
@@ -805,13 +603,7 @@ func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config)
 				}
 				var results []bootResult
 				for b.Loop() {
-					idx := bootIdx
-					bootIdx++
-					results = append(results, bootMinimal(b, conf, root, bootOpts{
-						outDir:     variantOutDir,
-						bootIdx:    idx,
-						enablePerf: true,
-					}))
+					results = append(results, bootMinimal(b, conf, root))
 					if b.Failed() {
 						return
 					}

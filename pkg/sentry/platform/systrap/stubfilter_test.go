@@ -317,57 +317,6 @@ func checkStubFilterCases(t *testing.T, cases []stubFilterCase) {
 	}
 }
 
-func TestSystrapWorkerPidfdConfinement(t *testing.T) {
-	policy := systrapSeccomp{}
-	program := seccomp.Program{
-		RuleSets: []seccomp.RuleSet{
-			{Rules: policy.SyscallFilters(policy.Variables()), Action: seccomp.Allow},
-		},
-		Options: seccomp.ProgramOptions{DefaultAction: seccomp.Trap},
-	}
-	insns, _, err := program.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	compiled, err := bpf.Compile(insns, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stub := compileStubFilters(t, testLayout(testMaxUserAddr, testStubStart))
-	const waitOptions = unix.WALL | unix.WEXITED | unix.WNOHANG
-	for _, tc := range []struct {
-		name string
-		nr   uintptr
-		args [6]uint64
-		want uint32
-	}{
-		{"open", unix.SYS_PIDFD_OPEN, [6]uint64{42}, allow},
-		{"open_flags", unix.SYS_PIDFD_OPEN, [6]uint64{42, 1}, trap},
-		{"open_negative_pid", unix.SYS_PIDFD_OPEN, [6]uint64{0xffffffff}, trap},
-		{"open_high_pid_bits", unix.SYS_PIDFD_OPEN, [6]uint64{test4GiB + 42}, trap},
-		{"kill", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{42, uint64(unix.SIGKILL)}, allow},
-		{"kill_negative_fd", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{0xffffffff, uint64(unix.SIGKILL)}, trap},
-		{"kill_high_fd_bits", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{test4GiB + 42, uint64(unix.SIGKILL)}, trap},
-		{"kill_other_signal", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{42, uint64(unix.SIGCONT)}, trap},
-		{"kill_siginfo", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{42, uint64(unix.SIGKILL), 1}, trap},
-		{"kill_flags", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{42, uint64(unix.SIGKILL), 0, 1}, trap},
-		{"wait_worker", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, 42, testStubData, waitOptions}, allow},
-		{"wait_negative_fd", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, 0xffffffff, testStubData, waitOptions}, trap},
-		{"wait_high_fd_bits", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, test4GiB + 42, testStubData, waitOptions}, trap},
-		{"wait_by_pid", unix.SYS_WAITID, [6]uint64{unix.P_PID, 42, testStubData, waitOptions}, trap},
-		{"wait_blocking", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, 42, testStubData, unix.WALL | unix.WEXITED}, trap},
-		{"wait_rusage", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, 42, testStubData, waitOptions, testStubData}, trap},
-		{"observe_leader", unix.SYS_WAITID, [6]uint64{unix.P_PID, 42, testStubData, unix.WEXITED | unix.WNOHANG | unix.WNOWAIT}, allow},
-	} {
-		if got := runProgram(t, compiled, seccomp.LINUX_AUDIT_ARCH, tc.nr, testInitIP, tc.args); got != tc.want {
-			t.Errorf("%s: Sentry action = %#x, want %#x", tc.name, got, tc.want)
-		}
-		if got := stub.run(t, progStub, seccomp.LINUX_AUDIT_ARCH, tc.nr, testInitIP, tc.args); got != trap {
-			t.Errorf("%s: stub action = %#x, want %#x", tc.name, got, trap)
-		}
-	}
-}
-
 // stubCodeRegion identifies the stub code that makes a system call.
 type stubCodeRegion int
 
