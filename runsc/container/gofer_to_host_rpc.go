@@ -73,6 +73,10 @@ func createIDMappedUserNS(uidMappings, gidMappings []specs.LinuxIDMapping) (*os.
 		})
 	}
 
+	// Pdeathsig is tied to the spawning thread. Keep it alive until the
+	// helper has been killed and reaped.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	proc, err := os.StartProcess("/proc/self/exe", []string{"runsc[getUsernsFD]"}, &os.ProcAttr{
 		Sys: &syscall.SysProcAttr{
 			Cloneflags:  unix.CLONE_NEWUSER,
@@ -151,20 +155,29 @@ func openIDMappedMount(req *OpenMountArgs) (*os.File, error) {
 		return nil, fmt.Errorf("mount_setattr(%q) failed: %w", req.Mount.Source, err)
 	}
 
+	// Moving the clone into the gofer user namespace locks its atime flags.
+	// Set them first, but leave read-only enforcement until mount destinations
+	// have been created in the gofer.
+	atimeFlags := req.Flags & (unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME | unix.MS_STRICTATIME)
+	if atimeFlags != 0 {
+		attrSet, attrClr := specutils.MountAttrsFromFlags(atimeFlags)
+		flags := uint(unix.AT_EMPTY_PATH)
+		if req.Flags&unix.MS_REC != 0 || slices.Contains(req.Mount.Options, "rro") {
+			flags |= unix.AT_RECURSIVE
+		}
+		if err := unix.MountSetattr(fd, "", flags, &unix.MountAttr{Attr_set: attrSet, Attr_clr: attrClr}); err != nil {
+			unix.Close(fd)
+			return nil, fmt.Errorf("setting atime attributes on %q: %w", req.Mount.Source, err)
+		}
+	}
+
 	return os.NewFile(uintptr(fd), req.Mount.Source), nil
 }
 
 func (rpc *goferToHostRPC) handleRequest(req *openMountRequest) {
 	defer close(req.done)
 
-	var fd *os.File
-	var err error
-
-	if specutils.IsIDMappedMount(*req.args.Mount) {
-		fd, err = openIDMappedMount(req.args)
-	} else {
-		fd, err = os.OpenFile(req.args.Mount.Source, unix.O_PATH|unix.O_CLOEXEC, 0)
-	}
+	fd, err := os.OpenFile(req.args.Mount.Source, unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
 		req.done <- err
 		return
@@ -194,6 +207,19 @@ func (rpc *goferToHostRPC) openMountThread() error {
 // OpenMount opens a specified mount and returns a file descriptor to it. It is
 // used when the mount isn't accessible from the gofer user namespace.
 func (rpc *goferToHostRPC) OpenMount(reqArg *OpenMountArgs, res *OpenMountResult) error {
+	if specutils.IsIDMappedMount(*reqArg.Mount) {
+		// Clone the host source before entering the gofer's mount namespace.
+		// Inherited mounts in its user namespace have locked atime flags,
+		// which would prevent applying the requested mount options. Resolving
+		// the source here also keeps gofer mount staging from redirecting it.
+		fd, err := openIDMappedMount(reqArg)
+		if err != nil {
+			return err
+		}
+		res.Files = []*os.File{fd}
+		return nil
+	}
+
 	rpc.mu.Lock()
 	defer rpc.mu.Unlock()
 

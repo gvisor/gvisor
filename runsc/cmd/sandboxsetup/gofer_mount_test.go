@@ -331,12 +331,12 @@ func TestLockedMountFlags(t *testing.T) {
 			if n := bits.OnesCount32((tc.flags | got) & atimeMask); n != 1 {
 				t.Errorf("flags %#x | locked %#x has %d atime flags, want 1", tc.flags, got, n)
 			}
-			attrSet, attrClr := msFlagsToMountAttr(tc.flags | got)
+			attrSet, attrClr := specutils.MountAttrsFromFlags(tc.flags | got)
 			if attrSet != tc.wantAttr {
-				t.Errorf("msFlagsToMountAttr(%#x) attrSet = %#x, want %#x", tc.flags|got, attrSet, tc.wantAttr)
+				t.Errorf("specutils.MountAttrsFromFlags(%#x) attrSet = %#x, want %#x", tc.flags|got, attrSet, tc.wantAttr)
 			}
 			if attrClr != unix.MOUNT_ATTR__ATIME {
-				t.Errorf("msFlagsToMountAttr(%#x) attrClr = %#x, want %#x", tc.flags|got, attrClr, unix.MOUNT_ATTR__ATIME)
+				t.Errorf("specutils.MountAttrsFromFlags(%#x) attrClr = %#x, want %#x", tc.flags|got, attrClr, unix.MOUNT_ATTR__ATIME)
 			}
 		})
 	}

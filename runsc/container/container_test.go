@@ -2980,6 +2980,75 @@ func TestIDMappedMount(t *testing.T) {
 	}
 }
 
+func TestIDMappedMountSource(t *testing.T) {
+	kernelVersion, err := hostos.KernelVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !kernelVersion.AtLeast(6, 3) {
+		t.Skip("id-mapped tmpfs requires kernel >=6.3")
+	}
+	root := t.TempDir()
+	if err := unix.Mount("tmpfs", root, "tmpfs", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Unmount(root, unix.MNT_DETACH)
+	for _, name := range []string{"source", "replacement"} {
+		dir := filepath.Join(root, name)
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "marker"), []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec, conf := sleepSpecConf(t)
+	conf.Overlay2.Set("none")
+	conf.TestOnlyAllowRunAsCurrentUserWithoutChroot = false
+	spec.Root = &specs.Root{Path: root}
+	// Hooks prepare mounts at Root.Path, so the first mount hides the host
+	// source path in the gofer's namespace before the ID-mapped mount opens it.
+	spec.Hooks = &specs.Hooks{CreateContainer: []specs.Hook{{Path: "/bin/true"}}}
+	spec.Mounts = []specs.Mount{
+		{Source: filepath.Join(root, "replacement"), Destination: "/source", Type: "bind", Options: []string{"bind"}},
+		{
+			Source:      filepath.Join(root, "source"),
+			Destination: "/mapped",
+			Type:        "bind",
+			Options:     []string{"bind", "idmap"},
+			UIDMappings: []specs.LinuxIDMapping{{ContainerID: 100000, HostID: 0, Size: 1}},
+			GIDMappings: []specs.LinuxIDMapping{{ContainerID: 100000, HostID: 0, Size: 1}},
+		},
+	}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	c, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Destroy()
+	// New can return before the gofer finishes entering its serving root.
+	if err := testutil.Poll(func() error {
+		_, err := os.Stat(fmt.Sprintf("/proc/%d/root/mapped/marker", c.GoferPid.Load()))
+		return err
+	}, pollTimeout); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"source": "replacement", "mapped": "source"} {
+		path := fmt.Sprintf("/proc/%d/root/%s/marker", c.GoferPid.Load(), name)
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("%s contains %q, want %q", path, got, want)
+		}
+	}
+}
+
 func TestIDMappedSubMount(t *testing.T) {
 	for name, conf := range configs(t, false /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
@@ -3116,6 +3185,8 @@ func TestIDMappedSubMount(t *testing.T) {
 func TestIDMappedMountFlags(t *testing.T) {
 	for name, conf := range configs(t, false /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
+			// Exercise the gofer user namespace that directfs uses in production.
+			conf.TestOnlyAllowRunAsCurrentUserWithoutChroot = false
 			kernelVersion, err := hostos.KernelVersion()
 			if err != nil {
 				t.Fatalf("Failed to check kernel version: %v", err)
@@ -3179,6 +3250,13 @@ func TestIDMappedMountFlags(t *testing.T) {
 			f.Close()
 
 			spec, _ := sleepSpecConf(t)
+			// Preserve inherited child mounts when binding the test directory in
+			// the gofer user namespace, where those mounts cannot be detached.
+			for i := range spec.Mounts {
+				if spec.Mounts[i].Source == testutil.TmpDir() {
+					spec.Mounts[i].Options = append(spec.Mounts[i].Options, "rbind")
+				}
+			}
 			plain := specs.Mount{
 				Destination: dir1,
 				Source:      dir1,
