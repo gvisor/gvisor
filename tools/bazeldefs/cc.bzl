@@ -2,8 +2,36 @@
 
 load("@com_github_grpc_grpc//bazel:cc_grpc_library.bzl", _cc_grpc_library = "cc_grpc_library")
 load("@com_google_protobuf//bazel:cc_proto_library.bzl", _cc_proto_library = "cc_proto_library")
+load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_test_rule = "cc_test")
 load("@rules_cc//cc:defs.bzl", _cc_binary = "cc_binary", _cc_library = "cc_library", _cc_test = "cc_test")
 load(":defs.bzl", "transition_allowlist")
+load(":test_architectures.bzl", "test_architecture_rules", "test_architecture_variants")
+
+_CC_ARCHITECTURE_TESTS = test_architecture_rules(_cc_test_rule)
+cc_amd64_test = _CC_ARCHITECTURE_TESTS["amd64"]
+cc_arm64_test = _CC_ARCHITECTURE_TESTS["arm64"]
+
+def cc_test(name, architectures = [], **kwargs):
+    """Declares a C++ test and optional native architecture variants.
+
+    Args:
+        name: Name of the test target.
+        architectures: Additional architectures on which to run the test natively.
+        **kwargs: Attributes passed to rules_cc's cc_test.
+    """
+    _cc_test(name = name, **kwargs)
+
+    # The public cc_test macro adds the extra link library. The architecture
+    # variants inherit the underlying rule, so supply that dependency here.
+    if architectures and not kwargs.get("linkshared"):
+        kwargs["deps"] = (kwargs.get("deps") or []) + [Label("@rules_cc//:link_extra_lib")]
+    test_architecture_variants(
+        name,
+        architectures,
+        _CC_ARCHITECTURE_TESTS,
+        kwargs,
+        constrain_test_group = True,
+    )
 
 def cc_library(**kwargs):
     """Wraps _cc_library and deduplicates deps.
@@ -22,7 +50,6 @@ def cc_library(**kwargs):
     _cc_library(**kwargs)
 
 cc_proto_library = _cc_proto_library
-cc_test = _cc_test
 cc_toolchain = "@bazel_tools//tools/cpp:toolchain_type"
 cc_objcopy = "@llvm//tools:llvm-objcopy"
 cc_objdump = "@llvm//tools:llvm-objdump"
