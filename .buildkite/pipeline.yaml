@@ -270,6 +270,7 @@ steps:
   - <<: *common
     <<: *gpu_test
     label: ":female_supervillain: COS GPU Tests"
+    parallelism: 2
     commands:
       - make cos-gpu-all-tests
     agents:

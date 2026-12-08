@@ -150,10 +150,11 @@ func ensureShouldRun(logger testutil.Logger) {
 		return
 	}
 	name := logger.Name()
-	// A subtest that starts after its parent or another ancestor made a
-	// container on this shard runs on this shard. The other shards skip that
-	// ancestor before it starts the subtest. Subtests that start earlier
-	// (for example, parallel subtests) use the hash of their own name.
+	// A subtest that makes its first container after its parent or another
+	// ancestor made one on this shard runs on this shard. The other shards
+	// skip that ancestor. A parallel subtest that starts before its ancestor
+	// makes a container can run on two shards: the shard of the ancestor and
+	// the shard of its own name.
 	for i := 0; i < len(name); i++ {
 		if name[i] != '/' {
 			continue
