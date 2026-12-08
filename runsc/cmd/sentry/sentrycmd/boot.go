@@ -454,12 +454,17 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	if specutils.NVProxyEnabled(spec, conf) {
 		if b.procDriverNvidiaParams == "" {
 			driverCaps, driverCapsErr := specutils.NVProxyDriverCapsAllowed(conf)
+			if specutils.NvidiaMIGDevicesRequestedViaHook(spec, conf) {
+				// Only nvidia-container-cli lists the MIG devices that the
+				// hook selects, and it cannot be run from here.
+				util.Fatalf("The nvcaps of the MIG devices that the NVIDIA runtime hook selects were not passed in --nvidia-host-params and --nvidia-host-nvcaps")
+			}
 			if driverCapsErr != nil {
 				driverCaps = 0
 			}
 			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
 				DriverCaps:    driverCaps,
-				WantMIGNVCaps: specutils.NVCapDevicesRequested(spec),
+				WantMIGNVCaps: specutils.NVCapDevicesRequested(spec) || specutils.NvidiaAllDevicesRequestedViaHook(spec, conf),
 			})
 			if err != nil {
 				log.Warningf("Failed to get nvconf.HostSettings: %v", err)

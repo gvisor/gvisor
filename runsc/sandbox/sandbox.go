@@ -1442,6 +1442,19 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	if args.NvidiaDriverVersion != "" {
 		cmd.Args = append(cmd.Args, "--nvidia-driver-version="+args.NvidiaDriverVersion)
 	}
+	if args.Spec != nil && specutils.NVProxyEnabled(args.Spec, conf) && specutils.NvidiaMIGDevicesRequestedViaHook(args.Spec, conf) {
+		// The sandbox process cannot run nvidia-container-cli, which
+		// lists the MIG devices that the hook selects.
+		nvhs, err := nvidiaNVCapHostSettings(args.Spec, conf)
+		if err != nil {
+			return err
+		}
+		nvcaps, err := json.Marshal(nvhs.NVCaps)
+		if err != nil {
+			return fmt.Errorf("encoding the NVIDIA nvcaps: %w", err)
+		}
+		cmd.Args = append(cmd.Args, "--nvidia-host-params="+nvhs.ProcDriverNvidiaParams, "--nvidia-host-nvcaps="+string(nvcaps))
+	}
 
 	// Joins the network namespace if network is enabled. the sandbox talks
 	// directly to the host network, which may have been configured in the
@@ -3349,19 +3362,34 @@ func deviceFileForPlatform(name, devicePath string) (*fd.FD, error) {
 // subcontainerNvidiaHostSettings returns the host settings of a subcontainer
 // that may have nvcaps, or nil if it has those of the root container.
 func subcontainerNvidiaHostSettings(spec *specs.Spec, conf *config.Config) (*nvconf.HostSettings, error) {
-	if !specutils.NVProxyEnabled(spec, conf) || !specutils.NVCapDevicesRequested(spec) {
+	if !specutils.NVProxyEnabled(spec, conf) {
 		return nil, nil
 	}
+	if !specutils.NVCapDevicesRequested(spec) && !specutils.NvidiaMIGDevicesRequestedViaHook(spec, conf) && !specutils.NvidiaAllDevicesRequestedViaHook(spec, conf) {
+		return nil, nil
+	}
+	return nvidiaNVCapHostSettings(spec, conf)
+}
+
+// nvidiaNVCapHostSettings returns the host settings of a container that may
+// have nvcaps. If NVIDIA_VISIBLE_DEVICES names the MIG devices that the NVIDIA
+// runtime hook selects, the only MIG nvcaps in the settings are theirs.
+func nvidiaNVCapHostSettings(spec *specs.Spec, conf *config.Config) (*nvconf.HostSettings, error) {
 	driverCaps, err := specutils.NVProxyDriverCapsAllowed(conf)
 	if err != nil {
 		return nil, fmt.Errorf("NVIDIA driver capabilities: %w", err)
 	}
-	nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
-		DriverCaps:    driverCaps,
-		WantMIGNVCaps: true,
-	})
+	opts := nvconf.HostSettingsOptions{DriverCaps: driverCaps, WantMIGNVCaps: true}
+	if specutils.NvidiaMIGDevicesRequestedViaHook(spec, conf) {
+		opts.SelectMIGDevices = true
+		opts.MIGDeviceList, err = specutils.NvidiaHookMIGDeviceList(spec, conf)
+		if err != nil {
+			return nil, fmt.Errorf("selected NVIDIA MIG devices: %w", err)
+		}
+	}
+	nvhs, err := nvconf.GetHostSettings(opts)
 	if err != nil {
-		return nil, fmt.Errorf("NVIDIA MIG host settings: %w", err)
+		return nil, fmt.Errorf("NVIDIA host settings: %w", err)
 	}
 	return nvhs, nil
 }

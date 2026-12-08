@@ -15,7 +15,10 @@
 package nvconf
 
 import (
+	"fmt"
 	"regexp"
+	"strconv"
+	"strings"
 )
 
 // NVCapMIGMonitor is the path of the nvcap that CapMIGMonitor enables. Its
@@ -50,4 +53,43 @@ func MIGNVCaps(nvcaps []NVCap) []NVCap {
 		}
 	}
 	return migNVCaps
+}
+
+// selectMIGNVCaps returns the nvcaps in nvcaps that are in
+// selectedDevices, the output of `nvidia-container-cli list`. The output has
+// both the file and the device of an nvcap that it selects.
+func selectMIGNVCaps(nvcaps []NVCap, selectedDevices []byte) ([]NVCap, error) {
+	selectedPaths := make(map[string]struct{})
+	selectedMinors := make(map[uint32]struct{})
+	for _, line := range strings.Split(string(selectedDevices), "\n") {
+		if path, ok := strings.CutPrefix(line, hostProcDriverNvidia+"/"+nvcapsDirName+"/"); ok {
+			selectedPaths[path] = struct{}{}
+			continue
+		}
+		minorText, ok := strings.CutPrefix(line, "/dev/"+nvcapDevicePrefix)
+		if !ok {
+			continue
+		}
+		minor, err := strconv.ParseUint(minorText, 10, 32)
+		if err != nil || strconv.FormatUint(minor, 10) != minorText {
+			return nil, fmt.Errorf("invalid nvcap device %q", line)
+		}
+		selectedMinors[uint32(minor)] = struct{}{}
+	}
+
+	filtered := make([]NVCap, 0, len(nvcaps))
+	for _, c := range nvcaps {
+		_, pathSelected := selectedPaths[c.Path]
+		_, minorSelected := selectedMinors[c.Minor]
+		if pathSelected != minorSelected {
+			return nil, fmt.Errorf("nvidia-container-cli lists only one of the file and the device of the nvcap %q (minor %d)", c.Path, c.Minor)
+		}
+		if pathSelected {
+			filtered = append(filtered, c)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, fmt.Errorf("selected NVIDIA devices expose no MIG instance nvcaps")
+	}
+	return filtered, nil
 }

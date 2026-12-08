@@ -2955,6 +2955,13 @@ func nvproxySetup(spec *specs.Spec, conf *config.Config, goferPid int) error {
 		return fmt.Errorf("failed to get driver capabilities: %w", err)
 	}
 	argv = append(argv, driverCaps.NVIDIAFlags()...)
+	migMonitor, err := specutils.NvidiaMIGMonitorRequestedViaHook(spec, conf)
+	if err != nil {
+		return err
+	}
+	if migMonitor {
+		argv = append(argv, "--mig-monitor=all")
+	}
 	// Add rootfs path as the final argument.
 	argv = append(argv, spec.Root.Path)
 	log.Debugf("Executing %q", argv)

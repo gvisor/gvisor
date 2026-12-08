@@ -281,10 +281,12 @@ func TestNvidiaNVCaps(t *testing.T) {
 	allDevices := &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}}}
 	migMonitor := nvconf.NVCap{Path: nvconf.NVCapMIGMonitor, Minor: 2, Mode: 0o444}
 	hostSettingsWithMonitor := &nvconf.HostSettings{NVCaps: []nvconf.NVCap{migMonitor, gi1, ci2}}
+	migMonitorHookConf := config.Config{NVProxyDocker: true, NVProxyAllowedDriverCapabilities: "compute,utility,mig-monitor"}
 	hostSettingsWithFabric := &nvconf.HostSettings{NVCaps: []nvconf.NVCap{fabricIMEXMgmt, gi1, ci2}}
 	for _, tc := range []struct {
 		name     string
 		spec     specs.Spec
+		conf     config.Config
 		settings *nvconf.HostSettings
 		want     []nvconf.NVCap
 		wantErr  bool
@@ -296,6 +298,13 @@ func TestNvidiaNVCaps(t *testing.T) {
 				{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
 				{Path: "/dev/nvidia-caps/nvidia-cap12", Type: "c", Minor: 12},
 			}}},
+			settings: hostSettings,
+			want:     []nvconf.NVCap{gi1, ci2},
+		},
+		{
+			name:     "hook nvcap devices",
+			spec:     specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33"}}},
+			conf:     config.Config{NVProxyDocker: true},
 			settings: hostSettings,
 			want:     []nvconf.NVCap{gi1, ci2},
 		},
@@ -341,6 +350,18 @@ func TestNvidiaNVCaps(t *testing.T) {
 			}}},
 			settings: hostSettingsWithFabric,
 			want:     []nvconf.NVCap{fabricIMEXMgmt, gi1, ci2},
+		},
+		{
+			name: "whole-GPU hook and fabric nvcap do not expose sibling MIG devices",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=0"}},
+				Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+					{Path: "/dev/nvidia-caps/nvidia-cap7", Type: "c", Minor: 7},
+				}},
+			},
+			conf:     config.Config{NVProxyDocker: true},
+			settings: hostSettingsWithFabric,
+			want:     []nvconf.NVCap{fabricIMEXMgmt},
 		},
 		{
 			name: "minor mismatch",
@@ -412,6 +433,76 @@ func TestNvidiaNVCaps(t *testing.T) {
 			want:     []nvconf.NVCap{migMonitor},
 		},
 		{
+			name: "privileged hook container that asks for mig/monitor",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=all"}},
+				Linux:   &specs.Linux{Resources: allDevices},
+			},
+			conf:     migMonitorHookConf,
+			settings: hostSettingsWithMonitor,
+			want:     []nvconf.NVCap{migMonitor, gi1, ci2},
+		},
+		{
+			name: "privileged hook container that does not ask for mig/monitor",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}},
+				Linux:   &specs.Linux{Resources: allDevices},
+			},
+			conf:     migMonitorHookConf,
+			settings: hostSettingsWithMonitor,
+			want:     []nvconf.NVCap{gi1, ci2},
+		},
+		{
+			name:     "hook container with every device",
+			spec:     specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}}},
+			conf:     config.Config{NVProxyDocker: true},
+			settings: hostSettingsWithMonitor,
+			want:     []nvconf.NVCap{gi1, ci2},
+		},
+		{
+			name:     "hook container with every device of a host without MIG",
+			spec:     specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}}},
+			conf:     config.Config{NVProxyDocker: true},
+			settings: &nvconf.HostSettings{},
+		},
+		{
+			// The spec of a privileged container lists every device that
+			// is in /dev of the host, as it does without the hook.
+			name: "privileged hook container whose spec lists the nvcap devices",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}},
+				Linux: &specs.Linux{
+					Resources: allDevices,
+					Devices: []specs.LinuxDevice{
+						{Path: "/dev/nvidia-caps/nvidia-cap1", Type: "c", Minor: 1},
+						{Path: "/dev/nvidia-caps/nvidia-cap2", Type: "c", Minor: 2},
+						{Path: "/dev/nvidia-caps/nvidia-cap11", Type: "c", Minor: 11},
+						{Path: "/dev/nvidia-caps/nvidia-cap12", Type: "c", Minor: 12},
+					},
+				},
+			},
+			conf:     migMonitorHookConf,
+			settings: hostSettingsWithMonitor,
+			want:     []nvconf.NVCap{migMonitor, gi1, ci2},
+		},
+		{
+			name: "privileged hook container with a MIG device",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33"}},
+				Linux:   &specs.Linux{Resources: allDevices},
+			},
+			conf:     migMonitorHookConf,
+			settings: hostSettingsWithMonitor,
+			want:     []nvconf.NVCap{gi1, ci2},
+		},
+		{
+			name:     "unprivileged hook container that asks for mig/monitor",
+			spec:     specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=all"}}},
+			conf:     migMonitorHookConf,
+			settings: hostSettingsWithMonitor,
+			wantErr:  true,
+		},
+		{
 			name: "privileged without MIG",
 			spec: specs.Spec{Linux: &specs.Linux{
 				Resources: allDevices,
@@ -451,7 +542,7 @@ func TestNvidiaNVCaps(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := nvidiaNVCaps(&tc.spec, tc.settings.NVCaps)
+			got, err := nvidiaNVCaps(&tc.spec, &tc.conf, tc.settings.NVCaps)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("nvidiaNVCaps() error = %v, wantErr %t", err, tc.wantErr)
 			}

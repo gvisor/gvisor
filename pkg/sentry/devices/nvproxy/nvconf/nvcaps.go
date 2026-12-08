@@ -53,10 +53,14 @@ func (c NVCap) DevicePath() string {
 	return NVCapDevicePath(c.Minor)
 }
 
+// nvcapDevicePrefix is the path of an nvcap device, relative to /dev, without
+// its minor number.
+const nvcapDevicePrefix = "nvidia-caps/nvidia-cap"
+
 // NVCapDevicePath returns the path of the nvcap device with the given minor
 // number, relative to /dev.
 func NVCapDevicePath(minor uint32) string {
-	return fmt.Sprintf("nvidia-caps/nvidia-cap%d", minor)
+	return fmt.Sprintf("%s%d", nvcapDevicePrefix, minor)
 }
 
 // FindNVCap returns the nvcap in nvcaps that has the given path.

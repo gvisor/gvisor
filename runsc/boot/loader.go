@@ -1905,7 +1905,7 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	if specutils.NVProxyEnabled(spec, conf) && info.nvproxyDevInfo != nil {
 		// The nvcaps of a subcontainer are not known when the sandbox
 		// starts, so they are registered now.
-		nvcaps, err := nvidiaNVCaps(spec, info.nvidiaHostSettings.NVCaps)
+		nvcaps, err := nvidiaNVCaps(spec, conf, info.nvidiaHostSettings.NVCaps)
 		if err != nil {
 			return fmt.Errorf("NVIDIA nvcaps: %w", err)
 		}

@@ -2051,8 +2051,6 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		if info.nvproxyDevInfo.HaveUVMTools {
 			nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: "/dev/nvidia-uvm-tools", Type: "c", Major: int64(info.nvproxyDevInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_TOOLS_MINOR_NUMBER})
 		}
-		// There is no nvidia-container-cli flag to enable fabric-imex-mgmt, so
-		// we never create a /dev/nvidia-caps/nvidia-cap# file for it here.
 		devClient := devutil.GoferClientFromContext(ctx)
 		if devClient == nil {
 			return fmt.Errorf("dev gofer client not found in context")
@@ -2063,6 +2061,52 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		}
 		for _, minor := range minors {
 			nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: fmt.Sprintf("/dev/nvidia%d", minor), Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: int64(minor)})
+		}
+		// The hook lists no device, so the devices of the nvcaps that the
+		// container has are created here.
+		nvcaps, err := nvidiaNVCaps(info.spec, info.conf, info.nvidiaHostSettings.NVCaps)
+		if err != nil {
+			return fmt.Errorf("NVIDIA nvcaps: %w", err)
+		}
+		// The devices that the spec lists are created above.
+		seenMinors := make(map[uint32]struct{})
+		if info.spec.Linux != nil {
+			for _, dev := range info.spec.Linux.Devices {
+				if minor, ok := specutils.NVCapDeviceMinor(dev.Path); ok {
+					seenMinors[minor] = struct{}{}
+				}
+			}
+		}
+		allViaHook := specutils.NvidiaAllDevicesRequestedViaHook(info.spec, info.conf)
+		for _, nvcap := range nvcaps {
+			if _, seen := seenMinors[nvcap.Minor]; seen {
+				continue
+			}
+			relpath := nvcap.DevicePath()
+			// The NVIDIA runtime hook mounts the device, except that of
+			// mig/monitor for a container with no GPU that supports MIG,
+			// and, when it selects every device, that of a MIG instance
+			// that is not part of a MIG device, such as a GPU instance
+			// with no compute instance.
+			hostFD, err := devClient.OpenAt(ctx, relpath, linux.O_RDONLY)
+			if linuxerr.Equals(linuxerr.ENOENT, err) && (nvcap.Path == nvconf.NVCapMIGMonitor || allViaHook) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("opening nvcap device %q: %w", relpath, err)
+			}
+			if err := os.NewFile(uintptr(hostFD), relpath).Close(); err != nil {
+				return fmt.Errorf("closing nvcap device %q: %w", relpath, err)
+			}
+			seenMinors[nvcap.Minor] = struct{}{}
+			mode := os.FileMode(nvcap.Mode).Perm()
+			nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{
+				Path:     "/dev/" + relpath,
+				Type:     "c",
+				Major:    int64(info.nvproxyDevInfo.CapsDevMajor),
+				Minor:    int64(nvcap.Minor),
+				FileMode: &mode,
+			})
 		}
 		for _, nvidiaDev := range nvidiaDevs {
 			if err := createDeviceFile(ctx, creds, info, vfsObj, root, nvidiaDev); err != nil {
@@ -2142,7 +2186,7 @@ func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, 
 	if err != nil {
 		return fmt.Errorf("NVIDIA driver capabilities: %w", err)
 	}
-	nvcaps, err := nvidiaNVCaps(info.spec, info.nvidiaHostSettings.NVCaps)
+	nvcaps, err := nvidiaNVCaps(info.spec, info.conf, info.nvidiaHostSettings.NVCaps)
 	if err != nil {
 		return fmt.Errorf("NVIDIA nvcaps: %w", err)
 	}
@@ -2163,10 +2207,11 @@ func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, 
 	return nil
 }
 
-// nvidiaNVCaps returns the nvcaps in hostNVCaps, those that the containers
-// of the sandbox may have, that the container with the given spec has: the
-// ones whose devices the spec lists.
-func nvidiaNVCaps(spec *specs.Spec, hostNVCaps []nvconf.NVCap) ([]nvconf.NVCap, error) {
+// nvidiaNVCaps returns the nvcaps that the container with the given spec has.
+// They are the nvcaps in hostNVCaps whose devices the spec lists, the MIG
+// nvcaps in hostNVCaps if the NVIDIA runtime hook selects MIG devices or every
+// device, and the mig/monitor nvcap if the container asks the hook for it.
+func nvidiaNVCaps(spec *specs.Spec, conf *config.Config, hostNVCaps []nvconf.NVCap) ([]nvconf.NVCap, error) {
 	byMinor := make(map[uint32]nvconf.NVCap)
 	for _, c := range hostNVCaps {
 		byMinor[c.Minor] = c
@@ -2198,6 +2243,25 @@ func nvidiaNVCaps(spec *specs.Spec, hostNVCaps []nvconf.NVCap) ([]nvconf.NVCap, 
 			}
 			nvcaps = append(nvcaps, c)
 		}
+	}
+	migDevicesNamed := specutils.NvidiaMIGDevicesRequestedViaHook(spec, conf)
+	if migDevicesNamed || specutils.NvidiaAllDevicesRequestedViaHook(spec, conf) {
+		hostMIGNVCaps := nvconf.MIGNVCaps(hostNVCaps)
+		if migDevicesNamed && len(hostMIGNVCaps) == 0 {
+			return nil, fmt.Errorf("MIG devices were requested, but the host exposes no MIG instance nvcaps")
+		}
+		nvcaps = append(nvcaps, hostMIGNVCaps...)
+	}
+	migMonitorRequested, err := specutils.NvidiaMIGMonitorRequestedViaHook(spec, conf)
+	if err != nil {
+		return nil, err
+	}
+	if migMonitorRequested {
+		migMonitor, ok := nvconf.FindNVCap(hostNVCaps, nvconf.NVCapMIGMonitor)
+		if !ok {
+			return nil, fmt.Errorf("NVIDIA_MIG_MONITOR_DEVICES is set, but the host driver has no mig/monitor nvcap")
+		}
+		nvcaps = append(nvcaps, migMonitor)
 	}
 	slices.SortFunc(nvcaps, func(a, b nvconf.NVCap) int { return cmp.Compare(a.Minor, b.Minor) })
 	return slices.Compact(nvcaps), nil

@@ -45,11 +45,27 @@ type HostSettingsOptions struct {
 	// nvcaps that grant access to the host's MIG GPU instances and
 	// compute instances.
 	WantMIGNVCaps bool
+
+	// If SelectMIGDevices is true, the MIG nvcaps that WantMIGNVCaps asks
+	// for are only those in MIGDeviceList, which is what
+	// `nvidia-container-cli list` prints for the devices that legacy
+	// hook-based injection selects. It is an error if there are none.
+	SelectMIGDevices bool
+	MIGDeviceList    []byte
 }
+
+const (
+	// hostProcDriverNvidia is the directory of the NVIDIA driver in procfs.
+	hostProcDriverNvidia = "/proc/driver/nvidia"
+
+	// nvcapsDirName is the name of the directory in hostProcDriverNvidia
+	// in which the driver advertises its nvcaps.
+	nvcapsDirName = "capabilities"
+)
 
 // GetHostSettings returns HostSettings.
 func GetHostSettings(opts HostSettingsOptions) (*HostSettings, error) {
-	return getHostSettings(opts, "/proc/driver/nvidia")
+	return getHostSettings(opts, hostProcDriverNvidia)
 }
 
 // getHostSettings returns HostSettings from the files in procDriverNvidia,
@@ -66,14 +82,21 @@ func getHostSettings(opts HostSettingsOptions, procDriverNvidia string) (*HostSe
 
 	var nvcaps []NVCap
 	if opts.wantsNVCaps() {
-		nvcaps, err = ReadNVCaps(filepath.Join(procDriverNvidia, "capabilities"))
+		nvcaps, err = ReadNVCaps(filepath.Join(procDriverNvidia, nvcapsDirName))
 		if err != nil {
 			return nil, err
 		}
 	}
 	settings.NVCaps = allowedNVCaps(nvcaps, opts.DriverCaps)
 	if opts.WantMIGNVCaps {
-		settings.NVCaps = append(settings.NVCaps, MIGNVCaps(nvcaps)...)
+		migNVCaps := MIGNVCaps(nvcaps)
+		if opts.SelectMIGDevices {
+			migNVCaps, err = selectMIGNVCaps(migNVCaps, opts.MIGDeviceList)
+			if err != nil {
+				return nil, fmt.Errorf("failed to restrict NVIDIA MIG nvcaps to the selected devices: %w", err)
+			}
+		}
+		settings.NVCaps = append(settings.NVCaps, migNVCaps...)
 	}
 
 	return settings, nil
