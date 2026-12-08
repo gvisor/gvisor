@@ -56,6 +56,7 @@ import (
 	taskServer "gvisor.dev/gvisor/pkg/shim/v1/taskserver"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -854,7 +855,7 @@ func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateC
 		return nil, fmt.Errorf("update volume annotations: %w", err)
 	}
 	updated = setPodCgroup(spec) || updated
-	if options.ApplyCRISandboxLimits && options.RunscConfig["systemd-cgroup"] == "true" {
+	if options.ApplyCRISandboxLimits {
 		updated = applyCRISandboxLimits(spec) || updated
 	}
 
@@ -935,6 +936,9 @@ func applyCRISandboxLimits(spec *specs.Spec) bool {
 		return false
 	}
 	if _, ok := spec.Annotations[cgroupParentAnnotation]; ok {
+		return false
+	}
+	if !cgroup.LikelySystemdPath(spec.Linux.CgroupsPath) || !cgroup.IsOnlyV2() {
 		return false
 	}
 

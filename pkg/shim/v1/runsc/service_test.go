@@ -45,6 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -792,6 +793,9 @@ func TestContainerUpdateNilResources(t *testing.T) {
 }
 
 func TestNewInitCRISandboxLimits(t *testing.T) {
+	if !cgroup.IsOnlyV2() {
+		t.Skip("requires cgroup v2")
+	}
 	pause := &specs.LinuxResources{CPU: &specs.LinuxCPU{Shares: new(uint64(2))}}
 	limited := &specs.LinuxResources{
 		CPU:    &specs.LinuxCPU{Shares: new(uint64(2)), Quota: new(int64(66000)), Period: new(uint64(100000))},
@@ -806,17 +810,20 @@ func TestNewInitCRISandboxLimits(t *testing.T) {
 		name          string
 		enabled       bool
 		cgroupfs      bool
+		systemdFlag   string
 		containerType string
 		quota         string
 		resources     *specs.LinuxResources
 		want          *specs.LinuxResources
 	}{
-		{"default", false, false, "sandbox", "66000", pause, pause},
-		{"opt-in", true, false, "sandbox", "66000", pause, limited},
-		{"cgroupfs", true, true, "sandbox", "66000", pause, pause},
-		{"workload container", true, false, "container", "66000", pause, pause},
-		{"explicit limits", true, false, "sandbox", "66000", explicit, explicit},
-		{"invalid quota", true, false, "sandbox", "9223372036854775807", pause, memoryOnly},
+		{"default", false, false, "true", "sandbox", "66000", pause, pause},
+		{"opt-in", true, false, "true", "sandbox", "66000", pause, limited},
+		{"infer systemd from path", true, false, "", "sandbox", "66000", pause, limited},
+		{"systemd flag accepts 1", true, false, "1", "sandbox", "66000", pause, limited},
+		{"cgroupfs", true, true, "false", "sandbox", "66000", pause, pause},
+		{"workload container", true, false, "true", "container", "66000", pause, pause},
+		{"explicit limits", true, false, "true", "sandbox", "66000", explicit, explicit},
+		{"invalid quota", true, false, "true", "sandbox", "9223372036854775807", pause, memoryOnly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bundle := t.TempDir()
@@ -837,7 +844,9 @@ func TestNewInitCRISandboxLimits(t *testing.T) {
 			}
 			opts := &Options{
 				ApplyCRISandboxLimits: tc.enabled,
-				RunscConfig:           map[string]string{"systemd-cgroup": strconv.FormatBool(!tc.cgroupfs)},
+			}
+			if tc.systemdFlag != "" {
+				opts.RunscConfig = map[string]string{"systemd-cgroup": tc.systemdFlag}
 			}
 			if _, err := newInit(bundle, "test", nil, &proc.CreateConfig{ID: "test", Bundle: bundle}, opts, bundle); err != nil {
 				t.Fatalf("newInit: %v", err)

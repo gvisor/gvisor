@@ -59,6 +59,22 @@ apply_cri_sandbox_limits = true
   systemd-cgroup = "true"
 ```
 
+Set the `linux` object in `sandbox.json` for `crictl runp`. Use a
+`cgroup_parent` that ends in `.slice` so containerd supplies a systemd path.
+
+```json
+{
+  "linux": {
+    "cgroup_parent": "system.slice",
+    "resources": {
+      "cpu_quota": 66000,
+      "cpu_period": 100000,
+      "memory_limit_in_bytes": 2147483648
+    }
+  }
+}
+```
+
 The shim sets the limits on the sandbox's systemd scope on cgroup v2.
 The CPU limit requires both a quota and a period. The shim uses the limits
 from sandbox creation. Keep this option disabled for handlers that kubelet
