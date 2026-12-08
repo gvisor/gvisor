@@ -212,8 +212,9 @@ func (d *dentry) putDirents() {
 // creator's domain (see filesystem.checkLayerAccess). Entries cached in
 // d.dirents are returned without a new check, unless they were read before d
 // was copied up: the check of d's upper layer directory has not been made
-// then, so the entries are read again. Copying d up does not clear d.dirents
-// itself, since callers of copy-up may already hold d.dirMu.
+// then, so the entries are read again. Entries that a child's copy-up marked
+// stale (see d.direntsStale) are read again too. Copying d up does not clear
+// d.dirents itself, since callers of copy-up may already hold d.dirMu.
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
