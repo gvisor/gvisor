@@ -118,7 +118,7 @@ func NVCapDeviceMinorsAllowed(spec *specs.Spec, conf *config.Config) map[uint32]
 	if err != nil {
 		driverCaps = 0
 	}
-	settings, err := nvidiaHostSettings(nvconf.HostSettingsOptions{DriverCaps: driverCaps})
+	settings, err := nvidiaHostSettings(nvconf.HostSettingsOptions{DriverCaps: driverCaps, WantMIGNVCaps: true})
 	if err != nil {
 		log.Warningf("Exposing no nvcap device: %v", err)
 		return nil
@@ -250,7 +250,8 @@ func ParseNvidiaVisibleDevices(spec *specs.Spec, conf *config.Config) (string, e
 		// * GPU indices (e.g. 0,1,2)
 		// * GPU UUIDs (e.g. GPU-fef8089b)
 		//
-		// We do not support MIG devices yet.
+		// A MIG device cannot be named here: the container spec must list
+		// the nvcap devices of its instance.
 		if strings.HasPrefix(gpuDev, "GPU-") {
 			continue
 		}

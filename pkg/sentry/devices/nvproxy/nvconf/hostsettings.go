@@ -40,6 +40,11 @@ type HostSettingsOptions struct {
 	// DriverCaps are the driver capabilities that the sandbox may have.
 	// The returned HostSettings has the nvcaps that they allow.
 	DriverCaps DriverCaps
+
+	// If WantMIGNVCaps is true, the returned HostSettings has the
+	// nvcaps that grant access to the host's MIG GPU instances and
+	// compute instances.
+	WantMIGNVCaps bool
 }
 
 // GetHostSettings returns HostSettings.
@@ -67,12 +72,18 @@ func getHostSettings(opts HostSettingsOptions, procDriverNvidia string) (*HostSe
 		}
 	}
 	settings.NVCaps = allowedNVCaps(nvcaps, opts.DriverCaps)
+	if opts.WantMIGNVCaps {
+		settings.NVCaps = append(settings.NVCaps, MIGNVCaps(nvcaps)...)
+	}
 
 	return settings, nil
 }
 
 // wantsNVCaps returns true if the options can put an nvcap in HostSettings.
 func (opts HostSettingsOptions) wantsNVCaps() bool {
+	if opts.WantMIGNVCaps {
+		return true
+	}
 	for _, driverCap := range nvcapDriverCap {
 		if opts.DriverCaps&driverCap != 0 {
 			return true

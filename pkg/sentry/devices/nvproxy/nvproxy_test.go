@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -93,6 +94,236 @@ func TestInit(t *testing.T) {
 	Init()
 	for _, abi := range abis {
 		abi.cons()
+	}
+}
+
+func TestMIGDriverABI(t *testing.T) {
+	Init()
+	for version, entry := range abis {
+		t.Run(version.String(), func(t *testing.T) {
+			abi := entry.cons()
+			for _, class := range []nvgpu.ClassID{
+				nvgpu.AMPERE_SMC_PARTITION_REF,
+				nvgpu.AMPERE_SMC_EXEC_PARTITION_REF,
+			} {
+				if handler := abi.allocationClass[class]; handler.handler == nil || handler.capSet&nvconf.CapCompute == 0 {
+					t.Errorf("MIG allocation class %#x is unavailable to compute workloads", class)
+				}
+			}
+			for _, command := range []uint32{
+				nvgpu.NV0000_CTRL_CMD_CLIENT_GET_HANDLE_INFO,
+				nvgpu.NV2080_CTRL_CMD_GPU_GET_PARTITIONS,
+				nvgpu.NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS,
+				nvgpu.NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILES,
+				nvgpu.NVC637_CTRL_CMD_EXEC_PARTITIONS_GET,
+				nvgpu.NVC637_CTRL_EXEC_PARTITIONS_GET_ACTIVE_IDS,
+				nvgpu.NVC638_CTRL_CMD_GET_UUID,
+			} {
+				if handler := abi.controlCmd[command]; handler.handler == nil || handler.capSet&nvconf.CapCompute == 0 {
+					t.Errorf("MIG control command %#x is unavailable to compute workloads", command)
+				}
+			}
+			_, haveGPUInstanceUUID := abi.controlCmd[nvgpu.NVC637_CTRL_CMD_GET_UUID]
+			if want := version.Major() >= 550; haveGPUInstanceUUID != want {
+				t.Errorf("GPU instance UUID support = %t, want %t", haveGPUInstanceUUID, want)
+			}
+			for _, managementCommand := range []uint32{0xc6370101, 0xc6370102, 0xc6370105, 0xc6370106} {
+				if _, ok := abi.controlCmd[managementCommand]; ok {
+					t.Errorf("privileged MIG management command %#x was exposed", managementCommand)
+				}
+			}
+		})
+	}
+}
+
+func TestMIGSubscriptionDeps(t *testing.T) {
+	ctx := context.Background()
+	nvp := &nvproxy{}
+	client := &rootClient{resources: make(map[nvgpu.Handle]*object)}
+	add := func(h uint32, class nvgpu.ClassID, parent uint32) {
+		nvp.objAdd(ctx, client, nvgpu.Handle{Val: h}, class, &miscObject{}, nvgpu.Handle{Val: parent})
+	}
+	const (
+		device = iota + 1
+		subdevice
+		before
+		gpuInstance
+		computeInstance
+		after
+		otherDevice
+		otherObject
+	)
+	add(device, nvgpu.NV01_DEVICE_0, 0)
+	add(subdevice, nvgpu.NV20_SUBDEVICE_0, device)
+	add(before, nvgpu.FERMI_VASPACE_A, device)
+	add(otherDevice, nvgpu.NV01_DEVICE_0, 0)
+	add(otherObject, nvgpu.FERMI_VASPACE_A, otherDevice)
+	add(gpuInstance, nvgpu.AMPERE_SMC_PARTITION_REF, subdevice)
+	add(computeInstance, nvgpu.AMPERE_SMC_EXEC_PARTITION_REF, gpuInstance)
+	add(after, nvgpu.KEPLER_CHANNEL_GROUP_A, device)
+
+	dependsOn := func(h, dep uint32) bool {
+		_, ok := client.resources[nvgpu.Handle{Val: h}].deps[client.resources[nvgpu.Handle{Val: dep}]]
+		return ok
+	}
+	for _, h := range []uint32{before, after} {
+		for _, sub := range []uint32{gpuInstance, computeInstance} {
+			if !dependsOn(h, sub) {
+				t.Errorf("object %d does not depend on the subscription %d", h, sub)
+			}
+		}
+	}
+	for _, h := range []uint32{device, subdevice, otherDevice, otherObject} {
+		for _, sub := range []uint32{gpuInstance, computeInstance} {
+			if dependsOn(h, sub) {
+				t.Errorf("object %d depends on the subscription %d", h, sub)
+			}
+		}
+	}
+
+	// The driver frees the objects of the device with the subscription.
+	nvp.objFree(ctx, client, nvgpu.Handle{Val: computeInstance})
+	for _, h := range []uint32{before, after, computeInstance} {
+		if _, ok := client.resources[nvgpu.Handle{Val: h}]; ok {
+			t.Errorf("object %d was not freed with the compute instance subscription", h)
+		}
+	}
+	for _, h := range []uint32{device, subdevice, gpuInstance, otherDevice, otherObject} {
+		if _, ok := client.resources[nvgpu.Handle{Val: h}]; !ok {
+			t.Errorf("object %d was freed with the compute instance subscription", h)
+		}
+	}
+	if _, ok := client.migSubscriptions[client.resources[nvgpu.Handle{Val: gpuInstance}]]; !ok || len(client.migSubscriptions) != 1 {
+		t.Errorf("the client has the subscriptions %v, want only the GPU instance", client.migSubscriptions)
+	}
+}
+
+func TestEventParent(t *testing.T) {
+	client := nvgpu.Handle{Val: 0xc1d00001}
+	subdevice := nvgpu.Handle{Val: 2}
+	ioctlParams := &nvgpu.NVOS64_PARAMETERS{HRoot: client, HObjectParent: subdevice}
+	for _, tc := range []struct {
+		name         string
+		parentClient nvgpu.Handle
+		want         nvgpu.Handle
+	}{
+		{name: "the client", parentClient: client, want: subdevice},
+		{name: "no client", want: client},
+		{name: "another client", parentClient: nvgpu.Handle{Val: 0xc1d00002}, want: client},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := eventParent(ioctlParams, &nvgpu.NV0005_ALLOC_PARAMETERS{HParentClient: tc.parentClient}); got != tc.want {
+				t.Errorf("eventParent() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSharesDeviceOf(t *testing.T) {
+	ctx := context.Background()
+	nvp := &nvproxy{}
+	client := &rootClient{resources: make(map[nvgpu.Handle]*object)}
+	client.handle = nvgpu.Handle{Val: 0xc1d00001}
+	// addDevice adds a device that shares the client hClientShare, with a
+	// subdevice and a subscription to a MIG GPU instance.
+	addDevice := func(device uint32, hClientShare nvgpu.Handle) *object {
+		allocParams := nvgpu.NV0080_ALLOC_PARAMETERS{HClientShare: hClientShare}
+		impl := &rmAllocObject{}
+		impl.params.allocParams = make([]byte, allocParams.SizeBytes())
+		allocParams.MarshalBytes(impl.params.allocParams)
+		nvp.objAdd(ctx, client, nvgpu.Handle{Val: device}, nvgpu.NV01_DEVICE_0, impl, nvgpu.Handle{})
+		nvp.objAdd(ctx, client, nvgpu.Handle{Val: device + 1}, nvgpu.NV20_SUBDEVICE_0, &miscObject{}, nvgpu.Handle{Val: device})
+		nvp.objAdd(ctx, client, nvgpu.Handle{Val: device + 2}, nvgpu.AMPERE_SMC_PARTITION_REF, &miscObject{}, nvgpu.Handle{Val: device + 1})
+		return client.resources[nvgpu.Handle{Val: device + 2}]
+	}
+	for _, tc := range []struct {
+		name         string
+		device       uint32
+		hClientShare nvgpu.Handle
+		want         bool
+	}{
+		{name: "no client", device: 0x10},
+		{name: "the client", device: 0x20, hClientShare: client.handle},
+		{name: "another client", device: 0x30, hClientShare: nvgpu.Handle{Val: 0xc1d00002}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := client.sharesDeviceOf(addDevice(tc.device, tc.hClientShare)); got != tc.want {
+				t.Errorf("sharesDeviceOf() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNVCapObjectRestoreParams(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		class nvgpu.ClassID
+	}{
+		{name: "GPU instance", class: nvgpu.AMPERE_SMC_PARTITION_REF},
+		{name: "compute instance", class: nvgpu.AMPERE_SMC_EXEC_PARTITION_REF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var original []byte
+			switch tc.class {
+			case nvgpu.AMPERE_SMC_PARTITION_REF:
+				params := nvgpu.NVC637_ALLOCATION_PARAMETERS{CapDescriptor: 7, SwizzID: 3}
+				original = make([]byte, params.SizeBytes())
+				params.MarshalBytes(original)
+			case nvgpu.AMPERE_SMC_EXEC_PARTITION_REF:
+				params := nvgpu.NVC638_ALLOCATION_PARAMETERS{CapDescriptor: 7, ExecPartitionID: 2}
+				original = make([]byte, params.SizeBytes())
+				params.MarshalBytes(original)
+			}
+			obj := &nvcapObject{
+				object: object{class: tc.class},
+				params: capturedRmAllocParams{allocParams: original},
+			}
+			if _, ok := any(obj).(restorableObjectImpl); !ok {
+				t.Fatal("nvcapObject does not support checkpoint restore")
+			}
+			restored, err := obj.restoreParams(23)
+			if err != nil {
+				t.Fatalf("restoreParams() failed: %v", err)
+			}
+			switch tc.class {
+			case nvgpu.AMPERE_SMC_PARTITION_REF:
+				var got, saved nvgpu.NVC637_ALLOCATION_PARAMETERS
+				got.UnmarshalBytes(restored.allocParams)
+				saved.UnmarshalBytes(original)
+				if got.CapDescriptor != 23 || got.SwizzID != 3 || saved.CapDescriptor != 7 {
+					t.Errorf("restored = %+v, saved = %+v", got, saved)
+				}
+			case nvgpu.AMPERE_SMC_EXEC_PARTITION_REF:
+				var got, saved nvgpu.NVC638_ALLOCATION_PARAMETERS
+				got.UnmarshalBytes(restored.allocParams)
+				saved.UnmarshalBytes(original)
+				if got.CapDescriptor != 23 || got.ExecPartitionID != 2 || saved.CapDescriptor != 7 {
+					t.Errorf("restored = %+v, saved = %+v", got, saved)
+				}
+			}
+		})
+	}
+}
+
+func TestNVCapObjectRestoreParamsRejectInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		class  nvgpu.ClassID
+		params []byte
+	}{
+		{name: "unknown allocation class", class: nvgpu.NV01_DEVICE_0, params: make([]byte, 16)},
+		{name: "short GPU instance parameters", class: nvgpu.AMPERE_SMC_PARTITION_REF, params: make([]byte, 8)},
+		{name: "short compute instance parameters", class: nvgpu.AMPERE_SMC_EXEC_PARTITION_REF, params: make([]byte, 8)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := &nvcapObject{
+				object: object{class: tc.class},
+				params: capturedRmAllocParams{allocParams: tc.params},
+			}
+			if _, err := obj.restoreParams(23); err == nil {
+				t.Fatal("restoreParams() unexpectedly accepted invalid state")
+			}
+		})
 	}
 }
 

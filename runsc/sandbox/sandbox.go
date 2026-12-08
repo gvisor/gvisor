@@ -573,11 +573,17 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
 	}
 	payload.Files = append(payload.Files, goferFiles...)
 
+	nvidiaHostSettings, err := subcontainerNvidiaHostSettings(spec, conf)
+	if err != nil {
+		return false, err
+	}
+
 	// Start running the container.
 	args := sentryapi.StartArgs{
 		Spec:                        spec,
 		Conf:                        conf,
 		CID:                         cid,
+		NvidiaHostSettings:          nvidiaHostSettings,
 		NumGoferFilestoreFDs:        len(goferFilestores),
 		IsDevIoFilePresent:          devIOFile != nil,
 		GoferMountConfs:             goferConfs,
@@ -876,11 +882,17 @@ func (s *Sandbox) RestoreSubcontainer(spec *specs.Spec, conf *config.Config, cid
 	}
 	payload.Files = append(payload.Files, goferFiles...)
 
+	nvidiaHostSettings, err := subcontainerNvidiaHostSettings(spec, conf)
+	if err != nil {
+		return false, err
+	}
+
 	// Start running the container.
 	args := sentryapi.StartArgs{
 		Spec:                 spec,
 		Conf:                 conf,
 		CID:                  cid,
+		NvidiaHostSettings:   nvidiaHostSettings,
 		NumGoferFilestoreFDs: len(goferFilestoreFiles),
 		IsDevIoFilePresent:   devIOFile != nil,
 		GoferMountConfs:      goferMountConf,
@@ -3332,6 +3344,26 @@ func deviceFileForPlatform(name, devicePath string) (*fd.FD, error) {
 		return nil, fmt.Errorf("opening device file for platform %q: %w", name, err)
 	}
 	return f, nil
+}
+
+// subcontainerNvidiaHostSettings returns the host settings of a subcontainer
+// that may have nvcaps, or nil if it has those of the root container.
+func subcontainerNvidiaHostSettings(spec *specs.Spec, conf *config.Config) (*nvconf.HostSettings, error) {
+	if !specutils.NVProxyEnabled(spec, conf) || !specutils.NVCapDevicesRequested(spec) {
+		return nil, nil
+	}
+	driverCaps, err := specutils.NVProxyDriverCapsAllowed(conf)
+	if err != nil {
+		return nil, fmt.Errorf("NVIDIA driver capabilities: %w", err)
+	}
+	nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
+		DriverCaps:    driverCaps,
+		WantMIGNVCaps: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("NVIDIA MIG host settings: %w", err)
+	}
+	return nvhs, nil
 }
 
 // NVProxyDriverVersion returns the NVIDIA driver ABI version to use by

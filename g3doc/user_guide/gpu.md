@@ -256,8 +256,9 @@ capability.
 ### Supported Device Files {#device-files}
 
 gVisor exposes `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia#`, and the
-`/dev/nvidia-caps/nvidia-cap#` devices that the container may use: those that
-the allowed driver capabilities enable, such as `fabric-imex-mgmt`.
+`/dev/nvidia-caps/nvidia-cap#` devices that the container may use: those of the
+[MIG](#mig) instances that are assigned to it, and those that the allowed
+driver capabilities enable, such as `fabric-imex-mgmt`.
 
 Some unsupported NVIDIA device files are:
 
@@ -265,6 +266,51 @@ Some unsupported NVIDIA device files are:
     subsystem.
 -   `/dev/nvidia-modeset`: Enables `DRIVER_MODESET` capability in `nvidia-drm`
     devices.
+
+### Multi-Instance GPU (MIG) {#mig}
+
+A container can use a MIG device: a GPU instance of a GPU in MIG mode, with a
+compute instance of it. The NVIDIA driver guards each instance with a
+capability. It advertises the capability in a file such as
+`/proc/driver/nvidia/capabilities/gpu0/mig/gi1/access`, and grants it to a
+process that opens the capability's device, `/dev/nvidia-caps/nvidia-cap#`, and
+passes it to the driver.
+
+A MIG device is requested as it is without gVisor, and CUDA or PyTorch images
+need no changes. With the NVIDIA device plugin, Container Device Interface (CDI)
+annotations or OCI device assignments, the container spec lists the
+`/dev/nvidia-caps/nvidia-cap#` devices of the instance.
+
+Each container of a sandbox can attach only to the MIG instances that are
+assigned to it, whichever devices it creates or the NVIDIA container runtime
+hook mounts.
+As without gVisor, its `/proc/driver/nvidia/capabilities` may also list
+instances of other containers, which it cannot open. gVisor assigns the
+instances when the container starts, so this also works in Kubernetes, which
+starts the pause container of a pod before the GPU resources of the
+application containers are assigned.
+
+MIG support has the following limitations:
+
+-   A container fails to start if its spec lists a
+    `/dev/nvidia-caps/nvidia-cap#` device that gVisor does not allow, such as
+    the device of the `mig/config` capability, or the device of a MIG instance
+    that does not exist. A privileged container, whose spec lists every device
+    of the host, starts without the devices that gVisor does not allow.
+-   A privileged container has every MIG instance of the host, as it does
+    without gVisor, because its spec lists the devices of all of them.
+-   A MIG device cannot be requested with the legacy NVIDIA container runtime
+    hook, by naming it in `NVIDIA_VISIBLE_DEVICES`.
+-   MIG instances cannot be created or destroyed from inside a sandbox.
+-   Profiling a whole GPU that is in MIG mode is not supported.
+-   A checkpoint can only be restored if each container is assigned the MIG
+    instances that it is attached to in the checkpoint. After a restore, a
+    container can attach only to the MIG instances that it was assigned when
+    it started and is still assigned.
+-   CUDA checkpoint and restore of MIG workloads is unavailable because
+    NVIDIA's
+    [`cuda-checkpoint` does not support MIG-enabled GPUs](https://github.com/NVIDIA/cuda-checkpoint/issues/42).
+    This limitation also applies to workloads running outside gVisor.
 
 ### Supported `ioctl` Set {#ioctls}
 

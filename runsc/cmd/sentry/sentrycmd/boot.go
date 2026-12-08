@@ -457,7 +457,10 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 			if driverCapsErr != nil {
 				driverCaps = 0
 			}
-			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{DriverCaps: driverCaps})
+			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
+				DriverCaps:    driverCaps,
+				WantMIGNVCaps: specutils.NVCapDevicesRequested(spec),
+			})
 			if err != nil {
 				log.Warningf("Failed to get nvconf.HostSettings: %v", err)
 			} else {

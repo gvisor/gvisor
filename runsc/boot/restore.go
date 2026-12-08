@@ -284,8 +284,11 @@ type restorer struct {
 
 // restoreSubcontainer restores a subcontainer.
 // It returns whether this started the kernel.
-func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
+func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, nvidiaHostSettings *nvconf.HostSettings, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
 	containerName := r.registerContainer(l, spec, cid)
+	if nvidiaHostSettings == nil {
+		nvidiaHostSettings = l.root.nvidiaHostSettings
+	}
 	info := &containerInfo{
 		cid:                cid,
 		containerName:      containerName,
@@ -296,7 +299,7 @@ func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l 
 		devGoferFD:         devGoferFD,
 		goferFilestoreFDs:  goferFilestoreFDs,
 		goferMountConfs:    goferMountConfs,
-		nvidiaHostSettings: l.root.nvidiaHostSettings,
+		nvidiaHostSettings: nvidiaHostSettings,
 	}
 	return r.restoreContainerInfo(l, info)
 }

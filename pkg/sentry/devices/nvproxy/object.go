@@ -78,8 +78,9 @@ func (nvp *nvproxy) objAdd(ctx context.Context, client *rootClient, h nvgpu.Hand
 	o.handle = h
 	o.parent = parentH
 	o.impl = oi
-	if _, ok := client.resources[h]; ok {
+	if old, ok := client.resources[h]; ok {
 		ctx.Warningf("nvproxy: handle %v:%v already in use", client.handle, h)
+		delete(client.migSubscriptions, old)
 	}
 	client.resources[h] = o
 
@@ -102,6 +103,7 @@ func (nvp *nvproxy) objAdd(ctx context.Context, client *rootClient, h nvgpu.Hand
 		}
 		objDep(o, dep)
 	}
+	client.addMIGSubscriptionDeps(o)
 
 	if ctx.IsLogging(log.Debug) {
 		ctx.Debugf("nvproxy: added object %v:%v (class %v) with parent %v, dependencies %v", client.handle, h, c, parentH, deps)
@@ -145,6 +147,95 @@ func objDep(o1, o2 *object) {
 		o2.rdeps = make(map[*object]struct{})
 	}
 	o2.rdeps[o1] = struct{}{}
+}
+
+// isMIGSubscription returns true if c is the class of a subscription to a MIG
+// GPU instance or compute instance.
+func isMIGSubscription(c nvgpu.ClassID) bool {
+	return c == nvgpu.AMPERE_SMC_PARTITION_REF || c == nvgpu.AMPERE_SMC_EXEC_PARTITION_REF
+}
+
+// addMIGSubscriptionDeps makes the objects of a device depend on the device's
+// MIG subscriptions, where o is a new object. When a subscription is freed,
+// the driver frees every object of its device other than the device, its
+// subdevices and its subscriptions; see
+// src/nvidia/src/kernel/gpu/mig_mgr/gpu_instance_subscription.c:gisubscriptionCleanupOnUnsubscribe_IMPL().
+// The driver also only allocates most objects of a device after the
+// subscription, so they must be restored after it.
+//
+// Precondition: c.objsMu must be locked.
+func (c *rootClient) addMIGSubscriptionDeps(o *object) {
+	if o.class == nvgpu.NV01_DEVICE_0 || o.class == nvgpu.NV20_SUBDEVICE_0 {
+		return
+	}
+	if !isMIGSubscription(o.class) {
+		if len(c.migSubscriptions) == 0 {
+			return
+		}
+		if dev := c.deviceOf(o); dev != nil {
+			for sub := range c.migSubscriptions {
+				if c.deviceOf(sub) == dev {
+					objDep(o, sub)
+				}
+			}
+		}
+		return
+	}
+	if c.migSubscriptions == nil {
+		c.migSubscriptions = make(map[*object]struct{})
+	}
+	c.migSubscriptions[o] = struct{}{}
+	dev := c.deviceOf(o)
+	if dev == nil {
+		return
+	}
+	for _, o2 := range c.resources {
+		if o2.class == nvgpu.NV01_DEVICE_0 || o2.class == nvgpu.NV20_SUBDEVICE_0 || isMIGSubscription(o2.class) {
+			continue
+		}
+		if c.deviceOf(o2) == dev {
+			objDep(o2, o)
+		}
+	}
+}
+
+// sharesDeviceOf returns true if the device that o is a descendant of shares
+// another client (HClientShare). The driver only lets such a device subscribe
+// to a MIG GPU instance that the other client is subscribed to, an order
+// that restore does not keep; see
+// src/nvidia/src/kernel/gpu/mig_mgr/gpu_instance_subscription.c:_gisubscriptionClientSharesVASCrossPartition().
+//
+// Precondition: c.objsMu must be locked.
+func (c *rootClient) sharesDeviceOf(o *object) bool {
+	dev := c.deviceOf(o)
+	if dev == nil {
+		return false
+	}
+	impl, ok := dev.impl.(*rmAllocObject)
+	if !ok {
+		return false
+	}
+	var allocParams nvgpu.NV0080_ALLOC_PARAMETERS
+	if len(impl.params.allocParams) < allocParams.SizeBytes() {
+		return false
+	}
+	allocParams.UnmarshalBytes(impl.params.allocParams)
+	return allocParams.HClientShare.Val != nvgpu.NV01_NULL_OBJECT && allocParams.HClientShare != c.handle
+}
+
+// deviceOf returns the device that o is a descendant of, or nil if there is
+// none.
+//
+// Precondition: c.objsMu must be locked.
+func (c *rootClient) deviceOf(o *object) *object {
+	// A chain of parents is not longer than the number of objects.
+	for range len(c.resources) {
+		if o == nil || o.class == nvgpu.NV01_DEVICE_0 {
+			return o
+		}
+		o = c.resources[o.parent]
+	}
+	return nil
 }
 
 // objDup records the duplication of the driver object with handle srcH in the
@@ -266,6 +357,7 @@ func (nvp *nvproxy) objFree(ctx context.Context, client *rootClient, h nvgpu.Han
 			delete(o3.rdeps, o2)
 		}
 		delete(o2.client.resources, o2.handle)
+		delete(o2.client.migSubscriptions, o2)
 		client.objsFreeList.Remove(o2)
 		delete(client.objsFreeSet, o2)
 		if ctx.IsLogging(log.Debug) {
@@ -388,6 +480,9 @@ type rootClient struct {
 	objsFreeSet  map[*object]struct{} `state:"nosave"`
 	resources    map[nvgpu.Handle]*object
 	released     bool
+	// migSubscriptions are the objects in resources that are subscriptions
+	// to a MIG GPU instance or compute instance.
+	migSubscriptions map[*object]struct{}
 
 	params capturedRmAllocParams
 }

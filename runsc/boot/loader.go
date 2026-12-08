@@ -1823,7 +1823,7 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 // for the caller to close any remaining files upon return.
 //
 // +checklocksexclude:l.mu
-func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf, rootfsUpperTarFD *fd.FD) error {
+func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid string, nvidiaHostSettings *nvconf.HostSettings, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf, rootfsUpperTarFD *fd.FD) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -1886,6 +1886,9 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 
 	containerName := l.registerContainerLocked(spec, cid)
 	l.k.RegisterContainerName(cid, containerName)
+	if nvidiaHostSettings == nil {
+		nvidiaHostSettings = l.root.nvidiaHostSettings
+	}
 	info := &containerInfo{
 		cid:                cid,
 		containerName:      containerName,
@@ -1895,7 +1898,7 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		devGoferFD:         devGoferFD,
 		goferFilestoreFDs:  goferFilestoreFDs,
 		goferMountConfs:    goferMountConfs,
-		nvidiaHostSettings: l.root.nvidiaHostSettings,
+		nvidiaHostSettings: nvidiaHostSettings,
 		nvproxyDevInfo:     l.root.nvproxyDevInfo,
 		rootfsUpperTarFD:   rootfsUpperTarFD,
 	}

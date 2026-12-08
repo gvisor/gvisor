@@ -831,6 +831,39 @@ func TestNvidiaDriverCapabilities(t *testing.T) {
 	}
 }
 
+func TestParseNvidiaVisibleDevices(t *testing.T) {
+	const (
+		migUUID    = "MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33"
+		regularGPU = "GPU-881886fa-0285-f9eb-1104-7dacc3d653f1"
+	)
+	for _, tc := range []struct {
+		name    string
+		devices string
+		want    string
+		wantErr bool
+	}{
+		{name: "none", devices: "none"},
+		{name: "all", devices: "all", want: "all"},
+		{name: "indices", devices: "0,1", want: "0,1"},
+		{name: "gpu uuid", devices: regularGPU, want: regularGPU},
+		// A MIG device cannot be named in NVIDIA_VISIBLE_DEVICES.
+		{name: "mig uuid", devices: migUUID, wantErr: true},
+		{name: "legacy mig", devices: "MIG-GPU-881886fa-0285-f9eb-1104-7dacc3d653f1/2/3", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &specs.Spec{Process: &specs.Process{Env: []string{nvidiaVisibleDevsEnv + "=" + tc.devices}}}
+			conf := &config.Config{NVProxyDocker: true}
+			got, err := ParseNvidiaVisibleDevices(spec, conf)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ParseNvidiaVisibleDevices() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("ParseNvidiaVisibleDevices() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNvidiaNVCapDeviceMinor(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -923,6 +956,100 @@ func TestAllDevicesAllowed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := AllDevicesAllowed(&specs.Spec{Linux: tc.linux}); got != tc.want {
 				t.Errorf("AllDevicesAllowed() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNVCapDevicesRequested(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec specs.Spec
+		want bool
+	}{
+		{
+			name: "direct nvcap device",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidia-caps/nvidia-cap42"}}}},
+			want: true,
+		},
+		{
+			name: "MIG devices in the spec with void visible devices",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=void"}},
+				Linux: &specs.Linux{Devices: []specs.LinuxDevice{
+					{Path: "/dev/nvidiactl"},
+					{Path: "/dev/nvidia-caps/nvidia-cap30"},
+					{Path: "/dev/nvidia-caps/nvidia-cap31"},
+				}},
+				Mounts: []specs.Mount{{Destination: "/run/nvidia-container-devices/MIG-f2a5d758-7d36-5373-a192-c80098ee4e65"}},
+			},
+			want: true,
+		},
+		{
+			name: "no nvcap device",
+			spec: specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidiactl"}, {Path: "/dev/nvidia0"}}}},
+		},
+		{
+			name: "no linux section",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=0"}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NVCapDevicesRequested(&tc.spec); got != tc.want {
+				t.Errorf("NVCapDevicesRequested() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNvidiaDisableDeviceNodeModificationHook(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		hook    specs.Hook
+		wantErr bool
+	}{
+		{
+			name: "nvidia-cdi-hook is redundant",
+			hook: specs.Hook{
+				Path: "/missing/nvidia-cdi-hook",
+				Args: []string{"nvidia-cdi-hook", "disable-device-node-modification"},
+			},
+		},
+		{
+			name: "nvidia-ctk hook is redundant",
+			hook: specs.Hook{
+				Path: "/missing/nvidia-ctk",
+				Args: []string{"nvidia-ctk", "hook", "disable-device-node-modification"},
+			},
+		},
+		{
+			name: "other NVIDIA toolkit hooks still execute",
+			hook: specs.Hook{
+				Path: "/missing/nvidia-ctk",
+				Args: []string{"nvidia-ctk", "hook", "create-symlinks"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "unrelated binary is not skipped",
+			hook: specs.Hook{
+				Path: "/missing/other-tool",
+				Args: []string{"other-tool", "hook", "disable-device-node-modification"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "unrelated toolkit argument is not skipped",
+			hook: specs.Hook{
+				Path: "/missing/nvidia-ctk",
+				Args: []string{"nvidia-ctk", "hook", "create-symlinks", "disable-device-node-modification"},
+			},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := executeHook(tc.hook, specs.State{}); (err != nil) != tc.wantErr {
+				t.Errorf("executeHook(%+v) error = %v, wantErr %t", tc.hook, err, tc.wantErr)
 			}
 		})
 	}
