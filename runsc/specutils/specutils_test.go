@@ -834,6 +834,7 @@ func TestNvidiaDriverCapabilities(t *testing.T) {
 func TestParseNvidiaVisibleDevices(t *testing.T) {
 	const (
 		migUUID    = "MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33"
+		legacyMIG  = "MIG-GPU-881886fa-0285-f9eb-1104-7dacc3d653f1/2/3"
 		regularGPU = "GPU-881886fa-0285-f9eb-1104-7dacc3d653f1"
 	)
 	for _, tc := range []struct {
@@ -846,9 +847,15 @@ func TestParseNvidiaVisibleDevices(t *testing.T) {
 		{name: "all", devices: "all", want: "all"},
 		{name: "indices", devices: "0,1", want: "0,1"},
 		{name: "gpu uuid", devices: regularGPU, want: regularGPU},
-		// A MIG device cannot be named in NVIDIA_VISIBLE_DEVICES.
-		{name: "mig uuid", devices: migUUID, wantErr: true},
-		{name: "legacy mig", devices: "MIG-GPU-881886fa-0285-f9eb-1104-7dacc3d653f1/2/3", wantErr: true},
+		{name: "mig uuid", devices: migUUID, want: migUUID},
+		{name: "legacy mig", devices: legacyMIG, want: legacyMIG},
+		{name: "mixed gpu and mig", devices: regularGPU + "," + migUUID, want: regularGPU + "," + migUUID},
+		{name: "mig index", devices: "0:1", want: "0:1"},
+		{name: "gpu and mig indices", devices: "1,0:1", want: "1,0:1"},
+		{name: "malformed mig index", devices: "0:1:2", wantErr: true},
+		{name: "malformed mig uuid", devices: "MIG-not-a-uuid", wantErr: true},
+		{name: "missing legacy compute instance", devices: "MIG-GPU-881886fa-0285-f9eb-1104-7dacc3d653f1/2", wantErr: true},
+		{name: "legacy traversal", devices: "MIG-GPU-881886fa-0285-f9eb-1104-7dacc3d653f1/../3", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := &specs.Spec{Process: &specs.Process{Env: []string{nvidiaVisibleDevsEnv + "=" + tc.devices}}}
@@ -938,6 +945,68 @@ func TestNVCapDeviceMinorsAllowed(t *testing.T) {
 	}
 }
 
+// TestNVCapDeviceMinorsAllowedHookMIG tests that the nvcaps of MIG devices are
+// wanted from the host, except for a container whose MIG devices the NVIDIA
+// runtime hook mounts.
+func TestNVCapDeviceMinorsAllowedHookMIG(t *testing.T) {
+	old := nvidiaHostSettings
+	defer func() { nvidiaHostSettings = old }()
+	devices := []specs.LinuxDevice{{Path: "/dev/nvidia-caps/nvidia-cap7"}}
+	for _, tc := range []struct {
+		name          string
+		env           []string
+		conf          config.Config
+		wantMIGNVCaps bool
+	}{
+		{name: "devices in the spec", conf: config.Config{NVProxy: true}, wantMIGNVCaps: true},
+		{name: "hook with a GPU", env: []string{"NVIDIA_VISIBLE_DEVICES=0"}, conf: config.Config{NVProxyDocker: true}, wantMIGNVCaps: true},
+		{name: "hook with a MIG device", env: []string{"NVIDIA_VISIBLE_DEVICES=MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33"}, conf: config.Config{NVProxyDocker: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			nvidiaHostSettings = func(opts nvconf.HostSettingsOptions) (*nvconf.HostSettings, error) {
+				called = true
+				if opts.WantMIGNVCaps != tc.wantMIGNVCaps {
+					t.Errorf("NVCapDeviceMinorsAllowed() read the host settings with WantMIGNVCaps %t, want %t", opts.WantMIGNVCaps, tc.wantMIGNVCaps)
+				}
+				return &nvconf.HostSettings{}, nil
+			}
+			spec := &specs.Spec{Process: &specs.Process{Env: tc.env}, Linux: &specs.Linux{Devices: devices}}
+			NVCapDeviceMinorsAllowed(spec, &tc.conf)
+			if !called {
+				t.Errorf("NVCapDeviceMinorsAllowed() did not read the host settings")
+			}
+		})
+	}
+}
+
+func TestNVCapHostSettingsOptions(t *testing.T) {
+	const migDevice = "NVIDIA_VISIBLE_DEVICES=MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33"
+	cap7 := &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidia-caps/nvidia-cap7"}}}
+	hook := config.Config{NVProxyDocker: true}
+	for _, tc := range []struct {
+		name string
+		spec specs.Spec
+		conf config.Config
+		want nvconf.HostSettingsOptions
+	}{
+		{name: "no nvcap device", spec: specs.Spec{Linux: &specs.Linux{}}, conf: config.Config{NVProxy: true}, want: nvconf.HostSettingsOptions{DriverCaps: nvconf.CapCompute}},
+		{name: "nvcap device in the spec", spec: specs.Spec{Linux: cap7}, conf: config.Config{NVProxy: true}, want: nvconf.HostSettingsOptions{DriverCaps: nvconf.CapCompute, WantMIGNVCaps: true}},
+		{name: "hook with a GPU", spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=0"}}}, conf: hook, want: nvconf.HostSettingsOptions{DriverCaps: nvconf.CapCompute}},
+		{name: "hook with every device", spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}}}, conf: hook, want: nvconf.HostSettingsOptions{DriverCaps: nvconf.CapCompute, WantMIGNVCaps: true}},
+		{name: "hook with a MIG device", spec: specs.Spec{Process: &specs.Process{Env: []string{migDevice}}}, conf: hook, want: nvconf.HostSettingsOptions{DriverCaps: nvconf.CapCompute, WantMIGNVCaps: true, SelectMIGDevices: true}},
+		// Without the legacy hook, the variable selects no device.
+		{name: "MIG device without the hook", spec: specs.Spec{Process: &specs.Process{Env: []string{migDevice}}}, conf: config.Config{NVProxy: true}, want: nvconf.HostSettingsOptions{DriverCaps: nvconf.CapCompute}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NVCapHostSettingsOptions(&tc.spec, &tc.conf, nvconf.CapCompute)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("NVCapHostSettingsOptions() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAllDevicesAllowed(t *testing.T) {
 	major := int64(195)
 	wildcard := int64(-1)
@@ -996,12 +1065,208 @@ func TestNVCapDevicesRequested(t *testing.T) {
 		},
 		{
 			name: "no linux section",
-			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=0"}}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := NVCapDevicesRequested(&tc.spec); got != tc.want {
 				t.Errorf("NVCapDevicesRequested() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseNvidiaVisibleDevicesCDIHook(t *testing.T) {
+	// The image names a MIG device and CDI appends "void".
+	spec := &specs.Spec{
+		Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33", "NVIDIA_VISIBLE_DEVICES=void"}},
+		Hooks:   &specs.Hooks{CreateContainer: []specs.Hook{{Path: "/usr/bin/nvidia-cdi-hook"}}},
+	}
+	if got, err := ParseNvidiaVisibleDevices(spec, &config.Config{NVProxyDocker: true}); err == nil {
+		t.Errorf("ParseNvidiaVisibleDevices() = %q, want an error", got)
+	}
+}
+
+func TestNvidiaMIGDevicesRequestedViaHook(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec specs.Spec
+		conf config.Config
+		want bool
+	}{
+		{
+			name: "legacy hook MIG UUID",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33"}}},
+			conf: config.Config{NVProxyDocker: true},
+			want: true,
+		},
+		{
+			name: "legacy hook MIG index",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=1,0:1"}}},
+			conf: config.Config{NVProxyDocker: true},
+			want: true,
+		},
+		{
+			name: "regular gpu",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=0"}}},
+			conf: config.Config{NVProxyDocker: true},
+		},
+		{
+			name: "every device",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}}},
+			conf: config.Config{NVProxyDocker: true},
+		},
+		{
+			name: "mig environment without hook",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33"}}},
+		},
+		{
+			// The image names a MIG device and CDI appends "void".
+			name: "CDI hook with a MIG UUID",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=MIG-9f5bcf42-1d79-489c-9e7a-991292dc5f33", "NVIDIA_VISIBLE_DEVICES=void"}},
+				Hooks:   &specs.Hooks{CreateContainer: []specs.Hook{{Path: "/usr/bin/nvidia-cdi-hook"}}},
+			},
+			conf: config.Config{NVProxyDocker: true},
+		},
+		{
+			name: "devices in the spec with void visible devices",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=void"}},
+				Linux:   &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidia-caps/nvidia-cap30"}}},
+			},
+			conf: config.Config{NVProxyDocker: true},
+		},
+		{
+			name: "whole GPU hook with fabric nvcap",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=GPU-881886fa-0285-f9eb-1104-7dacc3d653f1"}},
+				Linux:   &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidia-caps/nvidia-cap1"}}},
+			},
+			conf: config.Config{NVProxyDocker: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NvidiaMIGDevicesRequestedViaHook(&tc.spec, &tc.conf); got != tc.want {
+				t.Errorf("NvidiaMIGDevicesRequestedViaHook() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNvidiaAllDevicesRequestedViaHook(t *testing.T) {
+	cdiHook := &specs.Hooks{CreateContainer: []specs.Hook{{Path: "/usr/bin/nvidia-cdi-hook"}}}
+	for _, tc := range []struct {
+		name string
+		spec specs.Spec
+		conf config.Config
+		want bool
+	}{
+		{
+			name: "legacy hook",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}}},
+			conf: config.Config{NVProxyDocker: true},
+			want: true,
+		},
+		{
+			name: "legacy hook with a GPU",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=0"}}},
+			conf: config.Config{NVProxyDocker: true},
+		},
+		{
+			name: "no hook",
+			spec: specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}}},
+		},
+		{
+			// The image sets "all" and CDI appends "void".
+			name: "CDI hook",
+			spec: specs.Spec{
+				Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_VISIBLE_DEVICES=void"}},
+				Hooks:   cdiHook,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NvidiaAllDevicesRequestedViaHook(&tc.spec, &tc.conf); got != tc.want {
+				t.Errorf("NvidiaAllDevicesRequestedViaHook() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNvidiaMIGMonitorRequestedViaHook(t *testing.T) {
+	allDevices := &specs.LinuxResources{Devices: []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}}}
+	env := func(vars ...string) *specs.Process { return &specs.Process{Env: vars} }
+	allowed := config.Config{NVProxyDocker: true, NVProxyAllowedDriverCapabilities: "compute,utility,mig-monitor"}
+	for _, tc := range []struct {
+		name    string
+		spec    specs.Spec
+		conf    config.Config
+		want    bool
+		wantErr bool
+	}{
+		{
+			name: "privileged and requested",
+			spec: specs.Spec{Process: env("NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=all"), Linux: &specs.Linux{Resources: allDevices}},
+			conf: allowed,
+			want: true,
+		},
+		{
+			name: "privileged and not requested",
+			spec: specs.Spec{Process: env("NVIDIA_VISIBLE_DEVICES=all"), Linux: &specs.Linux{Resources: allDevices}},
+			conf: allowed,
+		},
+		{
+			name: "no hook",
+			spec: specs.Spec{Process: env("NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=all")},
+			conf: config.Config{NVProxyAllowedDriverCapabilities: "compute,utility,mig-monitor"},
+		},
+		{
+			name: "no GPU requested",
+			spec: specs.Spec{Process: env("NVIDIA_MIG_MONITOR_DEVICES=all")},
+			conf: allowed,
+		},
+		{
+			// nvidia-cdi-hook does not read the variable. The container
+			// starts, and does not get the nvcap.
+			name: "CDI hook, not privileged",
+			spec: specs.Spec{
+				Process: env("NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=all"),
+				Hooks:   &specs.Hooks{CreateContainer: []specs.Hook{{Path: "/usr/bin/nvidia-cdi-hook"}}},
+			},
+			conf: allowed,
+		},
+		{
+			name: "CDI hook, privileged",
+			spec: specs.Spec{
+				Process: env("NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=all"),
+				Hooks:   &specs.Hooks{CreateContainer: []specs.Hook{{Path: "/usr/bin/nvidia-cdi-hook"}}},
+				Linux:   &specs.Linux{Resources: allDevices},
+			},
+			conf: allowed,
+		},
+		{
+			name:    "not privileged",
+			spec:    specs.Spec{Process: env("NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=all")},
+			conf:    allowed,
+			wantErr: true,
+		},
+		{
+			name:    "driver capability not allowed",
+			spec:    specs.Spec{Process: env("NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=all"), Linux: &specs.Linux{Resources: allDevices}},
+			conf:    config.Config{NVProxyDocker: true, NVProxyAllowedDriverCapabilities: "compute,utility"},
+			wantErr: true,
+		},
+		{
+			name:    "not all",
+			spec:    specs.Spec{Process: env("NVIDIA_VISIBLE_DEVICES=all", "NVIDIA_MIG_MONITOR_DEVICES=0"), Linux: &specs.Linux{Resources: allDevices}},
+			conf:    allowed,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NvidiaMIGMonitorRequestedViaHook(&tc.spec, &tc.conf)
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("NvidiaMIGMonitorRequestedViaHook() = %t, %v, want %t, error: %t", got, err, tc.want, tc.wantErr)
 			}
 		})
 	}

@@ -51,15 +51,13 @@ type NVCap struct {
 	Mode  uint32 `json:"mode"`
 }
 
+// nvcapDevicePrefix is the path of an nvcap device, relative to /dev, without
+// its minor number.
+const nvcapDevicePrefix = "nvidia-caps/nvidia-cap"
+
 // DevicePath returns the path of the nvcap's device, relative to /dev.
 func (c NVCap) DevicePath() string {
-	return NVCapDevicePath(c.Minor)
-}
-
-// NVCapDevicePath returns the path of the nvcap device with the given minor
-// number, relative to /dev.
-func NVCapDevicePath(minor uint32) string {
-	return fmt.Sprintf("nvidia-caps/nvidia-cap%d", minor)
+	return fmt.Sprintf("%s%d", nvcapDevicePrefix, c.Minor)
 }
 
 // FindNVCap returns the nvcap in nvcaps that has the given path. It returns

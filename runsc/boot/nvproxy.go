@@ -114,7 +114,7 @@ func (r *restorer) restoredContainerNVCaps() (nvproxy.ContainerNVCaps, error) {
 		if cont.nvidiaHostSettings == nil || !specutils.NVProxyEnabled(cont.spec, cont.conf) {
 			continue
 		}
-		nvcaps, err := nvidiaNVCaps(cont.spec, cont.nvidiaHostSettings.NVCaps)
+		nvcaps, err := nvidiaNVCaps(cont.spec, cont.conf, cont.nvidiaHostSettings.NVCaps)
 		if err != nil {
 			return nil, fmt.Errorf("NVIDIA nvcaps of container %q: %w", cont.containerName, err)
 		}
