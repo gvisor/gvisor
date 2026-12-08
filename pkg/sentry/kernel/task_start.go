@@ -463,6 +463,9 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	tg.tasksCount++
 	tg.liveTasks++
 	tg.activeTasks++
+	if tg == t.k.globalInit && t.fdTable != nil {
+		t.fdTable.globalInitRefs.Add(1)
+	}
 
 	// Propagate external TaskSet stops to the new task.
 	t.stopCount = atomicbitops.FromInt32(ts.stopCount)

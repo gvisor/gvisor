@@ -336,6 +336,7 @@ go_library(
     ],
     imports = [
         "gvisor.dev/gvisor/pkg/bpf",
+        "gvisor.dev/gvisor/pkg/sentry/mm",
         "gvisor.dev/gvisor/pkg/tcpip",
     ],
     marshal = True,
@@ -440,6 +441,7 @@ go_test(
         "kernel_idle_test.go",
         "kernel_restore_test.go",
         "pending_signals_test.go",
+        "ptrace_test.go",
         "seccomp_cache_test.go",
         "table_test.go",
         "task_signals_test.go",

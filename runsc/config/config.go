@@ -152,6 +152,11 @@ type Config struct {
 	// from signals under Linux SIGNAL_UNKILLABLE semantics (see SignalUnkillablePolicy).
 	SignalUnkillablePolicy SignalUnkillablePolicy `flag:"signal-unkillable-policy"`
 
+	// InitPtracePolicy controls PTRACE_MODE_ATTACH access and /proc/[pid]/fd/*
+	// symlink traversal against the root PID namespace init process from other
+	// thread groups (see InitPtracePolicy).
+	InitPtracePolicy InitPtracePolicy `flag:"init-ptrace-policy"`
+
 	// HostGSO indicates that host segmentation offload is enabled.
 	HostGSO bool `flag:"gso"`
 
@@ -2010,6 +2015,58 @@ func (p SignalUnkillablePolicy) String() string {
 		return "linux"
 	default:
 		panic(fmt.Sprintf("invalid signal unkillable policy %d", p))
+	}
+}
+
+// InitPtracePolicy controls whether other thread groups may attach to or
+// traverse /proc/[pid]/fd/* symlinks of the root PID namespace init process.
+type InitPtracePolicy int
+
+// InitPtracePolicy values.
+const (
+	// InitPtraceAllow leaves ptrace access checks for the root PID namespace
+	// init process unchanged.
+	InitPtraceAllow InitPtracePolicy = iota
+
+	// InitPtraceDenyAttach denies PTRACE_MODE_ATTACH operations and
+	// /proc/[pid]/fd/* symlink traversal against the root PID namespace init
+	// process (and any other thread group sharing its MemoryManager or FDTable)
+	// from other thread groups, regardless of CAP_SYS_PTRACE.
+	InitPtraceDenyAttach
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *InitPtracePolicy) Set(v string) error {
+	switch v {
+	case "allow":
+		*p = InitPtraceAllow
+	case "deny-attach":
+		*p = InitPtraceDenyAttach
+	default:
+		return fmt.Errorf("invalid init-ptrace policy %q (must be one of: allow, deny-attach)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to p.
+func (p InitPtracePolicy) Ptr() *InitPtracePolicy {
+	return &p
+}
+
+// Get implements flag.Getter.Get.
+func (p *InitPtracePolicy) Get() any {
+	return *p
+}
+
+// String implements flag.Value.String.
+func (p InitPtracePolicy) String() string {
+	switch p {
+	case InitPtraceAllow:
+		return "allow"
+	case InitPtraceDenyAttach:
+		return "deny-attach"
+	default:
+		panic(fmt.Sprintf("invalid init ptrace policy %d", p))
 	}
 }
 
