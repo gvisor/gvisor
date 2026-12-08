@@ -505,11 +505,11 @@ func applyFreezeCreditDeltaLocked(ctx context.Context, delta kernel.FreezeCredit
 	case kernel.FreezeCreditNone:
 	case kernel.FreezeCreditIssue:
 		if c.nrFreezeCredits.Add(1) == 1 { // +checklocksforce: caller holds fs.tasksMu
-			c.propagateHasCreditsLocked(ctx, true, notify) // +checklocksforce: caller holds fs.tasksMu
+			c.propagateHasCreditsLocked(ctx, true, notify)
 		}
 	case kernel.FreezeCreditRetract:
 		if c.nrFreezeCredits.Add(-1) == 0 { // +checklocksforce: caller holds fs.tasksMu
-			c.propagateHasCreditsLocked(ctx, false, notify) // +checklocksforce: caller holds fs.tasksMu
+			c.propagateHasCreditsLocked(ctx, false, notify)
 		}
 	default:
 		panic(fmt.Sprintf("cgroup2fs: unknown FreezeCreditDelta %d", delta))
@@ -1346,8 +1346,8 @@ func (c *cgroup) freeze(ctx context.Context, freezeRequested bool) error {
 	}
 	c.walkSubtreeLocked(func(child *cgroup) bool {
 		childEff := child.freezeOrderedLocked() // +checklocksforce: c.fs.tasksMu is locked
-		for t := range child.tasks {            // +checklocksforce: c.fs.tasksMu is locked
-			delta, creditCg := t.ApplyFreezeTasksLocked(child, childEff) // +checklocksforce: c.fs.tasksMu is locked
+		for t := range child.tasks {
+			delta, creditCg := t.ApplyFreezeTasksLocked(child, childEff)
 			applyFreezeCreditDeltaLocked(ctx, delta, creditCg, false)
 		}
 		return true

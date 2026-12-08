@@ -348,6 +348,11 @@ func foo(ts *testStruct) {
 }
 ```
 
+On an individual line, `+checklocksignore` suppresses a diagnostic without
+changing the lock state. The analyzer reports a line-level ignore that
+suppresses no diagnostic or a force that has no effect. It checks for these
+unused directives after visiting all function and closure contexts.
+
 In general, both annotations should be highly discouraged. It should be possible
 to avoid their use by factoring functions in such a way that annotations can be
 applied consistently and without the need for ignoring and forcing.
