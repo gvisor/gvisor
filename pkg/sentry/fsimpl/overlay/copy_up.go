@@ -107,7 +107,9 @@ func (d *dentry) copyUpForWriteLocked(ctx context.Context) error {
 // caller must hold a reference on d.
 func (d *dentry) copyUpForSetStatLocked(ctx context.Context, opts *vfs.SetStatOptions) error {
 	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
-		if opts.Stat.Size == 0 {
+		// With a creator domain, the data is copied up and checked first, as
+		// Linux does for any truncate(2).
+		if opts.Stat.Size == 0 && d.fs.creatorLandlock == nil {
 			_, err := d.copyUpForTruncateLocked(ctx)
 			return err
 		}

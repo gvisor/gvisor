@@ -3947,6 +3947,50 @@ TEST(LandlockV1Test, OverlayMmapAfterCopyUpChecksCreatorDomainOnUpperFile) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, OverlayTruncateToZeroChecksCreatorDomainOnLowerFile) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) == 0);
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string upper = JoinPath(root.path(), "upper");
+    const std::string work = JoinPath(root.path(), "work");
+    for (const std::string& dir : {lower, upper, work}) {
+      TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+    }
+    int fd = open(JoinPath(lower, "f").c_str(), O_CREAT | O_WRONLY, 0644);
+    TEST_PCHECK(fd >= 0);
+    TEST_PCHECK(write(fd, "LOW!", 4) == 4);
+    close(fd);
+    // The overlay's creator may write upper files, but not read lower files.
+    constexpr uint64_t kRW =
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    int mfd = OverlayFromLandlockedCreator(lower, upper, work, kRW,
+                                           {upper, work}, kRW);
+    // truncate(2) copies f's data up first, even to truncate it to 0.
+    const std::string f = absl::StrCat("/proc/self/fd/", mfd, "/f");
+    int rc = truncate(f.c_str(), 0);
+    int err = errno;
+    struct stat st;
+    bool copied = stat(JoinPath(upper, "f").c_str(), &st) == 0;
+    if (rc == 0 || err != EACCES || copied) {
+      fprintf(stderr, "truncate: %d, %s, upper/f exists: %d\n", rc,
+              strerror(err), copied);
+      _exit(kOther);
+    }
+    _exit(kAllowed);
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+      << "exit status " << status;
+}
+
 TEST(LandlockV1Test, OverlayCreationNeedsReadDirOnWorkdir) {
   SKIP_IF(LandlockAbiVersion() < 1);
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
