@@ -15,7 +15,6 @@
 package nvconf
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,17 +33,6 @@ type HostSettings struct {
 	// NVCaps are the nvcaps of the host driver that the containers of the
 	// sandbox may have, which HostSettingsOptions selects.
 	NVCaps []NVCap
-
-	// If HaveFabricIMEXManagement is true, FabricIMEXManagementDevMinor is the
-	// device minor number advertised in
-	// /proc/driver/nvidia/capabilities/fabric-imex-mgmt.
-	HaveFabricIMEXManagement     bool
-	FabricIMEXManagementDevMinor uint32
-
-	// If HaveMNCCManagement is true, MNCCManagementDevMinor is the device minor
-	// number advertised in /proc/driver/nvidia/capabilities/mncc-mgmt.
-	HaveMNCCManagement     bool
-	MNCCManagementDevMinor uint32
 }
 
 // HostSettingsOptions holds arguments to GetHostSettings.
@@ -52,11 +40,6 @@ type HostSettingsOptions struct {
 	// DriverCaps are the driver capabilities that the sandbox may have.
 	// The returned HostSettings has the nvcaps that they allow.
 	DriverCaps DriverCaps
-
-	// If WantFabricIMEXManagement is true, ensure that
-	// HaveFabricIMEXManagement and FabricIMEXManagementDevMinor are set in the
-	// returned HostSettings.
-	WantFabricIMEXManagement bool
 }
 
 // GetHostSettings returns HostSettings.
@@ -75,39 +58,6 @@ func getHostSettings(opts HostSettingsOptions, procDriverNvidia string) (*HostSe
 		return nil, fmt.Errorf("failed to read %s: %w", paramsPath, err)
 	}
 	settings.ProcDriverNvidiaParams = string(params)
-
-	if opts.WantFabricIMEXManagement {
-		fabricImexMgmt, err := os.ReadFile("/proc/driver/nvidia/capabilities/fabric-imex-mgmt")
-		if err != nil {
-			return nil, fmt.Errorf("failed to read /proc/driver/nvidia/capabilities/fabric-imex-mgmt: %w", err)
-		}
-		minorRe := regexp.MustCompile(`DeviceFileMinor: (\d+)`)
-		m := minorRe.FindSubmatch(fabricImexMgmt)
-		if m == nil {
-			return nil, fmt.Errorf("failed to find DeviceFileMinor in /proc/driver/nvidia/capabilities/fabric-imex-mgmt")
-		}
-		minor, err := strconv.ParseUint(string(m[1]), 10, 32)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse DeviceFileMinor %s: %w", string(m[1]), err)
-		}
-		settings.HaveFabricIMEXManagement = true
-		settings.FabricIMEXManagementDevMinor = uint32(minor)
-
-		if mnccMgmt, err := os.ReadFile("/proc/driver/nvidia/capabilities/mncc-mgmt"); err == nil {
-			m := minorRe.FindSubmatch(mnccMgmt)
-			if m == nil {
-				return nil, fmt.Errorf("failed to find DeviceFileMinor in /proc/driver/nvidia/capabilities/mncc-mgmt")
-			}
-			mnccMinor, err := strconv.ParseUint(string(m[1]), 10, 32)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse DeviceFileMinor %s: %w", string(m[1]), err)
-			}
-			settings.HaveMNCCManagement = true
-			settings.MNCCManagementDevMinor = uint32(mnccMinor)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("failed to read /proc/driver/nvidia/capabilities/mncc-mgmt: %w", err)
-		}
-	}
 
 	var nvcaps []NVCap
 	if opts.wantsNVCaps() {
@@ -134,7 +84,10 @@ func (opts HostSettingsOptions) wantsNVCaps() bool {
 // nvcapDriverCap has the driver capability that guards an nvcap, by the
 // path of the nvcap. A sandbox must be allowed the driver capability for one
 // of its containers to have the nvcap.
-var nvcapDriverCap = map[string]DriverCaps{}
+var nvcapDriverCap = map[string]DriverCaps{
+	NVCapFabricIMEXManagement: CapFabricIMEXManagement,
+	NVCapMNCCManagement:       CapFabricIMEXManagement,
+}
 
 // allowedNVCaps returns the nvcaps in nvcaps that the driver capabilities
 // driverCaps allow.

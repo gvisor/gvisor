@@ -25,6 +25,12 @@ import (
 	"sync"
 )
 
+// The paths of the nvcaps that CapFabricIMEXManagement enables.
+const (
+	NVCapFabricIMEXManagement = "fabric-imex-mgmt"
+	NVCapMNCCManagement       = "mncc-mgmt"
+)
+
 // NVCap is a capability of the NVIDIA driver, which the driver calls an
 // nvcap. The driver advertises each one in a file under
 // /proc/driver/nvidia/capabilities, and grants it to whoever passes it an
