@@ -121,15 +121,26 @@ Annotation                                | Description                         
 
 ### Triggering and waiting via `/proc/gvisor/fscheckpoint`
 
-To trigger a filesystem checkpoint, write `1` to `/proc/gvisor/fscheckpoint` and
-read it back; the read blocks until the operation finishes and returns `resume`
-on success or `error` on failure.
+To trigger a filesystem checkpoint, write `1` to `/proc/gvisor/fscheckpoint`.
+If the write succeeds, read the same open file to wait for completion. The read
+returns `resume` on success or `error` on failure.
 
-Triggering a second save by writing to the same file will fail with `ENXIO`.
+If another checkpoint or restore holds checkpoint admission, the write fails
+immediately with `EBUSY`, preserves the configured output descriptors, and does
+not publish a result to read. Retry the write on the same open file after the
+other operation finishes. Each open file accepts at most one checkpoint;
+further writes after acceptance fail with `EBUSY`.
+
+Local output descriptors are consumed once all outputs are prepared. A checkpoint
+Gofer socket is consumed when its one-shot client takes ownership. Earlier
+preparation errors preserve the descriptors for another attempt; later failures
+cannot reuse them. A request through a newly opened file without configured
+descriptors is accepted but completes with `error`.
 
 ```bash
 # Open FD 3, trigger a fs checkpoint, then read the outcome.
 exec 3<>/proc/gvisor/fscheckpoint
-echo 1 >&3
-cat <&3   # blocks until resume completes, prints "resume" on success
+if echo 1 >&3; then
+  cat <&3   # wait only after an accepted write; prints "resume" on success
+fi
 ```

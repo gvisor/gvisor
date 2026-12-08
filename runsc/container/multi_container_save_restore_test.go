@@ -18,6 +18,7 @@
 package container
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -28,9 +29,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
@@ -38,6 +41,8 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -1421,6 +1426,10 @@ func testMultiContainerSharedVolumeCheckpointRestore(t *testing.T, cgroupMode st
 		t.Fatalf("error restoring containers: %v", err)
 	}
 	defer newCleanup()
+	var restoredPhysicalCPU uint64
+	if cgroupMode != "none" {
+		restoredPhysicalCPU = readGuestCPU(newConts[1])
+	}
 
 	// Verify data is restored in all containers.
 	if ws, err := execute(conf, newConts[0], "/app", "fsTreeVerify", "--depth=1", "--file-per-level=1", "--file-size=10", "--target-dir=/shared", "--seed=123"); err != nil || ws != 0 {
@@ -1457,6 +1466,9 @@ func testMultiContainerSharedVolumeCheckpointRestore(t *testing.T, cgroupMode st
 	var beforeEventGuest uint64
 	if cgroupMode != "none" {
 		beforeEventGuest = readGuestCPU(newConts[1])
+		if beforeEventGuest <= restoredPhysicalCPU {
+			t.Fatalf("restored execs did not advance the saved physical cgroup: %d -> %d", restoredPhysicalCPU, beforeEventGuest)
+		}
 	}
 	afterCPU, err := newConts[1].Event()
 	if err != nil {
@@ -1473,9 +1485,6 @@ func testMultiContainerSharedVolumeCheckpointRestore(t *testing.T, cgroupMode st
 		afterEventGuest := readGuestCPU(newConts[1])
 		if afterEventGuest < beforeEventGuest {
 			t.Fatalf("restored physical cgroup CPU decreased: %d -> %d", beforeEventGuest, afterEventGuest)
-		}
-		if cgroupMode == "v1" && (afterGuest < beforeEventGuest || afterGuest > afterEventGuest) {
-			t.Fatalf("restored Event guest %d outside saved cgroup samples [%d, %d]", afterGuest, beforeEventGuest, afterEventGuest)
 		}
 	}
 	afterExposed := afterCPU.Event.Data.CPU.Usage.Total
@@ -2602,4 +2611,545 @@ func onlyPID(t *testing.T, c *Container) int {
 		t.Fatalf("got %d processes in %q, want 1: %v", len(pl), c.ID, pl)
 	}
 	return int(pl[0].PID)
+}
+
+func TestCheckpointRestoreReapedInitCPURetirement(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	setupTestRootDir(t, conf)
+	dir := checkpointDir(t)
+	sbID := testutil.RandomContainerID()
+	sb := startNoRootContainerSandbox(t, conf, sbID)
+	startNoRootContainerSub(t, conf, sbID, nil)
+	args := []string{"sh", "-c", "(while :; do :; done) & exit 0"}
+	orphaner := startNoRootContainerSubWithArgs(t, conf, sbID, nil, args...)
+	if ws, err := orphaner.Wait(); err != nil || ws.ExitStatus() != 0 {
+		t.Fatalf("waiting for orphaner init: status=%v err=%v", ws, err)
+	}
+	if err := testutil.Poll(func() error {
+		event, err := orphaner.Sandbox.Event(orphaner.ID)
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		if event.ContainerUsage[orphaner.ID] < uint64(500*time.Millisecond) {
+			return fmt.Errorf("orphan has not accumulated CPU: %v", event.ContainerUsage)
+		}
+		return nil
+	}, pollTimeout); err != nil {
+		t.Fatal(err)
+	}
+	processes, err := orphaner.Sandbox.Processes(orphaner.ID)
+	if err != nil || len(processes) != 1 {
+		t.Fatalf("reaped init did not leave exactly one live child: processes=%v err=%v", processes, err)
+	}
+	orphanPID := processes[0].PID
+	checkpointNoRootContainer(t, conf, sb, dir, sandbox.CheckpointOpts{})
+	newID := testutil.RandomContainerID()
+	subSpecs := []*specs.Spec{
+		noRootContainerSubSpec(newID, sleepCmd...),
+		noRootContainerSubSpec(newID, args...),
+	}
+	_, restored := restoreNoRootContainer(t, conf, dir, newID, subSpecs)
+	if got := onlyPID(t, restored[1]); got != int(orphanPID) {
+		t.Fatalf("restored orphan PID=%d, want %d", got, orphanPID)
+	}
+	before, err := restored[1].Event()
+	if err != nil || before.ContainerUsage[restored[1].ID] < uint64(500*time.Millisecond) {
+		t.Fatalf("restored orphan lost its CPU history: event=%+v err=%v", before, err)
+	}
+	before = waitForEventCPUGrowth(t, restored[1], before.ContainerUsage[restored[1].ID], before.Event.Data.CPU.Usage.Total)
+	if err := restored[1].Destroy(); err != nil {
+		t.Fatalf("destroying restored container without init: %v", err)
+	}
+	processes, err = execPS(conf, restored[0])
+	if err != nil {
+		t.Fatalf("listing bystander sandbox after destroy: %v", err)
+	}
+	for _, process := range processes {
+		if process.PID == orphanPID {
+			t.Fatalf("destroy left an old CPU owner running: %+v", process)
+		}
+	}
+	// Reuse the same CID only after every old task has exited.
+	spec := noRootContainerSubSpec(newID, sleepCmd...)
+	bundle, cleanup, err := testutil.SetupBundleDir(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	replacement, err := New(conf, Args{ID: restored[1].ID, Spec: spec, BundleDir: bundle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { replacement.Destroy() })
+	if err := replacement.Start(conf); err != nil {
+		t.Fatal(err)
+	}
+	after, err := replacement.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ContainerUsage[replacement.ID] >= before.ContainerUsage[restored[1].ID] {
+		t.Fatalf("replacement inherited retired CPU: old=%v new=%v", before.ContainerUsage, after.ContainerUsage)
+	}
+}
+
+// TestHostV2CheckpointEvent keeps host allocations across a new sandbox host
+// baseline and remaps logical usage before accepting later host samples.
+func TestHostV2CheckpointEvent(t *testing.T) {
+	if !cgroup.IsOnlyV2() {
+		t.Skip("requires a unified host cgroup v2 hierarchy")
+	}
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	conf.RootDir = rootDir
+	sleep := []string{"/bin/sleep", "1000"}
+	busy := []string{"/bin/sh", "-c", "while true; do :; done"}
+	podSpecs, ids := createSpecs(sleep, busy)
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"})
+	}
+	setupEventHostCgroup(t, conf, podSpecs[0], ids[0], false /* pod */)
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	checkEventHostCgroup(t, conts[0])
+	oldHostPath := conts[0].Sandbox.CgroupJSON.Cgroup.MakePath("cpuacct")
+	before := waitForEventCPUGrowth(t, conts[1], 0, 0)
+	beforeCPU := before.Event.Data.CPU.Usage.Total
+	beforeGuest := before.ContainerUsage[ids[1]]
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("host-backed checkpoint: %v", err)
+	}
+
+	newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+	podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	setupEventHostCgroup(t, conf, podSpecs[0], newIDs[0], false /* pod */)
+	restored, cleanupRestored, err := restoreContainers(conf, podSpecs, newIDs, dir)
+	if err != nil {
+		t.Fatalf("host-backed restore: %v", err)
+	}
+	defer cleanupRestored()
+	checkEventHostCgroup(t, restored[0])
+	if got := restored[0].Sandbox.CgroupJSON.Cgroup.MakePath("cpuacct"); got == oldHostPath {
+		t.Fatalf("restore reused the old host source %s", got)
+	}
+	first, err := restored[1].Event()
+	if err != nil {
+		t.Fatalf("first restored Event: %v", err)
+	}
+	if got := first.Event.Data.CPU.Usage.Total; got != beforeCPU {
+		t.Fatalf("new host baseline changed saved allocation: %d -> %d", beforeCPU, got)
+	}
+	if guest, ok := first.ContainerUsage[newIDs[1]]; !ok || guest < beforeGuest {
+		t.Fatalf("restored logical usage lost new CID or saved CPU: %v, previous=%d", first.ContainerUsage, beforeGuest)
+	}
+	if _, ok := first.ContainerUsage[ids[1]]; ok {
+		t.Fatalf("restored Event retained old CID %s: %v", ids[1], first.ContainerUsage)
+	}
+	waitForEventCPUGrowth(t, restored[1], first.ContainerUsage[newIDs[1]], beforeCPU)
+}
+
+func TestPausedSubcontainerDeleteKeepsResumeMetadata(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	conf.RootDir = rootDir
+	sleep := []string{"/bin/sleep", "1000"}
+	podSpecs, ids := createSpecs(sleep, sleep)
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := conts[1].Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conts[1].Destroy(); !errors.Is(err, sandbox.ErrDestroyNeedsResume) {
+		t.Fatalf("paused delete=%v, want resumable rejection", err)
+	}
+	// Resume reloads and writes state through the same metadata lock used by
+	// public deletion. It must remain possible after the rejected deletion.
+	if err := conts[1].Resume(); err != nil {
+		t.Fatalf("Resume after rejected deletion: %v", err)
+	}
+	if err := conts[1].Destroy(); err != nil {
+		t.Fatalf("delete after Resume: %v", err)
+	}
+	if ws, err := execute(conf, conts[0], "/bin/true"); err != nil || ws != 0 {
+		t.Fatalf("peer status=%v err=%v", ws, err)
+	}
+}
+
+func TestResumeAfterFailedPausedCheckpointPersistsRunning(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.FileAccess = config.FileAccessShared
+	conf.FileAccessMounts = config.FileAccessShared
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	conf.RootDir = rootDir
+	hookDir := t.TempDir()
+	if err := os.Chmod(hookDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	hook := filepath.Join(hookDir, "hook.sh")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nprintf '%s\n' \"$GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE\" > /checkpoint-helper/\"$GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	sleep := []string{"/bin/sleep", "1000"}
+	podSpecs, ids := createSpecs(sleep, sleep)
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Source: hookDir, Destination: "/checkpoint-helper", Type: "bind", Options: []string{"bind", "rw"}})
+	}
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := conts[1].Pause(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	opts := sandbox.CheckpointOpts{Resume: true, SaveRestoreExecArgv: "/bin/sh /checkpoint-helper/hook.sh", SaveRestoreExecTimeout: 5 * time.Second, SaveRestoreExecContainerID: ids[1], SplitFSCheckpointPaths: []string{"/nonexistent-checkpoint-test-mount"}}
+	err = conts[0].Checkpoint(conf, dir, opts)
+	if err == nil || !strings.Contains(err.Error(), "failed to save split filesystem bundle 0: no checkpointable filesystems") {
+		t.Fatalf("expected Sentry snapshot failure after preparation, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(hookDir, "save")); err != nil {
+		t.Fatalf("save hook did not execute: %v", err)
+	}
+	if err := conts[1].Resume(); err != nil {
+		t.Fatalf("Resume after recoverable checkpoint error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(hookDir, "resume")); err != nil {
+		t.Fatalf("resume hook did not execute: %v", err)
+	}
+	loaded, err := Load(conf.RootDir, FullID{ContainerID: ids[1]}, LoadOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status != Running {
+		t.Fatalf("persisted status=%v, want Running", loaded.Status)
+	}
+}
+
+func TestBusyCheckpointCanReuseOutputDirectory(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	conf.RootDir = rootDir
+	sleep := []string{"/bin/sleep", "1000"}
+	podSpecs, ids := createSpecs(sleep, sleep)
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := conts[1].Pause(); err != nil {
+		t.Fatal(err)
+	}
+	first, retry := t.TempDir(), t.TempDir()
+	for _, dir := range []string{first, retry} {
+		if err := os.Chmod(dir, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := sandbox.CheckpointOpts{Resume: true, SaveRestoreExecArgv: "/bin/true", SaveRestoreExecTimeout: 5 * time.Second, SaveRestoreExecContainerID: ids[1]}
+	if err := conts[1].Checkpoint(conf, first, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := conts[1].Checkpoint(conf, retry, opts); !errors.Is(err, sentryapi.ErrCheckpointBusy) {
+		t.Fatalf("overlapping checkpoint=%v", err)
+	}
+	files, err := os.ReadDir(retry)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("busy attempt retained output files: entries=%v err=%v", files, err)
+	}
+	if err := conts[1].FSSave(conf, retry, sandbox.FSSaveOpts{ExitAfterSaving: true}); !errors.Is(err, sentryapi.ErrCheckpointBusy) {
+		t.Fatalf("filesystem checkpoint during pending post=%v", err)
+	}
+	if files, err := os.ReadDir(retry); err != nil || len(files) != 0 {
+		t.Fatalf("busy filesystem checkpoint retained outputs: %v err=%v", files, err)
+	}
+	if err := conts[1].Resume(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = conts[1].Checkpoint(conf, retry, sandbox.CheckpointOpts{Resume: true})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, sentryapi.ErrCheckpointBusy) || time.Now().After(deadline) {
+			t.Fatalf("retry in same directory=%v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	files, err = os.ReadDir(retry)
+	if err != nil || len(files) == 0 {
+		t.Fatalf("accepted retry has no output: entries=%v err=%v", files, err)
+	}
+	if ws, err := execute(conf, conts[0], "/bin/true"); err != nil || ws != 0 {
+		t.Fatalf("peer status=%v err=%v", ws, err)
+	}
+}
+
+func TestCheckpointMembershipChangeCanReuseOutputDirectory(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		destroyHookOwner bool
+	}{
+		{name: "unrelated participant"},
+		{name: "SAVE hook owner", destroyHookOwner: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkpointMembershipChangeCanReuseOutputDirectory(t, test.destroyHookOwner)
+		})
+	}
+}
+
+func checkpointMembershipChangeCanReuseOutputDirectory(t *testing.T, destroyHookOwner bool) {
+	t.Helper()
+	conf := testutil.TestConfig(t)
+	conf.FileAccess = config.FileAccessShared
+	conf.FileAccessMounts = config.FileAccessShared
+	setupTestRootDir(t, conf)
+
+	hookDir := t.TempDir()
+	if err := os.Chmod(hookDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	hook := []byte("#!/bin/sh\n" +
+		"if [ \"$GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE\" = save ]; then\n" +
+		"  : > /checkpoint-membership/ready\n" +
+		"  while [ ! -e /checkpoint-membership/release ]; do /bin/sleep 0.01; done\n" +
+		"fi\n")
+	if err := os.WriteFile(filepath.Join(hookDir, "hook.sh"), hook, 0755); err != nil {
+		t.Fatal(err)
+	}
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd, sleepCmd)
+	podSpecs[1].Mounts = append(podSpecs[1].Mounts, specs.Mount{
+		Type:        "bind",
+		Source:      hookDir,
+		Destination: "/checkpoint-membership",
+		Options:     []string{"bind", "rw"},
+	})
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	release := filepath.Join(hookDir, "release")
+	defer func() { _ = os.WriteFile(release, nil, 0644) }()
+
+	// Keep the in-flight RPCs on separately loaded objects from the teardown
+	// fixture, so a failed assertion can release the hook and tear down the pod.
+	checkpoint, err := Load(conf.RootDir, FullID{SandboxID: ids[0], ContainerID: ids[0]}, LoadOpts{Exact: true, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	victimIndex := 2
+	if destroyHookOwner {
+		victimIndex = 1
+	}
+	victim, err := Load(conf.RootDir, FullID{SandboxID: ids[0], ContainerID: ids[victimIndex]}, LoadOpts{Exact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This process started the gofer, so Destroy must reap it.
+	victim.goferIsChild = conts[victimIndex].goferIsChild
+	image := checkpointDir(t)
+	opts := sandbox.CheckpointOpts{
+		Resume:                     true,
+		SaveRestoreExecArgv:        "/bin/sh /checkpoint-membership/hook.sh",
+		SaveRestoreExecTimeout:     20 * time.Second,
+		SaveRestoreExecContainerID: ids[1],
+	}
+	saved := make(chan error, 1)
+	go func() { saved <- checkpoint.Checkpoint(conf, image, opts) }()
+	if err := testutil.Poll(func() error {
+		select {
+		case err := <-saved:
+			return &backoff.PermanentError{Err: fmt.Errorf("checkpoint returned before the save gate: %v", err)}
+		default:
+		}
+		_, err := os.Stat(filepath.Join(hookDir, "ready"))
+		if err != nil && !os.IsNotExist(err) {
+			return &backoff.PermanentError{Err: err}
+		}
+		return err
+	}, 5*time.Second); err != nil {
+		t.Fatalf("pre-save hook did not reach its gate: %v", err)
+	}
+
+	destroyed := make(chan error, 1)
+	go func() { destroyed <- victim.Destroy() }()
+	select {
+	case err := <-destroyed:
+		if err != nil {
+			t.Fatalf("destroying participant during preparation: %v", err)
+		}
+		conts[victimIndex].GoferPid.Store(0)
+	case <-time.After(5 * time.Second):
+		t.Fatal("participant deletion blocked during checkpoint preparation")
+	}
+	if err := os.WriteFile(release, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-saved:
+		if !errors.Is(err, sentryapi.ErrCheckpointRejectedBeforeWrite) || !errors.Is(err, sentryapi.ErrCheckpointMembershipChanged) {
+			t.Fatalf("checkpoint after participant deletion=%v, want rejection before writing with changed membership", err)
+		}
+		if destroyHookOwner {
+			want := fmt.Sprintf("failed to exec save/restore binary: /bin/sh exited with non-zero status %d", linux.WaitStatusTerminationSignal(linux.SIGKILL))
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("checkpoint error=%v, want SAVE hook failure %q", err, want)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkpoint did not return after releasing the save hook")
+	}
+	if entries, err := os.ReadDir(image); err != nil || len(entries) != 0 {
+		t.Fatalf("membership rejection retained outputs: entries=%v err=%v", entries, err)
+	}
+
+	retryOpts := opts
+	if destroyHookOwner {
+		retryOpts = sandbox.CheckpointOpts{Resume: true}
+	}
+	retried := make(chan error, 1)
+	go func() {
+		retried <- testutil.Poll(func() error {
+			err := checkpoint.Checkpoint(conf, image, retryOpts)
+			if err != nil && !errors.Is(err, sentryapi.ErrCheckpointBusy) {
+				return &backoff.PermanentError{Err: err}
+			}
+			return err
+		}, 5*time.Second)
+	}()
+	select {
+	case err := <-retried:
+		if err != nil {
+			t.Fatalf("retry in the same checkpoint directory: %v", err)
+		}
+	case <-time.After(25 * time.Second):
+		t.Fatal("checkpoint retry did not return")
+	}
+	if info, err := os.Stat(filepath.Join(image, checkpointfiles.StateFileName)); err != nil || info.Size() == 0 {
+		t.Fatalf("retry did not write checkpoint state: info=%v err=%v", info, err)
+	}
+}
+
+func TestFailedPostResumeReconcilesPausedMetadata(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	conf.RootDir = rootDir
+	sleep := []string{"/bin/sleep", "1000"}
+	podSpecs, ids := createSpecs(sleep, sleep)
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := conts[1].Pause(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	// The pre-save hook succeeds; the post-resume hook fails.
+	opts := sandbox.CheckpointOpts{Resume: true, SaveRestoreExecArgv: "/bin/sh -c [${IFS}$GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE${IFS}=${IFS}save${IFS}]", SaveRestoreExecTimeout: 5 * time.Second, SaveRestoreExecContainerID: ids[1]}
+	if err := conts[1].Checkpoint(conf, dir, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := conts[1].Resume(); err == nil {
+		t.Fatal("Resume lost post-work failure")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		running, err := conts[0].Sandbox.IsRunning()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("failed post work did not terminate sandbox")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	loaded, err := Load(conf.RootDir, FullID{ContainerID: ids[1]}, LoadOpts{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Status != Stopped {
+		t.Fatalf("loaded dead sandbox status=%v, want Stopped", loaded.Status)
+	}
+}
+
+func TestPausedExitedInitCanResumePeer(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	conf.RootDir = rootDir
+	podSpecs, ids := createSpecs([]string{"/bin/sleep", "1000"}, []string{"/bin/true"})
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	// The sandbox wait does not refresh the client's Running metadata.
+	ws, err := conts[1].Sandbox.Wait(ids[1])
+	if err != nil || !ws.Exited() || ws.ExitStatus() != 0 {
+		t.Fatalf("init status=%v err=%v", ws, err)
+	}
+	if err := conts[1].Pause(); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(conf.RootDir, FullID{ContainerID: ids[1]}, LoadOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loaded.Saver.close()
+	if loaded.Status != Paused {
+		t.Fatalf("live operator stop status=%v, want Paused", loaded.Status)
+	}
+	if err := loaded.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if ws, err := execute(conf, conts[0], "/bin/true"); err != nil || ws != 0 {
+		t.Fatalf("peer status=%v err=%v", ws, err)
+	}
 }

@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -814,4 +815,17 @@ func TestResolveExecutablePath(t *testing.T) {
 			t.Fatalf("expected /bin/myexec, got %v", got)
 		}
 	})
+}
+
+func TestExecutableResolveErrorPreservesCause(t *testing.T) {
+	ctx, creds, _, mns, root := newResolveTestVFS(t)
+	defer mns.DecRef(ctx)
+	defer root.DecRef(ctx)
+	_, err := ResolveExecutablePath(ctx, &kernel.CreateProcessArgs{Filename: "missing", Credentials: creds, MountNamespace: mns, Envv: []string{"PATH=/nonexistent"}})
+	if !errors.Is(err, linuxerr.ENOENT) {
+		t.Fatalf("real lookup cause lost: %v", err)
+	}
+	if errors.Is(err, linuxerr.EIO) {
+		t.Fatal("independent missing executable became transport failure")
+	}
 }

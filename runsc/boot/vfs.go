@@ -1571,7 +1571,6 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 		if err != nil && !linuxerr.Equals(linuxerr.EEXIST, err) {
 			return nil, fmt.Errorf("creating container cgroup %q: %w", info.cid, err)
 		}
-		info.reusedCgroup2 = linuxerr.Equals(linuxerr.EEXIST, err)
 		vd, err = l.k.VFS().GetDentryAt(ctx, creds, &pop, &vfs.GetDentryOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("resolving container cgroup %q: %w", info.cid, err)

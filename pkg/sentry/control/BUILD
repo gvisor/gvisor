@@ -101,6 +101,7 @@ go_test(
     ],
     embed = [":control"],
     deps = [
+        ":tpu_control_proto_go_proto",
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors/linuxerr",
@@ -108,7 +109,10 @@ go_test(
         "//pkg/log",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/control/controlapi",
+        "//pkg/sentry/fsimpl/pipefs",
         "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",
         "//pkg/sentry/pgalloc",

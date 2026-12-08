@@ -3591,13 +3591,108 @@ func TestMultiContainerHomeEnvDir(t *testing.T) {
 	}
 }
 
+// setupEventHostCgroup places the sandbox process below a real host cgroup.
+func setupEventHostCgroup(t *testing.T, conf *config.Config, spec *specs.Spec, id string, pod bool) {
+	t.Helper()
+	if spec.Linux == nil {
+		spec.Linux = &specs.Linux{}
+	}
+	sandboxCgroup := "/event-" + id
+	hostCgroup, err := cgroup.NewFromPath(sandboxCgroup, false)
+	if err != nil {
+		t.Fatalf("creating sandbox host cgroup: %v", err)
+	}
+	// UID 0 in a user namespace does not grant host cgroup access.
+	checkHostAccess := func(operation string, err error) {
+		t.Helper()
+		if err == nil {
+			return
+		}
+		if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			t.Skipf("sandbox host cgroup is unavailable while %s: %v", operation, err)
+		}
+		t.Fatalf("%s: %v", operation, err)
+	}
+	checkHostAccess("installing sandbox host cgroup", hostCgroup.Install(nil))
+	t.Cleanup(func() {
+		if err := hostCgroup.Uninstall(); err != nil {
+			t.Errorf("removing sandbox host cgroup: %v", err)
+		}
+	})
+	// Device access needs privileges beyond creating a cgroup.
+	// Remove the probe before v1 configures its parent, and leave the
+	// sandbox cgroup to exercise its own device filter installation.
+	func() {
+		probe, err := cgroup.NewFromPath(path.Join(sandboxCgroup, "device-probe"), false)
+		if err != nil {
+			t.Fatalf("creating device probe cgroup: %v", err)
+		}
+		checkHostAccess("installing device probe cgroup", probe.Install(nil))
+		defer func() {
+			if err := probe.Uninstall(); err != nil {
+				t.Fatalf("removing device probe cgroup: %v", err)
+			}
+		}()
+		rules, err := sandboxDeviceRules(conf, spec)
+		if err != nil {
+			t.Fatalf("determining sandbox device rules: %v", err)
+		}
+		checkHostAccess("configuring host cgroup devices", probe.AllowDevices(rules))
+	}()
+	if pod {
+		spec.Annotations[cgroupParentAnnotation] = sandboxCgroup
+	} else {
+		delete(spec.Annotations, cgroupParentAnnotation)
+	}
+	spec.Linux.CgroupsPath = path.Join(sandboxCgroup, "sandbox")
+}
+
+func checkEventHostCgroup(t *testing.T, root *Container) {
+	t.Helper()
+	if root.Sandbox.CgroupJSON.Cgroup == nil {
+		t.Fatal("sandbox host CPU accounting is not configured")
+	}
+	cg := root.Sandbox.CgroupJSON.Cgroup
+	if got, want := cg.MakePath("cpuacct"), "/event-"+root.ID; !strings.Contains(got, want) {
+		t.Fatalf("sandbox process CPU cgroup %q does not contain expected sandbox path %q", got, want)
+	}
+	usage, err := cg.CPUUsage()
+	if err != nil || usage == 0 {
+		t.Fatalf("sandbox host CPU is unreadable or zero: usage=%d, err=%v", usage, err)
+	}
+	t.Logf("host-backed Event: sandbox cgroup=%s, CPU=%d", cg.MakePath("cpuacct"), usage)
+}
+
+func waitForEventCPUGrowth(t *testing.T, c *Container, previousGuest, previousCPU uint64) *sentryapi.EventOut {
+	t.Helper()
+	var out *sentryapi.EventOut
+	if err := testutil.Poll(func() error {
+		var err error
+		out, err = c.Event()
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		guest, cpu := out.ContainerUsage[c.ID], out.Event.Data.CPU.Usage.Total
+		if guest < previousGuest || cpu < previousCPU {
+			return &backoff.PermanentError{Err: fmt.Errorf("CPU decreased: guest %d -> %d, allocated %d -> %d", previousGuest, guest, previousCPU, cpu)}
+		}
+		if guest <= previousGuest || cpu <= previousCPU {
+			return fmt.Errorf("CPU has not advanced: guest %d -> %d, allocated %d -> %d", previousGuest, guest, previousCPU, cpu)
+		}
+		return nil
+	}, 5*time.Second); err != nil {
+		t.Fatalf("waiting for Event CPU for %s: %v", c.ID, err)
+	}
+	return out
+}
+
 func TestMultiContainerEvent(t *testing.T) {
-	tests := []string{"enableCgroups", "enableCgroupsV2", "enableCgroupsMixedMounts", "enableCgroupsV2MixedMounts", "disableCgroups", "enableCgroupsHost"}
+	tests := []string{"enableCgroups", "enableCgroupsV2", "enableCgroupsMixedMounts", "enableCgroupsV2MixedMounts", "disableCgroups", "enableCgroupsHost", "enableCgroupsV2Host", "enableCgroupsV2StandaloneHost"}
 	for _, name := range tests {
 		t.Run(name, func(t *testing.T) {
-			host := name == "enableCgroupsHost"
+			host := strings.HasSuffix(name, "Host")
 			conf := testutil.TestConfig(t)
-			if name == "enableCgroupsV2" || name == "enableCgroupsV2MixedMounts" {
+			if name == "enableCgroupsV2" || name == "enableCgroupsV2MixedMounts" || name == "enableCgroupsV2Host" || name == "enableCgroupsV2StandaloneHost" {
 				conf.InSandboxCgroup = config.InSandboxCgroupV2
 			}
 			rootDir, cleanup, err := testutil.SetupRootDir()
@@ -3618,54 +3713,7 @@ func TestMultiContainerEvent(t *testing.T) {
 			quick := []string{"/bin/sh", "-c", "i=0; while [ \"$i\" -lt 50000 ]; do i=$((i+1)); done"}
 			podSpecs, ids := createSpecs(sleep, busy, quick)
 			if host {
-				if podSpecs[0].Linux == nil {
-					podSpecs[0].Linux = &specs.Linux{}
-				}
-				// Match a pod parent with the sandbox process in its child cgroup.
-				sandboxCgroup := "/event-" + ids[0]
-				hostCgroup, err := cgroup.NewFromPath(sandboxCgroup, false)
-				if err != nil {
-					t.Fatalf("creating sandbox host cgroup: %v", err)
-				}
-				// UID 0 in a user namespace does not grant host cgroup access.
-				checkHostAccess := func(operation string, err error) {
-					t.Helper()
-					if err == nil {
-						return
-					}
-					if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
-						t.Skipf("sandbox host cgroup is unavailable while %s: %v", operation, err)
-					}
-					t.Fatalf("%s: %v", operation, err)
-				}
-				checkHostAccess("installing sandbox host cgroup", hostCgroup.Install(nil))
-				t.Cleanup(func() {
-					if err := hostCgroup.Uninstall(); err != nil {
-						t.Errorf("removing sandbox host cgroup: %v", err)
-					}
-				})
-				// Device access needs privileges beyond creating a cgroup.
-				// Remove the probe before v1 configures its parent, and leave the
-				// sandbox cgroup to exercise its own device filter installation.
-				func() {
-					probe, err := cgroup.NewFromPath(path.Join(sandboxCgroup, "device-probe"), false)
-					if err != nil {
-						t.Fatalf("creating device probe cgroup: %v", err)
-					}
-					checkHostAccess("installing device probe cgroup", probe.Install(nil))
-					defer func() {
-						if err := probe.Uninstall(); err != nil {
-							t.Fatalf("removing device probe cgroup: %v", err)
-						}
-					}()
-					rules, err := sandboxDeviceRules(conf, podSpecs[0])
-					if err != nil {
-						t.Fatalf("determining sandbox device rules: %v", err)
-					}
-					checkHostAccess("configuring host cgroup devices", probe.AllowDevices(rules))
-				}()
-				podSpecs[0].Annotations[cgroupParentAnnotation] = sandboxCgroup
-				podSpecs[0].Linux.CgroupsPath = path.Join(sandboxCgroup, "sandbox")
+				setupEventHostCgroup(t, conf, podSpecs[0], ids[0], name != "enableCgroupsV2StandaloneHost")
 			}
 			if name != "disableCgroups" {
 				mnt := specs.Mount{
@@ -3687,21 +3735,7 @@ func TestMultiContainerEvent(t *testing.T) {
 			}
 			defer cleanup()
 			if host {
-				if containers[0].Sandbox.CgroupJSON.Cgroup == nil {
-					t.Fatal("sandbox host CPU accounting is not configured")
-				}
-				cg, err := containers[0].Sandbox.NewCGroup()
-				if err != nil || cg == nil {
-					t.Fatalf("sandbox host cgroup is not configured: cgroup=%v, err=%v", cg, err)
-				}
-				if got, want := cg.MakePath("cpuacct"), "/event-"+ids[0]; !strings.Contains(got, want) {
-					t.Fatalf("sandbox process CPU cgroup %q does not contain expected sandbox path %q", got, want)
-				}
-				usage, err := cg.CPUUsage()
-				if err != nil || usage == 0 {
-					t.Fatalf("sandbox host CPU is unreadable or zero: usage=%d, err=%v", usage, err)
-				}
-				t.Logf("host-backed Event: sandbox cgroup=%s, CPU=%d", cg.MakePath("cpuacct"), usage)
+				checkEventHostCgroup(t, containers[0])
 			}
 
 			t.Logf("Running container sleep %s", containers[0].ID)
@@ -3807,13 +3841,14 @@ func TestMultiContainerEvent(t *testing.T) {
 				if ws, err := execute(conf, containers[0], quick[0], quick[1:]...); err != nil || ws != 0 {
 					t.Fatalf("CPU-burning exec %d: status=%v, err=%v", round, ws, err)
 				}
-				var beforeEventCPU uint64
-				if hasGuestCPUFile && conf.InSandboxCgroup != config.InSandboxCgroupV2 {
-					beforeEventCPU = readGuestCPUUsage()
-				}
-				ret, err := containers[0].Event()
-				if err != nil {
-					t.Fatalf("Event after CPU-burning exec %d: %v", round, err)
+				var ret *sentryapi.EventOut
+				if host {
+					ret = waitForEventCPUGrowth(t, containers[0], lastGuest, lastCPU)
+				} else {
+					ret, err = containers[0].Event()
+					if err != nil {
+						t.Fatalf("Event after CPU-burning exec %d: %v", round, err)
+					}
 				}
 				guest := ret.ContainerUsage[containers[0].ID]
 				cpu := ret.Event.Data.CPU.Usage.Total
@@ -3824,9 +3859,6 @@ func TestMultiContainerEvent(t *testing.T) {
 					usage := readGuestCPUUsage()
 					if usage <= lastCgroupCPU {
 						t.Fatalf("guest cgroup CPU after exec %d did not grow: %d -> %d", round, lastCgroupCPU, usage)
-					}
-					if conf.InSandboxCgroup != config.InSandboxCgroupV2 && (guest < beforeEventCPU || guest > usage) {
-						t.Fatalf("Event guest after exec %d = %d outside cgroup samples [%d, %d]", round, guest, beforeEventCPU, usage)
 					}
 					t.Logf("exec %d: physical cgroup CPU %d -> %d, Event guest=%d", round, lastCgroupCPU, usage, guest)
 					lastCgroupCPU = usage
@@ -3870,7 +3902,7 @@ func TestMultiContainerEvent(t *testing.T) {
 			if err := containers[1].Destroy(); err != nil {
 				t.Fatalf("container.Destroy: %v", err)
 			}
-			if name == "enableCgroups" || host {
+			if name == "enableCgroups" || (host && conf.InSandboxCgroup != config.InSandboxCgroupV2) {
 				file := controlapi.CgroupControlFile{Controller: "cpuacct", Path: "/" + containers[1].ID, Name: "cpuacct.usage"}
 				if _, err := containers[0].Sandbox.CgroupsReadControlFile(file); err != nil {
 					t.Fatalf("reading retained v1 cgroup after Destroy: %v", err)
@@ -3889,8 +3921,7 @@ func TestMultiContainerEvent(t *testing.T) {
 				}
 			}
 
-			// Destroyed containers stay registered in the sandbox, and with
-			// cgroup v2 their cgroup is removed.
+			// Retired owners must disappear even if a physical cgroup remains.
 			ret, err := containers[0].Event()
 			if err != nil {
 				t.Fatalf("Container.Event(%q): %v", containers[0].ID, err)
@@ -4828,6 +4859,19 @@ func TestMultiContainerJoinPIDNSOwnerWithoutProcess(t *testing.T) {
 }
 
 func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		name := "hostless"
+		if host {
+			name = "host-backed"
+		}
+		t.Run(name, func(t *testing.T) {
+			testMultiContainerEventCgroupV2Reuse(t, host)
+		})
+	}
+}
+
+func testMultiContainerEventCgroupV2Reuse(t *testing.T, host bool) {
+	t.Helper()
 	conf := testutil.TestConfig(t)
 	conf.InSandboxCgroup = config.InSandboxCgroupV2
 	setupTestRootDir(t, conf)
@@ -4836,13 +4880,18 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	for _, spec := range podSpecs {
 		spec.Mounts = append(spec.Mounts, mnt)
 	}
+	if host {
+		setupEventHostCgroup(t, conf, podSpecs[0], ids[0], true)
+	}
 	containers, cleanup, err := startContainers(conf, podSpecs, ids)
 	if err != nil {
 		t.Fatalf("starting containers: %v", err)
 	}
 	defer cleanup()
 	old, peer := containers[1], containers[2]
-	if old.Sandbox.CgroupJSON.Cgroup != nil {
+	if host {
+		checkEventHostCgroup(t, containers[0])
+	} else if old.Sandbox.CgroupJSON.Cgroup != nil {
 		t.Fatal("test requires a hostless sandbox")
 	}
 	cpuFile := controlapi.CgroupControlFile{Controller: "cpu", Path: "/" + old.ID, Name: "cpu.stat"}
@@ -4877,6 +4926,23 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 			}
 		}
 		t.Fatal("CPU-burning execs did not advance the cgroup clock")
+	}
+	settledEvent := func(c *Container) (*sentryapi.EventOut, error) {
+		if host {
+			control := containers[0]
+			before, err := control.Event()
+			if err != nil {
+				return nil, err
+			}
+			// Positive control-owner allocation proves that a valid host
+			// sample closed the shared window, including pre-stop task work.
+			previous := cpuFile.Path
+			cpuFile.Path = "/" + control.ID
+			burn(control)
+			cpuFile.Path = previous
+			waitForEventCPUGrowth(t, control, before.ContainerUsage[control.ID], before.Event.Data.CPU.Usage.Total)
+		}
+		return c.Event()
 	}
 	burn(old)
 	before, err := old.Event()
@@ -4935,18 +5001,18 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	}, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	first, err := replacement.Event()
+	first, err := settledEvent(replacement)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Event.Data.CPU.Usage.Total != first.ContainerUsage[replacement.ID] {
-		t.Fatalf("first hostless Event total=%d guest=%d", first.Event.Data.CPU.Usage.Total, first.ContainerUsage[replacement.ID])
+	if got, guest := first.Event.Data.CPU.Usage.Total, first.ContainerUsage[replacement.ID]; !host && got != guest {
+		t.Fatalf("first Event (host=%t) total=%d guest=%d", host, got, guest)
 	}
 	retained := readCPU()
 	if guest := first.ContainerUsage[replacement.ID]; guest >= retained {
 		t.Fatalf("replacement inherited retained CPU: guest=%d cgroup=%d", guest, retained)
 	}
-	peerBeforeBurn, err := peer.Event()
+	peerBeforeBurn, err := settledEvent(peer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4954,6 +5020,9 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	if got := readCPU(); got <= retained {
 		t.Fatalf("foreign exec did not grow retained cgroup CPU: %d -> %d", retained, got)
 	}
+	// A positive owner result closes the shared allocation window before
+	// checking the stopped replacement for a foreign charge.
+	waitForEventCPUGrowth(t, peer, peerBeforeBurn.ContainerUsage[peer.ID], peerBeforeBurn.Event.Data.CPU.Usage.Total)
 	after, err := replacement.Event()
 	if err != nil {
 		t.Fatal(err)
@@ -4961,21 +5030,12 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	if after.ContainerUsage[replacement.ID] != first.ContainerUsage[replacement.ID] || after.Event.Data.CPU.Usage.Total != first.Event.Data.CPU.Usage.Total {
 		t.Fatalf("foreign CPU charged to stopped replacement: before=%+v after=%+v", first, after)
 	}
-	peerAfterBurn, err := peer.Event()
-	if err != nil || peerAfterBurn.ContainerUsage[peer.ID] <= peerBeforeBurn.ContainerUsage[peer.ID] || peerAfterBurn.Event.Data.CPU.Usage.Total <= peerBeforeBurn.Event.Data.CPU.Usage.Total {
-		t.Fatalf("migrated peer lost its own CPU: before=%+v after=%+v err=%v", peerBeforeBurn, peerAfterBurn, err)
-	}
+
 	if err := replacement.SignalContainer(unix.SIGCONT, false); err != nil {
 		t.Fatalf("resuming replacement: %v", err)
 	}
 	burn(replacement)
-	own, err := replacement.Event()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if own.ContainerUsage[replacement.ID] <= after.ContainerUsage[replacement.ID] || own.Event.Data.CPU.Usage.Total <= after.Event.Data.CPU.Usage.Total {
-		t.Fatalf("replacement's own CPU did not grow: before=%+v after=%+v", after, own)
-	}
+	waitForEventCPUGrowth(t, replacement, after.ContainerUsage[replacement.ID], after.Event.Data.CPU.Usage.Total)
 
 	// Reverse the migration: replacement CPU now lands in the idle peer's
 	// fresh directory, but must still be charged only to the replacement.
@@ -5002,16 +5062,17 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	if err != nil || !slices.Contains(strings.Fields(peerMembers), strconv.Itoa(int(pid))) {
 		t.Fatalf("peer cgroup PIDs after reverse migration = %q, err=%v; want replacement %d", peerMembers, err, pid)
 	}
-	peerBefore, err := peer.Event()
+	peerBefore, err := settledEvent(peer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerBefore, err := replacement.Event()
+	ownerBefore, err := settledEvent(replacement)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cpuFile.Path = "/" + peer.ID
 	burn(replacement)
+	waitForEventCPUGrowth(t, replacement, ownerBefore.ContainerUsage[replacement.ID], ownerBefore.Event.Data.CPU.Usage.Total)
 	peerAfter, err := peer.Event()
 	if err != nil {
 		t.Fatal(err)
@@ -5019,8 +5080,262 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	if peerAfter.ContainerUsage[peer.ID] != peerBefore.ContainerUsage[peer.ID] || peerAfter.Event.Data.CPU.Usage.Total != peerBefore.Event.Data.CPU.Usage.Total {
 		t.Fatalf("replacement CPU charged to stopped peer: before=%+v after=%+v", peerBefore, peerAfter)
 	}
-	ownerAfter, err := replacement.Event()
-	if err != nil || ownerAfter.ContainerUsage[replacement.ID] <= ownerBefore.ContainerUsage[replacement.ID] || ownerAfter.Event.Data.CPU.Usage.Total <= ownerBefore.Event.Data.CPU.Usage.Total {
-		t.Fatalf("migrated exec lost its owner's CPU: before=%+v after=%+v err=%v", ownerBefore, ownerAfter, err)
+}
+
+func TestMultiContainerEventCgroupV1RemovedChild(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV1
+	setupTestRootDir(t, conf)
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"})
 	}
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting containers: %v", err)
+	}
+	defer cleanup()
+	app := containers[1]
+	if app.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatal("test requires a hostless sandbox")
+	}
+	for _, c := range containers {
+		if err := waitForProcessList(c, []*controlapi.Process{newProcessBuilder().Cmd("sleep").Process()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readCPU := func(child bool) uint64 {
+		t.Helper()
+		name := "/" + app.ID
+		if child {
+			name += "/removed-exec"
+		}
+		raw, err := app.Sandbox.CgroupsReadControlFile(controlapi.CgroupControlFile{Controller: "cpuacct", Path: name, Name: "cpuacct.usage"})
+		if err != nil {
+			t.Fatalf("reading %s/cpuacct.usage: %v", name, err)
+		}
+		value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		if err != nil {
+			t.Fatalf("parsing %s/cpuacct.usage %q: %v", name, raw, err)
+		}
+		return value
+	}
+	before, err := app.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentBefore := readCPU(false)
+	if ws, err := execute(conf, app, "/bin/mkdir", "/sys/fs/cgroup/cpuacct/removed-exec"); err != nil || ws != 0 {
+		t.Fatalf("creating guest child cgroup: status=%v err=%v", ws, err)
+	}
+	var childCPU uint64
+	for attempt := 0; attempt < 10; attempt++ {
+		// Use a real guest write: the exec must run inside the child before
+		// its CPU is committed there and the empty directory is removed.
+		if ws, err := execute(conf, app, "/bin/sh", "-c", "set -eu; echo $$ > /sys/fs/cgroup/cpuacct/removed-exec/cgroup.procs; i=0; while [ \"$i\" -lt 200000 ]; do i=$((i+1)); done"); err != nil || ws != 0 {
+			t.Fatalf("CPU-burning exec in child: status=%v err=%v", ws, err)
+		}
+		childCPU = readCPU(true)
+		if childCPU >= uint64(100*time.Millisecond) {
+			break
+		}
+	}
+	if childCPU < uint64(100*time.Millisecond) {
+		t.Fatalf("child cgroup CPU=%d, want at least 100ms", childCPU)
+	}
+	parentWithChild := readCPU(false)
+	// Do not take an Event between the exec and rmdir. Its charge must be
+	// retained even when no observation ever saw the linked child.
+	if ws, err := execute(conf, app, "/bin/rmdir", "/sys/fs/cgroup/cpuacct/removed-exec"); err != nil || ws != 0 {
+		t.Fatalf("removing empty guest child cgroup: status=%v err=%v", ws, err)
+	}
+	parentWithoutChild := readCPU(false)
+	if parentWithoutChild >= parentWithChild || parentWithoutChild < parentBefore || parentWithoutChild-parentBefore >= childCPU {
+		t.Fatalf("fixture did not remove the unobserved child charge: parent=%d -> %d -> %d, child=%d", parentBefore, parentWithChild, parentWithoutChild, childCPU)
+	}
+	after, err := app.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestBefore, guestAfter := before.ContainerUsage[app.ID], after.ContainerUsage[app.ID]
+	cpuBefore, cpuAfter := before.Event.Data.CPU.Usage.Total, after.Event.Data.CPU.Usage.Total
+	if guestAfter < guestBefore || guestAfter-guestBefore < childCPU || cpuAfter < cpuBefore || cpuAfter-cpuBefore < childCPU {
+		t.Fatalf("removed child lost exec CPU %d: guest %d -> %d, total %d -> %d", childCPU, guestBefore, guestAfter, cpuBefore, cpuAfter)
+	}
+	idle, err := app.Event()
+	if err != nil || idle.ContainerUsage[app.ID] < guestAfter || idle.Event.Data.CPU.Usage.Total < cpuAfter {
+		t.Fatalf("idle Event lost completed child CPU: event=%+v err=%v", idle, err)
+	}
+	t.Logf("removed v1 child CPU=%d; parent %d -> %d; retained logical CPU %d -> %d", childCPU, parentWithChild, parentWithoutChild, guestBefore, guestAfter)
+}
+
+// eventObservedHostCgroup records the real host values supplied to Event.
+// A source-selection regression that bypasses this cgroup leaves no sample.
+type eventObservedHostCgroup struct {
+	cgroup.Cgroup
+	observations []uint64
+}
+
+func (c *eventObservedHostCgroup) CPUUsage() (uint64, error) {
+	value, err := c.Cgroup.CPUUsage()
+	if err == nil {
+		c.observations = append(c.observations, value)
+	}
+	return value, err
+}
+
+// TestEventExcludesHostSiblingCPU distinguishes the configured v2 leaf from
+// the PID-derived parent, which includes unrelated host processes.
+func TestEventExcludesHostSiblingCPU(t *testing.T) {
+	if !cgroup.IsOnlyV2() {
+		t.Skip("requires a host cgroup v2 hierarchy")
+	}
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	setupTestRootDir(t, conf)
+	busy := []string{"/bin/sh", "-c", "while :; do :; done"}
+	podSpecs, ids := createSpecs(sleepCmd, busy)
+	setupEventHostCgroup(t, conf, podSpecs[0], ids[0], true)
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting host scope fixture: %v", err)
+	}
+	defer cleanup()
+	root, app := containers[0], containers[1]
+	checkEventHostCgroup(t, root)
+	configured := root.Sandbox.CgroupJSON.Cgroup
+	parent, err := root.Sandbox.NewCGroup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := filepath.Clean(parent.MakePath("")), filepath.Dir(configured.MakePath("")); got != want {
+		t.Fatalf("PID-derived parent=%q, want %q", got, want)
+	}
+	if got, want := filepath.Base(configured.MakePath("")), "sandbox"; got != want {
+		t.Fatalf("configured leaf=%q, want %q", got, want)
+	}
+	foreign, err := cgroup.NewFromPath(path.Join("/event-"+ids[0], "foreign"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := foreign.Install(nil); err != nil {
+		t.Fatalf("installing sibling: %v", err)
+	}
+	defer func() {
+		if err := foreign.Uninstall(); err != nil {
+			t.Errorf("removing sibling: %v", err)
+		}
+	}()
+	if filepath.Dir(foreign.MakePath("")) != parent.MakePath("") {
+		t.Fatalf("foreign cgroup %q is not a sibling below %q", foreign.MakePath(""), parent.MakePath(""))
+	}
+
+	// Park the host child until its PID has joined the sibling. The test
+	// process and sandbox remain in their original cgroups.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	cmd := exec.Command("/bin/sh", "-c", "read -r start; while :; do :; done")
+	cmd.Stdin = r
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(foreign.MakePath(""), "cgroup.procs"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+		t.Fatalf("joining foreign host process: %v", err)
+	}
+	readCPU := func(cg cgroup.Cgroup) uint64 {
+		t.Helper()
+		value, err := cg.CPUUsage()
+		if err != nil {
+			t.Fatalf("reading host CPU at %s: %v", cg.MakePath(""), err)
+		}
+		return value
+	}
+	// Record the actual configured source read by runsc, including retries.
+	// Use only advancing Event samples, whose last host read closes an interval.
+	original := app.Sandbox.CgroupJSON.Cgroup
+	recorder := &eventObservedHostCgroup{Cgroup: original}
+	app.Sandbox.CgroupJSON.Cgroup = recorder
+	defer func() { app.Sandbox.CgroupJSON.Cgroup = original }()
+	type observation struct {
+		event *sentryapi.EventOut
+		host  uint64
+	}
+	advancingEvent := func(previous *sentryapi.EventOut) observation {
+		t.Helper()
+		var accepted observation
+		if err := testutil.Poll(func() error {
+			reads := len(recorder.observations)
+			out, err := app.Event()
+			if err != nil {
+				return &backoff.PermanentError{Err: err}
+			}
+			if len(recorder.observations) == reads {
+				return &backoff.PermanentError{Err: fmt.Errorf("Event bypassed configured host cgroup %s", original.MakePath(""))}
+			}
+			if out.CPUObservationStale {
+				return fmt.Errorf("host observation expired")
+			}
+			if previous != nil && (out.Event.Data.CPU.Usage.Total <= previous.Event.Data.CPU.Usage.Total || out.ContainerUsage[app.ID] <= previous.ContainerUsage[app.ID]) {
+				return fmt.Errorf("waiting for guest and allocated CPU to advance")
+			}
+			accepted = observation{event: out, host: recorder.observations[len(recorder.observations)-1]}
+			return nil
+		}, 5*time.Second); err != nil {
+			t.Fatalf("waiting for advancing Event: %v", err)
+		}
+		return accepted
+	}
+	first := advancingEvent(nil)
+	warm := advancingEvent(first.event)
+	parentStart := readCPU(parent)
+	ownStart := readCPU(configured)
+	before := advancingEvent(warm.event)
+	foreignStart := readCPU(foreign)
+	if _, err := io.WriteString(w, "start\n"); err != nil {
+		t.Fatal(err)
+	}
+	const foreignBudget = uint64(500 * time.Millisecond)
+	if err := testutil.Poll(func() error {
+		if used := readCPU(foreign) - foreignStart; used < foreignBudget {
+			return fmt.Errorf("foreign host CPU=%d, want >=%d", used, foreignBudget)
+		}
+		return nil
+	}, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("foreign busy loop exited without SIGKILL")
+	}
+	waited = true
+	after := advancingEvent(before.event)
+	ownEnd := readCPU(configured)
+	parentEnd := readCPU(parent)
+	foreignDelta := readCPU(foreign) - foreignStart
+	ownDelta, parentDelta := ownEnd-ownStart, parentEnd-parentStart
+	if parentDelta+uint64(time.Millisecond) < ownDelta+foreignDelta {
+		t.Fatalf("host counters did not distinguish scopes: parent=%d configured=%d foreign=%d", parentDelta, ownDelta, foreignDelta)
+	}
+	if after.host <= before.host {
+		t.Fatalf("configured observation did not advance: %d -> %d", before.host, after.host)
+	}
+	exactHostDelta := after.host - before.host
+	reported := after.event.Event.Data.CPU.Usage.Total - before.event.Event.Data.CPU.Usage.Total
+	if reported > exactHostDelta {
+		t.Fatalf("Event inherited sibling CPU: event=%d configured observation=%d parent=%d foreign=%d", reported, exactHostDelta, parentDelta, foreignDelta)
+	}
+	t.Logf("host-v2 sibling scope: configured=%s parent=%s observedCPU=%d foreignCPU=%d EventDelta=%d", configured.MakePath(""), parent.MakePath(""), exactHostDelta, foreignDelta, reported)
 }

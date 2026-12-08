@@ -24,7 +24,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"gvisor.dev/gvisor/pkg/cleanup"
-	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -56,40 +55,112 @@ const (
 	annotationFSCheckpointResume = sentryapi.AnnotationFSCheckpointPrefix + "resume"
 )
 
-// FSSave implements kernel.Saver.FSSave.
+// FSSaveAsync implements kernel.Saver.FSSaveAsync.
+//
+// Admission must happen in the calling guest task, before Write returns. All
+// output setup and saving run on a worker, since Pause may wait for that task.
+// The admission lease excludes kernel replacement through output cleanup and
+// the done callback.
 //
 // +checklocksexclude:l.mu
 // +checklocksexclude:l.k.fsSaveMu
-func (l *Loader) FSSave() error {
+func (l *Loader) FSSaveAsync(done func(error)) error {
+	unlock, err := l.admitCheckpoint(true /* guest */)
+	if err != nil {
+		return err
+	}
+	go func() {
+		defer unlock()
+		done(l.fsSaveAdmitted())
+	}()
+	return nil
+}
+
+// +checklocksexclude:l.mu
+// +checklocksexclude:l.k.fsSaveMu
+func (l *Loader) fsSaveAdmitted() error {
 	l.mu.Lock()
-	fsSaveFDs := l.fsSaveFDs
-	l.fsSaveFDs = nil
-	useCheckpointGofer := l.fsSaveCheckpointGofer
-	l.mu.Unlock()
-	if len(fsSaveFDs) == 0 {
+	if len(l.fsSaveFDs) == 0 {
+		l.mu.Unlock()
 		return linuxerr.ENXIO
 	}
-	bundles, err := fscheckpoint.ParseBundles(sentryapi.GetAnnotationFSCheckpointPaths(l.root.spec))
+	// checkpointMu owns consumption of these donations. The kernel replacement
+	// lease keeps the boot configuration stable until this attempt finishes.
+	donations := l.fsSaveFDs
+	useCheckpointGofer := l.fsSaveCheckpointGofer
+	paths := sentryapi.GetAnnotationFSCheckpointPaths(l.root.spec)
+	l.mu.Unlock()
+	bundles, err := fscheckpoint.ParseBundles(paths)
 	if err != nil {
 		err = fmt.Errorf("parsing %s annotation: %w", sentryapi.AnnotationFSCheckpointPaths, err)
 		l.k.SignalAllFSSaveWaiters(err)
 		return err
 	}
-	args := sentryapi.FSSaveArgs{
-		Paths: bundles,
+	args := &sentryapi.FSSaveArgs{Paths: bundles, UseCheckpointGofer: useCheckpointGofer}
+	dup := func(index int) (*fd.FD, error) {
+		dupFD, err := unix.Dup(donations[index].FD())
+		if err != nil {
+			return nil, err
+		}
+		return fd.New(dupFD), nil
 	}
-	args.FilePayload.Files = fd.ReleaseToFiles(fsSaveFDs, "fs-checkpoint")
-	defer args.FilePayload.Close()
-	args.UseCheckpointGofer = useCheckpointGofer
-	opts, err := convertToKernelFSSaveOpts(&args)
+	consume := func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		for _, donated := range donations {
+			_ = donated.Close()
+		}
+		l.fsSaveFDs = nil
+	}
+	opts, err := convertToKernelFSSaveOptsWithFiles(args, len(donations), dup, consume)
 	if err != nil {
+		// Conversion closes any initialized outputs before notifying waiters.
 		l.k.SignalAllFSSaveWaiters(err)
 		return err
 	}
-	return l.k.FSSave(context.Background(), &opts)
+	if !useCheckpointGofer {
+		consume()
+	}
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+	defer l.stopIfKilled()
+	return l.k.FSSave(l.k.SupervisorContext(), &opts)
+}
+
+// validateFSSaveFiles runs before duplicating or consuming guest donations and
+// before any output initialization. An empty bundle list means one root bundle.
+func validateFSSaveFiles(useCheckpointGofer bool, fileCount int, bundles []fscheckpoint.Bundle) error {
+	if useCheckpointGofer {
+		// TODO(b/541219576): Support multi-bundle or prefixed filesystem checkpoint with checkpoint gofer.
+		if fscheckpoint.HasPrefixes(bundles) {
+			return fmt.Errorf("multi-bundle or prefixed filesystem checkpoint is not supported with checkpoint gofer")
+		}
+		if fileCount != 1 {
+			return fmt.Errorf("got %d files, want 1 checkpoint gofer socket", fileCount)
+		}
+		return nil
+	}
+	bundleCount := len(bundles)
+	if bundleCount == 0 {
+		bundleCount = 1
+	}
+	if fileCount != 4*bundleCount {
+		return fmt.Errorf("got %d files, want %d", fileCount, 4*bundleCount)
+	}
+	return nil
 }
 
 func convertToKernelFSSaveOpts(args *sentryapi.FSSaveArgs) (kernel.FSSaveOpts, error) {
+	return convertToKernelFSSaveOptsWithFiles(args, len(args.Files), args.ReleaseFD, nil)
+}
+
+// dup returns an owned duplicate of an input FD. beforeGofer consumes guest
+// donations at the one-shot transport boundary. Local conversion only duplicates
+// files and leaves consumption to the caller after all outputs are initialized.
+func convertToKernelFSSaveOptsWithFiles(args *sentryapi.FSSaveArgs, fileCount int, dup func(int) (*fd.FD, error), beforeGofer func()) (kernel.FSSaveOpts, error) {
+	if err := validateFSSaveFiles(args.UseCheckpointGofer, fileCount, args.Paths); err != nil {
+		return kernel.FSSaveOpts{}, err
+	}
 	bundles := args.Paths
 	if len(bundles) == 0 {
 		bundles = []fscheckpoint.Bundle{{}}
@@ -102,45 +173,42 @@ func convertToKernelFSSaveOpts(args *sentryapi.FSSaveArgs) (kernel.FSSaveOpts, e
 	for i, b := range bundles {
 		opts.Bundles[i].Paths = b.Paths
 	}
-	if err := setKernelFSSaveOptsFiles(args, bundles, &opts); err != nil {
+	if err := setKernelFSSaveOptsFiles(args.UseCheckpointGofer, dup, &opts, beforeGofer); err != nil {
 		_ = opts.Close()
 		return kernel.FSSaveOpts{}, err
 	}
 	return opts, nil
 }
 
-func setKernelFSSaveOptsFiles(args *sentryapi.FSSaveArgs, bundles []fscheckpoint.Bundle, opts *kernel.FSSaveOpts) error {
-	if args.UseCheckpointGofer {
-		return setKernelFSSaveOptsFilesForCheckpointGofer(args, bundles, opts)
-	}
-	if len(args.FilePayload.Files) != 4*len(bundles) {
-		return fmt.Errorf("got %d files, want %d", len(args.FilePayload.Files), 4*len(bundles))
+func setKernelFSSaveOptsFiles(useCheckpointGofer bool, dup func(int) (*fd.FD, error), opts *kernel.FSSaveOpts, beforeGofer func()) error {
+	if useCheckpointGofer {
+		return setKernelFSSaveOptsFilesForCheckpointGofer(dup, opts, beforeGofer)
 	}
 	for i := range opts.Bundles {
-		if err := setKernelFSSaveBundleFilesForLocalCheckpoint(args, 4*i, &opts.Bundles[i]); err != nil {
+		if err := setKernelFSSaveBundleFilesForLocalCheckpoint(dup, 4*i, &opts.Bundles[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func setKernelFSSaveBundleFilesForLocalCheckpoint(args *sentryapi.FSSaveArgs, offset int, bundle *kernel.FSSaveBundle) error {
-	manifestFile, err := args.ReleaseFD(offset)
+func setKernelFSSaveBundleFilesForLocalCheckpoint(dup func(int) (*fd.FD, error), offset int, bundle *kernel.FSSaveBundle) error {
+	manifestFile, err := dup(offset)
 	if err != nil {
 		return err
 	}
-	multiTarFile, err := args.ReleaseFD(offset + 1)
+	multiTarFile, err := dup(offset + 1)
 	if err != nil {
 		manifestFile.Close()
 		return err
 	}
-	pagesMetadataFile, err := args.ReleaseFD(offset + 2)
+	pagesMetadataFile, err := dup(offset + 2)
 	if err != nil {
 		manifestFile.Close()
 		multiTarFile.Close()
 		return err
 	}
-	pagesFile, err := args.ReleaseFD(offset + 3)
+	pagesFile, err := dup(offset + 3)
 	if err != nil {
 		manifestFile.Close()
 		multiTarFile.Close()
@@ -154,19 +222,27 @@ func setKernelFSSaveBundleFilesForLocalCheckpoint(args *sentryapi.FSSaveArgs, of
 	return nil
 }
 
-func setKernelFSSaveOptsFilesForCheckpointGofer(args *sentryapi.FSSaveArgs, bundles []fscheckpoint.Bundle, opts *kernel.FSSaveOpts) error {
-	// TODO(b/541219576): Support multi-bundle or prefixed filesystem checkpoint with checkpoint gofer.
-	if fscheckpoint.HasPrefixes(bundles) {
-		return fmt.Errorf("multi-bundle or prefixed filesystem checkpoint is not supported with checkpoint gofer")
+func abortFSSaveWriter(w *stateio.BufWriter) {
+	if err := w.AbortBeforeWrite(); err != nil {
+		log.Infof("Aborting unused filesystem checkpoint output: %v", err)
 	}
-	clientFD, err := unix.Dup(int(args.Files[0].Fd()))
+}
+
+func setKernelFSSaveOptsFilesForCheckpointGofer(dup func(int) (*fd.FD, error), opts *kernel.FSSaveOpts, beforeGofer func()) error {
+	client, err := dup(0)
 	if err != nil {
 		return fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
 	}
+	clientFD := client.Release()
 	clientSock, err := unet.NewSocket(clientFD)
 	if err != nil {
 		unix.Close(clientFD)
 		return fmt.Errorf("failed to create unet.Socket for checkpoint gofer client FD: %w", err)
+	}
+	if beforeGofer != nil {
+		// Async client initialization owns the transport even on failure. Its
+		// shutdown invalidates socket duplicates, so retry cannot retain it.
+		beforeGofer()
 	}
 	afc, err := stateipc.NewAsyncFileClient(urpc.NewClient(clientSock) /* transfers ownership */)
 	if err != nil {
@@ -182,8 +258,8 @@ func setKernelFSSaveOptsFilesForCheckpointGofer(args *sentryapi.FSSaveArgs, bund
 	if err != nil {
 		return fmt.Errorf("failed to buffer manifest file: %w", err)
 	}
-	closeCleanup := cleanup.Make(func() { manifestFile.Close() })
-	defer closeCleanup.Clean()
+	abortCleanup := cleanup.Make(func() { abortFSSaveWriter(manifestFile) })
+	defer abortCleanup.Clean()
 
 	multiTarFileAsync, err := afc.OpenWrite(checkpointfiles.FSCheckpointMultiTarFileName)
 	if err != nil {
@@ -193,7 +269,7 @@ func setKernelFSSaveOptsFilesForCheckpointGofer(args *sentryapi.FSSaveArgs, bund
 	if err != nil {
 		return fmt.Errorf("failed to buffer multi-tar file: %w", err)
 	}
-	closeCleanup.Add(func() { multiTarFile.Close() })
+	abortCleanup.Add(func() { abortFSSaveWriter(multiTarFile) })
 
 	pagesMetadataFileAsync, err := afc.OpenWrite(checkpointfiles.PagesMetadataFileName)
 	if err != nil {
@@ -203,15 +279,15 @@ func setKernelFSSaveOptsFilesForCheckpointGofer(args *sentryapi.FSSaveArgs, bund
 	if err != nil {
 		return fmt.Errorf("failed to buffer pages metadata file: %w", err)
 	}
-	closeCleanup.Add(func() { pagesMetadataFile.Close() })
+	abortCleanup.Add(func() { abortFSSaveWriter(pagesMetadataFile) })
 
 	pagesFile, err := afc.OpenWrite(checkpointfiles.PagesFileName)
 	if err != nil {
 		return fmt.Errorf("failed to open pages file: %w", err)
 	}
 
-	closeCleanup.Release()
-	// opts.Bundles is never empty, and the HasPrefixes() check above ensures
+	abortCleanup.Release()
+	// opts.Bundles is never empty, and input validation ensures
 	// that it contains a single unprefixed bundle.
 	bundle := &opts.Bundles[0]
 	bundle.ManifestFile = manifestFile

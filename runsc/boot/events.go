@@ -21,10 +21,8 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
-	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
-	"gvisor.dev/gvisor/runsc/config"
 )
 
 func (cm *containerManager) readControlFile(file controlapi.CgroupControlFile) (string, error) {
@@ -54,12 +52,42 @@ func (cm *containerManager) getUsageFromCgroups(file controlapi.CgroupControlFil
 	return strconv.ParseUint(val, 10, 64)
 }
 
-// Event gets the events from the container.
-func (cm *containerManager) Event(args *sentryapi.EventArgs, out *sentryapi.EventOut) error {
+// Event preserves the string request used by legacy runsc stats clients.
+func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
+	return cm.event(&sentryapi.EventArgs{CID: *cid}, out, false)
+}
+
+// PrepareEvent must complete before reading host CPU. A concurrent lifecycle
+// change invalidates this token even when it affects a different container.
+func (cm *containerManager) PrepareEvent(cid *string, out *sentryapi.CPUObservation) error {
 	cm.l.eventMu.RLock()
 	defer cm.l.eventMu.RUnlock()
 	cm.l.mu.Lock()
-	err := cm.checkCPUContainerLocked(args.CID)
+	defer cm.l.mu.Unlock()
+	if err := cm.checkCPUContainerLocked(*cid, nil); err != nil {
+		return err
+	}
+	out.EpochID, out.Generation, out.IssuedAt, out.OwnerID = cm.l.k.ContainerCPUObservation(*cid)
+	return nil
+}
+
+// EventV2 accepts caller host CPU without changing the legacy stats protocol.
+func (cm *containerManager) EventV2(args *sentryapi.EventArgs, out *sentryapi.EventOut) error {
+	return cm.event(args, out, true)
+}
+
+func (cm *containerManager) event(args *sentryapi.EventArgs, out *sentryapi.EventOut, account bool) error {
+	cm.l.eventMu.RLock()
+	defer cm.l.eventMu.RUnlock()
+	cm.l.mu.Lock()
+	err := cm.checkCPUContainerLocked(args.CID, nil)
+	if err == nil && args.HostConfigured {
+		epoch, _, _, ownerID := cm.l.k.ContainerCPUObservation(args.CID)
+		if epoch != args.Observation.EpochID || ownerID != args.Observation.OwnerID {
+			err = fmt.Errorf("container %q was replaced during Event", args.CID)
+		}
+	}
+	process := cm.l.processes[execID{cid: args.CID}]
 	cm.l.mu.Unlock()
 	if err != nil {
 		return err
@@ -70,6 +98,18 @@ func (cm *containerManager) Event(args *sentryapi.EventArgs, out *sentryapi.Even
 			ID:   *cid,
 			Type: "stats",
 		},
+	}
+
+	// Sample CPU before slow stats assembly can age the host observation.
+	// The shared allocation can advance even if a later non-CPU read fails.
+	if err := cm.cpuStats(args, out, process, account); err != nil {
+		return err
+	}
+
+	if out.CPUObservationStale && args.RetryIfStale {
+		cm.l.mu.Lock()
+		defer cm.l.mu.Unlock()
+		return cm.checkCPUContainerLocked(args.CID, process)
 	}
 
 	// PIDs and check that container exists before going further.
@@ -129,19 +169,27 @@ func (cm *containerManager) Event(args *sentryapi.EventArgs, out *sentryapi.Even
 	}
 	out.Event.Data.Memory.Usage.Usage = memUsage
 
-	return cm.cpuStats(args, out)
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	return cm.checkCPUContainerLocked(args.CID, process)
 }
 
 // +checklocks:cm.l.mu
-func (cm *containerManager) checkCPUContainerLocked(cid string) error {
+func (cm *containerManager) checkCPUContainerLocked(cid string, expected *execProcess) error {
 	if cm.l.state == restoringUnstarted || cm.l.state == restoreFailed {
 		return fmt.Errorf("cannot get container CPU stats in sandbox state %s", cm.l.state)
 	}
-	_, err := cm.l.tryThreadGroupFromIDLocked(execID{cid: cid})
-	return err
+	process, err := cm.l.findProcessLocked(execID{cid: cid})
+	if err != nil {
+		return err
+	}
+	if expected != nil && process != expected {
+		return fmt.Errorf("container %q was replaced during Event", cid)
+	}
+	return nil
 }
 
-func (cm *containerManager) cpuStats(args *sentryapi.EventArgs, out *sentryapi.EventOut) error {
+func (cm *containerManager) cpuStats(args *sentryapi.EventArgs, out *sentryapi.EventOut, expected *execProcess, account bool) error {
 	// Keep the guest snapshot and host allocation in the same container
 	// lifecycle window. Destroy retires CPU accounting under l.mu.
 	for {
@@ -150,81 +198,44 @@ func (cm *containerManager) cpuStats(args *sentryapi.EventArgs, out *sentryapi.E
 			break
 		}
 		cm.l.saveMu.Unlock()
-		// Destroy may wait for task exit under mu; leave saveMu available.
-		cm.l.mu.Lock()
-		err := cm.checkCPUContainerLocked(args.CID)
-		cm.l.mu.Unlock()
-		if err != nil {
+		// Leave saveMu available for lifecycle and checkpoint operations.
+		if err := cm.waitCPUContainer(args.CID, expected); err != nil {
 			return err
 		}
 	}
 	defer cm.l.saveMu.Unlock()
-	err := cm.checkCPUContainerLocked(args.CID) // +checklocksforce: mu.TryLock succeeded above.
+	err := cm.checkCPUContainerLocked(args.CID, expected) // +checklocksforce: mu.TryLock succeeded above.
 	defer cm.l.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	var source string
-	out.ContainerUsage, source, err = cm.getCPUUsageLocked()
-	if err != nil {
-		// Cgroups is not installed or there was an error to get usage
-		// from the cgroups. Fall back to the old method of getting the
-		// usage from the sentry and host cgroups.
-		log.Warningf("could not get container cpu usage from cgroups, error:  %v", err)
-		out.ContainerUsage = control.ContainerUsage(cm.l.k)
-		source = "sentry"
+	out.ContainerUsage = cm.cpuOwnersLocked()
+	if account {
+		if args.HostConfigured {
+			out.Event.Data.CPU.Usage.Total, out.CPUObservationStale = cm.l.k.AccountContainerCPUObserved(args.CID, out.ContainerUsage, args.HostCPU, args.HostValid, args.Observation.EpochID, args.Observation.Generation, args.Observation.IssuedAt)
+		} else {
+			out.Event.Data.CPU.Usage.Total = cm.l.k.AccountContainerCPU(args.CID, out.ContainerUsage, 0, false, false)
+		}
+	} else {
+		// Legacy clients scale this snapshot themselves. A read must not
+		// consume guest weights or change the shared host observation epoch.
+		cm.l.k.FillContainerCPUUsage(out.ContainerUsage)
 	}
-	allocated := cm.l.k.AccountContainerCPU(out.ContainerUsage, source, args.HostCPU, args.HostValid, args.HostConfigured)
-	out.Event.Data.CPU.Usage.Total = allocated[args.CID]
 	return nil
 }
 
 // Requires l.mu across guest snapshot and allocation to exclude retirement.
 // +checklocks:cm.l.mu
-func (cm *containerManager) getCPUUsageLocked() (map[string]uint64, string, error) {
-	usage := make(map[string]uint64)
-	var missing []string
+func (cm *containerManager) cpuOwnersLocked() map[string]uint64 {
+	// The registry includes Created and restored reaped-init registrations;
+	// tracked exec sessions do not add owners to scan.
+	return cm.l.k.ContainerCPUUsageKeys()
+}
 
-	if cm.l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 || cm.l.k.Cgroup2FS().EverMounted() {
-		// Physical cgroups can contain another CID's tasks. Account fills
-		// these active keys from one logical task snapshot under its mutex.
-		for id, p := range cm.l.processes {
-			// A restored, reaped init has no thread group but retains CPU.
-			if id.pid == 0 && p != nil {
-				usage[id.cid] = 0
-			}
-		}
-		return usage, kernel.ContainerCPUSourceTasks, nil
-	}
-	for name, cid := range cm.l.containerIDs {
-		// Destroy retires this CID but leaves its name and v1 cgroup behind.
-		if _, active := cm.l.processes[execID{cid: cid}]; !active {
-			continue
-		}
-		// Pause and other containers without a cgroup mount use task CPU.
-		cgroupID, hasCgroup := cm.l.k.ContainerCgroupID(cid)
-		if !specHasCgroupMount(cm.l.containerSpecs[name]) || !hasCgroup {
-			missing = append(missing, cid)
-			continue
-		}
-		file := controlapi.CgroupControlFile{
-			Controller: "cpuacct",
-			Path:       "/" + cgroupID,
-			Name:       "cpuacct.usage",
-		}
-		valStr, err := cm.readControlFile(file)
-		if err != nil {
-			// Keep the cgroup clock after a transient failure. Containers
-			// without a prior cgroup sample use retained sentry CPU.
-			log.Debugf("could not get container %q cpu usage from cgroups, retaining its previous cgroup sample or sentry usage: %v", cid, err)
-			missing = append(missing, cid)
-			continue
-		}
-		cpuUsage, err := strconv.ParseUint(valStr, 10, 64)
-		if err != nil {
-			return nil, "cgroup", err
-		}
-		usage[cid] = cpuUsage
-	}
-	return cm.l.k.ContainerCPUUsageWithFallback(usage, missing), "cgroup", nil
+// waitCPUContainer retries the registration check without holding saveMu.
+// +checklocksexclude:cm.l.mu
+func (cm *containerManager) waitCPUContainer(cid string, expected *execProcess) error {
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	return cm.checkCPUContainerLocked(cid, expected)
 }

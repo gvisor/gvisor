@@ -449,6 +449,10 @@ type Kernel struct {
 	//
 	// +checklocks:extMu
 	containerCgroupIDs map[string]string
+	// containerCgroupOwners is rebuilt once after restore, avoiding a reverse
+	// scan for every container start. It is not checkpoint state.
+	// +checklocks:extMu
+	containerCgroupOwners map[string]string `state:"nosave"`
 
 	// containerEnvs stores the initial environment variables of each container
 	// based on its container ID.
@@ -1371,6 +1375,16 @@ type CreateProcessArgs struct {
 	// ContainerID is the container that the process belongs to.
 	ContainerID string
 
+	// ContainerCPUOwner pins OriginExec to the instance selected by its caller.
+	ContainerCPUOwner *ContainerCPUOwner
+
+	// Start enters the task goroutine before releasing external-creation
+	// serialization, so retirement cannot overlook a not-yet-started exec.
+	Start bool
+
+	// InitialSyscallFilter applies before Start, while the task has no filters.
+	InitialSyscallFilter *SyscallFilter
+
 	// InitialCgroups are the cgroups the container is initialized to.
 	InitialCgroups map[Cgroup]struct{}
 
@@ -1487,11 +1501,9 @@ func (ctx *createProcessContext) getMemoryCgroupID() uint32 {
 // CreateProcess creates a new task in a new thread group with the given
 // options. The new task has no parent and is in args.PIDNamespace.
 //
-// If k.Start() has already been called, then the created process must be
-// started by calling kernel.StartProcess(tg).
-//
-// If k.Start() has not yet been called, then the created task will begin
-// running when k.Start() is called.
+// With args.Start, k.Start() must have been called; the new task is started
+// before CreateProcess returns. Otherwise, a running kernel requires a separate
+// k.StartProcess(tg). In an unstarted kernel, k.Start() starts the new task.
 //
 // CreateProcess has no analogue in Linux; it is used to create the initial
 // application task, as well as processes started by the control server.
@@ -1522,6 +1534,17 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 	defer root.DecRef(ctx)
 	refcountCu := cleanup.Make(func() { mntns.DecRef(ctx) })
 	defer refcountCu.Clean()
+
+	owner, err := k.containerCPUOwnerForProcessLocked(&args)
+	if err != nil {
+		return nil, 0, err
+	}
+	if args.Start && !k.started {
+		return nil, 0, fmt.Errorf("cannot start an external process before Kernel.Start")
+	}
+	if f := args.InitialSyscallFilter; f != nil && f.ProgramLength() > maxSyscallFilterInstructions {
+		return nil, 0, linuxerr.ENOMEM
+	}
 
 	// Grab the working directory.
 	wd := root // Default.
@@ -1610,25 +1633,26 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 
 	// Create the task.
 	config := &TaskConfig{
-		Kernel:           k,
-		ThreadGroup:      tg,
-		TaskImage:        image,
-		FSContext:        fsContext,
-		FDTable:          args.FDTable,
-		Credentials:      newCreds,
-		NoNewPrivs:       args.NoNewPrivs,
-		NetworkNamespace: k.RootNetworkNamespace(),
-		AllowedCPUMask:   sched.NewFullCPUSet(k.applicationCores),
-		UTSNamespace:     args.UTSNamespace,
-		IPCNamespace:     args.IPCNamespace,
-		CgroupNamespace:  cgroupns,
-		MountNamespace:   mntns,
-		ContainerID:      args.ContainerID,
-		InitialCgroups:   args.InitialCgroups,
-		InitialCgroupV2:  args.InitialCgroupV2,
-		UserCounters:     k.GetUserCounters(args.Credentials.RealKUID),
-		Origin:           args.Origin,
-		Personality:      linux.PER_LINUX,
+		Kernel:            k,
+		ThreadGroup:       tg,
+		TaskImage:         image,
+		FSContext:         fsContext,
+		FDTable:           args.FDTable,
+		Credentials:       newCreds,
+		NoNewPrivs:        args.NoNewPrivs,
+		NetworkNamespace:  k.RootNetworkNamespace(),
+		AllowedCPUMask:    sched.NewFullCPUSet(k.applicationCores),
+		UTSNamespace:      args.UTSNamespace,
+		IPCNamespace:      args.IPCNamespace,
+		CgroupNamespace:   cgroupns,
+		MountNamespace:    mntns,
+		ContainerID:       args.ContainerID,
+		ContainerCPUOwner: owner,
+		InitialCgroups:    args.InitialCgroups,
+		InitialCgroupV2:   args.InitialCgroupV2,
+		UserCounters:      k.GetUserCounters(args.Credentials.RealKUID),
+		Origin:            args.Origin,
+		Personality:       linux.PER_LINUX,
 		// A task with no parent starts out with no session keyring.
 		SessionKeyring: nil,
 	}
@@ -1641,6 +1665,12 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 	t, err := k.tasks.NewTask(ctx, config)
 	if err != nil {
 		return nil, 0, err
+	}
+	if f := args.InitialSyscallFilter; f != nil {
+		// Fresh tasks have no inherited filter and no sibling threads.
+		seccomp := &taskSeccomp{filters: []SyscallFilter{*f}}
+		seccomp.populateCache(t)
+		t.seccomp.Store(seccomp)
 	}
 	args.StartupTimeline.Reached("init task created")
 	t.traceExecEvent(image) // Simulate exec for tracing.
@@ -1664,6 +1694,9 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 	// A namespace with a reserved init TID never gets a global init.
 	if k.globalInit == nil && !k.tasks.Root.noInit {
 		k.globalInit = tg
+	}
+	if args.Start {
+		k.StartProcess(tg)
 	}
 	return tg, tgid, nil
 }
@@ -2107,6 +2140,16 @@ func (k *Kernel) HasNonExitingContainerTasks(cid string) bool {
 // SendContainerSignal sends the given signal to all processes inside the
 // namespace that match the given container ID.
 func (k *Kernel) SendContainerSignal(cid string, info *linux.SignalInfo) error {
+	return k.sendContainerSignal(cid, info, false)
+}
+
+// KillContainerTasks records deliberate cleanup only when its SIGKILL first
+// commits a still-running group to exit. Prior exit causes remain intact.
+func (k *Kernel) KillContainerTasks(cid string) error {
+	return k.sendContainerSignal(cid, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}, true)
+}
+
+func (k *Kernel) sendContainerSignal(cid string, info *linux.SignalInfo, teardown bool) error {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 	k.tasks.mu.RLock()
@@ -2116,9 +2159,12 @@ func (k *Kernel) SendContainerSignal(cid string, info *linux.SignalInfo) error {
 	for tg := range k.tasks.Root.tgids {
 		if tg.leader.ContainerID() == cid {
 			tg.signalHandlers.mu.Lock()
+			firstExit := teardown && !tg.exiting && tg.anyNonExitingTaskLocked() != nil
 			infoCopy := *info
 			if err := tg.leader.sendForcedSignalLocked(&infoCopy, true /*group*/); err != nil {
 				lastErr = err
+			} else if firstExit && tg.exiting && tg.exitStatus == linux.WaitStatusTerminationSignal(linux.SIGKILL) {
+				tg.killedByContainerTeardown = true
 			}
 			tg.signalHandlers.mu.Unlock()
 		}
@@ -2813,6 +2859,12 @@ func (k *Kernel) RegisterContainerName(cid, containerName string) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 	k.containerNames[cid] = containerName
+	k.containerCPUMu.Lock()
+	k.registerContainerCPUOwnerLocked(cid)
+	// A Created owner retains its identity when its first task starts, but
+	// a host observation taken before that transition must be retried.
+	k.containerCPU.generation++
+	k.containerCPUMu.Unlock()
 }
 
 // RegisterContainerCgroup reserves a guest cgroup directory so that a new
@@ -2820,10 +2872,14 @@ func (k *Kernel) RegisterContainerName(cid, containerName string) {
 func (k *Kernel) RegisterContainerCgroup(cid string) error {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
-	for owner, id := range k.containerCgroupIDs {
-		if id == cid && owner != cid {
-			return fmt.Errorf("guest cgroup %q belongs to container %q", cid, owner)
+	if k.containerCgroupOwners == nil {
+		k.containerCgroupOwners = make(map[string]string, len(k.containerCgroupIDs))
+		for owner, id := range k.containerCgroupIDs {
+			k.containerCgroupOwners[id] = owner
 		}
+	}
+	if owner, ok := k.containerCgroupOwners[cid]; ok && owner != cid {
+		return fmt.Errorf("guest cgroup %q belongs to container %q", cid, owner)
 	}
 	if id, ok := k.containerCgroupIDs[cid]; ok && id != cid {
 		return fmt.Errorf("container %q already owns guest cgroup %q", cid, id)
@@ -2832,6 +2888,7 @@ func (k *Kernel) RegisterContainerCgroup(cid string) error {
 		k.containerCgroupIDs = make(map[string]string)
 	}
 	k.containerCgroupIDs[cid] = cid
+	k.containerCgroupOwners[cid] = cid
 	return nil
 }
 
@@ -2848,33 +2905,54 @@ func (k *Kernel) ContainerCgroupID(cid string) (string, bool) {
 func (k *Kernel) UnregisterContainerCgroup(cid string) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
+	if id, ok := k.containerCgroupIDs[cid]; ok {
+		delete(k.containerCgroupOwners, id)
+	}
 	delete(k.containerCgroupIDs, cid)
 }
 
 // RestoreContainerMapping remaps old container IDs to new ones after a restore.
 // containerIDs maps "name -> new container ID". Note that container names remain
 // constant between restore sessions.
-func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) {
+func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) error {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 	k.containerCPUMu.Lock()
+	if err := k.validateContainerMappingLocked(containerIDs); err != nil {
+		k.containerCPUMu.Unlock()
+		return err
+	}
+	// Reaped containers can be omitted when restore spec validation is relaxed.
+	// Retire their history before another name can use the same runtime CID.
+	for id := range k.containerCPU.owners {
+		name, known := k.containerNames[id]
+		if _, present := containerIDs[name]; !known || !present {
+			k.retireContainerCPULocked(id)
+		}
+	}
+	for id := range k.containerCPU.lifetime {
+		name, known := k.containerNames[id]
+		if _, present := containerIDs[name]; !known || !present {
+			k.retireContainerCPULocked(id)
+		}
+	}
+	for id := range k.containerCPU.allocated {
+		name, known := k.containerNames[id]
+		if _, present := containerIDs[name]; !known || !present {
+			k.retireContainerCPULocked(id)
+		}
+	}
+	newOwners := make(map[string]*ContainerCPUOwner, len(k.containerCPU.owners))
+	for id, owner := range k.containerCPU.owners {
+		if newID, ok := containerIDs[k.containerNames[id]]; ok {
+			newOwners[newID] = owner
+		}
+	}
+	k.containerCPU.owners = newOwners
+	k.containerCPU.generation++
 	k.containerCPU.lifetime = remapContainerCPUValues(k.containerCPU.lifetime, k.containerNames, containerIDs)
 	k.containerCPU.guestPrev = remapContainerCPUValues(k.containerCPU.guestPrev, k.containerNames, containerIDs)
-	k.containerCPU.cgroupPrev = remapContainerCPUValues(k.containerCPU.cgroupPrev, k.containerNames, containerIDs)
 	k.containerCPU.allocated = remapContainerCPUValues(k.containerCPU.allocated, k.containerNames, containerIDs)
-	if len(k.containerCPU.taskOnly) != 0 {
-		taskOnly := make(map[string]bool, len(k.containerCPU.taskOnly))
-		for oldID := range k.containerCPU.taskOnly {
-			newID := oldID
-			if name, ok := k.containerNames[oldID]; ok {
-				if id, ok := containerIDs[name]; ok {
-					newID = id
-				}
-			}
-			taskOnly[newID] = true
-		}
-		k.containerCPU.taskOnly = taskOnly
-	}
 	k.containerCPUMu.Unlock()
 
 	newCgroupIDs := make(map[string]string, len(k.containerCgroupIDs))
@@ -2886,6 +2964,7 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) {
 		}
 	}
 	k.containerCgroupIDs = newCgroupIDs
+	k.containerCgroupOwners = nil
 
 	newContainerEnvs := make(map[string][]string, len(k.containerEnvs))
 	for oldCID, env := range k.containerEnvs {
@@ -2902,6 +2981,7 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) {
 	for name, cid := range containerIDs {
 		k.containerNames[cid] = name
 	}
+	return nil
 }
 
 // ContainerName returns the container name for a given container ID.

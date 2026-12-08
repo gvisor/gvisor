@@ -128,13 +128,15 @@ func Boot() (*kernel.Kernel, error) {
 	return k, nil
 }
 
-// CreateTask creates a new bare bones task for tests.
+// CreateTask creates a new bare bones task for tests. Configure callbacks may
+// change scalar or borrowed fields; ownership of reference-bearing fields must
+// continue to follow TaskConfig's requirements.
 //
 // Preconditions: tc must belong to the Kernel in ctx.
 //
 // +checklocksexclude:tc.pidns.owner.mu
 // +checklocksexclude:tc.signalHandlers.mu
-func CreateTask(ctx context.Context, name string, tc *kernel.ThreadGroup, mntns *vfs.MountNamespace, root, cwd vfs.VirtualDentry) (*kernel.Task, error) {
+func CreateTask(ctx context.Context, name string, tc *kernel.ThreadGroup, mntns *vfs.MountNamespace, root, cwd vfs.VirtualDentry, configure ...func(*kernel.TaskConfig)) (*kernel.Task, error) {
 	k := kernel.KernelFromContext(ctx)
 	if k == nil {
 		return nil, fmt.Errorf("cannot find kernel from context")
@@ -169,6 +171,9 @@ func CreateTask(ctx context.Context, name string, tc *kernel.ThreadGroup, mntns 
 	config.NetworkNamespace.IncRef()
 	config.CgroupNamespace.IncRef()
 	config.Credentials.UserNamespace.IncRef()
+	for _, apply := range configure {
+		apply(config)
+	}
 	t, err := k.TaskSet().NewTask(ctx, config)
 	if err != nil {
 		config.ThreadGroup.Release(ctx)

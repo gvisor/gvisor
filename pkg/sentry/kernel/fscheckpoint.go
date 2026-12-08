@@ -61,6 +61,10 @@ type FSSaveBundle struct {
 	// Paths is the list of paths inside the containers to save.
 	// If empty, defaults to a single path "/" for all containers.
 	Paths []checkpoint.ResourceID
+
+	// abortBeforeWrite is set if the async page saver fails to start.
+	// Close then releases the buffered outputs without finalizing them.
+	abortBeforeWrite bool
 }
 
 // Close closes all files in opts and sets their references to nil.
@@ -79,22 +83,32 @@ func (opts *FSSaveOpts) Close() error {
 func (bundle *FSSaveBundle) Close() error {
 	var err error
 	if bundle.ManifestFile != nil {
-		err = errors.Join(err, bundle.ManifestFile.Close())
+		err = errors.Join(err, bundle.closeOutput(bundle.ManifestFile))
 		bundle.ManifestFile = nil
 	}
 	if bundle.MultiTarFile != nil {
-		err = errors.Join(err, bundle.MultiTarFile.Close())
+		err = errors.Join(err, bundle.closeOutput(bundle.MultiTarFile))
 		bundle.MultiTarFile = nil
 	}
 	if bundle.PagesMetadataFile != nil {
-		err = errors.Join(err, bundle.PagesMetadataFile.Close())
+		err = errors.Join(err, bundle.closeOutput(bundle.PagesMetadataFile))
 		bundle.PagesMetadataFile = nil
 	}
 	if bundle.PagesFile != nil {
 		err = errors.Join(err, bundle.PagesFile.Close())
 		bundle.PagesFile = nil
 	}
+	bundle.abortBeforeWrite = false
 	return err
+}
+
+func (bundle *FSSaveBundle) closeOutput(w io.WriteCloser) error {
+	if bundle.abortBeforeWrite {
+		if a, ok := w.(interface{ AbortBeforeWrite() error }); ok {
+			return a.AbortBeforeWrite()
+		}
+	}
+	return w.Close()
 }
 
 // FSSave collects a filesystem checkpoint as specified by the fscheckpoint
@@ -110,7 +124,9 @@ func (k *Kernel) FSSave(ctx context.Context, opts *FSSaveOpts) (err error) {
 	}
 	defer func() {
 		if err != nil {
-			_ = opts.Close()
+			if closeErr := opts.Close(); closeErr != nil {
+				log.Infof("Closing failed filesystem checkpoint outputs: %v", closeErr)
+			}
 		}
 		k.SignalAllFSSaveWaiters(err)
 	}()
@@ -192,6 +208,7 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 	})
 	bundle.PagesFile = nil
 	if err != nil {
+		bundle.abortBeforeWrite = true
 		return fmt.Errorf("failed to start async page saving: %w", err)
 	}
 	asyncPageSaveCleanup := cleanup.Make(func() {

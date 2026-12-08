@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"context"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
@@ -26,6 +27,12 @@ func (k *Kernel) afterLoad(_ context.Context) {
 	defer k.containerCPUMu.Unlock()
 	// A restored sandbox starts a new host observation epoch. Preserve
 	// allocations, but establish a new host baseline on its first event.
+	k.containerCPU.observationID = ""
+	k.containerCPU.lastIssuedAt = 0
+	k.containerCPU.lastEndpointAged = false
+	k.containerCPU.observationStart = time.Time{}
+	k.containerCPU.hostObserved = 0
+	k.containerCPU.hostSampleTime = time.Time{}
 	k.containerCPU.hostSeen = false
 	k.containerCPU.epochReset = true
 }

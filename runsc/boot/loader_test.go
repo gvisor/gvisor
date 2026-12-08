@@ -100,6 +100,10 @@ func testSpec() *specs.Spec {
 // sandbox side of the connection, and a function that when called will stop the
 // gofer.
 func startGofer(root string, conf *config.Config) (int, func(), error) {
+	return startGoferWithReadOnly(root, conf, true)
+}
+
+func startGoferWithReadOnly(root string, conf *config.Config, readOnly bool) (int, func(), error) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return 0, nil, err
@@ -118,7 +122,7 @@ func startGofer(root string, conf *config.Config) (int, func(), error) {
 		HostFifo:           conf.HostFifo,
 		DonateMountPointFD: conf.DirectFS,
 	})
-	c, err := server.CreateConnection(socket, root, fsgofer.ConnectionOpts(true), connImpl)
+	c, err := server.CreateConnection(socket, root, fsgofer.ConnectionOpts(readOnly), connImpl)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -136,7 +140,7 @@ func startGofer(root string, conf *config.Config) (int, func(), error) {
 
 // createLoader creates a Loader for spec. The root and each bind mount of
 // spec get a gofer.
-func createLoader(conf *config.Config, spec *specs.Spec) (*Loader, func(), error) {
+func createLoader(conf *config.Config, spec *specs.Spec, writableGoferRoots ...string) (*Loader, func(), error) {
 	sock := fmt.Sprintf("\x00loader-test.%010d", rand.Int())
 	fd, err := server.CreateSocket(sock)
 	if err != nil {
@@ -158,7 +162,14 @@ func createLoader(conf *config.Config, spec *specs.Spec) (*Loader, func(), error
 		}
 	}
 	for _, goferRoot := range goferRoots {
-		sandEnd, stopGofer, err := startGofer(goferRoot, conf)
+		readOnly := true
+		for _, writableRoot := range writableGoferRoots {
+			if goferRoot == writableRoot {
+				readOnly = false
+				break
+			}
+		}
+		sandEnd, stopGofer, err := startGoferWithReadOnly(goferRoot, conf, readOnly)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to start gofer for %q: %w", goferRoot, err)
 		}
@@ -2889,5 +2900,38 @@ func TestGoferMonitorSkipsReusedContainer(t *testing.T) {
 	}
 	if !l.k.HasNonExitingContainerTasks("foo") {
 		t.Fatal("replacement stopped after the old gofer disconnected")
+	}
+}
+
+func TestTerminalStartClosesFDOnInvalidOCIFilter(t *testing.T) {
+	conf := testConfig()
+	conf.OCISeccomp = true
+	l, cleanup, err := createLoader(conf, testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer l.Destroy()
+	console, err := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tty := fd.New(console)
+	defer tty.Close()
+	if err := l.createSubcontainer("invalid-filter", tty); err != nil {
+		t.Fatal(err)
+	}
+	spec := testSpec()
+	spec.Process.Terminal = true
+	spec.Linux = &specs.Linux{Seccomp: &specs.LinuxSeccomp{DefaultAction: "SCMP_ACT_BOGUS"}}
+	err = l.startSubcontainer(spec, conf, "invalid-filter", nil, nil, nil, nil, []specutils.GoferMountConf{{Lower: specutils.Lisafs}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "building seccomp filter") {
+		t.Fatalf("start returned %v, want invalid seccomp filter", err)
+	}
+	if tty.FD() != -1 {
+		t.Fatalf("failed start retained terminal ownership: %d", tty.FD())
+	}
+	if _, err := unix.FcntlInt(uintptr(console), unix.F_GETFD, 0); err != unix.EBADF {
+		t.Fatalf("donated console still open after failed start: %v", err)
 	}
 }

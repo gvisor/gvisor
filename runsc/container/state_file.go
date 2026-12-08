@@ -93,14 +93,22 @@ func Load(rootDir string, id FullID, opts LoadOpts) (*Container, error) {
 	}
 
 	if !opts.SkipCheck {
-		// If the status is "Running" or "Created", check that the sandbox/container
-		// is still running, setting it to Stopped if not.
+		// Reconcile runtime state without losing an operator-owned pause.
 		//
 		// This is inherently racy.
 		switch c.Status {
 		case Created, Running:
 			if err := c.CheckStopped(); err != nil {
 				return nil, fmt.Errorf("checking if container is stopped: %w", err)
+			}
+		case Paused:
+			// Init exit does not release the sandbox-wide operator stop.
+			running, err := c.IsSandboxRunning()
+			if err != nil {
+				return nil, fmt.Errorf("checking if paused sandbox is running: %w", err)
+			}
+			if !running {
+				c.changeStatus(Stopped)
 			}
 		}
 	}
@@ -487,6 +495,11 @@ func (s *StateFile) Destroy() error {
 	}
 	if err := os.Remove(s.lockPath()); err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	if s.ID.ContainerID == s.ID.SandboxID {
+		if err := os.Remove(buildPath(s.RootDir, s.ID, "checkpoint-lock")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }

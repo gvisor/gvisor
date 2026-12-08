@@ -18,8 +18,9 @@ To checkpoint the container, the `--image-path` flag must be provided. This is
 the directory path within which the checkpoint related files will be created.
 All necessary directories will be created if they do not yet exist.
 
-> Note: Two checkpoints cannot be saved to the same directory; every image-path
-> provided must be unique.
+> Note: Two completed checkpoints cannot be saved to the same directory. A
+> request rejected because another checkpoint is busy removes its unused output
+> files, so it can be retried with the same image path.
 
 ```bash
 runsc checkpoint --image-path=<path> <container id>
@@ -49,6 +50,13 @@ runsc restore --image-path=<path> <container id>
 
 > Note: All top-level runsc flags needed when calling run must be provided to
 > `restore`.
+
+Resume a paused sandbox before deleting one of its subcontainers. Deletion
+while paused is rejected and retains the container metadata for that retry.
+This guarantee requires both the `runsc` command and the sandbox to include this
+behavior. Do not manage a newer sandbox with an older `runsc`: the older command
+can remove metadata after the sandbox rejects deletion, leaving a live container
+without its control metadata.
 
 ## Optimizations
 
@@ -332,8 +340,17 @@ following protocol:
 2.  **Write** `1` (or `1\n`, so `echo 1` works) to trigger a checkpoint. Writing
     requires `dev.gvisor.internal.checkpoint.enable=true`. Writing is optional —
     a process can simply read the file to passively wait for a checkpoint
-    triggered by some other process. Triggering a second save by writing to the
-    same file will fail with `ENXIO`.
+    triggered by some other process. A write returns `EBUSY` while a checkpoint,
+    post phase, or restore holds admission; it does not consume the configured
+    output files, so the workload can retry after that operation completes.
+    Preparation failures and participant changes detected before output
+    initialization retain the configured files for a later retry. The one-shot
+    files are consumed when snapshot output initialization begins, including when
+    initialization, subsequent participant validation, or serialization fails.
+    Otherwise, `ENXIO` means no output files were configured or those files were
+    already consumed.
+    A file opened to wait for another operation keeps that result; open a new
+    file to wait for a later retry.
 3.  **Read** the file. The read blocks until the checkpoint completes and then
     returns one of the following lines:
     -   `resume` — the checkpoint completed and the original workload has

@@ -232,8 +232,9 @@ func (tg *ThreadGroup) JoinedChildCPUStats() usage.CPUStats {
 func (k *Kernel) runCPUClockTicker() {
 	// Storage reused between iterations of the main loop:
 	var (
-		allTasks []*Task
-		incTasks = make([]*Task, k.applicationCores)
+		allTasks      []*Task
+		incTasks      = make([]*Task, k.applicationCores)
+		chargedStates = make([]TaskGoroutineState, k.applicationCores)
 	)
 	concurrencyCount := k.ConcurrencyCount()
 
@@ -314,27 +315,34 @@ func (k *Kernel) runCPUClockTicker() {
 		// These mirror the per-task appCPUClock and appSysCPUClock increments
 		// below and feed the kernel-wide CPU time accumulators.
 		var userTickInc, userSysTickInc int64
+		numChargedTasks := 0
 		k.containerCPUMu.Lock()
 		for _, t := range incTasks[:numIncTasks] {
-			switch t.TaskGoroutineState() {
-			case TaskGoroutineRunningApp:
-				t.appCPUClock.Add(linux.ClockTick)
-				t.tg.appCPUClockLast.Store(t)
-				t.tg.appCPUClock.Add(linux.ClockTick)
+			state := t.TaskGoroutineState()
+			if !k.accountTaskCPU(t, state) {
+				continue
+			}
+			incTasks[numChargedTasks] = t
+			chargedStates[numChargedTasks] = state
+			numChargedTasks++
+			userSysTickInc++
+			if state == TaskGoroutineRunningApp {
 				userTickInc++
-				if preempt {
-					t.p.Preempt()
-				}
-				fallthrough
-			case TaskGoroutineRunningSys:
-				t.appSysCPUClock.Add(linux.ClockTick)
-				t.tg.appSysCPUClockLast.Store(t)
-				t.tg.appSysCPUClock.Add(linux.ClockTick)
-				k.accountTaskContainerCPU(t)
-				userSysTickInc++
 			}
 		}
 		k.containerCPUMu.Unlock()
+		numPreemptTasks := 0
+		for i, t := range incTasks[:numChargedTasks] {
+			state := chargedStates[i]
+			t.accountPhysicalCPU(state)
+			if state == TaskGoroutineRunningApp && preempt {
+				incTasks[numPreemptTasks] = t
+				numPreemptTasks++
+			}
+		}
+		for _, t := range incTasks[:numPreemptTasks] {
+			t.p.Preempt()
+		}
 		if userTickInc != 0 {
 			k.userCPUClock.Add(userTickInc * linux.ClockTick.Nanoseconds())
 		}
@@ -556,4 +564,27 @@ func (t *Task) SetNumaPolicy(policy linux.NumaPolicy, nodeMask uint64) {
 	defer t.mu.Unlock()
 	t.numaPolicy = policy
 	t.numaNodeMask = nodeMask
+}
+
+// accountTaskCPU fixes eligibility and logical charge before physical clocks
+// advance. A stale ticker task cannot recreate a retired owner.
+// +checklocks:k.containerCPUMu
+func (k *Kernel) accountTaskCPU(t *Task, state TaskGoroutineState) bool {
+	if state != TaskGoroutineRunningApp && state != TaskGoroutineRunningSys {
+		return false
+	}
+	return k.accountTaskContainerCPU(t)
+}
+
+// accountPhysicalCPU advances only a previously accepted task. Timer listeners
+// can take signal locks and must run outside the shared accounting mutex.
+func (t *Task) accountPhysicalCPU(state TaskGoroutineState) {
+	if state == TaskGoroutineRunningApp {
+		t.appCPUClock.Add(linux.ClockTick)
+		t.tg.appCPUClockLast.Store(t)
+		t.tg.appCPUClock.Add(linux.ClockTick)
+	}
+	t.appSysCPUClock.Add(linux.ClockTick)
+	t.tg.appSysCPUClockLast.Store(t)
+	t.tg.appSysCPUClock.Add(linux.ClockTick)
 }

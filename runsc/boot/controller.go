@@ -98,7 +98,11 @@ func (c *controller) registerHandlers() {
 		Kernel:             l.k,
 		CheckDirectFSMount: l.checkDirectFSMount,
 	})
-	c.srv.Register(&control.Lifecycle{Kernel: l.k})
+	c.srv.Register(&control.Lifecycle{
+		Kernel:     l.k,
+		PauseFunc:  func() error { return c.manager.Pause(nil, nil) },
+		ResumeFunc: func() error { return c.manager.Resume(nil, nil) },
+	})
 	c.srv.Register(&control.Logging{})
 	c.srv.Register(&control.Proc{Kernel: l.k})
 	c.srv.Register(&control.Usage{Kernel: l.k})
@@ -328,6 +332,17 @@ func (cm *containerManager) DestroySubcontainer(cid *string, _ *struct{}) error 
 	return cm.l.destroySubcontainer(*cid)
 }
 
+// DestroySubcontainerV2 distinguishes a retryable pause from cleanup failure,
+// so clients retain metadata needed to resume the sandbox.
+func (cm *containerManager) DestroySubcontainerV2(cid *string, reply *sentryapi.DestroySubcontainerResult) error {
+	err := cm.l.destroySubcontainer(*cid)
+	if errors.Is(err, errDestroyWhilePaused) {
+		reply.ResumeRequired = true
+		return nil
+	}
+	return err
+}
+
 // ExecuteAsync starts running a command on a created or running sandbox. It
 // returns the PID of the new process.
 func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) error {
@@ -339,6 +354,22 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 	}
 	*pid = int32(tgid)
 	return nil
+}
+
+// CheckpointV2 retains the final donated host lease while snapshot work runs,
+// including after the requesting client disconnects.
+func (cm *containerManager) CheckpointV2(o *controlapi.SaveOpts, result *struct{}) error {
+	return withHostCheckpointLease(&o.FilePayload, func() error { return cm.Checkpoint(o, result) })
+}
+
+func withHostCheckpointLease(payload *urpc.FilePayload, checkpoint func() error) error {
+	if len(payload.Files) < 2 || payload.Files[len(payload.Files)-1] == nil {
+		return fmt.Errorf("missing host checkpoint lease")
+	}
+	lease := payload.Files[len(payload.Files)-1]
+	payload.Files = payload.Files[:len(payload.Files)-1]
+	defer lease.Close()
+	return checkpoint()
 }
 
 // Checkpoint pauses a sandbox and saves its state.
@@ -711,14 +742,52 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 
 // Pause pauses all tasks, blocking until they are stopped.
 func (cm *containerManager) Pause(_, _ *struct{}) error {
-	cm.l.k.Pause()
+	l := cm.l
+	l.eventMu.RLock()
+	defer l.eventMu.RUnlock()
+	l.pauseMu.Lock()
+	defer l.pauseMu.Unlock()
+	if l.checkpointHelpersActive {
+		return fmt.Errorf("checkpoint helper is running; retry pause after checkpoint completes")
+	}
+	if l.activeDestroys != 0 {
+		return fmt.Errorf("container deletion is in progress; retry pause after deletion completes")
+	}
+	l.k.Pause()
+	l.operatorPauses = append(l.operatorPauses, &operatorPause{active: true})
+	l.notifyPauseChangedLocked()
 	return nil
 }
 
-// Resume resumes all tasks.
+// Resume releases only an operator-owned stop. A single worker owns any
+// pending post phase; waiting here cannot invoke the same hook twice.
 func (cm *containerManager) Resume(_, _ *struct{}) error {
-	cm.l.k.Unpause()
-	return control.PostResume(cm.l.k, nil)
+	l := cm.l
+	l.eventMu.RLock()
+	defer l.eventMu.RUnlock()
+	l.pauseMu.Lock()
+	if n := len(l.operatorPauses); n != 0 {
+		stop := l.operatorPauses[n-1]
+		l.operatorPauses = l.operatorPauses[:n-1]
+		stop.active = false
+		if !stop.suspended {
+			l.k.Unpause()
+		}
+		l.notifyPauseChangedLocked()
+	}
+	phase := l.pendingPost
+	for phase != nil && len(l.operatorPauses) == 0 {
+		changed := l.pauseChangedLocked()
+		l.pauseMu.Unlock()
+		select {
+		case <-phase.done:
+			return phase.err
+		case <-changed:
+		}
+		l.pauseMu.Lock()
+	}
+	l.pauseMu.Unlock()
+	return nil
 }
 
 // Wait waits for the init process in the given container.
@@ -956,11 +1025,18 @@ func (cm *containerManager) ContainerRuntimeState(cid *string, state *sentryapi.
 // +checklocksexclude:cm.l.k.fsSaveMu
 func (cm *containerManager) FSSave(args *sentryapi.FSSaveArgs, _ *struct{}) error {
 	log.Debugf("containerManager.FSSave")
+	unlock, err := cm.l.admitCheckpoint(false /* guest */)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	kopts, err := convertToKernelFSSaveOpts(args)
 	if err != nil {
 		cm.l.k.SignalAllFSSaveWaiters(err)
 		return err
 	}
+	cm.l.saveMu.Lock()
+	defer cm.l.saveMu.Unlock()
 	defer cm.l.stopIfKilled()
 	return cm.l.k.FSSave(cm.l.k.SupervisorContext(), &kopts)
 }

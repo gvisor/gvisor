@@ -40,6 +40,8 @@ func TestCPUUsageV2(t *testing.T) {
 	}{
 		{name: "nanoseconds", stat: "user_usec 3\nusage_usec 7\nsystem_usec 4\n", want: 7000},
 		{name: "zero", stat: "usage_usec 0\n"},
+		{name: "maximum nanoseconds", stat: "usage_usec 18446744073709551\n", want: 18446744073709551000},
+		{name: "overflow", stat: "usage_usec 18446744073709552\n", wantErr: true},
 		{name: "missing", stat: "user_usec 3\nsystem_usec 4\n", wantErr: true},
 		{name: "empty", wantErr: true},
 		{name: "invalid", stat: "usage_usec invalid\n", wantErr: true},

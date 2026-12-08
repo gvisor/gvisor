@@ -385,6 +385,9 @@ func (c *cgroupV2) CPUUsage() (uint64, error) {
 			return 0, err
 		}
 		if key == "usage_usec" {
+			if value > math.MaxUint64/1000 {
+				return 0, fmt.Errorf("%w: usage_usec overflows nanoseconds", ErrInvalidFormat)
+			}
 			return value * 1000, nil
 		}
 	}

@@ -1006,22 +1006,116 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 // Event retrieves stats about the sandbox such as memory and CPU utilization.
 func (s *Sandbox) Event(cid string) (*sentryapi.EventOut, error) {
 	log.Debugf("Getting events for container %q in sandbox %q", cid, s.ID)
-	args := sentryapi.EventArgs{CID: cid, HostConfigured: s.CgroupJSON.Cgroup != nil}
-	if args.HostConfigured {
-		if cgroup, err := s.NewCGroup(); err != nil {
-			log.Warningf("events: failed to find configured sandbox cgroup: %v", err)
-		} else if usage, err := cgroup.CPUUsage(); err != nil {
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return s.eventWithCall(cid, conn.Call)
+}
+
+// eventWithCall keeps negotiation and bounded re-observation on one connection.
+func (s *Sandbox) eventWithCall(cid string, call func(string, any, any) error) (*sentryapi.EventOut, error) {
+	legacy := func() (*sentryapi.EventOut, error) {
+		var out sentryapi.EventOut
+		if err := call(sentryapi.ContMgrEvent, &cid, &out); err != nil {
+			return nil, fmt.Errorf("retrieving legacy event data from sandbox: %w", err)
+		}
+		s.populateLegacyEventCPU(cid, &out)
+		return &out, nil
+	}
+	var out sentryapi.EventOut
+	var requested sentryapi.CPUObservation
+	for attempt := 0; attempt < 2; attempt++ {
+		var observation sentryapi.CPUObservation
+		if cgroup.CPUAccountingAvailable(s.CgroupJSON.Cgroup) {
+			if err := call(sentryapi.ContMgrPrepareEvent, &cid, &observation); err != nil {
+				// Package upgrades leave running Sentries on their original binary.
+				if controlMethodUnavailable(err) {
+					return legacy()
+				}
+				return nil, fmt.Errorf("preparing host CPU observation: %w", err)
+			}
+			if attempt == 0 {
+				requested = observation
+			} else if observation.EpochID != requested.EpochID || observation.OwnerID != requested.OwnerID {
+				return nil, fmt.Errorf("container %q was replaced during Event", cid)
+			}
+		}
+		args := s.eventArgs(cid)
+		args.RetryIfStale = attempt == 0
+		args.Observation = observation
+		out = sentryapi.EventOut{}
+		if err := call(sentryapi.ContMgrEventV2, &args, &out); err != nil {
+			if controlMethodUnavailable(err) {
+				return legacy()
+			}
+			return nil, fmt.Errorf("retrieving event data from sandbox: %w", err)
+		}
+		if !out.CPUObservationStale {
+			break
+		}
+	}
+	// Repeated lifecycle churn returns the last allocated total without
+	// consuming the open host or guest interval. A later Event can retry.
+	return &out, nil
+}
+
+func controlMethodUnavailable(err error) bool {
+	var remote urpc.RemoteError
+	return errors.As(err, &remote) && remote.Message == urpc.ErrUnknownMethod.Error()
+}
+
+// populateLegacyEventCPU preserves client-side estimation for old Sentries.
+// Its host read follows the legacy RPC, independently of the V2 host sample.
+func (s *Sandbox) populateLegacyEventCPU(cid string, event *sentryapi.EventOut) {
+	var host uint64
+	valid := false
+	if len(event.ContainerUsage) != 0 {
+		if cg, err := s.NewCGroup(); err != nil || cg == nil {
+			log.Warningf("events: no cgroups")
+		} else if usage, err := cg.CPUUsage(); err != nil || usage == 0 {
+			log.Warningf("events: failed when getting cgroup CPU usage for container: usage=%d, err: %v", usage, err)
+		} else {
+			host, valid = usage, true
+		}
+	}
+	event.Event.Data.CPU.Usage.Total = legacyEventCPUUsage(cid, event.ContainerUsage, host, valid)
+}
+
+func legacyEventCPUUsage(cid string, usage map[string]uint64, host uint64, valid bool) uint64 {
+	if len(usage) == 0 {
+		return 0
+	}
+	own := usage[cid]
+	if !valid || host == 0 {
+		return own
+	}
+	var total uint64
+	for _, value := range usage {
+		total += value
+	}
+	if total == 0 {
+		total = host
+		own = host / uint64(len(usage))
+	}
+	// Retain the legacy floating-point scale only on the compatibility path.
+	return uint64(float64(own) * (float64(host) / float64(total)))
+}
+
+func (s *Sandbox) eventArgs(cid string) sentryapi.EventArgs {
+	args := sentryapi.EventArgs{CID: cid, HostConfigured: cgroup.CPUAccountingAvailable(s.CgroupJSON.Cgroup)}
+	if cg := s.CgroupJSON.Cgroup; args.HostConfigured {
+		// The configured group is the scope that runsc actually joined.
+		// A PID-derived parent can include unrelated sibling CPU on v2.
+		if usage, err := cg.CPUUsage(); err != nil {
 			log.Warningf("events: failed to read configured sandbox cgroup CPU usage: %v", err)
 		} else {
 			args.HostCPU = usage
 			args.HostValid = true
 		}
 	}
-	var e sentryapi.EventOut
-	if err := s.call(sentryapi.ContMgrEvent, &args, &e); err != nil {
-		return nil, fmt.Errorf("retrieving event data from sandbox: %w", err)
-	}
-	return &e, nil
+	return args
 }
 
 // PortForward starts port forwarding to the sandbox.
@@ -2292,6 +2386,15 @@ type CheckpointOpts struct {
 // The statefile will be written to f.
 func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, opts CheckpointOpts) error {
 	log.Debugf("Checkpoint sandbox %q, imagePath %q, opts %+v", s.ID, imagePath, opts)
+	rootDir := s.rootDir
+	if conf != nil {
+		rootDir = conf.RootDir
+	}
+	lease, err := s.AcquireCheckpointLease(rootDir, false)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
 
 	bundles, err := fscheckpoint.ParseBundlesWithDefaultPrefix(opts.SplitFSCheckpointPaths, checkpointfiles.FSCheckpointDir)
 	if err != nil {
@@ -2328,14 +2431,16 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 	}
 	defer opt.FilePayload.Close()
-	if err := s.setCheckpointOptsFiles(conf, imagePath, opts, bundles, &opt); err != nil {
+	outputs, err := s.setCheckpointOptsFiles(conf, imagePath, opts, bundles, &opt)
+	if err != nil {
 		return err
 	}
-
+	defer outputs.close()
 	if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
 		log.Warningf("PERF: [Lifecycle CPU] Checkpoint will run under the application CPU limit: %v. This slows down gVisor checkpointing speed.", err)
 	}
-	if err := s.call(sentryapi.ContMgrCheckpoint, &opt, nil); err != nil {
+	if err := s.checkpointWithHostLease(&opt, lease, s.call); err != nil {
+		err = cleanupRejectedCheckpoint(err, outputs)
 		// The application may still be running.
 		if err := s.applyAppCPULimit(cpuPhaseLifecycle); err != nil {
 			log.Warningf("[Lifecycle CPU] Cannot restore the application CPU limit after failed checkpoint: %v", err)
@@ -2360,10 +2465,46 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	return nil
 }
 
-func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *controlapi.SaveOpts) error {
+// checkpointWithHostLease donates the same open file description, so an
+// accepted Sentry snapshot retains the lock after a host client exits.
+func (s *Sandbox) checkpointWithHostLease(opts *controlapi.SaveOpts, lease *os.File, call func(string, any, any) error) error {
+	request := *opts
+	request.Files = append(slices.Clone(opts.Files), lease)
+	err := call(sentryapi.ContMgrCheckpointV2, &request, nil)
+	if controlMethodUnavailable(err) {
+		return call(sentryapi.ContMgrCheckpoint, opts, nil)
+	}
+	return err
+}
+
+// checkpointRetryError recognizes only exact remote rejections known to happen
+// before any snapshot output is written. Other failures may have partial output.
+func checkpointRetryError(err error) error {
+	var remote urpc.RemoteError
+	if !errors.As(err, &remote) {
+		return nil
+	}
+	switch remote.Message {
+	case sentryapi.ErrCheckpointBusy.Error():
+		return sentryapi.ErrCheckpointBusy
+	case sentryapi.ErrCheckpointMembershipChanged.Error():
+		return sentryapi.ErrCheckpointMembershipChanged
+	default:
+		return sentryapi.ParseCheckpointRejection(remote.Message)
+	}
+}
+
+func cleanupRejectedCheckpoint(err error, outputs checkpointOutputs) error {
+	if retry := checkpointRetryError(err); retry != nil {
+		return errors.Join(retry, outputs.removeUnused())
+	}
+	return err
+}
+
+func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *controlapi.SaveOpts) (checkpointOutputs, error) {
 	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-writes")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if clientSockFile == nil {
 		return setCheckpointOptsFilesForLocalCheckpoint(conf, imagePath, opts, bundles, opt)
@@ -2372,35 +2513,22 @@ func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, 
 	opt.FilePayload.Files = append(opt.FilePayload.Files, clientSockFile)
 	opt.UseCheckpointGofer = true
 	opt.HavePagesFile = opts.Compression == statefile.CompressionLevelNone
-	return nil
+	return nil, nil
 }
 
-func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *controlapi.SaveOpts) error {
-	files, err := createSaveFiles(imagePath, opts.Direct, opts.Compression)
+func setCheckpointOptsFilesForLocalCheckpoint(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *controlapi.SaveOpts) (checkpointOutputs, error) {
+	specs := []checkpointOutputSpec{{name: checkpointfiles.StateFileName}}
+	if opts.Compression == statefile.CompressionLevelNone {
+		specs = append(specs, checkpointOutputSpec{name: checkpointfiles.PagesMetadataFileName}, checkpointOutputSpec{name: checkpointfiles.PagesFileName, direct: opts.Direct})
+	}
+	specs = append(specs, checkpointFSOutputSpecs(bundles, opts.Direct)...)
+	outputs, err := createCheckpointOutputs(imagePath, specs)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	opt.FilePayload.Files = files
-	opt.HavePagesFile = len(files) > 1
-
-	if len(bundles) > 0 {
-		cleanLocalFiles := cleanup.Make(func() {
-			for _, f := range files {
-				_ = f.Close()
-				_ = os.Remove(f.Name())
-			}
-		})
-		defer cleanLocalFiles.Clean()
-
-		fsFiles, err := createFSCheckpointBundlesLocalFiles(imagePath, bundles, opts.Direct)
-		if err != nil {
-			return fmt.Errorf("creating fs checkpoint files: %w", err)
-		}
-		opt.FilePayload.Files = append(opt.FilePayload.Files, fsFiles...)
-		cleanLocalFiles.Release()
-	}
-
-	return nil
+	opt.FilePayload.Files = outputs.files()
+	opt.HavePagesFile = opts.Compression == statefile.CompressionLevelNone
+	return outputs, nil
 }
 
 // createSaveFiles creates the files used by checkpoint to save the state. They are returned in
@@ -2641,6 +2769,15 @@ type FSSaveOpts struct {
 // FSSave sends the filesystem checkpointing call to the sandbox.
 func (s *Sandbox) FSSave(conf *config.Config, cid string, imagePath string, opts FSSaveOpts) error {
 	log.Debugf("Checkpoint filesystem for sandbox %q, imagePath %q, opts %+v", s.ID, imagePath, opts)
+	rootDir := s.rootDir
+	if conf != nil {
+		rootDir = conf.RootDir
+	}
+	lease, err := s.AcquireCheckpointLease(rootDir, false)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
 
 	bundles, err := fscheckpoint.ParseBundles(opts.Paths)
 	if err != nil {
@@ -2655,11 +2792,13 @@ func (s *Sandbox) FSSave(conf *config.Config, cid string, imagePath string, opts
 		Paths:           bundles,
 	}
 	defer args.FilePayload.Close()
-	if err := s.setFSSaveArgs(conf, imagePath, opts.Direct, bundles, &args); err != nil {
+	outputs, err := s.setFSSaveArgs(conf, imagePath, opts.Direct, bundles, &args)
+	if err != nil {
 		return err
 	}
-
+	defer outputs.close()
 	if err := s.call(sentryapi.ContMgrFSSave, &args, nil); err != nil {
+		err = cleanupRejectedCheckpoint(err, outputs)
 		if args.UseCheckpointGofer {
 			if target := getGCSURIFromImagePath(imagePath); target != "" {
 				return fmt.Errorf("checkpointing filesystem for container %q to %s: %w", cid, target, err)
@@ -2670,14 +2809,14 @@ func (s *Sandbox) FSSave(conf *config.Config, cid string, imagePath string, opts
 	return nil
 }
 
-func (s *Sandbox) setFSSaveArgs(conf *config.Config, imagePath string, direct bool, bundles []fscheckpoint.Bundle, args *sentryapi.FSSaveArgs) error {
+func (s *Sandbox) setFSSaveArgs(conf *config.Config, imagePath string, direct bool, bundles []fscheckpoint.Bundle, args *sentryapi.FSSaveArgs) (checkpointOutputs, error) {
 	// TODO(b/541219576): Support multi-bundle or prefixed filesystem checkpoint with GCS/gofer.
 	if fscheckpoint.HasPrefixes(bundles) && hasGCSOpts(imagePath) {
-		return fmt.Errorf("multi-bundle or prefixed filesystem checkpoint is not supported with GCS/gofer")
+		return nil, fmt.Errorf("multi-bundle or prefixed filesystem checkpoint is not supported with GCS/gofer")
 	}
 	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-fscheckpoint-writes")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if clientSockFile == nil {
 		return setFSSaveArgsForLocalCheckpointFiles(conf, imagePath, direct, bundles, args)
@@ -2685,16 +2824,16 @@ func (s *Sandbox) setFSSaveArgs(conf *config.Config, imagePath string, direct bo
 	log.Infof("Saving filesystem checkpoint to GCS via checkpoint gofer")
 	args.FilePayload.Files = append(args.FilePayload.Files, clientSockFile)
 	args.UseCheckpointGofer = true
-	return nil
+	return nil, nil
 }
 
-func setFSSaveArgsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, bundles []fscheckpoint.Bundle, args *sentryapi.FSSaveArgs) error {
-	files, err := createFSCheckpointBundlesLocalFiles(imagePath, bundles, direct)
+func setFSSaveArgsForLocalCheckpointFiles(conf *config.Config, imagePath string, direct bool, bundles []fscheckpoint.Bundle, args *sentryapi.FSSaveArgs) (checkpointOutputs, error) {
+	outputs, err := createCheckpointOutputs(imagePath, checkpointFSOutputSpecs(bundles, direct))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	args.FilePayload.Files = files
-	return nil
+	args.FilePayload.Files = outputs.files()
+	return outputs, nil
 }
 
 // createFSCheckpointBundlesLocalFiles creates the files of the given
@@ -3190,10 +3329,17 @@ func (s *Sandbox) ChangeLogging(args controlapi.LoggingArgs) error {
 	return nil
 }
 
+// ErrDestroyNeedsResume leaves container metadata intact for an explicit
+// Resume followed by a new deletion attempt.
+var ErrDestroyNeedsResume = errors.New("sandbox is paused; resume it before retrying container deletion")
+
 // DestroyContainer destroys the given container. If it is the root container,
 // then the entire sandbox is destroyed.
 func (s *Sandbox) DestroyContainer(cid string) error {
 	if err := s.destroyContainer(cid); err != nil {
+		if errors.Is(err, ErrDestroyNeedsResume) {
+			return err
+		}
 		// If the sandbox isn't running, the container has already been destroyed,
 		// ignore the error in this case.
 		running, runErr := s.IsRunning()
@@ -3214,8 +3360,20 @@ func (s *Sandbox) destroyContainer(cid string) error {
 	}
 
 	log.Debugf("Destroying container, cid: %s, sandbox: %s", cid, s.ID)
-	if err := s.call(sentryapi.ContMgrDestroySubcontainer, &cid, nil); err != nil {
+	return s.destroySubcontainerWithCall(cid, s.call)
+}
+
+func (s *Sandbox) destroySubcontainerWithCall(cid string, call func(string, any, any) error) error {
+	var reply sentryapi.DestroySubcontainerResult
+	err := call(sentryapi.ContMgrDestroySubcontainerV2, &cid, &reply)
+	if controlMethodUnavailable(err) {
+		err = call(sentryapi.ContMgrDestroySubcontainer, &cid, nil)
+	}
+	if err != nil {
 		return fmt.Errorf("destroying container %q: %w", cid, err)
+	}
+	if reply.ResumeRequired {
+		return ErrDestroyNeedsResume
 	}
 	return nil
 }

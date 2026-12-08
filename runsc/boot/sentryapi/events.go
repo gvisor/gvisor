@@ -31,20 +31,41 @@ type NetworkInterface struct {
 // ContMgrEvent gets stats about the container used by "runsc events".
 const ContMgrEvent = "containerManager.Event"
 
-// EventArgs supplies the host cgroup observation made by the runsc client.
+// ContMgrEventV2 supplies the host observation for interval CPU accounting.
+const ContMgrEventV2 = "containerManager.EventV2"
+
+// ContMgrPrepareEvent fences a subsequent host CPU read against lifecycle changes.
+const ContMgrPrepareEvent = "containerManager.PrepareEvent"
+
+// CPUObservation identifies the kernel and lifecycle before a host counter read.
+type CPUObservation struct {
+	EpochID    string
+	Generation uint64
+	OwnerID    uint64
+	// IssuedAt is monotonic nanoseconds relative to a private Sentry epoch.
+	IssuedAt int64
+}
+
+// EventArgs supplies the host cgroup observation for EventV2.
 type EventArgs struct {
 	CID            string
 	HostCPU        uint64
 	HostValid      bool
 	HostConfigured bool
+	// RetryIfStale permits a CPU-only reply when the caller will retry.
+	RetryIfStale bool
+	Observation  CPUObservation
 }
 
 // EventOut is the return type of the Event command.
 type EventOut struct {
 	Event Event `json:"event"`
 
-	// ContainerUsage maps each container ID to its total CPU usage.
-	ContainerUsage map[string]uint64 `json:"containerUsage"`
+	// ContainerUsage is logical guest CPU in nanoseconds. Legacy clients scale
+	// it; EventV2 reports cumulative allocation in Event.Data.CPU.Usage.Total,
+	// using host observations when configured and logical deltas otherwise.
+	ContainerUsage      map[string]uint64 `json:"containerUsage"`
+	CPUObservationStale bool              `json:"cpuObservationStale,omitempty"`
 }
 
 // Event struct for encoding the event data to JSON. Corresponds to runc's

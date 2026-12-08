@@ -103,6 +103,9 @@ type TaskConfig struct {
 	// ContainerID is the container the new task belongs to.
 	ContainerID string
 
+	// ContainerCPUOwner is inherited independently of cgroup membership.
+	ContainerCPUOwner *ContainerCPUOwner
+
 	// InitialCgroups are the cgroups the container is initialised to.
 	InitialCgroups map[Cgroup]struct{}
 
@@ -260,34 +263,35 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 			parent:   cfg.Parent,
 			children: make(map[*Task]struct{}),
 		},
-		runState:        (*runApp)(nil),
-		interruptChan:   make(chan struct{}, 1),
-		signalMask:      atomicbitops.FromUint64(uint64(cfg.SignalMask)),
-		signalStack:     linux.SignalStack{Flags: linux.SS_DISABLE},
-		image:           *image,
-		fdTable:         cfg.FDTable,
-		k:               cfg.Kernel,
-		ptraceTracees:   make(map[*Task]struct{}),
-		allowedCPUMask:  cfg.AllowedCPUMask.Copy(),
-		ioUsage:         &usage.IO{},
-		niceness:        cfg.Niceness,
-		utsns:           cfg.UTSNamespace,
-		ipcns:           cfg.IPCNamespace,
-		cgroupns:        cfg.CgroupNamespace,
-		mountNamespace:  cfg.MountNamespace,
-		rseqCPU:         -1,
-		rseqAddr:        cfg.RSeqAddr,
-		rseqSignature:   cfg.RSeqSignature,
-		futexWaiter:     futex.NewWaiter(),
-		containerID:     cfg.ContainerID,
-		cgroups:         make(map[Cgroup]struct{}),
-		userCounters:    cfg.UserCounters,
-		sessionKeyring:  cfg.SessionKeyring,
-		personality:     atomicbitops.FromUint32(cfg.Personality),
-		Origin:          cfg.Origin,
-		onDestroyAction: make(map[TaskDestroyAction]struct{}),
-		noNewPrivs:      cfg.NoNewPrivs,
-		cgroup2:         cgroup2,
+		runState:          (*runApp)(nil),
+		interruptChan:     make(chan struct{}, 1),
+		signalMask:        atomicbitops.FromUint64(uint64(cfg.SignalMask)),
+		signalStack:       linux.SignalStack{Flags: linux.SS_DISABLE},
+		image:             *image,
+		fdTable:           cfg.FDTable,
+		k:                 cfg.Kernel,
+		ptraceTracees:     make(map[*Task]struct{}),
+		allowedCPUMask:    cfg.AllowedCPUMask.Copy(),
+		ioUsage:           &usage.IO{},
+		niceness:          cfg.Niceness,
+		utsns:             cfg.UTSNamespace,
+		ipcns:             cfg.IPCNamespace,
+		cgroupns:          cfg.CgroupNamespace,
+		mountNamespace:    cfg.MountNamespace,
+		rseqCPU:           -1,
+		rseqAddr:          cfg.RSeqAddr,
+		rseqSignature:     cfg.RSeqSignature,
+		futexWaiter:       futex.NewWaiter(),
+		containerID:       cfg.ContainerID,
+		containerCPUOwner: cfg.ContainerCPUOwner,
+		cgroups:           make(map[Cgroup]struct{}),
+		userCounters:      cfg.UserCounters,
+		sessionKeyring:    cfg.SessionKeyring,
+		personality:       atomicbitops.FromUint32(cfg.Personality),
+		Origin:            cfg.Origin,
+		onDestroyAction:   make(map[TaskDestroyAction]struct{}),
+		noNewPrivs:        cfg.NoNewPrivs,
+		cgroup2:           cgroup2,
 	}
 	t.netns = cfg.NetworkNamespace
 	t.creds.Store(cfg.Credentials)

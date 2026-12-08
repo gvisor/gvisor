@@ -58,10 +58,23 @@ const (
 // exactly one file.
 var ErrInvalidFiles = errors.New("exactly one file must be provided")
 
-// ConvertToStateSaveOpts converts a control.SaveOpts to a state.SaveOpts.
-// state.SaveOpts.Close() must be called when the state.SaveOpts is no longer
-// needed.
-func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
+// PrepareStateSaveOpts checks request shape and prepares scalar options without
+// opening output files. The opener is called only after snapshot admission;
+// options must be closed or aborted even if opening fails.
+func PrepareStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, func() error, error) {
+	if len(o.SplitFSCheckpointPaths) > 0 && o.UseCheckpointGofer {
+		return nil, nil, fmt.Errorf("split filesystem checkpoint is not supported with checkpoint gofer")
+	}
+	wantFiles := 1
+	if !o.UseCheckpointGofer {
+		if o.HavePagesFile {
+			wantFiles += 2
+		}
+		wantFiles += 4 * len(o.SplitFSCheckpointPaths)
+	}
+	if len(o.Files) != wantFiles {
+		return nil, nil, fmt.Errorf("got %d files, wanted %d", len(o.Files), wantFiles)
+	}
 	saveOpts := &state.SaveOpts{
 		Key:                            o.Key,
 		Metadata:                       o.Metadata,
@@ -72,18 +85,33 @@ func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
 		ValidateMetadata:               o.ValidateMetadata,
 		GraphEngine:                    o.GraphEngine,
 	}
-	if err := setSaveOpts(o, saveOpts); err != nil {
-		saveOpts.Close()
+	if len(o.SplitFSCheckpointPaths) > 0 {
+		saveOpts.FSSaveOpts = &kernel.FSSaveOpts{RunscVersion: o.RunscVersion, Bundles: make([]kernel.FSSaveBundle, len(o.SplitFSCheckpointPaths))}
+		for i, bundle := range o.SplitFSCheckpointPaths {
+			saveOpts.FSSaveOpts.Bundles[i].Paths = bundle.Paths
+		}
+	}
+	return saveOpts, func() error { return setSaveOpts(o, saveOpts) }, nil
+}
+
+// ConvertToStateSaveOpts converts a control.SaveOpts to a state.SaveOpts.
+// state.SaveOpts.Close() must be called when the state.SaveOpts is no longer
+// needed.
+func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
+	saveOpts, openOutputs, err := PrepareStateSaveOpts(o)
+	if err != nil {
+		return nil, err
+	}
+	if err := openOutputs(); err != nil {
+		if closeErr := saveOpts.AbortBeforeWrite(); closeErr != nil {
+			log.Warningf("Aborting checkpoint output setup: %v", closeErr)
+		}
 		return nil, err
 	}
 	return saveOpts, nil
 }
 
 func setSaveOpts(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
-	// TODO(b/541219576): Support checkpoint gofer with split checkpoint.
-	if len(o.SplitFSCheckpointPaths) > 0 && o.UseCheckpointGofer {
-		return fmt.Errorf("split filesystem checkpoint is not supported with checkpoint gofer")
-	}
 	if o.UseCheckpointGofer {
 		return setSaveOptsForCheckpointGofer(o, saveOpts)
 	}
@@ -91,16 +119,9 @@ func setSaveOpts(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
 }
 
 func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
-	wantFiles := 1
+	fsFilesStart := 1
 	if o.HavePagesFile {
-		wantFiles += 2
-	}
-	fsFilesStart := wantFiles
-	// Each filesystem checkpoint bundle comprises 4 files:
-	// manifest, multi-tar archive, pages metadata, and pages file.
-	wantFiles += 4 * len(o.SplitFSCheckpointPaths)
-	if gotFiles := len(o.Files); gotFiles != wantFiles {
-		return fmt.Errorf("got %d files, wanted %d", gotFiles, wantFiles)
+		fsFilesStart += 2
 	}
 
 	// Save to the first provided stream.
@@ -130,14 +151,9 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 	}
 
 	if len(o.SplitFSCheckpointPaths) > 0 {
-		saveOpts.FSSaveOpts = &kernel.FSSaveOpts{
-			RunscVersion: o.RunscVersion,
-			Bundles:      make([]kernel.FSSaveBundle, len(o.SplitFSCheckpointPaths)),
-		}
 		for i := range o.SplitFSCheckpointPaths {
 			offset := fsFilesStart + 4*i
 			bundle := &saveOpts.FSSaveOpts.Bundles[i]
-			bundle.Paths = o.SplitFSCheckpointPaths[i].Paths
 			manifestFile, err := o.ReleaseFD(offset)
 			if err != nil {
 				return err
@@ -164,9 +180,6 @@ func setSaveOptsForLocalCheckpointFiles(o *controlapi.SaveOpts, saveOpts *state.
 }
 
 func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveOpts) error {
-	if gotFiles := len(o.Files); gotFiles != 1 {
-		return fmt.Errorf("got %d files, wanted 1", gotFiles)
-	}
 	clientFD, err := unix.Dup(int(o.Files[0].Fd()))
 	if err != nil {
 		return fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
@@ -186,25 +199,28 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 	if err != nil {
 		return fmt.Errorf("failed to open state file: %w", err)
 	}
-	// Setting saveOpts.Destination/PagesMetadata/PagesFile transfers ownership
-	// of the created object to saveOpts, even if we return a non-nil error.
-	saveOpts.Destination, err = stateio.NewBufWriter(stateFileAsync /* transfers ownership */, 8<<20 /* size = 8 MiB */)
+	// Constructors consume their async writer on both success and failure.
+	// Assign only successful results so cleanup never sees a typed nil.
+	stateWriter, err := stateio.NewBufWriter(stateFileAsync /* transfers ownership */, 8<<20 /* size = 8 MiB */)
 	if err != nil {
 		return fmt.Errorf("failed to buffer state file: %w", err)
 	}
+	saveOpts.Destination = stateWriter
 	if o.HavePagesFile {
 		pagesMetadataAsync, err := afc.OpenWrite(checkpointfiles.PagesMetadataFileName)
 		if err != nil {
 			return fmt.Errorf("failed to open pages metadata file: %w", err)
 		}
-		saveOpts.PagesMetadata, err = stateio.NewBufWriter(pagesMetadataAsync /* transfers ownership */, 8<<20 /* size = 8 MiB */)
+		pagesMetadata, err := stateio.NewBufWriter(pagesMetadataAsync /* transfers ownership */, 8<<20 /* size = 8 MiB */)
 		if err != nil {
 			return fmt.Errorf("failed to buffer pages metadata file: %w", err)
 		}
-		saveOpts.PagesFile, err = afc.OpenWrite(checkpointfiles.PagesFileName)
+		saveOpts.PagesMetadata = pagesMetadata
+		pagesFile, err := afc.OpenWrite(checkpointfiles.PagesFileName)
 		if err != nil {
 			return fmt.Errorf("failed to open pages file: %w", err)
 		}
+		saveOpts.PagesFile = pagesFile
 	}
 	return nil
 }
@@ -212,18 +228,42 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 // Save saves the running system with the given options. If saveOpts.Resume is
 // true, the caller must call PostResume afterwards.
 func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSave(k, saveOpts, execOpts); err != nil {
+	if err := PreSave(k, saveOpts, execOpts, nil); err != nil {
 		return err
 	}
 	return saveOpts.Save(k.SupervisorContext(), k, w)
 }
 
-// preSave is called before saving the kernel.
-func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSaveTPU(k); err != nil {
+// PreSave scopes helper configuration to this attempt and unwinds completed
+// preparations if a later phase fails. beforeHelpers may temporarily release
+// an operator-owned stop; its cleanup runs after any failure recovery.
+func PreSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts, beforeHelpers func() (func(), error)) (err error) {
+	k.SaveRestoreExecConfig = nil
+	tpuTasks := findTPUTasks(k)
+	if beforeHelpers != nil && (len(tpuTasks) != 0 || execOpts.Argv != "" || o.CudaCheckpointPath != "") {
+		afterHelpers, err := beforeHelpers()
+		if err != nil {
+			return err
+		}
+		defer afterHelpers()
+	}
+	tpuAttempted, appPrepared := len(tpuTasks) != 0, false
+	defer func() {
+		if err == nil {
+			return
+		}
+		// CUDA rolls back its own successful toggles on failure. Undo the
+		// earlier application and TPU phases in reverse order.
+		if appPrepared {
+			err = errors.Join(err, SaveRestoreExec(k, SaveRestoreExecResume))
+		}
+		if tpuAttempted {
+			err = errors.Join(err, resumeTPU(k, true /* preparedOnly */))
+		}
+	}()
+	if err := preSaveTPU(k, tpuTasks); err != nil {
 		return err
 	}
-
 	if execOpts.Argv != "" {
 		argv := strings.Split(execOpts.Argv, " ")
 		if err := ConfigureSaveRestoreExec(k, argv, execOpts.Timeout, execOpts.ContainerID); err != nil {
@@ -232,20 +272,41 @@ func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveResto
 		if err := SaveRestoreExec(k, SaveRestoreExecSave); err != nil {
 			return fmt.Errorf("failed to exec save/restore binary: %w", err)
 		}
+		appPrepared = true
 	}
 	return preSaveCuda(k, o)
 }
+
+// PostWork keeps the participant set stable between pause admission and helper
+// execution. A legacy checkpoint's TPU discovery also occurs only once.
+type PostWork struct {
+	tpuTasks     []*tpuTaskInfo
+	tpuStored    bool
+	needsRunning bool
+}
+
+// PreparePostWork borrows prepared state from k. Checkpoint configuration must
+// remain serialized until this plan is executed against the same kernel.
+func PreparePostWork(k *kernel.Kernel) *PostWork {
+	if k.TaskSet().IsExiting() {
+		return &PostWork{}
+	}
+	tasks, stored := prepareTPUPost(k, false /* preparedOnly */)
+	return &PostWork{tpuTasks: tasks, tpuStored: stored, needsRunning: k.SaveRestoreExecConfig != nil || k.HasCheckpointState(cudaCheckpointPathKey) || len(tasks) != 0}
+}
+
+// NeedsRunning distinguishes real helpers from a hookless paused checkpoint.
+func (w *PostWork) NeedsRunning() bool { return w.needsRunning }
 
 // PostResume is called after resuming the kernel.
 //
 // Precondition: The kernel should be running.
 func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
-	if k.IsPaused() {
-		// The kernel is still paused (double-pause can happen with Docker which
-		// calls pause first and then checkpoint command). The final resume command
-		// will invoke save/restore binary if necessary.
-		return nil
-	}
+	return PostResumeWithWork(k, timeline, PreparePostWork(k))
+}
+
+// PostResumeWithWork executes the participant plan used for pause admission.
+func PostResumeWithWork(k *kernel.Kernel, timeline *timing.Timeline, work *PostWork) error {
 	if k.TaskSet().IsExiting() {
 		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
 		// We can not invoke the save/restore binary on such a kernel.
@@ -260,19 +321,18 @@ func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
 		return fmt.Errorf("failed to wait for save/restore binary: %w", err)
 	}
 
-	return postResumeTPU(k)
+	return work.resumeTPU(k)
 }
 
 // PostRestore is called after restoring the kernel.
 //
 // Precondition: The kernel should be running.
 func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
-	if k.IsPaused() {
-		// The kernel is still paused (double-pause can happen with Docker which
-		// calls pause first and then checkpoint command). The final resume command
-		// will invoke cuda-checkpoint if necessary.
-		return nil
-	}
+	return PostRestoreWithWork(k, timeline, PreparePostWork(k))
+}
+
+// PostRestoreWithWork executes the participant plan used for pause admission.
+func PostRestoreWithWork(k *kernel.Kernel, timeline *timing.Timeline, work *PostWork) error {
 	if k.TaskSet().IsExiting() {
 		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
 		// We can not invoke cuda-checkpoint on such a kernel.
@@ -287,7 +347,7 @@ func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 		return fmt.Errorf("failed to wait for save/restore binary: %w", err)
 	}
 
-	return postRestoreTPU(k)
+	return work.resumeTPU(k)
 }
 
 // SaveRestoreExec creates a new process that executes the save/restore
@@ -307,6 +367,9 @@ func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
 	contID := leader.ContainerID()
 	mntns := leader.MountNamespace()
 	if mntns == nil || !mntns.TryIncRef() {
+		if mode == SaveRestoreExecSave {
+			return fmt.Errorf("container %q exited before pre-save exec", contID)
+		}
 		log.Warningf("PID %d in container %q has exited, skipping save/restore exec for it", leader.ThreadGroup().ID(), contID)
 		return nil
 	}
@@ -356,7 +419,11 @@ func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
 		Limits:         limits.NewLimitSet(),
 		FDTable:        fdTable,
 	}
-	tg, _, _, err := ExecAsync(&proc, &execArgs)
+	tg, _, _, err := ExecAsync(&proc, &execArgs, leader.ContainerCPUOwner())
+	if errors.Is(err, kernel.ErrContainerCPUOwnerRetired) && mode != SaveRestoreExecSave {
+		log.Infof("Container %q retired, skipping save/restore exec", contID)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("failed to exec save/restore binary: %w", err)
 	}
@@ -368,8 +435,11 @@ func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
 	}()
 	select {
 	case <-waitC:
-		if tg.ExitStatus() != 0 {
-			return fmt.Errorf("%v exited with non-zero status %d", argv[0], tg.ExitStatus())
+		if status := tg.ExitStatus(); status != 0 {
+			if mode != SaveRestoreExecSave && tg.KilledByContainerTeardown() && status == linux.WaitStatusTerminationSignal(linux.SIGKILL) {
+				return nil
+			}
+			return fmt.Errorf("%v exited with non-zero status %d", argv[0], status)
 		}
 	case <-time.After(timeout):
 		tg.SendForcedSignal(&linux.SignalInfo{Signo: int32(linux.SIGKILL)})

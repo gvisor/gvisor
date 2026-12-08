@@ -606,6 +606,15 @@ func (c *Container) Restore(conf *config.Config, imagePath string, directIO sand
 }
 
 func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
+	// A normal subcontainer start can complete restore and restore the app
+	// CPU quota. Hold this lease through finishSubcontainerStart as well.
+	if c.Sandbox != nil {
+		lease, err := c.Sandbox.AcquireCheckpointLease(conf.RootDir, true)
+		if err != nil {
+			return err
+		}
+		defer lease.Close()
+	}
 	if err := c.modify(func() error {
 		return c.startLocked(conf, action, startRoot, startSub)
 	}); err != nil {
@@ -1096,7 +1105,8 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 	}
 	if c.Status == Paused {
 		// The sandbox's tasks cannot exit until it is resumed, so don't wait
-		// for it to exit. The caller is expected to resume or delete it.
+		// for it to exit. Resume before deleting a subcontainer; destroying
+		// the whole sandbox remains available while paused.
 		opts.SkipWaitForExit = true
 	}
 	return c.Sandbox.Checkpoint(conf, c.ID, imagePath, opts)
@@ -1217,6 +1227,9 @@ func (c *Container) Destroy() error {
 	// of errors return their concatenation.
 	var errs []string
 	if err := c.stop(); err != nil {
+		if errors.Is(err, sandbox.ErrDestroyNeedsResume) {
+			return err
+		}
 		err = fmt.Errorf("stopping container: %v", err)
 		log.Warningf("%v", err)
 		errs = append(errs, err.Error())
@@ -1642,7 +1655,7 @@ func (c *Container) stop() error {
 	if c.Sandbox != nil {
 		log.Debugf("Destroying container, cid: %s", c.ID)
 		if err := c.Sandbox.DestroyContainer(c.ID); err != nil {
-			return fmt.Errorf("destroying container %q: %v", c.ID, err)
+			return fmt.Errorf("destroying container %q: %w", c.ID, err)
 		}
 		// Only uninstall parentCgroup for sandbox stop.
 		if c.Sandbox.IsRootContainer(c.ID) {

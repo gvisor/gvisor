@@ -110,6 +110,13 @@ func NewBufWriter(aw AsyncWriter, size int) (*BufWriter, error) {
 	return w, nil
 }
 
+// AbortBeforeWrite releases w without finalizing its destination. This prevents
+// an unused remote writer from committing an empty object. The caller must not
+// have called Write, and must not use w again after AbortBeforeWrite.
+func (w *BufWriter) AbortBeforeWrite() error {
+	return errors.Join(w.aw.Close(), unix.Munmap(w.buf))
+}
+
 // Close implements io.Closer.Close.
 func (w *BufWriter) Close() error {
 	if w.err != nil {

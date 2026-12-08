@@ -15,18 +15,23 @@
 package sandbox
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	controlserver "gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
@@ -102,15 +107,23 @@ func TestGetGCSURIFromImagePath(t *testing.T) {
 
 type fakeCgroup struct {
 	cgroup.Cgroup
-	numCPU       int
-	numCPUErr    error
-	cpuQuota     int64
-	cpuQuotaErr  error
-	cpuPeriod    int64
-	cpuPeriodErr error
-	quotaReads   int
-	periodReads  int
-	updates      []specs.LinuxCPU
+	numCPU        int
+	numCPUErr     error
+	cpuQuota      int64
+	cpuQuotaErr   error
+	cpuPeriod     int64
+	cpuPeriodErr  error
+	quotaReads    int
+	periodReads   int
+	updates       []specs.LinuxCPU
+	cpuUsage      uint64
+	cpuUsageErr   error
+	cpuUsageReads int
+}
+
+func (f *fakeCgroup) CPUUsage() (uint64, error) {
+	f.cpuUsageReads++
+	return f.cpuUsage, f.cpuUsageErr
 }
 
 func (f *fakeCgroup) Update(res *specs.LinuxResources) error {
@@ -752,5 +765,783 @@ func TestMountDirectory(t *testing.T) {
 	case n := <-mountFiles:
 		t.Errorf("control server got a Mount call with %d files for directory %q, want none", n, dir)
 	default:
+	}
+}
+
+func TestEventUsesConfiguredHostCPU(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured bool
+		usage      uint64
+		err        error
+	}{
+		{name: "hostless"},
+		{name: "configured group", configured: true, usage: 123000},
+		{name: "valid zero", configured: true},
+		{name: "unreadable group", configured: true, err: errors.New("unreadable CPU")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cg := &fakeCgroup{cpuUsage: tc.usage, cpuUsageErr: tc.err}
+			s := &Sandbox{}
+			if tc.configured {
+				s.CgroupJSON.Cgroup = cg
+			}
+			// No live PID exists: the configured accounting scope is authoritative.
+			args := s.eventArgs("owner")
+			if args.CID != "owner" || args.HostConfigured != tc.configured || args.HostValid != (tc.configured && tc.err == nil) || args.HostCPU != tc.usage {
+				t.Fatalf("Event host input=%+v, configured=%t usage=%d err=%v", args, tc.configured, tc.usage, tc.err)
+			}
+			wantReads := 0
+			if tc.configured {
+				wantReads = 1
+			}
+			if cg.cpuUsageReads != wantReads {
+				t.Fatalf("CPU reads=%d, want %d", cg.cpuUsageReads, wantReads)
+			}
+		})
+	}
+}
+
+func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
+	if cm.legacyEvent == nil {
+		return fmt.Errorf("unexpected legacy Event")
+	}
+	cm.legacyCalls <- *cid
+	*out = *cm.legacyEvent
+	return nil
+}
+
+func TestEventFallsBackToLegacySentry(t *testing.T) {
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("configured=%t", configured), func(t *testing.T) {
+			socketPath := filepath.Join(t.TempDir(), "control.sock")
+			server, err := controlserver.Create(socketPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { server.Stop(0) })
+			calls := make(chan string, 2)
+			reply := &sentryapi.EventOut{Event: sentryapi.Event{ID: "owner", Type: "stats"}, ContainerUsage: map[string]uint64{"owner": 7, "peer": 3}}
+			reply.Event.Data.Memory.Usage.Usage = 64
+			reply.Event.Data.Pids.Current = 2
+			// This receiver has no EventV2 method, as in a Sentry predating the PR.
+			server.Register(&containerManager{legacyEvent: reply, legacyCalls: calls})
+			server.StartServing()
+			s := &Sandbox{ControlSocketPath: socketPath}
+			cg := &fakeCgroup{cpuUsage: 100}
+			if configured {
+				s.CgroupJSON.Cgroup = cg
+			}
+			out, err := s.Event("owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case cid := <-calls:
+				if cid != "owner" {
+					t.Fatalf("legacy CID=%q, want owner", cid)
+				}
+			default:
+				t.Fatal("legacy string Event was not called")
+			}
+			if len(calls) != 0 {
+				t.Fatal("legacy Event was retried")
+			}
+			if out.Event.Type != "stats" || out.Event.ID != "owner" || out.Event.Data.Pids.Current != 2 || out.Event.Data.Memory.Usage.Usage != 64 || out.Event.Data.CPU.Usage.Total != 7 {
+				t.Fatalf("legacy stats reply was not preserved: %+v", out)
+			}
+
+			if cg.cpuUsageReads != 0 {
+				t.Fatalf("old Sentry fallback read V2 host group %d times", cg.cpuUsageReads)
+			}
+
+		})
+	}
+}
+
+func TestEventV2UnavailableRequiresRemoteMethodAbsence(t *testing.T) {
+	unknown := urpc.ErrUnknownMethod.Error()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"remote method absent", urpc.RemoteError{Message: unknown}, true},
+		{"wrapped remote absence", fmt.Errorf("RPC: %w", urpc.RemoteError{Message: unknown}), true},
+		{"local same text", errors.New(unknown), false},
+		{"remote application failure", urpc.RemoteError{Message: "container was replaced"}, false},
+		{"transport failure", errors.New("connection reset"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := controlMethodUnavailable(tc.err); got != tc.want {
+				t.Fatalf("fallback=%t, want %t for %v", got, tc.want, tc.err)
+			}
+		})
+	}
+}
+
+func TestLegacyEventCPUUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		usage map[string]uint64
+		host  uint64
+		valid bool
+		want  uint64
+	}{
+		{"empty", nil, 100, true, 0},
+		{"host lookup failure", map[string]uint64{"owner": 7, "peer": 3}, 100, false, 7},
+		{"zero host", map[string]uint64{"owner": 7, "peer": 3}, 0, true, 7},
+		{"proportional host", map[string]uint64{"owner": 7, "peer": 3}, 100, true, 70},
+		{"equal split without guest ticks", map[string]uint64{"owner": 0, "peer": 0}, 101, true, 50},
+		{"missing owner", map[string]uint64{"peer": 3}, 100, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := legacyEventCPUUsage("owner", tc.usage, tc.host, tc.valid); got != tc.want {
+				t.Fatalf("legacy CPU=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEventHostObservationRetriesBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		staleReplies         int
+		wantCalls, wantReads int
+	}{
+		{"accepted", 0, 1, 1},
+		{"one lifecycle change", 1, 2, 2},
+		{"continuous churn", 2, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cg := &fakeCgroup{cpuUsage: 100}
+			s := &Sandbox{}
+			s.CgroupJSON.Cgroup = cg
+			prepared, events := 0, 0
+			call := func(method string, arg, reply any) error {
+				switch method {
+				case sentryapi.ContMgrPrepareEvent:
+					if cg.cpuUsageReads != prepared || events != prepared {
+						t.Fatalf("preflight did not precede host read: reads=%d prepared=%d events=%d", cg.cpuUsageReads, prepared, events)
+					}
+					prepared++
+					out := reply.(*sentryapi.CPUObservation)
+					*out = sentryapi.CPUObservation{EpochID: "kernel", Generation: uint64(prepared), OwnerID: 7, IssuedAt: int64(prepared) * 1000}
+				case sentryapi.ContMgrEventV2:
+					args := arg.(*sentryapi.EventArgs)
+					if !args.HostValid || !args.HostConfigured || args.HostCPU != 100 || args.Observation.EpochID != "kernel" || args.Observation.Generation != uint64(prepared) || args.Observation.IssuedAt != int64(prepared)*1000 || args.Observation.OwnerID != 7 || cg.cpuUsageReads != prepared {
+						t.Fatalf("observation not paired with read: %+v reads=%d prepared=%d", args, cg.cpuUsageReads, prepared)
+					}
+					if args.RetryIfStale != (events == 0) {
+						t.Fatalf("attempt %d retry policy=%t", events, args.RetryIfStale)
+					}
+					events++
+					out := reply.(*sentryapi.EventOut)
+					out.Event.Data.CPU.Usage.Total = uint64(events)
+					out.CPUObservationStale = events <= tc.staleReplies
+				default:
+					t.Fatalf("unexpected method %s", method)
+				}
+				return nil
+			}
+			out, err := s.eventWithCall("owner", call)
+			if err != nil || events != tc.wantCalls || prepared != tc.wantCalls || cg.cpuUsageReads != tc.wantReads || out.Event.Data.CPU.Usage.Total != uint64(tc.wantCalls) {
+				t.Fatalf("result=%+v err=%v events=%d prepared=%d reads=%d", out, err, events, prepared, cg.cpuUsageReads)
+			}
+		})
+	}
+}
+
+func TestEventPreflightFailureDoesNotReadHost(t *testing.T) {
+	cg := &fakeCgroup{cpuUsage: 100}
+	s := &Sandbox{}
+	s.CgroupJSON.Cgroup = cg
+	calls := 0
+	_, err := s.eventWithCall("owner", func(method string, arg, out any) error {
+		calls++
+		if method != sentryapi.ContMgrPrepareEvent {
+			t.Fatalf("unexpected fallback/retry on application failure: %s", method)
+		}
+		return urpc.RemoteError{Message: "container was removed"}
+	})
+	if err == nil || calls != 1 || cg.cpuUsageReads != 0 {
+		t.Fatalf("error=%v calls=%d reads=%d", err, calls, cg.cpuUsageReads)
+	}
+}
+
+func TestHostlessEventDoesNotPreflight(t *testing.T) {
+	s := &Sandbox{}
+	calls := 0
+	_, err := s.eventWithCall("owner", func(method string, arg, reply any) error {
+		calls++
+		if method != sentryapi.ContMgrEventV2 || arg.(*sentryapi.EventArgs).HostConfigured {
+			t.Fatalf("hostless extra RPC: %s %+v", method, arg)
+		}
+		return nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("hostless error=%v calls=%d", err, calls)
+	}
+}
+
+func TestEventWithoutOptionalV1CPUAccounting(t *testing.T) {
+	s := &Sandbox{}
+	if err := json.Unmarshal([]byte(`{"cgroupv1":{"name":"cpu-disabled","cpu_accounting_unavailable":true}}`), &s.CgroupJSON); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	_, err := s.eventWithCall("owner", func(method string, arg, reply any) error {
+		calls++
+		if method != sentryapi.ContMgrEventV2 {
+			t.Fatalf("unexpected CPU preflight without controller: %s", method)
+		}
+		args := arg.(*sentryapi.EventArgs)
+		if args.HostConfigured || args.HostValid || args.HostCPU != 0 {
+			t.Fatalf("missing optional CPU controller configured as a failed source: %+v", args)
+		}
+		return nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("optional-controller stats: err=%v calls=%d", err, calls)
+	}
+}
+
+func TestEventRetryRejectsReplacedTarget(t *testing.T) {
+	s := &Sandbox{}
+	s.CgroupJSON.Cgroup = &fakeCgroup{cpuUsage: 100}
+	prepared, events := 0, 0
+	_, err := s.eventWithCall("owner", func(method string, arg, reply any) error {
+		if method == sentryapi.ContMgrPrepareEvent {
+			prepared++
+			*reply.(*sentryapi.CPUObservation) = sentryapi.CPUObservation{EpochID: "kernel", OwnerID: uint64(prepared), IssuedAt: 123}
+		} else if method == sentryapi.ContMgrEventV2 {
+			events++
+			reply.(*sentryapi.EventOut).CPUObservationStale = true
+		} else {
+			t.Fatalf("unexpected method %s", method)
+		}
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "replaced during Event") || prepared != 2 || events != 1 {
+		t.Fatalf("replacement followed by retry: err=%v prepared=%d events=%d", err, prepared, events)
+	}
+}
+
+func TestDestroySubcontainerRetainsRetryablePause(t *testing.T) {
+	s := &Sandbox{}
+	calls := 0
+	err := s.destroySubcontainerWithCall("child", func(method string, arg, result any) error {
+		calls++
+		if method != sentryapi.ContMgrDestroySubcontainerV2 || *arg.(*string) != "child" {
+			t.Fatalf("unexpected call %s %v", method, arg)
+		}
+		result.(*sentryapi.DestroySubcontainerResult).ResumeRequired = true
+		return nil
+	})
+	if !errors.Is(err, ErrDestroyNeedsResume) || calls != 1 {
+		t.Fatalf("result=%v calls=%d", err, calls)
+	}
+}
+
+func TestDestroySubcontainerOlderSentryFallback(t *testing.T) {
+	s := &Sandbox{}
+	calls := 0
+	err := s.destroySubcontainerWithCall("child", func(method string, arg, result any) error {
+		calls++
+		if calls == 1 {
+			if method != sentryapi.ContMgrDestroySubcontainerV2 {
+				t.Fatalf("first method=%s", method)
+			}
+			return urpc.RemoteError{Message: urpc.ErrUnknownMethod.Error()}
+		}
+		if calls != 2 || method != sentryapi.ContMgrDestroySubcontainer {
+			t.Fatalf("unexpected fallback %s", method)
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("result=%v calls=%d", err, calls)
+	}
+}
+
+func TestCheckpointRetryRequiresExactRemoteError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"remote admission", urpc.RemoteError{Message: sentryapi.ErrCheckpointBusy.Error()}, sentryapi.ErrCheckpointBusy},
+		{"wrapped remote admission", fmt.Errorf("RPC: %w", urpc.RemoteError{Message: sentryapi.ErrCheckpointBusy.Error()}), sentryapi.ErrCheckpointBusy},
+		{"remote membership", urpc.RemoteError{Message: sentryapi.ErrCheckpointMembershipChanged.Error()}, sentryapi.ErrCheckpointMembershipChanged},
+		{"wrapped remote membership", fmt.Errorf("RPC: %w", urpc.RemoteError{Message: sentryapi.ErrCheckpointMembershipChanged.Error()}), sentryapi.ErrCheckpointMembershipChanged},
+		{"local same text", errors.New(sentryapi.ErrCheckpointBusy.Error()), nil},
+		{"local sentinel", sentryapi.ErrCheckpointMembershipChanged, nil},
+		{"prefixed remote membership", urpc.RemoteError{Message: "snapshot failed: " + sentryapi.ErrCheckpointMembershipChanged.Error()}, nil},
+		{"remote snapshot error", urpc.RemoteError{Message: "statefile.NewWriter: write failed"}, nil},
+		{"no error", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := checkpointRetryError(tc.err); got != tc.want {
+				t.Fatalf("classification=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckpointBeforeWriteErrorRoundTrip(t *testing.T) {
+	for _, oversized := range []bool{false, true} {
+		for _, membership := range []bool{false, true} {
+			t.Run(fmt.Sprintf("oversized=%t/membership=%t", oversized, membership), func(t *testing.T) {
+				reason := "helper failed with exit status 23"
+				if oversized {
+					reason = "diagnostic-prefix:" + strings.Repeat("\x00\"<", 20<<10) + ":diagnostic-suffix"
+				}
+				cause := errors.New(reason)
+				if membership {
+					cause = errors.Join(sentryapi.ErrCheckpointMembershipChanged, cause)
+				}
+				local := sentryapi.RejectCheckpointBeforeWrite(cause)
+				if !errors.Is(local, cause) || !errors.Is(local, sentryapi.ErrCheckpointRejectedBeforeWrite) {
+					t.Fatalf("local cause not preserved: %v", local)
+				}
+				wire := local.Error()
+				if len(wire) > 16<<10 {
+					t.Fatalf("wire error=%d bytes, exceeds urpc returned-error limit", len(wire))
+				}
+				got := checkpointRetryError(fmt.Errorf("RPC: %w", urpc.RemoteError{Message: wire}))
+				if !errors.Is(got, sentryapi.ErrCheckpointRejectedBeforeWrite) || errors.Is(got, sentryapi.ErrCheckpointMembershipChanged) != membership {
+					t.Fatalf("decoded cause=%v membership=%t", got, membership)
+				}
+				if oversized {
+					for _, end := range []string{"diagnostic-prefix:", ":diagnostic-suffix", "[truncated]"} {
+						if !strings.Contains(got.Error(), end) {
+							t.Fatalf("decoded diagnostic lost %q", end)
+						}
+					}
+				} else if !strings.Contains(got.Error(), reason) {
+					t.Fatalf("decoded cause lost helper diagnostic: %v", got)
+				}
+				if got := checkpointRetryError(local); got != nil {
+					t.Fatalf("local envelope treated as remote rejection: %v", got)
+				}
+				if got := checkpointRetryError(urpc.RemoteError{Message: "statefile.NewWriter failed: " + wire}); got != nil {
+					t.Fatalf("write-phase error containing envelope treated as rejection: %v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestCheckpointBeforeWriteMalformedEnvelope(t *testing.T) {
+	prefix := sentryapi.ErrCheckpointRejectedBeforeWrite.Error() + ": "
+	for _, body := range []string{"", "{", "null", `{}`, `{"reason":null}`, `{"reason":"cause"}trailing`, `{"reason":"cause","membership_changed":3}`} {
+		if got := checkpointRetryError(urpc.RemoteError{Message: prefix + body}); got != nil {
+			t.Errorf("malformed envelope %q accepted: %v", body, got)
+		}
+	}
+}
+
+func TestRejectedCheckpointOutputsCanBeRetried(t *testing.T) {
+	for _, rejection := range []error{sentryapi.ErrCheckpointBusy, sentryapi.ErrCheckpointMembershipChanged, sentryapi.RejectCheckpointBeforeWrite(errors.New("helper failed"))} {
+		t.Run(rejection.Error(), func(t *testing.T) {
+			image := t.TempDir()
+			specs := []checkpointOutputSpec{{name: "state"}, {name: "pages"}}
+			outputs, err := createCheckpointOutputs(image, specs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer outputs.close()
+			for _, out := range outputs {
+				defer out.file.Close()
+			}
+			remote := fmt.Errorf("RPC: %w", urpc.RemoteError{Message: rejection.Error()})
+			want := rejection
+			if errors.Is(rejection, sentryapi.ErrCheckpointRejectedBeforeWrite) {
+				want = sentryapi.ErrCheckpointRejectedBeforeWrite
+			}
+			if err := cleanupRejectedCheckpoint(remote, outputs); !errors.Is(err, want) {
+				t.Fatalf("rejection cleanup=%v", err)
+			}
+			retry, err := createCheckpointOutputs(image, specs)
+			if err != nil {
+				t.Fatalf("retry with the same output paths: %v", err)
+			}
+			defer retry.close()
+			for _, out := range retry {
+				defer out.file.Close()
+			}
+		})
+	}
+}
+
+func TestCheckpointSnapshotFailurePreservesOutput(t *testing.T) {
+	image := t.TempDir()
+	outputs, err := createCheckpointOutputs(image, []checkpointOutputSpec{{name: "state"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outputs.close()
+	defer outputs[0].file.Close()
+	if _, err := outputs[0].file.WriteString("partial snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	failure := urpc.RemoteError{Message: "statefile.NewWriter: write failed"}
+	if err := cleanupRejectedCheckpoint(failure, outputs); !errors.Is(err, failure) {
+		t.Fatalf("snapshot failure=%v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(image, "state")); err != nil || string(data) != "partial snapshot" {
+		t.Fatalf("partial output=%q err=%v", data, err)
+	}
+}
+
+func TestCheckpointLeasePrecedesHostSideEffects(t *testing.T) {
+	root := t.TempDir()
+	s := &Sandbox{ID: "checkpoint-test"}
+	s.SetRootDir(root)
+	first, err := s.AcquireCheckpointLease(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := s.AcquireCheckpointLease(root, true)
+	if err != nil {
+		t.Fatalf("parallel startup lease: %v", err)
+	}
+	defer second.Close()
+	copy := &Sandbox{ID: s.ID}
+	copy.SetRootDir(root)
+	image := filepath.Join(root, "not-created")
+	conf := &config.Config{RootDir: root}
+	if err := boundedCheckpointCall(t, func() error { return copy.Checkpoint(conf, "child", image, CheckpointOpts{Resume: true}) }); !errors.Is(err, sentryapi.ErrCheckpointBusy) {
+		t.Fatalf("checkpoint during startup=%v", err)
+	}
+	if _, err := os.Stat(image); !os.IsNotExist(err) {
+		t.Fatalf("busy checkpoint touched image directory: %v", err)
+	}
+	if err := boundedCheckpointCall(t, func() error { return copy.FSSave(conf, "child", image, FSSaveOpts{}) }); !errors.Is(err, sentryapi.ErrCheckpointBusy) {
+		t.Fatalf("fscheckpoint during startup=%v", err)
+	}
+	first.Close()
+	second.Close()
+	exclusive, err := copy.AcquireCheckpointLease(root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exclusive.Close()
+	if err := boundedCheckpointCall(t, func() error {
+		file, err := s.AcquireCheckpointLease(root, false)
+		if file != nil {
+			file.Close()
+		}
+		return err
+	}); !errors.Is(err, sentryapi.ErrCheckpointBusy) {
+		t.Fatalf("overlapping checkpoint lease=%v", err)
+	}
+	started := make(chan error, 1)
+	go func() {
+		file, err := s.AcquireCheckpointLease(root, true)
+		if file != nil {
+			file.Close()
+		}
+		started <- err
+	}()
+	select {
+	case err := <-started:
+		t.Fatalf("startup entered active checkpoint: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	exclusive.Close()
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup did not enter after checkpoint released lease")
+	}
+}
+
+func TestBusyCheckpointCleanupPinsInodeAndParent(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			root := t.TempDir()
+			parent := filepath.Join(root, "image")
+			if err := os.Mkdir(parent, 0700); err != nil {
+				t.Fatal(err)
+			}
+			name := filepath.Join(parent, "state")
+			outputs, err := createCheckpointOutputs(parent, []checkpointOutputSpec{{name: "state"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer outputs.close()
+			defer outputs[0].file.Close()
+			if replace {
+				if err := os.Remove(name); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := outputs.removeUnused(); err == nil {
+					t.Fatal("replacement not reported")
+				}
+				if got, err := os.ReadFile(name); err != nil || string(got) != "replacement" {
+					t.Fatalf("replacement=%q err=%v", got, err)
+				}
+			} else {
+				moved := filepath.Join(root, "moved")
+				if err := os.Rename(parent, moved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(parent, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, []byte("new parent"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := outputs.removeUnused(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(moved, "state")); !os.IsNotExist(err) {
+					t.Fatalf("owned file retained in pinned parent: %v", err)
+				}
+				if got, err := os.ReadFile(name); err != nil || string(got) != "new parent" {
+					t.Fatalf("new parent file=%q err=%v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func boundedCheckpointCall(t *testing.T, call func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("nonblocking checkpoint operation blocked")
+		return nil
+	}
+}
+
+func TestCheckpointOutputPreparationAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "blocked"), []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if outputs, err := createCheckpointOutputs(dir, []checkpointOutputSpec{{name: "state"}, {name: "blocked/pages"}}); err == nil {
+		outputs.close()
+		for _, out := range outputs {
+			out.file.Close()
+		}
+		t.Fatal("invalid parent accepted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state")); !os.IsNotExist(err) {
+		t.Fatalf("parent preparation left an output: %v", err)
+	}
+	if outputs, err := createCheckpointOutputs(dir, []checkpointOutputSpec{{name: "state"}, {name: "blocked"}}); err == nil {
+		outputs.close()
+		for _, out := range outputs {
+			out.file.Close()
+		}
+		t.Fatal("occupied output accepted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state")); !os.IsNotExist(err) {
+		t.Fatalf("failed creation left its earlier output: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "blocked")); err != nil || string(got) != "existing" {
+		t.Fatalf("existing output=%q err=%v", got, err)
+	}
+	outputs, err := createCheckpointOutputs(dir, []checkpointOutputSpec{{name: "a"}, {name: "b"}, {name: "c"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outputs.close()
+	for _, out := range outputs {
+		defer out.file.Close()
+		if out.dir != outputs[0].dir {
+			t.Fatal("same parent reserved repeatedly")
+		}
+	}
+}
+
+func TestCheckpointLeaseProtocolAndLegacyFallback(t *testing.T) {
+	output, err := os.CreateTemp(t.TempDir(), "state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	lease, err := os.CreateTemp(t.TempDir(), "lease")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			opts := &controlapi.SaveOpts{FilePayload: urpc.FilePayload{Files: []*os.File{output}}}
+			calls := 0
+			err := (&Sandbox{}).checkpointWithHostLease(opts, lease, func(method string, args, result any) error {
+				calls++
+				files := args.(*controlapi.SaveOpts).Files
+				if calls == 1 {
+					if method != sentryapi.ContMgrCheckpointV2 || len(files) != 2 || files[0] != output || files[1] != lease {
+						return fmt.Errorf("invalid lease request %s", method)
+					}
+					if legacy {
+						return urpc.RemoteError{Message: urpc.ErrUnknownMethod.Error()}
+					}
+					return nil
+				}
+				if !legacy || calls != 2 || method != sentryapi.ContMgrCheckpoint || len(files) != 1 || files[0] != output {
+					return fmt.Errorf("invalid legacy fallback %s", method)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if legacy {
+				want = 2
+			}
+			if calls != want || len(opts.Files) != 1 {
+				t.Fatalf("calls=%d payload=%d", calls, len(opts.Files))
+			}
+		})
+	}
+}
+
+func TestCheckpointOutputsWithRestrictiveUmask(t *testing.T) {
+	if os.Getenv("GVISOR_CHECKPOINT_UMASK_CHILD") == "1" {
+		previous := unix.Umask(0277)
+		defer unix.Umask(previous)
+		outputs, err := createCheckpointOutputs(os.Getenv("GVISOR_CHECKPOINT_UMASK_IMAGE"), []checkpointOutputSpec{{name: "state"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer outputs.close()
+		defer outputs[0].file.Close()
+		if err := outputs.removeUnused(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	// Isolate the process-wide umask from other tests and their goroutines.
+	image := t.TempDir()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestCheckpointOutputsWithRestrictiveUmask$")
+	cmd.Env = append(os.Environ(), "GVISOR_CHECKPOINT_UMASK_CHILD=1", "GVISOR_CHECKPOINT_UMASK_IMAGE="+image)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("restricted-umask child: %v\n%s", err, output)
+	}
+	if entries, err := os.ReadDir(image); err != nil || len(entries) != 0 {
+		t.Fatalf("private setup/cleanup retained entries: %v err=%v", entries, err)
+	}
+}
+
+func TestCheckpointLeaseRemoteFailureDoesNotRetry(t *testing.T) {
+	output, err := os.CreateTemp(t.TempDir(), "state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	lease, err := os.CreateTemp(t.TempDir(), "lease")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	opts := &controlapi.SaveOpts{FilePayload: urpc.FilePayload{Files: []*os.File{output}}}
+	calls := 0
+	remote := urpc.RemoteError{Message: "snapshot serialization failed"}
+	err = (&Sandbox{}).checkpointWithHostLease(opts, lease, func(method string, args, result any) error {
+		calls++
+		if method != sentryapi.ContMgrCheckpointV2 {
+			return fmt.Errorf("repeated accepted snapshot through %s", method)
+		}
+		return remote
+	})
+	if !errors.Is(err, remote) || calls != 1 {
+		t.Fatalf("remote failure=%v calls=%d", err, calls)
+	}
+}
+
+func TestBusyCheckpointCleanupPreservesPrivateEntries(t *testing.T) {
+	image := t.TempDir()
+	outputs, err := createCheckpointOutputs(image, []checkpointOutputSpec{{name: "state"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outputs.close()
+	defer outputs[0].file.Close()
+	// The outer scratch may already contain an unrelated same-basename file.
+	unrelated := filepath.Join(image, outputs[0].dir.privateName, "state")
+	if err := os.WriteFile(unrelated, []byte("unrelated data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(unrelated)
+	if err := outputs.removeUnused(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(image, "state")); !os.IsNotExist(err) {
+		t.Fatalf("unused public output retained: %v", err)
+	}
+	if got, err := os.ReadFile(unrelated); err != nil || string(got) != "unrelated data" {
+		t.Fatalf("unrelated private entry=%q err=%v", got, err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(unrelated)); err != nil || len(entries) != 1 || entries[0].Name() != "state" {
+		t.Fatalf("cleanup retained slot or lost private data: %v err=%v", entries, err)
+	}
+}
+
+func TestCheckpointOutputRollbackAfterInodeFailure(t *testing.T) {
+	for _, failure := range []error{unix.ENOSPC, unix.EDQUOT} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			image := t.TempDir()
+			calls := 0
+			ready := false
+			_, err := createCheckpointOutputsWithOpener(image, []checkpointOutputSpec{{name: "first"}, {name: "second"}}, func(dirfd int, name string, flags int, mode uint32) (int, error) {
+				calls++
+				if calls == 1 {
+					entries, err := os.ReadDir(image)
+					if err != nil {
+						return -1, err
+					}
+					for _, entry := range entries {
+						if !strings.HasPrefix(entry.Name(), ".checkpoint-busy-") {
+							continue
+						}
+						slots, err := os.ReadDir(filepath.Join(image, entry.Name()))
+						if err != nil {
+							return -1, err
+						}
+						ready = len(slots) == 2
+						for _, slot := range slots {
+							if !slot.IsDir() {
+								ready = false
+							}
+						}
+					}
+					if !ready {
+						return -1, fmt.Errorf("cleanup inode reservations missing before output creation")
+					}
+					return unix.Openat(dirfd, name, flags, mode)
+				}
+				return -1, failure
+			})
+			if !errors.Is(err, failure) || calls != 2 || !ready {
+				t.Fatalf("inode failure=%v calls=%d reserved=%t", err, calls, ready)
+			}
+			if entries, err := os.ReadDir(image); err != nil || len(entries) != 0 {
+				t.Fatalf("failed inode allocation retained outputs/slots: %v err=%v", entries, err)
+			}
+		})
 	}
 }

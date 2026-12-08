@@ -339,10 +339,10 @@ func (f *readFile) readerMain() {
 		f.ioep.Destroy()
 		f.destroyed = true
 		f.server.filesMu.Unlock()
-		f.wg.Done() // allow AsyncFileServer.Close() to return
 		for _, dstFile := range f.dstFiles.Range {
 			dstFile.destroy()
 		}
+		f.wg.Done() // allow AsyncFileServer.Close() to return
 	}()
 
 	var (
@@ -518,10 +518,10 @@ func (f *writeFile) writerMain() {
 		f.ioep.Destroy()
 		f.destroyed = true
 		f.server.filesMu.Unlock()
-		f.wg.Done() // allow AsyncFileServer.Close() to return
 		for _, srcFile := range f.srcFiles.Range {
 			srcFile.destroy()
 		}
+		f.wg.Done() // allow AsyncFileServer.Close() to return
 	}()
 
 	var (
