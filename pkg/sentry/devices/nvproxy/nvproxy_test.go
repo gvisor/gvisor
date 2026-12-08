@@ -15,6 +15,7 @@
 package nvproxy
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -127,7 +128,15 @@ func TestMIGDriverABI(t *testing.T) {
 			if want := version.Major() >= 550; haveGPUInstanceUUID != want {
 				t.Errorf("GPU instance UUID support = %t, want %t", haveGPUInstanceUUID, want)
 			}
-			for _, managementCommand := range []uint32{0xc6370101, 0xc6370102, 0xc6370105, 0xc6370106} {
+			// The control commands of NVC637 that change compute instances,
+			// from src/common/sdk/nvidia/inc/ctrl/ctrlc637.h.
+			const (
+				execPartitionsCreate = 0xc6370101
+				execPartitionsDelete = 0xc6370102
+				execPartitionsExport = 0xc6370105
+				execPartitionsImport = 0xc6370106
+			)
+			for _, managementCommand := range []uint32{execPartitionsCreate, execPartitionsDelete, execPartitionsExport, execPartitionsImport} {
 				if _, ok := abi.controlCmd[managementCommand]; ok {
 					t.Errorf("privileged MIG management command %#x was exposed", managementCommand)
 				}
@@ -380,52 +389,55 @@ func TestSharesDeviceOf(t *testing.T) {
 	}
 }
 
+// marshalNVCapAllocParams returns the bytes of params.
+func marshalNVCapAllocParams(params nvcapAllocParams) []byte {
+	buf := make([]byte, params.SizeBytes())
+	params.MarshalBytes(buf)
+	return buf
+}
+
 func TestNVCapObjectRestoreParams(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		class nvgpu.ClassID
+		// params are the saved parameters. want are the parameters that
+		// restoreParams(23) returns.
+		params, want nvcapAllocParams
 	}{
-		{name: "GPU instance", class: nvgpu.AMPERE_SMC_PARTITION_REF},
-		{name: "compute instance", class: nvgpu.AMPERE_SMC_EXEC_PARTITION_REF},
+		{
+			name:   "GPU instance",
+			class:  nvgpu.AMPERE_SMC_PARTITION_REF,
+			params: &nvgpu.NVC637_ALLOCATION_PARAMETERS{CapDescriptor: 7, SwizzID: 3},
+			want:   &nvgpu.NVC637_ALLOCATION_PARAMETERS{CapDescriptor: 23, SwizzID: 3},
+		},
+		{
+			name:   "compute instance",
+			class:  nvgpu.AMPERE_SMC_EXEC_PARTITION_REF,
+			params: &nvgpu.NVC638_ALLOCATION_PARAMETERS{CapDescriptor: 7, ExecPartitionID: 2},
+			want:   &nvgpu.NVC638_ALLOCATION_PARAMETERS{CapDescriptor: 23, ExecPartitionID: 2},
+		},
+		{
+			name:   "MIG monitor session",
+			class:  nvgpu.AMPERE_SMC_MONITOR_SESSION,
+			params: &nvgpu.NVC640_ALLOCATION_PARAMETERS{CapDescriptor: 7},
+			want:   &nvgpu.NVC640_ALLOCATION_PARAMETERS{CapDescriptor: 23},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var original []byte
-			switch tc.class {
-			case nvgpu.AMPERE_SMC_PARTITION_REF:
-				params := nvgpu.NVC637_ALLOCATION_PARAMETERS{CapDescriptor: 7, SwizzID: 3}
-				original = make([]byte, params.SizeBytes())
-				params.MarshalBytes(original)
-			case nvgpu.AMPERE_SMC_EXEC_PARTITION_REF:
-				params := nvgpu.NVC638_ALLOCATION_PARAMETERS{CapDescriptor: 7, ExecPartitionID: 2}
-				original = make([]byte, params.SizeBytes())
-				params.MarshalBytes(original)
-			}
+			saved := marshalNVCapAllocParams(tc.params)
 			obj := &nvcapObject{
 				object: object{class: tc.class},
-				params: capturedRmAllocParams{allocParams: original},
-			}
-			if _, ok := any(obj).(restorableObjectImpl); !ok {
-				t.Fatal("nvcapObject does not support checkpoint restore")
+				params: capturedRmAllocParams{allocParams: bytes.Clone(saved)},
 			}
 			restored, err := obj.restoreParams(23)
 			if err != nil {
-				t.Fatalf("restoreParams() failed: %v", err)
+				t.Fatalf("restoreParams(23) failed: %v", err)
 			}
-			switch tc.class {
-			case nvgpu.AMPERE_SMC_PARTITION_REF:
-				var got, saved nvgpu.NVC637_ALLOCATION_PARAMETERS
-				got.UnmarshalBytes(restored.allocParams)
-				saved.UnmarshalBytes(original)
-				if got.CapDescriptor != 23 || got.SwizzID != 3 || saved.CapDescriptor != 7 {
-					t.Errorf("restored = %+v, saved = %+v", got, saved)
-				}
-			case nvgpu.AMPERE_SMC_EXEC_PARTITION_REF:
-				var got, saved nvgpu.NVC638_ALLOCATION_PARAMETERS
-				got.UnmarshalBytes(restored.allocParams)
-				saved.UnmarshalBytes(original)
-				if got.CapDescriptor != 23 || got.ExecPartitionID != 2 || saved.CapDescriptor != 7 {
-					t.Errorf("restored = %+v, saved = %+v", got, saved)
-				}
+			if want := marshalNVCapAllocParams(tc.want); !bytes.Equal(restored.allocParams, want) {
+				t.Errorf("restoreParams(23) returned the parameters %x, want %x", restored.allocParams, want)
+			}
+			if got := obj.params.allocParams; !bytes.Equal(got, saved) {
+				t.Errorf("restoreParams(23) changed the saved parameters to %x, want %x", got, saved)
 			}
 		})
 	}
@@ -440,14 +452,15 @@ func TestNVCapObjectRestoreParamsRejectInvalid(t *testing.T) {
 		{name: "unknown allocation class", class: nvgpu.NV01_DEVICE_0, params: make([]byte, 16)},
 		{name: "short GPU instance parameters", class: nvgpu.AMPERE_SMC_PARTITION_REF, params: make([]byte, 8)},
 		{name: "short compute instance parameters", class: nvgpu.AMPERE_SMC_EXEC_PARTITION_REF, params: make([]byte, 8)},
+		{name: "short MIG monitor session parameters", class: nvgpu.AMPERE_SMC_MONITOR_SESSION, params: make([]byte, 4)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := &nvcapObject{
 				object: object{class: tc.class},
 				params: capturedRmAllocParams{allocParams: tc.params},
 			}
-			if _, err := obj.restoreParams(23); err == nil {
-				t.Fatal("restoreParams() unexpectedly accepted invalid state")
+			if got, err := obj.restoreParams(23); err == nil {
+				t.Errorf("restoreParams(23) = %+v, want an error", got)
 			}
 		})
 	}
