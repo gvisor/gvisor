@@ -465,7 +465,7 @@ func (c *Container) CheckpointResume(ctx context.Context, name string) error {
 // Logs is analogous 'docker logs'.
 func (c *Container) Logs(ctx context.Context) (string, error) {
 	var out bytes.Buffer
-	err := c.logs(ctx, &out, &out)
+	err := c.LogsTo(ctx, &out, &out)
 	return out.String(), err
 }
 
@@ -473,37 +473,28 @@ func (c *Container) Logs(ctx context.Context) (string, error) {
 func (c *Container) OutputStreams(ctx context.Context) (string, string, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	err := c.logs(ctx, &stdout, &stderr)
+	err := c.LogsTo(ctx, &stdout, &stderr)
 	return stdout.String(), stderr.String(), err
 }
 
-func (c *Container) logs(ctx context.Context, stdout, stderr *bytes.Buffer) error {
-	opts := container.LogsOptions{ShowStdout: true, ShowStderr: true}
-	writer, err := c.client.ContainerLogs(ctx, c.id, opts)
-	if err != nil {
-		return err
-	}
-	defer writer.Close()
-	_, err = stdcopy.StdCopy(stdout, stderr, writer)
-
-	return err
+// LogsTo copies the container's available multiplexed output to stdout and
+// stderr. Use the same writer to combine streams or io.Discard to ignore one.
+func (c *Container) LogsTo(ctx context.Context, stdout, stderr io.Writer) error {
+	return c.copyLogs(ctx, stdout, stderr, false)
 }
 
 // StreamLogs streams the container's combined stdout and stderr to the given writer.
 func (c *Container) StreamLogs(ctx context.Context, w io.Writer) error {
-	opts := container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: true}
-	reader, err := c.client.ContainerLogs(ctx, c.id, opts)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	_, err = stdcopy.StdCopy(w, w, reader)
-	return err
+	return c.StreamOutput(ctx, w, w)
 }
 
 // StreamOutput streams stdout and stderr to the given writers.
 func (c *Container) StreamOutput(ctx context.Context, stdout, stderr io.Writer) error {
-	opts := container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: true}
+	return c.copyLogs(ctx, stdout, stderr, true)
+}
+
+func (c *Container) copyLogs(ctx context.Context, stdout, stderr io.Writer, follow bool) error {
+	opts := container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: follow}
 	reader, err := c.client.ContainerLogs(ctx, c.id, opts)
 	if err != nil {
 		return err
