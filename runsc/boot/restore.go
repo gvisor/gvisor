@@ -426,6 +426,13 @@ func (r *restorer) restore(l *Loader) error {
 	eventsCu := cleanup.Make(l.eventMu.Unlock)
 	defer eventsCu.Clean()
 
+	// Monitors attached to the replaced kernel must not identify restored tasks.
+	l.mu.Lock()
+	for _, proc := range l.processes {
+		proc.goferMonitorID = 0
+	}
+	l.mu.Unlock()
+
 	// Release the kernel and replace it with a new one that will be restored into.
 	var oldNvidiaDriverVersion nvconf.DriverVersion
 	if l.k != nil {

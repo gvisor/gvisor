@@ -19,6 +19,7 @@ import (
 	"context"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/state"
 )
 
@@ -399,5 +400,340 @@ func TestContainerCgroupIDs(t *testing.T) {
 	}
 	if _, ok := k.ContainerCgroupID("without-cgroup"); ok {
 		t.Fatal("container without a cgroup owns a directory")
+	}
+}
+
+func TestContainerCPUReusedCgroup(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		name := "hostless"
+		if host {
+			name = "host"
+		}
+		t.Run(name, func(t *testing.T) {
+			k := &Kernel{}
+			k.containerCPU.lifetime = map[string]uint64{"reused": 520, "peer": 80}
+			k.containerCPU.taskTotal = 600
+			guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"reused": 520, "peer": 80}, nil)
+			k.AccountContainerCPU(guest, "cgroup", 600, true, host)
+			k.RetireContainerCPU("reused")
+			k.SetContainerCPUFromTasks("reused", true)
+
+			check := func(raw, hostCPU, want uint64, missing bool) {
+				t.Helper()
+				guest := map[string]uint64{"peer": 100}
+				var unreadable []string
+				if missing {
+					unreadable = []string{"reused"}
+				} else {
+					guest["reused"] = raw
+				}
+				k.containerCPU.taskTotal = hostCPU
+				guest = k.ContainerCPUUsageWithFallback(guest, unreadable)
+				if guest["reused"] != want {
+					t.Fatalf("replacement guest CPU = %d, want %d (retained cgroup=%d)", guest["reused"], want, raw)
+				}
+				allocated := k.AccountContainerCPU(guest, "cgroup", hostCPU, true, host)
+				if allocated["reused"] != want || allocated["peer"] != 100 {
+					t.Fatalf("allocation = %v, want reused=%d peer=100", allocated, want)
+				}
+			}
+			check(540, 620, 0, false)
+			// Own and foreign CPU arrive in the same host observation window.
+			k.containerCPU.lifetime["reused"] = 3
+			check(573, 653, 3, false)
+			// Foreign tasks can continue burning CPU while the replacement is idle.
+			check(603, 683, 3, false)
+			k.containerCPU.lifetime["reused"] = 10
+			check(610, 690, 10, false)
+			check(0, 690, 10, true)
+			if k.containerCPU.retiredAllocated != 520 {
+				t.Errorf("retired allocation = %d, want 520", k.containerCPU.retiredAllocated)
+			}
+		})
+	}
+}
+
+func TestContainerCPUReusedCgroupRestore(t *testing.T) {
+	k := &Kernel{containerNames: map[string]string{"old": "workload"}}
+	k.SetContainerCPUFromTasks("old", true)
+	k.containerCPU.lifetime = map[string]uint64{"old": 7}
+	guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"old": 540}, nil)
+	k.AccountContainerCPU(guest, "cgroup", 0, false, false)
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, &k.containerCPU); err != nil {
+		t.Fatal(err)
+	}
+	restored := &Kernel{containerNames: k.containerNames}
+	if _, err := state.Load(context.Background(), &buf, &restored.containerCPU); err != nil {
+		t.Fatal(err)
+	}
+	restored.afterLoad(context.Background())
+	restored.RestoreContainerMapping(map[string]string{"workload": "new"})
+	guest = restored.ContainerCPUUsageWithFallback(map[string]uint64{"new": 900}, nil)
+	if guest["new"] != 7 {
+		t.Fatalf("restored replacement CPU = %v, want new=7", guest)
+	}
+	if got := restored.AccountContainerCPU(guest, "cgroup", 0, false, false)["new"]; got != 7 {
+		t.Fatalf("restored allocation = %d, want 7", got)
+	}
+	restored.containerCPU.lifetime["new"] = 12
+	guest = restored.ContainerCPUUsageWithFallback(map[string]uint64{"new": 1200}, nil)
+	if got := restored.AccountContainerCPU(guest, "cgroup", 0, false, false)["new"]; got != 12 {
+		t.Fatalf("replacement's own CPU stopped growing after restore: %d, want 12", got)
+	}
+	restored.RetireContainerCPU("new")
+	guest = restored.ContainerCPUUsageWithFallback(map[string]uint64{"new": 15}, nil)
+	if guest["new"] != 15 {
+		t.Fatalf("new lifetime kept the previous source policy: %v, want new=15", guest)
+	}
+}
+
+func TestContainerCPUReusedCgroupFirstHostSample(t *testing.T) {
+	k := &Kernel{}
+	k.containerCPU.lifetime = map[string]uint64{"old": 520, "peer": 80}
+	k.RetireContainerCPU("old")
+	k.SetContainerCPUFromTasks("old", true)
+	k.containerCPU.lifetime["old"] = 3
+	k.containerCPU.taskTotal = 633
+	guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"old": 553, "peer": 80}, nil)
+	got := k.AccountContainerCPU(guest, "cgroup", 633, true, true)
+	if got["old"] != 3 || got["peer"] != 80 || k.containerCPU.retiredAllocated != 520 || k.containerCPU.overhead != 30 {
+		t.Fatalf("first host allocation=%v retired=%d overhead=%d, want old=3 peer=80 retired=520 overhead=30", got, k.containerCPU.retiredAllocated, k.containerCPU.overhead)
+	}
+}
+
+func TestContainerCPUReusedCgroupHostReadGaps(t *testing.T) {
+	for _, gap := range []string{"zero", "invalid", "stale", "zero source change"} {
+		t.Run(gap, func(t *testing.T) {
+			k := &Kernel{}
+			k.containerCPU.lifetime = map[string]uint64{"app": 10}
+			k.containerCPU.taskTotal = 10
+			k.SetContainerCPUFromTasks("app", true)
+			k.AccountContainerCPU(map[string]uint64{"app": 10}, "cgroup", 10, true, true)
+			// Leave room below the task-clock ceiling so it cannot hide a
+			// denominator that forgets foreign CPU during the read gap.
+			k.containerCPU.lifetime["app"] = 20
+			k.containerCPU.taskTotal = 20
+			if got := k.AccountContainerCPU(map[string]uint64{"app": 20}, "cgroup", 15, true, true)["app"]; got != 15 {
+				t.Fatalf("initial skewed allocation=%d, want 15", got)
+			}
+			k.containerCPU.taskTotal = 50
+			host, valid := uint64(15), true
+			if gap == "invalid" {
+				host, valid = 0, false
+			} else if gap == "stale" {
+				host = 14
+			}
+			source := "cgroup"
+			if gap == "zero source change" {
+				source = "sentry"
+			}
+			k.AccountContainerCPU(map[string]uint64{"app": 20}, source, host, valid, true)
+			k.containerCPU.lifetime["app"] = 23
+			k.containerCPU.taskTotal = 53
+			got := k.AccountContainerCPU(map[string]uint64{"app": 23}, source, 48, true, true)
+			if got["app"] != 18 || k.containerCPU.overhead != 30 {
+				t.Fatalf("after %s host read allocation=%v overhead=%d, want app=18 overhead=30", gap, got, k.containerCPU.overhead)
+			}
+		})
+	}
+}
+
+func TestContainerCPUReusedCgroupRefreshesTaskSample(t *testing.T) {
+	k := &Kernel{}
+	k.SetContainerCPUFromTasks("app", true)
+	k.containerCPU.lifetime = map[string]uint64{"app": 3}
+	k.containerCPU.taskTotal = 3
+	guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"app": 500}, nil)
+	// The ticker can run after guest selection but before host allocation.
+	k.containerCPU.lifetime["app"] = 5
+	k.containerCPU.taskTotal = 5
+	first := k.AccountContainerCPU(guest, "cgroup", 5, true, true)
+	if guest["app"] != 5 || first["app"] != 5 {
+		t.Fatalf("incoherent task sample: guest=%v allocation=%v, want app=5", guest, first)
+	}
+	k.containerCPU.taskTotal = 35
+	guest = k.ContainerCPUUsageWithFallback(map[string]uint64{"app": 530}, nil)
+	if got := k.AccountContainerCPU(guest, "cgroup", 35, true, true)["app"]; got != 5 {
+		t.Fatalf("idle replacement received the next foreign host interval: %d, want 5", got)
+	}
+}
+
+func TestContainerCPUFreshCgroupClearsTaskPolicy(t *testing.T) {
+	k := &Kernel{}
+	k.SetContainerCPUFromTasks("app", true)
+	k.SetContainerCPUFromTasks("app", false)
+	if len(k.ContainerCPUUsesTasks()) != 0 || len(k.containerCPU.taskOnly) != 0 {
+		t.Fatal("fresh cgroup retained the failed attempt's task-only policy")
+	}
+	guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"app": 10}, nil)
+	k.containerCPU.taskTotal = 100
+	if got := k.AccountContainerCPU(guest, "cgroup", 100, true, true)["app"]; got != 100 {
+		t.Fatalf("fresh cgroup host allocation=%d, want unchanged cgroup allocation 100", got)
+	}
+}
+
+func TestContainerCPUIgnoresReapedTaskTick(t *testing.T) {
+	k := &Kernel{}
+	old := &Task{containerID: "reused"}
+	old.gostate.Store(uint64(TaskGoroutineRunningSys))
+	old.exitState.Store(uint32(TaskExitDead))
+	k.RetireContainerCPU("reused")
+	k.containerCPUMu.Lock()
+	k.accountTaskContainerCPU(old)
+	k.containerCPUMu.Unlock()
+	if got := k.ContainerCPUUsage()["reused"]; got != 0 || k.containerCPU.taskTotal != 0 {
+		t.Fatalf("reaped task charged after retirement: lifetime=%d total=%d", got, k.containerCPU.taskTotal)
+	}
+	live := &Task{containerID: "reused"}
+	live.gostate.Store(uint64(TaskGoroutineRunningSys))
+	k.containerCPUMu.Lock()
+	k.accountTaskContainerCPU(live)
+	k.containerCPUMu.Unlock()
+	want := uint64(linux.ClockTick.Nanoseconds())
+	if got := k.ContainerCPUUsage()["reused"]; got != want || k.containerCPU.taskTotal != want {
+		t.Fatalf("live replacement tick: lifetime=%d total=%d, want %d", got, k.containerCPU.taskTotal, want)
+	}
+}
+
+func TestContainerCPUReusedCgroupHostRestore(t *testing.T) {
+	k := &Kernel{containerNames: map[string]string{"old": "workload"}}
+	k.SetContainerCPUFromTasks("old", true)
+	k.containerCPU.lifetime = map[string]uint64{"old": 10}
+	k.containerCPU.taskTotal = 10
+	k.AccountContainerCPU(map[string]uint64{"old": 10}, "cgroup", 10, true, true)
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, &k.containerCPU); err != nil {
+		t.Fatal(err)
+	}
+	restored := &Kernel{containerNames: k.containerNames}
+	if _, err := state.Load(context.Background(), &buf, &restored.containerCPU); err != nil {
+		t.Fatal(err)
+	}
+	if restored.containerCPU.taskTotal != 10 || restored.containerCPU.taskPrev != 10 {
+		t.Fatalf("task clocks did not survive checkpoint: total=%d previous=%d", restored.containerCPU.taskTotal, restored.containerCPU.taskPrev)
+	}
+	restored.afterLoad(context.Background())
+	restored.RestoreContainerMapping(map[string]string{"workload": "new"})
+	restored.containerCPU.lifetime["new"] = 13
+	restored.containerCPU.taskTotal = 43
+	guest := restored.ContainerCPUUsageWithFallback(map[string]uint64{"new": 900}, nil)
+	if got := restored.AccountContainerCPU(guest, "cgroup", 5, true, true)["new"]; got != 10 {
+		t.Fatalf("restore changed old allocation: %d, want 10", got)
+	}
+	restored.containerCPU.lifetime["new"] = 16
+	restored.containerCPU.taskTotal = 76
+	guest = restored.ContainerCPUUsageWithFallback(map[string]uint64{"new": 1000}, nil)
+	got := restored.AccountContainerCPU(guest, "cgroup", 38, true, true)
+	if got["new"] != 13 || restored.containerCPU.overhead != 35 {
+		t.Fatalf("post-restore mixed interval allocation=%v overhead=%d, want new=13 overhead=35", got, restored.containerCPU.overhead)
+	}
+}
+
+func TestContainerCPUReusedCgroupPreservesLargerGuestWeight(t *testing.T) {
+	k := &Kernel{}
+	k.SetContainerCPUFromTasks("app", true)
+	k.containerCPU.lifetime = map[string]uint64{"app": 3}
+	k.containerCPU.taskTotal = 3
+	guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"app": 500, "peer": 30}, nil)
+	got := k.AccountContainerCPU(guest, "cgroup", 33, true, true)
+	if got["app"] != 3 || got["peer"] != 30 {
+		t.Fatalf("guest weight was replaced by the smaller task clock: %v, want app=3 peer=30", got)
+	}
+}
+
+func TestContainerCPUReusedCgroupRetainsOwnCPUAcrossSourceChange(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		for _, zero := range []bool{false, true} {
+			k := &Kernel{}
+			k.SetContainerCPUFromTasks("app", true)
+			k.containerCPU.lifetime = map[string]uint64{"app": 10}
+			k.containerCPU.taskTotal = 10
+			k.AccountContainerCPU(map[string]uint64{"app": 10}, "cgroup", 10, true, host)
+			k.containerCPU.lifetime["app"] = 13
+			k.containerCPU.taskTotal = 43
+			hostCPU := uint64(43)
+			if zero {
+				hostCPU = 10
+			}
+			k.AccountContainerCPU(map[string]uint64{"app": 13}, "sentry", hostCPU, true, host)
+			got := k.AccountContainerCPU(map[string]uint64{"app": 13}, "sentry", 43, true, host)
+			if got["app"] != 13 {
+				t.Fatalf("host=%t zero=%t lost own CPU across source change: %v, want app=13", host, zero, got)
+			}
+		}
+	}
+}
+
+func TestContainerCPUReusedCgroupHostSampleSkew(t *testing.T) {
+	k := &Kernel{}
+	k.SetContainerCPUFromTasks("app", true)
+	k.containerCPU.lifetime = map[string]uint64{"app": 10}
+	k.containerCPU.taskTotal = 10
+	k.AccountContainerCPU(map[string]uint64{"app": 10}, "cgroup", 10, true, true)
+	// Host sees own +10 before the guest snapshot also sees foreign +90.
+	k.containerCPU.lifetime["app"] = 20
+	k.containerCPU.taskTotal = 110
+	first := k.AccountContainerCPU(map[string]uint64{"app": 20}, "cgroup", 20, true, true)
+	if first["app"] != 11 {
+		t.Fatalf("first skewed sample=%v, want app=11", first)
+	}
+	// The next host sample catches up while the replacement uses another +10.
+	k.containerCPU.lifetime["app"] = 30
+	k.containerCPU.taskTotal = 120
+	second := k.AccountContainerCPU(map[string]uint64{"app": 30}, "cgroup", 120, true, true)
+	if second["app"] != 30 {
+		t.Fatalf("second skewed sample=%v, want app=30", second)
+	}
+}
+
+func TestContainerCPUReusedCgroupDoesNotRepayIdleTasks(t *testing.T) {
+	for _, visiblePeer := range []bool{false, true} {
+		name := "migrated peer"
+		if visiblePeer {
+			name = "visible peer"
+		}
+		t.Run(name, func(t *testing.T) {
+			k := &Kernel{}
+			k.SetContainerCPUFromTasks("app", true)
+			k.containerCPU.lifetime = map[string]uint64{"app": 10}
+			k.containerCPU.taskTotal = 10
+			k.AccountContainerCPU(map[string]uint64{"app": 10, "peer": 0}, "cgroup", 10, true, true)
+			// The task clock can lead the host clock, leaving CPU unallocated.
+			k.containerCPU.lifetime["app"] = 20
+			k.containerCPU.taskTotal = 20
+			first := k.AccountContainerCPU(map[string]uint64{"app": 20, "peer": 0}, "cgroup", 15, true, true)
+			if first["app"] != 15 {
+				t.Fatalf("first allocation=%v, want app=15", first)
+			}
+			// Only the peer runs in the next interval. Outstanding task CPU
+			// is a cumulative ceiling, not a weight for this idle interval.
+			k.containerCPU.taskTotal = 50
+			peer := uint64(0)
+			if visiblePeer {
+				peer = 30
+			}
+			second := k.AccountContainerCPU(map[string]uint64{"app": 20, "peer": peer}, "cgroup", 45, true, true)
+			if second["app"] != 15 || second["peer"] != peer {
+				t.Fatalf("idle allocation=%v, want app=15 peer=%d", second, peer)
+			}
+			if got, want := k.containerCPU.overhead, uint64(30)-peer; got != want {
+				t.Fatalf("overhead=%d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestContainerCPUReusedCgroupCapsFirstHostSample(t *testing.T) {
+	k := &Kernel{}
+	k.RetireContainerCPU("app")
+	k.SetContainerCPUFromTasks("app", true)
+	k.containerCPU.lifetime = map[string]uint64{"app": 10}
+	k.containerCPU.taskTotal = 10
+	// The old instance used host CPU without being observed by the task ticker.
+	guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"app": 15}, nil)
+	got := k.AccountContainerCPU(guest, "cgroup", 15, true, true)
+	if got["app"] != 10 || k.containerCPU.overhead != 5 {
+		t.Fatalf("replacement inherited prior host CPU: allocation=%v overhead=%d, want app=10 overhead=5", got, k.containerCPU.overhead)
 	}
 }

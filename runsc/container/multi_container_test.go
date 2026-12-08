@@ -4823,3 +4823,131 @@ func TestMultiContainerJoinPIDNSOwnerWithoutProcess(t *testing.T) {
 		t.Errorf("sandbox did not survive: root container unusable: %v", err)
 	}
 }
+
+func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	setupTestRootDir(t, conf)
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd, sleepCmd)
+	mnt := specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"}
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, mnt)
+	}
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting containers: %v", err)
+	}
+	defer cleanup()
+	old, peer := containers[1], containers[2]
+	if old.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatal("test requires a hostless sandbox")
+	}
+	cpuFile := controlapi.CgroupControlFile{Controller: "cpu", Path: "/" + old.ID, Name: "cpu.stat"}
+	readCPU := func() uint64 {
+		t.Helper()
+		raw, err := containers[0].Sandbox.CgroupsReadControlFile(cpuFile)
+		if err != nil {
+			t.Fatalf("reading retained cgroup CPU: %v", err)
+		}
+		for _, line := range strings.Split(raw, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 2 && fields[0] == "usage_usec" {
+				value, err := strconv.ParseUint(fields[1], 10, 64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return value * 1000
+			}
+		}
+		t.Fatalf("cpu.stat has no usage_usec: %q", raw)
+		return 0
+	}
+	burn := func(c *Container) {
+		t.Helper()
+		before := readCPU()
+		for attempt := 0; attempt < 10; attempt++ {
+			if ws, err := execute(conf, c, "/bin/sh", "-c", "i=0; while [ \"$i\" -lt 50000 ]; do i=$((i+1)); done"); err != nil || ws != 0 {
+				t.Fatalf("CPU-burning exec: status=%v err=%v", ws, err)
+			}
+			if readCPU() > before {
+				return
+			}
+		}
+		t.Fatal("CPU-burning execs did not advance the cgroup clock")
+	}
+	burn(old)
+	before, err := old.Event()
+	if err != nil || before.ContainerUsage[old.ID] == 0 {
+		t.Fatalf("old container did not accrue CPU: event=%+v err=%v", before, err)
+	}
+	peerPIDs := controlapi.CgroupControlFile{Controller: "cgroup", Path: "/" + peer.ID, Name: "cgroup.procs"}
+	pids, err := peer.Sandbox.CgroupsReadControlFile(peerPIDs)
+	if err != nil || len(strings.Fields(pids)) != 1 {
+		t.Fatalf("peer cgroup PIDs = %q, err=%v; want one sleeping process", pids, err)
+	}
+	retainedPIDs := controlapi.CgroupControlFile{Controller: "cgroup", Path: "/" + old.ID, Name: "cgroup.procs"}
+	if err := peer.Sandbox.CgroupsWriteControlFile(retainedPIDs, strings.TrimSpace(pids)); err != nil {
+		t.Fatalf("moving foreign process into old cgroup: %v", err)
+	}
+	if err := old.Destroy(); err != nil {
+		t.Fatalf("destroying old container: %v", err)
+	}
+	if got := readCPU(); got == 0 {
+		t.Fatal("populated cgroup did not retain the old CPU")
+	}
+	replacements, cleanupReplacement, err := startContainers(conf, []*specs.Spec{podSpecs[1]}, []string{ids[1]})
+	if err != nil {
+		t.Fatalf("reusing container ID: %v", err)
+	}
+	defer cleanupReplacement()
+	replacement := replacements[0]
+	if err := replacement.SignalContainer(unix.SIGSTOP, false); err != nil {
+		t.Fatalf("stopping replacement: %v", err)
+	}
+	pid := initPID(t, replacement)
+	if err := testutil.Poll(func() error {
+		status, err := executeCombinedOutput(conf, containers[0], nil, "/bin/cat", fmt.Sprintf("/proc/%d/status", pid))
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		if !strings.Contains(string(status), "State:\tT") {
+			return fmt.Errorf("replacement has not stopped: %s", status)
+		}
+		return nil
+	}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	first, err := replacement.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Event.Data.CPU.Usage.Total != first.ContainerUsage[replacement.ID] {
+		t.Fatalf("first hostless Event total=%d guest=%d", first.Event.Data.CPU.Usage.Total, first.ContainerUsage[replacement.ID])
+	}
+	retained := readCPU()
+	if guest := first.ContainerUsage[replacement.ID]; guest >= retained {
+		t.Fatalf("replacement inherited retained CPU: guest=%d cgroup=%d", guest, retained)
+	}
+	burn(peer)
+	if got := readCPU(); got <= retained {
+		t.Fatalf("foreign exec did not grow retained cgroup CPU: %d -> %d", retained, got)
+	}
+	after, err := replacement.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ContainerUsage[replacement.ID] != first.ContainerUsage[replacement.ID] || after.Event.Data.CPU.Usage.Total != first.Event.Data.CPU.Usage.Total {
+		t.Fatalf("foreign CPU charged to stopped replacement: before=%+v after=%+v", first, after)
+	}
+	if err := replacement.SignalContainer(unix.SIGCONT, false); err != nil {
+		t.Fatalf("resuming replacement: %v", err)
+	}
+	burn(replacement)
+	own, err := replacement.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if own.ContainerUsage[replacement.ID] <= after.ContainerUsage[replacement.ID] || own.Event.Data.CPU.Usage.Total <= after.Event.Data.CPU.Usage.Total {
+		t.Fatalf("replacement's own CPU did not grow: before=%+v after=%+v", after, own)
+	}
+}

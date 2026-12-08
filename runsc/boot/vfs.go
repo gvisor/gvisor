@@ -1567,11 +1567,11 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 		}
 		// EEXIST is tolerated to allow container ID reuse after a destroy that
 		// could not remove the cgroup.
-		if err := l.k.VFS().MkdirAt(ctx, creds, &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil &&
-			!linuxerr.Equals(linuxerr.EEXIST, err) {
+		err := l.k.VFS().MkdirAt(ctx, creds, &pop, &vfs.MkdirOptions{Mode: 0755})
+		if err != nil && !linuxerr.Equals(linuxerr.EEXIST, err) {
 			return nil, fmt.Errorf("creating container cgroup %q: %w", info.cid, err)
 		}
-		var err error
+		info.reusedCgroup2 = linuxerr.Equals(linuxerr.EEXIST, err)
 		vd, err = l.k.VFS().GetDentryAt(ctx, creds, &pop, &vfs.GetDentryOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("resolving container cgroup %q: %w", info.cid, err)

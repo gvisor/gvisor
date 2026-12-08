@@ -185,9 +185,14 @@ func (cm *containerManager) getCPUUsageFromCgroupsLocked() (map[string]uint64, e
 	var missing []string
 
 	isV2 := cm.l.k.Cgroup2FS().EverMounted()
+	taskOnly := cm.l.k.ContainerCPUUsesTasks()
 	for name, cid := range cm.l.containerIDs {
 		// Destroy retires this CID but leaves its name and v1 cgroup behind.
 		if _, active := cm.l.processes[execID{cid: cid}]; !active {
+			continue
+		}
+		if taskOnly[cid] {
+			missing = append(missing, cid)
 			continue
 		}
 		// Pause and other containers without a cgroup mount use task CPU.

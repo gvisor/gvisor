@@ -2862,6 +2862,19 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) {
 	k.containerCPU.guestPrev = remapContainerCPUValues(k.containerCPU.guestPrev, k.containerNames, containerIDs)
 	k.containerCPU.cgroupPrev = remapContainerCPUValues(k.containerCPU.cgroupPrev, k.containerNames, containerIDs)
 	k.containerCPU.allocated = remapContainerCPUValues(k.containerCPU.allocated, k.containerNames, containerIDs)
+	if len(k.containerCPU.taskOnly) != 0 {
+		taskOnly := make(map[string]bool, len(k.containerCPU.taskOnly))
+		for oldID := range k.containerCPU.taskOnly {
+			newID := oldID
+			if name, ok := k.containerNames[oldID]; ok {
+				if id, ok := containerIDs[name]; ok {
+					newID = id
+				}
+			}
+			taskOnly[newID] = true
+		}
+		k.containerCPU.taskOnly = taskOnly
+	}
 	k.containerCPUMu.Unlock()
 
 	newCgroupIDs := make(map[string]string, len(k.containerCgroupIDs))

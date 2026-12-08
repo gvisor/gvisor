@@ -14,12 +14,20 @@
 
 package kernel
 
-import "math/bits"
+import (
+	"math/bits"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
+)
 
 // containerCPUAccounting is saved with the Kernel. Its mutex lives on Kernel.
 // +stateify savable
 type containerCPUAccounting struct {
-	lifetime         map[string]uint64
+	lifetime map[string]uint64
+	taskOnly map[string]bool
+	// taskTotal never retires charges; taskPrev anchors it to accepted host samples.
+	taskTotal        uint64
+	taskPrev         uint64
 	retiredGuest     uint64
 	guestPrev        map[string]uint64
 	cgroupPrev       map[string]uint64
@@ -62,9 +70,54 @@ func (k *Kernel) ContainerCPUUsage() map[string]uint64 {
 	return usage
 }
 
-// ContainerCPUUsageWithFallback fills unreadable cgroups with their last
-// successful sample, or task lifetime usage before the first cgroup sample.
-// guest contains only successful cgroup reads; missing contains unreadable IDs.
+// SetContainerCPUFromTasks selects the container's task clock for guest CPU in
+// Event when it reuses a directory. Fresh directories use cgroup CPU.
+func (k *Kernel) SetContainerCPUFromTasks(id string, taskOnly bool) {
+	k.containerCPUMu.Lock()
+	defer k.containerCPUMu.Unlock()
+	if taskOnly {
+		if k.containerCPU.taskOnly == nil {
+			k.containerCPU.taskOnly = make(map[string]bool)
+		}
+		k.containerCPU.taskOnly[id] = true
+	} else {
+		delete(k.containerCPU.taskOnly, id)
+	}
+}
+
+// ContainerCPUUsesTasks permits skipping cgroup reads whose counters include
+// prior container instances or foreign tasks. The usual empty policy allocates nothing.
+func (k *Kernel) ContainerCPUUsesTasks() map[string]bool {
+	k.containerCPUMu.Lock()
+	defer k.containerCPUMu.Unlock()
+	if len(k.containerCPU.taskOnly) == 0 {
+		return nil
+	}
+	ids := make(map[string]bool, len(k.containerCPU.taskOnly))
+	for id := range k.containerCPU.taskOnly {
+		ids[id] = true
+	}
+	return ids
+}
+
+// accountTaskContainerCPU excludes a reaped task held by an old ticker snapshot.
+// Such a task can disappear from destroy's task scan before its goroutine exits.
+// +checklocks:k.containerCPUMu
+func (k *Kernel) accountTaskContainerCPU(t *Task) {
+	if t.ExitState() == TaskExitDead {
+		return
+	}
+	if k.containerCPU.lifetime == nil {
+		k.containerCPU.lifetime = make(map[string]uint64)
+	}
+	tick := uint64(linux.ClockTick.Nanoseconds())
+	k.containerCPU.lifetime[t.containerID] += tick
+	k.containerCPU.taskTotal += tick
+}
+
+// ContainerCPUUsageWithFallback uses task CPU for reused cgroups. Unreadable
+// cgroups retain their last sample, or use task CPU before their first sample.
+// guest contains successful reads; missing contains IDs without a cgroup sample.
 func (k *Kernel) ContainerCPUUsageWithFallback(guest map[string]uint64, missing []string) map[string]uint64 {
 	k.containerCPUMu.Lock()
 	defer k.containerCPUMu.Unlock()
@@ -73,6 +126,10 @@ func (k *Kernel) ContainerCPUUsageWithFallback(guest map[string]uint64, missing 
 		a.cgroupPrev = make(map[string]uint64)
 	}
 	for id, value := range guest {
+		if a.taskOnly[id] {
+			guest[id] = a.lifetime[id]
+			continue
+		}
 		if _, seen := a.cgroupPrev[id]; !seen {
 			if _, hadBaseline := a.guestPrev[id]; hadBaseline {
 				// The first cgroup sample cannot be compared with sentry CPU.
@@ -82,7 +139,9 @@ func (k *Kernel) ContainerCPUUsageWithFallback(guest map[string]uint64, missing 
 		a.cgroupPrev[id] = value
 	}
 	for _, id := range missing {
-		if value, ok := a.cgroupPrev[id]; ok {
+		if a.taskOnly[id] {
+			guest[id] = a.lifetime[id]
+		} else if value, ok := a.cgroupPrev[id]; ok {
 			guest[id] = value
 		} else if value, ok := a.lifetime[id]; ok {
 			guest[id] = value
@@ -108,6 +167,7 @@ func (k *Kernel) RetireContainerCPU(id string) {
 	a.retiredPrev += a.guestPrev[id]
 	a.retiredAllocated += a.allocated[id]
 	delete(a.lifetime, id)
+	delete(a.taskOnly, id)
 	delete(a.guestPrev, id)
 	delete(a.cgroupPrev, id)
 	delete(a.allocated, id)
@@ -116,14 +176,27 @@ func (k *Kernel) RetireContainerCPU(id string) {
 // AccountContainerCPU apportions only new host CPU using new guest CPU when
 // the sandbox has a configured host cgroup. A failed host read freezes that
 // mode's totals; explicitly hostless sandboxes use guest lifetime deltas.
+// Task-backed guest entries are refreshed in place with the allocation snapshot.
 func (k *Kernel) AccountContainerCPU(guest map[string]uint64, source string, host uint64, hostValid, hostConfigured bool) map[string]uint64 {
 	k.containerCPUMu.Lock()
 	defer k.containerCPUMu.Unlock()
 	a := &k.containerCPU
+	// Refresh task-backed entries with the aggregate under the same mutex.
+	// The ticker may have advanced since the cgroup snapshot was collected.
+	for id := range a.taskOnly {
+		if _, present := guest[id]; present {
+			guest[id] = a.lifetime[id]
+		}
+	}
 	if a.allocated == nil {
 		a.allocated = make(map[string]uint64)
 	}
 	if !hostConfigured {
+		for id := range a.taskOnly {
+			if value, present := guest[id]; present && value > a.allocated[id] {
+				a.allocated[id] = value
+			}
+		}
 		if a.epochReset {
 			// Restore starts a new observation epoch, but the guest clock
 			// may have kept running before the first Event. The source and
@@ -138,6 +211,9 @@ func (k *Kernel) AccountContainerCPU(guest map[string]uint64, source string, hos
 			return a.currentAllocations(guest)
 		}
 		for id, value := range guest {
+			if a.taskOnly[id] {
+				continue
+			}
 			if value > a.guestPrev[id] {
 				a.allocated[id] += value - a.guestPrev[id]
 			}
@@ -158,11 +234,12 @@ func (k *Kernel) AccountContainerCPU(guest map[string]uint64, source string, hos
 			// preserve old charges and keep the first host value as overhead.
 			a.overhead += host
 		} else {
-			a.distribute(host, guest, true)
+			a.distribute(host, guest, true, false)
 		}
 		a.hostSeen = true
 		a.epochReset = false
 		a.hostPrev = host
+		a.taskPrev = a.taskTotal
 		a.source = source
 		a.setGuestBaseline(guest)
 		return a.currentAllocations(guest)
@@ -174,11 +251,24 @@ func (k *Kernel) AccountContainerCPU(guest map[string]uint64, source string, hos
 	delta := host - a.hostPrev
 	a.hostPrev = host
 	if source != a.source || a.guestDecreased(guest) {
-		// Guest accounting changed basis; charge the unmatched host window
-		// to overhead rather than moving it to another container.
-		a.overhead += delta
+		// Task-only clocks remain comparable when other sources change.
+		// Use their interval weights and leave incomparable CPU as overhead.
+		a.distribute(delta, guest, false, true)
+		if delta != 0 {
+			a.taskPrev = a.taskTotal
+		}
 		a.source = source
+		previous := a.guestPrev
 		a.setGuestBaseline(guest)
+		if delta == 0 {
+			// Task clocks remain comparable. Keep their observation window
+			// open until an advancing host sample can use their weights.
+			for id := range a.taskOnly {
+				if _, present := guest[id]; present {
+					a.guestPrev[id] = previous[id]
+				}
+			}
+		}
 		return a.currentAllocations(guest)
 	}
 	if delta == 0 {
@@ -186,7 +276,8 @@ func (k *Kernel) AccountContainerCPU(guest map[string]uint64, source string, hos
 		// guest baseline until there is host CPU to distribute.
 		return a.currentAllocations(guest)
 	}
-	a.distribute(delta, guest, false)
+	a.distribute(delta, guest, false, false)
+	a.taskPrev = a.taskTotal
 	a.setGuestBaseline(guest)
 	return a.currentAllocations(guest)
 }
@@ -221,35 +312,64 @@ func (a *containerCPUAccounting) guestDecreased(guest map[string]uint64) bool {
 	return a.retiredGuest < a.retiredPrev
 }
 
-func (a *containerCPUAccounting) distribute(hostDelta uint64, guest map[string]uint64, initial bool) {
+func (a *containerCPUAccounting) guestWeight(id string, value uint64, initial bool) uint64 {
+	previous := a.guestPrev[id]
+	if initial {
+		previous = 0
+	}
+	if value > previous {
+		return value - previous
+	}
+	return 0
+}
+
+func (a *containerCPUAccounting) distribute(hostDelta uint64, guest map[string]uint64, initial, onlyTasks bool) {
 	var total uint64
 	for id, value := range guest {
-		if initial {
-			total += value
-		} else if value > a.guestPrev[id] {
-			total += value - a.guestPrev[id]
+		if !onlyTasks || a.taskOnly[id] {
+			total += a.guestWeight(id, value, initial)
 		}
 	}
-	retiredDelta := a.retiredGuest - a.retiredPrev
-	if initial {
-		retiredDelta = a.retiredGuest
+	var retiredDelta uint64
+	if !onlyTasks {
+		retiredDelta = a.retiredGuest - a.retiredPrev
+		if initial {
+			retiredDelta = a.retiredGuest
+		}
 	}
 	total += retiredDelta
+	if len(a.taskOnly) != 0 {
+		// A migrated task can advance the shared subtree without advancing
+		// its owner's cgroup. Keep that observed CPU in the denominator.
+		taskDelta := a.taskTotal
+		if !initial {
+			taskDelta -= a.taskPrev
+		}
+		total = max(total, taskDelta)
+	}
 	if total == 0 {
 		a.overhead += hostDelta
 		return
 	}
 	remaining := hostDelta
 	for id, value := range guest {
-		guestDelta := value
-		if !initial {
-			guestDelta -= a.guestPrev[id]
+		if onlyTasks && !a.taskOnly[id] {
+			continue
 		}
+		guestDelta := a.guestWeight(id, value, initial)
 		if guestDelta == 0 {
 			continue
 		}
 		hi, lo := bits.Mul64(hostDelta, guestDelta)
 		share, _ := bits.Div64(hi, lo, total)
+		if a.taskOnly[id] {
+			// A coarse task clock bounds this instance's cumulative share.
+			// Only new task CPU contributes to the interval's weight.
+			if value <= a.allocated[id] {
+				continue
+			}
+			share = min(share, value-a.allocated[id])
+		}
 		a.allocated[id] += share
 		remaining -= share
 	}

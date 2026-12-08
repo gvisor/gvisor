@@ -330,10 +330,7 @@ func (k *Kernel) runCPUClockTicker() {
 				t.appSysCPUClock.Add(linux.ClockTick)
 				t.tg.appSysCPUClockLast.Store(t)
 				t.tg.appSysCPUClock.Add(linux.ClockTick)
-				if k.containerCPU.lifetime == nil {
-					k.containerCPU.lifetime = make(map[string]uint64)
-				}
-				k.containerCPU.lifetime[t.containerID] += uint64(linux.ClockTick.Nanoseconds())
+				k.accountTaskContainerCPU(t)
 				userSysTickInc++
 			}
 		}

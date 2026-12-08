@@ -1363,8 +1363,8 @@ func testMultiContainerSharedVolumeCheckpointRestore(t *testing.T, cgroupMode st
 		t.Fatalf("CPU before checkpoint is zero: guest=%d exposed=%d", beforeGuest, beforeExposed)
 	}
 
-	// Exercise Event RPC while the real kernel checkpoint serializes CPU
-	// accounting. The RPC can run in a different client goroutine from SaveTo.
+	// Stress Event RPCs around a real checkpoint. Scheduling does not
+	// guarantee that an RPC overlaps kernel serialization.
 	ready := make(chan error, 1)
 	stopEvents := make(chan struct{})
 	type eventResults struct{ attempts, successes, errors int }
@@ -1397,10 +1397,7 @@ func testMultiContainerSharedVolumeCheckpointRestore(t *testing.T, cgroupMode st
 	checkpointErr := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: compression})
 	close(stopEvents)
 	results := <-eventsDone
-	if results.attempts == 0 {
-		t.Error("no Event RPC attempted during checkpoint")
-	}
-	t.Logf("Event RPCs during checkpoint: %d attempted, %d succeeded, %d rejected", results.attempts, results.successes, results.errors)
+	t.Logf("Event RPCs around checkpoint: %d attempted, %d succeeded, %d rejected", results.attempts, results.successes, results.errors)
 	if checkpointErr != nil {
 		t.Fatalf("error checkpointing container: %v", checkpointErr)
 	}

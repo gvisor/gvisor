@@ -121,6 +121,8 @@ type containerInfo struct {
 	// procArgs refers to the container's init task.
 	procArgs kernel.CreateProcessArgs
 
+	reusedCgroup2 bool
+
 	// stdioFDs contains stdin, stdout, and stderr.
 	stdioFDs []*fd.FD
 
@@ -279,8 +281,8 @@ type Loader struct {
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
 
-	// eventMu excludes Event's kernel reads from kernel replacement during
-	// restore. It is acquired before saveMu and mu.
+	// eventMu excludes Event snapshots and gofer monitor operations from kernel
+	// replacement during restore. It is acquired before saveMu and mu.
 	eventMu sync.RWMutex
 
 	// saveMu serializes save operations and Event cgroup/CPU snapshots.
@@ -319,6 +321,10 @@ type Loader struct {
 	//
 	// +checklocks:mu
 	processes map[execID]*execProcess
+
+	// nextGoferMonitorID distinguishes attempts across container ID reuse.
+	// +checklocks:mu
+	nextGoferMonitorID uint64
 
 	// containerIDs store container names and IDs to assist with restore and container
 	// naming when user didn't provide one.
@@ -443,6 +449,9 @@ type execID struct {
 type execProcess struct {
 	// tg will be nil for containers that haven't started yet.
 	tg *kernel.ThreadGroup
+
+	// goferMonitorID is zero before the first start attempt and after kernel replacement.
+	goferMonitorID uint64
 
 	// tty will be nil if the process is not attached to a terminal.
 	tty *host.TTYFileDescription
@@ -2053,13 +2062,19 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
 	}
 
+	l.k.SetContainerCPUFromTasks(info.cid, info.reusedCgroup2)
 	return tg, ttyFile, nil
 }
 
 // startGoferMonitor runs a goroutine to monitor gofer's health. It polls on
 // the gofer FD looking for disconnects, and kills the container processes if
 // the gofer connection disconnects.
+//
+// +checklocks:l.mu
 func (l *Loader) startGoferMonitor(info *containerInfo) {
+	l.nextGoferMonitorID++
+	monitorID := l.nextGoferMonitorID
+	l.processes[execID{cid: info.cid}].goferMonitorID = monitorID
 	// We need to pick a suitable gofer connection that is expected to be alive
 	// for the entire container lifecycle. Only the following can be used:
 	// 1. Rootfs gofer connection
@@ -2076,13 +2091,13 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 		log.Warningf("could not find a suitable gofer FD to monitor")
 		return
 	}
-	go l.monitorGofer(info.cid, goferFD)
+	go l.monitorGofer(info.cid, goferFD, monitorID)
 }
 
 // monitorGofer waits for goferFD to disconnect and kills cid's processes if
 // any task in cid has not yet begun exiting. It returns true if SIGKILL was
 // sent (for testing).
-func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+func (l *Loader) monitorGofer(cid string, goferFD int, monitorID uint64) bool {
 	log.Debugf("Monitoring gofer health for container %q", cid)
 	events := []unix.PollFd{
 		{
@@ -2099,7 +2114,52 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
-	tg, err := l.threadGroupFromID(execID{cid: cid})
+	for {
+		l.eventMu.RLock()
+		l.mu.Lock()
+		instance := l.processes[execID{cid: cid}]
+		if instance == nil || instance.goferMonitorID != monitorID {
+			l.mu.Unlock()
+			l.eventMu.RUnlock()
+			log.Debugf("Ignoring gofer disconnect for a replaced container %q", cid)
+			return false
+		}
+		tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
+		if tg == nil || !l.k.HasNonExitingContainerTasks(cid) {
+			l.mu.Unlock()
+			l.eventMu.RUnlock()
+			log.Debugf("Gofer disconnected for container %q without running tasks (%v)", cid, err)
+			return false
+		}
+		k := l.k
+		l.mu.Unlock()
+
+		// A guest checkpoint syscall may need l.mu before it can stop.
+		k.Pause()
+		if !l.mu.TryLock() {
+			k.Unpause()
+			l.eventMu.RUnlock()
+			l.mu.Lock()
+			l.mu.Unlock()
+			continue
+		}
+		defer l.eventMu.RUnlock()
+		defer k.Unpause()
+		defer l.mu.Unlock()
+		return l.killContainerForGoferLocked(cid, monitorID) // +checklocksforce: l.mu.TryLock succeeded above.
+	}
+}
+
+// killContainerForGoferLocked kills the tasks of the monitored container instance.
+// The kernel must be paused.
+//
+// +checklocks:l.mu
+func (l *Loader) killContainerForGoferLocked(cid string, monitorID uint64) bool {
+	instance := l.processes[execID{cid: cid}]
+	if instance == nil || instance.goferMonitorID != monitorID {
+		return false
+	}
+	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
 	if tg == nil {
 		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
 		return false
@@ -2109,7 +2169,7 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		return false
 	}
 	log.Infof("Gofer socket disconnected, killing container %q", cid)
-	if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
+	if err := l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
 		log.Warningf("Error killing container %q after gofer stopped: %s", cid, err)
 	}
 	return true
