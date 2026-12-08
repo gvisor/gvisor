@@ -52,25 +52,10 @@ type CalibratedClock struct {
 	// +checklocks:mu
 	params Parameters
 
-	// +checklocks:mu
-	measuredFrequency uint64
-
 	// errorNS is the estimated clock error in nanoseconds.
 	//
 	// +checklocks:mu
 	errorNS ReferenceNS
-
-	// bootCorrectionUntil is the earliest host monotonic time at which a
-	// parked clock can discard a boot correction. Zero means no correction.
-	//
-	// +checklocks:mu
-	bootCorrectionUntil ReferenceNS
-
-	// realtimeAnchor brackets the first fallback realtime sample in
-	// CLOCK_MONOTONIC time until ordinary calibration is possible.
-	//
-	// +checklocks:mu
-	realtimeAnchor realtimeBracket
 }
 
 // NewCalibratedClock creates a CalibratedClock that tracks the given ClockID.
@@ -123,7 +108,6 @@ func (c *CalibratedClock) reset(str string, v ...any) {
 func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock; time may jump.", v...)
 	c.ready = false
-	c.bootCorrectionUntil = 0
 	c.ref.Reset()
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
@@ -136,13 +120,10 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 //
 // +checklocks:c.mu
 func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
-	c.measuredFrequency = actual.Frequency
-	// A full unobserved interval lets a parked clock rebase without
-	// extrapolating a one-interval correction across the idle period.
-	if !c.ready || (parked && (c.bootCorrectionUntil == 0 || actual.BaseRef >= c.bootCorrectionUntil)) {
-		c.bootCorrectionUntil = 0
+	if !c.ready || parked {
+		// when parked nothing has read the time for a whole interval, so
+		// assume errors have been compensated and recalibrate from scratch
 		c.params = actual
-		c.errorNS = 0
 		if !c.ready {
 			c.ready = true
 			c.Infof("ready")
@@ -171,11 +152,6 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 
 	c.params = newParams
 	c.errorNS = errorNS
-	if errorNS == 0 {
-		c.bootCorrectionUntil = 0
-	} else if c.bootCorrectionUntil != 0 {
-		c.bootCorrectionUntil = actual.BaseRef + ReferenceNS(ApproxUpdateInterval)
-	}
 }
 
 // Update runs the update step of the clock, updating its synchronization with
@@ -193,27 +169,17 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 //
 // +checklocksexclude:c.mu
 func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
-	return c.update(parked, 0)
-}
-
-// +checklocksexclude:c.mu
-func (c *CalibratedClock) update(parked bool, minInterval ReferenceNS) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var err error
-	if !c.ready && minInterval > 0 {
-		err = c.sampleRealtimeLocked(minInterval)
-	} else {
-		err = c.ref.Sample()
-	}
-	if err != nil {
+	if err := c.ref.Sample(); err != nil {
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
 		return Parameters{}, false
 	}
 
 	oldest, newest, ok := c.ref.Range()
 	if !ok {
+		// Not ready yet.
 		return Parameters{}, false
 	}
 
@@ -286,20 +252,6 @@ func (c *CalibratedClock) Params() (Parameters, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.params, c.ready
-}
-
-// provisional reports whether c is ready only because its parameters were
-// seeded from a single sample (e.g. a boot-time frequency estimate) rather
-// than calibrated from two samples by Update.
-//
-// +checklocksexclude:c.mu
-func (c *CalibratedClock) provisional() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if !c.ready {
-		return false
-	}
-	return len(c.ref.samples) < 2
 }
 
 // CalibratedClocks contains calibrated monotonic and realtime clocks.
@@ -376,19 +328,17 @@ func (c *CalibratedClocks) GetTime(id ClockID) (int64, error) {
 }
 
 // TSCSnapshot implements Clocks.TSCSnapshot.
-//
-// +checklocksexclude:c.realtime.mu
 func (c *CalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
-	rt := c.realtime
-	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	if !rt.ready || len(rt.ref.samples) < 2 || rt.measuredFrequency == 0 {
+	p, ok := c.realtime.Params()
+	if !ok {
 		return TSCSnapshot{}, false
 	}
-	newest := rt.ref.samples[len(rt.ref.samples)-1]
+
+	// p.BaseCycles comes from tscCycleClock, which reports the guest TSC,
+	// so it is already in the snapshot's domain.
 	return TSCSnapshot{
-		Cycle:        uint64(newest.after),
-		RealtimeNsec: uint64(newest.ref),
-		Frequency:    rt.measuredFrequency,
+		Cycle:        uint64(p.BaseCycles),
+		RealtimeNsec: uint64(p.BaseRef),
+		Frequency:    p.Frequency,
 	}, true
 }

@@ -18,7 +18,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"net/netip"
+	"net"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -39,16 +39,17 @@ func TestDiscardsUDPPacketsWithMcastSourceAddressV4(t *testing.T) {
 	conn := dut.Net.NewUDPIPv4(t, testbench.UDP{DstPort: &remotePort}, testbench.UDP{SrcPort: &remotePort})
 	defer conn.Close(t)
 
-	for _, mcastAddr := range []netip.Addr{
-		netip.AddrFrom4([4]byte{224, 0, 0, 1}),
-		netip.AddrFrom4([4]byte{224, 0, 0, 2}),
-		netip.AddrFrom4([4]byte{224, 0, 1, 42}),
-		netip.AddrFrom4([4]byte{232, 1, 2, 3}),
+	for _, mcastAddr := range []net.IP{
+		net.IPv4allsys,
+		net.IPv4allrouter,
+		net.IPv4(224, 0, 1, 42),
+		net.IPv4(232, 1, 2, 3),
 	} {
 		t.Run(fmt.Sprintf("srcaddr=%s", mcastAddr), func(t *testing.T) {
+			addr := mcastAddr.To4()
 			conn.SendIP(
 				t,
-				testbench.IPv4{SrcAddr: &mcastAddr},
+				testbench.IPv4{SrcAddr: &addr},
 				testbench.UDP{},
 				&testbench.Payload{Bytes: []byte("test payload")},
 			)
@@ -69,17 +70,18 @@ func TestDiscardsUDPPacketsWithMcastSourceAddressV6(t *testing.T) {
 	conn := dut.Net.NewUDPIPv6(t, testbench.UDP{DstPort: &remotePort}, testbench.UDP{SrcPort: &remotePort})
 	defer conn.Close(t)
 
-	for _, mcastAddr := range []netip.Addr{
-		netip.AddrFrom16([16]byte{0: 0xff, 1: 0x1, 15: 0x1}),
-		netip.IPv6LinkLocalAllNodes(),
-		netip.IPv6LinkLocalAllRouters(),
-		netip.AddrFrom16([16]byte{0: 0xff, 1: 0x1, 15: 0x42}),
-		netip.AddrFrom16([16]byte{0: 0xff, 1: 0x2, 14: 0x42, 15: 0x42}),
+	for _, mcastAddr := range []net.IP{
+		net.IPv6interfacelocalallnodes,
+		net.IPv6linklocalallnodes,
+		net.IPv6linklocalallrouters,
+		net.ParseIP("ff01::42"),
+		net.ParseIP("ff02::4242"),
 	} {
 		t.Run(fmt.Sprintf("srcaddr=%s", mcastAddr), func(t *testing.T) {
+			addr := mcastAddr.To16()
 			conn.SendIPv6(
 				t,
-				testbench.IPv6{SrcAddr: &mcastAddr},
+				testbench.IPv6{SrcAddr: &addr},
 				testbench.UDP{},
 				&testbench.Payload{Bytes: []byte("test payload")},
 			)

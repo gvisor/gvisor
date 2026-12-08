@@ -286,10 +286,6 @@ type filesystem struct {
 	// save/restore. These are still accessible via open application FDs.
 	savedDeletedOpenDentries map[*dentry]struct{}
 
-	// savedHostBoundSockets records socket inodes that were bound
-	// pre-checkpoint.
-	savedHostBoundSockets map[*inode]struct{}
-
 	// released is nonzero once filesystem.Release has been called.
 	released atomicbitops.Int32
 }
@@ -933,6 +929,14 @@ func inoKeyFromUnixStatx(stat *unix.Statx_t) inoKey {
 		ino:      stat.Ino,
 		devMinor: stat.Dev_minor,
 		devMajor: stat.Dev_major,
+	}
+}
+
+func inoKeyFromStat(stat *unix.Stat_t) inoKey {
+	return inoKey{
+		ino:      stat.Ino,
+		devMinor: unix.Minor(stat.Dev),
+		devMajor: unix.Major(stat.Dev),
 	}
 }
 

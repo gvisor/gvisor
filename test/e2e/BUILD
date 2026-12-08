@@ -22,7 +22,6 @@ go_test(
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/abi/linux",
-        "//pkg/hostarch",
         "//pkg/sentry/kernel/auth",
         "//pkg/test/dockerutil",
         "//pkg/test/testutil",

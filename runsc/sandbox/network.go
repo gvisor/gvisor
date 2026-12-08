@@ -63,15 +63,11 @@ import (
 func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, conf *config.Config, disableIPv6 bool, isRestore bool) error {
 	log.Infof("Setting up network")
 
-	// runsc create chose the passt mode (see ResolvePasstBinary).
-	usePasst := s.PasstBinary != ""
-	useNetgofer := conf.Network == config.NetworkSandbox && (conf.Netgofer.Enabled() || usePasst)
-
 	var (
 		udsHost    *os.File
 		udsSandbox *os.File
 	)
-	if useNetgofer {
+	if conf.Netgofer.Enabled() && conf.Network == config.NetworkSandbox {
 		fds, sockErr := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 		if sockErr != nil {
 			return fmt.Errorf("creating socket pair: %w", sockErr)
@@ -93,13 +89,6 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 			return fmt.Errorf("creating default loopback interface: %v", err)
 		}
 	case config.NetworkSandbox:
-		if usePasst {
-			if conflictsWithPasst(conf) {
-				// Reject conflicting flags passed on start or restore in passt mode.
-				return fmt.Errorf("sandbox %q uses passt networking, which cannot be combined with --netgofer, --network-proxy-path, or XDP: remove those flags", s.ID)
-			}
-			return s.setupPasstNetwork(conn, pid, spec, conf, disableIPv6, isRestore, udsHost, udsSandbox)
-		}
 		// Build the path to the net namespace of the sandbox process.
 		// This is what we will copy.
 		nsPath := filepath.Join("/proc", strconv.Itoa(pid), "ns/net")
@@ -118,7 +107,7 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 		return fmt.Errorf("invalid network type: %v", conf.Network)
 	}
 
-	if useNetgofer {
+	if conf.Netgofer.Enabled() && conf.Network == config.NetworkSandbox {
 		if err := s.startProxy(conf, spec, udsHost, pid, primaryMTU); err != nil {
 			return fmt.Errorf("starting proxy: %w", err)
 		}
@@ -128,8 +117,8 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 }
 
 const (
-	// defaultPrimaryInterfaceName is the primary sandbox interface name when no
-	// host interface is scraped (for example in passt or network-proxy mode).
+	// defaultPrimaryInterfaceName is the default fallback primary interface used
+	// when the network-proxy-path is set.
 	defaultPrimaryInterfaceName = "eth0"
 
 	// defaultMTU is the MTU assumed for a network link when none is otherwise
@@ -244,7 +233,7 @@ func dialExternalUDS(path string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), "net-uds"), nil
 }
 
-// configureProxyLink configures link to operate over a UDS proxy FD.
+// configureProxyLink configures link to operate over an external UDS proxy FD.
 func configureProxyLink(link *sentryapi.FDBasedLink) {
 	link.IsProxy = true
 	if link.NumChannels != 1 {
@@ -682,12 +671,8 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 	return primaryMTU, nil
 }
 
-// startProxy spawns the netgofer subprocess. In passt mode (s.PasstBinary is
-// non-empty), it also starts passt and runs netgofer in passt mode in the
-// current network namespace.
+// startProxy spawns the netgofer proxy subprocess if netgofer is enabled.
 func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.File, pid int, mtu int) error {
-	passtBinary := s.PasstBinary
-	usePasst := passtBinary != ""
 	if udsHost == nil {
 		return fmt.Errorf("UDS proxy enabled but udsHost is nil")
 	}
@@ -711,22 +696,16 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	// has been started yet.
 	s.stopNetgofer()
 
-	// In passt mode, netgofer stays in the current network namespace: passt
-	// opens the host sockets, and a rootless runsc cannot join the sandbox
-	// network namespace.
-	var nss []specs.LinuxNamespace
-	if !usePasst {
-		netNS := fmt.Sprintf("/proc/%d/ns/net", pid)
-		if _, err := os.Stat(netNS); err != nil {
-			return fmt.Errorf("sandbox network namespace %q not found: %w", netNS, err)
-		}
-		nss = []specs.LinuxNamespace{{
-			Type: specs.NetworkNamespace,
-			Path: netNS,
-		}}
+	netNS := fmt.Sprintf("/proc/%d/ns/net", pid)
+	if _, err := os.Stat(netNS); err != nil {
+		return fmt.Errorf("sandbox network namespace %q not found: %w", netNS, err)
 	}
+	nss := []specs.LinuxNamespace{{
+		Type: specs.NetworkNamespace,
+		Path: netNS,
+	}}
 
-	// Ensure we don't leak FDs to the netgofer and passt processes.
+	// Ensure we don't leak FDs to the netgofer process.
 	if err := SetCloExeOnAllFDs(); err != nil {
 		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}
@@ -758,13 +737,9 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	}
 
 	cmd := exec.Command(binPath, conf.ToFlags()...)
-	cmd.Dir = "/"
 	cmd.Env = gvisorbinaries.WithEnforceRelease(slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") }))
 	cmd.SysProcAttr = &unix.SysProcAttr{
 		Setsid: true,
-	}
-	if s.attached {
-		cmd.SysProcAttr.Pdeathsig = unix.SIGKILL
 	}
 	cmd.Args[0] = gvisorbinaries.Netgofer.Name
 
@@ -778,37 +753,24 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	if err := profile.DonateProfileFDs(conf, &donations, true /* isGofer */, lfOpts); err != nil {
 		return fmt.Errorf("donating netgofer profile fds: %w", err)
 	}
+	_ = donations.Transfer(cmd, nextFD)
+	cmd.Args = append(cmd.Args, s.ID)
 
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 
-	if err := cgroup.RunInCgroup(s.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
-		if usePasst {
-			passtSock, err := startPasst(passtBinary, cloneIntoCgroupFD)
-			if err != nil {
-				return fmt.Errorf("starting passt: %w", err)
-			}
-			log.Infof("Started passt %q for sandbox %q", passtBinary, s.ID)
-			// netgofer gets a copy of passtSock. donations.Close() closes the runsc
-			// copy, so that passt sees EOF when netgofer exits.
-			donations.DonateAndClose("passt-fd", passtSock)
-		}
-		_ = donations.Transfer(cmd, nextFD)
-		cmd.Args = append(cmd.Args, s.ID)
+	donation.LogDonations(cmd)
+	log.Debugf("Starting netgofer: %s %v", cmd.Path, cmd.Args)
 
-		donation.LogDonations(cmd)
-		log.Debugf("Starting netgofer: %s %v", cmd.Path, cmd.Args)
+	if err := cgroup.RunInCgroup(s.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
 		if cloneIntoCgroupFD != nil {
 			cmd.SysProcAttr.UseCgroupFD = true
 			cmd.SysProcAttr.CgroupFD = int(cloneIntoCgroupFD.Fd())
 		}
-		if err := specutils.StartInNS(cmd, nss); err != nil {
-			return fmt.Errorf("failed to start UDS proxy %q: %w", binPath, err)
-		}
-		return nil
+		return specutils.StartInNS(cmd, nss)
 	}); err != nil {
-		return err
+		return fmt.Errorf("failed to start UDS proxy %q: %w", binPath, err)
 	}
 	netgoferPid := cmd.Process.Pid
 	log.Infof("Netgofer proxy started, PID: %d", netgoferPid)

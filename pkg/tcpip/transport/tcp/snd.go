@@ -134,24 +134,17 @@ type sender struct {
 	// lr is the loss recovery algorithm used by the sender.
 	lr lossRecovery
 
-	// firstRetransmittedSegXmitTime is the baseline for the user timeout.
-	// If unset, use the oldest outstanding segment's transmit time on an
-	// RTO, or the current time on entry to zero-window probing.
-	//
-	// +checklocks:ep.mu
+	// firstRetransmittedSegXmitTime is the original transmit time of
+	// the first segment that was retransmitted due to RTO expiration.
 	firstRetransmittedSegXmitTime tcpip.MonotonicTime
 
 	// zeroWindowProbing is set if the sender is currently probing
 	// for zero receive window.
-	//
-	// +checklocks:ep.mu
-	zeroWindowProbing bool
+	zeroWindowProbing bool `state:"nosave"`
 
 	// unackZeroWindowProbes is the number of unacknowledged zero
 	// window probes.
-	//
-	// +checklocks:ep.mu
-	unackZeroWindowProbes uint32
+	unackZeroWindowProbes uint32 `state:"nosave"`
 
 	// writeNext is the next segment to write that hasn't already been
 	// written, i.e. the first payload starting at SND.NXT.
@@ -180,6 +173,9 @@ type sender struct {
 
 	// maxRetries is the maximum permitted retransmissions.
 	maxRetries uint32
+
+	// gso is set if generic segmentation offload is enabled.
+	gso bool
 
 	// state is the current state of congestion control for this endpoint.
 	state tcpip.CongestionControlState
@@ -308,13 +304,14 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 			RTO: 1 * time.Second,
 		},
 		smallSegmentEnd: iss + 1,
+		gso:             ep.gso.Type != stack.GSONone,
 		writeList: protectedWriteList{
 			set: make(map[*segment]struct{}),
 		},
 	}
 
-	if ep.gso.Type != stack.GSONone {
-		ep.gso.MSS = uint16(maxPayloadSize)
+	if ep.snd.gso {
+		ep.snd.ep.gso.MSS = uint16(maxPayloadSize)
 	}
 
 	ep.snd.cc = ep.snd.initCongestionControl(ep.cc)
@@ -411,7 +408,7 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 
 	oldMSS := s.MaxPayloadSize
 	s.MaxPayloadSize = m
-	if s.ep.gso.Type != stack.GSONone {
+	if s.gso {
 		s.ep.gso.MSS = uint16(m)
 	}
 
@@ -1091,7 +1088,6 @@ func (s *sender) enableZeroWindowProbing() {
 	}
 }
 
-// +checklocks:s.ep.mu
 func (s *sender) disableZeroWindowProbing() {
 	s.zeroWindowProbing = false
 	s.unackZeroWindowProbes = 0
@@ -1140,7 +1136,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) sendData() {
 	limit := s.MaxPayloadSize
-	if s.ep.gso.Type != stack.GSONone {
+	if s.gso {
 		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
 	}
 	end := s.SndUna.Add(s.SndWnd)

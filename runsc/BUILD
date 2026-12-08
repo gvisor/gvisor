@@ -1,4 +1,5 @@
-load("//tools:defs.bzl", "go_binary", "go_cov", "go_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools:defs.bzl", "go_binary", "go_cov")
 load("//tools:deps.bzl", "deps_test")
 
 package(
@@ -156,12 +157,12 @@ deps_test(
     ],
 )
 
-go_test(
+sh_test(
     name = "version_test",
     size = "small",
-    srcs = ["version_test.go"],
+    srcs = ["version_test.sh"],
+    args = ["$(location :runsc)"],
     data = [":runsc"],
-    deps = ["//pkg/test/testutil"],
 )
 
 go_cov(

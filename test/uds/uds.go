@@ -125,37 +125,28 @@ func createGroupEchoServer(path string, protocol int) (cleanup func(), err error
 }
 
 // createEchoClient connects to the given socket and turns into an echo client.
-// Connects again when a connection ends, until `cleanup` runs.
 func createEchoClient(path string, protocol int) (cleanup func(), err error) {
 	usePacket := protocol == unix.SOCK_SEQPACKET
-	done := make(chan struct{})
 	go func() {
-		var delay time.Duration
 		for {
-			select {
-			case <-done:
-				return
-			case <-time.After(delay):
-			}
 			sock, err := unet.Connect(path, usePacket)
 			log.Infof("Connecting to UDS at %q, got %v", path, err)
 			if err != nil {
 				// Wait and try again.
-				delay = 500 * time.Millisecond
+				time.Sleep(500 * time.Millisecond)
 				continue
 			}
+			defer sock.Close()
 			for {
 				log.Infof("Connected to UDS at %q, running echo client", path)
 				if err := doEcho(sock); err != nil {
-					break
+					return
 				}
 			}
-			sock.Close()
-			delay = 100 * time.Millisecond
 		}
 	}()
 
-	return func() { close(done) }, nil
+	return func() {}, nil
 }
 
 // createNonListeningSocket creates a socket that is bound but not listening.

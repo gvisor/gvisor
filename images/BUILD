@@ -15,7 +15,6 @@ filegroup(
         "//images/basic:sources",
         "//images/benchmarks:sources",
         "//images/benchmarks/bun-spawn:sources",
-        "//images/benchmarks/profile-helper:sources",
         "//images/compatibility:sources",
         "//images/gpu/ollama/client:sources",
     ],
@@ -42,11 +41,13 @@ pkg_files(
     srcs = [
         ":cuda_12_8_run_sample",
         ":cuda_run_sample",
+        "//images/gpu/ollama/client",
     ],
     attributes = pkg_attributes(mode = "0755"),
     renames = {
         ":cuda_run_sample": "gpu/cuda-tests/run_sample",
         ":cuda_12_8_run_sample": "gpu/cuda-tests-12-8/run_sample",
+        "//images/gpu/ollama/client": "gpu/ollama/client/client",
     },
 )
 

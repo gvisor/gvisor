@@ -298,17 +298,8 @@ func Pause(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 // RtSigpending implements linux syscall rt_sigpending(2).
 func RtSigpending(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	addr := args[0].Pointer()
-	sigsetsize := args[1].SizeT()
-	if sigsetsize > linux.SignalSetSize {
-		return 0, nil, linuxerr.EINVAL
-	}
-	// A sigsetsize of 0 copies nothing, so addr is not checked.
-	if sigsetsize == 0 {
-		return 0, nil, nil
-	}
-	// A sigsetsize smaller than sigset_t gets only the first sigsetsize bytes.
 	pending := t.PendingSignals()
-	_, err := pending.CopyOutN(t, addr, int(sigsetsize))
+	_, err := pending.CopyOut(t, addr)
 	return 0, nil, err
 }
 

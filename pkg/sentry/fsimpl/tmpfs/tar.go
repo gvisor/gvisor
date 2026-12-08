@@ -16,8 +16,6 @@ package tmpfs
 
 import (
 	"archive/tar"
-	"bufio"
-	"bytes"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -28,7 +26,6 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -337,113 +334,24 @@ type tarReaderCallbacks interface {
 	regularFileRead(ctx context.Context, hdr *tar.Header, tr *tar.Reader, rf *regularFile) error
 }
 
-// tarReadChunkSize is the streaming buffer size used when restoring regular
-// file contents from a tar archive.
-const tarReadChunkSize = 32 << 10
-
 // tarDefaultReaderCallbacks implements tarReaderCallbacks by reading regular
-// file contents from the tar archive while skipping all-zero pages so sparse
-// holes do not allocate MemoryFile pages.
-type tarDefaultReaderCallbacks struct {
-	buf      []byte
-	zeroPage []byte
-}
+// file contents from the tar archive.
+type tarDefaultReaderCallbacks struct{}
 
-func (cb *tarDefaultReaderCallbacks) regularFileRead(ctx context.Context, hdr *tar.Header, tr *tar.Reader, rf *regularFile) error {
-	if hdr.Size == 0 {
-		// Verify EOF so archive/tar detects unreferenced physical bytes on
-		// corrupt zero-logical-size sparse entries.
-		var b [1]byte
-		if n, err := tr.Read(b[:]); err != io.EOF || n != 0 {
-			if err == nil {
-				return fmt.Errorf("failed to read file content: unexpected data in zero-size entry")
-			}
-			return fmt.Errorf("failed to read file content: %w", err)
-		}
-		return nil
-	}
-	if cb.buf == nil {
-		pageSize := int(hostarch.PageSize)
-		cb.buf = make([]byte, max(tarReadChunkSize, pageSize))
-		cb.zeroPage = make([]byte, pageSize)
-	}
+func (tarDefaultReaderCallbacks) regularFileRead(ctx context.Context, hdr *tar.Header, tr *tar.Reader, rf *regularFile) error {
 	rf.inode.mu.Lock()
 	defer rf.inode.mu.Unlock()
 	rw := getRegularFileReadWriter(rf, 0, 0)
 	defer putRegularFileReadWriter(rw)
-
-	var fileOff uint64
-	for {
-		var n int
-		var readErr error
-		for n < len(cb.buf) {
-			var nr int
-			nr, readErr = tr.Read(cb.buf[n:])
-			n += nr
-			if readErr != nil {
-				break
-			}
-		}
-		if n > 0 {
-			if err := cb.writeSparseChunk(rw, cb.buf[:n], fileOff); err != nil {
-				return fmt.Errorf("failed to write file content: %w", err)
-			}
-			fileOff += uint64(n)
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return fmt.Errorf("failed to read file content: %w", readErr)
-		}
-	}
-	if fileOff > rf.size.RacyLoad() {
-		if err := rf.truncateNoTimeUpdateLocked(fileOff); err != nil {
-			return fmt.Errorf("failed to set file size: %w", err)
-		}
-	}
-	return nil
-}
-
-// writeSparseChunk writes non-zero pages of chunk to rw starting at fileOff,
-// leaving all-zero pages unallocated as tmpfs holes.
-//
-// Preconditions:
-//   - rw.file.inode.mu must be held.
-//   - fileOff must be page-aligned.
-func (cb *tarDefaultReaderCallbacks) writeSparseChunk(rw *regularFileReadWriter, chunk []byte, fileOff uint64) error {
-	pageSize := len(cb.zeroPage)
-	w := safemem.ToIOWriter{Writer: rw}
-	for off := 0; off < len(chunk); {
-		pageEnd := min(off+pageSize, len(chunk))
-		if bytes.Equal(chunk[off:pageEnd], cb.zeroPage[:pageEnd-off]) {
-			off = pageEnd
-			continue
-		}
-		runStart := off
-		off = pageEnd
-		for off < len(chunk) {
-			nextEnd := min(off+pageSize, len(chunk))
-			if bytes.Equal(chunk[off:nextEnd], cb.zeroPage[:nextEnd-off]) {
-				break
-			}
-			off = nextEnd
-		}
-		rw.off = fileOff + uint64(runStart)
-		if _, err := w.Write(chunk[runStart:off]); err != nil {
-			return err
-		}
+	if _, err := io.Copy(safemem.ToIOWriter{Writer: rw}, tr); err != nil {
+		return fmt.Errorf("failed to write file content: %w", err)
 	}
 	return nil
 }
 
 // TarUpperLayer implements vfs.TarSerializer.TarUpperLayer.
 func (fs *filesystem) TarUpperLayer(ctx context.Context, outFD *os.File) error {
-	bw := bufio.NewWriterSize(outFD, tarOutputBufferSize)
-	if err := fs.tarWrite(ctx, bw, &tarDefaultWriterCallbacks{}); err != nil {
-		return err
-	}
-	return bw.Flush()
+	return fs.tarWrite(ctx, outFD, tarDefaultWriterCallbacks{})
 }
 
 func (fs *filesystem) tarWrite(ctx context.Context, dst io.Writer, cb tarWriterCallbacks) error {
@@ -452,7 +360,7 @@ func (fs *filesystem) tarWrite(ctx context.Context, dst io.Writer, cb tarWriterC
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	err := fs.root.writeToTar(ctx, tw, dst, ".", make(map[uint64]string), cb)
+	err := fs.root.writeToTar(ctx, tw, ".", make(map[uint64]string), cb)
 	if err != nil {
 		return fmt.Errorf("failed to write dentry to tar: %w", err)
 	}
@@ -465,7 +373,7 @@ func (fs *filesystem) tarWrite(ctx context.Context, dst io.Writer, cb tarWriterC
 }
 
 // writeToTar recursively writes a dentry and its children to the tar archive.
-func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, dst io.Writer, baseDir string, inoToPath map[uint64]string, cb tarWriterCallbacks) error {
+func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, baseDir string, inoToPath map[uint64]string, cb tarWriterCallbacks) error {
 	path := baseDir
 	if d.name != "" {
 		path = path + "/" + d.name
@@ -474,27 +382,17 @@ func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, dst io.Writer, 
 	// copied. Hold inode.mu across both so that concurrent writes and
 	// truncates cannot change the size in between. A hard link entry has no
 	// size and no contents, so it does not need inode.mu.
-	rf, isReg := d.inode.impl.(*regularFile)
-	var isLink bool
-	if isReg {
-		_, isLink = inoToPath[d.inode.ino]
-		if !isLink {
+	if rf, ok := d.inode.impl.(*regularFile); ok {
+		if _, isLink := inoToPath[d.inode.ino]; !isLink {
 			rf.inode.mu.Lock()
 			defer rf.inode.mu.Unlock()
 		}
 	}
-	header, err := d.createTarHeader(path, inoToPath)
+	header, err := d.createTarHeader(path, inoToPath, cb)
 	if err != nil {
 		return fmt.Errorf("failed to create tar header for %q: %w", path, err)
 	}
 	if header == nil {
-		return nil
-	}
-
-	if isReg && !isLink {
-		if err := cb.writeRegularFile(ctx, rf, header, tw, dst); err != nil {
-			return fmt.Errorf("failed to write file %q: %w", path, err)
-		}
 		return nil
 	}
 
@@ -510,9 +408,13 @@ func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, dst io.Writer, 
 	switch impl := d.inode.impl.(type) {
 	case *directory:
 		for _, child := range impl.childMap {
-			if err := child.writeToTar(ctx, tw, dst, path, inoToPath, cb); err != nil {
+			if err := child.writeToTar(ctx, tw, path, inoToPath, cb); err != nil {
 				return err
 			}
+		}
+	case *regularFile:
+		if err := cb.regularFileWrite(ctx, impl, tw); err != nil {
+			return fmt.Errorf("failed to write file content for %q: %w", path, err)
 		}
 	}
 
@@ -526,7 +428,7 @@ func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, dst io.Writer, 
 const tarOctalFieldLimit = 1 << 21
 
 // createTarHeader creates a tar header for the given dentry.
-func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar.Header, error) {
+func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string, cb tarWriterCallbacks) (*tar.Header, error) {
 	if d.isSelfFilestoreWhiteout() {
 		// Skip the self filestore whiteout.
 		return nil, nil
@@ -555,6 +457,7 @@ func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar
 		header.Name += "/"
 	case *regularFile:
 		header.Typeflag = tar.TypeReg
+		header.Size = cb.regularFileSize(impl)
 	case *symlink:
 		header.Typeflag = tar.TypeSymlink
 		header.Linkname = impl.target
@@ -613,35 +516,27 @@ func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar
 }
 
 // tarWriterCallbacks customizes how regular files are written to the tar
-// archive. Callers hold rf.inode.mu across the call.
+// archive. Callers hold rf.inode.mu across both calls for a given file.
 type tarWriterCallbacks interface {
-	// writeRegularFile writes the tar header and contents of rf to the archive.
-	// hdr is pre-populated with metadata and Typeflag == tar.TypeReg, and
-	// tw.WriteHeader has not yet been called for it.
-	//
-	// +checklocks:rf.inode.mu
-	writeRegularFile(ctx context.Context, rf *regularFile, hdr *tar.Header, tw *tar.Writer, dst io.Writer) error
+	// regularFileSize returns the size of the given regular file as written to
+	// the tar archive.
+	regularFileSize(rf *regularFile) int64
+
+	// regularFileWrite writes the contents of the given regular file to tw.
+	regularFileWrite(ctx context.Context, rf *regularFile, tw *tar.Writer) error
 }
 
 // tarDefaultWriterCallbacks implements tarWriterCallbacks by writing regular
 // file contents to the tar archive.
-type tarDefaultWriterCallbacks struct {
-	buf []byte
+type tarDefaultWriterCallbacks struct{}
+
+// +checklocks:rf.inode.mu
+func (tarDefaultWriterCallbacks) regularFileSize(rf *regularFile) int64 {
+	return int64(rf.size.Load())
 }
 
 // +checklocks:rf.inode.mu
-func (cb *tarDefaultWriterCallbacks) writeRegularFile(ctx context.Context, rf *regularFile, hdr *tar.Header, tw *tar.Writer, dst io.Writer) error {
-	wrote, err := cb.tryWriteSparseRegularFile(ctx, rf, hdr, tw, dst)
-	if err != nil {
-		return err
-	}
-	if wrote {
-		return nil
-	}
-	hdr.Size = int64(rf.size.Load())
-	if err := tw.WriteHeader(hdr); err != nil {
-		return fmt.Errorf("failed to write tar header: %w", err)
-	}
+func (tarDefaultWriterCallbacks) regularFileWrite(ctx context.Context, rf *regularFile, tw *tar.Writer) error {
 	// regularFileReadWriter.ReadToBlocks() does not lock inode.mu, so it can
 	// run while inode.mu is held.
 	rw := getRegularFileReadWriter(rf, 0, 0)

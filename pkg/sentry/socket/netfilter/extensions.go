@@ -81,12 +81,8 @@ func marshalMatcher(mr stack.Matcher) []byte {
 	if !ok {
 		panic(fmt.Sprintf("Unknown matcher of type %T.", matcher))
 	}
-	buf := matchMaker.marshal(matcher)
-	buf[revisionOffset] = key.revision
-	return buf
+	return matchMaker.marshal(matcher)
 }
-
-const revisionOffset = linux.SizeOfXTEntryMatch - 1
 
 // marshalEntryMatch creates a marshalled XTEntryMatch with the given name and
 // data appended at the end.

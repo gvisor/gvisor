@@ -270,7 +270,7 @@ func (fs *filesystem) statFS() linux.Statfs {
 		NameLength:   erofs.MaxNameLen,
 		BlockSize:    blockSize,
 		FragmentSize: blockSize,
-		Blocks:       fs.image.TotalBlocks(),
+		Blocks:       uint64(fs.image.Blocks()),
 	}
 }
 

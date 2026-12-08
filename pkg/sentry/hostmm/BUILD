@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:defs.bzl", "go_library")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -11,7 +11,6 @@ go_library(
         "cgroup.go",
         "hostmm.go",
         "membarrier.go",
-        "mseal_unsafe.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/hostmm",
     visibility = ["//pkg/sentry:internal"],
@@ -22,12 +21,4 @@ go_library(
         "//pkg/log",
         "@org_golang_x_sys//unix:go_default_library",
     ],
-)
-
-go_test(
-    name = "hostmm_test",
-    size = "small",
-    srcs = ["mseal_test.go"],
-    embed = [":hostmm"],
-    deps = ["@org_golang_x_sys//unix:go_default_library"],
 )

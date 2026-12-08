@@ -16,7 +16,7 @@ package ipv6_unknown_options_action_test
 
 import (
 	"flag"
-	"net/netip"
+	"net"
 	"testing"
 	"time"
 
@@ -144,7 +144,7 @@ func TestIPv6UnknownOptionAction(t *testing.T) {
 
 			outgoingOverride := testbench.Layers{}
 			if tt.multicastDst {
-				ip := netip.IPv6LinkLocalAllNodes()
+				ip := net.ParseIP("ff02::1")
 				outgoingOverride = testbench.Layers{&testbench.IPv6{
 					DstAddr: &ip,
 				}}

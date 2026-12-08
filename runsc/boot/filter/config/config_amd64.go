@@ -41,6 +41,10 @@ func init() {
 	})
 }
 
+func archFstatAtSysNo() uintptr {
+	return unix.SYS_NEWFSTATAT
+}
+
 func archSpecificHotSyscalls() []uintptr {
 	return []uintptr{
 		unix.SYS_NANOSLEEP,  // Used a bunch

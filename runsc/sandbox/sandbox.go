@@ -36,7 +36,6 @@ import (
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/cleanup"
@@ -244,21 +243,11 @@ type Sandbox struct {
 	// Args.NoRootContainer.
 	NoRootContainer bool `json:"noRootContainer"`
 
-	// PasstBinary is the passt binary that runsc create selected for this
-	// sandbox (see ResolvePasstBinary), or empty when the sandbox does not use passt
-	// mode. runsc start and runsc restore use it, so that every command uses
-	// the network mode that the sandbox network namespace was created for.
-	PasstBinary string `json:"passtBinary,omitempty"`
-
 	// rootDir is the same as config.Config.RootDir. It represents the runtime
 	// root directory being used by the current runsc invocation. It's not saved
 	// to json, because the RootDir can change across runsc invocations.
 	// Depending on the caller's mount namespace, the path can vary.
 	rootDir string `nojson:"true"`
-
-	// attached is set when the sandbox runs in attached foreground mode in the
-	// current runsc process.
-	attached bool `nojson:"true"`
 
 	// child is set if a sandbox process is a child of the current process.
 	//
@@ -431,7 +420,6 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		StartTime:           starttime.Get(),
 		NoRootContainer:     args.NoRootContainer,
 		Creating:            args.NoRootContainer && args.CPULimits != nil,
-		attached:            args.Attached,
 	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
@@ -722,8 +710,6 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	} else {
 		if conf.Netgofer.Enabled() {
 			log.Warningf("Netgofer proxy is enabled (--netgofer=%s) but custom network args are provided for restore; netgofer will not be started", conf.Netgofer)
-		} else if s.PasstBinary != "" {
-			log.Warningf("Passt mode is enabled (%q) but custom network args are provided for restore; passt and netgofer will not be started", s.PasstBinary)
 		}
 		// When network args is not nil, set it in the loader which will be used
 		// during restore to configure the loaded stack.
@@ -1173,10 +1159,6 @@ func sentryGODEBUG(conf *config.Config) []string {
 	// of the process to keep GOMAXPROCS in sync with the limit. The sentry
 	// sets GOMAXPROCS itself, so do not hold a host FD that it does not need.
 	godebug := []string{"containermaxprocs=0"}
-	// Make the Go runtime release unused heap memory to the host with
-	// madvise(MADV_FREE) instead of madvise(MADV_DONTNEED). This allows
-	// us to tighten the seccomp filters by blocking MADV_DONTNEED entirely.
-	godebug = append(godebug, "madvdontneed=0")
 	// TODO(b/151157106): syscall tests fail by timeout if asyncpreemptoff
 	// isn't set.
 	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
@@ -1214,19 +1196,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	if err := SetCloExeOnAllFDs(); err != nil {
 		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
 	}
-
-	passtBinary, err := ResolvePasstBinary(conf)
-	if err != nil {
-		return err
-	}
-	if passtBinary != "" {
-		if err := checkPasstVersion(passtBinary); err != nil {
-			return err
-		}
-	} else if conf.PasstBinary != "" {
-		log.Warningf("Ignoring --passt-binary: passt mode requires rootless mode with --network=sandbox")
-	}
-	s.PasstBinary = passtBinary
 
 	donations := donation.Agency{}
 	defer donations.Close()
@@ -1457,23 +1426,17 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--nvidia-driver-version="+args.NvidiaDriverVersion)
 	}
 
-	// Joins the network namespace if network is enabled. The sandbox talks
+	// Joins the network namespace if network is enabled. the sandbox talks
 	// directly to the host network, which may have been configured in the
-	// namespace. In passt mode, the sandbox always uses a new empty network
 	// namespace.
-	ns, ok, err := sandboxNetworkNamespace(conf, args.Spec, s.PasstBinary != "")
-	if err != nil {
-		return err
-	}
-	if ok {
-		if ns.Path != "" {
-			log.Infof("Sandbox will be started in the container's network namespace: %+v", ns)
-		} else {
-			log.Infof("Sandbox will be started in new network namespace")
-		}
+	if ns, ok := specutils.GetNS(specs.NetworkNamespace, args.Spec); ok && conf.Network != config.NetworkNone {
+		log.Infof("Sandbox will be started in the container's network namespace: %+v", ns)
 		nss = append(nss, ns)
-	} else {
+	} else if conf.Network == config.NetworkHost {
 		log.Infof("Sandbox will be started in the host network namespace")
+	} else {
+		log.Infof("Sandbox will be started in new network namespace")
+		nss = append(nss, specs.LinuxNamespace{Type: specs.NetworkNamespace})
 	}
 
 	// These are set to the uid/gid that the sandbox process will use. May be
@@ -1673,10 +1636,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--profiling-metrics-fd-lossy=false")
 	}
 
-	mem, err := hostos.TotalSystemMemory()
+	totalSysMem, err := hostos.TotalSystemMemory()
 	if err != nil {
 		return err
 	}
+	cmd.Args = append(cmd.Args, "--total-host-memory", strconv.FormatUint(totalSysMem, 10))
 
 	cpuCgroup := s.CgroupJSON.Cgroup
 	if cpuCgroup == nil && conf.IgnoreCgroups {
@@ -1712,6 +1676,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		}
 	}
 
+	mem := totalSysMem
 	if s.CgroupJSON.Cgroup != nil {
 		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
 		if err != nil {
@@ -2035,13 +2000,6 @@ func (s *Sandbox) WaitPID(cid string, pid int32) (unix.WaitStatus, error) {
 func (s *Sandbox) WaitCheckpoint() error {
 	log.Debugf("Waiting for checkpoint to complete in sandbox %q", s.ID)
 	return s.call(sentryapi.ContMgrWaitCheckpoint, nil, nil)
-}
-
-// WaitResume waits for the latest checkpoint resume to complete.
-// For a checkpoint taken while paused, Resume runs and reports deferred work.
-func (s *Sandbox) WaitResume() error {
-	log.Debugf("Waiting for resume to complete in sandbox %q", s.ID)
-	return s.call(sentryapi.ContMgrWaitResume, nil /* arg */, nil /* result */)
 }
 
 // WaitRestore waits for the Kernel to have been successfully restored.
@@ -2957,6 +2915,15 @@ func (s *Sandbox) maybeStartCheckpointGoferAndGetSocket(conf *config.Config, cg 
 	return clientSockFile, nil
 }
 
+// checkDirectCheckpoint returns an error if a sandbox with `conf` refuses
+// checkpoint writes with `O_DIRECT`.
+func checkDirectCheckpoint(conf *config.Config) error {
+	if conf.Checkpointable != config.CheckpointableDirectIO {
+		return errors.New("the direct checkpoint annotation needs the --checkpointable=directio flag")
+	}
+	return nil
+}
+
 func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerSave(conf *config.Config, args *Args, cmd *exec.Cmd, donations *donation.Agency) error {
 	path, err := sentryapi.GetAnnotationCheckpointPath(conf, args.Spec)
 	if err != nil {
@@ -2982,6 +2949,11 @@ func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerSave(conf *confi
 		cmd.Args = append(cmd.Args, "-save-checkpoint-gofer")
 		log.Infof("Enabling workload-trigger saving to GCS via checkpoint gofer")
 	} else {
+		if direct && comp == statefile.CompressionLevelNone {
+			if err := checkDirectCheckpoint(conf); err != nil {
+				return err
+			}
+		}
 		files, err := createSaveFiles(path, direct, comp)
 		if err != nil {
 			return fmt.Errorf("failed to create auto save files: %w", err)
@@ -3018,7 +2990,13 @@ func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerFSSave(conf *con
 		cmd.Args = append(cmd.Args, "-fs-save-checkpoint-gofer")
 		log.Infof("Enabling workload-trigger filesystem checkpoint saving to GCS via checkpoint gofer")
 	} else {
-		files, err := createFSCheckpointBundlesLocalFiles(path, bundles, sentryapi.GetAnnotationFSCheckpointDirect(args.Spec))
+		direct := sentryapi.GetAnnotationFSCheckpointDirect(args.Spec)
+		if direct {
+			if err := checkDirectCheckpoint(conf); err != nil {
+				return err
+			}
+		}
+		files, err := createFSCheckpointBundlesLocalFiles(path, bundles, direct)
 		if err != nil {
 			return fmt.Errorf("failed to create auto fs save files: %w", err)
 		}

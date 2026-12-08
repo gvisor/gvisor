@@ -293,7 +293,7 @@ func StubProcess(vars precompiledseccomp.Values) *seccomp.Program {
 		Action: seccomp.Allow,
 	}}
 	return &seccomp.Program{
-		RuleSets: slices.Concat(rules, stubProcessArchRules(stubSysmsgStart, stubExecMapEnd, stubROMapEnd)),
+		RuleSets: slices.Concat(rules, stubProcessArchRules(stubSysmsgStart, stubExecMapEnd)),
 		Options: seccomp.ProgramOptions{
 			DefaultAction: seccomp.Trap,
 			BadArchAction: seccomp.Trap,

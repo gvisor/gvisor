@@ -59,8 +59,7 @@ func (ee *ExecError) Error() string {
 	return fmt.Sprintf("process terminated with status: %d", ee.ExitStatus)
 }
 
-// Exec creates a process inside the container and returns its combined output,
-// including any output read before an error.
+// Exec creates a process inside the container.
 // If the process exits with a non-zero error code, the error will be of
 // type `ExecError`.
 func (c *Container) Exec(ctx context.Context, opts ExecOpts, args ...string) (string, error) {
@@ -78,7 +77,7 @@ func (c *Container) Exec(ctx context.Context, opts ExecOpts, args ...string) (st
 	// observe the request context.
 	out, outErr := p.Logs()
 	if exitStatus, err := p.WaitExitStatus(ctx); err != nil {
-		return out, err
+		return "", err
 	} else if exitStatus != 0 {
 		return out, &ExecError{exitStatus}
 	}
@@ -154,8 +153,10 @@ func (p *Process) Read() (string, string, error) {
 // Logs returns combined stdout/stderr from the process.
 func (p *Process) Logs() (string, error) {
 	var out bytes.Buffer
-	err := p.read(&out, &out)
-	return out.String(), err
+	if err := p.read(&out, &out); err != nil {
+		return "", err
+	}
+	return out.String(), nil
 }
 
 func (p *Process) read(stdout, stderr *bytes.Buffer) error {

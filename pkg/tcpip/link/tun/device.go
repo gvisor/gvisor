@@ -220,12 +220,10 @@ func (d *Device) MTU() (uint32, error) {
 	return endpoint.MTU(), nil
 }
 
-// Write takes ownership of data and injects one inbound packet into the network
-// interface.
+// Write injects one inbound packet into the network interface.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Write(data buffer.Buffer) (int64, error) {
-	defer data.Release()
+func (d *Device) Write(data *buffer.View) (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	flags := d.flags
@@ -237,28 +235,34 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 		return 0, linuxerr.EIO
 	}
 
-	dataLen := data.Size()
+	dataLen := int64(data.Size())
 
-	// ReadAt may return io.EOF with a complete header, so check the count.
+	// Packet information.
 	var pktInfoHdr PacketInfoHeader
 	if !flags.NoPacketInfo {
-		var hdr [PacketInfoHeaderSize]byte
-		if n, _ := data.ReadAt(hdr[:], 0); n != len(hdr) {
+		if dataLen < PacketInfoHeaderSize {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		pktInfoHdr = PacketInfoHeader(hdr[:])
+		pktInfoHdrView := data.Clone()
+		defer pktInfoHdrView.Release()
+		pktInfoHdrView.CapLength(PacketInfoHeaderSize)
+		pktInfoHdr = PacketInfoHeader(pktInfoHdrView.AsSlice())
+		data.TrimFront(PacketInfoHeaderSize)
 	}
 
 	// Ethernet header (TAP only).
 	var ethHdr header.Ethernet
 	if flags.TAP {
-		var hdr [header.EthernetMinimumSize]byte
-		if n, _ := data.ReadAt(hdr[:], int64(len(pktInfoHdr))); n != len(hdr) {
+		if data.Size() < header.EthernetMinimumSize {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		ethHdr = header.Ethernet(hdr[:])
+		ethHdrView := data.Clone()
+		defer ethHdrView.Release()
+		ethHdrView.CapLength(header.EthernetMinimumSize)
+		ethHdr = header.Ethernet(ethHdrView.AsSlice())
+		data.TrimFront(header.EthernetMinimumSize)
 	}
 
 	// Try to determine network protocol number, default zero.
@@ -271,12 +275,11 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	case flags.TUN:
 		// TUN interface with IFF_NO_PI enabled, thus
 		// we need to determine protocol from version field
-		var first [1]byte
-		if n, _ := data.ReadAt(first[:], 0); n != len(first) {
+		if data.Size() == 0 {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		version := first[0] >> 4
+		version := data.AsSlice()[0] >> 4
 		switch version {
 		case 4:
 			protocol = header.IPv4ProtocolNumber
@@ -285,49 +288,57 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 		}
 	}
 
-	data.TrimFront(int64(len(pktInfoHdr) + len(ethHdr)))
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		ReserveHeaderBytes: len(ethHdr),
+		Payload:            buffer.MakeWithView(data.Clone()),
 	})
 	defer pkt.DecRef()
-	pkt.Data().MergeBuffer(&data)
 	copy(pkt.LinkHeader().Push(len(ethHdr)), ethHdr)
 	endpoint.InjectInbound(protocol, pkt)
 	return dataLen, nil
 }
 
-// Read reads one outgoing packet from the network interface. The caller owns
-// the returned buffer.
+// Read reads one outgoing packet from the network interface.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Read() (buffer.Buffer, error) {
+func (d *Device) Read() (*buffer.View, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
 	if endpoint == nil {
-		return buffer.Buffer{}, linuxerr.EBADFD
+		return nil, linuxerr.EBADFD
 	}
 
 	pkt := endpoint.Read()
 	if pkt == nil {
-		return buffer.Buffer{}, linuxerr.ErrWouldBlock
+		return nil, linuxerr.ErrWouldBlock
 	}
-	data := pkt.ToBuffer()
-	protocol := pkt.NetworkProtocolNumber
+	v := encodePkt(pkt, noPacketInfo)
 	pkt.DecRef()
+	return v, nil
+}
+
+// encodePkt encodes packet for fd side.
+func encodePkt(pkt *stack.PacketBuffer, noPacketInfo bool) *buffer.View {
+	var view *buffer.View
 
 	// Packet information.
 	if !noPacketInfo {
-		view := buffer.NewViewSize(PacketInfoHeaderSize)
+		view = buffer.NewView(PacketInfoHeaderSize + pkt.Size())
+		view.Grow(PacketInfoHeaderSize)
 		hdr := PacketInfoHeader(view.AsSlice())
 		hdr.Encode(&PacketInfoFields{
-			Protocol: protocol,
+			Protocol: pkt.NetworkProtocolNumber,
 		})
-		data.Prepend(view)
+		pktView := pkt.ToView()
+		view.Write(pktView.AsSlice())
+		pktView.Release()
+	} else {
+		view = pkt.ToView()
 	}
 
-	return data, nil
+	return view
 }
 
 // Name returns the name of the attached network interface. Empty string if

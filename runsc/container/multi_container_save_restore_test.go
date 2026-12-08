@@ -241,12 +241,10 @@ func TestFSCheckpointCommand(t *testing.T) {
 		lostPath       string
 		all            bool
 		multipaths     bool
-		direct         bool
 		modifyManifest func(t *testing.T, imagePath string)
 	}{
 		{name: "root", savePath: "/", lostPath: "/homedir"},
 		{name: "all", savePath: "/", lostPath: "/homedir", all: true},
-		{name: "all_direct", savePath: "/", lostPath: "/homedir", all: true, direct: true},
 		{name: "homedir", savePath: "/homedir", lostPath: "/lost-dir"},
 		{name: "multipath", multipaths: true},
 		{
@@ -431,9 +429,6 @@ func TestFSCheckpointCommand(t *testing.T) {
 				t.Fatalf("Error creating temp dir: %v", err)
 			}
 			defer os.RemoveAll(imagePath)
-			if tc.direct {
-				skipUnlessDirectIO(t, imagePath)
-			}
 
 			fsSavePathArg := tc.savePath
 			if tc.all {
@@ -449,7 +444,6 @@ func TestFSCheckpointCommand(t *testing.T) {
 				paths = []string{fsSavePathArg}
 			}
 			if err := conts[0].FSSave(conf, imagePath, sandbox.FSSaveOpts{
-				Direct:          tc.direct,
 				ExitAfterSaving: true,
 				Paths:           paths,
 			}); err != nil {
@@ -603,14 +597,6 @@ func TestFSCheckpointCommand(t *testing.T) {
 // trigger a checkpoint. The workload resumes after checkpoint is triggered. Also checks that the
 // procfs checkpoint file blocks reads until checkpoint/restore completes.
 func TestCheckpointRestoreAnnotation(t *testing.T) {
-	for _, direct := range []bool{false, true} {
-		t.Run(fmt.Sprintf("direct=%t", direct), func(t *testing.T) {
-			testCheckpointRestoreAnnotation(t, direct)
-		})
-	}
-}
-
-func testCheckpointRestoreAnnotation(t *testing.T, direct bool) {
 	conf := testutil.TestConfig(t)
 
 	rootDir, cleanup, err := testutil.SetupRootDir()
@@ -639,9 +625,6 @@ func testCheckpointRestoreAnnotation(t *testing.T, direct bool) {
 		t.Fatalf("os.MkdirTemp() failed: %v", err)
 	}
 	defer os.RemoveAll(dir)
-	if direct {
-		skipUnlessDirectIO(t, dir)
-	}
 	if err := os.Chmod(dir, 0777); err != nil {
 		t.Fatalf("error chmoding file: %q, %v", dir, err)
 	}
@@ -652,9 +635,6 @@ func testCheckpointRestoreAnnotation(t *testing.T, direct bool) {
 	testSpecs[0].Annotations["dev.gvisor.internal.checkpoint.resume"] = "true"
 	// Use compression=none to force the creation of multiple files.
 	testSpecs[0].Annotations["dev.gvisor.internal.checkpoint.compression"] = "none"
-	if direct {
-		testSpecs[0].Annotations["dev.gvisor.internal.checkpoint.direct"] = "true"
-	}
 
 	// Expose procfs files in the second container.
 	testSpecs[1].Annotations["dev.gvisor.internal.checkpoint.enable"] = "true"
@@ -746,10 +726,8 @@ func TestFSCheckpointAnnotation(t *testing.T) {
 		path       string
 		lostPath   string
 		multipaths bool
-		direct     bool
 	}{
 		{name: "root", path: "/", lostPath: "/homedir"},
-		{name: "root_direct", path: "/", lostPath: "/homedir", direct: true},
 		{name: "homedir", path: "/homedir", lostPath: "/lost-dir"},
 		{name: "multipaths", path: "/homedir", lostPath: "/lost-dir", multipaths: true},
 	} {
@@ -798,9 +776,6 @@ func TestFSCheckpointAnnotation(t *testing.T) {
 				t.Fatalf("Error creating temp dir: %v", err)
 			}
 			defer os.RemoveAll(imagePath)
-			if tc.direct {
-				skipUnlessDirectIO(t, imagePath)
-			}
 
 			// Start containers which sleep.
 			testAppSleepArgv := []string{"/app", "reaper"}
@@ -882,9 +857,6 @@ func TestFSCheckpointAnnotation(t *testing.T) {
 			// options, but files in /proc/gvisor are enabled on a per-container basis.
 			saveSpecs[0].Annotations["dev.gvisor.internal.fscheckpoint.path"] = imagePath
 			saveSpecs[0].Annotations["dev.gvisor.internal.fscheckpoint.resume"] = "true"
-			if tc.direct {
-				saveSpecs[0].Annotations["dev.gvisor.internal.fscheckpoint.direct"] = "true"
-			}
 			if tc.multipaths {
 				saveSpecs[0].Annotations["dev.gvisor.internal.fscheckpoint.paths"] = fmt.Sprintf("%s:%s,%s:%s", rootName, tc.path, subName, tc.path)
 			} else if tc.path != "/" {

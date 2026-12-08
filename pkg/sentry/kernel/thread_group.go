@@ -403,21 +403,13 @@ func (tg *ThreadGroup) Release(ctx context.Context) {
 	if tty != nil {
 		tty.mu.Lock()
 		tg.signalHandlers.mu.Lock()
-		// Another thread group can clear tg.tty and drop its reference
-		// while the signal mutex is unlocked, for example on TIOCNOTTY or
-		// TIOCSCTTY.
-		owned := tg.tty == tty
-		if owned {
-			tg.tty = nil
-		}
+		tg.tty = nil
 		if tty.tg == tg {
 			tty.tg = nil
 		}
 		tg.signalHandlers.mu.Unlock()
 		tty.mu.Unlock()
-		if owned {
-			tty.DecRef(ctx)
-		}
+		tty.DecRef(ctx)
 	}
 	for _, it := range its {
 		it.DestroyTimer()

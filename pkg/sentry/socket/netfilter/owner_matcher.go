@@ -121,7 +121,8 @@ func (*OwnerMatcher) revision() uint8 {
 
 // Match implements Matcher.Match.
 func (om *OwnerMatcher) Match(hook stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
-	if !ownerSupportsHook(hook) {
+	// Support only for OUTPUT chain.
+	if hook != stack.Output {
 		return false, true
 	}
 
@@ -154,8 +155,4 @@ func (om *OwnerMatcher) Match(hook stack.Hook, pkt *stack.PacketBuffer, _, _ str
 	}
 
 	return true, false
-}
-
-func ownerSupportsHook(hook stack.Hook) bool {
-	return hook == stack.Output || hook == stack.Postrouting
 }

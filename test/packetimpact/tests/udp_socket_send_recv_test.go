@@ -16,6 +16,7 @@ package generic_dgram_socket_send_recv_test
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -25,8 +26,8 @@ import (
 	"gvisor.dev/gvisor/test/packetimpact/testbench"
 )
 
-func maxUDPPayloadSize(addr netip.Addr) int {
-	if addr.Is4() {
+func maxUDPPayloadSize(addr net.IP) int {
+	if addr.To4() != nil {
 		return maxUDPv4PayloadSize
 	}
 	return maxUDPv6PayloadSize
@@ -51,7 +52,7 @@ type udpTestEnv struct {
 
 type udpTest struct{}
 
-func (test *udpTest) setup(t *testing.T, dut testbench.DUT, bindTo, sendTo netip.Addr, bindToDevice bool) udpTestEnv {
+func (test *udpTest) setup(t *testing.T, dut testbench.DUT, bindTo, sendTo net.IP, bindToDevice bool) udpTestEnv {
 	t.Helper()
 
 	var (
@@ -60,7 +61,7 @@ func (test *udpTest) setup(t *testing.T, dut testbench.DUT, bindTo, sendTo netip
 	)
 
 	// Tell the DUT to create a socket.
-	if bindTo.IsValid() {
+	if bindTo != nil {
 		var remotePort uint16
 		socketFD, remotePort = dut.CreateBoundSocket(t, unix.SOCK_DGRAM, unix.IPPROTO_UDP, bindTo)
 		outgoingUDP.DstPort = &remotePort
@@ -80,17 +81,17 @@ func (test *udpTest) setup(t *testing.T, dut testbench.DUT, bindTo, sendTo netip
 	// Create a socket on the test runner.
 	var conn udpConn
 	var ipLayer testbench.Layer
-	if sendTo.Is4() {
+	if addr := sendTo.To4(); addr != nil {
 		udpConn := dut.Net.NewUDPIPv4(t, outgoingUDP, incomingUDP)
 		conn = &udpConn
 		ipLayer = &testbench.IPv4{
-			DstAddr: new(sendTo),
+			DstAddr: testbench.Address(netip.AddrFrom4([4]byte(addr))),
 		}
 	} else {
 		udpConn := dut.Net.NewUDPIPv6(t, outgoingUDP, incomingUDP)
 		conn = &udpConn
 		ipLayer = &testbench.IPv6{
-			DstAddr: new(sendTo),
+			DstAddr: testbench.Address(netip.AddrFrom16([16]byte(sendTo.To16()))),
 		}
 	}
 	t.Cleanup(func() {
@@ -108,12 +109,12 @@ func (test *udpTest) setup(t *testing.T, dut testbench.DUT, bindTo, sendTo netip
 	}
 }
 
-func (test *udpTest) Send(t *testing.T, dut testbench.DUT, bindTo, sendTo netip.Addr, bindToDevice bool) {
+func (test *udpTest) Send(t *testing.T, dut testbench.DUT, bindTo, sendTo net.IP, bindToDevice bool) {
 	wantErrno := unix.Errno(0)
 
-	if !sendTo.Is4() {
+	if sendTo.To4() == nil {
 		// If sendTo is an IPv6 address.
-		if bindTo.Is4() {
+		if bindTo.To4() != nil {
 			// But bindTo is an IPv4 address, we expect EAFNOSUPPORT.
 			wantErrno = unix.EAFNOSUPPORT
 
@@ -125,12 +126,12 @@ func (test *udpTest) Send(t *testing.T, dut testbench.DUT, bindTo, sendTo netip.
 		}
 	} else {
 		// If sendTo is an IPv4 address.
-		if bindTo == dut.Net.RemoteIPv6 {
+		if bindTo.Equal(dut.Net.RemoteIPv6) {
 			// if bindTo is dut's IPv6 address, we expect ENETUNREACH.
 			wantErrno = unix.ENETUNREACH
 		}
 
-		if !bindToDevice && bindTo != dut.Net.RemoteIPv4 && (sendTo == ipv4LimitedBroadcast || sendTo == ipv4AllHosts) {
+		if !bindToDevice && !bindTo.Equal(dut.Net.RemoteIPv4) && (sendTo.Equal(net.IPv4bcast) || sendTo.Equal(net.IPv4allsys)) {
 			// if not binding to a device, bindTo is not dut's IPv4 addression and sendTo is
 			// 255.255.255.255 or 224.0.0.1, we expect ENETUNERACH.
 			wantErrno = unix.ENETUNREACH
@@ -157,18 +158,18 @@ func (test *udpTest) Send(t *testing.T, dut testbench.DUT, bindTo, sendTo netip.
 	} {
 		t.Run(name, func(t *testing.T) {
 			var destSockaddr unix.Sockaddr
-			if sendTo.Is4() {
+			if sendTo4 := sendTo.To4(); sendTo4 != nil {
 				addr := unix.SockaddrInet4{
 					Port: int(env.conn.SrcPort(t)),
-					Addr: sendTo.As4(),
 				}
+				copy(addr.Addr[:], sendTo4)
 				destSockaddr = &addr
 			} else {
 				addr := unix.SockaddrInet6{
 					Port:   int(env.conn.SrcPort(t)),
-					Addr:   sendTo.As16(),
 					ZoneId: dut.Net.RemoteDevID,
 				}
+				copy(addr.Addr[:], sendTo.To16())
 				destSockaddr = &addr
 			}
 
@@ -200,23 +201,23 @@ func (test *udpTest) Send(t *testing.T, dut testbench.DUT, bindTo, sendTo netip.
 	}
 }
 
-func (test *udpTest) Receive(t *testing.T, dut testbench.DUT, bindTo, sendTo netip.Addr, bindToDevice bool) {
+func (test *udpTest) Receive(t *testing.T, dut testbench.DUT, bindTo, sendTo net.IP, bindToDevice bool) {
 	subnetBroadcast := dut.Net.SubnetBroadcast()
 
 	expectPacket := true
 	switch {
-	case bindTo == sendTo:
-	case bindTo == netip.IPv4Unspecified() && sendTo.Is4() && sendTo != dut.Net.LocalIPv4:
-	case bindTo == netip.IPv6Unspecified() && isBroadcast(dut, sendTo):
-	case bindTo == netip.IPv6Unspecified() && isRemoteAddr(dut, sendTo):
-	case bindTo == subnetBroadcast && sendTo == subnetBroadcast:
+	case bindTo.Equal(sendTo):
+	case bindTo.Equal(net.IPv4zero) && sameIPVersion(bindTo, sendTo) && !sendTo.Equal(dut.Net.LocalIPv4):
+	case bindTo.Equal(net.IPv6zero) && isBroadcast(dut, sendTo):
+	case bindTo.Equal(net.IPv6zero) && isRemoteAddr(dut, sendTo):
+	case bindTo.Equal(subnetBroadcast) && sendTo.Equal(subnetBroadcast):
 	default:
 		expectPacket = false
 	}
 
 	// TODO(gvisor.dev/issue/5956): Remove this if statement once gVisor
 	// restricts ICMP sockets to receive only from unicast addresses.
-	if (dut.Uname.IsGvisor() || dut.Uname.IsFuchsia()) && bindTo == netip.IPv6Unspecified() && sendTo == ipv4AllHosts {
+	if (dut.Uname.IsGvisor() || dut.Uname.IsFuchsia()) && bindTo.Equal(net.IPv6zero) && sendTo.Equal(net.IPv4allsys) {
 		expectPacket = true
 	}
 

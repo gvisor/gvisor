@@ -59,9 +59,10 @@ func (c *SCMRights) Release(ctx context.Context) {
 
 // HostSender is an implementation of Sender and
 // Receiver. It is backed by a host fd that was imported at sentry startup.
-// This fd is shared with a hostfs inode, which retains ownership of it. Sever
-// must be called before the fd is closed. After restore, SetFD must be called
-// with the fd that replaces it, or Sever if there is none.
+// This fd is shared with a hostfs inode, which retains ownership of it.
+//
+// HostSender is saveable, since we expect that the host will
+// provide the same fd upon restore.
 //
 // As of this writing, we only allow Unix sockets to be imported.
 //
@@ -72,10 +73,8 @@ type HostSender struct {
 	// mu protects fd below.
 	mu sync.RWMutex `state:"nosave"`
 
-	// fd is the host fd backing this endpoint, or -1 if there is none.
-	//
-	// +checklocks:mu
-	fd int `state:"nosave"`
+	// fd is the host fd backing this endpoint.
+	fd int
 
 	// addr is the address at which this endpoint is bound.
 	addr string
@@ -101,16 +100,13 @@ type HostSender struct {
 	passcred bool
 }
 
-// init performs initialization required for creating new HostSenders.
+// init performs initialization required for creating new
+// HostSenders and for restoring them.
 func (c *HostSender) init() *syserr.Error {
 	c.InitRefs()
-	// c is not published yet, so this lock is never contended.
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	return c.initFromOptions()
 }
 
-// +checklocks:c.mu
 func (c *HostSender) initFromOptions() *syserr.Error {
 	if c.fd < 0 {
 		// There is no underlying FD to restore; nothing to do
@@ -174,27 +170,6 @@ func NewHostSender(hostFD int, addr string) (*HostSender, *syserr.Error) {
 	return &e, nil
 }
 
-// Sever stops c from using its host fd. After Sever returns, c acts as if it
-// was shut down for reading and writing.
-func (c *HostSender) Sever() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.destroyLocked()
-}
-
-// SetFD sets the host fd of c after restore. If fd cannot be used, c is
-// severed.
-func (c *HostSender) SetFD(fd int) *syserr.Error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.fd = fd
-	if err := c.initFromOptions(); err != nil {
-		c.destroyLocked()
-		return err
-	}
-	return nil
-}
-
 // SockType returns the underlying socket type.
 func (c *HostSender) SockType() linux.SockType {
 	return c.stype
@@ -245,7 +220,7 @@ func (c *HostSender) CloseSend() {
 	c.closeSendLocked()
 }
 
-// +checklocks:c.mu
+// Preconditions: c.mu must be held.
 func (c *HostSender) closeSendLocked() {
 	if c.IsSendClosed() {
 		return
@@ -375,7 +350,7 @@ func (c *HostSender) CloseRecv() {
 	c.closeRecvLocked()
 }
 
-// +checklocks:c.mu
+// Preconditions: c.mu must be held.
 func (c *HostSender) closeRecvLocked() {
 	if c.IsRecvClosed() {
 		return
@@ -438,11 +413,8 @@ func (c *HostSender) RecvMaxQueueSize() int64 {
 	return c.sndbuf.Load()
 }
 
-// +checklocks:c.mu
 func (c *HostSender) destroyLocked() {
 	c.fd = -1
-	c.sendShutdown.Store(true)
-	c.recvShutdown.Store(true)
 }
 
 // Release implements Sender.Release and Receiver.Release.
@@ -505,8 +477,6 @@ func (e *SCMSender) beforeSave() {
 
 // Init will do the initialization required without holding other locks.
 func (e *SCMSender) Init() error {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
 	return fdnotifier.AddFD(int32(e.fd), e.queue)
 }
 

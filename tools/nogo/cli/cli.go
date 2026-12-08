@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"go/format"
-	"go/types"
 	"io"
 	"os"
 	"path"
@@ -425,10 +424,9 @@ func (f *Filter) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 
 // Render implements subcommands.Command for the "render" command.
 type Render struct {
-	Template    string
-	StdlibFacts string
-	Output      string
-	Format      bool
+	Template string
+	Output   string
+	Format   bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -443,16 +441,17 @@ func (*Render) Synopsis() string {
 
 // Usage implements subcommands.Command.Usage.
 func (*Render) Usage() string {
-	return `render -stdlib-facts <file> -template <file>
+	return `render <srcs...>
 
-	Renders Go runtime constants and offsets from the standard library fact bundle.
+	Loads all data and renders all known facts. Note that render is not
+	currently compatible with binary analyzers, and these facts will not
+	be included (unless they come from dependencies).
 
 `
 }
 
 // SetFlags implements subcommands.Command.SetFlags.
 func (r *Render) SetFlags(fs *flag.FlagSet) {
-	fs.StringVar(&r.StdlibFacts, "stdlib-facts", "", "standard library fact bundle (required)")
 	fs.StringVar(&r.Template, "template", "", "text template file for rendering (required)")
 	fs.StringVar(&r.Output, "output", "", "output file for rendering (or empty for stdout)")
 	fs.BoolVar(&r.Format, "format", false, "whether output should be formatted")
@@ -460,9 +459,12 @@ func (r *Render) SetFlags(fs *flag.FlagSet) {
 
 // Execute implements subcommands.Command.Execute.
 func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) subcommands.ExitStatus {
-	if r.StdlibFacts == "" || r.Template == "" || fs.NArg() != 0 {
-		return failure("render requires -stdlib-facts and -template, with no positional arguments")
+	// Open the output file.
+	output, err := openOutput(r.Output, os.Stdout)
+	if err != nil {
+		return failure("opening output: %v", err)
 	}
+	defer closeOutput(output)
 
 	// Open the input file.
 	//
@@ -477,14 +479,7 @@ func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 	newContents := replacePattern.ReplaceAll(contents, []byte("$1"))
 
 	// Process the facts.
-	bundle, err := facts.BundleFrom(r.StdlibFacts)
-	if err != nil {
-		return failure("reading standard library facts: %v", err)
-	}
-	// The templates use package facts, so only the package path is needed.
-	pkg := types.NewPackage("main", "main")
-	pkg.SetImports([]*types.Package{types.NewPackage("runtime", "runtime")})
-	funcMap, funcErr := facts.ResolveFuncs(pkg, nil, bundle)
+	funcMap, data, funcErr := check.TemplateFuncs("main", fs.Args())
 	if funcErr != nil {
 		return failure("facts error: %v", funcErr)
 	}
@@ -497,7 +492,7 @@ func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 
 	// Render as a template.
 	var buf bytes.Buffer
-	if err := t.Execute(&buf, pkg); err != nil {
+	if err := t.Execute(&buf, data); err != nil {
 		return failure("during render: %v", err)
 	}
 
@@ -510,13 +505,6 @@ func (r *Render) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 	} else {
 		newContents = buf.Bytes()
 	}
-
-	// Open the output file.
-	output, err := openOutput(r.Output, os.Stdout)
-	if err != nil {
-		return failure("opening output: %v", err)
-	}
-	defer closeOutput(output)
 
 	// Write out the result.
 	if _, err := io.Copy(output, bytes.NewReader(newContents)); err != nil {
