@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/config"
 )
 
 func TestEventReleasesSaveMuWhileWaitingForContainer(t *testing.T) {
@@ -229,5 +231,51 @@ func TestEventRejectsRestoreStates(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestV2CPUKeysAndSourceBeforeAndAfterMount(t *testing.T) {
+	conf := testConfig()
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	l, cleanup, err := createLoader(conf, testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer l.Destroy()
+	if l.k.Cgroup2FS().EverMounted() {
+		t.Fatal("created container already mounted its v2 hierarchy")
+	}
+	l.mu.Lock()
+	// Restore can retain a registered container after its init was reaped.
+	l.processes[execID{cid: "reaped"}] = &execProcess{}
+	l.processes[execID{cid: "created"}] = &execProcess{}
+	l.processes[execID{cid: "exec-only", pid: 7}] = &execProcess{}
+	// The name index can contain only the latest CID for a repeated name.
+	l.containerIDs["shared-name"] = "created"
+	l.containerSpecs["shared-name"] = testSpec()
+	l.mu.Unlock()
+	cm := &containerManager{l: l}
+	for _, mounted := range []bool{false, true} {
+		cm.l.mu.Lock()
+		if mounted {
+			err = l.setupCgroup2()
+		}
+		guest, source, readErr := cm.getCPUUsageLocked()
+		cm.l.mu.Unlock()
+		if err != nil || readErr != nil {
+			t.Fatalf("selecting CPU owners (mounted=%t): setup=%v read=%v", mounted, err, readErr)
+		}
+		if source != kernel.ContainerCPUSourceTasks {
+			t.Fatalf("v2 CPU source (mounted=%t) = %q, want %q", mounted, source, kernel.ContainerCPUSourceTasks)
+		}
+		for _, cid := range []string{"foo", "reaped", "created"} {
+			if _, present := guest[cid]; !present {
+				t.Errorf("registered owner %q missing (mounted=%t): %v", cid, mounted, guest)
+			}
+		}
+		if _, exec := guest["exec-only"]; exec {
+			t.Fatalf("exec entry created a separate container owner (mounted=%t): %v", mounted, guest)
+		}
 	}
 }

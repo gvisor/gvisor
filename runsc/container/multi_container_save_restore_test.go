@@ -1471,7 +1471,10 @@ func testMultiContainerSharedVolumeCheckpointRestore(t *testing.T, cgroupMode st
 	}
 	if cgroupMode != "none" {
 		afterEventGuest := readGuestCPU(newConts[1])
-		if afterGuest < beforeEventGuest || afterGuest > afterEventGuest {
+		if afterEventGuest < beforeEventGuest {
+			t.Fatalf("restored physical cgroup CPU decreased: %d -> %d", beforeEventGuest, afterEventGuest)
+		}
+		if cgroupMode == "v1" && (afterGuest < beforeEventGuest || afterGuest > afterEventGuest) {
 			t.Fatalf("restored Event guest %d outside saved cgroup samples [%d, %d]", afterGuest, beforeEventGuest, afterEventGuest)
 		}
 	}

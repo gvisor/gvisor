@@ -17,13 +17,14 @@ package boot
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/config"
 )
 
 func (cm *containerManager) readControlFile(file controlapi.CgroupControlFile) (string, error) {
@@ -163,8 +164,8 @@ func (cm *containerManager) cpuStats(args *sentryapi.EventArgs, out *sentryapi.E
 	if err != nil {
 		return err
 	}
-	out.ContainerUsage, err = cm.getCPUUsageFromCgroupsLocked()
-	source := "cgroup"
+	var source string
+	out.ContainerUsage, source, err = cm.getCPUUsageLocked()
 	if err != nil {
 		// Cgroups is not installed or there was an error to get usage
 		// from the cgroups. Fall back to the old method of getting the
@@ -180,19 +181,24 @@ func (cm *containerManager) cpuStats(args *sentryapi.EventArgs, out *sentryapi.E
 
 // Requires l.mu across guest snapshot and allocation to exclude retirement.
 // +checklocks:cm.l.mu
-func (cm *containerManager) getCPUUsageFromCgroupsLocked() (map[string]uint64, error) {
+func (cm *containerManager) getCPUUsageLocked() (map[string]uint64, string, error) {
 	usage := make(map[string]uint64)
 	var missing []string
 
-	isV2 := cm.l.k.Cgroup2FS().EverMounted()
-	taskOnly := cm.l.k.ContainerCPUUsesTasks()
+	if cm.l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 || cm.l.k.Cgroup2FS().EverMounted() {
+		// Physical cgroups can contain another CID's tasks. Account fills
+		// these active keys from one logical task snapshot under its mutex.
+		for id, p := range cm.l.processes {
+			// A restored, reaped init has no thread group but retains CPU.
+			if id.pid == 0 && p != nil {
+				usage[id.cid] = 0
+			}
+		}
+		return usage, kernel.ContainerCPUSourceTasks, nil
+	}
 	for name, cid := range cm.l.containerIDs {
 		// Destroy retires this CID but leaves its name and v1 cgroup behind.
 		if _, active := cm.l.processes[execID{cid: cid}]; !active {
-			continue
-		}
-		if taskOnly[cid] {
-			missing = append(missing, cid)
 			continue
 		}
 		// Pause and other containers without a cgroup mount use task CPU.
@@ -206,10 +212,6 @@ func (cm *containerManager) getCPUUsageFromCgroupsLocked() (map[string]uint64, e
 			Path:       "/" + cgroupID,
 			Name:       "cpuacct.usage",
 		}
-		if isV2 {
-			file.Controller = "cpu"
-			file.Name = "cpu.stat"
-		}
 		valStr, err := cm.readControlFile(file)
 		if err != nil {
 			// Keep the cgroup clock after a transient failure. Containers
@@ -218,26 +220,11 @@ func (cm *containerManager) getCPUUsageFromCgroupsLocked() (map[string]uint64, e
 			missing = append(missing, cid)
 			continue
 		}
-		var cpuUsage uint64
-		if isV2 {
-			for _, line := range strings.Split(valStr, "\n") {
-				line = strings.TrimSpace(line)
-				if strings.HasPrefix(line, "usage_usec ") {
-					usec, err := strconv.ParseUint(strings.TrimPrefix(line, "usage_usec "), 10, 64)
-					if err != nil {
-						return nil, fmt.Errorf("parsing usage_usec in cpu.stat: %w", err)
-					}
-					cpuUsage = usec * 1000
-					break
-				}
-			}
-		} else {
-			cpuUsage, err = strconv.ParseUint(valStr, 10, 64)
-			if err != nil {
-				return nil, err
-			}
+		cpuUsage, err := strconv.ParseUint(valStr, 10, 64)
+		if err != nil {
+			return nil, "cgroup", err
 		}
 		usage[cid] = cpuUsage
 	}
-	return cm.l.k.ContainerCPUUsageWithFallback(usage, missing), nil
+	return cm.l.k.ContainerCPUUsageWithFallback(usage, missing), "cgroup", nil
 }

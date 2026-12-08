@@ -2139,8 +2139,9 @@ func (l *Loader) monitorGofer(cid string, goferFD int, monitorID uint64) bool {
 		if !l.mu.TryLock() {
 			k.Unpause()
 			l.eventMu.RUnlock()
-			l.mu.Lock()
-			l.mu.Unlock()
+			if !l.waitForCurrentGoferMonitor(cid, monitorID) {
+				return false
+			}
 			continue
 		}
 		defer l.eventMu.RUnlock()
@@ -2148,6 +2149,17 @@ func (l *Loader) monitorGofer(cid string, goferFD int, monitorID uint64) bool {
 		defer l.mu.Unlock()
 		return l.killContainerForGoferLocked(cid, monitorID) // +checklocksforce: l.mu.TryLock succeeded above.
 	}
+}
+
+// waitForCurrentGoferMonitor lets a lifecycle operation finish without pausing
+// tasks, and avoids retrying a monitor invalidated by that operation.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) waitForCurrentGoferMonitor(cid string, monitorID uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	instance := l.processes[execID{cid: cid}]
+	return instance != nil && instance.goferMonitorID == monitorID
 }
 
 // killContainerForGoferLocked kills the tasks of the monitored container instance.

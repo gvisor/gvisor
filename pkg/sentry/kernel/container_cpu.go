@@ -20,6 +20,10 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 )
 
+// ContainerCPUSourceTasks keeps all guest weights on logical container ownership
+// when tasks can migrate between physical cgroups.
+const ContainerCPUSourceTasks = "tasks"
+
 // containerCPUAccounting is saved with the Kernel. Its mutex lives on Kernel.
 // +stateify savable
 type containerCPUAccounting struct {
@@ -71,7 +75,7 @@ func (k *Kernel) ContainerCPUUsage() map[string]uint64 {
 }
 
 // SetContainerCPUFromTasks selects the container's task clock for guest CPU in
-// Event when it reuses a directory. Fresh directories use cgroup CPU.
+// Event when it reuses a directory, and caps its allocated host CPU by that clock.
 func (k *Kernel) SetContainerCPUFromTasks(id string, taskOnly bool) {
 	k.containerCPUMu.Lock()
 	defer k.containerCPUMu.Unlock()
@@ -83,21 +87,6 @@ func (k *Kernel) SetContainerCPUFromTasks(id string, taskOnly bool) {
 	} else {
 		delete(k.containerCPU.taskOnly, id)
 	}
-}
-
-// ContainerCPUUsesTasks permits skipping cgroup reads whose counters include
-// prior container instances or foreign tasks. The usual empty policy allocates nothing.
-func (k *Kernel) ContainerCPUUsesTasks() map[string]bool {
-	k.containerCPUMu.Lock()
-	defer k.containerCPUMu.Unlock()
-	if len(k.containerCPU.taskOnly) == 0 {
-		return nil
-	}
-	ids := make(map[string]bool, len(k.containerCPU.taskOnly))
-	for id := range k.containerCPU.taskOnly {
-		ids[id] = true
-	}
-	return ids
 }
 
 // accountTaskContainerCPU excludes a reaped task held by an old ticker snapshot.
@@ -183,9 +172,15 @@ func (k *Kernel) AccountContainerCPU(guest map[string]uint64, source string, hos
 	a := &k.containerCPU
 	// Refresh task-backed entries with the aggregate under the same mutex.
 	// The ticker may have advanced since the cgroup snapshot was collected.
-	for id := range a.taskOnly {
-		if _, present := guest[id]; present {
+	if source == ContainerCPUSourceTasks {
+		for id := range guest {
 			guest[id] = a.lifetime[id]
+		}
+	} else {
+		for id := range a.taskOnly {
+			if _, present := guest[id]; present {
+				guest[id] = a.lifetime[id]
+			}
 		}
 	}
 	if a.allocated == nil {
@@ -193,8 +188,8 @@ func (k *Kernel) AccountContainerCPU(guest map[string]uint64, source string, hos
 	}
 	if !hostConfigured {
 		for id := range a.taskOnly {
-			if value, present := guest[id]; present && value > a.allocated[id] {
-				a.allocated[id] = value
+			if value, present := guest[id]; present && value > a.guestPrev[id] {
+				a.allocated[id] += value - a.guestPrev[id]
 			}
 		}
 		if a.epochReset {

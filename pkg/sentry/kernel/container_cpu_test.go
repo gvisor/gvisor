@@ -411,8 +411,10 @@ func TestContainerCPUReusedCgroup(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			k := &Kernel{}
+			k.containerCPUMu.Lock()
 			k.containerCPU.lifetime = map[string]uint64{"reused": 520, "peer": 80}
 			k.containerCPU.taskTotal = 600
+			k.containerCPUMu.Unlock()
 			guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"reused": 520, "peer": 80}, nil)
 			k.AccountContainerCPU(guest, "cgroup", 600, true, host)
 			k.RetireContainerCPU("reused")
@@ -427,7 +429,9 @@ func TestContainerCPUReusedCgroup(t *testing.T) {
 				} else {
 					guest["reused"] = raw
 				}
+				k.containerCPUMu.Lock()
 				k.containerCPU.taskTotal = hostCPU
+				k.containerCPUMu.Unlock()
 				guest = k.ContainerCPUUsageWithFallback(guest, unreadable)
 				if guest["reused"] != want {
 					t.Fatalf("replacement guest CPU = %d, want %d (retained cgroup=%d)", guest["reused"], want, raw)
@@ -439,15 +443,22 @@ func TestContainerCPUReusedCgroup(t *testing.T) {
 			}
 			check(540, 620, 0, false)
 			// Own and foreign CPU arrive in the same host observation window.
+			k.containerCPUMu.Lock()
 			k.containerCPU.lifetime["reused"] = 3
+			k.containerCPUMu.Unlock()
 			check(573, 653, 3, false)
 			// Foreign tasks can continue burning CPU while the replacement is idle.
 			check(603, 683, 3, false)
+			k.containerCPUMu.Lock()
 			k.containerCPU.lifetime["reused"] = 10
+			k.containerCPUMu.Unlock()
 			check(610, 690, 10, false)
 			check(0, 690, 10, true)
-			if k.containerCPU.retiredAllocated != 520 {
-				t.Errorf("retired allocation = %d, want 520", k.containerCPU.retiredAllocated)
+			k.containerCPUMu.Lock()
+			retired := k.containerCPU.retiredAllocated
+			k.containerCPUMu.Unlock()
+			if retired != 520 {
+				t.Errorf("retired allocation = %d, want 520", retired)
 			}
 		})
 	}
@@ -519,9 +530,10 @@ func TestContainerCPUReusedCgroupHostReadGaps(t *testing.T) {
 			}
 			k.containerCPU.taskTotal = 50
 			host, valid := uint64(15), true
-			if gap == "invalid" {
+			switch gap {
+			case "invalid":
 				host, valid = 0, false
-			} else if gap == "stale" {
+			case "stale":
 				host = 14
 			}
 			source := "cgroup"
@@ -563,7 +575,7 @@ func TestContainerCPUFreshCgroupClearsTaskPolicy(t *testing.T) {
 	k := &Kernel{}
 	k.SetContainerCPUFromTasks("app", true)
 	k.SetContainerCPUFromTasks("app", false)
-	if len(k.ContainerCPUUsesTasks()) != 0 || len(k.containerCPU.taskOnly) != 0 {
+	if len(k.containerCPU.taskOnly) != 0 {
 		t.Fatal("fresh cgroup retained the failed attempt's task-only policy")
 	}
 	guest := k.ContainerCPUUsageWithFallback(map[string]uint64{"app": 10}, nil)
@@ -735,5 +747,103 @@ func TestContainerCPUReusedCgroupCapsFirstHostSample(t *testing.T) {
 	got := k.AccountContainerCPU(guest, "cgroup", 15, true, true)
 	if got["app"] != 10 || k.containerCPU.overhead != 5 {
 		t.Fatalf("replacement inherited prior host CPU: allocation=%v overhead=%d, want app=10 overhead=5", got, k.containerCPU.overhead)
+	}
+}
+
+func TestContainerCPUCommonTaskOwnership(t *testing.T) {
+	for name, host := range map[string]bool{"hostless": false, "host": true} {
+		t.Run(name, func(t *testing.T) {
+			k := &Kernel{}
+			k.SetContainerCPUFromTasks("reused", true)
+			k.containerCPUMu.Lock()
+			k.containerCPU.lifetime = map[string]uint64{"reused": 100, "peer": 50}
+			k.containerCPU.taskTotal = 150
+			k.containerCPUMu.Unlock()
+			k.AccountContainerCPU(map[string]uint64{"reused": 100, "peer": 50}, ContainerCPUSourceTasks, 150, true, host)
+			// The replacement runs in the peer's cgroup, then the peer runs
+			// in the replacement's. Physical counters cannot identify owners.
+			for _, sample := range []struct {
+				reused, peer, physicalReused, physicalPeer uint64
+			}{
+				{130, 50, 100, 80},
+				{130, 70, 120, 80},
+			} {
+				k.containerCPUMu.Lock()
+				k.containerCPU.lifetime["reused"] = sample.reused
+				k.containerCPU.lifetime["peer"] = sample.peer
+				k.containerCPU.taskTotal = sample.reused + sample.peer
+				k.containerCPUMu.Unlock()
+				guest := map[string]uint64{"reused": sample.physicalReused, "peer": sample.physicalPeer}
+				got := k.AccountContainerCPU(guest, ContainerCPUSourceTasks, sample.reused+sample.peer, true, host)
+				if got["reused"] != sample.reused || got["peer"] != sample.peer || guest["reused"] != sample.reused || guest["peer"] != sample.peer {
+					t.Fatalf("overlapping physical clocks changed ownership: guest=%v allocated=%v, want reused=%d peer=%d", guest, got, sample.reused, sample.peer)
+				}
+			}
+			k.RetireContainerCPU("reused")
+			k.containerCPUMu.Lock()
+			k.containerCPU.lifetime["peer"] = 80
+			k.containerCPU.taskTotal = 210
+			k.containerCPUMu.Unlock()
+			guest := map[string]uint64{"peer": 110}
+			got := k.AccountContainerCPU(guest, ContainerCPUSourceTasks, 210, true, host)
+			if got["peer"] != 80 || guest["peer"] != 80 {
+				t.Fatalf("retiring reused CID changed surviving owner's clock: %v, want peer=80", got)
+			}
+		})
+	}
+}
+
+func TestContainerCPUReusedCgroupRestoreToHostless(t *testing.T) {
+	for name, mode := range map[string]struct {
+		before, after string
+		peer          uint64
+	}{
+		"common task source": {ContainerCPUSourceTasks, ContainerCPUSourceTasks, 100},
+		"same source":        {"cgroup", "cgroup", 100},
+		"changed source":     {"cgroup", "sentry", 100},
+		"decreased peer":     {"cgroup", "cgroup", 50},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for first, growth := range map[string]uint64{"idle": 0, "already advanced": 10} {
+				t.Run(first, func(t *testing.T) {
+					k := &Kernel{containerNames: map[string]string{"old": "workload"}}
+					k.SetContainerCPUFromTasks("old", true)
+					k.containerCPUMu.Lock()
+					k.containerCPU.lifetime = map[string]uint64{"old": 200, "peer": 100}
+					k.containerCPU.taskTotal = 300
+					k.containerCPUMu.Unlock()
+					if got := k.AccountContainerCPU(map[string]uint64{"old": 200, "peer": 100}, mode.before, 225, true, true)["old"]; got != 150 {
+						t.Fatalf("saved host allocation = %d, want 150", got)
+					}
+					var buf bytes.Buffer
+					k.containerCPUMu.Lock()
+					_, err := state.Save(context.Background(), &buf, &k.containerCPU)
+					k.containerCPUMu.Unlock()
+					if err != nil {
+						t.Fatal(err)
+					}
+					restored := &Kernel{containerNames: k.containerNames}
+					restored.containerCPUMu.Lock()
+					_, err = state.Load(context.Background(), &buf, &restored.containerCPU)
+					restored.containerCPUMu.Unlock()
+					if err != nil {
+						t.Fatal(err)
+					}
+					restored.afterLoad(context.Background())
+					restored.RestoreContainerMapping(map[string]string{"workload": "new"})
+					for _, delta := range []uint64{growth, growth + 10, growth + 10} {
+						restored.containerCPUMu.Lock()
+						restored.containerCPU.lifetime["new"] = 200 + delta
+						restored.containerCPU.taskTotal = 300 + delta
+						restored.containerCPUMu.Unlock()
+						guest := map[string]uint64{"new": 9000, "peer": mode.peer}
+						got := restored.AccountContainerCPU(guest, mode.after, 0, false, false)
+						if got["new"] != 150+delta || guest["new"] != 200+delta {
+							t.Fatalf("restore invented or lost CPU: guest=%v allocated=%v, want guest=%d allocated=%d", guest, got, 200+delta, 150+delta)
+						}
+					}
+				})
+			}
+		})
 	}
 }

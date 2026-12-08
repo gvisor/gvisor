@@ -3808,7 +3808,7 @@ func TestMultiContainerEvent(t *testing.T) {
 					t.Fatalf("CPU-burning exec %d: status=%v, err=%v", round, ws, err)
 				}
 				var beforeEventCPU uint64
-				if hasGuestCPUFile {
+				if hasGuestCPUFile && conf.InSandboxCgroup != config.InSandboxCgroupV2 {
 					beforeEventCPU = readGuestCPUUsage()
 				}
 				ret, err := containers[0].Event()
@@ -3822,10 +3822,13 @@ func TestMultiContainerEvent(t *testing.T) {
 				}
 				if hasGuestCPUFile {
 					usage := readGuestCPUUsage()
-					if usage <= lastCgroupCPU || guest < beforeEventCPU || guest > usage {
-						t.Fatalf("guest cgroup CPU after exec %d = %d, previous=%d, Event guest=%d outside [%d, %d]", round, usage, lastCgroupCPU, guest, beforeEventCPU, usage)
+					if usage <= lastCgroupCPU {
+						t.Fatalf("guest cgroup CPU after exec %d did not grow: %d -> %d", round, lastCgroupCPU, usage)
 					}
-					t.Logf("exec %d: guest cgroup CPU %d -> %d, Event guest=%d in [%d, %d]", round, lastCgroupCPU, usage, guest, beforeEventCPU, usage)
+					if conf.InSandboxCgroup != config.InSandboxCgroupV2 && (guest < beforeEventCPU || guest > usage) {
+						t.Fatalf("Event guest after exec %d = %d outside cgroup samples [%d, %d]", round, guest, beforeEventCPU, usage)
+					}
+					t.Logf("exec %d: physical cgroup CPU %d -> %d, Event guest=%d", round, lastCgroupCPU, usage, guest)
 					lastCgroupCPU = usage
 				}
 				lastGuest, lastCPU = guest, cpu
@@ -4886,11 +4889,26 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 		t.Fatalf("peer cgroup PIDs = %q, err=%v; want one sleeping process", pids, err)
 	}
 	retainedPIDs := controlapi.CgroupControlFile{Controller: "cgroup", Path: "/" + old.ID, Name: "cgroup.procs"}
-	if err := peer.Sandbox.CgroupsWriteControlFile(retainedPIDs, strings.TrimSpace(pids)); err != nil {
-		t.Fatalf("moving foreign process into old cgroup: %v", err)
+	peerPID := strings.TrimSpace(pids)
+	// Migration needs a guest task context; the supervisor RPC has none.
+	guestProcs := "/sys/fs/cgroup/" + old.ID + "/cgroup.procs"
+	if ws, err := execute(conf, containers[0], "/bin/sh", "-c", `printf '%s\n' "$1" > "$2"`, "migrate-peer", peerPID, guestProcs); err != nil || ws != 0 {
+		t.Fatalf("moving foreign process into old cgroup: status=%v err=%v", ws, err)
+	}
+	moved, err := containers[0].Sandbox.CgroupsReadControlFile(retainedPIDs)
+	if err != nil || !slices.Contains(strings.Fields(moved), peerPID) {
+		t.Fatalf("retained cgroup PIDs after migration = %q, err=%v; want peer %s", moved, err, peerPID)
+	}
+	left, err := containers[0].Sandbox.CgroupsReadControlFile(peerPIDs)
+	if err != nil || slices.Contains(strings.Fields(left), peerPID) {
+		t.Fatalf("peer's original cgroup PIDs after migration = %q, err=%v", left, err)
 	}
 	if err := old.Destroy(); err != nil {
 		t.Fatalf("destroying old container: %v", err)
+	}
+	retainedMembers, err := containers[0].Sandbox.CgroupsReadControlFile(retainedPIDs)
+	if err != nil || !slices.Contains(strings.Fields(retainedMembers), peerPID) {
+		t.Fatalf("retained cgroup PIDs after destroy = %q, err=%v; want peer %s", retainedMembers, err, peerPID)
 	}
 	if got := readCPU(); got == 0 {
 		t.Fatal("populated cgroup did not retain the old CPU")
@@ -4928,6 +4946,10 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	if guest := first.ContainerUsage[replacement.ID]; guest >= retained {
 		t.Fatalf("replacement inherited retained CPU: guest=%d cgroup=%d", guest, retained)
 	}
+	peerBeforeBurn, err := peer.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
 	burn(peer)
 	if got := readCPU(); got <= retained {
 		t.Fatalf("foreign exec did not grow retained cgroup CPU: %d -> %d", retained, got)
@@ -4939,6 +4961,10 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	if after.ContainerUsage[replacement.ID] != first.ContainerUsage[replacement.ID] || after.Event.Data.CPU.Usage.Total != first.Event.Data.CPU.Usage.Total {
 		t.Fatalf("foreign CPU charged to stopped replacement: before=%+v after=%+v", first, after)
 	}
+	peerAfterBurn, err := peer.Event()
+	if err != nil || peerAfterBurn.ContainerUsage[peer.ID] <= peerBeforeBurn.ContainerUsage[peer.ID] || peerAfterBurn.Event.Data.CPU.Usage.Total <= peerBeforeBurn.Event.Data.CPU.Usage.Total {
+		t.Fatalf("migrated peer lost its own CPU: before=%+v after=%+v err=%v", peerBeforeBurn, peerAfterBurn, err)
+	}
 	if err := replacement.SignalContainer(unix.SIGCONT, false); err != nil {
 		t.Fatalf("resuming replacement: %v", err)
 	}
@@ -4949,5 +4975,52 @@ func TestMultiContainerEventCgroupV2Reuse(t *testing.T) {
 	}
 	if own.ContainerUsage[replacement.ID] <= after.ContainerUsage[replacement.ID] || own.Event.Data.CPU.Usage.Total <= after.Event.Data.CPU.Usage.Total {
 		t.Fatalf("replacement's own CPU did not grow: before=%+v after=%+v", after, own)
+	}
+
+	// Reverse the migration: replacement CPU now lands in the idle peer's
+	// fresh directory, but must still be charged only to the replacement.
+	if err := peer.SignalContainer(unix.SIGSTOP, false); err != nil {
+		t.Fatalf("stopping peer: %v", err)
+	}
+	if err := testutil.Poll(func() error {
+		status, err := executeCombinedOutput(conf, containers[0], nil, "/bin/cat", fmt.Sprintf("/proc/%s/status", peerPID))
+		if err != nil {
+			return &backoff.PermanentError{Err: err}
+		}
+		if !strings.Contains(string(status), "State:\tT") {
+			return fmt.Errorf("peer has not stopped: %s", status)
+		}
+		return nil
+	}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	peerProcs := "/sys/fs/cgroup/" + peer.ID + "/cgroup.procs"
+	if ws, err := execute(conf, containers[0], "/bin/sh", "-c", `printf '%s\n' "$1" > "$2"`, "migrate-replacement", strconv.Itoa(int(pid)), peerProcs); err != nil || ws != 0 {
+		t.Fatalf("moving replacement into peer cgroup: status=%v err=%v", ws, err)
+	}
+	peerMembers, err := containers[0].Sandbox.CgroupsReadControlFile(peerPIDs)
+	if err != nil || !slices.Contains(strings.Fields(peerMembers), strconv.Itoa(int(pid))) {
+		t.Fatalf("peer cgroup PIDs after reverse migration = %q, err=%v; want replacement %d", peerMembers, err, pid)
+	}
+	peerBefore, err := peer.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerBefore, err := replacement.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpuFile.Path = "/" + peer.ID
+	burn(replacement)
+	peerAfter, err := peer.Event()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peerAfter.ContainerUsage[peer.ID] != peerBefore.ContainerUsage[peer.ID] || peerAfter.Event.Data.CPU.Usage.Total != peerBefore.Event.Data.CPU.Usage.Total {
+		t.Fatalf("replacement CPU charged to stopped peer: before=%+v after=%+v", peerBefore, peerAfter)
+	}
+	ownerAfter, err := replacement.Event()
+	if err != nil || ownerAfter.ContainerUsage[replacement.ID] <= ownerBefore.ContainerUsage[replacement.ID] || ownerAfter.Event.Data.CPU.Usage.Total <= ownerBefore.Event.Data.CPU.Usage.Total {
+		t.Fatalf("migrated exec lost its owner's CPU: before=%+v after=%+v err=%v", ownerBefore, ownerAfter, err)
 	}
 }
