@@ -37,7 +37,10 @@ go_test(
     size = "small",
     srcs = ["exec_test.go"],
     embed = [":dockerutil"],
-    deps = ["@com_github_docker_docker//client:go_default_library"],
+    deps = [
+        "@com_github_docker_docker//client:go_default_library",
+        "@com_github_docker_docker//pkg/stdcopy:go_default_library",
+    ],
 )
 
 go_test(

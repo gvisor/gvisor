@@ -16,6 +16,7 @@
 package lib
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"fmt"
@@ -91,14 +92,13 @@ func RunTests(lang, image string, filter Filter, batchSize int, timeout time.Dur
 		return 1
 	}
 
-	timeoutChan := make(chan struct{})
 	// Add one minute to let proctor handle timeout.
-	timer := time.AfterFunc(timeout+time.Minute, func() { close(timeoutChan) })
-	defer timer.Stop()
+	testsCtx, cancel := context.WithTimeout(ctx, timeout+time.Minute)
+	defer cancel()
 	// Get a slice of tests to run. This will also start a single Docker
 	// container that will be used to run each test. The final test will
 	// stop the Docker container.
-	tests, err := getTests(ctx, d, lang, image, batchSize, timeoutChan, timeout, filter, proctorSettings, localArtifactsDir)
+	tests, err := getTests(testsCtx, d, lang, image, batchSize, timeout, filter, proctorSettings, localArtifactsDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%s\n", err.Error())
 		return 1
@@ -138,7 +138,16 @@ func setupArtifactsDir() (localArtifactsDir string, cleanup func(), err error) {
 }
 
 // getTests executes all tests as table tests.
-func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, batchSize int, timeoutChan chan struct{}, timeout time.Duration, filter Filter, proctorSettings ProctorSettings, localArtifactsDir string) ([]testing.InternalTest, error) {
+func getTests(
+	ctx context.Context,
+	d *dockerutil.Container,
+	lang, image string,
+	batchSize int,
+	timeout time.Duration,
+	filter Filter,
+	proctorSettings ProctorSettings,
+	localArtifactsDir string,
+) ([]testing.InternalTest, error) {
 	if batchSize <= 0 {
 		return nil, fmt.Errorf("batchSize must be > 0, got %d", batchSize)
 	}
@@ -166,26 +175,24 @@ func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, 
 		return nil, fmt.Errorf("docker run failed: %v", err)
 	}
 
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-done:
-			return
-		// Make sure that the useful load takes 2/3 of timeout.
-		case <-time.After((timeout - time.Since(startTime)) / 3):
-		case <-timeoutChan:
-		}
-		panic("TIMEOUT: Unable to get a list of tests")
-	}()
+	// Make sure that the useful load takes 2/3 of timeout.
+	listCtx, cancel := context.WithTimeout(ctx, (timeout-time.Since(startTime))/3)
+	defer cancel()
 	// Get a list of all tests in the image.
-	list, err := d.Exec(ctx, dockerutil.ExecOpts{Privileged: true, User: "0"}, containerProctor, "--runtime", lang, "--list")
-	if err != nil {
-		return nil, fmt.Errorf("docker exec failed: %w\n%s", err, list)
+	var list, diagnostics bytes.Buffer
+	listStart := time.Now()
+	if err := d.ExecTo(listCtx, &list, &diagnostics, dockerutil.ExecOpts{
+		Privileged: true,
+		User:       "0",
+	}, containerProctor, "--runtime", lang, "--list"); err != nil {
+		return nil, fmt.Errorf("failed to list tests after %v: %w\nstdout:\n%s\nstderr:\n%s", time.Since(listStart), err, list.String(), diagnostics.String())
 	}
-	close(done)
+	if diagnostics.Len() > 0 {
+		log.Infof("Runtime test discovery diagnostics:\n%s", diagnostics.String())
+	}
 
 	// Calculate a subset of tests.
-	tests := strings.Fields(list)
+	tests := strings.Fields(list.String())
 	sort.Strings(tests)
 	indices, err := testutil.TestIndicesForShard(len(tests))
 	if err != nil {
@@ -214,45 +221,21 @@ func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, 
 		itests = append(itests, testing.InternalTest{
 			Name: fmt.Sprintf("batch_%d", len(itests)),
 			F: func(t *testing.T) {
-				var (
-					now    = time.Now()
-					done   = make(chan struct{})
-					output string
-					err    error
-				)
-
-				state, err := d.Status(ctx)
-				if err != nil {
-					t.Fatalf("Could not find container status: %v", err)
-				}
-				if !state.Running {
-					t.Fatalf("container is not running: state = %s", state.Status)
-				}
 				log.Infof("Running test case batch: %s", strings.Join(tcs, ","))
 
-				go func() {
-					argv := []string{
-						containerProctor, "--runtime", lang,
-						"--tests", strings.Join(tcs, ","),
-						fmt.Sprintf("--timeout=%s", timeout-time.Since(startTime)),
-					}
-					argv = append(argv, proctorSettings.ToArgs()...)
-					output, err = d.Exec(ctx, dockerutil.ExecOpts{Privileged: true, User: "0"}, argv...)
-					close(done)
-				}()
-
-				select {
-				case <-done:
-					if err == nil {
-						t.Logf("%s", output)
-						fmt.Printf("PASS: (%v) %d tests passed\n", time.Since(now), len(tcs))
-						return
-					}
-					t.Fatalf("FAIL: (%v):\nBatch:\n%s\nOutput:\n%s\n", time.Since(now), strings.Join(tcs, "\n"), output)
-				// Add one minute to let proctor handle timeout.
-				case <-timeoutChan:
-					t.Fatalf("TIMEOUT: (%v):\nBatch:\n%s\nOutput:\n%s\n", time.Since(now), strings.Join(tcs, "\n"), output)
+				now := time.Now()
+				argv := []string{
+					containerProctor, "--runtime", lang,
+					"--tests", strings.Join(tcs, ","),
+					fmt.Sprintf("--timeout=%s", timeout-time.Since(startTime)),
 				}
+				argv = append(argv, proctorSettings.ToArgs()...)
+				output, err := d.Exec(ctx, dockerutil.ExecOpts{Privileged: true, User: "0"}, argv...)
+				if err != nil {
+					t.Fatalf("FAIL: (%v): %v\nBatch:\n%s\nOutput:\n%s\n", time.Since(now), err, strings.Join(tcs, "\n"), output)
+				}
+				t.Logf("%s", output)
+				fmt.Printf("PASS: (%v) %d tests passed\n", time.Since(now), len(tcs))
 			},
 		})
 	}
