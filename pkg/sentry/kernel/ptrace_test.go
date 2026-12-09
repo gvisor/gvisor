@@ -57,9 +57,11 @@ func newPtraceTestSetup(policy InitPtracePolicy) *ptraceTestSetup {
 	initMM := &mm.MemoryManager{}
 	initMM.SetDumpability(mm.UserDumpable)
 	initMM.SetUserNamespace(rootUserNS)
+	initMM.MarkInitFDTableShared()
 	cloneFilesMM := &mm.MemoryManager{}
 	cloneFilesMM.SetDumpability(mm.UserDumpable)
 	cloneFilesMM.SetUserNamespace(rootUserNS)
+	cloneFilesMM.MarkInitFDTableShared()
 	otherMM := &mm.MemoryManager{}
 	otherMM.SetDumpability(mm.UserDumpable)
 	otherMM.SetUserNamespace(rootUserNS)
@@ -365,6 +367,7 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 	execMM := &mm.MemoryManager{}
 	execMM.SetDumpability(mm.UserDumpable)
 	execMM.SetUserNamespace(s.k.rootUserNamespace)
+	execMM.MarkInitFDTableShared()
 	s.cloneFilesKid.image.MemoryManager = execMM
 	s.cloneFilesUnsharedSib.image.MemoryManager = execMM
 	s.peer2.image.MemoryManager = s.cloneFilesMM
@@ -381,6 +384,24 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 	if !s.peer.InitPtraceAllowsMM(execMM) {
 		t.Errorf("peer.InitPtraceAllowsMM(execMM) after cloneFilesKid unshared FDTable = false, want true")
 	}
+
+	t.Run("UnrelatedMMSkipsTaskScan", func(t *testing.T) {
+		s2 := newPtraceTestSetup(InitPtraceDenyAttach)
+		if s2.otherMM.InitFDTableShared() {
+			t.Fatalf("unrelated otherMM unexpectedly marked InitFDTableShared")
+		}
+		// Insert a nil sentinel into Root.tids: iterating Root.tids would
+		// dereference nil, so passing proves unrelated MMs and peers return in
+		// O(1) without walking tasks even while cloneFilesKid shares initFDT.
+		s2.k.tasks.Root.tids[nil] = 9999
+		if !s2.peer.InitPtraceAllowsMM(s2.otherMM) {
+			t.Errorf("peer.InitPtraceAllowsMM(otherMM) = false, want true")
+		}
+		allowed, decided := s2.peer.initPtraceAllowedFast(s2.peer2, true, s2.otherMM, s2.peer2.fdTable)
+		if !allowed || !decided {
+			t.Errorf("initPtraceAllowedFast(peer2) = (%t, %t), want (true, true)", allowed, decided)
+		}
+	})
 
 	s.k.SetInitPtracePolicy(InitPtraceAllow)
 	if !s.peer.InitPtraceAllowsMM(s.initMM) {

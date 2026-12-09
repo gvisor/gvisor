@@ -583,7 +583,7 @@ func (r *restorer) restore(l *Loader) error {
 	}
 	if r.hasInitPtracePolicyOverride {
 		l.k.SetInitPtracePolicy(initPtracePolicy(r.initPtracePolicyOverride))
-	} else if l.root.conf.IsFlagExplicitlySet("init-ptrace-policy") || l.root.conf.InitPtracePolicy != config.InitPtraceAllow {
+	} else if l.root.conf.InitPtracePolicy != config.InitPtraceAllow {
 		l.k.SetInitPtracePolicy(initPtracePolicy(l.root.conf.InitPtracePolicy))
 	}
 	r.timer.Reached("kernel loaded")

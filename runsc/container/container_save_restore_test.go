@@ -235,6 +235,7 @@ func TestInitPtracePolicyRestore(t *testing.T) {
 				name                string
 				savePolicy          config.InitPtracePolicy
 				createPolicy        config.InitPtracePolicy
+				explicitCreateFlag  bool
 				restorePolicy       config.InitPtracePolicy
 				explicitRestoreFlag bool
 				expectAttach        string
@@ -272,6 +273,18 @@ func TestInitPtracePolicyRestore(t *testing.T) {
 					// Omitting --init-ptrace-policy on restore preserves a checkpointed
 					// deny-attach policy instead of silently downgrading to allow.
 					expectAttach: "deny",
+				},
+				{
+					// Reproduces `runsc create --init-ptrace-policy=allow`
+					// followed by `runsc restore` (flag omitted) on a
+					// deny-attach checkpoint: explicit create-time allow must
+					// not downgrade the checkpointed policy.
+					name:               "CreateExplicitAllowRestoreOmitsFlagPreservesDenyAttach",
+					savePolicy:         config.InitPtraceDenyAttach,
+					createPolicy:       config.InitPtraceAllow,
+					explicitCreateFlag: true,
+					restorePolicy:      config.InitPtraceAllow,
+					expectAttach:       "deny",
 				},
 				{
 					// Reproduces `runsc create --init-ptrace-policy=deny-attach`
@@ -321,6 +334,19 @@ func TestInitPtracePolicyRestore(t *testing.T) {
 
 					createConf := saveConf
 					createConf.InitPtracePolicy = tc.createPolicy
+					if tc.explicitCreateFlag {
+						fs := flag.NewFlagSet("test-create", flag.ContinueOnError)
+						config.RegisterFlags(fs)
+						createFlags := append(createConf.ToFlags(), "--init-ptrace-policy="+tc.createPolicy.String())
+						if err := fs.Parse(createFlags); err != nil {
+							t.Fatalf("fs.Parse(%v) failed: %v", createFlags, err)
+						}
+						parsedConf, err := config.NewFromFlags(fs)
+						if err != nil {
+							t.Fatalf("config.NewFromFlags failed: %v", err)
+						}
+						createConf = *parsedConf
+					}
 					restoreConf := saveConf
 					restoreConf.InitPtracePolicy = tc.restorePolicy
 					if tc.explicitRestoreFlag {
@@ -455,6 +481,79 @@ func TestInitPtracePolicyRestore(t *testing.T) {
 				}
 				if result != "ok" {
 					t.Fatalf("post-restore pre-opened /proc/1/mem & detach check failed: %s", result)
+				}
+			})
+
+			t.Run("CheckpointWithUnreapedZombie", func(t *testing.T) {
+				saveConf := *conf
+				saveConf.InitPtracePolicy = config.InitPtraceAllow
+
+				workDir, err := os.MkdirTemp(testutil.TmpDir(), "ptrace-zombie-checkpoint")
+				if err != nil {
+					t.Fatalf("os.MkdirTemp failed: %v", err)
+				}
+				defer os.RemoveAll(workDir)
+				if err := os.Chmod(workDir, 0777); err != nil {
+					t.Fatalf("os.Chmod failed: %v", err)
+				}
+				pidPath := filepath.Join(workDir, "zombie.pid")
+				// Spawn a child that exits immediately while PID 1 execs sleep
+				// without reaping, leaving an unreaped zombie with nil FDTable
+				// in Root.tgids across preSave/checkpoint.
+				initCmd := fmt.Sprintf("exec 0</dev/null; /bin/true & echo $! > %q; exec sleep 1000", pidPath)
+				spec := testutil.NewSpecWithArgs("/bin/sh", "-c", initCmd)
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &saveConf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+
+				args := Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				}
+				cont, err := New(&saveConf, args)
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(&saveConf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+				var zombiePID string
+				if err := testutil.Poll(func() error {
+					b, err := os.ReadFile(pidPath)
+					if err != nil {
+						return err
+					}
+					pid := strings.TrimSpace(string(b))
+					if pid == "" {
+						return fmt.Errorf("empty zombie pid file")
+					}
+					if _, err := executeCombinedOutput(&saveConf, cont, nil, "/bin/sh", "-c", "grep -q '^State:[[:space:]]*Z' \"$1\"", "_", "/proc/"+pid+"/status"); err != nil {
+						return err
+					}
+					zombiePID = pid
+					return nil
+				}, 10*time.Second); err != nil {
+					t.Fatalf("timed out waiting for unreaped zombie child: %v", err)
+				}
+
+				dir := checkpointDir(t)
+				if err := cont.Checkpoint(&saveConf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+					t.Fatalf("checkpointing container with unreaped zombie PID %s failed: %v", zombiePID, err)
+				}
+				cont.Destroy()
+				cont = nil
+
+				cont2, err := New(&saveConf, args)
+				if err != nil {
+					t.Fatalf("error creating restored container: %v", err)
+				}
+				defer cont2.Destroy()
+				if err := cont2.Restore(&saveConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+					t.Fatalf("restoring container with unreaped zombie PID %s failed: %v", zombiePID, err)
 				}
 			})
 		})

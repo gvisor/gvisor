@@ -469,6 +469,9 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		} else {
 			t.fdTable.nonInitRefs.Add(1)
 		}
+		if t.image.MemoryManager != nil && t.fdTable.globalInitRefs.Load() > 0 {
+			t.image.MemoryManager.MarkInitFDTableShared()
+		}
 	}
 
 	// Propagate external TaskSet stops to the new task.
