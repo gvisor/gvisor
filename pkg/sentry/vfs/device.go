@@ -118,16 +118,20 @@ func (vfs *VirtualFilesystem) UnregisterDevice(kind DeviceKind, major, minor uin
 	}
 }
 
-// ForEachDevice calls the given callback for each registered device. cb is
-// called without devicesMu held, on a snapshot of registered devices.
+// ForEachDevice calls the given callback for each registered device with a
+// nonempty pathname. cb is called without devicesMu held, on a snapshot of
+// those devices.
 func (vfs *VirtualFilesystem) ForEachDevice(cb func(pathname string, kind DeviceKind, major, minor uint32, perms uint16) error) error {
 	type deviceEntry struct {
 		tup  devTuple
 		opts RegisterDeviceOptions
 	}
+	var devs []deviceEntry
 	vfs.devicesMu.RLock()
-	devs := make([]deviceEntry, 0, len(vfs.devices))
 	for tup, rd := range vfs.devices {
+		if rd.opts.Pathname == "" {
+			continue
+		}
 		devs = append(devs, deviceEntry{tup, rd.opts})
 	}
 	vfs.devicesMu.RUnlock()

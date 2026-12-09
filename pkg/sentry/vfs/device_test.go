@@ -118,6 +118,10 @@ func TestForEachDeviceDropsDevicesMu(t *testing.T) {
 			t.Fatalf("RegisterDevice: %v", err)
 		}
 	}
+	// Devices without a pathname are skipped.
+	if err := vfsObj.RegisterDevice(CharDevice, 242, 2, &testCharDevice{}, &RegisterDeviceOptions{}); err != nil {
+		t.Fatalf("RegisterDevice: %v", err)
+	}
 	calls := 0
 	if err := vfsObj.ForEachDevice(func(pathname string, kind DeviceKind, major, minor uint32, perms uint16) error {
 		calls++
