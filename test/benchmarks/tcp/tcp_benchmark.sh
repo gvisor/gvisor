@@ -405,7 +405,10 @@ for device in wan.0 wan.1; do
   # actually doesn't work. The man page actually has a small comment about this
   # "It is also possible to add a correlation, but this option is now deprecated
   # due to the noticed bad behavior." For more information see netem(8).
-  tc qdisc add dev \$device root netem \\
+  #
+  # The limit is large so that netem drops only the packets that the loss
+  # probability selects, at any throughput and latency.
+  tc qdisc add dev \$device root netem limit 1000000 \\
     delay ${half_latency}ms ${latency_variation}ms ${distribution} \\
     ${loss_opt} ${duplicate_opt}
 done
@@ -540,9 +543,11 @@ if (( client_rc != 0 )); then
   exit 1
 fi
 
-# Emit a useful result (final throughput). For multi-stream runs (-P > 1),
-# iperf3 prints per-stream sender lines followed by a [SUM] sender line.
-mbits=\$(awk '\$NF == "sender" {
+# Emit the throughput from the receiver line of iperf. The sender line also
+# counts the data that is in buffers and that the server did not receive. For
+# multi-stream runs (-P > 1), iperf3 prints per-stream receiver lines followed
+# by a [SUM] receiver line.
+mbits=\$(awk '\$NF == "receiver" {
   for (i = 2; i <= NF; i++) {
     if (\$i == "Mbits/sec") {
       val = \$(i - 1)
@@ -551,7 +556,7 @@ mbits=\$(awk '\$NF == "sender" {
 }
 END { print val }' "\${results_file}")
 if [[ -z "\${mbits}" ]]; then
-  echo "iperf client did not report sender throughput" >&2
+  echo "iperf client did not report receiver throughput" >&2
   exit 1
 fi
 client_cpu_ticks=\$(cat /proc/\$client_pid/stat \\
