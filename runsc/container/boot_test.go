@@ -16,6 +16,8 @@ package container
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"os"
@@ -485,6 +487,18 @@ func verifyTimelineRecord(t *testing.T, path string) {
 	}
 }
 
+func requireSingleGlob(t *testing.T, pattern string) string {
+	t.Helper()
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatalf("Glob(%q): %v", pattern, err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("Glob(%q) = %v, want 1 match", pattern, matches)
+	}
+	return matches[0]
+}
+
 func requireDirEntryCount(t *testing.T, dir string, want int) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -497,6 +511,61 @@ func requireDirEntryCount(t *testing.T, dir string, want int) {
 			names[i] = e.Name()
 		}
 		t.Fatalf("ReadDir(%q) returned %d entries %v, want %d", dir, len(entries), names, want)
+	}
+}
+
+func gzipBytes(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(payload); err != nil {
+		t.Fatalf("gzip.Write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip.Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestVerifyProfileOutput checks that verifyProfileOutput rejects missing,
+// empty, header-only, and corrupt profile files and truncated gzip files,
+// while accepting valid trace and gzipped pprof files.
+func TestVerifyProfileOutput(t *testing.T) {
+	dir := t.TempDir()
+	writeRaw := func(name string, data []byte) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, 0644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", p, err)
+		}
+		return p
+	}
+	validTrace := writeRaw("valid.trace", []byte("go 1.27 trace\x00\x00\x00payload"))
+	validGzip := gzipBytes(t, []byte("profile-payload"))
+	for _, tc := range []struct {
+		name    string
+		path    string
+		profile string
+		wantErr bool
+	}{
+		{name: "missing", path: filepath.Join(dir, "missing.trace"), profile: bootProfileTrace, wantErr: true},
+		{name: "empty_trace", path: writeRaw("empty.trace", nil), profile: bootProfileTrace, wantErr: true},
+		{name: "header_only_trace", path: writeRaw("hdr.trace", []byte("go 1.27 trace\x00\x00\x00")), profile: bootProfileTrace, wantErr: true},
+		{name: "bad_header_trace", path: writeRaw("bad.trace", []byte("not a valid go trace header")), profile: bootProfileTrace, wantErr: true},
+		{name: "corrupt_header_trace", path: writeRaw("corrupt.trace", []byte("go 1.corrupt-header-bytes")), profile: bootProfileTrace, wantErr: true},
+		{name: "valid_trace", path: validTrace, profile: bootProfileTrace},
+		{name: "empty_pprof", path: writeRaw("empty.pprof", nil), profile: bootProfilePprof, wantErr: true},
+		{name: "empty_gzip_pprof", path: writeRaw("empty_gz.pprof", gzipBytes(t, nil)), profile: bootProfilePprof, wantErr: true},
+		{name: "truncated_gzip_pprof", path: writeRaw("trunc.pprof", validGzip[:len(validGzip)-4]), profile: bootProfilePprof, wantErr: true},
+		{name: "valid_pprof", path: writeRaw("valid.pprof", validGzip), profile: bootProfilePprof},
+		{name: "unsupported_mode", path: validTrace, profile: bootProfileNone, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyProfileOutput(tc.path, tc.profile)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("verifyProfileOutput(%q, %q) = %v, wantErr=%t", tc.path, tc.profile, err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -557,6 +626,94 @@ func TestWriteBootFlagsSnapshotAndWriteNewFile(t *testing.T) {
 			t.Errorf("symlink target created unexpectedly: err=%v", err)
 		}
 	})
+}
+
+// TestValidateBootOutputFlags checks which combinations of --boot-output-dir
+// and --boot-profile are accepted.
+func TestValidateBootOutputFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outDir  string
+		profile string
+		wantErr bool
+	}{
+		{name: "empty", outDir: "", profile: ""},
+		{name: "timelines_only", outDir: "/tmp/out", profile: ""},
+		{name: "trace", outDir: "/tmp/out", profile: "trace"},
+		{name: "pprof", outDir: "/tmp/out", profile: "pprof"},
+		{name: "trace_without_dir", outDir: "", profile: "trace", wantErr: true},
+		{name: "pprof_without_dir", outDir: "", profile: "pprof", wantErr: true},
+		{name: "unknown_profile", outDir: "/tmp/out", profile: "heap", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateBootOutputFlags(tc.outDir, tc.profile)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("validateBootOutputFlags(%q, %q) = %v, wantErr=%t", tc.outDir, tc.profile, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestConfigureBootOutputs checks the output paths and profiling flags that
+// configureBootOutputs sets for each --boot-profile mode. In particular, only
+// "pprof" may turn on ProfileEnable.
+func TestConfigureBootOutputs(t *testing.T) {
+	type profileFlags struct {
+		enable                         bool
+		trace, heap, block, mutex, cpu string
+	}
+	const prefix = "/out/boot-0007"
+	for _, tc := range []struct {
+		name      string
+		outDir    string
+		profile   string
+		wantTL    string
+		wantPaths []string
+		wantFlags profileFlags
+	}{
+		{name: "no_output_dir", profile: bootProfilePprof},
+		{name: "timelines_only", outDir: "/out", profile: bootProfileNone, wantTL: prefix + ".timeline.json"},
+		{
+			name:      "trace",
+			outDir:    "/out",
+			profile:   bootProfileTrace,
+			wantTL:    prefix + ".timeline.json",
+			wantPaths: []string{prefix + ".trace"},
+			wantFlags: profileFlags{trace: prefix + ".trace"},
+		},
+		{
+			name:      "pprof",
+			outDir:    "/out",
+			profile:   bootProfilePprof,
+			wantTL:    prefix + ".timeline.json",
+			wantPaths: []string{prefix + ".heap.pprof", prefix + ".block.pprof", prefix + ".mutex.pprof"},
+			wantFlags: profileFlags{
+				enable: true,
+				heap:   prefix + ".heap.pprof",
+				block:  prefix + ".block.pprof",
+				mutex:  prefix + ".mutex.pprof",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var conf config.Config
+			tl, paths := configureBootOutputs(&conf, tc.outDir, 7, tc.profile)
+			if tl != tc.wantTL || !slices.Equal(paths, tc.wantPaths) {
+				t.Errorf("configureBootOutputs returned (%q, %q), want (%q, %q)", tl, paths, tc.wantTL, tc.wantPaths)
+			}
+			got := profileFlags{
+				enable: conf.ProfileEnable,
+				trace:  conf.TraceFile,
+				heap:   conf.ProfileHeap,
+				block:  conf.ProfileBlock,
+				mutex:  conf.ProfileMutex,
+				cpu:    conf.ProfileCPU,
+			}
+			if got != tc.wantFlags {
+				t.Errorf("configureBootOutputs set profiling flags %+v, want %+v", got, tc.wantFlags)
+			}
+		})
+	}
 }
 
 // TestSnapshotBootFlags checks that excludedSnapshotFlags matches real Config
@@ -689,13 +846,13 @@ func TestSnapshotBootFlags(t *testing.T) {
 	}
 }
 
-// BenchmarkSandboxBootPerfHelper is invoked as a subprocess by
-// TestBenchmarkSandboxBootPerfAndOutput with host-settings downgraded to
-// advisory-only check mode so unprivileged presubmit runs do not fail on or
-// mutate host sysctls.
+// BenchmarkSandboxBootPerfHelper runs benchmarkSandboxBoot only when started
+// as a test subprocess with envPerfOutputHelper set. It downgrades
+// host-settings to advisory-only check mode so unprivileged presubmit runs do
+// not fail on or mutate host sysctls.
 func BenchmarkSandboxBootPerfHelper(b *testing.B) {
 	if os.Getenv(envPerfOutputHelper) != "1" {
-		b.Skip("helper benchmark invoked by TestBenchmarkSandboxBootPerfAndOutput")
+		b.Skip("helper benchmark that only runs as a test subprocess")
 	}
 	benchmarkSandboxBoot(b, func(b *testing.B) *config.Config {
 		conf := testutil.ConfigForBenchmark(b)
@@ -770,6 +927,22 @@ func startMockPerfFIFOs(t *testing.T) (ctlPath, ackPath string, stop func() []st
 	return ctlPath, ackPath, stop
 }
 
+// runPerfHelperBenchmark runs BenchmarkSandboxBootPerfHelper for bc in a
+// subprocess with -test.benchtime=1x plus the given environment variables and
+// flags, and returns its combined output.
+func runPerfHelperBenchmark(t *testing.T, bc testutil.PlatformConfig, env []string, flags ...string) ([]byte, error) {
+	args := append([]string{
+		"-test.run=^$",
+		"-test.bench=^BenchmarkSandboxBootPerfHelper$/^" + regexp.QuoteMeta(bc.Name) + "$",
+		"-test.benchtime=1x",
+		"--runsc=" + specutils.ExePath,
+		"--test_platforms=" + bc.Conf.Platform,
+	}, flags...)
+	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+	cmd.Env = append(append(os.Environ(), envPerfOutputHelper+"=1"), env...)
+	return cmd.CombinedOutput()
+}
+
 // TestBenchmarkSandboxBootPerfAndOutput runs benchmarkSandboxBoot across two
 // -test.count repetitions with mock perf control FIFOs and --boot-output-dir to
 // verify that the warm-up boot is excluded from both perf recording and saved
@@ -779,23 +952,8 @@ func TestBenchmarkSandboxBootPerfAndOutput(t *testing.T) {
 	ctlPath, ackPath, stopMock := startMockPerfFIFOs(t)
 
 	outDir := t.TempDir()
-	cmd := exec.CommandContext(
-		t.Context(),
-		os.Args[0],
-		"-test.run=^$",
-		"-test.bench=^BenchmarkSandboxBootPerfHelper$/^"+regexp.QuoteMeta(bc.Name)+"$",
-		"-test.benchtime=1x",
-		"-test.count=2",
-		"--runsc="+specutils.ExePath,
-		"--test_platforms="+bc.Conf.Platform,
-		"--boot-output-dir="+outDir,
-	)
-	cmd.Env = append(os.Environ(),
-		envPerfOutputHelper+"=1",
-		"PERF_CTL_FIFO="+ctlPath,
-		"PERF_ACK_FIFO="+ackPath,
-	)
-	out, err := cmd.CombinedOutput()
+	perfEnv := []string{"PERF_CTL_FIFO=" + ctlPath, "PERF_ACK_FIFO=" + ackPath}
+	out, err := runPerfHelperBenchmark(t, bc, perfEnv, "-test.count=2", "--boot-output-dir="+outDir)
 	cmds := stopMock()
 	if err != nil {
 		t.Fatalf("BenchmarkSandboxBootPerfHelper failed: %v\n%s", err, out)
@@ -829,4 +987,54 @@ func TestBenchmarkSandboxBootPerfAndOutput(t *testing.T) {
 	verifyTimelineRecord(t, filepath.Join(variantDir, "boot-0000.timeline.json"))
 	verifyTimelineRecord(t, filepath.Join(variantDir, "boot-0001.timeline.json"))
 	requireDirEntryCount(t, variantDir, 3)
+}
+
+// TestBenchmarkSandboxBootProfile runs benchmarkSandboxBoot in a subprocess
+// with each non-empty --boot-profile mode and checks that one measured boot
+// writes a timeline and valid Sentry and gofer profile files, while the
+// warm-up boot writes nothing. It also checks that --boot-profile requires
+// --boot-output-dir.
+func TestBenchmarkSandboxBootProfile(t *testing.T) {
+	bc := bootConfigs(t, func() *config.Config { return testutil.TestConfig(t) })[0]
+
+	t.Run("profile_without_output_dir", func(t *testing.T) {
+		out, err := runPerfHelperBenchmark(t, bc, nil, "--boot-profile=trace")
+		if err == nil {
+			t.Fatalf("BenchmarkSandboxBootPerfHelper succeeded with --boot-profile but no --boot-output-dir:\n%s", out)
+		}
+		const want = "requires --boot-output-dir"
+		if !strings.Contains(string(out), want) {
+			t.Errorf("BenchmarkSandboxBootPerfHelper output does not contain %q:\n%s", want, out)
+		}
+	})
+
+	for _, tc := range []struct {
+		profile  string
+		suffixes []string
+	}{
+		{profile: bootProfileTrace, suffixes: []string{"trace"}},
+		{profile: bootProfilePprof, suffixes: []string{"heap.pprof", "block.pprof", "mutex.pprof"}},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			outDir := t.TempDir()
+			out, err := runPerfHelperBenchmark(t, bc, nil, "--boot-output-dir="+outDir, "--boot-profile="+tc.profile)
+			if err != nil {
+				t.Fatalf("BenchmarkSandboxBootPerfHelper with --boot-profile=%s failed: %v\n%s", tc.profile, err, out)
+			}
+			variantDir := filepath.Join(outDir, bc.Name)
+			verifyTimelineRecord(t, filepath.Join(variantDir, "boot-0000.timeline.json"))
+			for _, suffix := range tc.suffixes {
+				p := filepath.Join(variantDir, "boot-0000."+suffix)
+				if err := verifyProfileOutput(p, tc.profile); err != nil {
+					t.Error(err)
+				}
+				if err := verifyProfileOutput(requireSingleGlob(t, p+".gofer.*"), tc.profile); err != nil {
+					t.Error(err)
+				}
+			}
+			// Expect flags.json, one timeline, and one Sentry and one gofer
+			// file per profile; the warm-up boot must not write any files.
+			requireDirEntryCount(t, variantDir, 2+2*len(tc.suffixes))
+		})
+	}
 }
