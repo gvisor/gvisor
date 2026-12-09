@@ -78,6 +78,22 @@ type machine struct {
 	// vCPUsByID pool.
 	usedVCPUs int
 
+	// createdUserVCPUs is the number of vCPUs that can run application code
+	// and have been created: vCPUsByID[:createdUserVCPUs]. It is less than
+	// userVCPUs while createVCPUsAsync is running, or if it failed to create
+	// a vCPU. Reserved vCPUs are all created before the machine is used (see
+	// initArchState).
+	createdUserVCPUs int
+
+	// vCPUsCreated is closed once createVCPUsAsync is done. It is nil if
+	// createVCPUsAsync was never called.
+	vCPUsCreated chan struct{}
+
+	// vCPUsErr is the error that stopped createVCPUsAsync, if any. It is
+	// written before vCPUsCreated is closed, and must only be read after
+	// vCPUsCreated is closed.
+	vCPUsErr error
+
 	// maxVCPUs is the number of vCPUs in the machine, including the vCPUs
 	// that are reserved for page table updates.
 	maxVCPUs int
@@ -274,7 +290,8 @@ type dieState struct {
 
 // createVCPU creates and returns a new vCPU.
 //
-// Precondition: mu must be held.
+// Precondition: mu must be held. vCPUs that can run application code must be
+// created in ID order (see createdUserVCPUs).
 func (m *machine) createVCPU(id int) (*vCPU, error) {
 	// Create the vCPU.
 	fd, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(m.fd), KVM_CREATE_VCPU, uintptr(id))
@@ -288,7 +305,6 @@ func (m *machine) createVCPU(id int) (*vCPU, error) {
 		machine: m,
 	}
 	c.CPU.Init(&m.kernel, c.id, c)
-	m.vCPUsByID[c.id] = c
 
 	// Ensure the signal mask is correct.
 	if err := c.setSignalMask(); err != nil {
@@ -307,7 +323,104 @@ func (m *machine) createVCPU(id int) (*vCPU, error) {
 		panic(fmt.Sprintf("error initializing vCPU(id=%d) state: %v", id, err))
 	}
 
+	m.vCPUsByID[c.id] = c
+	if c.id < m.userVCPUs {
+		m.createdUserVCPUs++
+	}
+
 	return c, nil // Done.
+}
+
+var (
+	// vCPUCreatorsMu protects vCPUCreators.
+	vCPUCreatorsMu sync.Mutex
+
+	// vCPUCreators is the set of machine.vCPUsCreated channels of the
+	// createVCPUsAsync goroutines that are running, in all machines.
+	vCPUCreators = make(map[chan struct{}]struct{})
+)
+
+// createVCPUsAsync creates the vCPUs that can run application code and have
+// not been created yet, in the background. Each vCPU costs several ioctls,
+// which add up to tens of milliseconds of sandbox startup latency on hosts with
+// many CPUs (the pool has 3 vCPUs per Sentry P).
+//
+// Until it is done, Get only hands out vCPUs that have already been created,
+// and waits for more if all of them are in use. The reserved vCPUs must be
+// created before createVCPUsAsync is called, so that getForPageTables never
+// waits for vCPU creation. vCPU creation requires ioctls that the seccomp
+// filters don't allow, so the platform's BlockBeforeSeccomp waits until the
+// goroutines of all machines are done (see waitAllVCPUs).
+//
+// If creating a vCPU fails, the goroutine stops and stores the error in
+// vCPUsErr. BlockBeforeSeccomp returns this error, so the sandbox doesn't start
+// with fewer vCPUs than ConcurrencyCount reports. The Sentry also calls
+// BlockBeforeSeccomp while it waits for the start signal, so that it fails to
+// boot instead of waiting for a start signal that it may not be able to
+// receive (e.g. if vCPU creation failed because it used all available FDs).
+func (m *machine) createVCPUsAsync() {
+	done := make(chan struct{})
+	m.vCPUsCreated = done
+	vCPUCreatorsMu.Lock()
+	vCPUCreators[done] = struct{}{}
+	vCPUCreatorsMu.Unlock()
+	go func() {
+		defer func() {
+			vCPUCreatorsMu.Lock()
+			delete(vCPUCreators, done)
+			vCPUCreatorsMu.Unlock()
+			close(done)
+		}()
+		for {
+			m.mu.Lock()
+			id := m.createdUserVCPUs
+			if id >= m.userVCPUs {
+				m.mu.Unlock()
+				return
+			}
+			_, err := m.createVCPU(id)
+			m.available.Broadcast()
+			if m.reservedWaiters > 0 {
+				// getForPageTables can also use the new vCPU.
+				m.reservedAvailable.Broadcast()
+			}
+			m.mu.Unlock()
+			if err != nil {
+				m.vCPUsErr = fmt.Errorf("creating vCPU %d of %d: %w", id, m.userVCPUs, err)
+				return
+			}
+		}
+	}()
+}
+
+// waitVCPUs waits for createVCPUsAsync to be done.
+func (m *machine) waitVCPUs() {
+	if m.vCPUsCreated != nil {
+		<-m.vCPUsCreated
+	}
+}
+
+// waitAllVCPUs waits for the createVCPUsAsync goroutines of all machines to be
+// done.
+//
+// Seccomp filters apply to the whole process, so all machines must be done,
+// not only the machine of the platform that installs the filters. On restore,
+// the Sentry creates a second machine while the machine that it created at boot
+// can still be creating vCPUs.
+//
+// waitAllVCPUs doesn't wait for the goroutines of machines created after it is
+// called, so it only guarantees that all vCPUs exist if no call to New is in
+// progress or follows.
+func waitAllVCPUs() {
+	vCPUCreatorsMu.Lock()
+	running := make([]chan struct{}, 0, len(vCPUCreators))
+	for done := range vCPUCreators {
+		running = append(running, done)
+	}
+	vCPUCreatorsMu.Unlock()
+	for _, done := range running {
+		<-done
+	}
 }
 
 // forceMappingEntireAddressSpace forces mapping the entire process address
@@ -484,7 +597,8 @@ func newMachine(vm int, config *Config) (*machine, error) {
 	enableAsyncPreemption()
 	config.StartupTimer.Reached("kvm virtual regions mapped")
 
-	// Initialize architecture state. This creates all vCPUs.
+	// Initialize architecture state. This creates the vCPUs, or starts to
+	// create them in the background (see createVCPUsAsync).
 	if err := m.initArchState(); err != nil {
 		m.Destroy()
 		return nil, err
@@ -569,6 +683,7 @@ func (m *machine) mapTSCOffsetAlias() {
 // Precondition: all vCPUs must be returned to the machine.
 func (m *machine) Destroy() {
 	runtime.SetFinalizer(m, nil)
+	m.waitVCPUs()
 
 	// Destroy vCPUs.
 	for _, c := range m.vCPUsByID {
@@ -653,7 +768,7 @@ func (m *machine) get(reserved bool) *vCPU {
 		}
 
 		// Get vCPU from the m.vCPUsByID pool.
-		if m.usedVCPUs < m.userVCPUs {
+		if m.usedVCPUs < m.createdUserVCPUs {
 			c := m.vCPUsByID[m.usedVCPUs]
 			m.usedVCPUs++
 			c.lock()

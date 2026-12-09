@@ -182,6 +182,9 @@ const (
 	restoreFailed
 	// restored indicates that the Loader has been fully restored.
 	restored
+	// startFailed indicates that the Loader failed before the start signal
+	// (see WaitForStartSignal).
+	startFailed
 )
 
 // String returns a string representation of the loader state.
@@ -199,6 +202,8 @@ func (s loaderState) String() string {
 		return "restoreFailed"
 	case restored:
 		return "restored"
+	case startFailed:
+		return "startFailed"
 	default:
 		return fmt.Sprintf("unknown(%d)", s)
 	}
@@ -1530,11 +1535,25 @@ func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
 	return nil
 }
 
+// blockBeforeSeccomp waits until the platform no longer needs syscalls that
+// the seccomp filters don't allow (see Platform.BlockBeforeSeccomp). It must
+// be called before the filters are installed.
+func (l *Loader) blockBeforeSeccomp() error {
+	if err := l.k.Platform.BlockBeforeSeccomp(); err != nil {
+		return fmt.Errorf("initializing platform: %w", err)
+	}
+	l.startupTimer.Reached("platform ready for seccomp")
+	return nil
+}
+
 func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 	if err := l.prepareSeccompFilters(hostFS); err != nil {
 		return err
 	}
 	if l.root.conf.DisableSeccomp {
+		if err := l.blockBeforeSeccomp(); err != nil {
+			return err
+		}
 		log.Warningf("*** SECCOMP WARNING: syscall filter is DISABLED. Running in less secure mode.")
 	} else {
 		hostnet := l.root.conf.Network == config.NetworkHost
@@ -1569,7 +1588,9 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 			PluginNetwork:         l.root.conf.Network == config.NetworkPlugin,
 			VendorSyscalls:        filter.HostVendorSyscalls(),
 		}
-		if err := filter.Install(opts, l.startupTimer); err != nil {
+		// Build the filters while the platform may still be initializing
+		// (see Platform.BlockBeforeSeccomp).
+		if err := filter.Install(opts, l.startupTimer, l.blockBeforeSeccomp); err != nil {
 			return fmt.Errorf("installing seccomp filters: %w", err)
 		}
 	}
@@ -2380,8 +2401,55 @@ func (l *Loader) wait(tg *kernel.ThreadGroup) uint32 {
 }
 
 // WaitForStartSignal waits for a start signal from the control server.
-func (l *Loader) WaitForStartSignal() {
-	<-l.ctrl.manager.startChan
+//
+// It returns an error if the platform fails to initialize first (see
+// Platform.BlockBeforeSeccomp): the start signal may then never come, e.g. if
+// the platform used all available FDs, so that the control server can't accept
+// connections. Start requests then fail with this error.
+func (l *Loader) WaitForStartSignal() error {
+	cm := l.ctrl.manager
+	l.mu.Lock()
+	p := l.k.Platform
+	state := l.state
+	l.mu.Unlock()
+	var platformErr chan error
+	if state == created {
+		platformErr = make(chan error, 1)
+		go func() {
+			platformErr <- p.BlockBeforeSeccomp()
+		}()
+	}
+	for {
+		select {
+		case <-cm.startChan:
+			return nil
+		case err := <-platformErr:
+			platformErr = nil
+			if err == nil {
+				continue // Wait for the start signal.
+			}
+			select {
+			case <-cm.startChan:
+				// Run reports the error to the start request (see
+				// installSeccompFilters).
+				return nil
+			default:
+			}
+			err = fmt.Errorf("initializing platform: %w", err)
+			l.mu.Lock()
+			if l.state != created {
+				// Restore replaces the platform, and reports errors of
+				// its own (see installSeccompFilters).
+				l.mu.Unlock()
+				continue
+			}
+			l.state = startFailed
+			cm.startErr = err
+			close(cm.startFailed)
+			l.mu.Unlock()
+			return err
+		}
+	}
 }
 
 // WaitExit waits for the sandbox to finish and returns the root container's

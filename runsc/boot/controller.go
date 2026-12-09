@@ -80,6 +80,7 @@ func newController(fd int, l *Loader) (*controller, error) {
 	ctrl := &controller{
 		manager: &containerManager{
 			startChan:       make(chan struct{}),
+			startFailed:     make(chan struct{}),
 			startResultChan: make(chan error),
 			l:               l,
 		},
@@ -138,6 +139,12 @@ type containerManager struct {
 	// be started.
 	startChan chan struct{}
 
+	// startFailed is closed if the Loader fails before the start signal
+	// (see Loader.WaitForStartSignal). startErr is the error then, and is
+	// protected by l.mu.
+	startFailed chan struct{}
+	startErr    error
+
 	// startResultChan is used to signal when the root container has
 	// started. Any errors encountered during startup will be sent to the
 	// channel. A nil value indicates success.
@@ -156,7 +163,11 @@ func (cm *containerManager) StartRoot(cid *string, _ *struct{}) error {
 	log.Debugf("containerManager.StartRoot, cid: %s", *cid)
 	cm.l.mu.Lock()
 	state := cm.l.state
+	startErr := cm.startErr
 	cm.l.mu.Unlock()
+	if state == startFailed {
+		return fmt.Errorf("starting sandbox: %w", startErr)
+	}
 	if state != created {
 		return fmt.Errorf("sandbox is not in created state, cannot start root container: state=%s", state)
 	}
@@ -167,7 +178,14 @@ func (cm *containerManager) StartRoot(cid *string, _ *struct{}) error {
 
 // onStart notifies that sandbox is ready to start and wait for the result.
 func (cm *containerManager) onStart() error {
-	cm.startChan <- struct{}{}
+	select {
+	case cm.startChan <- struct{}{}:
+	case <-cm.startFailed:
+		cm.l.mu.Lock()
+		err := cm.startErr
+		cm.l.mu.Unlock()
+		return fmt.Errorf("starting sandbox: %w", err)
+	}
 	if err := <-cm.startResultChan; err != nil {
 		return fmt.Errorf("starting sandbox: %v", err)
 	}
@@ -373,6 +391,9 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	cu := cleanup.Make(cm.l.mu.Unlock)
 	defer cu.Clean()
 
+	if cm.l.state == startFailed {
+		return fmt.Errorf("cannot restore a container: %w", cm.startErr)
+	}
 	if cm.l.state != created {
 		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
 	}
