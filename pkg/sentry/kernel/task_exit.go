@@ -341,10 +341,18 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	t.unstopVforkParent()
 
 	t.FSContext().DecRef(t)
-	if t.tg == t.k.globalInit && t.fdTable != nil {
-		t.fdTable.globalInitRefs.Add(-1)
+	t.mu.Lock()
+	fdt := t.fdTable
+	t.fdTable = nil
+	t.mu.Unlock()
+	if fdt != nil {
+		if t.tg == t.k.globalInit {
+			fdt.globalInitRefs.Add(-1)
+		} else {
+			fdt.nonInitRefs.Add(-1)
+		}
+		fdt.DecRef(t)
 	}
-	t.fdTable.DecRef(t)
 
 	// Detach task from all cgroups. This must happen before potentially the
 	// last ref to the cgroupfs mount is dropped below.

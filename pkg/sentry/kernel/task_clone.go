@@ -1055,6 +1055,9 @@ func (t *Task) Unshare(flags int32) error {
 		if t.tg == t.k.globalInit {
 			newFDTable.globalInitRefs.Add(1)
 			t.fdTable.globalInitRefs.Add(-1)
+		} else {
+			newFDTable.nonInitRefs.Add(1)
+			t.fdTable.nonInitRefs.Add(-1)
 		}
 		t.fdTable, newFDTable = newFDTable, t.fdTable
 	}
@@ -1091,6 +1094,9 @@ func (t *Task) UnshareFdTable(maxFd int32) {
 	if t.tg == t.k.globalInit {
 		t.fdTable.globalInitRefs.Add(1)
 		oldFDTable.globalInitRefs.Add(-1)
+	} else {
+		t.fdTable.nonInitRefs.Add(1)
+		oldFDTable.nonInitRefs.Add(-1)
 	}
 	t.mu.Unlock()
 

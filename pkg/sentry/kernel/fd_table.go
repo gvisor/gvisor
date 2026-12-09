@@ -83,6 +83,10 @@ type FDTable struct {
 	// referencing this FDTable.
 	globalInitRefs atomicbitops.Int32
 
+	// nonInitRefs is the number of live tasks outside Kernel.globalInit
+	// currently referencing this FDTable.
+	nonInitRefs atomicbitops.Int32
+
 	// mu serializes descriptorTable writers and protects fdBitmap.
 	mu fdTableMutex `state:"nosave"`
 

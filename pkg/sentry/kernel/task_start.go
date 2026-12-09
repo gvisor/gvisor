@@ -463,8 +463,12 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	tg.tasksCount++
 	tg.liveTasks++
 	tg.activeTasks++
-	if tg == t.k.globalInit && t.fdTable != nil {
-		t.fdTable.globalInitRefs.Add(1)
+	if t.fdTable != nil {
+		if tg == t.k.globalInit {
+			t.fdTable.globalInitRefs.Add(1)
+		} else {
+			t.fdTable.nonInitRefs.Add(1)
+		}
 	}
 
 	// Propagate external TaskSet stops to the new task.
