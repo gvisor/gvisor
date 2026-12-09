@@ -76,7 +76,6 @@ type uvmFD struct {
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
-	memmap.MappableNoTrackMappings
 	memmap.MappableNoHugepages
 
 	dev           *uvmDevice

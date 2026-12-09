@@ -19,6 +19,9 @@
 //
 // Lock ordering:
 //
+// - mm.MemoryManager.mappingMu
+//   - frontendFD.mapsMu (acquired before mm.MemoryManager.activeMu)
+//
 // - nvproxy.fdsMu
 // - rootClient.objsMu
 //   - nvproxy.clientsMu

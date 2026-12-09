@@ -36,6 +36,32 @@ func (fd *frontendFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) 
 	return vfs.GenericProxyDeviceConfigureMMap(&fd.vfsfd, fd, opts)
 }
 
+// AddMapping implements memmap.Mappable.AddMapping.
+//
+// +checklocksexclude:fd.mapsMu
+func (fd *frontendFD) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
+	fd.mapsMu.Lock()
+	fd.mappings.AddMapping(ms, ar, offset, writable)
+	fd.mapsMu.Unlock()
+	return nil
+}
+
+// RemoveMapping implements memmap.Mappable.RemoveMapping.
+//
+// +checklocksexclude:fd.mapsMu
+func (fd *frontendFD) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
+	fd.mapsMu.Lock()
+	fd.mappings.RemoveMapping(ms, ar, offset, writable)
+	fd.mapsMu.Unlock()
+}
+
+// CopyMapping implements memmap.Mappable.CopyMapping.
+//
+// +checklocksexclude:fd.mapsMu
+func (fd *frontendFD) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, dstAR hostarch.AddrRange, offset uint64, writable bool) error {
+	return fd.AddMapping(ctx, ms, dstAR, offset, writable)
+}
+
 // Translate implements memmap.Mappable.Translate.
 func (fd *frontendFD) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
 	return []memmap.Translation{
@@ -46,6 +72,23 @@ func (fd *frontendFD) Translate(ctx context.Context, required, optional memmap.M
 			Perms:  hostarch.AnyAccess,
 		},
 	}, nil
+}
+
+// InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
+//
+// +checklocksexclude:fd.mapsMu
+func (fd *frontendFD) InvalidateUnsavable(ctx context.Context) error {
+	fd.mapsMu.Lock()
+	defer fd.mapsMu.Unlock()
+	if fd.mappings.IsEmpty() {
+		return nil
+	}
+	// Reject save before unmapping if unrestorable RM objects would fail save.
+	if err := fd.dev.nvp.checkRestorable(); err != nil {
+		return err
+	}
+	fd.mappings.InvalidateAll(memmap.InvalidateOpts{})
+	return nil
 }
 
 // frontendFDMemmapFile is the subset of frontendFD that is used as a
@@ -64,12 +107,21 @@ type frontendFDMemmapFile struct {
 
 	// mmapMu protects the following fields.
 	mmapMu frontendMmapMutex `state:"nosave"`
+	// rmMemMapped tracks if an mmap context has been created on this FD.
+	rmMemMapped bool
 	// These fields are marked nosave since we do not automatically reinvoke
 	// NV_ESC_RM_MAP_MEMORY after restore, so restored FDs have no
 	// mmap_context.
 	mmapLength   uint64              `state:"nosave"`
 	mmapInternal uintptr             `state:"nosave"`
 	memType      hostarch.MemoryType `state:"nosave"`
+}
+
+// setMmapContextLocked records a newly created mmap context.
+func (mf *frontendFDMemmapFile) setMmapContextLocked(length uint64, memType hostarch.MemoryType) {
+	mf.rmMemMapped = true
+	mf.mmapLength = length
+	mf.memType = memType
 }
 
 // SetFD implements fsutil.MmapFile.SetFD.

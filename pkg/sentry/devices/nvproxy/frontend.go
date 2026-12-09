@@ -34,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -97,8 +98,11 @@ type frontendFD struct {
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
-	memmap.MappableNoTrackMappings
 	memmap.MappableNoHugepages
+
+	mapsMu sync.Mutex `state:"nosave"`
+	// +checklocks:mapsMu
+	mappings memmap.MappingSet
 
 	dev           *frontendDevice
 	containerName string
@@ -669,7 +673,8 @@ func rmAllocMemorySystem(fi *frontendIoctlState, ioctlParams *nvgpu.IoctlNVOS02P
 	if createMmapCtx {
 		mapFile.memmapFile.mmapMu.Lock()
 		defer mapFile.memmapFile.mmapMu.Unlock()
-		if mapFile.memmapFile.mmapLength != 0 {
+		if mapFile.memmapFile.rmMemMapped {
+			// Ref: kernel-open/nvidia/nv-usermap.c:nv_add_mapping_context_to_file().
 			fi.ctx.Warningf("nvproxy: attempted to reuse FD %d for NV_ESC_RM_MAP_MEMORY", ioctlParams.FD)
 			return 0, linuxerr.EINVAL
 		}
@@ -686,8 +691,7 @@ func rmAllocMemorySystem(fi *frontendIoctlState, ioctlParams *nvgpu.IoctlNVOS02P
 	if err == nil && ioctlParams.Params.Status == nvgpu.NV_OK {
 		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.Params.HObjectNew, ioctlParams.Params.HClass, &miscObject{}, ioctlParams.Params.HObjectParent)
 		if createMmapCtx {
-			mapFile.memmapFile.mmapLength = ioctlParams.Params.Limit + 1
-			mapFile.memmapFile.memType = getMemoryType(fi.ctx, mapFile.dev, nvgpu.NVOS33_FLAGS_CACHING_TYPE_DEFAULT)
+			mapFile.memmapFile.setMmapContextLocked(ioctlParams.Params.Limit+1, getMemoryType(fi.ctx, mapFile.dev, nvgpu.NVOS33_FLAGS_CACHING_TYPE_DEFAULT))
 		}
 	}
 	unlock()
@@ -1952,7 +1956,8 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 
 	mapFile.memmapFile.mmapMu.Lock()
 	defer mapFile.memmapFile.mmapMu.Unlock()
-	if mapFile.memmapFile.mmapLength != 0 {
+	if mapFile.memmapFile.rmMemMapped {
+		// Ref: kernel-open/nvidia/nv-usermap.c:nv_add_mapping_context_to_file().
 		fi.ctx.Warningf("nvproxy: attempted to reuse FD %d for NV_ESC_RM_MAP_MEMORY", ioctlParams.FD)
 		return 0, linuxerr.EINVAL
 	}
@@ -1964,7 +1969,6 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 		return n, err
 	}
 	if ioctlParams.Params.Status == nvgpu.NV_OK {
-		mapFile.memmapFile.mmapLength = ioctlParams.Params.Length
 		// src/nvidia/arch/nvalloc/unix/src/escape.c:RmIoctl() forces
 		// NVOS33_FLAGS_CACHING_TYPE_DEFAULT, but resMap implementations may
 		// override the "caching type", so in general the memory type depends
@@ -1973,7 +1977,8 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 		// rm_create_mmap_context(), and pParms is subsequently copied back out
 		// by kernel-open/nvidia/nv.c:nvidia_ioctl(), so we can get the final
 		// caching type from the updated ioctl params.
-		mapFile.memmapFile.memType = getMemoryType(fi.ctx, mapFile.dev, (ioctlParams.Params.Flags>>nvgpu.NVOS33_FLAGS_CACHING_TYPE_SHIFT)&nvgpu.NVOS33_FLAGS_CACHING_TYPE_MASK)
+		memType := getMemoryType(fi.ctx, mapFile.dev, (ioctlParams.Params.Flags>>nvgpu.NVOS33_FLAGS_CACHING_TYPE_SHIFT)&nvgpu.NVOS33_FLAGS_CACHING_TYPE_MASK)
+		mapFile.memmapFile.setMmapContextLocked(ioctlParams.Params.Length, memType)
 	}
 
 	ioctlParams.FD = origFD
