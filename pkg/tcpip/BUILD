@@ -1,10 +1,65 @@
 load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools:deps.bzl", "deps_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
+load("//tools/go_sources:defs.bzl", "go_generated_sources", "go_generated_sources_suite")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
+)
+
+go_generated_sources_suite(
+    name = "generated_sources",
+    packages = [
+        "//pkg/atomicbitops",
+        "//pkg/bits",
+        "//pkg/buffer",
+        "//pkg/context",
+        "//pkg/cpuid",
+        "//pkg/goid",
+        "//pkg/gomaxprocs",
+        "//pkg/ilist",
+        "//pkg/pool",
+        "//pkg/rand",
+        "//pkg/refs",
+        "//pkg/sleep",
+        "//pkg/state",
+        "//pkg/sync",
+        "//pkg/sync/locking",
+        "//pkg/tcpip",
+        "//pkg/tcpip/adapters/gonet",
+        "//pkg/tcpip/checksum",
+        "//pkg/tcpip/hash/jenkins",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/header/parse",
+        "//pkg/tcpip/internal/tcp",
+        "//pkg/tcpip/network/internal/fragmentation",
+        "//pkg/tcpip/network/internal/ip",
+        "//pkg/tcpip/network/internal/multicast",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/network/ipv6",
+        "//pkg/tcpip/ports",
+        "//pkg/tcpip/seqnum",
+        "//pkg/tcpip/stack",
+        "//pkg/tcpip/transport",
+        "//pkg/tcpip/transport/icmp",
+        "//pkg/tcpip/transport/internal/network",
+        "//pkg/tcpip/transport/internal/noop",
+        "//pkg/tcpip/transport/packet",
+        "//pkg/tcpip/transport/raw",
+        "//pkg/tcpip/transport/tcp",
+        "//pkg/tcpip/transport/tcpconntrack",
+        "//pkg/tcpip/transport/udp",
+        "//pkg/waiter",
+    ],
+    deps = [
+        "//pkg/tcpip/adapters/gonet",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/network/ipv6",
+        "//pkg/tcpip/transport/icmp",
+        "//pkg/tcpip/transport/tcp",
+        "//pkg/tcpip/transport/udp",
+    ],
 )
 
 go_template_instance(
@@ -144,4 +199,14 @@ go_test(
         "//pkg/state",
         "//pkg/tcpip/faketime",
     ],
+)
+
+go_generated_sources(
+    name = "update_generated_sources",
+    files = {
+        "zz_generated_route_list.go": ":route_list",
+        "zz_generated_sock_err_list.go": ":sock_err_list",
+        "zz_generated_tcpip_linux_state_autogen.go": ":tcpip_linux_state_autogen",
+        "zz_generated_tcpip_state_autogen.go": ":tcpip_state_autogen",
+    },
 )
