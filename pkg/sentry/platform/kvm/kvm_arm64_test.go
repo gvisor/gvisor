@@ -258,3 +258,119 @@ func disallowedVDSOExit(c *vCPU) (string, bool) {
 		return fmt.Sprintf("system call %d (or exception) at pc %#x", sysno, regs.Pc), false
 	}
 }
+
+func setTestSwitchingToUser(c *vCPU) {
+	c.switchingToUser.Store(true)
+}
+
+// TestSigBusPendingBlocksBounceSError verifies that a pending SIGBUS NMI SError
+// prevents bluepillStopGuest from overwriting VSESR_EL2 with a bounce SError,
+// that bluepillArchExit and switchToUser both clear sigBusPending, that
+// bluepillSigBus sets sigBusPending when RAS SError injection is supported, and
+// that bluepillShouldDropAsyncKick drops async kicks when in EL1 using PSTATE.
+func TestSigBusPendingBlocksBounceSError(t *testing.T) {
+	// fd = -1 ensures any attempted KVM_SET_VCPU_EVENTS ioctl would fail and
+	// throw, proving bluepillStopGuest returns early when sigBusPending is set.
+	c := &vCPU{
+		fd:            -1,
+		vCPUArchState: vCPUArchState{sigBusPending: true},
+	}
+	bluepillStopGuest(c)
+
+	if canKickAsync(c) {
+		t.Errorf("canKickAsync returned true with active == nil and switchingToUser == false")
+	}
+	if !bluepillShouldDropAsyncKick(c) {
+		t.Errorf("bluepillShouldDropAsyncKick returned false with !canKickAsync")
+	}
+	c.switchingToUser.Store(true)
+	if canKickAsync(c) {
+		t.Errorf("canKickAsync returned true with active == nil")
+	}
+	var dummyAS addressSpace
+	c.active.set(&dummyAS)
+	if !canKickAsync(c) {
+		t.Errorf("canKickAsync returned false with active != nil and switchingToUser == true")
+	}
+	c.switchingToUser.Store(false)
+	if canKickAsync(c) {
+		t.Errorf("canKickAsync returned true with switchingToUser == false")
+	}
+
+	// Verify on a live ARM64 KVM vCPU that bluepillShouldDropAsyncKick reads
+	// PSTATE via KVM_GET_ONE_REG and drops async kicks while in EL1h, that
+	// redpill (bluepillArchExit) and switchToUser both clear sigBusPending, and
+	// that bluepillSigBus sets sigBusPending.
+	var as *addressSpace
+	kvmTest(t, func(k *KVM) {
+		as = newMappedAddressSpace(t, k)
+	}, func(live *vCPU) bool {
+		defer as.Release()
+
+		for {
+			bluepill(live)
+			live.sigBusPending = true
+			if live.state.Load() == vCPUUser|vCPUGuest {
+				break
+			}
+			live.sigBusPending = false
+		}
+		exitsBefore := live.guestExits.Load()
+		redpill()
+		if got := live.guestExits.Load(); got <= exitsBefore {
+			t.Fatalf("redpill did not trigger guest exit: exits %d -> %d", exitsBefore, got)
+		}
+		if live.sigBusPending {
+			t.Errorf("sigBusPending remained true after redpill / bluepillArchExit")
+		}
+
+		// Verify switchToUser clears sigBusPending on return to EL1 without
+		// requiring a guest exit.
+		ac := arch.New(arch.ARM64)
+		testutil.SetTestRegs(&ac.StateData().Regs)
+		testutil.SetTestTarget(&ac.StateData().Regs, testutil.AddrOfSyscallLoop())
+		var si linux.SignalInfo
+		live.active.set(as)
+		live.sigBusPending = true
+		_, err := live.switchToUser(ring0.SwitchOpts{
+			Registers:          &ac.StateData().Regs,
+			FloatingPointState: ac.FloatingPointData(),
+			PageTables:         as.pageTables,
+			Flush:              as.Touch(live),
+			FullRestore:        true,
+		}, &si)
+		live.active.set(nil)
+		if err != nil {
+			t.Fatalf("switchToUser on SyscallLoop got %v, want nil", err)
+		}
+		if live.sigBusPending {
+			t.Errorf("sigBusPending remained true after switchToUser returned to EL1")
+		}
+		if got := live.state.Load(); got != vCPUUser|vCPUGuest {
+			t.Errorf("vCPU state after switchToUser = %d, want %d", got, vCPUUser|vCPUGuest)
+		}
+		redpill()
+
+		// After redpill, live's saved PSTATE is EL1h (guest kernel mode). Even
+		// with active != nil and switchingToUser == true,
+		// bluepillShouldDropAsyncKick must query PSTATE and return true.
+		live.active.set(&dummyAS)
+		live.switchingToUser.Store(true)
+		if !bluepillShouldDropAsyncKick(live) {
+			t.Errorf("bluepillShouldDropAsyncKick returned false for EL1h vCPU")
+		}
+
+		// When the host supports ARM64_HAS_RAS_EXTN, verify bluepillSigBus
+		// sets sigBusPending. Do not re-enter guest mode afterward.
+		if ras, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(live.machine.fd), KVM_CHECK_EXTENSION, _KVM_CAP_ARM_INJECT_SERROR_ESR); errno == 0 && ras != 0 {
+			bluepillSigBus(live)
+			if !live.sigBusPending {
+				t.Errorf("bluepillSigBus did not set sigBusPending")
+			}
+			live.sigBusPending = false
+		}
+		live.switchingToUser.Store(false)
+		live.active.set(nil)
+		return false
+	})
+}

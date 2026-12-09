@@ -287,10 +287,10 @@ type Context interface {
 	Interrupt()
 
 	// Preempt interrupts a concurrent call to Switch().
-	// If Platform.ConcurrencyCount() == math.MaxInt, or if the context is not
-	// running application code (e.g. it is blocked waiting for the number of
-	// running contexts to drop below Platform.ConcurrencyCount(), Preempt may
-	// have no effect.
+	// If Platform.ConcurrencyCount() == math.MaxInt, if the platform handles
+	// preemption internally, or if the context is not running application code
+	// (e.g. it is blocked waiting for the number of running contexts to drop
+	// below Platform.ConcurrencyCount()), Preempt may have no effect.
 	Preempt()
 
 	// Release() releases any resources associated with this context.
@@ -298,22 +298,38 @@ type Context interface {
 
 	// PrepareSleep() is called when the thread switches to the
 	// interruptible sleep state.
+	//
+	// Preconditions: Must be called on the task goroutine.
 	PrepareSleep()
 
 	// PrepareUninterruptibleSleep is called when the thread switches to the
 	// uninterruptible sleep state.
+	//
+	// Preconditions: Must be called on the task goroutine.
 	PrepareUninterruptibleSleep()
 
 	// PrepareStop is called when the thread enters a kernel.TaskStop.
+	//
+	// Preconditions: Must be called on the task goroutine.
 	PrepareStop()
 
 	// PrepareExecve is called when the thread invokes execve(), immediately
 	// before switching MMs.
+	//
+	// Preconditions: Must be called on the task goroutine.
 	PrepareExecve()
 
 	// PrepareExit is called when the thread exits, immediately before
 	// releasing its MM.
+	//
+	// Preconditions: Must be called on the task goroutine.
 	PrepareExit()
+
+	// PrepareYield is called when the thread voluntarily yields the processor
+	// (e.g. via sched_yield(2)).
+	//
+	// Preconditions: Must be called on the task goroutine.
+	PrepareYield()
 
 	// LastCPUNumber returns the last CPU number that this context was running on.
 	// If the context never ran on a CPU, it may return any valid CPU number, as long as the first
@@ -356,10 +372,14 @@ var (
 	//
 	//	- The CPU executing the Context may have executed another Context since
 	//		the last time it executed this one; or the CPU has previously executed
-	//		another Context, and has never executed this one.
+	//		another Context, and has never executed this one. Exception: on an
+	//		immediate retry after ErrContextCPUPreempted with the reported CPU
+	//		number (where the caller has already aborted any rseq critical section
+	//		and has not executed user code in between), Switch() may proceed even
+	//		if another Context ran on that CPU in the interim.
 	//
-	//	- Platform.PreemptAllCPUs() was called since the last return from
-	//		Context.Switch().
+	//	- Platform.PreemptAllCPUs() or Platform.PreemptCPU() was called for this
+	//		CPU since the last return from Context.Switch().
 	ErrContextCPUPreempted = fmt.Errorf("interrupted by CPU preemption")
 )
 

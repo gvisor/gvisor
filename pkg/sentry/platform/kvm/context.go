@@ -31,24 +31,68 @@ import (
 //
 // This is a thin wrapper around the machine.
 type platformContext struct {
+	// Hot per-Switch fields packed into the first cache line.
+
 	// machine is the parent machine, and is immutable.
 	machine *machine
-
-	// info is the linux.SignalInfo cached for this platformContext.
-	info linux.SignalInfo
 
 	// interrupt is the interrupt platformContext.
 	interrupt interrupt.Forwarder
 
-	// cpu is the vCPU this platformContext acquired for its last switch.
+	// cpu is the vCPU currently held by this context (or retained from the
+	// last completed switch), or nil while waiting for a user vCPU or after an
+	// interrupted slow-path switch.
 	cpu atomic.Pointer[vCPU]
+
+	// rseqCleanEpoch is the rseqPreemptEpoch observed on rseqCleanCPU when
+	// rseqClean was set. Accessed only on this context's task goroutine.
+	rseqCleanEpoch uint64
 
 	// lastUsedCPU is the last CPU ID used by this platformContext.
 	lastUsedCPU atomicbitops.Int32
+
+	// rseqCleanCPU is the vCPU ID recorded when rseqClean was set. Accessed
+	// only on this context's task goroutine.
+	rseqCleanCPU int32
+
+	// rseqClean is true when the last Switch returned ErrContextCPUPreempted
+	// without entering user mode. Accessed only on this context's task
+	// goroutine.
+	rseqClean bool
+
+	// nonPreemptedRuns counts consecutive Switch calls in the normal tier under
+	// vCPU contention without sleeping. Reaching maxNonPreemptedBurst queues
+	// the next Switch in the preempted tier. Accessed only on this context's
+	// task goroutine.
+	nonPreemptedRuns uint8
+
+	// Cold fields accessed only under vCPU contention or on signal/fault exits.
+
+	// waiter is the per-context queue node used when blocking for a user vCPU.
+	waiter userWaiter
+
+	// info is the linux.SignalInfo cached for this platformContext.
+	info linux.SignalInfo
 }
 
+// maxNonPreemptedBurst is the maximum number of consecutive non-preempted
+// Switch calls a context takes in the normal tier under contention before
+// yielding one turn to the preempted tier.
+const maxNonPreemptedBurst = 16
+
 // NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
+//
+// +checkescape:hard
 func (c *platformContext) NotifyInterrupt() {
+	if cpu := c.cpu.Load(); cpu != nil {
+		cpu.NotifyInterrupt()
+		return
+	}
+	// Context is waiting for (or transitioning into) a user vCPU. Mark the
+	// waiter interrupted and wake it, then re-load c.cpu to close the Dekker
+	// window with Switch publishing c.cpu.
+	_ = c.waiter.interrupted.Swap(true)
+	c.waiter.wake()
 	if cpu := c.cpu.Load(); cpu != nil {
 		cpu.NotifyInterrupt()
 	}
@@ -66,37 +110,87 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 	localAS := as.(*addressSpace)
 
 restart:
-	// Grab a vCPU.
-	cpu := c.machine.Get()
-	if c.cpu.Load() != cpu {
-		c.cpu.Store(cpu)
+	preempted := c.nonPreemptedRuns >= maxNonPreemptedBurst
+	rseqClean := c.rseqClean
+	if rseqClean {
+		c.rseqClean = false
+	}
+	preferredCPU := -1
+	if !preempted && rseqClean && rseqCPU == c.rseqCleanCPU {
+		preferredCPU = int(rseqCPU)
 	}
 
-	// Enable interrupts (i.e. calls to vCPU.Notify).
-	if !c.interrupt.Enable() {
-		c.machine.Put(cpu) // Already preempted.
-		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+	var cpu *vCPU
+	if !preempted || !c.machine.hasPreemptDemand() {
+		cpu = c.machine.tryFastGet(preferredCPU)
 	}
-	// If this CPU was last used to run a different context
-	// or if this context last ran on a different CPU, then we've
-	// been preempted.
+	if cpu != nil {
+		if c.cpu.Load() != cpu {
+			c.cpu.Store(cpu)
+		}
+		// Enable interrupts (i.e. calls to vCPU.Notify).
+		if !c.interrupt.Enable() {
+			c.machine.Put(cpu) // Already preempted.
+			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+		}
+	} else {
+		// Slow/contended path: clear c.cpu and reset waiter interrupt state
+		// before enabling interrupts so NotifyInterrupt wakes getForUser.
+		if c.cpu.Load() != nil {
+			c.cpu.Store(nil)
+		}
+		if c.waiter.interrupted.Load() {
+			c.waiter.interrupted.Store(false)
+		}
+		c.waiter.drainWake()
+		if !c.interrupt.Enable() {
+			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+		}
+
+		cpu = c.machine.getForUser(&c.waiter, preempted, preferredCPU)
+		if cpu == nil {
+			c.interrupt.Disable()
+			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+		}
+
+		// Publish cpu with a sequentially consistent Swap before re-checking
+		// interrupted to pair with NotifyInterrupt.
+		_ = c.cpu.Swap(cpu)
+		if c.waiter.interrupted.Load() {
+			c.cpu.Store(nil)
+			c.interrupt.Disable()
+			c.machine.Put(cpu)
+			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+		}
+	}
+	if preempted {
+		c.nonPreemptedRuns = 0
+	}
+
+	// If this CPU was last used to run a different context or if this context
+	// last ran on a different CPU, then we've been preempted, unless this is
+	// a clean retry after ErrContextCPUPreempted on the same CPU with no
+	// intervening PreemptAllCPUs/PreemptCPU.
 	last := cpu.lastCtx.Swap(c)
 	c.lastUsedCPU.Store(int32(cpu.id))
-	if rseqCPU >= 0 && (last != c || rseqCPU != int32(cpu.id)) {
-		// Release resources.
-		c.machine.Put(cpu)
+	if rseqCPU >= 0 {
+		if int32(cpu.id) != rseqCPU || (last != c && !(rseqClean && c.rseqCleanCPU == int32(cpu.id) && cpu.rseqPreemptEpoch.Load() == c.rseqCleanEpoch)) {
+			c.rseqClean = true
+			c.rseqCleanCPU = int32(cpu.id)
+			c.rseqCleanEpoch = cpu.rseqPreemptEpoch.Load()
 
-		// All done.
-		c.interrupt.Disable()
-		return nil, hostarch.NoAccess, platform.ErrContextCPUPreempted
+			c.interrupt.Disable()
+			c.machine.Put(cpu)
+			return nil, hostarch.NoAccess, platform.ErrContextCPUPreempted
+		}
 	}
 
 	// Check registers before localAS.Touch below, which consumes any pending
 	// TLB flush.
 	regs := &ac.StateData().Regs
 	if !checkUserRegs(regs, &c.info) {
-		c.machine.Put(cpu)
 		c.interrupt.Disable()
+		c.machine.Put(cpu)
 		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
 	}
 
@@ -125,16 +219,32 @@ restart:
 	cpu.active.set(nil)
 
 	// Increment the number of user exits.
-	cpu.userExits.Add(1)
+	exitNum := cpu.userExits.Add(1)
 	userExitCounter.Increment()
 
-	// Release resources.
+	// Update per-context preemption accounting before releasing the vCPU.
+	isTryCPUID := false
+	if err != nil && err == platform.ErrContextInterrupt && cpu.preemptedExit.Load() == exitNum {
+		c.nonPreemptedRuns = maxNonPreemptedBurst
+	} else {
+		if err != nil {
+			_, isTryCPUID = err.(tryCPUIDError)
+		}
+		if c.machine.hasPreemptDemand() {
+			if !preempted {
+				c.nonPreemptedRuns++
+			}
+		} else if c.nonPreemptedRuns != 0 {
+			c.nonPreemptedRuns = 0
+		}
+	}
+
+	// Disable interrupt forwarding before releasing cpu so a concurrent
+	// Interrupt does not bounce the next context that acquires cpu.
+	c.interrupt.Disable()
 	c.machine.Put(cpu)
 
-	// All done.
-	c.interrupt.Disable()
-
-	if _, ok := err.(tryCPUIDError); ok {
+	if isTryCPUID {
 		// Does emulation work for the CPUID?
 		//
 		// We have to put the current vCPU, because
@@ -158,9 +268,10 @@ func (c *platformContext) Interrupt() {
 }
 
 // Preempt implements platform.Context.Preempt.
-func (c *platformContext) Preempt() {
-	c.interrupt.Preempt()
-}
+//
+// User vCPU preemption is handled directly by machine.runPreemptor whenever
+// callers wait for a user vCPU.
+func (c *platformContext) Preempt() {}
 
 // Release implements platform.Context.Release().
 func (c *platformContext) Release() {}
@@ -174,20 +285,35 @@ func (c *platformContext) PullFullState(as platform.AddressSpace, ac *arch.Conte
 }
 
 // PrepareSleep implements platform.Context.PrepareSleep.
-func (*platformContext) PrepareSleep() {}
+func (c *platformContext) PrepareSleep() {
+	c.nonPreemptedRuns = 0
+	c.rseqClean = false
+}
 
 // PrepareUninterruptibleSleep implements
 // platform.Context.PrepareUninterruptibleSleep.
-func (*platformContext) PrepareUninterruptibleSleep() {}
+func (c *platformContext) PrepareUninterruptibleSleep() {
+	c.PrepareSleep()
+}
 
 // PrepareStop implements platform.Context.PrepareStop.
-func (*platformContext) PrepareStop() {}
+func (c *platformContext) PrepareStop() {
+	c.PrepareSleep()
+}
 
 // PrepareExecve implements platform.Context.PrepareExecve.
-func (*platformContext) PrepareExecve() {}
+func (c *platformContext) PrepareExecve() {
+	c.PrepareSleep()
+}
 
 // PrepareExit implements platform.Context.PrepareExit.
 func (*platformContext) PrepareExit() {}
+
+// PrepareYield implements platform.Context.PrepareYield.
+func (c *platformContext) PrepareYield() {
+	c.nonPreemptedRuns = maxNonPreemptedBurst
+	c.rseqClean = false
+}
 
 // LastCPUNumber implements platform.Context.LastCPUNumber.
 func (c *platformContext) LastCPUNumber() int32 {

@@ -40,10 +40,15 @@ func (k *KVM) archSyscallFilters() seccomp.SyscallRules {
 			seccomp.PerArg{
 				seccomp.NonNegativeFD{},
 				seccomp.EqualTo(KVM_NMI),
+				seccomp.EqualTo(0),
 			},
 			seccomp.PerArg{
 				seccomp.NonNegativeFD{},
 				seccomp.EqualTo(KVM_GET_REGS),
+			},
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.EqualTo(KVM_SET_REGS),
 			},
 			seccomp.PerArg{
 				seccomp.NonNegativeFD{},

@@ -38,7 +38,7 @@ func dieTrampoline()
 func addrOfSighandler() uintptr
 func addrOfDieTrampoline() uintptr
 
-var (
+const (
 	// bounceSignal is the signal used for bouncing KVM.
 	//
 	// We use SIGCHLD because it is not masked by the runtime, and
@@ -47,7 +47,9 @@ var (
 
 	// bounceSignalMask has only bounceSignal set.
 	bounceSignalMask = uint64(1 << (uint64(bounceSignal) - 1))
+)
 
+var (
 	// bounce is the interrupt vector used to return to the kernel.
 	bounce = uint32(ring0.VirtualizationException)
 

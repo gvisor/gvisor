@@ -434,8 +434,12 @@ func (tg *ThreadGroup) WaitExited() {
 }
 
 // Yield yields the processor for the calling task.
+//
+// Preconditions: The caller must be running on the task goroutine.
 func (t *Task) Yield() {
+	t.assertTaskGoroutine()
 	t.yieldCount.Add(1)
 	t.tg.yieldCount.Add(1)
+	t.p.PrepareYield()
 	runtime.Gosched()
 }

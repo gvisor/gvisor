@@ -198,6 +198,7 @@ func (*KVM) DetectsCPUPreemption() bool {
 func (k *KVM) PreemptAllCPUs() error {
 	// Reserved vCPUs never run application code.
 	for _, c := range k.machine.vCPUsByID[:k.machine.userVCPUs] {
+		c.rseqPreemptEpoch.Add(1)
 		c.lastCtx.Store(nil)
 		c.BounceToHost()
 	}
@@ -206,7 +207,11 @@ func (k *KVM) PreemptAllCPUs() error {
 
 // PreemptCPU implements platform.Platform.PreemptCPU.
 func (k *KVM) PreemptCPU(cpu int32) error {
+	if cpu < 0 || int(cpu) >= k.machine.userVCPUs {
+		return unix.EINVAL
+	}
 	c := k.machine.vCPUsByID[cpu]
+	c.rseqPreemptEpoch.Add(1)
 	c.lastCtx.Store(nil)
 	c.BounceToHost()
 	return nil
@@ -217,6 +222,7 @@ func (k *KVM) NewContext(pkgcontext.Context) platform.Context {
 	c := &platformContext{
 		machine: k.machine,
 	}
+	c.waiter.waiter.Init()
 	c.interrupt.Dst = c
 	return c
 }
