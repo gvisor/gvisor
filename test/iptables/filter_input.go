@@ -259,7 +259,7 @@ func (*FilterInputDropTCPSrcPort) ContainerAction(ctx context.Context, ip netip.
 	timedCtx, cancel := context.WithTimeout(ctx, NegativeTimeout)
 	defer cancel()
 	if err := netutils.ListenTCP(timedCtx, acceptPort, ipv6); err == nil {
-		return fmt.Errorf("connection destined to port %d should not be accepted, but was", dropPort)
+		return fmt.Errorf("connection destined to port %d should not be accepted, but was", acceptPort)
 	} else if !errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("error reading: %v", err)
 	}
@@ -272,7 +272,7 @@ func (*FilterInputDropTCPSrcPort) LocalAction(ctx context.Context, ip netip.Addr
 	// Ensure we cannot connect to the container.
 	timedCtx, cancel := context.WithTimeout(ctx, NegativeTimeout)
 	defer cancel()
-	if err := netutils.ConnectTCP(timedCtx, ip, dropPort, ipv6); err == nil {
+	if err := netutils.ConnectTCP(timedCtx, ip, acceptPort, ipv6); err == nil {
 		return fmt.Errorf("expected not to connect, but was able to connect on port %d", acceptPort)
 	}
 	return nil
