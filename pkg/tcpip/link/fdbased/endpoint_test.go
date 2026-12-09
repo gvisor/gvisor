@@ -949,6 +949,57 @@ func TestRecvMMsgPeerClose(t *testing.T) {
 	}
 }
 
+// TestRecvMMsgEmptyDatagram verifies that the RecvMMsg dispatcher drops a
+// zero-length datagram on a SOCK_DGRAM socket and keeps reading. The empty
+// datagram is sent first so that it is the first message recvmmsg returns.
+func TestRecvMMsgEmptyDatagram(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair = %v", err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+
+	closed := make(chan tcpip.Error, 1)
+	ep, err := New(&Options{
+		FDs:                  []int{fds[0]},
+		MTU:                  mtu,
+		PacketDispatchMode:   RecvMMsg,
+		ProcessorsPerChannel: 1,
+		ClosedFunc:           func(err tcpip.Error) { closed <- err },
+	})
+	if err != nil {
+		t.Fatalf("New = %v", err)
+	}
+	sink := &chanDispatcher{ch: make(chan *stack.PacketBuffer, 10)}
+	ep.Attach(sink)
+	defer func() {
+		ep.Attach(nil)
+		ep.Close()
+	}()
+
+	if err := unix.Sendto(fds[1], nil, 0, nil); err != nil {
+		t.Fatalf("Sendto(empty datagram) = %v", err)
+	}
+	pkt := make([]byte, 40)
+	pkt[0] = 0x45
+	if _, err := unix.Write(fds[1], pkt); err != nil {
+		t.Fatalf("Write = %v", err)
+	}
+
+	select {
+	case got := <-sink.ch:
+		if got.Size() != len(pkt) {
+			t.Errorf("delivered size = %d, want %d", got.Size(), len(pkt))
+		}
+		got.DecRef()
+	case err := <-closed:
+		t.Fatalf("dispatcher stopped with %v after an empty datagram", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the packet sent after an empty datagram")
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
