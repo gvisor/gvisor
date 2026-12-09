@@ -394,8 +394,10 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 		// dereference nil, so passing proves unrelated MMs and peers return in
 		// O(1) without walking tasks even while cloneFilesKid shares initFDT.
 		s2.k.tasks.Root.tids[nil] = 9999
-		if !s2.peer.InitPtraceAllowsMM(s2.otherMM) {
-			t.Errorf("peer.InitPtraceAllowsMM(otherMM) = false, want true")
+		// Use cloneFilesKid (whose own MM is cloneFilesMM != otherMM) so
+		// InitPtraceAllowsMM does not short-circuit at ownMM == m.
+		if !s2.cloneFilesKid.InitPtraceAllowsMM(s2.otherMM) {
+			t.Errorf("cloneFilesKid.InitPtraceAllowsMM(otherMM) = false, want true")
 		}
 		allowed, decided := s2.peer.initPtraceAllowedFast(s2.peer2, true, s2.otherMM, s2.peer2.fdTable)
 		if !allowed || !decided {
