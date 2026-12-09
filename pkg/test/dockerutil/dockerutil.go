@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -333,4 +334,20 @@ func Runtime() string {
 // SetRuntime sets the value of the flag runtime.
 func SetRuntime(r string) {
 	*runtime = r
+}
+
+// nameShardingDisabled makes ensureShouldRun keep each test on all shards.
+var nameShardingDisabled atomic.Bool
+
+// DisableNameSharding makes MakeContainer, MakeContainerWithRuntime and
+// MakeNativeContainer keep each test on all shards, for the remaining life of
+// the test binary. By default, these functions skip a test when
+// testutil.ShouldRun returns false for the test name.
+//
+// A test binary that divides its work between the shards by a different
+// method, such as testutil.TestIndicesForShard, must call this function before
+// its tests start. If it does not, each shard does only the part of its work
+// that the two methods have in common.
+func DisableNameSharding() {
+	nameShardingDisabled.Store(true)
 }
