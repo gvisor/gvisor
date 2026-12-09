@@ -1698,7 +1698,10 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 	// A namespace with a reserved init TID never gets a global init.
 	if k.globalInit == nil && !k.tasks.Root.noInit {
 		k.globalInit = tg
-		k.globalInitMM.Store(t.MemoryManager())
+		if m := t.MemoryManager(); m != nil {
+			m.MarkInitFDTableShared()
+			k.globalInitMM.Store(m)
+		}
 		if fdt := t.FDTable(); fdt != nil {
 			fdt.globalInitRefs.Add(1)
 			fdt.nonInitRefs.Add(-1)

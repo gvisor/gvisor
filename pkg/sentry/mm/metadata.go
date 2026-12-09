@@ -63,6 +63,21 @@ func (mm *MemoryManager) SetUserNamespace(ns *auth.UserNamespace) {
 	mm.userNS = ns
 }
 
+// MarkInitFDTableShared records that this MemoryManager has been associated
+// with a task referencing the root PID namespace init process's FDTable.
+func (mm *MemoryManager) MarkInitFDTableShared() {
+	if mm.initFDTableShared.Load() == 0 {
+		mm.initFDTableShared.Store(1)
+	}
+}
+
+// InitFDTableShared reports whether this MemoryManager has ever been
+// associated with a task referencing the root PID namespace init process's
+// FDTable.
+func (mm *MemoryManager) InitFDTableShared() bool {
+	return mm.initFDTableShared.Load() != 0
+}
+
 // ArgvStart returns the start of the application argument vector.
 //
 // There is no guarantee that this value is sensible w.r.t. ArgvEnd.
