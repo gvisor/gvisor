@@ -79,6 +79,15 @@ doc(
 )
 
 doc(
+    name = "security_distributors",
+    src = "SECURITY_DISTRIBUTORS.md",
+    category = "Project",
+    permalink = "/security/distributors/",
+    visibility = ["//website:__pkg__"],
+    weight = "31",
+)
+
+doc(
     name = "governance",
     src = "GOVERNANCE.md",
     category = "Project",

@@ -274,11 +274,109 @@ non-gVisor sandbox) and affect supported, non-experimental features:
 
 ## Security advisory access
 
-Policies for access to non-public security advisories, vulnerability embargo,
-and vulnerability disclosure are outlined in the
-[governance policy](GOVERNANCE.md).
+Only the Security Response Team, the reporter of an advisory, and the
+contributors that the [embargo policy](#embargo-policy) permits have access to a
+non-public security advisory. Only the Security Response Team has access to the
+non-public results of security audits. The [governance policy](GOVERNANCE.md)
+defines this team. The sections below give the rules for vulnerability embargo
+and vulnerability disclosure.
 
 [gvisor-security-advisories]: https://github.com/gvisor/gvisor/security/advisories
+
+## Embargo policy
+
+### Which issues are under embargo
+
+Only issues that qualify for a CVE, as the table in
+[Security issues in scope for CVEs](#security-issues-in-scope-for-cves) shows,
+are under embargo. The Security Response Team fixes all other issues in public,
+without an embargo. A report is under embargo until the Security Response Team
+classifies it. An issue that is under the embargo of a different project stays
+private until that embargo ends. These rules also apply to issues that the
+project finds itself, for example in an audit. For such issues, the timeline
+starts when the Security Response Team learns of the issue.
+
+The Security Response Team can share an issue under embargo with contributors
+who are necessary to make the fix. Until the disclosure time, these contributors
+must not give the information to persons who do not already have it.
+
+Before the disclosure time, nobody may publish the details of an issue under
+embargo, its fix, or software that contains the fix. This rule applies to the
+Security Response Team, to the contributors who get information about the issue,
+and to the members of the distributor list. The
+[member obligations](SECURITY_DISTRIBUTORS.md#member-obligations) specify what
+members can tell their users. The project asks the reporter to obey the same
+rule and to keep the issue confidential until the disclosure time.
+
+The Security Response Team assigns one of its members to each issue under
+embargo. This member is the contact for the reporter and sends the notifications
+to the distributor list.
+
+The fix is made and reviewed in the temporary private fork of the
+[GitHub security advisory][gvisor-security-advisories]. The fix is not public
+before the disclosure time.
+
+### Timeline
+
+Step                                            | Target or limit
+----------------------------------------------- | ------------------------------------------------------------------------------
+Reply to the report                             | 48 hours
+Classify the issue                              | 7 days after the report
+Notify the distributor list                     | When a reviewed fix is ready, no earlier than 14 days before public disclosure
+Send the final disclosure date and time         | 24 hours before public disclosure
+Public disclosure                               | Tuesday, Wednesday or Thursday at 15:00 UTC
+Latest public disclosure, with or without a fix | 30 days after the report
+
+-   The Security Response Team agrees on the disclosure date with the reporter.
+    If they do not agree, the disclosure date is the 30-day limit. If there is
+    no reporter, or the reporter does not reply, the Security Response Team sets
+    the date.
+-   The 30-day limit can be extended one time, by a maximum of 30 days. A
+    majority of the Security Response Team must agree. The reporter, if there is
+    one, must also agree.
+-   If the limit is not on a disclosure day, the latest disclosure is on the
+    last disclosure day before the limit.
+-   There is no minimum time between the notification to the distributor list
+    and public disclosure. The disclosure date in a notification can change. If
+    the date changes after the notification, the time between the notification
+    and public disclosure can be more than 14 days. The Security Response Team
+    sends the final date and time to the reporter and to the distributor list 24
+    hours before public disclosure, or in the notification if that is later.
+-   If there is no fix at the limit, the Security Response Team discloses the
+    issue without a fix. In this case, the notification to the distributor list
+    contains the available mitigations instead of the fix. The Security Response
+    Team sends it no later than 24 hours before public disclosure.
+-   If the issue becomes public, or there is evidence of exploitation, the
+    Security Response Team discloses the issue as soon as possible, on any day
+    and at any time. In this case, the notification to the distributor list and
+    the message with the final date and time can be omitted.
+
+### Public disclosure
+
+At the disclosure time, the Security Response Team merges the fix to `master`.
+The fix is then public. The Security Response Team then publishes releases that
+contain the fix, as the [release process](g3doc/release.md#embargo) specifies.
+When the releases are published, or at the disclosure time if there is no fix,
+the Security Response Team:
+
+-   publishes the [GitHub security advisory][gvisor-security-advisories] with
+    its CVE identifier;
+-   sends an announcement to
+    [gvisor-users](mailto:gvisor-users@googlegroups.com) and to
+    [oss-security](https://oss-security.openwall.org/wiki/mailing-lists/oss-security).
+
+### Security Response Team members and their employers
+
+A member of the Security Response Team must not give embargoed information to
+their employer, except through the distributor list. The employer then has the
+same obligations as all other members of the list.
+
+## Distributor list
+
+A private list gives distributors and operators of gVisor early notification of
+issues under embargo, so that they can prepare fixes for their users. See the
+[security distributor list](SECURITY_DISTRIBUTORS.md) for the membership
+criteria, the application procedure, the members, and their obligations.
 
 ## Information you must send as part of security vulnerability reports
 
