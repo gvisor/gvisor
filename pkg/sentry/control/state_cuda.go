@@ -48,9 +48,11 @@ const (
 	cudaCheckpointSequentialKey = "cuda-checkpoint-sequential"
 )
 
-func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
+// preSaveCuda prepares CUDA processes for checkpointing. On error,
+// safeToResume reports whether preparation left device state untouched.
+func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) (safeToResume bool, err error) {
 	if o.CudaCheckpointPath == "" {
-		return nil
+		return true, nil
 	}
 
 	wasPaused := k.IsPaused()
@@ -64,16 +66,22 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 		if k.IsPaused() {
 			// If the kernel is still paused, we don't understand/expect this state.
 			k.Pause() // Revert the unpause from above.
-			return fmt.Errorf("kernel is double paused before checkpoint")
+			return true, fmt.Errorf("kernel is double paused before checkpoint")
 		}
 	}
 	sctx := k.SupervisorContext()
 	cudaProcs := cudaProcs(sctx, k, o.CudaCheckpointPath, k.NvidiaDriverVersion.Major())
+	if len(cudaProcs) == 0 {
+		if wasPaused {
+			k.Pause()
+		}
+		return true, nil
+	}
 	// FIXME: b/456299722
 	for _, tg := range cudaProcs {
 		tg.SigsegvLock()
 	}
-	err := toggleCudaProcs(sctx, k, o.CudaCheckpointPath, cudaProcs, nil, o.CudaCheckpointSequential)
+	started, err := toggleCudaProcs(sctx, k, o.CudaCheckpointPath, cudaProcs, nil, o.CudaCheckpointSequential)
 	if wasPaused {
 		k.Pause()
 	}
@@ -82,12 +90,13 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 		for _, tg := range cudaProcs {
 			tg.SigsegvUnlock()
 		}
-		return err
+		// Once a toggle runs, CUDA state may remain changed after cleanup.
+		return !started, err
 	}
 	k.AddStateToCheckpoint(cudaCheckpointPathKey, o.CudaCheckpointPath)
 	k.AddStateToCheckpoint(cudaCheckpointSequentialKey, o.CudaCheckpointSequential)
 	k.AddStateToCheckpoint(cudaProcsKey, cudaProcs)
-	return nil
+	return true, nil
 }
 
 // cudaProcs returns a list of all CUDA processes in the sandbox. It selects
@@ -158,7 +167,7 @@ func postResumeCuda(k *kernel.Kernel, timeline *timing.Timeline) error {
 	cudaProcs := k.PopCheckpointState(cudaProcsKey).([]*kernel.ThreadGroup)
 	timeline.Reached("starting cuda-ckpt")
 	// FIXME: b/460451448 - pass --device-map to cuda-checkpoint if accepted
-	err := toggleCudaProcs(k.SupervisorContext(), k, cudaCheckpointPath, cudaProcs, timeline, cudaCheckpointSequential)
+	_, err := toggleCudaProcs(k.SupervisorContext(), k, cudaCheckpointPath, cudaProcs, timeline, cudaCheckpointSequential)
 	// FIXME: b/456299722
 	for _, tg := range cudaProcs {
 		tg.SigsegvUnlock()
@@ -323,7 +332,9 @@ func filterCudaProcsUsingGetState(sctx context.Context, k *kernel.Kernel, cudaCh
 	return res
 }
 
-func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath string, cudaProcs []*kernel.ThreadGroup, timeline *timing.Timeline, sequential bool) error {
+// toggleCudaProcs reports whether at least one toggle helper was launched,
+// including on error.
+func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath string, cudaProcs []*kernel.ThreadGroup, timeline *timing.Timeline, sequential bool) (started bool, err error) {
 	start := time.Now()
 
 	// Open /dev/null once for the stdin of all cuda-checkpoint processes.
@@ -394,6 +405,7 @@ func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath 
 		defer cleanup()
 	}
 	timeline.Reached("cuda-ckpts invoked")
+	started = len(ckptProcs) != 0
 	// Wait for all cuda-checkpoint processes to exit. Remove all failed
 	// cuda-checkpoint attempts from ckptProcs, so ckptProcs only contains the
 	// successful ones.
@@ -446,9 +458,9 @@ func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath 
 			}
 		}
 		// Combine all errors and return.
-		return errors.Join(errs...)
+		return started, errors.Join(errs...)
 	}
 	log.Infof("cuda-checkpoint on %d processes took [%s]", len(ckptProcs), time.Since(start))
 	timeline.Reached("cuda-ckpts done")
-	return nil
+	return started, nil
 }

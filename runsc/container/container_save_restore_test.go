@@ -39,6 +39,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/control/client"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
@@ -51,6 +52,158 @@ import (
 	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
+
+// TestCheckpointPreparationCleanup verifies that a failed live checkpoint
+// resumes a workload stopped by its save hook.
+func TestCheckpointPreparationCleanup(t *testing.T) {
+	for _, mode := range []string{"running", "paused", "resumed-during-write"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := makeTempDir(t, "checkpoint-write-failure")
+			hookPath := filepath.Join(dir, "hook.sh")
+			hookLog := filepath.Join(dir, "hook.log")
+			pidFile := filepath.Join(dir, "worker.pid")
+			probe := filepath.Join(dir, "probe")
+			ack := filepath.Join(dir, "ack")
+			hook := fmt.Sprintf(`#!/bin/sh
+set -e
+case "$GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE" in
+save) kill -STOP "$(cat %[1]q)" ;;
+resume) kill -CONT "$(cat %[1]q)" ;;
+esac
+echo "$GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE" >> %[2]q
+`, pidFile, hookLog)
+			if err := os.WriteFile(hookPath, []byte(hook), 0777); err != nil {
+				t.Fatal(err)
+			}
+			app := fmt.Sprintf(`(
+while [ ! -e %q ]; do sleep 0.05; done
+touch %q
+exec sleep 1000
+) &
+echo $! > %q
+wait
+`, probe, ack, pidFile)
+			conf := testutil.TestConfig(t)
+			spec := testutil.NewSpecWithArgs("/bin/sh", "-c", app)
+			cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), nil)
+			waitForContents := func(path, want string) {
+				t.Helper()
+				if err := testutil.Poll(func() error {
+					got, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					if string(got) != want {
+						return fmt.Errorf("%s: got %q, want %q", path, got, want)
+					}
+					return nil
+				}, 30*time.Second); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := testutil.Poll(func() error {
+				data, err := os.ReadFile(pidFile)
+				if err != nil {
+					return err
+				}
+				pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+				if err != nil || pid < 1 || !bytes.HasSuffix(data, []byte("\n")) {
+					return fmt.Errorf("waiting for worker PID, got %q", data)
+				}
+				return nil
+			}, 30*time.Second); err != nil {
+				t.Fatal(err)
+			}
+
+			socket, err := os.OpenFile(cont.Sandbox.GetControlSocketPath(), unix.O_PATH, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			c, err := client.ConnectTo(fmt.Sprintf("/proc/self/fd/%d", socket.Fd()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			defer writer.Close()
+			pipeSize, err := unix.FcntlInt(writer.Fd(), unix.F_GETPIPE_SZ, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := &controlapi.SaveOpts{
+				Resume: true,
+				ExecOpts: controlapi.SaveRestoreExecOpts{
+					Argv:        hookPath,
+					Timeout:     30 * time.Second,
+					ContainerID: cont.ID,
+				},
+			}
+			// Block while writing metadata, before the state save takes the
+			// lock needed by an OCI pause.
+			opts.Metadata = statefile.CompressionLevelFlateBestSpeed.ToMetadata()
+			opts.Metadata["test-padding"] = strings.Repeat("x", pipeSize+2)
+			opts.Files = []*os.File{writer}
+			result := make(chan error, 1)
+			go func() { result <- c.Call(sentryapi.ContMgrCheckpoint, opts, nil) }()
+			if err := reader.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reader.Read(make([]byte, 1)); err != nil {
+				t.Fatalf("waiting for checkpoint write: %v", err)
+			}
+			if mode != "running" {
+				if err := cont.Pause(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "resumed-during-write" {
+				resumed := make(chan error, 1)
+				go func() { resumed <- cont.Resume() }()
+				select {
+				case err := <-resumed:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("resume waited for checkpoint output")
+				}
+			}
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-result; err == nil || !strings.Contains(err.Error(), "broken pipe") {
+				t.Fatalf("checkpoint after closing reader: got %v, want a write failure", err)
+			}
+			if err := os.WriteFile(probe, nil, 0666); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "paused" {
+				if got, err := os.ReadFile(hookLog); err != nil || string(got) != "save\n" {
+					t.Fatalf("hooks before OCI resume: got %q, err %v", got, err)
+				}
+				if err := cont.Resume(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitForContents(ack, "")
+			waitForContents(hookLog, "save\nresume\n")
+			if err := cont.Checkpoint(conf, makeTempDir(t, "retry-checkpoint"), sandbox.CheckpointOpts{
+				Resume:                     true,
+				SaveRestoreExecArgv:        hookPath,
+				SaveRestoreExecTimeout:     opts.ExecOpts.Timeout,
+				SaveRestoreExecContainerID: cont.ID,
+			}); err != nil {
+				t.Fatalf("checkpoint after recovery: %v", err)
+			}
+			waitForContents(hookLog, "save\nresume\nsave\nresume\n")
+		})
+	}
+}
 
 // TestSignalUnkillablePolicyRestore verifies that the SignalUnkillablePolicy
 // is preserved across checkpoint and restore.

@@ -52,7 +52,7 @@ type CheckpointGeneration struct {
 //
 // +checklocksexclude:k.checkpointMu
 // +checklocksexclude:k.CheckpointWait.mu
-func (k *Kernel) AddStateToCheckpoint(key, v any) {
+func (k *Kernel) AddStateToCheckpoint(key string, v any) {
 	k.checkpointMu.Lock()
 	defer k.checkpointMu.Unlock()
 	if k.additionalCheckpointState == nil {
@@ -61,12 +61,23 @@ func (k *Kernel) AddStateToCheckpoint(key, v any) {
 	k.additionalCheckpointState[key] = v
 }
 
+// HasCheckpointState reports whether the additional checkpoint state contains key.
+//
+// +checklocksexclude:k.checkpointMu
+// +checklocksexclude:k.CheckpointWait.mu
+func (k *Kernel) HasCheckpointState(key string) bool {
+	k.checkpointMu.Lock()
+	defer k.checkpointMu.Unlock()
+	_, ok := k.additionalCheckpointState[key]
+	return ok
+}
+
 // PopCheckpointState pops a key-value pair from the additional checkpoint
 // state. If the key doesn't exist, nil is returned.
 //
 // +checklocksexclude:k.checkpointMu
 // +checklocksexclude:k.CheckpointWait.mu
-func (k *Kernel) PopCheckpointState(key any) any {
+func (k *Kernel) PopCheckpointState(key string) any {
 	k.checkpointMu.Lock()
 	defer k.checkpointMu.Unlock()
 	if v, ok := k.additionalCheckpointState[key]; ok {
