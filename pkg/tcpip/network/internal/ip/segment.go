@@ -47,32 +47,36 @@ func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserv
 		return 0, 0, false, nil
 	}
 
-	tcpHdr := header.TCP(pkt.TransportHeader().Slice())
-	if len(tcpHdr) == 0 {
-		b, pulled := pkt.Data().PullUp(header.TCPMinimumSize)
-		if !pulled {
+	b := pkt.TransportHeader().Slice()
+	parsed := len(b) != 0
+	if !parsed {
+		var pulled bool
+		if b, pulled = pkt.Data().PullUp(header.TCPMinimumSize); !pulled {
 			return 0, 0, false, nil
 		}
 		if b, pulled = pkt.Data().PullUp(int(header.TCP(b).DataOffset())); !pulled {
 			return 0, 0, false, nil
 		}
-		tcpHdr = header.TCP(b)
 	}
-	if len(tcpHdr) < header.TCPMinimumSize || int(tcpHdr.DataOffset()) != len(tcpHdr) {
+	if len(b) < header.TCPMinimumSize || int(header.TCP(b).DataOffset()) != len(b) {
 		return 0, 0, false, nil
 	}
-	if uint32(len(tcpHdr)+mss) > maxTransportLen {
+	if uint32(len(b)+mss) > maxTransportLen {
 		return 0, 0, false, nil
 	}
+	var tcpHdrBuf [header.TCPHeaderMaximumSize]byte
+	tcpHdr := header.TCP(tcpHdrBuf[:copy(tcpHdrBuf[:], b)])
 
+	// Slicing a header after ToBuffer shares pkt's chunks would make pkt copy
+	// the chunk.
+	netHdr := pkt.NetworkHeader().Slice()
 	payload := pkt.Data().ToBuffer()
 	defer payload.Release()
-	if len(pkt.TransportHeader().Slice()) == 0 {
+	if !parsed {
 		payload.TrimFront(int64(len(tcpHdr)))
 	}
 	total := (int(payload.Size()) + mss - 1) / mss
 
-	netHdr := pkt.NetworkHeader().Slice()
 	seq := tcpHdr.SequenceNumber()
 	flags := tcpHdr.Flags()
 	for i := 0; payload.Size() > 0; i++ {

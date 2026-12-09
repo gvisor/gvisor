@@ -34,8 +34,10 @@ var (
 )
 
 // newForwardedTCPPacket returns a forwarded IPv4 TCP packet with its network
-// header parsed, and its TCP header parsed only if parseTCP is set.
-func newForwardedTCPPacket(t *testing.T, payload []byte, groSegmentSize uint16, parseTCP bool) *stack.PacketBuffer {
+// header parsed, and its TCP header parsed only if parseTCP is set. If
+// firstChunkSize is not 0, the packet is stored in two chunks, the first of
+// that size.
+func newForwardedTCPPacket(t *testing.T, payload []byte, groSegmentSize uint16, parseTCP bool, firstChunkSize int) *stack.PacketBuffer {
 	t.Helper()
 	buf := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize+len(payload))
 	header.IPv4(buf).Encode(&header.IPv4Fields{
@@ -56,8 +58,13 @@ func newForwardedTCPPacket(t *testing.T, payload []byte, groSegmentSize uint16, 
 	})
 	copy(buf[header.IPv4MinimumSize+header.TCPMinimumSize:], payload)
 
+	data := buffer.MakeWithData(buf)
+	if firstChunkSize != 0 {
+		data = buffer.MakeWithData(buf[:firstChunkSize])
+		data.Append(buffer.NewViewWithData(buf[firstChunkSize:]))
+	}
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload:           buffer.MakeWithData(buf),
+		Payload:           data,
 		IsForwardedPacket: true,
 	})
 	if _, ok := pkt.NetworkHeader().Consume(header.IPv4MinimumSize); !ok {
@@ -86,19 +93,55 @@ func TestSegmentCoalescedTCP(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte(i)
 	}
-	for _, parseTCP := range []bool{true, false} {
-		name := "TCP header not parsed"
-		if parseTCP {
-			name = "TCP header parsed"
-		}
-		t.Run(name, func(t *testing.T) {
-			pkt := newForwardedTCPPacket(t, payload, 100, parseTCP)
+	for _, test := range []struct {
+		name           string
+		parseTCP       bool
+		firstChunkSize int
+	}{
+		{
+			name:     "TCP header parsed",
+			parseTCP: true,
+		},
+		{
+			name:     "TCP header not parsed",
+			parseTCP: false,
+		},
+		{
+			name:           "TCP header parsed in two chunks",
+			parseTCP:       true,
+			firstChunkSize: 100,
+		},
+		{
+			name:           "TCP header not parsed in two chunks",
+			parseTCP:       false,
+			firstChunkSize: 100,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pkt := newForwardedTCPPacket(t, payload, 100, test.parseTCP, test.firstChunkSize)
 			defer pkt.DecRef()
+
+			// Take chunks the size of the first one from the pool and fill
+			// them, so that a segment built from a released chunk is
+			// corrupted.
+			var scribbled []*buffer.View
+			defer func() {
+				for _, v := range scribbled {
+					v.Release()
+				}
+			}()
 
 			wantSizes := []int{100, 100, 50}
 			i, off := 0, 0
 			sent, remain, ok, err := ip.SegmentCoalescedTCP(pkt, 1000, 0, setIPv4Length, func(seg *stack.PacketBuffer) tcpip.Error {
 				defer func() { i++ }()
+				if test.firstChunkSize != 0 {
+					v := buffer.NewViewSize(test.firstChunkSize)
+					for j := range v.AsSlice() {
+						v.AsSlice()[j] = 0xff
+					}
+					scribbled = append(scribbled, v)
+				}
 				if i >= len(wantSizes) {
 					t.Errorf("got more than %d segments", len(wantSizes))
 					return nil
@@ -135,7 +178,7 @@ func TestSegmentCoalescedTCP(t *testing.T) {
 }
 
 func TestSegmentCoalescedTCPReleasesEachSegmentAfterWrite(t *testing.T) {
-	pkt := newForwardedTCPPacket(t, make([]byte, 400), 100, true)
+	pkt := newForwardedTCPPacket(t, make([]byte, 400), 100, true, 0)
 	defer pkt.DecRef()
 
 	var held []*stack.PacketBuffer
@@ -181,7 +224,7 @@ func TestSegmentCoalescedTCPDoesNotSegment(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			pkt := newForwardedTCPPacket(t, make([]byte, 250), test.groSegmentSize, true)
+			pkt := newForwardedTCPPacket(t, make([]byte, 250), test.groSegmentSize, true, 0)
 			defer pkt.DecRef()
 			calls := 0
 			_, _, ok, _ := ip.SegmentCoalescedTCP(pkt, test.maxTransportLen, 0, setIPv4Length, func(*stack.PacketBuffer) tcpip.Error {
@@ -196,7 +239,7 @@ func TestSegmentCoalescedTCPDoesNotSegment(t *testing.T) {
 }
 
 func TestSegmentCoalescedTCPStopsAtFirstError(t *testing.T) {
-	pkt := newForwardedTCPPacket(t, make([]byte, 400), 100, true)
+	pkt := newForwardedTCPPacket(t, make([]byte, 400), 100, true, 0)
 	defer pkt.DecRef()
 
 	calls := 0
