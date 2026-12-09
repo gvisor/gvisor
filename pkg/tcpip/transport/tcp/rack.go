@@ -307,12 +307,13 @@ func (s *sender) detectTLPRecovery(ack seqnum.Value, rcvdSeg *segment) {
 	s.SndCwnd = s.Ssthresh
 	s.cc.PostRecovery()
 	s.FastRecovery.Last = s.SndNxt - 1
-	s.state = tcpip.Open
 	// This ACK can also report out-of-order data beyond the repaired hole.
 	// The scoreboard still includes blocks covered by the cumulative ACK.
+	state := tcpip.Open
 	if end, ok := s.ep.scoreboard.maxEnd(); ok && ack.LessThan(end) {
-		s.state = tcpip.Disorder
+		state = tcpip.Disorder
 	}
+	s.setState(state)
 	s.ep.stack.Stats().TCP.TLPRecovery.Increment()
 }
 

@@ -665,7 +665,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 
 	s.startSpuriousRecoveryDetection()
 
-	s.state = tcpip.RTORecovery
+	s.setState(tcpip.RTORecovery)
 	s.cc.HandleRTOExpired()
 
 	// Mark the next segment to be sent as the first unacknowledged one and
@@ -1196,7 +1196,7 @@ func (s *sender) enterRecovery() {
 	s.startSpuriousRecoveryDetection()
 
 	if s.ep.SACKPermitted {
-		s.state = tcpip.SACKRecovery
+		s.setState(tcpip.SACKRecovery)
 		s.ep.stack.Stats().TCP.SACKRecovery.Increment()
 		// Set TLPRxtOut to false according to
 		// https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.6.1.
@@ -1207,7 +1207,7 @@ func (s *sender) enterRecovery() {
 		s.rc.tlpRxtOut = false
 		return
 	}
-	s.state = tcpip.FastRecovery
+	s.setState(tcpip.FastRecovery)
 	s.ep.stack.Stats().TCP.FastRecovery.Increment()
 }
 
@@ -1330,7 +1330,7 @@ func (s *sender) detectLoss(seg *segment) (fastRetransmit bool) {
 		// RTORecovery stays in effect until RACK enters recovery or the
 		// data sent before the retransmit timeout is acknowledged.
 		if s.state != tcpip.RTORecovery {
-			s.state = tcpip.Disorder
+			s.setState(tcpip.Disorder)
 		}
 		return false
 	}
@@ -1564,6 +1564,13 @@ func (s *sender) detectSpuriousRecovery(hasDSACK bool, tsEchoReply uint32) {
 	}
 }
 
+// setState sets the congestion control state. Do not assign s.state directly.
+//
+// +checklocks:s.ep.mu
+func (s *sender) setState(state tcpip.CongestionControlState) {
+	s.state = state
+}
+
 // Check if the sender is in RTORecovery, FastRecovery or SACKRecovery state.
 func (s *sender) inRecovery() bool {
 	if s.state == tcpip.RTORecovery || s.state == tcpip.FastRecovery || s.state == tcpip.SACKRecovery {
@@ -1774,7 +1781,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		if !s.FastRecovery.Active {
 			s.cc.Update(originalOutstanding-s.Outstanding, bestRTT, rcvdSeg.rcvdTime)
 			if s.FastRecovery.Last.LessThan(s.SndUna) {
-				s.state = tcpip.Open
+				s.setState(tcpip.Open)
 				// Update RACK when we are exiting fast or RTO
 				// recovery as described in the RFC
 				// draft-ietf-tcpm-rack-08 Section-7.2 Step 4.
