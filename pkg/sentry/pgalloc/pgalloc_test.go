@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
@@ -731,4 +732,27 @@ func TestZeroDiskBackedPanicsOnNonzeroUnwritablePage(t *testing.T) {
 		}
 	}()
 	zeroDiskBacked(fd, 0, m)
+}
+
+func TestAllocateAfterDestroy(t *testing.T) {
+	file := openSaveTestFile(t, "")
+	f, err := NewMemoryFile(file, MemoryFileOpts{
+		DelayedEviction:         DelayedEvictionDisabled,
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		file.Close()
+		t.Fatalf("NewMemoryFile: %v", err)
+	}
+	// Leave a free page in an existing chunk. Without the destroyed check,
+	// Allocate after Destroy can use this page and succeed.
+	fr, err := f.Allocate(hostarch.PageSize, AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		t.Fatalf("Allocate before Destroy: %v", err)
+	}
+	f.DecRef(fr)
+	f.Destroy()
+	if fr, err := f.Allocate(hostarch.PageSize, AllocOpts{Mode: AllocateUncommitted}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Errorf("Allocate after Destroy: got (%v, %v), want ENOMEM", fr, err)
+	}
 }

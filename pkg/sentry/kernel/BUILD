@@ -477,3 +477,20 @@ go_test(
         "@org_golang_google_protobuf//proto:go_default_library",
     ],
 )
+
+go_test(
+    name = "release_test",
+    size = "small",
+    srcs = ["release_test.go"],
+    deps = [
+        ":kernel",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/vfs",
+    ],
+)

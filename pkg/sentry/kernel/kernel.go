@@ -2602,14 +2602,37 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 	}
 }
 
+// aioReleaseTimeout is the maximum time that Kernel.Release waits for AIO
+// callbacks and task destroy actions.
+const aioReleaseTimeout = time.Second
+
 // Release releases resources owned by k.
 //
-// Precondition: This should only be called after the kernel is fully
-// initialized, e.g. after k.Start() has been called.
+// Release first waits for AIO callbacks and task destroy actions to complete,
+// because they can use resources of k. They can block indefinitely. If they
+// do not complete in aioReleaseTimeout, Release logs a warning and releases
+// nothing.
+//
+// Preconditions:
+//   - k is fully initialized, e.g. k.Start() was called.
+//   - No task in k can start AIO callbacks or task destroy actions, e.g.
+//     k.WaitExited() returned.
 //
 // +checklocksexclude:k.cgroupMountsMapMu
 // +checklocksexclude:k.devGofersMu
 func (k *Kernel) Release() {
+	aioDone := make(chan struct{})
+	go func() {
+		k.tasks.aioGoroutines.Wait()
+		close(aioDone)
+	}()
+	select {
+	case <-aioDone:
+	case <-time.After(aioReleaseTimeout):
+		log.Warningf("AIO callbacks or task destroy actions did not complete in %v, not releasing the kernel", aioReleaseTimeout)
+		return
+	}
+
 	ctx := k.SupervisorContext()
 	k.releaseCgroupMounts(ctx)
 	k.hostMount.DecRef(ctx)

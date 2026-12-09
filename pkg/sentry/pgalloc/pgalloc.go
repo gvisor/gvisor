@@ -194,8 +194,9 @@ type MemoryFile struct {
 	// the kernel's SaveTo operation.
 	savable atomicbitops.Bool
 
-	// destroyed is set by Destroy to instruct the releaser goroutine to
-	// release all MemoryFile resources and exit. destroyed is protected by mu.
+	// destroyed is set by Destroy. It tells the releaser goroutine to release
+	// all MemoryFile resources and exit. If destroyed is true, Allocate
+	// fails. destroyed is protected by mu.
 	destroyed bool
 
 	// stopNotifyPressure stops memory cgroup pressure level
@@ -502,7 +503,7 @@ func (f *MemoryFile) initFields() {
 //
 // Preconditions: All pages allocated by f have been freed.
 //
-// Postconditions: None of f's methods may be called after Destroy.
+// Postconditions: Allocate returns ENOMEM. Do not call other methods of f.
 func (f *MemoryFile) Destroy() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -535,7 +536,6 @@ func (f *MemoryFile) releaserDestroyLocked() {
 		if errno != 0 {
 			log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, errno)
 		}
-		chunk.mapping = 0
 	}
 }
 
@@ -770,6 +770,10 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if f.destroyed {
+		return memmap.FileRange{}, linuxerr.ENOMEM
+	}
 
 	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
