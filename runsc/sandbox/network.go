@@ -20,11 +20,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
+	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/vishvananda/netlink"
@@ -81,7 +80,6 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 		defer udsSandbox.Close()
 	}
 
-	var primaryMTU int
 	switch conf.Network {
 	case config.NetworkNone:
 		log.Infof("Network is disabled, create loopback interface only")
@@ -89,13 +87,22 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 			return fmt.Errorf("creating default loopback interface: %v", err)
 		}
 	case config.NetworkSandbox:
-		// Build the path to the net namespace of the sandbox process.
-		// This is what we will copy.
-		nsPath := filepath.Join("/proc", strconv.Itoa(pid), "ns/net")
-		var err error
-		primaryMTU, err = createInterfacesAndRoutesFromNS(conn, nsPath, conf, disableIPv6, specutils.RDMAEnabled(spec, conf), isRestore, udsSandbox)
+		// Open the net namespace of the sandbox process once, and refer to
+		// it through the FD from here on.
+		nsFile, err := s.openNetNS(pid)
 		if err != nil {
-			return fmt.Errorf("creating interfaces from net namespace %q: %v", nsPath, err)
+			return fmt.Errorf("opening net namespace of sandbox process %d: %w", pid, err)
+		}
+		defer nsFile.Close()
+		nsPath := fmt.Sprintf("/proc/self/fd/%d", nsFile.Fd())
+		primaryMTU, err := createInterfacesAndRoutesFromNS(conn, nsPath, conf, disableIPv6, specutils.RDMAEnabled(spec, conf), isRestore, udsSandbox)
+		if err != nil {
+			return fmt.Errorf("creating interfaces from net namespace of sandbox process %d: %w", pid, err)
+		}
+		if conf.Netgofer.Enabled() {
+			if err := s.startProxy(conf, spec, udsHost, pid, nsPath, primaryMTU); err != nil {
+				return fmt.Errorf("starting proxy: %w", err)
+			}
 		}
 	case config.NetworkHost:
 		// Nothing to do here.
@@ -107,13 +114,44 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 		return fmt.Errorf("invalid network type: %v", conf.Network)
 	}
 
-	if conf.Netgofer.Enabled() && conf.Network == config.NetworkSandbox {
-		if err := s.startProxy(conf, spec, udsHost, pid, primaryMTU); err != nil {
-			return fmt.Errorf("starting proxy: %w", err)
-		}
-	}
-
 	return nil
+}
+
+// openNetNS opens the net namespace of the sandbox process pid.
+//
+// While a thread other than the thread group leader executes a new program,
+// opening /proc/<pid>/ns/net fails with ENOENT. The Sentry can execute itself
+// again this way during startup, so retry while the sandbox process runs.
+func (s *Sandbox) openNetNS(pid int) (*os.File, error) {
+	path := fmt.Sprintf("/proc/%d/ns/net", pid)
+	// Bound the retries in case the open never succeeds while the sandbox
+	// process seems to run.
+	deadline := time.Now().Add(2 * time.Second)
+	for retries := 0; ; retries++ {
+		f, err := os.Open(path)
+		if err != nil && !errors.Is(err, unix.ENOENT) {
+			return nil, err
+		}
+		// Check after the open. On hosts with pidfs, if the sandbox process
+		// still runs, pid referred to it when the open happened. If the
+		// check itself fails, assume that the sandbox process runs.
+		if running, runErr := specutils.IsProcessRunning(pid, s.PidIdentity); runErr == nil && !running {
+			if f != nil {
+				f.Close()
+			}
+			return nil, fmt.Errorf("sandbox process %d exited", pid)
+		}
+		if err == nil {
+			if retries > 0 {
+				log.Debugf("Opened %q after %d retries", path, retries)
+			}
+			return f, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out: %w", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 const (
@@ -671,8 +709,9 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 	return primaryMTU, nil
 }
 
-// startProxy spawns the netgofer proxy subprocess if netgofer is enabled.
-func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.File, pid int, mtu int) error {
+// startProxy spawns the netgofer proxy subprocess in the net namespace at
+// nsPath, if netgofer is enabled.
+func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.File, pid int, nsPath string, mtu int) error {
 	if udsHost == nil {
 		return fmt.Errorf("UDS proxy enabled but udsHost is nil")
 	}
@@ -696,13 +735,9 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	// has been started yet.
 	s.stopNetgofer()
 
-	netNS := fmt.Sprintf("/proc/%d/ns/net", pid)
-	if _, err := os.Stat(netNS); err != nil {
-		return fmt.Errorf("sandbox network namespace %q not found: %w", netNS, err)
-	}
 	nss := []specs.LinuxNamespace{{
 		Type: specs.NetworkNamespace,
-		Path: netNS,
+		Path: nsPath,
 	}}
 
 	// Ensure we don't leak FDs to the netgofer process.
