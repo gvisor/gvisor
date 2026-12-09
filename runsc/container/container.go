@@ -1989,7 +1989,11 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 				return
 			}
 			s := urpc.NewServer()
-			s.Register(&goferToHostRPC{goferPID: pid})
+			s.Register(&goferToHostRPC{
+				goferPID:   pid,
+				mounts:     c.Spec.Mounts,
+				mountConfs: c.GoferMountConfs,
+			})
 			s.Handle(rpcServ)
 		}()
 	}
