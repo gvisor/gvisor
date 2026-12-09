@@ -694,7 +694,7 @@ func TestEnumerateAndFetchQemuLicenseSource(t *testing.T) {
 		{
 			name:    "missing hub",
 			rootMap: `{}`,
-			wantErr: "QEMU user toolchain repository is not imported",
+			wantErr: `repository "qemu_user_toolchains" is not imported`,
 		},
 		{
 			name:    "hub mapping error",
@@ -706,7 +706,7 @@ func TestEnumerateAndFetchQemuLicenseSource(t *testing.T) {
 			name:    "empty user archives",
 			rootMap: `{"qemu_user_toolchains":"rules_qemu++qemu+hub"}`,
 			hubMap:  `{"qemu_system_data_prebuilt_linux_amd64":"rules_qemu++qemu+fw"}`,
-			wantErr: "exposes no emulator archives",
+			wantErr: `no archives with repository prefix "qemu_user_prebuilt_"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -829,7 +829,7 @@ func TestQemuUserRepoRefs(t *testing.T) {
 		"qemu_system_data_prebuilt_linux_amd64":  "rules_qemu++qemu+firmware",
 		"qemu_img_prebuilt_linux_amd64":          "rules_qemu++qemu+img",
 	}
-	got, err := qemuUserRepoRefs(mapping)
+	got, err := mappedArchiveRefs(mapping, "qemu_user_prebuilt_")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -838,15 +838,15 @@ func TestQemuUserRepoRefs(t *testing.T) {
 		{"@@rules_qemu++qemu+x86", "qemu_user_prebuilt_linux_arm64_x86_64"},
 	}
 	if !slices.Equal(got, want) {
-		t.Errorf("qemuUserRepoRefs() = %v, want %v", got, want)
+		t.Errorf("mappedArchiveRefs() = %v, want %v", got, want)
 	}
 	for _, invalid := range []map[string]string{
 		{},
 		{"qemu_user_toolchains": "rules_qemu++qemu+hub"},
 		{"qemu_user_prebuilt_linux_amd64_aarch64": ""},
 	} {
-		if _, err := qemuUserRepoRefs(invalid); err == nil {
-			t.Errorf("qemuUserRepoRefs(%v) succeeded, want missing archive identity error", invalid)
+		if _, err := mappedArchiveRefs(invalid, "qemu_user_prebuilt_"); err == nil {
+			t.Errorf("mappedArchiveRefs(%v) succeeded, want missing archive identity error", invalid)
 		}
 	}
 }

@@ -1177,3 +1177,10 @@ go_deps.gazelle_override(
     ],
     path = "k8s.io/apimachinery",
 )
+
+driver_sources = use_extension(
+    "//tools/nvidia_driver_differ:driver_sources.bzl",
+    "driver_sources",
+    dev_dependency = True,
+)
+use_repo(driver_sources, "nvidia_sources")
