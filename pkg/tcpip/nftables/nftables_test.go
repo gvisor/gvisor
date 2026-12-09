@@ -7075,3 +7075,44 @@ func TestDeferredConnTrackInit(t *testing.T) {
 		t.Fatalf("connTrackNeeded = true after InitConnTrackIfNeeded, want false")
 	}
 }
+
+// TestRedirProtoSpecifiedWithoutReg checks port rewrite to 0 and conntrack.
+func TestRedirProtoSpecifiedWithoutReg(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.AddTable(stack.IP, "t", false /* errorOnDuplicate */)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+
+	// Adding a redir expression marks conntrack needed on the ruleset.
+	r := &Rule{}
+	if err := r.AddOpFromExprInfo(nf, tab, ExprInfo{ExprName: OpTypeRedir.String()}); err != nil {
+		t.Fatalf("AddOpFromExprInfo(redir): %v", err)
+	}
+	if !nf.connTrackNeeded {
+		t.Fatalf("connTrackNeeded = false after adding redir op, want true")
+	}
+	nf.InitConnTrackIfNeeded()
+	defer nf.connTrackReaper.Stop()
+
+	// Evaluate redir with PROTO_SPECIFIED and no proto regs on OUTPUT UDP.
+	op, err := newRedirOp(unsetReg, unsetReg, linux.NF_NAT_RANGE_PROTO_SPECIFIED)
+	if err != nil {
+		t.Fatalf("newRedirOp: %v", err)
+	}
+	pkt := makeUDPv4Packet(netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("8.8.8.8"), 40000 /* srcPort */, 8004 /* dstPort */)
+	defer pkt.DecRef()
+	nf.GetConnTrack().GetConnAndUpdatePkt(pkt, true /* skipChecksumValidation */)
+
+	var regs registerSet
+	op.evaluate(&regs, opEvalCtx{pkt: pkt, hook: stack.NFOutput, nftState: nf})
+	if regs.verdict.Code != VC(linux.NF_ACCEPT) {
+		t.Fatalf("evaluate() verdict = %v, want NF_ACCEPT", regs.verdict)
+	}
+	if !stack.NFTApplyNAT(pkt, stack.NFOutput, nil /* route */) {
+		t.Fatalf("NFTApplyNAT() = false, want true")
+	}
+	if got := header.UDP(pkt.TransportHeader().Slice()).DestinationPort(); got != 0 {
+		t.Fatalf("rewritten dst port = %d, want 0", got)
+	}
+}
