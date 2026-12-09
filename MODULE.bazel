@@ -41,14 +41,19 @@ bazel_dep(name = "cel-spec", version = "0.25.1")
 governance = use_extension("//governance/tools/maintainers:repositories.bzl", "governance")
 use_repo(governance, "governance_areas")
 
-single_version_override(
+# TODO(https://github.com/bazel-contrib/rules_go/commit/e3e6e2df4,
+# https://github.com/bazel-contrib/rules_go/commit/e5a457da8): Restore the
+# version override when a release includes both fixes.
+archive_override(
     module_name = "rules_go",
     patch_strip = 1,
     patches = [
         "//tools:rules_cgo.patch",
         "//tools:rules_go_export.patch",
     ],
-    version = "0.65.0",
+    sha256 = "67457c1586e5c178a9bef568d8186efc81c631884b678d6af844872dcdf96aed",
+    strip_prefix = "rules_go-e3e6e2df45dddf16b3235d82f7fe7f059c24ffa6",
+    urls = ["https://github.com/bazel-contrib/rules_go/archive/e3e6e2df45dddf16b3235d82f7fe7f059c24ffa6.tar.gz"],
 )
 
 single_version_override(
