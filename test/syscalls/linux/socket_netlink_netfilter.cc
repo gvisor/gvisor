@@ -4812,7 +4812,8 @@ TEST_P(AddRuleWithExprTest, AddRuleWithExpr) {
                    .family_name = GetParam().family_name});
   std::string test_chain_type = GetParam().chain_type;
   if (test_chain_type.empty() &&
-      (GetParam().expr_name == "nat" || GetParam().expr_name == "masq")) {
+      (GetParam().expr_name == "nat" || GetParam().expr_name == "masq" ||
+       GetParam().expr_name == "redir")) {
     test_chain_type = "nat";
   }
 
@@ -5244,6 +5245,260 @@ INSTANTIATE_TEST_SUITE_P(MasqRuleTest, AddRuleWithExprTest,
                          [](const TestParamInfo<RuleWithExprTestParams>& info) {
                            return info.param.test_name;
                          });
+
+std::vector<RuleWithExprTestParams> GetRedirRuleTestParams() {
+  return {
+      RuleWithExprTestParams{.test_name = "RedirPrerouting",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = 0,
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{.test_name = "RedirOutput",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = 0,
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_LOCAL_OUT},
+      RuleWithExprTestParams{
+          .test_name = "RedirWithFlags",
+          .expr_name = "redir",
+          .expr_attrs = NlNestedAttr().U32Attr(NFTA_REDIR_FLAGS, 1),
+          .expected_error_no = 0,
+          .chain_type = "nat",
+          .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{.test_name = "RedirWithProtoMin",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr().U32Attr(
+                                 NFTA_REDIR_REG_PROTO_MIN, NFT_REG32_00),
+                             .expected_error_no = 0,
+                             .regs_to_init = {NFT_REG32_00},
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{
+          .test_name = "RedirWithProtoMinMax",
+          .expr_name = "redir",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_REDIR_REG_PROTO_MIN, NFT_REG32_00)
+                            .U32Attr(NFTA_REDIR_REG_PROTO_MAX, NFT_REG32_15),
+          .expected_error_no = 0,
+          .regs_to_init = {NFT_REG32_00, NFT_REG32_15},
+          .chain_type = "nat",
+          .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{
+          .test_name = "RedirInvalidFlags",
+          .expr_name = "redir",
+          .expr_attrs = NlNestedAttr().U32Attr(NFTA_REDIR_FLAGS, 0xffffffff),
+          .expected_error_no = EINVAL,
+          .chain_type = "nat",
+          .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{
+          .test_name = "RedirInvalidReg",
+          .expr_name = "redir",
+          .expr_attrs = NlNestedAttr().U32Attr(NFTA_REDIR_REG_PROTO_MIN, 256),
+          .expected_error_no = ERANGE,
+          .chain_type = "nat",
+          .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{
+          .test_name = "RedirRegNumberNotExist",
+          .expr_name = "redir",
+          .expr_attrs = NlNestedAttr().U32Attr(NFTA_REDIR_REG_PROTO_MIN, 5),
+          .expected_error_no = ERANGE,
+          .chain_type = "nat",
+          .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{.test_name = "RedirWrongChainType",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = EOPNOTSUPP,
+                             .chain_type = "filter",
+                             .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{.test_name = "RedirWrongHook",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = EOPNOTSUPP,
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_POST_ROUTING},
+      RuleWithExprTestParams{.test_name = "RedirWrongHookInput",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = EOPNOTSUPP,
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_LOCAL_IN},
+      RuleWithExprTestParams{.test_name = "RedirIPv4Prerouting",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = 0,
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_PRE_ROUTING,
+                             .family_name = "ipv4"},
+      RuleWithExprTestParams{.test_name = "RedirIPv6Prerouting",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = 0,
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_PRE_ROUTING,
+                             .family_name = "ipv6"},
+      RuleWithExprTestParams{.test_name = "RedirInetOutput",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = 0,
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_LOCAL_OUT,
+                             .family_name = "inet"},
+      RuleWithExprTestParams{.test_name = "RedirUnsupportedFamilyArp",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = ENOENT,
+                             .chain_type = "filter",
+                             .hook_num = 0,
+                             .family_name = "arp"},
+      RuleWithExprTestParams{.test_name = "RedirUnsupportedFamilyBridge",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr(),
+                             .expected_error_no = ENOENT,
+                             .chain_type = "filter",
+                             .hook_num = 0,
+                             .family_name = "bridge"},
+      RuleWithExprTestParams{.test_name = "RedirVerdictReg",
+                             .expr_name = "redir",
+                             .expr_attrs = NlNestedAttr().U32Attr(
+                                 NFTA_REDIR_REG_PROTO_MIN, NFT_REG_VERDICT),
+                             .expected_error_no = EINVAL,
+                             .chain_type = "nat",
+                             .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{
+          .test_name = "RedirInvalidProtoMax",
+          .expr_name = "redir",
+          .expr_attrs = NlNestedAttr()
+                            .U32Attr(NFTA_REDIR_REG_PROTO_MIN, NFT_REG32_00)
+                            .U32Attr(NFTA_REDIR_REG_PROTO_MAX, 256),
+          .expected_error_no = ERANGE,
+          .regs_to_init = {NFT_REG32_00},
+          .chain_type = "nat",
+          .hook_num = NF_INET_PRE_ROUTING},
+      RuleWithExprTestParams{
+          .test_name = "RedirProtoMaxWithoutMinIgnored",
+          .expr_name = "redir",
+          .expr_attrs = NlNestedAttr().U32Attr(NFTA_REDIR_REG_PROTO_MAX, 256),
+          .expected_error_no = 0,
+          .chain_type = "nat",
+          .hook_num = NF_INET_PRE_ROUTING},
+  };
+}
+
+INSTANTIATE_TEST_SUITE_P(RedirRuleTest, AddRuleWithExprTest,
+                         /*param_generator=*/ValuesIn(GetRedirRuleTestParams()),
+                         /*param_name_generator=*/
+                         [](const TestParamInfo<RuleWithExprTestParams>& info) {
+                           return info.param.test_name;
+                         });
+
+// Verifies redir expression dump attributes and order via NFT_MSG_GETRULE.
+TEST(NetlinkNetfilterTest, RedirRuleDump) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+
+  const std::string table_name = GetUniqueTestTableName();
+  const std::string chain_name = "test_chain";
+  constexpr uint32_t kSeq = 1;
+
+  // Create an inet NAT prerouting chain.
+  AddDefaultTable(
+      {.fd = fd, .table_name = table_name, .seq = kSeq, .family_name = "inet"});
+  AddDefaultBaseChain({.fd = fd,
+                       .table_name = table_name,
+                       .chain_name = chain_name,
+                       .seq = kSeq + 3,
+                       .chain_type = "nat",
+                       .hook_num = NF_INET_PRE_ROUTING,
+                       .family_name = "inet"});
+
+  auto add_redir_rule = [&](uint32_t seq, const std::vector<uint32_t>& regs,
+                            NlNestedAttr redir_attrs) {
+    NlListAttr exprs;
+    for (uint32_t reg : regs) {
+      uint16_t port = htons(8080);
+      std::vector<char> val(reinterpret_cast<char*>(&port),
+                            reinterpret_cast<char*>(&port) + sizeof(port));
+      std::vector<char> imm_data =
+          NlImmExpr().Dreg(reg).Value(val).ValueBuild();
+      exprs.Add(imm_data);
+    }
+    std::vector<char> redir_data = redir_attrs.Build();
+    std::vector<char> redir_elem =
+        NlNestedAttr()
+            .StrAttr(NFTA_EXPR_NAME, "redir")
+            .RawAttr(NFTA_EXPR_DATA, redir_data.data(), redir_data.size())
+            .Build();
+    exprs.Add(redir_elem);
+    std::vector<char> expr_list = exprs.Build();
+
+    std::vector<char> req =
+        NlBatchReq()
+            .SeqStart(seq)
+            .Req(NlReq("newrule req ack create append inet")
+                     .Seq(seq + 1)
+                     .StrAttr(NFTA_RULE_TABLE, table_name)
+                     .StrAttr(NFTA_RULE_CHAIN, chain_name)
+                     .RawAttr(NFTA_RULE_EXPRESSIONS, expr_list.data(),
+                              expr_list.size())
+                     .Build())
+            .SeqEnd(seq + 2)
+            .Build();
+    ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
+        fd, seq, seq + 2, req.data(), req.size()));
+  };
+
+  // Rule 0: proto min only -> max defaults to min, flags = PROTO_SPECIFIED.
+  add_redir_rule(
+      kSeq + 6, {NFT_REG32_00},
+      NlNestedAttr().U32Attr(NFTA_REDIR_REG_PROTO_MIN, NFT_REG32_00));
+  // Rule 1: proto min/max with explicit flags -> explicit flags preserved.
+  add_redir_rule(kSeq + 9, {NFT_REG32_00, NFT_REG32_01},
+                 NlNestedAttr()
+                     .U32Attr(NFTA_REDIR_REG_PROTO_MIN, NFT_REG32_00)
+                     .U32Attr(NFTA_REDIR_REG_PROTO_MAX, NFT_REG32_01)
+                     .U32Attr(NFTA_REDIR_FLAGS, NF_NAT_RANGE_PROTO_RANDOM));
+  // Rule 2: bare redir without attributes.
+  add_redir_rule(kSeq + 12, {}, NlNestedAttr());
+
+  // Dump rules and verify redir attributes and attribute order.
+  std::vector<ParsedRule> rules = ASSERT_NO_ERRNO_AND_VALUE(
+      GetRules(fd, NFPROTO_INET, table_name, chain_name, kSeq + 15));
+  ASSERT_EQ(rules.size(), 3);
+
+  // Check rule 0: [PROTO_MIN, PROTO_MAX, FLAGS].
+  ASSERT_EQ(rules[0].expressions.size(), 2);
+  EXPECT_EQ(rules[0].expressions[1].name, "redir");
+  auto attrs0 = ParseNfAttrs(rules[0].expressions[1].data);
+  ASSERT_EQ(attrs0.size(), 3);
+  EXPECT_EQ(attrs0[0]->nfa_type & NLA_TYPE_MASK, NFTA_REDIR_REG_PROTO_MIN);
+  EXPECT_EQ(GetNfAttrU32(attrs0[0]), NFT_REG_1);
+  EXPECT_EQ(attrs0[1]->nfa_type & NLA_TYPE_MASK, NFTA_REDIR_REG_PROTO_MAX);
+  EXPECT_EQ(GetNfAttrU32(attrs0[1]), NFT_REG_1);
+  EXPECT_EQ(attrs0[2]->nfa_type & NLA_TYPE_MASK, NFTA_REDIR_FLAGS);
+  EXPECT_EQ(GetNfAttrU32(attrs0[2]), NF_NAT_RANGE_PROTO_SPECIFIED);
+
+  // Check rule 1: [PROTO_MIN, PROTO_MAX, FLAGS] with overwritten flags.
+  ASSERT_EQ(rules[1].expressions.size(), 3);
+  EXPECT_EQ(rules[1].expressions[2].name, "redir");
+  auto attrs1 = ParseNfAttrs(rules[1].expressions[2].data);
+  ASSERT_EQ(attrs1.size(), 3);
+  EXPECT_EQ(attrs1[0]->nfa_type & NLA_TYPE_MASK, NFTA_REDIR_REG_PROTO_MIN);
+  EXPECT_EQ(GetNfAttrU32(attrs1[0]), NFT_REG_1);
+  EXPECT_EQ(attrs1[1]->nfa_type & NLA_TYPE_MASK, NFTA_REDIR_REG_PROTO_MAX);
+  EXPECT_EQ(GetNfAttrU32(attrs1[1]), NFT_REG32_01);
+  EXPECT_EQ(attrs1[2]->nfa_type & NLA_TYPE_MASK, NFTA_REDIR_FLAGS);
+  EXPECT_EQ(GetNfAttrU32(attrs1[2]), NF_NAT_RANGE_PROTO_RANDOM);
+
+  // Check rule 2: bare redir dumps no attributes.
+  ASSERT_EQ(rules[2].expressions.size(), 1);
+  EXPECT_EQ(rules[2].expressions[0].name, "redir");
+  EXPECT_TRUE(ParseNfAttrs(rules[2].expressions[0].data).empty());
+
+  ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
+}
 
 std::vector<RuleWithExprTestParams> GetLookupRuleTestParams() {
   return {

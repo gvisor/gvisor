@@ -16,10 +16,13 @@ package nftables
 
 import (
 	"encoding/binary"
+	"fmt"
+	"math"
 	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -43,20 +46,71 @@ type natOp struct {
 	flags uint16
 }
 
+const unsetReg = -1
+
+// regIdxOrDefault returns the register index for the given register number and
+// data length, or defaultIdx if the register is unset.
+func regIdxOrDefault(reg, length int, defaultIdx int8) (int8, *syserr.AnnotatedError) {
+	if reg == unsetReg {
+		return defaultIdx, nil
+	}
+	if reg < 0 || reg > math.MaxUint8 {
+		return -1, syserr.NewAnnotatedError(syserr.ErrRange, fmt.Sprintf("unsupported register number: %d", reg))
+	}
+	v, err := regNumToIdx(uint8(reg), length)
+	if err != nil {
+		return -1, err
+	}
+	return int8(v), nil
+}
+
+// parseProtoRegIndices converts proto min/max registers into register indices.
+func parseProtoRegIndices(sregProtoMin, sregProtoMax int) (minIdx, maxIdx int8, err *syserr.AnnotatedError) {
+	protoLen := linux.SizeOfNfConntrackManProto
+	if minIdx, err = regIdxOrDefault(sregProtoMin, protoLen, unsetReg); err != nil {
+		return -1, -1, err
+	}
+	if maxIdx, err = regIdxOrDefault(sregProtoMax, protoLen, minIdx); err != nil {
+		return -1, -1, err
+	}
+	return minIdx, maxIdx, nil
+}
+
+// parseProtoRegAttrs extracts proto min/max registers from netlink attributes.
+func parseProtoRegAttrs(attrs map[uint16]nlmsg.BytesView, minAttrType, maxAttrType uint16) (sregProtoMin, sregProtoMax int, ok bool) {
+	regProtoMin, regProtoMinOk := AttrNetToHost[uint32](minAttrType, attrs)
+	if !regProtoMinOk {
+		return unsetReg, unsetReg, false
+	}
+	sregProtoMin = int(regProtoMin)
+	sregProtoMax = unsetReg
+	if regProtoMax, regProtoMaxOk := AttrNetToHost[uint32](maxAttrType, attrs); regProtoMaxOk {
+		sregProtoMax = int(regProtoMax)
+	}
+	return sregProtoMin, sregProtoMax, true
+}
+
+// evalProtoRange reads the port or ident range from regs.
+func evalProtoRange(regs *registerSet, sregProtoMinIdx, sregProtoMaxIdx int8) (stack.PortOrIdentRange, bool) {
+	if sregProtoMinIdx < 0 {
+		return stack.PortOrIdentRange{}, false
+	}
+	minProto := uint32(binary.BigEndian.Uint16(regs.data[sregProtoMinIdx:]))
+	maxProto := minProto
+	if sregProtoMaxIdx != sregProtoMinIdx {
+		maxProto = uint32(binary.BigEndian.Uint16(regs.data[sregProtoMaxIdx:]))
+		if minProto > maxProto {
+			minProto, maxProto = maxProto, minProto
+		}
+	}
+	return stack.PortOrIdentRange{
+		Start: uint16(minProto),
+		Size:  maxProto - minProto + 1,
+	}, true
+}
+
 // newNATOp creates a new NAT operation.
 func newNATOp(nt, family uint8, sregAddrMin, sregAddrMax, sregProtoMin, sregProtoMax int, flags uint16) (*natOp, *syserr.AnnotatedError) {
-	const unsetReg = -1
-	regIdxOrDefault := func(reg int, len int, defaultIdx int8) (int8, *syserr.AnnotatedError) {
-		if reg == unsetReg {
-			return defaultIdx, nil
-		}
-		v, err := regNumToIdx(uint8(reg), len)
-		if err != nil {
-			return -1, err
-		}
-		return int8(v), nil
-	}
-
 	natOp := &natOp{
 		family: family,
 		flags:  flags,
@@ -80,13 +134,7 @@ func newNATOp(nt, family uint8, sregAddrMin, sregAddrMax, sregProtoMin, sregProt
 		return nil, err
 	}
 
-	protoLen := linux.SizeOfNfConntrackManProto
-	if natOp.sregProtoMinIdx, err = regIdxOrDefault(sregProtoMin, protoLen, unsetReg); err != nil {
-		return nil, err
-	}
-
-	// proto max is set to proto min if not set.
-	if natOp.sregProtoMaxIdx, err = regIdxOrDefault(sregProtoMax, protoLen, natOp.sregProtoMinIdx); err != nil {
+	if natOp.sregProtoMinIdx, natOp.sregProtoMaxIdx, err = parseProtoRegIndices(sregProtoMin, sregProtoMax); err != nil {
 		return nil, err
 	}
 
@@ -120,18 +168,6 @@ func (n *natOp) getAddrRange(regs *registerSet) (minAddr, maxAddr netip.Addr) {
 		return netip.AddrFrom16([16]byte(regBuffer[n.sregAddrMinIdx:])), netip.AddrFrom16([16]byte(regBuffer[n.sregAddrMaxIdx:]))
 	}
 	return netip.AddrFrom4([4]byte(regBuffer[n.sregAddrMinIdx:])), netip.AddrFrom4([4]byte(regBuffer[n.sregAddrMaxIdx:]))
-}
-
-// getProtoRange returns the min max proto data.
-// For example, for tcp/udp this proto data is the port range.
-// See `nf_conntrack_man_proto` in kernel.
-func (n *natOp) getProtoRange(regs *registerSet) (minProto, maxProto uint32) {
-	regBuffer := regs.data
-	minBuf := regBuffer[n.sregProtoMinIdx : n.sregProtoMinIdx+2]
-	minProto = uint32(minBuf[0])<<8 | uint32(minBuf[1])
-	maxBuf := regBuffer[n.sregProtoMaxIdx : n.sregProtoMaxIdx+2]
-	maxProto = uint32(maxBuf[0])<<8 | uint32(maxBuf[1])
-	return
 }
 
 // setupNetmap sets up the netmap for the NAT operation.
@@ -200,7 +236,6 @@ func (n *natOp) evaluate(regs *registerSet, evalCtx opEvalCtx) {
 
 	// Just fill the data for the NAT operation.
 	changeAddress := false
-	changePort := false
 	var minAddr, maxAddr netip.Addr
 	if n.sregAddrMinIdx >= 0 {
 		changeAddress = true
@@ -210,16 +245,7 @@ func (n *natOp) evaluate(regs *registerSet, evalCtx opEvalCtx) {
 		}
 	}
 
-	var minProto, maxProto uint32
-	if n.sregProtoMinIdx >= 0 {
-		changePort = true
-		minProto, maxProto = n.getProtoRange(regs)
-	}
-
-	ports := stack.PortOrIdentRange{
-		Start: uint16(minProto),
-		Size:  maxProto - minProto + 1,
-	}
+	ports, changePort := evalProtoRange(regs, n.sregProtoMinIdx, n.sregProtoMaxIdx)
 
 	// Configure NAT for the packet.
 	if !pkt.ConfigureNAT(ports, minAddr, n.manipType, changePort, changeAddress) {
@@ -268,7 +294,7 @@ func initNATOp(tab *Table, exprInfo ExprInfo) (*natOp, *syserr.AnnotatedError) {
 
 	nt, typeOk := AttrNetToHost[uint32](linux.NFTA_NAT_TYPE, attrs)
 	regAddrMin, regAddrMinOk := AttrNetToHost[uint32](linux.NFTA_NAT_REG_ADDR_MIN, attrs)
-	regProtoMin, regProtoMinOk := AttrNetToHost[uint32](linux.NFTA_NAT_REG_PROTO_MIN, attrs)
+	sregProtoMin, sregProtoMax, regProtoMinOk := parseProtoRegAttrs(attrs, linux.NFTA_NAT_REG_PROTO_MIN, linux.NFTA_NAT_REG_PROTO_MAX)
 
 	if !typeOk || !(regAddrMinOk || regProtoMinOk) {
 		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Failed to parse NAT expression data")
@@ -300,15 +326,7 @@ func initNATOp(tab *Table, exprInfo ExprInfo) (*natOp, *syserr.AnnotatedError) {
 		flags |= linux.NF_NAT_RANGE_MAP_IPS
 	}
 
-	sregProtoMin, sregProtoMax := -1, -1
 	if regProtoMinOk {
-		sregProtoMin = int(regProtoMin)
-		regProtoMax, regProtoMaxOk := AttrNetToHost[uint32](linux.NFTA_NAT_REG_PROTO_MAX, attrs)
-		if !regProtoMaxOk {
-			sregProtoMax = sregProtoMin
-		} else {
-			sregProtoMax = int(regProtoMax)
-		}
 		flags |= linux.NF_NAT_RANGE_PROTO_SPECIFIED
 	}
 

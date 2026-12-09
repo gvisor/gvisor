@@ -15,7 +15,6 @@
 package nftables
 
 import (
-	"encoding/binary"
 	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -37,29 +36,11 @@ type masqOp struct {
 
 // newMasqOp creates a new masquerade operation.
 func newMasqOp(sregProtoMin, sregProtoMax int, flags uint32) (*masqOp, *syserr.AnnotatedError) {
-	const unsetReg = -1
-	regIdxOrDefault := func(reg int, len int, defaultIdx int8) (int8, *syserr.AnnotatedError) {
-		if reg == unsetReg {
-			return defaultIdx, nil
-		}
-		v, err := regNumToIdx(uint8(reg), len)
-		if err != nil {
-			return -1, err
-		}
-		return int8(v), nil
-	}
-
 	masq := &masqOp{
 		flags: flags,
 	}
-	len := linux.SizeOfNfConntrackManProto
 	var err *syserr.AnnotatedError
-	if masq.sregProtoMinIdx, err = regIdxOrDefault(sregProtoMin, len, unsetReg); err != nil {
-		return nil, err
-	}
-
-	// Proto max defaults to min if not set.
-	if masq.sregProtoMaxIdx, err = regIdxOrDefault(sregProtoMax, len, masq.sregProtoMinIdx); err != nil {
+	if masq.sregProtoMinIdx, masq.sregProtoMaxIdx, err = parseProtoRegIndices(sregProtoMin, sregProtoMax); err != nil {
 		return nil, err
 	}
 	return masq, nil
@@ -83,24 +64,8 @@ func targetPortRangeForTCPAndUDP(originalSrcPort uint16) stack.PortOrIdentRange 
 // Ref: net/netfilter/nft_masq.c:nft_masq_eval()
 func (m *masqOp) evaluate(regs *registerSet, evalCtx opEvalCtx) {
 	pkt := evalCtx.pkt
-	changePort := false
-	var minProto, maxProto uint32
-	if m.sregProtoMinIdx >= 0 {
-		changePort = true
-		regBuffer := regs.data
-		minBuf := regBuffer[m.sregProtoMinIdx : m.sregProtoMinIdx+2]
-		minProto = uint32(binary.BigEndian.Uint16(minBuf))
-		maxBuf := regBuffer[m.sregProtoMaxIdx : m.sregProtoMaxIdx+2]
-		maxProto = uint32(binary.BigEndian.Uint16(maxBuf))
-	}
-
-	var ports stack.PortOrIdentRange
-	if changePort {
-		ports = stack.PortOrIdentRange{
-			Start: uint16(minProto),
-			Size:  maxProto - minProto + 1,
-		}
-	} else {
+	ports, changePort := evalProtoRange(regs, m.sregProtoMinIdx, m.sregProtoMaxIdx)
+	if !changePort {
 		// Fallback to default port range handling if not specified.
 		switch pkt.TransportProtocolNumber {
 		case header.UDPProtocolNumber:
@@ -144,7 +109,7 @@ func (m *masqOp) destroy() {}
 func (m *masqOp) Dump() ([]byte, *syserr.AnnotatedError) {
 	msg := &nlmsg.Message{}
 	if m.flags != 0 {
-		msg.PutAttr(linux.NFTA_MASQ_FLAGS, nlmsg.PutU32(nlmsg.HostToNetU32(m.flags)))
+		msg.PutAttr(linux.NFTA_MASQ_FLAGS, nlmsg.PutU32(m.flags))
 	}
 	if m.sregProtoMinIdx >= 0 {
 		msg.PutAttr(linux.NFTA_MASQ_REG_PROTO_MIN, formatRegIdxForDump(int(m.sregProtoMinIdx)))
@@ -188,18 +153,7 @@ func initMasqOp(tab *Table, exprInfo ExprInfo) (*masqOp, *syserr.AnnotatedError)
 
 	// Use flag value as `0` if not set; so the err can be ignored here.
 	flags, _ := AttrNetToHost[uint32](linux.NFTA_MASQ_FLAGS, attrs)
-	regProtoMin, regProtoMinOk := AttrNetToHost[uint32](linux.NFTA_MASQ_REG_PROTO_MIN, attrs)
-
-	sregProtoMin, sregProtoMax := -1, -1
-	if regProtoMinOk {
-		sregProtoMin = int(regProtoMin)
-		regProtoMax, regProtoMaxOk := AttrNetToHost[uint32](linux.NFTA_MASQ_REG_PROTO_MAX, attrs)
-		if !regProtoMaxOk {
-			sregProtoMax = sregProtoMin
-		} else {
-			sregProtoMax = int(regProtoMax)
-		}
-	}
+	sregProtoMin, sregProtoMax, _ := parseProtoRegAttrs(attrs, linux.NFTA_MASQ_REG_PROTO_MIN, linux.NFTA_MASQ_REG_PROTO_MAX)
 
 	return newMasqOp(sregProtoMin, sregProtoMax, flags)
 }
