@@ -67,3 +67,10 @@ go_test(
     tags = ["manual"],
     visibility = ["//:sandbox"],
 )
+
+go_test(
+    name = "name_sharding_test",
+    size = "small",
+    srcs = ["name_sharding_test.go"],
+    deps = [":dockerutil"],
+)

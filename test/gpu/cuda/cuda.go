@@ -68,10 +68,13 @@ var (
 	containersPerCPU   = flag.Float64("cuda_containers_per_cpu", defaultContainersPerCPU, "number of parallel execution containers to spawn per CPU (floating point values allowed)")
 )
 
-// InitFlags parses the flags and sets the test.parallel flag to the desired
-// parallelism.
+// InitFlags parses the flags, sets the test.parallel flag to the desired
+// parallelism, and disables the dockerutil sharding by test name.
 func InitFlags() {
 	flag.Parse()
+	// RunCudaTests divides the samples between the shards with
+	// testutil.TestIndicesForShard, so each shard must run the top-level test.
+	dockerutil.DisableNameSharding()
 	// The Go testing library won't run more than GOMAXPROCS parallel tests by
 	// default, and the value of GOMAXPROCS is taken at program initialization
 	// time, so by the time we get here, it is already stuck at GOMAXPROCS.
