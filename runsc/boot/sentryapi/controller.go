@@ -132,6 +132,12 @@ type RestoreOpts struct {
 	// SplitFSRestore indicates if we should restore the filesystem from a
 	// split filesystem checkpoint.
 	SplitFSRestore bool `json:"split_fsrestore"`
+
+	// InitPtracePolicyOverride, if non-empty, overrides the checkpointed
+	// kernel's InitPtracePolicy during restore ("allow" or "deny-attach"). When
+	// empty, any explicit policy configured at sandbox creation applies;
+	// otherwise the checkpointed policy is preserved.
+	InitPtracePolicyOverride string `json:"init_ptrace_policy_override,omitempty"`
 }
 
 // RestoreReply is the reply of ContMgrRestore and ContMgrRestoreSubcontainer.

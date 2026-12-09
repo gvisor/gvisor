@@ -1701,6 +1701,7 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 		k.globalInitMM.Store(t.MemoryManager())
 		if fdt := t.FDTable(); fdt != nil {
 			fdt.globalInitRefs.Add(1)
+			fdt.nonInitRefs.Add(-1)
 		}
 	}
 	return tg, tgid, nil
@@ -2277,7 +2278,7 @@ func (k *Kernel) SetInitPtracePolicy(p InitPtracePolicy) {
 			continue
 		}
 		taskMM, _, taskFDT := task.ptraceTargetState()
-		if !tracer.initPtraceAllowed(task, true /* attach */, taskMM, taskFDT) {
+		if !tracer.initPtraceAllowedLocked(task, true /* attach */, taskMM, taskFDT) {
 			toDetach = append(toDetach, task)
 		}
 	}

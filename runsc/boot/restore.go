@@ -254,6 +254,11 @@ type restorer struct {
 	// restorer.restore() returns.
 	background bool
 
+	// initPtracePolicyOverride, when hasInitPtracePolicyOverride is true,
+	// overrides the checkpointed kernel's InitPtracePolicy during restore.
+	initPtracePolicyOverride    config.InitPtracePolicy
+	hasInitPtracePolicyOverride bool
+
 	// mainMF is the main MemoryFile of the sandbox.
 	// It is created as soon as possible, and may be restored to as soon as
 	// the first container is restored, which is earlier than when the sandbox's
@@ -576,7 +581,9 @@ func (r *restorer) restore(l *Loader) error {
 	if err := r.stateFile.Verify(); err != nil {
 		return fmt.Errorf("statefile integrity check failed: %w", err)
 	}
-	if l.root.conf.IsFlagExplicitlySet("init-ptrace-policy") || l.root.conf.InitPtracePolicy != config.InitPtraceAllow {
+	if r.hasInitPtracePolicyOverride {
+		l.k.SetInitPtracePolicy(initPtracePolicy(r.initPtracePolicyOverride))
+	} else if l.root.conf.IsFlagExplicitlySet("init-ptrace-policy") || l.root.conf.InitPtracePolicy != config.InitPtraceAllow {
 		l.k.SetInitPtracePolicy(initPtracePolicy(l.root.conf.InitPtracePolicy))
 	}
 	r.timer.Reached("kernel loaded")

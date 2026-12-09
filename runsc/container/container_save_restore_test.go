@@ -234,6 +234,7 @@ func TestInitPtracePolicyRestore(t *testing.T) {
 			for _, tc := range []struct {
 				name                string
 				savePolicy          config.InitPtracePolicy
+				createPolicy        config.InitPtracePolicy
 				restorePolicy       config.InitPtracePolicy
 				explicitRestoreFlag bool
 				expectAttach        string
@@ -241,26 +242,43 @@ func TestInitPtracePolicyRestore(t *testing.T) {
 				{
 					name:          "DenyAttachPreserved",
 					savePolicy:    config.InitPtraceDenyAttach,
+					createPolicy:  config.InitPtraceDenyAttach,
 					restorePolicy: config.InitPtraceDenyAttach,
 					expectAttach:  "deny",
 				},
 				{
-					name:          "AllowToDenyAttachOnRestore",
+					// Reproduces `runsc create` (default allow) followed by
+					// `runsc restore --init-ptrace-policy=deny-attach`.
+					name:          "CreateAllowRestoreDenyAttach",
 					savePolicy:    config.InitPtraceAllow,
+					createPolicy:  config.InitPtraceAllow,
 					restorePolicy: config.InitPtraceDenyAttach,
+					expectAttach:  "deny",
+				},
+				{
+					// Reproduces `runsc create --init-ptrace-policy=deny-attach`
+					// followed by `runsc restore` (flag omitted).
+					name:          "CreateDenyAttachRestoreOmitsFlag",
+					savePolicy:    config.InitPtraceAllow,
+					createPolicy:  config.InitPtraceDenyAttach,
+					restorePolicy: config.InitPtraceAllow,
 					expectAttach:  "deny",
 				},
 				{
 					name:          "DenyAttachPreservedWhenRestoreOmitsFlag",
 					savePolicy:    config.InitPtraceDenyAttach,
+					createPolicy:  config.InitPtraceAllow,
 					restorePolicy: config.InitPtraceAllow,
 					// Omitting --init-ptrace-policy on restore preserves a checkpointed
 					// deny-attach policy instead of silently downgrading to allow.
 					expectAttach: "deny",
 				},
 				{
+					// Reproduces `runsc create --init-ptrace-policy=deny-attach`
+					// followed by `runsc restore --init-ptrace-policy=allow`.
 					name:                "DenyAttachToExplicitAllowOnRestore",
 					savePolicy:          config.InitPtraceDenyAttach,
+					createPolicy:        config.InitPtraceDenyAttach,
 					restorePolicy:       config.InitPtraceAllow,
 					explicitRestoreFlag: true,
 					expectAttach:        "allow",
@@ -301,6 +319,8 @@ func TestInitPtracePolicyRestore(t *testing.T) {
 					cont.Destroy()
 					cont = nil
 
+					createConf := saveConf
+					createConf.InitPtracePolicy = tc.createPolicy
 					restoreConf := saveConf
 					restoreConf.InitPtracePolicy = tc.restorePolicy
 					if tc.explicitRestoreFlag {
@@ -316,7 +336,7 @@ func TestInitPtracePolicyRestore(t *testing.T) {
 						}
 						restoreConf = *parsedConf
 					}
-					cont2, err := New(&restoreConf, args)
+					cont2, err := New(&createConf, args)
 					if err != nil {
 						t.Fatalf("error creating restored container: %v", err)
 					}

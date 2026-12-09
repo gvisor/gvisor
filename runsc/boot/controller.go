@@ -49,6 +49,7 @@ import (
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/procfs"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/runsc/starttime"
 	"gvisor.dev/gvisor/runsc/version"
@@ -398,6 +399,17 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		return fmt.Errorf("at least one file must be passed to Restore")
 	}
 
+	var (
+		initPtraceOverride    config.InitPtracePolicy
+		hasInitPtraceOverride bool
+	)
+	if o.InitPtracePolicyOverride != "" {
+		if err := initPtraceOverride.Set(o.InitPtracePolicyOverride); err != nil {
+			return fmt.Errorf("invalid init-ptrace policy override: %w", err)
+		}
+		hasInitPtraceOverride = true
+	}
+
 	readerCPUs := cm.l.lifecycleCPUs.num
 	if o.Background {
 		// Most page reads run after the application starts, under its CPU
@@ -422,9 +434,11 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	timer.Reached("got restore readers")
 
 	cm.restorer = &restorer{
-		cm:         cm,
-		background: o.Background,
-		timer:      timer,
+		cm:                          cm,
+		background:                  o.Background,
+		timer:                       timer,
+		initPtracePolicyOverride:    initPtraceOverride,
+		hasInitPtracePolicyOverride: hasInitPtraceOverride,
 	}
 
 	// Create the main MemoryFile.
