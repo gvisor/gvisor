@@ -15,6 +15,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -1244,6 +1245,61 @@ func TestParseSerializeOverlay2(t *testing.T) {
 		}
 		if o.String() != "root:memory,size=1g" {
 			t.Fatalf("String mismatch, expecting ll:memory,size=1g, got %q", o.String())
+		}
+	})
+	t.Run("With metacopy", func(t *testing.T) {
+		for _, tc := range []struct {
+			in, out  string
+			metacopy bool
+			minSize  uint64
+			size     string
+		}{
+			{in: "root:self,metacopy=on", out: "root:self,metacopy=on", metacopy: true},
+			{in: "root:self,metacopy_min_size=1048576,metacopy=on", out: "root:self,metacopy=on,metacopy_min_size=1048576", metacopy: true, minSize: 1048576},
+			{in: "root:memory,metacopy=on,size=1g", out: "root:memory,size=1g,metacopy=on", metacopy: true, size: "1g"},
+			{in: "root:self,size=1g,metacopy=off", out: "root:self,size=1g", size: "1g"},
+			{in: "root:self,metacopy=on,metacopy=off", out: "root:self"},
+		} {
+			var o Overlay2
+			if err := o.Set(tc.in); err != nil {
+				t.Fatalf("Set(%q) failed: %v", tc.in, err)
+			}
+			gotMetacopy, gotMinSize := o.RootOverlayMetacopy()
+			if gotMetacopy != tc.metacopy || gotMinSize != tc.minSize || o.RootOverlaySize() != tc.size || o.String() != tc.out {
+				t.Errorf("Set(%q) = (%t, %d, %q, %q), want (%t, %d, %q, %q)", tc.in, gotMetacopy, gotMinSize, o.RootOverlaySize(), o.String(), tc.metacopy, tc.minSize, tc.size, tc.out)
+			}
+			var again Overlay2
+			if err := again.Set(o.String()); err != nil || again != o {
+				t.Errorf("Set(%q) did not round-trip: got %#v, %v, want %#v", o.String(), again, err, o)
+			}
+			raw, err := json.Marshal(o)
+			if err != nil {
+				t.Fatalf("json.Marshal(%q): %v", tc.in, err)
+			}
+			var fromJSON Overlay2
+			if err := json.Unmarshal(raw, &fromJSON); err != nil || fromJSON != o {
+				t.Errorf("JSON round-trip %q (%s) = (%#v, %v), want %#v", tc.in, raw, fromJSON, err, o)
+			}
+		}
+		var zero Overlay2
+		if err := json.Unmarshal([]byte("{}"), &zero); err != nil || zero != (Overlay2{}) {
+			t.Errorf("json.Unmarshal({}) = (%#v, %v), want zero", zero, err)
+		}
+	})
+	t.Run("Invalid metacopy", func(t *testing.T) {
+		for _, in := range []string{
+			"root:,metacopy=on",
+			"all:memory,metacopy=on",
+			"root:self,metacopy=yes",
+			"root:self,metacopy",
+			"root:self,metacopy_min_size=0",
+			"root:self,metacopy_min_size=1048576",
+			"root:self,metacopy=on,metacopy_min_size=1M",
+		} {
+			var o Overlay2
+			if err := o.Set(in); err == nil {
+				t.Errorf("Set(%q) succeeded, want error", in)
+			}
 		}
 	})
 	t.Run("Repeated Set", func(t *testing.T) {

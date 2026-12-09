@@ -152,10 +152,12 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Bool("overlay", false, "DEPRECATED: use --overlay2=all:memory to achieve the same effect")
 	flagSet.Var(defaultOverlay2(), flagOverlay2, "wrap mounts with overlayfs. Format is\n"+
 		"* 'none' to turn overlay mode off\n"+
-		"* {mount}:{medium}[,size={size}], where\n"+
+		"* {mount}:{medium}[,size={size}][,metacopy=on|off][,metacopy_min_size={bytes}], where\n"+
 		"    'mount' can be 'root' or 'all'\n"+
 		"    'medium' can be 'memory', 'self' or 'dir=/abs/dir/path' in which filestore will be created\n"+
-		"    'size' optional parameter overrides default overlay upper layer size\n")
+		"    'size' optional parameter overrides default overlay upper layer size\n"+
+		"    'metacopy=on' copies up only metadata on metadata changes (root mount only, default off)\n"+
+		"    'metacopy_min_size' copies up regular files smaller than this many bytes with data (requires metacopy=on, default 0)\n")
 	flagSet.Var(tarTimestampResolutionPtr(TarTimestampSeconds), "tar-timestamp-resolution", "resolution of modification times in tar archives of overlay upper layers and filesystem checkpoints. 'nanoseconds' adds about 1 KiB per tar entry. Values: seconds|nanoseconds, default: seconds")
 	flagSet.Var(hostUDSPtr(HostUDSNone), flagHostUDS, "controls permission to access host Unix-domain sockets. Values: none|open|create|all, default: none")
 	flagSet.Var(hostFifoPtr(HostFifoNone), "host-fifo", "controls permission to access host FIFOs (or named pipes). Values: none|open, default: none")

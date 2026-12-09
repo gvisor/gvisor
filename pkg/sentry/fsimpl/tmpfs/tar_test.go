@@ -63,7 +63,7 @@ func TestTarXattrRoundTrip(t *testing.T) {
 	}
 	d := dentry{inode: &inode{fs: &filesystem{}, impl: &directory{}}}
 	d.inode.xattrs.SetRawXattrs(want)
-	hdr, err := d.createTarHeader("./", make(map[uint64]string), tarDefaultWriterCallbacks{})
+	hdr, err := d.createTarHeader("./", make(map[uint64]string))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestFSCheckpointRestoreSizeLimit(t *testing.T) {
 	ctx := contexttest.Context(t)
 	src := mountFromTarTestOnly(t, ctx, tarWithFile(t, "./f", randomBytes(16<<12)))
 	var ckpt bytes.Buffer
-	if err := FSCheckpointWrite(ctx, &src.vfsfs, &ckpt); err != nil {
+	if _, err := FSCheckpointWrite(ctx, &src.vfsfs, &ckpt); err != nil {
 		t.Fatalf("FSCheckpointWrite: %v", err)
 	}
 	vfsObj := &vfs.VirtualFilesystem{}
@@ -469,3 +469,118 @@ func TestSourceTarRestoreFailureSkipsTrailingData(t *testing.T) {
 		t.Errorf("SourceTar has %d unread bytes after the failed restore, want %d", n, tailLen)
 	}
 }
+
+func TestTarLowerRedirect(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fs := mountFromTarTestOnly(t, ctx, tarWithEntries(t, []*tar.Header{
+		{Name: "./mc", Typeflag: tar.TypeReg, Mode: 0644},
+		{Name: "./plain", Typeflag: tar.TypeReg, Mode: 0644, Size: 5},
+	}, [][]byte{nil, []byte("plain")}))
+	// Include non-UTF8 bytes to verify base64 checkpoint PAX encoding.
+	const redirectPath = "/lower/file\xff"
+	mcRF := fs.root.inode.impl.(*directory).childMap["mc"].inode.impl.(*regularFile)
+	mcRF.inode.mu.Lock()
+	mcRF.lowerRedirect = redirectPath
+	mcRF.inode.mu.Unlock()
+
+	var pubTar bytes.Buffer
+	closes := 0
+	openLower := func(_ context.Context, redir string) (io.ReadCloser, int64, error) {
+		if redir != redirectPath {
+			return nil, 0, fmt.Errorf("got redirect %q, want %q", redir, redirectPath)
+		}
+		return struct {
+			io.Reader
+			io.Closer
+		}{bytes.NewReader([]byte("lower-data")), closerFunc(func() error { closes++; return nil })}, 10, nil
+	}
+	if err := fs.tarWrite(ctx, &pubTar, &tarLowerDataWriterCallbacks{openLower: openLower}); err != nil {
+		t.Fatalf("tarWrite(lower): %v", err)
+	}
+	if closes != 1 {
+		t.Fatalf("closes = %d, want 1", closes)
+	}
+	for tr := tar.NewReader(&pubTar); ; {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Name == "./mc" {
+			got, _ := io.ReadAll(tr)
+			if string(got) != "lower-data" {
+				t.Fatalf("./mc data = %q, want lower-data", got)
+			}
+			if _, ok := hdr.PAXRecords[paxLowerRedirectKey]; ok {
+				t.Fatalf("public tar leaked %s", paxLowerRedirectKey)
+			}
+		}
+	}
+	closedTW := tar.NewWriter(io.Discard)
+	_ = closedTW.Close()
+	fs.mu.RLock()
+	err := fs.root.inode.impl.(*directory).childMap["mc"].writeToTar(ctx, closedTW, ".", make(map[uint64]string), &tarLowerDataWriterCallbacks{openLower: openLower})
+	fs.mu.RUnlock()
+	if err == nil || closes != 2 {
+		t.Fatalf("write error close check: err=%v closes=%d, want err!=nil closes=2", err, closes)
+	}
+
+	// 2. FSCheckpointWrite emits paxLowerRedirectKey; checkpoint restore honors
+	// it only when AllowLowerRedirect is true; ordinary tar ignores it.
+	ckptSrc := mountFromTarTestOnly(t, ctx, tarWithFile(t, "./mc", nil))
+	ckptRF := ckptSrc.root.inode.impl.(*directory).childMap["mc"].inode.impl.(*regularFile)
+	ckptRF.inode.mu.Lock()
+	ckptRF.lowerRedirect = redirectPath
+	ckptRF.inode.mu.Unlock()
+	var ckptTar bytes.Buffer
+	hasRedir, err := FSCheckpointWrite(ctx, &ckptSrc.vfsfs, &ckptTar)
+	if err != nil || !hasRedir {
+		t.Fatalf("FSCheckpointWrite: hasRedir=%v err=%v", hasRedir, err)
+	}
+	restore := func(isCkpt, allow bool) (*filesystem, error) {
+		vfsObj := &vfs.VirtualFilesystem{}
+		if err := vfsObj.Init(ctx); err != nil {
+			t.Fatal(err)
+		}
+		vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+		mntns, err := vfsObj.NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", Name, &vfs.MountOptions{
+			GetFilesystemOptions: vfs.GetFilesystemOptions{
+				InternalData: FilesystemOpts{
+					SourceTar:             io.NopCloser(bytes.NewReader(ckptTar.Bytes())),
+					SourceTarFSCheckpoint: isCkpt,
+					AllowLowerRedirect:    allow,
+				},
+			},
+		}, nil)
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { mntns.DecRef(ctx) })
+		root := mntns.Root(ctx)
+		t.Cleanup(func() { root.DecRef(ctx) })
+		return root.Mount().Filesystem().Impl().(*filesystem), nil
+	}
+	if _, err := restore(true, false); err == nil || !strings.Contains(err.Error(), "metacopy=on") {
+		t.Fatalf("checkpoint restore with AllowLowerRedirect=false got %v, want metacopy=on error", err)
+	}
+	restored, err := restore(true, true)
+	if err != nil {
+		t.Fatalf("checkpoint restore with AllowLowerRedirect=true failed: %v", err)
+	}
+	if got := restored.root.inode.impl.(*directory).childMap["mc"].LowerRedirect(); got != redirectPath {
+		t.Fatalf("restored LowerRedirect = %q, want %q", got, redirectPath)
+	}
+	ordFS, err := restore(false, true)
+	if err != nil {
+		t.Fatalf("ordinary tar restore failed: %v", err)
+	}
+	if got := ordFS.root.inode.impl.(*directory).childMap["mc"].LowerRedirect(); got != "" {
+		t.Fatalf("ordinary tar manufactured LowerRedirect = %q, want empty", got)
+	}
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }
