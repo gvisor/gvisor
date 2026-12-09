@@ -106,13 +106,15 @@ func cudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath string
 		// So for efficiency, we just check the tgLeader's FD table, instead of
 		// iterating over all tasks' FD tables in all thread groups.
 		tgLeader.WithMuLocked(func(t *kernel.Task) {
-			t.FDTable().ForEach(sctx, func(_ int32, file *vfs.FileDescription, _ kernel.FDFlags) bool {
-				if _, ok := file.Impl().(nvproxy.NvidiaDeviceFD); ok {
-					found = true
-					return false
-				}
-				return true
-			})
+			if fdt := t.FDTable(); fdt != nil {
+				fdt.ForEach(sctx, func(_ int32, file *vfs.FileDescription, _ kernel.FDFlags) bool {
+					if _, ok := file.Impl().(nvproxy.NvidiaDeviceFD); ok {
+						found = true
+						return false
+					}
+					return true
+				})
+			}
 		})
 		if found {
 			procs = append(procs, tg)

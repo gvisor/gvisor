@@ -262,7 +262,7 @@ func (k *Kernel) tgOrMMSharesGlobalInitFDTableLocked(tg *ThreadGroup, m *mm.Memo
 			}
 		}
 	}
-	if m != nil && k.tasks != nil && k.tasks.Root != nil {
+	if m != nil && m.InitFDTableShared() && k.tasks != nil && k.tasks.Root != nil {
 		for task := range k.tasks.Root.tids {
 			var taskMM *mm.MemoryManager
 			var taskFDT *FDTable
@@ -298,6 +298,9 @@ func (t *Task) initPtraceAllowedFast(target *Task, attach bool, targetMM *mm.Mem
 	}
 	if targetFDTable != nil && targetFDTable.globalInitRefs.Load() > 0 {
 		return false, true
+	}
+	if targetMM != nil && !targetMM.InitFDTableShared() {
+		return true, true
 	}
 	if t.k.globalInit == nil || t.k.tasks == nil {
 		return true, true
@@ -348,7 +351,7 @@ func (t *Task) InitPtraceAllowsMM(m *mm.MemoryManager) bool {
 	if m == t.k.globalInitMM.Load() {
 		return false
 	}
-	if t.k.globalInit == nil || t.k.tasks == nil {
+	if !m.InitFDTableShared() || t.k.globalInit == nil || t.k.tasks == nil {
 		return true
 	}
 	t.k.tasks.mu.RLock()

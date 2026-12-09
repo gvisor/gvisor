@@ -111,13 +111,15 @@ func findTPUTasks(k *kernel.Kernel) []*tpuTaskInfo {
 	k.TaskSet().ForEachThreadGroup(func(tg *kernel.ThreadGroup, tgLeader *kernel.Task) {
 		hasTPU := false
 		tgLeader.WithMuLocked(func(t *kernel.Task) {
-			t.FDTable().ForEach(sctx, func(_ int32, file *vfs.FileDescription, _ kernel.FDFlags) bool {
-				if isTPUDevice(file) {
-					hasTPU = true
-					return false
-				}
-				return true
-			})
+			if fdt := t.FDTable(); fdt != nil {
+				fdt.ForEach(sctx, func(_ int32, file *vfs.FileDescription, _ kernel.FDFlags) bool {
+					if isTPUDevice(file) {
+						hasTPU = true
+						return false
+					}
+					return true
+				})
+			}
 		})
 
 		if !hasTPU {
