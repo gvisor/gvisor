@@ -408,10 +408,14 @@ func findContainerInitProcess(k *kernel.Kernel, containerID string) (*kernel.Tas
 		if init == nil {
 			return nil, fmt.Errorf("sandbox has no global init process")
 		}
-		return init.Leader(), nil
+		leader := init.Leader()
+		if leader == nil {
+			return nil, fmt.Errorf("sandbox global init process has exited")
+		}
+		return leader, nil
 	}
 	for _, tg := range k.RootPIDNamespace().ThreadGroups() {
-		if leader := tg.Leader(); tg.IsContainerInit() && leader.ContainerID() == containerID {
+		if leader := tg.Leader(); leader != nil && tg.IsContainerInit() && leader.ContainerID() == containerID {
 			return leader, nil
 		}
 	}

@@ -541,17 +541,14 @@ func (l *Lifecycle) IsContainerRunning(args *ContainerArgs, isRunning *bool) err
 }
 
 // GetContainerInitRootPID returns the PID of the container's init process in
-// the sandbox's root PID namespace.
-//
-// +checklocksexclude:l.mu
+// the sandbox's root PID namespace. If ContainerID is empty, the global init
+// process is used.
 func (l *Lifecycle) GetContainerInitRootPID(args *ContainerArgs, pid *int32) error {
-	l.mu.RLock()
-	c, ok := l.containerMap[args.ContainerID]
-	l.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("container %q doesn't exist, or has not been started", args.ContainerID)
+	leader, err := findContainerInitProcess(l.Kernel, args.ContainerID)
+	if err != nil {
+		return err
 	}
-	rootPID := l.Kernel.RootPIDNamespace().IDOfThreadGroup(c.tg)
+	rootPID := l.Kernel.RootPIDNamespace().IDOfThreadGroup(leader.ThreadGroup())
 	if rootPID == 0 {
 		return fmt.Errorf("container %q init process has exited", args.ContainerID)
 	}
