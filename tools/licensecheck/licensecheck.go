@@ -14,8 +14,7 @@
 
 // Package licensecheck audits the licenses of gVisor's external dependencies.
 //
-// Dependencies are enumerated by asking Bazel (`make mod`, which wraps `bazel
-// mod` in the dockerized build environment): the root module's direct
+// Dependencies are enumerated by asking Bazel: the root module's direct
 // bazel_deps, the http_archive/http_file repos declared in MODULE.bazel, and
 // the Go repos imported from the go_deps extension, unioned with go.mod's
 // requirements, plus the user-mode archives exposed by the QEMU toolchain.
@@ -443,7 +442,7 @@ type repoRef struct {
 
 // enumerate returns all external dependencies, sorted by name.
 func enumerate(p Paths) ([]dep, error) {
-	graphOut, err := makeMod("graph", "--depth", "1", "--extension_info=all", "--output", "json")
+	graphOut, err := runMod("graph", "--depth", "1", "--extension_info=all", "--output", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -460,7 +459,7 @@ func enumerate(p Paths) ([]dep, error) {
 	for _, r := range refs {
 		refNames = append(refNames, r.ref)
 	}
-	showOut, err := makeMod(refNames...)
+	showOut, err := runMod(refNames...)
 	if err != nil {
 		return nil, err
 	}
@@ -526,11 +525,7 @@ func enumerate(p Paths) ([]dep, error) {
 
 // readRepoMapping asks Bazel for apparent-to-canonical repository names.
 func readRepoMapping(repo string) (map[string]string, error) {
-	if repo == "" {
-		// Preserve the empty root repository argument through make's shell.
-		repo = "''"
-	}
-	out, err := makeMod("dump_repo_mapping", repo)
+	out, err := runMod("dump_repo_mapping", repo)
 	if err != nil {
 		return nil, err
 	}
@@ -563,14 +558,25 @@ func qemuUserRepoRefs(mapping map[string]string) ([]repoRef, error) {
 	return refs, nil
 }
 
-// makeMod runs `make mod TARGETS="..."`, which wraps `bazel mod`.
-var makeMod = func(args ...string) (string, error) {
-	cmd := exec.Command("make", "-s", "mod", "OPTIONS=", "TARGETS="+strings.Join(args, " "))
+// runMod uses native Bazel where available. The Docker-backed Makefile runs
+// licensecheck on the host, which may have no Bazel executable.
+var runMod = func(args ...string) (string, error) {
+	command := append([]string{"bazel", "mod"}, args...)
+	if _, err := exec.LookPath("bazel"); err != nil {
+		makeArgs := slices.Clone(args)
+		for i, arg := range makeArgs {
+			if arg == "" {
+				makeArgs[i] = "''"
+			}
+		}
+		command = []string{"make", "-s", "mod", "OPTIONS=", "TARGETS=" + strings.Join(makeArgs, " ")}
+	}
+	cmd := exec.Command(command[0], command[1:]...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("cannot run make mod %s: %w\n%s", strings.Join(args, " "), err, stderr.String())
+		return "", fmt.Errorf("cannot run %s: %w\n%s", strings.Join(command, " "), err, stderr.String())
 	}
 	return stdout.String(), nil
 }
@@ -601,6 +607,8 @@ func (graph *modGraph) repoRefs() ([]repoRef, error) {
 			// http_archive/http_file declared directly in MODULE.bazel.
 		case u.Key == "@@llvm+//extensions:llvm.bzl%llvm":
 			// The public LLVM source extension supplies linked Clang libraries.
+		case u.Key == "@@//tools/nvidia_driver_differ:driver_sources.bzl%driver_sources":
+			// The ABI test parses a separate archive for each public driver version.
 		case strings.HasSuffix(u.Key, "%go_deps"):
 			// Go repos imported from the gazelle go_deps extension.
 		case strings.HasSuffix(u.Key, "%pip"):

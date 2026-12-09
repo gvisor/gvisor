@@ -632,24 +632,24 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestReadRepoMapping(t *testing.T) {
-	origMakeMod := makeMod
-	defer func() { makeMod = origMakeMod }()
+	origRunMod := runMod
+	defer func() { runMod = origRunMod }()
 
-	makeMod = func(args ...string) (string, error) {
+	runMod = func(args ...string) (string, error) {
 		return "", errors.New("boom")
 	}
 	if _, err := readRepoMapping(""); err == nil {
-		t.Fatal("readRepoMapping succeeded on makeMod error")
+		t.Fatal("readRepoMapping succeeded on runMod error")
 	}
 
-	makeMod = func(args ...string) (string, error) {
+	runMod = func(args ...string) (string, error) {
 		return "no json here", nil
 	}
 	if _, err := readRepoMapping("hub"); err == nil || !strings.Contains(err.Error(), "no repository mapping JSON") {
 		t.Fatalf("readRepoMapping = %v, want missing JSON error", err)
 	}
 
-	makeMod = func(args ...string) (string, error) {
+	runMod = func(args ...string) (string, error) {
 		return "{invalid json", nil
 	}
 	if _, err := readRepoMapping("hub"); err == nil || !strings.Contains(err.Error(), "cannot parse repository mapping") {
@@ -658,10 +658,10 @@ func TestReadRepoMapping(t *testing.T) {
 }
 
 func TestEnumerateAndFetchQemuLicenseSource(t *testing.T) {
-	origMakeMod := makeMod
+	origRunMod := runMod
 	origHTTPClient := httpClient
 	defer func() {
-		makeMod = origMakeMod
+		runMod = origRunMod
 		httpClient = origHTTPClient
 	}()
 
@@ -717,12 +717,12 @@ func TestEnumerateAndFetchQemuLicenseSource(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			makeMod = func(args ...string) (string, error) {
+			runMod = func(args ...string) (string, error) {
 				switch args[0] {
 				case "graph":
 					return graphJSON, nil
 				case "dump_repo_mapping":
-					if args[1] == "''" {
+					if args[1] == "" {
 						return tc.rootMap, tc.rootErr
 					}
 					return tc.hubMap, tc.hubErr
@@ -736,19 +736,19 @@ func TestEnumerateAndFetchQemuLicenseSource(t *testing.T) {
 		})
 	}
 
-	makeMod = func(args ...string) (string, error) {
+	runMod = func(args ...string) (string, error) {
 		switch args[0] {
 		case "graph":
 			return graphJSON, nil
 		case "dump_repo_mapping":
-			if args[1] == "''" {
+			if args[1] == "" {
 				return `{"qemu_user_toolchains":"rules_qemu++qemu+hub"}`, nil
 			}
 			return `{"` + depName + `":"rules_qemu++qemu+arm"}`, nil
 		case "show_repo":
 			return showRepoOut, nil
 		default:
-			return "", errors.New("unexpected makeMod call")
+			return "", errors.New("unexpected runMod call")
 		}
 	}
 
