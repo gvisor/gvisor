@@ -58,9 +58,14 @@ const (
 
 // FSSave implements kernel.Saver.FSSave.
 //
+// +checklocksexclude:l.saveMu
 // +checklocksexclude:l.mu
 // +checklocksexclude:l.k.fsSaveMu
 func (l *Loader) FSSave() error {
+	if !l.saveMu.TryLock() {
+		return linuxerr.EBUSY
+	}
+	defer l.saveMu.Unlock()
 	l.mu.Lock()
 	fsSaveFDs := l.fsSaveFDs
 	l.fsSaveFDs = nil

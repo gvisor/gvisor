@@ -48,32 +48,82 @@ type CheckpointGeneration struct {
 	Restore bool
 }
 
-// AddStateToCheckpoint adds a key-value pair to be additionally checkpointed.
+// CUDACheckpointState contains the CUDA state needed to undo checkpoint
+// preparation.
 //
-// +checklocksexclude:k.checkpointMu
-// +checklocksexclude:k.CheckpointWait.mu
-func (k *Kernel) AddStateToCheckpoint(key, v any) {
-	k.checkpointMu.Lock()
-	defer k.checkpointMu.Unlock()
-	if k.additionalCheckpointState == nil {
-		k.additionalCheckpointState = make(map[any]any)
-	}
-	k.additionalCheckpointState[key] = v
+// +stateify savable
+type CUDACheckpointState struct {
+	HelperPath string
+	Processes  []*ThreadGroup
+	Sequential bool
 }
 
-// PopCheckpointState pops a key-value pair from the additional checkpoint
-// state. If the key doesn't exist, nil is returned.
+// SetCUDACheckpointState records CUDA state for checkpoint cleanup.
 //
 // +checklocksexclude:k.checkpointMu
 // +checklocksexclude:k.CheckpointWait.mu
-func (k *Kernel) PopCheckpointState(key any) any {
+func (k *Kernel) SetCUDACheckpointState(state *CUDACheckpointState) {
 	k.checkpointMu.Lock()
 	defer k.checkpointMu.Unlock()
-	if v, ok := k.additionalCheckpointState[key]; ok {
-		delete(k.additionalCheckpointState, key)
-		return v
-	}
-	return nil
+	k.cudaCheckpointState = state
+}
+
+// HasCUDACheckpointState reports whether CUDA state is recorded for checkpoint
+// cleanup.
+//
+// +checklocksexclude:k.checkpointMu
+// +checklocksexclude:k.CheckpointWait.mu
+func (k *Kernel) HasCUDACheckpointState() bool {
+	k.checkpointMu.Lock()
+	defer k.checkpointMu.Unlock()
+	return k.cudaCheckpointState != nil
+}
+
+// TakeCUDACheckpointState removes and returns the CUDA state recorded for
+// checkpoint cleanup. If no state is recorded, nil is returned.
+//
+// +checklocksexclude:k.checkpointMu
+// +checklocksexclude:k.CheckpointWait.mu
+func (k *Kernel) TakeCUDACheckpointState() *CUDACheckpointState {
+	k.checkpointMu.Lock()
+	defer k.checkpointMu.Unlock()
+	state := k.cudaCheckpointState
+	k.cudaCheckpointState = nil
+	return state
+}
+
+// SetTPUCheckpointTasks records TPU tasks for checkpoint cleanup.
+//
+// +checklocksexclude:k.checkpointMu
+// +checklocksexclude:k.CheckpointWait.mu
+func (k *Kernel) SetTPUCheckpointTasks(tasks []*Task) {
+	k.checkpointMu.Lock()
+	defer k.checkpointMu.Unlock()
+	k.tpuCheckpointTasks = tasks
+}
+
+// HasTPUCheckpointTasks reports whether TPU tasks are recorded for checkpoint
+// cleanup.
+//
+// +checklocksexclude:k.checkpointMu
+// +checklocksexclude:k.CheckpointWait.mu
+func (k *Kernel) HasTPUCheckpointTasks() bool {
+	k.checkpointMu.Lock()
+	defer k.checkpointMu.Unlock()
+	return k.tpuCheckpointTasks != nil
+}
+
+// TakeTPUCheckpointTasks removes and returns the TPU tasks recorded for
+// checkpoint cleanup. If no tasks are recorded, nil is returned.
+//
+// +checklocksexclude:k.checkpointMu
+// +checklocksexclude:k.CheckpointWait.mu
+func (k *Kernel) TakeTPUCheckpointTasks() []*Task {
+	k.checkpointMu.Lock()
+	defer k.checkpointMu.Unlock()
+	tasks := k.tpuCheckpointTasks
+	k.tpuCheckpointTasks = nil
+	return tasks
 }
 
 // SetSaver sets the kernel's Saver.

@@ -121,40 +121,82 @@ const (
 )
 
 // SaveAsync starts a goroutine to save the kernel. Implements kernel.Saver.
-func (l *Loader) SaveAsync() (err error) {
+func (l *Loader) SaveAsync() error {
+	admitted := make(chan error)
+	go func() {
+		// A hook can request a checkpoint. Return without consuming the
+		// donated files if another checkpoint already owns the lock.
+		if !l.saveMu.TryLock() {
+			admitted <- l.guestCheckpointBusy()
+			return
+		}
+		defer l.saveMu.Unlock()
+
+		opts, err := l.takeGuestCheckpointOptions() // +checklocksforce: TryLock succeeded.
+		admitted <- err
+		if err != nil {
+			return
+		}
+		defer opts.FilePayload.Close()
+		// Clear checkpointSaving if setup fails before control.Save.
+		defer func() {
+			if l.currentCheckpointPhase() == checkpointSaving {
+				l.setCheckpointPhase(checkpointIdle)
+			}
+		}()
+		if err := l.waitRestoreIfInProgress(); err != nil {
+			l.k.OnCheckpointAttempt(err)
+			return
+		}
+		op, _ := l.saveLocked(opts)
+		if op != nil {
+			l.resume(op)
+		}
+	}()
+	return <-admitted
+}
+
+// takeGuestCheckpointOptions admits a guest checkpoint and consumes its
+// one-shot output files.
+//
+// +checklocks:l.saveMu
+func (l *Loader) takeGuestCheckpointOptions() (*controlapi.SaveOpts, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
-	cu := cleanup.Make(func() {
-		// Save failed, unblock the callers as the workload will resume.
-		l.k.OnCheckpointAttempt(err)
-	})
-	defer cu.Clean()
-
-	// Save either not configured or already done.
+	if l.currentState().blocksGuestCheckpoint() {
+		return nil, linuxerr.EBUSY
+	}
 	if len(l.saveFDs) == 0 {
-		return linuxerr.ENXIO
+		return nil, linuxerr.ENXIO
+	}
+	if l.currentCheckpointPhase() != checkpointIdle {
+		return nil, linuxerr.EBUSY
 	}
 
-	o, err := saveOptsFromSpec(l.root.spec, l.saveFDs, l.saveCheckpointGofer)
+	opts, err := saveOptsFromSpec(l.root.spec, l.saveFDs, l.saveCheckpointGofer)
 	if err != nil {
-		return err
+		l.k.OnCheckpointAttempt(err)
+		return nil, err
 	}
-	// Close all FDs and set saveFDs to nil to mark that save has already
-	// been triggered. So further attempts to save won't reuse and corrupt the files.
-	for _, fd := range l.saveFDs {
-		_ = fd.Close()
+	for _, file := range l.saveFDs {
+		_ = file.Close()
 	}
 	l.saveFDs = nil
+	// Mark active so concurrent SaveAsync sees EBUSY, not ENXIO.
+	l.checkpointPhase.Store(uint32(checkpointSaving))
+	return opts, nil
+}
 
-	go func() {
-		_ = l.save(o)
-	}()
-	// Loader.save() takes over the responsibility of calling OnCheckpointAttempt() when
-	// it completes.
-	cu.Release()
-
-	return nil
+// guestCheckpointBusy distinguishes a busy checkpoint from exhausted output
+// files. Completion can wake a guest before the checkpoint locks are released.
+func (l *Loader) guestCheckpointBusy() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	state := l.currentState()
+	if (state == started || state == restored) && l.currentCheckpointPhase() == checkpointIdle && len(l.saveFDs) == 0 {
+		return linuxerr.ENXIO
+	}
+	return linuxerr.EBUSY
 }
 
 // saveOptsFromSpec returns the saveOpts based on annotations from the spec. `fds` are
@@ -717,6 +759,7 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 		r.cm.onRestoreFailed(err)
 		log.Warningf("Killing the sandbox after restore failed: %v", err)
 		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		r.cm.l.releaseExternalPauses()
 		r.cm.l.stopIfKilled()
 	}
 	// PostRestore may wait for an application hook. Observe page loading
@@ -753,9 +796,20 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 		return
 	}
 	timeline.Reached("post restore done")
+	// Background page loads can continue while guest tasks are paused. Open the
+	// pause gate before notifying host restore waiters. Serialize guest save
+	// admission with its restore notification and publish that notification
+	// before admitting host checkpoints.
+	r.cm.l.mu.Lock()
+	if r.cm.l.currentState() == restoreFailed {
+		r.cm.l.mu.Unlock()
+		return
+	}
 	// The saved count predates checkpoint completion. Increment it only
 	// after post-restore work succeeds.
 	k.IncCheckpointGenOnRestore()
+	r.cm.l.setStateLocked(restoringReady)
+	r.cm.l.mu.Unlock()
 
 	if pageLoadResult != nil {
 		if err := <-pageLoadResult; err != nil {
@@ -888,35 +942,82 @@ func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealt
 }
 
 func (l *Loader) save(o *controlapi.SaveOpts) error {
+	saved := make(chan error)
+	go func() {
+		l.saveMu.Lock()
+		defer l.saveMu.Unlock()
+		if err := l.admitCheckpoint(); err != nil {
+			saved <- err
+			return
+		}
+		op, err := l.saveLocked(o)
+		saved <- err
+		if op != nil {
+			l.resume(op)
+		}
+	}()
+	return <-saved
+}
+
+// admitCheckpoint waits for an active restore and rejects saves while
+// checkpoint preparation is awaiting resume, before opening output files.
+//
+// +checklocks:l.saveMu
+func (l *Loader) admitCheckpoint() error {
+	if err := l.waitRestoreIfInProgress(); err != nil {
+		return err
+	}
+	if l.currentCheckpointPhase() != checkpointIdle {
+		return fmt.Errorf("previous checkpoint preparation must resume before another checkpoint: %w", linuxerr.EBUSY)
+	}
+	return nil
+}
+
+// saveLocked converts the options and saves the checkpoint. It returns the
+// resume operation when the sandbox should continue running after the save.
+//
+// +checklocks:l.saveMu
+func (l *Loader) saveLocked(o *controlapi.SaveOpts) (*resumeOp, error) {
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
 		l.k.OnCheckpointAttempt(err)
 		if len(o.SplitFSCheckpointPaths) > 0 {
 			l.k.SignalAllFSSaveWaiters(err)
 		}
-		return err
+		return nil, err
 	}
 	defer saveOpts.Close()
 
-	return l.saveWithOpts(saveOpts, &o.ExecOpts)
+	return l.saveWithOptsLocked(saveOpts, &o.ExecOpts)
 }
 
-// saveWithOpts saves the kernel with the given options.
-func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
-	// Fully serialize save operations, including post-save cleanup. See
-	// Loader.saveMu.
-	l.saveMu.Lock()
-	defer l.saveMu.Unlock()
+// saveWithOpts saves and optionally resumes an autosave checkpoint.
+func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
+	saved := make(chan error)
+	go func() {
+		l.saveMu.Lock()
+		defer l.saveMu.Unlock()
+		if err := l.admitCheckpoint(); err != nil {
+			saved <- err
+			return
+		}
+		op, err := l.saveWithOptsLocked(saveOpts, execOpts)
+		saved <- err
+		if op != nil {
+			l.resume(op)
+		}
+	}()
+	return <-saved
+}
 
+// saveWithOptsLocked writes the checkpoint and registers any resume work before
+// reporting completion to the caller.
+//
+// +checklocks:l.saveMu
+func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (op *resumeOp, err error) {
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
-		// This closure is required to capture the final value of err.
-		if err == nil && saveOpts.Resume {
-			if resumeErr := l.startAsyncResume(); resumeErr != nil {
-				err = resumeErr
-				l.k.OnCheckpointAttempt(err)
-			}
-		} else {
+		if op == nil {
 			l.k.OnCheckpointAttempt(err)
 		}
 		if hasFSSave {
@@ -924,19 +1025,16 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		}
 	}()
 
-	if err := l.waitRestoreIfInProgress(); err != nil {
-		return err
-	}
-	if err := l.waitResumeForSave(); err != nil {
+	if err := l.resumeErrorForSave(); err != nil {
 		if errors.Is(err, errLoaderDestroyed) {
-			return err
+			return nil, err
 		}
-		return fmt.Errorf("previous resume failed: %w", err)
+		return nil, fmt.Errorf("previous resume failed: %w", err)
 	}
 
 	hostFS, err := l.hostFSAccessForSave()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if saveOpts.Metadata == nil {
@@ -959,7 +1057,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	// Save container specs.
 	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	saveOpts.Metadata[ContainerSpecsKey] = specsStr
 
@@ -967,26 +1065,81 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	saveOpts.StartTime = starttime.Get()
 
 	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
-		return err
+		return nil, err
 	}
 	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
-		return err
+		return nil, err
 	}
 
 	defer l.stopIfKilled()
-	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	l.setCheckpointPhase(checkpointSaving)
+	resumeRequired, err := control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	if err != nil {
+		if resumeErr := l.cleanupFailedSave(resumeRequired); resumeErr != nil {
+			err = errors.Join(err, resumeErr)
+		}
+		return nil, err
+	}
+	if saveOpts.Resume {
+		op, err = l.newResumeOp()
+		if err != nil {
+			l.setCheckpointPhase(checkpointIdle)
+			return nil, err
+		}
+	}
+	if resumeRequired {
+		l.setCheckpointPhase(checkpointAwaitingResume)
+	} else {
+		l.setCheckpointPhase(checkpointIdle)
+	}
+	return op, nil
 }
 
-// resume runs post checkpoint resume work.
-func (l *Loader) resume(op *resumeOp) {
-	err := control.PostResume(l.k, nil /* timeline */)
-	// Record checkpoint completion before unblocking the next save.
-	l.k.OnCheckpointAttempt(err)
-	if err != nil {
-		log.Warningf("Killing the sandbox after resume work failed: %v", err)
-		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
-		l.stopIfKilled()
+// cleanupFailedSave undoes checkpoint preparation after a failed save or
+// defers it to the final control API Resume if the sandbox is paused.
+//
+// +checklocks:l.saveMu
+func (l *Loader) cleanupFailedSave(resumeRequired bool) error {
+	l.pauseMu.Lock()
+	defer l.pauseMu.Unlock()
+	if !resumeRequired {
+		l.setCheckpointPhaseLocked(checkpointIdle)
+		if l.k.TaskSet().IsExiting() {
+			l.releaseExternalPausesLocked()
+		}
+		return nil
 	}
+	l.setCheckpointPhaseLocked(checkpointAwaitingResume)
+	return l.runPostResumeLocked()
+}
+
+// runPostResume undoes pending checkpoint preparation if no control API pause
+// is outstanding.
+//
+// +checklocks:l.saveMu
+func (l *Loader) runPostResume() error {
+	l.pauseMu.Lock()
+	defer l.pauseMu.Unlock()
+	return l.runPostResumeLocked()
+}
+
+// +checklocks:l.saveMu
+// +checklocks:l.pauseMu
+func (l *Loader) runPostResumeLocked() error {
+	if l.currentCheckpointPhase() != checkpointAwaitingResume || l.externalPauseCount != 0 {
+		return nil
+	}
+	defer l.setCheckpointPhaseLocked(checkpointIdle)
+	return control.PostResume(l.k)
+}
+
+// resume finishes the background portion of a checkpoint.
+//
+// +checklocks:l.saveMu
+func (l *Loader) resume(op *resumeOp) {
+	err := l.runPostResume()
+	l.k.OnCheckpointAttempt(err)
+	l.stopIfKilled()
 	op.finish(err)
 }
 

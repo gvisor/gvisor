@@ -38,7 +38,6 @@ import (
 )
 
 const (
-	tpuTasksStateKey      = "tpu-tasks"
 	tpuThreadNamePrefix   = "libtpu"
 	libtpuResponseTimeout = 3 * time.Minute
 )
@@ -49,22 +48,22 @@ type tpuTaskInfo struct {
 	rspReadFd  int32
 }
 
-func preSaveTPU(k *kernel.Kernel) error {
+func preSaveTPU(k *kernel.Kernel) (bool, error) {
 	tpuTasks := findTPUTasks(k)
 	if len(tpuTasks) == 0 {
-		return nil
+		return true, nil
+	}
+	if dispatched, err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tpuTasks); err != nil {
+		// Kill the sandbox if any TPU request may have been sent.
+		return !dispatched, fmt.Errorf("TPU checkpoint failed: %w", err)
 	}
 
-	var tasks []*kernel.Task
+	tasks := make([]*kernel.Task, 0, len(tpuTasks))
 	for _, info := range tpuTasks {
 		tasks = append(tasks, info.task)
 	}
-	k.AddStateToCheckpoint(tpuTasksStateKey, tasks)
-
-	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tpuTasks); err != nil {
-		return fmt.Errorf("TPU checkpoint failed: %w", err)
-	}
-	return nil
+	k.SetTPUCheckpointTasks(tasks)
+	return true, nil
 }
 
 func postRestoreTPU(k *kernel.Kernel) error {
@@ -72,10 +71,9 @@ func postRestoreTPU(k *kernel.Kernel) error {
 }
 
 func postResumeTPU(k *kernel.Kernel) error {
-	tpuTasksVal := k.PopCheckpointState(tpuTasksStateKey)
+	tasks := k.TakeTPUCheckpointTasks()
 	var tpuTasks []*tpuTaskInfo
-	if tpuTasksVal != nil {
-		tasks := tpuTasksVal.([]*kernel.Task)
+	if tasks != nil {
 		for _, t := range tasks {
 			hexFd, ok := strings.CutPrefix(t.Name(), tpuThreadNamePrefix)
 			if !ok {
@@ -97,7 +95,7 @@ func postResumeTPU(k *kernel.Kernel) error {
 		return nil
 	}
 
-	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_RESTORE, tpuTasks); err != nil {
+	if _, err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_RESTORE, tpuTasks); err != nil {
 		return fmt.Errorf("TPU restore failed: %w", err)
 	}
 	return nil
@@ -141,10 +139,10 @@ func findTPUTasks(k *kernel.Kernel) []*tpuTaskInfo {
 	return infos
 }
 
-func controlTPUTasks(k *kernel.Kernel, action tpu_pb.ControlAction, tpuTasks []*tpuTaskInfo) error {
+func controlTPUTasks(k *kernel.Kernel, action tpu_pb.ControlAction, tpuTasks []*tpuTaskInfo) (bool, error) {
 	sctx := k.SupervisorContext()
 	if len(tpuTasks) == 0 {
-		return nil
+		return false, nil
 	}
 
 	log.Infof("Found %d TPU tasks, sending action %v", len(tpuTasks), action)
@@ -152,25 +150,27 @@ func controlTPUTasks(k *kernel.Kernel, action tpu_pb.ControlAction, tpuTasks []*
 	var wg sync.WaitGroup
 	var errs []error
 	var errsMu sync.Mutex
+	dispatched := false
 
 	for _, info := range tpuTasks {
 		t := info.task
 		fdTable := t.FDTable()
 		if fdTable == nil {
-			return fmt.Errorf("task %d has no FD table", t.ThreadID())
+			return dispatched, fmt.Errorf("task %d has no FD table", t.ThreadID())
 		}
 
 		reqFile, _ := fdTable.Get(info.reqWriteFd)
 		if reqFile == nil {
-			return fmt.Errorf("failed to get reqWriteFd %d for task %d", info.reqWriteFd, t.ThreadID())
+			return dispatched, fmt.Errorf("failed to get reqWriteFd %d for task %d", info.reqWriteFd, t.ThreadID())
 		}
 
 		rspFile, _ := fdTable.Get(info.rspReadFd)
 		if rspFile == nil {
 			reqFile.DecRef(sctx)
-			return fmt.Errorf("failed to get rspReadFd %d for task %d", info.rspReadFd, t.ThreadID())
+			return dispatched, fmt.Errorf("failed to get rspReadFd %d for task %d", info.rspReadFd, t.ThreadID())
 		}
 
+		dispatched = true
 		wg.Add(1)
 		go func(info *tpuTaskInfo, reqFile, rspFile *vfs.FileDescription) {
 			defer wg.Done()
@@ -188,9 +188,9 @@ func controlTPUTasks(k *kernel.Kernel, action tpu_pb.ControlAction, tpuTasks []*
 	wg.Wait()
 
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return dispatched, errors.Join(errs...)
 	}
-	return nil
+	return dispatched, nil
 }
 
 func controlTPUTask(sctx context.Context, info *tpuTaskInfo, action tpu_pb.ControlAction, reqFile, rspFile *vfs.FileDescription) error {

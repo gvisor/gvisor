@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/log"
@@ -159,7 +160,7 @@ func (cm *containerManager) StartRoot(args *sentryapi.StartRootArgs, _ *struct{}
 		cm.l.parkedFDs.setSocket(args.Files[0])
 	}
 	cm.l.mu.Lock()
-	state := cm.l.state
+	state := cm.l.currentState()
 	cm.l.mu.Unlock()
 	if state != created {
 		return fmt.Errorf("sandbox is not in created state, cannot start root container: state=%s", state)
@@ -219,7 +220,7 @@ func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, reply *
 		return errors.New("start argument missing container ID")
 	}
 	cm.l.mu.Lock()
-	state := cm.l.state
+	state := cm.l.currentState()
 	cm.l.mu.Unlock()
 	if state != started && state != restored {
 		if state == restoringUnstarted {
@@ -373,17 +374,22 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	timer.Reached("cm.Restore RPC")
 	log.Debugf("containerManager.Restore")
 
+	var fdParkingSocket *os.File
 	if o.HaveFDParkingSocket {
-		if socket, err := popRestoreFile(o); err == nil {
-			cm.l.parkedFDs.setSocket(socket)
-		}
+		fdParkingSocket, _ = popRestoreFile(o)
 	}
 	cm.l.mu.Lock()
 	cu := cleanup.Make(cm.l.mu.Unlock)
 	defer cu.Clean()
 
-	if cm.l.state != created {
-		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
+	if err := cm.l.beginRestoreLocked(); err != nil {
+		if fdParkingSocket != nil {
+			_ = fdParkingSocket.Close()
+		}
+		return err
+	}
+	if fdParkingSocket != nil {
+		cm.l.parkedFDs.setSocket(fdParkingSocket)
 	}
 	defer func() {
 		if retErr != nil {
@@ -456,7 +462,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	stateFile = nil
 	timer.Reached("created statefile reader")
 
-	cm.l.state = restoringUnstarted
+	cm.l.setStateLocked(restoringUnstarted)
 
 	// Release `cm.l.mu`.
 	cu.Clean()
@@ -630,8 +636,8 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.lifecycleCPUs.releaseForRestore()
 	cm.l.mu.Lock()
-	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
+	cm.l.setStateLocked(restoreFailed)
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
@@ -639,8 +645,12 @@ func (cm *containerManager) onRestoreFailed(err error) {
 
 func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
 	cm.l.mu.Lock()
-	cm.l.state = restored
+	if cm.l.currentState() == restoreFailed {
+		cm.l.mu.Unlock()
+		return
+	}
 	cm.l.savings = s
+	cm.l.setStateLocked(restored)
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
@@ -650,7 +660,7 @@ func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
 func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) (retErr error) {
 	log.Debugf("containerManager.RestoreSubcontainer, cid: %s, args: %+v", args.CID, args)
 	cm.l.mu.Lock()
-	state := cm.l.state
+	state := cm.l.currentState()
 	cm.l.mu.Unlock()
 	if state != restoringUnstarted {
 		return fmt.Errorf("sandbox is not being restored, cannot restore subcontainer: state=%s", state)
@@ -738,14 +748,41 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 
 // Pause pauses all tasks, blocking until they are stopped.
 func (cm *containerManager) Pause(_, _ *struct{}) error {
-	cm.l.k.Pause()
+	l := cm.l
+	l.pauseMu.Lock()
+	defer l.pauseMu.Unlock()
+	if l.currentState().blocksPause() {
+		return fmt.Errorf("cannot pause a sandbox during restore: %w", linuxerr.EBUSY)
+	}
+	if l.k.TaskSet().IsExiting() {
+		return fmt.Errorf("cannot pause an exiting sandbox: %w", linuxerr.ESRCH)
+	}
+	l.k.Pause()
+	l.externalPauseCount++
 	return nil
 }
 
 // Resume resumes all tasks.
 func (cm *containerManager) Resume(_, _ *struct{}) error {
-	cm.l.k.Unpause()
-	return control.PostResume(cm.l.k, nil)
+	l := cm.l
+	l.pauseMu.Lock()
+	if l.externalPauseCount == 0 {
+		l.pauseMu.Unlock()
+		return errors.New("container is not paused")
+	}
+	// Unpause before saveMu so in flight saves or hooks do not deadlock.
+	l.k.Unpause()
+	l.externalPauseCount--
+	needPostResume := l.externalPauseCount == 0 && l.currentCheckpointPhase() == checkpointAwaitingResume
+	l.pauseMu.Unlock()
+	if !needPostResume {
+		return nil
+	}
+	// Run deferred PostResume after the final external pause ends.
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+	defer l.stopIfKilled()
+	return l.runPostResume()
 }
 
 // Wait waits for the init process in the given container.
@@ -989,9 +1026,12 @@ func (cm *containerManager) ContainerRuntimeState(cid *string, state *sentryapi.
 
 // FSSave collects a filesystem checkpoint.
 //
+// +checklocksexclude:cm.l.saveMu
 // +checklocksexclude:cm.l.k.fsSaveMu
 func (cm *containerManager) FSSave(args *sentryapi.FSSaveArgs, _ *struct{}) error {
 	log.Debugf("containerManager.FSSave")
+	cm.l.saveMu.Lock()
+	defer cm.l.saveMu.Unlock()
 	kopts, err := convertToKernelFSSaveOpts(args)
 	if err != nil {
 		cm.l.k.SignalAllFSSaveWaiters(err)
@@ -1020,9 +1060,10 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 	}
 
 	cm.l.mu.Lock()
-	state := cm.l.state
+	state := cm.l.currentState()
 	cm.l.mu.Unlock()
-	if state == started || state == restored || state == restoringStarted {
+	switch state {
+	case started, restoringStarted, restoringReady, restored:
 		log.Warningf("SetNetworkArgs called after sandbox started (state=%s), ignoring", state)
 		return nil
 	}
