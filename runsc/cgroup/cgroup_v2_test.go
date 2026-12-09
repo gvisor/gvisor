@@ -377,19 +377,18 @@ func TestEffectiveLimitsInCgroupHierarchy(t *testing.T) {
 		t.Errorf("MemoryLimit() = %d, %v, want 1 GiB", got, err)
 	}
 	for _, tc := range []struct {
-		name   string
-		app    *specs.LinuxCPU
-		quota  int64
-		period int64
+		name                  string
+		quota, period         int64
+		wantQuota, wantPeriod int64
 	}{
-		{"scope quota", nil, 500000, 250000},
-		{"application quota above ancestor limit", &specs.LinuxCPU{Quota: int64Ptr(400000), Period: uint64Ptr(100000)}, 500000, 250000},
-		{"application quota below ancestor limit", &specs.LinuxCPU{Quota: int64Ptr(50000), Period: uint64Ptr(100000)}, 50000, 100000},
+		{"quota above ancestor limit", 400000, 100000, 500000, 250000},
+		{"quota below ancestor limit", 50000, 100000, 50000, 100000},
+		{"no quota", -1, 100000, 500000, 250000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			quota, period, err := EffectiveCPUQuota(cg, tc.app)
-			if err != nil || quota != tc.quota || period != tc.period {
-				t.Errorf("EffectiveCPUQuota() = %d/%d, %v, want %d/%d", quota, period, err, tc.quota, tc.period)
+			quota, period, err := EffectiveCPUQuota(cg, tc.quota, tc.period)
+			if err != nil || quota != tc.wantQuota || period != tc.wantPeriod {
+				t.Errorf("EffectiveCPUQuota() = %d/%d, %v, want %d/%d", quota, period, err, tc.wantQuota, tc.wantPeriod)
 			}
 		})
 	}

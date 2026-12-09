@@ -300,10 +300,25 @@ func readCPUQuotaAndPeriod(path string) (int64, int64, error) {
 	return ParseCPUMax(cpuMax)
 }
 
-// EffectiveCPUQuota returns the quota and period for guest sizing. If app is
-// set, it supplies the leaf quota and period while the leaf has a temporary
-// startup limit. On cgroup v2, ancestors can impose a tighter limit.
-func EffectiveCPUQuota(cg Cgroup, app *specs.LinuxCPU) (quota, period int64, err error) {
+// CPUQuotaAndPeriod returns the CFS quota and period to report for cg.
+func CPUQuotaAndPeriod(cg Cgroup) (int64, int64, error) {
+	switch c := cg.(type) {
+	case *cgroupV2:
+		return c.cpuQuotaAndPeriod()
+	case *cgroupSystemd:
+		return c.cpuQuotaAndPeriod()
+	}
+	quota, err := cg.CPUQuota()
+	if err != nil {
+		return -1, -1, err
+	}
+	period, err := cg.CPUPeriod()
+	return quota, period, err
+}
+
+// EffectiveCPUQuota returns the quota and period with the lowest CPU bandwidth.
+// It compares the supplied pair with the limits of the cgroup v2 ancestors.
+func EffectiveCPUQuota(cg Cgroup, quota, period int64) (int64, int64, error) {
 	var unified *cgroupV2
 	switch c := cg.(type) {
 	case *cgroupV2:
@@ -311,40 +326,16 @@ func EffectiveCPUQuota(cg Cgroup, app *specs.LinuxCPU) (quota, period int64, err
 	case *cgroupSystemd:
 		unified = &c.cgroupV2
 	}
-	switch {
-	case app != nil:
-		if app.Quota != nil {
-			quota = *app.Quota
-		}
-		if app.Period != nil && *app.Period <= math.MaxInt64 {
-			period = int64(*app.Period)
-		} else if quota > 0 {
-			period = DefaultCPUPeriod
-		}
-	case unified != nil:
-		quota, period, err = readCPUQuotaAndPeriod(unified.MakePath(""))
-		if err != nil {
-			return 0, 0, err
-		}
-	case cg != nil:
-		quota, err = cg.CPUQuota()
-		if err != nil {
-			return 0, 0, err
-		}
-		period, err = cg.CPUPeriod()
-		if err != nil {
-			return 0, 0, err
-		}
+	if unified == nil {
+		return quota, period, nil
 	}
-	if unified != nil {
-		for path := range unified.parentPaths {
-			q, p, err := readCPUQuotaAndPeriod(path)
-			if err != nil {
-				return 0, 0, err
-			}
-			if q > 0 && (quota <= 0 || period <= 0 || lowerCPURate(q, p, quota, period)) {
-				quota, period = q, p
-			}
+	for path := range unified.parentPaths {
+		q, p, err := readCPUQuotaAndPeriod(path)
+		if err != nil {
+			return 0, 0, err
+		}
+		if q > 0 && (quota <= 0 || period <= 0 || lowerCPURate(q, p, quota, period)) {
+			quota, period = q, p
 		}
 	}
 	return quota, period, nil
@@ -360,42 +351,31 @@ func lowerCPURate(quota, period, otherQuota, otherPeriod int64) bool {
 // CPUQuota returns the raw CFS CPU quota in microseconds.
 // A value of -1 means unlimited.
 func (c *cgroupV2) CPUQuota() (int64, error) {
-	quota, _, err := readCPUQuotaAndPeriod(c.MakePath(""))
-	if err != nil {
-		return -1, err
-	}
-	// In cgroupv2+systemd, limits are set in the parent slice rather
-	// than the leaf node. Check the parent to see if this is the case.
-	if quota == -1 {
-		parentQuota, _, parentErr := readCPUQuotaAndPeriod(filepath.Dir(c.MakePath("")))
-		if parentErr != nil && !errors.Is(parentErr, os.ErrNotExist) {
-			return -1, parentErr
-		}
-		if parentErr == nil && parentQuota != -1 {
-			quota = parentQuota
-		}
-	}
-	return quota, nil
+	quota, _, err := c.cpuQuotaAndPeriod()
+	return quota, err
 }
 
 // CPUPeriod returns the raw CFS CPU period in microseconds.
 func (c *cgroupV2) CPUPeriod() (int64, error) {
-	quota, period, err := readCPUQuotaAndPeriod(c.MakePath(""))
-	if err != nil {
-		return -1, err
+	_, period, err := c.cpuQuotaAndPeriod()
+	return period, err
+}
+
+func (c *cgroupV2) cpuQuotaAndPeriod() (int64, int64, error) {
+	path := c.MakePath("")
+	quota, period, err := readCPUQuotaAndPeriod(path)
+	if err != nil || quota != -1 {
+		return quota, period, err
 	}
-	// In cgroupv2+systemd, limits are set in the parent slice rather
-	// than the leaf node. Check the parent to see if this is the case.
-	if quota == -1 {
-		_, parentPeriod, parentErr := readCPUQuotaAndPeriod(filepath.Dir(c.MakePath("")))
-		if parentErr != nil && !errors.Is(parentErr, os.ErrNotExist) {
-			return -1, parentErr
-		}
-		if parentErr == nil && parentPeriod != -1 {
-			period = parentPeriod
-		}
+	// Systemd can set the limit in the parent slice of an unlimited scope.
+	parentQuota, parentPeriod, err := readCPUQuotaAndPeriod(filepath.Dir(path))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return -1, -1, err
 	}
-	return period, nil
+	if parentPeriod == -1 {
+		return quota, period, nil
+	}
+	return parentQuota, parentPeriod, nil
 }
 
 // ParseCPUMax parses a cpu.max value into its quota and period.

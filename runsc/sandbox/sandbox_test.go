@@ -133,6 +133,51 @@ func (f *fakeCgroup) CPUPeriod() (int64, error) {
 	return f.cpuPeriod, f.cpuPeriodErr
 }
 
+func TestCalculateCPUNumWithAncestorQuota(t *testing.T) {
+	root := t.TempDir()
+	const scope = "system.slice/runsc-test.scope"
+	if err := os.MkdirAll(filepath.Join(root, scope), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "system.slice", "cpu.max"), []byte("500000 250000"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var cg cgroup.CgroupJSON
+	cgJSON := fmt.Sprintf(`{"cgroupsystemd":{"mountpoint":%q,"path":%q,"Name":"test","Parent":"system.slice","ScopePrefix":"runsc"}}`, root, scope)
+	if err := cg.UnmarshalJSON([]byte(cgJSON)); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name            string
+		scopeCPUMax     string
+		limits          *CPULimits
+		cpuNumFromQuota bool
+		wantCPUNum      int
+	}{
+		{"scope quota", "400000 100000", nil, true, 2},
+		{
+			name:            "temporary startup quota",
+			scopeCPUMax:     "800000 100000",
+			limits:          &CPULimits{App: specs.LinuxCPU{Quota: new(int64(400000)), Period: new(uint64(100000))}},
+			cpuNumFromQuota: true,
+			wantCPUNum:      2,
+		},
+		{"cpuset CPU count", "400000 100000", nil, false, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(root, scope, "cpu.max"), []byte(tc.scopeCPUMax), 0644); err != nil {
+				t.Fatal(err)
+			}
+			num, quota, period, err := calculateCPUNum(cg.Cgroup, 8, tc.limits, tc.cpuNumFromQuota)
+			if err != nil || num != tc.wantCPUNum || quota != 400000 || period != 100000 {
+				t.Errorf("calculateCPUNum() = %d CPUs, %d/%d, %v, want %d CPUs, 400000/100000, nil", num, quota, period, err, tc.wantCPUNum)
+			}
+		})
+	}
+}
+
 func TestCalculateCPUNum(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
