@@ -135,8 +135,8 @@ type RestoreOpts struct {
 
 	// InitPtracePolicyOverride, if non-empty, overrides the checkpointed
 	// kernel's InitPtracePolicy during restore ("allow" or "deny-attach"). When
-	// empty, any explicit policy configured at sandbox creation applies;
-	// otherwise the checkpointed policy is preserved.
+	// empty, a stricter creation-time policy (such as "deny-attach") still
+	// applies, and otherwise the checkpointed policy is preserved.
 	InitPtracePolicyOverride string `json:"init_ptrace_policy_override,omitempty"`
 }
 

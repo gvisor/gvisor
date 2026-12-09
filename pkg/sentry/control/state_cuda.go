@@ -99,22 +99,14 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 func cudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath string, nvidiaDriverVersionMajor int) []*kernel.ThreadGroup {
 	var procs []*kernel.ThreadGroup
 	k.TaskSet().ForEachThreadGroup(func(tg *kernel.ThreadGroup, tgLeader *kernel.Task) {
-		found := false
 		// Note that it is possible for tasks in a thread group to have various FD
 		// tables (via clone(2) with CLONE_THREAD set and CLONE_FILES *not* set).
 		// However, we don't expect this to happen in practice for CUDA processes.
-		// So for efficiency, we just check the tgLeader's FD table, instead of
-		// iterating over all tasks' FD tables in all thread groups.
-		tgLeader.WithMuLocked(func(t *kernel.Task) {
-			if fdt := t.FDTable(); fdt != nil {
-				fdt.ForEach(sctx, func(_ int32, file *vfs.FileDescription, _ kernel.FDFlags) bool {
-					if _, ok := file.Impl().(nvproxy.NvidiaDeviceFD); ok {
-						found = true
-						return false
-					}
-					return true
-				})
-			}
+		// So for efficiency, we check the tgLeader's FD table first, falling back
+		// to a live sibling only if the leader has already exited.
+		found := threadGroupHasFDLocked(sctx, tg, tgLeader, func(file *vfs.FileDescription) bool {
+			_, ok := file.Impl().(nvproxy.NvidiaDeviceFD)
+			return ok
 		})
 		if found {
 			procs = append(procs, tg)
