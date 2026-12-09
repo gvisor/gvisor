@@ -1,5 +1,6 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex")
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -33,3 +34,5 @@ go_test(
     srcs = ["gomaxprocs_test.go"],
     embed = [":gomaxprocs"],
 )
+
+starlark_sources()

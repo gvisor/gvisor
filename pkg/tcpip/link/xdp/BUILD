@@ -1,5 +1,6 @@
 load("//pkg/sync/locking:locking.bzl", "declare_rwmutex")
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -41,3 +42,5 @@ go_test(
     embed = [":xdp"],
     deps = ["//pkg/tcpip"],
 )
+
+starlark_sources()

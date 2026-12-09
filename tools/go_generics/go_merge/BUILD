@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_binary", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -30,3 +31,5 @@ glaze_ignore = [
     "main.go",
     "main_test.go",
 ]
+
+starlark_sources()

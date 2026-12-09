@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
@@ -38,3 +39,5 @@ go_library(
         "//pkg/waiter",
     ],
 )
+
+starlark_sources()

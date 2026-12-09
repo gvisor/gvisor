@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_binary", "pkg_tar")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -36,3 +37,5 @@ pkg_tar(
         "//visibility:public",
     ],
 )
+
+starlark_sources()

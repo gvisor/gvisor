@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -22,3 +23,5 @@ go_test(
         "//test/tpu/vllm",
     ],
 )
+
+starlark_sources()

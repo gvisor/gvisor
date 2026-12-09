@@ -58,6 +58,8 @@ class LintTest(unittest.TestCase):
         f'echo "$*" >> "{self.bazel_log}"\n'
         'case " $* " in\n'
         f'  *" info "*) echo "{self.execroot}" ;;\n'
+        '  *" test "*"//tools/format:starlark_format_test "*)\n'
+        f'    exec "{self.execroot}/buildifier" ;;\n'
         '  *" cquery "*)\n'
         '    case "$*" in\n'
         '      *"@buildifier_prebuilt//:buildifier"*) echo "buildifier buildifier" ;;\n'

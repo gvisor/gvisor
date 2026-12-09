@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "cc_binary", "go_binary", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -57,3 +58,5 @@ go_binary(
         "//tools/nvidia_driver_differ/parser",
     ],
 )
+
+starlark_sources()

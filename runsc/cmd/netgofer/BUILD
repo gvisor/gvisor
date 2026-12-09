@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_binary")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -32,3 +33,5 @@ go_binary(
         "//runsc/gvisorbinaries",
     ],
 )
+
+starlark_sources()

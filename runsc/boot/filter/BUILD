@@ -1,6 +1,7 @@
 load("//pkg/seccomp/precompiledseccomp:defs.bzl", "precompiled_seccomp_rules")
 load("//test/secbench:defs.bzl", "secbench_test")
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -66,3 +67,5 @@ go_test(
         "//test/secfuzz",
     ],
 )
+
+starlark_sources()

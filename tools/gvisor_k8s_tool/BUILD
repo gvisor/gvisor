@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_binary")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -14,3 +15,5 @@ go_binary(
         "@com_github_google_subcommands//:go_default_library",
     ],
 )
+
+starlark_sources()

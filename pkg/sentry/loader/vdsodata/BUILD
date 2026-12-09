@@ -1,5 +1,6 @@
 load("//tools:arch.bzl", "arch_genrule")
 load("//tools:defs.bzl", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -26,3 +27,5 @@ go_library(
     stateify = False,
     visibility = ["//pkg/sentry:internal"],
 )
+
+starlark_sources()

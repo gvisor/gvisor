@@ -1,3 +1,4 @@
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//website:defs.bzl", "doc")
 
 package(
@@ -168,3 +169,5 @@ doc(
     permalink = "/docs/user_guide/no_root_container/",
     weight = "95",
 )
+
+starlark_sources()

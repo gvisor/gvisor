@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "default_platform", "go_library", "go_test", "most_shards", "platforms")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -328,3 +329,5 @@ go_test(
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
+
+starlark_sources()

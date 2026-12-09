@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//tools/nogo:defs.bzl", "nogo_config", "nogo_test", "nogo_test_args")
 
 package(
@@ -38,3 +39,5 @@ go_test(
     data = [":sanity_nogo"],
     deps = ["//runsc/flag"],
 )
+
+starlark_sources()
