@@ -191,12 +191,20 @@ type conn struct {
 	//
 	// +checklocks:stateMu
 	replySeen bool
+	// dying indicates that the connection is expired. Lookups skip the
+	// connection, and packets leave its state unchanged.
+	//
+	// +checklocks:stateMu
+	dying bool
 }
 
-// timedOut returns whether the connection timed out based on its state.
+// timedOut returns whether the connection is expired or is past its timeout.
 func (cn *conn) timedOut(now tcpip.MonotonicTime) bool {
 	cn.stateMu.RLock()
 	defer cn.stateMu.RUnlock()
+	if cn.dying {
+		return true
+	}
 	if cn.tcb.State() == tcpconntrack.ResultAlive {
 		// Use the same default as Linux, which doesn't delete
 		// established connections for 5(!) days.
@@ -214,6 +222,7 @@ func (cn *conn) expiresIn() time.Duration {
 	cn.stateMu.RLock()
 	state := cn.tcb.State()
 	lastUsed = cn.lastUsed
+	dying := cn.dying
 	cn.stateMu.RUnlock()
 	if state == tcpconntrack.ResultAlive {
 		timeout = establishedTimeout
@@ -222,7 +231,7 @@ func (cn *conn) expiresIn() time.Duration {
 	}
 	now := cn.ct.clock.NowMonotonic()
 	expires := timeout - now.Sub(lastUsed)
-	if expires < 0 {
+	if dying || expires < 0 {
 		return 0
 	}
 	return expires
@@ -232,6 +241,9 @@ func (cn *conn) expiresIn() time.Duration {
 func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
+	if cn.dying {
+		return
+	}
 
 	// Mark the connection as having been used recently so it isn't reaped.
 	cn.lastUsed = cn.ct.clock.NowMonotonic()
@@ -258,6 +270,30 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	} else {
 		cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
 	}
+}
+
+// reopensOnSYN reports whether a bare SYN in direction replyDir expires
+// this connection so that the SYN starts a new one, as Linux does when a SYN
+// arrives on a connection in TIME_WAIT or CLOSE.
+func (cn *conn) reopensOnSYN(replyDir bool) bool {
+	cn.stateMu.RLock()
+	defer cn.stateMu.RUnlock()
+	return cn.tcb.ReopensOnSYN(replyDir)
+}
+
+// expireIfReopensOnSYN expires the connection when a bare SYN in direction
+// replyDir reopens it, and reports whether it did. The predicate and the expiry
+// run under one lock, so no packet can change the TCB between them. An expired
+// connection is invisible to lookups and the reaper removes it. A packet that
+// already holds the connection keeps it, but does not renew the timeout.
+func (cn *conn) expireIfReopensOnSYN(replyDir bool) bool {
+	cn.stateMu.Lock()
+	defer cn.stateMu.Unlock()
+	if !cn.tcb.ReopensOnSYN(replyDir) {
+		return false
+	}
+	cn.dying = true
+	return true
 }
 
 type connTrackRNG interface {
@@ -493,6 +529,7 @@ func (ct *ConnTrack) init() {
 // match the contents of the packet.
 func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation bool) *tuple {
 	// Get or (maybe) create a connection.
+	created := false
 	t := func() *tuple {
 		var allowNewConn bool
 		tid, res := getTupleID(pkt)
@@ -540,8 +577,21 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		ct.mu.RUnlock()
 
 		now := ct.clock.NowMonotonic()
+
+		// A bare SYN may reopen a closed TCP connection. Compute it once so
+		// that the fast path keeps the read lock for every other packet.
+		reopenSYN := false
+		if pkt.TransportProtocolNumber == header.TCPProtocolNumber {
+			if tcpHeader := header.TCP(pkt.TransportHeader().Slice()); len(tcpHeader) >= header.TCPMinimumSize {
+				const flags = header.TCPFlagSyn | header.TCPFlagAck | header.TCPFlagRst | header.TCPFlagFin
+				reopenSYN = tcpHeader.Flags()&flags == header.TCPFlagSyn
+			}
+		}
+
 		if t := bkt.connForTID(tid, now); t != nil {
-			return t
+			if !reopenSYN || !t.conn.reopensOnSYN(t.reply) {
+				return t
+			}
 		}
 
 		if !allowNewConn {
@@ -552,9 +602,14 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		defer bkt.mu.Unlock()
 
 		// Make sure a connection wasn't added between when we last checked the
-		// bucket and acquired the bucket's write lock.
+		// bucket and acquired the bucket's write lock. The closed-state check,
+		// the retirement of the closed connection, and the insertion of the
+		// new connection all happen under this lock, so a concurrent packet of
+		// the retired flow cannot slip in between them.
 		if t := bkt.connForTIDRLocked(tid, now); t != nil {
-			return t
+			if !reopenSYN || !t.conn.expireIfReopensOnSYN(t.reply) {
+				return t
+			}
 		}
 
 		// This is the first packet we're seeing for the connection. Create an entry
@@ -568,6 +623,11 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		conn.original.conn = conn
 		conn.reply.conn = conn
 
+		// The first packet initializes the TCB, so it runs before the connection
+		// is published. A concurrent packet of the flow then cannot initialize
+		// the TCB from a packet other than this one.
+		conn.update(pkt, false /* reply */)
+
 		// For now, we only map an entry for the packet's original tuple as NAT may be
 		// performed on this connection. Until the packet goes through all the hooks
 		// and its final address/port is known, we cannot know what the response
@@ -579,9 +639,10 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		//
 		// See (*conn).finalize.
 		bkt.tuples.PushFront(&conn.original)
+		created = true
 		return &conn.original
 	}()
-	if t != nil {
+	if t != nil && !created {
 		t.conn.update(pkt, t.reply)
 	}
 	return t
