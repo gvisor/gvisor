@@ -31,11 +31,11 @@ const mtuTestNIC = tcpip.NICID(1)
 var (
 	mtuTestIPv6 = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFromSlice([]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), 128),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom16([16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), 128),
 	}
 	mtuTestIPv4 = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(tcpip.AddrFromSlice([]byte{10, 0, 0, 1}), 32),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 32),
 	}
 )
 
@@ -63,8 +63,8 @@ func newMTUTestStackWithBounds(t *testing.T, mtu, minMTU, maxMTU uint32) *stack.
 }
 
 // ipv6Addresses returns the permanent IPv6 unicast addresses of the test NIC.
-func ipv6Addresses(s *stack.Stack) []tcpip.Address {
-	var got []tcpip.Address
+func ipv6Addresses(s *stack.Stack) []netip.Addr {
+	var got []netip.Addr
 	for _, a := range s.AllAddresses()[mtuTestNIC] {
 		if a.Protocol == ipv6.ProtocolNumber && header.IsV6UnicastAddress(a.AddressWithPrefix.Addr()) {
 			got = append(got, a.AddressWithPrefix.Addr())
@@ -73,7 +73,7 @@ func ipv6Addresses(s *stack.Stack) []tcpip.Address {
 	return got
 }
 
-func hasLinkLocal(addrs []tcpip.Address) bool {
+func hasLinkLocal(addrs []netip.Addr) bool {
 	for _, a := range addrs {
 		if header.IsV6LinkLocalUnicastAddress(a) {
 			return true
