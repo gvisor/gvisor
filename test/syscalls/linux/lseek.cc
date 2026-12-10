@@ -228,12 +228,7 @@ TEST(LseekTest, SeekDataAndSeekHole) {
 
 void VerifySparseSeekDataAndSeekHole(int fd) {
   const off_t kMaxOff = std::numeric_limits<off_t>::max();
-  struct stat st;
-
   // Empty file: all SEEK_DATA / SEEK_HOLE calls fail with ENXIO.
-  ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
-  SKIP_IF(!IsRunningOnGvisor() &&
-          st.st_blksize != static_cast<blksize_t>(kPageSize));
   EXPECT_THAT(lseek(fd, 0, SEEK_DATA), SyscallFailsWithErrno(ENXIO));
   EXPECT_THAT(lseek(fd, 0, SEEK_HOLE), SyscallFailsWithErrno(ENXIO));
   EXPECT_THAT(lseek(fd, -1, SEEK_DATA), SyscallFailsWithErrno(ENXIO));
@@ -276,6 +271,10 @@ void VerifySparseSeekDataAndSeekHole(int fd) {
   //   [4p, 5p)  data
   //   [5p, 6p)  hole
   ASSERT_THAT(ftruncate(fd, 6 * kPageSize), SyscallSucceeds());
+  struct stat st;
+  ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
+  SKIP_IF(!IsRunningOnGvisor() &&
+          st.st_blksize != static_cast<blksize_t>(kPageSize));
   const char kA = 'A';
   const char kB = 'B';
   ASSERT_THAT(pwrite(fd, &kA, 1, kPageSize), SyscallSucceedsWithValue(1));
@@ -357,6 +356,36 @@ void VerifySparseSeekDataAndSeekHole(int fd) {
   ASSERT_THAT(ftruncate(fd, 2 * kPageSize), SyscallSucceeds());
   EXPECT_THAT(lseek(fd, 0, SEEK_DATA), SyscallFailsWithErrno(ENXIO));
   EXPECT_THAT(lseek(fd, 0, SEEK_HOLE), SyscallSucceedsWithValue(0));
+
+  // Unaligned EOF inside a never-written hole page.
+  const off_t unaligned_hole_eof = 3 * kPageSize + 100;
+  ASSERT_THAT(ftruncate(fd, unaligned_hole_eof), SyscallSucceeds());
+  ASSERT_THAT(pwrite(fd, &kA, 1, kPageSize), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(lseek(fd, 3 * kPageSize + 50, SEEK_HOLE),
+              SyscallSucceedsWithValue(3 * kPageSize + 50));
+  EXPECT_THAT(lseek(fd, 3 * kPageSize + 50, SEEK_DATA),
+              SyscallFailsWithErrno(ENXIO));
+  EXPECT_THAT(lseek(fd, unaligned_hole_eof, SEEK_HOLE),
+              SyscallFailsWithErrno(ENXIO));
+  EXPECT_THAT(lseek(fd, unaligned_hole_eof, SEEK_DATA),
+              SyscallFailsWithErrno(ENXIO));
+
+  // Data running up to a page-aligned EOF: EOF itself counts as a hole.
+  ASSERT_THAT(ftruncate(fd, 0), SyscallSucceeds());
+  ASSERT_THAT(ftruncate(fd, 3 * kPageSize), SyscallSucceeds());
+  ASSERT_THAT(pwrite(fd, &kA, 1, 2 * kPageSize), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(lseek(fd, 2 * kPageSize, SEEK_HOLE),
+              SyscallSucceedsWithValue(3 * kPageSize));
+  EXPECT_THAT(lseek(fd, 3 * kPageSize - 1, SEEK_HOLE),
+              SyscallSucceedsWithValue(3 * kPageSize));
+  EXPECT_THAT(lseek(fd, 3 * kPageSize, SEEK_HOLE),
+              SyscallFailsWithErrno(ENXIO));
+  EXPECT_THAT(lseek(fd, 2 * kPageSize, SEEK_DATA),
+              SyscallSucceedsWithValue(2 * kPageSize));
+  EXPECT_THAT(lseek(fd, 3 * kPageSize - 1, SEEK_DATA),
+              SyscallSucceedsWithValue(3 * kPageSize - 1));
+  EXPECT_THAT(lseek(fd, 3 * kPageSize, SEEK_DATA),
+              SyscallFailsWithErrno(ENXIO));
 }
 
 TEST(LseekTest, SeekDataAndSeekHoleTmpfs) {
@@ -384,11 +413,11 @@ TEST(LseekTest, SeekDataAndSeekHoleWriteOnlyFD) {
 
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_WRONLY));
+  ASSERT_THAT(ftruncate(fd.get(), 4 * kPageSize), SyscallSucceeds());
   struct stat st;
   ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
   SKIP_IF(!IsRunningOnGvisor() &&
           st.st_blksize != static_cast<blksize_t>(kPageSize));
-  ASSERT_THAT(ftruncate(fd.get(), 4 * kPageSize), SyscallSucceeds());
   const char kX = 'X';
   ASSERT_THAT(pwrite(fd.get(), &kX, 1, 2 * kPageSize),
               SyscallSucceedsWithValue(1));
@@ -411,12 +440,11 @@ TEST(LseekTest, SeekDataAndSeekHoleFallocateTmpfs) {
 
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDWR));
+  ASSERT_THAT(ftruncate(fd.get(), 16 * kPageSize), SyscallSucceeds());
   struct stat st;
   ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
   SKIP_IF(!IsRunningOnGvisor() &&
           st.st_blksize != static_cast<blksize_t>(kPageSize));
-
-  ASSERT_THAT(ftruncate(fd.get(), 16 * kPageSize), SyscallSucceeds());
   ASSERT_THAT(RetryEINTR(fallocate)(fd.get(), 0, 4 * kPageSize, 4 * kPageSize),
               SyscallSucceeds());
 
@@ -465,13 +493,12 @@ TEST(LseekTest, SeekDataAndSeekHoleMmapFaultTmpfs) {
 
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDWR));
+  const off_t kFileSize = 64 * kPageSize;
+  ASSERT_THAT(ftruncate(fd.get(), kFileSize), SyscallSucceeds());
   struct stat st;
   ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
   SKIP_IF(!IsRunningOnGvisor() &&
           st.st_blksize != static_cast<blksize_t>(kPageSize));
-
-  const off_t kFileSize = 64 * kPageSize;
-  ASSERT_THAT(ftruncate(fd.get(), kFileSize), SyscallSucceeds());
 
   const Mapping m = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
       nullptr, kFileSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
