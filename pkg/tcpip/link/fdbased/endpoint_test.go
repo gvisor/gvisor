@@ -597,6 +597,68 @@ func TestIovecBufferSkipVnetHdr(t *testing.T) {
 	}
 }
 
+func TestIovecBufferReleaseTwice(t *testing.T) {
+	b := newIovecBuffer(BufConfig, false /* skipsVnetHdr */)
+	b.nextIovecs()
+	b.release()
+	b.release()
+}
+
+func TestRecvMMsgDispatchAfterRelease(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatalf("Socketpair = %v", err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	ethHdr := []byte{
+		1, 2, 3, 4, 5, 60,
+		1, 2, 3, 4, 5, 61,
+		8, 0,
+	}
+	netHdr := []byte{0x40, 0, 0, 0}
+	frame := append(append([]byte(nil), ethHdr...), netHdr...)
+	sink := &fakeNetworkDispatcher{}
+	d, err := newRecvMMsgDispatcher(fds[0], &endpoint{
+		addr:       tcpip.LinkAddress(ethHdr[:header.EthernetAddressSize]),
+		hdrSize:    len(ethHdr),
+		dispatcher: sink,
+	}, &Options{ProcessorsPerChannel: 1})
+	if err != nil {
+		t.Fatalf("newRecvMMsgDispatcher = %v", err)
+	}
+	defer d.release()
+	defer func() {
+		for _, pkt := range sink.pkts {
+			pkt.DecRef()
+		}
+	}()
+
+	// The first dispatch sends 1 packet, filling up one message header.
+	// The second dispatch sends 2 packets, filling up two message headers.
+	// With a proper release, 3 packets should be received.
+	for _, n := range []int{1, 2} {
+		for i := 0; i < n; i++ {
+			if err := unix.Sendmsg(fds[1], frame, nil, nil, 0); err != nil {
+				t.Fatalf("Sendmsg = %v", err)
+			}
+		}
+		if ok, err := d.dispatch(); !ok || err != nil {
+			t.Fatalf("d.dispatch() = %v, %v", ok, err)
+		}
+		d.release()
+	}
+
+	if got, want := len(sink.pkts), 3; got != want {
+		t.Fatalf("len(sink.pkts) = %d, want %d", got, want)
+	}
+	for i, pkt := range sink.pkts {
+		if got, want := pkt.Data().Size(), len(netHdr); got != want {
+			t.Errorf("sink.pkts[%d].Data().Size() = %d, want %d", i, got, want)
+		}
+	}
+}
+
 // fakeNetworkDispatcher delivers packets to pkts.
 type fakeNetworkDispatcher struct {
 	pkts []*stack.PacketBuffer
@@ -847,6 +909,156 @@ func TestIovecBufferRetainsPackets(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// chanDispatcher delivers each packet to a channel.
+type chanDispatcher struct {
+	ch chan *stack.PacketBuffer
+}
+
+func (d *chanDispatcher) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	d.ch <- pkt.Clone()
+}
+
+func (d *chanDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
+
+// TestRecvMMsgPeerClose verifies that the RecvMMsg dispatcher delivers
+// queued packets and stops when the peer of a SOCK_SEQPACKET socket closes.
+func TestRecvMMsgPeerClose(t *testing.T) {
+	for _, closeBeforeAttach := range []bool{true, false} {
+		t.Run(fmt.Sprintf("closeBeforeAttach=%t", closeBeforeAttach), func(t *testing.T) {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("Socketpair = %v", err)
+			}
+			defer unix.Close(fds[0])
+			peerClosed := false
+			closePeer := func() {
+				if !peerClosed {
+					peerClosed = true
+					_ = unix.Close(fds[1])
+				}
+			}
+			defer closePeer()
+
+			closed := make(chan tcpip.Error, 1)
+			ep, err := New(&Options{
+				FDs:                  []int{fds[0]},
+				MTU:                  mtu,
+				PacketDispatchMode:   RecvMMsg,
+				ProcessorsPerChannel: 1,
+				ClosedFunc:           func(err tcpip.Error) { closed <- err },
+			})
+			if err != nil {
+				t.Fatalf("New = %v", err)
+			}
+			// Attach(nil) stops and waits for the dispatch goroutine before
+			// Close releases the stop eventfd and before fds[0] is closed.
+			defer func() {
+				ep.Attach(nil)
+				ep.Close()
+			}()
+
+			// Queue two IPv4 packets before closing the peer.
+			const numPkts = 2
+			pkt := make([]byte, 40)
+			pkt[0] = 0x45
+			for i := 0; i < numPkts; i++ {
+				if _, err := unix.Write(fds[1], pkt); err != nil {
+					t.Fatalf("Write(%d) = %v", i, err)
+				}
+			}
+			if closeBeforeAttach {
+				closePeer()
+			}
+			sink := &chanDispatcher{ch: make(chan *stack.PacketBuffer, 10)}
+			ep.Attach(sink)
+
+			for i := 0; i < numPkts; i++ {
+				select {
+				case got := <-sink.ch:
+					if got.Size() != len(pkt) {
+						t.Errorf("packet %d: delivered size = %d, want %d", i, got.Size(), len(pkt))
+					}
+					got.DecRef()
+				case <-time.After(10 * time.Second):
+					t.Fatalf("timed out waiting for packet %d sent before the peer closed", i)
+				}
+			}
+			if !closeBeforeAttach {
+				closePeer()
+			}
+
+			select {
+			case err := <-closed:
+				switch err.(type) {
+				case *tcpip.ErrClosedForReceive, *tcpip.ErrConnectionReset:
+				default:
+					t.Errorf("ClosedFunc got %v, want ErrClosedForReceive or ErrConnectionReset", err)
+				}
+				// When the peer closes before Attach, recvmmsg returns the
+				// queued packets followed by zero-length messages. The
+				// dispatcher then stops with ErrClosedForReceive and does not
+				// reach ppoll.
+				if _, ok := err.(*tcpip.ErrClosedForReceive); closeBeforeAttach && !ok {
+					t.Errorf("ClosedFunc got %v, want ErrClosedForReceive", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("dispatcher did not stop after the peer closed")
+			}
+		})
+	}
+}
+
+// TestRecvMMsgEmptyDatagram verifies that the RecvMMsg dispatcher drops a
+// zero-length datagram on a SOCK_DGRAM socket and keeps reading. The empty
+// datagram is sent first so that it is the first message recvmmsg returns.
+func TestRecvMMsgEmptyDatagram(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair = %v", err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+
+	closed := make(chan tcpip.Error, 1)
+	ep, err := New(&Options{
+		FDs:                  []int{fds[0]},
+		MTU:                  mtu,
+		PacketDispatchMode:   RecvMMsg,
+		ProcessorsPerChannel: 1,
+		ClosedFunc:           func(err tcpip.Error) { closed <- err },
+	})
+	if err != nil {
+		t.Fatalf("New = %v", err)
+	}
+	sink := &chanDispatcher{ch: make(chan *stack.PacketBuffer, 10)}
+	ep.Attach(sink)
+	defer func() {
+		ep.Attach(nil)
+		ep.Close()
+	}()
+
+	if err := unix.Sendto(fds[1], nil, 0, nil); err != nil {
+		t.Fatalf("Sendto(empty datagram) = %v", err)
+	}
+	pkt := make([]byte, 40)
+	pkt[0] = 0x45
+	if _, err := unix.Write(fds[1], pkt); err != nil {
+		t.Fatalf("Write = %v", err)
+	}
+
+	select {
+	case got := <-sink.ch:
+		if got.Size() != len(pkt) {
+			t.Errorf("delivered size = %d, want %d", got.Size(), len(pkt))
+		}
+		got.DecRef()
+	case err := <-closed:
+		t.Fatalf("dispatcher stopped with %v after an empty datagram", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the packet sent after an empty datagram")
 	}
 }
 

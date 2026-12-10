@@ -443,7 +443,24 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		args = append(args, "-net-raw")
 	}
 	if *overlay {
-		args = append(args, "-overlay2=all:dir=/tmp")
+		// Writable backing files on the gofer's root mount can prevent its
+		// read-only remount. Keep them on the test scratch mount.
+		dir := testutil.TmpDir()
+		if strings.ContainsAny(dir, ":,") {
+			// The overlay2 flag reserves ':' and ','. Give scratch a path
+			// that the flag can represent without changing the backing mount.
+			aliasDir, err := os.MkdirTemp("/tmp", "overlay-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(aliasDir)
+			alias := filepath.Join(aliasDir, "scratch")
+			if err := os.Symlink(dir, alias); err != nil {
+				return err
+			}
+			dir = alias
+		}
+		args = append(args, "-overlay2=all:dir="+dir)
 	} else {
 		args = append(args, "-overlay2=none")
 	}
@@ -860,6 +877,7 @@ func isWarning(line string) bool {
 
 	// Caused by properties of the host that runsc doesn't necessarily control.
 	case strings.Contains(line, "Host limit is lower than recommended"):
+	case strings.Contains(line, "Cannot seal the code and the read-only data of the Sentry"):
 
 	// TODO(gvisor.dev/issue/13542): Disabling arm64 PAC fails and generates a warning on kernels
 	// before 5.13.
@@ -964,7 +982,7 @@ func setupHostFifoTree(spec *specs.Spec) (cleanup func(), err error) {
 
 	// Individual attach points for each pipe to test mounts that attach
 	// directly to the pipe.
-	for _, name := range []string{"in", "out"} {
+	for _, name := range []string{"in", "out", "idle"} {
 		spec.Mounts = append(spec.Mounts, specs.Mount{
 			Destination: filepath.Join("/tmp/pipes-attach", name),
 			Source:      filepath.Join(fifoDir, name),

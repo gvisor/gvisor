@@ -36,6 +36,7 @@ import (
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/cleanup"
@@ -255,14 +256,19 @@ type Sandbox struct {
 	// will have it as a child process.
 	child bool `nojson:"true"`
 
-	// netgoferMu protects NetgoferPid, netgoferIsChild, and netgoferStopped.
+	// netgoferMu protects the child and reaper state associated with
+	// NetgoferPid. The PID alone can be read atomically.
 	netgoferMu sync.Mutex `nojson:"true"`
 
 	// netgoferIsChild is set if the netgofer process is a child of the current process.
+	//
+	// +checklocks:netgoferMu
 	netgoferIsChild bool `nojson:"true"`
 
 	// netgoferStopped is closed when a child netgofer process has been reaped by
 	// reapNetgoferBackground.
+	//
+	// +checklocks:netgoferMu
 	netgoferStopped chan struct{} `nojson:"true"`
 
 	// statusMu protects status and statusUnknown.
@@ -1154,6 +1160,10 @@ func sentryGODEBUG(conf *config.Config) []string {
 	// of the process to keep GOMAXPROCS in sync with the limit. The sentry
 	// sets GOMAXPROCS itself, so do not hold a host FD that it does not need.
 	godebug := []string{"containermaxprocs=0"}
+	// Make the Go runtime release unused heap memory to the host with
+	// madvise(MADV_FREE) instead of madvise(MADV_DONTNEED). This allows
+	// us to tighten the seccomp filters by blocking MADV_DONTNEED entirely.
+	godebug = append(godebug, "madvdontneed=0")
 	// TODO(b/151157106): syscall tests fail by timeout if asyncpreemptoff
 	// isn't set.
 	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
@@ -2910,6 +2920,15 @@ func (s *Sandbox) maybeStartCheckpointGoferAndGetSocket(conf *config.Config, cg 
 	return clientSockFile, nil
 }
 
+// checkDirectCheckpoint returns an error if a sandbox with `conf` refuses
+// checkpoint writes with `O_DIRECT`.
+func checkDirectCheckpoint(conf *config.Config) error {
+	if conf.Checkpointable != config.CheckpointableDirectIO {
+		return errors.New("the direct checkpoint annotation needs the --checkpointable=directio flag")
+	}
+	return nil
+}
+
 func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerSave(conf *config.Config, args *Args, cmd *exec.Cmd, donations *donation.Agency) error {
 	path, err := sentryapi.GetAnnotationCheckpointPath(conf, args.Spec)
 	if err != nil {
@@ -2935,6 +2954,11 @@ func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerSave(conf *confi
 		cmd.Args = append(cmd.Args, "-save-checkpoint-gofer")
 		log.Infof("Enabling workload-trigger saving to GCS via checkpoint gofer")
 	} else {
+		if direct && comp == statefile.CompressionLevelNone {
+			if err := checkDirectCheckpoint(conf); err != nil {
+				return err
+			}
+		}
 		files, err := createSaveFiles(path, direct, comp)
 		if err != nil {
 			return fmt.Errorf("failed to create auto save files: %w", err)
@@ -2971,7 +2995,13 @@ func (s *Sandbox) maybeConfigureSandboxProcessForWorkloadTriggerFSSave(conf *con
 		cmd.Args = append(cmd.Args, "-fs-save-checkpoint-gofer")
 		log.Infof("Enabling workload-trigger filesystem checkpoint saving to GCS via checkpoint gofer")
 	} else {
-		files, err := createFSCheckpointBundlesLocalFiles(path, bundles, sentryapi.GetAnnotationFSCheckpointDirect(args.Spec))
+		direct := sentryapi.GetAnnotationFSCheckpointDirect(args.Spec)
+		if direct {
+			if err := checkDirectCheckpoint(conf); err != nil {
+				return err
+			}
+		}
+		files, err := createFSCheckpointBundlesLocalFiles(path, bundles, direct)
 		if err != nil {
 			return fmt.Errorf("failed to create auto fs save files: %w", err)
 		}
@@ -3647,14 +3677,25 @@ func setCloExeOnAllFDs() error {
 	return nil
 }
 
-var setCloseExecOnce sync.Once
+var setCloExeOnAllFDsState struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	done bool
+}
 
 // SetCloExeOnAllFDs sets CLOEXEC on all FDs in /proc/self/fd. This avoids
 // leaking inherited FDs from the parent (caller) to subprocesses created.
-func SetCloExeOnAllFDs() (retErr error) {
-	// Sufficient to do this only once per runsc invocation. Avoid double work.
-	setCloseExecOnce.Do(func() { retErr = setCloExeOnAllFDs() })
-	return
+func SetCloExeOnAllFDs() error {
+	setCloExeOnAllFDsState.mu.Lock()
+	defer setCloExeOnAllFDsState.mu.Unlock()
+	if setCloExeOnAllFDsState.done {
+		return nil
+	}
+	if err := setCloExeOnAllFDs(); err != nil {
+		return err
+	}
+	setCloExeOnAllFDsState.done = true
+	return nil
 }
 
 // GetNetworkConfig returns the network links and routes config applied during

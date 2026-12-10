@@ -77,6 +77,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack" // Top-level inet provider.
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
 	_ "gvisor.dev/gvisor/pkg/sentry/socket/unix"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/uniqueid"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -280,7 +281,7 @@ type Loader struct {
 	freeOSMemory func()
 
 	// eventMu excludes gofer monitor operations from kernel replacement during
-	// restore. It is acquired before saveMu and mu.
+	// restore. It is acquired before mu.
 	eventMu sync.RWMutex
 
 	// saveMu serializes save operations. Saves can be requested concurrently:
@@ -829,6 +830,7 @@ func New(args Args) (*Loader, error) {
 		gofer.SetProcSelfFD(args.ProcSelfFD)
 	}
 	l.procSelfFD = args.ProcSelfFD
+	stateio.SetDirectWrites(args.Conf.Checkpointable == config.CheckpointableDirectIO)
 
 	for _, customFD := range args.PassFDs {
 		l.root.passFDs = append(l.root.passFDs, fdMapping{
@@ -1561,11 +1563,20 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
+		madvFree, err := filter.HostSupportsMadvFree()
+		if err != nil {
+			return err
+		}
+		if !madvFree {
+			log.Infof("SECURITY: Host kernel does not support MADV_FREE, falling back to MADV_DONTNEED")
+		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
+			NoMadvFree:            !madvFree,
+			CheckpointDirectIO:    l.root.conf.Checkpointable == config.CheckpointableDirectIO,
 			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
@@ -2110,56 +2121,14 @@ func (l *Loader) monitorGofer(cid string, goferFD int, monitorID uint64) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
-	for {
-		l.eventMu.RLock()
-		l.mu.Lock()
-		instance := l.processes[execID{cid: cid}]
-		if instance == nil || instance.goferMonitorID != monitorID {
-			l.mu.Unlock()
-			l.eventMu.RUnlock()
-			log.Debugf("Ignoring gofer disconnect for a replaced container %q", cid)
-			return false
-		}
-		tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
-		if tg == nil || !l.k.HasNonExitingContainerTasks(cid) {
-			l.mu.Unlock()
-			l.eventMu.RUnlock()
-			log.Debugf("Gofer disconnected for container %q without running tasks (%v)", cid, err)
-			return false
-		}
-		k := l.k
-		l.mu.Unlock()
-
-		// A guest checkpoint syscall may need l.mu before it can stop.
-		k.Pause()
-		if !l.mu.TryLock() {
-			k.Unpause()
-			l.eventMu.RUnlock()
-			if !l.waitForCurrentGoferMonitor(cid, monitorID) {
-				return false
-			}
-			continue
-		}
-		defer l.eventMu.RUnlock()
-		defer k.Unpause()
-		defer l.mu.Unlock()
-		return l.killContainerForGoferLocked(cid, monitorID) // +checklocksforce: l.mu.TryLock succeeded above.
-	}
-}
-
-// waitForCurrentGoferMonitor lets a lifecycle operation finish without pausing
-// tasks, and avoids retrying a monitor invalidated by that operation.
-//
-// +checklocksexclude:l.mu
-func (l *Loader) waitForCurrentGoferMonitor(cid string, monitorID uint64) bool {
+	l.eventMu.RLock()
+	defer l.eventMu.RUnlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	instance := l.processes[execID{cid: cid}]
-	return instance != nil && instance.goferMonitorID == monitorID
+	return l.killContainerForGoferLocked(cid, monitorID)
 }
 
 // killContainerForGoferLocked kills the tasks of the monitored container instance.
-// The kernel must be paused.
 //
 // +checklocks:l.mu
 func (l *Loader) killContainerForGoferLocked(cid string, monitorID uint64) bool {
@@ -2167,9 +2136,8 @@ func (l *Loader) killContainerForGoferLocked(cid string, monitorID uint64) bool 
 	if instance == nil || instance.goferMonitorID != monitorID {
 		return false
 	}
-	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
-	if tg == nil {
-		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+	if instance.tg == nil {
+		log.Debugf("Gofer socket disconnected for container %q, no running thread group; skipping SIGKILL", cid)
 		return false
 	}
 	if !l.k.HasNonExitingContainerTasks(cid) {
@@ -2787,15 +2755,12 @@ func (l *Loader) signalForegrondProcessGroup(cid string, tgid kernel.ThreadID, s
 // signalAllProcesses that belong to specified container. It's a noop if the
 // container hasn't started or has exited.
 func (l *Loader) signalAllProcesses(cid string, signo int32) error {
-	// Pause the kernel to prevent new processes from being created while
-	// the signal is delivered. This prevents process leaks when SIGKILL is
-	// sent to the entire container.
-	//
-	// TODO(gvisor.dev/issue/18121): Prevent racing forks without a sandbox-wide
-	// Kernel.Pause(), which can wedge if an exiting task is blocked in an
-	// uninterruptible FUSE flush against an in-sandbox FUSE server.
-	l.k.Pause()
-	defer l.k.Unpause()
+	// Avoid Kernel.Pause() here: pausing the whole sandbox can deadlock if a
+	// task is blocked in an uninterruptible syscall (e.g., a FUSE flush to an
+	// in-sandbox server). Fork safety for SIGKILL is enforced via TaskSet.mu
+	// (SendContainerSignal vs. TaskSet.newTask) and exec serialization via
+	// Kernel.extMu. Non-SIGKILL signals (e.g., SIGTERM, SIGSTOP) are
+	// best-effort against concurrent forks (gvisor.dev/issue/18360).
 	return l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})
 }
 
