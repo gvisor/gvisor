@@ -358,7 +358,7 @@ func (n *nic) enableLocked() tcpip.Error {
 // IPv6 can be stopped. A NIC without MTU bounds, and a loopback NIC, keep
 // IPv6 at every MTU.
 func (n *nic) ipv6Blocked(proto tcpip.NetworkProtocolNumber) bool {
-	if proto != header.IPv6ProtocolNumber || n.minMTU == 0 || n.IsLoopback() {
+	if proto != header.IPv6ProtocolNumber || (n.minMTU == 0 && n.maxMTU == 0) || n.IsLoopback() {
 		return false
 	}
 	return n.MTU() < header.IPv6MinimumMTU
@@ -372,7 +372,7 @@ func (n *nic) ipv6Blocked(proto tcpip.NetworkProtocolNumber) bool {
 // AutoGenLinkLocal. It returns the addresses and routes it removed. The
 // caller holds Stack.mu.
 func (n *nic) ipv6MTUChanged(oldMTU uint32) (removedAddresses []tcpip.ProtocolAddress, removedRoutes []tcpip.Route) {
-	if n.minMTU == 0 || n.IsLoopback() {
+	if (n.minMTU == 0 && n.maxMTU == 0) || n.IsLoopback() {
 		return nil, nil
 	}
 	wasBlocked := oldMTU < header.IPv6MinimumMTU

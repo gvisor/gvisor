@@ -418,6 +418,7 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			if nicInfo.MTU == mtu {
 				continue
 			}
+			wasIPv6Blocked := src.Stack.NICIPv6Blocked(id)
 			removed, err := src.Stack.SetNICMTU(id, mtu)
 			if err != nil {
 				return syserr.TranslateNetstackError(err)
@@ -431,6 +432,12 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			}
 			for _, addr := range removed.RemovedAddresses {
 				s.sendAddressEvent(removedCtx, id, makeInterfaceAddr(addr), false)
+			}
+			// A return from below the IPv6 minimum MTU on an up interface assigns its link-local address again.
+			if wasIPv6Blocked && nicInfo.Flags.Up {
+				if err := src.addrconfInitAutoAddrs(ctx, id); err != nil {
+					return err
+				}
 			}
 			changed = true
 		case linux.IFLA_TXQLEN:

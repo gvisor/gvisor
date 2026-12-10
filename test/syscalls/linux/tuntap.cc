@@ -553,6 +553,22 @@ TEST_F(TuntapTest, TapDownAndUpBelowMinimumMTU) {
   ASSERT_NO_ERRNO(set_mtu(kIPv6MinimumMTU));
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name)).mtu,
             kIPv6MinimumMTU);
+
+  // The interface is up, so raising the MTU must assign the IPv6
+  // link-local address derived from its MAC address again.
+  struct in6_addr link_local = {};
+  // EUI-64 of kMacA with the universal/local bit flipped.
+  ASSERT_EQ(inet_pton(AF_INET6, "fe80::a8aa:aaff:feaa:aaaa", &link_local), 1);
+  const std::string link_local_hex = IPv6AddrHex(link_local);
+  const auto addrs_after_raise = ASSERT_NO_ERRNO_AND_VALUE(
+      WaitForIfInet6Addresses(link.name, link_local_hex,
+                              /*expect_present=*/true));
+  EXPECT_TRUE(std::any_of(addrs_after_raise.begin(), addrs_after_raise.end(),
+                          [&link_local_hex](const IfInet6Address& addr) {
+                            return addr.addr_hex == link_local_hex;
+                          }))
+      << "link-local address " << link_local_hex << " not regenerated on "
+      << link.name;
 }
 
 TEST_F(TuntapTest, CreateInterfaceNoCap) {

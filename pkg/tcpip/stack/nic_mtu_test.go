@@ -44,12 +44,19 @@ var (
 // address, and it generates an IPv6 link-local address.
 func newMTUTestStack(t *testing.T, mtu uint32, minMTU uint32) *stack.Stack {
 	t.Helper()
+	return newMTUTestStackWithBounds(t, mtu, minMTU, 65535)
+}
+
+// newMTUTestStackWithBounds returns a stack with one NIC with the given MTU
+// bounds. See newMTUTestStack.
+func newMTUTestStackWithBounds(t *testing.T, mtu, minMTU, maxMTU uint32) *stack.Stack {
+	t.Helper()
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocolWithOptions(ipv6.Options{AutoGenLinkLocal: true})},
 	})
 	t.Cleanup(func() { s.Close() })
 	ep := channel.New(8, mtu, "\x02\x01\x02\x03\x04\x05")
-	if err := s.CreateNICWithOptions(mtuTestNIC, ep, stack.NICOptions{Name: "eth0", MinMTU: minMTU, MaxMTU: 65535}); err != nil {
+	if err := s.CreateNICWithOptions(mtuTestNIC, ep, stack.NICOptions{Name: "eth0", MinMTU: minMTU, MaxMTU: maxMTU}); err != nil {
 		t.Fatalf("CreateNICWithOptions: %v", err)
 	}
 	return s
@@ -158,7 +165,7 @@ func TestNICCreatedBelow1280HasNoIPv6(t *testing.T) {
 }
 
 func TestNICWithoutMTUBoundsKeepsIPv6AtALowMTU(t *testing.T) {
-	s := newMTUTestStack(t, 1500, 0)
+	s := newMTUTestStackWithBounds(t, 1500, 0, 0)
 	if err := s.EnableNIC(mtuTestNIC); err != nil {
 		t.Fatalf("EnableNIC: %v", err)
 	}
@@ -167,6 +174,39 @@ func TestNICWithoutMTUBoundsKeepsIPv6AtALowMTU(t *testing.T) {
 	}
 	if got := ipv6Addresses(s); !hasLinkLocal(got) {
 		t.Errorf("IPv6 addresses at MTU 1000 without bounds = %v, want the link-local address to stay", got)
+	}
+}
+
+func TestNICWithMaxMTUOnlyStopsIPv6BelowMinimum(t *testing.T) {
+	s := newMTUTestStackWithBounds(t, 1500, 0, 1500)
+	if err := s.EnableNIC(mtuTestNIC); err != nil {
+		t.Fatalf("EnableNIC: %v", err)
+	}
+	if got := ipv6Addresses(s); !hasLinkLocal(got) {
+		t.Fatalf("IPv6 addresses before the change = %v, want a link-local address", got)
+	}
+	if _, err := s.SetNICMTU(mtuTestNIC, header.IPv6MinimumMTU-1); err != nil {
+		t.Fatalf("SetNICMTU(1279): %v", err)
+	}
+	if got := ipv6Addresses(s); len(got) != 0 {
+		t.Errorf("IPv6 addresses at MTU 1279 = %v, want none", got)
+	}
+	if _, err := s.SetNICMTU(mtuTestNIC, header.IPv6MinimumMTU); err != nil {
+		t.Fatalf("SetNICMTU(1280): %v", err)
+	}
+	if got := ipv6Addresses(s); !hasLinkLocal(got) {
+		t.Errorf("IPv6 addresses at MTU 1280 = %v, want a link-local address", got)
+	}
+	if _, err := s.SetNICMTU(mtuTestNIC, 1501); err == nil {
+		t.Error("SetNICMTU(1501) succeeded, want *tcpip.ErrInvalidOptionValue")
+	} else if _, ok := err.(*tcpip.ErrInvalidOptionValue); !ok {
+		t.Errorf("SetNICMTU(1501) error = %T %v, want *tcpip.ErrInvalidOptionValue", err, err)
+	}
+	if got := s.NICInfo()[mtuTestNIC].MTU; got != header.IPv6MinimumMTU {
+		t.Errorf("NIC MTU after failed SetNICMTU(1501) = %d, want %d", got, header.IPv6MinimumMTU)
+	}
+	if got := ipv6Addresses(s); !hasLinkLocal(got) {
+		t.Errorf("IPv6 addresses after failed SetNICMTU(1501) = %v, want a link-local address", got)
 	}
 }
 
