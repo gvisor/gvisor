@@ -452,8 +452,12 @@ func (t *Task) exitChildrenLocked() {
 		// other tasks in the namespace are dead, except possibly for this
 		// thread group's leader (which can't be reaped until this task exits).
 	}
-	// This is correct even if newParent is nil (it ensures that children don't
-	// wait for a parent to reap them.)
+	if len(t.children) == 0 {
+		return
+	}
+	// Deliver all parent-death signals before reparenting so a sibling
+	// thread's SIGKILL or SIGCONT takes effect before orphan checks run,
+	// regardless of map iteration order.
 	for c := range t.children {
 		if sig := c.ParentDeathSignal(); sig != 0 {
 			siginfo := &linux.SignalInfo{
@@ -466,12 +470,39 @@ func (t *Task) exitChildrenLocked() {
 			c.sendSignalTimerLocked(siginfo, true /* group */, c.tg.signalForcedFrom(t), nil)
 			c.tg.signalHandlers.mu.Unlock()
 		}
+	}
+	// This is correct even if newParent is nil (it ensures that children don't
+	// wait for a parent to reap them). Batch multi-member orphaned groups so
+	// the session's PID namespace is scanned at most twice.
+	sessionExiting := t.tg.processGroup.session.isExitingLocked()
+	var firstOrphan *ProcessGroup
+	var orphans map[*ProcessGroup]bool
+	for c := range t.children {
 		// Children belong to t's locked TaskSet; checklocks cannot infer
 		// that relationship from membership in t.children.
-		c.reparentLocked(newParent) // +checklocksignore
-		if newParent != nil {
-			newParent.children[c] = struct{}{}
+		pg := c.reparentLocked(newParent) // +checklocksignore
+		if pg == nil || sessionExiting {
+			continue
 		}
+		if pg.refs.ReadRefs() == 1 {
+			if !t.tg.pidns.exiting {
+				c.tg.signalOrphanIfStoppedLocked()
+			}
+			continue
+		}
+		if firstOrphan == nil {
+			firstOrphan = pg
+			continue
+		}
+		if orphans == nil {
+			orphans = map[*ProcessGroup]bool{firstOrphan: false}
+		}
+		orphans[pg] = false
+	}
+	if orphans != nil {
+		t.tg.processGroup.session.handleOrphans(orphans)
+	} else if firstOrphan != nil {
+		firstOrphan.handleOrphan()
 	}
 }
 
@@ -541,12 +572,13 @@ func (tg *ThreadGroup) HasNonExitingTasks() bool {
 	return tg.anyNonExitingTaskLocked() != nil
 }
 
-// reparentLocked changes t's parent. The new parent may be nil.
+// reparentLocked changes t's parent and returns t's process group if the
+// reparent dropped its ancestor count to zero. The new parent may be nil.
 //
 // Preconditions: A nonnil parent belongs to t's TaskSet.
 //
 // +checklocks:t.tg.pidns.owner.mu
-func (t *Task) reparentLocked(parent *Task) {
+func (t *Task) reparentLocked(parent *Task) *ProcessGroup {
 	oldParent := t.parent
 	t.parent = parent
 	if oldParent != nil {
@@ -555,23 +587,38 @@ func (t *Task) reparentLocked(parent *Task) {
 	if parent != nil {
 		parent.children[t] = struct{}{}
 	}
-	// If a thread group leader's parent changes, reset the thread group's
-	// termination signal to SIGCHLD and re-check exit notification. (Compare
-	// kernel/exit.c:reparent_leader().)
+	// If a thread group leader's parent changes, update its process group
+	// ancestor accounting, reset the thread group's termination signal to
+	// SIGCHLD, and re-check exit notification.
 	if t != t.tg.leader {
-		return
+		return nil
 	}
 	if oldParent == nil && parent == nil {
-		return
+		return nil
 	}
 	if oldParent != nil && parent != nil && oldParent.tg == parent.tg {
-		return
+		return nil
+	}
+	var orphaned *ProcessGroup
+	if t.tg.liveTasks > 0 {
+		var oldParentPG *ProcessGroup
+		if oldParent != nil {
+			oldParentPG = oldParent.tg.processGroup
+		}
+		newParentPG := t.tg.parentPG()
+		if oldParentPG != newParentPG {
+			t.tg.processGroup.incAncestor(newParentPG)
+			if t.tg.processGroup.decAncestor(oldParentPG) {
+				orphaned = t.tg.processGroup
+			}
+		}
 	}
 	t.tg.terminationSignal = linux.SIGCHLD
 	if t.exitParentNotified && !t.exitParentAcked {
 		t.exitParentNotified = false
 		t.exitNotifyLocked(false)
 	}
+	return orphaned
 }
 
 // When a task exits, other tasks in the system, notably the task's parent and
@@ -683,6 +730,15 @@ func (*runExitNotify) execute(t *Task) taskRunState {
 	defer t.tg.pidns.owner.mu.Unlock()
 	t.advanceExitStateLocked(TaskExitInitiated, TaskExitZombie)
 	t.tg.liveTasks--
+	if t.tg.liveTasks == 0 {
+		// Every task in t.tg has already reparented its children in
+		// runExitMain. t.tg still holds a lifetime reference on its process
+		// group until reap, so skip the orphan scan when no other thread group
+		// shares it.
+		if pg := t.tg.processGroup; pg.decAncestor(t.tg.parentPG()) && pg.refs.ReadRefs() > 1 {
+			pg.handleOrphan()
+		}
+	}
 	// Check if this completes a sibling's execve.
 	if t.tg.execing != nil && t.tg.liveTasks == 1 {
 		// execing blocks the addition of new tasks to the thread group, so
@@ -840,7 +896,7 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 			}
 		} else if tc == 0 {
 			t.tg.pidWithinNS.Store(0)
-			t.tg.processGroup.decRefWithParent(t.tg.parentPG())
+			t.tg.processGroup.decRef()
 			t.notifyPIDFDsOnDeathLocked()
 		}
 		if t.parent != nil {

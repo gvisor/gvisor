@@ -77,6 +77,21 @@ func (s *Session) DecRef() {
 	})
 }
 
+// isExitingLocked reports whether s's PID namespace or any ancestor PID
+// namespace is exiting. Every thread group in s belongs to s.leader.pidns or a
+// descendant, so when this returns true all members are already exiting or
+// inactive.
+//
+// Preconditions: TaskSet.mu must be locked.
+func (s *Session) isExitingLocked() bool {
+	for ns := s.leader.pidns; ns != nil; ns = ns.parent {
+		if ns.exiting {
+			return true
+		}
+	}
+	return false
+}
+
 // ProcessGroup contains an originator threadgroup and a parent Session.
 //
 // +stateify savable
@@ -100,8 +115,9 @@ type ProcessGroup struct {
 	// The session is immutable.
 	session *Session
 
-	// ancestors is the number of thread groups in this process group whose
-	// parent is in a different process group in the same session.
+	// ancestors is the number of live thread groups (liveTasks > 0) in this
+	// process group whose parent is in a different process group in the same
+	// session.
 	//
 	// The name is derived from the fact that process groups where
 	// ancestors is zero are considered "orphans".
@@ -127,44 +143,44 @@ func (pg *ProcessGroup) IsOrphan() bool {
 	return pg.ancestors == 0
 }
 
-// incRefWithParent grabs a reference.
-//
-// This function is called when this ProcessGroup is being associated with some
-// new ThreadGroup, tg. parentPG is the ProcessGroup of tg's parent
-// ThreadGroup. If tg is init, then parentPG may be nil.
-//
-// Precondition: callers must hold TaskSet.mu for writing.
-func (pg *ProcessGroup) incRefWithParent(parentPG *ProcessGroup) {
-	// We acquire an "ancestor" reference in the case of a nil parent.
-	// This is because the process being associated is init, and init can
-	// never be orphaned (we count it as always having an ancestor).
-	if pg != parentPG && (parentPG == nil || pg.session == parentPG.session) {
-		pg.ancestors++
-	}
-
-	pg.refs.IncRef()
+func (pg *ProcessGroup) isAncestor(parentPG *ProcessGroup) bool {
+	return parentPG != nil && pg != parentPG && pg.session == parentPG.session
 }
 
-// decRefWithParent drops a reference.
+// incAncestor increments pg's ancestor count if parentPG is a different
+// process group in the same session.
 //
-// parentPG is per incRefWithParent.
-//
-// Precondition: callers must hold TaskSet.mu for writing.
-func (pg *ProcessGroup) decRefWithParent(parentPG *ProcessGroup) {
-	// POSIX signals a group's stopped members only when it becomes orphaned
-	// (compare kernel/exit.c:kill_orphaned_pgrp); a member leaving a group
-	// that was already orphaned must not signal it.
-	newlyOrphaned := false
-	// See incRefWithParent regarding parent == nil.
-	if pg != parentPG && (parentPG == nil || pg.session == parentPG.session) {
-		pg.ancestors--
-		newlyOrphaned = pg.ancestors == 0
+// Preconditions: TaskSet.mu must be locked for writing.
+func (pg *ProcessGroup) incAncestor(parentPG *ProcessGroup) {
+	if pg.isAncestor(parentPG) {
+		pg.ancestors++
 	}
+}
 
-	alive := true
+// decAncestor decrements pg's ancestor count if parentPG is a different
+// process group in the same session, and reports whether this call dropped the
+// count to zero.
+//
+// Preconditions: TaskSet.mu must be locked for writing.
+func (pg *ProcessGroup) decAncestor(parentPG *ProcessGroup) bool {
+	if !pg.isAncestor(parentPG) {
+		return false
+	}
+	if pg.ancestors == 0 {
+		panic("ProcessGroup.ancestors underflow")
+	}
+	pg.ancestors--
+	return pg.ancestors == 0
+}
+
+// decRef drops a lifetime reference without changing pg's ancestor count.
+//
+// Preconditions: TaskSet.mu must be locked for writing.
+func (pg *ProcessGroup) decRef() {
 	pg.refs.DecRef(func() {
-		alive = false // don't bother with handleOrphan.
-
+		if pg.ancestors != 0 {
+			panic("ProcessGroup destroyed with non-zero ancestors")
+		}
 		// Remove translations from the originator.
 		for ns := pg.originator.pidns; ns != nil; ns = ns.parent {
 			id := ns.pgids[pg]
@@ -176,9 +192,6 @@ func (pg *ProcessGroup) decRefWithParent(parentPG *ProcessGroup) {
 		pg.session.processGroups.Remove(pg)
 		pg.session.DecRef()
 	})
-	if alive && newlyOrphaned {
-		pg.handleOrphan()
-	}
 }
 
 // parentPG returns the parent process group.
@@ -191,45 +204,140 @@ func (tg *ThreadGroup) parentPG() *ProcessGroup {
 	return nil
 }
 
-// handleOrphan checks whether the process group is an orphan and has any
-// stopped jobs. If yes, then appropriate signals are delivered to each thread
-// group within the process group.
+// moveToProcessGroupLocked moves tg from its current process group to pg,
+// taking ownership of one lifetime reference on pg. It updates ancestor counts
+// only for live thread groups and does not deliver orphan signals.
 //
-// Precondition: callers must hold TaskSet.mu for writing.
+// Preconditions: tg.processGroup must be non-nil.
+//
+// +checklocks:tg.pidns.owner.mu
+func (tg *ThreadGroup) moveToProcessGroupLocked(pg *ProcessGroup) {
+	oldPG := tg.processGroup
+	tg.processGroup = pg
+	if tg.liveTasks > 0 {
+		parentPG := tg.parentPG()
+		pg.incAncestor(parentPG)
+		tg.forEachChildThreadGroupLocked(func(childTG *ThreadGroup) {
+			if childTG.liveTasks > 0 {
+				childTG.processGroup.incAncestor(pg)
+				_ = childTG.processGroup.decAncestor(oldPG)
+			}
+		})
+		_ = oldPG.decAncestor(parentPG)
+	}
+	oldPG.decRef()
+}
+
+// +checklocks:tg.signalHandlers.mu
+func (tg *ThreadGroup) sendOrphanSignalsLocked() {
+	if tg.exiting {
+		return
+	}
+	_ = tg.leader.sendSignalLocked(SignalInfoPriv(linux.SIGHUP), true /* group */)
+	_ = tg.leader.sendSignalLocked(SignalInfoPriv(linux.SIGCONT), true /* group */)
+}
+
+// signalOrphanIfStoppedLocked sends SIGHUP and SIGCONT to tg if it is active,
+// non-exiting, and group-stopped.
+//
+// Preconditions:
+//   - TaskSet.mu must be locked.
+//   - No signal mutex may be held.
+//
+// +checklocksexclude:tg.signalHandlers.mu
+func (tg *ThreadGroup) signalOrphanIfStoppedLocked() {
+	if tg.activeTasks == 0 {
+		return
+	}
+	tg.signalHandlers.mu.Lock()
+	if tg.groupStopComplete && !tg.exiting {
+		tg.sendOrphanSignalsLocked()
+	}
+	tg.signalHandlers.mu.Unlock()
+}
+
+// handleOrphan delivers SIGHUP and SIGCONT to each active, non-exiting thread
+// group in pg if pg has any active, non-exiting stopped member.
+//
+// Preconditions:
+//   - TaskSet.mu must be locked.
+//   - No signal mutex may be held.
+//   - pg.ancestors is zero.
 func (pg *ProcessGroup) handleOrphan() {
-	// Check if this process is an orphan.
-	if pg.ancestors != 0 {
+	if pg.session.isExitingLocked() {
 		return
 	}
 
-	// See if there are any stopped jobs.
+	tgids := pg.session.leader.pidns.tgids
 	hasStopped := false
-	pg.originator.pidns.owner.forEachThreadGroupLocked(func(tg *ThreadGroup, _ *Task) {
-		if tg.processGroup != pg {
-			return
+	for tg := range tgids {
+		// Skip thread groups with no active tasks: SIGKILL does not clear
+		// groupStopComplete, and exiting tasks no longer participate in group
+		// stops or signal handling.
+		if tg.processGroup != pg || tg.activeTasks == 0 {
+			continue
 		}
-		tg.signalHandlers.mu.NestedLock(signalHandlersLockTg)
-		if tg.groupStopComplete {
-			hasStopped = true
+		tg.signalHandlers.mu.Lock()
+		hasStopped = tg.groupStopComplete && !tg.exiting
+		tg.signalHandlers.mu.Unlock()
+		if hasStopped {
+			break
 		}
-		tg.signalHandlers.mu.NestedUnlock(signalHandlersLockTg)
-	})
+	}
 	if !hasStopped {
 		return
 	}
 
-	// Deliver appropriate signals to all thread groups.
-	pg.originator.pidns.owner.forEachThreadGroupLocked(func(tg *ThreadGroup, _ *Task) {
-		if tg.processGroup != pg {
-			return
+	for tg := range tgids {
+		if tg.processGroup != pg || tg.activeTasks == 0 {
+			continue
 		}
-		tg.signalHandlers.mu.NestedLock(signalHandlersLockTg)
-		leader := tg.leader
-		_ = leader.sendSignalLocked(SignalInfoPriv(linux.SIGHUP), true /* group */)
-		_ = leader.sendSignalLocked(SignalInfoPriv(linux.SIGCONT), true /* group */)
-		tg.signalHandlers.mu.NestedUnlock(signalHandlersLockTg)
-	})
+		tg.signalHandlers.mu.Lock()
+		tg.sendOrphanSignalsLocked()
+		tg.signalHandlers.mu.Unlock()
+	}
+}
 
+// handleOrphans delivers SIGHUP and SIGCONT to active, non-exiting members of
+// each process group in orphans that has an active, non-exiting stopped member.
+// It mutates orphans in place to record which groups are stopped.
+//
+// Preconditions:
+//   - TaskSet.mu must be locked.
+//   - No signal mutex may be held.
+//   - s.isExitingLocked() is false.
+//   - Every key in orphans belongs to s, has zero ancestors, and maps to false.
+func (s *Session) handleOrphans(orphans map[*ProcessGroup]bool) {
+	tgids := s.leader.pidns.tgids
+	stoppedGroups := 0
+	for tg := range tgids {
+		stopped, ok := orphans[tg.processGroup]
+		if !ok || stopped || tg.activeTasks == 0 {
+			continue
+		}
+		tg.signalHandlers.mu.Lock()
+		stopped = tg.groupStopComplete && !tg.exiting
+		tg.signalHandlers.mu.Unlock()
+		if stopped {
+			orphans[tg.processGroup] = true
+			stoppedGroups++
+			if stoppedGroups == len(orphans) {
+				break
+			}
+		}
+	}
+	if stoppedGroups == 0 {
+		return
+	}
+
+	for tg := range tgids {
+		if !orphans[tg.processGroup] || tg.activeTasks == 0 {
+			continue
+		}
+		tg.signalHandlers.mu.Lock()
+		tg.sendOrphanSignalsLocked()
+		tg.signalHandlers.mu.Unlock()
+	}
 }
 
 // Session returns the process group's session without taking a reference.
@@ -281,9 +389,7 @@ func (tg *ThreadGroup) CreateSession(ctx context.Context) (SessionID, error) {
 	sid, err := tg.createSession()
 	var oldTTY *TTY
 	if err == nil {
-		// tg.tty is protected by the signal mutex, which must not be held
-		// across createSession: it may orphan the old process group, and
-		// handleOrphan locks the signal mutex of each remaining member.
+		// Detach the controlling terminal under the signal mutex.
 		tg.signalHandlers.mu.Lock()
 		oldTTY = tg.tty
 		tg.tty = nil
@@ -350,28 +456,14 @@ func (tg *ThreadGroup) createSession() (SessionID, error) {
 
 	// Leave the current group, and assign the new one.
 	if tg.processGroup != nil {
-		oldParentPG := tg.parentPG()
-		tg.forEachChildThreadGroupLocked(func(childTG *ThreadGroup) {
-			childTG.processGroup.incRefWithParent(pg)
-			childTG.processGroup.decRefWithParent(oldParentPG)
-		})
-		// Reassign before decRef so tg isn't signaled as a member of the
-		// old group if it becomes orphaned.
-		oldPG := tg.processGroup
-		tg.processGroup = pg
-		oldPG.decRefWithParent(oldParentPG)
+		tg.moveToProcessGroupLocked(pg)
 	} else {
 		// The current process group may be nil only in the case of an
 		// unparented thread group (i.e. the init process). This would
 		// not normally occur, but we allow it for the convenience of
-		// CreateSession working from that point. There will be no
-		// child processes. We always say that the very first group
-		// created has ancestors (avoids checks elsewhere).
-		//
-		// Note that this mirrors the parent == nil logic in
-		// incRef/decRef/reparent, which counts nil as an ancestor.
+		// CreateSession working from that point. There will be no child
+		// processes.
 		tg.processGroup = pg
-		tg.processGroup.ancestors++
 	}
 
 	// Ensure a translation is added to all namespaces.
@@ -420,9 +512,6 @@ func (tg *ThreadGroup) CreateProcessGroup() error {
 	}
 
 	// Create a new ProcessGroup, belonging to the current Session.
-	//
-	// We manually adjust the ancestors if the parent is in the same
-	// session.
 	tg.processGroup.session.IncRef()
 	pg := ProcessGroup{
 		id:         ProcessGroupID(id),
@@ -430,22 +519,8 @@ func (tg *ThreadGroup) CreateProcessGroup() error {
 		session:    tg.processGroup.session,
 	}
 	pg.refs.InitRefs()
-
-	if tg.leader.parent != nil && tg.leader.parent.tg.processGroup.session == pg.session {
-		pg.ancestors++
-	}
-
-	// Assign the new process group; adjust children.
-	oldParentPG := tg.parentPG()
-	tg.forEachChildThreadGroupLocked(func(childTG *ThreadGroup) {
-		childTG.processGroup.incRefWithParent(&pg)
-		childTG.processGroup.decRefWithParent(oldParentPG)
-	})
-	tg.processGroup.decRefWithParent(oldParentPG)
-	tg.processGroup = &pg
-
-	// Add the new process group to the session.
 	pg.session.processGroups.PushBack(&pg)
+	tg.moveToProcessGroupLocked(&pg)
 
 	// Ensure this translation is added to all namespaces.
 	for ns := tg.pidns; ns != nil; ns = ns.parent {
@@ -462,8 +537,11 @@ func (tg *ThreadGroup) CreateProcessGroup() error {
 // This function will return EPERM if the ThreadGroup is a Session leader, the
 // Sessions are not the same or the group does not exist.
 func (tg *ThreadGroup) JoinProcessGroup(pidns *PIDNamespace, pgid ProcessGroupID) error {
-	pidns.owner.mu.Lock()
-	defer pidns.owner.mu.Unlock()
+	if pidns.owner != tg.pidns.owner {
+		return linuxerr.ESRCH
+	}
+	tg.pidns.owner.mu.Lock()
+	defer tg.pidns.owner.mu.Unlock()
 
 	// Check whether the process still exists or not.
 	if _, ok := pidns.tgids[tg]; !ok {
@@ -485,16 +563,13 @@ func (tg *ThreadGroup) JoinProcessGroup(pidns *PIDNamespace, pgid ProcessGroupID
 	if pg.session != tg.processGroup.session {
 		return linuxerr.EPERM
 	}
+	if pg == tg.processGroup {
+		return nil
+	}
 
 	// Join the group; adjust children.
-	parentPG := tg.parentPG()
-	pg.incRefWithParent(parentPG)
-	tg.forEachChildThreadGroupLocked(func(childTG *ThreadGroup) {
-		childTG.processGroup.incRefWithParent(pg)
-		childTG.processGroup.decRefWithParent(tg.processGroup)
-	})
-	tg.processGroup.decRefWithParent(parentPG)
-	tg.processGroup = pg
+	pg.refs.IncRef()
+	tg.moveToProcessGroupLocked(pg)
 
 	return nil
 }
