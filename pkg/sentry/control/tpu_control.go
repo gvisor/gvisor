@@ -54,16 +54,15 @@ func preSaveTPU(k *kernel.Kernel) error {
 	if len(tpuTasks) == 0 {
 		return nil
 	}
+	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tpuTasks); err != nil {
+		return fmt.Errorf("TPU checkpoint failed: %w", err)
+	}
 
-	var tasks []*kernel.Task
+	tasks := make([]*kernel.Task, 0, len(tpuTasks))
 	for _, info := range tpuTasks {
 		tasks = append(tasks, info.task)
 	}
 	k.AddStateToCheckpoint(tpuTasksStateKey, tasks)
-
-	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tpuTasks); err != nil {
-		return fmt.Errorf("TPU checkpoint failed: %w", err)
-	}
 	return nil
 }
 

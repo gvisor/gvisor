@@ -22,6 +22,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	pkgstate "gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/state/statefile"
@@ -85,11 +86,11 @@ func TestSaveGraphEngineOverride(t *testing.T) {
 				t.Fatalf("ConvertToStateSaveOpts() failed: %v", err)
 			}
 			defer saveOpts.Close()
-			if err := Save(k, w, saveOpts, &opts.ExecOpts); err != nil {
-				t.Fatalf("Save() failed: %v", err)
+			runHook := func(config *kernel.SaveRestoreExecConfig, mode SaveRestoreExecMode) error {
+				return SaveRestoreExec(k, config, mode)
 			}
-			if err := PostResume(k, nil /* timeline */); err != nil {
-				t.Fatalf("PostResume() failed: %v", err)
+			if _, err := Save(k, w, saveOpts, &opts.ExecOpts, runHook); err != nil {
+				t.Fatalf("Save() failed: %v", err)
 			}
 
 			if got := pkgstate.GraphEngineEnabled(); got != tc.processDefault {

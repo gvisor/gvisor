@@ -69,6 +69,12 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 	}
 	sctx := k.SupervisorContext()
 	cudaProcs := cudaProcs(sctx, k, o.CudaCheckpointPath, k.NvidiaDriverVersion.Major())
+	if len(cudaProcs) == 0 {
+		if wasPaused {
+			k.Pause()
+		}
+		return nil
+	}
 	// FIXME: b/456299722
 	for _, tg := range cudaProcs {
 		tg.SigsegvLock()

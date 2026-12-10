@@ -15,9 +15,27 @@
 package boot
 
 import (
+	"errors"
 	"math"
 	"testing"
+
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 )
+
+func TestCheckpointDoesNotReplaceRestoreNotification(t *testing.T) {
+	l := &Loader{k: &kernel.Kernel{}, state: atomicbitops.FromUint32(uint32(restoringHook))}
+	// Invalid output options would notify guest waiters if conversion happened
+	// before admission, obscuring the notification for this restore.
+	if err := l.save(&controlapi.SaveOpts{}); !errors.Is(err, linuxerr.EBUSY) {
+		t.Fatalf("checkpoint during a restore hook: got %v, want EBUSY", err)
+	}
+	if got := l.k.CheckpointGen().Count; got != 0 {
+		t.Errorf("checkpoint generation = %d, want 0", got)
+	}
+}
 
 func TestTSCOffsetFromSnapshot(t *testing.T) {
 	const (

@@ -61,7 +61,23 @@ const (
 // +checklocksexclude:l.mu
 // +checklocksexclude:l.k.fsSaveMu
 func (l *Loader) FSSave() error {
+	if !l.fsSaveGuestMu.TryLock() {
+		return linuxerr.EBUSY
+	}
+	defer l.fsSaveGuestMu.Unlock()
+	l.fsSaveMu.RLock()
+	defer l.fsSaveMu.RUnlock()
+	// A guest woken by restore completion must also see the ready state.
 	l.mu.Lock()
+	if l.currentState().blocksFSSave() {
+		l.mu.Unlock()
+		return linuxerr.EBUSY
+	}
+	// A queued save can wake after a full checkpoint has stopped the sandbox.
+	if l.k.TaskSet().IsExiting() {
+		l.mu.Unlock()
+		return linuxerr.ESRCH
+	}
 	fsSaveFDs := l.fsSaveFDs
 	l.fsSaveFDs = nil
 	useCheckpointGofer := l.fsSaveCheckpointGofer
