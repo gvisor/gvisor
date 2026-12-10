@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -33,6 +34,11 @@ func (d *dentry) afterLoad(goContext.Context) {
 	if d.refs.Load() != -1 {
 		refs.Register(d)
 		d.fs.restoredDentries = append(d.fs.restoredDentries, d)
+	}
+	// Re-validate layer mmap compatibility on the first post-restore mmap in
+	// case restore changed whether the backing layer has a host FD.
+	if d.wrappedMappable != nil {
+		d.isMappable = atomicbitops.FromUint32(dentryMappableValidate)
 	}
 }
 

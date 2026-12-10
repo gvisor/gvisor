@@ -3934,7 +3934,7 @@ TEST(LandlockV1Test, OverlayMmapAfterCopyUpChecksCreatorDomainOnUpperFile) {
     void* after = mmap(nullptr, 4, PROT_READ, MAP_SHARED, ro, 0);
     bool new_map_leaks = after != MAP_FAILED && memcmp(after, "SEC!", 4) == 0;
     bool old_map_leaks = memcmp(before, "SEC!", 4) == 0;
-    if (read_leaks || new_map_leaks) {
+    if (read_leaks || new_map_leaks || old_map_leaks) {
       fprintf(stderr,
               "upper data exposed: read %d, new mapping %d, old mapping %d\n",
               read_leaks, new_map_leaks, old_map_leaks);
