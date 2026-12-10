@@ -2856,6 +2856,123 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
       SyscallSucceeds());
 }
 
+// SO_REUSEPORT set after bind and before listen applies to the listener's
+// demuxer registration. SO_REUSEADDR set before bind reserves the port with
+// TupleOnly, so a second listener that sets SO_REUSEADDR and SO_REUSEPORT may
+// bind the same port on the wildcard address and must also register.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ListeningReusePortSetAfterBindAllowsOverlappingListen) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& listener_addr = V4Loopback().WithPort(0);
+  sockaddr_storage addr = listener_addr.addr;
+  FileDescriptor listener_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(listener_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  socklen_t addr_len = listener_addr.addr_len;
+  ASSERT_THAT(getsockname(listener_fd.get(), AsSockAddr(&addr), &addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener_fd.get(), 1), SyscallSucceeds());
+
+  const TestAddress& wildcard_addr = V4Any();
+  sockaddr_storage wildcard = wildcard_addr.addr;
+  uint16_t const port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener_addr.family(), addr));
+  ASSERT_NO_ERRNO(SetAddrPort(wildcard_addr.family(), &wildcard, port));
+  FileDescriptor second_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(wildcard_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(second_fd.get(), AsSockAddr(&wildcard), wildcard_addr.addr_len),
+      SyscallSucceeds());
+  EXPECT_THAT(listen(second_fd.get(), 1), SyscallSucceeds());
+}
+
+// When a listener sets SO_REUSEPORT after bind, its port reservation and
+// demuxer registration are made with different flags: SO_REUSEADDR set
+// before bind reserves the port with TupleOnly, while SO_REUSEPORT set
+// before listen applies to the demuxer registration made by listen.
+// Closing the listener must therefore unregister it from the demuxer
+// using the live registration flags and release its port reservation
+// using the bound flags. Releasing the reservation with the live flags
+// looks in the wrong bucket and leaves the bound reservation behind as
+// residue, which would block a later SO_REUSEPORT-only bind to the
+// surviving listener's tuple even after the first listener has closed.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ClosedListenerWithReusePortSetAfterBindReleasesReservation) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& listener_addr = V4Loopback().WithPort(0);
+  sockaddr_storage addr = listener_addr.addr;
+
+  FileDescriptor surviving_fd;
+  {
+    // The first listener binds with SO_REUSEADDR, then sets SO_REUSEPORT
+    // after bind and before listen.
+    FileDescriptor listener_fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(listener_addr.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(
+        bind(listener_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+        SyscallSucceeds());
+    ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    socklen_t addr_len = listener_addr.addr_len;
+    ASSERT_THAT(getsockname(listener_fd.get(), AsSockAddr(&addr), &addr_len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listener_fd.get(), 1), SyscallSucceeds());
+
+    // The second listener sets both options before bind, binds the same
+    // tuple, and listens. It is moved into surviving_fd so that it outlives
+    // the first listener.
+    FileDescriptor second_fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(listener_addr.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(
+        bind(second_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+        SyscallSucceeds());
+    ASSERT_THAT(listen(second_fd.get(), 1), SyscallSucceeds());
+    surviving_fd = std::move(second_fd);
+  }
+  // The first listener has now been closed by ending its scope.
+
+  // A third socket with only SO_REUSEPORT can bind and listen on the same
+  // tuple as the surviving listener only if the closed listener's demuxer
+  // registration and port reservation were both released.
+  FileDescriptor third_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(third_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  EXPECT_THAT(
+      bind(third_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+      SyscallSucceeds());
+  EXPECT_THAT(listen(third_fd.get(), 1), SyscallSucceeds());
+}
+
 // The same overlap rules apply to IPv6: a listener on :: conflicts with a
 // bind on ::1 of the same port when SO_REUSEADDR is set on both.
 TEST_P(SocketMultiProtocolInetLoopbackTest,

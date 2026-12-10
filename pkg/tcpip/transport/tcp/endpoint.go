@@ -462,6 +462,14 @@ type Endpoint struct {
 	boundPortFlags    ports.Flags
 	boundDest         netip.AddrPort
 
+	// registeredPortFlags stores the flags the endpoint's demuxer
+	// registration was made with. They match boundPortFlags except for a
+	// listener whose SO_REUSEPORT was set after bind, because listen
+	// registers with the live portFlags. Cleanup of a registration must
+	// use these flags, and releasing the port must keep using
+	// boundPortFlags.
+	registeredPortFlags ports.Flags
+
 	// boundAddr is the local address that was used to reserve the port. It
 	// differs from TransportEndpointInfo.ID.Local.Addr() when the endpoint is
 	// bound to the wildcard address and connects using a concrete address.
@@ -1146,7 +1154,7 @@ func (e *Endpoint) closeNoShutdownLocked() {
 	// in Listen() when trying to register.
 	if e.EndpointState() == StateListen && e.isPortReserved {
 		if e.isRegistered {
-			e.stack.StartTransportEndpointCleanup(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
+			e.stack.StartTransportEndpointCleanup(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.registeredPortFlags, e.boundBindToDevice)
 			e.isRegistered = false
 		}
 
@@ -1264,7 +1272,7 @@ func (e *Endpoint) cleanupLocked() {
 	e.keepalive.timer.cleanup()
 
 	if e.isRegistered {
-		e.stack.StartTransportEndpointCleanup(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
+		e.stack.StartTransportEndpointCleanup(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.registeredPortFlags, e.boundBindToDevice)
 		e.isRegistered = false
 	}
 
@@ -2616,6 +2624,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	}
 
 	e.isRegistered = true
+	e.registeredPortFlags = e.boundPortFlags
 	r.Acquire()
 	e.route = r
 	e.boundNICID = nicID
@@ -2851,8 +2860,9 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	// we set it to listen so that incoming packets will just be queued to the
 	// inbound segment queue by the TCP processor.
 	e.setEndpointState(StateListen)
-	// Register the endpoint.
-	if err := e.stack.RegisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice); err != nil {
+	// Register the endpoint. Listen checks overlaps with the live
+	// flags; the reservation keeps boundPortFlags.
+	if err := e.stack.RegisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.portFlags, e.boundBindToDevice); err != nil {
 		// Linux keeps the socket bound when listen fails so a later
 		// listen can succeed. Restore the bound state, keeping the
 		// port reservation and bound fields.
@@ -2861,6 +2871,7 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	}
 
 	e.isRegistered = true
+	e.registeredPortFlags = e.portFlags
 
 	// The queue may be non-zero when we're restoring the endpoint, and it
 	// may be pre-populated with some previously accepted (but not Accepted)

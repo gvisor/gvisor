@@ -252,7 +252,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		// we do not restore SACK information.
 		e.scoreboard.Reset()
 		// Unregister the endpoint before registering again during Connect.
-		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, header.TCPProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
+		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, header.TCPProtocolNumber, e.TransportEndpointInfo.ID, e, e.registeredPortFlags, e.boundBindToDevice)
 		e.mu.Lock()
 		err := e.connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.Remote.Port()}, false /* handshake */)
 		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
