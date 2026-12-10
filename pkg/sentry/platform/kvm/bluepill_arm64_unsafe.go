@@ -33,6 +33,13 @@ func fpsimdPtr(addr *byte) *arch.FpsimdContext {
 	return (*arch.FpsimdContext)(unsafe.Pointer(addr))
 }
 
+// bluepillTrampoline is entered only from ·sighandler with the ucontext
+// pointer still in R2. It must remain nosplit: it runs on the signal
+// stack and only tail-calls ·bluepillHandler.
+//
+//go:nosplit
+func bluepillTrampoline(context unsafe.Pointer)
+
 // dieArchSetup initializes the state for dieTrampoline.
 //
 // The arm64 dieTrampoline requires the vCPU to be set in R1, and the last PC

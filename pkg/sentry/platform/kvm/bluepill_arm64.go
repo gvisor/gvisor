@@ -20,7 +20,6 @@ package kvm
 import (
 	"fmt"
 	"sync"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/ring0"
@@ -37,13 +36,6 @@ var (
 //
 //go:nosplit
 func bluepill(c *vCPU)
-
-// bluepillTrampoline is entered only from ·sighandler with the ucontext
-// pointer still in R2. It must remain nosplit: it runs on the signal
-// stack and only tail-calls ·bluepillHandler.
-//
-//go:nosplit
-func bluepillTrampoline(context unsafe.Pointer)
 
 // getTLS returns the value of TPIDR_EL0 register.
 //
