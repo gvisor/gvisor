@@ -280,10 +280,6 @@ type Loader struct {
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
 
-	// eventMu excludes gofer monitor operations from kernel replacement during
-	// restore. It is acquired before mu.
-	eventMu sync.RWMutex
-
 	// saveMu serializes save operations. Saves can be requested concurrently:
 	// autosave in save-resume mode is triggered by any task executing the
 	// trigger syscall, and checkpoints may be requested concurrently via the
@@ -2079,6 +2075,16 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 //
 // +checklocks:l.mu
 func (l *Loader) startGoferMonitor(info *containerInfo) {
+	monitorID, goferFD := l.prepareGoferMonitor(info)
+	if goferFD >= 0 {
+		go l.monitorGofer(info.cid, goferFD, monitorID)
+	}
+}
+
+// prepareGoferMonitor assigns a new start attempt and selects its connection.
+//
+// +checklocks:l.mu
+func (l *Loader) prepareGoferMonitor(info *containerInfo) (uint64, int) {
 	l.nextGoferMonitorID++
 	monitorID := l.nextGoferMonitorID
 	l.processes[execID{cid: info.cid}].goferMonitorID = monitorID
@@ -2096,9 +2102,18 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 	}
 	if goferFD < 0 {
 		log.Warningf("could not find a suitable gofer FD to monitor")
-		return
 	}
-	go l.monitorGofer(info.cid, goferFD, monitorID)
+	return monitorID, goferFD
+}
+
+// invalidateGoferMonitorsLocked fences callbacks attached to the replaced kernel.
+// A callback validates its ID under mu before it can read the kernel pointer.
+//
+// +checklocks:l.mu
+func (l *Loader) invalidateGoferMonitorsLocked() {
+	for _, proc := range l.processes {
+		proc.goferMonitorID = 0
+	}
 }
 
 // monitorGofer waits for goferFD to disconnect and kills cid's processes if
@@ -2121,8 +2136,6 @@ func (l *Loader) monitorGofer(cid string, goferFD int, monitorID uint64) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
-	l.eventMu.RLock()
-	defer l.eventMu.RUnlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.killContainerForGoferLocked(cid, monitorID)
