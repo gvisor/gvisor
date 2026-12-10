@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -182,7 +183,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				pciDevices[name] = sub
 			}
 
-			iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos)
+			iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos, nil)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -369,8 +370,11 @@ func kernelDir(ctx context.Context, fs *filesystem, creds *auth.Credentials) map
 	return children
 }
 
-// Recursively build out IOMMU directories from the host.
-func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credentials, dir string, pciInfos map[string]*pciDeviceInfo) (map[string]kernfs.Inode, error) {
+// Recursively build out IOMMU directories from the host. If dr is non-nil,
+// remapped host IOMMU groups are exposed under their saved guest group numbers,
+// and unmapped host groups that collide with a remapped guest group are
+// skipped.
+func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credentials, dir string, pciInfos map[string]*pciDeviceInfo, dr *vfio.TPUDeviceRemapping) (map[string]kernfs.Inode, error) {
 	subs := map[string]kernfs.Inode{}
 	dents, err := hostDirEntries(dir)
 	if err != nil {
@@ -389,11 +393,20 @@ func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credent
 		}
 		switch mode {
 		case unix.S_IFDIR:
-			contents, err := fs.mirrorIOMMUGroups(ctx, creds, absPath, pciInfos)
+			name := dent
+			if hostGroup, err := strconv.ParseUint(dent, 10, 32); err == nil && dr != nil {
+				if guestGroup, ok := dr.OldGroupByNewGroup[uint32(hostGroup)]; ok {
+					name = strconv.FormatUint(uint64(guestGroup), 10)
+				} else if _, shadowed := dr.NewGroupByOldGroup[uint32(hostGroup)]; shadowed {
+					continue
+				}
+			}
+			// Only the top-level group directories are renamed.
+			contents, err := fs.mirrorIOMMUGroups(ctx, creds, absPath, pciInfos, nil)
 			if err != nil {
 				return nil, err
 			}
-			subs[dent] = fs.newDir(ctx, creds, defaultSysMode, contents)
+			subs[name] = fs.newDir(ctx, creds, defaultSysMode, contents)
 		case unix.S_IFREG:
 			subs[dent] = fs.newHostFile(ctx, creds, defaultSysMode, absPath)
 		case unix.S_IFLNK:
