@@ -940,6 +940,19 @@ TEST_P(PrivateAndSharedFutexTest, LockPI_WakeRacesSignalOrTimeout) {
                                   "with errno "
                                << unlock_errno;
       EXPECT_EQ(a.load(), 0);
+    } else if (signaled) {
+      // Native Linux may restart FUTEX_LOCK_PI after the signal
+      // (ERESTARTNOINTR), so the wait can still expire as ETIMEDOUT
+      // instead of returning EINTR. The invariant under test is the
+      // reported-transfer check above.
+      EXPECT_TRUE(ret == -1 &&
+                  (wait_errno == EINTR || wait_errno == ETIMEDOUT))
+          << "FUTEX_LOCK_PI without ownership transfer returned " << ret
+          << " with errno " << wait_errno << ", wanted EINTR or ETIMEDOUT";
+    } else {
+      EXPECT_TRUE(ret == -1 && wait_errno == ETIMEDOUT)
+          << "FUTEX_LOCK_PI without ownership transfer returned " << ret
+          << " with errno " << wait_errno << ", wanted ETIMEDOUT";
     }
     // A lock that the waiter did not release must not block the next
     // attempt.

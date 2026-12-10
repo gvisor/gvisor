@@ -575,8 +575,6 @@ func TestCompleteWaitConcurrentWakeAndRequeueRace(t *testing.T) {
 			m := NewManager()
 			d := newTestData(2 * sizeofInt32)
 			w := NewWaiter()
-			woken := 0
-			reported := 0
 
 			for i := range iterations {
 				if err := m.WaitPrepare(w, d, addr1, private, 0, ^uint32(0)); err != nil {
@@ -632,21 +630,17 @@ func TestCompleteWaitConcurrentWakeAndRequeueRace(t *testing.T) {
 				close(start)
 				done.Wait()
 
-				if n := <-wakes; n > 1 {
+				n := <-wakes
+				if n > 1 {
 					t.Fatalf("iteration %d: %d waiters woken, wanted at most 1", i, n)
-				} else {
-					woken += n
 				}
-				if <-isWoken {
-					reported++
+				completed := <-isWoken
+				if (n == 1) != completed {
+					t.Fatalf("iteration %d: Wake counted %d waiters but CompleteWait reported %t", i, n, completed)
 				}
 				if len(w.C) != 0 {
 					t.Fatalf("iteration %d: w.C has %d wakeups after CompleteWait, wanted 0", i, len(w.C))
 				}
-			}
-
-			if woken != reported {
-				t.Fatalf("CompleteWait reported %d wakeups, but Wake counted %d", reported, woken)
 			}
 		})
 	}
