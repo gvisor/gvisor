@@ -68,6 +68,7 @@ type ContainerNamespaces struct {
 	MountNamespace  *vfs.MountNamespace
 	PIDNamespace    *kernel.PIDNamespace
 	CgroupNamespace *kernel.CgroupNamespace
+	InitialCgroupV2 kernel.Cgroup2
 }
 
 // containerState is the state of the container.
@@ -277,6 +278,7 @@ func (l *Lifecycle) StartContainer(args *StartContainerArgs, _ *uint32) error {
 		IPCNamespace:         l.Kernel.RootIPCNamespace(),
 		PIDNamespace:         contNS.PIDNamespace,
 		CgroupNamespace:      contNS.CgroupNamespace,
+		InitialCgroupV2:      contNS.InitialCgroupV2,
 		ContainerID:          args.ContainerID,
 	}
 

@@ -169,6 +169,12 @@ func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
 	if len(o.FilePayload.Files) != 1 {
 		return ErrInvalidFiles
 	}
+	if o.Offset < 0 {
+		return fmt.Errorf("offset must be non-negative: %d", o.Offset)
+	}
+	if o.Size < 0 {
+		return fmt.Errorf("size must be non-negative: %d", o.Size)
+	}
 
 	output := o.FilePayload.Files[0]
 	ctx := f.Kernel.SupervisorContext()
@@ -187,12 +193,20 @@ func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
 		Start: root,
 		Path:  fspath.Parse(o.Path),
 	}, &vfs.OpenOptions{
-		Flags: linux.O_RDONLY,
+		Flags: linux.O_RDONLY | linux.O_NONBLOCK | linux.O_NOCTTY,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to open file %s: %v", o.Path, err)
 	}
 	defer fd.DecRef(ctx)
+
+	stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_TYPE})
+	if err != nil {
+		return fmt.Errorf("failed to stat file %s: %v", o.Path, err)
+	}
+	if stat.Mask&linux.STATX_TYPE == 0 || stat.Mode&linux.S_IFMT != linux.S_IFREG {
+		return fmt.Errorf("file %s is not a regular file", o.Path)
+	}
 
 	reader := &fdReader{ctx: ctx, fd: fd, offset: o.Offset}
 	if o.Size > 0 {
