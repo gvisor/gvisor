@@ -19,6 +19,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
@@ -48,6 +49,7 @@
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "test/util/cleanup.h"
@@ -96,6 +98,39 @@ bool SupportsOverlayUpperXattrs(const std::string& dir) {
   }
   return !(removexattr(dir.c_str(), "user.overlay.opaque") < 0 &&
            errno == EOPNOTSUPP);
+}
+
+// Returns true when path resides on a gVisor gofer mount configured with
+// disable_file_handle_sharing.
+PosixErrorOr<bool> MountDisablesFileHandleSharing(const std::string& path) {
+  if (!IsRunningOnGvisor()) {
+    return false;
+  }
+  char* resolved = realpath(path.c_str(), nullptr);
+  if (resolved == nullptr) {
+    return PosixError(errno, absl::StrCat("realpath(", path, ")"));
+  }
+  auto free_resolved = Cleanup([resolved] { free(resolved); });
+  // Match mountinfo's octal path escaping.
+  const std::string escaped = absl::StrReplaceAll(
+      resolved,
+      {{" ", "\\040"}, {"\t", "\\011"}, {"\n", "\\012"}, {"\\", "\\134"}});
+  const absl::string_view canonical(escaped);
+
+  ASSIGN_OR_RETURN_ERRNO(const auto entries, ProcSelfMountInfoEntries());
+  const ProcMountInfoEntry* best = nullptr;
+  for (const auto& entry : entries) {
+    const absl::string_view mp(entry.mount_point);
+    const bool matches =
+        mp == "/" || canonical == mp ||
+        (canonical.size() > mp.size() && canonical.substr(0, mp.size()) == mp &&
+         canonical[mp.size()] == '/');
+    if (matches && (best == nullptr || mp.size() >= best->mount_point.size())) {
+      best = &entry;
+    }
+  }
+  return best != nullptr && ParseMountOptions(best->super_opts)
+                                .contains("disable_file_handle_sharing");
 }
 
 // OverlayOnTmpfs is a tmpfs mount holding lower, upper, work, and merged
@@ -1032,7 +1067,404 @@ TEST(OverlayTest, LinkWithMappedLowerFile) {
   EXPECT_EQ(static_cast<const char*>(mapping.ptr())[0], 'x');
 
   const std::string link_file = JoinPath(merged.path(), "mapped_file.link");
-  EXPECT_THAT(link(merged_file.c_str(), link_file.c_str()), SyscallSucceeds());
+  if (ASSERT_NO_ERRNO_AND_VALUE(MountDisablesFileHandleSharing(upper.path()))) {
+    // Per-FD upper mappables cannot be shared across mapped-lower copy-up.
+    EXPECT_THAT(link(merged_file.c_str(), link_file.c_str()),
+                SyscallFailsWithErrno(ENODEV));
+  } else {
+    EXPECT_THAT(link(merged_file.c_str(), link_file.c_str()),
+                SyscallSucceeds());
+  }
+}
+
+// Copying up lower-layer files with existing private memory mappings preserves
+// readable and copy-on-write translations and supports subsequent
+// shared-writable mappings on the backing upper filesystem (including gofer
+// upper layers in gVisor).
+TEST(OverlayTest, CopyUpMappedPrivateFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto base_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  // Exercise a gofer-backed overlay upper layer directly when TEST_TMPDIR is a
+  // gofer mount on gVisor; otherwise mount tmpfs as the backing filesystem (for
+  // example when TEST_TMPDIR is itself an overlayfs or on native Linux).
+  const bool use_tmpfs =
+      !(IsRunningOnGvisor() &&
+        ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(base_dir.path())));
+  Cleanup tmpfs_mount;
+  if (use_tmpfs) {
+    tmpfs_mount = ASSERT_NO_ERRNO_AND_VALUE(Mount(
+        kTmpfs, base_dir.path(), kTmpfs, 0, "mode=1777,size=16m", MNT_DETACH));
+  }
+  SKIP_IF(!SupportsOverlayUpperXattrs(base_dir.path()));
+
+  const std::string lower = JoinPath(base_dir.path(), "lower");
+  const std::string upper = JoinPath(base_dir.path(), "upper");
+  const std::string work = JoinPath(base_dir.path(), "work");
+  const std::string merged = JoinPath(base_dir.path(), "merged");
+  for (const std::string* dir : {&lower, &upper, &work, &merged}) {
+    ASSERT_THAT(mkdir(dir->c_str(), 0755), SyscallSucceeds());
+  }
+
+  const std::string page_a(kPageSize, 'a');
+  const std::string page_b(kPageSize, 'b');
+  const std::string page_c(kPageSize, 'c');
+  const std::string page_d(kPageSize, 'd');
+  const std::string page_e(kPageSize, 'e');
+  const std::string page_f(kPageSize, 'f');
+  const std::string page_m(kPageSize, 'm');
+  const std::string page_p(kPageSize, 'p');
+  const std::string page_q(kPageSize, 'q');
+  const std::string page_s(kPageSize, 's');
+  const std::string page_t(kPageSize, 't');
+
+  // Create read-only lower files as 0644 first and then chmod to 0444/0555 so
+  // save/restore tests never checkpoint an open writable FD to a read-only
+  // file inside CreateWithContents.
+  for (absl::string_view name : {"ro_chmod", "ro_fchmod", "ro_utimes"}) {
+    const std::string lower_file = JoinPath(lower, name);
+    ASSERT_NO_ERRNO(CreateWithContents(lower_file, page_a + page_b, 0644));
+    ASSERT_THAT(chmod(lower_file.c_str(), 0444), SyscallSucceeds());
+  }
+  const std::string exec_lower = JoinPath(lower, "exec_offset");
+  ASSERT_NO_ERRNO(
+      CreateWithContents(exec_lower, page_a + page_b + page_c, 0644));
+  ASSERT_THAT(chmod(exec_lower.c_str(), 0555), SyscallSucceeds());
+
+  ASSERT_NO_ERRNO(CreateWithContents(JoinPath(lower, "rw_write"),
+                                     page_c + page_d + page_f, 0644));
+  ASSERT_NO_ERRNO(
+      CreateWithContents(JoinPath(lower, "rw_trunc"), page_a, 0644));
+  ASSERT_NO_ERRNO(
+      CreateWithContents(JoinPath(lower, "ro_link"), page_a + page_b, 0644));
+
+  const std::string opts =
+      absl::StrCat("lowerdir=", lower, ",upperdir=", upper, ",workdir=", work,
+                   OverlayXattrOpt(upper));
+  Cleanup overlay_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("overlay", merged, "overlay", 0, opts, MNT_DETACH));
+
+  // Probe whether the overlay upper layer supports mmap at all (for example,
+  // shared gofer mounts without host FDs reject upper mmap with ENODEV) and
+  // whether it supports shared-writable mmap (for example, writethrough gofer
+  // mounts without host FDs allow private/read-only mmap but reject
+  // shared-writable mmap with ENODEV).
+  bool upper_supports_shared_write_mmap = true;
+  {
+    const std::string probe = JoinPath(merged, "mmap_probe");
+    ASSERT_NO_ERRNO(CreateWithContents(probe, page_a, 0644));
+    FileDescriptor pfd = ASSERT_NO_ERRNO_AND_VALUE(Open(probe, O_RDWR));
+    auto shared_probe = Mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                             MAP_SHARED, pfd.get(), 0);
+    if (!shared_probe.ok()) {
+      ASSERT_THAT(shared_probe, PosixErrorIs(ENODEV));
+      auto ro_probe =
+          Mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE, pfd.get(), 0);
+      if (!ro_probe.ok()) {
+        SKIP_IF(ro_probe.error().errno_value() == ENODEV);
+        ASSERT_NO_ERRNO(ro_probe);
+      }
+      upper_supports_shared_write_mmap = false;
+    }
+  }
+
+  // 1. Read-only (0444) lower file mapped PROT_READ|MAP_PRIVATE: fault page 0
+  // before chmod copy-up, fault page 1 after copy-up, and map again through
+  // the pre-copy-up O_RDONLY FD after copy-up.
+  {
+    const std::string path = JoinPath(merged, "ro_chmod");
+    FileDescriptor rfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_PRIVATE, rfd.get(), 0));
+    const char* bytes = static_cast<const char*>(map.ptr());
+    EXPECT_EQ(0, memcmp(bytes, page_a.data(), kPageSize));
+
+    if (!use_tmpfs &&
+        ASSERT_NO_ERRNO_AND_VALUE(MountDisablesFileHandleSharing(upper))) {
+      // Per-FD upper mappables allow pure-upper mmap (probed above), but reject
+      // copy-up of an already-mapped lower file with ENODEV.
+      EXPECT_THAT(chmod(path.c_str(), 0644), SyscallFailsWithErrno(ENODEV));
+      EXPECT_EQ(0, memcmp(bytes, page_a.data(), kPageSize));
+      EXPECT_EQ(0, memcmp(bytes + kPageSize, page_b.data(), kPageSize));
+      return;
+    }
+
+    ASSERT_THAT(chmod(path.c_str(), 0644), SyscallSucceeds());
+    EXPECT_EQ(0, memcmp(bytes, page_a.data(), kPageSize));
+    EXPECT_EQ(0, memcmp(bytes + kPageSize, page_b.data(), kPageSize));
+
+    Mapping post_map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_PRIVATE, rfd.get(), 0));
+    const char* post_bytes = static_cast<const char*>(post_map.ptr());
+    EXPECT_EQ(0, memcmp(post_bytes, page_a.data(), kPageSize));
+    EXPECT_EQ(0, memcmp(post_bytes + kPageSize, page_b.data(), kPageSize));
+  }
+
+  // 2. Read-only (0444) lower file copied up via fchmod on the pre-copy-up FD.
+  {
+    const std::string path = JoinPath(merged, "ro_fchmod");
+    FileDescriptor rfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_PRIVATE, rfd.get(), 0));
+    ASSERT_THAT(fchmod(rfd.get(), 0644), SyscallSucceeds());
+    const char* bytes = static_cast<const char*>(map.ptr());
+    EXPECT_EQ(0, memcmp(bytes, page_a.data(), kPageSize));
+    EXPECT_EQ(0, memcmp(bytes + kPageSize, page_b.data(), kPageSize));
+  }
+
+  // 3. Read-only (0444) lower file mapped PROT_READ|MAP_PRIVATE (unfaulted)
+  // and copied up via utimes, preserving mode 0444 on the upper file.
+  {
+    const std::string path = JoinPath(merged, "ro_utimes");
+    FileDescriptor rfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_PRIVATE, rfd.get(), 0));
+    rfd.reset();
+    struct timeval times[2] = {{10, 0}, {20, 0}};
+    ASSERT_THAT(utimes(path.c_str(), times), SyscallSucceeds());
+    const char* bytes = static_cast<const char*>(map.ptr());
+    EXPECT_EQ(0, memcmp(bytes, page_a.data(), kPageSize));
+    EXPECT_EQ(0, memcmp(bytes + kPageSize, page_b.data(), kPageSize));
+
+    FileDescriptor rfd2 = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping post_map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_PRIVATE, rfd2.get(), 0));
+    const char* post_bytes = static_cast<const char*>(post_map.ptr());
+    EXPECT_EQ(0, memcmp(post_bytes, page_a.data(), kPageSize));
+    EXPECT_EQ(0, memcmp(post_bytes + kPageSize, page_b.data(), kPageSize));
+  }
+
+  // 4. Executable (0555) 3-page lower file mapped PROT_READ|PROT_EXEC with a
+  // non-zero page offset across utimes copy-up.
+  {
+    const std::string path = JoinPath(merged, "exec_offset");
+    FileDescriptor rfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_EXEC, MAP_PRIVATE,
+             rfd.get(), kPageSize));
+    rfd.reset();
+    const char* bytes = static_cast<const char*>(map.ptr());
+    EXPECT_EQ(0, memcmp(bytes, page_b.data(), kPageSize));
+    struct timeval times[2] = {{30, 0}, {40, 0}};
+    ASSERT_THAT(utimes(path.c_str(), times), SyscallSucceeds());
+    EXPECT_EQ(0, memcmp(bytes, page_b.data(), kPageSize));
+    EXPECT_EQ(0, memcmp(bytes + kPageSize, page_c.data(), kPageSize));
+  }
+
+  // 5. Writable 3-page lower file mapped PROT_READ|PROT_WRITE|MAP_PRIVATE:
+  // dirty page 0 before copy-up, copy up via O_WRONLY pwrite on page 0, fault
+  // page 1 for read and page 2 for private COW write after copy-up, then write
+  // through both MAP_SHARED|PROT_WRITE and PROT_READ + mprotect(PROT_WRITE).
+  {
+    const std::string path = JoinPath(merged, "rw_write");
+    FileDescriptor rfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping priv = ASSERT_NO_ERRNO_AND_VALUE(Mmap(nullptr, 3 * kPageSize,
+                                                  PROT_READ | PROT_WRITE,
+                                                  MAP_PRIVATE, rfd.get(), 0));
+    char* priv_bytes = static_cast<char*>(priv.ptr());
+    memcpy(priv_bytes, page_p.data(), kPageSize);
+
+    FileDescriptor wfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_WRONLY));
+    ASSERT_THAT(PwriteFd(wfd.get(), page_e.data(), kPageSize, 0),
+                SyscallSucceedsWithValue(kPageSize));
+    wfd.reset();
+
+    EXPECT_EQ(0, memcmp(priv_bytes, page_p.data(), kPageSize));
+    EXPECT_EQ(0, memcmp(priv_bytes + kPageSize, page_d.data(), kPageSize));
+    // Post-copy-up COW write to an unfaulted page must stay private.
+    memcpy(priv_bytes + 2 * kPageSize, page_q.data(), kPageSize);
+    EXPECT_THAT(GetContents(path),
+                IsPosixErrorOkAndHolds(page_e + page_d + page_f));
+
+    FileDescriptor rwfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDWR));
+    if (upper_supports_shared_write_mmap) {
+      Mapping shared = ASSERT_NO_ERRNO_AND_VALUE(
+          Mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED,
+               rwfd.get(), 0));
+      char* shared_bytes = static_cast<char*>(shared.ptr());
+      EXPECT_EQ(0, memcmp(shared_bytes, page_e.data(), kPageSize));
+      memcpy(shared_bytes + kPageSize, page_s.data(), kPageSize);
+      ASSERT_THAT(msync(shared.ptr(), 2 * kPageSize, MS_SYNC),
+                  SyscallSucceeds());
+
+      // Upgrade a PROT_READ MAP_SHARED mapping on an O_RDWR FD via mprotect.
+      Mapping upgraded = ASSERT_NO_ERRNO_AND_VALUE(
+          Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, rwfd.get(),
+               2 * kPageSize));
+      ASSERT_THAT(mprotect(upgraded.ptr(), kPageSize, PROT_READ | PROT_WRITE),
+                  SyscallSucceeds());
+      memcpy(upgraded.ptr(), page_m.data(), kPageSize);
+      ASSERT_THAT(msync(upgraded.ptr(), kPageSize, MS_SYNC), SyscallSucceeds());
+
+      EXPECT_THAT(GetContents(path),
+                  IsPosixErrorOkAndHolds(page_e + page_s + page_m));
+      EXPECT_EQ(0,
+                memcmp(priv_bytes + 2 * kPageSize, page_q.data(), kPageSize));
+    } else {
+      EXPECT_THAT(Mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED,
+                       rwfd.get(), 0),
+                  PosixErrorIs(ENODEV));
+      EXPECT_THAT(
+          Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, rwfd.get(), 0),
+          PosixErrorIs(ENODEV));
+    }
+  }
+
+  // 6. Lower file with an active mapping copied up via O_WRONLY|O_TRUNC
+  // (data-skipping copy-up), rewritten, and mapped again.
+  {
+    const std::string path = JoinPath(merged, "rw_trunc");
+    FileDescriptor rfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping old_map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE, rfd.get(), 0));
+    EXPECT_EQ(0, memcmp(old_map.ptr(), page_a.data(), kPageSize));
+
+    FileDescriptor wfd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_WRONLY | O_TRUNC));
+    ASSERT_THAT(WriteFd(wfd.get(), page_t.data(), kPageSize),
+                SyscallSucceedsWithValue(kPageSize));
+    wfd.reset();
+
+    FileDescriptor rfd2 = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping new_map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE, rfd2.get(), 0));
+    EXPECT_EQ(0, memcmp(new_map.ptr(), page_t.data(), kPageSize));
+  }
+
+  // 7. Lower file mapped PROT_READ|MAP_SHARED copied up via link(2).
+  {
+    const std::string path = JoinPath(merged, "ro_link");
+    const std::string link_path = JoinPath(merged, "ro_link.hard");
+    FileDescriptor rfd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    Mapping map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_SHARED, rfd.get(), 0));
+    const char* bytes = static_cast<const char*>(map.ptr());
+    EXPECT_EQ(0, memcmp(bytes, page_a.data(), kPageSize));
+
+    ASSERT_THAT(link(path.c_str(), link_path.c_str()), SyscallSucceeds());
+    EXPECT_EQ(0, memcmp(bytes, page_a.data(), kPageSize));
+    EXPECT_EQ(0, memcmp(bytes + kPageSize, page_b.data(), kPageSize));
+    EXPECT_THAT(GetContents(link_path),
+                IsPosixErrorOkAndHolds(page_a + page_b));
+  }
+}
+
+// Pre-copy-up read-only MAP_SHARED mappings remain coherent across copy-up and
+// truncation when the overlay upper layer is backed by a gofer filesystem.
+TEST(OverlayTest, OnGoferCopyUpMappedSharedFile) {
+  // Linux overlayfs keeps pre-copy-up read-only MAP_SHARED mappings backed by
+  // the lower file; gVisor switches mappings to the upper file across copy-up.
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SetupGvisorDeathTest();
+
+  auto base_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(base_dir.path())));
+  SKIP_IF(!SupportsOverlayUpperXattrs(base_dir.path()));
+
+  auto lower =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+  auto upper =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+  auto work = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+  auto merged =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+
+  const std::string lower_content(2 * kPageSize, 'a');
+  ASSERT_NO_ERRNO(CreateWithContents(JoinPath(lower.path(), "shared"),
+                                     lower_content, 0644));
+  ASSERT_NO_ERRNO(
+      CreateWithContents(JoinPath(lower.path(), "trunc"), lower_content, 0644));
+  ASSERT_NO_ERRNO(CreateWithContents(JoinPath(lower.path(), "open_trunc"),
+                                     lower_content, 0644));
+
+  const std::string opts =
+      absl::StrCat("lowerdir=", lower.path(), ",upperdir=", upper.path(),
+                   ",workdir=", work.path(), OverlayXattrOpt(upper.path()));
+  Cleanup overlay_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("overlay", merged.path(), "overlay", 0, opts, MNT_DETACH));
+
+  // Skip if the backing gofer mount does not support overlay upper mmap (e.g.
+  // shared gofer mounts without donated host FDs).
+  {
+    const std::string probe = JoinPath(merged.path(), "upper_probe");
+    ASSERT_NO_ERRNO(CreateWithContents(probe, "p", 0644));
+    FileDescriptor pfd = ASSERT_NO_ERRNO_AND_VALUE(Open(probe, O_RDONLY));
+    auto probe_map =
+        Mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE, pfd.get(), 0);
+    if (!probe_map.ok()) {
+      SKIP_IF(probe_map.error().errno_value() == ENODEV);
+      ASSERT_NO_ERRNO(probe_map);
+    }
+  }
+
+  // 1. Page 0 is faulted before copy-up and page 1 is left unfaulted; after an
+  // O_WRONLY overwrite, both pages reflect the upper-layer write.
+  const std::string shared_path = JoinPath(merged.path(), "shared");
+  FileDescriptor rfile = ASSERT_NO_ERRNO_AND_VALUE(Open(shared_path, O_RDONLY));
+  Mapping shared_map = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_SHARED, rfile.get(), 0));
+  const char* shared_bytes = static_cast<const char*>(shared_map.ptr());
+  EXPECT_EQ(0, memcmp(shared_bytes, lower_content.data(), kPageSize));
+
+  if (ASSERT_NO_ERRNO_AND_VALUE(MountDisablesFileHandleSharing(upper.path()))) {
+    // Per-FD upper mappables allow pure-upper mmap (probed above), but reject
+    // copy-up of an already-mapped lower file with ENODEV.
+    EXPECT_THAT(Open(shared_path, O_WRONLY), PosixErrorIs(ENODEV));
+    EXPECT_EQ(0, memcmp(shared_bytes, lower_content.data(), 2 * kPageSize));
+    return;
+  }
+
+  const std::string upper_content(2 * kPageSize, 'b');
+  FileDescriptor wfile = ASSERT_NO_ERRNO_AND_VALUE(Open(shared_path, O_WRONLY));
+  ASSERT_THAT(WriteFd(wfile.get(), upper_content.data(), upper_content.size()),
+              SyscallSucceedsWithValue(upper_content.size()));
+  EXPECT_EQ(0, memcmp(shared_bytes, upper_content.data(), kPageSize));
+  EXPECT_EQ(0, memcmp(shared_bytes + kPageSize,
+                      upper_content.data() + kPageSize, kPageSize));
+
+  // A new read-only MAP_SHARED mapping at a non-zero offset also sees upper.
+  Mapping offset_map = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, rfile.get(), kPageSize));
+  EXPECT_EQ(
+      0, memcmp(offset_map.ptr(), upper_content.data() + kPageSize, kPageSize));
+
+  // 2. Truncating a pre-copy-up MAP_SHARED file via truncate(2) delivers
+  // SIGBUS.
+  const std::string trunc_path = JoinPath(merged.path(), "trunc");
+  FileDescriptor tfile = ASSERT_NO_ERRNO_AND_VALUE(Open(trunc_path, O_RDONLY));
+  Mapping trunc_map = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, tfile.get(), 0));
+  EXPECT_EQ(0, memcmp(trunc_map.ptr(), lower_content.data(), kPageSize));
+  ASSERT_THAT(truncate(trunc_path.c_str(), 0), SyscallSucceeds());
+  EXPECT_EXIT(
+      {
+        volatile char sink =
+            *static_cast<const volatile char*>(trunc_map.ptr());
+        (void)sink;
+      },
+      ::testing::KilledBySignal(SIGBUS), "");
+
+  // 3. Data-skipping copy-up via open(O_WRONLY|O_TRUNC) delivers SIGBUS while
+  // empty and observes new writes once extended.
+  const std::string open_trunc_path = JoinPath(merged.path(), "open_trunc");
+  FileDescriptor ot_rfile =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(open_trunc_path, O_RDONLY));
+  Mapping ot_map = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, ot_rfile.get(), 0));
+  EXPECT_EQ(0, memcmp(ot_map.ptr(), lower_content.data(), kPageSize));
+  FileDescriptor ot_wfile =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(open_trunc_path, O_WRONLY | O_TRUNC));
+  EXPECT_EXIT(
+      {
+        volatile char sink = *static_cast<const volatile char*>(ot_map.ptr());
+        (void)sink;
+      },
+      ::testing::KilledBySignal(SIGBUS), "");
+  const std::string rewritten(kPageSize, 'z');
+  ASSERT_THAT(WriteFd(ot_wfile.get(), rewritten.data(), rewritten.size()),
+              SyscallSucceedsWithValue(rewritten.size()));
+  EXPECT_EQ(0, memcmp(ot_map.ptr(), rewritten.data(), kPageSize));
 }
 
 // Files across layers of a nested overlay have distinct (st_dev, st_ino) pairs.

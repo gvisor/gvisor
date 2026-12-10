@@ -1054,10 +1054,10 @@ type inode struct {
 	// Note that mmapFile.FD() does not necessarily match mmapFD. The latter
 	// can transition from a non-negative FD to -1 when a write-only FD is
 	// obtained for an inode previously opened read-only, but the former
-	// cannot. Thus, mmapFD == -1 indicates that *new* mappings of the inode
-	// must use the sentry page cache rather than mapping a host FD, while
-	// mmapFile.FD() == (read-only FD) is needed to ensure that *old*
-	// translations to mmapFile continue to work correctly until invalidated.
+	// cannot; in InteropModeShared (without forcePageCache), mmapFile is also
+	// bound to readFD when read and write handles are split so read-only and
+	// private mappings continue using readFD while mmapFD == -1 blocks
+	// shared-writable mappings.
 	mmapFile fsutil.MmapCachedFile
 
 	// If this inode represents a symbolic link, InteropModeShared is not in
@@ -2512,7 +2512,6 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 			}
 		} else if openReadable && d.inode.readFD.RacyLoad() < 0 {
 			readHandleWasOk := d.inode.isReadHandleOk()
-			d.inode.readFD.Store(h.fd)
 			// If the file has not been opened for writing, the new FD may
 			// be used for read-only memory mappings. If the file was
 			// previously opened for reading (without an FD), then existing
@@ -2520,18 +2519,24 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 			// invalidate those mappings.
 			if !d.inode.isWriteHandleOk() {
 				invalidateTranslations = readHandleWasOk
+				d.inode.mmapFile.SetFD(int(h.fd))
 				d.inode.mmapFD.Store(h.fd)
+			} else if d.inode.fs.opts.interop == InteropModeShared && !d.inode.fs.opts.forcePageCache {
+				// Read and write handles are split, so h.fd cannot back
+				// shared-writable mappings (keep mmapFD at -1), but it can
+				// still back read-only and private mappings via mmapFile.
 				d.inode.mmapFile.SetFD(int(h.fd))
 			}
+			d.inode.readFD.Store(h.fd)
 		} else if openWritable && d.inode.writeFD.RacyLoad() < 0 {
 			d.inode.writeFD.Store(h.fd)
 			if d.inode.readFD.RacyLoad() >= 0 {
 				// We have an existing read-only FD, but the file has just
-				// been opened for writing, so we need to start supporting
-				// writable memory mappings. However, the new FD is not
-				// readable, so we have no FD that can be used to create
-				// writable memory mappings. Switch to using the internal
-				// page cache.
+				// been opened for writing with a write-only FD, so we have no
+				// combined read-write FD for writable memory mappings. Clear
+				// mmapFD to switch to the internal page cache (or, in
+				// InteropModeShared without forcePageCache, restrict mmapFile
+				// translations to read-only via readFD).
 				invalidateTranslations = true
 				d.inode.mmapFD.Store(-1)
 			}
@@ -2541,9 +2546,10 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 		}
 	} else if openWritable && d.inode.writeFD.RacyLoad() < 0 && d.inode.mmapFD.RacyLoad() >= 0 {
 		// We have an existing read-only FD, but the file has just been
-		// opened for writing, so we need to start supporting writable
-		// memory mappings. However, we have no writable host FD. Switch to
-		// using the internal page cache.
+		// opened for writing without a writable host FD. Clear mmapFD to
+		// switch to the internal page cache (or, in InteropModeShared without
+		// forcePageCache, restrict mmapFile translations to read-only via
+		// readFD).
 		invalidateTranslations = true
 		d.inode.mmapFD.Store(-1)
 	}

@@ -56,6 +56,12 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	fs.renameMu.Unlock()
 	fs.savedDentryRW = make(map[*dentry]savedDentryRW)
 
+	// Flush local state to the remote filesystem before reading deleted files
+	// or recording which handles need to be reopened on restore.
+	if err := fs.Sync(ctx); err != nil {
+		return err
+	}
+
 	// Buffer pipe data so that it's available for reading after restore. (This
 	// is a legacy VFS1 feature.)
 	fs.syncMu.Lock()
@@ -78,11 +84,6 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 		}
 	}
 	fs.syncMu.Unlock()
-
-	// Flush local state to the remote filesystem.
-	if err := fs.Sync(ctx); err != nil {
-		return err
-	}
 
 	return fs.root.prepareSaveRecursive(ctx, opts)
 }
@@ -131,12 +132,7 @@ func (d *dentry) prepareSaveDead(ctx context.Context) error {
 			return err
 		}
 	}
-	if d.inode.isReadHandleOk() || d.inode.isWriteHandleOk() {
-		d.inode.fs.savedDentryRW[d] = savedDentryRW{
-			read:  d.inode.isReadHandleOk(),
-			write: d.inode.isWriteHandleOk(),
-		}
-	}
+	d.recordSavedRW()
 	if d.inode.fs.savedDeletedOpenDentries == nil {
 		d.inode.fs.savedDeletedOpenDentries = make(map[*dentry]struct{})
 	}
@@ -176,6 +172,26 @@ func (d *dentry) prepareSaveDeletedRegularFile(ctx context.Context) error {
 	return nil
 }
 
+func (d *dentry) recordSavedRW() {
+	read := d.inode.isReadHandleOk()
+	write := d.inode.isWriteHandleOk()
+	if write && d.inode.isRegularFile() {
+		// Only persist a write requirement for dirty cached pages; live
+		// writable regularFileFDs mark write in regularFileFD.afterLoad on
+		// restore so closed write handles (for example, after overlay copy-up
+		// of a read-only file) are not reopened.
+		d.inode.dataMu.RLock()
+		write = !d.inode.dirty.IsEmpty()
+		d.inode.dataMu.RUnlock()
+	}
+	if read || write {
+		d.inode.fs.savedDentryRW[d] = savedDentryRW{
+			read:  read,
+			write: write,
+		}
+	}
+}
+
 func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveOptions) error {
 	if opts.ValidateMetadata && d.inode.isRegularFile() && !d.inode.cachedMetadataAuthoritative() {
 		// Get updated metadata for d in case we need to perform metadata
@@ -184,12 +200,7 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 			return err
 		}
 	}
-	if d.inode.isReadHandleOk() || d.inode.isWriteHandleOk() {
-		d.inode.fs.savedDentryRW[d] = savedDentryRW{
-			read:  d.inode.isReadHandleOk(),
-			write: d.inode.isWriteHandleOk(),
-		}
-	}
+	d.recordSavedRW()
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()
 	for childName, child := range d.children {
@@ -252,6 +263,21 @@ func (i *directfsInode) afterLoad(goContext.Context) {
 // afterLoad is invoked by stateify.
 func (fd *specialFileFD) afterLoad(goContext.Context) {
 	fd.handle.fd = -1
+}
+
+// afterLoad is invoked by stateify.
+func (fd *regularFileFD) afterLoad(goContext.Context) {
+	if !fd.vfsfd.IsWritable() {
+		return
+	}
+	d := fd.dentry()
+	fs := d.inode.fs
+	if fs.savedDentryRW == nil {
+		fs.savedDentryRW = make(map[*dentry]savedDentryRW)
+	}
+	rw := fs.savedDentryRW[d]
+	rw.write = true
+	fs.savedDentryRW[d] = rw
 }
 
 // saveParent is called by stateify.

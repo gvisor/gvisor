@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
@@ -445,6 +446,9 @@ func (i *inode) allocate(ctx context.Context, mode, offset, length uint64) error
 	defer i.handleMu.RUnlock()
 	switch it := i.impl.(type) {
 	case *lisafsInode:
+		if !it.writeFDLisa.Ok() {
+			return linuxerr.EBADF
+		}
 		return it.writeFDLisa.Allocate(ctx, mode, offset, length)
 	case *directfsInode:
 		return unix.Fallocate(int(i.writeFD.RacyLoad()), uint32(mode), int64(offset), int64(length))

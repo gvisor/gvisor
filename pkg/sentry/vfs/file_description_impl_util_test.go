@@ -24,8 +24,10 @@ import (
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -247,5 +249,75 @@ func TestWritable(t *testing.T) {
 	}
 	if n, err := fd.PWrite(ctx, writeIOSeq, 2, WriteOptions{}); n != 0 && !linuxerr.Equals(linuxerr.EINVAL, err) {
 		t.Errorf("PWrite: got err (%v, %v), wanted (0, EINVAL)", n, err)
+	}
+}
+
+type forbidMMapFD struct {
+	fileDescription
+	DentryMetadataFileDescriptionImpl
+	t *testing.T
+}
+
+func (fd *forbidMMapFD) Release(context.Context) {}
+
+func (fd *forbidMMapFD) ConfigureMMap(context.Context, *memmap.MMapOpts) error {
+	fd.t.Error("FileDescriptionImpl.ConfigureMMap called despite invalid open mode")
+	return nil
+}
+
+func TestConfigureMMapChecksOpenMode(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+	var vfsObj VirtualFilesystem
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	defer vfsObj.Release(ctx)
+
+	vd := vfsObj.NewAnonVirtualDentry("mmapModeFD")
+	defer vd.DecRef(ctx)
+
+	newFD := func(flags uint32) *FileDescription {
+		fd := &forbidMMapFD{t: t}
+		if err := fd.vfsfd.Init(fd, flags, creds, vd.Mount(), vd.Dentry(), &FileDescriptionOptions{}); err != nil {
+			t.Fatalf("FileDescription.Init(%#x): %v", flags, err)
+		}
+		return &fd.vfsfd
+	}
+
+	privOpts := memmap.MMapOpts{
+		Length:   uint64(hostarch.PageSize),
+		Private:  true,
+		Perms:    hostarch.Read,
+		MaxPerms: hostarch.Read,
+	}
+	sharedWriteOpts := memmap.MMapOpts{
+		Length:   uint64(hostarch.PageSize),
+		Private:  false,
+		Perms:    hostarch.Read,
+		MaxPerms: hostarch.AnyAccess,
+	}
+
+	wfd := newFD(linux.O_WRONLY)
+	defer wfd.DecRef(ctx)
+	if err := wfd.ConfigureMMap(ctx, &privOpts); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Fatalf("O_WRONLY ConfigureMMap() = %v, want EACCES", err)
+	}
+
+	rfd := newFD(linux.O_RDONLY)
+	defer rfd.DecRef(ctx)
+	if err := rfd.ConfigureMMap(ctx, &sharedWriteOpts); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Fatalf("O_RDONLY shared-writable ConfigureMMap() = %v, want EACCES", err)
+	}
+
+	var opath opathFD
+	if err := opath.vfsfd.Init(&opath, linux.O_PATH, creds, vd.Mount(), vd.Dentry(), &FileDescriptionOptions{}); err != nil {
+		t.Fatalf("opathFD.Init: %v", err)
+	}
+	defer opath.vfsfd.DecRef(ctx)
+	for _, opts := range []memmap.MMapOpts{privOpts, sharedWriteOpts} {
+		if err := opath.vfsfd.ConfigureMMap(ctx, &opts); !linuxerr.Equals(linuxerr.EBADF, err) {
+			t.Fatalf("O_PATH ConfigureMMap(private=%t) = %v, want EBADF", opts.Private, err)
+		}
 	}
 }

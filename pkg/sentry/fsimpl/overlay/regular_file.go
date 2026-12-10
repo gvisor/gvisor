@@ -428,70 +428,305 @@ func (fd *regularFileFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintpt
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
-	if fd.dentry().fs.creatorLandlock != nil {
-		// A mapping reaches the top layer file's data even if the file was
-		// mapped before, so it needs the rights of switching fd to the
-		// copied-up file, like read(2) does.
-		wrappedFD, err := fd.getCurrentFD(ctx)
-		if err != nil {
-			return err
-		}
-		wrappedFD.DecRef(ctx)
-	}
-	if err := fd.ensureMappable(ctx, opts); err != nil {
+	mappable, err := fd.ensureMappable(ctx, opts)
+	if err != nil {
 		return err
 	}
-	return vfs.GenericConfigureMMap(&fd.vfsfd, fd.dentry(), opts)
+	return vfs.GenericConfigureMMap(&fd.vfsfd, mappable, opts)
 }
 
-// ensureMappable ensures that fd.dentry().wrappedMappable is not nil.
-func (fd *regularFileFD) ensureMappable(ctx context.Context, opts *memmap.MMapOpts) error {
-	d := fd.dentry()
+// isPerFDMappable reports whether m's lifetime is tied to fd rather than
+// outliving fd across the underlying dentry (including a per-FD Mappable
+// returned directly by a nested overlay regularFileFD).
+func isPerFDMappable(fd *vfs.FileDescription, m memmap.Mappable) bool {
+	if m == any(fd.Impl()) {
+		return true
+	}
+	if rfd, ok := fd.Impl().(*regularFileFD); ok {
+		return m != any(rfd.dentry())
+	}
+	return false
+}
 
-	// Fast path if we already have a Mappable for the current top layer.
-	if d.isMappable.Load() != 0 {
-		return nil
+// Values for dentry.isMappable. A non-zero value indicates that
+// dentry.wrappedMappable is non-nil. The low bits record which classes of
+// mappings may bypass calling the current top layer's ConfigureMMap;
+// dentryMappableSentryOwnedBit is an independent bit recording whether
+// fast-path mappings should set opts.SentryOwnedContent.
+const (
+	// dentryMappableNone indicates that wrappedMappable is nil (either never
+	// mapped, or mapped directly through per-FD upper Mappables).
+	dentryMappableNone uint32 = 0
+
+	// dentryMappableValidate indicates that wrappedMappable is non-nil, but
+	// ConfigureMMap must consult the current top layer to validate mapping
+	// compatibility and options.
+	dentryMappableValidate uint32 = 1
+
+	// dentryMappableRead indicates that private and read-only shared mappings
+	// have been validated and may use wrappedMappable directly, while
+	// shared-writable mappings must still consult the top layer. (If a
+	// gofer InteropModeShared inode loses its read host FD, or a
+	// shared-writable mapping loses its combined read-write host FD, faulting
+	// fails closed with SIGBUS via gofer.dentry.Translate returning
+	// BusError{ENODEV}.)
+	dentryMappableRead uint32 = 2
+
+	// dentryMappableSharedWrite indicates that all mappings (including
+	// shared-writable mappings) may use wrappedMappable directly.
+	dentryMappableSharedWrite uint32 = 3
+
+	// dentryMappableLevelMask masks the validation level bits above.
+	dentryMappableLevelMask uint32 = 3
+
+	// dentryMappableSentryOwnedBit indicates that fast-path mappings also set
+	// opts.SentryOwnedContent = true.
+	dentryMappableSentryOwnedBit uint32 = 1 << 2
+)
+
+func canUseCachedMappable(state uint32, opts *memmap.MMapOpts, sharedWrite bool) bool {
+	level := state & dentryMappableLevelMask
+	if level < dentryMappableRead || (sharedWrite && level < dentryMappableSharedWrite) {
+		return false
+	}
+	if state&dentryMappableSentryOwnedBit != 0 {
+		opts.SentryOwnedContent = true
+	}
+	return true
+}
+
+func mappableState(platformEffect memmap.MMapPlatformEffect, requirePlatformEffect, sharedWrite, sentryOwned bool) uint32 {
+	if platformEffect != memmap.PlatformEffectDefault || requirePlatformEffect {
+		return dentryMappableValidate
+	}
+	state := dentryMappableRead
+	if sharedWrite {
+		state = dentryMappableSharedWrite
+	}
+	if sentryOwned {
+		state |= dentryMappableSentryOwnedBit
+	}
+	return state
+}
+
+func mergeMappableState(cur, next uint32) uint32 {
+	level := max(cur&dentryMappableLevelMask, next&dentryMappableLevelMask)
+	return level | ((cur | next) & dentryMappableSentryOwnedBit)
+}
+
+// ensureMappable validates opts against the current top layer and returns the
+// memmap.Mappable to install for this mapping: fd.dentry() when sharing
+// d.wrappedMappable across the dentry, or the open's own upper Mappable for
+// already-copied-up files backed by a per-FD Mappable.
+func (fd *regularFileFD) ensureMappable(ctx context.Context, opts *memmap.MMapOpts) (memmap.Mappable, error) {
+	d := fd.dentry()
+	sharedWrite := !opts.Private && opts.MaxPerms.Write
+
+	// Fast path if the cached Mappable already covers opts. Shared-writable
+	// mappings still consult the top layer until validated because a filesystem
+	// may allow private and read-only mappings while rejecting shared-writable
+	// ones without a host FD. Skip the unlocked fast path when creatorLandlock
+	// is set so concurrent copy-up is serialized under copyMu.
+	if d.fs.creatorLandlock == nil && canUseCachedMappable(d.isMappable.Load(), opts, sharedWrite) {
+		return d, nil
 	}
 
 	// Only permit mmap of regular files, since other file types may have
 	// unpredictable behavior when mmapped (e.g. /dev/zero).
 	if d.mode.Load()&linux.S_IFMT != linux.S_IFREG {
-		return linuxerr.ENODEV
+		return nil, linuxerr.ENODEV
 	}
 
-	// Get a Mappable for the current top layer.
+	return fd.ensureMappableSlow(ctx, opts, sharedWrite)
+}
+
+// +checkescape
+func (fd *regularFileFD) ensureMappableSlow(ctx context.Context, opts *memmap.MMapOpts, sharedWrite bool) (memmap.Mappable, error) {
+	d := fd.dentry()
+
+	// Get or validate a Mappable for the current top layer.
 	fdIdx := fd.lockIndex()
 	fd.mu.NestedLock(fdIdx)
 	defer fd.mu.NestedUnlock(fdIdx)
 	d.copyMu.RLock()
 	defer d.copyMu.RUnlock()
-	if d.isMappable.Load() != 0 {
-		return nil
+	var wrappedFD *vfs.FileDescription
+	if d.fs.creatorLandlock != nil {
+		// A mapping reaches the top layer file's data even if the file was
+		// mapped before, so it needs the rights of switching fd to the
+		// copied-up file, like read(2) does. Checking under copyMu.RLock
+		// prevents a concurrent copy-up from bypassing creatorLandlock.
+		var err error
+		wrappedFD, err = fd.currentFDLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	wrappedFD, err := fd.currentFDLocked(ctx)
+	curState := d.isMappable.Load()
+	if canUseCachedMappable(curState, opts, sharedWrite) {
+		return d, nil
+	}
+	if wrappedFD == nil {
+		var err error
+		wrappedFD, err = fd.currentFDLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	copiedUp := d.isCopiedUp()
+	dataIdx := d.dataLockIndex()
+	var pinnedID *vfs.FileDescription
+	if curState != dentryMappableNone && !copiedUp {
+		// If d already pins a lower-layer per-FD MappingIdentity (e.g., when
+		// re-validating after save/restore), validate that exact FD so its own
+		// restored backing handle is checked.
+		d.dataMu.NestedRLock(dataIdx)
+		pinnedID = d.wrappedMappingIdentity
+		d.dataMu.NestedRUnlock(dataIdx)
+		if pinnedID != nil {
+			wrappedFD = pinnedID
+		}
+	}
+
+	// Reuse opts in place to avoid heap-allocating a memmap.MMapOpts copy on
+	// the slow path; restore caller-owned fields before returning.
+	origPlatformEffect := opts.PlatformEffect
+	origRequirePlatformEffect := opts.RequirePlatformEffect
+	origSentryOwned := opts.SentryOwnedContent
+	origNameMut := opts.NameMut
+	origOffset := opts.Offset
+	opts.Mappable = nil
+	opts.MappingIdentity = nil
+	opts.SentryOwnedContent = false
+	opts.PlatformEffect = memmap.PlatformEffectDefault
+	opts.RequirePlatformEffect = false
+	err := wrappedFD.ConfigureMMap(ctx, opts)
+	mappable := opts.Mappable
+	id := opts.MappingIdentity
+	layerPlatformEffect := opts.PlatformEffect
+	layerRequirePlatformEffect := opts.RequirePlatformEffect
+	layerSentryOwned := opts.SentryOwnedContent
+	opts.Mappable = nil
+	opts.MappingIdentity = nil
+	opts.PlatformEffect = origPlatformEffect
+	opts.RequirePlatformEffect = origRequirePlatformEffect
+	opts.SentryOwnedContent = origSentryOwned
+	opts.NameMut = origNameMut
+	opts.Offset = origOffset
 	if err != nil {
-		return err
+		if id != nil {
+			id.DecRef(ctx)
+		}
+		return nil, err
 	}
-	if err := wrappedFD.ConfigureMMap(ctx, opts); err != nil {
-		return err
+	perFDMappable := isPerFDMappable(wrappedFD, mappable)
+	// Reject nil Mappables, non-FD MappingIdentities (such as kcov's per-open
+	// SpecialMappable), and per-FD upper Mappables when a lower-layer shared
+	// Mappable is already installed on d awaiting a deferred switch.
+	if mappable == nil || id != wrappedFD || (copiedUp && perFDMappable && curState != dentryMappableNone) {
+		if id != nil {
+			id.DecRef(ctx)
+		}
+		return nil, linuxerr.ENODEV
 	}
-	if opts.MappingIdentity != nil {
-		opts.MappingIdentity.DecRef(ctx)
-		opts.MappingIdentity = nil
+	if copiedUp && perFDMappable {
+		// Already-copied-up (including pure-upper) files with no existing
+		// lower Mappable have no future copy-up to coordinate. Return this
+		// open's Mappable directly without sharing it across the dentry;
+		// fd.copiedUp is true, so fd.cachedFD keeps wrappedFD alive until
+		// fd.Release, and ConfigureMMap pins &fd.vfsfd as the MappingIdentity.
+		id.DecRef(ctx)
+		if layerPlatformEffect > opts.PlatformEffect {
+			opts.PlatformEffect = layerPlatformEffect
+		}
+		if layerRequirePlatformEffect {
+			opts.RequirePlatformEffect = true
+		}
+		if layerSentryOwned {
+			opts.SentryOwnedContent = true
+		}
+		return mappable, nil
+	}
+	// For a read-only lower-layer per-FD Mappable, retain its MappingIdentity
+	// on d until copy-up or dentry destruction so closing the first FD does not
+	// release the Mappable used by later FDs or save/restore.
+	var pinFD *vfs.FileDescription
+	if !copiedUp && perFDMappable && pinnedID == nil {
+		pinFD = wrappedFD
+	} else {
+		id.DecRef(ctx)
+	}
+	// A lower-layer file in a writable overlay may later be copied up to a
+	// non-sentry-owned upper layer, so only propagate SentryOwnedContent once
+	// copied up or when there is no upper layer.
+	sentryOwned := layerSentryOwned && (copiedUp || !d.fs.opts.UpperRoot.Ok())
+	nextState := mappableState(layerPlatformEffect, layerRequirePlatformEffect, sharedWrite, sentryOwned)
+	// Fast lock-free upgrade when wrappedMappable is already installed and
+	// cannot still be pointing at a lower layer awaiting a deferred switch.
+	if !(copiedUp && curState == dentryMappableValidate) {
+		for cur := d.isMappable.Load(); cur != dentryMappableNone; cur = d.isMappable.Load() {
+			merged := mergeMappableState(cur, nextState)
+			if merged == cur || d.isMappable.CompareAndSwap(cur, merged) {
+				if pinFD != nil {
+					pinFD.DecRef(ctx)
+				}
+				if layerPlatformEffect > opts.PlatformEffect {
+					opts.PlatformEffect = layerPlatformEffect
+				}
+				if layerRequirePlatformEffect {
+					opts.RequirePlatformEffect = true
+				}
+				if sentryOwned {
+					opts.SentryOwnedContent = true
+				}
+				return d, nil
+			}
+		}
 	}
 	// Use this Mappable for all mappings of this layer (unless we raced with
-	// another call to ensureMappable).
+	// another call to ensureMappable) and advance d.isMappable.
 	mapsIdx := d.mapsLockIndex()
 	d.mapsMu.NestedLock(mapsIdx)
-	defer d.mapsMu.NestedUnlock(mapsIdx)
-	dataIdx := d.dataLockIndex()
-	d.dataMu.NestedLock(dataIdx)
-	defer d.dataMu.NestedUnlock(dataIdx)
+	var lowerMappingIdentity *vfs.FileDescription
+	var switchErr error
 	if d.wrappedMappable == nil {
-		d.wrappedMappable = opts.Mappable
-		d.isMappable.Store(1)
+		d.dataMu.NestedLock(dataIdx)
+		d.wrappedMappable = mappable
+		d.wrappedMappingIdentity = pinFD
+		pinFD = nil
+		d.lowerMappingsActive = !copiedUp && d.fs.opts.UpperRoot.Ok()
+		d.isMappable.Store(nextState)
+		d.dataMu.NestedUnlock(dataIdx)
+	} else if copiedUp && d.lowerMappingsActive {
+		lowerMappingIdentity, switchErr = d.switchToUpperMappableLocked(ctx, mappable, nextState, false /* skipData */)
+	} else {
+		for cur := d.isMappable.Load(); ; cur = d.isMappable.Load() {
+			merged := mergeMappableState(cur, nextState)
+			if merged == cur || d.isMappable.CompareAndSwap(cur, merged) {
+				break
+			}
+		}
 	}
-	return nil
+	d.mapsMu.NestedUnlock(mapsIdx)
+	if pinFD != nil {
+		pinFD.DecRef(ctx)
+	}
+	if lowerMappingIdentity != nil {
+		lowerMappingIdentity.DecRef(ctx)
+	}
+	if switchErr != nil {
+		return nil, switchErr
+	}
+	if layerPlatformEffect > opts.PlatformEffect {
+		opts.PlatformEffect = layerPlatformEffect
+	}
+	if layerRequirePlatformEffect {
+		opts.RequirePlatformEffect = true
+	}
+	if sentryOwned {
+		opts.SentryOwnedContent = true
+	}
+	return d, nil
 }
 
 // AddMapping implements memmap.Mappable.AddMapping.
@@ -502,7 +737,7 @@ func (d *dentry) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar host
 	if err := d.wrappedMappable.AddMapping(ctx, ms, ar, offset, writable); err != nil {
 		return err
 	}
-	if !d.isCopiedUp() {
+	if d.lowerMappingsActive {
 		d.lowerMappings.AddMapping(ms, ar, offset, writable)
 	}
 	return nil
@@ -514,7 +749,7 @@ func (d *dentry) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar h
 	d.mapsMu.NestedLock(mapsIdx)
 	defer d.mapsMu.NestedUnlock(mapsIdx)
 	d.wrappedMappable.RemoveMapping(ctx, ms, ar, offset, writable)
-	if !d.isCopiedUp() {
+	if d.lowerMappingsActive {
 		d.lowerMappings.RemoveMapping(ms, ar, offset, writable)
 	}
 }
@@ -527,7 +762,7 @@ func (d *dentry) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR,
 	if err := d.wrappedMappable.CopyMapping(ctx, ms, srcAR, dstAR, offset, writable); err != nil {
 		return err
 	}
-	if !d.isCopiedUp() {
+	if d.lowerMappingsActive {
 		d.lowerMappings.AddMapping(ms, dstAR, offset, writable)
 	}
 	return nil
