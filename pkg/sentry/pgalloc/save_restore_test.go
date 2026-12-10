@@ -758,9 +758,18 @@ func TestAsyncLoadTempRefsOverlap(t *testing.T) {
 	f := newSaveTestMemoryFile(t, "", false)
 	fr := allocateSaveTestPages(t, f)
 	amfl := asyncMemoryFileLoad{
-		f:                f,
-		partialPageReads: make(map[uint64]int),
+		f:            f,
+		partialPages: true,
 	}
+	// A read of whole pages does not need the map.
+	wholePages := memmap.FileRange{fr.Start, fr.Start + 2*page}
+	f.mu.Lock()
+	amfl.incTempRefsLocked(wholePages)
+	f.mu.Unlock()
+	if amfl.partialPageReads != nil {
+		t.Error("read of whole pages allocated the partial-page map")
+	}
+	amfl.decTempRefs(wholePages)
 	sharedPage := memmap.FileRange{fr.Start + 2*page, fr.Start + 3*page}
 	// The first read covers two partial pages and the whole page between
 	// them. The second read covers another part of the last page.
@@ -796,8 +805,8 @@ func TestAsyncLoadTempRefsOverlap(t *testing.T) {
 		t.Error("only the inner page should still have a temporary reference")
 	}
 	amfl.decTempRefs(fourth)
-	if len(amfl.partialPageReads) != 0 || !f.HasUniqueRef(fr) {
-		t.Error("page loader still holds a reference after all reads finish")
+	if amfl.partialPageReads != nil || !f.HasUniqueRef(fr) {
+		t.Error("page loader still holds a reference or its counts after all reads finish")
 	}
 }
 

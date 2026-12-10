@@ -1367,9 +1367,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			doneCallback: opts.DoneCallback,
 			timeline:     mfTimeline.Transfer(),
 		}
-		if len(savedRanges) != 0 && pb.SavedBlockSize < uint64(hostarch.PageSize) {
-			amfl.partialPageReads = make(map[uint64]int)
-		}
+		amfl.partialPages = len(savedRanges) != 0 && pb.SavedBlockSize < uint64(hostarch.PageSize)
 		amfl.pf.amflsMu.Lock()
 		if err := amfl.pf.err(); err != nil {
 			amfl.pf.amflsMu.Unlock()
@@ -1630,9 +1628,14 @@ type asyncMemoryFileLoad struct {
 	// for which aplUnloadedInfo.started == false.
 	minUnstarted uint64
 
+	// partialPages is true if reads can cover parts of pages. It is
+	// immutable.
+	partialPages bool
+
 	// partialPageReads counts the in-flight background reads of part of each
 	// page. The loader holds one temporary reference on the page while the
-	// count is positive. The map is nil if reads are whole pages.
+	// count is positive. The map is nil while no such read is in flight, so
+	// that a finished load does not keep its storage.
 	//
 	// partialPageReads is used only by the AsyncPagesFileLoad.main goroutine,
 	// which increments counts with f.mu locked and decrements them without
@@ -1722,6 +1725,9 @@ func (amfl *asyncMemoryFileLoad) countPartialPages(fr memmap.FileRange, delta in
 		case newCount == 0:
 			delete(amfl.partialPageReads, off)
 		default:
+			if amfl.partialPageReads == nil {
+				amfl.partialPageReads = make(map[uint64]int)
+			}
 			amfl.partialPageReads[off] = newCount
 		}
 		return count == 0 || count+delta == 0
@@ -1740,7 +1746,7 @@ func (amfl *asyncMemoryFileLoad) countPartialPages(fr memmap.FileRange, delta in
 
 // Preconditions: amfl.f.mu must be locked.
 func (amfl *asyncMemoryFileLoad) incTempRefsLocked(fr memmap.FileRange) {
-	if amfl.partialPageReads != nil {
+	if amfl.partialPages {
 		fr = amfl.countPartialPages(fr, 1)
 	}
 	if fr.Length() != 0 {
@@ -1749,8 +1755,12 @@ func (amfl *asyncMemoryFileLoad) incTempRefsLocked(fr memmap.FileRange) {
 }
 
 func (amfl *asyncMemoryFileLoad) decTempRefs(fr memmap.FileRange) {
-	if amfl.partialPageReads != nil {
+	if amfl.partialPages {
 		fr = amfl.countPartialPages(fr, -1)
+		if len(amfl.partialPageReads) == 0 {
+			// Maps don't shrink, so drop this one.
+			amfl.partialPageReads = nil
+		}
 	}
 	if fr.Length() != 0 {
 		amfl.f.decAsyncLoadTempRef(fr)
