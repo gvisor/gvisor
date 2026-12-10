@@ -1194,6 +1194,20 @@ func TestTPUProxyEnabled(t *testing.T) {
 	}
 }
 
+func TestValidateDevicesTPUVFIO(t *testing.T) {
+	ctrl := specs.LinuxDevice{Path: "/dev/vfio/vfio", Type: "c", Major: 10, Minor: 196}
+	dev0 := specs.LinuxDevice{Path: "/dev/vfio/0", Type: "c", Major: 244, Minor: 0}
+	dev1 := specs.LinuxDevice{Path: "/dev/vfio/1", Type: "c", Major: 244, Minor: 1}
+	dev4 := specs.LinuxDevice{Path: "/dev/vfio/4", Type: "c", Major: 244, Minor: 4}
+
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, ctrl}, []specs.LinuxDevice{dev4, ctrl}); err != nil {
+		t.Errorf("validateDevices(shifted /dev/vfio/0 -> /dev/vfio/4) failed: %v", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, ctrl}); err == nil {
+		t.Error("validateDevices(count mismatch) succeeded, want error")
+	}
+}
+
 // TestCopySpec checks that spec copies hold the given spec, and that the copy
 // is actually sealed (i.e. read-only).
 func TestCopySpec(t *testing.T) {

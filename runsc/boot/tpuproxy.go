@@ -39,11 +39,12 @@ const (
 // setTPUDeviceRemapMetadata records the set of accessible TPUs for remapping
 // after restore.
 func (l *Loader) setTPUDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
-	if !vfio.AnyDevicesOpen(l.k.VFS()) {
+	guestByHost := vfio.GuestGroupByHostGroup(l.k.VFS())
+	if len(guestByHost) == 0 && !vfio.AnyDevicesOpen(l.k.VFS()) {
 		return nil
 	}
 	ctx := l.k.SupervisorContext()
-	ids, err := getTPUDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs())
+	ids, err := getTPUDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), guestByHost)
 	if err != nil {
 		return fmt.Errorf("failed to get TPU device IDs: %w", err)
 	}
@@ -68,7 +69,7 @@ func (r *restorer) prepareTPURestoreContextLocked(ctx context.Context, l *Loader
 		if err := json.Unmarshal([]byte(idsJSON), &oldIDs); err != nil {
 			return ctx, fmt.Errorf("failed to unmarshal checkpointed TPU device IDs: %w", err)
 		}
-		newIDs, err := getTPUDeviceRemapIDs(ctx, l.k, l.containerSpecs)
+		newIDs, err := getTPUDeviceRemapIDs(ctx, l.k, l.containerSpecs, nil)
 		if err != nil {
 			return ctx, fmt.Errorf("failed to get TPU device IDs: %w", err)
 		}
@@ -87,7 +88,7 @@ func (r *restorer) prepareTPURestoreContextLocked(ctx context.Context, l *Loader
 	return ctx, nil
 }
 
-func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[string]*specs.Spec) ([]vfio.TPUDeviceRemapID, error) {
+func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[string]*specs.Spec, guestByHost map[uint32]uint32) ([]vfio.TPUDeviceRemapID, error) {
 	groups := make(map[uint32]struct{})
 	for _, spec := range specs {
 		if spec.Linux != nil {
@@ -103,10 +104,14 @@ func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[strin
 	}
 
 	var ids []vfio.TPUDeviceRemapID
-	for groupNum := range groups {
-		bdfs, err := getTPUBDFsInGroup(groupNum)
+	for hostGroupNum := range groups {
+		bdfs, err := getTPUBDFsInGroup(hostGroupNum)
 		if err != nil {
 			return nil, err
+		}
+		groupNum := hostGroupNum
+		if guestNum, ok := guestByHost[hostGroupNum]; ok {
+			groupNum = guestNum
 		}
 		for _, bdf := range bdfs {
 			ids = append(ids, vfio.TPUDeviceRemapID{
@@ -124,7 +129,11 @@ func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[strin
 }
 
 func getTPUBDFsInGroup(groupNum uint32) ([]string, error) {
-	groupDir := fmt.Sprintf("/sys/kernel/iommu_groups/%d/devices", groupNum)
+	return getTPUBDFsInGroupFromSysfs("/sys", groupNum)
+}
+
+func getTPUBDFsInGroupFromSysfs(sysfsRoot string, groupNum uint32) ([]string, error) {
+	groupDir := fmt.Sprintf("%s/kernel/iommu_groups/%d/devices", sysfsRoot, groupNum)
 	entries, err := safeReadDir(groupDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read IOMMU group directory %s: %w", groupDir, err)
@@ -133,7 +142,10 @@ func getTPUBDFsInGroup(groupNum uint32) ([]string, error) {
 	var bdfs []string
 	for _, entry := range entries {
 		bdf := entry
-		vendorPath := fmt.Sprintf("/sys/bus/pci/devices/%s/vendor", bdf)
+		// Read vendor through the IOMMU group device symlink rather than
+		// /sys/bus/pci/devices: the sentry chroot bind-mounts only
+		// /sys/kernel/iommu_groups/<group> and /sys/devices/pci* (not /sys/bus).
+		vendorPath := fmt.Sprintf("%s/%s/vendor", groupDir, bdf)
 		vendorBytes, err := safeReadFile(vendorPath)
 		if err != nil {
 			continue
@@ -200,9 +212,9 @@ func makeTPUDeviceRemapping(oldIDs, newIDs []vfio.TPUDeviceRemapID) (*vfio.TPUDe
 	dr := &vfio.TPUDeviceRemapping{
 		NewBDFByOldBDF:     make(map[string]string),
 		NewGroupByOldGroup: make(map[uint32]uint32),
+		OldGroupByNewGroup: make(map[uint32]uint32),
 		NewGroupByNewBDF:   make(map[string]uint32),
 	}
-	oldGroupByNewGroup := make(map[uint32]uint32)
 	for i := range oldIDs {
 		oldID := oldIDs[i]
 		newID := newIDs[i]
@@ -212,7 +224,7 @@ func makeTPUDeviceRemapping(oldIDs, newIDs []vfio.TPUDeviceRemapID) (*vfio.TPUDe
 				return nil, fmt.Errorf("old group %d was split into multiple new groups (%d and %d)", oldID.GroupNum, existingNewGroup, newID.GroupNum)
 			}
 		}
-		if existingOldGroup, ok := oldGroupByNewGroup[newID.GroupNum]; ok {
+		if existingOldGroup, ok := dr.OldGroupByNewGroup[newID.GroupNum]; ok {
 			if existingOldGroup != oldID.GroupNum {
 				return nil, fmt.Errorf("multiple old groups (%d and %d) were merged into new group %d", existingOldGroup, oldID.GroupNum, newID.GroupNum)
 			}
@@ -220,8 +232,8 @@ func makeTPUDeviceRemapping(oldIDs, newIDs []vfio.TPUDeviceRemapID) (*vfio.TPUDe
 
 		dr.NewBDFByOldBDF[oldID.BDF] = newID.BDF
 		dr.NewGroupByOldGroup[oldID.GroupNum] = newID.GroupNum
+		dr.OldGroupByNewGroup[newID.GroupNum] = oldID.GroupNum
 		dr.NewGroupByNewBDF[newID.BDF] = newID.GroupNum
-		oldGroupByNewGroup[newID.GroupNum] = oldID.GroupNum
 	}
 	return dr, nil
 }

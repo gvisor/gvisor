@@ -50,6 +50,8 @@ var (
 type tpuproxy struct {
 	mu      sync.Mutex                           `state:"nosave"`
 	openFDs map[vfs.FileDescriptionImpl]struct{} `state:"nosave"`
+	// devices maps guest VFIO group numbers to their registered tpuDevice.
+	devices map[uint32]*tpuDevice
 }
 
 func (t *tpuproxy) trackFD(fd vfs.FileDescriptionImpl) {
@@ -88,8 +90,11 @@ type tpuDevice struct {
 
 	// minor is the device minor number.
 	minor uint32
-	// num is the number of the device in the dev filesystem (e.g /dev/vfio/0).
+	// num is the guest device number in the dev filesystem (e.g. /dev/vfio/0).
 	num uint32
+	// hostNum is the host VFIO group number backing this device. It starts equal
+	// to num and may be remapped across checkpoint/restore.
+	hostNum uint32
 	// useDevGofer indicates whether to use device gofer to open the TPU device.
 	useDevGofer bool
 	// tpuproxy is the TPU proxy object.
@@ -101,7 +106,7 @@ func (dev *tpuDevice) Open(ctx context.Context, mnt *vfs.Mount, d *vfs.Dentry, o
 	dev.mu.Lock()
 	defer dev.mu.Unlock()
 
-	devPath := filepath.Join("vfio", strconv.Itoa(int(dev.num)))
+	devPath := filepath.Join("vfio", strconv.Itoa(int(dev.hostNum)))
 	hostFD, containerName, err := openHostFD(ctx, devPath, opts.Flags, dev.useDevGofer)
 	if err != nil {
 		return nil, err
@@ -175,6 +180,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, useDevGofer bool) error {
 	}
 	tpuproxy := &tpuproxy{
 		openFDs: make(map[vfs.FileDescriptionImpl]struct{}),
+		devices: make(map[uint32]*tpuDevice),
 	}
 	return vfsObj.RegisterDevice(vfs.CharDevice, linux.MISC_MAJOR, VFIO_MINOR, &vfioDevice{
 		useDevGofer: useDevGofer,
@@ -199,16 +205,55 @@ func RegisterTPUDevice(vfsObj *vfs.VirtualFilesystem, minor, deviceNum uint32, u
 	if vfsObj.IsDeviceRegistered(vfs.CharDevice, major, minor) {
 		return nil
 	}
-	return vfsObj.RegisterDevice(vfs.CharDevice, major, minor, &tpuDevice{
+	dev := &tpuDevice{
 		minor:       minor,
 		num:         deviceNum,
+		hostNum:     deviceNum,
 		useDevGofer: useDevGofer,
 		tpuproxy:    tpuproxy,
-	}, &vfs.RegisterDeviceOptions{
+	}
+	if err := vfsObj.RegisterDevice(vfs.CharDevice, major, minor, dev, &vfs.RegisterDeviceOptions{
 		GroupName: tpuDeviceGroupName,
 		Pathname:  path.Join("vfio", strconv.Itoa(int(deviceNum))),
 		FilePerms: 0666,
-	})
+	}); err != nil {
+		return err
+	}
+	tpuproxy.mu.Lock()
+	tpuproxy.devices[deviceNum] = dev
+	tpuproxy.mu.Unlock()
+	return nil
+}
+
+// forEachTPUDevice calls fn with the guest and host VFIO group numbers of
+// each registered TPU device.
+func forEachTPUDevice(vfsObj *vfs.VirtualFilesystem, fn func(guestNum, hostNum uint32)) {
+	tpuproxy := tpuproxyFromVFS(vfsObj)
+	if tpuproxy == nil {
+		return
+	}
+	// tpuDevice.mu is acquired before tpuproxy.mu (see tpuDevice.Open), so
+	// collect the devices before locking each of them.
+	tpuproxy.mu.Lock()
+	devs := make([]*tpuDevice, 0, len(tpuproxy.devices))
+	for _, dev := range tpuproxy.devices {
+		devs = append(devs, dev)
+	}
+	tpuproxy.mu.Unlock()
+	for _, dev := range devs {
+		dev.mu.Lock()
+		guestNum, hostNum := dev.num, dev.hostNum
+		dev.mu.Unlock()
+		fn(guestNum, hostNum)
+	}
+}
+
+// GuestGroupByHostGroup returns a map from current host VFIO group numbers to
+// their corresponding guest VFIO group numbers.
+func GuestGroupByHostGroup(vfsObj *vfs.VirtualFilesystem) map[uint32]uint32 {
+	res := make(map[uint32]uint32)
+	forEachTPUDevice(vfsObj, func(guestNum, hostNum uint32) { res[hostNum] = guestNum })
+	return res
 }
 
 func tpuproxyFromVFS(vfsObj *vfs.VirtualFilesystem) *tpuproxy {

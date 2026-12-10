@@ -43,6 +43,7 @@ type TPUDeviceRemapID struct {
 type TPUDeviceRemapping struct {
 	NewBDFByOldBDF     map[string]string
 	NewGroupByOldGroup map[uint32]uint32
+	OldGroupByNewGroup map[uint32]uint32
 	NewGroupByNewBDF   map[string]uint32
 }
 
@@ -53,6 +54,16 @@ func TPUDeviceRemappingFromContext(ctx goContext.Context) *TPUDeviceRemapping {
 		return r.(*TPUDeviceRemapping)
 	}
 	return nil
+}
+
+func (dev *tpuDevice) afterLoad(ctx goContext.Context) {
+	dr := TPUDeviceRemappingFromContext(ctx)
+	if dr == nil {
+		return
+	}
+	if newGroup, ok := dr.NewGroupByOldGroup[dev.num]; ok {
+		dev.hostNum = newGroup
+	}
 }
 
 func (fd *tpuFD) beforeSave() {
@@ -79,7 +90,7 @@ func (fd *tpuFD) afterLoad(ctx goContext.Context) {
 	}
 	fd.memmapFile.SetFD(int(fd.hostFD))
 
-	fd.device.num = newGroup
+	fd.device.hostNum = newGroup
 
 	fd.device.tpuproxy.trackFD(fd)
 }
