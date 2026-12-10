@@ -70,40 +70,131 @@ type TCB struct {
 	// firstFin holds a pointer to the first stream to send a FIN.
 	firstFin *stream
 
+	// lastDirReply is true if the last segment that set the reset state, or that
+	// was accepted in the reset state, was in the reply direction.
+	lastDirReply bool
+
+	// lastRST is true if the last segment that set the reset state, or that was
+	// accepted in the reset state, had the RST flag set.
+	lastRST bool
+
+	// lastSYN is true if the last segment accepted in the reset state was a bare
+	// SYN in the original direction. That SYN is recorded in ignoredSyn.
+	lastSYN bool
+
+	// ignoredSyn holds the fields of the SYN that lastSYN refers to.
+	ignoredSyn synInfo
+
 	// state is the current state of the stream.
 	state Result
 }
 
-// Init initializes the state of the TCB according to the initial SYN.
-func (t *TCB) Init(initialSyn header.TCP, dataLen int) Result {
+// synInfo holds the fields of a SYN that start a handshake.
+//
+// +stateify savable
+type synInfo struct {
+	iss      seqnum.Value
+	length   seqnum.Size
+	window   seqnum.Value
+	shiftCnt int
+}
+
+// synInfoOf returns the fields of the SYN segment that Init and the reset
+// resynchronization need.
+func synInfoOf(syn header.TCP, dataLen int) synInfo {
+	return synInfo{
+		iss:    seqnum.Value(syn.SequenceNumber()),
+		length: logicalLenSyn(syn, dataLen),
+		// Even though "end" is a sequence number, we don't know the initial
+		// receive sequence number yet, so the window size is stored until we
+		// get a SYN from the server.
+		window: seqnum.Value(syn.WindowSize()),
+		// TODO(gvisor.dev/issue/6734): Cache TCP options instead of re-parsing them.
+		shiftCnt: header.ParseSynOptions(syn.Options(), false /* isAck */).WS,
+	}
+}
+
+// startHandshake resets the TCB to the SYN-SENT state of the handshake that
+// the SYN starts.
+func (t *TCB) startHandshake(syn synInfo) {
+	*t = TCB{}
 	t.handlerReply = synSentStateReply
 	t.handlerOriginal = synSentStateOriginal
-
-	iss := seqnum.Value(initialSyn.SequenceNumber())
-	t.original.una = iss
-	t.original.nxt = iss.Add(logicalLenSyn(initialSyn, dataLen))
+	t.original.una = syn.iss
+	t.original.nxt = syn.iss.Add(syn.length)
 	t.original.end = t.original.nxt
-	// TODO(gvisor.dev/issue/6734): Cache TCP options instead of re-parsing them.
 	// Because original and reply are streams, scale applies to the reply; it is
 	// the receive window in the reply direction.
-	t.reply.shiftCnt = header.ParseSynOptions(initialSyn.Options(), false /* isAck */).WS
-
-	// Even though "end" is a sequence number, we don't know the initial
-	// receive sequence number yet, so we store the window size until we get
-	// a SYN from the server.
+	t.reply.shiftCnt = syn.shiftCnt
 	t.reply.una = 0
 	t.reply.nxt = 0
-	t.reply.end = seqnum.Value(initialSyn.WindowSize())
+	t.reply.end = syn.window
 	t.state = ResultConnecting
+}
+
+// Init initializes the state of the TCB according to the initial SYN.
+func (t *TCB) Init(initialSyn header.TCP, dataLen int) Result {
+	t.startHandshake(synInfoOf(initialSyn, dataLen))
 	return t.state
+}
+
+// noteSegment records the direction and flags of a segment that was accepted by
+// the TCB. The reset rules of ReopensOnSYN and updateReset read them.
+func (t *TCB) noteSegment(tcp header.TCP, dataLen int, replyDir bool) {
+	flags := tcp.Flags()
+	t.lastDirReply = replyDir
+	t.lastRST = flags&header.TCPFlagRst != 0
+	t.lastSYN = !replyDir && flags&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn
+	if t.lastSYN {
+		t.ignoredSyn = synInfoOf(tcp, dataLen)
+	}
+}
+
+// answersIgnoredSYN reports whether tcp is a SYN-ACK that acknowledges the SYN
+// the connection ignored last.
+func (t *TCB) answersIgnoredSYN(tcp header.TCP) bool {
+	const synAck = header.TCPFlagSyn | header.TCPFlagAck
+	return t.lastSYN && tcp.Flags()&synAck == synAck &&
+		seqnum.Value(tcp.AckNumber()) == t.ignoredSyn.iss.Add(1)
+}
+
+// updateReset records a segment seen by a connection in the ResultReset state.
+// Like Linux, the connection stays in CLOSE: the segment neither revives it nor
+// changes the recorded close. A SYN starts a new handshake with a new sequence
+// number, so it is not checked against the old window. Any other segment must
+// be acceptable to be recorded.
+func (t *TCB) updateReset(tcp header.TCP, dataLen int, replyDir bool) {
+	bareSYN := tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn
+	if !bareSYN {
+		sender := &t.original
+		if replyDir {
+			sender = &t.reply
+		}
+		if !sender.acceptable(seqnum.Value(tcp.SequenceNumber()), seqnum.Size(dataLen)) {
+			return
+		}
+	}
+	t.noteSegment(tcp, dataLen, replyDir)
 }
 
 // UpdateStateReply updates the state of the TCB based on the supplied reply
 // segment.
 func (t *TCB) UpdateStateReply(tcp header.TCP, dataLen int) Result {
+	if t.state == ResultReset {
+		if !t.answersIgnoredSYN(tcp) {
+			t.updateReset(tcp, dataLen, true /* replyDir */)
+			return t.state
+		}
+		// The SYN-ACK answers the SYN that the reset connection ignored, so the
+		// handshake restarts from that SYN as Linux resynchronizes CLOSE.
+		t.startHandshake(t.ignoredSyn)
+	}
 	st := t.handlerReply(t, tcp, dataLen)
 	if st != ResultDrop {
 		t.state = st
+	}
+	if st == ResultReset {
+		t.noteSegment(tcp, dataLen, true /* replyDir */)
 	}
 	return st
 }
@@ -111,9 +202,16 @@ func (t *TCB) UpdateStateReply(tcp header.TCP, dataLen int) Result {
 // UpdateStateOriginal updates the state of the TCB based on the supplied
 // original segment.
 func (t *TCB) UpdateStateOriginal(tcp header.TCP, dataLen int) Result {
+	if t.state == ResultReset {
+		t.updateReset(tcp, dataLen, false /* replyDir */)
+		return t.state
+	}
 	st := t.handlerOriginal(t, tcp, dataLen)
 	if st != ResultDrop {
 		t.state = st
+	}
+	if st == ResultReset {
+		t.noteSegment(tcp, dataLen, false /* replyDir */)
 	}
 	return st
 }
@@ -121,6 +219,29 @@ func (t *TCB) UpdateStateOriginal(tcp header.TCP, dataLen int) Result {
 // State returns the current state of the TCB.
 func (t *TCB) State() Result {
 	return t.state
+}
+
+// ReopensOnSYN reports whether a bare SYN in direction replyDir expires this
+// connection so that the SYN starts a new one, as Linux does in
+// nf_conntrack_tcp_packet when a SYN arrives on a connection in TIME_WAIT or
+// CLOSE.
+func (t *TCB) ReopensOnSYN(replyDir bool) bool {
+	switch t.state {
+	case ResultClosedByOriginator, ResultClosedByResponder:
+		// Both FINs were acknowledged, so the connection is in TIME_WAIT. A
+		// FIN was seen, so Linux reopens it on a SYN in either direction.
+		return true
+	case ResultReset:
+		// The connection is in CLOSE. Linux reopens it only on a SYN in the
+		// original direction, and only when a FIN was seen or the last
+		// segment was a RST in the SYN's direction.
+		if replyDir {
+			return false
+		}
+		finSeen := t.original.finSeen || t.reply.finSeen
+		return finSeen || (t.lastRST && !t.lastDirReply)
+	}
+	return false
 }
 
 // IsAlive returns true as long as the connection is established(Alive)
