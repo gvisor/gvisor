@@ -112,6 +112,7 @@ go_test(
         "graph_decode_callbacks_test.go",
         "graph_print_test.go",
         "graph_typeinfo_test.go",
+        "schema_fingerprint_test.go",
         "types_test.go",
     ],
     embed = [":state"],

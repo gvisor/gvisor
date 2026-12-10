@@ -133,6 +133,115 @@ var (
 // fingerprint is the cached schemaFingerprint, or zero.
 var fingerprint atomic.Uint64
 
+// Mirrors of the internal/abi types and name accessors needed to walk
+// interface methods without calling reflect.Type.Method. The linker keeps
+// every exported method of every reachable type in any binary containing
+// such a call, so pkg/state avoids it. Binaries that link pkg/state without
+// pkg/urpc, such as standalone state and graph tooling or embedded Sentry
+// consumers, no longer carry those methods.
+type abiType struct {
+	size       uintptr
+	ptrBytes   uintptr
+	hash       uint32
+	tflag      uint8
+	align      uint8
+	fieldAlign uint8
+	kind       uint8
+	equal      func(unsafe.Pointer, unsafe.Pointer) bool
+	gcData     *byte
+	str        int32
+	ptrToThis  int32
+}
+
+type abiName struct {
+	bytes *byte
+}
+
+type abiImethod struct {
+	name int32
+	typ  int32
+}
+
+type abiInterfaceType struct {
+	abiType
+	pkgPath abiName
+	methods []abiImethod
+}
+
+const (
+	_ = unsafe.Sizeof(abiType{})                    // +checksize internal/abi Type
+	_ = unsafe.Offsetof(abiType{}.size)             // +checkoffset internal/abi Type.Size_
+	_ = unsafe.Offsetof(abiType{}.ptrBytes)         // +checkoffset internal/abi Type.PtrBytes
+	_ = unsafe.Offsetof(abiType{}.hash)             // +checkoffset internal/abi Type.Hash
+	_ = unsafe.Offsetof(abiType{}.tflag)            // +checkoffset internal/abi Type.TFlag
+	_ = unsafe.Offsetof(abiType{}.align)            // +checkoffset internal/abi Type.Align_
+	_ = unsafe.Offsetof(abiType{}.fieldAlign)       // +checkoffset internal/abi Type.FieldAlign_
+	_ = unsafe.Offsetof(abiType{}.kind)             // +checkoffset internal/abi Type.Kind_
+	_ = unsafe.Offsetof(abiType{}.equal)            // +checkoffset internal/abi Type.Equal
+	_ = unsafe.Offsetof(abiType{}.gcData)           // +checkoffset internal/abi Type.GCData
+	_ = unsafe.Offsetof(abiType{}.str)              // +checkoffset internal/abi Type.Str
+	_ = unsafe.Offsetof(abiType{}.ptrToThis)        // +checkoffset internal/abi Type.PtrToThis
+	_ = unsafe.Sizeof(abiInterfaceType{})           // +checksize internal/abi InterfaceType
+	_ = unsafe.Offsetof(abiInterfaceType{}.pkgPath) // +checkoffset internal/abi InterfaceType.PkgPath
+	_ = unsafe.Offsetof(abiInterfaceType{}.methods) // +checkoffset internal/abi InterfaceType.Methods
+	_ = unsafe.Sizeof(abiImethod{})                 // +checksize internal/abi Imethod
+	_ = unsafe.Offsetof(abiImethod{}.name)          // +checkoffset internal/abi Imethod.Name
+	_ = unsafe.Offsetof(abiImethod{}.typ)           // +checkoffset internal/abi Imethod.Typ
+	_ = unsafe.Sizeof(abiName{})                    // +checksize internal/abi Name
+	_ = unsafe.Offsetof(abiName{}.bytes)            // +checkoffset internal/abi Name.Bytes
+)
+
+//go:linkname resolveNameOff reflect.resolveNameOff
+//go:noescape
+func resolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer
+
+//go:linkname resolveTypeOff reflect.resolveTypeOff
+//go:noescape
+func resolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer
+
+func (n abiName) isExported() bool {
+	return n.bytes != nil && *n.bytes&(1<<0) != 0
+}
+
+func (n abiName) readVarint(off int) (int, int64) {
+	v := int64(0)
+	for i := 0; ; i++ {
+		x := *(*byte)(unsafe.Add(unsafe.Pointer(n.bytes), uintptr(off+i)))
+		v += int64(x&0x7f) << (7 * i)
+		if x&0x80 == 0 {
+			return i + 1, v
+		}
+	}
+}
+
+func (n abiName) name() string {
+	if n.bytes == nil {
+		return ""
+	}
+	i := 1
+	l, v := n.readVarint(i)
+	i += l
+	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(n.bytes), uintptr(i))), int(v))
+}
+
+func (n abiName) pkgPath() string {
+	if n.bytes == nil || *n.bytes&(1<<2) == 0 {
+		return ""
+	}
+	i := 1
+	l, v := n.readVarint(i)
+	i += l
+	i += int(v)
+	if *n.bytes&(1<<1) != 0 {
+		l, v = n.readVarint(i)
+		i += l
+		i += int(v)
+	}
+	var off int32
+	copy((*[4]byte)(unsafe.Pointer(&off))[:], unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(n.bytes), uintptr(i))), 4))
+	return abiName{bytes: (*byte)(resolveTypeOff(unsafe.Pointer(n.bytes), off))}.name()
+}
+
 // Inline 64-bit FNV-1a constants. Inline helpers hash length-prefixed strings
 // and uint64s directly in registers without hash.Hash64 interface dispatch,
 // string-to-[]byte conversions, or scratch slice allocations.
@@ -226,17 +335,26 @@ func hashTypeSig(h uint64, t reflect.Type, depth int, seen []reflect.Type) uint6
 		}
 		return h
 	case reflect.Interface:
-		n := t.NumMethod()
+		rt := rtypeOf(t)
+		it := (*abiInterfaceType)(rt)
+		n := len(it.methods)
 		h = hashUint(h, uint64(n))
 		if depth >= 31 {
 			return h
 		}
 		for i := 0; i < n; i++ {
-			m := t.Method(i)
-			h = hashStr(h, m.PkgPath)
-			h = hashStr(h, m.Name)
-			if m.Type != nil {
-				h = hashTypeSig(h, m.Type, max(depth+1, 30), seen)
+			mname := abiName{bytes: (*byte)(resolveNameOff(rt, it.methods[i].name))}
+			pkg := ""
+			if !mname.isExported() {
+				pkg = mname.pkgPath()
+				if pkg == "" {
+					pkg = it.pkgPath.name()
+				}
+			}
+			h = hashStr(h, pkg)
+			h = hashStr(h, mname.name())
+			if mtyp := resolveTypeOff(rt, it.methods[i].typ); mtyp != nil {
+				h = hashTypeSig(h, typeOfRtype(mtyp), max(depth+1, 30), seen)
 			}
 		}
 		return h

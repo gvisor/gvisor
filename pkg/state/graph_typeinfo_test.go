@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"structs"
@@ -561,6 +562,137 @@ func TestSchemaFingerprintCompleteness(t *testing.T) {
 		})
 		if fp1 == fp2 {
 			t.Fatalf("schemaFingerprint unchanged (%#x) when field changed from any to interface{ Foo() }", fp1)
+		}
+	})
+
+	t.Run("anonymous_interface_method_renamed", func(t *testing.T) {
+		t1 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: reflect.TypeFor[interface{ Foo() }](),
+		}})
+		t2 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: reflect.TypeFor[interface{ Bar() }](),
+		}})
+		var fp1, fp2 uint64
+		withTempReg("state.fpAnonIface", t1, false, func() {
+			fp1 = schemaFingerprint()
+		})
+		withTempReg("state.fpAnonIface", t2, false, func() {
+			fp2 = schemaFingerprint()
+		})
+		if fp1 == fp2 {
+			t.Fatalf("schemaFingerprint unchanged (%#x) when anonymous interface method changed from Foo() to Bar()", fp1)
+		}
+	})
+
+	t.Run("anonymous_interface_signature_change", func(t *testing.T) {
+		t1 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: reflect.TypeFor[interface{ Foo(int) string }](),
+		}})
+		t2 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: reflect.TypeFor[interface{ Foo(string) string }](),
+		}})
+		var fp1, fp2 uint64
+		withTempReg("state.fpAnonIface", t1, false, func() {
+			fp1 = schemaFingerprint()
+		})
+		withTempReg("state.fpAnonIface", t2, false, func() {
+			fp2 = schemaFingerprint()
+		})
+		if fp1 == fp2 {
+			t.Fatalf("schemaFingerprint unchanged (%#x) when anonymous interface method signature changed from Foo(int) string to Foo(string) string", fp1)
+		}
+	})
+
+	t.Run("anonymous_embedded_matches_explicit", func(t *testing.T) {
+		t1 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: reflect.TypeFor[interface{ io.Reader }](),
+		}})
+		t2 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: reflect.TypeFor[interface{ Read([]byte) (int, error) }](),
+		}})
+		var fp1, fp2 uint64
+		withTempReg("state.fpAnonIface", t1, false, func() {
+			fp1 = schemaFingerprint()
+		})
+		withTempReg("state.fpAnonIface", t2, false, func() {
+			fp2 = schemaFingerprint()
+		})
+		if fp1 != fp2 {
+			t.Fatalf("schemaFingerprint differs (%#x != %#x) for interface{ io.Reader } vs interface{ Read([]byte) (int, error) }", fp1, fp2)
+		}
+	})
+
+	t.Run("named_interface_same_count_swap", func(t *testing.T) {
+		t1 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: reflect.TypeFor[io.Reader](),
+		}})
+		t2 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: reflect.TypeFor[io.Writer](),
+		}})
+		var fp1, fp2 uint64
+		withTempReg("state.fpNamedIface", t1, false, func() {
+			fp1 = schemaFingerprint()
+		})
+		withTempReg("state.fpNamedIface", t2, false, func() {
+			fp2 = schemaFingerprint()
+		})
+		if fp1 == fp2 {
+			t.Fatalf("schemaFingerprint unchanged (%#x) when field changed from io.Reader to io.Writer", fp1)
+		}
+	})
+
+	t.Run("deep_interface_nesting_truncation", func(t *testing.T) {
+		nest := func(typ reflect.Type, depth int) reflect.Type {
+			for i := 0; i < depth; i++ {
+				typ = reflect.StructOf([]reflect.StructField{{
+					Name: "X",
+					Type: typ,
+				}})
+			}
+			return typ
+		}
+		t1d2 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: nest(reflect.TypeFor[interface{ Foo() }](), 2),
+		}})
+		t2d2 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: nest(reflect.TypeFor[interface{ Bar() }](), 2),
+		}})
+		t1d40 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: nest(reflect.TypeFor[interface{ Foo() }](), 40),
+		}})
+		t2d40 := reflect.StructOf([]reflect.StructField{{
+			Name: "Fn",
+			Type: nest(reflect.TypeFor[interface{ Bar() }](), 40),
+		}})
+		var fp1d2, fp2d2, fp1d40, fp2d40 uint64
+		withTempReg("state.fpDeepIface", t1d2, false, func() {
+			fp1d2 = schemaFingerprint()
+		})
+		withTempReg("state.fpDeepIface", t2d2, false, func() {
+			fp2d2 = schemaFingerprint()
+		})
+		withTempReg("state.fpDeepIface", t1d40, false, func() {
+			fp1d40 = schemaFingerprint()
+		})
+		withTempReg("state.fpDeepIface", t2d40, false, func() {
+			fp2d40 = schemaFingerprint()
+		})
+		if fp1d2 == fp2d2 {
+			t.Fatalf("schemaFingerprint unchanged (%#x) when depth-2 nested interface changed from Foo() to Bar()", fp1d2)
+		}
+		if fp1d40 != fp2d40 {
+			t.Fatalf("schemaFingerprint differs (%#x != %#x) for depth-40 nested Foo() vs Bar(), want truncation to equal fingerprints", fp1d40, fp2d40)
 		}
 	})
 
