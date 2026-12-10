@@ -500,3 +500,109 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 		})
 	}
 }
+
+// reservedArea returns the reserved area in the signal frame: the fpsimd
+// record followed by the trailer, which ends right before the siginfo.
+func (f *signalFrameFixture) reservedArea() []byte {
+	return f.buf[int(f.infoAddr)-sigFrameReservedSize : int(f.infoAddr)]
+}
+
+// TestSignalRestoreAcceptsRecordsInAnyBoundedOrder verifies that SignalRestore
+// decodes the fpsimd record wherever it appears among the bounded reserved
+// records, and rejects frames in which it is missing, duplicated, or preceded
+// by the end record.
+func TestSignalRestoreAcceptsRecordsInAnyBoundedOrder(t *testing.T) {
+	var rec FpsimdContext
+	rec.Head = aarch64Ctx{Magic: fpsimdMagic, Size: fpsimdContextSize}
+	rec.Fpsr = 0x33
+	rec.Fpcr = 0x44
+	for i := range rec.Vregs {
+		rec.Vregs[i] = 0x0202020202020202 * uint64(i+1)
+	}
+	recBytes := make([]byte, 528)
+	rec.MarshalBytes(recBytes)
+
+	esr := make([]byte, 16)
+	binary.LittleEndian.PutUint32(esr[0:], esrMagic)
+	binary.LittleEndian.PutUint32(esr[4:], esrContextSize)
+	binary.LittleEndian.PutUint64(esr[8:], 0x96000045)
+
+	for _, tc := range []struct {
+		name  string
+		place func(area, rec, esr []byte)
+		ok    bool
+	}{
+		{
+			name: "fpsimd then esr",
+			place: func(area, rec, esr []byte) {
+				copy(area[0:], rec)
+				copy(area[fpsimdContextSize:], esr)
+			},
+			ok: true,
+		},
+		{
+			name: "esr then fpsimd",
+			place: func(area, rec, esr []byte) {
+				copy(area[0:], esr)
+				copy(area[esrContextSize:], rec)
+			},
+			ok: true,
+		},
+		{
+			name: "fpsimd only",
+			place: func(area, rec, esr []byte) {
+				copy(area[0:], rec)
+			},
+			ok: true,
+		},
+		{
+			name: "end before fpsimd",
+			place: func(area, rec, esr []byte) {
+				copy(area[esrContextSize:], rec)
+			},
+			ok: false,
+		},
+		{
+			name: "second fpsimd overflows the area",
+			place: func(area, rec, esr []byte) {
+				copy(area[0:], rec)
+				copy(area[fpsimdContextSize:], rec)
+			},
+			ok: false,
+		},
+		{
+			name: "duplicate esr",
+			place: func(area, rec, esr []byte) {
+				copy(area[0:], esr)
+				copy(area[esrContextSize:], esr)
+				copy(area[2*esrContextSize:], rec)
+			},
+			ok: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := deliverSignalWithFPRegs(t)
+			area := f.reservedArea()
+			clear(area)
+			tc.place(area, recBytes, esr)
+			f.st.Bottom = f.ucAddr
+			_, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{})
+			if (err == nil) != tc.ok {
+				t.Fatalf("SignalRestore error = %v, want ok = %v", err, tc.ok)
+			}
+			if tc.ok {
+				got := getFPState(f.ctx.fpState)
+				if got.Fpsr != 0x33 || got.Fpcr != 0x44 {
+					t.Errorf("fpsr, fpcr = %#x, %#x, want 0x33, 0x44", got.Fpsr, got.Fpcr)
+				}
+				for i, v := range got.Vregs {
+					if want := 0x0202020202020202 * uint64(i+1); v != want {
+						t.Fatalf("vregs[%d] = %#x, want %#x", i, v, want)
+					}
+				}
+			} else if got := len(f.ctx.sigFPState); got != 1 {
+				t.Errorf("rejected sigreturn popped the saved state: %d entries left, want 1", got)
+			}
+		})
+	}
+}

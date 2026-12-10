@@ -1512,6 +1512,10 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 		if target.ptraceSiginfo == nil {
 			return linuxerr.EINVAL
 		}
+		// The fault is bound to the signal number it was queued with, so a replacement signal must not carry it.
+		if info.Signo != target.ptraceSiginfo.Signo {
+			target.ptraceFault = arch.FaultInfo{}
+		}
 		target.ptraceSiginfo = &info
 		return nil
 
