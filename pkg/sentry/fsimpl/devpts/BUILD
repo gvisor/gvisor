@@ -62,8 +62,13 @@ go_test(
     embed = [":devpts"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
+        "//pkg/safemem",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/vfs",
         "//pkg/usermem",
         "//pkg/waiter",
     ],

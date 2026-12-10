@@ -131,19 +131,23 @@ func (q *queue) readableSize(t *kernel.Task, io usermem.IO, args arch.SyscallArg
 //   - The number of bytes read
 //   - Whether any bytes were processed from the wait buffer.
 //   - Whether to notify master readers of possible echo output.
+//   - Whether dst is full (dstFull): true only when dst refused with
+//     linuxerr.ErrWouldBlock and delivered nothing. Any error is
+//     retained alongside any bytes that were delivered.
+//   - The error, if any.
 //
 // +checklocksread:l.termiosMu
 // +checklocksexclude:q.mu
 // +checklocksexclude:l.outQueue.mu
-func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipline, packet bool) (int64, bool, bool, error) {
+func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipline, packet bool) (int64, bool, bool, bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	if !q.readable {
 		if l.replicaHungUp() {
-			return 0, false, false, linuxerr.EIO
+			return 0, false, false, false, linuxerr.EIO
 		}
-		return 0, false, false, linuxerr.ErrWouldBlock
+		return 0, false, false, false, linuxerr.ErrWouldBlock
 	}
 
 	// In packet mode, we write a leading data header byte, and this byte
@@ -153,7 +157,7 @@ func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipl
 		// Write leading data header byte.
 		var err error
 		if pktHdrLen, err = dst.CopyOut(ctx, []byte{linux.TIOCPKT_DATA}); err != nil {
-			return 0, false, false, err
+			return int64(pktHdrLen), false, false, pktHdrLen == 0 && linuxerr.Equals(linuxerr.ErrWouldBlock, err), err
 		}
 		dst = dst.DropFirst(pktHdrLen)
 	}
@@ -162,6 +166,7 @@ func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipl
 		dst = dst.TakeFirst(canonMaxBytes)
 	}
 
+	orig := q.readBuf
 	n, err := dst.CopyOutFrom(ctx, safemem.ReaderFunc(func(dst safemem.BlockSeq) (uint64, error) {
 		// CopyOutFrom invokes this callback synchronously with q.mu held.
 		// checklocks does not propagate that lock state into a passed callback.
@@ -172,21 +177,38 @@ func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipl
 		}
 		q.readBuf = q.readBuf[n:] // +checklocksignore
 
-		// If we read everything, this queue is no longer readable.
-		if len(q.readBuf) == 0 { // +checklocksignore
-			q.readable = false // +checklocksignore
-		}
-
 		return n, nil
 	}))
-	if err != nil {
-		return 0, false, false, err
+	accepted := n
+	if accepted < 0 {
+		accepted = 0
+	}
+	if accepted > int64(len(orig)) {
+		accepted = int64(len(orig))
+	}
+	// The callback may have staged more than the destination ultimately
+	// accepted (e.g. a userspace fault after a temporary copy), so
+	// reconcile the read buffer with the number of accepted bytes.
+	q.readBuf = orig[accepted:]
+	if len(q.readBuf) == 0 {
+		q.readable = false
+	}
+
+	if err != nil && accepted == 0 {
+		dstFull := pktHdrLen == 0 && linuxerr.Equals(linuxerr.ErrWouldBlock, err)
+		return int64(pktHdrLen), false, false, dstFull, err
 	}
 
 	// Move data from the queue's wait buffer to its read buffer.
 	nPushed, notifyEcho := q.pushWaitBufLocked(l)
 
-	return int64(n) + int64(pktHdrLen), nPushed > 0, notifyEcho, nil
+	if err != nil {
+		// dst accepted some bytes and refused the rest; report the
+		// bytes accepted, but retain the error.
+		return int64(accepted) + int64(pktHdrLen), nPushed > 0, notifyEcho, false, err
+	}
+
+	return int64(accepted) + int64(pktHdrLen), nPushed > 0, notifyEcho, false, nil
 }
 
 // write writes to q from userspace.

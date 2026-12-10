@@ -3314,15 +3314,32 @@ TEST_F(PtyTest, MasterCloseWakesReplicaReaderAndPoll) {
   char buf[64] = {};
   ssize_t n = -1;
   int rfd = replica_.get();
+  bool consumed = false;
   {
     ScopedThread reader([rfd, &buf, &n]() {
       n = RetryEINTR(read)(rfd, buf, sizeof(buf));
     });
 
-    absl::SleepFor(absl::Milliseconds(100));
+    // Poll FIONREAD until the reader has consumed both bytes (pending drops
+    // to 0), proving it is blocked waiting for VMIN bytes rather than racing
+    // the master close after a fixed sleep.
+    int pending = -1;
+    absl::Duration remaining;
+    absl::Time end = absl::Now() + kTimeout;
+    while ((remaining = end - absl::Now()) > absl::ZeroDuration()) {
+      if (ioctl(rfd, FIONREAD, &pending) != 0) {
+        break;
+      }
+      if (pending == 0) {
+        consumed = true;
+        break;
+      }
+      absl::SleepFor(absl::Milliseconds(10));
+    }
     master_.reset();
   }
 
+  EXPECT_TRUE(consumed) << "reader did not consume queued bytes before master close";
   EXPECT_THAT(n, SyscallSucceedsWithValue(2));
   EXPECT_EQ(std::string(buf, 2), "ab");
 

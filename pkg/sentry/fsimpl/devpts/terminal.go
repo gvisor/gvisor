@@ -16,6 +16,7 @@ package devpts
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -37,9 +38,10 @@ type Terminal struct {
 	// root is the rootInode for this devpts mount. It is immutable.
 	root *rootInode
 
-	// masterKTTY contains the controlling process of the master end of
-	// this terminal. This field is immutable.
-	masterKTTY *kernel.TTY
+	// masterClosed is set once when the master end closes before replica
+	// waiters are woken so I/O and poll can observe the one-way hangup
+	// without taking root.mu, and never cleared.
+	masterClosed atomicbitops.Uint32
 
 	// replicaKTTY contains the controlling process of the replica end of this
 	// terminal. This field is immutable.
@@ -47,6 +49,11 @@ type Terminal struct {
 }
 
 var _ kernel.TTYOperations = (*Terminal)(nil)
+
+// hungUp reports whether the master end has closed via the published flag.
+func (t *Terminal) hungUp() bool {
+	return t.masterClosed.Load() != 0
+}
 
 // IncRef implements kernel.TTYOperations.IncRef.
 //

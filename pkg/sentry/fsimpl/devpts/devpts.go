@@ -303,12 +303,10 @@ func (i *rootInode) allocateTerminal(ctx context.Context, creds *auth.Credential
 		n:    idx,
 		root: i,
 	}
-	t.masterKTTY = kernel.NewTTY(idx, t)
+	// The terminal carries a single TTY for the replica end because Linux
+	// applies master-side job control ioctls to the replica (see
+	// drivers/tty/tty_io.c:tty_pair_get_tty()).
 	t.replicaKTTY = kernel.NewTTY(idx, t)
-	// Linux applies job control ioctls on the master to the replica (see
-	// drivers/tty/tty_io.c:tty_pair_get_tty()), so the controlling terminal
-	// is the replica in both cases.
-	t.masterKTTY.SetDeviceID(linux.UNIX98_PTY_REPLICA_MAJOR, idx)
 	t.replicaKTTY.SetDeviceID(linux.UNIX98_PTY_REPLICA_MAJOR, idx)
 	t.ld = newLineDiscipline(linux.DefaultReplicaTermios, t)
 	replica := &replicaInode{
@@ -361,6 +359,10 @@ func (i *rootInode) initReplicaAttrs(ctx context.Context, attrs *kernfs.InodeAtt
 //
 // +checklocksexclude:i.mu
 func (i *rootInode) masterClose(ctx context.Context, t *Terminal) {
+	// Publish masterClosed before waking waiters so that I/O and poll
+	// observe it without taking root.mu.
+	t.masterClosed.Store(1)
+
 	// When the master is closed, hang up the slave (replica) side.
 	// This corresponds to Linux's pty_close() calling tty_vhangup(tty->link).
 	t.replicaKTTY.Hangup(ctx)
