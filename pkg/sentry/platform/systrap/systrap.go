@@ -53,6 +53,7 @@
 package systrap
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -112,6 +113,10 @@ var (
 
 	// stubInitialized controls one-time stub initialization.
 	stubInitialized sync.Once
+
+	// stubInitErr is the error from one-time stub initialization, if any.
+	// It is published by stubInitialized and may be read after Do returns.
+	stubInitErr error
 
 	// latencyMonitoring controls one-time initialization of the fastpath
 	// control goroutine.
@@ -314,7 +319,7 @@ func New(opts platform.Options) (*Systrap, error) {
 	}
 	opts.StartupTimer.Reached("systrap memory file created")
 
-	var stubErr error
+	sourceOwnsMemoryFile := false
 	stubInitialized.Do(func() {
 		// Configure address space parameters for the current host's
 		// VA width. Must be called before any Context64 is created.
@@ -335,9 +340,15 @@ func New(opts platform.Options) (*Systrap, error) {
 		// Create the source process for the global pool. This must be
 		// done before initializing any other processes.
 		usesSeccompNotify := false
-		source, err := newSubprocess(createStub, mf, usesSeccompNotify, disableSyscallPatching)
+		// The source constructor owns backing until publication or retirement.
+		sourceOwnsMemoryFile = true
+		ctx, cancel := context.WithTimeout(context.Background(), stubExitTimeout)
+		defer cancel()
+		source, err := startSubprocess(ctx, func() (*subprocess, error) {
+			return newUnpublishedSubprocess(ctx, createStub, mf, usesSeccompNotify, disableSyscallPatching)
+		}, mf.Destroy)
 		if err != nil {
-			stubErr = fmt.Errorf("initialize systrap: %w", err)
+			stubInitErr = fmt.Errorf("initialize systrap: %w", err)
 			return
 		}
 		opts.StartupTimer.Reached("systrap source process created")
@@ -350,9 +361,11 @@ func New(opts platform.Options) (*Systrap, error) {
 
 		initSeccompNotify()
 	})
-	if stubErr != nil {
-		mf.Destroy()
-		return nil, stubErr
+	if stubInitErr != nil {
+		if !sourceOwnsMemoryFile {
+			mf.Destroy()
+		}
+		return nil, stubInitErr
 	}
 
 	if !neverEnableFastPath {

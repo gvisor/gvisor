@@ -15,6 +15,8 @@
 package systrap
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,6 +53,7 @@ func requirePlatform(t *testing.T) *Systrap {
 		t.Skipf("systrap engine unavailable: %v", err)
 	}
 	drainIdleStubs()
+	t.Cleanup(drainIdleStubs)
 	return p
 }
 
@@ -150,19 +153,23 @@ func sysmsgWorkerPIDs(sp *subprocess) []int {
 	return pids
 }
 
-// waitForHostProcessExit waits until the host process pid has exited: it is a
-// zombie or it is gone. A zombie holds no mappings, so the memory it used may
-// be released whether or not its new parent reaped it yet.
-func waitForHostProcessExit(t *testing.T, pid int) {
+func requireHostProcessExited(t *testing.T, pid int) {
 	t.Helper()
-	for range 5000 {
-		state, _, exists := procState(pid)
-		if !exists || state == 'Z' || state == 'X' || state == 'x' {
-			return
-		}
-		time.Sleep(time.Millisecond)
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if os.IsNotExist(err) {
+		return
 	}
-	t.Fatalf("host process %d did not exit", pid)
+	if err != nil {
+		t.Fatalf("reading host process %d status: %v", pid, err)
+	}
+	i := strings.LastIndex(string(stat), ") ")
+	if i < 0 || i+2 >= len(stat) {
+		t.Fatalf("host process %d still running: %q", pid, string(stat))
+	}
+	state := stat[i+2]
+	if state != 'Z' && state != 'X' && state != 'x' {
+		t.Fatalf("host process %d still running: %q", pid, string(stat[i+2:]))
+	}
 }
 
 func newTestAddressSpace(p *Systrap) (*subprocess, error) {
@@ -249,14 +256,28 @@ func TestStubOutlivesAddressSpaceUntilTheLastContextReleases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAddressSpace: %v", err)
 	}
+	spaceReleased := false
+	t.Cleanup(func() {
+		if !spaceReleased {
+			sp.Release()
+		}
+	})
 	sc, err := sp.getSharedContext()
 	if err != nil {
 		t.Fatalf("getSharedContext: %v", err)
 	}
+	contextReleased := false
+	t.Cleanup(func() {
+		if !contextReleased {
+			sc.release()
+		}
+	})
+	spaceReleased = true
 	sp.Release()
 	if got, want := countChildren(t), 2; got != want {
 		t.Fatalf("a shared context still uses the stub: %d child processes, want %d", got, want)
 	}
+	contextReleased = true
 	sc.release()
 	if got, want := countChildren(t), 1; got != want {
 		t.Fatalf("the last shared context released the stub: %d child processes, want %d (the source stub)", got, want)
@@ -275,11 +296,11 @@ func stubMemoryRanges(sp *subprocess) []memmap.FileRange {
 		ranges = append(ranges, st.stackRange)
 	}
 	sp.sysmsgThreadsMu.Unlock()
-	sp.failedStacksMu.Lock()
+	sp.failedSysmsgMu.Lock()
 	for _, f := range sp.failedSysmsgThreads {
 		ranges = append(ranges, f.stackRange)
 	}
-	sp.failedStacksMu.Unlock()
+	sp.failedSysmsgMu.Unlock()
 	return ranges
 }
 
@@ -304,6 +325,7 @@ func TestDestroyingEveryReleasedStubLeaksNothing(t *testing.T) {
 			t.Fatalf("NewAddressSpace: %v", err)
 		}
 		if err := mapAndUnmapPage(p, sp); err != nil {
+			sp.Release()
 			t.Fatalf("use address space: %v", err)
 		}
 		sp.Release()
@@ -318,6 +340,7 @@ func TestDestroyingEveryReleasedStubLeaksNothing(t *testing.T) {
 			t.Fatalf("NewAddressSpace: %v", err)
 		}
 		if err := mapAndUnmapPage(p, sp); err != nil {
+			sp.Release()
 			t.Fatalf("use address space: %v", err)
 		}
 		ranges := stubMemoryRanges(sp)
@@ -328,12 +351,9 @@ func TestDestroyingEveryReleasedStubLeaksNothing(t *testing.T) {
 				t.Fatalf("round %d: range %v of the destroyed stub was not released", i, fr)
 			}
 		}
-		// The destroyed stub releases its memory only after every sysmsg
-		// worker exited. The workers are children of the stub, not of the
-		// test process, so their exact PIDs are checked instead of the
-		// child count.
+		// Check the exact workers in addition to the Sentry's child count.
 		for _, pid := range workers {
-			waitForHostProcessExit(t, pid)
+			requireHostProcessExited(t, pid)
 		}
 		if got := openFDs(t); got != baselineFds {
 			t.Fatalf("round %d: %d open descriptors, want %d", i, got, baselineFds)
@@ -350,11 +370,20 @@ func TestDestroyingEveryReleasedStubLeaksNothing(t *testing.T) {
 func TestFailedSysmsgStackReclaimedOnEviction(t *testing.T) {
 	p := requirePlatform(t)
 	useIdleLimit(t, 0)
+	if maxSysmsgThreads < 2 {
+		t.Skip("need an available sysmsg stack ID")
+	}
 
 	sp, err := newTestAddressSpace(p)
 	if err != nil {
 		t.Fatalf("NewAddressSpace: %v", err)
 	}
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			sp.Release()
+		}
+	})
 	// Fail the next sysmsg thread creation after its stack is mapped into the
 	// stub.
 	failSysmsgThreadAfterStackMapped = func() error {
@@ -365,7 +394,7 @@ func TestFailedSysmsgStackReclaimedOnEviction(t *testing.T) {
 		t.Fatalf("createSysmsgThread succeeded with the failure hook armed, want error")
 	}
 
-	sp.failedStacksMu.Lock()
+	sp.failedSysmsgMu.Lock()
 	n := len(sp.failedSysmsgThreads)
 	var fr memmap.FileRange
 	var failedPID int
@@ -373,7 +402,7 @@ func TestFailedSysmsgStackReclaimedOnEviction(t *testing.T) {
 		fr = sp.failedSysmsgThreads[0].stackRange
 		failedPID = int(sp.failedSysmsgThreads[0].thread.tid)
 	}
-	sp.failedStacksMu.Unlock()
+	sp.failedSysmsgMu.Unlock()
 	if n != 1 {
 		t.Fatalf("failed sysmsg creations: got %d, want 1", n)
 	}
@@ -385,13 +414,208 @@ func TestFailedSysmsgStackReclaimedOnEviction(t *testing.T) {
 	workers := sysmsgWorkerPIDs(sp)
 
 	// Evicting the stub destroys it and reclaims the failed stack.
+	released = true
 	sp.Release()
 	if !isFreed(p.memoryFile, fr) {
 		t.Fatalf("failed sysmsg stack %v was not released on eviction", fr)
 	}
-	waitForHostProcessExit(t, failedPID)
+	requireHostProcessExited(t, failedPID)
 	for _, pid := range workers {
-		waitForHostProcessExit(t, pid)
+		requireHostProcessExited(t, pid)
+	}
+}
+
+func TestFailedSysmsgWorkerReapedWithoutMappedStack(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hook *func() error
+	}{
+		{"before handoff", &failSysmsgThreadBeforeHandoff},
+		{"before stack mapping", &failSysmsgThreadBeforeStackMapped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := requirePlatform(t)
+			useIdleLimit(t, 0)
+			if maxSysmsgThreads < 2 && tc.hook == &failSysmsgThreadBeforeStackMapped {
+				t.Skip("need an available sysmsg stack ID")
+			}
+			set := useAddressSpaces(t, p, 1)
+			sp := set.spaces[0]
+			*tc.hook = func() error { return fmt.Errorf("test-induced sysmsg worker failure") }
+			defer func() { *tc.hook = nil }()
+			if err := sp.createSysmsgThread(); err == nil {
+				t.Fatal("createSysmsgThread succeeded with the failure hook armed")
+			}
+			sp.failedSysmsgMu.Lock()
+			n := len(sp.failedSysmsgThreads)
+			var failed failedSysmsgThread
+			if n == 1 {
+				failed = sp.failedSysmsgThreads[0]
+			}
+			sp.failedSysmsgMu.Unlock()
+			if n != 1 || failed.stackRange.Length() != 0 {
+				t.Fatalf("failed workers = %d, want one worker without a stack", n)
+			}
+			if err := mapAndUnmapPage(p, sp); err != nil {
+				t.Fatalf("live stub stopped handling requests after worker setup failed: %v", err)
+			}
+			workers := sysmsgWorkerPIDs(sp)
+			set.release(sp)
+			requireHostProcessExited(t, int(failed.thread.tid))
+			for _, pid := range workers {
+				requireHostProcessExited(t, pid)
+			}
+		})
+	}
+}
+
+func TestFirstFailedSysmsgWorkerDestroysUnpublishedStub(t *testing.T) {
+	p := requirePlatform(t)
+	useIdleLimit(t, 0)
+	children := countChildren(t)
+	fds := openFDs(t)
+	failSysmsgThreadBeforeHandoff = func() error {
+		return fmt.Errorf("test-induced first sysmsg worker failure")
+	}
+	defer func() { failSysmsgThreadBeforeHandoff = nil }()
+	if sp, err := newTestAddressSpace(p); err == nil {
+		sp.Release()
+		t.Fatal("NewAddressSpace succeeded with the first-worker failure hook armed")
+	}
+	if got := countChildren(t); got != children {
+		t.Errorf("child processes after failed construction = %d, want %d", got, children)
+	}
+	if got := openFDs(t); got != fds {
+		t.Errorf("open descriptors after failed construction = %d, want %d", got, fds)
+	}
+	failSysmsgThreadBeforeHandoff = nil
+	useAddressSpaces(t, p, 1)
+}
+
+func TestCanceledStartupRetiresStubBeforeReleasingBacking(t *testing.T) {
+	requirePlatform(t)
+	baseline := countChildren(t)
+	mf, err := createMemoryFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	created := make(chan *subprocess, 1)
+	finished := make(chan error, 1)
+	backingReleased := make(chan struct{})
+	releaseBlocked := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releaseBlocked) })
+	t.Cleanup(func() {
+		cancel()
+		unblock()
+		select {
+		case <-backingReleased:
+		case <-time.After(stubExitTimeout):
+			t.Error("startup retirement did not release backing")
+		}
+	})
+	go func() {
+		_, err := startSubprocess(ctx, func() (*subprocess, error) {
+			sp, err := newUnpublishedSubprocess(ctx, globalPool.source.createStub, mf, true, false)
+			created <- sp
+			<-releaseBlocked
+			return sp, err
+		}, func() {
+			mf.Destroy()
+			close(backingReleased)
+		})
+		finished <- err
+	}()
+	select {
+	case sp := <-created:
+		if sp == nil {
+			t.Fatal("could not create the unpublished stub")
+		}
+	case <-time.After(stubExitTimeout):
+		t.Fatal("stub creation did not finish")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("startSubprocess returned %v, want context.Canceled", err)
+		}
+	case <-time.After(stubExitTimeout):
+		t.Fatal("startup waited for blocked constructor after cancellation")
+	}
+	select {
+	case <-backingReleased:
+		t.Fatal("startup released backing while its constructor still owned a live stub")
+	default:
+	}
+	unblock()
+	select {
+	case <-backingReleased:
+	case <-time.After(stubExitTimeout):
+		t.Fatal("retirement did not release backing")
+	}
+	if got := countChildren(t); got != baseline {
+		t.Fatalf("child processes after cancelled startup = %d, want %d", got, baseline)
+	}
+}
+
+func TestSeccompNotifyReturnsAfterLeaderExitWithRetainedWorker(t *testing.T) {
+	p := requirePlatform(t)
+	useIdleLimit(t, 0)
+	set := useAddressSpaces(t, p, 1)
+	sp := set.spaces[0]
+	if sp.syscallThread.seccompNotify.Load() < 0 {
+		t.Skip("seccomp user notification unavailable")
+	}
+	failSysmsgThreadBeforeHandoff = func() error { return errors.New("test-induced worker failure before PDEATHSIG") }
+	defer func() { failSysmsgThreadBeforeHandoff = nil }()
+	if err := sp.createSysmsgThread(); err == nil {
+		t.Fatal("createSysmsgThread succeeded with the failure hook armed")
+	}
+	leader := sp.syscallThread.thread
+	leader.killPinned()
+	if !leader.waitPinned(time.Now().Add(stubExitTimeout)) {
+		t.Fatal("leader did not exit")
+	}
+	if err := sp.syscallThread.waitForSeccompNotify(); !errors.Is(err, errDeadSubprocess) {
+		t.Fatalf("waitForSeccompNotify after leader exit = %v, want %v", err, errDeadSubprocess)
+	}
+}
+
+func TestFirstWorkerDoesNotPublishStubIfLeaderCannotResume(t *testing.T) {
+	p := requirePlatform(t)
+	useIdleLimit(t, 0)
+	if !seccompNotifyIsSupported {
+		t.Skip("seccomp user notification unavailable: test requires the initial notification to prove restoration; pidfd SIGCONT alone can succeed during exit")
+	}
+	children := countChildren(t)
+	fds := openFDs(t)
+	workerMapped := false
+	failSysmsgThreadAfterStackMapped = func() error {
+		workerMapped = true
+		return nil
+	}
+	onSyscallThreadDetached = func(leader *thread) {
+		if workerMapped {
+			leader.killPinned()
+		}
+	}
+	defer func() {
+		failSysmsgThreadAfterStackMapped = nil
+		onSyscallThreadDetached = nil
+	}()
+	if sp, err := newTestAddressSpace(p); err == nil {
+		sp.Release()
+		t.Fatal("NewAddressSpace published a stub whose leader could not resume")
+	}
+	if !workerMapped {
+		t.Fatal("the address-space constructor stopped before first worker setup")
+	}
+	if got := countChildren(t); got != children {
+		t.Errorf("child processes after failed leader resume = %d, want %d", got, children)
+	}
+	if got := openFDs(t); got != fds {
+		t.Errorf("open descriptors after failed leader resume = %d, want %d", got, fds)
 	}
 }
 
@@ -450,7 +674,9 @@ func TestIdleBoundHoldsUnderConcurrentReleaseAndMapFile(t *testing.T) {
 					return
 				}
 				if err := mapAndUnmapPage(p, sp); err != nil {
+					sp.Release()
 					fail(fmt.Errorf("churner %d round %d: %w", i, r, err))
+					return
 				}
 				sp.Release()
 			}

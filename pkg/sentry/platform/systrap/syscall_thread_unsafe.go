@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -36,13 +37,14 @@ func (t *syscallThread) initRequestReplyAddresses(sentryStackAddr uintptr) {
 }
 
 // maskAllSignals blocks all signals.
-func (t *syscallThread) maskAllSignalsAttached() {
+func (t *syscallThread) maskAllSignalsAttached() error {
 	p := t.thread
 
 	mask := ^uint64(0)
 	if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, linux.PTRACE_SETSIGMASK, uintptr(p.tid), 8, uintptr(unsafe.Pointer(&mask)), 0, 0); errno != 0 {
-		panic(fmt.Sprintf("unable to setmask: %v", errno))
+		return fmt.Errorf("unable to setmask: %w", errno)
 	}
+	return nil
 }
 
 // unmaskAllSignals unblocks all signals.
@@ -77,20 +79,25 @@ func futexWaitForUint32(addr *uint32, targetValue uint32) error {
 	return nil
 }
 
-// futexWaitWake waits when other side will call FUTEX_WAKE. A value of the
-// futex word has to be equal to futexValue and it must not be changed.
-func futexWaitWake(futexAddr *uint32, futexValue uint32) error {
-	for {
-		_, _, e := unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(futexAddr)), linux.FUTEX_WAIT, uintptr(futexValue), 0, 0, 0)
-		if e == 0 {
-			break
-		}
-		if e != unix.EAGAIN && e != unix.EINTR {
-			return fmt.Errorf("failed to FUTEX_WAIT: %v", e)
+func (t *syscallThread) waitForFutexReply(futexAddr *uint32, futexValue uint32) error {
+	// The timeout is a polling interval, not a live-syscall deadline, so a live syscall may legitimately take longer than one interval.
+	for !t.subproc.dead.Load() {
+		timeout := unix.NsecToTimespec(int64(time.Second))
+		_, _, errno := unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(futexAddr)),
+			linux.FUTEX_WAIT, uintptr(futexValue), uintptr(unsafe.Pointer(&timeout)), 0, 0)
+		switch errno {
+		case 0:
+			return nil
+		case unix.ETIMEDOUT:
+			if !t.subproc.alive() {
+				return errDeadSubprocess
+			}
+		case unix.EAGAIN, unix.EINTR:
+		default:
+			return fmt.Errorf("waiting for syscall thread futex reply: %w", errno)
 		}
 	}
-
-	return nil
+	return errDeadSubprocess
 }
 
 func (t *syscallThread) kickSeccompNotify() unix.Errno {
@@ -119,25 +126,49 @@ func verifySeccompNotifyFD(fd uintptr) error {
 }
 
 func (t *syscallThread) waitForSeccompNotify() error {
-	for {
-		req := linux.SeccompNotif{}
-		errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(t.seccompNotify.Load()),
-			uintptr(linux.SECCOMP_IOCTL_NOTIF_RECV),
-			uintptr(unsafe.Pointer(&req)))
-		if errno == 0 {
-			t.seccompNotifyResp.ID = req.ID
-			break
-		}
-		// ENOENT: the stub thread's notifying syscall was interrupted between
-		// the wakeup and the lookup (by the cgroup freezer, say, which kicks
-		// every task out of its waits). The syscall restarts and the kernel
-		// issues a new notification for it, as notifySeccompThread already
-		// expects for SEND: wait for that one.
-		if (errno == unix.EINTR || errno == unix.ENOENT) && t.subproc.alive() {
+	fd := t.seccompNotify.Load()
+	fds := [2]unix.PollFd{
+		{Fd: int32(t.thread.pidfd - 1), Events: unix.POLLIN},
+		{Fd: fd, Events: unix.POLLIN},
+	}
+	for !t.subproc.dead.Load() {
+		// A clone may still use the filter after the leader dies. Poll the
+		// pidfd as well, and periodically check cancellation by teardown.
+		timeout := unix.NsecToTimespec(int64(time.Second))
+		_, err := unix.Ppoll(fds[:], &timeout, nil)
+		if err == unix.EINTR {
 			continue
 		}
-		t.kill()
-		return fmt.Errorf("failed getting response from syscall thread : %w", errno)
+		if err != nil {
+			t.kill()
+			return fmt.Errorf("waiting for syscall thread notification: %w", err)
+		}
+		if fds[0].Revents != 0 || fds[1].Revents&(unix.POLLHUP|unix.POLLNVAL) != 0 {
+			break
+		}
+		// The listener reports POLLERR if acquiring its notification lock
+		// was interrupted, independently of whether the leader is alive.
+		if fds[1].Revents&unix.POLLERR != 0 {
+			continue
+		}
+		if fds[1].Revents&unix.POLLIN == 0 {
+			continue
+		}
+		// We are the only receiver. Even a canceled notification leaves
+		// its kernel request count available to RECV, which returns ENOENT.
+		var req linux.SeccompNotif
+		switch errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(fd),
+			uintptr(linux.SECCOMP_IOCTL_NOTIF_RECV), uintptr(unsafe.Pointer(&req))); errno {
+		case 0:
+			t.seccompNotifyResp.ID = req.ID
+			return nil
+		case unix.EINTR, unix.ENOENT:
+			continue
+		default:
+			t.kill()
+			return fmt.Errorf("receiving syscall thread notification: %w", errno)
+		}
 	}
-	return nil
+	t.kill()
+	return errDeadSubprocess
 }

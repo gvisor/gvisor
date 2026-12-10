@@ -61,12 +61,20 @@ func newTestSharedContext(t *testing.T) *sharedContext {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { stopChild(cmd) })
-	return newChildSharedContext(cmd.Process.Pid)
+	sc, err := newChildSharedContext(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sc.subprocess.syscallThread.thread.closePidfd)
+	return sc
 }
 
-func newChildSharedContext(pid int) *sharedContext {
+func newChildSharedContext(pid int) (*sharedContext, error) {
 	threadID := uint32(1)
 	child := &thread{tgid: int32(pid), tid: int32(pid)}
+	if err := child.pin(); err != nil {
+		return nil, err
+	}
 	queue := &contextQueue{}
 	queue.init()
 	atomic.AddUint32(&queue.end, 1)
@@ -87,7 +95,7 @@ func newChildSharedContext(pid int) *sharedContext {
 	return &sharedContext{
 		subprocess: s,
 		shared:     shared,
-	}
+	}, nil
 }
 
 func TestSleepOnStateStuckContext(t *testing.T) {
@@ -189,7 +197,11 @@ func hostStallChild() error {
 		return err
 	}
 	defer stopChild(cmd)
-	sc := newChildSharedContext(cmd.Process.Pid)
+	sc, err := newChildSharedContext(cmd.Process.Pid)
+	if err != nil {
+		return err
+	}
+	defer sc.subprocess.syscallThread.thread.closePidfd()
 	go func() {
 		for last := time.Now(); ; {
 			time.Sleep(10 * time.Millisecond)
@@ -292,19 +304,19 @@ func TestReleaseDeadSubprocessDecRefs(t *testing.T) {
 func TestThreadWaitStoppedWhenSignaled(t *testing.T) {
 	sc := newTestSharedContext(t)
 	child := sc.subprocess.syscallThread.thread
-	child.kill()
+	child.killPinned()
 
-	_, err := child.wait(stopped)
+	_, err := child.waitStopped()
 	if !errors.Is(err, errDeadSubprocess) {
-		t.Fatalf("wait(stopped) got error %v, want %v", err, errDeadSubprocess)
+		t.Fatalf("waitStopped() got error %v, want %v", err, errDeadSubprocess)
 	}
 }
 
 func TestThreadWaitECHILD(t *testing.T) {
 	missing := &thread{tgid: 1 << 30, tid: 1 << 30}
-	_, err := missing.wait(stopped)
+	_, err := missing.waitStopped()
 	if !errors.Is(err, unix.ECHILD) {
-		t.Fatalf("wait(stopped) got error %v, want %v", err, unix.ECHILD)
+		t.Fatalf("waitStopped() got error %v, want %v", err, unix.ECHILD)
 	}
 }
 
@@ -323,6 +335,30 @@ func TestThreadCreateStubForgedTrap(t *testing.T) {
 	}
 }
 
+func TestRetireAmbiguousStubClone(t *testing.T) {
+	src := newTestStub(t)
+	childPID := 0
+	failCloneEventForTest = func(parent *thread) error {
+		pid, err := parent.getEventMessage()
+		if err != nil {
+			return err
+		}
+		childPID = int(pid)
+		return errors.New("test suppressed real fork event")
+	}
+	defer func() { failCloneEventForTest = nil }()
+	child, err := src.createStub()
+	if child != nil {
+		child.destroy()
+	}
+	if !errors.Is(err, errCloneOutcomeUnknown) || childPID == 0 {
+		t.Fatalf("createStub returned child=%v, err=%v after actual fork event for PID %d", child, err, childPID)
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", childPID)); !os.IsNotExist(err) {
+		t.Fatalf("retired fork child %d still exists in /proc: %v", childPID, err)
+	}
+}
+
 // TestThreadCreateStubRepeatedly verifies that a thread can create stub
 // processes one after the other.
 func TestThreadCreateStubRepeatedly(t *testing.T) {
@@ -333,8 +369,7 @@ func TestThreadCreateStubRepeatedly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("createStub failed: %v", err)
 		}
-		child.kill()
-		_, _ = child.wait(killed)
+		child.destroy()
 	}
 }
 
@@ -350,7 +385,7 @@ func TestDetachForkedUnexpectedStop(t *testing.T) {
 	if err := unix.PtraceCont(int(th.tid), 0); err != nil {
 		t.Fatalf("cannot resume the stub: %v", err)
 	}
-	if err := detachForked(uintptr(th.tid)); err == nil {
+	if err := th.prepareForkedChild(); err == nil {
 		t.Error("detachForked succeeded, want error")
 	}
 	if !threadDead(t, th.tid) {
@@ -361,7 +396,7 @@ func TestDetachForkedUnexpectedStop(t *testing.T) {
 // TestDetachForkedNoProcess verifies that `detachForked` fails when
 // the wait for the process fails.
 func TestDetachForkedNoProcess(t *testing.T) {
-	if err := detachForked(1 << 30); !errors.Is(err, unix.ECHILD) {
+	if err := (&thread{tid: 1 << 30}).prepareForkedChild(); !errors.Is(err, unix.ECHILD) {
 		t.Errorf("detachForked got error %v, want %v", err, unix.ECHILD)
 	}
 }
@@ -409,37 +444,6 @@ func TestSysmsgThreadInitDeadThread(t *testing.T) {
 	}
 }
 
-func TestCreateSysmsgThreadDeadClone(t *testing.T) {
-	s := &subprocess{
-		requests:        make(chan any, 1),
-		sysmsgStackPool: pool.Pool{Start: 0, Limit: 1},
-	}
-	id, ok := s.sysmsgStackPool.Get()
-	if !ok {
-		t.Fatalf("failed to allocate stack ID")
-	}
-	go func() {
-		req := (<-s.requests).(requestThread)
-		req.thread <- &thread{
-			tgid:          1 << 30,
-			tid:           1 << 30,
-			sysmsgStackID: id,
-		}
-	}()
-
-	if err := s.createSysmsgThread(); err == nil {
-		t.Fatalf("createSysmsgThread succeeded, want error")
-	}
-	if _, ok := s.sysmsgStackPool.Get(); !ok {
-		t.Fatalf("expected sysmsgStackID to be returned to pool on failure")
-	}
-	s.kickSysmsgMu.Lock()
-	defer s.kickSysmsgMu.Unlock()
-	if s.numSysmsgStacksOutOfUse != 0 {
-		t.Errorf("numSysmsgStacksOutOfUse: got %d, want 0", s.numSysmsgStacksOutOfUse)
-	}
-}
-
 func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
 	sc := newTestSharedContext(t)
 	s := sc.subprocess
@@ -451,10 +455,10 @@ func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
 	if err := s.createSysmsgThread(); !errors.Is(err, errDeadSubprocess) {
 		t.Fatalf("createSysmsgThread got error %v, want %v", err, errDeadSubprocess)
 	}
-	req := requestThread{thread: make(chan *thread, 1)}
+	req := requestThread{done: make(chan error, 1)}
 	s.handlePtraceSyscallRequest(req)
-	if got := <-req.thread; got != nil {
-		t.Fatalf("handlePtraceSyscallRequest got %v, want nil when subprocess is dead", got)
+	if !errors.Is(<-req.done, errDeadSubprocess) {
+		t.Fatalf("handlePtraceSyscallRequest did not return %v when subprocess is dead", errDeadSubprocess)
 	}
 }
 
