@@ -15,10 +15,7 @@
 package sleep
 
 import (
-	"bytes"
 	"math/rand"
-	"os"
-	"os/exec"
 	"runtime"
 	"sync"
 	"testing"
@@ -451,58 +448,10 @@ func TestRaceInOrder(t *testing.T) {
 	}
 }
 
-// assertFetchStressChildEnv marks the child process running the real
-// stress scenario. The scenario blocks in Fetch, so a lost wakeup could
-// leave the fetcher parked indefinitely; the child is therefore bounded
-// and is killed and reaped by the parent on timeout. This reuses the mm
-// pinned-unmap child pattern, with no production changes.
-const (
-	assertFetchStressChildEnv     = "SLEEP_TEST_ASSERT_FETCH_STRESS_CHILD"
-	assertFetchStressChildTimeout = time.Minute
-)
-
 // TestAssertFetchStress alternates Waker.Assert and Sleeper.Fetch between
 // two goroutines so that asserts land while Fetch is preparing to sleep. A
-// lost wakeup leaves Fetch blocked past the timeout and fails the test. The
-// race this exercises is only observable on architectures where a relaxed
-// store does not order the prepare-to-sleep write against the sharedList
-// load (ARM64, QEMU TCG); on other architectures this is a correctness smoke
-// test.
+// lost wakeup leaves Fetch blocked past the deadline and fails the test.
 func TestAssertFetchStress(t *testing.T) {
-	if os.Getenv(assertFetchStressChildEnv) != "" {
-		testAssertFetchStress(t)
-		return
-	}
-
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAssertFetchStress$")
-	cmd.Env = append(os.Environ(), assertFetchStressChildEnv+"=1")
-	var output bytes.Buffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("failed to start assert-fetch stress child: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-	timer := time.NewTimer(assertFetchStressChildTimeout)
-	defer timer.Stop()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("assert-fetch stress child failed: %v\n%s", err, output.String())
-		}
-	case <-timer.C:
-		_ = cmd.Process.Kill()
-		<-done // Reap the child.
-		t.Fatalf("assert-fetch stress child timed out after %v; killed and reaped\n%s", assertFetchStressChildTimeout, output.String())
-	}
-}
-
-// testAssertFetchStress runs the actual assert/fetch stress scenario. It
-// is invoked by TestAssertFetchStress in a bounded child process.
-func testAssertFetchStress(t *testing.T) {
 	const iterations = 100000
 
 	var (
@@ -516,8 +465,8 @@ func testAssertFetchStress(t *testing.T) {
 	// wakeup has left w asserted.
 	s.AddWaker(&stopW)
 
-	// Each iteration hands the fetcher a token, waits for it to be blocked
-	// in Fetch, asserts the waker, then waits for Fetch to consume it.
+	// Each iteration signals the fetcher, lets it enter Fetch, asserts the
+	// waker, then waits for Fetch to return the waker.
 	ready := make(chan struct{}, 1)
 	fetched := make(chan *Waker, 1)
 	stop := make(chan struct{})
@@ -527,7 +476,7 @@ func testAssertFetchStress(t *testing.T) {
 		for {
 			select {
 			case <-stop:
-				// Done must run in this goroutine so it cannot race a live Fetch on timeout.
+				// Sleeper methods cannot run concurrently, so Done runs in the goroutine that calls Fetch.
 				s.Done()
 				return
 			case <-ready:
@@ -550,7 +499,7 @@ func testAssertFetchStress(t *testing.T) {
 		}
 	}()
 
-	// A single deadline makes a lost wakeup fail fast instead of hitting a Bazel timeout.
+	// The deadline makes a lost wakeup fail fast instead of hitting the test timeout.
 	timer := time.NewTimer(20 * time.Second)
 	defer timer.Stop()
 	for i := 0; i < iterations; i++ {
@@ -568,7 +517,7 @@ func testAssertFetchStress(t *testing.T) {
 				t.Fatalf("Fetch returned %p, want %p", got, &w)
 			}
 		case <-timer.C:
-			t.Fatal("Fetch blocked past timeout; lost wakeup")
+			t.Fatal("Fetch blocked past deadline; lost wakeup")
 		}
 	}
 }

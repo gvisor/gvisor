@@ -81,9 +81,8 @@ func (w *Waiter) WaitFor(es Set) Set {
 			return p
 		}
 
-		// Use an atomic swap so that ARM64 and QEMU TCG emit a
-		// full barrier between writing w.g and reading w.r.Pending().
-		atomic.SwapUintptr(&w.g, preparingG)
+		// Indicate that we're preparing to go to sleep.
+		atomic.StoreUintptr(&w.g, preparingG)
 
 		// If an event is pending, abort the sleep.
 		if p := w.r.Pending(); p&es != NoEvents {
@@ -130,9 +129,8 @@ func (w *Waiter) WaitAndAckAll() Set {
 	}
 
 	for {
-		// Use an atomic swap so that ARM64 and QEMU TCG emit a
-		// full barrier between writing w.g and reading w.r.Pending().
-		atomic.SwapUintptr(&w.g, preparingG)
+		// Indicate that we're preparing to go to sleep.
+		atomic.StoreUintptr(&w.g, preparingG)
 
 		// If an event is pending, abort the sleep.
 		if w.r.Pending() != NoEvents {
