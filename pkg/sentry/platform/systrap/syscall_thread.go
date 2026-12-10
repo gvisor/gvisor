@@ -15,6 +15,7 @@
 package systrap
 
 import (
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -149,7 +150,7 @@ func (t *syscallThread) init(seccompNotify bool) error {
 	}
 
 	if seccompNotify && seccompNotifyIsSupported {
-		if err = t.installSeccompNotify(); err != nil {
+		if err = t.installSeccompNotifyIfFree(); err != nil {
 			t.destroy()
 			return fmt.Errorf("failed to install seccomp notify rules: %w", err)
 		}
@@ -216,6 +217,33 @@ func (t *syscallThread) installSeccompNotify() error {
 		t.thread.Debugf("PERF: failed to set SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: %v", errno)
 	}
 	return nil
+}
+
+// seccompNotifyBusyLogged gates the one-time warning about a filter chain
+// that already has a seccomp listener. The kernel allows one listener per
+// filter chain, so a listener inherited from the host process, for example
+// from a parent sandbox, makes requests for a listener fail with EBUSY. It
+// does not record the state of the chain: the kernel detaches the notifier
+// when the last listener FD closes, so a later stub thread can still
+// install a listener.
+var seccompNotifyBusyLogged atomic.Bool
+
+// installSeccompNotifyIfFree installs the seccomp listener of the stub thread
+// if the filter chain does not have a listener yet. Without a listener, the
+// stub thread uses the futex loop: t.seccompNotify stays at -1 and the
+// function returns nil. The install is attempted for every stub thread
+// because the chain can lose its listener when the last listener FD closes.
+// Any other kernel error is fatal for the stub thread.
+func (t *syscallThread) installSeccompNotifyIfFree() error {
+	err := t.installSeccompNotify()
+	if errors.Is(err, unix.EBUSY) {
+		if seccompNotifyBusyLogged.CompareAndSwap(false, true) {
+			log.Warningf("PERF: Another seccomp listener exists in the filter chain of the host process. " +
+				"The stub threads use the slower futex loop instead of seccomp-unotify.")
+		}
+		return nil
+	}
+	return err
 }
 
 // mapMessageIntoStub maps the syscall message into the stub process address space.

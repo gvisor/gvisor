@@ -209,7 +209,7 @@ func TestStubFiltersAttached(t *testing.T) {
 	}
 	sp := as.(*subprocess)
 	syscallFilters, sysmsgFilters := 1, 2
-	if seccompNotifyIsSupported {
+	if sp.syscallThread.seccompNotify.Load() >= 0 {
 		syscallFilters, sysmsgFilters = 2, 3
 	}
 	type stubThread struct {
