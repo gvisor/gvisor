@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -453,10 +454,6 @@ func testPinnedMappingsUnmapWaitsForCallback(t *testing.T) {
 	pinned := make(chan error, 1)
 	calls.Go(func() {
 		pinned <- mm.WithPinnedMappings(ctx, addr, pageSizeInt, func(safemem.BlockSeq) error {
-			if mm.activeMu.TryLock() {
-				mm.activeMu.Unlock()
-				t.Error("WithPinnedMappings's callback runs without holding mm.activeMu")
-			}
 			close(entered)
 			<-release
 			return nil
@@ -469,10 +466,36 @@ func testPinnedMappingsUnmapWaitsForCallback(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("WithPinnedMappings did not run the callback within 10s")
 	}
+	// The callback holds mm.activeMu for reading, so the exclusive lock is
+	// unavailable until it returns. The probe runs on the test goroutine, which
+	// holds no lock on mm.activeMu. With the checklocks build tag, the
+	// goroutine that runs the callback would fail the probe with a double lock.
+	if mm.activeMu.TryLock() {
+		mm.activeMu.Unlock()
+		t.Error("WithPinnedMappings's callback runs without holding mm.activeMu")
+	}
 	unmapped := make(chan error, 1)
 	calls.Go(func() {
 		unmapped <- mm.MUnmap(ctx, addr, pageSize)
 	})
+	// MUnmap blocks on activeMu in Invalidate while the callback holds it
+	// for reading. activeMu is writer-preferring: once the MUnmap goroutine
+	// attempts the write lock, new readers are excluded, so a failed
+	// TryRLock proves the writer is pending and blocked. Bounded wait: the
+	// deadline only bounds failure.
+	writerDeadline := time.Now().Add(10 * time.Second)
+	for mm.activeMu.TryRLock() {
+		mm.activeMu.RUnlock()
+		select {
+		case err := <-unmapped:
+			t.Fatalf("MUnmap returned %v without blocking on activeMu", err)
+		default:
+		}
+		if time.Now().After(writerDeadline) {
+			t.Fatalf("MUnmap did not block on activeMu within 10s")
+		}
+		runtime.Gosched()
+	}
 	releasePinned()
 	select {
 	case err := <-pinned:
@@ -550,6 +573,21 @@ func TestWithPinnedMappingsBufferedIOFallback(t *testing.T) {
 		t.Fatalf("MMap got err %v want nil", err)
 	}
 
+	// Map the buffered mappable again after the private page, so that a range
+	// straddling from mappable frames into buffered ones can be tested too.
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          pageSize,
+		Addr:            addr + 2*pageSizeAddr,
+		Fixed:           true,
+		MappingIdentity: mappable,
+		Mappable:        mappable,
+		Private:         false,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+	}); err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
 	for _, test := range []struct {
 		name   string
 		addr   hostarch.Addr
@@ -563,6 +601,11 @@ func TestWithPinnedMappingsBufferedIOFallback(t *testing.T) {
 		{
 			name:   "straddling range",
 			addr:   addr + pageSizeAddr - 4,
+			length: 8,
+		},
+		{
+			name:   "straddling into a buffered page",
+			addr:   addr + 2*pageSizeAddr - 4,
 			length: 8,
 		},
 	} {

@@ -46,5 +46,6 @@ go_test(
         "//pkg/safemem",
         "//pkg/sentry/memmap",
         "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

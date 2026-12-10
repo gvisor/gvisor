@@ -23,6 +23,7 @@ import (
 	"errors"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -30,9 +31,18 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
+var (
+	errNoTable  = errors.New("the trap table is not mapped")
+	errNoFrames = errors.New("the site has no frames")
+)
+
+// pinnedSiteMM is a memoryManager whose whole address space holds the frames
+// of one patch site.
 type pinnedSiteMM struct {
 	usermem.IO
 	blocks []safemem.Block
+	// pinErr makes WithPinnedMappings drop the frames and fail, as a pin does
+	// when the application unmapped the site after it was validated.
 	pinErr error
 	pins   int
 	addr   hostarch.Addr
@@ -44,7 +54,17 @@ func (*pinnedSiteMM) MMap(context.Context, memmap.MMapOpts) (hostarch.Addr, erro
 }
 
 func (*pinnedSiteMM) FindVMAByName(hostarch.AddrRange, string) (hostarch.Addr, uint64, error) {
-	return 0, 0, nil
+	return 0, 0, errNoTable
+}
+
+// CopyIn implements usermem.IO.CopyIn. It reads the frames at any address, and
+// fails once they are gone.
+func (m *pinnedSiteMM) CopyIn(_ context.Context, _ hostarch.Addr, dst []byte, _ usermem.IOOpts) (int, error) {
+	n, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(dst)), safemem.BlockSeqFromSlice(m.blocks))
+	if err == nil && n < uint64(len(dst)) {
+		return int(n), errNoFrames
+	}
+	return int(n), err
 }
 
 func (m *pinnedSiteMM) WithPinnedMappings(_ context.Context, addr hostarch.Addr, length int, f func(safemem.BlockSeq) error) error {
@@ -52,9 +72,26 @@ func (m *pinnedSiteMM) WithPinnedMappings(_ context.Context, addr hostarch.Addr,
 	m.addr = addr
 	m.length = length
 	if m.pinErr != nil {
+		m.blocks = nil
 		return m.pinErr
 	}
 	return f(safemem.BlockSeqFromSlice(m.blocks))
+}
+
+// readOnlyFrame returns a frame that holds code, reads correctly and faults on
+// every store through safemem.
+func readOnlyFrame(t *testing.T, code []byte) safemem.Block {
+	t.Helper()
+	page, err := unix.Mmap(-1, 0, hostarch.PageSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED|unix.MAP_ANONYMOUS)
+	if err != nil {
+		t.Fatalf("Mmap: %v", err)
+	}
+	t.Cleanup(func() { unix.Munmap(page) })
+	copy(page, code)
+	if err := unix.Mprotect(page, unix.PROT_READ); err != nil {
+		t.Fatalf("Mprotect: %v", err)
+	}
+	return safemem.BlockFromUnsafeSlice(page[:len(code)])
 }
 
 func jumpTargetCode(trapAddr uint32) [jmpInstLen]uint8 {
@@ -141,7 +178,7 @@ func TestUnpatchSyscallSiteRestoresOriginalCodeAndPropagatesPinError(t *testing.
 	}
 	want := origSyscallCode(sysno)
 
-	if err := unpatchSyscallSite(context.Background(), mm, siteAddr, trapEntry, want); err != nil {
+	if _, err := unpatchSyscallSite(context.Background(), mm, siteAddr, trapEntry, want); err != nil {
 		t.Fatalf("unpatchSyscallSite: %v", err)
 	}
 	if mm.pins != 1 {
@@ -157,7 +194,7 @@ func TestUnpatchSyscallSiteRestoresOriginalCodeAndPropagatesPinError(t *testing.
 	reusedMM := &pinnedSiteMM{
 		blocks: []safemem.Block{safemem.BlockFromSafeSlice(reusedBacking)},
 	}
-	if err := unpatchSyscallSite(context.Background(), reusedMM, siteAddr, trapEntry, want); err != nil {
+	if _, err := unpatchSyscallSite(context.Background(), reusedMM, siteAddr, trapEntry, want); err != nil {
 		t.Fatalf("unpatchSyscallSite on reused site: %v", err)
 	}
 	if !bytes.Equal(reusedBacking, reused[:]) {
@@ -166,7 +203,90 @@ func TestUnpatchSyscallSiteRestoresOriginalCodeAndPropagatesPinError(t *testing.
 
 	errPin := errors.New("unmapped page")
 	failMM := &pinnedSiteMM{pinErr: errPin}
-	if err := unpatchSyscallSite(context.Background(), failMM, siteAddr, trapEntry, want); !errors.Is(err, errPin) {
-		t.Fatalf("unpatchSyscallSite error = %v, want %v", err, errPin)
+	if written, err := unpatchSyscallSite(context.Background(), failMM, siteAddr, trapEntry, want); !errors.Is(err, errPin) || written {
+		t.Fatalf("unpatchSyscallSite = (written %t, %v), want (false, %v)", written, err, errPin)
+	}
+}
+
+// TestUnpatchSyscallsFailsAfterAStoreReachedTheSite tests that a failed
+// unpatch returns an error and leaves patching enabled once one of its stores
+// reached the site, because the site then holds a damaged instruction. A site
+// that no store reached is skipped only if it became unreadable.
+func TestUnpatchSyscallsFailsAfterAStoreReachedTheSite(t *testing.T) {
+	const (
+		sysno     = 39 // getpid
+		siteAddr  = hostarch.Addr(0x404000)
+		trapEntry = hostarch.Addr(0x600b0)
+	)
+	orig := origSyscallCode(sysno)
+	patched := jumpTargetCode(uint32(trapEntry))
+	// The marker and the first three restored bytes reach the writable frame.
+	// The rest of the second store faults on the read-only frame.
+	damaged := append([]byte{faultInst[0]}, orig[1:4]...)
+	damaged = append(damaged, patched[4:]...)
+
+	for _, test := range []struct {
+		name     string
+		mm       func(t *testing.T) *pinnedSiteMM
+		wantErr  bool
+		wantSite []byte // nil if the site must be unreadable afterwards
+	}{
+		{
+			name: "second store faults after the marker reached the site",
+			mm: func(t *testing.T) *pinnedSiteMM {
+				return &pinnedSiteMM{blocks: []safemem.Block{
+					safemem.BlockFromSafeSlice(bytes.Clone(patched[:4])),
+					readOnlyFrame(t, patched[4:]),
+				}}
+			},
+			wantErr:  true,
+			wantSite: damaged,
+		},
+		{
+			name: "site unmapped after validation",
+			mm: func(*testing.T) *pinnedSiteMM {
+				return &pinnedSiteMM{
+					blocks: []safemem.Block{safemem.BlockFromSafeSlice(bytes.Clone(patched[:]))},
+					pinErr: errNoFrames,
+				}
+			},
+		},
+		{
+			name: "intact site rejects the marker",
+			mm: func(t *testing.T) *pinnedSiteMM {
+				return &pinnedSiteMM{blocks: []safemem.Block{readOnlyFrame(t, patched[:])}}
+			},
+			wantErr:  true,
+			wantSite: patched[:],
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mm := test.mm(t)
+			s := New(false /* disabled */)
+			s.patches[siteAddr] = syscallPatch{sysno: sysno, trapAddr: trapEntry}
+
+			err := s.UnpatchSyscalls(context.Background(), mm)
+			if (err != nil) != test.wantErr {
+				t.Errorf("UnpatchSyscalls = %v, want error %t", err, test.wantErr)
+			}
+			if disabled := s.Disabled(); disabled != !test.wantErr {
+				t.Errorf("Disabled() = %t after UnpatchSyscalls, want %t", disabled, !test.wantErr)
+			}
+
+			got := make([]byte, jmpInstLen)
+			_, readErr := mm.CopyIn(context.Background(), siteAddr, got, usermem.IOOpts{})
+			if test.wantSite == nil {
+				if readErr == nil {
+					t.Errorf("the site reads as % x after it was unmapped, want an error", got)
+				}
+				return
+			}
+			if readErr != nil {
+				t.Fatalf("reading the site after UnpatchSyscalls: %v", readErr)
+			}
+			if !bytes.Equal(got, test.wantSite) {
+				t.Errorf("the site holds % x after UnpatchSyscalls, want % x", got, test.wantSite)
+			}
+		})
 	}
 }

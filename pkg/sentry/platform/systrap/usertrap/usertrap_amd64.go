@@ -544,9 +544,10 @@ func (s *State) UnpatchSyscalls(ctx context.Context, mm memoryManager) error {
 		// guarantee that in each moment other threads will read a
 		// valid set of instructions, detect any inconsistent states
 		// and restart the unpatched code via HandleFault.
-		if err := unpatchSyscallSite(ctx, mm, patchAddr, patch.trapAddr, origCode); err != nil {
-			// The application may have unmapped or replaced the patch site
-			// after it was validated above.
+		written, err := unpatchSyscallSite(ctx, mm, patchAddr, patch.trapAddr, origCode)
+		if err != nil && !written {
+			// No store reached the site. The application may have unmapped or
+			// replaced it after it was validated above.
 			if _, readErr := primitive.CopyUint8SliceIn(ignorePermContext, patchAddr, code[:]); readErr != nil {
 				ctx.Debugf("Skipping unreadable syscall patch at %x: %v", patchAddr, readErr)
 				continue
@@ -554,6 +555,10 @@ func (s *State) UnpatchSyscalls(ctx context.Context, mm memoryManager) error {
 			if !isPatchedWith(code[:], patch.trapAddr) {
 				continue
 			}
+		}
+		if err != nil {
+			// A store that failed after another store changed the site leaves
+			// a damaged instruction there.
 			ctx.Warningf("Failed to unpatch syscall at %x (sysno %d): %v", patchAddr, patch.sysno, err)
 			return err
 		}

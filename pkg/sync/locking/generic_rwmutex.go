@@ -56,6 +56,16 @@ func (m *RWMutex) TryLock() bool {
 	return true
 }
 
+// TryRLock locks m for reading. It returns true if it succeeds and false otherwise. It does not block.
+// +checklocksignore
+func (m *RWMutex) TryRLock() bool {
+	if !m.mu.TryRLock() {
+		return false
+	}
+	locking.AddGLock(genericMarkIndex, -1) // escapes: lockdep.
+	return true
+}
+
 // NestedLock locks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *RWMutex) NestedLock(i lockNameIndex) {
