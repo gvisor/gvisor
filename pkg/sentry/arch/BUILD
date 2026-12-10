@@ -44,6 +44,7 @@ go_library(
     ],
 )
 
+
 proto_library(
     name = "registers",
     srcs = ["registers.proto"],

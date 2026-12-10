@@ -35,11 +35,11 @@ import (
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr) error {
+func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr) (bool, error) {
 	addr = hostarch.UntaggedUserAddr(addr)
 	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
 	if !ok {
-		return linuxerr.EFAULT
+		return false, linuxerr.EFAULT
 	}
 
 	// Don't bother trying existingPMAsLocked; in most cases, if we did have
@@ -51,17 +51,23 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	mm.mappingMu.RLock()
 	vseg, _, err := mm.getVMAsLocked(ctx, ar, at, false)
 	if err != nil {
+		mm.activeMu.RLock()
+		present := mm.pmas.FindSegment(ar.Start).Ok()
+		mm.activeMu.RUnlock()
 		mm.mappingMu.RUnlock()
-		return err
+		return present, err
 	}
 
-	// Ensure that we have a usable pma.
+	// Ensure that we have a usable pma. Capture whether a PMA already covered
+	// the faulting page before creating one, so callers can report PF_PROT
+	// like Linux's hardware error code (present bit).
 	mm.activeMu.Lock()
+	present := mm.pmas.FindSegment(ar.Start).Ok()
 	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		mm.activeMu.Unlock()
-		return err
+		return present, err
 	}
 
 	// Downgrade to a read-lock on activeMu since we don't need to mutate pmas
@@ -71,7 +77,7 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	// Map the faulted page into the active AddressSpace.
 	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
 	mm.activeMu.RUnlock()
-	return err
+	return present, err
 }
 
 // MMap establishes a memory mapping.
@@ -161,13 +167,16 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 		// Get pmas and map as requested.
 		mm.populateVMAAndUnlock(ctx, vseg, ar, opts.PlatformEffect)
 
-	case opts.Mappable == nil && length <= hostarch.Addr(hostarch.HugePageSize):
+	case opts.Mappable == nil && length <= hostarch.Addr(hostarch.HugePageSize) && vseg.ValuePtr().effectivePerms.Write:
 		// NOTE(b/63077076, b/63360184): Get pmas and map eagerly in the hope
 		// that doing so will save on future page faults. We only do this for
 		// anonymous mappings, since otherwise the cost of
 		// memmap.Mappable.Translate is unknown; and only for small mappings,
 		// to avoid needing to allocate large amounts of memory that we may
 		// subsequently need to checkpoint.
+		//
+		// Read-only mappings are not populated: their PTE would be present before any
+		// fault, so a cold write would be reported as PF_PROT, unlike Linux.
 		mm.populateVMAAndUnlock(ctx, vseg, ar, memmap.PlatformEffectDefault)
 
 	default:

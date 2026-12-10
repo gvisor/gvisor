@@ -21,6 +21,7 @@ package arch
 import (
 	"context"
 
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
 )
 
@@ -34,6 +35,23 @@ type State struct {
 
 	// Our floating point state.
 	fpState fpu.State `state:"wait"`
+
+	// pendingFaultAccess is the access type of the fault that the next
+	// SignalSetup reports. The kernel sets it immediately before
+	// SignalSetup for the delivered signal, and SignalSetup consumes it.
+	// It is transient state and is excluded from checkpoints (`nosave`).
+	pendingFaultAccess hostarch.AccessType `state:"nosave"`
+
+	// pendingFaultPresent reports whether a PMA already covered the pending
+	// fault's page. Transient like pendingFaultAccess.
+	pendingFaultPresent bool `state:"nosave"`
+
+	// lastFaultTrapno and lastFaultErr retain the last delivered fault's
+	// trap number and error code, like Linux's thread.trap_nr/error_code.
+	// They are updated only when delivering a fault-generated
+	// SIGSEGV/SIGBUS and are preserved across non-fault signals.
+	lastFaultTrapno uint64
+	lastFaultErr    uint64
 }
 
 // afterLoad is invoked by stateify.
