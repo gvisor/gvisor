@@ -2629,6 +2629,9 @@ func (k *Kernel) Release() {
 	select {
 	case <-aioDone:
 	case <-time.After(aioReleaseTimeout):
+		// A running AIO callback or task destroy action can still use
+		// resources of k, so Release leaks them. The host frees them when the
+		// process exits.
 		log.Warningf("AIO callbacks or task destroy actions did not complete in %v, not releasing the kernel", aioReleaseTimeout)
 		return
 	}
