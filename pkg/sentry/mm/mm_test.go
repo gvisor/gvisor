@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -314,7 +315,7 @@ func TestIOAfterMProtect(t *testing.T) {
 }
 
 // TestWithPinnedMappings tests that WithPinnedMappings ignores the permissions
-// of a range and keeps its mappings in place until the callback returns.
+// of a range.
 func TestWithPinnedMappings(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
@@ -362,17 +363,93 @@ func TestWithPinnedMappings(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Errorf("the mapping holds % x, want % x", got, want)
 	}
+}
+
+const pinnedUnmapChildEnv = "MM_TEST_PINNED_UNMAP_CHILD"
+const pinnedUnmapChildTimeout = time.Minute
+
+// TestWithPinnedMappingsUnmapWaitsForCallback tests that a call that unmaps
+// a range waits for a WithPinnedMappings callback on that range to return.
+func TestWithPinnedMappingsUnmapWaitsForCallback(t *testing.T) {
+	if os.Getenv(pinnedUnmapChildEnv) != "" {
+		testPinnedMappingsUnmapWaitsForCallback(t)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWithPinnedMappingsUnmapWaitsForCallback$")
+	cmd.Env = append(os.Environ(), pinnedUnmapChildEnv+"=1")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start child process: %v", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Fatalf("child failed: %v\n%s", err, out.Bytes())
+		}
+	case <-time.After(pinnedUnmapChildTimeout):
+		cmd.Process.Kill()
+		<-exited
+		t.Fatalf("child did not finish within %v\n%s", pinnedUnmapChildTimeout, out.Bytes())
+	}
+}
+
+// testPinnedMappingsUnmapWaitsForCallback runs the scenario in which a call
+// that unmaps a range waits for a WithPinnedMappings callback to return. The
+// scenario blocks goroutines on mm locks, so a failure may leave goroutines
+// blocked; they are unblocked by process exit, and the parent bounds the
+// child.
+func testPinnedMappingsUnmapWaitsForCallback(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.Read,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
+	// The first pin populates pmas via the slow path; the blocking
+	// callback below must exercise the fast path (existingPMAsLocked)
+	// that holds mm.activeMu.RLock across f, matching the pre-existing
+	// write coverage.
+	if err := mm.WithPinnedMappings(ctx, addr, 1, func(safemem.BlockSeq) error { return nil }); err != nil {
+		t.Fatalf("warming WithPinnedMappings got err %v want nil", err)
+	}
 
 	// A call that unmaps the range waits for the callback to return.
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var calls sync.WaitGroup
-	defer calls.Wait()
 	var releaseOnce sync.Once
 	releasePinned := func() {
 		releaseOnce.Do(func() { close(release) })
 	}
-	defer releasePinned()
+	// This join runs before DecUsers so no goroutine touches a torn-down
+	// mm. On timeout the child process exits without returning, so the
+	// deferred DecUsers never runs while a goroutine may still use mm;
+	// the parent reports the non-zero exit.
+	var calls sync.WaitGroup
+	defer func() {
+		releasePinned()
+		joined := make(chan struct{})
+		go func() {
+			calls.Wait()
+			close(joined)
+		}()
+		select {
+		case <-joined:
+		case <-time.After(10 * time.Second):
+			os.Stderr.WriteString("WithPinnedMappings or MUnmap still running during teardown; exiting child before DecUsers\n")
+			os.Exit(2)
+		}
+	}()
 	pinned := make(chan error, 1)
 	calls.Go(func() {
 		pinned <- mm.WithPinnedMappings(ctx, addr, pageSizeInt, func(safemem.BlockSeq) error {
