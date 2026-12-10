@@ -99,17 +99,26 @@ enum class FaultAccess { kRead, kWrite, kExecute };
 sigjmp_buf faultJmpbuf;
 greg_t faultTrapno;
 greg_t faultErr;
+int faultSigno;
+int faultCode;
+void* faultAddr;
 
 void RecordFaultContext(int sig, siginfo_t* info, void* ctx) {
   ucontext_t* uc = reinterpret_cast<ucontext_t*>(ctx);
   faultTrapno = uc->uc_mcontext.gregs[REG_TRAPNO];
   faultErr = uc->uc_mcontext.gregs[REG_ERR];
+  faultSigno = info->si_signo;
+  faultCode = info->si_code;
+  faultAddr = info->si_addr;
   siglongjmp(faultJmpbuf, 1);
 }
 
 struct FaultContext {
   greg_t trapno;
   greg_t err;
+  int signo;
+  int code;
+  void* addr;
 };
 
 // Returns the trap number and error code the signal handler observes for
@@ -136,7 +145,7 @@ FaultContext ObserveFaultContext(void* addr, FaultAccess access) {
     }
     TEST_CHECK(false);
   }
-  return {faultTrapno, faultErr};
+  return {faultTrapno, faultErr, faultSigno, faultCode, faultAddr};
 }
 
 TEST(SigactionTest, FaultContextReportsTrapnoAndErr) {
@@ -193,6 +202,18 @@ TEST(SigactionTest, FaultContextReportsTrapnoAndErr) {
     TEST_CHECK(execNx.trapno == kX86TrapPageFault);
     TEST_CHECK(execNx.err == (kPFUser | kPFInstr | kPFProt));
     TEST_PCHECK(munmap(nx, kPageSize) == 0);
+
+    void* nxCold = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(nxCold != MAP_FAILED);
+    FaultContext execNxCold =
+        ObserveFaultContext(nxCold, FaultAccess::kExecute);
+    TEST_CHECK(execNxCold.trapno == kX86TrapPageFault);
+    TEST_CHECK(execNxCold.err == (kPFUser | kPFInstr | kPFProt));
+    TEST_CHECK(execNxCold.signo == SIGSEGV);
+    TEST_CHECK(execNxCold.code == SEGV_ACCERR);
+    TEST_CHECK(execNxCold.addr == nxCold);
+    TEST_PCHECK(munmap(nxCold, kPageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
