@@ -99,6 +99,16 @@ func (systrapSeccomp) SyscallFilters(vars precompiledseccomp.Values) seccomp.Sys
 				seccomp.EqualTo(unix.PTRACE_DETACH),
 			},
 		},
+		unix.SYS_PIDFD_OPEN: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(0),
+		},
+		unix.SYS_PIDFD_SEND_SIGNAL: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(unix.SIGKILL),
+			seccomp.EqualTo(0),
+			seccomp.EqualTo(0),
+		},
 		unix.SYS_TGKILL: seccomp.MatchAll{},
 		unix.SYS_RT_TGSIGQUEUEINFO: seccomp.PerArg{
 			seccomp.EqualTo(vars.GetUint64(selfPIDVarName)),

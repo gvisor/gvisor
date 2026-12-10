@@ -83,6 +83,9 @@ type thread struct {
 	tgid int32
 	tid  int32
 
+	// A trace-owned setup keeps its original tracer through setup.
+	fallbackTrace *syscallThread
+
 	// sysmsgStackID is a stack ID in subprocess.sysmsgStackPool.
 	sysmsgStackID uint64
 
@@ -94,10 +97,16 @@ type thread struct {
 	logPrefix atomic.Pointer[string]
 }
 
-// requestThread is used to request a new sysmsg thread. A thread identifier will
-// be sent into the thread channel.
+type requestInitialThread struct{}
+
+// requestThread requests a new sysmsg thread.
 type requestThread struct {
-	thread chan *thread
+	result chan sysmsgStartResult
+}
+
+type sysmsgStartResult struct {
+	thread *thread
+	err    error
 }
 
 // requestStub is used to request a new stub process.
@@ -152,6 +161,7 @@ type subprocess struct {
 	// threadContextRegion defines the ThreadContext memory region start
 	// within the sentry address space.
 	threadContextRegion uintptr
+	threadContextRange  memmap.FileRange
 
 	// memoryFile is used to allocate a sysmsg stack which is shared between a
 	// stub process and the Sentry.
@@ -163,6 +173,11 @@ type subprocess struct {
 
 	syscallThreadMu sync.Mutex
 	syscallThread   *syscallThread
+
+	// The constructor owns the leader's terminal wait until publication.
+	published bool
+
+	ordinaryLeaderWait sync.Once
 
 	// sysmsgThreadsMu protects sysmsgThreads
 	sysmsgThreadsMu sync.RWMutex
@@ -177,16 +192,16 @@ type subprocess struct {
 	// counter instead of using len(sysmsgThreads) because we need to synchronize
 	// how many threads get created _before_ the creation happens.
 	numSysmsgThreads int
-	// numSysmsgStacksOutOfUse counts the sysmsg stacks that stay out of use
-	// because they may still be mapped in the stub. Each one takes a stack ID
-	// from sysmsgStackPool.
+	// strandedSysmsgStacks retains stacks that may still be mapped in an ordinary
+	// stub. Each record also owns a slot from sysmsgStackPool.
 	//
 	// +checklocks:kickSysmsgMu
-	numSysmsgStacksOutOfUse int
+	strandedSysmsgStacks []*sysmsgThread
 
 	// contextQueue is a queue of all contexts that are ready to switch back to
 	// user mode.
-	contextQueue *contextQueue
+	contextQueue      *contextQueue
+	contextQueueRange memmap.FileRange
 
 	// aliveMu synchronizes active subprocess operations with termination.
 	aliveMu sync.RWMutex
@@ -218,150 +233,178 @@ func initSeccompNotify() {
 func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool) error {
 	s.syscallThreadMu.Lock()
 	defer s.syscallThreadMu.Unlock()
-
+	t := &syscallThread{
+		subproc:       s,
+		thread:        ptraceThread,
+		seccompNotify: atomicbitops.FromInt32(-1),
+		leaderState:   fallbackStopped,
+	}
+	s.syscallThread = t
 	id, ok := s.sysmsgStackPool.Get()
 	if !ok {
 		return fmt.Errorf("unable to allocate a sysmsg stub thread")
 	}
-
 	ptraceThread.sysmsgStackID = id
-	t := syscallThread{
-		subproc:       s,
-		thread:        ptraceThread,
-		seccompNotify: atomicbitops.FromInt32(-1),
-	}
-
-	if err := t.init(seccompNotify); err != nil {
+	ptraceThread.fallbackTrace = t
+	err := t.init(seccompNotify)
+	ptraceThread.fallbackTrace = nil
+	if err != nil {
 		return fmt.Errorf("failed to create a syscall thread: %w", err)
 	}
-	s.syscallThread = &t
-
-	s.syscallThread.detach()
-
+	if t.ptraceRequests {
+		fd, err := unix.PidfdOpen(int(t.thread.tid), 0)
+		if err != nil {
+			return fmt.Errorf("fallback requires pidfd support: %w", err)
+		}
+		if err := unix.Close(fd); err != nil {
+			return fmt.Errorf("close leader pidfd probe: %w", err)
+		}
+	}
+	if err := t.rearmLeader(); err != nil {
+		return errors.Join(errDeadSubprocess, err)
+	}
 	return nil
 }
 
-func handlePtraceSyscallRequestError(req any, format string, values ...any) {
+func (s *subprocess) handlePtraceSyscallRequest(req any) {
+	p, err := s.runPtraceSyscallRequest(req)
+	if err != nil && !errors.Is(err, errDeadSubprocess) {
+		log.BugTracebackf("handlePtraceSyscallRequest failed: %v", err)
+	}
 	switch req := req.(type) {
 	case requestThread:
-		req.thread <- nil
+		req.result <- sysmsgStartResult{thread: p, err: err}
 	case requestStub:
-		req.done <- nil
+		req.done <- p
 	}
-	log.BugTracebackf("handlePtraceSyscallRequest failed: "+format, values...)
 }
 
-// handlePtraceSyscallRequest executes system calls that can't be run via
-// syscallThread without using ptrace. Look at the description of syscallThread
-// to get more details about its limitations.
-func (s *subprocess) handlePtraceSyscallRequest(req any) {
+func (s *subprocess) runPtraceSyscallRequest(req any) (_ *thread, retErr error) {
 	s.syscallThreadMu.Lock()
 	defer s.syscallThreadMu.Unlock()
 	if s.dead.Load() {
-		switch req := req.(type) {
-		case requestThread:
-			req.thread <- nil
-		case requestStub:
-			req.done <- nil
-		}
-		return
+		return nil, errDeadSubprocess
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if err := s.syscallThread.attach(); err != nil {
-		handlePtraceSyscallRequestError(req, err.Error())
-		return
+	leader := s.syscallThread
+	ptraceThread := leader.thread
+	_, initial := req.(requestInitialThread)
+	ownedSetup := leader.ptraceRequests || initial
+	nextStop := ptraceThread.continueToSyscallStop
+	cloneMayHaveRun := false
+	if ownedSetup {
+		if err := leader.attachFallback(); err != nil {
+			if leader.ptraceRequests {
+				leader.failFallbackLeader(err)
+			}
+			return nil, err
+		}
+		nextStop = func() (unix.Signal, error) {
+			sig, resumed, err := leader.resumeToFallbackStop()
+			cloneMayHaveRun = cloneMayHaveRun || resumed
+			return sig, err
+		}
+		if leader.ptraceRequests {
+			defer func() {
+				if err := leader.finishFallbackRequest(); err != nil {
+					retErr = errors.Join(retErr, err)
+				}
+			}()
+		}
+	} else {
+		if err := leader.attach(); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err := leader.rearmLeader(); err != nil {
+				panic(err)
+			}
+		}()
 	}
-	defer s.syscallThread.detach()
+	if _, stub := req.(requestStub); stub {
+		return ptraceThread.createStub()
+	}
 
-	ptraceThread := s.syscallThread.thread
-
-	switch r := req.(type) {
-	case requestThread:
-		t, err := ptraceThread.clone()
-		if err != nil {
-			handlePtraceSyscallRequestError(req, "error initializing thread: %v", err)
-			return
-		}
-
-		// Since the new thread was created with
-		// clone(CLONE_PTRACE), it will begin execution with
-		// SIGSTOP pending and with this thread as its tracer.
-		// (Hopefully nobody tgkilled it with a signal <
-		// SIGSTOP before the SIGSTOP was delivered, in which
-		// case that signal would be delivered before SIGSTOP.)
-		if sig, err := t.wait(stopped); err != nil || sig != unix.SIGSTOP {
-			handlePtraceSyscallRequestError(req, "error waiting for new clone: expected SIGSTOP, got %v (err: %v)", sig, err)
-			return
-		}
-
-		t.initRegs = ptraceThread.initRegs
-		// Set the parent death signal to SIGKILL.
-		_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
-			arch.SyscallArgument{Value: linux.PR_SET_PDEATHSIG},
-			arch.SyscallArgument{Value: uintptr(unix.SIGKILL)},
-			arch.SyscallArgument{Value: 0},
-			arch.SyscallArgument{Value: 0},
-			arch.SyscallArgument{Value: 0},
-			arch.SyscallArgument{Value: 0},
-		)
-		if err != nil {
-			handlePtraceSyscallRequestError(req, "prctl: %v", err)
-			return
-		}
-
-		// Enable syscall user dispatch for trapping guest system calls.
-		// This mechanism, introduced in kernel 5.11, is generally more
-		// efficient than seccomp. On old kernels, syscalls will be
-		// trapped by seccomp.
-		_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
-			arch.SyscallArgument{Value: unix.PR_SET_SYSCALL_USER_DISPATCH},
-			arch.SyscallArgument{Value: unix.PR_SYS_DISPATCH_ON},
-			arch.SyscallArgument{Value: stubStart},
-			arch.SyscallArgument{Value: stubROMapEnd - stubStart},
-			arch.SyscallArgument{Value: 0})
-		if err != nil {
-			if errors.Is(err, unix.EINVAL) {
-				t.Debugf("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
-			} else {
-				handlePtraceSyscallRequestError(req, "prctl: %v", err)
-				return
+	t, err := ptraceThread.clone(nextStop)
+	if err != nil {
+		_, cloneErrno := err.(unix.Errno)
+		if ownedSetup && !cloneErrno && !errors.Is(err, errStubSeccompRejected) {
+			if cloneMayHaveRun {
+				terminateUnsafeFallback(fmt.Errorf("sysmsg clone outcome is unknown: %w", err))
+			}
+			if leader.ptraceRequests {
+				leader.failFallbackLeader(err)
 			}
 		}
-
-		id, ok := s.sysmsgStackPool.Get()
-		if !ok {
-			handlePtraceSyscallRequestError(req, "unable to allocate a sysmsg stub thread")
-			return
-		}
-		t.sysmsgStackID = id
-
-		if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(t.tgid), uintptr(t.tid), uintptr(unix.SIGSTOP)); e != 0 {
-			handlePtraceSyscallRequestError(req, "tkill failed: %v", e)
-			return
-		}
-
-		// Detach the thread.
-		t.detach()
-
-		// Return the thread.
-		r.thread <- t
-	case requestStub:
-		t, err := ptraceThread.createStub()
-		if err != nil {
-			handlePtraceSyscallRequestError(req, "unable to create a stub process: %v", err)
-			return
-		}
-		r.done <- t
-
+		return nil, fmt.Errorf("error initializing thread: %w", err)
 	}
+	switch {
+	case leader.ptraceRequests:
+		if err := leader.trackFallbackWorker(t); err != nil {
+			if retireErr := leader.retireVMWithUnpublishedWorker(t); retireErr != nil {
+				terminateUnsafeFallback(errors.Join(err, retireErr))
+			}
+			return nil, err
+		}
+	case initial:
+		t.fallbackTrace = &syscallThread{subproc: s, thread: t, leaderState: fallbackAttached}
+	}
+	if ownedSetup {
+		defer func() {
+			if retErr != nil {
+				s.abortSysmsgSetup(t, retErr)
+			}
+		}()
+	}
+	sig, err := t.wait(stopped)
+	if err != nil {
+		return nil, fmt.Errorf("wait for new sysmsg worker: %w", err)
+	}
+	if sig != unix.SIGSTOP {
+		return nil, fmt.Errorf("wait for new sysmsg worker: got %v, want SIGSTOP", sig)
+	}
+	t.initRegs = ptraceThread.initRegs
+	_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
+		arch.SyscallArgument{Value: linux.PR_SET_PDEATHSIG},
+		arch.SyscallArgument{Value: uintptr(unix.SIGKILL)},
+		arch.SyscallArgument{Value: 0},
+		arch.SyscallArgument{Value: 0},
+		arch.SyscallArgument{Value: 0},
+		arch.SyscallArgument{Value: 0})
+	if err != nil {
+		return nil, fmt.Errorf("set parent death signal: %w", err)
+	}
+	_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
+		arch.SyscallArgument{Value: unix.PR_SET_SYSCALL_USER_DISPATCH},
+		arch.SyscallArgument{Value: unix.PR_SYS_DISPATCH_ON},
+		arch.SyscallArgument{Value: stubStart},
+		arch.SyscallArgument{Value: stubROMapEnd - stubStart},
+		arch.SyscallArgument{Value: 0})
+	if errors.Is(err, unix.EINVAL) {
+		t.Debugf("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
+	} else if err != nil {
+		return nil, fmt.Errorf("set syscall user dispatch: %w", err)
+	}
+	id, ok := s.sysmsgStackPool.Get()
+	if !ok {
+		return nil, fmt.Errorf("unable to allocate a sysmsg stub thread")
+	}
+	t.sysmsgStackID = id
+	if ownedSetup {
+		if err := s.startSysmsgThread(t); err != nil {
+			return nil, fmt.Errorf("cannot start sysmsg worker: %w", err)
+		}
+		return t, nil
+	}
+	if err := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(t.tgid), uintptr(t.tid), uintptr(unix.SIGSTOP)); err != 0 {
+		return nil, fmt.Errorf("stop new sysmsg worker: %w", err)
+	}
+	t.detach()
+	return t, nil
 }
 
-// newSubprocess returns a usable subprocess.
-//
-// This will either be a newly created subprocess, or one from the global pool.
-// The create function will be called in the former case, which is guaranteed
-// to happen with the runtime thread locked.
+// newSubprocess creates a fresh subprocess with the runtime OS thread locked.
 //
 // seccompNotify indicates a ways of communications with syscall threads.
 // If it is false, futex-s are used. Otherwise, seccomp-unotify is used.
@@ -371,17 +414,8 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 //
 // disablePatching prevents this subprocess from patching syscall
 // instructions in the application's address space.
-func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFile, seccompNotify bool, disablePatching bool) (*subprocess, error) {
-	if sp := globalPool.fetchAvailable(); sp != nil {
-		sp.subprocessRefs.InitRefs()
-		sp.usertrap = usertrap.New(disablePatching)
-		return sp, nil
-	}
-
-	// The following goroutine is responsible for creating the first traced
-	// thread, and responding to requests to make additional threads in the
-	// traced process. The process will be killed and reaped when the
-	// request channel is closed, which happens in Release below.
+func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFile, seccompNotify bool, disablePatching bool) (_ *subprocess, retErr error) {
+	// A dedicated goroutine handles requests to create stub or sysmsg threads.
 	requests := make(chan any)
 
 	// Ready.
@@ -403,36 +437,54 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 		return nil, err
 	}
 	sp.sysmsgInitRegs = ptraceThread.initRegs
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		sp.syscallThreadMu.Lock()
+		err := sp.syscallThread.quiesceFallbackSubprocess()
+		sp.syscallThreadMu.Unlock()
+		if err != nil {
+			terminateUnsafeFallback(err)
+		}
+		sp.disposeRetired()
+	}()
 
 	if err := sp.initSyscallThread(ptraceThread, seccompNotify); err != nil {
 		return nil, err
 	}
 
+	sp.unmap()
+	if !sp.alive() {
+		return nil, fmt.Errorf("systrap stub died during address space setup: %w", errDeadSubprocess)
+	}
+	sp.usertrap = usertrap.New(disablePatching)
+	err = sp.mapSharedRegions()
+	if err == nil {
+		err = sp.mapPrivateRegions()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// The main stub doesn't need sysmsg threads.
+	if seccompNotify {
+		// Create the initial sysmsg thread.
+		atomic.AddUint32(&sp.contextQueue.numThreadsToWakeup, 1)
+		if _, err := sp.runPtraceSyscallRequest(requestInitialThread{}); err != nil {
+			return nil, err
+		}
+		sp.numSysmsgThreads++
+	}
+
+	sp.published = true
 	go func() { // S/R-SAFE: Platform-related.
 
 		// Wait for requests to create threads.
 		for req := range requests {
 			sp.handlePtraceSyscallRequest(req)
 		}
-
-		// Requests should never be closed.
-		panic("unreachable")
 	}()
-
-	sp.unmap()
-	sp.usertrap = usertrap.New(disablePatching)
-	sp.mapSharedRegions()
-	sp.mapPrivateRegions()
-
-	// The main stub doesn't need sysmsg threads.
-	if seccompNotify {
-		// Create the initial sysmsg thread.
-		atomic.AddUint32(&sp.contextQueue.numThreadsToWakeup, 1)
-		if err := sp.createSysmsgThread(); err != nil {
-			return nil, err
-		}
-		sp.numSysmsgThreads++
-	}
 
 	return sp, nil
 }
@@ -443,7 +495,7 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 //
 // Should be called before any sysmsg threads are created.
 // Initializes s.contextQueue and s.threadContextRegion.
-func (s *subprocess) mapSharedRegions() {
+func (s *subprocess) mapSharedRegions() error {
 	if s.contextQueue != nil || s.threadContextRegion != 0 {
 		panic("contextQueue or threadContextRegion was already initialized")
 	}
@@ -454,11 +506,16 @@ func (s *subprocess) mapSharedRegions() {
 	}
 
 	// Map shared regions into the sentry.
-	contextQueueFR, contextQueue := mmapContextQueueForSentry(s.memoryFile, opts)
+	contextQueueFR, contextQueue, err := mmapContextQueueForSentry(s.memoryFile, opts)
+	if err != nil {
+		return err
+	}
 	contextQueue.init()
+	s.contextQueue = contextQueue
+	s.contextQueueRange = contextQueueFR
 
-	// Map thread context region into the syscall thread.
-	_, err := s.syscallThread.syscall(
+	// Map the context queue into the stub.
+	_, err = s.syscallThread.syscall(
 		unix.SYS_MMAP,
 		arch.SyscallArgument{Value: uintptr(stubContextQueueRegion)},
 		arch.SyscallArgument{Value: uintptr(contextQueueFR.Length())},
@@ -467,15 +524,13 @@ func (s *subprocess) mapSharedRegions() {
 		arch.SyscallArgument{Value: uintptr(s.memoryFile.FD())},
 		arch.SyscallArgument{Value: uintptr(contextQueueFR.Start)})
 	if err != nil {
-		panic(fmt.Sprintf("failed to mmap context queue region into syscall thread: %v", err))
+		return fmt.Errorf("failed to mmap context queue region into syscall thread: %w", err)
 	}
-
-	s.contextQueue = contextQueue
 
 	// Map thread context region into the sentry.
 	threadContextFR, err := s.memoryFile.Allocate(uint64(stubContextRegionLen), opts)
 	if err != nil {
-		panic("failed to allocate a new subprocess context memory region")
+		return fmt.Errorf("allocate subprocess context memory: %w", err)
 	}
 	sentryThreadContextRegionAddr, errno := hostsyscall.RawSyscall6(
 		unix.SYS_MMAP,
@@ -485,8 +540,11 @@ func (s *subprocess) mapSharedRegions() {
 		unix.MAP_SHARED|unix.MAP_FILE,
 		uintptr(s.memoryFile.FD()), uintptr(threadContextFR.Start))
 	if errno != 0 {
-		panic(fmt.Sprintf("mmap failed for subprocess context memory region: %v", errno))
+		s.memoryFile.DecRef(threadContextFR)
+		return fmt.Errorf("mmap subprocess context memory: %w", errno)
 	}
+	s.threadContextRegion = sentryThreadContextRegionAddr
+	s.threadContextRange = threadContextFR
 
 	// Map thread context region into the syscall thread.
 	if _, err := s.syscallThread.syscall(
@@ -497,13 +555,12 @@ func (s *subprocess) mapSharedRegions() {
 		arch.SyscallArgument{Value: uintptr(unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED)},
 		arch.SyscallArgument{Value: uintptr(s.memoryFile.FD())},
 		arch.SyscallArgument{Value: uintptr(threadContextFR.Start)}); err != nil {
-		panic(fmt.Sprintf("failed to mmap context queue region into syscall thread: %v", err))
+		return fmt.Errorf("failed to mmap thread context region into syscall thread: %w", err)
 	}
-
-	s.threadContextRegion = sentryThreadContextRegionAddr
+	return nil
 }
 
-func (s *subprocess) mapPrivateRegions() {
+func (s *subprocess) mapPrivateRegions() error {
 	_, err := s.syscallThread.syscall(
 		unix.SYS_MMAP,
 		arch.SyscallArgument{Value: uintptr(stubSpinningThreadQueueAddr)},
@@ -513,8 +570,9 @@ func (s *subprocess) mapPrivateRegions() {
 		arch.SyscallArgument{Value: 0},
 		arch.SyscallArgument{Value: 0})
 	if err != nil {
-		panic(fmt.Sprintf("failed to mmap spinning queue region into syscall thread: %v", err))
+		return fmt.Errorf("failed to mmap spinning queue region into syscall thread: %w", err)
 	}
+	return nil
 }
 
 // unmap unmaps non-stub regions of the process.
@@ -527,13 +585,65 @@ func (s *subprocess) unmap() {
 	}
 }
 
+// disposeRetired requires a retired stub VM and exclusive Sentry ownership.
+func (s *subprocess) disposeRetired() {
+	close(s.requests)
+	t := s.syscallThread
+	closeSeccompNotifyFD(&t.seccompNotify)
+	s.unmapSentryRegion(t.sentryAddr, t.stackRange)
+	s.unmapSentryRegion(s.threadContextRegion, s.threadContextRange)
+	s.unmapSentryRegion(s.contextQueueAddr(), s.contextQueueRange)
+	for _, worker := range s.sysmsgThreads {
+		s.unmapSentryRegion(worker.sentryStackAddr, worker.stackRange)
+	}
+}
+
+func (s *subprocess) unmapSentryRegion(addr uintptr, fr memmap.FileRange) {
+	if fr.Length() == 0 {
+		return
+	}
+	if addr != 0 {
+		if errno := hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, addr, uintptr(fr.Length()), 0); errno != 0 {
+			terminateUnsafeFallback(fmt.Errorf("unmap retired Sentry region at %#x: %w", addr, errno))
+		}
+	}
+	s.memoryFile.DecRef(fr)
+}
+
 // Release makes the subprocess available for reuse, or cleans it up if it died
 // an unexpected death.
 func (s *subprocess) Release() {
 	if s.alive() {
 		s.unmap()
+	} else if s.syscallThread != nil && s.syscallThread.ptraceRequests {
+		s.quiesceInactiveFallback()
 	}
 	s.DecRef(s.release)
+}
+
+func (s *subprocess) quiesceInactiveFallback() {
+	s.aliveMu.Lock()
+	defer s.aliveMu.Unlock()
+	if err := s.retireFallbackLeader(); err != nil {
+		terminateUnsafeFallback(err)
+	}
+}
+
+func (s *subprocess) retireFallbackLeader() error {
+	s.syscallThreadMu.Lock()
+	defer s.syscallThreadMu.Unlock()
+	leader := s.syscallThread
+	for worker := range leader.fallbackWorkers {
+		if state := worker.fallbackTrace.leaderState; state != fallbackDetached && state != fallbackReaped {
+			return fmt.Errorf("cannot retire sysmsg worker %d in ptrace state %d from a different tracer", worker.tid, state)
+		}
+	}
+	switch leader.leaderState {
+	case fallbackDetached, fallbackReaped:
+		return leader.quiesceFallbackSubprocess()
+	default:
+		return fmt.Errorf("cannot retire syscall leader in ptrace state %d from a different tracer", leader.leaderState)
+	}
 }
 
 func (s *subprocess) release() {
@@ -541,11 +651,43 @@ func (s *subprocess) release() {
 		globalPool.markAvailable(s)
 		return
 	}
-	if s.syscallThread != nil {
-		closeSeccompNotifyFD(&s.syscallThread.seccompNotify)
-		wstatus := unix.WaitStatus(0)
-		unix.Wait4(int(s.syscallThread.thread.tid), &wstatus, unix.WNOHANG, nil)
+	s.disposeDead()
+}
+
+func (s *subprocess) disposeDead() {
+	if s.syscallThread == nil {
+		return
 	}
+	if s.syscallThread.ptraceRequests {
+		s.quiesceInactiveFallback()
+		s.disposeRetired()
+		return
+	}
+	closeSeccompNotifyFD(&s.syscallThread.seccompNotify)
+	if s.requests != nil {
+		close(s.requests)
+	}
+	s.reapOrdinaryLeader()
+}
+
+func (s *subprocess) reapOrdinaryLeader() {
+	s.ordinaryLeaderWait.Do(func() {
+		var status unix.WaitStatus
+		for {
+			pid, err := unix.Wait4(int(s.syscallThread.thread.tid), &status, unix.WNOHANG, nil)
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if pid > 0 {
+				log.Warningf("the subprocess %d exited (status: %d)", pid, status)
+				return
+			}
+			if err != nil && !errors.Is(err, unix.ECHILD) {
+				log.Warningf("failed to wait for subprocess %d: %v", s.syscallThread.thread.tid, err)
+			}
+			return
+		}
+	})
 }
 
 // withAliveRLock executes fn while holding aliveMu.RLock(), ensuring the subprocess is alive.
@@ -561,6 +703,14 @@ func (s *subprocess) withAliveRLock(fn func() error) error {
 	return fn()
 }
 
+func (s *subprocess) markDead() bool {
+	if !s.dead.CompareAndSwap(false, true) {
+		return false
+	}
+	s.wakeAllContexts()
+	return true
+}
+
 // kill marks the subprocess dead, terminates the stub process, and unblocks
 // all contexts waiting in waitOnState or sleepOnState.
 //
@@ -568,17 +718,21 @@ func (s *subprocess) withAliveRLock(fn func() error) error {
 // subprocess (e.g. stub threads unexpectedly die during execution). Well-behaved
 // subprocesses do no call this.
 func (s *subprocess) kill() {
-	if !s.dead.CompareAndSwap(false, true) {
+	if !s.markDead() {
 		return
 	}
-
-	// Broadcast to sleeping task goroutines that it's time to go.
-	s.wakeAllContexts()
 
 	// Ensure in-flight createSysmsgThread and syscalls (MapFile/Unmap)
 	// complete before killing.
 	s.aliveMu.Lock()
 	defer s.aliveMu.Unlock()
+
+	if s.syscallThread != nil && s.syscallThread.ptraceRequests {
+		if err := s.retireFallbackLeader(); err != nil {
+			terminateUnsafeFallback(err)
+		}
+		return
+	}
 
 	if s.syscallThread != nil && s.syscallThread.thread != nil {
 		s.syscallThread.thread.kill()
@@ -705,6 +859,9 @@ func (t *thread) unexpectedStubExit() error {
 //
 // Precondition: outcome is a valid waitOutcome.
 func (t *thread) wait(outcome waitOutcome) (unix.Signal, error) {
+	if t.fallbackTrace != nil && outcome == stopped {
+		return t.fallbackTrace.waitFallbackStop()
+	}
 	var status unix.WaitStatus
 
 	for {
@@ -784,13 +941,34 @@ func (t *thread) init() error {
 	return nil
 }
 
+func (t *thread) ptraceContinue() error {
+	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(t.tid), 0); errno != 0 {
+		return fmt.Errorf("ptrace continue failed: %w", errno)
+	}
+	return nil
+}
+
+func (t *thread) continueToSyscallStop() (unix.Signal, error) {
+	if t.fallbackTrace != nil {
+		return t.fallbackTrace.continueFallback()
+	}
+	if err := t.ptraceContinue(); err != nil {
+		return 0, err
+	}
+	return t.wait(stopped)
+}
+
 // syscall executes a system call cycle in the traced context.
 //
 // This is _not_ for use by application system calls, rather it is for use when
 // a system call must be injected into the remote context (e.g. mmap, munmap).
 //
 // forkedPID is the PID of the process that the system call created.
-func (t *thread) syscall(regs *arch.Registers) (rval, forkedPID uintptr, err error) {
+func (t *thread) syscall(regs *arch.Registers) (uintptr, uintptr, error) {
+	return t.injectSyscall(regs, t.continueToSyscallStop)
+}
+
+func (t *thread) injectSyscall(regs *arch.Registers, nextStop func() (unix.Signal, error)) (rval, forkedPID uintptr, err error) {
 	// Set registers.
 	if err := t.setRegs(regs); err != nil {
 		return 0, 0, fmt.Errorf("ptrace set regs failed: %w", err)
@@ -800,11 +978,7 @@ func (t *thread) syscall(regs *arch.Registers) (rval, forkedPID uintptr, err err
 		// Execute the syscall instruction. The task has to stop on the
 		// trap instruction which is right after the syscall
 		// instruction.
-		if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(t.tid), 0); errno != 0 {
-			return 0, 0, fmt.Errorf("ptrace syscall-enter failed: %w", errno)
-		}
-
-		sig, err := t.wait(stopped)
+		sig, err := nextStop()
 		if err != nil {
 			return 0, 0, err
 		}
@@ -856,9 +1030,13 @@ func (t *thread) syscallIgnoreInterrupt(
 	initRegs *arch.Registers,
 	sysno uintptr,
 	args ...arch.SyscallArgument) (uintptr, error) {
+	return t.injectSyscallIgnoringInterrupt(initRegs, t.continueToSyscallStop, sysno, args...)
+}
+
+func (t *thread) injectSyscallIgnoringInterrupt(initRegs *arch.Registers, nextStop func() (unix.Signal, error), sysno uintptr, args ...arch.SyscallArgument) (uintptr, error) {
 	for {
 		regs := createSyscallRegs(initRegs, sysno, args...)
-		rval, _, err := t.syscall(&regs)
+		rval, _, err := t.injectSyscall(&regs, nextStop)
 		switch err {
 		case ERESTARTSYS:
 			continue
@@ -1080,7 +1258,7 @@ func (s *subprocess) kickSysmsgThread() bool {
 	}
 	numTimesStubKicked.Increment()
 	atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
-	if s.numSysmsgThreads+s.numSysmsgStacksOutOfUse < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
+	if s.numSysmsgThreads+len(s.strandedSysmsgStacks) < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
 		s.numSysmsgThreads++
 		s.kickSysmsgMu.Unlock()
 		if err := s.createSysmsgThread(); err != nil {
@@ -1137,6 +1315,10 @@ func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
 		unix.SYS_MUNMAP,
 		arch.SyscallArgument{Value: uintptr(addr)},
 		arch.SyscallArgument{Value: uintptr(length)})
+	if err == errDeadSubprocess && s.syscallThread != nil && s.syscallThread.ptraceRequests {
+		s.quiesceInactiveFallback()
+		return
+	}
 	if err != nil && err != errDeadSubprocess {
 		// We never expect this to happen.
 		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
@@ -1173,43 +1355,74 @@ func initSysmsgThreadPriority() {
 // createSysmsgThread creates a new sysmsg thread.
 // The thread starts processing any available context in the context queue.
 func (s *subprocess) createSysmsgThread() error {
+	if s.dead.Load() {
+		return errDeadSubprocess
+	}
+	if s.syscallThread != nil && s.syscallThread.ptraceRequests {
+		// A failed injected syscall kills the leader. Its parent-death
+		// signal must not interrupt another tracer setting up a sysmsg
+		// child of that leader.
+		s.aliveMu.Lock()
+		defer s.aliveMu.Unlock()
+		if s.dead.Load() {
+			return errDeadSubprocess
+		}
+		return s.createSysmsgThreadLocked()
+	}
 	return s.withAliveRLock(s.createSysmsgThreadLocked)
 }
 
 // +checklocksread:s.aliveMu
 func (s *subprocess) createSysmsgThreadLocked() error {
 	// Create a new seccomp process.
-	var r requestThread
-	r.thread = make(chan *thread)
+	r := requestThread{result: make(chan sysmsgStartResult)}
 	s.requests <- r
-	p := <-r.thread
+	res := <-r.result
+	if res.err != nil {
+		return res.err
+	}
+	p := res.thread
 	if p == nil {
 		return fmt.Errorf("createSysmsgThread: failed to get clone")
 	}
-	success := false
-	stackMayBeMapped := false
-	defer func() {
-		if !success && !stackMayBeMapped {
-			s.sysmsgStackPool.Put(p.sysmsgStackID)
-		}
-	}()
-
+	if p.fallbackTrace != nil {
+		return nil
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if err := p.attach(); err != nil {
+	return s.startSysmsgThread(p)
+}
+
+func (t *thread) attachSysmsg() error {
+	if err := t.attach(); err != nil {
 		return err
 	}
-
-	// Skip SIGSTOP.
-	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(p.tid), 0); errno != 0 {
-		return fmt.Errorf("ptrace cont failed: %w", errno)
+	if err := t.ptraceContinue(); err != nil {
+		return err
 	}
-	sig, err := p.wait(stopped)
+	sig, err := t.wait(stopped)
 	if err != nil {
 		return fmt.Errorf("error waiting for new clone: %w", err)
 	}
 	if sig != unix.SIGSTOP {
 		return fmt.Errorf("error waiting for new clone: expected SIGSTOP, got %v", sig)
+	}
+	return nil
+}
+
+func (s *subprocess) startSysmsgThread(p *thread) (startErr error) {
+	sysThread := &sysmsgThread{thread: p, subproc: s}
+	stackMayBeMapped := false
+	defer func() {
+		if startErr != nil {
+			s.rollbackSysmsgThread(sysThread, stackMayBeMapped, startErr)
+		}
+	}()
+
+	if p.fallbackTrace == nil {
+		if err := p.attachSysmsg(); err != nil {
+			return err
+		}
 	}
 
 	// Allocate a new stack for the BPF process.
@@ -1221,24 +1434,7 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	if err != nil {
 		return fmt.Errorf("failed to allocate a new stack: %w", err)
 	}
-	defer func() {
-		if success {
-			return
-		}
-		if stackMayBeMapped {
-			p.Warningf("The stub may still map the sysmsg stack, keeping %v and stack ID %d out of use", fr, p.sysmsgStackID)
-			s.kickSysmsgMu.Lock()
-			s.numSysmsgStacksOutOfUse++
-			s.kickSysmsgMu.Unlock()
-			return
-		}
-		s.memoryFile.DecRef(fr)
-	}()
-	sysThread := &sysmsgThread{
-		thread:     p,
-		subproc:    s,
-		stackRange: fr,
-	}
+	sysThread.stackRange = fr
 	// Use the sysmsgStackID as a handle on this thread instead of host tid in
 	// order to be able to reliably specify invalidThreadID.
 	threadID := uint32(p.sysmsgStackID)
@@ -1254,11 +1450,7 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	if errno != 0 {
 		return fmt.Errorf("mmap failed: %w", errno)
 	}
-	defer func() {
-		if !success {
-			hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, sentryStackAddr, sysmsg.PerThreadSharedStackSize, 0)
-		}
-	}()
+	sysThread.sentryStackAddr = sentryStackAddr
 
 	// Before installing the stub syscall filters, we need to call a few
 	// system calls (e.g. sigaltstack, sigaction) which have in-memory
@@ -1324,24 +1516,58 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(sysThread.thread.tgid), uintptr(sysThread.thread.tid), uintptr(unix.SIGSEGV)); e != 0 {
 		return fmt.Errorf("tkill failed: %w", e)
 	}
-	// Skip SIGSTOP.
-	if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(p.tgid), uintptr(p.tid), uintptr(unix.SIGCONT)); e != 0 {
-		return fmt.Errorf("tkill failed: %w", e)
+	if s.syscallThread == nil || !s.syscallThread.ptraceRequests {
+		// Skip SIGSTOP.
+		if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(p.tgid), uintptr(p.tid), uintptr(unix.SIGCONT)); e != 0 {
+			return fmt.Errorf("tkill failed: %w", e)
+		}
 	}
-	s.sysmsgThreadsMu.Lock()
-	s.sysmsgThreads[threadID] = sysThread
-	s.sysmsgThreadsMu.Unlock()
+	if p.fallbackTrace != nil {
+		if err := s.syscallThread.rearmLeader(); err != nil {
+			return err
+		}
+	}
 
-	// Resume the BPF process.
+	s.sysmsgThreadsMu.Lock()
+	defer s.sysmsgThreadsMu.Unlock()
 	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(p.tid), 0); errno != 0 {
-		s.sysmsgThreadsMu.Lock()
-		delete(s.sysmsgThreads, threadID)
-		s.sysmsgThreadsMu.Unlock()
 		return fmt.Errorf("can't detach new clone: %w", errno)
 	}
-
-	success = true
+	if p.fallbackTrace != nil {
+		p.fallbackTrace.leaderState = fallbackDetached
+	}
+	s.sysmsgThreads[threadID] = sysThread
 	return nil
+}
+
+func (s *subprocess) rollbackSysmsgThread(worker *sysmsgThread, stackMayBeMapped bool, cause error) {
+	p := worker.thread
+	if p.fallbackTrace != nil {
+		s.abortSysmsgSetup(p, cause)
+		stackMayBeMapped = false
+	}
+	if worker.sentryStackAddr != 0 {
+		if errno := hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, worker.sentryStackAddr, uintptr(worker.stackRange.Length()), 0); errno != 0 {
+			if p.fallbackTrace != nil {
+				terminateUnsafeFallback(fmt.Errorf("cannot unmap retired Sentry sysmsg stack: %w", errno))
+			}
+			p.Warningf("cannot unmap Sentry sysmsg stack: %v", errno)
+			stackMayBeMapped = true
+		} else {
+			worker.sentryStackAddr = 0
+		}
+	}
+	if stackMayBeMapped {
+		p.Warningf("keeping sysmsg stack %v and stack ID %d out of use", worker.stackRange, p.sysmsgStackID)
+		s.kickSysmsgMu.Lock()
+		s.strandedSysmsgStacks = append(s.strandedSysmsgStacks, worker)
+		s.kickSysmsgMu.Unlock()
+		return
+	}
+	if worker.stackRange.Length() != 0 {
+		s.memoryFile.DecRef(worker.stackRange)
+	}
+	s.sysmsgStackPool.Put(p.sysmsgStackID)
 }
 
 // PreFork implements platform.AddressSpace.PreFork.
@@ -1385,16 +1611,16 @@ func (s *subprocess) UserModifiedGS(ctx pkgcontext.Context, mm platform.MemoryMa
 // No-op if the context is already active within the subprocess; if not,
 // deactivates it from its last subprocess.
 func (s *subprocess) activateContext(c *platformContext) error {
-	if !c.sharedContext.Load().isActiveInSubprocess(s) {
-		if sc := c.sharedContext.Swap(nil); sc != nil {
-			sc.release()
-		}
-
-		shared, err := s.getSharedContext()
-		if err != nil {
-			return err
-		}
-		c.sharedContext.Store(shared)
+	if c.sharedContext.Load().isActiveInSubprocess(s) {
+		return nil
 	}
+	c.Release()
+	shared, err := s.getSharedContext()
+	if err != nil {
+		return err
+	}
+	c.interruptMu.Lock()
+	c.sharedContext.Store(shared)
+	c.interruptMu.Unlock()
 	return nil
 }

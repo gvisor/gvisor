@@ -127,6 +127,20 @@ type syscallThread struct {
 	// or -1 if none. The zero value is not valid.
 	seccompNotify     atomicbitops.Int32
 	seccompNotifyResp linux.SeccompNotifResp
+
+	// ptraceRequests is set if the Sentry injects each system call into the
+	// thread with ptrace. The thread gets no seccomp listener then, so it
+	// waits on the futex of its message between the system calls. The futex
+	// loop can't replace the listener here: a user thread of the stub process
+	// can wake that futex before the thread executes the system call.
+	ptraceRequests bool
+
+	// leaderState is protected by the subprocess's syscallThreadMu.
+	leaderState fallbackLeaderState
+
+	// fallbackWorkers contains the pidfds of sysmsg workers sharing the stub VM.
+	// syscallThreadMu protects the map.
+	fallbackWorkers map[*thread]int
 }
 
 func (t *syscallThread) init(seccompNotify bool) error {
@@ -145,13 +159,11 @@ func (t *syscallThread) init(seccompNotify bool) error {
 	t.stubAddr = stubSysmsgStack + sysmsg.PerThreadMemSize*uintptr(t.thread.sysmsgStackID)
 	err = t.mapMessageIntoStub()
 	if err != nil {
-		t.destroy()
 		return err
 	}
 
 	if seccompNotify && seccompNotifyIsSupported {
 		if err = t.installSeccompNotifyIfFree(); err != nil {
-			t.destroy()
 			return fmt.Errorf("failed to install seccomp notify rules: %w", err)
 		}
 	}
@@ -165,38 +177,12 @@ func (t *syscallThread) init(seccompNotify bool) error {
 		unix.MAP_SHARED|unix.MAP_FILE,
 		uintptr(t.subproc.memoryFile.FD()), uintptr(fr.Start))
 	if errno != 0 {
-		t.destroy()
-		return fmt.Errorf("mmap failed: %v", errno)
+		return fmt.Errorf("mmap failed: %w", errno)
 	}
 	t.sentryAddr = sentryAddr
 
 	t.initRequestReplyAddresses(sentryAddr)
 	return nil
-}
-
-func (t *syscallThread) destroy() {
-	closeSeccompNotifyFD(&t.seccompNotify)
-	if t.sentryAddr != 0 {
-		errno := hostsyscall.RawSyscallErrno(
-			unix.SYS_MUNMAP,
-			t.sentryAddr,
-			syscallThreadMessageSize,
-			0)
-		if errno != 0 {
-			panic(fmt.Sprintf("mumap failed: %v", errno))
-		}
-	}
-	if t.stubAddr != 0 {
-		_, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, unix.SYS_MUNMAP,
-			arch.SyscallArgument{Value: t.stubAddr},
-			arch.SyscallArgument{Value: syscallThreadMessageSize})
-		if err != nil {
-			t.thread.Warningf("Cannot unmap the syscall thread message from the stub, keeping %v and stack ID %d out of use: %v", t.stackRange, t.thread.sysmsgStackID, err)
-			return
-		}
-	}
-	t.subproc.memoryFile.DecRef(t.stackRange)
-	t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 }
 
 func (t *syscallThread) installSeccompNotify() error {
@@ -221,29 +207,30 @@ func (t *syscallThread) installSeccompNotify() error {
 
 // seccompNotifyBusyLogged gates the one-time warning about a filter chain
 // that already has a seccomp listener. The kernel allows one listener per
-// filter chain, so a listener inherited from the host process, for example
-// from a parent sandbox, makes requests for a listener fail with EBUSY. It
+// filter chain, so a listener that the host process of the Sentry inherited
+// from a parent process makes requests for a listener fail with EBUSY. It
 // does not record the state of the chain: the kernel detaches the notifier
 // when the last listener FD closes, so a later stub thread can still
 // install a listener.
 var seccompNotifyBusyLogged atomic.Bool
 
 // installSeccompNotifyIfFree installs the seccomp listener of the stub thread
-// if the filter chain does not have a listener yet. Without a listener, the
-// stub thread uses the futex loop: t.seccompNotify stays at -1 and the
-// function returns nil. The install is attempted for every stub thread
-// because the chain can lose its listener when the last listener FD closes.
-// Any other kernel error is fatal for the stub thread.
+// if the filter chain does not have a listener yet. Otherwise the stub thread
+// gets its system calls injected with ptrace and the function returns nil.
+// The install is attempted for every stub thread because the chain can lose
+// its listener when the last listener FD closes. Any other kernel error is
+// fatal for the stub thread.
 func (t *syscallThread) installSeccompNotifyIfFree() error {
 	err := t.installSeccompNotify()
-	if errors.Is(err, unix.EBUSY) {
-		if seccompNotifyBusyLogged.CompareAndSwap(false, true) {
-			log.Warningf("PERF: Another seccomp listener exists in the filter chain of the host process. " +
-				"The stub threads use the slower futex loop instead of seccomp-unotify.")
-		}
-		return nil
+	if !errors.Is(err, unix.EBUSY) {
+		return err
 	}
-	return err
+	t.ptraceRequests = true
+	if seccompNotifyBusyLogged.CompareAndSwap(false, true) {
+		log.Warningf("PERF: Another seccomp listener exists in the filter chain of the host process. " +
+			"The Sentry injects the system calls of the stub threads with ptrace.")
+	}
+	return nil
 }
 
 // mapMessageIntoStub maps the syscall message into the stub process address space.
@@ -288,6 +275,9 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 	if t.subproc.dead.Load() {
 		return 0, errDeadSubprocess
 	}
+	if t.ptraceRequests {
+		return t.syscallByPtrace(sysno, args...)
+	}
 	sentryMsg := t.sentryMessage
 	stubMsg := t.stubMessage
 	sentryMsg.sysno = uint64(sysno)
@@ -311,13 +301,21 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 	} else {
 		// Notify the syscall thread about a new syscall request.
 		atomic.AddUint32(&sentryMsg.state, 1)
-		futexWakeUint32(&sentryMsg.state)
+		if err := futexWakeUint32(&sentryMsg.state); err != nil {
+			t.thread.Warningf("failed waking the syscall thread: %s", err)
+			t.kill()
+			return 0, errDeadSubprocess
+		}
 
 		// Wait for reply.
 		//
 		// futex waits for sentryMsg.state that isn't changed, so it will
 		// returns only only when the other side will call FUTEX_WAKE.
-		futexWaitWake(&sentryMsg.state, atomic.LoadUint32(&sentryMsg.state))
+		if err := futexWaitWake(&sentryMsg.state, atomic.LoadUint32(&sentryMsg.state)); err != nil {
+			t.thread.Warningf("failed waiting for the syscall thread: %s", err)
+			t.kill()
+			return 0, errDeadSubprocess
+		}
 	}
 
 	errno := -uintptr(stubMsg.ret)
@@ -330,12 +328,34 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 	return uintptr(stubMsg.ret), nil
 }
 
+func (t *syscallThread) detachToIdleLoop() error {
+	if err := t.maskAllSignalsAttached(); err != nil {
+		return err
+	}
+	regs := t.idleLoopRegs()
+	if err := t.thread.setRegs(&regs); err != nil {
+		return fmt.Errorf("ptrace set regs failed: %w", err)
+	}
+	if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(t.thread.tid), 0, uintptr(unix.SIGSTOP), 0, 0); errno != 0 {
+		return fmt.Errorf("ptrace detach failed: %w", errno)
+	}
+	return nil
+}
+
+func (t *syscallThread) resumeIdleLoop() error {
+	p := t.thread
+	if errno := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(p.tgid), uintptr(p.tid), uintptr(unix.SIGCONT)); errno != 0 {
+		return fmt.Errorf("resume syscall leader: %w", errno)
+	}
+	return nil
+}
+
 // kill marks subproc dead, wakes sleeping contexts, and kills the syscall
 // thread without acquiring aliveMu (avoiding self-deadlock when called from
 // s.syscall, which already holds s.aliveMu.RLock()).
 func (t *syscallThread) kill() {
-	if t.subproc != nil && t.subproc.dead.CompareAndSwap(false, true) {
-		t.subproc.wakeAllContexts()
+	if t.subproc != nil {
+		t.subproc.markDead()
 	}
 	t.thread.kill()
 }
