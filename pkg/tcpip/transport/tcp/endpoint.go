@@ -2650,13 +2650,11 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 			}
 		}
 		e.segmentQueue.mu.Unlock()
-		// The sender uses GSO if the new route supports it. The GSO MSS
-		// starts at the saved maximum payload size, and
-		// updateMaxPayloadSize makes it smaller if the new route needs it.
-		// The SACK scoreboard uses the final maximum payload size as its
-		// SMSS.
-		e.snd.gso = e.gso.Type != stack.GSONone
-		if e.snd.gso {
+		// If the new route supports GSO, the GSO MSS starts at the saved
+		// maximum payload size, and updateMaxPayloadSize makes it smaller
+		// if the new route needs it. The SACK scoreboard uses the final
+		// maximum payload size as its SMSS.
+		if e.gso.Type != stack.GSONone {
 			e.gso.MSS = uint16(e.snd.MaxPayloadSize)
 		}
 		e.snd.updateMaxPayloadSize(int(e.route.MTU()), 0)
