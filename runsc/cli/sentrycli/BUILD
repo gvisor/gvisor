@@ -11,7 +11,6 @@ go_library(
     importpath = "gvisor.dev/gvisor/runsc/cli/sentrycli",
     visibility = ["//visibility:public"],
     deps = [
-        "//pkg/sentry/kernel",
         "//runsc/cli",
         "//runsc/cmd/nvproxy",
         "//runsc/cmd/sentry/forwardcmd",

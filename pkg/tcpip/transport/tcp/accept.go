@@ -300,7 +300,6 @@ func (l *listenContext) startHandshake(s *segment, opts header.TCPSynOptions, qu
 	}
 
 	ep.isRegistered = true
-	ep.registeredPortFlags = ep.boundPortFlags
 
 	// Initialize and start the handshake.
 	h = ep.newPassiveHandshake(isn, irs, opts, deferAccept)
@@ -712,7 +711,6 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		}
 
 		n.isRegistered = true
-		n.registeredPortFlags = n.boundPortFlags
 		net := s.pkt.Network()
 		n.TSOffset = n.protocol.tsOffset(net.DestinationAddress(), net.SourceAddress())
 
