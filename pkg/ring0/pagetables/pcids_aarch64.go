@@ -19,15 +19,10 @@ package pagetables
 
 // limitPCID is the maximum value of PCIDs.
 //
-// In VMSAv8-64, the PCID(ASID) size is an IMPLEMENTATION DEFINED choice
-// of 8 bits or 16 bits, and ID_AA64MMFR0_EL1.ASIDBits identifies the
-// supported size. When an implementation supports a 16-bit ASID, TCR_ELx.AS
-// selects whether the top 8 bits of the ASID are used.
-var limitPCID uint16
-
-// GetASIDBits return the system ASID bits, 8 or 16 bits.
-func GetASIDBits() uint8
-
-func init() {
-	limitPCID = uint16(1)<<GetASIDBits() - 1
-}
+// In VMSAv8-64, the PCID (ASID) size is an IMPLEMENTATION DEFINED choice
+// of 8 bits or 16 bits, and ID_AA64MMFR0_EL1.ASIDBits identifies the supported
+// size. Reads of that register trap at EL0, where package initialization
+// runs: Linux 4.11 and later emulate the read and report 8 bits, and
+// earlier versions raise SIGILL. Every ARMv8-A CPU supports 8-bit ASIDs,
+// so this limit fits every implementation.
+const limitPCID = 255
