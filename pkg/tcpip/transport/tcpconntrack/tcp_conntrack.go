@@ -85,6 +85,10 @@ type TCB struct {
 	// ignoredSyn holds the fields of the SYN that lastSYN refers to.
 	ignoredSyn synInfo
 
+	// established requires acknowledgement of both SYNs and a valid non-SYN
+	// ACK. ResultAlive alone also covers the SYN-RCVD interval.
+	established bool
+
 	// state is the current state of the stream.
 	state Result
 }
@@ -120,11 +124,11 @@ func (t *TCB) startHandshake(syn synInfo) {
 	*t = TCB{}
 	t.handlerReply = synSentStateReply
 	t.handlerOriginal = synSentStateOriginal
+	t.original.syn = syn.iss
 	t.original.una = syn.iss
 	t.original.nxt = syn.iss.Add(syn.length)
 	t.original.end = t.original.nxt
-	// The SYN advertises the original sender's window unscaled; it is
-	// rescaled if window scaling is negotiated.
+	// The SYN window is unscaled, even if later advertisements use scaling.
 	t.original.maxWin = seqnum.Size(syn.window)
 	// Because original and reply are streams, scale applies to the reply; it is
 	// the receive window in the reply direction.
@@ -168,7 +172,20 @@ func (t *TCB) answersIgnoredSYN(tcp header.TCP) bool {
 // number, so it is not checked against the old window. Any other segment must
 // be acceptable to be recorded.
 func (t *TCB) updateReset(tcp header.TCP, dataLen int, replyDir bool) {
-	bareSYN := tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn
+	flags := tcp.Flags()
+	// Like Linux, a RST seen in CLOSE confirms the close and is recorded
+	// even outside the old window, neither reviving the connection nor
+	// changing the recorded close.
+	if flags&header.TCPFlagRst != 0 {
+		t.noteSegment(tcp, dataLen, replyDir)
+		return
+	}
+	bareSYN := flags&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn
+	// Linux ignores a reply-direction SYN in CLOSE since it starts no new
+	// handshake, so it must not clear the recorded close.
+	if bareSYN && replyDir {
+		return
+	}
 	if !bareSYN {
 		sender := &t.original
 		opposite := &t.reply
@@ -252,6 +269,11 @@ func (t *TCB) ReopensOnSYN(replyDir bool) bool {
 		// segment was a RST in the SYN's direction.
 		if replyDir {
 			return false
+		}
+		// A refusal before establishment allows the next original SYN to
+		// retire this entry and use the current NAT rules.
+		if !t.established {
+			return true
 		}
 		finSeen := t.original.finSeen || t.reply.finSeen
 		return finSeen || (t.lastRST && !t.lastDirReply)
@@ -338,38 +360,28 @@ func synSentStateReply(t *TCB, tcp header.TCP, dataLen int) Result {
 			t.original.shiftCnt = maxWindowShift
 		}
 		if t.reply.shiftCnt > maxWindowShift {
-			t.original.shiftCnt = maxWindowShift
+			t.reply.shiftCnt = maxWindowShift
 		}
 	} else {
 		t.original.shiftCnt = 0
 		t.reply.shiftCnt = 0
 	}
-	// Update state informed by this SYN.
+	// Each SYN consumes one sequence number. Until the peer acknowledges
+	// payload, the first sequence after the SYN is its only known receive
+	// progress. Both SYN advertisements are unscaled.
 	irs := seqnum.Value(tcp.SequenceNumber())
-	t.reply.una = irs
-	t.reply.nxt = irs.Add(logicalLen(tcp, dataLen, seqnum.Size(t.reply.end) /* end currently holds the receive window size */))
-	t.reply.end <<= t.reply.shiftCnt
-	t.reply.end.UpdateForward(seqnum.Size(irs))
-	t.original.maxWin <<= t.reply.shiftCnt
-
-	windowSize := t.original.windowSize(tcp)
-	t.original.end = t.original.una.Add(windowSize)
-	// The SYN-ACK advertises the reply sender's window, so record it as
-	// that sender's largest advertised window.
-	t.reply.maxWin = windowSize
-
-	// If the ACK was set (it is acceptable), update our unacknowledgement
-	// tracking.
-	if ackPresent {
-		// Advance the "una" and "end" indices of the original stream.
-		if t.original.una.LessThan(ack) {
-			t.original.una = ack
-		}
-
-		if end := ack.Add(seqnum.Size(windowSize)); t.original.end.LessThan(end) {
-			t.original.end = end
-		}
+	replyWindow := seqnum.Size(t.reply.end)
+	t.reply.syn = irs
+	t.reply.una = irs.Add(1)
+	t.reply.nxt = irs.Add(logicalLen(tcp, dataLen, replyWindow+1))
+	t.reply.end = t.reply.una.Add(replyWindow)
+	t.original.una = t.original.una.Add(1)
+	t.original.synAcked = ackPresent
+	if ackPresent && t.original.una.LessThan(ack) {
+		t.original.una = ack
 	}
+	t.reply.maxWin = seqnum.Size(tcp.WindowSize())
+	t.original.end = t.original.una.Add(t.reply.maxWin)
 
 	// Update handlers so that new calls will be handled by new state.
 	t.handlerReply = allOtherReply
@@ -394,63 +406,79 @@ func synSentStateOriginal(t *TCB, tcp header.TCP, _ int) Result {
 	return ResultConnecting
 }
 
-// update updates the state of reply and original streams, given the supplied
-// reply segment. For original segments, this same function can be called with
-// swapped reply/original streams.
-func update(tcp header.TCP, reply, original *stream, firstFin **stream, dataLen int) Result {
-	// Ignore segments out of the window.
+// update applies a segment sent by sender to the two streams.
+func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Result {
 	s := seqnum.Value(tcp.SequenceNumber())
-	if !reply.acceptable(s, seqnum.Size(dataLen)) {
-		return ResultAlive
-	}
-
 	flags := tcp.Flags()
 	if flags&header.TCPFlagRst != 0 {
-		reply.rstSeen = true
+		// Match the latest known receiver progress. The send high-water
+		// mark can include in-flight data that the receiver has not seen.
+		if s != sender.una || !sender.acceptable(s, 0) {
+			return ResultAlive
+		}
+		sender.rstSeen = true
 		return ResultReset
 	}
 
-	// Ignore segments that don't have the ACK flag, and those with the SYN
-	// flag.
-	if flags&header.TCPFlagAck == 0 || flags&header.TCPFlagSyn != 0 {
+	// During simultaneous open, a SYN-ACK can acknowledge the peer's SYN
+	// without completing the handshake. It must match the sender's SYN.
+	if flags&header.TCPFlagSyn != 0 {
+		if !t.established && flags&header.TCPFlagAck != 0 && s == sender.syn {
+			ack := seqnum.Value(tcp.AckNumber())
+			if receiver.syn.LessThan(ack) && receiver.acceptsAck(ack) {
+				receiver.synAcked = true
+			}
+		}
+		return ResultAlive
+	}
+
+	if !sender.acceptable(s, seqnum.Size(dataLen)) {
+		return ResultAlive
+	}
+
+	if flags&header.TCPFlagAck == 0 {
 		return ResultAlive
 	}
 
 	// Ignore segments that acknowledge not yet sent data.
 	ack := seqnum.Value(tcp.AckNumber())
-	if !original.acceptsAck(ack) {
+	if !receiver.acceptsAck(ack) {
 		return ResultAlive
 	}
 
-	// update is invoked with the segment direction as reply, so each
-	// advertisement attributes to the sending stream like td_maxwin.
-	if w := original.windowSize(tcp); reply.maxWin < w {
-		reply.maxWin = w
+	if !t.established && receiver.syn.LessThan(ack) {
+		receiver.synAcked = true
+		t.established = sender.synAcked
 	}
 
-	// Advance the "una" and "end" indices of the original stream.
-	if original.una.LessThan(ack) {
-		original.una = ack
+	// The advertised receive window belongs to the sender of this ACK.
+	if w := receiver.windowSize(tcp); sender.maxWin < w {
+		sender.maxWin = w
 	}
 
-	if end := ack.Add(original.windowSize(tcp)); original.end.LessThan(end) {
-		original.end = end
+	// Advance the "una" and "end" indices of the receiver stream.
+	if receiver.una.LessThan(ack) {
+		receiver.una = ack
 	}
 
-	// Advance the "nxt" index of the reply stream.
-	end := s.Add(logicalLen(tcp, dataLen, reply.rwndSize()))
-	if reply.nxt.LessThan(end) {
-		reply.nxt = end
+	if end := ack.Add(receiver.windowSize(tcp)); receiver.end.LessThan(end) {
+		receiver.end = end
+	}
+
+	// Advance the "nxt" index of the sender stream.
+	end := s.Add(logicalLen(tcp, dataLen, sender.rwndSize()))
+	if sender.nxt.LessThan(end) {
+		sender.nxt = end
 	}
 
 	// Note the index of the FIN segment. And stash away a pointer to the
 	// first stream to see a FIN.
-	if flags&header.TCPFlagFin != 0 && !reply.finSeen {
-		reply.finSeen = true
-		reply.fin = end - 1
+	if flags&header.TCPFlagFin != 0 && !sender.finSeen {
+		sender.finSeen = true
+		sender.fin = end - 1
 
-		if *firstFin == nil {
-			*firstFin = reply
+		if t.firstFin == nil {
+			t.firstFin = sender
 		}
 	}
 
@@ -460,13 +488,13 @@ func update(tcp header.TCP, reply, original *stream, firstFin **stream, dataLen 
 // allOtherReply is the state handler for reply segments in all states
 // except SYN-SENT.
 func allOtherReply(t *TCB, tcp header.TCP, dataLen int) Result {
-	return t.adaptResult(update(tcp, &t.reply, &t.original, &t.firstFin, dataLen))
+	return t.adaptResult(t.update(tcp, &t.reply, &t.original, dataLen))
 }
 
 // allOtherOriginal is the state handler for original segments in all states
 // except SYN-SENT.
 func allOtherOriginal(t *TCB, tcp header.TCP, dataLen int) Result {
-	return t.adaptResult(update(tcp, &t.original, &t.reply, &t.firstFin, dataLen))
+	return t.adaptResult(t.update(tcp, &t.original, &t.reply, dataLen))
 }
 
 // streams holds the state of a TCP unidirectional stream.
@@ -474,15 +502,18 @@ func allOtherOriginal(t *TCB, tcp header.TCP, dataLen int) Result {
 // +stateify savable
 type stream struct {
 	// The interval [una, end) is the allowed interval as defined by the
-	// receiver, i.e., anything less than una has already been acknowledged
-	// and anything greater than or equal to end is beyond the receiver
-	// window. The interval [una, nxt) is the acknowledgable range, whose
-	// right edge indicates the sequence number of the next byte to be sent
+	// receiver, i.e., anything less than una has been acknowledged or is the
+	// SYN that initialized the stream. Anything at or beyond end is outside
+	// the receiver window. The interval [una, nxt) is the acknowledgeable range,
+	// whose right edge indicates the sequence number of the next byte to be sent
 	// by the sender, i.e., anything greater than or equal to nxt hasn't
 	// been sent yet.
 	una seqnum.Value
 	nxt seqnum.Value
 	end seqnum.Value
+
+	// syn is the sequence number occupied by this stream's opening SYN.
+	syn seqnum.Value
 
 	// finSeen indicates if a FIN has already been sent on this stream.
 	finSeen bool
@@ -493,6 +524,9 @@ type stream struct {
 
 	// rstSeen indicates if a RST has already been sent on this stream.
 	rstSeen bool
+
+	// synAcked indicates that the peer acknowledged the opening SYN.
+	synAcked bool
 
 	// shiftCnt is the shift of the window scale of the receiver of the stream,
 	// i.e. in a stream from A to B it is B's receive window scale. It cannot be

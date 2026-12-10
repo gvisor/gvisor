@@ -135,6 +135,12 @@ func TestConnectionRefusedInSynRcvd(t *testing.T) {
 	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
 		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
 	}
+	if !tcb.ReopensOnSYN(false /* replyDir */) {
+		t.Error("original SYN did not reopen the connection refused in SYN-RCVD")
+	}
+	if tcb.ReopensOnSYN(true /* replyDir */) {
+		t.Error("reply SYN reopened the connection refused in SYN-RCVD")
+	}
 }
 
 func TestConnectionResetInSynRcvd(t *testing.T) {
