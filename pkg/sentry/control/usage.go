@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsmetric"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/urpc"
 )
@@ -40,6 +41,9 @@ func (u *Usage) UsageFD(opts *controlapi.MemoryUsageFileOpts, out *controlapi.Me
 	}
 
 	mf := u.Kernel.MemoryFile()
+	if mf.Options().MemoryAccounting != pgalloc.MemoryAccountingCommitted {
+		return fmt.Errorf("application memory accounting is not based on committed pages in backing file")
+	}
 	*out = controlapi.MemoryUsageFile{
 		FilePayload: urpc.FilePayload{
 			Files: []*os.File{
@@ -61,12 +65,15 @@ func (u *Usage) Collect(opts *controlapi.MemoryUsageOpts, out *controlapi.Memory
 		}
 
 		// Copy out a snapshot.
-		snapshot, total := usage.MemoryAccounting.Copy()
-		// Pages that no scan for committed pages has seen are in no memory
-		// kind and not in Total, but still use memory. Report them as Unknown.
-		unknown, err := u.Kernel.MemoryFile().UnaccountedUsage()
+		snapshot, knownTotal := usage.MemoryAccounting.Copy()
+		realTotalMinusMapped, err := u.Kernel.MemoryFile().TotalUsage()
 		if err != nil {
 			return err
+		}
+		realTotal := realTotalMinusMapped + snapshot.Mapped
+		unknown := uint64(0)
+		if realTotal > knownTotal {
+			unknown = realTotal - knownTotal
 		}
 		*out = controlapi.MemoryUsage{
 			Unknown:   unknown,
@@ -76,7 +83,7 @@ func (u *Usage) Collect(opts *controlapi.MemoryUsageOpts, out *controlapi.Memory
 			Mapped:    snapshot.Mapped,
 			Tmpfs:     snapshot.Tmpfs,
 			Ramdiskfs: snapshot.Ramdiskfs,
-			Total:     total,
+			Total:     knownTotal,
 		}
 	} else {
 		// Get total usage from the MemoryFile implementation.
