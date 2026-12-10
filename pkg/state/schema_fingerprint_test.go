@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"slices"
 	"sort"
 	"testing"
 )
@@ -87,97 +86,48 @@ type sigMixedIface interface {
 type sigCycleA interface{ M(sigCycleB) }
 type sigCycleB interface{ N(sigCycleA) }
 
-// hashTypeSigReflectMethod is the pre-change hashTypeSig, kept as a reference.
-// It walks interface methods through reflect.Type.Method. Production code must
-// produce identical hashes without calling it.
-func hashTypeSigReflectMethod(h uint64, t reflect.Type, depth int, seen []reflect.Type) uint64 {
-	h = hashUint(h, uint64(t.Kind()))
-	h = hashUint(h, uint64(t.Size()))
-	h = hashStr(h, t.PkgPath())
-	h = hashStr(h, t.Name())
-	if depth >= 32 {
-		return h
+// collectIfaces returns every interface type reachable from typ by descending
+// through pointers, slices, arrays, maps, struct fields, function parameters
+// and results, and channels using only public reflect accessors. Method
+// signatures are not descended into: each interface is checked as a whole
+// against reflect.
+func collectIfaces(typ reflect.Type, seen map[reflect.Type]bool, out *[]reflect.Type) {
+	if typ == nil || seen[typ] {
+		return
 	}
-	if t.Name() != "" {
-		if depth > 0 && t.Kind() == reflect.Struct {
-			return h
-		}
-		if slices.Contains(seen, t) {
-			return h
-		}
-		seen = append(seen, t)
-	}
-	switch t.Kind() {
-	case reflect.Pointer, reflect.Slice:
-		return hashTypeSigReflectMethod(h, t.Elem(), depth+1, seen)
-	case reflect.Array:
-		return hashTypeSigReflectMethod(hashUint(h, uint64(t.Len())), t.Elem(), depth+1, seen)
-	case reflect.Map:
-		return hashTypeSigReflectMethod(hashTypeSigReflectMethod(h, t.Key(), depth+1, seen), t.Elem(), depth+1, seen)
-	case reflect.Struct:
-		n := t.NumField()
-		h = hashUint(h, uint64(n))
-		for i := 0; i < n; i++ {
-			f := t.Field(i)
-			h = hashStr(h, f.Name)
-			h = hashUint(h, uint64(f.Offset))
-			h = hashStr(h, string(f.Tag))
-			h = hashTypeSigReflectMethod(h, f.Type, depth+1, seen)
-		}
-		return h
+	seen[typ] = true
+	switch typ.Kind() {
 	case reflect.Interface:
-		n := t.NumMethod()
-		h = hashUint(h, uint64(n))
-		if depth >= 31 {
-			return h
+		*out = append(*out, typ)
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Chan:
+		collectIfaces(typ.Elem(), seen, out)
+	case reflect.Map:
+		collectIfaces(typ.Key(), seen, out)
+		collectIfaces(typ.Elem(), seen, out)
+	case reflect.Struct:
+		for i := 0; i < typ.NumField(); i++ {
+			collectIfaces(typ.Field(i).Type, seen, out)
 		}
-		for i := 0; i < n; i++ {
-			m := t.Method(i)
-			h = hashStr(h, m.PkgPath)
-			h = hashStr(h, m.Name)
-			if m.Type != nil {
-				h = hashTypeSigReflectMethod(h, m.Type, max(depth+1, 30), seen)
-			}
-		}
-		return h
 	case reflect.Func:
-		var variadic uint64
-		if t.IsVariadic() {
-			variadic = 1
+		for i := 0; i < typ.NumIn(); i++ {
+			collectIfaces(typ.In(i), seen, out)
 		}
-		h = hashUint(h, variadic)
-		in := t.NumIn()
-		h = hashUint(h, uint64(in))
-		for i := 0; i < in; i++ {
-			h = hashTypeSigReflectMethod(h, t.In(i), depth+1, seen)
+		for i := 0; i < typ.NumOut(); i++ {
+			collectIfaces(typ.Out(i), seen, out)
 		}
-		out := t.NumOut()
-		h = hashUint(h, uint64(out))
-		for i := 0; i < out; i++ {
-			h = hashTypeSigReflectMethod(h, t.Out(i), depth+1, seen)
-		}
-		return h
-	case reflect.Chan:
-		return hashTypeSigReflectMethod(hashUint(h, uint64(t.ChanDir())), t.Elem(), depth+1, seen)
-	case reflect.Bool,
-		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128,
-		reflect.String, reflect.UnsafePointer:
-		return h
-	default:
-		panic(fmt.Sprintf("unexpected reflect.Kind: %v (%v)", t.Kind(), t))
 	}
 }
 
-// TestHashTypeSigMatchesReflectMethod checks the direct walk of runtime
-// interface metadata against the reflect.Type.Method implementation it
-// replaced. The corpus covers named and anonymous interfaces, embedded and
-// unexported methods, instantiated generics, self-recursive and mutually
-// recursive signatures, variadic methods, and interfaces nested in
-// containers, at depths straddling the interface cutoff where method names
-// stop being hashed at depth 31.
-func TestHashTypeSigMatchesReflectMethod(t *testing.T) {
+// TestIfaceMethodAgainstReflect checks the direct walk of runtime interface
+// metadata against reflect: for every interface in the corpus, including
+// those nested in containers, the method count, order, package path, name,
+// and signature type must match t.Method. The corpus covers named and
+// anonymous interfaces, embedded and unexported methods, instantiated
+// generics, self-recursive and mutually recursive signatures, and variadic
+// methods. The end-to-end effect of renames and signature changes on the
+// fingerprint is covered by the TestSchemaFingerprintCompleteness subtests in
+// graph_typeinfo_test.go.
+func TestIfaceMethodAgainstReflect(t *testing.T) {
 	types := []reflect.Type{
 		reflect.TypeFor[any](),
 		reflect.TypeFor[io.Reader](),
@@ -215,17 +165,24 @@ func TestHashTypeSigMatchesReflectMethod(t *testing.T) {
 		reflect.TypeFor[*interface{ E() }](),
 		reflect.TypeFor[[][][]map[string][]*interface{ E() }](),
 	}
-	seeds := [][]reflect.Type{
-		nil,
-		{reflect.TypeFor[io.Reader]()},
-		{reflect.TypeFor[sigRecursiveIface](), reflect.TypeFor[sigUnexportedIface]()},
-	}
 	for _, typ := range types {
-		for _, seed := range seeds {
-			for _, depth := range []int{0, 1, 2, 29, 30, 31, 32, 33} {
-				want := hashTypeSigReflectMethod(fnvOffset, typ, depth, seed)
-				if got := hashTypeSig(fnvOffset, typ, depth, seed); got != want {
-					t.Errorf("hashTypeSig(%v, depth=%d, seedlen=%d) = %#x, want %#x", typ, depth, len(seed), got, want)
+		var ifaces []reflect.Type
+		collectIfaces(typ, make(map[reflect.Type]bool), &ifaces)
+		if len(ifaces) == 0 {
+			t.Errorf("no interface found under %v", typ)
+			continue
+		}
+		for _, it := range ifaces {
+			if got, want := ifaceMethodCount(it), it.NumMethod(); got != want {
+				t.Errorf("ifaceMethodCount(%v) = %d, want NumMethod %d", it, got, want)
+				continue
+			}
+			for i := 0; i < it.NumMethod(); i++ {
+				m := it.Method(i)
+				pkg, name, sig := ifaceMethod(it, i)
+				if pkg != m.PkgPath || name != m.Name || sig != m.Type {
+					t.Errorf("ifaceMethod(%v, %d) = (%q, %q, %v), want (%q, %q, %v)",
+						it, i, pkg, name, sig, m.PkgPath, m.Name, m.Type)
 				}
 			}
 		}

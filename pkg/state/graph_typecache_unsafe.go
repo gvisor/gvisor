@@ -139,19 +139,12 @@ var fingerprint atomic.Uint64
 // such a call, so pkg/state avoids it. Binaries that link pkg/state without
 // pkg/urpc, such as standalone state and graph tooling or embedded Sentry
 // consumers, no longer carry those methods.
-type abiType struct {
-	size       uintptr
-	ptrBytes   uintptr
-	hash       uint32
-	tflag      uint8
-	align      uint8
-	fieldAlign uint8
-	kind       uint8
-	equal      func(unsafe.Pointer, unsafe.Pointer) bool
-	gcData     *byte
-	str        int32
-	ptrToThis  int32
-}
+//
+// The walk reads only pkgPath and methods, which follow the Type header, so
+// the header is opaque: renames or reorderings of internal/abi Type fields
+// cannot fail state_nogo while the header size and the offsets actually
+// consumed stay correct.
+type abiTypePrefix [4*unsafe.Sizeof(uintptr(0)) + 16]byte
 
 type abiName struct {
 	bytes *byte
@@ -163,24 +156,13 @@ type abiImethod struct {
 }
 
 type abiInterfaceType struct {
-	abiType
+	prefix  abiTypePrefix
 	pkgPath abiName
 	methods []abiImethod
 }
 
 const (
-	_ = unsafe.Sizeof(abiType{})                    // +checksize internal/abi Type
-	_ = unsafe.Offsetof(abiType{}.size)             // +checkoffset internal/abi Type.Size_
-	_ = unsafe.Offsetof(abiType{}.ptrBytes)         // +checkoffset internal/abi Type.PtrBytes
-	_ = unsafe.Offsetof(abiType{}.hash)             // +checkoffset internal/abi Type.Hash
-	_ = unsafe.Offsetof(abiType{}.tflag)            // +checkoffset internal/abi Type.TFlag
-	_ = unsafe.Offsetof(abiType{}.align)            // +checkoffset internal/abi Type.Align_
-	_ = unsafe.Offsetof(abiType{}.fieldAlign)       // +checkoffset internal/abi Type.FieldAlign_
-	_ = unsafe.Offsetof(abiType{}.kind)             // +checkoffset internal/abi Type.Kind_
-	_ = unsafe.Offsetof(abiType{}.equal)            // +checkoffset internal/abi Type.Equal
-	_ = unsafe.Offsetof(abiType{}.gcData)           // +checkoffset internal/abi Type.GCData
-	_ = unsafe.Offsetof(abiType{}.str)              // +checkoffset internal/abi Type.Str
-	_ = unsafe.Offsetof(abiType{}.ptrToThis)        // +checkoffset internal/abi Type.PtrToThis
+	_ = unsafe.Sizeof(abiTypePrefix{})              // +checksize internal/abi Type
 	_ = unsafe.Sizeof(abiInterfaceType{})           // +checksize internal/abi InterfaceType
 	_ = unsafe.Offsetof(abiInterfaceType{}.pkgPath) // +checkoffset internal/abi InterfaceType.PkgPath
 	_ = unsafe.Offsetof(abiInterfaceType{}.methods) // +checkoffset internal/abi InterfaceType.Methods
@@ -240,6 +222,34 @@ func (n abiName) pkgPath() string {
 	var off int32
 	copy((*[4]byte)(unsafe.Pointer(&off))[:], unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(n.bytes), uintptr(i))), 4))
 	return abiName{bytes: (*byte)(resolveTypeOff(unsafe.Pointer(n.bytes), off))}.name()
+}
+
+// ifaceMethodCount returns the number of methods of interface type t, read
+// directly from runtime metadata without calling reflect.Type.NumMethod.
+func ifaceMethodCount(t reflect.Type) int {
+	return len((*abiInterfaceType)(rtypeOf(t)).methods)
+}
+
+// ifaceMethod returns the package path, name, and signature type of the i'th
+// method of interface type t, read directly from runtime metadata without
+// calling reflect.Type.Method. The signature type is nil if the method's
+// type descriptor is absent.
+func ifaceMethod(t reflect.Type, i int) (pkgPath, name string, sig reflect.Type) {
+	rt := rtypeOf(t)
+	it := (*abiInterfaceType)(rt)
+	m := &it.methods[i]
+	mname := abiName{bytes: (*byte)(resolveNameOff(rt, m.name))}
+	if !mname.isExported() {
+		pkgPath = mname.pkgPath()
+		if pkgPath == "" {
+			pkgPath = it.pkgPath.name()
+		}
+	}
+	name = mname.name()
+	if mtyp := resolveTypeOff(rt, m.typ); mtyp != nil {
+		sig = typeOfRtype(mtyp)
+	}
+	return pkgPath, name, sig
 }
 
 // Inline 64-bit FNV-1a constants. Inline helpers hash length-prefixed strings
@@ -335,26 +345,17 @@ func hashTypeSig(h uint64, t reflect.Type, depth int, seen []reflect.Type) uint6
 		}
 		return h
 	case reflect.Interface:
-		rt := rtypeOf(t)
-		it := (*abiInterfaceType)(rt)
-		n := len(it.methods)
+		n := ifaceMethodCount(t)
 		h = hashUint(h, uint64(n))
 		if depth >= 31 {
 			return h
 		}
 		for i := 0; i < n; i++ {
-			mname := abiName{bytes: (*byte)(resolveNameOff(rt, it.methods[i].name))}
-			pkg := ""
-			if !mname.isExported() {
-				pkg = mname.pkgPath()
-				if pkg == "" {
-					pkg = it.pkgPath.name()
-				}
-			}
+			pkg, name, mtyp := ifaceMethod(t, i)
 			h = hashStr(h, pkg)
-			h = hashStr(h, mname.name())
-			if mtyp := resolveTypeOff(rt, it.methods[i].typ); mtyp != nil {
-				h = hashTypeSig(h, typeOfRtype(mtyp), max(depth+1, 30), seen)
+			h = hashStr(h, name)
+			if mtyp != nil {
+				h = hashTypeSig(h, mtyp, max(depth+1, 30), seen)
 			}
 		}
 		return h
