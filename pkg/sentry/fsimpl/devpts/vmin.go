@@ -119,10 +119,21 @@ func (rfd *replicaFileDescription) readReplica(ctx context.Context, dst usermem.
 
 	ld := rfd.inode.t.ld
 	statusNonblock := rfd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0
+	// Fresh hangup check before acquireReplicaRead: master close must win
+	// over a contended readMu, while in-progress slow reads still return
+	// bytes already copied.
+	if rfd.inode.hungUp() {
+		return 0, nil
+	}
 	if err := rfd.acquireReplicaRead(ctx, statusNonblock); err != nil {
 		return 0, err
 	}
 	defer rfd.releaseReplicaRead()
+
+	// A fresh read after master close returns EOF, even with input queued.
+	if rfd.inode.hungUp() {
+		return 0, nil
+	}
 
 	n, canon, vmin, vtime, err := ld.readInputOnce(ctx, dst)
 	if canon {

@@ -3399,6 +3399,46 @@ TEST_F(PtyTest, NonCanonicalPollRespectsVminThreshold) {
   EXPECT_TRUE(pfd.revents & POLLIN);
 }
 
+// With VMIN=0 and VTIME=0, poll reports POLLIN only once input is queued,
+// while a read with no input still returns 0.
+TEST_F(PtyTest, NonCanonicalMinZeroTimeZeroPollRequiresInput) {
+  SetRawVMINVTIME(0, 0);
+
+  struct pollfd pfd = {replica_.get(), POLLIN, 0};
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  char c = 0;
+  EXPECT_THAT(ReadFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(WriteFd(master_.get(), "q", 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 1));
+
+  pfd.revents = 0;
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(pfd.revents & POLLIN);
+
+  EXPECT_THAT(ReadFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(c, 'q');
+
+  pfd.revents = 0;
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+}
+
+// A read that starts after the master closes returns EOF, even when input
+// the master wrote is still queued on the replica.
+TEST_F(PtyTest, ReplicaFreshReadAfterMasterCloseReturnsEOF) {
+  SetRawVMINVTIME(1, 0);
+
+  ASSERT_THAT(WriteFd(master_.get(), "abc", 3), SyscallSucceedsWithValue(3));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 3));
+
+  master_.reset();
+
+  char buf[8] = {};
+  EXPECT_THAT(ReadFd(replica_.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(0));
+}
+
 // preadv2(2) with an invalid flag on a non-positional read (offset -1)
 // on the replica returns EOPNOTSUPP. The glibc preadv2 wrapper is
 // unavailable without defining _GNU_SOURCE, so use syscall(SYS_preadv2)

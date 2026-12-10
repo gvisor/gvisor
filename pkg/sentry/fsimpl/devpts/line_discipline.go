@@ -326,8 +326,11 @@ func (l *lineDiscipline) replicaReadiness() waiter.EventMask {
 	vtime := l.termios.ControlCharacters[linux.VTIME]
 	switch {
 	case vmin == 0 && vtime == 0:
-		// Case D: reads never block, so the replica is always readable.
-		res |= waiter.ReadableEvents
+		// Case D: reads never block, but poll reports input only
+		// once a byte is queued.
+		if l.inQueue.readBufLen() > 0 {
+			res |= waiter.ReadableEvents
+		}
 	case vtime == 0:
 		// Reads block until at least VMIN bytes are available.
 		if l.inQueue.readBufLen() >= int(vmin) {
