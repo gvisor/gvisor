@@ -200,3 +200,65 @@ func TestReplicaModeAndOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestNonCanonTarget(t *testing.T) {
+	for _, test := range []struct {
+		vmin     uint8
+		reqBytes int64
+		want     int64
+	}{
+		{0, 64, 1},
+		{1, 64, 1},
+		{3, 64, 3},
+		{3, 2, 2},
+		{255, 1 << 20, 255},
+	} {
+		if got := nonCanonTarget(test.vmin, test.reqBytes); got != test.want {
+			t.Errorf("nonCanonTarget(%d, %d) = %d, want %d", test.vmin, test.reqBytes, got, test.want)
+		}
+	}
+}
+
+func TestReadInputOnceSnapshotsTermios(t *testing.T) {
+	ctx := contexttest.Context(t)
+	ld := newLineDiscipline(linux.DefaultReplicaTermios, nil)
+	buf := make([]byte, 32)
+	dst := usermem.BytesIOSequence(buf)
+
+	// Write a canonical line and read it back.
+	if _, err := ld.inputQueueWrite(ctx, usermem.BytesIOSequence([]byte("a\n"))); err != nil {
+		t.Fatalf("inputQueueWrite: %v", err)
+	}
+	n, canon, _, _, err := ld.readInputOnce(ctx, dst)
+	if err != nil {
+		t.Fatalf("readInputOnce: %v", err)
+	}
+	if n != 2 || !canon {
+		t.Errorf("readInputOnce on canonical line: got (%d, %t), want (2, true)", n, canon)
+	}
+	if buf[0] != 'a' || buf[1] != '\n' {
+		t.Errorf("readInputOnce: got %q, want %q", buf[:2], "a\n")
+	}
+
+	// Switch to non-canonical mode with VMIN=3 and VTIME=5.
+	ld.termiosMu.Lock()
+	ld.termios.LocalFlags &^= linux.ICANON
+	ld.termios.ControlCharacters[linux.VMIN] = 3
+	ld.termios.ControlCharacters[linux.VTIME] = 5
+	ld.termiosMu.Unlock()
+
+	if _, err := ld.inputQueueWrite(ctx, usermem.BytesIOSequence([]byte("a"))); err != nil {
+		t.Fatalf("inputQueueWrite: %v", err)
+	}
+
+	n, canon, vmin, vtime, err := ld.readInputOnce(ctx, dst)
+	if err != nil {
+		t.Fatalf("readInputOnce: %v", err)
+	}
+	if n != 1 || canon || vmin != 3 || vtime != 5 {
+		t.Errorf("readInputOnce: got (%d, %t, %d, %d), want (1, false, 3, 5)", n, canon, vmin, vtime)
+	}
+	if buf[0] != 'a' {
+		t.Errorf("readInputOnce: got buf[0] = %q, want 'a'", buf[0])
+	}
+}

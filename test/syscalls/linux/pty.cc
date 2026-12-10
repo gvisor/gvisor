@@ -691,6 +691,24 @@ class PtyTest : public ::testing::Test {
     EXPECT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
   }
 
+  void SetRawVMINVTIME(int min, int time) {
+    struct kernel_termios t = {};
+    EXPECT_THAT(ioctl(replica_.get(), TCGETS, &t), SyscallSucceeds());
+    t.c_lflag &= ~(ICANON | ECHO);
+    t.c_cc[VMIN] = min;
+    t.c_cc[VTIME] = time;
+    EXPECT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+
+    // Clear O_NONBLOCK so blocking VMIN/VTIME reads actually block (instead
+    // of returning EAGAIN immediately).
+    int flags = fcntl(replica_.get(), F_GETFL);
+    EXPECT_GE(flags, 0);
+    if (flags >= 0) {
+      EXPECT_THAT(fcntl(replica_.get(), F_SETFL, flags & ~O_NONBLOCK),
+                  SyscallSucceeds());
+    }
+  }
+
   void FillUntilWriteReturnsEAGAIN(const FileDescriptor& fd) {
     std::string buf(8192, 'x');
     for (;;) {
@@ -3139,6 +3157,333 @@ TEST_F(PtyTest, PositionalIO) {
               SyscallFailsWithErrno(ESPIPE));
   EXPECT_THAT(pwritev(replica_.get(), &iov, 1, 0),
               SyscallFailsWithErrno(ESPIPE));
+}
+
+// When VMIN=0 and VTIME=0, a read with no data available should return 0
+// immediately rather than blocking or returning EAGAIN.
+TEST_F(PtyTest, NonCanonicalMinZeroTimeZeroReadDoesNotBlock) {
+  SetRawVMINVTIME(0, 0);
+
+  char c = 0;
+  EXPECT_THAT(ReadFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(WriteFd(master_.get(), "q", 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 1));
+  EXPECT_THAT(ReadFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(c, 'q');
+
+  EXPECT_THAT(ReadFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(0));
+}
+
+// When VMIN=0 and VTIME>0, a read with no data available should return 0
+// after VTIME tenths of a second, and a read should return early when data
+// becomes available before the timeout expires.
+TEST_F(PtyTest, NonCanonicalMinZeroPositiveTimeReadTimesOut) {
+  SetRawVMINVTIME(0, 2);
+
+  char buf[64] = {};
+  absl::Time start = absl::Now();
+  EXPECT_THAT(ReadFd(replica_.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(0));
+  absl::Duration elapsed = absl::Now() - start;
+  EXPECT_GE(elapsed, absl::Milliseconds(150));
+  EXPECT_LT(elapsed, kTimeoutShort);
+
+  SetRawVMINVTIME(0, 20);
+
+  ssize_t wn = -1;
+  {
+    int mfd = master_.get();
+    ScopedThread th([mfd, &wn]() {
+      absl::SleepFor(absl::Milliseconds(100));
+      wn = RetryEINTR(write)(mfd, "ok", 2);
+    });
+
+    start = absl::Now();
+    memset(buf, 0, sizeof(buf));
+    ssize_t n = RetryEINTR(read)(replica_.get(), buf, sizeof(buf));
+    EXPECT_THAT(n, SyscallSucceedsWithValue(2));
+    elapsed = absl::Now() - start;
+    EXPECT_STREQ(buf, "ok");
+    EXPECT_LT(elapsed, absl::Milliseconds(1500));
+  }
+  EXPECT_EQ(wn, 2);
+}
+
+// When VMIN>0 and VTIME=0, a read blocks until at least VMIN bytes are
+// available, accumulating bytes that arrive separately.
+TEST_F(PtyTest, NonCanonicalPositiveMinAccumulates) {
+  SetRawVMINVTIME(3, 0);
+
+  ASSERT_THAT(WriteFd(master_.get(), "a", 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 1));
+
+  char buf[64] = {};
+  ssize_t n = -1;
+  ssize_t wn = -1;
+  {
+    int mfd = master_.get();
+    ScopedThread th([mfd, &wn]() {
+      absl::SleepFor(absl::Milliseconds(200));
+      wn = RetryEINTR(write)(mfd, "bc", 2);
+    });
+
+    absl::Time start = absl::Now();
+    // Use a single raw read; ReadFd would loop for more bytes and hang.
+    n = RetryEINTR(read)(replica_.get(), buf, sizeof(buf));
+    absl::Duration elapsed = absl::Now() - start;
+    EXPECT_GE(elapsed, absl::Milliseconds(150));
+  }
+  EXPECT_EQ(wn, 2);
+  EXPECT_THAT(n, SyscallSucceedsWithValue(3));
+  EXPECT_STREQ(buf, "abc");
+}
+
+// When VMIN>0 and VTIME>0, a read that receives some but fewer than VMIN
+// bytes returns after the interbyte timer expires.
+TEST_F(PtyTest, NonCanonicalInterbyteTimerExpires) {
+  SetRawVMINVTIME(4, 2);
+
+  char buf[64] = {};
+  ssize_t n = -1;
+  absl::Duration elapsed;
+  {
+    int mfd = master_.get();
+    absl::Time start = absl::Now();
+    ScopedThread th([mfd]() {
+      absl::SleepFor(absl::Milliseconds(100));
+      RetryEINTR(write)(mfd, "ab", 2);
+    });
+
+    // Use a single raw read; ReadFd would loop for more bytes and hang.
+    n = RetryEINTR(read)(replica_.get(), buf, sizeof(buf));
+    elapsed = absl::Now() - start;
+  }
+  EXPECT_THAT(n, SyscallSucceedsWithValue(2));
+  EXPECT_STREQ(buf, "ab");
+  EXPECT_GE(elapsed, absl::Milliseconds(150));
+  EXPECT_LT(elapsed, kTimeoutShort);
+}
+
+// With O_NONBLOCK, a raw read returns EAGAIN when no data is available, and
+// returns the available bytes (even if fewer than VMIN) when some data is
+// available, rather than blocking until VMIN bytes arrive.
+TEST_F(PtyTest, NonCanonicalNonblockPartialAndEmpty) {
+  FileDescriptor nonblock_replica = ASSERT_NO_ERRNO_AND_VALUE(
+      OpenReplica(master_, O_RDWR | O_NONBLOCK | O_NOCTTY));
+
+  struct kernel_termios t = {};
+  EXPECT_THAT(ioctl(nonblock_replica.get(), TCGETS, &t), SyscallSucceeds());
+  t.c_lflag &= ~(ICANON | ECHO);
+  t.c_cc[VMIN] = 4;
+  t.c_cc[VTIME] = 0;
+  EXPECT_THAT(ioctl(nonblock_replica.get(), TCSETS, &t), SyscallSucceeds());
+
+  char buf[64] = {};
+
+  // Empty: a single raw read fails with EAGAIN instead of blocking for VMIN
+  // bytes. Use a single raw read; ReadFd would loop for more bytes and hang.
+  ssize_t n = RetryEINTR(read)(nonblock_replica.get(), buf, sizeof(buf));
+  int err = errno;
+  EXPECT_TRUE(n < 0 && err == EAGAIN);
+
+  ASSERT_THAT(WriteFd(master_.get(), "ab", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(nonblock_replica.get(), 2));
+
+  // Partial: fewer than VMIN bytes are available, but the read returns them
+  // immediately instead of blocking for more.
+  n = RetryEINTR(read)(nonblock_replica.get(), buf, sizeof(buf));
+  EXPECT_THAT(n, SyscallSucceedsWithValue(2));
+  EXPECT_STREQ(buf, "ab");
+
+  // Empty again: a single raw read fails with EAGAIN.
+  n = RetryEINTR(read)(nonblock_replica.get(), buf, sizeof(buf));
+  err = errno;
+  EXPECT_TRUE(n < 0 && err == EAGAIN);
+}
+
+// When the master is closed while a replica reader is blocked waiting for
+// VMIN bytes, the reader wakes with the bytes already available, and poll
+// reports hangup. Subsequent writes fail with EIO and reads return 0.
+TEST_F(PtyTest, MasterCloseWakesReplicaReaderAndPoll) {
+  SetRawVMINVTIME(4, 0);
+
+  ASSERT_THAT(WriteFd(master_.get(), "ab", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 2));
+
+  char buf[64] = {};
+  ssize_t n = -1;
+  int rfd = replica_.get();
+  {
+    ScopedThread reader([rfd, &buf, &n]() {
+      n = RetryEINTR(read)(rfd, buf, sizeof(buf));
+    });
+
+    absl::SleepFor(absl::Milliseconds(100));
+    master_.reset();
+  }
+
+  EXPECT_THAT(n, SyscallSucceedsWithValue(2));
+  EXPECT_EQ(std::string(buf, 2), "ab");
+
+  struct pollfd pfd = {replica_.get(), POLLIN | POLLOUT, 0};
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents & (POLLIN | POLLOUT | POLLERR | POLLHUP),
+            POLLIN | POLLOUT | POLLERR | POLLHUP);
+
+  EXPECT_THAT(WriteFd(replica_.get(), "x", 1), SyscallFailsWithErrno(EIO));
+
+  char c = 0;
+  EXPECT_THAT(ReadFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(0));
+}
+
+// Two blocking readers with VMIN=4 each receive one whole record.
+TEST_F(PtyTest, NonCanonicalConcurrentReadersDoNotSplitRecord) {
+  SetRawVMINVTIME(4, 0);
+
+  char bufA[4] = {};
+  char bufB[4] = {};
+  ssize_t nA = -1;
+  ssize_t nB = -1;
+  {
+    int rfd = replica_.get();
+    ScopedThread readerA([rfd, &bufA, &nA]() {
+      nA = RetryEINTR(read)(rfd, bufA, sizeof(bufA));
+    });
+    ScopedThread readerB([rfd, &bufB, &nB]() {
+      nB = RetryEINTR(read)(rfd, bufB, sizeof(bufB));
+    });
+
+    ASSERT_THAT(WriteFd(master_.get(), "ab", 2), SyscallSucceedsWithValue(2));
+    absl::SleepFor(absl::Milliseconds(100));
+    ASSERT_THAT(WriteFd(master_.get(), "cd", 2), SyscallSucceedsWithValue(2));
+    absl::SleepFor(absl::Milliseconds(100));
+    ASSERT_THAT(WriteFd(master_.get(), "efgh", 4), SyscallSucceedsWithValue(4));
+    absl::SleepFor(absl::Milliseconds(100));
+  }
+
+  EXPECT_THAT(nA, SyscallSucceedsWithValue(4));
+  EXPECT_THAT(nB, SyscallSucceedsWithValue(4));
+  std::string a(bufA, sizeof(bufA));
+  std::string b(bufB, sizeof(bufB));
+  // Either reader may receive the first record, so compare as a multiset:
+  // {a, b} must equal {"abcd", "efgh"} in either order.
+  EXPECT_TRUE((a == "abcd" && b == "efgh") || (a == "efgh" && b == "abcd"));
+}
+
+// In non-canonical mode with VMIN=4 and VTIME=0, poll should not report
+// POLLIN until at least VMIN bytes are available: poll returns 0 when no
+// bytes are available and again when only 2 ("ab") bytes have arrived,
+// then returns 1 with POLLIN once 4 bytes ("cd" added) have arrived.
+TEST_F(PtyTest, NonCanonicalPollRespectsVminThreshold) {
+  SetRawVMINVTIME(4, 0);
+
+  struct pollfd pfd = {replica_.get(), POLLIN, 0};
+
+  // Empty: poll returns 0 with no data available.
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(WriteFd(master_.get(), "ab", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 2));
+
+  // Below VMIN: 2 of the 4 required bytes, so poll still returns 0.
+  pfd.revents = 0;
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(WriteFd(master_.get(), "cd", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 4));
+
+  // At VMIN: 4 bytes are available, so poll reports POLLIN.
+  pfd.revents = 0;
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(pfd.revents & POLLIN);
+}
+
+// preadv2(2) with an invalid flag on a non-positional read (offset -1)
+// on the replica returns EOPNOTSUPP. The glibc preadv2 wrapper is
+// unavailable without defining _GNU_SOURCE, so use syscall(SYS_preadv2)
+// directly; the offset is passed low-half then zero high-half, with -1
+// selecting the non-positional path.
+TEST_F(PtyTest, PositionalReadInvalidFlagsOnReplica) {
+  char buf[32] = {};
+  struct iovec iov = {
+      .iov_base = buf,
+      .iov_len = sizeof(buf),
+  };
+
+  EXPECT_THAT(syscall(SYS_preadv2, replica_.get(), &iov, 1, static_cast<off_t>(-1), 0, 0x8000),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+}
+
+// preadv2(2) with RWF_NOWAIT (0x8) on the replica returns EOPNOTSUPP,
+// matching Linux. As above, use syscall(SYS_preadv2) directly with
+// offset -1 to select the non-positional path.
+TEST_F(PtyTest, ReplicaPreadv2NowaitRejected) {
+  char buf[32] = {};
+  struct iovec iov = {
+      .iov_base = buf,
+      .iov_len = sizeof(buf),
+  };
+
+  EXPECT_THAT(syscall(SYS_preadv2, replica_.get(), &iov, 1, static_cast<off_t>(-1), 0, 0x8),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+}
+
+// TIOCGPGRP and TIOCSPGRP on the master end operate on the replica's
+// foreground process group.
+TEST_F(JobControlTest, MasterForegroundProcessGroupTargetsReplica) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    pid_t foreground_pgid;
+    TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &foreground_pgid));
+    TEST_PCHECK(foreground_pgid == getpgrp());
+
+    // Create a grandchild in its own process group, signalling via a pipe
+    // once it has created the group so that the TIOCSPGRP below does not
+    // race with setpgid(0, 0) in the grandchild.
+    int ready_pipe[2];
+    TEST_PCHECK(pipe(ready_pipe) == 0);
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      close(ready_pipe[0]);
+      TEST_PCHECK(!setpgid(0, 0));
+      char c = 'c';
+      TEST_PCHECK(WriteFd(ready_pipe[1], &c, 1) == 1);
+      while (true) {
+        pause();
+      }
+    }
+    TEST_PCHECK(grandchild > 0);
+    close(ready_pipe[1]);
+    char c = 0;
+    TEST_PCHECK(ReadFd(ready_pipe[0], &c, 1) == 1);
+    close(ready_pipe[0]);
+
+    // Setting the foreground process group via the master end changes the
+    // replica's foreground process group.
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSPGRP, &grandchild));
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGPGRP, &foreground_pgid));
+    TEST_PCHECK(foreground_pgid == grandchild);
+
+    TEST_PCHECK(!kill(grandchild, SIGKILL));
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// Setting the controlling terminal via the master end still leaves
+// TIOCNOTTY on the master end failing with ENOTTY; the controlling
+// terminal can only be released via the replica end.
+TEST_F(JobControlTest, MasterNottyAfterMasterCttyIsNotty) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
+    TEST_PCHECK(ioctl(master_.get(), TIOCNOTTY) < 0 && errno == ENOTTY);
+  });
+  ASSERT_NO_ERRNO(res);
 }
 
 }  // namespace

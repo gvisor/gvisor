@@ -26,7 +26,9 @@ go_library(
         "queue.go",
         "replica.go",
         "root_inode_refs.go",
+        "save_restore.go",
         "terminal.go",
+        "vmin.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
