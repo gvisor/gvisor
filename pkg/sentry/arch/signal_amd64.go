@@ -86,6 +86,9 @@ type UContext64 struct {
 	Sigset   linux.SignalSet
 }
 
+// x86TrapPageFault is the trap number for a page fault (#PF) on x86.
+const x86TrapPageFault = 14
+
 // SignalSetup implements Context.SignalSetup. (Compare to Linux's
 // arch/x86/kernel/signal.c:__setup_rt_frame().)
 func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet) error {
@@ -143,13 +146,15 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		uc.Flags |= _UC_FP_XSTATE
 	}
 
-	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err, Trapno, and Cr2
-	// based on the fault that caused the signal. For now, leave Err and
-	// Trapno unset and assume CR2 == info.Addr() for SIGSEGVs and
-	// SIGBUSes.
+	// TODO(gvisor.dev/issue/159): Cr2 is set only for SIGSEGV and
+	// SIGBUS to info.Addr().
+	//
+	// Trapno and Err are reported from the fault recorded by
+	// SetFaultAccess.
 	if linux.Signal(info.Signo) == linux.SIGSEGV || linux.Signal(info.Signo) == linux.SIGBUS {
 		uc.MContext.Cr2 = info.Addr()
 	}
+	c.setFaultInSignalContext(&uc.MContext, info)
 
 	// "... the value (%rsp+8) is always a multiple of 16 (...) when
 	// control is transferred to the function entry point." - AMD64 ABI
@@ -232,6 +237,56 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 	c.fpState.Reset()
 
 	return nil
+}
+
+// SetFaultAccess implements Context.SetFaultAccess.
+func (c *Context64) SetFaultAccess(at hostarch.AccessType, present bool) {
+	c.State.pendingFaultAccess = at
+	c.State.pendingFaultPresent = present
+}
+
+// setFaultInSignalContext fills the trap number and error code of sc.
+// The pending fault belongs only to the signal being set up, so it is
+// always consumed here, whatever the signal. A fault-generated
+// SIGSEGV/SIGBUS reports it and retains it like Linux's
+// thread.trap_nr/error_code. Any other signal reports the retained
+// values.
+func (c *Context64) setFaultInSignalContext(sc *SignalContext64, info *linux.SignalInfo) {
+	at := c.State.pendingFaultAccess
+	present := c.State.pendingFaultPresent
+	c.State.pendingFaultAccess = hostarch.AccessType{}
+	c.State.pendingFaultPresent = false
+	if at.Any() &&
+		(info.Signo == int32(linux.SIGSEGV) || info.Signo == int32(linux.SIGBUS)) &&
+		(info.Code == linux.SEGV_MAPERR || info.Code == linux.SEGV_ACCERR) {
+		sc.Trapno = x86TrapPageFault
+		// PF_PROT requires a present page and a permission fault. A
+		// SIGBUS, such as a read past the end of a file, finds no page.
+		present = present && info.Signo == int32(linux.SIGSEGV) && info.Code == linux.SEGV_ACCERR
+		sc.Err = pageFaultErrorCode(at, present)
+		c.State.lastFaultTrapno = sc.Trapno
+		c.State.lastFaultErr = sc.Err
+		return
+	}
+	sc.Trapno = c.State.lastFaultTrapno
+	sc.Err = c.State.lastFaultErr
+}
+
+// pageFaultErrorCode returns the error code of a page fault from user mode.
+// present reports whether the page is mapped and the access violates its
+// permission. See Linux arch/x86/mm/fault.c.
+func pageFaultErrorCode(at hostarch.AccessType, present bool) uint64 {
+	code := uint64(linux.X86_PF_USER)
+	if present {
+		code |= linux.X86_PF_PROT
+	}
+	switch {
+	case at.Execute:
+		code |= linux.X86_PF_INSTR
+	case at.Write:
+		code |= linux.X86_PF_WRITE
+	}
+	return code
 }
 
 // SignalRestore implements Context.SignalRestore. (Compare to Linux's

@@ -73,6 +73,12 @@ type UContext64 struct {
 	MContext SignalContext64
 }
 
+// SetFaultAccess implements Context.SetFaultAccess. It is a no-op on arm64
+// because the signal frame has no trap number or error code fields to
+// populate.
+func (c *Context64) SetFaultAccess(at hostarch.AccessType, present bool) {
+}
+
 // SignalSetup implements Context.SignalSetup.
 func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet) error {
 	sp := st.Bottom

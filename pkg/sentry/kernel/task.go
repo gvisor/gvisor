@@ -481,6 +481,11 @@ type Task struct {
 	// ptraceSiginfo is protected by the TaskSet mutex.
 	ptraceSiginfo *linux.SignalInfo
 
+	// ptraceFault is the fault that generated ptraceSiginfo, if any. It is
+	// set and cleared together with ptraceSiginfo, and is protected by the
+	// TaskSet mutex.
+	ptraceFault faultAccess
+
 	// ptraceEventMsg is the value set by PTRACE_EVENT stops and returned to
 	// the tracer by ptrace(PTRACE_GETEVENTMSG).
 	//

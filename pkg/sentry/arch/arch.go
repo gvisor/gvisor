@@ -164,6 +164,13 @@ type contextInterface interface {
 	// RegisterMap returns a map of all registers.
 	RegisterMap() (map[string]uintptr, error)
 
+	// SetFaultAccess sets the access type and present flag of the user fault
+	// that the next SignalSetup reports. The kernel calls it immediately before
+	// SignalSetup for the signal being delivered, with the zero access for signals
+	// that are not faults, so fault metadata is never stored before its signal is
+	// queued or after that signal is delivered.
+	SetFaultAccess(at hostarch.AccessType, present bool)
+
 	// SignalSetup modifies the context in preparation for handling the
 	// given signal.
 	//
