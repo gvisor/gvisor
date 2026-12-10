@@ -452,6 +452,206 @@ func TestWakeOpSameAddressFailingOp(t *testing.T) {
 	}
 }
 
+// TestCompleteWaitPreservesWake verifies that CompleteWait reports a wakeup
+// that arrived before the block returned an error, and consumes that wakeup.
+func TestCompleteWaitPreservesWake(t *testing.T) {
+	const addr hostarch.Addr = 0
+	const mask uint32 = 0xdeadbeef
+
+	for _, private := range []bool{false, true} {
+		for _, tc := range []struct {
+			name     string
+			blockErr error
+		}{
+			{name: "woken", blockErr: nil},
+			{name: "interrupted", blockErr: linuxerr.ErrInterrupted},
+			{name: "timed_out", blockErr: linuxerr.ETIMEDOUT},
+		} {
+			t.Run(futexKind(private)+"/"+tc.name, func(t *testing.T) {
+				m := NewManager()
+				d := newTestData(sizeofInt32)
+				w := newPreparedTestWaiter(t, m, d, addr, private, 0, mask)
+
+				if n, err := m.Wake(d, addr, private, mask, 1); err != nil || n != 1 {
+					t.Fatalf("Wake: got (%d, %v), wanted (1, nil)", n, err)
+				}
+				if tc.blockErr == nil {
+					// A successful block consumes the wakeup itself.
+					<-w.C
+				}
+				if !m.CompleteWait(w, d, tc.blockErr) {
+					t.Errorf("CompleteWait(%v) = false, wanted true after Wake", tc.blockErr)
+				}
+				if len(w.C) != 0 {
+					t.Errorf("w.C has %d wakeups after CompleteWait, wanted 0", len(w.C))
+				}
+			})
+		}
+	}
+}
+
+// TestCompleteWaitReportsNoWake verifies that CompleteWait reports false when
+// no wakeup arrived, and that a later Wake does not find the waiter.
+func TestCompleteWaitReportsNoWake(t *testing.T) {
+	const addr hostarch.Addr = 0
+	const mask uint32 = 0xdeadbeef
+
+	for _, private := range []bool{false, true} {
+		t.Run(futexKind(private), func(t *testing.T) {
+			for _, blockErr := range []error{linuxerr.ErrInterrupted, linuxerr.ETIMEDOUT} {
+				m := NewManager()
+				d := newTestData(sizeofInt32)
+				w := newPreparedTestWaiter(t, m, d, addr, private, 0, mask)
+
+				if m.CompleteWait(w, d, blockErr) {
+					t.Errorf("CompleteWait(%v) = true without a wakeup, wanted false", blockErr)
+				}
+				if len(w.C) != 0 {
+					t.Errorf("CompleteWait(%v) left %d wakeups in w.C, wanted 0", blockErr, len(w.C))
+				}
+				if n, err := m.Wake(d, addr, private, mask, 1); err != nil || n != 0 {
+					t.Errorf("Wake after CompleteWait(%v): got (%d, %v), wanted (0, nil)", blockErr, n, err)
+				}
+			}
+		})
+	}
+}
+
+// TestCompleteWaitPreservesPIOwnership verifies that CompleteWait reports an
+// acquired PI lock when UnlockPI transferred ownership before the block
+// returned an error, and that the new owner can release the lock.
+func TestCompleteWaitPreservesPIOwnership(t *testing.T) {
+	const addr hostarch.Addr = 0
+	const ownerTID uint32 = 101
+	const waiterTID uint32 = 202
+
+	for _, private := range []bool{false, true} {
+		t.Run(futexKind(private), func(t *testing.T) {
+			for _, blockErr := range []error{linuxerr.ErrInterrupted, linuxerr.ETIMEDOUT} {
+				m := NewManager()
+				d := newTestData(sizeofInt32)
+				owner := NewWaiter()
+				if locked, err := m.LockPI(owner, d, addr, ownerTID, private, false); err != nil || !locked {
+					t.Fatalf("owner LockPI: got (%v, %v), wanted (true, nil)", locked, err)
+				}
+				waiter := NewWaiter()
+				if locked, err := m.LockPI(waiter, d, addr, waiterTID, private, false); err != nil || locked {
+					t.Fatalf("waiter LockPI: got (%v, %v), wanted (false, nil)", locked, err)
+				}
+				if err := m.UnlockPI(d, addr, ownerTID, private); err != nil {
+					t.Fatalf("UnlockPI: %v", err)
+				}
+
+				if !m.CompleteWait(waiter, d, blockErr) {
+					t.Errorf("CompleteWait(PI, %v) = false, wanted true after ownership transfer", blockErr)
+				}
+				if got, err := d.LoadUint32(addr); err != nil || got != waiterTID {
+					t.Errorf("PI word after CompleteWait(PI, %v): got (%d, %v), wanted (%d, nil)", blockErr, got, err, waiterTID)
+				}
+				if len(waiter.C) != 0 {
+					t.Errorf("waiter.C has %d wakeups after CompleteWait(PI, %v), wanted 0", len(waiter.C), blockErr)
+				}
+				// The new owner must be able to release the lock.
+				if err := m.UnlockPI(d, addr, waiterTID, private); err != nil {
+					t.Errorf("UnlockPI by new owner after CompleteWait(PI, %v): %v", blockErr, err)
+				}
+				if got, err := d.LoadUint32(addr); err != nil || got != 0 {
+					t.Errorf("PI word after new owner UnlockPI: got (%d, %v), wanted (0, nil)", got, err)
+				}
+			}
+		})
+	}
+}
+
+// TestCompleteWaitConcurrentWakeAndRequeueRace verifies that every wakeup that
+// a concurrent Wake counts is reported by exactly one CompleteWait.
+func TestCompleteWaitConcurrentWakeAndRequeueRace(t *testing.T) {
+	const addr1 hostarch.Addr = 0
+	const addr2 hostarch.Addr = sizeofInt32
+	const iterations = 500
+
+	for _, private := range []bool{false, true} {
+		t.Run(futexKind(private), func(t *testing.T) {
+			m := NewManager()
+			d := newTestData(2 * sizeofInt32)
+			w := NewWaiter()
+			woken := 0
+			reported := 0
+
+			for i := range iterations {
+				if err := m.WaitPrepare(w, d, addr1, private, 0, ^uint32(0)); err != nil {
+					t.Fatalf("WaitPrepare failed: %v", err)
+				}
+
+				// Each operation runs in its own goroutine, released
+				// simultaneously by closing start.
+				start := make(chan struct{})
+				var ready, done sync.WaitGroup
+				ready.Add(3)
+				done.Add(3)
+				spawn := func(f func()) {
+					go func() {
+						defer done.Done()
+						ready.Done()
+						<-start
+						f()
+					}()
+				}
+				wakes := make(chan int, 1)
+				isWoken := make(chan bool, 1)
+
+				spawn(func() {
+					if _, err := m.Requeue(d, addr1, addr2, private, 0, 1); err != nil {
+						t.Errorf("Requeue: %v", err)
+					}
+				})
+				wake := func() {
+					n1, err := m.Wake(d, addr1, private, ^uint32(0), 1)
+					if err != nil {
+						t.Errorf("Wake: %v", err)
+					}
+					n2, err := m.Wake(d, addr2, private, ^uint32(0), 1)
+					if err != nil {
+						t.Errorf("Wake: %v", err)
+					}
+					wakes <- n1 + n2
+				}
+				complete := func() {
+					isWoken <- m.CompleteWait(w, d, linuxerr.ErrInterrupted)
+				}
+				// Alternate the spawn order so that either operation can
+				// run first.
+				if i%2 == 0 {
+					spawn(wake)
+					spawn(complete)
+				} else {
+					spawn(complete)
+					spawn(wake)
+				}
+				ready.Wait()
+				close(start)
+				done.Wait()
+
+				if n := <-wakes; n > 1 {
+					t.Fatalf("iteration %d: %d waiters woken, wanted at most 1", i, n)
+				} else {
+					woken += n
+				}
+				if <-isWoken {
+					reported++
+				}
+				if len(w.C) != 0 {
+					t.Fatalf("iteration %d: w.C has %d wakeups after CompleteWait, wanted 0", i, len(w.C))
+				}
+			}
+
+			if woken != reported {
+				t.Fatalf("CompleteWait reported %d wakeups, but Wake counted %d", reported, woken)
+			}
+		})
+	}
+}
+
 const (
 	testMutexSize            = sizeofInt32
 	testMutexLocked   uint32 = 1

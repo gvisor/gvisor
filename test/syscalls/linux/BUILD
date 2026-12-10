@@ -1236,6 +1236,7 @@ cc_binary(
         "//test/util:logging",
         "//test/util:memory_util",
         "//test/util:posix_error",
+        "//test/util:signal_util",
         "//test/util:save_util",
         "//test/util:temp_path",
         "//test/util:test_main",
