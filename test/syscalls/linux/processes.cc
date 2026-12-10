@@ -14,11 +14,13 @@
 
 #include <errno.h>
 #include <linux/capability.h>
+#include <linux/prctl.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -296,6 +298,587 @@ TEST(Processes, ExitThatOrphansGroupSignalsStoppedMembers) {
   char c;
   EXPECT_THAT(ReadFd(p[0], &c, 1), SyscallSucceedsWithValue(0));
   close(p[0]);
+}
+
+// A member reparented to a parent in another process group of the same session
+// keeps the group non-orphaned. When that reparented member exits, the group
+// must still stay non-orphaned if another member has a same-session parent.
+TEST(Processes, ReparentedMemberExitDoesNotOrphanGroup) {
+  int p_done[2];
+  ASSERT_THAT(pipe(p_done), SyscallSucceeds());
+
+  pid_t r = fork();
+  if (r == 0) {
+    // R leads a new session and acts as a subreaper in that session,
+    // mirroring an init process in a different process group of the same
+    // session.
+    TEST_PCHECK(setsid() != -1);
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+
+    pid_t a = fork();
+    if (a == 0) {
+      close(p_done[1]);
+      // A creates group G with parent R in another group of the same session.
+      TEST_PCHECK(setpgid(0, 0) == 0);
+      pid_t s = forkStoppedMember();
+
+      sigset_t hup;
+      sigemptyset(&hup);
+      sigaddset(&hup, SIGHUP);
+      TEST_PCHECK(sigprocmask(SIG_BLOCK, &hup, nullptr) == 0);
+
+      // P forks C in group G and exits immediately so C is reparented to R.
+      int p_c[2];
+      TEST_PCHECK(pipe(p_c) == 0);
+      pid_t p = fork();
+      if (p == 0) {
+        close(p_c[0]);
+        pid_t c = fork();
+        if (c == 0) {
+          close(p_c[1]);
+          while (true) {
+            pause();
+          }
+          _exit(0);
+        }
+        TEST_PCHECK(c > 0);
+        TEST_PCHECK(WriteFd(p_c[1], &c, sizeof(c)) == sizeof(c));
+        close(p_c[1]);
+        _exit(0);
+      }
+      TEST_PCHECK(p > 0);
+      close(p_c[1]);
+      pid_t c;
+      TEST_PCHECK(ReadFd(p_c[0], &c, sizeof(c)) == sizeof(c));
+      close(p_c[0]);
+      int status;
+      TEST_PCHECK(RetryEINTR(waitpid)(p, &status, 0) == p);
+
+      // Kill C and wait for R to reap it. Group G still has A with parent R in
+      // the same session, so reaping C must not orphan G or deliver SIGHUP.
+      TEST_PCHECK(kill(c, SIGKILL) == 0);
+      char done = 0;
+      TEST_PCHECK(ReadFd(p_done[0], &done, 1) == 1);
+      close(p_done[0]);
+
+      sigset_t pending;
+      TEST_PCHECK(sigpending(&pending) == 0);
+      bool signaled = sigismember(&pending, SIGHUP);
+      absl::SleepFor(absl::Milliseconds(100));
+      signaled |= RetryEINTR(waitpid)(s, &status, WNOHANG | WCONTINUED) == s;
+
+      TEST_PCHECK(kill(s, SIGKILL) == 0 || errno == ESRCH);
+      RetryEINTR(waitpid)(s, &status, 0);
+      _exit(signaled ? 1 : 0);
+    }
+    TEST_PCHECK(a > 0);
+    close(p_done[0]);
+
+    // Reap all children: notify A once C is reaped, then reap A and any
+    // remaining descendants.
+    int a_status = -1;
+    while (true) {
+      int st;
+      pid_t w = RetryEINTR(waitpid)(-1, &st, 0);
+      if (w < 0) break;
+      if (w == a) {
+        a_status = st;
+        continue;
+      }
+      char b = 1;
+      TEST_PCHECK(WriteFd(p_done[1], &b, 1) == 1);
+    }
+    close(p_done[1]);
+    _exit(WIFEXITED(a_status) && WEXITSTATUS(a_status) == 0 ? 0 : 1);
+  }
+  ASSERT_THAT(r, SyscallSucceeds());
+  ASSERT_THAT(close(p_done[0]), SyscallSucceeds());
+  ASSERT_THAT(close(p_done[1]), SyscallSucceeds());
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(r, &status, 0), SyscallSucceedsWithValue(r));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "reparented member exit sent SIGHUP or failed; status " << status;
+}
+
+// When a member of group G is reparented out of G's session (its parent in
+// another group of the same session exits), G becomes orphaned and its stopped
+// members receive SIGHUP and SIGCONT.
+TEST(Processes, ReparentingToDifferentSessionOrphansGroup) {
+  int p_ready[2];
+  int p_pids[2];
+  ASSERT_THAT(pipe(p_ready), SyscallSucceeds());
+  ASSERT_THAT(pipe(p_pids), SyscallSucceeds());
+
+  pid_t r = fork();
+  if (r == 0) {
+    // R acts as a subreaper in a different session from M so R can reap A and
+    // S after M exits and verify both were killed by SIGHUP.
+    TEST_PCHECK(setsid() != -1);
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+
+    pid_t m = fork();
+    if (m == 0) {
+      close(p_ready[1]);
+      close(p_pids[0]);
+      // M leads a new session; A will be in a different group of M's session.
+      TEST_PCHECK(setsid() != -1);
+      pid_t a = fork();
+      if (a == 0) {
+        close(p_ready[0]);
+        TEST_PCHECK(signal(SIGHUP, SIG_DFL) != SIG_ERR);
+        TEST_PCHECK(setpgid(0, 0) == 0);
+        pid_t s = forkStoppedMember();
+        pid_t pids[2] = {getpid(), s};
+        TEST_PCHECK(WriteFd(p_pids[1], pids, sizeof(pids)) == sizeof(pids));
+        close(p_pids[1]);
+        while (true) {
+          pause();
+        }
+      }
+      TEST_PCHECK(a > 0);
+      close(p_pids[1]);
+      char go = 0;
+      TEST_PCHECK(ReadFd(p_ready[0], &go, 1) == 1);
+      close(p_ready[0]);
+      _exit(0);
+    }
+    TEST_PCHECK(m > 0);
+    close(p_ready[0]);
+    close(p_pids[1]);
+
+    pid_t pids[2];
+    TEST_PCHECK(ReadFd(p_pids[0], pids, sizeof(pids)) == sizeof(pids));
+    close(p_pids[0]);
+
+    // Tell M to exit so A is reparented to R in a different session.
+    char go = 1;
+    TEST_PCHECK(WriteFd(p_ready[1], &go, 1) == 1);
+    close(p_ready[1]);
+
+    int st;
+    TEST_PCHECK(RetryEINTR(waitpid)(m, &st, 0) == m);
+    TEST_PCHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    int a_st = 0;
+    int s_st = 0;
+    bool got_a = false;
+    bool got_s = false;
+    while (!got_a || !got_s) {
+      pid_t w = RetryEINTR(waitpid)(-1, &st, 0);
+      if (w < 0) break;
+      if (w == pids[0]) {
+        a_st = st;
+        got_a = true;
+      } else if (w == pids[1]) {
+        s_st = st;
+        got_s = true;
+      }
+    }
+    bool ok = got_a && got_s && WIFSIGNALED(a_st) && WTERMSIG(a_st) == SIGHUP &&
+              WIFSIGNALED(s_st) && WTERMSIG(s_st) == SIGHUP;
+    _exit(ok ? 0 : 1);
+  }
+  ASSERT_THAT(r, SyscallSucceeds());
+  ASSERT_THAT(close(p_ready[0]), SyscallSucceeds());
+  ASSERT_THAT(close(p_ready[1]), SyscallSucceeds());
+  ASSERT_THAT(close(p_pids[0]), SyscallSucceeds());
+  ASSERT_THAT(close(p_pids[1]), SyscallSucceeds());
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(r, &status, 0), SyscallSucceedsWithValue(r));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "reparenting out of session did not SIGHUP both A and S; status "
+      << status;
+}
+
+// When B (in group G, with parent R in another group of the same session) has a
+// stopped child S in G and calls setpgid(0, 0) to leave G, S still has a
+// parent in another group of the same session. G must remain non-orphaned and
+// must not receive SIGHUP, including when B later exits and S is reparented
+// to R.
+TEST(Processes, SetPGIDWithChildDoesNotOrphanOldGroup) {
+  int p_b[2];
+  int p_pids[2];
+  ASSERT_THAT(pipe(p_b), SyscallSucceeds());
+  ASSERT_THAT(pipe(p_pids), SyscallSucceeds());
+
+  pid_t r = fork();
+  if (r == 0) {
+    TEST_PCHECK(setsid() != -1);
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+
+    pid_t a = fork();
+    if (a == 0) {
+      TEST_PCHECK(setpgid(0, 0) == 0);
+      pid_t b = fork();
+      if (b == 0) {
+        close(p_b[1]);
+        close(p_pids[0]);
+        // Wait until A has exited and B is reparented to R (PG_R, same
+        // session).
+        char ready = 0;
+        TEST_PCHECK(ReadFd(p_b[0], &ready, 1) == 1);
+        close(p_b[0]);
+
+        pid_t s = forkStoppedMember();
+        pid_t pids[2] = {getpid(), s};
+        TEST_PCHECK(WriteFd(p_pids[1], pids, sizeof(pids)) == sizeof(pids));
+        close(p_pids[1]);
+
+        // B creates a new process group in the same session, leaving S in G,
+        // and exits with S still stopped so S is reparented from PG_B to PG_R.
+        // If setpgid(0, 0) left G's ancestor count at 0, that reparent drops
+        // the count back to 0 and delivers SIGHUP/SIGCONT to S.
+        TEST_PCHECK(setpgid(0, 0) == 0);
+        _exit(0);
+      }
+      TEST_PCHECK(b > 0);
+      close(p_b[0]);
+      close(p_b[1]);
+      close(p_pids[0]);
+      close(p_pids[1]);
+      _exit(0);
+    }
+    TEST_PCHECK(a > 0);
+    close(p_b[0]);
+    close(p_pids[1]);
+    int st = 0;
+    TEST_PCHECK(RetryEINTR(waitpid)(a, &st, 0) == a);
+    // A has been reaped; B is now reparented to R. Signal B to proceed.
+    char ready = 1;
+    TEST_PCHECK(WriteFd(p_b[1], &ready, 1) == 1);
+    close(p_b[1]);
+
+    pid_t pids[2];
+    TEST_PCHECK(ReadFd(p_pids[0], pids, sizeof(pids)) == sizeof(pids));
+    close(p_pids[0]);
+    pid_t b = pids[0];
+    pid_t s = pids[1];
+
+    int b_st = 0;
+    TEST_PCHECK(RetryEINTR(waitpid)(b, &b_st, 0) == b);
+
+    // S must remain stopped (neither terminated nor continued) across both
+    // B's setpgid(0, 0) and reparenting from PG_B to PG_R.
+    absl::SleepFor(absl::Milliseconds(100));
+    pid_t w = RetryEINTR(waitpid)(s, &st, WNOHANG | WCONTINUED);
+    TEST_PCHECK(kill(s, SIGKILL) == 0 || errno == ESRCH);
+    RetryEINTR(waitpid)(s, &st, 0);
+    _exit(WIFEXITED(b_st) && WEXITSTATUS(b_st) == 0 && w == 0 ? 0 : 1);
+  }
+  ASSERT_THAT(r, SyscallSucceeds());
+  ASSERT_THAT(close(p_b[0]), SyscallSucceeds());
+  ASSERT_THAT(close(p_b[1]), SyscallSucceeds());
+  ASSERT_THAT(close(p_pids[0]), SyscallSucceeds());
+  ASSERT_THAT(close(p_pids[1]), SyscallSucceeds());
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(r, &status, 0), SyscallSucceedsWithValue(r));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "setpgid(0, 0) wrongly orphaned old group; status " << status;
+}
+
+// Reparenting a member from one non-member group to another non-member group
+// in the same session must keep the group non-orphaned throughout.
+TEST(Processes, ReparentBetweenSameSessionGroupsDoesNotOrphan) {
+  int p_ready[2];
+  ASSERT_THAT(pipe(p_ready), SyscallSucceeds());
+
+  pid_t r = fork();
+  if (r == 0) {
+    TEST_PCHECK(setsid() != -1);
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+
+    pid_t m = fork();
+    if (m == 0) {
+      TEST_PCHECK(setpgid(0, 0) == 0);
+      int p_a_ready[2];
+      TEST_PCHECK(pipe(p_a_ready) == 0);
+      pid_t a = fork();
+      if (a == 0) {
+        close(p_a_ready[0]);
+        close(p_ready[1]);
+        TEST_PCHECK(setpgid(0, 0) == 0);
+        pid_t s = forkStoppedMember();
+
+        sigset_t hup;
+        sigemptyset(&hup);
+        sigaddset(&hup, SIGHUP);
+        TEST_PCHECK(sigprocmask(SIG_BLOCK, &hup, nullptr) == 0);
+
+        // Notify M after A is in its own group with S stopped and SIGHUP
+        // blocked so M's exit exercises the PG_M -> PG_R reparenting.
+        char ready = 1;
+        TEST_PCHECK(WriteFd(p_a_ready[1], &ready, 1) == 1);
+        close(p_a_ready[1]);
+
+        // Wait until M has exited and A has been reparented from PG_M to PG_R.
+        char go = 0;
+        TEST_PCHECK(ReadFd(p_ready[0], &go, 1) == 1);
+        close(p_ready[0]);
+
+        sigset_t pending;
+        TEST_PCHECK(sigpending(&pending) == 0);
+        bool signaled = sigismember(&pending, SIGHUP);
+        int st = 0;
+        absl::SleepFor(absl::Milliseconds(100));
+        signaled |= RetryEINTR(waitpid)(s, &st, WNOHANG | WCONTINUED) == s;
+        TEST_PCHECK(kill(s, SIGKILL) == 0 || errno == ESRCH);
+        RetryEINTR(waitpid)(s, &st, 0);
+        _exit(signaled ? 1 : 0);
+      }
+      TEST_PCHECK(a > 0);
+      close(p_a_ready[1]);
+      close(p_ready[0]);
+      close(p_ready[1]);
+      char ready = 0;
+      TEST_PCHECK(ReadFd(p_a_ready[0], &ready, 1) == 1);
+      close(p_a_ready[0]);
+      _exit(0);
+    }
+    TEST_PCHECK(m > 0);
+    close(p_ready[0]);
+    int st;
+    TEST_PCHECK(RetryEINTR(waitpid)(m, &st, 0) == m);
+    TEST_PCHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    char go = 1;
+    TEST_PCHECK(WriteFd(p_ready[1], &go, 1) == 1);
+    close(p_ready[1]);
+    int a_st = -1;
+    while (true) {
+      pid_t w = RetryEINTR(waitpid)(-1, &st, 0);
+      if (w < 0) break;
+      a_st = st;
+    }
+    _exit(WIFEXITED(a_st) && WEXITSTATUS(a_st) == 0 ? 0 : 1);
+  }
+  ASSERT_THAT(r, SyscallSucceeds());
+  ASSERT_THAT(close(p_ready[0]), SyscallSucceeds());
+  ASSERT_THAT(close(p_ready[1]), SyscallSucceeds());
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(r, &status, 0), SyscallSucceedsWithValue(r));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "same-session reparenting wrongly orphaned group; status " << status;
+}
+
+// Reparenting a zombie child to a subreaper ignoring SIGCHLD auto-reaps the
+// zombie; the subreaper must exit cleanly without touching the dead child.
+TEST(Processes, ReparentZombieToAutoReapingSubreaper) {
+  int p_done[2];
+  ASSERT_THAT(pipe(p_done), SyscallSucceeds());
+
+  pid_t r = fork();
+  if (r == 0) {
+    TEST_PCHECK(setsid() != -1);
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    TEST_PCHECK(signal(SIGCHLD, SIG_IGN) != SIG_ERR);
+    close(p_done[0]);
+
+    pid_t p = fork();
+    if (p == 0) {
+      close(p_done[1]);
+      TEST_PCHECK(signal(SIGCHLD, SIG_DFL) != SIG_ERR);
+      pid_t c = fork();
+      if (c == 0) {
+        TEST_PCHECK(setpgid(0, 0) == 0);
+        _exit(0);
+      }
+      TEST_PCHECK(c > 0);
+      // Wait until C is a zombie (not reaped) before P exits so C is
+      // reparented to R and auto-reaped inside reparentLocked.
+      siginfo_t info;
+      TEST_PCHECK(RetryEINTR(waitid)(P_PID, c, &info, WEXITED | WNOWAIT) == 0);
+      _exit(0);
+    }
+    TEST_PCHECK(p > 0);
+    // Wait until P and C have exited and been auto-reaped.
+    int st;
+    while (RetryEINTR(waitpid)(-1, &st, 0) > 0) {
+    }
+    TEST_PCHECK(errno == ECHILD);
+    char done = 1;
+    TEST_PCHECK(WriteFd(p_done[1], &done, 1) == 1);
+    close(p_done[1]);
+    _exit(0);
+  }
+  ASSERT_THAT(r, SyscallSucceeds());
+  ASSERT_THAT(close(p_done[1]), SyscallSucceeds());
+
+  char done = 0;
+  ASSERT_THAT(ReadFd(p_done[0], &done, 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(close(p_done[0]), SyscallSucceeds());
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(r, &status, 0), SyscallSucceedsWithValue(r));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "auto-reaped zombie subreaper exit failed; status " << status;
+}
+
+// Calling setsid() with a stopped child in another group of the old session
+// does not send SIGHUP, and leaves the child's group orphaned.
+TEST(Processes, SetsidWithChildInOtherGroupDoesNotSignal) {
+  pid_t r = fork();
+  if (r == 0) {
+    TEST_PCHECK(setsid() != -1);
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+
+    pid_t b = fork();
+    if (b == 0) {
+      int p_c[2];
+      TEST_PCHECK(pipe(p_c) == 0);
+      pid_t c = fork();
+      if (c == 0) {
+        close(p_c[0]);
+        TEST_PCHECK(setpgid(0, 0) == 0);
+        TEST_PCHECK(signal(SIGHUP, SIG_DFL) != SIG_ERR);
+        pid_t s = forkStoppedMember();
+        TEST_PCHECK(WriteFd(p_c[1], &s, sizeof(s)) == sizeof(s));
+        close(p_c[1]);
+        while (true) {
+          pause();
+        }
+      }
+      TEST_PCHECK(c > 0);
+      close(p_c[1]);
+      pid_t s;
+      TEST_PCHECK(ReadFd(p_c[0], &s, sizeof(s)) == sizeof(s));
+      close(p_c[0]);
+
+      // B moves into a new session. C's group becomes orphaned, but setsid()
+      // does not deliver SIGHUP.
+      TEST_PCHECK(setsid() != -1);
+
+      absl::SleepFor(absl::Milliseconds(200));
+      int st = 0;
+      pid_t w = RetryEINTR(waitpid)(c, &st, WNOHANG | WCONTINUED);
+      bool ok = (w == 0);
+      kill(s, SIGKILL);
+      kill(c, SIGKILL);
+      RetryEINTR(waitpid)(c, &st, 0);
+      _exit(ok ? 0 : 1);
+    }
+    TEST_PCHECK(b > 0);
+    int b_st = -1;
+    int st;
+    while (true) {
+      pid_t w = RetryEINTR(waitpid)(-1, &st, 0);
+      if (w < 0) break;
+      if (w == b) b_st = st;
+    }
+    _exit(WIFEXITED(b_st) && WEXITSTATUS(b_st) == 0 ? 0 : 1);
+  }
+  ASSERT_THAT(r, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(r, &status, 0), SyscallSucceedsWithValue(r));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "setsid() wrongly signaled child group; status " << status;
+}
+
+// Joining a child's process group via setpgid() does not send SIGHUP even
+// when it leaves the target group with no same-session parent in another group.
+TEST(Processes, JoinPGIDWithChildInTargetGroupDoesNotSignal) {
+  int p_d[2];
+  int p_go[2];
+  ASSERT_THAT(pipe(p_d), SyscallSucceeds());
+  ASSERT_THAT(pipe(p_go), SyscallSucceeds());
+
+  pid_t r = fork();
+  if (r == 0) {
+    TEST_PCHECK(setsid() != -1);
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+
+    pid_t b = fork();
+    if (b == 0) {
+      TEST_PCHECK(setsid() != -1);
+      close(p_d[0]);
+      pid_t d = fork();
+      if (d == 0) {
+        close(p_d[1]);
+        close(p_go[1]);
+        // Fork C in its own group PG_C with stopped child S.
+        int p_c[2];
+        TEST_PCHECK(pipe(p_c) == 0);
+        pid_t c = fork();
+        if (c == 0) {
+          close(p_c[0]);
+          TEST_PCHECK(setpgid(0, 0) == 0);
+          TEST_PCHECK(signal(SIGHUP, SIG_DFL) != SIG_ERR);
+          pid_t s = forkStoppedMember();
+          TEST_PCHECK(WriteFd(p_c[1], &s, sizeof(s)) == sizeof(s));
+          close(p_c[1]);
+          while (true) {
+            pause();
+          }
+        }
+        TEST_PCHECK(c > 0);
+        close(p_c[1]);
+        pid_t s;
+        TEST_PCHECK(ReadFd(p_c[0], &s, sizeof(s)) == sizeof(s));
+        close(p_c[0]);
+
+        // Wait until B exits so D is reparented to R (in another session).
+        char go = 0;
+        TEST_PCHECK(ReadFd(p_go[0], &go, 1) == 1);
+        close(p_go[0]);
+
+        sigset_t hup;
+        sigemptyset(&hup);
+        sigaddset(&hup, SIGHUP);
+        TEST_PCHECK(sigprocmask(SIG_BLOCK, &hup, nullptr) == 0);
+
+        // D joins PG_C, removing PG_C's only same-session parent. setpgid()
+        // does not deliver SIGHUP.
+        TEST_PCHECK(setpgid(0, c) == 0);
+
+        sigset_t pending;
+        TEST_PCHECK(sigpending(&pending) == 0);
+        bool d_got_hup = sigismember(&pending, SIGHUP);
+        absl::SleepFor(absl::Milliseconds(200));
+        int st = 0;
+        pid_t w = RetryEINTR(waitpid)(c, &st, WNOHANG | WCONTINUED);
+        bool c_signaled = (w == c);
+        kill(s, SIGKILL);
+        kill(c, SIGKILL);
+        RetryEINTR(waitpid)(c, &st, 0);
+        _exit((d_got_hup || c_signaled) ? 1 : 0);
+      }
+      TEST_PCHECK(d > 0);
+      TEST_PCHECK(WriteFd(p_d[1], &d, sizeof(d)) == sizeof(d));
+      close(p_d[1]);
+      close(p_go[0]);
+      close(p_go[1]);
+      _exit(0);
+    }
+    TEST_PCHECK(b > 0);
+    close(p_d[1]);
+    close(p_go[0]);
+    pid_t d_pid;
+    TEST_PCHECK(ReadFd(p_d[0], &d_pid, sizeof(d_pid)) == sizeof(d_pid));
+    close(p_d[0]);
+    int st;
+    TEST_PCHECK(RetryEINTR(waitpid)(b, &st, 0) == b);
+    char go = 1;
+    TEST_PCHECK(WriteFd(p_go[1], &go, 1) == 1);
+    close(p_go[1]);
+    int d_st = -1;
+    while (true) {
+      pid_t w = RetryEINTR(waitpid)(-1, &st, 0);
+      if (w < 0) break;
+      if (w == d_pid) d_st = st;
+    }
+    _exit(WIFEXITED(d_st) ? WEXITSTATUS(d_st) : 99);
+  }
+  ASSERT_THAT(r, SyscallSucceeds());
+  ASSERT_THAT(close(p_d[0]), SyscallSucceeds());
+  ASSERT_THAT(close(p_d[1]), SyscallSucceeds());
+  ASSERT_THAT(close(p_go[0]), SyscallSucceeds());
+  ASSERT_THAT(close(p_go[1]), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(r, &status, 0), SyscallSucceedsWithValue(r));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "setpgid() wrongly signaled joined group; status " << status;
 }
 
 // setpgid(2) refuses to move a session leader into another process group, and

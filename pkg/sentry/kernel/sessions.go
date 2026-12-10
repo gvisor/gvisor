@@ -135,10 +135,7 @@ func (pg *ProcessGroup) IsOrphan() bool {
 //
 // Precondition: callers must hold TaskSet.mu for writing.
 func (pg *ProcessGroup) incRefWithParent(parentPG *ProcessGroup) {
-	// We acquire an "ancestor" reference in the case of a nil parent.
-	// This is because the process being associated is init, and init can
-	// never be orphaned (we count it as always having an ancestor).
-	if pg != parentPG && (parentPG == nil || pg.session == parentPG.session) {
+	if parentPG != nil && pg != parentPG && pg.session == parentPG.session {
 		pg.ancestors++
 	}
 
@@ -147,16 +144,18 @@ func (pg *ProcessGroup) incRefWithParent(parentPG *ProcessGroup) {
 
 // decRefWithParent drops a reference.
 //
+// When signalOrphan is true, a process group that becomes orphaned by this
+// call sends SIGHUP and SIGCONT to its members if any member is stopped.
+//
 // parentPG is per incRefWithParent.
 //
 // Precondition: callers must hold TaskSet.mu for writing.
-func (pg *ProcessGroup) decRefWithParent(parentPG *ProcessGroup) {
-	// POSIX signals a group's stopped members only when it becomes orphaned
-	// (compare kernel/exit.c:kill_orphaned_pgrp); a member leaving a group
-	// that was already orphaned must not signal it.
+func (pg *ProcessGroup) decRefWithParent(parentPG *ProcessGroup, signalOrphan bool) {
+	// A group's stopped members are signaled only when a process exit causes
+	// the group to become orphaned, not when leaving an already-orphaned group
+	// or changing groups via setsid/setpgid.
 	newlyOrphaned := false
-	// See incRefWithParent regarding parent == nil.
-	if pg != parentPG && (parentPG == nil || pg.session == parentPG.session) {
+	if parentPG != nil && pg != parentPG && pg.session == parentPG.session {
 		pg.ancestors--
 		newlyOrphaned = pg.ancestors == 0
 	}
@@ -176,7 +175,7 @@ func (pg *ProcessGroup) decRefWithParent(parentPG *ProcessGroup) {
 		pg.session.processGroups.Remove(pg)
 		pg.session.DecRef()
 	})
-	if alive && newlyOrphaned {
+	if alive && newlyOrphaned && signalOrphan {
 		pg.handleOrphan()
 	}
 }
@@ -281,9 +280,7 @@ func (tg *ThreadGroup) CreateSession(ctx context.Context) (SessionID, error) {
 	sid, err := tg.createSession()
 	var oldTTY *TTY
 	if err == nil {
-		// tg.tty is protected by the signal mutex, which must not be held
-		// across createSession: it may orphan the old process group, and
-		// handleOrphan locks the signal mutex of each remaining member.
+		// Detach the controlling terminal under the signal mutex.
 		tg.signalHandlers.mu.Lock()
 		oldTTY = tg.tty
 		tg.tty = nil
@@ -351,27 +348,20 @@ func (tg *ThreadGroup) createSession() (SessionID, error) {
 	// Leave the current group, and assign the new one.
 	if tg.processGroup != nil {
 		oldParentPG := tg.parentPG()
-		tg.forEachChildThreadGroupLocked(func(childTG *ThreadGroup) {
-			childTG.processGroup.incRefWithParent(pg)
-			childTG.processGroup.decRefWithParent(oldParentPG)
-		})
-		// Reassign before decRef so tg isn't signaled as a member of the
-		// old group if it becomes orphaned.
 		oldPG := tg.processGroup
 		tg.processGroup = pg
-		oldPG.decRefWithParent(oldParentPG)
+		tg.forEachChildThreadGroupLocked(func(childTG *ThreadGroup) {
+			childTG.processGroup.incRefWithParent(pg)
+			childTG.processGroup.decRefWithParent(oldPG, false /* signalOrphan */)
+		})
+		oldPG.decRefWithParent(oldParentPG, false /* signalOrphan */)
 	} else {
 		// The current process group may be nil only in the case of an
 		// unparented thread group (i.e. the init process). This would
 		// not normally occur, but we allow it for the convenience of
-		// CreateSession working from that point. There will be no
-		// child processes. We always say that the very first group
-		// created has ancestors (avoids checks elsewhere).
-		//
-		// Note that this mirrors the parent == nil logic in
-		// incRef/decRef/reparent, which counts nil as an ancestor.
+		// CreateSession working from that point. There will be no child
+		// processes.
 		tg.processGroup = pg
-		tg.processGroup.ancestors++
 	}
 
 	// Ensure a translation is added to all namespaces.
@@ -437,15 +427,14 @@ func (tg *ThreadGroup) CreateProcessGroup() error {
 
 	// Assign the new process group; adjust children.
 	oldParentPG := tg.parentPG()
+	oldPG := tg.processGroup
+	tg.processGroup = &pg
+	pg.session.processGroups.PushBack(&pg)
 	tg.forEachChildThreadGroupLocked(func(childTG *ThreadGroup) {
 		childTG.processGroup.incRefWithParent(&pg)
-		childTG.processGroup.decRefWithParent(oldParentPG)
+		childTG.processGroup.decRefWithParent(oldPG, false /* signalOrphan */)
 	})
-	tg.processGroup.decRefWithParent(oldParentPG)
-	tg.processGroup = &pg
-
-	// Add the new process group to the session.
-	pg.session.processGroups.PushBack(&pg)
+	oldPG.decRefWithParent(oldParentPG, false /* signalOrphan */)
 
 	// Ensure this translation is added to all namespaces.
 	for ns := tg.pidns; ns != nil; ns = ns.parent {
@@ -488,13 +477,14 @@ func (tg *ThreadGroup) JoinProcessGroup(pidns *PIDNamespace, pgid ProcessGroupID
 
 	// Join the group; adjust children.
 	parentPG := tg.parentPG()
+	oldPG := tg.processGroup
 	pg.incRefWithParent(parentPG)
+	tg.processGroup = pg
 	tg.forEachChildThreadGroupLocked(func(childTG *ThreadGroup) {
 		childTG.processGroup.incRefWithParent(pg)
-		childTG.processGroup.decRefWithParent(tg.processGroup)
+		childTG.processGroup.decRefWithParent(oldPG, false /* signalOrphan */)
 	})
-	tg.processGroup.decRefWithParent(parentPG)
-	tg.processGroup = pg
+	oldPG.decRefWithParent(parentPG, false /* signalOrphan */)
 
 	return nil
 }

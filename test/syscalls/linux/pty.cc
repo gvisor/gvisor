@@ -2656,11 +2656,6 @@ TEST_F(JobControlTest, SetGetSession) {
 // process group (b/139968068). Calling setsid() creates an orphaned process
 // group, as process groups that contain the session's leading process are
 // orphans.
-//
-// We create 2 sessions in this test. The init process in gVisor is considered
-// not to be an orphan (see sessions.go), so we have to create a session from
-// which to create a session. The latter session is being created from an
-// orphaned process group.
 TEST_F(JobControlTest, OrphanRegression) {
   pid_t session_2_leader = fork();
   if (!session_2_leader) {
