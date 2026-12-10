@@ -369,7 +369,7 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	// Put the loader in the state that a restore leaves it in after the
 	// restored kernel starts (see containerManager.Restore and Loader.run).
 	l.mu.Lock()
-	l.state = restoringStarted
+	l.setStateLocked(restoringReady)
 	l.mu.Unlock()
 	l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
 	// A second trigger while the release is pending doesn't add a release.
@@ -2200,8 +2200,8 @@ func TestHostFSAccessForSave(t *testing.T) {
 			want:     filter.HostFSReadOnly,
 		},
 		{
-			name:     "restoringStarted returns installed level",
-			state:    restoringStarted,
+			name:     "restoringReady returns installed level",
+			state:    restoringReady,
 			directFS: true,
 			hostFS:   filter.HostFSReadWriteExistingFiles,
 			want:     filter.HostFSReadWriteExistingFiles,
@@ -2254,9 +2254,11 @@ func TestHostFSAccessForSave(t *testing.T) {
 			conf.DisableSeccomp = tc.disableSeccomp
 			l := &Loader{
 				root:   containerInfo{conf: conf},
-				state:  tc.state,
 				hostFS: tc.hostFS,
 			}
+			l.mu.Lock()
+			l.setStateLocked(tc.state)
+			l.mu.Unlock()
 			got, err := l.hostFSAccessForSave()
 			if tc.wantErr {
 				if err == nil {
