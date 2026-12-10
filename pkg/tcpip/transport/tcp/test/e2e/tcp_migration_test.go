@@ -17,6 +17,7 @@ package tcp_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -36,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	testcontext "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -923,7 +925,14 @@ func TestTCPMigrationSmallerMTUSACKRecovery(t *testing.T) {
 	if seq != seqs[1] {
 		t.Fatalf("retransmitted segment sequence number = %d, want %d", seq, seqs[1])
 	}
-	if got := restoredStack.Stats().TCP.FastRetransmit.Value(); got != 1 {
-		t.Errorf("FastRetransmit = %d, want 1", got)
+	// The sender can send the retransmission before it increments the
+	// counter.
+	if err := testutil.Poll(func() error {
+		if got := restoredStack.Stats().TCP.FastRetransmit.Value(); got != 1 {
+			return fmt.Errorf("FastRetransmit = %d, want 1", got)
+		}
+		return nil
+	}, 1*time.Second); err != nil {
+		t.Error(err)
 	}
 }
