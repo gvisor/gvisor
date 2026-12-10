@@ -16,11 +16,14 @@ package systrap
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -33,8 +36,10 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
@@ -162,16 +167,18 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 	}}
 	dead.dead.Store(true)
 	first := &dead.syscallThread.seccompNotify
-	// The second owner is a syscall thread that `destroy` can clean up.
+	// The second owner is an unpublished syscall thread.
 	fr, err := s.memoryFile.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
 	if err != nil {
 		t.Fatalf("cannot allocate a syscall message: %v", err)
 	}
-	second := syscallThread{
-		subproc:       &subprocess{memoryFile: s.memoryFile},
-		thread:        &thread{},
-		stackRange:    fr,
-		seccompNotify: atomicbitops.FromInt32(-1),
+	second := &subprocess{
+		memoryFile: s.memoryFile,
+		requests:   make(chan any),
+		syscallThread: &syscallThread{
+			stackRange:    fr,
+			seccompNotify: atomicbitops.FromInt32(-1),
+		},
 	}
 
 	// A duplicate of the listener has no owner.
@@ -209,7 +216,7 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 		_ = unix.Close(dup)
 		t.Fatalf("ownSeccompNotifyFD(%d) failed after release of the first owner: %v", dup, err)
 	}
-	second.seccompNotify.Store(fd)
+	second.syscallThread.seccompNotify.Store(fd)
 	dead.release()
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != nil {
 		t.Errorf("FD %d after a second release of the first owner: got error %v, want nil", dup, err)
@@ -218,18 +225,18 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 		t.Errorf("ownSeccompNotifyFD(%d) = %d after a second release of the first owner, want error", dup, fd)
 	}
 
-	// `destroy` closes the listener of the syscall thread.
-	second.destroy()
+	// Retired subprocess disposal closes the listener of the syscall thread.
+	second.disposeRetired()
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != unix.EBADF {
-		t.Errorf("FD %d after destroy of the second owner: got error %v, want %v", dup, err, unix.EBADF)
+		t.Errorf("FD %d after disposal of the second owner: got error %v, want %v", dup, err, unix.EBADF)
 	}
 }
 
 const seccompNotifyBusyChildEnv = "SYSTRAP_SECCOMP_NOTIFY_BUSY_CHILD"
 
-// mapAddr is the guest address where the tests map one page. It lies below the
-// stub region, which sits at the top of the address space.
-const mapAddr = hostarch.Addr(1 << 28)
+// seccompNotifyBusyMapAddr is the guest address where the tests map and unmap a
+// page. It lies below the stub region, which sits at the top of the address space.
+const seccompNotifyBusyMapAddr = hostarch.Addr(1 << 28)
 
 // installAllowAllListener installs an allow-all seccomp filter with a listener
 // and returns the listener FD.
@@ -248,28 +255,261 @@ func installAllowAllListener() (uintptr, unix.Errno) {
 	return fd, errno
 }
 
-// mapAndUnmapPage maps a page of the platform memory file into the stub address
-// space and unmaps it. Both calls go through the syscall thread.
-func mapAndUnmapPage(s *Systrap, as platform.AddressSpace) error {
+type busyStubOwner struct {
+	sp            *subprocess
+	leaderFD      int
+	workers       []int
+	reapedWorker  map[int]struct{}
+	retired       bool
+	leaderRetired bool
+	released      bool
+	pooled        bool
+}
+
+func ownBusyStub(t *testing.T, sp *subprocess) *busyStubOwner {
+	t.Helper()
+	o := &busyStubOwner{sp: sp, leaderFD: -1}
+	t.Cleanup(func() {
+		defer func() {
+			for _, fd := range o.workers {
+				_ = unix.Close(fd)
+			}
+			if o.leaderFD >= 0 {
+				_ = unix.Close(o.leaderFD)
+			}
+		}()
+		if o.pooled {
+			if got := globalPool.fetchAvailable(); got != sp {
+				t.Errorf("pooled recovery stub: got %p, want %p", got, sp)
+				return
+			}
+		}
+		if !o.retire(t) {
+			return
+		}
+		switch {
+		case o.pooled:
+			sp.disposeRetired()
+		case !o.released && sp.syscallThread.ptraceRequests:
+			sp.Release()
+		case !o.released:
+			sp.DecRef(sp.disposeRetired)
+		}
+	})
+	return o
+}
+
+func (o *busyStubOwner) observe(t *testing.T) {
+	t.Helper()
+	sp := o.sp
+	sp.syscallThreadMu.Lock()
+	defer sp.syscallThreadMu.Unlock()
+	sp.sysmsgThreadsMu.RLock()
+	defer sp.sysmsgThreadsMu.RUnlock()
+	fd, err := unix.PidfdOpen(int(sp.syscallThread.thread.tid), 0)
+	if err != nil {
+		t.Fatalf("open test syscall leader pidfd: %v", err)
+	}
+	o.leaderFD = fd
+	for _, worker := range sp.sysmsgThreads {
+		fd, err := unix.PidfdOpen(int(worker.thread.tid), 0)
+		if err != nil {
+			t.Fatalf("open test sysmsg worker pidfd: %v", err)
+		}
+		o.workers = append(o.workers, fd)
+	}
+	if len(o.workers) == 0 {
+		t.Fatal("no sysmsg workers to check")
+	}
+}
+
+func (o *busyStubOwner) retire(t *testing.T) bool {
+	t.Helper()
+	if o.retired {
+		return true
+	}
+	deadline := time.Now().Add(fallbackRetirementTimeout)
+	sp := o.sp
+	if sp.syscallThread.ptraceRequests {
+		sp.quiesceInactiveFallback()
+	} else if !o.leaderRetired {
+		if !o.retireOrdinaryLeader(t, deadline) {
+			return false
+		}
+		o.leaderRetired = true
+	}
+
+	sp.sysmsgThreadsMu.RLock()
+	defer sp.sysmsgThreadsMu.RUnlock()
+	if o.reapedWorker == nil {
+		o.reapedWorker = make(map[int]struct{})
+	}
+	allReaped := true
+	for _, worker := range sp.sysmsgThreads {
+		tid := int(worker.thread.tid)
+		if _, done := o.reapedWorker[tid]; done {
+			continue
+		}
+		if !sp.syscallThread.ptraceRequests {
+			if err := unix.Tgkill(tid, tid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+				t.Errorf("kill test sysmsg worker %d: %v", tid, err)
+			}
+		}
+		if err := waitOwnedBusyStub(tid, deadline); err != nil {
+			t.Errorf("reap test sysmsg worker %d: %v", tid, err)
+			allReaped = false
+			continue
+		}
+		o.reapedWorker[tid] = struct{}{}
+	}
+	o.retired = allReaped
+	return allReaped
+}
+
+func (o *busyStubOwner) retireOrdinaryLeader(t *testing.T, deadline time.Time) bool {
+	t.Helper()
+	sp := o.sp
+	sp.markDead()
+	leader := sp.syscallThread.thread
+	if o.leaderFD < 0 {
+		leader.kill()
+		if err := waitOwnedBusyStub(int(leader.tid), deadline); err != nil {
+			t.Errorf("reap test syscall leader %d: %v", leader.tid, err)
+			return false
+		}
+		return true
+	}
+	if err := unix.PidfdSendSignal(o.leaderFD, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+		t.Errorf("kill test syscall leader: %v", err)
+		return false
+	}
+	if err := waitFallbackWorkerExit(o.leaderFD, deadline); err != nil {
+		t.Errorf("wait for test syscall leader %d: %v", leader.tid, err)
+		return false
+	}
+	if err := waitBusyStubPidfd(o.leaderFD, unix.WEXITED|unix.WNOHANG); err != nil && !errors.Is(err, unix.ECHILD) {
+		t.Errorf("reap test syscall leader %d: %v", leader.tid, err)
+		return false
+	}
+	return true
+}
+
+// checkProcessGroupRetired requires a direct createStub fixture and a reaped
+// leader. setsid isolates its workers, which this test subreaper adopts.
+func (o *busyStubOwner) checkProcessGroupRetired(t *testing.T) {
+	t.Helper()
+	pgid := o.sp.syscallThread.thread.tid
+	deadline := time.Now().Add(fallbackRetirementTimeout)
+	if o.reapedWorker == nil {
+		o.reapedWorker = make(map[int]struct{})
+	}
+	for {
+		var info linux.SignalInfo
+		_, _, errno := unix.Syscall6(unix.SYS_WAITID, unix.P_PGID, uintptr(pgid),
+			uintptr(unsafe.Pointer(&info)), unix.WEXITED|unix.WNOHANG|unix.WNOWAIT|unix.WALL, 0, 0)
+		switch {
+		case errno == unix.ECHILD:
+			return
+		case errno == unix.EINTR && time.Now().Before(deadline):
+			continue
+		case errno != 0:
+			t.Fatalf("observe test stub group %d: %v", pgid, errno)
+		}
+		pid := int(info.PID())
+		if pid == 0 {
+			t.Fatalf("test stub group %d still has a live member", pgid)
+		}
+		switch info.Code {
+		case linux.CLD_EXITED, linux.CLD_KILLED, linux.CLD_DUMPED:
+		default:
+			t.Fatalf("test stub group %d member %d has nonterminal wait code %d", pgid, pid, info.Code)
+		}
+		if err := waitOwnedBusyStub(pid, deadline); err != nil {
+			t.Fatalf("reap terminal test stub group %d member %d: %v", pgid, pid, err)
+		}
+		o.reapedWorker[pid] = struct{}{}
+	}
+}
+
+func waitOwnedBusyStub(tid int, deadline time.Time) error {
+	for {
+		var info unix.Siginfo
+		err := unix.Waitid(unix.P_PID, tid, &info, unix.WALL|unix.WEXITED|unix.WNOHANG, nil)
+		switch {
+		case err != nil && err != unix.EINTR:
+			return err
+		case info.Signo != 0:
+			return nil
+		case !time.Now().Before(deadline):
+			return unix.ETIMEDOUT
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func waitBusyStubPidfd(fd int, options int) error {
+	for {
+		var info unix.Siginfo
+		if err := unix.Waitid(linux.P_PIDFD, fd, &info, options, nil); err != unix.EINTR {
+			return err
+		}
+	}
+}
+
+// checkSeccompNotifyBusyUnmap maps a page of the platform memory file into the
+// stub address space and unmaps it. Both calls go through the syscall thread.
+// It fails if the host unmapping isn't done once Unmap returns.
+func checkSeccompNotifyBusyUnmap(t *testing.T, s *Systrap, o *busyStubOwner) {
+	t.Helper()
+	as := o.sp
 	fr, err := s.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
 	if err != nil {
-		return fmt.Errorf("allocate: %w", err)
+		t.Fatalf("allocate: %v", err)
 	}
-	defer s.memoryFile.DecRef(fr)
-	if err := as.MapFile(mapAddr, s.memoryFile, fr, hostarch.ReadWrite, false); err != nil {
-		return fmt.Errorf("MapFile: %w", err)
+	unmapped := false
+	defer func() {
+		if unmapped || o.retire(t) {
+			s.memoryFile.DecRef(fr)
+		}
+	}()
+	if err := as.MapFile(seccompNotifyBusyMapAddr, s.memoryFile, fr, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("MapFile: %v", err)
 	}
-	as.Unmap(mapAddr, uint64(hostarch.PageSize))
-	return nil
+	if got, ok := stubMappedRange(t, as, uintptr(seccompNotifyBusyMapAddr), hostarch.PageSize); !ok || got != fr {
+		t.Fatalf("the stub maps %v at %#x, want %v", got, seccompNotifyBusyMapAddr, fr)
+	}
+
+	as.Unmap(seccompNotifyBusyMapAddr, uint64(hostarch.PageSize))
+	if _, ok := stubMappedRange(t, as, uintptr(seccompNotifyBusyMapAddr), hostarch.PageSize); ok {
+		t.Fatalf("the stub still maps %#x after Unmap returned", seccompNotifyBusyMapAddr)
+	}
+	unmapped = true
 }
 
 // switchToUserCode maps testutil.UserCode into the stub address space and
 // switches into it once. The guest executes getpid and traps into the Sentry.
-func switchToUserCode(s *Systrap, as platform.AddressSpace) error {
+func switchToUserCode(t *testing.T, s *Systrap, owner *busyStubOwner) (retErr error) {
+	t.Helper()
+	as := owner.sp
 	fr, err := s.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
 	if err != nil {
 		return fmt.Errorf("allocate user code: %w", err)
 	}
+	mapAttempted := false
+	defer func() {
+		if mapAttempted {
+			_, err := as.syscall(unix.SYS_MUNMAP,
+				arch.SyscallArgument{Value: uintptr(userCodeAddr)},
+				arch.SyscallArgument{Value: uintptr(fr.Length())})
+			if err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("unmap user code: %w", err))
+				if !owner.retire(t) {
+					return
+				}
+			}
+		}
+		s.memoryFile.DecRef(fr)
+	}()
 	bs, err := s.memoryFile.MapInternal(fr, hostarch.Write)
 	if err != nil {
 		return fmt.Errorf("map user code: %w", err)
@@ -277,10 +517,10 @@ func switchToUserCode(s *Systrap, as platform.AddressSpace) error {
 	if _, err := safemem.CopySeq(bs, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(testutil.UserCode))); err != nil {
 		return fmt.Errorf("write user code: %w", err)
 	}
+	mapAttempted = true
 	if err := as.MapFile(userCodeAddr, s.memoryFile, fr, hostarch.AccessType{Read: true, Execute: true}, false); err != nil {
 		return fmt.Errorf("map user code into the stub: %w", err)
 	}
-
 	ac := arch.New(arch.Host)
 	ac.SetIP(uintptr(userCodeAddr))
 	pctx := s.NewContext(pkgcontext.Background()).(*platformContext)
@@ -294,15 +534,15 @@ func switchToUserCode(s *Systrap, as platform.AddressSpace) error {
 	return nil
 }
 
-// TestSeccompNotifyEBUSYFallsBackToFutexLoop runs
+// TestSeccompNotifyEBUSYFallsBackToPtrace runs
 // TestSeccompNotifyEBUSYChild in a separate process, because seccomp filters
 // can't be removed from a process once installed.
-func TestSeccompNotifyEBUSYFallsBackToFutexLoop(t *testing.T) {
+func TestSeccompNotifyEBUSYFallsBackToPtrace(t *testing.T) {
 	if os.Getenv(seccompNotifyBusyChildEnv) != "" {
 		t.Skip("running inside the seccomp-notify busy child process")
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v", "-test.timeout=30s")
 	cmd.Env = append(os.Environ(), seccompNotifyBusyChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	if bytes.Contains(out, []byte("--- SKIP: TestSeccompNotifyEBUSYChild")) {
@@ -316,19 +556,23 @@ func TestSeccompNotifyEBUSYFallsBackToFutexLoop(t *testing.T) {
 	}
 }
 
-// TestSeccompNotifyEBUSYChild verifies that systrap falls back to the futex
-// loop of the stub threads when the filter chain of the host process already
-// has a seccomp listener, so that the kernel refuses the listener of a stub
-// thread with EBUSY. It also verifies that a stub process created after the
-// last listener FD of the chain closes installs a seccomp-notify listener
-// again.
+// TestSeccompNotifyEBUSYChild verifies that the stub threads of guest address
+// spaces get their system calls injected with ptrace when the filter chain of
+// the host process already has a seccomp listener, so that the kernel refuses
+// the listener of a stub thread with EBUSY. It also verifies that a stub
+// process created after the last listener FD of the chain closes installs a
+// seccomp-notify listener again.
 func TestSeccompNotifyEBUSYChild(t *testing.T) {
 	if os.Getenv(seccompNotifyBusyChildEnv) == "" {
-		t.Skip("runs only as a child of TestSeccompNotifyEBUSYFallsBackToFutexLoop")
+		t.Skip("runs only as a child of TestSeccompNotifyEBUSYFallsBackToPtrace")
 	}
 	// A seccomp filter belongs to the thread that installs it, and the stub
 	// processes are created on the thread of this goroutine.
 	runtime.LockOSThread()
+	// Keep orphaned workers waitable by this test independently of pidfds.
+	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+		t.Fatalf("prctl(PR_SET_CHILD_SUBREAPER): %v", err)
+	}
 
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		t.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
@@ -339,7 +583,18 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 	case 0:
 		// The kernel allows one listener per filter chain, so the chain now
 		// refuses a second listener.
-		if _, secondErrno := installAllowAllListener(); secondErrno != unix.EBUSY {
+		t.Cleanup(func() {
+			if ownListener {
+				if err := unix.Close(int(listener)); err != nil {
+					t.Errorf("close inherited test listener: %v", err)
+				}
+			}
+		})
+		second, secondErrno := installAllowAllListener()
+		if secondErrno == 0 {
+			t.Cleanup(func() { _ = unix.Close(int(second)) })
+		}
+		if secondErrno != unix.EBUSY {
 			t.Fatalf("second seccomp listener: got %v, want %v", secondErrno, unix.EBUSY)
 		}
 	case unix.EBUSY:
@@ -354,16 +609,17 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 
 	s, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true})
 	if err != nil {
-		t.Skipf("systrap engine unavailable: %v", err)
+		t.Fatalf("failed to create Systrap platform: %v", err)
 	}
 	if !seccompNotifyIsSupported {
-		t.Skip("host kernel does not advertise seccomp-notify support")
+		t.Fatal("seccompNotifyIsSupported = false, want true: the filter chain returned EBUSY for a seccomp listener")
 	}
 	if seccompNotifyBusyLogged.Load() {
 		t.Fatal("seccompNotifyBusyLogged is set before any subprocess is created")
 	}
 
 	var spaces [2]*subprocess
+	var owners [2]*busyStubOwner
 	for i := range spaces {
 		as, err := s.NewAddressSpace(platform.AddressSpaceOptions{})
 		if err != nil {
@@ -371,28 +627,200 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		}
 		sp := as.(*subprocess)
 		spaces[i] = sp
+		owners[i] = ownBusyStub(t, sp)
+		owners[i].observe(t)
 		if got := sp.syscallThread.seccompNotify.Load(); got != -1 {
 			t.Fatalf("address space %d: syscallThread.seccompNotify = %d, want -1", i, got)
 		}
-		if err := mapAndUnmapPage(s, as); err != nil {
-			t.Fatalf("address space %d: map and unmap a page: %v", i, err)
+		if !sp.syscallThread.ptraceRequests {
+			t.Fatalf("address space %d: syscallThread.ptraceRequests = false, want true", i)
 		}
-		if err := switchToUserCode(s, as); err != nil {
+		checkSeccompNotifyBusyUnmap(t, s, owners[i])
+		if err := switchToUserCode(t, s, owners[i]); err != nil {
 			t.Fatalf("address space %d: guest syscall: %v", i, err)
 		}
 	}
 	if !seccompNotifyBusyLogged.Load() {
-		t.Fatal("seccompNotifyBusyLogged = false, want true: no stub thread hit EBUSY")
+		t.Fatal("seccompNotifyBusyLogged = false, want true: no stub thread fell back to ptrace")
 	}
 	if tgid := spaces[0].syscallThread.thread.tgid; tgid == spaces[1].syscallThread.thread.tgid {
 		t.Errorf("both address spaces use the stub process of TGID %d, want a new stub process per address space", tgid)
 	}
 
+	t.Run("FailedInitialResumeReapsUnpublishedLeader", func(t *testing.T) {
+		runtime.LockOSThread()
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			t.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
+		}
+		leaderFD := -1
+		sp, err := newSubprocess(func() (*thread, error) {
+			leader, err := globalPool.source.createStub()
+			if err != nil {
+				return nil, err
+			}
+			leaderFD, err = unix.PidfdOpen(int(leader.tid), 0)
+			if err == nil {
+				t.Cleanup(func() { _ = unix.Close(leaderFD) })
+				err = installFallbackResumeDenial(leader.tid)
+			}
+			if err != nil {
+				owner := syscallThread{subproc: &subprocess{}, thread: leader, leaderState: fallbackStopped}
+				if retireErr := owner.retireFallbackLeader(time.Now().Add(fallbackRetirementTimeout)); retireErr != nil {
+					terminateUnsafeFallback(errors.Join(err, retireErr))
+				}
+				return nil, err
+			}
+			return leader, nil
+		}, s.memoryFile, true, true)
+		if sp != nil {
+			ownBusyStub(t, sp)
+		}
+		if leaderFD < 0 {
+			t.Fatalf("did not create a leader: %v", err)
+		}
+		if sp != nil || !errors.Is(err, errDeadSubprocess) {
+			t.Fatalf("NewAddressSpace with denied initial SIGCONT: got (%p, %v), want (nil, %v)", sp, err, errDeadSubprocess)
+		}
+		checkFallbackProcessesExited(t, leaderFD, nil)
+		checkLeaderReaped(t, leaderFD)
+	})
+
+	t.Run("DeniedCloneResumeRetiresWithoutStartingClone", func(t *testing.T) {
+		runtime.LockOSThread()
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			t.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
+		}
+		as, err := s.NewAddressSpace(platform.AddressSpaceOptions{})
+		if err != nil {
+			t.Fatalf("NewAddressSpace: %v", err)
+		}
+		sp := as.(*subprocess)
+		owner := ownBusyStub(t, sp)
+		owner.observe(t)
+		if !sp.syscallThread.ptraceRequests {
+			t.Fatal("sysmsg leader did not select the EBUSY fallback")
+		}
+		denyFallbackCloneContinue(t, sp.syscallThread.thread.tid)
+		got := runBusyWorkerRequest(sp)
+		if got.thread != nil || !errors.Is(got.err, unix.EPERM) {
+			t.Fatalf("clone despite denied initial PTRACE_CONT: got (%v, %v), want (nil, %v)", got.thread, got.err, unix.EPERM)
+		}
+		checkFallbackProcessesExited(t, owner.leaderFD, owner.workers)
+		checkFallbackLeaderReaped(t, owner)
+	})
+
+	// Fork on the thread with the busy listener chain so the stub inherits it.
+	// Install the pidfd fault separately on the subtest thread.
+	pidfdFailureStub, err := newSubprocess(createStub, s.memoryFile, true, true)
+	if err != nil {
+		t.Fatalf("create isolated fallback stub: %v", err)
+	}
+	pidfdFailureOwner := ownBusyStub(t, pidfdFailureStub)
+	t.Run("WorkerPidfdFailureRetiresBeforeReturning", func(t *testing.T) {
+		runtime.LockOSThread()
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			t.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
+		}
+		sp, owner := pidfdFailureStub, pidfdFailureOwner
+		owner.observe(t)
+		if !sp.syscallThread.ptraceRequests {
+			t.Fatal("sysmsg leader did not select the EBUSY fallback")
+		}
+		var sd linux.SeccompData
+		prog := [...]linux.BPFInstruction{
+			{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: uint32(unsafe.Offsetof(sd.Nr))},
+			{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: unix.SYS_PIDFD_OPEN, JumpIfFalse: 1},
+			{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ERRNO) | uint32(unix.EMFILE)},
+			{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ALLOW)},
+		}
+		installBusyFaultFilter(t, "worker pidfd_open", prog[:])
+		got := runBusyWorkerRequest(sp)
+		if got.thread != nil || !errors.Is(got.err, unix.EMFILE) {
+			t.Fatalf("worker after denied pidfd_open: got (%v, %v), want (nil, %v)", got.thread, got.err, unix.EMFILE)
+		}
+		checkFallbackProcessesExited(t, owner.leaderFD, owner.workers)
+		checkFallbackLeaderReaped(t, owner)
+		owner.checkProcessGroupRetired(t)
+	})
+
+	t.Run("InitialOrdinaryWorkerFailureRetiresSharedVM", func(t *testing.T) {
+		runtime.LockOSThread()
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			t.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
+		}
+		var sd linux.SeccompData
+		args := uint32(unsafe.Offsetof(sd.Args))
+		privateStack := uint64(stubSysmsgStack + sysmsg.PerThreadMemSize + sysmsg.PerThreadPrivateStackOffset)
+		prog := [...]linux.BPFInstruction{
+			{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: uint32(unsafe.Offsetof(sd.Nr))},
+			{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: unix.SYS_MMAP, JumpIfFalse: 5},
+			{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: args},
+			{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: uint32(privateStack), JumpIfFalse: 3},
+			{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: args + 4},
+			{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: uint32(privateStack >> 32), JumpIfFalse: 1},
+			{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ERRNO) | uint32(unix.ENOMEM)},
+			{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ALLOW)},
+		}
+		installBusyFaultFilter(t, "initial ordinary worker private mmap", prog[:])
+		sp, err := newSubprocess(createStub, s.memoryFile, false, true)
+		if err != nil {
+			t.Fatalf("create isolated ordinary stub: %v", err)
+		}
+		owner := ownBusyStub(t, sp)
+		owner.leaderFD, err = unix.PidfdOpen(int(sp.syscallThread.thread.tid), 0)
+		if err != nil {
+			t.Fatalf("open ordinary leader pidfd: %v", err)
+		}
+		// Run the constructor's initial-worker step without its outer abort
+		// defer, so only worker rollback can establish leader retirement.
+		if worker, err := sp.runPtraceSyscallRequest(requestInitialThread{}); worker != nil || !errors.Is(err, unix.ENOMEM) {
+			t.Fatalf("initial worker after denied private mmap: got (%v, %v), want (nil, %v)", worker, err, unix.ENOMEM)
+		}
+		checkLeaderReaped(t, owner.leaderFD)
+		owner.leaderRetired = true
+		owner.checkProcessGroupRetired(t)
+	})
+
+	t.Run("WorkerStackRollback", func(t *testing.T) {
+		if maxSysmsgThreads < 2 {
+			t.Skipf("maxSysmsgThreads is %d, want at least 2", maxSysmsgThreads)
+		}
+		for _, tc := range []struct {
+			name        string
+			wantErr     unix.Errno
+			start       func(*testing.T, *subprocess) error
+			holdContext bool
+		}{
+			{"PrivateStackAllocation", unix.ENOMEM, func(t *testing.T, sp *subprocess) error {
+				limitStubAddressSpace(t, sp, uint64(sysmsg.PerThreadSharedStackSize))
+				return sp.createSysmsgThread()
+			}, true},
+			{"LeaderRearmAfterWorkerSetup", unix.EPERM, func(t *testing.T, sp *subprocess) error {
+				denyFallbackResume(t, sp.syscallThread.thread.tid)
+				res := runBusyWorkerRequest(sp)
+				if res.thread != nil {
+					t.Fatal("published a worker after leader rearm was denied")
+				}
+				return res.err
+			}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runtime.LockOSThread()
+				if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+					t.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
+				}
+				checkBusyWorkerStackRollback(t, tc.start, tc.wantErr, tc.holdContext)
+			})
+		}
+	})
+
 	// Closing the last reference to the listener FD detaches the notifier,
 	// so the kernel accepts a listener again and a fresh stub process
-	// installs one instead of falling back to the futex loop.
+	// installs one instead of getting its system calls injected with ptrace.
 	var recovered *subprocess
+	var recoveryOwner *busyStubOwner
 	if ownListener {
+		ownListener = false
 		if err := unix.Close(int(listener)); err != nil {
 			t.Fatalf("close the seccomp listener: %v", err)
 		}
@@ -401,23 +829,42 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 			t.Fatalf("address space after the listener release: NewAddressSpace: %v", err)
 		}
 		recovered = as.(*subprocess)
+		recoveryOwner = ownBusyStub(t, recovered)
+		recoveryOwner.observe(t)
 		if got := recovered.syscallThread.seccompNotify.Load(); got < 0 {
 			t.Fatalf("address space after the listener release: syscallThread.seccompNotify = %d, want >= 0", got)
+		}
+		if recovered.syscallThread.ptraceRequests {
+			t.Fatalf("address space after the listener release: syscallThread.ptraceRequests = true, want false")
 		}
 		for _, sp := range spaces {
 			if tgid := recovered.syscallThread.thread.tgid; tgid == sp.syscallThread.thread.tgid {
 				t.Errorf("address space after the listener release reuses the stub process of TGID %d, want a new stub process", tgid)
 			}
 		}
-		if err := mapAndUnmapPage(s, as); err != nil {
-			t.Fatalf("address space after the listener release: map and unmap a page: %v", err)
-		}
-		if err := switchToUserCode(s, as); err != nil {
+		checkSeccompNotifyBusyUnmap(t, s, recoveryOwner)
+		if err := switchToUserCode(t, s, recoveryOwner); err != nil {
 			t.Fatalf("address space after the listener release: guest syscall: %v", err)
 		}
 	} else {
 		t.Log("the filter chain listener is not owned by this process; listener recovery is not verified")
 	}
+	t.Run("ExitEventIsReaped", func(t *testing.T) {
+		sp := spaces[0]
+		if _, err := sp.syscall(unix.SYS_EXIT, arch.SyscallArgument{Value: 0}); !errors.Is(err, errDeadSubprocess) {
+			t.Fatalf("injected exit: got %v, want %v", err, errDeadSubprocess)
+		}
+		checkFallbackProcessesExited(t, owners[0].leaderFD, owners[0].workers)
+		checkFallbackLeaderReaped(t, owners[0])
+	})
+
+	// The seccomp filter is per OS thread, so install it on the same
+	// thread that will call Unmap rather than from a subtest goroutine.
+	sp := spaces[1]
+	denyFallbackResume(t, sp.syscallThread.thread.tid)
+	sp.Unmap(seccompNotifyBusyMapAddr, uint64(hostarch.PageSize))
+	checkFallbackProcessesExited(t, owners[1].leaderFD, owners[1].workers)
+	checkFallbackLeaderReaped(t, owners[1])
 	wantOwned := 0
 	for _, sp := range spaces {
 		if sp.syscallThread.seccompNotify.Load() >= 0 {
@@ -427,11 +874,16 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 	if recovered != nil && recovered.syscallThread.seccompNotify.Load() >= 0 {
 		wantOwned++
 	}
-	for _, sp := range spaces {
-		sp.Release()
+	for _, owner := range owners {
+		if owner.retire(t) {
+			owner.sp.Release()
+			owner.released = true
+		}
 	}
 	if recovered != nil {
 		recovered.Release()
+		recoveryOwner.released = true
+		recoveryOwner.pooled = !recovered.dead.Load()
 	}
 
 	seccompNotifyFDs.mu.Lock()
@@ -440,4 +892,289 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 	if owned != wantOwned {
 		t.Errorf("seccomp listener FDs with an owner: got %d, want %d", owned, wantOwned)
 	}
+}
+
+func runBusyWorkerRequest(sp *subprocess) sysmsgStartResult {
+	req := requestThread{result: make(chan sysmsgStartResult, 1)}
+	sp.aliveMu.Lock()
+	defer sp.aliveMu.Unlock()
+	sp.handlePtraceSyscallRequest(req)
+	return <-req.result
+}
+
+func checkBusyWorkerStackRollback(t *testing.T, start func(*testing.T, *subprocess) error, wantErr error, holdContext bool) {
+	t.Helper()
+	mf, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("create memory file: %v", err)
+	}
+	var owner *busyStubOwner
+	t.Cleanup(func() {
+		if owner == nil || owner.retired {
+			mf.Destroy()
+		}
+	})
+	sp, err := newSubprocess(globalPool.source.createStub, mf, true, true)
+	if err != nil {
+		t.Fatalf("create fresh fallback address space: %v", err)
+	}
+	owner = ownBusyStub(t, sp)
+	owner.observe(t)
+	if !sp.syscallThread.ptraceRequests || sp.memoryFile != mf {
+		t.Fatal("stack rollback requires a fresh fallback address space")
+	}
+	var c *platformContext
+	var held []busySentryRegion
+	if holdContext {
+		c = &platformContext{}
+		if err := sp.activateContext(c); err != nil {
+			t.Fatalf("activate shared context: %v", err)
+		}
+		t.Cleanup(c.Release)
+		held = []busySentryRegion{
+			{sp.syscallThread.sentryAddr, sp.syscallThread.stackRange},
+			{sp.contextQueueAddr(), sp.contextQueueRange},
+			{sp.threadContextRegion, sp.threadContextRange},
+		}
+		sp.sysmsgThreadsMu.RLock()
+		for _, worker := range sp.sysmsgThreads {
+			held = append(held, busySentryRegion{worker.sentryStackAddr, worker.stackRange})
+		}
+		sp.sysmsgThreadsMu.RUnlock()
+	}
+	expected := nextBusyWorkerStack(t, sp)
+	if err := start(t, sp); !errors.Is(err, wantErr) {
+		t.Fatalf("start worker: got %v, want %v", err, wantErr)
+	}
+	checkFallbackProcessesExited(t, owner.leaderFD, owner.workers)
+	checkFallbackLeaderReaped(t, owner)
+
+	sp.sysmsgThreadsMu.RLock()
+	published := len(sp.sysmsgThreads)
+	sp.sysmsgThreadsMu.RUnlock()
+	if published != 1 {
+		t.Errorf("published workers after failed growth: got %d, want original worker only", published)
+	}
+	if !isFreed(mf, expected) {
+		t.Errorf("failed worker still owns memory-file range %v", expected)
+	}
+	checkNoBusyWorkerSentryMapping(t, mf, expected)
+	if c == nil {
+		return
+	}
+	sp.Release()
+	owner.released = true
+	checkBusySentryRegions(t, mf, held, true)
+	if err := sp.PullFullState(c, arch.New(arch.Host)); err != nil {
+		t.Fatalf("read shared context after address-space release: %v", err)
+	}
+	c.Release()
+	checkBusySentryRegions(t, mf, held, false)
+}
+
+func nextBusyWorkerStack(t *testing.T, sp *subprocess) memmap.FileRange {
+	t.Helper()
+	mf := sp.memoryFile
+	size := uint64(sysmsg.PerThreadSharedStackSize)
+	anchor, err := mf.Allocate(size, pgalloc.AllocOpts{Kind: usage.System, Dir: pgalloc.TopDown})
+	if err != nil {
+		t.Fatalf("allocate stack boundary: %v", err)
+	}
+	t.Cleanup(func() { mf.DecRef(anchor) })
+	var initial memmap.FileRange
+	sp.sysmsgThreadsMu.RLock()
+	n := len(sp.sysmsgThreads)
+	for _, worker := range sp.sysmsgThreads {
+		initial = worker.stackRange
+	}
+	sp.sysmsgThreadsMu.RUnlock()
+	if n != 1 || anchor.Start < size {
+		t.Fatalf("cannot bound next stack allocation: workers=%d, anchor=%v", n, anchor)
+	}
+
+	// In this fresh file, all existing allocations occupy a contiguous
+	// top-down suffix. The held anchor makes the next stack fall below it.
+	end := anchor.End
+	for _, region := range [...]memmap.FileRange{initial, sp.threadContextRange, sp.contextQueueRange, sp.syscallThread.stackRange} {
+		if region.Start != end {
+			t.Fatalf("noncontiguous fresh stack fixture: next region %v, want start %#x", region, end)
+		}
+		end = region.End
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(mf.FD()), &stat); err != nil {
+		t.Fatalf("stat fresh stack fixture: %v", err)
+	}
+	if end != uint64(stat.Size) {
+		t.Fatalf("top of fresh stack fixture: got %#x, want file size %#x", end, stat.Size)
+	}
+	return memmap.FileRange{Start: anchor.Start - size, End: anchor.Start}
+}
+
+type busySentryRegion struct {
+	addr uintptr
+	fr   memmap.FileRange
+}
+
+func busySentryRegions(t *testing.T, mf *pgalloc.MemoryFile) []busySentryRegion {
+	t.Helper()
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(mf.FD()), &stat); err != nil {
+		t.Fatalf("stat worker backing: %v", err)
+	}
+	maps, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		t.Fatalf("read Sentry mappings: %v", err)
+	}
+	var regions []busySentryRegion
+	for line := range strings.SplitSeq(string(maps), "\n") {
+		var start, end, offset, inode uint64
+		var perms, dev string
+		if _, err := fmt.Sscanf(line, "%x-%x %s %x %s %d", &start, &end, &perms, &offset, &dev, &inode); err != nil {
+			continue
+		}
+		length := end - start
+		if inode == stat.Ino && strings.Contains(line, "/memfd:systrap-memory") && !(offset == 0 && length == uint64(stat.Size)) {
+			regions = append(regions, busySentryRegion{uintptr(start), memmap.FileRange{Start: offset, End: offset + length}})
+		}
+	}
+	return regions
+}
+
+func checkNoBusyWorkerSentryMapping(t *testing.T, mf *pgalloc.MemoryFile, fr memmap.FileRange) {
+	t.Helper()
+	for _, region := range busySentryRegions(t, mf) {
+		if region.fr.Start < fr.End && fr.Start < region.fr.End {
+			t.Errorf("failed worker left Sentry mapping at %#x for %v", region.addr, fr)
+		}
+	}
+}
+
+func checkBusySentryRegions(t *testing.T, mf *pgalloc.MemoryFile, published []busySentryRegion, retained bool) {
+	t.Helper()
+	regions := busySentryRegions(t, mf)
+	for _, want := range published {
+		mapped := false
+		for _, region := range regions {
+			if !retained {
+				wantEnd := want.addr + uintptr(want.fr.End-want.fr.Start)
+				regionEnd := region.addr + uintptr(region.fr.End-region.fr.Start)
+				if region.addr < wantEnd && want.addr < regionEnd {
+					mapped = true
+					break
+				}
+				continue
+			}
+			if region.addr <= want.addr && region.fr.End >= want.fr.End &&
+				region.fr.Start+uint64(want.addr-region.addr) == want.fr.Start {
+				mapped = true
+				break
+			}
+		}
+		if mapped != retained {
+			t.Fatalf("Sentry region at %#x for %v mapped: got %t, want %t", want.addr, want.fr, mapped, retained)
+		}
+		if held := !isFreed(mf, want.fr); held != retained {
+			t.Errorf("backing reference for %v held: got %t, want %t", want.fr, held, retained)
+		}
+	}
+}
+
+func checkFallbackProcessesExited(t *testing.T, leaderFD int, workers []int) {
+	t.Helper()
+	fds := make([]unix.PollFd, 1, len(workers)+1)
+	fds[0] = unix.PollFd{Fd: int32(leaderFD), Events: unix.POLLIN}
+	for _, fd := range workers {
+		fds = append(fds, unix.PollFd{Fd: int32(fd), Events: unix.POLLIN})
+	}
+	var timeout unix.Timespec
+	var err error
+	for {
+		_, err = unix.Ppoll(fds, &timeout, nil)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatalf("poll test pidfds: %v", err)
+	}
+	for _, fd := range fds {
+		if fd.Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
+			t.Errorf("stub process with pidfd %d can still use the VM: poll events %#x", fd.Fd, fd.Revents)
+		}
+	}
+}
+
+func checkFallbackLeaderReaped(t *testing.T, o *busyStubOwner) {
+	t.Helper()
+	checkLeaderReaped(t, o.leaderFD)
+	if !o.sp.dead.Load() {
+		t.Fatal("address space remains alive after losing its syscall leader")
+	}
+}
+
+func checkLeaderReaped(t *testing.T, fd int) {
+	t.Helper()
+	if err := waitBusyStubPidfd(fd, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT); err != unix.ECHILD {
+		t.Fatalf("waitid on syscall leader pidfd %d: got %v, want ECHILD", fd, err)
+	}
+}
+
+// denyFallbackResume lets ptrace detach complete but rejects its following
+// SIGCONT. Other operations, including SIGKILL and waits, still reach Linux.
+func denyFallbackResume(t *testing.T, tid int32) {
+	t.Helper()
+	if err := installFallbackResumeDenial(tid); err != nil {
+		t.Fatalf("install syscall leader SIGCONT filter: %v", err)
+	}
+}
+
+func installFallbackResumeDenial(tid int32) error {
+	var sd linux.SeccompData
+	args := uint32(unsafe.Offsetof(sd.Args))
+	prog := [...]linux.BPFInstruction{
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: uint32(unsafe.Offsetof(sd.Nr))},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: unix.SYS_TGKILL, JumpIfFalse: 7},
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: args},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: uint32(tid), JumpIfFalse: 5},
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: args + 8},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: uint32(tid), JumpIfFalse: 3},
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: args + 16},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: uint32(unix.SIGCONT), JumpIfFalse: 1},
+		{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ERRNO) | uint32(unix.EPERM)},
+		{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ALLOW)},
+	}
+	return applyBusyFaultFilter(prog[:])
+}
+
+func denyFallbackCloneContinue(t *testing.T, tid int32) {
+	t.Helper()
+	var sd linux.SeccompData
+	args := uint32(unsafe.Offsetof(sd.Args))
+	prog := [...]linux.BPFInstruction{
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: uint32(unsafe.Offsetof(sd.Nr))},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: unix.SYS_PTRACE, JumpIfFalse: 5},
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: args},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: unix.PTRACE_CONT, JumpIfFalse: 3},
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: args + 8},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: uint32(tid), JumpIfFalse: 1},
+		{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ERRNO) | uint32(unix.EPERM)},
+		{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ALLOW)},
+	}
+	installBusyFaultFilter(t, "sysmsg clone PTRACE_CONT", prog[:])
+}
+
+func installBusyFaultFilter(t *testing.T, operation string, prog []linux.BPFInstruction) {
+	t.Helper()
+	if err := applyBusyFaultFilter(prog); err != nil {
+		t.Fatalf("install %s filter: %v", operation, err)
+	}
+}
+
+func applyBusyFaultFilter(prog []linux.BPFInstruction) error {
+	fprog := linux.SockFprog{Len: uint16(len(prog)), Filter: &prog[0]}
+	if _, _, errno := unix.Syscall(seccomp.SYS_SECCOMP, uintptr(linux.SECCOMP_SET_MODE_FILTER), 0, uintptr(unsafe.Pointer(&fprog))); errno != 0 {
+		return errno
+	}
+	return nil
 }

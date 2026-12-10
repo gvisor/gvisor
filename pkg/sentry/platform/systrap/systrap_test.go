@@ -306,8 +306,9 @@ func waitForRequestHandler(s *subprocess) {
 	defer s.syscallThreadMu.Unlock() // Must be in a `defer` to please SA2001.
 }
 
-// newSubprocessWithLimitedStub returns the subprocess of a new address space
-// whose stub can map only `room` more bytes.
+// newSubprocessWithLimitedStub creates a fresh ordinary stub (without
+// seccomp notification) for a new subprocess and caps its later map growth
+// so that the stub can map only `room` more bytes.
 // New stub threads are cloned from the syscall thread and copy its limit,
 // so each later sysmsg thread setup fails at the first stub `mmap`.
 func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
@@ -316,12 +317,15 @@ func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
 	if err != nil {
 		t.Fatalf("cannot create the Systrap platform: %v", err)
 	}
-	as, err := p.NewAddressSpace(platform.AddressSpaceOptions{})
+	// The fixture needs capacity for the initial worker and a growth attempt.
+	if maxSysmsgThreads < 2 {
+		t.Skipf("maxSysmsgThreads is %d, want at least 2", maxSysmsgThreads)
+	}
+	s, err := newSubprocess(globalPool.source.createStub, p.memoryFile, false /* seccompNotify */, true /* disablePatching */)
 	if err != nil {
 		t.Fatalf("cannot create the address space: %v", err)
 	}
-	s := as.(*subprocess)
-	t.Cleanup(as.Release)
+	t.Cleanup(s.Release)
 	// This cleanup runs before the release, so that the stub does not return
 	// to globalPool with its address space limit. The request handler panics
 	// if the stub dies before it detaches.
@@ -329,12 +333,17 @@ func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
 		waitForRequestHandler(s)
 		s.kill()
 	})
-	// The new subprocess already has one sysmsg thread, so one more thread
-	// setup needs maxSysmsgThreads of at least 2.
-	if maxSysmsgThreads < 2 {
-		t.Skipf("maxSysmsgThreads is %d, want at least 2", maxSysmsgThreads)
+	atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
+	if err := s.createSysmsgThread(); err != nil {
+		t.Fatalf("cannot create the first sysmsg thread: %v", err)
 	}
+	s.numSysmsgThreads++
+	limitStubAddressSpace(t, s, room)
+	return s
+}
 
+func limitStubAddressSpace(t *testing.T, s *subprocess, room uint64) {
+	t.Helper()
 	tid := int(s.syscallThread.thread.tid)
 	statm, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", tid))
 	if err != nil {
@@ -353,7 +362,6 @@ func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
 	if err := unix.Prlimit(tid, unix.RLIMIT_AS, &limit, nil); err != nil {
 		t.Fatalf("cannot set the address space limit of the stub: %v", err)
 	}
-	return s
 }
 
 // stubMappedRange returns the file range that the stub of `s` maps at `addr`,
@@ -409,10 +417,10 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 				t.Fatalf("createSysmsgThread got error %v, want %v", err, unix.ENOMEM)
 			}
 			s.kickSysmsgMu.Lock()
-			outOfUse := s.numSysmsgStacksOutOfUse
+			outOfUse := len(s.strandedSysmsgStacks)
 			s.kickSysmsgMu.Unlock()
 			if outOfUse != 1 {
-				t.Errorf("numSysmsgStacksOutOfUse: got %d, want 1", outOfUse)
+				t.Errorf("strandedSysmsgStacks: got %d, want 1", outOfUse)
 			}
 			if id, ok := s.sysmsgStackPool.Get(); ok && id == stackID {
 				t.Errorf("stack ID %d returned to the pool", id)
@@ -457,7 +465,7 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 			atomic.StoreUint32(&s.contextQueue.numActiveThreads, 1<<15)
 			s.kickSysmsgMu.Lock()
 			s.numSysmsgThreads = threadsInUse
-			s.numSysmsgStacksOutOfUse = tc.outOfUse
+			s.strandedSysmsgStacks = make([]*sysmsgThread, tc.outOfUse)
 			s.kickSysmsgMu.Unlock()
 
 			if !s.kickSysmsgThread() {
@@ -466,8 +474,8 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 
 			s.kickSysmsgMu.Lock()
 			defer s.kickSysmsgMu.Unlock()
-			if s.numSysmsgStacksOutOfUse != tc.wantOutOfUse {
-				t.Errorf("numSysmsgStacksOutOfUse: got %d, want %d", s.numSysmsgStacksOutOfUse, tc.wantOutOfUse)
+			if len(s.strandedSysmsgStacks) != tc.wantOutOfUse {
+				t.Errorf("strandedSysmsgStacks: got %d, want %d", len(s.strandedSysmsgStacks), tc.wantOutOfUse)
 			}
 		})
 	}

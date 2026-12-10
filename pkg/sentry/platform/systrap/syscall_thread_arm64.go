@@ -18,12 +18,8 @@
 package systrap
 
 import (
-	"fmt"
-	"runtime"
-
-	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
@@ -32,14 +28,10 @@ import (
 // is only known at runtime on arm64.
 var syscallStubMessageOffset = uintptr(hostarch.PageSize)
 
-func (t *syscallThread) detach() {
-	p := t.thread
+const syscallCompletionTrapCode = linux.TRAP_BRKPT
 
-	// The syscall thread can't handle any signals and doesn't expect to
-	// receive anything.
-	t.maskAllSignalsAttached()
-
-	regs := p.initRegs
+func (t *syscallThread) idleLoopRegs() arch.Registers {
+	regs := t.thread.initRegs
 	regs.Sp = 0
 	regs.Regs[12] = uint64(t.stubAddr)
 	regs.Regs[13] = uint64(t.sentryMessage.state + 1)
@@ -51,18 +43,5 @@ func (t *syscallThread) detach() {
 	}
 	// Skip the syscall instruction.
 	regs.Pc += arch.SyscallWidth
-	if err := p.setRegs(&regs); err != nil {
-		panic(fmt.Sprintf("ptrace set regs failed: %v", err))
-	}
-	p.detach()
-	if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(p.tgid), uintptr(p.tid), uintptr(unix.SIGCONT)); e != 0 {
-		panic(fmt.Sprintf("tkill failed: %v", e))
-	}
-	runtime.UnlockOSThread()
-
-	if t.seccompNotify.Load() >= 0 {
-		if err := t.waitForSeccompNotify(); err != nil {
-			panic(fmt.Sprintf("%s", err))
-		}
-	}
+	return regs
 }

@@ -35,14 +35,15 @@ func (t *syscallThread) initRequestReplyAddresses(sentryStackAddr uintptr) {
 	t.stubMessage = stubMessage
 }
 
-// maskAllSignals blocks all signals.
-func (t *syscallThread) maskAllSignalsAttached() {
+// maskAllSignalsAttached blocks all signals.
+func (t *syscallThread) maskAllSignalsAttached() error {
 	p := t.thread
 
 	mask := ^uint64(0)
 	if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, linux.PTRACE_SETSIGMASK, uintptr(p.tid), 8, uintptr(unsafe.Pointer(&mask)), 0, 0); errno != 0 {
-		panic(fmt.Sprintf("unable to setmask: %v", errno))
+		return fmt.Errorf("unable to setmask: %w", errno)
 	}
+	return nil
 }
 
 // unmaskAllSignals unblocks all signals.
