@@ -31,6 +31,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/state"
@@ -39,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -77,9 +79,9 @@ func TestNICMTULimitsSurviveMove(t *testing.T) {
 	if err := src.CreateNICWithOptions(nicID, ep, stack.NICOptions{MinMTU: 1000, MaxMTU: 2000}); err != nil {
 		t.Fatalf("CreateNICWithOptions(%d, _, _) = %v", nicID, err)
 	}
-	id, err := src.SetNICStack(nicID, dst)
+	id, err := src.SetNICStack(nicID, dst, "")
 	if err != nil {
-		t.Fatalf("SetNICStack(%d, _) = %v", nicID, err)
+		t.Fatalf("SetNICStack(%d, _, \"\") = %v", nicID, err)
 	}
 	for _, test := range []struct {
 		mtu     uint32
@@ -1206,7 +1208,7 @@ func TestDetachWithoutStackLock(t *testing.T) {
 		{
 			name: "SetNICStack",
 			remove: func(s *stack.Stack, id tcpip.NICID) tcpip.Error {
-				_, err := s.SetNICStack(id, stack.New(stack.Options{}))
+				_, err := s.SetNICStack(id, stack.New(stack.Options{}), "")
 				return err
 			},
 			want: []string{"attach", "detach", "attach"},
@@ -2834,7 +2836,7 @@ func TestNICMulticastPreservation(t *testing.T) {
 			if got := s.NICInfo()[id].Flags.Multicast; got != multicast {
 				t.Errorf("NICInfo().Flags.Multicast = %t, want %t", got, multicast)
 			}
-			newID, err := s.SetNICStack(id, peer)
+			newID, err := s.SetNICStack(id, peer, "")
 			if err != nil {
 				t.Fatalf("SetNICStack: %s", err)
 			}
@@ -6257,4 +6259,349 @@ func TestSetNICNameSaveRestore(t *testing.T) {
 	if got := restored.FindNICNameFromID(nicID); got != renamedName {
 		t.Errorf("restored FindNICNameFromID(%d) = %q, want %q", nicID, got, renamedName)
 	}
+}
+
+func TestNextNICIDSkipsExistingNICs(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	if err := s.CreateNIC(1, channel.New(0, defaultMTU, "")); err != nil {
+		t.Fatalf("CreateNIC(1, _) = %s", err)
+	}
+	if got := s.NextNICID(); got == 1 {
+		t.Errorf("NextNICID() = 1, want an ID other than the existing NIC's")
+	}
+}
+
+func TestSetNICStackNameCollision(t *testing.T) {
+	src := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	defer src.Destroy()
+	dst := stack.New(stack.Options{})
+	defer dst.Destroy()
+
+	srcCh := channel.New(1, 1500, "\x02\x02\x03\x04\x05\x21")
+	dstCh := channel.New(1, 1500, "\x02\x02\x03\x04\x05\x22")
+	if err := src.CreateNICWithOptions(1, ethernet.New(srcCh), stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+		t.Fatalf("src.CreateNICWithOptions: %s", err)
+	}
+	if err := dst.CreateNICWithOptions(1, ethernet.New(dstCh), stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+		t.Fatalf("dst.CreateNICWithOptions: %s", err)
+	}
+	if err := dst.CreateNICWithOptions(2, channel.New(1, 1500, ""), stack.NICOptions{Name: "veth1"}); err != nil {
+		t.Fatalf("dst.CreateNICWithOptions(veth1): %s", err)
+	}
+	addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 96, 0, 1}), 24)
+	if err := src.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: addr,
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("src.AddProtocolAddress: %s", err)
+	}
+	// A move is rejected if the device name, and the fallback name if any,
+	// are taken in dst. The rejected move leaves the device in src with its
+	// addresses.
+	for _, fallbackName := range []string{"", "veth1"} {
+		if gotID, err := src.SetNICStack(1, dst, fallbackName); err == nil {
+			t.Fatalf("src.SetNICStack(1, dst, %q) with colliding names = nil, want *tcpip.ErrDuplicateNICID", fallbackName)
+		} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok || gotID != 0 {
+			t.Fatalf("src.SetNICStack(1, dst, %q) = (%d, %T (%v)), want (0, *tcpip.ErrDuplicateNICID)", fallbackName, gotID, err, err)
+		}
+		info, ok := src.SingleNICInfo(1)
+		if !ok {
+			t.Fatalf("src.SingleNICInfo(1) missing after SetNICStack(1, dst, %q), want the NIC to stay in src", fallbackName)
+		}
+		if len(info.ProtocolAddresses) != 1 || info.ProtocolAddresses[0].AddressWithPrefix != addr {
+			t.Errorf("src NIC 1 addresses after SetNICStack(1, dst, %q) = %v, want [%v]", fallbackName, info.ProtocolAddresses, addr)
+		}
+	}
+	movedID, err := src.SetNICStack(1, dst, "eth0")
+	if err != nil {
+		t.Fatalf("src.SetNICStack(1, dst, \"eth0\"): %s", err)
+	}
+	if info, ok := dst.SingleNICInfo(movedID); !ok || info.Name != "eth0" || info.Flags.Up {
+		t.Fatalf("dst.SingleNICInfo(%d) = (%+v, %v), want Name=\"eth0\" and Flags.Up=false", movedID, info, ok)
+	}
+}
+
+func TestSetNICStackRejectsLoopback(t *testing.T) {
+	src := stack.New(stack.Options{})
+	defer src.Destroy()
+	dst := stack.New(stack.Options{})
+	defer dst.Destroy()
+	if err := src.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{Name: "lo"}); err != nil {
+		t.Fatalf("src.CreateNICWithOptions(lo): %s", err)
+	}
+	if _, err := src.SetNICStack(1, dst, "lo1"); err == nil {
+		t.Fatal("src.SetNICStack(lo) = nil, want *tcpip.ErrNotSupported")
+	} else if _, ok := err.(*tcpip.ErrNotSupported); !ok {
+		t.Fatalf("src.SetNICStack(lo) = %T (%v), want *tcpip.ErrNotSupported", err, err)
+	}
+	if !src.HasNIC(1) {
+		t.Error("src.HasNIC(1) = false after rejected move, want true")
+	}
+}
+
+func TestSetNICStackRollback(t *testing.T) {
+	for _, adminDown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("adminDown=%t", adminDown), func(t *testing.T) {
+			src := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+			defer src.Destroy()
+			dst := stack.New(stack.Options{})
+			defer dst.Destroy()
+
+			ep := &raceLinkEndpoint{LinkEndpoint: ethernet.New(channel.New(1, 1500, "\x02\x02\x03\x04\x05\x31"))}
+			if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+				t.Fatalf("src.CreateNICWithOptions: %s", err)
+			}
+			if err := src.AddProtocolAddress(1, tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 98, 0, 1}), 24),
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("src.AddProtocolAddress: %s", err)
+			}
+			if adminDown {
+				if err := src.DisableNIC(1); err != nil {
+					t.Fatalf("src.DisableNIC: %s", err)
+				}
+			}
+			// dst gets a device with the same name after SetNICStack checked
+			// the name and before it creates the device in dst.
+			ep.onDetach = func() {
+				if err := dst.CreateNICWithOptions(1, channel.New(1, 1500, ""), stack.NICOptions{Name: "veth0"}); err != nil {
+					t.Errorf("dst.CreateNICWithOptions(veth0): %s", err)
+				}
+			}
+			if gotID, err := src.SetNICStack(1, dst, ""); err == nil {
+				t.Fatal("src.SetNICStack(1, dst, \"\") = nil, want *tcpip.ErrDuplicateNICID")
+			} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok || gotID != 1 {
+				t.Fatalf("src.SetNICStack(1, dst, \"\") = (%d, %T (%v)), want (1, *tcpip.ErrDuplicateNICID)", gotID, err, err)
+			}
+			info, ok := src.SingleNICInfo(1)
+			if !ok {
+				t.Fatal("src.SingleNICInfo(1) missing after failed move, want the device back in src")
+			}
+			if info.Name != "veth0" {
+				t.Errorf("src NIC 1 name = %q, want %q", info.Name, "veth0")
+			}
+			if info.Flags.Up == adminDown {
+				t.Errorf("src NIC 1 Flags.Up after rollback = %t, want %t", info.Flags.Up, !adminDown)
+			}
+			if len(info.ProtocolAddresses) != 0 {
+				t.Errorf("src NIC 1 addresses after rollback = %v, want none", info.ProtocolAddresses)
+			}
+			if ep.closed {
+				t.Error("device closed after a successful rollback, want it open")
+			}
+		})
+	}
+
+	// A device that goes back to src stays disabled while src has external
+	// networking paused.
+	t.Run("externalNetworkingPaused", func(t *testing.T) {
+		src := stack.New(stack.Options{})
+		defer src.Destroy()
+		dst := stack.New(stack.Options{})
+		defer dst.Destroy()
+
+		ep := &raceLinkEndpoint{LinkEndpoint: ethernet.New(channel.New(1, 1500, "\x02\x02\x03\x04\x05\x33"))}
+		if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+			t.Fatalf("src.CreateNICWithOptions: %s", err)
+		}
+		src.DisableAllNonLoopbackNICs()
+		ep.onDetach = func() {
+			if err := dst.CreateNICWithOptions(1, channel.New(1, 1500, ""), stack.NICOptions{Name: "veth0"}); err != nil {
+				t.Errorf("dst.CreateNICWithOptions(veth0): %s", err)
+			}
+		}
+		if _, err := src.SetNICStack(1, dst, ""); err == nil {
+			t.Fatal("src.SetNICStack(1, dst, \"\") = nil, want *tcpip.ErrDuplicateNICID")
+		}
+		if info, ok := src.SingleNICInfo(1); !ok || !info.Flags.Up || info.Flags.Running {
+			t.Errorf("src.SingleNICInfo(1) = (%+v, %t), want Flags.Up=true and Flags.Running=false", info, ok)
+		}
+		src.EnableAllNonLoopbackNICs()
+		if info, ok := src.SingleNICInfo(1); !ok || !info.Flags.Running {
+			t.Errorf("src.SingleNICInfo(1) after EnableAllNonLoopbackNICs = (%+v, %t), want Flags.Running=true", info, ok)
+		}
+	})
+
+	// If the device cannot go back to src either, SetNICStack closes it. Its
+	// close action does not remove the other device that took its ID in src.
+	t.Run("rollbackFails", func(t *testing.T) {
+		src := stack.New(stack.Options{})
+		defer src.Destroy()
+		dst := stack.New(stack.Options{})
+		defer dst.Destroy()
+
+		ep := &raceLinkEndpoint{LinkEndpoint: ethernet.New(channel.New(1, 1500, "\x02\x02\x03\x04\x05\x32"))}
+		if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+			t.Fatalf("src.CreateNICWithOptions: %s", err)
+		}
+		ep.onDetach = func() {
+			if err := dst.CreateNICWithOptions(1, channel.New(1, 1500, ""), stack.NICOptions{Name: "veth0"}); err != nil {
+				t.Errorf("dst.CreateNICWithOptions(veth0): %s", err)
+			}
+			if err := src.CreateNICWithOptions(1, channel.New(1, 1500, ""), stack.NICOptions{Name: "other"}); err != nil {
+				t.Errorf("src.CreateNICWithOptions(other): %s", err)
+			}
+		}
+		if gotID, err := src.SetNICStack(1, dst, ""); err == nil || gotID != 0 {
+			t.Fatalf("src.SetNICStack(1, dst, \"\") = (%d, %v), want (0, an error)", gotID, err)
+		}
+		if !ep.closed {
+			t.Error("device not closed after the rollback failed")
+		}
+		if info, ok := src.SingleNICInfo(1); !ok || info.Name != "other" {
+			t.Errorf("src.SingleNICInfo(1) = (%+v, %t), want the NIC named \"other\"", info, ok)
+		}
+	})
+}
+
+// TestSetNICStackNICOptions checks which NIC options a moved NIC keeps.
+func TestSetNICStackNICOptions(t *testing.T) {
+	src := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	defer src.Destroy()
+	dst := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	defer dst.Destroy()
+
+	const (
+		devMAC    = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x41")
+		remoteMAC = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x42")
+		nicCtx    = "veth0-context"
+	)
+	ch := channel.New(4, 1500, devMAC)
+	if err := src.CreateNICWithOptions(1, ethernet.New(ch), stack.NICOptions{
+		Name:                             "veth0",
+		Context:                          nicCtx,
+		DeliverLinkPackets:               true,
+		EnableExperimentIPOption:         true,
+		AllowExternalIPv4LoopbackTraffic: true,
+	}); err != nil {
+		t.Fatalf("src.CreateNICWithOptions: %s", err)
+	}
+	id, err := src.SetNICStack(1, dst, "")
+	if err != nil {
+		t.Fatalf("src.SetNICStack: %s", err)
+	}
+	info, ok := dst.SingleNICInfo(id)
+	if !ok {
+		t.Fatalf("dst.SingleNICInfo(%d) missing", id)
+	}
+	if info.Context != nicCtx {
+		t.Errorf("moved NIC Context = %v, want %q", info.Context, nicCtx)
+	}
+	nic, terr := dst.GetNICByID(id)
+	if terr != nil {
+		t.Fatalf("dst.GetNICByID(%d): %s", id, terr)
+	}
+	// The moved NIC gets the default IPv4 options.
+	if nic.GetExperimentIPOptionEnabled() {
+		t.Error("moved NIC GetExperimentIPOptionEnabled() = true, want false")
+	}
+	if nic.AllowExternalIPv4LoopbackTraffic() {
+		t.Error("moved NIC AllowExternalIPv4LoopbackTraffic() = true, want false")
+	}
+
+	// A NIC with DeliverLinkPackets delivers inbound packets to packet
+	// endpoints.
+	if err := dst.EnableNIC(id); err != nil {
+		t.Fatalf("dst.EnableNIC(%d): %s", id, err)
+	}
+	var pep countingPacketEndpoint
+	if err := dst.RegisterPacketEndpoint(id, header.IPv4ProtocolNumber, &pep); err != nil {
+		t.Fatalf("dst.RegisterPacketEndpoint: %s", err)
+	}
+	defer dst.UnregisterPacketEndpoint(id, header.IPv4ProtocolNumber, &pep)
+	frame := makeIPv4EthernetFrame(remoteMAC, devMAC, netip.AddrFrom4([4]byte{10, 97, 0, 2}), netip.AddrFrom4([4]byte{10, 97, 0, 1}))
+	ch.InjectInbound(header.IPv4ProtocolNumber, frame)
+	frame.DecRef()
+	if got := pep.n.Load(); got != 1 {
+		t.Errorf("packets delivered to a packet endpoint on the moved NIC = %d, want 1", got)
+	}
+}
+
+func TestSetNICNameRejectsDuplicate(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	for i, name := range []string{"eth0", "eth1"} {
+		id := tcpip.NICID(i + 1)
+		if err := s.CreateNICWithOptions(id, channel.New(1, 1500, ""), stack.NICOptions{Name: name}); err != nil {
+			t.Fatalf("CreateNICWithOptions(%d, %q): %s", id, name, err)
+		}
+	}
+	if err := s.SetNICName(1, "eth1"); err == nil {
+		t.Fatal("SetNICName(1, eth1) = nil, want ErrDuplicateNICID")
+	} else if _, ok := err.(*tcpip.ErrDuplicateNICID); !ok {
+		t.Fatalf("SetNICName(1, eth1) = %s, want ErrDuplicateNICID", err)
+	}
+	if got := s.FindNICNameFromID(1); got != "eth0" {
+		t.Errorf("FindNICNameFromID(1) = %q, want eth0", got)
+	}
+	// Renaming a NIC to its own name succeeds.
+	if err := s.SetNICName(1, "eth0"); err != nil {
+		t.Errorf("SetNICName(1, eth0) = %s, want nil", err)
+	}
+}
+
+// raceLinkEndpoint calls onDetach once when its NIC detaches it. Like veth, it
+// runs its close action when it is closed, and it records that it is closed.
+type raceLinkEndpoint struct {
+	stack.LinkEndpoint
+	onDetach func()
+	onClose  func()
+	closed   bool
+}
+
+func (e *raceLinkEndpoint) Attach(d stack.NetworkDispatcher) {
+	if d == nil && e.onDetach != nil {
+		f := e.onDetach
+		e.onDetach = nil
+		f()
+	}
+	e.LinkEndpoint.Attach(d)
+}
+
+// SetOnCloseAction implements stack.LinkEndpoint.SetOnCloseAction.
+func (e *raceLinkEndpoint) SetOnCloseAction(f func()) {
+	e.onClose = f
+}
+
+// Close implements stack.LinkEndpoint.Close.
+func (e *raceLinkEndpoint) Close() {
+	e.closed = true
+	if f := e.onClose; f != nil {
+		e.onClose = nil
+		f()
+	}
+	e.LinkEndpoint.Close()
+}
+
+// countingPacketEndpoint counts the packets that it gets.
+type countingPacketEndpoint struct {
+	n atomicbitops.Int32
+}
+
+// HandlePacket implements stack.PacketEndpoint.HandlePacket.
+func (e *countingPacketEndpoint) HandlePacket(tcpip.NICID, tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {
+	e.n.Add(1)
+}
+
+func makeIPv4EthernetFrame(srcMAC, dstMAC tcpip.LinkAddress, srcIP, dstIP netip.Addr) *stack.PacketBuffer {
+	raw := make([]byte, header.EthernetMinimumSize+header.IPv4MinimumSize)
+	header.Ethernet(raw[:header.EthernetMinimumSize]).Encode(&header.EthernetFields{
+		SrcAddr: srcMAC,
+		DstAddr: dstMAC,
+		Type:    header.IPv4ProtocolNumber,
+	})
+	ip := header.IPv4(raw[header.EthernetMinimumSize:])
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: header.IPv4MinimumSize,
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     srcIP,
+		DstAddr:     dstIP,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	return stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(raw),
+	})
 }

@@ -524,9 +524,13 @@ func (s *Stack) nextNICIDLocked() tcpip.NICID {
 			panic("NICID overflow")
 		}
 		id := tcpip.NICID(next)
-		if _, ok := s.preservedNICs[id]; !ok {
-			return id
+		if _, ok := s.nics[id]; ok {
+			continue
 		}
+		if _, ok := s.preservedNICs[id]; ok {
+			continue
+		}
+		return id
 	}
 }
 
@@ -1091,6 +1095,35 @@ type NICOptions struct {
 	MaxMTU uint32
 }
 
+// hasNICNameLocked reports whether s has a NIC, other than the NIC with ID
+// excludeID, whose name is name. An empty name matches no NIC.
+//
+// +checklocksread:s.mu
+func (s *Stack) hasNICNameLocked(name string, excludeID tcpip.NICID) bool {
+	if name == "" {
+		return false
+	}
+	for id, n := range s.nics {
+		if id != excludeID && n.Name() == name {
+			return true
+		}
+	}
+	for id, n := range s.preservedNICs {
+		if id != excludeID && n.Name() == name {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNICName reports whether s has a NIC whose name is name. An empty name
+// matches no NIC.
+func (s *Stack) hasNICName(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.hasNICNameLocked(name, 0)
+}
+
 // GetNICByID return a network device associated with the specified ID.
 func (s *Stack) GetNICByID(id tcpip.NICID) (*nic, tcpip.Error) {
 	s.mu.RLock()
@@ -1124,17 +1157,8 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 	}
 
 	// Make sure name is unique, unless unnamed.
-	if opts.Name != "" {
-		for _, n := range s.nics {
-			if n.Name() == opts.Name {
-				return &tcpip.ErrDuplicateNICID{}
-			}
-		}
-		for _, n := range s.preservedNICs {
-			if n.Name() == opts.Name {
-				return &tcpip.ErrDuplicateNICID{}
-			}
-		}
+	if s.hasNICNameLocked(opts.Name, 0) {
+		return &tcpip.ErrDuplicateNICID{}
 	}
 
 	n := newNIC(s, id, ep, opts)
@@ -1262,10 +1286,14 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 		}
 	}
 	// s.mu protects Primary, so unlink the ports of a removed coordinator here
-	// rather than when its link endpoint is detached.
-	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
+	// rather than when its link endpoint is detached. DelNIC gives each port
+	// its link endpoint back, so that the port receives packets again.
+	if coordinator, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
 		for _, port := range s.nics {
 			if port.Primary == nic {
+				if err := coordinator.DelNIC(port); err != nil {
+					return nil, err
+				}
 				port.Primary = nil
 			}
 		}
@@ -1352,6 +1380,9 @@ func (s *Stack) SetNICName(id tcpip.NICID, name string) tcpip.Error {
 	nic, ok := s.nics[id]
 	if !ok {
 		return &tcpip.ErrUnknownNICID{}
+	}
+	if s.hasNICNameLocked(name, id) {
+		return &tcpip.ErrDuplicateNICID{}
 	}
 	nic.setName(name)
 	return nil
@@ -2868,8 +2899,25 @@ func (s *Stack) PacketEndpointWriteSupported() bool {
 	return s.packetEndpointWriteSupported
 }
 
-// SetNICStack moves the network device to the specified network namespace.
-func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Error) {
+// SetNICStack moves the network device to peer. A loopback or bridge device
+// cannot move: SetNICStack returns ErrNotSupported for it. If peer is s,
+// SetNICStack does nothing.
+//
+// The device keeps its name in peer if peer has no device with that name.
+// Otherwise it gets fallbackName, if fallbackName is not empty and peer has
+// no device with that name. If neither name is free, SetNICStack returns
+// ErrDuplicateNICID and does not change the device.
+//
+// The moved device starts administratively down in peer. It keeps its
+// context and its link packet delivery, but not its addresses, routes, bridge
+// port, or IPv4 options. If peer rejects the device after it left s, for
+// example because peer got a device with the same name in the meantime,
+// SetNICStack creates the device again in s without its addresses, routes, or
+// bridge port, sets it up again if it was up, and returns its ID in s with the
+// error. If that also fails, SetNICStack closes the device, which can also close
+// other link endpoints, such as the other end of a veth pair, and returns ID 0
+// with the error.
+func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack, fallbackName string) (tcpip.NICID, tcpip.Error) {
 	s.mu.Lock()
 	nic, ok := s.nics[id]
 	if !ok {
@@ -2880,16 +2928,44 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 		s.mu.Unlock()
 		return id, nil
 	}
+	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok || nic.IsLoopback() {
+		s.mu.Unlock()
+		return 0, &tcpip.ErrNotSupported{}
+	}
+	name := nic.Name()
+	s.mu.Unlock()
 
-	linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
-	opts := NICOptions{
-		Name:      nic.Name(),
-		Kind:      nic.kind,
-		Multicast: nic.multicast,
-		MinMTU:    nic.minMTU,
-		MaxMTU:    nic.maxMTU,
+	// Choose the name in peer before the device leaves s. Do not hold s.mu
+	// while peer.mu is held, so that moves in opposite directions cannot
+	// deadlock.
+	if peer.hasNICName(name) {
+		if fallbackName == "" || peer.hasNICName(fallbackName) {
+			return 0, &tcpip.ErrDuplicateNICID{}
+		}
+		name = fallbackName
 	}
 
+	s.mu.Lock()
+	if s.nics[id] != nic {
+		s.mu.Unlock()
+		return 0, &tcpip.ErrUnknownNICID{}
+	}
+	wasUp := !nic.adminDown.Load()
+	// QDisc is omitted because removing the NIC closes nic.qDisc. The device
+	// is created down. If it goes back to s, EnableNIC sets it up again if it
+	// was up, and the device does not run while external networking is
+	// paused.
+	opts := NICOptions{
+		Name:               nic.Name(),
+		Context:            nic.context,
+		Disabled:           true,
+		DeliverLinkPackets: nic.deliverLinkPackets,
+		Kind:               nic.kind,
+		Multicast:          nic.multicast,
+		MinMTU:             nic.minMTU,
+		MaxMTU:             nic.maxMTU,
+	}
+	linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
 	deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)
 	s.mu.Unlock()
 	if deferAct != nil {
@@ -2899,8 +2975,27 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 		return 0, err
 	}
 
-	id = tcpip.NICID(peer.NextNICID())
-	return id, peer.CreateNICWithOptions(id, linkEp, opts)
+	peerOpts := opts
+	peerOpts.Name = name
+	peerID := tcpip.NICID(peer.NextNICID())
+	if err := peer.CreateNICWithOptions(peerID, linkEp, peerOpts); err != nil {
+		// Put the device back in s.
+		if rerr := s.CreateNICWithOptions(id, linkEp, opts); rerr != nil {
+			log.Warningf("Closing network device %q: cannot move it to another stack (%v) or put it back (%v)", opts.Name, err, rerr)
+			// The close action of the device removes the NIC with ID id
+			// from s, which can now be another device.
+			linkEp.SetOnCloseAction(nil)
+			linkEp.Close()
+			return 0, err
+		}
+		if wasUp {
+			if eerr := s.EnableNIC(id); eerr != nil {
+				log.Warningf("Cannot enable network device %q after a failed move: %v", opts.Name, eerr)
+			}
+		}
+		return id, err
+	}
+	return peerID, nil
 }
 
 // SetRemoveConf sets the removeConf in stack to the given value.
