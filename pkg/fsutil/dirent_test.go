@@ -39,43 +39,14 @@ const (
 	direntNameOff   = 19
 )
 
-// direntRecord is one getdents64(2) record. Tests decode the fields they expect
-// at the offsets above instead of asking ParseDirents what it returns.
+// direntRecord holds the fields of one getdents64(2) record. Tests encode one
+// at the offsets above and compare it with what ParseDirents reports.
 type direntRecord struct {
 	ino    uint64
 	off    int64
 	ftype  uint8
 	name   string
 	reclen uint16
-}
-
-// findDirent scans buf, as filled by getdents64(2), for the record named name
-// and returns it with its raw bytes.
-func findDirent(t *testing.T, buf []byte, name string) (direntRecord, []byte) {
-	t.Helper()
-	for len(buf) >= direntNameOff {
-		reclen := int(binary.NativeEndian.Uint16(buf[direntReclenOff:]))
-		if reclen < direntNameOff || reclen > len(buf) {
-			t.Fatalf("getdents64 record claims d_reclen %d with %d bytes left", reclen, len(buf))
-		}
-		nul := slices.Index(buf[direntNameOff:reclen], 0)
-		if nul < 0 {
-			t.Fatalf("getdents64 record of %d bytes has no NUL after d_name", reclen)
-		}
-		rec := direntRecord{
-			ino:    binary.NativeEndian.Uint64(buf[direntInoOff:]),
-			off:    int64(binary.NativeEndian.Uint64(buf[direntOffOff:])),
-			ftype:  buf[direntTypeOff],
-			name:   string(buf[direntNameOff : direntNameOff+nul]),
-			reclen: uint16(reclen),
-		}
-		if rec.name == name {
-			return rec, buf[:reclen]
-		}
-		buf = buf[reclen:]
-	}
-	t.Fatalf("getdents64 returned no %q record", name)
-	return direntRecord{}, nil
 }
 
 func allocateGuardPagePair(t *testing.T) ([]byte, int) {
@@ -94,55 +65,24 @@ func allocateGuardPagePair(t *testing.T) ([]byte, int) {
 	return mem, pageSize
 }
 
-func TestParseDirentsRealRecordAtGuardPageBoundary(t *testing.T) {
-	dir := t.TempDir()
-	const wantName = "guardprobe"
-	probePath := filepath.Join(dir, wantName)
-	if err := os.WriteFile(probePath, []byte("ok"), 0o600); err != nil {
-		t.Fatalf("WriteFile(%q): %v", probePath, err)
-	}
-	dirFD, err := unix.Open(dir, unix.O_RDONLY, 0)
-	if err != nil {
-		t.Fatalf("Open(%q): %v", dir, err)
-	}
-	defer unix.Close(dirFD)
-
-	var raw [4096]byte
-	n, err := unix.Getdents(dirFD, raw[:])
-	if err != nil {
-		t.Fatalf("Getdents: %v", err)
-	}
-	if n <= 0 {
-		t.Fatalf("Getdents returned %d bytes, want > 0", n)
-	}
-
-	// Decode the kernel's record for wantName from the raw bytes; the raw
-	// kernel record is the oracle for ParseDirents. stat(2) is used only to
-	// confirm probePath is a regular file (readdir d_ino may be
-	// FUSE_UNKNOWN_INO on high-level libfuse mounts, so it is not compared
-	// to st.Ino).
-	want, singleRecord := findDirent(t, raw[:n], wantName)
-	var st unix.Stat_t
-	if err := unix.Stat(probePath, &st); err != nil {
-		t.Fatalf("Stat(%q): %v", probePath, err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		t.Fatalf("probe %q is not a regular file: mode %#o", probePath, st.Mode)
-	}
-	// Filesystems that do not store entry types report DT_UNKNOWN.
-	if want.ftype != unix.DT_REG && want.ftype != unix.DT_UNKNOWN {
-		t.Fatalf("d_type of %q = %d, want %d or %d", wantName, want.ftype, unix.DT_REG, unix.DT_UNKNOWN)
-	}
-	if len(singleRecord) >= fsutil.UnixDirentMaxSize {
-		t.Fatalf("record length %d >= UnixDirentMaxSize %d; expected compact record", len(singleRecord), fsutil.UnixDirentMaxSize)
-	}
-
-	// Place the compact real record flush against a PROT_NONE guard page, so
-	// that any read past the record, such as dereferencing a full unix.Dirent
-	// (280 bytes), faults.
+func TestParseDirentsShortRecordAtGuardPage(t *testing.T) {
+	// A record shorter than unix.Dirent sits flush against the PROT_NONE page,
+	// where any read past d_reclen, including a dereference of a full
+	// unix.Dirent, faults.
+	want := direntRecord{ino: 0x0102030405060708, off: 0x1112131415161718, ftype: unix.DT_REG, name: "guardprobe", reclen: 32}
 	mem, pageSize := allocateGuardPagePair(t)
-	tail := mem[pageSize-len(singleRecord) : pageSize]
-	copy(tail, singleRecord)
+	tail := mem[pageSize-int(want.reclen) : pageSize]
+	clear(tail)
+	binary.NativeEndian.PutUint64(tail[direntInoOff:], want.ino)
+	binary.NativeEndian.PutUint64(tail[direntOffOff:], uint64(want.off))
+	binary.NativeEndian.PutUint16(tail[direntReclenOff:], want.reclen)
+	tail[direntTypeOff] = want.ftype
+	copy(tail[direntNameOff:], want.name)
+	// getdents64(2) leaves the padding after the NUL terminator unwritten, so
+	// it must not become part of the name.
+	for i := direntNameOff + len(want.name) + 1; i < int(want.reclen); i++ {
+		tail[i] = 'p'
+	}
 
 	var got []direntRecord
 	fsutil.ParseDirents(tail, func(ino uint64, off int64, ftype uint8, name string, reclen uint16) {
