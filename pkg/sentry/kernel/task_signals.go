@@ -310,12 +310,11 @@ func (t *Task) deliverSignalToHandler(info *linux.SignalInfo, act linux.SigActio
 
 	// N.B. This is a *copy* of the alternate stack that the user's signal
 	// handler expects to see in its ucontext (even if it's not in use).
+	// uc_stack carries the configured alternate signal stack state
+	// without setting SS_ONSTACK, matching Linux's __save_altstack.
 	alt := t.signalStack
-	if act.Flags&linux.SA_ONSTACK != 0 && alt.IsEnabled() {
-		alt.Flags |= linux.SS_ONSTACK
-		if !alt.Contains(sp) {
-			sp = hostarch.Addr(alt.Top())
-		}
+	if act.Flags&linux.SA_ONSTACK != 0 && alt.IsEnabled() && !alt.Contains(sp) {
+		sp = hostarch.Addr(alt.Top())
 	}
 
 	mm := t.MemoryManager()
