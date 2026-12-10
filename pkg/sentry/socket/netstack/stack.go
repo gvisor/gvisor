@@ -418,8 +418,19 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			if nicInfo.MTU == mtu {
 				continue
 			}
-			if err := src.Stack.SetNICMTU(id, mtu); err != nil {
+			removed, err := src.Stack.SetNICMTU(id, mtu)
+			if err != nil {
 				return syserr.TranslateNetstackError(err)
+			}
+			// The kernel, not the request, removes these routes and
+			// addresses, so their notifications carry port ID 0 and
+			// sequence number 0.
+			removedCtx := inet.WithNetlinkOrigin(ctx, inet.NetlinkOrigin{})
+			for _, rt := range removed.RemovedRoutes {
+				s.sendRouteEvent(removedCtx, rt, false, 0)
+			}
+			for _, addr := range removed.RemovedAddresses {
+				s.sendAddressEvent(removedCtx, id, makeInterfaceAddr(addr), false)
 			}
 			changed = true
 		case linux.IFLA_TXQLEN:
@@ -596,10 +607,10 @@ func (s *Stack) addLoopbackAddrs(ctx context.Context, id tcpip.NICID) *syserr.Er
 
 // addLinkLocalAddr adds the EUI-64 IPv6 link-local address of linkAddr and its
 // fe80::/64 route, like Linux's addrconf_dev_config. It is a no-op when IPv6 is
-// unsupported, linkAddr is not a unicast Ethernet address, or the address
-// already exists.
+// unsupported, the NIC's MTU stops IPv6, linkAddr is not a unicast Ethernet
+// address, or the address already exists.
 func (s *Stack) addLinkLocalAddr(ctx context.Context, id tcpip.NICID, linkAddr tcpip.LinkAddress) *syserr.Error {
-	if !s.SupportsIPv6() || !header.IsValidUnicastEthernetAddress(linkAddr) {
+	if !s.SupportsIPv6() || s.Stack.NICIPv6Blocked(id) || !header.IsValidUnicastEthernetAddress(linkAddr) {
 		return nil
 	}
 	pa := tcpip.ProtocolAddress{

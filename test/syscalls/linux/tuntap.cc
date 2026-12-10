@@ -40,13 +40,17 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <ostream>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,6 +62,7 @@
 #include "test/syscalls/linux/socket_netlink_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
@@ -193,6 +198,104 @@ std::string CreateArpPacket(const uint8_t srcmac[ETH_ALEN],
   return buffer;
 }
 
+struct IfInet6Address {
+  // The address as written in /proc/net/if_inet6: 32 lowercase hex digits,
+  // without colons.
+  std::string addr_hex;
+  int ifindex;
+  int prefixlen;
+  std::string dev_name;
+};
+
+// Returns the representation of addr used in /proc/net/if_inet6.
+std::string IPv6AddrHex(const struct in6_addr& addr) {
+  std::string hex;
+  hex.reserve(32);
+  char byte_hex[3];
+  for (int i = 0; i < 16; ++i) {
+    std::snprintf(byte_hex, sizeof(byte_hex), "%02x",
+                  static_cast<unsigned int>(addr.s6_addr[i]));
+    hex.append(byte_hex);
+  }
+  return hex;
+}
+
+// Returns all IPv6 addresses listed in /proc/net/if_inet6.
+PosixErrorOr<std::vector<IfInet6Address>> IfInet6Addresses() {
+  ASSIGN_OR_RETURN_ERRNO(std::string contents,
+                         GetContents("/proc/net/if_inet6"));
+
+  std::vector<IfInet6Address> addresses;
+  std::istringstream lines(contents);
+  std::string line;
+  while (std::getline(lines, line)) {
+    // Each line has the form:
+    // <addr> <ifindex> <prefixlen> <scope> <flags> <dev_name>
+    // with the numeric fields in hexadecimal.
+    std::istringstream iss(line);
+    IfInet6Address addr;
+    std::string ifindex_hex;
+    std::string prefixlen_hex;
+    std::string scope_hex;
+    std::string flags_hex;
+    if (!(iss >> addr.addr_hex >> ifindex_hex >> prefixlen_hex >> scope_hex >>
+          flags_hex >> addr.dev_name)) {
+      continue;
+    }
+    for (char& c : addr.addr_hex) {
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+    }
+    // Use strtol instead of std::stoi so that this compiles with
+    // -fno-exceptions.
+    errno = 0;
+    char* end = nullptr;
+    const long ifindex = std::strtol(ifindex_hex.c_str(), &end, 16);
+    if (errno != 0 || end == ifindex_hex.c_str() || *end != '\0') {
+      continue;
+    }
+    addr.ifindex = static_cast<int>(ifindex);
+    errno = 0;
+    const long prefixlen = std::strtol(prefixlen_hex.c_str(), &end, 16);
+    if (errno != 0 || end == prefixlen_hex.c_str() || *end != '\0') {
+      continue;
+    }
+    addr.prefixlen = static_cast<int>(prefixlen);
+    addresses.push_back(addr);
+  }
+  return addresses;
+}
+
+// Polls /proc/net/if_inet6 until the IPv6 address addr_hex is present on
+// dev_name (when expect_present is true) or no longer present on dev_name
+// (when expect_present is false), or a timeout expires. Returns the IPv6
+// addresses on dev_name at that point.
+PosixErrorOr<std::vector<IfInet6Address>> WaitForIfInet6Addresses(
+    const std::string& dev_name, const std::string& addr_hex,
+    bool expect_present) {
+  const absl::Time deadline = Now(CLOCK_MONOTONIC) + absl::Seconds(10);
+  std::vector<IfInet6Address> filtered;
+  for (;;) {
+    ASSIGN_OR_RETURN_ERRNO(auto addresses, IfInet6Addresses());
+    filtered.clear();
+    for (const auto& addr : addresses) {
+      if (addr.dev_name == dev_name) {
+        filtered.push_back(addr);
+      }
+    }
+    const bool present = std::find_if(filtered.begin(), filtered.end(),
+                                      [&addr_hex](const IfInet6Address& addr) {
+                                        return addr.addr_hex == addr_hex;
+                                      }) != filtered.end();
+    if (present == expect_present || Now(CLOCK_MONOTONIC) >= deadline) {
+      return filtered;
+    }
+    struct timespec sleep_ts = {0, 50 * 1000 * 1000};
+    nanosleep(&sleep_ts, nullptr);
+  }
+}
+
 }  // namespace
 
 TEST(TuntapStaticTest, NetTunExists) {
@@ -279,6 +382,178 @@ INSTANTIATE_TEST_SUITE_P(Netlink, TuntapMTUTest,
                                            MTUParams{false, RTM_SETLINK},
                                            MTUParams{true, RTM_NEWLINK},
                                            MTUParams{true, RTM_SETLINK}));
+
+// Lowering an interface's MTU below the minimum MTU required for IPv6
+// (1280) must remove its IPv6 addresses.
+TEST_F(TuntapTest, IPv6RemovedBelowMinimumMTU) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  constexpr uint32_t kIPv6MinimumMTU = 1280;
+
+  FileDescriptor tun = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr = {};
+  ifr.ifr_flags = IFF_TUN;
+  // Leave ifr.ifr_name empty and let the kernel assign a name.
+  ASSERT_THAT(ioctl(tun.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+  struct ifreq ifr_get = {};
+  ASSERT_THAT(ioctl(tun.get(), TUNGETIFF, &ifr_get), SyscallSucceeds());
+  const auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifr_get.ifr_name));
+
+  if (!IsRunningOnGvisor()) {
+    // FIXME(b/110961832): gVisor always creates enabled/up'd interfaces.
+    ASSERT_NO_ERRNO(LinkChangeFlags(link.index, IFF_UP, IFF_UP));
+  }
+
+  FileDescriptor nlsk =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  struct in6_addr dev_ipv6_addr = {};
+  ASSERT_EQ(inet_pton(AF_INET6, "fd00::1", &dev_ipv6_addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(nlsk, link.index, AF_INET6,
+                                   /*prefixlen=*/128, &dev_ipv6_addr,
+                                   sizeof(dev_ipv6_addr)));
+
+  const std::string addr_hex = IPv6AddrHex(dev_ipv6_addr);
+  auto addrs = ASSERT_NO_ERRNO_AND_VALUE(
+      WaitForIfInet6Addresses(link.name, addr_hex, /*expect_present=*/true));
+  ASSERT_TRUE(std::any_of(addrs.begin(), addrs.end(),
+                          [&addr_hex](const IfInet6Address& addr) {
+                            return addr.addr_hex == addr_hex;
+                          }))
+      << "IPv6 address " << addr_hex << " not found on " << link.name;
+
+  auto set_mtu = [&](uint32_t mtu) {
+    struct {
+      struct nlmsghdr hdr;
+      struct ifinfomsg ifm;
+      struct rtattr attr;
+      uint32_t mtu;
+    } req = {};
+    req.hdr.nlmsg_len = sizeof(req);
+    req.hdr.nlmsg_type = RTM_SETLINK;
+    req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    req.hdr.nlmsg_seq = 1;
+    req.ifm.ifi_family = AF_UNSPEC;
+    req.ifm.ifi_index = link.index;
+    req.attr.rta_type = IFLA_MTU;
+    req.attr.rta_len = RTA_LENGTH(sizeof(req.mtu));
+    req.mtu = mtu;
+    return NetlinkRequestAckOrError(nlsk, req.hdr.nlmsg_seq, &req, sizeof(req));
+  };
+
+  // A lower MTU must remove the IPv6 address of the interface.
+  ASSERT_NO_ERRNO(set_mtu(kIPv6MinimumMTU - 1));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name)).mtu,
+            kIPv6MinimumMTU - 1);
+  addrs = ASSERT_NO_ERRNO_AND_VALUE(
+      WaitForIfInet6Addresses(link.name, addr_hex, /*expect_present=*/false));
+  EXPECT_EQ(std::find_if(addrs.begin(), addrs.end(),
+                         [&addr_hex](const IfInet6Address& addr) {
+                           return addr.addr_hex == addr_hex;
+                         }),
+            addrs.end())
+      << "IPv6 address " << addr_hex << " still found on " << link.name;
+
+  // The interface must reject an IPv6 address while the MTU is too low.
+  EXPECT_THAT(LinkAddLocalAddr(nlsk, link.index, AF_INET6,
+                               /*prefixlen=*/128, &dev_ipv6_addr,
+                               sizeof(dev_ipv6_addr)),
+              PosixErrorIs(EINVAL));
+
+  // Raising the MTU to the IPv6 minimum must accept the address again.
+  ASSERT_NO_ERRNO(set_mtu(kIPv6MinimumMTU));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name)).mtu,
+            kIPv6MinimumMTU);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(nlsk, link.index, AF_INET6,
+                                   /*prefixlen=*/128, &dev_ipv6_addr,
+                                   sizeof(dev_ipv6_addr)));
+  addrs = ASSERT_NO_ERRNO_AND_VALUE(
+      WaitForIfInet6Addresses(link.name, addr_hex, /*expect_present=*/true));
+  EXPECT_TRUE(std::any_of(addrs.begin(), addrs.end(),
+                          [&addr_hex](const IfInet6Address& addr) {
+                            return addr.addr_hex == addr_hex;
+                          }))
+      << "IPv6 address " << addr_hex << " not restored on " << link.name;
+}
+
+// Bringing a TAP interface up when its MTU is below the minimum MTU
+// required for IPv6 (1280) must succeed, even though the automatic IPv6
+// link-local address assignment cannot complete at that MTU.
+TEST_F(TuntapTest, TapDownAndUpBelowMinimumMTU) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  constexpr uint32_t kIPv6MinimumMTU = 1280;
+
+  FileDescriptor tun = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr = {};
+  ifr.ifr_flags = IFF_TAP;
+  // Leave ifr.ifr_name empty and let the kernel assign a name.
+  ASSERT_THAT(ioctl(tun.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+  struct ifreq ifr_get = {};
+  ASSERT_THAT(ioctl(tun.get(), TUNGETIFF, &ifr_get), SyscallSucceeds());
+  const auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifr_get.ifr_name));
+
+  // Use a unicast MAC address so that bringing the interface up attempts
+  // to assign an IPv6 link-local address derived from it. The MAC must be
+  // set while the interface is down (Linux rejects address changes while up).
+  ASSERT_NO_ERRNO(LinkSetMacAddr(link.index, kMacA, sizeof(kMacA)));
+
+  if (!IsRunningOnGvisor()) {
+    // FIXME(b/110961832): gVisor always creates enabled/up'd interfaces.
+    ASSERT_NO_ERRNO(LinkChangeFlags(link.index, IFF_UP, IFF_UP));
+  }
+
+  FileDescriptor nlsk =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  auto set_mtu = [&](uint32_t mtu) {
+    struct {
+      struct nlmsghdr hdr;
+      struct ifinfomsg ifm;
+      struct rtattr attr;
+      uint32_t mtu;
+    } req = {};
+    req.hdr.nlmsg_len = sizeof(req);
+    req.hdr.nlmsg_type = RTM_SETLINK;
+    req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    req.hdr.nlmsg_seq = 1;
+    req.ifm.ifi_family = AF_UNSPEC;
+    req.ifm.ifi_index = link.index;
+    req.attr.rta_type = IFLA_MTU;
+    req.attr.rta_len = RTA_LENGTH(sizeof(req.mtu));
+    req.mtu = mtu;
+    return NetlinkRequestAckOrError(nlsk, req.hdr.nlmsg_seq, &req, sizeof(req));
+  };
+
+  ASSERT_NO_ERRNO(set_mtu(kIPv6MinimumMTU - 1));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name)).mtu,
+            kIPv6MinimumMTU - 1);
+
+  ASSERT_NO_ERRNO(LinkChangeFlags(link.index, 0, IFF_UP));
+  ASSERT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name)).flags & IFF_UP,
+            0);
+
+  // Bringing the interface up at an MTU below the IPv6 minimum must succeed
+  // and must not assign an IPv6 link-local address.
+  ASSERT_NO_ERRNO(LinkChangeFlags(link.index, IFF_UP, IFF_UP));
+  const auto up_link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name));
+  EXPECT_NE(up_link.flags & IFF_UP, 0);
+  EXPECT_EQ(up_link.mtu, kIPv6MinimumMTU - 1);
+
+  auto addrs = ASSERT_NO_ERRNO_AND_VALUE(IfInet6Addresses());
+  EXPECT_FALSE(std::any_of(addrs.begin(), addrs.end(),
+                           [&link](const IfInet6Address& addr) {
+                             return addr.dev_name == link.name &&
+                                    addr.addr_hex.compare(0, 4, "fe80") == 0;
+                           }))
+      << "IPv6 link-local address assigned on " << link.name
+      << " below the minimum MTU";
+
+  // Raising the MTU to the IPv6 minimum must succeed.
+  ASSERT_NO_ERRNO(set_mtu(kIPv6MinimumMTU));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name)).mtu,
+            kIPv6MinimumMTU);
+}
 
 TEST_F(TuntapTest, CreateInterfaceNoCap) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));

@@ -289,6 +289,7 @@ go_test(
         "addressable_endpoint_state_test.go",
         "ndp_restore_test.go",
         "ndp_test.go",
+        "nic_mtu_test.go",
         "nud_test.go",
         "stack_test.go",
         "transport_demuxer_test.go",

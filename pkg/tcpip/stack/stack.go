@@ -1357,20 +1357,48 @@ func (s *Stack) SetNICName(id tcpip.NICID, name string) tcpip.Error {
 	return nil
 }
 
+// MTUChange describes the IPv6 state that SetNICMTU removed from a NIC when
+// the new MTU stopped IPv6 on it. Only bounded non-loopback NICs can be affected.
+type MTUChange struct {
+	// RemovedAddresses are the IPv6 addresses removed from the NIC when IPv6 was stopped.
+	RemovedAddresses []tcpip.ProtocolAddress
+
+	// RemovedRoutes are the routes removed from the NIC when IPv6 was stopped.
+	RemovedRoutes []tcpip.Route
+}
+
 // SetNICMTU sets a NIC's MTU.
-func (s *Stack) SetNICMTU(id tcpip.NICID, mtu uint32) tcpip.Error {
+//
+// If the new MTU is below the IPv6 minimum MTU, IPv6 is stopped on the NIC:
+// its IPv6 addresses and routes are removed and the IPv6 endpoint is
+// disabled. The removed addresses and routes are returned so the caller can
+// report the removal.
+func (s *Stack) SetNICMTU(id tcpip.NICID, mtu uint32) (MTUChange, tcpip.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	nic, ok := s.nics[id]
 	if !ok {
-		return &tcpip.ErrUnknownNICID{}
+		return MTUChange{}, &tcpip.ErrUnknownNICID{}
 	}
 	if mtu < nic.minMTU || (nic.maxMTU != 0 && mtu > nic.maxMTU) {
-		return &tcpip.ErrInvalidOptionValue{}
+		return MTUChange{}, &tcpip.ErrInvalidOptionValue{}
 	}
+	oldMTU := nic.NetworkLinkEndpoint.MTU()
 	nic.NetworkLinkEndpoint.SetMTU(mtu)
-	return nil
+	removedAddresses, removedRoutes := nic.ipv6MTUChanged(oldMTU)
+	return MTUChange{RemovedAddresses: removedAddresses, RemovedRoutes: removedRoutes}, nil
+}
+
+// NICIPv6Blocked reports whether IPv6 is blocked on the NIC with the given
+// ID, for example because its MTU is below the IPv6 minimum MTU. It returns
+// false if no such NIC exists.
+func (s *Stack) NICIPv6Blocked(id tcpip.NICID) bool {
+	nic, err := s.GetNICByID(id)
+	if err != nil {
+		return false
+	}
+	return nic.ipv6Blocked(header.IPv6ProtocolNumber)
 }
 
 // NICInfo captures the name and addresses assigned to a NIC.
