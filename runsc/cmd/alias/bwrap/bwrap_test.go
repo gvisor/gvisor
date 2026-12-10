@@ -40,6 +40,9 @@ const (
 // permsPtr returns a pointer to perms, for sandbox.Mount.Mode.
 func permsPtr(perms uint32) *uint32 { return &perms }
 
+// fdPtr returns a pointer to fd, for bwrapConfig.InfoFD and BlockFD.
+func fdPtr(fd int) *int { return &fd }
+
 // wantIDMappings returns the mappings bwrap is expected to build for an
 // unshared user namespace that runs as containerID.
 func wantIDMappings(containerID, hostID uint32) []specs.LinuxIDMapping {
@@ -962,6 +965,34 @@ func TestParseFlags(t *testing.T) {
 			errContains: "Unknown option: --unknown",
 		},
 		{
+			// A repeated flag replaces the earlier FD.
+			name: "InfoAndBlockFD",
+			args: []string{"--info-fd", "5", "--block-fd", "4", "--info-fd", "3", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:     os.Environ(),
+				UID:     -1,
+				GID:     -1,
+				InfoFD:  fdPtr(3),
+				BlockFD: fdPtr(4),
+				Args:    []string{"bash"},
+			},
+		},
+		{
+			name:        "InfoFDNotANumber",
+			args:        []string{"--info-fd", "x", "bash"},
+			errContains: `--info-fd: "x" is not a valid file descriptor`,
+		},
+		{
+			name:        "BlockFDNegative",
+			args:        []string{"--block-fd", "-1", "bash"},
+			errContains: `--block-fd: "-1" is not a valid file descriptor`,
+		},
+		{
+			name:        "MissingInfoFDArg",
+			args:        []string{"--info-fd"},
+			errContains: "--info-fd takes 1 argument",
+		},
+		{
 			name:        "MissingDirArg",
 			args:        []string{"--dir"},
 			errContains: "--dir takes 1 argument",
@@ -1238,5 +1269,35 @@ func mkdirMode(t *testing.T, path string, mode os.FileMode) {
 	}
 	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestHandshakeSignal tests that a signal stops the --info-fd and --block-fd
+// steps, and that --info-fd gets nothing after the signal.
+func TestHandshakeSignal(t *testing.T) {
+	pipe := func() [2]int {
+		var p [2]int
+		if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { unix.Close(p[0]); unix.Close(p[1]) })
+		return p
+	}
+	sigCh := make(chan os.Signal, 1)
+	sigCh <- unix.SIGTERM
+	info := pipe()
+	if sig, err := writeInfo(info[1], 1, sigCh); sig != unix.SIGTERM || err != nil {
+		t.Errorf("writeInfo() = %v, %v, want %v, nil", sig, err, unix.SIGTERM)
+	}
+	// writeInfo released the write end, so a read gets end of file.
+	if n, err := unix.Read(info[0], make([]byte, 1)); n != 0 || err != nil {
+		t.Errorf("read from --info-fd = %d, %v, want end of file", n, err)
+	}
+
+	// A --block-fd with no data waits until the signal.
+	block := pipe()
+	go func() { sigCh <- unix.SIGINT }()
+	if sig := waitBlock(block[0], sigCh); sig != unix.SIGINT {
+		t.Errorf("waitBlock() = %v, want %v", sig, unix.SIGINT)
 	}
 }

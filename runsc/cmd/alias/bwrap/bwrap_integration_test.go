@@ -16,8 +16,10 @@ package bwrap
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1393,4 +1395,89 @@ func TestVersion(t *testing.T) {
 			t.Errorf("stdout = %q, want %q", got, want)
 		}
 	})
+}
+
+// TestInfoAndBlockFD tests that runsc writes --info-fd before any program runs
+// in the sandbox, runs the command only after --block-fd has data, and stops
+// the sandbox on a signal during the wait.
+func TestInfoAndBlockFD(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	for _, tc := range []struct {
+		name     string
+		sig      unix.Signal
+		wantCode int
+		wantOut  string
+	}{
+		{name: "Released", wantOut: "ran\n"},
+		{name: "Signal", sig: unix.SIGTERM, wantCode: 128 + int(unix.SIGTERM)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			infoRead, infoWrite, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer infoRead.Close()
+			blockRead, blockWrite, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer blockWrite.Close()
+			root := newRunRootDir(t)
+			cmd := exec.Command(specutils.ExePath, "--root", root, "bwrap", "--ro-bind", "/", "/", "--info-fd", "3", "--block-fd", "4", "--", "/bin/echo", "ran")
+			cmd.ExtraFiles = []*os.File{infoWrite, blockRead}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := testutil.StartCmd(cmd); err != nil {
+				t.Fatal(err)
+			}
+			infoWrite.Close()
+			blockRead.Close()
+
+			// End of file also shows that no runsc process keeps --info-fd.
+			data, err := io.ReadAll(infoRead)
+			if err != nil {
+				t.Fatalf("reading --info-fd: %v", err)
+			}
+			var info map[string]int
+			if err := json.Unmarshal(data, &info); err != nil || info["child-pid"] <= 0 {
+				t.Fatalf("--info-fd = %q, want a JSON object with a child-pid", data)
+			}
+			if err := unix.Kill(info["child-pid"], 0); err != nil {
+				t.Errorf("child-pid %d does not run: %v", info["child-pid"], err)
+			}
+			// The sandbox init process has not started.
+			if out, err := exec.Command(specutils.ExePath, "--root", root, "list").Output(); err != nil || !strings.Contains(string(out), "created") {
+				t.Errorf("runsc list = %q, %v, want a created sandbox", out, err)
+			}
+
+			if tc.sig != 0 {
+				if err := cmd.Process.Signal(tc.sig); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := blockWrite.Write([]byte{0}); err != nil {
+				t.Fatal(err)
+			}
+			code := 0
+			var exitErr *exec.ExitError
+			if err := testutil.WaitCmd(cmd); errors.As(err, &exitErr) {
+				code = exitErr.ExitCode()
+			} else if err != nil {
+				t.Fatalf("runsc bwrap: %v", err)
+			}
+			if code != tc.wantCode {
+				t.Errorf("exit code = %d, want %d\nStderr: %s", code, tc.wantCode, stderr.String())
+			}
+			if got := stdout.String(); got != tc.wantOut {
+				t.Errorf("stdout = %q, want %q", got, tc.wantOut)
+			}
+			if out, _ := exec.Command(specutils.ExePath, "--root", root, "list", "--quiet").Output(); len(bytes.TrimSpace(out)) > 0 {
+				t.Errorf("sandboxes left after runsc exits: %q", out)
+			}
+		})
+	}
 }

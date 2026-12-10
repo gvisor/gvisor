@@ -86,6 +86,25 @@ func (s *Sandbox) Bundle() string
 
 Returns the path to the OCI bundle directory for this sandbox.
 
+#### Start
+
+```go
+func (s *Sandbox) Start(ctx context.Context) error
+```
+
+Starts the init process of a sandbox that `New` created with
+`WithDeferredStart`.
+
+#### PID
+
+```go
+func (s *Sandbox) PID() int
+```
+
+Returns the host PID of the sandbox process, which runs gVisor's kernel, if
+`New` created the sandbox with `WithDeferredStart`. Otherwise it returns 0. The
+process runs outside the sandbox, with the capabilities of gVisor's kernel.
+
 ### Option
 
 `Option` is a function type used to configure a sandbox.
@@ -120,6 +139,15 @@ func WithID(id string) Option
 
 Sets a specific sandbox ID. If not set, a unique ID will be generated
 automatically.
+
+### WithDeferredStart
+
+```go
+func WithDeferredStart() Option
+```
+
+Makes `New` create the sandbox without starting its init process, so no program
+runs inside the sandbox until `Start`. It does not work with `WithSnapshot`.
 
 ### WithNetworking
 

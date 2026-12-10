@@ -24,6 +24,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -98,6 +99,10 @@ type bwrapConfig struct {
 	// PrintVersion reports whether to print the version instead of running a
 	// command.
 	PrintVersion bool
+	// InfoFD is the --info-fd file descriptor, or nil.
+	InfoFD *int
+	// BlockFD is the --block-fd file descriptor, or nil.
+	BlockFD *int
 }
 
 // String returns a string representation of the bwrapConfig.
@@ -460,11 +465,163 @@ func mkdir(path string, perms uint32, uid, gid int) error {
 	return unix.Chmod(path, perms|st.Mode&unix.S_ISGID)
 }
 
+// takeFD checks that runsc inherited fd, open for writing if writable is true
+// and for reading otherwise. It then makes fd close-on-exec, so that the runsc
+// processes that run the sandbox do not keep it open.
+func takeFD(fd int, name string, writable bool) error {
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err == nil && flags&unix.FD_CLOEXEC != 0 {
+		// runsc opens its own descriptors close-on-exec.
+		err = unix.EBADF
+	}
+	if err == nil {
+		var mode int
+		mode, err = unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		if acc := mode & unix.O_ACCMODE; err == nil && (writable && acc == unix.O_RDONLY || !writable && acc == unix.O_WRONLY) {
+			err = unix.EBADF
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("bwrap: Invalid --%s %d: %v", name, fd, err)
+	}
+	unix.CloseOnExec(fd)
+	return nil
+}
+
+// release closes the open file of fd and puts /dev/null at fd, so that a later
+// open, or a use of fd as a stdio descriptor, does not get another file.
+func release(fd int) {
+	null, err := unix.Open(os.DevNull, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		unix.Close(fd)
+		return
+	}
+	unix.Dup3(null, fd, unix.O_CLOEXEC)
+	unix.Close(null)
+}
+
+// pendingSignal returns the signal waiting in sigCh, if any.
+func pendingSignal(sigCh <-chan os.Signal) os.Signal {
+	select {
+	case sig := <-sigCh:
+		return sig
+	default:
+		return nil
+	}
+}
+
+// awaitFD waits until fd has one of events or an error. It returns a signal
+// from sigCh if one arrives before or during the wait, and nil otherwise.
+func awaitFD(fd int, events int16, sigCh <-chan os.Signal) os.Signal {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: events}}, -1); err != unix.EINTR {
+				return
+			}
+		}
+	}()
+	select {
+	case sig := <-sigCh:
+		return sig
+	case <-done:
+		return pendingSignal(sigCh)
+	}
+}
+
+// handshake writes --info-fd, waits for --block-fd, and then starts the
+// sandbox init process, so that no program runs inside the sandbox before the
+// --block-fd wait ends. If a signal arrives, handshake returns it and does
+// nothing more.
+func (c *bwrapConfig) handshake(ctx context.Context, sb *sandbox.Sandbox, sigCh <-chan os.Signal) (os.Signal, error) {
+	if c.InfoFD != nil {
+		if sig, err := writeInfo(*c.InfoFD, sb.PID(), sigCh); sig != nil || err != nil {
+			return sig, err
+		}
+	}
+	if c.BlockFD != nil {
+		if sig := waitBlock(*c.BlockFD, sigCh); sig != nil {
+			return sig, nil
+		}
+	}
+	if sig := pendingSignal(sigCh); sig != nil {
+		return sig, nil
+	}
+	err := sb.Start(ctx)
+	// A signal to the process group can also stop `runsc start`.
+	if sig := pendingSignal(sigCh); sig != nil {
+		return sig, nil
+	}
+	return nil, err
+}
+
+// writeInfo writes the --info-fd JSON object, with pid as "child-pid", to fd,
+// and releases fd. If a signal arrives before the write, writeInfo writes
+// nothing and returns the signal.
+func writeInfo(fd, pid int, sigCh <-chan os.Signal) (os.Signal, error) {
+	defer release(fd)
+	data := fmt.Appendf(nil, "{\n    \"child-pid\": %d\n}\n", pid)
+	if sig := awaitFD(fd, unix.POLLOUT, sigCh); sig != nil {
+		return sig, nil
+	}
+	// The object is smaller than PIPE_BUF, so a pipe takes it in one write.
+	if _, err := unix.Write(fd, data); err != nil {
+		return nil, fmt.Errorf("failed to write to --%s: %v", flagInfoFD, err)
+	}
+	return nil, nil
+}
+
+// waitBlock waits until fd has data to read or reaches end of file, reads at
+// most one byte, and releases fd. If a signal arrives first, waitBlock returns
+// it.
+func waitBlock(fd int, sigCh <-chan os.Signal) os.Signal {
+	defer release(fd)
+	if sig := awaitFD(fd, unix.POLLIN, sigCh); sig != nil {
+		return sig
+	}
+	var b [1]byte
+	unix.Read(fd, b[:])
+	return nil
+}
+
 // do runs the command in a gVisor sandbox and records its exit status.
 func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
+	// With --info-fd or --block-fd, runsc creates the sandbox, does the
+	// handshake, and then starts it. A signal during these steps stops the
+	// sandbox, as it would stop bubblewrap. A signal that runsc started with
+	// ignored stays ignored.
+	gated := c.InfoFD != nil || c.BlockFD != nil
+	var sigCh chan os.Signal
+	if gated {
+		if c.InfoFD != nil {
+			if err := takeFD(*c.InfoFD, flagInfoFD, true /* writable */); err != nil {
+				return util.Errorf("%v", err)
+			}
+		}
+		if c.BlockFD != nil {
+			if err := takeFD(*c.BlockFD, flagBlockFD, false /* writable */); err != nil {
+				return util.Errorf("%v", err)
+			}
+		}
+		sigCh = make(chan os.Signal, 1)
+		for _, sig := range []os.Signal{unix.SIGINT, unix.SIGTERM, unix.SIGHUP, unix.SIGQUIT} {
+			if !signal.Ignored(sig) {
+				signal.Notify(sigCh, sig)
+			}
+		}
+		// The handler stays until do returns, so that a signal before the
+		// Exec signal relay starts does not end runsc and leave the sandbox
+		// behind.
+		defer signal.Stop(sigCh)
+	}
+
 	opts, err := c.prepareSandbox()
 	if err != nil {
 		return util.Errorf("%v", err)
+	}
+	if gated {
+		opts = append(opts, sandbox.WithDeferredStart())
 	}
 	// Configure the sandbox to invoke the current runsc executable.
 	if err := os.Setenv(sandbox.RunscPathEnvVar, specutils.ExePath); err != nil {
@@ -480,6 +637,17 @@ func do(ctx context.Context, c *bwrapConfig, waitStatus *unix.WaitStatus) subcom
 			log.Warningf("bwrap: failed to clean up sandbox: %v", err)
 		}
 	}()
+	if gated {
+		sig, err := c.handshake(ctx, sb, sigCh)
+		if err != nil {
+			return util.Errorf("bwrap: %v", err)
+		}
+		if sig != nil {
+			log.Infof("bwrap: stopping the sandbox on %v", sig)
+			*waitStatus = unix.WaitStatus(sig.(unix.Signal))
+			return subcommands.ExitSuccess
+		}
+	}
 
 	execOpts := []sandbox.ExecOption{
 		sandbox.WithExecStdio(os.Stdin, os.Stdout, os.Stderr),

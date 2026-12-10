@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,8 +90,9 @@ type Options struct {
 	skipBaseEnv           bool
 
 	// Runtime behavior.
-	debug    bool
-	debugLog string
+	debug      bool
+	debugLog   string
+	deferStart bool
 }
 
 // Option configures the Options struct.
@@ -300,6 +302,16 @@ func WithStateDir(dir string) Option {
 	}
 }
 
+// WithDeferredStart makes New create the sandbox without starting its init
+// process, so no program runs inside the sandbox. Start starts it. Until
+// then, Exec does not run the command and reports a non-zero exit code. The
+// option does not work with WithSnapshot.
+func WithDeferredStart() Option {
+	return func(o *Options) {
+		o.deferStart = true
+	}
+}
+
 // WithDebug turns on the sandbox's debug logging. The logs are written to
 // logPath, or to standard error when it is empty.
 func WithDebug(logPath string) Option {
@@ -309,13 +321,20 @@ func WithDebug(logPath string) Option {
 	}
 }
 
-// Sandbox represents a running gVisor sandbox where applications
+// Sandbox represents a gVisor sandbox where applications
 // run inside.
 type Sandbox struct {
 	id        string
 	bundleDir string
 	runscPath string
 	rootState string
+
+	// globalArgs are the global runsc flags that New used, which Start needs
+	// again.
+	globalArgs []string
+
+	// pid is the host PID of the sandbox process, or 0 if it is unknown.
+	pid int
 
 	// ownStateDir means Close should remove rootState.
 	ownStateDir bool
@@ -502,6 +521,9 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	if os.Geteuid() != 0 && options.network == NetworkModeSandbox {
 		return nil, fmt.Errorf("sandbox networking requires running as root")
 	}
+	if options.deferStart && options.snapshot != nil {
+		return nil, fmt.Errorf("a sandbox with a deferred start cannot restore a snapshot")
+	}
 
 	stateDir = options.stateDir
 	ownStateDir = stateDir == ""
@@ -599,11 +621,16 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	}
 
 	// Launch the sandbox in detached mode via os/exec.
-	args := append(options.runscGlobalArgs(), globalFlags...)
+	sb.globalArgs = append(options.runscGlobalArgs(), globalFlags...)
+	args := slices.Clone(sb.globalArgs)
 
-	if isCheckpointRestore {
+	pidFile := filepath.Join(sb.bundleDir, "sandbox.pid")
+	switch {
+	case options.deferStart:
+		args = append(args, "create", "--bundle", sb.bundleDir, "--pid-file", pidFile, sb.id)
+	case isCheckpointRestore:
 		args = append(args, "restore", "--image-path", checkpointRestoreDir, "--detach", sb.id)
-	} else {
+	default:
 		args = append(args, "run")
 		args = append(args, runFlags...)
 		args = append(args, "--bundle", sb.bundleDir, "--detach", sb.id)
@@ -618,6 +645,9 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 		cmd.Stderr = f
 	}
 	if err := cmd.Run(); err != nil {
+		// runsc can fail after it starts the sandbox processes, for example
+		// on a signal to the process group. Close stops them, if any.
+		sb.Close(context.WithoutCancel(ctx))
 		if msg := readFileTrimmed(errFile); msg != "" {
 			return nil, fmt.Errorf("failed to create sandbox via subprocess: %v: %s", err, msg)
 		}
@@ -625,7 +655,33 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	}
 
 	created = true
+	if options.deferStart {
+		pid, err := readPidFile(pidFile)
+		if err != nil {
+			if closeErr := sb.Close(ctx); closeErr != nil {
+				log.Warningf("failed to clean up sandbox %s: %v", sb.id, closeErr)
+			}
+			return nil, fmt.Errorf("failed to read the sandbox PID: %w", err)
+		}
+		sb.pid = pid
+	}
 	return sb, nil
+}
+
+// Start starts the init process of a sandbox that New created with
+// WithDeferredStart.
+func (s *Sandbox) Start(ctx context.Context) error {
+	args := append(slices.Clone(s.globalArgs), "start", s.id)
+	cmd := exec.CommandContext(ctx, s.runscPath, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := bytes.TrimSpace(stderr.Bytes()); len(msg) > 0 {
+			return fmt.Errorf("failed to start sandbox: %v: %s", err, msg)
+		}
+		return fmt.Errorf("failed to start sandbox: %v", err)
+	}
+	return nil
 }
 
 // ExecOption configures a single command run by Exec.
@@ -803,6 +859,14 @@ func (s *Sandbox) Close(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// PID returns the host PID of the sandbox process, which runs gVisor's kernel,
+// if New created the sandbox with WithDeferredStart. Otherwise it returns 0.
+// The process runs outside the sandbox, with the capabilities of gVisor's
+// kernel, not those of the commands in the sandbox.
+func (s *Sandbox) PID() int {
+	return s.pid
 }
 
 // Bundle returns the path to the OCI bundle directory for this sandbox.

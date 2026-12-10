@@ -138,6 +138,8 @@ application itself sits in a host namespace.
 | `--new-session` | None | No-op. The flag exists to block `TIOCSTI` input injection into the host terminal, and the Sentry leaves `TIOCSTI` unimplemented. | No-op. The protection it asks for is already in place. |
 | `--die-with-parent` | None | No-op. The sandbox init process is a placeholder and the command runs as an exec inside it, so there is no parent-child relationship for `PR_SET_PDEATHSIG` to act on. | Accepted and ignored. Nothing signals the command when `runsc`'s parent dies. |
 | `--as-pid-1` | None | Runs the command as PID 1 of a new PID namespace inside the sandbox. When it exits, every process left in that namespace is killed. Without the flag, the placeholder init process is PID 1. | Does not require `--unshare-pid`, because the sandbox always has its own PID namespace. |
+| `--info-fd` | `<FD>` | Before any program runs inside the sandbox, writes `{"child-pid": N}` to `FD` and closes it. `FD` must be an inherited, writable descriptor. | Writes no `*-namespace` fields. `N` is the host PID of the sandbox process, which runs gVisor's kernel, not the command. That process runs outside the sandbox, has the capabilities of gVisor's kernel (not those of `--cap-drop`), and does not run the command's threads. Do not join its namespaces or trace it. |
+| `--block-fd` | `<FD>` | Waits until `FD` has data to read or reaches end of file, then runs the command. `--info-fd` is written first. No program runs inside the sandbox during the wait. `FD` must be an inherited, readable descriptor. | `SIGINT`, `SIGTERM`, `SIGHUP` or `SIGQUIT` during `--info-fd` or `--block-fd` stops the sandbox, and `runsc` exits with 128 plus the signal number instead of dying of the signal. |
 
 <!-- mdformat on -->
 
