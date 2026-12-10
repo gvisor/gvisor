@@ -16,10 +16,12 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/limits.h>
+#include <linux/memfd.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -1203,6 +1205,70 @@ TEST(StatSparseTest, TmpfsSparseBlocks) {
 
   ASSERT_THAT(ftruncate(fd.get(), 0), SyscallSucceeds());
   expect_blocks("shrink to 0", 0);
+}
+
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif  // F_ADD_SEALS
+
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif  // F_SEAL_GROW
+
+TEST(StatSparseTest, MemfdGrowSealedFallocateNoBlocks) {
+  auto expect_size_and_blocks = [](int fd, const char* step, off_t want_size,
+                                   blkcnt_t want_blocks) {
+    SCOPED_TRACE(step);
+    struct stat st;
+    ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_size, want_size);
+    EXPECT_EQ(st.st_blocks, want_blocks);
+    struct kernel_statx stx;
+    int ret = statx(fd, "", AT_EMPTY_PATH, STATX_BLOCKS, &stx);
+    if (!IsRunningOnGvisor() && ret < 0 && errno == ENOSYS) {
+      return;
+    }
+    ASSERT_THAT(ret, SyscallSucceeds());
+    EXPECT_EQ(stx.stx_blocks, static_cast<uint64_t>(want_blocks));
+  };
+
+  // Empty memfd with F_SEAL_GROW: fallocate past EOF fails with EPERM and
+  // allocates no blocks.
+  int raw_fd;
+  ASSERT_THAT(raw_fd = syscall(SYS_memfd_create, "stat_sealed_empty",
+                               MFD_ALLOW_SEALING),
+              SyscallSucceeds());
+  const FileDescriptor empty_fd(raw_fd);
+  ASSERT_THAT(fcntl(empty_fd.get(), F_ADD_SEALS, F_SEAL_GROW),
+              SyscallSucceeds());
+  EXPECT_THAT(RetryEINTR(fallocate)(empty_fd.get(), 0, 0, kPageSize),
+              SyscallFailsWithErrno(EPERM));
+  expect_size_and_blocks(empty_fd.get(), "empty grow-sealed fallocate", 0, 0);
+
+  // Non-empty sparse memfd with F_SEAL_GROW: fallocate extending past EOF fails
+  // without allocating blocks for the in-bounds prefix, while an in-bounds
+  // fallocate still allocates blocks.
+  ASSERT_THAT(raw_fd = syscall(SYS_memfd_create, "stat_sealed_sparse",
+                               MFD_ALLOW_SEALING),
+              SyscallSucceeds());
+  const FileDescriptor sparse_fd(raw_fd);
+  const off_t kInitialSize = 2 * kPageSize;
+  ASSERT_THAT(ftruncate(sparse_fd.get(), kInitialSize), SyscallSucceeds());
+  ASSERT_THAT(fcntl(sparse_fd.get(), F_ADD_SEALS, F_SEAL_GROW),
+              SyscallSucceeds());
+  EXPECT_THAT(RetryEINTR(fallocate)(sparse_fd.get(), 0, 0, 3 * kPageSize),
+              SyscallFailsWithErrno(EPERM));
+  expect_size_and_blocks(sparse_fd.get(), "sparse grow-sealed fallocate",
+                         kInitialSize, 0);
+
+  struct stat st;
+  ASSERT_THAT(fstat(sparse_fd.get(), &st), SyscallSucceeds());
+  SKIP_IF(!IsRunningOnGvisor() &&
+          st.st_blksize != static_cast<blksize_t>(kPageSize));
+  ASSERT_THAT(RetryEINTR(fallocate)(sparse_fd.get(), 0, 0, kPageSize),
+              SyscallSucceeds());
+  expect_size_and_blocks(sparse_fd.get(), "in-bounds fallocate", kInitialSize,
+                         kPageSize / 512);
 }
 
 }  // namespace
