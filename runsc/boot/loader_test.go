@@ -310,6 +310,60 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 }
 
+func TestRestoreSubcontainerRejectedAfterCheckpointOpenFails(t *testing.T) {
+	conf := testConfig()
+	l, cleanup, err := createLoader(conf, testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := os.NewFile(uintptr(sockets[0]), "checkpoint gofer client")
+	defer client.Close()
+	gofer := os.NewFile(uintptr(sockets[1]), "checkpoint gofer")
+	defer gofer.Close()
+
+	cm := l.ctrl.manager
+	restoreDone := make(chan error, 1)
+	go func() {
+		restoreDone <- cm.Restore(&sentryapi.RestoreOpts{
+			FilePayload:        urpc.FilePayload{Files: []*os.File{client}},
+			UseCheckpointGofer: true,
+		}, &sentryapi.RestoreReply{})
+	}()
+	// Wait for the restore to ask the gofer to open the checkpoint image.
+	if err := gofer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gofer.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("waiting for the checkpoint open request: %v", err)
+	}
+	if err := func() error {
+		// Delay the restore failure notification until the subcontainer RPC returns.
+		l.lifecycleCPUs.mu.Lock()
+		defer l.lifecycleCPUs.mu.Unlock()
+		if err := gofer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		spec := testSpec()
+		spec.Process.Terminal = true
+		return cm.RestoreSubcontainer(&sentryapi.StartArgs{
+			CID: "sub", Conf: conf, Spec: spec,
+			FilePayload: urpc.FilePayload{Files: []*os.File{client}},
+		}, &sentryapi.RestoreReply{})
+	}(); err == nil || !strings.Contains(err.Error(), "sandbox is not being restored, cannot restore subcontainer") {
+		t.Errorf("RestoreSubcontainer: got %v, want restore admission error", err)
+	}
+	if err := <-restoreDone; err == nil || !strings.Contains(err.Error(), "failed to open state file") {
+		t.Errorf("Restore: got %v, want checkpoint open failure", err)
+	}
+}
+
 // watchStartupHeapReleases replaces l.freeOSMemory. It returns a channel that
 // receives a value for each release.
 func watchStartupHeapReleases(l *Loader) <-chan struct{} {
@@ -369,7 +423,7 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	// Put the loader in the state that a restore leaves it in after the
 	// restored kernel starts (see containerManager.Restore and Loader.run).
 	l.mu.Lock()
-	l.state = restoringStarted
+	l.setStateLocked(restoringReady)
 	l.mu.Unlock()
 	l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
 	// A second trigger while the release is pending doesn't add a release.
@@ -2200,8 +2254,8 @@ func TestHostFSAccessForSave(t *testing.T) {
 			want:     filter.HostFSReadOnly,
 		},
 		{
-			name:     "restoringStarted returns installed level",
-			state:    restoringStarted,
+			name:     "restoringReady returns installed level",
+			state:    restoringReady,
 			directFS: true,
 			hostFS:   filter.HostFSReadWriteExistingFiles,
 			want:     filter.HostFSReadWriteExistingFiles,
@@ -2254,9 +2308,11 @@ func TestHostFSAccessForSave(t *testing.T) {
 			conf.DisableSeccomp = tc.disableSeccomp
 			l := &Loader{
 				root:   containerInfo{conf: conf},
-				state:  tc.state,
 				hostFS: tc.hostFS,
 			}
+			l.mu.Lock()
+			l.setStateLocked(tc.state)
+			l.mu.Unlock()
 			got, err := l.hostFSAccessForSave()
 			if tc.wantErr {
 				if err == nil {

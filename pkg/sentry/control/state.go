@@ -217,70 +217,83 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 	return nil
 }
 
-// Save saves the running system with the given options. If saveOpts.Resume is
-// true, the caller must call PostResume afterwards.
-func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSave(k, saveOpts, execOpts); err != nil {
-		return err
+// Save saves the running system with the given options. The first result
+// reports whether preparation must be resumed, even if saving fails.
+// withTPUPreparation excludes control API pause transitions during its argument.
+// It may be nil only when no TPU tasks exist.
+func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts, withTPUPreparation func(func() (bool, error)) (bool, error)) (resumeRequired bool, err error) {
+	// The configuration records a save hook that has completed. Each
+	// checkpoint resolves its own hook.
+	k.SaveRestoreExecConfig = nil
+	if err := preSave(k, execOpts, withTPUPreparation); err != nil {
+		return k.HasCheckpointState(tpuTasksStateKey), err
 	}
-	return saveOpts.Save(k.SupervisorContext(), k, w)
+	if err := preSaveCuda(k, saveOpts); err != nil {
+		// A double pause rejects CUDA preparation before cuda-checkpoint runs.
+		if err == errCudaCheckpointDoublePause {
+			return hasCheckpointPreparation(k), err
+		}
+		return false, err
+	}
+	resumeRequired = saveOpts.Resume && hasCheckpointPreparation(k)
+	return resumeRequired, saveOpts.Save(k.SupervisorContext(), k, w)
 }
 
-// preSave is called before saving the kernel.
-func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSaveTPU(k); err != nil {
+func preSave(k *kernel.Kernel, execOpts *controlapi.SaveRestoreExecOpts, withTPUPreparation func(func() (bool, error)) (bool, error)) error {
+	config, err := saveRestoreExecConfig(k, execOpts)
+	if err != nil {
+		return fmt.Errorf("failed to configure save/restore binary: %w", err)
+	}
+	if _, err := preSaveTPU(k, withTPUPreparation); err != nil {
 		return err
 	}
-
-	if execOpts.Argv != "" {
-		argv := strings.Split(execOpts.Argv, " ")
-		if err := ConfigureSaveRestoreExec(k, argv, execOpts.Timeout, execOpts.ContainerID); err != nil {
-			return fmt.Errorf("failed to configure save/restore binary: %w", err)
-		}
-		if err := SaveRestoreExec(k, SaveRestoreExecSave); err != nil {
-			return fmt.Errorf("failed to exec save/restore binary: %w", err)
-		}
+	if err := SaveRestoreExec(k, config, SaveRestoreExecSave); err != nil {
+		return fmt.Errorf("failed to exec save/restore binary: %w", err)
 	}
-	return preSaveCuda(k, o)
+	k.SaveRestoreExecConfig = config
+	return nil
 }
 
-// PostResume is called after resuming the kernel.
-//
-// Precondition: The kernel should be running.
-func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
-	if k.IsPaused() {
-		// The kernel is still paused (double-pause can happen with Docker which
-		// calls pause first and then checkpoint command). The final resume command
-		// will invoke save/restore binary if necessary.
-		return nil
-	}
+func hasCheckpointPreparation(k *kernel.Kernel) bool {
+	return k.SaveRestoreExecConfig != nil ||
+		k.HasCheckpointState(cudaCheckpointPathKey) ||
+		k.HasCheckpointState(tpuTasksStateKey)
+}
+
+// PostResume undoes recorded checkpoint preparation and kills the sandbox if
+// cleanup fails. It must run once per checkpoint and serialize with control API
+// pause transitions.
+func PostResume(k *kernel.Kernel) (err error) {
 	if k.TaskSet().IsExiting() {
 		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
 		// We can not invoke the save/restore binary on such a kernel.
 		return nil
 	}
-	// Undo preSave in reverse order.
-	if err := postResumeCuda(k, timeline); err != nil {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("failed to undo checkpoint preparation: %w", err)
+			log.Warningf("Killing the sandbox: %v", err)
+			k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		}
+	}()
+	if err := postResumeCuda(k, nil); err != nil {
+		// Application code cannot safely run after CUDA resume fails.
 		return err
 	}
-
-	if err := SaveRestoreExec(k, SaveRestoreExecResume); err != nil {
-		return fmt.Errorf("failed to wait for save/restore binary: %w", err)
+	if k.SaveRestoreExecConfig != nil {
+		if hookErr := SaveRestoreExec(k, k.SaveRestoreExecConfig, SaveRestoreExecResume); hookErr != nil {
+			err = fmt.Errorf("failed to wait for save/restore binary: %w", hookErr)
+		}
 	}
-
-	return postResumeTPU(k)
+	if k.HasCheckpointState(tpuTasksStateKey) {
+		err = errors.Join(err, postResumeTPU(k))
+	}
+	return err
 }
 
-// PostRestore is called after restoring the kernel.
-//
-// Precondition: The kernel should be running.
+// PostRestore finishes restoring the kernel. Tasks must be unpaused so that
+// CUDA and application helpers can run.
 func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
-	if k.IsPaused() {
-		// The kernel is still paused (double-pause can happen with Docker which
-		// calls pause first and then checkpoint command). The final resume command
-		// will invoke cuda-checkpoint if necessary.
-		return nil
-	}
 	if k.TaskSet().IsExiting() {
 		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
 		// We can not invoke cuda-checkpoint on such a kernel.
@@ -291,7 +304,7 @@ func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 		return err
 	}
 
-	if err := SaveRestoreExec(k, SaveRestoreExecRestore); err != nil {
+	if err := SaveRestoreExec(k, k.SaveRestoreExecConfig, SaveRestoreExecRestore); err != nil {
 		return fmt.Errorf("failed to wait for save/restore binary: %w", err)
 	}
 
@@ -299,18 +312,18 @@ func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 }
 
 // SaveRestoreExec creates a new process that executes the save/restore
-// binary specified by k.SaveRestoreExecConfig and waits for it to finish.
+// binary specified by config and waits for it to finish.
 //
-// Precondition: The kernel should be running; k.SetSaveRestoreExecConfig should
-// be setup with an argv, otherwise this function is a no-op.
-func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
-	if k.SaveRestoreExecConfig == nil {
+// The hook needs guest tasks to run before its timeout. If no hook is
+// configured, this function returns without starting a process.
+func SaveRestoreExec(k *kernel.Kernel, config *kernel.SaveRestoreExecConfig, mode SaveRestoreExecMode) error {
+	if config == nil {
 		return nil
 	}
 
-	leader := k.SaveRestoreExecConfig.LeaderTask
-	argv := k.SaveRestoreExecConfig.Argv
-	timeout := k.SaveRestoreExecConfig.Timeout
+	leader := config.LeaderTask
+	argv := config.Argv
+	timeout := config.Timeout
 	sctx := k.SupervisorContext()
 	contID := leader.ContainerID()
 	mntns := leader.MountNamespace()
@@ -372,7 +385,7 @@ func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
 	waitC := make(chan struct{})
 	go func() {
 		tg.WaitExited()
-		waitC <- struct{}{}
+		close(waitC)
 	}()
 	select {
 	case <-waitC:
@@ -387,25 +400,20 @@ func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
 	return nil
 }
 
-// ConfigureSaveRestoreExec sets the configuration for the save/restore binary.
-// If containerID is empty, the global init process will be used for the
-// save/restore binary's leader task.
-//
-// A previously stored configuration is replaced: a sandbox may be
-// checkpointed repeatedly, and the configuration also survives in the kernel
-// state across a restore. The leader task is always resolved anew, since a
-// task stored by an earlier call may have exited.
-func ConfigureSaveRestoreExec(k *kernel.Kernel, argv []string, timeout time.Duration, containerID string) error {
-	leader, err := findContainerInitProcess(k, containerID)
+// saveRestoreExecConfig resolves the hook and its leader for this checkpoint.
+func saveRestoreExecConfig(k *kernel.Kernel, opts *controlapi.SaveRestoreExecOpts) (*kernel.SaveRestoreExecConfig, error) {
+	if opts.Argv == "" {
+		return nil, nil
+	}
+	leader, err := findContainerInitProcess(k, opts.ContainerID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	k.SaveRestoreExecConfig = &kernel.SaveRestoreExecConfig{
-		Argv:       argv,
-		Timeout:    timeout,
+	return &kernel.SaveRestoreExecConfig{
+		Argv:       strings.Split(opts.Argv, " "),
+		Timeout:    opts.Timeout,
 		LeaderTask: leader,
-	}
-	return nil
+	}, nil
 }
 
 // findContainerInitProcess finds the init process (root of execution) associated with

@@ -48,6 +48,8 @@ const (
 	cudaCheckpointSequentialKey = "cuda-checkpoint-sequential"
 )
 
+var errCudaCheckpointDoublePause = errors.New("kernel is double paused before checkpoint")
+
 func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 	if o.CudaCheckpointPath == "" {
 		return nil
@@ -64,11 +66,17 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 		if k.IsPaused() {
 			// If the kernel is still paused, we don't understand/expect this state.
 			k.Pause() // Revert the unpause from above.
-			return fmt.Errorf("kernel is double paused before checkpoint")
+			return errCudaCheckpointDoublePause
 		}
 	}
 	sctx := k.SupervisorContext()
 	cudaProcs := cudaProcs(sctx, k, o.CudaCheckpointPath, k.NvidiaDriverVersion.Major())
+	if len(cudaProcs) == 0 {
+		if wasPaused {
+			k.Pause()
+		}
+		return nil
+	}
 	// FIXME: b/456299722
 	for _, tg := range cudaProcs {
 		tg.SigsegvLock()

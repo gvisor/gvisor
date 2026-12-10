@@ -205,6 +205,7 @@ go_test(
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/fsimpl/gofer",
         "//pkg/sentry/fsimpl/sys",
+        "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/seccheck",
