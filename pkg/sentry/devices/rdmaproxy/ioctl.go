@@ -126,6 +126,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 	staged := make(map[uint16][]byte)
 	// xlats records every rewritten data field for restore / copy-back.
 	var xlats []xlat
+	seen := make(map[uint16]struct{}, len(attrs))
 
 	var writeCmd uint32
 	if schema.Dma == DmaInvokeWrite {
@@ -139,6 +140,11 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 	// Translate each attribute strictly by its schema-declared type.
 	for i := range attrs {
 		a := &attrs[i]
+		if _, dup := seen[a.AttrID]; dup {
+			log.Warningf("rdmaproxy: duplicate attr id=%#x on object=%d method=%d", a.AttrID, hdr.ObjectID, hdr.MethodID)
+			return 0, linuxerr.EINVAL
+		}
+		seen[a.AttrID] = struct{}{}
 		typ, ok := schema.Attrs[a.AttrID]
 		if !ok || typ == AttrUnsupported {
 			log.Warningf("rdmaproxy: unsupported attr id=%#x on object=%d method=%d", a.AttrID, hdr.ObjectID, hdr.MethodID)
