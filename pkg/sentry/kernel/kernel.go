@@ -449,6 +449,10 @@ type Kernel struct {
 	//
 	// +checklocks:extMu
 	containerCgroupIDs map[string]string
+	// containerCgroupV1 records the v1 controllers established by the runtime.
+	// A directory registered for v2 does not authorize v1 attachment.
+	// +checklocks:extMu
+	containerCgroupV1 map[string]map[CgroupControllerType]struct{}
 	// containerCgroupOwners is rebuilt once after restore, avoiding a reverse
 	// scan for every container start. It is not checkpoint state.
 	// +checklocks:extMu
@@ -2859,7 +2863,7 @@ func (k *Kernel) RegisterContainerName(cid, containerName string) {
 
 // RegisterContainerCgroup reserves a guest cgroup directory so that a new
 // container cannot reuse a restored container's physical directory name.
-func (k *Kernel) RegisterContainerCgroup(cid string) error {
+func (k *Kernel) RegisterContainerCgroup(cid string, controllers ...CgroupControllerType) error {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 	k.initContainerCgroupOwnersLocked()
@@ -2874,6 +2878,17 @@ func (k *Kernel) RegisterContainerCgroup(cid string) error {
 	}
 	k.containerCgroupIDs[cid] = cid
 	k.containerCgroupOwners[cid] = cid
+	if len(controllers) != 0 {
+		if k.containerCgroupV1 == nil {
+			k.containerCgroupV1 = make(map[string]map[CgroupControllerType]struct{})
+		}
+		if k.containerCgroupV1[cid] == nil {
+			k.containerCgroupV1[cid] = make(map[CgroupControllerType]struct{}, len(controllers))
+		}
+		for _, ctrl := range controllers {
+			k.containerCgroupV1[cid][ctrl] = struct{}{}
+		}
+	}
 	return nil
 }
 
@@ -2887,20 +2902,50 @@ func (k *Kernel) initContainerCgroupOwnersLocked() {
 	}
 }
 
-// ContainerCgroupIDForExec returns the saved physical ID or an unreserved
-// candidate for a guest-created group. Unmapped groups still require owner
-// evidence. An empty ID means that another container reserves the candidate.
-func (k *Kernel) ContainerCgroupIDForExec(cid string) (id string, mapped bool) {
+// ContainerCgroupIDsForExec returns the runtime directory for this v1 controller,
+// or candidates that require creator/member evidence. The original owner name
+// survives CID remapping. No candidate may be reserved by another container.
+func (k *Kernel) ContainerCgroupIDsForExec(cid string, ctrl CgroupControllerType) (ids []string, mapped bool) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
-	if id, ok := k.containerCgroupIDs[cid]; ok {
-		return id, true
+	if _, ok := k.containerCgroupV1[cid][ctrl]; ok {
+		return []string{k.containerCgroupIDs[cid]}, true
 	}
+	k.containerCPUMu.Lock()
+	original, selected := cid, ""
+	if owner := k.containerCPU.owners[cid]; owner != nil {
+		selected = owner.execCgroupIDs[ctrl]
+		if owner.cgroupID != "" {
+			original = owner.cgroupID
+		}
+	}
+	k.containerCPUMu.Unlock()
 	k.initContainerCgroupOwnersLocked()
-	if _, reserved := k.containerCgroupOwners[cid]; reserved {
-		return "", false
+	for _, id := range []string{selected, original, cid} {
+		if id == "" || slices.Contains(ids, id) {
+			continue
+		}
+		if owner, reserved := k.containerCgroupOwners[id]; reserved && owner != cid {
+			continue
+		}
+		ids = append(ids, id)
 	}
-	return cid, false
+	return ids, false
+}
+
+// RememberContainerCgroupForExec retains an owner-validated mapless directory.
+// This hint grants no attachment authority; each lookup must recheck the owner.
+func (k *Kernel) RememberContainerCgroupForExec(cid string, expected *ContainerCPUOwner, ctrl CgroupControllerType, id string) {
+	k.containerCPUMu.Lock()
+	defer k.containerCPUMu.Unlock()
+	owner := k.containerCPU.owners[cid]
+	if owner == nil || owner != expected || owner.retiring {
+		return
+	}
+	if owner.execCgroupIDs == nil {
+		owner.execCgroupIDs = make(map[CgroupControllerType]string)
+	}
+	owner.execCgroupIDs[ctrl] = id
 }
 
 // ContainerCgroupID resolves the guest directory preserved across restores.
@@ -2920,6 +2965,7 @@ func (k *Kernel) UnregisterContainerCgroup(cid string) {
 		delete(k.containerCgroupOwners, id)
 	}
 	delete(k.containerCgroupIDs, cid)
+	delete(k.containerCgroupV1, cid)
 }
 
 // RestoreContainerMapping remaps old container IDs to new ones after a restore.
@@ -2967,7 +3013,14 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) error {
 			}
 		}
 	}
+	newCgroupV1 := make(map[string]map[CgroupControllerType]struct{}, len(k.containerCgroupV1))
+	for oldCID, controllers := range k.containerCgroupV1 {
+		if newCID, ok := containerIDs[k.containerNames[oldCID]]; ok {
+			newCgroupV1[newCID] = controllers
+		}
+	}
 	k.containerCgroupIDs = newCgroupIDs
+	k.containerCgroupV1 = newCgroupV1
 	k.containerCgroupOwners = nil
 
 	newContainerEnvs := make(map[string][]string, len(k.containerEnvs))

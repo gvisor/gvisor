@@ -432,9 +432,7 @@ func (r *restorer) restore(l *Loader) error {
 	eventsCu := cleanup.Make(l.eventMu.Unlock)
 	defer eventsCu.Clean()
 	l.mu.Lock()
-	for _, proc := range l.processes {
-		proc.goferMonitorID = 0
-	}
+	l.invalidateGoferMonitorsLocked()
 	l.mu.Unlock()
 
 	// Release the kernel and replace it with a new one that will be restored into.
@@ -944,12 +942,22 @@ func (l *Loader) save(o *controlapi.SaveOpts) error {
 func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
 	l.eventMu.RLock()
 	l.mu.Lock()
-	ready := l.state == started || l.state == restored
-	l.mu.Unlock()
-	if !ready {
+	if l.state != started && l.state != restored {
+		err = fmt.Errorf("cannot checkpoint a sandbox before its kernel starts")
+		// An ordinary Created sandbox has checkpoint waiters, but no
+		// pending restore notification. Serialize the failure with Restore's
+		// transition out of Created so it cannot complete a restore generation.
+		if l.state == created {
+			l.k.OnCheckpointAttempt(err)
+			if saveOpts.FSSaveOpts != nil {
+				l.k.SignalAllFSSaveWaiters(err)
+			}
+		}
+		l.mu.Unlock()
 		l.eventMu.RUnlock()
-		return fmt.Errorf("cannot checkpoint a sandbox before its kernel starts")
+		return err
 	}
+	l.mu.Unlock()
 	l.checkpointMu.Lock()
 	guards := cleanup.Make(func() { l.checkpointMu.Unlock(); l.eventMu.RUnlock() })
 	defer guards.Clean()

@@ -33,6 +33,12 @@ var ErrContainerCPUOwnerRetired = errors.New("container instance no longer accep
 // +stateify savable
 type ContainerCPUOwner struct {
 	id uint64
+	// cgroupID is the original guest directory candidate for this incarnation.
+	// It is immutable, including when restore changes its runtime CID.
+	cgroupID string
+	// execCgroupIDs retains the last owner-validated directory per v1
+	// controller. It is protected by the owning Kernel.containerCPUMu.
+	execCgroupIDs map[CgroupControllerType]string
 	// lifetime is protected by the owning Kernel.containerCPUMu.
 	lifetime uint64
 	// retiring is an in-flight host operation, not restored execution state.
@@ -319,7 +325,7 @@ func (k *Kernel) registerContainerCPUOwnerLocked(cid string) *ContainerCPUOwner 
 		k.containerCPU.owners = make(map[string]*ContainerCPUOwner)
 	}
 	k.containerCPU.generation++
-	owner := &ContainerCPUOwner{id: k.containerCPU.generation}
+	owner := &ContainerCPUOwner{id: k.containerCPU.generation, cgroupID: cid}
 	k.containerCPU.owners[cid] = owner
 	return owner
 }

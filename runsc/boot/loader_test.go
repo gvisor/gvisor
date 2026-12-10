@@ -2860,40 +2860,83 @@ func TestGoferMonitorSkipsReusedContainer(t *testing.T) {
 	if !l.k.HasNonExitingContainerTasks("foo") {
 		t.Fatal("replacement has no running task")
 	}
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
+	newSocket := func() *fd.FD {
+		t.Helper()
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Close(fds[1]); err != nil {
+			unix.Close(fds[0])
+			t.Fatal(err)
+		}
+		conn := fd.New(fds[0])
+		t.Cleanup(func() { conn.Close() })
+		return conn
 	}
-	defer unix.Close(fds[0])
-	if err := unix.Close(fds[1]); err != nil {
-		t.Fatal(err)
-	}
+	first, second := newSocket(), newSocket()
 	l.mu.Lock()
 	instance := l.processes[execID{cid: "foo"}]
 	monitorID := instance.goferMonitorID
 	replacement := *instance
 	replacement.goferMonitorID = 0
 	l.processes[execID{cid: "foo"}] = &replacement
-	info := &containerInfo{cid: "foo", goferMountConfs: []specutils.GoferMountConf{{Lower: specutils.Erofs}}}
-	l.startGoferMonitor(info)
-	replacementID := replacement.goferMonitorID
-	l.mu.Unlock()
-	if monitorID == 0 || replacementID == 0 || replacementID == monitorID {
-		t.Fatal("container instances did not receive distinct gofer monitor IDs")
+	info := &containerInfo{
+		cid:             "foo",
+		goferMountConfs: []specutils.GoferMountConf{{Lower: specutils.Erofs}},
+		devGoferFD:      first,
 	}
-	// Both a prior container and a prior failed start have stale monitors.
-	if l.monitorGofer("foo", fds[0], monitorID) {
+	firstID, firstFD := l.prepareGoferMonitor(info)
+	info.devGoferFD = second
+	secondID, secondFD := l.prepareGoferMonitor(info)
+	installedID := replacement.goferMonitorID
+	l.mu.Unlock()
+	if firstFD != first.FD() || secondFD != second.FD() || firstFD == secondFD {
+		t.Fatalf("start attempts selected gofer FDs %d and %d, want distinct socket FDs", firstFD, secondFD)
+	}
+	if monitorID == 0 || firstID == 0 || secondID == 0 || firstID == monitorID || firstID == secondID || installedID != secondID {
+		t.Fatal("socket-backed start attempts did not install distinct gofer monitor IDs")
+	}
+	// Use the production poll-and-kill path after both registrations. No
+	// fixture goroutine may keep polling a descriptor after cleanup closes it.
+	if l.monitorGofer("foo", firstFD, monitorID) {
 		t.Fatal("old container's gofer monitor killed the replacement")
 	}
+	if l.monitorGofer("foo", firstFD, firstID) {
+		t.Fatal("old socket-backed start attempt killed the replacement")
+	}
 	l.mu.Lock()
-	l.startGoferMonitor(info)
+	info.devGoferFD = nil
+	unmonitoredID, unmonitoredFD := l.prepareGoferMonitor(info)
+	installedID = replacement.goferMonitorID
 	l.mu.Unlock()
-	if l.monitorGofer("foo", fds[0], replacementID) {
-		t.Fatal("old start attempt's gofer monitor killed the replacement")
+	if unmonitoredFD != -1 || unmonitoredID == 0 || unmonitoredID == secondID || installedID != unmonitoredID {
+		t.Fatal("unmonitored retry did not invalidate the previous monitor")
+	}
+	if l.monitorGofer("foo", secondFD, secondID) {
+		t.Fatal("monitor predating an unmonitored retry killed the replacement")
 	}
 	if !l.k.HasNonExitingContainerTasks("foo") {
 		t.Fatal("replacement stopped after the old gofer disconnected")
 	}
+	l.mu.Lock()
+	l.invalidateGoferMonitorsLocked()
+	oldKernel := l.k
+	l.k = nil
+	l.mu.Unlock()
+	restoreKernel := func() {
+		l.mu.Lock()
+		l.k = oldKernel
+		l.mu.Unlock()
+	}
+	defer restoreKernel()
+	// The replacement window has no usable kernel. The invalidated callback
+	// must return on ID mismatch before it reads the kernel pointer.
+	if l.monitorGofer("foo", secondFD, unmonitoredID) {
+		t.Fatal("invalidated monitor reached the replacement kernel")
+	}
+	restoreKernel()
+
 }
 
 func TestTerminalStartClosesFDOnInvalidOCIFilter(t *testing.T) {

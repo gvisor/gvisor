@@ -1746,7 +1746,7 @@ func (l *Loader) mountCgroupMounts(conf *config.Config, creds *auth.Credentials)
 // with containerID as the directory name and then bind mounts this directory
 // inside the container's mount namespace.
 func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, submount *mountInfo) error {
-	if err := c.l.k.RegisterContainerCgroup(c.containerID); err != nil {
+	if err := c.l.k.RegisterContainerCgroup(c.containerID, kernel.CgroupCtrls...); err != nil {
 		return err
 	}
 	keepMapping := false

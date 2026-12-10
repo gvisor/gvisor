@@ -2084,6 +2084,16 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 //
 // +checklocks:l.mu
 func (l *Loader) startGoferMonitor(info *containerInfo) {
+	monitorID, goferFD := l.prepareGoferMonitor(info)
+	if goferFD >= 0 {
+		go l.monitorGofer(info.cid, goferFD, monitorID)
+	}
+}
+
+// prepareGoferMonitor assigns a new start attempt and selects its connection.
+//
+// +checklocks:l.mu
+func (l *Loader) prepareGoferMonitor(info *containerInfo) (uint64, int) {
 	l.nextGoferMonitorID++
 	monitorID := l.nextGoferMonitorID
 	l.processes[execID{cid: info.cid}].goferMonitorID = monitorID
@@ -2101,9 +2111,18 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 	}
 	if goferFD < 0 {
 		log.Warningf("could not find a suitable gofer FD to monitor")
-		return
 	}
-	go l.monitorGofer(info.cid, goferFD, monitorID)
+	return monitorID, goferFD
+}
+
+// invalidateGoferMonitorsLocked fences callbacks attached to the replaced kernel.
+// A callback validates its ID under mu before it can read the kernel pointer.
+//
+// +checklocks:l.mu
+func (l *Loader) invalidateGoferMonitorsLocked() {
+	for _, proc := range l.processes {
+		proc.goferMonitorID = 0
+	}
 }
 
 // monitorGofer waits for goferFD to disconnect and kills cid's processes if

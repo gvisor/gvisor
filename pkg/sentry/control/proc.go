@@ -255,11 +255,12 @@ func (proc *Proc) execAsync(args *ExecArgs, owner *kernel.ContainerCPUOwner) (*k
 	// Set cgroups to the new exec task if cgroups are mounted.
 	cgroupRegistry := proc.Kernel.CgroupRegistry()
 	initialCgrps := map[kernel.Cgroup]struct{}{}
-	if id, mapped := proc.Kernel.ContainerCgroupIDForExec(args.ContainerID); id != "" {
-		for _, ctrl := range kernel.CgroupCtrls {
-			if !mapped && !cgroupRegistry.IsControllerBound(ctrl) {
-				continue
-			}
+	for _, ctrl := range kernel.CgroupCtrls {
+		ids, mapped := proc.Kernel.ContainerCgroupIDsForExec(args.ContainerID, ctrl)
+		if !mapped && !cgroupRegistry.IsControllerBound(ctrl) {
+			continue
+		}
+		for _, id := range ids {
 			cg, err := cgroupRegistry.FindCgroup(ctx, ctrl, "/"+id)
 			if err != nil {
 				if mapped {
@@ -271,8 +272,12 @@ func (proc *Proc) execAsync(args *ExecArgs, owner *kernel.ContainerCPUOwner) (*k
 				cg.DecRef(ctx)
 				continue
 			}
+			if !mapped {
+				proc.Kernel.RememberContainerCgroupForExec(args.ContainerID, owner, ctrl, id)
+			}
 			defer cg.DecRef(ctx)
 			initialCgrps[cg] = struct{}{}
+			break
 		}
 	}
 	if len(initialCgrps) > 0 {

@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -434,10 +435,11 @@ func TestV1CPUOwnerKeys(t *testing.T) {
 
 func TestV1ExecCgroupProvenance(t *testing.T) {
 	for _, tc := range []struct {
-		name                                         string
-		guestCreator, foreignCreator, member, retire bool
-		mapped, unownedMemory                        bool
-		want                                         string
+		name                                           string
+		guestCreator, foreignCreator, member, retire   bool
+		mapped, v2Mapped, remap, midway, unownedMemory bool
+		hintMissing                                    bool
+		want                                           string
 	}{
 		{name: "guest directory with unowned memory directory", guestCreator: true, unownedMemory: true, want: "/foo"},
 		{name: "live member without creator", member: true, want: "/foo"},
@@ -446,7 +448,15 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 		{name: "foreign creator with current member", guestCreator: true, foreignCreator: true, member: true, want: "/foo"},
 		{name: "retired creator", guestCreator: true, retire: true, want: "/"},
 		{name: "retired creator and member", guestCreator: true, member: true, retire: true, want: "/"},
-		{name: "explicit runtime mapping", mapped: true, want: "/foo"},
+		{name: "explicit runtime mapping", mapped: true, unownedMemory: true, want: "/foo"},
+		{name: "restored runtime v1 mapping", mapped: true, remap: true, want: "/foo"},
+		{name: "restored guest creator", guestCreator: true, remap: true, want: "/foo"},
+		{name: "missing selected hint retains original", guestCreator: true, remap: true, hintMissing: true, want: "/foo"},
+		{name: "guest directory selected between restores", remap: true, midway: true, want: "/new"},
+		{name: "restored live member", member: true, remap: true, want: "/foo"},
+		{name: "restored foreign creator", guestCreator: true, foreignCreator: true, remap: true, want: "/"},
+		{name: "restored retired creator", guestCreator: true, retire: true, remap: true, want: "/"},
+		{name: "v2 mapping with foreign v1 directory", guestCreator: true, foreignCreator: true, v2Mapped: true, remap: true, want: "/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := testConfig()
@@ -552,14 +562,78 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 				l.mu.Unlock()
 			}
 			if tc.mapped {
-				if err := l.k.RegisterContainerCgroup("foo"); err != nil {
+				if err := l.k.RegisterContainerCgroup("foo", kernel.CgroupControllerCPUAcct); err != nil {
 					t.Fatal(err)
 				}
 			} else if _, ok := l.k.ContainerCgroupID("foo"); ok {
 				t.Fatal("guest creation unexpectedly populated the runtime map")
 			}
+			if tc.v2Mapped {
+				if err := l.k.RegisterContainerCgroup("foo"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cid := "foo"
+			if tc.remap {
+				name := l.k.ContainerName(cid)
+				remap := func(next string) {
+					l.k.Pause()
+					defer l.k.Unpause()
+					// Synchronize with any ticker charge captured before Pause.
+					// Later charges recheck stopped task state under this mutex.
+					_ = l.k.ContainerCPUUsage()
+					for _, task := range l.k.TaskSet().Root.Tasks() {
+						if task.ContainerID() == cid {
+							task.RestoreContainerID(next)
+						}
+					}
+					if err := l.k.RestoreContainerMapping(map[string]string{name: next, "peer": "peer"}); err != nil {
+						t.Fatal(err)
+					}
+					l.mu.Lock()
+					l.processes[execID{cid: next}] = l.processes[execID{cid: cid}]
+					delete(l.processes, execID{cid: cid})
+					l.root.cid = next
+					l.mu.Unlock()
+					cid = next
+				}
+				for _, next := range []string{"new", "newer"} {
+					remap(next)
+					if tc.midway && next == "new" {
+						root := vfs.MakeVirtualDentry(mount.Mount, mount.Root)
+						pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(next)}
+						ctx := context.WithValue(sctx, kernel.CtxTask, leader)
+						if err := l.k.VFS().MkdirAt(ctx, auth.CredentialsFromContext(ctx), &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+							t.Fatal(err)
+						}
+						args := &control.ExecArgs{}
+						args.ContainerID, args.Filename = cid, "/bin/sleep"
+						args.Argv = []string{"/bin/sleep", "100"}
+						pid, err := l.executeAsync(args)
+						if err != nil {
+							t.Fatal(err)
+						}
+						found := false
+						for _, entry := range l.k.RootPIDNamespace().ThreadGroupWithID(pid).Leader().GetCgroupEntries() {
+							if entry.Controllers == string(kernel.CgroupControllerCPUAcct) && entry.Path == "/new" {
+								found = true
+							}
+						}
+						if !found {
+							t.Fatal("intermediate exec did not select /new")
+						}
+					}
+				}
+			}
+			if tc.hintMissing {
+				owner, err := l.k.ContainerCPUOwner(cid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				l.k.RememberContainerCgroupForExec(cid, owner, kernel.CgroupControllerCPUAcct, "removed")
+			}
 			args := &control.ExecArgs{}
-			args.ContainerID = "foo"
+			args.ContainerID = cid
 			args.Filename = "/bin/sleep"
 			args.Argv = []string{"/bin/sleep", "100"}
 			tgid, err := l.executeAsync(args)
@@ -576,6 +650,7 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 			}
 			entries := tg.Leader().GetCgroupEntries()
 			for _, entry := range entries {
+
 				if path, ok := want[entry.Controllers]; ok {
 					if entry.Path != path {
 						t.Errorf("exec %s path = %q, want %q; entries=%+v", entry.Controllers, entry.Path, path, entries)
@@ -1220,5 +1295,66 @@ func TestCheckpointCPUAndMetadataFollowPreparationAndExcludeDestroy(t *testing.T
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("destroy did not finish after snapshot")
+	}
+}
+
+func TestHostCheckpointRejectsUnreadySandboxAndNotifiesWaiter(t *testing.T) {
+	for _, st := range []loaderState{created, restoringUnstarted, restoringStarted} {
+		t.Run(st.String(), func(t *testing.T) {
+			l, cleanup, err := createLoader(testConfig(), testSpec())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			defer l.Destroy()
+			file, err := os.CreateTemp(t.TempDir(), "checkpoint")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			l.mu.Lock()
+			l.state = st
+			l.mu.Unlock()
+			before := l.k.CheckpointGen()
+			cm := &containerManager{l: l}
+			synctest.Test(t, func(t *testing.T) {
+				completed := make(chan error, 1)
+				go func() { completed <- cm.WaitCheckpoint(nil, nil) }()
+				// The real host wait entry is now blocked on its registered
+				// checkpoint callback, rather than a scheduling delay.
+				synctest.Wait()
+				opts := &controlapi.SaveOpts{FilePayload: urpc.FilePayload{Files: []*os.File{file}}}
+				checkpointErr := cm.Checkpoint(opts, nil)
+				if checkpointErr == nil {
+					l.k.OnCheckpointAttempt(fmt.Errorf("test cleanup"))
+					<-completed
+					t.Fatal("checkpoint accepted an unready sandbox")
+				}
+				if st != created {
+					if got := l.k.CheckpointGen(); got != before {
+						t.Errorf("host rejection consumed restore generation: before=%v after=%v", before, got)
+					}
+					select {
+					case got := <-completed:
+						t.Fatalf("host rejection notified pending restore: %v", got)
+					default:
+					}
+					l.k.IncCheckpointGenOnRestore()
+				}
+				select {
+				case got := <-completed:
+					if st == created && got != checkpointErr {
+						t.Fatalf("wait error=%v, checkpoint error=%v; want same failure", got, checkpointErr)
+					}
+					if st != created && got != nil {
+						t.Fatalf("restore notification=%v, want success", got)
+					}
+				case <-time.After(5 * time.Second):
+					l.k.OnCheckpointAttempt(fmt.Errorf("test cleanup"))
+					<-completed
+					t.Fatal("host checkpoint waiter did not complete")
+				}
+			})
+		})
 	}
 }

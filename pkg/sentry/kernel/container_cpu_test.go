@@ -63,7 +63,7 @@ func (a *containerCPUAccounting) currentAllocations(guest map[string]uint64) map
 func TestContainerCgroupIDs(t *testing.T) {
 	k := &Kernel{containerNames: make(map[string]string)}
 	k.RegisterContainerName("old", "workload")
-	if err := k.RegisterContainerCgroup("old"); err != nil {
+	if err := k.RegisterContainerCgroup("old", CgroupCtrls...); err != nil {
 		t.Fatal(err)
 	}
 	if err := k.RestoreContainerMapping(map[string]string{"workload": "new"}); err != nil {
@@ -78,26 +78,26 @@ func TestContainerCgroupIDs(t *testing.T) {
 	if _, ok := k.ContainerCgroupID("old"); ok {
 		t.Fatal("old runtime ID still owns the cgroup")
 	}
-	if id, mapped := k.ContainerCgroupIDForExec("newer"); id != "old" || !mapped {
-		t.Fatalf("restored exec path = %q, mapped=%t; want old, true", id, mapped)
+	if id, mapped := k.ContainerCgroupIDsForExec("newer", CgroupControllerCPUAcct); !reflect.DeepEqual(id, []string{"old"}) || !mapped {
+		t.Fatalf("restored exec path = %v, mapped=%t; want old, true", id, mapped)
 	}
-	if id, mapped := k.ContainerCgroupIDForExec("old"); id != "" || mapped {
-		t.Fatalf("mapless exec reused foreign physical path %q, mapped=%t", id, mapped)
+	if id, mapped := k.ContainerCgroupIDsForExec("old", CgroupControllerCPUAcct); len(id) != 0 || mapped {
+		t.Fatalf("mapless exec reused foreign physical path %v, mapped=%t", id, mapped)
 	}
-	if err := k.RegisterContainerCgroup("old"); err == nil {
+	if err := k.RegisterContainerCgroup("old", CgroupCtrls...); err == nil {
 		t.Fatal("new container reused a live restored cgroup directory")
 	}
 	k.UnregisterContainerCgroup("newer")
-	if id, mapped := k.ContainerCgroupIDForExec("old"); id != "old" || mapped {
-		t.Fatalf("unreserved exec candidate = %q, mapped=%t; want old, false", id, mapped)
+	if id, mapped := k.ContainerCgroupIDsForExec("old", CgroupControllerCPUAcct); !reflect.DeepEqual(id, []string{"old"}) || mapped {
+		t.Fatalf("unreserved exec candidate = %v, mapped=%t; want old, false", id, mapped)
 	}
-	if err := k.RegisterContainerCgroup("old"); err != nil {
+	if err := k.RegisterContainerCgroup("old", CgroupCtrls...); err != nil {
 		t.Fatalf("reusing a retired cgroup directory: %v", err)
 	}
 
 	k = &Kernel{containerNames: map[string]string{"a": "first", "b": "second"}}
 	for _, id := range []string{"a", "b"} {
-		if err := k.RegisterContainerCgroup(id); err != nil {
+		if err := k.RegisterContainerCgroup(id, CgroupCtrls...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -111,6 +111,42 @@ func TestContainerCgroupIDs(t *testing.T) {
 	}
 	if _, ok := k.ContainerCgroupID("without-cgroup"); ok {
 		t.Fatal("container without a cgroup owns a directory")
+	}
+}
+
+func TestContainerCgroupV1Provenance(t *testing.T) {
+	for _, runtimeV1 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("runtimeV1=%t", runtimeV1), func(t *testing.T) {
+			k := &Kernel{containerNames: make(map[string]string)}
+			k.RegisterContainerName("old", "workload")
+			var controllers []CgroupControllerType
+			if runtimeV1 {
+				controllers = []CgroupControllerType{CgroupControllerCPUAcct}
+			}
+			if err := k.RegisterContainerCgroup("old", controllers...); err != nil {
+				t.Fatal(err)
+			}
+			for _, cid := range []string{"new", "newer"} {
+				if err := k.RestoreContainerMapping(map[string]string{"workload": cid}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, ctrl := range CgroupCtrls {
+				ids, mapped := k.ContainerCgroupIDsForExec("newer", ctrl)
+				wantMapped := runtimeV1 && ctrl == CgroupControllerCPUAcct
+				wantIDs := []string{"old", "newer"}
+				if wantMapped {
+					wantIDs = wantIDs[:1]
+				}
+				if mapped != wantMapped || !reflect.DeepEqual(ids, wantIDs) {
+					t.Errorf("controller=%s ids=%v mapped=%t, want %v/%t", ctrl, ids, mapped, wantIDs, wantMapped)
+				}
+			}
+			k.UnregisterContainerCgroup("newer")
+			if _, mapped := k.ContainerCgroupIDsForExec("newer", CgroupControllerCPUAcct); mapped {
+				t.Fatal("cleanup retained runtime v1 authority")
+			}
+		})
 	}
 }
 
@@ -926,6 +962,7 @@ func TestContainerCPURestoreOwnerIdentity(t *testing.T) {
 	k.containerCPUMu.Lock()
 	owner.lifetime = uint64(3 * linux.ClockTick.Nanoseconds())
 	k.containerCPUMu.Unlock()
+	k.RememberContainerCgroupForExec("old", owner, CgroupControllerCPUAcct, "selected")
 	// Check that owner identity and its lifetime survive save and CID remap.
 	var buf bytes.Buffer
 	k.containerCPUMu.Lock()
@@ -950,6 +987,9 @@ func TestContainerCPURestoreOwnerIdentity(t *testing.T) {
 	}
 	if err := restored.ValidateContainerCPUOwner("new", restoredOwner); err != nil {
 		t.Fatal(err)
+	}
+	if ids, mapped := restored.ContainerCgroupIDsForExec("new", CgroupControllerCPUAcct); mapped || !reflect.DeepEqual(ids, []string{"selected", "old", "new"}) {
+		t.Fatalf("saved mapless guest candidates=%v mapped=%t, want [selected old new]/false", ids, mapped)
 	}
 	if usage := restored.ContainerCPUUsage(); len(usage) != 1 || usage["new"] != uint64(3*linux.ClockTick.Nanoseconds()) {
 		t.Fatalf("restored owner lost its saved lifetime: %v", usage)
