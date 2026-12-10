@@ -897,6 +897,15 @@ func New(args Args) (*Loader, error) {
 			return nil, fmt.Errorf("getting root credentials")
 		}
 	}
+
+	if args.TotalMem > 0 {
+		// Adjust the total memory returned by the Sentry so that applications that
+		// use /proc/meminfo can make allocations based on this limit.
+		usage.MinimumTotalMemoryBytes = args.TotalMem
+		usage.MaximumTotalMemoryBytes = args.TotalMem
+		log.Infof("Setting total memory to %.2f GB", float64(args.TotalMem)/(1<<30))
+	}
+
 	// Create root network namespace/stack.
 	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
 	if err != nil {
@@ -907,14 +916,6 @@ func New(args Args) (*Loader, error) {
 	if args.TotalHostMem > 0 {
 		// tmpfs needs to know the amount of total physical RAM to calculate size limits.
 		tmpfs.SetTotalHostMem(args.TotalHostMem)
-	}
-
-	if args.TotalMem > 0 {
-		// Adjust the total memory returned by the Sentry so that applications that
-		// use /proc/meminfo can make allocations based on this limit.
-		usage.MinimumTotalMemoryBytes = args.TotalMem
-		usage.MaximumTotalMemoryBytes = args.TotalMem
-		log.Infof("Setting total memory to %.2f GB", float64(args.TotalMem)/(1<<30))
 	}
 
 	cpufs := cpuid.HostFeatureSet()
@@ -2489,6 +2490,19 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		opt := tcpip.TCPModerateReceiveBufferOption(true)
 		if err := s.Stack.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
 			return nil, fmt.Errorf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, opt, opt, err)
+		}
+	}
+
+	// Like Linux's tcp_init(), limit receive buffers to 1/128 of memory, but
+	// not below the send buffer limit.
+	if mem := usage.MaximumTotalMemoryBytes; mem > 0 {
+		var opt tcpip.TCPReceiveBufferSizeRangeOption
+		if err := s.Stack.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			return nil, fmt.Errorf("TransportProtocolOption(%d, &%T): %s", tcp.ProtocolNumber, opt, err)
+		}
+		opt.Max = int(min(max(mem/128, tcp.MaxBufferSize), uint64(opt.Max)))
+		if err := s.Stack.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			return nil, fmt.Errorf("SetTransportProtocolOption(%d, &%#v): %s", tcp.ProtocolNumber, opt, err)
 		}
 	}
 
