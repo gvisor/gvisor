@@ -816,12 +816,6 @@ func fdsToHostFiles(ctx context.Context, fds []int) ([]*vfs.FileDescription, boo
 	return files, true
 }
 
-// unixPacketReceiver is implemented by AF_UNIX sockets, which report peer
-// EOF distinctly from a zero-length packet.
-type unixPacketReceiver interface {
-	RecvPacketMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, controlDataLen uint64) (n int, msgFlags int, senderAddr linux.SockAddr, senderAddrLen uint32, controlMessages socket.ControlMessages, eof bool, err *syserr.Error)
-}
-
 func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags int32, haveDeadline bool, deadline ktime.Time) (uintptr, error) {
 	// Capture the message header and io vectors.
 	var msg MessageHeader64
@@ -862,27 +856,14 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 		return 0, linuxerr.ENOBUFS
 	}
 
-	var (
-		n         int
-		mflags    int
-		sender    linux.SockAddr
-		senderLen uint32
-		cms       socket.ControlMessages
-		e         *syserr.Error
-		eof       bool
-	)
-	if pr, ok := s.(unixPacketReceiver); ok {
-		n, mflags, sender, senderLen, cms, eof, e = pr.RecvPacketMsg(t, dst, int(flags), haveDeadline, deadline, msg.NameLen != 0, msg.ControlLen)
-	} else {
-		n, mflags, sender, senderLen, cms, e = s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, msg.NameLen != 0, msg.ControlLen)
-	}
+	n, mflags, sender, senderLen, cms, e := s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, msg.NameLen != 0, msg.ControlLen)
 	defer cms.Release(t)
 	if e != nil {
 		return 0, linuxerr.ConvertIntr(e.ToError(), linuxerr.ERESTARTSYS)
 	}
 
 	var controlData []byte
-	if !eof {
+	if !cms.EOF {
 		controlData = make([]byte, 0, msg.ControlLen)
 		controlData = control.PackControlMessages(t, cms, controlData)
 

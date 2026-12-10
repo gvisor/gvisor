@@ -43,6 +43,10 @@ import (
 type ControlMessages struct {
 	Unix transport.ControlMessages
 	IP   IPControlMessages
+
+	// EOF is set when a packet socket receives EOF from its peer. It is
+	// only valid on the syscall-facing result RecvMsg returns, never queued.
+	EOF bool
 }
 
 // packetInfoToLinux converts IPPacketInfo from tcpip format to Linux format.

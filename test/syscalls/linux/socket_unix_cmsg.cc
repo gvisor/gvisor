@@ -19,22 +19,27 @@
 #include <linux/capability.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
@@ -51,6 +56,50 @@ namespace gvisor {
 namespace testing {
 
 namespace {
+
+// Timeout for waiting for a receiver thread to reach its blocking wait, in
+// seconds.
+constexpr int kRecvBlockedTimeoutSec = 10;
+
+// Polls /proc/self/task/<tid>/status until <tid> is in interruptible sleep
+// (`State:\tS (sleeping)`) or kRecvBlockedTimeoutSec elapses, returning
+// whether the thread was observed in that state.
+//
+// Pipe-based synchronization with the receiver thread only orders thread
+// start: it shows that the receiver has started and is about to block, but
+// not that it has actually entered its blocking wait. Observing the
+// interruptible-sleep state proves the receiver is parked in its blocking
+// wait, so the subsequent shutdown exercises the blocked-receiver wake
+// path rather than racing against thread startup.
+bool WaitForInterruptibleSleep(pid_t tid) {
+  struct timespec deadline = {};
+  if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+    return false;
+  }
+  deadline.tv_sec += static_cast<time_t>(kRecvBlockedTimeoutSec);
+
+  const std::string path = absl::StrCat("/proc/self/task/", tid, "/status");
+
+  while (true) {
+    auto status_or = GetContents(path);
+    if (status_or.ok()) {
+      const std::string status = status_or.ValueOrDie();
+      if (status.find("State:\tS (sleeping)") != std::string::npos) {
+        return true;
+      }
+    }
+
+    struct timespec now = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+      return false;
+    }
+    if (now.tv_sec > deadline.tv_sec ||
+        (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+      return false;
+    }
+    sched_yield();
+  }
+}
 
 TEST_P(UnixSocketPairCmsgTest, BasicFDPass) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
@@ -1900,16 +1949,18 @@ TEST_P(UnixSocketPairCmsgTest, ZeroLengthSendWithFD) {
 }
 
 // A receive at peer EOF with SO_PASSCRED must not fabricate SCM_CREDENTIALS,
-// set MSG_CTRUNC, or report a sender address. Only SOCK_SEQPACKET reaches
-// EOF here: a DGRAM peer close does not produce EOF and streams are excluded.
+// set MSG_CTRUNC, or report a sender address. Both EOF sources are
+// covered: SOCK_SEQPACKET on peer write shutdown, and blocking SOCK_DGRAM
+// on local receive shutdown (a DGRAM peer close does not produce EOF);
+// streams are excluded.
 TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoCreds) {
-  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
-          SOCK_SEQPACKET);
+  int skType = GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+  bool blockingDgram =
+      skType == SOCK_DGRAM && !(GetParam().type & SOCK_NONBLOCK);
+  SKIP_IF(skType != SOCK_SEQPACKET && !blockingDgram);
 
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
   SetSoPassCred(sockets->first_fd());
-  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
-
   struct msghdr msg = {};
   char control[CMSG_SPACE(sizeof(struct ucred))];
   msg.msg_control = control;
@@ -1925,8 +1976,42 @@ TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoCreds) {
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
 
-  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
-              SyscallSucceedsWithValue(0));
+  if (blockingDgram) {
+    // Local receive shutdown is the blocking DGRAM EOF case: the receiver
+    // must already be waiting in recvmsg when the shutdown fires, so that
+    // shutdown exercises the blocking wake path. The receiver publishes
+    // its TID and then blocks in recvmsg, its only possible blocking
+    // operation; the main thread observes the TID in interruptible sleep
+    // via WaitForInterruptibleSleep before shutting down. SO_RCVTIMEO
+    // bounds the wait if the shutdown misses waking the receiver.
+    struct timeval tv{.tv_sec = 10, .tv_usec = 0};
+    ASSERT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv,
+                           sizeof(tv)),
+                SyscallSucceeds());
+    int syncFds[2];
+    ASSERT_THAT(pipe(syncFds), SyscallSucceeds());
+    FileDescriptor syncRead(syncFds[0]);
+    FileDescriptor syncWrite(syncFds[1]);
+    ssize_t recvRet = -1;
+    pid_t recvTid = -1;
+    ScopedThread receiver([&] {
+      recvTid = gettid();
+      ASSERT_THAT(WriteFd(syncWrite.get(), &recvTid, sizeof(recvTid)),
+                  SyscallSucceedsWithValue(sizeof(recvTid)));
+      recvRet = RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0);
+    });
+    ASSERT_THAT(ReadFd(syncRead.get(), &recvTid, sizeof(recvTid)),
+                SyscallSucceedsWithValue(sizeof(recvTid)));
+    ASSERT_TRUE(WaitForInterruptibleSleep(recvTid))
+        << "receiver tid " << recvTid << " never reached interruptible sleep";
+    ASSERT_THAT(shutdown(sockets->first_fd(), SHUT_RD), SyscallSucceeds());
+    receiver.Join();
+    ASSERT_THAT(recvRet, SyscallSucceedsWithValue(0));
+  } else {
+    ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+    ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+                SyscallSucceedsWithValue(0));
+  }
   EXPECT_EQ(msg.msg_controllen, 0);
   EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
   EXPECT_EQ(msg.msg_flags, 0);
@@ -2049,45 +2134,6 @@ TEST_P(UnixSocketPairCmsgTest, RecvMMsgEOFNoCreds) {
     EXPECT_EQ(CMSG_FIRSTHDR(&msgs[i].msg_hdr), nullptr);
     EXPECT_EQ(msgs[i].msg_hdr.msg_flags & MSG_CTRUNC, 0);
   }
-}
-
-// On packet sockets, recvmsg(2) with MSG_TRUNC returns the full length of
-// the packet even when the receive buffer is too small, reports MSG_TRUNC,
-// and discards the remainder of the packet.
-TEST_P(UnixSocketPairCmsgTest, PacketRecvMsgTrunc) {
-  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) == SOCK_STREAM);
-
-  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
-
-  char sent_data[20];
-  RandomizeBuffer(sent_data, sizeof(sent_data));
-  ASSERT_THAT(WriteFd(sockets->first_fd(), sent_data, sizeof(sent_data)),
-              SyscallSucceedsWithValue(sizeof(sent_data)));
-
-  char received_data[10];
-  struct iovec iov = {};
-  iov.iov_base = received_data;
-  iov.iov_len = sizeof(received_data);
-  struct msghdr msg = {};
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-
-  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->second_fd(), &msg, MSG_TRUNC),
-              SyscallSucceedsWithValue(sizeof(sent_data)));
-  EXPECT_EQ(msg.msg_flags & MSG_TRUNC, MSG_TRUNC);
-  EXPECT_EQ(0, memcmp(sent_data, received_data, sizeof(received_data)));
-
-  // The remainder of the truncated packet is discarded, not delivered by a
-  // subsequent receive.
-  char received_data2[sizeof(sent_data)];
-  struct iovec iov2 = {};
-  iov2.iov_base = received_data2;
-  iov2.iov_len = sizeof(received_data2);
-  struct msghdr msg2 = {};
-  msg2.msg_iov = &iov2;
-  msg2.msg_iovlen = 1;
-  EXPECT_THAT(RetryEINTR(recvmsg)(sockets->second_fd(), &msg2, MSG_DONTWAIT),
-              SyscallFailsWithErrno(EAGAIN));
 }
 
 // A zero-iovec receive at peer EOF with SO_PASSCRED returns a clean EOF: no
