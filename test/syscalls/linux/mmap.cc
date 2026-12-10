@@ -515,6 +515,35 @@ TEST_F(MMapTest, FixedAlignment) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+// Linux checks the address range before the page alignment for MAP_FIXED,
+// so an unaligned MAP_FIXED address above TASK_SIZE fails with ENOMEM
+// rather than EINVAL.
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_F(MMapTest, MapFixedUnalignedAboveTaskSize) {
+#if defined(__x86_64__)
+  // 5-level paging raises the user VA limit to 2^56; probe above it.
+  const uintptr_t candidate = (1ULL << 56) + 1;
+#else
+  // aarch64 user address spaces are at most 2^52.
+  const uintptr_t candidate = (1ULL << 52) + 1;
+#endif
+  EXPECT_THAT(reinterpret_cast<uintptr_t>(mmap(
+                  reinterpret_cast<void*>(candidate), 512, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+              SyscallFailsWithErrno(ENOMEM));
+}
+
+// A MAP_FIXED address+length that overflows uintptr_t fails with ENOMEM.
+// The address is page-aligned and its length overflows the address space.
+TEST_F(MMapTest, MapFixedLengthOverflow) {
+  EXPECT_THAT(reinterpret_cast<uintptr_t>(mmap(
+                  reinterpret_cast<void*>(~uintptr_t{0} - kPageSize + 1),
+                  kPageSize, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+              SyscallFailsWithErrno(ENOMEM));
+}
+#endif
+
 // Non-MAP_FIXED address does not need to be page aligned
 TEST_F(MMapTest, NonFixedAlignment) {
   EXPECT_THAT(

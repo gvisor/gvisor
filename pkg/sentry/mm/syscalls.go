@@ -105,6 +105,10 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 		// MAP_FIXED requires addr to be page-aligned; non-fixed mappings
 		// don't.
 		if opts.Fixed {
+			// Linux checks the range before the alignment.
+			if end, ok := opts.Addr.AddLength(opts.Length); !ok || end > mm.layout.MaxAddr {
+				return 0, linuxerr.ENOMEM
+			}
 			return 0, linuxerr.EINVAL
 		}
 		opts.Addr = opts.Addr.RoundDown()
