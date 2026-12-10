@@ -418,6 +418,8 @@ type ctSegment struct {
 	fromClient bool
 	flags      header.TCPFlags
 	seq, ack   uint32
+	// data is the TCP payload carried by the segment.
+	data []byte
 }
 
 // ctPacket returns the IPv4 packet of a segment. The client is 1.0.0.1:5555
@@ -437,6 +439,7 @@ func ctPacket(s ctSegment) *PacketBuffer {
 		dstAddr: &dstAddr,
 		srcPort: &srcPort,
 		dstPort: &dstPort,
+		data:    s.data,
 	})
 }
 
@@ -494,6 +497,13 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 	resetReplyHistory := append(append([]ctSegment{}, ctHandshake...), resetReply)
 	resetReplyAckHistory := append(append([]ctSegment{}, resetReplyHistory...),
 		ctSegment{fromClient: true, flags: header.TCPFlagAck, seq: 1001, ack: 5001})
+	// staleReplyAck is a reply ACK with an in-window seq but a stale ack
+	// below the lower bound, so it must not replace the recorded reset.
+	staleAck := int32(1001 - 66001)
+	staleReplyAck := ctSegment{flags: header.TCPFlagAck, seq: 5001, ack: uint32(staleAck)}
+	// resetClientStaleAckHistory appends the stale ACK, which is below the
+	// lower bound, to a client reset; it must not replace the recorded reset.
+	resetClientStaleAckHistory := append(append([]ctSegment{}, resetHistory...), staleReplyAck)
 	finResetReplyHistory := append(append([]ctSegment{}, ctHandshake...),
 		ctSegment{flags: header.TCPFlagFin | header.TCPFlagAck, seq: 5001, ack: 1001},
 		ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5002, ack: 1001})
@@ -510,6 +520,7 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 		{"after a reset from the client", resetHistory, tcpconntrack.ResultReset, syn, true},
 		{"after a reset from the responder", resetReplyHistory, tcpconntrack.ResultReset, syn, false},
 		{"after a reset from the responder and a late ACK", resetReplyAckHistory, tcpconntrack.ResultReset, syn, false},
+		{"after a reset from the client and a stale ACK", resetClientStaleAckHistory, tcpconntrack.ResultReset, syn, true},
 		{"after a FIN and a reset from the responder", finResetReplyHistory, tcpconntrack.ResultReset, syn, true},
 		{"during the handshake", ctHandshake[:1], tcpconntrack.ResultConnecting, syn, false},
 		{"on an established connection", ctHandshake, tcpconntrack.ResultAlive, syn, false},
@@ -570,6 +581,37 @@ func TestConnTrackReconnectAfterResponderReset(t *testing.T) {
 		{fromClient: true, flags: header.TCPFlagSyn, seq: 9000},
 		{flags: header.TCPFlagSyn | header.TCPFlagAck, seq: 7000, ack: 9001},
 		{fromClient: true, flags: header.TCPFlagAck, seq: 9001, ack: 7001},
+	}
+	for _, s := range reconnect {
+		if cn := ctSend(t, &ct, s); cn != first {
+			t.Fatalf("segment with flags %#x started a new connection, want the retained one", s.flags)
+		}
+	}
+	first.stateMu.RLock()
+	gotState := first.tcb.State()
+	first.stateMu.RUnlock()
+	if gotState != tcpconntrack.ResultAlive {
+		t.Fatalf("connection is in state %v after the reconnection, want %v", gotState, tcpconntrack.ResultAlive)
+	}
+	ct.checkNumTuples(t, 2)
+}
+
+// TestConnTrackReconnectWithSYNPayloadAfterResponderReset checks that a
+// connection reset by the responder keeps its tuple for a reconnection whose
+// SYN carries a 10-byte payload, and that the new handshake reaches the
+// established state in the same connection. The SYN-ACK must acknowledge the
+// SYN including its payload to restart the handshake, exercising
+// payload-length dispatch through the packet path.
+func TestConnTrackReconnectWithSYNPayloadAfterResponderReset(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	resetFromResponder := ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5001, ack: 1001}
+	first := ctRun(t, &ct, append(append([]ctSegment{}, ctHandshake...), resetFromResponder))
+	reconnect := []ctSegment{
+		{fromClient: true, flags: header.TCPFlagSyn, seq: 9000, data: []byte("0123456789")},
+		{flags: header.TCPFlagSyn | header.TCPFlagAck, seq: 7000, ack: 9011},
+		{fromClient: true, flags: header.TCPFlagAck, seq: 9011, ack: 7001},
 	}
 	for _, s := range reconnect {
 		if cn := ctSend(t, &ct, s); cn != first {

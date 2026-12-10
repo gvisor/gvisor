@@ -123,6 +123,9 @@ func (t *TCB) startHandshake(syn synInfo) {
 	t.original.una = syn.iss
 	t.original.nxt = syn.iss.Add(syn.length)
 	t.original.end = t.original.nxt
+	// The SYN advertises the original sender's window unscaled; it is
+	// rescaled if window scaling is negotiated.
+	t.original.maxWin = seqnum.Size(syn.window)
 	// Because original and reply are streams, scale applies to the reply; it is
 	// the receive window in the reply direction.
 	t.reply.shiftCnt = syn.shiftCnt
@@ -151,11 +154,12 @@ func (t *TCB) noteSegment(tcp header.TCP, dataLen int, replyDir bool) {
 }
 
 // answersIgnoredSYN reports whether tcp is a SYN-ACK that acknowledges the SYN
-// the connection ignored last.
+// the connection ignored last, that is, its ACK equals the saved SYN's sequence
+// number plus its logical length (including payload and any FIN).
 func (t *TCB) answersIgnoredSYN(tcp header.TCP) bool {
 	const synAck = header.TCPFlagSyn | header.TCPFlagAck
 	return t.lastSYN && tcp.Flags()&synAck == synAck &&
-		seqnum.Value(tcp.AckNumber()) == t.ignoredSyn.iss.Add(1)
+		seqnum.Value(tcp.AckNumber()) == t.ignoredSyn.iss.Add(t.ignoredSyn.length)
 }
 
 // updateReset records a segment seen by a connection in the ResultReset state.
@@ -167,10 +171,21 @@ func (t *TCB) updateReset(tcp header.TCP, dataLen int, replyDir bool) {
 	bareSYN := tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn
 	if !bareSYN {
 		sender := &t.original
+		opposite := &t.reply
 		if replyDir {
 			sender = &t.reply
+			opposite = &t.original
 		}
 		if !sender.acceptable(seqnum.Value(tcp.SequenceNumber()), seqnum.Size(dataLen)) {
+			return
+		}
+		// Like update, an acknowledgement of data the opposite stream has not
+		// sent is ignored and leaves the recorded close unchanged. Per Linux
+		// rules III and IV, an ACK older than the window is also ignored:
+		// older ACKs predate the recorded close and must not replace it,
+		// while ordinary duplicate ACKs stay within the window and are
+		// still recorded.
+		if tcp.Flags()&header.TCPFlagAck != 0 && !opposite.ackAcceptable(seqnum.Value(tcp.AckNumber()), sender.maxWin) {
 			return
 		}
 	}
@@ -335,9 +350,13 @@ func synSentStateReply(t *TCB, tcp header.TCP, dataLen int) Result {
 	t.reply.nxt = irs.Add(logicalLen(tcp, dataLen, seqnum.Size(t.reply.end) /* end currently holds the receive window size */))
 	t.reply.end <<= t.reply.shiftCnt
 	t.reply.end.UpdateForward(seqnum.Size(irs))
+	t.original.maxWin <<= t.reply.shiftCnt
 
 	windowSize := t.original.windowSize(tcp)
 	t.original.end = t.original.una.Add(windowSize)
+	// The SYN-ACK advertises the reply sender's window, so record it as
+	// that sender's largest advertised window.
+	t.reply.maxWin = windowSize
 
 	// If the ACK was set (it is acceptable), update our unacknowledgement
 	// tracking.
@@ -399,8 +418,14 @@ func update(tcp header.TCP, reply, original *stream, firstFin **stream, dataLen 
 
 	// Ignore segments that acknowledge not yet sent data.
 	ack := seqnum.Value(tcp.AckNumber())
-	if original.nxt.LessThan(ack) {
+	if !original.acceptsAck(ack) {
 		return ResultAlive
+	}
+
+	// update is invoked with the segment direction as reply, so each
+	// advertisement attributes to the sending stream like td_maxwin.
+	if w := original.windowSize(tcp); reply.maxWin < w {
+		reply.maxWin = w
 	}
 
 	// Advance the "una" and "end" indices of the original stream.
@@ -473,6 +498,10 @@ type stream struct {
 	// i.e. in a stream from A to B it is B's receive window scale. It cannot be
 	// greater than maxWindowScale.
 	shiftCnt int
+
+	// maxWin is the largest receive window this direction's sender has
+	// advertised, mirroring Linux td_maxwin for the ACK window check.
+	maxWin seqnum.Size
 }
 
 // acceptable determines if the segment with the given sequence number and data
@@ -481,6 +510,25 @@ type stream struct {
 // equal to una.
 func (s *stream) acceptable(segSeq seqnum.Value, segLen seqnum.Size) bool {
 	return header.Acceptable(segSeq, segLen, s.una, s.end)
+}
+
+// acceptsAck reports whether ack acknowledges only data that s has sent, that is, whether ack is at most s.nxt.
+func (s *stream) acceptsAck(ack seqnum.Value) bool { return !s.nxt.LessThan(ack) }
+
+// maxAckWindowFloor is the minimum window used by the ACK window check,
+// mirroring the Linux MAXACKWINCONST floor.
+const maxAckWindowFloor = 66000
+
+// ackAcceptable reports whether ack is acceptable for s, that is, whether it
+// acknowledges only data that s has sent and is not older than the largest
+// receive window advertised by the sender of the ACK, senderMaxWin, subject
+// to the maxAckWindowFloor floor.
+func (s *stream) ackAcceptable(ack seqnum.Value, senderMaxWin seqnum.Size) bool {
+	if s.nxt.LessThan(ack) {
+		return false
+	}
+	window := max(senderMaxWin, seqnum.Size(maxAckWindowFloor))
+	return !ack.LessThan(s.nxt - seqnum.Value(window))
 }
 
 // closed determines if the stream has already been closed. This happens when
