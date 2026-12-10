@@ -372,7 +372,7 @@ func syscallThreadDetachChild() error {
 		if err := as.MapFile(hostarch.Addr(0x10000), s.memoryFile, fr, hostarch.AccessType{Read: true, Write: true}, false); err != nil {
 			return fmt.Errorf("cannot map a page into the address space %d: %v", i, err)
 		}
-		as.Unmap(hostarch.Addr(0x10000), hostarch.PageSize)
+		as.Unmap(hostarch.Addr(0x10000), uint64(hostarch.PageSize))
 		s.memoryFile.DecRef(fr)
 	}
 	for _, sp := range subs {
