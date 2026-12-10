@@ -37,7 +37,8 @@ func TestNewPCIDsArm64Bounds(t *testing.T) {
 		{start: 2, size: 128},
 		{start: 2, size: 253},
 		{start: 1, size: 254},
-		{start: 2, size: 254, wantNil: true},
+		// The pool includes ID 256, which exceeds limitPCID.
+		{start: 2, size: 255, wantNil: true},
 	}
 	for _, test := range tests {
 		p := NewPCIDs(test.start, test.size)
