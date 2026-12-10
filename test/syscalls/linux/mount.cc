@@ -1723,42 +1723,6 @@ TEST(MountTest, UmountIgnoresPeersWithChildren) {
   ASSERT_THAT(umount2(dir2.path().c_str(), MNT_DETACH), SyscallSucceeds());
 }
 
-// Tests that eagerly unmounting a mount with a propagated shared peer
-// succeeds and removes both mounts. The propagated peer holds no caller
-// reference, so it must not make the umount fail with EBUSY.
-TEST(MountTest, UmountPropagatedSharedPeer) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  const std::string peer1 = JoinPath(base.path(), "peer1");
-  const std::string peer2 = JoinPath(base.path(), "peer2");
-  ASSERT_THAT(mkdir(peer1.c_str(), 0777), SyscallSucceeds());
-  ASSERT_THAT(mkdir(peer2.c_str(), 0777), SyscallSucceeds());
-
-  ASSERT_THAT(mount("", peer1.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
-  ASSERT_THAT(mount("", peer1.c_str(), "", MS_SHARED, 0), SyscallSucceeds());
-  ASSERT_THAT(mount(peer1.c_str(), peer2.c_str(), "", MS_BIND, 0),
-              SyscallSucceeds());
-
-  const std::string sub1 = JoinPath(peer1, "sub");
-  const std::string sub2 = JoinPath(peer2, "sub");
-  ASSERT_THAT(mkdir(sub1.c_str(), 0777), SyscallSucceeds());
-  ASSERT_THAT(mount("", sub1.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
-
-  auto optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
-  ASSERT_FALSE(optionals[sub1].empty());
-  ASSERT_FALSE(optionals[sub2].empty());
-
-  ASSERT_THAT(umount2(sub1.c_str(), 0), SyscallSucceeds());
-
-  optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
-  EXPECT_TRUE(optionals[sub1].empty());
-  EXPECT_TRUE(optionals[sub2].empty());
-
-  ASSERT_THAT(umount2(peer2.c_str(), MNT_DETACH), SyscallSucceeds());
-  ASSERT_THAT(umount2(peer1.c_str(), MNT_DETACH), SyscallSucceeds());
-}
-
 // Tests that eagerly unmounting a mount whose follower has a propagated mount
 // succeeds and removes both mounts.
 TEST(MountTest, UmountPropagatedFollower) {
@@ -1806,15 +1770,22 @@ TEST(MountTest, UmountPropagatedPeerBusyWhenHeld) {
   ASSERT_THAT(mkdir(peer1.c_str(), 0777), SyscallSucceeds());
   ASSERT_THAT(mkdir(peer2.c_str(), 0777), SyscallSucceeds());
 
-  ASSERT_THAT(mount("", peer1.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
+  auto peer1_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", peer1.c_str(), kTmpfs, 0, "", MNT_DETACH));
+  // Lazily detach the enclosing mounts, subtrees included, if an assertion
+  // below fails early; the explicit unmounts own the success path.
   ASSERT_THAT(mount("", peer1.c_str(), "", MS_SHARED, 0), SyscallSucceeds());
-  ASSERT_THAT(mount(peer1.c_str(), peer2.c_str(), "", MS_BIND, 0),
-              SyscallSucceeds());
+  auto peer2_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(peer1.c_str(), peer2.c_str(), "", MS_BIND, "", MNT_DETACH));
 
   const std::string sub1 = JoinPath(peer1, "sub");
   const std::string sub2 = JoinPath(peer2, "sub");
   ASSERT_THAT(mkdir(sub1.c_str(), 0777), SyscallSucceeds());
   ASSERT_THAT(mount("", sub1.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
+
+  auto optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
+  ASSERT_FALSE(optionals[sub1].empty());
+  ASSERT_FALSE(optionals[sub2].empty());
 
   auto fd = ASSERT_NO_ERRNO_AND_VALUE(
       Open(JoinPath(sub2, "held").c_str(), O_CREAT | O_RDWR, 0777));
@@ -1824,54 +1795,14 @@ TEST(MountTest, UmountPropagatedPeerBusyWhenHeld) {
   fd.reset();
   ASSERT_THAT(umount2(sub1.c_str(), 0), SyscallSucceeds());
 
-  auto optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
+  optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
   EXPECT_TRUE(optionals[sub1].empty());
   EXPECT_TRUE(optionals[sub2].empty());
 
   ASSERT_THAT(umount2(peer2.c_str(), MNT_DETACH), SyscallSucceeds());
+  peer2_mount.Release();
   ASSERT_THAT(umount2(peer1.c_str(), MNT_DETACH), SyscallSucceeds());
-}
-
-// Tests that eagerly unmounting a mount whose propagated follower is covered
-// by another mount succeeds, leaving only the covering mount behind.
-TEST(MountTest, UmountPropagatedFollowerCoveredByMountIdle) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  auto const base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  const std::string leader = JoinPath(base.path(), "leader");
-  const std::string follower = JoinPath(base.path(), "follower");
-  ASSERT_THAT(mkdir(leader.c_str(), 0777), SyscallSucceeds());
-  ASSERT_THAT(mkdir(follower.c_str(), 0777), SyscallSucceeds());
-
-  ASSERT_THAT(mount("", leader.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
-  ASSERT_THAT(mount("", leader.c_str(), "", MS_SHARED, 0), SyscallSucceeds());
-  ASSERT_THAT(mount(leader.c_str(), follower.c_str(), "", MS_BIND, 0),
-              SyscallSucceeds());
-  ASSERT_THAT(mount("", follower.c_str(), "", MS_SLAVE, 0), SyscallSucceeds());
-
-  const std::string sub1 = JoinPath(leader, "sub");
-  const std::string sub2 = JoinPath(follower, "sub");
-  ASSERT_THAT(mkdir(sub1.c_str(), 0777), SyscallSucceeds());
-  ASSERT_THAT(mount("", sub1.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
-
-  // Cover the propagated follower mount with a new mount.
-  ASSERT_THAT(mount("", sub2.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
-  ASSERT_THAT(mkdir(JoinPath(sub2, "cover_marker").c_str(), 0777),
-              SyscallSucceeds());
-
-  ASSERT_THAT(umount2(sub1.c_str(), 0), SyscallSucceeds());
-
-  auto optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
-  EXPECT_TRUE(optionals[sub1].empty());
-  ASSERT_EQ(optionals[sub2].size(), 1);
-
-  struct stat st;
-  ASSERT_THAT(stat(JoinPath(sub2, "cover_marker").c_str(), &st),
-              SyscallSucceeds());
-
-  ASSERT_THAT(umount2(sub2.c_str(), MNT_DETACH), SyscallSucceeds());
-  ASSERT_THAT(umount2(follower.c_str(), MNT_DETACH), SyscallSucceeds());
-  ASSERT_THAT(umount2(leader.c_str(), MNT_DETACH), SyscallSucceeds());
+  peer1_mount.Release();
 }
 
 // Tests that eagerly unmounting a mount fails with EBUSY while its propagated
@@ -1885,10 +1816,13 @@ TEST(MountTest, UmountPropagatedFollowerCoveredByMountBusy) {
   ASSERT_THAT(mkdir(leader.c_str(), 0777), SyscallSucceeds());
   ASSERT_THAT(mkdir(follower.c_str(), 0777), SyscallSucceeds());
 
-  ASSERT_THAT(mount("", leader.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
+  auto leader_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", leader.c_str(), kTmpfs, 0, "", MNT_DETACH));
+  // Lazily detach the enclosing mounts, subtrees included, if an assertion
+  // below fails early; the explicit unmounts own the success path.
   ASSERT_THAT(mount("", leader.c_str(), "", MS_SHARED, 0), SyscallSucceeds());
-  ASSERT_THAT(mount(leader.c_str(), follower.c_str(), "", MS_BIND, 0),
-              SyscallSucceeds());
+  auto follower_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(leader.c_str(), follower.c_str(), "", MS_BIND, "", MNT_DETACH));
   ASSERT_THAT(mount("", follower.c_str(), "", MS_SLAVE, 0), SyscallSucceeds());
 
   const std::string sub1 = JoinPath(leader, "sub");
@@ -1901,6 +1835,8 @@ TEST(MountTest, UmountPropagatedFollowerCoveredByMountBusy) {
       Open(JoinPath(sub2, "held").c_str(), O_CREAT | O_RDWR, 0777));
 
   ASSERT_THAT(mount("", sub2.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
+  ASSERT_THAT(mkdir(JoinPath(sub2, "cover_marker").c_str(), 0777),
+              SyscallSucceeds());
 
   ASSERT_THAT(umount2(sub1.c_str(), 0), SyscallFailsWithErrno(EBUSY));
 
@@ -1911,9 +1847,15 @@ TEST(MountTest, UmountPropagatedFollowerCoveredByMountBusy) {
   EXPECT_TRUE(optionals[sub1].empty());
   ASSERT_EQ(optionals[sub2].size(), 1);
 
+  struct stat st;
+  ASSERT_THAT(stat(JoinPath(sub2, "cover_marker").c_str(), &st),
+              SyscallSucceeds());
+
   ASSERT_THAT(umount2(sub2.c_str(), MNT_DETACH), SyscallSucceeds());
   ASSERT_THAT(umount2(follower.c_str(), MNT_DETACH), SyscallSucceeds());
+  follower_mount.Release();
   ASSERT_THAT(umount2(leader.c_str(), MNT_DETACH), SyscallSucceeds());
+  leader_mount.Release();
 }
 
 // Tests that eagerly unmounting a mount succeeds and leaves its propagated
@@ -2026,15 +1968,8 @@ TEST(MountTest, UmountPropagatedSharedPeerOverlay) {
   EXPECT_TRUE(optionals[merged].empty());
   EXPECT_TRUE(optionals[docker_merged].empty());
 
-  // Docker then removes the snapshot's directories, including the "work"
-  // directory the overlay created in its workdir, and unmounts the bind mount
-  // eagerly.
-  for (const std::string& dir :
-       {merged, JoinPath(check, "work", "work"), JoinPath(check, "work"),
-        JoinPath(check, "upper"), JoinPath(check, "lower2"),
-        JoinPath(check, "lower1"), check}) {
-    ASSERT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
-  }
+  // Leave the snapshot directories for the enclosing tmpfs mounts: with
+  // overlayfs indexing the kernel keeps work/index entries in the workdir.
   ASSERT_THAT(umount2(snapmount.c_str(), 0), SyscallSucceeds());
   ASSERT_THAT(rmdir(snapmount.c_str()), SyscallSucceeds());
 
