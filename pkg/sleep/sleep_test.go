@@ -448,6 +448,72 @@ func TestRaceInOrder(t *testing.T) {
 	}
 }
 
+// TestAssertFetchStress alternates Waker.Assert and Sleeper.Fetch between
+// two goroutines so that asserts land while Fetch is preparing to sleep. A
+// lost wakeup leaves Fetch blocked past the timeout and fails the test. The
+// race this exercises is only observable on architectures where a relaxed
+// store does not order the prepare-to-sleep write against the sharedList
+// load (ARM64, QEMU TCG); on other architectures this is a correctness smoke
+// test.
+func TestAssertFetchStress(t *testing.T) {
+	const iterations = 100000
+
+	var (
+		s Sleeper
+		w Waker
+	)
+	s.AddWaker(&w)
+
+	// Each iteration hands the fetcher a token, waits for it to be blocked
+	// in Fetch, asserts the waker, then waits for Fetch to consume it.
+	ready := make(chan struct{}, 1)
+	fetched := make(chan *Waker, 1)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	stopWorker := func() { stopOnce.Do(func() { close(stop) }) }
+	defer stopWorker()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		for {
+			select {
+			case <-stop:
+				// Done must run in this goroutine so it cannot race a live Fetch on timeout.
+				s.Done()
+				return
+			case <-ready:
+			}
+			fetched <- s.Fetch(true)
+		}
+	}()
+
+	// A single deadline makes a lost wakeup fail fast instead of hitting a Bazel timeout.
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	for i := 0; i < iterations; i++ {
+		select {
+		case ready <- struct{}{}:
+		case <-timer.C:
+			t.Fatal("fetcher did not reach Fetch; lost wakeup")
+		}
+		// Give Fetch a chance to block before asserting.
+		runtime.Gosched()
+		w.Assert()
+		select {
+		case got := <-fetched:
+			if got != &w {
+				t.Fatalf("Fetch returned %p, want %p", got, &w)
+			}
+		case <-timer.C:
+			t.Fatal("Fetch blocked past timeout; lost wakeup")
+		}
+	}
+
+	// The worker is stopped and joined so it runs s.Done before returning.
+	stopWorker()
+	<-workerDone
+}
+
 // BenchmarkSleeperMultiSelect measures how long it takes to fetch a wake up
 // from 4 wakers when at least one is already asserted.
 func BenchmarkSleeperMultiSelect(b *testing.B) {

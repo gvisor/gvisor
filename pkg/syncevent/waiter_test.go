@@ -130,6 +130,81 @@ func TestWaiterWaitAndAckAll(t *testing.T) {
 	}
 }
 
+// TestWaiterNotifyWaitStress alternates Notify and Wait-style waits between
+// two goroutines so that notifications land while the waiter is preparing to
+// sleep. A lost wakeup leaves the waiter blocked past the timeout and fails
+// the test. The race this exercises is only observable on architectures where
+// a relaxed store does not order the prepare-to-sleep write against the
+// pending read (ARM64, QEMU TCG); on other architectures this is a
+// correctness smoke test.
+func TestWaiterNotifyWaitStress(t *testing.T) {
+	const iterations = 100000
+	// A single closed channel gives every subtest the same deadline so a lost wakeup fails fast instead of hitting a Bazel timeout.
+	timeout := make(chan struct{})
+	timer := time.AfterFunc(20*time.Second, func() { close(timeout) })
+	defer timer.Stop()
+
+	for _, tc := range []struct {
+		name    string
+		waitFor func(*Waiter) Set
+	}{
+		{"WaitAndAckAll", func(w *Waiter) Set { return w.WaitAndAckAll() }},
+		{"WaitFor", func(w *Waiter) Set {
+			const ev = Set(1)
+			es := w.WaitFor(ev)
+			if es&ev != NoEvents {
+				w.Ack(es)
+			}
+			return es
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var w Waiter
+			w.Init()
+			const ev = Set(1)
+			stop := make(chan struct{})
+			defer close(stop)
+			request := make(chan struct{})
+			notifierDone := make(chan struct{})
+			result := make(chan error, 1)
+			go func() {
+				defer close(notifierDone)
+				for i := 0; i < iterations; i++ {
+					select {
+					case <-request:
+					case <-stop:
+						return
+					}
+					w.Notify(ev)
+				}
+			}()
+			go func() {
+				for i := 0; i < iterations; i++ {
+					select {
+					case request <- struct{}{}:
+					case <-stop:
+						return
+					}
+					if es := tc.waitFor(&w); es == NoEvents {
+						result <- fmt.Errorf("wait returned NoEvents at iteration %d", i)
+						return
+					}
+				}
+				result <- nil
+			}()
+			select {
+			case err := <-result:
+				if err != nil {
+					t.Fatal(err)
+				}
+				<-notifierDone
+			case <-timeout:
+				t.Fatal("waiter blocked past timeout; lost wakeup")
+			}
+		})
+	}
+}
+
 // BenchmarkWaiterX, BenchmarkSleeperX, and BenchmarkChannelX benchmark usage
 // pattern X (described in terms of Waiter) with Waiter, sleep.Sleeper, and
 // buffered chan struct{} respectively. When the maximum number of event
