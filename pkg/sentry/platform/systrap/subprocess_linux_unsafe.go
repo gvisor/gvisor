@@ -49,3 +49,9 @@ func dropAllCapsInChild() unix.Errno {
 	var data [2]linux.CapUserData
 	return hostsyscall.RawSyscallErrno(unix.SYS_CAPSET, uintptr(unsafe.Pointer(&header)), uintptr(unsafe.Pointer(&data[0])), 0)
 }
+
+//go:norace
+//go:nosplit
+func cloneStubWithPidfd(flags uintptr, pidfd *int32) (uintptr, unix.Errno) {
+	return hostsyscall.RawSyscall(unix.SYS_CLONE, flags|linux.CLONE_PIDFD, 0, uintptr(unsafe.Pointer(pidfd)))
+}

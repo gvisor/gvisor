@@ -409,10 +409,10 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 				t.Fatalf("createSysmsgThread got error %v, want %v", err, unix.ENOMEM)
 			}
 			s.kickSysmsgMu.Lock()
-			outOfUse := s.numSysmsgStacksOutOfUse
+			failed := s.numFailedSysmsgWorkers
 			s.kickSysmsgMu.Unlock()
-			if outOfUse != 1 {
-				t.Errorf("numSysmsgStacksOutOfUse: got %d, want 1", outOfUse)
+			if failed != 1 {
+				t.Errorf("numFailedSysmsgWorkers: got %d, want 1", failed)
 			}
 			if id, ok := s.sysmsgStackPool.Get(); ok && id == stackID {
 				t.Errorf("stack ID %d returned to the pool", id)
@@ -430,25 +430,25 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 }
 
 // TestKickSysmsgThreadStopsAtMaxThreads verifies that `kickSysmsgThread`
-// counts sysmsg threads and stacks out of use against `maxSysmsgThreads`.
+// counts sysmsg threads and retained workers against `maxSysmsgThreads`.
 func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// outOfUse is the number of stacks out of use, and free is the
+		// failed is the number of retained workers, and free is the
 		// number of sysmsg threads that the subprocess can still
 		// create.
-		outOfUse, free int
-		// wantOutOfUse is the number of stacks out of use after the
+		failed, free int
+		// wantFailed is the number of retained workers after the
 		// kick.
-		wantOutOfUse int
+		wantFailed int
 	}{
-		{name: "threads at the limit", outOfUse: 0, free: 0, wantOutOfUse: 0},
-		{name: "threads and stacks out of use at the limit", outOfUse: 1, free: 0, wantOutOfUse: 1},
-		{name: "below the limit", outOfUse: 1, free: 1, wantOutOfUse: 2},
+		{name: "threads at the limit", failed: 0, free: 0, wantFailed: 0},
+		{name: "threads and retained workers at the limit", failed: 1, free: 0, wantFailed: 1},
+		{name: "below the limit", failed: 1, free: 1, wantFailed: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSubprocessWithLimitedStub(t, 0)
-			threadsInUse := maxSysmsgThreads - tc.outOfUse - tc.free
+			threadsInUse := maxSysmsgThreads - tc.failed - tc.free
 
 			// Make `canKickSysmsgThread` ask for more threads than
 			// `maxSysmsgThreads`, such that only that limit stops a new
@@ -457,7 +457,7 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 			atomic.StoreUint32(&s.contextQueue.numActiveThreads, 1<<15)
 			s.kickSysmsgMu.Lock()
 			s.numSysmsgThreads = threadsInUse
-			s.numSysmsgStacksOutOfUse = tc.outOfUse
+			s.numFailedSysmsgWorkers = tc.failed
 			s.kickSysmsgMu.Unlock()
 
 			if !s.kickSysmsgThread() {
@@ -466,8 +466,8 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 
 			s.kickSysmsgMu.Lock()
 			defer s.kickSysmsgMu.Unlock()
-			if s.numSysmsgStacksOutOfUse != tc.wantOutOfUse {
-				t.Errorf("numSysmsgStacksOutOfUse: got %d, want %d", s.numSysmsgStacksOutOfUse, tc.wantOutOfUse)
+			if s.numFailedSysmsgWorkers != tc.wantFailed {
+				t.Errorf("numFailedSysmsgWorkers: got %d, want %d", s.numFailedSysmsgWorkers, tc.wantFailed)
 			}
 		})
 	}

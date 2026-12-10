@@ -144,13 +144,11 @@ func (t *syscallThread) init(seccompNotify bool) error {
 	t.stubAddr = stubSysmsgStack + sysmsg.PerThreadMemSize*uintptr(t.thread.sysmsgStackID)
 	err = t.mapMessageIntoStub()
 	if err != nil {
-		t.destroy()
 		return err
 	}
 
 	if seccompNotify && seccompNotifyIsSupported {
 		if err = t.installSeccompNotify(); err != nil {
-			t.destroy()
 			return fmt.Errorf("failed to install seccomp notify rules: %w", err)
 		}
 	}
@@ -164,7 +162,6 @@ func (t *syscallThread) init(seccompNotify bool) error {
 		unix.MAP_SHARED|unix.MAP_FILE,
 		uintptr(t.subproc.memoryFile.FD()), uintptr(fr.Start))
 	if errno != 0 {
-		t.destroy()
 		return fmt.Errorf("mmap failed: %v", errno)
 	}
 	t.sentryAddr = sentryAddr
@@ -249,7 +246,11 @@ func (t *syscallThread) attach() error {
 	}
 	// We need to unblock signals, because the TRAP signal is used to run
 	// syscalls via ptrace.
-	return t.unmaskAllSignalsAttached()
+	if err := t.unmaskAllSignalsAttached(); err != nil {
+		t.thread.releaseFailedTrace()
+		return err
+	}
+	return nil
 }
 
 const maxErrno = 4095
@@ -288,8 +289,11 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 		// Wait for reply.
 		//
 		// futex waits for sentryMsg.state that isn't changed, so it will
-		// returns only only when the other side will call FUTEX_WAKE.
-		futexWaitWake(&sentryMsg.state, atomic.LoadUint32(&sentryMsg.state))
+		// returns only when the other side will call FUTEX_WAKE.
+		if err := t.waitForFutexReply(&sentryMsg.state, atomic.LoadUint32(&sentryMsg.state)); err != nil {
+			t.kill()
+			return 0, err
+		}
 	}
 
 	errno := -uintptr(stubMsg.ret)
@@ -309,7 +313,23 @@ func (t *syscallThread) kill() {
 	if t.subproc != nil && t.subproc.dead.CompareAndSwap(false, true) {
 		t.subproc.wakeAllContexts()
 	}
-	t.thread.kill()
+	t.thread.killPinned()
+}
+
+// onSyscallThreadDetached is a test hook invoked before resuming the detached leader.
+var onSyscallThreadDetached func(*thread)
+
+func (t *syscallThread) resumeDetached() error {
+	if onSyscallThreadDetached != nil {
+		onSyscallThreadDetached(t.thread)
+	}
+	if err := t.thread.signal(unix.SIGCONT); err != nil {
+		return fmt.Errorf("cannot resume syscall thread: %w", err)
+	}
+	if t.seccompNotify.Load() >= 0 {
+		return t.waitForSeccompNotify()
+	}
+	return nil
 }
 
 func (t *syscallThread) notifySeccompThread() error {
