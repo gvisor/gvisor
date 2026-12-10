@@ -1166,7 +1166,7 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		linger.Linger = int32(v.Timeout.Seconds())
 		return &linger, nil
 
-	case linux.SO_SNDTIMEO:
+	case linux.SO_SNDTIMEO, linux.SO_SNDTIMEO_NEW:
 		// TODO(igudger): Linux allows shorter lengths for partial results.
 		if outLen < linux.SizeOfTimeval {
 			return nil, syserr.ErrInvalidArgument
@@ -1175,7 +1175,7 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		sendTimeout := linux.NsecToTimeval(s.SendTimeout())
 		return &sendTimeout, nil
 
-	case linux.SO_RCVTIMEO:
+	case linux.SO_RCVTIMEO, linux.SO_RCVTIMEO_NEW:
 		// TODO(igudger): Linux allows shorter lengths for partial results.
 		if outLen < linux.SizeOfTimeval {
 			return nil, syserr.ErrInvalidArgument
@@ -2105,7 +2105,7 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		ep.SocketOptions().SetKeepAlive(v != 0)
 		return nil
 
-	case linux.SO_SNDTIMEO:
+	case linux.SO_SNDTIMEO, linux.SO_SNDTIMEO_NEW:
 		if len(optVal) < linux.SizeOfTimeval {
 			return syserr.ErrInvalidArgument
 		}
@@ -2118,7 +2118,7 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		s.SetSendTimeout(v.ToNsecCapped())
 		return nil
 
-	case linux.SO_RCVTIMEO:
+	case linux.SO_RCVTIMEO, linux.SO_RCVTIMEO_NEW:
 		if len(optVal) < linux.SizeOfTimeval {
 			return syserr.ErrInvalidArgument
 		}
@@ -2242,8 +2242,6 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		linux.SO_TIMESTAMP_NEW,
 		linux.SO_TIMESTAMPNS_NEW,
 		linux.SO_TIMESTAMPING_NEW,
-		linux.SO_RCVTIMEO_NEW,
-		linux.SO_SNDTIMEO_NEW,
 		linux.SO_DETACH_REUSEPORT_BPF,
 		linux.SO_PREFER_BUSY_POLL,
 		linux.SO_BUSY_POLL_BUDGET,
