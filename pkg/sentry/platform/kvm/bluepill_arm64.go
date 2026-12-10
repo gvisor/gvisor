@@ -19,6 +19,8 @@ package kvm
 
 import (
 	"fmt"
+	"sync"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/ring0"
@@ -35,6 +37,13 @@ var (
 //
 //go:nosplit
 func bluepill(c *vCPU)
+
+// bluepillTrampoline is entered only from ·sighandler with the ucontext
+// pointer still in R2. It must remain nosplit: it runs on the signal
+// stack and only tail-calls ·bluepillHandler.
+//
+//go:nosplit
+func bluepillTrampoline(context unsafe.Pointer)
 
 // getTLS returns the value of TPIDR_EL0 register.
 //
@@ -139,9 +148,22 @@ func inKernelMode() bool {
 	return currentEL() == 1
 }
 
-func init() {
-	// Install the handler.
-	if err := sighandling.ReplaceSignalHandler(bluepillSignal, addrOfSighandler(), &savedHandler); err != nil {
-		panic(fmt.Sprintf("Unable to set handler for signal %d: %v", bluepillSignal, err))
-	}
+// bluepillHandlerOnce and bluepillHandlerErr record the one-time installation
+// of the SIGILL handler that starts bluepill.
+var (
+	bluepillHandlerOnce sync.Once
+	bluepillHandlerErr  error
+)
+
+// installBluepillHandler installs the SIGILL handler that starts bluepill
+// on the first call. KVM initialization calls it so processes that never
+// enter the guest keep their SIGILL disposition. The result of the first
+// attempt is sticky.
+func installBluepillHandler() error {
+	bluepillHandlerOnce.Do(func() {
+		if err := sighandling.ReplaceSignalHandler(bluepillSignal, addrOfSighandler(), &savedHandler); err != nil {
+			bluepillHandlerErr = fmt.Errorf("unable to set handler for signal %d: %w", bluepillSignal, err)
+		}
+	})
+	return bluepillHandlerErr
 }

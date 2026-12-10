@@ -75,25 +75,58 @@ right_vCPU:
 // 	R1 - Pointer to siginfo_t structure.
 // 	R2 - Pointer to ucontext structure.
 //
-TEXT ·sighandler(SB),NOSPLIT,$0
+TEXT ·sighandler(SB),NOSPLIT|NOFRAME,$0
 	// si_signo should be sigill.
 	MOVD	SIGINFO_SIGNO(R1), R7
 	CMPW	$4, R7
 	BNE	fallback
 
-	MOVD	CONTEXT_PC(R2), R7
+	// Only kernel-generated faults are synchronous bluepill traps.
+	// si_code > 0 rejects signals sent with kill(2)/tgkill(2), which
+	// carry SI_USER=0 or SI_TKILL=-6, and forwards them unchanged.
+	MOVD	SIGINFO_CODE(R1), R7
 	CMPW	$0, R7
-	BEQ	fallback
+	BGT	bluepill
+	B	fallback
 
-	MOVD	R2, 8(RSP)
-	BL	·bluepillHandler(SB)   // Call the handler.
+bluepill:
+	// Only intercept the MRS TPIDR_EL1,R10 instruction inside bluepill;
+	// forward all other SIGILLs to the previous signal handler with RSP,
+	// R29, R30, R0-R2, and callee-saved registers intact.
+	MOVD	CONTEXT_PC(R2), R7
+	MOVD	$·bluepill(SB), R6
+	SUB	R6, R7, R6
+	CMP	$64, R6
+	BHS	fallback
+	MOVWU	(R7), R6
+	MOVW	$0xd538d08a, R5
+	CMPW	R5, R6
+	BNE	fallback
 
-	RET
+	// Tail-branch into bluepillTrampoline, which builds a valid frame
+	// record for ·bluepillHandler while leaving the signal frame and
+	// callee-saved registers intact.
+	B	·bluepillTrampoline(SB)
 
 fallback:
-	// Jump to the previous signal handler.
-	MOVD	·savedHandler(SB), R7
+	// Jump to the previous signal handler without altering RSP or R27.
+	MOVD	$·savedHandler(SB), R7
+	MOVD	(R7), R7
 	B	(R7)
+
+// bluepillTrampoline is entered only from ·sighandler with R2 still
+// holding the ucontext pointer. It has a real assembler-generated frame
+// (no NOFRAME) so the call to ·bluepillHandler below unwinds through a
+// valid FP/LR record. Mirrors the ·sigsysHandler calling convention.
+//
+// The arguments are the following:
+//
+// 	R2 - Pointer to ucontext structure.
+//
+TEXT ·bluepillTrampoline(SB),NOSPLIT,$0
+	MOVD	R2, 8(RSP)
+	BL	·bluepillHandler(SB)
+	RET
 
 // func addrOfSighandler() uintptr
 TEXT ·addrOfSighandler(SB), $0-8
@@ -202,4 +235,3 @@ ic_done:
 	DSB	$11		// DSB ISH
 	ISB	$15		// ISB SY
 	RET
-

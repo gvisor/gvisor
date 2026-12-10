@@ -102,5 +102,8 @@ func updateGlobalOnce(fd int) error {
 	if linux.TaskSize < ring0.UserspaceSize {
 		return fmt.Errorf("gVisor doesn't support 3-level page tables on KVM platform. Try to recompile the kernel with CONFIG_ARM64_VA_BITS_48")
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return installBluepillHandler()
 }
