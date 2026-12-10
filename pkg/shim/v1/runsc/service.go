@@ -664,42 +664,38 @@ func (s *runscService) Wait(ctx context.Context, r *task.WaitRequest) (*task.Wai
 // matches containerd's runc shim, where the init exit comes last.
 func (s *runscService) processExits(ctx context.Context) {
 	for e := range s.ec {
-		containerID, p := s.findProcess(e.ID)
+		p := s.findProcess(e.ContainerID, e.ID)
 		if p == nil {
 			continue
 		}
 		if _, isInit := p.(*proc.Init); isInit {
-			go s.handleExit(ctx, e, containerID, p)
+			go s.handleExit(ctx, e, e.ContainerID, p)
 			continue
 		}
-		s.handleExit(ctx, e, containerID, p)
+		s.handleExit(ctx, e, e.ContainerID, p)
 	}
 }
 
-// findProcess returns the process with the given ID and the ID of the
-// container it belongs to, or a nil process if there is none.
+// findProcess returns the process with the given ID in the given container,
+// or nil if there is none.
+//
+// The container must be given: with shim grouping, one shim serves every
+// container of a pod, and exec IDs are only unique within a container.
 //
 // +checklocksexclude:s.mu
-func (s *runscService) findProcess(id string) (string, process.Process) {
+func (s *runscService) findProcess(containerID, id string) process.Process {
 	s.mu.Lock()
-	var (
-		containerID string
-		exitingP    process.Process
-	)
-	for cid, c := range s.containers {
-		for _, p := range c.All() {
-			if p.ID() == id {
-				containerID = cid
-				exitingP = p
-				break
-			}
-		}
-		if exitingP != nil {
-			break
+	c := s.containers[containerID]
+	s.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	for _, p := range c.All() {
+		if p.ID() == id {
+			return p
 		}
 	}
-	s.mu.Unlock()
-	return containerID, exitingP
+	return nil
 }
 
 // handleExit records the exit of process p of container containerID and

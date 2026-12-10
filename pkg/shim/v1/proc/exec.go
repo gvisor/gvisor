@@ -293,9 +293,10 @@ func (e *execProcess) start(ctx context.Context) error {
 		for event := range eventCh {
 			if event.Pid == e.pid {
 				ExitCh <- Exit{
-					Timestamp: event.Timestamp,
-					ID:        e.id,
-					Status:    event.Status,
+					Timestamp:   event.Timestamp,
+					ContainerID: e.parent.id,
+					ID:          e.id,
+					Status:      event.Status,
 				}
 				break
 			}

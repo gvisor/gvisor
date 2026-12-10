@@ -59,8 +59,14 @@ type ExecConfig struct {
 // Exit is the type of exit events.
 type Exit struct {
 	Timestamp time.Time
-	ID        string
-	Status    int
+	// ContainerID is the ID of the container the process belongs to. Exec
+	// IDs are only unique within a container, and one shim may serve many
+	// containers.
+	ContainerID string
+	// ID is the ID of the process: the container ID for the init process,
+	// or the exec ID for an exec'd process.
+	ID     string
+	Status int
 }
 
 // ProcessMonitor monitors process exit changes.

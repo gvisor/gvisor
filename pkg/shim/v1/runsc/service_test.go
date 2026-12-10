@@ -339,15 +339,16 @@ func TestHandleExitOOMExitStatus(t *testing.T) {
 				},
 			}
 
-			containerID, p := s.findProcess(cid)
+			p := s.findProcess(cid, cid)
 			if p == nil {
-				t.Fatalf("findProcess(%q) found no process", cid)
+				t.Fatalf("findProcess(%q, %q) found no process", cid, cid)
 			}
 			s.handleExit(context.Background(), proc.Exit{
-				Timestamp: time.Now(),
-				ID:        cid,
-				Status:    tc.exitStatus,
-			}, containerID, p)
+				Timestamp:   time.Now(),
+				ContainerID: cid,
+				ID:          cid,
+				Status:      tc.exitStatus,
+			}, cid, p)
 
 			if got := init.ExitStatus(); got != tc.wantStatus {
 				t.Errorf("init.ExitStatus() = %d, want %d", got, tc.wantStatus)
@@ -438,7 +439,7 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 	t.Cleanup(func() { close(ec) })
 
 	// Exit "slow" and wait until its exit handling is stuck in `runsc kill`.
-	ec <- proc.Exit{Timestamp: time.Now(), ID: "slow", Status: 0}
+	ec <- proc.Exit{Timestamp: time.Now(), ContainerID: "slow", ID: "slow", Status: 0}
 	entered := make(chan error, 1)
 	go func() {
 		f, err := os.Open(enteredFIFO)
@@ -500,9 +501,9 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 	// While "slow" is stuck, the exits of "fast" must still be published: its
 	// exec exit, which is handled inline, and its init exit, which is handled
 	// on its own goroutine like the one of "slow".
-	ec <- proc.Exit{Timestamp: time.Now(), ID: "fast-exec", Status: 0}
+	ec <- proc.Exit{Timestamp: time.Now(), ContainerID: "fast", ID: "fast-exec", Status: 0}
 	waitExit("fast", "fast-exec")
-	ec <- proc.Exit{Timestamp: time.Now(), ID: "fast", Status: 0}
+	ec <- proc.Exit{Timestamp: time.Now(), ContainerID: "fast", ID: "fast", Status: 0}
 	waitExit("fast", "fast")
 
 	// Once released, "slow" publishes its own exit.
@@ -510,6 +511,66 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 		t.Fatalf("releasing runsc kill of slow: %v", err)
 	}
 	waitExit("slow", "slow")
+}
+
+// TestExitMatchedByContainer verifies that an exit is matched to the exec'd
+// process of the container it came from. Exec IDs are only unique within a
+// container, and with shim grouping one shim serves every container of a pod,
+// so two containers can each have an exec with the same ID.
+func TestExitMatchedByContainer(t *testing.T) {
+	dir := t.TempDir()
+	command := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(runsc): %v", err)
+	}
+	containers := make(map[string]*Container)
+	execs := make(map[string]extension.Process)
+	for _, id := range []string{"a", "b"} {
+		init := proc.New(id, &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+		init.Platform = nopPlatform{}
+		c := &Container{ID: id, Bundle: dir, task: init, processes: make(map[string]extension.Process)}
+		// Creating an exec process does not run the runtime; only starting
+		// it does.
+		p, err := c.Exec(t.Context(), &task.ExecProcessRequest{
+			ID:     id,
+			ExecID: "probe",
+			Spec:   &types.Any{Value: []byte("{}")},
+		})
+		if err != nil {
+			t.Fatalf("Exec(%s/probe): %v", id, err)
+		}
+		containers[id] = c
+		execs[id] = p
+	}
+	ec := make(chan proc.Exit, 1)
+	s := &runscService{
+		events:     make(chan any, 4),
+		ec:         ec,
+		containers: containers,
+		oomPoller:  &fakeOOMPoller{},
+	}
+	go s.processExits(t.Context())
+	t.Cleanup(func() { close(ec) })
+
+	ec <- proc.Exit{Timestamp: time.Now(), ContainerID: "b", ID: "probe", Status: 3}
+	select {
+	case ev := <-s.events:
+		exit, ok := ev.(*apievents.TaskExit)
+		if !ok {
+			t.Fatalf("got event %T (%v), want *TaskExit", ev, ev)
+		}
+		if exit.ContainerID != "b" || exit.ID != "probe" || exit.ExitStatus != 3 {
+			t.Errorf("got TaskExit for %q/%q with status %d, want b/probe with status 3", exit.ContainerID, exit.ID, exit.ExitStatus)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no TaskExit for b/probe")
+	}
+	if execs["b"].ExitedAt().IsZero() {
+		t.Error("exec probe of b is not marked as exited")
+	}
+	if !execs["a"].ExitedAt().IsZero() {
+		t.Error("exec probe of a is marked as exited by the exit of b/probe")
+	}
 }
 
 func TestContainerUpdateNilResources(t *testing.T) {
