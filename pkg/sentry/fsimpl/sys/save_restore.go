@@ -18,6 +18,7 @@ import (
 	"path"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -76,11 +77,28 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	kernelSub := kernelDir(ctx, fs, creds)
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
 
+	dr := vfio.TPUDeviceRemappingFromContext(ctx)
+
 	sysDevicesPath := path.Join(fs.testSysfsPathPrefix, sysDevicesMainPath)
 	iommuGroupsPath := path.Join(fs.testSysfsPathPrefix, iommuGroupSysPath)
 	pciInfos, err := pciDeviceInfos(sysDevicesPath, iommuGroupsPath)
 	if err != nil {
 		return err
+	}
+	if dr != nil {
+		for _, info := range pciInfos {
+			if info.iommuGroup == noIOMMUGroup {
+				continue
+			}
+			if guestGroup, ok := dr.OldGroupByNewGroup[uint32(info.iommuGroup)]; ok {
+				info.iommuGroup = int(guestGroup)
+			} else if _, shadowed := dr.NewGroupByOldGroup[uint32(info.iommuGroup)]; shadowed {
+				// Omit the iommu_group link when the host group is shadowed by
+				// a remapped guest group so this device does not advertise
+				// another device's remapped group directory.
+				info.iommuGroup = noIOMMUGroup
+			}
+		}
 	}
 
 	sysDevicesSub, err := fs.mirrorSysDevicesDir(ctx, creds, sysDevicesPath, pciInfos)
@@ -107,7 +125,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		"devices": fs.newDir(ctx, creds, defaultSysDirMode, pciDevicesSub),
 	})
 
-	iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos)
+	iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos, dr)
 	if err != nil {
 		return err
 	}

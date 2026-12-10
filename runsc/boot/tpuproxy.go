@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,11 +40,12 @@ const (
 // setTPUDeviceRemapMetadata records the set of accessible TPUs for remapping
 // after restore.
 func (l *Loader) setTPUDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
-	if !vfio.AnyDevicesOpen(l.k.VFS()) {
+	guestByHost := vfio.GuestGroupByHostGroup(l.k.VFS())
+	if len(guestByHost) == 0 && !vfio.AnyDevicesOpen(l.k.VFS()) {
 		return nil
 	}
 	ctx := l.k.SupervisorContext()
-	ids, err := getTPUDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs())
+	ids, err := getTPUDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), guestByHost)
 	if err != nil {
 		return fmt.Errorf("failed to get TPU device IDs: %w", err)
 	}
@@ -68,7 +70,7 @@ func (r *restorer) prepareTPURestoreContextLocked(ctx context.Context, l *Loader
 		if err := json.Unmarshal([]byte(idsJSON), &oldIDs); err != nil {
 			return ctx, fmt.Errorf("failed to unmarshal checkpointed TPU device IDs: %w", err)
 		}
-		newIDs, err := getTPUDeviceRemapIDs(ctx, l.k, l.containerSpecs)
+		newIDs, err := getTPUDeviceRemapIDs(ctx, l.k, l.containerSpecs, nil)
 		if err != nil {
 			return ctx, fmt.Errorf("failed to get TPU device IDs: %w", err)
 		}
@@ -87,36 +89,51 @@ func (r *restorer) prepareTPURestoreContextLocked(ctx context.Context, l *Loader
 	return ctx, nil
 }
 
-func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[string]*specs.Spec) ([]vfio.TPUDeviceRemapID, error) {
-	groups := make(map[uint32]struct{})
-	for _, spec := range specs {
-		if spec.Linux != nil {
-			for _, dev := range spec.Linux.Devices {
-				if strings.HasPrefix(dev.Path, "/dev/vfio/") {
-					groupStr := strings.TrimPrefix(dev.Path, "/dev/vfio/")
-					if groupNum, err := strconv.ParseUint(groupStr, 10, 32); err == nil {
-						groups[uint32(groupNum)] = struct{}{}
-					}
+func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[string]*specs.Spec, guestByHost map[uint32]uint32) ([]vfio.TPUDeviceRemapID, error) {
+	bdfsByHostGroup := make(map[uint32][]string)
+	var ids []vfio.TPUDeviceRemapID
+	for _, containerName := range slices.Sorted(maps.Keys(specs)) {
+		spec := specs[containerName]
+		if spec.Linux == nil {
+			continue
+		}
+		containerGroups := make(map[uint32]struct{})
+		for _, dev := range spec.Linux.Devices {
+			if strings.HasPrefix(dev.Path, "/dev/vfio/") {
+				groupStr := strings.TrimPrefix(dev.Path, "/dev/vfio/")
+				if groupNum, err := strconv.ParseUint(groupStr, 10, 32); err == nil {
+					containerGroups[uint32(groupNum)] = struct{}{}
 				}
+			}
+		}
+		for hostGroupNum := range containerGroups {
+			bdfs, ok := bdfsByHostGroup[hostGroupNum]
+			if !ok {
+				var err error
+				bdfs, err = getTPUBDFsInGroup(hostGroupNum)
+				if err != nil {
+					return nil, err
+				}
+				bdfsByHostGroup[hostGroupNum] = bdfs
+			}
+			groupNum := hostGroupNum
+			if guestNum, ok := guestByHost[hostGroupNum]; ok {
+				groupNum = guestNum
+			}
+			for _, bdf := range bdfs {
+				ids = append(ids, vfio.TPUDeviceRemapID{
+					ContainerName: containerName,
+					BDF:           bdf,
+					GroupNum:      groupNum,
+				})
 			}
 		}
 	}
 
-	var ids []vfio.TPUDeviceRemapID
-	for groupNum := range groups {
-		bdfs, err := getTPUBDFsInGroup(groupNum)
-		if err != nil {
-			return nil, err
-		}
-		for _, bdf := range bdfs {
-			ids = append(ids, vfio.TPUDeviceRemapID{
-				BDF:      bdf,
-				GroupNum: groupNum,
-			})
-		}
-	}
-
 	slices.SortFunc(ids, func(a, b vfio.TPUDeviceRemapID) int {
+		if c := cmp.Compare(a.ContainerName, b.ContainerName); c != 0 {
+			return c
+		}
 		return cmp.Compare(a.BDF, b.BDF)
 	})
 
@@ -124,7 +141,11 @@ func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[strin
 }
 
 func getTPUBDFsInGroup(groupNum uint32) ([]string, error) {
-	groupDir := fmt.Sprintf("/sys/kernel/iommu_groups/%d/devices", groupNum)
+	return getTPUBDFsInGroupFromSysfs("/sys", groupNum)
+}
+
+func getTPUBDFsInGroupFromSysfs(sysfsRoot string, groupNum uint32) ([]string, error) {
+	groupDir := fmt.Sprintf("%s/kernel/iommu_groups/%d/devices", sysfsRoot, groupNum)
 	entries, err := safeReadDir(groupDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read IOMMU group directory %s: %w", groupDir, err)
@@ -133,7 +154,10 @@ func getTPUBDFsInGroup(groupNum uint32) ([]string, error) {
 	var bdfs []string
 	for _, entry := range entries {
 		bdf := entry
-		vendorPath := fmt.Sprintf("/sys/bus/pci/devices/%s/vendor", bdf)
+		// Read vendor through the IOMMU group device symlink rather than
+		// /sys/bus/pci/devices: the sentry chroot bind-mounts only
+		// /sys/kernel/iommu_groups/<group> and /sys/devices/pci* (not /sys/bus).
+		vendorPath := fmt.Sprintf("%s/%s/vendor", groupDir, bdf)
 		vendorBytes, err := safeReadFile(vendorPath)
 		if err != nil {
 			continue
@@ -194,34 +218,77 @@ func safeReadFile(path string) ([]byte, error) {
 }
 
 func makeTPUDeviceRemapping(oldIDs, newIDs []vfio.TPUDeviceRemapID) (*vfio.TPUDeviceRemapping, error) {
-	if len(oldIDs) > len(newIDs) {
-		return nil, fmt.Errorf("can't remap %d saved TPU devices to %d restored TPU devices", len(oldIDs), len(newIDs))
+	hasContainerNames := false
+	for _, id := range oldIDs {
+		if id.ContainerName != "" {
+			hasContainerNames = true
+			break
+		}
 	}
+	oldByContainer := make(map[string][]vfio.TPUDeviceRemapID)
+	for _, id := range oldIDs {
+		oldByContainer[id.ContainerName] = append(oldByContainer[id.ContainerName], id)
+	}
+	newByContainer := make(map[string][]vfio.TPUDeviceRemapID)
+	if hasContainerNames {
+		for _, id := range newIDs {
+			newByContainer[id.ContainerName] = append(newByContainer[id.ContainerName], id)
+		}
+	} else {
+		// Backward compatibility for checkpoints recorded before ContainerName
+		// was added to TPUDeviceRemapID.
+		type groupBDF struct {
+			group uint32
+			bdf   string
+		}
+		seen := make(map[groupBDF]struct{}, len(newIDs))
+		for _, id := range newIDs {
+			key := groupBDF{group: id.GroupNum, bdf: id.BDF}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			newByContainer[""] = append(newByContainer[""], id)
+		}
+	}
+
 	dr := &vfio.TPUDeviceRemapping{
 		NewBDFByOldBDF:     make(map[string]string),
 		NewGroupByOldGroup: make(map[uint32]uint32),
+		OldGroupByNewGroup: make(map[uint32]uint32),
 		NewGroupByNewBDF:   make(map[string]uint32),
 	}
-	oldGroupByNewGroup := make(map[uint32]uint32)
-	for i := range oldIDs {
-		oldID := oldIDs[i]
-		newID := newIDs[i]
-
-		if existingNewGroup, ok := dr.NewGroupByOldGroup[oldID.GroupNum]; ok {
-			if existingNewGroup != newID.GroupNum {
-				return nil, fmt.Errorf("old group %d was split into multiple new groups (%d and %d)", oldID.GroupNum, existingNewGroup, newID.GroupNum)
-			}
+	compareByBDF := func(a, b vfio.TPUDeviceRemapID) int {
+		return cmp.Compare(a.BDF, b.BDF)
+	}
+	for _, containerName := range slices.Sorted(maps.Keys(oldByContainer)) {
+		oldList := oldByContainer[containerName]
+		newList := newByContainer[containerName]
+		if len(oldList) > len(newList) {
+			return nil, fmt.Errorf("container %q: can't remap %d saved TPU devices to %d restored TPU devices", containerName, len(oldList), len(newList))
 		}
-		if existingOldGroup, ok := oldGroupByNewGroup[newID.GroupNum]; ok {
-			if existingOldGroup != oldID.GroupNum {
-				return nil, fmt.Errorf("multiple old groups (%d and %d) were merged into new group %d", existingOldGroup, oldID.GroupNum, newID.GroupNum)
-			}
-		}
+		slices.SortFunc(oldList, compareByBDF)
+		slices.SortFunc(newList, compareByBDF)
+		for i := range oldList {
+			oldID := oldList[i]
+			newID := newList[i]
 
-		dr.NewBDFByOldBDF[oldID.BDF] = newID.BDF
-		dr.NewGroupByOldGroup[oldID.GroupNum] = newID.GroupNum
-		dr.NewGroupByNewBDF[newID.BDF] = newID.GroupNum
-		oldGroupByNewGroup[newID.GroupNum] = oldID.GroupNum
+			if existingNewGroup, ok := dr.NewGroupByOldGroup[oldID.GroupNum]; ok {
+				if existingNewGroup != newID.GroupNum {
+					return nil, fmt.Errorf("old group %d was split into multiple new groups (%d and %d)", oldID.GroupNum, existingNewGroup, newID.GroupNum)
+				}
+			}
+			if existingOldGroup, ok := dr.OldGroupByNewGroup[newID.GroupNum]; ok {
+				if existingOldGroup != oldID.GroupNum {
+					return nil, fmt.Errorf("multiple old groups (%d and %d) were merged into new group %d", existingOldGroup, oldID.GroupNum, newID.GroupNum)
+				}
+			}
+
+			dr.NewBDFByOldBDF[oldID.BDF] = newID.BDF
+			dr.NewGroupByOldGroup[oldID.GroupNum] = newID.GroupNum
+			dr.OldGroupByNewGroup[newID.GroupNum] = oldID.GroupNum
+			dr.NewGroupByNewBDF[newID.BDF] = newID.GroupNum
+		}
 	}
 	return dr, nil
 }

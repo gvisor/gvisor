@@ -44,6 +44,7 @@ go_library(
         "//pkg/rdma",
         "//pkg/refs",
         "//pkg/sentry/arch",
+        "//pkg/sentry/devices/tpuproxy/vfio",
         "//pkg/sentry/fsimpl/host",
         "//pkg/sentry/fsimpl/kernfs",
         "//pkg/sentry/inet",
@@ -74,8 +75,10 @@ go_test(
     deps = [
         ":sys",
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/rdma",
+        "//pkg/sentry/devices/tpuproxy/vfio",
         "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
