@@ -15,7 +15,10 @@
 package sleep
 
 import (
+	"bytes"
 	"math/rand"
+	"os"
+	"os/exec"
 	"runtime"
 	"sync"
 	"testing"
@@ -448,6 +451,16 @@ func TestRaceInOrder(t *testing.T) {
 	}
 }
 
+// assertFetchStressChildEnv marks the child process running the real
+// stress scenario. The scenario blocks in Fetch, so a lost wakeup could
+// leave the fetcher parked indefinitely; the child is therefore bounded
+// and is killed and reaped by the parent on timeout. This reuses the mm
+// pinned-unmap child pattern, with no production changes.
+const (
+	assertFetchStressChildEnv     = "SLEEP_TEST_ASSERT_FETCH_STRESS_CHILD"
+	assertFetchStressChildTimeout = time.Minute
+)
+
 // TestAssertFetchStress alternates Waker.Assert and Sleeper.Fetch between
 // two goroutines so that asserts land while Fetch is preparing to sleep. A
 // lost wakeup leaves Fetch blocked past the timeout and fails the test. The
@@ -456,22 +469,58 @@ func TestRaceInOrder(t *testing.T) {
 // load (ARM64, QEMU TCG); on other architectures this is a correctness smoke
 // test.
 func TestAssertFetchStress(t *testing.T) {
+	if os.Getenv(assertFetchStressChildEnv) != "" {
+		testAssertFetchStress(t)
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAssertFetchStress$")
+	cmd.Env = append(os.Environ(), assertFetchStressChildEnv+"=1")
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start assert-fetch stress child: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	timer := time.NewTimer(assertFetchStressChildTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("assert-fetch stress child failed: %v\n%s", err, output.String())
+		}
+	case <-timer.C:
+		_ = cmd.Process.Kill()
+		<-done // Reap the child.
+		t.Fatalf("assert-fetch stress child timed out after %v; killed and reaped\n%s", assertFetchStressChildTimeout, output.String())
+	}
+}
+
+// testAssertFetchStress runs the actual assert/fetch stress scenario. It
+// is invoked by TestAssertFetchStress in a bounded child process.
+func testAssertFetchStress(t *testing.T) {
 	const iterations = 100000
 
 	var (
-		s Sleeper
-		w Waker
+		s     Sleeper
+		w     Waker
+		stopW Waker
 	)
 	s.AddWaker(&w)
+	// stopW is a waker the loop never asserts, so teardown can always
+	// wake a fetcher parked on the sleeper, including after a lost
+	// wakeup has left w asserted.
+	s.AddWaker(&stopW)
 
 	// Each iteration hands the fetcher a token, waits for it to be blocked
 	// in Fetch, asserts the waker, then waits for Fetch to consume it.
 	ready := make(chan struct{}, 1)
 	fetched := make(chan *Waker, 1)
 	stop := make(chan struct{})
-	var stopOnce sync.Once
-	stopWorker := func() { stopOnce.Do(func() { close(stop) }) }
-	defer stopWorker()
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
@@ -484,6 +533,20 @@ func TestAssertFetchStress(t *testing.T) {
 			case <-ready:
 			}
 			fetched <- s.Fetch(true)
+		}
+	}()
+	// A lost wakeup leaves the fetcher parked in Fetch; closing stop alone
+	// cannot reach it, and an already-asserted w cannot be re-asserted to
+	// wake it, so stopW, which was never asserted, is what wakes the
+	// fetcher and lets the worker observe stop and run Done.
+	defer func() {
+		close(stop)
+		stopW.Assert()
+		w.Assert()
+		select {
+		case <-workerDone:
+		case <-time.After(10 * time.Second):
+			t.Error("fetcher did not exit after teardown; wakeup lost")
 		}
 	}()
 
@@ -508,10 +571,6 @@ func TestAssertFetchStress(t *testing.T) {
 			t.Fatal("Fetch blocked past timeout; lost wakeup")
 		}
 	}
-
-	// The worker is stopped and joined so it runs s.Done before returning.
-	stopWorker()
-	<-workerDone
 }
 
 // BenchmarkSleeperMultiSelect measures how long it takes to fetch a wake up

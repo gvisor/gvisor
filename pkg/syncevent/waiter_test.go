@@ -15,7 +15,10 @@
 package syncevent
 
 import (
+	"bytes"
 	"fmt"
+	"os"
+	"os/exec"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -137,7 +140,47 @@ func TestWaiterWaitAndAckAll(t *testing.T) {
 // a relaxed store does not order the prepare-to-sleep write against the
 // pending read (ARM64, QEMU TCG); on other architectures this is a
 // correctness smoke test.
+// waiterNotifyWaitStressChildEnv marks the child process running the
+// stress scenario directly, and waiterNotifyWaitStressChildTimeout bounds
+// how long the parent waits for it. The stress scenario parks the waiter
+// in waitFor, where closing stop cannot reach it, so the child is bounded
+// and killed/reaped by the parent. This reuses the mm pinned-unmap child
+// pattern, with no production changes.
+const (
+	waiterNotifyWaitStressChildEnv     = "SYNCEVENT_TEST_WAITER_NOTIFY_WAIT_STRESS_CHILD"
+	waiterNotifyWaitStressChildTimeout = time.Minute
+)
+
 func TestWaiterNotifyWaitStress(t *testing.T) {
+	if os.Getenv(waiterNotifyWaitStressChildEnv) != "" {
+		testWaiterNotifyWaitStress(t)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWaiterNotifyWaitStress$")
+	cmd.Env = append(os.Environ(), waiterNotifyWaitStressChildEnv+"=1")
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start stress child: %v\noutput:\n%s", err, output.String())
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stress child failed: %v\noutput:\n%s", err, output.String())
+		}
+	case <-time.After(waiterNotifyWaitStressChildTimeout):
+		cmd.Process.Kill()
+		<-done
+		t.Fatalf("stress child timed out after %v; killed child\noutput:\n%s", waiterNotifyWaitStressChildTimeout, output.String())
+	}
+}
+
+func testWaiterNotifyWaitStress(t *testing.T) {
 	const iterations = 100000
 	// A single closed channel gives every subtest the same deadline so a lost wakeup fails fast instead of hitting a Bazel timeout.
 	timeout := make(chan struct{})
@@ -163,9 +206,9 @@ func TestWaiterNotifyWaitStress(t *testing.T) {
 			w.Init()
 			const ev = Set(1)
 			stop := make(chan struct{})
-			defer close(stop)
 			request := make(chan struct{})
 			notifierDone := make(chan struct{})
+			waiterDone := make(chan struct{})
 			result := make(chan error, 1)
 			go func() {
 				defer close(notifierDone)
@@ -179,6 +222,7 @@ func TestWaiterNotifyWaitStress(t *testing.T) {
 				}
 			}()
 			go func() {
+				defer close(waiterDone)
 				for i := 0; i < iterations; i++ {
 					select {
 					case request <- struct{}{}:
@@ -189,15 +233,37 @@ func TestWaiterNotifyWaitStress(t *testing.T) {
 						result <- fmt.Errorf("wait returned NoEvents at iteration %d", i)
 						return
 					}
+					// A stop closed during the wait ends the goroutine before it parks again.
+					select {
+					case <-stop:
+						return
+					default:
+					}
 				}
 				result <- nil
+			}()
+			// A lost wakeup parks the waiter in waitFor, where closing stop cannot reach
+			// it. Receiver.Notify is a no-op when ev is already pending, so after a
+			// lost wakeup the pending ev would otherwise not wake the parked waiter;
+			// Ack clears it and Notify re-sets it, which runs NotifyPending and
+			// wakes the waiter, which then returns and observes stop.
+			defer func() {
+				close(stop)
+				w.Ack(ev)
+				w.Notify(ev)
+				for _, done := range []chan struct{}{waiterDone, notifierDone} {
+					select {
+					case <-done:
+					case <-time.After(10 * time.Second):
+						t.Error("waiter goroutine did not exit after teardown; lost wakeup")
+					}
+				}
 			}()
 			select {
 			case err := <-result:
 				if err != nil {
 					t.Fatal(err)
 				}
-				<-notifierDone
 			case <-timeout:
 				t.Fatal("waiter blocked past timeout; lost wakeup")
 			}
