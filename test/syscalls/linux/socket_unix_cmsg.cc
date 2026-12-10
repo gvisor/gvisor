@@ -1892,10 +1892,273 @@ TEST_P(UnixSocketPairCmsgTest, ZeroLengthSendWithFD) {
   char sent = 'a';
   ASSERT_THAT(WriteFd(received_write_end.get(), &sent, sizeof(sent)),
               SyscallSucceedsWithValue(sizeof(sent)));
+
   char received;
   ASSERT_THAT(ReadFd(read_end.get(), &received, sizeof(received)),
               SyscallSucceedsWithValue(sizeof(received)));
   EXPECT_EQ(sent, received);
+}
+
+// A receive at peer EOF with SO_PASSCRED must not fabricate SCM_CREDENTIALS,
+// set MSG_CTRUNC, or report a sender address. Only SOCK_SEQPACKET reaches
+// EOF here: a DGRAM peer close does not produce EOF and streams are excluded.
+TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoCreds) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  SetSoPassCred(sockets->first_fd());
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  struct msghdr msg = {};
+  char control[CMSG_SPACE(sizeof(struct ucred))];
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  struct sockaddr_un name = {};
+  msg.msg_name = &name;
+  msg.msg_namelen = sizeof(name);
+
+  char received_data[16];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, 0);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(msg.msg_flags, 0);
+  EXPECT_EQ(msg.msg_namelen, 0);
+}
+
+// A receive at peer EOF with SO_PASSCRED and no control buffer must not
+// report MSG_CTRUNC.
+TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoControlBuffer) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  SetSoPassCred(sockets->first_fd());
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  struct msghdr msg = {};
+  char received_data[16];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_flags, 0);
+}
+
+// An explicit zero-length packet still delivers the sender's credentials,
+// unlike a peer hangup.
+TEST_P(UnixSocketPairCmsgTest, PasscredZeroBytePacketKeepsCreds) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  struct ucred sent_creds;
+  ASSERT_THAT(sent_creds.pid = getpid(), SyscallSucceeds());
+  ASSERT_THAT(sent_creds.uid = getuid(), SyscallSucceeds());
+  ASSERT_THAT(sent_creds.gid = getgid(), SyscallSucceeds());
+
+  char sent_data[1] = {};
+  ASSERT_NO_FATAL_FAILURE(
+      SendCreds(sockets->second_fd(), sent_creds, sent_data, 0));
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  SetSoPassCred(sockets->first_fd());
+
+  struct msghdr msg = {};
+  char control[CMSG_SPACE(sizeof(struct ucred))];
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  char received_data[16];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, sizeof(control));
+  EXPECT_EQ(msg.msg_flags, 0);
+
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  ASSERT_NE(cmsg, nullptr);
+  EXPECT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct ucred)));
+  EXPECT_EQ(cmsg->cmsg_level, SOL_SOCKET);
+  EXPECT_EQ(cmsg->cmsg_type, SCM_CREDENTIALS);
+  struct ucred received_creds = {};
+  memcpy(&received_creds, CMSG_DATA(cmsg), sizeof(received_creds));
+  EXPECT_EQ(sent_creds.pid, received_creds.pid);
+  EXPECT_EQ(sent_creds.uid, received_creds.uid);
+  EXPECT_EQ(sent_creds.gid, received_creds.gid);
+
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, 0);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(msg.msg_flags, 0);
+}
+
+// A recvmmsg(2) at peer EOF must not fabricate SCM_CREDENTIALS either.
+TEST_P(UnixSocketPairCmsgTest, RecvMMsgEOFNoCreds) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  SetSoPassCred(sockets->first_fd());
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  constexpr int kVlen = 2;
+  struct mmsghdr msgs[kVlen] = {};
+  struct iovec iovs[kVlen];
+  char received_data[kVlen][16];
+  char control[kVlen][CMSG_SPACE(sizeof(struct ucred))];
+  for (int i = 0; i < kVlen; i++) {
+    iovs[i].iov_base = received_data[i];
+    iovs[i].iov_len = sizeof(received_data[i]);
+    msgs[i].msg_hdr.msg_iov = &iovs[i];
+    msgs[i].msg_hdr.msg_iovlen = 1;
+    msgs[i].msg_hdr.msg_control = control[i];
+    msgs[i].msg_hdr.msg_controllen = sizeof(control[i]);
+  }
+
+  int n = 0;
+  ASSERT_THAT(n = RetryEINTR(recvmmsg)(sockets->first_fd(), &msgs[0], kVlen,
+                                       MSG_DONTWAIT, nullptr),
+              SyscallSucceeds());
+  ASSERT_GT(n, 0);
+  for (int i = 0; i < n; i++) {
+    EXPECT_EQ(msgs[i].msg_len, 0u);
+    EXPECT_EQ(msgs[i].msg_hdr.msg_controllen, 0u);
+    EXPECT_EQ(CMSG_FIRSTHDR(&msgs[i].msg_hdr), nullptr);
+    EXPECT_EQ(msgs[i].msg_hdr.msg_flags & MSG_CTRUNC, 0);
+  }
+}
+
+// On packet sockets, recvmsg(2) with MSG_TRUNC returns the full length of
+// the packet even when the receive buffer is too small, reports MSG_TRUNC,
+// and discards the remainder of the packet.
+TEST_P(UnixSocketPairCmsgTest, PacketRecvMsgTrunc) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) == SOCK_STREAM);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  char sent_data[20];
+  RandomizeBuffer(sent_data, sizeof(sent_data));
+  ASSERT_THAT(WriteFd(sockets->first_fd(), sent_data, sizeof(sent_data)),
+              SyscallSucceedsWithValue(sizeof(sent_data)));
+
+  char received_data[10];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->second_fd(), &msg, MSG_TRUNC),
+              SyscallSucceedsWithValue(sizeof(sent_data)));
+  EXPECT_EQ(msg.msg_flags & MSG_TRUNC, MSG_TRUNC);
+  EXPECT_EQ(0, memcmp(sent_data, received_data, sizeof(received_data)));
+
+  // The remainder of the truncated packet is discarded, not delivered by a
+  // subsequent receive.
+  char received_data2[sizeof(sent_data)];
+  struct iovec iov2 = {};
+  iov2.iov_base = received_data2;
+  iov2.iov_len = sizeof(received_data2);
+  struct msghdr msg2 = {};
+  msg2.msg_iov = &iov2;
+  msg2.msg_iovlen = 1;
+  EXPECT_THAT(RetryEINTR(recvmsg)(sockets->second_fd(), &msg2, MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// A zero-iovec receive at peer EOF with SO_PASSCRED returns a clean EOF: no
+// fabricated SCM_CREDENTIALS and no MSG_CTRUNC. Only SOCK_SEQPACKET reaches
+// EOF here.
+TEST_P(UnixSocketPairCmsgTest, PasscredEOFZeroLengthRecv) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  SetSoPassCred(sockets->first_fd());
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  char control[CMSG_SPACE(sizeof(struct ucred))] = {};
+  struct msghdr msg = {};
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  msg.msg_iov = nullptr;
+  msg.msg_iovlen = 0;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, 0);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(msg.msg_flags, 0);
+
+  // The same is true of a single zero-length iovec at EOF.
+  char received_data[16] = {};
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = 0;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, 0);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(msg.msg_flags, 0);
+}
+
+// When a packet-socket peer closes with data sent to it still unread, a
+// receive on the other end fails with ECONNRESET rather than returning a
+// clean EOF.
+TEST_P(UnixSocketPairCmsgTest, PacketPeerCloseWithUnreadDataConnReset) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  char sent_data[20];
+  RandomizeBuffer(sent_data, sizeof(sent_data));
+  ASSERT_THAT(WriteFd(sockets->first_fd(), sent_data, sizeof(sent_data)),
+              SyscallSucceedsWithValue(sizeof(sent_data)));
+
+  // Close the peer without reading sent_data.
+  ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
+
+  char received_data[sizeof(sent_data)];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  EXPECT_THAT(
+      RetryEINTR(recvmsg)(sockets->first_fd(), &msg, MSG_DONTWAIT),
+      SyscallFailsWithErrno(ECONNRESET));
 }
 
 }  // namespace

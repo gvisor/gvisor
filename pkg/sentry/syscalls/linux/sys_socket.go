@@ -816,6 +816,12 @@ func fdsToHostFiles(ctx context.Context, fds []int) ([]*vfs.FileDescription, boo
 	return files, true
 }
 
+// unixPacketReceiver is implemented by AF_UNIX sockets, which report peer
+// EOF distinctly from a zero-length packet.
+type unixPacketReceiver interface {
+	RecvPacketMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, controlDataLen uint64) (n int, msgFlags int, senderAddr linux.SockAddr, senderAddrLen uint32, controlMessages socket.ControlMessages, eof bool, err *syserr.Error)
+}
+
 func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags int32, haveDeadline bool, deadline ktime.Time) (uintptr, error) {
 	// Capture the message header and io vectors.
 	var msg MessageHeader64
@@ -855,27 +861,44 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	if msg.ControlLen > maxControlLen {
 		return 0, linuxerr.ENOBUFS
 	}
-	n, mflags, sender, senderLen, cms, e := s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, msg.NameLen != 0, msg.ControlLen)
+
+	var (
+		n         int
+		mflags    int
+		sender    linux.SockAddr
+		senderLen uint32
+		cms       socket.ControlMessages
+		e         *syserr.Error
+		eof       bool
+	)
+	if pr, ok := s.(unixPacketReceiver); ok {
+		n, mflags, sender, senderLen, cms, eof, e = pr.RecvPacketMsg(t, dst, int(flags), haveDeadline, deadline, msg.NameLen != 0, msg.ControlLen)
+	} else {
+		n, mflags, sender, senderLen, cms, e = s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, msg.NameLen != 0, msg.ControlLen)
+	}
 	defer cms.Release(t)
 	if e != nil {
 		return 0, linuxerr.ConvertIntr(e.ToError(), linuxerr.ERESTARTSYS)
 	}
 
-	controlData := make([]byte, 0, msg.ControlLen)
-	controlData = control.PackControlMessages(t, cms, controlData)
+	var controlData []byte
+	if !eof {
+		controlData = make([]byte, 0, msg.ControlLen)
+		controlData = control.PackControlMessages(t, cms, controlData)
 
-	if cr, ok := s.(transport.Credentialer); ok && cr.Passcred() {
-		creds, _ := cms.Unix.Credentials.(control.SCMCredentials)
-		controlData, mflags = control.PackCredentials(t, creds, controlData, mflags)
-	}
-
-	if cms.Unix.Rights != nil {
-		var trunc bool
-		cms.Unix.Rights, trunc = getSCMRights(t, cms.Unix.Rights)
-		if trunc {
-			mflags |= linux.MSG_CTRUNC
+		if cr, ok := s.(transport.Credentialer); ok && cr.Passcred() {
+			creds, _ := cms.Unix.Credentials.(control.SCMCredentials)
+			controlData, mflags = control.PackCredentials(t, creds, controlData, mflags)
 		}
-		controlData, mflags = control.PackRights(t, cms.Unix.Rights.(control.SCMRights), flags&linux.MSG_CMSG_CLOEXEC != 0, controlData, mflags)
+
+		if cms.Unix.Rights != nil {
+			var trunc bool
+			cms.Unix.Rights, trunc = getSCMRights(t, cms.Unix.Rights)
+			if trunc {
+				mflags |= linux.MSG_CTRUNC
+			}
+			controlData, mflags = control.PackRights(t, cms.Unix.Rights.(control.SCMRights), flags&linux.MSG_CMSG_CLOEXEC != 0, controlData, mflags)
+		}
 	}
 
 	// Copy the address to the caller.
