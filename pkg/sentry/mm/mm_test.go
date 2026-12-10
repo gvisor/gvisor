@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -309,6 +310,211 @@ func TestIOAfterMProtect(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("CopyOut got %d want 1", n)
+	}
+}
+
+// TestWithPinnedMappings tests that WithPinnedMappings ignores the permissions
+// of a range and keeps its mappings in place until the callback returns.
+func TestWithPinnedMappings(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	// A read-only mapping proves that the callback writes without regard to
+	// the permissions of the range.
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.Read,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
+	// The last 4 bytes of the call lie in the page after the mapping, so the
+	// call fails without running the callback.
+	called := false
+	err = mm.WithPinnedMappings(ctx, addr+hostarch.Addr(pageSize)-4, 8, func(safemem.BlockSeq) error {
+		called = true
+		return nil
+	})
+	if !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("WithPinnedMappings of an unmapped range got err %v want EFAULT", err)
+	}
+	if called {
+		t.Error("WithPinnedMappings ran the callback on a range that has no mapping")
+	}
+
+	// The callback writes to the read-only mapping, and the write is visible
+	// through normal IO.
+	want := []byte{1, 2, 3, 4}
+	if err := mm.WithPinnedMappings(ctx, addr, len(want), func(ims safemem.BlockSeq) error {
+		_, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(want)))
+		return err
+	}); err != nil {
+		t.Fatalf("WithPinnedMappings got err %v want nil", err)
+	}
+	got := make([]byte, len(want))
+	if _, err := mm.CopyIn(ctx, addr, got, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn got err %v want nil", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("the mapping holds % x, want % x", got, want)
+	}
+
+	// A call that unmaps the range waits for the callback to return.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls sync.WaitGroup
+	defer calls.Wait()
+	var releaseOnce sync.Once
+	releasePinned := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	defer releasePinned()
+	pinned := make(chan error, 1)
+	calls.Go(func() {
+		pinned <- mm.WithPinnedMappings(ctx, addr, pageSizeInt, func(safemem.BlockSeq) error {
+			if mm.activeMu.TryLock() {
+				mm.activeMu.Unlock()
+				t.Error("WithPinnedMappings's callback runs without holding mm.activeMu")
+			}
+			close(entered)
+			<-release
+			return nil
+		})
+	})
+	select {
+	case <-entered:
+	case err := <-pinned:
+		t.Fatalf("WithPinnedMappings returned %v before running the callback", err)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("WithPinnedMappings did not run the callback within 10s")
+	}
+	unmapped := make(chan error, 1)
+	calls.Go(func() {
+		unmapped <- mm.MUnmap(ctx, addr, pageSize)
+	})
+	releasePinned()
+	select {
+	case err := <-pinned:
+		if err != nil {
+			t.Fatalf("WithPinnedMappings got err %v want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("WithPinnedMappings did not return within 10s")
+	}
+	select {
+	case err := <-unmapped:
+		if err != nil {
+			t.Fatalf("MUnmap got err %v want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("MUnmap did not return within 10s")
+	}
+	b := make([]byte, 1)
+	if _, err := mm.CopyIn(ctx, addr, b, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("CopyIn after MUnmap got err %v want EFAULT", err)
+	}
+}
+
+// TestWithPinnedMappingsBufferedIOFallback tests that WithPinnedMappings
+// fails with EFAULT, without running the callback or modifying the mapping,
+// for ranges that include pages whose memmap.File requires buffered I/O.
+func TestWithPinnedMappingsBufferedIOFallback(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatalf("Allocate got err %v want nil", err)
+	}
+	want := bytes.Repeat([]byte{0xa5}, pageSizeInt)
+	ims, err := mf.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		t.Fatalf("MapInternal got err %v want nil", err)
+	}
+	if _, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(want))); err != nil {
+		t.Fatalf("failed to fill memory file range: %v", err)
+	}
+
+	mappable := &bufferedIOFallbackMappable{
+		SpecialMappable: NewSpecialMappable("buffered_fallback", mf, fr),
+		file:            &bufferedIOFallbackFile{MemoryFile: mf},
+	}
+	defer mappable.DecRef(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          pageSize,
+		MappingIdentity: mappable,
+		Mappable:        mappable,
+		Private:         false,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
+	// Map an ordinary private page after the buffered page, so that a range
+	// straddling the two mappings can also be tested.
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Addr:     addr + pageSizeAddr,
+		Fixed:    true,
+		Unmap:    true,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	}); err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		addr   hostarch.Addr
+		length int
+	}{
+		{
+			name:   "whole buffered page",
+			addr:   addr,
+			length: pageSizeInt,
+		},
+		{
+			name:   "straddling range",
+			addr:   addr + pageSizeAddr - 4,
+			length: 8,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			called := false
+			err := mm.WithPinnedMappings(ctx, test.addr, test.length, func(safemem.BlockSeq) error {
+				called = true
+				return nil
+			})
+			if !linuxerr.Equals(linuxerr.EFAULT, err) {
+				t.Errorf("WithPinnedMappings got err %v want EFAULT", err)
+			}
+			if called {
+				t.Error("WithPinnedMappings ran the callback on a range that requires buffered I/O")
+			}
+		})
+	}
+
+	// The failed calls must not have modified the buffered page.
+	got := make([]byte, pageSizeInt)
+	ims, err = mf.MapInternal(fr, hostarch.Read)
+	if err != nil {
+		t.Fatalf("MapInternal got err %v want nil", err)
+	}
+	if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(got)), ims); err != nil {
+		t.Fatalf("failed to read memory file range: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("WithPinnedMappings modified mapped file contents: got %#x..., want %#x...", got[:4], want[:4])
 	}
 }
 

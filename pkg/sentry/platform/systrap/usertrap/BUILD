@@ -8,6 +8,7 @@ package(
 go_library(
     name = "usertrap",
     srcs = [
+        "rewrite_amd64.go",
         "usertrap.go",
         "usertrap_amd64.go",
         "usertrap_amd64_unsafe.go",
@@ -20,6 +21,7 @@ go_library(
         "//pkg/hostarch",
         "//pkg/marshal/primitive",
         "//pkg/rand",
+        "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/kernel",
         "//pkg/sentry/memmap",
@@ -33,6 +35,16 @@ go_library(
 go_test(
     name = "usertrap_test",
     size = "small",
-    srcs = ["usertrap_amd64_test.go"],
+    srcs = [
+        "rewrite_amd64_test.go",
+        "usertrap_amd64_test.go",
+    ],
     embed = [":usertrap"],
+    deps = [
+        "//pkg/context",
+        "//pkg/hostarch",
+        "//pkg/safemem",
+        "//pkg/sentry/memmap",
+        "//pkg/usermem",
+    ],
 )
