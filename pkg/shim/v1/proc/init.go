@@ -448,9 +448,10 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 			status = InternalErrorCode
 		}
 		ExitCh <- Exit{
-			Timestamp: time.Now(),
-			ID:        p.id,
-			Status:    status,
+			Timestamp:   time.Now(),
+			ContainerID: p.id,
+			ID:          p.id,
+			Status:      status,
 		}
 	}()
 	if p.FuseAbort {
