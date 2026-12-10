@@ -333,7 +333,7 @@ func TestPhaseSubBenchmark(t *testing.T) {
 
 const (
 	envRepeatFailureHelper = "BOOT_TEST_REPEAT_FAILURE_HELPER"
-	envPerfOutputHelper    = "BOOT_TEST_PERF_OUTPUT_HELPER"
+	envBootHelper          = "BOOT_TEST_HELPER"
 	envReclaimRole         = "BOOT_TEST_RECLAIM_ROLE"
 	envReclaimPIDFile      = "BOOT_TEST_RECLAIM_PID_FILE"
 )
@@ -644,6 +644,9 @@ func TestValidateBootOutputFlags(t *testing.T) {
 		{name: "trace_without_dir", outDir: "", profile: "trace", wantErr: true},
 		{name: "pprof_without_dir", outDir: "", profile: "pprof", wantErr: true},
 		{name: "unknown_profile", outDir: "/tmp/out", profile: "heap", wantErr: true},
+		{name: "percent_in_dir_plain", outDir: "/tmp/%COMMAND%", profile: "", wantErr: true},
+		{name: "percent_in_dir_trace", outDir: "/tmp/%COMMAND%", profile: "trace", wantErr: true},
+		{name: "percent_in_dir_pprof", outDir: "/tmp/dir%CID%", profile: "pprof", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := validateBootOutputFlags(tc.outDir, tc.profile)
@@ -846,12 +849,12 @@ func TestSnapshotBootFlags(t *testing.T) {
 	}
 }
 
-// BenchmarkSandboxBootPerfHelper runs benchmarkSandboxBoot only when started
-// as a test subprocess with envPerfOutputHelper set. It downgrades
-// host-settings to advisory-only check mode so unprivileged presubmit runs do
-// not fail on or mutate host sysctls.
-func BenchmarkSandboxBootPerfHelper(b *testing.B) {
-	if os.Getenv(envPerfOutputHelper) != "1" {
+// BenchmarkSandboxBootHelper runs benchmarkSandboxBoot only when started as a
+// test subprocess with envBootHelper set. It downgrades host-settings to
+// advisory-only check mode so unprivileged presubmit runs do not fail on or
+// mutate host sysctls.
+func BenchmarkSandboxBootHelper(b *testing.B) {
+	if os.Getenv(envBootHelper) != "1" {
 		b.Skip("helper benchmark that only runs as a test subprocess")
 	}
 	benchmarkSandboxBoot(b, func(b *testing.B) *config.Config {
@@ -927,19 +930,19 @@ func startMockPerfFIFOs(t *testing.T) (ctlPath, ackPath string, stop func() []st
 	return ctlPath, ackPath, stop
 }
 
-// runPerfHelperBenchmark runs BenchmarkSandboxBootPerfHelper for bc in a
+// runBootHelperBenchmark runs BenchmarkSandboxBootHelper for bc in a
 // subprocess with -test.benchtime=1x plus the given environment variables and
 // flags, and returns its combined output.
-func runPerfHelperBenchmark(t *testing.T, bc testutil.PlatformConfig, env []string, flags ...string) ([]byte, error) {
+func runBootHelperBenchmark(t *testing.T, bc testutil.PlatformConfig, env []string, flags ...string) ([]byte, error) {
 	args := append([]string{
 		"-test.run=^$",
-		"-test.bench=^BenchmarkSandboxBootPerfHelper$/^" + regexp.QuoteMeta(bc.Name) + "$",
+		"-test.bench=^BenchmarkSandboxBootHelper$/^" + regexp.QuoteMeta(bc.Name) + "$",
 		"-test.benchtime=1x",
 		"--runsc=" + specutils.ExePath,
 		"--test_platforms=" + bc.Conf.Platform,
 	}, flags...)
 	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
-	cmd.Env = append(append(os.Environ(), envPerfOutputHelper+"=1"), env...)
+	cmd.Env = append(append(os.Environ(), envBootHelper+"=1"), env...)
 	return cmd.CombinedOutput()
 }
 
@@ -953,10 +956,10 @@ func TestBenchmarkSandboxBootPerfAndOutput(t *testing.T) {
 
 	outDir := t.TempDir()
 	perfEnv := []string{"PERF_CTL_FIFO=" + ctlPath, "PERF_ACK_FIFO=" + ackPath}
-	out, err := runPerfHelperBenchmark(t, bc, perfEnv, "-test.count=2", "--boot-output-dir="+outDir)
+	out, err := runBootHelperBenchmark(t, bc, perfEnv, "-test.count=2", "--boot-output-dir="+outDir)
 	cmds := stopMock()
 	if err != nil {
-		t.Fatalf("BenchmarkSandboxBootPerfHelper failed: %v\n%s", err, out)
+		t.Fatalf("BenchmarkSandboxBootHelper failed: %v\n%s", err, out)
 	}
 	wantCmds := []string{"enable\n", "disable\n", "enable\n", "disable\n"}
 	if !slices.Equal(cmds, wantCmds) {
@@ -991,37 +994,99 @@ func TestBenchmarkSandboxBootPerfAndOutput(t *testing.T) {
 
 // TestBenchmarkSandboxBootProfile runs benchmarkSandboxBoot in a subprocess
 // with each non-empty --boot-profile mode and checks that one measured boot
-// writes a timeline and valid Sentry and gofer profile files, while the
-// warm-up boot writes nothing. It also checks that --boot-profile requires
-// --boot-output-dir.
+// writes a timeline, an accurate flags.json, and valid Sentry and gofer profile
+// files, while the warm-up boot writes nothing. It also checks that invalid
+// flag combinations are rejected before any boot runs.
 func TestBenchmarkSandboxBootProfile(t *testing.T) {
 	bc := bootConfigs(t, func() *config.Config { return testutil.TestConfig(t) })[0]
 
 	t.Run("profile_without_output_dir", func(t *testing.T) {
-		out, err := runPerfHelperBenchmark(t, bc, nil, "--boot-profile=trace")
+		out, err := runBootHelperBenchmark(t, bc, nil, "--boot-profile=trace")
 		if err == nil {
-			t.Fatalf("BenchmarkSandboxBootPerfHelper succeeded with --boot-profile but no --boot-output-dir:\n%s", out)
+			t.Fatalf("BenchmarkSandboxBootHelper succeeded with --boot-profile but no --boot-output-dir:\n%s", out)
 		}
 		const want = "requires --boot-output-dir"
 		if !strings.Contains(string(out), want) {
-			t.Errorf("BenchmarkSandboxBootPerfHelper output does not contain %q:\n%s", want, out)
+			t.Errorf("BenchmarkSandboxBootHelper output does not contain %q:\n%s", want, out)
+		}
+	})
+
+	t.Run("output_dir_with_percent_token", func(t *testing.T) {
+		base := t.TempDir()
+		outDir := filepath.Join(base, "%COMMAND%")
+		// Create a pre-existing file at the expanded Sentry trace location to
+		// verify the benchmark rejects '%' before invoking runsc.
+		expandedDir := filepath.Join(base, "boot", bc.Name)
+		if err := os.MkdirAll(expandedDir, 0755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		sentinel := filepath.Join(expandedDir, "boot-0000.trace")
+		if err := os.WriteFile(sentinel, []byte("keep"), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		out, err := runBootHelperBenchmark(t, bc, nil, "--boot-output-dir="+outDir, "--boot-profile=trace")
+		if err == nil {
+			t.Fatalf("BenchmarkSandboxBootHelper succeeded with %% in --boot-output-dir:\n%s", out)
+		}
+		const want = "must not contain '%'"
+		if !strings.Contains(string(out), want) {
+			t.Errorf("BenchmarkSandboxBootHelper output does not contain %q:\n%s", want, out)
+		}
+		got, err := os.ReadFile(sentinel)
+		if err != nil || string(got) != "keep" {
+			t.Errorf("sentinel file altered: data=%q err=%v", got, err)
 		}
 	})
 
 	for _, tc := range []struct {
-		profile  string
-		suffixes []string
+		profile         string
+		wantProfileFlag string
+		wantOverride    bool
+		suffixes        []string
 	}{
-		{profile: bootProfileTrace, suffixes: []string{"trace"}},
-		{profile: bootProfilePprof, suffixes: []string{"heap.pprof", "block.pprof", "mutex.pprof"}},
+		{
+			profile:         bootProfileTrace,
+			wantProfileFlag: "false",
+			wantOverride:    false,
+			suffixes:        []string{"trace"},
+		},
+		{
+			profile:         bootProfilePprof,
+			wantProfileFlag: "true",
+			wantOverride:    true,
+			suffixes:        []string{"heap.pprof", "block.pprof", "mutex.pprof"},
+		},
 	} {
 		t.Run(tc.profile, func(t *testing.T) {
 			outDir := t.TempDir()
-			out, err := runPerfHelperBenchmark(t, bc, nil, "--boot-output-dir="+outDir, "--boot-profile="+tc.profile)
+			out, err := runBootHelperBenchmark(t, bc, nil, "--boot-output-dir="+outDir, "--boot-profile="+tc.profile)
 			if err != nil {
-				t.Fatalf("BenchmarkSandboxBootPerfHelper with --boot-profile=%s failed: %v\n%s", tc.profile, err, out)
+				t.Fatalf("BenchmarkSandboxBootHelper with --boot-profile=%s failed: %v\n%s", tc.profile, err, out)
 			}
 			variantDir := filepath.Join(outDir, bc.Name)
+			flagsData, err := os.ReadFile(filepath.Join(variantDir, "flags.json"))
+			if err != nil {
+				t.Fatalf("ReadFile(flags.json): %v", err)
+			}
+			var snap bootFlagsSnapshot
+			if err := json.Unmarshal(flagsData, &snap); err != nil {
+				t.Fatalf("Unmarshal(flags.json): %v", err)
+			}
+			if got := snap.RunscFlags["profile"]; got != tc.wantProfileFlag {
+				t.Errorf("flags.json runsc_flags[profile] = %q, want %q", got, tc.wantProfileFlag)
+			}
+			gotOverride, hasOverride := snap.OverrideFlags["profile"]
+			if hasOverride != tc.wantOverride || (tc.wantOverride && gotOverride != tc.wantProfileFlag) {
+				t.Errorf("flags.json override_flags[profile] = (%q, %t), want (%q, %t)", gotOverride, hasOverride, tc.wantProfileFlag, tc.wantOverride)
+			}
+			for _, excluded := range []string{"trace", "profile-heap", "profile-block", "profile-mutex"} {
+				if v, ok := snap.OverrideFlags[excluded]; ok {
+					t.Errorf("flags.json override_flags leaked excluded %q=%q", excluded, v)
+				}
+				if v, ok := snap.RunscFlags[excluded]; ok {
+					t.Errorf("flags.json runsc_flags leaked excluded %q=%q", excluded, v)
+				}
+			}
 			verifyTimelineRecord(t, filepath.Join(variantDir, "boot-0000.timeline.json"))
 			for _, suffix := range tc.suffixes {
 				p := filepath.Join(variantDir, "boot-0000."+suffix)

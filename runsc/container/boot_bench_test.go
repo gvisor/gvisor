@@ -62,7 +62,7 @@ const (
 var (
 	// testPlatforms must be provided by the BUILD rule, or defaults to systrap.
 	testPlatforms = flag.String("test_platforms", "systrap", "Platforms to test with.")
-	bootOutputDir = flag.String("boot-output-dir", "", "If set, write flags.json and per-boot artifacts (boot-<NNNN>.timeline.json plus profiles selected by --boot-profile) under <dir>/<variant>/. The variant directory must be absent or empty.")
+	bootOutputDir = flag.String("boot-output-dir", "", "If set, write flags.json and per-boot artifacts (boot-<NNNN>.timeline.json plus profiles selected by --boot-profile) under <dir>/<variant>/. The path must not contain '%', and the variant directory must be absent or empty.")
 	bootProfile   = flag.String("boot-profile", "", `Profile to save for each measured boot (requires --boot-output-dir): "" (none), "trace" (Go execution trace), or "pprof" (Go heap, block, and mutex profiles).`)
 )
 
@@ -104,18 +104,23 @@ type bootTimelineRecord struct {
 	Timeline        *timing.ExportedTimeline `json:"timeline"`
 }
 
-// bootFlagsSnapshot records a variant's canonical base runsc flags (with
-// excludedSnapshotFlags stripped) so override_flags and runsc_flags hashes stay
-// identical across runs.
+// bootFlagsSnapshot records a variant's canonical measured-boot runsc flags
+// (with excludedSnapshotFlags stripped) so override_flags and runsc_flags
+// hashes stay identical across runs.
 type bootFlagsSnapshot struct {
 	Variant       string            `json:"variant"`
 	OverrideFlags map[string]string `json:"override_flags"`
 	RunscFlags    map[string]string `json:"runsc_flags"`
 }
 
-// validateBootOutputFlags checks that --boot-profile is "", "trace", or
-// "pprof", and that "trace" and "pprof" are used with --boot-output-dir.
+// validateBootOutputFlags checks that --boot-output-dir does not contain '%'
+// (which runsc expands as log-path tokens such as %COMMAND%), that
+// --boot-profile is "", "trace", or "pprof", and that "trace" and "pprof" are
+// used with --boot-output-dir.
 func validateBootOutputFlags(outDir, profile string) error {
+	if strings.Contains(outDir, "%") {
+		return fmt.Errorf("--boot-output-dir=%q must not contain '%%' (runsc expands log-path tokens)", outDir)
+	}
 	switch profile {
 	case bootProfileNone:
 		return nil
@@ -909,7 +914,13 @@ func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config)
 				runIdx := len(runs)
 				runs = append(runs, nil)
 				if variantOutDir != "" && !wroteFlags {
-					if err := writeBootFlagsSnapshot(variantOutDir, bc.Name, &conf); err != nil {
+					// Snapshot the measured-boot config so non-path flags set
+					// by --boot-profile (such as --profile=true for "pprof")
+					// appear in flags.json, while conf stays unprofiled for
+					// the warm-up boot.
+					snapshotConf := conf
+					configureBootOutputs(&snapshotConf, variantOutDir, 0, *bootProfile)
+					if err := writeBootFlagsSnapshot(variantOutDir, bc.Name, &snapshotConf); err != nil {
 						b.Fatalf("writeBootFlagsSnapshot: %v", err)
 					}
 					wroteFlags = true
