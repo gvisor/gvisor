@@ -15,11 +15,20 @@
 package tcp
 
 import (
+	"bytes"
+	"context"
+	"net/netip"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -209,5 +218,264 @@ func TestCoalesceChunkSizing(t *testing.T) {
 	ep.rcvQueueMu.Unlock()
 	if grownCap != SegOverheadSize {
 		t.Errorf("rcvCoalesceChunkCap after run of small segments = %d, want %d", grownCap, SegOverheadSize)
+	}
+}
+
+func TestPostXmitEnablesResendTimerWithUnackedData(t *testing.T) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock})
+	defer st.Destroy()
+
+	ep := &Endpoint{stack: st}
+	var snd sender
+	snd.ep = ep
+	snd.SndUna = seqnum.Value(1000)
+	snd.SndNxt = seqnum.Value(1001)
+	// Loss recovery can leave Outstanding at zero while segments remain
+	// unacknowledged. The resend timer must still be armed so the lost tail
+	// is retransmitted on RTO (RFC 6298, section 5.1).
+	snd.Outstanding = 0
+	snd.RTO = time.Second
+	snd.resendTimer.init(clock, func() {})
+	defer snd.resendTimer.cleanup()
+	snd.probeTimer.init(clock, func() {})
+	defer snd.probeTimer.cleanup()
+
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	snd.postXmit(false /* dataSent */, false /* shouldScheduleProbe */)
+	if !snd.resendTimer.enabled() {
+		t.Fatal("resendTimer is not enabled while unacknowledged data is pending")
+	}
+	if got := snd.resendTimer.target.Sub(clock.NowMonotonic()); got != snd.RTO {
+		t.Fatalf("resendTimer target = %v from now, want %v", got, snd.RTO)
+	}
+}
+
+// wireSegment is a single TCP segment observed on or injected into the link
+// endpoint.
+type wireSegment struct {
+	srcPort uint16
+	dstPort uint16
+	seq     uint32
+	ack     uint32
+	flags   header.TCPFlags
+	payload []byte
+}
+
+// readWireSegment reads one outbound IPv4/TCP packet from the link endpoint.
+func readWireSegment(t *testing.T, link *channel.Endpoint, ctx context.Context) wireSegment {
+	t.Helper()
+	pkt := link.ReadContext(ctx)
+	if pkt == nil {
+		t.Fatalf("no packet on link endpoint: %v", ctx.Err())
+	}
+	defer pkt.DecRef()
+	view := pkt.ToView()
+	defer view.Release()
+	ip := header.IPv4(view.AsSlice())
+	tcp := header.TCP(ip.Payload())
+	return wireSegment{
+		srcPort: tcp.SourcePort(),
+		dstPort: tcp.DestinationPort(),
+		seq:     tcp.SequenceNumber(),
+		ack:     tcp.AckNumber(),
+		flags:   tcp.Flags(),
+		payload: append([]byte(nil), tcp.Payload()...),
+	}
+}
+
+// injectTCPSegment injects an inbound IPv4/TCP segment with no payload.
+func injectTCPSegment(t *testing.T, link *channel.Endpoint, src, dst netip.Addr, srcPort, dstPort uint16, seq, ack uint32, flags header.TCPFlags, window uint16) {
+	t.Helper()
+	b := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
+	ip := header.IPv4(b)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(b)),
+		TTL:         64,
+		Protocol:    uint8(ProtocolNumber),
+		SrcAddr:     src,
+		DstAddr:     dst,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	tcp := header.TCP(b[header.IPv4MinimumSize:])
+	tcp.Encode(&header.TCPFields{
+		SrcPort:    srcPort,
+		DstPort:    dstPort,
+		SeqNum:     seq,
+		AckNum:     ack,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      flags,
+		WindowSize: window,
+	})
+	pseudo := header.PseudoHeaderChecksum(ProtocolNumber, src, dst, header.TCPMinimumSize)
+	tcp.SetChecksum(^tcp.CalculateChecksum(pseudo))
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b)})
+	defer pkt.DecRef()
+	link.InjectInbound(ipv4.ProtocolNumber, pkt)
+}
+
+// TestPostXmitArmsResendTimerDeliversTailOnWire drives a real connection over
+// a channel link endpoint with a manual clock, forces the postXmit
+// precondition (zero Outstanding with an unacknowledged tail), and proves
+// that the resend timer then fires a wire retransmission which delivers the
+// remaining stream. Without the postXmit fix the resend timer is never armed
+// and no retransmission appears on the wire.
+func TestPostXmitArmsResendTimerDeliversTailOnWire(t *testing.T) {
+	const (
+		nicID      tcpip.NICID = 1
+		remotePort uint16      = 40000
+		payloadLen             = 100
+		mtu        uint32      = header.IPv4MinimumSize + header.TCPMinimumSize + payloadLen
+		peerISS                = 7000
+	)
+	local := netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remote := netip.AddrFrom4([4]byte{192, 0, 2, 2})
+
+	clock := faketime.NewManualClock()
+	link := channel.New(16, mtu, "")
+	s := stack.New(stack.Options{
+		Clock:              clock,
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(local, 24),
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+
+	var wq waiter.Queue
+	raw, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := raw.(*Endpoint)
+	t.Cleanup(ep.Close)
+
+	if err := ep.Connect(tcpip.FullAddress{Addr: remote, Port: remotePort}); err != nil {
+		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+			t.Fatalf("Connect: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	syn := readWireSegment(t, link, ctx)
+	if syn.flags != header.TCPFlagSyn || syn.dstPort != remotePort {
+		t.Fatalf("SYN packet flags=%v dstPort=%d, want SYN to port %d", syn.flags, syn.dstPort, remotePort)
+	}
+	irs := syn.seq
+	localPort := syn.srcPort
+
+	// Complete the handshake without TCP options (no SACK, timestamps, or
+	// window scaling). The small MTU makes each 100-byte write one segment.
+	injectTCPSegment(t, link, remote, local, remotePort, localPort, peerISS, irs+1,
+		header.TCPFlagSyn|header.TCPFlagAck, 65535)
+	ackOfHandshake := readWireSegment(t, link, ctx)
+	if ackOfHandshake.flags&header.TCPFlagAck == 0 || ackOfHandshake.ack != peerISS+1 {
+		t.Fatalf("handshake ACK flags=%v ack=%d, want ACK of %d", ackOfHandshake.flags, ackOfHandshake.ack, peerISS+1)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for ep.State() != uint32(StateEstablished) {
+		if time.Now().After(deadline) {
+			t.Fatalf("endpoint state = %d, want %d (established)", ep.State(), uint32(StateEstablished))
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Write two segments. Both leave the host unacknowledged; the peer then
+	// cumulatively acknowledges the first so only the tail remains in flight.
+	ep.mu.Lock()
+	segLen := int(ep.snd.MaxPayloadSize)
+	ep.mu.Unlock()
+	data := make([]byte, 2*segLen)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	if n, err := ep.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil || n != int64(len(data)) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(data))
+	}
+	first := readWireSegment(t, link, ctx)
+	second := readWireSegment(t, link, ctx)
+	if first.seq != irs+1 || len(first.payload) != segLen || !bytes.Equal(first.payload, data[:segLen]) {
+		t.Fatalf("first segment seq=%d segLen=%d, want seq=%d segLen=%d", first.seq, len(first.payload), irs+1, segLen)
+	}
+	if second.seq != irs+1+uint32(segLen) || len(second.payload) != segLen || !bytes.Equal(second.payload, data[segLen:]) {
+		t.Fatalf("second segment seq=%d segLen=%d, want seq=%d segLen=%d", second.seq, len(second.payload), irs+1+uint32(segLen), segLen)
+	}
+
+	injectTCPSegment(t, link, remote, local, remotePort, localPort, peerISS+1, irs+1+uint32(segLen),
+		header.TCPFlagAck, 65535)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		ep.mu.Lock()
+		outstanding := ep.snd.Outstanding
+		ep.mu.Unlock()
+		if outstanding == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sender Outstanding = %d, want 1 (only the tail in flight)", outstanding)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Seed the loss-recovery estimate: Outstanding drops to zero while the
+	// tail segment is still unacknowledged, and no timer is armed.
+	ep.mu.Lock()
+	ep.snd.Outstanding = 0
+	ep.snd.resendTimer.disable()
+	ep.snd.probeTimer.disable()
+	ep.snd.postXmit(false /* dataSent */, false /* shouldScheduleProbe */)
+	if !ep.snd.resendTimer.enabled() {
+		ep.mu.Unlock()
+		t.Fatal("postXmit did not arm the resend timer with unacknowledged tail data and zero Outstanding")
+	}
+	rto := ep.snd.RTO
+	ep.mu.Unlock()
+
+	// The resend timer must fire and retransmit the tail on the wire.
+	clock.Advance(rto)
+	rtx := readWireSegment(t, link, ctx)
+	if rtx.seq != irs+1+uint32(segLen) || !bytes.Equal(rtx.payload, data[segLen:]) {
+		t.Fatalf("retransmitted segment seq=%d payload=%v, want seq=%d payload of second segment", rtx.seq, rtx.payload, irs+1+uint32(segLen))
+	}
+
+	// Acknowledging the retransmission drains the stream.
+	injectTCPSegment(t, link, remote, local, remotePort, localPort, peerISS+1, irs+1+2*uint32(segLen),
+		header.TCPFlagAck, 65535)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		ep.mu.Lock()
+		drained := ep.snd.SndUna == ep.snd.SndNxt
+		ep.mu.Unlock()
+		if drained {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sender did not drain after the tail was acknowledged")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// The connection stays healthy: new data is transmitted immediately.
+	more := []byte{1, 2, 3, 4}
+	if n, err := ep.Write(bytes.NewReader(more), tcpip.WriteOptions{}); err != nil || n != int64(len(more)) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(more))
+	}
+	next := readWireSegment(t, link, ctx)
+	if next.seq != irs+1+2*uint32(segLen) || !bytes.Equal(next.payload, more) {
+		t.Fatalf("post-recovery segment seq=%d payload=%v, want seq=%d payload=%v", next.seq, next.payload, irs+1+2*uint32(segLen), more)
 	}
 }
