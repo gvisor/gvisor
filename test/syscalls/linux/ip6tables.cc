@@ -29,6 +29,7 @@
 #include <linux/netfilter_ipv6.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
