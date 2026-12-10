@@ -129,3 +129,18 @@ go_test(
         "//tools/nvidia_driver_differ/parser",
     ],
 )
+
+go_test(
+    name = "osdesc_pin_test",
+    srcs = ["osdesc_pin_test.go"],
+    embed = [":nvproxy"],
+    deps = [
+        "//pkg/abi/nvgpu",
+        "//pkg/context",
+        "//pkg/hostarch",
+        "//pkg/memutil",
+        "//pkg/sentry/mm",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/usage",
+    ],
+)
