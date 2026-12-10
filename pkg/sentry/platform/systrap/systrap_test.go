@@ -16,9 +16,11 @@ package systrap
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -54,6 +56,13 @@ func TestMain(m *testing.M) {
 		}
 	case "hoststall":
 		if err := hostStallChild(); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "detach":
+		cpuid.Initialize()
+		if err := syscallThreadDetachChild(); err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
 		}
@@ -287,15 +296,112 @@ func TestSyscallLoopSpuriousWakeup(t *testing.T) {
 	}
 }
 
+const detachChildTimeout = 30 * time.Second
+
+// TestSyscallThreadDetachLeavesThreadRunnable verifies that subprocess
+// initialization detaches the syscall thread without leaving it in
+// group-stop. A stopped syscall thread never enters its run loop, so the
+// first requests to it never complete. The scenario runs in a child
+// process because a stopped syscall thread hangs `New` and
+// address-space creation before any watchdog in this process can run;
+// the parent kills the child after `detachChildTimeout`.
+func TestSyscallThreadDetachLeavesThreadRunnable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), detachChildTimeout)
+	defer cancel()
+	var output bytes.Buffer
+	cmd := exec.CommandContext(ctx, os.Args[0])
+	cmd.Env = append(os.Environ(), childEnv+"=detach")
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	// Stub processes share the child's fd table and can outlive it briefly.
+	cmd.WaitDelay = 10 * time.Second
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("detach child timed out after %v: %v\n%s", detachChildTimeout, err, output.String())
+		}
+		t.Fatalf("detach child failed: %v\n%s", err, output.String())
+	}
+}
+
+// syscallThreadDetachChild is the child-process scenario for
+// TestSyscallThreadDetachLeavesThreadRunnable.
+func syscallThreadDetachChild() error {
+	s, err := New(platform.Options{
+		DisableSyscallPatching: true,
+		DisableFastPath:        true,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create Systrap platform: %v", err)
+	}
+	// The subprocesses are released at the end only: Release issues
+	// syscalls through the syscall thread, which never returns if the
+	// thread is stopped.
+	var subs []*subprocess
+	for i := range 8 {
+		as, err := s.NewAddressSpace(platform.AddressSpaceOptions{})
+		if err != nil {
+			return fmt.Errorf("cannot create the address space %d: %v", i, err)
+		}
+		sp := as.(*subprocess)
+		subs = append(subs, sp)
+
+		tid := sp.syscallThread.thread.tid
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			state, err := threadState(tid)
+			if err != nil {
+				return fmt.Errorf("cannot get the state of the syscall thread %d of the address space %d: %v", tid, i, err)
+			}
+			if state != "T" && state != "t" {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("the syscall thread %d of the address space %d stays in state %q after detach", tid, i, state)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		if _, err := sp.syscall(unix.SYS_MUNMAP, arch.SyscallArgument{Value: 0x10000}, arch.SyscallArgument{Value: hostarch.PageSize}); err != nil {
+			return fmt.Errorf("cannot munmap with the syscall thread of the address space %d: %v", i, err)
+		}
+
+		fr, err := s.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
+		if err != nil {
+			return fmt.Errorf("cannot allocate a page for the address space %d: %v", i, err)
+		}
+		if err := as.MapFile(hostarch.Addr(0x10000), s.memoryFile, fr, hostarch.AccessType{Read: true, Write: true}, false); err != nil {
+			return fmt.Errorf("cannot map a page into the address space %d: %v", i, err)
+		}
+		as.Unmap(hostarch.Addr(0x10000), hostarch.PageSize)
+		s.memoryFile.DecRef(fr)
+	}
+	for _, sp := range subs {
+		sp.Release()
+	}
+	return nil
+}
+
+// threadState returns the state letter of the thread tid from /proc/<tid>/stat.
+func threadState(tid int32) (string, error) {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", tid))
+	if err != nil {
+		return "", fmt.Errorf("cannot read the state of %d: %v", tid, err)
+	}
+	fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
+	if len(fields) == 0 {
+		return "", fmt.Errorf("cannot parse the state of %d", tid)
+	}
+	return fields[0], nil
+}
+
 // threadDead reports whether the thread tid is a zombie or gone.
 func threadDead(t *testing.T, tid int32) bool {
 	t.Helper()
-	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", tid))
+	state, err := threadState(tid)
 	if err != nil {
 		return true
 	}
-	fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
-	return len(fields) == 0 || fields[0] == "Z" || fields[0] == "X"
+	return state == "Z" || state == "X"
 }
 
 // waitForRequestHandler returns when the request handler of `s` is not
