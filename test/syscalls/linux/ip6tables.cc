@@ -45,6 +45,7 @@
 #include "absl/status/statusor.h"
 #include "test/syscalls/linux/iptables.h"
 #include "test/syscalls/linux/iptables_util.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -64,6 +65,12 @@ constexpr size_t kEmptyStandardEntrySize =
     sizeof(struct ip6t_entry) + sizeof(struct xt_standard_target);
 constexpr size_t kEmptyErrorEntrySize =
     sizeof(struct ip6t_entry) + sizeof(struct xt_error_target);
+
+// IP6T_INV_VIA_IN and IP6T_INV_VIA_OUT from
+// uapi/linux/netfilter_ipv6/ip6_tables.h. That header cannot be included
+// here because iptables.h redefines the same structs for C++.
+constexpr uint8_t kIP6TInvViaIn = 0x01;
+constexpr uint8_t kIP6TInvViaOut = 0x02;
 
 using ::testing::AnyOf;
 
@@ -268,6 +275,139 @@ TEST(IP6TablesTest, InitialEntries) {
   }
 
   free(entries);
+}
+
+// A rule installed with inverted or plain input/output interface matches
+// must keep its inversion flags when the table is read back. Without the
+// flags, "ip6tables -C" and "ip6tables -D" do not match such a rule, so stale
+// rules are left behind.
+TEST(IP6TablesTest, GetEntriesPreservesInterfaceInvert) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_RAW, IPPROTO_RAW));
+
+  struct ipt_getinfo info = {};
+  snprintf(info.name, XT_TABLE_MAXNAMELEN, "%s", kNatTablename);
+  socklen_t info_size = sizeof(info);
+  ASSERT_THAT(getsockopt(sock.get(), SOL_IPV6, IP6T_SO_GET_INFO, &info,
+                         &info_size),
+              SyscallSucceeds());
+
+  socklen_t orig_sz = sizeof(struct ip6t_get_entries) + info.size;
+  std::unique_ptr<char[]> orig_buf(new char[orig_sz]());
+  struct ip6t_get_entries* orig =
+      reinterpret_cast<struct ip6t_get_entries*>(orig_buf.get());
+  snprintf(orig->name, XT_TABLE_MAXNAMELEN, "%s", kNatTablename);
+  orig->size = info.size;
+  ASSERT_THAT(getsockopt(sock.get(), SOL_IPV6, IP6T_SO_GET_ENTRIES, orig,
+                         &orig_sz),
+              SyscallSucceeds());
+
+  // Prepend one rule to the nat PREROUTING chain, which always starts at
+  // offset 0. Every other hook entry and underflow shifts forward by one
+  // standard entry.
+  const size_t new_size = info.size + kEmptyStandardEntrySize;
+  const unsigned int new_num_entries = info.num_entries + 1;
+
+  auto restore_table = [&sock, &info, &orig, &new_num_entries]() {
+    size_t restore_sz = sizeof(struct ip6t_replace) + info.size;
+    std::unique_ptr<char[]> restore_buf(new char[restore_sz]());
+    struct ip6t_replace* restore =
+        reinterpret_cast<struct ip6t_replace*>(restore_buf.get());
+    snprintf(restore->name, sizeof(restore->name), "%s", kNatTablename);
+    restore->valid_hooks = info.valid_hooks;
+    restore->num_entries = info.num_entries;
+    restore->size = info.size;
+    restore->num_counters = new_num_entries;
+    std::unique_ptr<struct xt_counters[]> restore_counters(
+        new struct xt_counters[new_num_entries]());
+    restore->counters = restore_counters.get();
+    memcpy(restore->hook_entry, info.hook_entry, sizeof(info.hook_entry));
+    memcpy(restore->underflow, info.underflow, sizeof(info.underflow));
+    memcpy(restore->entries, orig->entrytable, info.size);
+    EXPECT_THAT(
+        setsockopt(sock.get(), SOL_IPV6, IP6T_SO_SET_REPLACE, restore,
+                   restore_sz),
+        SyscallSucceeds());
+  };
+
+  auto install_and_check = [&sock, &info, &orig, &new_size, &new_num_entries,
+                            &restore_table](uint8_t invflags) {
+    const size_t repl_sz = sizeof(struct ip6t_replace) + new_size;
+    std::unique_ptr<char[]> repl_buf(new char[repl_sz]());
+    struct ip6t_replace* repl =
+        reinterpret_cast<struct ip6t_replace*>(repl_buf.get());
+    snprintf(repl->name, sizeof(repl->name), "%s", kNatTablename);
+    repl->valid_hooks = info.valid_hooks;
+    repl->num_entries = new_num_entries;
+    repl->size = new_size;
+    repl->num_counters = info.num_entries;
+    std::unique_ptr<struct xt_counters[]> counters(
+        new struct xt_counters[info.num_entries]());
+    repl->counters = counters.get();
+    for (int h = 0; h < NF_IP6_NUMHOOKS; h++) {
+      if ((info.valid_hooks & (1 << h)) == 0) {
+        continue;
+      }
+      repl->hook_entry[h] = info.hook_entry[h] + kEmptyStandardEntrySize;
+      repl->underflow[h] = info.underflow[h] + kEmptyStandardEntrySize;
+    }
+    repl->hook_entry[NF_IP6_PRE_ROUTING] = 0;
+
+    char* entries = repl_buf.get() + sizeof(struct ip6t_replace);
+    struct ip6t_entry* rule = reinterpret_cast<struct ip6t_entry*>(entries);
+    memset(rule, 0, kEmptyStandardEntrySize);
+    rule->target_offset = sizeof(struct ip6t_entry);
+    rule->next_offset = kEmptyStandardEntrySize;
+    memcpy(rule->ipv6.iniface, "lo", sizeof("lo"));
+    memset(rule->ipv6.iniface_mask, 0xff, sizeof(rule->ipv6.iniface_mask));
+    memcpy(rule->ipv6.outiface, "eth0", sizeof("eth0"));
+    memset(rule->ipv6.outiface_mask, 0xff, sizeof(rule->ipv6.outiface_mask));
+    rule->ipv6.invflags |= invflags;
+    struct xt_standard_target* target =
+        reinterpret_cast<struct xt_standard_target*>(rule->elems);
+    target->target.u.user.target_size = sizeof(*target);
+    target->verdict = -NF_ACCEPT - 1;
+    memcpy(entries + kEmptyStandardEntrySize, orig->entrytable, info.size);
+
+    ASSERT_THAT(setsockopt(sock.get(), SOL_IPV6, IP6T_SO_SET_REPLACE, repl,
+                           repl_sz),
+                SyscallSucceeds());
+
+    // Restore the original table as soon as SET_REPLACE succeeds, so any
+    // subsequent failure still restores cleanly.
+    Cleanup restore_cleanup = Cleanup(restore_table);
+
+    socklen_t got_sz = sizeof(struct ip6t_get_entries) + new_size;
+    std::unique_ptr<char[]> got_buf(new char[got_sz]());
+    struct ip6t_get_entries* got =
+        reinterpret_cast<struct ip6t_get_entries*>(got_buf.get());
+    snprintf(got->name, XT_TABLE_MAXNAMELEN, "%s", kNatTablename);
+    got->size = new_size;
+    ASSERT_THAT(
+        getsockopt(sock.get(), SOL_IPV6, IP6T_SO_GET_ENTRIES, got, &got_sz),
+        SyscallSucceeds());
+
+    const struct ip6t_entry* got_rule =
+        reinterpret_cast<const struct ip6t_entry*>(got->entrytable);
+    EXPECT_EQ(got_rule->ipv6.invflags, invflags);
+    EXPECT_EQ(strcmp(got_rule->ipv6.iniface, "lo"), 0);
+    EXPECT_EQ(strcmp(got_rule->ipv6.outiface, "eth0"), 0);
+
+    restore_cleanup.Release();
+    restore_table();
+  };
+
+  // Inverted input interface: "! -i lo".
+  install_and_check(kIP6TInvViaIn);
+
+  // Plain input interface: "-i lo".
+  install_and_check(0);
+
+  // Inverted output interface: "! -o eth0".
+  install_and_check(kIP6TInvViaOut);
 }
 
 struct SockOptArgs {

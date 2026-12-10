@@ -46,6 +46,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "test/syscalls/linux/iptables_util.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -66,6 +67,12 @@ constexpr size_t kEmptyStandardEntrySize =
     sizeof(struct ipt_entry) + sizeof(struct ipt_standard_target);
 constexpr size_t kEmptyErrorEntrySize =
     sizeof(struct ipt_entry) + sizeof(struct ipt_error_target);
+
+// IPT_INV_VIA_IN and IPT_INV_VIA_OUT from
+// uapi/linux/netfilter_ipv4/ip_tables.h. That header cannot be included here
+// because iptables.h redefines the same structs for C++.
+constexpr uint8_t kIPTInvViaIn = 0x01;
+constexpr uint8_t kIPTInvViaOut = 0x02;
 
 using ::testing::AnyOf;
 
@@ -456,6 +463,131 @@ TEST_F(IPTablesTest, RawTableInitialState) {
   EXPECT_EQ(info.num_entries, 3);
   EXPECT_EQ(info.size, 2 * kEmptyStandardEntrySize + kEmptyErrorEntrySize);
   EXPECT_EQ(strcmp(info.name, kRawTablename), 0);
+}
+
+// A rule installed with inverted or plain input/output interface matches
+// must keep its inversion flags when the table is read back. Without the
+// flags, "iptables -C" and "iptables -D" do not match such a rule, so stale
+// rules are left behind.
+TEST_F(IPTablesTest, GetEntriesPreservesInterfaceInvert) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  struct ipt_getinfo info = {};
+  snprintf(info.name, XT_TABLE_MAXNAMELEN, "%s", kNatTablename);
+  socklen_t info_size = sizeof(info);
+  ASSERT_THAT(getsockopt(s_, SOL_IP, IPT_SO_GET_INFO, &info, &info_size),
+              SyscallSucceeds());
+
+  socklen_t orig_sz = sizeof(struct ipt_get_entries) + info.size;
+  std::unique_ptr<char[]> orig_buf(new char[orig_sz]());
+  struct ipt_get_entries* orig =
+      reinterpret_cast<struct ipt_get_entries*>(orig_buf.get());
+  snprintf(orig->name, XT_TABLE_MAXNAMELEN, "%s", kNatTablename);
+  orig->size = info.size;
+  ASSERT_THAT(getsockopt(s_, SOL_IP, IPT_SO_GET_ENTRIES, orig, &orig_sz),
+              SyscallSucceeds());
+
+  // Prepend one rule to the nat PREROUTING chain, which always starts at
+  // offset 0. Every other hook entry and underflow shifts forward by one
+  // standard entry.
+  const size_t new_size = info.size + kEmptyStandardEntrySize;
+  const unsigned int new_num_entries = info.num_entries + 1;
+
+  auto restore_table = [this, &info, &orig, &new_num_entries]() {
+    size_t restore_sz = sizeof(struct ipt_replace) + info.size;
+    std::unique_ptr<char[]> restore_buf(new char[restore_sz]());
+    struct ipt_replace* restore =
+        reinterpret_cast<struct ipt_replace*>(restore_buf.get());
+    snprintf(restore->name, sizeof(restore->name), "%s", kNatTablename);
+    restore->valid_hooks = info.valid_hooks;
+    restore->num_entries = info.num_entries;
+    restore->size = info.size;
+    restore->num_counters = new_num_entries;
+    std::unique_ptr<struct xt_counters[]> restore_counters(
+        new struct xt_counters[new_num_entries]());
+    restore->counters = restore_counters.get();
+    memcpy(restore->hook_entry, info.hook_entry, sizeof(info.hook_entry));
+    memcpy(restore->underflow, info.underflow, sizeof(info.underflow));
+    memcpy(restore->entries, orig->entrytable, info.size);
+    EXPECT_THAT(
+        setsockopt(s_, SOL_IP, IPT_SO_SET_REPLACE, restore, restore_sz),
+        SyscallSucceeds());
+  };
+
+  auto install_and_check = [this, &info, &orig, &new_size, &new_num_entries,
+                            &restore_table](uint8_t invflags) {
+    const size_t repl_sz = sizeof(struct ipt_replace) + new_size;
+    std::unique_ptr<char[]> repl_buf(new char[repl_sz]());
+    struct ipt_replace* repl =
+        reinterpret_cast<struct ipt_replace*>(repl_buf.get());
+    snprintf(repl->name, sizeof(repl->name), "%s", kNatTablename);
+    repl->valid_hooks = info.valid_hooks;
+    repl->num_entries = new_num_entries;
+    repl->size = new_size;
+    repl->num_counters = info.num_entries;
+    std::unique_ptr<struct xt_counters[]> counters(
+        new struct xt_counters[info.num_entries]());
+    repl->counters = counters.get();
+    for (int h = 0; h < NF_IP_NUMHOOKS; h++) {
+      if ((info.valid_hooks & (1 << h)) == 0) {
+        continue;
+      }
+      repl->hook_entry[h] = info.hook_entry[h] + kEmptyStandardEntrySize;
+      repl->underflow[h] = info.underflow[h] + kEmptyStandardEntrySize;
+    }
+    repl->hook_entry[NF_IP_PRE_ROUTING] = 0;
+
+    char* entries = repl_buf.get() + sizeof(struct ipt_replace);
+    struct ipt_entry* rule = reinterpret_cast<struct ipt_entry*>(entries);
+    memset(rule, 0, kEmptyStandardEntrySize);
+    rule->target_offset = sizeof(struct ipt_entry);
+    rule->next_offset = kEmptyStandardEntrySize;
+    memcpy(rule->ip.iniface, "lo", sizeof("lo"));
+    memset(rule->ip.iniface_mask, 0xff, sizeof(rule->ip.iniface_mask));
+    memcpy(rule->ip.outiface, "eth0", sizeof("eth0"));
+    memset(rule->ip.outiface_mask, 0xff, sizeof(rule->ip.outiface_mask));
+    rule->ip.invflags |= invflags;
+    struct ipt_standard_target* target =
+        reinterpret_cast<struct ipt_standard_target*>(rule->elems);
+    target->target.u.user.target_size = sizeof(*target);
+    target->verdict = -NF_ACCEPT - 1;
+    memcpy(entries + kEmptyStandardEntrySize, orig->entrytable, info.size);
+
+    ASSERT_THAT(setsockopt(s_, SOL_IP, IPT_SO_SET_REPLACE, repl, repl_sz),
+                SyscallSucceeds());
+
+    // Restore the original table as soon as SET_REPLACE succeeds, so any
+    // subsequent failure still restores cleanly.
+    Cleanup restore_cleanup = Cleanup(restore_table);
+
+    socklen_t got_sz = sizeof(struct ipt_get_entries) + new_size;
+    std::unique_ptr<char[]> got_buf(new char[got_sz]());
+    struct ipt_get_entries* got =
+        reinterpret_cast<struct ipt_get_entries*>(got_buf.get());
+    snprintf(got->name, XT_TABLE_MAXNAMELEN, "%s", kNatTablename);
+    got->size = new_size;
+    ASSERT_THAT(getsockopt(s_, SOL_IP, IPT_SO_GET_ENTRIES, got, &got_sz),
+                SyscallSucceeds());
+
+    const struct ipt_entry* got_rule =
+        reinterpret_cast<const struct ipt_entry*>(got->entrytable);
+    EXPECT_EQ(got_rule->ip.invflags, invflags);
+    EXPECT_EQ(strcmp(got_rule->ip.iniface, "lo"), 0);
+    EXPECT_EQ(strcmp(got_rule->ip.outiface, "eth0"), 0);
+
+    restore_cleanup.Release();
+    restore_table();
+  };
+
+  // Inverted input interface: "! -i lo".
+  install_and_check(kIPTInvViaIn);
+
+  // Plain input interface: "-i lo".
+  install_and_check(0);
+
+  // Inverted output interface: "! -o eth0".
+  install_and_check(kIPTInvViaOut);
 }
 
 // Tests that the CT target revision 0 is recognized.
