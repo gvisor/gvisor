@@ -2369,6 +2369,14 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 // Restore restarts the stack after a restore. This must be called after the
 // entire system has been restored.
 func (s *Stack) Restore() {
+	// The demuxer's bound endpoint index is not saved and is rebuilt from
+	// the restored endpoints before any endpoint is restored.
+	for _, eps := range s.demux.protocol {
+		eps.mu.Lock()
+		eps.rebuildBoundByPortLocked()
+		eps.mu.Unlock()
+	}
+
 	// RestoredEndpoint.Restore() may call other methods on s, so we can't hold
 	// s.mu while restoring the endpoints.
 	s.mu.Lock()

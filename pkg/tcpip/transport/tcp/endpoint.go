@@ -2853,7 +2853,10 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	e.setEndpointState(StateListen)
 	// Register the endpoint.
 	if err := e.stack.RegisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice); err != nil {
-		e.transitionToStateCloseLocked()
+		// Linux keeps the socket bound when listen fails so a later
+		// listen can succeed. Restore the bound state, keeping the
+		// port reservation and bound fields.
+		e.setEndpointState(StateBound)
 		return err
 	}
 

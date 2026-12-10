@@ -38,6 +38,11 @@ type transportEndpoints struct {
 	mu transportEndpointsRWMutex `state:"nosave"`
 	// +checklocks:mu
 	endpoints map[TransportEndpointID]*endpointsByNIC
+	// boundByPort is a derived index of no-remote endpoints by local port.
+	// It is rebuilt by Stack.Restore.
+	//
+	// +checklocks:mu
+	boundByPort map[uint16]map[TransportEndpointID]*endpointsByNIC `state:"nosave"`
 	// rawEndpoints contains endpoints for raw sockets, which receive all
 	// traffic of a given protocol regardless of port.
 	//
@@ -58,6 +63,7 @@ func (eps *transportEndpoints) unregisterEndpoint(id TransportEndpointID, ep Tra
 		return
 	}
 	delete(eps.endpoints, id)
+	eps.removeBoundByPortLocked(id)
 }
 
 func (eps *transportEndpoints) transportEndpoints() []TransportEndpoint {
@@ -68,6 +74,85 @@ func (eps *transportEndpoints) transportEndpoints() []TransportEndpoint {
 		es = append(es, e.transportEndpoints()...)
 	}
 	return es
+}
+
+// addBoundByPortLocked adds epsByNIC to the boundByPort index if id has no
+// remote endpoint.
+//
+// +checklocks:eps.mu
+func (eps *transportEndpoints) addBoundByPortLocked(id TransportEndpointID, epsByNIC *endpointsByNIC) {
+	if id.Remote != (netip.AddrPort{}) {
+		return
+	}
+	if eps.boundByPort == nil {
+		eps.rebuildBoundByPortLocked()
+	}
+	byID, ok := eps.boundByPort[id.Local.Port()]
+	if !ok {
+		byID = make(map[TransportEndpointID]*endpointsByNIC)
+		eps.boundByPort[id.Local.Port()] = byID
+	}
+	byID[id] = epsByNIC
+}
+
+// removeBoundByPortLocked removes id from the boundByPort index if present.
+//
+// +checklocks:eps.mu
+func (eps *transportEndpoints) removeBoundByPortLocked(id TransportEndpointID) {
+	if id.Remote != (netip.AddrPort{}) {
+		return
+	}
+	byID, ok := eps.boundByPort[id.Local.Port()]
+	if !ok {
+		return
+	}
+	delete(byID, id)
+	if len(byID) == 0 {
+		delete(eps.boundByPort, id.Local.Port())
+	}
+}
+
+// rebuildBoundByPortLocked rebuilds the boundByPort index from endpoints.
+//
+// +checklocks:eps.mu
+func (eps *transportEndpoints) rebuildBoundByPortLocked() {
+	eps.boundByPort = make(map[uint16]map[TransportEndpointID]*endpointsByNIC)
+	for id, epsByNIC := range eps.endpoints {
+		eps.addBoundByPortLocked(id, epsByNIC)
+	}
+}
+
+// checkOverlappingListenersLocked returns ErrPortInUse when a TCP listener on
+// the port of id blocks a TCP endpoint with id. It blocks the endpoint when
+// their local addresses overlap (equal or either is wildcard), their
+// bindToDevice values overlap (equal or either is 0), and they share no
+// SO_REUSEPORT. Linux ignores SO_REUSEADDR when the existing socket listens.
+// An id with a remote address or port belongs to a connection and never
+// conflicts here. Other protocols never conflict here: the port manager checks
+// a UDP bind, and Linux never rechecks the bind of a UDP socket on disconnect.
+//
+// +checklocksread:eps.mu
+func (eps *transportEndpoints) checkOverlappingListenersLocked(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+	if protocol != header.TCPProtocolNumber || id.Remote != (netip.AddrPort{}) {
+		return nil
+	}
+	if id.Local.Addr().IsValid() {
+		if epsByNIC, ok := eps.endpoints[TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, id.Local.Port())}]; ok {
+			if err := epsByNIC.checkOverlappingDevice(flags, bindToDevice); err != nil {
+				return err
+			}
+		}
+		if epsByNIC, ok := eps.endpoints[id]; ok {
+			return epsByNIC.checkOverlappingDevice(flags, bindToDevice)
+		}
+		return nil
+	}
+	for _, epsByNIC := range eps.boundByPort[id.Local.Port()] {
+		if err := epsByNIC.checkOverlappingDevice(flags, bindToDevice); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // iterEndpointsLocked yields all endpointsByNIC in eps that match id, in
@@ -251,6 +336,33 @@ func (epsByNIC *endpointsByNIC) checkEndpoint(flags ports.Flags, bindToDevice tc
 	return multiPortEp.singleCheckEndpoint(flags)
 }
 
+// checkOverlappingDevice returns ErrPortInUse when any registered endpoint in
+// epsByNIC has a bindToDevice that overlaps the caller's bindToDevice and
+// shares no multi-bind flag (SO_REUSEPORT). Device 0 (unbound) overlaps every
+// NIC; distinct non-zero devices do not overlap.
+func (epsByNIC *endpointsByNIC) checkOverlappingDevice(flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+	epsByNIC.mu.RLock()
+	defer epsByNIC.mu.RUnlock()
+
+	if bindToDevice == 0 {
+		for _, mpep := range epsByNIC.endpoints {
+			if err := mpep.singleCheckEndpoint(flags); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if mpep, ok := epsByNIC.endpoints[0]; ok {
+		if err := mpep.singleCheckEndpoint(flags); err != nil {
+			return err
+		}
+	}
+	if mpep, ok := epsByNIC.endpoints[bindToDevice]; ok {
+		return mpep.singleCheckEndpoint(flags)
+	}
+	return nil
+}
+
 // unregisterEndpoint returns true if endpointsByNIC has to be unregistered.
 func (epsByNIC *endpointsByNIC) unregisterEndpoint(bindToDevice tcpip.NICID, t TransportEndpoint, flags ports.Flags) bool {
 	epsByNIC.mu.Lock()
@@ -299,7 +411,8 @@ func newTransportDemuxer(stack *Stack) *transportDemuxer {
 		for proto := range stack.transportProtocols {
 			protoIDs := protocolIDs{netProto, proto}
 			d.protocol[protoIDs] = &transportEndpoints{
-				endpoints: make(map[TransportEndpointID]*endpointsByNIC),
+				endpoints:   make(map[TransportEndpointID]*endpointsByNIC),
+				boundByPort: make(map[uint16]map[TransportEndpointID]*endpointsByNIC),
 			}
 			qTransProto, isQueued := (stack.transportProtocols[proto].proto).(queuedTransportProtocol)
 			if isQueued {
@@ -495,6 +608,9 @@ func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocol
 
 	eps.mu.Lock()
 	defer eps.mu.Unlock()
+	if err := eps.checkOverlappingListenersLocked(protocol, id, flags, bindToDevice); err != nil {
+		return err
+	}
 	epsByNIC, ok := eps.endpoints[id]
 	if !ok {
 		epsByNIC = &endpointsByNIC{
@@ -508,6 +624,7 @@ func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocol
 	// Only add this newly created epsByNIC if registerEndpoint succeeded.
 	if !ok {
 		eps.endpoints[id] = epsByNIC
+		eps.addBoundByPortLocked(id, epsByNIC)
 	}
 	return nil
 }
@@ -526,6 +643,9 @@ func (d *transportDemuxer) singleCheckEndpoint(netProto tcpip.NetworkProtocolNum
 	eps.mu.RLock()
 	defer eps.mu.RUnlock()
 
+	if err := eps.checkOverlappingListenersLocked(protocol, id, flags, bindToDevice); err != nil {
+		return err
+	}
 	epsByNIC, ok := eps.endpoints[id]
 	if !ok {
 		return nil
