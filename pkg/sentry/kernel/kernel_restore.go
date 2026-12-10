@@ -61,6 +61,17 @@ func (k *Kernel) AddStateToCheckpoint(key, v any) {
 	k.additionalCheckpointState[key] = v
 }
 
+// HasCheckpointState reports whether key has additional checkpoint state.
+//
+// +checklocksexclude:k.checkpointMu
+// +checklocksexclude:k.CheckpointWait.mu
+func (k *Kernel) HasCheckpointState(key any) bool {
+	k.checkpointMu.Lock()
+	defer k.checkpointMu.Unlock()
+	_, ok := k.additionalCheckpointState[key]
+	return ok
+}
+
 // PopCheckpointState pops a key-value pair from the additional checkpoint
 // state. If the key doesn't exist, nil is returned.
 //

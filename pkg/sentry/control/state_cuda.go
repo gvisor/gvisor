@@ -48,35 +48,27 @@ const (
 	cudaCheckpointSequentialKey = "cuda-checkpoint-sequential"
 )
 
-func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
+func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts, unpause func() (cleanup.Cleanup, error)) error {
 	if o.CudaCheckpointPath == "" {
 		return nil
 	}
 
-	wasPaused := k.IsPaused()
-	if wasPaused {
-		// It is possible that the kernel is paused when we are trying to save it.
-		// Unpause it temporarily so that we can execute cuda-checkpoint. We can
-		// expect such a state when using Docker. Docker's checkpoint command
-		// calls pause first and then calls the checkpoint command.
-		log.Infof("Unpausing kernel to execute cuda-checkpoint")
-		k.Unpause()
-		if k.IsPaused() {
-			// If the kernel is still paused, we don't understand/expect this state.
-			k.Pause() // Revert the unpause from above.
-			return fmt.Errorf("kernel is double paused before checkpoint")
-		}
+	restorePause, err := unpause()
+	if err != nil {
+		return err
 	}
 	sctx := k.SupervisorContext()
 	cudaProcs := cudaProcs(sctx, k, o.CudaCheckpointPath, k.NvidiaDriverVersion.Major())
+	if len(cudaProcs) == 0 {
+		restorePause.Clean()
+		return nil
+	}
 	// FIXME: b/456299722
 	for _, tg := range cudaProcs {
 		tg.SigsegvLock()
 	}
-	err := toggleCudaProcs(sctx, k, o.CudaCheckpointPath, cudaProcs, nil, o.CudaCheckpointSequential)
-	if wasPaused {
-		k.Pause()
-	}
+	err = toggleCudaProcs(sctx, k, o.CudaCheckpointPath, cudaProcs, nil, o.CudaCheckpointSequential)
+	restorePause.Clean()
 	if err != nil {
 		// FIXME: b/456299722
 		for _, tg := range cudaProcs {
