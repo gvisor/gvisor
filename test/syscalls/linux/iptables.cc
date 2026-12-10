@@ -19,16 +19,19 @@
 #include <linux/netfilter.h>
 #include <linux/netfilter/x_tables.h>
 #include <linux/netfilter_ipv4.h>
+#include <linux/netfilter_ipv4/ipt_REJECT.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -62,10 +65,20 @@ namespace {
 constexpr char kNatTablename[] = "nat";
 constexpr char kRawTablename[] = "raw";
 constexpr char kErrorTarget[] = "ERROR";
+constexpr char kFilterTablename[] = "filter";
 constexpr size_t kEmptyStandardEntrySize =
     sizeof(struct ipt_entry) + sizeof(struct ipt_standard_target);
 constexpr size_t kEmptyErrorEntrySize =
     sizeof(struct ipt_entry) + sizeof(struct ipt_error_target);
+
+// Mirrors struct ipt_reject_target in
+// <linux/netfilter_ipv4/ipt_REJECT.h>: an xt_entry_target followed by the
+// ICMP type to return in reject_with.
+struct ipt_reject_target {
+  struct xt_entry_target target;
+  // ICMP type to return.
+  enum ipt_reject_with reject_with;
+};
 
 using ::testing::AnyOf;
 
@@ -740,6 +753,223 @@ TEST(IPTablesBasic, UserChainTargetCrash) {
       setsockopt(sock.get(), SOL_IP, IPT_SO_SET_REPLACE, replace.data(),
                  replace.size()),
       AnyOf(SyscallFailsWithErrno(EINVAL), SyscallFailsWithErrno(ENOPROTOOPT)));
+}
+
+// Tests that a TCP SYN to a listening loopback socket that is rejected by
+// an iptables REJECT rule with an ICMP port-unreachable error causes the
+// in-progress connect() to fail with ECONNREFUSED, rather than succeeding
+// (the port is listening) or hanging in SYN-SENT awaiting a response that
+// will never arrive. In other words, the ICMP error quoting the SYN must be
+// delivered to the connecting TCP socket. The connect attempt runs in a
+// child process with a timeout so that if the ICMP error is not delivered,
+// this test fails promptly instead of blocking until the TCP SYN timeout.
+TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  // A listening loopback socket: without the REJECT rule below, connecting
+  // to it would succeed, so a refusal can only come from the rule (and the
+  // ICMP error it generates), not from a closed port.
+  FileDescriptor server =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  struct sockaddr_in server_addr = {};
+  server_addr.sin_family = AF_INET;
+  server_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  server_addr.sin_port = htons(0);
+  ASSERT_THAT(bind(server.get(),
+                   reinterpret_cast<struct sockaddr*>(&server_addr),
+                   sizeof(server_addr)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(server.get(), 1), SyscallSucceeds());
+  socklen_t server_addr_len = sizeof(server_addr);
+  ASSERT_THAT(getsockname(server.get(),
+                          reinterpret_cast<struct sockaddr*>(&server_addr),
+                          &server_addr_len),
+              SyscallSucceeds());
+  ASSERT_NE(ntohs(server_addr.sin_port), 0);
+
+  // Save the current filter table so that it can be restored below.
+  struct ipt_getinfo info = {};
+  snprintf(info.name, XT_TABLE_MAXNAMELEN, "%s", kFilterTablename);
+  socklen_t info_size = sizeof(info);
+  ASSERT_THAT(getsockopt(s_, SOL_IP, IPT_SO_GET_INFO, &info, &info_size),
+              SyscallSucceeds());
+  ASSERT_TRUE(info.valid_hooks & (1u << NF_IP_LOCAL_OUT));
+
+  socklen_t orig_sz = sizeof(struct ipt_get_entries) + info.size;
+  std::unique_ptr<char[]> orig_buf(new char[orig_sz]());
+  struct ipt_get_entries* orig =
+      reinterpret_cast<struct ipt_get_entries*>(orig_buf.get());
+  snprintf(orig->name, XT_TABLE_MAXNAMELEN, "%s", kFilterTablename);
+  orig->size = info.size;
+  ASSERT_THAT(getsockopt(s_, SOL_IP, IPT_SO_GET_ENTRIES, orig, &orig_sz),
+              SyscallSucceeds());
+
+  // Build a replacement filter table with a REJECT entry inserted at the
+  // head of the OUTPUT chain.
+  const unsigned int reject_entry_size =
+      sizeof(struct ipt_entry) + sizeof(struct ipt_reject_target);
+  const unsigned int new_entries_size = info.size + reject_entry_size;
+  const unsigned int new_num_entries = info.num_entries + 1;
+  const size_t buf_sz = sizeof(struct ipt_replace) + new_entries_size;
+  std::unique_ptr<char[]> buf(new char[buf_sz]());
+  struct ipt_replace* repl =
+      reinterpret_cast<struct ipt_replace*>(buf.get());
+  snprintf(repl->name, sizeof(repl->name), "%s", kFilterTablename);
+  repl->valid_hooks = info.valid_hooks;
+  repl->num_entries = new_num_entries;
+  repl->size = new_entries_size;
+  // The counters returned are those of the table being replaced.
+  repl->num_counters = info.num_entries;
+  std::unique_ptr<struct xt_counters[]> ctrs(
+      new struct xt_counters[info.num_entries]());
+  repl->counters = ctrs.get();
+
+  const unsigned int output_offset = info.hook_entry[NF_IP_LOCAL_OUT];
+  ASSERT_LE(output_offset, info.size);
+  char* dst = reinterpret_cast<char*>(repl->entries);
+  memcpy(dst, reinterpret_cast<char*>(orig->entrytable), output_offset);
+  memcpy(dst + output_offset + reject_entry_size,
+         reinterpret_cast<char*>(orig->entrytable) + output_offset,
+         info.size - output_offset);
+
+  // Reject TCP traffic destined to loopback with ICMP port-unreachable.
+  // This matches the SYN sent by connect() below before it can reach the
+  // listening socket, and generates an ICMP error quoting that SYN.
+  struct ipt_entry* reject_entry =
+      reinterpret_cast<struct ipt_entry*>(dst + output_offset);
+  memset(reject_entry, 0, reject_entry_size);
+  reject_entry->ip.dst.s_addr = htonl(INADDR_LOOPBACK);
+  reject_entry->ip.dmsk.s_addr = htonl(0xffffffffu);
+  reject_entry->ip.proto = IPPROTO_TCP;
+  reject_entry->target_offset = sizeof(struct ipt_entry);
+  reject_entry->next_offset = reject_entry_size;
+  struct ipt_reject_target* target =
+      reinterpret_cast<struct ipt_reject_target*>(reject_entry->elems);
+  target->target.u.user.target_size = sizeof(*target);
+  snprintf(target->target.u.user.name, sizeof(target->target.u.user.name),
+           "%s", "REJECT");
+  target->target.u.user.revision = 0;
+  target->reject_with = IPT_ICMP_PORT_UNREACHABLE;
+
+  for (int h = 0; h < NF_IP_NUMHOOKS; h++) {
+    if (!(info.valid_hooks & (1u << h))) {
+      continue;
+    }
+    // The OUTPUT hook entry stays at output_offset: the inserted entry is
+    // the new head of that chain. Every later hook entry, and the OUTPUT
+    // underflow (which pointed at the old head of the chain), shift by the
+    // size of the inserted entry.
+    repl->hook_entry[h] =
+        info.hook_entry[h] +
+        (info.hook_entry[h] > output_offset ? reject_entry_size : 0);
+    repl->underflow[h] =
+        info.underflow[h] +
+        (info.underflow[h] >= output_offset ? reject_entry_size : 0);
+  }
+
+  ASSERT_THAT(setsockopt(s_, SOL_IP, IPT_SO_SET_REPLACE, repl, buf_sz),
+              SyscallSucceeds());
+
+  // From this point on use EXPECT rather than ASSERT so that the original
+  // filter table is always restored below.
+  //
+  // The child reports the outcome of its connect() through its exit code:
+  // 0 if connect somehow succeeded, otherwise the errno it failed with
+  // (ECONNREFUSED and ETIMEDOUT are both < 126). The parent bounds the wait
+  // so that a connect() that hangs awaiting a response to the rejected SYN
+  // fails promptly instead of blocking this test indefinitely.
+  int connect_errno = ETIMEDOUT;
+  pid_t pid = fork();
+  EXPECT_NE(pid, -1) << "fork failed with errno " << errno;
+  if (pid == 0) {
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    if (client < 0) {
+      _exit(126);
+    }
+    struct sockaddr_in dest = {};
+    dest.sin_family = AF_INET;
+    dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dest.sin_port = server_addr.sin_port;
+    if (connect(client, reinterpret_cast<struct sockaddr*>(&dest),
+                sizeof(dest)) == 0) {
+      _exit(0);
+    }
+    int err = errno;
+    _exit(err < 126 ? err : 126);
+  }
+  if (pid > 0) {
+    bool reaped = false;
+    int status = 0;
+    // Wait up to ~10 seconds (200 * 50ms) for the child.
+    for (int i = 0; i < 200 && !reaped; i++) {
+      pid_t w = waitpid(pid, &status, WNOHANG);
+      if (w == pid) {
+        reaped = true;
+        break;
+      }
+      if (w == -1 && errno != EINTR) {
+        EXPECT_EQ(w, pid) << "waitpid failed with errno " << errno;
+        break;
+      }
+      // Sleep briefly. Polling the listening socket just provides the
+      // timeout; its result is intentionally ignored here.
+      struct pollfd pfd = {};
+      pfd.fd = server.get();
+      pfd.events = POLLIN;
+      poll(&pfd, 1, 50);
+    }
+    if (!reaped) {
+      ADD_FAILURE()
+          << "connect() to a REJECTed loopback TCP port did not return "
+             "within 10 seconds; the ICMP port-unreachable error was not "
+             "delivered to the connecting socket";
+      kill(pid, SIGKILL);
+      bool killed = false;
+      // SIGKILL may not unwind a Sentry lock, so the reap is bounded.
+      for (int i = 0; i < 20 && !killed; i++) {
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+          killed = true;
+        } else {
+          poll(nullptr, 0, 50);
+        }
+      }
+      if (!killed) {
+        ADD_FAILURE() << "connect() child did not exit within 1 second of "
+                      "SIGKILL; a Sentry-side deadlock in connect() is "
+                      "holding it, and the child is left unreaped so the "
+                      "filter table is still restored";
+      }
+    } else if (WIFEXITED(status)) {
+      connect_errno = WEXITSTATUS(status);
+    } else {
+      ADD_FAILURE() << "connect() child terminated by a signal";
+    }
+  }
+
+  // Restore the original filter table to avoid side effects on other tests.
+  size_t restore_sz = sizeof(struct ipt_replace) + info.size;
+  std::unique_ptr<char[]> restore_buf(new char[restore_sz]());
+  struct ipt_replace* restore =
+      reinterpret_cast<struct ipt_replace*>(restore_buf.get());
+  snprintf(restore->name, sizeof(restore->name), "%s", kFilterTablename);
+  restore->valid_hooks = info.valid_hooks;
+  restore->num_entries = info.num_entries;
+  restore->size = info.size;
+  restore->num_counters = new_num_entries;
+  std::unique_ptr<struct xt_counters[]> rctrs(
+      new struct xt_counters[new_num_entries]());
+  restore->counters = rctrs.get();
+  memcpy(restore->hook_entry, info.hook_entry, sizeof(info.hook_entry));
+  memcpy(restore->underflow, info.underflow, sizeof(info.underflow));
+  memcpy(restore->entries, reinterpret_cast<char*>(orig->entrytable),
+         info.size);
+  EXPECT_THAT(setsockopt(s_, SOL_IP, IPT_SO_SET_REPLACE, restore, restore_sz),
+              SyscallSucceeds());
+
+  EXPECT_EQ(connect_errno, ECONNREFUSED)
+      << "connect() to a loopback TCP port rejected with an ICMP "
+         "port-unreachable error should fail with ECONNREFUSED";
 }
 
 }  // namespace
