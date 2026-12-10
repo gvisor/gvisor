@@ -714,8 +714,9 @@ TEST_P(AllSocketPairTest, SetGetRecvTimeoutNew) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
   // On 64-bit architectures the 64-bit timeval taken by SO_RCVTIMEO_NEW has
-  // the same layout as struct timeval.
-  timeval tv = {.tv_sec = 123, .tv_usec = 456000};
+  // the same layout as struct timeval. Use a whole-second timeout so the
+  // readback is exact regardless of the kernel's tick rounding.
+  timeval tv = {.tv_sec = 123, .tv_usec = 0};
   EXPECT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO_NEW, &tv,
                          sizeof(tv)),
               SyscallSucceeds());
@@ -727,14 +728,14 @@ TEST_P(AllSocketPairTest, SetGetRecvTimeoutNew) {
                            &actual_tv, &len),
                 SyscallSucceeds());
     EXPECT_EQ(actual_tv.tv_sec, 123);
-    EXPECT_EQ(actual_tv.tv_usec, 456000);
+    EXPECT_EQ(actual_tv.tv_usec, 0);
   }
 }
 
 TEST_P(AllSocketPairTest, SetGetSendTimeoutNew) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
-  timeval tv = {.tv_sec = 89, .tv_usec = 42000};
+  timeval tv = {.tv_sec = 89, .tv_usec = 0};
   EXPECT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO_NEW, &tv,
                          sizeof(tv)),
               SyscallSucceeds());
@@ -746,7 +747,21 @@ TEST_P(AllSocketPairTest, SetGetSendTimeoutNew) {
                            &actual_tv, &len),
                 SyscallSucceeds());
     EXPECT_EQ(actual_tv.tv_sec, 89);
-    EXPECT_EQ(actual_tv.tv_usec, 42000);
+    EXPECT_EQ(actual_tv.tv_usec, 0);
+  }
+}
+
+TEST_P(AllSocketPairTest, SetTimeoutNewShortOptlen) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  timeval tv = {.tv_sec = 7, .tv_usec = 0};
+  for (int optname : {SO_RCVTIMEO_NEW, SO_SNDTIMEO_NEW}) {
+    EXPECT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, optname, &tv,
+                           sizeof(tv) - 1),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(
+        setsockopt(sockets->first_fd(), SOL_SOCKET, optname, &tv, 0),
+        SyscallFailsWithErrno(EINVAL));
   }
 }
 

@@ -223,18 +223,22 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level, name int, opt []byte) *syserr
 	if level == linux.SOL_SOCKET {
 		switch name {
 		case linux.SO_RCVTIMEO, linux.SO_RCVTIMEO_NEW:
-			optLen := linux.SizeOfTimeval
+			if len(opt) < linux.SizeOfTimeval {
+				return syserr.ErrInvalidArgument
+			}
 			var v linux.Timeval
-			v.UnmarshalBytes(opt[:optLen])
+			v.UnmarshalBytes(opt[:linux.SizeOfTimeval])
 			if v.Usec < 0 || v.Usec >= int64(time.Second/time.Microsecond) {
 				return syserr.ErrDomain
 			}
 			s.SetRecvTimeout(v.ToNsecCapped())
 			return nil
 		case linux.SO_SNDTIMEO, linux.SO_SNDTIMEO_NEW:
-			optLen := linux.SizeOfTimeval
+			if len(opt) < linux.SizeOfTimeval {
+				return syserr.ErrInvalidArgument
+			}
 			var v linux.Timeval
-			v.UnmarshalBytes(opt[:optLen])
+			v.UnmarshalBytes(opt[:linux.SizeOfTimeval])
 			if v.Usec < 0 || v.Usec >= int64(time.Second/time.Microsecond) {
 				return syserr.ErrDomain
 			}
