@@ -15,7 +15,6 @@
 package boot
 
 import (
-	"errors"
 	"fmt"
 	"math/bits"
 	"os"
@@ -122,14 +121,14 @@ const (
 
 // SaveAsync starts a goroutine to save the kernel. Implements kernel.Saver.
 func (l *Loader) SaveAsync() (err error) {
-	unlock, err := l.admitCheckpoint(true /* guest */)
-	if err != nil {
-		return err
-	}
-	lease := cleanup.Make(unlock)
-	defer lease.Clean()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	// A rejected save must not consume donations or notify a pending restore
+	// as a failed checkpoint. Ready states cannot transition back to restore.
+	if l.state != started && l.state != restored {
+		return linuxerr.EBUSY
+	}
 
 	cu := cleanup.Make(func() {
 		// Save failed, unblock the callers as the workload will resume.
@@ -142,19 +141,22 @@ func (l *Loader) SaveAsync() (err error) {
 		return linuxerr.ENXIO
 	}
 
-	generation := l.containerGeneration
 	o, err := saveOptsFromSpec(l.root.spec, l.saveFDs, l.saveCheckpointGofer)
 	if err != nil {
 		return err
 	}
-	// Admission serializes preparation and cleanup. Consume the one-shot
-	// descriptors only when the worker is ready to initialize snapshot output.
-	unlock = lease.Release()
+	// Close all FDs and set saveFDs to nil to mark that save has already
+	// been triggered. So further attempts to save won't reuse and corrupt the files.
+	for _, fd := range l.saveFDs {
+		_ = fd.Close()
+	}
+	l.saveFDs = nil
+
 	go func() {
-		_ = l.saveWithAdmission(o, unlock, true /* guest */, generation)
+		_ = l.save(o)
 	}()
-	// The admitted worker publishes completion after the attempt and any
-	// required post work.
+	// Loader.save() takes over the responsibility of calling OnCheckpointAttempt() when
+	// it completes.
 	cu.Release()
 
 	return nil
@@ -165,14 +167,6 @@ func (l *Loader) SaveAsync() (err error) {
 func saveOptsFromSpec(spec *specs.Spec, fds []*fd.FD, useCheckpointGofer bool) (*controlapi.SaveOpts, error) {
 	// Convert the FDs to files which is required by the saveOpts.
 	files := make([]*os.File, len(fds))
-	cu := cleanup.Make(func() {
-		for _, file := range files {
-			if file != nil {
-				file.Close()
-			}
-		}
-	})
-	defer cu.Clean()
 	for i, fd := range fds {
 		var err error
 		files[i], err = fd.File()
@@ -219,7 +213,6 @@ func saveOptsFromSpec(spec *specs.Spec, fds []*fd.FD, useCheckpointGofer bool) (
 			Timeout: saveRestoreExecTimeout,
 		}
 	}
-	cu.Release()
 	return saveOpts, nil
 }
 
@@ -438,8 +431,6 @@ func (r *restorer) restore(l *Loader) error {
 	l.eventMu.Lock()
 	eventsCu := cleanup.Make(l.eventMu.Unlock)
 	defer eventsCu.Clean()
-
-	// Monitors attached to the replaced kernel must not identify restored tasks.
 	l.mu.Lock()
 	for _, proc := range l.processes {
 		proc.goferMonitorID = 0
@@ -455,10 +446,6 @@ func (r *restorer) restore(l *Loader) error {
 	l.k = &kernel.Kernel{
 		Platform: p,
 	}
-	l.pauseMu.Lock()
-	l.operatorPauses = nil
-	l.notifyPauseChangedLocked()
-	l.pauseMu.Unlock()
 	l.k.SetMemoryFile(r.mainMF)
 
 	if l.root.conf.ProfileEnable {
@@ -716,20 +703,18 @@ func (r *restorer) restore(l *Loader) error {
 	// Refresh the control server with the newly created kernel.
 	l.ctrl.refreshHandlers()
 
-	// Reserve post-restore before workloads can request another checkpoint.
-	// Callbacks may read Event while this read lease pins the restored kernel.
 	l.checkpointMu.Lock()
-	phase := l.newCheckpointPost()
 	l.eventMu.DowngradeLock()
 	eventsCu.Release()
 	postGuards := cleanup.Make(func() { l.checkpointMu.Unlock(); l.eventMu.RUnlock() })
 	defer postGuards.Clean()
+
+	// Release `l.mu` before calling into callbacks.
 	cu.Clean()
 
 	l.lifecycleCPUs.releaseForRestore()
 	r.timer.Reached("Starting sandbox")
 	if err := r.cm.onStart(); err != nil {
-		l.finishCheckpointPost(phase, err)
 		return fmt.Errorf("restorer.readyToStart callback failed: %w", err)
 	}
 
@@ -740,7 +725,7 @@ func (r *restorer) restore(l *Loader) error {
 	// but some restore tasks may still run in the background, and we don't
 	// want to block this function until they finish.
 	postRestoreTimeline := r.timer.Fork("postRestore")
-	go r.postRestore(l.k, postRestoreTimeline, r.timer, phase, postGuards.Release())
+	go r.postRestore(l.k, postRestoreTimeline, r.timer, postGuards.Release())
 	r.timer = nil
 
 	return nil
@@ -761,25 +746,13 @@ func (l *Loader) restoreNamespacePathsLocked(proc *execProcess, spec *specs.Spec
 	}
 }
 
-func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, timer *timing.Timer, phase *checkpointPost, unlock func()) (resultErr error) {
+func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, timer *timing.Timer, unlock func()) {
+	defer unlock()
 	defer timer.Log()
 	defer timeline.End()
 	timeline.Reached("scheduled")
-	l := r.cm.l
-	workDone := make(chan struct{})
-	defer func() {
-		select {
-		case <-workDone:
-			l.finishCheckpointPost(phase, resultErr)
-			unlock()
-		default:
-			go func() { <-workDone; l.finishCheckpointPost(phase, resultErr); unlock() }()
-		}
-	}()
 
 	fail := func(err error) {
-		resultErr = err
-		close(phase.cancel)
 		r.cm.onRestoreFailed(err)
 		log.Warningf("Killing the sandbox after restore failed: %v", err)
 		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
@@ -792,16 +765,8 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	pageLoadResult := make(chan error, 1)
 	work := timeline.Fork("work")
 	go func() {
-		defer close(workDone)
 		defer work.End()
-		workPlan := control.PreparePostWork(k)
-		finish, ok := l.beginCheckpointPost(phase, workPlan.NeedsRunning())
-		if !ok {
-			postRestoreResult <- fmt.Errorf("post-restore canceled")
-			return
-		}
-		defer finish()
-		postRestoreResult <- control.PostRestoreWithWork(k, work, workPlan)
+		postRestoreResult <- control.PostRestore(k, work)
 	}()
 	if r.asyncMFLoader == nil {
 		pageLoadResult <- nil
@@ -817,14 +782,14 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	case err := <-pageLoadResult:
 		if err != nil {
 			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
-			return resultErr
+			return
 		}
 		pageLoadResult = nil
 		postRestoreErr = <-postRestoreResult
 	}
 	if postRestoreErr != nil {
 		fail(fmt.Errorf("post restore work failed: %w", postRestoreErr))
-		return resultErr
+		return
 	}
 	timeline.Reached("post restore done")
 	// The saved count predates checkpoint completion. Increment it only
@@ -834,7 +799,7 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	if pageLoadResult != nil {
 		if err := <-pageLoadResult; err != nil {
 			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
-			return resultErr
+			return
 		}
 	}
 
@@ -849,7 +814,6 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	r.cm.onRestoreDone(s)
 	timeline.Reached("kernel notified")
 	log.Infof("Restore successful")
-	return nil
 }
 
 // Calculate the CPU time saved for restore.
@@ -963,208 +927,73 @@ func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealt
 }
 
 func (l *Loader) save(o *controlapi.SaveOpts) error {
-	unlock, err := l.admitCheckpoint(false /* guest */)
+	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
-		o.FilePayload.Close()
+		l.k.OnCheckpointAttempt(err)
+		if len(o.SplitFSCheckpointPaths) > 0 {
+			l.k.SignalAllFSSaveWaiters(err)
+		}
 		return err
 	}
-	return l.saveWithAdmission(o, unlock, false /* guest */, l.currentContainerGeneration())
-}
+	defer saveOpts.Close()
 
-func (l *Loader) saveWithAdmission(o *controlapi.SaveOpts, unlock func(), guest bool, generation uint64) (err error) {
-	defer o.FilePayload.Close()
-	handedOff := false
-	defer func() {
-		if !handedOff {
-			// Close duplicated request descriptors before publishing completion.
-			o.FilePayload.Close()
-			l.k.OnCheckpointAttempt(err)
-			if len(o.SplitFSCheckpointPaths) > 0 {
-				l.k.SignalAllFSSaveWaiters(err)
-			}
-			unlock()
-		}
-	}()
-	saveOpts, openOutputs, err := control.PrepareStateSaveOpts(o)
-	if err != nil {
-		return sentryapi.RejectCheckpointBeforeWrite(err)
-	}
-	closeOutputs := func(started bool) {
-		if !started {
-			if closeErr := saveOpts.AbortBeforeWrite(); closeErr != nil {
-				log.Warningf("Aborting rejected checkpoint outputs: %v", closeErr)
-			}
-		} else {
-			saveOpts.Close()
-		}
-		o.FilePayload.Close()
-	}
-	var beforeWrite func()
-	if guest {
-		beforeWrite = func() {
-			l.mu.Lock()
-			defer l.mu.Unlock()
-			for _, descriptor := range l.saveFDs {
-				_ = descriptor.Close()
-			}
-			l.saveFDs = nil
-		}
-	}
-	handedOff = true
-	return l.saveWithOptsAdmitted(saveOpts, &o.ExecOpts, unlock, checkpointOutputSetup{generation: generation, beforeOpen: beforeWrite, open: openOutputs, close: closeOutputs})
-}
-
-// admitCheckpoint never waits on a kernel lease from a guest task that a
-// concurrent restore may be trying to quiesce. Busy rejection consumes no FDs
-// and publishes no completion for the accepted attempt.
-func (l *Loader) admitCheckpoint(guest bool) (func(), error) {
-	if guest {
-		if !l.eventMu.TryRLock() {
-			return nil, linuxerr.EBUSY
-		}
-	} else {
-		l.eventMu.RLock()
-	}
-	if !l.checkpointMu.TryLock() {
-		l.eventMu.RUnlock()
-		if guest {
-			return nil, linuxerr.EBUSY
-		}
-		return nil, sentryapi.ErrCheckpointBusy
-	}
-	return func() { l.checkpointMu.Unlock(); l.eventMu.RUnlock() }, nil
+	return l.saveWithOpts(saveOpts, &o.ExecOpts)
 }
 
 // saveWithOpts saves the kernel with the given options.
-func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	unlock, err := l.admitCheckpoint(false /* guest */)
-	if err != nil {
-		return err
-	}
-	return l.saveWithOptsAdmitted(saveOpts, execOpts, unlock, checkpointOutputSetup{generation: l.currentContainerGeneration()})
-}
-
-// +checklocksexclude:l.mu
-func (l *Loader) currentContainerGeneration() uint64 {
+func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
+	l.eventMu.RLock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.containerGeneration
-}
-
-type checkpointOutputSetup struct {
-	generation uint64
-	beforeOpen func()
-	open       func() error
-	close      func(bool)
-}
-
-func (l *Loader) saveWithOptsAdmitted(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts, unlock func(), outputs checkpointOutputSetup) (err error) {
-	guards := cleanup.Make(unlock)
+	ready := l.state == started || l.state == restored
+	l.mu.Unlock()
+	if !ready {
+		l.eventMu.RUnlock()
+		return fmt.Errorf("cannot checkpoint a sandbox before its kernel starts")
+	}
+	l.checkpointMu.Lock()
+	guards := cleanup.Make(func() { l.checkpointMu.Unlock(); l.eventMu.RUnlock() })
 	defer guards.Clean()
 
-	prepared := false
-	var phase *checkpointPost
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
+		// This closure is required to capture the final value of err.
+		if err == nil && saveOpts.Resume {
+			postUnlock := guards.Release()
+			go func() { defer postUnlock(); l.postResume() }()
+		} else {
+			l.k.OnCheckpointAttempt(err)
+		}
 		if hasFSSave {
 			l.k.SignalAllFSSaveWaiters(err)
 		}
-		if prepared && (saveOpts.Resume || err != nil) {
-			// Transfer the attempt before another save can change its hooks.
-			unlock := guards.Release()
-			resultErr := err
-			go func() {
-				defer unlock()
-				l.postResumeLocked(phase, resultErr) // +checklocksforce: attempt transferred above.
-			}()
-		} else {
-			l.k.OnCheckpointAttempt(err)
-			if phase != nil {
-				// Checkpoint completion retains preparation errors; consuming
-				// an operator stop still succeeded.
-				l.finishCheckpointPost(phase, nil)
-			}
-		}
-	}()
-	started := false
-	// Registered after completion handling, so outputs are closed before a
-	// waiter is notified or the admission lease is released/transferred.
-	defer func() {
-		if outputs.close != nil {
-			outputs.close(started)
-		}
-	}()
-	defer func() {
-		if err != nil && !started {
-			err = sentryapi.RejectCheckpointBeforeWrite(err)
-		}
 	}()
 
-	l.mu.Lock()
-	if l.containerGeneration != outputs.generation {
-		l.mu.Unlock()
-		return sentryapi.ErrCheckpointMembershipChanged
+	// Validate device metadata before helpers put accelerators into their
+	// checkpoint state. Keep the existing device-inventory snapshot timing.
+	if saveOpts.Metadata == nil {
+		saveOpts.Metadata = make(map[string]string)
 	}
-	type participant struct {
-		cid     string
-		process *execProcess
-		tg      *kernel.ThreadGroup
+	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
+		return err
 	}
-	participants := make(map[string]participant, len(l.containerSpecs))
-	for name := range l.containerSpecs {
-		cid := l.containerIDs[name]
-		process := l.processes[execID{cid: cid}]
-		previous := participant{cid: cid, process: process}
-		if process != nil {
-			previous.tg = process.tg
-		}
-		participants[name] = previous
+	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
+		return err
 	}
-	l.mu.Unlock()
-	membershipChanged := func() bool {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		if l.containerGeneration != outputs.generation || len(l.containerSpecs) != len(participants) {
-			return true
-		}
-		for name := range l.containerSpecs {
-			cid := l.containerIDs[name]
-			process := l.processes[execID{cid: cid}]
-			if previous, ok := participants[name]; !ok || previous.cid != cid || previous.process != process || (process != nil && previous.tg != process.tg) {
-				return true
-			}
-		}
-		return false
+
+	// Helpers may start or remove containers. Freeze the final participant
+	// set only after preparation, then capture its metadata and CPU state.
+	if err := control.PreSave(l.k, saveOpts, execOpts); err != nil {
+		return err
 	}
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+
 	hostFS, err := l.hostFSAccessForSave()
 	if err != nil {
 		return err
 	}
 
-	// Publish before helpers can suspend an operator stop. A concurrent
-	// Resume must observe this already accepted attempt.
-	phase = l.newCheckpointPost()
-	// Helpers may wait or be canceled by destroy. They do not hold the
-	// snapshot/lifecycle mutex; participants are revalidated before serialization.
-	prepErr := l.prepareSave(saveOpts, execOpts)
-	// PreSave unwinds its own successful phases on error.
-	prepared = prepErr == nil
-	l.saveMu.Lock()
-	defer l.saveMu.Unlock()
-	if membershipChanged() {
-		if prepErr == nil {
-			return sentryapi.ErrCheckpointMembershipChanged
-		}
-		return errors.Join(sentryapi.ErrCheckpointMembershipChanged, prepErr)
-	}
-	if prepErr != nil {
-		return prepErr
-	}
-	containerSpecs := l.GetContainerSpecs()
-	if saveOpts.Metadata == nil {
-		saveOpts.Metadata = make(map[string]string)
-	}
-	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(len(containerSpecs))
+	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
 
 	// Save runsc version.
 	saveOpts.Metadata[VersionKey] = version.Version()
@@ -1179,7 +1008,7 @@ func (l *Loader) saveWithOptsAdmitted(saveOpts *state.SaveOpts, execOpts *contro
 	saveOpts.Metadata[sentryapi.CPUFeaturesKey] = strings.Join(l.k.FeatureSet().FeatureNames(), ",")
 
 	// Save container specs.
-	specsStr, err := specutils.ConvertSpecsToString(containerSpecs)
+	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())
 	if err != nil {
 		return err
 	}
@@ -1188,174 +1017,18 @@ func (l *Loader) saveWithOptsAdmitted(saveOpts *state.SaveOpts, execOpts *contro
 	// Save start time of the runsc process.
 	saveOpts.StartTime = starttime.Get()
 
-	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
-		return err
-	}
-	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
-		return err
-	}
-
-	if err := statefile.ValidateMetadataKeys(saveOpts.Metadata); err != nil {
-		return err
-	}
-	// Accepted one-shot I/O starts after cohort validation. Remote output
-	// setup may block; retain admission but allow stats and teardown to progress.
-	if outputs.beforeOpen != nil {
-		outputs.beforeOpen()
-	}
-	if outputs.open != nil {
-		openErr := l.openCheckpointOutputs(outputs.open)
-		if membershipChanged() {
-			return errors.Join(sentryapi.ErrCheckpointMembershipChanged, openErr)
-		}
-		if openErr != nil {
-			return openErr
-		}
-	}
-	started = true
 	defer l.stopIfKilled()
 	return saveOpts.Save(l.k.SupervisorContext(), l.k, l.watchdog)
 }
 
-// openCheckpointOutputs releases the lifecycle guard during remote setup.
-// Admission remains held, and the cohort must be revalidated before writing.
-//
-// +checklocks:l.saveMu
-func (l *Loader) openCheckpointOutputs(open func() error) error {
-	l.saveMu.Unlock()
-	defer l.saveMu.Lock()
-	return open()
-}
-
-// operatorPause owns one explicit RPC stop, even while preparation temporarily
-// suspends it. A concurrent Resume consumes that lease instead of another stop.
-type operatorPause struct {
-	active, suspended bool
-}
-
-type checkpointPost struct {
-	done, cancel chan struct{}
-	// err is published by closing done.
-	err error
-}
-
-// +checklocks:l.pauseMu
-func (l *Loader) pauseChangedLocked() chan struct{} {
-	if l.pauseChanged == nil {
-		l.pauseChanged = make(chan struct{})
+// postResume runs post-resume work and then completes the checkpoint attempt.
+func (l *Loader) postResume() {
+	err := control.PostResume(l.k, nil)
+	l.k.OnCheckpointAttempt(err)
+	if err != nil {
+		log.Warningf("Killing the sandbox after post resume work failed: %v", err)
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 	}
-	return l.pauseChanged
-}
-
-// +checklocks:l.pauseMu
-func (l *Loader) notifyPauseChangedLocked() {
-	if l.pauseChanged != nil {
-		close(l.pauseChanged)
-	}
-	l.pauseChanged = make(chan struct{})
-}
-
-func (l *Loader) newCheckpointPost() *checkpointPost {
-	l.pauseMu.Lock()
-	defer l.pauseMu.Unlock()
-	phase := &checkpointPost{done: make(chan struct{}), cancel: make(chan struct{})}
-	l.pendingPost = phase
-	return phase
-}
-
-func (l *Loader) finishCheckpointPost(phase *checkpointPost, err error) {
-	l.pauseMu.Lock()
-	defer l.pauseMu.Unlock()
-	phase.err = err
-	if l.pendingPost == phase {
-		l.pendingPost = nil
-	}
-	close(phase.done)
-}
-
-func (l *Loader) beginCheckpointPost(phase *checkpointPost, needsRunning bool) (func(), bool) {
-	if !needsRunning {
-		return func() {}, true
-	}
-	l.pauseMu.Lock()
-	defer l.pauseMu.Unlock()
-	for len(l.operatorPauses) != 0 {
-		changed := l.pauseChangedLocked()
-		l.pauseMu.Unlock()
-		select {
-		case <-changed:
-		case <-phase.cancel:
-			l.pauseMu.Lock()
-			return nil, false
-		}
-		l.pauseMu.Lock()
-	}
-	select {
-	case <-phase.cancel:
-		return nil, false
-	default:
-		l.checkpointHelpersActive = true
-		return l.finishCheckpointHelpers, true
-	}
-}
-
-func (l *Loader) finishCheckpointHelpers() {
-	l.pauseMu.Lock()
-	l.checkpointHelpersActive = false
-	l.pauseMu.Unlock()
-}
-
-func (l *Loader) prepareSave(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	return control.PreSave(l.k, saveOpts, execOpts, l.unpauseForCheckpointHelpers)
-}
-
-func (l *Loader) unpauseForCheckpointHelpers() (func(), error) {
-	l.pauseMu.Lock()
-	defer l.pauseMu.Unlock()
-	if len(l.operatorPauses) > 1 {
-		return nil, fmt.Errorf("kernel is double paused before checkpoint")
-	}
-	l.checkpointHelpersActive = true
-	var stop *operatorPause
-	if len(l.operatorPauses) != 0 {
-		stop = l.operatorPauses[0]
-		stop.suspended = true
-		l.k.Unpause()
-	}
-	return func() {
-		l.pauseMu.Lock()
-		defer l.pauseMu.Unlock()
-		if stop != nil && stop.active {
-			l.k.Pause()
-			stop.suspended = false
-		}
-		l.checkpointHelpersActive = false
-	}, nil
-}
-
-// +checklocks:l.eventMu
-// +checklocks:l.checkpointMu
-func (l *Loader) postResumeLocked(phase *checkpointPost, resultErr error) {
-	var postErr error
-	work := control.PreparePostWork(l.k)
-	if finish, ok := l.beginCheckpointPost(phase, work.NeedsRunning()); ok {
-		postErr = control.PostResumeWithWork(l.k, nil, work)
-		finish()
-		if postErr != nil {
-			log.Warningf("Killing the sandbox after post resume work failed: %v", postErr)
-			l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
-			l.stopIfKilled()
-			if resultErr == nil {
-				resultErr = postErr
-			} else {
-				resultErr = fmt.Errorf("%v; post resume: %w", resultErr, postErr)
-			}
-		}
-	}
-	l.k.OnCheckpointAttempt(resultErr)
-	// The checkpoint caller already received any snapshot error. Resume
-	// reports only post work, after it has consumed the operator stop.
-	l.finishCheckpointPost(phase, postErr)
 }
 
 func procFiles(conf *config.Config) []string {

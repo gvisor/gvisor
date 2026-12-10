@@ -2140,16 +2140,6 @@ func (k *Kernel) HasNonExitingContainerTasks(cid string) bool {
 // SendContainerSignal sends the given signal to all processes inside the
 // namespace that match the given container ID.
 func (k *Kernel) SendContainerSignal(cid string, info *linux.SignalInfo) error {
-	return k.sendContainerSignal(cid, info, false)
-}
-
-// KillContainerTasks records deliberate cleanup only when its SIGKILL first
-// commits a still-running group to exit. Prior exit causes remain intact.
-func (k *Kernel) KillContainerTasks(cid string) error {
-	return k.sendContainerSignal(cid, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}, true)
-}
-
-func (k *Kernel) sendContainerSignal(cid string, info *linux.SignalInfo, teardown bool) error {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 	k.tasks.mu.RLock()
@@ -2159,12 +2149,9 @@ func (k *Kernel) sendContainerSignal(cid string, info *linux.SignalInfo, teardow
 	for tg := range k.tasks.Root.tgids {
 		if tg.leader.ContainerID() == cid {
 			tg.signalHandlers.mu.Lock()
-			firstExit := teardown && !tg.exiting && tg.anyNonExitingTaskLocked() != nil
 			infoCopy := *info
 			if err := tg.leader.sendForcedSignalLocked(&infoCopy, true /*group*/); err != nil {
 				lastErr = err
-			} else if firstExit && tg.exiting && tg.exitStatus == linux.WaitStatusTerminationSignal(linux.SIGKILL) {
-				tg.killedByContainerTeardown = true
 			}
 			tg.signalHandlers.mu.Unlock()
 		}
@@ -2860,10 +2847,13 @@ func (k *Kernel) RegisterContainerName(cid, containerName string) {
 	defer k.extMu.Unlock()
 	k.containerNames[cid] = containerName
 	k.containerCPUMu.Lock()
-	k.registerContainerCPUOwnerLocked(cid)
-	// A Created owner retains its identity when its first task starts, but
-	// a host observation taken before that transition must be retried.
-	k.containerCPU.generation++
+	if k.containerCPU.owners[cid] == nil {
+		k.registerContainerCPUOwnerLocked(cid)
+	} else {
+		// A Created owner retains its identity when its first task starts, but
+		// a host observation taken before that transition must be retried.
+		k.containerCPU.generation++
+	}
 	k.containerCPUMu.Unlock()
 }
 
@@ -2872,12 +2862,7 @@ func (k *Kernel) RegisterContainerName(cid, containerName string) {
 func (k *Kernel) RegisterContainerCgroup(cid string) error {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
-	if k.containerCgroupOwners == nil {
-		k.containerCgroupOwners = make(map[string]string, len(k.containerCgroupIDs))
-		for owner, id := range k.containerCgroupIDs {
-			k.containerCgroupOwners[id] = owner
-		}
-	}
+	k.initContainerCgroupOwnersLocked()
 	if owner, ok := k.containerCgroupOwners[cid]; ok && owner != cid {
 		return fmt.Errorf("guest cgroup %q belongs to container %q", cid, owner)
 	}
@@ -2890,6 +2875,32 @@ func (k *Kernel) RegisterContainerCgroup(cid string) error {
 	k.containerCgroupIDs[cid] = cid
 	k.containerCgroupOwners[cid] = cid
 	return nil
+}
+
+// +checklocks:k.extMu
+func (k *Kernel) initContainerCgroupOwnersLocked() {
+	if k.containerCgroupOwners == nil {
+		k.containerCgroupOwners = make(map[string]string, len(k.containerCgroupIDs))
+		for owner, id := range k.containerCgroupIDs {
+			k.containerCgroupOwners[id] = owner
+		}
+	}
+}
+
+// ContainerCgroupIDForExec returns the saved physical ID or an unreserved
+// candidate for a guest-created group. Unmapped groups still require owner
+// evidence. An empty ID means that another container reserves the candidate.
+func (k *Kernel) ContainerCgroupIDForExec(cid string) (id string, mapped bool) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	if id, ok := k.containerCgroupIDs[cid]; ok {
+		return id, true
+	}
+	k.initContainerCgroupOwnersLocked()
+	if _, reserved := k.containerCgroupOwners[cid]; reserved {
+		return "", false
+	}
+	return cid, false
 }
 
 // ContainerCgroupID resolves the guest directory preserved across restores.
@@ -2930,12 +2941,6 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) error {
 			k.retireContainerCPULocked(id)
 		}
 	}
-	for id := range k.containerCPU.lifetime {
-		name, known := k.containerNames[id]
-		if _, present := containerIDs[name]; !known || !present {
-			k.retireContainerCPULocked(id)
-		}
-	}
 	for id := range k.containerCPU.allocated {
 		name, known := k.containerNames[id]
 		if _, present := containerIDs[name]; !known || !present {
@@ -2950,7 +2955,6 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) error {
 	}
 	k.containerCPU.owners = newOwners
 	k.containerCPU.generation++
-	k.containerCPU.lifetime = remapContainerCPUValues(k.containerCPU.lifetime, k.containerNames, containerIDs)
 	k.containerCPU.guestPrev = remapContainerCPUValues(k.containerCPU.guestPrev, k.containerNames, containerIDs)
 	k.containerCPU.allocated = remapContainerCPUValues(k.containerCPU.allocated, k.containerNames, containerIDs)
 	k.containerCPUMu.Unlock()

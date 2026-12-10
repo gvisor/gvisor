@@ -49,9 +49,9 @@ type tpuTaskInfo struct {
 	rspReadFd  int32
 }
 
-func preSaveTPU(k *kernel.Kernel, tpuTasks []*tpuTaskInfo) error {
+func preSaveTPU(k *kernel.Kernel) error {
+	tpuTasks := findTPUTasks(k)
 	if len(tpuTasks) == 0 {
-		k.AddStateToCheckpoint(tpuTasksStateKey, []*kernel.Task(nil))
 		return nil
 	}
 
@@ -59,16 +59,22 @@ func preSaveTPU(k *kernel.Kernel, tpuTasks []*tpuTaskInfo) error {
 	for _, info := range tpuTasks {
 		tasks = append(tasks, info.task)
 	}
-	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tpuTasks, false /* allowRetired */, func() { k.AddStateToCheckpoint(tpuTasksStateKey, tasks) }); err != nil {
+	k.AddStateToCheckpoint(tpuTasksStateKey, tasks)
+
+	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tpuTasks); err != nil {
 		return fmt.Errorf("TPU checkpoint failed: %w", err)
 	}
 	return nil
 }
 
-func prepareTPUPost(k *kernel.Kernel, preparedOnly bool) ([]*tpuTaskInfo, bool) {
-	tpuTasksVal, stored := k.PeekCheckpointState(tpuTasksStateKey)
+func postRestoreTPU(k *kernel.Kernel) error {
+	return postResumeTPU(k)
+}
+
+func postResumeTPU(k *kernel.Kernel) error {
+	tpuTasksVal := k.PopCheckpointState(tpuTasksStateKey)
 	var tpuTasks []*tpuTaskInfo
-	if stored {
+	if tpuTasksVal != nil {
 		tasks := tpuTasksVal.([]*kernel.Task)
 		for _, t := range tasks {
 			hexFd, ok := strings.CutPrefix(t.Name(), tpuThreadNamePrefix)
@@ -83,26 +89,15 @@ func prepareTPUPost(k *kernel.Kernel, preparedOnly bool) ([]*tpuTaskInfo, bool) 
 			}
 			tpuTasks = append(tpuTasks, info)
 		}
-	} else if !preparedOnly {
+	} else {
 		tpuTasks = findTPUTasks(k)
 	}
 
-	return tpuTasks, stored
-}
-
-func resumeTPU(k *kernel.Kernel, preparedOnly bool) error {
-	tasks, stored := prepareTPUPost(k, preparedOnly)
-	return (&PostWork{tpuTasks: tasks, tpuStored: stored}).resumeTPU(k)
-}
-
-func (w *PostWork) resumeTPU(k *kernel.Kernel) error {
-	if w.tpuStored {
-		k.PopCheckpointState(tpuTasksStateKey)
-	}
-	if len(w.tpuTasks) == 0 {
+	if len(tpuTasks) == 0 {
 		return nil
 	}
-	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_RESTORE, w.tpuTasks, true /* allowRetired */, nil); err != nil {
+
+	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_RESTORE, tpuTasks); err != nil {
 		return fmt.Errorf("TPU restore failed: %w", err)
 	}
 	return nil
@@ -146,7 +141,7 @@ func findTPUTasks(k *kernel.Kernel) []*tpuTaskInfo {
 	return infos
 }
 
-func controlTPUTasks(k *kernel.Kernel, action tpu_pb.ControlAction, tpuTasks []*tpuTaskInfo, allowRetired bool, beforeLaunch func()) error {
+func controlTPUTasks(k *kernel.Kernel, action tpu_pb.ControlAction, tpuTasks []*tpuTaskInfo) error {
 	sctx := k.SupervisorContext()
 	if len(tpuTasks) == 0 {
 		return nil
@@ -158,76 +153,36 @@ func controlTPUTasks(k *kernel.Kernel, action tpu_pb.ControlAction, tpuTasks []*
 	var errs []error
 	var errsMu sync.Mutex
 
-	type request struct {
-		info     *tpuTaskInfo
-		req, rsp *vfs.FileDescription
-	}
-	requests := make([]request, 0, len(tpuTasks))
-	defer func() {
-		for _, req := range requests {
-			req.req.DecRef(sctx)
-			req.rsp.DecRef(sctx)
-		}
-	}()
-	// Pin all streams before sending any action. Validation failure cannot
-	// leave checkpoint workers racing recovery on the same TPU stream.
 	for _, info := range tpuTasks {
 		t := info.task
-		tid := t.ThreadID()
-		if allowRetired && tpuTaskRetired(k, t) {
-			continue
+		fdTable := t.FDTable()
+		if fdTable == nil {
+			return fmt.Errorf("task %d has no FD table", t.ThreadID())
 		}
-		var reqFile, rspFile *vfs.FileDescription
-		var pinErr error
-		t.WithMuLocked(func(t *kernel.Task) {
-			fdTable := t.FDTable()
-			if fdTable == nil {
-				pinErr = fmt.Errorf("task %d has no FD table", tid)
-				return
-			}
-			reqFile, _ = fdTable.Get(info.reqWriteFd)
-			if reqFile == nil {
-				pinErr = fmt.Errorf("failed to get reqWriteFd %d for task %d", info.reqWriteFd, tid)
-				return
-			}
-			rspFile, _ = fdTable.Get(info.rspReadFd)
-			if rspFile == nil {
-				pinErr = fmt.Errorf("failed to get rspReadFd %d for task %d", info.rspReadFd, tid)
-			}
-		})
-		if pinErr != nil {
-			if reqFile != nil {
-				reqFile.DecRef(sctx)
-			}
-			if allowRetired && tpuTaskRetired(k, t) {
-				continue
-			}
-			return pinErr
-		}
-		requests = append(requests, request{info: info, req: reqFile, rsp: rspFile})
-	}
 
-	if beforeLaunch != nil {
-		beforeLaunch()
-	}
-	for _, req := range requests {
+		reqFile, _ := fdTable.Get(info.reqWriteFd)
+		if reqFile == nil {
+			return fmt.Errorf("failed to get reqWriteFd %d for task %d", info.reqWriteFd, t.ThreadID())
+		}
+
+		rspFile, _ := fdTable.Get(info.rspReadFd)
+		if rspFile == nil {
+			reqFile.DecRef(sctx)
+			return fmt.Errorf("failed to get rspReadFd %d for task %d", info.rspReadFd, t.ThreadID())
+		}
+
 		wg.Add(1)
-		go func(req request) {
+		go func(info *tpuTaskInfo, reqFile, rspFile *vfs.FileDescription) {
 			defer wg.Done()
-			if allowRetired && tpuTaskRetired(k, req.info.task) {
-				return
-			}
-			if err := controlTPUTask(sctx, req.info, action, req.req, req.rsp); err != nil {
-				// Only stream closure caused by deliberate task teardown is a
-				// cancellation. Preserve protocol errors and independent timeouts.
-				if allowRetired && (errors.Is(err, io.EOF) || errors.Is(err, linuxerr.EPIPE)) && req.info.task.ThreadGroup().KilledByContainerTeardown() {
-					return
-				}
+			defer reqFile.DecRef(sctx)
+			defer rspFile.DecRef(sctx)
+
+			if err := controlTPUTask(sctx, info, action, reqFile, rspFile); err != nil {
 				errsMu.Lock()
 				errs = append(errs, err)
 				errsMu.Unlock()
 			}
-		}(req)
+		}(info, reqFile, rspFile)
 	}
 
 	wg.Wait()
@@ -236,11 +191,6 @@ func controlTPUTasks(k *kernel.Kernel, action tpu_pb.ControlAction, tpuTasks []*
 		return errors.Join(errs...)
 	}
 	return nil
-}
-
-func tpuTaskRetired(k *kernel.Kernel, t *kernel.Task) bool {
-	owner, err := k.ContainerCPUOwner(t.ContainerID())
-	return err != nil || owner != t.ContainerCPUOwner()
 }
 
 func controlTPUTask(sctx context.Context, info *tpuTaskInfo, action tpu_pb.ControlAction, reqFile, rspFile *vfs.FileDescription) error {

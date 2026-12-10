@@ -15,10 +15,7 @@
 package sentryapi
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"strings"
 	gtime "time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -88,91 +85,11 @@ type StartArgs struct {
 // associated resources in the sandbox.
 const ContMgrDestroySubcontainer = "containerManager.DestroySubcontainer"
 
-// ContMgrDestroySubcontainerV2 preserves client metadata on retryable rejection.
-const ContMgrDestroySubcontainerV2 = "containerManager.DestroySubcontainerV2"
-
-// DestroySubcontainerResult reports a rejection before any resource is removed.
-type DestroySubcontainerResult struct {
-	ResumeRequired bool
-}
-
 // ContMgrExecuteAsync executes a command in a container.
 const ContMgrExecuteAsync = "containerManager.ExecuteAsync"
 
-// ErrCheckpointBusy is a pre-write admission rejection. Clients can remove
-// only the local output files newly created for this rejected request.
-var ErrCheckpointBusy = errors.New("checkpoint or post phase is in progress; resume if paused, then retry checkpoint")
-
-// ErrCheckpointMembershipChanged rejects a prepared attempt before snapshot
-// output is written. Clients can remove only newly created local output files.
-var ErrCheckpointMembershipChanged = errors.New("container membership changed during checkpoint preparation; retry checkpoint")
-
-// ErrCheckpointRejectedBeforeWrite identifies failure before serialization. The
-// original failure is retained, and clients may remove their unused local outputs.
-var ErrCheckpointRejectedBeforeWrite = errors.New("checkpoint rejected before writing")
-
-type checkpointRejectionDetail struct {
-	Reason            *string `json:"reason"`
-	MembershipChanged bool    `json:"membership_changed,omitempty"`
-}
-
-type checkpointBeforeWriteError struct {
-	cause             error
-	membershipChanged bool
-	wire              bool
-}
-
-func (e *checkpointBeforeWriteError) Error() string {
-	if !e.wire {
-		return ErrCheckpointRejectedBeforeWrite.Error() + ": " + e.cause.Error()
-	}
-	reason := e.cause.Error()
-	// JSON can expand each byte sixfold. Keep the complete envelope below
-	// urpc's 16 KiB returned-error limit, retaining both diagnostic ends.
-	if len(reason) > 2048 {
-		reason = strings.ToValidUTF8(reason[:1024], "") + " ... [truncated] ... " + strings.ToValidUTF8(reason[len(reason)-1024:], "")
-	}
-	data, _ := json.Marshal(checkpointRejectionDetail{Reason: &reason, MembershipChanged: e.membershipChanged})
-	return ErrCheckpointRejectedBeforeWrite.Error() + ": " + string(data)
-}
-
-func (e *checkpointBeforeWriteError) Unwrap() error { return e.cause }
-
-func (e *checkpointBeforeWriteError) Is(target error) bool {
-	return target == ErrCheckpointRejectedBeforeWrite || (e.membershipChanged && target == ErrCheckpointMembershipChanged)
-}
-
-// RejectCheckpointBeforeWrite marks an error only at a known pre-serialization
-// boundary. The outer envelope preserves the cause across the string-only RPC.
-func RejectCheckpointBeforeWrite(err error) error {
-	if err == nil || err == ErrCheckpointBusy {
-		return err
-	}
-	if existing, ok := err.(*checkpointBeforeWriteError); ok && existing.wire {
-		return err
-	}
-	return &checkpointBeforeWriteError{cause: err, membershipChanged: errors.Is(err, ErrCheckpointMembershipChanged), wire: true}
-}
-
-// ParseCheckpointRejection accepts only the complete outer envelope emitted at
-// the pre-write boundary. A write-phase error containing it is not a rejection.
-func ParseCheckpointRejection(message string) error {
-	payload, ok := strings.CutPrefix(message, ErrCheckpointRejectedBeforeWrite.Error()+": ")
-	if !ok {
-		return nil
-	}
-	var detail checkpointRejectionDetail
-	if err := json.Unmarshal([]byte(payload), &detail); err != nil || detail.Reason == nil {
-		return nil
-	}
-	return &checkpointBeforeWriteError{cause: errors.New(*detail.Reason), membershipChanged: detail.MembershipChanged}
-}
-
 // ContMgrCheckpoint checkpoints a container.
 const ContMgrCheckpoint = "containerManager.Checkpoint"
-
-// ContMgrCheckpointV2 also retains a donated host lease until snapshot work ends.
-const ContMgrCheckpointV2 = "containerManager.CheckpointV2"
 
 // ContMgrPortForward starts port forwarding with the sandbox.
 const ContMgrPortForward = "containerManager.PortForward"

@@ -420,7 +420,7 @@ type fsCheckpointFile struct {
 	k     *kernel.Kernel
 	inode *fsCheckpointInode
 
-	state       atomicbitops.Uint32 `state:"nosave"` // fsSaveStarted may return to fsSaveUnstarted on admission rejection
+	state       atomicbitops.Uint32 `state:"nosave"` // monotonically increasing
 	q           waiter.Queue
 	result      string `state:"nosave"` // immutable once state becomes fsSaveFinished
 	resultSaved string
@@ -488,11 +488,11 @@ func (f *fsCheckpointFile) Write(ctx context.Context, src usermem.IOSequence, op
 	if saver == nil {
 		f.result = "error\n"
 		f.state.Store(fsSaveFinished)
-		f.q.Notify(waiter.ReadableEvents)
 		return 0, linuxerr.ENXIO // consistent with runsc/boot.Loader.SaveAsync
 	}
-	if err := saver.FSSaveAsync(func(err error) {
-		if err != nil {
+	log.Infof("Filesystem checkpoint saving triggered by user")
+	go func() {
+		if err := saver.FSSave(); err != nil {
 			log.Warningf("Filesystem checkpoint saving failed: %v", err)
 			f.result = "error\n"
 		} else {
@@ -501,13 +501,7 @@ func (f *fsCheckpointFile) Write(ctx context.Context, src usermem.IOSequence, op
 		}
 		f.state.Store(fsSaveFinished)
 		f.q.Notify(waiter.ReadableEvents)
-	}); err != nil {
-		f.state.Store(fsSaveUnstarted)
-		// A poll waiter may have observed the transient started state.
-		f.q.Notify(waiter.WritableEvents)
-		return 0, err
-	}
-	log.Infof("Filesystem checkpoint saving triggered by user")
+	}()
 	return int64(n), nil
 }
 

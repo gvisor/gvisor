@@ -83,7 +83,7 @@ runsc create --fs-restore-image-path=<path> <container ID>
 gVisor also lets the workload *inside* the sandbox trigger filesystem
 checkpoints, without any external call to `runsc`.
 
-This functionality is configured entirely through OCI runtime spec
+This functionality is configured through OCI runtime spec
 **annotations** and is exposed to the workload through files under
 `/proc/gvisor/`.
 
@@ -116,31 +116,20 @@ Annotation                                | Description                         
 `dev.gvisor.internal.fscheckpoint.path`   | Directory where filesystem checkpoint files are written. Required to enable.                                | (required)
 `dev.gvisor.internal.fscheckpoint.enable` | Per-container; creates a writable `/proc/gvisor/fscheckpoint` so the workload can trigger an FS checkpoint. | `false`
 `dev.gvisor.internal.fscheckpoint.resume` | Keep the sandbox running after the filesystem checkpoint (analogous to `--leave-running`).                  | `false`
-`dev.gvisor.internal.fscheckpoint.direct` | Use `O_DIRECT` for filesystem checkpoint I/O.                                                               | `false`
+`dev.gvisor.internal.fscheckpoint.direct` | Use `O_DIRECT` for filesystem checkpoint I/O. Needs the `--checkpointable=directio` runsc flag.             | `false`
 `dev.gvisor.internal.fscheckpoint.paths`  | Comma-separated list of paths inside the containers to snapshot. Format: `[container_id:]path`.             | `/` (all containers)
 
 ### Triggering and waiting via `/proc/gvisor/fscheckpoint`
 
-To trigger a filesystem checkpoint, write `1` to `/proc/gvisor/fscheckpoint`.
-If the write succeeds, read the same open file to wait for completion. The read
-returns `resume` on success or `error` on failure.
+To trigger a filesystem checkpoint, write `1` to `/proc/gvisor/fscheckpoint` and
+read it back; the read blocks until the operation finishes and returns `resume`
+on success or `error` on failure.
 
-If another checkpoint or restore holds checkpoint admission, the write fails
-immediately with `EBUSY`, preserves the configured output descriptors, and does
-not publish a result to read. Retry the write on the same open file after the
-other operation finishes. Each open file accepts at most one checkpoint;
-further writes after acceptance fail with `EBUSY`.
-
-Local output descriptors are consumed once all outputs are prepared. A checkpoint
-Gofer socket is consumed when its one-shot client takes ownership. Earlier
-preparation errors preserve the descriptors for another attempt; later failures
-cannot reuse them. A request through a newly opened file without configured
-descriptors is accepted but completes with `error`.
+Triggering a second save by writing to the same file will fail with `ENXIO`.
 
 ```bash
 # Open FD 3, trigger a fs checkpoint, then read the outcome.
 exec 3<>/proc/gvisor/fscheckpoint
-if echo 1 >&3; then
-  cat <&3   # wait only after an accepted write; prints "resume" on success
-fi
+echo 1 >&3
+cat <&3   # blocks until resume completes, prints "resume" on success
 ```

@@ -331,17 +331,12 @@ func (k *Kernel) runCPUClockTicker() {
 			}
 		}
 		k.containerCPUMu.Unlock()
-		numPreemptTasks := 0
 		for i, t := range incTasks[:numChargedTasks] {
 			state := chargedStates[i]
 			t.accountPhysicalCPU(state)
 			if state == TaskGoroutineRunningApp && preempt {
-				incTasks[numPreemptTasks] = t
-				numPreemptTasks++
+				t.p.Preempt()
 			}
-		}
-		for _, t := range incTasks[:numPreemptTasks] {
-			t.p.Preempt()
 		}
 		if userTickInc != 0 {
 			k.userCPUClock.Add(userTickInc * linux.ClockTick.Nanoseconds())
@@ -566,8 +561,8 @@ func (t *Task) SetNumaPolicy(policy linux.NumaPolicy, nodeMask uint64) {
 	t.numaNodeMask = nodeMask
 }
 
-// accountTaskCPU fixes eligibility and logical charge before physical clocks
-// advance. A stale ticker task cannot recreate a retired owner.
+// accountTaskCPU fixes running-task eligibility and logical charge before
+// physical clocks advance. Retired owners cannot charge a replacement.
 // +checklocks:k.containerCPUMu
 func (k *Kernel) accountTaskCPU(t *Task, state TaskGoroutineState) bool {
 	if state != TaskGoroutineRunningApp && state != TaskGoroutineRunningSys {

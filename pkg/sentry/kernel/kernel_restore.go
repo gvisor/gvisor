@@ -33,10 +33,7 @@ import (
 // Saver is an interface for saving the kernel.
 type Saver interface {
 	SaveAsync() error
-	// FSSaveAsync admits a filesystem checkpoint without blocking the calling
-	// task. On success, done is called once asynchronously after saving and
-	// output cleanup. On rejection, done is not called.
-	FSSaveAsync(done func(error)) error
+	FSSave() error
 }
 
 // CheckpointGeneration describes the latest checkpoint attempt or restore.
@@ -62,28 +59,6 @@ func (k *Kernel) AddStateToCheckpoint(key, v any) {
 		k.additionalCheckpointState = make(map[any]any)
 	}
 	k.additionalCheckpointState[key] = v
-}
-
-// PeekCheckpointState borrows an immutable prepared value without consuming it.
-//
-// +checklocksexclude:k.checkpointMu
-// +checklocksexclude:k.CheckpointWait.mu
-func (k *Kernel) PeekCheckpointState(key any) (any, bool) {
-	k.checkpointMu.Lock()
-	defer k.checkpointMu.Unlock()
-	v, ok := k.additionalCheckpointState[key]
-	return v, ok
-}
-
-// HasCheckpointState checks whether a prepared phase has saved cleanup work.
-//
-// +checklocksexclude:k.checkpointMu
-// +checklocksexclude:k.CheckpointWait.mu
-func (k *Kernel) HasCheckpointState(key any) bool {
-	k.checkpointMu.Lock()
-	defer k.checkpointMu.Unlock()
-	_, ok := k.additionalCheckpointState[key]
-	return ok
 }
 
 // PopCheckpointState pops a key-value pair from the additional checkpoint

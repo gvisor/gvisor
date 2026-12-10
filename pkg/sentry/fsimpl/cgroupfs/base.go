@@ -156,6 +156,11 @@ type cgroupInode struct {
 	// id is the id of this cgroup.
 	id uint32
 
+	// creator pins a guest-created directory to its logical incarnation even
+	// when it is empty or the runtime CID changes. Nil for runtime creation.
+	// Immutable.
+	creator *kernel.ContainerCPUOwner
+
 	// controllers is the set of controllers for this cgroup. This is used to
 	// store controller-specific state per cgroup. The set of controllers should
 	// match the controllers for this hierarchy as tracked by the filesystem
@@ -179,6 +184,11 @@ func (fs *filesystem) newCgroupInode(ctx context.Context, creds *auth.Credential
 		controllers: make(map[kernel.CgroupControllerType]controller),
 	}
 	c.dir.cgi = c
+	if parent != nil {
+		if t := kernel.TaskFromContext(ctx); t != nil {
+			c.creator = t.ContainerCPUOwner()
+		}
+	}
 
 	k := kernel.KernelFromContext(ctx)
 	r := k.CgroupRegistry()
@@ -232,6 +242,24 @@ func (c *cgroupInode) Name() string {
 // Controllers implements kernel.CgroupImpl.Controllers.
 func (c *cgroupInode) Controllers() []kernel.CgroupController {
 	return c.fs.kcontrollers
+}
+
+// HasContainerCPUOwner implements kernel.CgroupImpl.HasContainerCPUOwner.
+func (c *cgroupInode) HasContainerCPUOwner(owner *kernel.ContainerCPUOwner) bool {
+	if owner == nil {
+		return false
+	}
+	if c.creator == owner {
+		return true
+	}
+	c.fs.tasksMu.RLock()
+	defer c.fs.tasksMu.RUnlock()
+	for t := range c.ts {
+		if t.ContainerCPUOwner() == owner && t.ExitState() == kernel.TaskExitNone {
+			return true
+		}
+	}
+	return false
 }
 
 // tasks returns a snapshot of the tasks inside the cgroup.

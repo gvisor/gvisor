@@ -77,6 +77,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack" // Top-level inet provider.
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
 	_ "gvisor.dev/gvisor/pkg/sentry/socket/unix"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/uniqueid"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -283,27 +284,12 @@ type Loader struct {
 	// replacement during restore. It is acquired before saveMu and mu.
 	eventMu sync.CrossGoroutineRWMutex
 
-	// checkpointMu preserves attempt configuration through pre-save, snapshot
-	// and asynchronous post work. Event and destroy never acquire it.
+	// checkpointMu serializes checkpoint attempts through post-save work.
 	checkpointMu sync.CrossGoroutineMutex
 
-	// pauseMu protects operator stop ownership and the pending post phase.
-	// It is never held while a checkpoint helper runs.
-	pauseMu sync.Mutex
-	// +checklocks:pauseMu
-	operatorPauses []*operatorPause
-	// +checklocks:pauseMu
-	pauseChanged chan struct{}
-	// +checklocks:pauseMu
-	pendingPost *checkpointPost
-	// +checklocks:pauseMu
-	activeDestroys int
-	// +checklocks:pauseMu
-	checkpointHelpersActive bool
-
-	// saveMu protects the actual metadata/kernel snapshot and CPU/lifecycle
-	// mutation. It is not held while waiting for checkpoint helpers.
-	// Lock order: eventMu, checkpointMu (if needed), pauseMu or saveMu, mu.
+	// saveMu excludes CPU/lifecycle mutation from the actual snapshot.
+	// Preparation helpers run before it is acquired.
+	// Lock order: eventMu, checkpointMu (checkpoint/restore), saveMu, mu.
 	saveMu sync.Mutex
 
 	// mu guards the fields below.
@@ -348,10 +334,6 @@ type Loader struct {
 	// Mapping: name -> spec.
 	// +checklocks:mu
 	containerSpecs map[string]*specs.Spec
-
-	// containerGeneration records participant registrations and removals.
-	// +checklocks:mu
-	containerGeneration uint64
 
 	// nextUnnamed is the number added to the name of the next container
 	// registered without a name.
@@ -846,6 +828,7 @@ func New(args Args) (*Loader, error) {
 		gofer.SetProcSelfFD(args.ProcSelfFD)
 	}
 	l.procSelfFD = args.ProcSelfFD
+	stateio.SetDirectWrites(args.Conf.Checkpointable == config.CheckpointableDirectIO)
 
 	for _, customFD := range args.PassFDs {
 		l.root.passFDs = append(l.root.passFDs, fdMapping{
@@ -1578,11 +1561,20 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
+		madvFree, err := filter.HostSupportsMadvFree()
+		if err != nil {
+			return err
+		}
+		if !madvFree {
+			log.Infof("SECURITY: Host kernel does not support MADV_FREE, falling back to MADV_DONTNEED")
+		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
+			NoMadvFree:            !madvFree,
+			CheckpointDirectIO:    l.root.conf.Checkpointable == config.CheckpointableDirectIO,
 			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
@@ -2134,61 +2126,16 @@ func (l *Loader) monitorGofer(cid string, goferFD int, monitorID uint64) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
-	for {
-		l.eventMu.RLock()
-		l.saveMu.Lock()
-		l.mu.Lock()
-		instance := l.processes[execID{cid: cid}]
-		if instance == nil || instance.goferMonitorID != monitorID {
-			l.mu.Unlock()
-			l.saveMu.Unlock()
-			l.eventMu.RUnlock()
-			log.Debugf("Ignoring gofer disconnect for a replaced container %q", cid)
-			return false
-		}
-		tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
-		if tg == nil || !l.k.HasNonExitingContainerTasks(cid) {
-			l.mu.Unlock()
-			l.saveMu.Unlock()
-			l.eventMu.RUnlock()
-			log.Debugf("Gofer disconnected for container %q without running tasks (%v)", cid, err)
-			return false
-		}
-		k := l.k
-		l.mu.Unlock()
-
-		// A guest checkpoint syscall may need l.mu before it can stop.
-		k.Pause()
-		if !l.mu.TryLock() {
-			k.Unpause()
-			l.saveMu.Unlock()
-			l.eventMu.RUnlock()
-			if !l.waitForCurrentGoferMonitor(cid, monitorID) {
-				return false
-			}
-			continue
-		}
-		defer l.eventMu.RUnlock()
-		defer l.saveMu.Unlock()
-		defer k.Unpause()
-		defer l.mu.Unlock()
-		return l.killContainerForGoferLocked(cid, monitorID) // +checklocksforce: l.mu.TryLock succeeded above.
-	}
-}
-
-// waitForCurrentGoferMonitor lets a lifecycle operation finish without pausing
-// tasks, and avoids retrying a monitor invalidated by that operation.
-//
-// +checklocksexclude:l.mu
-func (l *Loader) waitForCurrentGoferMonitor(cid string, monitorID uint64) bool {
+	l.eventMu.RLock()
+	defer l.eventMu.RUnlock()
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	instance := l.processes[execID{cid: cid}]
-	return instance != nil && instance.goferMonitorID == monitorID
+	return l.killContainerForGoferLocked(cid, monitorID)
 }
 
 // killContainerForGoferLocked kills the tasks of the monitored container instance.
-// The kernel must be paused.
 //
 // +checklocks:l.mu
 func (l *Loader) killContainerForGoferLocked(cid string, monitorID uint64) bool {
@@ -2212,8 +2159,6 @@ func (l *Loader) killContainerForGoferLocked(cid string, monitorID uint64) bool 
 	return true
 }
 
-var errDestroyWhilePaused = errors.New("sandbox is paused; resume it before retrying container deletion")
-
 // destroySubcontainer stops a container if it is still running and cleans up
 // its filesystem.
 //
@@ -2221,62 +2166,31 @@ var errDestroyWhilePaused = errors.New("sandbox is paused; resume it before retr
 func (l *Loader) destroySubcontainer(cid string) error {
 	l.eventMu.RLock()
 	defer l.eventMu.RUnlock()
-	// A paused task cannot finish exiting. Reject before retirement and keep
-	// new operator stops out until cleanup finishes; Resume stays available.
-	l.pauseMu.Lock()
-	if len(l.operatorPauses) != 0 {
-		l.pauseMu.Unlock()
-		return errDestroyWhilePaused
-	}
-	l.activeDestroys++
-	l.pauseMu.Unlock()
-	defer func() {
-		l.pauseMu.Lock()
-		l.activeDestroys--
-		l.pauseMu.Unlock()
-	}()
-	// Keep the checkpoint participant list and kernel snapshot consistent.
 	l.saveMu.Lock()
 	defer l.saveMu.Unlock()
-
-	l.mu.Lock()
-	instance, err := l.findProcessLocked(execID{cid: cid})
-	if err != nil {
-		l.mu.Unlock()
-		return err
-	}
-	k := l.k
-	k.BeginContainerCPURetirement(cid)
-	l.mu.Unlock()
-
-	// Pause and wait without mu: a guest checkpoint syscall may need it to
-	// finish SaveAsync before the task can stop. saveMu prevents CID reuse,
-	// and eventMu keeps the kernel fixed until cleanup is complete.
-	hasTasks := false
-	for _, task := range k.TaskSet().Root.Tasks() {
-		if task.ContainerID() == cid {
-			hasTasks = true
-			break
-		}
-	}
-	if hasTasks {
-		k.Pause()
-		err = k.KillContainerTasks(cid)
-		tasks := k.TaskSet().Root.Tasks()
-		k.Unpause()
-		if err != nil {
-			return fmt.Errorf("sending SIGKILL to all container processes: %w", err)
-		}
-		for _, task := range tasks {
-			if task.ContainerID() == cid {
-				task.ThreadGroup().WaitExited()
-			}
-		}
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.processes[execID{cid: cid}] != instance {
-		return fmt.Errorf("container %q was replaced during destroy", cid)
+
+	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
+	if err != nil {
+		// Container doesn't exist.
+		return err
+	}
+
+	l.k.BeginContainerCPURetirement(cid)
+
+	// The container exists, but has it been started?
+	if tg != nil {
+		if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
+			return fmt.Errorf("sending SIGKILL to all container processes: %w", err)
+		}
+		// Wait for all processes that belong to the container to exit (including
+		// exec'd processes).
+		for _, t := range l.k.TaskSet().Root.Tasks() {
+			if t.ContainerID() == cid {
+				t.ThreadGroup().WaitExited()
+			}
+		}
 	}
 
 	// No more failure from this point on.
@@ -2291,9 +2205,11 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	}
 	// Cleanup the device gofer.
 	l.k.RemoveDevGofer(l.k.ContainerName(cid))
+
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
 		l.removeContainerCgroup2(cid)
 	}
+
 	l.unregisterContainerLocked(cid)
 
 	log.Debugf("Container destroyed, cid: %s", cid)
@@ -2855,15 +2771,12 @@ func (l *Loader) signalForegrondProcessGroup(cid string, tgid kernel.ThreadID, s
 // signalAllProcesses that belong to specified container. It's a noop if the
 // container hasn't started or has exited.
 func (l *Loader) signalAllProcesses(cid string, signo int32) error {
-	// Pause the kernel to prevent new processes from being created while
-	// the signal is delivered. This prevents process leaks when SIGKILL is
-	// sent to the entire container.
-	//
-	// TODO(gvisor.dev/issue/18121): Prevent racing forks without a sandbox-wide
-	// Kernel.Pause(), which can wedge if an exiting task is blocked in an
-	// uninterruptible FUSE flush against an in-sandbox FUSE server.
-	l.k.Pause()
-	defer l.k.Unpause()
+	// Avoid Kernel.Pause() here: pausing the whole sandbox can deadlock if a
+	// task is blocked in an uninterruptible syscall (e.g., a FUSE flush to an
+	// in-sandbox server). Fork safety for SIGKILL is enforced via TaskSet.mu
+	// (SendContainerSignal vs. TaskSet.newTask) and exec serialization via
+	// Kernel.extMu. Non-SIGKILL signals (e.g., SIGTERM, SIGSTOP) are
+	// best-effort against concurrent forks (gvisor.dev/issue/18360).
 	return l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})
 }
 
@@ -3154,7 +3067,6 @@ func (l *Loader) registerContainerLocked(spec *specs.Spec, cid string) string {
 //
 // +checklocks:l.mu
 func (l *Loader) registerContainerNameLocked(spec *specs.Spec, cid, containerName string) {
-	l.containerGeneration++
 	if n, ok := unnamedContainerNumber(containerName); ok && n >= l.nextUnnamed {
 		l.nextUnnamed = n + 1
 	}
@@ -3170,7 +3082,6 @@ func (l *Loader) unregisterContainerLocked(cid string) {
 	l.k.UnregisterContainerCgroup(cid)
 	containerName := l.k.ContainerName(cid)
 	if l.containerIDs[containerName] == cid {
-		l.containerGeneration++
 		delete(l.containerIDs, containerName)
 		delete(l.containerSpecs, containerName)
 	}

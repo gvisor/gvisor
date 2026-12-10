@@ -18,9 +18,8 @@ To checkpoint the container, the `--image-path` flag must be provided. This is
 the directory path within which the checkpoint related files will be created.
 All necessary directories will be created if they do not yet exist.
 
-> Note: Two completed checkpoints cannot be saved to the same directory. A
-> request rejected because another checkpoint is busy removes its unused output
-> files, so it can be retried with the same image path.
+> Note: Two checkpoints cannot be saved to the same directory; every image-path
+> provided must be unique.
 
 ```bash
 runsc checkpoint --image-path=<path> <container id>
@@ -50,13 +49,6 @@ runsc restore --image-path=<path> <container id>
 
 > Note: All top-level runsc flags needed when calling run must be provided to
 > `restore`.
-
-Resume a paused sandbox before deleting one of its subcontainers. Deletion
-while paused is rejected and retains the container metadata for that retry.
-This guarantee requires both the `runsc` command and the sandbox to include this
-behavior. Do not manage a newer sandbox with an older `runsc`: the older command
-can remove metadata after the sandbox rejects deletion, leaving a live container
-without its control metadata.
 
 ## Optimizations
 
@@ -100,7 +92,10 @@ filesystem containing the pages file supports it. `--direct-io=on` always uses
 `O_DIRECT` and `--direct-io=off` always reads through the page cache.
 
 `runsc checkpoint --direct` likewise uses `O_DIRECT` when writing the pages
-file.
+file. The sandbox must start with the `--checkpointable=directio` runsc flag for
+that. The seccomp filter of the sandbox allows the Linux AIO system calls only
+with this flag. The same applies to `runsc fscheckpoint --direct` and to the
+`direct` checkpoint annotations.
 
 ### Background Restore
 
@@ -276,9 +271,9 @@ checkpoint at a specific, self-determined point (for example, after warming up a
 cache or finishing initialization) and for applications that need to react to
 being restored.
 
-This functionality is configured entirely through OCI runtime spec
+This functionality is configured through OCI runtime spec
 **annotations** and is exposed to the workload through files under
-`/proc/gvisor/`. No new `runsc` flags are involved.
+`/proc/gvisor/`.
 
 ### Enabling and Configuration
 
@@ -340,17 +335,11 @@ following protocol:
 2.  **Write** `1` (or `1\n`, so `echo 1` works) to trigger a checkpoint. Writing
     requires `dev.gvisor.internal.checkpoint.enable=true`. Writing is optional —
     a process can simply read the file to passively wait for a checkpoint
-    triggered by some other process. A write returns `EBUSY` while a checkpoint,
-    post phase, or restore holds admission; it does not consume the configured
-    output files, so the workload can retry after that operation completes.
-    Preparation failures and participant changes detected before output
-    initialization retain the configured files for a later retry. The one-shot
-    files are consumed when snapshot output initialization begins, including when
-    initialization, subsequent participant validation, or serialization fails.
-    Otherwise, `ENXIO` means no output files were configured or those files were
-    already consumed.
-    A file opened to wait for another operation keeps that result; open a new
-    file to wait for a later retry.
+    triggered by some other process. Triggering a second save by writing to the
+    same file will fail with `ENXIO`. While post-restore work is still running,
+    a trigger returns `EBUSY` without consuming the checkpoint output files.
+    After restore completes, reopen `/proc/gvisor/checkpoint` and retry the
+    trigger so that reads observe the next checkpoint.
 3.  **Read** the file. The read blocks until the checkpoint completes and then
     returns one of the following lines:
     -   `resume` — the checkpoint completed and the original workload has

@@ -209,27 +209,14 @@ func (cm *containerManager) cpuStats(args *sentryapi.EventArgs, out *sentryapi.E
 	if err != nil {
 		return err
 	}
-	out.ContainerUsage = cm.cpuOwnersLocked()
 	if account {
-		if args.HostConfigured {
-			out.Event.Data.CPU.Usage.Total, out.CPUObservationStale = cm.l.k.AccountContainerCPUObserved(args.CID, out.ContainerUsage, args.HostCPU, args.HostValid, args.Observation.EpochID, args.Observation.Generation, args.Observation.IssuedAt)
-		} else {
-			out.Event.Data.CPU.Usage.Total = cm.l.k.AccountContainerCPU(args.CID, out.ContainerUsage, 0, false, false)
-		}
+		out.ContainerUsage, out.Event.Data.CPU.Usage.Total, out.CPUObservationStale = cm.l.k.SnapshotContainerCPU(args.CID, args.HostCPU, args.HostValid, args.HostConfigured, args.Observation.EpochID, args.Observation.Generation, args.Observation.IssuedAt)
 	} else {
 		// Legacy clients scale this snapshot themselves. A read must not
 		// consume guest weights or change the shared host observation epoch.
-		cm.l.k.FillContainerCPUUsage(out.ContainerUsage)
+		out.ContainerUsage = cm.l.k.ContainerCPUUsage()
 	}
 	return nil
-}
-
-// Requires l.mu across guest snapshot and allocation to exclude retirement.
-// +checklocks:cm.l.mu
-func (cm *containerManager) cpuOwnersLocked() map[string]uint64 {
-	// The registry includes Created and restored reaped-init registrations;
-	// tracked exec sessions do not add owners to scan.
-	return cm.l.k.ContainerCPUUsageKeys()
 }
 
 // waitCPUContainer retries the registration check without holding saveMu.

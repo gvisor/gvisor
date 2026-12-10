@@ -15,7 +15,6 @@
 package stateipc
 
 import (
-	"errors"
 	"fmt"
 	"os"
 
@@ -110,9 +109,13 @@ func (c *AsyncFileClient) DecRef() {
 		// has reached 0 references, there are no asyncReadWriters that need to
 		// be shut down.
 		if err := c.watchdogStop.Notify(); err != nil {
-			panic(fmt.Sprintf("stateipc.AsyncFileClient: failed to stop watchdog: %v", err))
+			// This is unexpected, but probably not panic-worthy since the
+			// watchdog should still stop (but with a spurious disconnection
+			// warning) after c.uc.Close() below.
+			log.Warningf("stateipc.AsyncFileClient: failed to stop watchdog: %v", err)
+		} else {
+			c.watchdog.Wait()
 		}
-		c.watchdog.Wait()
 		c.watchdogStop.Close()
 		c.uc.Close()
 	})
@@ -142,10 +145,10 @@ func (c *AsyncFileClient) open(path string, mode int) (*asyncReadWriter, error) 
 		return nil, err
 	}
 	if got := len(resp.FilePayload.Files); got != 1 {
-		// Open created the server handle even if the descriptor was lost.
-		resp.FilePayload.Close()
-		err := fmt.Errorf("got %d file descriptors, expected 1", got)
-		return nil, errors.Join(err, c.closeHandle(resp.Handle))
+		for _, file := range resp.FilePayload.Files {
+			file.Close()
+		}
+		return nil, fmt.Errorf("got %d file descriptors, expected 1", got)
 	}
 	// The packet window FD isn't needed after it's been mapped.
 	pwFD := resp.FilePayload.Files[0].Fd()
@@ -163,7 +166,8 @@ func (c *AsyncFileClient) open(path string, mode int) (*asyncReadWriter, error) 
 		Offset: resp.PacketWindowOffset,
 		Length: resp.PacketWindowLength,
 	}); err != nil {
-		return nil, errors.Join(fmt.Errorf("failed to initialize client flipcall endpoint: %w", err), c.closeHandle(resp.Handle))
+		rw.closeWithoutEndpoint()
+		return nil, fmt.Errorf("failed to initialize client flipcall endpoint: %w", err)
 	}
 	rw.connectorWG.Add(1)
 	go func() {
@@ -204,7 +208,7 @@ type asyncReadWriter struct {
 
 // Close implements stateio.AsyncReader.Close and stateio.AsyncWriter.Close.
 func (rw *asyncReadWriter) Close() error {
-	err := rw.client.closeHandle(rw.handle)
+	err := rw.closeWithoutEndpoint()
 	rw.ioep.Shutdown()
 	rw.connectorWG.Wait()
 	rw.client.filesMu.Lock()
@@ -215,10 +219,10 @@ func (rw *asyncReadWriter) Close() error {
 	return err
 }
 
-func (c *AsyncFileClient) closeHandle(handle uint32) error {
-	req := CloseRequest{Handle: handle}
+func (rw *asyncReadWriter) closeWithoutEndpoint() error {
+	req := CloseRequest{Handle: rw.handle}
 	var resp CloseResponse
-	return c.uc.Call("AsyncFileServer.Close", &req, &resp)
+	return rw.client.uc.Call("AsyncFileServer.Close", &req, &resp)
 }
 
 func (rw *asyncReadWriter) ensureConnected() error {

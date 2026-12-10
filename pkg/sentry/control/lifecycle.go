@@ -43,11 +43,6 @@ type Lifecycle struct {
 	// Kernel is the kernel where the tasks belong to.
 	Kernel *kernel.Kernel
 
-	// PauseFunc and ResumeFunc, when set, retain ownership of operator stops
-	// separately from temporary kernel stops.
-	PauseFunc  func() error
-	ResumeFunc func() error
-
 	mu sync.RWMutex
 
 	// ShutdownCh is the channel used to signal the sentry to shutdown
@@ -605,18 +600,12 @@ func (l *Lifecycle) ResumeExternalNetworking(*ContainerArgs, *struct{}) error {
 
 // Pause pauses the container.
 func (l *Lifecycle) Pause(*ContainerArgs, *struct{}) error {
-	if l.PauseFunc != nil {
-		return l.PauseFunc()
-	}
 	l.Kernel.Pause()
 	return nil
 }
 
 // Resume resumes the container.
 func (l *Lifecycle) Resume(*ContainerArgs, *struct{}) error {
-	if l.ResumeFunc != nil {
-		return l.ResumeFunc()
-	}
 	l.Kernel.Unpause()
 	return nil
 }

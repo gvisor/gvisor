@@ -27,6 +27,19 @@ import (
 	"gvisor.dev/gvisor/pkg/state"
 )
 
+// +checklocks:k.containerCPUMu
+func (k *Kernel) fillContainerCPUUsageForTest(guest map[string]uint64) {
+	for id := range guest {
+		guest[id] = k.containerCPU.lifetime(id)
+	}
+}
+
+// +checklocks:k.containerCPUMu
+func (k *Kernel) accountContainerCPULocked(guest map[string]uint64, host uint64, valid, configured bool, now time.Time) {
+	k.fillContainerCPUUsageForTest(guest)
+	k.accountContainerCPUWithPolicyLocked(guest, host, valid, configured, now, false)
+}
+
 func (k *Kernel) accountContainerCPUAt(guest map[string]uint64, host uint64, hostValid, hostConfigured bool, now time.Time) map[string]uint64 {
 	k.containerCPUMu.Lock()
 	defer k.containerCPUMu.Unlock()
@@ -65,10 +78,19 @@ func TestContainerCgroupIDs(t *testing.T) {
 	if _, ok := k.ContainerCgroupID("old"); ok {
 		t.Fatal("old runtime ID still owns the cgroup")
 	}
+	if id, mapped := k.ContainerCgroupIDForExec("newer"); id != "old" || !mapped {
+		t.Fatalf("restored exec path = %q, mapped=%t; want old, true", id, mapped)
+	}
+	if id, mapped := k.ContainerCgroupIDForExec("old"); id != "" || mapped {
+		t.Fatalf("mapless exec reused foreign physical path %q, mapped=%t", id, mapped)
+	}
 	if err := k.RegisterContainerCgroup("old"); err == nil {
 		t.Fatal("new container reused a live restored cgroup directory")
 	}
 	k.UnregisterContainerCgroup("newer")
+	if id, mapped := k.ContainerCgroupIDForExec("old"); id != "old" || mapped {
+		t.Fatalf("unreserved exec candidate = %q, mapped=%t; want old, false", id, mapped)
+	}
 	if err := k.RegisterContainerCgroup("old"); err != nil {
 		t.Fatalf("reusing a retired cgroup directory: %v", err)
 	}
@@ -102,19 +124,24 @@ func TestContainerCPUIgnoresReapedTaskTick(t *testing.T) {
 	k.accountTaskContainerCPU(old)
 	k.containerCPUMu.Unlock()
 	k.containerCPUMu.Lock()
-	got, total := k.containerCPU.lifetime["reused"], k.containerCPU.taskTotal
+	got, total := k.containerCPU.lifetime("reused"), k.containerCPU.taskTotal
 	k.containerCPUMu.Unlock()
 	if got != 0 || total != 0 {
 		t.Fatalf("reaped task charged after retirement: lifetime=%d total=%d", got, total)
 	}
-	live := &Task{containerID: "reused"}
+	k.RegisterContainerCPU("reused")
+	owner, err := k.ContainerCPUOwner("reused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := &Task{containerID: "reused", containerCPUOwner: owner}
 	live.gostate.Store(uint64(TaskGoroutineRunningSys))
 	k.containerCPUMu.Lock()
 	k.accountTaskContainerCPU(live)
 	k.containerCPUMu.Unlock()
 	want := uint64(linux.ClockTick.Nanoseconds())
 	k.containerCPUMu.Lock()
-	got, total = k.containerCPU.lifetime["reused"], k.containerCPU.taskTotal
+	got, total = k.containerCPU.lifetime("reused"), k.containerCPU.taskTotal
 	k.containerCPUMu.Unlock()
 	if got != want || total != want {
 		t.Fatalf("live replacement tick: lifetime=%d total=%d, want %d", got, total, want)
@@ -127,7 +154,8 @@ func TestContainerCPUCommonTaskOwnership(t *testing.T) {
 			k := &Kernel{}
 
 			k.containerCPUMu.Lock()
-			k.containerCPU.lifetime = map[string]uint64{"reused": 100, "peer": 50}
+			k.registerContainerCPUOwnerLocked("reused").lifetime = 100
+			k.registerContainerCPUOwnerLocked("peer").lifetime = 50
 			k.containerCPU.taskTotal = 150
 			k.containerCPUMu.Unlock()
 			at := time.Unix(1, 0)
@@ -141,8 +169,8 @@ func TestContainerCPUCommonTaskOwnership(t *testing.T) {
 				{130, 70, 120, 80},
 			} {
 				k.containerCPUMu.Lock()
-				k.containerCPU.lifetime["reused"] = sample.reused
-				k.containerCPU.lifetime["peer"] = sample.peer
+				k.registerContainerCPUOwnerLocked("reused").lifetime = sample.reused
+				k.registerContainerCPUOwnerLocked("peer").lifetime = sample.peer
 				k.containerCPU.taskTotal = sample.reused + sample.peer
 				k.containerCPUMu.Unlock()
 				guest := map[string]uint64{"reused": sample.physicalReused, "peer": sample.physicalPeer}
@@ -153,7 +181,7 @@ func TestContainerCPUCommonTaskOwnership(t *testing.T) {
 			}
 			k.RetireContainerCPU("reused")
 			k.containerCPUMu.Lock()
-			k.containerCPU.lifetime["peer"] = 80
+			k.registerContainerCPUOwnerLocked("peer").lifetime = 80
 			k.containerCPU.taskTotal = 210
 			k.containerCPUMu.Unlock()
 			guest := map[string]uint64{"peer": 110}
@@ -168,7 +196,12 @@ func TestContainerCPUCommonTaskOwnership(t *testing.T) {
 func setTaskCPUObservation(k *Kernel, lifetime map[string]uint64, total uint64) {
 	k.containerCPUMu.Lock()
 	defer k.containerCPUMu.Unlock()
-	k.containerCPU.lifetime = lifetime
+	for _, owner := range k.containerCPU.owners {
+		owner.lifetime = 0
+	}
+	for id, value := range lifetime {
+		k.registerContainerCPUOwnerLocked(id).lifetime = value
+	}
 	k.containerCPU.taskTotal = total
 }
 
@@ -373,14 +406,14 @@ func TestContainerCPUObservationWindowDoesNotRepayIdle(t *testing.T) {
 	}
 }
 
-func TestAccountContainerCPUReturnsRequestedOwner(t *testing.T) {
+func TestContainerCPUSnapshotReturnsRequestedOwner(t *testing.T) {
 	k := &Kernel{}
 	setTaskCPUObservation(k, map[string]uint64{"app": 20, "peer": 30}, 50)
-	guest := map[string]uint64{"app": 0, "peer": 0}
-	if got := k.AccountContainerCPU("peer", guest, 0, false, false); got != 30 || guest["app"] != 20 || guest["peer"] != 30 {
-		t.Fatalf("requested owner=%d guest=%v, want peer=30 and both fresh guest values", got, guest)
+	guest, got, stale := k.SnapshotContainerCPU("peer", 0, false, false, "", 0, 0)
+	if got != 30 || stale || guest["app"] != 20 || guest["peer"] != 30 {
+		t.Fatalf("requested owner=%d guest=%v stale=%t, want peer=30 and both fresh guest values", got, guest, stale)
 	}
-	if got := k.AccountContainerCPU("missing", guest, 0, false, false); got != 0 {
+	if _, got, _ := k.SnapshotContainerCPU("missing", 0, false, false, "", 0, 0); got != 0 {
 		t.Fatalf("unknown owner returned %d, want zero", got)
 	}
 }
@@ -762,7 +795,7 @@ func TestContainerCPUOwnerFencesCreationAndTicks(t *testing.T) {
 		t.Fatal("new exec pinned a destroying owner")
 	}
 	// Existing tasks still accrue their last ticks until destroy finishes waiting.
-	task := &Task{containerID: "same", containerCPUOwner: old, tg: &ThreadGroup{}}
+	task := &Task{containerID: "same", containerCPUOwner: old, taskNode: taskNode{tg: &ThreadGroup{}}}
 	k.containerCPUMu.Lock()
 	accepted := k.accountTaskCPU(task, TaskGoroutineRunningSys)
 	k.containerCPUMu.Unlock()
@@ -781,8 +814,14 @@ func TestContainerCPUOwnerFencesCreationAndTicks(t *testing.T) {
 	k.containerCPUMu.Lock()
 	accepted = k.accountTaskCPU(task, TaskGoroutineRunningSys)
 	k.containerCPUMu.Unlock()
-	if accepted {
-		t.Fatal("old ticker snapshot charged replacement")
+	if !accepted {
+		t.Fatal("live retired task lost physical CPU eligibility")
+	}
+	k.containerCPUMu.Lock()
+	logical, retired, total := k.containerCPU.lifetime("same"), k.containerCPU.retiredGuest, k.containerCPU.taskTotal
+	k.containerCPUMu.Unlock()
+	if tick := uint64(linux.ClockTick.Nanoseconds()); logical != 0 || retired != 2*tick || total != 2*tick {
+		t.Fatalf("old live task charged replacement: logical=%d retired=%d total=%d", logical, retired, total)
 	}
 	args.ContainerCPUOwner = fresh
 	if err := validate(); err != nil {
@@ -791,33 +830,53 @@ func TestContainerCPUOwnerFencesCreationAndTicks(t *testing.T) {
 }
 
 func TestContainerCPUTickerEligibility(t *testing.T) {
-	for _, dead := range []bool{false, true} {
-		for _, mode := range []TaskGoroutineState{TaskGoroutineRunningApp, TaskGoroutineRunningSys, TaskGoroutineNonexistent} {
-			t.Run(fmt.Sprintf("dead=%t/state=%v", dead, mode), func(t *testing.T) {
-				k := &Kernel{}
-				task := &Task{containerID: "app", tg: &ThreadGroup{}}
-				if dead {
-					task.exitState.Store(uint32(TaskExitDead))
-				}
-				k.containerCPUMu.Lock()
-				charged := k.accountTaskCPU(task, mode)
-				logical := k.containerCPU.lifetime["app"]
-				k.containerCPUMu.Unlock()
-				if charged {
-					task.accountPhysicalCPU(mode)
-				}
-				want := int64(0)
-				if !dead && (mode == TaskGoroutineRunningApp || mode == TaskGoroutineRunningSys) {
-					want = linux.ClockTick.Nanoseconds()
-				}
-				wantApp := int64(0)
-				if mode == TaskGoroutineRunningApp {
-					wantApp = want
-				}
-				if charged != (want != 0) || logical != uint64(want) || task.appSysCPUClock.Now().Nanoseconds() != want || task.tg.appSysCPUClock.Now().Nanoseconds() != want || task.appCPUClock.Now().Nanoseconds() != wantApp || task.tg.appCPUClock.Now().Nanoseconds() != wantApp {
-					t.Fatalf("charged=%t logical=%d task=%d/%d group=%d/%d, want sys=%d app=%d", charged, logical, task.appSysCPUClock.Now().Nanoseconds(), task.appCPUClock.Now().Nanoseconds(), task.tg.appSysCPUClock.Now().Nanoseconds(), task.tg.appCPUClock.Now().Nanoseconds(), want, wantApp)
-				}
-			})
+	for _, ownerState := range []string{"live", "retired", "unowned"} {
+		for _, dead := range []bool{false, true} {
+			for _, mode := range []TaskGoroutineState{TaskGoroutineRunningApp, TaskGoroutineRunningSys, TaskGoroutineNonexistent} {
+				t.Run(fmt.Sprintf("owner=%s/dead=%t/state=%v", ownerState, dead, mode), func(t *testing.T) {
+					k := &Kernel{}
+					var owner *ContainerCPUOwner
+					if ownerState != "unowned" {
+						k.RegisterContainerCPU("app")
+						var err error
+						owner, err = k.ContainerCPUOwner("app")
+						if err != nil {
+							t.Fatal(err)
+						}
+						if ownerState == "retired" {
+							k.RetireContainerCPU("app")
+							k.RegisterContainerCPU("app")
+						}
+					}
+					task := &Task{containerID: "app", containerCPUOwner: owner, taskNode: taskNode{tg: &ThreadGroup{}}}
+					if dead {
+						task.exitState.Store(uint32(TaskExitDead))
+					}
+					k.containerCPUMu.Lock()
+					charged := k.accountTaskCPU(task, mode)
+					logical, retired, total := k.containerCPU.lifetime("app"), k.containerCPU.retiredGuest, k.containerCPU.taskTotal
+					k.containerCPUMu.Unlock()
+					if charged {
+						task.accountPhysicalCPU(mode)
+					}
+					want := int64(0)
+					if !dead && (mode == TaskGoroutineRunningApp || mode == TaskGoroutineRunningSys) {
+						want = linux.ClockTick.Nanoseconds()
+					}
+					wantApp, wantLogical, wantRetired := int64(0), uint64(0), uint64(0)
+					if mode == TaskGoroutineRunningApp {
+						wantApp = want
+					}
+					if ownerState == "live" {
+						wantLogical = uint64(want)
+					} else {
+						wantRetired = uint64(want)
+					}
+					if charged != (want != 0) || logical != wantLogical || retired != wantRetired || total != uint64(want) || task.appSysCPUClock.Now().Nanoseconds() != want || task.tg.appSysCPUClock.Now().Nanoseconds() != want || task.appCPUClock.Now().Nanoseconds() != wantApp || task.tg.appCPUClock.Now().Nanoseconds() != wantApp {
+						t.Fatalf("charged=%t logical=%d retired=%d total=%d task=%d/%d group=%d/%d, want sys=%d app=%d logical=%d retired=%d", charged, logical, retired, total, task.appSysCPUClock.Now().Nanoseconds(), task.appCPUClock.Now().Nanoseconds(), task.tg.appSysCPUClock.Now().Nanoseconds(), task.tg.appCPUClock.Now().Nanoseconds(), want, wantApp, wantLogical, wantRetired)
+					}
+				})
+			}
 		}
 	}
 }
@@ -840,7 +899,8 @@ func TestContainerCPURejectsHostReadBeforePeerRetirement(t *testing.T) {
 	prev, retired, pending, baseline := k.containerCPU.hostPrev, k.containerCPU.retiredPrev, k.containerCPU.retirementPending, k.containerCPU.guestPrev["replacement"]
 	_, established := k.containerCPU.guestPrev["replacement"]
 	k.containerCPUMu.Unlock()
-	if prev != 100 || retired != 0 || !pending || baseline != 0 || established {
+	// Retirement transfers the accepted old-container baseline into retiredPrev.
+	if prev != 100 || retired != 100 || !pending || baseline != 0 || established {
 		t.Fatalf("stale read consumed endpoints: host=%d retired=%d pending=%t new=%d/%t", prev, retired, pending, baseline, established)
 	}
 	setTaskCPUObservation(k, map[string]uint64{"peer": 0, "replacement": 10}, 210)
@@ -863,7 +923,10 @@ func TestContainerCPURestoreOwnerIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Check that the owner registry is saved and its identity survives CID remap.
+	k.containerCPUMu.Lock()
+	owner.lifetime = uint64(3 * linux.ClockTick.Nanoseconds())
+	k.containerCPUMu.Unlock()
+	// Check that owner identity and its lifetime survive save and CID remap.
 	var buf bytes.Buffer
 	k.containerCPUMu.Lock()
 	_, err = state.Save(context.Background(), &buf, &k.containerCPU)
@@ -887,6 +950,9 @@ func TestContainerCPURestoreOwnerIdentity(t *testing.T) {
 	}
 	if err := restored.ValidateContainerCPUOwner("new", restoredOwner); err != nil {
 		t.Fatal(err)
+	}
+	if usage := restored.ContainerCPUUsage(); len(usage) != 1 || usage["new"] != uint64(3*linux.ClockTick.Nanoseconds()) {
+		t.Fatalf("restored owner lost its saved lifetime: %v", usage)
 	}
 	if err := k.RestoreContainerMapping(map[string]string{"workload": "new"}); err != nil {
 		t.Fatal(err)
@@ -935,12 +1001,18 @@ func TestContainerCPUHostObservationAge(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k := &Kernel{}
-			id, generation, _, _ := k.ContainerCPUObservation("app")
 			setTaskCPUObservation(k, map[string]uint64{"app": 10}, 10)
+			id, generation, _, _ := k.ContainerCPUObservation("app")
 			keys := map[string]uint64{"app": 0}
 			k.containerCPUMu.Lock()
 			before := k.containerCPU
-			before.lifetime, before.guestPrev, before.allocated = maps.Clone(before.lifetime), maps.Clone(before.guestPrev), maps.Clone(before.allocated)
+			before.owners = make(map[string]*ContainerCPUOwner, len(k.containerCPU.owners))
+			for id, owner := range k.containerCPU.owners {
+				copy := *owner
+				before.owners[id] = &copy
+			}
+			before.guestPrev, before.allocated = maps.Clone(before.guestPrev), maps.Clone(before.allocated)
+			k.fillContainerCPUUsageForTest(keys)
 			total, stale := k.accountContainerCPUObservedLocked("app", keys, 10, true, id, generation, tc.issued, k.containerCPU.observationStart.Add(time.Duration(tc.elapsed)))
 			after := k.containerCPU
 			k.containerCPUMu.Unlock()
@@ -965,6 +1037,7 @@ func TestContainerCPUHostObservationAge(t *testing.T) {
 func (k *Kernel) accountObservedForTest(cid string, guest map[string]uint64, host uint64, id string, generation uint64, issued int64) (uint64, bool) {
 	k.containerCPUMu.Lock()
 	defer k.containerCPUMu.Unlock()
+	k.fillContainerCPUUsageForTest(guest)
 	return k.accountContainerCPUObservedLocked(cid, guest, host, true, id, generation, issued, k.containerCPU.observationStart.Add(time.Duration(issued)))
 }
 
@@ -1021,7 +1094,7 @@ func TestCreatedBaselineDoesNotEstablishMixedHostShare(t *testing.T) {
 	keys := map[string]uint64{"old": 0, "created": 0}
 	now := time.Now()
 	k.containerCPUMu.Lock()
-	k.containerCPU.lifetime = map[string]uint64{"old": 10}
+	k.registerContainerCPUOwnerLocked("old").lifetime = 10
 	k.containerCPU.taskTotal = 10
 	k.accountContainerCPULocked(keys, 100, true, true, now)
 	k.containerCPUMu.Unlock()
@@ -1029,7 +1102,7 @@ func TestCreatedBaselineDoesNotEstablishMixedHostShare(t *testing.T) {
 	k.RegisterContainerName("created", "created")
 	delete(keys, "old")
 	k.containerCPUMu.Lock()
-	k.containerCPU.lifetime["created"] = 10
+	k.registerContainerCPUOwnerLocked("created").lifetime = 10
 	k.containerCPU.taskTotal += 10
 	k.accountContainerCPULocked(keys, 1000, true, true, now.Add(2*linux.ClockTick))
 	got := k.containerCPU.allocated["created"]
@@ -1044,6 +1117,8 @@ func TestCreatedBaselineDoesNotEstablishMixedHostShare(t *testing.T) {
 
 func TestAgedHostCPUObservationsAdvanceWithoutAmplifyingAdjacentIntervals(t *testing.T) {
 	k := &Kernel{}
+	k.RegisterContainerCPU("a")
+	k.RegisterContainerCPU("b")
 	id, generation, _, _ := k.ContainerCPUObservation("a")
 	guest := map[string]uint64{"a": 0, "b": 0}
 	for _, tc := range []struct {
@@ -1060,6 +1135,7 @@ func TestAgedHostCPUObservationsAdvanceWithoutAmplifyingAdjacentIntervals(t *tes
 	} {
 		setTaskCPUObservation(k, map[string]uint64{"a": tc.a, "b": tc.b}, tc.a+tc.b)
 		k.containerCPUMu.Lock()
+		k.fillContainerCPUUsageForTest(guest)
 		got, stale := k.accountContainerCPUObservedLocked("b", guest, tc.host, true, id, generation, tc.issued.Nanoseconds(), k.containerCPU.observationStart.Add(tc.elapsed))
 		if stale || got != tc.wantB || k.containerCPU.lastEndpointAged != tc.aged {
 			t.Errorf("host=%d: total=%d stale=%t aged=%t, want total=%d aged=%t", tc.host, got, stale, k.containerCPU.lastEndpointAged, tc.wantB, tc.aged)
@@ -1071,6 +1147,7 @@ func TestAgedHostCPUObservationsAdvanceWithoutAmplifyingAdjacentIntervals(t *tes
 	}
 	k.containerCPUMu.Lock()
 	previousHost, previousTask := k.containerCPU.hostPrev, k.containerCPU.taskPrev
+	k.fillContainerCPUUsageForTest(guest)
 	_, stale := k.accountContainerCPUObservedLocked("a", guest, 1300, true, id, generation, (100 * time.Millisecond).Nanoseconds(), k.containerCPU.observationStart.Add(160*time.Millisecond))
 	if !stale || k.containerCPU.hostPrev != previousHost || k.containerCPU.taskPrev != previousTask {
 		t.Error("an earlier prepare consumed newer endpoints")

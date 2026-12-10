@@ -89,14 +89,3 @@ go_test(
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
-
-go_test(
-    name = "open_rollback_test",
-    size = "small",
-    srcs = ["open_rollback_test.go"],
-    deps = [
-        ":stateipc",
-        "//pkg/unet",
-        "//pkg/urpc",
-    ],
-)

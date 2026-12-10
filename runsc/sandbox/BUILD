@@ -8,7 +8,6 @@ package(
 go_library(
     name = "sandbox",
     srcs = [
-        "checkpoint_files.go",
         "cpulimits.go",
         "network.go",
         "network_unsafe.go",

@@ -22,7 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
@@ -54,6 +53,20 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 		return nil
 	}
 
+	wasPaused := k.IsPaused()
+	if wasPaused {
+		// It is possible that the kernel is paused when we are trying to save it.
+		// Unpause it temporarily so that we can execute cuda-checkpoint. We can
+		// expect such a state when using Docker. Docker's checkpoint command
+		// calls pause first and then calls the checkpoint command.
+		log.Infof("Unpausing kernel to execute cuda-checkpoint")
+		k.Unpause()
+		if k.IsPaused() {
+			// If the kernel is still paused, we don't understand/expect this state.
+			k.Pause() // Revert the unpause from above.
+			return fmt.Errorf("kernel is double paused before checkpoint")
+		}
+	}
 	sctx := k.SupervisorContext()
 	cudaProcs := cudaProcs(sctx, k, o.CudaCheckpointPath, k.NvidiaDriverVersion.Major())
 	// FIXME: b/456299722
@@ -61,6 +74,9 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 		tg.SigsegvLock()
 	}
 	err := toggleCudaProcs(sctx, k, o.CudaCheckpointPath, cudaProcs, nil, o.CudaCheckpointSequential, false /* allowRetired */)
+	if wasPaused {
+		k.Pause()
+	}
 	if err != nil {
 		// FIXME: b/456299722
 		for _, tg := range cudaProcs {
@@ -159,9 +175,8 @@ type checkpointProc struct {
 // invokeCudaCheckpoint invokes cuda-checkpoint on the given CUDA process with
 // the given operation flag. On success it returns a checkpointProc struct
 // containing the running cuda-checkpoint process and a cleanup function which
-// must be called to release resources. An exited cudaProc is skipped in every
-// phase. A retired owner is skipped only with allowRetired; pre-save returns an
-// error. A skip returns (checkpointProc.tg == nil, err == nil).
+// must be called to release resources. If cudaProc has exited, it returns
+// (checkpointProc.tg == nil, err == nil).
 func invokeCudaCheckpoint(sctx context.Context, k *kernel.Kernel, proc *Proc, cudaCheckpointPath string, cudaProc *kernel.ThreadGroup, opFlag string, nullFD *vfs.FileDescription, allowRetired bool) (checkpointProc, func(), error) {
 	pid := cudaProc.ID()
 	leader := cudaProc.Leader()
@@ -227,7 +242,6 @@ func invokeCudaCheckpoint(sctx context.Context, k *kernel.Kernel, proc *Proc, cu
 	// FIXME(ayushranjan): Get WorkDirectory, Limits and Capabilities from spec?
 	ckptTG, _, _, err := ExecAsync(proc, args, leader.ContainerCPUOwner())
 	if errors.Is(err, kernel.ErrContainerCPUOwnerRetired) && allowRetired {
-		log.Infof("Container %q retired, skipping CUDA checkpoint helper", contID)
 		return checkpointProc{}, nil, nil
 	}
 	if err != nil {
@@ -391,10 +405,6 @@ func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath 
 			ckptProc.tg.WaitExited()
 		}
 		if status := ckptProc.tg.ExitStatus(); status != 0 {
-			if allowRetired && ckptProc.tg.KilledByContainerTeardown() && status == linux.WaitStatusTerminationSignal(linux.SIGKILL) {
-				delete(ckptProcs, cudaProc)
-				continue
-			}
 			if ckptProc.out != nil {
 				errs = append(errs, fmt.Errorf("%q failed with exit status %d; output: %q", ckptProc.desc, status, ckptProc.out.String()))
 			} else {

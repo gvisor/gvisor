@@ -117,27 +117,6 @@ func (opts *SaveOpts) Close() error {
 	return err
 }
 
-// AbortBeforeWrite releases output resources without finalizing unused buffered
-// destinations. It must be called before any output is written, in place of Close.
-func (opts *SaveOpts) AbortBeforeWrite() error {
-	abort := func(c io.Closer) error {
-		if a, ok := c.(interface{ AbortBeforeWrite() error }); ok {
-			return a.AbortBeforeWrite()
-		}
-		return c.Close()
-	}
-	var err error
-	if c, ok := opts.Destination.(io.Closer); ok {
-		err = errors.Join(err, abort(c))
-		opts.Destination = nil
-	}
-	if opts.PagesMetadata != nil {
-		err = errors.Join(err, abort(opts.PagesMetadata))
-		opts.PagesMetadata = nil
-	}
-	return errors.Join(err, opts.Close())
-}
-
 // Save saves the system state.
 func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Watchdog) error {
 	t, err := CPUTime()

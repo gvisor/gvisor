@@ -169,11 +169,6 @@ type ThreadGroup struct {
 	// +checklocks:signalHandlers.mu
 	exitStatus linux.WaitStatus
 
-	// killedByContainerTeardown records the first committed exit cause, not
-	// the owner's later state. Active exec helpers are not restored.
-	// +checklocks:signalHandlers.mu
-	killedByContainerTeardown bool `state:"nosave"`
-
 	// terminationSignal is the signal that this thread group's leader will
 	// send to its parent when it exits.
 	//
@@ -882,14 +877,4 @@ type sigsegvLockStop struct{}
 // Killable implements TaskStop.Killable.
 func (*sigsegvLockStop) Killable() bool {
 	return true
-}
-
-// KilledByContainerTeardown distinguishes deliberate container cleanup from
-// an earlier independent signal or script failure.
-func (tg *ThreadGroup) KilledByContainerTeardown() bool {
-	tg.pidns.owner.mu.RLock()
-	defer tg.pidns.owner.mu.RUnlock()
-	tg.signalHandlers.mu.Lock()
-	defer tg.signalHandlers.mu.Unlock()
-	return tg.killedByContainerTeardown
 }

@@ -145,17 +145,6 @@ func writeMetadataLen(w io.Writer, val uint64) error {
 	return err
 }
 
-// ValidateMetadataKeys checks keys without writing or mutating metadata.
-// Underscore-prefixed names belong to the statefile format.
-func ValidateMetadataKeys(metadata map[string]string) error {
-	for key := range metadata {
-		if strings.HasPrefix(key, "_") {
-			return ErrMetadataInvalid
-		}
-	}
-	return nil
-}
-
 // NewWriter returns a state data writer for a statefile.
 //
 // Note that the returned WriteCloser must be closed.
@@ -163,8 +152,10 @@ func NewWriter(w io.Writer, key []byte, metadata map[string]string) (io.WriteClo
 	if metadata == nil {
 		metadata = make(map[string]string)
 	}
-	if err := ValidateMetadataKeys(metadata); err != nil {
-		return nil, err
+	for k := range metadata {
+		if strings.HasPrefix(k, "_") {
+			return nil, ErrMetadataInvalid
+		}
 	}
 
 	// Create our HMAC function.

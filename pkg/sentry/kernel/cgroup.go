@@ -185,6 +185,10 @@ type CgroupImpl interface {
 	// when the hierarchy was created, returns "".
 	Name() string
 
+	// HasContainerCPUOwner reports whether owner created this group or has a
+	// live task in it. It does not imply exclusive membership.
+	HasContainerCPUOwner(owner *ContainerCPUOwner) bool
+
 	// Enter moves t into this cgroup.
 	Enter(t *Task)
 

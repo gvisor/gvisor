@@ -33,6 +33,8 @@ var ErrContainerCPUOwnerRetired = errors.New("container instance no longer accep
 // +stateify savable
 type ContainerCPUOwner struct {
 	id uint64
+	// lifetime is protected by the owning Kernel.containerCPUMu.
+	lifetime uint64
 	// retiring is an in-flight host operation, not restored execution state.
 	// It is protected by the owning Kernel.containerCPUMu.
 	retiring bool `state:"nosave"`
@@ -48,7 +50,6 @@ type containerCPUAccounting struct {
 	lastIssuedAt     int64     `state:"nosave"`
 	lastEndpointAged bool      `state:"nosave"`
 	generation       uint64
-	lifetime         map[string]uint64
 	// taskTotal never retires charges; taskPrev anchors it to accepted host samples.
 	taskTotal        uint64
 	taskPrev         uint64
@@ -67,6 +68,13 @@ type containerCPUAccounting struct {
 	// Its monotonic epoch is not preserved across restore.
 	hostSampleTime time.Time `state:"nosave"`
 	epochReset     bool      `state:"nosave"`
+}
+
+func (a *containerCPUAccounting) lifetime(id string) uint64 {
+	if owner := a.owners[id]; owner != nil {
+		return owner.lifetime
+	}
+	return 0
 }
 
 func remapContainerCPUValues(values map[string]uint64, names, ids map[string]string) map[string]uint64 {
@@ -89,38 +97,24 @@ func remapContainerCPUValues(values map[string]uint64, names, ids map[string]str
 func (k *Kernel) ContainerCPUUsage() map[string]uint64 {
 	k.containerCPUMu.Lock()
 	defer k.containerCPUMu.Unlock()
-	usage := make(map[string]uint64, len(k.containerCPU.owners))
-	for id := range k.containerCPU.owners {
-		usage[id] = k.containerCPU.lifetime[id]
-	}
-	return usage
+	return k.containerCPUUsageLocked()
 }
 
-// ContainerCPUUsageKeys leaves values for the allocation or legacy snapshot
-// to fill under the same lock as its accounting endpoints.
-func (k *Kernel) ContainerCPUUsageKeys() map[string]uint64 {
-	k.containerCPUMu.Lock()
-	defer k.containerCPUMu.Unlock()
-	usage := make(map[string]uint64, len(k.containerCPU.owners))
-	for id := range k.containerCPU.owners {
-		usage[id] = 0
-	}
-	return usage
-}
-
-// accountTaskContainerCPU excludes a reaped task held by an old ticker snapshot.
-// Such a task can disappear from destroy's task scan before its goroutine exits.
+// accountTaskContainerCPU excludes dead tasks from stale ticker snapshots.
+// A surviving task of a retired incarnation still advances physical CPU clocks,
+// but its logical charge must not reach a replacement with the same CID.
 // +checklocks:k.containerCPUMu
 func (k *Kernel) accountTaskContainerCPU(t *Task) bool {
-	if t.ExitState() == TaskExitDead || k.containerCPU.owners[t.containerID] != t.containerCPUOwner {
+	if t.ExitState() == TaskExitDead {
 		return false
 	}
-	if k.containerCPU.lifetime == nil {
-		k.containerCPU.lifetime = make(map[string]uint64)
-	}
 	tick := uint64(linux.ClockTick.Nanoseconds())
-	k.containerCPU.lifetime[t.containerID] += tick
 	k.containerCPU.taskTotal += tick
+	if t.containerCPUOwner == nil || k.containerCPU.owners[t.containerID] != t.containerCPUOwner {
+		k.containerCPU.retiredGuest += tick
+		return true
+	}
+	t.containerCPUOwner.lifetime += tick
 	return true
 }
 
@@ -137,36 +131,18 @@ func (k *Kernel) RetireContainerCPU(id string) {
 // +checklocks:k.containerCPUMu
 func (k *Kernel) retireContainerCPULocked(id string) {
 	a := &k.containerCPU
+	lifetime := a.lifetime(id)
 	if owner := a.owners[id]; owner != nil {
 		owner.retiring = true
 		delete(a.owners, id)
 	}
 	a.generation++
-	a.retiredGuest += max(a.lifetime[id], a.guestPrev[id])
+	a.retiredGuest += max(lifetime, a.guestPrev[id])
 	a.retiredPrev += a.guestPrev[id]
 	a.retiredAllocated += a.allocated[id]
 	a.retirementPending = true
-	delete(a.lifetime, id)
 	delete(a.guestPrev, id)
 	delete(a.allocated, id)
-}
-
-// AccountContainerCPU apportions only new host CPU using new logical task CPU.
-// A failed configured-host read freezes totals; explicitly hostless sandboxes
-// use guest lifetime deltas. Guest lists registered owners and is refreshed
-// with the same task snapshot. Retirement removes obsolete owner baselines.
-// Accepted, comparable host observations have Sentry timestamps at least one
-// CPU clock tick apart within an epoch. The result is the total for cid.
-func (k *Kernel) AccountContainerCPU(cid string, guest map[string]uint64, host uint64, hostValid, hostConfigured bool) uint64 {
-	k.containerCPUMu.Lock()
-	defer k.containerCPUMu.Unlock()
-	k.accountContainerCPULocked(guest, host, hostValid, hostConfigured, time.Time{})
-	return k.containerCPU.allocated[cid]
-}
-
-// +checklocks:k.containerCPUMu
-func (k *Kernel) accountContainerCPULocked(guest map[string]uint64, host uint64, hostValid, hostConfigured bool, now time.Time) {
-	k.accountContainerCPUWithPolicyLocked(guest, host, hostValid, hostConfigured, now, false)
 }
 
 // +checklocks:k.containerCPUMu
@@ -175,9 +151,6 @@ func (k *Kernel) accountContainerCPUWithPolicyLocked(guest map[string]uint64, ho
 	if now.IsZero() && hostConfigured && hostValid {
 		// The observation time and task slice must share the same lock.
 		now = time.Now()
-	}
-	for id := range guest {
-		guest[id] = a.lifetime[id]
 	}
 	if a.allocated == nil {
 		a.allocated = make(map[string]uint64)
@@ -394,12 +367,17 @@ func (k *Kernel) ContainerCPUObservation(cid string) (string, uint64, int64, uin
 	return k.containerCPU.observationID, k.containerCPU.generation, time.Since(k.containerCPU.observationStart).Nanoseconds(), ownerID
 }
 
-// AccountContainerCPUObserved consumes no endpoints when the host read can
-// precede a lifecycle boundary. The returned boolean requests re-observation.
-func (k *Kernel) AccountContainerCPUObserved(cid string, guest map[string]uint64, host uint64, valid bool, observationID string, generation uint64, issuedAt int64) (uint64, bool) {
+// SnapshotContainerCPU captures registered owners and allocation under one lock.
+func (k *Kernel) SnapshotContainerCPU(cid string, host uint64, valid, configured bool, observationID string, generation uint64, issuedAt int64) (map[string]uint64, uint64, bool) {
 	k.containerCPUMu.Lock()
 	defer k.containerCPUMu.Unlock()
-	return k.accountContainerCPUObservedLocked(cid, guest, host, valid, observationID, generation, issuedAt, time.Now())
+	guest := k.containerCPUUsageLocked()
+	if configured {
+		total, stale := k.accountContainerCPUObservedLocked(cid, guest, host, valid, observationID, generation, issuedAt, time.Now())
+		return guest, total, stale
+	}
+	k.accountContainerCPUWithPolicyLocked(guest, 0, false, false, time.Time{}, false)
+	return guest, k.containerCPU.allocated[cid], false
 }
 
 // +checklocks:k.containerCPUMu
@@ -407,7 +385,6 @@ func (k *Kernel) accountContainerCPUObservedLocked(cid string, guest map[string]
 	a := &k.containerCPU
 	elapsed := now.Sub(a.observationStart).Nanoseconds()
 	if observationID == "" || observationID != a.observationID || generation != a.generation || issuedAt < a.lastIssuedAt || issuedAt < 0 || issuedAt > elapsed {
-		k.containerCPUUsageLocked(guest)
 		return a.allocated[cid], true
 	}
 	previousHost, previousTask, previousSeen, previousReset := a.hostPrev, a.taskPrev, a.hostSeen, a.epochReset
@@ -418,19 +395,13 @@ func (k *Kernel) accountContainerCPUObservedLocked(cid string, guest map[string]
 	return a.allocated[cid], false
 }
 
-// FillContainerCPUUsage fills only registered output keys without consuming an
-// allocation interval or making an intermediate copy of the complete map.
-func (k *Kernel) FillContainerCPUUsage(guest map[string]uint64) {
-	k.containerCPUMu.Lock()
-	defer k.containerCPUMu.Unlock()
-	k.containerCPUUsageLocked(guest)
-}
-
 // +checklocks:k.containerCPUMu
-func (k *Kernel) containerCPUUsageLocked(guest map[string]uint64) {
-	for id := range guest {
-		guest[id] = k.containerCPU.lifetime[id]
+func (k *Kernel) containerCPUUsageLocked() map[string]uint64 {
+	guest := make(map[string]uint64, len(k.containerCPU.owners))
+	for id, owner := range k.containerCPU.owners {
+		guest[id] = owner.lifetime
 	}
+	return guest
 }
 
 // ValidateContainerMapping rejects ambiguous identities even when restore's
@@ -446,7 +417,7 @@ func (k *Kernel) ValidateContainerMapping(ids map[string]string) error {
 // +checklocks:k.extMu
 // +checklocks:k.containerCPUMu
 func (k *Kernel) validateContainerMappingLocked(ids map[string]string) error {
-	seen := make(map[string]string, len(k.containerCPU.owners)+len(k.containerCPU.lifetime)+len(k.containerCPU.allocated)+len(k.containerCgroupIDs))
+	seen := make(map[string]string, len(k.containerCPU.owners)+len(k.containerCPU.allocated)+len(k.containerCgroupIDs))
 	visit := func(cid string) error {
 		name, known := k.containerNames[cid]
 		if !known {
@@ -459,11 +430,6 @@ func (k *Kernel) validateContainerMappingLocked(ids map[string]string) error {
 		return nil
 	}
 	for cid := range k.containerCPU.owners {
-		if err := visit(cid); err != nil {
-			return err
-		}
-	}
-	for cid := range k.containerCPU.lifetime {
 		if err := visit(cid); err != nil {
 			return err
 		}
