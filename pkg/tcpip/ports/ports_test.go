@@ -483,6 +483,39 @@ func TestPickEphemeralPort(t *testing.T) {
 	}
 }
 
+// TestDefaultPortRange pins the default ephemeral port range and checks that
+// picked ports stay within it. The range was deliberately widened to
+// 16000-65535 in 2021; narrowing it to Linux's 32768-60999 default would cut
+// the port pool by ~43%. See gvisor.dev/issue/18102.
+func TestDefaultPortRange(t *testing.T) {
+	const (
+		wantStart = 16000
+		wantEnd   = math.MaxUint16
+	)
+	pm := NewPortManager()
+	if start, end := pm.PortRange(); start != wantStart || end != wantEnd {
+		t.Fatalf("NewPortManager().PortRange() = (%d, %d), want (%d, %d)", start, end, wantStart, wantEnd)
+	}
+
+	rng := cryptorand.RNGFrom(cryptorand.Reader)
+	for i := 0; i < 1000; i++ {
+		res := Reservation{
+			Networks:  []tcpip.NetworkProtocolNumber{fakeNetworkNumber},
+			Transport: fakeTransNumber,
+			Local:     netip.AddrPortFrom(fakeIPAddress, 0),
+		}
+		port, err := pm.ReservePort(rng, res, nil /* testPort */)
+		if err != nil {
+			t.Fatalf("ReservePort(_, %+v, nil) = %s", res, err)
+		}
+		if port < wantStart || port > wantEnd {
+			t.Fatalf("ReservePort(_, %+v, nil) picked port %d, want in [%d, %d]", res, port, wantStart, wantEnd)
+		}
+		res.Local = netip.AddrPortFrom(fakeIPAddress, port)
+		pm.ReleasePort(res)
+	}
+}
+
 // TestOverflow addresses b/183593432, wherein an overflowing uint16 causes a
 // port allocation failure.
 func TestOverflow(t *testing.T) {

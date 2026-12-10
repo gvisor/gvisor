@@ -7244,6 +7244,77 @@ func TestIPv6DisableAllSysctl(t *testing.T) {
 	}
 }
 
+// TestPortRangeSysctl checks that the net.ipv4.ip_local_port_range sysctl from
+// the OCI spec is applied to the sandbox's network stack at startup, and that
+// invalid values are rejected. See gvisor.dev/issue/18102.
+func TestPortRangeSysctl(t *testing.T) {
+	tests := []struct {
+		name    string
+		sysctl  string
+		want    string
+		wantErr bool
+	}{
+		{name: "Default", want: "16000 65535"},
+		{name: "NarrowRange", sysctl: "10000 10100", want: "10000 10100"},
+		{name: "LinuxDefault", sysctl: "32768 60999", want: "32768 60999"},
+		{name: "ReversedRange", sysctl: "40000 30000", wantErr: true},
+		{name: "LowStart", sysctl: "1000 2000", wantErr: true},
+		{name: "OutOfRange", sysctl: "65536 65537", wantErr: true},
+		{name: "NotTwoPorts", sysctl: "32768", wantErr: true},
+	}
+	for name, conf := range configs(t, true /* noOverlay */) {
+		for _, test := range tests {
+			t.Run(test.name+name, func(t *testing.T) {
+				spec := testutil.NewSpecWithArgs("sleep", "infinity")
+				conf.Network = config.NetworkSandbox
+				if test.sysctl != "" {
+					spec.Linux = &specs.Linux{
+						Sysctl: map[string]string{
+							"net.ipv4.ip_local_port_range": test.sysctl,
+						},
+					}
+				}
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+
+				// Create and start the container.
+				args := Args{
+					ID:        testutil.RandomContainerID(),
+					Spec:      spec,
+					BundleDir: bundleDir,
+				}
+				cont, err := New(conf, args)
+				if err == nil {
+					defer cont.Destroy()
+					err = cont.Start(conf)
+				}
+				if test.wantErr {
+					if err == nil {
+						t.Fatalf("container started with invalid sysctl %q, want error", test.sysctl)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+
+				// The /proc file reads the port range from the network
+				// stack's port manager, so it reflects the applied sysctl.
+				out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", "cat /proc/sys/net/ipv4/ip_local_port_range")
+				if err != nil {
+					t.Fatalf("error reading ip_local_port_range: %v", err)
+				}
+				if got := strings.Join(strings.Fields(string(out)), " "); got != test.want {
+					t.Errorf("ip_local_port_range = %q, want %q", got, test.want)
+				}
+			})
+		}
+	}
+}
+
 func TestReadFile(t *testing.T) {
 	conf := testutil.TestConfig(t)
 	spec, _ := sleepSpecConf(t)
