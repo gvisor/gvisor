@@ -18,12 +18,14 @@ import (
 	"context"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
 // +stateify savable
 type savedPendingSignal struct {
 	si    *linux.SignalInfo
 	timer *IntervalTimer
+	fault arch.FaultInfo
 }
 
 // saveSignals is invoked by stateify.
@@ -34,6 +36,7 @@ func (p *pendingSignals) saveSignals() []savedPendingSignal {
 			pending = append(pending, savedPendingSignal{
 				si:    ps.SignalInfo,
 				timer: ps.timer,
+				fault: ps.fault,
 			})
 		}
 	}
@@ -43,6 +46,6 @@ func (p *pendingSignals) saveSignals() []savedPendingSignal {
 // loadSignals is invoked by stateify.
 func (p *pendingSignals) loadSignals(_ context.Context, pending []savedPendingSignal) {
 	for _, sps := range pending {
-		p.enqueue(sps.si, sps.timer)
+		p.enqueue(sps.si, sps.timer, sps.fault)
 	}
 }
