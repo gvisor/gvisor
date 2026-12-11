@@ -205,7 +205,7 @@ func (t *syscallThread) installSeccompNotify() error {
 	return nil
 }
 
-// seccompNotifyBusyLogged gates the one-time warning about a filter chain
+// seccompNotifyBusyLogged gates the one-time diagnostic about a filter chain
 // that already has a seccomp listener. The kernel allows one listener per
 // filter chain, so a listener that the host process of the Sentry inherited
 // from a parent process makes requests for a listener fail with EBUSY. It
@@ -227,8 +227,7 @@ func (t *syscallThread) installSeccompNotifyIfFree() error {
 	}
 	t.ptraceRequests = true
 	if seccompNotifyBusyLogged.CompareAndSwap(false, true) {
-		log.Warningf("PERF: Another seccomp listener exists in the filter chain of the host process. " +
-			"The Sentry injects the system calls of the stub threads with ptrace.")
+		log.Infof("PERF: systrap seccomp user-notify listener setup returned EBUSY; selecting ptrace for this stub syscall thread.")
 	}
 	return nil
 }
