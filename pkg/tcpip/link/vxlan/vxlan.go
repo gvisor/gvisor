@@ -488,13 +488,13 @@ func (e *Endpoint) FDBDelete(mac tcpip.LinkAddress, r Remote) error {
 // transmit encapsulates one frame for each remote of its FDB entry and sends
 // it. Linux does the same in vxlan_xmit: a failed send drops that copy.
 func (e *Endpoint) transmit(pkt *stack.PacketBuffer) {
+	if size := pkt.Size(); size < header.EthernetMinimumSize || size-header.EthernetMinimumSize > int(e.MTU()) {
+		return
+	}
 	frame := pkt.ToBuffer()
 	defer frame.Release()
 	var hdr [64]byte
 	n, _ := frame.ReadAt(hdr[:], 0)
-	if n < header.EthernetMinimumSize {
-		return
-	}
 	var scratch [4]Remote
 	remotes := e.table.lookup(tcpip.LinkAddress(hdr[:6]), time.Now(), e.ageing(), scratch[:0])
 	if len(remotes) == 0 {
