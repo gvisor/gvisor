@@ -253,7 +253,8 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		return map[string]kernfs.Inode{
 			"max_map_count":     fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.VMPolicy.MaxMapCount, min: 0, max: math.MaxInt32}),
 			"mmap_min_addr":     fs.newInode(ctx, root, 0444, &mmapMinAddrData{k: k}),
-			"overcommit_memory": fs.newInode(ctx, root, 0444, newStaticFile("0\n")),
+			"overcommit_memory": fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.VMPolicy.OvercommitMemory, min: 0, max: 2}),
+			"overcommit_ratio":  fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.VMPolicy.OvercommitRatio, min: 0, max: math.MaxInt32}),
 		}
 	case "user":
 		return map[string]kernfs.Inode{

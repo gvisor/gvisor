@@ -304,7 +304,8 @@ var _ dynamicInode = (*meminfoData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (*meminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	mf := kernel.KernelFromContext(ctx).MemoryFile()
+	k := kernel.KernelFromContext(ctx)
+	mf := k.MemoryFile()
 	_ = mf.UpdateUsage(nil) // Best effort
 	snapshot, totalUsage := usage.MemoryAccounting.Copy()
 	totalSize := usage.TotalMemory(mf.TotalSize(), totalUsage)
@@ -345,6 +346,8 @@ func (*meminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	fmt.Fprintf(buf, "AnonPages:      %8d kB\n", anon/1024)
 	fmt.Fprintf(buf, "Mapped:         %8d kB\n", file/1024) // doesn't count mapped tmpfs, which we don't know
 	fmt.Fprintf(buf, "Shmem:          %8d kB\n", snapshot.Tmpfs/1024)
+	fmt.Fprintf(buf, "CommitLimit:    %8d kB\n", k.VMPolicy.CommitLimit(totalSize)/1024)
+	fmt.Fprintf(buf, "Committed_AS:   %8d kB\n", k.VMPolicy.CommittedBytes()/1024)
 	return nil
 }
 

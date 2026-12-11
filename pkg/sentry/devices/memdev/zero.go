@@ -98,7 +98,8 @@ func (fd *zeroFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) erro
 		opts.MappingIdentity.IncRef()
 		return nil
 	}
-	tmpfsFD, err := tmpfs.NewZeroFile(ctx, auth.CredentialsFromContext(ctx), kernel.KernelFromContext(ctx).ShmMount(), opts.Length)
+	k := kernel.KernelFromContext(ctx)
+	tmpfsFD, err := tmpfs.NewZeroFile(ctx, auth.CredentialsFromContext(ctx), k.ShmMount(), opts, k.VMPolicy)
 	if err != nil {
 		return err
 	}

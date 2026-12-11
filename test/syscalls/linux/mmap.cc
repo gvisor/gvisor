@@ -1822,10 +1822,8 @@ TEST_F(MMapTest, NoReserve) {
   EXPECT_GT(addr, 0);
 
   // Check that every page can be read/written. Technically, writing to memory
-  // could SIGSEGV in case there is no more memory available. In gVisor it
-  // would never happen though because NORESERVE is ignored. In Linux, it's
-  // possible to fail, but allocation is small enough that it's highly likely
-  // to succeed.
+  // could SIGSEGV if memory runs out. This mapping is small enough that
+  // every page should be available.
   for (size_t j = 0; j < kSize; j += kPageSize) {
     EXPECT_EQ(0, reinterpret_cast<char*>(addr)[j]);
     reinterpret_cast<char*>(addr)[j] = j;

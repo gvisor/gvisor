@@ -66,6 +66,7 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 		NoReplace: noReplace,
 		Map32Bit:  map32bit,
 		Private:   private,
+		NoReserve: flags&linux.MAP_NORESERVE != 0 && t.Kernel().VMPolicy.OvercommitMemory.Load() != 2,
 		Perms: hostarch.AccessType{
 			Read:    linux.PROT_READ&prot != 0,
 			Write:   linux.PROT_WRITE&prot != 0,
@@ -133,7 +134,7 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 	} else if shared {
 		// Back shared anonymous mappings with an anonymous tmpfs file.
 		opts.Offset = 0
-		file, err := tmpfs.NewZeroFile(t, t.Credentials(), t.Kernel().ShmMount(), opts.Length)
+		file, err := tmpfs.NewZeroFile(t, t.Credentials(), t.Kernel().ShmMount(), &opts, t.Kernel().VMPolicy)
 		if err != nil {
 			return 0, nil, err
 		}

@@ -142,11 +142,19 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		vgap = mm.vmas.FindGap(ar.Start)
 	}
 
+	committed := opts.Private && opts.Perms.Write && !opts.NoReserve
+	if committed && !mm.policy.Reserve(mm.mf, opts.Length) {
+		return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
+	}
+
 	// Inform the Mappable, if any, of the new mapping.
 	if opts.Mappable != nil {
 		// The expression for writable is vma.canWriteMappableLocked(), but we
 		// don't yet have a vma.
 		if err := opts.Mappable.AddMapping(ctx, mm, ar, opts.Offset, !opts.Private && opts.MaxPerms.Write); err != nil {
+			if committed {
+				mm.policy.Unreserve(opts.Length)
+			}
 			return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, err
 		}
 	}
@@ -165,6 +173,8 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		effectivePerms: opts.Perms.Effective(),
 		maxPerms:       opts.MaxPerms,
 		private:        opts.Private,
+		noReserve:      opts.NoReserve,
+		committed:      committed,
 		growsDown:      opts.GrowsDown,
 		isStack:        opts.Stack,
 		eagerForkCopy:  opts.EagerForkCopy,
@@ -504,6 +514,9 @@ func (mm *MemoryManager) removeVMAsLocked(ctx context.Context, ar hostarch.AddrR
 		if vma.id != nil {
 			droppedIDs = append(droppedIDs, vma.id)
 		}
+		if vma.committed {
+			mm.policy.Unreserve(uint64(vmaAR.Length()))
+		}
 		mm.usageAS -= uint64(vmaAR.Length()) // +checklocksignore
 		if vma.isPrivateDataLocked() {
 			mm.dataAS -= uint64(vmaAR.Length()) // +checklocksignore
@@ -583,6 +596,8 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 		vma1.realPerms != vma2.realPerms ||
 		vma1.maxPerms != vma2.maxPerms ||
 		vma1.private != vma2.private ||
+		vma1.noReserve != vma2.noReserve ||
+		vma1.committed != vma2.committed ||
 		vma1.growsDown != vma2.growsDown ||
 		vma1.isStack != vma2.isStack ||
 		vma1.mlockMode != vma2.mlockMode ||
