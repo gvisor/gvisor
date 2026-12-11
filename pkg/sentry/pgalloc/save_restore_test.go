@@ -218,6 +218,36 @@ func TestUnaccountedUsage(t *testing.T) {
 	}
 }
 
+func TestRestoreMemoryFileMetadataAllocations(t *testing.T) {
+	// Repeating the version field fills the block without requiring
+	// allocations for decoded ranges or unknown fields.
+	const size = 4 << 20
+	record := binary.LittleEndian.AppendUint64(nil, size)
+	record = append(record, bytes.Repeat([]byte{8, 1}, size/2)...)
+	var r bytes.Reader
+	var pb pgallocpb.MemoryFileMetadataProto
+	allocs := testing.AllocsPerRun(3, func() {
+		r.Reset(record)
+		if err := readMemoryFileMetadata(&r, &pb, maxRestoreMetadataPrealloc); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Logf("4 MiB metadata: %.0f allocations", allocs)
+	if allocs > 2 {
+		t.Errorf("restore allocated %.0f times; want only the length and payload buffers", allocs)
+	}
+}
+
+func TestSkipInlineMemoryFileRejectsTruncatedMetadata(t *testing.T) {
+	for _, length := range []uint64{1 << 40, 1 << 63, ^uint64(0)} {
+		data := binary.LittleEndian.AppendUint64(nil, length)
+		data = append(data, 8, 1)
+		if err := SkipInlineMemoryFile(bytes.NewReader(data)); err == nil {
+			t.Errorf("accepted two bytes of %d-byte metadata", length)
+		}
+	}
+}
+
 func TestSkipInlineMemoryFileRejectsInvalidAllocatorRanges(t *testing.T) {
 	metadata := pgallocpb.MemoryFileMetadataProto{
 		Version: 1,

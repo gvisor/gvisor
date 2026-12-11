@@ -127,9 +127,6 @@ func Save(ctx context.Context, w io.Writer, rootPtr any) (Stats, error) {
 	err := safely(func() {
 		es.Save(reflect.ValueOf(rootPtr).Elem())
 	})
-	if err == nil {
-		es.stats.legacyObjects = uint64(len(es.pending))
-	}
 	return es.stats, err
 }
 
@@ -159,9 +156,6 @@ func Load(ctx context.Context, r io.Reader, rootPtr any) (Stats, error) {
 	err = safely(func() {
 		ds.Load(reflect.ValueOf(rootPtr).Elem(), hdr.Length)
 	})
-	if err == nil {
-		ds.stats.legacyObjects = hdr.Length
-	}
 	return ds.stats, err
 }
 
