@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/goid"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -364,6 +365,7 @@ func (e *Endpoint) ResumeLink() {
 
 	sock, err := acquireSocket(s, e)
 	if err != nil {
+		log.Warningf("VXLAN NIC %d (VNI %d) cannot resume reception on UDP port %d: %v", e.cfg.ID, e.cfg.VNI, e.cfg.Port, err)
 		return
 	}
 	e.mu.Lock()
