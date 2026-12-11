@@ -254,6 +254,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"max_map_count":     fs.newInode(ctx, root, 0444, newStaticFile("2147483647\n")),
 			"mmap_min_addr":     fs.newInode(ctx, root, 0444, &mmapMinAddrData{k: k}),
 			"overcommit_memory": fs.newInode(ctx, root, 0444, newStaticFile("0\n")),
+			"swappiness":        fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.Swappiness, min: 0, max: 200}),
 		}
 	case "user":
 		return map[string]kernfs.Inode{
