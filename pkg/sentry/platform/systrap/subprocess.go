@@ -48,13 +48,6 @@ var (
 	// maximumUserAddress is the exclusive native host bound used for cleanup.
 	maximumUserAddress uintptr
 
-	// maxRandomOffsetOfStubAddress is the maximum offset for randomizing a
-	// stub address.
-	//
-	// Note: Tools like ThreadSanitizer don't like when the memory layout
-	// is changed significantly.
-	maxRandomOffsetOfStubAddress uintptr
-
 	// maxStubUserAddress is the largest possible user address for
 	// processes running inside gVisor. It is fixed because
 	// * we don't want to reveal a stub address.

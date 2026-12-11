@@ -43,7 +43,8 @@ type addressSpaceLayout struct {
 
 var activeAddressSpaceLayout = layoutForTaskSize(1<<48, hostarch.PageSize)
 
-func layoutForTaskSize(taskSize, pageSize uintptr) addressSpaceLayout {
+func layoutForTaskSize(nativeTaskSize, pageSize uintptr) addressSpaceLayout {
+	taskSize := GuestTaskSize(nativeTaskSize, pageSize)
 	page := hostarch.Addr(pageSize)
 	layout := addressSpaceLayout{
 		taskSize:     hostarch.Addr(taskSize),
@@ -64,9 +65,6 @@ func layoutForTaskSize(taskSize, pageSize uintptr) addressSpaceLayout {
 		layout.maxMmapRand = (1 << 24) * page
 		layout.minMmapRand = (1 << 18) * page
 		layout.preferredTopDownBaseMin = 0x5800000000 + (16 << 30)
-	case 1 << 42:
-		// The 64 KiB kernel's ASLR limit can exceed this address space.
-		layout.maxMmapRand = layout.taskSize / 8
 	case 1 << 47:
 		layout.maxMmapRand = (1 << 30) * page
 	case 1 << 48:

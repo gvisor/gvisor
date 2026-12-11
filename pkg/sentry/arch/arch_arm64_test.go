@@ -25,22 +25,25 @@ import (
 
 func TestARM64MmapLayout(t *testing.T) {
 	for _, tc := range []struct {
-		pageSize uintptr
-		vaBits   uint
-		pieBits  uint
+		pageSize  uintptr
+		vaBits    uint
+		guestBits uint
+		pieBits   uint
 	}{
-		{16 << 10, 36, 36},
-		{16 << 10, 47, 47},
-		{16 << 10, 48, 48},
-		{16 << 10, 52, 47},
-		{64 << 10, 42, 42},
-		{4 << 10, 39, 39},
-		{4 << 10, 52, 48},
-		{64 << 10, 52, 48},
+		{16 << 10, 36, 36, 36},
+		{16 << 10, 47, 47, 47},
+		{16 << 10, 48, 48, 48},
+		{16 << 10, 52, 52, 47},
+		{4 << 10, 39, 39, 39},
+		{4 << 10, 48, 48, 48},
+		{4 << 10, 52, 52, 48},
+		{64 << 10, 42, 39, 39},
+		{64 << 10, 48, 48, 48},
+		{64 << 10, 52, 52, 48},
 	} {
 		t.Run(fmt.Sprintf("%dKiB/%dVA", tc.pageSize>>10, tc.vaBits), func(t *testing.T) {
-			taskSize := uintptr(1) << tc.vaBits
-			a := layoutForTaskSize(taskSize, tc.pageSize)
+			taskSize := uintptr(1) << tc.guestBits
+			a := layoutForTaskSize(1<<tc.vaBits, tc.pageSize)
 			guestLimit := hostarch.Addr(taskSize) - (hostarch.Addr(taskSize) >> 7)
 			stackLimits := limits.NewLimitSet()
 			for _, scenario := range []struct {
@@ -98,8 +101,12 @@ func TestConfigureAddressSpaceNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := uintptr(l.MaxAddr); got != taskSize {
-		t.Errorf("native MaxAddr = %#x, want %#x", got, taskSize)
+	want := taskSize
+	if hostarch.PageSize == 64<<10 && taskSize == 1<<42 {
+		want = 1 << 39
+	}
+	if got := uintptr(l.MaxAddr); got != want {
+		t.Errorf("guest MaxAddr = %#x, want %#x on native task size %#x", got, want, taskSize)
 	}
 }
 
