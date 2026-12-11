@@ -1,5 +1,5 @@
 load("//tools:defs.bzl", "bzl_library", "go_binary", "go_reset_target", "select_goarch", "select_goos")
-load("//tools/nogo:defs.bzl", "nogo_stdlib", "nogo_target")
+load("//tools/nogo:defs.bzl", "nogo_stdlib", "nogo_target", "sdk_objdump")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -11,6 +11,10 @@ nogo_target(
     goarch = select_goarch(),
     goos = select_goos(),
     visibility = ["//visibility:public"],
+)
+
+sdk_objdump(
+    name = "objdump",
 )
 
 nogo_stdlib(
