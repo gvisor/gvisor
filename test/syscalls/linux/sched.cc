@@ -26,6 +26,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -154,13 +155,15 @@ int ProcStatPolicy() {
 }
 
 TEST(SchedSetschedulerTest, ProcStatReportsPolicy) {
-  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(schedulerCleanup());
-
-  struct sched_param param = {};
-  for (int policy : {SCHED_BATCH, SCHED_IDLE}) {
-    ASSERT_THAT(sched_setscheduler(0, policy, &param), SyscallSucceeds());
-    EXPECT_EQ(ProcStatPolicy(), policy);
-  }
+  // Use a separate thread: without CAP_SYS_NICE a thread may not be able to
+  // leave SCHED_IDLE, so the test thread must keep its original policy.
+  std::thread([] {
+    struct sched_param param = {};
+    for (int policy : {SCHED_BATCH, SCHED_IDLE}) {
+      ASSERT_THAT(sched_setscheduler(0, policy, &param), SyscallSucceeds());
+      EXPECT_EQ(ProcStatPolicy(), policy);
+    }
+  }).join();
 }
 
 TEST(SchedAttrTest, InvalidPIDReturnsEINVAL) {
