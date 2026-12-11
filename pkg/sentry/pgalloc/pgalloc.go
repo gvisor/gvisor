@@ -1446,8 +1446,7 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 				f.memAcct.MutateFullRange(wasteFR, func(maseg memAcctIterator) bool {
 					ma := maseg.ValuePtr()
 					if ma.swap != nil {
-						f.swap.release(ma.swap)
-						ma.swap = nil
+						f.swap.drop(ma)
 					}
 					if !f.opts.DisableMemoryAccounting && ma.knownCommitted {
 						usage.MemoryAccounting.Move(maseg.Range().Length(), usage.System, ma.kind, ma.memCgID)

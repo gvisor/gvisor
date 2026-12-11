@@ -135,6 +135,11 @@ func (c *cgroup) newController(cType kernel.Cgroup2Ctrl) controller {
 		memCtrl := &memory{c: c, parent: memParent, id: c.memoryID}
 		memCtrl.maxBytes.Store(math.MaxInt64)
 		memCtrl.highBytes.Store(math.MaxInt64)
+		memCtrl.swap.maxBytes.Store(math.MaxInt64)
+		memCtrl.swap.highBytes.Store(math.MaxInt64)
+		if memParent != nil {
+			c.fs.kernel.MemoryFile().SetSwapAccount(memCtrl.id, memCtrl)
+		}
 		return memCtrl
 	case kernel.Cgroup2PIDs:
 		var pidsParent *pids

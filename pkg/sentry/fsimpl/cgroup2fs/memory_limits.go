@@ -142,14 +142,21 @@ func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOption
 	fs.treeMu.RLock()
 	defer fs.treeMu.RUnlock()
 	root := fs.root.Inode().(*cgroup)
+	var controllers []*memory
 	restore := func(c *cgroup) bool {
 		if m, ok := c.ctrls[kernel.Cgroup2Memory].(*memory); ok { // +checklocksforce: c.fs is fs.
-			fs.updateMemoryEnforcer(m)
+			if m.parent != nil {
+				fs.kernel.MemoryFile().SetSwapAccount(m.id, m)
+			}
+			controllers = append(controllers, m)
 		}
 		return true
 	}
 	restore(root)
 	root.walkSubtreeLocked(restore) // +checklocksforce: root.fs is fs.
+	for _, m := range controllers {
+		fs.updateMemoryEnforcer(m)
+	}
 	return nil
 }
 
