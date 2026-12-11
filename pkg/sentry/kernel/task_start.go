@@ -114,8 +114,8 @@ type TaskConfig struct {
 	// UserCounters is user resource counters.
 	UserCounters *UserCounters
 
-	// SessionKeyring is the session keyring associated with the parent task.
-	// It may be nil.
+	// SessionKeyring is the reference to the parent's session transferred to
+	// the new task, or nil.
 	SessionKeyring *auth.Key
 
 	// Personality is the personality of the parent task.
@@ -150,6 +150,9 @@ func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	var err error
 	cleanup := func() {
 		cfg.TaskImage.release(ctx)
+		if cfg.SessionKeyring != nil {
+			cfg.SessionKeyring.DecRef()
+		}
 		cfg.Credentials.UserNamespace.DecRef(ctx)
 		cfg.FSContext.DecRef(ctx)
 		cfg.FDTable.DecRef(ctx)

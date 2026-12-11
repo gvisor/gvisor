@@ -1,4 +1,4 @@
-load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
+load("//pkg/sync/locking:locking.bzl", "declare_mutex")
 load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
@@ -54,11 +54,18 @@ declare_mutex(
     prefix = "userNamespace",
 )
 
-declare_rwmutex(
+declare_mutex(
     name = "keyset_mutex",
     out = "keyset_mutex.go",
     package = "auth",
     prefix = "keyset",
+)
+
+declare_mutex(
+    name = "keyquotas_mutex",
+    out = "keyquotas_mutex.go",
+    package = "auth",
+    prefix = "keyQuotas",
 )
 
 go_library(
@@ -75,6 +82,8 @@ go_library(
         "id_map_range.go",
         "id_map_set.go",
         "key.go",
+        "key_quota.go",
+        "keyquotas_mutex.go",
         "keyset_mutex.go",
         "landlock.go",
         "user_namespace.go",
@@ -101,10 +110,14 @@ go_library(
 
 go_test(
     name = "auth_test",
-    srcs = ["capability_set_test.go"],
+    srcs = [
+        "capability_set_test.go",
+        "key_quota_test.go",
+    ],
     embed = [":auth"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/errors/linuxerr",
     ],
 )
