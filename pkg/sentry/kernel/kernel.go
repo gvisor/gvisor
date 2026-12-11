@@ -1275,6 +1275,10 @@ func (k *Kernel) ExtractContainerRootfsUpperLayer(ctx context.Context, r io.Read
 
 	log.Infof("Overall load took [%s] after async work", time.Since(loadStart))
 
+	return k.tarContainerRootfsUpperLayer(ctx, containerID, outFD)
+}
+
+func (k *Kernel) tarContainerRootfsUpperLayer(ctx context.Context, containerID string, outFD *os.File) error {
 	// Now call TarUpperLayer on the target container's root filesystem.
 	var mntns *vfs.MountNamespace
 	if containerID == "" {

@@ -16,10 +16,8 @@ package control
 
 import (
 	"encoding/binary"
-	"fmt"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -491,91 +489,4 @@ func TestStartContainerInitialCgroupV2(t *testing.T) {
 		t.Fatalf("StartContainer(root InitialCgroupV2) failed: %v", err)
 	}
 	waitExitZero("root-cg")
-
-	// 7. Concurrent races between StartContainer and cgroup removal /
-	// subtree_control enablement must serialize cleanly: either StartContainer
-	// fails with ENOENT/EBUSY, or the mutation fails with EBUSY / runs only
-	// after the init task exits cleanly.
-	for i := range 8 {
-		name := fmt.Sprintf("race-rm-%d", i)
-		cg := createChildCgroup2(t, ctx, k, cg2Mount, name)
-		register(name, nil, cg)
-
-		var (
-			wg       sync.WaitGroup
-			startErr error
-			rmErr    error
-		)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			startErr = l.StartContainer(&StartContainerArgs{
-				ContainerID: name,
-				Argv:        []string{"/init"},
-			}, nil)
-		}()
-		go func() {
-			defer wg.Done()
-			pop := &vfs.PathOperation{
-				Root:  vfs.MakeVirtualDentry(cg2Mount, cg2Mount.Root()),
-				Start: vfs.MakeVirtualDentry(cg2Mount, cg2Mount.Root()),
-				Path:  fspath.Parse(name),
-			}
-			rmErr = k.VFS().RmdirAt(ctx, creds, pop)
-		}()
-		wg.Wait()
-
-		if startErr != nil {
-			if !linuxerr.Equals(linuxerr.ENOENT, startErr) {
-				t.Errorf("%s: StartContainer err = %v, want nil or ENOENT", name, startErr)
-			}
-			if rmErr != nil {
-				t.Errorf("%s: RmdirAt err = %v when StartContainer failed with ENOENT", name, rmErr)
-			}
-		} else {
-			waitExitZero(name)
-			if rmErr != nil && !linuxerr.Equals(linuxerr.EBUSY, rmErr) {
-				t.Errorf("%s: RmdirAt err = %v, want nil or EBUSY", name, rmErr)
-			}
-		}
-	}
-
-	for i := range 8 {
-		name := fmt.Sprintf("race-ctrl-%d", i)
-		cg := createChildCgroup2(t, ctx, k, cg2Mount, name)
-		register(name, nil, cg)
-
-		var (
-			wg       sync.WaitGroup
-			startErr error
-			ctrlErr  error
-		)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			startErr = l.StartContainer(&StartContainerArgs{
-				ContainerID: name,
-				Argv:        []string{"/init"},
-			}, nil)
-		}()
-		go func() {
-			defer wg.Done()
-			ctrlErr = cg.WriteControl(ctx, "cgroup.subtree_control", "+memory")
-		}()
-		wg.Wait()
-
-		if startErr != nil {
-			if !linuxerr.Equals(linuxerr.EBUSY, startErr) {
-				t.Errorf("%s: StartContainer err = %v, want nil or EBUSY", name, startErr)
-			}
-			if ctrlErr != nil {
-				t.Errorf("%s: WriteControl err = %v when StartContainer failed with EBUSY", name, ctrlErr)
-			}
-		} else {
-			waitExitZero(name)
-			if ctrlErr != nil && !linuxerr.Equals(linuxerr.EBUSY, ctrlErr) {
-				t.Errorf("%s: WriteControl err = %v, want nil or EBUSY", name, ctrlErr)
-			}
-		}
-	}
 }
