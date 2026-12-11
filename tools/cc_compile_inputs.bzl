@@ -31,6 +31,13 @@ def _cc_compile_inputs_impl(target, ctx):
     if CcInfo in target:
         inputs.append(target[CcInfo].compilation_context.headers)
 
+        # compilation_context leaves out the headers of implementation_deps.
+        inputs.extend([
+            dep[CcInfo].compilation_context.headers
+            for dep in getattr(ctx.rule.attr, "implementation_deps", [])
+            if CcInfo in dep
+        ])
+
     # Generated sources are compiled, so they are entries in the database in
     # their own right; the header set above does not include them.
     inputs.append(depset([
@@ -45,5 +52,5 @@ def _cc_compile_inputs_impl(target, ctx):
 # built too; headers alone would already be complete at the top-level target.
 cc_compile_inputs = aspect(
     implementation = _cc_compile_inputs_impl,
-    attr_aspects = ["deps"],
+    attr_aspects = ["deps", "implementation_deps"],
 )
