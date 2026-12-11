@@ -48,14 +48,23 @@ func registerTestFamily(t *testing.T, f *Family) {
 		defer registryMu.Unlock()
 		delete(byID, f.id)
 		delete(byName, f.Name)
+		if nextID == f.id+1 {
+			nextID = f.id
+		}
 	})
 }
 
 func TestRegisterFamilyAssignsIDsAfterTheController(t *testing.T) {
 	f := &Family{Name: uniqueName("test-assign"), Version: 3, Ops: []Op{{Cmd: 1, Do: noop}}}
 	registerTestFamily(t, f)
-	if f.ID() <= ControllerID {
-		t.Errorf("ID = %#x, want an ID above %#x", f.ID(), ControllerID)
+	if got := f.ID(); got != 0x13 {
+		t.Errorf("first dynamic family ID = %#x, want 0x13", got)
+	}
+	registerTestFamily(t, &Family{Name: uniqueName("test-next")})
+	for _, id := range []uint16{0x11, 0x12} {
+		if fam := lookupID(id); fam != nil {
+			t.Errorf("reserved ID %#x assigned to %q", id, fam.Name)
+		}
 	}
 	if lookupID(f.ID()) != f || lookupName(f.Name) != f {
 		t.Error("the registry does not find the family by ID and by name")
