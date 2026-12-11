@@ -1,4 +1,4 @@
-load("//test/runner:defs.bzl", "syscall_test")
+load("//test/runner:defs.bzl", "syscall_test", "syscall_test_variants")
 load("//tools:defs.bzl", "more_shards", "most_shards")
 
 package(
@@ -1108,6 +1108,36 @@ syscall_test(
 syscall_test(
     add_hostinet = True,
     test = "//test/syscalls/linux:socket_netlink_test",
+)
+
+syscall_test_variants(
+    size = "large",
+    timeout = "long",
+    add_directfs = False,
+    nftables = True,
+    save = True,
+    tags = [
+        "local",
+        "notap",
+        "manual",
+        "nogotsan",
+    ],
+    test = "//test/syscalls/linux:socket_netlink_netfilter_test",
+)
+
+syscall_test_variants(
+    size = "large",
+    timeout = "long",
+    add_directfs = False,
+    nftables = True,
+    save_resume = True,
+    tags = [
+        "local",
+        "notap",
+        "manual",
+        "nogotsan",
+    ],
+    test = "//test/syscalls/linux:socket_netlink_netfilter_test",
 )
 
 syscall_test(

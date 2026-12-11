@@ -60,6 +60,7 @@ go_test(
         "//pkg/sentry/vfs",
         "//pkg/state",
         "//pkg/syserr",
+        "//pkg/tcpip/faketime",
         "//pkg/usermem",
     ],
 )

@@ -115,6 +115,7 @@ func (s *Socket) dumpAfterRecv(ctx context.Context, recvLen int64, peek bool) {
 	if peek {
 		return
 	}
+	s.drainRestoredDatagrams(ctx)
 	if len(d.pending) == 0 && d.dumper != nil {
 		chunk := nlmsg.NewMessageSet(d.portID, d.seq)
 		chunk.Multi = true
@@ -229,16 +230,28 @@ func (s *Socket) beforeSave() {
 	}
 }
 
+// +checklocks:s.dump.mu
+func (s *Socket) drainRestoredDatagrams(ctx context.Context) {
+	for len(s.restoreDatagrams) != 0 {
+		if sendDumpDatagram(ctx, s.connection, s.restoreDatagrams[:1]) == syserr.ErrWouldBlock {
+			return
+		}
+		s.restoreDatagrams[0] = nil
+		s.restoreDatagrams = s.restoreDatagrams[1:]
+	}
+	s.restoreDatagrams = nil
+}
+
 func (s *Socket) afterLoad(_ stdcontext.Context) {
 	resume := s.dumpResume
 	s.dumpResume = dumpResume{}
-	if resume.flags == 0 {
-		return
-	}
 	d := &s.dump
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.seq, d.portID = resume.seq, resume.portID
-	d.terminalFlags, d.result = resume.flags, resume.result
-	d.flush(context.Background(), s.connection)
+	s.drainRestoredDatagrams(context.Background())
+	if resume.flags != 0 {
+		d.seq, d.portID = resume.seq, resume.portID
+		d.terminalFlags, d.result = resume.flags, resume.result
+		d.flush(context.Background(), s.connection)
+	}
 }
