@@ -139,6 +139,7 @@ func (d *Dump) afterLoad(context.Context) {
 // NewDump starts a listing. With one, it lists the set with the name, or fails
 // with ENOENT when no such set exists. Otherwise it lists every set.
 func (r *Registry) NewDump(name string, one bool) (*Dump, error) {
+	r.reapExpiredMembers()
 	d := &Dump{reg: r, one: one}
 	if one {
 		r.mu.RLock()
