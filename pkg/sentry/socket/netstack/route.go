@@ -149,7 +149,11 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 			linux.RTA_ENCAP_TYPE:
 			return routeRequest{}, syserr.ErrNotSupported
 		case linux.RTA_SRC:
-			// Linux ignores a source for the routes of this stack.
+			// IPv4 requires a u32 even for a /0. IPv6 requires only the
+			// bytes covered by the source prefix.
+			if (!req.v6 && len(value) < header.IPv4AddressSize) || (req.v6 && len(value)*8 < int(rtMsg.SrcLen)) {
+				return routeRequest{}, syserr.ErrInvalidArgument
+			}
 		default:
 			log.Debugf("Ignoring route attribute %d", ahdr.Type)
 		}
