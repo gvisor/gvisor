@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -77,6 +78,8 @@ type lazySysDir struct {
 	// populated is true once the children of the directory have been
 	// created.
 	populated atomicbitops.Bool
+
+	devicePolicyLocks vfs.FileLocks
 }
 
 var _ kernfs.Inode = (*lazySysDir)(nil)
@@ -120,12 +123,27 @@ func (d *lazySysDir) populate(ctx context.Context) {
 
 // Lookup implements kernfs.Inode.Lookup.
 func (d *lazySysDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
+	if d.path == "net/ipv4/conf" && name != "all" && name != "default" {
+		if !netPolicyLinkExists(ctx, d.k, name) {
+			return nil, linuxerr.ENOENT
+		}
+		return d.fs.newLazySysDir(ctx, d.creds, d.k, d.path+"/"+name), nil
+	}
 	d.populate(ctx)
 	return d.StaticDirectory.Lookup(ctx, name)
 }
 
+// Valid implements kernfs.Inode.Valid.
+func (d *lazySysDir) Valid(ctx context.Context, _ *kernfs.Dentry, _ string) bool {
+	link, ok := strings.CutPrefix(d.path, "net/ipv4/conf/")
+	return !ok || link == "all" || link == "default" || netPolicyLinkExists(ctx, d.k, link)
+}
+
 // Open implements kernfs.Inode.Open.
 func (d *lazySysDir) Open(ctx context.Context, rp *vfs.ResolvingPath, kd *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if d.path == "net/ipv4/conf" {
+		return d.openIPv4DevicePolicyDir(ctx, rp, kd, opts)
+	}
 	// Populate before GenericDirectoryFD reads d.OrderedChildren.
 	d.populate(ctx)
 	return d.StaticDirectory.Open(ctx, rp, kd, opts)
@@ -312,9 +330,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		// route_localnet toggles acceptance of martian loopback packets on
 		// non-loopback NICs (kube-proxy enables this). It is backed by the
 		// IPv4 protocol's AllowExternalLoopbackTraffic option.
-		return map[string]kernfs.Inode{
-			"route_localnet": fs.newInode(ctx, root, 0644, &routeLocalnetData{stack: stack}),
-		}
+		files := fs.ipv4DevicePolicyFiles(ctx, root, path[len("net/ipv4/conf/"):])
+		files["route_localnet"] = fs.newInode(ctx, root, 0644, &routeLocalnetData{stack: stack})
+		return files
 	case "net/core":
 		return map[string]kernfs.Inode{
 			"default_qdisc": fs.newInode(ctx, root, 0444, newStaticFile("pfifo_fast")),
@@ -344,6 +362,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		return map[string]kernfs.Inode{
 			"forwarding": fs.newInode(ctx, root, 0644, &atomicInt32File{val: new(atomicbitops.Int32), min: 0, max: 1}),
 		}
+	}
+	if link, ok := strings.CutPrefix(path, "net/ipv4/conf/"); ok {
+		return fs.ipv4DevicePolicyFiles(ctx, root, link)
 	}
 	panic(fmt.Sprintf("unknown /proc/sys directory %q", path))
 }
