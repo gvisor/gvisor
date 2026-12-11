@@ -56,7 +56,10 @@ func openerNetNS(ctx context.Context, k *kernel.Kernel) *inet.Namespace {
 }
 
 func (f *netPolicyFile) Generate(ctx context.Context, dst *bytes.Buffer) error {
-	data := netPolicyData{ns: openerNetNS(ctx, kernel.KernelFromContext(ctx)), file: f}
+	data, err := f.openData(openerNetNS(ctx, kernel.KernelFromContext(ctx)))
+	if err != nil {
+		return err
+	}
 	return data.Generate(ctx, dst)
 }
 
@@ -78,20 +81,30 @@ func (f *netPolicyFile) Valid(ctx context.Context, parent *kernfs.Dentry, name s
 	return netPolicyLinkExists(ctx, kernel.KernelFromContext(ctx), f.link)
 }
 
-func (f *netPolicyFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
-	ns := openerNetNS(ctx, kernel.KernelFromContext(ctx))
+func (f *netPolicyFile) openData(ns *inet.Namespace) (*netPolicyData, error) {
 	st, ok := ns.Stack().(*netstack.Stack)
 	if !ok {
 		return nil, linuxerr.ENOENT
 	}
+	data := &netPolicyData{ns: ns, file: f}
 	if f.kind == devicePolicy {
-		if _, err := st.Stack.IPv4DeviceSetting(f.link, stack.IPv4DeviceSetting(f.index)); err != nil {
+		registration, err := st.Stack.OpenIPv4Device(f.link)
+		if err != nil {
 			return nil, linuxerr.ENOENT
 		}
+		data.registration = registration
+	}
+	return data, nil
+}
+
+func (f *netPolicyFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	ns := openerNetNS(ctx, kernel.KernelFromContext(ctx))
+	data, err := f.openData(ns)
+	if err != nil {
+		return nil, err
 	}
 	ns.IncRef()
-	fd := &netPolicyFD{ns: ns}
-	data := &netPolicyData{ns: ns, file: f}
+	fd := &netPolicyFD{policy: data}
 	if err := fd.InitWithImpl(fd, rp.Mount(), d, data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
 		ns.DecRef(ctx)
 		return nil, err
@@ -102,18 +115,47 @@ func (f *netPolicyFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kern
 // +stateify savable
 type netPolicyFD struct {
 	kernfs.DynamicBytesFD
-	ns *inet.Namespace
+	policy *netPolicyData
+}
+
+// DynamicBytesFD may satisfy a continued read from its cache without
+// calling Generate. The registration must still be live for that read.
+func (fd *netPolicyFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	if err := fd.policy.checkRegistration(); err != nil {
+		return 0, err
+	}
+	return fd.DynamicBytesFD.Read(ctx, dst, opts)
+}
+
+// PRead implements vfs.FileDescriptionImpl.PRead.
+func (fd *netPolicyFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	if err := fd.policy.checkRegistration(); err != nil {
+		return 0, err
+	}
+	return fd.DynamicBytesFD.PRead(ctx, dst, offset, opts)
 }
 
 func (fd *netPolicyFD) Release(ctx context.Context) {
 	fd.DynamicBytesFD.Release(ctx)
-	fd.ns.DecRef(ctx)
+	fd.policy.ns.DecRef(ctx)
 }
 
 // +stateify savable
 type netPolicyData struct {
-	ns   *inet.Namespace
-	file *netPolicyFile
+	ns           *inet.Namespace
+	file         *netPolicyFile
+	registration *stack.IPv4DeviceRegistration
+}
+
+func (d *netPolicyData) checkRegistration() error {
+	if d.registration == nil {
+		return nil
+	}
+	st, ok := d.ns.Stack().(*netstack.Stack)
+	if !ok || !d.registration.Valid(st.Stack) {
+		return linuxerr.ENOENT
+	}
+	return nil
 }
 
 func (d *netPolicyData) Generate(ctx context.Context, dst *bytes.Buffer) error {
@@ -127,7 +169,7 @@ func (d *netPolicyData) Generate(ctx context.Context, dst *bytes.Buffer) error {
 	switch f.kind {
 	case devicePolicy:
 		var v int32
-		v, err = st.Stack.IPv4DeviceSetting(f.link, stack.IPv4DeviceSetting(f.index))
+		v, err = d.registration.Read(st.Stack, stack.IPv4DeviceSetting(f.index))
 		value = int64(v)
 	}
 	if err != nil {
@@ -138,6 +180,9 @@ func (d *netPolicyData) Generate(ctx context.Context, dst *bytes.Buffer) error {
 }
 
 func (d *netPolicyData) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if err := d.checkRegistration(); err != nil {
+		return 0, err
+	}
 	if err := d.file.checkPermissions(ctx, auth.CredentialsFromContext(ctx), d.ns, vfs.MayWrite); err != nil {
 		return 0, linuxerr.EPERM
 	}
@@ -157,7 +202,7 @@ func (d *netPolicyData) Write(ctx context.Context, fd *vfs.FileDescription, src 
 	var setErr tcpip.Error
 	switch f.kind {
 	case devicePolicy:
-		setErr = st.Stack.SetIPv4DeviceSetting(f.link, stack.IPv4DeviceSetting(f.index), values[0])
+		setErr = d.registration.Write(st.Stack, stack.IPv4DeviceSetting(f.index), values[0])
 	}
 	if setErr != nil {
 		return 0, syserr.TranslateNetstackError(setErr).ToError()

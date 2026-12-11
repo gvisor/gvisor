@@ -157,10 +157,13 @@ go_test(
         "//pkg/sentry/inet",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/socket/netstack",
         "//pkg/sentry/vfs",
         "//pkg/tcpip",
+        "//pkg/tcpip/link/channel",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
+        "//pkg/tcpip/stack",
         "//pkg/usermem",
     ],
 )

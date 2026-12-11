@@ -1355,7 +1355,10 @@ func (s *Stack) SetNICName(id tcpip.NICID, name string) tcpip.Error {
 	if !ok {
 		return &tcpip.ErrUnknownNICID{}
 	}
-	nic.setName(name)
+	if nic.Name() != name {
+		nic.ipv4Registration = nil
+		nic.setName(name)
+	}
 	return nil
 }
 
