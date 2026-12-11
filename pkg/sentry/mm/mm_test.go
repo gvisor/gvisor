@@ -49,7 +49,7 @@ var (
 
 func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapDirection arch.MmapDirection) *MemoryManager {
 	p := platform.FromContext(ctx)
-	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx))
+	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx), NewVMPolicy())
 	if err != nil {
 		t.Fatalf("failed to create MemoryManager: %s", err)
 	}
@@ -157,6 +157,51 @@ func TestDataASUpdates(t *testing.T) {
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
+	}
+}
+
+func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+		Private:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	middle := addr + pageSizeAddr
+	mm.policy.MaxMapCount.Store(2)
+	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("split into three mappings with two slots: got %v, want ENOMEM", err)
+	}
+	mm.policy.MaxMapCount.Store(3)
+	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	mm.policy.MaxMapCount.Store(1)
+	if _, err := child.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("child above limit: got %v, want ENOMEM", err)
+	}
+	if err := mm.MProtect(middle, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MUnmap(ctx, middle, pageSize); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("unmap creating a hole: got %v, want ENOMEM", err)
+	}
+	if err := mm.MUnmap(ctx, addr, 3*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); err != nil {
+		t.Fatalf("map after unmap: %v", err)
 	}
 }
 

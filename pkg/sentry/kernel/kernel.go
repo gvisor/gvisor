@@ -421,6 +421,8 @@ type Kernel struct {
 	// MaxFDLimit specifies the maximum file descriptor number that can be
 	// used by processes.
 	MaxFDLimit atomicbitops.Int32
+	// VMPolicy applies to every address space in the kernel.
+	VMPolicy *mm.VMPolicy
 
 	// devGofers maps containers (using its name) to its device gofer client.
 	//
@@ -661,6 +663,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 		args.MaxFDLimit = MaxFdLimit
 	}
 	k.MaxFDLimit.Store(args.MaxFDLimit)
+	k.VMPolicy = mm.NewVMPolicy()
 	k.extMu.Lock()
 	k.containerNames = make(map[string]string)
 	k.containerEnvs = make(map[string][]string)
