@@ -32,6 +32,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/ipset"
 	"gvisor.dev/gvisor/pkg/log"
 	cryptorand "gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -133,6 +134,9 @@ type Stack struct {
 
 	// handleLocal allows non-loopback interfaces to loop packets.
 	handleLocal bool
+
+	// +checklocks:mu
+	ipSets *ipset.Registry
 
 	// tables are the iptables packet filtering and manipulation rules.
 	// TODO(gvisor.dev/issue/4595): S/R this field.
@@ -2618,6 +2622,16 @@ func (s *Stack) IsInGroup(nicID tcpip.NICID, multicastAddr netip.Addr) (bool, tc
 		return nic.isInGroup(multicastAddr), nil
 	}
 	return false, &tcpip.ErrUnknownNICID{}
+}
+
+// IPSets returns the network namespace's registry, initializing it on demand.
+func (s *Stack) IPSets() *ipset.Registry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ipSets == nil {
+		s.ipSets = ipset.NewRegistryWithClock(s.clock)
+	}
+	return s.ipSets
 }
 
 // IPTables returns the stack's iptables.
