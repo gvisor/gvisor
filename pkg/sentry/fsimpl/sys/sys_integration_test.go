@@ -262,11 +262,26 @@ func TestNUMATopology(t *testing.T) {
 		"possible":          linux.DT_REG,
 		"node0":             linux.DT_DIR,
 	})
-	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/devices/system/node/node0")), map[string]testutil.DirentType{
+	cores := kernel.KernelFromContext(s.Ctx).ApplicationCores()
+	node0Dirents := map[string]testutil.DirentType{
 		"cpumap":   linux.DT_REG,
 		"cpulist":  linux.DT_REG,
 		"distance": linux.DT_REG,
-	})
+	}
+	for i := range cores {
+		node0Dirents[fmt.Sprintf("cpu%d", i)] = linux.DT_LNK
+	}
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/devices/system/node/node0")), node0Dirents)
+	for i := range cores {
+		p := fmt.Sprintf("/devices/system/node/node0/cpu%d", i)
+		got, err := s.VFS.ReadlinkAt(s.Ctx, s.Creds, s.PathOpAtRoot(p))
+		if err != nil {
+			t.Fatalf("ReadlinkAt(%q): %v", p, err)
+		}
+		if want := fmt.Sprintf("../../cpu/cpu%d", i); got != want {
+			t.Errorf("ReadlinkAt(%q) = %q, want %q", p, got, want)
+		}
+	}
 
 	for p, want := range map[string]string{
 		"/devices/system/node/online":            "0\n",
@@ -762,6 +777,15 @@ func TestRDMASysfs(t *testing.T) {
 	defer s.Destroy()
 
 	const nicLeaf = "/devices/pci0000:07/0000:07:01.0/0000:0c:00.0"
+	cores := kernel.KernelFromContext(s.Ctx).ApplicationCores()
+	node0Dirents := map[string]testutil.DirentType{
+		"cpumap":   linux.DT_REG,
+		"cpulist":  linux.DT_REG,
+		"distance": linux.DT_REG,
+	}
+	for i := range cores {
+		node0Dirents[fmt.Sprintf("cpu%d", i)] = linux.DT_LNK
+	}
 	for p, want := range map[string]map[string]testutil.DirentType{
 		"/devices/pci0000:07": {
 			"0000:07:01.0": linux.DT_DIR,
@@ -846,11 +870,7 @@ func TestRDMASysfs(t *testing.T) {
 			"has_normal_memory": linux.DT_REG,
 			"node0":             linux.DT_DIR,
 		},
-		"/devices/system/node/node0": {
-			"cpumap":   linux.DT_REG,
-			"cpulist":  linux.DT_REG,
-			"distance": linux.DT_REG,
-		},
+		"/devices/system/node/node0": node0Dirents,
 	} {
 		pop := s.PathOpAtRoot(p)
 		s.AssertAllDirentTypes(s.ListDirents(pop), want)
@@ -860,7 +880,7 @@ func TestRDMASysfs(t *testing.T) {
 	// The NIC, on the second of two host nodes with CPUs, is local to the
 	// second half of them.
 	wantCPUList, wantNICCPUList := "0\n", "0\n"
-	if cores := kernel.KernelFromContext(s.Ctx).ApplicationCores(); cores > 1 {
+	if cores > 1 {
 		wantCPUList = fmt.Sprintf("0-%d\n", cores-1)
 		wantNICCPUList = fmt.Sprintf("%d-%d\n", cores/2, cores-1)
 		if cores == 2 {

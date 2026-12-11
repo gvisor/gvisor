@@ -290,6 +290,20 @@ TEST(SysfsCPUTopologyTest, IDsAreConsistent) {
   }
 }
 
+TEST(SysfsCPUTopologyTest, NodeCPUEntriesLinkToCPUTopology) {
+  constexpr char kNode[] = "/sys/devices/system/node/node0";
+  const std::string list = absl::StrCat(kNode, "/cpulist");
+  SKIP_IF(!IsRunningOnGvisor() && access(list.c_str(), F_OK) < 0 && errno == ENOENT);
+  const std::set<int> cpus = ASSERT_NO_ERRNO_AND_VALUE(ReadCPUList(list));
+  ASSERT_FALSE(cpus.empty());
+  for (int cpu : cpus) {
+    SCOPED_TRACE(absl::StrCat("cpu", cpu));
+    const std::string target =
+        ASSERT_NO_ERRNO_AND_VALUE(ReadLink(absl::StrCat(kNode, "/cpu", cpu)));
+    EXPECT_EQ(target, absl::StrCat("../../cpu/cpu", cpu));
+  }
+}
+
 TEST(SysfsCPUTopologyTest, StableAcrossSaveRestore) {
   const std::map<int, CPUTopology> before =
       ASSERT_NO_ERRNO_AND_VALUE(ReadAllTopology());
