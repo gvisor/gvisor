@@ -240,9 +240,9 @@ func (t *thread) nativeFault(regs *arch.Registers, trap, info *linux.SignalInfo)
 	}
 	const (
 		faultAddressOffset = 176 // offsetof(ucontext, uc_mcontext.fault_address)
-		reservedOffset = 464 // offsetof(ucontext, uc_mcontext.__reserved)
-		reservedSize = 4096
-		esrMagic = 0x45535201
+		reservedOffset     = 464 // offsetof(ucontext, uc_mcontext.__reserved)
+		reservedSize       = 4096
+		esrMagic           = 0x45535201
 	)
 	uc := uintptr(regs.Regs[2])
 	if uc != uintptr(regs.Sp)+128 {
