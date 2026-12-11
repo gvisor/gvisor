@@ -315,6 +315,7 @@ go_test(
         "//pkg/tcpip/prependable",
         "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/icmp",
+        "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/udp",
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
@@ -334,6 +335,7 @@ go_test(
         "neighbor_entry_test.go",
         "nic_test.go",
         "packet_buffer_test.go",
+        "transport_demuxer_internal_test.go",
     ],
     embed = [":stack"],
     deps = [
@@ -343,6 +345,7 @@ go_test(
         "//pkg/tcpip",
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/ports",
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/tcpconntrack",

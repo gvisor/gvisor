@@ -462,6 +462,14 @@ type Endpoint struct {
 	boundPortFlags    ports.Flags
 	boundDest         netip.AddrPort
 
+	// registeredPortFlags stores the flags the endpoint's demuxer
+	// registration was made with. They match boundPortFlags except for a
+	// listener whose SO_REUSEPORT was set after bind, because listen
+	// registers with the live portFlags. Cleanup of a registration must
+	// use these flags, and releasing the port must keep using
+	// boundPortFlags.
+	registeredPortFlags ports.Flags
+
 	// boundAddr is the local address that was used to reserve the port. It
 	// differs from TransportEndpointInfo.ID.Local.Addr() when the endpoint is
 	// bound to the wildcard address and connects using a concrete address.
@@ -615,6 +623,10 @@ type Endpoint struct {
 
 	// owner is used to get uid and gid of the packet.
 	owner tcpip.PacketOwner
+
+	// ownerUID is the socket's filesystem UID at creation. The task in owner
+	// can change credentials before bind or listen.
+	ownerUID uint32
 
 	// ops is used to get socket level options.
 	ops tcpip.SocketOptions
@@ -1146,7 +1158,7 @@ func (e *Endpoint) closeNoShutdownLocked() {
 	// in Listen() when trying to register.
 	if e.EndpointState() == StateListen && e.isPortReserved {
 		if e.isRegistered {
-			e.stack.StartTransportEndpointCleanup(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
+			e.stack.StartTransportEndpointCleanup(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.registeredPortFlags, e.boundBindToDevice)
 			e.isRegistered = false
 		}
 
@@ -1264,7 +1276,7 @@ func (e *Endpoint) cleanupLocked() {
 	e.keepalive.timer.cleanup()
 
 	if e.isRegistered {
-		e.stack.StartTransportEndpointCleanup(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
+		e.stack.StartTransportEndpointCleanup(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.registeredPortFlags, e.boundBindToDevice)
 		e.isRegistered = false
 	}
 
@@ -1421,6 +1433,17 @@ func (e *Endpoint) ModerateRecvBuf(copied int) {
 // SetOwner implements tcpip.Endpoint.SetOwner.
 func (e *Endpoint) SetOwner(owner tcpip.PacketOwner) {
 	e.owner = owner
+	if owner != nil {
+		e.ownerUID = owner.KUID()
+	}
+}
+
+// CanSharePortWith reports whether this listener allows another endpoint
+// with SO_REUSEPORT to share its port. The demuxer calls it with its lock
+// held, so it must not take an endpoint lock.
+func (e *Endpoint) CanSharePortWith(other stack.TransportEndpoint) bool {
+	candidate, ok := other.(*Endpoint)
+	return ok && e.ownerUID == candidate.ownerUID && e.ops.GetReusePort()
 }
 
 // +checklocks:e.mu
@@ -2616,6 +2639,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	}
 
 	e.isRegistered = true
+	e.registeredPortFlags = e.boundPortFlags
 	r.Acquire()
 	e.route = r
 	e.boundNICID = nicID
@@ -2851,13 +2875,18 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	// we set it to listen so that incoming packets will just be queued to the
 	// inbound segment queue by the TCP processor.
 	e.setEndpointState(StateListen)
-	// Register the endpoint.
-	if err := e.stack.RegisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice); err != nil {
-		e.transitionToStateCloseLocked()
+	// Register the endpoint. Listen checks overlaps with the live
+	// flags; the reservation keeps boundPortFlags.
+	if err := e.stack.RegisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.portFlags, e.boundBindToDevice); err != nil {
+		// Linux keeps the socket bound when listen fails so a later
+		// listen can succeed. Restore the bound state, keeping the
+		// port reservation and bound fields.
+		e.setEndpointState(StateBound)
 		return err
 	}
 
 	e.isRegistered = true
+	e.registeredPortFlags = e.portFlags
 
 	// The queue may be non-zero when we're restoring the endpoint, and it
 	// may be pre-populated with some previously accepted (but not Accepted)
@@ -2933,7 +2962,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		return &tcpip.ErrAlreadyBound{}
 	}
 
-	e.BindAddr = addr.Addr
+	bindAddr := addr.Addr
 	addr, netProto, err := e.checkV4MappedLocked(addr, true /* bind */)
 	if err != nil {
 		return err
@@ -2960,7 +2989,6 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		if nic == 0 {
 			return &tcpip.ErrBadLocalAddress{}
 		}
-		e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, e.TransportEndpointInfo.ID.Local.Port())
 	}
 
 	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
@@ -2973,17 +3001,10 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		Dest:         netip.AddrPort{},
 	}
 	port, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, func(p uint16) (bool, tcpip.Error) {
-		id := e.TransportEndpointInfo.ID
-		id.Local = netip.AddrPortFrom(id.Local.Addr(), p)
-		// CheckRegisterTransportEndpoint should only return an error if there is a
-		// listening endpoint bound with the same id and portFlags and bindToDevice
-		// options.
-		//
-		// NOTE: Only listening and connected endpoint register with
-		// demuxer. Further connected endpoints always have a remote
-		// address/port. Hence this will only return an error if there is a matching
-		// listening endpoint.
-		if err := e.stack.CheckRegisterTransportEndpoint(netProtos, ProtocolNumber, id, e.portFlags, bindToDevice); err != nil {
+		id := stack.TransportEndpointID{Local: netip.AddrPortFrom(addr.Addr, p)}
+		// The port manager also admits SO_REUSEADDR binds. A listener
+		// additionally requires SO_REUSEPORT and the same socket owner.
+		if err := e.stack.CheckRegisterTransportEndpoint(netProtos, ProtocolNumber, id, e, e.portFlags, bindToDevice); err != nil {
 			return false, nil
 		}
 		return true, nil
@@ -3001,7 +3022,8 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.boundNICID = nic
 	e.isPortReserved = true
 	e.effectiveNetProtos = netProtos
-	e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(e.TransportEndpointInfo.ID.Local.Addr(), port)
+	e.BindAddr = bindAddr
+	e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, port)
 
 	// Mark endpoint as bound.
 	e.setEndpointState(StateBound)
