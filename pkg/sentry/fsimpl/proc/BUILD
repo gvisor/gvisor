@@ -149,6 +149,7 @@ go_test(
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/devices/memdev",
         "//pkg/sentry/fsimpl/kernfs",
         "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/fsimpl/tmpfs",
@@ -160,5 +161,6 @@ go_test(
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

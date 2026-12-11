@@ -96,6 +96,9 @@ func (f *FDTable) CurrentMaxFDs() int {
 func (f *FDTable) set(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.FileDescription {
 	if file != nil {
 		file.IncRef()
+		if observer, ok := file.Impl().(descriptorObserver); ok {
+			observer.descriptorInstalled()
+		}
 	}
 	return f.swap(fd, file, flags)
 }

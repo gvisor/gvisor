@@ -45,7 +45,7 @@ func (i *kmsgInode) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Den
 	if vfs.MayWriteFileWithOpenFlags(opts.Flags) {
 		return nil, linuxerr.EACCES
 	}
-	fd := &kmsgFD{log: i.k.KernelLog()}
+	fd := &kmsgFD{KernelLogReader: i.k.KernelLog().NewReader()}
 	fd.LockFD.Init(i.Locks())
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
@@ -58,38 +58,33 @@ func (i *kmsgInode) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Den
 
 // +stateify savable
 type kmsgFD struct {
-	vfs.FileDescriptionDefaultImpl
+	kernel.KernelLogReader
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.LockFD
 	vfsfd vfs.FileDescription
-	log   *kernel.KernelLog
 }
 
 func (*kmsgFD) Release(context.Context) {}
 
-func (*kmsgFD) Epollable() bool { return true }
-
-func (fd *kmsgFD) EventRegister(e *waiter.Entry) error {
-	return fd.log.EventRegister(e)
-}
-
-func (fd *kmsgFD) EventUnregister(e *waiter.Entry) {
-	fd.log.EventUnregister(e)
-}
-
 func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
-	if fd.log.SyslogReadable() {
+	if fd.Closed() {
+		return waiter.EventHUp
+	}
+	if fd.Log.SyslogReadable() {
 		return mask & waiter.ReadableEvents
 	}
 	return 0
 }
 
 func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
+	if fd.Closed() {
+		return 0, linuxerr.EBADF
+	}
 	size := int(dst.NumBytes())
 	if size == 0 {
 		return 0, nil
 	}
-	n, err := fd.log.ReadSyslog(size, func(record []byte) error {
+	n, err := fd.Log.ReadSyslog(size, func(record []byte) error {
 		if _, err := dst.CopyOut(ctx, record); err != nil {
 			return err
 		}
