@@ -26,19 +26,15 @@ import (
 // Linux 6.8 ends struct rtnl_link_stats64 with rx_otherhost_dropped.
 const rtnlLinkStats64Fields = 25
 
-func (p *Protocol) addNewLinkMessageWithStats(ms *nlmsg.MessageSet, stack inet.Stack, idx int32, i inet.Interface) {
+func (p *Protocol) addNewLinkMessageWithStats(ms *nlmsg.MessageSet, idx int32, i inet.Interface) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type: linux.RTM_NEWLINK,
 	})
 	writeLinkInfo(m, idx, i)
 
-	var dev inet.StatDev
-	if err := stack.Statistics(&dev, i.Name); err != nil {
-		// The link has no counters, as for a link that vanished between the
-		// listing and now.
-		return
+	if i.Stats != nil {
+		m.PutAttr(linux.IFLA_STATS64, primitive.AsByteSlice(linkStats64(*i.Stats)))
 	}
-	m.PutAttr(linux.IFLA_STATS64, primitive.AsByteSlice(linkStats64(dev)))
 }
 
 // linkStats64 returns struct rtnl_link_stats64 for the /proc/net/dev counters

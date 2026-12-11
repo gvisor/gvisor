@@ -67,6 +67,16 @@ func getInterfaces() (map[int32]inet.Interface, error) {
 				inetIF.Addr = attr.Value
 			case unix.IFLA_IFNAME:
 				inetIF.Name = string(attr.Value[:len(attr.Value)-1])
+			case unix.IFLA_STATS64:
+				// The first nine rtnl_link_stats64 fields end at multicast.
+				if len(attr.Value) < 9*8 {
+					return nil, fmt.Errorf("RTM_GETLINK returned short IFLA_STATS64 (%d bytes)", len(attr.Value))
+				}
+				field := func(n int) uint64 { return hostarch.ByteOrder.Uint64(attr.Value[n*8:]) }
+				inetIF.Stats = &inet.StatDev{
+					0: field(2), 1: field(0), 2: field(4), 3: field(6), 7: field(8),
+					8: field(3), 9: field(1), 10: field(5), 11: field(7),
+				}
 			}
 		}
 		ifs[ifinfo.Index] = inetIF
