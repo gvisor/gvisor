@@ -831,13 +831,13 @@ func (r *ipsetRequest) adt(adt ipset.Adt) int {
 		(bok && (batch.flags&nlaFNested == 0 || !lok)) {
 		return -ipset.ErrProtocol
 	}
-	family, found := r.reg.Family(name)
-	if !found {
+	op := r.reg.BeginUadt(name, adt, r.existFlag())
+	if op == nil {
 		return -errnoNoEnt
 	}
-	flags := r.existFlag()
+	defer op.Close()
 	if dok {
-		return r.applyOne(name, family, adt, data, flags)
+		return r.applyOne(op, data)
 	}
 	pos := 0
 	for len(batch.value)-pos >= linux.NetlinkAttrHeaderSize {
@@ -854,7 +854,7 @@ func (r *ipsetRequest) adt(adt ipset.Adt) int {
 			flags:  nlaFNested,
 			offset: batch.offset + pos + linux.NetlinkAttrHeaderSize,
 		}
-		if code := r.applyOne(name, family, adt, elem, flags); code != 0 {
+		if code := r.applyOne(op, elem); code != 0 {
 			return code
 		}
 		pos += (l + linux.NLA_ALIGNTO - 1) &^ (linux.NLA_ALIGNTO - 1)
@@ -864,12 +864,12 @@ func (r *ipsetRequest) adt(adt ipset.Adt) int {
 
 // applyOne runs ADD or DEL on one element. A failure in a batch answers with
 // the line number of the element, as call_ad of Linux does.
-func (r *ipsetRequest) applyOne(name string, family uint8, adt ipset.Adt, data ipsetAttr, flags uint32) int {
-	e, lineno, code := parseElement(family, data)
+func (r *ipsetRequest) applyOne(op *ipset.UserOperation, data ipsetAttr) int {
+	e, lineno, code := parseElement(op.Family(), data)
 	if code == 0 {
-		code = r.reg.Uadt(name, adt, &e, flags)
+		code = op.Apply(&e)
 	}
-	if code >= 0 || (code == -ipset.ErrExist && flags&ipset.FlagExist != 0) {
+	if code >= 0 || (code == -ipset.ErrExist && r.existFlag() != 0) {
 		return 0
 	}
 	if top, ok := r.attrs[ipsetAttrLineno]; ok && lineno != nil && binary.NativeEndian.Uint32(lineno) != 0 {
@@ -888,15 +888,16 @@ func (r *ipsetRequest) test() int {
 	if r.protocolMinFailed() || !nok || !dok {
 		return -ipset.ErrProtocol
 	}
-	family, found := r.reg.Family(name)
-	if !found {
+	op := r.reg.BeginUadt(name, ipset.AdtTest, 0)
+	if op == nil {
 		return -errnoNoEnt
 	}
-	e, _, code := parseElement(family, data)
+	defer op.Close()
+	e, _, code := parseElement(op.Family(), data)
 	if code != 0 {
 		return code
 	}
-	if r.reg.Uadt(name, ipset.AdtTest, &e, 0) > 0 {
+	if op.Apply(&e) > 0 {
 		return 0
 	}
 	return -ipset.ErrExist
