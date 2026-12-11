@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/runsc/config"
@@ -38,6 +39,8 @@ type hostEnv struct {
 	inVM bool
 	// hasNvidiaGPU is true if the container uses NVIDIA GPUs.
 	hasNvidiaGPU bool
+	// pageSize is the host page size.
+	pageSize uintptr
 }
 
 // String implements fmt.Stringer.
@@ -60,6 +63,8 @@ type autoPlatform struct {
 	// it because cudaMallocManaged() is flaky on KVM (see
 	// gvisor.dev/docs/user_guide/gpu/#platforms).
 	skipForNvidiaGPU bool
+	// checkHostPageSize rejects unsupported host page sizes, if set.
+	checkHostPageSize func(pageSize uintptr) error
 }
 
 // probeFunc returns nil if platform p is usable on this host, or the reason it
@@ -96,6 +101,7 @@ func detectHostEnv(conf *config.Config, spec *specs.Spec) hostEnv {
 	return hostEnv{
 		inVM:         inVM(),
 		hasNvidiaGPU: usesNvidiaGPU(spec, conf),
+		pageSize:     hostarch.PageSize,
 	}
 }
 
@@ -121,7 +127,12 @@ func choosePlatform(env hostEnv, deviceFor deviceFunc, probe probeFunc) (name, d
 		case p.skipForNvidiaGPU && env.hasNvidiaGPU:
 			err = errors.New("NVIDIA GPU workload")
 		default:
-			err = probe(p)
+			if p.checkHostPageSize != nil && env.pageSize != 0 {
+				err = p.checkHostPageSize(env.pageSize)
+			}
+			if err == nil {
+				err = probe(p)
+			}
 		}
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("%s: %v", p.name, err))

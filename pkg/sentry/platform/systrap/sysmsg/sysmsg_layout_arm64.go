@@ -38,6 +38,7 @@ type threadMemLayout struct {
 const (
 	pageSize4K = iota
 	pageSize64K
+	pageSize16K
 	numPageSizes
 )
 
@@ -62,6 +63,15 @@ var threadMemLayouts = [numPageSizes]threadMemLayout{
 		sharedStackOffset:        3 << 16,
 		msgOffsetFromSharedStack: 1 << 16,
 	},
+	pageSize16K: {
+		memSize:                  5 << 14,
+		guardSize:                1 << 14,
+		privateStackOffset:       1 << 14,
+		privateStackSize:         1 << 14,
+		sharedStackSize:          2 << 14,
+		sharedStackOffset:        3 << 14,
+		msgOffsetFromSharedStack: 1 << 14,
+	},
 }
 
 // hostThreadMemLayout returns the layout for the host page size, or an empty
@@ -72,6 +82,8 @@ func hostThreadMemLayout() threadMemLayout {
 		return threadMemLayouts[pageSize4K]
 	case 1 << 16:
 		return threadMemLayouts[pageSize64K]
+	case 1 << 14:
+		return threadMemLayouts[pageSize16K]
 	default:
 		return threadMemLayout{}
 	}
@@ -84,7 +96,7 @@ var layout = hostThreadMemLayout()
 // Per-thread memory layout. See the diagram in sysmsg.go.
 var (
 	// PerThreadMemSize is the size of a per-thread memory region (32KB with
-	// 4K pages, 320KB with 64K pages).
+	// 4K pages, 80KB with 16K pages, 320KB with 64K pages).
 	PerThreadMemSize = layout.memSize
 	// GuardSize is the size of an unmapped region before the signal stack (one
 	// page).
@@ -92,8 +104,8 @@ var (
 	PerThreadPrivateStackOffset = layout.privateStackOffset
 	PerThreadPrivateStackSize   = layout.privateStackSize
 	// PerThreadSharedStackSize is the size of a per-thread stack region,
-	// including the stack and the sysmsg (16KB with 4K pages, 128KB with 64K
-	// pages).
+	// including the stack and the sysmsg (16KB with 4K pages, 32KB with 16K
+	// pages, 128KB with 64K pages).
 	PerThreadSharedStackSize   = layout.sharedStackSize
 	PerThreadSharedStackOffset = layout.sharedStackOffset
 

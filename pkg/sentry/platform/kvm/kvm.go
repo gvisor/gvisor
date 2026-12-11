@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -79,6 +80,9 @@ var (
 // New returns a new KVM-based implementation of the platform interface.
 func New(deviceFile *fd.FD, config Config) (*KVM, error) {
 	if err := hostarch.CheckHostPageSize(); err != nil {
+		return nil, fmt.Errorf("KVM platform: %w", err)
+	}
+	if err := platformdesc.CheckKVMHostPageSize(hostarch.PageSize); err != nil {
 		return nil, fmt.Errorf("KVM platform: %w", err)
 	}
 	mbCh := hostmm.Probe(true)

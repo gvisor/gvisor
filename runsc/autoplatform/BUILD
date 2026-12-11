@@ -15,6 +15,7 @@ go_library(
         "//runsc:__subpackages__",
     ],
     deps = [
+        "//pkg/hostarch",
         "//pkg/log",
         "//pkg/sentry/platform/platformdesc",
         "//runsc/config",

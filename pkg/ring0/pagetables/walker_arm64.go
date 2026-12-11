@@ -20,7 +20,8 @@ package pagetables
 // iterateRangeCanonical walks a canonical range.
 //
 // With the 64K granule, it calls iterateRangeCanonical64K. Otherwise, it walks
-// 4-level page tables (PGD -> PUD -> PMD -> PTE) inline, to avoid a call.
+// 4-level page tables (PGD -> PUD -> PMD -> PTE) inline, to avoid a call. The 16K
+// granule is not implemented and panics.
 //
 //go:nosplit
 func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
@@ -28,6 +29,8 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 	case granule64K:
 		return w.iterateRangeCanonical64K(start, end)
 	case granule4K:
+	case granule16K:
+		panic("16K translation granule is not supported")
 	default:
 		panic("unknown translation granule")
 	}

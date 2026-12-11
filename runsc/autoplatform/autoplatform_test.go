@@ -16,6 +16,7 @@ package autoplatform
 
 import (
 	"errors"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -39,6 +40,10 @@ func devices(m map[string]string) deviceFunc {
 
 func TestChoosePlatform(t *testing.T) {
 	all := []string{"kvm", "systrap"}
+	want64K, want64KDevice := "systrap", ""
+	if runtime.GOARCH == "arm64" {
+		want64K, want64KDevice = "kvm", "/dev/kvm"
+	}
 	for _, tc := range []struct {
 		name       string
 		env        hostEnv
@@ -50,6 +55,9 @@ func TestChoosePlatform(t *testing.T) {
 		{name: "no kvm device uses systrap", available: []string{"systrap"}, want: "systrap"},
 		{name: "vm skips kvm", env: hostEnv{inVM: true}, available: all, want: "systrap"},
 		{name: "gpu skips kvm", env: hostEnv{hasNvidiaGPU: true}, available: all, want: "systrap"},
+		{name: "4k pages use kvm", env: hostEnv{pageSize: 4 << 10}, available: all, want: "kvm", wantDevice: "/dev/kvm"},
+		{name: "16k pages skip kvm", env: hostEnv{pageSize: 16 << 10}, available: all, want: "systrap"},
+		{name: "64k pages use kvm only on arm64", env: hostEnv{pageSize: 64 << 10}, available: all, want: want64K, wantDevice: want64KDevice},
 		{name: "nothing available", available: nil, want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
