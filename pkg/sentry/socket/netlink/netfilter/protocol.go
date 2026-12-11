@@ -1207,6 +1207,10 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 	switch hdr.NetFilterSubsysID() {
 	case linux.NFNL_SUBSYS_IPSET:
 		return processIPSet(ctx, s, s.Stack().(*netstack.Stack).Stack, msg, ms)
+	case linux.NFNL_SUBSYS_CTNETLINK:
+		return processConntrack(ctx, s, s.Stack().(*netstack.Stack).Stack, msg, ms)
+	case linux.NFNL_SUBSYS_CTNETLINK_EXP:
+		return processExpect(msg, ms)
 	case linux.NFNL_SUBSYS_NFTABLES, linux.NFNL_SUBSYS_NFT_COMPAT:
 		if !nftables.IsNFTablesEnabled() {
 			return syserr.ErrNotSupported
