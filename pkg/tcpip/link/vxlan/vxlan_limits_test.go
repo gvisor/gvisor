@@ -329,6 +329,40 @@ func TestMTUCapsAtTheLargestOuterPacket(t *testing.T) {
 	}
 }
 
+func TestDerivedMTUMinimum(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		local    netip.Addr
+		overhead uint32
+	}{
+		{"IPv4", ip4(0, 0, 0, 0), Overhead4},
+		{"IPv6", netip.IPv6Unspecified(), Overhead6},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := Config{ID: overlayNIC, VNI: 7, Link: underlayNIC, Local: test.local}
+			for _, mtu := range []uint32{test.overhead - 1, test.overhead, 100, test.overhead + MinMTU - 1} {
+				s := singleNode(t, mtu+header.EthernetMinimumSize, ip4(10, 0, 0, 1))
+				ep, err := New(s, cfg)
+				if ep != nil {
+					ep.Close()
+				}
+				if !errors.Is(err, ErrBadMTU) {
+					t.Errorf("underlay MTU %d: New returned %v, want ErrBadMTU", mtu, err)
+				}
+			}
+			s := singleNode(t, test.overhead+MinMTU+header.EthernetMinimumSize, ip4(10, 0, 0, 1))
+			ep, err := New(s, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ep.Close()
+			if got := ep.MTU(); got != MinMTU {
+				t.Errorf("derived MTU = %d, want %d", got, MinMTU)
+			}
+		})
+	}
+}
+
 func TestMTUOnTheUsualUnderlayIs1450(t *testing.T) {
 	s := singleNode(t, 1514, ip4(10, 0, 0, 1))
 	ep, err := New(s, Config{ID: 2, VNI: 1, Link: 1})
