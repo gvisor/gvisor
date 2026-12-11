@@ -204,6 +204,9 @@ func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
 	defer p.mu.RUnlock()
 
 	for _, e := range p.eps {
+		if !e.Enabled() {
+			continue
+		}
 		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
 			return e
 		}
@@ -901,28 +904,6 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 
 	stk := e.protocol.stack
 
-	// Check if the destination is owned by the stack.
-	if ep := e.protocol.findEndpointWithAddress(dstAddr); ep != nil {
-		inNicName := stk.FindNICNameFromID(e.nic.ID())
-		outNicName := stk.FindNICNameFromID(ep.nic.ID())
-		if ok := stk.IPTables().CheckForward(pkt, inNicName, outNicName); !ok {
-			// iptables is telling us to drop the packet.
-			e.stats.ip.IPTablesForwardDropped.Increment()
-			return nil
-		}
-
-		if nft := stk.NFTables(); nft != nil && stk.IsNFTablesConfigured() {
-			if !nft.CheckForward(pkt, nil /* route */, 0 /* outNICID */, stack.IP) {
-				// nftables is telling us to drop the packet.
-				return nil
-			}
-		}
-
-		// The packet originally arrived on e so provide its NIC as the input NIC.
-		ep.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
-		return nil
-	}
-
 	tos, _ := h.TOS()
 	r, err := stk.FindRouteFlow(stack.RouteFlow{Mark: pkt.Mark, InputNIC: pkt.NICID, Source: h.SourceAddress(), TOS: tos}, 0, netip.Addr{}, dstAddr, ProtocolNumber, false /* multicastLoop */)
 	switch err.(type) {
@@ -1314,6 +1295,13 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		pkt.NetworkPacketInfo.LocalAddressTemporary = addressEndpoint.Temporary()
 		subnet := addressEndpoint.AddressWithPrefix().Masked()
 		pkt.NetworkPacketInfo.LocalAddressBroadcast = header.IsIPv4SubnetBroadcast(subnet, dstAddr) || dstAddr == header.IPv4Broadcast
+		e.deliverPacketLocally(h, pkt, inNICName)
+	} else if owner := e.protocol.findEndpointWithAddress(dstAddr); owner != nil && !header.IsV4LoopbackAddress(dstAddr) {
+		if src := owner.AcquireAssignedAddress(h.SourceAddress(), false, stack.NeverPrimaryEndpoint, true); src != nil && header.IsIPv4SubnetBroadcast(src.Subnet(), h.SourceAddress()) {
+			stats.ip.InvalidSourceAddressesReceived.Increment()
+			return
+		}
+		pkt.NetworkPacketInfo.LocalAddressBroadcast = e.protocol.isSubnetLocalBroadcastAddress(dstAddr)
 		e.deliverPacketLocally(h, pkt, inNICName)
 	} else if e.Forwarding() {
 		e.handleForwardingError(e.forwardUnicastPacket(pkt))
