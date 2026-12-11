@@ -12,18 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <setjmp.h>
+#include <setjmp.h>  // IWYU pragma: keep
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
+#include "test/util/posix_error.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -102,14 +108,20 @@ greg_t faultErr;
 int faultSigno;
 int faultCode;
 void* faultAddr;
+greg_t faultCr2;
+int faultQueuedValue;
 
 void RecordFaultContext(int sig, siginfo_t* info, void* ctx) {
   ucontext_t* uc = reinterpret_cast<ucontext_t*>(ctx);
   faultTrapno = uc->uc_mcontext.gregs[REG_TRAPNO];
   faultErr = uc->uc_mcontext.gregs[REG_ERR];
+  faultCr2 = uc->uc_mcontext.gregs[REG_CR2];
   faultSigno = info->si_signo;
   faultCode = info->si_code;
   faultAddr = info->si_addr;
+  if (info->si_code == SI_QUEUE) {
+    faultQueuedValue = info->si_value.sival_int;
+  }
   siglongjmp(faultJmpbuf, 1);
 }
 
@@ -119,6 +131,7 @@ struct FaultContext {
   int signo;
   int code;
   void* addr;
+  greg_t cr2;
 };
 
 // Returns the trap number and error code the signal handler observes for
@@ -145,7 +158,7 @@ FaultContext ObserveFaultContext(void* addr, FaultAccess access) {
     }
     TEST_CHECK(false);
   }
-  return {faultTrapno, faultErr, faultSigno, faultCode, faultAddr};
+  return {faultTrapno, faultErr, faultSigno, faultCode, faultAddr, faultCr2};
 }
 
 TEST(SigactionTest, FaultContextReportsTrapnoAndErr) {
@@ -159,8 +172,7 @@ TEST(SigactionTest, FaultContextReportsTrapnoAndErr) {
     FaultContext readUnmapped = ObserveFaultContext(addr, FaultAccess::kRead);
     TEST_CHECK(readUnmapped.trapno == kX86TrapPageFault);
     TEST_CHECK(readUnmapped.err == kPFUser);
-    FaultContext writeUnmapped =
-        ObserveFaultContext(addr, FaultAccess::kWrite);
+    FaultContext writeUnmapped = ObserveFaultContext(addr, FaultAccess::kWrite);
     TEST_CHECK(writeUnmapped.trapno == kX86TrapPageFault);
     TEST_CHECK(writeUnmapped.err == (kPFUser | kPFWrite));
     FaultContext execUnmapped =
@@ -169,8 +181,8 @@ TEST(SigactionTest, FaultContextReportsTrapnoAndErr) {
     TEST_CHECK(execUnmapped.err == (kPFUser | kPFInstr));
 
     // A write to a read-only page finds a page.
-    void* ro = mmap(nullptr, kPageSize, PROT_READ,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* ro =
+        mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(ro != MAP_FAILED);
     // Fault in the read-only zero page so the PTE is present on Linux and
     // PF_PROT is set for the subsequent write fault.
@@ -183,8 +195,8 @@ TEST(SigactionTest, FaultContextReportsTrapnoAndErr) {
 
     // A cold write to a one-page read-only mapping finds no PTE on Linux: the
     // error code lacks PF_PROT even though the code is SEGV_ACCERR.
-    void* roCold = mmap(nullptr, kPageSize, PROT_READ,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* roCold =
+        mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(roCold != MAP_FAILED);
     FaultContext writeCold = ObserveFaultContext(roCold, FaultAccess::kWrite);
     TEST_CHECK(writeCold.trapno == kX86TrapPageFault);
@@ -203,17 +215,21 @@ TEST(SigactionTest, FaultContextReportsTrapnoAndErr) {
     TEST_CHECK(execNx.err == (kPFUser | kPFInstr | kPFProt));
     TEST_PCHECK(munmap(nx, kPageSize) == 0);
 
-    void* nxCold = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+    // A fetch from an untouched page of a mapping too large to be populated at
+    // mmap finds no translation. Linux resolves the fetch fault as a read
+    // before it refuses the fetch, so PF_PROT is still set.
+    void* nxCold = mmap(nullptr, 4 * 1024 * 1024, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(nxCold != MAP_FAILED);
+    void* nxColdMid = static_cast<char*>(nxCold) + 2 * 1024 * 1024;
     FaultContext execNxCold =
-        ObserveFaultContext(nxCold, FaultAccess::kExecute);
+        ObserveFaultContext(nxColdMid, FaultAccess::kExecute);
     TEST_CHECK(execNxCold.trapno == kX86TrapPageFault);
     TEST_CHECK(execNxCold.err == (kPFUser | kPFInstr | kPFProt));
     TEST_CHECK(execNxCold.signo == SIGSEGV);
     TEST_CHECK(execNxCold.code == SEGV_ACCERR);
-    TEST_CHECK(execNxCold.addr == nxCold);
-    TEST_PCHECK(munmap(nxCold, kPageSize) == 0);
+    TEST_CHECK(execNxCold.addr == nxColdMid);
+    TEST_PCHECK(munmap(nxCold, 4 * 1024 * 1024) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
@@ -228,9 +244,19 @@ TEST(SigactionTest, SigbusContextReportsTrapnoWithoutPresent) {
     // Drop the file contents so the mapped page no longer exists.
     TEST_PCHECK(ftruncate(fd, 0) == 0);
     FaultContext bus = ObserveFaultContext(addr, FaultAccess::kRead);
+    TEST_CHECK(bus.signo == SIGBUS);
+    TEST_CHECK(bus.code == BUS_ADRERR);
+    TEST_CHECK(bus.addr == addr);
     TEST_CHECK(bus.trapno == kX86TrapPageFault);
     // A SIGBUS finds no page, so the present bit stays clear.
     TEST_CHECK(bus.err == kPFUser);
+    const FaultContext fetch = ObserveFaultContext(addr, FaultAccess::kExecute);
+    TEST_CHECK(fetch.signo == SIGBUS);
+    TEST_CHECK(fetch.code == BUS_ADRERR);
+    TEST_CHECK(fetch.addr == addr);
+    TEST_CHECK(fetch.trapno == kX86TrapPageFault);
+    TEST_CHECK(fetch.err == (kPFUser | kPFInstr));
+    TEST_CHECK(fetch.cr2 == reinterpret_cast<greg_t>(addr));
     TEST_PCHECK(munmap(addr, kPageSize) == 0);
     TEST_PCHECK(close(fd) == 0);
   };
@@ -241,8 +267,8 @@ TEST(SigactionTest, FaultTrapRetainedAcrossNonFaultSignals) {
   const auto rest = [] {
     // Establish a known retained trap number/error with a fault whose PTE
     // is present, so PF_PROT is set.
-    void* ro = mmap(nullptr, kPageSize, PROT_READ,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* ro =
+        mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(ro != MAP_FAILED);
     volatile char roByte = *static_cast<const volatile char*>(ro);
     (void)roByte;
@@ -273,9 +299,893 @@ TEST(SigactionTest, FaultTrapRetainedAcrossNonFaultSignals) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+TEST(SigactionTest, KernelAddressFaultIsProtectionFault) {
+  const auto rest = [] {
+    // Linux reports a user access to a kernel address as a protection fault,
+    // whatever is mapped there.
+    void* kernel = reinterpret_cast<void*>(0xffff800000002000ULL);
+    FaultContext fault = ObserveFaultContext(kernel, FaultAccess::kRead);
+    TEST_CHECK(fault.trapno == kX86TrapPageFault);
+    TEST_CHECK(fault.err == (kPFUser | kPFProt));
+    TEST_CHECK(fault.signo == SIGSEGV);
+    TEST_CHECK(fault.code == SEGV_MAPERR);
+    TEST_CHECK(fault.addr == kernel);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, ProtNoneFaultFindsNoPage) {
+  const auto rest = [] {
+    void* page = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(page != MAP_FAILED);
+    // Populate the page before removing all access: Linux gives a PROT_NONE
+    // page no present translation, so a fault on it finds no page even
+    // though the code is SEGV_ACCERR.
+    *static_cast<volatile char*>(page) = 1;
+    TEST_PCHECK(mprotect(page, kPageSize, PROT_NONE) == 0);
+    FaultContext fault = ObserveFaultContext(page, FaultAccess::kRead);
+    TEST_CHECK(fault.trapno == kX86TrapPageFault);
+    TEST_CHECK(fault.err == kPFUser);
+    TEST_CHECK(fault.signo == SIGSEGV);
+    TEST_CHECK(fault.code == SEGV_ACCERR);
+    TEST_CHECK(fault.addr == page);
+    FaultContext writeFault = ObserveFaultContext(page, FaultAccess::kWrite);
+    TEST_CHECK(writeFault.trapno == kX86TrapPageFault);
+    TEST_CHECK(writeFault.err == (kPFUser | kPFWrite));
+    TEST_CHECK(writeFault.signo == SIGSEGV);
+    TEST_CHECK(writeFault.code == SEGV_ACCERR);
+    TEST_CHECK(writeFault.addr == page);
+    TEST_CHECK(writeFault.cr2 == reinterpret_cast<greg_t>(page));
+    TEST_PCHECK(munmap(page, kPageSize) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, OtherExceptionReplacesFaultContext) {
+  const auto rest = [] {
+    void* ro =
+        mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(ro != MAP_FAILED);
+    volatile char roByte = *static_cast<const volatile char*>(ro);
+    (void)roByte;
+    FaultContext fault = ObserveFaultContext(ro, FaultAccess::kWrite);
+    TEST_CHECK(fault.trapno == kX86TrapPageFault);
+    TEST_PCHECK(munmap(ro, kPageSize) == 0);
+
+    // hlt raises a general protection fault, a different exception. The
+    // frame must not report the earlier page fault for it.
+    if (sigsetjmp(faultJmpbuf, 1) == 0) {
+      __asm__ __volatile__("hlt");
+      TEST_CHECK(false);
+    }
+    TEST_CHECK(faultSigno == SIGSEGV);
+    TEST_CHECK(faultCode == SI_KERNEL);
+    TEST_CHECK(faultTrapno != kX86TrapPageFault);
+    TEST_CHECK(faultErr == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
+  const auto rest = [] {
+    // Bracket the three test pages with PROT_NONE guard pages so adjacent
+    // VMAs cannot merge into a THP-eligible region on native.
+    void* mapping = mmap(nullptr, 5 * kPageSize, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(mapping != MAP_FAILED);
+    auto* pages = static_cast<char*>(mapping) + kPageSize;
+    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
+    *static_cast<volatile char*>(pages) = 1;
+    *static_cast<volatile char*>(pages + 2 * kPageSize) = 1;
+    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ) == 0);
+
+    FaultContext cold =
+        ObserveFaultContext(pages + kPageSize, FaultAccess::kWrite);
+    TEST_CHECK(cold.trapno == kX86TrapPageFault);
+    TEST_CHECK(cold.err == (kPFUser | kPFWrite));
+    TEST_CHECK(cold.signo == SIGSEGV && cold.code == SEGV_ACCERR);
+    TEST_CHECK(cold.addr == pages + kPageSize);
+    TEST_CHECK(cold.cr2 == reinterpret_cast<greg_t>(pages + kPageSize));
+
+    FaultContext warm = ObserveFaultContext(pages, FaultAccess::kWrite);
+    TEST_CHECK(warm.trapno == kX86TrapPageFault);
+    TEST_CHECK(warm.err == (kPFUser | kPFWrite | kPFProt));
+    TEST_CHECK(warm.signo == SIGSEGV && warm.code == SEGV_ACCERR);
+    TEST_CHECK(warm.addr == pages);
+    TEST_CHECK(warm.cr2 == reinterpret_cast<greg_t>(pages));
+    TEST_PCHECK(munmap(mapping, 5 * kPageSize) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
+  const auto platform = GvisorPlatform();
+  SKIP_IF(platform != Platform::kNative && platform != Platform::kKVM &&
+          platform != Platform::kSlimVM);
+  const auto rest = [] {
+    // Bracket the three test pages with PROT_NONE guard pages so adjacent
+    // VMAs cannot merge into a THP-eligible region on native.
+    void* mapping = mmap(nullptr, 5 * kPageSize, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(mapping != MAP_FAILED);
+    auto* pages = static_cast<char*>(mapping) + kPageSize;
+    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
+    constexpr char kWarmByte = 0x11;
+    constexpr char kParkedByte = 0x22;
+    *static_cast<volatile char*>(pages) = kWarmByte;
+    *static_cast<volatile char*>(pages + 2 * kPageSize) = kParkedByte;
+    // Park the third page behind PROT_NONE. The write above installed a
+    // translation for it, so it must survive the fork below, unlike the
+    // untouched middle page, which has no translation to preserve.
+    TEST_PCHECK(mprotect(pages + 2 * kPageSize, kPageSize, PROT_NONE) == 0);
+
+    const auto child = [&] {
+      // Probe the parked third page before changing its protection back.
+      // Never probe the untouched middle page before mprotect below:
+      // reading it would install a translation for it and mask the
+      // distinction this test checks.
+      FaultContext parkedRead =
+          ObserveFaultContext(pages + 2 * kPageSize, FaultAccess::kRead);
+      TEST_CHECK(parkedRead.signo == SIGSEGV);
+      TEST_CHECK(parkedRead.code == SEGV_ACCERR);
+      TEST_CHECK(parkedRead.addr == pages + 2 * kPageSize);
+      TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ) == 0);
+
+      for (size_t i = 0; i < 3; ++i) {
+        void* page = pages + i * kPageSize;
+        FaultContext fault = ObserveFaultContext(page, FaultAccess::kWrite);
+        TEST_CHECK(fault.trapno == kX86TrapPageFault);
+        TEST_CHECK(fault.err == (kPFUser | kPFWrite | (i == 1 ? 0 : kPFProt)));
+        TEST_CHECK(fault.signo == SIGSEGV);
+        TEST_CHECK(fault.code == SEGV_ACCERR);
+        TEST_CHECK(fault.addr == page);
+        TEST_CHECK(fault.cr2 == reinterpret_cast<greg_t>(page));
+      }
+
+      TEST_CHECK(*static_cast<volatile char*>(pages) == kWarmByte);
+      TEST_CHECK(*static_cast<volatile char*>(pages + 2 * kPageSize) ==
+                 kParkedByte);
+    };
+    auto result = InForkedProcess(child);
+    TEST_CHECK(result.ok());
+    TEST_CHECK(result.ValueOrDie() == 0);
+    TEST_PCHECK(munmap(mapping, 5 * kPageSize) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, FaultContextSurvivesPtraceSignalReplacement) {
+  const auto rest = [] {
+    constexpr int kReplacementValue = 0x1234;
+    int child = fork();
+    if (child == 0) {
+      // The parent traces this process and replaces the read fault's
+      // SIGSEGV with SIGUSR1, replacing both signal and siginfo. The
+      // handler must still see the fault.
+      TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+      struct sigaction sa = {};
+      sa.sa_sigaction = RecordFaultContext;
+      sa.sa_flags = SA_SIGINFO;
+      TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
+      raise(SIGSTOP);
+      void* hole = mmap(nullptr, kPageSize, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      TEST_PCHECK(hole != MAP_FAILED);
+      TEST_PCHECK(munmap(hole, kPageSize) == 0);
+      if (sigsetjmp(faultJmpbuf, 1) == 0) {
+        (void)*static_cast<volatile char*>(hole);
+        TEST_CHECK(false);
+      }
+      TEST_CHECK(faultSigno == SIGUSR1);
+      TEST_CHECK(faultTrapno == kX86TrapPageFault);
+      TEST_CHECK(faultErr == kPFUser);
+      TEST_CHECK(faultCode == SI_QUEUE);
+      TEST_CHECK(faultQueuedValue == kReplacementValue);
+      TEST_CHECK(faultCr2 == reinterpret_cast<greg_t>(hole));
+      _exit(0);
+    }
+    TEST_PCHECK(child > 0);
+    int status;
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    TEST_PCHECK(ptrace(PTRACE_CONT, child, 0, 0) == 0);
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSEGV);
+    siginfo_t info = {};
+    info.si_signo = SIGUSR1;
+    info.si_code = SI_QUEUE;
+    info.si_value.sival_int = kReplacementValue;
+    TEST_PCHECK(ptrace(PTRACE_SETSIGINFO, child, 0, &info) == 0);
+    TEST_PCHECK(ptrace(PTRACE_CONT, child, 0, SIGUSR1) == 0);
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
 }  // namespace
 
 #endif  // defined(__x86_64__)
+
+#if defined(__aarch64__)
+
+namespace {
+
+// Magic numbers and sizes of the records in the reserved area of struct
+// sigcontext (arch/arm64/include/uapi/asm/sigcontext.h).
+constexpr uint32_t kFpsimdMagic = 0x46508001;
+constexpr uint32_t kFpsimdRecordSize = 0x210;
+constexpr uint32_t kEsrMagic = 0x45535201;
+constexpr uint32_t kEsrRecordSize = 16;
+
+// Fields of the ESR_EL1 value reported for a fault.
+constexpr uint64_t kEsrECShift = 26;
+constexpr uint64_t kEsrECDataAbort = 0x24;
+constexpr uint64_t kEsrECInstructionAbort = 0x20;
+constexpr uint64_t kEsrIL = uint64_t{1} << 25;
+constexpr uint64_t kEsrWnR = uint64_t{1} << 6;
+constexpr uint64_t kEsrDFSCTypeMask = 0x3c;
+constexpr uint64_t kEsrDFSCPermission = 0x0c;
+constexpr uint64_t kEsrDFSCTranslation = 0x04;
+
+// Header of one record in the reserved area.
+struct Aarch64Ctx {
+  uint32_t magic;
+  uint32_t size;
+};
+
+// Floating point registers of the interrupted thread.
+struct FpsimdRecord {
+  Aarch64Ctx head;
+  uint32_t fpsr;
+  uint32_t fpcr;
+  uint64_t vregs[64];
+};
+
+// Exception syndrome of the fault that raised the signal.
+struct EsrRecord {
+  Aarch64Ctx head;
+  uint64_t esr;
+};
+
+static_assert(sizeof(Aarch64Ctx) == 8, "bad Aarch64Ctx size");
+static_assert(sizeof(FpsimdRecord) == 0x210, "bad FpsimdRecord size");
+static_assert(sizeof(EsrRecord) == 16, "bad EsrRecord size");
+
+const Aarch64Ctx* ReservedBegin(const ucontext_t* uc) {
+  return reinterpret_cast<const Aarch64Ctx*>(&uc->uc_mcontext.__reserved);
+}
+
+const Aarch64Ctx* ReservedEnd(const ucontext_t* uc) {
+  return reinterpret_cast<const Aarch64Ctx*>(
+      reinterpret_cast<const uint8_t*>(&uc->uc_mcontext.__reserved) +
+      sizeof(uc->uc_mcontext.__reserved));
+}
+
+volatile sig_atomic_t read_reserved_end = 0;
+
+void ReadReservedEnd(int, siginfo_t*, void* ctx) {
+  const auto* uc = static_cast<const volatile ucontext_t*>(ctx);
+  const auto& reserved = uc->uc_mcontext.__reserved;
+  read_reserved_end =
+      static_cast<sig_atomic_t>(reserved[sizeof(reserved) - 1]) + 1;
+}
+
+const Aarch64Ctx* NextRecord(const Aarch64Ctx* rec) {
+  return reinterpret_cast<const Aarch64Ctx*>(
+      reinterpret_cast<const uint8_t*>(rec) + rec->size);
+}
+
+// V0, FPSR, and FPCR around a signal.
+struct alignas(16) FpRegs {
+  uint64_t v0[2];
+  uint32_t fpsr;
+  uint32_t fpcr;
+};
+
+volatile bool saw_fpsimd = false;
+volatile uint64_t frame_v0[2] = {};
+volatile uint32_t frame_fpsr = 0;
+volatile uint32_t frame_fpcr = 0;
+volatile bool have_terminator = false;
+volatile bool edit_frame_fp = false;
+volatile FpRegs edited_frame_fp = {};
+
+void CheckOrEditFpsimd(int sig, siginfo_t* info, void* ctx) {
+  const ucontext_t* uc = reinterpret_cast<const ucontext_t*>(ctx);
+  const Aarch64Ctx* first = ReservedBegin(uc);
+  if (first + 1 > ReservedEnd(uc) || first->magic != kFpsimdMagic ||
+      first->size != kFpsimdRecordSize) {
+    return;
+  }
+  const FpsimdRecord* rec = reinterpret_cast<const FpsimdRecord*>(first);
+  frame_v0[0] = rec->vregs[0];
+  frame_v0[1] = rec->vregs[1];
+  frame_fpsr = rec->fpsr;
+  frame_fpcr = rec->fpcr;
+  saw_fpsimd = true;
+  // An SVE-capable kernel inserts an SVE record after the fpsimd record
+  // even with no live SVE state, so the record after fpsimd is not always
+  // the terminator.
+  const Aarch64Ctx* cur = NextRecord(first);
+  const Aarch64Ctx* end = ReservedEnd(uc);
+  while (cur + 1 <= end) {
+    if (cur->magic == 0) {
+      have_terminator = true;
+      break;
+    }
+    if (cur->size < sizeof(Aarch64Ctx) || cur->size % 16 != 0 ||
+        cur->size >
+            static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(end) -
+                                  reinterpret_cast<const uint8_t*>(cur))) {
+      break;
+    }
+    cur = NextRecord(cur);
+  }
+  if (edit_frame_fp) {
+    FpsimdRecord* mut =
+        reinterpret_cast<FpsimdRecord*>(const_cast<Aarch64Ctx*>(first));
+    mut->vregs[0] = edited_frame_fp.v0[0];
+    mut->vregs[1] = edited_frame_fp.v0[1];
+    mut->fpsr = edited_frame_fp.fpsr;
+    mut->fpcr = edited_frame_fp.fpcr;
+  }
+}
+
+// Sets V0, FPSR, and FPCR, sends signo to this thread, then restores the
+// registers and reports the values after the handler returns. The signal frame
+// observes the values set here.
+void RaiseWithFpRegs(const FpRegs& set, FpRegs* got, int signo) {
+  pid_t tgid = getpid();
+  pid_t tid = static_cast<pid_t>(syscall(__NR_gettid));
+  register uint64_t x0 __asm__("x0") = static_cast<uint64_t>(tgid);
+  register uint64_t x1 __asm__("x1") = static_cast<uint64_t>(tid);
+  register uint64_t x2 __asm__("x2") = static_cast<uint64_t>(signo);
+  register uint64_t x8 __asm__("x8") = __NR_tgkill;
+  alignas(16) uint64_t saved_v0[2] = {};
+  FpRegs after = {};
+  uint32_t orig_fpsr = 0;
+  uint32_t orig_fpcr = 0;
+  __asm__ volatile(
+      "mrs %x0, fpsr\n"
+      "mrs %x1, fpcr\n"
+      : "=r"(orig_fpsr), "=r"(orig_fpcr)
+      :
+      :);
+  __asm__ volatile(
+      "str q0, %[saved]\n"
+      "ldr q0, %[set_v0]\n"
+      "msr fpsr, %x[set_fpsr]\n"
+      "msr fpcr, %x[set_fpcr]\n"
+      "svc 0\n"
+      "str q0, %[got_v0]\n"
+      "mrs %x[got_fpsr], fpsr\n"
+      "mrs %x[got_fpcr], fpcr\n"
+      "msr fpsr, %x[orig_fpsr]\n"
+      "msr fpcr, %x[orig_fpcr]\n"
+      "ldr q0, %[saved]\n"
+      : "=r"(x0), [saved] "+m"(saved_v0), [got_v0] "=m"(after.v0),
+        [got_fpsr] "=&r"(after.fpsr), [got_fpcr] "=&r"(after.fpcr)
+      : "r"(x0), "r"(x1), "r"(x2), "r"(x8), [set_v0] "m"(set.v0),
+        [set_fpsr] "r"(set.fpsr), [set_fpcr] "r"(set.fpcr),
+        [orig_fpsr] "r"(orig_fpsr), [orig_fpcr] "r"(orig_fpcr)
+      : "memory");
+  TEST_PCHECK(x0 == 0);
+  *got = after;
+}
+
+TEST(SigactionTest, AlternateStackContainsFullSignalContext) {
+  const auto rest = [] {
+    const long page_size = sysconf(_SC_PAGESIZE);
+    TEST_PCHECK(page_size > 0);
+    const size_t stack_size = 16 * static_cast<size_t>(page_size);
+    const size_t mapping_size = stack_size + page_size;
+    // The last page stays PROT_NONE as a guard for the entire advertised
+    // ucontext extent.
+    void* map = mmap(nullptr, mapping_size, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(map != MAP_FAILED);
+    TEST_PCHECK(mprotect(map, stack_size, PROT_READ | PROT_WRITE) == 0);
+    stack_t stack = {};
+    stack.ss_sp = map;
+    stack.ss_size = stack_size;
+    TEST_PCHECK(sigaltstack(&stack, nullptr) == 0);
+    struct sigaction sa = {};
+    sa.sa_sigaction = ReadReservedEnd;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
+    read_reserved_end = 0;
+    TEST_PCHECK(raise(SIGUSR1) == 0);
+    TEST_CHECK(read_reserved_end != 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, FpsimdRecordInFrame) {
+  const auto rest = [] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = CheckOrEditFpsimd;
+    sigfillset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
+
+    FpRegs set = {};
+    set.v0[0] = 0x0123456789abcdefULL;
+    set.v0[1] = 0xfedcba9876543210ULL;
+    set.fpsr = 0x15;
+    set.fpcr = 0x03400000;
+    FpRegs got = {};
+    saw_fpsimd = false;
+    have_terminator = false;
+    edit_frame_fp = false;
+    RaiseWithFpRegs(set, &got, SIGUSR1);
+
+    TEST_CHECK(saw_fpsimd);
+    TEST_CHECK(frame_v0[0] == set.v0[0]);
+    TEST_CHECK(frame_v0[1] == set.v0[1]);
+    TEST_CHECK(frame_fpsr == set.fpsr);
+    TEST_CHECK(frame_fpcr == set.fpcr);
+    TEST_CHECK(got.v0[0] == set.v0[0]);
+    TEST_CHECK(got.v0[1] == set.v0[1]);
+    TEST_CHECK(got.fpsr == set.fpsr);
+    TEST_CHECK(got.fpcr == set.fpcr);
+    TEST_CHECK(have_terminator);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, SigreturnUsesEditedFP) {
+  const auto rest = [] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = CheckOrEditFpsimd;
+    sigfillset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
+
+    FpRegs set = {};
+    set.v0[0] = 0x0123456789abcdefULL;
+    set.v0[1] = 0xfedcba9876543210ULL;
+    set.fpsr = 0x15;
+    set.fpcr = 0x03400000;
+    edited_frame_fp.v0[0] = 0xdeadbeefcafebabeULL;
+    edited_frame_fp.v0[1] = 0x0f1e2d3c4b5a6978ULL;
+    edited_frame_fp.fpsr = 0x2a;
+    edited_frame_fp.fpcr = 0x00800000;
+    edit_frame_fp = true;
+    saw_fpsimd = false;
+    FpRegs got = {};
+    RaiseWithFpRegs(set, &got, SIGUSR1);
+
+    TEST_CHECK(saw_fpsimd);
+    TEST_CHECK(got.v0[0] == edited_frame_fp.v0[0]);
+    TEST_CHECK(got.v0[1] == edited_frame_fp.v0[1]);
+    // FPSR bit 5 is reserved and reads back as zero, so the 0x2a written to the
+    // frame restores as 0x0a.
+    TEST_CHECK(got.fpsr == (edited_frame_fp.fpsr & ~0x20u));
+    TEST_CHECK(got.fpcr == edited_frame_fp.fpcr);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+enum class FaultAccess { kRead, kWrite, kExecute };
+
+sigjmp_buf fault_jmp;
+volatile int fault_signo = 0;
+volatile int fault_code = 0;
+volatile uint64_t fault_addr = 0;
+volatile uint64_t fault_frame_addr = 0;
+volatile int fault_queued_value = 0;
+volatile bool fault_saw_fpsimd = false;
+volatile bool fault_saw_esr = false;
+volatile uint64_t fault_esr = 0;
+
+void RecordFault(int sig, siginfo_t* info, void* ctx) {
+  const ucontext_t* uc = reinterpret_cast<const ucontext_t*>(ctx);
+  fault_signo = sig;
+  fault_code = info->si_code;
+  fault_addr = reinterpret_cast<uint64_t>(info->si_addr);
+  fault_frame_addr = uc->uc_mcontext.fault_address;
+  if (info->si_code == SI_QUEUE) {
+    fault_queued_value = info->si_value.sival_int;
+  }
+  // An SVE record may sit between the fpsimd and ESR records.
+  const Aarch64Ctx* cur = ReservedBegin(uc);
+  const Aarch64Ctx* end = ReservedEnd(uc);
+  while (cur + 1 <= end) {
+    if (cur->magic == 0) {
+      break;
+    }
+    if (cur->size < sizeof(Aarch64Ctx) || cur->size % 16 != 0 ||
+        cur->size >
+            static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(end) -
+                                  reinterpret_cast<const uint8_t*>(cur))) {
+      break;
+    }
+    if (cur->magic == kFpsimdMagic && cur->size == kFpsimdRecordSize) {
+      fault_saw_fpsimd = true;
+    } else if (cur->magic == kEsrMagic && cur->size == kEsrRecordSize) {
+      fault_saw_esr = true;
+      fault_esr = reinterpret_cast<const EsrRecord*>(cur)->esr;
+    }
+    cur = NextRecord(cur);
+  }
+  siglongjmp(fault_jmp, 1);
+}
+
+void TriggerFault(void* addr, FaultAccess access) {
+  if (sigsetjmp(fault_jmp, 1) == 0) {
+    switch (access) {
+      case FaultAccess::kRead:
+        (void)*static_cast<volatile char*>(addr);
+        break;
+      case FaultAccess::kWrite:
+        *static_cast<volatile char*>(addr) = 1;
+        break;
+      case FaultAccess::kExecute:
+        reinterpret_cast<void (*)()>(addr)();
+        break;
+    }
+    TEST_CHECK(false);
+  }
+}
+
+void ResetFaultObservation() {
+  fault_signo = 0;
+  fault_code = 0;
+  fault_addr = 0;
+  fault_frame_addr = 0;
+  fault_queued_value = 0;
+  fault_saw_fpsimd = false;
+  fault_saw_esr = false;
+  fault_esr = 0;
+}
+
+void CheckFaultEsr(uint64_t ec, bool wnr, bool check_dfsc_type,
+                   uint64_t dfsc_type) {
+  TEST_CHECK(fault_saw_fpsimd);
+  TEST_CHECK(fault_saw_esr);
+  TEST_CHECK(((fault_esr >> kEsrECShift) & 0x3f) == ec);
+  TEST_CHECK(((fault_esr >> 25) & 1) == 1);
+  TEST_CHECK(((fault_esr >> 6) & 1) == (wnr ? 1 : 0));
+  if (check_dfsc_type) {
+    TEST_CHECK((fault_esr & kEsrDFSCTypeMask) == dfsc_type);
+  }
+}
+
+TEST(SigactionTest, FaultEsrRecord) {
+  const auto rest = [] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordFault;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+
+    // A write to a present read-only page is a permission fault. The page
+    // stays mapped with read permission, so only the write is denied.
+    void* read_only = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(read_only != MAP_FAILED);
+    *static_cast<volatile char*>(read_only) = 1;
+    TEST_PCHECK(mprotect(read_only, kPageSize, PROT_READ) == 0);
+    ResetFaultObservation();
+    TriggerFault(read_only, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(read_only));
+    TEST_CHECK(fault_frame_addr == fault_addr);
+    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCPermission);
+    TEST_PCHECK(munmap(read_only, kPageSize) == 0);
+
+    // A write to a PROT_NONE page is a translation fault: PROT_NONE clears
+    // PTE_VALID even though si_code is SEGV_ACCERR.
+    void* prot_none = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(prot_none != MAP_FAILED);
+    *static_cast<volatile char*>(prot_none) = 1;
+    TEST_PCHECK(mprotect(prot_none, kPageSize, PROT_NONE) == 0);
+    ResetFaultObservation();
+    TriggerFault(prot_none, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(prot_none));
+    TEST_CHECK(fault_frame_addr == fault_addr);
+    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    TEST_PCHECK(munmap(prot_none, kPageSize) == 0);
+
+    // A read from a PROT_NONE page clears WnR and is a translation fault.
+    prot_none = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(prot_none != MAP_FAILED);
+    (void)*static_cast<volatile char*>(prot_none);
+    TEST_PCHECK(mprotect(prot_none, kPageSize, PROT_NONE) == 0);
+    ResetFaultObservation();
+    TriggerFault(prot_none, FaultAccess::kRead);
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(prot_none));
+    TEST_CHECK(fault_frame_addr == fault_addr);
+    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    TEST_PCHECK(munmap(prot_none, kPageSize) == 0);
+
+    // A read with no mapping is a translation fault.
+    void* two_pages = mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(two_pages != MAP_FAILED);
+    void* unmapped = static_cast<char*>(two_pages) + kPageSize;
+    TEST_PCHECK(munmap(unmapped, kPageSize) == 0);
+    ResetFaultObservation();
+    TriggerFault(unmapped, FaultAccess::kRead);
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_code == SEGV_MAPERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(unmapped));
+    TEST_CHECK(fault_frame_addr == fault_addr);
+    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    TEST_PCHECK(munmap(two_pages, kPageSize) == 0);
+
+    // An instruction fetch is an instruction abort without WnR.
+    void* exec_page = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(exec_page != MAP_FAILED);
+    *static_cast<volatile uint32_t*>(exec_page) = 0x52800000;
+    TEST_PCHECK(mprotect(exec_page, kPageSize, PROT_NONE) == 0);
+    ResetFaultObservation();
+    TriggerFault(exec_page, FaultAccess::kExecute);
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(exec_page));
+    TEST_CHECK(fault_frame_addr == fault_addr);
+    CheckFaultEsr(kEsrECInstructionAbort, false, false, 0);
+    TEST_PCHECK(munmap(exec_page, kPageSize) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
+  const auto rest = [] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordFault;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+
+    void* ro =
+        mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(ro != MAP_FAILED);
+    ResetFaultObservation();
+    TriggerFault(ro, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(ro));
+    TEST_CHECK(fault_frame_addr == reinterpret_cast<uint64_t>(ro));
+    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    TEST_PCHECK(munmap(ro, kPageSize) == 0);
+
+    void* mapping = mmap(nullptr, 5 * kPageSize, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(mapping != MAP_FAILED);
+    auto* pages = static_cast<char*>(mapping) + kPageSize;
+    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
+    *static_cast<volatile char*>(pages) = 1;
+    *static_cast<volatile char*>(pages + 2 * kPageSize) = 1;
+    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ) == 0);
+
+    ResetFaultObservation();
+    TriggerFault(pages + kPageSize, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(pages + kPageSize));
+    TEST_CHECK(fault_frame_addr == fault_addr);
+    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+
+    ResetFaultObservation();
+    TriggerFault(pages, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(pages));
+    TEST_CHECK(fault_frame_addr == fault_addr);
+    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCPermission);
+    TEST_PCHECK(munmap(mapping, 5 * kPageSize) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
+  const auto platform = GvisorPlatform();
+  SKIP_IF(platform != Platform::kNative && platform != Platform::kKVM);
+
+  const auto rest = [] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordFault;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+
+    void* mapping = mmap(nullptr, 5 * kPageSize, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(mapping != MAP_FAILED);
+    auto* pages = static_cast<char*>(mapping) + kPageSize;
+    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
+    *static_cast<volatile unsigned char*>(pages) = 0x5a;
+    *static_cast<volatile unsigned char*>(pages + 2 * kPageSize) = 0xa5;
+    TEST_PCHECK(mprotect(pages + 2 * kPageSize, kPageSize, PROT_NONE) == 0);
+
+    PosixErrorOr<int> result = InForkedProcess([pages] {
+      // Do not read the cold middle page before this mprotect, so it
+      // remains without an installed translation.
+      ResetFaultObservation();
+      TriggerFault(pages + 2 * kPageSize, FaultAccess::kRead);
+      TEST_CHECK(fault_signo == SIGSEGV);
+      TEST_CHECK(fault_code == SEGV_ACCERR);
+      TEST_CHECK(fault_addr ==
+                 reinterpret_cast<uint64_t>(pages + 2 * kPageSize));
+      TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ) == 0);
+      for (size_t i = 0; i < 3; ++i) {
+        char* addr = pages + i * kPageSize;
+        ResetFaultObservation();
+        TriggerFault(addr, FaultAccess::kWrite);
+        TEST_CHECK(fault_signo == SIGSEGV);
+        TEST_CHECK(fault_code == SEGV_ACCERR);
+        TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(addr));
+        TEST_CHECK(fault_frame_addr == fault_addr);
+        // i == 1 is the middle page, which was never written and so has
+        // no installed translation; the written first and third pages do.
+        CheckFaultEsr(kEsrECDataAbort, true, true,
+                      i == 1 ? kEsrDFSCTranslation : kEsrDFSCPermission);
+      }
+      TEST_CHECK(*static_cast<volatile unsigned char*>(pages) == 0x5a);
+      TEST_CHECK(*static_cast<volatile unsigned char*>(pages + 2 * kPageSize) ==
+                 0xa5);
+    });
+    TEST_CHECK(result.ok());
+    TEST_CHECK(result.ValueOrDie() == 0);
+
+    TEST_PCHECK(munmap(mapping, 5 * kPageSize) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, Arm64DebugPreservesFaultLatchAndAlignmentReplacesIt) {
+  const auto rest = [] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordFault;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+    TEST_PCHECK(sigaction(SIGTRAP, &sa, nullptr) == 0);
+    TEST_PCHECK(sigaction(SIGBUS, &sa, nullptr) == 0);
+
+    void* page =
+        mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(page != MAP_FAILED);
+    ResetFaultObservation();
+    TriggerFault(page, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(page));
+    TEST_CHECK(fault_frame_addr == reinterpret_cast<uint64_t>(page));
+    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    const uint64_t saved_fault_esr = fault_esr;
+
+    // BRK preserves the latched fault address and ESR.
+    ResetFaultObservation();
+    if (sigsetjmp(fault_jmp, 1) == 0) {
+      asm volatile("brk #0" ::: "memory");
+      TEST_CHECK(false);
+    }
+    TEST_CHECK(fault_signo == SIGTRAP);
+    TEST_CHECK(fault_code == TRAP_BRKPT);
+    TEST_CHECK(fault_saw_fpsimd);
+    TEST_CHECK(fault_saw_esr);
+    TEST_CHECK(fault_frame_addr == reinterpret_cast<uint64_t>(page));
+    TEST_CHECK(fault_esr == saved_fault_esr);
+
+    // A misaligned branch raises a PC alignment exception.
+    ResetFaultObservation();
+    constexpr uintptr_t kMisalignedPC = 0x1001;
+    if (sigsetjmp(fault_jmp, 1) == 0) {
+      asm volatile("br %0" : : "r"(kMisalignedPC) : "memory");
+      TEST_CHECK(false);
+    }
+    TEST_CHECK(fault_signo == SIGBUS);
+    TEST_CHECK(fault_code == BUS_ADRALN);
+    TEST_CHECK(fault_addr == kMisalignedPC);
+    TEST_CHECK(fault_frame_addr == 0);
+    TEST_CHECK(fault_saw_fpsimd);
+    TEST_CHECK(fault_saw_esr);
+    TEST_CHECK((fault_esr >> kEsrECShift) == 0x22);
+    TEST_PCHECK(munmap(page, kPageSize) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SigactionTest, FaultEsrSurvivesPtraceSignalAndSiginfoReplacement) {
+  const auto rest = [] {
+    constexpr int kReplacementValue = 0x1234;
+    pid_t child = fork();
+    if (child == 0) {
+      TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) == 0);
+      struct sigaction sa = {};
+      sa.sa_sigaction = RecordFault;
+      sa.sa_flags = SA_SIGINFO;
+      TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
+      TEST_PCHECK(raise(SIGSTOP) == 0);
+      void* page = mmap(nullptr, kPageSize, PROT_READ,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      TEST_PCHECK(page != MAP_FAILED);
+      ResetFaultObservation();
+      TriggerFault(page, FaultAccess::kWrite);
+      TEST_CHECK(fault_signo == SIGUSR1 && fault_code == SI_QUEUE);
+      TEST_CHECK(fault_queued_value == kReplacementValue);
+      TEST_CHECK(fault_frame_addr == reinterpret_cast<uint64_t>(page));
+      CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+      _exit(0);
+    }
+    TEST_PCHECK(child > 0);
+    int status;
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    TEST_PCHECK(ptrace(PTRACE_CONT, child, nullptr, nullptr) == 0);
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSEGV);
+    siginfo_t info = {};
+    info.si_signo = SIGUSR1;
+    info.si_code = SI_QUEUE;
+    info.si_value.sival_int = kReplacementValue;
+    TEST_PCHECK(ptrace(PTRACE_SETSIGINFO, child, nullptr, &info) == 0);
+    TEST_PCHECK(ptrace(PTRACE_CONT, child, nullptr, SIGUSR1) == 0);
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+}  // namespace
+
+namespace {
+
+// Rewrites the end record that terminates the reserved records in the
+// frame to a header with a nonzero size. An SVE-capable kernel may insert
+// an SVE record between the fpsimd record and the end. The kernel rejects
+// that frame on sigreturn.
+void CorruptTrailerEndRecord(int, siginfo_t*, void* ctx) {
+  auto* uc = reinterpret_cast<ucontext_t*>(ctx);
+  const Aarch64Ctx* cur = ReservedBegin(uc);
+  const Aarch64Ctx* end = ReservedEnd(uc);
+  while (cur + 1 <= end) {
+    if (cur->magic == 0) {
+      const_cast<Aarch64Ctx*>(cur)->size = 16;
+      return;
+    }
+    if (cur->size < sizeof(Aarch64Ctx) ||
+        cur->size >
+            static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(end) -
+                                  reinterpret_cast<const uint8_t*>(cur))) {
+      break;
+    }
+    cur = NextRecord(cur);
+  }
+}
+
+// Exits 0 when the kernel forces SIGSEGV after a rejected sigreturn.
+void ExitOnSigsegv(int) { _exit(0); }
+
+}  // namespace
+
+// Linux parse_user_sigframe() rejects a frame whose end record is {0, nonzero}
+// and sigreturn then forces SIGSEGV on the thread instead of resuming it.
+TEST(SigactionTest, SigreturnRejectsMalformedEndRecord) {
+  const auto rest = [] {
+    struct sigaction usr1 = {};
+    usr1.sa_sigaction = CorruptTrailerEndRecord;
+    usr1.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGUSR1, &usr1, nullptr) == 0);
+
+    struct sigaction segv = {};
+    segv.sa_handler = ExitOnSigsegv;
+    TEST_PCHECK(sigaction(SIGSEGV, &segv, nullptr) == 0);
+
+    TEST_PCHECK(raise(SIGUSR1) == 0);
+    // Not reached: the rejected sigreturn exits through ExitOnSigsegv.
+    _exit(1);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+#endif  // defined(__aarch64__)
 
 }  // namespace
 

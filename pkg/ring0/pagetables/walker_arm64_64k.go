@@ -38,7 +38,7 @@ func (w *Walker) iterateRangeCanonical64K(start, end uintptr) bool {
 		if !pgdEntry.Valid() {
 			if !w.visitor.requiresAlloc() {
 				// Skip over this entry.
-				start = next(start, pgdSize64K)
+				start = addrEnd(start, end, pgdSize64K)
 				continue
 			}
 
@@ -61,7 +61,7 @@ func (w *Walker) iterateRangeCanonical64K(start, end uintptr) bool {
 				if !w.visitor.requiresAlloc() {
 					// Skip over this entry.
 					clearPMDEntries++
-					start = next(start, pmdSize64K)
+					start = addrEnd(start, end, pmdSize64K)
 					continue
 				}
 
@@ -74,7 +74,7 @@ func (w *Walker) iterateRangeCanonical64K(start, end uintptr) bool {
 						return false
 					}
 					if pmdEntry.Valid() {
-						start = next(start, pmdSize64K)
+						start = addrEnd(start, end, pmdSize64K)
 						continue
 					}
 				}
@@ -85,7 +85,7 @@ func (w *Walker) iterateRangeCanonical64K(start, end uintptr) bool {
 
 			} else if pmdEntry.IsSect() {
 				// Does this page need to be split?
-				if w.visitor.requiresSplit() && (start&(pmdSize64K-1) != 0 || end < next(start, pmdSize64K)) {
+				if w.visitor.mutates() && (start&(pmdSize64K-1) != 0 || end-start < pmdSize64K) {
 					// Install the relevant entries.
 					pteEntries = w.pageTables.Allocator.NewPTEs().as64K()
 					for index := uint16(0); index < entriesPerPage64K; index++ {
@@ -106,7 +106,7 @@ func (w *Walker) iterateRangeCanonical64K(start, end uintptr) bool {
 					}
 
 					// Note that the sect page was changed.
-					start = next(start, pmdSize64K)
+					start = addrEnd(start, end, pmdSize64K)
 					continue
 				}
 
@@ -123,7 +123,7 @@ func (w *Walker) iterateRangeCanonical64K(start, end uintptr) bool {
 				)
 				if !pteEntry.Valid() && !w.visitor.requiresAlloc() {
 					clearPTEEntries++
-					start += pteSize64K
+					start = addrEnd(start, end, pteSize64K)
 					continue
 				}
 
@@ -139,12 +139,12 @@ func (w *Walker) iterateRangeCanonical64K(start, end uintptr) bool {
 				}
 
 				// Note that the pte was changed.
-				start += pteSize64K
+				start = addrEnd(start, end, pteSize64K)
 				continue
 			}
 
 			// Check if we no longer need this page.
-			if clearPTEEntries == entriesPerPage64K {
+			if w.visitor.mutates() && clearPTEEntries == entriesPerPage64K {
 				pmdEntry.Clear()
 				w.pageTables.Allocator.FreePTEs(pteEntries.ptes())
 				clearPMDEntries++
@@ -152,7 +152,7 @@ func (w *Walker) iterateRangeCanonical64K(start, end uintptr) bool {
 		}
 
 		// Check if we no longer need this page.
-		if clearPMDEntries == entriesPerPage64K {
+		if w.visitor.mutates() && clearPMDEntries == entriesPerPage64K {
 			pgdEntry.Clear()
 			w.pageTables.Allocator.FreePTEs(pmdEntries.ptes())
 		}

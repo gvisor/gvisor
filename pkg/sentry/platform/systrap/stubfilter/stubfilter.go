@@ -255,6 +255,14 @@ func StubProcess(vars precompiledseccomp.Values) *seccomp.Program {
 					seccomp.EqualTo(0),
 				},
 			}),
+			unix.SYS_MPROTECT: fromInit(seccomp.And{
+				seccomp.PerArg{
+					seccomp.AnyValue{},
+					seccomp.AnyValue{},
+					seccomp.BitsAllowlist(unix.PROT_READ | unix.PROT_WRITE | unix.PROT_EXEC),
+				},
+				seccomp.SumAtMost{Arg1: 0, Arg2: 1, Max: uintptr(maxUserAddr)},
+			}),
 			unix.SYS_MUNMAP: seccomp.MatchAll{},
 
 			// For sysmsg threads and syscall threads.

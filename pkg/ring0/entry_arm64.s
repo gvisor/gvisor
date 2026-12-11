@@ -61,10 +61,8 @@
 #define El0SyncDbg              31 // +checkconst . El0SyncDbg
 #define El0SyncWfx              32 // +checkconst . El0SyncWfx
 #define El0SyncInv              33 // +checkconst . El0SyncInv
-#define El0ErrNMI               34 // +checkconst . El0ErrNMI
 #define PageFault               23 // +checkconst . PageFault
 #define Syscall                 22 // +checkconst . Syscall
-#define VirtualizationException 35 // +checkconst . VirtualizationException
 
 #define PTRACE_REGS     0 // +checkoffset linux PtraceRegs.Regs
 #define PTRACE_R0       (PTRACE_REGS + 0*8)
@@ -320,10 +318,6 @@
 #define ESR_ELx_WFx_ISS_WFI	(UL(0) << 0)
 #define ESR_ELx_WFx_ISS_WFE	(UL(1) << 0)
 #define ESR_ELx_xVC_IMM_MASK	((1UL << 16) - 1)
-
-/* ISS field definitions for system error */
-#define ESR_ELx_SERR_MASK	(0x1)
-#define ESR_ELx_SERR_NMI	(0x1)
 
 // LOAD_KERNEL_ADDRESS loads a kernel address.
 #define LOAD_KERNEL_ADDRESS(from, to) \
@@ -720,6 +714,8 @@ TEXT ·El0_sync(SB),NOSPLIT,$0
 	BEQ el0_undef                     // unknown exception in EL0
 	CMP $ESR_ELx_EC_BREAKPT_LOW, R24
 	BEQ el0_dbg                       // debug exception in EL0
+	CMP $ESR_ELx_EC_BRK64, R24
+	BEQ el0_dbg                       // debug exception in EL0
 	CMP $ESR_ELx_EC_SYS64, R24
 	BEQ el0_sys                       // configurable trap
 	CMP $ESR_ELx_EC_WFx, R24
@@ -780,16 +776,7 @@ TEXT ·El0_fiq(SB),NOSPLIT,$0
 
 TEXT ·El0_error(SB),NOSPLIT,$0
 	KERNEL_ENTRY_FROM_EL0
-	MRS ESR_EL1, R25
-	AND $ESR_ELx_SERR_MASK, R25, R24
-	CMP $ESR_ELx_SERR_NMI, R24
-	BEQ el0_nmi
-	B el0_bounce
-
-el0_nmi:
-	EXCEPTION_EL0(El0ErrNMI)
-el0_bounce:
-	EXCEPTION_EL0(VirtualizationException)
+	EXCEPTION_EL0(El0Err)
 
 TEXT ·El0_sync_invalid(SB),NOSPLIT,$0
 	B ·Shutdown(SB)

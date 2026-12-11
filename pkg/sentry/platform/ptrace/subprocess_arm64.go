@@ -23,7 +23,9 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
 const (
@@ -219,4 +221,66 @@ func (s *subprocess) arm64SyscallWorkaround(t *thread, regs *arch.Registers) {
 	if err := t.getRegs(regs); err != nil {
 		panic(fmt.Sprintf("ptrace get regs failed: %v", err))
 	}
+}
+
+var faultTrapInstruction = []byte{0x20, 0x04, 0x20, 0xd4} // BRK #0x21
+
+//go:nosplit
+func capturesFault(sig linux.Signal) bool {
+	return sig == linux.SIGSEGV || sig == linux.SIGBUS || sig == linux.SIGILL
+}
+
+func setFaultStack(regs *arch.Registers, top uintptr) {
+	regs.Sp = uint64(top)
+}
+
+func (t *thread) nativeFault(regs *arch.Registers, trap, info *linux.SignalInfo) (platform.Fault, error) {
+	if regs.Pc != uint64(faultTrapPC) || trap.Code != linux.TRAP_BRKPT || trap.Addr() != regs.Pc {
+		return platform.Fault{}, fmt.Errorf("unexpected ARM64 ptrace fault handler trap: pc=%#x code=%d addr=%#x", regs.Pc, trap.Code, trap.Addr())
+	}
+	const (
+		faultAddressOffset = 176 // offsetof(ucontext, uc_mcontext.fault_address)
+		reservedOffset = 464 // offsetof(ucontext, uc_mcontext.__reserved)
+		reservedSize = 4096
+		esrMagic = 0x45535201
+	)
+	uc := uintptr(regs.Regs[2])
+	if uc != uintptr(regs.Sp)+128 {
+		return platform.Fault{}, fmt.Errorf("invalid ARM64 ptrace fault handler ucontext %#x", uc)
+	}
+	var word [8]byte
+	if err := t.peekFaultFrame(uc+faultAddressOffset, word[:]); err != nil {
+		return platform.Fault{}, err
+	}
+	raw := arch.HardwareFault{Address: hostarch.ByteOrder.Uint64(word[:]), Valid: true}
+	for offset := uintptr(0); offset < reservedSize; {
+		if err := t.peekFaultFrame(uc+reservedOffset+offset, word[:]); err != nil {
+			return platform.Fault{}, err
+		}
+		magic := hostarch.ByteOrder.Uint32(word[:4])
+		size := uintptr(hostarch.ByteOrder.Uint32(word[4:]))
+		if magic == 0 && size == 0 {
+			return platform.Fault{Hardware: raw}, nil
+		}
+		if size < 16 || size%16 != 0 || size > reservedSize-offset {
+			return platform.Fault{}, fmt.Errorf("invalid ARM64 ptrace fault context size %d", size)
+		}
+		if magic != esrMagic {
+			offset += size
+			continue
+		}
+		if size != 16 {
+			return platform.Fault{}, fmt.Errorf("invalid ARM64 ESR record size %d", size)
+		}
+		if err := t.peekFaultFrame(uc+reservedOffset+offset+8, word[:]); err != nil {
+			return platform.Fault{}, err
+		}
+		raw.Syndrome = hostarch.ByteOrder.Uint64(word[:])
+		fault := platform.Fault{Hardware: raw}
+		if info.Signo == int32(linux.SIGSEGV) && (info.Code == linux.SEGV_MAPERR || info.Code == linux.SEGV_ACCERR) {
+			fault.Access = hostarch.ESRAccessType(raw.Syndrome)
+		}
+		return fault, nil
+	}
+	return platform.Fault{}, fmt.Errorf("unterminated ARM64 ptrace fault context")
 }

@@ -426,15 +426,15 @@ func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
 }
 
 // SwitchToUser checks user registers, then switches to user mode.
-func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (platform.Fault, error) {
 	if !checkUserRegs(switchOpts.Registers, info) {
-		return hostarch.NoAccess, platform.ErrContextSignal
+		return platform.Fault{}, platform.ErrContextSignal
 	}
 	return c.switchToUser(switchOpts, info)
 }
 
 // switchToUser switches to user mode. User registers must pass checkUserRegs.
-func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (platform.Fault, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?
@@ -468,32 +468,63 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	switch vector {
 	case ring0.Syscall:
 		// Fast path: system call executed.
-		return hostarch.NoAccess, nil
+		return platform.Fault{}, nil
 	case ring0.PageFault:
-		return c.fault(int32(unix.SIGSEGV), info)
-	case ring0.El0ErrNMI:
-		return c.fault(int32(unix.SIGBUS), info)
+		return c.fault(vector, int32(unix.SIGSEGV), info)
+	case ring0.El0Err:
+		bluepill(c)
+		code, user := c.ErrorCode()
+		if !user {
+			return platform.Fault{}, platform.ErrContextInterrupt
+		}
+		return userSError(uint64(code), info)
 	case ring0.Vector(bounce): // ring0.VirtualizationException.
-		return hostarch.NoAccess, platform.ErrContextInterrupt
+		return platform.Fault{}, platform.ErrContextInterrupt
 	case ring0.El0SyncUndef,
 		ring0.El0SyncInv:
-		return c.fault(int32(unix.SIGILL), info)
-	case ring0.El0SyncDbg:
-		*info = linux.SignalInfo{
-			Signo: int32(unix.SIGTRAP),
-			Code:  1, // TRAP_BRKPT (breakpoint).
+		return c.fault(vector, int32(unix.SIGILL), info)
+	case ring0.El0SyncDbg,
+		ring0.El0SyncSpPc:
+		bluepill(c)
+		code, user := c.ErrorCode()
+		if !user {
+			return platform.Fault{}, platform.ErrContextInterrupt
 		}
-		info.SetAddr(switchOpts.Registers.Pc) // Include address.
-		return hostarch.AccessType{}, platform.ErrContextSignal
-	case ring0.El0SyncSpPc:
+		ec := (code & _ESR_ELx_EC_MASK) >> _ESR_ELx_EC_SHIFT
+		fault := platform.Fault{
+			Hardware: arch.HardwareFault{
+				Address:  uint64(c.FaultAddr()),
+				Syndrome: uint64(code),
+				Vector:   uint64(vector),
+				Valid:    true,
+			},
+			LatchPolicy: platform.FaultLatchPreserve,
+		}
+		if vector == ring0.El0SyncDbg {
+			*info = linux.SignalInfo{
+				Signo: int32(unix.SIGTRAP),
+				Code:  linux.TRAP_HWBKPT,
+			}
+			if ec == _ESR_ELx_EC_BRK64 {
+				info.Code = linux.TRAP_BRKPT
+			}
+			info.SetAddr(switchOpts.Registers.Pc)
+			return fault, platform.ErrContextSignal
+		}
+		fault.LatchPolicy = platform.FaultLatchClearAddress
 		*info = linux.SignalInfo{
 			Signo: int32(unix.SIGBUS),
-			Code:  2, // BUS_ADRERR (physical address does not exist).
+			Code:  linux.BUS_ADRALN,
 		}
-		return hostarch.NoAccess, platform.ErrContextSignal
+		addr := fault.Hardware.Address
+		if ec == _ESR_ELx_EC_SP_ALIGN {
+			addr = switchOpts.Registers.Sp
+		}
+		info.SetAddr(addr)
+		return fault, platform.ErrContextSignal
 	case ring0.El0SyncSys,
 		ring0.El0SyncWfx:
-		return hostarch.NoAccess, nil // skip for now.
+		return platform.Fault{}, nil // skip for now.
 	default:
 		panic(fmt.Sprintf("unexpected vector: 0x%x", vector))
 	}

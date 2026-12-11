@@ -849,15 +849,12 @@ func (t *Task) forgetTracerLocked() {
 // ptraceSignalLocked is called after signal dequeueing to check if t should
 // enter ptrace signal-delivery-stop.
 //
-// fault is the fault that generated info, zero if none; it is kept with info
-// for the delivery after the stop.
-//
 // Preconditions:
 //   - The signal mutex must be locked.
 //   - The caller must be running on the task goroutine.
 //
 // +checklocks:t.tg.signalHandlers.mu
-func (t *Task) ptraceSignalLocked(info *linux.SignalInfo, fault faultAccess) bool {
+func (t *Task) ptraceSignalLocked(info *linux.SignalInfo) bool {
 	if linux.Signal(info.Signo) == linux.SIGKILL {
 		return false
 	}
@@ -881,7 +878,6 @@ func (t *Task) ptraceSignalLocked(info *linux.SignalInfo, fault faultAccess) boo
 	}
 	t.ptraceCode = info.Signo
 	t.ptraceSiginfo = info
-	t.ptraceFault = fault
 	t.Debugf("Entering signal-delivery-stop for signal %d", info.Signo)
 	if t.beginPtraceStopLocked() {
 		tracer.signalStop(t, linux.CLD_TRAPPED, info.Signo)
@@ -1043,7 +1039,7 @@ func (t *Task) ptraceClone(kind ptraceCloneKind, child *Task, args *linux.CloneA
 			} else {
 				child.pendingSignals.enqueue(&linux.SignalInfo{
 					Signo: int32(linux.SIGSTOP),
-				}, nil, faultAccess{})
+				}, nil)
 			}
 			// The child will self-interrupt() when its task goroutine starts
 			// running, so we don't have to.
@@ -1510,10 +1506,6 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 		defer t.tg.pidns.owner.mu.RUnlock()
 		if target.ptraceSiginfo == nil {
 			return linuxerr.EINVAL
-		}
-		if target.ptraceSiginfo.Signo != info.Signo {
-			// The queued fault described a different signal.
-			target.ptraceFault = faultAccess{}
 		}
 		target.ptraceSiginfo = &info
 		return nil
