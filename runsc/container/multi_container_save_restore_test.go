@@ -1154,6 +1154,97 @@ func TestFSCheckpointSharedVolume(t *testing.T) {
 	}
 }
 
+func TestCheckpointRestoreRuntimeV1CgroupIdentity(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV1
+	setupTestRootDir(t, conf)
+	imageDir := checkpointDir(t)
+
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{Type: "cgroup", Destination: "/sys/fs/cgroup"})
+	}
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("starting containers: %v", err)
+	}
+	defer cleanup()
+
+	// Runtime setup creates the parent without a guest owner. Empty it so
+	// neither its creator nor a live member can authorize the restored exec.
+	const park = `
+group=/sys/fs/cgroup/cpuacct
+mkdir "$group/parked"
+set --
+while IFS= read -r pid; do
+	set -- "$@" "$pid"
+done < "$group/cgroup.procs"
+init_pid=
+for pid in "$@"; do
+	if [ "$pid" != "$$" ]; then
+		[ -z "$init_pid" ] || { printf 'unexpected member %s\n' "$pid" >&2; exit 1; }
+		init_pid=$pid
+	fi
+	printf '%s\n' "$pid" > "$group/parked/cgroup.procs"
+done
+[ -n "$init_pid" ] || { printf 'missing init\n' >&2; exit 1; }
+if IFS= read -r pid < "$group/cgroup.procs"; then
+	printf 'runtime group still contains %s\n' "$pid" >&2
+	exit 1
+fi
+printf '%s\n' "$init_pid"
+`
+	out, err := executeCombinedOutput(conf, containers[1], nil, "/bin/sh", "-eu", "-c", park)
+	if err != nil {
+		t.Fatalf("emptying runtime cgroup: %v, output: %s", err, out)
+	}
+	initPID := strings.TrimSpace(string(out))
+	if pid, err := strconv.Atoi(initPID); err != nil || pid <= 0 {
+		t.Fatalf("parked init PID = %q, want a positive PID", initPID)
+	}
+	if err := containers[0].Checkpoint(conf, imageDir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("checkpointing containers: %v", err)
+	}
+
+	newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+	podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	restored, cleanupRestored, err := restoreContainers(conf, podSpecs, newIDs, imageDir)
+	if err != nil {
+		t.Fatalf("restoring containers: %v", err)
+	}
+	defer cleanupRestored()
+
+	// This must be the first exec in the restored target: an earlier exec
+	// could repopulate the parent and hide loss of the saved runtime ID.
+	const membership = `
+group=/sys/fs/cgroup/cpuacct
+set -- "$1"
+while IFS= read -r pid; do
+	set -- "$@" "$pid"
+done < "$group/parked/cgroup.procs"
+[ "$#" -eq 2 ] && [ "$1" = "$2" ] || { printf 'init did not stay parked: %s\n' "$*" >&2; exit 1; }
+set --
+while IFS= read -r pid; do
+	set -- "$@" "$pid"
+done < "$group/cgroup.procs"
+[ "$#" -eq 1 ] && [ "$1" = "$$" ] || { printf 'unexpected runtime members: %s\n' "$*" >&2; exit 1; }
+while IFS=: read -r hierarchy controllers path; do
+	case ",$controllers," in
+		*,cpuacct,*) printf '%s\n' "$path"; exit 0 ;;
+	esac
+done < /proc/self/cgroup
+printf 'missing cpuacct membership\n' >&2
+exit 1
+`
+	out, err = executeCombinedOutput(conf, restored[1], nil, "/bin/sh", "-eu", "-c", membership, "cgroup-identity", initPID)
+	if err != nil {
+		t.Fatalf("checking restored exec membership: %v, output: %s", err, out)
+	}
+	if got, want := strings.TrimSpace(string(out)), "/"+ids[1]; got != want {
+		t.Fatalf("restored exec joined cpuacct group %q, want original runtime group %q", got, want)
+	}
+}
+
 // TestMultiContainerSharedVolumeCheckpointRestore tests that checkpoint/restore works
 // with multi-containers sharing an overlay filestore volume.
 func TestMultiContainerSharedVolumeCheckpointRestore(t *testing.T) {

@@ -78,8 +78,14 @@ go_test(
     srcs = ["base_test.go"],
     embed = [":cgroupfs"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/sentry/fsimpl/host",
+        "//pkg/sentry/fsimpl/kernfs",
+        "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/kernel",
+        "//pkg/sentry/vfs",
         "//pkg/state",
     ],
 )

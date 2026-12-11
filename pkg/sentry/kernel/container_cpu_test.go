@@ -126,6 +126,15 @@ func TestContainerCgroupV1Provenance(t *testing.T) {
 			if err := k.RegisterContainerCgroup("old", controllers...); err != nil {
 				t.Fatal(err)
 			}
+			if k.ContainerCgroupV1Matches("old", CgroupControllerCPUAcct, InvalidCgroupID) {
+				t.Fatal("an unrecorded runtime group authorized attachment")
+			}
+			if err := k.SetContainerCgroupV1ID("old", CgroupControllerCPUAcct, 42); (err == nil) != runtimeV1 {
+				t.Fatalf("recording runtime identity: %v, runtimeV1=%t", err, runtimeV1)
+			}
+			if err := k.SetContainerCgroupV1ID("old", CgroupControllerCPUAcct, InvalidCgroupID); err == nil {
+				t.Fatal("invalid group identity accepted")
+			}
 			for _, cid := range []string{"new", "newer"} {
 				if err := k.RestoreContainerMapping(map[string]string{"workload": cid}); err != nil {
 					t.Fatal(err)
@@ -142,11 +151,50 @@ func TestContainerCgroupV1Provenance(t *testing.T) {
 					t.Errorf("controller=%s ids=%v mapped=%t, want %v/%t", ctrl, ids, mapped, wantIDs, wantMapped)
 				}
 			}
+			if got := k.ContainerCgroupV1Matches("newer", CgroupControllerCPUAcct, 42); got != runtimeV1 {
+				t.Fatalf("restored identity match=%t, want %t", got, runtimeV1)
+			}
+			if k.ContainerCgroupV1Matches("newer", CgroupControllerCPUAcct, 43) || k.ContainerCgroupV1Matches("newer", CgroupControllerMemory, 42) {
+				t.Fatal("a replacement or different controller inherited runtime authority")
+			}
+			var saved bytes.Buffer
+			k.extMu.Lock()
+			_, err := state.Save(context.Background(), &saved, &k.containerCgroupV1)
+			k.extMu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			k.extMu.Lock()
+			k.containerCgroupV1 = nil
+			_, err = state.Load(context.Background(), &saved, &k.containerCgroupV1)
+			k.extMu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := k.ContainerCgroupV1Matches("newer", CgroupControllerCPUAcct, 42); got != runtimeV1 {
+				t.Fatalf("saved identity match=%t, want %t", got, runtimeV1)
+			}
 			k.UnregisterContainerCgroup("newer")
+			if k.ContainerCgroupV1Matches("newer", CgroupControllerCPUAcct, 42) {
+				t.Fatal("cleanup retained runtime group identity")
+			}
 			if _, mapped := k.ContainerCgroupIDsForExec("newer", CgroupControllerCPUAcct); mapped {
 				t.Fatal("cleanup retained runtime v1 authority")
 			}
 		})
+	}
+}
+
+func TestCgroupIDsStopAtExhaustion(t *testing.T) {
+	r := &CgroupRegistry{}
+	r.lastCgroupID.Store(^uint32(0) - 1)
+	if id, err := r.NextCgroupID(); err != nil || id != ^uint32(0) {
+		t.Fatalf("last valid cgroup ID = %d, %v", id, err)
+	}
+	for range 3 {
+		if id, err := r.NextCgroupID(); err == nil || id != InvalidCgroupID {
+			t.Fatalf("exhausted cgroup ID = %d, %v", id, err)
+		}
 	}
 }
 

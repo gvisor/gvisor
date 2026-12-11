@@ -433,12 +433,22 @@ func TestV1CPUOwnerKeys(t *testing.T) {
 	}
 }
 
+type mountNamespaceReleaseCounter struct {
+	releases int
+}
+
+func (*mountNamespaceReleaseCounter) IncRef()                  {}
+func (*mountNamespaceReleaseCounter) TryIncRef() bool          { return true }
+func (r *mountNamespaceReleaseCounter) DecRef(context.Context) { r.releases++ }
+
 func TestV1ExecCgroupProvenance(t *testing.T) {
 	for _, tc := range []struct {
 		name                                           string
 		guestCreator, foreignCreator, member, retire   bool
 		mapped, v2Mapped, remap, midway, unownedMemory bool
-		hintMissing                                    bool
+		hintMissing, controlCID                        bool
+		runtimeMount, replaceRuntime                   bool
+		replacementOwner, replacementMember            bool
 		want                                           string
 	}{
 		{name: "guest directory with unowned memory directory", guestCreator: true, unownedMemory: true, want: "/foo"},
@@ -450,9 +460,14 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 		{name: "retired creator and member", guestCreator: true, member: true, retire: true, want: "/"},
 		{name: "explicit runtime mapping", mapped: true, unownedMemory: true, want: "/foo"},
 		{name: "restored runtime v1 mapping", mapped: true, remap: true, want: "/foo"},
+		{name: "restored runtime mount identity", mapped: true, runtimeMount: true, remap: true, want: "/foo"},
+		{name: "runtime directory replaced by peer", mapped: true, runtimeMount: true, remap: true, replaceRuntime: true, want: "/"},
+		{name: "runtime replacement with current creator", mapped: true, runtimeMount: true, remap: true, replaceRuntime: true, replacementOwner: true, want: "/foo"},
+		{name: "runtime replacement with current member", mapped: true, runtimeMount: true, remap: true, replaceRuntime: true, replacementMember: true, want: "/foo"},
 		{name: "restored guest creator", guestCreator: true, remap: true, want: "/foo"},
 		{name: "missing selected hint retains original", guestCreator: true, remap: true, hintMissing: true, want: "/foo"},
 		{name: "guest directory selected between restores", remap: true, midway: true, want: "/new"},
+		{name: "restored control-file CID", controlCID: true, remap: true, midway: true, want: "/new"},
 		{name: "restored live member", member: true, remap: true, want: "/foo"},
 		{name: "restored foreign creator", guestCreator: true, foreignCreator: true, remap: true, want: "/"},
 		{name: "restored retired creator", guestCreator: true, retire: true, remap: true, want: "/"},
@@ -463,7 +478,14 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 			conf.InSandboxCgroup = config.InSandboxCgroupV1
 			spec := testSpec()
 			spec.Process.Args = []string{"/bin/sleep", "100"}
-			l, cleanup, err := createLoader(conf, spec)
+			if tc.runtimeMount {
+				spec.Mounts = append(spec.Mounts, specs.Mount{Type: "cgroup", Destination: "/sys/fs/cgroup"})
+			}
+			initialCID := "foo"
+			if tc.controlCID {
+				initialCID = "cgroup.procs"
+			}
+			l, cleanup, err := createLoaderWithID(initialCID, conf, spec)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -495,6 +517,7 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 				args.Origin = kernel.OriginExec
 				args.Start = true
 				args.InitialSyscallFilter = nil
+				args.InitialCgroups = nil
 				args.FDTable = l.k.NewFDTable()
 				defer args.FDTable.DecRef(sctx)
 				args.MountNamespace = leader.MountNamespace()
@@ -507,8 +530,8 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 				}
 				return tg
 			}
-			if _, ok := l.k.ContainerCgroupID("foo"); ok {
-				t.Fatal("spec without a cgroup mount unexpectedly registered a directory")
+			if _, ok := l.k.ContainerCgroupID(initialCID); ok != tc.runtimeMount {
+				t.Fatalf("runtime cgroup mapping present=%t, want %t", ok, tc.runtimeMount)
 			}
 			mount := l.k.GetCgroupMount(string(kernel.CgroupControllerCPUAcct))
 			if mount == nil {
@@ -526,22 +549,27 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 				createCtx = context.WithValue(sctx, kernel.CtxTask, creator)
 			}
 			root := vfs.MakeVirtualDentry(mount.Mount, mount.Root)
-			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("foo")}
-			if err := l.k.VFS().MkdirAt(createCtx, auth.CredentialsFromContext(createCtx), &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil {
-				t.Fatal(err)
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(initialCID)}
+			var cg kernel.Cgroup
+			if !tc.controlCID {
+				if !tc.runtimeMount {
+					if err := l.k.VFS().MkdirAt(createCtx, auth.CredentialsFromContext(createCtx), &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cg, err = l.k.CgroupRegistry().FindCgroup(sctx, kernel.CgroupControllerCPUAcct, "/"+initialCID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cg.DecRef(sctx)
 			}
-			cg, err := l.k.CgroupRegistry().FindCgroup(sctx, kernel.CgroupControllerCPUAcct, "/foo")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer cg.DecRef(sctx)
 			if tc.unownedMemory {
 				mount := l.k.GetCgroupMount(string(kernel.CgroupControllerMemory))
 				if mount == nil {
 					t.Fatal("memory hierarchy missing")
 				}
 				root := vfs.MakeVirtualDentry(mount.Mount, mount.Root)
-				pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("foo")}
+				pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(initialCID)}
 				if err := l.k.VFS().MkdirAt(sctx, auth.CredentialsFromContext(sctx), &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil {
 					t.Fatal(err)
 				}
@@ -552,28 +580,36 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 				}
 			}
 			if tc.retire {
-				name := l.k.ContainerName("foo")
-				l.k.BeginContainerCPURetirement("foo")
-				l.k.RetireContainerCPU("foo")
-				l.k.RegisterContainerName("foo", name)
-				replacement := newProcess("foo")
+				name := l.k.ContainerName(initialCID)
+				l.k.BeginContainerCPURetirement(initialCID)
+				l.k.RetireContainerCPU(initialCID)
+				l.k.RegisterContainerName(initialCID, name)
+				replacement := newProcess(initialCID)
 				l.mu.Lock()
-				l.processes[execID{cid: "foo"}].tg = replacement
+				l.processes[execID{cid: initialCID}].tg = replacement
 				l.mu.Unlock()
 			}
-			if tc.mapped {
-				if err := l.k.RegisterContainerCgroup("foo", kernel.CgroupControllerCPUAcct); err != nil {
+			if tc.mapped && !tc.runtimeMount {
+				if err := l.k.RegisterContainerCgroup(initialCID, kernel.CgroupControllerCPUAcct); err != nil {
 					t.Fatal(err)
 				}
-			} else if _, ok := l.k.ContainerCgroupID("foo"); ok {
-				t.Fatal("guest creation unexpectedly populated the runtime map")
+				if err := l.k.SetContainerCgroupV1ID(initialCID, kernel.CgroupControllerCPUAcct, cg.ID()); err != nil {
+					t.Fatal(err)
+				}
+			} else if !tc.runtimeMount {
+				if _, ok := l.k.ContainerCgroupID(initialCID); ok {
+					t.Fatal("guest creation unexpectedly populated the runtime map")
+				}
+			}
+			if tc.runtimeMount && !l.k.ContainerCgroupV1Matches(initialCID, kernel.CgroupControllerCPUAcct, cg.ID()) {
+				t.Fatal("runtime setup did not retain the mounted cpuacct group identity")
 			}
 			if tc.v2Mapped {
-				if err := l.k.RegisterContainerCgroup("foo"); err != nil {
+				if err := l.k.RegisterContainerCgroup(initialCID); err != nil {
 					t.Fatal(err)
 				}
 			}
-			cid := "foo"
+			cid := initialCID
 			if tc.remap {
 				name := l.k.ContainerName(cid)
 				remap := func(next string) {
@@ -631,6 +667,67 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 					t.Fatal(err)
 				}
 				l.k.RememberContainerCgroupForExec(cid, owner, kernel.CgroupControllerCPUAcct, "removed")
+			}
+			if tc.replaceRuntime {
+				rootCG, err := l.k.CgroupRegistry().FindCgroup(sctx, kernel.CgroupControllerCPUAcct, "/")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := leader.ThreadGroup().MigrateCgroup(rootCG); err != nil {
+					t.Fatal(err)
+				}
+				if err := l.k.VFS().RmdirAt(sctx, auth.CredentialsFromContext(sctx), &pop); err != nil {
+					t.Fatal(err)
+				}
+				creatorCtx := sctx
+				if tc.replacementOwner {
+					creatorCtx = context.WithValue(sctx, kernel.CtxTask, leader)
+				} else if !tc.replacementMember {
+					l.k.RegisterContainerName("peer", "peer")
+					creatorCtx = context.WithValue(sctx, kernel.CtxTask, newProcess("peer").Leader())
+				}
+				if err := l.k.VFS().MkdirAt(creatorCtx, auth.CredentialsFromContext(creatorCtx), &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+					t.Fatal(err)
+				}
+				replacement, err := l.k.CgroupRegistry().FindCgroup(sctx, kernel.CgroupControllerCPUAcct, "/"+initialCID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer replacement.DecRef(sctx)
+				if replacement.ID() == cg.ID() {
+					t.Fatal("replacement reused the runtime group identity")
+				}
+				if l.k.ContainerCgroupV1Matches(cid, kernel.CgroupControllerCPUAcct, replacement.ID()) {
+					t.Fatal("replacement inherited runtime attachment authority")
+				}
+				if tc.replacementMember {
+					if err := leader.ThreadGroup().MigrateCgroup(replacement); err != nil {
+						t.Fatal(err)
+					}
+				}
+				func() {
+					l.k.Pause()
+					defer l.k.Unpause()
+					_ = l.k.ContainerCPUUsage()
+					cpuCG, err := l.k.CgroupRegistry().FindCgroup(sctx, kernel.CgroupControllerCPU, "/"+initialCID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer cpuCG.DecRef(sctx)
+					cpuRefs, replacementRefs := cpuCG.Dentry.LeakMessage(), replacement.Dentry.LeakMessage()
+					counter := &mountNamespaceReleaseCounter{}
+					initialArgs := &kernel.CreateProcessArgs{MountNamespace: &vfs.MountNamespace{Refs: counter}}
+					err = assignInitialContainerV1Cgroups(sctx, l.k, cid, initialArgs)
+					if err == nil || !strings.Contains(err.Error(), "cpuacct changed") {
+						t.Fatalf("initial placement returned %v, want cpuacct identity mismatch", err)
+					}
+					if initialArgs.MountNamespace != nil || initialArgs.InitialCgroups != nil || counter.releases != 1 {
+						t.Fatalf("failed initial placement retained state: namespace=%p groups=%v releases=%d", initialArgs.MountNamespace, initialArgs.InitialCgroups, counter.releases)
+					}
+					if cpuCG.Dentry.LeakMessage() != cpuRefs || replacement.Dentry.LeakMessage() != replacementRefs {
+						t.Fatal("failed initial placement leaked an earlier or mismatched group reference")
+					}
+				}()
 			}
 			args := &control.ExecArgs{}
 			args.ContainerID = cid

@@ -764,3 +764,21 @@ func TestRenameConcurrentWithPathAndInotify(t *testing.T) {
 	close(done)
 	<-exited
 }
+
+func TestOrderedChildrenFailedCreationLeavesNameAvailable(t *testing.T) {
+	var children kernfs.OrderedChildren
+	children.Init(kernfs.OrderedChildrenOptions{Writable: true})
+	calls := 0
+	for range 2 {
+		child, err := children.InserterWithError("unallocated", func() (kernfs.Inode, error) {
+			calls++
+			return nil, linuxerr.ENOSPC
+		})
+		if child != nil || err != linuxerr.ENOSPC || children.HasChildren() {
+			t.Fatalf("failed insertion = %v, %v, hasChildren=%t", child, err, children.HasChildren())
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("creation attempts = %d, want 2", calls)
+	}
+}

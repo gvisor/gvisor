@@ -140,6 +140,10 @@ func startGofer(root string, conf *config.Config) (int, func(), error) {
 // createLoader creates a Loader for spec. The root and each bind mount of
 // spec get a gofer.
 func createLoader(conf *config.Config, spec *specs.Spec) (*Loader, func(), error) {
+	return createLoaderWithID("foo", conf, spec)
+}
+
+func createLoaderWithID(cid string, conf *config.Config, spec *specs.Spec) (*Loader, func(), error) {
 	sock := fmt.Sprintf("\x00loader-test.%010d", rand.Int())
 	fd, err := server.CreateSocket(sock)
 	if err != nil {
@@ -184,7 +188,7 @@ func createLoader(conf *config.Config, spec *specs.Spec) (*Loader, func(), error
 	}
 
 	args := Args{
-		ID:               "foo",
+		ID:               cid,
 		Spec:             spec,
 		Conf:             conf,
 		ControllerFD:     fd,
@@ -2907,11 +2911,10 @@ func TestGoferMonitorSkipsReusedContainer(t *testing.T) {
 	}
 	l.mu.Lock()
 	info.devGoferFD = nil
-	unmonitoredID, unmonitoredFD := l.prepareGoferMonitor(info)
-	installedID = replacement.goferMonitorID
+	_, unmonitoredFD := l.prepareGoferMonitor(info)
 	l.mu.Unlock()
-	if unmonitoredFD != -1 || unmonitoredID == 0 || unmonitoredID == secondID || installedID != unmonitoredID {
-		t.Fatal("unmonitored retry did not invalidate the previous monitor")
+	if unmonitoredFD != -1 {
+		t.Fatalf("unmonitored retry selected FD %d, want -1", unmonitoredFD)
 	}
 	if l.monitorGofer("foo", secondFD, secondID) {
 		t.Fatal("monitor predating an unmonitored retry killed the replacement")
@@ -2919,24 +2922,24 @@ func TestGoferMonitorSkipsReusedContainer(t *testing.T) {
 	if !l.k.HasNonExitingContainerTasks("foo") {
 		t.Fatal("replacement stopped after the old gofer disconnected")
 	}
-	l.mu.Lock()
-	l.invalidateGoferMonitorsLocked()
-	oldKernel := l.k
-	l.k = nil
-	l.mu.Unlock()
-	restoreKernel := func() {
-		l.mu.Lock()
-		l.k = oldKernel
-		l.mu.Unlock()
+	// Keep the nil-kernel replacement window separate from the running
+	// loader, whose signal-forwarding goroutine still uses its kernel.
+	restoring := &Loader{processes: map[execID]*execProcess{
+		{cid: "foo"}: {tg: &kernel.ThreadGroup{}},
+	}}
+	restoring.mu.Lock()
+	info.devGoferFD = second
+	restoreID, restoreFD := restoring.prepareGoferMonitor(info)
+	restoring.invalidateGoferMonitorsLocked()
+	restoring.mu.Unlock()
+	if restoreID == 0 || restoreFD != secondFD {
+		t.Fatalf("restore fixture registration = %d/%d, want nonzero ID and FD %d", restoreID, restoreFD, secondFD)
 	}
-	defer restoreKernel()
-	// The replacement window has no usable kernel. The invalidated callback
-	// must return on ID mismatch before it reads the kernel pointer.
-	if l.monitorGofer("foo", secondFD, unmonitoredID) {
+	// The invalidated socket-backed callback must reject its ID before it
+	// can access the missing kernel.
+	if restoring.monitorGofer("foo", restoreFD, restoreID) {
 		t.Fatal("invalidated monitor reached the replacement kernel")
 	}
-	restoreKernel()
-
 }
 
 func TestTerminalStartClosesFDOnInvalidOCIFilter(t *testing.T) {

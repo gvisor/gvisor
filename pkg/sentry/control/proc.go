@@ -268,7 +268,8 @@ func (proc *Proc) execAsync(args *ExecArgs, owner *kernel.ContainerCPUOwner) (*k
 				}
 				continue
 			}
-			if !mapped && !cg.HasContainerCPUOwner(owner) {
+			runtimeGroup := mapped && proc.Kernel.ContainerCgroupV1Matches(args.ContainerID, ctrl, cg.ID())
+			if !runtimeGroup && !cg.HasContainerCPUOwner(owner) {
 				cg.DecRef(ctx)
 				continue
 			}

@@ -449,10 +449,10 @@ type Kernel struct {
 	//
 	// +checklocks:extMu
 	containerCgroupIDs map[string]string
-	// containerCgroupV1 records the v1 controllers established by the runtime.
-	// A directory registered for v2 does not authorize v1 attachment.
+	// containerCgroupV1 records the group IDs mounted by the runtime for each
+	// v1 controller. A path registered for v2 does not authorize v1 attachment.
 	// +checklocks:extMu
-	containerCgroupV1 map[string]map[CgroupControllerType]struct{}
+	containerCgroupV1 map[string]map[CgroupControllerType]uint32
 	// containerCgroupOwners is rebuilt once after restore, avoiding a reverse
 	// scan for every container start. It is not checkpoint state.
 	// +checklocks:extMu
@@ -2880,16 +2880,40 @@ func (k *Kernel) RegisterContainerCgroup(cid string, controllers ...CgroupContro
 	k.containerCgroupOwners[cid] = cid
 	if len(controllers) != 0 {
 		if k.containerCgroupV1 == nil {
-			k.containerCgroupV1 = make(map[string]map[CgroupControllerType]struct{})
+			k.containerCgroupV1 = make(map[string]map[CgroupControllerType]uint32)
 		}
 		if k.containerCgroupV1[cid] == nil {
-			k.containerCgroupV1[cid] = make(map[CgroupControllerType]struct{}, len(controllers))
+			k.containerCgroupV1[cid] = make(map[CgroupControllerType]uint32, len(controllers))
 		}
 		for _, ctrl := range controllers {
-			k.containerCgroupV1[cid][ctrl] = struct{}{}
+			k.containerCgroupV1[cid][ctrl] = InvalidCgroupID
 		}
 	}
 	return nil
+}
+
+// SetContainerCgroupV1ID records the identity of a mounted runtime v1 group.
+// A directory reservation alone does not authorize attachment to that group.
+func (k *Kernel) SetContainerCgroupV1ID(cid string, ctrl CgroupControllerType, id uint32) error {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	if id == InvalidCgroupID {
+		return fmt.Errorf("invalid runtime cgroup ID for controller %s", ctrl)
+	}
+	if _, ok := k.containerCgroupV1[cid][ctrl]; !ok {
+		return fmt.Errorf("container %q has no runtime cgroup for controller %s", cid, ctrl)
+	}
+	k.containerCgroupV1[cid][ctrl] = id
+	return nil
+}
+
+// ContainerCgroupV1Matches reports whether id is the runtime-mounted group for
+// this container and controller. Replacing a directory at its path does not
+// preserve this authority.
+func (k *Kernel) ContainerCgroupV1Matches(cid string, ctrl CgroupControllerType, id uint32) bool {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	return id != InvalidCgroupID && k.containerCgroupV1[cid][ctrl] == id
 }
 
 // +checklocks:k.extMu
@@ -3013,7 +3037,7 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) error {
 			}
 		}
 	}
-	newCgroupV1 := make(map[string]map[CgroupControllerType]struct{}, len(k.containerCgroupV1))
+	newCgroupV1 := make(map[string]map[CgroupControllerType]uint32, len(k.containerCgroupV1))
 	for oldCID, controllers := range k.containerCgroupV1 {
 		if newCID, ok := containerIDs[k.containerNames[oldCID]]; ok {
 			newCgroupV1[newCID] = controllers
