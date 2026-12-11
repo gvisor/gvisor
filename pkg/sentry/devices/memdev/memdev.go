@@ -41,5 +41,9 @@ func Register(vfsObj *vfs.VirtualFilesystem) error {
 			return err
 		}
 	}
-	return nil
+	return vfsObj.RegisterDevice(vfs.CharDevice, linux.MEM_MAJOR, kmsgDevMinor, kmsgDevice{}, &vfs.RegisterDeviceOptions{
+		GroupName: "mem",
+		Pathname:  "kmsg",
+		FilePerms: 0644,
+	})
 }

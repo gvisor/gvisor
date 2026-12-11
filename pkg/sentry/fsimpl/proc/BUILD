@@ -90,6 +90,7 @@ go_library(
         "tasks_files.go",
         "tasks_inode_refs.go",
         "tasks_sys.go",
+        "tasks_sys_log.go",
         "yama.go",
     ],
     visibility = ["//pkg/sentry:internal"],

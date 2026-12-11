@@ -217,8 +217,7 @@ type Kernel struct {
 	// publication rule or carry that contract into a Value callback.
 	globalInit *ThreadGroup
 
-	// syslog is the kernel log.
-	syslog syslog
+	kernelLog KernelLog
 
 	runningTasksMu runningTasksMutex `state:"nosave"`
 
@@ -609,6 +608,9 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.signalUnkillable = args.SignalUnkillable
 	k.dumpGoroutinesSignal = args.DumpGoroutinesSignal
 	k.timekeeper = args.Timekeeper
+	k.kernelLog.clock = args.Timekeeper
+	k.kernelLog.SetPrintkLevels([]int32{7, 4, 1, 7})
+	k.kernelLog.Printk(LogInfo, "Starting gVisor...")
 	k.tasks = newTaskSet(args.RootPIDNamespace)
 	k.rootUserNamespace = args.RootUserNamespace
 	k.rootUTSNamespace = args.RootUTSNamespace
@@ -748,6 +750,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.rootCgroupNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootCgroupNamespace))
 
 	k.MaxKeySetSize = atomicbitops.FromInt32(auth.MaxSetSize)
+	k.kernelLog.Printk(LogInfo, "Kernel initialized")
 	return nil
 }
 
@@ -2257,9 +2260,9 @@ func (k *Kernel) MonotonicRawClock() ktime.SampledClock {
 	return k.timekeeper.monotonicClock
 }
 
-// Syslog returns the syslog.
-func (k *Kernel) Syslog() *syslog {
-	return &k.syslog
+// KernelLog returns the sandbox's kernel log.
+func (k *Kernel) KernelLog() *KernelLog {
+	return &k.kernelLog
 }
 
 // GenerateInotifyCookie generates a unique inotify event cookie.
