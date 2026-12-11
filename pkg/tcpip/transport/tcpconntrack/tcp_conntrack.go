@@ -106,7 +106,7 @@ type synInfo struct {
 func synInfoOf(syn header.TCP, dataLen int) synInfo {
 	return synInfo{
 		iss:    seqnum.Value(syn.SequenceNumber()),
-		length: logicalLenSyn(syn, dataLen),
+		length: logicalLen(syn.Flags(), dataLen),
 		// Even though "end" is a sequence number, we don't know the initial
 		// receive sequence number yet, so the window size is stored until we
 		// get a SYN from the server.
@@ -386,7 +386,7 @@ func synSentStateReply(t *TCB, tcp header.TCP, dataLen int) Result {
 	irs := seqnum.Value(tcp.SequenceNumber())
 	replyWindow := seqnum.Size(t.reply.end)
 	t.reply.una = irs.Add(1)
-	t.reply.nxt = irs.Add(logicalLen(tcp, dataLen, replyWindow+1))
+	t.reply.nxt = irs.Add(min(logicalLen(flags, dataLen), replyWindow+1))
 	t.reply.end = t.reply.una.Add(replyWindow)
 	t.original.una = t.original.una.Add(1)
 	if ackPresent && t.original.una.LessThan(ack) {
@@ -464,11 +464,14 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 		receiver.end = end
 	}
 
-	// Advance the "nxt" index of the sender stream.
-	end := s.Add(logicalLen(tcp, dataLen, sender.rwndSize()))
+	length := logicalLen(flags, dataLen)
 	t.lastDirReply = sender == &t.reply
-	t.lastEnd = end
-	t.lastSentDataOrFIN = dataLen != 0 || flags&header.TCPFlagFin != 0
+	t.lastEnd = s.Add(length)
+	t.lastSentDataOrFIN = length != 0
+
+	// Only send progress is limited by the receive window. An abort
+	// follows the full segment, even if it retransmitted acknowledged bytes.
+	end := s.Add(min(length, sender.rwndSize()))
 	if sender.nxt.LessThan(end) {
 		sender.nxt = end
 	}
@@ -577,27 +580,14 @@ func (s *stream) windowSize(tcp header.TCP) seqnum.Size {
 	return seqnum.Size(tcp.WindowSize()) << s.shiftCnt
 }
 
-// logicalLenSyn calculates the logical length of a SYN (without ACK) segment.
-// It is similar to logicalLen, but does not impose a window size requirement
-// because of the SYN.
-func logicalLenSyn(tcp header.TCP, dataLen int) seqnum.Size {
+// logicalLen counts the sequence numbers consumed by a TCP segment.
+func logicalLen(flags header.TCPFlags, dataLen int) seqnum.Size {
 	length := seqnum.Size(dataLen)
-	flags := tcp.Flags()
 	if flags&header.TCPFlagSyn != 0 {
 		length++
 	}
 	if flags&header.TCPFlagFin != 0 {
 		length++
-	}
-	return length
-}
-
-// logicalLen calculates the logical length of the TCP segment.
-func logicalLen(tcp header.TCP, dataLen int, windowSize seqnum.Size) seqnum.Size {
-	// If the segment is too large, TCP trims the payload per RFC 793 page 70.
-	length := logicalLenSyn(tcp, dataLen)
-	if length > windowSize {
-		length = windowSize
 	}
 	return length
 }

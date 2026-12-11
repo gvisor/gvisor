@@ -90,6 +90,52 @@ func TestResetImmediatelyAfterData(t *testing.T) {
 	}
 }
 
+func TestResetImmediatelyAfterOverlappingRetransmission(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		flags  header.TCPFlags
+		window uint16
+		rstSeq uint32
+		want   tcpconntrack.Result
+	}{
+		{"inside retransmitted data", header.TCPFlagAck, 6, 1007, tcpconntrack.ResultAlive},
+		{"at retransmitted data end", header.TCPFlagAck, 6, 1009, tcpconntrack.ResultReset},
+		{"before FIN", header.TCPFlagAck | header.TCPFlagFin, 6, 1009, tcpconntrack.ResultAlive},
+		{"after FIN", header.TCPFlagAck | header.TCPFlagFin, 6, 1010, tcpconntrack.ResultReset},
+		{"after FIN outside window", header.TCPFlagAck | header.TCPFlagFin, 4, 1010, tcpconntrack.ResultAlive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tcb := connected(t, 1000, 5000, 8, 8)
+			data := make(header.TCP, header.TCPMinimumSize)
+			data.Encode(&header.TCPFields{
+				SeqNum: 1001, AckNum: 5001, DataOffset: header.TCPMinimumSize,
+				Flags: header.TCPFlagAck, WindowSize: 8,
+			})
+			if got := tcb.UpdateStateOriginal(data, 8); got != tcpconntrack.ResultAlive {
+				t.Fatalf("data update = %v, want established", got)
+			}
+			tcp := make(header.TCP, header.TCPMinimumSize)
+			tcp.Encode(&header.TCPFields{
+				SeqNum: 5001, AckNum: 1005, DataOffset: header.TCPMinimumSize,
+				Flags: header.TCPFlagAck, WindowSize: tc.window,
+			})
+			if got := tcb.UpdateStateReply(tcp, 0); got != tcpconntrack.ResultAlive {
+				t.Fatalf("partial ACK update = %v, want established", got)
+			}
+			data.SetFlags(uint8(tc.flags))
+			if got := tcb.UpdateStateOriginal(data, 8); got != tcpconntrack.ResultAlive {
+				t.Fatalf("retransmission update = %v, want established", got)
+			}
+			tcp.Encode(&header.TCPFields{
+				SeqNum: tc.rstSeq, DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagRst,
+			})
+			if got := tcb.UpdateStateOriginal(tcp, 0); got != tc.want {
+				t.Errorf("RST at %d after retransmitting [1001, 1009): got %v, want %v", tc.rstSeq, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResetUsesAcknowledgedProgressWithDataInFlight(t *testing.T) {
 	tcb := connected(t, 1000, 5000, 30000, 30000)
 
