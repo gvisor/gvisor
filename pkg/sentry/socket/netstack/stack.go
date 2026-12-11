@@ -1634,6 +1634,19 @@ func (s *Stack) RestoreCleanupEndpoints(es []stack.TransportEndpoint) {
 	s.Stack.RestoreCleanupEndpoints(es)
 }
 
+// Forwarding implements inet.Stack.Forwarding.
+func (s *Stack) Forwarding(protocol tcpip.NetworkProtocolNumber) bool {
+	return s.Stack.DefaultForwarding(protocol)
+}
+
+// NFLogSelectedFamilies implements inet.NFLogInventory.
+func (s *Stack) NFLogSelectedFamilies() uint16 {
+	if registry, ok := s.Stack.PacketLogger().(inet.NFLogInventory); ok {
+		return registry.NFLogSelectedFamilies()
+	}
+	return 0
+}
+
 // SetForwarding implements inet.Stack.SetForwarding.
 func (s *Stack) SetForwarding(protocol tcpip.NetworkProtocolNumber, enable bool) error {
 	if err := s.Stack.SetForwardingDefaultAndAllNICs(protocol, enable); err != nil {
