@@ -430,9 +430,10 @@ TEST(LseekTest, SeekDataAndSeekHoleWriteOnlyFD) {
               SyscallFailsWithErrno(ENXIO));
 }
 
-// Linux tmpfs marks unwritten fallocate(2) pages as holes for
-// SEEK_DATA/SEEK_HOLE, whereas gVisor tmpfs reports all allocated pages as
-// data.
+// gVisor tmpfs reports all fallocate(2)-allocated pages as data. On Linux
+// tmpfs, unwritten fallocate(2) pages are reported as holes unless swapped out,
+// in which case Linux reports them as data, so the native branch accepts either
+// inside the reserved range.
 TEST(LseekTest, SeekDataAndSeekHoleFallocateTmpfs) {
   const TempPath path =
       ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn("/dev/shm"));
@@ -454,9 +455,17 @@ TEST(LseekTest, SeekDataAndSeekHoleFallocateTmpfs) {
     EXPECT_THAT(lseek(fd.get(), 4 * kPageSize, SEEK_HOLE),
                 SyscallSucceedsWithValue(8 * kPageSize));
   } else {
-    EXPECT_THAT(lseek(fd.get(), 0, SEEK_DATA), SyscallFailsWithErrno(ENXIO));
-    EXPECT_THAT(lseek(fd.get(), 4 * kPageSize, SEEK_HOLE),
-                SyscallSucceedsWithValue(4 * kPageSize));
+    const off_t data_off = lseek(fd.get(), 0, SEEK_DATA);
+    if (data_off < 0) {
+      EXPECT_EQ(errno, ENXIO);
+    } else {
+      EXPECT_GE(data_off, static_cast<off_t>(4 * kPageSize));
+      EXPECT_LT(data_off, static_cast<off_t>(8 * kPageSize));
+    }
+    EXPECT_THAT(lseek(fd.get(), 8 * kPageSize, SEEK_HOLE),
+                SyscallSucceedsWithValue(8 * kPageSize));
+    EXPECT_THAT(lseek(fd.get(), 8 * kPageSize, SEEK_DATA),
+                SyscallFailsWithErrno(ENXIO));
   }
 }
 
