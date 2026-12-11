@@ -20,13 +20,77 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+type accountingFaultResolver struct {
+	*mm.MemoryManager
+	state   TaskGoroutineState
+	resolve bool
+}
+
+func (r *accountingFaultResolver) ResolveAnonymousUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType) bool {
+	task := ctx.(*Task)
+	r.state = task.TaskGoroutineState()
+	task.k.accountCPUClockTick([]*Task{task}, false)
+	return r.resolve
+}
+
+func TestPtraceFaultResolverCPUAccounting(t *testing.T) {
+	cpuid.Initialize()
+	ctx := contexttest.Context(t)
+	p := platform.FromContext(ctx)
+	memory, err := mm.NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer memory.DecUsers(ctx)
+	execution := p.NewContext(context.WithValue(ctx, cpuid.CtxFeatureSet, cpuid.HostFeatureSet()))
+	defer execution.Release()
+	for _, tc := range []struct {
+		name    string
+		resolve bool
+	}{
+		{"resolved", true},
+		{"fallback", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &Task{k: &Kernel{}}
+			task.tg = &ThreadGroup{}
+			task.setGostate(TaskGoroutineRunningSys)
+			resolver := &accountingFaultResolver{MemoryManager: memory, resolve: tc.resolve}
+			regs := arch.New(arch.Host)
+			regs.SetIP(uintptr(p.MinUserAddress().MustHugeRoundUp()))
+			task.accountTaskGoroutineEnter(TaskGoroutineRunningApp)
+			_, fault, err := execution.Switch(task, resolver, regs, -1)
+			task.accountTaskGoroutineLeave(TaskGoroutineRunningApp)
+			if err != platform.ErrContextSignal || fault.Resolved != tc.resolve {
+				t.Fatalf("Switch returned (%+v, %v), want a fault with resolved=%t", fault, err, tc.resolve)
+			}
+			if resolver.state != TaskGoroutineRunningSys {
+				t.Errorf("resolver ran in state %v, want TaskGoroutineRunningSys", resolver.state)
+			}
+			if stats := task.CPUStats(); stats.UserTime != 0 || stats.SysTime != linux.ClockTick {
+				t.Errorf("resolver CPU stats = %+v, want one system tick and no user time", stats)
+			}
+			if user := task.tg.UserCPUClock().Now().Nanoseconds(); user != 0 {
+				t.Errorf("thread group user clock advanced by %d ns during fault resolution", user)
+			}
+		})
+	}
+}
 
 func TestTaskCPU(t *testing.T) {
 	for _, test := range []struct {
