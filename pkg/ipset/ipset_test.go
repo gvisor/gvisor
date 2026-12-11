@@ -516,6 +516,61 @@ func TestBitmapPort(t *testing.T) {
 	}
 }
 
+func TestExpiredListReferencesAreReclaimed(t *testing.T) {
+	for _, op := range []string{"destroy", "rename", "destroy all", "dump"} {
+		t.Run(op, func(t *testing.T) {
+			r, clock := newTestRegistry(t)
+			create(t, r, "member", "hash:ip", FamilyIPv4, nil)
+			for _, list := range []string{"a", "b"} {
+				create(t, r, list, "list:set", FamilyUnspec, func(p *CreateParams) {
+					p.Given, p.Timeout = GivenTimeout, 5
+				})
+				if got := uadt(r, list, AdtAdd, Element{Has: HasName, Name: "member"}, 0); got != 0 {
+					t.Fatalf("add to %s = %d", list, got)
+				}
+			}
+			clock.now += 5 * time.Second
+			switch op {
+			case "destroy":
+				if err := r.Destroy("member", false, false); err != nil {
+					t.Fatal(err)
+				}
+			case "rename":
+				if err := r.Rename("member", "renamed"); err != nil {
+					t.Fatal(err)
+				}
+			case "destroy all":
+				if err := r.Destroy("", true, false); err != nil {
+					t.Fatal(err)
+				}
+			case "dump":
+				id, _, _ := r.Lookup("member")
+				if !r.GetRef(id) {
+					t.Fatal("failed to take rule reference")
+				}
+				for range 2 {
+					d, err := r.NewDump("member", true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, head, ok, err := d.Next()
+					d.Close()
+					if err != nil || !ok || head.References != 1 {
+						t.Fatalf("dump: references=%d ok=%t err=%v, want only the rule reference", head.References, ok, err)
+					}
+				}
+				if got := code(r.Destroy("member", false, false)); got != ErrBusy {
+					t.Fatalf("destroy with rule reference = %d, want ErrBusy", got)
+				}
+				r.PutRef(id)
+				if err := r.Destroy("member", false, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestUadtPinsListUntilMemberIsInstalled(t *testing.T) {
 	var r *Registry
 	var destroyErr, swapErr error
