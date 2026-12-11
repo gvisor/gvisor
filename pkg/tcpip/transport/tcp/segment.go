@@ -93,6 +93,18 @@ type segment struct {
 	lost bool
 }
 
+// replyNIC limits the reply to the ingress link only for scoped addresses
+// or when the receiving socket is bound to a device.
+func (s *segment) replyNIC(ep *Endpoint) tcpip.NICID {
+	if s.id.Local.Addr().IsLinkLocalUnicast() || s.id.Remote.Addr().IsLinkLocalUnicast() {
+		return s.pkt.NICID
+	}
+	if ep != nil {
+		return tcpip.NICID(ep.ops.GetBindToDevice())
+	}
+	return 0
+}
+
 func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {
 	hdr := header.TCP(pkt.TransportHeader().Slice())
 	var srcAddr netip.Addr
