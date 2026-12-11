@@ -216,6 +216,7 @@ go_library(
         "conn_track_mutex.go",
         "conntrack.go",
         "endpoints_by_nic_mutex.go",
+        "fib.go",
         "headertype_string.go",
         "hook_string.go",
         "icmp_rate_limit.go",
@@ -254,6 +255,7 @@ go_library(
         "stack_mutex.go",
         "stack_options.go",
         "state_conn_mutex.go",
+        "tablecount.go",
         "transport_demuxer.go",
         "transport_endpoints_mutex.go",
         "tuple_list.go",
@@ -287,6 +289,7 @@ go_test(
     size = "small",
     srcs = [
         "addressable_endpoint_state_test.go",
+        "fib_test.go",
         "ndp_restore_test.go",
         "ndp_test.go",
         "nud_test.go",
