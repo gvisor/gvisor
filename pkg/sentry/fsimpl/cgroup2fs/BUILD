@@ -19,6 +19,7 @@ go_library(
         "filesystem.go",
         "memory.go",
         "memory_limits.go",
+        "memory_protection.go",
         "memory_stat.go",
         "pids.go",
         "pids_mutex.go",
@@ -56,6 +57,7 @@ go_test(
     size = "small",
     srcs = [
         "cgroup_freeze_credit_test.go",
+        "memory_protection_test.go",
         "resource_accounting_test.go",
     ],
     embed = [":cgroup2fs"],

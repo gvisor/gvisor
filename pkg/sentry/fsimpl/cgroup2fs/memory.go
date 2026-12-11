@@ -46,6 +46,10 @@ type memory struct {
 	// highBytes is the memory limit representing the memory.high limit.
 	// +checkatomic
 	highBytes atomicbitops.Int64
+	// +checkatomic
+	minBytes atomicbitops.Int64
+	// +checkatomic
+	lowBytes atomicbitops.Int64
 	// oomGroup is the memory.oom.group setting.
 	// +checkatomic
 	oomGroup atomicbitops.Bool
