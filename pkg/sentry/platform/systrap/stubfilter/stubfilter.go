@@ -256,6 +256,11 @@ func StubProcess(vars precompiledseccomp.Values) *seccomp.Program {
 				},
 			}),
 			unix.SYS_MUNMAP: seccomp.MatchAll{},
+			unix.SYS_MADVISE: seccomp.PerArg{
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.MADV_NOHUGEPAGE),
+			},
 
 			// For sysmsg threads and syscall threads.
 			unix.SYS_RT_SIGRETURN: seccomp.PerArg{seccomp.RuleIP: seccomp.EqualTo(stubSigreturnIP)},
