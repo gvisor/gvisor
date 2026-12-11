@@ -718,15 +718,19 @@ func PWriteHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 		return 0, unix.EBADF
 	}
 	var count uint64
-	if err := fd.controlFD.safelyWrite(func() error {
+	err = fd.controlFD.safelyWrite(func() error {
 		count, err = fd.impl.Write(req.Buf, uint64(req.Offset))
 		return err
-	}); err != nil {
+	})
+	if count == 0 && err != nil {
 		return 0, err
 	}
-	resp := PWriteResp{Count: count}
+	if count > uint64(len(req.Buf)) {
+		return 0, unix.EIO
+	}
+	resp := PWriteResp{Count: primitive.Uint64(count), errno: extractIOProgressErrno(err)}
 	respLen := uint32(resp.SizeBytes())
-	resp.MarshalUnsafe(comm.PayloadBuf(respLen))
+	resp.MarshalBytes(comm.PayloadBuf(respLen))
 	return respLen, nil
 }
 
@@ -751,27 +755,35 @@ func PReadHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 
 	// To save an allocation and a copy, we directly read into the payload
 	// buffer. The rest of the response message is manually marshalled.
-	var resp PReadResp
-	respMetaSize := uint32(resp.NumBytes.SizeBytes())
 	// Compute in uint64 so that a large req.Count can not wrap around.
-	if uint64(respMetaSize)+uint64(req.Count) > uint64(c.maxMessageSize) {
+	if uint64(req.Count)+ioReplyHeaderSize > uint64(c.maxMessageSize) {
 		return 0, unix.ENOBUFS
 	}
-	respPayloadLen := respMetaSize + req.Count
-	payloadBuf := comm.PayloadBuf(respPayloadLen)
+	payloadBuf := comm.PayloadBuf(ioReplyHeaderSize + req.Count)
 	var n uint64
-	if err := fd.controlFD.safelyRead(func() error {
-		n, err = fd.impl.Read(payloadBuf[respMetaSize:], req.Offset)
+	err = fd.controlFD.safelyRead(func() error {
+		n, err = fd.impl.Read(payloadBuf[ioReplyHeaderSize:], req.Offset)
 		return err
-	}); err != nil {
+	})
+	if n == 0 && err != nil {
 		return 0, err
 	}
+	if n > uint64(req.Count) {
+		return 0, unix.EIO
+	}
+	marshalIOReplyCount(payloadBuf, primitive.Uint64(n), extractIOProgressErrno(err))
+	return ioReplyHeaderSize + uint32(n), nil
+}
 
-	// Write the response metadata onto the payload buffer. The response contents
-	// already have been written immediately after it.
-	resp.NumBytes = primitive.Uint64(n)
-	resp.NumBytes.MarshalUnsafe(payloadBuf)
-	return respMetaSize + uint32(n), nil
+func extractIOProgressErrno(err error) unix.Errno {
+	if err == nil {
+		return 0
+	}
+	errno := ExtractErrno(err)
+	if errno == 0 || errno > ioReplyMaxErrno {
+		return unix.EIO
+	}
+	return errno
 }
 
 // MkdirAtHandler handles the MkdirAt RPC.

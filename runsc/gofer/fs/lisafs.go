@@ -1395,10 +1395,10 @@ func (fd *openFDLisa) Write(buf []byte, off uint64) (uint64, error) {
 func (fd *openFDLisa) Read(buf []byte, off uint64) (uint64, error) {
 	rw := rwfd.NewReadWriter(fd.hostFD)
 	n, err := rw.ReadAt(buf, int64(off))
-	if err != nil && err != io.EOF {
-		return 0, err
+	if err == io.EOF {
+		err = nil
 	}
-	return uint64(n), nil
+	return uint64(n), err
 }
 
 // Allocate implements lisafs.OpenFDImpl.Allocate.
