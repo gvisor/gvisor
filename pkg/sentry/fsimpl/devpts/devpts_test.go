@@ -505,12 +505,17 @@ func TestReplicaReadPartialFaultNotifiesWaiters(t *testing.T) {
 		termios.ControlCharacters[linux.VTIME] = 0
 		ld := newLineDiscipline(termios, nil)
 
-		inBytes := make([]byte, canonMaxBytes+2048)
-		for i := range inBytes {
-			inBytes[i] = 'a'
+		// Fill the input queue until the master is no longer writable. The
+		// writable bit clears only when the wait buffer holds 128 KiB.
+		chunk := make([]byte, canonMaxBytes)
+		for i := range chunk {
+			chunk[i] = 'a'
 		}
-		if _, err := ld.inputQueueWrite(ctx, usermem.BytesIOSequence(inBytes)); err != nil {
-			t.Fatalf("inputQueueWrite: %v", err)
+		for ld.masterReadiness()&waiter.WritableEvents != 0 {
+			n, err := ld.inputQueueWrite(ctx, usermem.BytesIOSequence(chunk))
+			if err != nil || n == 0 {
+				t.Fatalf("fill input queue: got (%d, %v), want progress", n, err)
+			}
 		}
 
 		// Register waiters after filling the queues so that any notifications
@@ -554,6 +559,9 @@ func TestReplicaReadPartialFaultNotifiesWaiters(t *testing.T) {
 			},
 		}
 
+		if ld.masterReadiness()&waiter.WritableEvents != 0 {
+			t.Fatalf("master is writable with a full input queue")
+		}
 		dst := usermem.IOSequence{IO: stageThenFault{accept: 1024}, Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, 4096})}
 
 		n, err := fd.readReplica(ctx, dst, vfs.ReadOptions{})
@@ -562,6 +570,9 @@ func TestReplicaReadPartialFaultNotifiesWaiters(t *testing.T) {
 		}
 		if n != 1024 {
 			t.Fatalf("readReplica with partial destination fault: got %d, want 1024", n)
+		}
+		if ld.masterReadiness()&waiter.WritableEvents == 0 {
+			t.Errorf("master is not writable after the partial read freed input space")
 		}
 
 		select {
