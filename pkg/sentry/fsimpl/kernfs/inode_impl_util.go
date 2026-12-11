@@ -568,15 +568,24 @@ func (o *OrderedChildren) Insert(name string, child Inode) error {
 // the caller to atomically check and insert a child without having to
 // clean up the child on failure.
 func (o *OrderedChildren) Inserter(name string, makeChild func() Inode) (Inode, error) {
+	return o.InserterWithError(name, func() (Inode, error) {
+		return makeChild(), nil
+	})
+}
+
+// InserterWithError keeps allocation failure from publishing a partial child.
+// makeChild must release any resources it acquired before returning an error.
+func (o *OrderedChildren) InserterWithError(name string, makeChild func() (Inode, error)) (Inode, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if _, ok := o.set[name]; ok {
 		return nil, linuxerr.EEXIST
 	}
 
-	// Note: We must not fail after we call makeChild().
-
-	child := makeChild()
+	child, err := makeChild()
+	if err != nil {
+		return nil, err
+	}
 	s := &slot{
 		name:   name,
 		inode:  child,

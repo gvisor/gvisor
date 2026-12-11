@@ -336,7 +336,10 @@ following protocol:
     requires `dev.gvisor.internal.checkpoint.enable=true`. Writing is optional —
     a process can simply read the file to passively wait for a checkpoint
     triggered by some other process. Triggering a second save by writing to the
-    same file will fail with `ENXIO`.
+    same file will fail with `ENXIO`. While post-restore work is still running,
+    a trigger returns `EBUSY` without consuming the checkpoint output files.
+    After restore completes, reopen `/proc/gvisor/checkpoint` and retry the
+    trigger so that reads observe the next checkpoint.
 3.  **Read** the file. The read blocks until the checkpoint completes and then
     returns one of the following lines:
     -   `resume` — the checkpoint completed and the original workload has

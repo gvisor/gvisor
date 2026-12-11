@@ -283,14 +283,16 @@ type Loader struct {
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
 
-	// saveMu serializes save operations. Saves can be requested concurrently:
-	// autosave in save-resume mode is triggered by any task executing the
-	// trigger syscall, and checkpoints may be requested concurrently via the
-	// control API. Overlapping saves race: post-save cleanup
-	// (Kernel.BeforeResume) runs outside Kernel.extMu, so save N's cleanup can
-	// clear state that save N+1's in-progress Kernel.SaveTo has just set up.
-	//
-	// Lock order: saveMu is taken before mu.
+	// eventMu excludes stats, lifecycle and gofer monitor operations from kernel
+	// replacement during restore. It is acquired before saveMu and mu.
+	eventMu sync.CrossGoroutineRWMutex
+
+	// checkpointMu serializes checkpoint attempts through post-save work.
+	checkpointMu sync.CrossGoroutineMutex
+
+	// saveMu excludes CPU/lifecycle mutation from the actual snapshot.
+	// Preparation helpers run before it is acquired.
+	// Lock order: eventMu, checkpointMu (checkpoint/restore), saveMu, mu.
 	saveMu sync.Mutex
 
 	// mu guards the fields below.
@@ -318,6 +320,10 @@ type Loader struct {
 	//
 	// +checklocks:mu
 	processes map[execID]*execProcess
+
+	// nextGoferMonitorID distinguishes attempts across container ID reuse.
+	// +checklocks:mu
+	nextGoferMonitorID uint64
 
 	// containerIDs store container names and IDs to assist with restore and container
 	// naming when user didn't provide one.
@@ -449,6 +455,9 @@ type execID struct {
 type execProcess struct {
 	// tg will be nil for containers that haven't started yet.
 	tg *kernel.ThreadGroup
+
+	// goferMonitorID is zero before the first start attempt and after kernel replacement.
+	goferMonitorID uint64
 
 	// tty will be nil if the process is not attached to a terminal.
 	tty *host.TTYFileDescription
@@ -1807,6 +1816,10 @@ func (l *Loader) run() error {
 //
 // +checklocksexclude:l.mu
 func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
+	l.eventMu.RLock()
+	defer l.eventMu.RUnlock()
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -1814,6 +1827,7 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 	if _, ok := l.processes[eid]; ok {
 		return fmt.Errorf("container %q already exists", cid)
 	}
+	l.k.RegisterContainerCPU(cid)
 	l.processes[eid] = &execProcess{hostTTY: tty}
 	return nil
 }
@@ -1824,6 +1838,10 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 //
 // +checklocksexclude:l.mu
 func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf, rootfsUpperTarFD *fd.FD) error {
+	l.eventMu.RLock()
+	defer l.eventMu.RUnlock()
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -1913,6 +1931,8 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		if ep.hostTTY == nil {
 			return fmt.Errorf("terminal enabled but no TTY provided. Did you set --console-socket on create?")
 		}
+		// Import releases this FD on success; close it on every early error.
+		defer ep.hostTTY.Close()
 		info.stdioFDs = []*fd.FD{ep.hostTTY, ep.hostTTY, ep.hostTTY}
 		ep.hostTTY = nil
 	} else {
@@ -1961,6 +1981,12 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 
 // +checklocks:l.mu
 func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGroup, *host.TTYFileDescription, error) {
+	// Compile policy before namespace/FD ownership can be donated to a task.
+	filter, err := buildOCISeccompFilter(info.conf, info.spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	info.procArgs.InitialSyscallFilter = filter
 	// Create the FD map, which will set stdin, stdout, and stderr.
 	ctx := info.procArgs.NewContext(l.k)
 	fdTable, ttyFile, err := createFDTable(ctx, info.spec.Process.Terminal, info.stdioFDs, info.passFDs, info.spec.Process.User, info.containerName)
@@ -2060,17 +2086,7 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 		return nil, nil, fmt.Errorf("creating process: %w", err)
 	}
 
-	// Install seccomp filters with the new task if there are any.
-	filter, err := buildOCISeccompFilter(info.conf, info.spec)
-	if err != nil {
-		return nil, nil, err
-	}
 	if filter != nil {
-		task := tg.Leader()
-		// NOTE: It seems Flags are ignored by runc so we ignore them too.
-		if err := task.AppendSyscallFilter(*filter, true); err != nil {
-			return nil, nil, fmt.Errorf("appending seccomp filters: %w", err)
-		}
 		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
 	}
 
@@ -2080,7 +2096,22 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 // startGoferMonitor runs a goroutine to monitor gofer's health. It polls on
 // the gofer FD looking for disconnects, and kills the container processes if
 // the gofer connection disconnects.
+//
+// +checklocks:l.mu
 func (l *Loader) startGoferMonitor(info *containerInfo) {
+	monitorID, goferFD := l.prepareGoferMonitor(info)
+	if goferFD >= 0 {
+		go l.monitorGofer(info.cid, goferFD, monitorID)
+	}
+}
+
+// prepareGoferMonitor assigns a new start attempt and selects its connection.
+//
+// +checklocks:l.mu
+func (l *Loader) prepareGoferMonitor(info *containerInfo) (uint64, int) {
+	l.nextGoferMonitorID++
+	monitorID := l.nextGoferMonitorID
+	l.processes[execID{cid: info.cid}].goferMonitorID = monitorID
 	// We need to pick a suitable gofer connection that is expected to be alive
 	// for the entire container lifecycle. Only the following can be used:
 	// 1. Rootfs gofer connection
@@ -2095,15 +2126,24 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 	}
 	if goferFD < 0 {
 		log.Warningf("could not find a suitable gofer FD to monitor")
-		return
 	}
-	go l.monitorGofer(info.cid, goferFD)
+	return monitorID, goferFD
+}
+
+// invalidateGoferMonitorsLocked fences callbacks attached to the replaced kernel.
+// A callback validates its ID under mu before it can read the kernel pointer.
+//
+// +checklocks:l.mu
+func (l *Loader) invalidateGoferMonitorsLocked() {
+	for _, proc := range l.processes {
+		proc.goferMonitorID = 0
+	}
 }
 
 // monitorGofer waits for goferFD to disconnect and kills cid's processes if
 // any task in cid has not yet begun exiting. It returns true if SIGKILL was
 // sent (for testing).
-func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+func (l *Loader) monitorGofer(cid string, goferFD int, monitorID uint64) bool {
 	log.Debugf("Monitoring gofer health for container %q", cid)
 	events := []unix.PollFd{
 		{
@@ -2120,7 +2160,24 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
-	tg, err := l.threadGroupFromID(execID{cid: cid})
+	l.eventMu.RLock()
+	defer l.eventMu.RUnlock()
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.killContainerForGoferLocked(cid, monitorID)
+}
+
+// killContainerForGoferLocked kills the tasks of the monitored container instance.
+//
+// +checklocks:l.mu
+func (l *Loader) killContainerForGoferLocked(cid string, monitorID uint64) bool {
+	instance := l.processes[execID{cid: cid}]
+	if instance == nil || instance.goferMonitorID != monitorID {
+		return false
+	}
+	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
 	if tg == nil {
 		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
 		return false
@@ -2130,7 +2187,7 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		return false
 	}
 	log.Infof("Gofer socket disconnected, killing container %q", cid)
-	if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
+	if err := l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
 		log.Warningf("Error killing container %q after gofer stopped: %s", cid, err)
 	}
 	return true
@@ -2141,6 +2198,10 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 //
 // +checklocksexclude:l.mu
 func (l *Loader) destroySubcontainer(cid string) error {
+	l.eventMu.RLock()
+	defer l.eventMu.RUnlock()
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -2149,6 +2210,8 @@ func (l *Loader) destroySubcontainer(cid string) error {
 		// Container doesn't exist.
 		return err
 	}
+
+	l.k.BeginContainerCPURetirement(cid)
 
 	// The container exists, but has it been started?
 	if tg != nil {
@@ -2165,6 +2228,7 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	}
 
 	// No more failure from this point on.
+	l.k.RetireContainerCPU(cid)
 
 	// Remove all container thread groups from the map.
 	for key, ep := range l.processes {
@@ -2175,11 +2239,12 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	}
 	// Cleanup the device gofer.
 	l.k.RemoveDevGofer(l.k.ContainerName(cid))
-	l.unregisterContainerLocked(cid)
 
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
 		l.removeContainerCgroup2(cid)
 	}
+
+	l.unregisterContainerLocked(cid)
 
 	log.Debugf("Container destroyed, cid: %s", cid)
 	return nil
@@ -2255,7 +2320,7 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 
 	// Start the process.
 	proc := control.Proc{Kernel: l.k}
-	newTG, tgid, ttyFile, err := control.ExecAsync(&proc, args)
+	newTG, tgid, ttyFile, err := control.ExecAsync(&proc, args, tg.Leader().ContainerCPUOwner())
 	if err != nil {
 		return 0, err
 	}
@@ -2371,25 +2436,10 @@ func (op *resumeOp) finish(err error) {
 	close(op.done)
 }
 
-// waitRestoreIfInProgress waits for an active restore or returns its failure.
+// startAsyncResume transfers unlock to the background operation on success;
+// a refused start leaves its lifecycle guards with the caller.
 // +checklocksexclude:l.mu
-func (l *Loader) waitRestoreIfInProgress() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
-	if l.state == created || l.state == restoringUnstarted {
-		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
-	}
-	for l.state == restoringStarted {
-		log.Infof("Waiting for the sandbox to restore")
-		l.restoreDone.Wait()
-	}
-	return l.restoreErr
-}
-
-// startAsyncResume starts a background checkpoint resume goroutine.
-// +checklocksexclude:l.mu
-func (l *Loader) startAsyncResume() error {
+func (l *Loader) startAsyncResume(unlock func()) error {
 	l.mu.Lock()
 	if l.resumeDisabled {
 		l.mu.Unlock()
@@ -2400,7 +2450,13 @@ func (l *Loader) startAsyncResume() error {
 	// Add to resumeWG before unlocking so Destroy waits for it.
 	l.resumeWG.Add(1)
 	l.mu.Unlock()
-	go l.resume(op)
+	go func() {
+		defer l.resumeWG.Done()
+		if unlock != nil {
+			defer unlock()
+		}
+		l.resume(op)
+	}()
 	return nil
 }
 
@@ -3131,6 +3187,7 @@ func (l *Loader) registerContainerNameLocked(spec *specs.Spec, cid, containerNam
 //
 // +checklocks:l.mu
 func (l *Loader) unregisterContainerLocked(cid string) {
+	l.k.UnregisterContainerCgroup(cid)
 	containerName := l.k.ContainerName(cid)
 	if l.containerIDs[containerName] == cid {
 		delete(l.containerIDs, containerName)

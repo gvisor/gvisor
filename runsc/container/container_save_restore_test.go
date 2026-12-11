@@ -3786,6 +3786,86 @@ func startResumeHookContainer(t *testing.T, dir, script string) (*Container, *co
 	return cont, conf, opts, nil
 }
 
+func TestHostCheckpointWaitsForBackgroundRestore(t *testing.T) {
+	const hookTimeout = 30 * time.Second
+	dir := makeTempDir(t, "checkpoint-during-restore")
+	entered := filepath.Join(dir, "restoring")
+	release := filepath.Join(dir, "release")
+	hook := fmt.Sprintf("#!/bin/sh\nif [ \"$GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE\" = restore ]; then\n  touch %q || exit 1\n  while [ ! -f %q ]; do sleep 0.1; done\nfi\n", entered, release)
+
+	cont, conf, opts, err := startResumeHookContainer(t, dir, hook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.SaveRestoreExecTimeout = hookTimeout
+	image := makeTempDir(t, "checkpoint-before-restore")
+	if err := cont.Checkpoint(conf, image, opts); err != nil {
+		t.Fatalf("initial checkpoint: %v", err)
+	}
+	if err := cont.WaitResume(); err != nil {
+		t.Fatalf("waiting for initial checkpoint resume: %v", err)
+	}
+	if err := cont.Destroy(); err != nil {
+		t.Fatalf("destroying initial container: %v", err)
+	}
+
+	restoreConf := *conf
+	logDir := t.TempDir()
+	restoreConf.DebugLog = filepath.Join(logDir, "restore.%COMMAND%.log")
+	restoreLog := filepath.Join(logDir, "restore.boot.log")
+	restored := newContainer(t, &restoreConf, cont.Spec, cont.BundleDir, func(args *Args) {
+		args.ID = cont.ID
+	})
+	if err := restored.Restore(&restoreConf, image, sandbox.DirectIOOff, true /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("starting background restore: %v", err)
+	}
+	if err := testutil.Poll(func() error {
+		_, err := os.Stat(entered)
+		return err
+	}, 10*time.Second); err != nil {
+		t.Fatalf("waiting for restore hook: %v", err)
+	}
+
+	output := makeTempDir(t, "checkpoint-after-restore")
+	waitCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	released := make(chan error, 1)
+	go func() {
+		// Release the hook even after an early checkpoint return or timeout.
+		waitErr := testutil.PollContext(waitCtx, func() error {
+			log, err := os.ReadFile(restoreLog)
+			if err != nil {
+				return err
+			}
+			if !bytes.Contains(log, []byte("Waiting for restore before checkpoint")) {
+				return fmt.Errorf("checkpoint has not reached the restore wait")
+			}
+			return nil
+		})
+		if err := os.WriteFile(release, nil, 0666); err != nil {
+			released <- err
+			return
+		}
+		released <- waitErr
+	}()
+	checkpointErr := restored.Checkpoint(&restoreConf, output, sandbox.CheckpointOpts{Resume: true})
+	cancel()
+	releaseErr := <-released
+	if checkpointErr != nil {
+		t.Fatalf("checkpoint during background restore: %v", checkpointErr)
+	}
+	if releaseErr != nil {
+		t.Fatalf("waiting for checkpoint and releasing restore hook: %v", releaseErr)
+	}
+	if err := restored.WaitResume(); err != nil {
+		t.Fatalf("waiting for second checkpoint resume: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(output, checkpointfiles.StateFileName))
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("second checkpoint did not write state: info=%v, error=%v", info, err)
+	}
+}
+
 // waitResumeWithSentinel checks WaitResume blocks on sentinelPath.
 func waitResumeWithSentinel(cont *Container, sentinelPath string) error {
 	waitCh := make(chan error, 1)

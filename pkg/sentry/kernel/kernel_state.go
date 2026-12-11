@@ -16,9 +16,26 @@ package kernel
 
 import (
 	"context"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
+
+// afterLoad is invoked by stateify.
+func (k *Kernel) afterLoad(_ context.Context) {
+	k.containerCPUMu.Lock()
+	defer k.containerCPUMu.Unlock()
+	// A restored sandbox starts a new host observation epoch. Preserve
+	// allocations, but establish a new host baseline on its first event.
+	k.containerCPU.observationID = ""
+	k.containerCPU.lastIssuedAt = 0
+	k.containerCPU.lastEndpointAged = false
+	k.containerCPU.observationStart = time.Time{}
+	k.containerCPU.hostObserved = 0
+	k.containerCPU.hostSampleTime = time.Time{}
+	k.containerCPU.hostSeen = false
+	k.containerCPU.epochReset = true
+}
 
 // afterLoad is invoked by stateify.
 func (ts *TaskSet) afterLoad(_ context.Context) {

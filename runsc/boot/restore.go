@@ -125,6 +125,12 @@ func (l *Loader) SaveAsync() (err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	// A rejected save must not consume donations or notify a pending restore
+	// as a failed checkpoint. Ready states cannot transition back to restore.
+	if l.state != started && l.state != restored {
+		return linuxerr.EBUSY
+	}
+
 	cu := cleanup.Make(func() {
 		// Save failed, unblock the callers as the workload will resume.
 		l.k.OnCheckpointAttempt(err)
@@ -423,6 +429,13 @@ func (r *restorer) restore(l *Loader) error {
 	// Start the old watchdog before replacing it with a new one below.
 	l.watchdog.Start()
 
+	l.eventMu.Lock()
+	eventsCu := cleanup.Make(l.eventMu.Unlock)
+	defer eventsCu.Clean()
+	l.mu.Lock()
+	l.invalidateGoferMonitorsLocked()
+	l.mu.Unlock()
+
 	// Release the kernel and replace it with a new one that will be restored into.
 	var oldNvidiaDriverVersion nvconf.DriverVersion
 	if l.k != nil {
@@ -611,6 +624,10 @@ func (r *restorer) restore(l *Loader) error {
 	l.root.procArgs = kernel.CreateProcessArgs{}
 	l.sandboxID = l.root.cid
 
+	if err := l.k.ValidateContainerMapping(l.containerIDs); err != nil {
+		return err
+	}
+
 	// Update all tasks in the system with:
 	// 1. their respective new container IDs.
 	// 2. the new hostname and domainname.
@@ -663,7 +680,9 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
-	l.k.RestoreContainerMapping(l.containerIDs)
+	if err := l.k.RestoreContainerMapping(l.containerIDs); err != nil {
+		return err
+	}
 	for cid, spec := range specsByCID {
 		if spec != nil && spec.Process != nil {
 			l.k.SetContainerEnv(cid, spec.Process.Env)
@@ -674,6 +693,12 @@ func (r *restorer) restore(l *Loader) error {
 
 	// Refresh the control server with the newly created kernel.
 	l.ctrl.refreshHandlers()
+
+	l.checkpointMu.Lock()
+	l.eventMu.DowngradeLock()
+	eventsCu.Release()
+	postGuards := cleanup.Make(func() { l.checkpointMu.Unlock(); l.eventMu.RUnlock() })
+	defer postGuards.Clean()
 
 	// Release `l.mu` before calling into callbacks.
 	cu.Clean()
@@ -691,7 +716,7 @@ func (r *restorer) restore(l *Loader) error {
 	// but some restore tasks may still run in the background, and we don't
 	// want to block this function until they finish.
 	postRestoreTimeline := r.timer.Fork("postRestore")
-	go r.postRestore(l.k, postRestoreTimeline, r.timer)
+	go r.postRestore(l.k, postRestoreTimeline, r.timer, postGuards.Release())
 	r.timer = nil
 
 	return nil
@@ -712,7 +737,8 @@ func (l *Loader) restoreNamespacePathsLocked(proc *execProcess, spec *specs.Spec
 	}
 }
 
-func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, timer *timing.Timer) {
+func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, timer *timing.Timer, unlock func()) {
+	defer unlock()
 	defer timer.Log()
 	defer timeline.End()
 	timeline.Reached("scheduled")
@@ -891,7 +917,38 @@ func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealt
 	return oldMachineCycles - curCycle, true
 }
 
+// waitForSaveStateLocked waits for restore before a save can notify checkpoint waiters.
+// +checklocks:l.mu
+func (l *Loader) waitForSaveStateLocked(hasFSSave bool) error {
+	for l.state == restoringStarted {
+		log.Infof("Waiting for restore before checkpoint")
+		l.restoreDone.Wait()
+	}
+	if l.state == restoreFailed {
+		return l.restoreErr
+	}
+	if l.state == started || l.state == restored {
+		return nil
+	}
+	err := fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
+	if l.state == created {
+		l.k.OnCheckpointAttempt(err)
+		if hasFSSave {
+			l.k.SignalAllFSSaveWaiters(err)
+		}
+	}
+	return err
+}
+
 func (l *Loader) save(o *controlapi.SaveOpts) error {
+	l.eventMu.RLock()
+	l.mu.Lock()
+	err := l.waitForSaveStateLocked(len(o.SplitFSCheckpointPaths) > 0)
+	l.mu.Unlock()
+	l.eventMu.RUnlock()
+	if err != nil {
+		return err
+	}
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
 		l.k.OnCheckpointAttempt(err)
@@ -907,16 +964,31 @@ func (l *Loader) save(o *controlapi.SaveOpts) error {
 
 // saveWithOpts saves the kernel with the given options.
 func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
-	// Fully serialize save operations, including post-save cleanup. See
-	// Loader.saveMu.
-	l.saveMu.Lock()
-	defer l.saveMu.Unlock()
+	l.eventMu.RLock()
+	l.mu.Lock()
+	if err = l.waitForSaveStateLocked(saveOpts.FSSaveOpts != nil); err != nil {
+		l.mu.Unlock()
+		l.eventMu.RUnlock()
+		return err
+	}
+	l.mu.Unlock()
+	l.checkpointMu.Lock()
+	guards := cleanup.Make(func() { l.checkpointMu.Unlock(); l.eventMu.RUnlock() })
+	defer guards.Clean()
 
 	hasFSSave := saveOpts.FSSaveOpts != nil
 	defer func() {
 		// This closure is required to capture the final value of err.
 		if err == nil && saveOpts.Resume {
-			if resumeErr := l.startAsyncResume(); resumeErr != nil {
+			postUnlock := guards.Release()
+			resumeUnlock := postUnlock
+			if hasFSSave {
+				notified := make(chan struct{})
+				defer close(notified)
+				resumeUnlock = func() { <-notified; postUnlock() }
+			}
+			if resumeErr := l.startAsyncResume(resumeUnlock); resumeErr != nil {
+				guards.Add(postUnlock)
 				err = resumeErr
 				l.k.OnCheckpointAttempt(err)
 			}
@@ -928,9 +1000,6 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		}
 	}()
 
-	if err := l.waitRestoreIfInProgress(); err != nil {
-		return err
-	}
 	if err := l.waitResumeForSave(); err != nil {
 		if errors.Is(err, errLoaderDestroyed) {
 			return err
@@ -938,14 +1007,31 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		return fmt.Errorf("previous resume failed: %w", err)
 	}
 
+	// Validate device metadata before helpers put accelerators into their
+	// checkpoint state. Keep the existing device-inventory snapshot timing.
+	if saveOpts.Metadata == nil {
+		saveOpts.Metadata = make(map[string]string)
+	}
+	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
+		return err
+	}
+	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
+		return err
+	}
+
+	// Helpers may start or remove containers. Freeze the final participant
+	// set only after preparation, then capture its metadata and CPU state.
+	if err := control.PreSave(l.k, saveOpts, execOpts); err != nil {
+		return err
+	}
+	l.saveMu.Lock()
+	defer l.saveMu.Unlock()
+
 	hostFS, err := l.hostFSAccessForSave()
 	if err != nil {
 		return err
 	}
 
-	if saveOpts.Metadata == nil {
-		saveOpts.Metadata = make(map[string]string)
-	}
 	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
 
 	// Save runsc version.
@@ -970,20 +1056,12 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	// Save start time of the runsc process.
 	saveOpts.StartTime = starttime.Get()
 
-	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
-		return err
-	}
-	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
-		return err
-	}
-
 	defer l.stopIfKilled()
-	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	return saveOpts.Save(l.k.SupervisorContext(), l.k, l.watchdog)
 }
 
 // resume runs post checkpoint resume work.
 func (l *Loader) resume(op *resumeOp) {
-	defer l.resumeWG.Done()
 	err := control.PostResume(l.k, nil /* timeline */)
 	// Record checkpoint completion before unblocking the next save.
 	l.k.OnCheckpointAttempt(err)

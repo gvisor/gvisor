@@ -244,6 +244,46 @@ func rdmaproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem
 	return nil
 }
 
+// A group may have been replaced at its recorded path since mount setup.
+func initialContainerV1Cgroups(ctx context.Context, k *kernel.Kernel, cid string) (map[kernel.Cgroup]struct{}, error) {
+	id, ok := k.ContainerCgroupID(cid)
+	if !ok {
+		return nil, fmt.Errorf("container %q has no runtime cgroup mapping", cid)
+	}
+	groups := make(map[kernel.Cgroup]struct{}, len(kernel.CgroupCtrls))
+	cu := cleanup.Make(func() {
+		for cg := range groups {
+			cg.DecRef(ctx)
+		}
+	})
+	defer cu.Clean()
+	for _, ctrl := range kernel.CgroupCtrls {
+		cg, err := k.CgroupRegistry().FindCgroup(ctx, ctrl, "/"+id)
+		if err != nil {
+			return nil, fmt.Errorf("cgroup mount for controller %v not found: %w", ctrl, err)
+		}
+		if !k.ContainerCgroupV1Matches(cid, ctrl, cg.ID()) {
+			cg.DecRef(ctx)
+			return nil, fmt.Errorf("runtime cgroup for controller %v changed during setup", ctrl)
+		}
+		groups[cg] = struct{}{}
+	}
+	cu.Release()
+	return groups, nil
+}
+
+// A rejected placement must not retain the process's newly created namespace.
+func assignInitialContainerV1Cgroups(ctx context.Context, k *kernel.Kernel, cid string, procArgs *kernel.CreateProcessArgs) error {
+	groups, err := initialContainerV1Cgroups(ctx, k, cid)
+	if err != nil {
+		procArgs.MountNamespace.DecRef(ctx)
+		procArgs.MountNamespace = nil
+		return err
+	}
+	procArgs.InitialCgroups = groups
+	return nil
+}
+
 func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *containerMounter, procArgs *kernel.CreateProcessArgs) error {
 	// Create context with root credentials to mount the filesystem (the current
 	// user may not be privileged enough).
@@ -264,16 +304,8 @@ func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *container
 	// If cgroups are mounted, then only check for the cgroup mounts per
 	// container. Otherwise the root cgroups will be enabled.
 	if mntr.cgroupsMounted && info.conf.InSandboxCgroup != config.InSandboxCgroupV2 {
-		cgroupRegistry := mntr.l.k.CgroupRegistry()
-		for _, ctrl := range kernel.CgroupCtrls {
-			cg, err := cgroupRegistry.FindCgroup(ctx, ctrl, "/"+mntr.containerID)
-			if err != nil {
-				return fmt.Errorf("cgroup mount for controller %v not found", ctrl)
-			}
-			if procArgs.InitialCgroups == nil {
-				procArgs.InitialCgroups = make(map[kernel.Cgroup]struct{}, len(kernel.CgroupCtrls))
-			}
-			procArgs.InitialCgroups[cg] = struct{}{}
+		if err := assignInitialContainerV1Cgroups(rootCtx, mntr.l.k, info.cid, procArgs); err != nil {
+			return err
 		}
 	}
 
@@ -1550,6 +1582,15 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 	)
 
 	if specHasCgroupMount(info.spec) {
+		if err := l.k.RegisterContainerCgroup(info.cid); err != nil {
+			return nil, err
+		}
+		keepMapping := false
+		defer func() {
+			if !keepMapping {
+				l.k.UnregisterContainerCgroup(info.cid)
+			}
+		}()
 		root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
 		pop := vfs.PathOperation{
 			Root:  root,
@@ -1558,11 +1599,10 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 		}
 		// EEXIST is tolerated to allow container ID reuse after a destroy that
 		// could not remove the cgroup.
-		if err := l.k.VFS().MkdirAt(ctx, creds, &pop, &vfs.MkdirOptions{Mode: 0755}); err != nil &&
-			!linuxerr.Equals(linuxerr.EEXIST, err) {
+		err := l.k.VFS().MkdirAt(ctx, creds, &pop, &vfs.MkdirOptions{Mode: 0755})
+		if err != nil && !linuxerr.Equals(linuxerr.EEXIST, err) {
 			return nil, fmt.Errorf("creating container cgroup %q: %w", info.cid, err)
 		}
-		var err error
 		vd, err = l.k.VFS().GetDentryAt(ctx, creds, &pop, &vfs.GetDentryOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("resolving container cgroup %q: %w", info.cid, err)
@@ -1574,6 +1614,7 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 			return nil, fmt.Errorf("container cgroup %q is not a cgroup", info.cid)
 		}
 		info.procArgs.InitialCgroupV2 = cg
+		keepMapping = true
 	} else {
 		// No cgroup mount in the spec, no per-container cgroup.
 		cg = l.k.Cgroup2FS().RootCgroup()
@@ -1639,13 +1680,20 @@ func (l *Loader) findCgroupNamespace(path string) *kernel.CgroupNamespace {
 //
 // +checklocks:l.mu
 func (l *Loader) removeContainerCgroup2(cid string) {
-	if l.cgroup2Mount == nil {
+	id, owned := l.k.ContainerCgroupID(cid)
+	if !owned || !l.k.Cgroup2FS().EverMounted() {
 		return
 	}
 	ctx := l.k.SupervisorContext()
+	mnt := l.cgroup2Mount
+	if mnt == nil {
+		// Full restore loads the hierarchy without rebuilding Loader's mount.
+		mnt = cgroup2fs.NewInternalMount(l.k)
+		defer mnt.DecRef(ctx)
+	}
 	creds := auth.NewRootCredentials(l.k.RootUserNamespace())
-	root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
-	if err := l.removeCgroup2Subtree(ctx, creds, root, cid); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
+	root := vfs.MakeVirtualDentry(mnt, mnt.Root())
+	if err := l.removeCgroup2Subtree(ctx, creds, root, id); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
 		log.Warningf("Failed to remove cgroup of container %q: %v", cid, err)
 	}
 }
@@ -1730,6 +1778,15 @@ func (l *Loader) mountCgroupMounts(conf *config.Config, creds *auth.Credentials)
 // with containerID as the directory name and then bind mounts this directory
 // inside the container's mount namespace.
 func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, submount *mountInfo) error {
+	if err := c.l.k.RegisterContainerCgroup(c.containerID, kernel.CgroupCtrls...); err != nil {
+		return err
+	}
+	keepMapping := false
+	defer func() {
+		if !keepMapping {
+			c.l.k.UnregisterContainerCgroup(c.containerID)
+		}
+	}()
 	root := mns.Root(ctx)
 	defer root.DecRef(ctx)
 
@@ -1791,8 +1848,25 @@ func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs
 			log.Infof("error in bind mounting %v", err)
 			return err
 		}
+		// Resolve the mounted target, which pins the group even if a guest
+		// replaces the source path while setup is in progress.
+		vd, err := c.l.k.VFS().GetDentryAt(mountCtx, creds, target, &vfs.GetDentryOptions{})
+		if err != nil {
+			return fmt.Errorf("resolving mounted cgroup for controller %s: %w", ctrl, err)
+		}
+		cg, ok := cgroupfs.CgroupFromDentry(vd.Dentry())
+		if !ok {
+			vd.DecRef(mountCtx)
+			return fmt.Errorf("mounted path for controller %s is not a v1 cgroup", ctrl)
+		}
+		err = c.l.k.SetContainerCgroupV1ID(c.containerID, ctrl, cg.ID())
+		vd.DecRef(mountCtx)
+		if err != nil {
+			return err
+		}
 	}
 	c.cgroupsMounted = true
+	keepMapping = true
 	return nil
 }
 

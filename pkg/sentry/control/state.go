@@ -220,14 +220,14 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 // Save saves the running system with the given options. If saveOpts.Resume is
 // true, the caller must call PostResume afterwards.
 func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSave(k, saveOpts, execOpts); err != nil {
+	if err := PreSave(k, saveOpts, execOpts); err != nil {
 		return err
 	}
 	return saveOpts.Save(k.SupervisorContext(), k, w)
 }
 
-// preSave is called before saving the kernel.
-func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
+// PreSave runs helpers that must finish before the kernel is paused for saving.
+func PreSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
 	if err := preSaveTPU(k); err != nil {
 		return err
 	}
@@ -364,7 +364,10 @@ func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
 		Limits:         limits.NewLimitSet(),
 		FDTable:        fdTable,
 	}
-	tg, _, _, err := ExecAsync(&proc, &execArgs)
+	tg, _, _, err := ExecAsync(&proc, &execArgs, leader.ContainerCPUOwner())
+	if errors.Is(err, kernel.ErrContainerCPUOwnerRetired) && mode != SaveRestoreExecSave {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("failed to exec save/restore binary: %w", err)
 	}

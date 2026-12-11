@@ -177,6 +177,7 @@ go_test(
     size = "small",
     srcs = [
         "compat_test.go",
+        "events_test.go",
         "fscheckpoint_test.go",
         "lifecyclecpus_test.go",
         "loader_test.go",
@@ -194,6 +195,7 @@ go_test(
         "//pkg/context",
         "//pkg/control/server",
         "//pkg/cpuid",
+        "//pkg/errors/linuxerr",
         "//pkg/fd",
         "//pkg/fspath",
         "//pkg/gomaxprocs",
@@ -206,6 +208,7 @@ go_test(
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/fsimpl/gofer",
         "//pkg/sentry/fsimpl/sys",
+        "//pkg/sentry/inet",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/seccheck",

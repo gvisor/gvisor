@@ -17,6 +17,7 @@ package cgroup
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1277,5 +1278,69 @@ func TestInstallMissingNetController(t *testing.T) {
 	}
 	if !c.Own["memory"] {
 		t.Errorf("c.Own[\"memory\"] = false, want true")
+	}
+}
+
+func TestOptionalCPUAccountingModeIsLatchedAtInstall(t *testing.T) {
+	for _, available := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cpuacct=%t", available), func(t *testing.T) {
+			tmp := t.TempDir()
+			cgroupRoot()
+			oldRoot := cgroupRootInternal.path
+			cgroupRootInternal.path = tmp
+			defer func() { cgroupRootInternal.path = oldRoot }()
+			if err := os.Mkdir(filepath.Join(tmp, "memory"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if available {
+				if err := os.Mkdir(filepath.Join(tmp, "cpuacct"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cg := &cgroupV1{Name: "test", Own: make(map[string]bool)}
+			if err := cg.Install(nil); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { os.Remove(filepath.Join(cg.MakePath("memory"), "cgroup.procs")); cg.Uninstall() }()
+			if CPUAccountingAvailable(cg) != available {
+				t.Fatalf("Install classified CPU capability as %t", CPUAccountingAvailable(cg))
+			}
+			encoded, err := json.Marshal(&CgroupJSON{Cgroup: cg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var restored CgroupJSON
+			if err := json.Unmarshal(encoded, &restored); err != nil {
+				t.Fatal(err)
+			}
+			decoded, ok := restored.Cgroup.(*cgroupV1)
+			if !ok || decoded.Name != cg.Name {
+				t.Fatalf("wrong restored source: %#v", restored.Cgroup)
+			}
+			if CPUAccountingAvailable(restored.Cgroup) != available {
+				t.Fatal("JSON lost CPU source mode")
+			}
+			// Simulate controller disappearance after setup. A generic Join must
+			// leave the configured source as a failed read, not enable fallback.
+			if available {
+				if err := os.RemoveAll(filepath.Join(tmp, "cpuacct")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(cg.MakePath("memory"), "cgroup.procs"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			undo, err := cg.Join()
+			if err != nil {
+				t.Fatal(err)
+			}
+			undo()
+			if CPUAccountingAvailable(cg) != available {
+				t.Fatal("Join changed the established source mode")
+			}
+			if _, err := cg.CPUUsage(); err == nil {
+				t.Fatal("disappeared CPU controller unexpectedly readable")
+			}
+		})
 	}
 }

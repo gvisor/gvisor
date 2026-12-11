@@ -15,6 +15,7 @@
 package sandbox
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -103,15 +104,23 @@ func TestGetGCSURIFromImagePath(t *testing.T) {
 
 type fakeCgroup struct {
 	cgroup.Cgroup
-	numCPU       int
-	numCPUErr    error
-	cpuQuota     int64
-	cpuQuotaErr  error
-	cpuPeriod    int64
-	cpuPeriodErr error
-	quotaReads   int
-	periodReads  int
-	updates      []specs.LinuxCPU
+	numCPU        int
+	numCPUErr     error
+	cpuQuota      int64
+	cpuQuotaErr   error
+	cpuPeriod     int64
+	cpuPeriodErr  error
+	quotaReads    int
+	periodReads   int
+	updates       []specs.LinuxCPU
+	cpuUsage      uint64
+	cpuUsageErr   error
+	cpuUsageReads int
+}
+
+func (f *fakeCgroup) CPUUsage() (uint64, error) {
+	f.cpuUsageReads++
+	return f.cpuUsage, f.cpuUsageErr
 }
 
 func (f *fakeCgroup) Update(res *specs.LinuxResources) error {
@@ -753,5 +762,265 @@ func TestMountDirectory(t *testing.T) {
 	case n := <-mountFiles:
 		t.Errorf("control server got a Mount call with %d files for directory %q, want none", n, dir)
 	default:
+	}
+}
+
+func TestEventUsesConfiguredHostCPU(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured bool
+		usage      uint64
+		err        error
+	}{
+		{name: "hostless"},
+		{name: "configured group", configured: true, usage: 123000},
+		{name: "valid zero", configured: true},
+		{name: "unreadable group", configured: true, err: errors.New("unreadable CPU")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cg := &fakeCgroup{cpuUsage: tc.usage, cpuUsageErr: tc.err}
+			s := &Sandbox{}
+			if tc.configured {
+				s.CgroupJSON.Cgroup = cg
+			}
+			// No live PID exists: the configured accounting scope is authoritative.
+			args := s.eventArgs("owner")
+			if args.CID != "owner" || args.HostConfigured != tc.configured || args.HostValid != (tc.configured && tc.err == nil) || args.HostCPU != tc.usage {
+				t.Fatalf("Event host input=%+v, configured=%t usage=%d err=%v", args, tc.configured, tc.usage, tc.err)
+			}
+			wantReads := 0
+			if tc.configured {
+				wantReads = 1
+			}
+			if cg.cpuUsageReads != wantReads {
+				t.Fatalf("CPU reads=%d, want %d", cg.cpuUsageReads, wantReads)
+			}
+		})
+	}
+}
+
+func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
+	if cm.legacyEvent == nil {
+		return fmt.Errorf("unexpected legacy Event")
+	}
+	cm.legacyCalls <- *cid
+	*out = *cm.legacyEvent
+	return nil
+}
+
+func TestEventFallsBackToLegacySentry(t *testing.T) {
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("configured=%t", configured), func(t *testing.T) {
+			socketPath := filepath.Join(t.TempDir(), "control.sock")
+			server, err := controlserver.Create(socketPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { server.Stop(0) })
+			calls := make(chan string, 2)
+			reply := &sentryapi.EventOut{Event: sentryapi.Event{ID: "owner", Type: "stats"}, ContainerUsage: map[string]uint64{"owner": 7, "peer": 3}}
+			reply.Event.Data.Memory.Usage.Usage = 64
+			reply.Event.Data.Pids.Current = 2
+			// This receiver has no EventV2 method, as in a Sentry predating the PR.
+			server.Register(&containerManager{legacyEvent: reply, legacyCalls: calls})
+			server.StartServing()
+			s := &Sandbox{ControlSocketPath: socketPath}
+			cg := &fakeCgroup{cpuUsage: 100}
+			if configured {
+				s.CgroupJSON.Cgroup = cg
+			}
+			out, err := s.Event("owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case cid := <-calls:
+				if cid != "owner" {
+					t.Fatalf("legacy CID=%q, want owner", cid)
+				}
+			default:
+				t.Fatal("legacy string Event was not called")
+			}
+			if len(calls) != 0 {
+				t.Fatal("legacy Event was retried")
+			}
+			if out.Event.Type != "stats" || out.Event.ID != "owner" || out.Event.Data.Pids.Current != 2 || out.Event.Data.Memory.Usage.Usage != 64 || out.Event.Data.CPU.Usage.Total != 7 {
+				t.Fatalf("legacy stats reply was not preserved: %+v", out)
+			}
+
+			if cg.cpuUsageReads != 0 {
+				t.Fatalf("old Sentry fallback read V2 host group %d times", cg.cpuUsageReads)
+			}
+
+		})
+	}
+}
+
+func TestEventV2UnavailableRequiresRemoteMethodAbsence(t *testing.T) {
+	unknown := urpc.ErrUnknownMethod.Error()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"remote method absent", urpc.RemoteError{Message: unknown}, true},
+		{"wrapped remote absence", fmt.Errorf("RPC: %w", urpc.RemoteError{Message: unknown}), true},
+		{"local same text", errors.New(unknown), false},
+		{"remote application failure", urpc.RemoteError{Message: "container was replaced"}, false},
+		{"transport failure", errors.New("connection reset"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := controlMethodUnavailable(tc.err); got != tc.want {
+				t.Fatalf("fallback=%t, want %t for %v", got, tc.want, tc.err)
+			}
+		})
+	}
+}
+
+func TestLegacyEventCPUUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		usage map[string]uint64
+		host  uint64
+		valid bool
+		want  uint64
+	}{
+		{"empty", nil, 100, true, 0},
+		{"host lookup failure", map[string]uint64{"owner": 7, "peer": 3}, 100, false, 7},
+		{"zero host", map[string]uint64{"owner": 7, "peer": 3}, 0, true, 7},
+		{"proportional host", map[string]uint64{"owner": 7, "peer": 3}, 100, true, 70},
+		{"equal split without guest ticks", map[string]uint64{"owner": 0, "peer": 0}, 101, true, 50},
+		{"missing owner", map[string]uint64{"peer": 3}, 100, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := legacyEventCPUUsage("owner", tc.usage, tc.host, tc.valid); got != tc.want {
+				t.Fatalf("legacy CPU=%d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEventHostObservationRetriesBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		staleReplies         int
+		wantCalls, wantReads int
+	}{
+		{"accepted", 0, 1, 1},
+		{"one lifecycle change", 1, 2, 2},
+		{"continuous churn", 2, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cg := &fakeCgroup{cpuUsage: 100}
+			s := &Sandbox{}
+			s.CgroupJSON.Cgroup = cg
+			prepared, events := 0, 0
+			call := func(method string, arg, reply any) error {
+				switch method {
+				case sentryapi.ContMgrPrepareEvent:
+					if cg.cpuUsageReads != prepared || events != prepared {
+						t.Fatalf("preflight did not precede host read: reads=%d prepared=%d events=%d", cg.cpuUsageReads, prepared, events)
+					}
+					prepared++
+					out := reply.(*sentryapi.CPUObservation)
+					*out = sentryapi.CPUObservation{EpochID: "kernel", Generation: uint64(prepared), OwnerID: 7, IssuedAt: int64(prepared) * 1000}
+				case sentryapi.ContMgrEventV2:
+					args := arg.(*sentryapi.EventArgs)
+					if !args.HostValid || !args.HostConfigured || args.HostCPU != 100 || args.Observation.EpochID != "kernel" || args.Observation.Generation != uint64(prepared) || args.Observation.IssuedAt != int64(prepared)*1000 || args.Observation.OwnerID != 7 || cg.cpuUsageReads != prepared {
+						t.Fatalf("observation not paired with read: %+v reads=%d prepared=%d", args, cg.cpuUsageReads, prepared)
+					}
+					if args.RetryIfStale != (events == 0) {
+						t.Fatalf("attempt %d retry policy=%t", events, args.RetryIfStale)
+					}
+					events++
+					out := reply.(*sentryapi.EventOut)
+					out.Event.Data.CPU.Usage.Total = uint64(events)
+					out.CPUObservationStale = events <= tc.staleReplies
+				default:
+					t.Fatalf("unexpected method %s", method)
+				}
+				return nil
+			}
+			out, err := s.eventWithCall("owner", call)
+			if err != nil || events != tc.wantCalls || prepared != tc.wantCalls || cg.cpuUsageReads != tc.wantReads || out.Event.Data.CPU.Usage.Total != uint64(tc.wantCalls) {
+				t.Fatalf("result=%+v err=%v events=%d prepared=%d reads=%d", out, err, events, prepared, cg.cpuUsageReads)
+			}
+		})
+	}
+}
+
+func TestEventPreflightFailureDoesNotReadHost(t *testing.T) {
+	cg := &fakeCgroup{cpuUsage: 100}
+	s := &Sandbox{}
+	s.CgroupJSON.Cgroup = cg
+	calls := 0
+	_, err := s.eventWithCall("owner", func(method string, arg, out any) error {
+		calls++
+		if method != sentryapi.ContMgrPrepareEvent {
+			t.Fatalf("unexpected fallback/retry on application failure: %s", method)
+		}
+		return urpc.RemoteError{Message: "container was removed"}
+	})
+	if err == nil || calls != 1 || cg.cpuUsageReads != 0 {
+		t.Fatalf("error=%v calls=%d reads=%d", err, calls, cg.cpuUsageReads)
+	}
+}
+
+func TestHostlessEventDoesNotPreflight(t *testing.T) {
+	s := &Sandbox{}
+	calls := 0
+	_, err := s.eventWithCall("owner", func(method string, arg, reply any) error {
+		calls++
+		if method != sentryapi.ContMgrEventV2 || arg.(*sentryapi.EventArgs).HostConfigured {
+			t.Fatalf("hostless extra RPC: %s %+v", method, arg)
+		}
+		return nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("hostless error=%v calls=%d", err, calls)
+	}
+}
+
+func TestEventWithoutOptionalV1CPUAccounting(t *testing.T) {
+	s := &Sandbox{}
+	if err := json.Unmarshal([]byte(`{"cgroupv1":{"name":"cpu-disabled","cpu_accounting_unavailable":true}}`), &s.CgroupJSON); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	_, err := s.eventWithCall("owner", func(method string, arg, reply any) error {
+		calls++
+		if method != sentryapi.ContMgrEventV2 {
+			t.Fatalf("unexpected CPU preflight without controller: %s", method)
+		}
+		args := arg.(*sentryapi.EventArgs)
+		if args.HostConfigured || args.HostValid || args.HostCPU != 0 {
+			t.Fatalf("missing optional CPU controller configured as a failed source: %+v", args)
+		}
+		return nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("optional-controller stats: err=%v calls=%d", err, calls)
+	}
+}
+
+func TestEventRetryRejectsReplacedTarget(t *testing.T) {
+	s := &Sandbox{}
+	s.CgroupJSON.Cgroup = &fakeCgroup{cpuUsage: 100}
+	prepared, events := 0, 0
+	_, err := s.eventWithCall("owner", func(method string, arg, reply any) error {
+		switch method {
+		case sentryapi.ContMgrPrepareEvent:
+			prepared++
+			*reply.(*sentryapi.CPUObservation) = sentryapi.CPUObservation{EpochID: "kernel", OwnerID: uint64(prepared), IssuedAt: 123}
+		case sentryapi.ContMgrEventV2:
+			events++
+			reply.(*sentryapi.EventOut).CPUObservationStale = true
+		default:
+			t.Fatalf("unexpected method %s", method)
+		}
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "replaced during Event") || prepared != 2 || events != 1 {
+		t.Fatalf("replacement followed by retry: err=%v prepared=%d events=%d", err, prepared, events)
 	}
 }

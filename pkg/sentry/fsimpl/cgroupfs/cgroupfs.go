@@ -374,7 +374,11 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		fs.kcontrollers = append(fs.kcontrollers, c)
 	}
 
-	root := fs.newCgroupInode(ctx, creds, nil, defaultDirMode)
+	root, err := fs.newCgroupInode(ctx, creds, nil, defaultDirMode)
+	if err != nil {
+		fs.VFSFilesystem().DecRef(ctx)
+		return nil, nil, err
+	}
 	var rootD kernfs.Dentry
 	rootD.InitRoot(&fs.Filesystem, root)
 	fs.root = &rootD
@@ -579,9 +583,19 @@ func (d *dir) newDirWithOwner(ctx context.Context, ownerCreds *auth.Credentials,
 		return nil, linuxerr.EINVAL
 	}
 	mode := opts.Mode.Permissions() | linux.ModeDirectory
-	return d.OrderedChildren.Inserter(name, func() kernfs.Inode {
-		d.IncLinks(1)
+	return d.insertCgroup(name, func() (kernfs.Inode, error) {
 		return d.fs.newCgroupInode(ctx, ownerCreds, d.cgi, mode)
+	})
+}
+
+func (d *dir) insertCgroup(name string, makeChild func() (kernfs.Inode, error)) (kernfs.Inode, error) {
+	return d.OrderedChildren.InserterWithError(name, func() (kernfs.Inode, error) {
+		child, err := makeChild()
+		if err != nil {
+			return nil, err
+		}
+		d.IncLinks(1)
+		return child, nil
 	})
 }
 

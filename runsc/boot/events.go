@@ -17,7 +17,6 @@ package boot
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
@@ -53,13 +52,64 @@ func (cm *containerManager) getUsageFromCgroups(file controlapi.CgroupControlFil
 	return strconv.ParseUint(val, 10, 64)
 }
 
-// Event gets the events from the container.
+// Event preserves the string request used by legacy runsc stats clients.
 func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
+	return cm.event(&sentryapi.EventArgs{CID: *cid}, out, false)
+}
+
+// PrepareEvent must complete before reading host CPU. A concurrent lifecycle
+// change invalidates this token even when it affects a different container.
+func (cm *containerManager) PrepareEvent(cid *string, out *sentryapi.CPUObservation) error {
+	cm.l.eventMu.RLock()
+	defer cm.l.eventMu.RUnlock()
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	if err := cm.checkCPUContainerLocked(*cid, nil); err != nil {
+		return err
+	}
+	out.EpochID, out.Generation, out.IssuedAt, out.OwnerID = cm.l.k.ContainerCPUObservation(*cid)
+	return nil
+}
+
+// EventV2 accepts caller host CPU without changing the legacy stats protocol.
+func (cm *containerManager) EventV2(args *sentryapi.EventArgs, out *sentryapi.EventOut) error {
+	return cm.event(args, out, true)
+}
+
+func (cm *containerManager) event(args *sentryapi.EventArgs, out *sentryapi.EventOut, account bool) error {
+	cm.l.eventMu.RLock()
+	defer cm.l.eventMu.RUnlock()
+	cm.l.mu.Lock()
+	err := cm.checkCPUContainerLocked(args.CID, nil)
+	if err == nil && args.HostConfigured {
+		epoch, _, _, ownerID := cm.l.k.ContainerCPUObservation(args.CID)
+		if epoch != args.Observation.EpochID || ownerID != args.Observation.OwnerID {
+			err = fmt.Errorf("container %q was replaced during Event", args.CID)
+		}
+	}
+	process := cm.l.processes[execID{cid: args.CID}]
+	cm.l.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	cid := &args.CID
 	*out = sentryapi.EventOut{
 		Event: sentryapi.Event{
 			ID:   *cid,
 			Type: "stats",
 		},
+	}
+
+	// Sample CPU before slow stats assembly can age the host observation.
+	// The shared allocation can advance even if a later non-CPU read fails.
+	if err := cm.cpuStats(args, out, process, account); err != nil {
+		return err
+	}
+
+	if out.CPUObservationStale && args.RetryIfStale {
+		cm.l.mu.Lock()
+		defer cm.l.mu.Unlock()
+		return cm.checkCPUContainerLocked(args.CID, process)
 	}
 
 	// PIDs and check that container exists before going further.
@@ -89,7 +139,10 @@ func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 	if cm.l.k.Cgroup2FS().EverMounted() {
 		memFile.Name = "memory.current"
 	}
+	// Cgroup reads update filesystem refs that checkpoint serializes.
+	cm.l.saveMu.Lock()
 	memUsage, err := cm.getUsageFromCgroups(memFile)
+	cm.l.saveMu.Unlock()
 	if err != nil {
 		// Cgroups is not installed or there was an error to get usage
 		// from the cgroups. Fall back to the old method of getting the
@@ -116,66 +169,60 @@ func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 	}
 	out.Event.Data.Memory.Usage.Usage = memUsage
 
-	// CPU usage by container.
-	out.ContainerUsage, err = cm.getCPUUsageFromCgroups()
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	return cm.checkCPUContainerLocked(args.CID, process)
+}
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) checkCPUContainerLocked(cid string, expected *execProcess) error {
+	if cm.l.state == restoringUnstarted || cm.l.state == restoreFailed {
+		return fmt.Errorf("cannot get container CPU stats in sandbox state %s", cm.l.state)
+	}
+	process, err := cm.l.findProcessLocked(execID{cid: cid})
 	if err != nil {
-		// Cgroups is not installed or there was an error to get usage
-		// from the cgroups. Fall back to the old method of getting the
-		// usage from the sentry and host cgroups.
-		log.Warningf("could not get container cpu usage from cgroups, error:  %v", err)
-		out.ContainerUsage = control.ContainerUsage(cm.l.k)
+		return err
+	}
+	if expected != nil && process != expected {
+		return fmt.Errorf("container %q was replaced during Event", cid)
 	}
 	return nil
 }
 
-func (cm *containerManager) getCPUUsageFromCgroups() (map[string]uint64, error) {
-	usage := make(map[string]uint64)
+func (cm *containerManager) cpuStats(args *sentryapi.EventArgs, out *sentryapi.EventOut, expected *execProcess, account bool) error {
+	// Keep the guest snapshot and host allocation in the same container
+	// lifecycle window. Destroy retires CPU accounting under l.mu.
+	for {
+		cm.l.saveMu.Lock()
+		if cm.l.mu.TryLock() {
+			break
+		}
+		cm.l.saveMu.Unlock()
+		// Leave saveMu available for lifecycle and checkpoint operations.
+		if err := cm.waitCPUContainer(args.CID, expected); err != nil {
+			return err
+		}
+	}
+	defer cm.l.saveMu.Unlock()
+	err := cm.checkCPUContainerLocked(args.CID, expected) // +checklocksforce: mu.TryLock succeeded above.
+	defer cm.l.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if account {
+		out.ContainerUsage, out.Event.Data.CPU.Usage.Total, out.CPUObservationStale = cm.l.k.SnapshotContainerCPU(args.CID, args.HostCPU, args.HostValid, args.HostConfigured, args.Observation.EpochID, args.Observation.Generation, args.Observation.IssuedAt)
+	} else {
+		// Legacy clients scale this snapshot themselves. A read must not
+		// consume guest weights or change the shared host observation epoch.
+		out.ContainerUsage = cm.l.k.ContainerCPUUsage()
+	}
+	return nil
+}
 
+// waitCPUContainer retries the registration check without holding saveMu.
+// +checklocksexclude:cm.l.mu
+func (cm *containerManager) waitCPUContainer(cid string, expected *execProcess) error {
 	cm.l.mu.Lock()
 	defer cm.l.mu.Unlock()
-
-	isV2 := cm.l.k.Cgroup2FS().EverMounted()
-	for name, cid := range cm.l.containerIDs {
-		// Before the introduction of cgroup v2, the container name, not the ID, was incorrectly used in
-		// the cgroup path. For avoiding behavior changes when cgroup v1 is in use, we use the container
-		// ID only for cgroup v2.
-		id := name
-		if isV2 {
-			id = cid
-		}
-		file := controlapi.CgroupControlFile{
-			Controller: "cpuacct",
-			Path:       "/" + id,
-			Name:       "cpuacct.usage",
-		}
-		if isV2 {
-			file.Controller = "cpu"
-			file.Name = "cpu.stat"
-		}
-		valStr, err := cm.readControlFile(file)
-		if err != nil {
-			return nil, err
-		}
-		var cpuUsage uint64
-		if isV2 {
-			for _, line := range strings.Split(valStr, "\n") {
-				line = strings.TrimSpace(line)
-				if strings.HasPrefix(line, "usage_usec ") {
-					usec, err := strconv.ParseUint(strings.TrimPrefix(line, "usage_usec "), 10, 64)
-					if err != nil {
-						return nil, fmt.Errorf("parsing usage_usec in cpu.stat: %w", err)
-					}
-					cpuUsage = usec * 1000
-					break
-				}
-			}
-		} else {
-			cpuUsage, err = strconv.ParseUint(valStr, 10, 64)
-			if err != nil {
-				return nil, err
-			}
-		}
-		usage[id] = cpuUsage
-	}
-	return usage, nil
+	return cm.checkCPUContainerLocked(cid, expected)
 }

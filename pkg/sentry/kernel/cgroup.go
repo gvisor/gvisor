@@ -142,9 +142,14 @@ func (c *Cgroup) Walk(ctx context.Context, vfsObj *vfs.VirtualFilesystem, p fspa
 	if err != nil {
 		return Cgroup{}, err
 	}
+	impl, ok := d.Inode().(CgroupImpl)
+	if !ok {
+		d.DecRef(ctx)
+		return Cgroup{}, linuxerr.ENOTDIR
+	}
 	return Cgroup{
 		Dentry:     d,
-		CgroupImpl: d.Inode().(CgroupImpl),
+		CgroupImpl: impl,
 	}, nil
 }
 
@@ -184,6 +189,10 @@ type CgroupImpl interface {
 	// Name returns the name for this cgroup, if any. If no name was provided
 	// when the hierarchy was created, returns "".
 	Name() string
+
+	// HasContainerCPUOwner reports whether owner created this group or has a
+	// live task in it. It does not imply exclusive membership.
+	HasContainerCPUOwner(owner *ContainerCPUOwner) bool
 
 	// Enter moves t into this cgroup.
 	Enter(t *Task)
@@ -651,10 +660,15 @@ func (r *CgroupRegistry) GenerateProcCgroups(buf *bytes.Buffer) {
 
 // NextCgroupID returns a newly allocated, unique cgroup ID.
 func (r *CgroupRegistry) NextCgroupID() (uint32, error) {
-	if cid := r.lastCgroupID.Add(1); cid != 0 {
-		return cid, nil
+	for {
+		last := r.lastCgroupID.Load()
+		if last == ^uint32(0) {
+			return InvalidCgroupID, fmt.Errorf("cgroup ID overflow")
+		}
+		if r.lastCgroupID.CompareAndSwap(last, last+1) {
+			return last + 1, nil
+		}
 	}
-	return InvalidCgroupID, fmt.Errorf("cgroup ID overflow")
 }
 
 // AddCgroup adds the ID and cgroup in the map.

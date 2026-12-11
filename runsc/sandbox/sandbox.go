@@ -1012,11 +1012,113 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 // Event retrieves stats about the sandbox such as memory and CPU utilization.
 func (s *Sandbox) Event(cid string) (*sentryapi.EventOut, error) {
 	log.Debugf("Getting events for container %q in sandbox %q", cid, s.ID)
-	var e sentryapi.EventOut
-	if err := s.call(sentryapi.ContMgrEvent, &cid, &e); err != nil {
-		return nil, fmt.Errorf("retrieving event data from sandbox: %w", err)
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return nil, err
 	}
-	return &e, nil
+	defer conn.Close()
+	return s.eventWithCall(cid, conn.Call)
+}
+
+func (s *Sandbox) eventWithCall(cid string, call func(string, any, any) error) (*sentryapi.EventOut, error) {
+	legacy := func() (*sentryapi.EventOut, error) {
+		var out sentryapi.EventOut
+		if err := call(sentryapi.ContMgrEvent, &cid, &out); err != nil {
+			return nil, fmt.Errorf("retrieving legacy event data from sandbox: %w", err)
+		}
+		s.populateLegacyEventCPU(cid, &out)
+		return &out, nil
+	}
+	var out sentryapi.EventOut
+	var requested sentryapi.CPUObservation
+	for attempt := 0; attempt < 2; attempt++ {
+		var observation sentryapi.CPUObservation
+		if cgroup.CPUAccountingAvailable(s.CgroupJSON.Cgroup) {
+			if err := call(sentryapi.ContMgrPrepareEvent, &cid, &observation); err != nil {
+				// Package upgrades leave running Sentries on their original binary.
+				if controlMethodUnavailable(err) {
+					return legacy()
+				}
+				return nil, fmt.Errorf("preparing host CPU observation: %w", err)
+			}
+			if attempt == 0 {
+				requested = observation
+			} else if observation.EpochID != requested.EpochID || observation.OwnerID != requested.OwnerID {
+				return nil, fmt.Errorf("container %q was replaced during Event", cid)
+			}
+		}
+		args := s.eventArgs(cid)
+		args.RetryIfStale = attempt == 0
+		args.Observation = observation
+		out = sentryapi.EventOut{}
+		if err := call(sentryapi.ContMgrEventV2, &args, &out); err != nil {
+			if controlMethodUnavailable(err) {
+				return legacy()
+			}
+			return nil, fmt.Errorf("retrieving event data from sandbox: %w", err)
+		}
+		if !out.CPUObservationStale {
+			break
+		}
+	}
+	// Repeated lifecycle churn returns the last allocated total without
+	// consuming the open host or guest interval. A later Event can retry.
+	return &out, nil
+}
+
+func controlMethodUnavailable(err error) bool {
+	var remote urpc.RemoteError
+	return errors.As(err, &remote) && remote.Message == urpc.ErrUnknownMethod.Error()
+}
+
+func (s *Sandbox) populateLegacyEventCPU(cid string, event *sentryapi.EventOut) {
+	var host uint64
+	valid := false
+	if len(event.ContainerUsage) != 0 {
+		if cg, err := s.NewCGroup(); err != nil || cg == nil {
+			log.Warningf("events: no cgroups")
+		} else if usage, err := cg.CPUUsage(); err != nil || usage == 0 {
+			log.Warningf("events: failed when getting cgroup CPU usage for container: usage=%d, err: %v", usage, err)
+		} else {
+			host, valid = usage, true
+		}
+	}
+	event.Event.Data.CPU.Usage.Total = legacyEventCPUUsage(cid, event.ContainerUsage, host, valid)
+}
+
+func legacyEventCPUUsage(cid string, usage map[string]uint64, host uint64, valid bool) uint64 {
+	if len(usage) == 0 {
+		return 0
+	}
+	own := usage[cid]
+	if !valid || host == 0 {
+		return own
+	}
+	var total uint64
+	for _, value := range usage {
+		total += value
+	}
+	if total == 0 {
+		total = host
+		own = host / uint64(len(usage))
+	}
+	// Retain the legacy floating-point scale only on the compatibility path.
+	return uint64(float64(own) * (float64(host) / float64(total)))
+}
+
+func (s *Sandbox) eventArgs(cid string) sentryapi.EventArgs {
+	args := sentryapi.EventArgs{CID: cid, HostConfigured: cgroup.CPUAccountingAvailable(s.CgroupJSON.Cgroup)}
+	if cg := s.CgroupJSON.Cgroup; args.HostConfigured {
+		// The configured group is the scope that runsc actually joined.
+		// A PID-derived parent can include unrelated sibling CPU on v2.
+		if usage, err := cg.CPUUsage(); err != nil {
+			log.Warningf("events: failed to read configured sandbox cgroup CPU usage: %v", err)
+		} else {
+			args.HostCPU = usage
+			args.HostValid = true
+		}
+	}
+	return args
 }
 
 // PortForward starts port forwarding to the sandbox.
