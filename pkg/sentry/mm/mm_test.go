@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -319,12 +321,12 @@ func TestAIOPrepareAfterDestroy(t *testing.T) {
 	mm := testMemoryManager(ctx, t)
 	defer mm.DecUsers(ctx)
 
-	id, err := mm.NewAIOContext(ctx, 1)
+	id, _, err := mm.NewAIOContext(ctx, 1, new(atomicbitops.Int32))
 	if err != nil {
 		t.Fatalf("mm.NewAIOContext got err %v want nil", err)
 	}
-	aioCtx, ok := mm.LookupAIOContext(ctx, id)
-	if !ok {
+	aioCtx, err := mm.LookupAIOContext(ctx, id)
+	if err != nil {
 		t.Fatalf("AIOContext not found")
 	}
 	mm.DestroyAIOContext(ctx, id)
@@ -337,20 +339,92 @@ func TestAIOPrepareAfterDestroy(t *testing.T) {
 	}
 }
 
+func TestAIOCopyMappingRejectsGrowth(t *testing.T) {
+	ring := aioMappable{fr: memmap.FileRange{End: 2 * pageSize}}
+	src := hostarch.AddrRange{Start: pageSizeAddr, End: 2 * pageSizeAddr}
+	dst := hostarch.AddrRange{Start: 3 * pageSizeAddr, End: 5 * pageSizeAddr}
+	if err := ring.CopyMapping(context.Background(), nil, src, dst, 0, true); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("CopyMapping with a shorter source: got %v, want EFAULT", err)
+	}
+}
+
+// Moving a ring into another ring's range does not transfer registry ownership.
+func TestAIOContextRegistry(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	var reserved atomicbitops.Int32
+	addr, first, err := mm.NewAIOContext(ctx, uint32(pageSizeInt/linux.IOEventSize), &reserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, second, err := mm.NewAIOContext(ctx, 1, &reserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := hostarch.Addr(addr) + hostarch.Addr(first.ring.fr.Length()-pageSize)
+	_, err = mm.MRemap(ctx, hostarch.Addr(other), pageSize, pageSize, MRemapOpts{Move: MRemapMustMove, NewAddr: tail})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := mm.LookupAIOContext(ctx, uint64(tail)); err != nil || got != second {
+		t.Fatalf("lookup of moved context: got %p, %v", got, err)
+	}
+	if got := mm.DestroyAIOContext(ctx, addr); got != first {
+		t.Fatal("destroyed the wrong context")
+	}
+	if _, err := mm.LookupAIOContext(ctx, uint64(tail)); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("lookup after unmapping the recorded range: got %v, want EINVAL", err)
+	}
+	if got := reserved.Load(); got != 1 {
+		t.Fatalf("reserved after destroying the first context = %d, want 1", got)
+	}
+	mm.AbortAIOContext(ctx, second)
+	if got := reserved.Load(); got != 0 {
+		t.Fatalf("reserved after rollback of the unmapped context = %d, want 0", got)
+	}
+}
+
+// Two independent memory managers share the kernel's reservation count.
+func TestAIOReservations(t *testing.T) {
+	ctx := contexttest.Context(t)
+	first := testMemoryManager(ctx, t)
+	second := testMemoryManager(ctx, t)
+	defer second.DecUsers(ctx)
+	reserved := atomicbitops.FromInt32(linux.AIOMaxNr - 2)
+	_, _, err := first.NewAIOContext(ctx, 2, &reserved)
+	if err != nil {
+		first.DecUsers(ctx)
+		t.Fatal(err)
+	}
+	if _, _, err := second.NewAIOContext(ctx, 1, &reserved); !linuxerr.Equals(linuxerr.EAGAIN, err) {
+		t.Errorf("setup at capacity: got %v, want EAGAIN", err)
+	}
+	first.DecUsers(ctx)
+	addr, _, err := second.NewAIOContext(ctx, 2, &reserved)
+	if err != nil {
+		t.Fatalf("setup after first MM exited: %v", err)
+	}
+	second.DestroyAIOContext(ctx, addr)
+	if got := reserved.Load(); got != linux.AIOMaxNr-2 {
+		t.Errorf("reserved after destroy = %d, want %d", got, linux.AIOMaxNr-2)
+	}
+}
+
 // TestAIOLookupAfterDestroy tests that AIOContext should not be able to be
 // looked up after memory manager is destroyed.
 func TestAIOLookupAfterDestroy(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
 
-	id, err := mm.NewAIOContext(ctx, 1)
+	id, _, err := mm.NewAIOContext(ctx, 1, new(atomicbitops.Int32))
 	if err != nil {
 		mm.DecUsers(ctx)
 		t.Fatalf("mm.NewAIOContext got err %v want nil", err)
 	}
 	mm.DecUsers(ctx) // This destroys the AIOContext manager.
 
-	if _, ok := mm.LookupAIOContext(ctx, id); ok {
+	if _, err := mm.LookupAIOContext(ctx, id); err == nil {
 		t.Errorf("AIOContext found even after AIOContext manager is destroyed")
 	}
 }

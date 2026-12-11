@@ -422,6 +422,9 @@ type Kernel struct {
 	// used by processes.
 	MaxFDLimit atomicbitops.Int32
 
+	// AIORequests counts events reserved by live legacy AIO contexts.
+	AIORequests atomicbitops.Int32
+
 	// devGofers maps containers (using its name) to its device gofer client.
 	//
 	// +checklocks:devGofersMu
