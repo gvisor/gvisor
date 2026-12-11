@@ -41,6 +41,10 @@ type FilesystemType interface {
 
 // GetFilesystemOptions contains options to FilesystemType.GetFilesystem.
 type GetFilesystemOptions struct {
+	// ReadOnly requests a read-only superblock when creating a filesystem. It
+	// does not configure individual mounts or reconfigure existing filesystems.
+	ReadOnly bool
+
 	// InternalMount indicates whether the mount operation is coming from the
 	// application, i.e. through mount(2). If InternalMount is true, allow the use
 	// of filesystem types for which RegisterFilesystemTypeOptions.AllowUserMount
