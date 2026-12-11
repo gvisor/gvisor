@@ -582,6 +582,13 @@ func (c *context) resolveAnonymousFault(ctx pkgcontext.Context, mm platform.Memo
 	access := hostarch.ReadWrite
 	const maxInstructionLength = 15
 	access.Execute = addr.RoundDown() == ip.RoundDown() || (addr >= ip && addr-ip < maxInstructionLength)
+	if accounting, ok := ctx.(interface {
+		PlatformFaultStart()
+		PlatformFaultFinish()
+	}); ok {
+		accounting.PlatformFaultStart()
+		defer accounting.PlatformFaultFinish()
+	}
 	return resolver.ResolveAnonymousUserFault(ctx, addr, access)
 }
 
