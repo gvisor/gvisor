@@ -16,11 +16,13 @@ package pgalloc
 
 import (
 	"bytes"
+	"context"
 	"math/rand/v2"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 func TestSwapStoreIsolatesPages(t *testing.T) {
@@ -99,5 +101,76 @@ func TestSwapStoreRejectsCorruption(t *testing.T) {
 	slot.data[len(slot.data)-1] ^= 1
 	if err := store.read(slot, page); err != nil {
 		t.Fatalf("decoding a valid page after a bad checksum: %v", err)
+	}
+}
+
+func TestSwapCheckpointMixedPages(t *testing.T) {
+	f := newSaveTestMemoryFile(t, "", false)
+	page := uint64(hostarch.PageSize)
+	fr, err := f.Allocate(3*page, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.DecRef(fr) })
+	for i := range 3 {
+		writeMappedPage(f, fr, i, byte(41+i))
+	}
+	if _, err := f.CgroupUsage(nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []uint64{fr.Start, fr.Start + page} {
+		if err := f.SwapOut(off, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var checkpoint bytes.Buffer
+	if err := f.SaveTo(context.Background(), &checkpoint, &SaveOpts{ExcludeCommittedZeroPages: true}); err != nil {
+		t.Fatal(err)
+	}
+	restored := newSaveTestMemoryFile(t, "", false)
+	if err := restored.LoadFrom(context.Background(), &checkpoint, &LoadOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restored.DecRef(fr) })
+	if restored.swap.pages != 2 || restored.knownCommittedBytes != page {
+		t.Fatalf("loaded %d swap slots and %d resident bytes, want 2 and %d", restored.swap.pages, restored.knownCommittedBytes, page)
+	}
+	for _, off := range []uint64{fr.Start + page, fr.Start} {
+		if err := restored.SwapIn(off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored.forEachMappingSlice(fr, func(bs []byte) {
+		for i := range 3 {
+			if got := bs[uint64(i)*page+17]; got != byte(41+i) {
+				t.Errorf("page %d after restore: got %d, want %d", i, got, 41+i)
+			}
+		}
+	})
+	if restored.swap.pages != 0 || restored.swap.bytes != 0 || restored.knownCommittedBytes != 3*page {
+		t.Fatal("page-in failed to transfer the restored swap budget back to resident memory")
+	}
+}
+
+func TestSwapCheckpointRejectsBadSlot(t *testing.T) {
+	f := newSaveTestMemoryFile(t, "", false)
+	fr, err := f.Allocate(uint64(hostarch.PageSize), AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.DecRef(fr) })
+	writeMappedPage(f, fr, 0, 99)
+	if _, err := f.CgroupUsage(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SwapOut(fr.Start, 0); err != nil {
+		t.Fatal(err)
+	}
+	pb := f.exportMetadataProto()
+	data := pb.MemAcct[0].SwapData
+	pb.MemAcct[0].SwapData = data[:len(data)-1]
+	restored := newSaveTestMemoryFile(t, "", false)
+	if err := restored.importMetadataProto(pb); err == nil {
+		t.Fatal("accepted a truncated compressed page")
 	}
 }
