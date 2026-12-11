@@ -458,7 +458,7 @@ func NewNFTables(stack *stack.Stack, clock tcpip.Clock, rng rand.RNG) *NFTables 
 	if rng.Reader == nil {
 		panic("nftables state must be initialized with a non-nil random number generator")
 	}
-	return &NFTables{stack: stack, clock: clock, startTime: clock.Now(), rng: rng, tableHandleCounter: atomicbitops.Uint64{}, genid: 1}
+	return &NFTables{stack: stack, clock: clock, rng: rng, tableHandleCounter: atomicbitops.Uint64{}, genid: 1}
 }
 
 // GetGenID returns the generation ID for the NFTables object.

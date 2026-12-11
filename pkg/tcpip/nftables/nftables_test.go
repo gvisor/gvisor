@@ -2465,7 +2465,7 @@ func TestEvaluateLast(t *testing.T) {
 
 		// Calls EvaluateHook for each elapse and checks that the last operation
 		// recorded the correct timestamp and has the set flag set.
-		startStamp := nf.startTime.UnixMilli()
+		startStamp := fakeClock.Now().UnixMilli()
 		clock := nf.clock
 		for i := range elapses {
 			// Uses totalElapsed slice to avoid race conditions.

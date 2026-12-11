@@ -44,7 +44,6 @@ import (
 	"fmt"
 	"slices"
 	"sync/atomic"
-	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -255,7 +254,6 @@ type NFTables struct {
 	ip4InetBaseChains  [stack.NFNumHooks]hookFunctionStack // List of base chains for each hook in the IPv4-inet family.
 	ip6InetBaseChains  [stack.NFNumHooks]hookFunctionStack // List of base chains for each hook in the IPv6-inet family.
 	clock              tcpip.Clock                         // Clock for timing evaluations.
-	startTime          time.Time                           // Time NFTables object was created.
 	rng                rand.RNG                            // Random number generator.
 	tableHandleCounter atomicbitops.Uint64                 // Table handle counter.
 	genid              uint32                              // Generation ID for nftables.
@@ -1477,7 +1475,6 @@ func deepCopyTable(table *Table, afFilter *addressFamilyFilter) *Table {
 func (nf *NFTables) DeepCopy() *NFTables {
 	nftCopy := &NFTables{
 		clock:              nf.clock,
-		startTime:          nf.startTime,
 		rng:                nf.rng,
 		tableHandleCounter: atomicbitops.Uint64{},
 		genid:              nf.genid,
