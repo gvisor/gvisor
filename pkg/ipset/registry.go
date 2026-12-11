@@ -159,6 +159,7 @@ func (r *Registry) Create(p *CreateParams) error {
 // that a rule, a list:set set, or a listing references fails with the busy
 // error. With exist, a missing set is no error.
 func (r *Registry) Destroy(name string, all, exist bool) error {
+	r.reapExpiredMembers()
 	r.mu.Lock()
 	var doomed []*Set
 	if all {
@@ -225,6 +226,7 @@ func (r *Registry) Flush(name string, all bool) error {
 
 // Rename gives a set a new name.
 func (r *Registry) Rename(from, to string) error {
+	r.reapExpiredMembers()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	_, s := r.find(from)
