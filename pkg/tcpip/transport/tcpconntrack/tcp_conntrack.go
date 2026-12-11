@@ -70,9 +70,11 @@ type TCB struct {
 	// firstFin holds a pointer to the first stream to send a FIN.
 	firstFin *stream
 
-	// lastDirReply is true if the last segment that set the reset state, or that
-	// was accepted in the reset state, was in the reply direction.
-	lastDirReply bool
+	// A sender may abort immediately after sending data or a FIN, before
+	// the peer acknowledges the segment ending at lastEnd.
+	lastEnd           seqnum.Value
+	lastSentDataOrFIN bool
+	lastDirReply      bool
 
 	// lastRST is true if the last segment that set the reset state, or that was
 	// accepted in the reset state, had the RST flag set.
@@ -399,9 +401,9 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 	s := seqnum.Value(tcp.SequenceNumber())
 	flags := tcp.Flags()
 	if flags&header.TCPFlagRst != 0 {
-		// Match the latest known receiver progress. The send high-water
-		// mark can include in-flight data that the receiver has not seen.
-		if s != sender.una || !sender.acceptable(s, 0) {
+		aborting := t.lastSentDataOrFIN && t.lastDirReply == (sender == &t.reply) && s == t.lastEnd
+		t.lastSentDataOrFIN = false
+		if (s != sender.una && !aborting) || !sender.acceptable(s, 0) {
 			return ResultAlive
 		}
 		sender.rstSeen = true
@@ -442,6 +444,9 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 
 	// Advance the "nxt" index of the sender stream.
 	end := s.Add(logicalLen(tcp, dataLen, sender.rwndSize()))
+	t.lastDirReply = sender == &t.reply
+	t.lastEnd = end
+	t.lastSentDataOrFIN = dataLen != 0 || flags&header.TCPFlagFin != 0
 	if sender.nxt.LessThan(end) {
 		sender.nxt = end
 	}

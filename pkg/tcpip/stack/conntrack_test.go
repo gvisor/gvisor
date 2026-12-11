@@ -572,7 +572,7 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 		{"after a reset from the responder and a late ACK", resetReplyAckHistory, tcpconntrack.ResultReset, syn, false},
 		{"after a reset from the client and a stale ACK", resetClientStaleAckHistory, tcpconntrack.ResultReset, syn, true},
 		{"after a FIN and a reset from the responder", finResetReplyHistory, tcpconntrack.ResultReset, syn, true},
-		{"after an unacknowledged FIN and a reset from the responder", unacknowledgedFinResetHistory, tcpconntrack.ResultAlive, syn, false},
+		{"after an unacknowledged FIN and a reset from the responder", unacknowledgedFinResetHistory, tcpconntrack.ResultReset, syn, true},
 		{"during the handshake", ctHandshake[:1], tcpconntrack.ResultConnecting, syn, false},
 		{"after a refused handshake", refusedHistory, tcpconntrack.ResultReset, syn, true},
 		{"in the reply direction after a refused handshake", refusedHistory, tcpconntrack.ResultReset, ctSegment{flags: header.TCPFlagSyn, seq: 7000}, true},

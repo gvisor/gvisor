@@ -57,6 +57,39 @@ func TestOutOfSequenceResetKeepsConnectionAlive(t *testing.T) {
 	}
 }
 
+func TestResetImmediatelyAfterData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seq  uint32
+		want tcpconntrack.Result
+	}{
+		{"at data end", 1009, tcpconntrack.ResultReset},
+		{"inside data", 1008, tcpconntrack.ResultAlive},
+		{"beyond data", 1010, tcpconntrack.ResultAlive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tcb := connected(t, 1000, 5000, 30000, 30000)
+			tcp := make(header.TCP, header.TCPMinimumSize)
+			tcp.Encode(&header.TCPFields{
+				SeqNum: 1001, AckNum: 5001, DataOffset: header.TCPMinimumSize,
+				Flags: header.TCPFlagAck, WindowSize: 30000,
+			})
+			if got := tcb.UpdateStateOriginal(tcp, 8); got != tcpconntrack.ResultAlive {
+				t.Fatalf("data update = %v, want established", got)
+			}
+			tcp.Encode(&header.TCPFields{
+				SeqNum: tc.seq, DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagRst,
+			})
+			if got := tcb.UpdateStateOriginal(tcp, 0); got != tc.want {
+				t.Fatalf("RST at %d after data ending at 1009: got %v, want %v", tc.seq, got, tc.want)
+			}
+			if got, want := tcb.ReopensOnSYN(false), tc.want == tcpconntrack.ResultReset; got != want {
+				t.Errorf("ReopensOnSYN(original) = %t, want %t", got, want)
+			}
+		})
+	}
+}
+
 func TestResetUsesAcknowledgedProgressWithDataInFlight(t *testing.T) {
 	tcb := connected(t, 1000, 5000, 30000, 30000)
 
