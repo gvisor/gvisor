@@ -498,6 +498,64 @@ func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto 
 	c.ch1.InjectInbound(proto, pkt)
 }
 
+type bridgeWriteGate struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *bridgeWriteGate) WriteNotify() {
+	close(g.entered)
+	<-g.release
+}
+
+func TestBridgePortRemovalDuringWrite(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		dst  tcpip.LinkAddress
+	}{
+		{name: "local output"},
+		{name: "flood", dst: dispatchUnknownAddr},
+		{name: "learned unicast", dst: dispatchRemoteAddr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newDispatchTestContext(t, true)
+			gate := &bridgeWriteGate{entered: make(chan struct{}), release: make(chan struct{})}
+			c.ch2.AddNotify(gate)
+			written := make(chan tcpip.Error, 1)
+			go func() {
+				if test.dst == "" {
+					written <- c.s.WritePacketToRemote(dispatchBridgeID, dispatchRemoteAddr, header.IPv4ProtocolNumber, buffer.Buffer{})
+					return
+				}
+				c.injectFromPort1(dispatchSrcAddr, test.dst, header.IPv4ProtocolNumber, nil)
+				written <- nil
+			}()
+			select {
+			case <-gate.entered:
+			case err := <-written:
+				t.Fatalf("write returned without reaching port 2: %v", err)
+			}
+
+			removed := make(chan tcpip.Error, 1)
+			go func() { removed <- c.s.RemoveNIC(dispatchPort1ID) }()
+			select {
+			case err := <-removed:
+				if err != nil {
+					t.Errorf("RemoveNIC: %v", err)
+				}
+				close(gate.release)
+			case <-time.After(5 * time.Second):
+				close(gate.release)
+				<-removed
+				t.Error("port removal blocked behind a synchronous write to another port")
+			}
+			if err := <-written; err != nil {
+				t.Errorf("write: %v", err)
+			}
+		})
+	}
+}
+
 type dispatchTest struct {
 	name string
 	dst  tcpip.LinkAddress
