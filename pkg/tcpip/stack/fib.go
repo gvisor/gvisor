@@ -379,6 +379,8 @@ type routeLookup struct {
 	outputID tcpip.NICID
 	src, dst netip.Addr
 	v6       bool
+	// minScope is the minimum IPv4 scope for a gateway lookup.
+	minScope uint8
 	// err is set when a reject route or rule ends the lookup.
 	err tcpip.Error
 }
@@ -505,6 +507,9 @@ func (s *Stack) walkTable(table uint32, suppress int32, l *routeLookup, yield fu
 			continue
 		}
 		if l.dst.BitLen() != 0 && !route.Destination.Contains(l.dst) {
+			continue
+		}
+		if l.minScope != 0 && route.EffectiveScope(route.Gateway.IsValid() && !route.Gateway.IsUnspecified()) < l.minScope {
 			continue
 		}
 		switch t := route.RouteType(); {
@@ -695,6 +700,53 @@ func (m *RouteMatch) matches(r *tcpip.Route) bool {
 		return false
 	}
 	return true
+}
+
+// LookupGateway finds the output device for a route's next hop. IPv4
+// checks a non-main target table first; IPv6 also checks the main table
+// directly. A miss in that table falls back to the routing rules.
+func (s *Stack) LookupGateway(route *tcpip.Route) (tcpip.NICID, tcpip.Error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.routeMu.RLock()
+	defer s.routeMu.RUnlock()
+
+	l := routeLookup{
+		flow:     RouteFlow{BoundNIC: route.NIC},
+		outputID: route.NIC,
+		dst:      route.Gateway,
+		v6:       route.Gateway.Is6(),
+	}
+	if !l.v6 {
+		const linkScope = 253
+		l.minScope = max(linkScope, route.EffectiveScope(true)+1)
+	}
+
+	var id tcpip.NICID
+	takeDirect := func(r *tcpip.Route) bool {
+		if !r.Gateway.IsValid() || r.Gateway.IsUnspecified() {
+			id = r.NIC
+		}
+		return false
+	}
+	if table := route.TableID(); l.v6 || table != tcpip.RouteTableMain {
+		s.walkTable(table, -1, &l, takeDirect)
+		if id != 0 {
+			return id, nil
+		}
+		l.err = nil
+	}
+	s.fibRoutes(&l)(takeDirect)
+	switch {
+	case id != 0:
+		return id, nil
+	case l.v6:
+		return 0, &tcpip.ErrHostUnreachable{}
+	case l.err != nil:
+		return 0, l.err
+	default:
+		return 0, &tcpip.ErrNetworkUnreachable{}
+	}
 }
 
 // LookupRoute returns the route that the rules and the tables select for the
