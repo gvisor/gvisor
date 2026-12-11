@@ -867,6 +867,10 @@ func (e *Endpoint) sendSynTCP(r *stack.Route, tf tcpFields, opts header.TCPSynOp
 // This method takes ownership of pkt.
 func (e *Endpoint) sendTCP(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso stack.GSO) tcpip.Error {
 	tf.txHash = e.txHash
+	if e.EndpointState() != StateListen {
+		// A SYN cookie does not yet have a sending socket file.
+		pkt.FileCredentials = e.ops.FileCredentials()
+	}
 	if err := sendTCP(r, tf, pkt, gso, e.owner); err != nil {
 		e.stats.SendErrors.SegmentSendToNetworkFailed.Increment()
 		return err
@@ -935,6 +939,7 @@ func sendTCPBatch(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso sta
 				Mark:               pkt.Mark,
 			})
 			splitPkt.Data().ReadFromPacketData(pkt.Data(), packetSize)
+			splitPkt.FileCredentials = pkt.FileCredentials
 			pkt = splitPkt
 		}
 		pkt.Hash = tf.txHash

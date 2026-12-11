@@ -55,7 +55,7 @@ func (mt *markTarget) id() targetID {
 }
 
 // Action implements stack.Target.Action.
-func (mt *markTarget) Action(pkt *stack.PacketBuffer, _ stack.Hook, _ *stack.Route, _ stack.AddressableEndpoint) (stack.RuleVerdict, int) {
+func (mt *markTarget) Action(pkt *stack.PacketBuffer, _ stack.TargetContext) (stack.RuleVerdict, int) {
 	pkt.Mark = (pkt.Mark &^ mt.mask) ^ mt.mark
 	return stack.RuleContinue, 0
 }

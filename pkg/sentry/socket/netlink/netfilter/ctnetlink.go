@@ -463,6 +463,12 @@ func (d *conntrackDump) DumpDone() {
 
 func putConntrackEntry(m *nlmsg.Message, e stack.ConntrackEntry) {
 	m.Put(&linux.NetFilterGenMsg{Family: familyOf(e.Original.NetProto), Version: linux.NFNETLINK_V0})
+	putConntrackAttrs(m, e.ConntrackSnapshot)
+	m.PutAttr(ctaMark, nlmsg.PutU32(e.Mark))
+	m.PutAttr(ctaUse, nlmsg.PutU32(1))
+}
+
+func putConntrackAttrs(m *nlmsg.Message, e stack.ConntrackSnapshot) {
 	m.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(e.Original, false))
 	m.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, tupleAttrs(e.Reply, true))
 	m.PutAttr(ctaStatus, nlmsg.PutU32(e.Status))
@@ -474,9 +480,7 @@ func putConntrackEntry(m *nlmsg.Message, e stack.ConntrackEntry) {
 		info.PutAttr(ctaProtoInfoTCP|linux.NLA_F_NESTED, primitive.AsByteSlice(tcp))
 		m.PutNestedAttr(ctaProtoInfo|linux.NLA_F_NESTED, info)
 	}
-	m.PutAttr(ctaMark, nlmsg.PutU32(e.Mark))
 	m.PutAttr(ctaID, nlmsg.PutU32(e.ID))
-	m.PutAttr(ctaUse, nlmsg.PutU32(1))
 }
 
 func putConntrackCounters(m *nlmsg.Message, counters [2]stack.ConntrackCounters) {
