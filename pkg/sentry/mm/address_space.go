@@ -117,6 +117,10 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		pma := pseg.ValuePtr()
 		pmaAR := pseg.Range()
 		pmaMapAR := pmaAR.Intersect(mapAR)
+		_, wholeMapping := pma.file.(memmap.WholeASMappingFile)
+		if wholeMapping {
+			pmaMapAR = pmaAR
+		}
 		perms := pma.effectivePerms
 		if pma.needCOW {
 			perms.Write = false
@@ -126,7 +130,7 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 			// AddressSpace.MapFile() on singleMapThreshold-aligned chunks so
 			// we can check ctx.Killed() reasonably frequently.
 			const singleMapThreshold = 1 << 30
-			if pmaMapAR.Length() <= singleMapThreshold {
+			if wholeMapping || pmaMapAR.Length() <= singleMapThreshold {
 				if err := mm.as.MapFile(pmaMapAR.Start, pma.file, pseg.fileRangeOf(pmaMapAR), perms, platformEffect == memmap.PlatformEffectCommit); err != nil {
 					return err
 				}
@@ -147,6 +151,16 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 			}
 		}
 		pseg = pseg.NextSegment()
+	}
+	return nil
+}
+
+// protectASLocked updates installed translations, leaving holes unpopulated.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) protectASLocked(ar hostarch.AddrRange, perms hostarch.AccessType) error {
+	if mm.as != nil {
+		return mm.as.Protect(ar.Start, uint64(ar.Length()), perms)
 	}
 	return nil
 }

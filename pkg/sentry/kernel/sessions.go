@@ -18,7 +18,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
-	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
 // SessionID is the public identifier.
@@ -264,7 +263,7 @@ func (pg *ProcessGroup) sendSignal(info *linux.SignalInfo, sender *Task) error {
 			forced := tg.signalForcedFrom(sender)
 			tg.signalHandlers.mu.Lock()
 			infoCopy := *info
-			if err := tg.leader.sendSignalTimerLocked(&infoCopy, true /*group*/, forced, nil, arch.FaultInfo{}); err != nil {
+			if err := tg.leader.sendSignalTimerLocked(&infoCopy, true /*group*/, forced, nil); err != nil {
 				lastErr = err
 			}
 			tg.signalHandlers.mu.Unlock()

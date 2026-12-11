@@ -17,20 +17,6 @@
 
 package pagetables
 
-// When walking page tables, get the address of the next boundary,
-// or the end address of the range if that comes earlier.
-// addrEnd calculates the end of the address range for the given size covering addr.
-// addrEnd is a power of two.
-//
-//go:nosplit
-func addrEnd(addr, end, size uintptr) uintptr {
-	next := (addr + size) &^ (size - 1)
-	if next < addr || next > end {
-		return end
-	}
-	return next
-}
-
 // walkPTEs iterates over the PTEs in the given range and calls the visitor for each one.
 // Clear entries are counted if the visitor does not require allocation.
 //
@@ -41,12 +27,11 @@ func addrEnd(addr, end, size uintptr) uintptr {
 //go:nosplit
 func (w *Walker) walkPTEs(entries *PTEs, start, end uintptr) (bool, uint16) {
 	var clearEntries uint16
-	for start < end {
+	for ; start < end; start = addrEnd(start, end, pteSize) {
 		pteIndex := uint16((start & pteMask) >> pteShift)
 		entry := &entries[pteIndex]
 		if !entry.Valid() && !w.visitor.requiresAlloc() {
 			clearEntries++
-			start += pteSize
 			continue
 		}
 
@@ -57,9 +42,6 @@ func (w *Walker) walkPTEs(entries *PTEs, start, end uintptr) (bool, uint16) {
 		if !entry.Valid() && !w.visitor.requiresAlloc() {
 			clearEntries++
 		}
-
-		// Note that the pte was changed.
-		start += pteSize
 	}
 	return true, clearEntries
 }
@@ -110,7 +92,7 @@ func (w *Walker) walkPMDs(pmdEntries *PTEs, start, end uintptr) (bool, uint16) {
 
 		} else if pmdEntry.IsSuper() {
 			// Does this page need to be split?
-			if w.visitor.requiresSplit() && (start&(pmdSize-1) != 0 || end < next(start, pmdSize)) {
+			if w.visitor.mutates() && (start&(pmdSize-1) != 0 || end-start < pmdSize) {
 				// Install the relevant entries.
 				pteEntries = w.pageTables.Allocator.NewPTEs()
 				for index := uint16(0); index < entriesPerPage; index++ {
@@ -145,7 +127,7 @@ func (w *Walker) walkPMDs(pmdEntries *PTEs, start, end uintptr) (bool, uint16) {
 		}
 
 		// Check if we no longer need this page.
-		if clearPTEntries == entriesPerPage {
+		if w.visitor.mutates() && clearPTEntries == entriesPerPage {
 			pmdEntry.Clear()
 			w.pageTables.Allocator.FreePTEs(pteEntries) // escapes: see above.
 			clearEntries++
@@ -204,7 +186,7 @@ func (w *Walker) walkPUDs(pudEntries *PTEs, start, end uintptr) (bool, uint16) {
 
 		} else if pudEntry.IsSuper() {
 			// Does this page need to be split?
-			if w.visitor.requiresSplit() && (start&(pudSize-1) != 0 || end < next(start, pudSize)) {
+			if w.visitor.mutates() && (start&(pudSize-1) != 0 || end-start < pudSize) {
 				// Install the relevant entries.
 				pmdEntries = w.pageTables.Allocator.NewPTEs() // escapes: see above.
 				for index := uint16(0); index < entriesPerPage; index++ {
@@ -240,7 +222,7 @@ func (w *Walker) walkPUDs(pudEntries *PTEs, start, end uintptr) (bool, uint16) {
 		}
 
 		// Check if we no longer need this page.
-		if clearPMDEntries == entriesPerPage {
+		if w.visitor.mutates() && clearPMDEntries == entriesPerPage {
 			pudEntry.Clear()
 			w.pageTables.Allocator.FreePTEs(pmdEntries) // escapes: see above.
 			clearEntries++
@@ -283,7 +265,7 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 			}
 
 			// Check if we no longer need this page table.
-			if clearPUDEntries == entriesPerPage {
+			if w.visitor.mutates() && clearPUDEntries == entriesPerPage {
 				pgdEntry.Clear()
 				w.pageTables.Allocator.FreePTEs(pudEntries) // escapes: see above.
 			}
@@ -327,7 +309,7 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 				if !ok {
 					return false
 				}
-				if clearPUDEntries == entriesPerPage {
+				if w.visitor.mutates() && clearPUDEntries == entriesPerPage {
 					p4dEntry.Clear()
 					w.pageTables.Allocator.FreePTEs(pudEntries) // escapes: see above.
 					clearP4DEntries++
@@ -337,7 +319,7 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 			}
 
 			// Check if we no longer need this page table.
-			if clearP4DEntries == entriesPerPage {
+			if w.visitor.mutates() && clearP4DEntries == entriesPerPage {
 				pgdEntry.Clear()
 				w.pageTables.Allocator.FreePTEs(p4dEntries) // escapes: see above.
 			}

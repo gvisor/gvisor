@@ -23,12 +23,11 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
 )
 
-// SignalContext64 is equivalent to struct sigcontext, the type passed as the
-// second argument to signal handlers set by signal(2).
+// SignalContext64 is the Linux ARM64 sigcontext prefix through the first
+// FPSIMD-sized portion of __reserved.
 //
 // +marshal
 type SignalContext64 struct {
@@ -37,8 +36,11 @@ type SignalContext64 struct {
 	Sp        uint64
 	Pc        uint64
 	Pstate    uint64
-	_pad      [8]byte       // __attribute__((__aligned__(16)))
-	Fpsimd64  FpsimdContext // size = 528
+	_         [8]byte
+	// Fpsimd64 is the first record of the reserved area at the
+	// uc_mcontext.__reserved offset that handlers and unwinders read
+	// with the system headers.
+	Fpsimd64 FpsimdContext // size = 528
 }
 
 // +marshal
@@ -58,7 +60,7 @@ type FpsimdContext struct {
 	Vregs [64]uint64 // actually [32]uint128
 }
 
-// UContext64 is equivalent to ucontext on arm64(arch/arm64/include/uapi/asm/ucontext.h).
+// UContext64 is the Linux ARM64 ucontext prefix ending at SignalContext64.
 //
 // +marshal
 type UContext64 struct {
@@ -68,8 +70,7 @@ type UContext64 struct {
 	Sigset linux.SignalSet
 	// glibc uses a 1024-bit sigset_t
 	_pad [120]byte // (1024 - 64) / 8 = 120
-	// sigcontext must be aligned to 16-byte
-	_pad2 [8]byte
+	_    [8]byte
 	// last for future expansion
 	MContext SignalContext64
 }
@@ -94,10 +95,8 @@ const (
 	// its place.
 	sigFrameTrailerSize = esrContextSize + 16
 
-	// sigFrameReservedSize is the size of the reserved area of a signal
-	// frame: the fpsimd record, which ends the ucontext, followed by the
-	// trailer.
-	sigFrameReservedSize = fpsimdContextSize + sigFrameTrailerSize
+	// sigFrameReservedSize is sizeof(sigcontext.__reserved) in the Linux ABI.
+	sigFrameReservedSize = 4096
 
 	// Offsets of FPSR, FPCR, and V0..V31 in fpu.State.
 	//
@@ -115,46 +114,11 @@ const (
 	// fpsimdBodySize is the size of the fpsimd record body: FPSR, FPCR, and
 	// V0 to V31.
 	fpsimdBodySize = fpsimdOffV + 32*16
-
-	// Fields of the ESR_EL1 value that Linux reports for a fault.
-	esrECShift   = 26
-	esrECIABTLow = 0x20 // Instruction abort from a lower exception level.
-	esrECDABTLow = 0x24 // Data abort from a lower exception level.
-	esrIL        = 1 << 25
-	esrWnR       = 1 << 6
-	esrDFSCTrans = 0x07 // Translation fault, level 3.
-	esrDFSCPerm  = 0x0f // Permission fault, level 3.
 )
 
-// faultESR returns the ESR_EL1 value for the fault described by fault, or
-// false when fault describes no fault or the signal is not a SIGSEGV or
-// SIGBUS. fault is bound to the exact signal being delivered (see FaultInfo),
-// so the ESR of one fault can neither leak into another signal's frame nor be
-// stolen by an intervening signal.
-func (c *Context64) faultESR(info *linux.SignalInfo, fault FaultInfo) (uint64, bool) {
-	if !fault.Access.Any() || (info.Signo != int32(linux.SIGSEGV) && info.Signo != int32(linux.SIGBUS)) {
-		return 0, false
-	}
-	esr := uint64(esrIL)
-	switch {
-	case fault.Access.Execute:
-		esr |= esrECIABTLow << esrECShift
-	case fault.Access.Write:
-		esr |= esrECDABTLow<<esrECShift | esrWnR
-	default:
-		esr |= esrECDABTLow << esrECShift
-	}
-	// A PROT_NONE page has no valid PTE, so like an unmapped page it reports
-	// a translation fault even though si_code is SEGV_ACCERR. Only a fault on
-	// a present page whose permissions deny the access reports a permission
-	// fault.
-	if fault.PermissionFault && info.Signo == int32(linux.SIGSEGV) {
-		esr |= esrDFSCPerm
-	} else {
-		esr |= esrDFSCTrans
-	}
-	return esr, true
-}
+// MissingInstructionTranslation does not apply the x86 non-present
+// instruction fetch resolution rule to ARM64.
+func (HardwareFault) MissingInstructionTranslation() bool { return false }
 
 // signalFrameTrailer returns the records after the fpsimd record: the ESR
 // record when esr is valid, then the end record. The trailer's zero value is
@@ -187,8 +151,8 @@ func (c *Context64) fpStateToSignalFrame(frame *FpsimdContext) {
 }
 
 // fpStateFromSignalFrame reads the floating point registers from the fpsimd
-// record of a signal frame into state. The caller has validated the record
-// with fpsimdRecordOffset; the check here only defends against a short state.
+// record of a signal frame into state. The caller has validated the FPSIMD
+// record; the check here only defends against a short state.
 // FPSR and FPCR are written as full slots so the padding bytes of the
 // canonical layout stay zero.
 func fpStateFromSignalFrame(state fpu.State, frame *FpsimdContext) {
@@ -203,7 +167,7 @@ func fpStateFromSignalFrame(state fpu.State, frame *FpsimdContext) {
 }
 
 // SignalSetup implements Context.SignalSetup.
-func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet, fault FaultInfo) error {
+func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet) error {
 	sp := st.Bottom
 
 	// Construct the UContext64 now since we need its size.
@@ -218,38 +182,45 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		},
 		Sigset: sigset,
 	}
-	if linux.Signal(info.Signo) == linux.SIGSEGV || linux.Signal(info.Signo) == linux.SIGBUS {
-		uc.MContext.FaultAddr = info.Addr()
-	}
+	uc.MContext.FaultAddr = c.fault.Address
 	c.fpStateToSignalFrame(&uc.MContext.Fpsimd64)
 
-	ucSize := uc.SizeBytes()
-	trailer := signalFrameTrailer(c.faultESR(info, fault))
+	trailer := signalFrameTrailer(c.fault.Syndrome, c.fault.Valid && c.fault.Syndrome != 0)
 
-	// frameSize = ucSize + trailer + sizeof(siginfo).
-	// sizeof(siginfo) == 128.
-	// R30 stores the restorer address.
-	frameSize := ucSize + len(trailer) + 128
-	frameBottom := (sp - hostarch.Addr(frameSize)) & ^hostarch.Addr(15)
-	sp = frameBottom + hostarch.Addr(frameSize)
-	st.Bottom = sp
+	const frameRecordSize = 16
 
-	// Prior to proceeding, figure out if the frame will exhaust the range
-	// for the signal stack. This is not allowed, and should immediately
-	// force signal delivery (reverting to the default handler).
-	if act.Flags&linux.SA_ONSTACK != 0 && alt.IsEnabled() && !alt.Contains(frameBottom) {
+	// Reserve the full ABI frame, including the unused reserved suffix.
+	frameSize := uc.SizeBytes() - fpsimdContextSize + sigFrameReservedSize + 128
+	if sp < hostarch.Addr(frameSize+frameRecordSize) {
 		return unix.EFAULT
 	}
+	frameEnd := (sp - frameRecordSize) &^ hostarch.Addr(15)
+	frameBottom := (frameEnd - hostarch.Addr(frameSize)) &^ hostarch.Addr(15)
+
+	onAltStack := sp >= hostarch.Addr(alt.Addr) && sp <= alt.Top()
+
+	// A handler's SP must stay above the altstack base so nested delivery
+	// recognizes the active stack instead of reusing its top.
+	if alt.IsEnabled() && (act.Flags&linux.SA_ONSTACK != 0 || onAltStack) && (!alt.Contains(frameBottom) || sp > alt.Top()) {
+		return unix.EFAULT
+	}
+
+	var frameRecord [frameRecordSize]byte
+	binary.LittleEndian.PutUint64(frameRecord[0:], c.Regs.Regs[29])
+	binary.LittleEndian.PutUint64(frameRecord[8:], c.Regs.Regs[30])
+	st.Bottom = frameEnd + frameRecordSize
+	if _, err := st.CopyOutBytes(StackBottomMagic, frameRecord[:]); err != nil {
+		return err
+	}
+
+	st.Bottom = frameBottom + hostarch.Addr(uc.SizeBytes()+len(trailer)+128)
 
 	// Adjust the code.
 	info.FixSignalCodeForUser()
 
-	// Set up the stack frame. The trailer sits between the ucontext and the
-	// siginfo, so it continues the reserved area of the ucontext.
-	if _, err := info.CopyOut(st, StackBottomMagic); err != nil {
-		return err
-	}
-	infoAddr := st.Bottom
+	// Set up the stack frame in Linux order: the siginfo at SP and the
+	// ucontext at SP+128, with the trailer continuing the reserved area
+	// after the ucontext.
 	if _, err := st.CopyOutBytes(StackBottomMagic, trailer[:]); err != nil {
 		return err
 	}
@@ -257,6 +228,10 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		return err
 	}
 	ucAddr := st.Bottom
+	if _, err := info.CopyOut(st, StackBottomMagic); err != nil {
+		return err
+	}
+	infoAddr := st.Bottom
 
 	// Set up registers.
 	c.Regs.Sp = uint64(st.Bottom)
@@ -264,10 +239,12 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 	c.Regs.Regs[0] = uint64(info.Signo)
 	c.Regs.Regs[1] = uint64(infoAddr)
 	c.Regs.Regs[2] = uint64(ucAddr)
+	c.Regs.Regs[29] = uint64(frameEnd)
 	c.Regs.Regs[30] = act.Restorer
 
-	// Save the thread's floating point state.
-	c.sigFPState = append(c.sigFPState, c.fpState)
+	// The frame itself carries the interrupted floating point state for
+	// sigreturn, so nothing is retained when a handler exits without
+	// sigreturn.
 	// Signal handler gets a clean floating point state.
 	c.fpState = fpu.NewState()
 	return nil
@@ -296,56 +273,68 @@ func (regs *Registers) validRegs() bool {
 	return false
 }
 
-// fpsimdRecordOffset parses the records of the reserved area of a signal
-// frame. Records may appear in any order inside the area; the walk ends at
-// the zero end record, which must have size 0. It returns the offset of the
-// single fpsimd record, or false on any malformed record.
-func fpsimdRecordOffset(reserved []byte) (int, bool) {
-	fpsimdOff := -1
-	seenESR := false
-	off := 0
-	for {
-		if len(reserved)-off < 8 {
-			return 0, false
+// readFPSIMDRecords reads only the populated records within the ABI bound.
+// st.Bottom starts just after the prefix already read into fpsimd.
+func readFPSIMDRecords(st *Stack, fpsimd *FpsimdContext) error {
+	start := st.Bottom - fpsimdContextSize
+	first := fpsimd.Head
+	var seenFPSIMD, seenESR bool
+	for off := 0; off <= sigFrameReservedSize-first.SizeBytes(); {
+		hdr := first
+		addr := start + hostarch.Addr(off)
+		if off != 0 {
+			st.Bottom = addr
+			if _, err := hdr.CopyIn(st, StackBottomMagic); err != nil {
+				return err
+			}
 		}
-		magic := binary.LittleEndian.Uint32(reserved[off:])
-		size := binary.LittleEndian.Uint32(reserved[off+4:])
-		switch magic {
+		if hdr.Size > uint32(sigFrameReservedSize-off) {
+			return unix.EFAULT
+		}
+		switch hdr.Magic {
 		case 0:
-			if size != 0 || fpsimdOff < 0 {
-				return 0, false
+			if hdr.Size != 0 || !seenFPSIMD {
+				return unix.EFAULT
 			}
-			return fpsimdOff, true
+			return nil
 		case fpsimdMagic:
-			if fpsimdOff >= 0 || size != fpsimdContextSize || len(reserved)-off < fpsimdContextSize {
-				return 0, false
+			if seenFPSIMD || hdr.Size != fpsimdContextSize {
+				return unix.EFAULT
 			}
-			fpsimdOff = off
+			seenFPSIMD = true
+			if off == 0 {
+				break
+			}
+			st.Bottom = addr
+			if _, err := fpsimd.CopyIn(st, StackBottomMagic); err != nil {
+				return err
+			}
 		case esrMagic:
-			if seenESR || size != esrContextSize || len(reserved)-off < esrContextSize {
-				return 0, false
+			if seenESR || hdr.Size != esrContextSize {
+				return unix.EFAULT
 			}
 			seenESR = true
 		default:
-			return 0, false
+			return unix.EFAULT
 		}
-		off += int(size)
+		off += int(hdr.Size)
 	}
+	return unix.EFAULT
 }
 
-// SignalRestore implements Context.SignalRestore. The frame is validated in full before the context changes: a rejected sigreturn returns EFAULT and leaves the registers, the floating point state, and the saved state stack untouched.
+// SignalRestore implements Context.SignalRestore. The frame is validated in
+// full before the context changes: a rejected sigreturn returns EFAULT and
+// leaves the registers and the floating point state untouched.
 func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet) (linux.SignalSet, linux.SignalStack, error) {
-	var uc UContext64
-	if _, err := uc.CopyIn(st, StackBottomMagic); err != nil {
-		return 0, linux.SignalStack{}, err
-	}
-	var reserved [sigFrameReservedSize]byte
-	uc.MContext.Fpsimd64.MarshalBytes(reserved[:fpsimdContextSize])
-	if _, err := st.CopyInBytes(StackBottomMagic, reserved[fpsimdContextSize:]); err != nil {
-		return 0, linux.SignalStack{}, err
+	if st.Bottom&15 != 0 {
+		return 0, linux.SignalStack{}, unix.EFAULT
 	}
 	var info linux.SignalInfo
 	if _, err := info.CopyIn(st, StackBottomMagic); err != nil {
+		return 0, linux.SignalStack{}, err
+	}
+	var uc UContext64
+	if _, err := uc.CopyIn(st, StackBottomMagic); err != nil {
 		return 0, linux.SignalStack{}, err
 	}
 
@@ -361,34 +350,15 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 	// The records of the reserved area are read from the frame bytes, so a
 	// handler may reorder them; validation happens before any register
 	// state is committed.
-	fpsimdOff, ok := fpsimdRecordOffset(reserved[:])
-	if !ok {
-		return 0, linux.SignalStack{}, unix.EFAULT
-	}
-	var fpsimd FpsimdContext
-	fpsimd.UnmarshalBytes(reserved[fpsimdOff:])
-
-	l := len(c.sigFPState)
-	if l == 0 {
-		// This might happen if sigreturn(2) calls are unbalanced with
-		// respect to signal handler entries. This is not expected so
-		// don't bother to do anything fancy with the floating point
-		// state.
-		log.Warningf("sigreturn unable to restore application fpstate")
-		return 0, linux.SignalStack{}, unix.EFAULT
+	if err := readFPSIMDRecords(st, &uc.MContext.Fpsimd64); err != nil {
+		return 0, linux.SignalStack{}, err
 	}
 
 	// Every check has passed; commit the context from here on.
 	c.Regs = regs
 	// Restore floating point state. The registers come from the frame, so a
 	// handler that edits the frame changes them after sigreturn.
-	fp := c.sigFPState[l-1]
-	fpStateFromSignalFrame(fp, &fpsimd)
-	c.fpState = fp
-	// NOTE(cl/133042258): State save requires that any slice
-	// elements from '[len:cap]' to be zero value.
-	c.sigFPState[l-1] = nil
-	c.sigFPState = c.sigFPState[0 : l-1]
+	fpStateFromSignalFrame(c.fpState, &uc.MContext.Fpsimd64)
 
 	return uc.Sigset, uc.Stack, nil
 }

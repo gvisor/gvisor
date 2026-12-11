@@ -555,6 +555,13 @@ type File interface {
 	FD() int
 }
 
+// WholeASMappingFile is implemented by backing files that require a single AddressSpace.MapFile call over the whole translated PMA range. Other files may be mapped in subranges.
+type WholeASMappingFile interface {
+	File
+
+	RequiresWholeASMapping()
+}
+
 // DefaultMemoryType implements File.MemoryType() for implementations of File
 // backed by ordinary system memory.
 type DefaultMemoryType struct{}

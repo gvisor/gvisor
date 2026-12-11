@@ -182,7 +182,7 @@ func ConfigureAddressSpace(taskSize uintptr) {
 // +stateify savable
 type Context64 struct {
 	State
-	sigFPState []fpu.State // fpstate to be restored on sigreturn.
+	fault HardwareFault // last user memory fault, reported in the signal frame.
 }
 
 // Arch implements Context.Arch.
@@ -190,21 +190,16 @@ func (c *Context64) Arch() Arch {
 	return ARM64
 }
 
-func (c *Context64) copySigFPState() []fpu.State {
-	var sigfps []fpu.State
-	for _, s := range c.sigFPState {
-		sigfps = append(sigfps, s.Fork())
-	}
-	return sigfps
-}
-
 // Fork returns an exact copy of this context.
 func (c *Context64) Fork() *Context64 {
 	return &Context64{
-		State:      c.State.Fork(),
-		sigFPState: c.copySigFPState(),
+		State: c.State.Fork(),
+		fault: c.fault,
 	}
 }
+
+// SetFaultInfo implements Context.SetFaultInfo.
+func (c *Context64) SetFaultInfo(fault HardwareFault) { c.fault = fault }
 
 // General purpose registers usage on Arm64:
 // R0...R7: parameter/result registers.

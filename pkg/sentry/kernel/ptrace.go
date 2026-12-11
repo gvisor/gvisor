@@ -22,7 +22,6 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
-	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -503,7 +502,6 @@ func (t *Task) ptraceTrapLocked(code int32) {
 		Signo: int32(linux.SIGTRAP),
 		Code:  code,
 	}
-	t.ptraceFault = arch.FaultInfo{}
 	t.ptraceSiginfo.SetPID(int32(t.tg.pidns.tids[t]))
 	t.ptraceSiginfo.SetUID(int32(t.Credentials().RealKUID.In(t.UserNamespace()).OrOverflow()))
 	if t.beginPtraceStopLocked() {
@@ -849,16 +847,14 @@ func (t *Task) forgetTracerLocked() {
 }
 
 // ptraceSignalLocked is called after signal dequeueing to check if t should
-// enter ptrace signal-delivery-stop. fault is the fault bound to info's queued
-// signal, if any; it is saved alongside ptraceSiginfo so the stop does not
-// drop the signal's fault description.
+// enter ptrace signal-delivery-stop.
 //
 // Preconditions:
 //   - The signal mutex must be locked.
 //   - The caller must be running on the task goroutine.
 //
 // +checklocks:t.tg.signalHandlers.mu
-func (t *Task) ptraceSignalLocked(info *linux.SignalInfo, fault arch.FaultInfo) bool {
+func (t *Task) ptraceSignalLocked(info *linux.SignalInfo) bool {
 	if linux.Signal(info.Signo) == linux.SIGKILL {
 		return false
 	}
@@ -882,7 +878,6 @@ func (t *Task) ptraceSignalLocked(info *linux.SignalInfo, fault arch.FaultInfo) 
 	}
 	t.ptraceCode = info.Signo
 	t.ptraceSiginfo = info
-	t.ptraceFault = fault
 	t.Debugf("Entering signal-delivery-stop for signal %d", info.Signo)
 	if t.beginPtraceStopLocked() {
 		tracer.signalStop(t, linux.CLD_TRAPPED, info.Signo)
@@ -1044,7 +1039,7 @@ func (t *Task) ptraceClone(kind ptraceCloneKind, child *Task, args *linux.CloneA
 			} else {
 				child.pendingSignals.enqueue(&linux.SignalInfo{
 					Signo: int32(linux.SIGSTOP),
-				}, nil, arch.FaultInfo{})
+				}, nil)
 			}
 			// The child will self-interrupt() when its task goroutine starts
 			// running, so we don't have to.
@@ -1511,10 +1506,6 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 		defer t.tg.pidns.owner.mu.RUnlock()
 		if target.ptraceSiginfo == nil {
 			return linuxerr.EINVAL
-		}
-		// The fault is bound to the signal number it was queued with, so a replacement signal must not carry it.
-		if info.Signo != target.ptraceSiginfo.Signo {
-			target.ptraceFault = arch.FaultInfo{}
 		}
 		target.ptraceSiginfo = &info
 		return nil
