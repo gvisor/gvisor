@@ -87,7 +87,7 @@ func (s *Stack) ipv4DeviceConfigRLocked(name string) *ipv4DeviceConfig {
 }
 
 // SourceAddressValid applies IPv4 reverse-path filtering after prerouting.
-func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, mark uint32, transport tcpip.TransportProtocolNumber) bool {
+func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, flow RouteFlow, transport tcpip.TransportProtocolNumber) bool {
 	if !s.reversePathConfigured.Load() {
 		return true
 	}
@@ -111,11 +111,11 @@ func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, mark 
 			(header.IsV4LinkLocalMulticastAddress(dst) || transport == header.IGMPProtocolNumber))
 	}
 	if !useMark {
-		mark = 0
+		flow.Mark = 0
 	}
 	rpMode := ReversePathStrict
 	if mode == 2 {
 		rpMode = ReversePathLoose
 	}
-	return s.ReversePathValid(nicID, src, dst, mark, header.IPv4ProtocolNumber, rpMode, false /* acceptLocal */)
+	return s.ReversePathValid(nicID, src, dst, flow, header.IPv4ProtocolNumber, rpMode, false /* acceptLocal */)
 }

@@ -708,12 +708,12 @@ const (
 // ReversePathValid reports whether a packet that arrived on inNIC with the
 // source address src and the destination address dst has a valid source, as
 // the xt_rpfilter match and fib_validate_source() of Linux decide it. It looks
-// up the route to src with the rules and the mark. It fails when no route
-// matches, when a reject route or rule matches, or, in the strict mode, when
+// up the reverse route with the flow's mark and TOS. It fails when no route
+// matches, when a reject route or rule matches, or, in strict mode, when
 // the route leaves through another interface. A source address of the host is
 // valid only when acceptLocal is set. A link-local IPv6 source is valid only
 // for its own interface.
-func (s *Stack) ReversePathValid(inNIC tcpip.NICID, src, dst netip.Addr, mark uint32, proto tcpip.NetworkProtocolNumber, mode ReversePathMode, acceptLocal bool) bool {
+func (s *Stack) ReversePathValid(inNIC tcpip.NICID, src, dst netip.Addr, flow RouteFlow, proto tcpip.NetworkProtocolNumber, mode ReversePathMode, acceptLocal bool) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, n := range s.nics {
@@ -730,7 +730,7 @@ func (s *Stack) ReversePathValid(inNIC tcpip.NICID, src, dst netip.Addr, mark ui
 	if !header.IsV4MulticastAddress(dst) && !header.IsV6MulticastAddress(dst) && dst != header.IPv4Broadcast {
 		from = dst
 	}
-	l := newRouteLookup(RouteFlow{Mark: mark}, 0, from, src, proto)
+	l := newRouteLookup(RouteFlow{Mark: flow.Mark, TOS: flow.TOS}, 0, from, src, proto)
 	linkLocal := header.IsV6LinkLocalUnicastAddress(src)
 	for route := range s.fibRoutes(&l) {
 		if nic, ok := s.nics[route.NIC]; !ok || !nic.Enabled() { // +checklocksforce: the loop body runs with s.mu held

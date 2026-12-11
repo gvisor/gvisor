@@ -1013,7 +1013,8 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	// CheckPrerouting can modify the backing storage of the packet, so refresh
 	// the header.
 	h = header.IPv4(pkt.NetworkHeader().Slice())
-	if !e.nic.IsLoopback() && !e.protocol.stack.SourceAddressValid(e.nic.ID(), h.SourceAddress(), h.DestinationAddress(), pkt.Mark, h.TransportProtocol()) {
+	tos, _ := h.TOS()
+	if !e.nic.IsLoopback() && !e.protocol.stack.SourceAddressValid(e.nic.ID(), h.SourceAddress(), h.DestinationAddress(), stack.RouteFlow{Mark: pkt.Mark, TOS: tos}, h.TransportProtocol()) {
 		stats.InvalidSourceAddressesReceived.Increment()
 		return
 	}
