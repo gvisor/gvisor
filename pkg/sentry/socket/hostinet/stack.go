@@ -283,8 +283,10 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 		return syserr.ErrNoDevice
 	}
 
-	flags := msg.Header().Flags
-	if flags&(linux.NLM_F_EXCL|linux.NLM_F_REPLACE) != 0 {
+	// NLM_F_EXCL and NLM_F_REPLACE only apply to RTM_NEWLINK; Linux's
+	// rtnl_setlink ignores them.
+	hdr := msg.Header()
+	if hdr.Type != linux.RTM_SETLINK && hdr.Flags&(linux.NLM_F_EXCL|linux.NLM_F_REPLACE) != 0 {
 		return syserr.ErrExists
 	}
 
