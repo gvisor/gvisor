@@ -347,9 +347,22 @@ type RouteFlow struct {
 	// InputNIC is the NIC where a forwarded packet arrived. It is 0 for a
 	// packet that a local socket sends.
 	InputNIC tcpip.NICID
+	// BoundNIC is the socket's SO_BINDTODEVICE output constraint. Unlike
+	// a source NIC it cannot be overridden by forwarding.
+	BoundNIC tcpip.NICID
 	// Source is the source address of a forwarded packet. A rule that matches
 	// the source address uses it when the lookup has no local address.
 	Source netip.Addr
+}
+
+func (f RouteFlow) outputNIC(id tcpip.NICID) (tcpip.NICID, tcpip.Error) {
+	if f.BoundNIC == 0 {
+		return id, nil
+	}
+	if id != 0 && id != f.BoundNIC {
+		return 0, &tcpip.ErrHostUnreachable{}
+	}
+	return f.BoundNIC, nil
 }
 
 // routeLookup is the state of one lookup through the rules.
@@ -498,6 +511,9 @@ func (s *Stack) walkTable(table uint32, suppress int32, l *routeLookup, yield fu
 			}
 			l.err = rejectError(t)
 			return false
+		}
+		if l.flow.BoundNIC != 0 && route.NIC != l.flow.BoundNIC {
+			continue
 		}
 		if suppress >= 0 && int32(route.Destination.Bits()) <= suppress {
 			return true
@@ -684,6 +700,10 @@ func (s *Stack) LookupRoute(flow RouteFlow, outputNIC tcpip.NICID, src, dst neti
 
 // +checklocksread:s.mu
 func (s *Stack) lookupRouteRLocked(flow RouteFlow, outputNIC tcpip.NICID, src, dst netip.Addr, proto tcpip.NetworkProtocolNumber) (tcpip.Route, tcpip.Error) {
+	outputNIC, err := flow.outputNIC(outputNIC)
+	if err != nil {
+		return tcpip.Route{}, err
+	}
 	s.routeMu.RLock()
 	defer s.routeMu.RUnlock()
 
