@@ -25,6 +25,12 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 )
 
+//go:norace
+//go:nosplit
+func cloneStubWithPidfd(flags uintptr, pidfd *int32) (uintptr, unix.Errno) {
+	return hostsyscall.RawSyscall(unix.SYS_CLONE, flags|linux.CLONE_PIDFD, 0, uintptr(unsafe.Pointer(pidfd)))
+}
+
 // unmaskAllSignals unmasks all signals on the current thread.
 //
 // It is called in a child process after fork(), so the race instrumentation
@@ -48,10 +54,4 @@ func dropAllCapsInChild() unix.Errno {
 	header := linux.CapUserHeader{Version: linux.LINUX_CAPABILITY_VERSION_3}
 	var data [2]linux.CapUserData
 	return hostsyscall.RawSyscallErrno(unix.SYS_CAPSET, uintptr(unsafe.Pointer(&header)), uintptr(unsafe.Pointer(&data[0])), 0)
-}
-
-//go:norace
-//go:nosplit
-func cloneStubWithPidfd(flags uintptr, pidfd *int32) (uintptr, unix.Errno) {
-	return hostsyscall.RawSyscall(unix.SYS_CLONE, flags|linux.CLONE_PIDFD, 0, uintptr(unsafe.Pointer(pidfd)))
 }

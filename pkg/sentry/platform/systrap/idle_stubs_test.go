@@ -26,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -79,9 +81,16 @@ func drainIdleStubs() {
 // the test process did not reap counts as a child.
 func childPIDs(t testing.TB) map[int]struct{} {
 	t.Helper()
-	files, err := filepath.Glob("/proc/self/task/*/children")
+	return childPIDsOf(t, os.Getpid())
+}
+
+// childPIDsOf returns the child processes of the process pid. A zombie that
+// its parent did not reap counts as a child.
+func childPIDsOf(t testing.TB, parent int) map[int]struct{} {
+	t.Helper()
+	files, err := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/children", parent))
 	if err != nil {
-		t.Fatalf("glob /proc/self/task/*/children: %v", err)
+		t.Fatalf("glob /proc/%d/task/*/children: %v", parent, err)
 	}
 	pids := make(map[int]struct{})
 	if len(files) > 0 {
@@ -104,7 +113,6 @@ func childPIDs(t testing.TB) map[int]struct{} {
 		return pids
 	}
 
-	selfPID := os.Getpid()
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		t.Fatalf("read /proc: %v", err)
@@ -114,7 +122,7 @@ func childPIDs(t testing.TB) map[int]struct{} {
 			continue
 		}
 		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid == selfPID {
+		if err != nil || pid == parent {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
@@ -130,7 +138,7 @@ func childPIDs(t testing.TB) map[int]struct{} {
 			continue
 		}
 		ppid, err := strconv.Atoi(fields[1])
-		if err == nil && ppid == selfPID {
+		if err == nil && ppid == parent {
 			pids[pid] = struct{}{}
 		}
 	}
@@ -722,4 +730,225 @@ func TestDefaultIdleBoundLimitsStubsToLivePlusBound(t *testing.T) {
 	atMost("second round, all live", len(set.spaces))
 	set.release(set.spaces...)
 	atMost("second round, all released", 0)
+}
+
+// exhaustFDs fills the descriptor table of the test process, so that a call
+// that needs a new descriptor fails with EMFILE. The returned function
+// restores the table; it also runs when the test ends.
+func exhaustFDs(t *testing.T) (restore func()) {
+	t.Helper()
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err != nil {
+		t.Fatalf("getrlimit(RLIMIT_NOFILE): %v", err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+	var limit uint64 = 64
+	for _, entry := range entries {
+		if fd, err := strconv.Atoi(entry.Name()); err == nil && limit < uint64(fd)+32 {
+			limit = uint64(fd) + 32
+		}
+	}
+	limit = min(limit, rl.Max)
+
+	var fillers []int
+	restored := false
+	restore = func() {
+		if restored {
+			return
+		}
+		restored = true
+		for _, fd := range fillers {
+			_ = unix.Close(fd)
+		}
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &rl); err != nil {
+			t.Errorf("restore RLIMIT_NOFILE: %v", err)
+		}
+	}
+	t.Cleanup(restore)
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: limit, Max: rl.Max}); err != nil {
+		t.Fatalf("lower RLIMIT_NOFILE to %d: %v", limit, err)
+	}
+	for {
+		fd, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if err != unix.EMFILE {
+				t.Fatalf("fill the descriptor table: %v", err)
+			}
+			break
+		}
+		fillers = append(fillers, fd)
+	}
+	return restore
+}
+
+// TestWorkerPinFailureKeepsAddressSpace verifies that a worker that cannot
+// get a pidfd is parked instead of killing its address space, and that
+// teardown retires the parked worker after the leader.
+func TestWorkerPinFailureKeepsAddressSpace(t *testing.T) {
+	p := requirePlatform(t)
+	useIdleLimit(t, 0)
+	// Baselines precede the address space: release destroys it and its
+	// descriptors, so the counts must return to these.
+	kids := countChildren(t)
+	fds := openFDs(t)
+	set := useAddressSpaces(t, p, 1)
+	sp := set.spaces[0]
+	retire := func() {
+		if set.released[sp] {
+			return
+		}
+		set.released[sp] = true
+		sp.DecRef(func() { <-sp.destroyIdle() })
+	}
+	t.Cleanup(retire)
+	leader := sp.syscallThread.thread
+	children := childPIDsOf(t, int(leader.tid))
+
+	restoreFDs := exhaustFDs(t)
+	err := sp.createSysmsgThread()
+	restoreFDs()
+	if !errors.Is(err, unix.EMFILE) {
+		t.Fatalf("createSysmsgThread with no descriptor left = %v, want %v", err, unix.EMFILE)
+	}
+	if sp.dead.Load() {
+		t.Fatal("a worker that could not get a pidfd killed its address space")
+	}
+	// The failed worker is parked: one new child of the leader that never
+	// ran and never exits while the leader lives.
+	after := childPIDsOf(t, int(leader.tid))
+	var parked []int
+	for pid := range after {
+		if _, ok := children[pid]; !ok {
+			parked = append(parked, pid)
+		}
+	}
+	if len(parked) != 1 {
+		t.Fatalf("children left behind by the failed worker: %v, want one parked worker", parked)
+	}
+	for _, pid := range parked {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			t.Fatalf("parked worker %d is gone: %v", pid, err)
+		}
+		i := strings.LastIndexByte(string(b), ')')
+		if i < 0 {
+			t.Fatalf("cannot parse state of parked worker %d: %q", pid, string(b))
+		}
+		fields := strings.Fields(string(b[i+1:]))
+		if len(fields) == 0 || fields[0] != "t" {
+			t.Fatalf("parked worker %d is not in its original trace stop: %q", pid, string(b))
+		}
+	}
+	if err := mapAndUnmapPage(p, sp); err != nil {
+		t.Fatalf("address space stopped serving mappings after a failed worker creation: %v", err)
+	}
+	sp.sysmsgThreadsMu.RLock()
+	spareStack := len(sp.sysmsgThreads) < maxSysmsgThreads
+	sp.sysmsgThreadsMu.RUnlock()
+	if spareStack {
+		if err := sp.createSysmsgThread(); err != nil {
+			t.Fatalf("createSysmsgThread after descriptors were freed: %v", err)
+		}
+	}
+	// Join retirement before inspecting the worker and descriptor table.
+	retire()
+	for _, pid := range parked {
+		requireHostProcessExited(t, pid)
+	}
+	if got := countChildren(t); got != kids {
+		t.Fatalf("child processes after release = %d, want %d", got, kids)
+	}
+	if got := openFDs(t); got != fds {
+		t.Fatalf("open descriptors after release = %d, want %d", got, fds)
+	}
+}
+
+// TestWorkerSetupTimeoutKeepsAddressSpace verifies that a tracer that does
+// not finish a worker request in time fails the request without killing the
+// address space, and that a worker it finishes later stays counted.
+func TestWorkerSetupTimeoutKeepsAddressSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		lateResult error
+	}{
+		{name: "worker fails after the timeout", lateResult: errors.New("test-induced worker failure")},
+		{name: "worker completes after the timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := requirePlatform(t)
+			// Futex startup leaves a worker slot even on one-worker hosts.
+			sp, err := newUnpublishedSubprocess(t.Context(), globalPool.source.createStub, p.memoryFile, false, false)
+			if err != nil {
+				t.Fatalf("cannot create stub without an initial worker: %v", err)
+			}
+			// Reserve capacity as kickSysmsgThread does.
+			sp.kickSysmsgMu.Lock()
+			initialWorkers := sp.numSysmsgThreads
+			sp.numSysmsgThreads++
+			sp.kickSysmsgMu.Unlock()
+			wantWorkers := initialWorkers + 1
+			if tc.lateResult != nil {
+				wantWorkers = initialWorkers
+			}
+
+			accepted := make(chan struct{})
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			failSysmsgThreadBeforeHandoff = func() error {
+				close(accepted)
+				<-release
+				return tc.lateResult
+			}
+			t.Cleanup(func() {
+				unblock()
+				sp.destroyStub()
+				failSysmsgThreadBeforeHandoff = nil
+			})
+
+			err = sp.withAliveRLock(func() error {
+				return sp.requestSysmsgWorker(250*time.Millisecond, true)
+			})
+			if !errors.Is(err, errWorkerSetupTimeout) {
+				t.Fatalf("worker request while its tracer is stalled = %v, want %v", err, errWorkerSetupTimeout)
+			}
+			select {
+			case <-accepted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the tracer did not reach the worker setup")
+			}
+			if sp.dead.Load() {
+				t.Fatal("a stalled worker creation killed its address space")
+			}
+
+			sp.kickSysmsgMu.Lock()
+			got := sp.numSysmsgThreads
+			sp.kickSysmsgMu.Unlock()
+			if got != initialWorkers+1 {
+				t.Fatalf("workers counted while the accepted request is pending = %d, want %d", got, initialWorkers+1)
+			}
+
+			unblock()
+			waitForRequestHandler(sp)
+			if err := mapAndUnmapPage(p, sp); err != nil {
+				t.Fatalf("address space stopped serving mappings after a stalled worker creation: %v", err)
+			}
+			// The tracer settled the reservation before replying, so the
+			// count is final once the handler is done.
+			sp.kickSysmsgMu.Lock()
+			got = sp.numSysmsgThreads
+			sp.kickSysmsgMu.Unlock()
+			if got != wantWorkers {
+				t.Fatalf("workers counted after the request = %d, want %d", got, wantWorkers)
+			}
+			sp.sysmsgThreadsMu.RLock()
+			active := len(sp.sysmsgThreads)
+			sp.sysmsgThreadsMu.RUnlock()
+			if active != wantWorkers {
+				t.Fatalf("workers published after the request = %d, want %d", active, wantWorkers)
+			}
+		})
+	}
 }

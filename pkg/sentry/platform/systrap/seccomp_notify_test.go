@@ -131,26 +131,39 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 		t.Errorf("memory file FD %d after the rejected ownSeccompNotifyFD call and closeSeccompNotifyFD: got error %v, want nil", memFD, err)
 	}
 
-	// The first owner is the syscall thread of a dead subprocess.
-	// Its thread ID refers to nothing, so `release` reaps nothing.
-	dead := &subprocess{syscallThread: &syscallThread{
-		thread:        &thread{tgid: 1 << 30, tid: 1 << 30},
-		seccompNotify: atomicbitops.FromInt32(-1),
-	}}
+	// The first owner is the syscall thread of a dead subprocess. After
+	// transfer, the dead subprocess's retirement owns the first listener
+	// and the pinned stand-in leader.
+	cmd, err := startStuckChild()
+	if err != nil {
+		t.Fatalf("cannot start the stand-in stub process: %v", err)
+	}
+	leader := &thread{tgid: int32(cmd.Process.Pid), tid: int32(cmd.Process.Pid)}
+	transferred := false
+	t.Cleanup(func() {
+		if !transferred {
+			leader.closePidfd()
+			stopChild(cmd)
+		} else {
+			// The stand-in has already been reaped by the joined stub
+			// retirement; never signal it through cmd.
+			if err := cmd.Process.Release(); err != nil {
+				t.Errorf("cannot release the stand-in stub process: %v", err)
+			}
+		}
+	})
+	if err := leader.pin(); err != nil {
+		t.Fatalf("cannot pin the stand-in stub process: %v", err)
+	}
+	dead := &subprocess{
+		requests: make(chan any),
+		syscallThread: &syscallThread{
+			thread:        leader,
+			seccompNotify: atomicbitops.FromInt32(-1),
+		},
+	}
 	dead.dead.Store(true)
 	first := &dead.syscallThread.seccompNotify
-	// The second owner is a syscall thread that `destroy` can clean up.
-	fr, err := s.memoryFile.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
-	if err != nil {
-		t.Fatalf("cannot allocate a syscall message: %v", err)
-	}
-	second := syscallThread{
-		subproc:       &subprocess{memoryFile: s.memoryFile},
-		thread:        &thread{},
-		stackRange:    fr,
-		seccompNotify: atomicbitops.FromInt32(-1),
-	}
-
 	// A duplicate of the listener has no owner.
 	dup, err := unix.FcntlInt(owned, unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
@@ -162,17 +175,36 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 		t.Fatalf("ownSeccompNotifyFD(%d) failed: %v", dup, err)
 	}
 	first.Store(fd)
-	dead.release()
+	go dead.runPtraceRequests()
+	transferred = true
+	<-dead.destroyIdle()
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != unix.EBADF {
-		t.Errorf("FD %d after release of the first owner: got error %v, want %v", dup, err, unix.EBADF)
+		t.Errorf("FD %d after retirement of the first owner: got error %v, want %v", dup, err, unix.EBADF)
 	}
 	if got := first.Load(); got != -1 {
-		t.Errorf("first owner of FD %d after release = %d, want -1", dup, got)
+		t.Errorf("first owner of FD %d after retirement = %d, want -1", dup, got)
 	}
 
-	// The FD number is in use again, with the second owner. The second
-	// release of the first owner doesn't close the FD and doesn't remove
-	// the second owner.
+	// The second owner is a syscall thread that `destroy` can clean up.
+	fr, err := s.memoryFile.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("cannot allocate a syscall message: %v", err)
+	}
+	second := syscallThread{
+		subproc:       &subprocess{memoryFile: s.memoryFile},
+		thread:        &thread{},
+		stackRange:    fr,
+		seccompNotify: atomicbitops.FromInt32(-1),
+	}
+	secondDestroyed := false
+	t.Cleanup(func() {
+		if !secondDestroyed {
+			second.destroy()
+		}
+	})
+
+	// Once the FD number belongs to the second owner, repeating the first
+	// listener close must not close it or remove its new owner.
 	reused, err := unix.FcntlInt(owned, unix.F_DUPFD_CLOEXEC, dup)
 	if err != nil {
 		t.Fatalf("cannot reuse FD %d: %v", dup, err)
@@ -184,19 +216,20 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 	fd, err = ownSeccompNotifyFD(uintptr(dup))
 	if err != nil {
 		_ = unix.Close(dup)
-		t.Fatalf("ownSeccompNotifyFD(%d) failed after release of the first owner: %v", dup, err)
+		t.Fatalf("ownSeccompNotifyFD(%d) failed after retirement of the first owner: %v", dup, err)
 	}
 	second.seccompNotify.Store(fd)
-	dead.release()
+	closeSeccompNotifyFD(&dead.syscallThread.seccompNotify)
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != nil {
-		t.Errorf("FD %d after a second release of the first owner: got error %v, want nil", dup, err)
+		t.Errorf("FD %d after a second close by the first owner: got error %v, want nil", dup, err)
 	}
 	if fd, err := ownSeccompNotifyFD(uintptr(dup)); err == nil {
-		t.Errorf("ownSeccompNotifyFD(%d) = %d after a second release of the first owner, want error", dup, fd)
+		t.Errorf("ownSeccompNotifyFD(%d) = %d after a second close by the first owner, want error", dup, fd)
 	}
 
 	// `destroy` closes the listener of the syscall thread.
 	second.destroy()
+	secondDestroyed = true
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != unix.EBADF {
 		t.Errorf("FD %d after destroy of the second owner: got error %v, want %v", dup, err, unix.EBADF)
 	}

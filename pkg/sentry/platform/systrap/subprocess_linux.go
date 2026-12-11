@@ -69,9 +69,9 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	var (
 		pid   uintptr
 		ppid  uintptr
-		pidfd int32
 		errno unix.Errno
 	)
+	var pidfd int32
 
 	// Remember the current ppid for the pdeathsig race.
 	ppid, _ = hostsyscall.RawSyscall(unix.SYS_GETPID, 0, 0, 0)

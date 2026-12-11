@@ -267,6 +267,82 @@ func TestWithAliveRLockDeadSubprocess(t *testing.T) {
 	}
 }
 
+// TestKillWakesContextsUnderAliveMu verifies that kill() marks the subprocess
+// dead and wakes its contexts only while holding aliveMu for reading. Teardown
+// takes aliveMu for writing before it unmaps the context slots.
+func TestKillWakesContextsUnderAliveMu(t *testing.T) {
+	const regionLen = sysmsg.AllocatedSizeofThreadContextStruct * (maxGuestContexts + 1)
+	addr, errno := hostsyscall.RawSyscall6(
+		unix.SYS_MMAP,
+		0,
+		regionLen,
+		unix.PROT_READ|unix.PROT_WRITE,
+		unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
+		0, 0)
+	if errno != 0 {
+		t.Fatalf("mmap failed: %v", errno)
+	}
+	var killed chan struct{}
+	defer func() {
+		if killed != nil {
+			select {
+			case <-killed:
+			default:
+				// A failed assertion must not unmap slots still in use.
+				go func() {
+					<-killed
+					unmapFromSentry(addr, regionLen)
+				}()
+				return
+			}
+		}
+		unmapFromSentry(addr, regionLen)
+	}()
+
+	s := &subprocess{threadContextRegion: addr}
+	slot := s.getThreadContextFromID(0)
+	if got := slot.State.Get(); got != sysmsg.ContextStateNone {
+		t.Fatalf("context slot state before kill() = %v, want %v", got, sysmsg.ContextStateNone)
+	}
+
+	// Teardown holds aliveMu for writing.
+	s.aliveMu.Lock()
+	killed = make(chan struct{})
+	go func() {
+		defer close(killed)
+		s.kill()
+	}()
+	finishedEarly := false
+	select {
+	case <-killed:
+		finishedEarly = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	dead, state := s.dead.Load(), slot.State.Get()
+	s.aliveMu.Unlock()
+	if finishedEarly {
+		t.Fatal("kill() finished while teardown held aliveMu for writing")
+	}
+	if dead {
+		t.Fatal("kill() marked the subprocess dead while teardown held aliveMu for writing")
+	}
+	if state != sysmsg.ContextStateNone {
+		t.Fatalf("kill() woke a context slot while teardown held aliveMu for writing: state %v, want %v", state, sysmsg.ContextStateNone)
+	}
+
+	select {
+	case <-killed:
+	case <-time.After(stubExitTimeout):
+		t.Fatal("kill() did not finish after teardown released aliveMu")
+	}
+	if !s.dead.Load() {
+		t.Fatal("kill() did not mark the subprocess dead")
+	}
+	if got := slot.State.Get(); got != sysmsg.ContextStateUnexpectedDeath {
+		t.Fatalf("context slot state after kill() = %v, want %v", got, sysmsg.ContextStateUnexpectedDeath)
+	}
+}
+
 func TestSyscallDeadSubprocess(t *testing.T) {
 	s := &subprocess{}
 	s.dead.Store(true)
@@ -455,7 +531,7 @@ func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
 	if err := s.createSysmsgThread(); !errors.Is(err, errDeadSubprocess) {
 		t.Fatalf("createSysmsgThread got error %v, want %v", err, errDeadSubprocess)
 	}
-	req := requestThread{done: make(chan error, 1)}
+	req := &requestThread{done: make(chan error, 1)}
 	s.handlePtraceSyscallRequest(req)
 	if !errors.Is(<-req.done, errDeadSubprocess) {
 		t.Fatalf("handlePtraceSyscallRequest did not return %v when subprocess is dead", errDeadSubprocess)

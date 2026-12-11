@@ -16,6 +16,7 @@ package systrap
 
 import (
 	"fmt"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -170,6 +171,11 @@ func (t *thread) destroyTraced() {
 func (t *thread) retireAmbiguousClone() {
 	t.terminateTraced()
 	t.awaitPinnedExit()
+	// The group wait below cannot advance the already-consumed stops of
+	// retained failed workers, so retire them on their original tracer first.
+	if t.owner != nil {
+		t.owner.retireFailedSysmsgWorkers()
+	}
 
 	// The source created its own session before bootstrapping. Its stubs
 	// inherit that process group. __WCLONE excludes detached SIGCHLD
@@ -200,18 +206,22 @@ func (t *thread) retireAmbiguousClone() {
 
 func (s *subprocess) retainFailedSysmsgWorker(t *thread, stackRange memmap.FileRange) {
 	s.failedSysmsgMu.Lock()
+	if !s.failedSysmsgTraceHeld {
+		runtime.LockOSThread()
+		s.failedSysmsgTraceHeld = true
+	}
 	s.failedSysmsgThreads = append(s.failedSysmsgThreads, failedSysmsgThread{thread: t, stackRange: stackRange})
 	s.failedSysmsgMu.Unlock()
 	s.kickSysmsgMu.Lock()
 	s.numFailedSysmsgWorkers++
 	s.kickSysmsgMu.Unlock()
-	t.releaseFailedTrace()
 }
 
 // destroyIdle destroys an unpublished or unreferenced stub. It must not be
 // called on the source.
 // After the foreground deadline, the same worker still owns cleanup.
-func (s *subprocess) destroyIdle() {
+// The returned channel closes after all retirement cleanup completes.
+func (s *subprocess) destroyIdle() <-chan struct{} {
 	if s == globalPool.source {
 		panic("systrap: destroyIdle called on the source stub")
 	}
@@ -228,6 +238,7 @@ func (s *subprocess) destroyIdle() {
 	case <-timer.C:
 		s.syscallThread.thread.Warningf("stub cleanup is still waiting for its participants")
 	}
+	return done
 }
 
 func (s *subprocess) destroyStub() {
@@ -240,28 +251,33 @@ func (s *subprocess) destroyStub() {
 	s.requests <- stop
 	<-stop.done
 
-	leader := s.syscallThread.thread
-	leader.killPinned()
-	leader.awaitPinnedExit()
 	// Workers use SIGKILL as the exit signal. Never kill one while its
 	// leader lives, and never rely on PDEATHSIG for an incomplete clone.
 	s.sysmsgThreadsMu.RLock()
-	s.failedSysmsgMu.Lock()
 	for _, t := range s.sysmsgThreads {
 		t.thread.killPinned()
-	}
-	for _, f := range s.failedSysmsgThreads {
-		f.thread.killPinned()
 	}
 	for _, t := range s.sysmsgThreads {
 		t.thread.awaitPinnedExit()
 	}
-	for _, f := range s.failedSysmsgThreads {
-		f.thread.awaitPinnedExit()
-	}
-	s.failedSysmsgMu.Unlock()
 	s.sysmsgThreadsMu.RUnlock()
 	s.freeStubMappings()
+}
+
+// retireFailedSysmsgWorkers runs on the original tracer after the leader exits.
+func (s *subprocess) retireFailedSysmsgWorkers() {
+	s.failedSysmsgMu.Lock()
+	if !s.failedSysmsgTraceHeld {
+		s.failedSysmsgMu.Unlock()
+		return
+	}
+	failed := s.failedSysmsgThreads
+	s.failedSysmsgTraceHeld = false
+	s.failedSysmsgMu.Unlock()
+	defer runtime.UnlockOSThread()
+	for _, f := range failed {
+		f.thread.terminateTraced()
+	}
 }
 
 // awaitPinnedExit retains the pidfd until exit is confirmed.
