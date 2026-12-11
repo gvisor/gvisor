@@ -36,10 +36,14 @@ go_test(
     embed = [":route"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/buffer",
         "//pkg/marshal/primitive",
         "//pkg/sentry/inet",
         "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/netstack",
         "//pkg/syserr",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/link/loopback",
+        "//pkg/tcpip/stack",
     ],
 )
