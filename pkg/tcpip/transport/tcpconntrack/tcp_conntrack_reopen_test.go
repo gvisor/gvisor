@@ -283,6 +283,18 @@ func TestResetCloseHistoryRules(t *testing.T) {
 	if tcb2.ReopensOnSYN(false /* replyDir */) {
 		t.Error("ReopensOnSYN(original) = true after a responder reset, want false")
 	}
+	for _, flags := range []header.TCPFlags{
+		header.TCPFlagSyn | header.TCPFlagRst,
+		header.TCPFlagFin | header.TCPFlagRst | header.TCPFlagAck,
+	} {
+		tcp.Encode(&header.TCPFields{
+			SeqNum: 1001 + 10000000, DataOffset: header.TCPMinimumSize, Flags: flags,
+		})
+		tcb2.UpdateStateOriginal(tcp, 0)
+		if tcb2.ReopensOnSYN(false) {
+			t.Errorf("invalid flags %#x replaced the responder reset", uint8(flags))
+		}
+	}
 	tcp.Encode(&header.TCPFields{
 		SeqNum:     1001 + 2*30000,
 		AckNum:     0,

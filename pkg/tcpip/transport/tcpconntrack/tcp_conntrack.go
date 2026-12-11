@@ -163,11 +163,27 @@ func (t *TCB) answersIgnoredSYN(tcp header.TCP) bool {
 		seqnum.Value(tcp.AckNumber()) == t.ignoredSyn.iss.Add(t.ignoredSyn.length)
 }
 
+// validControlFlags follows Linux conntrack's tcp_valid_flags. PSH, ECE
+// and CWR do not participate in the check.
+func validControlFlags(flags header.TCPFlags) bool {
+	const (
+		syn = header.TCPFlagSyn
+		rst = header.TCPFlagRst
+		fin = header.TCPFlagFin
+		ack = header.TCPFlagAck
+		urg = header.TCPFlagUrg
+	)
+	switch flags & (syn | rst | fin | ack | urg) {
+	case syn, syn | urg, syn | ack, rst, rst | ack, fin | ack, fin | ack | urg, ack, ack | urg:
+		return true
+	}
+	return false
+}
+
 // updateReset records a segment seen by a connection in the ResultReset state.
 // Like Linux, the connection stays in CLOSE: the segment neither revives it nor
-// changes the recorded close. A SYN starts a new handshake with a new sequence
-// number, so it is not checked against the old window. Any other segment must
-// be acceptable to be recorded.
+// changes the recorded close. A new SYN and a valid RST need not fall
+// within the old receive window.
 func (t *TCB) updateReset(tcp header.TCP, dataLen int, replyDir bool) {
 	flags := tcp.Flags()
 	// Like Linux, a RST seen in CLOSE confirms the close and is recorded
@@ -209,6 +225,9 @@ func (t *TCB) updateReset(tcp header.TCP, dataLen int, replyDir bool) {
 // UpdateStateReply updates the state of the TCB based on the supplied reply
 // segment.
 func (t *TCB) UpdateStateReply(tcp header.TCP, dataLen int) Result {
+	if !validControlFlags(tcp.Flags()) {
+		return t.state
+	}
 	if t.state == ResultReset {
 		if !t.answersIgnoredSYN(tcp) {
 			t.updateReset(tcp, dataLen, true /* replyDir */)
@@ -231,6 +250,9 @@ func (t *TCB) UpdateStateReply(tcp header.TCP, dataLen int) Result {
 // UpdateStateOriginal updates the state of the TCB based on the supplied
 // original segment.
 func (t *TCB) UpdateStateOriginal(tcp header.TCP, dataLen int) Result {
+	if !validControlFlags(tcp.Flags()) {
+		return t.state
+	}
 	if t.state == ResultReset {
 		t.updateReset(tcp, dataLen, false /* replyDir */)
 		return t.state
