@@ -624,6 +624,10 @@ type Endpoint struct {
 	// owner is used to get uid and gid of the packet.
 	owner tcpip.PacketOwner
 
+	// ownerUID is the socket's filesystem UID at creation. The task in owner
+	// can change credentials before bind or listen.
+	ownerUID uint32
+
 	// ops is used to get socket level options.
 	ops tcpip.SocketOptions
 
@@ -1429,6 +1433,17 @@ func (e *Endpoint) ModerateRecvBuf(copied int) {
 // SetOwner implements tcpip.Endpoint.SetOwner.
 func (e *Endpoint) SetOwner(owner tcpip.PacketOwner) {
 	e.owner = owner
+	if owner != nil {
+		e.ownerUID = owner.KUID()
+	}
+}
+
+// CanSharePortWith reports whether this listener allows another endpoint
+// with SO_REUSEPORT to share its port. The demuxer calls it with its lock
+// held, so it must not take an endpoint lock.
+func (e *Endpoint) CanSharePortWith(other stack.TransportEndpoint) bool {
+	candidate, ok := other.(*Endpoint)
+	return ok && e.ownerUID == candidate.ownerUID && e.ops.GetReusePort()
 }
 
 // +checklocks:e.mu
@@ -2987,15 +3002,9 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	}
 	port, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, func(p uint16) (bool, tcpip.Error) {
 		id := stack.TransportEndpointID{Local: netip.AddrPortFrom(addr.Addr, p)}
-		// CheckRegisterTransportEndpoint should only return an error if there is a
-		// listening endpoint bound with the same id and portFlags and bindToDevice
-		// options.
-		//
-		// NOTE: Only listening and connected endpoint register with
-		// demuxer. Further connected endpoints always have a remote
-		// address/port. Hence this will only return an error if there is a matching
-		// listening endpoint.
-		if err := e.stack.CheckRegisterTransportEndpoint(netProtos, ProtocolNumber, id, e.portFlags, bindToDevice); err != nil {
+		// The port manager also admits SO_REUSEADDR binds. A listener
+		// additionally requires SO_REUSEPORT and the same socket owner.
+		if err := e.stack.CheckRegisterTransportEndpoint(netProtos, ProtocolNumber, id, e, e.portFlags, bindToDevice); err != nil {
 			return false, nil
 		}
 		return true, nil

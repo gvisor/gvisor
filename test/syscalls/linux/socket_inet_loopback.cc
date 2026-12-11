@@ -2865,6 +2865,37 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
       SyscallSucceeds());
 }
 
+TEST(TcpListenerTest, ReusePortRequiresSameSocketOwner) {
+  SKIP_IF(geteuid() != 0);
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  const TestAddress loopback = V4Loopback().WithPort(0);
+  sockaddr_storage addr = loopback.addr;
+  socklen_t len = loopback.addr_len;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  ASSERT_THAT(seteuid(65534), SyscallSucceeds());
+  auto created = Socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_THAT(seteuid(0), SyscallSucceeds());
+  FileDescriptor second = ASSERT_NO_ERRNO_AND_VALUE(std::move(created));
+  for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
+    ASSERT_THAT(setsockopt(second.get(), SOL_SOCKET, option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+  }
+  EXPECT_THAT(bind(second.get(), AsSockAddr(&addr), len),
+              SyscallFailsWithErrno(EADDRINUSE));
+}
+
 // SO_REUSEPORT set after bind and before listen applies to the listener's
 // demuxer registration. SO_REUSEADDR set before bind reserves the port with
 // TupleOnly, so a second listener that sets SO_REUSEADDR and SO_REUSEPORT may

@@ -2154,8 +2154,8 @@ func (s *Stack) RegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumbe
 
 // CheckRegisterTransportEndpoint checks if an endpoint can be registered with
 // the stack transport dispatcher.
-func (s *Stack) CheckRegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
-	return s.demux.checkEndpoint(netProtos, protocol, id, flags, bindToDevice)
+func (s *Stack) CheckRegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+	return s.demux.checkEndpoint(netProtos, protocol, id, endpointRegistration{ep: ep, flags: flags, bindToDevice: bindToDevice})
 }
 
 // UnregisterTransportEndpoint removes the endpoint with the given id from the
