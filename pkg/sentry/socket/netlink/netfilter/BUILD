@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -31,6 +31,22 @@ go_library(
         "//pkg/tcpip",
         "//pkg/tcpip/header",
         "//pkg/tcpip/nftables",
+        "//pkg/tcpip/stack",
+    ],
+)
+
+go_test(
+    name = "ctnetlink_test",
+    size = "small",
+    srcs = ["ctnetlink_test.go"],
+    embed = [":netfilter"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/marshal/primitive",
+        "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/syserr",
+        "//pkg/tcpip/header",
         "//pkg/tcpip/stack",
     ],
 )
