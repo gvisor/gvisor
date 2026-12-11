@@ -1,0 +1,103 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package proc
+
+import (
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
+)
+
+// +stateify savable
+type kmsgInode struct {
+	kernfs.DynamicBytesFile
+	k *kernel.Kernel
+}
+
+func (fs *filesystem) newKmsgInode(ctx context.Context, creds *auth.Credentials, k *kernel.Kernel) *kmsgInode {
+	i := &kmsgInode{k: k}
+	i.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0400)
+	return i
+}
+
+func (i *kmsgInode) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if !i.k.CanReadKernelLog(rp.Credentials()) {
+		return nil, linuxerr.EPERM
+	}
+	if vfs.MayWriteFileWithOpenFlags(opts.Flags) {
+		return nil, linuxerr.EACCES
+	}
+	fd := &kmsgFD{log: i.k.KernelLog()}
+	fd.LockFD.Init(i.Locks())
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
+		UseDentryMetadata: true,
+		DenyPRead:         true,
+	}); err != nil {
+		return nil, err
+	}
+	return &fd.vfsfd, nil
+}
+
+// +stateify savable
+type kmsgFD struct {
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.LockFD
+	vfsfd vfs.FileDescription
+	log   *kernel.KernelLog
+}
+
+func (*kmsgFD) Release(context.Context) {}
+
+func (*kmsgFD) Epollable() bool { return true }
+
+func (fd *kmsgFD) EventRegister(e *waiter.Entry) error {
+	return fd.log.EventRegister(e)
+}
+
+func (fd *kmsgFD) EventUnregister(e *waiter.Entry) {
+	fd.log.EventUnregister(e)
+}
+
+func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
+	if fd.log.SyslogReadable() {
+		return mask & waiter.ReadableEvents
+	}
+	return 0
+}
+
+func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
+	size := int(dst.NumBytes())
+	if size == 0 {
+		return 0, nil
+	}
+	n, err := fd.log.ReadSyslog(size, func(record []byte) error {
+		if _, err := dst.CopyOut(ctx, record); err != nil {
+			return err
+		}
+		dst = dst.DropFirst(len(record))
+		return nil
+	})
+	if n == 0 && err == nil {
+		return 0, linuxerr.ErrWouldBlock
+	}
+	return int64(n), err
+}
