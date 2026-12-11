@@ -927,7 +927,21 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 
 	// Save the kernel state.
 	kernelStart := time.Now()
+	// Async socket producers run independently of the root-stack pause
+	// above and may belong to sockets in child network namespaces, so
+	// they must be paused explicitly for the kernel save. k.sockets is
+	// stable here because extMu is held (via quiescePausedAnd).
+	var socketProducers cleanup.Cleanup
+	defer socketProducers.Clean()
+	for fd := range k.sockets {
+		if p, ok := fd.Impl().(interface{ PauseForSave() func() }); ok {
+			if resumeFn := p.PauseForSave(); resumeFn != nil {
+				socketProducers.Add(resumeFn)
+			}
+		}
+	}
 	stats, err := state.Save(ctx, stateFile, k)
+	socketProducers.Clean()
 	if err != nil {
 		return err
 	}

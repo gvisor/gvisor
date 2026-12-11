@@ -1076,12 +1076,13 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	// Set environment variables that indicate we are running in gVisor with
 	// the given platform, network, and filesystem stack.
 	const (
-		platformVar = "TEST_ON_GVISOR"
-		networkVar  = "GVISOR_NETWORK"
-		runtimeVar  = "GVISOR_RUNTIME"
-		ioUringVar  = "IOURING_ENABLED"
-		fuseVar     = "GVISOR_FUSE_TEST"
-		saveVar     = "GVISOR_SAVE_TEST"
+		platformVar   = "TEST_ON_GVISOR"
+		networkVar    = "GVISOR_NETWORK"
+		runtimeVar    = "GVISOR_RUNTIME"
+		ioUringVar    = "IOURING_ENABLED"
+		fuseVar       = "GVISOR_FUSE_TEST"
+		saveVar       = "GVISOR_SAVE_TEST"
+		saveResumeVar = "GVISOR_SAVE_RESUME_TEST"
 	)
 	env := append(os.Environ(), platformVar+"="+*platform, networkVar+"="+*network, runtimeVar+"=runsc")
 	env = addHostKernelVersionEnv(env)
@@ -1106,8 +1107,8 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	env = removeShardAndXMLEnvVars(env, tc)
 
 	// Set TEST_TMPDIR to testTmpDir, which has been appropriately configured.
-	env = filterEnv(env, []string{"TEST_TMPDIR"})
-	env = append(env, fmt.Sprintf("TEST_TMPDIR=%s", testTmpDir))
+	env = filterEnv(env, []string{"TEST_TMPDIR", saveResumeVar})
+	env = append(env, fmt.Sprintf("TEST_TMPDIR=%s", testTmpDir), fmt.Sprintf("%s=%t", saveResumeVar, *saveResume))
 
 	spec.Process.Env = env
 

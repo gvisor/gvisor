@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -27,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -59,6 +61,55 @@ func fillDumpReceiveQueue(t *testing.T, s *Socket) {
 	}
 	if notify {
 		s.connection.NotifyDataReady()
+	}
+}
+
+func TestKernelDatagramDropsOnPressureAndIgnoresActiveDump(t *testing.T) {
+	s := dumpTestSocket(t)
+	ctx := context.Background()
+	if err := s.StartDump(ctx, nlmsg.NewMessageSet(1, 2), &numberedDump{next: 1, end: 4}); err != nil {
+		t.Fatalf("start dump: %v", err)
+	}
+	chunk := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: 2, PortID: 1}
+	receiveDumpMessage(t, s, false, chunk, 1)
+	fillDumpReceiveQueue(t, s)
+	clock := faketime.NewManualClock()
+	msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_ULOG << 8})
+	msg.Put(primitive.AllocateInt32(5))
+	data := msg.Finalize()
+	clock.AfterFunc(time.Second, func() { s.SendKernelDatagram(data) })
+	clock.Advance(time.Second)
+	var discard [1]byte
+	if _, _, err := s.ep.RecvMsg(ctx, [][]byte{discard[:]}, transport.RecvArgs{}); err != nil {
+		t.Fatalf("drain queue filler: %v", err)
+	}
+	if _, _, err := s.ep.RecvMsg(ctx, [][]byte{discard[:]}, transport.RecvArgs{}); err != syserr.ErrWouldBlock {
+		t.Fatalf("receive after full-queue loss: %v, want EAGAIN", err)
+	}
+	clock.AfterFunc(time.Second, func() { s.SendKernelDatagram(data) })
+	clock.Advance(time.Second)
+	receiveDumpMessage(t, s, false, linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_ULOG << 8}, 5)
+}
+
+func TestRestoredKernelBatchWaitsForReceiveSpace(t *testing.T) {
+	s := dumpTestSocket(t)
+	fillDumpReceiveQueue(t, s)
+	hdr := linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_ULOG << 8}
+	m := nlmsg.NewMessage(hdr)
+	m.Put(primitive.AllocateInt32(17))
+	s.dump.mu.Lock()
+	s.restoreDatagrams = [][]byte{m.Finalize()}
+	s.dump.mu.Unlock()
+	restored := restoreDumpTestSocket(t, s)
+	ctx := context.Background()
+	var discard [1]byte
+	if _, _, err := restored.ep.RecvMsg(ctx, [][]byte{discard[:]}, transport.RecvArgs{}); err != nil {
+		t.Fatalf("drain queue filler: %v", err)
+	}
+	restored.dumpAfterRecv(ctx, 1, false)
+	receiveDumpMessage(t, restored, false, hdr, 17)
+	if _, _, err := restored.ep.RecvMsg(ctx, [][]byte{discard[:]}, transport.RecvArgs{}); err != syserr.ErrWouldBlock {
+		t.Fatalf("receive after draining restored batch: %v, want EAGAIN", err)
 	}
 }
 
