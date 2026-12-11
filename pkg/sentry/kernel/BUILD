@@ -250,6 +250,7 @@ go_library(
         "atomicptr_bucket_slice_unsafe.go",
         "atomicptr_bucket_unsafe.go",
         "atomicptr_descriptor_unsafe.go",
+        "backing_io.go",
         "cgroup.go",
         "cgroup2.go",
         "cgroup_mounts_mutex.go",

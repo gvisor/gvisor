@@ -230,6 +230,12 @@ func (fd *specialFileFD) Allocate(ctx context.Context, mode, offset, length uint
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *specialFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	return readWithAdmission(ctx, func(ctx context.Context) (int64, error) {
+		return fd.preadOnce(ctx, dst, offset, opts)
+	})
+}
+
+func (fd *specialFileFD) preadOnce(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	start := fsmetric.StartReadWait()
 	defer func() {
 		if fd.handle.fd >= 0 {
@@ -311,6 +317,12 @@ func (fd *specialFileFD) PWrite(ctx context.Context, src usermem.IOSequence, off
 // pwrite returns the number of bytes written, final offset, error. The final
 // offset should be ignored by PWrite.
 func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+	return writeWithAdmission(ctx, offset, func(ctx context.Context) (int64, int64, error) {
+		return fd.pwriteOnce(ctx, src, offset, opts)
+	})
+}
+
+func (fd *specialFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
 	if fd.seekable && offset < 0 {
 		return 0, offset, linuxerr.EINVAL
 	}

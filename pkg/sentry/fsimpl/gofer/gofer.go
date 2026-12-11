@@ -848,6 +848,7 @@ func getFDFromMountOptionsMap(ctx context.Context, mopts map[string]string) (int
 
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	ctx = maintenanceIO(ctx)
 	fs.released.Store(1)
 
 	mf := fs.mf
@@ -1177,6 +1178,7 @@ func (i *inode) cachedMetadataAuthoritative() bool {
 }
 
 func (i *inode) destroy(ctx context.Context, d *dentry) {
+	ctx = maintenanceIO(ctx)
 	i.handleMu.Lock()
 	defer i.handleMu.Unlock()
 	i.dataMu.Lock()
@@ -2620,6 +2622,12 @@ func (d *dentry) syncRemoteFileLocked(ctx context.Context, dataOnly bool) error 
 }
 
 func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dataOnly bool) error {
+	return memmap.WithBackingIO(ctx, func(ctx context.Context) error {
+		return d.syncCachedFileOnce(ctx, forFilesystemSync, dataOnly)
+	})
+}
+
+func (d *dentry) syncCachedFileOnce(ctx context.Context, forFilesystemSync, dataOnly bool) error {
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
 	if d.inode.isWriteHandleOk() {
