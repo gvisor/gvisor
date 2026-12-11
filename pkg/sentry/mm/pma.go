@@ -49,6 +49,9 @@ func (mm *MemoryManager) existingPMAsLocked(ar hostarch.AddrRange, at hostarch.A
 	pseg := first
 	for pseg.Ok() {
 		pma := pseg.ValuePtr()
+		if pma.nonresident {
+			return pmaIterator{}
+		}
 		perms := pma.effectivePerms
 		if ignorePermissions {
 			perms = pma.maxPerms
@@ -420,6 +423,15 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 				}
 
 			case pseg.Ok() && pseg.Start() < vsegAR.End:
+				if pseg.ValuePtr().nonresident {
+					if err := mm.swapInLocked(pseg); err != nil {
+						return pstart, pseg.PrevGap(), err
+					}
+					if !pseg.ValuePtr().needCOW {
+						pseg = mm.pmas.Unisolate(pseg)
+						pstart = pmaIterator{}
+					}
+				}
 				oldpma := pseg.ValuePtr()
 				if (at.Write || forPin) && mm.isPMACopyOnWriteLocked(vseg, pseg) {
 					// Break copy-on-write by copying.
@@ -728,7 +740,9 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 				mm.unmapASLocked(unmapAR)
 				didUnmapAS = true
 			}
-			mm.removeRSSLocked(pseg.Range())
+			if !pma.nonresident {
+				mm.removeRSSLocked(pseg.Range())
+			}
 			pma.file.DecRef(pseg.fileRange())
 			pseg = mm.pmas.Remove(pseg).NextSegment()
 		} else {
@@ -994,7 +1008,8 @@ func (pmaSetFunctions) ClearValue(pma *pma) {
 }
 
 func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.AddrRange, pma2 pma) (pma, bool) {
-	if pma1.file != pma2.file ||
+	if pma1.nonresident || pma2.nonresident ||
+		pma1.file != pma2.file ||
 		pma1.off+uint64(ar1.Length()) != pma2.off ||
 		pma1.translatePerms != pma2.translatePerms ||
 		pma1.effectivePerms != pma2.effectivePerms ||
