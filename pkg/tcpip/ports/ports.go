@@ -227,15 +227,19 @@ type PortManager struct {
 	firstEphemeral uint16
 
 	// +checklocks:ephemeralMu
+	unprivilegedPortStart uint16
+
+	// +checklocks:ephemeralMu
 	numEphemeral uint16
 }
 
 // NewPortManager creates new PortManager.
 func NewPortManager() *PortManager {
 	return &PortManager{
-		allocatedPorts: make(map[portDescriptor]addrToDevice),
-		firstEphemeral: firstEphemeral,
-		numEphemeral:   math.MaxUint16 - firstEphemeral + 1,
+		allocatedPorts:        make(map[portDescriptor]addrToDevice),
+		firstEphemeral:        firstEphemeral,
+		unprivilegedPortStart: 1024,
+		numEphemeral:          math.MaxUint16 - firstEphemeral + 1,
 	}
 }
 
@@ -515,7 +519,30 @@ func (pm *PortManager) SetPortRange(start uint16, end uint16) tcpip.Error {
 	}
 	pm.ephemeralMu.Lock()
 	defer pm.ephemeralMu.Unlock()
+	if start < max(uint16(1), pm.unprivilegedPortStart) {
+		return &tcpip.ErrInvalidPortRange{}
+	}
 	pm.firstEphemeral = start
 	pm.numEphemeral = end - start + 1
+	return nil
+}
+
+// UnprivilegedPortStart returns the lowest port that does not require privilege.
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) UnprivilegedPortStart() uint16 {
+	pm.ephemeralMu.RLock()
+	defer pm.ephemeralMu.RUnlock()
+	return pm.unprivilegedPortStart
+}
+
+// SetUnprivilegedPortStart sets the lowest unprivileged port without overlapping the ephemeral range.
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) SetUnprivilegedPortStart(port uint16) tcpip.Error {
+	pm.ephemeralMu.Lock()
+	defer pm.ephemeralMu.Unlock()
+	if port > pm.firstEphemeral {
+		return &tcpip.ErrInvalidPortRange{}
+	}
+	pm.unprivilegedPortStart = port
 	return nil
 }
