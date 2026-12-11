@@ -91,14 +91,15 @@ func TestARM64MmapLayoutWithSmallerPlatformLimit(t *testing.T) {
 func TestConfigureAddressSpaceNative(t *testing.T) {
 	saved := activeAddressSpaceLayout
 	t.Cleanup(func() { activeAddressSpaceLayout = saved })
-	ConfigureAddressSpace(linux.TaskSize)
+	taskSize := linux.TaskSize()
+	ConfigureAddressSpace(taskSize)
 	var c Context64
 	l, err := c.NewMmapLayout(hostarch.Addr(hostarch.PageSize), 1<<53, limits.NewLimitSet())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := uintptr(l.MaxAddr); got != linux.TaskSize {
-		t.Errorf("native MaxAddr = %#x, want %#x", got, linux.TaskSize)
+	if got := uintptr(l.MaxAddr); got != taskSize {
+		t.Errorf("native MaxAddr = %#x, want %#x", got, taskSize)
 	}
 }
 

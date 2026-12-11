@@ -46,7 +46,7 @@ var (
 	globalPool = subprocessPool{}
 
 	// maximumUserAddress is the exclusive native host bound used for cleanup.
-	maximumUserAddress = linux.TaskSize
+	maximumUserAddress = linux.TaskSize()
 
 	// stubInitAddress is the initial attempt link address for the stub.
 	stubInitAddress = maximumUserAddress

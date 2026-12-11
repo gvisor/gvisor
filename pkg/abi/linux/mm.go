@@ -18,6 +18,8 @@ import (
 	"fmt"
 
 	"golang.org/x/sys/unix"
+
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // Protections for mmap(2).
@@ -137,11 +139,15 @@ const (
 	MPOL_MF_VALID = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL
 )
 
-// TaskSize is the exclusive upper bound of the native process address space.
-var TaskSize = probeTaskSize(uintptr(unix.Getpagesize()), func(addr, length uintptr) unix.Errno {
-	_, _, errno := unix.RawSyscall6(unix.SYS_MMAP, addr, length, unix.PROT_NONE,
-		unix.MAP_ANONYMOUS|unix.MAP_PRIVATE|unix.MAP_FIXED, 0, 0)
-	return errno
+// TaskSize returns the exclusive upper bound of the native process address
+// space. Probe only for callers that need a native address space: build tools
+// also import this package under emulators that check mmap alignment first.
+var TaskSize = sync.OnceValue(func() uintptr {
+	return probeTaskSize(uintptr(unix.Getpagesize()), func(addr, length uintptr) unix.Errno {
+		_, _, errno := unix.RawSyscall6(unix.SYS_MMAP, addr, length, unix.PROT_NONE,
+			unix.MAP_ANONYMOUS|unix.MAP_PRIVATE|unix.MAP_FIXED, 0, 0)
+		return errno
+	})
 })
 
 func probeTaskSize(pageSize uintptr, mmap func(addr, length uintptr) unix.Errno) uintptr {

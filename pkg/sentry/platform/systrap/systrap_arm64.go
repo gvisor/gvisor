@@ -18,7 +18,6 @@ import (
 	"errors"
 
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
@@ -91,5 +90,5 @@ func (t *thread) disablePointerAuth() error {
 // This function MUST be called during systrap initialization, before any
 // Context64 is created.
 func configureSystrapAddressSpace() {
-	arch.ConfigureAddressSpace(linux.TaskSize)
+	arch.ConfigureAddressSpace(maximumUserAddress)
 }

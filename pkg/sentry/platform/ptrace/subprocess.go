@@ -34,10 +34,10 @@ import (
 
 var (
 	// maximumUserAddress is the largest possible user address.
-	maximumUserAddress = linux.TaskSize
+	maximumUserAddress = linux.TaskSize()
 
 	// stubInitAddress is the initial attempt link address for the stub.
-	stubInitAddress = linux.TaskSize
+	stubInitAddress = maximumUserAddress
 )
 
 // Linux kernel errnos which "should never be seen by user programs", but will

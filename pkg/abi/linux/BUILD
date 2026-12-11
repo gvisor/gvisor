@@ -102,6 +102,7 @@ go_library(
         "//pkg/hostarch",
         "//pkg/marshal",
         "//pkg/marshal/primitive",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
