@@ -205,53 +205,57 @@ type conn struct {
 	//
 	// +checklocks:stateMu
 	replySeen bool
+	// +checklocks:stateMu
+	dying bool
+	// +checklocks:stateMu
+	mark uint32
+	// +checklocks:stateMu
+	counters [2]ConntrackCounters
 }
 
 // timedOut returns whether the connection timed out based on its state.
 func (cn *conn) timedOut(now tcpip.MonotonicTime) bool {
 	cn.stateMu.RLock()
 	defer cn.stateMu.RUnlock()
+	return cn.dying || cn.remainingLocked(now) < 0
+}
+
+// +checklocksread:cn.stateMu
+func (cn *conn) remainingLocked(now tcpip.MonotonicTime) time.Duration {
+	timeout := unestablishedTimeout
 	if cn.tcb.State() == tcpconntrack.ResultAlive {
-		// Use the same default as Linux, which doesn't delete
-		// established connections for 5(!) days.
-		return now.Sub(cn.lastUsed) > establishedTimeout
+		timeout = establishedTimeout
 	}
-	// Use the same default as Linux, which lets connections in most states
-	// other than established remain for <= 120 seconds.
-	return now.Sub(cn.lastUsed) > unestablishedTimeout
+	return timeout - now.Sub(cn.lastUsed)
 }
 
 // expiresIn returns the duration from now until the connection times out.
 func (cn *conn) expiresIn() time.Duration {
-	var timeout time.Duration
-	var lastUsed tcpip.MonotonicTime
 	cn.stateMu.RLock()
-	state := cn.tcb.State()
-	lastUsed = cn.lastUsed
-	cn.stateMu.RUnlock()
-	if state == tcpconntrack.ResultAlive {
-		timeout = establishedTimeout
-	} else {
-		timeout = unestablishedTimeout
-	}
-	now := cn.ct.clock.NowMonotonic()
-	expires := timeout - now.Sub(lastUsed)
-	if expires < 0 {
-		return 0
-	}
-	return expires
+	defer cn.stateMu.RUnlock()
+	return max(0, cn.remainingLocked(cn.ct.clock.NowMonotonic()))
 }
 
 // update the connection tracking state.
 func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
+	if cn.dying {
+		return
+	}
 
 	// Mark the connection as having been used recently so it isn't reaped.
 	cn.lastUsed = cn.ct.clock.NowMonotonic()
 	if reply {
 		cn.replySeen = true
 	}
+
+	dir := ConnTrackDirectionOriginal
+	if reply {
+		dir = ConnTrackDirectionReply
+	}
+	cn.counters[dir].Packets++
+	cn.counters[dir].Bytes += uint64(len(pkt.NetworkHeader().Slice()) + len(pkt.TransportHeader().Slice()) + pkt.Data().Size())
 
 	if pkt.TransportProtocolNumber != header.TCPProtocolNumber {
 		return

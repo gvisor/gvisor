@@ -26,6 +26,102 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack"
 )
 
+func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
+	ct := ConnTrack{
+		clock: faketime.NewManualClock(),
+	}
+	ct.init()
+
+	pkt := genTCPPacket(genTCPOpts{})
+	defer pkt.DecRef()
+
+	tu := ct.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
+	if tu == nil {
+		t.Fatal("getConnAndUpdate() returned nil tuple")
+	}
+
+	key := tupleOfID(tu.tupleID)
+	if _, ok := ct.Lookup(key); ok {
+		t.Fatalf("Lookup(%v) before finalize = found, want not found", key)
+	}
+	if !tu.conn.finalize() {
+		t.Fatal("conn.finalize() = false, want true")
+	}
+
+	got, ok := ct.Lookup(tupleOfID(tu.tupleID.reply()))
+	if !ok {
+		t.Fatal("Lookup(reply) = not found, want found")
+	}
+	if got.Original != key {
+		t.Fatalf("Lookup(reply).Original = %v, want %v", got.Original, key)
+	}
+
+	if !got.SetMark(0xabc, 0xfff) {
+		t.Fatal("SetMark(0xabc, 0xfff) = false, want true")
+	}
+	if !got.SetMark(0x10, 0xf0) {
+		t.Fatal("SetMark(0x10, 0xf0) = false, want true")
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after SetMark = not found, want found", key)
+	}
+	if got.Mark != 0xa1c {
+		t.Fatalf("Lookup(%v) after SetMark: Mark = %#x, want 0xa1c", key, got.Mark)
+	}
+
+	wantCounters := [2]ConntrackCounters{
+		{Packets: 1, Bytes: uint64(pkt.Size())},
+		{},
+	}
+	if counters := got.TakeCounters(); counters != wantCounters {
+		t.Fatalf("TakeCounters() = %+v, want %+v", counters, wantCounters)
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after TakeCounters = not found, want found", key)
+	}
+	if want := ([2]ConntrackCounters{}); got.Counters != want {
+		t.Fatalf("Lookup(%v) after TakeCounters: Counters = %+v, want %+v", key, got.Counters, want)
+	}
+
+	if !got.Delete() {
+		t.Fatal("first Delete() = false, want true")
+	}
+	if got.Delete() {
+		t.Fatal("second Delete() = true, want false")
+	}
+
+	if _, ok := ct.Lookup(key); ok {
+		t.Fatalf("Lookup(%v) after Delete = found, want not found", key)
+	}
+
+	tu = ct.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
+	if tu == nil {
+		t.Fatal("getConnAndUpdate() after Delete returned nil tuple")
+	}
+	if !tu.conn.finalize() {
+		t.Fatal("conn.finalize() after Delete = false, want true")
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after recreation = not found, want found", key)
+	}
+	if got.Mark != 0 {
+		t.Fatalf("recreated Lookup(%v): Mark = %#x, want 0", key, got.Mark)
+	}
+	if got.Counters[0].Packets != 1 {
+		t.Fatalf(
+			"recreated Lookup(%v): original counters = %+v, want 1 packet",
+			key,
+			got.Counters[0],
+		)
+	}
+}
+
 func TestReap(t *testing.T) {
 	// Initialize conntrack.
 	clock := faketime.NewManualClock()

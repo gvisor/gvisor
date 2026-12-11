@@ -215,6 +215,7 @@ go_library(
         "conn_mutex.go",
         "conn_track_mutex.go",
         "conntrack.go",
+        "conntrack_snapshot.go",
         "endpoints_by_nic_mutex.go",
         "headertype_string.go",
         "hook_string.go",
