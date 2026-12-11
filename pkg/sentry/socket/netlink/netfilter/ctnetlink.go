@@ -82,6 +82,9 @@ const (
 // expectations, so there are no entries to return.
 func processExpect(msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	hdr := msg.Header()
+	if hdr.Flags&linux.NLM_F_REQUEST == 0 {
+		return nil
+	}
 	if hdr.NetFilterMsgType() != ipctnlMsgExpGet || hdr.Flags&linux.NLM_F_DUMP != linux.NLM_F_DUMP {
 		return syserr.ErrInvalidArgument
 	}
@@ -95,6 +98,10 @@ func processExpect(msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 }
 
 func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
+	hdr := msg.Header()
+	if hdr.Flags&linux.NLM_F_REQUEST == 0 {
+		return nil
+	}
 	var gen linux.NetFilterGenMsg
 	view, ok := msg.GetData(&gen)
 	if !ok || gen.Version != linux.NFNETLINK_V0 {
@@ -106,13 +113,15 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 	}
 
 	table := st.IPTables().ConnTrack()
-	hdr := msg.Header()
 	cmd := uint8(hdr.NetFilterMsgType())
 	if (cmd == ipctnlMsgCtGet || cmd == ipctnlMsgCtGetCtrZero) && hdr.Flags&linux.NLM_F_DUMP == linux.NLM_F_DUMP {
 		d := &conntrackDump{scan: table.Scanner(), filter: filter, zero: cmd == ipctnlMsgCtGetCtrZero}
 		return s.StartDump(ctx, ms, d)
 	}
-	if cmd == ipctnlMsgCtDelete && !filter.hasFullTuple() {
+	if cmd == ipctnlMsgCtDelete && ((filter.orig.present && !filter.orig.full()) || (filter.reply.present && !filter.reply.full())) {
+		return syserr.ErrInvalidArgument
+	}
+	if cmd == ipctnlMsgCtDelete && !filter.orig.present && !filter.reply.present {
 		scan := table.Scanner()
 		var entries []stack.ConntrackEntry
 		for more := true; more; {
@@ -170,12 +179,14 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 
 type conntrackTupleFilter struct {
 	tuple                  stack.ConntrackTuple
+	present                bool
+	missingICMPFields      bool
 	hasProto               bool
 	hasSrcPort, hasDstPort bool
 }
 
 func (t conntrackTupleFilter) full() bool {
-	return t.tuple.Src.IsValid() && t.tuple.Dst.IsValid() && t.hasProto && t.hasSrcPort && t.hasDstPort
+	return t.tuple.Src.IsValid() && t.tuple.Dst.IsValid() && t.hasProto && t.hasSrcPort && t.hasDstPort && !t.missingICMPFields
 }
 
 func (t conntrackTupleFilter) matches(tuple stack.ConntrackTuple) bool {
@@ -219,6 +230,7 @@ func parseConntrackTuple(v nlmsg.AttrsView, reply bool) (conntrackTupleFilter, *
 		(t.tuple.TransProto == header.ICMPv6ProtocolNumber && t.tuple.NetProto == header.IPv4ProtocolNumber) {
 		return t, syserr.ErrInvalidArgument
 	}
+	t.present = true
 	return t, nil
 }
 
@@ -290,6 +302,7 @@ func (t *conntrackTupleFilter) parseL4(v nlmsg.AttrsView, reply bool) *syserr.Er
 	}
 	id, typ, code, expected := echoFields(t.tuple.TransProto, reply)
 	if id != 0 {
+		t.missingICMPFields = data[typ] == nil || data[code] == nil
 		if data[ctaProtoSrcPort] != nil || data[ctaProtoDstPort] != nil {
 			return syserr.ErrInvalidArgument
 		}
@@ -396,10 +409,6 @@ func (f conntrackFilter) matches(e stack.ConntrackEntry) bool {
 		f.orig.matches(e.Original) && f.reply.matches(e.Reply) &&
 		(!f.hasMark || f.mark&f.markMask == e.Mark&f.markMask) &&
 		(!f.hasID || f.id == e.ID)
-}
-
-func (f conntrackFilter) hasFullTuple() bool {
-	return f.orig.full() || f.reply.full()
 }
 
 func (f conntrackFilter) fullTuple() (stack.ConntrackTuple, bool) {
