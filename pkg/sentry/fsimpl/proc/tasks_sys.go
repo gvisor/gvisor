@@ -285,12 +285,13 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	case "net/ipv4":
 		return map[string]kernfs.Inode{
-			"ip_forward":          fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
-			"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
-			"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
-			"tcp_rmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
-			"tcp_sack":            fs.newInode(ctx, root, 0644, &tcpSackData{stack: stack}),
-			"tcp_wmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpWMem}),
+			"ip_forward":                 fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
+			"ip_local_port_range":        fs.newInode(ctx, root, 0644, &netPolicyFile{kind: localPortRange}),
+			"ip_unprivileged_port_start": fs.newInode(ctx, root, 0644, &netPolicyFile{kind: unprivilegedPortStart}),
+			"tcp_recovery":               fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
+			"tcp_rmem":                   fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
+			"tcp_sack":                   fs.newInode(ctx, root, 0644, &tcpSackData{stack: stack}),
+			"tcp_wmem":                   fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpWMem}),
 
 			// The following files are simple stubs until they are implemented in
 			// netstack, most of these files are configuration related. We use the
