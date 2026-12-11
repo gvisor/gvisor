@@ -370,36 +370,53 @@ func (r *Registry) PutRef(id ID) { r.put(id) }
 // the code of uadt: negative for an error, and for TEST positive when the
 // element is in the set.
 func (r *Registry) Uadt(name string, adt Adt, e *Element, flags uint32) int {
-	r.mu.RLock()
-	_, s := r.find(name)
-	r.mu.RUnlock()
-	if s == nil {
+	op := r.BeginUadt(name, adt, flags)
+	if op == nil {
 		return -errnoENOENT
 	}
-	return s.uadt(adt, e, flags)
+	defer op.Close()
+	return op.Apply(e)
 }
 
-// Family returns the family of the set with the name. The netlink layer needs
-// it to parse the addresses of an element.
-func (r *Registry) Family(name string) (uint8, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+type UserOperation struct {
+	set   *Set
+	adt   Adt
+	flags uint32
+}
+
+func (r *Registry) BeginUadt(name string, adt Adt, flags uint32) *UserOperation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	_, s := r.find(name)
 	if s == nil {
-		return 0, false
+		return nil
 	}
-	return s.family, true
+	s.refNetlink++
+	return &UserOperation{set: s, adt: adt, flags: flags}
 }
 
-// uadt dispatches an operation of a request to the type of the set.
-func (s *Set) uadt(adt Adt, e *Element, flags uint32) int {
+func (op *UserOperation) Close() {
+	if op.set == nil {
+		return
+	}
+	r := op.set.reg
+	r.mu.Lock()
+	op.set.refNetlink--
+	op.set = nil
+	r.mu.Unlock()
+}
+
+func (op *UserOperation) Family() uint8 { return op.set.family }
+
+func (op *UserOperation) Apply(e *Element) int {
+	s := op.set
 	switch s.spec.kind {
 	case kindHash:
-		return s.hashUadt(adt, e, flags)
+		return s.hashUadt(op.adt, e, op.flags)
 	case kindBitmapPort:
-		return s.bitmapUadt(adt, e, flags)
+		return s.bitmapUadt(op.adt, e, op.flags)
 	}
-	return s.listUadt(adt, e, flags)
+	return s.listUadt(op.adt, e, op.flags)
 }
 
 // flush removes every element of the set.
