@@ -232,6 +232,7 @@ go_library(
         "neighbor_entry.go",
         "neighbor_entry_list.go",
         "neighbor_entry_mutex.go",
+        "neighbor_gc.go",
         "neighborstate_string.go",
         "nftables_types.go",
         "nic.go",

@@ -38,12 +38,14 @@ type netPolicySetting uint8
 
 const (
 	devicePolicy netPolicySetting = iota
+	neighborGC
 )
 
 // +stateify savable
 type netPolicyFile struct {
 	kernfs.DynamicBytesFile
 	kind  netPolicySetting
+	proto tcpip.NetworkProtocolNumber
 	link  string
 	index int
 }
@@ -125,9 +127,13 @@ func (d *netPolicyData) Generate(ctx context.Context, dst *bytes.Buffer) error {
 	var value int64
 	var err tcpip.Error
 	switch f.kind {
-	case devicePolicy:
+	case devicePolicy, neighborGC:
 		var v int32
-		v, err = st.Stack.IPv4DeviceSetting(f.link, stack.IPv4DeviceSetting(f.index))
+		if f.kind == devicePolicy {
+			v, err = st.Stack.IPv4DeviceSetting(f.link, stack.IPv4DeviceSetting(f.index))
+		} else {
+			v, err = st.Stack.NeighborGCThreshold(f.proto, f.index)
+		}
 		value = int64(v)
 	}
 	if err != nil {
@@ -158,6 +164,8 @@ func (d *netPolicyData) Write(ctx context.Context, fd *vfs.FileDescription, src 
 	switch f.kind {
 	case devicePolicy:
 		setErr = st.Stack.SetIPv4DeviceSetting(f.link, stack.IPv4DeviceSetting(f.index), values[0])
+	case neighborGC:
+		setErr = st.Stack.SetNeighborGCThreshold(f.proto, f.index, values[0])
 	}
 	if setErr != nil {
 		return 0, syserr.TranslateNetstackError(setErr).ToError()
@@ -170,6 +178,14 @@ func (fs *filesystem) ipv4DevicePolicyFiles(ctx context.Context, root *auth.Cred
 		"rp_filter":      fs.newInode(ctx, root, 0644, &netPolicyFile{kind: devicePolicy, link: name, index: int(stack.IPv4RPFilter)}),
 		"src_valid_mark": fs.newInode(ctx, root, 0644, &netPolicyFile{kind: devicePolicy, link: name, index: int(stack.IPv4SourceValidMark)}),
 		"proxy_arp":      fs.newInode(ctx, root, 0644, &netPolicyFile{kind: devicePolicy, link: name, index: int(stack.IPv4ProxyARP)}),
+	}
+}
+
+func (fs *filesystem) neighborGCFiles(ctx context.Context, root *auth.Credentials, proto tcpip.NetworkProtocolNumber) map[string]kernfs.Inode {
+	return map[string]kernfs.Inode{
+		"gc_thresh1": fs.newInode(ctx, root, 0644, &netPolicyFile{kind: neighborGC, proto: proto, index: 0}),
+		"gc_thresh2": fs.newInode(ctx, root, 0644, &netPolicyFile{kind: neighborGC, proto: proto, index: 1}),
+		"gc_thresh3": fs.newInode(ctx, root, 0644, &netPolicyFile{kind: neighborGC, proto: proto, index: 2}),
 	}
 }
 

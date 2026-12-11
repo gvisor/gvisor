@@ -174,9 +174,11 @@ func sysSubdirs(path string) []string {
 	case "net":
 		return []string{"ipv4", "core", "ipv6"}
 	case "net/ipv4", "net/ipv6":
-		return []string{"conf"}
+		return []string{"conf", "neigh"}
 	case "net/ipv4/conf", "net/ipv6/conf":
 		return []string{"all", "default"}
+	case "net/ipv4/neigh", "net/ipv6/neigh":
+		return []string{"default"}
 	default:
 		return nil
 	}
@@ -219,9 +221,13 @@ func (fs *filesystem) sysDirChildren(ctx context.Context, root *auth.Credentials
 // root network namespace.
 func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, stack inet.Stack, path string) map[string]kernfs.Inode {
 	switch path {
-	case "", "net", "net/ipv4/conf", "net/ipv6/conf":
+	case "", "net", "net/ipv4/conf", "net/ipv6/conf", "net/ipv4/neigh", "net/ipv6/neigh":
 		// These directories only contain subdirectories.
 		return nil
+	case "net/ipv4/neigh/default":
+		return fs.neighborGCFiles(ctx, root, ipv4.ProtocolNumber)
+	case "net/ipv6/neigh/default":
+		return fs.neighborGCFiles(ctx, root, ipv6.ProtocolNumber)
 	case "kernel":
 		return map[string]kernfs.Inode{
 			"cap_last_cap":       fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", linux.CAP_LAST_CAP))),
