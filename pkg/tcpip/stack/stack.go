@@ -1806,6 +1806,14 @@ func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteA
 	if err != nil {
 		return nil, err
 	}
+	r, err := s.findRoute(flow, id, localAddr, remoteAddr, netProto, multicastLoop)
+	if err == nil {
+		r.boundNIC = flow.BoundNIC
+	}
+	return r, err
+}
+
+func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 

@@ -626,7 +626,7 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 		// The packet source participates in policy matching but does not
 		// constrain address selection on the new output interface.
 		tos, _ := netHeader.TOS()
-		flow := stack.RouteFlow{Mark: pkt.Mark, Source: netHeader.SourceAddress(), TOS: tos}
+		flow := stack.RouteFlow{Mark: pkt.Mark, Source: netHeader.SourceAddress(), TOS: tos, BoundNIC: r.BoundNIC()}
 		newRoute, err := stk.FindRouteFlow(flow, 0, netip.Addr{}, newDstAddr, ProtocolNumber, false /* multicastLoop */)
 		if err != nil {
 			e.stats.ip.OutgoingPacketErrors.Increment()

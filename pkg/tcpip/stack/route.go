@@ -60,6 +60,8 @@ type Route struct {
 	// If mtu is 0, this field is ignored and the MTU of the outgoing NIC
 	// is used for egress packets.
 	mtu uint32
+
+	boundNIC tcpip.NICID
 }
 
 // +stateify savable
@@ -110,6 +112,10 @@ func (r *Route) Loop() PacketLooping {
 // OutgoingNIC returns the route's outgoing NIC.
 func (r *Route) OutgoingNIC() tcpip.NICID {
 	return r.outgoingNIC.id
+}
+
+func (r *Route) BoundNIC() tcpip.NICID {
+	return r.boundNIC
 }
 
 // RouteInfo contains all of Route's exported fields.
