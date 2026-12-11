@@ -121,6 +121,26 @@ func (s *Set) listUadt(adt Adt, e *Element, flags uint32) int {
 	return finish(ret)
 }
 
+func (r *Registry) reapExpiredMembers() {
+	var lists []*Set
+	r.mu.RLock()
+	for _, s := range r.sets {
+		if s != nil && s.spec.kind == kindListSet && s.withTimeout {
+			lists = append(lists, s)
+		}
+	}
+	r.mu.RUnlock()
+	if len(lists) == 0 {
+		return
+	}
+	now := r.now()
+	for _, s := range lists {
+		s.mu.Lock()
+		s.cleanupMembers(now)
+		s.mu.Unlock()
+	}
+}
+
 // cleanupMembers removes the members that have timed out.
 //
 // Preconditions: s.mu is held.
