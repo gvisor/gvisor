@@ -297,8 +297,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// for justification.
 
 	if cfg.makePIDFD {
-		t.pid = &pid{}
-		t.pid.t.Store(t)
+		t.pid = newPID(ctx, t)
 	}
 
 	// If the task was the first to be added to the thread group, check if
