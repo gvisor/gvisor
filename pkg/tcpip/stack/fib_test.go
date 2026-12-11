@@ -298,6 +298,87 @@ func TestRuleSourceAndInterfaceMatches(t *testing.T) {
 	}
 }
 
+func loadTCPStack(t *testing.T, original *stack.Stack) *stack.Stack {
+	t.Helper()
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, original); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	restored := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	t.Cleanup(restored.Destroy)
+	restored.SetAllowLiveTCPMigration(true)
+	if _, err := state.Load(t.Context(), &buf, restored); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return restored
+}
+
+func TestTCPRestoreRemapsOnlyBoundSourceNIC(t *testing.T) {
+	const sourceNIC tcpip.NICID = 3
+	for _, tc := range []struct {
+		name    string
+		wantNIC tcpip.NICID
+	}{
+		{"unbound", 0},
+		{"bound", sourceNIC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testcontext.New(t, 1500)
+			t.Cleanup(c.Cleanup)
+			c.Stack().SetAllowLiveTCPMigration(true)
+			c.Stack().SetRemoveConf(true)
+			c.Create(-1)
+			if tc.wantNIC != 0 {
+				if err := c.EP.Bind(tcpip.FullAddress{NIC: fibEth0, Addr: testcontext.StackAddr}); err != nil {
+					t.Fatalf("Bind: %v", err)
+				}
+			}
+			c.Connect(testcontext.TestInitialSequenceNumber, 30000, nil)
+
+			restored := loadTCPStack(t, c.Stack())
+			for _, n := range []struct {
+				id   tcpip.NICID
+				addr netip.Prefix
+			}{
+				{sourceNIC, testcontext.StackAddrWithPrefix},
+				{fibWG0, tcpip.FullPrefix(fibAddr(10, 9, 0, 2))},
+			} {
+				if err := restored.CreateNIC(n.id, channel.New(8, 1500, "")); err != nil {
+					t.Fatalf("CreateNIC(%d): %v", n.id, err)
+				}
+				addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: n.addr}
+				if err := restored.AddProtocolAddress(n.id, addr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d): %v", n.id, err)
+				}
+			}
+			if err := restored.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+				t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+			}
+			rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionToTable, Table: 100, Src: testcontext.StackAddr, SrcLen: 32, SuppressPrefixLen: -1}
+			if err := restored.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+				t.Fatalf("AddRule: %v", err)
+			}
+			restored.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: rule.Table}}})
+			restored.Restore()
+			for _, ep := range restored.RegisteredEndpoints() {
+				e, ok := ep.(*tcp.Endpoint)
+				if !ok || e.EndpointState() != tcp.StateEstablished {
+					continue
+				}
+				local, err := e.GetLocalAddress()
+				if err != nil || local.Addr != testcontext.StackAddr || local.NIC != tc.wantNIC {
+					t.Fatalf("GetLocalAddress = (%+v, %v), want %s on NIC %d", local, err, testcontext.StackAddr, tc.wantNIC)
+				}
+				return
+			}
+			t.Fatal("no established TCP endpoint after migration")
+		})
+	}
+}
+
 func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 	const (
 		mark = 17
@@ -306,7 +387,7 @@ func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 	for _, want := range []tcp.EndpointState{tcp.StateEstablished, tcp.StateSynSent} {
 		t.Run(want.String(), func(t *testing.T) {
 			c := testcontext.New(t, 1500)
-			defer c.Cleanup()
+			t.Cleanup(c.Cleanup)
 			c.Stack().SetAllowLiveTCPMigration(true)
 			c.Stack().SetRemoveConf(true)
 			rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionToTable, Table: 100, Mark: mark, MarkMask: 0xffffffff, SuppressPrefixLen: -1}
@@ -331,20 +412,7 @@ func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 			if got := tcp.EndpointState(c.EP.State()); got != want {
 				t.Fatalf("before save: state = %v, want %v", got, want)
 			}
-			var buf bytes.Buffer
-			if _, err := state.Save(t.Context(), &buf, c.Stack()); err != nil {
-				t.Fatalf("Save: %v", err)
-			}
-
-			restored := stack.New(stack.Options{
-				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-				TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
-			})
-			defer restored.Destroy()
-			restored.SetAllowLiveTCPMigration(true)
-			if _, err := state.Load(t.Context(), &buf, restored); err != nil {
-				t.Fatalf("Load: %v", err)
-			}
+			restored := loadTCPStack(t, c.Stack())
 			if err := restored.CreateNIC(1, channel.New(8, 1500, "")); err != nil {
 				t.Fatalf("CreateNIC: %v", err)
 			}
