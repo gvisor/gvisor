@@ -652,8 +652,13 @@ func (e *Endpoint) connectRouteRLocked(nicID tcpip.NICID, localAddr netip.Addr, 
 		}
 	}
 
+	tos := e.ipv4TOS
+	if netProto == header.IPv6ProtocolNumber {
+		tos = e.ipv6TClass
+	}
+
 	// Find a route to the desired destination.
-	r, err := e.stack.FindRoute(nicID, localAddr, addr.Addr, netProto, e.ops.GetMulticastLoop())
+	r, err := e.stack.FindRouteFlow(stack.RouteFlow{Mark: e.ops.GetMark(), TOS: tos}, nicID, localAddr, addr.Addr, netProto, e.ops.GetMulticastLoop())
 	if err != nil {
 		return nil, 0, err
 	}
