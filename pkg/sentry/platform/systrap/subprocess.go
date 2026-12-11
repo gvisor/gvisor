@@ -46,23 +46,20 @@ var (
 	globalPool = subprocessPool{}
 
 	// maximumUserAddress is the exclusive native host bound used for cleanup.
-	maximumUserAddress = linux.TaskSize()
-
-	// stubInitAddress is the initial attempt link address for the stub.
-	stubInitAddress = maximumUserAddress
+	maximumUserAddress uintptr
 
 	// maxRandomOffsetOfStubAddress is the maximum offset for randomizing a
 	// stub address.
 	//
 	// Note: Tools like ThreadSanitizer don't like when the memory layout
 	// is changed significantly.
-	maxRandomOffsetOfStubAddress = (maximumUserAddress >> 7) & ^(uintptr(hostarch.PageSize) - 1)
+	maxRandomOffsetOfStubAddress uintptr
 
 	// maxStubUserAddress is the largest possible user address for
 	// processes running inside gVisor. It is fixed because
 	// * we don't want to reveal a stub address.
 	// * it has to be the same across checkpoint/restore.
-	maxStubUserAddress = maximumUserAddress - maxRandomOffsetOfStubAddress
+	maxStubUserAddress uintptr
 )
 
 // Linux kernel errnos which "should never be seen by user programs", but will
