@@ -302,10 +302,11 @@ func New(s *stack.Stack, cfg Config) (*Endpoint, error) {
 		e.linkAddr = tcpip.GetRandMacAddr()
 	}
 	e.cfg.Address = e.linkAddr
-	if cfg.MTU != 0 && (cfg.MTU < MinMTU || cfg.MTU > cfg.MaxMTU()) {
+	mtu := e.initialMTU(s)
+	if mtu < MinMTU || mtu > cfg.MaxMTU() {
 		return nil, ErrBadMTU
 	}
-	e.mtu.Store(e.initialMTU(s))
+	e.mtu.Store(mtu)
 	if cfg.Group.IsValid() && !cfg.Group.IsUnspecified() {
 		if header.IsV4MulticastAddress(cfg.Group) || header.IsV6MulticastAddress(cfg.Group) {
 			return nil, ErrNotSupported
@@ -418,14 +419,16 @@ func (e *Endpoint) initialMTU(s *stack.Stack) uint32 {
 	if e.cfg.MTU != 0 {
 		return e.cfg.MTU
 	}
-	capMTU := e.cfg.MaxMTU()
 	overhead := uint32(Overhead4)
 	if e.cfg.IPv6() {
 		overhead = Overhead6
 	}
 	if e.cfg.Link != 0 {
-		if info, ok := s.SingleNICInfo(e.cfg.Link); ok && info.MTU > overhead {
-			return min(info.MTU-overhead, capMTU)
+		if info, ok := s.SingleNICInfo(e.cfg.Link); ok {
+			if info.MTU <= overhead {
+				return 0
+			}
+			return min(info.MTU-overhead, e.cfg.MaxMTU())
 		}
 	}
 	return 1500 - overhead
