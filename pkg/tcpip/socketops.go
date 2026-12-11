@@ -145,6 +145,13 @@ type StackHandler interface {
 type SocketOptions struct {
 	handler SocketOptionsHandler
 
+	// fileCredentials is the immutable sending-file identity for this
+	// socket. It stores uid+1 in the high 32 bits and gid in the low
+	// 32 bits. The zero value denotes absence: the invalid UID is
+	// never a file owner, so uid+1 == 0 for an invalid UID cannot
+	// collide with a real sending file's credentials.
+	fileCredentials atomicbitops.Uint64
+
 	// StackHandler is initialized at the creation time and will not change.
 	stackHandler StackHandler `state:"manual"`
 
@@ -834,4 +841,31 @@ func (so *SocketOptions) GetMark() uint32 {
 // SetMark sets value for SO_MARK option.
 func (so *SocketOptions) SetMark(v uint32) {
 	so.mark.Store(v)
+}
+
+// SocketFileCredentials is the immutable sending-file identity recorded
+// for a socket. It encodes uid+1 in the high 32 bits and gid in the low
+// 32 bits; the zero value denotes absence because the invalid UID is
+// never a file owner.
+type SocketFileCredentials uint64
+
+// IDs returns the uid and gid encoded in c. ok is false if c denotes
+// absence (the zero value, corresponding to an invalid UID), in which
+// case uid is the invalid UID.
+func (c SocketFileCredentials) IDs() (uid, gid uint32, ok bool) {
+	u := uint32(c >> 32)
+	return u - 1, uint32(c), u != 0
+}
+
+// InitFileCredentials initializes the sending-file credentials for the
+// socket from uid and gid. It is called once at endpoint FD creation;
+// it is not inherited by an accepted endpoint.
+func (so *SocketOptions) InitFileCredentials(uid, gid uint32) {
+	so.fileCredentials.Store((uint64(uid)+1)<<32 | uint64(gid))
+}
+
+// FileCredentials returns the sending-file credentials recorded for the
+// socket, or the zero value if none were recorded.
+func (so *SocketOptions) FileCredentials() SocketFileCredentials {
+	return SocketFileCredentials(so.fileCredentials.Load())
 }

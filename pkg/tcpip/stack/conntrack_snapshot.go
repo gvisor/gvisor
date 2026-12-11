@@ -27,6 +27,7 @@ const (
 	conntrackStatusSeenReply  = 1 << 1
 	conntrackStatusAssured    = 1 << 2
 	conntrackStatusConfirmed  = 1 << 3
+	conntrackStatusDying      = 1 << 9
 	conntrackStatusSrcNAT     = 1 << 4
 	conntrackStatusDstNAT     = 1 << 5
 	conntrackStatusSrcNATDone = 1 << 7
@@ -64,9 +65,8 @@ type ConntrackCounters struct {
 	Bytes   uint64
 }
 
-// ConntrackEntry is a snapshot of one confirmed connection. Its operations
-// act on the connection it came from, not on a later reuse of the tuple.
-type ConntrackEntry struct {
+// ConntrackSnapshot is a read-only view of a tracked connection.
+type ConntrackSnapshot struct {
 	ID       uint32
 	Original ConntrackTuple
 	Reply    ConntrackTuple
@@ -75,6 +75,12 @@ type ConntrackEntry struct {
 	TCPState uint8
 	Mark     uint32
 	Counters [2]ConntrackCounters
+}
+
+// ConntrackEntry is a snapshot of one confirmed connection. Its operations
+// act on the connection it came from, not on a later reuse of the tuple.
+type ConntrackEntry struct {
+	ConntrackSnapshot
 
 	conn *conn
 }
@@ -98,26 +104,30 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 
 	cn.stateMu.RLock()
 	left := cn.remainingLocked(now)
-	if cn.dying || left < 0 {
-		cn.stateMu.RUnlock()
-		return ConntrackEntry{}, false
-	}
+	dying, udpAssured := cn.dying, cn.udpAssured
 	tcpState, replySeen := cn.tcb.State(), cn.replySeen
 	mark, counters := cn.mark, cn.counters
 	cn.stateMu.RUnlock()
 
 	e := ConntrackEntry{
-		ID:       cn.id,
-		Original: tupleOfID(cn.original.tupleID),
-		Reply:    tupleOfID(reply),
-		Status:   conntrackStatusConfirmed,
-		Timeout:  left,
-		Mark:     mark,
-		Counters: counters,
-		conn:     cn,
+		ConntrackSnapshot: ConntrackSnapshot{
+			ID:       cn.id,
+			Original: tupleOfID(cn.original.tupleID),
+			Reply:    tupleOfID(reply),
+			Timeout:  max(0, left),
+			Mark:     mark,
+			Counters: counters,
+		},
+		conn: cn,
+	}
+	if cn.getFinalizeResult() == finalizeResultSuccess {
+		e.Status |= conntrackStatusConfirmed
 	}
 	if replySeen {
 		e.Status |= conntrackStatusSeenReply
+	}
+	if dying {
+		e.Status |= conntrackStatusDying
 	}
 	if sourceManip.rewritesTuple() {
 		e.Status |= conntrackStatusSrcNAT
@@ -133,7 +143,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 	}
 	switch e.Original.TransProto {
 	case header.UDPProtocolNumber:
-		if replySeen {
+		if udpAssured {
 			e.Status |= conntrackStatusAssured
 		}
 	case header.TCPProtocolNumber:
@@ -152,7 +162,89 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 			e.TCPState = conntrackTCPTimeWait
 		}
 	}
-	return e, true
+	return e, !dying && left >= 0
+}
+
+const (
+	conntrackInfoEstablished = iota
+	conntrackInfoRelated
+	conntrackInfoNew
+	conntrackInfoEstablishedReply
+	conntrackInfoRelatedReply
+)
+
+// +stateify savable
+type packetConntrack struct {
+	tuple       *tuple
+	info        uint32
+	preAttached bool
+}
+
+// PacketConntrack returns the connection and classification visible to the table.
+func (pk *PacketBuffer) PacketConntrack(table TableID) (ConntrackSnapshot, uint32, bool) {
+	a := pk.logConntrack
+	if a.tuple == nil || (table == RawID && !a.preAttached) {
+		return ConntrackSnapshot{}, 0, false
+	}
+	cn := a.tuple.conn
+	e, _ := cn.snapshot(cn.ct.clock.NowMonotonic())
+	return e.ConntrackSnapshot, a.info, true
+}
+
+// AttachICMPErrorConntrack attaches the reverse of the triggering packet's connection before OUTPUT.
+func (pk *PacketBuffer) AttachICMPErrorConntrack(trigger *PacketBuffer) {
+	t := trigger.logConntrack.tuple
+	if t == nil {
+		return
+	}
+	tuple, info := &t.conn.original, uint32(conntrackInfoRelated)
+	if !t.reply {
+		info = conntrackInfoRelatedReply
+		tuple = &t.conn.reply
+	}
+	pk.logConntrack = packetConntrack{tuple: tuple, info: info, preAttached: true}
+}
+
+func (pk *PacketBuffer) conntrackInfo(reply, seenReply bool) uint32 {
+	if pk.isConntrackError() {
+		if reply {
+			return conntrackInfoRelatedReply
+		}
+		return conntrackInfoRelated
+	}
+	if reply {
+		return conntrackInfoEstablishedReply
+	}
+	if seenReply {
+		return conntrackInfoEstablished
+	}
+	return conntrackInfoNew
+}
+
+func (pk *PacketBuffer) isConntrackError() bool {
+	switch pk.TransportProtocolNumber {
+	case header.ICMPv4ProtocolNumber:
+		h := header.ICMPv4(pk.TransportHeader().Slice())
+		if len(h) < header.ICMPv4MinimumSize {
+			return false
+		}
+		switch h.Type() {
+		case header.ICMPv4DstUnreachable, header.ICMPv4TimeExceeded,
+			header.ICMPv4ParamProblem:
+			return true
+		}
+	case header.ICMPv6ProtocolNumber:
+		h := header.ICMPv6(pk.TransportHeader().Slice())
+		if len(h) < header.ICMPv6MinimumSize {
+			return false
+		}
+		switch h.Type() {
+		case header.ICMPv6DstUnreachable, header.ICMPv6PacketTooBig,
+			header.ICMPv6TimeExceeded, header.ICMPv6ParamProblem:
+			return true
+		}
+	}
+	return false
 }
 
 // TakeCounters returns and clears the counters of the snapshotted connection.

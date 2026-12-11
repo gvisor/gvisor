@@ -33,7 +33,7 @@ type AcceptTarget struct {
 }
 
 // Action implements Target.Action.
-func (*AcceptTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
+func (*AcceptTarget) Action(*PacketBuffer, TargetContext) (RuleVerdict, int) {
 	return RuleAccept, 0
 }
 
@@ -46,7 +46,7 @@ type DropTarget struct {
 }
 
 // Action implements Target.Action.
-func (*DropTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
+func (*DropTarget) Action(*PacketBuffer, TargetContext) (RuleVerdict, int) {
 	return RuleDrop, 0
 }
 
@@ -83,7 +83,8 @@ type RejectIPv4Target struct {
 }
 
 // Action implements Target.Action.
-func (rt *RejectIPv4Target) Action(pkt *PacketBuffer, hook Hook, _ *Route, _ AddressableEndpoint) (RuleVerdict, int) {
+func (rt *RejectIPv4Target) Action(pkt *PacketBuffer, ctx TargetContext) (RuleVerdict, int) {
+	hook := ctx.Hook
 	switch hook {
 	case Input, Forward, Output:
 		// There is nothing reasonable for us to do in response to an error here;
@@ -131,7 +132,8 @@ type RejectIPv6Target struct {
 }
 
 // Action implements Target.Action.
-func (rt *RejectIPv6Target) Action(pkt *PacketBuffer, hook Hook, _ *Route, _ AddressableEndpoint) (RuleVerdict, int) {
+func (rt *RejectIPv6Target) Action(pkt *PacketBuffer, ctx TargetContext) (RuleVerdict, int) {
+	hook := ctx.Hook
 	switch hook {
 	case Input, Forward, Output:
 		// There is nothing reasonable for us to do in response to an error here;
@@ -156,7 +158,7 @@ type ErrorTarget struct {
 }
 
 // Action implements Target.Action.
-func (*ErrorTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
+func (*ErrorTarget) Action(*PacketBuffer, TargetContext) (RuleVerdict, int) {
 	log.Debugf("ErrorTarget triggered.")
 	return RuleDrop, 0
 }
@@ -173,7 +175,7 @@ type UserChainTarget struct {
 }
 
 // Action implements Target.Action.
-func (*UserChainTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
+func (*UserChainTarget) Action(*PacketBuffer, TargetContext) (RuleVerdict, int) {
 	log.BugTracebackOnce(fmt.Errorf("UserChainTarget should never be called"))
 	return RuleDrop, 0
 }
@@ -188,7 +190,7 @@ type ReturnTarget struct {
 }
 
 // Action implements Target.Action.
-func (*ReturnTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
+func (*ReturnTarget) Action(*PacketBuffer, TargetContext) (RuleVerdict, int) {
 	return RuleReturn, 0
 }
 
@@ -223,7 +225,8 @@ type DNATTarget struct {
 }
 
 // Action implements Target.Action.
-func (rt *DNATTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, addressEP AddressableEndpoint) (RuleVerdict, int) {
+func (rt *DNATTarget) Action(pkt *PacketBuffer, ctx TargetContext) (RuleVerdict, int) {
+	hook, r := ctx.Hook, ctx.Route
 	// Sanity check.
 	if rt.NetworkProtocol != pkt.NetworkProtocolNumber {
 		panic(fmt.Sprintf(
@@ -260,7 +263,8 @@ type RedirectTarget struct {
 }
 
 // Action implements Target.Action.
-func (rt *RedirectTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, addressEP AddressableEndpoint) (RuleVerdict, int) {
+func (rt *RedirectTarget) Action(pkt *PacketBuffer, ctx TargetContext) (RuleVerdict, int) {
+	hook, r, addressEP := ctx.Hook, ctx.Route, ctx.AddressEP
 	// Sanity check.
 	if rt.NetworkProtocol != pkt.NetworkProtocolNumber {
 		panic(fmt.Sprintf(
@@ -372,7 +376,8 @@ func natAction(pkt *PacketBuffer, hook Hook, r *Route, portsOrIdents PortOrIdent
 }
 
 // Action implements Target.Action.
-func (st *SNATTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, _ AddressableEndpoint) (RuleVerdict, int) {
+func (st *SNATTarget) Action(pkt *PacketBuffer, ctx TargetContext) (RuleVerdict, int) {
+	hook, r := ctx.Hook, ctx.Route
 	// Sanity check.
 	if st.NetworkProtocol != pkt.NetworkProtocolNumber {
 		panic(fmt.Sprintf(
@@ -406,7 +411,8 @@ type MasqueradeTarget struct {
 }
 
 // Action implements Target.Action.
-func (mt *MasqueradeTarget) Action(pkt *PacketBuffer, hook Hook, r *Route, addressEP AddressableEndpoint) (RuleVerdict, int) {
+func (mt *MasqueradeTarget) Action(pkt *PacketBuffer, ctx TargetContext) (RuleVerdict, int) {
+	hook, r, addressEP := ctx.Hook, ctx.Route, ctx.AddressEP
 	// Sanity check.
 	if mt.NetworkProtocol != pkt.NetworkProtocolNumber {
 		panic(fmt.Sprintf(
@@ -454,6 +460,6 @@ type CTTarget struct {
 }
 
 // Action implements Target.Action. It is a no-op that accepts the packet.
-func (*CTTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
+func (*CTTarget) Action(*PacketBuffer, TargetContext) (RuleVerdict, int) {
 	return RuleAccept, 0
 }

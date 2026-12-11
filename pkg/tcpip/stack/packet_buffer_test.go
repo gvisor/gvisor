@@ -25,6 +25,86 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
+func TestPacketFileCredentialsDoNotSurviveIngress(t *testing.T) {
+	var opts tcpip.SocketOptions
+	opts.InitFileCredentials(123, 456)
+	pkt := NewPacketBuffer(PacketBufferOptions{})
+	defer pkt.DecRef()
+	pkt.FileCredentials = opts.FileCredentials()
+	out := pkt.Clone()
+	defer out.DecRef()
+	if uid, gid, ok := out.FileCredentials.IDs(); !ok || uid != 123 || gid != 456 {
+		t.Errorf("outbound clone file credentials = %d/%d (%t), want 123/456", uid, gid, ok)
+	}
+	in := pkt.CloneToInbound()
+	defer in.DecRef()
+	if uid, gid, ok := in.FileCredentials.IDs(); ok {
+		t.Errorf("inbound clone exposes sending file credentials %d/%d", uid, gid)
+	}
+}
+
+func TestNetworkPacketCopyExcludesLinkAndSpansViews(t *testing.T) {
+	var buf buffer.Buffer
+	if err := buf.Append(buffer.NewViewWithData([]byte("ether-ip"))); err != nil {
+		t.Fatalf("buf.Append() = %v", err)
+	}
+	if err := buf.Append(buffer.NewViewWithData([]byte("-udp-body"))); err != nil {
+		t.Fatalf("buf.Append() = %v", err)
+	}
+	pk := NewPacketBuffer(PacketBufferOptions{
+		Payload: buf,
+	})
+	defer pk.DecRef()
+
+	if _, ok := pk.LinkHeader().Consume(6); !ok {
+		t.Fatalf("pk.LinkHeader().Consume(6) = _, false; want _, true")
+	}
+	if _, ok := pk.NetworkHeader().Consume(2); !ok {
+		t.Fatalf("pk.NetworkHeader().Consume(2) = _, false; want _, true")
+	}
+	if _, ok := pk.TransportHeader().Consume(4); !ok {
+		t.Fatalf("pk.TransportHeader().Consume(4) = _, false; want _, true")
+	}
+
+	if got, want := pk.NetworkPacketSize(), len("ip-udp-body"); got != want {
+		t.Errorf("pk.NetworkPacketSize() = %d, want %d", got, want)
+	}
+
+	dst := make([]byte, 8)
+	n := pk.CopyNetworkPacket(dst)
+	if n != len(dst) {
+		t.Errorf("pk.CopyNetworkPacket(dst) = %d, want %d", n, len(dst))
+	}
+	if got, want := string(dst), "ip-udp-b"; got != want {
+		t.Errorf("string(dst) = %q, want %q", got, want)
+	}
+
+	t.Run("pushed headers", func(t *testing.T) {
+		pk := NewPacketBuffer(PacketBufferOptions{
+			ReserveHeaderBytes: 16,
+			Payload:            buffer.MakeWithData([]byte("data")),
+		})
+		defer pk.DecRef()
+
+		copy(pk.TransportHeader().Push(3), []byte("UDP"))
+		copy(pk.NetworkHeader().Push(2), []byte("IP"))
+		copy(pk.LinkHeader().Push(3), []byte("ETH"))
+
+		if got, want := pk.NetworkPacketSize(), len("IPUDPdata"); got != want {
+			t.Errorf("pk.NetworkPacketSize() = %d, want %d", got, want)
+		}
+
+		dst := make([]byte, len("IPUDPdata"))
+		n := pk.CopyNetworkPacket(dst)
+		if n != len(dst) {
+			t.Errorf("pk.CopyNetworkPacket(dst) = %d, want %d", n, len(dst))
+		}
+		if got, want := string(dst), "IPUDPdata"; got != want {
+			t.Errorf("string(dst) = %q, want %q", got, want)
+		}
+	})
+}
+
 func TestPacketHeaderPush(t *testing.T) {
 	for _, test := range []struct {
 		name      string

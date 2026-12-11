@@ -596,7 +596,7 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 	// iptables filtering. All packets that reach here are locally generated.
 	outNicName := stk.FindNICNameFromID(e.nic.ID())
 	nft := stk.NFTablesForPacket()
-	if ok := stk.IPTables().CheckOutput(pkt, r, outNicName, nft); !ok {
+	if ok := stk.IPTables().CheckOutput(pkt, stack.TargetContext{Stack: stk, Route: r, OutNIC: r.NICID(), OutName: outNicName}, nft); !ok {
 		// iptables is telling us to drop the packet.
 		e.stats.ip.IPTablesOutputDropped.Increment()
 		return nil
@@ -677,7 +677,7 @@ func (e *endpoint) writePacketPostRouting(r *stack.Route, pkt *stack.PacketBuffe
 	// route or outgoing interface of the packet.
 	outNicName := stk.FindNICNameFromID(e.nic.ID())
 	nft := stk.NFTablesForPacket()
-	if ok := stk.IPTables().CheckPostrouting(pkt, r, e, outNicName, nft); !ok {
+	if ok := stk.IPTables().CheckPostrouting(pkt, stack.TargetContext{Stack: stk, Route: r, AddressEP: e, OutNIC: r.NICID(), OutName: outNicName}, nft); !ok {
 		// iptables is telling us to drop the packet.
 		e.stats.ip.IPTablesPostroutingDropped.Increment()
 		return nil
@@ -794,7 +794,7 @@ func (e *endpoint) forwardPacketWithRoute(route *stack.Route, pkt *stack.PacketB
 
 	inNicName := stk.FindNICNameFromID(e.nic.ID())
 	outNicName := stk.FindNICNameFromID(route.NICID())
-	if ok := stk.IPTables().CheckForward(pkt, inNicName, outNicName); !ok {
+	if ok := stk.IPTables().CheckForward(pkt, stack.TargetContext{Stack: stk, Route: route, InNIC: e.nic, OutNIC: route.NICID(), InName: inNicName, OutName: outNicName}); !ok {
 		// iptables is telling us to drop the packet.
 		e.stats.ip.IPTablesForwardDropped.Increment()
 		return nil
@@ -907,7 +907,7 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 	if ep := e.protocol.findEndpointWithAddress(dstAddr); ep != nil {
 		inNicName := stk.FindNICNameFromID(e.nic.ID())
 		outNicName := stk.FindNICNameFromID(ep.nic.ID())
-		if ok := stk.IPTables().CheckForward(pkt, inNicName, outNicName); !ok {
+		if ok := stk.IPTables().CheckForward(pkt, stack.TargetContext{Stack: stk, InNIC: e.nic, OutNIC: ep.nic.ID(), InName: inNicName, OutName: outNicName}); !ok {
 			// iptables is telling us to drop the packet.
 			e.stats.ip.IPTablesForwardDropped.Increment()
 			return nil
@@ -921,7 +921,7 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 		}
 
 		// The packet originally arrived on e so provide its NIC as the input NIC.
-		ep.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
+		ep.handleValidatedPacket(h, pkt, e.nic)
 		return nil
 	}
 
@@ -1010,7 +1010,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		inNicName := stk.FindNICNameFromID(nicID)
 		pkt.InputNICID = nicID
 		nft := stk.NFTablesForPacket()
-		if ok := stk.IPTables().CheckPrerouting(pkt, e, inNicName, nft); !ok {
+		if ok := stk.IPTables().CheckPrerouting(pkt, stack.TargetContext{Stack: stk, AddressEP: e, InNIC: e.nic, InName: inNicName}, nft); !ok {
 			// iptables is telling us to drop the packet.
 			stats.IPTablesPreroutingDropped.Increment()
 			return
@@ -1026,7 +1026,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	// CheckPrerouting can modify the backing storage of the packet, so refresh
 	// the header.
 	h = header.IPv4(pkt.NetworkHeader().Slice())
-	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
+	e.handleValidatedPacket(h, pkt, e.nic)
 }
 
 // handleLocalPacket is like HandlePacket except it does not perform the
@@ -1053,7 +1053,7 @@ func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum 
 	h := header.IPv4(hView.AsSlice())
 	defer hView.Release()
 
-	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
+	e.handleValidatedPacket(h, pkt, e.nic)
 }
 
 func validateAddressesForForwarding(h header.IPv4) ip.ForwardingError {
@@ -1241,7 +1241,7 @@ func (e *endpoint) forwardMulticastPacketForOutgoingInterface(pkt *stack.PacketB
 	return e.forwardPacketWithRoute(route, pkt, true /* updateOptions */)
 }
 
-func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer, inNICName string) {
+func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer, inNIC stack.NetworkInterface) {
 	pkt.NICID = e.nic.ID()
 
 	// Raw socket packets are delivered based solely on the transport protocol
@@ -1287,7 +1287,7 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		}
 
 		if e.IsInGroup(dstAddr) {
-			e.deliverPacketLocally(h, pkt, inNICName)
+			e.deliverPacketLocally(h, pkt, inNIC)
 			return
 		}
 
@@ -1308,7 +1308,7 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		pkt.NetworkPacketInfo.LocalAddressTemporary = addressEndpoint.Temporary()
 		subnet := addressEndpoint.AddressWithPrefix().Masked()
 		pkt.NetworkPacketInfo.LocalAddressBroadcast = header.IsIPv4SubnetBroadcast(subnet, dstAddr) || dstAddr == header.IPv4Broadcast
-		e.deliverPacketLocally(h, pkt, inNICName)
+		e.deliverPacketLocally(h, pkt, inNIC)
 	} else if e.Forwarding() {
 		e.handleForwardingError(e.forwardUnicastPacket(pkt))
 	} else {
@@ -1358,13 +1358,13 @@ func (e *endpoint) handleForwardingError(err ip.ForwardingError) {
 	stats.Forwarding.Errors.Increment()
 }
 
-func (e *endpoint) deliverPacketLocally(h header.IPv4, pkt *stack.PacketBuffer, inNICName string) {
+func (e *endpoint) deliverPacketLocally(h header.IPv4, pkt *stack.PacketBuffer, inNIC stack.NetworkInterface) {
 	stats := e.stats
 	stk := e.protocol.stack
 	// iptables filtering. All packets that reach here are intended for
 	// this machine and will not be forwarded.
 	nft := stk.NFTablesForPacket()
-	if ok := stk.IPTables().CheckInput(pkt, inNICName, nft); !ok {
+	if ok := stk.IPTables().CheckInput(pkt, stack.TargetContext{Stack: stk, InNIC: inNIC, InName: inNIC.Name()}, nft); !ok {
 		// iptables is telling us to drop the packet.
 		stats.ip.IPTablesInputDropped.Increment()
 		return

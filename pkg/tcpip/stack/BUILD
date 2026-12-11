@@ -243,6 +243,7 @@ go_library(
         "packet_buffer_unsafe.go",
         "packet_endpoint_list_mutex.go",
         "packet_eps_mutex.go",
+        "packet_logger.go",
         "packets_pending_link_resolution_mutex.go",
         "pending_packets.go",
         "rand.go",

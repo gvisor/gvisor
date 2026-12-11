@@ -139,6 +139,10 @@ type PacketBuffer struct {
 	// Only set for locally generated packets.
 	Owner tcpip.PacketOwner
 
+	// FileCredentials identifies the sending socket file independently of
+	// the legacy owner matcher.
+	FileCredentials tcpip.SocketFileCredentials
+
 	// The following fields are only set by the qdisc layer when the packet
 	// is added to a queue.
 	EgressRoute RouteInfo
@@ -178,6 +182,9 @@ type PacketBuffer struct {
 	Mark uint32
 
 	tuple *tuple
+
+	// logConntrack keeps the packet's association after traversal clears tuple.
+	logConntrack packetConntrack
 
 	// onRelease is a function to be run when the packet buffer is no longer
 	// referenced (released back to the pool).
@@ -219,6 +226,7 @@ func (pk *PacketBuffer) DecRef() {
 		}
 
 		pk.buf.Release()
+		pk.logConntrack = packetConntrack{}
 		pkPool.Put(pk)
 	})
 }
@@ -279,6 +287,30 @@ func (pk *PacketBuffer) HeaderSize() int {
 // Size returns the size of packet in bytes.
 func (pk *PacketBuffer) Size() int {
 	return int(pk.buf.Size()) - pk.headerOffset()
+}
+
+// NetworkPacketSize returns the size in bytes of the packet starting at the
+// IP header, or zero if the network header is not present.
+func (pk *PacketBuffer) NetworkPacketSize() int {
+	if pk.headers[networkHeader].length == 0 {
+		return 0
+	}
+	return int(pk.buf.Size()) - pk.headerOffsetOf(networkHeader)
+}
+
+// CopyNetworkPacket copies at most len(dst) bytes of the packet, starting at
+// the IP header, into dst and returns the number of bytes copied. It does not
+// allocate or copy the full underlying buffer.
+func (pk *PacketBuffer) CopyNetworkPacket(dst []byte) int {
+	length := min(len(dst), pk.NetworkPacketSize())
+	if length == 0 {
+		return 0
+	}
+	n := 0
+	pk.buf.SubApply(pk.headerOffsetOf(networkHeader), length, func(v *buffer.View) {
+		n += copy(dst[n:length], v.AsSlice())
+	})
+	return n
 }
 
 // MemSize returns the estimation size of the pk in memory, including backing
@@ -397,6 +429,7 @@ func (pk *PacketBuffer) Clone() *PacketBuffer {
 	newPk.headers = pk.headers
 	newPk.Hash = pk.Hash
 	newPk.Owner = pk.Owner
+	newPk.FileCredentials = pk.FileCredentials
 	newPk.Mark = pk.Mark
 	newPk.GSOOptions = pk.GSOOptions
 	newPk.EgressRoute = pk.EgressRoute
@@ -411,6 +444,7 @@ func (pk *PacketBuffer) Clone() *PacketBuffer {
 	newPk.GROSegmentSize = pk.GROSegmentSize
 	newPk.NetworkPacketInfo = pk.NetworkPacketInfo
 	newPk.tuple = pk.tuple
+	newPk.logConntrack = pk.logConntrack
 	newPk.InitRefs()
 	return newPk
 }
@@ -453,6 +487,7 @@ func (pk *PacketBuffer) CloneToInbound() *PacketBuffer {
 	newPk.reserved = pk.AvailableHeaderBytes()
 	newPk.Mark = pk.Mark
 	newPk.tuple = pk.tuple
+	newPk.logConntrack = pk.logConntrack
 	newPk.dnatDone = pk.dnatDone
 	newPk.snatDone = pk.snatDone
 	return newPk
@@ -489,6 +524,7 @@ func (pk *PacketBuffer) DeepCopyForForwarding(reservedHeaderBytes int) *PacketBu
 	}
 
 	newPk.tuple = pk.tuple
+	newPk.logConntrack = pk.logConntrack
 	newPk.Mark = pk.Mark
 	newPk.InputNICID = pk.InputNICID
 

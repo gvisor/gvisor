@@ -140,7 +140,8 @@ type Stack struct {
 
 	// tables are the iptables packet filtering and manipulation rules.
 	// TODO(gvisor.dev/issue/4595): S/R this field.
-	tables *IPTables `state:"nosave"`
+	tables       *IPTables                        `state:"nosave"`
+	packetLogger atomic.Pointer[packetLoggerSlot] `state:"nosave"`
 
 	// nftables publishes the ruleset and its hook availability as one RCU snapshot.
 	nftables atomic.Pointer[nftablesSnapshot] `state:"nosave"`
@@ -659,6 +660,14 @@ func (s *Stack) NICForwarding(id tcpip.NICID, protocol tcpip.NetworkProtocolNumb
 	}
 
 	return nic.forwarding(protocol)
+}
+
+// DefaultForwarding reports whether forwarding is enabled by default for new NICs.
+func (s *Stack) DefaultForwarding(protocol tcpip.NetworkProtocolNumber) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, enabled := s.defaultForwardingEnabled[protocol]
+	return enabled
 }
 
 // SetForwardingDefaultAndAllNICs sets packet forwarding for all NICs for the

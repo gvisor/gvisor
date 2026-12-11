@@ -208,10 +208,10 @@ func TestNATedConnectionReap(t *testing.T) {
 		t.Fatalf("got getTupleID(...) = (%#v, %d), want = (_, %d)", originalTID, res, getTupleIDOKAndAllowNewConn)
 	}
 
-	if !iptables.CheckPrerouting(pkt, nil /* addressEP */, "" /* inNicName */, nil /* nft */) {
+	if !iptables.CheckPrerouting(pkt, TargetContext{}, nil) {
 		t.Fatal("got ipt.CheckPrerouting(...) = false, want = true")
 	}
-	if !iptables.CheckInput(pkt, "" /* inNicName */, nil /* nft */) {
+	if !iptables.CheckInput(pkt, TargetContext{}, nil) {
 		t.Fatal("got ipt.CheckInput(...) = false, want = true")
 	}
 
@@ -339,14 +339,14 @@ func TestNATAlwaysPerformed(t *testing.T) {
 			dnatHook: func(t *testing.T, iptables *IPTables, pkt *PacketBuffer) {
 				t.Helper()
 
-				if !iptables.CheckPrerouting(pkt, nil /* addressEP */, "" /* inNicName */, nil /* nft */) {
+				if !iptables.CheckPrerouting(pkt, TargetContext{}, nil) {
 					t.Fatal("got iptables.CheckPrerouting(...) = false, want = true")
 				}
 			},
 			snatHook: func(t *testing.T, iptables *IPTables, pkt *PacketBuffer) {
 				t.Helper()
 
-				if !iptables.CheckInput(pkt, "" /* inNicName */, nil /* nft */) {
+				if !iptables.CheckInput(pkt, TargetContext{}, nil) {
 					t.Fatal("got iptables.CheckInput(...) = false, want = true")
 				}
 			},
@@ -363,7 +363,7 @@ func TestNATAlwaysPerformed(t *testing.T) {
 						Loop: PacketLoop,
 					},
 				}
-				if !iptables.CheckOutput(pkt, &r, "" /* outNicName */, nil /* nft */) {
+				if !iptables.CheckOutput(pkt, TargetContext{Route: &r}, nil) {
 					t.Fatal("got iptables.CheckOutput(...) = false, want = true")
 				}
 			},
@@ -377,7 +377,7 @@ func TestNATAlwaysPerformed(t *testing.T) {
 						Loop: PacketLoop,
 					},
 				}
-				if !iptables.CheckPostrouting(pkt, &r, nil /* addressEP */, "" /* outNicName */, nil /* nft */) {
+				if !iptables.CheckPostrouting(pkt, TargetContext{Route: &r}, nil) {
 					t.Fatal("got iptables.CheckPostrouting(...) = false, want = true")
 				}
 			},
@@ -424,11 +424,11 @@ func TestIsNATApplied(t *testing.T) {
 		iptables := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(0 /* seed */)))
 		iptables.ForceReplaceTable(NATID, iptables.GetTable(NATID, ipv6), ipv6)
 		pkt := v6PacketBuffer()
-		if !iptables.CheckPrerouting(pkt, nil /* addressEP */, "" /* inNicName */, nil /* nft */) {
+		if !iptables.CheckPrerouting(pkt, TargetContext{}, nil) {
 			t.Fatal("got iptables.CheckPrerouting(...) = false, want = true")
 		}
 		cn := pkt.tuple.conn
-		if !iptables.CheckInput(pkt, "" /* inNicName */, nil /* nft */) {
+		if !iptables.CheckInput(pkt, TargetContext{}, nil) {
 			t.Fatal("got iptables.CheckInput(...) = false, want = true")
 		}
 		cn.mu.RLock()
@@ -449,13 +449,13 @@ func TestIsNATApplied(t *testing.T) {
 		iptables := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(0 /* seed */)))
 		iptables.ReplaceTable(NATID, natTableWithRule(Prerouting, &DNATTarget{NetworkProtocol: header.IPv6ProtocolNumber, Addr: nattedAddr, Port: nattedPort, ChangeAddress: true, ChangePort: true}), ipv6)
 		pkt := v6PacketBuffer()
-		if !iptables.CheckPrerouting(pkt, nil /* addressEP */, "" /* inNicName */, nil /* nft */) {
+		if !iptables.CheckPrerouting(pkt, TargetContext{}, nil) {
 			t.Fatal("got iptables.CheckPrerouting(...) = false, want = true")
 		}
 		// The hooks release the packet's connection after the last hook, so
 		// keep a reference to it.
 		cn := pkt.tuple.conn
-		if !iptables.CheckInput(pkt, "" /* inNicName */, nil /* nft */) {
+		if !iptables.CheckInput(pkt, TargetContext{}, nil) {
 			t.Fatal("got iptables.CheckInput(...) = false, want = true")
 		}
 		if !cn.IsNATApplied(DNAT) {
@@ -470,11 +470,11 @@ func TestIsNATApplied(t *testing.T) {
 		iptables := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(0 /* seed */)))
 		iptables.ReplaceTable(NATID, natTableWithRule(Postrouting, &SNATTarget{NetworkProtocol: header.IPv6ProtocolNumber, Addr: nattedAddr, Port: nattedPort, ChangeAddress: true, ChangePort: true}), ipv6)
 		pkt := v6PacketBuffer()
-		if !iptables.CheckOutput(pkt, &r, "" /* outNicName */, nil /* nft */) {
+		if !iptables.CheckOutput(pkt, TargetContext{Route: &r}, nil) {
 			t.Fatal("got iptables.CheckOutput(...) = false, want = true")
 		}
 		cn := pkt.tuple.conn
-		if !iptables.CheckPostrouting(pkt, &r, nil /* addressEP */, "" /* outNicName */, nil /* nft */) {
+		if !iptables.CheckPostrouting(pkt, TargetContext{Route: &r}, nil) {
 			t.Fatal("got iptables.CheckPostrouting(...) = false, want = true")
 		}
 		if !cn.IsNATApplied(SNAT) {
@@ -499,11 +499,11 @@ func TestIsNATApplied(t *testing.T) {
 
 		// srcAddr:srcPort is SNATed to nattedAddr:srcPort.
 		pkt := v6PacketBuffer()
-		if !iptables.CheckOutput(pkt, &r, "" /* outNicName */, nil /* nft */) {
+		if !iptables.CheckOutput(pkt, TargetContext{Route: &r}, nil) {
 			t.Fatal("got iptables.CheckOutput(...) = false, want = true")
 		}
 		first := pkt.tuple.conn
-		if !iptables.CheckPostrouting(pkt, &r, nil /* addressEP */, "" /* outNicName */, nil /* nft */) {
+		if !iptables.CheckPostrouting(pkt, TargetContext{Route: &r}, nil) {
 			t.Fatal("got iptables.CheckPostrouting(...) = false, want = true")
 		}
 		if !first.IsNATApplied(SNAT) {
@@ -512,11 +512,11 @@ func TestIsNATApplied(t *testing.T) {
 
 		// nattedAddr:srcPort matches no rule, but its reply tuple is taken.
 		pkt = v6PacketBufferWithSrcAddr(nattedAddr)
-		if !iptables.CheckOutput(pkt, &r, "" /* outNicName */, nil /* nft */) {
+		if !iptables.CheckOutput(pkt, TargetContext{Route: &r}, nil) {
 			t.Fatal("got iptables.CheckOutput(...) = false, want = true")
 		}
 		cn := pkt.tuple.conn
-		if !iptables.CheckPostrouting(pkt, &r, nil /* addressEP */, "" /* outNicName */, nil /* nft */) {
+		if !iptables.CheckPostrouting(pkt, TargetContext{Route: &r}, nil) {
 			t.Fatal("got iptables.CheckPostrouting(...) = false, want = true")
 		}
 		cn.mu.RLock()
@@ -558,10 +558,10 @@ func TestNATConflict(t *testing.T) {
 			checkIPTables: func(t *testing.T, iptables *IPTables, pkt *PacketBuffer, lastHookOK bool) {
 				t.Helper()
 
-				if !iptables.CheckPrerouting(pkt, nil /* addressEP */, "" /* inNicName */, nil /* nft */) {
+				if !iptables.CheckPrerouting(pkt, TargetContext{}, nil) {
 					t.Fatal("got ipt.CheckPrerouting(...) = false, want = true")
 				}
-				if got := iptables.CheckInput(pkt, "" /* inNicName */, nil /* nft */); got != lastHookOK {
+				if got := iptables.CheckInput(pkt, TargetContext{}, nil); got != lastHookOK {
 					t.Fatalf("got ipt.CheckInput(...) = %t, want = %t", got, lastHookOK)
 				}
 			},
@@ -578,10 +578,10 @@ func TestNATConflict(t *testing.T) {
 						Loop: PacketLoop,
 					},
 				}
-				if !iptables.CheckOutput(pkt, &r, "" /* outNicName */, nil /* nft */) {
+				if !iptables.CheckOutput(pkt, TargetContext{Route: &r}, nil) {
 					t.Fatal("got iptables.CheckOutput(...) = false, want = true")
 				}
-				if got := iptables.CheckPostrouting(pkt, &r, nil /* addressEP */, "" /* outNicName */, nil /* nft */); got != lastHookOK {
+				if got := iptables.CheckPostrouting(pkt, TargetContext{Route: &r}, nil); got != lastHookOK {
 					t.Fatalf("got iptables.CheckPostrouting(...) = %t, want = %t", got, lastHookOK)
 				}
 			},
@@ -654,7 +654,7 @@ type jumpTarget struct {
 	target int
 }
 
-func (jt *jumpTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
+func (jt *jumpTarget) Action(*PacketBuffer, TargetContext) (RuleVerdict, int) {
 	return RuleJump, jt.target
 }
 
@@ -689,7 +689,7 @@ func TestIPTablesJumpLoop(t *testing.T) {
 
 	// This should drop the packet (due to exceeding maxJumps) without a stack overflow.
 	pkt := v6PacketBuffer()
-	if iptables.CheckInput(pkt, "", nil /* nft */) {
+	if iptables.CheckInput(pkt, TargetContext{}, nil) {
 		t.Errorf("CheckInput with jump loop expected to drop packet, but got accept")
 	}
 }

@@ -48,6 +48,76 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
+type transplantPacketLogger struct {
+	marks []uint32
+}
+
+func (l *transplantPacketLogger) LogPacket(pkt *stack.PacketBuffer, _ stack.TargetContext, _ *stack.PacketLogRule) {
+	l.marks = append(l.marks, pkt.Mark)
+}
+
+type transplantLogTarget struct{}
+
+func (transplantLogTarget) Action(pkt *stack.PacketBuffer, ctx stack.TargetContext) (stack.RuleVerdict, int) {
+	if l := ctx.PacketLogger(); l != nil {
+		l.LogPacket(pkt, ctx, &stack.PacketLogRule{})
+	}
+	return stack.RuleAccept, 0
+}
+
+func TestLegacyPacketLoggerFollowsTransplantedNIC(t *testing.T) {
+	opts := stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, Clock: faketime.NewManualClock()}
+	donor, recipient := stack.New(opts), stack.New(opts)
+	t.Cleanup(donor.Close)
+	t.Cleanup(recipient.Close)
+	link := channel.New(2, 1500, "")
+	t.Cleanup(link.Close)
+	const nicID = 1
+	if err := donor.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %s", err)
+	}
+	local := testutil.MustParse4("192.0.2.1")
+	remote := testutil.MustParse4("192.0.2.2")
+	address := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(local, 24)}
+	if err := donor.AddProtocolAddress(nicID, address, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %s", err)
+	}
+	donor.SetRouteTable([]tcpip.Route{{Destination: tcpip.FullPrefix(remote).Masked(), NIC: nicID}})
+	table := donor.IPTables().GetTable(stack.FilterID, false)
+	table.Rules = slices.Clone(table.Rules)
+	table.Rules[table.BuiltinChains[stack.Output]].Target = transplantLogTarget{}
+	donor.IPTables().ForceReplaceTable(stack.FilterID, table, false)
+	oldLogger := &transplantPacketLogger{}
+	donor.InstallPacketLogger(oldLogger)
+	recipient.ReplaceConfig(donor)
+	route, err := recipient.FindRoute(nicID, local, remote, ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRoute: %s", err)
+	}
+	defer route.Release()
+	newLogger := &transplantPacketLogger{}
+	for mark := uint32(1); mark <= 2; mark++ {
+		if mark == 2 {
+			recipient.InstallPacketLogger(newLogger)
+		}
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: int(route.MaxHeaderLength())})
+		pkt.Mark = mark
+		err := route.WritePacket(stack.NetworkHeaderParams{TTL: route.DefaultTTL(), Protocol: 253}, pkt)
+		pkt.DecRef()
+		if err != nil {
+			t.Fatalf("WritePacket(mark=%d): %s", mark, err)
+		}
+		sent := link.Read()
+		if sent == nil {
+			t.Fatalf("packet with mark %d was not sent", mark)
+		}
+		sent.DecRef()
+	}
+	if len(oldLogger.marks) != 0 || !slices.Equal(newLogger.marks, []uint32{2}) {
+		t.Fatalf("donor and recipient loggers observed %v and %v; want [] and [2]", oldLogger.marks, newLogger.marks)
+	}
+}
+
 func TestClockResolution(t *testing.T) {
 	for _, test := range []struct {
 		name string
