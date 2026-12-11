@@ -207,11 +207,14 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 	case "kernel":
 		return map[string]kernfs.Inode{
 			"cap_last_cap":       fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", linux.CAP_LAST_CAP))),
+			"dmesg_restrict":     fs.newInode(ctx, root, 0644, &logSysctl{kernel: k, setting: logDmesgRestrict}),
 			"hostname":           fs.newInode(ctx, root, 0444, &hostnameData{}),
 			"domainname":         fs.newInode(ctx, root, 0444, &domainnameData{}),
 			"overflowgid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowGID))),
 			"overflowuid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowUID))),
 			"pid_max":            fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", kernel.TasksLimit))),
+			"printk":             fs.newInode(ctx, root, 0644, &logSysctl{kernel: k, setting: logPrintk}),
+			"printk_devkmsg":     fs.newInode(ctx, root, 0644, &logSysctl{kernel: k, setting: logPrintkDevkmsg}),
 			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
 			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
 			"shmall":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMALL)),
