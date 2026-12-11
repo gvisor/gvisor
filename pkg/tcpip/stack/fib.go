@@ -29,7 +29,8 @@ import (
 // This file holds the policy routing of a stack: the routing rules, the lookup
 // that applies them, and the insert and delete operations of a netlink client.
 // The routes of all tables share the list routeTable, sorted by prefix length
-// (longest first) and then by metric. A rule selects the routes of one table.
+// (longest first), TOS (exact before wildcard), then metric. A rule selects
+// the routes of one table.
 // The rules and the lookup follow net/core/fib_rules.c and net/ipv4/fib_trie.c
 // of Linux.
 
@@ -591,7 +592,7 @@ func sameRouteNextHop(a, b *tcpip.Route) bool {
 		a.MTU == b.MTU && a.Flags == b.Flags
 }
 
-// insertRouteLocked adds the route in the order of prefix length and metric.
+// insertRouteLocked orders routes by longest prefix, highest TOS, then lowest metric.
 // A route that goes first lands before the routes with the same key.
 //
 // +checklocks:s.routeMu
@@ -601,10 +602,20 @@ func (s *Stack) insertRouteLocked(route *tcpip.Route, first bool) {
 	prefix := route.Destination.Bits()
 	for n := s.routeTable.Front(); n != nil; n = n.Next() {
 		np := n.Destination.Bits()
-		if np < prefix || (np == prefix && (n.Metric > route.Metric || (first && n.Metric == route.Metric))) {
-			s.routeTable.InsertBefore(n, route)
-			return
+		switch {
+		case np != prefix:
+			if np > prefix {
+				continue
+			}
+		case n.TOS != route.TOS:
+			if n.TOS > route.TOS {
+				continue
+			}
+		case n.Metric < route.Metric || (n.Metric == route.Metric && !first):
+			continue
 		}
+		s.routeTable.InsertBefore(n, route)
+		return
 	}
 	s.routeTable.PushBack(route)
 }

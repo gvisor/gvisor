@@ -55,7 +55,7 @@ type RouteAttrs struct {
 	Table uint32
 
 	// Metric is the priority of the route. A lower value wins between routes
-	// with the same prefix length.
+	// with the same prefix and TOS.
 	Metric uint32
 
 	// Protocol is the origin of the route, an RTPROT_* constant of Linux.
