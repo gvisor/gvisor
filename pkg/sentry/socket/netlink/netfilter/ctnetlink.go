@@ -366,7 +366,10 @@ func parseConntrackFilter(family uint8, v nlmsg.AttrsView) (conntrackFilter, *sy
 				f.orig = t
 			}
 		case ctaMark, ctaMarkMask, ctaID:
-			if len(data) != 4 {
+			if len(data) < 4 {
+				return f, syserr.ErrRange
+			}
+			if len(data) > 4 {
 				return f, syserr.ErrInvalidArgument
 			}
 			value := binary.BigEndian.Uint32(data)

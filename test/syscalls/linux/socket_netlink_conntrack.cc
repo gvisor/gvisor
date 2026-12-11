@@ -92,20 +92,55 @@ std::optional<uint64_t> OriginalPacketCount(const nlmsghdr* hdr) {
   return std::nullopt;
 }
 
+void AddOutputRule(const FileDescriptor& fd, const char* table,
+                   const char* chain, const std::vector<char>& expressions,
+                   uint32_t seq) {
+  auto rule = NlBatchReq()
+                  .SeqStart(seq)
+                  .Req(NlReq("newrule req ack create inet")
+                           .Seq(seq + 1)
+                           .StrAttr(NFTA_RULE_TABLE, table)
+                           .StrAttr(NFTA_RULE_CHAIN, chain)
+                           .RawAttr(NFTA_RULE_EXPRESSIONS, expressions.data(),
+                                    expressions.size())
+                           .Build())
+                  .SeqEnd(seq + 2)
+                  .Build();
+  ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
+      fd, seq, seq + 2, rule.data(), rule.size()));
+}
+
+void EnableOutputTracking(const FileDescriptor& fd, const char* table,
+                          uint32_t seq) {
+  constexpr char kChain[] = "track_output";
+  ASSERT_NO_FATAL_FAILURE(AddDefaultBaseChain({.fd = fd,
+                                               .table_name = table,
+                                               .chain_name = kChain,
+                                               .seq = seq,
+                                               .chain_type = "filter",
+                                               .hook_num = NF_INET_LOCAL_OUT}));
+  const auto state = NlNestedAttr()
+                         .U32Attr(NFTA_CT_DREG, NFT_REG_1)
+                         .U32Attr(NFTA_CT_KEY, NFT_CT_STATE)
+                         .Build();
+  const auto expr = NlNestedAttr()
+                        .StrAttr(NFTA_EXPR_NAME, "ct")
+                        .RawAttr(NFTA_EXPR_DATA, state.data(), state.size())
+                        .Build();
+  ASSERT_NO_FATAL_FAILURE(
+      AddOutputRule(fd, table, kChain, NlListAttr().Add(expr).Build(), seq + 3));
+}
+
 TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
   uint32_t seq = 1;
   constexpr char kTable[] = "ctnetlink_tracking";
-  AddDefaultTable({.fd = fd, .table_name = kTable, .seq = seq});
+  ASSERT_NO_FATAL_FAILURE(
+      AddDefaultTable({.fd = fd, .table_name = kTable, .seq = seq}));
   seq += 3;
-  AddDefaultBaseChain({.fd = fd,
-                       .table_name = kTable,
-                       .seq = seq,
-                       .chain_type = "nat",
-                       .hook_num = NF_INET_POST_ROUTING,
-                       .hook_priority = 100});
-  seq += 3;
+  ASSERT_NO_FATAL_FAILURE(EnableOutputTracking(fd, kTable, seq));
+  seq += 6;
 
   bool accounting = IsRunningOnGvisor();
   if (!accounting) {
@@ -225,27 +260,38 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
   ASSERT_THAT(recv(dst.get(), payload, sizeof(payload), 0),
               SyscallSucceedsWithValue(2));
 
+  auto read_id = [&](std::optional<uint32_t>& result) {
+    auto req = ConntrackRequest(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_GET,
+                                ++seq, 0, tuple_attr);
+    ASSERT_NO_ERRNO(NetlinkRequestResponseSingle(
+        fd, req.data(), req.size(), [&](const nlmsghdr* hdr) {
+          ASSERT_EQ(hdr->nlmsg_type,
+                    MakeNetlinkMsgType(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_NEW));
+          EXPECT_EQ(hdr->nlmsg_seq, seq);
+          const auto* id = FindNfAttr(hdr, nullptr, CTA_ID);
+          ASSERT_NE(id, nullptr);
+          ASSERT_EQ(NFA_PAYLOAD(id), sizeof(uint32_t));
+          result = GetNfAttrU32(id);
+        }));
+    ASSERT_TRUE(result.has_value());
+  };
+  std::optional<uint32_t> replacement_id;
+  ASSERT_NO_FATAL_FAILURE(read_id(replacement_id));
+  if (IsRunningOnGvisor()) {
+    EXPECT_NE(*replacement_id, *original_id);
+  }
+  // Linux can reuse the same ID when it reuses the connection's storage.
+  const uint32_t stale_id =
+      *replacement_id == *original_id ? *original_id ^ 1 : *original_id;
   auto stale_delete = ConntrackRequest(
       NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE, ++seq, NLM_F_ACK,
-      NlNestedAttr(tuple_attr).U32Attr(CTA_ID, *original_id));
+      NlNestedAttr(tuple_attr).U32Attr(CTA_ID, stale_id));
   EXPECT_THAT(NetlinkRequestAckOrError(fd, seq, stale_delete.data(),
                                        stale_delete.size()),
               PosixErrorIs(ENOENT, _));
-  auto replacement = ConntrackRequest(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_GET,
-                                      ++seq, 0, tuple_attr);
-  bool replacement_received = false;
-  ASSERT_NO_ERRNO(NetlinkRequestResponseSingle(
-      fd, replacement.data(), replacement.size(), [&](const nlmsghdr* hdr) {
-        ASSERT_EQ(hdr->nlmsg_type,
-                  MakeNetlinkMsgType(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_NEW));
-        EXPECT_EQ(hdr->nlmsg_seq, seq);
-        const auto* id = FindNfAttr(hdr, nullptr, CTA_ID);
-        ASSERT_NE(id, nullptr);
-        ASSERT_EQ(NFA_PAYLOAD(id), sizeof(uint32_t));
-        EXPECT_NE(GetNfAttrU32(id), *original_id);
-        replacement_received = true;
-      }));
-  EXPECT_TRUE(replacement_received);
+  std::optional<uint32_t> surviving_id;
+  ASSERT_NO_FATAL_FAILURE(read_id(surviving_id));
+  EXPECT_EQ(*surviving_id, *replacement_id);
   ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, kTable, ++seq));
 }
 
@@ -315,24 +361,6 @@ void BindLoopback(const FileDescriptor& sock, sockaddr_in& addr) {
               SyscallSucceeds());
   ASSERT_THAT(getsockname(sock.get(), reinterpret_cast<sockaddr*>(&addr), &len),
               SyscallSucceeds());
-}
-
-void AddOutputRule(const FileDescriptor& fd, const char* table,
-                   const char* chain, const std::vector<char>& expressions,
-                   uint32_t seq) {
-  auto rule = NlBatchReq()
-                  .SeqStart(seq)
-                  .Req(NlReq("newrule req ack create inet")
-                           .Seq(seq + 1)
-                           .StrAttr(NFTA_RULE_TABLE, table)
-                           .StrAttr(NFTA_RULE_CHAIN, chain)
-                           .RawAttr(NFTA_RULE_EXPRESSIONS, expressions.data(),
-                                    expressions.size())
-                           .Build())
-                  .SeqEnd(seq + 2)
-                  .Build();
-  ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
-      fd, seq, seq + 2, rule.data(), rule.size()));
 }
 
 void ExpectDatagram(const FileDescriptor& src, const FileDescriptor& dst,
@@ -500,26 +528,9 @@ TEST(ConntrackNetlinkTest, LateLegacyDNATLeavesExistingFlowUnchanged) {
 
   const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
   constexpr char kTable[] = "ctnetlink_tracked";
-  constexpr char kChain[] = "track_output";
   ASSERT_NO_FATAL_FAILURE(
       AddDefaultTable({.fd = fd, .table_name = kTable, .seq = 1}));
-  ASSERT_NO_FATAL_FAILURE(AddDefaultBaseChain({.fd = fd,
-                                               .table_name = kTable,
-                                               .chain_name = kChain,
-                                               .seq = 4,
-                                               .chain_type = "filter",
-                                               .hook_num = NF_INET_LOCAL_OUT}));
-  const auto ct_state = NlNestedAttr()
-                            .U32Attr(NFTA_CT_DREG, NFT_REG_1)
-                            .U32Attr(NFTA_CT_KEY, NFT_CT_STATE)
-                            .Build();
-  const auto ct_expr =
-      NlNestedAttr()
-          .StrAttr(NFTA_EXPR_NAME, "ct")
-          .RawAttr(NFTA_EXPR_DATA, ct_state.data(), ct_state.size())
-          .Build();
-  ASSERT_NO_FATAL_FAILURE(
-      AddOutputRule(fd, kTable, kChain, NlListAttr().Add(ct_expr).Build(), 7));
+  ASSERT_NO_FATAL_FAILURE(EnableOutputTracking(fd, kTable, 4));
   auto connect_original = [&](const FileDescriptor& sock) {
     ASSERT_THAT(
         connect(sock.get(), reinterpret_cast<const sockaddr*>(&orig_addr),
@@ -555,7 +566,7 @@ TEST(ConntrackNetlinkTest, RejectsTruncatedMarkFilter) {
   auto req = ConntrackRequest(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE, 4,
                               NLM_F_ACK, NlNestedAttr().U16Attr(CTA_MARK, 1));
   EXPECT_THAT(NetlinkRequestAckOrError(fd, 4, req.data(), req.size()),
-              PosixErrorIs(EINVAL, _));
+              PosixErrorIs(ERANGE, _));
 }
 
 TEST(ConntrackNetlinkTest, DumpEmptyExpectationTable) {
