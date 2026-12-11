@@ -338,17 +338,16 @@ func ValidateInlineMemoryFiles(ctx stdcontext.Context, r io.Reader) error {
 	if err := pgalloc.SkipInlineMemoryFile(r); err != nil {
 		return fmt.Errorf("main MemoryFile: %w", err)
 	}
-	var meta privateMemoryFileMetadata
-	stats, err := state.Load(ctx, r, &meta)
+	owners, err := state.ReadStructSliceLength(r, new(privateMemoryFileMetadata), new(checkpoint.ResourceID))
 	if err != nil {
 		return fmt.Errorf("private MemoryFile owners: %w", err)
 	}
-	if stats.ObjectCount() == 0 {
-		return fmt.Errorf("private MemoryFile owners graph has no root record")
-	}
-	for _, owner := range meta.owners {
+	for i := range owners {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := pgalloc.SkipInlineMemoryFile(r); err != nil {
-			return fmt.Errorf("private MemoryFile %q: %w", owner, err)
+			return fmt.Errorf("private MemoryFile %d: %w", i, err)
 		}
 	}
 	var trailing [1]byte

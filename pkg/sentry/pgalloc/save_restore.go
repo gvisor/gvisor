@@ -1111,7 +1111,11 @@ func (apfs *AsyncPagesFileSave) main() {
 	}
 }
 
-func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto) error {
+// Restore normally reads straight into the final buffer. For unusually
+// large records, grow with the input rather than trust the declared size.
+const maxRestoreMetadataPrealloc = 64 << 20
+
+func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto, preallocLimit uint64) error {
 	var lengthBuf [8]byte
 	if _, err := io.ReadFull(r, lengthBuf[:]); err != nil {
 		return fmt.Errorf("failed to read metadata length: %w", err)
@@ -1120,13 +1124,22 @@ func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto) 
 	if length > math.MaxInt64 {
 		return fmt.Errorf("invalid MemoryFile metadata length %d", length)
 	}
-	metadata := io.LimitedReader{R: r, N: int64(length)}
-	data, err := io.ReadAll(&metadata)
-	if metadata.N != 0 {
-		if err == nil {
-			err = io.ErrUnexpectedEOF
+	var data []byte
+	if length <= preallocLimit {
+		data = make([]byte, length)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return fmt.Errorf("failed to read metadata: %w", err)
 		}
-		return fmt.Errorf("failed to read metadata: %w", err)
+	} else {
+		metadata := io.LimitedReader{R: r, N: int64(length)}
+		var err error
+		data, err = io.ReadAll(&metadata)
+		if metadata.N != 0 {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("failed to read metadata: %w", err)
+		}
 	}
 	if err := proto.Unmarshal(data, pb); err != nil {
 		return fmt.Errorf("failed to unmarshal metadata: %w", err)
@@ -1172,7 +1185,7 @@ func validateMemoryFileRanges[R interface {
 // which ends at math.MaxUint64.
 func SkipInlineMemoryFile(r io.Reader) error {
 	var pb pgallocpb.MemoryFileMetadataProto
-	if err := readMemoryFileMetadata(r, &pb); err != nil {
+	if err := readMemoryFileMetadata(r, &pb, 0); err != nil {
 		return err
 	}
 	if len(pb.Chunks) > maxChunks {
@@ -1256,7 +1269,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	// Load metadata.
 	timeMetadataStart := gohacks.Nanotime()
 	var pb pgallocpb.MemoryFileMetadataProto
-	if err := readMemoryFileMetadata(r, &pb); err != nil {
+	if err := readMemoryFileMetadata(r, &pb, maxRestoreMetadataPrealloc); err != nil {
 		return err
 	}
 	f.importMetadataProto(&pb)
