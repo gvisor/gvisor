@@ -1149,7 +1149,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		}
 	}
 	s.nics[id] = n
-	if n.kind == "tun" {
+	if n.kind == "tun" || n.kind == "vxlan" {
 		s.preservedNICs[id] = n
 	}
 	if n.IsLoopback() {
@@ -2312,8 +2312,11 @@ func (s *Stack) Destroy() {
 	s.Wait()
 }
 
-// Pause pauses any protocol level background workers.
+// Pause pauses any link endpoints and protocol level background workers.
 func (s *Stack) Pause() {
+	for _, link := range s.checkpointLinks() {
+		link.PauseLink()
+	}
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
@@ -2459,6 +2462,9 @@ func (s *Stack) Resume() {
 	// Now resume any protocol level background workers.
 	for _, p := range s.transportProtocols {
 		p.proto.Resume()
+	}
+	for _, link := range s.checkpointLinks() {
+		link.ResumeLink()
 	}
 }
 

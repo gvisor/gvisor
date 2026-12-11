@@ -211,6 +211,7 @@ go_library(
         "bridge.go",
         "bridge_mutex.go",
         "bucket_mutex.go",
+        "checkpoint_link.go",
         "cleanup_endpoints_mutex.go",
         "conn_mutex.go",
         "conn_track_mutex.go",
