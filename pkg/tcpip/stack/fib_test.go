@@ -201,6 +201,29 @@ func TestWGQuickFullTunnelRules(t *testing.T) {
 	}
 }
 
+func TestNamedSourceKeepsWinningPolicyRoute(t *testing.T) {
+	s := newFibStack(t)
+	if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
+	src := fibAddr(10, 0, 0, 2)
+	dst := fibAddr(10, 0, 0, 7)
+	gw := fibAddr(10, 9, 0, 1)
+	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibWG0, Gateway: gw, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
+	rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionToTable, Table: 100, Src: src, SrcLen: 32, SuppressPrefixLen: -1}
+	if err := s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	r, err := s.FindRouteFlow(stack.RouteFlow{}, 0, src, dst, ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRouteFlow(%s, %s): %v", src, dst, err)
+	}
+	defer r.Release()
+	if r.OutgoingNIC() != fibWG0 || r.LocalAddress() != src || r.NextHop() != gw {
+		t.Errorf("route = %s via %s on NIC %d, want %s via %s on NIC %d", r.LocalAddress(), r.NextHop(), r.OutgoingNIC(), src, gw, fibWG0)
+	}
+}
+
 func TestRuleSourceAndInterfaceMatches(t *testing.T) {
 	s := newFibStack(t)
 	s.AddRoute(tcpip.Route{Destination: fibSubnet(t, 0, 0, 0, 0, 0), NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
