@@ -18,6 +18,7 @@ import (
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 // NamespacePolicy contains settings that do not require an existing NIC.
@@ -28,6 +29,7 @@ type NamespacePolicy struct {
 	rules                     fibRules
 	routes                    []tcpip.Route
 	allDevices, defaultDevice ipv4DeviceConfig
+	gc4, gc6                  [3]int32
 }
 
 // SaveNamespacePolicy captures namespace settings independent of NIC state.
@@ -49,6 +51,10 @@ func (s *Stack) SaveNamespacePolicy() *NamespacePolicy {
 		}
 	}
 	s.routeMu.RUnlock()
+	for i := range p.gc4 {
+		p.gc4[i], _ = s.NeighborGCThreshold(header.IPv4ProtocolNumber, i)
+		p.gc6[i], _ = s.NeighborGCThreshold(header.IPv6ProtocolNumber, i)
+	}
 	return p
 }
 
@@ -66,5 +72,13 @@ func (s *Stack) RestoreNamespacePolicy(p *NamespacePolicy) tcpip.Error {
 		s.insertRouteLocked(&r, false)
 	}
 	s.routeMu.Unlock()
+	for i := range p.gc4 {
+		if err := s.SetNeighborGCThreshold(header.IPv4ProtocolNumber, i, p.gc4[i]); err != nil {
+			return err
+		}
+		if err := s.SetNeighborGCThreshold(header.IPv6ProtocolNumber, i, p.gc6[i]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
