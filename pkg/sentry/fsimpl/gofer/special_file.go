@@ -93,10 +93,10 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 	ftype := d.inode.fileType()
 	seekable := ftype == linux.S_IFREG || ftype == linux.S_IFCHR || ftype == linux.S_IFBLK
 	fd := &specialFileFD{
-		handle:        h,
 		isRegularFile: ftype == linux.S_IFREG,
 		seekable:      seekable,
 	}
+	fd.installHandle(h, d.inode)
 	fd.LockFD.Init(&d.inode.locks)
 	if err := fd.initWaitQueue(ftype); err != nil {
 		return nil, err
@@ -125,6 +125,13 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 		fsmetric.GoferOpens9P.Increment()
 	}
 	return fd, nil
+}
+
+func (fd *specialFileFD) installHandle(h handle, i *inode) {
+	if fd.isRegularFile {
+		h.storage = i
+	}
+	fd.handle = h
 }
 
 // initWaitQueue attaches the file's waiters to its host descriptor on open

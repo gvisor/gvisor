@@ -187,7 +187,7 @@ func SetNSDelegate(k *kernel.Kernel, v bool) {
 func InitHierarchy(ctx context.Context, k *kernel.Kernel) (*vfs.Mount, error) {
 	cg2Mount := NewInternalMount(k)
 	SetNSDelegate(k, true)
-	if err := k.Cgroup2FS().RootCgroup().WriteControl(ctx, "cgroup.subtree_control", "+cpu +memory +pids +cpuset"); err != nil {
+	if err := k.Cgroup2FS().RootCgroup().WriteControl(ctx, "cgroup.subtree_control", "+cpu +memory +pids +cpuset +io"); err != nil {
 		cg2Mount.DecRef(ctx)
 		return nil, fmt.Errorf("enabling root cgroup2 controllers: %w", err)
 	}
@@ -265,6 +265,17 @@ func (fs *filesystem) EverMounted() bool {
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
 	if fs.root != nil {
+		fs.treeMu.RLock()
+		root := fs.root.Inode().(*cgroup)
+		retireIO := func(c *cgroup) bool {
+			if ctrl := c.ctrls[kernel.Cgroup2IO]; ctrl != nil { // +checklocksforce: cgroup.fs is fs.
+				ctrl.detach()
+			}
+			return true
+		}
+		retireIO(root)
+		root.walkSubtreeLocked(retireIO) // +checklocksforce: cgroup.fs is fs.
+		fs.treeMu.RUnlock()
 		fs.root.DecRef(ctx)
 		fs.root = nil
 	}

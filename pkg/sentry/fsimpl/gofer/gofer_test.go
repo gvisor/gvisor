@@ -17,8 +17,11 @@ package gofer
 import (
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -213,9 +216,13 @@ func TestXattrCacheList(t *testing.T) {
 }
 
 type recycledInoConnImpl struct {
-	mu         sync.Mutex
-	rootStat   lisafs.Statx
-	targetStat lisafs.Statx
+	mu                     sync.Mutex
+	rootStat               lisafs.Statx
+	targetStat             lisafs.Statx
+	cancelWriteAt, written atomicbitops.Uint64
+	partialIO              atomic.Pointer[os.File]
+	backingFile            *os.File
+	donateRootPath         string
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -233,10 +240,18 @@ func (s *recycledInoConnImpl) setTargetStat(st lisafs.Statx) {
 // +checklocksread:c.server.renameMu
 // +checklocksexclude:c.fdsMu
 func (s *recycledInoConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
+	hostFD := -1
+	if s.donateRootPath != "" {
+		var err error
+		hostFD, err = unix.Open(s.donateRootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, lisafs.Statx{}, -1, err
+		}
+	}
 	mountNode.IncRef()
 	fd := &recycledInoControlFD{connImpl: s, isRoot: true, stat: s.rootStat}
 	fd.Init(c, mountNode, linux.ModeDirectory, fd)
-	return fd.FD(), s.rootStat, -1, nil
+	return fd.FD(), s.rootStat, hostFD, nil
 }
 
 func (s *recycledInoConnImpl) MaxMessageSize() uint32 {
@@ -244,16 +259,21 @@ func (s *recycledInoConnImpl) MaxMessageSize() uint32 {
 }
 
 func (s *recycledInoConnImpl) SupportedMessages() []lisafs.MID {
-	return []lisafs.MID{
+	supported := make([]lisafs.MID, 0, 10)
+	if s.backingFile == nil {
+		supported = append(supported, lisafs.OpenCreateAt)
+	}
+	return append(supported,
 		lisafs.Mount,
 		lisafs.Channel,
 		lisafs.FStat,
 		lisafs.Walk,
 		lisafs.WalkStat,
 		lisafs.OpenAt,
+		lisafs.PRead,
+		lisafs.PWrite,
 		lisafs.Close,
-		lisafs.Flush,
-	}
+	)
 }
 
 type recycledInoControlFD struct {
@@ -281,6 +301,12 @@ func (fd *recycledInoControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Sta
 		return nil, lisafs.Statx{}, unix.ENOENT
 	}
 	st := fd.connImpl.getTargetStat()
+	return fd.child(name, st).FD(), st, nil
+}
+
+// +checklocksread:fd.ControlFD.conn.server.renameMu
+// +checklocksexclude:fd.ControlFD.conn.fdsMu
+func (fd *recycledInoControlFD) child(name string, st lisafs.Statx) *recycledInoControlFD {
 	var childNode *lisafs.Node
 	parentNode := fd.Node()
 	parentNode.WithChildrenMu(func() {
@@ -298,7 +324,25 @@ func (fd *recycledInoControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Sta
 	// Conn returns fd.ControlFD.conn, whose server rename lock is required
 	// on entry; checklocks does not retain that identity across the getter.
 	child.Init(fd.Conn(), childNode, linux.FileMode(st.Mode), child) // +checklocksignore
-	return child.FD(), st, nil
+	return child
+}
+
+// +checklocksread:fd.ControlFD.conn.server.renameMu
+// +checklocksexclude:fd.ControlFD.conn.fdsMu
+func (fd *recycledInoControlFD) OpenCreate(mode linux.FileMode, uid lisafs.UID, gid lisafs.GID, name string, flags uint32) (*lisafs.ControlFD, lisafs.Statx, *lisafs.OpenFD, int, error) {
+	if !fd.isRoot || name != "created" {
+		return nil, lisafs.Statx{}, nil, -1, unix.ENOENT
+	}
+	st := fd.connImpl.getTargetStat()
+	st.Mask |= linux.STATX_UID | linux.STATX_GID
+	st.Mode = uint16(mode) | linux.S_IFREG
+	st.UID = uint32(uid)
+	st.GID = uint32(gid)
+	st.Ino++
+	st.Size = 0
+	child := fd.child(name, st)
+	opened, donatedFD, err := child.Open(flags)
+	return child.FD(), st, opened, donatedFD, err
 }
 
 func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat func(lisafs.Statx)) error {
@@ -323,7 +367,7 @@ func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat fun
 }
 
 func (fd *recycledInoControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) {
-	ofd := &recycledInoOpenFD{stat: fd.stat}
+	ofd := &recycledInoOpenFD{connImpl: fd.connImpl, stat: fd.stat}
 	ofd.Init(fd.FD(), flags, ofd)
 	return &ofd.OpenFD, -1, nil
 }
@@ -331,12 +375,65 @@ func (fd *recycledInoControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) 
 type recycledInoOpenFD struct {
 	lisafs.OpenFD
 	lisafs.OpenFDImpl
-	stat lisafs.Statx
+	connImpl *recycledInoConnImpl
+	stat     lisafs.Statx
 }
 
 func (fd *recycledInoOpenFD) FD() *lisafs.OpenFD          { return &fd.OpenFD }
 func (fd *recycledInoOpenFD) Close()                      {}
 func (fd *recycledInoOpenFD) Stat() (lisafs.Statx, error) { return fd.stat, nil }
+
+const partialIOSize = 5
+
+func (fd *recycledInoOpenFD) Read(buf []byte, off uint64) (uint64, error) {
+	if file := fd.connImpl.backingFile; file != nil {
+		n, err := file.ReadAt(buf, int64(off))
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		return uint64(n), err
+	}
+	if file := fd.connImpl.partialIO.Load(); file != nil {
+		n, err := file.ReadAt(buf[:min(len(buf), partialIOSize)], int64(off))
+		if err == nil && n > 0 {
+			err = unix.ECANCELED
+		}
+		return uint64(n), err
+	}
+	if fd.stat.Mode&linux.S_IFMT != linux.S_IFREG {
+		for i := range buf {
+			buf[i] = 'p'
+		}
+		return uint64(len(buf)), nil
+	}
+	if off >= fd.stat.Size {
+		return 0, nil
+	}
+	n := min(uint64(len(buf)), fd.stat.Size-off)
+	for i := range buf[:n] {
+		buf[i] = 'x'
+	}
+	return n, nil
+}
+
+func (fd *recycledInoOpenFD) Write(buf []byte, off uint64) (uint64, error) {
+	if file := fd.connImpl.backingFile; file != nil {
+		n, err := file.WriteAt(buf, int64(off))
+		return uint64(n), err
+	}
+	if file := fd.connImpl.partialIO.Load(); file != nil {
+		n, err := file.WriteAt(buf[:min(len(buf), partialIOSize)], int64(off))
+		if err == nil && n > 0 {
+			err = unix.ECANCELED
+		}
+		return uint64(n), err
+	}
+	if cutoff := fd.connImpl.cancelWriteAt.Load(); cutoff != 0 && off >= cutoff {
+		return 0, unix.ECANCELED
+	}
+	fd.connImpl.written.Add(uint64(len(buf)))
+	return uint64(len(buf)), nil
+}
 
 func mountTestLisafsFS(t *testing.T, targetStat lisafs.Statx) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()
@@ -345,7 +442,15 @@ func mountTestLisafsFS(t *testing.T, targetStat lisafs.Statx) (context.Context, 
 
 func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts string) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()
+	connImpl := &recycledInoConnImpl{targetStat: targetStat}
+	ctx, creds, vfsObj, root := mountTestGoferFS(t, connImpl, extraOpts)
+	return ctx, creds, connImpl, vfsObj, root
+}
+
+func mountTestGoferFS(t testing.TB, connImpl *recycledInoConnImpl, extraOpts string) (context.Context, *auth.Credentials, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
+	t.Helper()
 	ctx := contexttest.Context(t)
+	t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
 	creds := auth.CredentialsFromContext(ctx)
 
 	serverSock, clientSock, err := unet.SocketPair(false)
@@ -356,15 +461,14 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 	srv := lisafs.NewServer()
 	t.Cleanup(func() { srv.Destroy() })
 
-	connImpl := &recycledInoConnImpl{
-		rootStat: lisafs.Statx{
-			Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
-			Mode:     linux.S_IFDIR | 0755,
-			DevMajor: 0,
-			DevMinor: 1,
-			Ino:      1,
-		},
-		targetStat: targetStat,
+	connImpl.rootStat = lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_UID | linux.STATX_GID,
+		Mode:     linux.S_IFDIR | 0755,
+		DevMajor: 0,
+		DevMinor: 1,
+		Ino:      1,
+		UID:      uint32(creds.FilesystemKUID),
+		GID:      uint32(creds.FilesystemKGID),
 	}
 	conn, err := srv.CreateConnection(serverSock, "/", lisafs.ConnectionOpts{WalkStatSupported: true}, connImpl)
 	if err != nil {
@@ -373,7 +477,12 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 		t.Fatalf("srv.CreateConnection: %v", err)
 	}
 	srv.StartConnection(conn)
-	t.Cleanup(func() { srv.Wait() })
+	t.Cleanup(func() {
+		if err := serverSock.Shutdown(); err != nil && !errors.Is(err, unix.EBADF) && !errors.Is(err, unix.ENOTCONN) {
+			t.Errorf("server socket shutdown: %v", err)
+		}
+		srv.Wait()
+	})
 
 	vfsObj := &vfs.VirtualFilesystem{}
 	if err := vfsObj.Init(ctx); err != nil {
@@ -408,7 +517,7 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 
 	root := mntns.Root(ctx)
 	t.Cleanup(func() { root.DecRef(ctx) })
-	return ctx, creds, connImpl, vfsObj, root
+	return ctx, creds, vfsObj, root
 }
 
 // TestOpenAtRecycledInoTypeChange reproduces host inode number recycling across
