@@ -17,6 +17,7 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -37,7 +38,9 @@ import (
 type netPolicySetting uint8
 
 const (
-	devicePolicy netPolicySetting = iota
+	unprivilegedPortStart netPolicySetting = iota
+	localPortRange
+	devicePolicy
 	neighborGC
 )
 
@@ -83,7 +86,7 @@ func (f *netPolicyFile) Valid(ctx context.Context, parent *kernfs.Dentry, name s
 func (f *netPolicyFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 	ns := openerNetNS(ctx, kernel.KernelFromContext(ctx))
 	st, ok := ns.Stack().(*netstack.Stack)
-	if !ok {
+	if !ok && (f.kind != localPortRange || ns.Stack() == nil) {
 		return nil, linuxerr.ENOENT
 	}
 	if f.kind == devicePolicy {
@@ -119,6 +122,9 @@ type netPolicyData struct {
 }
 
 func (d *netPolicyData) Generate(ctx context.Context, dst *bytes.Buffer) error {
+	if d.file.kind == localPortRange {
+		return (&portRange{stack: d.ns.Stack()}).Generate(ctx, dst)
+	}
 	st, ok := d.ns.Stack().(*netstack.Stack)
 	if !ok {
 		return linuxerr.ENOENT
@@ -127,6 +133,8 @@ func (d *netPolicyData) Generate(ctx context.Context, dst *bytes.Buffer) error {
 	var value int64
 	var err tcpip.Error
 	switch f.kind {
+	case unprivilegedPortStart:
+		value = int64(st.Stack.PortManager.UnprivilegedPortStart())
 	case devicePolicy, neighborGC:
 		var v int32
 		if f.kind == devicePolicy {
@@ -147,6 +155,9 @@ func (d *netPolicyData) Write(ctx context.Context, fd *vfs.FileDescription, src 
 	if err := d.file.checkPermissions(ctx, auth.CredentialsFromContext(ctx), d.ns, vfs.MayWrite); err != nil {
 		return 0, linuxerr.EPERM
 	}
+	if d.file.kind == localPortRange {
+		return (&portRange{stack: d.ns.Stack()}).Write(ctx, fd, src, offset)
+	}
 	if offset != 0 {
 		return 0, linuxerr.EINVAL
 	}
@@ -162,6 +173,11 @@ func (d *netPolicyData) Write(ctx context.Context, fd *vfs.FileDescription, src 
 	}
 	var setErr tcpip.Error
 	switch f.kind {
+	case unprivilegedPortStart:
+		if values[0] < 0 || values[0] > math.MaxUint16 {
+			return 0, linuxerr.EINVAL
+		}
+		setErr = st.Stack.PortManager.SetUnprivilegedPortStart(uint16(values[0]))
 	case devicePolicy:
 		setErr = st.Stack.SetIPv4DeviceSetting(f.link, stack.IPv4DeviceSetting(f.index), values[0])
 	case neighborGC:

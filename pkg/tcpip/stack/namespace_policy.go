@@ -26,10 +26,11 @@ import (
 //
 // +stateify savable
 type NamespacePolicy struct {
-	rules                     fibRules
-	routes                    []tcpip.Route
-	allDevices, defaultDevice ipv4DeviceConfig
-	gc4, gc6                  [3]int32
+	rules                        fibRules
+	routes                       []tcpip.Route
+	allDevices, defaultDevice    ipv4DeviceConfig
+	gc4, gc6                     [3]int32
+	portStart, portLow, portHigh uint16
 }
 
 // SaveNamespacePolicy captures namespace settings independent of NIC state.
@@ -55,6 +56,8 @@ func (s *Stack) SaveNamespacePolicy() *NamespacePolicy {
 		p.gc4[i], _ = s.NeighborGCThreshold(header.IPv4ProtocolNumber, i)
 		p.gc6[i], _ = s.NeighborGCThreshold(header.IPv6ProtocolNumber, i)
 	}
+	p.portStart = s.PortManager.UnprivilegedPortStart()
+	p.portLow, p.portHigh = s.PortRange()
 	return p
 }
 
@@ -80,5 +83,15 @@ func (s *Stack) RestoreNamespacePolicy(p *NamespacePolicy) tcpip.Error {
 			return err
 		}
 	}
-	return nil
+	// Lowering the bound first also handles a saved ephemeral range below
+	// the newly-created stack's default privileged-port bound.
+	if p.portStart < s.PortManager.UnprivilegedPortStart() {
+		if err := s.PortManager.SetUnprivilegedPortStart(p.portStart); err != nil {
+			return err
+		}
+	}
+	if err := s.SetPortRange(p.portLow, p.portHigh); err != nil {
+		return err
+	}
+	return s.PortManager.SetUnprivilegedPortStart(p.portStart)
 }

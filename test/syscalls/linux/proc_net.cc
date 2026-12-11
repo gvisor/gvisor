@@ -807,6 +807,40 @@ TEST(ProcSysNetIpv4IpForward, CanReadAndWrite) {
   EXPECT_EQ(buf, to_write);
 }
 
+TEST(ProcSysNetUnprivilegedPortStart, EnforcesPortBoundaryOnBothFamilies) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          IsRunningWithHostinet());
+  const FileDescriptor netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore([&] {
+    EXPECT_THAT(setns(netns.get(), CLONE_NEWNET), SyscallSucceeds());
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  const char kThreshold[] = "/proc/sys/net/ipv4/ip_unprivileged_port_start";
+  ASSERT_NO_ERRNO(SetContents(kThreshold, "1024\n"));
+  AutoCapability no_bind_service(CAP_NET_BIND_SERVICE, false);
+  const FileDescriptor tcp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  const FileDescriptor udp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  sockaddr_in addr4 = {};
+  addr4.sin_family = AF_INET;
+  addr4.sin_port = htons(1023);
+  sockaddr_in6 addr6 = {};
+  addr6.sin6_family = AF_INET6;
+  addr6.sin6_port = htons(1023);
+  EXPECT_THAT(bind(tcp.get(), reinterpret_cast<const sockaddr*>(&addr4),
+                   sizeof(addr4)), SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(bind(udp.get(), reinterpret_cast<const sockaddr*>(&addr6),
+                   sizeof(addr6)), SyscallFailsWithErrno(EACCES));
+  ASSERT_NO_ERRNO(SetContents(kThreshold, "1023\n"));
+  EXPECT_THAT(bind(tcp.get(), reinterpret_cast<const sockaddr*>(&addr4),
+                   sizeof(addr4)), SyscallSucceeds());
+  EXPECT_THAT(bind(udp.get(), reinterpret_cast<const sockaddr*>(&addr6),
+                   sizeof(addr6)), SyscallSucceeds());
+}
+
 TEST(ProcSysNetPortRange, CanReadAndWrite) {
   SKIP_IF(IsRunningWithHostinet());
 
