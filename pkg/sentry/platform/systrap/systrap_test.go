@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"golang.org/x/sys/unix"
 
@@ -388,6 +390,18 @@ func stubMappedRange(t *testing.T, s *subprocess, addr, length uintptr) (memmap.
 	return memmap.FileRange{}, false
 }
 
+func TestRollbackSysmsgThreadDoesNotRetainWorker(t *testing.T) {
+	s := &subprocess{}
+	worker := &sysmsgThread{thread: &thread{}}
+	ref := weak.Make(worker)
+	s.rollbackSysmsgThread(worker, true, unix.ENOMEM)
+	runtime.GC()
+	if ref.Value() != nil {
+		t.Error("failed worker is still reachable while its subprocess is live")
+	}
+	runtime.KeepAlive(s)
+}
+
 // TestCreateSysmsgThreadKeepsMappedStack verifies that a sysmsg thread setup
 // that fails after the stack may be mapped in the stub keeps the stack range
 // allocated and the stack ID out of the pool.
@@ -417,10 +431,10 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 				t.Fatalf("createSysmsgThread got error %v, want %v", err, unix.ENOMEM)
 			}
 			s.kickSysmsgMu.Lock()
-			outOfUse := len(s.strandedSysmsgStacks)
+			outOfUse := s.numStrandedSysmsgStacks
 			s.kickSysmsgMu.Unlock()
 			if outOfUse != 1 {
-				t.Errorf("strandedSysmsgStacks: got %d, want 1", outOfUse)
+				t.Errorf("stranded sysmsg stacks: got %d, want 1", outOfUse)
 			}
 			if id, ok := s.sysmsgStackPool.Get(); ok && id == stackID {
 				t.Errorf("stack ID %d returned to the pool", id)
@@ -465,7 +479,7 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 			atomic.StoreUint32(&s.contextQueue.numActiveThreads, 1<<15)
 			s.kickSysmsgMu.Lock()
 			s.numSysmsgThreads = threadsInUse
-			s.strandedSysmsgStacks = make([]*sysmsgThread, tc.outOfUse)
+			s.numStrandedSysmsgStacks = tc.outOfUse
 			s.kickSysmsgMu.Unlock()
 
 			if !s.kickSysmsgThread() {
@@ -474,8 +488,8 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 
 			s.kickSysmsgMu.Lock()
 			defer s.kickSysmsgMu.Unlock()
-			if len(s.strandedSysmsgStacks) != tc.wantOutOfUse {
-				t.Errorf("strandedSysmsgStacks: got %d, want %d", len(s.strandedSysmsgStacks), tc.wantOutOfUse)
+			if s.numStrandedSysmsgStacks != tc.wantOutOfUse {
+				t.Errorf("stranded sysmsg stacks: got %d, want %d", s.numStrandedSysmsgStacks, tc.wantOutOfUse)
 			}
 		})
 	}
