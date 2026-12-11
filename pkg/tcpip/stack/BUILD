@@ -263,6 +263,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/buffer",
         "//pkg/ilist",
+        "//pkg/ipset",
         "//pkg/log",
         "//pkg/rand",
         "//pkg/refs",
