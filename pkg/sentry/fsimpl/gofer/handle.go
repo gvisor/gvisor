@@ -16,7 +16,6 @@ package gofer
 
 import (
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -55,12 +54,11 @@ func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offs
 		return 0, nil
 	}
 	var backingBytes uint64
-	if h.storage != nil && h.storage.isRegularFile() {
-		account := kernel.TaskIOAccountingFromContext(ctx)
-		defer func() {
-			account.AccountRead(linux.UNNAMED_MAJOR, h.storage.devMinor, backingBytes)
-		}()
+	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingRead)
+	if err != nil {
+		return 0, err
 	}
+	defer func() { h.finishBackingRead(account, grant, backingBytes) }()
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
 		n, err = hostfd.Preadv2(h.fd, dsts, int64(offset), 0 /* flags */)
@@ -79,12 +77,11 @@ func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, o
 	if srcs.IsEmpty() {
 		return 0, nil
 	}
-	if h.storage != nil && h.storage.isRegularFile() {
-		account := kernel.TaskIOAccountingFromContext(ctx)
-		defer func() {
-			account.AccountWrite(linux.UNNAMED_MAJOR, h.storage.devMinor, n)
-		}()
+	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingWrite)
+	if err != nil {
+		return 0, err
 	}
+	defer func() { h.finishBackingWrite(account, grant, n) }()
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
 		n, err = hostfd.Pwritev2(h.fd, srcs, int64(offset), 0 /* flags */)
