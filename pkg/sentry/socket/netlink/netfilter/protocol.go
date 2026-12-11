@@ -862,7 +862,7 @@ func (p *Protocol) deleteChain(nft *nftables.NFTables, attrs map[uint16]nlmsg.By
 const maxExprs = 128
 
 // newRule creates a new rule in the given chain.
-func (p *Protocol) newRule(nft *nftables.NFTables, st *stack.Stack, attrs map[uint16]nlmsg.BytesView, family stack.AddressFamily, msgFlags uint16, ms *nlmsg.MessageSet) *syserr.AnnotatedError {
+func (p *Protocol) newRule(nft *nftables.NFTables, attrs map[uint16]nlmsg.BytesView, family stack.AddressFamily, msgFlags uint16, ms *nlmsg.MessageSet) *syserr.AnnotatedError {
 	tabNameBytes, ok := attrs[linux.NFTA_RULE_TABLE]
 	if !ok {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: NFTA_CHAIN_TABLE attribute is malformed or not found")
@@ -996,12 +996,6 @@ func (p *Protocol) newRule(nft *nftables.NFTables, st *stack.Stack, attrs map[ui
 	}
 	if err != nil {
 		return err
-	}
-
-	// Once we have a at least one rule registered on a base chain, nftables can
-	// be called to potentially filter the packet.
-	if !st.IsNFTablesConfigured() && chain.IsBaseChain() {
-		st.SetNFTablesConfigured(true)
 	}
 
 	// TODO - b/434244017: Support validating the entire table before returning.
@@ -1500,7 +1494,7 @@ func (p *Protocol) processBatchMessage(ctx context.Context, buf []byte, ms *nlms
 		case linux.NFT_MSG_DELCHAIN, linux.NFT_MSG_DESTROYCHAIN:
 			subErr = p.deleteChain(nftCopy, attrs, family, hdr.Flags, hdr.NetFilterMsgType(), ms)
 		case linux.NFT_MSG_NEWRULE:
-			subErr = p.newRule(nftCopy, st, attrs, family, hdr.Flags, ms)
+			subErr = p.newRule(nftCopy, attrs, family, hdr.Flags, ms)
 		case linux.NFT_MSG_DELRULE, linux.NFT_MSG_DESTROYRULE:
 			subErr = nftCopy.DeleteRule(attrs, family, hdr.NetFilterMsgType(), ms)
 		case linux.NFT_MSG_NEWSET:

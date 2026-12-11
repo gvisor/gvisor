@@ -96,6 +96,7 @@ type handlePacketOpts struct {
 	fullChecksum       bool
 	updatePseudoHeader bool
 	natType            NATType
+	rewriter           manipType
 }
 
 // handlePacket attempts to handle a packet and perform NAT if the connection
@@ -154,7 +155,12 @@ func handlePacket(pkt *PacketBuffer, opts *handlePacketOpts) bool {
 	case manipPerformedNoop:
 		*natDone = true
 		return true
-	case manipPerformed:
+	case manipFrozen:
+		return true
+	case manipIPTables, manipNFTables:
+		if manip != opts.rewriter {
+			return true
+		}
 	default:
 		panic(fmt.Sprintf("unhandled manip = %d", manip))
 	}
@@ -229,12 +235,13 @@ func handlePacket(pkt *PacketBuffer, opts *handlePacketOpts) bool {
 	return true
 }
 
-// IPTHandlePacket handles and applies NAT to the packet if required.
+// IPTHandlePacket applies iptables-owned NAT and reports whether to skip its NAT rules.
 func IPTHandlePacket(pkt *PacketBuffer, hook Hook, r *Route) bool {
 	opts := handlePacketOpts{
 		fullChecksum:       false,
 		updatePseudoHeader: false,
 		natType:            SNAT,
+		rewriter:           manipIPTables,
 	}
 	requiresTXTransportChecksum := false
 	if r != nil {
@@ -274,18 +281,11 @@ type PortOrIdentRange struct {
 	Size  uint32
 }
 
-// ConfigureNAT setups up the connection for the specified NAT and rewrites the
-// packet.
-//
-// If NAT has already been performed on the connection, then the packet will
-// be rewritten with the NAT performed on the connection, ignoring the passed
-// address and port range.
-//
-// Generally, only the first packet of a connection reaches this method; other
-// packets will be manipulated without needing to modify the connection.
-//
-// Returns whether the NAT was configured or not.
-func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Addr, natType NATType, changePort, changeAddress bool) bool {
+// configureNAT selects a binding only for an open, unconfigured NAT
+// direction. It has no effect when a binding already exists or confirmation
+// has frozen that direction. It returns whether NAT can proceed with the
+// selected result.
+func (cn *conn) configureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Addr, natType NATType, changePort, changeAddress bool, rewriter manipType) bool {
 	lastPortOrIdentU32 := uint32(portsOrIdents.Start) + portsOrIdents.Size - 1
 	if lastPortOrIdentU32 > math.MaxUint16 {
 		log.Warningf("got lastPortOrIdent = %d, want <= MaxUint16(=%d); portsOrIdents=%#v", lastPortOrIdentU32, math.MaxUint16, portsOrIdents)
@@ -315,7 +315,7 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 	// Like nf_nat_setup_info, only count the NAT as performed if it changed
 	// the tuple.
 	origAddress, origPortOrIdent := *address, *portOrIdent
-	*manip = manipPerformed
+	*manip = rewriter
 	defer func() {
 		if *address == origAddress && *portOrIdent == origPortOrIdent {
 			*manip = manipPerformedNoop
@@ -412,7 +412,7 @@ func IPTPerformNAT(pkt *PacketBuffer, hook Hook, r *Route, portsOrIdents PortOrI
 	if dnat {
 		natType = DNAT
 	}
-	_ = cn.ConfigureNAT(portsOrIdents, natAddress, natType, changePort, changeAddress)
+	_ = cn.configureNAT(portsOrIdents, natAddress, natType, changePort, changeAddress, manipIPTables)
 }
 
 // IPTMaybePerformNoopNAT can apply NAT or configure a no-op NAT.
@@ -465,6 +465,7 @@ func NFTApplyNAT(pkt *PacketBuffer, hook NFHook, rt *Route) bool {
 		fullChecksum:       false,
 		updatePseudoHeader: false,
 		natType:            SNAT,
+		rewriter:           manipNFTables,
 	}
 	switch hook {
 	case NFPrerouting:
@@ -491,7 +492,7 @@ func NFTApplyNAT(pkt *PacketBuffer, hook NFHook, rt *Route) bool {
 	return handlePacket(pkt, &opts)
 }
 
-// IsNATConfigured returns whether NAT has been configured for the given NAT type.
+// IsNATConfigured reports whether a NAT direction is set or frozen.
 func (cn *conn) IsNATConfigured(natType NATType) bool {
 	cn.mu.RLock()
 	defer cn.mu.RUnlock()
@@ -513,9 +514,9 @@ func (cn *conn) IsNATApplied(natType NATType) bool {
 	defer cn.mu.RUnlock()
 	switch natType {
 	case SNAT:
-		return cn.sourceManip == manipPerformed
+		return cn.sourceManip.rewritesTuple()
 	case DNAT:
-		return cn.destinationManip == manipPerformed
+		return cn.destinationManip.rewritesTuple()
 	}
 	return false
 }
@@ -564,7 +565,7 @@ func (cn *conn) ConfigureNoopNAT(pkt *PacketBuffer, natType NATType) bool {
 		portsOrIdents = targetPortRangeForTCPAndUDP(port)
 	}
 
-	return cn.ConfigureNAT(portsOrIdents, netip.Addr{}, natType, true /* changePort */, false /* changeAddress */)
+	return cn.configureNAT(portsOrIdents, netip.Addr{}, natType, true /* changePort */, false /* changeAddress */, manipNFTables)
 }
 
 // configureMasquerade configures the connection for masquerade to the primary
@@ -612,5 +613,5 @@ func (cn *conn) configureMasquerade(pkt *PacketBuffer, route *Route, outNICID tc
 	ep.DecRef()
 
 	// Configure NAT for the packet to change the source address.
-	return cn.ConfigureNAT(ports, address, SNAT, changePort, true /* changeAddress */)
+	return cn.configureNAT(ports, address, SNAT, changePort, true /* changeAddress */, manipNFTables)
 }

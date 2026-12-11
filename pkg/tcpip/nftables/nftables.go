@@ -190,7 +190,9 @@ func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NF
 			handle: func() *syserr.AnnotatedError {
 				switch hook {
 				case stack.NFPrerouting, stack.NFOutput:
-					nf.connTrack.GetConnAndUpdatePkt(pkt, hook == stack.NFOutput /* skipChecksumValidation */)
+					if !pkt.IsConnTrackConfigured() {
+						nf.connTrack.GetConnAndUpdatePkt(pkt, hook == stack.NFOutput /* skipChecksumValidation */)
+					}
 				case stack.NFInput, stack.NFPostrouting:
 					if !pkt.FinalizeConnTrack() {
 						return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("failed to finalize connTrack for packet: %v", pkt))
@@ -205,6 +207,9 @@ func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NF
 		e = append(e, &extraEvaluator{
 			priority: natHookPriority,
 			handle: func() *syserr.AnnotatedError {
+				if !pkt.IsConnTrackConfigured() || pkt.NATDone(stack.NfHookToNATType(hook)) {
+					return nil
+				}
 				return nf.evaluateNAT(pkt, route, outNICID, hook, family, regs)
 			},
 		})
@@ -214,6 +219,24 @@ func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NF
 		return a.priority - b.priority
 	})
 	return e
+}
+
+// HasPacketHooks reports whether the ruleset evaluates chains or maintains tracked flows.
+func (nf *NFTables) HasPacketHooks() bool {
+	if nf.connTrack != nil {
+		return true
+	}
+	for _, filter := range nf.filters {
+		if filter == nil {
+			continue
+		}
+		for _, hook := range filter.hfStacks {
+			if len(hook.baseChains) != 0 || len(hook.natBaseChains) != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (nf *NFTables) getBaseChainsForEvaluation(family stack.AddressFamily, hook stack.NFHook, natChains bool) ([]*Chain, *syserr.AnnotatedError) {
@@ -752,9 +775,6 @@ func (nf *NFTables) AddChainToTable(tab *Table, chainName string, bcInfo *BaseCh
 			return nil, err
 		}
 
-		// Initialize ConnTrack and NAT when the first nat expression is added to the rule.
-		// No locks are needed as each update happens
-		// in a new copy.
 		if bcInfo.BcType == BaseChainTypeNat {
 			nf.InitConnTrackOnce()
 			nf.SetNATState(true /*enabled*/)
@@ -839,14 +859,24 @@ func (nf *NFTables) addChainToCache(c *Chain) *syserr.AnnotatedError {
 // No need to lock the mutex as each NFTables update
 // happens in a new copy of the NFTables struct.
 func (nf *NFTables) InitConnTrackOnce() {
-	if nf.connTrack == nil {
-		nf.connTrack, nf.connTrackReaper = stack.NewConnTrackWithReaper(nf.clock, &nf.rng, nil /* seed */)
+	if nf.connTrack != nil {
+		return
 	}
+	if nf.stack != nil {
+		nf.connTrack = nf.stack.IPTables().EnableConnTrack()
+		return
+	}
+	nf.connTrack, nf.connTrackReaper = stack.NewConnTrackWithReaper(nf.clock, &nf.rng, nil /* seed */)
 }
 
 // GetConnTrack returns the conntrack.
 func (nf *NFTables) GetConnTrack() *stack.ConnTrack {
 	return nf.connTrack
+}
+
+// NATEnabled reports whether nftables resolves NAT bindings at packet hooks.
+func (nf *NFTables) NATEnabled() bool {
+	return nf.natEnabled
 }
 
 // SetNATState sets the NAT state of the NFTables object.

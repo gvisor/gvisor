@@ -140,7 +140,7 @@ func TestMarkMatchingCheckOutput(t *testing.T) {
 		Protocol:    99,
 	})
 	pkt1.Mark = 0x5678 // Does not match 0x1234
-	if ok := stk.IPTables().CheckOutput(pkt1, nil, ""); !ok {
+	if ok := stk.IPTables().CheckOutput(pkt1, nil, "", nil /* nft */); !ok {
 		t.Errorf("CheckOutput(Mark=0x5678) = false (dropped), want true (accepted)")
 	}
 
@@ -155,7 +155,7 @@ func TestMarkMatchingCheckOutput(t *testing.T) {
 		Protocol:    99,
 	})
 	pkt2.Mark = 0x1234 // Matches 0x1234
-	if ok := stk.IPTables().CheckOutput(pkt2, nil, ""); ok {
+	if ok := stk.IPTables().CheckOutput(pkt2, nil, "", nil /* nft */); ok {
 		t.Errorf("CheckOutput(Mark=0x1234) = true (accepted), want false (dropped)")
 	}
 }

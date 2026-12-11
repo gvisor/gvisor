@@ -45,7 +45,8 @@ func TestReap(t *testing.T) {
 	// reaping is unestablishedTimeout.
 	pkt1 := genTCPPacket(genTCPOpts{})
 	pkt1.tuple = ct.getConnAndUpdate(pkt1, true /* skipChecksumValidation */)
-	if IPTHandlePacket(pkt1, Output, &rt) {
+	IPTHandlePacket(pkt1, Output, &rt)
+	if pkt1.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -55,7 +56,8 @@ func TestReap(t *testing.T) {
 	clock.Advance(unestablishedTimeout / 2)
 	pkt2 := genTCPPacket(genTCPOpts{})
 	pkt2.tuple = ct.getConnAndUpdate(pkt2, true /* skipChecksumValidation */)
-	if IPTHandlePacket(pkt2, Output, &rt) {
+	IPTHandlePacket(pkt2, Output, &rt)
+	if pkt2.NATDone(DNAT) {
 		t.Fatal("handlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -174,7 +176,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:     &responderPort,
 	})
 	synPkt.tuple = ct.getConnAndUpdate(synPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(synPkt, Output, &rt) {
+	IPTHandlePacket(synPkt, Output, &rt)
+	if synPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -206,7 +209,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:     &originatorPort,
 	})
 	synAckPkt.tuple = ct.getConnAndUpdate(synAckPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(synAckPkt, Prerouting, &rt) {
+	IPTHandlePacket(synAckPkt, Prerouting, &rt)
+	if synAckPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 2)
@@ -237,7 +241,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:    &responderPort,
 	})
 	ackPkt.tuple = ct.getConnAndUpdate(ackPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(ackPkt, Output, &rt) {
+	IPTHandlePacket(ackPkt, Output, &rt)
+	if ackPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 2)

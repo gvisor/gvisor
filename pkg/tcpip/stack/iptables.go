@@ -318,22 +318,32 @@ func (it *IPTables) replaceTable(id TableID, table Table, ipv6, force bool) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 
-	// If iptables is being enabled, initialize the conntrack table and
-	// reaper.
-	if !it.modified {
-		// Don't do anything if the table is identical.
-		if ((ipv6 && reflect.DeepEqual(table, it.v6Tables[id])) || (!ipv6 && reflect.DeepEqual(table, it.v4Tables[id]))) && !force {
-			return
-		}
-
-		it.connections.init()
-		it.startReaper(reaperDelay)
+	if !it.modified && !force && ((ipv6 && reflect.DeepEqual(table, it.v6Tables[id])) || (!ipv6 && reflect.DeepEqual(table, it.v4Tables[id]))) {
+		return
 	}
+	it.enableConnTrackLocked()
 	it.modified = true
 	if ipv6 {
 		it.v6Tables[id] = table
 	} else {
 		it.v4Tables[id] = table
+	}
+}
+
+// EnableConnTrack starts tracking without enabling legacy iptables rules.
+func (it *IPTables) EnableConnTrack() *ConnTrack {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.enableConnTrackLocked()
+	return &it.connections
+}
+
+// +checklocks:it.mu
+func (it *IPTables) enableConnTrackLocked() {
+	if it.reaper == nil {
+		it.connections.lastID.Store(it.connections.rng.Uint32())
+		it.connections.init()
+		it.startReaper(reaperDelay)
 	}
 }
 
@@ -405,7 +415,7 @@ func (it *IPTables) shouldSkipOrPopulateTables(tables []checkTable, pkt *PacketB
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndpoint, inNicName string) bool {
+func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndpoint, inNicName string, nft NFTablesInterface) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -428,7 +438,7 @@ func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndp
 	pkt.tuple = it.connections.getConnAndUpdate(pkt, false /* skipChecksumValidation */)
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Prerouting, pkt, nil /* route */, addressEP, inNicName, "" /* outNicName */) {
+		if !table.fn(it, table.table, Prerouting, pkt, nil /* route */, addressEP, inNicName, "" /* outNicName */, nft) {
 			return false
 		}
 	}
@@ -447,7 +457,7 @@ func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndp
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string) bool {
+func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string, nft NFTablesInterface) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -468,9 +478,13 @@ func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string) bool {
 	}
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Input, pkt, nil /* route */, nil /* addressEP */, inNicName, "" /* outNicName */) {
+		if !table.fn(it, table.table, Input, pkt, nil /* route */, nil /* addressEP */, inNicName, "" /* outNicName */, nft) {
 			return false
 		}
+	}
+
+	if nft != nil && nft.GetConnTrack() != nil {
+		return true
 	}
 
 	if t := pkt.tuple; t != nil {
@@ -508,7 +522,7 @@ func (it *IPTables) CheckForward(pkt *PacketBuffer, inNicName, outNicName string
 	}
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Forward, pkt, nil /* route */, nil /* addressEP */, inNicName, outNicName) {
+		if !table.fn(it, table.table, Forward, pkt, nil /* route */, nil /* addressEP */, inNicName, outNicName, nil) {
 			return false
 		}
 	}
@@ -527,7 +541,7 @@ func (it *IPTables) CheckForward(pkt *PacketBuffer, inNicName, outNicName string
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string) bool {
+func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string, nft NFTablesInterface) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -556,7 +570,7 @@ func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string) 
 	pkt.tuple = it.connections.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Output, pkt, r, nil /* addressEP */, "" /* inNicName */, outNicName) {
+		if !table.fn(it, table.table, Output, pkt, r, nil /* addressEP */, "" /* inNicName */, outNicName, nft) {
 			return false
 		}
 	}
@@ -575,7 +589,7 @@ func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string) 
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, outNicName string) bool {
+func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, outNicName string, nft NFTablesInterface) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -592,9 +606,13 @@ func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP Addr
 	}
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Postrouting, pkt, r, addressEP, "" /* inNicName */, outNicName) {
+		if !table.fn(it, table.table, Postrouting, pkt, r, addressEP, "" /* inNicName */, outNicName, nft) {
 			return false
 		}
+	}
+
+	if nft != nil && nft.GetConnTrack() != nil {
+		return true
 	}
 
 	if t := pkt.tuple; t != nil {
@@ -606,53 +624,38 @@ func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP Addr
 
 // Note: this used to omit the *IPTables parameter, but doing so caused
 // unnecessary allocations.
-type checkTableFn func(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool
+type checkTableFn func(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, nft NFTablesInterface) bool
 
-func checkNAT(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool {
-	return it.checkNAT(table, hook, pkt, r, addressEP, inNicName, outNicName)
+func checkNAT(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, nft NFTablesInterface) bool {
+	return it.checkNAT(table, hook, pkt, r, addressEP, inNicName, outNicName, nft)
 }
 
 // checkNAT runs the packet through the NAT table.
 //
 // See check.
-func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool {
-	t := pkt.tuple
-	if t != nil && IPTHandlePacket(pkt, hook, r) {
+func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, nft NFTablesInterface) bool {
+	var nt NATType
+	switch hook {
+	case Prerouting, Output:
+		nt = DNAT
+	case Input, Postrouting:
+		nt = SNAT
+	default:
+		panic(fmt.Sprintf("unexpected NAT hook = %d", hook))
+	}
+	if pkt.tuple != nil && (pkt.NATDone(nt) || IPTHandlePacket(pkt, hook, r)) {
 		return true
 	}
-
 	if !it.check(table, hook, pkt, r, addressEP, inNicName, outNicName) {
 		return false
 	}
-
-	if t == nil {
-		return true
+	if pkt.tuple != nil && !pkt.NATDone(nt) && (nft == nil || !nft.NATEnabled()) {
+		IPTMaybePerformNoopNAT(pkt, hook, r, nt == DNAT)
 	}
-
-	dnat, natDone := func() (bool, bool) {
-		switch hook {
-		case Prerouting, Output:
-			return true, pkt.dnatDone
-		case Input, Postrouting:
-			return false, pkt.snatDone
-		case Forward:
-			panic("should not attempt NAT in forwarding")
-		default:
-			panic(fmt.Sprintf("unhandled hook = %d", hook))
-		}
-	}()
-
-	// Make sure the connection is NATed.
-	//
-	// If the packet was already NATed, the connection must be NATed.
-	if !natDone {
-		IPTMaybePerformNoopNAT(pkt, hook, r, dnat)
-	}
-
 	return true
 }
 
-func check(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool {
+func check(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, _ NFTablesInterface) bool {
 	return it.check(table, hook, pkt, r, addressEP, inNicName, outNicName)
 }
 

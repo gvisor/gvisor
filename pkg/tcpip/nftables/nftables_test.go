@@ -4803,6 +4803,48 @@ func TestDumpOperations(t *testing.T) {
 	}
 }
 
+func TestPacketHooksFollowPublishedBaseChains(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Close)
+	nf := newNFTablesStd()
+	table, err := nf.AddTable(stack.IP, "filter", false)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+	st.SetNFTables(nf)
+	if st.NFTablesForPacket() != nil {
+		t.Fatal("table without base chains activated packet hooks")
+	}
+	info := &BaseChainInfo{BcType: BaseChainTypeFilter, Hook: stack.NFOutput, Priority: NewIntPriority(0)}
+	if _, err := nf.AddChainToTable(table, "output", info, "", false, 0, nil, linux.NF_DROP); err != nil {
+		t.Fatalf("AddChainToTable: %v", err)
+	}
+	st.SetNFTables(nf)
+	hooks := st.NFTablesForPacket()
+	if hooks != nf {
+		t.Fatal("empty base chain with drop policy did not activate packet hooks")
+	}
+	pkt := makeArbitraryIPv4Packet()
+	defer pkt.DecRef()
+	verdict, err := nf.EvaluateHook(stack.IP, stack.NFOutput, pkt, nil, 0)
+	if err != nil || verdict.Code != VC(linux.NF_DROP) {
+		t.Fatalf("empty output chain returned %v, %v; want drop", verdict, err)
+	}
+	st.SetNFTables(newNFTablesStd())
+	if st.NFTablesForPacket() != nil {
+		t.Error("packet hooks remained active after replacing the ruleset")
+	}
+}
+
+func TestNATUsesStackConnTrack(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Close)
+	nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat)
+	if nf.GetConnTrack() != st.IPTables().EnableConnTrack() {
+		t.Fatal("nftables and iptables track the same flow in different tables")
+	}
+}
+
 // TestBaseChainEvalOrder tests that base chains are evaluated in priority order.
 func TestBaseChainEvalOrder(t *testing.T) {
 	nf := newNFTablesStd()

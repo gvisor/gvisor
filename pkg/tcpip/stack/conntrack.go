@@ -71,7 +71,7 @@ const (
 )
 
 // tuple holds a connection's identifying and manipulating data in one
-// direction. It is immutable.
+// direction.
 //
 // +stateify savable
 type tuple struct {
@@ -85,7 +85,8 @@ type tuple struct {
 	// packet seen on the connection.
 	reply bool
 
-	// tupleID is set at initialization and is immutable.
+	// tupleID is immutable once indexed. Before confirmation, conn.mu protects
+	// changes to the reply tuple ID.
 	tupleID tupleID
 }
 
@@ -130,13 +131,23 @@ const (
 	// manipNotPerformed indicates that NAT has not been performed.
 	manipNotPerformed manipType = iota
 
-	// manipPerformed indicates that NAT was performed and changed the tuple.
-	manipPerformed
+	// manipIPTables is a tuple rewrite installed by iptables.
+	manipIPTables
 
 	// manipPerformedNoop indicates that NAT was performed but left the tuple
 	// unchanged.
 	manipPerformedNoop
+
+	// manipFrozen indicates a direction sealed at confirmation without a NAT binding.
+	manipFrozen
+
+	// manipNFTables is a tuple rewrite installed by nftables.
+	manipNFTables
 )
+
+func (m manipType) rewritesTuple() bool {
+	return m == manipIPTables || m == manipNFTables
+}
 
 type finalizeResult uint32
 
@@ -154,6 +165,9 @@ const (
 // +stateify savable
 type conn struct {
 	ct *ConnTrack
+
+	// id identifies this lifetime, independent of tuple reuse.
+	id uint32
 
 	// original is the tuple in original direction. It is immutable.
 	original tuple
@@ -294,10 +308,8 @@ type ConnTrack struct {
 	// window across save boundaries.
 	seed uint32
 
-	// nftIDSeed is a one-time random value initialized at stack startup
-	// and is used in the calculation of tuple IDs for nftables.
-	// It is immutable.
-	nftIDSeed uint32
+	// lastID sequences wire identities and is checkpointed along with the connections.
+	lastID atomicbitops.Uint32
 
 	// clock provides timing used to determine conntrack reapings.
 	clock tcpip.Clock
@@ -561,6 +573,7 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		// for this new connection.
 		conn := &conn{
 			ct:       ct,
+			id:       ct.lastID.Add(1),
 			original: tuple{tupleID: tid},
 			reply:    tuple{tupleID: tid.reply(), reply: true},
 			lastUsed: now,
@@ -677,17 +690,17 @@ func (cn *conn) FillConnTrackInfo(opts ConnTrackInfoOpts, info *ConnTrackInfo) b
 	}
 
 	dir := ConnTrackDirectionOriginal
-	t := &cn.original
+	tID := cn.original.tupleID
 	if opts.UseReplyDir {
-		t = &cn.reply
+		cn.mu.RLock()
+		tID = cn.reply.tupleID
+		cn.mu.RUnlock()
 		dir = ConnTrackDirectionReply
 	}
-	tID := t.tupleID
 
 	pID := uint32(0)
 	if opts.FillPseudoID {
-		// Generate a pseudo-ID similar to Linux nf_ct_get_id
-		pID = tupleHash(cn.original.tupleID, cn.ct.nftIDSeed)
+		pID = cn.id
 	}
 
 	var expires time.Duration
@@ -724,7 +737,7 @@ func (bkt *bucket) connForTIDRLocked(tid tupleID, now tcpip.MonotonicTime) *tupl
 	return nil
 }
 
-func (ct *ConnTrack) finalize(cn *conn) finalizeResult {
+func (ct *ConnTrack) finalize(cn *conn) {
 	ct.mu.RLock()
 	buckets := ct.buckets
 	ct.mu.RUnlock()
@@ -738,18 +751,13 @@ func (ct *ConnTrack) finalize(cn *conn) finalizeResult {
 		t := bkt.connForTIDRLocked(tid, ct.clock.NowMonotonic())
 		if t == nil {
 			bkt.tuples.PushFront(&cn.reply)
+		}
+		if t == nil || t.conn == cn {
+			cn.finalizeResult.Store(uint32(finalizeResultSuccess))
 			bkt.mu.Unlock()
-			return finalizeResultSuccess
+			return
 		}
 		bkt.mu.Unlock()
-
-		if t.conn == cn {
-			// We already have an entry for the reply tuple.
-			//
-			// This can occur when the source address/port is the same as the
-			// destination address/port. In this scenario, tid == tid.reply().
-			return finalizeResultSuccess
-		}
 	}
 
 	// Another connection for the reply already exists. Remove the original and
@@ -764,7 +772,7 @@ func (ct *ConnTrack) finalize(cn *conn) finalizeResult {
 	bkt.mu.Lock()
 	defer bkt.mu.Unlock()
 	bkt.tuples.Remove(&cn.original)
-	return finalizeResultConflict
+	cn.finalizeResult.Store(uint32(finalizeResultConflict))
 }
 
 func (cn *conn) getFinalizeResult() finalizeResult {
@@ -782,7 +790,15 @@ func (cn *conn) getFinalizeResult() finalizeResult {
 // goroutines will block until the finalizing goroutine finishes finalizing.
 func (cn *conn) finalize() bool {
 	cn.finalizeOnce.Do(func() {
-		cn.finalizeResult.Store(uint32(cn.ct.finalize(cn)))
+		cn.mu.Lock()
+		if cn.sourceManip == manipNotPerformed {
+			cn.sourceManip = manipFrozen
+		}
+		if cn.destinationManip == manipNotPerformed {
+			cn.destinationManip = manipFrozen
+		}
+		cn.mu.Unlock()
+		cn.ct.finalize(cn)
 	})
 
 	switch res := cn.getFinalizeResult(); res {
@@ -895,6 +911,11 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 		return false
 	}
 
+	if reapingTuple.conn.getFinalizeResult() != finalizeResultSuccess {
+		bkt.tuples.Remove(reapingTuple)
+		return true
+	}
+
 	var otherTuple *tuple
 	if reapingTuple.reply {
 		otherTuple = &reapingTuple.conn.original
@@ -903,7 +924,7 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 	}
 
 	otherTupleBktID := ct.bucket(otherTuple.tupleID)
-	replyTupleInserted := reapingTuple.conn.getFinalizeResult() == finalizeResultSuccess
+	replyTupleInserted := reapingTuple.tupleID != otherTuple.tupleID
 
 	// To maintain lock order, we can only reap both tuples if the tuple for the
 	// other direction appears later in the table.
@@ -914,7 +935,7 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 	bkt.tuples.Remove(reapingTuple)
 
 	if !replyTupleInserted {
-		// The other tuple is the reply which has not yet been inserted.
+		// Both directions are represented by the same indexed tuple.
 		return true
 	}
 
@@ -951,7 +972,7 @@ func (ct *ConnTrack) originalDst(epID TransportEndpointID, netProto tcpip.Networ
 
 	t.conn.mu.RLock()
 	defer t.conn.mu.RUnlock()
-	if t.conn.destinationManip == manipNotPerformed {
+	if t.conn.destinationManip == manipNotPerformed || t.conn.destinationManip == manipFrozen {
 		// Unmanipulated destination.
 		return netip.Addr{}, 0, &tcpip.ErrInvalidOptionValue{}
 	}
@@ -967,10 +988,10 @@ func NewConnTrack(clock tcpip.Clock, rng connTrackRNG, seed *uint32) *ConnTrack 
 		seed = &r
 	}
 	ct := &ConnTrack{
-		clock:     clock,
-		rng:       rng,
-		seed:      *seed,
-		nftIDSeed: rng.Uint32(),
+		clock:  clock,
+		rng:    rng,
+		seed:   *seed,
+		lastID: atomicbitops.FromUint32(rng.Uint32()),
 	}
 	ct.init()
 	return ct
