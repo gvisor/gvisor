@@ -606,6 +606,15 @@ func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) 
 	return false
 }
 
+func (n *nic) acquirePermanentAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) AddressEndpoint {
+	ep := n.getAddressOrCreateTempInner(protocol, addr, false, NeverPrimaryEndpoint)
+	if ep != nil && ep.GetKind() != Permanent {
+		ep.DecRef()
+		return nil
+	}
+	return ep
+}
+
 // findEndpoint finds the endpoint, if any, with the given address.
 func (n *nic) findEndpoint(protocol tcpip.NetworkProtocolNumber, address netip.Addr, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
 	return n.getAddressOrCreateTemp(protocol, address, peb, spoofing)
@@ -633,7 +642,7 @@ func (n *nic) getAddressOrCreateTemp(protocol tcpip.NetworkProtocolNumber, addre
 
 // getAddressOrCreateTempInner is like getAddressEpOrCreateTemp except a boolean
 // is passed to indicate whether or not we should generate temporary endpoints.
-func (n *nic) getAddressOrCreateTempInner(protocol tcpip.NetworkProtocolNumber, address netip.Addr, createTemp bool, peb PrimaryEndpointBehavior) AssignableAddressEndpoint {
+func (n *nic) getAddressOrCreateTempInner(protocol tcpip.NetworkProtocolNumber, address netip.Addr, createTemp bool, peb PrimaryEndpointBehavior) AddressEndpoint {
 	ep := n.getNetworkEndpoint(protocol)
 	if ep == nil {
 		return nil

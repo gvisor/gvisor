@@ -268,6 +268,30 @@ func TestPinnedRouteDoesNotLeaveThroughAnotherNICWithoutForwarding(t *testing.T)
 	}
 }
 
+func TestLoopbackCopyDoesNotKeepDisabledNICAddressLocal(t *testing.T) {
+	n := newNode(t, false, false)
+	n.holdLoopbackCopy(t)
+	if err := n.s.DisableNIC(nodeEthID); err != nil {
+		t.Fatalf("DisableNIC: %v", err)
+	}
+
+	drops := n.s.Stats().IP.InvalidDestinationAddressesReceived
+	before := drops.Value()
+	injectSyn(n.bridge, nodePodAddr, nodeEthAddr, 40000)
+	if got := drops.Value() - before; got != 1 {
+		t.Errorf("SYNs rejected as non-local = %d, want 1", got)
+	}
+	for _, forwarding := range []bool{false, true} {
+		if err := n.s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, forwarding); err != nil {
+			t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+		}
+		if r, err := n.s.FindRoute(0, nodeEthAddr, nodePodAddr, ipv4.ProtocolNumber, false); err == nil {
+			t.Errorf("forwarding=%t: route through NIC %d borrowed %s without a live owner", forwarding, r.OutgoingNIC(), nodeEthAddr)
+			r.Release()
+		}
+	}
+}
+
 // TestPacketForAddressOfDisabledNICIsNotLocal checks that an address of a NIC
 // that is down is not local, as Linux removes its local route.
 func TestPacketForAddressOfDisabledNICIsNotLocal(t *testing.T) {
