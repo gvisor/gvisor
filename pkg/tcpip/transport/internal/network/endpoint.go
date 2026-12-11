@@ -56,6 +56,8 @@ type Endpoint struct {
 	// +checklocks:mu
 	connectedRoute *stack.Route `state:"nosave"`
 	// +checklocks:mu
+	connectedKey routeCacheKey `state:"nosave"`
+	// +checklocks:mu
 	multicastMemberships map[multicastMembership]struct{}
 	// +checklocks:mu
 	ipv4TTL uint8
@@ -231,10 +233,30 @@ func (e *Endpoint) calculateTTL(route *stack.Route) uint8 {
 	}
 }
 
+type routeCacheKey struct {
+	generation    uint64
+	flow          stack.RouteFlow
+	multicastLoop bool
+}
+
+// +checklocksread:e.mu
+func (e *Endpoint) routeKeyRLocked(netProto tcpip.NetworkProtocolNumber) routeCacheKey {
+	tos := e.ipv4TOS
+	if netProto == header.IPv6ProtocolNumber {
+		tos = e.ipv6TClass
+	}
+	return routeCacheKey{
+		generation:    e.stack.RouteGeneration(),
+		flow:          stack.RouteFlow{Mark: e.ops.GetMark(), TOS: tos, BoundNIC: tcpip.NICID(e.ops.GetBindToDevice())},
+		multicastLoop: e.ops.GetMulticastLoop(),
+	}
+}
+
 // WriteContext holds the context for a write.
 type WriteContext struct {
 	e     *Endpoint
 	route *stack.Route
+	mark  uint32
 	ttl   uint8
 	tos   uint8
 	df    bool
@@ -284,8 +306,7 @@ func (c *WriteContext) TryNewPacketBuffer(reserveHdrBytes int, data buffer.Buffe
 		return nil
 	}
 
-	mark := e.ops.GetMark()
-	return c.newPacketBufferLocked(reserveHdrBytes, data, mark)
+	return c.newPacketBufferLocked(reserveHdrBytes, data)
 }
 
 // TryNewPacketBufferFromPayloader returns a new packet buffer if the endpoint's send buffer
@@ -304,12 +325,11 @@ func (c *WriteContext) TryNewPacketBufferFromPayloader(reserveHdrBytes int, payl
 		data.Release()
 		return nil, &tcpip.ErrBadBuffer{}
 	}
-	mark := e.ops.GetMark()
-	return c.newPacketBufferLocked(reserveHdrBytes, data, mark), nil
+	return c.newPacketBufferLocked(reserveHdrBytes, data), nil
 }
 
 // +checklocks:c.e.sendBufferSizeInUseMu
-func (c *WriteContext) newPacketBufferLocked(reserveHdrBytes int, data buffer.Buffer, mark uint32) *stack.PacketBuffer {
+func (c *WriteContext) newPacketBufferLocked(reserveHdrBytes int, data buffer.Buffer) *stack.PacketBuffer {
 	e := c.e
 	// Note that we allow oversubscription - if there is any space at all in the
 	// send buffer, we accept the full packet which may be larger than the space
@@ -332,7 +352,7 @@ func (c *WriteContext) newPacketBufferLocked(reserveHdrBytes int, data buffer.Bu
 	return stack.NewPacketBuffer(stack.PacketBufferOptions{
 		ReserveHeaderBytes: reserveHdrBytes,
 		Payload:            data,
-		Mark:               mark,
+		Mark:               c.mark,
 		OnRelease: func() {
 			e.sendBufferSizeInUseMu.Lock()
 			if got := e.sendBufferSizeInUse; got < pktSize {
@@ -423,8 +443,8 @@ func (e *Endpoint) hasSendSpaceRLocked() bool {
 
 // AcquireContextForWrite acquires a WriteContext.
 func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext, tcpip.Error) {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	// MSG_MORE is unimplemented. This also means that MSG_EOR is a no-op.
 	if opts.More {
@@ -441,6 +461,7 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 
 	ipv6PktInfoValid := e.effectiveNetProto == header.IPv6ProtocolNumber && opts.ControlMessages.HasIPv6PacketInfo
 
+	var key routeCacheKey
 	route := e.connectedRoute
 	to := opts.To
 	info := e.Info()
@@ -453,6 +474,17 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 		}
 
 		if !ipv6PktInfoValid {
+			key = e.routeKeyRLocked(e.effectiveNetProto)
+			if key != e.connectedKey {
+				r, err := e.stack.FindRouteFlow(key.flow, info.RegisterNICID, route.LocalAddress(), route.RemoteAddress(), e.effectiveNetProto, key.multicastLoop)
+				if err != nil {
+					return WriteContext{}, err
+				}
+				route.Release()
+				route = r
+				e.connectedRoute = r
+				e.connectedKey = key
+			}
 			route.Acquire()
 			break
 		}
@@ -474,11 +506,17 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 		}
 		fallthrough
 	default:
+		dst, netProto, err := e.checkV4Mapped(*to, false /* bind */)
+		if err != nil {
+			return WriteContext{}, err
+		}
+		key = e.routeKeyRLocked(netProto)
+
 		// Reject destination address if it goes through a different
 		// NIC than the endpoint was bound to.
 		nicID := to.NIC
 		if nicID == 0 {
-			nicID = tcpip.NICID(e.ops.GetBindToDevice())
+			nicID = key.flow.BoundNIC
 		}
 
 		var localAddr netip.Addr
@@ -540,12 +578,7 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 			}
 		}
 
-		dst, netProto, err := e.checkV4Mapped(*to, false /* bind */)
-		if err != nil {
-			return WriteContext{}, err
-		}
-
-		route, _, err = e.connectRouteRLocked(nicID, localAddr, dst, netProto)
+		route, _, err = e.connectRouteRLocked(nicID, localAddr, dst, netProto, key)
 		if err != nil {
 			return WriteContext{}, err
 		}
@@ -556,18 +589,15 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 		return WriteContext{}, &tcpip.ErrBroadcastDisabled{}
 	}
 
-	var tos uint8
 	var ttl uint8
 	switch netProto := route.NetProto(); netProto {
 	case header.IPv4ProtocolNumber:
-		tos = e.ipv4TOS
 		if opts.ControlMessages.HasTTL {
 			ttl = opts.ControlMessages.TTL
 		} else {
 			ttl = e.calculateTTL(route)
 		}
 	case header.IPv6ProtocolNumber:
-		tos = e.ipv6TClass
 		if opts.ControlMessages.HasHopLimit {
 			ttl = opts.ControlMessages.HopLimit
 		} else {
@@ -597,8 +627,9 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 		e:     e,
 		route: route,
 		ttl:   ttl,
-		tos:   tos,
+		tos:   key.flow.TOS,
 		df:    df,
+		mark:  key.flow.Mark,
 	}, nil
 }
 
@@ -631,7 +662,7 @@ func (e *Endpoint) Disconnect() {
 // specified address is a multicast address.
 //
 // +checklocksread:e.mu
-func (e *Endpoint) connectRouteRLocked(nicID tcpip.NICID, localAddr netip.Addr, addr tcpip.FullAddress, netProto tcpip.NetworkProtocolNumber) (*stack.Route, tcpip.NICID, tcpip.Error) {
+func (e *Endpoint) connectRouteRLocked(nicID tcpip.NICID, localAddr netip.Addr, addr tcpip.FullAddress, netProto tcpip.NetworkProtocolNumber, key routeCacheKey) (*stack.Route, tcpip.NICID, tcpip.Error) {
 	if !localAddr.IsValid() {
 		localAddr = e.Info().ID.Local.Addr()
 		if e.isBroadcastOrMulticast(nicID, netProto, localAddr) {
@@ -652,13 +683,7 @@ func (e *Endpoint) connectRouteRLocked(nicID tcpip.NICID, localAddr netip.Addr, 
 		}
 	}
 
-	tos := e.ipv4TOS
-	if netProto == header.IPv6ProtocolNumber {
-		tos = e.ipv6TClass
-	}
-
-	// Find a route to the desired destination.
-	r, err := e.stack.FindRouteFlow(stack.RouteFlow{Mark: e.ops.GetMark(), TOS: tos, BoundNIC: tcpip.NICID(e.ops.GetBindToDevice())}, nicID, localAddr, addr.Addr, netProto, e.ops.GetMulticastLoop())
+	r, err := e.stack.FindRouteFlow(key.flow, nicID, localAddr, addr.Addr, netProto, key.multicastLoop)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -708,7 +733,8 @@ func (e *Endpoint) ConnectAndThen(addr tcpip.FullAddress, f func(netProto tcpip.
 		return err
 	}
 
-	r, nicID, err := e.connectRouteRLocked(nicID, netip.Addr{}, addr, netProto)
+	key := e.routeKeyRLocked(netProto)
+	r, nicID, err := e.connectRouteRLocked(nicID, netip.Addr{}, addr, netProto, key)
 	if err != nil {
 		return err
 	}
@@ -728,6 +754,7 @@ func (e *Endpoint) ConnectAndThen(addr tcpip.FullAddress, f func(netProto tcpip.
 		e.connectedRoute.Release()
 	}
 	e.connectedRoute = r
+	e.connectedKey = key
 	info.ID = id
 	info.RegisterNICID = nicID
 	e.setInfo(info)

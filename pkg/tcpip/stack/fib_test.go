@@ -15,6 +15,7 @@
 package stack_test
 
 import (
+	"bytes"
 	"errors"
 	"net/netip"
 	"testing"
@@ -287,6 +288,92 @@ func TestConnectHonorsBoundDevicePolicy(t *testing.T) {
 		if _, ok := err.(*tcpip.ErrHostUnreachable); !ok {
 			t.Errorf("protocol %d: Connect with conflicting NIC = %v, want host unreachable", proto, err)
 		}
+	}
+}
+
+func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
+	dst := fibAddr(192, 0, 2, 1)
+	for _, tc := range []struct {
+		name   string
+		rule   stack.PolicyRule
+		change func(*testing.T, *stack.Stack, tcpip.Endpoint)
+	}{
+		{
+			name: "socket mark",
+			rule: stack.PolicyRule{Action: stack.RuleActionProhibit, Mark: 17, MarkMask: 0xffffffff},
+			change: func(_ *testing.T, _ *stack.Stack, ep tcpip.Endpoint) {
+				ep.SocketOptions().SetMark(17)
+			},
+		},
+		{
+			name: "traffic class",
+			rule: stack.PolicyRule{Action: stack.RuleActionProhibit, TOS: 0x10},
+			change: func(t *testing.T, _ *stack.Stack, ep tcpip.Endpoint) {
+				if err := ep.SetSockOptInt(tcpip.IPv4TOSOption, 0x10); err != nil {
+					t.Fatalf("SetSockOptInt: %v", err)
+				}
+			},
+		},
+		{
+			name: "new rule",
+			change: func(t *testing.T, s *stack.Stack, _ tcpip.Endpoint) {
+				if err := s.AddRule(ipv4.ProtocolNumber, stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit}, stack.RuleInsert{}); err != nil {
+					t.Fatalf("AddRule: %v", err)
+				}
+			},
+		},
+		{
+			name: "deleted rule",
+			rule: stack.PolicyRule{Action: stack.RuleActionToTable, Table: 100, SuppressPrefixLen: -1},
+			change: func(t *testing.T, s *stack.Stack, _ tcpip.Endpoint) {
+				if _, err := s.DeleteRule(ipv4.ProtocolNumber, stack.RuleMatch{Priority: 100, HasPrio: true}); err != nil {
+					t.Fatalf("DeleteRule: %v", err)
+				}
+			},
+		},
+		{
+			name: "replaced route",
+			change: func(t *testing.T, s *stack.Stack, _ tcpip.Endpoint) {
+				rt := tcpip.Route{Destination: header.IPv4EmptySubnet, RouteAttrs: tcpip.RouteAttrs{Type: tcpip.RouteTypeProhibit}}
+				if _, err := s.InsertRoute(rt, stack.RouteInsert{Replace: true}); err != nil {
+					t.Fatalf("InsertRoute: %v", err)
+				}
+			},
+		},
+		{
+			name: "new route",
+			change: func(_ *testing.T, s *stack.Stack, _ tcpip.Endpoint) {
+				s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(dst), RouteAttrs: tcpip.RouteAttrs{Type: tcpip.RouteTypeProhibit}})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newFibStack(t, udp.NewProtocol)
+			if tc.rule.Action == stack.RuleActionToTable {
+				s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibEth0, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
+				s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(dst), RouteAttrs: tcpip.RouteAttrs{Type: tcpip.RouteTypeProhibit}})
+			}
+			if tc.rule.Action != 0 {
+				tc.rule.Priority = 100
+				if err := s.AddRule(ipv4.ProtocolNumber, tc.rule, stack.RuleInsert{}); err != nil {
+					t.Fatalf("AddRule: %v", err)
+				}
+			}
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			if err := ep.Connect(tcpip.FullAddress{Addr: dst, Port: 8080}); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			tc.change(t, s, ep)
+			if n, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); n != 0 || err == nil {
+				t.Fatalf("Write after policy change = (%d, %v), want prohibited", n, err)
+			} else if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
+				t.Fatalf("Write after policy change: %v, want prohibited", err)
+			}
+		})
 	}
 }
 

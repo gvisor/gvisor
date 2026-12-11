@@ -126,7 +126,7 @@ type fibRules struct {
 //
 // +stateify savable
 type fibState struct {
-	// routeGen counts the changes of the route list, and routeTables holds the
+	// routeGen counts changes to routes and rules, and routeTables holds the
 	// count of routes in each table at one generation. See tablecount.go.
 	routeGen    atomicbitops.Uint64
 	routeTables atomic.Pointer[routeTableCounts] `state:"nosave"`
@@ -165,6 +165,12 @@ func (f *fibRules) setRules(v6 bool, rules []PolicyRule) {
 
 func isV6Protocol(proto tcpip.NetworkProtocolNumber) bool {
 	return proto == header.IPv6ProtocolNumber
+}
+
+// RouteGeneration changes whenever a route or rule changes. A cache must
+// sample it before lookup so concurrent changes cannot validate a stale route.
+func (s *Stack) RouteGeneration() uint64 {
+	return s.fib.routeGen.Load()
 }
 
 // Rules returns the routing rules of the IP family, in lookup order.
@@ -212,6 +218,7 @@ func (s *Stack) AddRule(proto tcpip.NetworkProtocolNumber, r PolicyRule, mode Ru
 		}
 	}
 	s.fibRules.setRules(v6, slices.Insert(slices.Clone(rules), at, r))
+	s.fib.routesChanged()
 	return nil
 }
 
@@ -271,6 +278,7 @@ func (s *Stack) DeleteRule(proto tcpip.NetworkProtocolNumber, m RuleMatch) (Poli
 	}
 	removed := rules[i]
 	s.fibRules.setRules(v6, slices.Delete(slices.Clone(rules), i, i+1))
+	s.fib.routesChanged()
 	return removed, nil
 }
 
@@ -585,6 +593,7 @@ func (s *Stack) InsertRoute(route tcpip.Route, mode RouteInsert) (RouteInsertRes
 		if mode.Replace {
 			route.RouteEntry = first.RouteEntry
 			*first = route
+			s.fib.routesChanged()
 			res.Replaced = true
 			return res, nil
 		}
