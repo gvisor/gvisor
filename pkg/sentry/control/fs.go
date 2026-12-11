@@ -23,11 +23,12 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/control/api"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -258,7 +259,7 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 
 	fsType := o.FSType
 	if fsType == "gofer" {
-		fsType = "9p"
+		fsType = gofer.Name
 	}
 	if isDirectFSMount(fsType, o.Data) {
 		if f.CheckDirectFSMount == nil {
@@ -268,9 +269,6 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 			return err
 		}
 	}
-
-	var cu cleanup.Cleanup
-	defer cu.Clean()
 
 	ctx := f.Kernel.SupervisorContext()
 	mntns, err := f.mountNamespaceForContainer(o.ContainerID)
@@ -284,25 +282,21 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 	defer root.DecRef(ctx)
 
 	data := o.Data
-	goferFD := -1
-	// For 9p/gofer mounts, we receive the host connection FD in FilePayload.
-	// We must duplicate this FD because the incoming FD will be closed when the
-	// RPC returns (via FilePayload cleanup), but the VFS mount needs to keep
-	// the connection open.
-	if len(o.FilePayload.Files) > 0 && fsType == "9p" {
-		fd := int(o.FilePayload.Files[0].Fd())
-		dupFD, err := unix.Dup(fd)
-		if err != nil {
-			return fmt.Errorf("failed to dup gofer FD: %v", err)
-		}
-		goferFD = dupFD
-		cu.Add(func() { _ = unix.Close(goferFD) })
-		// Append the duped FD to mount options if not already specified.
-		if !strings.Contains(data, "trans=fd") {
+	var internalData any
+	fsBase, _, _ := strings.Cut(fsType, ".")
+	// Keep ownership of the duplicated transport until Gofer accepts it.
+	if fsBase == gofer.Name && len(o.FilePayload.Files) > 0 {
+		if _, hasTrans := vfs.GenericParseMountOptions(data)["trans"]; !hasTrans {
+			transportFD, err := fd.NewFromFile(o.FilePayload.Files[0])
+			if err != nil {
+				return fmt.Errorf("failed to dup gofer FD: %w", err)
+			}
+			defer transportFD.Close()
 			if len(data) > 0 {
 				data += ","
 			}
-			data += fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d", goferFD, goferFD)
+			data += fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d", transportFD.FD(), transportFD.FD())
+			internalData = gofer.InternalFilesystemOptions{TransportFD: transportFD}
 		}
 	}
 
@@ -337,6 +331,7 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 		},
 		GetFilesystemOptions: vfs.GetFilesystemOptions{
 			Data:          data,
+			InternalData:  internalData,
 			InternalMount: true,
 		},
 	}
@@ -352,7 +347,6 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 		return fmt.Errorf("failed to mount %s at %s: %v", o.FSType, target, err)
 	}
 
-	cu.Release()
 	return nil
 }
 
