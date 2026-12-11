@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
@@ -45,5 +45,17 @@ go_library(
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/usermem",
+    ],
+)
+
+go_test(
+    name = "shm_test",
+    size = "small",
+    srcs = ["shm_test.go"],
+    embed = [":shm"],
+    deps = [
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
     ],
 )

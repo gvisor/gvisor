@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"strconv"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -214,9 +215,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"pid_max":            fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", kernel.TasksLimit))),
 			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
 			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
-			"shmall":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMALL)),
-			"shmmax":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMMAX)),
-			"shmmni":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMMNI)),
+			"shmall":             fs.newShmLimitFile(ctx, root, "shmall"),
+			"shmmax":             fs.newShmLimitFile(ctx, root, "shmmax"),
+			"shmmni":             fs.newShmLimitFile(ctx, root, "shmmni"),
 			"msgmni":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNI)),
 			"msgmax":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMAX)),
 			"msgmnb":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNB)),
@@ -346,6 +347,68 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	}
 	panic(fmt.Sprintf("unknown /proc/sys directory %q", path))
+}
+
+func (fs *filesystem) newShmLimitFile(ctx context.Context, root *auth.Credentials, name string) kernfs.Inode {
+	f := &kernfs.DynamicBytesFile{}
+	f.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+	f.SetDataSourceProvider(&shmLimitFile{name: name})
+	return f
+}
+
+// +stateify savable
+type shmLimitFile struct {
+	name string
+}
+
+// DataSource selects the IPC namespace in which the file was opened.
+func (f *shmLimitFile) DataSource(ctx context.Context) (vfs.DynamicBytesSource, error) {
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return nil, linuxerr.ENOENT
+	}
+	defer ns.DecRef(ctx)
+	r := ns.ShmRegistry()
+	switch f.name {
+	case "shmmax":
+		return &shmLimitData{value: &r.MaxSegmentBytes, max: math.MaxUint64}, nil
+	case "shmall":
+		return &shmLimitData{value: &r.MaxPages, max: math.MaxUint64}, nil
+	case "shmmni":
+		return &shmLimitData{value: &r.MaxSegments, max: 32768}, nil
+	default:
+		panic("unexpected shared memory control " + f.name)
+	}
+}
+
+// +stateify savable
+type shmLimitData struct {
+	value *atomicbitops.Uint64
+	max   uint64
+}
+
+func (d *shmLimitData) Generate(_ context.Context, buf *bytes.Buffer) error {
+	_, err := fmt.Fprintf(buf, "%d\n", d.value.Load())
+	return err
+}
+
+func (d *shmLimitData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	value, err := strconv.ParseUint(string(bytes.TrimSpace(buf)), 10, 64)
+	if err != nil || value > d.max {
+		return 0, linuxerr.EINVAL
+	}
+	d.value.Store(value)
+	return src.NumBytes(), nil
 }
 
 // mmapMinAddrData implements vfs.DynamicBytesSource for

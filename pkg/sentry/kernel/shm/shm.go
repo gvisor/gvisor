@@ -38,6 +38,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -78,6 +79,12 @@ type Registry struct {
 	// removed by dissociateKeyLocked before the last DecRef.
 	reg *ipc.Registry
 
+	// MaxSegmentBytes, MaxPages and MaxSegments are the IPC namespace's
+	// shmmax, shmall and shmmni controls, respectively.
+	MaxSegmentBytes atomicbitops.Uint64
+	MaxPages        atomicbitops.Uint64
+	MaxSegments     atomicbitops.Uint64
+
 	// Sum of the sizes of all existing segments rounded up to page size, in
 	// units of page size.
 	//
@@ -88,8 +95,11 @@ type Registry struct {
 // NewRegistry creates a new shm registry.
 func NewRegistry(userNS *auth.UserNamespace) *Registry {
 	return &Registry{
-		userNS: userNS,
-		reg:    ipc.NewRegistry(userNS),
+		userNS:          userNS,
+		reg:             ipc.NewRegistry(userNS),
+		MaxSegmentBytes: atomicbitops.FromUint64(linux.SHMMAX),
+		MaxPages:        atomicbitops.FromUint64(linux.SHMALL),
+		MaxSegments:     atomicbitops.FromUint64(linux.SHMMNI),
 	}
 }
 
@@ -146,23 +156,8 @@ func (r *Registry) dissociateKeyLocked(s *Shm) {
 //
 // +checklocksexclude:r.reg.Mu
 func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, size uint64, mode linux.FileMode, private, create, exclusive bool) (*Shm, error) {
-	if (create || private) && (size < linux.SHMMIN || size > linux.SHMMAX) {
-		// "A new segment was to be created and size is less than SHMMIN or
-		// greater than SHMMAX." - man shmget(2)
-		//
-		// Note that 'private' always implies the creation of a new segment
-		// whether IPC_CREAT is specified or not.
-		return nil, linuxerr.EINVAL
-	}
-
 	r.reg.Mu.Lock()
 	defer r.reg.Mu.Unlock()
-
-	if r.reg.ObjectCount() >= linux.SHMMNI {
-		// "All possible shared memory IDs have been taken (SHMMNI) ..."
-		//   - man shmget(2)
-		return nil, linuxerr.ENOSPC
-	}
 
 	if !private {
 		shm, err := r.reg.Find(ctx, key, mode, create, exclusive)
@@ -183,6 +178,14 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 		}
 	}
 
+	// Lowering a limit must not prevent looking up an existing segment.
+	if size < linux.SHMMIN || size > r.MaxSegmentBytes.Load() {
+		return nil, linuxerr.EINVAL
+	}
+	if uint64(r.reg.ObjectCount()) >= r.MaxSegments.Load() {
+		return nil, linuxerr.ENOSPC
+	}
+
 	var sizeAligned uint64
 	if val, ok := hostarch.Addr(size).RoundUp(); ok {
 		sizeAligned = uint64(val)
@@ -190,7 +193,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 		return nil, linuxerr.EINVAL
 	}
 
-	if numPages := sizeAligned >> hostarch.PageShift; r.totalPages+numPages > linux.SHMALL {
+	if numPages := sizeAligned >> hostarch.PageShift; r.totalPages+numPages > r.MaxPages.Load() {
 		// "... allocating a segment of the requested size would cause the
 		// system to exceed the system-wide limit on shared memory (SHMALL)."
 		//   - man shmget(2)
@@ -251,12 +254,13 @@ func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, cre
 // IPCInfo reports global parameters for sysv shared memory segments on this
 // system. See shmctl(IPC_INFO).
 func (r *Registry) IPCInfo() *linux.ShmParams {
+	maxSegments := r.MaxSegments.Load()
 	return &linux.ShmParams{
-		ShmMax: linux.SHMMAX,
+		ShmMax: r.MaxSegmentBytes.Load(),
 		ShmMin: linux.SHMMIN,
-		ShmMni: linux.SHMMNI,
-		ShmSeg: linux.SHMSEG,
-		ShmAll: linux.SHMALL,
+		ShmMni: maxSegments,
+		ShmSeg: maxSegments,
+		ShmAll: r.MaxPages.Load(),
 	}
 }
 

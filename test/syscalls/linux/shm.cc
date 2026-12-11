@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <linux/capability.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
@@ -26,12 +27,14 @@
 #include <csignal>
 #include <cstdint>
 #include <ctime>
+#include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
@@ -259,6 +262,42 @@ TEST(ShmTest, ShmStat) {
   ASSERT_NO_ERRNO(Shmctl(1, SHM_STAT, &attr));
   // This does the same thing as IPC_STAT, so only test that the syscall
   // succeeds here.
+}
+
+TEST(ShmTest, NamespaceLimits) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  constexpr char kMax[] = "/proc/sys/kernel/shmmax";
+  constexpr char kAll[] = "/proc/sys/kernel/shmall";
+  constexpr char kMni[] = "/proc/sys/kernel/shmmni";
+  const auto original = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMax));
+  ScopedThread([&] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    ASSERT_NO_ERRNO(SetContents(kMax, std::to_string(2 * kPageSize)));
+    ASSERT_NO_ERRNO(SetContents(kAll, "2\n"));
+    ASSERT_NO_ERRNO(SetContents(kMni, "1\n"));
+    struct shminfo info;
+    ASSERT_NO_ERRNO(Shmctl(0, IPC_INFO, &info));
+    EXPECT_EQ(info.shmmax, 2 * kPageSize);
+    EXPECT_EQ(info.shmall, 2);
+    EXPECT_EQ(info.shmmni, 1);
+
+    EXPECT_THAT(shmget(IPC_PRIVATE, 2 * kPageSize + 1, 0600),
+                SyscallFailsWithErrno(EINVAL));
+    const key_t key = 42;
+    ShmSegment segment = ASSERT_NO_ERRNO_AND_VALUE(
+        Shmget(key, kPageSize + 1, IPC_CREAT | IPC_EXCL | 0600));
+    ASSERT_NO_ERRNO(SetContents(kAll, "3\n"));
+    EXPECT_THAT(shmget(IPC_PRIVATE, 1, 0600), SyscallFailsWithErrno(ENOSPC));
+    ASSERT_NO_ERRNO(SetContents(kMni, "2\n"));
+    ASSERT_NO_ERRNO(SetContents(kAll, "2\n"));
+    EXPECT_THAT(shmget(IPC_PRIVATE, 1, 0600), SyscallFailsWithErrno(ENOSPC));
+    ASSERT_NO_ERRNO(SetContents(kMax, "1\n"));
+    EXPECT_THAT(shmget(key, 0, IPC_CREAT | 0600),
+                SyscallSucceedsWithValue(segment.id()));
+    ASSERT_NO_ERRNO(segment.Rmid());
+    EXPECT_TRUE(Shmget(IPC_PRIVATE, 1, 0600).ok());
+  }).Join();
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMax)), original);
 }
 
 TEST(ShmTest, IpcInfo) {
