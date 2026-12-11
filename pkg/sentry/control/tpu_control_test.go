@@ -16,17 +16,20 @@ package control
 
 import (
 	"errors"
-	"runtime"
-	"strings"
+	"fmt"
 	"testing"
 	"time"
 
-	"gvisor.dev/gvisor/pkg/abi/linux"
+	"google.golang.org/protobuf/proto"
+
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	tpu_pb "gvisor.dev/gvisor/pkg/sentry/control/tpu_control_proto_go_proto"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/pipefs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 func TestRunTPURequests(t *testing.T) {
@@ -131,7 +134,6 @@ func TestRecordTPUCheckpointResult(t *testing.T) {
 		name          string
 		acknowledged  []*tpuTaskInfo
 		err           error
-		wantPrepared  bool
 		wantSavedTask []*kernel.Task
 	}{
 		{name: "none acknowledged", err: requestErr},
@@ -139,21 +141,19 @@ func TestRecordTPUCheckpointResult(t *testing.T) {
 			name:          "partial checkpoint",
 			acknowledged:  []*tpuTaskInfo{{task: first}},
 			err:           requestErr,
-			wantPrepared:  true,
 			wantSavedTask: []*kernel.Task{first},
 		},
 		{
 			name:          "complete checkpoint",
 			acknowledged:  []*tpuTaskInfo{{task: first}, {task: second}},
-			wantPrepared:  true,
 			wantSavedTask: []*kernel.Task{first, second},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k := &kernel.Kernel{}
-			prepared, err := recordTPUCheckpointResult(k, tc.acknowledged, tc.err)
-			if prepared != tc.wantPrepared || !errors.Is(err, tc.err) {
-				t.Errorf("recordTPUCheckpointResult() = (%t, %v), want (%t, %v)", prepared, err, tc.wantPrepared, tc.err)
+			err := recordTPUCheckpointResult(k, tc.acknowledged, tc.err)
+			if !errors.Is(err, tc.err) {
+				t.Errorf("recordTPUCheckpointResult() = %v, want %v", err, tc.err)
 			}
 			got := k.PopCheckpointState(tpuTasksStateKey)
 			if len(tc.wantSavedTask) == 0 {
@@ -187,12 +187,12 @@ func TestTPUPreparationWhilePaused(t *testing.T) {
 	// An unusable task ensures that rejection precedes FD lookup or dispatch.
 	tasks := []*tpuTaskInfo{{}}
 	released := false
-	prepared, err := prepareTPUTasks(k, tasks, func(prepare func() (bool, error)) (bool, error) {
+	err = prepareTPUTasks(k, tasks, func(prepare func() error) error {
 		defer func() { released = true }()
 		return prepare()
 	})
-	if prepared || !errors.Is(err, linuxerr.EBUSY) || !released {
-		t.Fatalf("prepareTPUTasks() = (%t, %v), released=%t", prepared, err, released)
+	if !errors.Is(err, linuxerr.EBUSY) || !released {
+		t.Fatalf("prepareTPUTasks() = %v, released=%t", err, released)
 	}
 	if got := k.PopCheckpointState(tpuTasksStateKey); got != nil {
 		t.Errorf("checkpoint state = %v, want nil", got)
@@ -208,12 +208,12 @@ func TestPausedWithoutTPUTasks(t *testing.T) {
 	defer k.GlobalInit().Release(k.SupervisorContext())
 	k.Pause()
 	defer k.Unpause()
-	prepared, err := preSaveTPU(k, func(func() (bool, error)) (bool, error) {
+	err = preSaveTPU(k, func(func() error) error {
 		t.Fatal("pause coordination called without TPU tasks")
-		return false, linuxerr.EBUSY
+		return linuxerr.EBUSY
 	})
-	if prepared || err != nil {
-		t.Fatalf("preSaveTPU() = (%t, %v), want (false, nil)", prepared, err)
+	if err != nil {
+		t.Fatalf("preSaveTPU() = %v, want nil", err)
 	}
 }
 
@@ -246,132 +246,120 @@ func TestExtractTPUTaskInfo(t *testing.T) {
 	}
 }
 
-// newTPUDiscoveryTasks creates one thread group with the given task names and a
-// marker FD in its leader. The marker substitutes for a VFIO FD in discovery.
-func newTPUDiscoveryTasks(t testing.TB, names []string) (*kernel.Kernel, []*kernel.Task, *vfs.FileDescription) {
-	t.Helper()
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(k.Timekeeper().Destroy)
-	ctx := k.SupervisorContext()
-	t.Cleanup(func() { k.GlobalInit().Release(ctx) })
-	mntns, err := k.VFS().NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", "tmpfs", &vfs.MountOptions{}, k)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { mntns.DecRef(ctx) })
-	root := mntns.Root(ctx)
-	t.Cleanup(func() { root.DecRef(ctx) })
-	var tasks []*kernel.Task
-	for _, name := range names {
-		task, err := testutil.CreateTask(ctx, name, k.GlobalInit(), mntns, root, root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			task.MemoryManager().DecUsers(ctx)
-			task.FDTable().DecRef(ctx)
-		})
-		tasks = append(tasks, task)
-	}
-	vd := k.VFS().NewAnonVirtualDentry("tpu-discovery-marker")
-	defer vd.DecRef(ctx)
-	file := &vfs.FileDescription{}
-	if err := file.Init(&mockFDImpl{}, linux.O_RDONLY, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { file.DecRef(ctx) })
-	if _, err := tasks[0].NewFDFrom(0, file, kernel.FDFlags{}); err != nil {
-		t.Fatal(err)
-	}
-	return k, tasks, file
-}
-
-func TestFindTPUTasks(t *testing.T) {
-	k, tasks, marker := newTPUDiscoveryTasks(t, []string{"libtpu00010002", "worker", "libtpu123", "libtpuXXXX0002", "libtpu00030004"})
-	for _, hasDevice := range []bool{false, true} {
-		infos := findTPUTasksWithDeviceCheck(k, func(file *vfs.FileDescription) bool {
-			return hasDevice && file == marker
-		})
-		if !hasDevice {
-			if len(infos) != 0 {
-				t.Fatalf("discovery without a device returned %d tasks", len(infos))
+func TestTPUCheckpointRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		success [2]bool
+	}{
+		{name: "partial first", success: [2]bool{true, false}},
+		{name: "partial second", success: [2]bool{false, true}},
+		{name: "complete", success: [2]bool{true, true}},
+		{name: "none", success: [2]bool{false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, err := testutil.Boot()
+			if err != nil {
+				t.Fatal(err)
 			}
-			continue
-		}
-		if len(infos) != 2 {
-			t.Fatalf("discovery returned %d tasks, want 2", len(infos))
-		}
-		for i, index := range []int{0, 4} {
-			if got := infos[i]; got.task != tasks[index] || got.reqWriteFd != int32(2*i+1) || got.rspReadFd != int32(2*i+2) {
-				t.Errorf("discovery result %d = %+v, want task %p with FDs %d and %d", i, got, tasks[index], 2*i+1, 2*i+2)
+			t.Cleanup(k.Timekeeper().Destroy)
+			ctx := k.SupervisorContext()
+			t.Cleanup(func() { k.GlobalInit().Release(ctx) })
+			mntns, err := k.VFS().NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", "tmpfs", &vfs.MountOptions{}, k)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	}
-}
-
-func TestFindTPUTasksWithPendingWriter(t *testing.T) {
-	for _, name := range []string{"libtpu00010002", "worker", "libtpu123"} {
-		t.Run(name, func(t *testing.T) {
-			k, _, marker := newTPUDiscoveryTasks(t, []string{name})
-			entered := make(chan struct{})
-			release := make(chan struct{})
-			done := make(chan []*tpuTaskInfo, 1)
-			writerDone := make(chan struct{})
-			go func() {
-				done <- findTPUTasksWithDeviceCheck(k, func(file *vfs.FileDescription) bool {
-					close(entered)
-					<-release
-					return file == marker
+			t.Cleanup(func() { mntns.DecRef(ctx) })
+			root := mntns.Root(ctx)
+			t.Cleanup(func() { root.DecRef(ctx) })
+			var tasks []*tpuTaskInfo
+			var requests []*vfs.FileDescription
+			for _, success := range tc.success {
+				task, err := testutil.CreateTask(ctx, "libtpu", k.GlobalInit(), mntns, root, root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					task.MemoryManager().DecUsers(ctx)
+					task.FDTable().DecRef(ctx)
 				})
-			}()
-			<-entered
-			go func() {
-				_ = k.TaskSet().IsExiting()
-				close(writerDone)
-			}()
-			// Wait for the writer to reach the semaphore, after announcing
-			// itself to new readers. A start signal alone does not establish
-			// that the write lock is pending.
-			deadline := time.Now().Add(10 * time.Second)
-			buf := make([]byte, 1<<20)
-			for {
-				stacks := string(buf[:runtime.Stack(buf, true)])
-				pending := false
-				for _, stack := range strings.Split(stacks, "\n\n") {
-					if strings.Contains(stack, "[semacquire]") && strings.Contains(stack, "(*TaskSet).IsExiting") && strings.Contains(stack, "(*CrossGoroutineRWMutex).Lock") {
-						pending = true
-						break
+				newPipe := func() (*vfs.FileDescription, *vfs.FileDescription) {
+					t.Helper()
+					r, w, err := pipefs.NewConnectedPipeFDs(ctx, k.PipeMount(), 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						r.DecRef(ctx)
+						w.DecRef(ctx)
+					})
+					return r, w
+				}
+				reqRead, reqWrite := newPipe()
+				rspRead, rspWrite := newPipe()
+				reqFD, err := task.NewFDFrom(1, reqWrite, kernel.FDFlags{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rspFD, err := task.NewFDFrom(1, rspRead, kernel.FDFlags{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				task.SetName(fmt.Sprintf("libtpu%04x%04x", reqFD, rspFD))
+				tasks = append(tasks, &tpuTaskInfo{task: task, reqWriteFd: reqFD, rspReadFd: rspFD})
+				requests = append(requests, reqRead)
+				// Queue replies for checkpoint and restore. A reply on a failed
+				// worker also lets an unexpected restore finish and be detected.
+				for _, ok := range []bool{success, true} {
+					response := tpu_pb.ControlResponse_builder{Success: proto.Bool(ok)}.Build()
+					if err := writeDelimitedProto(ctx, rspWrite, response); err != nil {
+						t.Fatal(err)
 					}
 				}
-				if pending {
-					break
-				}
-				if time.Now().After(deadline) {
-					close(release)
-					t.Fatalf("TaskSet writer did not block:\n%s", stacks)
-				}
-				runtime.Gosched()
 			}
-			close(release)
-			select {
-			case infos := <-done:
-				want := 0
-				if name == "libtpu00010002" {
-					want = 1
+			wantPrepared := tc.success[0] || tc.success[1]
+			err = prepareTPUTasks(k, tasks, func(prepare func() error) error {
+				err := prepare()
+				if got := k.HasCheckpointState(tpuTasksStateKey); got != wantPrepared {
+					t.Errorf("checkpoint state under pause guard = %t, want %t", got, wantPrepared)
 				}
-				if len(infos) != want {
-					t.Errorf("discovery returned %d tasks, want %d", len(infos), want)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("discovery blocked with a pending TaskSet writer")
+				return err
+			})
+			if wantErr := !tc.success[0] || !tc.success[1]; (err != nil) != wantErr {
+				t.Fatalf("prepareTPUTasks() = %v, wantErr %t", err, wantErr)
 			}
-			select {
-			case <-writerDone:
-			case <-time.After(10 * time.Second):
-				t.Fatal("TaskSet writer did not finish after discovery")
+			readAction := func(file *vfs.FileDescription, want tpu_pb.ControlAction) {
+				t.Helper()
+				request := &tpu_pb.ControlRequest{}
+				if err := readDelimitedProto(ctx, file, request, time.Second); err != nil {
+					t.Fatal(err)
+				}
+				if got := request.GetAction(); got != want {
+					t.Errorf("request action = %v, want %v", got, want)
+				}
+			}
+			for _, file := range requests {
+				readAction(file, tpu_pb.ControlAction_ACTION_CHECKPOINT)
+			}
+			if err := PostResume(k); err != nil {
+				t.Fatalf("PostResume() = %v", err)
+			}
+			if k.HasCheckpointState(tpuTasksStateKey) {
+				t.Error("PostResume left TPU checkpoint state")
+			}
+			if err := PostResume(k); err != nil {
+				t.Fatalf("second PostResume() = %v", err)
+			}
+			for i, file := range requests {
+				if tc.success[i] {
+					readAction(file, tpu_pb.ControlAction_ACTION_RESTORE)
+				}
+				var buf [1]byte
+				if n, err := file.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+					t.Errorf("worker %d has unexpected request bytes: n=%d, err=%v", i, n, err)
+				}
+			}
+			if k.TaskSet().IsExiting() {
+				t.Error("rollback killed the sandbox")
 			}
 		})
 	}

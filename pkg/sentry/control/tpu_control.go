@@ -49,44 +49,40 @@ type tpuTaskInfo struct {
 	rspReadFd  int32
 }
 
-func preSaveTPU(k *kernel.Kernel, withPreparation func(func() (bool, error)) (bool, error)) (bool, error) {
+func preSaveTPU(k *kernel.Kernel, withPreparation func(func() error) error) error {
 	tpuTasks := findTPUTasks(k)
 	if len(tpuTasks) == 0 {
-		return false, nil
+		return nil
 	}
 	return prepareTPUTasks(k, tpuTasks, withPreparation)
 }
 
 // prepareTPUTasks serializes checkpoint requests with OCI pause transitions.
-func prepareTPUTasks(k *kernel.Kernel, tasks []*tpuTaskInfo, withPreparation func(func() (bool, error)) (bool, error)) (bool, error) {
+func prepareTPUTasks(k *kernel.Kernel, tasks []*tpuTaskInfo, withPreparation func(func() error) error) error {
 	if withPreparation == nil {
-		return false, fmt.Errorf("TPU checkpoint requires pause coordination: %w", linuxerr.EBUSY)
+		return fmt.Errorf("TPU checkpoint requires pause coordination: %w", linuxerr.EBUSY)
 	}
-	return withPreparation(func() (bool, error) {
+	return withPreparation(func() error {
 		if k.IsPaused() {
-			return false, fmt.Errorf("cannot prepare TPU checkpoint while paused: %w", linuxerr.EBUSY)
+			return fmt.Errorf("cannot prepare TPU checkpoint while paused: %w", linuxerr.EBUSY)
 		}
 		prepared, err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tasks)
 		return recordTPUCheckpointResult(k, prepared, err)
 	})
 }
 
-func recordTPUCheckpointResult(k *kernel.Kernel, prepared []*tpuTaskInfo, err error) (bool, error) {
-	if len(prepared) == 0 {
-		if err != nil {
-			return false, fmt.Errorf("TPU checkpoint failed: %w", err)
+func recordTPUCheckpointResult(k *kernel.Kernel, prepared []*tpuTaskInfo, err error) error {
+	if len(prepared) != 0 {
+		tasks := make([]*kernel.Task, 0, len(prepared))
+		for _, info := range prepared {
+			tasks = append(tasks, info.task)
 		}
-		return false, nil
+		k.AddStateToCheckpoint(tpuTasksStateKey, tasks)
 	}
-	tasks := make([]*kernel.Task, 0, len(prepared))
-	for _, info := range prepared {
-		tasks = append(tasks, info.task)
-	}
-	k.AddStateToCheckpoint(tpuTasksStateKey, tasks)
 	if err != nil {
-		return true, fmt.Errorf("TPU checkpoint failed: %w", err)
+		return fmt.Errorf("TPU checkpoint failed: %w", err)
 	}
-	return true, nil
+	return nil
 }
 
 func postRestoreTPU(k *kernel.Kernel) error {
@@ -135,20 +131,15 @@ func restoreTPUTasks(k *kernel.Kernel, discover bool) error {
 }
 
 // Callers must not hold any thread-group leader's Task.mu in k.
-func findTPUTasks(k *kernel.Kernel) []*tpuTaskInfo {
-	return findTPUTasksWithDeviceCheck(k, isTPUDevice)
-}
-
-// Callers must not hold any thread-group leader's Task.mu in k.
 // checklocks cannot name the leader mutexes selected by ForEachThreadGroup.
-func findTPUTasksWithDeviceCheck(k *kernel.Kernel, isDevice func(*vfs.FileDescription) bool) []*tpuTaskInfo {
-	var tasks []*kernel.Task
+func findTPUTasks(k *kernel.Kernel) []*tpuTaskInfo {
+	var infos []*tpuTaskInfo
 	sctx := k.SupervisorContext()
 	k.TaskSet().ForEachThreadGroup(func(tg *kernel.ThreadGroup, tgLeader *kernel.Task) {
 		hasTPU := false
 		tgLeader.WithMuLocked(func(t *kernel.Task) {
 			t.FDTable().ForEach(sctx, func(_ int32, file *vfs.FileDescription, _ kernel.FDFlags) bool {
-				if isDevice(file) {
+				if isTPUDevice(file) {
 					hasTPU = true
 					return false
 				}
@@ -160,28 +151,20 @@ func findTPUTasksWithDeviceCheck(k *kernel.Kernel, isDevice func(*vfs.FileDescri
 			return
 		}
 
-		// ForEachThreadGroup holds the TaskSet read lock.
 		tg.ForEachTaskLocked(func(t *kernel.Task) bool {
-			tasks = append(tasks, t)
+			hexFd, ok := strings.CutPrefix(t.Name(), tpuThreadNamePrefix)
+			if !ok {
+				return true
+			}
+			tpuInfo, err := extractTPUTaskInfo(t, hexFd)
+			if err != nil {
+				t.Warningf("Failed to extract TPU task info for thread %q: %v", tpuThreadNamePrefix+hexFd, err)
+				return true
+			}
+			infos = append(infos, tpuInfo)
 			return true
 		})
 	})
-
-	// Extraction and error logging can look up task IDs, which acquire the
-	// TaskSet read lock. Run them after releasing the discovery lock.
-	infos := make([]*tpuTaskInfo, 0, len(tasks))
-	for _, t := range tasks {
-		hexFd, ok := strings.CutPrefix(t.Name(), tpuThreadNamePrefix)
-		if !ok {
-			continue
-		}
-		tpuInfo, err := extractTPUTaskInfo(t, hexFd)
-		if err != nil {
-			log.Warningf("Failed to extract TPU task info for task %d: %v", t.ThreadID(), err)
-			continue
-		}
-		infos = append(infos, tpuInfo)
-	}
 	return infos
 }
 

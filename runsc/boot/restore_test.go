@@ -130,18 +130,18 @@ func TestTSCOffsetFromSnapshot(t *testing.T) {
 
 func TestTPUPreparationRejectsOCIPause(t *testing.T) {
 	l := &Loader{externalPauseCount: 1}
-	prepared, err := l.withTPUPreparation(func() (bool, error) {
+	err := l.withTPUPreparation(func() error {
 		t.Fatal("preparation ran while OCI-paused")
-		return true, nil
+		return nil
 	})
-	if prepared || !errors.Is(err, linuxerr.EBUSY) {
-		t.Fatalf("preparation = (%t, %v), want (false, EBUSY)", prepared, err)
+	if !errors.Is(err, linuxerr.EBUSY) {
+		t.Fatalf("preparation error = %v, want EBUSY", err)
 	}
 	// Admission must release pauseMu even on rejection.
 	l.pauseMu.Lock()
 	l.externalPauseCount = 0
 	l.pauseMu.Unlock()
-	if _, err := l.withTPUPreparation(func() (bool, error) { return false, nil }); err != nil {
+	if err := l.withTPUPreparation(func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -169,13 +169,13 @@ func TestOCIPauseWaitsForTPUPreparation(t *testing.T) {
 		pauseDone := make(chan error, 1)
 		go func() {
 			defer close(done)
-			l.withTPUPreparation(func() (bool, error) {
+			l.withTPUPreparation(func() error {
 				close(started)
 				<-release
 				if k.IsPaused() {
 					t.Error("kernel paused during TPU exchange")
 				}
-				return true, nil
+				return nil
 			})
 		}()
 		<-started

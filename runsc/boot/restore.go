@@ -1065,11 +1065,11 @@ func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controla
 }
 
 // withTPUPreparation prevents OCI pause from freezing a TPU control exchange.
-func (l *Loader) withTPUPreparation(prepare func() (bool, error)) (bool, error) {
+func (l *Loader) withTPUPreparation(prepare func() error) error {
 	l.pauseMu.Lock()
 	defer l.pauseMu.Unlock()
 	if l.externalPauseCount != 0 {
-		return false, fmt.Errorf("cannot prepare TPU checkpoint while OCI-paused: %w", linuxerr.EBUSY)
+		return fmt.Errorf("cannot prepare TPU checkpoint while OCI-paused: %w", linuxerr.EBUSY)
 	}
 	return prepare()
 }
