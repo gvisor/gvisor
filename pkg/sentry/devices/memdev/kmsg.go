@@ -41,7 +41,7 @@ func (kmsgDevice) Open(ctx context.Context, mnt *vfs.Mount, d *vfs.Dentry, opts 
 	if opts.Flags&linux.O_ACCMODE != linux.O_WRONLY && log.DmesgRestrict() && !k.CanReadKernelLog(creds) {
 		return nil, linuxerr.EPERM
 	}
-	fd := &kmsgFD{log: log, seq: log.FirstSeq()}
+	fd := &kmsgFD{KernelLogReader: log.NewReader(), seq: log.FirstSeq()}
 	if err := fd.vfsfd.Init(fd, opts.Flags, creds, mnt, d, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
 		SpecialFile:       true,
@@ -54,11 +54,10 @@ func (kmsgDevice) Open(ctx context.Context, mnt *vfs.Mount, d *vfs.Dentry, opts 
 // +stateify savable
 type kmsgFD struct {
 	vfsfd vfs.FileDescription
-	vfs.FileDescriptionDefaultImpl
+	kernel.KernelLogReader
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
 
-	log   *kernel.KernelLog
 	limit kernel.KmsgRateLimit
 	mu    sync.Mutex `state:"nosave"`
 	// +checklocks:mu
@@ -66,28 +65,19 @@ type kmsgFD struct {
 }
 
 func (fd *kmsgFD) Release(context.Context) {
-	fd.log.CloseDevkmsg(&fd.limit)
-}
-
-func (*kmsgFD) Epollable() bool {
-	return true
-}
-
-func (fd *kmsgFD) EventRegister(e *waiter.Entry) error {
-	return fd.log.EventRegister(e)
-}
-
-func (fd *kmsgFD) EventUnregister(e *waiter.Entry) {
-	fd.log.EventUnregister(e)
+	fd.Log.CloseDevkmsg(&fd.limit)
 }
 
 func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
+	if fd.Closed() {
+		return waiter.EventHUp
+	}
 	if !fd.vfsfd.IsReadable() {
 		return 0
 	}
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	record, ok := fd.log.Lookup(fd.seq)
+	record, ok := fd.Log.Lookup(fd.seq)
 	if !ok {
 		return 0
 	}
@@ -99,8 +89,11 @@ func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 }
 
 func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
+	if fd.Closed() {
+		return 0, linuxerr.EBADF
+	}
 	fd.mu.Lock()
-	record, ok := fd.log.Lookup(fd.seq)
+	record, ok := fd.Log.Lookup(fd.seq)
 	if !ok {
 		fd.mu.Unlock()
 		return 0, linuxerr.ErrWouldBlock
@@ -130,7 +123,7 @@ func (fd *kmsgFD) PRead(ctx context.Context, dst usermem.IOSequence, _ int64, op
 }
 
 func (fd *kmsgFD) Write(ctx context.Context, src usermem.IOSequence, _ vfs.WriteOptions) (int64, error) {
-	n, err := fd.log.WriteDevkmsg(&fd.limit, int(src.NumBytes()), func(buf []byte) error {
+	n, err := fd.Log.WriteDevkmsg(&fd.limit, int(src.NumBytes()), func(buf []byte) error {
 		_, err := src.CopyIn(ctx, buf)
 		return err
 	})
@@ -149,11 +142,11 @@ func (fd *kmsgFD) Seek(_ context.Context, offset int64, whence int32) (int64, er
 	defer fd.mu.Unlock()
 	switch whence {
 	case linux.SEEK_SET:
-		fd.seq = fd.log.FirstSeq()
+		fd.seq = fd.Log.FirstSeq()
 	case linux.SEEK_END:
-		fd.seq = fd.log.NextSeq()
+		fd.seq = fd.Log.NextSeq()
 	case linux.SEEK_DATA:
-		fd.seq = fd.log.ClearSeq()
+		fd.seq = fd.Log.ClearSeq()
 	default:
 		return 0, linuxerr.EINVAL
 	}
