@@ -948,7 +948,7 @@ func (e *endpoint) WritePacket(r *stack.Route, params stack.NetworkHeaderParams,
 		// Find a new route for the rewritten destination, like Linux
 		// ip6_route_me_harder. As there, the packet's source address does not
 		// restrict the route and is left unchanged.
-		newRoute, err := stk.FindRoute(0 /* nic id */, netip.Addr{} /* localAddr */, newDstAddr, ProtocolNumber, false /* multicastLoop */)
+		newRoute, err := stk.FindRouteFlow(stack.RouteFlow{Mark: pkt.Mark}, 0 /* nic id */, netip.Addr{} /* localAddr */, newDstAddr, ProtocolNumber, false /* multicastLoop */)
 		if err != nil {
 			e.stats.ip.OutgoingPacketErrors.Increment()
 			return err // Drop the packet
@@ -1168,13 +1168,19 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 		return &ip.ErrParameterProblem{}
 	}
 
-	r, err := stk.FindRoute(0, netip.Addr{}, dstAddr, ProtocolNumber, false /* multicastLoop */)
+	tos, _ := h.TOS()
+	r, err := stk.FindRouteFlow(stack.RouteFlow{Mark: pkt.Mark, InputNIC: pkt.NICID, Source: h.SourceAddress(), TOS: tos}, 0, netip.Addr{}, dstAddr, ProtocolNumber, false /* multicastLoop */)
 	switch err.(type) {
 	case nil:
-	case *tcpip.ErrNetworkUnreachable, *tcpip.ErrBadLocalAddress:
+	case *tcpip.ErrNetworkUnreachable, *tcpip.ErrBadLocalAddress, *tcpip.ErrHostUnreachable:
 		// We return the original error rather than the result of returning the
 		// ICMP packet because the original error is more relevant to the caller.
 		_ = e.protocol.returnError(&icmpReasonNetUnreachable{}, pkt, false /* deliveredLocally */)
+		return &ip.ErrHostUnreachable{}
+	case *tcpip.ErrRouteBlackhole:
+		return nil
+	case *tcpip.ErrRouteProhibited:
+		_ = e.protocol.returnError(&icmpReasonAdministrativelyProhibited{}, pkt, false /* deliveredLocally */)
 		return &ip.ErrHostUnreachable{}
 	default:
 		return &ip.ErrOther{Err: err}
