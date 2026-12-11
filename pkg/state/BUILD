@@ -83,6 +83,7 @@ go_library(
         "graph_print_unsafe.go",
         "graph_typecache_unsafe.go",
         "graph_typeinfo_unsafe.go",
+        "inspect.go",
         "ods_list.go",
         "state.go",
         "state_norace.go",

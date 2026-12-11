@@ -62,15 +62,6 @@ import (
 )
 
 const (
-	// VersionKey is the key used to save runsc version in the save metadata and compare
-	// it across checkpoint restore.
-	VersionKey = "runsc_version"
-	// ContainerCountKey is the key used to save number of containers in the save metadata.
-	ContainerCountKey = "container_count"
-	// ContainerSpecsKey is the key used to add and pop the container specs to the
-	// metadata during save/restore.
-	ContainerSpecsKey = "container_specs"
-
 	// TSC snapshot metadata keys. These are written by the save side in
 	// pkg/sentry/state and consumed by computeTSCOffset.
 	//
@@ -946,10 +937,10 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	if saveOpts.Metadata == nil {
 		saveOpts.Metadata = make(map[string]string)
 	}
-	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
+	saveOpts.Metadata[sentryapi.ContainerCountKey] = strconv.Itoa(l.containerCount())
 
 	// Save runsc version.
-	saveOpts.Metadata[VersionKey] = version.Version()
+	saveOpts.Metadata[sentryapi.VersionKey] = version.Version()
 
 	saveOpts.Metadata[networkKey] = l.root.conf.Network.String()
 	if l.noRootContainer.enabled {
@@ -965,7 +956,7 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	if err != nil {
 		return err
 	}
-	saveOpts.Metadata[ContainerSpecsKey] = specsStr
+	saveOpts.Metadata[sentryapi.ContainerSpecsKey] = specsStr
 
 	// Save start time of the runsc process.
 	saveOpts.StartTime = starttime.Get()
