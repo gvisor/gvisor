@@ -501,3 +501,13 @@ func isPrefixRoute(rt, want tcpip.Route) bool {
 		rt.Gateway.BitLen() == 0 &&
 		rt.Equal(want)
 }
+
+// SaveNamespacePolicy captures settings that survive child network-stack reconstruction.
+func (s *Stack) SaveNamespacePolicy() *stack.NamespacePolicy { return s.Stack.SaveNamespacePolicy() }
+
+// RestoreNamespacePolicy applies saved settings to a reconstructed child stack.
+func (s *Stack) RestoreNamespacePolicy(p *stack.NamespacePolicy) {
+	if err := s.Stack.RestoreNamespacePolicy(p); err != nil {
+		panic(err.String())
+	}
+}
