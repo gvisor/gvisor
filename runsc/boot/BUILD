@@ -112,6 +112,7 @@ go_library(
         "//pkg/sentry/socket/hostinet",
         "//pkg/sentry/socket/netfilter",
         "//pkg/sentry/socket/netlink",
+        "//pkg/sentry/socket/netlink/genetlink",
         "//pkg/sentry/socket/netlink/netfilter",
         "//pkg/sentry/socket/netlink/rdma",
         "//pkg/sentry/socket/netlink/route",
