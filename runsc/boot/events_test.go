@@ -16,6 +16,7 @@ package boot
 
 import (
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -1453,5 +1454,194 @@ func TestHostCheckpointRejectsUnreadySandboxAndNotifiesWaiter(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestAsyncResumeRetainsCPUBoundary(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("helperFails=%t", fail), func(t *testing.T) {
+			conf := testConfig()
+			conf.FileAccess, conf.FileAccessMounts = config.FileAccessShared, config.FileAccessShared
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			releaseHook := filepath.Join(dir, "release")
+			hook := filepath.Join(dir, "resume.sh")
+			exitCode := 0
+			if fail {
+				exitCode = 1
+			}
+			if err := os.WriteFile(hook, []byte(fmt.Sprintf("#!/bin/sh\nif [ \"$GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE\" = save ]; then exit 0; fi\nwhile [ ! -e %q ]; do sleep 0.01; done\nexit %d\n", releaseHook, exitCode)), 0755); err != nil {
+				t.Fatal(err)
+			}
+			spec := testSpec()
+			spec.Process.Args = []string{"/bin/sleep", "100"}
+			spec.Mounts = append(spec.Mounts, specs.Mount{Type: "bind", Source: dir, Destination: dir, Options: []string{"bind", "ro"}})
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			defer l.Destroy()
+			started := make(chan error, 1)
+			go func() { started <- <-l.ctrl.manager.startResultChan }()
+			if err := l.Run(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-started; err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+				l.WaitExit()
+			}()
+			opts := &state.SaveOpts{Resume: true, Destination: io.Discard}
+			defer func() { _ = opts.Close() }()
+			if err := l.saveWithOpts(opts, &controlapi.SaveRestoreExecOpts{Argv: "/bin/sh " + hook, Timeout: 10 * time.Second}); err != nil {
+				t.Fatal(err)
+			}
+			resumeDone := make(chan struct{})
+			go func() {
+				l.resumeWG.Wait()
+				close(resumeDone)
+			}()
+			defer func() {
+				_ = os.WriteFile(releaseHook, nil, 0644)
+				select {
+				case <-resumeDone:
+				case <-time.After(5 * time.Second):
+					t.Error("resume did not release its lifecycle guards during cleanup")
+				}
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				helper := false
+				for _, task := range l.k.TaskSet().Root.Tasks() {
+					if task.Origin == kernel.OriginExec && task.ExitState() == kernel.TaskExitNone {
+						helper = true
+						break
+					}
+				}
+				if helper {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("resume helper did not start")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case <-resumeDone:
+				t.Error("lifecycle guards released while resume helper was blocked")
+			default:
+			}
+			if l.checkpointMu.TryLock() {
+				l.checkpointMu.Unlock()
+				t.Error("another checkpoint crossed the active resume")
+			}
+			if l.eventMu.TryLock() {
+				l.eventMu.Unlock()
+				t.Error("kernel replacement crossed the active resume")
+			}
+			if err := os.WriteFile(releaseHook, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			resumed := make(chan error, 1)
+			go func() { resumed <- l.waitResume() }()
+			select {
+			case err := <-resumed:
+				if (err != nil) != fail || (fail && !strings.Contains(err.Error(), "non-zero status")) {
+					t.Errorf("waitResume() = %v, want helper failure=%t", err, fail)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("WaitResume did not observe the released helper")
+			}
+			select {
+			case <-resumeDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("completed resume retained lifecycle guards")
+			}
+			if !l.checkpointMu.TryLock() {
+				t.Error("checkpoint boundary remained locked after resume")
+			} else {
+				l.checkpointMu.Unlock()
+			}
+			if !l.eventMu.TryLock() {
+				t.Error("kernel boundary remained locked after resume")
+			} else {
+				l.eventMu.Unlock()
+			}
+		})
+	}
+}
+
+func TestHostMalformedCheckpointPreservesPendingRestore(t *testing.T) {
+	for _, st := range []loaderState{restoringUnstarted, restoringStarted} {
+		t.Run(st.String(), func(t *testing.T) {
+			l, cleanup, err := createLoader(testConfig(), testSpec())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			defer l.Destroy()
+			l.mu.Lock()
+			l.state = st
+			l.mu.Unlock()
+			before := l.k.CheckpointGen()
+			cm := &containerManager{l: l}
+			synctest.Test(t, func(t *testing.T) {
+				completed := make(chan error, 1)
+				go func() { completed <- cm.WaitCheckpoint(nil, nil) }()
+				synctest.Wait()
+				err := cm.Checkpoint(&controlapi.SaveOpts{}, nil)
+				if err == nil || !strings.Contains(err.Error(), "cannot checkpoint sandbox in state "+st.String()) {
+					t.Errorf("malformed checkpoint = %v, want state rejection", err)
+				}
+				if got := l.k.CheckpointGen(); got != before {
+					t.Errorf("malformed checkpoint changed restore generation: before=%v after=%v", before, got)
+				}
+				select {
+				case got := <-completed:
+					t.Fatalf("malformed checkpoint completed pending restore: %v", got)
+				default:
+				}
+				l.k.IncCheckpointGenOnRestore()
+				select {
+				case got := <-completed:
+					if got != nil {
+						t.Fatalf("restore notification = %v, want success", got)
+					}
+				case <-time.After(5 * time.Second):
+					l.k.OnCheckpointAttempt(fmt.Errorf("test cleanup"))
+					<-completed
+					t.Fatal("restore waiter did not complete")
+				}
+			})
+		})
+	}
+}
+
+func TestHostMalformedCheckpointReturnsRestoreFailure(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+	wantErr := fmt.Errorf("restore failed")
+	l.mu.Lock()
+	l.state = restoreFailed
+	l.restoreErr = wantErr
+	l.mu.Unlock()
+	before := l.k.CheckpointGen()
+	cm := &containerManager{l: l}
+	if err := cm.Checkpoint(&controlapi.SaveOpts{}, nil); err != wantErr {
+		t.Errorf("malformed checkpoint = %v, want original restore failure %v", err, wantErr)
+	}
+	if got := l.k.CheckpointGen(); got != before {
+		t.Errorf("malformed checkpoint changed failed restore generation: before=%v after=%v", before, got)
+	}
+	origK := l.k
+	l.k = &kernel.Kernel{Platform: origK.Platform}
+	defer func() { l.k = origK }()
+	if err := cm.Checkpoint(&controlapi.SaveOpts{}, nil); err != wantErr {
+		t.Fatalf("partial-kernel checkpoint = %v, want original restore failure %v", err, wantErr)
 	}
 }
