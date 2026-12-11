@@ -1370,6 +1370,7 @@ func GetStackReceiveBufferLimits(so StackHandler) ReceiveBufferSizeOption {
 // +stateify savable
 type Route struct {
 	RouteEntry
+	RouteAttrs
 
 	// Destination must contain the target address for this row to be viable.
 	// The stack masks host bits when inserting the route into its table.
