@@ -282,6 +282,9 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 	if ifinfomsg.Index == 0 {
 		return syserr.ErrNoDevice
 	}
+	if _, ok := s.Interfaces()[ifinfomsg.Index]; !ok {
+		return syserr.ErrNoDevice
+	}
 
 	// NLM_F_EXCL and NLM_F_REPLACE only apply to RTM_NEWLINK; Linux's
 	// rtnl_setlink ignores them.
