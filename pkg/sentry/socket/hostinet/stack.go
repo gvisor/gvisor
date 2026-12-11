@@ -251,6 +251,7 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 	if !ok {
 		return syserr.ErrInvalidArgument
 	}
+	resolvedByName := false
 	for !attrs.Empty() {
 		// The index is unspecified, search by the interface name.
 		ahdr, value, rest, ok := attrs.ParseFirst()
@@ -271,6 +272,7 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 			for idx, ifa := range s.Interfaces() {
 				if ifname == ifa.Name {
 					ifinfomsg.Index = idx
+					resolvedByName = true
 					break
 				}
 			}
@@ -282,8 +284,12 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 	if ifinfomsg.Index == 0 {
 		return syserr.ErrNoDevice
 	}
-	if _, ok := s.Interfaces()[ifinfomsg.Index]; !ok {
-		return syserr.ErrNoDevice
+	if !resolvedByName {
+		// Check the explicitly supplied index directly instead of
+		// enumerating every host interface.
+		if err := checkInterfaceIndex(ifinfomsg.Index); err != nil {
+			return syserr.FromError(err)
+		}
 	}
 
 	// NLM_F_EXCL and NLM_F_REPLACE only apply to RTM_NEWLINK; Linux's
