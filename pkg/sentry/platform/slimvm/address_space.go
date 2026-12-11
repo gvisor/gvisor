@@ -152,7 +152,34 @@ func (as *addressSpace) mapHost(addr hostarch.Addr, m hostMapEntry, at hostarch.
 func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if err := as.mapFileLocked(addr, f, fr, at, precommit); err != nil {
+		return err
+	}
+	ar, _ := addr.ToRange(fr.Length())
+	as.protected.Forget(ar)
+	return nil
+}
 
+// MapForkTranslation installs a disjoint translation into an unpublished child.
+func (as *addressSpace) MapForkTranslation(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType) error {
+	perms := at
+	if !at.Any() {
+		perms = hostarch.Read
+	}
+	as.mu.Lock()
+	err := as.mapFileLocked(addr, f, fr, perms, false)
+	as.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !at.Any() {
+		return as.Protect(addr, fr.Length(), at)
+	}
+	return nil
+}
+
+// +checklocks:as.mu
+func (as *addressSpace) mapFileLocked(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	// Get mappings in the sentry's address space, which are guaranteed to be
 	// valid as long as a reference is held on the mapped pages (which is in
 	// turn required by AddressSpace.MapFile precondition).
@@ -170,9 +197,6 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	if err != nil {
 		return err
 	}
-
-	ar, _ := addr.ToRange(fr.Length())
-	as.protected.Forget(ar)
 
 	// Map the mappings in the sentry's address space (guest physical memory)
 	// into the application's address space (guest virtual memory).

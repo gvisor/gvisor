@@ -145,11 +145,12 @@ type subprocess struct {
 
 	// faultMu prevents any guest sibling from accessing a native signal
 	// frame while its stack is mapped in the shared tracee mm.
-	faultMu        sync.Mutex
-	faultCond      *sync.Cond
-	running        map[*thread]struct{}
-	faultWaiters   int
-	faultCapturing bool
+	faultMu           sync.Mutex
+	faultCond         *sync.Cond
+	running           map[*thread]struct{}
+	faultWaiters      int
+	faultCapturing    bool
+	faultCaptureCount uint64
 
 	// requests is used to signal creation of new threads.
 	requests chan chan *thread
@@ -314,9 +315,16 @@ func (s *subprocess) leaveGuest(t *thread) {
 	}
 }
 
+func (s *subprocess) FaultCaptureCount() uint64 {
+	s.faultMu.Lock()
+	defer s.faultMu.Unlock()
+	return s.faultCaptureCount
+}
+
 func (s *subprocess) beginFaultCapture(t *thread) {
 	s.faultMu.Lock()
 	defer s.faultMu.Unlock()
+	s.faultCaptureCount++
 	delete(s.running, t)
 	s.faultWaiters++
 	if s.faultWaiters == 1 {
@@ -559,10 +567,28 @@ func (t *thread) NotifyInterrupt() {
 	unix.Tgkill(int(t.tgid), int(t.tid), unix.Signal(platform.SignalInterrupt))
 }
 
+func (c *context) resolveAnonymousFault(ctx pkgcontext.Context, mm platform.MemoryManager, ip hostarch.Addr) bool {
+	if c.signalInfo.Signo != int32(linux.SIGSEGV) || c.signalInfo.Code != linux.SEGV_MAPERR {
+		return false
+	}
+	resolver, ok := mm.(interface {
+		ResolveAnonymousUserFault(pkgcontext.Context, hostarch.Addr, hostarch.AccessType) bool
+	})
+	if !ok {
+		return false
+	}
+	addr := hostarch.UntaggedUserAddr(hostarch.Addr(c.signalInfo.Addr()))
+	ip = hostarch.UntaggedUserAddr(ip)
+	access := hostarch.ReadWrite
+	const maxInstructionLength = 15
+	access.Execute = addr.RoundDown() == ip.RoundDown() || (addr >= ip && addr-ip < maxInstructionLength)
+	return resolver.ResolveAnonymousUserFault(ctx, addr, access)
+}
+
 // switchToApp is called from the main SwitchToApp entrypoint.
 //
 // This function returns true on a system call, false on a signal.
-func (s *subprocess) switchToApp(c *context, ac *arch.Context64) (bool, error) {
+func (s *subprocess) switchToApp(ctx pkgcontext.Context, mm platform.MemoryManager, c *context, ac *arch.Context64) (bool, error) {
 	// Lock the thread for ptrace operations.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -665,6 +691,10 @@ func (s *subprocess) switchToApp(c *context, ac *arch.Context64) (bool, error) {
 		// either delivered from the kernel or from this process. We
 		// don't respect other signals.
 		if c.signalInfo.Code > 0 {
+			if c.resolveAnonymousFault(ctx, mm, hostarch.Addr(ac.IP())) {
+				c.fault.Resolved = true
+				return false, nil
+			}
 			if capturesFault(linux.Signal(c.signalInfo.Signo)) {
 				var err error
 				c.fault, err = s.captureFault(t, regs, &c.signalInfo)

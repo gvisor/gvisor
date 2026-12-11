@@ -35,6 +35,39 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform/kvm/testutil"
 )
 
+func TestApplicationKernelRangeAbortSyndrome(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		addr uintptr
+	}{
+		{"mapped kernel text", ring0.KernelStartAddress | testutil.AddrOfTouch()},
+		{"unmapped last kernel page", ^uintptr(0) &^ (hostarch.PageSize - 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			applicationTest(t, true, testutil.AddrOfTouch(), func(c *vCPU, regs *arch.Registers, pt *pagetables.PageTables) bool {
+				regs.Regs[8] = uint64(tc.addr)
+				var si linux.SignalInfo
+				fault, err := c.SwitchToUser(ring0.SwitchOpts{
+					Registers:          regs,
+					FloatingPointState: &dummyFPState,
+					PageTables:         pt,
+					FullRestore:        true,
+				}, &si)
+				if err == platform.ErrContextInterrupt {
+					return true
+				}
+				if err != platform.ErrContextSignal || si.Signo != int32(linux.SIGSEGV) {
+					t.Fatalf("SwitchToUser(%#x) = (%+v, %v), want SIGSEGV", tc.addr, si, err)
+				}
+				if record := fault.SignalFrameRecord(); !record.Valid || record.Address != uint64(tc.addr) || record.Syndrome != 0x92000004 {
+					t.Errorf("SwitchToUser(%#x) record = %+v, want valid record with ESR 0x92000004", tc.addr, record)
+				}
+				return false
+			})
+		})
+	}
+}
+
 func TestUserSErrorProvenance(t *testing.T) {
 	const serrorESR = uint64(0x2f<<26 | 1<<25)
 

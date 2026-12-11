@@ -232,6 +232,18 @@ func (c *vCPU) fault(vector ring0.Vector, signal int32, info *linux.SignalInfo) 
 		accessType = hostarch.ESRAccessType(uint64(code))
 	}
 
+	if signal == int32(unix.SIGSEGV) && hostarch.UntaggedUserAddr(hostarch.Addr(faultAddr)) >= hostarch.Addr(ring0.MaximumUserAddress) {
+		class := (code & _ESR_ELx_EC_MASK) >> _ESR_ELx_EC_SHIFT
+		switch class {
+		case _ESR_ELx_EC_IABT_LOW:
+			code = (code & (_ESR_ELx_EC_MASK | _ESR_ELx_IL)) | _ESR_SEGV_MAPERR_L0
+		case _ESR_ELx_EC_DABT_LOW:
+			code = (code & (_ESR_ELx_EC_MASK | _ESR_ELx_IL | _ESR_ELx_CM | _ESR_ELx_WNR)) | _ESR_SEGV_MAPERR_L0
+		default:
+			code = 0
+		}
+	}
+
 	ret := code & _ESR_ELx_FSC
 	switch ret {
 	case _ESR_SEGV_MAPERR_L0, _ESR_SEGV_MAPERR_L1, _ESR_SEGV_MAPERR_L2, _ESR_SEGV_MAPERR_L3:

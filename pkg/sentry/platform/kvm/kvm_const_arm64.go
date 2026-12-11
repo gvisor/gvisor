@@ -159,9 +159,11 @@ const (
 	_ESR_ELx_EC_IABT_LOW = 0x20
 	_ESR_ELx_EC_IABT_CUR = 0x21
 	_ESR_ELx_EC_PC_ALIGN = 0x22
+	_ESR_ELx_EC_DABT_LOW = 0x24
 	_ESR_ELx_EC_SP_ALIGN = 0x26
 	_ESR_ELx_EC_BRK64    = 0x3c
 
+	_ESR_ELx_IL  = 1 << 25
 	_ESR_ELx_CM  = 1 << 8
 	_ESR_ELx_WNR = 1 << 6
 

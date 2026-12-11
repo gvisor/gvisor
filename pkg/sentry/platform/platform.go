@@ -227,6 +227,8 @@ type Fault struct {
 	Access      hostarch.AccessType
 	Hardware    arch.HardwareFault
 	LatchPolicy FaultLatchPolicy
+	// Resolved indicates a page fault satisfied by the platform without a hardware record.
+	Resolved bool
 }
 
 // FaultLatchPolicy determines how a Fault is recorded in a signal frame.
