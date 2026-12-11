@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func init() {
@@ -1293,4 +1295,44 @@ func TestLoopbackLinkNetgoferProxyLoopback(t *testing.T) {
 	if !loopbackLinksEqual([]sentryapi.LoopbackLink{got}, []sentryapi.LoopbackLink{want}) {
 		t.Errorf("loopbackLink(NetgoferModeProxyLoopback) =\n%+v\nwant\n%+v", got, want)
 	}
+}
+
+func TestOpenNetNS(t *testing.T) {
+	t.Run("exited", func(t *testing.T) {
+		cmd := exec.Command("/bin/true")
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("Running %v: %v", cmd, err)
+		}
+		pid := cmd.Process.Pid
+		s := &Sandbox{}
+		f, err := s.openNetNS(pid)
+		if err == nil {
+			f.Close()
+			t.Fatalf("openNetNS(%d) succeeded for an exited process", pid)
+		}
+		// A timeout error does not contain "exited", so this also checks
+		// that openNetNS did not wait for the timeout.
+		if want := "exited"; !strings.Contains(err.Error(), want) {
+			t.Errorf("openNetNS(%d) error %q does not contain %q", pid, err, want)
+		}
+	})
+	t.Run("other identity", func(t *testing.T) {
+		pid := os.Getpid()
+		id, err := specutils.ProcessIdentity(pid)
+		if err != nil {
+			t.Fatalf("Getting identity of process %d: %v", pid, err)
+		}
+		if id == 0 {
+			t.Skip("This host has no pidfs, so processes have no identity")
+		}
+		// The open succeeds, but the process is not the sandbox process.
+		s := &Sandbox{PidIdentity: id + 1}
+		f, err := s.openNetNS(pid)
+		if err == nil {
+			f.Close()
+		}
+		if want := "exited"; err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("openNetNS(%d) with another identity returned error %v, want error containing %q", pid, err, want)
+		}
+	})
 }

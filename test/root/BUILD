@@ -27,6 +27,7 @@ go_test(
         "cgroup_test.go",
         "chroot_test.go",
         "main_test.go",
+        "netns_reexec_test.go",
         "oom_score_adj_test.go",
         "runsc_test.go",
         "sandboxposture_test.go",
@@ -44,6 +45,7 @@ go_test(
     deps = [
         "//pkg/cleanup",
         "//pkg/oomscore",
+        "//pkg/sync",
         "//pkg/test/dockerutil",
         "//pkg/test/sandboxposture",
         "//pkg/test/testutil",
