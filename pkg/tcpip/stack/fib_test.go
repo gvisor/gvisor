@@ -299,16 +299,24 @@ func TestRuleSourceAndInterfaceMatches(t *testing.T) {
 }
 
 func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
-	const tos = 0x10
+	const (
+		mark = 17
+		tos  = 0x10
+	)
 	for _, want := range []tcp.EndpointState{tcp.StateEstablished, tcp.StateSynSent} {
 		t.Run(want.String(), func(t *testing.T) {
 			c := testcontext.New(t, 1500)
 			defer c.Cleanup()
 			c.Stack().SetAllowLiveTCPMigration(true)
 			c.Stack().SetRemoveConf(true)
-			route := tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1, RouteAttrs: tcpip.RouteAttrs{TOS: tos}}
+			rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionToTable, Table: 100, Mark: mark, MarkMask: 0xffffffff, SuppressPrefixLen: -1}
+			if err := c.Stack().AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+				t.Fatalf("AddRule: %v", err)
+			}
+			route := tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibEth0, RouteAttrs: tcpip.RouteAttrs{Table: rule.Table, TOS: tos}}
 			c.Stack().SetRouteTable([]tcpip.Route{route})
 			c.Create(-1)
+			c.EP.SocketOptions().SetMark(mark)
 			if err := c.EP.SetSockOptInt(tcpip.IPv4TOSOption, tos); err != nil {
 				t.Fatalf("SetSockOptInt: %v", err)
 			}
@@ -351,7 +359,7 @@ func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 					return
 				}
 			}
-			t.Fatalf("no restored TCP endpoint in state %v with the original TOS route", want)
+			t.Fatalf("no restored TCP endpoint in state %v with the original mark and TOS", want)
 		})
 	}
 }
