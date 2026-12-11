@@ -891,10 +891,47 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 	// Discard the cache so that it's not stored in saved state. This is safe
 	// because per InvalidateUnsavable invariants, no new translations can have
 	// been returned after we invalidated all existing translations above.
+	mf.MarkAllUnevictable(d.inode)
 	d.inode.cache.DropAll(mf)
 	d.inode.dirty.RemoveAllAndAccount()
 
 	return nil
+}
+
+// Reclaim implements pgalloc.EvictableMemoryUser.Reclaim.
+func (i *inode) Reclaim(ctx context.Context, r *pgalloc.Reclaim) {
+	i.mapsMu.Lock()
+	defer i.mapsMu.Unlock()
+	i.handleMu.RLock()
+	defer i.handleMu.RUnlock()
+	i.dataMu.Lock()
+	defer i.dataMu.Unlock()
+
+	mf := i.fs.mf
+	h := i.writeHandle()
+	var offset uint64
+	for seg := i.cache.FirstSegment(); seg.Ok(); {
+		cached := seg.Range()
+		cached.Start = max(cached.Start, offset)
+		fr := r.NextRange(seg.FileRangeOf(cached))
+		if fr.Length() == 0 {
+			seg = seg.NextSegment()
+			continue
+		}
+		start := seg.Start() + (fr.Start - seg.Value())
+		mr := memmap.MappableRange{Start: start, End: start + fr.Length()}
+		offset = mr.End
+		if err := fsutil.SyncDirty(ctx, mr, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+			log.Warningf("Failed to write back cached data %v: %v", mr, err)
+			seg = i.cache.LowerBoundSegment(offset)
+			continue
+		}
+		mf.MarkUnevictable(i, pgalloc.EvictableRange{Start: mr.Start, End: mr.End})
+		i.cache.Drop(mr, mf)
+		i.dirty.KeepClean(mr)
+		r.Reclaimed()
+		seg = i.cache.LowerBoundSegment(offset)
+	}
 }
 
 // Evict implements pgalloc.EvictableMemoryUser.Evict.

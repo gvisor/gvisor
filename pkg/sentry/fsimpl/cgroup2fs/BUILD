@@ -58,6 +58,7 @@ go_test(
     srcs = [
         "cgroup_freeze_credit_test.go",
         "memory_protection_test.go",
+        "memory_reclaim_test.go",
         "resource_accounting_test.go",
     ],
     embed = [":cgroup2fs"],
@@ -65,9 +66,12 @@ go_test(
         "//pkg/context",
         "//pkg/hostarch",
         "//pkg/memutil",
+        "//pkg/safemem",
         "//pkg/sentry/kernel",
+        "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/usage",
+        "//pkg/usermem",
     ],
 )
 

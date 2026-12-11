@@ -183,6 +183,7 @@ type MemoryFile struct {
 	//
 	// evictable is protected by mu.
 	evictable map[EvictableMemoryUser]*evictableMemoryUserInfo
+	reclaim   reclaimState
 
 	// evictionWG counts the number of goroutines currently performing evictions.
 	evictionWG sync.WaitGroup
@@ -334,6 +335,10 @@ type EvictableMemoryUser interface {
 	// unevictable (i.e. it will not call Evict on the same range again) until
 	// informed otherwise by a subsequent call to MarkEvictable.
 	Evict(ctx context.Context, er EvictableRange)
+	// Reclaim visits the user's evictable cache ranges. Use r.NextRange
+	// to select pages, MarkUnevictable to retire them, and r.Reclaimed
+	// to account for each successful eviction.
+	Reclaim(ctx context.Context, r *Reclaim)
 }
 
 // An EvictableRange represents a range of uint64 offsets in an
@@ -354,6 +359,9 @@ type evictableMemoryUserInfo struct {
 	// If evicting is true, there is a goroutine currently evicting all
 	// evictable ranges for this user.
 	evicting bool
+
+	// drain distinguishes mandatory checkpoint eviction from ordinary reclaim.
+	drain bool
 }
 
 // MemoryFileOpts provides options to NewMemoryFile.
@@ -433,9 +441,8 @@ const (
 	//	out of work (pages to release).
 	DelayedEvictionEnabled
 
-	// DelayedEvictionManual requires that evictable allocations are only
-	// evicted when MemoryFile.StartEvictions() is called. This is extremely
-	// dangerous outside of tests.
+	// DelayedEvictionManual requires an explicit StartReclaim or
+	// StartEvictions request. This is extremely dangerous outside of tests.
 	DelayedEvictionManual
 )
 
@@ -467,7 +474,7 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 	if f.opts.DelayedEviction == DelayedEvictionEnabled && f.opts.UseHostMemcgPressure {
 		stop, err := hostmm.NotifyCurrentMemcgPressureCallback(func() {
 			f.mu.Lock()
-			startedAny := f.startEvictionsLocked()
+			startedAny := f.startReclaimLocked(ReclaimPressure)
 			f.mu.Unlock()
 			if startedAny {
 				log.Debugf("pgalloc.MemoryFile performing evictions due to memcg pressure")
@@ -1484,10 +1491,9 @@ MainLoop:
 			if f.haveWaste {
 				break
 			}
-			if f.opts.DelayedEviction == DelayedEvictionEnabled && !f.opts.UseHostMemcgPressure {
-				// No work to do. Evict any pending evictable allocations to
-				// get more waste pages before going to sleep.
-				f.startEvictionsLocked()
+			if f.reclaim.idlePending {
+				f.reclaim.idlePending = false
+				f.startReclaimLocked(ReclaimIdle)
 			}
 			f.releaseCond.Wait() // releases f.mu while waiting
 		}
@@ -1702,15 +1708,20 @@ func (f *MemoryFile) MarkEvictable(user EvictableMemoryUser, er EvictableRange) 
 		}
 		gap = info.ranges.Insert(gap, gapER, evictableRangeSetValue{}).NextGap()
 	}
-	if !info.evicting {
+	if !info.evicting || f.reclaim.policy != nil {
 		switch f.opts.DelayedEviction {
 		case DelayedEvictionDisabled:
 			// Kick off eviction immediately.
-			f.startEvictionGoroutineLocked(user, info)
+			if f.reclaim.policy == nil {
+				f.startEvictionGoroutineLocked(user, info)
+			} else {
+				f.startReclaimLocked(ReclaimIdle)
+			}
 		case DelayedEvictionEnabled:
 			if !f.opts.UseHostMemcgPressure {
 				// Ensure that the releaser goroutine is running, so that it
 				// can start eviction when necessary.
+				f.reclaim.idlePending = true
 				f.releaseCond.Signal()
 			}
 		}
@@ -2083,11 +2094,14 @@ func (f *MemoryFile) stringLocked() string {
 	return b.String()
 }
 
-// StartEvictions requests that f evict all evictable allocations. It does not
-// wait for eviction to complete; for this, see MemoryFile.WaitForEvictions.
+// StartEvictions drains all evictable allocations for checkpoint, regardless of
+// memory protection. For memory pressure use StartReclaim instead.
 func (f *MemoryFile) StartEvictions() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for _, info := range f.evictable {
+		info.drain = true
+	}
 	f.startEvictionsLocked()
 }
 
@@ -2125,6 +2139,11 @@ func (f *MemoryFile) startEvictionGoroutineLocked(user EvictableMemoryUser, info
 			}
 			if info.ranges.IsEmpty() {
 				delete(f.evictable, user)
+				f.mu.Unlock()
+				return
+			}
+			if !info.drain && f.reclaim.policy != nil {
+				info.evicting = false
 				f.mu.Unlock()
 				return
 			}

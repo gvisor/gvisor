@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsmetric"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/urpc"
 )
@@ -122,7 +123,7 @@ type UsageReduceOutput struct{}
 // Reduce requests that the sentry attempt to reduce its memory usage.
 func (u *Usage) Reduce(opts *UsageReduceOpts, out *UsageReduceOutput) error {
 	mf := u.Kernel.MemoryFile()
-	mf.StartEvictions()
+	mf.StartReclaim(pgalloc.ReclaimPressure)
 	if opts.Wait {
 		mf.WaitForEvictions()
 	}

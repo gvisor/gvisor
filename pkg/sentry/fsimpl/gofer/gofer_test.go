@@ -567,6 +567,69 @@ func TestGoferCacheReclaimabilityTracksMappedRanges(t *testing.T) {
 	i.removeMapping(ms, ar, cached.Start, false)
 }
 
+func TestGoferReclaimByChargeAcrossCacheOffsets(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("gofer-reclaim-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "gofer-reclaim-test")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	i := &inode{fs: &filesystem{mf: mf}}
+	defer i.cache.DropAll(mf)
+	page := uint64(hostarch.PageSize)
+	start := 16 * page
+	i.size.Store(start + 4*page)
+	for j, id := range []uint32{11, 12, 12, 11} {
+		off := start + uint64(j)*page
+		mr := memmap.MappableRange{Start: off, End: off + page}
+		ctx := context.WithValue(context.Background(), pgalloc.CtxMemoryCgroupID, id)
+		i.dataMu.Lock()
+		_, err := i.cache.Fill(ctx, mr, mr, i.size.Load(), mf, pgalloc.AllocOpts{
+			Kind:       usage.PageCache,
+			Charge:     pgalloc.MemoryCgroupChargeFromContext(ctx),
+			ReaderFunc: safemem.ZeroSeq,
+		}, nil)
+		if err == nil {
+			i.updateCacheReclaimabilityLocked(mr)
+		}
+		i.dataMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	mf.SetReclaimPolicy(func(r *pgalloc.Reclaim) {
+		remaining := page
+		r.Evict(func(id uint32, bytes uint64) uint64 {
+			if id != 12 {
+				return 0
+			}
+			return min(bytes, remaining)
+		}, func(_ uint32, bytes uint64) {
+			remaining -= bytes
+		})
+	})
+	mf.StartReclaim(pgalloc.ReclaimPressure)
+	mf.WaitForEvictions()
+	for j, want := range []bool{true, false, true, true} {
+		if got := i.cache.FindSegment(start + uint64(j)*page).Ok(); got != want {
+			t.Errorf("page %d still cached = %t, want %t", j, got, want)
+		}
+	}
+	mf.StartEvictions()
+	mf.WaitForEvictions()
+	if !i.cache.IsEmpty() {
+		t.Fatal("checkpoint did not drain the remaining cache ranges")
+	}
+}
+
 func TestRegularFileDirectWriteZeroLength(t *testing.T) {
 	pageSize := uint64(hostarch.PageSize)
 	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{

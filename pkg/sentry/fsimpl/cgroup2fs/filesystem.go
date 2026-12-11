@@ -272,6 +272,17 @@ func (fs *filesystem) EverMounted() bool {
 // Shutdown implements kernel.Cgroup2FS.Shutdown.
 func (fs *filesystem) Shutdown() {
 	fs.pauseMemoryEnforcer()
+	e := &fs.memoryEnforcer
+	e.mu.Lock()
+	registered := e.reclaim != nil
+	if registered {
+		e.reclaim = nil
+		fs.kernel.MemoryFile().SetReclaimPolicy(nil)
+	}
+	e.mu.Unlock()
+	if registered {
+		fs.kernel.MemoryFile().WaitForEvictions()
+	}
 }
 
 // Release implements vfs.FilesystemImpl.Release.
