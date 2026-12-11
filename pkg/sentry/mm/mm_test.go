@@ -160,6 +160,43 @@ func TestDataASUpdates(t *testing.T) {
 	}
 }
 
+func TestCommitmentOnForkAndUnmap(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	opts := memmap.MMapOpts{Length: 3 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if child, err := mm.Fork(ctx); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if child != nil {
+			child.DecUsers(ctx)
+		}
+		t.Fatalf("fork above commit limit: got %v, want ENOMEM", err)
+	}
+	mm.policy.OvercommitMemory.Store(1)
+	if err := mm.MUnmap(ctx, addr+pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 4*pageSize {
+		t.Errorf("parent and child commitments: got %d, want %d", got, 4*pageSize)
+	}
+	child.DecUsers(ctx)
+	if err := mm.MUnmap(ctx, addr, 3*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("after final unmap: %d bytes still reserved", got)
+	}
+}
+
 func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)

@@ -129,6 +129,7 @@ go_library(
         "//pkg/sentry/kernel/pipe",
         "//pkg/sentry/ktime",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/mm",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/platform",
         "//pkg/sentry/socket/unix/transport",

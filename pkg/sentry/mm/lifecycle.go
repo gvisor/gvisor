@@ -191,16 +191,20 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			eagerForkARs = append(eagerForkARs, vmaAR)
 		}
 
-		// Inform the Mappable, if any, of the new mapping.
-		if vma.mappable != nil {
-			if err := vma.mappable.AddMapping(ctx, mm2, vmaAR, vma.off, vma.canWriteMappableLocked()); err != nil {
-				// Fork still exclusively owns mm2's VMA and mapping-accounting
-				// state. AddMapping only exposes its activeMu-protected
-				// invalidation state.
-				_, droppedIDs = mm2.removeVMAsLocked(ctx, mm2.applicationAddrRange(), droppedIDs) // +checklocksignore
-				as.Release()
-				return nil, err
+		var mapErr error
+		if vma.committed && !mm.policy.Reserve(mm.mf, uint64(vmaAR.Length())) {
+			mapErr = linuxerr.ENOMEM
+		} else if vma.mappable != nil {
+			mapErr = vma.mappable.AddMapping(ctx, mm2, vmaAR, vma.off, vma.canWriteMappableLocked())
+			if mapErr != nil && vma.committed {
+				mm.policy.Unreserve(uint64(vmaAR.Length()))
 			}
+		}
+		if mapErr != nil {
+			// Fork exclusively owns mm2's mapping state until publication.
+			_, droppedIDs = mm2.removeVMAsLocked(ctx, mm2.applicationAddrRange(), droppedIDs) // +checklocksignore
+			as.Release()
+			return nil, mapErr
 		}
 		if vma.id != nil {
 			vma.id.IncRef()

@@ -364,6 +364,10 @@ type MMapOpts struct {
 	// that is exclusive to the MemoryManager.
 	Private bool
 
+	// NoReserve exempts a mapping from commitment accounting. The syscall
+	// layer must ignore MAP_NORESERVE in strict overcommit mode.
+	NoReserve bool
+
 	// GrowsDown is true if the mapping should be automatically expanded
 	// downward on guard page faults.
 	GrowsDown bool

@@ -514,6 +514,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			Perms:           vma.realPerms,
 			MaxPerms:        vma.maxPerms,
 			Private:         vma.private,
+			NoReserve:       vma.noReserve,
 			GrowsDown:       vma.growsDown,
 			Stack:           vma.isStack,
 			EagerForkCopy:   vma.eagerForkCopy,
@@ -629,9 +630,19 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		return 0, linuxerr.ENOMEM
 	}
 
+	var growth uint64
+	if vseg.ValuePtr().committed && newAR.Length() > oldAR.Length() {
+		growth = uint64(newAR.Length() - oldAR.Length())
+		if !mm.policy.Reserve(mm.mf, growth) {
+			return 0, linuxerr.ENOMEM
+		}
+	}
 	if vma := vseg.ValuePtr(); vma.mappable != nil {
 		// Inform the Mappable, if any, of the new mapping.
 		if err := vma.mappable.CopyMapping(ctx, mm, oldAR, newAR, vseg.mappableOffsetAt(oldAR.Start), vma.canWriteMappableLocked()); err != nil {
+			if growth != 0 {
+				mm.policy.Unreserve(growth)
+			}
 			return 0, err
 		}
 	}
@@ -782,6 +793,15 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		// Update vma permissions.
 		vma := vseg.ValuePtr()
 		vmaLength := vseg.Range().Length()
+		if realPerms.Write && vma.private && !vma.noReserve && !vma.committed {
+			if !mm.policy.Reserve(mm.mf, uint64(vmaLength)) {
+				return linuxerr.ENOMEM
+			}
+			vma.committed = true
+		} else if !realPerms.Write && vma.committed && mm.pmas.IsEmptyRange(vseg.Range()) {
+			mm.policy.Unreserve(uint64(vmaLength))
+			vma.committed = false
+		}
 		if vma.isPrivateDataLocked() {
 			mm.dataAS -= uint64(vmaLength)
 		}

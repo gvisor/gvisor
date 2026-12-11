@@ -4163,6 +4163,40 @@ TEST(ProcSysVmMmapMinAddr, HasNumericValue) {
       << mmap_min_addr_str;
 }
 
+TEST(ProcSysVmOvercommitMemory, EnforcesCommitments) {
+  SKIP_IF(!IsRunningOnGvisor());
+  constexpr char kMode[] = "/proc/sys/vm/overcommit_memory";
+  constexpr char kRatio[] = "/proc/sys/vm/overcommit_ratio";
+  const auto mode = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMode));
+  const auto ratio = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRatio));
+  auto restore = Cleanup([&] {
+    EXPECT_NO_ERRNO(SetContents(kMode, mode));
+    EXPECT_NO_ERRNO(SetContents(kRatio, ratio));
+  });
+  ASSERT_NO_ERRNO(SetContents(kRatio, "0"));
+  ASSERT_NO_ERRNO(SetContents(kMode, "2"));
+  const auto read_only = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ, MAP_PRIVATE));
+  EXPECT_THAT(mprotect(read_only.ptr(), kPageSize, PROT_READ | PROT_WRITE),
+              SyscallFailsWithErrno(ENOMEM));
+  for (int flags : {MAP_PRIVATE, MAP_PRIVATE | MAP_NORESERVE, MAP_SHARED}) {
+    EXPECT_THAT(MmapAnon(kPageSize, PROT_READ | PROT_WRITE, flags),
+                PosixErrorIs(ENOMEM));
+  }
+  const uintptr_t old_brk = syscall(SYS_brk, 0);
+  const uintptr_t grown = syscall(SYS_brk, old_brk + kPageSize);
+  if (grown != old_brk) {
+    syscall(SYS_brk, old_brk);
+  }
+  EXPECT_EQ(grown, old_brk);
+  ASSERT_NO_ERRNO(SetContents(kRatio, "100"));
+  EXPECT_THAT(mprotect(read_only.ptr(), kPageSize, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(SetContents(kRatio, "0"));
+  ASSERT_NO_ERRNO(SetContents(kMode, "1"));
+  ASSERT_NO_ERRNO(MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+}
+
 TEST(ProcSysVmOvercommitMemory, HasNumericValue) {
   const std::string overcommit_memory_str =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/vm/overcommit_memory"));

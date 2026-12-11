@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -46,6 +47,10 @@ type regularFile struct {
 	// memoryUsageKind is the memory accounting category under which pages backing
 	// this regularFile's contents are accounted.
 	memoryUsageKind usage.MemoryKind
+
+	// A shared anonymous file owns one reservation across forks and aliases.
+	commitPolicy *mm.VMPolicy
+	commitBytes  uint64
 
 	// mapsMu protects mappings.
 	mapsMu sync.Mutex `state:"nosave"`
@@ -163,11 +168,11 @@ func newUnlinkedRegularFileDescription(ctx context.Context, creds *auth.Credenti
 }
 
 // NewZeroFile creates a new regular file and file description as for
-// mmap(MAP_SHARED | MAP_ANONYMOUS). The file has the given size and is
+// mmap(MAP_SHARED | MAP_ANONYMOUS). The file has the mapping's size and is
 // initially (implicitly) filled with zeroes.
 //
 // Preconditions: mount must be a tmpfs mount.
-func NewZeroFile(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount, size uint64) (*vfs.FileDescription, error) {
+func NewZeroFile(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount, opts *memmap.MMapOpts, policy *mm.VMPolicy) (*vfs.FileDescription, error) {
 	// Compare mm/shmem.c:shmem_zero_setup().
 	fd, err := newUnlinkedRegularFileDescription(ctx, creds, mount, "dev/zero")
 	if err != nil {
@@ -176,8 +181,17 @@ func NewZeroFile(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount,
 	rf := fd.inode().impl.(*regularFile)
 	rf.memoryUsageKind = usage.Anonymous
 	rf.huge = true
-	rf.size.Store(size)
-	return &fd.vfsfd, err
+	if !opts.NoReserve {
+		length, ok := hostarch.Addr(opts.Length).RoundUp()
+		if !ok || !policy.Reserve(rf.inode.fs.mf, uint64(length)) {
+			fd.vfsfd.DecRef(ctx)
+			return nil, linuxerr.ENOMEM
+		}
+		rf.commitPolicy = policy
+		rf.commitBytes = uint64(length)
+	}
+	rf.size.Store(opts.Length)
+	return &fd.vfsfd, nil
 }
 
 // NewMemfd creates a new regular file and file description as for

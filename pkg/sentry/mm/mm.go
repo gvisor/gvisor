@@ -37,6 +37,7 @@ package mm
 
 import (
 	"math"
+	"math/bits"
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -48,6 +49,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -58,12 +60,69 @@ type MapsCallbackFunc func(start, end hostarch.Addr, permissions hostarch.Access
 //
 // +stateify savable
 type VMPolicy struct {
-	MaxMapCount atomicbitops.Int32
+	MaxMapCount      atomicbitops.Int32
+	OvercommitMemory atomicbitops.Int32
+	OvercommitRatio  atomicbitops.Int32
+	committed        atomicbitops.Uint64
 }
 
 // NewVMPolicy returns the initial VM limits.
 func NewVMPolicy() *VMPolicy {
-	return &VMPolicy{MaxMapCount: atomicbitops.FromInt32(math.MaxInt32)}
+	return &VMPolicy{
+		MaxMapCount:     atomicbitops.FromInt32(math.MaxInt32),
+		OvercommitRatio: atomicbitops.FromInt32(50),
+	}
+}
+
+// CommitLimit returns the strict commitment budget in bytes, without swap.
+func (p *VMPolicy) CommitLimit(totalMemory uint64) uint64 {
+	hi, lo := bits.Mul64(totalMemory, uint64(p.OvercommitRatio.Load()))
+	if hi >= 100 {
+		return math.MaxUint64
+	}
+	limit, _ := bits.Div64(hi, lo, 100)
+	return hostarch.PageRoundDown(limit)
+}
+
+// CommittedBytes returns memory promised to private mappings and shared
+// anonymous backing files, including commitments made before strict mode.
+func (p *VMPolicy) CommittedBytes() uint64 {
+	return p.committed.Load()
+}
+
+// Reserve accounts for a potential allocation. In heuristic mode Linux
+// rejects individual requests larger than RAM plus swap. Strict mode
+// limits the sum of commitments across all address spaces.
+func (p *VMPolicy) Reserve(mf *pgalloc.MemoryFile, size uint64) bool {
+	limit := uint64(math.MaxUint64)
+	mode := p.OvercommitMemory.Load()
+	if mode == 2 || (mode == 0 && (size > usage.MinimumTotalMemoryBytes || usage.MaximumTotalMemoryBytes != 0)) {
+		var used uint64
+		if usage.MemoryAccounting != nil {
+			used = usage.MemoryAccounting.Total()
+		}
+		total := usage.TotalMemory(mf.TotalSize(), used)
+		if mode == 0 && size > total {
+			return false
+		}
+		if mode == 2 {
+			limit = p.CommitLimit(total)
+		}
+	}
+	for {
+		old := p.committed.Load()
+		if size > limit || old > limit-size {
+			return false
+		}
+		if p.committed.CompareAndSwap(old, old+size) {
+			return true
+		}
+	}
+}
+
+// Unreserve releases a previously charged byte range.
+func (p *VMPolicy) Unreserve(size uint64) {
+	p.committed.Add(-size)
 }
 
 // MemoryManager implements a virtual address space.
@@ -321,6 +380,10 @@ type vma struct {
 	// private is true if this is a MAP_PRIVATE mapping, such that writes to
 	// the mapping are propagated to a copy.
 	private bool `state:"manual"`
+	// noReserve records MAP_NORESERVE accepted outside strict mode. A
+	// committed private range can retain its charge after losing write access.
+	noReserve bool
+	committed bool
 
 	// growsDown is true if the mapping may be automatically extended downward
 	// under certain conditions. If growsDown is true, mappable must be nil.
@@ -385,6 +448,8 @@ func (v *vma) copy() vma {
 		effectivePerms: v.effectivePerms,
 		maxPerms:       v.maxPerms,
 		private:        v.private,
+		noReserve:      v.noReserve,
+		committed:      v.committed,
 		growsDown:      v.growsDown,
 		isStack:        v.isStack,
 		dontfork:       v.dontfork,
