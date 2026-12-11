@@ -144,7 +144,10 @@ type MemoryManager struct {
 	// +checklocks:activeMu
 	pmas pmaSet
 
-	// curRSS is pmas.Span(), cached to accelerate updates to maxRSS. It is
+	// +checklocks:activeMu
+	swapCursor hostarch.Addr `state:"nosave"`
+
+	// curRSS is the resident span of pmas, excluding swapped pages. It is
 	// reported as the MemoryManager's RSS.
 	//
 	// curRSS should be modified only via addRSSLocked and removeRSSLocked, not
@@ -430,6 +433,10 @@ type pma struct {
 	// If private is false, this pma caches a translation from the
 	// corresponding vma's memmap.Mappable.Translate.
 	private bool
+
+	// A nonresident PMA covers one page. Its backing must be faulted in
+	// before the file can be accessed through this mapping.
+	nonresident bool
 
 	// If huge is true, this pma was returned by a call to MemoryFile.Allocate()
 	// with AllocOpts.Hugepage = true. Note that due to pma splitting, pma may

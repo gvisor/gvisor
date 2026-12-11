@@ -239,6 +239,12 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		if !pma.private {
 			continue
 		}
+		if pma.nonresident {
+			if err := mm.swapInLocked(srcpseg); err != nil {
+				droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
+				return nil, err
+			}
+		}
 
 		// Skip eager fork ranges that end before srcpseg. Since pmas are
 		// visited in increasing order, they can't overlap any later pmas.

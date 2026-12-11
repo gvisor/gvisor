@@ -162,8 +162,6 @@ func (mh *memoryHigh) Generate(ctx context.Context, buf *bytes.Buffer) error {
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
-//
-// Note: Although memory.high is writable and remembers the value, nothing is enforced.
 func (mh *memoryHigh) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	if src.NumBytes() > 1024 {
 		return 0, linuxerr.EINVAL
@@ -177,7 +175,14 @@ func (mh *memoryHigh) Write(ctx context.Context, _ *vfs.FileDescription, src use
 	if err != nil {
 		return 0, linuxerr.EINVAL
 	}
+	fs := mh.m.c.fs
+	fs.treeMu.Lock()
+	defer fs.treeMu.Unlock()
+	if !mh.m.isActive() || mh.m.c.deleted.Load() {
+		return 0, linuxerr.ENODEV
+	}
 	mh.m.highBytes.Store(val)
+	fs.updateMemoryEnforcer(mh.m)
 	return int64(len(buf)), nil
 }
 

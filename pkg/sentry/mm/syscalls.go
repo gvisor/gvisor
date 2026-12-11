@@ -1250,7 +1250,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 		}
 		for pseg.Ok() && pseg.Start() < vsegAR.End {
 			pma := pseg.ValuePtr()
-			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
+			if vma.mappable == nil && !pma.nonresident && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
 				psegAR := pseg.Range().Intersect(vsegAR)
 				if !psegAR.IsHugePageAligned() {
 					firstHugeStart := psegAR.Start.HugeRoundDown()
@@ -1313,7 +1313,9 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 				didUnmapAS = true
 			}
 			pma.file.DecRef(pseg.fileRange())
-			mm.removeRSSLocked(pseg.Range())
+			if !pma.nonresident {
+				mm.removeRSSLocked(pseg.Range())
+			}
 			pseg = mm.pmas.Remove(pseg).NextSegment()
 		}
 		if ar.End <= vseg.End() {
