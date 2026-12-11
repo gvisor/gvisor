@@ -24,6 +24,7 @@ go_library(
         "socketopt_custom.go",
         "stack.go",
         "tun.go",
+        "vxlan.go",
     ],
     imports = [
         "gvisor.dev/gvisor/pkg/tcpip/stack",
@@ -67,6 +68,7 @@ go_library(
         "//pkg/tcpip/link/packetsocket",
         "//pkg/tcpip/link/tun",
         "//pkg/tcpip/link/veth",
+        "//pkg/tcpip/link/vxlan",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/stack",
@@ -77,6 +79,18 @@ go_library(
         "//pkg/waiter",
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "vxlan_test",
+    size = "small",
+    srcs = ["vxlan_test.go"],
+    embed = [":netstack"],
+    deps = [
+        "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/syserr",
+        "//pkg/tcpip/link/vxlan",
     ],
 )
 

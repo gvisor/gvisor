@@ -197,6 +197,20 @@ func (s *Stack) RemoveInterface(ctx context.Context, idx int32) error {
 
 }
 
+// parseLinkAttrs accepts both legacy attributes and NLA_F_NESTED containers.
+func parseLinkAttrs(view nlmsg.AttrsView) (map[uint16]nlmsg.BytesView, bool) {
+	attrs := make(map[uint16]nlmsg.BytesView)
+	for !view.Empty() {
+		hdr, data, rest, ok := view.ParseFirst()
+		if !ok {
+			return nil, false
+		}
+		attrs[hdr.Type&linux.NLA_TYPE_MASK] = nlmsg.BytesView(data)
+		view = rest
+	}
+	return attrs, true
+}
+
 // SetInterface implements inet.Stack.SetInterface.
 func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Error {
 	var ifinfomsg linux.InterfaceInfoMessage
@@ -204,7 +218,7 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 	if !ok {
 		return syserr.ErrInvalidArgument
 	}
-	attrs, ok := attrsView.Parse()
+	attrs, ok := parseLinkAttrs(attrsView)
 	if !ok {
 		return syserr.ErrInvalidArgument
 	}
@@ -253,6 +267,11 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 		return err
 	}
 	defer s.unlockSrcAndDst(ctx, dstNs)
+	if _, hasInfo := attrs[linux.IFLA_LINKINFO]; hasInfo {
+		if nicInfo, ok := s.Stack.SingleNICInfo(tcpip.NICID(ifinfomsg.Index)); ok && nicInfo.Kind == "vxlan" {
+			return syserr.ErrNotSupported
+		}
+	}
 	return s.setLinkLocked(ctx, tcpip.NICID(ifinfomsg.Index), attrs, ifinfomsg.Flags, ifinfomsg.Change, dstNs)
 }
 
@@ -362,6 +381,10 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 		dst = dstNs.Stack().(*Stack)
 	}
 	if dst != src {
+		// The UDP listener belongs to the original network namespace.
+		if nicInfo.Kind == "vxlan" {
+			return syserr.ErrNotSupported
+		}
 		var err tcpip.Error
 		oldID := id
 		id, err = src.Stack.SetNICStack(id, dst.Stack)
@@ -838,7 +861,7 @@ func (s *Stack) newInterface(ctx context.Context, msg *nlmsg.Message, linkAttrs 
 	)
 
 	if v, ok := linkAttrs[linux.IFLA_LINKINFO]; ok {
-		linkInfoAttrs, ok = nlmsg.AttrsView(v).Parse()
+		linkInfoAttrs, ok = parseLinkAttrs(nlmsg.AttrsView(v))
 		if !ok {
 			return syserr.ErrInvalidArgument
 		}
@@ -862,6 +885,8 @@ func (s *Stack) newInterface(ctx context.Context, msg *nlmsg.Message, linkAttrs 
 		return syserr.ErrInvalidArgument
 	case "bridge":
 		return s.newBridge(ctx, linkAttrs, linkInfoAttrs)
+	case "vxlan":
+		return s.newVxlan(ctx, msg, linkAttrs, linkInfoAttrs)
 	case "veth":
 		return s.newVeth(ctx, linkAttrs, linkInfoAttrs)
 	}
