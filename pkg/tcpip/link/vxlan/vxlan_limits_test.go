@@ -615,6 +615,77 @@ func TestIPv6UnderlayCarriesTheFrames(t *testing.T) {
 	}
 }
 
+func newTransmitTunnel(t *testing.T, cfg Config) (*stack.Stack, *channel.Endpoint) {
+	t.Helper()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	t.Cleanup(s.Destroy)
+	out := channel.New(8, 1500, "")
+	if err := s.CreateNIC(underlayNIC, out); err != nil {
+		t.Fatal(err)
+	}
+	local := ip4(10, 0, 0, 1)
+	addAddr(t, s, underlayNIC, local, 24)
+	s.SetRouteTable([]tcpip.Route{subnetRoute(local, underlayNIC)})
+	cfg.ID = overlayNIC
+	cfg.Group = ip4(10, 0, 0, 2)
+	ep, err := New(s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateNIC(overlayNIC, ep); err != nil {
+		ep.Close()
+		t.Fatal(err)
+	}
+	return s, out
+}
+
+func TestRawAndBridgedFramesRespectMTU(t *testing.T) {
+	const (
+		mtu        = 128
+		bridgeNIC  = 3
+		ingressNIC = 4
+	)
+	s, out := newTransmitTunnel(t, Config{MTU: mtu})
+	in := channel.New(1, 1514, "\x02\x00\x00\x00\x00\x04")
+	if err := s.CreateNIC(ingressNIC, ethernet.New(in)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateNIC(bridgeNIC, stack.NewBridgeEndpoint(1500)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []tcpip.NICID{ingressNIC, overlayNIC} {
+		if err := s.SetNICCoordinator(id, bridgeNIC); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		payload int
+		want    int
+	}{{mtu, 1}, {mtu + 1, 0}} {
+		frame := make([]byte, header.EthernetMinimumSize+test.payload)
+		header.Ethernet(frame).Encode(&header.EthernetFields{
+			SrcAddr: "\x02\x00\x00\x00\x00\x05",
+			DstAddr: header.EthernetBroadcastAddress,
+			Type:    ipv4.ProtocolNumber,
+		})
+		if err := s.WriteRawPacket(overlayNIC, ipv4.ProtocolNumber, buffer.MakeWithData(frame)); err != nil {
+			t.Fatal(err)
+		}
+		if got := out.Drain(); got != test.want {
+			t.Errorf("raw payload %d: got %d outer packets, want %d", test.payload, got, test.want)
+		}
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+		in.InjectInbound(ipv4.ProtocolNumber, pkt)
+		pkt.DecRef()
+		if got := out.Drain(); got != test.want {
+			t.Errorf("bridged payload %d: got %d outer packets, want %d", test.payload, got, test.want)
+		}
+	}
+}
+
 // outerPacket sends one frame through a link whose underlay is a channel
 // endpoint, and returns the outer UDP header and the whole outer packet.
 func outerPacket(t *testing.T, cfg Config) (header.UDP, []byte) {
