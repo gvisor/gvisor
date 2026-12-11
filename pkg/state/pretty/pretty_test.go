@@ -116,3 +116,41 @@ func TestPrintStreamNonObjectPropagatesReadError(t *testing.T) {
 		t.Errorf("PrintHTML err = %v, want %v", err, wantErr)
 	}
 }
+
+func TestPrintGraphsLeavesRemainderUnread(t *testing.T) {
+	var stream bytes.Buffer
+	ww := wire.Writer{Writer: &stream}
+	for _, value := range []wire.String{"cpu-feature-state", "kernel-state"} {
+		if err := state.WriteHeader(&ww, 1, true); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		wire.Save(&ww, wire.Uint(1))
+		wire.Save(&ww, &value)
+	}
+	const remainder = "opaque trailing data"
+	stream.WriteString(remainder)
+	for _, tc := range []struct {
+		name string
+		html bool
+	}{
+		{name: "text"},
+		{name: "html", html: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			r := bytes.NewReader(stream.Bytes())
+			if err := PrintGraphs(&out, r, 2, tc.html); err != nil {
+				t.Fatalf("PrintGraphs: %v", err)
+			}
+			got := out.String()
+			cpu := strings.Index(got, "cpu-feature-state")
+			kernel := strings.Index(got, "kernel-state")
+			if cpu < 0 || kernel <= cpu || strings.Contains(got, remainder) {
+				t.Errorf("want two graphs without trailing data, got:\n%s", got)
+			}
+			if left, err := io.ReadAll(r); err != nil || string(left) != remainder {
+				t.Errorf("remaining stream = %q, err = %v; want %q", left, err, remainder)
+			}
+		})
+	}
+}
