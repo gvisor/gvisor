@@ -864,6 +864,9 @@ func New(args Args) (*Loader, error) {
 		LandlockEnabled:     args.Conf.Landlock == config.LandlockEnabled,
 	}
 
+	// Construct the clock source after platform creation (which establishes the guest TSC domain) and before the remaining setup work, so the first Update has a startup span to seed boot-time parameters from.
+	bootClocks := time.NewPrimedCalibratedClocks(shouldEnableClockMonotonicRaw(args.Spec, args.Conf))
+
 	// Create memory file.
 	mf, err := createMemoryFile(args.Conf.AppHugePages, args.HostTHP)
 	if err != nil {
@@ -884,7 +887,7 @@ func New(args Args) (*Loader, error) {
 	// Create timekeeper.
 	tk := kernel.NewTimekeeper()
 	params := kernel.NewVDSOParamPage(l.k.MemoryFile(), vdso.ParamsFileRange())
-	tk.SetClocks(time.NewCalibratedClocks(shouldEnableClockMonotonicRaw(args.Spec, args.Conf)), params)
+	tk.SetClocks(bootClocks, params)
 	args.StartupTimer.Reached("timekeeper configured")
 
 	if err := enableStrace(args.Conf); err != nil {
@@ -1766,6 +1769,9 @@ func (l *Loader) run() error {
 
 	log.Infof("Process should have started...")
 	l.watchdog.Start()
+	if l.state == created {
+		l.k.Timekeeper().Prime()
+	}
 	if err := l.k.Start(); err != nil {
 		return err
 	}

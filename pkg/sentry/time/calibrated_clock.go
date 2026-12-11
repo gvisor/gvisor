@@ -254,6 +254,20 @@ func (c *CalibratedClock) Params() (Parameters, bool) {
 	return c.params, c.ready
 }
 
+// provisional reports whether c is ready only because its parameters were
+// seeded from a single sample (e.g. a boot-time frequency estimate) rather
+// than calibrated from two samples by Update.
+//
+// +checklocksexclude:c.mu
+func (c *CalibratedClock) provisional() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.ready {
+		return false
+	}
+	return len(c.ref.samples) < 2
+}
+
 // CalibratedClocks contains calibrated monotonic and realtime clocks.
 //
 // TODO(mpratt): We know that Linux runs the monotonic and realtime clocks at
