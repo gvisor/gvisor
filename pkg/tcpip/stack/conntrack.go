@@ -206,6 +206,10 @@ type conn struct {
 	// +checklocks:stateMu
 	replySeen bool
 	// +checklocks:stateMu
+	udpStreamDeadline tcpip.MonotonicTime
+	// +checklocks:stateMu
+	udpAssured bool
+	// +checklocks:stateMu
 	dying bool
 	// +checklocks:stateMu
 	mark uint32
@@ -237,15 +241,31 @@ func (cn *conn) expiresIn() time.Duration {
 }
 
 // update the connection tracking state.
-func (cn *conn) update(pkt *PacketBuffer, reply bool) {
+func (cn *conn) update(pkt *PacketBuffer, t *tuple) {
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
+	reply := t.reply
+	if !pkt.logConntrack.preAttached {
+		pkt.logConntrack = packetConntrack{tuple: t, info: pkt.conntrackInfo(reply, cn.replySeen)}
+	}
+	// Related errors carry the association without advancing the tracked flow.
+	switch pkt.logConntrack.info {
+	case conntrackInfoRelated, conntrackInfoRelatedReply:
+		return
+	}
 	if cn.dying {
 		return
 	}
 
 	// Mark the connection as having been used recently so it isn't reaped.
 	cn.lastUsed = cn.ct.clock.NowMonotonic()
+	if pkt.TransportProtocolNumber == header.UDPProtocolNumber && !cn.udpAssured {
+		if cn.getFinalizeResult() != finalizeResultSuccess {
+			cn.udpStreamDeadline = cn.lastUsed.Add(2 * time.Second)
+		} else if cn.replySeen && cn.lastUsed.After(cn.udpStreamDeadline) {
+			cn.udpAssured = true
+		}
+	}
 	if reply {
 		cn.replySeen = true
 	}
@@ -508,6 +528,9 @@ func (ct *ConnTrack) init() {
 // If the packet's protocol is trackable, the connection's state is updated to
 // match the contents of the packet.
 func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation bool) *tuple {
+	if !pkt.logConntrack.preAttached {
+		pkt.logConntrack = packetConntrack{}
+	}
 	// Get or (maybe) create a connection.
 	t := func() *tuple {
 		var allowNewConn bool
@@ -599,7 +622,7 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		return &conn.original
 	}()
 	if t != nil {
-		t.conn.update(pkt, t.reply)
+		t.conn.update(pkt, t)
 	}
 	return t
 }

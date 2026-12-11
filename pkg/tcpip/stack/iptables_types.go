@@ -388,10 +388,22 @@ type Matcher interface {
 	Match(hook Hook, packet *PacketBuffer, inputInterfaceName, outputInterfaceName string) (matches bool, hotdrop bool)
 }
 
+// TargetContext describes the hook traversal invoking a legacy target.
+type TargetContext struct {
+	Stack           *Stack
+	Hook            Hook
+	Table           TableID
+	Route           *Route
+	AddressEP       AddressableEndpoint
+	InNIC           NetworkInterface
+	OutNIC          tcpip.NICID
+	InName, OutName string
+}
+
 // A Target is the interface for taking an action for a packet.
 type Target interface {
 	// Action takes an action on the packet and returns a verdict on how
 	// traversal should (or should not) continue. If the return value is
 	// Jump, it also returns the index of the rule to jump to.
-	Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int)
+	Action(*PacketBuffer, TargetContext) (RuleVerdict, int)
 }

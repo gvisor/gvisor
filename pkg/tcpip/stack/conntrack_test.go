@@ -17,8 +17,10 @@ package stack
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
@@ -123,6 +125,131 @@ func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
 			key,
 			got.Counters[0],
 		)
+	}
+}
+
+func TestPacketConntrackAttachmentOutlivesTableEntry(t *testing.T) {
+	clock := faketime.NewManualClock()
+	it := DefaultTables(clock, rand.New(rand.NewSource(0)))
+	it.ForceReplaceTable(FilterID, it.GetTable(FilterID, false), false)
+	ct := &it.connections
+
+	srcAddr := testutil.MustParse4("192.0.2.1")
+	dstAddr := testutil.MustParse4("192.0.2.2")
+	srcPort := uint16(5000)
+	dstPort := uint16(5001)
+
+	udp := func(src, dst netip.Addr, sport, dport uint16) *PacketBuffer {
+		pkt := NewPacketBuffer(PacketBufferOptions{
+			ReserveHeaderBytes: int(header.IPv4MinimumSize + header.UDPMinimumSize),
+		})
+		pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+		pkt.TransportProtocolNumber = header.UDPProtocolNumber
+
+		udpHdr := header.UDP(pkt.TransportHeader().Push(int(header.UDPMinimumSize)))
+		udpHdr.Encode(&header.UDPFields{
+			SrcPort: sport,
+			DstPort: dport,
+			Length:  header.UDPMinimumSize,
+		})
+
+		ipHdr := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+		ipHdr.Encode(&header.IPv4Fields{
+			TotalLength: header.IPv4MinimumSize + header.UDPMinimumSize,
+			Protocol:    uint8(header.UDPProtocolNumber),
+			SrcAddr:     src,
+			DstAddr:     dst,
+		})
+
+		return pkt
+	}
+
+	original := udp(srcAddr, dstAddr, srcPort, dstPort)
+	defer original.DecRef()
+
+	ct.GetConnAndUpdatePkt(original, true)
+	first, info, ok := original.PacketConntrack(FilterID)
+	if !ok || info != conntrackInfoNew || first.ID == 0 {
+		t.Fatalf("original association = %+v, info=%d, present=%t; want a new flow", first, info, ok)
+	}
+	if _, _, present := original.PacketConntrack(RawID); present {
+		t.Fatal("raw exposed speculative conntrack association")
+	}
+	icmpError := func() *PacketBuffer {
+		pkt := NewPacketBuffer(PacketBufferOptions{
+			ReserveHeaderBytes: header.IPv4MinimumSize + header.ICMPv4MinimumSize,
+			Payload:            BufferSince(original.NetworkHeader()),
+		})
+		pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+		pkt.TransportProtocolNumber = header.ICMPv4ProtocolNumber
+		icmpHdr := header.ICMPv4(pkt.TransportHeader().Push(header.ICMPv4MinimumSize))
+		icmpHdr.SetType(header.ICMPv4DstUnreachable)
+		icmpHdr.SetCode(header.ICMPv4PortUnreachable)
+		ipHdr := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+		ipHdr.Encode(&header.IPv4Fields{
+			TotalLength: uint16(pkt.Size()),
+			Protocol:    uint8(header.ICMPv4ProtocolNumber),
+			SrcAddr:     dstAddr,
+			DstAddr:     srcAddr,
+		})
+		return pkt
+	}
+	icmp := icmpError()
+	defer icmp.DecRef()
+	icmp.AttachICMPErrorConntrack(original)
+	raw, info, ok := icmp.PacketConntrack(RawID)
+	if !ok || raw.ID != first.ID || info != conntrackInfoRelatedReply || raw.Status&conntrackStatusConfirmed != 0 {
+		t.Fatalf("ICMP association at raw = %+v, info=%d, present=%t; want unconfirmed related reply for %d", raw, info, ok, first.ID)
+	}
+	if !original.FinalizeConnTrack() {
+		t.Fatal("original.FinalizeConnTrack() failed")
+	}
+	clock.Advance(3 * time.Second)
+	quoted := icmpError()
+	defer quoted.DecRef()
+	for _, errPkt := range []*PacketBuffer{icmp, quoted} {
+		if !it.CheckOutput(errPkt, TargetContext{}, nil) || !errPkt.IsReplyPacket() {
+			t.Fatal("OUTPUT lost the reverse association of a related ICMP error")
+		}
+		got, info, ok := errPkt.PacketConntrack(FilterID)
+		if !ok || got.ID != first.ID || info != conntrackInfoRelatedReply {
+			t.Fatalf("ICMP OUTPUT association = %+v, info=%d, present=%t; want related reply for %d", got, info, ok, first.ID)
+		}
+		if got.Status&(conntrackStatusSeenReply|conntrackStatusAssured) != 0 || got.Counters != first.Counters || got.Timeout != first.Timeout-3*time.Second {
+			t.Fatalf("ICMP OUTPUT advanced the UDP flow: status=%#x, counters=%+v, timeout=%v", got.Status, got.Counters, got.Timeout)
+		}
+	}
+	reply := udp(dstAddr, srcAddr, dstPort, srcPort)
+	defer reply.DecRef()
+	ct.GetConnAndUpdatePkt(reply, true)
+	replySnap, info, ok := reply.PacketConntrack(FilterID)
+	if !ok || replySnap.ID != first.ID || info != conntrackInfoEstablishedReply {
+		t.Fatalf("reply association = %+v, info=%d, present=%t; want established reply to %d", replySnap, info, ok, first.ID)
+	}
+	if replySnap.Status&conntrackStatusSeenReply == 0 || replySnap.Status&conntrackStatusAssured != 0 {
+		t.Fatalf("first reply status = %#x; want seen-reply but not assured", replySnap.Status)
+	}
+	next := udp(srcAddr, dstAddr, srcPort, dstPort)
+	defer next.DecRef()
+	ct.GetConnAndUpdatePkt(next, true)
+	nextSnap, info, ok := next.PacketConntrack(FilterID)
+	if !ok || nextSnap.ID != first.ID || info != conntrackInfoEstablished || nextSnap.Status&conntrackStatusAssured == 0 {
+		t.Fatalf("next association = %+v, info=%d, present=%t; want assured original of %d", nextSnap, info, ok, first.ID)
+	}
+	delayedReply, info, ok := reply.PacketConntrack(FilterID)
+	if !ok || delayedReply.ID != first.ID || info != conntrackInfoEstablishedReply || delayedReply.Status&conntrackStatusAssured == 0 {
+		t.Fatalf("delayed reply association = %+v, info=%d, present=%t; want original reply classification with live assured status", delayedReply, info, ok)
+	}
+	entry, ok := ct.Lookup(first.Original)
+	if !ok || !entry.Delete() {
+		t.Fatalf("could not delete flow %d", first.ID)
+	}
+	if _, ok := ct.Lookup(first.Original); ok {
+		t.Fatalf("flow %d is still in the table after Delete", first.ID)
+	}
+	stale, info, ok := original.PacketConntrack(FilterID)
+	if !ok || stale.ID != first.ID || info != conntrackInfoNew || stale.Status&conntrackStatusDying == 0 {
+		t.Fatalf("original association after Delete = %+v, info=%d, present=%t; want retained new flow %d", stale, info, ok, first.ID)
 	}
 }
 

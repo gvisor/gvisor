@@ -415,7 +415,7 @@ func (it *IPTables) shouldSkipOrPopulateTables(tables []checkTable, pkt *PacketB
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndpoint, inNicName string, nft NFTablesInterface) bool {
+func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, ctx TargetContext, nft NFTablesInterface) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -438,7 +438,8 @@ func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndp
 	pkt.tuple = it.connections.getConnAndUpdate(pkt, false /* skipChecksumValidation */)
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Prerouting, pkt, nil /* route */, addressEP, inNicName, "" /* outNicName */, nft) {
+		ctx.Hook, ctx.Table = Prerouting, table.tableID
+		if !table.fn(it, table.table, pkt, ctx, nft) {
 			return false
 		}
 	}
@@ -457,7 +458,7 @@ func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndp
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string, nft NFTablesInterface) bool {
+func (it *IPTables) CheckInput(pkt *PacketBuffer, ctx TargetContext, nft NFTablesInterface) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -478,7 +479,8 @@ func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string, nft NFTables
 	}
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Input, pkt, nil /* route */, nil /* addressEP */, inNicName, "" /* outNicName */, nft) {
+		ctx.Hook, ctx.Table = Input, table.tableID
+		if !table.fn(it, table.table, pkt, ctx, nft) {
 			return false
 		}
 	}
@@ -505,7 +507,7 @@ func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string, nft NFTables
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckForward(pkt *PacketBuffer, inNicName, outNicName string) bool {
+func (it *IPTables) CheckForward(pkt *PacketBuffer, ctx TargetContext) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -522,7 +524,8 @@ func (it *IPTables) CheckForward(pkt *PacketBuffer, inNicName, outNicName string
 	}
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Forward, pkt, nil /* route */, nil /* addressEP */, inNicName, outNicName, nil) {
+		ctx.Hook, ctx.Table = Forward, table.tableID
+		if !table.fn(it, table.table, pkt, ctx, nil) {
 			return false
 		}
 	}
@@ -541,7 +544,7 @@ func (it *IPTables) CheckForward(pkt *PacketBuffer, inNicName, outNicName string
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string, nft NFTablesInterface) bool {
+func (it *IPTables) CheckOutput(pkt *PacketBuffer, ctx TargetContext, nft NFTablesInterface) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -570,7 +573,8 @@ func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string, 
 	pkt.tuple = it.connections.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Output, pkt, r, nil /* addressEP */, "" /* inNicName */, outNicName, nft) {
+		ctx.Hook, ctx.Table = Output, table.tableID
+		if !table.fn(it, table.table, pkt, ctx, nft) {
 			return false
 		}
 	}
@@ -589,7 +593,7 @@ func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string, 
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, outNicName string, nft NFTablesInterface) bool {
+func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, ctx TargetContext, nft NFTablesInterface) bool {
 	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
 		{
 			fn:      check,
@@ -606,7 +610,8 @@ func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP Addr
 	}
 
 	for _, table := range tables {
-		if !table.fn(it, table.table, Postrouting, pkt, r, addressEP, "" /* inNicName */, outNicName, nft) {
+		ctx.Hook, ctx.Table = Postrouting, table.tableID
+		if !table.fn(it, table.table, pkt, ctx, nft) {
 			return false
 		}
 	}
@@ -624,16 +629,17 @@ func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP Addr
 
 // Note: this used to omit the *IPTables parameter, but doing so caused
 // unnecessary allocations.
-type checkTableFn func(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, nft NFTablesInterface) bool
+type checkTableFn func(it *IPTables, table Table, pkt *PacketBuffer, ctx TargetContext, nft NFTablesInterface) bool
 
-func checkNAT(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, nft NFTablesInterface) bool {
-	return it.checkNAT(table, hook, pkt, r, addressEP, inNicName, outNicName, nft)
+func checkNAT(it *IPTables, table Table, pkt *PacketBuffer, ctx TargetContext, nft NFTablesInterface) bool {
+	return it.checkNAT(table, pkt, ctx, nft)
 }
 
 // checkNAT runs the packet through the NAT table.
 //
 // See check.
-func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, nft NFTablesInterface) bool {
+func (it *IPTables) checkNAT(table Table, pkt *PacketBuffer, ctx TargetContext, nft NFTablesInterface) bool {
+	hook, r := ctx.Hook, ctx.Route
 	var nt NATType
 	switch hook {
 	case Prerouting, Output:
@@ -646,7 +652,7 @@ func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route
 	if pkt.tuple != nil && (pkt.NATDone(nt) || IPTHandlePacket(pkt, hook, r)) {
 		return true
 	}
-	if !it.check(table, hook, pkt, r, addressEP, inNicName, outNicName) {
+	if !it.check(table, pkt, ctx) {
 		return false
 	}
 	if pkt.tuple != nil && !pkt.NATDone(nt) && (nft == nil || !nft.NATEnabled()) {
@@ -655,8 +661,8 @@ func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route
 	return true
 }
 
-func check(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, _ NFTablesInterface) bool {
-	return it.check(table, hook, pkt, r, addressEP, inNicName, outNicName)
+func check(it *IPTables, table Table, pkt *PacketBuffer, ctx TargetContext, _ NFTablesInterface) bool {
+	return it.check(table, pkt, ctx)
 }
 
 // check runs the packet through the rules in the specified table for the
@@ -664,9 +670,9 @@ func check(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, ad
 // network stack or tables, or false when it must be dropped.
 //
 // Precondition: The packet's network and transport header must be set.
-func (it *IPTables) check(table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool {
-	ruleIdx := table.BuiltinChains[hook]
-	switch verdict := it.checkChain(hook, pkt, table, ruleIdx, r, addressEP, inNicName, outNicName, 0 /* depth */); verdict {
+func (it *IPTables) check(table Table, pkt *PacketBuffer, ctx TargetContext) bool {
+	ruleIdx := table.BuiltinChains[ctx.Hook]
+	switch verdict := it.checkChain(pkt, table, ruleIdx, ctx, 0 /* depth */); verdict {
 	// If the table returns Accept, move on to the next table.
 	case chainAccept:
 		return true
@@ -676,8 +682,8 @@ func (it *IPTables) check(table Table, hook Hook, pkt *PacketBuffer, r *Route, a
 	case chainReturn:
 		// Any Return from a built-in chain means we have to
 		// call the underflow.
-		underflow := table.Rules[table.Underflows[hook]]
-		switch v, _ := underflow.Target.Action(pkt, hook, r, addressEP); v {
+		underflow := table.Rules[table.Underflows[ctx.Hook]]
+		switch v, _ := underflow.Target.Action(pkt, ctx); v {
 		case RuleAccept:
 			return true
 		case RuleDrop:
@@ -722,7 +728,7 @@ const maxJumps = 16
 // Preconditions:
 //   - pkt is a IPv4 packet of at least length header.IPv4MinimumSize.
 //   - pkt.NetworkHeader is not nil.
-func (it *IPTables) checkChain(hook Hook, pkt *PacketBuffer, table Table, ruleIdx int, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string, depth int) chainVerdict {
+func (it *IPTables) checkChain(pkt *PacketBuffer, table Table, ruleIdx int, ctx TargetContext, depth int) chainVerdict {
 	if depth >= maxJumps {
 		log.Warningf("iptables: jump depth exceeded max %d", maxJumps)
 		return chainDrop
@@ -730,7 +736,7 @@ func (it *IPTables) checkChain(hook Hook, pkt *PacketBuffer, table Table, ruleId
 	// Start from ruleIdx and walk the list of rules until a rule gives us
 	// a verdict.
 	for ruleIdx < len(table.Rules) {
-		switch verdict, jumpTo := it.checkRule(hook, pkt, table, ruleIdx, r, addressEP, inNicName, outNicName); verdict {
+		switch verdict, jumpTo := it.checkRule(pkt, table, ruleIdx, ctx); verdict {
 		case RuleAccept:
 			return chainAccept
 
@@ -751,7 +757,7 @@ func (it *IPTables) checkChain(hook Hook, pkt *PacketBuffer, table Table, ruleId
 				ruleIdx++
 				continue
 			}
-			switch verdict := it.checkChain(hook, pkt, table, jumpTo, r, addressEP, inNicName, outNicName, depth+1); verdict {
+			switch verdict := it.checkChain(pkt, table, jumpTo, ctx, depth+1); verdict {
 			case chainAccept:
 				return chainAccept
 			case chainDrop:
@@ -780,7 +786,8 @@ func (it *IPTables) checkChain(hook Hook, pkt *PacketBuffer, table Table, ruleId
 //
 // * pkt is a IPv4 packet of at least length header.IPv4MinimumSize.
 // * pkt.NetworkHeader is not nil.
-func (it *IPTables) checkRule(hook Hook, pkt *PacketBuffer, table Table, ruleIdx int, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) (RuleVerdict, int) {
+func (it *IPTables) checkRule(pkt *PacketBuffer, table Table, ruleIdx int, ctx TargetContext) (RuleVerdict, int) {
+	hook, inNicName, outNicName := ctx.Hook, ctx.InName, ctx.OutName
 	rule := table.Rules[ruleIdx]
 
 	// Check whether the packet matches the IP header filter.
@@ -803,7 +810,7 @@ func (it *IPTables) checkRule(hook Hook, pkt *PacketBuffer, table Table, ruleIdx
 	}
 
 	// All the matchers matched, so run the target.
-	return rule.Target.Action(pkt, hook, r, addressEP)
+	return rule.Target.Action(pkt, ctx)
 }
 
 // OriginalDst returns the original destination of redirected connections. It

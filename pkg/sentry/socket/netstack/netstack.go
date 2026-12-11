@@ -500,6 +500,10 @@ func New(t *kernel.Task, family int, skType linux.SockType, protocol int, queue 
 	}); err != nil {
 		return nil, syserr.FromError(err)
 	}
+	if family == linux.AF_INET || family == linux.AF_INET6 {
+		creds := vfsfd.Credentials()
+		endpoint.SocketOptions().InitFileCredentials(uint32(creds.FilesystemKUID), uint32(creds.FilesystemKGID))
+	}
 	namespace.IncRef()
 	return vfsfd, nil
 }

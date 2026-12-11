@@ -28,7 +28,7 @@ func TestMarkTargetSetXmarkAndContinue(t *testing.T) {
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{})
 	defer pkt.DecRef()
 
-	v, jump := mt.Action(pkt, stack.Prerouting, nil, nil)
+	v, jump := mt.Action(pkt, stack.TargetContext{Hook: stack.Prerouting})
 	if v != stack.RuleContinue {
 		t.Errorf("Action() verdict = %v, want RuleContinue (Linux -j MARK is XT_CONTINUE)", v)
 	}
@@ -41,7 +41,7 @@ func TestMarkTargetSetXmarkAndContinue(t *testing.T) {
 
 	mt.mark = 0x4000
 	mt.mask = 0x4000
-	v, _ = mt.Action(pkt, stack.Prerouting, nil, nil)
+	v, _ = mt.Action(pkt, stack.TargetContext{Hook: stack.Prerouting})
 	if v != stack.RuleContinue {
 		t.Errorf("or-mark Action() verdict = %v, want RuleContinue", v)
 	}

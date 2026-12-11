@@ -356,6 +356,7 @@ func (c *WriteContext) WritePacket(pkt *stack.PacketBuffer, headerIncluded bool)
 	c.e.mu.RLock()
 	pkt.Owner = c.e.owner
 	c.e.mu.RUnlock()
+	pkt.FileCredentials = c.e.ops.FileCredentials()
 
 	if headerIncluded {
 		return c.route.WriteHeaderIncludedPacket(pkt)
