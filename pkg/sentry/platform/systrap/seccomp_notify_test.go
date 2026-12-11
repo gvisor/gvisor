@@ -15,11 +15,11 @@
 package systrap
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -387,7 +387,7 @@ func (o *busyStubOwner) retireOrdinaryLeader(t *testing.T, deadline time.Time) b
 		t.Errorf("wait for test syscall leader %d: %v", leader.tid, err)
 		return false
 	}
-	if err := waitBusyStubPidfd(o.leaderFD, unix.WEXITED|unix.WNOHANG); err != nil && !errors.Is(err, unix.ECHILD) {
+	if err := waitOwnedBusyStub(int(leader.tid), deadline); err != nil && !errors.Is(err, unix.ECHILD) {
 		t.Errorf("reap test syscall leader %d: %v", leader.tid, err)
 		return false
 	}
@@ -444,15 +444,6 @@ func waitOwnedBusyStub(tid int, deadline time.Time) error {
 			return unix.ETIMEDOUT
 		}
 		time.Sleep(time.Millisecond)
-	}
-}
-
-func waitBusyStubPidfd(fd int, options int) error {
-	for {
-		var info unix.Siginfo
-		if err := unix.Waitid(linux.P_PIDFD, fd, &info, options, nil); err != unix.EINTR {
-			return err
-		}
 	}
 }
 
@@ -542,18 +533,78 @@ func TestSeccompNotifyEBUSYFallsBackToPtrace(t *testing.T) {
 		t.Skip("running inside the seccomp-notify busy child process")
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v", "-test.timeout=30s")
-	cmd.Env = append(os.Environ(), seccompNotifyBusyChildEnv+"=1")
-	out, err := cmd.CombinedOutput()
-	if bytes.Contains(out, []byte("--- SKIP: TestSeccompNotifyEBUSYChild")) {
+	out, err := runSeccompNotifyBusyChild("1")
+	skipped, err := seccompNotifyBusyChildResult(out, err)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if skipped {
 		t.Skipf("child skipped:\n%s", out)
 	}
+}
+
+func runSeccompNotifyBusyChild(mode string) ([]byte, error) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v", "-test.timeout=30s")
+	cmd.Env = append(os.Environ(), seccompNotifyBusyChildEnv+"="+mode)
+	return cmd.CombinedOutput()
+}
+
+var seccompNotifyBusyChildStatus = regexp.MustCompile(`(?m)^--- (PASS|SKIP): TestSeccompNotifyEBUSYChild \([0-9]+\.[0-9]+s\)$`)
+
+func seccompNotifyBusyChildResult(out []byte, err error) (bool, error) {
 	if err != nil {
-		t.Fatalf("seccomp-notify busy child failed: %v\n%s", err, out)
+		return false, fmt.Errorf("seccomp-notify busy child failed: %w", err)
 	}
-	if !bytes.Contains(out, []byte("--- PASS: TestSeccompNotifyEBUSYChild")) {
-		t.Fatalf("seccomp-notify busy child did not complete:\n%s", out)
+	status := seccompNotifyBusyChildStatus.FindSubmatch(out)
+	if status == nil {
+		return false, errors.New("seccomp-notify busy child did not complete")
 	}
+	return string(status[1]) == "SKIP", nil
+}
+
+func TestSeccompNotifyBusyChildResult(t *testing.T) {
+	const (
+		subtestSkip  = "    --- SKIP: TestSeccompNotifyEBUSYChild/WorkerStackRollback (0.00s)\n"
+		topLevelPass = "--- PASS: TestSeccompNotifyEBUSYChild (0.01s)\n"
+		topLevelSkip = "--- SKIP: TestSeccompNotifyEBUSYChild (0.01s)\n"
+	)
+	for _, tc := range []struct {
+		name        string
+		out         string
+		exitErr     error
+		wantSkipped bool
+		wantErr     bool
+	}{
+		{name: "FailedSibling", out: subtestSkip + "    --- FAIL: TestSeccompNotifyEBUSYChild/ExitEventIsReaped (0.00s)\n--- FAIL: TestSeccompNotifyEBUSYChild (0.01s)\nFAIL\n", exitErr: unix.EINVAL, wantErr: true},
+		{name: "PassedParent", out: subtestSkip + topLevelPass + "PASS\n"},
+		{name: "SkippedParent", out: topLevelSkip + "PASS\n", wantSkipped: true},
+		{name: "FailedExit", out: topLevelSkip + "FAIL\n", exitErr: unix.EINVAL, wantErr: true},
+		{name: "MissingTopLevelResult", out: subtestSkip + "PASS\n", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			skipped, err := seccompNotifyBusyChildResult([]byte(tc.out), tc.exitErr)
+			if skipped != tc.wantSkipped || (err != nil) != tc.wantErr || (tc.exitErr != nil && !errors.Is(err, tc.exitErr)) {
+				t.Errorf("child result = (skipped: %t, err: %v), want (skipped: %t, error present: %t, exit error: %v)\n%s", skipped, err, tc.wantSkipped, tc.wantErr, tc.exitErr, tc.out)
+			}
+		})
+	}
+}
+
+func TestSeccompNotifyBusyChildPidfdProbe(t *testing.T) {
+	t.Run("Unavailable", func(t *testing.T) {
+		out, exitErr := runSeccompNotifyBusyChild("pidfd-open-enosys")
+		if skipped, err := seccompNotifyBusyChildResult(out, exitErr); err != nil || !skipped {
+			t.Fatalf("missing pidfd_open: got (skipped: %t, err: %v), want top-level skip\n%s", skipped, err, out)
+		}
+	})
+	t.Run("UnexpectedError", func(t *testing.T) {
+		out, exitErr := runSeccompNotifyBusyChild("pidfd-open-einval")
+		skipped, err := seccompNotifyBusyChildResult(out, exitErr)
+		var childExit *exec.ExitError
+		if skipped || !errors.As(err, &childExit) || !strings.Contains(string(out), unix.EINVAL.Error()) {
+			t.Fatalf("unexpected pidfd_open error: got (skipped: %t, err: %v), want failed child reporting EINVAL\n%s", skipped, err, out)
+		}
+	})
 }
 
 // TestSeccompNotifyEBUSYChild verifies that the stub threads of guest address
@@ -563,9 +614,27 @@ func TestSeccompNotifyEBUSYFallsBackToPtrace(t *testing.T) {
 // process created after the last listener FD of the chain closes installs a
 // seccomp-notify listener again.
 func TestSeccompNotifyEBUSYChild(t *testing.T) {
-	if os.Getenv(seccompNotifyBusyChildEnv) == "" {
+	pidfdOpen := unix.PidfdOpen
+	switch os.Getenv(seccompNotifyBusyChildEnv) {
+	case "":
 		t.Skip("runs only as a child of TestSeccompNotifyEBUSYFallsBackToPtrace")
+	case "pidfd-open-enosys":
+		pidfdOpen = func(int, int) (int, error) { return -1, unix.ENOSYS }
+	case "pidfd-open-einval":
+		pidfdOpen = func(int, int) (int, error) { return -1, unix.EINVAL }
 	}
+
+	pidfd, err := pidfdOpen(os.Getpid(), 0)
+	if errors.Is(err, unix.ENOSYS) {
+		t.Skipf("host cannot open a pidfd: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("probe pidfd_open: %v", err)
+	}
+	if err := unix.Close(pidfd); err != nil {
+		t.Fatalf("close pidfd probe: %v", err)
+	}
+
 	// A seccomp filter belongs to the thread that installs it, and the stub
 	// processes are created on the thread of this goroutine.
 	runtime.LockOSThread()
@@ -574,8 +643,18 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		t.Fatalf("prctl(PR_SET_CHILD_SUBREAPER): %v", err)
 	}
 
-	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		t.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
+	// Linux 5.3 supports opening and polling pidfds, but not waitid(P_PIDFD).
+	var sd linux.SeccompData
+	prog := [...]bpf.Instruction{
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: uint32(unsafe.Offsetof(sd.Nr))},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: unix.SYS_WAITID, JumpIfFalse: 3},
+		{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: uint32(unsafe.Offsetof(sd.Args))},
+		{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: linux.P_PIDFD, JumpIfFalse: 1},
+		{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ERRNO) | uint32(unix.EINVAL)},
+		{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ALLOW)},
+	}
+	if err := seccomp.SetFilter(prog[:]); err != nil {
+		t.Fatalf("install synchronized waitid(P_PIDFD) filter: %v", err)
 	}
 	listener, errno := installAllowAllListener()
 	ownListener := errno == 0
@@ -653,11 +732,13 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 			t.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
 		}
 		leaderFD := -1
+		var leaderTID int32
 		sp, err := newSubprocess(func() (*thread, error) {
 			leader, err := globalPool.source.createStub()
 			if err != nil {
 				return nil, err
 			}
+			leaderTID = leader.tid
 			leaderFD, err = unix.PidfdOpen(int(leader.tid), 0)
 			if err == nil {
 				t.Cleanup(func() { _ = unix.Close(leaderFD) })
@@ -682,7 +763,7 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 			t.Fatalf("NewAddressSpace with denied initial SIGCONT: got (%p, %v), want (nil, %v)", sp, err, errDeadSubprocess)
 		}
 		checkFallbackProcessesExited(t, leaderFD, nil)
-		checkLeaderReaped(t, leaderFD)
+		checkLeaderReaped(t, leaderTID)
 	})
 
 	t.Run("DeniedCloneResumeRetiresWithoutStartingClone", func(t *testing.T) {
@@ -776,7 +857,7 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		if worker, err := sp.runPtraceSyscallRequest(requestInitialThread{}); worker != nil || !errors.Is(err, unix.ENOMEM) {
 			t.Fatalf("initial worker after denied private mmap: got (%v, %v), want (nil, %v)", worker, err, unix.ENOMEM)
 		}
-		checkLeaderReaped(t, owner.leaderFD)
+		checkLeaderReaped(t, sp.syscallThread.thread.tid)
 		owner.leaderRetired = true
 		owner.checkProcessGroupRetired(t)
 	})
@@ -1107,16 +1188,24 @@ func checkFallbackProcessesExited(t *testing.T, leaderFD int, workers []int) {
 
 func checkFallbackLeaderReaped(t *testing.T, o *busyStubOwner) {
 	t.Helper()
-	checkLeaderReaped(t, o.leaderFD)
+	checkLeaderReaped(t, o.sp.syscallThread.thread.tid)
 	if !o.sp.dead.Load() {
 		t.Fatal("address space remains alive after losing its syscall leader")
 	}
 }
 
-func checkLeaderReaped(t *testing.T, fd int) {
+func checkLeaderReaped(t *testing.T, tid int32) {
 	t.Helper()
-	if err := waitBusyStubPidfd(fd, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT); err != unix.ECHILD {
-		t.Fatalf("waitid on syscall leader pidfd %d: got %v, want ECHILD", fd, err)
+	for {
+		var info unix.Siginfo
+		err := unix.Waitid(unix.P_PID, int(tid), &info, unix.WALL|unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != unix.ECHILD {
+			t.Fatalf("waitid on syscall leader PID %d: got %v, want ECHILD", tid, err)
+		}
+		return
 	}
 }
 
