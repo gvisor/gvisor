@@ -61,6 +61,16 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		mm.activeMu.Unlock()
+		if wait, ok := err.(memmap.BackingIOWait); ok {
+			err := memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+				return mm.HandleUserFault(ctx, addr, at, sp)
+			})
+			if err == linuxerr.ErrInterrupted {
+				// Allow signal delivery, then fault the instruction again.
+				return nil
+			}
+			return err
+		}
 		return err
 	}
 
@@ -150,6 +160,17 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 			if err := mm.populateVMA(ctx, vseg, ar, opts.PlatformEffect); err != nil {
 				_, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
 				mm.mappingMu.Unlock()
+				if wait, ok := err.(memmap.BackingIOWait); ok {
+					// Do not displace a mapping installed during admission.
+					opts.Unmap = false
+					var addr hostarch.Addr
+					err := memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+						var err error
+						addr, err = mm.MMap(ctx, opts)
+						return err
+					})
+					return addr, err
+				}
 				return 0, err
 			}
 			mm.mappingMu.Unlock()
@@ -996,6 +1017,11 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 			if err != nil {
 				mm.activeMu.Unlock()
 				mm.mappingMu.RUnlock()
+				if wait, ok := err.(memmap.BackingIOWait); ok {
+					return memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+						return mm.MLock(ctx, addr, length, mode)
+					})
+				}
 				// Linux: mm/mlock.c:__mlock_posix_error_return()
 				if linuxerr.Equals(linuxerr.EFAULT, err) {
 					return linuxerr.ENOMEM
