@@ -16,13 +16,65 @@ package tcp
 
 import (
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
+
+func TestKeepaliveDefaultsForNewEndpoints(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(s.Destroy)
+	initial := tcpip.TCPKeepaliveDefaultsOption{Idle: 37 * time.Second, Interval: 4 * time.Second, Count: 5}
+	if err := s.SetTransportProtocolOption(ProtocolNumber, &initial); err != nil {
+		t.Fatal(err)
+	}
+	open := func() tcpip.Endpoint {
+		t.Helper()
+		ep, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ep.Close)
+		return ep
+	}
+	first := open()
+	if err := first.SetSockOptInt(tcpip.KeepaliveCountOption, 7); err != nil {
+		t.Fatal(err)
+	}
+	change := tcpip.TCPKeepaliveDefaultOption{Setting: tcpip.TCPKeepaliveInterval, Value: 8}
+	if err := s.SetTransportProtocolOption(ProtocolNumber, &change); err != nil {
+		t.Fatal(err)
+	}
+	change.Value = 0
+	if err := s.SetTransportProtocolOption(ProtocolNumber, &change); err == nil {
+		t.Error("accepted a zero probe interval")
+	}
+	check := func(ep tcpip.Endpoint, interval time.Duration, count int) {
+		t.Helper()
+		var idle tcpip.KeepaliveIdleOption
+		if err := ep.GetSockOpt(&idle); err != nil || time.Duration(idle) != initial.Idle {
+			t.Errorf("idle = (%v, %v), want %v", time.Duration(idle), err, initial.Idle)
+		}
+		var got tcpip.KeepaliveIntervalOption
+		if err := ep.GetSockOpt(&got); err != nil || time.Duration(got) != interval {
+			t.Errorf("interval = (%v, %v), want %v", time.Duration(got), err, interval)
+		}
+		if got, err := ep.GetSockOptInt(tcpip.KeepaliveCountOption); err != nil || got != count {
+			t.Errorf("count = (%d, %v), want %d", got, err, count)
+		}
+	}
+	check(first, initial.Interval, 7)
+	check(open(), 8*time.Second, initial.Count)
+}
 
 func TestSendBufferStateSnapshot(t *testing.T) {
 	var ep Endpoint

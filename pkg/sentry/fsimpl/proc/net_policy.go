@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -30,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -38,7 +40,10 @@ import (
 type netPolicySetting uint8
 
 const (
-	unprivilegedPortStart netPolicySetting = iota
+	keepaliveTime netPolicySetting = iota
+	keepaliveInterval
+	keepaliveProbes
+	unprivilegedPortStart
 	localPortRange
 	devicePolicy
 	neighborGC
@@ -133,6 +138,17 @@ func (d *netPolicyData) Generate(ctx context.Context, dst *bytes.Buffer) error {
 	var value int64
 	var err tcpip.Error
 	switch f.kind {
+	case keepaliveTime, keepaliveInterval, keepaliveProbes:
+		var v tcpip.TCPKeepaliveDefaultsOption
+		err = st.Stack.TransportProtocolOption(header.TCPProtocolNumber, &v)
+		switch f.kind {
+		case keepaliveTime:
+			value = int64(v.Idle / time.Second)
+		case keepaliveInterval:
+			value = int64(v.Interval / time.Second)
+		case keepaliveProbes:
+			value = int64(v.Count)
+		}
 	case unprivilegedPortStart:
 		value = int64(st.Stack.PortManager.UnprivilegedPortStart())
 	case devicePolicy, neighborGC:
@@ -173,6 +189,8 @@ func (d *netPolicyData) Write(ctx context.Context, fd *vfs.FileDescription, src 
 	}
 	var setErr tcpip.Error
 	switch f.kind {
+	case keepaliveTime, keepaliveInterval, keepaliveProbes:
+		setErr = st.Stack.SetTransportProtocolOption(header.TCPProtocolNumber, &tcpip.TCPKeepaliveDefaultOption{Setting: stackKeepaliveSetting(f.kind), Value: values[0]})
 	case unprivilegedPortStart:
 		if values[0] < 0 || values[0] > math.MaxUint16 {
 			return 0, linuxerr.EINVAL
@@ -187,6 +205,17 @@ func (d *netPolicyData) Write(ctx context.Context, fd *vfs.FileDescription, src 
 		return 0, syserr.TranslateNetstackError(setErr).ToError()
 	}
 	return n, nil
+}
+
+func stackKeepaliveSetting(s netPolicySetting) tcpip.TCPKeepaliveSetting {
+	switch s {
+	case keepaliveTime:
+		return tcpip.TCPKeepaliveIdle
+	case keepaliveInterval:
+		return tcpip.TCPKeepaliveInterval
+	default:
+		return tcpip.TCPKeepaliveProbes
+	}
 }
 
 func (fs *filesystem) ipv4DevicePolicyFiles(ctx context.Context, root *auth.Credentials, name string) map[string]kernfs.Inode {
@@ -252,4 +281,11 @@ func (d *lazySysDir) openIPv4DevicePolicyDir(ctx context.Context, rp *vfs.Resolv
 		return nil, err
 	}
 	return vfsfd, nil
+}
+
+func (fs *filesystem) keepaliveSysctl(ctx context.Context, root *auth.Credentials, st inet.Stack, kind netPolicySetting, fallback string) kernfs.Inode {
+	if _, ok := st.(*netstack.Stack); !ok {
+		return fs.newInode(ctx, root, 0444, newStaticFile(fallback))
+	}
+	return fs.newInode(ctx, root, 0644, &netPolicyFile{kind: kind})
 }

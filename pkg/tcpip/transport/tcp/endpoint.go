@@ -884,6 +884,9 @@ type keepalive struct {
 }
 
 func newEndpoint(s *stack.Stack, protocol *protocol, netProto tcpip.NetworkProtocolNumber, waiterQueue *waiter.Queue) *Endpoint {
+	protocol.mu.RLock()
+	defaults := protocol.keepaliveDefaults
+	protocol.mu.RUnlock()
 	e := &Endpoint{
 		stack:    s,
 		protocol: protocol,
@@ -899,9 +902,9 @@ func newEndpoint(s *stack.Stack, protocol *protocol, netProto tcpip.NetworkProto
 		waiterQueue: waiterQueue,
 		state:       atomicbitops.FromUint32(uint32(StateInitial)),
 		keepalive: keepalive{
-			idle:     DefaultKeepaliveIdle,
-			interval: DefaultKeepaliveInterval,
-			count:    DefaultKeepaliveCount,
+			idle:     defaults.Idle,
+			interval: defaults.Interval,
+			count:    defaults.Count,
 		},
 		ipv4TTL:      tcpip.UseDefaultIPv4TTL,
 		ipv6HopLimit: tcpip.UseDefaultIPv6HopLimit,

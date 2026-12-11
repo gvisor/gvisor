@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -805,6 +806,62 @@ TEST(ProcSysNetIpv4IpForward, CanReadAndWrite) {
   EXPECT_THAT(PreadFd(fd.get(), &buf, sizeof(buf), 0),
               SyscallSucceedsWithValue(sizeof(buf)));
   EXPECT_EQ(buf, to_write);
+}
+
+TEST(ProcSysNetKeepalive, DefaultsFollowTheOpeningNetworkNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          IsRunningWithHostinet());
+
+  auto root_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore_root_netns([&] {
+    EXPECT_THAT(setns(root_netns.get(), CLONE_NEWNET), SyscallSucceeds());
+  });
+
+  const std::string parent_contents = ASSERT_NO_ERRNO_AND_VALUE(
+      GetContents("/proc/sys/net/ipv4/tcp_keepalive_time"));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+
+  auto child_sysctl = ASSERT_NO_ERRNO_AND_VALUE(
+      Open("/proc/sys/net/ipv4/tcp_keepalive_time", O_RDWR));
+
+  constexpr char kChildContents[] = "37\n";
+  ASSERT_THAT(write(child_sysctl.get(), kChildContents,
+                    sizeof(kChildContents) - 1),
+              SyscallSucceedsWithValue(sizeof(kChildContents) - 1));
+
+  ASSERT_NO_ERRNO(SetContents("/proc/sys/net/ipv4/tcp_keepalive_intvl", "7\n"));
+  ASSERT_NO_ERRNO(SetContents("/proc/sys/net/ipv4/tcp_keepalive_probes", "4\n"));
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  int keepidle = 0;
+  socklen_t optlen = sizeof(keepidle);
+  ASSERT_THAT(getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPIDLE, &keepidle,
+                         &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(keepidle, 37);
+  int interval = 0;
+  ASSERT_THAT(getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPINTVL, &interval,
+                         &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(interval, 7);
+  int probes = 0;
+  ASSERT_THAT(getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPCNT, &probes, &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(probes, 4);
+
+  ASSERT_THAT(setns(root_netns.get(), CLONE_NEWNET), SyscallSucceeds());
+
+  char buf[sizeof(kChildContents)] = {};
+  ASSERT_THAT(pread(child_sysctl.get(), buf, sizeof(buf) - 1, 0),
+              SyscallSucceedsWithValue(sizeof(kChildContents) - 1));
+  EXPECT_STREQ(buf, kChildContents);
+
+  const std::string parent_contents_after = ASSERT_NO_ERRNO_AND_VALUE(
+      GetContents("/proc/sys/net/ipv4/tcp_keepalive_time"));
+  EXPECT_EQ(parent_contents_after, parent_contents);
 }
 
 TEST(ProcSysNetUnprivilegedPortStart, EnforcesPortBoundaryOnBothFamilies) {

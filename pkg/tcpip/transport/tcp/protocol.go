@@ -126,6 +126,8 @@ type protocol struct {
 	maxRetries uint32
 	// +checklocks:mu
 	synRetries uint8
+	// +checklocks:mu
+	keepaliveDefaults tcpip.TCPKeepaliveDefaultsOption
 
 	dispatcher dispatcher
 
@@ -349,6 +351,33 @@ func (p *protocol) SetOption(option tcpip.SettableTransportProtocolOption) tcpip
 		p.mu.Unlock()
 		return nil
 
+	case *tcpip.TCPKeepaliveDefaultsOption:
+		if v.Idle <= 0 || v.Interval <= 0 || v.Count <= 0 {
+			return &tcpip.ErrInvalidOptionValue{}
+		}
+		p.mu.Lock()
+		p.keepaliveDefaults = *v
+		p.mu.Unlock()
+		return nil
+
+	case *tcpip.TCPKeepaliveDefaultOption:
+		if v.Value <= 0 {
+			return &tcpip.ErrInvalidOptionValue{}
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		switch v.Setting {
+		case tcpip.TCPKeepaliveIdle:
+			p.keepaliveDefaults.Idle = time.Duration(v.Value) * time.Second
+		case tcpip.TCPKeepaliveInterval:
+			p.keepaliveDefaults.Interval = time.Duration(v.Value) * time.Second
+		case tcpip.TCPKeepaliveProbes:
+			p.keepaliveDefaults.Count = int(v.Value)
+		default:
+			return &tcpip.ErrInvalidOptionValue{}
+		}
+		return nil
+
 	case *tcpip.TCPTimeWaitTimeoutOption:
 		p.mu.Lock()
 		if *v < 0 {
@@ -487,6 +516,12 @@ func (p *protocol) Option(option tcpip.GettableTransportProtocolOption) tcpip.Er
 	case *tcpip.TCPLingerTimeoutOption:
 		p.mu.RLock()
 		*v = tcpip.TCPLingerTimeoutOption(p.lingerTimeout)
+		p.mu.RUnlock()
+		return nil
+
+	case *tcpip.TCPKeepaliveDefaultsOption:
+		p.mu.RLock()
+		*v = p.keepaliveDefaults
 		p.mu.RUnlock()
 		return nil
 
@@ -632,13 +667,18 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
 		timeWaitTimeout:            DefaultTCPTimeWaitTimeout,
 		timeWaitReuse:              tcpip.TCPTimeWaitReuseLoopbackOnly,
 		synRetries:                 DefaultSynRetries,
-		minRTO:                     MinRTO,
-		maxRTO:                     MaxRTO,
-		maxRetries:                 MaxRetries,
-		recovery:                   tcpip.TCPRACKLossDetection,
-		seqnumSecret:               seqnumSecret,
-		tsOffsetSecret:             tsOffsetSecret,
-		probe:                      probe,
+		keepaliveDefaults: tcpip.TCPKeepaliveDefaultsOption{
+			Idle:     DefaultKeepaliveIdle,
+			Interval: DefaultKeepaliveInterval,
+			Count:    DefaultKeepaliveCount,
+		},
+		minRTO:         MinRTO,
+		maxRTO:         MaxRTO,
+		maxRetries:     MaxRetries,
+		recovery:       tcpip.TCPRACKLossDetection,
+		seqnumSecret:   seqnumSecret,
+		tsOffsetSecret: tsOffsetSecret,
+		probe:          probe,
 	}
 	p.dispatcher.init(s.InsecureRNG(), gomaxprocs.Base())
 	return &p

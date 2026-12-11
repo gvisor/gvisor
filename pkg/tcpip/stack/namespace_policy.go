@@ -30,6 +30,7 @@ type NamespacePolicy struct {
 	routes                       []tcpip.Route
 	allDevices, defaultDevice    ipv4DeviceConfig
 	gc4, gc6                     [3]int32
+	keepalive                    tcpip.TCPKeepaliveDefaultsOption
 	portStart, portLow, portHigh uint16
 }
 
@@ -56,6 +57,9 @@ func (s *Stack) SaveNamespacePolicy() *NamespacePolicy {
 		p.gc4[i], _ = s.NeighborGCThreshold(header.IPv4ProtocolNumber, i)
 		p.gc6[i], _ = s.NeighborGCThreshold(header.IPv6ProtocolNumber, i)
 	}
+	if err := s.TransportProtocolOption(header.TCPProtocolNumber, &p.keepalive); err != nil {
+		p.keepalive = tcpip.TCPKeepaliveDefaultsOption{}
+	}
 	p.portStart = s.PortManager.UnprivilegedPortStart()
 	p.portLow, p.portHigh = s.PortRange()
 	return p
@@ -80,6 +84,11 @@ func (s *Stack) RestoreNamespacePolicy(p *NamespacePolicy) tcpip.Error {
 			return err
 		}
 		if err := s.SetNeighborGCThreshold(header.IPv6ProtocolNumber, i, p.gc6[i]); err != nil {
+			return err
+		}
+	}
+	if p.keepalive.Count != 0 {
+		if err := s.SetTransportProtocolOption(header.TCPProtocolNumber, &p.keepalive); err != nil {
 			return err
 		}
 	}
