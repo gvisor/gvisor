@@ -45,6 +45,7 @@ go_template_instance(
 go_library(
     name = "memmap",
     srcs = [
+        "backing_io.go",
         "file_range.go",
         "mappable_range.go",
         "mapping_set.go",

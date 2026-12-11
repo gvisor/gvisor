@@ -763,6 +763,7 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 		}
 	}
 
+	original := ar
 	// Ensure that we have usable vmas.
 	mm.mappingMu.RLock()
 	vseg, vend, verr := mm.getVMAsLocked(ctx, ar, at, ignorePermissions)
@@ -779,6 +780,16 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 	mm.hasPinned = true
 	pseg, pend, perr := mm.getPMAsLocked(ctx, vseg, ar, at, false /* callerIndirectCommit */, true /* forPin */)
 	mm.mappingMu.RUnlock()
+	if wait, ok := perr.(memmap.BackingIOWait); ok {
+		mm.activeMu.Unlock()
+		var pinned []PinnedRange
+		err := memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+			var err error
+			pinned, err = mm.Pin(ctx, original, at, ignorePermissions)
+			return err
+		})
+		return pinned, err
+	}
 	if pendaddr := pend.Start(); pendaddr < ar.End {
 		if pendaddr <= ar.Start {
 			mm.activeMu.Unlock()
