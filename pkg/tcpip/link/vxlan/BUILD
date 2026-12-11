@@ -17,6 +17,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/buffer",
         "//pkg/goid",
+        "//pkg/log",
         "//pkg/tcpip",
         "//pkg/tcpip/checksum",
         "//pkg/tcpip/header",
