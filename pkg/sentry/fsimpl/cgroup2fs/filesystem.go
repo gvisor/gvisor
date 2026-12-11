@@ -301,6 +301,16 @@ func (fs *filesystem) RUnlockTree() {
 	fs.treeMu.RUnlock()
 }
 
+// CanAcceptTaskLocked implements kernel.Cgroup2FS.CanAcceptTaskLocked.
+// +checklocksread:fs.treeMu
+func (fs *filesystem) CanAcceptTaskLocked(cg kernel.Cgroup2) error {
+	c, ok := cg.(*cgroup)
+	if !ok || c == nil || c.fs != fs {
+		return linuxerr.EINVAL
+	}
+	return c.canAcceptTaskLocked() // +checklocksforce: c.fs == fs, fs.treeMu is read-locked
+}
+
 // StealControllerLocked implements kernel.Cgroup2FS.StealControllerLocked.
 // +checklocks:fs.treeMu
 func (fs *filesystem) StealControllerLocked(ctx context.Context, cType kernel.Cgroup2Ctrl) error {

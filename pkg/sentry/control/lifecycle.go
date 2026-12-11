@@ -68,6 +68,8 @@ type ContainerNamespaces struct {
 	MountNamespace  *vfs.MountNamespace
 	PIDNamespace    *kernel.PIDNamespace
 	CgroupNamespace *kernel.CgroupNamespace
+	// InitialCgroupV2, if non-nil, overrides CgroupNamespace.Root() as the
+	// initial cgroup v2 node for the container's init process.
 	InitialCgroupV2 kernel.Cgroup2
 }
 
@@ -549,16 +551,18 @@ func (l *Lifecycle) IsContainerRunning(args *ContainerArgs, isRunning *bool) err
 // +checklocksexclude:l.mu
 func (l *Lifecycle) GetContainerInitRootPID(args *ContainerArgs, pid *int32) error {
 	var tg *kernel.ThreadGroup
-	var found bool
 	if args.ContainerID != "" {
 		l.mu.RLock()
 		if c, ok := l.containerMap[args.ContainerID]; ok {
+			if c.state == stateStopped {
+				l.mu.RUnlock()
+				return fmt.Errorf("container %q init process has exited", args.ContainerID)
+			}
 			tg = c.tg
-			found = true
 		}
 		l.mu.RUnlock()
 	}
-	if !found {
+	if tg == nil {
 		leader, err := findContainerInitProcess(l.Kernel, args.ContainerID)
 		if err != nil {
 			return err

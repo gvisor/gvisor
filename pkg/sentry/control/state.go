@@ -415,7 +415,10 @@ func findContainerInitProcess(k *kernel.Kernel, containerID string) (*kernel.Tas
 		return leader, nil
 	}
 	for _, tg := range k.RootPIDNamespace().ThreadGroups() {
-		if leader := tg.Leader(); leader != nil && tg.IsContainerInit() && leader.ContainerID() == containerID {
+		if !tg.IsContainerInit() {
+			continue
+		}
+		if leader := tg.Leader(); leader != nil && leader.ContainerID() == containerID {
 			return leader, nil
 		}
 	}

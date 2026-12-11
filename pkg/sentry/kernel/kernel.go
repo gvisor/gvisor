@@ -1288,7 +1288,10 @@ func (k *Kernel) ExtractContainerRootfsUpperLayer(ctx context.Context, r io.Read
 		}
 	} else {
 		for _, tg := range k.RootPIDNamespace().ThreadGroups() {
-			if leader := tg.Leader(); leader != nil && tg.IsContainerInit() && leader.ContainerID() == containerID {
+			if !tg.IsContainerInit() {
+				continue
+			}
+			if leader := tg.Leader(); leader != nil && leader.ContainerID() == containerID {
 				mntns = leader.GetMountNamespace()
 				break
 			}
@@ -1299,6 +1302,9 @@ func (k *Kernel) ExtractContainerRootfsUpperLayer(ctx context.Context, r io.Read
 	}
 	defer mntns.DecRef(ctx)
 	root := mntns.Root(ctx)
+	if !root.Ok() {
+		return fmt.Errorf("cannot serialize rootfs upper layer: mount namespace has no root")
+	}
 	defer root.DecRef(ctx)
 	ts, ok := root.Mount().Filesystem().Impl().(vfs.TarSerializer)
 	if !ok {
@@ -1397,7 +1403,8 @@ type CreateProcessArgs struct {
 	InitialCgroups map[Cgroup]struct{}
 
 	// InitialCgroupV2 is the cgroup2 node the new process starts in. If nil,
-	// the process starts in the root cgroup.
+	// CgroupNamespace.Root() (or the root cgroup if CgroupNamespace is nil)
+	// is used.
 	InitialCgroupV2 Cgroup2
 
 	// CgroupNamespace is the cgroup namespace of the new process. If nil, the

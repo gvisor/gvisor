@@ -17,6 +17,7 @@ package control
 import (
 	"errors"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -363,8 +364,9 @@ func TestFsRead(t *testing.T) {
 	}
 
 	fs := &Fs{Kernel: k}
+	tmpDir := t.TempDir()
 	readToString := func(path string, offset, size int64) (string, error) {
-		f, err := os.CreateTemp(t.TempDir(), "fsread-*")
+		f, err := os.CreateTemp(tmpDir, "fsread-*")
 		if err != nil {
 			t.Fatalf("os.CreateTemp() failed: %v", err)
 		}
@@ -385,22 +387,36 @@ func TestFsRead(t *testing.T) {
 		return string(data), nil
 	}
 
-	if got, err := readToString("/hello.txt", 0, 0); err != nil || got != "hello-world" {
-		t.Errorf("Read(/hello.txt, 0, 0) = (%q, %v), want (%q, nil)", got, err, "hello-world")
-	}
-	if got, err := readToString("/hello.txt", 6, 5); err != nil || got != "world" {
-		t.Errorf("Read(/hello.txt, 6, 5) = (%q, %v), want (%q, nil)", got, err, "world")
-	}
-	if _, err := readToString("/pipe", 0, 0); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Errorf("Read(/pipe) = %v, want not-a-regular-file error", err)
-	}
-	if _, err := readToString("/dir", 0, 0); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Errorf("Read(/dir) = %v, want not-a-regular-file error", err)
-	}
-	if _, err := readToString("/hello.txt", -1, 0); err == nil || !strings.Contains(err.Error(), "offset must be non-negative") {
-		t.Errorf("Read(offset=-1) = %v, want negative offset error", err)
-	}
-	if _, err := readToString("/hello.txt", 0, -1); err == nil || !strings.Contains(err.Error(), "size must be non-negative") {
-		t.Errorf("Read(size=-1) = %v, want negative size error", err)
+	for _, tc := range []struct {
+		name    string
+		path    string
+		offset  int64
+		size    int64
+		want    string
+		wantErr string
+	}{
+		{name: "full", path: "/hello.txt", offset: 0, size: 0, want: "hello-world"},
+		{name: "prefix_truncated", path: "/hello.txt", offset: 0, size: 5, want: "hello"},
+		{name: "middle_slice", path: "/hello.txt", offset: 2, size: 3, want: "llo"},
+		{name: "offset_to_eof", path: "/hello.txt", offset: 6, size: 0, want: "world"},
+		{name: "offset_at_eof", path: "/hello.txt", offset: 11, size: 0, want: ""},
+		{name: "offset_max_int64", path: "/hello.txt", offset: math.MaxInt64, size: 0, want: ""},
+		{name: "fifo", path: "/pipe", wantErr: "not a regular file"},
+		{name: "dir", path: "/dir", wantErr: "not a regular file"},
+		{name: "negative_offset", path: "/hello.txt", offset: -1, wantErr: "offset must be non-negative"},
+		{name: "negative_size", path: "/hello.txt", size: -1, wantErr: "size must be non-negative"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := readToString(tc.path, tc.offset, tc.size)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("Read(%q, %d, %d) err = %v, want substring %q", tc.path, tc.offset, tc.size, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Errorf("Read(%q, %d, %d) = (%q, %v), want (%q, nil)", tc.path, tc.offset, tc.size, got, err, tc.want)
+			}
+		})
 	}
 }
