@@ -203,10 +203,8 @@ int ClockBoottime(struct timespec* ts) {
 // ClockMonotonicRaw() is the VDSO implementation of
 // clock_gettime(CLOCK_MONOTONIC_RAW).
 //
-// When aliasing, it serves CLOCK_MONOTONIC in the VDSO. Otherwise, if the raw
-// params are not yet calibrated, it falls back to a syscall for the brief
-// startup/restore window; otherwise it is computed in the VDSO from the raw
-// params.
+// When aliasing, it uses ClockMonotonic. Otherwise, it computes time from
+// the raw calibration when available or falls back to a syscall.
 int ClockMonotonicRaw(struct timespec* ts) {
   struct params* params = get_params();
   uint64_t seq;
