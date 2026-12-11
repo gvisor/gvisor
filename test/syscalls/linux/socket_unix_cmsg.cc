@@ -1991,13 +1991,13 @@ TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoCreds) {
     int syncFds[2];
     ASSERT_THAT(pipe(syncFds), SyscallSucceeds());
     FileDescriptor syncRead(syncFds[0]);
-    FileDescriptor syncWrite(syncFds[1]);
     ssize_t recvRet = -1;
     pid_t recvTid = -1;
     ScopedThread receiver([&] {
-      recvTid = gettid();
-      ASSERT_THAT(WriteFd(syncWrite.get(), &recvTid, sizeof(recvTid)),
-                  SyscallSucceedsWithValue(sizeof(recvTid)));
+      FileDescriptor syncWrite(syncFds[1]);
+      pid_t tid = gettid();
+      ASSERT_THAT(WriteFd(syncWrite.get(), &tid, sizeof(tid)),
+                  SyscallSucceedsWithValue(sizeof(tid)));
       recvRet = RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0);
     });
     ASSERT_THAT(ReadFd(syncRead.get(), &recvTid, sizeof(recvTid)),
