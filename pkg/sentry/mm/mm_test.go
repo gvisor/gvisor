@@ -205,6 +205,45 @@ func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	}
 }
 
+func TestMProtectExtendsNeighborAtMapLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(2)
+	if err := mm.MProtect(addr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	middle := addr + pageSizeAddr
+	if err := mm.MProtect(middle, pageSize, hostarch.ReadExecute, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("incompatible neighbor: got %v, want ENOMEM", err)
+	}
+	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); err != nil {
+		t.Fatalf("extend read-only mapping: %v", err)
+	}
+	if _, err := mm.CopyOut(ctx, middle, []byte{1}, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Fatalf("write to read-only page: got %v, want EFAULT", err)
+	}
+	if got := mm.VirtualDataSize(); got != pageSize {
+		t.Fatalf("writable bytes after extension: got %d, want %d", got, pageSize)
+	}
+	if err := mm.MProtect(middle, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("extend writable mapping: %v", err)
+	}
+	if _, err := mm.CopyOut(ctx, middle, []byte{1}, usermem.IOOpts{}); err != nil {
+		t.Fatalf("write to reprotected page: %v", err)
+	}
+}
+
 // TestMRemapCopyOntoSource checks mremap(addr, 0, n, MREMAP_MAYMOVE |
 // MREMAP_FIXED, addr): unmapping the destination removes the source vma, so
 // MRemap must fail with EFAULT. Linux returns EFAULT here for shared mappings;

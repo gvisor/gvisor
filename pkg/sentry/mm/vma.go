@@ -51,6 +51,24 @@ func (mm *MemoryManager) canSplitVMAsLocked(ar hostarch.AddrRange) bool {
 }
 
 // +checklocksread:mm.mappingMu
+func (mm *MemoryManager) canProtectVMALocked(seg vmaIterator, ar hostarch.AddrRange, perms hostarch.AccessType) bool {
+	if seg.ValuePtr().realPerms == perms || mm.canSplitVMAsLocked(ar) {
+		return true
+	}
+	changed := seg.ValuePtr().copy()
+	changed.realPerms = perms
+	if ar.Start == seg.Start() {
+		prev, _ := seg.PrevNonEmpty()
+		return prev.Ok() && prev.ValuePtr().canMerge(prev.Range(), &changed)
+	}
+	if ar.End == seg.End() {
+		next, _ := seg.NextNonEmpty()
+		return next.Ok() && changed.canMerge(seg.Range(), next.ValuePtr())
+	}
+	return false
+}
+
+// +checklocksread:mm.mappingMu
 func (mm *MemoryManager) canUnmapLocked(ar hostarch.AddrRange) bool {
 	if mm.availableVMAsLocked() > 0 {
 		return true
@@ -577,7 +595,7 @@ func (vmaSetFunctions) ClearValue(vma *vma) {
 	atomic.StoreUintptr(&vma.lastFault, 0)
 }
 
-func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
+func (vma1 *vma) canMerge(ar1 hostarch.AddrRange, vma2 *vma) bool {
 	if vma1.mappable != vma2.mappable ||
 		(vma1.mappable != nil && vma1.off+uint64(ar1.Length()) != vma2.off) ||
 		vma1.realPerms != vma2.realPerms ||
@@ -595,6 +613,13 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 		vma1.id != vma2.id ||
 		vma1.name != vma2.name ||
 		vma1.nameMut != vma2.nameMut {
+		return false
+	}
+	return true
+}
+
+func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
+	if !vma1.canMerge(ar1, &vma2) {
 		return vma{}, false
 	}
 

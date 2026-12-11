@@ -761,7 +761,6 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 	mm.activeMu.Lock()
 	defer mm.activeMu.Unlock()
 	defer func() {
-		mm.vmas.MergeInsideRange(ar)
 		mm.vmas.MergeOutsideRange(ar)
 		mm.pmas.MergeInsideRange(ar)
 		mm.pmas.MergeOutsideRange(ar)
@@ -774,7 +773,7 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		if !vseg.ValuePtr().maxPerms.SupersetOf(effectivePerms) {
 			return linuxerr.EACCES
 		}
-		if vseg.ValuePtr().realPerms != realPerms && !mm.canSplitVMAsLocked(vseg.Range().Intersect(ar)) {
+		if !mm.canProtectVMALocked(vseg, vseg.Range().Intersect(ar), realPerms) {
 			return linuxerr.ENOMEM
 		}
 		vseg = mm.vmas.Isolate(vseg, ar)
@@ -810,6 +809,8 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 			}
 			pseg = pseg.NextSegment()
 		}
+
+		vseg = mm.vmas.MergePrev(vseg)
 
 		// Continue to the next vma.
 		if ar.End <= vseg.End() {
