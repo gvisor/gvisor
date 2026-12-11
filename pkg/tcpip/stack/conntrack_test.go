@@ -503,15 +503,54 @@ func ctRun(t *testing.T, ct *ConnTrack, segments []ctSegment) *conn {
 }
 
 func TestConnTrackFirstReplyResetRetiresBothTuples(t *testing.T) {
-	ct := ConnTrack{clock: faketime.NewManualClock()}
-	ct.init()
-	cn := ctSend(t, &ct, ctHandshake[0])
-	refusal := ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, ack: 1001}
-	if got := ctSend(t, &ct, refusal); got != cn {
-		t.Fatal("refusal did not use the SYN's NAT binding")
-	}
-	if ct.connForTID(cn.original.tupleID) != nil || ct.connForTID(cn.reply.tupleID) != nil {
-		t.Error("the refused connection is still visible to new packets")
+	syn := ctPacket(ctHandshake[0])
+	defer syn.DecRef()
+	timeExceeded := NewPacketBuffer(PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv4MinimumSize + header.ICMPv4MinimumSize,
+		Payload:            syn.ToBuffer(),
+	})
+	defer timeExceeded.DecRef()
+	timeExceeded.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	timeExceeded.TransportProtocolNumber = header.ICMPv4ProtocolNumber
+	header.ICMPv4(timeExceeded.TransportHeader().Push(header.ICMPv4MinimumSize)).SetType(header.ICMPv4TimeExceeded)
+	ip := header.IPv4(timeExceeded.NetworkHeader().Push(header.IPv4MinimumSize))
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(timeExceeded.Size()),
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr:     syn.Network().DestinationAddress(),
+		DstAddr:     syn.Network().SourceAddress(),
+	})
+	invalid := ctPacket(ctSegment{flags: header.TCPFlagSyn | header.TCPFlagRst | header.TCPFlagAck, ack: 1001})
+	defer invalid.DecRef()
+
+	for _, tc := range []struct {
+		name        string
+		intervening *PacketBuffer
+	}{
+		{"immediate refusal", nil},
+		{"after ICMP time exceeded quoting the SYN", timeExceeded},
+		{"after invalid TCP flags", invalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := ConnTrack{clock: faketime.NewManualClock()}
+			ct.init()
+			cn := ctSend(t, &ct, ctHandshake[0])
+			if tc.intervening != nil {
+				if got := ct.getConnAndUpdate(tc.intervening, true /* skipChecksumValidation */); got != &cn.reply {
+					t.Fatal("intervening packet did not match the SYN's reply tuple")
+				}
+				if got := ctSend(t, &ct, ctHandshake[0]); got != cn {
+					t.Fatal("retransmitted SYN did not use the original binding")
+				}
+			}
+			refusal := ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, ack: 1001}
+			if got := ctSend(t, &ct, refusal); got != cn {
+				t.Fatal("refusal did not use the SYN's NAT binding")
+			}
+			if ct.connForTID(cn.original.tupleID) != nil || ct.connForTID(cn.reply.tupleID) != nil {
+				t.Error("the refused connection is still visible to new packets")
+			}
+		})
 	}
 }
 

@@ -264,7 +264,6 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 
 	// Mark the connection as having been used recently so it isn't reaped.
 	cn.lastUsed = cn.ct.clock.NowMonotonic()
-	firstReply := reply && !cn.replySeen
 	if reply {
 		cn.replySeen = true
 	}
@@ -284,7 +283,9 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	}
 
 	if reply {
-		if cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size()) == tcpconntrack.ResultReset && firstReply {
+		oldState := cn.tcb.State()
+		newState := cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
+		if oldState == tcpconntrack.ResultConnecting && newState == tcpconntrack.ResultReset {
 			// A refusal uses this binding for the RST itself, but neither
 			// direction may reuse it for subsequent packets.
 			cn.dying = true
