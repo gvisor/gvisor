@@ -43,6 +43,51 @@ func TestDestroyNilStack(t *testing.T) {
 	s.Destroy()
 }
 
+func TestNewRouteGatewayRequiresPolicyPath(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family uint8
+		proto  tcpip.NetworkProtocolNumber
+		prefix string
+		gw     string
+		want   *syserr.Error
+	}{
+		{"IPv4", linux.AF_INET, ipv4.ProtocolNumber, "192.0.2.0/24", "192.0.2.1", syserr.ErrNetworkUnreachable},
+		{"IPv6", linux.AF_INET6, ipv6.ProtocolNumber, "2001:db8::/64", "2001:db8::1", syserr.ErrHostUnreachable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &netstack.Stack{Stack: stack.New(stack.Options{
+				NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+			})}
+			defer s.Stack.Destroy()
+			if err := s.Stack.CreateNIC(1, channel.New(4, 1500, "")); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+			s.Stack.AddRoute(tcpip.Route{
+				Destination: netip.MustParsePrefix(tc.prefix),
+				NIC:         1,
+				RouteAttrs:  tcpip.RouteAttrs{Table: 100},
+			})
+			add := func() *syserr.Error {
+				msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWROUTE, Flags: linux.NLM_F_CREATE})
+				msg.Put(&linux.RouteMessage{Family: tc.family, Table: linux.RT_TABLE_MAIN, Type: linux.RTN_UNICAST})
+				msg.PutAttr(linux.RTA_GATEWAY, primitive.AsByteSlice(netip.MustParseAddr(tc.gw).AsSlice()))
+				return s.NewRoute(context.Background(), msg)
+			}
+			if err := add(); err != tc.want {
+				t.Fatalf("NewRoute without a rule = %v, want %v", err, tc.want)
+			}
+			rule := stack.PolicyRule{Priority: 10, Action: stack.RuleActionToTable, Table: 100, SuppressPrefixLen: -1}
+			if err := s.Stack.AddRule(tc.proto, rule, stack.RuleInsert{}); err != nil {
+				t.Fatalf("AddRule: %v", err)
+			}
+			if err := add(); err != nil {
+				t.Fatalf("NewRoute with a rule: %v", err)
+			}
+		})
+	}
+}
+
 func TestRouteSourceAttributeLength(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

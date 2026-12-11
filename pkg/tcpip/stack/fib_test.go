@@ -101,6 +101,46 @@ func TestFindRouteUsesTheTableMainWithTheDefaultRules(t *testing.T) {
 	}
 }
 
+func TestGatewayPolicyLookup(t *testing.T) {
+	const table = 100
+	gateway := fibAddr(192, 0, 2, 1)
+	link := tcpip.Route{
+		Destination: fibSubnet(t, 192, 0, 2, 0, 24),
+		NIC:         fibWG0,
+		RouteAttrs:  tcpip.RouteAttrs{Table: table},
+	}
+	s := newFibStack(t)
+	s.AddRoute(link)
+	via := tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: gateway}
+	if id, err := s.LookupGateway(&via); err == nil {
+		t.Fatalf("gateway in unreferenced table resolved to NIC %d", id)
+	}
+	via.Table = table
+	if id, err := s.LookupGateway(&via); err != nil || id != fibWG0 {
+		t.Fatalf("gateway in target table = (%d, %v), want (%d, nil)", id, err, fibWG0)
+	}
+
+	rule := stack.PolicyRule{Priority: 50, Action: stack.RuleActionToTable, Table: table, SuppressPrefixLen: -1}
+	if err := s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	via.Table = tcpip.RouteTableMain
+	if id, err := s.LookupGateway(&via); err != nil || id != fibWG0 {
+		t.Fatalf("gateway through rule = (%d, %v), want (%d, nil)", id, err, fibWG0)
+	}
+	via.NIC = fibEth0
+	if id, err := s.LookupGateway(&via); err == nil {
+		t.Fatalf("gateway on wrong device resolved to NIC %d", id)
+	}
+	via.NIC = 0
+	link.ScopeSet = true
+	link.Scope = 0
+	s.SetRouteTable([]tcpip.Route{link})
+	if id, err := s.LookupGateway(&via); err == nil {
+		t.Fatalf("gateway through universe-scope route resolved to NIC %d", id)
+	}
+}
+
 func TestRouteTypesEndTheLookupWithTheirError(t *testing.T) {
 	for _, tc := range []struct {
 		name string

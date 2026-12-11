@@ -16,9 +16,7 @@ package netstack
 
 import (
 	"errors"
-	"maps"
 	"net/netip"
-	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -366,7 +364,7 @@ func (s *Stack) NewRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error 
 	}
 	route := req.route
 	if route.RouteType() == tcpip.RouteTypeUnicast {
-		if err := s.checkGateway(msg, &route); err != nil {
+		if err := s.checkGateway(&route); err != nil {
 			return err
 		}
 		if route.NIC == 0 {
@@ -398,53 +396,18 @@ func (s *Stack) NewRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error 
 	return nil
 }
 
-// checkGateway validates the gateway of route against the target table
-// first and all tables second, as fib_check_nh() does.
-func (s *Stack) checkGateway(msg *nlmsg.Message, route *tcpip.Route) *syserr.Error {
-	var rtMsg linux.RouteMessage
-	if _, ok := msg.GetData(&rtMsg); !ok {
-		return syserr.ErrInvalidArgument
-	}
+// checkGateway fills in the output interface for a reachable next hop.
+func (s *Stack) checkGateway(route *tcpip.Route) *syserr.Error {
 	gw := route.Gateway
-	if !gw.IsValid() || gw.IsUnspecified() || header.IsV6LinkLocalUnicastAddress(gw) || rtMsg.Flags&linux.RTNH_F_ONLINK != 0 {
+	if !gw.IsValid() || gw.IsUnspecified() || header.IsV6LinkLocalUnicastAddress(gw) || route.Flags&linux.RTNH_F_ONLINK != 0 {
 		return nil
 	}
-	// fib_check_nh() searches the table of the route first and every table
-	// second. A non-unicast route such as a blackhole rejects the gateway.
-	routes := s.Stack.GetRouteTable()
-	for _, ownTable := range []bool{true, false} {
-		for _, rt := range routes {
-			if ownTable && rt.TableID() != route.TableID() {
-				continue
-			}
-			if (rt.Gateway.IsValid() && !rt.Gateway.IsUnspecified()) || !rt.Destination.Contains(gw) {
-				continue
-			}
-			if rt.RouteType() != tcpip.RouteTypeUnicast {
-				return syserr.ErrInvalidArgument
-			}
-			if route.NIC == 0 || rt.NIC == route.NIC {
-				route.NIC = rt.NIC
-				return nil
-			}
-		}
+	id, err := s.Stack.LookupGateway(route)
+	if err != nil {
+		return syserr.TranslateNetstackError(err)
 	}
-	nics := s.Stack.NICInfo()
-	for _, id := range slices.Sorted(maps.Keys(nics)) {
-		if route.NIC != 0 && id != route.NIC {
-			continue
-		}
-		for _, a := range nics[id].ProtocolAddresses {
-			if subnet := a.AddressWithPrefix.Masked(); subnet.Contains(gw) {
-				route.NIC = id
-				return nil
-			}
-		}
-	}
-	if rtMsg.Family == linux.AF_INET6 {
-		return syserr.ErrHostUnreachable
-	}
-	return syserr.ErrNetworkUnreachable
+	route.NIC = id
+	return nil
 }
 
 // RouteFlow holds the RTM_GETROUTE fields that select a route in LookupRoute.
