@@ -187,7 +187,8 @@ TEST_P(NetlinkTest, GetReceiveTimeout) {
 
 INSTANTIATE_TEST_SUITE_P(ProtocolTest, NetlinkTest,
                          ::testing::Values(NETLINK_ROUTE,
-                                           NETLINK_KOBJECT_UEVENT));
+                                           NETLINK_KOBJECT_UEVENT,
+                                           NETLINK_GENERIC));
 
 }  // namespace
 
