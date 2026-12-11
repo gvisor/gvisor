@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
@@ -757,6 +758,17 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 
 	if isRuleMessage(hdr.Type) && hdr.Flags&linux.NLM_F_REQUEST != 0 {
 		return p.processRule(ctx, s, msg, ms)
+	}
+
+	if hdr.Flags&linux.NLM_F_REQUEST != 0 {
+		switch hdr.Type {
+		case linux.RTM_NEWNEIGH, linux.RTM_DELNEIGH, linux.RTM_GETNEIGH:
+			ns, ok := s.Stack().(*netstack.Stack)
+			if !ok {
+				return syserr.ErrNotSupported
+			}
+			return processProxyNeighbor(ns.Stack, msg, ms)
+		}
 	}
 
 	if typeKind(hdr.Type) == kindGet && hdr.Flags&(linux.NLM_F_DUMP|linux.NLM_F_ROOT) != 0 {

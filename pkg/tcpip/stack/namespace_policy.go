@@ -15,6 +15,7 @@
 package stack
 
 import (
+	"maps"
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -28,6 +29,7 @@ type NamespacePolicy struct {
 	rules                     fibRules
 	routes                    []tcpip.Route
 	allDevices, defaultDevice ipv4DeviceConfig
+	proxyARP                  proxyARPTable
 }
 
 // SaveNamespacePolicy captures namespace settings independent of NIC state.
@@ -35,6 +37,7 @@ func (s *Stack) SaveNamespacePolicy() *NamespacePolicy {
 	p := &NamespacePolicy{}
 	s.mu.RLock()
 	p.allDevices, p.defaultDevice = s.ipv4AllDevices, s.ipv4DefaultDevice
+	p.proxyARP = maps.Clone(s.proxyARP)
 	s.mu.RUnlock()
 	s.routeMu.RLock()
 	p.rules.rules4 = slices.Clone(s.fibRules.rules4)
@@ -56,6 +59,7 @@ func (s *Stack) SaveNamespacePolicy() *NamespacePolicy {
 func (s *Stack) RestoreNamespacePolicy(p *NamespacePolicy) tcpip.Error {
 	s.mu.Lock()
 	s.ipv4AllDevices, s.ipv4DefaultDevice = p.allDevices, p.defaultDevice
+	s.proxyARP = maps.Clone(p.proxyARP)
 	s.reversePathConfigured.Store(p.allDevices[IPv4RPFilter] != 0 || p.defaultDevice[IPv4RPFilter] != 0)
 	s.mu.Unlock()
 	s.routeMu.Lock()

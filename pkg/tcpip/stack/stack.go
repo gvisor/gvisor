@@ -103,6 +103,9 @@ type Stack struct {
 	ipv4AllDevices ipv4DeviceConfig
 	// +checklocks:mu
 	ipv4DefaultDevice ipv4DeviceConfig
+	// Unbound proxy neighbors apply to every NIC.
+	// +checklocks:mu
+	proxyARP proxyARPTable
 
 	reversePathConfigured atomicbitops.Bool
 
@@ -1217,14 +1220,15 @@ func (s *Stack) EnableNIC(id tcpip.NICID) tcpip.Error {
 // DisableNIC also brings the NIC administratively down, so
 // EnableAllNonLoopbackNICs leaves it disabled.
 func (s *Stack) DisableNIC(id tcpip.NICID) tcpip.Error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	nic, ok := s.nics[id]
 	if !ok {
 		return &tcpip.ErrUnknownNICID{}
 	}
 
+	nic.proxyARP = nil
 	return nic.setAdminState(false /* up */, false /* paused */)
 }
 

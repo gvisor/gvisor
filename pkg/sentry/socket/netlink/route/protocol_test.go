@@ -16,7 +16,9 @@ package route
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
+	"net/netip"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -24,7 +26,11 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 func TestTypeKind(t *testing.T) {
@@ -731,5 +737,83 @@ func TestDumpFamily(t *testing.T) {
 				t.Errorf("dumpFamily() = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestProxyNeighborMessages(t *testing.T) {
+	st := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	defer st.Destroy()
+	for _, id := range []tcpip.NICID{1, 2} {
+		if err := st.CreateNIC(id, channel.New(1, 1500, "")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.SetNICForwarding(1, ipv4.ProtocolNumber, true); err != nil {
+		t.Fatal(err)
+	}
+	st.AddRoute(tcpip.Route{Destination: netip.MustParsePrefix("192.0.2.0/24"), NIC: 2})
+	sender := netip.MustParseAddr("10.0.0.2")
+	target := netip.MustParseAddr("192.0.2.9")
+	request := func(typ, flags uint16, index uint32, dst []byte) *nlmsg.Message {
+		msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: typ, Flags: linux.NLM_F_REQUEST | flags})
+		h := [12]byte{0: linux.AF_INET, 10: 8}
+		binary.NativeEndian.PutUint32(h[4:], index)
+		msg.Put(primitive.AsByteSlice(h[:]))
+		if dst != nil {
+			msg.PutAttr(1, primitive.AsByteSlice(dst))
+		}
+		return msg
+	}
+	ms := nlmsg.NewMessageSet(17, 42)
+	if err := processProxyNeighbor(st, request(linux.RTM_NEWNEIGH, 0, 1, target.AsSlice()[:3]), ms); err != syserr.ErrInvalidArgument {
+		t.Errorf("short NDA_DST: %v, want EINVAL", err)
+	}
+	if err := processProxyNeighbor(st, request(linux.RTM_NEWNEIGH, 0, 3, target.AsSlice()), ms); err != syserr.ErrUnknownNICID {
+		t.Errorf("unknown interface: %v, want ENODEV", err)
+	}
+	if st.ProxyARPReply(1, sender, target) {
+		t.Fatal("answered before publication")
+	}
+	for range 2 {
+		if err := processProxyNeighbor(st, request(linux.RTM_NEWNEIGH, linux.NLM_F_CREATE|linux.NLM_F_EXCL, 1, target.AsSlice()), ms); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+	}
+	if !st.ProxyARPReply(1, sender, target) {
+		t.Error("did not answer after publication")
+	}
+	for _, dump := range []bool{false, true} {
+		replies := nlmsg.NewMessageSet(17, 42)
+		get := request(linux.RTM_GETNEIGH, 0, 1, target.AsSlice())
+		if dump {
+			get = request(linux.RTM_GETNEIGH, linux.NLM_F_DUMP, 0, nil)
+			get.PutAttr(8, primitive.AllocateUint32(1))
+		}
+		if err := processProxyNeighbor(st, get, replies); err != nil {
+			t.Fatalf("get dump=%t: %v", dump, err)
+		}
+		if replies.Multi != dump || len(replies.Messages) != 1 {
+			t.Fatalf("dump=%t: multi=%t, messages=%d, want one reply", dump, replies.Multi, len(replies.Messages))
+		}
+		m := replies.Messages[0]
+		b := m.Buffer()[linux.NetlinkMessageHeaderSize:]
+		if m.Header().Type != linux.RTM_NEWNEIGH || len(b) < 12 || b[0] != linux.AF_INET || binary.NativeEndian.Uint32(b[4:]) != 1 || b[10] != 8 || b[11] != linux.RTN_UNICAST {
+			t.Fatalf("bad proxy reply: %+v %x", m.Header(), b)
+		}
+		attrs, ok := nlmsg.AttrsView(b[12:]).Parse()
+		if !ok || !bytes.Equal(attrs[1], target.AsSlice()) {
+			t.Errorf("NDA_DST = %x, want %s", attrs[1], target)
+		}
+	}
+	if err := processProxyNeighbor(st, request(linux.RTM_DELNEIGH, 0, 1, target.AsSlice()), ms); err != nil {
+		t.Fatal(err)
+	}
+	if st.ProxyARPReply(1, sender, target) {
+		t.Error("answered after deletion")
+	}
+	for _, typ := range []uint16{linux.RTM_GETNEIGH, linux.RTM_DELNEIGH} {
+		if err := processProxyNeighbor(st, request(typ, 0, 1, target.AsSlice()), ms); err != syserr.ErrNoSuchFile {
+			t.Errorf("type %d after deletion: %v, want ENOENT", typ, err)
+		}
 	}
 }

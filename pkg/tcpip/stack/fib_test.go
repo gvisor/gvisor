@@ -572,6 +572,62 @@ func TestSourceAddressOfARouteWithoutAddressIsStable(t *testing.T) {
 	}
 }
 
+func TestPublishedProxyARP(t *testing.T) {
+	s := newFibStack(t)
+	sender := fibAddr(10, 9, 0, 8)
+	target := fibAddr(192, 0, 2, 9)
+	publish := func(id tcpip.NICID, addr netip.Addr) {
+		t.Helper()
+		if err := s.AddProxyARPEntry(stack.ProxyARPEntry{NIC: id, Address: addr}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(reason string, addr netip.Addr, want bool) {
+		t.Helper()
+		if got := s.ProxyARPReply(fibWG0, sender, addr); got != want {
+			t.Errorf("%s: ProxyARPReply(%s) = %t, want %t", reason, addr, got, want)
+		}
+	}
+	publish(fibEth0, target)
+	if _, err := s.SetNICForwarding(fibWG0, ipv4.ProtocolNumber, true); err != nil {
+		t.Fatal(err)
+	}
+	check("published only on another interface", target, false)
+	publish(fibWG0, target)
+	check("published without automatic proxy ARP", target, true)
+	check("unpublished address", fibAddr(192, 0, 2, 10), false)
+	if _, err := s.SetNICForwarding(fibWG0, ipv4.ProtocolNumber, false); err != nil {
+		t.Fatal(err)
+	}
+	check("forwarding disabled", target, false)
+	if _, err := s.SetNICForwarding(fibWG0, ipv4.ProtocolNumber, true); err != nil {
+		t.Fatal(err)
+	}
+	same := fibAddr(10, 9, 0, 9)
+	s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(same, 32), NIC: fibWG0})
+	publish(fibWG0, same)
+	check("same interface", same, false)
+	reject := fibAddr(192, 0, 2, 11)
+	s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(reject, 32), RouteAttrs: tcpip.RouteAttrs{Type: tcpip.RouteTypeBlackhole}})
+	publish(fibWG0, reject)
+	check("blackhole", reject, false)
+	if err := s.RemoveProxyARPEntry(fibWG0, target); err != nil {
+		t.Fatal(err)
+	}
+	check("unpublished", target, false)
+	publish(fibWG0, target)
+	if err := s.DisableNIC(fibWG0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableNIC(fibWG0); err != nil {
+		t.Fatal(err)
+	}
+	check("link cycled", target, false)
+	if entries := s.ProxyARPEntries(fibWG0, 0); len(entries) != 0 {
+		t.Errorf("down/up retained proxy neighbors: %+v", entries)
+	}
+}
+
 // TestProxyARPSkipsProbesMulticastAndLoopback checks the requests that
 // arp_process() of Linux never answers for another host: a duplicate address
 // probe from 0.0.0.0, and a request for a multicast or loopback address.
@@ -897,7 +953,17 @@ func TestRestoreNamespacePolicyDoesNotReattachRoutesToReusedNICID(t *testing.T) 
 	if err := s.SetIPv4DeviceSetting("default", stack.IPv4RPFilter, 1); err != nil {
 		t.Fatal(err)
 	}
+	global := stack.ProxyARPEntry{Address: fibAddr(198, 51, 100, 8)}
+	if err := s.AddProxyARPEntry(global); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddProxyARPEntry(stack.ProxyARPEntry{NIC: fibWG0, Address: dst}); err != nil {
+		t.Fatal(err)
+	}
 	snapshot := s.SaveNamespacePolicy()
+	if err := s.RemoveProxyARPEntry(0, global.Address); err != nil {
+		t.Fatal(err)
+	}
 	restored := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
 	t.Cleanup(restored.Destroy)
 	if err := restored.RestoreNamespacePolicy(snapshot); err != nil {
@@ -905,6 +971,9 @@ func TestRestoreNamespacePolicyDoesNotReattachRoutesToReusedNICID(t *testing.T) 
 	}
 	if err := restored.CreateNICWithOptions(fibWG0, channel.New(0, 1500, ""), stack.NICOptions{Name: "replacement"}); err != nil {
 		t.Fatal(err)
+	}
+	if entries := restored.ProxyARPEntries(0, 0); len(entries) != 1 || entries[0] != global {
+		t.Errorf("restored proxy neighbors = %+v, want only %+v", entries, global)
 	}
 	if got, err := restored.IPv4DeviceSetting("replacement", stack.IPv4RPFilter); err != nil || got != 1 {
 		t.Errorf("replacement rp_filter = (%d, %v), want the namespace default 1", got, err)
