@@ -488,8 +488,24 @@ TEST_P(ConntrackDNATTest, ExistingBindingSurvivesRulesetRemoval) {
 
   ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, translated, 'a'));
   ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, translated, 'b'));
-  ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, kTable, 16));
-  ExpectDatagram(src, translated, 'c');
+  // Linux unregisters the NAT hook when the last NAT chain goes away.
+  constexpr char kOtherTable[] = "ctnetlink_other";
+  ASSERT_NO_FATAL_FAILURE(
+      AddDefaultTable({.fd = fd, .table_name = kOtherTable, .seq = 16}));
+  ASSERT_NO_FATAL_FAILURE(AddDefaultBaseChain(
+      {.fd = fd,
+       .table_name = kOtherTable,
+       .chain_name = kChain,
+       .seq = 19,
+       .chain_type = "nat",
+       .hook_num = NF_INET_LOCAL_OUT,
+       .hook_priority = static_cast<uint32_t>(NF_IP_PRI_NAT_DST + 1)}));
+  ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, kTable, 22));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, translated, 'c'));
+  ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, kOtherTable, 25));
+  if (IsRunningOnGvisor()) {
+    ExpectDatagram(src, translated, 'd');
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(LegacyModes, ConntrackDNATTest,
