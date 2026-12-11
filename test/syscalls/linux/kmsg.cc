@@ -21,7 +21,6 @@
 #include <unistd.h>
 
 #include <string>
-#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -49,14 +48,6 @@ constexpr int kClear = 5;
 constexpr int kSizeUnread = 9;
 constexpr int kSizeBuffer = 10;
 
-// Native runs may use a kernel with a shared log and no exposed /dev/kmsg.
-bool NativeDeviceUnavailable(const PosixErrorOr<FileDescriptor>& fd) {
-  return !IsRunningOnGvisor() && !fd.ok() &&
-         (fd.error().errno_value() == ENOENT ||
-          fd.error().errno_value() == EACCES ||
-          fd.error().errno_value() == EPERM);
-}
-
 PosixErrorOr<std::string> ReadMarker(int fd, const std::string& marker) {
   for (int i = 0; i < 1024; ++i) {
     char line[8192];
@@ -75,12 +66,10 @@ PosixErrorOr<std::string> ReadMarker(int fd, const std::string& marker) {
 class KmsgTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    auto reader = Open(kDevice, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    SKIP_IF(NativeDeviceUnavailable(reader));
-    reader_ = ASSERT_NO_ERRNO_AND_VALUE(std::move(reader));
-    auto writer = Open(kDevice, O_WRONLY | O_CLOEXEC);
-    SKIP_IF(NativeDeviceUnavailable(writer));
-    writer_ = ASSERT_NO_ERRNO_AND_VALUE(std::move(writer));
+    SKIP_IF(!IsRunningOnGvisor());
+    reader_ = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(kDevice, O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    writer_ = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevice, O_WRONLY | O_CLOEXEC));
   }
 
   FileDescriptor reader_;
@@ -124,19 +113,14 @@ TEST_F(KmsgTest, RejectsInvalidSeeksAndSmallReadBuffer) {
   EXPECT_THAT(lseek(reader_.get(), 1, SEEK_SET), SyscallFailsWithErrno(ESPIPE));
   EXPECT_THAT(lseek(reader_.get(), 0, SEEK_CUR), SyscallFailsWithErrno(EINVAL));
   char byte;
-  if (IsRunningOnGvisor()) {
-    EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
-  }
+  EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
   ASSERT_THAT(write(writer_.get(), "kmsg short read\n", 16),
               SyscallSucceedsWithValue(16));
   EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EINVAL));
-  if (IsRunningOnGvisor()) {
-    EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
-  }
+  EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
 }
 
 TEST_F(KmsgTest, PositionedIOUsesTheOpenCursorRegardlessOfOffset) {
-  SKIP_IF(!IsRunningOnGvisor());
   ASSERT_THAT(lseek(writer_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   constexpr char marker[] = "gvisor-kmsg-positioned";
@@ -151,7 +135,6 @@ TEST_F(KmsgTest, PositionedIOUsesTheOpenCursorRegardlessOfOffset) {
 }
 
 TEST_F(KmsgTest, EscapedRecordFitsTheLinuxReadBuffer) {
-  SKIP_IF(!IsRunningOnGvisor());
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   const std::string payload =
       "gvisor-kmsg-escape-limit:" + std::string(990, '\\');
@@ -166,7 +149,6 @@ TEST_F(KmsgTest, EscapedRecordFitsTheLinuxReadBuffer) {
 
 TEST_F(KmsgTest, SyslogSnapshotContainsDeviceWrites) {
   const long size = syscall(SYS_syslog, kSizeBuffer, nullptr, 0);
-  SKIP_IF(!IsRunningOnGvisor() && size == -1 && errno == EPERM);
   ASSERT_THAT(size, SyscallSucceeds());
   const std::string marker = "gvisor-kmsg-snapshot-" + std::to_string(getpid());
   const std::string payload = "<2>" + marker + "\n" + marker + "-second";
@@ -181,8 +163,6 @@ TEST_F(KmsgTest, SyslogSnapshotContainsDeviceWrites) {
 }
 
 TEST_F(KmsgTest, ReadClearDoesNotConsumeAnOpenDeviceCursor) {
-  // A destructive syslog action must not clear the native test host's log.
-  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   constexpr char marker[] = "gvisor-kmsg-retained-after-clear";
@@ -204,7 +184,6 @@ class SyslogCopyFaultTest : public KmsgTest,
                             public ::testing::WithParamInterface<int> {};
 
 TEST_P(SyslogCopyFaultTest, StopsAtTheFaultingRecord) {
-  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -269,7 +248,6 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 TEST_F(KmsgTest, OffDeniesNewOpensAndSuppressesExistingWrites) {
-  SKIP_IF(!IsRunningOnGvisor());
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   ASSERT_NO_ERRNO(SetContents(kDevkmsgMode, "off\n"));
   const FileDescriptor mode = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevkmsgMode, O_WRONLY));
@@ -284,8 +262,6 @@ TEST_F(KmsgTest, OffDeniesNewOpensAndSuppressesExistingWrites) {
 }
 
 TEST_F(KmsgTest, OverrunReportsEpipeOnceAndContinuesAtOldestRecord) {
-  // Flooding the ring would disturb the native host.
-  SKIP_IF(!IsRunningOnGvisor());
   ASSERT_NO_ERRNO(SetContents(kDevkmsgMode, "on\n"));
   const long size = syscall(SYS_syslog, kSizeBuffer, nullptr, 0);
   ASSERT_THAT(size, SyscallSucceeds());
@@ -308,8 +284,6 @@ TEST_F(KmsgTest, OverrunReportsEpipeOnceAndContinuesAtOldestRecord) {
 }
 
 TEST_F(KmsgTest, PrintkSetsDefaultMessagePriority) {
-  // Changing printk would affect the native host's global kernel settings.
-  SKIP_IF(!IsRunningOnGvisor());
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   ASSERT_NO_ERRNO(SetContents(kPrintk, "7 3\n"));
   const FileDescriptor fd =
@@ -325,7 +299,6 @@ TEST_F(KmsgTest, PrintkSetsDefaultMessagePriority) {
 }
 
 TEST_F(KmsgTest, SysctlWritesRecheckCurrentEffectiveUID) {
-  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
   const FileDescriptor printk =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kPrintk, O_WRONLY));
@@ -343,7 +316,6 @@ TEST_F(KmsgTest, SysctlWritesRecheckCurrentEffectiveUID) {
 }
 
 TEST_F(KmsgTest, DmesgRestrictionChecksOpenerAndSyscallCredentials) {
-  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   ASSERT_NO_ERRNO(SetContents(kDmesgRestrict, "1\n"));
   const FileDescriptor dmesg =
