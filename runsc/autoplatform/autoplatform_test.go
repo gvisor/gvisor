@@ -51,14 +51,13 @@ func TestChoosePlatform(t *testing.T) {
 		want       string
 		wantDevice string
 	}{
-		{name: "bare metal prefers kvm", available: all, want: "kvm", wantDevice: "/dev/kvm"},
-		{name: "no kvm device uses systrap", available: []string{"systrap"}, want: "systrap"},
-		{name: "vm skips kvm", env: hostEnv{inVM: true}, available: all, want: "systrap"},
-		{name: "gpu skips kvm", env: hostEnv{hasNvidiaGPU: true}, available: all, want: "systrap"},
+		{name: "no kvm device uses systrap", env: hostEnv{pageSize: 4 << 10}, available: []string{"systrap"}, want: "systrap"},
+		{name: "vm skips kvm", env: hostEnv{pageSize: 4 << 10, inVM: true}, available: all, want: "systrap"},
+		{name: "gpu skips kvm", env: hostEnv{pageSize: 4 << 10, hasNvidiaGPU: true}, available: all, want: "systrap"},
 		{name: "4k pages use kvm", env: hostEnv{pageSize: 4 << 10}, available: all, want: "kvm", wantDevice: "/dev/kvm"},
 		{name: "16k pages skip kvm", env: hostEnv{pageSize: 16 << 10}, available: all, want: "systrap"},
 		{name: "64k pages use kvm only on arm64", env: hostEnv{pageSize: 64 << 10}, available: all, want: want64K, wantDevice: want64KDevice},
-		{name: "nothing available", available: nil, want: ""},
+		{name: "nothing available", env: hostEnv{pageSize: 4 << 10}, available: nil, want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, device, skipped := choosePlatform(tc.env, devices(nil), fakeProbe(tc.available...))
@@ -87,7 +86,7 @@ func TestChoosePlatformDevicePath(t *testing.T) {
 				probed = append(probed, p.device)
 				return fakeProbe(tc.available...)(p)
 			}
-			got, device, skipped := choosePlatform(hostEnv{}, devices(tc.devices), probe)
+			got, device, skipped := choosePlatform(hostEnv{pageSize: 4 << 10}, devices(tc.devices), probe)
 			if got != tc.want || device != tc.wantDevice {
 				t.Errorf("choosePlatform() with devices %v = %q, %q (skipped: %v), want %q, %q", tc.devices, got, device, skipped, tc.want, tc.wantDevice)
 			}
@@ -99,7 +98,7 @@ func TestChoosePlatformDevicePath(t *testing.T) {
 }
 
 func TestChoosePlatformReportsSkipped(t *testing.T) {
-	env := hostEnv{inVM: true}
+	env := hostEnv{pageSize: 4 << 10, inVM: true}
 	got, _, skipped := choosePlatform(env, devices(nil), fakeProbe())
 	if got != "" {
 		t.Fatalf("choosePlatform(%v) = %q, want none", env, got)

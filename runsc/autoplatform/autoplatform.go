@@ -45,7 +45,7 @@ type hostEnv struct {
 
 // String implements fmt.Stringer.
 func (e hostEnv) String() string {
-	return fmt.Sprintf("in VM: %t, NVIDIA GPU: %t", e.inVM, e.hasNvidiaGPU)
+	return fmt.Sprintf("in VM: %t, NVIDIA GPU: %t, page size: %d", e.inVM, e.hasNvidiaGPU, e.pageSize)
 }
 
 // autoPlatform is a platform that --platform=auto may choose. autoPlatforms
@@ -126,13 +126,11 @@ func choosePlatform(env hostEnv, deviceFor deviceFunc, probe probeFunc) (name, d
 			err = errors.New("inside a VM")
 		case p.skipForNvidiaGPU && env.hasNvidiaGPU:
 			err = errors.New("NVIDIA GPU workload")
-		default:
-			if p.checkHostPageSize != nil && env.pageSize != 0 {
-				err = p.checkHostPageSize(env.pageSize)
-			}
-			if err == nil {
-				err = probe(p)
-			}
+		case p.checkHostPageSize != nil:
+			err = p.checkHostPageSize(env.pageSize)
+		}
+		if err == nil {
+			err = probe(p)
 		}
 		if err != nil {
 			skipped = append(skipped, fmt.Sprintf("%s: %v", p.name, err))
