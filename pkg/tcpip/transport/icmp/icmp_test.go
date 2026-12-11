@@ -87,6 +87,37 @@ func writePayload(buf []byte) {
 	}
 }
 
+func TestBindEchoIDWithAllPortsReserved(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4},
+	})
+	defer s.Destroy()
+	if err := s.SetReservedPorts("0-65535"); err != nil {
+		t.Fatal(err)
+	}
+
+	var first uint16
+	for i := range 2 {
+		ep, err := s.NewEndpoint(icmp.ProtocolNumber4, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ep.Close()
+		if err := ep.Bind(tcpip.FullAddress{}); err != nil {
+			t.Fatalf("Bind endpoint %d: %s", i, err)
+		}
+		addr, err := ep.GetLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if addr.Port == 0 || addr.Port == first {
+			t.Fatalf("endpoint %d got echo ID %d, want a distinct nonzero ID", i, addr.Port)
+		}
+		first = addr.Port
+	}
+}
+
 // TestWriteUnboundWithBindToDevice exercises writing to an unbound ICMP socket
 // when SO_BINDTODEVICE is set to the non-default NIC for that subnet.
 //

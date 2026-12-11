@@ -279,6 +279,11 @@ func (pm *PortManager) PickEphemeralPort(rng rand.RNG, testPort PortTester) (por
 	return pickEphemeralPort(rng.Uint32(), firstEphemeral, numEphemeral, testPort)
 }
 
+func PickICMPEchoID(rng rand.RNG, testID PortTester) (uint16, tcpip.Error) {
+	offset := rng.Uint32() % math.MaxUint16
+	return pickEphemeralPort(offset, 1, math.MaxUint16, testID)
+}
+
 // pickEphemeralPort starts at the offset specified from the FirstEphemeral port
 // and iterates over the number of ports specified by count and allows the
 // caller to decide whether a given port is suitable for its needs, and stopping
