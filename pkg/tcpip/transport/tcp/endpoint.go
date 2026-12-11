@@ -2947,7 +2947,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		return &tcpip.ErrAlreadyBound{}
 	}
 
-	e.BindAddr = addr.Addr
+	bindAddr := addr.Addr
 	addr, netProto, err := e.checkV4MappedLocked(addr, true /* bind */)
 	if err != nil {
 		return err
@@ -2974,7 +2974,6 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		if nic == 0 {
 			return &tcpip.ErrBadLocalAddress{}
 		}
-		e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, e.TransportEndpointInfo.ID.Local.Port())
 	}
 
 	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
@@ -2987,8 +2986,7 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 		Dest:         netip.AddrPort{},
 	}
 	port, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, func(p uint16) (bool, tcpip.Error) {
-		id := e.TransportEndpointInfo.ID
-		id.Local = netip.AddrPortFrom(id.Local.Addr(), p)
+		id := stack.TransportEndpointID{Local: netip.AddrPortFrom(addr.Addr, p)}
 		// CheckRegisterTransportEndpoint should only return an error if there is a
 		// listening endpoint bound with the same id and portFlags and bindToDevice
 		// options.
@@ -3015,7 +3013,8 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.boundNICID = nic
 	e.isPortReserved = true
 	e.effectiveNetProtos = netProtos
-	e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(e.TransportEndpointInfo.ID.Local.Addr(), port)
+	e.BindAddr = bindAddr
+	e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, port)
 
 	// Mark endpoint as bound.
 	e.setEndpointState(StateBound)
