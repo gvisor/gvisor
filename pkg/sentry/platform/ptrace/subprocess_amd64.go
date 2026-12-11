@@ -251,22 +251,22 @@ func (t *thread) nativeFault(regs *arch.Registers, trap, info *linux.SignalInfo)
 		return platform.Fault{}, fmt.Errorf("unexpected amd64 ptrace fault handler trap: rip=%#x code=%d", regs.Rip, trap.Code)
 	}
 	const errorOffset = 192 // offsetof(ucontext, uc_mcontext.gregs[REG_ERR])
-	var words [32]byte // REG_ERR, REG_TRAPNO, REG_OLDMASK, REG_CR2
+	var words [32]byte      // REG_ERR, REG_TRAPNO, REG_OLDMASK, REG_CR2
 	if err := t.peekFaultFrame(uintptr(regs.Rdx)+errorOffset, words[:]); err != nil {
 		return platform.Fault{}, err
 	}
 	raw := arch.HardwareFault{
-		Address: hostarch.ByteOrder.Uint64(words[24:]),
+		Address:  hostarch.ByteOrder.Uint64(words[24:]),
 		Syndrome: hostarch.ByteOrder.Uint64(words[:8]),
-		Vector: hostarch.ByteOrder.Uint64(words[8:16]),
-		Valid: true,
+		Vector:   hostarch.ByteOrder.Uint64(words[8:16]),
+		Valid:    true,
 	}
 	fault := platform.Fault{Hardware: raw}
 	if raw.Vector == 14 && info.Signo == int32(linux.SIGSEGV) {
 		switch {
-		case raw.Syndrome & linux.X86_PF_INSTR != 0:
+		case raw.Syndrome&linux.X86_PF_INSTR != 0:
 			fault.Access = hostarch.Execute
-		case raw.Syndrome & linux.X86_PF_WRITE != 0:
+		case raw.Syndrome&linux.X86_PF_WRITE != 0:
 			fault.Access = hostarch.Write
 		default:
 			fault.Access = hostarch.Read
