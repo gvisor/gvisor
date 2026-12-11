@@ -267,10 +267,9 @@ func New(arch Arch) *Context64 {
 	switch arch {
 	case ARM64:
 		return &Context64{
-			State{
+			State: State{
 				fpState: fpu.NewState(),
 			},
-			[]fpu.State(nil),
 		}
 	}
 	panic(fmt.Sprintf("unknown architecture %v", arch))

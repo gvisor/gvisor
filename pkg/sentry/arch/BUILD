@@ -54,6 +54,7 @@ go_test(
         "//pkg/hostarch",
         "//pkg/sentry/arch/fpu",
         "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 

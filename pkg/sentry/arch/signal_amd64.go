@@ -86,9 +86,29 @@ type UContext64 struct {
 	Sigset   linux.SignalSet
 }
 
+// x86TrapPageFault is the trap number for a page fault (#PF) on x86.
+const x86TrapPageFault = 14
+
+// MissingInstructionTranslation identifies a hardware instruction-fetch
+// page fault for which the processor did not find a present translation.
+func (h HardwareFault) MissingInstructionTranslation() bool {
+	return h.Valid && h.Vector == x86TrapPageFault && h.Syndrome&(linux.X86_PF_INSTR|linux.X86_PF_PROT) == linux.X86_PF_INSTR
+}
+
+// SetFaultInfo implements Context.SetFaultInfo.
+func (c *Context64) SetFaultInfo(fault HardwareFault) {
+	if fault.Vector != x86TrapPageFault {
+		fault.Address = c.State.fault.Address
+	} else if fault.Address >= uint64(linux.TaskSize) {
+		// Linux forces PF_PROT for accesses to the kernel range before exposing the error code.
+		fault.Syndrome |= linux.X86_PF_PROT
+	}
+	c.State.fault = fault
+}
+
 // SignalSetup implements Context.SignalSetup. (Compare to Linux's
 // arch/x86/kernel/signal.c:__setup_rt_frame().)
-func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet, _ FaultInfo) error {
+func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet) error {
 	// "The 128-byte area beyond the location pointed to by %rsp is considered
 	// to be reserved and shall not be modified by signal or interrupt
 	// handlers. ... leaf functions may use this area for their entire stack
@@ -143,13 +163,9 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		uc.Flags |= _UC_FP_XSTATE
 	}
 
-	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err, Trapno, and Cr2
-	// based on the fault that caused the signal. For now, leave Err and
-	// Trapno unset and assume CR2 == info.Addr() for SIGSEGVs and
-	// SIGBUSes.
-	if linux.Signal(info.Signo) == linux.SIGSEGV || linux.Signal(info.Signo) == linux.SIGBUS {
-		uc.MContext.Cr2 = info.Addr()
-	}
+	uc.MContext.Cr2 = c.State.fault.Address
+	uc.MContext.Trapno = c.State.fault.Vector
+	uc.MContext.Err = c.State.fault.Syndrome
 
 	// "... the value (%rsp+8) is always a multiple of 16 (...) when
 	// control is transferred to the function entry point." - AMD64 ABI

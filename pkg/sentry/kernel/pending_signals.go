@@ -18,7 +18,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/bits"
-	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
 const (
@@ -77,21 +76,13 @@ type pendingSignal struct {
 
 	// If timer is not nil, it is the IntervalTimer which sent this signal.
 	timer *IntervalTimer
-
-	// fault describes the user memory fault that caused this signal to be
-	// queued, so that only this signal's frame reports it. The zero value
-	// means the signal was not caused by a fault. fault is set at enqueue
-	// time and travels with the queued signal: an intervening signal
-	// dequeued first carries no fault, and a signal that was already
-	// pending cannot inherit a later fault's description.
-	fault arch.FaultInfo
 }
 
 // enqueue enqueues the given signal. enqueue returns true on success and false
 // on failure (if the given signal's queue is full).
 //
 // Preconditions: info represents a valid signal.
-func (p *pendingSignals) enqueue(info *linux.SignalInfo, timer *IntervalTimer, fault arch.FaultInfo) bool {
+func (p *pendingSignals) enqueue(info *linux.SignalInfo, timer *IntervalTimer) bool {
 	sig := linux.Signal(info.Signo)
 	q := &p.signals[sig.Index()]
 	if sig.IsStandard() {
@@ -101,7 +92,7 @@ func (p *pendingSignals) enqueue(info *linux.SignalInfo, timer *IntervalTimer, f
 	} else if q.length >= rtSignalCap {
 		return false
 	}
-	q.pendingSignalList.PushBack(&pendingSignal{SignalInfo: info, timer: timer, fault: fault})
+	q.pendingSignalList.PushBack(&pendingSignal{SignalInfo: info, timer: timer})
 	q.length++
 	p.pendingSet.Store(p.pendingSet.RacyLoad() | uint64(linux.SignalSetOf(sig)))
 	return true
@@ -109,7 +100,7 @@ func (p *pendingSignals) enqueue(info *linux.SignalInfo, timer *IntervalTimer, f
 
 // dequeue dequeues and returns any pending signal not masked by mask. If no
 // unmasked signals are pending, dequeue returns nil.
-func (p *pendingSignals) dequeue(mask linux.SignalSet) *pendingSignal {
+func (p *pendingSignals) dequeue(mask linux.SignalSet) *linux.SignalInfo {
 	// "Real-time signals are delivered in a guaranteed order. Multiple
 	// real-time signals of the same type are delivered in the order they were
 	// sent. If different real-time signals are sent to a process, they are
@@ -153,7 +144,7 @@ func anyFatalPending(pendingSet uint64, mask linux.SignalSet, actions map[linux.
 	return false
 }
 
-func (p *pendingSignals) dequeueSpecific(sig linux.Signal) *pendingSignal {
+func (p *pendingSignals) dequeueSpecific(sig linux.Signal) *linux.SignalInfo {
 	q := &p.signals[sig.Index()]
 	ps := q.pendingSignalList.Front()
 	if ps == nil {
@@ -167,7 +158,7 @@ func (p *pendingSignals) dequeueSpecific(sig linux.Signal) *pendingSignal {
 	if ps.timer != nil {
 		ps.timer.updateDequeuedSignalLocked(ps.SignalInfo)
 	}
-	return ps
+	return ps.SignalInfo
 }
 
 // discardSpecific causes all pending signals with number sig to be discarded.

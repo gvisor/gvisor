@@ -19,7 +19,6 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -217,7 +216,7 @@ func TestSendSignalToInit(t *testing.T) {
 			}
 			timer := &IntervalTimer{}
 			task.tg.signalHandlers.mu.Lock()
-			err := task.sendSignalTimerLocked(info, false /* group */, tc.forced, timer, arch.FaultInfo{})
+			err := task.sendSignalTimerLocked(info, false /* group */, tc.forced, timer)
 			task.tg.signalHandlers.mu.Unlock()
 			if err != nil {
 				t.Fatalf("sendSignalTimerLocked: %v", err)

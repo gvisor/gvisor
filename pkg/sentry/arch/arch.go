@@ -63,28 +63,16 @@ func (a Arch) Platform() string {
 	}
 }
 
-// FaultInfo describes the user memory fault that caused a signal to be
-// queued, so that SignalSetup can report the fault in the signal frame
-// as Linux does. The zero value describes a signal that was not caused
-// by a fault.
-//
-// FaultInfo is bound to the exact queued signal it describes (see
-// kernel.pendingSignal): it must not be stored in task-wide state
-// consumed by any later signal.
+// HardwareFault is the architecture record captured for one exception stop.
+// On x86 Syndrome is the error code and Vector is the trap number. On
+// arm64 Syndrome is ESR and Address is the kernel's saved fault address.
 //
 // +stateify savable
-type FaultInfo struct {
-	// Access is the access type of the fault. A value describing no
-	// access means the signal was not caused by a fault.
-	Access hostarch.AccessType
-
-	// PermissionFault is true when the faulting page was present but the
-	// access was denied (a permission fault), and false when nothing was
-	// mapped there or the mapping had no permissions at all (a
-	// translation fault). On arm64 this selects the ESR DFSC; on Linux a
-	// PROT_NONE page reports a translation fault even though si_code is
-	// SEGV_ACCERR.
-	PermissionFault bool
+type HardwareFault struct {
+	Address  uint64
+	Syndrome uint64
+	Vector   uint64
+	Valid    bool
 }
 
 // contextInterface provides architecture-dependent information for a thread.
@@ -166,6 +154,10 @@ type contextInterface interface {
 	// frame if user code omits frame pointers.
 	FramePointer() uintptr
 
+	// SetFaultInfo records one rejected hardware exception,
+	// independently of signal delivery.
+	SetFaultInfo(fault HardwareFault)
+
 	// TLS returns the current TLS pointer.
 	TLS() uintptr
 
@@ -205,7 +197,7 @@ type contextInterface interface {
 	// sigset is the signal mask before entering the signal handler.
 	//
 	// featureSet is the application CPU feature set.
-	SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet, fault FaultInfo) error
+	SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet) error
 
 	// SignalRestore restores context after returning from a signal
 	// handler.

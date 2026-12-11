@@ -22,6 +22,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -40,11 +41,11 @@ type signalFrameFixture struct {
 
 func deliverSignalWithFPRegs(t *testing.T) *signalFrameFixture {
 	t.Helper()
-	return deliverFaultWithFPRegs(t, linux.SIGSEGV, FaultInfo{})
+	return deliverFaultWithFPRegs(t, linux.SIGSEGV, HardwareFault{})
 }
 
 // deliverFaultWithFPRegs delivers sig after a user fault described by fault.
-func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, fault FaultInfo) *signalFrameFixture {
+func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, fault HardwareFault) *signalFrameFixture {
 	t.Helper()
 	ctx := New(ARM64)
 	var fp FpsimdContext
@@ -61,16 +62,43 @@ func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, fault FaultInfo) *si
 	act := &linux.SigAction{Handler: 0x1000, Restorer: 0x2000}
 	info := &linux.SignalInfo{Signo: int32(sig), Code: 1}
 	info.SetAddr(0x7fff00001234)
-	if err := ctx.SignalSetup(st, act, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}, fault); err != nil {
+	if fault.Valid {
+		fault.Address = 0x7fff00001234
+	}
+	// The sentry records the fault on the task before delivery.
+	ctx.SetFaultInfo(fault)
+	if err := ctx.SignalSetup(st, act, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalSetup: %v", err)
 	}
+	// Linux order puts siginfo at SP and ucontext at SP+128.
 	return &signalFrameFixture{
 		ctx:      ctx,
 		st:       st,
 		buf:      buf,
-		ucAddr:   st.Bottom,
+		ucAddr:   hostarch.Addr(ctx.Regs.Regs[2]),
 		infoAddr: hostarch.Addr(ctx.Regs.Regs[1]),
 	}
+}
+
+// Test-only DFSC values for constructing ESR syndromes in testHardwareFault.
+const (
+	esrDFSCTrans = 0x07
+	esrDFSCPerm  = 0x0f
+)
+
+// testHardwareFault constructs a hardware fault carrying a real ESR_ELx
+// syndrome: a data abort (EC 0x24), or an instruction abort (EC 0x20) for an
+// execute access. Bit 25 is set (IL), and bit 6 (WnR) is set for writes.
+func testHardwareFault(access hostarch.AccessType, dfsc uint64) HardwareFault {
+	ec := uint64(0x24)
+	if access.Execute {
+		ec = 0x20
+	}
+	syndrome := (ec << 26) | (1 << 25) | dfsc
+	if access.Write {
+		syndrome |= 1 << 6
+	}
+	return HardwareFault{Valid: true, Syndrome: syndrome}
 }
 
 // putFPState writes fp into state in the canonical fpu.State layout. It uses
@@ -161,7 +189,10 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 	const wantSigset = linux.SignalSet(0x1234)
 
 	// A write to a present readable page is a permission fault.
-	if err := ctx.SignalSetup(st, act, info, alt, wantSigset, cpuid.FeatureSet{}, FaultInfo{Access: hostarch.Write, PermissionFault: true}); err != nil {
+	fault := testHardwareFault(hostarch.Write, esrDFSCPerm)
+	fault.Address = faultAddr
+	ctx.SetFaultInfo(fault)
+	if err := ctx.SignalSetup(st, act, info, alt, wantSigset, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalSetup: %v", err)
 	}
 	if ctx.Regs.Sp != uint64(st.Bottom) || ctx.Regs.Sp%16 != 0 {
@@ -173,8 +204,34 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 	if ctx.Regs.Regs[0] != uint64(linux.SIGSEGV) {
 		t.Errorf("handler X0 (signo) = %d, want %d", ctx.Regs.Regs[0], linux.SIGSEGV)
 	}
-	if ctx.Regs.Regs[2] != uint64(st.Bottom) {
-		t.Errorf("handler X2 (ucontext) = %#x, want %#x", ctx.Regs.Regs[2], st.Bottom)
+	if ctx.Regs.Regs[1] != uint64(st.Bottom) {
+		t.Errorf("handler X1 (siginfo) = %#x, want %#x", ctx.Regs.Regs[1], st.Bottom)
+	}
+	if ctx.Regs.Regs[2] != uint64(st.Bottom)+128 {
+		t.Errorf("handler X2 (ucontext) = %#x, want %#x", ctx.Regs.Regs[2], uint64(st.Bottom)+128)
+	}
+	raw := buf[hostarch.Addr(ctx.Regs.Regs[2]):]
+	if got := binary.LittleEndian.Uint64(raw[176:184]); got != faultAddr {
+		t.Errorf("ucontext fault address at offset 176 = %#x, want %#x", got, faultAddr)
+	}
+	if got := binary.LittleEndian.Uint32(raw[464:468]); got != fpsimdMagic {
+		t.Errorf("ucontext fpsimd magic at offset 464 = %#x, want %#x", got, fpsimdMagic)
+	}
+	if got := binary.LittleEndian.Uint32(raw[468:472]); got != fpsimdContextSize {
+		t.Errorf("ucontext fpsimd size at offset 468 = %#x, want %#x", got, fpsimdContextSize)
+	}
+	if got := binary.LittleEndian.Uint32(raw[992:996]); got != esrMagic {
+		t.Errorf("ucontext esr magic at offset 992 = %#x, want %#x", got, esrMagic)
+	}
+	fpAddr := ctx.Regs.Regs[29]
+	if fpAddr != ctx.Regs.Regs[2]+464+4096 {
+		t.Fatalf("handler X29 (unwind record) = %#x, want %#x (end of ucontext)", fpAddr, ctx.Regs.Regs[2]+464+4096)
+	}
+	if got := binary.LittleEndian.Uint64(buf[fpAddr:]); got != wantRegs.Regs[29] {
+		t.Errorf("unwind record X29 = %#x, want %#x", got, wantRegs.Regs[29])
+	}
+	if got := binary.LittleEndian.Uint64(buf[fpAddr+8:]); got != wantRegs.Regs[30] {
+		t.Errorf("unwind record X30 = %#x, want %#x", got, wantRegs.Regs[30])
 	}
 	if ctx.Regs.Regs[30] != act.Restorer {
 		t.Errorf("handler X30 (restorer) = %#x, want %#x", ctx.Regs.Regs[30], act.Restorer)
@@ -207,12 +264,83 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 	}
 }
 
+func TestSignalSetupFitsFullAlternateStackContext(t *testing.T) {
+	// Linux rt_sigframe contains siginfo and the entire ucontext,
+	// followed by a separate 16-byte unwind record holding X29/X30.
+	const frameSize = 128 + 464 + 4096 + 16
+	const stackTop = 8192
+	for _, tc := range []struct {
+		name     string
+		flags    uint64
+		headroom uint64
+		wantErr  error
+	}{
+		{"headroom above base", linux.SA_ONSTACK, frameSize + 16, nil},
+		{"initial frame would start at base", linux.SA_ONSTACK, frameSize, unix.EFAULT},
+		{"nested frame would start at base", 0, frameSize, unix.EFAULT},
+		{"short initial", linux.SA_ONSTACK, frameSize - 16, unix.EFAULT},
+		{"short nested", 0, frameSize - 16, unix.EFAULT},
+		{"nested at base", 0, 0, unix.EFAULT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := New(ARM64)
+			// Keep the user stack mapped beyond the declared alternate
+			// stack range to exercise the declared bound.
+			buf := make([]byte, stackTop)
+			st := &Stack{Arch: ctx, IO: &usermem.BytesIO{Bytes: buf}}
+			st.Bottom = stackTop
+			act := &linux.SigAction{}
+			act.Flags = tc.flags
+			// SP starts inside the declared altstack, not at its top:
+			// headroom bytes remain below SP within the altstack,
+			// while the declared range extends 16 bytes above SP.
+			alt := &linux.SignalStack{Addr: stackTop - tc.headroom, Size: tc.headroom + 16}
+			info := &linux.SignalInfo{Signo: int32(linux.SIGUSR1)}
+			if err := ctx.SignalSetup(st, act, info, alt, 0, cpuid.FeatureSet{}); err != tc.wantErr {
+				t.Fatalf("SignalSetup error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if end := ctx.Regs.Regs[2] + 464 + 4096 + 16; end != stackTop {
+				t.Fatalf("end of complete signal frame = %#x, want %#x", end, stackTop)
+			}
+			if got, want := ctx.Regs.Sp, alt.Addr+16; got != want {
+				t.Fatalf("handler SP = %#x, want %#x (16 bytes above alternate stack base)", got, want)
+			}
+			if err := ctx.SignalSetup(st, act, info, alt, 0, cpuid.FeatureSet{}); err != unix.EFAULT {
+				t.Fatalf("nested SignalSetup on exhausted alternate stack = %v, want EFAULT", err)
+			}
+		})
+	}
+}
+
+// A sigreturn from a misaligned stack pointer is rejected. This copies a
+// valid frame to a misaligned SP without modifying its records, so only the
+// alignment of the frame address is at fault.
+func TestSigreturnRejectsMisalignedFrame(t *testing.T) {
+	f := deliverSignalWithFPRegs(t)
+	frameAddr := f.infoAddr - 8
+	copy(f.buf[frameAddr:], f.buf[f.infoAddr:])
+	f.st.Bottom = frameAddr
+	regs, fp := f.ctx.Regs, getFPState(f.ctx.fpState)
+	if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err != unix.EFAULT {
+		t.Fatalf("SignalRestore error = %v, want %v", err, unix.EFAULT)
+	}
+	if f.ctx.Regs != regs {
+		t.Errorf("rejected sigreturn changed registers: got %+v, want %+v", f.ctx.Regs, regs)
+	}
+	if got := getFPState(f.ctx.fpState); got != fp {
+		t.Errorf("rejected sigreturn changed floating point state: got %+v, want %+v", got, fp)
+	}
+}
+
 // A signal and its sigreturn leave every floating point register as it was.
 // A record header written over the state once set FPCR to 0x210, which enables
 // the divide-by-zero trap, and FPSR to the magic number.
 func TestSignalRoundTripKeepsTheFloatingPointState(t *testing.T) {
 	f := deliverSignalWithFPRegs(t)
-	f.st.Bottom = f.ucAddr
+	f.st.Bottom = f.infoAddr
 	if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalRestore: %v", err)
 	}
@@ -233,14 +361,12 @@ func (f *signalFrameFixture) frame() UContext64 {
 	return uc
 }
 
-// walkReservedRecords walks the Linux arm64 __reserved context records in the
-// raw stack frame starting at the fpsimd_context offset inside ucontext up to
-// the siginfo boundary.
+// walkReservedRecords checks the records in the full Linux reserved area.
 func (f *signalFrameFixture) walkReservedRecords(t *testing.T) []aarch64Ctx {
 	t.Helper()
 	var uc UContext64
 	reservedOff := int(unsafe.Offsetof(uc.MContext) + unsafe.Offsetof(uc.MContext.Fpsimd64))
-	raw := f.buf[int(f.ucAddr)+reservedOff : f.infoAddr]
+	raw := f.buf[int(f.ucAddr)+reservedOff : int(f.ucAddr)+reservedOff+sigFrameReservedSize]
 	var records []aarch64Ctx
 	for off := 0; off+8 <= len(raw); {
 		var hdr aarch64Ctx
@@ -289,7 +415,7 @@ func TestSigreturnLoadsTheFloatingPointRecordOfTheFrame(t *testing.T) {
 	uc.MContext.Fpsimd64.Fpcr = 0x33
 	uc.MarshalBytes(f.buf[f.ucAddr:])
 
-	f.st.Bottom = f.ucAddr
+	f.st.Bottom = f.infoAddr
 	if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalRestore: %v", err)
 	}
@@ -322,22 +448,18 @@ func TestSigreturnRejectsFrameWithoutARecord(t *testing.T) {
 			tc.mutate(&bad.MContext.Fpsimd64)
 			bad.MarshalBytes(f.buf[f.ucAddr:])
 
-			f.st.Bottom = f.ucAddr
+			f.st.Bottom = f.infoAddr
 			if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err == nil {
 				t.Fatalf("SignalRestore accepted a frame with a %s fpsimd record, want rejection", tc.name)
 			}
-			// The rejected restore leaves the handler state and the saved
-			// state stack untouched.
+			// The rejected restore leaves the handler state untouched.
 			if got := getFPState(f.ctx.fpState); got.Fpsr != 0 || got.Fpcr != 0 || got.Vregs[3] != 0 {
 				t.Errorf("rejected sigreturn mutated fpstate: fpsr, fpcr, vregs[3] = %#x, %#x, %#x", got.Fpsr, got.Fpcr, got.Vregs[3])
-			}
-			if got := len(f.ctx.sigFPState); got != 1 {
-				t.Errorf("rejected sigreturn popped the saved state: %d entries left, want 1", got)
 			}
 
 			// The valid frame still restores the interrupted registers.
 			good.MarshalBytes(f.buf[f.ucAddr:])
-			f.st.Bottom = f.ucAddr
+			f.st.Bottom = f.infoAddr
 			if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err != nil {
 				t.Fatalf("SignalRestore of the valid frame: %v", err)
 			}
@@ -374,19 +496,26 @@ func TestSignalFrameEndsTheRecordsWithoutAFault(t *testing.T) {
 // instruction fetch.
 func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		sig   linux.Signal
-		fault FaultInfo
-		dfsc  uint64
+		name   string
+		sig    linux.Signal
+		access hostarch.AccessType
+		dfsc   uint64
 	}{
-		{"read translation", linux.SIGSEGV, FaultInfo{Access: hostarch.Read}, esrDFSCTrans},
-		{"write permission", linux.SIGSEGV, FaultInfo{Access: hostarch.Write, PermissionFault: true}, esrDFSCPerm},
-		{"write translation", linux.SIGSEGV, FaultInfo{Access: hostarch.Write}, esrDFSCTrans},
-		{"execute", linux.SIGSEGV, FaultInfo{Access: hostarch.Execute}, esrDFSCTrans},
-		{"read through SIGBUS", linux.SIGBUS, FaultInfo{Access: hostarch.Read}, esrDFSCTrans},
+		{"read translation", linux.SIGSEGV, hostarch.Read, esrDFSCTrans},
+		{"write permission", linux.SIGSEGV, hostarch.Write, esrDFSCPerm},
+		{"write translation", linux.SIGSEGV, hostarch.Write, esrDFSCTrans},
+		{"execute", linux.SIGSEGV, hostarch.Execute, esrDFSCTrans},
+		{"read through SIGBUS", linux.SIGBUS, hostarch.Read, esrDFSCTrans},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := deliverFaultWithFPRegs(t, tc.sig, tc.fault)
+			fault := testHardwareFault(tc.access, tc.dfsc)
+			if tc.name == "write permission" {
+				// Set a valid ISS bit outside the access and DFSC fields
+				// so the raw-syndrome check below proves the whole ESR
+				// is preserved, not reconstructed from access and DFSC.
+				fault.Syndrome |= 1 << 24
+			}
+			f := deliverFaultWithFPRegs(t, tc.sig, fault)
 			records := f.walkReservedRecords(t)
 			wantRecords := []aarch64Ctx{
 				{Magic: fpsimdMagic, Size: fpsimdContextSize},
@@ -397,11 +526,14 @@ func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 			}
 			trailer := f.trailer()
 			esr := binary.LittleEndian.Uint64(trailer[8:])
-			if got := hostarch.ESRAccessType(esr); got != tc.fault.Access {
-				t.Errorf("ESR %#x reports the access %v, want %v", esr, got, tc.fault.Access)
+			if got := hostarch.ESRAccessType(esr); got != tc.access {
+				t.Errorf("ESR %#x reports the access %v, want %v", esr, got, tc.access)
 			}
 			if got := esr & 0x3f; got != tc.dfsc {
 				t.Errorf("ESR %#x reports DFSC %#x, want %#x", esr, got, tc.dfsc)
+			}
+			if esr != fault.Syndrome {
+				t.Errorf("ESR %#x, want the original hardware syndrome %#x", esr, fault.Syndrome)
 			}
 			if end := binary.LittleEndian.Uint32(trailer[esrContextSize:]); end != 0 {
 				t.Errorf("magic after the ESR record = %#x, want 0, the end marker", end)
@@ -410,21 +542,45 @@ func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 	}
 }
 
-// The ESR of one fault does not leak into the frame of a later signal.
-func TestSignalFrameForgetsTheFaultAccess(t *testing.T) {
-	f := deliverFaultWithFPRegs(t, linux.SIGSEGV, FaultInfo{Access: hostarch.Write, PermissionFault: true})
+// The hardware fault recorded on the task is retained across signals: a
+// later, unrelated signal still carries the same fault address and ESR
+// syndrome in its frame, followed by the end record.
+func TestSignalFrameRetainsHardwareFaultAcrossSignals(t *testing.T) {
+	fault := testHardwareFault(hostarch.Write, esrDFSCPerm)
+	f := deliverFaultWithFPRegs(t, linux.SIGSEGV, fault)
 	st := &Stack{Arch: f.ctx, IO: &usermem.BytesIO{Bytes: f.buf}, Bottom: hostarch.Addr(len(f.buf))}
-	info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV)}
-	if err := f.ctx.SignalSetup(st, &linux.SigAction{Handler: 0x1000}, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}, FaultInfo{}); err != nil {
+	info := &linux.SignalInfo{Signo: int32(linux.SIGUSR1)}
+	// A changed siginfo address must not displace the retained hardware
+	// fault address in the second frame.
+	info.SetAddr(0x7fff00005678)
+	if err := f.ctx.SignalSetup(st, &linux.SigAction{Handler: 0x1000}, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalSetup: %v", err)
 	}
-	f.ucAddr = st.Bottom
+	f.ucAddr = hostarch.Addr(f.ctx.Regs.Regs[2])
 	f.infoAddr = hostarch.Addr(f.ctx.Regs.Regs[1])
-	if records := f.walkReservedRecords(t); len(records) != 1 {
-		t.Fatalf("reserved records on second signal = %+v, want only fpsimd_context", records)
+
+	var gotInfo linux.SignalInfo
+	gotInfo.UnmarshalBytes(f.buf[f.infoAddr:])
+	if got := f.frame().MContext.FaultAddr; got != 0x7fff00001234 {
+		t.Errorf("second frame fault address = %#x, want %#x, the retained hardware fault address", got, uint64(0x7fff00001234))
 	}
-	if got := binary.LittleEndian.Uint32(f.trailer()); got != 0 {
-		t.Errorf("magic after the floating point record = %#x, want 0: the frame has a stale ESR", got)
+	if got := gotInfo.Addr(); got != 0x7fff00005678 {
+		t.Errorf("second frame siginfo address = %#x, want %#x, the signal's own address", got, uint64(0x7fff00005678))
+	}
+	records := f.walkReservedRecords(t)
+	wantRecords := []aarch64Ctx{
+		{Magic: fpsimdMagic, Size: fpsimdContextSize},
+		{Magic: esrMagic, Size: esrContextSize},
+	}
+	if len(records) != len(wantRecords) || records[0] != wantRecords[0] || records[1] != wantRecords[1] {
+		t.Fatalf("reserved records on second signal = %+v, want %+v", records, wantRecords)
+	}
+	trailer := f.trailer()
+	if got := binary.LittleEndian.Uint64(trailer[8:]); got != fault.Syndrome {
+		t.Errorf("second frame ESR = %#x, want the retained hardware syndrome %#x", got, fault.Syndrome)
+	}
+	if got := binary.LittleEndian.Uint32(trailer[esrContextSize:]); got != 0 {
+		t.Errorf("magic after the ESR record = %#x, want 0, the end marker", got)
 	}
 }
 
@@ -470,9 +626,9 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var fault FaultInfo
+			var fault HardwareFault
 			if tc.esr {
-				fault = FaultInfo{Access: hostarch.AccessType{Read: true}, PermissionFault: true}
+				fault = testHardwareFault(hostarch.Read, esrDFSCPerm)
 			}
 			f := deliverFaultWithFPRegs(t, linux.SIGSEGV, fault)
 			uc := f.frame()
@@ -484,7 +640,7 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 
 			before := f.ctx.Regs
 			fpBefore := getFPState(f.ctx.fpState)
-			f.st.Bottom = f.ucAddr
+			f.st.Bottom = f.infoAddr
 			if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err == nil {
 				t.Fatalf("SignalRestore accepted a malformed frame, want rejection")
 			}
@@ -494,17 +650,15 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 			if got := getFPState(f.ctx.fpState); got != fpBefore {
 				t.Errorf("rejected sigreturn changed floating point state: got %+v, want %+v", got, fpBefore)
 			}
-			if got := len(f.ctx.sigFPState); got != 1 {
-				t.Errorf("rejected sigreturn popped the saved state: len(sigFPState) = %d, want 1", got)
-			}
 		})
 	}
 }
 
-// reservedArea returns the reserved area in the signal frame: the fpsimd
-// record followed by the trailer, which ends right before the siginfo.
+// reservedArea returns all bytes of Linux sigcontext.__reserved.
 func (f *signalFrameFixture) reservedArea() []byte {
-	return f.buf[int(f.infoAddr)-sigFrameReservedSize : int(f.infoAddr)]
+	var uc UContext64
+	reservedOff := int(unsafe.Offsetof(uc.MContext) + unsafe.Offsetof(uc.MContext.Fpsimd64))
+	return f.buf[int(f.ucAddr)+reservedOff : int(f.ucAddr)+reservedOff+sigFrameReservedSize]
 }
 
 // TestSignalRestoreAcceptsRecordsInAnyBoundedOrder verifies that SignalRestore
@@ -563,7 +717,7 @@ func TestSignalRestoreAcceptsRecordsInAnyBoundedOrder(t *testing.T) {
 			ok: false,
 		},
 		{
-			name: "second fpsimd overflows the area",
+			name: "duplicate fpsimd",
 			place: func(area, rec, esr []byte) {
 				copy(area[0:], rec)
 				copy(area[fpsimdContextSize:], rec)
@@ -585,7 +739,7 @@ func TestSignalRestoreAcceptsRecordsInAnyBoundedOrder(t *testing.T) {
 			area := f.reservedArea()
 			clear(area)
 			tc.place(area, recBytes, esr)
-			f.st.Bottom = f.ucAddr
+			f.st.Bottom = f.infoAddr
 			_, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{})
 			if (err == nil) != tc.ok {
 				t.Fatalf("SignalRestore error = %v, want ok = %v", err, tc.ok)
@@ -600,8 +754,8 @@ func TestSignalRestoreAcceptsRecordsInAnyBoundedOrder(t *testing.T) {
 						t.Fatalf("vregs[%d] = %#x, want %#x", i, v, want)
 					}
 				}
-			} else if got := len(f.ctx.sigFPState); got != 1 {
-				t.Errorf("rejected sigreturn popped the saved state: %d entries left, want 1", got)
+			} else if err == nil {
+				t.Errorf("SignalRestore accepted a malformed frame, want rejection")
 			}
 		})
 	}

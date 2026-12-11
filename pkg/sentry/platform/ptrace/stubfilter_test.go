@@ -18,6 +18,7 @@ import (
 	"slices"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/platform/ptrace/stubfilter"
 )
 
@@ -27,7 +28,11 @@ func TestStubFilterPrecompiled(t *testing.T) {
 	for _, defaultAction := range stubfilter.DefaultActions {
 		name := stubfilter.ProgramName(defaultAction)
 		t.Run(name, func(t *testing.T) {
-			want, _, err := stubfilter.Program(defaultAction).Build()
+			bounds := stubfilter.Bounds(0x7fff00000000, 0x7ffe80000000)
+			if defaultAction == seccomp.Allow {
+				bounds = nil
+			}
+			want, _, err := stubfilter.Program(defaultAction, bounds).Build()
 			if err != nil {
 				t.Fatalf("cannot build program: %v", err)
 			}
@@ -35,7 +40,7 @@ func TestStubFilterPrecompiled(t *testing.T) {
 			if !ok {
 				t.Fatalf("precompiled program not found")
 			}
-			got, err := program.RenderInstructions(nil)
+			got, err := program.RenderInstructions(bounds)
 			if err != nil {
 				t.Fatalf("cannot render precompiled program: %v", err)
 			}

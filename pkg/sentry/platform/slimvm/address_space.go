@@ -88,6 +88,9 @@ type addressSpace struct {
 	// pageTables are for this particular address space.
 	pageTables *pagetables.PageTables
 
+	// protected holds parked translations for this address space.
+	protected pagetables.ParkedTranslations
+
 	// dirtySet is the set of dirty vCPUs.
 	dirtySet dirtySet
 
@@ -168,6 +171,9 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 		return err
 	}
 
+	ar, _ := addr.ToRange(fr.Length())
+	as.protected.Forget(ar)
+
 	// Map the mappings in the sentry's address space (guest physical memory)
 	// into the application's address space (guest virtual memory).
 	inv := false
@@ -196,10 +202,24 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	return nil
 }
 
+// Protect implements platform.AddressSpace.Protect.
+func (as *addressSpace) Protect(addr hostarch.Addr, length uint64, at hostarch.AccessType) error {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
+	if as.protected.Protect(as.pageTables, ar, at, nil) {
+		as.invalidate()
+		as.pageTables.Allocator.Recycle()
+	}
+	return nil
+}
+
 // Unmap unmaps the given range by calling pagetables.PageTables.Unmap.
 func (as *addressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
+
+	as.protected.Forget(hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)})
 
 	if as.pageTables.Unmap(addr, uintptr(length)) {
 		as.invalidate()
@@ -207,6 +227,14 @@ func (as *addressSpace) Unmap(addr hostarch.Addr, length uint64) {
 		// Recycle any freed intermediate pages.
 		as.pageTables.Allocator.Recycle()
 	}
+}
+
+// VisitForkTranslations visits live and parked translations with the parent
+// address space locked.
+func (as *addressSpace) VisitForkTranslations(ar hostarch.AddrRange, visit func(hostarch.AddrRange) error) error {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	return as.protected.VisitForkTranslations(as.pageTables, ar, visit)
 }
 
 // PreFork implements platform.AddressSpace.PreFork.

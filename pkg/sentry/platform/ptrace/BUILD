@@ -66,5 +66,8 @@ go_test(
     size = "small",
     srcs = ["stubfilter_test.go"],
     embed = [":ptrace"],
-    deps = ["//pkg/sentry/platform/ptrace/stubfilter"],
+    deps = [
+        "//pkg/seccomp",
+        "//pkg/sentry/platform/ptrace/stubfilter",
+    ],
 )

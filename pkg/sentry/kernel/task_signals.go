@@ -174,9 +174,9 @@ var StopSignals = linux.MakeSignalSet(linux.SIGSTOP, linux.SIGTSTP, linux.SIGTTI
 // If there are no pending unmasked signals, dequeueSignalLocked returns nil.
 //
 // +checklocks:t.tg.signalHandlers.mu
-func (t *Task) dequeueSignalLocked(mask linux.SignalSet) *pendingSignal {
-	if ps := t.pendingSignals.dequeue(mask); ps != nil {
-		return ps
+func (t *Task) dequeueSignalLocked(mask linux.SignalSet) *linux.SignalInfo {
+	if info := t.pendingSignals.dequeue(mask); info != nil {
+		return info
 	}
 	return t.tg.pendingSignals.dequeue(mask)
 }
@@ -209,10 +209,7 @@ func (tg *ThreadGroup) PendingSignals() linux.SignalSet {
 }
 
 // deliverSignal delivers the given signal and returns the following run state.
-//
-// fault is the fault bound to info's queued signal, if any; only that
-// signal's frame may report it.
-func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction, fault arch.FaultInfo) taskRunState {
+func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRunState {
 	sig := linux.Signal(info.Signo)
 	sigact := computeAction(sig, act)
 
@@ -284,7 +281,7 @@ func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction, fault 
 		// Linux filters a restart_syscall that follows a handled signal, so a
 		// handler abandons a checkpoint-armed bypass.
 		t.bypassSeccompRestartSyscall = false
-		if err := t.deliverSignalToHandler(info, act, fault); err != nil {
+		if err := t.deliverSignalToHandler(info, act); err != nil {
 			// This is not a warning, it can occur during normal operation.
 			t.Debugf("Failed to deliver signal %+v to user handler: %v", info, err)
 
@@ -301,9 +298,8 @@ func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction, fault 
 }
 
 // deliverSignalToHandler changes the task's userspace state to enter the given
-// user-configured handler for the given signal. fault is the fault bound to
-// info's queued signal, if any; only that signal's frame may report it.
-func (t *Task) deliverSignalToHandler(info *linux.SignalInfo, act linux.SigAction, fault arch.FaultInfo) error {
+// user-configured handler for the given signal.
+func (t *Task) deliverSignalToHandler(info *linux.SignalInfo, act linux.SigAction) error {
 	// Signal delivery to an application handler interrupts restartable
 	// sequences.
 	t.rseqInterrupt()
@@ -348,7 +344,7 @@ func (t *Task) deliverSignalToHandler(info *linux.SignalInfo, act linux.SigActio
 		act.Restorer = mm.VDSOSigReturn()
 	}
 
-	if err := t.Arch().SignalSetup(st, &act, info, &alt, mask, t.k.featureSet, fault); err != nil {
+	if err := t.Arch().SignalSetup(st, &act, info, &alt, mask, t.k.featureSet); err != nil {
 		return err
 	}
 	t.p.FullStateChanged()
@@ -414,8 +410,8 @@ func (t *Task) Sigtimedwait(set linux.SignalSet, timeout time.Duration) (*linux.
 	defer sh.mu.Unlock()
 	// signalLock returned t.tg's current handler with sh.mu held.
 	// checklocks does not relate that result to the thread-group field.
-	if ps := t.dequeueSignalLocked(mask); ps != nil { // +checklocksforce
-		return ps.SignalInfo, nil
+	if info := t.dequeueSignalLocked(mask); info != nil { // +checklocksforce
+		return info, nil
 	}
 
 	if timeout == 0 {
@@ -439,8 +435,8 @@ func (t *Task) Sigtimedwait(set linux.SignalSet, timeout time.Duration) (*linux.
 	t.setSignalMaskLocked(t.realSignalMask)
 	t.realSignalMask = 0
 
-	if ps := t.dequeueSignalLocked(mask); ps != nil {
-		return ps.SignalInfo, nil
+	if info := t.dequeueSignalLocked(mask); info != nil {
+		return info, nil
 	}
 	if err == linuxerr.ETIMEDOUT {
 		return nil, linuxerr.EAGAIN
@@ -482,7 +478,7 @@ func (t *Task) sendSignal(info *linux.SignalInfo, group, forced bool) error {
 	defer sh.mu.Unlock()
 	// signalLock returned t.tg's current handler with sh.mu held;
 	// checklocks does not relate that result to the thread-group field.
-	return t.sendSignalTimerLocked(info, group, forced, nil, arch.FaultInfo{}) // +checklocksignore
+	return t.sendSignalTimerLocked(info, group, forced, nil) // +checklocksignore
 }
 
 // SendSignal sends the given signal to tg, using tg's leader to determine if
@@ -519,7 +515,7 @@ func (tg *ThreadGroup) sendSignal(info *linux.SignalInfo, forced bool) error {
 	defer tg.pidns.owner.mu.RUnlock()
 	tg.signalHandlers.mu.Lock()
 	defer tg.signalHandlers.mu.Unlock()
-	return tg.leader.sendSignalTimerLocked(info, true /* group */, forced, nil, arch.FaultInfo{})
+	return tg.leader.sendSignalTimerLocked(info, true /* group */, forced, nil)
 }
 
 // signalForcedFrom reports whether a signal sent by sender to tg is forced.
@@ -541,7 +537,7 @@ func (tg *ThreadGroup) signalForcedFrom(sender *Task) bool {
 
 // +checklocks:t.tg.signalHandlers.mu
 func (t *Task) sendSignalLocked(info *linux.SignalInfo, group bool) error {
-	return t.sendSignalTimerLocked(info, group, false /* forced */, nil, arch.FaultInfo{})
+	return t.sendSignalTimerLocked(info, group, false /* forced */, nil)
 }
 
 // sendForcedSignalLocked sends the given signal to t, or to t's thread group
@@ -550,25 +546,12 @@ func (t *Task) sendSignalLocked(info *linux.SignalInfo, group bool) error {
 //
 // +checklocks:t.tg.signalHandlers.mu
 func (t *Task) sendForcedSignalLocked(info *linux.SignalInfo, group bool) error {
-	return t.sendSignalTimerLocked(info, group, true /* forced */, nil, arch.FaultInfo{})
-}
-
-// sendFaultSignal sends a signal caused by a user memory fault to t, binding
-// the fault to the queued signal so that only that signal's frame reports it
-// (see pendingSignal.fault). The caller must have forced the signal first if
-// it may be blocked or ignored.
-func (t *Task) sendFaultSignal(info *linux.SignalInfo, fault arch.FaultInfo) error {
-	sh := t.tg.signalLock()
-	defer sh.mu.Unlock()
-	// signalLock returned t.tg's current handler with sh.mu held;
-	// checklocks does not relate that result to the thread-group field.
-	return t.sendSignalTimerLocked(info, false /* group */, false /* forced */, nil, fault) // +checklocksignore
+	return t.sendSignalTimerLocked(info, group, true /* forced */, nil)
 }
 
 // sendSignalTimerLocked sends the given signal to t, or to t's thread group if
 // group is true. timer is the interval timer that generated the signal, if
-// any. fault is the fault that caused the signal, if any; it is bound to the
-// queued signal.
+// any.
 //
 // forced is true if the signal was sent by the sentry itself (analogous to
 // Linux's SEND_SIG_PRIV), by the host or the sandbox's control plane, or by a
@@ -579,7 +562,7 @@ func (t *Task) sendFaultSignal(info *linux.SignalInfo, fault arch.FaultInfo) err
 // where no signal kills the root PID namespace's init.
 //
 // +checklocks:t.tg.signalHandlers.mu
-func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced bool, timer *IntervalTimer, fault arch.FaultInfo) error {
+func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced bool, timer *IntervalTimer) error {
 	if t.ExitState() == TaskExitDead {
 		return linuxerr.ESRCH
 	}
@@ -614,7 +597,7 @@ func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced 
 	if group {
 		q = &t.tg.pendingSignals
 	}
-	if !q.enqueue(info, timer, fault) {
+	if !q.enqueue(info, timer) {
 		if sig.IsRealtime() {
 			return linuxerr.EAGAIN
 		}
@@ -1282,13 +1265,11 @@ func (*runInterrupt) execute(t *Task) taskRunState {
 					Signo: int32(sig),
 					Code:  t.ptraceCode,
 				}
-				t.ptraceFault = arch.FaultInfo{}
 				t.ptraceSiginfo.SetPID(int32(t.tg.pidns.tids[t]))
 				t.ptraceSiginfo.SetUID(int32(t.Credentials().RealKUID.In(t.UserNamespace()).OrOverflow()))
 			} else {
 				t.ptraceCode = int32(sig)
 				t.ptraceSiginfo = nil
-				t.ptraceFault = arch.FaultInfo{}
 			}
 			if t.beginPtraceStopLocked() {
 				tracer.signalStop(t, linux.CLD_STOPPED, int32(sig))
@@ -1343,8 +1324,7 @@ func (*runInterrupt) execute(t *Task) taskRunState {
 			anyFatalPending(t.tg.pendingSignals.pendingSet.RacyLoad(), mask, actions)
 	}
 	if canDeliver {
-		if ps := t.dequeueSignalLocked(mask); ps != nil {
-			info := ps.SignalInfo
+		if info := t.dequeueSignalLocked(mask); info != nil {
 			if err := t.p.PullFullState(t.MemoryManager().AddressSpace(), t.Arch()); err != nil {
 				t.prepareGroupExitLocked(linux.WaitStatusTerminationSignal(linux.SIGILL))
 				t.tg.signalHandlers.mu.Unlock()
@@ -1357,7 +1337,7 @@ func (*runInterrupt) execute(t *Task) taskRunState {
 				// endGroupStopLocked after relocking it.
 				t.tg.groupStopDequeued = true
 			}
-			if t.ptraceSignalLocked(info, ps.fault) {
+			if t.ptraceSignalLocked(info) {
 				// Dequeueing the signal action must wait until after the
 				// signal-delivery-stop ends since the tracer can change or
 				// suppress the signal.
@@ -1366,7 +1346,7 @@ func (*runInterrupt) execute(t *Task) taskRunState {
 			}
 			act := t.tg.signalHandlers.dequeueAction(linux.Signal(info.Signo))
 			t.tg.signalHandlers.mu.Unlock()
-			return t.deliverSignal(info, act, ps.fault)
+			return t.deliverSignal(info, act)
 		}
 	}
 
@@ -1403,17 +1383,13 @@ func (*runInterruptAfterSignalDeliveryStop) execute(t *Task) taskRunState {
 	sig := linux.Signal(t.ptraceCode)
 	defer func() {
 		t.ptraceSiginfo = nil
-		t.ptraceFault = arch.FaultInfo{}
 	}()
 	if !sig.IsValid() {
 		t.tg.pidns.owner.mu.Unlock()
 		return (*runInterrupt)(nil)
 	}
 	info := t.ptraceSiginfo
-	fault := t.ptraceFault
 	if sig != linux.Signal(info.Signo) {
-		// The replacement signal is not the fault signal, so it must not carry the fault's ESR.
-		fault = arch.FaultInfo{}
 		info.Signo = int32(sig)
 		info.Errno = 0
 		info.Code = linux.SI_USER
@@ -1438,15 +1414,15 @@ func (*runInterruptAfterSignalDeliveryStop) execute(t *Task) taskRunState {
 	}
 	t.tg.signalHandlers.mu.Lock()
 	t.tg.pidns.owner.mu.Unlock()
-	// If the signal is masked, re-queue it with its fault description.
+	// If the signal is masked, re-queue it.
 	if linux.SignalSetOf(sig)&linux.SignalSet(t.signalMask.RacyLoad()) != 0 {
-		t.sendSignalTimerLocked(info, false /* group */, false /* forced */, nil, fault)
+		t.sendSignalLocked(info, false /* group */)
 		t.tg.signalHandlers.mu.Unlock()
 		return (*runInterrupt)(nil)
 	}
 	act := t.tg.signalHandlers.dequeueAction(linux.Signal(info.Signo))
 	t.tg.signalHandlers.mu.Unlock()
-	return t.deliverSignal(info, act, fault)
+	return t.deliverSignal(info, act)
 }
 
 // SignalRegister registers a waiter for pending signals.
