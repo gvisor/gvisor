@@ -27,11 +27,49 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+func TestSwappinessUpdatesKernel(t *testing.T) {
+	s := setupWithData(t, &InternalData{})
+	defer s.Destroy()
+	k := kernel.KernelFromContext(s.Ctx)
+	const path = "/proc/sys/vm/swappiness"
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	buf := make([]byte, 16)
+	n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil || string(buf[:n]) != "60\n" {
+		t.Fatalf("initial swappiness = %q, %v", buf[:n], err)
+	}
+	for _, tc := range []struct {
+		input string
+		want  int32
+		err   error
+	}{
+		{"200\n", 200, nil},
+		{"201", 200, linuxerr.EINVAL},
+		{"0", 0, nil},
+		{"-1", 0, linuxerr.EINVAL},
+		{"60", 60, nil},
+	} {
+		if _, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil {
+			t.Fatal(err)
+		}
+		_, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte(tc.input)), vfs.WriteOptions{})
+		if err != tc.err || k.Swappiness.Load() != tc.want {
+			t.Errorf("write %q: kernel value %d, error %v; want %d, %v", tc.input, k.Swappiness.Load(), err, tc.want, tc.err)
+		}
+	}
+}
 
 func newIPv6TestStack() *inet.TestStack {
 	s := inet.NewTestStack()

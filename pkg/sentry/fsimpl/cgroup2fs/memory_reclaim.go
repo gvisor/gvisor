@@ -54,11 +54,16 @@ func (m *memory) planReclaim(ctx context.Context, charged map[uint32]pgalloc.Cgr
 	if used > high {
 		m.recordMemoryEvent(ctx, memoryHitHigh)
 	}
-	if used <= min(high, hard) || len(req.owners) == 0 {
+	fs := m.c.fs
+	swappiness := fs.kernel.Swappiness.Load()
+	if used <= min(high, hard) || len(req.owners) == 0 || swappiness == 0 {
 		return reclaimRequest{}
 	}
-	req.target = min(used-min(high, hard), 256*uint64(hostarch.PageSize))
-	fs := m.c.fs
+	// Host reclaim manages file cache. Scale the anonymous share of each
+	// 256-page scan from no swapping to a full pass, rounding up so that
+	// every positive value permits progress.
+	pages := (256*uint64(swappiness) + 199) / 200
+	req.target = min(used-min(high, hard), pages*uint64(hostarch.PageSize))
 	fs.tasksMu.RLock()
 	collectTasks := func(c *cgroup) bool {
 		for t := range c.tasks { // +checklocksforce: c.fs is fs.

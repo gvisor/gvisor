@@ -4145,6 +4145,25 @@ TEST(ProcSysVmMmapMinAddr, HasNumericValue) {
       << mmap_min_addr_str;
 }
 
+TEST(ProcSysVmSwappiness, RangeAndPersistence) {
+  constexpr char kPath[] = "/proc/sys/vm/swappiness";
+  const std::string saved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath));
+  int32_t value;
+  ASSERT_TRUE(absl::SimpleAtoi(saved, &value));
+  EXPECT_GE(value, 0);
+  EXPECT_LE(value, 200);
+  SKIP_IF(!IsRunningOnGvisor() || access(kPath, W_OK) != 0);
+  auto restore = Cleanup([&] { EXPECT_NO_ERRNO(SetContents(kPath, saved)); });
+  for (const char* input : {"0", "200"}) {
+    ASSERT_NO_ERRNO(SetContents(kPath, input));
+    EXPECT_THAT(GetContents(kPath),
+                IsPosixErrorOkAndHolds(absl::StrCat(input, "\n")));
+  }
+  EXPECT_THAT(SetContents(kPath, "-1"), PosixErrorIs(EINVAL));
+  EXPECT_THAT(SetContents(kPath, "201"), PosixErrorIs(EINVAL));
+  EXPECT_THAT(GetContents(kPath), IsPosixErrorOkAndHolds("200\n"));
+}
+
 TEST(ProcSysVmOvercommitMemory, HasNumericValue) {
   const std::string overcommit_memory_str =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/vm/overcommit_memory"));
