@@ -1149,7 +1149,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		}
 	}
 	s.nics[id] = n
-	if n.kind == "tun" || n.kind == "vxlan" {
+	if n.kind == "tun" || linkForCheckpoint(ep) != nil {
 		s.preservedNICs[id] = n
 	}
 	if n.IsLoopback() {
