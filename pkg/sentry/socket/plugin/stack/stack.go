@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin/cgo"
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 // Stack is a struct that interacts with third-party network stack.
@@ -78,6 +79,12 @@ func (s *Stack) AddInterfaceAddr(ctx context.Context, idx int32, addr inet.Inter
 func (s *Stack) RemoveInterfaceAddr(context.Context, int32, inet.InterfaceAddr) error {
 	return linuxerr.EACCES
 }
+
+// Forwarding implements inet.Stack.Forwarding.
+func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool { return false }
+
+// SetForwarding implements inet.Stack.SetForwarding.
+func (*Stack) SetForwarding(tcpip.NetworkProtocolNumber, bool) error { return linuxerr.EACCES }
 
 // SupportsIPv6 implements Stack.SupportsIPv6.
 func (s *Stack) SupportsIPv6() bool {

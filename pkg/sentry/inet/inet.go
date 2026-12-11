@@ -24,6 +24,18 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
+// NFLogFamilyCount is Linux's NFPROTO_NUMPROTO, excluding obsolete DECnet.
+const NFLogFamilyCount = linux.AF_INET6 + 1
+
+// NFLogBackend is the name of the registered ULOG logger.
+const NFLogBackend = "nfnetlink_log"
+
+// NFLogInventory exposes the selected defaults of a stack with a ULOG backend.
+type NFLogInventory interface {
+	// NFLogSelectedFamilies reports the families with that backend selected as the default.
+	NFLogSelectedFamilies() uint16
+}
+
 // Stack represents a TCP/IP stack.
 type Stack interface {
 	// Interfaces returns all network interfaces as a mapping from interface
@@ -128,6 +140,9 @@ type Stack interface {
 	// RestoreCleanupEndpoints adds endpoints to cleanup tracking. This is useful
 	// for restoring a stack after a save.
 	RestoreCleanupEndpoints([]stack.TransportEndpoint)
+
+	// Forwarding reports the default forwarding state for the protocol.
+	Forwarding(tcpip.NetworkProtocolNumber) bool
 
 	// SetForwarding enables or disables packet forwarding between NICs.
 	SetForwarding(protocol tcpip.NetworkProtocolNumber, enable bool) error

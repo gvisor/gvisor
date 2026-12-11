@@ -23,6 +23,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -40,7 +41,8 @@ type TestStack struct {
 	TCPSendBufSize               TCPBufferSize
 	TCPSACKFlag                  bool
 	Recovery                     TCPLossRecovery
-	IPForwarding                 bool
+	forwardingMu                 sync.Mutex
+	forwarding                   map[tcpip.NetworkProtocolNumber]bool
 	AllowExternalLoopbackTraffic bool
 	IPv6KeepAddrOnDownFlag       bool
 }
@@ -220,9 +222,21 @@ func (s *TestStack) CleanupEndpoints() []stack.TransportEndpoint {
 // RestoreCleanupEndpoints implements Stack.
 func (s *TestStack) RestoreCleanupEndpoints([]stack.TransportEndpoint) {}
 
+// Forwarding implements Stack.
+func (s *TestStack) Forwarding(protocol tcpip.NetworkProtocolNumber) bool {
+	s.forwardingMu.Lock()
+	defer s.forwardingMu.Unlock()
+	return s.forwarding[protocol]
+}
+
 // SetForwarding implements Stack.
 func (s *TestStack) SetForwarding(protocol tcpip.NetworkProtocolNumber, enable bool) error {
-	s.IPForwarding = enable
+	s.forwardingMu.Lock()
+	defer s.forwardingMu.Unlock()
+	if s.forwarding == nil {
+		s.forwarding = make(map[tcpip.NetworkProtocolNumber]bool)
+	}
+	s.forwarding[protocol] = enable
 	return nil
 }
 
