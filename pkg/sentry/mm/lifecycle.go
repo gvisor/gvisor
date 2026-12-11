@@ -227,6 +227,12 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	if dontforks || mm.hasPinned {
 		defer mm.pmas.MergeInsideRange(mm.applicationAddrRange())
 	}
+	writeProtect := mm.protectASLocked
+	if parent, ok := mm.as.(interface {
+		WriteProtectForFork(hostarch.AddrRange, hostarch.AccessType) error
+	}); ok {
+		writeProtect = parent.WriteProtectForFork
+	}
 	srcvseg := mm.vmas.FirstSegment()
 	dstpgap := mm2.pmas.FirstGap()
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
@@ -308,7 +314,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			if pma.effectivePerms.Write {
 				perms := pma.effectivePerms
 				perms.Write = false
-				if err := mm.protectASLocked(srcpseg.Range(), perms); err != nil {
+				if err := writeProtect(srcpseg.Range(), perms); err != nil {
 					droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
 					return nil, err
 				}

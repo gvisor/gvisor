@@ -783,6 +783,74 @@ func (as *forkRecordingAddressSpace) VisitForkTranslations(ar hostarch.AddrRange
 	return nil
 }
 
+type forkProtectionProbe struct {
+	platform.AddressSpace
+	parked         []hostarch.AddrRange
+	disjointVisits int
+	downgrades     []hostarch.AddrRange
+}
+
+func (as *forkProtectionProbe) Protect(addr hostarch.Addr, length uint64, at hostarch.AccessType) error {
+	ar, _ := addr.ToRange(length)
+	if !at.Any() {
+		as.parked = append(as.parked, ar)
+	} else {
+		for _, parked := range as.parked {
+			if !parked.Overlaps(ar) {
+				as.disjointVisits++
+			}
+		}
+	}
+	return as.AddressSpace.Protect(addr, length, at)
+}
+func (as *forkProtectionProbe) WriteProtectForFork(ar hostarch.AddrRange, at hostarch.AccessType) error {
+	if at == hostarch.Read {
+		as.downgrades = append(as.downgrades, ar)
+	}
+	return as.AddressSpace.Protect(ar.Start, uint64(ar.Length()), at)
+}
+func TestForkWriteProtectSkipsDisjointParkedTranslations(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	parent := &forkProtectionProbe{AddressSpace: mm.as}
+	mm.as = parent
+	const runs = 4
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   2 * runs * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range runs {
+		if err := mm.MProtect(addr+hostarch.Addr(2*i+1)*pageSizeAddr, pageSize, hostarch.NoAccess, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(parent.parked) != runs {
+		t.Fatalf("parked %v, want %d inaccessible runs", parent.parked, runs)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if parent.disjointVisits != 0 {
+		t.Errorf("fork visited disjoint parked translations %d times, want 0", parent.disjointVisits)
+	}
+	if len(parent.downgrades) != runs {
+		t.Fatalf("fork write-protected %v, want %d writable runs", parent.downgrades, runs)
+	}
+	for i, got := range parent.downgrades {
+		want, _ := (addr + hostarch.Addr(2*i)*pageSizeAddr).ToRange(pageSize)
+		if got != want {
+			t.Errorf("write-protected %v, want %v", got, want)
+		}
+	}
+}
 func TestForkDoesNotInstallUnmappedPrivatePMA(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
