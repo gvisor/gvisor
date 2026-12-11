@@ -228,10 +228,19 @@ func (as *addressSpace) mapFileLocked(addr hostarch.Addr, f memmap.File, fr memm
 
 // Protect implements platform.AddressSpace.Protect.
 func (as *addressSpace) Protect(addr hostarch.Addr, length uint64, at hostarch.AccessType) error {
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
+	return as.protect(ar, at, &as.protected)
+}
+
+// WriteProtectForFork only downgrades writable PMAs, which cannot contain parked translations.
+func (as *addressSpace) WriteProtectForFork(ar hostarch.AddrRange, at hostarch.AccessType) error {
+	return as.protect(ar, at, &pagetables.ParkedTranslations{})
+}
+
+func (as *addressSpace) protect(ar hostarch.AddrRange, at hostarch.AccessType, parked *pagetables.ParkedTranslations) error {
 	as.mu.Lock()
 	defer as.mu.Unlock()
-	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
-	if as.protected.Protect(as.pageTables, ar, at, nil) {
+	if parked.Protect(as.pageTables, ar, at, nil) {
 		as.invalidate()
 		as.pageTables.Allocator.Recycle()
 	}

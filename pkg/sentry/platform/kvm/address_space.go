@@ -246,13 +246,22 @@ func (as *addressSpace) unmapLocked(addr hostarch.Addr, length uint64) bool {
 
 // Protect implements platform.AddressSpace.Protect.
 func (as *addressSpace) Protect(addr hostarch.Addr, length uint64, at hostarch.AccessType) error {
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
+	return as.protect(ar, at, &as.protected)
+}
+
+// WriteProtectForFork only downgrades writable PMAs, which cannot contain parked translations.
+func (as *addressSpace) WriteProtectForFork(ar hostarch.AddrRange, at hostarch.AccessType) error {
+	return as.protect(ar, at, &pagetables.ParkedTranslations{})
+}
+
+func (as *addressSpace) protect(ar hostarch.AddrRange, at hostarch.AccessType, parked *pagetables.ParkedTranslations) error {
 	as.mu.Lock()
 	defer as.mu.Unlock()
-	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
 	allocator := as.pageTables.Allocator.(*allocator)
 	allocator.cpu = as.machine.getForPageTables()
 	defer as.machine.putForPageTables(allocator.cpu)
-	if as.protected.Protect(as.pageTables, ar, at, func() { bluepill(allocator.cpu) }) {
+	if parked.Protect(as.pageTables, ar, at, func() { bluepill(allocator.cpu) }) {
 		as.invalidate()
 		as.pageTables.Allocator.Recycle()
 	}
