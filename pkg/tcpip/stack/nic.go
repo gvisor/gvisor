@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
@@ -61,6 +62,10 @@ type nic struct {
 	multicast bool
 
 	stats sharedStats
+
+	// Packet updates may run concurrently under a shared lock. An exclusive
+	// snapshot waits for every packet to be counted in both counters.
+	packetStatsMu sync.RWMutex `state:"nosave"`
 
 	// enableDisableMu is used to synchronize attempts to enable/disable the NIC.
 	// Without this mutex, calls to enable/disable the NIC may interleave and
@@ -547,9 +552,15 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
 		return err
 	}
 
-	n.stats.tx.packets.Increment()
-	n.stats.tx.bytes.IncrementBy(uint64(pkt.Size()))
+	n.recordPacket(&n.stats.tx, uint64(pkt.Size()))
 	return nil
+}
+
+func (n *nic) recordPacket(stats *multiCounterNICPacketStats, size uint64) {
+	n.packetStatsMu.RLock()
+	stats.bytes.IncrementBy(size)
+	stats.packets.Increment()
+	n.packetStatsMu.RUnlock()
 }
 
 // setSpoofing enables or disables address spoofing.
@@ -897,8 +908,7 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
 		return
 	}
 
-	n.stats.rx.packets.Increment()
-	n.stats.rx.bytes.IncrementBy(uint64(pkt.Data().Size()))
+	n.recordPacket(&n.stats.rx, uint64(pkt.Data().Size()))
 
 	networkEndpoint := n.getNetworkEndpoint(protocol)
 	if networkEndpoint == nil {
