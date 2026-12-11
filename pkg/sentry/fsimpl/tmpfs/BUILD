@@ -139,6 +139,7 @@ go_library(
         "//pkg/sync",
         "//pkg/sync/locking",
         "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
@@ -181,5 +182,6 @@ go_test(
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/vfs",
         "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
