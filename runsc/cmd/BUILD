@@ -137,7 +137,6 @@ go_test(
         "//pkg/state/statefile",
         "//pkg/state/wire",
         "//pkg/sync",
-        "//pkg/tcpip",
         "//pkg/test/sandboxposture",
         "//pkg/test/testutil",
         "//runsc/boot/sentryapi",

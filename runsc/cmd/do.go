@@ -258,7 +258,7 @@ func (c *Do) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommand
 	if conf.Network == config.NetworkNone {
 		addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
 	} else if conf.Rootless {
-		clean, err := c.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, readHostResolvConf)
+		clean, err := c.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, readHostResolvConf)
 		if err != nil {
 			return util.Errorf("Error setting up rootless network: %v", err)
 		}
@@ -324,12 +324,7 @@ func mountCovers(dst, target string) bool {
 // mountOverlaps reports whether a mount at dst covers, equals, or lies beneath
 // target.
 func mountOverlaps(dst, target string) bool {
-	if dst == "" || target == "" {
-		return false
-	}
-	dst = filepath.Clean(dst)
-	target = filepath.Clean(target)
-	return mountCovers(dst, target) || strings.HasPrefix(dst, target+"/")
+	return mountCovers(dst, target) || mountCovers(target, dst)
 }
 
 func containerRelPath(cleanRoot, path string) (string, bool) {
@@ -414,7 +409,6 @@ func (c *Do) setupRootlessNet(
 	conf *config.Config,
 	spec *specs.Spec,
 	resolvePasst func(*config.Config) (string, error),
-	checkPasstVersion func(string) error,
 	readResolvConf func() string,
 ) (func(), error) {
 	if conf.Network != config.NetworkSandbox {
@@ -424,13 +418,8 @@ func (c *Do) setupRootlessNet(
 	if err != nil {
 		return c.fallbackToHost(conf, err)
 	}
-	if passtBin == "" {
-		return func() {}, nil
-	}
-	if checkPasstVersion != nil {
-		if err := checkPasstVersion(passtBin); err != nil {
-			return c.fallbackToHost(conf, err)
-		}
+	if err := sandbox.CheckPasstVersion(passtBin); err != nil {
+		return c.fallbackToHost(conf, err)
 	}
 	c.notifyInfo("*** Using passt (%s) for rootless sandbox networking ***", passtBin)
 	// passt and netgofer give the sandbox its network. The sandbox gets a new,
@@ -465,11 +454,7 @@ func (c *Do) setupRootlessNet(
 			return func() {}, nil
 		}
 	}
-	var hostResolvConf string
-	if readResolvConf != nil {
-		hostResolvConf = readResolvConf()
-	}
-	return mountPrivateReadonlyFile("/etc/resolv.conf", passtResolvConf(hostResolvConf, readHostIPv4Addrs), spec)
+	return mountPrivateReadonlyFile("/etc/resolv.conf", passtResolvConf(readResolvConf(), readHostIPv4Addrs()), spec)
 }
 
 func hasControlChars(s string) bool {
@@ -525,14 +510,9 @@ func passtNameserverCandidate(ip4 [4]byte) bool {
 // egress filter) along with search, domain, and options lines. When no
 // nameserver remains, it falls back to plain "nameserver 8.8.8.8" without host
 // search, domain, or options lines (for example, host options such as trust-ad
-// assume a local trusted resolver). readHostAddrs returns the host interface
-// addresses; passtResolvConf calls it at most once, and only for a candidate
-// nameserver.
-func passtResolvConf(hostResolvConf string, readHostAddrs func() map[[4]byte]struct{}) string {
-	var (
-		hostAddrs     map[[4]byte]struct{}
-		hostAddrsRead bool
-	)
+// assume a local trusted resolver). hostAddrs holds the host interface
+// addresses, which the sandbox cannot reach.
+func passtResolvConf(hostResolvConf string, hostAddrs map[[4]byte]struct{}) string {
 	var nameservers []string
 	var searchLines []string
 	var optionLines []string
@@ -575,17 +555,8 @@ func passtResolvConf(hostResolvConf string, readHostAddrs func() map[[4]byte]str
 			if !passtNameserverCandidate(ip4) {
 				continue
 			}
-			if !hostAddrsRead {
-				hostAddrsRead = true
-				if readHostAddrs != nil {
-					hostAddrs = readHostAddrs()
-				}
-			}
 			if _, ok := hostAddrs[ip4]; ok {
 				continue
-			}
-			if nameservers == nil {
-				nameservers = make([]string, 0, 3)
 			}
 			nameservers = append(nameservers, "nameserver "+addr.String())
 		case "search", "domain":

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,7 +29,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
-	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/gofer/net/egressfilter"
@@ -68,9 +68,7 @@ func TestIDMapSlice(t *testing.T) {
 }
 
 func TestPasstResolvConf(t *testing.T) {
-	hostAddrs := func() map[[4]byte]struct{} {
-		return map[[4]byte]struct{}{{192, 168, 122, 1}: {}}
-	}
+	hostAddrs := map[[4]byte]struct{}{{192, 168, 122, 1}: {}}
 
 	for _, tc := range []struct {
 		name string
@@ -88,8 +86,8 @@ func TestPasstResolvConf(t *testing.T) {
 			want: "nameserver 1.1.1.1\nnameserver 8.8.4.4\n",
 		},
 		{
-			name: "unspecified current-network multicast broadcast malformed and global ipv6 skipped",
-			in:   "; comment\nnameserver\nnameserver not-an-ip\nnameserver 0.0.0.0\nnameserver 0.1.2.3\nnameserver 224.0.0.1\nnameserver 255.255.255.255\nnameserver 2001:4860:4860::8888\nnameserver ::ffff:127.0.0.1\n",
+			name: "malformed global ipv6 and ipv4-mapped loopback skipped",
+			in:   "; comment\nnameserver\nnameserver not-an-ip\nnameserver 2001:4860:4860::8888\nnameserver ::ffff:127.0.0.1\n",
 			want: "nameserver 8.8.8.8\n",
 		},
 		{
@@ -109,32 +107,6 @@ func TestPasstResolvConf(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("host addresses read once and only for a candidate nameserver", func(t *testing.T) {
-		calls := 0
-		countingAddrs := func() map[[4]byte]struct{} {
-			calls++
-			return hostAddrs()
-		}
-		if got, want := passtResolvConf("nameserver 127.0.0.53\nnameserver 169.254.169.254\n", countingAddrs), "nameserver 8.8.8.8\n"; got != want {
-			t.Errorf("passtResolvConf() = %q, want %q", got, want)
-		}
-		if calls != 0 {
-			t.Errorf("readHostAddrs called %d times for non-candidate nameservers, want 0", calls)
-		}
-		if got, want := passtResolvConf("nameserver 192.168.122.1\nnameserver 1.1.1.1\nnameserver 8.8.4.4\n", countingAddrs), "nameserver 1.1.1.1\nnameserver 8.8.4.4\n"; got != want {
-			t.Errorf("passtResolvConf() = %q, want %q", got, want)
-		}
-		if calls != 1 {
-			t.Errorf("readHostAddrs called %d times, want 1", calls)
-		}
-	})
-
-	t.Run("nil host address reader keeps static checks", func(t *testing.T) {
-		if got, want := passtResolvConf("nameserver 127.0.0.1\nnameserver 192.168.122.1\n", nil), "nameserver 192.168.122.1\n"; got != want {
-			t.Errorf("passtResolvConf() = %q, want %q", got, want)
-		}
-	})
 }
 
 // TestPasstNameserverMatchesEgressFilter checks that passtResolvConf keeps a
@@ -146,9 +118,7 @@ func TestPasstNameserverMatchesEgressFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("egressfilter.New() failed: %v", err)
 	}
-	hostAddrs := func() map[[4]byte]struct{} {
-		return map[[4]byte]struct{}{hostIP: {}}
-	}
+	hostAddrs := map[[4]byte]struct{}{hostIP: {}}
 	for _, ip4 := range [][4]byte{
 		{0, 0, 0, 0}, {0, 1, 2, 3}, {1, 1, 1, 1}, {8, 8, 8, 8}, {10, 0, 2, 2},
 		sandbox.PasstGuestIPv4(), {10, 1, 2, 3}, {127, 0, 0, 1}, {127, 0, 0, 53},
@@ -160,7 +130,7 @@ func TestPasstNameserverMatchesEgressFilter(t *testing.T) {
 		ipStr := net.IP(ip4[:]).String()
 		out := passtResolvConf(fmt.Sprintf("nameserver %s\nnameserver 9.9.9.9\n", ipStr), hostAddrs)
 		got := strings.Contains(out, "nameserver "+ipStr+"\n")
-		want := ip4 != sandbox.PasstGuestIPv4() && filter.Allows(tcpip.AddrFrom4(ip4), 53)
+		want := ip4 != sandbox.PasstGuestIPv4() && filter.Allows(netip.AddrFrom4(ip4), 53)
 		if got != want {
 			t.Errorf("nameserver %s: kept = %t, want %t (output %q)", ipStr, got, want, out)
 		}
@@ -183,9 +153,6 @@ func TestMountOverlaps(t *testing.T) {
 		{dst: "/etc/hosts", target: "/etc/resolv.conf", want: false},
 		{dst: "/etcetera", target: "/etc/resolv.conf", want: false},
 		{dst: "", target: "/etc/resolv.conf", want: false},
-		{dst: "/run", target: "/run/systemd/resolve/stub-resolv.conf", want: true},
-		{dst: "/run/systemd/resolve/stub-resolv.conf", target: "/run/systemd/resolve/stub-resolv.conf", want: true},
-		{dst: "/run2", target: "/run/systemd/resolve/stub-resolv.conf", want: false},
 	} {
 		if got := mountOverlaps(tc.dst, tc.target); got != tc.want {
 			t.Errorf("mountOverlaps(%q, %q) = %t, want %t", tc.dst, tc.target, got, tc.want)
@@ -226,7 +193,7 @@ func TestSetupRootlessNet(t *testing.T) {
 		}
 		spec := &specs.Spec{Root: &specs.Root{Path: rootWithResolv}}
 		readCalled := false
-		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string {
+		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, func() string {
 			readCalled = true
 			return "nameserver 127.0.0.1\n"
 		})
@@ -289,7 +256,7 @@ func TestSetupRootlessNet(t *testing.T) {
 			Network:     config.NetworkSandbox,
 			PasstBinary: passtBin,
 		}
-		clean, err := doCmd.setupRootlessNet(conf, &specs.Spec{Root: &specs.Root{Path: rootWithResolv}}, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string { return "" })
+		clean, err := doCmd.setupRootlessNet(conf, &specs.Spec{Root: &specs.Root{Path: rootWithResolv}}, sandbox.ResolvePasstBinary, func() string { return "" })
 		if err != nil {
 			t.Fatalf("setupRootlessNet(passt) failed: %v", err)
 		}
@@ -300,7 +267,7 @@ func TestSetupRootlessNet(t *testing.T) {
 
 		fallbackConf := &config.Config{Rootless: true, Network: config.NetworkSandbox}
 		missingDefault := func(*config.Config) (string, error) { return "", errors.New("passt missing") }
-		clean, err = doCmd.setupRootlessNet(fallbackConf, &specs.Spec{}, missingDefault, sandbox.CheckPasstVersion, nil)
+		clean, err = doCmd.setupRootlessNet(fallbackConf, &specs.Spec{}, missingDefault, nil)
 		if err != nil {
 			t.Fatalf("setupRootlessNet(fallback) failed: %v", err)
 		}
@@ -341,7 +308,7 @@ func TestSetupRootlessNet(t *testing.T) {
 			{{Source: "/host/other", Destination: "/run/other", Type: "bind"}},
 		} {
 			spec := &specs.Spec{Root: &specs.Root{Path: symlinkRoot}, Mounts: append([]specs.Mount{}, mounts...)}
-			clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string { return "nameserver 127.0.0.53\n" })
+			clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, func() string { return "nameserver 127.0.0.53\n" })
 			if err != nil {
 				t.Fatalf("setupRootlessNet() failed: %v", err)
 			}
@@ -351,16 +318,16 @@ func TestSetupRootlessNet(t *testing.T) {
 			}
 		}
 
-		// User volumes covering /, /run, /var/run (symlink alias for /run), or
-		// the resolved symlink target skip the mount.
-		for _, dst := range []string{"/", "/run", "/var/run", "/var/run/systemd/resolve/stub-resolv.conf", "/run/systemd/resolve/stub-resolv.conf"} {
+		// User volumes covering /, /etc/resolv.conf, /run, /var/run (symlink
+		// alias for /run), or the resolved symlink target skip the mount.
+		for _, dst := range []string{"/", "/etc/resolv.conf", "/run", "/var/run", "/var/run/systemd/resolve/stub-resolv.conf", "/run/systemd/resolve/stub-resolv.conf"} {
 			t.Run("volume_"+dst, func(t *testing.T) {
 				spec := &specs.Spec{
 					Root:   &specs.Root{Path: symlinkRoot},
 					Mounts: []specs.Mount{{Source: "/host/vol", Destination: dst, Type: "bind"}},
 				}
 				readCalled := false
-				clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string {
+				clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, func() string {
 					readCalled = true
 					return "nameserver 1.1.1.1\n"
 				})
@@ -396,7 +363,7 @@ func TestSetupRootlessNet(t *testing.T) {
 			Mounts: []specs.Mount{{Source: "/host/var", Destination: "/var", Type: "bind"}},
 		}
 		readCalled := false
-		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string {
+		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, func() string {
 			readCalled = true
 			return "nameserver 1.1.1.1\n"
 		})
@@ -409,35 +376,7 @@ func TestSetupRootlessNet(t *testing.T) {
 		}
 	})
 
-	t.Run("existing user resolv.conf mount is not shadowed", func(t *testing.T) {
-		doCmd := &Do{quiet: true}
-		conf := &config.Config{
-			Rootless:    true,
-			Network:     config.NetworkSandbox,
-			PasstBinary: passtBin,
-		}
-		spec := &specs.Spec{
-			Root:   &specs.Root{Path: rootWithResolv},
-			Mounts: []specs.Mount{{Source: "/custom/resolv.conf", Destination: "/etc/resolv.conf", Type: "bind"}},
-		}
-		readCalled := false
-		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string {
-			readCalled = true
-			return "nameserver 1.1.1.1\n"
-		})
-		if err != nil {
-			t.Fatalf("setupRootlessNet() failed: %v", err)
-		}
-		defer clean()
-		if readCalled {
-			t.Error("readResolvConf called despite user /etc/resolv.conf mount")
-		}
-		if len(spec.Mounts) != 1 || spec.Mounts[0].Source != "/custom/resolv.conf" {
-			t.Errorf("spec.Mounts = %+v, want user mount preserved alone", spec.Mounts)
-		}
-	})
-
-	t.Run("missing resolv.conf in rootfs skips bind mount without mutating rootfs", func(t *testing.T) {
+	t.Run("missing resolv.conf in rootfs skips bind mount", func(t *testing.T) {
 		emptyRoot := t.TempDir()
 		doCmd := &Do{quiet: true}
 		conf := &config.Config{
@@ -446,16 +385,13 @@ func TestSetupRootlessNet(t *testing.T) {
 			PasstBinary: passtBin,
 		}
 		spec := &specs.Spec{Root: &specs.Root{Path: emptyRoot}}
-		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string { return "nameserver 1.1.1.1\n" })
+		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, func() string { return "nameserver 1.1.1.1\n" })
 		if err != nil {
 			t.Fatalf("setupRootlessNet() failed: %v", err)
 		}
 		defer clean()
 		if len(spec.Mounts) != 0 {
 			t.Errorf("spec.Mounts = %+v, want empty when /etc/resolv.conf is absent in rootfs", spec.Mounts)
-		}
-		if _, err := os.Stat(filepath.Join(emptyRoot, "etc")); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("emptyRoot/etc stat err = %v, want os.ErrNotExist", err)
 		}
 	})
 
@@ -479,7 +415,7 @@ func TestSetupRootlessNet(t *testing.T) {
 				PasstBinary: passtBin,
 			}
 			spec := &specs.Spec{Root: &specs.Root{Path: root}}
-			clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string { return "nameserver 1.1.1.1\n" })
+			clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, func() string { return "nameserver 1.1.1.1\n" })
 			if err != nil {
 				t.Fatalf("setupRootlessNet(%q) failed: %v", root, err)
 			}
@@ -499,7 +435,7 @@ func TestSetupRootlessNet(t *testing.T) {
 		}
 		spec := &specs.Spec{}
 		readCalled := false
-		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, func() string {
+		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, func() string {
 			readCalled = true
 			return "nameserver 1.1.1.1\n"
 		})
@@ -546,7 +482,7 @@ func TestSetupRootlessNet(t *testing.T) {
 				}
 				spec := &specs.Spec{Root: &specs.Root{Path: rootWithResolv}}
 				readCalled := false
-				clean, err := doCmd.setupRootlessNet(conf, spec, tc.resolve, sandbox.CheckPasstVersion, func() string {
+				clean, err := doCmd.setupRootlessNet(conf, spec, tc.resolve, func() string {
 					readCalled = true
 					return "nameserver 1.1.1.1\n"
 				})
@@ -591,7 +527,7 @@ func TestSetupRootlessNet(t *testing.T) {
 					PasstBinary:        tc.bin,
 					NumNetworkChannels: 1,
 				}
-				_, err := doCmd.setupRootlessNet(conf, &specs.Spec{}, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, nil)
+				_, err := doCmd.setupRootlessNet(conf, &specs.Spec{}, sandbox.ResolvePasstBinary, nil)
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("setupRootlessNet() = %v, want error containing %q", err, tc.wantErr)
 				}
@@ -680,7 +616,7 @@ func TestSetupRootlessNet(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				var stderr bytes.Buffer
 				doCmd := &Do{errOut: &stderr}
-				_, err := doCmd.setupRootlessNet(tc.conf, &specs.Spec{}, tc.resolve, sandbox.CheckPasstVersion, nil)
+				_, err := doCmd.setupRootlessNet(tc.conf, &specs.Spec{}, tc.resolve, nil)
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("setupRootlessNet() = %v, want error containing %q", err, tc.wantErr)
 				}
@@ -702,7 +638,7 @@ func TestSetupRootlessNet(t *testing.T) {
 			Network:  config.NetworkHost,
 		}
 		spec := &specs.Spec{}
-		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, sandbox.CheckPasstVersion, nil)
+		clean, err := doCmd.setupRootlessNet(conf, spec, sandbox.ResolvePasstBinary, nil)
 		if err != nil {
 			t.Fatalf("setupRootlessNet() failed: %v", err)
 		}

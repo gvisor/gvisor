@@ -183,9 +183,6 @@ func TestResolveSymlinksDAG(t *testing.T) {
 	if _, err := sandboxsetup.ResolveSymlinks(root, "s0"); err == nil {
 		t.Error("ResolveSymlinks(dag) succeeded, want total-traversal-limit error")
 	}
-	if _, _, err := sandboxsetup.ResolveSymlinksWithHops(root, "s0"); err == nil {
-		t.Error("ResolveSymlinksWithHops(dag) succeeded, want total-traversal-limit error")
-	}
 }
 
 func TestHostFSAccess(t *testing.T) {

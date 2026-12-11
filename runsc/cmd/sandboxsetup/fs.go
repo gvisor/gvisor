@@ -71,13 +71,6 @@ func CopyFile(dst, src string) error {
 	return err
 }
 
-func pathWithinRoot(cleanRoot, path string) bool {
-	if cleanRoot == "/" {
-		return strings.HasPrefix(path, "/")
-	}
-	return path == cleanRoot || strings.HasPrefix(path, cleanRoot+"/")
-}
-
 // ResolveSymlinks walks 'rel' having 'root' as the root directory. If there
 // are symlinks, they are evaluated relative to 'root' to ensure the end
 // result is the same as if the process was running inside the container.
@@ -108,13 +101,13 @@ func resolveSymlinksImpl(root, base, rel string, remaining *uint, symlinks *[]st
 	var lastFI os.FileInfo
 	rel = filepath.Clean(rel)
 	for _, name := range strings.Split(rel, string(filepath.Separator)) {
-		if name == "" || name == "." {
+		if name == "" {
 			continue
 		}
 		// Note that Join() resolves things like ".." and returns a
 		// clean path.
 		path := filepath.Join(base, name)
-		if !pathWithinRoot(root, path) {
+		if !strings.HasPrefix(path, root) {
 			// One cannot '..' their way out of root.
 			base = root
 			lastFI = nil
