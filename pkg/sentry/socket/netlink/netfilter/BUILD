@@ -8,6 +8,7 @@ package(
 go_library(
     name = "netfilter",
     srcs = [
+        "ctnetlink.go",
         "ipset.go",
         "protocol.go",
     ],
@@ -27,6 +28,8 @@ go_library(
         "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/sentry/socket/netstack",
         "//pkg/syserr",
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
         "//pkg/tcpip/nftables",
         "//pkg/tcpip/stack",
     ],
