@@ -713,6 +713,35 @@ TEST(ProcSysNetIpv6KeepAddrOnDown, CanReadAndWrite) {
   EXPECT_EQ(buf, to_write);
 }
 
+TEST(ProcSysNetIpv4DevicePolicy, SettingsBelongToNetworkNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          IsRunningWithHostinet());
+  const FileDescriptor parent =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore([&] {
+    EXPECT_THAT(setns(parent.get(), CLONE_NEWNET), SyscallSucceeds());
+  });
+  constexpr char kFilter[] = "/proc/sys/net/ipv4/conf/lo/rp_filter";
+  const auto before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  ASSERT_NO_ERRNO(SetContents(kFilter, "2\n"));
+  ASSERT_NO_ERRNO(SetContents("/proc/sys/net/ipv4/conf/default/rp_filter", "1\n"));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter)), "2\n");
+  for (const char* path : {"/proc/sys/net/ipv4/conf/all/src_valid_mark",
+                           "/proc/sys/net/ipv4/conf/lo/proxy_arp"}) {
+    ASSERT_NO_ERRNO(SetContents(path, "1\n"));
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(path)), "1\n");
+  }
+  const auto child = ASSERT_NO_ERRNO_AND_VALUE(Open(kFilter, O_RDONLY));
+  ASSERT_THAT(setns(parent.get(), CLONE_NEWNET), SyscallSucceeds());
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter)), before);
+  char value[2];
+  ASSERT_THAT(pread(child.get(), value, sizeof(value), 0),
+              SyscallSucceedsWithValue(sizeof(value)));
+  EXPECT_EQ(std::string(value, sizeof(value)), "2\n");
+}
+
 TEST(ProcSysNetIpv4IpForward, DefaultValueEqZero) {
   // Test is only valid in sandbox. Not hermetic in native tests
   // running on a arbitrary machine.

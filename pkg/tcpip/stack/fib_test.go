@@ -572,6 +572,79 @@ func TestSourceAddressOfARouteWithoutAddressIsStable(t *testing.T) {
 	}
 }
 
+// TestProxyARPSkipsProbesMulticastAndLoopback checks the requests that
+// arp_process() of Linux never answers for another host: a duplicate address
+// probe from 0.0.0.0, and a request for a multicast or loopback address.
+func TestProxyARPSkipsProbesMulticastAndLoopback(t *testing.T) {
+	s := newFibStack(t)
+	const cali = tcpip.NICID(3)
+	if err := s.CreateNICWithOptions(cali, channel.New(8, 1500, ""), stack.NICOptions{Name: "cali0"}); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if _, err := s.SetNICForwarding(cali, ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetNICForwarding: %v", err)
+	}
+	if err := s.SetIPv4DeviceSetting("cali0", stack.IPv4ProxyARP, 1); err != nil {
+		t.Fatalf("enable proxy ARP: %s", err)
+	}
+	pod := fibAddr(10, 5, 0, 2)
+	for _, tc := range []struct {
+		name           string
+		sender, target netip.Addr
+		want           bool
+	}{
+		{"gateway of a pod", pod, fibAddr(169, 254, 1, 1), true},
+		{"host behind another NIC", pod, fibAddr(10, 0, 0, 77), true},
+		{"duplicate address probe", fibAddr(0, 0, 0, 0), fibAddr(169, 254, 1, 1), false},
+		{"multicast target", pod, fibAddr(224, 0, 0, 251), false},
+		{"loopback target", pod, fibAddr(127, 0, 0, 1), false},
+	} {
+		if got := s.ProxyARPReply(cali, tc.sender, tc.target); got != tc.want {
+			t.Errorf("%s: ProxyARPReply = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestReversePathSeesAddressChanges checks that the reverse path check follows
+// the addresses of the NICs. An address of the host is not a valid source, and
+// the stack remembers the addresses between packets, so a change must reach the
+// next check.
+func TestReversePathSeesAddressChanges(t *testing.T) {
+	s := newFibStack(t)
+	src := fibAddr(10, 0, 0, 77)
+	valid := func() bool {
+		return s.ReversePathValid(fibEth0, src, fibAddr(10, 0, 0, 2), 0, ipv4.ProtocolNumber, stack.ReversePathStrict, false)
+	}
+	if !valid() {
+		t.Fatalf("a source on the subnet of eth0 is not valid before the address exists")
+	}
+	pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(src, 32)}
+	if err := s.AddProtocolAddress(fibWG0, pa, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	if valid() {
+		t.Errorf("a source that wg0 owns is valid, want invalid")
+	}
+	if err := s.RemoveAddress(fibWG0, src); err != nil {
+		t.Fatalf("RemoveAddress: %v", err)
+	}
+	if !valid() {
+		t.Errorf("a source that no NIC owns any more is invalid, want valid")
+	}
+	if err := s.AddProtocolAddress(fibWG0, pa, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	if valid() {
+		t.Fatalf("a source that wg0 owns is valid, want invalid")
+	}
+	if err := s.RemoveNIC(fibWG0); err != nil {
+		t.Fatalf("RemoveNIC: %v", err)
+	}
+	if !valid() {
+		t.Errorf("a source of a removed NIC is invalid, want valid")
+	}
+}
+
 // newCalicoStack returns a stack like a Calico node: eth0 with an address, and
 // count links without an address, each with a host route to one pod.
 func newCalicoStack(tb testing.TB, count int) *stack.Stack {
@@ -598,6 +671,21 @@ func newCalicoStack(tb testing.TB, count int) *stack.Stack {
 		s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(fibAddr(10, 42, 0, byte(i)), 32), NIC: id})
 	}
 	return s
+}
+
+// BenchmarkReversePathValid measures the reverse path check of one packet from
+// a pod on a node with 200 pod links, as every packet of a pod passes it.
+func BenchmarkReversePathValid(b *testing.B) {
+	s := newCalicoStack(b, 200)
+	src, dst := fibAddr(10, 42, 0, 100), fibAddr(10, 0, 2, 15)
+	in := tcpip.NICID(102)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !s.ReversePathValid(in, src, dst, 0, ipv4.ProtocolNumber, stack.ReversePathStrict, false) {
+			b.Fatal("the source of a pod is not valid")
+		}
+	}
 }
 
 // BenchmarkFindRoute measures a route lookup on a Calico node with 200 pod
@@ -771,5 +859,61 @@ func TestFIBUnspecifiedAddrsAndInvalidPrefix(t *testing.T) {
 	}
 	if _, err := s.FindRouteFlow(stack.RouteFlow{Source: netip.MustParseAddr("0.0.0.0")}, 0, netip.Addr{}, fibAddr(8, 8, 8, 8), ipv4.ProtocolNumber, false); err == nil {
 		t.Error("explicit 0.0.0.0 source missed 0.0.0.0/1 blackhole rule")
+	}
+}
+
+func TestReversePathWithSourceValidMark(t *testing.T) {
+	s := newFibStack(t)
+	peer := fibAddr(198, 51, 100, 2)
+	local := fibAddr(10, 9, 0, 2)
+	s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(peer, 32), NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
+	if err := s.AddRule(ipv4.ProtocolNumber, stack.PolicyRule{Priority: 100, Table: 100, Mark: 1, MarkMask: 1, Action: stack.RuleActionToTable, SuppressPrefixLen: -1}, stack.RuleInsert{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetIPv4DeviceSetting("all", stack.IPv4RPFilter, 1); err != nil {
+		t.Fatal(err)
+	}
+	if s.SourceAddressValid(fibWG0, peer, local, 1, header.UDPProtocolNumber) {
+		t.Fatal("packet was accepted when its mark was not valid for source validation")
+	}
+	if err := s.SetIPv4DeviceSetting("wg0", stack.IPv4SourceValidMark, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !s.SourceAddressValid(fibWG0, peer, local, 1, header.UDPProtocolNumber) {
+		t.Fatal("marked packet was rejected despite a matching reverse route on the ingress device")
+	}
+	if s.SourceAddressValid(fibWG0, peer, local, 0, header.UDPProtocolNumber) {
+		t.Fatal("unmarked packet incorrectly used the marked reverse route")
+	}
+}
+
+func TestRestoreNamespacePolicyDoesNotReattachRoutesToReusedNICID(t *testing.T) {
+	s := newFibStack(t)
+	dst := fibAddr(198, 51, 100, 7)
+	s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(dst, 32), RouteAttrs: tcpip.RouteAttrs{Type: tcpip.RouteTypeBlackhole}})
+	if err := s.SetIPv4DeviceSetting("wg0", stack.IPv4RPFilter, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetIPv4DeviceSetting("default", stack.IPv4RPFilter, 1); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := s.SaveNamespacePolicy()
+	restored := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	t.Cleanup(restored.Destroy)
+	if err := restored.RestoreNamespacePolicy(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.CreateNICWithOptions(fibWG0, channel.New(0, 1500, ""), stack.NICOptions{Name: "replacement"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := restored.IPv4DeviceSetting("replacement", stack.IPv4RPFilter); err != nil || got != 1 {
+		t.Errorf("replacement rp_filter = (%d, %v), want the namespace default 1", got, err)
+	}
+	_, err := restored.LookupRoute(stack.RouteFlow{}, 0, netip.Addr{}, dst, ipv4.ProtocolNumber)
+	if _, ok := err.(*tcpip.ErrRouteBlackhole); !ok {
+		t.Errorf("restored reject route lookup = %v, want blackhole", err)
+	}
+	if _, err := restored.LookupRoute(stack.RouteFlow{}, 0, netip.Addr{}, fibAddr(10, 0, 0, 7), ipv4.ProtocolNumber); err == nil {
+		t.Error("route referencing an unsaved NIC survived reconstruction")
 	}
 }
