@@ -99,6 +99,8 @@ type Stack struct {
 
 	fib fibState
 
+	neighborTables neighborTables
+
 	// +checklocks:mu
 	ipv4AllDevices ipv4DeviceConfig
 	// +checklocks:mu
@@ -1156,6 +1158,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 	}
 	n.ipv4Device = s.ipv4DefaultDevice
 	s.nics[id] = n
+	n.registerNeighborCaches()
 	s.nicsChanged()
 	if n.kind == "tun" {
 		s.preservedNICs[id] = n
@@ -1261,6 +1264,7 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 		return nil, &tcpip.ErrUnknownNICID{}
 	}
 	delete(s.nics, id)
+	nic.unregisterNeighborCaches()
 	s.nicsChanged()
 	delete(s.preservedNICs, id)
 
@@ -2258,6 +2262,7 @@ func (s *Stack) RestoreCleanupEndpoints(es []TransportEndpoint) {
 //
 // Endpoints created or modified during this call may not get closed.
 func (s *Stack) Close() {
+	s.pauseNeighborGC()
 	for _, e := range s.RegisteredEndpoints() {
 		e.Abort()
 	}
@@ -2315,6 +2320,7 @@ func (s *Stack) Destroy() {
 
 // Pause pauses any protocol level background workers.
 func (s *Stack) Pause() {
+	s.pauseNeighborGC()
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
@@ -2333,6 +2339,9 @@ func (s *Stack) ResetConfig() {
 	nics := make(map[tcpip.NICID]*nic)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, n := range s.nics {
+		n.unregisterNeighborCaches()
+	}
 	s.nics = nics
 	s.nicsChanged()
 	s.loopbackNIC = nil
@@ -2360,6 +2369,7 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 		nic.stack = s
 		s.nics[id] = nic
 		s.nicsChanged()
+		nic.registerNeighborCaches()
 		if nic.IsLoopback() {
 			s.loopbackNIC = nic
 		} else if s.externalNetworkingDisabled {
@@ -2379,6 +2389,7 @@ func (s *Stack) Restore() {
 		nic.stack = s
 		s.nics[id] = nic
 		s.nicsChanged()
+		nic.registerNeighborCaches()
 		nic.NetworkLinkEndpoint.SetOnCloseAction(func() {
 			s.RemoveNIC(id)
 		})
@@ -2438,6 +2449,7 @@ func (s *Stack) Restore() {
 	for _, p := range s.transportProtocols {
 		p.proto.Restore()
 	}
+	s.resumeNeighborGC()
 }
 
 // Resume resumes the stack after a save.
@@ -2464,6 +2476,7 @@ func (s *Stack) Resume() {
 	for _, p := range s.transportProtocols {
 		p.proto.Resume()
 	}
+	s.resumeNeighborGC()
 }
 
 // RegisterPacketEndpoint registers ep with the stack, causing it to receive
