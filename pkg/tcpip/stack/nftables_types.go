@@ -26,6 +26,9 @@ import (
 // nf_hook_state.out in Linux. It is what rules see as the output interface
 // (oif, oifname, masquerade), whether or not route is set.
 type NFTablesInterface interface {
+	HasPacketHooks() bool
+	GetConnTrack() *ConnTrack
+	NATEnabled() bool
 	CheckPrerouting(pkt *PacketBuffer, route *Route, af AddressFamily) bool
 	CheckInput(pkt *PacketBuffer, route *Route, af AddressFamily) bool
 	CheckForward(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, af AddressFamily) bool
@@ -33,6 +36,11 @@ type NFTablesInterface interface {
 	CheckPostrouting(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, af AddressFamily) bool
 	CheckIngress(pkt *PacketBuffer, route *Route, af AddressFamily) bool
 	CheckEgress(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, af AddressFamily) bool
+}
+
+type nftablesSnapshot struct {
+	tables         NFTablesInterface
+	hasPacketHooks bool
 }
 
 // NFHook describes specific points in the pipeline where chains can be attached.
