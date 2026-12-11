@@ -129,6 +129,8 @@ type fibState struct {
 	// count of routes in each table at one generation. See tablecount.go.
 	routeGen    atomicbitops.Uint64
 	routeTables atomic.Pointer[routeTableCounts] `state:"nosave"`
+
+	nicOrder atomic.Pointer[nicOrderSnapshot] `state:"nosave"`
 }
 
 var (
