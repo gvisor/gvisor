@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -27,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	testcontext "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -253,6 +255,64 @@ func TestRuleSourceAndInterfaceMatches(t *testing.T) {
 	}
 	if got, err := outgoingNIC(t, s, stack.RouteFlow{InputNIC: fibWG0}, dst); err != nil || got != fibEth0 {
 		t.Errorf("packet from wg0 = (%d, %v), want NIC %d", got, err, fibEth0)
+	}
+}
+
+func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
+	const tos = 0x10
+	for _, want := range []tcp.EndpointState{tcp.StateEstablished, tcp.StateSynSent} {
+		t.Run(want.String(), func(t *testing.T) {
+			c := testcontext.New(t, 1500)
+			defer c.Cleanup()
+			c.Stack().SetAllowLiveTCPMigration(true)
+			c.Stack().SetRemoveConf(true)
+			route := tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1, RouteAttrs: tcpip.RouteAttrs{TOS: tos}}
+			c.Stack().SetRouteTable([]tcpip.Route{route})
+			c.Create(-1)
+			if err := c.EP.SetSockOptInt(tcpip.IPv4TOSOption, tos); err != nil {
+				t.Fatalf("SetSockOptInt: %v", err)
+			}
+			if want == tcp.StateEstablished {
+				c.Connect(testcontext.TestInitialSequenceNumber, 30000, nil)
+			} else {
+				err := c.EP.Connect(tcpip.FullAddress{Addr: testcontext.TestAddr, Port: testcontext.TestPort})
+				if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+					t.Fatalf("Connect: %v, want connection started", err)
+				}
+			}
+			if got := tcp.EndpointState(c.EP.State()); got != want {
+				t.Fatalf("before save: state = %v, want %v", got, want)
+			}
+			var buf bytes.Buffer
+			if _, err := state.Save(t.Context(), &buf, c.Stack()); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+
+			restored := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+			})
+			defer restored.Destroy()
+			restored.SetAllowLiveTCPMigration(true)
+			if _, err := state.Load(t.Context(), &buf, restored); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if err := restored.CreateNIC(1, channel.New(8, 1500, "")); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+			addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: testcontext.StackAddrWithPrefix}
+			if err := restored.AddProtocolAddress(1, addr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			restored.SetRouteTable([]tcpip.Route{route})
+			restored.Restore()
+			for _, ep := range restored.RegisteredEndpoints() {
+				if e, ok := ep.(*tcp.Endpoint); ok && e.EndpointState() == want {
+					return
+				}
+			}
+			t.Fatalf("no restored TCP endpoint in state %v with the original TOS route", want)
+		})
 	}
 }
 
