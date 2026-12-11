@@ -322,13 +322,8 @@ func (v AttrsView) ParseFirst() (hdr linux.NetlinkAttrHeader, value []byte, rest
 		return
 	}
 
-	_, ok = b.Extract(alignPad(int(hdr.Length), linux.NLA_ALIGNTO))
-	if !ok {
-		log.Debugf("Failed to parse netlink attributes at aligning stage")
-		return
-	}
-
-	return hdr, value, AttrsView(b), ok
+	padding := min(alignPad(int(hdr.Length), linux.NLA_ALIGNTO), len(b))
+	return hdr, value, AttrsView(b[padding:]), true
 }
 
 // Parse parses netlink attributes.

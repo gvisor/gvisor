@@ -195,6 +195,35 @@ func TestControllerFamilySelectors(t *testing.T) {
 	}
 }
 
+func TestControllerFinalAttributeLength(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length uint16
+		want   *syserr.Error
+	}{
+		{"unpadded", 11, nil},
+		{"truncated payload", 12, syserr.ErrInvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := nlmsg.NewMessage(linux.NetlinkMessageHeader{Length: 31, Type: ControllerID, Flags: linux.NLM_F_REQUEST})
+			m.Put(primitive.AsByteSlice([]byte{ctrlCmdGetFamily, 2, 0, 0}))
+			m.Put(&linux.NetlinkAttrHeader{Length: tc.length, Type: ctrlAttrFamilyName})
+			m.Put(primitive.AsByteSlice([]byte("nlctrl\x00")))
+			msg, rest, ok := nlmsg.ParseMessage(m.Buffer())
+			if !ok || len(rest) != 0 {
+				t.Fatalf("ParseMessage: ok = %t, rest = %v", ok, rest)
+			}
+			ms := nlmsg.NewMessageSet(1, 2)
+			if err := (&Protocol{}).ProcessMessage(context.Background(), nil, msg, ms); err != tc.want {
+				t.Fatalf("ProcessMessage() = %v, want %v", err, tc.want)
+			}
+			if tc.want == nil && (len(ms.Messages) != 1 || ms.Messages[0].Buffer()[linux.NetlinkMessageHeaderSize] != ctrlCmdNewFamily) {
+				t.Error("GETFAMILY did not return a NEWFAMILY reply")
+			}
+		})
+	}
+}
+
 func TestParseAttrsClearsTheNestedFlag(t *testing.T) {
 	var n nlmsg.NestedAttr
 	n.PutAttr(7|linux.NLA_F_NESTED, nlmsg.PutU8(1))
