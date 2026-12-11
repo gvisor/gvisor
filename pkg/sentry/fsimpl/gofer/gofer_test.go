@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
@@ -388,17 +389,19 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 	if err != nil {
 		t.Fatalf("clientSock.Release: %v", err)
 	}
+	transportFD := fd.New(sockFD)
+	t.Cleanup(func() { transportFD.Close() })
 	data := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,cache=remote_revalidating", sockFD, sockFD)
 	if extraOpts != "" {
 		data += "," + extraOpts
 	}
 	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{
 		GetFilesystemOptions: vfs.GetFilesystemOptions{
-			Data: data,
+			Data:         data,
+			InternalData: InternalFilesystemOptions{TransportFD: transportFD},
 		},
 	}, nil)
 	if err != nil {
-		_ = unix.Close(sockFD)
 		t.Fatalf("NewMountNamespace: %v", err)
 	}
 	t.Cleanup(func() { mntns.DecRef(ctx) })

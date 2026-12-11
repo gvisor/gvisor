@@ -502,6 +502,9 @@ type containerMounter struct {
 	containerID   string
 	containerName string
 
+	// rootGoferDisconnected is closed when the root or overlay lower gofer client disconnects.
+	rootGoferDisconnected <-chan struct{}
+
 	// cgroupsMounted indicates if cgroups are mounted in the container.
 	// This is used to set the InitialCgroups before starting the container
 	// process.
@@ -619,6 +622,8 @@ func (c *containerMounter) createMountNamespace(ctx context.Context, conf *confi
 	switch {
 	case rootfsConf.ShouldUseLisafs():
 		fsName = gofer.Name
+		transportFD := fd.New(ioFD)
+		defer transportFD.Close()
 
 		data := goferMountData(ioFD, conf.FileAccess, conf, rootfsConf)
 
@@ -636,6 +641,8 @@ func (c *containerMounter) createMountNamespace(ctx context.Context, conf *confi
 				InternalMount: true,
 				Data:          strings.Join(data, ","),
 				InternalData: gofer.InternalFilesystemOptions{
+					TransportFD:     transportFD,
+					MountDisconnect: &c.rootGoferDisconnected,
 					UniqueID: checkpoint.ResourceID{
 						ContainerName: c.containerName,
 						Path:          "/",
@@ -890,6 +897,13 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 	if err != nil {
 		return err
 	}
+	defer func() {
+		for i := range mounts {
+			if mounts[i].goferFD != nil {
+				mounts[i].goferFD.Close()
+			}
+		}
+	}()
 	timeline.Reached("submounts prepared")
 
 	for i := range mounts {
@@ -1282,8 +1296,9 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		if err != nil {
 			return "", nil, err
 		}
-		data = append(data, goferMountData(m.goferFD.Release(), getMountAccessType(conf, m.hint), conf, m.goferMountConf)...)
+		data = append(data, goferMountData(m.goferFD.FD(), getMountAccessType(conf, m.hint), conf, m.goferMountConf)...)
 		internalData = gofer.InternalFilesystemOptions{
+			TransportFD: m.goferFD,
 			UniqueID: checkpoint.ResourceID{
 				ContainerName: containerName,
 				Path:          m.mount.Destination,
