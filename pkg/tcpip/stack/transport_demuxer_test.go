@@ -492,7 +492,7 @@ func TestTransportDemuxerOverlappingListeners(t *testing.T) {
 		return tEP
 	}
 	check := func(s *stack.Stack, id stack.TransportEndpointID) tcpip.Error {
-		return s.CheckRegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}, tcp.ProtocolNumber, id, ports.Flags{}, 0)
+		return s.CheckRegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}, tcp.ProtocolNumber, id, newListener(), ports.Flags{}, 0)
 	}
 	register := func(s *stack.Stack, id stack.TransportEndpointID, ep stack.TransportEndpoint) tcpip.Error {
 		return s.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}, tcp.ProtocolNumber, id, ep, ports.Flags{}, 0)
