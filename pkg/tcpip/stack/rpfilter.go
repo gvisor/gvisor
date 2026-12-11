@@ -36,17 +36,59 @@ const (
 // +stateify savable
 type ipv4DeviceConfig [ipv4DeviceSettingCount]int32
 
+// IPv4DeviceRegistration identifies one registration of an IPv4 sysctl
+// directory. Renaming a device unregisters the directory, even if the same
+// name and index subsequently reappear.
+//
+// +stateify savable
+type IPv4DeviceRegistration struct {
+	id   tcpip.NICID
+	name string
+}
+
+// OpenIPv4Device binds a sysctl file to the currently registered device.
+func (s *Stack) OpenIPv4Device(name string) (*IPv4DeviceRegistration, tcpip.Error) {
+	if name == "all" || name == "default" {
+		return &IPv4DeviceRegistration{name: name}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range s.nics {
+		if n.Name() != name {
+			continue
+		}
+		if n.ipv4Registration == nil {
+			n.ipv4Registration = &IPv4DeviceRegistration{id: n.id}
+		}
+		return n.ipv4Registration, nil
+	}
+	return nil, &tcpip.ErrUnknownDevice{}
+}
+
 // IPv4DeviceSetting returns a setting for all devices, new devices (default),
 // or the named device.
 func (s *Stack) IPv4DeviceSetting(name string, setting IPv4DeviceSetting) (int32, tcpip.Error) {
+	return (&IPv4DeviceRegistration{name: name}).Read(s, setting)
+}
+
+// Valid reports whether the sysctl directory is still registered.
+func (r *IPv4DeviceRegistration) Valid(s *Stack) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := r.configRLocked(s)
+	return err == nil
+}
+
+// Read returns the setting while its registration is live.
+func (r *IPv4DeviceRegistration) Read(s *Stack, setting IPv4DeviceSetting) (int32, tcpip.Error) {
 	if setting >= ipv4DeviceSettingCount {
 		return 0, &tcpip.ErrInvalidOptionValue{}
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	config := s.ipv4DeviceConfigRLocked(name)
-	if config == nil {
-		return 0, &tcpip.ErrUnknownDevice{}
+	config, err := r.configRLocked(s)
+	if err != nil {
+		return 0, err
 	}
 	return config[setting], nil
 }
@@ -54,14 +96,19 @@ func (s *Stack) IPv4DeviceSetting(name string, setting IPv4DeviceSetting) (int32
 // SetIPv4DeviceSetting sets a device value. The default is copied into new
 // devices; changing it does not affect existing devices.
 func (s *Stack) SetIPv4DeviceSetting(name string, setting IPv4DeviceSetting, value int32) tcpip.Error {
+	return (&IPv4DeviceRegistration{name: name}).Write(s, setting, value)
+}
+
+// Write updates the setting only if the original registration is live.
+func (r *IPv4DeviceRegistration) Write(s *Stack, setting IPv4DeviceSetting, value int32) tcpip.Error {
 	if setting >= ipv4DeviceSettingCount || value < 0 || (setting == IPv4RPFilter && value > 2) {
 		return &tcpip.ErrInvalidOptionValue{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	config := s.ipv4DeviceConfigRLocked(name)
-	if config == nil {
-		return &tcpip.ErrUnknownDevice{}
+	config, err := r.configRLocked(s)
+	if err != nil {
+		return err
 	}
 	config[setting] = value
 	if setting == IPv4RPFilter && value != 0 {
@@ -71,19 +118,26 @@ func (s *Stack) SetIPv4DeviceSetting(name string, setting IPv4DeviceSetting, val
 }
 
 // +checklocksread:s.mu
-func (s *Stack) ipv4DeviceConfigRLocked(name string) *ipv4DeviceConfig {
-	switch name {
+func (r *IPv4DeviceRegistration) configRLocked(s *Stack) (*ipv4DeviceConfig, tcpip.Error) {
+	if r.id != 0 {
+		n := s.nics[r.id]
+		if n == nil || n.ipv4Registration != r {
+			return nil, &tcpip.ErrNoSuchFile{}
+		}
+		return &n.ipv4Device, nil
+	}
+	switch r.name {
 	case "all":
-		return &s.ipv4AllDevices
+		return &s.ipv4AllDevices, nil
 	case "default":
-		return &s.ipv4DefaultDevice
+		return &s.ipv4DefaultDevice, nil
 	}
 	for _, n := range s.nics {
-		if n.Name() == name {
-			return &n.ipv4Device
+		if n.Name() == r.name {
+			return &n.ipv4Device, nil
 		}
 	}
-	return nil
+	return nil, &tcpip.ErrUnknownDevice{}
 }
 
 // SourceAddressValid applies IPv4 reverse-path filtering after prerouting.

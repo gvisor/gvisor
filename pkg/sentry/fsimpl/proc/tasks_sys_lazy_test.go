@@ -23,7 +23,13 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 // sysDirAt returns the lazySysDir at path, without populating it.
@@ -196,5 +202,69 @@ func TestSysDirLinkCountBeforePopulate(t *testing.T) {
 	}
 	if sysDirAt(t, s, p).populated.Load() {
 		t.Errorf("StatAt(%s) populated the directory", p)
+	}
+}
+
+func TestIPv4PolicyFDExpiresWithSysctlRegistration(t *testing.T) {
+	for _, change := range []string{"replace", "rename and replace", "rename back"} {
+		t.Run(change, func(t *testing.T) {
+			st := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+			defer st.Destroy()
+			s := setupWithDataAndStack(t, &InternalData{}, netstack.NewStack(st, 1))
+			defer s.Destroy()
+			add := func(id tcpip.NICID) {
+				t.Helper()
+				if err := st.CreateNICWithOptions(id, channel.New(1, 1500, ""), stack.NICOptions{Name: "eth0"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			add(1)
+			const path = "/proc/sys/net/ipv4/conf/eth0/rp_filter"
+			open := func() *vfs.FileDescription {
+				t.Helper()
+				fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &vfs.OpenOptions{Flags: linux.O_RDWR})
+				if err != nil {
+					t.Fatalf("OpenAt(%s): %v", path, err)
+				}
+				return fd
+			}
+			old := open()
+			defer old.DecRef(s.Ctx)
+			partial := open()
+			defer partial.DecRef(s.Ctx)
+			buf := make([]byte, 2)
+			if n, err := partial.Read(s.Ctx, usermem.BytesIOSequence(buf[:1]), vfs.ReadOptions{}); n != 1 || err != nil {
+				t.Fatalf("initial read = (%d, %v), want (1, nil)", n, err)
+			}
+			if change == "replace" {
+				if err := st.RemoveNIC(1); err != nil {
+					t.Fatal(err)
+				}
+				add(1)
+			} else {
+				if err := st.SetNICName(1, "renamed"); err != nil {
+					t.Fatal(err)
+				}
+				if change == "rename and replace" {
+					add(2)
+				} else if err := st.SetNICName(1, "eth0"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fresh := open()
+			defer fresh.DecRef(s.Ctx)
+			if _, err := old.Write(s.Ctx, usermem.BytesIOSequence([]byte("2\n")), vfs.WriteOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+				t.Errorf("write to stale rp_filter: %v, want ENOENT", err)
+			}
+			if _, err := partial.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+				t.Errorf("continued read from stale rp_filter: %v, want ENOENT", err)
+			}
+			if _, err := old.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+				t.Errorf("read from stale rp_filter: %v, want ENOENT", err)
+			}
+			if n, err := fresh.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); err != nil || string(buf[:n]) != "0\n" {
+				t.Errorf("new rp_filter = (%q, %v), want (0, nil)", buf[:n], err)
+			}
+		})
 	}
 }
