@@ -19,6 +19,7 @@ package platformdesc
 
 import (
 	"fmt"
+	"runtime"
 	"sort"
 
 	"golang.org/x/sys/unix"
@@ -44,13 +45,16 @@ type Desc struct {
 
 	// Requirements are the platform specific requirements.
 	Requirements Requirements
+
+	checkHostPageSize func(uintptr) error
 }
 
 // descs contains the descriptions of all available platforms. It must list
 // the same platforms that pkg/sentry/platform/platforms registers.
 var descs = map[string]Desc{
 	"kvm": {
-		Device: "/dev/kvm",
+		Device:            "/dev/kvm",
+		checkHostPageSize: CheckKVMHostPageSize,
 	},
 	"ptrace": {
 		Requirements: Requirements{
@@ -83,20 +87,37 @@ func Lookup(name string) (Desc, error) {
 	return d, nil
 }
 
+// CheckKVMHostPageSize rejects host page sizes with no KVM page table support.
+func CheckKVMHostPageSize(pageSize uintptr) error {
+	if pageSize != 4<<10 && (runtime.GOARCH != "arm64" || pageSize != 64<<10) {
+		return fmt.Errorf("unsupported host page size %d", pageSize)
+	}
+	return nil
+}
+
 // OpenDevice opens the path to the device used by the platform.
 // Passing in an empty string will use the default path for the device,
 // e.g. "/dev/kvm" for the KVM platform. It returns nil if the platform does
 // not use a device.
 func (d Desc) OpenDevice(devicePath string) (*fd.FD, error) {
+	return d.openDevice(devicePath, uintptr(unix.Getpagesize()))
+}
+
+func (d Desc) openDevice(devicePath string, pageSize uintptr) (*fd.FD, error) {
 	if d.Device == "" {
 		return nil, nil
+	}
+	if d.checkHostPageSize != nil {
+		if err := d.checkHostPageSize(pageSize); err != nil {
+			return nil, err
+		}
 	}
 	if devicePath == "" {
 		devicePath = d.Device
 	}
 	f, err := fd.Open(devicePath, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, fmt.Errorf("error opening %s: %v", devicePath, err)
+		return nil, fmt.Errorf("error opening %s: %w", devicePath, err)
 	}
 	return f, nil
 }

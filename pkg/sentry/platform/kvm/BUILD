@@ -115,6 +115,7 @@ go_library(
         "//pkg/sentry/platform",
         "//pkg/sentry/platform/interrupt",
         "//pkg/sentry/platform/kvm/mmapfilter",
+        "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/time",
         "//pkg/sigframe",
         "//pkg/sighandling",

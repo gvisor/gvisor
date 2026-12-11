@@ -44,6 +44,8 @@ func newPTEs() *PTEs {
 		return new(PTEs)
 	case granule64K:
 		return new(ptes64K).ptes()
+	case granule16K:
+		panic("16K translation granule is not supported")
 	default:
 		panic("unknown translation granule")
 	}
