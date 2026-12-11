@@ -582,6 +582,10 @@ func (c *context) resolveAnonymousFault(ctx pkgcontext.Context, mm platform.Memo
 	access := hostarch.ReadWrite
 	const maxInstructionLength = 15
 	access.Execute = addr.RoundDown() == ip.RoundDown() || (addr >= ip && addr-ip < maxInstructionLength)
+	return resolver.ResolveAnonymousUserFault(ctx, addr, access)
+}
+
+func (s *subprocess) resolveOrCaptureFault(ctx pkgcontext.Context, mm platform.MemoryManager, c *context, ac *arch.Context64, t *thread) (platform.Fault, error) {
 	if accounting, ok := ctx.(interface {
 		PlatformFaultStart()
 		PlatformFaultFinish()
@@ -589,7 +593,10 @@ func (c *context) resolveAnonymousFault(ctx pkgcontext.Context, mm platform.Memo
 		accounting.PlatformFaultStart()
 		defer accounting.PlatformFaultFinish()
 	}
-	return resolver.ResolveAnonymousUserFault(ctx, addr, access)
+	if c.resolveAnonymousFault(ctx, mm, hostarch.Addr(ac.IP())) {
+		return platform.Fault{Resolved: true}, nil
+	}
+	return s.captureFault(t, &ac.StateData().Regs, &c.signalInfo)
 }
 
 // switchToApp is called from the main SwitchToApp entrypoint.
@@ -698,14 +705,10 @@ func (s *subprocess) switchToApp(ctx pkgcontext.Context, mm platform.MemoryManag
 		// either delivered from the kernel or from this process. We
 		// don't respect other signals.
 		if c.signalInfo.Code > 0 {
-			if c.resolveAnonymousFault(ctx, mm, hostarch.Addr(ac.IP())) {
-				c.fault.Resolved = true
-				return false, nil
-			}
 			if capturesFault(linux.Signal(c.signalInfo.Signo)) {
 				var err error
-				c.fault, err = s.captureFault(t, regs, &c.signalInfo)
-				if err != nil {
+				c.fault, err = s.resolveOrCaptureFault(ctx, mm, c, ac, t)
+				if err != nil || c.fault.Resolved {
 					return false, err
 				}
 			}

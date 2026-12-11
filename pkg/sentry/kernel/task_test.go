@@ -35,6 +35,26 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
+type accountingFaultTask struct {
+	*Task
+	counter  interface{ FaultCaptureCount() uint64 }
+	captures uint64
+}
+
+// Sample each capture at the first accounting boundary after it, or at
+// Switch return if the platform did not account for it.
+func (t *accountingFaultTask) tickCapture() {
+	if n := t.counter.FaultCaptureCount(); n != t.captures {
+		t.k.accountCPUClockTick([]*Task{t.Task}, false)
+		t.captures = n
+	}
+}
+
+func (t *accountingFaultTask) PlatformFaultFinish() {
+	t.tickCapture()
+	t.Task.PlatformFaultFinish()
+}
+
 type accountingFaultResolver struct {
 	*mm.MemoryManager
 	state   TaskGoroutineState
@@ -42,7 +62,7 @@ type accountingFaultResolver struct {
 }
 
 func (r *accountingFaultResolver) ResolveAnonymousUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType) bool {
-	task := ctx.(*Task)
+	task := ctx.(*accountingFaultTask).Task
 	r.state = task.TaskGoroutineState()
 	task.k.accountCPUClockTick([]*Task{task}, false)
 	return r.resolve
@@ -59,31 +79,47 @@ func TestPtraceFaultResolverCPUAccounting(t *testing.T) {
 	defer memory.DecUsers(ctx)
 	execution := p.NewContext(context.WithValue(ctx, cpuid.CtxFeatureSet, cpuid.HostFeatureSet()))
 	defer execution.Release()
+	counter := memory.AddressSpace().(interface{ FaultCaptureCount() uint64 })
 	for _, tc := range []struct {
-		name    string
-		resolve bool
-	}{{"resolved", true}, {"fallback", false}} {
+		name string
+		mm   platform.MemoryManager
+	}{
+		{"resolved", &accountingFaultResolver{MemoryManager: memory, resolve: true}},
+		{"fallback", &accountingFaultResolver{MemoryManager: memory}},
+		{"capture", struct{ platform.MemoryManager }{memory}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			task := &Task{k: &Kernel{}}
+			task := &accountingFaultTask{
+				Task:     &Task{k: &Kernel{}},
+				counter:  counter,
+				captures: counter.FaultCaptureCount(),
+			}
 			task.tg = &ThreadGroup{}
 			task.setGostate(TaskGoroutineRunningSys)
-			resolver := &accountingFaultResolver{MemoryManager: memory, resolve: tc.resolve}
 			regs := arch.New(arch.Host)
 			regs.SetIP(uintptr(p.MinUserAddress().MustHugeRoundUp()))
 			task.accountTaskGoroutineEnter(TaskGoroutineRunningApp)
-			_, fault, err := execution.Switch(task, resolver, regs, -1)
+			_, fault, err := execution.Switch(task, tc.mm, regs, -1)
+			task.tickCapture()
 			task.accountTaskGoroutineLeave(TaskGoroutineRunningApp)
-			if err != platform.ErrContextSignal || fault.Resolved != tc.resolve {
-				t.Fatalf("Switch returned (%+v, %v), want a fault with resolved=%t", fault, err, tc.resolve)
+			resolver, hasResolver := tc.mm.(*accountingFaultResolver)
+			wantResolved := hasResolver && resolver.resolve
+			wantCapture := !wantResolved
+			if err != platform.ErrContextSignal || fault.Resolved != wantResolved || fault.Hardware.Valid != wantCapture {
+				t.Fatalf("Switch returned (%+v, %v), want resolved=%t and hardware valid=%t", fault, err, wantResolved, wantCapture)
 			}
-			if resolver.state != TaskGoroutineRunningSys {
+			if hasResolver && resolver.state != TaskGoroutineRunningSys {
 				t.Errorf("resolver ran in state %v, want TaskGoroutineRunningSys", resolver.state)
 			}
-			if stats := task.CPUStats(); stats.UserTime != 0 || stats.SysTime != linux.ClockTick {
-				t.Errorf("resolver CPU stats = %+v, want one system tick and no user time", stats)
+			wantSys := linux.ClockTick
+			if hasResolver && wantCapture {
+				wantSys += linux.ClockTick
+			}
+			if stats := task.CPUStats(); stats.UserTime != 0 || stats.SysTime != wantSys {
+				t.Errorf("fault CPU stats = %+v, want %v system time and no user time", stats, wantSys)
 			}
 			if user := task.tg.UserCPUClock().Now().Nanoseconds(); user != 0 {
-				t.Errorf("thread group user clock advanced by %d ns during fault resolution", user)
+				t.Errorf("thread group user clock advanced by %d ns during fault handling", user)
 			}
 		})
 	}
