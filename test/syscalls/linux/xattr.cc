@@ -708,6 +708,31 @@ TEST_F(XattrTest, LXattrOnSymlink) {
               SyscallFailsWithErrno(EPERM));
 }
 
+TEST_F(XattrTest, LXattrOnSymlinkOtherNamespaces) {
+  TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  TempPath link = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateSymlinkTo(dir.path(), test_file_name_));
+  const char* path = link.path().c_str();
+
+  // Match the filesystem's regular-file errno for security.* reads across
+  // Linux, tmpfs, overlay, and gofers with an xattr allowlist.
+  for (const char* name : {"security.test", "security."}) {
+    errno = 0;
+    ASSERT_THAT(lgetxattr(test_file_name_.c_str(), name, nullptr, 0),
+                SyscallFails());
+    const int expected_errno = errno;
+    EXPECT_THAT(lgetxattr(path, name, nullptr, 0),
+                SyscallFailsWithErrno(expected_errno))
+        << name;
+  }
+
+  EXPECT_THAT(lgetxattr(path, "test", nullptr, 0),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(lsetxattr(path, "test", nullptr, 0, /*flags=*/0),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(lremovexattr(path, "test"), SyscallFailsWithErrno(EOPNOTSUPP));
+}
+
 TEST_F(XattrTest, LXattrOnNonsymlink) {
   const char* path = test_file_name_.c_str();
   const char name[] = "user.test";

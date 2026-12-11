@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -127,6 +128,34 @@ TEST_P(GoferStreamSeqpacketTest, NonListening) {
   ASSERT_THAT(connect(sock.get(), reinterpret_cast<struct sockaddr*>(&addr),
                       sizeof(addr)),
               SyscallFailsWithErrno(ECONNREFUSED));
+}
+
+TEST(GoferStreamTest, Xattr) {
+  char* uds_tree = getenv("TEST_UDS_TREE");
+  ASSERT_NE(uds_tree, nullptr);
+  std::string socket_path = JoinPath(uds_tree, "stream", "echo");
+  const char* path = socket_path.c_str();
+
+  if (IsRunningOnGvisor()) {
+    EXPECT_THAT(listxattr(path, nullptr, 0), SyscallSucceedsWithValue(0));
+  } else {
+    EXPECT_THAT(listxattr(path, nullptr, 0), SyscallSucceeds());
+  }
+
+  for (const char* name : {"security.test", "security."}) {
+    errno = 0;
+    ASSERT_THAT(lgetxattr(uds_tree, name, nullptr, 0), SyscallFails()) << name;
+    const int expected_errno = errno;
+    EXPECT_THAT(getxattr(path, name, nullptr, 0),
+                SyscallFailsWithErrno(expected_errno))
+        << name;
+  }
+
+  EXPECT_THAT(getxattr(path, "test", nullptr, 0),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(setxattr(path, "test", nullptr, 0, /*flags=*/0),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(removexattr(path, "test"), SyscallFailsWithErrno(EOPNOTSUPP));
 }
 
 INSTANTIATE_TEST_SUITE_P(
