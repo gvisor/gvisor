@@ -102,7 +102,7 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 
 	ifaces := stack.Interfaces()
 	for _, idx := range stack.InterfaceIDs() {
-		p.AddNewLinkMessage(ms, idx, ifaces[idx])
+		addNewLinkMessage(ms, idx, ifaces[idx], stack)
 	}
 
 	return nil
@@ -159,7 +159,7 @@ func (p *Protocol) getLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 			return syserr.ErrInvalidArgument
 		}
 
-		p.AddNewLinkMessage(ms, idx, i)
+		addNewLinkMessage(ms, idx, i, stack)
 		found = true
 		break
 	}
@@ -236,7 +236,7 @@ func (p *Protocol) delLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 	return syserr.FromError(stack.RemoveInterface(ctx, ifinfomsg.Index))
 }
 
-func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
+func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface, st inet.Stack) {
 	m.Put(&linux.InterfaceInfoMessage{
 		Family: linux.AF_UNSPEC,
 		Type:   i.DeviceType,
@@ -270,6 +270,7 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 	if i.Kind != "" {
 		var nestedAttrs nlmsg.NestedAttr
 		nestedAttrs.PutAttrString(linux.IFLA_INFO_KIND, i.Kind)
+		putLinkInfoData(&nestedAttrs, st, idx, i)
 		m.PutNestedAttr(linux.IFLA_LINKINFO, nestedAttrs)
 	}
 
@@ -280,10 +281,14 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 // the message set.
 // AddNewLinkMessage implements netlink.RouteProtocol.AddNewLinkMessage.
 func (p *Protocol) AddNewLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface) {
+	addNewLinkMessage(ms, idx, i, nil)
+}
+
+func addNewLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface, st inet.Stack) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type: linux.RTM_NEWLINK,
 	})
-	writeLinkInfo(m, idx, i)
+	writeLinkInfo(m, idx, i, st)
 }
 
 // AddDelLinkMessage appends an RTM_DELLINK message for the given interface into
@@ -293,7 +298,7 @@ func (p *Protocol) AddDelLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Int
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type: linux.RTM_DELLINK,
 	})
-	writeLinkInfo(m, idx, i)
+	writeLinkInfo(m, idx, i, nil)
 }
 
 // dumpAddrs handles RTM_GETADDR dump requests.
@@ -768,6 +773,10 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 		if !s.NetworkNamespace().HasCapability(ctx, linux.CAP_NET_ADMIN) {
 			return syserr.ErrNotPermittedNet
 		}
+	}
+
+	if isNeighMessage(hdr.Type) {
+		return p.processNeigh(ctx, s, msg, ms)
 	}
 
 	if typeKind(hdr.Type) == kindGet && hdr.Flags&(linux.NLM_F_DUMP|linux.NLM_F_ROOT) != 0 {

@@ -4302,7 +4302,10 @@ cc_binary(
 cc_binary(
     name = "socket_netlink_route_test",
     testonly = 1,
-    srcs = ["socket_netlink_route.cc"],
+    srcs = [
+        "socket_netlink_route.cc",
+        "socket_netlink_vxlan.cc",
+    ],
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
