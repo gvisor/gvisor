@@ -36,6 +36,7 @@
 package mm
 
 import (
+	"math"
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -53,10 +54,24 @@ import (
 // MapsCallbackFunc has all the parameters required for populating an entry of /proc/[pid]/maps.
 type MapsCallbackFunc func(start, end hostarch.Addr, permissions hostarch.AccessType, private string, offset uint64, devMajor, devMinor uint32, inode uint64, path string)
 
+// VMPolicy holds the VM sysctls shared by all address spaces in one kernel.
+//
+// +stateify savable
+type VMPolicy struct {
+	MaxMapCount atomicbitops.Int32
+}
+
+// NewVMPolicy returns the initial VM limits.
+func NewVMPolicy() *VMPolicy {
+	return &VMPolicy{MaxMapCount: atomicbitops.FromInt32(math.MaxInt32)}
+}
+
 // MemoryManager implements a virtual address space.
 //
 // +stateify savable
 type MemoryManager struct {
+	policy *VMPolicy
+
 	// p and mfp are immutable.
 	p platform.Platform
 
