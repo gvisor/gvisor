@@ -854,8 +854,9 @@ func TestFragmentForwarding(t *testing.T) {
 }
 
 // newCoalescedTCPPacket returns an IPv4 TCP packet carrying payload, marked as
-// coalesced by receive offload from segments of groSegmentSize bytes.
-func newCoalescedTCPPacket(t *testing.T, payload []byte, ipFlags uint8, groSegmentSize uint16) *stack.PacketBuffer {
+// coalesced by receive offload from segments of groSegmentSize bytes. If
+// protocol is not 0, the IPv4 header carries it instead of TCP.
+func newCoalescedTCPPacket(t *testing.T, payload []byte, ipFlags uint8, fragmentOffset uint16, protocol uint8, groSegmentSize uint16) *stack.PacketBuffer {
 	t.Helper()
 	tcpLen := len(groTCPOptions) + header.TCPMinimumSize + len(payload)
 	hdr := prependable.New(header.IPv4MinimumSize + tcpLen)
@@ -875,15 +876,19 @@ func newCoalescedTCPPacket(t *testing.T, payload []byte, ipFlags uint8, groSegme
 	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, remoteIPv4Addr1, remoteIPv4Addr2, uint16(tcpLen))
 	xsum = checksum.Checksum(payload, xsum)
 	tcpHdr.SetChecksum(^tcpHdr.CalculateChecksum(xsum))
+	if protocol == 0 {
+		protocol = uint8(header.TCPProtocolNumber)
+	}
 	ipHdr := header.IPv4(hdr.Prepend(header.IPv4MinimumSize))
 	ipHdr.Encode(&header.IPv4Fields{
-		TotalLength: uint16(header.IPv4MinimumSize + tcpLen),
-		ID:          groIPID,
-		Flags:       ipFlags,
-		TTL:         groTTL,
-		Protocol:    uint8(header.TCPProtocolNumber),
-		SrcAddr:     remoteIPv4Addr1,
-		DstAddr:     remoteIPv4Addr2,
+		TotalLength:    uint16(header.IPv4MinimumSize + tcpLen),
+		ID:             groIPID,
+		Flags:          ipFlags,
+		FragmentOffset: fragmentOffset,
+		TTL:            groTTL,
+		Protocol:       protocol,
+		SrcAddr:        remoteIPv4Addr1,
+		DstAddr:        remoteIPv4Addr2,
 	})
 	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
 
@@ -922,11 +927,12 @@ func TestForwardingGROPacket(t *testing.T) {
 
 		// Host GRO frames of 8280 and 56842 bytes, forwarded to a 1446-byte
 		// MTU. 1408-byte segments, sized for a 1460-byte MTU, do not fit it.
-		bridgeMTU      = 1446
-		bridgeMSS      = bridgeMTU - header.IPv4MinimumSize - tcpLen
-		uplinkMSS      = 1408
-		frameOverhead  = header.EthernetMinimumSize + header.IPv4MinimumSize + tcpLen
-		fragmentMaxLen = (defaultMTU - header.IPv4MinimumSize) &^ 7
+		bridgeMTU         = 1446
+		bridgeMSS         = bridgeMTU - header.IPv4MinimumSize - tcpLen
+		uplinkMSS         = 1408
+		frameOverhead     = header.EthernetMinimumSize + header.IPv4MinimumSize + tcpLen
+		fragmentMaxLen    = (defaultMTU - header.IPv4MinimumSize) &^ 7
+		greProtocolNumber = 47
 	)
 
 	tests := []struct {
@@ -934,6 +940,11 @@ func TestForwardingGROPacket(t *testing.T) {
 		// mtu is the MTU of both NICs, defaultMTU if zero.
 		mtu            uint32
 		ipFlags        uint8
+		fragmentOffset uint16
+		// protocol is the IPv4 protocol number, TCP if zero.
+		protocol uint8
+		// closedEgress closes the outgoing NIC before forwarding.
+		closedEgress   bool
 		groSegmentSize uint16
 		payloadLen     int
 		// wantSegments holds the payload size of each forwarded TCP segment.
@@ -941,6 +952,8 @@ func TestForwardingGROPacket(t *testing.T) {
 		// wantFragments is the number of IP fragments forwarded instead.
 		wantFragments    int
 		wantPacketTooBig uint64
+		// wantSendErrors is the number of packets that failed to be written.
+		wantSendErrors uint64
 	}{
 		{
 			name:           "8280-byte frame with DF",
@@ -1012,6 +1025,35 @@ func TestForwardingGROPacket(t *testing.T) {
 			payloadLen:       2 * mss,
 			wantPacketTooBig: 1,
 		},
+		{
+			name:           "first fragment",
+			ipFlags:        header.IPv4FlagMoreFragments,
+			groSegmentSize: mss,
+			payloadLen:     2 * mss,
+			wantFragments:  (tcpLen + 2*mss + fragmentMaxLen - 1) / fragmentMaxLen,
+		},
+		{
+			name:           "later fragment",
+			fragmentOffset: fragmentMaxLen,
+			groSegmentSize: mss,
+			payloadLen:     2 * mss,
+			wantFragments:  (tcpLen + 2*mss + fragmentMaxLen - 1) / fragmentMaxLen,
+		},
+		{
+			name:           "not TCP",
+			protocol:       greProtocolNumber,
+			groSegmentSize: mss,
+			payloadLen:     2 * mss,
+			wantFragments:  (tcpLen + 2*mss + fragmentMaxLen - 1) / fragmentMaxLen,
+		},
+		{
+			name:           "outgoing NIC closed",
+			ipFlags:        header.IPv4FlagDontFragment,
+			groSegmentSize: mss,
+			payloadLen:     2 * mss,
+			closedEgress:   true,
+			wantSendErrors: 2,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1048,7 +1090,10 @@ func TestForwardingGROPacket(t *testing.T) {
 			for i := range payload {
 				payload[i] = byte(i)
 			}
-			requestPkt := newCoalescedTCPPacket(t, payload, test.ipFlags, test.groSegmentSize)
+			if test.closedEgress {
+				endpoints[outgoingNICID].Close()
+			}
+			requestPkt := newCoalescedTCPPacket(t, payload, test.ipFlags, test.fragmentOffset, test.protocol, test.groSegmentSize)
 			defer requestPkt.DecRef()
 			endpoints[incomingNICID].InjectInbound(header.IPv4ProtocolNumber, requestPkt)
 
@@ -1119,8 +1164,11 @@ func TestForwardingGROPacket(t *testing.T) {
 				}
 				defer pkt.DecRef()
 				ipHdr := header.IPv4(pkt.NetworkHeader().Slice())
-				if got, want := ipHdr.More(), i != test.wantFragments-1; got != want {
+				if got, want := ipHdr.More(), i != test.wantFragments-1 || test.ipFlags&header.IPv4FlagMoreFragments != 0; got != want {
 					t.Errorf("fragment %d: got More() = %t, want = %t", i, got, want)
+				}
+				if got, want := int(ipHdr.PayloadLength()), min(fragmentMaxLen, tcpLen+test.payloadLen-i*fragmentMaxLen); got != want {
+					t.Errorf("fragment %d: got payload length = %d, want = %d", i, got, want)
 				}
 			}
 			if pkt := endpoints[outgoingNICID].Read(); pkt != nil {
@@ -1135,8 +1183,8 @@ func TestForwardingGROPacket(t *testing.T) {
 				if got, want := s.Stats().IP.PacketsSent.Value(), uint64(len(test.wantSegments)+test.wantFragments); got != want {
 					t.Errorf("s.Stats().IP.PacketsSent.Value() = %d, want = %d", got, want)
 				}
-				if got := s.Stats().IP.OutgoingPacketErrors.Value(); got != 0 {
-					t.Errorf("s.Stats().IP.OutgoingPacketErrors.Value() = %d, want = 0", got)
+				if got := s.Stats().IP.OutgoingPacketErrors.Value(); got != test.wantSendErrors {
+					t.Errorf("s.Stats().IP.OutgoingPacketErrors.Value() = %d, want = %d", got, test.wantSendErrors)
 				}
 			}
 		})

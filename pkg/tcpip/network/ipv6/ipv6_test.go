@@ -3575,8 +3575,9 @@ var groHopByHopHeader = []byte{uint8(header.TCPProtocolNumber), 0, 1, 4, 0, 0, 0
 
 // newCoalescedTCPPacket returns an IPv6 TCP packet carrying payload, marked as
 // coalesced by receive offload from segments of groSegmentSize bytes. If
-// hopByHop is set, a Hop-by-Hop Options header precedes the TCP header.
-func newCoalescedTCPPacket(t *testing.T, payload []byte, groSegmentSize uint16, hopByHop bool) *stack.PacketBuffer {
+// hopByHop is set, a Hop-by-Hop Options header precedes the TCP header. If
+// protocol is not 0, the IPv6 header carries it instead of TCP.
+func newCoalescedTCPPacket(t *testing.T, payload []byte, groSegmentSize uint16, hopByHop bool, protocol uint8) *stack.PacketBuffer {
 	t.Helper()
 	tcpLen := header.TCPMinimumSize + len(groTCPOptions) + len(payload)
 	extHdrLen := 0
@@ -3600,6 +3601,9 @@ func newCoalescedTCPPacket(t *testing.T, payload []byte, groSegmentSize uint16, 
 	xsum = checksum.Checksum(payload, xsum)
 	tcpHdr.SetChecksum(^tcpHdr.CalculateChecksum(xsum))
 	nextHdr := header.TCPProtocolNumber
+	if protocol != 0 {
+		nextHdr = tcpip.TransportProtocolNumber(protocol)
+	}
 	if hopByHop {
 		copy(hdr.Prepend(extHdrLen), groHopByHopHeader)
 		nextHdr = tcpip.TransportProtocolNumber(header.IPv6HopByHopOptionsExtHdrIdentifier)
@@ -3624,6 +3628,8 @@ func TestForwardingGROPacket(t *testing.T) {
 		mtu    = header.IPv6MinimumMTU
 		tcpLen = header.TCPMinimumSize + 12
 		mss    = mtu - header.IPv6MinimumSize - tcpLen
+
+		greProtocolNumber = 47
 	)
 
 	tests := []struct {
@@ -3631,9 +3637,15 @@ func TestForwardingGROPacket(t *testing.T) {
 		groSegmentSize uint16
 		payloadLen     int
 		hopByHop       bool
+		// protocol is the IPv6 next header, TCP if zero.
+		protocol uint8
+		// closedEgress closes the outgoing NIC before forwarding.
+		closedEgress bool
 		// wantSegments holds the payload size of each forwarded packet.
 		wantSegments     []int
 		wantPacketTooBig uint64
+		// wantSendErrors is the number of packets that failed to be written.
+		wantSendErrors uint64
 	}{
 		{
 			name:           "segments fit",
@@ -3671,6 +3683,20 @@ func TestForwardingGROPacket(t *testing.T) {
 			hopByHop:         true,
 			wantPacketTooBig: 1,
 		},
+		{
+			name:             "not TCP",
+			groSegmentSize:   mss,
+			payloadLen:       2 * mss,
+			protocol:         greProtocolNumber,
+			wantPacketTooBig: 1,
+		},
+		{
+			name:           "outgoing NIC closed",
+			groSegmentSize: mss,
+			payloadLen:     2 * mss,
+			closedEgress:   true,
+			wantSendErrors: 2,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -3703,7 +3729,10 @@ func TestForwardingGROPacket(t *testing.T) {
 			for i := range payload {
 				payload[i] = byte(i)
 			}
-			requestPkt := newCoalescedTCPPacket(t, payload, test.groSegmentSize, test.hopByHop)
+			if test.closedEgress {
+				endpoints[outgoingNICID].Close()
+			}
+			requestPkt := newCoalescedTCPPacket(t, payload, test.groSegmentSize, test.hopByHop, test.protocol)
 			defer requestPkt.DecRef()
 			endpoints[incomingNICID].InjectInbound(ProtocolNumber, requestPkt)
 
@@ -3771,8 +3800,8 @@ func TestForwardingGROPacket(t *testing.T) {
 				if got, want := s.Stats().IP.PacketsSent.Value(), uint64(len(test.wantSegments)); got != want {
 					t.Errorf("s.Stats().IP.PacketsSent.Value() = %d, want = %d", got, want)
 				}
-				if got := s.Stats().IP.OutgoingPacketErrors.Value(); got != 0 {
-					t.Errorf("s.Stats().IP.OutgoingPacketErrors.Value() = %d, want = 0", got)
+				if got := s.Stats().IP.OutgoingPacketErrors.Value(); got != test.wantSendErrors {
+					t.Errorf("s.Stats().IP.OutgoingPacketErrors.Value() = %d, want = %d", got, test.wantSendErrors)
 				}
 			}
 		})

@@ -806,6 +806,9 @@ func packetMustBeFragmented(pkt *stack.PacketBuffer, networkMTU uint32) bool {
 //
 // Only packets whose TCP header directly follows the fixed IPv6 header are
 // segmented.
+//
+// It returns ok false if pkt is not a forwarded, coalesced TCP packet, or if
+// ip.SegmentCoalescedTCP does.
 func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reserveHeaderBytes int, write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
 	if !pkt.NetworkPacketInfo.IsForwardedPacket || pkt.GROSegmentSize == 0 {
 		return 0, 0, false, nil

@@ -17,6 +17,7 @@ package ip_test
 import (
 	"bytes"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -207,6 +208,24 @@ func TestSegmentCoalescedTCPReleasesEachSegmentAfterWrite(t *testing.T) {
 	}
 }
 
+func TestSegmentCoalescedTCPAtLimits(t *testing.T) {
+	const mss = header.TCPMinimumMSS
+	pkt := newForwardedTCPPacket(t, make([]byte, 2*mss+10), mss, true, 0)
+	defer pkt.DecRef()
+
+	var got []int
+	sent, remain, ok, err := ip.SegmentCoalescedTCP(pkt, header.TCPMinimumSize+mss, 0, setIPv4Length, func(seg *stack.PacketBuffer) tcpip.Error {
+		got = append(got, seg.Data().Size())
+		return nil
+	})
+	if !ok || err != nil {
+		t.Fatalf("ip.SegmentCoalescedTCP(...) = _, _, %t, %v, want _, _, true, nil", ok, err)
+	}
+	if want := []int{mss, mss, 10}; !slices.Equal(got, want) || sent != len(want) || remain != 0 {
+		t.Errorf("got segment sizes %v, sent, remain = %d, %d, want %v, %d, 0", got, sent, remain, want, len(want))
+	}
+}
+
 func TestSegmentCoalescedTCPDoesNotSegment(t *testing.T) {
 	for _, test := range []struct {
 		name            string
@@ -216,6 +235,11 @@ func TestSegmentCoalescedTCPDoesNotSegment(t *testing.T) {
 		{
 			name:            "not coalesced",
 			groSegmentSize:  0,
+			maxTransportLen: 1000,
+		},
+		{
+			name:            "segments smaller than the minimum MSS",
+			groSegmentSize:  header.TCPMinimumMSS - 1,
 			maxTransportLen: 1000,
 		},
 		{

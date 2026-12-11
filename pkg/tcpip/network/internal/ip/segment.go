@@ -29,21 +29,23 @@ import (
 // header, which may already be parsed into pkt's transport header. Each
 // segment gets copies of both headers with its sequence number, flags and
 // checksum updated; FIN and PSH are kept only on the last segment and CWR only
-// on the first. setNetworkLength is then called with the segment's index and
-// network header, and the length of its TCP header and payload, and must
-// update the network header's length and checksum.
+// on the first. updateNetworkHeader is then called with the segment's index and
+// network header, and the length of its TCP header and payload. It must update
+// the network header's length and checksum, and any field that differs per
+// segment, such as the IPv4 ID.
 //
 // Each segment is passed to write as soon as it is built and released after
 // write returns, so at most one segment exists at a time. Segmentation stops
 // at the first error from write.
 //
-// It returns ok false, without calling write, if pkt has no valid TCP header
-// or if a segment's TCP header and payload would exceed maxTransportLen.
+// It returns ok false, without calling write, if pkt.GROSegmentSize is below
+// header.TCPMinimumMSS, if pkt has no valid TCP header, or if a segment's TCP
+// header and payload would exceed maxTransportLen.
 // Otherwise it returns ok true, the number of segments written, and the number
 // not written, which includes the one that failed.
-func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserveHeaderBytes int, setNetworkLength func(i int, netHdr []byte, transportLen int), write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
+func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserveHeaderBytes int, updateNetworkHeader func(i int, netHdr []byte, transportLen int), write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
 	mss := int(pkt.GROSegmentSize)
-	if mss == 0 {
+	if mss < header.TCPMinimumMSS {
 		return 0, 0, false, nil
 	}
 
@@ -67,8 +69,10 @@ func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserv
 	var tcpHdrBuf [header.TCPHeaderMaximumSize]byte
 	tcpHdr := header.TCP(tcpHdrBuf[:copy(tcpHdrBuf[:], b)])
 
-	// Slicing a header after ToBuffer shares pkt's chunks would make pkt copy
-	// the chunk.
+	// Read the network header before ToBuffer shares pkt's chunks, since
+	// slicing a header after that would make pkt copy the chunk.
+	net := pkt.Network()
+	pseudoXsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, net.SourceAddress(), net.DestinationAddress(), 0)
 	netHdr := pkt.NetworkHeader().Slice()
 	payload := pkt.Data().ToBuffer()
 	defer payload.Release()
@@ -110,10 +114,9 @@ func SegmentCoalescedTCP(pkt *stack.PacketBuffer, maxTransportLen uint32, reserv
 		segNetHdr := seg.NetworkHeader().Push(len(netHdr))
 		copy(segNetHdr, netHdr)
 		seg.NetworkProtocolNumber = pkt.NetworkProtocolNumber
-		setNetworkLength(i, segNetHdr, len(tcpHdr)+n)
+		updateNetworkHeader(i, segNetHdr, len(tcpHdr)+n)
 
-		net := seg.Network()
-		xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, net.SourceAddress(), net.DestinationAddress(), uint16(len(tcpHdr)+n))
+		xsum := checksum.Combine(pseudoXsum, uint16(len(tcpHdr)+n))
 		xsum = checksum.Combine(xsum, seg.Data().Checksum())
 		segTCP.SetChecksum(0)
 		segTCP.SetChecksum(^segTCP.CalculateChecksum(xsum))

@@ -2082,6 +2082,9 @@ func packetMustBeFragmented(pkt *stack.PacketBuffer, networkMTU uint32) bool {
 // offload coalesced, if its segments fit networkMTU. Receive offload, not the
 // sender, made the packet this large, so it is segmented rather than
 // fragmented or dropped, whether or not DF is set.
+//
+// It returns ok false if pkt is not a forwarded, coalesced TCP packet, if pkt
+// is a fragment, or if ip.SegmentCoalescedTCP does.
 func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reserveHeaderBytes int, write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
 	if !pkt.NetworkPacketInfo.IsForwardedPacket || pkt.GROSegmentSize == 0 {
 		return 0, 0, false, nil

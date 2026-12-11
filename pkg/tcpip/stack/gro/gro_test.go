@@ -111,6 +111,9 @@ func TestGROSegmentSize(t *testing.T) {
 	for _, test := range []struct {
 		desc        string
 		payloadLens []int
+		// hostGRO holds the GROSegmentSize that host GRO set on each
+		// packet, if any.
+		hostGRO []uint16
 		// want holds the GROSegmentSize of each delivered packet.
 		want []uint16
 	}{
@@ -130,6 +133,11 @@ func TestGROSegmentSize(t *testing.T) {
 			want:        []uint16{100},
 		},
 		{
+			desc:        "segments below the minimum MSS are not coalesced",
+			payloadLens: []int{50, 50, 50},
+			want:        []uint16{0, 0, 0},
+		},
+		{
 			desc:        "larger segment is not coalesced",
 			payloadLens: []int{1, 1448},
 			want:        []uint16{0, 0},
@@ -139,14 +147,29 @@ func TestGROSegmentSize(t *testing.T) {
 			payloadLens: []int{100, 100, 1448, 1448},
 			want:        []uint16{100, 1448},
 		},
+		{
+			desc:        "host GRO packet is not coalesced with a later segment",
+			payloadLens: []int{200, 150},
+			hostGRO:     []uint16{100, 0},
+			want:        []uint16{100, 0},
+		},
+		{
+			desc:        "host GRO packet is not coalesced into a GRO packet",
+			payloadLens: []int{100, 100, 100},
+			hostGRO:     []uint16{0, 0, 50},
+			want:        []uint16{100, 50},
+		},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
 			dispatcher := &capturingDispatcher{}
 			gd := GRO{Dispatcher: dispatcher}
 			gd.Init(true)
 			seq := uint32(1)
-			for _, n := range test.payloadLens {
+			for i, n := range test.payloadLens {
 				pkt := newTCPv4Packet(seq, n)
+				if test.hostGRO != nil {
+					pkt.GROSegmentSize = test.hostGRO[i]
+				}
 				gd.Enqueue(pkt)
 				pkt.DecRef()
 				seq += uint32(n)
