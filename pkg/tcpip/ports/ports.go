@@ -19,6 +19,8 @@ package ports
 import (
 	"math"
 	"net/netip"
+	"strconv"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -228,6 +230,11 @@ type PortManager struct {
 
 	// +checklocks:ephemeralMu
 	numEphemeral uint16
+
+	// Published masks are immutable. A search can finish on its snapshot
+	// without holding ephemeralMu across a caller's port tester.
+	// +checklocks:ephemeralMu
+	reserved *[1024]uint64
 }
 
 // NewPortManager creates new PortManager.
@@ -257,7 +264,17 @@ func (pm *PortManager) PickEphemeralPort(rng rand.RNG, testPort PortTester) (por
 	pm.ephemeralMu.RLock()
 	firstEphemeral := pm.firstEphemeral
 	numEphemeral := pm.numEphemeral
+	reserved := pm.reserved
 	pm.ephemeralMu.RUnlock()
+	if reserved != nil {
+		test := testPort
+		testPort = func(port uint16) (bool, tcpip.Error) {
+			if reserved[port/64]&(uint64(1)<<(port%64)) != 0 {
+				return false, nil
+			}
+			return test(port)
+		}
+	}
 
 	return pickEphemeralPort(rng.Uint32(), firstEphemeral, numEphemeral, testPort)
 }
@@ -493,6 +510,72 @@ func (pm *PortManager) releasePortLocked(res Reservation) {
 		}
 		delete(pm.allocatedPorts, desc)
 	}
+}
+
+// SetReservedPorts replaces the port exclusions for automatic bindings.
+// The input uses Linux's ip_local_reserved_ports list syntax.
+//
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) SetReservedPorts(text string) tcpip.Error {
+	var next *[1024]uint64
+	text = strings.TrimSpace(text)
+	if text != "" {
+		next = new([1024]uint64)
+		for entry := range strings.SplitSeq(text, ",") {
+			start, end, interval := strings.Cut(entry, "-")
+			lo, err := strconv.ParseUint(start, 10, 16)
+			if err != nil {
+				return &tcpip.ErrInvalidPortRange{}
+			}
+			hi := lo
+			if interval {
+				hi, err = strconv.ParseUint(end, 10, 16)
+				if err != nil || hi < lo {
+					return &tcpip.ErrInvalidPortRange{}
+				}
+			}
+			for word := lo / 64; word <= hi/64; word++ {
+				first := max(lo, word*64) % 64
+				last := min(hi, word*64+63) % 64
+				next[word] |= (^uint64(0) << first) & (^uint64(0) >> (63 - last))
+			}
+		}
+	}
+	pm.ephemeralMu.Lock()
+	pm.reserved = next
+	pm.ephemeralMu.Unlock()
+	return nil
+}
+
+// ReservedPorts returns the normalized ip_local_reserved_ports list.
+//
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) ReservedPorts() string {
+	pm.ephemeralMu.RLock()
+	mask := pm.reserved
+	pm.ephemeralMu.RUnlock()
+	if mask == nil {
+		return ""
+	}
+	var result []byte
+	for p := 0; p <= math.MaxUint16; p++ {
+		if mask[p/64]&(uint64(1)<<(p%64)) == 0 {
+			continue
+		}
+		if len(result) != 0 {
+			result = append(result, ',')
+		}
+		start := p
+		result = strconv.AppendInt(result, int64(start), 10)
+		for p < math.MaxUint16 && mask[(p+1)/64]&(uint64(1)<<((p+1)%64)) != 0 {
+			p++
+		}
+		if p != start {
+			result = append(result, '-')
+			result = strconv.AppendInt(result, int64(p), 10)
+		}
+	}
+	return string(result)
 }
 
 // PortRange returns the UDP and TCP inclusive range of ephemeral ports used in
