@@ -4622,6 +4622,75 @@ TEST(ProcFilesystems, OverflowID) {
   EXPECT_EQ(overflowUid, defaultOverflowID);
 }
 
+TEST(ProcSysKernel, PidMaxWrapsAllocation) {
+  constexpr char kPath[] = "/proc/sys/kernel/pid_max";
+  const auto original = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath));
+  int limit;
+  ASSERT_TRUE(absl::SimpleAtoi(original, &limit));
+  ASSERT_GT(limit, 300);
+  // This sysctl applies to the entire host on Linux.
+  if (!IsRunningOnGvisor()) {
+    EXPECT_LT(getpid(), limit);
+    return;
+  }
+  const DisableSave ds;
+  ASSERT_NO_ERRNO(SetContents(kPath, "302\n"));
+  const Cleanup restore([&] { EXPECT_NO_ERRNO(SetContents(kPath, original)); });
+  EXPECT_FALSE(SetContents(kPath, "300\n").ok());
+  pid_t previous = 0;
+  for (int i = 0; i < 302; ++i) {
+    pid_t tid;
+    ScopedThread([&] { tid = syscall(SYS_gettid); }).Join();
+    ASSERT_LT(tid, 302);
+    if (tid <= previous) {
+      EXPECT_GE(tid, 300);
+      return;
+    }
+    previous = tid;
+  }
+  FAIL() << "thread IDs did not wrap at pid_max";
+}
+
+TEST(ProcSysKernel, ThreadsMaxHoldsUntilReap) {
+  constexpr char kPath[] = "/proc/sys/kernel/threads-max";
+  const auto original = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath));
+  int limit;
+  ASSERT_TRUE(absl::SimpleAtoi(original, &limit));
+  ASSERT_GE(limit, 20);
+  // Never lower the native host's thread budget.
+  if (!IsRunningOnGvisor()) {
+    return;
+  }
+  const DisableSave ds;
+  ASSERT_NO_ERRNO(SetContents(kPath, "20\n"));
+  const Cleanup restore([&] { EXPECT_NO_ERRNO(SetContents(kPath, original)); });
+  EXPECT_FALSE(SetContents(kPath, "19\n").ok());
+  std::vector<pid_t> children;
+  const Cleanup reap([&] {
+    for (pid_t pid : children) {
+      EXPECT_THAT(RetryEINTR(waitpid)(pid, nullptr, 0),
+                  SyscallSucceedsWithValue(pid));
+    }
+  });
+  for (int i = 0; i < 20; ++i) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      _exit(0);
+    }
+    if (pid == -1) {
+      ASSERT_EQ(errno, EAGAIN);
+      ASSERT_FALSE(children.empty());
+      ASSERT_THAT(RetryEINTR(waitpid)(children.back(), nullptr, 0),
+                  SyscallSucceedsWithValue(children.back()));
+      children.pop_back();
+      EXPECT_THAT(InForkedProcess([] {}), IsPosixErrorOkAndHolds(0));
+      return;
+    }
+    children.push_back(pid);
+  }
+  FAIL() << "fork exceeded threads-max";
+}
+
 TEST(ProcSysKernel, RandomizeVaSpace) {
   std::string val = ASSERT_NO_ERRNO_AND_VALUE(
       GetContents("/proc/sys/kernel/randomize_va_space"));

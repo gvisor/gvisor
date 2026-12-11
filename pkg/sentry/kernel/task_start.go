@@ -502,6 +502,9 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 //
 // Preconditions: ts.mu must be locked for writing.
 func (ts *TaskSet) assignTIDsLocked(t *Task) error {
+	if len(ts.Root.tasks) >= int(ts.ThreadsMax.Load()) {
+		return linuxerr.EAGAIN
+	}
 	type allocatedTID struct {
 		ns  *PIDNamespace
 		tid ThreadID
@@ -541,39 +544,28 @@ func (ns *PIDNamespace) allocateTID() (ThreadID, error) {
 		// terminated." - pid_namespaces(7)
 		return 0, linuxerr.ENOMEM
 	}
-	tid := ns.last
-	for {
-		// Next.
-		tid++
-		if tid > TasksLimit {
-			tid = initTID + 1
+	limit := ThreadID(ns.owner.PIDMax.Load())
+	first := initTID + 1
+	if ns.last == 0 {
+		first = initTID
+	} else if ns.last >= ReservedPIDs {
+		first = ReservedPIDs
+	}
+	tid := ns.last + 1
+	for remaining := limit - first; remaining > 0; remaining-- {
+		if tid >= limit {
+			tid = first
 		}
-
-		// Is it available?
-		tidInUse := func() bool {
-			if _, ok := ns.tasks[tid]; ok {
-				return true
-			}
-			if _, ok := ns.processGroups[ProcessGroupID(tid)]; ok {
-				return true
-			}
-			if _, ok := ns.sessions[SessionID(tid)]; ok {
-				return true
-			}
-			return false
-		}()
-
-		if !tidInUse {
+		_, task := ns.tasks[tid]
+		_, group := ns.processGroups[ProcessGroupID(tid)]
+		_, session := ns.sessions[SessionID(tid)]
+		if !task && !group && !session {
 			ns.last = tid
 			return tid, nil
 		}
-
-		// Did we do a full cycle?
-		if tid == ns.last {
-			// No tid available.
-			return 0, linuxerr.EAGAIN
-		}
+		tid++
 	}
+	return 0, linuxerr.EAGAIN
 }
 
 // Start starts the task goroutine. Start must be called exactly once for each

@@ -139,6 +139,25 @@ func TestPIDNamespaceLastTID(t *testing.T) {
 	}
 }
 
+func TestPIDLimitBelowAllocatorCursor(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	ns := ts.Root
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ns.last = 500
+	ts.PIDMax.Store(303)
+	ns.tasks[300] = &Task{}
+	ns.sessions[301] = &Session{}
+	ns.processGroups[302] = &ProcessGroup{}
+	if tid, err := ns.allocateTID(); err != linuxerr.EAGAIN {
+		t.Fatalf("allocate in exhausted range: got (%d, %v), want EAGAIN", tid, err)
+	}
+	delete(ns.sessions, 301)
+	if tid, err := ns.allocateTID(); err != nil || tid != 301 {
+		t.Fatalf("allocate after releasing session: got (%d, %v), want (301, nil)", tid, err)
+	}
+}
+
 func TestHasNonExitingContainerTasks(t *testing.T) {
 	ts := newTaskSet(NewRootPIDNamespace(nil))
 	k := &Kernel{tasks: ts}
