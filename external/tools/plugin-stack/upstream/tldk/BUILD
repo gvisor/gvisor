@@ -18,7 +18,7 @@ filegroup(
 
 config_setting(
     name = "plugin_tldk_condition",
-    values = {"define": "plugin_tldk=true"},
+    flag_values = {"@//tools:plugin_tldk": "true"},
 )
 
 config_setting(
