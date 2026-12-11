@@ -22,6 +22,10 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -132,6 +136,31 @@ TEST(SchedSetschedulerTest, BasicSetGet) {
   int policy = sched_getscheduler(0);
   EXPECT_THAT(policy, SyscallSucceeds());
   EXPECT_EQ(policy, SCHED_BATCH);
+}
+
+// Returns the policy field (field 41) of /proc/thread-self/stat.
+int ProcStatPolicy() {
+  std::ifstream in("/proc/thread-self/stat");
+  std::string stat((std::istreambuf_iterator<char>(in)),
+                   std::istreambuf_iterator<char>());
+  // comm (field 2) may contain spaces, so start after its closing ')'. The
+  // next field is state (field 3).
+  std::istringstream fields(stat.substr(stat.rfind(')') + 1));
+  std::string field;
+  for (int i = 3; i <= 41; i++) {
+    fields >> field;
+  }
+  return std::stoi(field);
+}
+
+TEST(SchedSetschedulerTest, ProcStatReportsPolicy) {
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(schedulerCleanup());
+
+  struct sched_param param = {};
+  for (int policy : {SCHED_BATCH, SCHED_IDLE}) {
+    ASSERT_THAT(sched_setscheduler(0, policy, &param), SyscallSucceeds());
+    EXPECT_EQ(ProcStatPolicy(), policy);
+  }
 }
 
 TEST(SchedAttrTest, InvalidPIDReturnsEINVAL) {
