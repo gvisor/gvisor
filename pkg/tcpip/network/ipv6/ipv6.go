@@ -1140,29 +1140,6 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 
 	dstAddr := h.DestinationAddress()
 
-	// Check if the destination is owned by the stack.
-	if ep := e.protocol.findEndpointWithAddress(dstAddr); ep != nil {
-		inNicName := stk.FindNICNameFromID(e.nic.ID())
-		outNicName := stk.FindNICNameFromID(ep.nic.ID())
-		if ok := stk.IPTables().CheckForward(pkt, inNicName, outNicName); !ok {
-			// iptables is telling us to drop the packet.
-			e.stats.ip.IPTablesForwardDropped.Increment()
-			return nil
-		}
-
-		if nft := stk.NFTables(); nft != nil && stk.IsNFTablesConfigured() {
-
-			if !nft.CheckForward(pkt, nil, 0 /* outNICID */, stack.IP6) {
-				// nftables is telling us to drop the packet.
-				return nil
-			}
-		}
-
-		// The packet originally arrived on e so provide its NIC as the input NIC.
-		ep.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
-		return nil
-	}
-
 	// Check extension headers for any errors requiring action during forwarding.
 	if err := e.processExtensionHeaders(h, pkt, true /* forwarding */); err != nil {
 		return &ip.ErrParameterProblem{}
@@ -1565,6 +1542,8 @@ func (e *endpoint) handleValidatedPacket(h header.IPv6, pkt *stack.PacketBuffer,
 	// The destination address should be an address we own for us to receive the
 	// packet. Otherwise, attempt to forward the packet.
 	if addressEndpoint := e.AcquireAssignedAddress(dstAddr, e.nic.Promiscuous(), stack.CanBePrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
+		e.deliverPacketLocally(h, pkt, inNICName)
+	} else if !header.IsV6LinkLocalUnicastAddress(dstAddr) && !header.IsV6LoopbackAddress(dstAddr) && e.protocol.findEndpointWithAddress(dstAddr) != nil {
 		e.deliverPacketLocally(h, pkt, inNICName)
 	} else if e.Forwarding() {
 		e.handleForwardingError(e.forwardUnicastPacket(pkt))
@@ -2624,6 +2603,9 @@ func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
 	defer p.mu.RUnlock()
 
 	for _, e := range p.mu.eps {
+		if !e.Enabled() {
+			continue
+		}
 		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
 			return e
 		}
