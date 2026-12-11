@@ -247,6 +247,18 @@ TEST(NetlinkRouteTest, ListMembershipsTruncated) {
   }
 }
 
+void CheckLinkStats(const struct nlmsghdr* hdr) {
+  ASSERT_GE(hdr->nlmsg_len, NLMSG_SPACE(sizeof(struct ifinfomsg)));
+  const auto* msg = reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+  const auto* attr = FindRtAttr(hdr, msg, IFLA_STATS64);
+  ASSERT_NE(attr, nullptr);
+  ASSERT_GE(RTA_PAYLOAD(attr), 9 * sizeof(uint64_t));
+  uint64_t counters[4];
+  memcpy(counters, RTA_DATA(attr), sizeof(counters));
+  EXPECT_GE(counters[2], counters[0]);
+  EXPECT_GE(counters[3], counters[1]);
+}
+
 // Validates the responses to RTM_GETLINK + NLM_F_DUMP.
 void CheckGetLinkResponse(const struct nlmsghdr* hdr, int seq, int port) {
   EXPECT_THAT(hdr->nlmsg_type, AnyOf(Eq(RTM_NEWLINK), Eq(NLMSG_DONE)));
@@ -261,10 +273,7 @@ void CheckGetLinkResponse(const struct nlmsghdr* hdr, int seq, int port) {
     return;
   }
 
-  // RTM_NEWLINK contains at least the header and ifinfomsg.
-  EXPECT_GE(hdr->nlmsg_len, NLMSG_SPACE(sizeof(struct ifinfomsg)));
-
-  // TODO(mpratt): Check ifinfomsg contents and following attrs.
+  CheckLinkStats(hdr);
 }
 
 TEST(NetlinkRouteTest, GetLinkDump) {
@@ -379,6 +388,7 @@ TEST(NetlinkRouteTest, GetLinkByIndex) {
       fd, &req, sizeof(req),
       [&](const struct nlmsghdr* hdr) {
         CheckLinkMsg(hdr, loopback_link);
+        CheckLinkStats(hdr);
         found = true;
       },
       false));
@@ -638,6 +648,7 @@ TEST(NetlinkRouteTest, GetLinkByName) {
       fd, &req, sizeof(req),
       [&](const struct nlmsghdr* hdr) {
         CheckLinkMsg(hdr, loopback_link);
+        CheckLinkStats(hdr);
         found = true;
       },
       false));
