@@ -215,9 +215,7 @@ func (t *fdb) lookup(mac tcpip.LinkAddress, now time.Time, ageing time.Duration,
 func (t *fdb) update(mac tcpip.LinkAddress, state uint16, flags uint8, r Remote, mode UpdateMode, now time.Time, ageing time.Duration, limit uint32) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.entries == nil {
-		t.entries = make(map[tcpip.LinkAddress]*fdbEntry)
-	}
+	t.expiredLocked(now, ageing)
 	f := t.entries[mac]
 	if f != nil && mode.Excl {
 		return ErrExists
@@ -229,9 +227,11 @@ func (t *fdb) update(mac tcpip.LinkAddress, state uint16, flags uint8, r Remote,
 		if !mode.Create {
 			return ErrNotFound
 		}
-		t.expiredLocked(now, ageing)
 		if full(len(t.entries), limit) {
 			return ErrNoSpace
+		}
+		if t.entries == nil {
+			t.entries = make(map[tcpip.LinkAddress]*fdbEntry)
 		}
 		f = &fdbEntry{mac: mac, state: state, flags: flags, remotes: []Remote{r}, updated: now, used: now}
 		t.entries[mac] = f
@@ -258,9 +258,10 @@ func (t *fdb) update(mac tcpip.LinkAddress, state uint16, flags uint8, r Remote,
 // remove deletes the remote from the entry of mac. A remote with the
 // unspecified address deletes the whole entry. The last remote of an entry
 // deletes the entry too.
-func (t *fdb) remove(mac tcpip.LinkAddress, r Remote) error {
+func (t *fdb) remove(mac tcpip.LinkAddress, r Remote, now time.Time, ageing time.Duration) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.expiredLocked(now, ageing)
 	f := t.entries[mac]
 	if f == nil {
 		return ErrNotFound
