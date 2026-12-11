@@ -39,6 +39,7 @@ const memoryScanBackoff = 8
 type memoryEnforcer struct {
 	mu      sync.Mutex
 	limited map[*memory]struct{}
+	reclaim map[*memory]struct{}
 	paused  bool
 	stop    chan struct{}
 	done    chan struct{}
@@ -54,7 +55,29 @@ func (fs *filesystem) updateMemoryEnforcer(m *memory) {
 	e := &fs.memoryEnforcer
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !m.isActive() || m.maxBytes.Load() == math.MaxInt64 {
+	_, tracked := e.reclaim[m]
+	high := m.highBytes.Load() != math.MaxInt64
+	enabled := m.isActive() && (high || m.minBytes.Load() != 0 || m.lowBytes.Load() != 0)
+	if enabled {
+		if e.reclaim == nil {
+			e.reclaim = make(map[*memory]struct{})
+		}
+		e.reclaim[m] = struct{}{}
+	} else {
+		delete(e.reclaim, m)
+	}
+	if enabled || tracked {
+		var policy func(*pgalloc.Reclaim)
+		if len(e.reclaim) != 0 {
+			root := m.c
+			for root.parent != nil {
+				root = root.parent
+			}
+			policy = root.reclaimMemory
+		}
+		fs.kernel.MemoryFile().SetReclaimPolicy(policy)
+	}
+	if !m.isActive() || (!high && m.maxBytes.Load() == math.MaxInt64) {
 		delete(e.limited, m)
 		return
 	}
@@ -108,7 +131,7 @@ func (fs *filesystem) enforceMemoryLimits(stop <-chan struct{}, done chan struct
 			return
 		}
 		for m := range e.limited {
-			if m.c.populated() {
+			if m.c.populated() || m.highBytes.Load() != math.MaxInt64 {
 				limited = append(limited, m)
 			}
 		}
@@ -153,8 +176,8 @@ func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOption
 	return nil
 }
 
-// checkMemoryLimits skips reclaimable file cache, which the host can reclaim
-// without killing a guest process. The limit can be exceeded between scans.
+// checkMemoryLimits excludes reclaimable cache from the OOM decision but
+// includes it when deciding whether to reclaim above memory.high.
 func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) bool {
 	charged := make(map[uint32]pgalloc.CgroupMemoryStats)
 	fs.treeMu.RLock()
@@ -172,7 +195,11 @@ func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) 
 	if generation != fs.memoryGeneration {
 		return true
 	}
-	return checkMemorySubtree(ctx, fs.root.Inode().(*cgroup), charged).nearLimit // +checklocksforce: root belongs to fs.
+	pressure := checkMemorySubtree(ctx, fs.root.Inode().(*cgroup), charged) // +checklocksforce: root belongs to fs.
+	if pressure.reclaim {
+		fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh)
+	}
+	return pressure.nearLimit || pressure.reclaim
 }
 
 // +stateify savable
@@ -207,6 +234,9 @@ func (g *oomGate) allow(over bool, present map[*kernel.ThreadGroup]struct{}) boo
 // kill based on a usage snapshot that still includes a child's new victim.
 type memoryPressure struct {
 	used      uint64
+	resident  uint64
+	hasCache  bool
+	reclaim   bool
 	nearLimit bool
 	killed    bool
 }
@@ -217,6 +247,9 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	for child := range c.children {
 		p := checkMemorySubtree(ctx, child, charged) // +checklocksforce: child.fs is c.fs.
 		pressure.used += p.used
+		pressure.resident += p.resident
+		pressure.hasCache = pressure.hasCache || p.hasCache
+		pressure.reclaim = pressure.reclaim || p.reclaim
 		pressure.nearLimit = pressure.nearLimit || p.nearLimit
 		pressure.killed = pressure.killed || p.killed
 	}
@@ -225,6 +258,11 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		return pressure
 	}
 	s := charged[m.id]
+	pressure.resident += totalMemoryUsage(s.MemoryStats)
+	pressure.hasCache = pressure.hasCache || s.PageCache > s.UnevictablePageCache
+	if pressure.hasCache && pressure.resident > uint64(m.highBytes.Load()) {
+		pressure.reclaim = true
+	}
 	pressure.used += s.Anonymous + s.Tmpfs + s.Ramdiskfs + s.UnevictablePageCache
 	limit := uint64(m.maxBytes.Load())
 	if limit == math.MaxInt64 {

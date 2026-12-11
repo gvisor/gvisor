@@ -185,6 +185,7 @@ go_library(
         "memory_file_mutex.go",
         "pgalloc.go",
         "pgalloc_unsafe.go",
+        "reclaim.go",
         "save_restore.go",
         "temp_ref_set.go",
         "unfree_set.go",

@@ -1,0 +1,189 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pgalloc
+
+import (
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
+)
+
+// ReclaimReason distinguishes opportunistic eviction from actual pressure.
+type ReclaimReason uint8
+
+const (
+	// ReclaimPressure requests relief across the memory file.
+	ReclaimPressure ReclaimReason = 1 << iota
+	// ReclaimHigh targets subtrees exceeding memory.high.
+	ReclaimHigh
+	// ReclaimIdle is the allocator's background cache cleanup.
+	ReclaimIdle
+)
+
+// reclaimState is protected by MemoryFile.mu. Only one worker may consume
+// subtree budgets at a time, even when multiple pressure sources fire.
+type reclaimState struct {
+	policy      func(*Reclaim)
+	generation  uint64
+	pending     ReclaimReason
+	running     bool
+	idlePending bool
+}
+
+// SetReclaimPolicy installs the memory controller's policy for ordinary cache
+// eviction. Passing nil restores unrestricted eviction. Changes invalidate
+// budgets computed before the controller was updated or removed.
+func (f *MemoryFile) SetReclaimPolicy(policy func(*Reclaim)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reclaim.policy = policy
+	f.reclaim.generation++
+	if f.opts.DelayedEviction == DelayedEvictionDisabled || (f.opts.DelayedEviction == DelayedEvictionEnabled && !f.opts.UseHostMemcgPressure) {
+		f.reclaim.idlePending = false
+		f.startReclaimLocked(ReclaimIdle)
+	}
+}
+
+// StartReclaim requests cache eviction subject to memory cgroup protection.
+// WaitForEvictions waits for the request to finish.
+func (f *MemoryFile) StartReclaim(reason ReclaimReason) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startReclaimLocked(reason)
+}
+
+// +checklocks:f.mu
+func (f *MemoryFile) startReclaimLocked(reason ReclaimReason) bool {
+	if len(f.evictable) == 0 || f.destroyed {
+		return false
+	}
+	if f.reclaim.policy == nil {
+		return reason != ReclaimHigh && f.startEvictionsLocked()
+	}
+	f.reclaim.pending |= reason
+	if f.reclaim.running {
+		return false
+	}
+	f.reclaim.running = true
+	f.evictionWG.Add(1)
+	go f.reclaimCache() // S/R-SAFE: f.evictionWG
+	return true
+}
+
+func (f *MemoryFile) reclaimCache() {
+	defer f.evictionWG.Done()
+	for {
+		f.mu.Lock()
+		policy := f.reclaim.policy
+		pending := f.reclaim.pending
+		if pending == 0 || policy == nil || len(f.evictable) == 0 || f.destroyed {
+			f.reclaim.running = false
+			f.reclaim.pending = 0
+			f.mu.Unlock()
+			return
+		}
+		reason := pending & -pending
+		f.reclaim.pending &^= reason
+		generation := f.reclaim.generation
+		f.mu.Unlock()
+
+		if err := f.UpdateUsage(nil); err != nil {
+			log.Debugf("pgalloc: scanning memory for cache reclaim: %v", err)
+			continue
+		}
+		f.mu.Lock()
+		if generation != f.reclaim.generation {
+			f.reclaim.pending |= reason
+			f.mu.Unlock()
+			continue
+		}
+		r := &Reclaim{Reason: reason, Charged: make(map[uint32]uint64), file: f, generation: generation}
+		for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
+			ma := s.ValuePtr()
+			// Cache owners register populated pages after filling them. A
+			// throttled commitment scan may not have observed the fill yet.
+			if !ma.wasteOrReleasing && (ma.knownCommitted || ma.reclaimableCache) {
+				r.Charged[ma.memCgID] += s.Range().Length()
+			}
+		}
+		r.users = make([]EvictableMemoryUser, 0, len(f.evictable))
+		for user := range f.evictable {
+			r.users = append(r.users, user)
+		}
+		f.mu.Unlock()
+		policy(r)
+	}
+}
+
+// Reclaim is one memory pressure request. Charged counts resident bytes by
+// owning cgroup, excluding pages already queued for release. The request is
+// valid only for the duration of the policy callback.
+type Reclaim struct {
+	Reason  ReclaimReason
+	Charged map[uint32]uint64
+
+	file       *MemoryFile
+	generation uint64
+	users      []EvictableMemoryUser
+	allow      func(id uint32, bytes uint64) uint64
+	debit      func(id uint32, bytes uint64)
+	selectedID uint32
+	selected   uint64
+}
+
+// Evict scans all cache owners once. allow selects up to bytes from id in
+// whole pages while MemoryFile.mu is held and must not acquire locks. debit
+// runs only after the owner has successfully dropped the selected range.
+func (r *Reclaim) Evict(allow func(id uint32, bytes uint64) uint64, debit func(id uint32, bytes uint64)) {
+	r.allow = allow
+	r.debit = debit
+	for _, user := range r.users {
+		user.Reclaim(context.Background(), r)
+	}
+}
+
+// NextRange returns the first reclaimable part of fr, or an empty range.
+// The owner must keep its mapping of cache offsets to fr stable across this
+// call and eviction, then continue at the returned end. Contiguous file
+// offsets can have different cgroup owners, even within one cache segment.
+func (r *Reclaim) NextRange(fr memmap.FileRange) memmap.FileRange {
+	f := r.file
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.generation != f.reclaim.generation {
+		return memmap.FileRange{}
+	}
+	for s := f.memAcct.LowerBoundSegment(fr.Start); s.Ok() && s.Start() < fr.End; s = s.NextSegment() {
+		ma := s.ValuePtr()
+		if ma.kind != usage.PageCache || !ma.reclaimableCache {
+			continue
+		}
+		candidate := s.Range().Intersect(fr)
+		if n := r.allow(ma.memCgID, candidate.Length()); n != 0 {
+			r.selectedID, r.selected = ma.memCgID, n
+			candidate.End = candidate.Start + n
+			return candidate
+		}
+	}
+	return memmap.FileRange{}
+}
+
+// Reclaimed accounts for the last range returned by NextRange. The owner
+// calls it once after dropping that range, and not if writeback failed.
+func (r *Reclaim) Reclaimed() {
+	r.debit(r.selectedID, r.selected)
+	r.selected = 0
+}

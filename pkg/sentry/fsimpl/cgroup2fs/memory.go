@@ -88,14 +88,16 @@ func (m *memory) interfaceFiles() []interfaceFile {
 		{name: "memory.stat", source: &memoryStat{m: m}, perm: 0444, showAtRoot: true},
 		{name: "memory.current", source: &memoryCurrent{m: m}, perm: 0444},
 		{name: "memory.max", source: &memoryMax{m: m}, perm: 0644},
-		{name: "memory.high", source: &memoryHigh{m: m}, perm: 0644},
+		{name: "memory.high", source: &memoryThreshold{m: m, kind: thresholdHigh}, perm: 0644},
+		{name: "memory.min", source: &memoryThreshold{m: m, kind: thresholdMin}, perm: 0644},
+		{name: "memory.low", source: &memoryThreshold{m: m, kind: thresholdLow}, perm: 0644},
 		{name: "memory.oom.group", source: &memoryOOMGroup{m: m}, perm: 0644, nsDelegatable: true},
 	}
 }
 
 // interfaceFileNames implements controller.interfaceFileNames.
 func (m *memory) interfaceFileNames() []string {
-	return []string{"memory.events", "memory.events.local", "memory.stat", "memory.current", "memory.max", "memory.high", "memory.oom.group"}
+	return []string{"memory.events", "memory.events.local", "memory.stat", "memory.current", "memory.max", "memory.high", "memory.min", "memory.low", "memory.oom.group"}
 }
 
 // +stateify savable
@@ -149,14 +151,31 @@ func (mm *memoryMax) Write(ctx context.Context, _ *vfs.FileDescription, src user
 	return int64(len(buf)), nil
 }
 
+type memoryThresholdKind uint8
+
+const (
+	thresholdHigh memoryThresholdKind = iota
+	thresholdMin
+	thresholdLow
+)
+
 // +stateify savable
-type memoryHigh struct {
-	m *memory
+type memoryThreshold struct {
+	m    *memory
+	kind memoryThresholdKind
 }
 
 // Generate implements vfs.DynamicBytesSource.Generate.
-func (mh *memoryHigh) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	val := mh.m.highBytes.Load()
+func (mh *memoryThreshold) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	var val int64
+	switch mh.kind {
+	case thresholdHigh:
+		val = mh.m.highBytes.Load()
+	case thresholdMin:
+		val = mh.m.minBytes.Load()
+	case thresholdLow:
+		val = mh.m.lowBytes.Load()
+	}
 	if val == math.MaxInt64 {
 		buf.WriteString("max\n")
 	} else {
@@ -166,9 +185,7 @@ func (mh *memoryHigh) Generate(ctx context.Context, buf *bytes.Buffer) error {
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
-//
-// Note: Although memory.high is writable and remembers the value, nothing is enforced.
-func (mh *memoryHigh) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+func (mh *memoryThreshold) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	if src.NumBytes() > 1024 {
 		return 0, linuxerr.EINVAL
 	}
@@ -181,7 +198,21 @@ func (mh *memoryHigh) Write(ctx context.Context, _ *vfs.FileDescription, src use
 	if err != nil {
 		return 0, linuxerr.EINVAL
 	}
-	mh.m.highBytes.Store(val)
+	m := mh.m
+	m.c.fs.treeMu.Lock()
+	defer m.c.fs.treeMu.Unlock()
+	if !m.isActive() || m.c.deleted.Load() {
+		return 0, linuxerr.ENODEV
+	}
+	switch mh.kind {
+	case thresholdHigh:
+		m.highBytes.Store(val)
+	case thresholdMin:
+		m.minBytes.Store(val)
+	case thresholdLow:
+		m.lowBytes.Store(val)
+	}
+	m.c.fs.updateMemoryEnforcer(m)
 	return int64(len(buf)), nil
 }
 

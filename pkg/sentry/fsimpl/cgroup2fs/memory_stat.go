@@ -89,6 +89,8 @@ const (
 	memoryOOM
 	memoryOOMKill
 	memoryOOMGroupKill
+	memoryHitLow
+	memoryHitHigh
 	memoryEventCount
 )
 
@@ -122,6 +124,6 @@ func (me *memoryEvents) Generate(_ context.Context, buf *bytes.Buffer) error {
 	} else {
 		events = &me.m.events
 	}
-	fmt.Fprintf(buf, "low 0\nhigh 0\nmax %d\noom %d\noom_kill %d\noom_group_kill %d\nsock_throttled 0\n", events[memoryHitMax].Load(), events[memoryOOM].Load(), events[memoryOOMKill].Load(), events[memoryOOMGroupKill].Load())
+	fmt.Fprintf(buf, "low %d\nhigh %d\nmax %d\noom %d\noom_kill %d\noom_group_kill %d\nsock_throttled 0\n", events[memoryHitLow].Load(), events[memoryHitHigh].Load(), events[memoryHitMax].Load(), events[memoryOOM].Load(), events[memoryOOMKill].Load(), events[memoryOOMGroupKill].Load())
 	return nil
 }

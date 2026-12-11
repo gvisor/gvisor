@@ -3039,16 +3039,18 @@ TEST_F(Cgroup2Test, MemoryFilesNotOnRoot) {
 
   // Absent on the root cgroup.
   for (const char* name :
-       {"memory.current", "memory.max", "memory.high", "memory.events",
-        "memory.events.local", "memory.oom.group"}) {
+       {"memory.current", "memory.max", "memory.high", "memory.min",
+        "memory.low", "memory.events", "memory.events.local",
+        "memory.oom.group"}) {
     EXPECT_THAT(Exists(root().Relpath(name)), IsPosixErrorOkAndHolds(false))
         << name << " should not exist on the root cgroup";
   }
 
   // Present on a non-root cgroup that has the memory controller.
   for (const char* name :
-       {"memory.current", "memory.max", "memory.high", "memory.events",
-        "memory.events.local", "memory.oom.group"}) {
+       {"memory.current", "memory.max", "memory.high", "memory.min",
+        "memory.low", "memory.events", "memory.events.local",
+        "memory.oom.group"}) {
     EXPECT_THAT(Exists(c().Relpath(name)), IsPosixErrorOkAndHolds(true))
         << name << " should exist on a non-root cgroup";
   }
@@ -3234,6 +3236,14 @@ TEST_F(Cgroup2Test, MemoryLimits) {
   EXPECT_THAT(parent.ReadControlFile("memory.high"),
               IsPosixErrorOkAndHolds(rounded));
 
+  for (const char* name : {"memory.min", "memory.low"}) {
+    EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds("0\n"));
+    ASSERT_NO_ERRNO(parent.WriteControlFile(name, unaligned));
+    EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds(rounded));
+    EXPECT_THAT(parent.WriteControlFile(name, "invalid"), PosixErrorIs(EINVAL));
+    EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds(rounded));
+  }
+
   // Check invalid formats.
   EXPECT_THAT(parent.WriteControlFile("memory.max", "-1"),
               PosixErrorIs(EINVAL));
@@ -3253,6 +3263,10 @@ TEST_F(Cgroup2Test, MemoryMaxKillsInCappedSubtree) {
   ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+memory"));
   Cgroup limited = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("limited"));
   Cgroup sibling = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("sibling"));
+  for (const char* name : {"memory.min", "memory.low"}) {
+    ASSERT_NO_ERRNO(c().WriteControlFile(name, "67108864"));
+    ASSERT_NO_ERRNO(limited.WriteControlFile(name, "67108864"));
+  }
   ASSERT_NO_ERRNO(limited.WriteControlFile("memory.max", "16777216"));
   if (ASSERT_NO_ERRNO_AND_VALUE(Exists(limited.Relpath("memory.swap.max")))) {
     ASSERT_NO_ERRNO(limited.WriteControlFile("memory.swap.max", "0"));

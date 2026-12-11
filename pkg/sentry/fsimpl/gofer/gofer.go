@@ -840,6 +840,9 @@ func (fs *filesystem) Release(ctx context.Context) {
 			// TODO(jamieliu): Do we need to flushf/fsync d?
 		}
 		// Discard cached pages.
+		if !d.inode.cache.IsEmpty() {
+			mf.MarkAllUnevictable(d.inode)
+		}
 		d.inode.cache.DropAll(mf)
 		d.inode.dirty.RemoveAllAndAccount()
 		d.inode.dataMu.Unlock()
@@ -1769,6 +1772,9 @@ func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
 		// truncated pages have been removed from the remote file, they
 		// should be dropped without being written back.
 		i.dataMu.Lock()
+		if newpgend < oldpgend && !i.cache.IsEmpty() {
+			i.fs.mf.MarkUnevictable(i, pgalloc.EvictableRange{Start: newpgend, End: oldpgend})
+		}
 		i.cache.Truncate(newSize, i.fs.mf)
 		i.dirty.KeepClean(memmap.MappableRange{Start: newSize, End: oldpgend})
 		i.dataMu.Unlock()
