@@ -533,6 +533,12 @@ func (e *Endpoint) send(frame *buffer.Buffer, r Remote, sport uint16) {
 		// The outer route leaves through a vxlan link, this one or another.
 		return
 	}
+	v6 := e.proto == header.IPv6ProtocolNumber
+	df := !v6 && e.cfg.DF == 1
+	udpSize := frame.Size() + headerLen + header.UDPMinimumSize
+	if udpSize > header.UDPMaximumPacketSize || df && udpSize > int64(route.MTU()) {
+		return
+	}
 	payload := frame.Clone()
 	var vh [headerLen]byte
 	vh[0] = flagVNI
@@ -546,14 +552,10 @@ func (e *Endpoint) send(frame *buffer.Buffer, r Remote, sport uint16) {
 		Payload:            payload,
 	})
 	defer pkt.DecRef()
-	if pkt.Size()+header.UDPMinimumSize > header.UDPMaximumPacketSize {
-		return
-	}
 	udp := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
 	pkt.TransportProtocolNumber = header.UDPProtocolNumber
-	length := uint16(pkt.Size())
+	length := uint16(udpSize)
 	udp.Encode(&header.UDPFields{SrcPort: sport, DstPort: r.Port, Length: length})
-	v6 := e.proto == header.IPv6ProtocolNumber
 	if route.RequiresTXTransportChecksum() && (v6 && !e.cfg.UDPZeroCsum6Tx || !v6 && e.cfg.UDPCsum) {
 		xsum := udp.CalculateChecksum(checksum.Combine(
 			header.PseudoHeaderChecksum(header.UDPProtocolNumber, route.LocalAddress(), route.RemoteAddress(), length),
@@ -573,7 +575,7 @@ func (e *Endpoint) send(frame *buffer.Buffer, r Remote, sport uint16) {
 		Protocol: header.UDPProtocolNumber,
 		TTL:      ttl,
 		TOS:      e.cfg.TOS,
-		DF:       e.cfg.DF == 1,
+		DF:       df,
 	}, pkt)
 }
 

@@ -642,6 +642,45 @@ func newTransmitTunnel(t *testing.T, cfg Config) (*stack.Stack, *channel.Endpoin
 	return s, out
 }
 
+func TestOuterIPv4DFRespectsRouteMTU(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		df       uint8
+		routeMTU uint32
+		payload  int
+		want     int
+	}{
+		{"fits link", 1, 0, 1450, 1},
+		{"exceeds link", 1, 0, 1451, 0},
+		{"fragmentation allowed", 0, 0, 1451, 2},
+		{"fits route", 1, 1200, 1150, 1},
+		{"exceeds route", 1, 1200, 1151, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, out := newTransmitTunnel(t, Config{DF: test.df, MTU: 1500})
+			if test.routeMTU != 0 {
+				route := subnetRoute(ip4(10, 0, 0, 1), underlayNIC)
+				route.MTU = test.routeMTU
+				s.SetRouteTable([]tcpip.Route{route})
+			}
+			if err := s.WritePacketToRemote(overlayNIC, header.EthernetBroadcastAddress, ipv4.ProtocolNumber, buffer.MakeWithData(make([]byte, test.payload))); err != nil {
+				t.Fatal(err)
+			}
+			if got := out.NumQueued(); got != test.want {
+				t.Fatalf("got %d outer packets, want %d", got, test.want)
+			}
+			if test.want == 1 {
+				pkt := out.Read()
+				defer pkt.DecRef()
+				ip := header.IPv4(pkt.NetworkHeader().Slice())
+				if ip.Flags() != header.IPv4FlagDontFragment || int(ip.TotalLength()) != test.payload+Overhead4 {
+					t.Errorf("outer IPv4 flags = %#x, length = %d, want DF and length %d", ip.Flags(), ip.TotalLength(), test.payload+Overhead4)
+				}
+			}
+		})
+	}
+}
+
 func TestRawAndBridgedFramesRespectMTU(t *testing.T) {
 	const (
 		mtu        = 128
