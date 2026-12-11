@@ -58,7 +58,7 @@ func (s *swapStore) reserve(data []byte) (*swapPage, error) {
 	}
 	s.bytes += len(data)
 	s.pages++
-	return &swapPage{data: bytes.Clone(data)}, nil
+	return &swapPage{data: data}, nil
 }
 
 func (s *swapStore) put(page []byte) (*swapPage, error) {
@@ -84,7 +84,12 @@ func (s *swapStore) put(page []byte) (*swapPage, error) {
 	if err := s.enc.Close(); err != nil {
 		return nil, err
 	}
-	return s.reserve(s.out.Bytes())
+	slot, err := s.reserve(s.out.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	slot.data = bytes.Clone(slot.data)
+	return slot, nil
 }
 
 // read verifies the checksum and exact page length before the caller can
