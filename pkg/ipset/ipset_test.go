@@ -937,6 +937,69 @@ func TestPacketAddKeepsTheCommentOfTheElement(t *testing.T) {
 	}
 }
 
+func TestListPacketDoesNotFollowReusedMemberIndex(t *testing.T) {
+	for _, adt := range []Adt{AdtAdd, AdtDel} {
+		t.Run(fmt.Sprint(adt), func(t *testing.T) {
+			var atSecondLookup func()
+			calls := 0
+			r := NewRegistry(DefaultMaxSets, func() time.Duration {
+				if atSecondLookup != nil {
+					calls++
+					if calls == 2 {
+						atSecondLookup()
+					}
+				}
+				return time.Second
+			})
+			create(t, r, "list", "list:set", FamilyUnspec, nil)
+			for _, name := range []string{"first", "next"} {
+				create(t, r, name, "hash:ip", FamilyIPv4, nil)
+				if got := uadt(r, "list", AdtAdd, Element{Has: HasName, Name: name}, 0); got != 0 {
+					t.Fatalf("add %s to list = %d", name, got)
+				}
+			}
+			e := hostElem("192.0.2.7")
+			if adt == AdtAdd {
+				if got := uadt(r, "first", AdtAdd, e, 0); got != 0 {
+					t.Fatalf("seed first = %d", got)
+				}
+			}
+			var destroyErr error
+			atSecondLookup = func() {
+				if got := uadt(r, "list", AdtDel, Element{Has: HasName, Name: "next"}, 0); got != 0 {
+					t.Fatalf("delete next = %d", got)
+				}
+				destroyErr = r.Destroy("next", false, false)
+				create(t, r, "replacement", "hash:ip", FamilyIPv4, nil)
+				if adt == AdtDel {
+					if got := uadt(r, "replacement", AdtAdd, e, 0); got != 0 {
+						t.Fatalf("seed replacement = %d", got)
+					}
+				}
+			}
+			id, _, _ := r.Lookup("list")
+			pkt := &Packet{Family: FamilyIPv4, Dst: e.IP}
+			opt := &KOpt{Dim: 1, Timeout: NoTimeout}
+			apply := r.Add
+			if adt == AdtDel {
+				apply = r.Del
+			}
+			if got := apply(id, pkt, opt); got != 0 {
+				t.Fatalf("packet operation = %d", got)
+			}
+			if got := uadt(r, "replacement", AdtTest, e, 0); (got > 0) != (adt == AdtDel) {
+				t.Errorf("packet changed the replacement: test = %d", got)
+			}
+			if code(destroyErr) != ErrBusy {
+				t.Fatalf("destroy during packet operation = %v, want ErrBusy", destroyErr)
+			}
+			if err := r.Destroy("next", false, false); err != nil {
+				t.Errorf("destroy after packet operation: %v", err)
+			}
+		})
+	}
+}
+
 func TestListSetGivesTheSkbInfoOfTheMatchingMember(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "m", "hash:ip", FamilyIPv4, func(p *CreateParams) {

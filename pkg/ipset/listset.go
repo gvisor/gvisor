@@ -285,27 +285,37 @@ func (s *Set) listDel(op *listSetOp, now time.Duration) int {
 func (s *Set) listKadt(adt Adt, pkt *Packet, o *KOpt) int {
 	now := s.now()
 	s.mu.Lock()
-	ids := make([]ID, 0, len(s.list))
-	for i := range s.list {
-		if !s.expired(&s.list[i].ext, now) {
-			ids = append(ids, s.list[i].id)
+	members := make([]*member, 0, len(s.list))
+	s.reg.mu.Lock()
+	for _, m := range s.list {
+		if !s.expired(&m.ext, now) {
+			s.reg.sets[m.id].ref++
+			members = append(members, m)
 		}
 	}
+	s.reg.mu.Unlock()
 	s.mu.Unlock()
+	defer func() {
+		s.reg.mu.Lock()
+		for _, m := range members {
+			s.reg.sets[m.id].ref--
+		}
+		s.reg.mu.Unlock()
+	}()
 	switch adt {
 	case AdtTest:
-		return s.listKtest(ids, pkt, o, now)
+		return s.listKtest(members, pkt, o, now)
 	case AdtAdd:
 		// The first member that accepts the element wins.
-		for _, id := range ids {
-			if s.reg.Add(id, pkt, o) == 0 {
+		for _, m := range members {
+			if s.reg.Add(m.id, pkt, o) == 0 {
 				return 0
 			}
 		}
 		return 0
 	case AdtDel:
-		for _, id := range ids {
-			if s.reg.Del(id, pkt, o) == 0 {
+		for _, m := range members {
+			if s.reg.Del(m.id, pkt, o) == 0 {
 				return 0
 			}
 		}
@@ -316,28 +326,22 @@ func (s *Set) listKadt(adt Adt, pkt *Packet, o *KOpt) int {
 
 // listKtest is list_set_ktest. It tests the members in order and applies the
 // extensions of the list:set set to the first member that matches.
-func (s *Set) listKtest(ids []ID, pkt *Packet, o *KOpt, now time.Duration) int {
+func (s *Set) listKtest(members []*member, pkt *Packet, o *KOpt, now time.Duration) int {
 	sub := *o
 	sub.CmdFlags &^= FlagMatchCounters
 	if sub.CmdFlags&FlagSkipSubcounterUpdte != 0 {
 		sub.CmdFlags |= FlagSkipCounterUpdate
 	}
 	x := ext{timeout: o.timeoutOr(s.defTimeout), packets: 1, bytes: uint64(pkt.Len), target: true}
-	for _, id := range ids {
-		if s.reg.Test(id, pkt, &sub) <= 0 {
+	for _, m := range members {
+		if s.reg.Test(m.id, pkt, &sub) <= 0 {
 			continue
 		}
 		// The member that matched gives its packet information. The list
 		// overwrites it when the list stores its own.
 		o.SkbInfo = sub.SkbInfo
 		s.mu.Lock()
-		hit := false
-		for i := range s.list {
-			if s.list[i].id == id {
-				hit = s.matchExtensions(&s.list[i].ext, &x, o, o.CmdFlags, now)
-				break
-			}
-		}
+		hit := !m.removed && s.matchExtensions(&m.ext, &x, o, o.CmdFlags, now)
 		s.mu.Unlock()
 		if hit {
 			return 1
