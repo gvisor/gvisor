@@ -122,6 +122,10 @@ type RestoreOpts struct {
 	HaveDeviceFile bool
 	Background     bool
 
+	// If LazyLoad is true, the loader reads checkpoint ranges on demand.
+	// LazyLoad requires Background and a separate pages file.
+	LazyLoad bool `json:"lazy_load"`
+
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
 	// domain socket connected to a URPC server implementing
 	// stateipc.AsyncFileServer and providing checkpoint files. In this case,

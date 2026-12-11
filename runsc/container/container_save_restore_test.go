@@ -109,7 +109,7 @@ func TestSignalUnkillablePolicyRestore(t *testing.T) {
 				}
 				defer cont2.Destroy()
 
-				if err := cont2.Restore(&testConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := cont2.Restore(&testConf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container: %v", err)
 				}
 
@@ -198,7 +198,7 @@ func TestSignalUnkillablePolicyRestore(t *testing.T) {
 				}
 				defer cont2.Destroy()
 
-				if err := cont2.Restore(&testConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := cont2.Restore(&testConf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container: %v", err)
 				}
 
@@ -304,7 +304,7 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, compression statef
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -358,7 +358,7 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, compression statef
 	}
 	defer cont3.Destroy()
 
-	if err := cont3.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont3.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -536,7 +536,7 @@ func TestCheckpointRestoreClocks(t *testing.T) {
 				t.Fatalf("error creating container: %v", err)
 			}
 			defer cont2.Destroy()
-			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 			if err := waitForFileExist(afterPath); err != nil {
@@ -641,7 +641,7 @@ func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T)
 	restored := newContainer(t, conf, restoreSpec, setupBundle(t, conf, restoreSpec), func(args *Args) {
 		args.ID = containerID
 	})
-	if err := restored.Restore(conf, imagePath, sandbox.DirectIOOff, true /* background */, nil /* networkArgs */); err != nil {
+	if err := restored.Restore(conf, imagePath, sandbox.DirectIOOff, true /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("starting background restore: %v", err)
 	}
 
@@ -833,7 +833,7 @@ func TestCheckpointRestoreHostname(t *testing.T) {
 			}
 			defer cont2.Destroy()
 
-			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false, nil); err != nil {
+			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false, sandbox.BackgroundLoadEager, nil); err != nil {
 				t.Fatalf("error restoring: %v", err)
 			}
 
@@ -938,7 +938,7 @@ func TestCheckpointRestoreHostFS(t *testing.T) {
 			cont2 := newContainer(t, conf2, spec2, setupBundle(t, conf2, spec2), func(args *Args) {
 				args.ID = cont.ID
 			})
-			if err := cont2.Restore(conf2, dir1, sandbox.DirectIOOff, false, nil); err != nil {
+			if err := cont2.Restore(conf2, dir1, sandbox.DirectIOOff, false, sandbox.BackgroundLoadEager, nil); err != nil {
 				t.Fatalf("error restoring: %v", err)
 			}
 			tc.afterRestore(t, conf2, cont2)
@@ -1063,7 +1063,7 @@ func testCheckpointRestoreHostinet(t *testing.T, conf *config.Config, app string
 		t.Fatalf("error creating container: %v", err)
 	}
 	defer cont2.Destroy()
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 	if !cont2.Sandbox.Restored {
@@ -1225,7 +1225,7 @@ func TestCheckpointHostinetRestoreNetworkMismatch(t *testing.T) {
 		t.Fatalf("error creating container: %v", err)
 	}
 	defer cont2.Destroy()
-	err = cont2.Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+	err = cont2.Restore(&restoreConf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */)
 	if err == nil {
 		t.Fatalf("restore with mismatched network type succeeded, want error")
 	}
@@ -1333,7 +1333,7 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -1502,7 +1502,7 @@ func TestCheckpointRestoreCreateMountPoint(t *testing.T) {
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -1580,7 +1580,7 @@ func TestCheckpointRestoreInodeNumbers(t *testing.T) {
 		t.Fatalf("error creating container: %v", err)
 	}
 	defer cont2.Destroy()
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 
@@ -1828,7 +1828,7 @@ func testCheckpointRestoreFileTypeChanged(t *testing.T, fileAccess config.FileAc
 		t.Fatalf("error creating container: %v", err)
 	}
 	defer cont2.Destroy()
-	err = cont2.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+	err = cont2.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */)
 	if err == nil {
 		t.Fatalf("restore after replacing directory %q with a regular file succeeded, want error", workDir)
 	}
@@ -2145,7 +2145,7 @@ func TestUsageDiskBackedOverlay(t *testing.T) {
 	cont2 := newContainer(t, conf, spec, bundleDir, func(args *Args) {
 		args.CheckpointDirPath = dir
 	})
-	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring container: %v", err)
 	}
 	waitForGuestFiles(t, conf, cont2, file)
@@ -2271,7 +2271,7 @@ func TestSplitFSCheckpointRestore(t *testing.T) {
 			}
 			defer cont2.Destroy()
 
-			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 
@@ -2580,7 +2580,7 @@ func TestPartialSplitFSCheckpointRestore(t *testing.T) {
 			cont2 := newContainer(t, conf, spec, bundleDir, func(args *Args) {
 				args.CheckpointDirPath = checkpointDir
 			})
-			if err := cont2.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont2.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 
@@ -2680,7 +2680,7 @@ func TestSplitFSCheckpointRestoreOnlyFS(t *testing.T) {
 				contRestore := newContainer(t, conf, spec, bundleDir, func(args *Args) {
 					args.FSRestoreImagePaths = []string{onlyFSDir}
 				})
-				if err := contRestore.Restore(conf, sentryOnlyDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := contRestore.Restore(conf, sentryOnlyDir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container with isolated fs checkpoint: %v", err)
 				}
 
@@ -2693,7 +2693,7 @@ func TestSplitFSCheckpointRestoreOnlyFS(t *testing.T) {
 				contRestore := newContainer(t, conf, spec, bundleDir, func(args *Args) {
 					args.FSRestoreImagePaths = []string{filepath.Join(onlyFSDir, tc.wantPrefix)}
 				})
-				if err := contRestore.Restore(conf, sentryOnlyDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+				if err := contRestore.Restore(conf, sentryOnlyDir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 					t.Fatalf("error restoring container with explicit <dir>/<prefix> fs checkpoint: %v", err)
 				}
 
@@ -2834,7 +2834,7 @@ func TestCheckpointRestoreTUN(t *testing.T) {
 			}
 			defer cont2.Destroy()
 
-			if err := cont2.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont2.Restore(conf, checkpointDir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 
@@ -2876,7 +2876,7 @@ func TestCheckpointRestoreTUN(t *testing.T) {
 			}
 			defer cont3.Destroy()
 
-			if err := cont3.Restore(conf, checkpointDir2, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := cont3.Restore(conf, checkpointDir2, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container a second time: %v", err)
 			}
 
@@ -3059,7 +3059,7 @@ func (e *splitFSTestEnv) restore(t *testing.T, imagePath string, mutateArgs func
 	restoreOne := func(spec *specs.Spec, mutateArgs func(*Args)) *Container {
 		t.Helper()
 		c := newContainer(t, e.conf, spec, newBundleDir(t, spec), mutateArgs)
-		if err := c.Restore(e.conf, imagePath, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		if err := c.Restore(e.conf, imagePath, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 			t.Fatalf("error restoring container: %v", err)
 		}
 		return c
@@ -3311,7 +3311,7 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 	}
 	defer cont2.Destroy()
 
-	if err := cont2.Restore(conf, dir1, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont2.Restore(conf, dir1, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring second container: %v", err)
 	}
 
@@ -3354,7 +3354,7 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 	}
 	defer cont3.Destroy()
 
-	if err := cont3.Restore(conf, dir2, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+	if err := cont3.Restore(conf, dir2, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 		t.Fatalf("error restoring third container: %v", err)
 	}
 
@@ -3618,7 +3618,7 @@ func runActiveWorkloadChain(t *testing.T, conf *config.Config, overlay string, i
 		}
 		curCont = nextCont
 
-		if err := curCont.Restore(&restoreConf, ckptDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		if err := curCont.Restore(&restoreConf, ckptDir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 			t.Fatalf("hop %d Restore (saveEngine=%s, restoreEngine=%s): %v\nworkload log:\n%s", hopIdx, hop.saveEngine, hop.restoreEngine, err, readWorkloadLog())
 		}
 

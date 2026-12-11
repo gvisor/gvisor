@@ -254,6 +254,9 @@ type restorer struct {
 	// restorer.restore() returns.
 	background bool
 
+	// If lazy is true, restore completes without waiting for untouched pages.
+	lazy bool
+
 	// mainMF is the main MemoryFile of the sandbox.
 	// It is created as soon as possible, and may be restored to as soon as
 	// the first container is restored, which is earlier than when the sandbox's
@@ -717,11 +720,12 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	defer timeline.End()
 	timeline.Reached("scheduled")
 
+	cm := r.cm
 	fail := func(err error) {
-		r.cm.onRestoreFailed(err)
+		cm.onRestoreFailed(err)
 		log.Warningf("Killing the sandbox after restore failed: %v", err)
 		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
-		r.cm.l.stopIfKilled()
+		cm.l.stopIfKilled()
 	}
 	// PostRestore may wait for an application hook. Observe page loading
 	// independently so its failures are reported immediately.
@@ -733,11 +737,12 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 		defer work.End()
 		postRestoreResult <- control.PostRestore(k, work)
 	}()
-	if r.asyncMFLoader == nil {
+	asyncMFLoader := r.asyncMFLoader
+	if asyncMFLoader == nil {
 		pageLoadResult <- nil
 	} else {
 		go func() {
-			pageLoadResult <- r.asyncMFLoader.Wait()
+			pageLoadResult <- asyncMFLoader.Wait()
 		}()
 	}
 
@@ -761,13 +766,33 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	// after post-restore work succeeds.
 	k.IncCheckpointGenOnRestore()
 
-	if pageLoadResult != nil {
-		if err := <-pageLoadResult; err != nil {
+	waitForPages := func() error {
+		if pageLoadResult == nil {
+			return nil
+		}
+		return <-pageLoadResult
+	}
+	lazy := r.lazy
+	if !lazy {
+		if err := waitForPages(); err != nil {
 			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
 			return
 		}
 	}
+	if err := r.completeRestore(timeline); err != nil {
+		fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
+		return
+	}
+	if lazy {
+		// Do not retain restore-only state while waiting for cold pages.
+		r = nil
+		if err := waitForPages(); err != nil {
+			fail(fmt.Errorf("async MemoryFile loading failed: %w", err))
+		}
+	}
+}
 
+func (r *restorer) completeRestore(timeline *timing.Timeline) error {
 	var s sentryapi.Savings
 	if err := r.calculateCPUSavings(&s); err != nil {
 		log.Warningf("Failed to calculate CPU savings: %v", err)
@@ -776,9 +801,16 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 		log.Warningf("Failed to calculate walltime savings: %v", err)
 	}
 
-	r.cm.onRestoreDone(s)
+	var asyncMFLoader *kernel.AsyncMFLoader
+	if r.lazy {
+		asyncMFLoader = r.asyncMFLoader
+	}
+	if err := r.cm.onRestoreDone(s, asyncMFLoader); err != nil {
+		return err
+	}
 	timeline.Reached("kernel notified")
 	log.Infof("Restore successful")
+	return nil
 }
 
 // Calculate the CPU time saved for restore.

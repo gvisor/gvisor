@@ -314,6 +314,31 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 }
 
+func TestLazyRestoreRequiresPagesFile(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	// A non-empty state file without separate pages must be rejected before
+	// the loader starts decoding it.
+	state, err := os.CreateTemp(t.TempDir(), "state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	if err := state.Truncate(1); err != nil {
+		t.Fatal(err)
+	}
+	opts := sentryapi.RestoreOpts{Background: true, LazyLoad: true}
+	opts.Files = []*os.File{state}
+	if err := l.ctrl.manager.Restore(&opts, nil); err == nil || !strings.Contains(err.Error(), "requires a separate checkpoint pages file") {
+		t.Fatalf("Restore got %v, want missing pages file error", err)
+	}
+}
+
 // watchStartupHeapReleases replaces l.freeOSMemory. It returns a channel that
 // receives a value for each release.
 func watchStartupHeapReleases(l *Loader) <-chan struct{} {
@@ -375,7 +400,9 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	l.mu.Lock()
 	l.state = restoringStarted
 	l.mu.Unlock()
-	l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
+	if err := l.ctrl.manager.onRestoreDone(sentryapi.Savings{}, nil); err != nil {
+		t.Fatal(err)
+	}
 	// A second trigger while the release is pending doesn't add a release.
 	l.releaseStartupHeapWhenIdle()
 	expectOneStartupHeapRelease(t, released)
