@@ -403,6 +403,11 @@ syscall_test(
 )
 
 syscall_test(
+    one_sandbox = False,
+    test = "//test/syscalls/linux:kmsg_test",
+)
+
+syscall_test(
     add_overlay = True,
     test = "//test/syscalls/linux:landlock_v1_test",
 )

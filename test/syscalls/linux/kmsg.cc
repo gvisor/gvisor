@@ -1,0 +1,366 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <string>
+#include <utility>
+
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "test/util/capability_util.h"
+#include "test/util/cleanup.h"
+#include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
+#include "test/util/memory_util.h"
+#include "test/util/posix_error.h"
+#include "test/util/save_util.h"
+#include "test/util/test_util.h"
+
+namespace gvisor {
+namespace testing {
+namespace {
+
+constexpr char kDevice[] = "/dev/kmsg";
+constexpr char kDmesgRestrict[] = "/proc/sys/kernel/dmesg_restrict";
+constexpr char kDevkmsgMode[] = "/proc/sys/kernel/printk_devkmsg";
+constexpr char kPrintk[] = "/proc/sys/kernel/printk";
+constexpr int kRead = 2;
+constexpr int kReadAll = 3;
+constexpr int kReadClear = 4;
+constexpr int kClear = 5;
+constexpr int kSizeUnread = 9;
+constexpr int kSizeBuffer = 10;
+
+// Native runs may use a kernel with a shared log and no exposed /dev/kmsg.
+bool NativeDeviceUnavailable(const PosixErrorOr<FileDescriptor>& fd) {
+  return !IsRunningOnGvisor() && !fd.ok() &&
+         (fd.error().errno_value() == ENOENT ||
+          fd.error().errno_value() == EACCES ||
+          fd.error().errno_value() == EPERM);
+}
+
+PosixErrorOr<std::string> ReadMarker(int fd, const std::string& marker) {
+  for (int i = 0; i < 1024; ++i) {
+    char line[8192];
+    const ssize_t n = read(fd, line, sizeof(line));
+    if (n < 0) {
+      return PosixError(errno, "reading /dev/kmsg for " + marker);
+    }
+    std::string record(line, n);
+    if (record.find(marker) != std::string::npos) {
+      return record;
+    }
+  }
+  return PosixError(ENOENT, "marker missing from /dev/kmsg: " + marker);
+}
+
+class KmsgTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto reader = Open(kDevice, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    SKIP_IF(NativeDeviceUnavailable(reader));
+    reader_ = ASSERT_NO_ERRNO_AND_VALUE(std::move(reader));
+    auto writer = Open(kDevice, O_WRONLY | O_CLOEXEC);
+    SKIP_IF(NativeDeviceUnavailable(writer));
+    writer_ = ASSERT_NO_ERRNO_AND_VALUE(std::move(writer));
+  }
+
+  FileDescriptor reader_;
+  FileDescriptor writer_;
+};
+
+TEST_F(KmsgTest, WriteNotifiesEpollAndPreservesIndependentCursors) {
+  const FileDescriptor second =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kDevice, O_RDONLY | O_NONBLOCK));
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(lseek(second.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+
+  FileDescriptor epoll(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_THAT(epoll.get(), SyscallSucceeds());
+  struct epoll_event event = {};
+  event.events = EPOLLIN;
+  event.data.u32 = 17;
+  ASSERT_THAT(epoll_ctl(epoll.get(), EPOLL_CTL_ADD, reader_.get(), &event),
+              SyscallSucceeds());
+
+  const std::string marker = "gvisor-kmsg-marker-" + std::to_string(getpid());
+  const std::string payload = "<2>" + marker + "\tend\nnext line\n";
+  ASSERT_THAT(write(writer_.get(), payload.data(), payload.size()),
+              SyscallSucceedsWithValue(payload.size()));
+  MaybeSave();
+  ASSERT_THAT(epoll_wait(epoll.get(), &event, 1, 1000),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.data.u32, 17);
+  EXPECT_NE(event.events & EPOLLIN, 0);
+
+  const std::string record =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(reader_.get(), marker));
+  EXPECT_THAT(record, ::testing::StartsWith("10,"));
+  EXPECT_THAT(record,
+              ::testing::EndsWith(";" + marker + "\\x09end\\x0anext line\n"));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(second.get(), marker)), record);
+}
+
+TEST_F(KmsgTest, RejectsInvalidSeeksAndSmallReadBuffer) {
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(reader_.get(), 1, SEEK_SET), SyscallFailsWithErrno(ESPIPE));
+  EXPECT_THAT(lseek(reader_.get(), 0, SEEK_CUR), SyscallFailsWithErrno(EINVAL));
+  char byte;
+  if (IsRunningOnGvisor()) {
+    EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
+  }
+  ASSERT_THAT(write(writer_.get(), "kmsg short read\n", 16),
+              SyscallSucceedsWithValue(16));
+  EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EINVAL));
+  if (IsRunningOnGvisor()) {
+    EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
+  }
+}
+
+TEST_F(KmsgTest, PositionedIOUsesTheOpenCursorRegardlessOfOffset) {
+  SKIP_IF(!IsRunningOnGvisor());
+  ASSERT_THAT(lseek(writer_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  constexpr char marker[] = "gvisor-kmsg-positioned";
+  ASSERT_THAT(pwrite(writer_.get(), marker, sizeof(marker) - 1, 37),
+              SyscallSucceedsWithValue(sizeof(marker) - 1));
+  char buf[8192];
+  const ssize_t n = pread(reader_.get(), buf, sizeof(buf), 89);
+  ASSERT_GT(n, 0);
+  EXPECT_THAT(std::string(buf, n), ::testing::HasSubstr(marker));
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST_F(KmsgTest, EscapedRecordFitsTheLinuxReadBuffer) {
+  SKIP_IF(!IsRunningOnGvisor());
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  const std::string payload =
+      "gvisor-kmsg-escape-limit:" + std::string(990, '\\');
+  ASSERT_THAT(write(writer_.get(), payload.data(), payload.size()),
+              SyscallSucceedsWithValue(payload.size()));
+  char buf[4096];
+  const ssize_t n = read(reader_.get(), buf, sizeof(buf));
+  ASSERT_EQ(n, 2048);
+  EXPECT_THAT(std::string(buf, n),
+              ::testing::HasSubstr("gvisor-kmsg-escape-limit:\\x5c"));
+}
+
+TEST_F(KmsgTest, SyslogSnapshotContainsDeviceWrites) {
+  const long size = syscall(SYS_syslog, kSizeBuffer, nullptr, 0);
+  SKIP_IF(!IsRunningOnGvisor() && size == -1 && errno == EPERM);
+  ASSERT_THAT(size, SyscallSucceeds());
+  const std::string marker = "gvisor-kmsg-snapshot-" + std::to_string(getpid());
+  const std::string payload = "<2>" + marker + "\n" + marker + "-second";
+  ASSERT_THAT(write(writer_.get(), payload.data(), payload.size()),
+              SyscallSucceedsWithValue(payload.size()));
+  char buf[8192];
+  const long n = syscall(SYS_syslog, kReadAll, buf, sizeof(buf));
+  ASSERT_GT(n, 0);
+  const std::string snapshot(buf, n);
+  EXPECT_THAT(snapshot, ::testing::HasSubstr(marker + "\n<10>"));
+  EXPECT_THAT(snapshot, ::testing::HasSubstr(marker + "-second"));
+}
+
+TEST_F(KmsgTest, ReadClearDoesNotConsumeAnOpenDeviceCursor) {
+  // A destructive syslog action must not clear the native test host's log.
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  constexpr char marker[] = "gvisor-kmsg-retained-after-clear";
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
+              SyscallSucceedsWithValue(sizeof(marker) - 1));
+  char buf[8192];
+  const long n = syscall(SYS_syslog, kReadClear, buf, sizeof(buf));
+  ASSERT_GT(n, 0);
+  EXPECT_THAT(std::string(buf, n), ::testing::HasSubstr(marker));
+  EXPECT_THAT(syscall(SYS_syslog, kReadAll, buf, sizeof(buf)),
+              SyscallSucceedsWithValue(0));
+  ASSERT_NO_ERRNO(ReadMarker(reader_.get(), marker));
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_DATA), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EAGAIN));
+}
+
+class SyslogCopyFaultTest : public KmsgTest,
+                            public ::testing::WithParamInterface<int> {};
+
+TEST_P(SyslogCopyFaultTest, StopsAtTheFaultingRecord) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  char buf[4096];
+  if (GetParam() == kRead) {
+    const long pending = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
+    ASSERT_GE(pending, 0);
+    ASSERT_LE(pending, static_cast<long>(sizeof(buf)));
+    if (pending != 0) {
+      ASSERT_THAT(syscall(SYS_syslog, kRead, buf, pending),
+                  SyscallSucceedsWithValue(pending));
+    }
+  }
+  ASSERT_THAT(syscall(SYS_syslog, kClear, nullptr, 0), SyscallSucceeds());
+
+  constexpr char first[] = "gvisor-syslog-first-record";
+  constexpr char fault[] = "gvisor-syslog-faulting-record";
+  constexpr char later[] = "gvisor-syslog-later-record";
+  ASSERT_THAT(write(writer_.get(), first, sizeof(first) - 1),
+              SyscallSucceedsWithValue(sizeof(first) - 1));
+  const long first_size = syscall(SYS_syslog, kReadAll, buf, sizeof(buf));
+  ASSERT_GT(first_size, 0);
+  ASSERT_LT(first_size, kPageSize);
+  const std::string first_record(buf, first_size);
+  ASSERT_THAT(first_record, ::testing::HasSubstr(first));
+  ASSERT_THAT(write(writer_.get(), fault, sizeof(fault) - 1),
+              SyscallSucceedsWithValue(sizeof(fault) - 1));
+  ASSERT_THAT(write(writer_.get(), later, sizeof(later) - 1),
+              SyscallSucceedsWithValue(sizeof(later) - 1));
+
+  const Mapping mem = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  char* const guard = static_cast<char*>(mem.ptr()) + kPageSize;
+  ASSERT_THAT(mprotect(guard, kPageSize, PROT_NONE), SyscallSucceeds());
+  char* const dst = guard - first_size;
+  if (GetParam() == kRead) {
+    EXPECT_THAT(syscall(SYS_syslog, kRead, dst, kPageSize),
+                SyscallSucceedsWithValue(first_size));
+    ASSERT_GT(syscall(SYS_syslog, kSizeUnread, nullptr, 0), 0);
+    const long n = syscall(SYS_syslog, kRead, buf, sizeof(buf));
+    ASSERT_GT(n, 0);
+    const std::string unread(buf, n);
+    EXPECT_THAT(unread, ::testing::HasSubstr(later));
+    EXPECT_THAT(unread, ::testing::Not(::testing::HasSubstr(fault)));
+  } else {
+    EXPECT_THAT(syscall(SYS_syslog, kReadClear, dst, kPageSize),
+                SyscallFailsWithErrno(EFAULT));
+    const long n = syscall(SYS_syslog, kReadAll, buf, sizeof(buf));
+    ASSERT_GT(n, 0);
+    const std::string visible(buf, n);
+    EXPECT_THAT(visible, ::testing::HasSubstr(fault));
+    EXPECT_THAT(visible, ::testing::HasSubstr(later));
+    EXPECT_THAT(visible, ::testing::Not(::testing::HasSubstr(first)));
+  }
+  EXPECT_EQ(std::string(dst, first_size), first_record);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Syslog, SyslogCopyFaultTest, ::testing::Values(kRead, kReadClear),
+    [](const ::testing::TestParamInfo<int>& info) {
+      return info.param == kRead ? "Read" : "ReadClear";
+    });
+
+TEST_F(KmsgTest, OffDeniesNewOpensAndSuppressesExistingWrites) {
+  SKIP_IF(!IsRunningOnGvisor());
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  ASSERT_NO_ERRNO(SetContents(kDevkmsgMode, "off\n"));
+  const FileDescriptor mode = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevkmsgMode, O_WRONLY));
+  EXPECT_THAT(write(mode.get(), "invalid\n", 8), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(open(kDevice, O_RDONLY | O_NONBLOCK), SyscallFailsWithErrno(EPERM));
+  ASSERT_THAT(write(writer_.get(), "suppressed\n", 11),
+              SyscallSucceedsWithValue(11));
+  ASSERT_NO_ERRNO(SetContents(kDevkmsgMode, "on\n"));
+  ASSERT_NO_ERRNO(Open(kDevice, O_RDONLY | O_NONBLOCK));
+  char buf[8192];
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST_F(KmsgTest, OverrunReportsEpipeOnceAndContinuesAtOldestRecord) {
+  // Flooding the ring would disturb the native host.
+  SKIP_IF(!IsRunningOnGvisor());
+  ASSERT_NO_ERRNO(SetContents(kDevkmsgMode, "on\n"));
+  const long size = syscall(SYS_syslog, kSizeBuffer, nullptr, 0);
+  ASSERT_THAT(size, SyscallSucceeds());
+  ASSERT_GT(size, 0);
+  const size_t capacity = static_cast<size_t>(size);
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  const std::string payload(1000, 'z');
+  for (size_t i = 0; i < capacity / payload.size() + 1; ++i) {
+    ASSERT_THAT(write(writer_.get(), payload.data(), payload.size()),
+                SyscallSucceedsWithValue(payload.size()));
+  }
+  MaybeSave();
+  char buf[8192];
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EPIPE));
+  const ssize_t n = read(reader_.get(), buf, sizeof(buf));
+  ASSERT_THAT(n, SyscallSucceeds());
+  ASSERT_GT(n, 0);
+  EXPECT_THAT(std::string(buf, n), ::testing::HasSubstr(payload));
+}
+
+TEST_F(KmsgTest, PrintkSetsDefaultMessagePriority) {
+  // Changing printk would affect the native host's global kernel settings.
+  SKIP_IF(!IsRunningOnGvisor());
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  ASSERT_NO_ERRNO(SetContents(kPrintk, "7 3\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kPrintk, O_WRONLY));
+  EXPECT_THAT(write(fd.get(), "7 invalid\n", 10),
+              SyscallFailsWithErrno(EINVAL));
+  const std::string marker = "gvisor-kmsg-default-priority";
+  ASSERT_THAT(write(writer_.get(), marker.data(), marker.size()),
+              SyscallSucceedsWithValue(marker.size()));
+  const std::string record =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(reader_.get(), marker));
+  EXPECT_THAT(record, ::testing::StartsWith("11,"));
+}
+
+TEST_F(KmsgTest, SysctlWritesRecheckCurrentEffectiveUID) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  const FileDescriptor printk =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kPrintk, O_WRONLY));
+  const FileDescriptor mode =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kDevkmsgMode, O_WRONLY));
+  const FileDescriptor restriction =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kDmesgRestrict, O_WRONLY));
+
+  const DisableSave disable_save;
+  ASSERT_THAT(seteuid(65534), SyscallSucceeds());
+  const Cleanup restore_root([] { EXPECT_THAT(seteuid(0), SyscallSucceeds()); });
+  EXPECT_THAT(write(printk.get(), "3\n", 2), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(write(mode.get(), "off\n", 4), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(write(restriction.get(), "1\n", 2), SyscallFailsWithErrno(EPERM));
+}
+
+TEST_F(KmsgTest, DmesgRestrictionChecksOpenerAndSyscallCredentials) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ASSERT_NO_ERRNO(SetContents(kDmesgRestrict, "1\n"));
+  const FileDescriptor dmesg =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kDmesgRestrict, O_WRONLY));
+  const Mapping unreadable =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  AutoCapability no_syslog(CAP_SYSLOG, false);
+  AutoCapability no_admin(CAP_SYS_ADMIN, false);
+  EXPECT_THAT(syscall(SYS_syslog, kSizeBuffer, nullptr, 0),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(open(kDevice, O_RDONLY | O_NONBLOCK), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(write(dmesg.get(), unreadable.ptr(), 1),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(write(dmesg.get(), "0\n", 2), SyscallFailsWithErrno(EPERM));
+  ASSERT_NO_ERRNO(Open(kDevice, O_WRONLY));
+}
+
+}  // namespace
+}  // namespace testing
+}  // namespace gvisor
