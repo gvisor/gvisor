@@ -77,14 +77,6 @@ type lazySysDir struct {
 	// populated is true once the children of the directory have been
 	// created.
 	populated atomicbitops.Bool
-
-	shmSysctlMu sync.Mutex `state:"nosave"`
-
-	// shmRmidForcedInode caches the most recently resolved IPC sysctl
-	// entry. It is guarded by shmSysctlMu.
-	//
-	// +checklocks:shmSysctlMu
-	shmRmidForcedInode *shmRmidForcedInode
 }
 
 var _ kernfs.Inode = (*lazySysDir)(nil)

@@ -82,6 +82,9 @@ type Registry struct {
 	// namespace reference.
 	released atomicbitops.Bool
 
+	// +checklocks:reg.Mu
+	sysctlCaches map[SysctlCache]struct{}
+
 	// creatorMu protects creators.
 	creatorMu sync.Mutex `state:"nosave"`
 
@@ -320,14 +323,42 @@ func (s *Shm) creatorExit(ctx context.Context) {
 	}
 }
 
+// SysctlCache holds procfs identities that expire with an IPC registry.
+type SysctlCache interface {
+	ShmRegistryReleased(ctx context.Context, r *Registry)
+}
+
+// RegisterSysctlCache requests notification when the IPC namespace exits.
+// The caller must hold a reference to the namespace.
+func (r *Registry) RegisterSysctlCache(cache SysctlCache) {
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	if r.sysctlCaches == nil {
+		r.sysctlCaches = make(map[SysctlCache]struct{})
+	}
+	r.sysctlCaches[cache] = struct{}{}
+}
+
+// UnregisterSysctlCache removes a procfs instance that is shutting down.
+func (r *Registry) UnregisterSysctlCache(cache SysctlCache) {
+	r.reg.Mu.Lock()
+	delete(r.sysctlCaches, cache)
+	r.reg.Mu.Unlock()
+}
+
 // Release marks all segments for destruction on last detach.
 //
 // +checklocksexclude:r.reg.Mu
 func (r *Registry) Release(ctx context.Context) {
 	r.reg.Mu.Lock()
 	r.released.Store(true)
+	caches := r.sysctlCaches
+	r.sysctlCaches = nil
 	detached := r.sweepLocked(false)
 	r.reg.Mu.Unlock()
+	for cache := range caches {
+		cache.ShmRegistryReleased(ctx, r)
+	}
 	for _, s := range detached {
 		s.DecRef(ctx)
 	}

@@ -38,17 +38,29 @@ func (d *lazySysDir) lookupShmRmidForced(ctx context.Context) *shmRmidForcedInod
 	ns := currentIPCNamespace(ctx, d.k)
 	defer ns.DecRef(ctx)
 	r := ns.ShmRegistry()
-	d.shmSysctlMu.Lock()
-	defer d.shmSysctlMu.Unlock()
-	if i := d.shmRmidForcedInode; i != nil && i.registry == r {
+	fs := d.fs
+	fs.shmSysctlMu.Lock()
+	defer fs.shmSysctlMu.Unlock()
+	if i := fs.shmSysctls[r]; i != nil {
 		return i
+	}
+	if fs.shmSysctls == nil {
+		fs.shmSysctls = make(map[*shm.Registry]*shmRmidForcedInode)
 	}
 	userNS := ns.UserNamespace()
 	i := &shmRmidForcedInode{k: d.k, userNS: userNS, registry: r}
 	uid, gid := ipcSysctlOwner(userNS)
-	i.InitWithIDs(ctx, uid, gid, linux.UNNAMED_MAJOR, d.fs.devMinor, d.fs.NextIno(), nil, 0644)
-	d.shmRmidForcedInode = i
+	i.InitWithIDs(ctx, uid, gid, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+	fs.shmSysctls[r] = i
+	r.RegisterSysctlCache(fs)
 	return i
+}
+
+// ShmRegistryReleased implements shm.SysctlCache.ShmRegistryReleased.
+func (fs *filesystem) ShmRegistryReleased(_ context.Context, r *shm.Registry) {
+	fs.shmSysctlMu.Lock()
+	delete(fs.shmSysctls, r)
+	fs.shmSysctlMu.Unlock()
 }
 
 // IterDirents lists the dynamic IPC sysctl after the static entries.
