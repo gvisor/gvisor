@@ -38,7 +38,7 @@ type transportEndpoints struct {
 	mu transportEndpointsRWMutex `state:"nosave"`
 	// +checklocks:mu
 	endpoints map[TransportEndpointID]*endpointsByNIC
-	// boundByPort is a derived index of no-remote endpoints by local port.
+	// boundByPort indexes TCP listeners by local port. It is nil for other protocols.
 	// It is rebuilt by Stack.Restore.
 	//
 	// +checklocks:mu
@@ -63,7 +63,9 @@ func (eps *transportEndpoints) unregisterEndpoint(id TransportEndpointID, ep Tra
 		return
 	}
 	delete(eps.endpoints, id)
-	eps.removeBoundByPortLocked(id)
+	if eps.boundByPort != nil {
+		eps.removeBoundByPortLocked(id)
+	}
 }
 
 func (eps *transportEndpoints) transportEndpoints() []TransportEndpoint {
@@ -85,7 +87,7 @@ func (eps *transportEndpoints) addBoundByPortLocked(id TransportEndpointID, epsB
 		return
 	}
 	if eps.boundByPort == nil {
-		eps.rebuildBoundByPortLocked()
+		eps.boundByPort = make(map[uint16]map[TransportEndpointID]*endpointsByNIC)
 	}
 	byID, ok := eps.boundByPort[id.Local.Port()]
 	if !ok {
@@ -116,7 +118,7 @@ func (eps *transportEndpoints) removeBoundByPortLocked(id TransportEndpointID) {
 //
 // +checklocks:eps.mu
 func (eps *transportEndpoints) rebuildBoundByPortLocked() {
-	eps.boundByPort = make(map[uint16]map[TransportEndpointID]*endpointsByNIC)
+	eps.boundByPort = nil
 	for id, epsByNIC := range eps.endpoints {
 		eps.addBoundByPortLocked(id, epsByNIC)
 	}
@@ -411,8 +413,7 @@ func newTransportDemuxer(stack *Stack) *transportDemuxer {
 		for proto := range stack.transportProtocols {
 			protoIDs := protocolIDs{netProto, proto}
 			d.protocol[protoIDs] = &transportEndpoints{
-				endpoints:   make(map[TransportEndpointID]*endpointsByNIC),
-				boundByPort: make(map[uint16]map[TransportEndpointID]*endpointsByNIC),
+				endpoints: make(map[TransportEndpointID]*endpointsByNIC),
 			}
 			qTransProto, isQueued := (stack.transportProtocols[proto].proto).(queuedTransportProtocol)
 			if isQueued {
@@ -624,7 +625,9 @@ func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocol
 	// Only add this newly created epsByNIC if registerEndpoint succeeded.
 	if !ok {
 		eps.endpoints[id] = epsByNIC
-		eps.addBoundByPortLocked(id, epsByNIC)
+		if protocol == header.TCPProtocolNumber {
+			eps.addBoundByPortLocked(id, epsByNIC)
+		}
 	}
 	return nil
 }
