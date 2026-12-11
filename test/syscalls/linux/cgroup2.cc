@@ -3400,7 +3400,7 @@ TEST_F(Cgroup2Test, IOWeightSharesContendedGoferReads) {
   struct stat st = {};
   ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
   const auto device = absl::StrCat(major(st.st_dev), ":", minor(st.st_dev));
-  alignas(4096) char data[256 * 1024] = {'g'};
+  alignas(4096) char data[1024 * 1024] = {'g'};
   ASSERT_THAT(pwrite(fd.get(), data, sizeof(data), 0),
               SyscallSucceedsWithValue(sizeof(data)));
   ASSERT_NO_ERRNO(
@@ -3409,7 +3409,7 @@ TEST_F(Cgroup2Test, IOWeightSharesContendedGoferReads) {
       heavy.ReadControlFile("io.weight"),
       IsPosixErrorOkAndHolds(absl::StrCat("default 100\n", device, " 1600\n")));
 
-  // Keep both groups backlogged. Count equal-sized reads, not CPU time.
+  // Use 1 MiB reads so the device stays busy while workers report results.
   int start[2], results[2];
   ASSERT_THAT(pipe2(start, O_CLOEXEC), SyscallSucceeds());
   FileDescriptor start_read(start[0]), start_write(start[1]);
@@ -3424,7 +3424,7 @@ TEST_F(Cgroup2Test, IOWeightSharesContendedGoferReads) {
       RetryEINTR(waitpid)(pid, nullptr, 0);
     }
   });
-  constexpr int kWorkers = 12;
+  constexpr int kWorkers = 16;
   for (int i = 0; i < kWorkers; ++i) {
     const char group = i % 2 == 0 ? 'l' : 'h';
     const pid_t pid = fork();
