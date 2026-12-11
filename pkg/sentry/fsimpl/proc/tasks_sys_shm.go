@@ -34,6 +34,14 @@ import (
 
 const shmRmidForcedName = "shm_rmid_forced"
 
+// ScopedChild selects the IPC namespace before kernfs checks for a mount.
+func (d *lazySysDir) ScopedChild(ctx context.Context, name string) kernfs.ScopedInode {
+	if d.path == "kernel" && name == shmRmidForcedName {
+		return d.lookupShmRmidForced(ctx)
+	}
+	return nil
+}
+
 func (d *lazySysDir) lookupShmRmidForced(ctx context.Context) *shmRmidForcedInode {
 	ns := currentIPCNamespace(ctx, d.k)
 	defer ns.DecRef(ctx)
@@ -48,19 +56,30 @@ func (d *lazySysDir) lookupShmRmidForced(ctx context.Context) *shmRmidForcedInod
 		fs.shmSysctls = make(map[*shm.Registry]*shmRmidForcedInode)
 	}
 	userNS := ns.UserNamespace()
-	i := &shmRmidForcedInode{k: d.k, userNS: userNS, registry: r}
+	i := &shmRmidForcedInode{userNS: userNS, registry: r}
 	uid, gid := ipcSysctlOwner(userNS)
 	i.InitWithIDs(ctx, uid, gid, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+	i.cacheKey = shmRmidForcedName + "\x00" + strconv.FormatUint(i.Ino(), 10)
 	fs.shmSysctls[r] = i
 	r.RegisterSysctlCache(fs)
 	return i
 }
 
 // ShmRegistryReleased implements shm.SysctlCache.ShmRegistryReleased.
-func (fs *filesystem) ShmRegistryReleased(_ context.Context, r *shm.Registry) {
+func (fs *filesystem) ShmRegistryReleased(ctx context.Context, r *shm.Registry) {
 	fs.shmSysctlMu.Lock()
+	i := fs.shmSysctls[r]
 	delete(fs.shmSysctls, r)
 	fs.shmSysctlMu.Unlock()
+	if i == nil {
+		return
+	}
+	i.dentryMu.Lock()
+	d := i.dentry
+	i.dentryMu.Unlock()
+	if d != nil {
+		d.Invalidate(ctx)
+	}
 }
 
 // IterDirents lists the dynamic IPC sysctl after the static entries.
@@ -78,10 +97,14 @@ func (d *lazySysDir) IterDirents(ctx context.Context, _ *vfs.Mount, cb vfs.IterD
 // +stateify savable
 type shmRmidForcedInode struct {
 	kernfs.DynamicBytesFile
-	k      *kernel.Kernel
-	userNS *auth.UserNamespace
+	cacheKey string
+	userNS   *auth.UserNamespace
 	// registry identifies the entry without keeping the IPC namespace alive.
 	registry *shm.Registry
+
+	dentryMu sync.Mutex `state:"nosave"`
+	// +checklocks:dentryMu
+	dentry *kernfs.Dentry
 }
 
 // currentIPCNamespace takes a reference for the syscall caller's IPC
@@ -106,11 +129,30 @@ func ipcSysctlOwner(userNS *auth.UserNamespace) (auth.KUID, auth.KGID) {
 	return uid, gid
 }
 
-// Valid revalidates pathname lookups without retargeting already-open files.
-func (i *shmRmidForcedInode) Valid(ctx context.Context, _ *kernfs.Dentry, _ string) bool {
-	ns := currentIPCNamespace(ctx, i.k)
-	defer ns.DecRef(ctx)
-	return i.registry == ns.ShmRegistry() && i.registry.RmidForcedRegistered()
+// DentryCacheKey implements kernfs.ScopedInode.DentryCacheKey.
+func (i *shmRmidForcedInode) DentryCacheKey() string {
+	return i.cacheKey
+}
+
+// RegisterDentry implements kernfs.Inode.RegisterDentry.
+func (i *shmRmidForcedInode) RegisterDentry(d *kernfs.Dentry) {
+	i.dentryMu.Lock()
+	i.dentry = d
+	i.dentryMu.Unlock()
+}
+
+// UnregisterDentry implements kernfs.Inode.UnregisterDentry.
+func (i *shmRmidForcedInode) UnregisterDentry(d *kernfs.Dentry) {
+	i.dentryMu.Lock()
+	if i.dentry == d {
+		i.dentry = nil
+	}
+	i.dentryMu.Unlock()
+}
+
+// Valid implements kernfs.Inode.Valid.
+func (i *shmRmidForcedInode) Valid(context.Context, *kernfs.Dentry, string) bool {
+	return i.registry.RmidForcedRegistered()
 }
 
 // Stat implements kernfs.Inode.Stat.

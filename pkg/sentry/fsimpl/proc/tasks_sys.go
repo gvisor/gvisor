@@ -120,8 +120,9 @@ func (d *lazySysDir) populate(ctx context.Context) {
 
 // Lookup implements kernfs.Inode.Lookup.
 func (d *lazySysDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
-	if d.path == "kernel" && name == shmRmidForcedName {
-		return d.lookupShmRmidForced(ctx), nil
+	if i := d.ScopedChild(ctx, name); i != nil {
+		i.IncRef()
+		return i, nil
 	}
 	d.populate(ctx)
 	return d.StaticDirectory.Lookup(ctx, name)

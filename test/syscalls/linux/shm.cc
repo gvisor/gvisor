@@ -22,6 +22,7 @@
 #include <sys/file.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -347,6 +348,30 @@ TEST_F(ShmRmidForcedTest, OpenAndWriteCheckCurrentEffectiveUID) {
     EXPECT_THAT(write(fd.get(), "1\n", 2), SyscallFailsWithErrno(EPERM));
     EXPECT_NO_ERRNO(GetContents(kShmRmidForced));
   }).Join();
+}
+
+TEST_F(ShmRmidForcedTest, OtherNamespaceLookupPreservesBindMount) {
+  // Never mount over the host's sysctl.
+  SKIP_IF(!IsRunningOnGvisor());
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  ASSERT_NO_ERRNO(SetContents(file.path(), "mounted\n"));
+  ASSERT_THAT(mount(file.path().c_str(), kShmRmidForced, nullptr, MS_BIND,
+                    nullptr),
+              SyscallSucceeds());
+  Cleanup unmount([] {
+    EXPECT_THAT(umount2(kShmRmidForced, MNT_DETACH), SyscallSucceeds());
+  });
+  ASSERT_THAT(GetContents(kShmRmidForced),
+              IsPosixErrorOkAndHolds("mounted\n"));
+  ASSERT_THAT(InForkedProcess([] {
+                TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+                const auto value = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                    GetContents(kShmRmidForced));
+                TEST_CHECK(value == "0\n");
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(GetContents(kShmRmidForced),
+              IsPosixErrorOkAndHolds("mounted\n"));
 }
 
 TEST_F(ShmRmidForcedTest, NamespaceChangeDoesNotMoveOpenFileOrCreator) {
