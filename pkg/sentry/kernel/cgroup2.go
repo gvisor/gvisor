@@ -147,6 +147,9 @@ type Cgroup2FS interface {
 	// EverMounted returns true if the filesystem has ever been mounted.
 	EverMounted() bool
 
+	// Shutdown stops background controller work before the Kernel releases its resources.
+	Shutdown()
+
 	// RootCgroup returns the root cgroup v2 node.
 	RootCgroup() Cgroup2
 

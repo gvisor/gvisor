@@ -256,7 +256,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	}()
 
 	vma := vseg.ValuePtr()
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 	allocDir := mm.getAllocationDirection(ar, vma)
 	atomic.StoreUintptr(&vma.lastFault, uintptr(ar.Start))
 
@@ -320,11 +320,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					allocOpts := pgalloc.AllocOpts{
-						Kind:    usage.Anonymous,
-						MemCgID: memCgID,
-						Mode:    pgalloc.AllocateUncommitted,
-						Huge:    huge,
-						Dir:     allocDir,
+						Kind:   usage.Anonymous,
+						Charge: charge,
+						Mode:   pgalloc.AllocateUncommitted,
+						Huge:   huge,
+						Dir:    allocDir,
 					}
 					// If the allocation is hugepage-backed and
 					// callerIndirectCommit is true, the caller will commit every
@@ -401,7 +401,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							newpma.needCOW = true
 						}
 						mm.addRSSLocked(newpmaAR)
-						t.File.IncRef(t.FileRange(), memCgID)
+						t.File.IncRef(t.FileRange(), charge.ID())
 						// This is valid because memmap.Mappable.Translate is
 						// required to return Translations in increasing
 						// Translation.Source order.
@@ -474,7 +474,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					reader := safemem.BlockSeqReader{Blocks: ims}
 					fr, err := mm.mf.Allocate(uint64(copyAR.Length()), pgalloc.AllocOpts{
 						Kind:       usage.Anonymous,
-						MemCgID:    memCgID,
+						Charge:     charge,
 						Mode:       pgalloc.AllocateAndWritePopulate,
 						Huge:       huge,
 						Dir:        allocDir,
@@ -577,7 +577,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							newpma.maxPerms.Write = false
 							newpma.needCOW = true
 						}
-						t.File.IncRef(t.FileRange(), memCgID)
+						t.File.IncRef(t.FileRange(), charge.ID())
 						pseg = mm.pmas.Insert(pgap, newpmaAR, newpma)
 						pgap = pseg.NextGap()
 					}
@@ -787,7 +787,7 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 		ar.End = pendaddr
 	}
 
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	memCgID := pgalloc.MemoryCgroupChargeFromContext(ctx).ID()
 	// Gather pmas.
 	var prs []PinnedRange
 	for pseg.Ok() && pseg.Start() < ar.End {

@@ -2610,6 +2610,9 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 // +checklocksexclude:k.cgroupMountsMapMu
 // +checklocksexclude:k.devGofersMu
 func (k *Kernel) Release() {
+	if k.cgroupRegistry != nil && k.cgroupRegistry.v2fs != nil {
+		k.Cgroup2FS().Shutdown()
+	}
 	ctx := k.SupervisorContext()
 	k.releaseCgroupMounts(ctx)
 	k.hostMount.DecRef(ctx)

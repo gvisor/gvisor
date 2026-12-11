@@ -1,0 +1,132 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cgroup2fs
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
+)
+
+func TestOOMScoreUsesLimitWithoutOverflow(t *testing.T) {
+	const limit = 1 << 62
+	candidates := []oomCandidate{
+		{pid: 1, rss: 1 << 60, adj: -1000},
+		{pid: 2, rss: 4096, adj: 990},
+		{pid: 3, rss: 4096, adj: 995},
+	}
+	if got := selectOOMVictim(candidates, limit).pid; got != 3 {
+		t.Fatalf("victim = %d, want 3 (highest eligible adjustment at 4 EiB)", got)
+	}
+}
+
+func TestOOMGateWaitsForKilledGroupAndReclaim(t *testing.T) {
+	var gate oomGate
+	if !gate.allow(true, nil) {
+		t.Fatal("initial over-limit check did not permit an OOM kill")
+	}
+	group := &kernel.ThreadGroup{}
+	gate.pending = append(gate.pending, group)
+	for i := 0; i < 3; i++ {
+		if gate.allow(true, map[*kernel.ThreadGroup]struct{}{group: {}}) {
+			t.Fatal("another victim was permitted before the prior victim left")
+		}
+	}
+	if gate.allow(true, nil) || !gate.allow(true, nil) {
+		t.Fatal("continued pressure must allow a victim only after the settling check")
+	}
+}
+
+func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("cgroup-memory-stat-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "cgroup-memory-stat-test")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(mf.Destroy)
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	root := &cgroup{fs: &filesystem{kernel: k}}
+	const rootID, foreignID uint32 = 41, 42
+	mem := &memory{c: root, id: rootID}
+	root.fs.treeMu.Lock()
+	root.ctrls[kernel.Cgroup2Memory] = mem
+	root.fs.treeMu.Unlock()
+
+	ctx := context.Background()
+	page := uint64(hostarch.PageSize)
+	for i, id := range []uint32{rootID, rootID, foreignID, 0} {
+		kind := usage.PageCache
+		if i >= 2 {
+			kind = usage.Anonymous
+		}
+		fr, err := mf.Allocate(page, pgalloc.AllocOpts{
+			Kind:   kind,
+			Mode:   pgalloc.AllocateUncommitted,
+			Charge: pgalloc.MemoryCgroupChargeFromContext(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, id)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { mf.DecRef(fr) })
+		if _, err := file.WriteAt([]byte{1}, int64(fr.Start)); err != nil {
+			t.Fatalf("populate page for cgroup ID %d: %v", id, err)
+		}
+		if i == 1 {
+			mf.SetPageCacheReclaimability(fr, pgalloc.PageCacheReclaimable)
+		}
+	}
+
+	current, err := root.ReadControl(ctx, "memory.current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := strconv.ParseUint(strings.TrimSpace(current), 10, 64); err != nil || got != 2*page {
+		t.Errorf("root control query memory.current = %q; want %d", current, 2*page)
+	}
+	var stat bytes.Buffer
+	if err := (&memoryStat{m: mem}).Generate(ctx, &stat); err != nil {
+		t.Fatal(err)
+	}
+	fields := make(map[string]string)
+	for line := range strings.SplitSeq(stat.String(), "\n") {
+		if name, value, ok := strings.Cut(line, " "); ok {
+			fields[name] = value
+		}
+	}
+	for name, want := range map[string]uint64{"anon": 2 * page, "file": 2 * page, "inactive_file": page} {
+		if fields[name] != fmt.Sprint(want) {
+			t.Errorf("root memory.stat %s = %q, want %d", name, fields[name], want)
+		}
+	}
+}

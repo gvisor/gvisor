@@ -233,7 +233,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			mm.unmapASLocked(unmapAR)
 		}
 	}()
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 	for srcpseg := mm.pmas.FirstSegment(); srcpseg.Ok(); srcpseg = srcpseg.NextSegment() {
 		pma := srcpseg.ValuePtr()
 		if !pma.private {
@@ -257,7 +257,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			pma = srcpseg.ValuePtr()
 			if srcvma.eagerForkCopy {
 				var err error
-				if dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, dstpgap, memCgID); err != nil {
+				if dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, dstpgap, charge); err != nil {
 					// Dropped IDs need to be updated so that deferred
 					// ref decrements are done correctly.
 					droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
@@ -298,7 +298,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 					// Copy the possibly-pinned pages for the child now.
 					srcpseg = mm.pmas.Isolate(srcpseg, sar)
 					var err error
-					dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, dstpgap, memCgID)
+					dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, dstpgap, charge)
 					if err != nil {
 						droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
 						return nil, err
@@ -331,7 +331,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		}
 		fr := srcpseg.fileRange()
 		// srcpseg.ValuePtr().file == mm.mf since pma.private == true.
-		mm.mf.IncRef(fr, memCgID)
+		mm.mf.IncRef(fr, charge.ID())
 		addrRange := srcpseg.Range()
 		mm2.addRSSLocked(addrRange)
 		dstpgap = mm2.pmas.Insert(dstpgap, addrRange, *pma).NextGap()
@@ -382,7 +382,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 //
 // +checklocks:mm.activeMu
 // +checklocks:mm2.activeMu
-func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterator, dstpgap pmaGapIterator, memCgID uint32) (pmaGapIterator, error) {
+func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterator, dstpgap pmaGapIterator, charge pgalloc.MemoryCgroupCharge) (pmaGapIterator, error) {
 	copyAR := srcpseg.Range()
 	ims, err := srcpseg.getInternalMappingsLocked(copyAR)
 	if err != nil {
@@ -392,7 +392,7 @@ func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterat
 	huge := mm.mf.HugepagesEnabled() && copyAR.IsHugePageAligned()
 	fr, err := mm.mf.Allocate(uint64(copyAR.Length()), pgalloc.AllocOpts{
 		Kind:       usage.Anonymous,
-		MemCgID:    memCgID,
+		Charge:     charge,
 		Mode:       pgalloc.AllocateAndWritePopulate,
 		Huge:       huge,
 		ReaderFunc: reader.ReadToBlocks,

@@ -175,6 +175,26 @@ type MemoryStats struct {
 	Ramdiskfs uint64
 }
 
+// AddBytes adds bytes to the MemoryStats field corresponding to kind.
+func (s *MemoryStats) AddBytes(kind MemoryKind, bytes uint64) {
+	switch kind {
+	case System:
+		s.System += bytes
+	case Anonymous:
+		s.Anonymous += bytes
+	case PageCache:
+		s.PageCache += bytes
+	case Mapped:
+		s.Mapped += bytes
+	case Tmpfs:
+		s.Tmpfs += bytes
+	case Ramdiskfs:
+		s.Ramdiskfs += bytes
+	default:
+		panic(fmt.Sprintf("invalid memory kind: %v", kind))
+	}
+}
+
 // DirtyMemoryAccounting tracks global dirty and writeback memory.
 // This is separate from MemoryAccounting because dirty memory tracking
 // needs to be updated from the fsutil package without creating import cycles.
@@ -381,6 +401,22 @@ func (m *MemoryLocked) Move(val uint64, to MemoryKind, from MemoryKind, memCgID 
 	if memCgID != 0 {
 		m.decLockedPerCg(val, from, memCgID)
 		m.incLockedPerCg(val, to, memCgID)
+	}
+}
+
+// ReassignCgroup transfers bytes between cgroup totals without changing global usage.
+// +checklocksexclude:m.mu
+func (m *MemoryLocked) ReassignCgroup(val uint64, kind MemoryKind, from, to uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if from != 0 {
+		m.decLockedPerCg(val, kind, from)
+		if m.MemCgIDToMemStats[from].totalLocked() == 0 {
+			delete(m.MemCgIDToMemStats, from)
+		}
+	}
+	if to != 0 {
+		m.incLockedPerCg(val, kind, to)
 	}
 }
 

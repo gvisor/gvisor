@@ -298,7 +298,8 @@ type memAcctInfo struct {
 	kind usage.MemoryKind
 
 	// memCgID is the memory cgroup ID to which represented pages are accounted.
-	memCgID uint32
+	memCgID          uint32
+	reclaimableCache bool
 
 	// knownCommitted is true if represented pages are definitely committed.
 	// (If knownCommitted is false, represented pages may or may not be
@@ -555,9 +556,8 @@ type AllocOpts struct {
 	// Kind is the allocation's memory accounting type.
 	Kind usage.MemoryKind
 
-	// MemCgID is the memory cgroup ID and the zero value indicates that
-	// the memory will not be accounted to any cgroup.
-	MemCgID uint32
+	// Charge is the memory cgroup that owns the allocated pages.
+	Charge MemoryCgroupCharge
 
 	// Mode controls the commitment status of returned pages.
 	Mode AllocationMode
@@ -786,6 +786,11 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 		return memmap.FileRange{}, linuxerr.ENOMEM
 	}
 
+	var memCgID uint32
+	if !f.opts.DisableMemoryAccounting {
+		memCgID = alloc.opts.Charge.ID()
+	}
+
 	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.
@@ -821,7 +826,8 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 					}
 				}
 				ma.kind = alloc.opts.Kind
-				ma.memCgID = alloc.opts.MemCgID
+				ma.memCgID = memCgID
+				ma.reclaimableCache = false
 				ma.wasteOrReleasing = false
 				return true
 			})
@@ -869,7 +875,7 @@ retryFree:
 	// zeroed, unless SaveOpts.ExcludeCommittedZeroPages is enabled.
 	f.memAcct.InsertRange(fr, memAcctInfo{
 		kind:           alloc.opts.Kind,
-		memCgID:        alloc.opts.MemCgID,
+		memCgID:        memCgID,
 		knownCommitted: false,
 		commitSeq:      f.commitSeq,
 	})
