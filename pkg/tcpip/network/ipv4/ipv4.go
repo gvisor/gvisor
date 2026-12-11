@@ -207,7 +207,7 @@ func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
 		if !e.Enabled() {
 			continue
 		}
-		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
+		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil && addressEndpoint.GetKind() == stack.Permanent {
 			return e
 		}
 	}

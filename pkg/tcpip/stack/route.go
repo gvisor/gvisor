@@ -642,10 +642,10 @@ func (s *Stack) sourceNICOrderRLocked() []*nic {
 // +checklocksread:s.mu
 func (s *Stack) weakHostRouteRLocked(outgoing *nic, localAddr, remoteAddr netip.Addr, route *tcpip.Route, proto tcpip.NetworkProtocolNumber, multicastLoop bool) *Route {
 	for _, owner := range s.sourceNICOrderRLocked() {
-		if owner == outgoing || !owner.Enabled() || !owner.hasAddress(proto, localAddr) {
+		if owner == outgoing || !owner.Enabled() {
 			continue
 		}
-		addr := s.getAddressEP(owner, localAddr, remoteAddr, netip.Addr{}, proto)
+		addr := owner.acquirePermanentAddress(proto, localAddr)
 		if addr == nil {
 			continue
 		}

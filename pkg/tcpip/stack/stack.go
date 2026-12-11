@@ -1783,7 +1783,15 @@ func isNICForwarding(nic *nic, proto tcpip.NetworkProtocolNumber) bool {
 // +checklocksread:s.mu
 func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, localAddr, remoteAddr, srcHint, gateway netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool, mtu uint32) *Route {
 	for _, aNIC := range s.sourceNICOrderRLocked() {
-		addressEndpoint := s.getAddressEP(aNIC, localAddr, remoteAddr, srcHint, netProto)
+		if !aNIC.Enabled() {
+			continue
+		}
+		var addressEndpoint AssignableAddressEndpoint
+		if localAddr.IsValid() && !aNIC.Spoofing() {
+			addressEndpoint = aNIC.acquirePermanentAddress(netProto, localAddr)
+		} else {
+			addressEndpoint = s.getAddressEP(aNIC, localAddr, remoteAddr, srcHint, netProto)
+		}
 		if addressEndpoint == nil {
 			continue
 		}
