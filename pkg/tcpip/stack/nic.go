@@ -608,6 +608,14 @@ func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) 
 	return false
 }
 
+func (n *nic) ownsAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
+	if !n.Enabled() {
+		return false
+	}
+	kind, ok := n.localAddressKind(protocol, addr)
+	return ok && kind == Permanent && n.getNetworkEndpoint(protocol).Enabled()
+}
+
 func (n *nic) acquirePermanentAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) AddressEndpoint {
 	ep := n.getAddressOrCreateTempInner(protocol, addr, false, NeverPrimaryEndpoint)
 	if ep != nil && ep.GetKind() != Permanent {

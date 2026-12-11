@@ -1655,7 +1655,7 @@ func (s *Stack) findLocalRouteFromNICRLocked(localAddressNIC *nic, localAddr, re
 
 	var outgoingNIC *nic
 	// Prefer a local route to the same interface as the local address.
-	if localAddressNIC.hasAddress(netProto, remoteAddr) {
+	if localAddressNIC.ownsAddress(netProto, remoteAddr) {
 		outgoingNIC = localAddressNIC
 	}
 
@@ -1663,7 +1663,7 @@ func (s *Stack) findLocalRouteFromNICRLocked(localAddressNIC *nic, localAddr, re
 	// NICs.
 	if outgoingNIC == nil {
 		for _, nic := range s.nics {
-			if nic.hasAddress(netProto, remoteAddr) {
+			if nic.ownsAddress(netProto, remoteAddr) {
 				outgoingNIC = nic
 				break
 			}
@@ -1732,7 +1732,7 @@ func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, 
 		if s.loopbackNIC != nil {
 			// Send all packets directed to local ip addresses through the loopback device.
 			for _, nic := range s.nics {
-				if !nic.hasAddress(netProto, remoteAddr) {
+				if !nic.ownsAddress(netProto, remoteAddr) {
 					continue
 				}
 				if isSubnetBroadcastOnNIC(nic, netProto, remoteAddr) {
