@@ -209,7 +209,7 @@ func alignStubStart(start, length uintptr) uintptr {
 //     system calls, memory faults, etc.
 //   - precompiled seccomp rules to trap application system calls.
 //   - reserved space for stub-thread stack regions.
-func stubInit() {
+func stubInit(stubAreaEnd uintptr) {
 	// *--------stubStart-------------------*
 	// |--------stubInitProcess-------------|
 	// | stub code to init stub processes   |
@@ -276,10 +276,10 @@ func stubInit() {
 		if i == 0 { // fast path
 			// Randomize stubStart address.
 			randomOffset := uintptr(rand.Uint64()) * hostarch.PageSize
-			maxRandomOffset := maxRandomOffsetOfStubAddress - mapLen
+			maxRandomOffset := stubAreaEnd - maxStubUserAddress - mapLen
 			stubStart = maxStubUserAddress + randomOffset%maxRandomOffset
 		} else {
-			regions, err := parseMaps(maxStubUserAddress, maximumUserAddress-mapLen+stubROMapEnd, stubROMapEnd)
+			regions, err := parseMaps(maxStubUserAddress, stubAreaEnd-mapLen+stubROMapEnd, stubROMapEnd)
 			if err != nil {
 				panic(fmt.Sprintf("failed to parse /proc/self/maps: %s", err))
 			}
@@ -313,7 +313,7 @@ func stubInit() {
 		panic("failed to map stub")
 	}
 	// Randomize stubSysmsgStack address.
-	gap := uintptr(rand.Uint64()) * hostarch.PageSize % (maximumUserAddress - stubStart - mapLen)
+	gap := uintptr(rand.Uint64()) * hostarch.PageSize % (stubAreaEnd - stubStart - mapLen)
 	stubSysmsgStack += uintptr(gap)
 	stubContextQueueRegion += uintptr(gap)
 	stubSpinningThreadQueueAddr += uintptr(gap)

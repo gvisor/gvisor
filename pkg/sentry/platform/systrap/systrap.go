@@ -75,11 +75,8 @@ import (
 )
 
 var (
-	// stubStart is the link address for our stub, and determines the
-	// maximum user address. This is valid only after a call to stubInit.
-	//
-	// We attempt to link the stub here, and adjust downward as needed.
-	stubStart uintptr = stubInitAddress
+	// stubStart is the link address chosen by stubInit.
+	stubStart uintptr
 
 	stubInitProcess uintptr
 
@@ -292,6 +289,14 @@ func (*Systrap) MinUserAddress() hostarch.Addr {
 	return platform.SystemMMapMinAddr()
 }
 
+// stubAddressRange reserves the top 1/128 of the guest address space for
+// stub randomization. Its lower bound is the exclusive application limit.
+func stubAddressRange(nativeTaskSize, pageSize uintptr) (start, end uintptr) {
+	end = arch.GuestTaskSize(nativeTaskSize, pageSize)
+	size := (end >> 7) &^ (pageSize - 1)
+	return end - size, end
+}
+
 // New returns a new seccomp-based implementation of the platform interface.
 func New(opts platform.Options) (*Systrap, error) {
 	mbCh := hostmm.Probe(false)
@@ -316,6 +321,10 @@ func New(opts platform.Options) (*Systrap, error) {
 
 	var stubErr error
 	stubInitialized.Do(func() {
+		maximumUserAddress = linux.TaskSize()
+		var stubAreaEnd uintptr
+		maxStubUserAddress, stubAreaEnd = stubAddressRange(maximumUserAddress, hostarch.PageSize)
+
 		// Configure address space parameters for the current host's
 		// VA width. Must be called before any Context64 is created.
 		configureSystrapAddressSpace()
@@ -329,7 +338,7 @@ func New(opts platform.Options) (*Systrap, error) {
 		initSleepTimeouts()
 
 		// Initialize the stub.
-		stubInit()
+		stubInit(stubAreaEnd)
 		opts.StartupTimer.Reached("systrap stub initialized")
 
 		// Create the source process for the global pool. This must be
