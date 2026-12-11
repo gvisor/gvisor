@@ -34,56 +34,30 @@ type threadMemLayout struct {
 	msgOffsetFromSharedStack uintptr
 }
 
-// Supported page sizes, used as threadMemLayouts indices.
-const (
-	pageSize4K = iota
-	pageSize64K
-	pageSize16K
-	numPageSizes
-)
-
-// threadMemLayouts are the per-thread memory layouts for each supported page
-// size. The Msg structure is stored in the last page of the shared stack.
-var threadMemLayouts = [numPageSizes]threadMemLayout{
-	pageSize4K: {
-		memSize:                  8 << 12,
-		guardSize:                1 << 12,
-		privateStackOffset:       1 << 12,
-		privateStackSize:         2 << 12,
-		sharedStackSize:          4 << 12,
-		sharedStackOffset:        4 << 12,
-		msgOffsetFromSharedStack: 3 << 12,
-	},
-	pageSize64K: {
-		memSize:                  5 << 16,
-		guardSize:                1 << 16,
-		privateStackOffset:       1 << 16,
-		privateStackSize:         1 << 16,
-		sharedStackSize:          2 << 16,
-		sharedStackOffset:        3 << 16,
-		msgOffsetFromSharedStack: 1 << 16,
-	},
-	pageSize16K: {
-		memSize:                  5 << 14,
-		guardSize:                1 << 14,
-		privateStackOffset:       1 << 14,
-		privateStackSize:         1 << 14,
-		sharedStackSize:          2 << 14,
-		sharedStackOffset:        3 << 14,
-		msgOffsetFromSharedStack: 1 << 14,
-	},
-}
-
-// hostThreadMemLayout returns the layout for the host page size, or an empty
-// layout if it's unsupported (the Sentry doesn't start on such hosts).
+// hostThreadMemLayout keeps the Msg in the last page of the shared stack.
+// Unsupported page sizes are rejected before the Sentry starts.
 func hostThreadMemLayout() threadMemLayout {
-	switch hostarch.PageSize {
-	case 1 << 12:
-		return threadMemLayouts[pageSize4K]
-	case 1 << 16:
-		return threadMemLayouts[pageSize64K]
-	case 1 << 14:
-		return threadMemLayouts[pageSize16K]
+	switch page := hostarch.PageSize; page {
+	case 4 << 10:
+		return threadMemLayout{
+			memSize:                  8 * page,
+			guardSize:                page,
+			privateStackOffset:       page,
+			privateStackSize:         2 * page,
+			sharedStackSize:          4 * page,
+			sharedStackOffset:        4 * page,
+			msgOffsetFromSharedStack: 3 * page,
+		}
+	case 16 << 10, 64 << 10:
+		return threadMemLayout{
+			memSize:                  5 * page,
+			guardSize:                page,
+			privateStackOffset:       page,
+			privateStackSize:         page,
+			sharedStackSize:          2 * page,
+			sharedStackOffset:        3 * page,
+			msgOffsetFromSharedStack: page,
+		}
 	default:
 		return threadMemLayout{}
 	}
