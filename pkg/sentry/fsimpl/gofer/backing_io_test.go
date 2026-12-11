@@ -68,7 +68,11 @@ func TestGoferBackingAdmission(t *testing.T) {
 					t.Fatalf("write admission = (%d, %v)", minor, op)
 				}
 				d.inode.metadataMu.Lock()
+				size := d.inode.size.Load()
 				d.inode.metadataMu.Unlock()
+				if size != 23 {
+					t.Fatalf("file size before admitting write = %d, want 23", size)
+				}
 				return linuxerr.EINTR
 			}
 			buf := usermem.BytesIOSequence(make([]byte, 4096))
@@ -84,8 +88,12 @@ func TestGoferBackingAdmission(t *testing.T) {
 				}
 				d.inode.handleMu.Lock()
 				d.inode.dataMu.Lock()
+				size := d.inode.size.Load()
 				d.inode.dataMu.Unlock()
 				d.inode.handleMu.Unlock()
+				if size != 23 {
+					t.Fatalf("file size after denied write = %d, want 23", size)
+				}
 				return nil
 			}
 			if n, err := fd.PRead(ctx, buf, 0, vfs.ReadOptions{}); n != 23 || err != nil {
