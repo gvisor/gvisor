@@ -379,6 +379,13 @@ func (l *KernelLog) ReadSyslog(size int, copyRecord func([]byte) error) (int, er
 	return copied, nil
 }
 
+// SyslogReadable reports whether the shared syslog cursor has unread data.
+func (l *KernelLog) SyslogReadable() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.syslogSeq < l.nextSeq
+}
+
 // SyslogUnreadSize returns the number of unread bytes in the global stream.
 func (l *KernelLog) SyslogUnreadSize() int {
 	l.mu.Lock()
