@@ -43,6 +43,41 @@ func TestDestroyNilStack(t *testing.T) {
 	s.Destroy()
 }
 
+func TestRouteSourceAttributeLength(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family uint8
+		bits   uint8
+		size   int
+		want   *syserr.Error
+	}{
+		{"IPv4 empty", linux.AF_INET, 0, 0, syserr.ErrInvalidArgument},
+		{"IPv4 short", linux.AF_INET, 0, 3, syserr.ErrInvalidArgument},
+		{"IPv4 complete", linux.AF_INET, 0, 4, nil},
+		{"IPv6 empty prefix", linux.AF_INET6, 0, 0, nil},
+		{"IPv6 short prefix", linux.AF_INET6, 65, 8, syserr.ErrInvalidArgument},
+		{"IPv6 complete prefix", linux.AF_INET6, 65, 9, syserr.ErrNotSupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &netstack.Stack{Stack: stack.New(stack.Options{})}
+			defer s.Stack.Destroy()
+			request := func(typ uint16) *nlmsg.Message {
+				msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: typ, Flags: linux.NLM_F_CREATE})
+				msg.Put(&linux.RouteMessage{Family: tc.family, SrcLen: tc.bits, Type: linux.RTN_BLACKHOLE})
+				msg.PutAttr(linux.RTA_SRC, primitive.AsByteSlice(make([]byte, tc.size)))
+				return msg
+			}
+			ctx := context.Background()
+			if err := s.NewRoute(ctx, request(linux.RTM_NEWROUTE)); err != tc.want {
+				t.Errorf("NewRoute = %v, want %v", err, tc.want)
+			}
+			if err := s.RemoveRoute(ctx, request(linux.RTM_DELROUTE)); err != tc.want {
+				t.Errorf("RemoveRoute = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRemoveRouteRemovesFirstMatchOnly(t *testing.T) {
 	s := &netstack.Stack{
 		Stack: stack.New(stack.Options{}),
