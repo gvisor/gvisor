@@ -36,10 +36,15 @@ type ioDeviceStats struct {
 
 // +stateify savable
 type ioController struct {
-	parent   *ioController
-	vfs      *vfs.VirtualFilesystem
-	detached atomicbitops.Bool
-	mu       sync.Mutex `state:"nosave"`
+	parent        *ioController
+	vfs           *vfs.VirtualFilesystem
+	detached      atomicbitops.Bool
+	scheduler     *ioScheduler
+	depth         int
+	defaultWeight uint64
+	policies      map[uint32]ioPolicy
+	service       map[uint32]ioService `state:"nosave"`
+	mu            sync.Mutex           `state:"nosave"`
 	// Every row for an anonymous minor owns an allocator reference.
 	// +checklocks:mu
 	stats map[uint64]ioDeviceStats
@@ -55,6 +60,7 @@ func (*ioController) attach(context.Context, *attachCtx)          {}
 
 func (ic *ioController) detach() {
 	ic.mu.Lock()
+	defer ic.retirePolicies()
 	defer ic.mu.Unlock()
 	ic.detached.Store(true)
 	for key := range ic.stats {
@@ -68,10 +74,14 @@ func (ic *ioController) detach() {
 func (ic *ioController) isActive() bool { return !ic.detached.Load() }
 
 func (ic *ioController) interfaceFiles() []interfaceFile {
-	return []interfaceFile{{name: "io.stat", source: &ioStat{ic}, perm: 0444, showAtRoot: true}}
+	return []interfaceFile{
+		{name: "io.stat", source: &ioStat{ic}, perm: 0444, showAtRoot: true},
+		{name: "io.max", source: &ioControl{io: ic, name: "io.max"}, perm: 0644},
+		{name: "io.weight", source: &ioControl{io: ic, name: "io.weight"}, perm: 0644},
+	}
 }
 
-func (*ioController) interfaceFileNames() []string { return []string{"io.stat"} }
+func (*ioController) interfaceFileNames() []string { return []string{"io.stat", "io.max", "io.weight"} }
 
 // IOAccountant returns the I/O controller of the nearest enclosing domain.
 func (c *cgroup) IOAccountant() kernel.CgroupIOAccountant {

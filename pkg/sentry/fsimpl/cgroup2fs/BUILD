@@ -18,6 +18,8 @@ go_library(
         "event.go",
         "filesystem.go",
         "io.go",
+        "io_controls.go",
+        "io_dispatch.go",
         "memory.go",
         "pids.go",
         "pids_mutex.go",
@@ -54,6 +56,7 @@ go_test(
     size = "small",
     srcs = [
         "cgroup_freeze_credit_test.go",
+        "io_dispatch_test.go",
         "io_test.go",
     ],
     embed = [":cgroup2fs"],
@@ -64,6 +67,7 @@ go_test(
         "//pkg/sentry/kernel",
         "//pkg/sentry/vfs",
         "//pkg/state",
+        "//pkg/usermem",
     ],
 )
 
