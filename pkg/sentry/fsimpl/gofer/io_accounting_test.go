@@ -1,0 +1,300 @@
+// Copyright 2020 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gofer
+
+import (
+	"os"
+	"testing"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/lisafs"
+	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
+)
+
+type testIOAccountant struct {
+	readBytes, writeBytes   uint64
+	reads, writes           int
+	readDevice, writeDevice [2]uint32
+}
+
+func (a *testIOAccountant) AccountRead(major, minor uint32, n uint64) {
+	a.readBytes += n
+	a.reads++
+	a.readDevice = [2]uint32{major, minor}
+}
+
+func (a *testIOAccountant) AccountWrite(major, minor uint32, n uint64) {
+	a.writeBytes += n
+	a.writes++
+	a.writeDevice = [2]uint32{major, minor}
+}
+
+func TestGoferAccountsOnlyTransferredBytes(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	taskStats, account := &usage.IO{}, &testIOAccountant{}
+	ctx := context.WithValue(contexttest.Context(t), kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Usage: taskStats, Cgroup: account})
+	in := &inode{devMinor: 42}
+	in.mode.Store(linux.S_IFREG)
+	h := handle{fd: int32(f.Fd()), storage: in}
+	src := safemem.BlockSeqOf(safemem.BlockFromSafeSlice([]byte("short")))
+	if n, err := h.writeFromBlocksAt(ctx, src, 0); err != nil || n != 5 {
+		t.Fatalf("write = (%d, %v), want 5 bytes", n, err)
+	}
+	dst := safemem.BlockSeqOf(safemem.BlockFromSafeSlice(make([]byte, 32)))
+	if n, _ := h.readToBlocksAt(ctx, dst, 0); n != 5 {
+		t.Fatalf("short read = %d, want 5 bytes", n)
+	}
+	if n, _ := h.readToBlocksAt(ctx, dst, 5); n != 0 {
+		t.Fatalf("read at EOF = %d, want 0", n)
+	}
+	if n, err := h.readToBlocksAt(ctx, safemem.BlockSeq{}, 0); n != 0 || err != nil {
+		t.Fatalf("empty read = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := h.writeFromBlocksAt(ctx, safemem.BlockSeq{}, 0); n != 0 || err != nil {
+		t.Fatalf("empty write = (%d, %v), want (0, nil)", n, err)
+	}
+	readOnly, err := os.Open(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	h.fd = int32(readOnly.Fd())
+	if n, err := h.writeFromBlocksAt(ctx, src, 0); n != 0 || !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Fatalf("write to read-only fd = (%d, %v), want (0, EBADF)", n, err)
+	}
+	if account.readBytes != 5 || account.writeBytes != 5 {
+		t.Fatalf("accounted read/write = %d/%d; want 5/5 despite short read and EOF", account.readBytes, account.writeBytes)
+	}
+	if account.reads != 1 || account.writes != 1 {
+		t.Fatalf("accounted reads/writes = %d/%d; want 1/1 despite short read, EOF, and failed write", account.reads, account.writes)
+	}
+	want := [2]uint32{linux.UNNAMED_MAJOR, 42}
+	if account.readDevice != want || account.writeDevice != want {
+		t.Errorf("accounted devices = read %v, write %v; want %v for both", account.readDevice, account.writeDevice, want)
+	}
+	r, w := taskStats.BytesRead.Load(), taskStats.BytesWritten.Load()
+	if r != 5 || w != 5 {
+		t.Errorf("task storage read/write bytes = %d/%d, want 5/5", r, w)
+	}
+}
+
+func TestGoferPerFDAccountingCountsLogicalTransfers(t *testing.T) {
+	for _, name := range []string{"open", "create", "restore reopen"} {
+		t.Run(name, func(t *testing.T) {
+			// This exceeds both PRead and PWrite payload limits. Each
+			// logical transfer must still count as one operation.
+			size := int(lisafs.MaxMessageSize()) + 17
+			ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+				Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+				Mode:     linux.S_IFREG | 0666,
+				Ino:      50,
+				DevMinor: 1,
+				Size:     uint64(size),
+			}, moptDisableFileHandleSharing)
+			path, flags := "target", uint32(linux.O_RDWR)
+			if name == "create" {
+				path, flags = "created", flags|linux.O_CREAT|linux.O_EXCL
+			}
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(path)}
+			fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: flags, Mode: 0666})
+			if err != nil {
+				t.Fatalf("OpenAt(%s): %v", path, err)
+			}
+			defer fd.DecRef(ctx)
+			special, ok := fd.Impl().(*specialFileFD)
+			if !ok {
+				t.Fatalf("disable_file_handle_sharing did not select a per-FD handle: %T", fd.Impl())
+			}
+			if name == "restore reopen" {
+				// The pre-checkpoint wire handle is unavailable on restore.
+				special.handle.close(ctx)
+				if err := special.completeRestore(ctx); err != nil {
+					t.Fatalf("reopening restored FD: %v", err)
+				}
+			}
+			stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+			if err != nil {
+				t.Fatalf("Stat(%s): %v", path, err)
+			}
+			taskStats, account := &usage.IO{}, &testIOAccountant{}
+			ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Usage: taskStats, Cgroup: account})
+			buf := make([]byte, size+1)
+			wantRead := 0
+			if name != "create" {
+				if n, err := fd.PRead(ctx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{}); n != int64(size) || err != nil {
+					t.Fatalf("fragmented short read = (%d, %v), want (%d, nil)", n, err, size)
+				}
+				if n, err := fd.PRead(ctx, usermem.BytesIOSequence(buf[:1]), int64(size), vfs.ReadOptions{}); n != 0 {
+					t.Fatalf("read at EOF = (%d, %v), want no bytes", n, err)
+				}
+				wantRead = size
+				if account.reads != 1 || account.readBytes != uint64(size) {
+					t.Errorf("fragmented read accounting = %d operations, %d bytes; want 1, %d", account.reads, account.readBytes, size)
+				}
+			}
+			if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(buf[:size]), 0, vfs.WriteOptions{}); n != int64(size) || err != nil {
+				t.Fatalf("fragmented write = (%d, %v), want (%d, nil)", n, err, size)
+			}
+			if account.writes != 1 || account.writeBytes != uint64(size) {
+				t.Errorf("fragmented write accounting = %d operations, %d bytes; want 1, %d", account.writes, account.writeBytes, size)
+			}
+			device := [2]uint32{stat.DevMajor, stat.DevMinor}
+			if name != "create" && account.readDevice != device {
+				t.Errorf("accounted read device = %v, want guest st_dev %v", account.readDevice, device)
+			}
+			if account.writeDevice != device {
+				t.Errorf("accounted write device = %v, want guest st_dev %v", account.writeDevice, device)
+			}
+			if r, w := taskStats.BytesRead.Load(), taskStats.BytesWritten.Load(); r != uint64(wantRead) || w != uint64(size) {
+				t.Errorf("submitting task bytes = %d read, %d written; want %d, %d", r, w, wantRead, size)
+			}
+		})
+	}
+}
+
+func TestGoferAccountsPartialTransferOnCancellation(t *testing.T) {
+	size := int(lisafs.MaxMessageSize()) + 17
+	ctx, creds, server, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0666,
+		Ino:      51,
+		DevMinor: 1,
+	}, moptDisableFileHandleSharing)
+	server.cancelWriteAt.Store(1)
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatalf("OpenAt: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	taskStats, account := &usage.IO{}, &testIOAccountant{}
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Usage: taskStats, Cgroup: account})
+	src := usermem.BytesIOSequence(make([]byte, size))
+
+	if n, err := fd.PWrite(ctx, src, 1, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ECANCELED, err) {
+		t.Fatalf("cancellation before transfer = (%d, %v), want (0, ECANCELED)", n, err)
+	}
+	if account.writes != 0 || account.writeBytes != 0 || taskStats.BytesWritten.Load() != 0 {
+		t.Fatal("cancellation before transfer charged storage I/O")
+	}
+
+	n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{})
+	committed := server.written.Load()
+	if !linuxerr.Equals(linuxerr.ECANCELED, err) || committed == 0 || committed >= uint64(size) || n != int64(committed) {
+		t.Fatalf("cancellation after transfer = (%d, %v), backend committed %d/%d bytes; want ECANCELED after first fragment", n, err, committed, size)
+	}
+	if taskBytes := taskStats.BytesWritten.Load(); account.writes != 1 || account.writeBytes != committed || taskBytes != committed {
+		t.Errorf("partial write accounted %d operations, %d cgroup bytes, %d task bytes; want 1, %d, %d", account.writes, account.writeBytes, taskBytes, committed, committed)
+	}
+}
+
+func TestGoferNamedPipeTransferIsNotStorageIO(t *testing.T) {
+	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+		Mode:     linux.S_IFIFO | 0666,
+		Ino:      52,
+		DevMinor: 1,
+	})
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_NONBLOCK})
+	if err != nil {
+		t.Fatalf("OpenAt(FIFO): %v", err)
+	}
+	defer fd.DecRef(ctx)
+	taskStats, account := &usage.IO{}, &testIOAccountant{}
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Usage: taskStats, Cgroup: account})
+	if n, err := fd.Read(ctx, usermem.BytesIOSequence(make([]byte, 1)), vfs.ReadOptions{}); n != 1 || err != nil {
+		t.Fatalf("FIFO read = (%d, %v), want (1, nil)", n, err)
+	}
+	if account.reads != 0 || taskStats.BytesRead.Load() != 0 {
+		t.Error("a successful gofer FIFO transfer was counted as storage I/O")
+	}
+}
+
+func TestGoferAccountsPartialResultInsideSingleRPC(t *testing.T) {
+	const contents = "original contents"
+	const payload = "new contents"
+	for _, direction := range []string{"read", "write"} {
+		t.Run(direction, func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "data")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { file.Close() })
+			if _, err := file.WriteString(contents); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, creds, server, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+				Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+				Mode:     linux.S_IFREG | 0666,
+				Ino:      53,
+				DevMinor: 1,
+				Size:     uint64(len(contents)),
+			}, moptDisableFileHandleSharing)
+			server.partialIO.Store(file)
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+			fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+			if err != nil {
+				t.Fatalf("OpenAt: %v", err)
+			}
+			defer fd.DecRef(ctx)
+			account := &testIOAccountant{}
+			ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: account})
+
+			if direction == "read" {
+				buf := make([]byte, len(contents))
+				n, err := fd.PRead(ctx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{})
+				if n != partialIOSize || !linuxerr.Equals(linuxerr.ECANCELED, err) {
+					t.Fatalf("single RPC read = (%d, %v), want (%d, ECANCELED)", n, err, partialIOSize)
+				}
+				if got, want := string(buf[:n]), contents[:partialIOSize]; got != want {
+					t.Errorf("read prefix = %q, want %q", got, want)
+				}
+				if account.reads != 1 || account.readBytes != uint64(n) {
+					t.Errorf("accounted reads = %d operations, %d bytes; want 1, %d", account.reads, account.readBytes, n)
+				}
+				return
+			}
+
+			n, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte(payload)), 0, vfs.WriteOptions{})
+			if n != partialIOSize || !linuxerr.Equals(linuxerr.ECANCELED, err) {
+				t.Fatalf("single RPC write = (%d, %v), want (%d, ECANCELED)", n, err, partialIOSize)
+			}
+			buf := make([]byte, len(contents))
+			if _, err := file.ReadAt(buf, 0); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := string(buf), payload[:partialIOSize]+contents[partialIOSize:]; got != want {
+				t.Errorf("backing content after partial write = %q, want %q", got, want)
+			}
+			if account.writes != 1 || account.writeBytes != uint64(n) {
+				t.Errorf("accounted writes = %d operations, %d bytes; want 1, %d", account.writes, account.writeBytes, n)
+			}
+		})
+	}
+}

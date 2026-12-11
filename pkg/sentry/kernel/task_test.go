@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -223,6 +224,96 @@ func (*stubCgroup2) KillSeq() uint64 { return 0 }
 func (c *stubCgroup2) CanEnter(context.Context, *Task) (func(), func(), error) {
 	c.canEnterCalled = true
 	return nil, nil, c.canEnterErr
+}
+
+type aioTestAccountant struct {
+	Cgroup2
+	read, written uint64
+}
+
+func (a *aioTestAccountant) IOAccountant() CgroupIOAccountant { return a }
+
+func (a *aioTestAccountant) AccountRead(_, _ uint32, n uint64) { a.read += n }
+
+func (a *aioTestAccountant) AccountWrite(_, _ uint32, n uint64) { a.written += n }
+
+func TestQueueAIOUsesSubmissionAccountingAfterMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		haveController bool
+	}{
+		{name: "captured source", haveController: true},
+		{name: "captured absence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := newTaskSet(NewRootPIDNamespace(nil))
+			tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root}}
+			task := &Task{taskNode: taskNode{tg: tg}, ioUsage: &usage.IO{}}
+			from, to := &aioTestAccountant{}, &aioTestAccountant{}
+			if tc.haveController {
+				task.SetCgroup2(from)
+			}
+
+			migrated := make(chan struct{})
+			task.QueueAIO(func(ctx context.Context) {
+				<-migrated
+				account := TaskIOAccountingFromContext(ctx)
+				account.AccountRead(0, 7, 37)
+				account.AccountWrite(0, 7, 19)
+			})
+			task.SetCgroup2(to)
+			close(migrated)
+			ts.aioGoroutines.Wait()
+
+			if to.read != 0 || to.written != 0 {
+				t.Errorf("destination accounting = read %d, written %d; want neither", to.read, to.written)
+			}
+			if tc.haveController && (from.read != 37 || from.written != 19) {
+				t.Errorf("source accounting = read %d, written %d; want 37, 19", from.read, from.written)
+			}
+			if r, w := task.IOUsage().BytesRead.Load(), task.IOUsage().BytesWritten.Load(); r != 37 || w != 19 {
+				t.Errorf("submitting task accounting = read %d, written %d; want 37, 19", r, w)
+			}
+		})
+	}
+}
+
+func TestQueueAIORetainsProcessIOAfterExitFold(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	tg := &ThreadGroup{
+		threadGroupNode: threadGroupNode{pidns: ts.Root},
+		ioUsage:         &usage.IO{},
+	}
+	task := &Task{taskNode: taskNode{tg: tg}, ioUsage: &usage.IO{}}
+	task.tg.pidns.owner.mu.Lock()
+	task.tg.tasks.PushBack(task)
+	task.tg.pidns.owner.mu.Unlock()
+
+	beforeFold, afterFold := make(chan struct{}), make(chan struct{})
+	task.QueueAIO(func(ctx context.Context) {
+		account := TaskIOAccountingFromContext(ctx)
+		account.AccountRead(0, 7, 31)
+		account.AccountWrite(0, 7, 17)
+		close(beforeFold)
+		<-afterFold
+		account.AccountRead(0, 7, 43)
+		account.AccountWrite(0, 7, 29)
+	})
+	<-beforeFold
+	if io := tg.IOUsage(); io.BytesRead.Load() != 31 || io.BytesWritten.Load() != 17 {
+		t.Errorf("live process totals = %d read, %d written; want 31, 17", io.BytesRead.Load(), io.BytesWritten.Load())
+	}
+
+	task.tg.pidns.owner.mu.Lock()
+	task.tg.tasks.Remove(task)
+	task.foldIOUsageLocked()
+	task.tg.pidns.owner.mu.Unlock()
+	close(afterFold)
+	ts.aioGoroutines.Wait()
+
+	if io := tg.IOUsage(); io.BytesRead.Load() != 74 || io.BytesWritten.Load() != 46 {
+		t.Errorf("process totals after exit and AIO completion = %d read, %d written; want 74, 46", io.BytesRead.Load(), io.BytesWritten.Load())
+	}
 }
 
 func TestNewTaskKilledCallerRejected(t *testing.T) {

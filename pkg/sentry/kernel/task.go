@@ -498,6 +498,14 @@ type Task struct {
 	// immutable.
 	ioUsage *usage.IO
 
+	// ioUsageMu serializes asynchronous backing charges with the exit fold.
+	ioUsageMu sync.Mutex `state:"nosave"`
+
+	// ioUsageFolded is protected by ioUsageMu.
+	//
+	// +checklocks:ioUsageMu
+	ioUsageFolded bool
+
 	// logPrefix is a string containing the task's thread ID in the root PID
 	// namespace, and is prepended to log messages emitted by Task.Infof etc.
 	logPrefix atomic.Pointer[string] `state:"nosave"`

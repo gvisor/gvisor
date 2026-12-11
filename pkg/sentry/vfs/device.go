@@ -234,7 +234,7 @@ func (vfs *VirtualFilesystem) GetAnonBlockDevMinor() (uint32, error) {
 	const maxDevMinor = (1 << 20) - 1
 	for minor < maxDevMinor {
 		if _, ok := vfs.anonBlockDevMinor[minor]; !ok {
-			vfs.anonBlockDevMinor[minor] = struct{}{}
+			vfs.anonBlockDevMinor[minor] = 1
 			vfs.anonBlockDevMinorNext = minor + 1
 			return minor, nil
 		}
@@ -243,11 +243,30 @@ func (vfs *VirtualFilesystem) GetAnonBlockDevMinor() (uint32, error) {
 	return 0, linuxerr.EMFILE
 }
 
-// PutAnonBlockDevMinor deallocates a minor device number returned by a
-// previous call to GetAnonBlockDevMinor.
+// IncAnonBlockDevMinor retains an allocated anonymous minor. The caller must
+// hold an existing owner live until this reference has been taken, and must
+// release the new reference with PutAnonBlockDevMinor.
+func (vfs *VirtualFilesystem) IncAnonBlockDevMinor(minor uint32) {
+	vfs.anonBlockDevMinorMu.Lock()
+	defer vfs.anonBlockDevMinorMu.Unlock()
+	refs := vfs.anonBlockDevMinor[minor]
+	if refs == 0 {
+		panic("retaining an unallocated anonymous device minor")
+	}
+	vfs.anonBlockDevMinor[minor] = refs + 1
+}
+
+// PutAnonBlockDevMinor releases a reference to a minor device number returned
+// by a previous call to GetAnonBlockDevMinor or retained by
+// IncAnonBlockDevMinor, letting the allocator reuse the minor after the last
+// reference is released.
 func (vfs *VirtualFilesystem) PutAnonBlockDevMinor(minor uint32) {
 	vfs.anonBlockDevMinorMu.Lock()
 	defer vfs.anonBlockDevMinorMu.Unlock()
+	if refs := vfs.anonBlockDevMinor[minor]; refs > 1 {
+		vfs.anonBlockDevMinor[minor] = refs - 1
+		return
+	}
 	delete(vfs.anonBlockDevMinor, minor)
 	if minor < vfs.anonBlockDevMinorNext {
 		vfs.anonBlockDevMinorNext = minor

@@ -38,6 +38,8 @@ const (
 	Cgroup2PIDs
 	// Cgroup2CPUSet represents the cpuset controller.
 	Cgroup2CPUSet
+	// Cgroup2IO represents the io controller.
+	Cgroup2IO
 	// Cgroup2NumControllers is the total number of cgroup v2 controllers currently supported.
 	Cgroup2NumControllers
 )
@@ -191,6 +193,24 @@ func (t *Task) Cgroup2() Cgroup2 {
 	t.cgroup2Mu.Lock()
 	defer t.cgroup2Mu.Unlock()
 	return t.cgroup2
+}
+
+// CgroupIOAccountant records completed storage transfers for accounting
+// purposes. Implementations are used to attribute completed read and write
+// transfers to the cgroup that was current when the request was submitted.
+type CgroupIOAccountant interface {
+	AccountRead(major, minor uint32, bytes uint64)
+	AccountWrite(major, minor uint32, bytes uint64)
+}
+
+// The optional IOAccountant lookup must not acquire the tree or task-membership locks, as it is called with cgroup2Mu held.
+func (t *Task) cgroupIOAccountant() CgroupIOAccountant {
+	t.cgroup2Mu.Lock()
+	defer t.cgroup2Mu.Unlock()
+	if node, ok := t.cgroup2.(interface{ IOAccountant() CgroupIOAccountant }); ok {
+		return node.IOAccountant()
+	}
+	return nil
 }
 
 // GetCgroup2NodeFromFD returns the cgroup v2 node associated with the cgroupFD.

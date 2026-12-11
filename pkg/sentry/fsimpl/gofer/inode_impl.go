@@ -79,11 +79,12 @@ func (i *inode) readHandle() handle {
 	switch it := i.impl.(type) {
 	case *lisafsInode:
 		return handle{
-			fdLisa: it.readFDLisa,
-			fd:     i.readFD.RacyLoad(),
+			storage: i,
+			fdLisa:  it.readFDLisa,
+			fd:      i.readFD.RacyLoad(),
 		}
 	case *directfsInode:
-		return handle{fd: i.readFD.RacyLoad()}
+		return handle{storage: i, fd: i.readFD.RacyLoad()}
 	case nil: // synthetic dentry
 		return noHandle
 	default:
@@ -96,11 +97,12 @@ func (i *inode) writeHandle() handle {
 	switch it := i.impl.(type) {
 	case *lisafsInode:
 		return handle{
-			fdLisa: it.writeFDLisa,
-			fd:     i.writeFD.RacyLoad(),
+			storage: i,
+			fdLisa:  it.writeFDLisa,
+			fd:      i.writeFD.RacyLoad(),
 		}
 	case *directfsInode:
-		return handle{fd: i.writeFD.RacyLoad()}
+		return handle{storage: i, fd: i.writeFD.RacyLoad()}
 	case nil: // synthetic inode
 		return noHandle
 	default:
