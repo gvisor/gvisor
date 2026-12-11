@@ -29,7 +29,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 const (
@@ -66,6 +68,10 @@ type filesystem struct {
 	kernfs.Filesystem
 
 	devMinor uint32
+
+	shmSysctlMu sync.Mutex `state:"nosave"`
+	// +checklocks:shmSysctlMu
+	shmSysctls map[*shm.Registry]*shmRmidForcedInode
 }
 
 func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linux.Statfs, error) {
@@ -129,6 +135,12 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	fs.shmSysctlMu.Lock()
+	for registry := range fs.shmSysctls {
+		registry.UnregisterSysctlCache(fs)
+	}
+	fs.shmSysctls = nil
+	fs.shmSysctlMu.Unlock()
 	fs.Filesystem.VFSFilesystem().VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 	fs.Filesystem.Release(ctx)
 }

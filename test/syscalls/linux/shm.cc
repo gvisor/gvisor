@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/futex.h>
 #include <sched.h>
 #include <stdio.h>
+#include <sys/file.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
@@ -382,6 +384,46 @@ TEST_F(ShmRmidForcedTest, NamespaceChangeDoesNotMoveOpenFileOrCreator) {
               }),
               IsPosixErrorOkAndHolds(0));
   EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+}
+
+TEST_F(ShmRmidForcedTest, InodeSurvivesOtherNamespaceLookups) {
+  const FileDescriptor original =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  struct stat before;
+  ASSERT_THAT(fstat(original.get(), &before), SyscallSucceeds());
+  ASSERT_THAT(flock(original.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+
+  ASSERT_THAT(InForkedProcess([] {
+                TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+                TEST_CHECK_NO_ERRNO(ListDir("/proc/sys/kernel", true));
+              }),
+              IsPosixErrorOkAndHolds(0));
+  DIR* dir = opendir("/proc/sys/kernel");
+  ASSERT_NE(dir, nullptr);
+  Cleanup close_dir([&] { EXPECT_THAT(closedir(dir), SyscallSucceeds()); });
+  ino_t listed = 0;
+  while (const auto* entry = readdir(dir)) {
+    if (strcmp(entry->d_name, "shm_rmid_forced") == 0) {
+      listed = entry->d_ino;
+      break;
+    }
+  }
+  EXPECT_EQ(listed, before.st_ino);
+
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+                struct stat other;
+                TEST_PCHECK(stat(kShmRmidForced, &other) == 0);
+                TEST_CHECK(other.st_ino != before.st_ino);
+              }),
+              IsPosixErrorOkAndHolds(0));
+  const FileDescriptor reopened =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  struct stat after;
+  ASSERT_THAT(fstat(reopened.get(), &after), SyscallSucceeds());
+  EXPECT_EQ(after.st_ino, before.st_ino);
+  EXPECT_THAT(flock(reopened.get(), LOCK_EX | LOCK_NB),
+              SyscallFailsWithErrno(EWOULDBLOCK));
 }
 
 TEST_F(ShmRmidForcedTest, OpenFilesDoNotKeepIPCNamespaceAlive) {
