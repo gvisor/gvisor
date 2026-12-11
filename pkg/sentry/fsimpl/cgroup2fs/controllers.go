@@ -156,7 +156,14 @@ func (c *cgroup) newController(cType kernel.Cgroup2Ctrl) controller {
 		return &cpuset{c: c, parent: cpusetParent}
 	case kernel.Cgroup2IO:
 		parentIO, _ := parent.(*ioController)
-		return &ioController{parent: parentIO, vfs: c.fs.VFSFilesystem().VirtualFilesystem()}
+		ic := &ioController{parent: parentIO, vfs: c.fs.VFSFilesystem().VirtualFilesystem()}
+		if parentIO == nil {
+			ic.scheduler = &ioScheduler{}
+		} else {
+			ic.scheduler = parentIO.scheduler
+			ic.depth = parentIO.depth + 1
+		}
+		return ic
 	default:
 		return nil
 	}

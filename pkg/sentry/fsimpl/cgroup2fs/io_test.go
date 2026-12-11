@@ -27,9 +27,9 @@ import (
 )
 
 func TestIOChargesRemainInAncestorsAfterDetach(t *testing.T) {
-	root := &ioController{}
-	child := &ioController{parent: root}
-	sibling := &ioController{parent: root}
+	root := &ioController{scheduler: &ioScheduler{}}
+	child := &ioController{parent: root, scheduler: root.scheduler, depth: 1}
+	sibling := &ioController{parent: root, scheduler: root.scheduler, depth: 1}
 	const dev = 8<<32 | 2
 	child.AccountRead(8, 2, 4096)
 	// This write started before detach and completes afterward.
@@ -63,11 +63,12 @@ func TestIOStatRetainsDeviceIdentityAcrossRestore(t *testing.T) {
 	}
 	defer devs.PutAnonBlockDevMinor(first)
 
-	root := &ioController{vfs: devs}
+	root := &ioController{vfs: devs, scheduler: &ioScheduler{}}
 	defer root.detach()
-	child := &ioController{vfs: devs, parent: root}
+	child := &ioController{vfs: devs, parent: root, scheduler: root.scheduler, depth: 1}
 	defer child.detach()
 	child.AccountRead(linux.UNNAMED_MAJOR, first, 21)
+	root.scheduler.setPolicy(child, first, ioPolicy{limits: ioLimits{wiops: 4}})
 
 	var saved bytes.Buffer
 	if _, err := state.Save(ctx, &saved, &child); err != nil {
@@ -82,8 +83,14 @@ func TestIOStatRetainsDeviceIdentityAcrossRestore(t *testing.T) {
 	defer restored.parent.detach()
 	defer restored.detach()
 
+	if !restored.parent.ControlsIO(first) || restored.policies[first].limits.wiops != 4 {
+		t.Fatal("restore lost the active limit or shared scheduler")
+	}
 	restored.AccountWrite(linux.UNNAMED_MAJOR, first, 13)
 	restored.detach()
+	if restored.parent.ControlsIO(first) {
+		t.Fatal("retired controller left a limit on the restored hierarchy")
+	}
 	if err := (&ioStat{io: restored}).Generate(ctx, &bytes.Buffer{}); !linuxerr.Equals(linuxerr.ENODEV, err) {
 		t.Errorf("retired io.stat read = %v, want ENODEV", err)
 	}
