@@ -37,6 +37,7 @@ import (
 
 // Stub layout used by the tests.
 const (
+	testTaskSize     = uint64(1 << 47)
 	testMaxUserAddr  = uint64(0x7eff00000000)
 	testStubStart    = uint64(0x7f0010000000)
 	testSysmsgStart  = testStubStart + 0x2000
@@ -379,7 +380,7 @@ func stubSyscalls() []stubSyscall {
 		{"kill_self", initCode, unix.SYS_KILL, [6]uint64{1234, testSigstop, 3, 4, 5, 6}, [][]string{stackSource}, allow},
 		{"kill_pid_one", initCode, unix.SYS_KILL, [6]uint64{1, testSigstop}, [][]string{stackSource}, allow},
 		{"exit", initCode, unix.SYS_EXIT, [6]uint64{1}, [][]string{stackSource}, allow},
-		{"munmap_above_stub", anyCode, unix.SYS_MUNMAP, [6]uint64{testROMapEnd, uint64(maximumUserAddress) - testROMapEnd}, [][]string{stackSource}, allow},
+		{"munmap_above_stub", anyCode, unix.SYS_MUNMAP, [6]uint64{testROMapEnd, testTaskSize - testROMapEnd}, [][]string{stackSource}, allow},
 		{"seccomp_syscall_rules", initCode, seccomp.SYS_SECCOMP, [6]uint64{linux.SECCOMP_SET_MODE_FILTER, linux.SECCOMP_FILTER_FLAG_NEW_LISTENER, testSyscallRules}, [][]string{stackSource}, allow},
 		{"clone_stub", initCode, unix.SYS_CLONE, [6]uint64{testCloneStub}, [][]string{stackSource}, allow},
 

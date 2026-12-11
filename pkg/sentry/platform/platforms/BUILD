@@ -38,10 +38,19 @@ exempt_go_library(
 go_test(
     name = "platforms_test",
     size = "small",
-    srcs = ["platforms_test.go"],
+    srcs = [
+        "platforms_linux_test.go",
+        "platforms_test.go",
+    ],
     embed = [":platforms"],
     deps = [
         "//pkg/sentry/platform",
         "//pkg/sentry/platform/platformdesc",
-    ],
+    ] + select_system(
+        darwin = [],
+        linux = [
+            "//pkg/seccomp",
+            "@org_golang_x_sys//unix:go_default_library",
+        ],
+    ),
 )

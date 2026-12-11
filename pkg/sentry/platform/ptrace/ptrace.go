@@ -59,11 +59,14 @@ import (
 )
 
 var (
+	// maximumUserAddress is the exclusive native host bound used for cleanup.
+	maximumUserAddress uintptr
+
 	// stubStart is the link address for our stub, and determines the
 	// maximum user address. This is valid only after a call to stubInit.
 	//
 	// We attempt to link the stub here, and adjust downward as needed.
-	stubStart uintptr = stubInitAddress
+	stubStart uintptr
 
 	// stubEnd is the first byte past the end of the stub, as with
 	// stubStart this is valid only after a call to stubInit.
@@ -258,7 +261,8 @@ func New() (*PTrace, error) {
 func NewWithOptions(opts platform.Options) (*PTrace, error) {
 	mbCh := hostmm.Probe(false)
 	stubInitialized.Do(func() {
-		// Initialize the stub.
+		maximumUserAddress = linux.TaskSize()
+		stubStart = maximumUserAddress
 		stubInit()
 		opts.StartupTimer.Reached("ptrace stub initialized")
 

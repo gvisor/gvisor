@@ -75,11 +75,8 @@ import (
 )
 
 var (
-	// stubStart is the link address for our stub, and determines the
-	// maximum user address. This is valid only after a call to stubInit.
-	//
-	// We attempt to link the stub here, and adjust downward as needed.
-	stubStart uintptr = stubInitAddress
+	// stubStart is the link address chosen by stubInit.
+	stubStart uintptr
 
 	stubInitProcess uintptr
 
@@ -316,6 +313,10 @@ func New(opts platform.Options) (*Systrap, error) {
 
 	var stubErr error
 	stubInitialized.Do(func() {
+		maximumUserAddress = linux.TaskSize()
+		maxRandomOffsetOfStubAddress = (maximumUserAddress >> 7) &^ (uintptr(hostarch.PageSize) - 1)
+		maxStubUserAddress = maximumUserAddress - maxRandomOffsetOfStubAddress
+
 		// Configure address space parameters for the current host's
 		// VA width. Must be called before any Context64 is created.
 		configureSystrapAddressSpace()
