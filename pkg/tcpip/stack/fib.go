@@ -693,3 +693,53 @@ func (s *Stack) lookupRouteRLocked(flow RouteFlow, outputNIC tcpip.NICID, src, d
 	}
 	return tcpip.Route{}, &tcpip.ErrNetworkUnreachable{}
 }
+
+// ReversePathMode selects how ReversePathValid compares the interface.
+type ReversePathMode int
+
+const (
+	// ReversePathStrict needs the best route to the source address to leave
+	// through the interface that received the packet.
+	ReversePathStrict ReversePathMode = iota
+	// ReversePathLoose needs any route to the source address.
+	ReversePathLoose
+)
+
+// ReversePathValid reports whether a packet that arrived on inNIC with the
+// source address src and the destination address dst has a valid source, as
+// the xt_rpfilter match and fib_validate_source() of Linux decide it. It looks
+// up the route to src with the rules and the mark. It fails when no route
+// matches, when a reject route or rule matches, or, in the strict mode, when
+// the route leaves through another interface. A source address of the host is
+// valid only when acceptLocal is set. A link-local IPv6 source is valid only
+// for its own interface.
+func (s *Stack) ReversePathValid(inNIC tcpip.NICID, src, dst netip.Addr, mark uint32, proto tcpip.NetworkProtocolNumber, mode ReversePathMode, acceptLocal bool) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, n := range s.nics {
+		if n.Enabled() && n.hasAddress(proto, src) {
+			return acceptLocal
+		}
+	}
+	s.routeMu.RLock()
+	defer s.routeMu.RUnlock()
+
+	// The flow is the reply: it goes to the source and leaves from the
+	// destination, as it enters through the loopback device.
+	var from netip.Addr
+	if !header.IsV4MulticastAddress(dst) && !header.IsV6MulticastAddress(dst) && dst != header.IPv4Broadcast {
+		from = dst
+	}
+	l := newRouteLookup(RouteFlow{Mark: mark}, 0, from, src, proto)
+	linkLocal := header.IsV6LinkLocalUnicastAddress(src)
+	for route := range s.fibRoutes(&l) {
+		if nic, ok := s.nics[route.NIC]; !ok || !nic.Enabled() { // +checklocksforce: the loop body runs with s.mu held
+			continue
+		}
+		if linkLocal && route.NIC != inNIC {
+			continue
+		}
+		return mode == ReversePathLoose || route.NIC == inNIC
+	}
+	return false
+}

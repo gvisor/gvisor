@@ -99,6 +99,13 @@ type Stack struct {
 
 	fib fibState
 
+	// +checklocks:mu
+	ipv4AllDevices ipv4DeviceConfig
+	// +checklocks:mu
+	ipv4DefaultDevice ipv4DeviceConfig
+
+	reversePathConfigured atomicbitops.Bool
+
 	mu stackRWMutex `state:"nosave"`
 	// +checklocks:mu
 	nics map[tcpip.NICID]*nic `state:"nosave"`
@@ -1147,6 +1154,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 			return err
 		}
 	}
+	n.ipv4Device = s.ipv4DefaultDevice
 	s.nics[id] = n
 	s.nicsChanged()
 	if n.kind == "tun" {
