@@ -43,6 +43,7 @@
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/syscalls/linux/socket_inet_loopback_test_params.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
@@ -2867,6 +2868,13 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
 
 TEST(TcpListenerTest, ReusePortRequiresSameSocketOwner) {
   SKIP_IF(geteuid() != 0);
+  // Hostinet creates both sockets with the host credentials of the sentry,
+  // so a guest credential change cannot reach the owner check.
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  constexpr uid_t kNobody = 65534;
+  SKIP_IF(
+      !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", kNobody)));
   FileDescriptor listener =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
   const TestAddress loopback = V4Loopback().WithPort(0);
@@ -2883,7 +2891,7 @@ TEST(TcpListenerTest, ReusePortRequiresSameSocketOwner) {
   ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
               SyscallSucceeds());
 
-  ASSERT_THAT(seteuid(65534), SyscallSucceeds());
+  ASSERT_THAT(seteuid(kNobody), SyscallSucceeds());
   auto created = Socket(AF_INET, SOCK_STREAM, 0);
   ASSERT_THAT(seteuid(0), SyscallSucceeds());
   FileDescriptor second = ASSERT_NO_ERRNO_AND_VALUE(std::move(created));
