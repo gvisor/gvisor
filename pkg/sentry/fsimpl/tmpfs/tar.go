@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -369,7 +370,7 @@ func (cb *tarDefaultReaderCallbacks) regularFileRead(ctx context.Context, hdr *t
 	}
 	rf.inode.mu.Lock()
 	defer rf.inode.mu.Unlock()
-	rw := getRegularFileReadWriter(rf, 0, 0)
+	rw := getRegularFileReadWriter(rf, 0, pgalloc.MemoryCgroupCharge{})
 	defer putRegularFileReadWriter(rw)
 
 	var fileOff uint64
@@ -644,7 +645,7 @@ func (cb *tarDefaultWriterCallbacks) writeRegularFile(ctx context.Context, rf *r
 	}
 	// regularFileReadWriter.ReadToBlocks() does not lock inode.mu, so it can
 	// run while inode.mu is held.
-	rw := getRegularFileReadWriter(rf, 0, 0)
+	rw := getRegularFileReadWriter(rf, 0, pgalloc.MemoryCgroupCharge{})
 	defer putRegularFileReadWriter(rw)
 	if _, err := io.Copy(tw, safemem.ToIOReader{Reader: rw}); err != nil {
 		return fmt.Errorf("failed to write file content to tar: %w", err)

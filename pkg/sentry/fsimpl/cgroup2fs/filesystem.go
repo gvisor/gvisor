@@ -207,19 +207,24 @@ func CgroupFromDentry(d *vfs.Dentry) (kernel.Cgroup2, bool) {
 // NewFilesystem creates and registers the cgroup2fs singleton. It should be called early
 // during boot before the first task is created.
 func NewFilesystem(ctx context.Context, k *kernel.Kernel, vfsObj *vfs.VirtualFilesystem) (*vfs.Filesystem, error) {
+	memoryID, err := k.CgroupRegistry().NextCgroupID()
+	if err != nil {
+		return nil, err
+	}
 	devMinor, err := vfsObj.GetAnonBlockDevMinor()
 	if err != nil {
 		return nil, err
 	}
 
 	fs := &filesystem{
+		kernel:    k,
 		rootCreds: auth.NewRootCredentials(k.RootUserNamespace()),
 		devMinor:  devMinor,
 	}
 	fs.VFSFilesystem().Init(vfsObj, &FilesystemType{}, fs)
 
 	rootMode := linux.FileMode(0755) | linux.ModeDirectory
-	rootInode := fs.newRootInode(ctx, rootMode)
+	rootInode := fs.newRootInode(ctx, rootMode, memoryID)
 
 	rootD := &kernfs.Dentry{}
 	rootD.InitRoot(&fs.Filesystem, rootInode)
@@ -233,8 +238,10 @@ func NewFilesystem(ctx context.Context, k *kernel.Kernel, vfsObj *vfs.VirtualFil
 // +stateify savable
 type filesystem struct {
 	kernfs.Filesystem
-	rootCreds *auth.Credentials
-	devMinor  uint32
+	kernel         *kernel.Kernel
+	rootCreds      *auth.Credentials
+	devMinor       uint32
+	memoryEnforcer memoryEnforcer `state:"nosave"`
 
 	root *kernfs.Dentry
 
@@ -246,8 +253,8 @@ type filesystem struct {
 	// cgroup namespace.
 	nsDelegate atomicbitops.Bool
 
-	// nextMemCgroupID is used to allocate unique IDs to memory controllers.
-	nextMemCgroupID atomicbitops.Uint32
+	// +checklocks:treeMu
+	memoryGeneration uint64
 
 	// treeMu protects controller hierarchy enablement traversals, and tracking of owned controllers.
 	treeMu treeRWMutex `state:"nosave"`
@@ -262,8 +269,14 @@ func (fs *filesystem) EverMounted() bool {
 	return fs.mounted.Load() != 0
 }
 
+// Shutdown implements kernel.Cgroup2FS.Shutdown.
+func (fs *filesystem) Shutdown() {
+	fs.pauseMemoryEnforcer()
+}
+
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	fs.Shutdown()
 	if fs.root != nil {
 		fs.root.DecRef(ctx)
 		fs.root = nil
@@ -339,13 +352,14 @@ func (fs *filesystem) FindCgroup(ctx context.Context, path string) (kernel.Cgrou
 	return cg, nil
 }
 
-func (fs *filesystem) newRootInode(ctx context.Context, mode linux.FileMode) kernfs.Inode {
+func (fs *filesystem) newRootInode(ctx context.Context, mode linux.FileMode, memoryID uint32) kernfs.Inode {
 	c := &cgroup{
 		fs:       fs,
 		tasks:    make(map[*kernel.Task]struct{}),
 		path:     "/",
 		parent:   nil,
 		children: make(map[*cgroup]struct{}),
+		memoryID: memoryID,
 	}
 	c.InodeAttrs.Init(ctx, fs.rootCreds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), mode)
 	c.OrderedChildren.Init(kernfs.OrderedChildrenOptions{Writable: true})
@@ -362,7 +376,7 @@ func (fs *filesystem) newRootInode(ctx context.Context, mode linux.FileMode) ker
 }
 
 // +checklocks:fs.treeMu
-func (fs *filesystem) newCgroupLocked(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, path string, parent *cgroup) kernfs.Inode {
+func (fs *filesystem) newCgroupLocked(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, path string, parent *cgroup, memoryID uint32) kernfs.Inode {
 	c := &cgroup{
 		fs:       fs,
 		tasks:    make(map[*kernel.Task]struct{}),
@@ -370,6 +384,7 @@ func (fs *filesystem) newCgroupLocked(ctx context.Context, creds *auth.Credentia
 		parent:   parent,
 		children: make(map[*cgroup]struct{}),
 		level:    parent.level + 1,
+		memoryID: memoryID,
 	}
 	c.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), mode)
 	c.OrderedChildren.Init(kernfs.OrderedChildrenOptions{Writable: true})
@@ -398,12 +413,4 @@ func (*implStatFS) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, error
 // StatFSAt implements vfs.FilesystemImpl.StatFSAt.
 func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linux.Statfs, error) {
 	return vfs.GenericStatFS(linux.CGROUP2_SUPER_MAGIC), nil
-}
-
-func (fs *filesystem) nextMemoryID() uint32 {
-	id := fs.nextMemCgroupID.Add(1)
-	if id == 0 {
-		id = fs.nextMemCgroupID.Add(1)
-	}
-	return id
 }

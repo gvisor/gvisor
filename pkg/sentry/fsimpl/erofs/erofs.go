@@ -194,7 +194,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	cu.Add(func() { fs.vfsfs.DecRef(ctx) })
 	imageCu.Release()
 
-	fs.zeroPage, err = fs.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	fs.zeroPage, err = fs.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, Charge: pgalloc.MemoryCgroupChargeFromContext(ctx)})
 	if err != nil {
 		return nil, nil, err
 	}

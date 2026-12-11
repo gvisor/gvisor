@@ -1003,7 +1003,12 @@ type inode struct {
 	mapsMu sync.Mutex `state:"nosave"`
 
 	// If this inode represents a regular file, mappings tracks mappings of
-	// the file into memmap.MappingSpaces. mappings is protected by mapsMu.
+	// the file into memmap.MappingSpaces. Writers of mappings hold both
+	// mapsMu and dataMu; readers may hold either mapsMu or dataMu.
+	// Translate cannot acquire mapsMu because invalidation takes a
+	// mapping space's active locks while holding mapsMu, so acquiring
+	// mapsMu in Translate would risk a lock-order inversion and deadlock.
+	// Translate therefore relies on dataMu instead.
 	mappings memmap.MappingSet
 
 	//	- If this i represents a regular file or directory, readFD (if not

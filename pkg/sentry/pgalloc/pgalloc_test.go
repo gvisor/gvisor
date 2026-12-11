@@ -20,8 +20,11 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 // existingSegment represents a range of pages in a test MemoryFile that is not
@@ -731,4 +734,68 @@ func TestZeroDiskBackedPanicsOnNonzeroUnwritablePage(t *testing.T) {
 		}
 	}()
 	zeroDiskBacked(fd, 0, m)
+}
+
+func TestReparentMemoryChargesIncludesLateCommitAndInstall(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("retired-memory-charge", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "retired-memory-charge")
+	f, err := NewMemoryFile(file, MemoryFileOpts{})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	defer f.Destroy()
+
+	const oldID, ancestorID = 41, 42
+	page := uint64(hostarch.PageSize)
+	taskID := atomicbitops.FromUint32(oldID)
+	charge := MemoryCgroupCharge{taskID: &taskID}
+	alloc := func() memmap.FileRange {
+		t.Helper()
+		fr, err := f.Allocate(page, AllocOpts{Kind: usage.Anonymous, Charge: charge, Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fr
+	}
+	populate := func(fr memmap.FileRange) {
+		t.Helper()
+		if _, err := file.WriteAt([]byte{1}, int64(fr.Start)); err != nil {
+			t.Fatalf("populate range %v: %v", fr, err)
+		}
+	}
+	checkCharges := func(stage string, wantOld, wantAncestor uint64) {
+		t.Helper()
+		ids := map[uint32]CgroupMemoryStats{oldID: {}, ancestorID: {}}
+		if _, err := f.CgroupUsage(ids); err != nil {
+			t.Fatalf("%s: scan memory charges: %v", stage, err)
+		}
+		if old, ancestor := ids[oldID].Anonymous, ids[ancestorID].Anonymous; old != wantOld || ancestor != wantAncestor {
+			t.Fatalf("%s: retired charge = %d, ancestor = %d; want %d, %d", stage, old, ancestor, wantOld, wantAncestor)
+		}
+	}
+	known := alloc()
+	defer f.DecRef(known)
+	populate(known)
+	checkCharges("initial residency", page, 0)
+
+	uncommitted := alloc()
+	defer f.DecRef(uncommitted)
+	taskID.Store(ancestorID)
+	f.ReparentCgroupCharges(oldID, ancestorID)
+	checkCharges("reparent resident range", 0, page)
+
+	populate(uncommitted)
+	checkCharges("commit range allocated before reparenting", 0, 2*page)
+
+	installed := alloc()
+	defer f.DecRef(installed)
+	populate(installed)
+	checkCharges("install a new range after reparenting", 0, 3*page)
 }

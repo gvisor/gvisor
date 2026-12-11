@@ -275,8 +275,8 @@ func (kcov *Kcov) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) erro
 	if kcov.mappable == nil {
 		// Set up the kcov area.
 		opts := pgalloc.AllocOpts{
-			Kind:    usage.Anonymous,
-			MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx),
+			Kind:   usage.Anonymous,
+			Charge: pgalloc.MemoryCgroupChargeFromContext(ctx),
 		}
 		fr, err := kcov.mf.Allocate(kcov.size*8, opts)
 		if err != nil {

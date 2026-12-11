@@ -176,6 +176,7 @@ go_library(
         "apfl_mutex.go",
         "apfs_mutex.go",
         "apl_unloaded_set.go",
+        "cgroup_usage.go",
         "context.go",
         "debug.go",
         "evictable_range.go",
@@ -233,11 +234,13 @@ go_test(
     ],
     embed = [":pgalloc"],
     deps = [
+        "//pkg/atomicbitops",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/memutil",
         "//pkg/sentry/memmap",
         "//pkg/sentry/state/stateio",
+        "//pkg/sentry/usage",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
