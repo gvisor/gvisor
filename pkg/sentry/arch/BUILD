@@ -51,11 +51,13 @@ proto_library(
 )
 
 go_test(
-    name = "arch_arm64_test",
+    name = "arch_test",
     size = "small",
-    srcs = ["arch_arm64_test.go"],
+    srcs = [
+        "arch_arm64_test.go",
+        "arch_test.go",
+    ],
     embed = [":arch"],
-    target_compatible_with = ["@platforms//cpu:aarch64"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/hostarch",
