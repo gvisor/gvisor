@@ -1126,6 +1126,14 @@ syscall_test(
 )
 
 syscall_test(
+    tags = [
+        "local",
+        "notap",
+    ],
+    test = "//test/syscalls/linux:socket_netlink_ipset_test",
+)
+
+syscall_test(
     add_hostinet = True,
     test = "//test/syscalls/linux:socket_netlink_uevent_test",
 )

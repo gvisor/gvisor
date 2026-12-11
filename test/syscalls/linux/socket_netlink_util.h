@@ -89,9 +89,9 @@ void InitNetlinkHdr(struct nlmsghdr* hdr, uint32_t msg_len, uint16_t msg_type,
 // Helper function to initialize a netlink attribute.
 void InitNetlinkAttr(struct nlattr* attr, int payload_size, uint16_t attr_type);
 
-// Helper function to find a netlink attribute in a message.
+// Finds the exact attribute type, including any NLA_F_* flag bits.
 const struct nfattr* FindNfAttr(const struct nlmsghdr* hdr,
-                                const struct nfgenmsg* msg, int16_t attr);
+                                const struct nfgenmsg* msg, uint16_t attr);
 
 // Helper function to parse a raw buffer of netlink attributes.
 // Returns a vector of pointers to the found attributes.
