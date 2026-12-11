@@ -124,8 +124,8 @@ func (n *node) holdLoopbackCopy(t *testing.T) {
 		t.Fatalf("FindRoute(local): %v", err)
 	}
 	t.Cleanup(r.Release)
-	if got := n.s.CheckLocalAddress(nodeLoID, ipv4.ProtocolNumber, nodeEthAddr); got != nodeLoID {
-		t.Fatalf("CheckLocalAddress(lo, %s) = %d, want %d: the loopback NIC has no copy", nodeEthAddr, got, nodeLoID)
+	if got := r.OutgoingNIC(); got != nodeLoID {
+		t.Fatalf("local route to %s uses NIC %d, want loopback NIC %d", nodeEthAddr, got, nodeLoID)
 	}
 }
 
@@ -269,18 +269,13 @@ func TestPinnedRouteDoesNotLeaveThroughAnotherNICWithoutForwarding(t *testing.T)
 }
 
 func TestLoopbackCopyDoesNotKeepDisabledNICAddressLocal(t *testing.T) {
-	n := newNode(t, false, false)
+	n := newNode(t, false, true)
 	n.holdLoopbackCopy(t)
+	n.s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(nodeEthAddr), NIC: nodeEth1ID})
 	if err := n.s.DisableNIC(nodeEthID); err != nil {
 		t.Fatalf("DisableNIC: %v", err)
 	}
 
-	drops := n.s.Stats().IP.InvalidDestinationAddressesReceived
-	before := drops.Value()
-	injectSyn(n.bridge, nodePodAddr, nodeEthAddr, 40000)
-	if got := drops.Value() - before; got != 1 {
-		t.Errorf("SYNs rejected as non-local = %d, want 1", got)
-	}
 	for _, forwarding := range []bool{false, true} {
 		if err := n.s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, forwarding); err != nil {
 			t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
@@ -289,6 +284,24 @@ func TestLoopbackCopyDoesNotKeepDisabledNICAddressLocal(t *testing.T) {
 			t.Errorf("forwarding=%t: route through NIC %d borrowed %s without a live owner", forwarding, r.OutgoingNIC(), nodeEthAddr)
 			r.Release()
 		}
+		drops := n.s.Stats().IP.InvalidDestinationAddressesReceived
+		before := drops.Value()
+		injectSyn(n.bridge, nodePodAddr, nodeEthAddr, 40000)
+		if !forwarding {
+			if got := drops.Value() - before; got != 1 {
+				t.Errorf("SYNs rejected as non-local = %d, want 1", got)
+			}
+			continue
+		}
+		pkt := n.eth1.Read()
+		if pkt == nil {
+			t.Fatal("no forwarded SYN on eth1")
+		}
+		h := header.IPv4(pkt.NetworkHeader().Slice())
+		if h.SourceAddress() != nodePodAddr || h.DestinationAddress() != nodeEthAddr || h.TTL() != 63 {
+			t.Errorf("forwarded packet = %s -> %s, TTL %d, want %s -> %s, TTL 63", h.SourceAddress(), h.DestinationAddress(), h.TTL(), nodePodAddr, nodeEthAddr)
+		}
+		pkt.DecRef()
 	}
 }
 
