@@ -69,8 +69,10 @@ type nic struct {
 
 	// The network endpoints themselves may be modified by calling the interface's
 	// methods, but the map reference and entries must be constant.
-	networkEndpoints          map[tcpip.NetworkProtocolNumber]NetworkEndpoint `state:"wait"`
-	linkAddrResolvers         map[tcpip.NetworkProtocolNumber]*linkResolver
+	networkEndpoints  map[tcpip.NetworkProtocolNumber]NetworkEndpoint `state:"wait"`
+	linkAddrResolvers map[tcpip.NetworkProtocolNumber]*linkResolver
+	// ipv4Device is protected by Stack.mu.
+	ipv4Device                ipv4DeviceConfig
 	duplicateAddressDetectors map[tcpip.NetworkProtocolNumber]DuplicateAddressDetector
 
 	// disabledNetworkProtocols indicates network protocols disabled on
