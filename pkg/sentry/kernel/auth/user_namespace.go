@@ -38,7 +38,7 @@ type UserNamespace struct {
 	owner KUID
 
 	// Keys is the set of keys in this namespace.
-	Keys KeySet
+	Keys *KeySet
 
 	// maxUserNamespaces is this namespace's /proc/sys/user/max_user_namespaces:
 	// the most descendant user namespaces that may be charged to it.
@@ -95,7 +95,7 @@ type UserNamespace struct {
 // by this function, the returned value must be reused to refer to the same
 // namespace.
 func NewRootUserNamespace() *UserNamespace {
-	var ns UserNamespace
+	ns := UserNamespace{Keys: &KeySet{}}
 	ns.setgroupsAllowed = true
 	ns.maxUserNamespaces.Store(defaultMaxUserNamespaces)
 	// """
@@ -143,8 +143,9 @@ func (ns *UserNamespace) Type() string {
 }
 
 // Destroy implements vfs.Namespace.Destroy.
-// Releases ns's charge on its ancestors.
+// Releases ns's shared session refs and ns's ancestor namespace charge.
 func (ns *UserNamespace) Destroy(ctx context.Context) {
+	ns.Keys.destroy()
 	uncharge(ns.parent, nil)
 }
 
@@ -260,6 +261,7 @@ func (c *Credentials) NewChildUserNamespace() (*UserNamespace, error) {
 		parentHadSetfcap:  c.HasSelfCapability(linux.CAP_SETFCAP),
 		setgroupsAllowed:  parentSetgroupsAllowed,
 		maxUserNamespaces: atomicbitops.FromInt32(defaultMaxUserNamespaces),
+		Keys:              &KeySet{},
 		// "When a user namespace is created, it starts without a mapping of
 		// user IDs (group IDs) to the parent user namespace." -
 		// user_namespaces(7)

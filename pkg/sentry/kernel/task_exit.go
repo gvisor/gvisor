@@ -363,6 +363,7 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	landlockDom := t.LandlockDomain()
 	childPIDNS := t.childPIDNamespace
 	t.childPIDNamespace = nil
+	t.dropSessionKeyringLocked()
 	t.mu.Unlock()
 	mntns.DecRef(t)
 	utsns.DecRef(t)
