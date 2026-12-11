@@ -295,6 +295,10 @@ func (app *runApp) execute(t *Task) taskRunState {
 		return (*runApp)(nil)
 
 	case platform.ErrContextSignal:
+		if fault.Resolved {
+			faultCounter.Increment()
+			return (*runApp)(nil)
+		}
 		// Looks like a signal has been delivered to us. If it's a synchronous
 		// signal (SEGV, SIGBUS, etc.), it should be sent to the application
 		// thread that received it.

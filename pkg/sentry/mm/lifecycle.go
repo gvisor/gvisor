@@ -350,7 +350,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		mm2.invalidateLocked(invArgs.ar, invArgs.opts.InvalidatePrivate, true)
 	}
 	mm2.capturedInvalidations = nil
-	if source, ok := mm.as.(forkTranslationSource); ok {
+	if source, ok := mm.as.(forkTranslationSpace); ok {
 		if err := mm2.inheritForkTranslationsLocked(ctx, source); err != nil {
 			mm2.unmapASLocked(mm2.applicationAddrRange())
 			droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
@@ -365,13 +365,16 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	return mm2, nil
 }
 
-// forkTranslationSource is the optional ring0 capability of a platform
-// address space to enumerate its fork translations. VisitForkTranslations
-// visits only actual valid or parked ranges, invokes its callback
-// synchronously under the parent address-space lock, and does not retain
-// the callback; the callback must not reenter the source.
-type forkTranslationSource interface {
+// forkTranslationSpace is the optional ring0 capability of a platform
+// address space to enumerate its fork translations and map child fork
+// translations. VisitForkTranslations visits only actual valid or parked
+// ranges, visits are disjoint, invokes its callback synchronously under
+// the parent address-space lock, and does not retain the callback; the
+// callback must not reenter the source. MapForkTranslation requires a
+// disjoint range on an unpublished child.
+type forkTranslationSpace interface {
 	VisitForkTranslations(hostarch.AddrRange, func(hostarch.AddrRange) error) error
+	MapForkTranslation(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType) error
 }
 
 // inheritForkTranslationsLocked installs child translations for ranges that
@@ -379,7 +382,7 @@ type forkTranslationSource interface {
 // the caller holds both parent and child activeMu exclusively.
 //
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) inheritForkTranslationsLocked(ctx context.Context, source forkTranslationSource) error {
+func (mm *MemoryManager) inheritForkTranslationsLocked(ctx context.Context, source forkTranslationSpace) error {
 	first := mm.pmas.FirstSegment()
 	if !first.Ok() {
 		return nil
@@ -394,8 +397,15 @@ func (mm *MemoryManager) inheritForkTranslationsLocked(ctx context.Context, sour
 //
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) installForkTranslationsLocked(ctx context.Context, present hostarch.AddrRange) error {
+	child := mm.as.(forkTranslationSpace)
 	for pseg := mm.pmas.LowerBoundSegment(present.Start); pseg.Ok() && pseg.Start() < present.End; pseg = pseg.NextSegment() {
-		if err := mm.installForkTranslationLocked(pseg, pseg.Range().Intersect(present)); err != nil {
+		pma := pseg.ValuePtr()
+		perms := pma.effectivePerms
+		if pma.needCOW {
+			perms.Write = false
+		}
+		ar := pseg.Range().Intersect(present)
+		if err := child.MapForkTranslation(ar.Start, pma.file, pseg.fileRangeOf(ar), perms); err != nil {
 			return err
 		}
 		if ctx.Killed() {
@@ -403,27 +413,6 @@ func (mm *MemoryManager) installForkTranslationsLocked(ctx context.Context, pres
 		}
 	}
 	return nil
-}
-
-// installForkTranslationLocked installs a child translation for ar from
-// pseg.
-//
-// +checklocks:mm.activeMu
-func (mm *MemoryManager) installForkTranslationLocked(pseg pmaIterator, ar hostarch.AddrRange) error {
-	pma := pseg.ValuePtr()
-	perms := pma.effectivePerms
-	if pma.needCOW {
-		perms.Write = false
-	}
-	if perms.Any() {
-		return mm.as.MapFile(ar.Start, pma.file, pseg.fileRangeOf(ar), perms, false)
-	}
-	// A temporary readable entry is safe in the unpublished child, and is
-	// needed to create an entry that can then be parked as NoAccess.
-	if err := mm.as.MapFile(ar.Start, pma.file, pseg.fileRangeOf(ar), hostarch.Read, false); err != nil {
-		return err
-	}
-	return mm.protectASLocked(ar, hostarch.NoAccess)
 }
 
 // forkCopyPMALocked copies the contents of the private pma represented by

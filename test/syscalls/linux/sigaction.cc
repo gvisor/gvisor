@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fcntl.h>
 #include <setjmp.h>  // IWYU pragma: keep
 #include <signal.h>
 #include <sys/mman.h>
@@ -30,6 +31,7 @@
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -263,6 +265,30 @@ TEST(SigactionTest, SigbusContextReportsTrapnoWithoutPresent) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+TEST(SigactionTest, ColdFetchBeyondFileEOFReportsSigbus) {
+  // As before hardware fault reporting, KVM and SlimVM can install the
+  // readable translation without reading the backing page.
+  const auto platform = GvisorPlatform();
+  SKIP_IF(platform == Platform::kKVM || platform == Platform::kSlimVM);
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const auto rest = [&file] {
+    int fd = open(file.path().c_str(), O_RDONLY);
+    TEST_PCHECK(fd >= 0);
+    void* addr = mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, fd, 0);
+    TEST_PCHECK(addr != MAP_FAILED);
+    const FaultContext fetch = ObserveFaultContext(addr, FaultAccess::kExecute);
+    TEST_CHECK(fetch.signo == SIGBUS);
+    TEST_CHECK(fetch.code == BUS_ADRERR);
+    TEST_CHECK(fetch.addr == addr);
+    TEST_CHECK(fetch.trapno == kX86TrapPageFault);
+    TEST_CHECK(fetch.err == (kPFUser | kPFInstr));
+    TEST_CHECK(fetch.cr2 == reinterpret_cast<greg_t>(addr));
+    TEST_PCHECK(munmap(addr, kPageSize) == 0);
+    TEST_PCHECK(close(fd) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
 TEST(SigactionTest, FaultTrapRetainedAcrossNonFaultSignals) {
   const auto rest = [] {
     // Establish a known retained trap number/error with a fault whose PTE
@@ -375,7 +401,9 @@ TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(mapping != MAP_FAILED);
     auto* pages = static_cast<char*>(mapping) + kPageSize;
-    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
+    TEST_PCHECK(mprotect(pages, kPageSize, PROT_READ | PROT_WRITE) == 0);
+    TEST_PCHECK(mprotect(pages + 2 * kPageSize, kPageSize,
+                         PROT_READ | PROT_WRITE) == 0);
     *static_cast<volatile char*>(pages) = 1;
     *static_cast<volatile char*>(pages + 2 * kPageSize) = 1;
     TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ) == 0);
@@ -410,7 +438,9 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(mapping != MAP_FAILED);
     auto* pages = static_cast<char*>(mapping) + kPageSize;
-    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
+    TEST_PCHECK(mprotect(pages, kPageSize, PROT_READ | PROT_WRITE) == 0);
+    TEST_PCHECK(mprotect(pages + 2 * kPageSize, kPageSize,
+                         PROT_READ | PROT_WRITE) == 0);
     constexpr char kWarmByte = 0x11;
     constexpr char kParkedByte = 0x22;
     *static_cast<volatile char*>(pages) = kWarmByte;
@@ -962,7 +992,9 @@ TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(mapping != MAP_FAILED);
     auto* pages = static_cast<char*>(mapping) + kPageSize;
-    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
+    TEST_PCHECK(mprotect(pages, kPageSize, PROT_READ | PROT_WRITE) == 0);
+    TEST_PCHECK(mprotect(pages + 2 * kPageSize, kPageSize,
+                         PROT_READ | PROT_WRITE) == 0);
     *static_cast<volatile char*>(pages) = 1;
     *static_cast<volatile char*>(pages + 2 * kPageSize) = 1;
     TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ) == 0);
@@ -999,7 +1031,9 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(mapping != MAP_FAILED);
     auto* pages = static_cast<char*>(mapping) + kPageSize;
-    TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
+    TEST_PCHECK(mprotect(pages, kPageSize, PROT_READ | PROT_WRITE) == 0);
+    TEST_PCHECK(mprotect(pages + 2 * kPageSize, kPageSize,
+                         PROT_READ | PROT_WRITE) == 0);
     *static_cast<volatile unsigned char*>(pages) = 0x5a;
     *static_cast<volatile unsigned char*>(pages + 2 * kPageSize) = 0xa5;
     TEST_PCHECK(mprotect(pages + 2 * kPageSize, kPageSize, PROT_NONE) == 0);

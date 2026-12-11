@@ -72,6 +72,84 @@ func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
 	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
 }
 
+type faultMappingAddressSpace struct {
+	platform.AddressSpace
+	mapped []hostarch.AddrRange
+	perms  hostarch.AccessType
+}
+
+func (as *faultMappingAddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	if err := as.AddressSpace.MapFile(addr, f, fr, at, precommit); err != nil {
+		return err
+	}
+	ar, _ := addr.ToRange(fr.Length())
+	as.mapped = append(as.mapped, ar)
+	as.perms = at
+	return nil
+}
+
+func TestAnonymousFirstTouchMapsWritableRange(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		length uint64
+		fault  bool
+	}{
+		{
+			name:   "eager",
+			length: 3 * pageSize,
+		},
+		{
+			name:   "on fault",
+			length: 3 * pageSize,
+			fault:  true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			as := &faultMappingAddressSpace{AddressSpace: mm.as}
+			mm.as = as
+			defer mm.DecUsers(ctx)
+
+			perms := hostarch.ReadWrite
+			if test.fault {
+				// Keep the data pages in one huge-page allocation window.
+				mm.layout.BottomUpBase = mm.layout.BottomUpBase.MustHugeRoundUp()
+				perms = hostarch.NoAccess
+			}
+
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:   test.length,
+				Private:  true,
+				Perms:    perms,
+				MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatalf("MMap got err %v want nil", err)
+			}
+
+			if test.fault {
+				if err := mm.MProtect(addr, test.length, hostarch.ReadWrite, false); err != nil {
+					t.Fatalf("MProtect: %v", err)
+				}
+				if len(as.mapped) != 0 {
+					t.Fatalf("address space mapped before the first fault: %v", as.mapped)
+				}
+				if err := mm.HandleUserFault(ctx, addr, hostarch.Write, 0); err != nil {
+					t.Fatalf("HandleUserFault got err %v want nil", err)
+				}
+			}
+
+			if secondPage := addr + pageSizeAddr; len(as.mapped) != 1 || !as.mapped[0].Contains(secondPage) {
+				t.Errorf("mapped range %v does not contain %#x", as.mapped, secondPage)
+			}
+			if !as.perms.SupersetOf(hostarch.ReadWrite) {
+				t.Errorf("mapped permissions = %v, want writable batch", as.perms)
+			}
+		})
+	}
+}
+
 // +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) realUsageAS() uint64 {
 	mm.mappingMu.RLock()
@@ -670,6 +748,94 @@ func pmaAt(t *testing.T, mm *MemoryManager, addr hostarch.Addr) (uint64, bool) {
 		End:   addr + pageSizeAddr,
 	})
 	return fr.Start, pseg.ValuePtr().needCOW
+}
+
+type forkRecordingPlatform struct {
+	platform.Platform
+}
+
+func (p *forkRecordingPlatform) NewAddressSpace(opts platform.AddressSpaceOptions) (platform.AddressSpace, error) {
+	as, err := p.Platform.NewAddressSpace(opts)
+	if err != nil {
+		return nil, err
+	}
+	return &forkRecordingAddressSpace{faultMappingAddressSpace: faultMappingAddressSpace{AddressSpace: as}}, nil
+}
+
+type forkRecordingAddressSpace struct {
+	faultMappingAddressSpace
+}
+
+func (as *forkRecordingAddressSpace) MapForkTranslation(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType) error {
+	return as.MapFile(addr, f, fr, at, false)
+}
+
+func (as *forkRecordingAddressSpace) VisitForkTranslations(ar hostarch.AddrRange, visit func(hostarch.AddrRange) error) error {
+	for _, mapped := range as.mapped {
+		intersection := ar.Intersect(mapped)
+		if intersection.Length() == 0 {
+			continue
+		}
+		if err := visit(intersection); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestForkDoesNotInstallUnmappedPrivatePMA(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	mm.p = &forkRecordingPlatform{Platform: mm.p}
+	parent := &forkRecordingAddressSpace{faultMappingAddressSpace: faultMappingAddressSpace{AddressSpace: mm.as}}
+	mm.as = parent
+	defer mm.DecUsers(ctx)
+
+	length := 3 * pageSize
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   length,
+		Private:  true,
+		Perms:    hostarch.NoAccess,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	if err := mm.MProtect(addr, length, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("MProtect: %v", err)
+	}
+
+	n, err := mm.EnsurePMAsExist(ctx, addr, int64(2*pageSize), usermem.IOOpts{})
+	if err != nil || n != int64(2*pageSize) {
+		t.Fatalf("EnsurePMAsExist(%d) got (%d, %v), want (%d, nil)", int64(2*pageSize), n, err, int64(2*pageSize))
+	}
+	if len(parent.mapped) != 0 {
+		t.Fatalf("address space mapped before the first touch: %v", parent.mapped)
+	}
+
+	first := hostarch.AddrRange{Start: addr, End: addr + pageSizeAddr}
+	mm.mappingMu.RLock()
+	err = mm.populateVMA(ctx, mm.vmas.FindSegment(addr), first, memmap.PlatformEffectPopulate)
+	mm.mappingMu.RUnlock()
+	if err != nil || len(parent.mapped) != 1 || parent.mapped[0] != first {
+		t.Fatalf("populate first page: got (%v, %v), want %v", parent.mapped, err, first)
+	}
+
+	off, _ := pmaAt(t, mm, first.End)
+
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork got err %v want nil", err)
+	}
+	defer child.DecUsers(ctx)
+
+	childOff, cow := pmaAt(t, child, first.End)
+	if childOff != off || !cow {
+		t.Errorf("child pma = (%#x, %v), want (%#x, true)", childOff, cow, off)
+	}
+	if mapped := child.AddressSpace().(*forkRecordingAddressSpace).mapped; len(mapped) != 1 || mapped[0] != first {
+		t.Errorf("child mapped = %v, want %v", mapped, first)
+	}
 }
 
 // TestForkSkipsDontForkMappings tests that Fork does not give the child

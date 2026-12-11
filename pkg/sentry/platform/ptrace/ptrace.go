@@ -37,7 +37,6 @@
 //
 //	The requested operation is performed in the traced subprocess thread
 //	(e.g. set registers, execute, return).
-//
 package ptrace
 
 import (
@@ -106,7 +105,7 @@ func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *
 	s := mm.AddressSpace().(*subprocess)
 	for {
 		c.fault = platform.Fault{}
-		isSyscall, err := s.switchToApp(c, ac)
+		isSyscall, err := s.switchToApp(ctx, mm, c, ac)
 		if err != nil || isSyscall {
 			return nil, platform.Fault{}, err
 		}

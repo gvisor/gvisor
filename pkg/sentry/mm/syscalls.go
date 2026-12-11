@@ -50,16 +50,62 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		return err
 	}
 	mm.activeMu.Lock()
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, false /* callerIndirectCommit */, false /* forPin */)
+	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		mm.activeMu.Unlock()
 		return err
 	}
 	mm.activeMu.DowngradeLock()
-	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectPopulate)
+	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
 	mm.activeMu.RUnlock()
 	return err
+}
+
+// ResolveAnonymousUserFault resolves an ambiguous ptrace miss only when all
+// candidate accesses are allowed and no COW is needed.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) ResolveAnonymousUserFault(ctx context.Context, addr hostarch.Addr, possibleAccess hostarch.AccessType) bool {
+	addr = hostarch.UntaggedUserAddr(addr)
+	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
+	if !ok {
+		return false
+	}
+
+	mm.mappingMu.RLock()
+	vseg := mm.vmas.FindSegment(ar.Start)
+	if !vseg.Ok() {
+		mm.mappingMu.RUnlock()
+		return false
+	}
+	vma := vseg.ValuePtr()
+	if vma.mappable != nil || !vma.private {
+		mm.mappingMu.RUnlock()
+		return false
+	}
+	if !vma.effectivePerms.SupersetOf(possibleAccess) {
+		mm.mappingMu.RUnlock()
+		return false
+	}
+
+	mm.activeMu.Lock()
+	if pseg := mm.pmas.FindSegment(ar.Start); pseg.Ok() && pseg.ValuePtr().needCOW {
+		mm.activeMu.Unlock()
+		mm.mappingMu.RUnlock()
+		return false
+	}
+	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, possibleAccess, true /* callerIndirectCommit */, false /* forPin */)
+	mm.mappingMu.RUnlock()
+	if err != nil {
+		mm.activeMu.Unlock()
+		return false
+	}
+	mm.activeMu.DowngradeLock()
+	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	mm.activeMu.RUnlock()
+	return err == nil
 }
 
 // MMap establishes a memory mapping.
@@ -148,6 +194,9 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 	case opts.MLockMode == memmap.MLockEager:
 		// Get pmas and map as requested.
 		mm.populateVMAAndUnlock(ctx, vseg, ar, opts.PlatformEffect)
+
+	case opts.Mappable == nil && length <= hostarch.Addr(hostarch.HugePageSize) && vseg.ValuePtr().effectivePerms.Write:
+		mm.populateVMAAndUnlock(ctx, vseg, ar, memmap.PlatformEffectDefault)
 
 	default:
 		mm.mappingMu.Unlock()
