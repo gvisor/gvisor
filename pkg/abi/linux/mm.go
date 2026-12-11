@@ -137,25 +137,27 @@ const (
 	MPOL_MF_VALID = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL
 )
 
-// TaskSize is the address space size.
-var TaskSize = func() uintptr {
-	pageSize := uintptr(unix.Getpagesize())
-	for _, s := range feasibleTaskSizes {
-		// mmap returns ENOMEM if addr is greater than TASK_SIZE,
-		// otherwise it returns EINVAL, because addr isn't aligned to
-		// the page size.
-		_, _, errno := unix.RawSyscall6(
-			unix.SYS_MMAP,
-			s-pageSize-1,
-			512,
-			uintptr(unix.PROT_NONE),
-			uintptr(unix.MAP_ANONYMOUS|unix.MAP_PRIVATE|unix.MAP_FIXED), 0, 0)
-		if errno == unix.EINVAL {
-			return s
-		}
-		if errno != unix.ENOMEM {
-			panic(fmt.Sprintf("mmap returned unexpected error: %d", errno))
+// TaskSize is the exclusive upper bound of the native process address space.
+var TaskSize = probeTaskSize(uintptr(unix.Getpagesize()), func(addr, length uintptr) unix.Errno {
+	_, _, errno := unix.RawSyscall6(unix.SYS_MMAP, addr, length, unix.PROT_NONE,
+		unix.MAP_ANONYMOUS|unix.MAP_PRIVATE|unix.MAP_FIXED, 0, 0)
+	return errno
+})
+
+func probeTaskSize(pageSize uintptr, mmap func(addr, length uintptr) unix.Errno) uintptr {
+	for _, size := range feasibleTaskSizes {
+		// Linux checks the MAP_FIXED range before rejecting misaligned addresses.
+		switch errno := mmap(size-pageSize-1, pageSize); errno {
+		case unix.ENOMEM:
+			continue
+		case unix.EINVAL:
+			if errno := mmap(size-pageSize+1, pageSize); errno != unix.ENOMEM {
+				panic(fmt.Sprintf("could not verify native task size %#x: mmap above bound returned %v", size, errno))
+			}
+			return size
+		default:
+			panic(fmt.Sprintf("mmap returned unexpected error: %v", errno))
 		}
 	}
-	panic("None of the address space sizes could be successfully mmaped")
-}()
+	panic("could not determine native task size")
+}
