@@ -356,11 +356,11 @@ func TestFDBUpdateSemantics(t *testing.T) {
 	if got := tb.entries[zeroMAC].state; got != NUDPermanent {
 		t.Errorf("failed replace changed the flood entry state to %#x", got)
 	}
-	check("delete one remote", tb.remove(zeroMAC, r1), nil)
-	check("delete a missing remote", tb.remove(zeroMAC, r1), ErrNotFound)
-	check("delete the last remote", tb.remove(zeroMAC, r2), nil)
-	check("delete the removed entry", tb.remove(zeroMAC, Remote{IP: ip4(0, 0, 0, 0)}), ErrNotFound)
-	check("delete without a remote", tb.remove(unicast, Remote{IP: ip4(0, 0, 0, 0)}), nil)
+	check("delete one remote", tb.remove(zeroMAC, r1, now, 0), nil)
+	check("delete a missing remote", tb.remove(zeroMAC, r1, now, 0), ErrNotFound)
+	check("delete the last remote", tb.remove(zeroMAC, r2, now, 0), nil)
+	check("delete the removed entry", tb.remove(zeroMAC, Remote{IP: ip4(0, 0, 0, 0)}, now, 0), ErrNotFound)
+	check("delete without a remote", tb.remove(unicast, Remote{IP: ip4(0, 0, 0, 0)}, now, 0), nil)
 }
 
 func TestLearningRules(t *testing.T) {
@@ -393,6 +393,33 @@ func TestLearningRules(t *testing.T) {
 	tb.learn(other, src1, 1, now, 0)
 	if _, ok := tb.entries[other]; ok {
 		t.Error("learning exceeded the limit")
+	}
+}
+
+func TestExpiredMACIsAbsentForFDBChanges(t *testing.T) {
+	const mac = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x09")
+	old := Remote{IP: ip4(10, 0, 0, 1)}
+	next := Remote{IP: ip4(10, 0, 0, 2)}
+	learnExpired := func() *Endpoint {
+		t.Helper()
+		ep := &Endpoint{cfg: Config{AgeingSeconds: 1, Limit: 1}}
+		if !ep.table.learn(mac, old, 1, time.Unix(1, 0), time.Second) {
+			t.Fatal("failed to learn MAC")
+		}
+		return ep
+	}
+	if err := learnExpired().FDBDelete(mac, Remote{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("deleting expired MAC: %v, want ErrNotFound", err)
+	}
+	if err := learnExpired().FDBUpdate(mac, NUDPermanent, NTFSelf, next, UpdateMode{Replace: true}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("replacing expired MAC: %v, want ErrNotFound", err)
+	}
+	ep := learnExpired()
+	if err := ep.FDBUpdate(mac, NUDPermanent, NTFSelf, next, UpdateMode{Create: true, Excl: true}); err != nil {
+		t.Fatalf("exclusive create after expiry: %v", err)
+	}
+	if got := ep.FDB(); len(got) != 1 || len(got[0].Remotes) != 1 || got[0].Remotes[0] != next {
+		t.Errorf("FDB after exclusive create = %+v, want only %v", got, next)
 	}
 }
 

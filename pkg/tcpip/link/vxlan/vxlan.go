@@ -479,7 +479,7 @@ func (e *Endpoint) FDBDelete(mac tcpip.LinkAddress, r Remote) error {
 	if err != nil {
 		return err
 	}
-	return e.table.remove(mac, r)
+	return e.table.remove(mac, r, time.Now(), e.ageing())
 }
 
 // transmit encapsulates one frame for each remote of its FDB entry and sends
