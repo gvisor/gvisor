@@ -87,6 +87,7 @@ func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
 		t.Fatalf("Lookup(%v) after TakeCounters: Counters = %+v, want %+v", key, got.Counters, want)
 	}
 
+	originalID := got.ID
 	if !got.Delete() {
 		t.Fatal("first Delete() = false, want true")
 	}
@@ -109,6 +110,9 @@ func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
 	got, ok = ct.Lookup(key)
 	if !ok {
 		t.Fatalf("Lookup(%v) after recreation = not found, want found", key)
+	}
+	if got.ID == originalID {
+		t.Fatalf("recreated connection reused ID %d", originalID)
 	}
 	if got.Mark != 0 {
 		t.Fatalf("recreated Lookup(%v): Mark = %#x, want 0", key, got.Mark)
