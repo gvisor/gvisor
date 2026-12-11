@@ -388,6 +388,35 @@ func TestDeleteRuleMatchesGivenFieldsOnly(t *testing.T) {
 	}
 }
 
+func TestIPv4RouteTOSPrecedesMetric(t *testing.T) {
+	s := newFibStack(t)
+	dst := fibAddr(192, 0, 2, 1)
+	prefix := netip.PrefixFrom(dst, 24).Masked()
+	for _, rt := range []tcpip.Route{
+		{Destination: prefix, NIC: fibEth0, RouteAttrs: tcpip.RouteAttrs{Metric: 10}},
+		{Destination: prefix, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{TOS: 0x10, Metric: 20}},
+		{Destination: prefix, NIC: fibEth0, RouteAttrs: tcpip.RouteAttrs{TOS: 0x10, Metric: 20}},
+		{Destination: prefix, NIC: fibEth0, RouteAttrs: tcpip.RouteAttrs{TOS: 0x10, Metric: 30}},
+	} {
+		if _, err := s.InsertRoute(rt, stack.RouteInsert{Create: true, Append: true}); err != nil {
+			t.Fatalf("InsertRoute(%+v): %v", rt, err)
+		}
+	}
+	for _, tc := range []struct {
+		tos  uint8
+		want tcpip.NICID
+	}{
+		{0x10, fibWG0},
+		{0x13, fibWG0},
+		{0x08, fibEth0},
+		{0, fibEth0},
+	} {
+		if got, err := outgoingNIC(t, s, stack.RouteFlow{TOS: tc.tos}, dst); err != nil || got != tc.want {
+			t.Errorf("lookup with TOS %#x = (%d, %v), want NIC %d", tc.tos, got, err, tc.want)
+		}
+	}
+}
+
 func TestInsertRouteFollowsNetlinkFlags(t *testing.T) {
 	s := newFibStack(t)
 	dst := fibSubnet(t, 10, 50, 0, 0, 24)
