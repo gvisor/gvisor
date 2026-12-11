@@ -4136,6 +4136,24 @@ TEST(ProcSysVmMaxmapCount, HasNumericValue) {
       << val_str;
 }
 
+TEST(ProcSysVmMaxmapCount, LimitsNewMappingsAndSplits) {
+  SKIP_IF(!IsRunningOnGvisor());
+  constexpr char kPath[] = "/proc/sys/vm/max_map_count";
+  const auto original = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath));
+  const Mapping mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(3 * kPageSize, PROT_NONE, MAP_PRIVATE));
+  void* middle = reinterpret_cast<void*>(mapping.addr() + kPageSize);
+  ASSERT_NO_ERRNO(SetContents(kPath, "1"));
+  auto restore = Cleanup([&] { EXPECT_NO_ERRNO(SetContents(kPath, original)); });
+  EXPECT_THAT(MmapAnon(kPageSize, PROT_READ, MAP_PRIVATE), PosixErrorIs(ENOMEM));
+  EXPECT_THAT(mprotect(middle, kPageSize, PROT_READ), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(munmap(middle, kPageSize), SyscallFailsWithErrno(ENOMEM));
+  ASSERT_NO_ERRNO(SetContents(kPath, original));
+  restore.Release();
+  EXPECT_THAT(mprotect(middle, kPageSize, PROT_READ), SyscallSucceeds());
+  EXPECT_THAT(munmap(middle, kPageSize), SyscallSucceeds());
+}
+
 TEST(ProcSysVmMmapMinAddr, HasNumericValue) {
   const std::string mmap_min_addr_str =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/vm/mmap_min_addr"));

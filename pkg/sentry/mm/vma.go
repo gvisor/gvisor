@@ -28,6 +28,37 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) availableVMAsLocked() int {
+	return int(mm.policy.MaxMapCount.Load()) - mm.vmas.countSegments()
+}
+
+// Splitting a range can create a new VMA at either boundary.
+//
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) canSplitVMAsLocked(ar hostarch.AddrRange) bool {
+	available := mm.availableVMAsLocked()
+	if available >= 2 {
+		return true
+	}
+	needed := 0
+	for _, addr := range [...]hostarch.Addr{ar.Start, ar.End} {
+		if vseg := mm.vmas.FindSegment(addr); vseg.Ok() && vseg.Start() != addr {
+			needed++
+		}
+	}
+	return needed == 0 || needed <= available
+}
+
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) canUnmapLocked(ar hostarch.AddrRange) bool {
+	if mm.availableVMAsLocked() > 0 {
+		return true
+	}
+	vseg := mm.vmas.FindSegment(ar.Start)
+	return !vseg.Ok() || ar.Start == vseg.Start() || ar.End >= vseg.End()
+}
+
 // Caller provides the droppedIDs slice to collect dropped mapping
 // identities. The caller must drop the references on these identities outside a
 // mm.mappingMu critical section. droppedIDs has append-like semantics, multiple
@@ -43,6 +74,10 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		panic(fmt.Sprintf("Non-effective MaxPerms %s cannot be enforced", opts.MaxPerms))
 	}
 
+	// Linux do_mmap checks for a count strictly above the limit.
+	if mm.availableVMAsLocked() < 0 {
+		return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
+	}
 	// Find a usable range.
 	addr, err := mm.findAvailableLocked(opts.Length, findAvailableOpts{
 		Mappable:  opts.Mappable,
@@ -98,6 +133,9 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	if opts.Unmap {
 		if mm.isSealedLocked(ar) {
 			return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.EPERM
+		}
+		if !mm.canUnmapLocked(ar) {
+			return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
 		}
 		vgap, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
 	} else {
