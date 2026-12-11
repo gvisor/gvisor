@@ -37,8 +37,7 @@ const (
 	ControllerID = 0x10
 
 	// firstDynamicID is the first family ID that RegisterFamily assigns.
-	// It is GENL_MIN_ID + 1 of include/uapi/linux/genetlink.h.
-	firstDynamicID = ControllerID + 1
+	firstDynamicID = ControllerID + 3
 
 	// maxFamilyID is the largest family ID. It is GENL_MAX_ID.
 	maxFamilyID = 1023
