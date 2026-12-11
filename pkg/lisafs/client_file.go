@@ -156,11 +156,7 @@ func chunkify(chunkSize uint64, buf []byte, fn func([]byte, uint64) (uint64, err
 // Read makes the PRead RPC.
 func (f *ClientFD) Read(ctx context.Context, dst []byte, offset uint64) (uint64, error) {
 	var resp PReadResp
-	// maxDataReadSize represents the maximum amount of data we can read at once
-	// (maximum message size - metadata size present in resp). Uninitialized
-	// resp.SizeBytes() correctly returns the metadata size only (since the read
-	// buffer is empty).
-	maxDataReadSize := uint64(f.client.maxMessageSize) - uint64(resp.SizeBytes())
+	maxDataReadSize := uint64(f.client.maxMessageSize) - ioReplyHeaderSize
 	return chunkify(maxDataReadSize, dst, func(buf []byte, curOff uint64) (uint64, error) {
 		req := PReadReq{
 			Offset: offset + curOff,
@@ -177,6 +173,9 @@ func (f *ClientFD) Read(ctx context.Context, dst []byte, offset uint64) (uint64,
 		ctx.UninterruptibleSleepFinish()
 		if err != nil {
 			return 0, err
+		}
+		if resp.errno != 0 {
+			return uint64(resp.NumBytes), resp.errno
 		}
 
 		// io.EOF is not an error that a lisafs server can return. Use POSIX
@@ -207,11 +206,17 @@ func (f *ClientFD) Write(ctx context.Context, src []byte, offset uint64) (uint64
 			Buf:      buf,
 		}
 
-		var resp PWriteResp
+		resp := PWriteResp{requestCount: uint64(len(buf))}
 		ctx.UninterruptibleSleepStart()
 		err := f.client.SndRcvMessage(PWrite, uint32(req.SizeBytes()), req.MarshalBytes, resp.CheckedUnmarshal, nil, req.String, resp.String)
 		ctx.UninterruptibleSleepFinish()
-		return resp.Count, err
+		if err != nil {
+			return 0, err
+		}
+		if resp.errno != 0 {
+			return uint64(resp.Count), resp.errno
+		}
+		return uint64(resp.Count), nil
 	})
 }
 
