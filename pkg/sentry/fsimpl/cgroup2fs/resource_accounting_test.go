@@ -134,7 +134,9 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 func TestPressureReclaimsAnonymousPagesBeforeOOM(t *testing.T) {
 	ctx := context.Background()
 	page := uint64(hostarch.PageSize)
-	c := &cgroup{fs: &filesystem{}}
+	k := &kernel.Kernel{}
+	k.Swappiness.Store(60)
+	c := &cgroup{fs: &filesystem{kernel: k}}
 	m := &memory{c: c, id: 7}
 	m.highBytes.Store(int64(page))
 	m.maxBytes.Store(int64(2 * page))
@@ -158,5 +160,19 @@ func TestPressureReclaimsAnonymousPagesBeforeOOM(t *testing.T) {
 	m.highBytes.Store(int64(4 * page))
 	if got := m.planReclaim(ctx, charged).target; got != page { // +checklocksforce: m.c is c.
 		t.Errorf("hard limit reclaim target = %d, want %d", got, page)
+	}
+	s.Anonymous = 1024 * page
+	charged[m.id] = s
+	var previous uint64
+	for _, value := range []int32{0, 1, 60, 100, 200} {
+		k.Swappiness.Store(value)
+		got := m.planReclaim(ctx, charged).target // +checklocksforce: m.c is c.
+		if value == 0 && got != 0 {
+			t.Errorf("zero swappiness scheduled %d bytes of anonymous reclaim", got)
+		}
+		if value > 0 && (got <= previous || got > 256*page || got%page != 0) {
+			t.Errorf("swappiness %d: got %d after %d, want increasing whole-page budget within one pass", value, got, previous)
+		}
+		previous = got
 	}
 }
