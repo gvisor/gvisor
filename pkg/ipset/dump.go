@@ -14,7 +14,10 @@
 
 package ipset
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // Cursor reads the elements of one set in order. A set that has a Cursor
 // cannot be destroyed or swapped, because the Dump that made the Cursor pins
@@ -24,11 +27,12 @@ import "context"
 //
 // +stateify savable
 type Cursor struct {
-	set  *Set
-	pos  int
-	end  int
-	next int
-	open bool
+	set     *Set
+	members []*member
+	pos     int
+	end     int
+	next    int
+	open    bool
 }
 
 func (c *Cursor) afterLoad(context.Context) {
@@ -43,7 +47,7 @@ func (s *Set) newCursor() *Cursor {
 	defer s.mu.Unlock()
 	c := &Cursor{set: s, open: true}
 	if s.spec.kind == kindListSet {
-		c.end = len(s.list)
+		c.members = slices.Clone(s.list)
 	} else {
 		c.end = len(s.store.entries)
 		s.store.listings++
@@ -59,9 +63,9 @@ func (c *Cursor) Peek() (Element, bool) {
 	defer s.mu.Unlock()
 	now := s.now()
 	if s.spec.kind == kindListSet {
-		for i := c.pos; i < min(c.end, len(s.list)); i++ {
-			m := &s.list[i]
-			if s.expired(&m.ext, now) {
+		for i := c.pos; i < len(c.members); i++ {
+			m := c.members[i]
+			if m.removed || s.expired(&m.ext, now) {
 				continue
 			}
 			c.next = i + 1
@@ -94,6 +98,7 @@ func (c *Cursor) Close() {
 	c.open = false
 	s := c.set
 	if s.spec.kind == kindListSet {
+		c.members = nil
 		return
 	}
 	s.mu.Lock()

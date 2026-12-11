@@ -52,6 +52,46 @@ func memberNames(t *testing.T, r *Registry, name string) []string {
 	return names
 }
 
+func TestListSetDumpKeepsOriginalMembersInOrder(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	newFullListSet(t, r, false)
+	d, err := r.NewDump("list", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, _, ok, err := d.Next(); !ok || err != nil {
+		t.Fatalf("Next: ok=%v err=%v", ok, err)
+	}
+	c := d.Cursor()
+	read := func(want string) {
+		t.Helper()
+		if got, ok := c.Peek(); !ok || got.Name != want {
+			t.Fatalf("Peek = %q, %t, want %q", got.Name, ok, want)
+		}
+		c.Advance()
+	}
+	read("m0")
+	if got := uadt(r, "list", AdtDel, Element{Has: HasName, Name: "m0"}, 0); got != 0 {
+		t.Fatalf("delete m0 = %d", got)
+	}
+	read("m1")
+	before := Element{Has: HasName | HasNameRef | HasCadtFlags, Name: "extra", NameRef: "m1", CadtFlags: CadtBefore}
+	if got := uadt(r, "list", AdtAdd, before, 0); got != 0 {
+		t.Fatalf("insert before m1 = %d", got)
+	}
+	m2 := Element{Has: HasName, Name: "m2"}
+	for _, op := range []Adt{AdtDel, AdtAdd} {
+		if got := uadt(r, "list", op, m2, 0); got != 0 {
+			t.Fatalf("operation %d on m2 = %d", op, got)
+		}
+	}
+	read("m3")
+	if got, ok := c.Peek(); ok {
+		t.Errorf("unexpected member %q after m3", got.Name)
+	}
+}
+
 func TestListSetRejectsAddToFullListAndReleasesReference(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	newFullListSet(t, r, false)
