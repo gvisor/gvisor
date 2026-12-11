@@ -184,7 +184,7 @@ type PacketBuffer struct {
 	tuple *tuple
 
 	// logConntrack keeps the packet's association after traversal clears tuple.
-	logConntrack packetConntrack
+	logConntrack packetConntrack `state:"nosave"`
 
 	// onRelease is a function to be run when the packet buffer is no longer
 	// referenced (released back to the pool).

@@ -15,10 +15,12 @@
 package stack
 
 import (
+	"bytes"
 	"math/rand"
 	"net/netip"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -124,6 +126,37 @@ func v6PacketBufferWithSrcAddr(srcAddr netip.Addr) *PacketBuffer {
 
 func v6PacketBuffer() *PacketBuffer {
 	return v6PacketBufferWithSrcAddr(srcAddr)
+}
+
+func TestQueuedDatagramCheckpointDropsLogConntrack(t *testing.T) {
+	it := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(0)))
+	it.ForceReplaceTable(FilterID, it.GetTable(FilterID, ipv6), ipv6)
+	pkt := v6PacketBuffer()
+	defer pkt.DecRef()
+	if !it.CheckPrerouting(pkt, TargetContext{}, nil) || !it.CheckInput(pkt, TargetContext{}, nil) {
+		t.Fatal("input dropped the UDP datagram")
+	}
+	queued := pkt.Clone()
+	defer queued.DecRef()
+	if _, _, ok := queued.PacketConntrack(FilterID); !ok || queued.IsConnTrackConfigured() {
+		t.Fatal("queued datagram should retain only its logging association")
+	}
+
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, queued); err != nil {
+		t.Fatalf("saving queued datagram: %v", err)
+	}
+	var restored PacketBuffer
+	if _, err := state.Load(t.Context(), &buf, &restored); err != nil {
+		t.Fatalf("restoring queued datagram: %v", err)
+	}
+	defer restored.DecRef()
+	if got := header.UDP(restored.TransportHeader().Slice()).DestinationPort(); got != dstPort {
+		t.Errorf("restored UDP destination port = %d, want %d", got, dstPort)
+	}
+	if restored.logConntrack.tuple != nil {
+		t.Error("checkpoint retained the live NFLOG conntrack association")
+	}
 }
 
 func TestDefaultMangleTableHasLinuxHooks(t *testing.T) {
