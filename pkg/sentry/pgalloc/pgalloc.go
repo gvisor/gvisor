@@ -178,6 +178,7 @@ type MemoryFile struct {
 	nextCommitScan      time.Time
 	ongoingCommitScan   atomicbitops.Bool
 	isSaving            bool
+	swap                swapStore
 
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//

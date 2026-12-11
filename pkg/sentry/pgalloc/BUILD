@@ -186,6 +186,7 @@ go_library(
         "pgalloc.go",
         "pgalloc_unsafe.go",
         "save_restore.go",
+        "swap.go",
         "temp_ref_set.go",
         "unfree_set.go",
         "unwaste_set.go",
@@ -231,6 +232,7 @@ go_test(
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
         "save_restore_test.go",
+        "swap_test.go",
     ],
     embed = [":pgalloc"],
     deps = [
