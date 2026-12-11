@@ -45,6 +45,7 @@ type savedDentryRW struct {
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
+	ctx = maintenanceIO(ctx)
 	if len(fs.iopts.UniqueID.Path) == 0 {
 		return fmt.Errorf("gofer.filesystem with no UniqueID cannot be saved")
 	}
@@ -267,6 +268,7 @@ func (d *dentry) loadParent(_ goContext.Context, parent *dentry) {
 // CompleteRestore implements
 // vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
 func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
+	ctx = maintenanceIO(ctx)
 	fs.renameMu.Lock()
 	defer fs.renameMu.Unlock()
 	if fs.opts.directfs.enabled && procSelfFD < 0 {

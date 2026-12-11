@@ -67,6 +67,7 @@ go_template_instance(
 go_library(
     name = "gofer",
     srcs = [
+        "backing_io.go",
         "dentry_list.go",
         "directfs_inode.go",
         "directory.go",
@@ -139,6 +140,7 @@ go_library(
 go_test(
     name = "gofer_test",
     srcs = [
+        "backing_io_test.go",
         "gofer_test.go",
         "io_accounting_test.go",
         "io_dispatch_bench_test.go",
