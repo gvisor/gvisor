@@ -749,6 +749,62 @@ TEST(MMapNoFixtureTest, WriteReadOnlyIsAccErr) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+TEST_F(MMapTest, DontNeedKeepsAdjacentPages) {
+  uintptr_t addr;
+  ASSERT_THAT(addr = Map(0, 3 * kPageSize, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0),
+              SyscallSucceeds());
+  auto* p = reinterpret_cast<unsigned char*>(addr);
+  p[0] = 0x71;
+  p[kPageSize] = 0x82;
+  p[2 * kPageSize] = 0x93;
+  ASSERT_THAT(madvise(p + kPageSize, kPageSize, MADV_DONTNEED),
+              SyscallSucceeds());
+  EXPECT_EQ(p[0], 0x71);
+  EXPECT_EQ(p[kPageSize], 0);
+  EXPECT_EQ(p[2 * kPageSize], 0x93);
+}
+
+TEST_F(MMapTest, CopyOutPreservesReadOnlyNeighbor) {
+  uintptr_t addr;
+  ASSERT_THAT(addr = Map(0, 2 * kPageSize, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0),
+              SyscallSucceeds());
+  auto* p = reinterpret_cast<unsigned char*>(addr);
+  p[0] = 0x71;
+  p[kPageSize] = 0x82;
+  ASSERT_THAT(Protect(addr + kPageSize, kPageSize, PROT_READ),
+              SyscallSucceeds());
+
+  const FileDescriptor zero =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/zero", O_RDONLY));
+  ASSERT_THAT(read(zero.get(), p, 1), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(p[0], 0);
+  EXPECT_EQ(p[kPageSize], 0x82);
+}
+
+TEST_F(MMapTest, SharedWritesReachReadOnlyParent) {
+  uintptr_t addr;
+  ASSERT_THAT(addr = Map(0, 2 * kPageSize, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_ANONYMOUS, -1, 0),
+              SyscallSucceeds());
+  auto* p = reinterpret_cast<unsigned char*>(addr);
+  p[0] = 0x71;
+  p[kPageSize] = 0x82;
+  ASSERT_THAT(Protect(addr + kPageSize, kPageSize, PROT_READ),
+              SyscallSucceeds());
+  ASSERT_EQ(p[kPageSize], 0x82);
+
+  const auto child = [p] {
+    TEST_PCHECK(mprotect(p + kPageSize, kPageSize, PROT_READ | PROT_WRITE) ==
+                0);
+    p[kPageSize] = 0x93;
+  };
+  ASSERT_THAT(InForkedProcess(child), IsPosixErrorOkAndHolds(0));
+  EXPECT_EQ(p[0], 0x71);
+  EXPECT_EQ(p[kPageSize], 0x93);
+}
+
 // Verify that calling mprotect with an absurdly huge length fails.
 TEST_F(MMapTest, MprotectHugeLength) {
   uintptr_t addr;
@@ -777,6 +833,28 @@ const uint8_t machine_code[] = {
     0x82, 0x80               // ret
 };
 #endif
+
+TEST(MMapNoFixtureTest, AdjacentPagesHaveIndependentPermissions) {
+  const auto child = [] {
+    void* addr = mmap(nullptr, 3 * kPageSize, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(addr != MAP_FAILED);
+    auto* p = static_cast<unsigned char*>(addr);
+    memcpy(p, machine_code, sizeof(machine_code));
+    memcpy(p + kPageSize, machine_code, sizeof(machine_code));
+    p[2 * kPageSize] = 1;
+    TEST_PCHECK(mprotect(p, kPageSize, PROT_READ | PROT_EXEC) == 0);
+    TEST_PCHECK(mprotect(p + 2 * kPageSize, kPageSize, PROT_NONE) == 0);
+
+    TEST_CHECK(CallFunc(reinterpret_cast<uint32_t (*)()>(p)) == 42);
+    TEST_CHECK(SigsegvCode(p + kPageSize, Access::kExecute) == SEGV_ACCERR);
+    for (size_t offset = 0; offset < kPageSize; offset += 4096) {
+      TEST_CHECK(SigsegvCode(p + 2 * kPageSize + offset, Access::kRead) ==
+                 SEGV_ACCERR);
+    }
+  };
+  EXPECT_THAT(InForkedProcess(child), IsPosixErrorOkAndHolds(0));
+}
 
 // PROT_EXEC allows code execution
 TEST_F(MMapTest, ProtExec) {
