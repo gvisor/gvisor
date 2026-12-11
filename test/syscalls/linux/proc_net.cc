@@ -749,6 +749,34 @@ TEST(ProcSysNetIpv4IpForward, CanReadAndWrite) {
   EXPECT_EQ(buf, to_write);
 }
 
+TEST(ProcSysNetPingGroupRange, ControlsBothDatagramProtocols) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  constexpr char kPath[] = "/proc/sys/net/ipv4/ping_group_range";
+  FileDescriptor parent =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const auto original = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  const Cleanup restore([&] {
+    EXPECT_THAT(setns(parent.get(), CLONE_NEWNET), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath)), original);
+  });
+
+  EXPECT_THAT(socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_TRUE(Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).ok());
+
+  const gid_t gid = getegid();
+  ASSERT_NO_ERRNO(SetContents(kPath, absl::StrFormat("%u %u\n", gid, gid)));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath)),
+            absl::StrFormat("%u\t%u\n", gid, gid));
+  EXPECT_FALSE(SetContents(kPath, "0 4294967295\n").ok());
+  EXPECT_TRUE(Socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP).ok());
+  EXPECT_TRUE(Socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6).ok());
+}
+
 TEST(ProcSysNetPortRange, ReservedPortsOnlyExcludeAutomaticBinds) {
   SKIP_IF(IsRunningWithHostinet() ||
           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"strconv"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -310,10 +311,12 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"tcp_timestamps":            fs.newInode(ctx, root, 0444, newStaticFile("1")),
 		}
 		if _, ok := stack.(*netstack.Stack); ok {
-			f := &kernfs.DynamicBytesFile{}
-			f.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
-			f.SetDataSourceProvider(&reservedPortsFile{})
-			files["ip_local_reserved_ports"] = f
+			for _, name := range []string{"ip_local_reserved_ports", "ping_group_range"} {
+				f := &kernfs.DynamicBytesFile{}
+				f.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+				f.SetDataSourceProvider(&ipv4SysctlFile{name: name})
+				files[name] = f
+			}
 		} else {
 			files["ip_local_reserved_ports"] = fs.newInode(ctx, root, 0444, newStaticFile("\n"))
 		}
@@ -804,15 +807,67 @@ func (rl *routeLocalnetData) Write(ctx context.Context, _ *vfs.FileDescription, 
 }
 
 // +stateify savable
-type reservedPortsFile struct{}
+type ipv4SysctlFile struct {
+	name string
+}
 
-// DataSource binds an open file to the opener's network namespace.
-func (*reservedPortsFile) DataSource(ctx context.Context) (vfs.DynamicBytesSource, error) {
+// DataSource binds the open file to the opener's network namespace.
+func (f *ipv4SysctlFile) DataSource(ctx context.Context) (vfs.DynamicBytesSource, error) {
 	stack, ok := inet.StackFromContext(ctx).(*netstack.Stack)
 	if !ok {
 		return nil, linuxerr.ENODEV
 	}
-	return &reservedPortsData{manager: stack.Stack.PortManager}, nil
+	switch f.name {
+	case "ip_local_reserved_ports":
+		return &reservedPortsData{manager: stack.Stack.PortManager}, nil
+	case "ping_group_range":
+		return &pingGroupRangeData{stack: stack}, nil
+	default:
+		panic("unexpected IPv4 sysctl " + f.name)
+	}
+}
+
+// +stateify savable
+type pingGroupRangeData struct {
+	stack *netstack.Stack `state:"wait"`
+}
+
+func (d *pingGroupRangeData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	ns := auth.CredentialsFromContext(ctx).UserNamespace
+	low, high := d.stack.PingGroupRange()
+	_, err := fmt.Fprintf(buf, "%d\t%d\n", low.In(ns).OrOverflow(), high.In(ns).OrOverflow())
+	return err
+}
+
+func (d *pingGroupRangeData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	fields := bytes.Fields(buf)
+	var bounds [2]auth.KGID
+	if len(fields) != len(bounds) {
+		return 0, linuxerr.EINVAL
+	}
+	ns := auth.CredentialsFromContext(ctx).UserNamespace
+	for i, field := range fields {
+		gid, err := strconv.ParseUint(string(field), 10, 32)
+		if err != nil {
+			return 0, linuxerr.EINVAL
+		}
+		bounds[i] = ns.MapToKGID(auth.GID(gid))
+		if !bounds[i].Ok() {
+			return 0, linuxerr.EINVAL
+		}
+	}
+	d.stack.SetPingGroupRange(bounds[0], bounds[1])
+	return src.NumBytes(), nil
 }
 
 // +stateify savable

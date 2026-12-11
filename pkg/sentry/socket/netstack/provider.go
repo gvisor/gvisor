@@ -116,6 +116,10 @@ func (p *provider) Socket(t *kernel.Task, stype linux.SockType, protocol int) (*
 		return nil, err
 	}
 
+	if stype == linux.SOCK_DGRAM && (transProto == header.ICMPv4ProtocolNumber || transProto == header.ICMPv6ProtocolNumber) && !eps.canPing(t.Credentials()) {
+		return nil, syserr.ErrPermissionDenied
+	}
+
 	// Create the endpoint.
 	var ep tcpip.Endpoint
 	var e tcpip.Error

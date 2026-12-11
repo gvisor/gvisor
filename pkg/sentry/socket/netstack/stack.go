@@ -61,14 +61,45 @@ type Stack struct {
 
 	// ipv6KeepAddrOnDown backs /proc/sys/net/ipv6/conf/all/keep_addr_on_down.
 	ipv6KeepAddrOnDown atomicbitops.Bool
+
+	pingGroupRange atomicbitops.Uint64
 }
 
 // NewStack creates a new netstack.Stack which wraps the given tcpip.Stack.
 func NewStack(s *stack.Stack, id uint64) *Stack {
 	return &Stack{
-		Stack: s,
-		id:    id,
+		Stack:          s,
+		id:             id,
+		pingGroupRange: atomicbitops.FromUint64(1 << 32),
 	}
+}
+
+// PingGroupRange returns the inclusive group range for ICMP datagram sockets.
+func (s *Stack) PingGroupRange() (auth.KGID, auth.KGID) {
+	r := s.pingGroupRange.Load()
+	return auth.KGID(r >> 32), auth.KGID(r)
+}
+
+// SetPingGroupRange publishes both bounds atomically. An inverted range denies
+// every group, which Linux represents as 1 0.
+func (s *Stack) SetPingGroupRange(low, high auth.KGID) {
+	if low > high {
+		low, high = 1, 0
+	}
+	s.pingGroupRange.Store(uint64(low)<<32 | uint64(high))
+}
+
+func (s *Stack) canPing(creds *auth.Credentials) bool {
+	low, high := s.PingGroupRange()
+	if low <= creds.EffectiveKGID && creds.EffectiveKGID <= high {
+		return true
+	}
+	for _, gid := range creds.ExtraKGIDs {
+		if low <= gid && gid <= high {
+			return true
+		}
+	}
+	return false
 }
 
 // AddInterfaceEventSubscriber implements inet.InterfaceEventPublisher.AddInterfaceEventSubscriber.
