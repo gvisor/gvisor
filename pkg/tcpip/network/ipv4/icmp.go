@@ -259,7 +259,7 @@ func (e *endpoint) handleControl(errInfo stack.TransportError, pkt *stack.Packet
 	// Drop packet if it doesn't have the basic IPv4 header or if the
 	// original source address doesn't match an address we own.
 	srcAddr := hdr.SourceAddress()
-	if !e.checkLocalAddress(srcAddr) {
+	if !e.checkLocalAddress(srcAddr) && (!srcAddr.IsGlobalUnicast() || e.protocol.findEndpointWithAddress(srcAddr) == nil || e.protocol.isSubnetLocalBroadcastAddress(srcAddr)) {
 		return
 	}
 

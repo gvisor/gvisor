@@ -801,6 +801,17 @@ func TestReceive(t *testing.T) {
 	}
 }
 
+func addQuotedSource(t *testing.T, s *stack.Stack, proto tcpip.NetworkProtocolNumber, addr netip.Addr) {
+	t.Helper()
+	const owner = nicID + 1
+	if err := s.CreateNIC(owner, channel.New(1, 1500, "")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddProtocolAddress(owner, tcpip.ProtocolAddress{Protocol: proto, AddressWithPrefix: tcpip.FullPrefix(addr)}, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestIPv4ReceiveControl(t *testing.T) {
 	const (
 		mtu     = 0xbeef - header.IPv4MinimumSize
@@ -808,6 +819,7 @@ func TestIPv4ReceiveControl(t *testing.T) {
 	)
 
 	cases := []struct {
+		quotedSource   netip.Addr
 		name           string
 		expectedCount  int
 		fragmentOffset uint16
@@ -815,6 +827,19 @@ func TestIPv4ReceiveControl(t *testing.T) {
 		transErr       transportError
 		trunc          int
 	}{
+		{
+			name:           "Fragmentation needed for another NIC's source",
+			quotedSource:   netip.MustParseAddr("192.0.2.1"),
+			expectedCount:  1,
+			code:           header.ICMPv4FragmentationNeeded,
+			transErr: transportError{
+				origin: tcpip.SockExtErrorOriginICMP,
+				typ:    uint8(header.ICMPv4DstUnreachable),
+				code:   uint8(header.ICMPv4FragmentationNeeded),
+				info:   mtu,
+				kind:   stack.PacketTooBigTransportError,
+			},
+		},
 		{
 			name:           "FragmentationNeeded",
 			expectedCount:  1,
@@ -918,6 +943,12 @@ func TestIPv4ReceiveControl(t *testing.T) {
 			icmp.SetIdent(0xdead)
 			icmp.SetSequence(0xbeef)
 
+			quotedSource := localIPv4Addr
+			if c.quotedSource.IsValid() {
+				quotedSource = c.quotedSource
+				addQuotedSource(t, s, ipv4.ProtocolNumber, quotedSource)
+			}
+
 			// Create the inner IPv4 header.
 			ip = header.IPv4(view[header.IPv4MinimumSize+header.ICMPv4MinimumSize:])
 			ip.Encode(&header.IPv4Fields{
@@ -925,7 +956,7 @@ func TestIPv4ReceiveControl(t *testing.T) {
 				TTL:            20,
 				Protocol:       10,
 				FragmentOffset: c.fragmentOffset,
-				SrcAddr:        localIPv4Addr,
+				SrcAddr:        quotedSource,
 				DstAddr:        remoteIPv4Addr,
 			})
 			ip.SetChecksum(^ip.CalculateChecksum())
@@ -943,7 +974,7 @@ func TestIPv4ReceiveControl(t *testing.T) {
 			// it's ok.
 			nic.testObject.protocol = 10
 			nic.testObject.srcAddr = remoteIPv4Addr
-			nic.testObject.dstAddr = localIPv4Addr
+			nic.testObject.dstAddr = quotedSource
 			nic.testObject.contents = view[dataOffset:]
 			nic.testObject.transErr = c.transErr
 
@@ -1137,6 +1168,7 @@ func TestIPv6ReceiveControl(t *testing.T) {
 	}
 
 	cases := []struct {
+		quotedSource   netip.Addr
 		name           string
 		expectedCount  int
 		fragmentOffset *uint16
@@ -1145,6 +1177,25 @@ func TestIPv6ReceiveControl(t *testing.T) {
 		transErr       transportError
 		trunc          int
 	}{
+		{
+			name:          "Packet too big for another NIC's source",
+			quotedSource:  netip.MustParseAddr("2001:db8::1"),
+			expectedCount: 1,
+			typ:           header.ICMPv6PacketTooBig,
+			transErr: transportError{
+				origin: tcpip.SockExtErrorOriginICMP6,
+				typ:    uint8(header.ICMPv6PacketTooBig),
+				code:   uint8(header.ICMPv6UnusedCode),
+				info:   mtu,
+				kind:   stack.PacketTooBigTransportError,
+			},
+		},
+		{
+			name:          "Packet too big for another link's scoped source",
+			quotedSource:  netip.MustParseAddr("fe80::1"),
+			expectedCount: 0,
+			typ:           header.ICMPv6PacketTooBig,
+		},
 		{
 			name:           "PacketTooBig",
 			expectedCount:  1,
@@ -1280,13 +1331,19 @@ func TestIPv6ReceiveControl(t *testing.T) {
 				})
 			}
 
+			quotedSource := localIPv6Addr
+			if c.quotedSource.IsValid() {
+				quotedSource = c.quotedSource
+				addQuotedSource(t, s, ipv6.ProtocolNumber, quotedSource)
+			}
+
 			// Create the inner IPv6 header.
 			ip = header.IPv6(view[header.IPv6MinimumSize+header.ICMPv6PayloadOffset:])
 			ip.Encode(&header.IPv6Fields{
 				PayloadLength:     100,
 				TransportProtocol: 10,
 				HopLimit:          20,
-				SrcAddr:           localIPv6Addr,
+				SrcAddr:           quotedSource,
 				DstAddr:           remoteIPv6Addr,
 				ExtensionHeaders:  extHdrs,
 			})
@@ -1300,7 +1357,7 @@ func TestIPv6ReceiveControl(t *testing.T) {
 			// it's ok.
 			nic.testObject.protocol = 10
 			nic.testObject.srcAddr = remoteIPv6Addr
-			nic.testObject.dstAddr = localIPv6Addr
+			nic.testObject.dstAddr = quotedSource
 			nic.testObject.contents = view[dataOffset:]
 			nic.testObject.transErr = c.transErr
 
