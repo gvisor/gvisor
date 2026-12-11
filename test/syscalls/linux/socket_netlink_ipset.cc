@@ -159,7 +159,7 @@ TEST(IPSetNetlinkTest, RejectsMalformedProtocolAttribute) {
                                          NLMSG_LENGTH(sizeof(nfgenmsg)));
   attr->nla_len = NLA_HDRLEN - 1;
   EXPECT_THAT(NetlinkRequestAckOrError(fd, 1, request.data(), request.size()),
-              PosixErrorIs(EINVAL, _));
+              PosixErrorIs(IPSET_ERR_PROTOCOL, _));
 }
 
 TEST(IPSetNetlinkTest, RejectsBytesAfterAlignedCreateData) {

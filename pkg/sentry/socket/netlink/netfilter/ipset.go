@@ -244,7 +244,8 @@ const (
 
 // parseIPSetAttrs parses a list of attributes, and it validates the attributes
 // that policy names. An attribute of a type above maxType is skipped. base is
-// the position of b in the message. It reports false for a malformed list.
+// the position of b in the message. A short or oversized header ends the list,
+// as in nla_for_each_attr.
 // With rejectTrailingBytes, data after the last aligned attribute is invalid,
 // but the final attribute's alignment padding may be omitted.
 func parseIPSetAttrs(b []byte, base int, maxType uint16, policy map[uint16]attrPolicy, trailing trailingAttrPolicy) (ipsetAttrs, bool) {
@@ -254,7 +255,7 @@ func parseIPSetAttrs(b []byte, base int, maxType uint16, policy map[uint16]attrP
 		l := int(binary.NativeEndian.Uint16(b[pos:]))
 		typ := binary.NativeEndian.Uint16(b[pos+2:])
 		if l < linux.NetlinkAttrHeaderSize || l > len(b)-pos {
-			return nil, false
+			break
 		}
 		flags := typ & (nlaFNested | nlaFNetByteorder)
 		typ &^= nlaFNested | nlaFNetByteorder
