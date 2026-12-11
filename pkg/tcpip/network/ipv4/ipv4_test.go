@@ -1037,8 +1037,8 @@ func TestForwardingGROPacket(t *testing.T) {
 				endpoints[nicID] = ep
 			}
 			s.SetRouteTable([]tcpip.Route{
-				{Destination: incomingIPv4Addr.Subnet(), NIC: incomingNICID},
-				{Destination: outgoingIPv4Addr.Subnet(), NIC: outgoingNICID},
+				{Destination: incomingIPv4Addr.Masked(), NIC: incomingNICID},
+				{Destination: outgoingIPv4Addr.Masked(), NIC: outgoingNICID},
 			})
 			if err := s.SetForwardingDefaultAndAllNICs(header.IPv4ProtocolNumber, true); err != nil {
 				t.Fatalf("s.SetForwardingDefaultAndAllNICs(%d, true): %s", header.IPv4ProtocolNumber, err)
