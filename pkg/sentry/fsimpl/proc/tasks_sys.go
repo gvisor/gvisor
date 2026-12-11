@@ -261,7 +261,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	case "net/ipv4":
 		return map[string]kernfs.Inode{
-			"ip_forward":          fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
+			"ip_forward":          fs.newIPForwardingFile(ctx, root, k.RootNetworkNamespace(), ipv4.ProtocolNumber),
 			"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
 			"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
 			"tcp_rmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
@@ -336,7 +336,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	case "net/ipv6/conf/all":
 		return map[string]kernfs.Inode{
-			"forwarding":        fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv6.ProtocolNumber}),
+			"forwarding":        fs.newIPForwardingFile(ctx, root, k.RootNetworkNamespace(), ipv6.ProtocolNumber),
 			"keep_addr_on_down": fs.newInode(ctx, root, 0644, &ipv6KeepAddrOnDown{stack: stack}),
 		}
 	case "net/ipv6/conf/default":
@@ -687,36 +687,104 @@ func (d *tcpMemData) writeSizeLocked(size inet.TCPBufferSize) error {
 	}
 }
 
+// ipForwardingFile binds the opened sysctl to the caller's network namespace.
+//
+// +stateify savable
+type ipForwardingFile struct {
+	kernfs.DynamicBytesFile
+
+	root     *inet.Namespace
+	protocol tcpip.NetworkProtocolNumber
+}
+
+var _ kernfs.Inode = (*ipForwardingFile)(nil)
+
+func (fs *filesystem) newIPForwardingFile(ctx context.Context, creds *auth.Credentials, root *inet.Namespace, protocol tcpip.NetworkProtocolNumber) kernfs.Inode {
+	f := &ipForwardingFile{root: root, protocol: protocol}
+	f.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+	return f
+}
+
+// getNamespace returns a reference to the namespace used for this lookup.
+func (f *ipForwardingFile) getNamespace(ctx context.Context) *inet.Namespace {
+	if task := kernel.TaskFromContext(ctx); task != nil {
+		return task.GetNetworkNamespace()
+	}
+	f.root.IncRef()
+	return f.root
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (f *ipForwardingFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	ns := f.getNamespace(ctx)
+	if ns == nil {
+		return linuxerr.ENOENT
+	}
+	defer ns.DecRef(ctx)
+	if ns.Stack() == nil {
+		return linuxerr.ENOENT
+	}
+	if ats.MayExec() || (ats.MayWrite() && !mayWriteForwarding(creds, ns)) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
+// mayWriteForwarding reports whether creds may write the IP forwarding
+// sysctls in ns.
+func mayWriteForwarding(creds *auth.Credentials, ns *inet.Namespace) bool {
+	return creds.EffectiveKUID == auth.RootKUID || creds.HasCapabilityIn(linux.CAP_NET_ADMIN, ns.UserNamespace())
+}
+
+// Open implements kernfs.Inode.Open.
+func (f *ipForwardingFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	ns := f.getNamespace(ctx)
+	if ns == nil {
+		return nil, linuxerr.ENOENT
+	}
+	if ns.Stack() == nil {
+		ns.DecRef(ctx)
+		return nil, linuxerr.ENOENT
+	}
+	fd := &networkNamespaceFD{ns: ns}
+	if err := fd.InitWithImpl(fd, rp.Mount(), d, &ipForwarding{ns: ns, protocol: f.protocol}, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		ns.DecRef(ctx)
+		return nil, err
+	}
+	return fd.VFSFileDescription(), nil
+}
+
+// networkNamespaceFD keeps the opened network namespace alive.
+//
+// +stateify savable
+type networkNamespaceFD struct {
+	kernfs.DynamicBytesFD
+
+	ns *inet.Namespace
+}
+
+var _ vfs.FileDescriptionImpl = (*networkNamespaceFD)(nil)
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (fd *networkNamespaceFD) Release(ctx context.Context) {
+	fd.ns.DecRef(ctx)
+}
+
 // ipForwarding implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/ip_forward and /proc/sys/net/ipv6/conf/all/forwarding.
 //
 // +stateify savable
 type ipForwarding struct {
-	kernfs.DynamicBytesFile
-
-	stack    inet.Stack `state:"wait"`
-	mu       sync.Mutex `state:"nosave"`
+	ns       *inet.Namespace
 	protocol tcpip.NetworkProtocolNumber
-
-	// enabled is the last value successfully written here, which may differ
-	// from the forwarding state of individual interfaces.
-	//
-	// +checklocks:mu
-	enabled bool
 }
 
 var _ vfs.WritableDynamicBytesSource = (*ipForwarding)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
-//
-// +checklocksexclude:ipf.mu
 func (ipf *ipForwarding) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	ipf.mu.Lock()
-	enabled := ipf.enabled
-	ipf.mu.Unlock()
-
 	val := "0\n"
-	if enabled {
+	if ipf.ns.Stack().Forwarding(ipf.protocol) {
 		// Linux preserves the written integer; this file reports a boolean,
 		// so a nonzero value such as "2" is read back as "1".
 		val = "1\n"
@@ -726,25 +794,22 @@ func (ipf *ipForwarding) Generate(ctx context.Context, buf *bytes.Buffer) error 
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
-//
-// +checklocksexclude:ipf.mu
 func (ipf *ipForwarding) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if !mayWriteForwarding(auth.CredentialsFromContext(ctx), ipf.ns) {
+		return 0, linuxerr.EPERM
+	}
 	if offset != 0 {
 		// No need to handle partial writes thus far.
 		return 0, linuxerr.EINVAL
 	}
-	buf := make([]int32, 1)
-	n, err := ParseInt32Vec(ctx, src, buf)
+	var values [1]int32
+	n, err := ParseInt32Vec(ctx, src, values[:])
 	if err != nil || n == 0 {
 		return 0, err
 	}
-	enabled := buf[0] != 0
-	ipf.mu.Lock()
-	defer ipf.mu.Unlock()
-	if err := ipf.stack.SetForwarding(ipf.protocol, enabled); err != nil {
+	if err := ipf.ns.Stack().SetForwarding(ipf.protocol, values[0] != 0); err != nil {
 		return 0, err
 	}
-	ipf.enabled = enabled
 	return n, nil
 }
 

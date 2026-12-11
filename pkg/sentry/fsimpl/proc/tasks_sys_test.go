@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -143,24 +144,13 @@ func TestRejectedTCPSACKWrite(t *testing.T) {
 	}
 }
 
-type forwardingTestStack struct {
-	*inet.TestStack
-	forwarding map[tcpip.NetworkProtocolNumber]bool
-}
-
-func (s *forwardingTestStack) SetForwarding(protocol tcpip.NetworkProtocolNumber, enable bool) error {
-	s.forwarding[protocol] = enable
-	return s.TestStack.SetForwarding(protocol, enable)
-}
-
 // TestConfigureIPForwarding tests the implementation of
-// /proc/sys/net/ipv4/ip_forward and /proc/sys/net/ipv6/conf/{all,default}/forwarding.
+// /proc/sys/net/ipv4/ip_forward and /proc/sys/net/ipv6/conf/all/forwarding.
 func TestConfigureIPForwarding(t *testing.T) {
-	ctx := context.Background()
-	s := &forwardingTestStack{
-		TestStack:  inet.NewTestStack(),
-		forwarding: make(map[tcpip.NetworkProtocolNumber]bool),
-	}
+	userNS := auth.NewRootUserNamespace()
+	ctx := auth.ContextWithCredentials(context.Background(), auth.NewRootCredentials(userNS))
+	s := inet.NewTestStack()
+	ns := inet.NewRootNamespace(s, nil, userNS)
 
 	cases := []struct {
 		comment string
@@ -215,10 +205,11 @@ func TestConfigureIPForwarding(t *testing.T) {
 		t.Run(proto.name, func(t *testing.T) {
 			for _, c := range cases {
 				t.Run(c.comment, func(t *testing.T) {
-					clear(s.forwarding)
-					s.forwarding[proto.protocol] = c.initial
+					if err := s.SetForwarding(proto.protocol, c.initial); err != nil {
+						t.Fatal(err)
+					}
 
-					file := &ipForwarding{stack: s, protocol: proto.protocol, enabled: c.initial}
+					file := &ipForwarding{ns: ns, protocol: proto.protocol}
 
 					// Write the values.
 					src := usermem.BytesIOSequence([]byte(c.str))
@@ -227,8 +218,20 @@ func TestConfigureIPForwarding(t *testing.T) {
 					}
 
 					// Read the values from the stack and check them.
-					if got, want := s.forwarding[proto.protocol], c.final; got != want {
-						t.Errorf("s.forwarding[%v] incorrect; got: %v, want: %v", proto.protocol, got, want)
+					if got, want := s.Forwarding(proto.protocol), c.final; got != want {
+						t.Errorf("Forwarding(%v) = %t, want %t", proto.protocol, got, want)
+					}
+
+					var buf bytes.Buffer
+					if err := file.Generate(ctx, &buf); err != nil {
+						t.Fatalf("file.Generate(): %v", err)
+					}
+					want := "0\n"
+					if c.final {
+						want = "1\n"
+					}
+					if got := buf.String(); got != want {
+						t.Errorf("file.Generate() = %q, want %q", got, want)
 					}
 				})
 			}
@@ -236,8 +239,7 @@ func TestConfigureIPForwarding(t *testing.T) {
 	}
 
 	t.Run("rejected write", func(t *testing.T) {
-		ctx := contexttest.Context(t)
-		ipf := &ipForwarding{stack: &readOnlySysctlTestStack{TestStack: inet.NewTestStack()}}
+		ipf := &ipForwarding{ns: inet.NewRootNamespace(&readOnlySysctlTestStack{TestStack: inet.NewTestStack()}, nil, userNS)}
 		if n, err := ipf.Write(ctx, nil, usermem.BytesIOSequence([]byte("1\n")), 0); n != 0 || err != linuxerr.EACCES {
 			t.Fatalf("Write() = (%d, %v), want (0, %v)", n, err, linuxerr.EACCES)
 		}
@@ -251,9 +253,8 @@ func TestConfigureIPForwarding(t *testing.T) {
 	})
 
 	t.Run("concurrent readback", func(t *testing.T) {
-		ctx := contexttest.Context(t)
-		ipf := &ipForwarding{stack: inet.NewTestStack()}
-		// Leave the read and write unordered so race builds check the shared flag.
+		ipf := &ipForwarding{ns: inet.NewRootNamespace(inet.NewTestStack(), nil, userNS)}
+		// Leave the read and write unordered so race builds check the namespace's forwarding state.
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Go(func() {

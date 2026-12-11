@@ -46,8 +46,8 @@ func (fs *filesystem) newTaskNetDir(ctx context.Context, task *kernel.Task) kern
 	var contents map[string]kernfs.Inode
 	var stack inet.Stack
 	if netns := task.GetNetworkNamespace(); netns != nil {
-		netns.DecRef(ctx)
 		stack = netns.Stack()
+		netns.DecRef(ctx)
 	}
 	if stack != nil {
 		const (
@@ -85,6 +85,12 @@ func (fs *filesystem) newTaskNetDir(ctx context.Context, task *kernel.Task) kern
 			"unix":   fs.newInode(ctx, root, 0444, &netUnixData{kernel: k}),
 		}
 
+		if _, ok := stack.(inet.NFLogInventory); ok {
+			f := &netfilterLogFile{task: task}
+			f.DynamicBytesFile.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0444)
+			contents["netfilter"] = fs.newStaticDir(ctx, root, map[string]kernfs.Inode{"nf_log": f})
+		}
+
 		if stack.SupportsIPv6() {
 			contents["if_inet6"] = fs.newInode(ctx, root, 0444, &ifinet6{stack: stack})
 			contents["ipv6_route"] = fs.newInode(ctx, root, 0444, newStaticFile(""))
@@ -94,6 +100,53 @@ func (fs *filesystem) newTaskNetDir(ctx context.Context, task *kernel.Task) kern
 	}
 
 	return fs.newTaskOwnedDir(ctx, task, fs.NextIno(), 0555, contents)
+}
+
+// +stateify savable
+type netfilterLogFile struct {
+	kernfs.DynamicBytesFile
+
+	task *kernel.Task
+}
+
+// Open implements kernfs.Inode.Open.
+func (f *netfilterLogFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	ns := f.task.GetNetworkNamespace()
+	if ns == nil {
+		return nil, linuxerr.ENOENT
+	}
+	if _, ok := ns.Stack().(inet.NFLogInventory); !ok {
+		ns.DecRef(ctx)
+		return nil, linuxerr.ENOENT
+	}
+	fd := &networkNamespaceFD{ns: ns}
+	if err := fd.InitWithImpl(fd, rp.Mount(), d, &netfilterLogData{ns: ns}, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		ns.DecRef(ctx)
+		return nil, err
+	}
+	return fd.VFSFileDescription(), nil
+}
+
+// +stateify savable
+type netfilterLogData struct {
+	ns *inet.Namespace
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (f *netfilterLogData) Generate(_ context.Context, buf *bytes.Buffer) error {
+	inventory, ok := f.ns.Stack().(inet.NFLogInventory)
+	if !ok {
+		return linuxerr.ENOENT
+	}
+	selected := inventory.NFLogSelectedFamilies()
+	for family := range inet.NFLogFamilyCount {
+		name := "NONE"
+		if selected&(1<<family) != 0 {
+			name = inet.NFLogBackend
+		}
+		fmt.Fprintf(buf, "%2d %s (%s)\n", family, name, inet.NFLogBackend)
+	}
+	return nil
 }
 
 // ifinet6 implements vfs.DynamicBytesSource for /proc/net/if_inet6.
