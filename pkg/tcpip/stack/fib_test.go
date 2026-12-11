@@ -291,6 +291,66 @@ func TestConnectHonorsBoundDevicePolicy(t *testing.T) {
 	}
 }
 
+func TestOutputDNATMatchesPacketPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		proto   tcpip.NetworkProtocolNumber
+		option  tcpip.SockOptInt
+		src     netip.Addr
+		dst     netip.Addr
+		backend netip.Addr
+	}{
+		{"IPv4", ipv4.ProtocolNumber, tcpip.IPv4TOSOption, fibAddr(10, 0, 0, 2), fibAddr(203, 0, 113, 1), fibAddr(192, 0, 2, 1)},
+		{"IPv6", ipv6.ProtocolNumber, tcpip.IPv6TrafficClassOption, netip.MustParseAddr("2001:db8:1::2"), netip.MustParseAddr("2001:db8:2::1"), netip.MustParseAddr("2001:db8:3::1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			if err := s.CreateNIC(fibEth0, channel.New(4, 1500, "")); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+			if err := s.AddProtocolAddress(fibEth0, tcpip.ProtocolAddress{Protocol: tc.proto, AddressWithPrefix: tcpip.FullPrefix(tc.src)}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(tc.dst, 0).Masked(), NIC: fibEth0})
+			rule := stack.PolicyRule{
+				Priority: 100, Action: stack.RuleActionProhibit,
+				Src: tc.src, SrcLen: uint8(tc.src.BitLen()),
+				Dst: tc.backend, DstLen: uint8(tc.backend.BitLen()),
+				TOS: 0x10, Mark: 17, MarkMask: 0xffffffff,
+			}
+			if err := s.AddRule(tc.proto, rule, stack.RuleInsert{}); err != nil {
+				t.Fatalf("AddRule: %v", err)
+			}
+			ipt := s.IPTables()
+			table := ipt.GetTable(stack.NATID, tc.src.Is6())
+			i := table.BuiltinChains[stack.Output]
+			table.Rules[i].Filter = stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true}
+			table.Rules[i].Target = &stack.DNATTarget{NetworkProtocol: tc.proto, Addr: tc.backend, ChangeAddress: true}
+			table.Rules[i+1].Target = &stack.AcceptTarget{}
+			ipt.ForceReplaceTable(stack.NATID, table, tc.src.Is6())
+
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, tc.proto, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			ep.SocketOptions().SetMark(17)
+			if err := ep.SetSockOptInt(tc.option, 0x10); err != nil {
+				t.Fatalf("SetSockOptInt: %v", err)
+			}
+			dst := tcpip.FullAddress{Addr: tc.dst, Port: 8080}
+			_, err = ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: &dst})
+			if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
+				t.Fatalf("Write after DNAT = %v, want prohibited", err)
+			}
+		})
+	}
+}
+
 func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
 	dst := fibAddr(192, 0, 2, 1)
 	for _, tc := range []struct {

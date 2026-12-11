@@ -623,10 +623,11 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 			return nil
 		}
 
-		// Find a new route for the rewritten destination, like Linux
-		// ip_route_me_harder. As there, the packet's source address does not
-		// restrict the route and is left unchanged.
-		newRoute, err := stk.FindRouteFlow(stack.RouteFlow{Mark: pkt.Mark}, 0 /* nic id */, netip.Addr{} /* localAddr */, newDstAddr, header.IPv4ProtocolNumber, false /* multicastLoop */)
+		// The packet source participates in policy matching but does not
+		// constrain address selection on the new output interface.
+		tos, _ := netHeader.TOS()
+		flow := stack.RouteFlow{Mark: pkt.Mark, Source: netHeader.SourceAddress(), TOS: tos}
+		newRoute, err := stk.FindRouteFlow(flow, 0, netip.Addr{}, newDstAddr, ProtocolNumber, false /* multicastLoop */)
 		if err != nil {
 			e.stats.ip.OutgoingPacketErrors.Increment()
 			return err // Drop the packet
