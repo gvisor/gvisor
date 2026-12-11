@@ -712,7 +712,6 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 		pma := pseg.ValuePtr()
 		if (invalidatePrivate && pma.private) || (invalidateShared && !pma.private) {
 			pseg = mm.pmas.Isolate(pseg, ar)
-			pma = pseg.ValuePtr()
 			if !didUnmapAS {
 				// Unmap all of ar, not just pseg.Range(), to minimize host
 				// syscalls. AddressSpace mappings must be removed before
@@ -740,11 +739,7 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 				mm.unmapASLocked(unmapAR)
 				didUnmapAS = true
 			}
-			if !pma.nonresident {
-				mm.removeRSSLocked(pseg.Range())
-			}
-			pma.file.DecRef(pseg.fileRange())
-			pseg = mm.pmas.Remove(pseg).NextSegment()
+			pseg = mm.dropPMALocked(pseg)
 		} else {
 			pseg = pseg.NextSegment()
 		}

@@ -85,6 +85,7 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 		p.nonresident = true
 		p.internalMappings = safemem.BlockSeq{}
 		mm.removeRSSLocked(ar)
+		mm.swappedBytes += uint64(ar.Length())
 		reclaimed += uint64(ar.Length())
 	}
 	mm.swapCursor = addr
@@ -98,6 +99,28 @@ func (mm *MemoryManager) swapInLocked(pseg pmaIterator) error {
 		return err
 	}
 	p.nonresident = false
+	mm.swappedBytes -= uint64(pseg.Range().Length())
 	mm.addRSSLocked(pseg.Range())
 	return nil
+}
+
+// SwappedBytes returns the size of private mappings awaiting page-in.
+//
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) SwappedBytes() uint64 {
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	return mm.swappedBytes
+}
+
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) dropPMALocked(pseg pmaIterator) pmaIterator {
+	p := pseg.ValuePtr()
+	if p.nonresident {
+		mm.swappedBytes -= uint64(pseg.Range().Length())
+	} else {
+		mm.removeRSSLocked(pseg.Range())
+	}
+	p.file.DecRef(pseg.fileRange())
+	return mm.pmas.Remove(pseg).NextSegment()
 }

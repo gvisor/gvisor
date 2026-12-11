@@ -147,6 +147,9 @@ type MemoryManager struct {
 	// +checklocks:activeMu
 	swapCursor hostarch.Addr `state:"nosave"`
 
+	// +checklocks:activeMu
+	swappedBytes uint64
+
 	// curRSS is the resident span of pmas, excluding swapped pages. It is
 	// reported as the MemoryManager's RSS.
 	//
