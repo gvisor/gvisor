@@ -755,3 +755,36 @@ func TestMountDirectory(t *testing.T) {
 	default:
 	}
 }
+
+func TestDirectIOAlignmentOK(t *testing.T) {
+	const both = unix.STATX_DIOALIGN | unix.STATX_DIO_READ_ALIGN
+	for _, tc := range []struct {
+		name      string
+		mask      uint32
+		offset    uint32
+		readAlign uint32
+		mem       uint32
+		wantRead  bool
+		wantWrite bool
+	}{
+		{name: "not reported"},
+		{name: "512-byte sectors", mask: unix.STATX_DIOALIGN, offset: 512, mem: 512, wantRead: true, wantWrite: true},
+		{name: "4 KiB sectors", mask: unix.STATX_DIOALIGN, offset: 4096, mem: 4096, wantRead: true, wantWrite: true},
+		{name: "8 KiB sectors", mask: unix.STATX_DIOALIGN, offset: 8192, mem: 512},
+		{name: "8 KiB memory alignment", mask: unix.STATX_DIOALIGN, offset: 512, mem: 8192},
+		{name: "O_DIRECT not supported", mask: unix.STATX_DIOALIGN},
+		{name: "64 KiB writes, 4 KiB reads", mask: both, offset: 65536, readAlign: 4096, mem: 512, wantRead: true},
+		{name: "64 KiB writes, 8 KiB reads", mask: both, offset: 65536, readAlign: 8192, mem: 512},
+		{name: "read alignment same as writes", mask: both, offset: 4096, mem: 512, wantRead: true, wantWrite: true},
+		{name: "read alignment not reported", mask: unix.STATX_DIOALIGN, offset: 65536, readAlign: 4096, mem: 512},
+		{name: "4 KiB reads, 8 KiB memory alignment", mask: both, offset: 65536, readAlign: 4096, mem: 8192},
+	} {
+		stx := unix.Statx_t{Mask: tc.mask, Dio_offset_align: tc.offset, Dio_read_offset_align: tc.readAlign, Dio_mem_align: tc.mem}
+		if got := directIOAlignmentOK(&stx, true /* read */); got != tc.wantRead {
+			t.Errorf("%s: directIOAlignmentOK(read) = %t, want %t", tc.name, got, tc.wantRead)
+		}
+		if got := directIOAlignmentOK(&stx, false /* read */); got != tc.wantWrite {
+			t.Errorf("%s: directIOAlignmentOK(write) = %t, want %t", tc.name, got, tc.wantWrite)
+		}
+	}
+}
