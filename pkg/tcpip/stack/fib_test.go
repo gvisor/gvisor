@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -449,6 +450,125 @@ func TestLookupRouteAnswersLikeRouteGet(t *testing.T) {
 	rt, err = s.LookupRoute(stack.RouteFlow{}, 0, netip.Addr{}, fibAddr(8, 8, 8, 8), ipv4.ProtocolNumber)
 	if err != nil || rt.NIC != fibEth0 || rt.TableID() != tcpip.RouteTableMain {
 		t.Errorf("unmarked LookupRoute = (%+v, %v), want NIC %d in the table main", rt, err, fibEth0)
+	}
+}
+
+// TestReplyToAPodUsesItsHostRouteBesideTheBlockBlackhole checks the lookup of a
+// reply from a node address to a pod. The link of the pod has no address, and
+// the reply pins that link. A host route to the pod comes before the blackhole
+// route of the pod block, so the reply goes out through the link of the pod, as
+// it does on Linux.
+func TestReplyToAPodUsesItsHostRouteBesideTheBlockBlackhole(t *testing.T) {
+	s := newFibStack(t)
+	const cali = tcpip.NICID(3)
+	if err := s.CreateNICWithOptions(cali, channel.New(8, 1500, ""), stack.NICOptions{Name: "cali0"}); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	s.AddRoute(tcpip.Route{Destination: fibSubnet(t, 10, 42, 0, 0, 26), RouteAttrs: tcpip.RouteAttrs{Type: tcpip.RouteTypeBlackhole}})
+	s.AddRoute(tcpip.Route{Destination: fibSubnet(t, 10, 42, 0, 7, 32), NIC: cali})
+
+	r, err := s.FindRoute(cali, fibAddr(10, 0, 0, 2), fibAddr(10, 42, 0, 7), ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRoute of the reply to the pod = %v, want a route through the link of the pod", err)
+	}
+	defer r.Release()
+	if r.NICID() != cali {
+		t.Errorf("the reply leaves through NIC %d, want %d", r.NICID(), cali)
+	}
+	if _, err := s.FindRoute(cali, fibAddr(10, 0, 0, 2), fibAddr(10, 42, 0, 8), ipv4.ProtocolNumber, false); err == nil {
+		t.Errorf("FindRoute of a reply to another address of the block succeeded, want the blackhole error")
+	}
+}
+
+// TestRouteOfNamedSourceFollowsTheMostSpecificRoute checks the lookup of a
+// packet from an address that the caller names. The address belongs to eth0,
+// and the default route leaves through eth0. A host route to the pod through a
+// link without an address is more specific, so the packet leaves through it,
+// as on Linux, where the source address does not choose the route.
+func TestRouteOfNamedSourceFollowsTheMostSpecificRoute(t *testing.T) {
+	s := newFibStack(t)
+	const cali = tcpip.NICID(3)
+	if err := s.CreateNICWithOptions(cali, channel.New(8, 1500, ""), stack.NICOptions{Name: "cali0"}); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if _, err := s.SetNICForwarding(cali, ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetNICForwarding: %v", err)
+	}
+	s.AddRoute(tcpip.Route{Destination: fibSubnet(t, 10, 42, 0, 7, 32), NIC: cali})
+
+	r, err := s.FindRoute(0, fibAddr(10, 0, 0, 2), fibAddr(10, 42, 0, 7), ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRoute = %v", err)
+	}
+	defer r.Release()
+	if r.NICID() != cali {
+		t.Errorf("a packet from the address of eth0 to the pod leaves through NIC %d, want %d", r.NICID(), cali)
+	}
+	if got := r.LocalAddress(); got != fibAddr(10, 0, 0, 2) {
+		t.Errorf("the source address is %s, want 10.0.0.2", got)
+	}
+}
+
+// TestSourceAddressOfARouteWithoutAddressIsStable checks the source address of
+// a packet that leaves through a link without an address. Linux takes the first
+// address in the order of the interface index and skips the loopback link, so
+// the answer is the same for each call.
+func TestSourceAddressOfARouteWithoutAddressIsStable(t *testing.T) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	t.Cleanup(func() { s.Close() })
+	for _, n := range []struct {
+		id       tcpip.NICID
+		name     string
+		loopback bool
+		addr     netip.Prefix
+	}{
+		{1, "lo", true, netip.PrefixFrom(fibAddr(127, 0, 0, 1), 8)},
+		{2, "eth0", false, netip.PrefixFrom(fibAddr(10, 0, 2, 15), 24)},
+		{3, "q0", false, netip.PrefixFrom(fibAddr(10, 6, 0, 1), 24)},
+		{4, "cali0", false, netip.Prefix{}},
+	} {
+		var ep stack.LinkEndpoint = channel.New(8, 1500, "")
+		if n.loopback {
+			ep = loopback.New()
+		}
+		if err := s.CreateNICWithOptions(n.id, ep, stack.NICOptions{Name: n.name}); err != nil {
+			t.Fatalf("CreateNIC %s: %v", n.name, err)
+		}
+		if !n.addr.IsValid() {
+			continue
+		}
+		if err := s.AddProtocolAddress(n.id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: n.addr}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress %s: %v", n.name, err)
+		}
+	}
+	if _, err := s.SetNICForwarding(4, ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetNICForwarding: %v", err)
+	}
+	s.AddRoute(tcpip.Route{Destination: fibSubnet(t, 10, 5, 0, 2, 32), NIC: 4})
+
+	for i := 0; i < 100; i++ {
+		r, err := s.FindRoute(0, netip.Addr{}, fibAddr(10, 5, 0, 2), ipv4.ProtocolNumber, false)
+		if err != nil {
+			t.Fatalf("FindRoute = %v", err)
+		}
+		got := r.LocalAddress()
+		r.Release()
+		if got != fibAddr(10, 0, 2, 15) {
+			t.Fatalf("call %d: the source address is %s, want 10.0.2.15", i, got)
+		}
+	}
+	// The stack keeps the order of the NICs between calls, so a NIC that leaves
+	// must change the answer of the next call.
+	if err := s.RemoveNIC(2); err != nil {
+		t.Fatalf("RemoveNIC: %v", err)
+	}
+	r, err := s.FindRoute(0, netip.Addr{}, fibAddr(10, 5, 0, 2), ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRoute after RemoveNIC = %v", err)
+	}
+	defer r.Release()
+	if got := r.LocalAddress(); got != fibAddr(10, 6, 0, 1) {
+		t.Errorf("the source address after eth0 left is %s, want 10.6.0.1", got)
 	}
 }
 
