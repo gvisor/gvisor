@@ -32,6 +32,50 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
+func TestCreateNICPreservesVXLANAcrossRestore(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	t.Cleanup(s.Destroy)
+	ep, err := New(s, Config{ID: overlayNIC, VNI: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateNIC(overlayNIC, ep); err != nil {
+		ep.Close()
+		t.Fatal(err)
+	}
+	route := subnetRoute(ip4(192, 0, 2, 1), overlayNIC)
+	s.SetRouteTable([]tcpip.Route{route})
+	s.Pause()
+	if _, sockets := countGlobalVxlanEntriesForStacks(weak.Make(s)); sockets != 0 {
+		t.Fatal("Pause left the VXLAN listener bound")
+	}
+
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, &s); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	var restored *stack.Stack
+	if _, err := state.Load(context.Background(), &buf, &restored); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	t.Cleanup(restored.Destroy)
+	restored.ResetConfig()
+	restored.SetRouteTable(nil)
+	restored.Restore()
+	if !restored.CheckNIC(overlayNIC) {
+		t.Fatal("restored stack has no enabled VXLAN NIC")
+	}
+	if routes := restored.GetRouteTable(); len(routes) != 1 || routes[0].NIC != overlayNIC || routes[0].Destination != route.Destination {
+		t.Errorf("restored routes = %v, want %v", routes, route)
+	}
+	if _, sockets := countGlobalVxlanEntriesForStacks(weak.Make(restored)); sockets != 1 {
+		t.Errorf("restored VXLAN listeners = %d, want 1", sockets)
+	}
+}
+
 func TestStateRoundTripEndpointFDBAndOverlayTraffic(t *testing.T) {
 	cfgA := Config{VNI: 42, Port: 4789, Learning: true}
 	cfgB := Config{
