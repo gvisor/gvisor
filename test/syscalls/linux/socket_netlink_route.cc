@@ -5786,6 +5786,43 @@ PosixErrorOr<std::pair<int, int>> UpVethPair() {
   return std::make_pair(veth1, veth2);
 }
 
+TEST(NetlinkRouteTest, RouteFromAddressOnAnotherInterface) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  const auto [owner, egress] = ASSERT_NO_ERRNO_AND_VALUE(UpVethPair());
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  sockaddr_in local = {};
+  local.sin_family = AF_INET;
+  ASSERT_EQ(inet_pton(AF_INET, "192.0.2.1", &local.sin_addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, owner, AF_INET, 32, &local.sin_addr,
+                                   sizeof(local.sin_addr)));
+  sockaddr_in remote = {};
+  remote.sin_family = AF_INET;
+  remote.sin_port = htons(9);
+  ASSERT_EQ(inet_pton(AF_INET, "198.51.100.2", &remote.sin_addr), 1);
+  ASSERT_NO_ERRNO(AddUnicastRoute(egress, AF_INET, 32, &remote.sin_addr,
+                                  sizeof(remote.sin_addr)));
+
+  FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_THAT(bind(sock.get(), AsSockAddr(&local), sizeof(local)),
+              SyscallSucceeds());
+  ASSERT_THAT(connect(sock.get(), AsSockAddr(&remote), sizeof(remote)),
+              SyscallSucceeds());
+  sockaddr_in bound = {};
+  socklen_t len = sizeof(bound);
+  ASSERT_THAT(getsockname(sock.get(), AsSockAddr(&bound), &len),
+              SyscallSucceeds());
+  EXPECT_EQ(bound.sin_addr.s_addr, local.sin_addr.s_addr);
+}
+
 // A new route to a destination that already has a route through another
 // interface is announced without NLM_F_EXCL (fib_table_insert,
 // fib6_add_rt2node).

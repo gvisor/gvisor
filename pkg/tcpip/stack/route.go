@@ -15,8 +15,10 @@
 package stack
 
 import (
+	"cmp"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -46,6 +48,9 @@ type Route struct {
 
 	// outgoingNIC is the interface this route uses to write packets.
 	outgoingNIC *nic
+
+	// weakHost permits a local source address on a different interface.
+	weakHost bool
 
 	// linkRes is set if link address resolution is enabled for this protocol on
 	// the route's NIC.
@@ -493,8 +498,10 @@ func (r *Route) isValidForOutgoingRLocked() bool {
 		return false
 	}
 
-	// If the source NIC and outgoing NIC are different, make sure the stack has
-	// forwarding enabled, or the packet will be handled locally.
+	// A source borrowed from another NIC must still belong to a live NIC.
+	if r.weakHost {
+		return r.localAddressNIC.Enabled()
+	}
 	if r.outgoingNIC != r.localAddressNIC && !isNICForwarding(r.localAddressNIC, r.NetProto()) && (!r.outgoingNIC.stack.handleLocal || !r.outgoingNIC.hasAddress(r.NetProto(), r.RemoteAddress())) {
 		return false
 	}
@@ -600,4 +607,51 @@ func (r *Route) ConfirmReachable() {
 	if entry := r.getCachedNeighborEntry(); entry != nil {
 		entry.handleUpperLevelConfirmation()
 	}
+}
+
+type nicOrderSnapshot struct {
+	nics []*nic
+}
+
+func (s *Stack) nicsChanged() {
+	s.fib.nicOrder.Store(nil)
+}
+
+// +checklocksread:s.mu
+func (s *Stack) sourceNICOrderRLocked() []*nic {
+	if snap := s.fib.nicOrder.Load(); snap != nil {
+		return snap.nics
+	}
+	snap := &nicOrderSnapshot{nics: make([]*nic, 0, len(s.nics))}
+	for _, n := range s.nics {
+		snap.nics = append(snap.nics, n)
+	}
+	slices.SortFunc(snap.nics, func(a, b *nic) int {
+		if a.IsLoopback() != b.IsLoopback() {
+			if a.IsLoopback() {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	s.fib.nicOrder.Store(snap)
+	return snap.nics
+}
+
+// +checklocksread:s.mu
+func (s *Stack) weakHostRouteRLocked(outgoing *nic, localAddr, remoteAddr netip.Addr, route *tcpip.Route, proto tcpip.NetworkProtocolNumber, multicastLoop bool) *Route {
+	for _, owner := range s.sourceNICOrderRLocked() {
+		if owner == outgoing || !owner.Enabled() || !owner.hasAddress(proto, localAddr) {
+			continue
+		}
+		addr := s.getAddressEP(owner, localAddr, remoteAddr, netip.Addr{}, proto)
+		if addr == nil {
+			continue
+		}
+		r := makeRoute(proto, route.Gateway, localAddr, remoteAddr, outgoing, owner, addr, s.handleLocal, multicastLoop, route.MTU)
+		r.weakHost = true
+		return r
+	}
+	return nil
 }
