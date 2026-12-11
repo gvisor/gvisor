@@ -491,7 +491,18 @@ func TestOutputDNATMatchesPacketPolicy(t *testing.T) {
 			if err := s.AddProtocolAddress(fibEth0, tcpip.ProtocolAddress{Protocol: tc.proto, AddressWithPrefix: tcpip.FullPrefix(tc.src)}, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress: %v", err)
 			}
-			s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(tc.dst, 0).Masked(), NIC: fibEth0})
+			wg0 := channel.New(4, 1500, "")
+			if err := s.CreateNIC(fibWG0, wg0); err != nil {
+				t.Fatalf("CreateNIC(wg0): %v", err)
+			}
+			if err := s.AddProtocolAddress(fibWG0, tcpip.ProtocolAddress{Protocol: tc.proto, AddressWithPrefix: tcpip.FullPrefix(tc.backend.Next())}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(wg0): %v", err)
+			}
+			if err := s.SetForwardingDefaultAndAllNICs(tc.proto, true); err != nil {
+				t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+			}
+			s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(tc.dst), NIC: fibEth0})
+			s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(tc.backend), NIC: fibWG0})
 			rule := stack.PolicyRule{
 				Priority: 100, Action: stack.RuleActionProhibit,
 				Src: tc.src, SrcLen: uint8(tc.src.BitLen()),
@@ -522,6 +533,29 @@ func TestOutputDNATMatchesPacketPolicy(t *testing.T) {
 			_, err = ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: &dst})
 			if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
 				t.Fatalf("Write after DNAT = %v, want prohibited", err)
+			}
+
+			ep.SocketOptions().SetMark(0)
+			if err := ep.SocketOptions().SetBindToDevice(int32(fibEth0)); err != nil {
+				t.Fatalf("SetBindToDevice(eth0): %v", err)
+			}
+			_, err = ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: &dst})
+			if _, ok := err.(*tcpip.ErrNetworkUnreachable); !ok {
+				t.Fatalf("Write bound to eth0 after DNAT = %v, want network unreachable", err)
+			}
+			if err := ep.SocketOptions().SetBindToDevice(0); err != nil {
+				t.Fatalf("SetBindToDevice(0): %v", err)
+			}
+			if _, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: &dst}); err != nil {
+				t.Fatalf("Write unbound after DNAT: %v", err)
+			}
+			pkt := wg0.Read()
+			if pkt == nil {
+				t.Fatal("no packet on wg0 after unbound DNAT")
+			}
+			defer pkt.DecRef()
+			if got := pkt.Network().DestinationAddress(); got != tc.backend {
+				t.Fatalf("packet on wg0 sent to %s, want %s", got, tc.backend)
 			}
 		})
 	}
