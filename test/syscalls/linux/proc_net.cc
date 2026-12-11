@@ -713,6 +713,35 @@ TEST(ProcSysNetIpv6KeepAddrOnDown, CanReadAndWrite) {
   EXPECT_EQ(buf, to_write);
 }
 
+TEST(ProcSysNetNeighbor, CollectionThresholdsAreIndependent) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          IsRunningWithHostinet());
+  const FileDescriptor parent =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore([&] {
+    EXPECT_THAT(setns(parent.get(), CLONE_NEWNET), SyscallSucceeds());
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  constexpr char kV4[] = "/proc/sys/net/ipv4/neigh/default/gc_thresh";
+  constexpr char kV6[] = "/proc/sys/net/ipv6/neigh/default/gc_thresh";
+  // Linux can restrict the default table settings to the initial namespace.
+  SKIP_IF(!IsRunningOnGvisor() &&
+          access(absl::StrCat(kV4, 1).c_str(), F_OK) != 0 && errno == ENOENT);
+  for (int i = 1; i <= 3; ++i) {
+    const std::string v4 = absl::StrCat(kV4, i);
+    const std::string v6 = absl::StrCat(kV6, i);
+    ASSERT_NO_ERRNO(SetContents(v4, absl::StrCat(i * 100, "\n")));
+    ASSERT_NO_ERRNO(SetContents(v6, absl::StrCat(i * 101, "\n")));
+  }
+  for (int i = 1; i <= 3; ++i) {
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(absl::StrCat(kV4, i))),
+              absl::StrCat(i * 100, "\n"));
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(absl::StrCat(kV6, i))),
+              absl::StrCat(i * 101, "\n"));
+  }
+}
+
 TEST(ProcSysNetIpv4DevicePolicy, SettingsBelongToNetworkNamespace) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||

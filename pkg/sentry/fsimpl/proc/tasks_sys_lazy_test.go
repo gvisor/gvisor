@@ -190,9 +190,9 @@ func TestSysDirLinkCountBeforePopulate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StatAt(%s): %v", p, err)
 	}
-	// ipv6 has a single subdirectory, conf.
-	if stat.Nlink != 3 {
-		t.Errorf("%s has link count %d, want 3", p, stat.Nlink)
+	// ipv6 has two subdirectories, conf and neigh.
+	if stat.Nlink != 4 {
+		t.Errorf("%s has link count %d, want 4", p, stat.Nlink)
 	}
 	if sysDirAt(t, s, p).populated.Load() {
 		t.Errorf("StatAt(%s) populated the directory", p)
