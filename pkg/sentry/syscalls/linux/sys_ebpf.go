@@ -15,14 +15,19 @@
 package linux
 
 import (
+	"strings"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/ebpf"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/bpffs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/ebpffd"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // cgroupBPFAttachCheckAncestors checks that the attachment is not blocked by eBPF flags in parent cgroups.
@@ -328,6 +333,11 @@ func Bpf(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *k
 	attrAddr := args[1].Pointer()
 	size := args[2].Uint()
 
+	if cmd == linux.BPF_OBJ_PIN || cmd == linux.BPF_OBJ_GET {
+		fd, err := bpfObjPinGet(t, cmd, attrAddr, int(size))
+		return fd, nil, err
+	}
+
 	// Copy in BPF attr struct from userspace
 	attr, err := copyInBPFAttr(t, cmd, attrAddr, int(size))
 	if err != nil {
@@ -415,4 +425,241 @@ func copyInBPFAttr(t *kernel.Task, cmd int32, addr hostarch.Addr, size int) (lin
 	}
 
 	return bpfAttr, nil
+}
+
+// bpfObjAttr mirrors the anonymous struct used by BPF_OBJ_PIN and
+// BPF_OBJ_GET in union bpf_attr. It is parsed manually because
+// pkg/abi/linux does not define a typed variant for these commands.
+type bpfObjAttr struct {
+	pathname  uint64
+	bpfFd     uint32
+	fileFlags uint32
+	pathFd    int32
+}
+
+// bpfObjAttrSize is the size of the BPF_OBJ_* attribute variant
+// (offsetofend(path_fd)).
+const bpfObjAttrSize = 20
+
+// bpfObjFlagPathFD, bpfObjFlagRDOnly and bpfObjFlagWROnly are the
+// BPF_F_PATH_FD, BPF_F_RDONLY and BPF_F_WRONLY flag values from
+// include/uapi/linux/bpf.h, which pkg/abi/linux does not yet define.
+const (
+	bpfObjFlagRDOnly  = 1 << 3
+	bpfObjFlagWROnly  = 1 << 4
+	bpfObjFlagPathFD  = 1 << 14
+	bpfObjFlagAccMode = bpfObjFlagRDOnly | bpfObjFlagWROnly
+)
+
+// copyInBPFObjAttr fetches and parses the attribute for BPF_OBJ_PIN and
+// BPF_OBJ_GET, applying the same tail-zero checks as copyInBPFAttr.
+func copyInBPFObjAttr(t *kernel.Task, addr hostarch.Addr, size int) (bpfObjAttr, error) {
+	var attr bpfObjAttr
+	if size < 0 || size > int(hostarch.PageSize) {
+		return attr, linuxerr.E2BIG
+	}
+
+	var buf [bpfObjAttrSize]byte
+	if copySize := min(size, bpfObjAttrSize); copySize > 0 {
+		if _, err := t.CopyInBytes(addr, buf[:copySize]); err != nil {
+			return attr, err
+		}
+	}
+	attr.pathname = hostarch.ByteOrder.Uint64(buf[0:8])
+	attr.bpfFd = hostarch.ByteOrder.Uint32(buf[8:12])
+	attr.fileFlags = hostarch.ByteOrder.Uint32(buf[12:16])
+	attr.pathFd = int32(hostarch.ByteOrder.Uint32(buf[16:20]))
+
+	if size > linux.BPF_ATTR_SIZE {
+		tail := make([]byte, size-linux.BPF_ATTR_SIZE)
+		if _, err := t.CopyInBytes(addr+hostarch.Addr(linux.BPF_ATTR_SIZE), tail); err != nil {
+			return attr, err
+		}
+		for _, b := range tail {
+			if b != 0 {
+				return attr, linuxerr.E2BIG
+			}
+		}
+	}
+
+	if size > bpfObjAttrSize {
+		tail := make([]byte, min(size, linux.BPF_ATTR_SIZE)-bpfObjAttrSize)
+		if _, err := t.CopyInBytes(addr+hostarch.Addr(bpfObjAttrSize), tail); err != nil {
+			return attr, err
+		}
+		for _, b := range tail {
+			if b != 0 {
+				return attr, linuxerr.EINVAL
+			}
+		}
+	}
+
+	return attr, nil
+}
+
+// bpfObjPinGet implements the BPF_OBJ_PIN and BPF_OBJ_GET commands of
+// bpf(2), analogous to kernel/bpf/syscall.c:bpf_obj_pin() and
+// bpf_obj_get().
+func bpfObjPinGet(t *kernel.Task, cmd int32, attrAddr hostarch.Addr, size int) (uintptr, error) {
+	attr, err := copyInBPFObjAttr(t, attrAddr, size)
+	if err != nil {
+		return 0, err
+	}
+
+	switch cmd {
+	case linux.BPF_OBJ_PIN:
+		return 0, bpfObjPin(t, &attr)
+	case linux.BPF_OBJ_GET:
+		return bpfObjGet(t, &attr)
+	default:
+		return 0, linuxerr.EINVAL
+	}
+}
+
+// bpfObjPathFD returns the dirfd to use for an BPF_OBJ_* path resolution.
+func bpfObjPathFD(attr *bpfObjAttr) (int32, error) {
+	if attr.fileFlags&bpfObjFlagPathFD == 0 {
+		if attr.pathFd != 0 {
+			return 0, linuxerr.EINVAL
+		}
+		return linux.AT_FDCWD, nil
+	}
+	return attr.pathFd, nil
+}
+
+// bpfObjPin implements bpf(2) BPF_OBJ_PIN: it pins the eBPF program referred
+// to by attr.bpfFd into the bpffs directory named by attr.pathname.
+func bpfObjPin(t *kernel.Task, attr *bpfObjAttr) error {
+	// The pinned object must be a program; other object types are
+	// unsupported. This mirrors bpf_fd_probe_obj() in Linux, which runs
+	// before any path resolution.
+	if attr.fileFlags&^bpfObjFlagPathFD != 0 {
+		return linuxerr.EINVAL
+	}
+	file := t.GetFile(int32(attr.bpfFd))
+	if file == nil {
+		return linuxerr.EBADF
+	}
+	defer file.DecRef(t)
+	progFD, ok := file.Impl().(*ebpffd.ProgramFD)
+	if !ok {
+		return linuxerr.EINVAL
+	}
+
+	pathFD, err := bpfObjPathFD(attr)
+	if err != nil {
+		return err
+	}
+	pathname, err := t.CopyInString(hostarch.Addr(attr.pathname), linux.PATH_MAX)
+	if err != nil {
+		return err
+	}
+	if pathname == "" {
+		return linuxerr.ENOENT
+	}
+	trimmed := strings.TrimRight(pathname, "/")
+	if trimmed == "" {
+		// filename_create() rejects LAST_ROOT final components.
+		return linuxerr.EEXIST
+	}
+	split := strings.LastIndexByte(trimmed, '/') + 1
+	parentPath := fspath.Parse(pathname[:split])
+	leaf := fspath.Parse(pathname[split:])
+
+	// Resolve the parent directory. A relative path with no remaining
+	// components resolves to the dirfd (or working directory).
+	tpop, err := getTaskPathOperation(t, pathFD, parentPath, allowEmptyPath, followFinalSymlink, 0)
+	if err != nil {
+		return err
+	}
+	defer tpop.Release(t)
+
+	creds := t.Credentials()
+	parentVD, err := t.Kernel().VFS().GetDentryAt(t, creds, &tpop.pop, &vfs.GetDentryOptions{
+		CheckSearchable: true,
+	})
+	if err != nil {
+		return err
+	}
+	defer parentVD.DecRef(t)
+
+	if leaf.Begin.String() == "." || leaf.Begin.String() == ".." {
+		// filename_create() rejects non-LAST_NORM final components.
+		return linuxerr.EEXIST
+	}
+
+	// The object mode is S_IFREG | (0600 & ~umask), matching bpf_obj_do_pin().
+	mode := linux.FileMode(0600) &^ linux.FileMode(t.FSContext().Umask())
+	return bpffs.PinProgram(t, creds, parentVD, leaf, progFD.Program(), mode)
+}
+
+// bpfObjGet implements bpf(2) BPF_OBJ_GET: it retrieves the eBPF program
+// pinned at attr.pathname and returns a new file descriptor referring to it,
+// analogous to kernel/bpf/inode.c:bpf_obj_get_user().
+func bpfObjGet(t *kernel.Task, attr *bpfObjAttr) (uintptr, error) {
+	if attr.bpfFd != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if attr.fileFlags&^(bpfObjFlagAccMode|bpfObjFlagPathFD) != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if attr.fileFlags&bpfObjFlagRDOnly != 0 && attr.fileFlags&bpfObjFlagWROnly != 0 {
+		// bpf_get_file_flag() rejects conflicting access modes.
+		return 0, linuxerr.EINVAL
+	}
+
+	pathFD, err := bpfObjPathFD(attr)
+	if err != nil {
+		return 0, err
+	}
+	pathname, err := copyInPath(t, hostarch.Addr(attr.pathname))
+	if err != nil {
+		return 0, err
+	}
+
+	tpop, err := getTaskPathOperation(t, pathFD, pathname, disallowEmptyPath, followFinalSymlink, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer tpop.Release(t)
+
+	vd, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &tpop.pop, &vfs.GetDentryOptions{})
+	if err != nil {
+		return 0, err
+	}
+	defer vd.DecRef(t)
+
+	// path_permission() in bpf_obj_do_get(): the requested access mode is
+	// checked before the inode type. Programs are always handed out as
+	// read-write file descriptors, but the access mode still gates the
+	// permission check on the pinned file.
+	var accessTypes vfs.AccessTypes
+	switch {
+	case attr.fileFlags&bpfObjFlagWROnly != 0:
+		accessTypes = vfs.MayWrite
+	case attr.fileFlags&bpfObjFlagRDOnly != 0:
+		accessTypes = vfs.MayRead
+	default:
+		// No access-mode flag selects O_RDWR in bpf_get_file_flag().
+		accessTypes = vfs.MayRead | vfs.MayWrite
+	}
+
+	prog, err := bpffs.ProgramOf(t, t.Credentials(), vd, accessTypes)
+	if err != nil {
+		return 0, err
+	}
+
+	// bpf_prog_new_fd() creates an anonymous-inode file descriptor,
+	// independent of the pinned dentry.
+	file, err := ebpffd.New(t, t.Kernel().VFS(), uint32(linux.O_RDWR), prog)
+	if err != nil {
+		return 0, err
+	}
+	defer file.DecRef(t)
+
+	fd, err := t.NewFDFrom(0, file, kernel.FDFlags{CloseOnExec: true})
+	if err != nil {
+		return 0, err
+	}
+	return uintptr(fd), nil
 }

@@ -351,10 +351,12 @@ func TestCgroupMountpointExists(t *testing.T) {
 	defer s.Destroy()
 	pop := s.PathOpAtRoot("/fs")
 	s.AssertAllDirentTypes(s.ListDirents(pop), map[string]testutil.DirentType{
+		"bpf":    linux.DT_DIR,
 		"cgroup": linux.DT_DIR,
 	})
 	pop = s.PathOpAtRoot("/fs/cgroup")
 	s.AssertAllDirentTypes(s.ListDirents(pop), map[string]testutil.DirentType{ /*empty*/ })
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/fs/bpf")), map[string]testutil.DirentType{ /*empty*/ })
 }
 
 // Check that sysfs creates the required PCI paths for V4 TPUs.

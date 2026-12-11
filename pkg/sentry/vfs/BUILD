@@ -255,3 +255,19 @@ go_test(
         "//pkg/waiter",
     ],
 )
+
+go_test(
+    name = "superblock_owner_test",
+    size = "small",
+    srcs = ["superblock_owner_external_test.go"],
+    deps = [
+        ":vfs",
+        "//pkg/context",
+        "//pkg/refs",
+        "//pkg/sentry/fsimpl/bpffs",
+        "//pkg/sentry/fsimpl/nsfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/ktime",
+        "//pkg/state",
+    ],
+)
