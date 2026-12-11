@@ -649,6 +649,49 @@ TEST(ElfTest, UnalignedOffset) {
   }
 }
 
+TEST(ElfTest, LoadSegmentPagePermissions) {
+  // Put text immediately after the segment containing the ELF headers.
+  // Only the 16 KiB guest ABI rejects conflicting subpage permissions.
+  const struct {
+    uint32_t first_flags;
+    size_t text_offset;
+    bool conflict;
+  } cases[] = {
+      {PF_R, 4096, true},
+      {0, 4096, true},
+      {PF_R | PF_X, 4096, false},
+      {PF_R, 16384, false},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(absl::StrCat("flags=", tc.first_flags,
+                              ", text offset=", tc.text_offset));
+    ElfBinary<64> elf = StandardElf();
+    auto text = elf.phdrs.back();
+    elf.phdrs.back().p_flags = tc.first_flags;
+    elf.phdrs.back().p_filesz = tc.text_offset;
+    elf.phdrs.back().p_memsz = tc.text_offset;
+    text.p_offset = tc.text_offset;
+    text.p_vaddr += tc.text_offset;
+    elf.phdrs.push_back(text);
+    elf.header.e_entry = text.p_vaddr;
+    elf.header.e_phnum = elf.phdrs.size();
+    const size_t headers = sizeof(elf.header) + elf.phdrs.size() * sizeof(text);
+    elf.data.insert(elf.data.begin(), tc.text_offset - headers, 0);
+
+    TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+    pid_t child;
+    int execve_errno;
+    auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+        ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+    if (IsRunningOnGvisor() && kPageSize == 16384 && tc.conflict) {
+      EXPECT_EQ(execve_errno, ENOEXEC);
+    } else {
+      ASSERT_EQ(execve_errno, 0);
+      ASSERT_NO_ERRNO(WaitStopped(child));
+    }
+  }
+}
+
 // Linux will allow PT_LOAD segments to overlap.
 TEST(ElfTest, DirectlyOverlappingSegments) {
   // NOTE(b/37289926): see PIEOutOfOrderSegments.
