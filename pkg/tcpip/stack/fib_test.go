@@ -25,6 +25,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const (
@@ -42,10 +45,10 @@ func fibSubnet(t *testing.T, a, b, c, d byte, prefix int) netip.Prefix {
 // newFibStack returns a stack with eth0 (10.0.0.2/24) and wg0 (10.9.0.2/32).
 // The table main holds the route to 10.0.0.0/24 and a default route through
 // 10.0.0.1 on eth0, as a host with one uplink has.
-func newFibStack(t *testing.T) *stack.Stack {
+func newFibStack(t *testing.T, transports ...stack.TransportProtocolFactory) *stack.Stack {
 	t.Helper()
-	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
-	t.Cleanup(func() { s.Close() })
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: transports})
+	t.Cleanup(s.Destroy)
 	for _, n := range []struct {
 		id   tcpip.NICID
 		name string
@@ -249,6 +252,41 @@ func TestRuleSourceAndInterfaceMatches(t *testing.T) {
 	}
 	if got, err := outgoingNIC(t, s, stack.RouteFlow{InputNIC: fibWG0}, dst); err != nil || got != fibEth0 {
 		t.Errorf("packet from wg0 = (%d, %v), want NIC %d", got, err, fibEth0)
+	}
+}
+
+func TestConnectHonorsBoundDevicePolicy(t *testing.T) {
+	for _, proto := range []tcpip.TransportProtocolNumber{tcp.ProtocolNumber, udp.ProtocolNumber} {
+		s := newFibStack(t, tcp.NewProtocol, udp.NewProtocol)
+		if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+			t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+		}
+		ep, err := s.NewEndpoint(proto, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatalf("NewEndpoint(%d): %v", proto, err)
+		}
+		defer ep.Close()
+		if err := ep.SocketOptions().SetBindToDevice(int32(fibWG0)); err != nil {
+			t.Fatalf("SetBindToDevice: %v", err)
+		}
+		dst := tcpip.FullAddress{Addr: fibAddr(192, 0, 2, 1), Port: 8080}
+		err = ep.Connect(dst)
+		if _, ok := err.(*tcpip.ErrNetworkUnreachable); !ok {
+			t.Fatalf("protocol %d: Connect without a route on wg0 = %v, want network unreachable", proto, err)
+		}
+		s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibWG0})
+		if err := s.AddRule(ipv4.ProtocolNumber, stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, OutputName: "wg0"}, stack.RuleInsert{}); err != nil {
+			t.Fatalf("AddRule: %v", err)
+		}
+		err = ep.Connect(dst)
+		if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
+			t.Errorf("protocol %d: Connect bound to wg0 = %v, want prohibited", proto, err)
+		}
+		dst.NIC = fibEth0
+		err = ep.Connect(dst)
+		if _, ok := err.(*tcpip.ErrHostUnreachable); !ok {
+			t.Errorf("protocol %d: Connect with conflicting NIC = %v, want host unreachable", proto, err)
+		}
 	}
 }
 

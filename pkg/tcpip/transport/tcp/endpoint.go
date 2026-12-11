@@ -2596,7 +2596,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	}
 
 	// Find a route to the desired destination.
-	r, err := e.stack.FindRouteFlow(stack.RouteFlow{Mark: e.ops.GetMark(), TOS: e.sendTOS}, nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
+	r, err := e.stack.FindRouteFlow(stack.RouteFlow{Mark: e.ops.GetMark(), TOS: e.sendTOS, BoundNIC: tcpip.NICID(e.ops.GetBindToDevice())}, nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}

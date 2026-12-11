@@ -1802,6 +1802,10 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 
 // FindRouteFlow creates a route using policy routing selectors.
 func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
+	id, err := flow.outputNIC(id)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1881,7 +1885,7 @@ func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteA
 			if !onlyGlobalAddresses || !isNICForwarding(nic, netProto) {
 				continue
 			}
-			if id != 0 {
+			if id != 0 && flow.BoundNIC == 0 {
 				// An explicit source NIC still prefers a route on that NIC.
 				if chosenRoute.Equal(tcpip.Route{}) {
 					chosenRoute = *route
