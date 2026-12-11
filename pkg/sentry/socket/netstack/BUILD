@@ -86,8 +86,10 @@ go_test(
     deps = [
         ":netstack",
         "//pkg/abi/linux",
+        "//pkg/buffer",
         "//pkg/context",
         "//pkg/marshal/primitive",
+        "//pkg/sentry/inet",
         "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/syserr",
         "//pkg/tcpip",

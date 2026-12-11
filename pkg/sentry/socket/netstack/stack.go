@@ -1126,10 +1126,10 @@ func (s *Stack) SetTCPRecovery(recovery inet.TCPLossRecovery) error {
 
 func interfaceStats(ni *stack.NICInfo) inet.StatDev {
 	return inet.StatDev{
-		0: ni.Stats.Rx.Bytes.Value(),
-		1: ni.Stats.Rx.Packets.Value(),
-		8: ni.Stats.Tx.Bytes.Value(),
-		9: ni.Stats.Tx.Packets.Value(),
+		0: ni.RxBytes,
+		1: ni.RxPackets,
+		8: ni.TxBytes,
+		9: ni.TxPackets,
 	}
 }
 
