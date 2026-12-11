@@ -897,6 +897,9 @@ func TestRestoreNamespacePolicyDoesNotReattachRoutesToReusedNICID(t *testing.T) 
 	if err := s.SetIPv4DeviceSetting("default", stack.IPv4RPFilter, 1); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.SetNeighborGCThreshold(ipv4.ProtocolNumber, 2, 321); err != nil {
+		t.Fatal(err)
+	}
 	snapshot := s.SaveNamespacePolicy()
 	restored := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
 	t.Cleanup(restored.Destroy)
@@ -908,6 +911,9 @@ func TestRestoreNamespacePolicyDoesNotReattachRoutesToReusedNICID(t *testing.T) 
 	}
 	if got, err := restored.IPv4DeviceSetting("replacement", stack.IPv4RPFilter); err != nil || got != 1 {
 		t.Errorf("replacement rp_filter = (%d, %v), want the namespace default 1", got, err)
+	}
+	if got, err := restored.NeighborGCThreshold(ipv4.ProtocolNumber, 2); err != nil || got != 321 {
+		t.Errorf("restored gc_thresh3 = (%d, %v), want 321", got, err)
 	}
 	_, err := restored.LookupRoute(stack.RouteFlow{}, 0, netip.Addr{}, dst, ipv4.ProtocolNumber)
 	if _, ok := err.(*tcpip.ErrRouteBlackhole); !ok {
