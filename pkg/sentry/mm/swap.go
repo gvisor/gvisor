@@ -76,7 +76,7 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 		mm.unmapASLocked(ar)
 		if err := mm.mf.SwapOut(off, id); err != nil {
 			lastErr = err
-			if err == linuxerr.ENOSPC {
+			if err == linuxerr.ENOSPC || err == linuxerr.EDQUOT {
 				break
 			}
 			continue

@@ -18,7 +18,10 @@ import (
 	"bytes"
 	"compress/zlib"
 	"io"
+	"time"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -31,15 +34,52 @@ const (
 	maxSwapPages = 64 << 10
 )
 
+// SwapAccount tracks uncompressed pages charged to a memory cgroup. The
+// first three methods run under MemoryFile.mu and must not enter the VFS or
+// take cgroup hierarchy locks. SwapDelay runs on the faulting task instead.
+type SwapAccount interface {
+	SwapFull() bool
+	ChargeSwap()
+	UnchargeSwap()
+	SwapDelay(context.Context) time.Duration
+}
+
+// SetSwapAccount binds a non-root controller at creation and after restore.
+// ReparentCgroupCharges removes the binding when the controller retires.
+func (f *MemoryFile) SetSwapAccount(id uint32, account SwapAccount) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.swap.accounts == nil {
+		f.swap.accounts = make(map[uint32]SwapAccount)
+	}
+	f.swap.accounts[id] = account
+}
+
+// SwapDelay returns a delay for a user fault while above memory.swap.high.
+func (f *MemoryFile) SwapDelay(ctx context.Context, id uint32) time.Duration {
+	if !f.swap.active.Load() {
+		return 0
+	}
+	f.mu.Lock()
+	account := f.swap.accounts[id]
+	f.mu.Unlock()
+	if account == nil {
+		return 0
+	}
+	return account.SwapDelay(ctx)
+}
+
 // swapStore belongs to one MemoryFile. Its mutex also serializes reuse of the
 // codec workspace. Slots live with the corresponding memory accounting entries.
 type swapStore struct {
-	bytes int
-	pages int
-	out   bytes.Buffer
-	in    bytes.Reader
-	enc   *zlib.Writer
-	dec   io.ReadCloser
+	accounts map[uint32]SwapAccount
+	active   atomicbitops.Bool
+	bytes    int
+	pages    int
+	out      bytes.Buffer
+	in       bytes.Reader
+	enc      *zlib.Writer
+	dec      io.ReadCloser
 }
 
 // Each slot has its own identity so that equal adjacent pages remain distinct.
@@ -58,6 +98,9 @@ func (s *swapStore) reserve(data []byte) (*swapPage, error) {
 	}
 	s.bytes += len(data)
 	s.pages++
+	if s.pages == 1 {
+		s.active.Store(true)
+	}
 	return &swapPage{data: data}, nil
 }
 
@@ -122,6 +165,17 @@ func (s *swapStore) read(slot *swapPage, dst []byte) error {
 func (s *swapStore) release(slot *swapPage) {
 	s.bytes -= len(slot.data)
 	s.pages--
+	if s.pages == 0 {
+		s.active.Store(false)
+	}
+}
+
+func (s *swapStore) drop(ma *memAcctInfo) {
+	if account := s.accounts[ma.memCgID]; account != nil {
+		account.UnchargeSwap()
+	}
+	s.release(ma.swap)
+	ma.swap = nil
 }
 
 // NextSwapCandidate returns the first committed anonymous page in fr charged
@@ -153,6 +207,10 @@ func (f *MemoryFile) SwapOut(off uint64, id uint32) error {
 	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil || !ma.knownCommitted || ma.memCgID != id || ma.kind != usage.Anonymous {
 		return linuxerr.EAGAIN
 	}
+	account := f.swap.accounts[id]
+	if account != nil && account.SwapFull() {
+		return linuxerr.EDQUOT
+	}
 	page := f.chunksLoad()[off/chunkSize].sliceAt(fr)
 	slot, err := f.swap.put(page)
 	if err != nil {
@@ -164,6 +222,9 @@ func (f *MemoryFile) SwapOut(off uint64, id uint32) error {
 	}
 	ma = f.memAcct.Isolate(seg, fr).ValuePtr()
 	ma.swap = slot
+	if account != nil {
+		account.ChargeSwap()
+	}
 	ma.knownCommitted = false
 	ma.commitSeq = f.commitSeq
 	f.knownCommittedBytes -= fr.Length()
@@ -190,8 +251,7 @@ func (f *MemoryFile) SwapIn(off uint64) error {
 	if err := f.swap.read(ma.swap, f.chunksLoad()[off/chunkSize].sliceAt(fr)); err != nil {
 		return err
 	}
-	f.swap.release(ma.swap)
-	ma.swap = nil
+	f.swap.drop(ma)
 	ma.knownCommitted = true
 	ma.commitSeq = 0
 	f.knownCommittedBytes += fr.Length()

@@ -75,6 +75,9 @@ func (f *MemoryFile) CgroupUsage(dst map[uint32]CgroupMemoryStats) (CgroupMemory
 func (f *MemoryFile) ReparentCgroupCharges(retired, ancestor uint32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The ancestor already includes every swapped page in this subtree.
+	// Future page-ins and frees now uncharge it via the new owner ID.
+	delete(f.swap.accounts, retired)
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		ma := s.ValuePtr()
 		if ma.memCgID != retired {

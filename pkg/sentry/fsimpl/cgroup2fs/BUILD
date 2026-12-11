@@ -21,6 +21,7 @@ go_library(
         "memory_limits.go",
         "memory_reclaim.go",
         "memory_stat.go",
+        "memory_swap.go",
         "pids.go",
         "pids_mutex.go",
         "save_restore.go",
@@ -58,16 +59,19 @@ go_test(
     size = "small",
     srcs = [
         "cgroup_freeze_credit_test.go",
+        "memory_swap_test.go",
         "resource_accounting_test.go",
     ],
     embed = [":cgroup2fs"],
     deps = [
         "//pkg/context",
+        "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/memutil",
         "//pkg/sentry/kernel",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/usage",
+        "//pkg/usermem",
     ],
 )
 

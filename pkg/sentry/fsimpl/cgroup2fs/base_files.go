@@ -58,6 +58,14 @@ func (f *cgroupInterfaceFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d
 		ns = t.GetCgroupNamespace() // ref taken
 	}
 	fd := &interfaceFD{ns: ns}
+	if writable, ok := data.(*cgroupSourceWritable); ok {
+		if peak, ok := writable.src.(*memorySwapPeak); ok {
+			fd.swapPeak = &memorySwapPeak{m: peak.m}
+			perOpen := *writable
+			perOpen.src = fd.swapPeak
+			data = &perOpen
+		}
+	}
 	if err := fd.InitWithImpl(fd, rp.Mount(), d, data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
 		if ns != nil {
 			ns.DecRef(ctx)
@@ -76,12 +84,17 @@ type interfaceFD struct {
 
 	// ns is the cgroup namespace of the task that opened this fd at open time.
 	ns *kernel.CgroupNamespace
+
+	swapPeak *memorySwapPeak
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *interfaceFD) Release(ctx context.Context) {
 	if fd.ns != nil {
 		fd.ns.DecRef(ctx)
+	}
+	if fd.swapPeak != nil {
+		fd.swapPeak.release()
 	}
 	fd.DynamicBytesFD.Release(ctx)
 }
