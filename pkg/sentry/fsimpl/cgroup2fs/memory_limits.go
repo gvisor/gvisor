@@ -54,7 +54,7 @@ func (fs *filesystem) updateMemoryEnforcer(m *memory) {
 	e := &fs.memoryEnforcer
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !m.isActive() || m.maxBytes.Load() == math.MaxInt64 {
+	if !m.isActive() || (m.maxBytes.Load() == math.MaxInt64 && m.highBytes.Load() == math.MaxInt64) {
 		delete(e.limited, m)
 		return
 	}
@@ -167,12 +167,25 @@ func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) 
 		log.Debugf("cgroup2: scanning memory limits: %v", err)
 		return false
 	}
+	progress := make(map[uint32]bool)
+	for _, m := range limited {
+		fs.treeMu.RLock()
+		if generation != fs.memoryGeneration {
+			fs.treeMu.RUnlock()
+			return true
+		}
+		req := m.planReclaim(ctx, charged) // +checklocksforce: m.c.fs is fs.
+		fs.treeMu.RUnlock()
+		if req.target != 0 {
+			req.reclaim(ctx, charged, progress)
+		}
+	}
 	fs.treeMu.RLock()
 	defer fs.treeMu.RUnlock()
 	if generation != fs.memoryGeneration {
 		return true
 	}
-	return checkMemorySubtree(ctx, fs.root.Inode().(*cgroup), charged).nearLimit // +checklocksforce: root belongs to fs.
+	return checkMemorySubtree(ctx, fs.root.Inode().(*cgroup), charged, progress).nearLimit // +checklocksforce: root belongs to fs.
 }
 
 // +stateify savable
@@ -208,16 +221,18 @@ func (g *oomGate) allow(over bool, present map[*kernel.ThreadGroup]struct{}) boo
 type memoryPressure struct {
 	used      uint64
 	nearLimit bool
+	reclaimed bool
 	killed    bool
 }
 
 // +checklocksread:c.fs.treeMu
-func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgalloc.CgroupMemoryStats) memoryPressure {
+func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgalloc.CgroupMemoryStats, progress map[uint32]bool) memoryPressure {
 	var pressure memoryPressure
 	for child := range c.children {
-		p := checkMemorySubtree(ctx, child, charged) // +checklocksforce: child.fs is c.fs.
+		p := checkMemorySubtree(ctx, child, charged, progress) // +checklocksforce: child.fs is c.fs.
 		pressure.used += p.used
 		pressure.nearLimit = pressure.nearLimit || p.nearLimit
+		pressure.reclaimed = pressure.reclaimed || p.reclaimed
 		pressure.killed = pressure.killed || p.killed
 	}
 	m, ok := c.ctrls[kernel.Cgroup2Memory].(*memory)
@@ -225,8 +240,10 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		return pressure
 	}
 	s := charged[m.id]
-	pressure.used += s.Anonymous + s.Tmpfs + s.Ramdiskfs + s.UnevictablePageCache
+	pressure.used += pressureBytes(s)
+	pressure.reclaimed = pressure.reclaimed || progress[m.id]
 	limit := uint64(m.maxBytes.Load())
+	pressure.nearLimit = pressure.nearLimit || pressure.used >= uint64(m.highBytes.Load())/2
 	if limit == math.MaxInt64 {
 		return pressure
 	}
@@ -235,7 +252,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		m.oomGate = oomGate{}
 		return pressure
 	}
-	if !pressure.killed {
+	if !pressure.killed && !pressure.reclaimed {
 		pressure.killed = m.killOverLimit(ctx, limit) // +checklocksforce: m.c is c.
 	}
 	return pressure

@@ -201,6 +201,10 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		f.mu.Lock()
 	}
 
+	if f.swap.pages != 0 {
+		return fmt.Errorf("cannot checkpoint %d swapped pages without their data", f.swap.pages)
+	}
+
 	// Ensure that there are no pending evictions.
 	if len(f.evictable) != 0 {
 		panic(fmt.Sprintf("evictions still pending for %d users; call StartEvictions and WaitForEvictions before SaveTo", len(f.evictable)))

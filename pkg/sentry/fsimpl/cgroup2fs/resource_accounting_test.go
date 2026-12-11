@@ -130,3 +130,33 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 		}
 	}
 }
+
+func TestPressureReclaimsAnonymousPagesBeforeOOM(t *testing.T) {
+	ctx := context.Background()
+	page := uint64(hostarch.PageSize)
+	c := &cgroup{fs: &filesystem{}}
+	m := &memory{c: c, id: 7}
+	m.highBytes.Store(int64(page))
+	m.maxBytes.Store(int64(2 * page))
+	c.fs.treeMu.Lock()
+	defer c.fs.treeMu.Unlock()
+	c.ctrls[kernel.Cgroup2Memory] = m
+	s := pgalloc.CgroupMemoryStats{}
+	s.Anonymous, s.PageCache = 3*page, 4*page
+	charged := map[uint32]pgalloc.CgroupMemoryStats{m.id: s}
+	req := m.planReclaim(ctx, charged) // +checklocksforce: m.c is c.
+	if req.target != 2*page || len(req.owners) != 1 || req.owners[0] != m {
+		t.Fatalf("reclaim target %d, owners %v: want two anonymous pages from this cgroup", req.target, req.owners)
+	}
+	if got := m.events[memoryHitHigh].Load(); got != 1 {
+		t.Errorf("high events = %d, want 1", got)
+	}
+	p := checkMemorySubtree(ctx, c, charged, map[uint32]bool{m.id: true})
+	if p.killed || !p.nearLimit || p.used != 3*page {
+		t.Fatalf("pressure after partial reclaim = %+v, want a rescan without killing", p)
+	}
+	m.highBytes.Store(int64(4 * page))
+	if got := m.planReclaim(ctx, charged).target; got != page { // +checklocksforce: m.c is c.
+		t.Errorf("hard limit reclaim target = %d, want %d", got, page)
+	}
+}

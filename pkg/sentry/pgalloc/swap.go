@@ -21,6 +21,8 @@ import (
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 // Bound both compressed data and metadata, even for a stream of zero pages.
@@ -115,4 +117,82 @@ func (s *swapStore) read(slot *swapPage, dst []byte) error {
 func (s *swapStore) release(slot *swapPage) {
 	s.bytes -= len(slot.data)
 	s.pages--
+}
+
+// NextSwapCandidate returns the first committed anonymous page in fr charged
+// to id. The caller must hold a reference on fr.
+func (f *MemoryFile) NextSwapCandidate(fr memmap.FileRange, id uint32) (uint64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil {
+		return 0, false
+	}
+	for seg := f.memAcct.FindSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; seg = seg.NextSegment() {
+		ma := seg.ValuePtr()
+		if ma.knownCommitted && ma.memCgID == id && ma.kind == usage.Anonymous {
+			return max(fr.Start, seg.Start()), true
+		}
+	}
+	return 0, false
+}
+
+// SwapOut replaces one page with a compressed slot. The caller holds the
+// sole reference, excludes new users and has revoked all address space
+// mappings. A failed admission leaves the original backing intact.
+func (f *MemoryFile) SwapOut(off uint64, id uint32) error {
+	fr := memmap.FileRange{Start: off, End: off + uint64(hostarch.PageSize)}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seg := f.memAcct.FindSegment(off)
+	ma := seg.ValuePtr()
+	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil || !ma.knownCommitted || ma.memCgID != id || ma.kind != usage.Anonymous {
+		return linuxerr.EAGAIN
+	}
+	page := f.chunksLoad()[off/chunkSize].sliceAt(fr)
+	slot, err := f.swap.put(page)
+	if err != nil {
+		return err
+	}
+	if err := f.decommitFile(fr); err != nil {
+		f.swap.release(slot)
+		return err
+	}
+	ma = f.memAcct.Isolate(seg, fr).ValuePtr()
+	ma.swap = slot
+	ma.knownCommitted = false
+	ma.commitSeq = f.commitSeq
+	f.knownCommittedBytes -= fr.Length()
+	if !f.opts.DisableMemoryAccounting {
+		usage.MemoryAccounting.Dec(fr.Length(), ma.kind, id)
+	}
+	return nil
+}
+
+// SwapIn restores the contents before the caller makes the page accessible.
+// A sibling after fork may have already restored the shared backing.
+func (f *MemoryFile) SwapIn(off uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seg := f.memAcct.FindSegment(off)
+	ma := seg.ValuePtr()
+	if ma.swap == nil {
+		return nil
+	}
+	fr := seg.Range()
+	if err := f.commitFile(fr); err != nil {
+		return err
+	}
+	if err := f.swap.read(ma.swap, f.chunksLoad()[off/chunkSize].sliceAt(fr)); err != nil {
+		return err
+	}
+	f.swap.release(ma.swap)
+	ma.swap = nil
+	ma.knownCommitted = true
+	ma.commitSeq = 0
+	f.knownCommittedBytes += fr.Length()
+	if !f.opts.DisableMemoryAccounting {
+		usage.MemoryAccounting.Inc(fr.Length(), ma.kind, ma.memCgID)
+	}
+	f.memAcct.Unisolate(seg)
+	return nil
 }
