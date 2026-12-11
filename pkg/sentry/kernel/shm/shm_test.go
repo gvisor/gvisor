@@ -15,12 +15,26 @@
 package shm
 
 import (
+	"math"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 )
+
+func TestSegmentPageRoundingOverflow(t *testing.T) {
+	r := NewRegistry(nil)
+	ctx := context.Background()
+	r.MaxSegmentBytes.Store(math.MaxUint64 - 1)
+	if _, err := r.FindOrCreate(ctx, 1, 0, math.MaxUint64, 0600, true, false, false); err != linuxerr.EINVAL {
+		t.Fatalf("size above shmmax: got %v, want EINVAL", err)
+	}
+	r.MaxSegmentBytes.Store(math.MaxUint64)
+	if _, err := r.FindOrCreate(ctx, 1, 0, math.MaxUint64, 0600, true, false, false); err != linuxerr.ENOSPC {
+		t.Fatalf("page rounding overflow at shmmax: got %v, want ENOSPC", err)
+	}
+}
 
 func TestSegmentCreationLimits(t *testing.T) {
 	r := NewRegistry(nil)

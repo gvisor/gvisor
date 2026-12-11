@@ -190,7 +190,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 	if val, ok := hostarch.Addr(size).RoundUp(); ok {
 		sizeAligned = uint64(val)
 	} else {
-		return nil, linuxerr.EINVAL
+		return nil, linuxerr.ENOSPC
 	}
 
 	if numPages := sizeAligned >> hostarch.PageShift; r.totalPages+numPages > r.MaxPages.Load() {
