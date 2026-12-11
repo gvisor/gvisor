@@ -206,7 +206,8 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 		mark = l.listenEP.ops.GetMark()
 	}
 
-	route, err := l.stack.FindRouteFlow(stack.RouteFlow{Mark: mark}, s.pkt.NICID, s.pkt.Network().DestinationAddress(), s.pkt.Network().SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+	nicID := s.replyNIC(l.listenEP)
+	route, err := l.stack.FindRouteFlow(stack.RouteFlow{Mark: mark}, nicID, s.pkt.Network().DestinationAddress(), s.pkt.Network().SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		return nil, err // +checklocksignore
 	}
@@ -215,7 +216,7 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	n.mu.Lock()
 	n.ops.SetV6Only(l.v6Only)
 	n.TransportEndpointInfo.ID = s.id
-	n.boundNICID = s.pkt.NICID
+	n.boundNICID = nicID
 	n.route = route
 	n.effectiveNetProtos = []tcpip.NetworkProtocolNumber{s.pkt.NetworkProtocolNumber}
 	n.ops.SetReceiveBufferSize(int64(l.rcvWnd), false /* notify */)
@@ -552,7 +553,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		}
 
 		net := s.pkt.Network()
-		route, err := e.stack.FindRouteFlow(stack.RouteFlow{Mark: e.ops.GetMark(), TOS: e.sendTOS}, s.pkt.NICID, net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+		route, err := e.stack.FindRouteFlow(stack.RouteFlow{Mark: e.ops.GetMark(), TOS: e.sendTOS}, s.replyNIC(e), net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
 		if err != nil {
 			return err
 		}
