@@ -64,6 +64,26 @@ func TestMain(m *testing.M) {
 	}
 }
 
+func TestStubAddressRange(t *testing.T) {
+	for _, tc := range []struct {
+		pageSize uintptr
+		native   uintptr
+		guestMax uintptr
+		stubEnd  uintptr
+	}{
+		{4 << 10, 1 << 39, 508 << 30, 1 << 39},
+		{16 << 10, 1 << 36, 65024 << 20, 1 << 36},
+		{16 << 10, 1 << 47, 127 << 40, 1 << 47},
+		{64 << 10, 1 << 42, 508 << 30, 1 << 39},
+		{64 << 10, 1 << 48, 254 << 40, 1 << 48},
+	} {
+		start, end := stubAddressRange(tc.native, tc.pageSize)
+		if start != tc.guestMax || end != tc.stubEnd {
+			t.Errorf("stub range for page size %d, native limit %#x = [%#x, %#x), want [%#x, %#x)", tc.pageSize, tc.native, start, end, tc.guestMax, tc.stubEnd)
+		}
+	}
+}
+
 // testMemoryManager implements the parts of platform.MemoryManager that
 // platformContext.Switch touches on the syscall path. Syscall patching is
 // disabled in the tests, so MMap and friends are never reached.

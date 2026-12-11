@@ -262,7 +262,7 @@ func NewWithOptions(opts platform.Options) (*PTrace, error) {
 	mbCh := hostmm.Probe(false)
 	stubInitialized.Do(func() {
 		maximumUserAddress = linux.TaskSize()
-		stubStart = maximumUserAddress
+		stubStart = arch.GuestTaskSize(maximumUserAddress, hostarch.PageSize)
 		stubInit()
 		opts.StartupTimer.Reached("ptrace stub initialized")
 
