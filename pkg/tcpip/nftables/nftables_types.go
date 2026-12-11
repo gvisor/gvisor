@@ -107,11 +107,16 @@ func AfProtocol(f stack.AddressFamily) uint8 {
 	panic(fmt.Sprintf("invalid address family: %d", int(f)))
 }
 
+// errInvalidAddressFamily builds the unsupported address family error.
+func errInvalidAddressFamily(family stack.AddressFamily) *syserr.AnnotatedError {
+	return syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("invalid address family: %d", int(family)))
+}
+
 // validateAddressFamily ensures the family address is valid (within bounds).
 func validateAddressFamily(family stack.AddressFamily) *syserr.AnnotatedError {
 	// From net/netfilter/nf_tables_api.c:nf_tables_newtable
 	if family < 0 || family >= stack.NumAFs {
-		return syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("invalid address family: %d", int(family)))
+		return errInvalidAddressFamily(family)
 	}
 
 	return nil
@@ -167,17 +172,22 @@ var supportedLinuxHooks = map[stack.AddressFamily]map[BaseChainType][]stack.NFHo
 	},
 }
 
-// validateHook ensures the hook is within bounds and supported for the given
-// address family.
-func validateHook(hook stack.NFHook, family stack.AddressFamily) *syserr.AnnotatedError {
+// errInvalidHook builds the error for an out of range or unsupported hook.
+func errInvalidHook(hook stack.NFHook, family stack.AddressFamily) *syserr.AnnotatedError {
 	if hook >= stack.NFNumHooks {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("invalid hook: %d", int(hook)))
 	}
-	if supportedHooks[family][hook] {
+	return syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("hook %d is not supported for address family %d", int(hook), int(family)))
+}
+
+// validateHook ensures the hook is within bounds and supported for the given
+// address family.
+func validateHook(hook stack.NFHook, family stack.AddressFamily) *syserr.AnnotatedError {
+	if hook < stack.NFNumHooks && supportedHooks[family][hook] {
 		return nil
 	}
-	// The hook is not supported for the given address family.
-	return syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("hook %d is not supported for address family %d", int(hook), int(family)))
+	// The hook is out of range or not supported for the given address family.
+	return errInvalidHook(hook, family)
 }
 
 // ValidLinuxHook ensures the hook is within bounds and supported for the

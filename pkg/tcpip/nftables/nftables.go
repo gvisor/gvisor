@@ -101,21 +101,13 @@ func isTerminalCode(code uint32) bool {
 // evaluateNATBaseChains evaluates the packet through the NAT base chains;
 // if NAT has not been configured for this packet.
 // Reserves a no-op NAT if no rules matched.
-// Returns error and whether NAT is/was configured.
-func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, hook stack.NFHook, family stack.AddressFamily, regs *registerSet) (*syserr.AnnotatedError, bool) {
-	natType := stack.NfHookToNATType(hook)
-	if natType == stack.NATUnknown {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("invalid hook: %s for NATType: %s", hook, natType)), false
-	}
-	// Check if NAT has already been configured for this packet.
-	// If so, skip the evaluation of the NAT base chains.
-	if pkt.IsNATConfigured(natType) {
-		return nil, true
-	}
+// Returns any terminal verdict, whether NAT is/was configured, and any error.
+func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, hook stack.NFHook, family stack.AddressFamily, natType stack.NATType) (Verdict, bool, *syserr.AnnotatedError) {
 	baseChains, err := nf.getBaseChainsForEvaluation(family, hook, true /* natChains */)
 	if err != nil {
-		return err, false
+		return Verdict{}, false, err
 	}
+	var regs *registerSet
 	evalCtx := opEvalCtx{
 		pkt:      pkt,
 		route:    route,
@@ -127,119 +119,157 @@ func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.
 		if _, dormant := bc.table.flagSet[TableFlagDormant]; dormant {
 			continue
 		}
+		if regs == nil {
+			r := newRegisterSet()
+			regs = &r
+		}
 		// Evaluate the packet through the base chain.
 		if err := bc.evaluate(regs, evalCtx); err != nil {
-			return err, false
+			return Verdict{}, false, err
 		}
 		// If the verdict is a terminal code, NAT will not be configured for this
 		// packet.
-		if isTerminalCode(regs.Verdict().Code) {
-			return nil, false
+		if v := regs.Verdict(); isTerminalCode(v.Code) {
+			return v, false, nil
 		}
 		// If the current base chain configured NAT for this packet, work is done.
 		if pkt.IsNATConfigured(natType) {
-			return nil, true
+			return Verdict{}, true, nil
 		}
 	}
 	// If none of the base chains configured NAT for this packet, reserve a no-op NAT.
 	// As NAT rules should be only evaluated once for a connection, a no-op NAT must be reserved
 	// to ensure the packet skips the NAT base chains again.
 	if !pkt.ConfigureNoopNAT(natType) {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("failed to reserve no-op NAT for packet: %v", pkt)), false
+		return Verdict{}, false, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("failed to reserve no-op NAT for packet: %v", pkt))
 	}
-	return nil, true
+	return Verdict{}, true, nil
 }
 
 // evaluateNAT evaluates then applies NAT to the packet.
-func (nf *NFTables) evaluateNAT(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, hook stack.NFHook, family stack.AddressFamily, regs *registerSet) *syserr.AnnotatedError {
+func (nf *NFTables) evaluateNAT(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, hook stack.NFHook, family stack.AddressFamily) (Verdict, bool, *syserr.AnnotatedError) {
 	if !pkt.IsConnTrackConfigured() {
 		log.Warningf("ConnTrack should be configured before NAT")
-		return nil
+		return Verdict{}, false, nil
+	}
+	// Fast path for connections whose NAT is already configured.
+	if stack.NFTApplyNAT(pkt, hook, route) {
+		return Verdict{Code: VC(linux.NF_ACCEPT)}, true, nil
 	}
 
-	err, natConfigured := nf.evaluateNATBaseChains(pkt, route, outNICID, hook, family, regs)
+	natType := stack.NfHookToNATType(hook)
+	v, natConfigured, err := nf.evaluateNATBaseChains(pkt, route, outNICID, hook, family, natType)
 	if err != nil {
-		return err
+		return Verdict{}, false, err
 	}
-	// If NAT is not configured for this packet, nothing to do.
+	// If NAT is not configured for this packet, propagate the terminal verdict.
 	if !natConfigured {
-		return nil
+		return v, true, nil
 	}
 	// Apply NAT to the packet;
 	// i.e. rewrite the packet headers and update the conntrack state.
 	_ = stack.NFTApplyNAT(pkt, hook, route)
-	regs.verdict.Code = VC(linux.NF_ACCEPT)
-	return nil
+	return Verdict{Code: VC(linux.NF_ACCEPT)}, true, nil
 }
 
-// extraEvaluator is a struct that holds a priority and a function to call during
-// functions other than base chain evaluations.
-type extraEvaluator struct {
-	priority int
-	handle   func() *syserr.AnnotatedError
+// hookEvalState holds stack local state for advancing base chains across
+// static netfilter hook stages without heap allocating registers or closures.
+type hookEvalState struct {
+	baseChains         []*Chain
+	ci                 int
+	regs               *registerSet
+	verdict            Verdict
+	lastEvaluatedChain *Chain
+	evalCtx            opEvalCtx
 }
 
-// getExtraEvaluators returns a list of extra evaluators beside the nft chains.
-func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NFHook, pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, regs *registerSet) []*extraEvaluator {
-	var e []*extraEvaluator
-	// Get ConnTrack evaluator.
-	connTrackHookPriority, connTrackOk := stack.NfConnTrackPriority(hook)
-	if nf.connTrack != nil && connTrackOk {
-		e = append(e, &extraEvaluator{
-			priority: connTrackHookPriority,
-			handle: func() *syserr.AnnotatedError {
-				switch hook {
-				case stack.NFPrerouting, stack.NFOutput:
-					nf.connTrack.GetConnAndUpdatePkt(pkt, hook == stack.NFOutput /* skipChecksumValidation */)
-				case stack.NFInput, stack.NFPostrouting:
-					if !pkt.FinalizeConnTrack() {
-						return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("failed to finalize connTrack for packet: %v", pkt))
-					}
-				}
-				return nil
-			}})
+// evalUntil evaluates base chains with priority <= maxPriority, returning true
+// if a terminal verdict was reached.
+func (s *hookEvalState) evalUntil(maxPriority int) (bool, *syserr.AnnotatedError) {
+	for s.ci < len(s.baseChains) {
+		bc := s.baseChains[s.ci]
+		if bc.GetBaseChainInfo().Priority.GetValue() > maxPriority {
+			return false, nil
+		}
+		s.ci++
+		// Skip chains whose table is dormant.
+		if _, dormant := bc.table.flagSet[TableFlagDormant]; dormant {
+			continue
+		}
+		if s.regs == nil {
+			r := newRegisterSet()
+			s.regs = &r
+		}
+		if err := bc.evaluate(s.regs, s.evalCtx); err != nil {
+			s.verdict = Verdict{}
+			return false, err
+		}
+		s.verdict = s.regs.Verdict()
+		s.lastEvaluatedChain = bc
+		if isTerminalCode(s.verdict.Code) {
+			return true, nil
+		}
 	}
-	// Get NAT evaluator.
-	natHookPriority, natOk := stack.NfNATPriority(hook)
-	if nf.natEnabled && natOk {
-		e = append(e, &extraEvaluator{
-			priority: natHookPriority,
-			handle: func() *syserr.AnnotatedError {
-				return nf.evaluateNAT(pkt, route, outNICID, hook, family, regs)
-			},
-		})
+	return false, nil
+}
+
+// evalChainsUntil evaluates base chains up to maxPriority, returning inline
+// when no base chains remain.
+func (s *hookEvalState) evalChainsUntil(maxPriority int) (bool, *syserr.AnnotatedError) {
+	if s.ci >= len(s.baseChains) {
+		return false, nil
 	}
-	// Sort the evaluators by priority.
-	slices.SortFunc(e, func(a, b *extraEvaluator) int {
-		return a.priority - b.priority
-	})
-	return e
+	return s.evalUntil(maxPriority)
+}
+
+// evalNATStage runs base chains up to pri and then evaluates the NAT stage.
+func (nf *NFTables) evalNATStage(s *hookEvalState, pri int, family stack.AddressFamily, hook stack.NFHook, pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID) (bool, *syserr.AnnotatedError) {
+	if done, err := s.evalChainsUntil(pri); err != nil || done {
+		return done, err
+	}
+	v, hasVerdict, err := nf.evaluateNAT(pkt, route, outNICID, hook, family)
+	if err != nil {
+		s.verdict = Verdict{}
+		return false, err
+	}
+	if hasVerdict {
+		s.verdict = v
+		if isTerminalCode(s.verdict.Code) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// errFinalizeConnTrack builds the error returned when FinalizeConnTrack fails.
+func errFinalizeConnTrack(pkt *stack.PacketBuffer) *syserr.AnnotatedError {
+	return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("failed to finalize connTrack for packet: %v", pkt))
 }
 
 func (nf *NFTables) getBaseChainsForEvaluation(family stack.AddressFamily, hook stack.NFHook, natChains bool) ([]*Chain, *syserr.AnnotatedError) {
-	getBaseChains := func(hf *hookFunctionStack) []*Chain {
-		if natChains {
-			return hf.natBaseChains
-		}
-		return hf.baseChains
-	}
+	var hf *hookFunctionStack
 	switch family {
 	case stack.IP:
-		return getBaseChains(&nf.ip4InetBaseChains[hook]), nil
+		hf = &nf.ip4InetBaseChains[hook]
 	case stack.IP6:
-		return getBaseChains(&nf.ip6InetBaseChains[hook]), nil
+		hf = &nf.ip6InetBaseChains[hook]
 	case stack.Inet:
 		// A packet can be of only IP or IP6 address family.
 		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "inet address family is not supported for hook evaluation")
+	default:
+		filter := nf.filters[family]
+		if filter == nil {
+			return nil, nil
+		}
+		hf = filter.hfStacks[hook]
+		if hf == nil {
+			return nil, nil
+		}
 	}
-	if nf.filters[family] == nil {
-		return nil, nil
+	if natChains {
+		return hf.natBaseChains, nil
 	}
-	filter := nf.filters[family]
-	if filter.hfStacks[hook] == nil {
-		return nil, nil
-	}
-	return getBaseChains(filter.hfStacks[hook]), nil
+	return hf.baseChains, nil
 }
 
 // EvaluateHook evaluates a packet using the rules of the given hook for the
@@ -269,67 +299,65 @@ func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, 
 		return Verdict{}, err
 	}
 
-	// Create a new register set for the evaluation.
-	regs := newRegisterSet()
-	// Evaluates packet through all base chains for given hook in priority order.
-	extraEvaluators := nf.getExtraEvaluators(family, hook, pkt, route, outNICID, &regs)
-	ei := 0 // Extra evaluator iterator.
-	numExtraHooks := len(extraEvaluators)
-	ci := 0 // Base chain iterator.
-	numBaseChains := len(baseChains)
-
-	// If there's nothing to evaluate, return accept.
-	if numBaseChains == 0 && numExtraHooks == 0 {
-		return Verdict{Code: VC(linux.NF_ACCEPT)}, nil
-	}
-	var lastEvaluatedChain *Chain
-	evalCtx := opEvalCtx{
-		pkt:      pkt,
-		route:    route,
-		outNICID: outNICID,
-		hook:     hook,
-		nftState: nf,
-	}
-	// Evaluate base chains and extra evaluators in priority order.
-	for ei < numExtraHooks || ci < numBaseChains {
-		selectExtra := (ci == numBaseChains) || (ei < numExtraHooks && extraEvaluators[ei].priority < baseChains[ci].GetBaseChainInfo().Priority.GetValue())
-		if selectExtra {
-			if err := extraEvaluators[ei].handle(); err != nil {
-				return Verdict{}, err
-			}
-			ei++
-		} else {
-			bc := baseChains[ci]
-			ci++
-			// Doesn't evaluate chain if it's table is flagged as dormant.
-			if _, dormant := bc.table.flagSet[TableFlagDormant]; dormant {
-				continue
-			}
-			if err := bc.evaluate(&regs, evalCtx); err != nil {
-				return Verdict{}, err
-			}
-			lastEvaluatedChain = bc
+	var s hookEvalState
+	s.baseChains = baseChains
+	s.verdict = Verdict{Code: VC(linux.NFT_CONTINUE)}
+	if len(baseChains) > 0 {
+		s.evalCtx = opEvalCtx{
+			pkt:      pkt,
+			route:    route,
+			outNICID: outNICID,
+			hook:     hook,
+			nftState: nf,
 		}
+	}
 
-		// Terminates immediately on netfilter terminal verdicts.
-		if v := regs.Verdict(); isTerminalCode(v.Code) {
-			return v, nil
+	// Evaluate base chains interleaved with static conntrack and NAT stages.
+	switch hook {
+	case stack.NFPrerouting, stack.NFOutput:
+		if nf.connTrack != nil {
+			if done, err := s.evalChainsUntil(linux.NF_IP_PRI_CONNTRACK); err != nil || done {
+				return s.verdict, err
+			}
+			nf.connTrack.GetConnAndUpdatePkt(pkt, hook == stack.NFOutput /* skipChecksumValidation */)
 		}
+		if nf.natEnabled {
+			if done, err := nf.evalNATStage(&s, linux.NF_IP_PRI_NAT_DST, family, hook, pkt, route, outNICID); err != nil || done {
+				return s.verdict, err
+			}
+		}
+	case stack.NFInput, stack.NFPostrouting:
+		if nf.natEnabled {
+			if done, err := nf.evalNATStage(&s, linux.NF_IP_PRI_NAT_SRC, family, hook, pkt, route, outNICID); err != nil || done {
+				return s.verdict, err
+			}
+		}
+		if nf.connTrack != nil {
+			if done, err := s.evalChainsUntil(linux.NF_IP_PRI_CONNTRACK_CONFIRM); err != nil || done {
+				return s.verdict, err
+			}
+			if !pkt.FinalizeConnTrack() {
+				return Verdict{}, errFinalizeConnTrack(pkt)
+			}
+		}
+	}
+
+	if done, err := s.evalChainsUntil(linux.NF_IP_PRI_LAST); err != nil || done {
+		return s.verdict, err
 	}
 
 	// Returns policy verdict of the last base chain evaluated if no terminal
 	// verdict was issued.
-	switch regs.Verdict().Code {
+	switch s.verdict.Code {
 	case VC(linux.NFT_CONTINUE), VC(linux.NFT_RETURN):
-		if lastEvaluatedChain != nil && lastEvaluatedChain.GetBaseChainInfo().PolicyDrop {
+		if s.lastEvaluatedChain != nil && s.lastEvaluatedChain.GetBaseChainInfo().PolicyDrop {
 			return Verdict{Code: VC(linux.NF_DROP)}, nil
 		}
 		return Verdict{Code: VC(linux.NF_ACCEPT)}, nil
 	case VC(linux.NF_ACCEPT):
 		return Verdict{Code: VC(linux.NF_ACCEPT)}, nil
 	}
-
-	panic(fmt.Sprintf("unexpected verdict from hook evaluation: %s", VerdictCodeToString(regs.Verdict().Code)))
+	panic(fmt.Sprintf("unexpected verdict from hook evaluation: %s", VerdictCodeToString(s.verdict.Code)))
 }
 
 // evaluateFromRule is a helper function for Chain.evaluate that evaluates the
