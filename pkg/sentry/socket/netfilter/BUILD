@@ -22,6 +22,7 @@ go_library(
         "multiport_matcher.go",
         "multiport_matcher_v1.go",
         "netfilter.go",
+        "nflog_target.go",
         "owner_matcher.go",
         "owner_matcher_v1.go",
         "snat.go",
@@ -71,6 +72,7 @@ go_test(
         "mark_target_test.go",
         "masquerade_test.go",
         "netfilter_test.go",
+        "nflog_target_test.go",
     ],
     embed = [":netfilter"],
     deps = [

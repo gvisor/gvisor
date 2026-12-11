@@ -107,6 +107,10 @@ type Socket struct {
 	dump       dumpState `state:"nosave"`
 	dumpResume dumpResume
 
+	// restoreDatagrams holds batches not yet in the receive queue.
+	// +checklocks:dump.mu
+	restoreDatagrams [][]byte
+
 	// netns is the network namespace associated with the socket.
 	// A netlink socket is immutably bound to a network namespace.
 	netns *inet.Namespace
@@ -187,9 +191,48 @@ func (s *Socket) NetworkNamespace() *inet.Namespace {
 	return s.netns
 }
 
+// FileCredentials returns the immutable socket file opener credentials.
+func (s *Socket) FileCredentials() *auth.Credentials {
+	return s.vfsfd.Credentials()
+}
+
+// PauseForSave pauses the socket protocol for save, if supported, and
+// returns a function to resume it. It returns nil if the protocol does
+// not support pausing.
+func (s *Socket) PauseForSave() func() {
+	p, ok := s.protocol.(interface {
+		PauseSocketForSave(*Socket) ([][]byte, func())
+	})
+	if !ok {
+		return nil
+	}
+	batches, resume := p.PauseSocketForSave(s)
+	if len(batches) == 0 {
+		return resume
+	}
+	s.dump.mu.Lock()
+	previous := s.restoreDatagrams
+	if len(previous) == 0 {
+		s.restoreDatagrams = batches
+	} else {
+		s.restoreDatagrams = append(previous, batches...)
+	}
+	s.dump.mu.Unlock()
+	return func() {
+		s.dump.mu.Lock()
+		clear(s.restoreDatagrams[len(previous):])
+		s.restoreDatagrams = previous
+		s.dump.mu.Unlock()
+		resume()
+	}
+}
+
 // Release implements vfs.FileDescriptionImpl.Release.
 // +checklocksignore: we don't have to hold locks during Release.
 func (s *Socket) Release(ctx context.Context) {
+	if p, ok := s.protocol.(interface{ ReleaseSocket(*Socket) }); ok {
+		p.ReleaseSocket(s)
+	}
 	s.cancelDump()
 	if s.groups.Load() != 0 {
 		s.netns.NetlinkMcastTable().WithTableLocked(func() {
@@ -911,6 +954,12 @@ func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.Cont
 	return nil
 }
 
+// SendKernelDatagram synchronously attempts a best-effort enqueue of data
+// as a kernel datagram, independent of dumps.
+func (s *Socket) SendKernelDatagram(data []byte) {
+	s.sendBufs(context.Background(), [][]byte{data}, transport.ControlMessages{Credentials: kernelCreds}, 0)
+}
+
 // SendResponse sends the kernel's response messages in ms back to userspace.
 //
 // A multipart message set fails with EBUSY if a dump is active.
@@ -960,11 +1009,16 @@ func (s *Socket) sendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 
 // DumpErrorMessage adds an error message to the message set.
 func DumpErrorMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet, err *syserr.Error) {
+	DumpWireErrorMessage(hdr, ms, int32(err.ToLinux()))
+}
+
+// DumpWireErrorMessage adds an error message to the message set.
+func DumpWireErrorMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet, wireErrno int32) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type: linux.NLMSG_ERROR,
 	})
 	m.Put(&linux.NetlinkErrorMessage{
-		Error:  int32(-err.ToLinux()),
+		Error:  -wireErrno,
 		Header: hdr,
 	})
 	ms.ContainsError = true
@@ -1028,6 +1082,13 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 	}
 
 	return nil
+}
+
+type explicitDestinationKey struct{}
+
+// SendHasExplicitDestination reports whether the sender supplied a sockaddr.
+func SendHasExplicitDestination(ctx context.Context) bool {
+	return ctx.Value(explicitDestinationKey{}) != nil
 }
 
 // sendMsg is the core of message send, used for SendMsg and Write.
@@ -1104,6 +1165,9 @@ func (s *Socket) sendMsg(ctx context.Context, src usermem.IOSequence, to []byte,
 	}
 	// Because we ensure the kernel is the only valid port destination,
 	// we can start processing here.
+	if len(to) != 0 && s.Protocol() == linux.NETLINK_NETFILTER {
+		ctx = context.WithValue(ctx, explicitDestinationKey{}, true)
+	}
 	if err := s.protocol.Receive(ctx, s, buf); err != nil {
 		return 0, err
 	}

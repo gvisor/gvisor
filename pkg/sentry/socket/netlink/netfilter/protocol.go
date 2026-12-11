@@ -71,10 +71,17 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 		return nil
 	}
 
-	// Currently, the kernel is the only valid destination so simply return
-	// the error to the caller.
-	if !s.NetworkNamespace().HasCapability(ctx, linux.CAP_NET_ADMIN) {
-		return syserr.ErrNotPermittedNet
+	ns := s.NetworkNamespace()
+	callerAdmin := ns.HasCapability(ctx, linux.CAP_NET_ADMIN)
+	if !callerAdmin || (!netlink.SendHasExplicitDestination(ctx) && !s.FileCredentials().HasCapabilityIn(linux.CAP_NET_ADMIN, ns.UserNamespace())) {
+		if hasULogRequest(buf) {
+			ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
+			netlink.DumpErrorMessage(hdr, ms, syserr.ErrNotPermitted)
+			return s.SendResponse(ctx, ms)
+		}
+		if !callerAdmin {
+			return syserr.ErrNotPermittedNet
+		}
 	}
 
 	if hdr.Type == linux.NFNL_MSG_BATCH_BEGIN {
@@ -1205,6 +1212,8 @@ func netlinkMsgPayloadSize(h *linux.NetlinkMessageHeader) int {
 func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	hdr := msg.Header()
 	switch hdr.NetFilterSubsysID() {
+	case linux.NFNL_SUBSYS_ULOG:
+		return processULog(s, msg, ms)
 	case linux.NFNL_SUBSYS_IPSET:
 		return processIPSet(ctx, s, s.Stack().(*netstack.Stack).Stack, msg, ms)
 	case linux.NFNL_SUBSYS_CTNETLINK:
