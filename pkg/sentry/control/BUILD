@@ -34,6 +34,7 @@ go_library(
         "proc.go",
         "state.go",
         "state_cuda.go",
+        "state_cuda_ops.go",
         "tpu_control.go",
         "usage.go",
     ],
@@ -95,6 +96,7 @@ go_test(
     srcs = [
         "fs_test.go",
         "proc_test.go",
+        "state_cuda_test.go",
         "state_test.go",
         "tpu_control_test.go",
         "usage_test.go",
@@ -109,6 +111,7 @@ go_test(
         "//pkg/sentry/contexttest",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",
         "//pkg/sentry/pgalloc",
