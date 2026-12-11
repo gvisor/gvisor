@@ -24,8 +24,14 @@ import (
 //
 // +stateify savable
 type member struct {
-	id  ID
-	ext extensionData
+	id      ID
+	removed bool
+	ext     extensionData
+}
+
+func (s *Set) releaseMember(m *member) {
+	m.removed = true
+	s.reg.put(m.id)
 }
 
 // createListSet fills the list:set part of a set.
@@ -122,7 +128,7 @@ func (s *Set) cleanupMembers(now time.Duration) {
 	kept := s.list[:0]
 	for _, m := range s.list {
 		if expiredAt(m.ext.expires, now) {
-			s.reg.put(m.id)
+			s.releaseMember(m)
 			continue
 		}
 		kept = append(kept, m)
@@ -134,8 +140,7 @@ func (s *Set) cleanupMembers(now time.Duration) {
 // listTest is list_set_utest.
 func (s *Set) listTest(op *listSetOp, now time.Duration) int {
 	var prev *member
-	for i := range s.list {
-		m := &s.list[i]
+	for i, m := range s.list {
 		if s.expired(&m.ext, now) {
 			continue
 		}
@@ -164,7 +169,7 @@ func (s *Set) listTest(op *listSetOp, now time.Duration) int {
 func (s *Set) nextLive(i int, now time.Duration) *member {
 	for j := i + 1; j < len(s.list); j++ {
 		if !s.expired(&s.list[j].ext, now) {
-			return &s.list[j]
+			return s.list[j]
 		}
 	}
 	return nil
@@ -195,8 +200,7 @@ func (s *Set) liveCount(now time.Duration) int {
 // listAdd is list_set_uadd.
 func (s *Set) listAdd(op *listSetOp, x *ext, flags uint32, now time.Duration) int {
 	existing, nextPos, prevPos := -1, -1, -1
-	for i := range s.list {
-		m := &s.list[i]
+	for i, m := range s.list {
 		switch {
 		case s.expired(&m.ext, now):
 		case m.id == op.id:
@@ -229,10 +233,10 @@ func (s *Set) listAdd(op *listSetOp, x *ext, flags uint32, now time.Duration) in
 		if !s.forceadd || victim < 0 || victim == nextPos || victim == prevPos {
 			return -ErrListFull
 		}
-		s.reg.put(s.list[victim].id)
+		s.releaseMember(s.list[victim])
 		s.list = slices.Delete(s.list, victim, victim+1)
 	}
-	m := member{id: op.id}
+	m := &member{id: op.id}
 	s.initExtensions(&m.ext, x, now)
 	switch {
 	case op.before == 0:
@@ -250,8 +254,7 @@ func (s *Set) listAdd(op *listSetOp, x *ext, flags uint32, now time.Duration) in
 // listDel is list_set_udel.
 func (s *Set) listDel(op *listSetOp, now time.Duration) int {
 	var prev *member
-	for i := range s.list {
-		m := &s.list[i]
+	for i, m := range s.list {
 		if s.expired(&m.ext, now) {
 			continue
 		}
@@ -268,7 +271,7 @@ func (s *Set) listDel(op *listSetOp, now time.Duration) int {
 				return -ErrListRefExist
 			}
 		}
-		s.reg.put(m.id)
+		s.releaseMember(m)
 		s.list = slices.Delete(s.list, i, i+1)
 		return 0
 	}
@@ -354,10 +357,9 @@ func (s *Set) listElement(m *member, now time.Duration) Element {
 // flushMembers removes every member and drops the references.
 func (s *Set) flushMembers() {
 	s.mu.Lock()
-	list := s.list
-	s.list = nil
-	s.mu.Unlock()
-	for _, m := range list {
-		s.reg.put(m.id)
+	defer s.mu.Unlock()
+	for _, m := range s.list {
+		s.releaseMember(m)
 	}
+	s.list = nil
 }
