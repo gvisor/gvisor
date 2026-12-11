@@ -127,6 +127,27 @@ func TestStartUp(t *testing.T) {
 	})
 }
 
+// TestClientDisconnectNotification tests that Client.Disconnected is closed
+// once the client is closed, including for observers that call Disconnected
+// after the local shutdown has already happened.
+func TestClientDisconnectNotification(t *testing.T) {
+	runServerClient(t, func(c *lisafs.Client) {
+		select {
+		case <-c.Disconnected():
+			t.Fatal("Disconnected() is closed before Close()")
+		default:
+		}
+
+		c.Close()
+
+		select {
+		case <-c.Disconnected():
+		default:
+			t.Fatal("Disconnected() is not closed after Close()")
+		}
+	})
+}
+
 // TestMountTwice tests that a mounted connection refuses the Mount RPC.
 func TestMountTwice(t *testing.T) {
 	runServerClient(t, func(c *lisafs.Client) {
