@@ -198,18 +198,22 @@ func (d *lazySysDir) openIPv4DevicePolicyDir(ctx context.Context, rp *vfs.Resolv
 	if err := fd.Init(&fd.children, &d.devicePolicyLocks, &opts, kernfs.GenericDirectoryFDOptions{SeekEnd: kernfs.SeekEndZero}); err != nil {
 		return nil, err
 	}
-	names := map[string]kernfs.Inode{}
+	children := make(map[string]kernfs.Inode)
+	for _, name := range sysSubdirs(d.path) {
+		child, err := d.StaticDirectory.Lookup(ctx, name)
+		if err != nil {
+			panic(fmt.Sprintf("missing static device policy directory %q: %v", name, err))
+		}
+		children[name] = child
+	}
 	if st, ok := openerNetNS(ctx, d.k).Stack().(*netstack.Stack); ok {
 		for _, iface := range st.Interfaces() {
-			names[iface.Name] = nil
+			if _, exists := children[iface.Name]; !exists {
+				children[iface.Name] = d.fs.newLazySysDir(ctx, d.creds, d.k, d.path+"/"+iface.Name)
+			}
 		}
 	}
-	names["all"] = nil
-	names["default"] = nil
-	for name := range names {
-		names[name] = d.fs.newLazySysDir(ctx, d.creds, d.k, d.path+"/"+name)
-	}
-	fd.children.Populate(names)
+	fd.children.Populate(children)
 	vfsfd := fd.VFSFileDescription()
 	if err := vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), kd.VFSDentry(), &vfs.FileDescriptionOptions{}); err != nil {
 		fd.children.Destroy(ctx)
