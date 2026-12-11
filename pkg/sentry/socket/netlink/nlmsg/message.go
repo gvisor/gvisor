@@ -51,6 +51,19 @@ func NewMessage(hdr linux.NetlinkMessageHeader) *Message {
 	}
 }
 
+// NewMessageIn creates a new Message containing the passed header, reusing
+// storage as scratch space for its buffer. The storage may grow if needed.
+//
+// The header length will be updated by Finalize.
+func NewMessageIn(storage []byte, hdr linux.NetlinkMessageHeader) Message {
+	m := Message{
+		hdr: hdr,
+		buf: append(storage[:0], make([]byte, linux.NetlinkMessageHeaderSize)...),
+	}
+	hdr.MarshalUnsafe(m.buf[:linux.NetlinkMessageHeaderSize])
+	return m
+}
+
 // ParseMessage parses the first message seen at buf, returning the rest of the
 // buffer. If message is malformed, ok of false is returned. For last message,
 // padding check is loose, if there isn't enough padding, whole buf is consumed
@@ -159,6 +172,46 @@ func (m *Message) Finalize() []byte {
 	return m.buf
 }
 
+// AttrSize returns the aligned size of a netlink attribute with payloadBytes
+// bytes of payload.
+func AttrSize(payloadBytes int) int {
+	return bits.AlignUp(linux.NetlinkAttrHeaderSize+payloadBytes, linux.NLA_ALIGNTO)
+}
+
+// AppendWithAttr appends this message to existing datagram storage
+// without growing it. When size is positive, it reserves a final
+// attribute and returns its payload for the caller to fill.
+func (m *Message) AppendWithAttr(dst []byte, typ uint16, size int) (out, payload []byte, ok bool) {
+	if size < 0 || size > math.MaxUint16-linux.NetlinkAttrHeaderSize {
+		return dst, nil, false
+	}
+	useful := len(m.buf)
+	if size > 0 {
+		useful += AttrSize(size)
+	}
+	full := bits.AlignUp(useful, linux.NLMSG_ALIGNTO)
+	if full > cap(dst)-len(dst) {
+		return dst, nil, false
+	}
+	start := len(dst)
+	dst = dst[:start+full]
+	copy(dst[start:], m.buf)
+	if size > 0 {
+		attrStart := start + len(m.buf)
+		ahdr := linux.NetlinkAttrHeader{
+			Type:   typ,
+			Length: uint16(linux.NetlinkAttrHeaderSize + size),
+		}
+		ahdr.MarshalUnsafe(dst[attrStart : attrStart+linux.NetlinkAttrHeaderSize])
+		payload = dst[attrStart+linux.NetlinkAttrHeaderSize : attrStart+linux.NetlinkAttrHeaderSize+size]
+		clear(dst[attrStart+linux.NetlinkAttrHeaderSize+size:])
+	} else {
+		clear(dst[start+len(m.buf):])
+	}
+	hostarch.ByteOrder.PutUint32(dst[start:], uint32(useful))
+	return dst, payload, true
+}
+
 // putZeros adds n zeros to the message.
 func (m *Message) putZeros(n int) {
 	for n > 0 {
@@ -169,7 +222,9 @@ func (m *Message) putZeros(n int) {
 
 // Put serializes v into the message.
 func (m *Message) Put(v marshal.Marshallable) {
-	m.buf = append(m.buf, marshal.Marshal(v)...)
+	start := len(m.buf)
+	m.buf = append(m.buf, make([]byte, v.SizeBytes())...)
+	v.MarshalUnsafe(m.buf[start:])
 }
 
 // PutAttr adds v to the message as a netlink attribute.
@@ -202,7 +257,7 @@ func (m *Message) PutAttrString(atype uint16, s string) {
 	})
 
 	// String + NUL-termination.
-	m.Put(primitive.AsByteSlice([]byte(s)))
+	m.buf = append(m.buf, s...)
 	m.putZeros(1)
 
 	// Align the attribute.
