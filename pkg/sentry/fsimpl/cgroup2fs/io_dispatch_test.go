@@ -124,6 +124,15 @@ func TestIOWeightedSiblingService(t *testing.T) {
 	}
 }
 
+// Each synctest bubble needs its own cancellation channel. Background
+// shares one NoTask across all callers.
+type dispatchContextBase struct{ context.Context }
+
+type dispatchContext struct {
+	context.NoTask
+	dispatchContextBase
+}
+
 func TestIOAsyncDrainAtAncestorRate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &ioScheduler{}
@@ -131,7 +140,7 @@ func TestIOAsyncDrainAtAncestorRate(t *testing.T) {
 		child := &ioController{parent: parent, scheduler: s, depth: 1}
 		s.setPolicy(parent, 7, ioPolicy{limits: ioLimits{wbps: 1024}})
 		s.setPolicy(child, 7, ioPolicy{limits: ioLimits{wiops: 2}})
-		ctx := context.Background()
+		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
 		start := time.Now()
 		for range 2 {
 			complete, err := child.AcquireIO(ctx, 7, kernel.BackingWrite)
@@ -151,7 +160,7 @@ func TestIOCappingChangeWakesPendingTransfers(t *testing.T) {
 		s := &ioScheduler{}
 		group := &ioController{scheduler: s}
 		s.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 1}})
-		ctx := context.Background()
+		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
 		complete, err := group.AcquireIO(ctx, 7, kernel.BackingRead)
 		if err != nil {
 			t.Fatal(err)
