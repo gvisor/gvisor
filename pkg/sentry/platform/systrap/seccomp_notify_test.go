@@ -255,6 +255,13 @@ func installAllowAllListener() (uintptr, unix.Errno) {
 	return fd, errno
 }
 
+// hostRefusesSeccompListener reports whether err shows that the host refuses
+// seccomp(2) with flags. A listener needs a flag too.
+func hostRefusesSeccompListener(err error) bool {
+	return errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) ||
+		errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
+}
+
 type busyStubOwner struct {
 	sp            *subprocess
 	leaderFD      int
@@ -607,6 +614,18 @@ func TestSeccompNotifyBusyChildPidfdProbe(t *testing.T) {
 	})
 }
 
+func TestSeccompNotifyBusyChildFilterProbe(t *testing.T) {
+	out, exitErr := runSeccompNotifyBusyChild("setfilter-eperm")
+	if skipped, err := seccompNotifyBusyChildResult(out, exitErr); err != nil || !skipped {
+		t.Fatalf("refused synchronized filter: got (skipped: %t, err: %v), want top-level skip\n%s", skipped, err, out)
+	}
+}
+
+// installSynchronizedWaitFilter installs the waitid(P_PIDFD) filter on every
+// thread. A test replaces it to model a host that refuses seccomp(2) with
+// flags.
+var installSynchronizedWaitFilter = seccomp.SetFilter
+
 // TestSeccompNotifyEBUSYChild verifies that the stub threads of guest address
 // spaces get their system calls injected with ptrace when the filter chain of
 // the host process already has a seccomp listener, so that the kernel refuses
@@ -615,6 +634,7 @@ func TestSeccompNotifyBusyChildPidfdProbe(t *testing.T) {
 // seccomp-notify listener again.
 func TestSeccompNotifyEBUSYChild(t *testing.T) {
 	pidfdOpen := unix.PidfdOpen
+	installFilter := installSynchronizedWaitFilter
 	switch os.Getenv(seccompNotifyBusyChildEnv) {
 	case "":
 		t.Skip("runs only as a child of TestSeccompNotifyEBUSYFallsBackToPtrace")
@@ -622,6 +642,8 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		pidfdOpen = func(int, int) (int, error) { return -1, unix.ENOSYS }
 	case "pidfd-open-einval":
 		pidfdOpen = func(int, int) (int, error) { return -1, unix.EINVAL }
+	case "setfilter-eperm":
+		installFilter = func([]bpf.Instruction) error { return unix.EPERM }
 	}
 
 	pidfd, err := pidfdOpen(os.Getpid(), 0)
@@ -653,11 +675,21 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ERRNO) | uint32(unix.EINVAL)},
 		{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ALLOW)},
 	}
-	if err := seccomp.SetFilter(prog[:]); err != nil {
+	if err := installFilter(prog[:]); err != nil {
+		if hostRefusesSeccompListener(err) {
+			// A host that refuses seccomp(2) with flags also refuses a
+			// listener, and the listener probe below cannot run first: it
+			// changes the filter chain of one thread only, which the
+			// synchronized install then rejects.
+			t.Skipf("host cannot install a synchronized seccomp filter: %v", err)
+		}
 		t.Fatalf("install synchronized waitid(P_PIDFD) filter: %v", err)
 	}
 	listener, errno := installAllowAllListener()
 	ownListener := errno == 0
+	if hostRefusesSeccompListener(errno) {
+		t.Skipf("host cannot install a seccomp listener: %v", errno)
+	}
 	switch errno {
 	case 0:
 		// The kernel allows one listener per filter chain, so the chain now
@@ -680,8 +712,6 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		// The filter chain of this process already has a listener, which is
 		// the condition under test. This process does not own the listener, so
 		// the listener recovery check below can't run.
-	case unix.EINVAL, unix.ENOSYS, unix.EPERM, unix.EACCES:
-		t.Skipf("host cannot install a seccomp listener: %v", errno)
 	default:
 		t.Fatalf("seccomp listener: %v", errno)
 	}
