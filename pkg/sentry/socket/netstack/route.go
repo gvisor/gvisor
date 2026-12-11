@@ -88,10 +88,15 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 		attrs = rest
 		switch ahdr.Type {
 		case linux.RTA_DST:
-			if len(value) < len(zero) {
+			if len(value) < header.IPv4AddressSize || len(value)*8 < int(rtMsg.DstLen) {
 				return routeRequest{}, syserr.ErrInvalidArgument
 			}
-			dst = value[:len(zero)]
+			if len(value) < len(zero) {
+				dst = make([]byte, len(zero))
+				copy(dst, value)
+			} else {
+				dst = value[:len(zero)]
+			}
 		case linux.RTA_OIF:
 			view := nlmsg.BytesView(value)
 			v, ok := view.Int32()
@@ -106,8 +111,11 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 			}
 			oif = v
 		case linux.RTA_GATEWAY:
-			if len(value) < len(zero) {
+			if len(value) < header.IPv4AddressSize {
 				return routeRequest{}, syserr.ErrInvalidArgument
+			}
+			if len(value) < len(zero) {
+				return routeRequest{}, syserr.ErrRange
 			}
 			gateway = value[:len(zero)]
 		case linux.RTA_PRIORITY:
@@ -241,16 +249,19 @@ func (req *routeRequest) validateNewRoute(loopback tcpip.NICID) *syserr.Error {
 			return syserr.ErrInvalidArgument
 		}
 		rt.Type = tcpip.RouteTypeUnicast
-	case linux.RTN_BLACKHOLE, linux.RTN_UNREACHABLE, linux.RTN_PROHIBIT, linux.RTN_THROW:
+	case linux.RTN_BLACKHOLE, linux.RTN_UNREACHABLE, linux.RTN_PROHIBIT, linux.RTN_THROW, linux.RTN_NAT, linux.RTN_XRESOLVE:
 		if !req.v6 && (rt.Gateway.BitLen() != 0 || rt.NIC != 0) {
 			return syserr.ErrInvalidArgument
+		}
+		if req.msgType == linux.RTN_NAT || req.msgType == linux.RTN_XRESOLVE {
+			return syserr.ErrNotSupported
 		}
 		rt.NIC = 0
 		if req.v6 {
 			rt.NIC = loopback
 		}
 		rt.Gateway = netip.Addr{}
-	case linux.RTN_NAT, linux.RTN_XRESOLVE, linux.RTN_LOCAL, linux.RTN_BROADCAST, linux.RTN_ANYCAST, linux.RTN_MULTICAST:
+	case linux.RTN_LOCAL, linux.RTN_BROADCAST, linux.RTN_ANYCAST, linux.RTN_MULTICAST:
 		return syserr.ErrNotSupported
 	default:
 		return syserr.ErrInvalidArgument
