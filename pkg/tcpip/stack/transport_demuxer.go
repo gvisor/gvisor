@@ -124,18 +124,16 @@ func (eps *transportEndpoints) rebuildBoundByPortLocked() {
 	}
 }
 
-// checkOverlappingListenersLocked returns ErrPortInUse when a TCP listener on
-// the port of id blocks a TCP endpoint with id. It blocks the endpoint when
-// their local addresses overlap (equal or either is wildcard), their
-// bindToDevice values overlap (equal or either is 0), and they share no
-// SO_REUSEPORT. Linux ignores SO_REUSEADDR when the existing socket listens.
-// An id with a remote address or port belongs to a connection and never
-// conflicts here. Other protocols never conflict here: the port manager checks
-// a UDP bind, and Linux never rechecks the bind of a UDP socket on disconnect.
+// checkEndpointLocked checks the exact registration key for connections
+// and non-TCP endpoints. TCP listeners also overlap wildcard addresses and
+// devices. Linux ignores SO_REUSEADDR once the existing socket listens.
 //
 // +checklocksread:eps.mu
-func (eps *transportEndpoints) checkOverlappingListenersLocked(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+func (eps *transportEndpoints) checkEndpointLocked(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
 	if protocol != header.TCPProtocolNumber || id.Remote != (netip.AddrPort{}) {
+		if epsByNIC := eps.endpoints[id]; epsByNIC != nil {
+			return epsByNIC.checkEndpoint(flags, bindToDevice)
+		}
 		return nil
 	}
 	if id.Local.Addr().IsValid() {
@@ -300,9 +298,8 @@ func (epsByNIC *endpointsByNIC) handleError(n *nic, id TransportEndpointID, tran
 	transEP.HandleError(transErr, pkt)
 }
 
-// registerEndpoint returns true if it succeeds. It fails and returns
-// false if ep already has an element with the same key.
-func (epsByNIC *endpointsByNIC) registerEndpoint(d *transportDemuxer, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, t TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+// registerEndpoint adds a previously checked endpoint under the demuxer write lock.
+func (epsByNIC *endpointsByNIC) registerEndpoint(d *transportDemuxer, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, t TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) {
 	epsByNIC.mu.Lock()
 	defer epsByNIC.mu.Unlock()
 
@@ -315,15 +312,10 @@ func (epsByNIC *endpointsByNIC) registerEndpoint(d *transportDemuxer, netProto t
 		}
 	}
 
-	if err := multiPortEp.singleRegisterEndpoint(t, flags); err != nil {
-		return err
-	}
-	// Only add this newly created multiportEndpoint if the singleRegisterEndpoint
-	// succeeded.
+	multiPortEp.singleRegisterEndpoint(t, flags)
 	if !ok {
 		epsByNIC.endpoints[bindToDevice] = multiPortEp
 	}
-	return nil
 }
 
 func (epsByNIC *endpointsByNIC) checkEndpoint(flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
@@ -542,39 +534,31 @@ func (ep *multiPortEndpoint) handlePacketAll(id TransportEndpointID, pkt *Packet
 	ep.mu.RUnlock() // Don't use defer for performance reasons.
 }
 
-// singleRegisterEndpoint tries to add an endpoint to the multiPortEndpoint
-// list. The list might be empty already.
-func (ep *multiPortEndpoint) singleRegisterEndpoint(t TransportEndpoint, flags ports.Flags) tcpip.Error {
+func (ep *multiPortEndpoint) singleRegisterEndpoint(t TransportEndpoint, flags ports.Flags) {
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
-	bits := flags.Bits() & ports.MultiBindFlagMask
-
-	if len(ep.endpoints) != 0 {
-		// If it was previously bound, we need to check if we can bind again.
-		if ep.flags.TotalRefs() > 0 && bits&ep.flags.SharedFlags() == 0 {
-			return &tcpip.ErrPortInUse{}
-		}
-	}
-
 	ep.endpoints = append(ep.endpoints, t)
-	ep.flags.AddRef(bits)
-
-	return nil
+	ep.flags.AddRef(flags.Bits() & ports.MultiBindFlagMask)
 }
 
 func (ep *multiPortEndpoint) singleCheckEndpoint(flags ports.Flags) tcpip.Error {
 	ep.mu.RLock()
 	defer ep.mu.RUnlock()
-
-	bits := flags.Bits() & ports.MultiBindFlagMask
-
-	if len(ep.endpoints) != 0 {
-		// If it was previously bound, we need to check if we can bind again.
-		if ep.flags.TotalRefs() > 0 && bits&ep.flags.SharedFlags() == 0 {
-			return &tcpip.ErrPortInUse{}
+	if ep.transProto == header.TCPProtocolNumber && flags.LoadBalanced {
+		// SO_REUSEPORT can change after listen. Use the atomic socket
+		// option here, without acquiring another TCP endpoint's lock.
+		for _, endpoint := range ep.endpoints {
+			listener, ok := endpoint.(tcpip.Endpoint)
+			if !ok || !listener.SocketOptions().GetReusePort() {
+				return &tcpip.ErrPortInUse{}
+			}
 		}
+		return nil
 	}
 
+	if flags.Bits()&ports.MultiBindFlagMask&ep.flags.SharedFlags() == 0 {
+		return &tcpip.ErrPortInUse{}
+	}
 	return nil
 }
 
@@ -609,7 +593,7 @@ func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocol
 
 	eps.mu.Lock()
 	defer eps.mu.Unlock()
-	if err := eps.checkOverlappingListenersLocked(protocol, id, flags, bindToDevice); err != nil {
+	if err := eps.checkEndpointLocked(protocol, id, flags, bindToDevice); err != nil {
 		return err
 	}
 	epsByNIC, ok := eps.endpoints[id]
@@ -619,10 +603,7 @@ func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocol
 			seed:      d.stack.seed,
 		}
 	}
-	if err := epsByNIC.registerEndpoint(d, netProto, protocol, ep, flags, bindToDevice); err != nil {
-		return err
-	}
-	// Only add this newly created epsByNIC if registerEndpoint succeeded.
+	epsByNIC.registerEndpoint(d, netProto, protocol, ep, flags, bindToDevice)
 	if !ok {
 		eps.endpoints[id] = epsByNIC
 		if protocol == header.TCPProtocolNumber {
@@ -645,16 +626,7 @@ func (d *transportDemuxer) singleCheckEndpoint(netProto tcpip.NetworkProtocolNum
 
 	eps.mu.RLock()
 	defer eps.mu.RUnlock()
-
-	if err := eps.checkOverlappingListenersLocked(protocol, id, flags, bindToDevice); err != nil {
-		return err
-	}
-	epsByNIC, ok := eps.endpoints[id]
-	if !ok {
-		return nil
-	}
-
-	return epsByNIC.checkEndpoint(flags, bindToDevice)
+	return eps.checkEndpointLocked(protocol, id, flags, bindToDevice)
 }
 
 // unregisterEndpoint unregisters the endpoint with the given id such that it
