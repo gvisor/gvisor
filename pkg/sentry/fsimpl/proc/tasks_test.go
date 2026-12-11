@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/sentry/devices/memdev"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
@@ -36,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 var (
@@ -309,6 +311,75 @@ func TestProcKmsgConsumesSyslog(t *testing.T) {
 	}
 	if _, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		t.Errorf("read after draining /proc/kmsg: got %v, want EAGAIN", err)
+	}
+}
+
+func TestKmsgLastDescriptorWakesReader(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	if err := memdev.Register(s.VFS); err != nil {
+		t.Fatalf("register mem devices: %v", err)
+	}
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, s.PathOpAtRoot("/kmsg"), &vfs.MknodOptions{
+		Mode: linux.ModeCharacterDevice | 0600, DevMajor: linux.MEM_MAJOR, DevMinor: 11,
+	}); err != nil {
+		t.Fatalf("mknod kmsg: %v", err)
+	}
+	for _, path := range []string{"/kmsg", "/proc/kmsg"} {
+		t.Run(path, func(t *testing.T) {
+			fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer fd.DecRef(s.Ctx)
+			table := kernel.KernelFromContext(s.Ctx).NewFDTable()
+			defer table.DecRef(s.Ctx)
+			fds, err := table.NewFDs(s.Ctx, 0, []*vfs.FileDescription{fd, fd}, kernel.FDFlags{})
+			if err != nil {
+				t.Fatalf("install descriptors: %v", err)
+			}
+			buf := usermem.BytesIOSequence(make([]byte, 4096))
+			for {
+				n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{})
+				if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+					break
+				}
+				if err != nil || n == 0 {
+					t.Fatalf("draining log: got %d, %v", n, err)
+				}
+			}
+			entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp)
+			if err := fd.EventRegister(&entry); err != nil {
+				t.Fatal(err)
+			}
+			defer fd.EventUnregister(&entry)
+			closeFD := func(num int32) {
+				t.Helper()
+				removed := table.Remove(s.Ctx, num)
+				defer removed.DecRef(s.Ctx)
+				if err := removed.OnClose(s.Ctx); err != nil {
+					t.Fatalf("close(%d): %v", num, err)
+				}
+			}
+			closeFD(fds[0])
+			if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+				t.Fatalf("remaining descriptor read: got %v, want EAGAIN", err)
+			}
+			select {
+			case <-ch:
+				t.Fatal("closing a duplicate woke the reader")
+			default:
+			}
+			closeFD(fds[1])
+			select {
+			case <-ch:
+			default:
+				t.Fatal("last close did not wake a blocked read")
+			}
+			if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.EBADF, err) {
+				t.Errorf("retry after last close: got %v, want EBADF", err)
+			}
+		})
 	}
 }
 

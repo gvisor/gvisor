@@ -67,6 +67,14 @@ type descriptor struct {
 	flags FDFlags
 }
 
+// A descriptorObserver tracks installed descriptors separately from references
+// held by in-flight operations. Installation runs under FDTable.mu before the
+// file is published. Removal runs after unlocking, so it can wake waiters.
+type descriptorObserver interface {
+	descriptorInstalled()
+	descriptorRemoved()
+}
+
 // MaxFdLimit defines the upper limit on the integer value of file descriptors.
 const MaxFdLimit int32 = int32(bitmap.MaxBitEntryLimit)
 
@@ -106,28 +114,25 @@ func (f *FDTable) saveDescriptorTable() map[int32]descriptor {
 
 // loadDescriptorTable restores the saved descriptors before tasks can access f.
 func (f *FDTable) loadDescriptorTable(_ goContext.Context, m map[int32]descriptor) {
-	ctx := context.Background()
 	f.initNoLeakCheck() // Initialize table.
 	for fd, d := range m {
 		if fd < 0 {
 			panic(fmt.Sprintf("FD is not supposed to be negative. FD: %d", fd))
 		}
 
-		if df := f.set(fd, d.file, d.flags); df != nil { // +checklocksignore: f is not yet published.
+		// The saved file and descriptor reference counts already include this entry.
+		if df := f.swap(fd, d.file, d.flags); df != nil { // +checklocksignore: f is not yet published.
 			panic("file set")
 		}
 		f.fdBitmap.Add(uint32(fd)) // +checklocksignore: f is not yet published.
-		// Note that we do _not_ need to acquire a extra table reference here. The
-		// table reference will already be accounted for in the file, so we drop the
-		// reference taken by set above.
-		if d.file != nil {
-			d.file.DecRef(ctx)
-		}
 	}
 }
 
-// Release any POSIX lock possibly held by the FDTable.
-func (f *FDTable) fileUnlock(ctx context.Context, file *vfs.FileDescription) {
+// dropDescriptor releases the descriptor and any POSIX locks held by f.
+func (f *FDTable) dropDescriptor(ctx context.Context, file *vfs.FileDescription) {
+	if observer, ok := file.Impl().(descriptorObserver); ok {
+		observer.descriptorRemoved()
+	}
 	if file.SupportsLocks() {
 		err := file.UnlockPOSIX(ctx, f, lock.LockRange{0, lock.LockEOF})
 		if err != nil && !linuxerr.Equals(linuxerr.ENOLCK, err) {
@@ -293,11 +298,11 @@ func (f *FDTable) NewFDs(ctx context.Context, minFD int32, files []*vfs.FileDesc
 		}
 		f.mu.Unlock()
 
-		// Drop the reference taken by the call to f.set() that
-		// originally installed the file. Don't call f.drop()
-		// (generating inotify events, etc.) since the file should
-		// appear to have never been inserted into f.
+		// Undo the installations without releasing existing POSIX locks.
 		for _, file := range files[:len(fds)] {
+			if observer, ok := file.Impl().(descriptorObserver); ok {
+				observer.descriptorRemoved()
+			}
 			file.DecRef(ctx)
 		}
 		return nil, unix.EMFILE
@@ -350,7 +355,7 @@ func (f *FDTable) NewFDAt(ctx context.Context, fd int32, file *vfs.FileDescripti
 	f.mu.Unlock()
 
 	if df != nil {
-		f.fileUnlock(ctx, df)
+		f.dropDescriptor(ctx, df)
 		// Table's reference on df is transferred to caller, so don't DecRef.
 	}
 	return df, nil
@@ -483,7 +488,7 @@ func (f *FDTable) Remove(ctx context.Context, fd int32) *vfs.FileDescription {
 	f.mu.Unlock()
 
 	if df != nil {
-		f.fileUnlock(ctx, df)
+		f.dropDescriptor(ctx, df)
 		// Table's reference on df is transferred to caller, so don't DecRef.
 	}
 	return df
@@ -508,7 +513,7 @@ func (f *FDTable) RemoveIf(ctx context.Context, cond func(*vfs.FileDescription, 
 	f.mu.Unlock()
 
 	for _, file := range files {
-		f.fileUnlock(ctx, file)
+		f.dropDescriptor(ctx, file)
 		file.DecRef(ctx) // Drop the table's reference.
 	}
 }
@@ -536,7 +541,7 @@ func (f *FDTable) RemoveNextInRange(ctx context.Context, startFd int32, endFd in
 	f.mu.Unlock()
 
 	if df != nil {
-		f.fileUnlock(ctx, df)
+		f.dropDescriptor(ctx, df)
 		// Table's reference on df is transferred to caller, so don't DecRef.
 	}
 	return fd, df
