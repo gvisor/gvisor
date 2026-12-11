@@ -173,7 +173,6 @@ const (
 	conntrackInfoRelatedReply
 )
 
-// +stateify savable
 type packetConntrack struct {
 	tuple       *tuple
 	info        uint32
