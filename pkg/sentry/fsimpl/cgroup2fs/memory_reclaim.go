@@ -16,6 +16,7 @@ package cgroup2fs
 
 import (
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -90,8 +91,11 @@ func (r *reclaimRequest) reclaim(ctx context.Context, charged map[uint32]pgalloc
 				continue
 			}
 			n, err := mgr.SwapOut(owner.id, min(r.target, s.Anonymous))
-			if err != nil {
-				log.Debugf("cgroup2: swapping anonymous pages: %v", err)
+			if err != nil && err != linuxerr.EAGAIN {
+				owner.recordSwapFailure(ctx, err)
+				if err != linuxerr.EDQUOT && err != linuxerr.ENOSPC && err != linuxerr.E2BIG {
+					log.Debugf("cgroup2: swapping anonymous pages: %v", err)
+				}
 			}
 			if n != 0 {
 				progress[owner.id] = true

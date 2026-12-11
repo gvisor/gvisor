@@ -39,6 +39,7 @@ type memory struct {
 	events, localEvents         [memoryEventCount]atomicbitops.Uint64
 	eventsFile, localEventsFile *eventFile
 	oomGate                     oomGate
+	swap                        swapAccounting
 
 	// maxBytes is the memory limit representing the memory.max limit.
 	// +checkatomic
@@ -85,13 +86,31 @@ func (m *memory) interfaceFiles() []interfaceFile {
 		{name: "memory.current", source: &memoryCurrent{m: m}, perm: 0444},
 		{name: "memory.max", source: &memoryMax{m: m}, perm: 0644},
 		{name: "memory.high", source: &memoryHigh{m: m}, perm: 0644},
+		{name: "memory.swap.current", source: &memorySwapCurrent{m: m}, perm: 0444},
+		{name: "memory.swap.peak", source: &memorySwapPeak{m: m}, perm: 0644},
+		{name: "memory.swap.max", source: &memorySwapLimit{limit: &m.swap.maxBytes}, perm: 0644},
+		{name: "memory.swap.high", source: &memorySwapLimit{limit: &m.swap.highBytes}, perm: 0644},
+		{name: "memory.swap.events", source: &memorySwapEvents{m: m}, perm: 0444, isEvent: true, onEventCreated: func(f *eventFile) { m.swap.eventsFile = f }},
 		{name: "memory.oom.group", source: &memoryOOMGroup{m: m}, perm: 0644, nsDelegatable: true},
 	}
 }
 
 // interfaceFileNames implements controller.interfaceFileNames.
 func (m *memory) interfaceFileNames() []string {
-	return []string{"memory.events", "memory.events.local", "memory.stat", "memory.current", "memory.max", "memory.high", "memory.oom.group"}
+	return []string{
+		"memory.events",
+		"memory.events.local",
+		"memory.stat",
+		"memory.current",
+		"memory.max",
+		"memory.high",
+		"memory.swap.current",
+		"memory.swap.peak",
+		"memory.swap.max",
+		"memory.swap.high",
+		"memory.swap.events",
+		"memory.oom.group",
+	}
 }
 
 // +stateify savable

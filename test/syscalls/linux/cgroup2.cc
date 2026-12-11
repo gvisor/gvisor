@@ -3245,6 +3245,103 @@ TEST_F(Cgroup2Test, MemoryLimits) {
               PosixErrorIs(EINVAL));
 }
 
+TEST_F(Cgroup2Test, MemorySwapControls) {
+  SKIP_IF(!IsRunningOnGvisor());
+  for (const char* name :
+       {"memory.swap.current", "memory.swap.peak", "memory.swap.max",
+        "memory.swap.high", "memory.swap.events"}) {
+    EXPECT_THAT(Exists(root().Relpath(name)), IsPosixErrorOkAndHolds(false));
+    EXPECT_THAT(Exists(c().Relpath(name)), IsPosixErrorOkAndHolds(true));
+  }
+  for (const char* name : {"memory.swap.high", "memory.swap.max"}) {
+    EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("max\n"));
+    ASSERT_NO_ERRNO(c().WriteControlFile(name, "1M"));
+    EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
+    EXPECT_THAT(c().WriteControlFile(name, "-1"), PosixErrorIs(EINVAL));
+    EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
+    ASSERT_NO_ERRNO(c().WriteControlFile(name, "max"));
+  }
+}
+
+TEST_F(Cgroup2Test, MemorySwapPreservesAnonymousPages) {
+  SKIP_IF(!IsRunningOnGvisor());
+  DisableSave ds;
+  ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+memory"));
+  Cgroup child = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("swap"));
+  auto restore = Cleanup([&] { EXPECT_NO_ERRNO(RestoreOriginalCgroup()); });
+  ASSERT_NO_ERRNO(child.Enter(getpid()));
+  constexpr size_t kBytes = 8 * 1024 * 1024;
+  const size_t page = getpagesize();
+  void* mapping = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  auto unmap = Cleanup([&] { munmap(mapping, kBytes); });
+  auto* data = static_cast<unsigned char*>(mapping);
+  for (size_t i = 0; i < kBytes; i += page) {
+    memset(data + i, 1 + (i / page) % 251, page);
+  }
+
+  ASSERT_NO_ERRNO(c().WriteControlFile("memory.swap.max", "0"));
+  ASSERT_NO_ERRNO(child.WriteControlFile("memory.high", "2M"));
+  const absl::Time refusal_deadline = absl::Now() + absl::Seconds(10);
+  std::string events;
+  do {
+    events = ASSERT_NO_ERRNO_AND_VALUE(c().ReadControlFile("memory.swap.events"));
+    if (ReadStatValue(events, "max") > 0) break;
+    absl::SleepFor(absl::Milliseconds(15));
+  } while (absl::Now() < refusal_deadline);
+  ASSERT_GT(ReadStatValue(events, "max"), 0);
+  EXPECT_GE(ReadStatValue(events, "fail"), ReadStatValue(events, "max"));
+  EXPECT_THAT(child.ReadIntegerControlFile("memory.swap.current"),
+              IsPosixErrorOkAndHolds(0));
+
+  ASSERT_NO_ERRNO(c().WriteControlFile("memory.swap.max", "4M"));
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  int64_t swapped;
+  do {
+    swapped = ASSERT_NO_ERRNO_AND_VALUE(
+        child.ReadIntegerControlFile("memory.swap.current"));
+    if (swapped >= 2 * 1024 * 1024) break;
+    absl::SleepFor(absl::Milliseconds(15));
+  } while (absl::Now() < deadline);
+  ASSERT_GE(swapped, 2 * 1024 * 1024);
+  ASSERT_NO_ERRNO(child.WriteControlFile("memory.high", "max"));
+  ASSERT_NO_ERRNO(c().WriteControlFile("memory.swap.max", "0"));
+  const int64_t peak = ASSERT_NO_ERRNO_AND_VALUE(
+      child.ReadIntegerControlFile("memory.swap.peak"));
+  EXPECT_GE(peak, swapped);
+  EXPECT_LE(peak, 4 * 1024 * 1024);
+
+  ASSERT_NO_ERRNO(child.WriteControlFile("memory.swap.high", "0"));
+  void* fresh = mmap(nullptr, page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(fresh, MAP_FAILED);
+  *static_cast<volatile char*>(fresh) = 1;
+  ASSERT_THAT(munmap(fresh, page), SyscallSucceeds());
+  ASSERT_NO_ERRNO(child.WriteControlFile("memory.swap.high", "max"));
+  events = ASSERT_NO_ERRNO_AND_VALUE(
+      child.ReadControlFile("memory.swap.events"));
+  EXPECT_GT(ReadStatValue(events, "high"), 0);
+
+  for (size_t i = 0; i < kBytes; ++i) {
+    if (data[i] != 1 + (i / page) % 251) {
+      FAIL() << "Wrong byte after page-in at offset " << i;
+    }
+  }
+  const int64_t remaining = ASSERT_NO_ERRNO_AND_VALUE(
+      child.ReadIntegerControlFile("memory.swap.current"));
+  EXPECT_LT(remaining, swapped);
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(child.Relpath("memory.swap.peak"), O_RDWR));
+  ASSERT_THAT(write(fd.get(), "reset", 5), SyscallSucceedsWithValue(5));
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  std::string after_reset;
+  ASSERT_NO_ERRNO(GetContentsFD(fd.get(), &after_reset));
+  EXPECT_EQ(after_reset, absl::StrCat(remaining, "\n"));
+  EXPECT_THAT(child.ReadIntegerControlFile("memory.swap.peak"),
+              IsPosixErrorOkAndHolds(peak));
+}
+
 TEST_F(Cgroup2Test, MemoryMaxKillsInCappedSubtree) {
   DisableSave ds;
   const std::string controllers =
