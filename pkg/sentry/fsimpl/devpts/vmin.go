@@ -334,9 +334,6 @@ func (l *lineDiscipline) readInputOnce(ctx context.Context, dst usermem.IOSequen
 	vmin := l.termios.ControlCharacters[linux.VMIN]
 	vtime := l.termios.ControlCharacters[linux.VTIME]
 	l.termiosMu.RUnlock()
-	if err != nil {
-		return n, canon, vmin, vtime, dstFull, err
-	}
 	if n > 0 {
 		if notifyEcho {
 			l.masterWaiter.Notify(waiter.ReadableEvents | waiter.WritableEvents)
@@ -346,6 +343,11 @@ func (l *lineDiscipline) readInputOnce(ctx context.Context, dst usermem.IOSequen
 		if pushed {
 			l.replicaWaiter.Notify(waiter.ReadableEvents)
 		}
+	}
+	if err != nil {
+		return n, canon, vmin, vtime, dstFull, err
+	}
+	if n > 0 {
 		return n, canon, vmin, vtime, dstFull, nil
 	}
 	if notifyEcho {

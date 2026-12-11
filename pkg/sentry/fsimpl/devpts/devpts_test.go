@@ -494,3 +494,154 @@ func TestReplicaReadPartialDestinationFault(t *testing.T) {
 		t.Fatalf("written and read strings do not match: got %q, want %q", outStr, "cd")
 	}
 }
+
+func TestReplicaReadPartialFaultNotifiesWaiters(t *testing.T) {
+	t.Run("echo_and_waitbuf", func(t *testing.T) {
+		ctx := contexttest.Context(t)
+		termios := linux.DefaultReplicaTermios
+		termios.LocalFlags &^= linux.ICANON
+		termios.LocalFlags |= linux.ECHO
+		termios.ControlCharacters[linux.VMIN] = 1
+		termios.ControlCharacters[linux.VTIME] = 0
+		ld := newLineDiscipline(termios, nil)
+
+		inBytes := make([]byte, canonMaxBytes+2048)
+		for i := range inBytes {
+			inBytes[i] = 'a'
+		}
+		if _, err := ld.inputQueueWrite(ctx, usermem.BytesIOSequence(inBytes)); err != nil {
+			t.Fatalf("inputQueueWrite: %v", err)
+		}
+
+		// Register waiters after filling the queues so that any notifications
+		// observed below are caused by the partial read.
+		masterWritable := make(chan waiter.EventMask, 1)
+		masterWritableEntry := waiter.NewFunctionEntry(waiter.WritableEvents, func(mask waiter.EventMask) {
+			select {
+			case masterWritable <- mask:
+			default:
+			}
+		})
+		ld.masterWaiter.EventRegister(&masterWritableEntry)
+		defer ld.masterWaiter.EventUnregister(&masterWritableEntry)
+
+		masterReadable := make(chan waiter.EventMask, 1)
+		masterReadableEntry := waiter.NewFunctionEntry(waiter.ReadableEvents, func(mask waiter.EventMask) {
+			select {
+			case masterReadable <- mask:
+			default:
+			}
+		})
+		ld.masterWaiter.EventRegister(&masterReadableEntry)
+		defer ld.masterWaiter.EventUnregister(&masterReadableEntry)
+
+		replicaReadable := make(chan waiter.EventMask, 1)
+		replicaReadableEntry := waiter.NewFunctionEntry(waiter.ReadableEvents, func(mask waiter.EventMask) {
+			select {
+			case replicaReadable <- mask:
+			default:
+			}
+		})
+		ld.replicaWaiter.EventRegister(&replicaReadableEntry)
+		defer ld.replicaWaiter.EventUnregister(&replicaReadableEntry)
+
+		term := &Terminal{
+			ld: ld,
+		}
+		fd := &replicaFileDescription{
+			inode: &replicaInode{
+				t: term,
+			},
+		}
+
+		dst := usermem.IOSequence{IO: stageThenFault{accept: 1024}, Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, 4096})}
+
+		n, err := fd.readReplica(ctx, dst, vfs.ReadOptions{})
+		if err != nil {
+			t.Fatalf("readReplica with partial destination fault: got (%d, %v), want (1024, nil)", n, err)
+		}
+		if n != 1024 {
+			t.Fatalf("readReplica with partial destination fault: got %d, want 1024", n)
+		}
+
+		select {
+		case <-masterWritable:
+		default:
+			t.Fatalf("expected master writable notification after partial read")
+		}
+		select {
+		case <-masterReadable:
+		default:
+			t.Fatalf("expected master readable notification after partial read")
+		}
+		select {
+		case <-replicaReadable:
+		default:
+			t.Fatalf("expected replica readable notification after partial read")
+		}
+	})
+
+	t.Run("zero_accepted_no_notify", func(t *testing.T) {
+		ctx := contexttest.Context(t)
+		termios := linux.DefaultReplicaTermios
+		termios.LocalFlags &^= linux.ICANON
+		termios.LocalFlags &^= linux.ECHO
+		termios.ControlCharacters[linux.VMIN] = 1
+		termios.ControlCharacters[linux.VTIME] = 0
+		ld := newLineDiscipline(termios, nil)
+
+		if _, err := ld.inputQueueWrite(ctx, usermem.BytesIOSequence([]byte("0123456789abcdef"))); err != nil {
+			t.Fatalf("inputQueueWrite: %v", err)
+		}
+
+		masterCh := make(chan waiter.EventMask, 1)
+		masterEntry := waiter.NewFunctionEntry(waiter.WritableEvents|waiter.ReadableEvents, func(mask waiter.EventMask) {
+			select {
+			case masterCh <- mask:
+			default:
+			}
+		})
+		ld.masterWaiter.EventRegister(&masterEntry)
+		defer ld.masterWaiter.EventUnregister(&masterEntry)
+
+		replicaCh := make(chan waiter.EventMask, 1)
+		replicaEntry := waiter.NewFunctionEntry(waiter.ReadableEvents, func(mask waiter.EventMask) {
+			select {
+			case replicaCh <- mask:
+			default:
+			}
+		})
+		ld.replicaWaiter.EventRegister(&replicaEntry)
+		defer ld.replicaWaiter.EventUnregister(&replicaEntry)
+
+		term := &Terminal{
+			ld: ld,
+		}
+		fd := &replicaFileDescription{
+			inode: &replicaInode{
+				t: term,
+			},
+		}
+
+		dst := usermem.IOSequence{IO: stageThenFault{accept: 0}, Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, 16})}
+
+		n, err := fd.readReplica(ctx, dst, vfs.ReadOptions{})
+		if n != 0 {
+			t.Fatalf("readReplica with zero accepted destination fault: got (%d, %v), want (0, EFAULT)", n, err)
+		}
+		if !linuxerr.Equals(linuxerr.EFAULT, err) {
+			t.Fatalf("readReplica with zero accepted destination fault: got (%d, %v), want (0, EFAULT)", n, err)
+		}
+
+		select {
+		case mask := <-masterCh:
+			t.Fatalf("unexpected master notification when no bytes were accepted: %v", mask)
+		default:
+		}
+		select {
+		case mask := <-replicaCh:
+			t.Fatalf("unexpected replica notification when no bytes were accepted: %v", mask)
+		default:
+		}
+	})
+}
