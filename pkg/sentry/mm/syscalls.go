@@ -916,7 +916,13 @@ func (mm *MemoryManager) Brk(ctx context.Context, addr hostarch.Addr) (hostarch.
 		}
 
 	case newbrkpg < oldbrkpg:
-		_, droppedIDs = mm.unmapLocked(ctx, hostarch.AddrRange{newbrkpg, oldbrkpg}, droppedIDs)
+		ar = hostarch.AddrRange{newbrkpg, oldbrkpg}
+		if !mm.canUnmapLocked(ar) {
+			addr = mm.brk.End
+			mm.mappingMu.Unlock()
+			return addr, linuxerr.ENOMEM
+		}
+		_, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
 		fallthrough
 
 	default:

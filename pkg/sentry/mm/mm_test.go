@@ -289,6 +289,47 @@ func TestMRemapCopyOntoSource(t *testing.T) {
 	}
 }
 
+func TestBrkShrinkSplitsReplacementAtMapLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	base := platform.FromContext(ctx).MinUserAddress().MustRoundUp() + pageSizeAddr
+	mm.BrkSetup(ctx, base)
+	oldBrk := base + 3*pageSizeAddr
+	if got, err := mm.Brk(ctx, oldBrk); err != nil || got != oldBrk {
+		t.Fatalf("grow brk: got (%#x, %v), want (%#x, nil)", got, err, oldBrk)
+	}
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr:     base + pageSizeAddr,
+		Length:   3 * pageSize,
+		Fixed:    true,
+		Unmap:    true,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	newBrk := oldBrk - pageSizeAddr
+	mm.policy.MaxMapCount.Store(2)
+	if got, err := mm.Brk(ctx, newBrk); got != oldBrk || !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("shrink at map limit: got (%#x, %v), want (%#x, ENOMEM)", got, err, oldBrk)
+	}
+	if _, err := mm.CopyOut(ctx, newBrk, []byte{1}, usermem.IOOpts{}); err != nil {
+		t.Fatalf("heap tail after rejected shrink: %v", err)
+	}
+
+	mm.policy.MaxMapCount.Store(3)
+	if got, err := mm.Brk(ctx, newBrk); err != nil || got != newBrk {
+		t.Fatalf("retry shrink: got (%#x, %v), want (%#x, nil)", got, err, newBrk)
+	}
+	if _, err := mm.CopyOut(ctx, newBrk, []byte{1}, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Fatalf("write to removed heap tail: got %v, want EFAULT", err)
+	}
+}
+
 func TestBrkDataLimitUpdates(t *testing.T) {
 	limitSet := limits.NewLimitSet()
 	limitSet.Set(limits.Data, limits.Limit{}, true /* privileged */) // zero RLIMIT_DATA
