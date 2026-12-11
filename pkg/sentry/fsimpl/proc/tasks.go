@@ -82,6 +82,7 @@ func (fs *filesystem) newTasksInode(ctx context.Context, k *kernel.Kernel, pidns
 		"cpuinfo":        fs.newInode(ctx, root, 0444, newCPUInfoData(k)),
 		"devices":        fs.newInode(ctx, root, 0444, &devicesData{}),
 		"filesystems":    fs.newInode(ctx, root, 0444, &filesystemsData{}),
+		"kmsg":           fs.newKmsgInode(ctx, root, k),
 		"loadavg":        fs.newInode(ctx, root, 0444, &loadavgData{}),
 		"sys":            fs.newSysDir(ctx, root, k),
 		"bus":            fs.newStaticDir(ctx, root, map[string]kernfs.Inode{}),

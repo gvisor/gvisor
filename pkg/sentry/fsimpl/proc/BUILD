@@ -77,6 +77,7 @@ go_library(
         "fd_info_dir_inode_refs.go",
         "filesystem.go",
         "keys.go",
+        "kmsg.go",
         "nvproxy.go",
         "save_restore.go",
         "subtasks.go",

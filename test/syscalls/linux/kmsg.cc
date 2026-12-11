@@ -38,6 +38,7 @@ namespace testing {
 namespace {
 
 constexpr char kDevice[] = "/dev/kmsg";
+constexpr char kProcKmsg[] = "/proc/kmsg";
 constexpr char kDmesgRestrict[] = "/proc/sys/kernel/dmesg_restrict";
 constexpr char kDevkmsgMode[] = "/proc/sys/kernel/printk_devkmsg";
 constexpr char kPrintk[] = "/proc/sys/kernel/printk";
@@ -145,6 +146,59 @@ TEST_F(KmsgTest, EscapedRecordFitsTheLinuxReadBuffer) {
   ASSERT_EQ(n, 2048);
   EXPECT_THAT(std::string(buf, n),
               ::testing::HasSubstr("gvisor-kmsg-escape-limit:\\x5c"));
+}
+
+TEST_F(KmsgTest, ProcKmsgRequiresLogPrivilege) {
+  AutoCapability drop_syslog(CAP_SYSLOG, false);
+  AutoCapability drop_admin(CAP_SYS_ADMIN, false);
+  EXPECT_THAT(open(kProcKmsg, O_RDONLY | O_NONBLOCK),
+              SyscallFailsWithErrno(EPERM));
+}
+
+TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const FileDescriptor stream =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_RDONLY | O_NONBLOCK));
+  char buf[4096];
+  const long initial = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
+  ASSERT_GE(initial, 0);
+  ASSERT_LE(initial, static_cast<long>(sizeof(buf)));
+  ASSERT_THAT(read(stream.get(), buf, initial), SyscallSucceedsWithValue(initial));
+  ASSERT_THAT(read(stream.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),
+              SyscallSucceedsWithValue(0));
+  const FileDescriptor epoll(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_THAT(epoll.get(), SyscallSucceeds());
+  struct epoll_event event = {};
+  event.events = EPOLLIN;
+  ASSERT_THAT(epoll_ctl(epoll.get(), EPOLL_CTL_ADD, stream.get(), &event),
+              SyscallSucceeds());
+  EXPECT_THAT(epoll_wait(epoll.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(0));
+  constexpr char marker[] = "<2>gvisor-proc-kmsg";
+  ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
+              SyscallSucceedsWithValue(sizeof(marker) - 1));
+  ASSERT_THAT(epoll_wait(epoll.get(), &event, 1, 1000),
+              SyscallSucceedsWithValue(1));
+  EXPECT_NE(event.events & EPOLLIN, 0);
+  ASSERT_THAT(read(stream.get(), buf, 4), SyscallSucceedsWithValue(4));
+  EXPECT_EQ(std::string(buf, 4), "<10>");
+  const long pending = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
+  ASSERT_GT(pending, 0);
+  ASSERT_LE(pending, static_cast<long>(sizeof(buf)));
+  ASSERT_THAT(syscall(SYS_syslog, kRead, buf, pending),
+              SyscallSucceedsWithValue(pending));
+  EXPECT_THAT(std::string(buf, pending), ::testing::StartsWith("["));
+  EXPECT_THAT(std::string(buf, pending), ::testing::EndsWith("gvisor-proc-kmsg\n"));
+  EXPECT_THAT(epoll_wait(epoll.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(read(stream.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+  const std::string device_record =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(reader_.get(), "gvisor-proc-kmsg"));
+  EXPECT_THAT(device_record, ::testing::StartsWith("10,"));
 }
 
 TEST_F(KmsgTest, SyslogSnapshotContainsDeviceWrites) {

@@ -60,6 +60,7 @@ var (
 		"fs":             linux.DT_DIR,
 		"gvisor":         linux.DT_DIR,
 		"irq":            linux.DT_DIR,
+		"kmsg":           linux.DT_REG,
 		"loadavg":        linux.DT_REG,
 		"meminfo":        linux.DT_REG,
 		"modules":        linux.DT_REG,
@@ -285,6 +286,29 @@ func TestSpecEnvironPermissions(t *testing.T) {
 	other := auth.NewUserCredentials(344, 2401, nil, nil, s.Creds.UserNamespace)
 	if _, err := s.VFS.OpenAt(s.Ctx, other, s.PathOpAtRoot(path), opts); !linuxerr.Equals(linuxerr.EACCES, err) {
 		t.Errorf("OpenAt(%q) as UID 344 got error %v, want EACCES", path, err)
+	}
+}
+
+func TestProcKmsgConsumesSyslog(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/kmsg"), &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_NONBLOCK})
+	if err != nil {
+		t.Fatalf("OpenAt(/proc/kmsg): %v", err)
+	}
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	log.Printk(kernel.LogInfo, "proc log marker")
+	buf := make([]byte, log.SyslogUnreadSize())
+	n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil || n != int64(len(buf)) || !strings.HasSuffix(string(buf), "proc log marker\n") {
+		t.Fatalf("read(/proc/kmsg) = %d, %v, data: %q", n, err, buf)
+	}
+	if n := log.SyslogUnreadSize(); n != 0 {
+		t.Errorf("syslog still has %d bytes after draining /proc/kmsg", n)
+	}
+	if _, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		t.Errorf("read after draining /proc/kmsg: got %v, want EAGAIN", err)
 	}
 }
 
