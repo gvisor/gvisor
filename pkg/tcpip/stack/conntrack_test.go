@@ -502,6 +502,19 @@ func ctRun(t *testing.T, ct *ConnTrack, segments []ctSegment) *conn {
 	return cn
 }
 
+func TestConnTrackFirstReplyResetRetiresBothTuples(t *testing.T) {
+	ct := ConnTrack{clock: faketime.NewManualClock()}
+	ct.init()
+	cn := ctSend(t, &ct, ctHandshake[0])
+	refusal := ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, ack: 1001}
+	if got := ctSend(t, &ct, refusal); got != cn {
+		t.Fatal("refusal did not use the SYN's NAT binding")
+	}
+	if ct.connForTID(cn.original.tupleID) != nil || ct.connForTID(cn.reply.tupleID) != nil {
+		t.Error("the refused connection is still visible to new packets")
+	}
+}
+
 // TestConnTrackSYNReopensClosedTCP checks that a SYN on the tuple of a closed
 // TCP connection starts a new connection, as Linux does for a connection in
 // TIME_WAIT or CLOSE. A reset connection only reopens when the SYN arrives in
@@ -562,9 +575,10 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 		{"after an unacknowledged FIN and a reset from the responder", unacknowledgedFinResetHistory, tcpconntrack.ResultAlive, syn, false},
 		{"during the handshake", ctHandshake[:1], tcpconntrack.ResultConnecting, syn, false},
 		{"after a refused handshake", refusedHistory, tcpconntrack.ResultReset, syn, true},
-		{"after a refusal following SYN-ACK but before the final ACK", refusedAfterSYNACK, tcpconntrack.ResultReset, syn, true},
-		{"after a refusal following invalid handshake ACKs", refusedAfterInvalidACKs, tcpconntrack.ResultReset, syn, true},
-		{"after refusal during simultaneous open", refusedDuringSimultaneousOpen, tcpconntrack.ResultReset, syn, true},
+		{"in the reply direction after a refused handshake", refusedHistory, tcpconntrack.ResultReset, ctSegment{flags: header.TCPFlagSyn, seq: 7000}, true},
+		{"after a refusal following SYN-ACK but before the final ACK", refusedAfterSYNACK, tcpconntrack.ResultReset, syn, false},
+		{"after a refusal following invalid handshake ACKs", refusedAfterInvalidACKs, tcpconntrack.ResultReset, syn, false},
+		{"after refusal during simultaneous open", refusedDuringSimultaneousOpen, tcpconntrack.ResultReset, syn, false},
 		{"after a responder reset following completed simultaneous open", resetAfterSimultaneousOpen, tcpconntrack.ResultReset, syn, false},
 		{"on an established connection", ctHandshake, tcpconntrack.ResultAlive, syn, false},
 		{"after the close of one side", append(append([]ctSegment{}, ctHandshake...), ctClose[0]), tcpconntrack.ResultAlive, syn, false},

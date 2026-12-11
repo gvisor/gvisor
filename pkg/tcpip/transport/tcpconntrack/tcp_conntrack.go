@@ -85,10 +85,6 @@ type TCB struct {
 	// ignoredSyn holds the fields of the SYN that lastSYN refers to.
 	ignoredSyn synInfo
 
-	// established requires acknowledgement of both SYNs and a valid non-SYN
-	// ACK. ResultAlive alone also covers the SYN-RCVD interval.
-	established bool
-
 	// state is the current state of the stream.
 	state Result
 }
@@ -124,7 +120,6 @@ func (t *TCB) startHandshake(syn synInfo) {
 	*t = TCB{}
 	t.handlerReply = synSentStateReply
 	t.handlerOriginal = synSentStateOriginal
-	t.original.syn = syn.iss
 	t.original.una = syn.iss
 	t.original.nxt = syn.iss.Add(syn.length)
 	t.original.end = t.original.nxt
@@ -270,11 +265,6 @@ func (t *TCB) ReopensOnSYN(replyDir bool) bool {
 		if replyDir {
 			return false
 		}
-		// A refusal before establishment allows the next original SYN to
-		// retire this entry and use the current NAT rules.
-		if !t.established {
-			return true
-		}
 		finSeen := t.original.finSeen || t.reply.finSeen
 		return finSeen || (t.lastRST && !t.lastDirReply)
 	}
@@ -371,12 +361,10 @@ func synSentStateReply(t *TCB, tcp header.TCP, dataLen int) Result {
 	// progress. Both SYN advertisements are unscaled.
 	irs := seqnum.Value(tcp.SequenceNumber())
 	replyWindow := seqnum.Size(t.reply.end)
-	t.reply.syn = irs
 	t.reply.una = irs.Add(1)
 	t.reply.nxt = irs.Add(logicalLen(tcp, dataLen, replyWindow+1))
 	t.reply.end = t.reply.una.Add(replyWindow)
 	t.original.una = t.original.una.Add(1)
-	t.original.synAcked = ackPresent
 	if ackPresent && t.original.una.LessThan(ack) {
 		t.original.una = ack
 	}
@@ -420,15 +408,7 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 		return ResultReset
 	}
 
-	// During simultaneous open, a SYN-ACK can acknowledge the peer's SYN
-	// without completing the handshake. It must match the sender's SYN.
 	if flags&header.TCPFlagSyn != 0 {
-		if !t.established && flags&header.TCPFlagAck != 0 && s == sender.syn {
-			ack := seqnum.Value(tcp.AckNumber())
-			if receiver.syn.LessThan(ack) && receiver.acceptsAck(ack) {
-				receiver.synAcked = true
-			}
-		}
 		return ResultAlive
 	}
 
@@ -444,11 +424,6 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 	ack := seqnum.Value(tcp.AckNumber())
 	if !receiver.acceptsAck(ack) {
 		return ResultAlive
-	}
-
-	if !t.established && receiver.syn.LessThan(ack) {
-		receiver.synAcked = true
-		t.established = sender.synAcked
 	}
 
 	// The advertised receive window belongs to the sender of this ACK.
@@ -512,9 +487,6 @@ type stream struct {
 	nxt seqnum.Value
 	end seqnum.Value
 
-	// syn is the sequence number occupied by this stream's opening SYN.
-	syn seqnum.Value
-
 	// finSeen indicates if a FIN has already been sent on this stream.
 	finSeen bool
 
@@ -524,9 +496,6 @@ type stream struct {
 
 	// rstSeen indicates if a RST has already been sent on this stream.
 	rstSeen bool
-
-	// synAcked indicates that the peer acknowledged the opening SYN.
-	synAcked bool
 
 	// shiftCnt is the shift of the window scale of the receiver of the stream,
 	// i.e. in a stream from A to B it is B's receive window scale. It cannot be

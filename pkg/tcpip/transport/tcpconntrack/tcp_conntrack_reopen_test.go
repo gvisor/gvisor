@@ -21,65 +21,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack"
 )
 
-// TestRefusedHandshakeReopensOnSYN checks that a reset answering the initial
-// SYN retires the entry: the handshake never completed, so a retry SYN in
-// the original direction reopens the connection instead of pinning the old
-// target, while a SYN in the reply direction still does not. A reset of an
-// established connection keeps the old close rules instead.
-func TestRefusedHandshakeReopensOnSYN(t *testing.T) {
-	// Send SYN.
-	tcp := make(header.TCP, header.TCPMinimumSize)
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     1234,
-		AckNum:     0,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagSyn,
-		WindowSize: 30000,
-	})
-
-	tcb := tcpconntrack.TCB{}
-	tcb.Init(tcp, dataLen(tcp))
-
-	// The closed port answers the initial SYN with RST+ACK.
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     789,
-		AckNum:     1235,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagRst | header.TCPFlagAck,
-		WindowSize: 50000,
-	})
-
-	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
-	}
-
-	// The retry SYN reopens the retired entry.
-	if !tcb.ReopensOnSYN(false /* replyDir */) {
-		t.Error("ReopensOnSYN(original) = false after a refused handshake, want true")
-	}
-	// A SYN in the reply direction still does not reopen it.
-	if tcb.ReopensOnSYN(true /* replyDir */) {
-		t.Error("ReopensOnSYN(reply) = true after a refused handshake, want false")
-	}
-
-	// A reset of an established connection keeps the old rules: the last
-	// reset came from the responder, so a retry SYN does not reopen.
-	est := connected(t, 1000, 5000, 30000, 30000)
-	tcp.Encode(&header.TCPFields{
-		SeqNum:     5001,
-		AckNum:     1001,
-		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagRst | header.TCPFlagAck,
-		WindowSize: 30000,
-	})
-	if r := est.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
-	}
-	if est.ReopensOnSYN(false /* replyDir */) {
-		t.Error("ReopensOnSYN(original) = true after a responder reset of an established connection, want false")
-	}
-}
-
 // TestOutOfSequenceResetKeepsConnectionAlive checks that an in-window RST
 // with the wrong sequence draws a challenge ACK, leaving the NAT binding
 // intact. A RST at the receiver's next expected sequence closes the flow.
