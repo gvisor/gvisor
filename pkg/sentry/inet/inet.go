@@ -238,6 +238,9 @@ type Route struct {
 	// Table is the routing table ID.
 	Table uint8
 
+	// TableID holds the full RTA_TABLE value when known.
+	TableID uint32
+
 	// Protocol is the route origin, a Linux RTPROT_* constant.
 	Protocol uint8
 
@@ -261,6 +264,15 @@ type Route struct {
 
 	// GatewayAddr is the route gateway address (RTA_GATEWAY).
 	GatewayAddr []byte
+
+	// PrefSrc is the preferred source address (RTA_PREFSRC).
+	PrefSrc []byte
+
+	// Priority is the route priority (RTA_PRIORITY).
+	Priority uint32
+
+	// MTU is the maximum transmission unit (RTA_MTU).
+	MTU uint32
 }
 
 // Below SNMP metrics are from Linux/usr/include/linux/snmp.h.
