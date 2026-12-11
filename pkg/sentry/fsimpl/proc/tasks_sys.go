@@ -31,11 +31,13 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -260,7 +262,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"max_user_namespaces": fs.newInode(ctx, root, 0644, &maxUserNamespacesData{}),
 		}
 	case "net/ipv4":
-		return map[string]kernfs.Inode{
+		files := map[string]kernfs.Inode{
 			"ip_forward":          fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
 			"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
 			"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
@@ -272,10 +274,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			// netstack, most of these files are configuration related. We use the
 			// value closest to the actual netstack behavior or any empty file, all
 			// of these files will have mode 0444 (read-only for all users).
-			"ip_local_reserved_ports": fs.newInode(ctx, root, 0444, newStaticFile("")),
-			"ipfrag_time":             fs.newInode(ctx, root, 0444, newStaticFile("30")),
-			"ip_nonlocal_bind":        fs.newInode(ctx, root, 0444, newStaticFile("0")),
-			"ip_no_pmtu_disc":         fs.newInode(ctx, root, 0444, newStaticFile("1")),
+			"ipfrag_time":      fs.newInode(ctx, root, 0444, newStaticFile("30")),
+			"ip_nonlocal_bind": fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"ip_no_pmtu_disc":  fs.newInode(ctx, root, 0444, newStaticFile("1")),
 
 			// tcp_allowed_congestion_control tell the user what they are able to
 			// do as an unprivledged process so we leave it empty.
@@ -308,6 +309,15 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"tcp_syn_retries":           fs.newInode(ctx, root, 0444, newStaticFile("3")),
 			"tcp_timestamps":            fs.newInode(ctx, root, 0444, newStaticFile("1")),
 		}
+		if _, ok := stack.(*netstack.Stack); ok {
+			f := &kernfs.DynamicBytesFile{}
+			f.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+			f.SetDataSourceProvider(&reservedPortsFile{})
+			files["ip_local_reserved_ports"] = f
+		} else {
+			files["ip_local_reserved_ports"] = fs.newInode(ctx, root, 0444, newStaticFile("\n"))
+		}
+		return files
 	case "net/ipv4/conf/all", "net/ipv4/conf/default":
 		// route_localnet toggles acceptance of martian loopback packets on
 		// non-loopback NICs (kube-proxy enables this). It is backed by the
@@ -791,6 +801,46 @@ func (rl *routeLocalnetData) Write(ctx context.Context, _ *vfs.FileDescription, 
 		return 0, err
 	}
 	return n, nil
+}
+
+// +stateify savable
+type reservedPortsFile struct{}
+
+// DataSource binds an open file to the opener's network namespace.
+func (*reservedPortsFile) DataSource(ctx context.Context) (vfs.DynamicBytesSource, error) {
+	stack, ok := inet.StackFromContext(ctx).(*netstack.Stack)
+	if !ok {
+		return nil, linuxerr.ENODEV
+	}
+	return &reservedPortsData{manager: stack.Stack.PortManager}, nil
+}
+
+// +stateify savable
+type reservedPortsData struct {
+	manager *ports.PortManager
+}
+
+func (d *reservedPortsData) Generate(_ context.Context, buf *bytes.Buffer) error {
+	buf.WriteString(d.manager.ReservedPorts())
+	buf.WriteByte('\n')
+	return nil
+}
+
+func (d *reservedPortsData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	if err := d.manager.SetReservedPorts(string(buf)); err != nil {
+		return 0, linuxerr.EINVAL
+	}
+	return src.NumBytes(), nil
 }
 
 // portRange implements vfs.WritableDynamicBytesSource for

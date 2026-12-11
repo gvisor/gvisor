@@ -749,6 +749,51 @@ TEST(ProcSysNetIpv4IpForward, CanReadAndWrite) {
   EXPECT_EQ(buf, to_write);
 }
 
+TEST(ProcSysNetPortRange, ReservedPortsOnlyExcludeAutomaticBinds) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  constexpr char kReserved[] = "/proc/sys/net/ipv4/ip_local_reserved_ports";
+  const auto range = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRangeFile));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  ASSERT_NO_ERRNO(SetContents(kRangeFile, "48000 48003\n"));
+  const Cleanup restore_range(
+      [&] { EXPECT_NO_ERRNO(SetContents(kRangeFile, range)); });
+  ASSERT_NO_ERRNO(SetContents(kReserved, "48003,48000-48001\n"));
+  const Cleanup restore_reserved(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)),
+            "48000-48001,48003\n");
+  EXPECT_FALSE(SetContents(kReserved, "48002,65536\n").ok());
+
+  for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+    FileDescriptor automatic =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, type, 0));
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    auto* sa = reinterpret_cast<sockaddr*>(&addr);
+    ASSERT_THAT(bind(automatic.get(), sa, sizeof(addr)), SyscallSucceeds());
+    socklen_t size = sizeof(addr);
+    ASSERT_THAT(getsockname(automatic.get(), sa, &size), SyscallSucceeds());
+    EXPECT_EQ(ntohs(addr.sin_port), 48002);
+    FileDescriptor second = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, type, 0));
+    addr.sin_port = 0;
+    EXPECT_THAT(bind(second.get(), sa, sizeof(addr)),
+                SyscallFailsWithErrno(EADDRINUSE));
+    addr.sin_port = htons(48001);
+    EXPECT_THAT(bind(second.get(), sa, sizeof(addr)), SyscallSucceeds());
+  }
+  ASSERT_NO_ERRNO(SetContents(kReserved, "48000-48003\n"));
+  FileDescriptor cleared =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  sockaddr_in6 addr6 = {};
+  addr6.sin6_family = AF_INET6;
+  auto* sa6 = reinterpret_cast<sockaddr*>(&addr6);
+  ASSERT_THAT(bind(cleared.get(), sa6, sizeof(addr6)),
+              SyscallFailsWithErrno(EADDRINUSE));
+  ASSERT_NO_ERRNO(SetContents(kReserved, "\n"));
+  EXPECT_THAT(bind(cleared.get(), sa6, sizeof(addr6)), SyscallSucceeds());
+}
+
 TEST(ProcSysNetPortRange, CanReadAndWrite) {
   SKIP_IF(IsRunningWithHostinet());
 
