@@ -262,7 +262,7 @@ func TestNewTaskKilledCallerRejected(t *testing.T) {
 				cgroup2:  cg,
 			}
 			srcT.creds.Store(creds)
-			srcT.pendingSignals.enqueue(&linux.SignalInfo{Signo: int32(linux.SIGKILL)}, nil, faultAccess{})
+			srcT.pendingSignals.enqueue(&linux.SignalInfo{Signo: int32(linux.SIGKILL)}, nil)
 
 			var cgroupFD uint64
 			if cloneIntoCgroup {

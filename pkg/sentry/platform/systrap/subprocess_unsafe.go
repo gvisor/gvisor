@@ -22,7 +22,9 @@
 package systrap
 
 import (
+	"encoding/binary"
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -83,6 +85,14 @@ func saveFPState(ctx *sharedContext, ac *arch.Context64) {
 	fpState := ac.FloatingPointData().BytePointer()
 	dst := unsafe.Slice(fpState, archState.FpLen())
 	src := ctx.shared.FPState[:]
+	// The ARM64 stub stores the signal frame's FPSIMD body with 4-byte
+	// FPSR/FPCR slots. The sentry uses ring0's 8-byte slots.
+	if runtime.GOARCH == "arm64" {
+		binary.LittleEndian.PutUint64(dst[0:], uint64(binary.LittleEndian.Uint32(src[0:])))
+		binary.LittleEndian.PutUint64(dst[8:], uint64(binary.LittleEndian.Uint32(src[4:])))
+		copy(dst[16:528], src[8:520])
+		return
+	}
 	copy(dst, src)
 }
 
@@ -98,6 +108,12 @@ func restoreFPState(ctx *sharedContext, c *platformContext, ac *arch.Context64) 
 	fpState := ac.FloatingPointData().BytePointer()
 	src := unsafe.Slice(fpState, archState.FpLen())
 	dst := ctx.shared.FPState[:]
+	if runtime.GOARCH == "arm64" {
+		binary.LittleEndian.PutUint32(dst[0:], binary.LittleEndian.Uint32(src[0:]))
+		binary.LittleEndian.PutUint32(dst[4:], binary.LittleEndian.Uint32(src[8:]))
+		copy(dst[8:520], src[16:528])
+		return
+	}
 	copy(dst, src)
 }
 

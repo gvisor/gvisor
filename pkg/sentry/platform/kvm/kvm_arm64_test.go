@@ -35,6 +35,91 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform/kvm/testutil"
 )
 
+func TestUserSErrorProvenance(t *testing.T) {
+	const serrorESR = uint64(0x2f<<26 | 1<<25)
+
+	tests := []struct {
+		name       string
+		iss        uint64
+		wantSignal bool
+		wantRecord bool
+	}{
+		{
+			name:       "injected backing failure",
+			iss:        0x1,
+			wantSignal: true,
+			wantRecord: false,
+		},
+		{
+			name:       "architected SError",
+			iss:        2<<10 | 0x11,
+			wantSignal: true,
+			wantRecord: true,
+		},
+		{
+			name:       "virtual interrupt bounce",
+			iss:        1 << 24,
+			wantSignal: false,
+			wantRecord: false,
+		},
+		{
+			name:       "implementation-defined SError",
+			iss:        1<<24 | 0x11,
+			wantSignal: false,
+			wantRecord: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			esr := serrorESR | tc.iss
+			info := linux.SignalInfo{Signo: int32(linux.SIGUSR1)}
+			info.SetAddr(0x1000)
+			fault, err := userSError(esr, &info)
+			if !tc.wantSignal {
+				if err != platform.ErrContextInterrupt {
+					t.Fatalf("userSError(%#x) error = %v, want %v", esr, err, platform.ErrContextInterrupt)
+				}
+				if info.Signo != int32(linux.SIGUSR1) {
+					t.Fatalf("userSError(%#x) Signo changed to %d, want %d", esr, info.Signo, int32(linux.SIGUSR1))
+				}
+				if info.Addr() != 0x1000 {
+					t.Fatalf("userSError(%#x) Addr = %#x, want %#x", esr, info.Addr(), 0x1000)
+				}
+				if fault != (platform.Fault{}) {
+					t.Fatalf("userSError(%#x) fault = %+v, want zero fault", esr, fault)
+				}
+				return
+			}
+			if err != platform.ErrContextSignal {
+				t.Fatalf("userSError(%#x) error = %v, want %v", esr, err, platform.ErrContextSignal)
+			}
+			if info.Signo != int32(linux.SIGBUS) {
+				t.Fatalf("userSError(%#x) Signo = %d, want %d (SIGBUS)", esr, info.Signo, int32(linux.SIGBUS))
+			}
+			if info.Code != int32(linux.BUS_ADRERR) {
+				t.Fatalf("userSError(%#x) Code = %d, want %d (BUS_ADRERR)", esr, info.Code, int32(linux.BUS_ADRERR))
+			}
+			if info.Addr() != 0 {
+				t.Fatalf("userSError(%#x) Addr = %#x, want 0", esr, info.Addr())
+			}
+			if fault.Access.Any() {
+				t.Fatalf("userSError(%#x) fault.Access = %+v, want no access", esr, fault.Access)
+			}
+			want := arch.HardwareFault{}
+			if tc.wantRecord {
+				want = arch.HardwareFault{
+					Valid:    true,
+					Syndrome: esr,
+					Vector:   uint64(ring0.El0Err),
+				}
+			}
+			if got := fault.SignalFrameRecord(); got != want {
+				t.Fatalf("userSError(%#x) SignalFrameRecord() = %+v, want %+v", esr, got, want)
+			}
+		})
+	}
+}
+
 func TestKernelTLS(t *testing.T) {
 	bluepillTest(t, func(c *vCPU) {
 		if !testutil.TLSWorks() {

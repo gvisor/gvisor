@@ -102,6 +102,9 @@ struct thread_context {
   uint64_t gs_used_by_app;
   uint64_t debug;
   uint64_t err;
+  uint64_t fault_address;
+  uint64_t fault_vector;
+  uint64_t fault_valid;
 };
 
 enum stub_error {
