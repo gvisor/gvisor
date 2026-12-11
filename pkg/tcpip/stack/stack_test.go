@@ -5030,7 +5030,7 @@ func TestFindRouteWithForwarding(t *testing.T) {
 	}
 }
 
-func TestFindRoutePrefersLocalAddrOnlyForLocallyGeneratedTraffic(t *testing.T) {
+func TestFindRouteUsesMostSpecificRouteWithForwarding(t *testing.T) {
 	const (
 		nicID1 = 1
 		nicID2 = 2
@@ -5048,13 +5048,13 @@ func TestFindRoutePrefersLocalAddrOnlyForLocallyGeneratedTraffic(t *testing.T) {
 		wantOutgoingNIC tcpip.NICID
 	}{
 		{
-			name:            "locally generated traffic routed through default gateway because we prefer local address on outgoing interface",
+			name:            "locally generated traffic with a source on NIC 1",
 			localAddr:       nic1Addr,
 			remoteAddr:      nic2Addr,
-			wantOutgoingNIC: nicID1,
+			wantOutgoingNIC: nicID2,
 		},
 		{
-			name:            "forwarded traffic routed through NIC 2 because local address preference only applies to locally generated traffic",
+			name:            "forwarded traffic without a specified source",
 			localAddr:       netip.Addr{},
 			remoteAddr:      nic2Addr,
 			wantOutgoingNIC: nicID2,
@@ -5101,6 +5101,7 @@ func TestFindRoutePrefersLocalAddrOnlyForLocallyGeneratedTraffic(t *testing.T) {
 			if err != nil {
 				t.Fatalf("FindRoute(0, %s, %s, %d, false): got %s, want nil", test.localAddr, test.remoteAddr, fakeNetNumber, err)
 			}
+			defer r.Release()
 			if r.NICID() != test.wantOutgoingNIC {
 				t.Errorf("got r.NICID() = %d, want = %d", r.NICID(), test.wantOutgoingNIC)
 			}
