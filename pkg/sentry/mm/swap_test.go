@@ -110,3 +110,63 @@ func TestSwapSkipsPinnedAndSharedPages(t *testing.T) {
 	checkSwapData(t, ctx, mm, addr, data)
 	checkSwapData(t, ctx, child, addr, data)
 }
+
+func TestSwappedForkCopyOnWrite(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent, addr, want := swapTestMapping(t, ctx, 2)
+	if n, err := parent.SwapOut(0, 2*pageSize); n != 2*pageSize || err != nil {
+		t.Fatalf("SwapOut: got %d, %v", n, err)
+	}
+	child, err := parent.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if parent.ResidentSetSize() != 0 || child.ResidentSetSize() != 0 || child.SwappedBytes() != 2*pageSize {
+		t.Fatal("fork faulted in swapped backing or charged it as resident")
+	}
+	if _, err := child.CopyOut(ctx, addr, []byte{0xfe}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.MUnmap(ctx, addr+pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	checkSwapData(t, ctx, parent, addr, want)
+	want[0] = 0xfe
+	checkSwapData(t, ctx, child, addr, want[:pageSizeInt])
+	if child.SwappedBytes() != 0 || parent.SwappedBytes() != 0 {
+		t.Fatal("stale swap accounting after COW, unmap and page-in")
+	}
+}
+
+func TestSwappedRemapDiscardUnmap(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, want := swapTestMapping(t, ctx, 3)
+	if n, err := mm.SwapOut(0, 3*pageSize); n != 3*pageSize || err != nil {
+		t.Fatalf("SwapOut: got %d, %v", n, err)
+	}
+	dst, err := mm.MRemap(ctx, addr, 3*pageSize, 3*pageSize, MRemapOpts{
+		Move:    MRemapMustMove,
+		NewAddr: addr + 8*pageSizeAddr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.SwappedBytes(); got != 3*pageSize {
+		t.Fatalf("remap left %d bytes swapped, want %d", got, 3*pageSize)
+	}
+	if err := mm.Decommit(dst+pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MUnmap(ctx, dst+2*pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if mm.ResidentSetSize() != 0 || mm.SwappedBytes() != pageSize {
+		t.Fatal("discard or unmap faulted in the page or dropped its neighbor")
+	}
+	clear(want[pageSizeInt : 2*pageSizeInt])
+	checkSwapData(t, ctx, mm, dst, want[:2*pageSizeInt])
+	if err := mm.HandleUserFault(ctx, dst+2*pageSizeAddr, hostarch.Read, 0); err == nil {
+		t.Fatal("fault resurrected an unmapped slot")
+	}
+}
