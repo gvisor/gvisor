@@ -137,6 +137,9 @@ type containerInfo struct {
 	// devGoferFD is the FD to attach the sandbox to the dev gofer.
 	devGoferFD *fd.FD
 
+	// goferDisconnected is set after successful process construction.
+	goferDisconnected <-chan struct{}
+
 	// goferFilestoreFDs are FDs to the regular files that will back the tmpfs or
 	// overlayfs mount for certain gofer mounts.
 	goferFilestoreFDs []*fd.FD
@@ -290,11 +293,16 @@ type Loader struct {
 	// Lock order: saveMu is taken before mu.
 	saveMu sync.Mutex
 
+	goferMonitors sync.WaitGroup
+
 	// mu guards the fields below.
 	mu sync.Mutex
 
 	// +checklocks:mu
 	state loaderState
+
+	// +checklocks:mu
+	goferMonitorsStopped bool
 
 	// sharedMounts holds VFS mounts that may be shared between containers within
 	// the same pod. It is mapped by mount source.
@@ -439,6 +447,8 @@ type execID struct {
 type execProcess struct {
 	// tg will be nil for containers that haven't started yet.
 	tg *kernel.ThreadGroup
+
+	goferMonitorCancel chan struct{}
 
 	// tty will be nil if the process is not attached to a terminal.
 	tty *host.TTYFileDescription
@@ -1197,6 +1207,10 @@ func (l *Loader) Destroy() {
 
 	ctx := l.k.SupervisorContext()
 	l.mu.Lock()
+	l.goferMonitorsStopped = true
+	for _, ep := range l.processes {
+		ep.cancelGoferMonitor()
+	}
 	for _, m := range l.sharedMounts {
 		m.DecRef(ctx)
 	}
@@ -1210,6 +1224,8 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount = nil
 	}
 	l.mu.Unlock()
+
+	l.goferMonitors.Wait()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
 	// is stopped, since its stop sequence requires all pending RPCs to complete.
@@ -1777,6 +1793,9 @@ func (l *Loader) run() error {
 	switch l.state {
 	case created:
 		l.state = started
+		if !l.noRootContainer.enabled {
+			l.startGoferMonitor(eid, ep, l.root.goferDisconnected)
+		}
 		l.releaseStartupHeapWhenIdle()
 	case restoringUnstarted:
 		// A restored sandbox releases its startup heap once the restore is
@@ -1817,7 +1836,8 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	})
 	defer cu.Clean()
 
-	ep := l.processes[execID{cid: cid}]
+	eid := execID{cid: cid}
+	ep := l.processes[eid]
 	if ep == nil {
 		return fmt.Errorf("trying to start a deleted container %q", cid)
 	}
@@ -1939,6 +1959,7 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	}
 
 	l.k.StartProcess(ep.tg)
+	l.startGoferMonitor(eid, ep, info.goferDisconnected)
 	// No more failures from this point on.
 	cu.Release()
 	return nil
@@ -1985,7 +2006,6 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if len(info.goferFDs) < 1 {
 		return nil, nil, fmt.Errorf("rootfs gofer FD not found")
 	}
-	l.startGoferMonitor(info)
 
 	if l.root.cid == l.sandboxID {
 		if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
@@ -2059,64 +2079,78 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
 	}
 
+	info.goferDisconnected = mntr.rootGoferDisconnected
+	if !info.goferMountConfs[0].ShouldUseLisafs() {
+		if devGofer := l.k.GetDevGoferClient(info.containerName); devGofer != nil {
+			info.goferDisconnected = devGofer.Disconnected()
+		}
+	}
 	return tg, ttyFile, nil
 }
 
-// startGoferMonitor runs a goroutine to monitor gofer's health. It polls on
-// the gofer FD looking for disconnects, and kills the container processes if
-// the gofer connection disconnects.
-func (l *Loader) startGoferMonitor(info *containerInfo) {
-	// We need to pick a suitable gofer connection that is expected to be alive
-	// for the entire container lifecycle. Only the following can be used:
-	// 1. Rootfs gofer connection
-	// 2. Device gofer connection
-	//
-	// Note that other gofer mounts are allowed to be unmounted and disconnected.
-	goferFD := -1
-	if info.goferMountConfs[0].ShouldUseLisafs() {
-		goferFD = info.goferFDs[0].FD()
-	} else if info.devGoferFD != nil {
-		goferFD = info.devGoferFD.FD()
-	}
-	if goferFD < 0 {
-		log.Warningf("could not find a suitable gofer FD to monitor")
+// startGoferMonitor runs a goroutine to monitor gofer's health. It waits on
+// disconnected, which must be a gofer connection expected to be alive for the
+// entire container lifecycle, and kills the container processes if the gofer
+// connection disconnects.
+//
+// +checklocks:l.mu
+func (l *Loader) startGoferMonitor(eid execID, ep *execProcess, disconnected <-chan struct{}) {
+	if l.goferMonitorsStopped {
 		return
 	}
-	go l.monitorGofer(info.cid, goferFD)
+	if disconnected == nil {
+		log.Warningf("could not find a suitable gofer to monitor")
+		return
+	}
+	ep.cancelGoferMonitor()
+	canceled := make(chan struct{})
+	ep.goferMonitorCancel = canceled
+	l.goferMonitors.Go(func() { l.monitorGofer(eid, ep, disconnected, canceled) })
 }
 
-// monitorGofer waits for goferFD to disconnect and kills cid's processes if
-// any task in cid has not yet begun exiting. It returns true if SIGKILL was
-// sent (for testing).
-func (l *Loader) monitorGofer(cid string, goferFD int) bool {
-	log.Debugf("Monitoring gofer health for container %q", cid)
-	events := []unix.PollFd{
-		{
-			Fd:     int32(goferFD),
-			Events: unix.POLLHUP | unix.POLLRDHUP,
-		},
+// cancelGoferMonitor stops the gofer monitor for ep, if any.
+func (ep *execProcess) cancelGoferMonitor() {
+	if ep.goferMonitorCancel != nil {
+		close(ep.goferMonitorCancel)
+		ep.goferMonitorCancel = nil
 	}
-	_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
-		// Use ppoll instead of poll because it's already allowed in seccomp.
-		n, err := unix.Ppoll(events, nil, nil)
-		return uintptr(n), 0, err
-	})
-	if err != nil {
-		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
+}
+
+// monitorGofer waits for disconnected to close and kills eid.cid's processes
+// if any task in eid.cid has not yet begun exiting. It returns true if SIGKILL
+// was sent (for testing). Identity validation and signaling are serialized
+// with container removal/reuse by holding l.mu, so a disconnect cannot signal
+// a new container that reused the ID after the monitored one was removed.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) monitorGofer(eid execID, ep *execProcess, disconnected, canceled <-chan struct{}) bool {
+	log.Debugf("Monitoring gofer health for container %q", eid.cid)
+	select {
+	case <-canceled:
+		return false
+	case <-disconnected:
 	}
 
-	tg, err := l.threadGroupFromID(execID{cid: cid})
-	if tg == nil {
-		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	select {
+	case <-canceled:
+		return false
+	default:
+	}
+
+	if l.processes[eid] != ep || ep.tg == nil {
+		log.Debugf("Gofer socket disconnected for container %q, no running thread group; skipping SIGKILL", eid.cid)
 		return false
 	}
-	if !l.k.HasNonExitingContainerTasks(cid) {
-		log.Debugf("Gofer socket disconnected for container %q, but all tasks are exiting; skipping SIGKILL", cid)
+	if !l.k.HasNonExitingContainerTasks(eid.cid) {
+		log.Debugf("Gofer socket disconnected for container %q, but all tasks are exiting; skipping SIGKILL", eid.cid)
 		return false
 	}
-	log.Infof("Gofer socket disconnected, killing container %q", cid)
-	if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
-		log.Warningf("Error killing container %q after gofer stopped: %s", cid, err)
+	log.Infof("Gofer socket disconnected, killing container %q", eid.cid)
+	if err := l.signalAllProcesses(eid.cid, int32(linux.SIGKILL)); err != nil {
+		log.Warningf("Error killing container %q after gofer stopped: %s", eid.cid, err)
 	}
 	return true
 }
@@ -2129,17 +2163,18 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
+	ep, err := l.findProcessLocked(execID{cid: cid})
 	if err != nil {
 		// Container doesn't exist.
 		return err
 	}
 
 	// The container exists, but has it been started?
-	if tg != nil {
+	if ep.tg != nil {
 		if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
 			return fmt.Errorf("sending SIGKILL to all container processes: %w", err)
 		}
+		ep.cancelGoferMonitor()
 		// Wait for all processes that belong to the container to exit (including
 		// exec'd processes).
 		for _, t := range l.k.TaskSet().Root.Tasks() {
@@ -2154,6 +2189,7 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	// Remove all container thread groups from the map.
 	for key, ep := range l.processes {
 		if key.cid == cid {
+			ep.cancelGoferMonitor()
 			ep.releasePIDNamespace(l.k.SupervisorContext())
 			delete(l.processes, key)
 		}
