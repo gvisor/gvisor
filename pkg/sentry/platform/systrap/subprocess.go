@@ -109,16 +109,8 @@ type thread struct {
 
 // requestThread is used to request a new sysmsg thread.
 type requestThread struct {
-	done chan error
-	// reserved is true when the caller reserved worker capacity for this
-	// request. The tracer converts the reservation to an active worker on
-	// success and releases it on failure after the caller stopped
-	// waiting. settled reports that the tracer finished; abandoned
-	// reports that the caller stopped waiting. All three are guarded by
-	// kickSysmsgMu.
-	reserved  bool
-	settled   bool
-	abandoned bool
+	done     chan error
+	reserved bool
 }
 
 // requestStub is used to request a new stub process.
@@ -195,10 +187,12 @@ type subprocess struct {
 	// kickSysmsgMu protects numSysmsgThreads and sentry-side write access to
 	// s.contextQueue.numThreadsToWakeup
 	kickSysmsgMu sync.Mutex
-	// numSysmsgThreads counts the number of active sysmsg threads; we use a
-	// counter instead of using len(sysmsgThreads) because we need to synchronize
-	// how many threads get created _before_ the creation happens.
+	// numSysmsgThreads counts active workers and reserved slots.
 	numSysmsgThreads int
+	// numPendingSysmsgWorkers counts reservations whose outcome is not known.
+	//
+	// +checklocks:kickSysmsgMu
+	numPendingSysmsgWorkers int
 	// numFailedSysmsgWorkers counts all retained workers from failed
 	// sysmsg thread creations.
 	//
@@ -243,9 +237,7 @@ var errStubSeccompRejected = errors.New("seccomp says no")
 
 var errCloneOutcomeUnknown = errors.New("kernel clone outcome is unknown")
 
-// errWorkerSetupTimeout reports that the caller stopped waiting for a
-// worker request the tracer still owns. The tracer settles the request's
-// reservation exactly once on completion.
+// errWorkerSetupTimeout reports that the tracer did not reply before the deadline.
 var errWorkerSetupTimeout = errors.New("timed out waiting for sysmsg worker setup")
 
 var seccompNotifyIsSupported = false
@@ -365,15 +357,10 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 func (s *subprocess) replyPtraceRequest(req any, stub *thread, workerErr error) {
 	switch r := req.(type) {
 	case *requestThread:
-		s.kickSysmsgMu.Lock()
-		// The waiter settles exactly once too: it drains a completed
-		// request, and abandons a pending one for the tracer to settle.
-		if r.abandoned && r.reserved && workerErr != nil {
-			s.numSysmsgThreads--
+		if r.reserved {
+			s.finishSysmsgWorkerReservation(workerErr)
 		}
-		r.settled = true
 		r.done <- workerErr
-		s.kickSysmsgMu.Unlock()
 	case requestStub:
 		select {
 		case r.done <- stub:
@@ -646,7 +633,10 @@ func (s *subprocess) release() {
 		closeSeccompNotifyFD(&s.syscallThread.seccompNotify)
 		return
 	}
-	if s.alive() && globalPool.markAvailable(s) {
+	s.kickSysmsgMu.Lock()
+	canPool := s.numFailedSysmsgWorkers == 0 && s.numPendingSysmsgWorkers == 0
+	s.kickSysmsgMu.Unlock()
+	if canPool && s.alive() && globalPool.markAvailable(s) {
 		return
 	}
 	s.destroyIdle()
@@ -1191,11 +1181,6 @@ func (s *subprocess) kickSysmsgThread() bool {
 		s.kickSysmsgMu.Unlock()
 		if err := s.createReservedSysmsgWorker(); err != nil {
 			log.Warningf("Unable to create a new stub thread: %s", err)
-			if !errors.Is(err, errWorkerSetupTimeout) {
-				s.kickSysmsgMu.Lock()
-				s.numSysmsgThreads--
-				s.kickSysmsgMu.Unlock()
-			}
 		}
 	} else {
 		s.kickSysmsgMu.Unlock()
@@ -1286,11 +1271,11 @@ func initSysmsgThreadPriority() {
 // createSysmsgThread creates a new sysmsg thread.
 // The thread starts processing any available context in the context queue.
 func (s *subprocess) createSysmsgThread() error {
-	return s.withAliveRLock(s.createSysmsgThreadLocked)
+	return s.requestSysmsgWorker(stubExitTimeout, false)
 }
 
 // failSysmsgThreadAfterStackMapped, when non-nil, is called by
-// createSysmsgThreadLocked after the sysmsg stack is mapped into the stub.
+// configureSysmsgWorker after the sysmsg stack is mapped into the stub.
 // A non-nil return fails the creation as a real failure would. Tests use it
 // to exercise the failed-stack path.
 var failSysmsgThreadAfterStackMapped func() error
@@ -1300,53 +1285,54 @@ var failSysmsgThreadAfterStackMapped func() error
 var failSysmsgThreadBeforeHandoff func() error
 
 // failSysmsgThreadBeforeStackMapped, when non-nil, is called by
-// createSysmsgThreadLocked before the stub may map the stack.
+// configureSysmsgWorker before the stub may map the stack.
 // A non-nil return fails the creation. Tests use it to exercise the
 // failed-thread path without a mapped stack.
 var failSysmsgThreadBeforeStackMapped func() error
 
-// +checklocksread:s.aliveMu
-func (s *subprocess) createSysmsgThreadLocked() error {
-	return s.requestSysmsgWorker(stubExitTimeout, false)
-}
-
-// createReservedSysmsgWorker requests a sysmsg worker with the caller's
-// capacity reservation, which the tracer settles exactly once.
 func (s *subprocess) createReservedSysmsgWorker() error {
-	return s.withAliveRLock(func() error {
-		return s.requestSysmsgWorker(stubExitTimeout, true)
-	})
+	return s.requestSysmsgWorker(stubExitTimeout, true)
 }
 
-// requestSysmsgWorker asks the tracer to create a sysmsg worker and waits for
-// its result for at most timeout. If reserved, the caller holds a worker
-// capacity reservation that the tracer settles exactly once: a late success
-// keeps it, a late failure releases it under kickSysmsgMu.
-//
-// The caller holds aliveMu for reading, as createSysmsgThreadLocked does.
+// requestSysmsgWorker waits for the tracer to create a worker. A successful
+// send transfers ownership of a reserved slot to the tracer.
 func (s *subprocess) requestSysmsgWorker(timeout time.Duration, reserved bool) error {
-	r := requestThread{done: make(chan error, 1), reserved: reserved}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case s.requests <- &r:
-	case <-timer.C:
-		return fmt.Errorf("waiting to request a sysmsg worker: %w", errDeadSubprocess)
-	}
-	select {
-	case err := <-r.done:
-		return err
-	case <-timer.C:
+	if reserved {
 		s.kickSysmsgMu.Lock()
-		if r.settled {
-			// The tracer finished first; account for its outcome.
-			s.kickSysmsgMu.Unlock()
-			return <-r.done
-		}
-		r.abandoned = true
+		s.numPendingSysmsgWorkers++
 		s.kickSysmsgMu.Unlock()
-		return fmt.Errorf("waiting for sysmsg worker setup: %w", errWorkerSetupTimeout)
 	}
+	admitted := false
+	err := s.withAliveRLock(func() error {
+		r := requestThread{done: make(chan error, 1), reserved: reserved}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case s.requests <- &r:
+			admitted = true
+		case <-timer.C:
+			return fmt.Errorf("waiting to request a sysmsg worker: %w", errDeadSubprocess)
+		}
+		select {
+		case err := <-r.done:
+			return err
+		case <-timer.C:
+			return fmt.Errorf("waiting for sysmsg worker setup: %w", errWorkerSetupTimeout)
+		}
+	})
+	if reserved && !admitted {
+		s.finishSysmsgWorkerReservation(err)
+	}
+	return err
+}
+
+func (s *subprocess) finishSysmsgWorkerReservation(err error) {
+	s.kickSysmsgMu.Lock()
+	s.numPendingSysmsgWorkers--
+	if err != nil {
+		s.numSysmsgThreads--
+	}
+	s.kickSysmsgMu.Unlock()
 }
 
 func (s *subprocess) configureSysmsgWorker(p *thread) error {

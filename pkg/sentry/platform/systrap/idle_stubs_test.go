@@ -20,9 +20,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -866,6 +868,113 @@ func TestWorkerPinFailureKeepsAddressSpace(t *testing.T) {
 	}
 }
 
+func TestWorkerPinFailureDoesNotReduceNextAddressSpaceCapacity(t *testing.T) {
+	p := requirePlatform(t)
+	useIdleLimit(t, 1)
+	if maxChildThreads < 3 {
+		t.Skip("need stack slots for a syscall thread and two sysmsg workers")
+	}
+	oldLimit := maxSysmsgThreads
+	maxSysmsgThreads = 2
+	t.Cleanup(func() { maxSysmsgThreads = oldLimit })
+	notifySupported := seccompNotifyIsSupported
+	seccompNotifyIsSupported = false
+	t.Cleanup(func() { seccompNotifyIsSupported = notifySupported })
+
+	kickWithWorkerDemand := func(sp *subprocess) bool {
+		q := sp.contextQueue
+		atomic.StoreUint32(&q.numActiveContexts, 4)
+		defer atomic.StoreUint32(&q.numActiveContexts, 0)
+		atomic.AddUint32(&q.numActiveThreads, 1)
+		defer atomic.AddUint32(&q.numActiveThreads, ^uint32(0))
+		return sp.kickSysmsgThread()
+	}
+
+	set := useAddressSpaces(t, p, 1)
+	sp := set.spaces[0]
+	leader := int(sp.syscallThread.thread.tid)
+	children := childPIDsOf(t, leader)
+	restoreFDs := exhaustFDs(t)
+	kicked := kickWithWorkerDemand(sp)
+	restoreFDs()
+	if !kicked {
+		t.Fatal("kick did not reach the worker capacity check")
+	}
+	after := childPIDsOf(t, leader)
+	if got, want := len(after), len(children)+1; got != want {
+		t.Fatalf("stub children under FD pressure = %d, want %d including a parked worker", got, want)
+	}
+	sp.kickSysmsgMu.Lock()
+	reservedOrActive := sp.numSysmsgThreads
+	sp.kickSysmsgMu.Unlock()
+	if got := len(sysmsgWorkerPIDs(sp)); got != 1 || reservedOrActive != 1 {
+		t.Fatalf("workers after pin failure = %d active and %d accounted, want one active and accounted", got, reservedOrActive)
+	}
+	if err := mapAndUnmapPage(p, sp); err != nil {
+		t.Fatalf("address space stopped serving mappings after worker pin failure: %v", err)
+	}
+	sc, err := sp.getSharedContext()
+	if err != nil {
+		t.Fatalf("getSharedContext: %v", err)
+	}
+	t.Cleanup(func() { sc.release() })
+	set.release(sp)
+	if !sp.alive() {
+		t.Fatal("stub retired while a shared context still held a reference")
+	}
+	sc.release()
+	sc = nil
+
+	next := useAddressSpaces(t, p, 1).spaces[0]
+	if !kickWithWorkerDemand(next) {
+		t.Fatal("kick of the next address space did not reach the worker capacity check")
+	}
+	if got := len(sysmsgWorkerPIDs(next)); got != 2 {
+		t.Fatalf("next address space has %d usable workers, want 2", got)
+	}
+	requireHostProcessExited(t, leader)
+	for pid := range after {
+		requireHostProcessExited(t, pid)
+	}
+}
+
+func TestWorkerReservationReleasedOnRejection(t *testing.T) {
+	for _, stage := range []string{"dead before admission", "submission timeout", "dead after admission"} {
+		t.Run(stage, func(t *testing.T) {
+			sp := &subprocess{numSysmsgThreads: 1}
+			var err error
+			switch stage {
+			case "dead before admission":
+				sp.dead.Store(true)
+				err = sp.createReservedSysmsgWorker()
+			case "submission timeout":
+				err = sp.requestSysmsgWorker(0, true)
+			case "dead after admission":
+				sp.requests = make(chan any)
+				ctx := t.Context()
+				go func() {
+					select {
+					case req := <-sp.requests:
+						sp.dead.Store(true)
+						sp.handlePtraceSyscallRequest(req)
+					case <-ctx.Done():
+					}
+				}()
+				err = sp.createReservedSysmsgWorker()
+			}
+			if !errors.Is(err, errDeadSubprocess) {
+				t.Fatalf("worker request error = %v, want %v", err, errDeadSubprocess)
+			}
+			sp.kickSysmsgMu.Lock()
+			remaining := sp.numSysmsgThreads
+			sp.kickSysmsgMu.Unlock()
+			if remaining != 0 {
+				t.Fatalf("worker capacity in use after failed request = %d, want 0", remaining)
+			}
+		})
+	}
+}
+
 // TestWorkerSetupTimeoutKeepsAddressSpace verifies that a tracer that does
 // not finish a worker request in time fails the request without killing the
 // address space, and that a worker it finishes later stays counted.
@@ -908,9 +1017,7 @@ func TestWorkerSetupTimeoutKeepsAddressSpace(t *testing.T) {
 				failSysmsgThreadBeforeHandoff = nil
 			})
 
-			err = sp.withAliveRLock(func() error {
-				return sp.requestSysmsgWorker(250*time.Millisecond, true)
-			})
+			err = sp.requestSysmsgWorker(250*time.Millisecond, true)
 			if !errors.Is(err, errWorkerSetupTimeout) {
 				t.Fatalf("worker request while its tracer is stalled = %v, want %v", err, errWorkerSetupTimeout)
 			}
@@ -950,5 +1057,88 @@ func TestWorkerSetupTimeoutKeepsAddressSpace(t *testing.T) {
 				t.Fatalf("workers published after the request = %d, want %d", active, wantWorkers)
 			}
 		})
+	}
+	t.Run("pending worker prevents pooling at last release", testPendingWorkerPreventsPooling)
+}
+
+func testPendingWorkerPreventsPooling(t *testing.T) {
+	p := requirePlatform(t)
+	useIdleLimit(t, 1)
+	sp, err := newSubprocess(globalPool.source.createStub, p.memoryFile, false, false)
+	if err != nil {
+		t.Fatalf("create futex stub: %v", err)
+	}
+	sc, err := sp.getSharedContext()
+	sp.Release()
+	if err != nil {
+		t.Fatalf("getSharedContext: %v", err)
+	}
+
+	accepted := make(chan struct{})
+	resume := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	failSysmsgThreadBeforeHandoff = func() error {
+		close(accepted)
+		<-resume
+		return errors.New("test-induced worker failure")
+	}
+	var released chan struct{}
+	t.Cleanup(func() {
+		unblock()
+		if released == nil {
+			sc.release()
+		} else {
+			<-released
+		}
+		waitForRequestHandler(sp)
+		failSysmsgThreadBeforeHandoff = nil
+	})
+
+	sp.kickSysmsgMu.Lock()
+	sp.numSysmsgThreads++
+	sp.kickSysmsgMu.Unlock()
+	if err := sp.requestSysmsgWorker(250*time.Millisecond, true); !errors.Is(err, errWorkerSetupTimeout) {
+		t.Fatalf("worker request with a blocked tracer = %v, want %v", err, errWorkerSetupTimeout)
+	}
+	deadline, cancel := context.WithTimeout(t.Context(), stubExitTimeout)
+	defer cancel()
+	select {
+	case <-accepted:
+	case <-deadline.Done():
+		t.Fatal("tracer did not reach worker setup")
+	}
+
+	leader := int(sp.syscallThread.thread.tid)
+	workers := childPIDsOf(t, leader)
+	released = make(chan struct{})
+	go func() {
+		sc.release()
+		close(released)
+	}()
+
+decision:
+	for !sp.dead.Load() {
+		select {
+		case <-released:
+			break decision
+		case <-deadline.Done():
+			t.Fatal("last release never made a pool decision")
+		default:
+			runtime.Gosched()
+		}
+	}
+	if pooled := globalPool.fetchAvailable(); pooled != nil {
+		unblock()
+		<-pooled.destroyIdle()
+		t.Fatal("last release pooled a stub with a pending worker request")
+	}
+	unblock()
+	<-released
+	requireHostProcessExited(t, leader)
+	for pid := range workers {
+		requireHostProcessExited(t, pid)
+	}
+	if !isFreed(p.memoryFile, sp.contextQueueRange) {
+		t.Fatal("last release did not finish retiring the stub")
 	}
 }
