@@ -14,15 +14,18 @@
 
 #include <fcntl.h>
 #include <libgen.h>
+#include <linux/capability.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -57,6 +60,7 @@
 #include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
@@ -362,6 +366,66 @@ PosixErrorOr<int> InotifyAddWatch(int fd, const std::string& path,
     return PosixError(errno, "inotify_add_watch() failed");
   }
   return wd;
+}
+
+// inotify_add_watch needs read access to the file that it watches, and no
+// other access. For a symlink, that is the target, unless IN_DONT_FOLLOW is
+// set. A failed lookup, such as IN_ONLYDIR on a non-directory, is reported
+// first.
+TEST(Inotify, AddWatchNeedsReadAccess) {
+  AutoCapability dac_override(CAP_DAC_OVERRIDE, false);
+  AutoCapability dac_read_search(CAP_DAC_READ_SEARCH, false);
+  const TempPath readable =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileMode(0400));
+  const TempPath file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileMode(0200));
+  const TempPath link = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateSymlinkTo(GetAbsoluteTestTmpdir(), file.path()));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK | IN_CLOEXEC));
+
+  EXPECT_THAT(
+      inotify_add_watch(fd.get(), readable.path().c_str(), IN_ALL_EVENTS),
+      SyscallSucceeds());
+  EXPECT_THAT(inotify_add_watch(fd.get(), file.path().c_str(), IN_ALL_EVENTS),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(inotify_add_watch(fd.get(), file.path().c_str(),
+                                IN_ALL_EVENTS | IN_ONLYDIR),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(inotify_add_watch(fd.get(), link.path().c_str(), IN_ALL_EVENTS),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(inotify_add_watch(fd.get(), link.path().c_str(),
+                                IN_ALL_EVENTS | IN_DONT_FOLLOW),
+              SyscallSucceeds());
+}
+
+// An anonymous file, such as an eventfd, is owned by root with mode 0600, so a
+// task without root or the DAC capabilities cannot watch it through
+// /proc/self/fd.
+TEST(Inotify, AddWatchNeedsReadAccessToAnonymousFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  FileDescriptor efd(eventfd(0, EFD_CLOEXEC));
+  ASSERT_THAT(efd.get(), SyscallSucceeds());
+  const std::string efd_path = absl::StrCat("/proc/self/fd/", efd.get());
+  const FileDescriptor null_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDONLY | O_CLOEXEC));
+  const std::string null_path = absl::StrCat("/proc/self/fd/", null_fd.get());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_THAT(inotify_add_watch(fd.get(), efd_path.c_str(), IN_ALL_EVENTS),
+              SyscallSucceeds());
+
+  EXPECT_THAT(InForkedProcess([&] {
+                TEST_PCHECK(syscall(SYS_setresuid, 65534, 65534, 65534) == 0);
+                // /dev/null is readable by all, so the child can still watch
+                // through its own /proc/self/fd entries.
+                TEST_PCHECK(inotify_add_watch(fd.get(), null_path.c_str(),
+                                              IN_ALL_EVENTS) >= 0);
+                TEST_CHECK(inotify_add_watch(fd.get(), efd_path.c_str(),
+                                             IN_ALL_EVENTS) == -1);
+                TEST_PCHECK(errno == EACCES);
+              }),
+              IsPosixErrorOkAndHolds(0));
 }
 
 TEST(Inotify, IllegalSeek) {
