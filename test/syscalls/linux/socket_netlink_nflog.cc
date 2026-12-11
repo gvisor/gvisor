@@ -21,6 +21,7 @@
 #include <netinet/ip_icmp.h>
 #include <poll.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/fsuid.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -955,8 +956,11 @@ TEST_F(NfLogTest, VethIngressMetadataAndSameGroupInSeparateNamespaces) {
       InstallLog(src, AF_INET, NF_INET_LOCAL_OUT, MakeLogTarget(kGroup)));
   const int tx = if_nametoindex("nflog_tx");
   ASSERT_GT(tx, 0);
-  const uint8_t mac[] = {2, 0, 0, 0x41, 0x23, 1};
-  ASSERT_NO_ERRNO(LinkSetMacAddr(tx, mac, sizeof(mac)));
+  struct ifreq link_info = {};
+  std::memcpy(link_info.ifr_name, "nflog_tx", sizeof("nflog_tx"));
+  ASSERT_THAT(ioctl(src.get(), SIOCGIFHWADDR, &link_info), SyscallSucceeds());
+  uint8_t mac[6];
+  std::memcpy(mac, link_info.ifr_hwaddr.sa_data, sizeof(mac));
   ASSERT_NO_ERRNO(LinkChangeFlags(tx, IFF_UP, IFF_UP));
   const in_addr src_ip = {.s_addr = htonl(0xc0000201)};
   const in_addr dst_ip = {.s_addr = htonl(0xc0000202)};
