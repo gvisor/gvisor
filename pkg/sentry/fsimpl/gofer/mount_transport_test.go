@@ -248,7 +248,7 @@ func mountTransportServer(permissions uint16) *recycledInoConnImpl {
 			Ino:      1,
 		},
 		targetStat: lisafs.Statx{
-			Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+			Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
 			Mode:     linux.S_IFREG | permissions,
 			DevMinor: 1,
 			Ino:      2,
