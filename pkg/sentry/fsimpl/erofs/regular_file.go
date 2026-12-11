@@ -37,25 +37,36 @@ import (
 type regularFileFD struct {
 	fileDescription
 
-	// offMu protects off.
+	// offMu protects off and reader.
 	offMu sync.Mutex `state:"nosave"`
 
 	// off is the file offset.
 	// +checklocks:offMu
 	off int64
+
+	// reader is scratch for the synchronous CopyOutFrom in Read.
+	// +checklocks:offMu
+	reader regularFileReader `state:"nosave"`
 }
 
-// PRead implements vfs.FileDescriptionImpl.PRead.
-func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+func checkRegularFileRead(offset int64, opts vfs.ReadOptions) error {
 	if offset < 0 {
-		return 0, linuxerr.EINVAL
+		return linuxerr.EINVAL
 	}
 
 	// Check that flags are supported.
 	//
 	// TODO(gvisor.dev/issue/2601): Support select preadv2 flags.
 	if opts.Flags&^linux.RWF_HIPRI != 0 {
-		return 0, linuxerr.EOPNOTSUPP
+		return linuxerr.EOPNOTSUPP
+	}
+	return nil
+}
+
+// PRead implements vfs.FileDescriptionImpl.PRead.
+func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	if err := checkRegularFileRead(offset, opts); err != nil {
+		return 0, err
 	}
 
 	if dst.NumBytes() == 0 {
@@ -108,9 +119,19 @@ func (r *regularFileReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
 	fd.offMu.Lock()
-	n, err := fd.PRead(ctx, dst, fd.off, opts)
+	defer func() {
+		fd.reader.inode = nil
+		fd.offMu.Unlock()
+	}()
+	if err := checkRegularFileRead(fd.off, opts); err != nil {
+		return 0, err
+	}
+	if dst.NumBytes() == 0 {
+		return 0, nil
+	}
+	fd.reader = regularFileReader{inode: fd.inode(), off: uint64(fd.off)}
+	n, err := dst.CopyOutFrom(ctx, &fd.reader)
 	fd.off += n
-	fd.offMu.Unlock()
 	return n, err
 }
 
