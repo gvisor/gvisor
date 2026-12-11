@@ -94,6 +94,10 @@ type Stack struct {
 	// routeTable is a list of routes sorted by prefix length, longest (most specific) first.
 	// +checklocks:routeMu
 	routeTable tcpip.RouteList `state:"nosave"`
+	// +checklocks:routeMu
+	fibRules fibRules
+
+	fib fibState
 
 	mu stackRWMutex `state:"nosave"`
 	// +checklocks:mu
@@ -928,6 +932,7 @@ func (s *Stack) SetRouteTable(table []tcpip.Route) {
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
 	s.routeTable.Reset()
+	s.fib.routesChanged()
 	for _, r := range table {
 		s.addRouteLocked(&r)
 	}
@@ -953,16 +958,7 @@ func (s *Stack) AddRoute(route tcpip.Route) {
 
 // +checklocks:s.routeMu
 func (s *Stack) addRouteLocked(route *tcpip.Route) {
-	route.Destination = route.Destination.Masked()
-	routePrefix := route.Destination.Bits()
-	n := s.routeTable.Front()
-	for ; n != nil; n = n.Next() {
-		if n.Destination.Bits() < routePrefix {
-			s.routeTable.InsertBefore(n, route)
-			return
-		}
-	}
-	s.routeTable.PushBack(route)
+	s.insertRouteLocked(route, false)
 }
 
 // RemoveRoutes removes matching routes from the route table, it
@@ -984,6 +980,9 @@ func (s *Stack) removeRoutesLocked(match func(tcpip.Route) bool) int {
 			count++
 		}
 		route = next
+	}
+	if count != 0 {
+		s.fib.routesChanged()
 	}
 	return count
 }
@@ -1271,15 +1270,8 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 		}
 	}
 
-	// Remove routes in-place. n tracks the number of routes written.
 	s.routeMu.Lock()
-	for r := s.routeTable.Front(); r != nil; {
-		next := r.Next()
-		if r.NIC == id {
-			s.routeTable.Remove(r)
-		}
-		r = next
-	}
+	s.removeRoutesLocked(func(r tcpip.Route) bool { return r.NIC == id })
 	s.routeMu.Unlock()
 
 	if s.loopbackNIC == nic {
@@ -1805,6 +1797,11 @@ func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, 
 // remote address is provided, the stack will use a remote address equal to the
 // local address.
 func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
+	return s.FindRouteFlow(RouteFlow{}, id, localAddr, remoteAddr, netProto, multicastLoop)
+}
+
+// FindRouteFlow creates a route using policy routing selectors.
+func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1855,16 +1852,13 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 
 	// Find a route to the remote with the route table.
 	var chosenRoute tcpip.Route
+	lookup := newRouteLookup(flow, id, localAddr, remoteAddr, netProto)
 	if r := func() *Route {
 		s.routeMu.RLock()
 		defer s.routeMu.RUnlock()
 
-		for route := s.routeTable.Front(); route != nil; route = route.Next() {
-			if remoteAddr.IsValid() && !route.Destination.Contains(remoteAddr) {
-				continue
-			}
-
-			nic, ok := s.nics[route.NIC]
+		for route := range s.fibRoutes(&lookup) {
+			nic, ok := s.nics[route.NIC] // +checklocksforce: the outer lookup holds s.mu
 			if !ok || !nic.Enabled() {
 				continue
 			}
@@ -1911,6 +1905,10 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 		return nil
 	}(); r != nil {
 		return r, nil
+	}
+
+	if lookup.err != nil && chosenRoute.Equal(tcpip.Route{}) {
+		return nil, lookup.err
 	}
 
 	if !chosenRoute.Equal(tcpip.Route{}) {
