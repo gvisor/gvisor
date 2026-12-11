@@ -516,6 +516,35 @@ func TestBitmapPort(t *testing.T) {
 	}
 }
 
+func TestUadtPinsListUntilMemberIsInstalled(t *testing.T) {
+	var r *Registry
+	var destroyErr, swapErr error
+	armed := true
+	r = NewRegistry(DefaultMaxSets, func() time.Duration {
+		if armed {
+			armed = false
+			destroyErr = r.Destroy("list", false, false)
+			swapErr = r.Swap("list", "other")
+		}
+		return time.Second
+	})
+	create(t, r, "member", "hash:ip", FamilyIPv4, nil)
+	create(t, r, "list", "list:set", FamilyUnspec, nil)
+	create(t, r, "other", "list:set", FamilyUnspec, nil)
+	if got := uadt(r, "list", AdtAdd, Element{Has: HasName, Name: "member"}, 0); got != 0 {
+		t.Fatalf("add member = %d", got)
+	}
+	if code(swapErr) != errnoEBUSY || code(destroyErr) != ErrBusy {
+		t.Errorf("swap and destroy during add = %v, %v; want EBUSY and ErrBusy", swapErr, destroyErr)
+	}
+	if err := r.Destroy("list", false, false); err != nil {
+		t.Errorf("destroy list after add: %v", err)
+	}
+	if err := r.Destroy("member", false, false); err != nil {
+		t.Errorf("destroy member after list: %v", err)
+	}
+}
+
 func TestListSetOrderReferencesAndLoops(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "a", "hash:ip", FamilyIPv4, nil)
