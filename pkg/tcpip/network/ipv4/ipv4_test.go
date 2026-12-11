@@ -16,6 +16,7 @@ package ipv4_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
@@ -2892,6 +2894,105 @@ func TestFragmentReassemblyTimeout(t *testing.T) {
 			)
 			reply.DecRef()
 		})
+	}
+}
+
+// fragmentRestoreClock starts at zero on both sides of the checkpoint. The
+// test advances the clock to make the reassembly due before Stack.Restore.
+type fragmentRestoreClock struct {
+	*faketime.ManualClock
+}
+
+func (*fragmentRestoreClock) StateTypeName() string {
+	return "gvisor.dev/gvisor/pkg/tcpip/network/ipv4_test.fragmentRestoreClock"
+}
+
+func (*fragmentRestoreClock) StateFields() []string { return nil }
+func (*fragmentRestoreClock) StateSave(state.Sink)  {}
+
+func (c *fragmentRestoreClock) StateLoad(context.Context, state.Source) {
+	c.ManualClock = faketime.NewManualClock()
+}
+
+func init() {
+	state.Register((*fragmentRestoreClock)(nil))
+}
+
+func TestFragmentReassemblyTimeoutAfterRestore(t *testing.T) {
+	const nicID = 1
+	src := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	dst := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	configureNetwork := func(s *stack.Stack) *channel.Endpoint {
+		t.Helper()
+		ep := channel.New(2, 1500, "")
+		t.Cleanup(ep.Close)
+		if err := s.CreateNIC(nicID, ep); err != nil {
+			t.Fatalf("CreateNIC: %s", err)
+		}
+		addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: dst.WithPrefix()}
+		if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress: %s", err)
+		}
+		s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+		return ep
+	}
+
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		Clock:            &fragmentRestoreClock{faketime.NewManualClock()},
+	})
+	defer s.Destroy()
+	ep := configureNetwork(s)
+	const payloadSize = 8
+	data := make([]byte, header.IPv4MinimumSize+payloadSize)
+	ip := header.IPv4(data)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(data)),
+		ID:          1,
+		Flags:       header.IPv4FlagMoreFragments,
+		TTL:         64,
+		Protocol:    99,
+		SrcAddr:     src,
+		DstAddr:     dst,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
+	ep.InjectInbound(header.IPv4ProtocolNumber, pkt)
+	pkt.DecRef()
+
+	var saved bytes.Buffer
+	ctx := context.Background()
+	if _, err := state.Save(ctx, &saved, s); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	restored := stack.New(stack.Options{})
+	if _, err := state.Load(ctx, &saved, restored); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	defer restored.Destroy()
+	clock := restored.Clock().(*fragmentRestoreClock)
+	clock.Advance(ipv4.ReassembleTimeout)
+	restored.ResetConfig()
+	restoredEP := configureNetwork(restored)
+	if reply := restoredEP.Read(); reply != nil {
+		reply.DecRef()
+		t.Fatal("received a packet before Stack.Restore")
+	}
+	restored.Restore()
+
+	reply := restoredEP.Read()
+	if reply == nil {
+		t.Fatal("missing ICMP Time Exceeded after restoring routes")
+	}
+	defer reply.DecRef()
+	payload := stack.PayloadSince(reply.NetworkHeader())
+	defer payload.Release()
+	checker.IPv4(t, payload, checker.SrcAddr(dst), checker.DstAddr(src),
+		checker.ICMPv4(checker.ICMPv4Type(header.ICMPv4TimeExceeded), checker.ICMPv4Code(header.ICMPv4ReassemblyTimeout)))
+	clock.Advance(ipv4.ReassembleTimeout)
+	if extra := restoredEP.Read(); extra != nil {
+		extra.DecRef()
+		t.Fatal("received a second ICMP Time Exceeded")
 	}
 }
 

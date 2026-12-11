@@ -2431,6 +2431,12 @@ func (s *Stack) Restore() {
 	tcpip.AsyncLoading.Wait()
 
 	// Now restore any protocol level background workers.
+	// Network protocols may need to look up routes to deliver timeout errors.
+	for _, p := range s.networkProtocols {
+		if r, ok := p.(interface{ Restore() }); ok {
+			r.Restore()
+		}
+	}
 	for _, p := range s.transportProtocols {
 		p.proto.Restore()
 	}
