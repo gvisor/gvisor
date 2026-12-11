@@ -613,7 +613,7 @@ func TestReversePathSeesAddressChanges(t *testing.T) {
 	s := newFibStack(t)
 	src := fibAddr(10, 0, 0, 77)
 	valid := func() bool {
-		return s.ReversePathValid(fibEth0, src, fibAddr(10, 0, 0, 2), 0, ipv4.ProtocolNumber, stack.ReversePathStrict, false)
+		return s.ReversePathValid(fibEth0, src, fibAddr(10, 0, 0, 2), stack.RouteFlow{}, ipv4.ProtocolNumber, stack.ReversePathStrict, false)
 	}
 	if !valid() {
 		t.Fatalf("a source on the subnet of eth0 is not valid before the address exists")
@@ -682,7 +682,7 @@ func BenchmarkReversePathValid(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if !s.ReversePathValid(in, src, dst, 0, ipv4.ProtocolNumber, stack.ReversePathStrict, false) {
+		if !s.ReversePathValid(in, src, dst, stack.RouteFlow{}, ipv4.ProtocolNumber, stack.ReversePathStrict, false) {
 			b.Fatal("the source of a pod is not valid")
 		}
 	}
@@ -873,16 +873,16 @@ func TestReversePathWithSourceValidMark(t *testing.T) {
 	if err := s.SetIPv4DeviceSetting("all", stack.IPv4RPFilter, 1); err != nil {
 		t.Fatal(err)
 	}
-	if s.SourceAddressValid(fibWG0, peer, local, 1, header.UDPProtocolNumber) {
+	if s.SourceAddressValid(fibWG0, peer, local, stack.RouteFlow{Mark: 1}, header.UDPProtocolNumber) {
 		t.Fatal("packet was accepted when its mark was not valid for source validation")
 	}
 	if err := s.SetIPv4DeviceSetting("wg0", stack.IPv4SourceValidMark, 1); err != nil {
 		t.Fatal(err)
 	}
-	if !s.SourceAddressValid(fibWG0, peer, local, 1, header.UDPProtocolNumber) {
+	if !s.SourceAddressValid(fibWG0, peer, local, stack.RouteFlow{Mark: 1}, header.UDPProtocolNumber) {
 		t.Fatal("marked packet was rejected despite a matching reverse route on the ingress device")
 	}
-	if s.SourceAddressValid(fibWG0, peer, local, 0, header.UDPProtocolNumber) {
+	if s.SourceAddressValid(fibWG0, peer, local, stack.RouteFlow{}, header.UDPProtocolNumber) {
 		t.Fatal("unmarked packet incorrectly used the marked reverse route")
 	}
 }

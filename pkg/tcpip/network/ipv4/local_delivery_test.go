@@ -305,3 +305,51 @@ func TestPacketForAddressOfDisabledNICIsNotLocal(t *testing.T) {
 		t.Fatalf("the stack answered a SYN for the address of a disabled NIC")
 	}
 }
+
+func TestStrictReversePathUsesPacketTOS(t *testing.T) {
+	n := newNode(t, false, true)
+	sender := netip.MustParseAddr("198.51.100.1")
+	n.s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(sender), NIC: nodeEth1ID, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
+	rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionToTable, Table: 100, TOS: 0x10, SuppressPrefixLen: -1}
+	if err := n.s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.s.SetIPv4DeviceSetting("all", stack.IPv4RPFilter, 1); err != nil {
+		t.Fatal(err)
+	}
+	stats := n.s.Stats().IP
+	for _, tc := range []struct {
+		tos       uint8
+		delivered uint64
+	}{
+		{0, 0},
+		{0x10, 1},
+		{0x13, 1},
+	} {
+		b := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize)
+		ip := header.IPv4(b)
+		ip.Encode(&header.IPv4Fields{
+			TotalLength: uint16(len(b)),
+			TTL:         ipv4.DefaultTTL,
+			TOS:         tc.tos,
+			Protocol:    uint8(header.ICMPv4ProtocolNumber),
+			SrcAddr:     sender,
+			DstAddr:     nodeEthAddr,
+		})
+		ip.SetChecksum(^ip.CalculateChecksum())
+		echo := header.ICMPv4(b[header.IPv4MinimumSize:])
+		echo.SetType(header.ICMPv4EchoReply)
+		echo.SetChecksum(header.ICMPv4Checksum(echo, 0))
+		delivered := stats.PacketsDelivered.Value()
+		dropped := stats.InvalidSourceAddressesReceived.Value()
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b)})
+		n.eth1.InjectInbound(ipv4.ProtocolNumber, pkt)
+		pkt.DecRef()
+		if got := stats.PacketsDelivered.Value() - delivered; got != tc.delivered {
+			t.Errorf("TOS %#x: delivered %d, want %d", tc.tos, got, tc.delivered)
+		}
+		if got := stats.InvalidSourceAddressesReceived.Value() - dropped; got != 1-tc.delivered {
+			t.Errorf("TOS %#x: rejected %d sources, want %d", tc.tos, got, 1-tc.delivered)
+		}
+	}
+}
