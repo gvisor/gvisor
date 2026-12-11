@@ -116,7 +116,7 @@ type Set struct {
 	mu sync.Mutex `state:"nosave"`
 	// The fields below are guarded by mu.
 	store store
-	list  []member
+	list  []*member
 }
 
 func (s *Set) saveSpec() string {
