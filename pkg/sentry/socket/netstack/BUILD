@@ -21,6 +21,7 @@ go_library(
         "netstack_link_mutex.go",
         "netstack_state.go",
         "provider.go",
+        "route.go",
         "socketopt_custom.go",
         "stack.go",
         "tun.go",
