@@ -172,7 +172,7 @@ func (s *Stack) ProxyARPReply(nicID tcpip.NICID, sender, target netip.Addr) bool
 		}
 	}
 	for _, n := range s.nics {
-		if n.Enabled() && n.hasAddress(header.IPv4ProtocolNumber, target) {
+		if n.ownsAddress(header.IPv4ProtocolNumber, target) {
 			return false
 		}
 	}

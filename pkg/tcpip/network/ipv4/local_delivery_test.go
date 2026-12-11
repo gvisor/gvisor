@@ -305,6 +305,35 @@ func TestLoopbackCopyDoesNotKeepDisabledNICAddressLocal(t *testing.T) {
 	}
 }
 
+func TestPublishedProxyARPIgnoresLoopbackCopy(t *testing.T) {
+	n := newNode(t, true, true)
+	n.holdLoopbackCopy(t)
+	n.s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(nodeEthAddr), NIC: nodeEth1ID})
+	check := func(reason string, want bool) {
+		t.Helper()
+		if got := n.s.ProxyARPReply(nodeBridgeID, nodePodAddr, nodeEthAddr); got != want {
+			t.Errorf("%s: ProxyARPReply(%s) = %t, want %t", reason, nodeEthAddr, got, want)
+		}
+	}
+
+	if err := n.s.DisableNIC(nodeEthID); err != nil {
+		t.Fatalf("DisableNIC: %v", err)
+	}
+	check("unpublished", false)
+	if err := n.s.AddProxyARPEntry(stack.ProxyARPEntry{NIC: nodeBridgeID, Address: nodeEthAddr}); err != nil {
+		t.Fatalf("AddProxyARPEntry: %v", err)
+	}
+	check("published with eth0 down", true)
+	if err := n.s.EnableNIC(nodeEthID); err != nil {
+		t.Fatalf("EnableNIC: %v", err)
+	}
+	check("eth0 owns the target again", false)
+	if err := n.s.SetNICNetworkProtocolEnabled(nodeEthID, ipv4.ProtocolNumber, false); err != nil {
+		t.Fatalf("SetNICNetworkProtocolEnabled: %v", err)
+	}
+	check("IPv4 disabled on eth0", true)
+}
+
 // TestPacketForAddressOfDisabledNICIsNotLocal checks that an address of a NIC
 // that is down is not local, as Linux removes its local route.
 func TestPacketForAddressOfDisabledNICIsNotLocal(t *testing.T) {
