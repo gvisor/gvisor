@@ -1969,7 +1969,7 @@ func (fs *filesystem) ListXattrAt(ctx context.Context, rp *vfs.ResolvingPath, si
 	if err != nil {
 		return nil, err
 	}
-	return d.listXattr(ctx, size) // +checklocksforce: fs.renameMu is locked; d belongs to fs.
+	return d.listXattr(ctx, size)
 }
 
 // GetXattrAt implements vfs.FilesystemImpl.GetXattrAt.
@@ -1981,7 +1981,7 @@ func (fs *filesystem) GetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 	if err != nil {
 		return "", err
 	}
-	return d.getXattr(ctx, rp.Credentials(), &opts) // +checklocksforce: fs.renameMu is locked; d belongs to fs.
+	return d.getXattr(ctx, rp.Credentials(), &opts)
 }
 
 // SetXattrAt implements vfs.FilesystemImpl.SetXattrAt.
@@ -1993,7 +1993,7 @@ func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 		fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
 		return err
 	}
-	err = d.setXattr(ctx, rp.Credentials(), &opts, rp.Mount()) // +checklocksforce: fs.renameMu is locked; d belongs to fs.
+	err = d.setXattr(ctx, rp.Credentials(), &opts, rp.Mount())
 	if err == nil {
 		d.InotifyWithParent(withCheckCachingList(ctx, &ds), linux.IN_ATTRIB, 0, vfs.InodeEvent)
 	}
@@ -2010,7 +2010,7 @@ func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 		fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
 		return err
 	}
-	err = d.removeXattr(ctx, rp.Credentials(), name, rp.Mount()) // +checklocksforce: fs.renameMu is locked; d belongs to fs.
+	err = d.removeXattr(ctx, rp.Credentials(), name, rp.Mount())
 	if err == nil {
 		d.InotifyWithParent(withCheckCachingList(ctx, &ds), linux.IN_ATTRIB, 0, vfs.InodeEvent)
 	}
