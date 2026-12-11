@@ -2436,22 +2436,6 @@ func (op *resumeOp) finish(err error) {
 	close(op.done)
 }
 
-// waitRestoreIfInProgress waits for an active restore or returns its failure.
-// +checklocksexclude:l.mu
-func (l *Loader) waitRestoreIfInProgress() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
-	if l.state == created || l.state == restoringUnstarted {
-		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
-	}
-	for l.state == restoringStarted {
-		log.Infof("Waiting for the sandbox to restore")
-		l.restoreDone.Wait()
-	}
-	return l.restoreErr
-}
-
 // startAsyncResume transfers unlock to the background operation on success;
 // a refused start leaves its lifecycle guards with the caller.
 // +checklocksexclude:l.mu

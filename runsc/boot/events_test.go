@@ -1397,7 +1397,7 @@ func TestCheckpointCPUAndMetadataFollowPreparationAndExcludeDestroy(t *testing.T
 }
 
 func TestHostCheckpointRejectsUnreadySandboxAndNotifiesWaiter(t *testing.T) {
-	for _, st := range []loaderState{created, restoringUnstarted, restoringStarted} {
+	for _, st := range []loaderState{created, restoringUnstarted} {
 		t.Run(st.String(), func(t *testing.T) {
 			l, cleanup, err := createLoader(testConfig(), testSpec())
 			if err != nil {
@@ -1576,9 +1576,13 @@ func TestAsyncResumeRetainsCPUBoundary(t *testing.T) {
 	}
 }
 
-func TestHostMalformedCheckpointPreservesPendingRestore(t *testing.T) {
-	for _, st := range []loaderState{restoringUnstarted, restoringStarted} {
-		t.Run(st.String(), func(t *testing.T) {
+func TestHostMalformedCheckpointWaitsForRestoreResult(t *testing.T) {
+	for _, restoreFails := range []bool{false, true} {
+		name := "success"
+		if restoreFails {
+			name = "failure"
+		}
+		t.Run(name, func(t *testing.T) {
 			l, cleanup, err := createLoader(testConfig(), testSpec())
 			if err != nil {
 				t.Fatal(err)
@@ -1586,36 +1590,51 @@ func TestHostMalformedCheckpointPreservesPendingRestore(t *testing.T) {
 			defer cleanup()
 			defer l.Destroy()
 			l.mu.Lock()
-			l.state = st
+			l.state = restoringStarted
 			l.mu.Unlock()
-			before := l.k.CheckpointGen()
+			l.startupHeapReleasePending.Store(true)
 			cm := &containerManager{l: l}
+			before := l.k.CheckpointGen()
+
 			synctest.Test(t, func(t *testing.T) {
-				completed := make(chan error, 1)
-				go func() { completed <- cm.WaitCheckpoint(nil, nil) }()
+				restoreNotification := make(chan error, 1)
+				if !restoreFails {
+					go func() { restoreNotification <- cm.WaitCheckpoint(nil, nil) }()
+					synctest.Wait()
+				}
+
+				saveResult := make(chan error, 1)
+				go func() { saveResult <- cm.Checkpoint(&controlapi.SaveOpts{}, nil) }()
 				synctest.Wait()
-				err := cm.Checkpoint(&controlapi.SaveOpts{}, nil)
-				if err == nil || !strings.Contains(err.Error(), "cannot checkpoint sandbox in state "+st.String()) {
-					t.Errorf("malformed checkpoint = %v, want state rejection", err)
+				if len(saveResult) != 0 {
+					t.Errorf("checkpoint returned before restore completed")
 				}
 				if got := l.k.CheckpointGen(); got != before {
-					t.Errorf("malformed checkpoint changed restore generation: before=%v after=%v", before, got)
+					t.Errorf("checkpoint changed pending restore generation: before=%v after=%v", before, got)
 				}
-				select {
-				case got := <-completed:
-					t.Fatalf("malformed checkpoint completed pending restore: %v", got)
-				default:
-				}
-				l.k.IncCheckpointGenOnRestore()
-				select {
-				case got := <-completed:
-					if got != nil {
-						t.Fatalf("restore notification = %v, want success", got)
+
+				if restoreFails {
+					wantErr := fmt.Errorf("restore failed")
+					cm.onRestoreFailed(wantErr)
+					if err := <-saveResult; err != wantErr {
+						t.Errorf("checkpoint = %v, want original restore error %v", err, wantErr)
 					}
-				case <-time.After(5 * time.Second):
-					l.k.OnCheckpointAttempt(fmt.Errorf("test cleanup"))
-					<-completed
-					t.Fatal("restore waiter did not complete")
+					if got := l.k.CheckpointGen(); got != before {
+						t.Errorf("checkpoint changed failed restore generation: before=%v after=%v", before, got)
+					}
+					return
+				}
+
+				l.k.IncCheckpointGenOnRestore()
+				cm.onRestoreDone(sentryapi.Savings{})
+				if err := <-saveResult; err == nil || !strings.Contains(err.Error(), "got 0 files, wanted 1") {
+					t.Errorf("checkpoint = %v, want malformed payload error after restore", err)
+				}
+				if got := l.k.CheckpointGen(); got.Count != before.Count+2 || got.Restore {
+					t.Errorf("generation after restore and rejected payload = %v, want checkpoint %d", got, before.Count+2)
+				}
+				if err := <-restoreNotification; err != nil {
+					t.Errorf("restore notification = %v, want success", err)
 				}
 			})
 		})

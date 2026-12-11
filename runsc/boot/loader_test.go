@@ -3546,31 +3546,3 @@ func TestDestroyWaitsForResumeAndKeepsError(t *testing.T) {
 		t.Fatalf("waitResume() after Destroy = %v, want %v", got, wantErr)
 	}
 }
-
-// TestWaitRestoreIfInProgressBlocksOnRestoringStarted checks restore wait.
-func TestWaitRestoreIfInProgressBlocksOnRestoringStarted(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		l := &Loader{state: restoringStarted}
-		l.restoreDone = sync.NewCond(&l.mu)
-		// Skip background heap release goroutine since l.k is nil in this unit test.
-		l.startupHeapReleasePending.Store(true)
-		cm := &containerManager{l: l}
-
-		waitErr := make(chan error, 1)
-		go func() {
-			waitErr <- l.waitRestoreIfInProgress()
-		}()
-		synctest.Wait()
-		select {
-		case err := <-waitErr:
-			t.Fatalf("waitRestoreIfInProgress() returned before restore done: %v", err)
-		default:
-		}
-
-		// Completing restore wakes the waiter with nil.
-		cm.onRestoreDone(sentryapi.Savings{})
-		if err := <-waitErr; err != nil {
-			t.Fatalf("waitRestoreIfInProgress() = %v, want nil", err)
-		}
-	})
-}

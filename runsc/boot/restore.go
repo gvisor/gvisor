@@ -917,9 +917,13 @@ func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealt
 	return oldMachineCycles - curCycle, true
 }
 
-// checkSaveStateLocked prevents argument errors from completing a pending restore.
+// waitForSaveStateLocked waits for restore before a save can notify checkpoint waiters.
 // +checklocks:l.mu
-func (l *Loader) checkSaveStateLocked(hasFSSave bool) error {
+func (l *Loader) waitForSaveStateLocked(hasFSSave bool) error {
+	for l.state == restoringStarted {
+		log.Infof("Waiting for restore before checkpoint")
+		l.restoreDone.Wait()
+	}
 	if l.state == restoreFailed {
 		return l.restoreErr
 	}
@@ -939,7 +943,7 @@ func (l *Loader) checkSaveStateLocked(hasFSSave bool) error {
 func (l *Loader) save(o *controlapi.SaveOpts) error {
 	l.eventMu.RLock()
 	l.mu.Lock()
-	err := l.checkSaveStateLocked(len(o.SplitFSCheckpointPaths) > 0)
+	err := l.waitForSaveStateLocked(len(o.SplitFSCheckpointPaths) > 0)
 	l.mu.Unlock()
 	l.eventMu.RUnlock()
 	if err != nil {
@@ -962,7 +966,7 @@ func (l *Loader) save(o *controlapi.SaveOpts) error {
 func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
 	l.eventMu.RLock()
 	l.mu.Lock()
-	if err = l.checkSaveStateLocked(saveOpts.FSSaveOpts != nil); err != nil {
+	if err = l.waitForSaveStateLocked(saveOpts.FSSaveOpts != nil); err != nil {
 		l.mu.Unlock()
 		l.eventMu.RUnlock()
 		return err
@@ -996,9 +1000,6 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		}
 	}()
 
-	if err := l.waitRestoreIfInProgress(); err != nil {
-		return err
-	}
 	if err := l.waitResumeForSave(); err != nil {
 		if errors.Is(err, errLoaderDestroyed) {
 			return err
