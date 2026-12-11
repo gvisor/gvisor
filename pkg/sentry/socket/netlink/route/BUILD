@@ -9,6 +9,7 @@ go_library(
     name = "route",
     srcs = [
         "protocol.go",
+        "proxy_arp.go",
         "rule.go",
     ],
     visibility = ["//pkg/sentry:internal"],
@@ -42,6 +43,10 @@ go_test(
         "//pkg/sentry/inet",
         "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/syserr",
+        "//pkg/tcpip",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/stack",
     ],
 )
