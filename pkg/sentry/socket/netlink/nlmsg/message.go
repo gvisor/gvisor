@@ -172,6 +172,11 @@ func (m *Message) Put(v marshal.Marshallable) {
 	m.buf = append(m.buf, marshal.Marshal(v)...)
 }
 
+func (m *Message) PutAlignedBytes(b []byte) {
+	m.buf = append(m.buf, b...)
+	m.putZeros(alignPad(len(b), linux.NLMSG_ALIGNTO))
+}
+
 // PutAttr adds v to the message as a netlink attribute.
 //
 // Preconditions: The serialized attribute (linux.NetlinkAttrHeaderSize +
@@ -250,11 +255,14 @@ type MessageSet struct {
 	// PortID is the destination port for all messages.
 	PortID int32
 
-	// Seq is the sequence counter for all messages in the set.
+	// Seq is the default sequence counter for messages in the set.
 	Seq uint32
 
 	// Messages contains the messages in the set.
 	Messages []*Message
+
+	// DumpStarted indicates that the socket is sending a resumable reply instead of this set.
+	DumpStarted bool
 
 	// ContainsError indicates that the message set contains at least one error.
 	ContainsError bool
@@ -264,7 +272,7 @@ type MessageSet struct {
 //
 // portID is the destination port to set as PortID in all messages.
 //
-// seq is the sequence counter to set as seq in all messages in the set.
+// seq is the default sequence counter for messages in the set.
 func NewMessageSet(portID int32, seq uint32) *MessageSet {
 	return &MessageSet{
 		PortID: portID,
@@ -278,7 +286,11 @@ func NewMessageSet(portID int32, seq uint32) *MessageSet {
 // The passed header will have Seq, PortID and the multi flag set
 // automatically.
 func (ms *MessageSet) AddMessage(hdr linux.NetlinkMessageHeader) *Message {
-	hdr.Seq = ms.Seq
+	return ms.AddMessageWithSeq(hdr, ms.Seq)
+}
+
+func (ms *MessageSet) AddMessageWithSeq(hdr linux.NetlinkMessageHeader, seq uint32) *Message {
+	hdr.Seq = seq
 	hdr.PortID = uint32(ms.PortID)
 	if ms.Multi {
 		hdr.Flags |= linux.NLM_F_MULTI
@@ -319,13 +331,8 @@ func (v AttrsView) ParseFirst() (hdr linux.NetlinkAttrHeader, value []byte, rest
 		return
 	}
 
-	_, ok = b.Extract(alignPad(int(hdr.Length), linux.NLA_ALIGNTO))
-	if !ok {
-		log.Debugf("Failed to parse netlink attributes at aligning stage")
-		return
-	}
-
-	return hdr, value, AttrsView(b), ok
+	padding := min(alignPad(int(hdr.Length), linux.NLA_ALIGNTO), len(b))
+	return hdr, value, AttrsView(b[padding:]), true
 }
 
 // Parse parses netlink attributes.
