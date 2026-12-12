@@ -819,6 +819,22 @@ TEST_F(BpfPinTest, GetRejectsUnsupportedFlags) {
               PosixErrorIs(EINVAL));
 }
 
+TEST_F(BpfPinTest, GetUpdatesPinAccessTimeOnlyOnSuccess) {
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(chmod(path.c_str(), 0400), SyscallSucceeds());
+  const struct timespec times[] = {{1, 0}, {100, 0}};
+  ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), times, 0), SyscallSucceeds());
+
+  const AutoCapability no_dac_override(CAP_DAC_OVERRIDE, false);
+  EXPECT_THAT(GetPinnedProgram(path), PosixErrorIs(EACCES));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(path)).st_atime, 1);
+  ASSERT_NO_ERRNO(GetPinnedProgram(path, BPF_F_RDONLY));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+  EXPECT_GT(st.st_atime, 1);
+  EXPECT_EQ(st.st_mtime, 100);
+}
+
 TEST_F(BpfPinTest, GetReadOnlyChecksPinPermissions) {
   const std::string path = JoinPath(mountpoint_.path(), "program");
   {

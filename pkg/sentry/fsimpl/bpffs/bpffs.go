@@ -184,6 +184,7 @@ func ProgramOf(ctx context.Context, creds *auth.Credentials, vd vfs.VirtualDentr
 	if !ok {
 		return nil, linuxerr.EACCES
 	}
+	p.InodeAttrs.TouchAtime(ctx, vd.Mount())
 	return p.program, nil
 }
 
