@@ -21,9 +21,11 @@ import (
 	"io"
 	"math"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"weak"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -1062,6 +1064,40 @@ func TestShmLimitFDAfterNamespaceDestroyed(t *testing.T) {
 	if got, want := fd.Readiness(waiter.ReadableEvents), waiter.EventErr|waiter.EventHUp; got != want {
 		t.Errorf("Readiness: got %#x, want %#x", got, want)
 	}
+}
+
+func TestShmLimitDoesNotRetainNamespace(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	fd, registryReachable := openShmLimitOfDestroyedNamespace(t, s)
+	defer fd.DecRef(s.Ctx)
+	runtime.GC()
+	if registryReachable() {
+		t.Error("a bind mount and an open file of /proc/sys/kernel/shmall keep the registries of their destroyed IPC namespace reachable")
+	}
+}
+
+func openShmLimitOfDestroyedNamespace(t *testing.T, s *testutil.System) (*vfs.FileDescription, func() bool) {
+	t.Helper()
+	k := kernel.KernelFromContext(s.Ctx)
+	ipcNS := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ipcNS, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	pop := s.PathOpAtRoot("/pinned")
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, pop, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.BindAt(args.NewContext(k), s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), pop, false); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queues := weak.Make(ipcNS.MsgqueueRegistry())
+	ipcNS.DecRef(s.Ctx)
+	return fd, func() bool { return queues.Value() != nil }
 }
 
 func TestShmLimitNumericPrefixes(t *testing.T) {

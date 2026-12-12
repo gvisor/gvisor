@@ -17,7 +17,6 @@ package kernel
 import (
 	"fmt"
 
-	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/mqfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
@@ -27,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/semaphore"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // IPCNamespace represents an IPC namespace.
@@ -50,18 +50,19 @@ type IPCNamespace struct {
 	// a virtual filesystem.
 	posixQueues *mq.Registry
 
-	destroyed atomicbitops.Bool
+	sysctls *IPCSysctls
 }
 
 // NewIPCNamespace creates a new IPC namespace.
 func NewIPCNamespace(userNS *auth.UserNamespace) *IPCNamespace {
-	ns := &IPCNamespace{
+	shms := shm.NewRegistry(userNS)
+	return &IPCNamespace{
 		userNS:     userNS,
 		queues:     msgqueue.NewRegistry(userNS),
 		semaphores: semaphore.NewRegistry(userNS),
-		shms:       shm.NewRegistry(userNS),
+		shms:       shms,
+		sysctls:    &IPCSysctls{shms: shms},
 	}
-	return ns
 }
 
 // Type implements nsfs.Namespace.Type.
@@ -71,7 +72,9 @@ func (i *IPCNamespace) Type() string {
 
 // Destroy implements nsfs.Namespace.Destroy.
 func (i *IPCNamespace) Destroy(ctx context.Context) {
-	i.destroyed.Store(true)
+	i.sysctls.mu.Lock()
+	i.sysctls.shms = nil
+	i.sysctls.mu.Unlock()
 	i.shms.Release(ctx)
 	if i.posixQueues != nil {
 		i.posixQueues.Destroy(ctx)
@@ -135,9 +138,9 @@ func (i *IPCNamespace) IncRef() {
 	i.inode.IncRef()
 }
 
-// Destroyed returns true if the namespace has been destroyed.
-func (i *IPCNamespace) Destroyed() bool {
-	return i.destroyed.Load()
+// Sysctls returns the state controlled by the namespace's sysctls.
+func (i *IPCNamespace) Sysctls() *IPCSysctls {
+	return i.sysctls
 }
 
 // DecRef decrements the namespace's refcount.
@@ -161,4 +164,24 @@ func (t *Task) GetIPCNamespace() *IPCNamespace {
 		t.ipcns.IncRef()
 	}
 	return t.ipcns
+}
+
+// IPCSysctls refers to the state controlled by the sysctls of an IPC
+// namespace until the namespace is destroyed. It does not keep the
+// namespace's objects reachable after that.
+//
+// +stateify savable
+type IPCSysctls struct {
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	shms *shm.Registry
+}
+
+// ShmRegistry returns the shm segment registry of the namespace, or nil if the
+// namespace has been destroyed.
+func (s *IPCSysctls) ShmRegistry() *shm.Registry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shms
 }

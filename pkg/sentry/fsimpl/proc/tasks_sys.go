@@ -402,7 +402,7 @@ func (e *shmLimitEntry) lookup(ctx context.Context) (kernfs.Inode, error) {
 	if !gid.Ok() {
 		gid = auth.RootKGID
 	}
-	f := &shmLimitFile{name: e.name, ns: ns}
+	f := &shmLimitFile{name: e.name, sysctls: ns.Sysctls()}
 	f.InitWithIDs(ctx, ipcRootKUID(userNS), gid, e.DevMajor(), e.DevMinor(), e.Ino(), f, 0644)
 	return f, nil
 }
@@ -410,8 +410,8 @@ func (e *shmLimitEntry) lookup(ctx context.Context) (kernfs.Inode, error) {
 // +stateify savable
 type shmLimitFile struct {
 	kernfs.DynamicBytesFile
-	name string
-	ns   *kernel.IPCNamespace
+	name    string
+	sysctls *kernel.IPCSysctls
 }
 
 func ipcRootKUID(userNS *auth.UserNamespace) auth.KUID {
@@ -426,7 +426,7 @@ func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentia
 	if ats.MayExec() {
 		return linuxerr.EACCES
 	}
-	if f.ns.Destroyed() {
+	if f.sysctls.ShmRegistry() == nil {
 		return linuxerr.ENOENT
 	}
 	if ats.MayWrite() && creds.EffectiveKUID != f.UID() {
@@ -437,7 +437,7 @@ func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentia
 
 // Stat implements kernfs.Inode.Stat.
 func (f *shmLimitFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
-	if f.ns.Destroyed() {
+	if f.sysctls.ShmRegistry() == nil {
 		return linux.Statx{}, linuxerr.ENOENT
 	}
 	return f.DynamicBytesFile.Stat(ctx, fs, opts)
@@ -445,7 +445,7 @@ func (f *shmLimitFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.St
 
 // Open implements kernfs.Inode.Open.
 func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
-	if f.ns.Destroyed() {
+	if f.sysctls.ShmRegistry() == nil {
 		return nil, linuxerr.ENOENT
 	}
 	fd := &shmLimitFD{file: f}
@@ -456,10 +456,10 @@ func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernf
 }
 
 func (f *shmLimitFile) limit() (*atomicbitops.Uint64, uint64, error) {
-	if f.ns.Destroyed() {
+	r := f.sysctls.ShmRegistry()
+	if r == nil {
 		return nil, 0, linuxerr.ENOENT
 	}
-	r := f.ns.ShmRegistry()
 	switch f.name {
 	case "shmmax":
 		return &r.MaxSegmentBytes, math.MaxUint64, nil
@@ -525,7 +525,7 @@ type shmLimitFD struct {
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *shmLimitFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	if fd.file.ns.Destroyed() {
+	if fd.file.sysctls.ShmRegistry() == nil {
 		return 0, linuxerr.ENOENT
 	}
 	return fd.DynamicBytesFD.Read(ctx, dst, opts)
@@ -533,7 +533,7 @@ func (fd *shmLimitFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *shmLimitFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
-	if fd.file.ns.Destroyed() {
+	if fd.file.sysctls.ShmRegistry() == nil {
 		return 0, linuxerr.ENOENT
 	}
 	return fd.DynamicBytesFD.PRead(ctx, dst, offset, opts)
@@ -541,7 +541,7 @@ func (fd *shmLimitFD) PRead(ctx context.Context, dst usermem.IOSequence, offset 
 
 // Readiness implements waiter.Waitable.Readiness.
 func (fd *shmLimitFD) Readiness(mask waiter.EventMask) waiter.EventMask {
-	if fd.file.ns.Destroyed() {
+	if fd.file.sysctls.ShmRegistry() == nil {
 		return waiter.EventErr | waiter.EventHUp
 	}
 	return fd.DynamicBytesFD.Readiness(mask)
