@@ -627,6 +627,15 @@ func (e *Endpoint) receive(frame []byte, src netip.Addr) {
 	if len(frame) < header.EthernetMinimumSize {
 		return
 	}
+	e.mu.RLock()
+	d := e.dispatcher
+	e.mu.RUnlock()
+	if d == nil || e.closed.Load() {
+		return
+	}
+	if s := e.stack.Value(); s == nil || !s.CheckNIC(e.cfg.ID) {
+		return
+	}
 	eth := header.Ethernet(frame)
 	if e.cfg.Learning {
 		mac := eth.SourceAddress()
@@ -636,12 +645,6 @@ func (e *Endpoint) receive(frame []byte, src netip.Addr) {
 				return
 			}
 		}
-	}
-	e.mu.RLock()
-	d := e.dispatcher
-	e.mu.RUnlock()
-	if d == nil {
-		return
 	}
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
 	defer pkt.DecRef()
