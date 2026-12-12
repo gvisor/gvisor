@@ -42,9 +42,11 @@ type memory struct {
 	swap                        swapAccounting
 	lastPressure                uint64
 	overMax                     bool
+	highOwed                    bool
+	highRetries                 uint8
 
 	// +checkatomic
-	pendingHigh atomicbitops.Uint64
+	pendingHighDelay atomicbitops.Int64
 	// maxBytes is the memory limit representing the memory.max limit.
 	// +checkatomic
 	maxBytes atomicbitops.Int64
@@ -204,7 +206,13 @@ func (mh *memoryHigh) Write(ctx context.Context, _ *vfs.FileDescription, src use
 	if !mh.m.isActive() || mh.m.c.deleted.Load() {
 		return 0, linuxerr.ENODEV
 	}
-	mh.m.highBytes.Store(val)
+	if mh.m.highBytes.Load() != val {
+		mh.m.pendingHighDelay.Store(0)
+		mh.m.highOwed = false
+		mh.m.highRetries = 0
+		mh.m.highBytes.Store(val)
+		fs.memoryGeneration++
+	}
 	fs.updateMemoryEnforcer(mh.m)
 	return int64(len(buf)), nil
 }

@@ -55,10 +55,8 @@ func (m *memory) planReclaim(ctx context.Context, charged map[uint32]pgalloc.Cgr
 		m.recordMemoryEvent(ctx, memoryHitMax)
 	}
 	m.overMax = used > hard
-	if used <= high {
-		m.pendingHigh.Store(0)
-	} else if used > m.lastPressure {
-		m.pendingHigh.Store(used)
+	if used > high && used > m.lastPressure {
+		m.highOwed = true
 	}
 	m.lastPressure = used
 	fs := m.c.fs

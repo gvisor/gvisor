@@ -96,8 +96,8 @@ func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 		if !p.isActive() {
 			continue
 		}
-		if p.pendingHigh.Load() != 0 {
-			if d := highDelay(p.pendingHigh.Swap(0), uint64(p.highBytes.Load())); d != 0 {
+		if p.pendingHighDelay.Load() != 0 {
+			if d := time.Duration(p.pendingHighDelay.Swap(0)); d != 0 {
 				p.recordMemoryEvent(ctx, memoryHitHigh)
 				delay = max(delay, d)
 			}

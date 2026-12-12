@@ -35,6 +35,7 @@ import (
 const memoryPollInterval = linux.ClockTick
 const memoryIdlePollInterval = 2 * memoryPollInterval
 const memoryScanBackoff = 8
+const memoryReclaimRetries = uint8(250 * time.Millisecond / memoryPollInterval)
 
 type memoryEnforcer struct {
 	mu      sync.Mutex
@@ -170,6 +171,9 @@ func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) 
 	fs.treeMu.RLock()
 	generation := fs.memoryGeneration
 	for _, m := range limited {
+		if m.pendingHighDelay.Swap(0) != 0 {
+			m.highOwed = true
+		}
 		collectMemCgIDs(m.c, charged) // +checklocksforce: m.c.fs is fs.
 	}
 	fs.treeMu.RUnlock()
@@ -249,6 +253,27 @@ type memoryPressure struct {
 	killed    bool
 }
 
+// +checklocksread:m.c.fs.treeMu
+func (m *memory) finishHighReclaim(p memoryPressure, high uint64) {
+	if p.used <= high {
+		m.highOwed = false
+		m.highRetries = 0
+		m.pendingHighDelay.Store(0)
+		return
+	}
+	if !m.highOwed && p.used <= m.lastPressure {
+		return
+	}
+	if (p.reclaimed || p.deferred) && m.highRetries < memoryReclaimRetries {
+		m.highOwed = true
+		m.highRetries++
+		return
+	}
+	m.highOwed = false
+	m.highRetries = 0
+	m.pendingHighDelay.Store(int64(highDelay(p.used, high)))
+}
+
 // +checklocksread:c.fs.treeMu
 func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgalloc.CgroupMemoryStats, progress map[uint32]bool) memoryPressure {
 	var pressure memoryPressure
@@ -266,15 +291,14 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	}
 	s := charged[m.id]
 	pressure.used += pressureBytes(s)
-	m.lastPressure = pressure.used
-	if pressure.used <= uint64(m.highBytes.Load()) {
-		m.pendingHigh.Store(0)
-	}
 	reclaimed, attempted := progress[m.id]
 	pressure.reclaimed = pressure.reclaimed || reclaimed
 	pressure.deferred = pressure.deferred || (attempted && !reclaimed)
+	high := uint64(m.highBytes.Load())
+	m.finishHighReclaim(pressure, high) // +checklocksforce: m.c is c.
+	m.lastPressure = pressure.used
 	limit := uint64(m.maxBytes.Load())
-	pressure.nearLimit = pressure.nearLimit || pressure.used >= uint64(m.highBytes.Load())/2
+	pressure.nearLimit = pressure.nearLimit || pressure.used >= high/2
 	m.overMax = pressure.used > limit
 	if limit == math.MaxInt64 {
 		return pressure
@@ -290,7 +314,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		m.oomGate.faultScans = 0
 		return pressure
 	}
-	if pressure.deferred && m.oomGate.faultScans < uint8(250*time.Millisecond/memoryPollInterval) {
+	if pressure.deferred && m.oomGate.faultScans < memoryReclaimRetries {
 		m.oomGate.faultScans++
 		return pressure
 	}
