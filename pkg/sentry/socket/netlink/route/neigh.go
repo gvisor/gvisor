@@ -264,19 +264,19 @@ func newNeigh(st *netstack.Stack, nd ndmsg, attrs map[uint16]nlmsg.BytesView, fl
 	if !ok || len(mac) != tcpip.LinkAddressSize {
 		return syserr.ErrInvalidArgument
 	}
-	_, exists, err := findNeigh(st, k)
-	if err != nil {
-		return err
+	opts := stack.StaticNeighborOptions{
+		Create:    flags&linux.NLM_F_CREATE != 0,
+		Exclusive: flags&linux.NLM_F_EXCL != 0,
+		Replace:   flags&linux.NLM_F_REPLACE != 0,
 	}
-	switch {
-	case exists && flags&linux.NLM_F_EXCL != 0:
+	switch terr := st.Stack.AddStaticNeighborWithOptions(k.nic, k.proto, k.addr, tcpip.LinkAddress(mac), opts).(type) {
+	case *tcpip.ErrDuplicateAddress:
 		return syserr.ErrExists
-	case exists && flags&linux.NLM_F_REPLACE == 0:
-		return nil
-	case !exists && flags&linux.NLM_F_CREATE == 0:
+	case *tcpip.ErrNoSuchFile:
 		return syserr.ErrNoFileOrDir
+	default:
+		return syserr.TranslateNetstackError(terr)
 	}
-	return syserr.TranslateNetstackError(st.Stack.AddStaticNeighbor(k.nic, k.proto, k.addr, tcpip.LinkAddress(mac)))
 }
 
 // delNeigh removes an entry of the neighbor table.

@@ -2105,15 +2105,19 @@ func (s *Stack) Neighbors(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumbe
 
 // AddStaticNeighbor statically associates an IP address to a MAC address.
 func (s *Stack) AddStaticNeighbor(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress) tcpip.Error {
-	s.mu.RLock()
-	nic, ok := s.nics[nicID]
-	s.mu.RUnlock()
+	return s.AddStaticNeighborWithOptions(nicID, protocol, addr, linkAddr, StaticNeighborOptions{Create: true, Replace: true})
+}
 
-	if !ok {
-		return &tcpip.ErrUnknownNICID{}
+type StaticNeighborOptions struct {
+	Create, Exclusive, Replace bool
+}
+
+func (s *Stack) AddStaticNeighborWithOptions(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress, opts StaticNeighborOptions) tcpip.Error {
+	cache, err := s.neighborCacheOf(nicID, protocol)
+	if err != nil {
+		return err
 	}
-
-	return nic.addStaticNeighbor(addr, protocol, linkAddr)
+	return cache.addStaticEntry(addr, linkAddr, opts)
 }
 
 // RemoveNeighbor removes an IP to MAC address association previously created

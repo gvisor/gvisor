@@ -803,15 +803,6 @@ func (n *nic) neighbors(protocol tcpip.NetworkProtocolNumber) ([]NeighborEntry, 
 	return nil, &tcpip.ErrNotSupported{}
 }
 
-func (n *nic) addStaticNeighbor(addr netip.Addr, protocol tcpip.NetworkProtocolNumber, linkAddress tcpip.LinkAddress) tcpip.Error {
-	if linkRes, ok := n.linkAddrResolvers[protocol]; ok {
-		linkRes.neigh.addStaticEntry(addr, linkAddress)
-		return nil
-	}
-
-	return &tcpip.ErrNotSupported{}
-}
-
 func (n *nic) removeNeighbor(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.Error {
 	if linkRes, ok := n.linkAddrResolvers[protocol]; ok {
 		if !linkRes.neigh.removeEntry(addr) {
