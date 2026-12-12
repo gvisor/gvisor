@@ -58,36 +58,24 @@ func (i *kmsgInode) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Den
 
 // +stateify savable
 type kmsgFD struct {
+	logFD
+	log *kernel.KernelLog
+}
+
+// +stateify savable
+type logFD struct {
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.LockFD
 	vfsfd vfs.FileDescription
-	log   *kernel.KernelLog
 	mu    sync.Mutex `state:"nosave"`
 	// +checklocks:mu
 	off int64
 }
 
-func (*kmsgFD) Release(context.Context) {}
+func (*logFD) Release(context.Context) {}
 
-func (*kmsgFD) Epollable() bool { return true }
-
-func (fd *kmsgFD) EventRegister(e *waiter.Entry) error {
-	return fd.log.EventRegister(e)
-}
-
-func (fd *kmsgFD) EventUnregister(e *waiter.Entry) {
-	fd.log.EventUnregister(e)
-}
-
-func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
-	if fd.log.SyslogReadable() {
-		return mask & waiter.ReadableEvents
-	}
-	return 0
-}
-
-func (fd *kmsgFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+func (fd *logFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	switch whence {
@@ -104,6 +92,23 @@ func (fd *kmsgFD) Seek(_ context.Context, offset int64, whence int32) (int64, er
 	}
 	fd.off = offset
 	return offset, nil
+}
+
+func (*kmsgFD) Epollable() bool { return true }
+
+func (fd *kmsgFD) EventRegister(e *waiter.Entry) error {
+	return fd.log.EventRegister(e)
+}
+
+func (fd *kmsgFD) EventUnregister(e *waiter.Entry) {
+	fd.log.EventUnregister(e)
+}
+
+func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
+	if fd.log.SyslogReadable() {
+		return mask & waiter.ReadableEvents
+	}
+	return 0
 }
 
 func (fd *kmsgFD) PRead(ctx context.Context, dst usermem.IOSequence, _ int64, opts vfs.ReadOptions) (int64, error) {
