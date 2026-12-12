@@ -43,8 +43,7 @@ const (
 	// across save restore.
 	GvisorWallTimeKey = "gvisor_wall_time"
 
-	metadataPageSize         = "guest_page_size"
-	legacyCheckpointPageSize = "4096"
+	metadataPageSize = "guest_page_size"
 )
 
 // SaveOpts contains save-related options.
@@ -223,7 +222,8 @@ func NewStatefileReader(source io.ReadCloser, key []byte) (statefile.Reader, map
 	}
 	saved, ok := m[metadataPageSize]
 	if !ok {
-		saved = legacyCheckpointPageSize
+		r.Close()
+		return nil, nil, errors.New("checkpoint is missing guest page size")
 	}
 	if saved != strconv.Itoa(int(hostarch.PageSize)) {
 		r.Close()
