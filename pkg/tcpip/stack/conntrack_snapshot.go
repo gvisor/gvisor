@@ -179,10 +179,14 @@ func (e ConntrackEntry) SetMark(mark, mask uint32) bool {
 
 // Delete expires a live connection. Its tuples are collected by the reaper.
 func (e ConntrackEntry) Delete() bool {
+	return e.DeleteIfMark(0, 0)
+}
+
+func (e ConntrackEntry) DeleteIfMark(mark, mask uint32) bool {
 	cn := e.conn
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
-	if cn.dying || cn.remainingLocked(cn.ct.clock.NowMonotonic()) < 0 {
+	if cn.dying || cn.mark&mask != mark || cn.remainingLocked(cn.ct.clock.NowMonotonic()) < 0 {
 		return false
 	}
 	cn.dying = true
