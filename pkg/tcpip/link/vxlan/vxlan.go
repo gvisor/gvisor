@@ -146,8 +146,7 @@ type Config struct {
 	// GBP accepts the Group Based Policy header bits on receive.
 	GBP bool
 
-	// MTU is the MTU of the link, or 0 to use the MTU of the underlay link
-	// minus the overhead.
+	// MTU is the link MTU, or 0 to derive it from Link or default to 1500.
 	MTU uint32
 
 	// Address is the Ethernet address of the link, or empty for a random one.
@@ -302,8 +301,10 @@ func New(s *stack.Stack, cfg Config) (*Endpoint, error) {
 		e.linkAddr = tcpip.GetRandMacAddr()
 	}
 	e.cfg.Address = e.linkAddr
-	mtu := e.initialMTU(s)
-	if mtu < MinMTU || mtu > cfg.MaxMTU() {
+	mtu := cfg.MTU
+	if mtu == 0 {
+		mtu = e.initialMTU(s)
+	} else if mtu < MinMTU || mtu > cfg.MaxMTU() {
 		return nil, ErrBadMTU
 	}
 	e.mtu.Store(mtu)
@@ -413,25 +414,19 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 	e.ResumeLink()
 }
 
-// initialMTU returns the MTU of a new link: the one in the configuration, or
-// the MTU of the underlay link minus the overhead.
 func (e *Endpoint) initialMTU(s *stack.Stack) uint32 {
-	if e.cfg.MTU != 0 {
-		return e.cfg.MTU
+	if e.cfg.Link == 0 {
+		return 1500
+	}
+	info, ok := s.SingleNICInfo(e.cfg.Link)
+	if !ok {
+		return 1500
 	}
 	overhead := uint32(Overhead4)
 	if e.cfg.IPv6() {
 		overhead = Overhead6
 	}
-	if e.cfg.Link != 0 {
-		if info, ok := s.SingleNICInfo(e.cfg.Link); ok {
-			if info.MTU <= overhead {
-				return 0
-			}
-			return min(info.MTU-overhead, e.cfg.MaxMTU())
-		}
-	}
-	return 1500 - overhead
+	return min(max(info.MTU, overhead+MinMTU)-overhead, e.cfg.MaxMTU())
 }
 
 // Config returns the configuration of the link, with the defaults filled in.
