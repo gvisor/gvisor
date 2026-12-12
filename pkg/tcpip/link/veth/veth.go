@@ -85,6 +85,8 @@ type Endpoint struct {
 
 	veth *veth
 
+	backlogDrops tcpip.StatCounter
+
 	mu endpointRWMutex `state:"nosave"`
 	// +checklocks:mu
 	dispatcher stack.NetworkDispatcher
@@ -225,6 +227,11 @@ func (e *Endpoint) SetLinkAddress(addr tcpip.LinkAddress) {
 	e.linkAddr = addr
 }
 
+// DriverRxDropped returns the number of frames rejected by the receive backlog.
+func (e *Endpoint) DriverRxDropped() uint64 {
+	return e.backlogDrops.Value()
+}
+
 // WritePackets stores outbound packets into the channel.
 // Multiple concurrent calls are permitted.
 //
@@ -277,6 +284,9 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 			n++
 		default:
 			newPkt.DecRef()
+			if rx != (stack.VethRX{}) {
+				e.peer.backlogDrops.IncrementBy(uint64(pkts.Len() - n))
+			}
 			return n, &tcpip.ErrNoBufferSpace{}
 		}
 	}

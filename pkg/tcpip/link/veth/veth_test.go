@@ -113,22 +113,28 @@ func (r *gatedReceiver) DeliverNetworkPacket(proto tcpip.NetworkProtocolNumber, 
 	r.Endpoint.DeliverNetworkPacket(proto, pkt)
 }
 
+func newGatedVeth(t *testing.T) (*stack.Stack, *veth.Endpoint, chan struct{}) {
+	t.Helper()
+	s := stack.New(stack.Options{})
+	t.Cleanup(s.Destroy)
+	tx, rx := veth.NewPair(1500, 1)
+	t.Cleanup(tx.Close)
+	if err := s.CreateNIC(1, ethernet.New(tx)); err != nil {
+		t.Fatalf("CreateNIC(tx): %v", err)
+	}
+	peer := ethernet.New(rx)
+	if err := s.CreateNIC(2, peer); err != nil {
+		t.Fatalf("CreateNIC(rx): %v", err)
+	}
+	release := make(chan struct{})
+	rx.Attach(&gatedReceiver{Endpoint: peer, release: release})
+	return s, tx, release
+}
+
 // TestVethRXAtEnqueue checks that disabling a peer cannot undo a successful send.
 func TestVethRXAtEnqueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := stack.New(stack.Options{})
-		defer s.Destroy()
-		tx, rx := veth.NewPair(1500, 1)
-		defer tx.Close()
-		if err := s.CreateNIC(1, ethernet.New(tx)); err != nil {
-			t.Fatalf("CreateNIC(tx): %v", err)
-		}
-		peer := ethernet.New(rx)
-		if err := s.CreateNIC(2, peer); err != nil {
-			t.Fatalf("CreateNIC(rx): %v", err)
-		}
-		release := make(chan struct{})
-		rx.Attach(&gatedReceiver{Endpoint: peer, release: release})
+		s, _, release := newGatedVeth(t)
 
 		const size = 64
 		if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, size))); err != nil {
@@ -149,6 +155,35 @@ func TestVethRXAtEnqueue(t *testing.T) {
 		synctest.Wait()
 		if got := s.NICInfo()[2]; got.RxPackets != 1 || got.RxBytes != size || got.RxDropped != 0 {
 			t.Errorf("RX after disable = %d packets/%d bytes/%d drops, want 1/%d/0", got.RxPackets, got.RxBytes, got.RxDropped, size)
+		}
+	})
+}
+
+// TestVethBacklogBatchDrops checks the receive drops for a partially queued batch.
+func TestVethBacklogBatchDrops(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, tx, release := newGatedVeth(t)
+		defer close(release)
+		if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 64))); err != nil {
+			t.Fatalf("WriteRawPacket: %v", err)
+		}
+		synctest.Wait()
+
+		var frames [3]*stack.PacketBuffer
+		var pkts stack.PacketBufferList
+		for i := range frames {
+			frames[i] = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 64))})
+			pkts.PushBack(frames[i])
+		}
+		n, err := tx.WritePackets(pkts)
+		for _, pkt := range frames {
+			pkt.DecRef()
+		}
+		if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok || n != 1 {
+			t.Fatalf("WritePackets = (%d, %v), want (1, ErrNoBufferSpace)", n, err)
+		}
+		if got := s.NICInfo()[2].RxDropped; got != 2 {
+			t.Errorf("peer receive drops = %d, want 2", got)
 		}
 	})
 }
