@@ -172,6 +172,11 @@ func (m *Message) Put(v marshal.Marshallable) {
 	m.buf = append(m.buf, marshal.Marshal(v)...)
 }
 
+func (m *Message) PutAlignedBytes(b []byte) {
+	m.buf = append(m.buf, b...)
+	m.putZeros(alignPad(len(b), linux.NLMSG_ALIGNTO))
+}
+
 // PutAttr adds v to the message as a netlink attribute.
 //
 // Preconditions: The serialized attribute (linux.NetlinkAttrHeaderSize +

@@ -114,6 +114,7 @@ type Socket struct {
 	// groups is a bitmap of the set of multicast groups this socket is bound to.
 	// Writing to it requires the per-netns table lock to be held, reading it does not.
 	groups atomicbitops.Uint64
+	capAck atomicbitops.Bool
 
 	// mu protects the fields below. In lock order it follows the per-netns multicast
 	// table lock.
@@ -566,7 +567,7 @@ func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {
 }
 
 // GetSockOpt implements socket.Socket.GetSockOpt.
-func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, _ int) (marshal.Marshallable, *syserr.Error) {
+func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
 	switch level {
 	case linux.SOL_SOCKET:
 		switch name {
@@ -599,8 +600,16 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 		case linux.NETLINK_LIST_MEMBERSHIPS:
 			return &memberships{Uint64: primitive.Uint64(s.groups.Load())}, nil
 
+		case linux.NETLINK_CAP_ACK:
+			if outLen < sizeOfInt32 {
+				return nil, syserr.ErrInvalidArgument
+			}
+			if s.capAck.Load() {
+				return primitive.AllocateInt32(1), nil
+			}
+			return primitive.AllocateInt32(0), nil
+
 		case linux.NETLINK_BROADCAST_ERROR,
-			linux.NETLINK_CAP_ACK,
 			linux.NETLINK_DUMP_STRICT_CHK,
 			linux.NETLINK_EXT_ACK,
 			linux.NETLINK_NO_ENOBUFS,
@@ -748,8 +757,11 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 			})
 			return err
 
+		case linux.NETLINK_CAP_ACK:
+			s.capAck.Store(len(opt) >= sizeOfInt32 && hostarch.ByteOrder.Uint32(opt) != 0)
+			return nil
+
 		case linux.NETLINK_BROADCAST_ERROR,
-			linux.NETLINK_CAP_ACK,
 			linux.NETLINK_DUMP_STRICT_CHK,
 			linux.NETLINK_EXT_ACK,
 			linux.NETLINK_LISTEN_ALL_NSID,
@@ -958,27 +970,22 @@ func (s *Socket) sendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 	return nil
 }
 
-// DumpErrorMessage adds an error message to the message set.
-func DumpErrorMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet, err *syserr.Error) {
-	m := ms.AddMessage(linux.NetlinkMessageHeader{
-		Type: linux.NLMSG_ERROR,
-	})
-	m.Put(&linux.NetlinkErrorMessage{
-		Error:  int32(-err.ToLinux()),
-		Header: hdr,
-	})
-	ms.ContainsError = true
-}
-
 // DumpAckMessage adds an ack message to the message set.
-func DumpAckMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet) {
-	m := ms.AddMessage(linux.NetlinkMessageHeader{
-		Type: linux.NLMSG_ERROR,
-	})
-	m.Put(&linux.NetlinkErrorMessage{
-		Error:  0,
-		Header: hdr,
-	})
+func (s *Socket) DumpAckMessage(req *nlmsg.Message, ms *nlmsg.MessageSet, err *syserr.Error) {
+	hdr := linux.NetlinkMessageHeader{Type: linux.NLMSG_ERROR}
+	request := req.Buffer()
+	if err == nil || s.capAck.Load() {
+		hdr.Flags = linux.NLM_F_CAPPED
+		request = request[:linux.NetlinkMessageHeaderSize]
+	}
+	var code int32
+	if err != nil {
+		code = -int32(err.ToLinux())
+		ms.ContainsError = true
+	}
+	m := ms.AddMessage(hdr)
+	m.Put(primitive.AllocateInt32(code))
+	m.PutAlignedBytes(request)
 }
 
 // ProcessMessages handles each message in buf, passing it to the protocol
@@ -1005,13 +1012,13 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 			processErr = s.protocol.ProcessMessage(ctx, s, msg, ms)
 		}
 		if processErr != nil {
-			DumpErrorMessage(hdr, ms, processErr)
+			s.DumpAckMessage(msg, ms, processErr)
 		} else if ms.DumpStarted {
 			continue
 		} else if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK && !ms.Multi && !ms.ContainsError {
 			// Linux does not ack a dump that started. See
 			// net/netlink/af_netlink.c:netlink_rcv_skb.
-			DumpAckMessage(hdr, ms)
+			s.DumpAckMessage(msg, ms, nil)
 		}
 
 		if err := s.SendResponse(ctx, ms); err != nil {
@@ -1023,7 +1030,7 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 			if processErr == nil {
 				processErr = err
 			}
-			DumpErrorMessage(hdr, ms, processErr)
+			s.DumpAckMessage(msg, ms, processErr)
 			if err := s.SendResponse(ctx, ms); err != nil {
 				return err
 			}
