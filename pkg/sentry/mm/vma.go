@@ -33,39 +33,48 @@ func (mm *MemoryManager) availableVMAsLocked() int {
 	return int(mm.policy.MaxMapCount.Load()) - mm.vmas.countSegments()
 }
 
-// Splitting a range can create a new VMA at either boundary.
-//
 // +checklocksread:mm.mappingMu
-func (mm *MemoryManager) canSplitVMAsLocked(ar hostarch.AddrRange) bool {
+func (mm *MemoryManager) canSplitVMALocked(seg vmaIterator, ar hostarch.AddrRange, changed *vma) bool {
 	available := mm.availableVMAsLocked()
-	if available >= 2 {
+	if ar.Start > seg.Start() && ar.End < seg.End() {
+		return available >= 2
+	}
+	if available > 0 {
 		return true
 	}
-	needed := 0
-	for _, addr := range [...]hostarch.Addr{ar.Start, ar.End} {
-		if vseg := mm.vmas.FindSegment(addr); vseg.Ok() && vseg.Start() != addr {
-			needed++
-		}
+	if ar.Start <= seg.Start() {
+		prev, _ := seg.PrevNonEmpty()
+		return prev.Ok() && prev.ValuePtr().canMerge(prev.Range(), changed)
 	}
-	return needed == 0 || needed <= available
+	next, _ := seg.NextNonEmpty()
+	return next.Ok() && changed.canMerge(seg.Range(), next.ValuePtr())
 }
 
-// +checklocksread:mm.mappingMu
-func (mm *MemoryManager) canProtectVMALocked(seg vmaIterator, ar hostarch.AddrRange, perms hostarch.AccessType) bool {
-	if seg.ValuePtr().realPerms == perms || mm.canSplitVMAsLocked(ar) {
-		return true
+// +checklocks:mm.mappingMu
+func (mm *MemoryManager) modifyVMALocked(seg vmaIterator, ar hostarch.AddrRange, change func(*vma) error) (vmaIterator, error) {
+	if ar.IsSupersetOf(seg.Range()) {
+		if err := change(seg.ValuePtr()); err != nil {
+			return seg, err
+		}
+	} else {
+		changed := seg.ValuePtr().copy()
+		if err := change(&changed); err != nil {
+			return seg, err
+		}
+		if !seg.ValuePtr().sameAttributes(&changed) {
+			if !mm.canSplitVMALocked(seg, ar, &changed) {
+				return seg, linuxerr.ENOMEM
+			}
+			seg = mm.vmas.Isolate(seg, ar)
+			changed.off = seg.ValuePtr().off
+			seg.SetValue(changed)
+		}
 	}
-	changed := seg.ValuePtr().copy()
-	changed.realPerms = perms
-	if ar.Start == seg.Start() {
-		prev, _ := seg.PrevNonEmpty()
-		return prev.Ok() && prev.ValuePtr().canMerge(prev.Range(), &changed)
+	seg = mm.vmas.MergePrev(seg)
+	if ar.End <= seg.End() {
+		seg = mm.vmas.MergeNext(seg)
 	}
-	if ar.End == seg.End() {
-		next, _ := seg.NextNonEmpty()
-		return next.Ok() && changed.canMerge(seg.Range(), next.ValuePtr())
-	}
-	return false
+	return seg, nil
 }
 
 // +checklocksread:mm.mappingMu
@@ -596,8 +605,11 @@ func (vmaSetFunctions) ClearValue(vma *vma) {
 }
 
 func (vma1 *vma) canMerge(ar1 hostarch.AddrRange, vma2 *vma) bool {
+	return (vma1.mappable == nil || vma1.off+uint64(ar1.Length()) == vma2.off) && vma1.sameAttributes(vma2)
+}
+
+func (vma1 *vma) sameAttributes(vma2 *vma) bool {
 	if vma1.mappable != vma2.mappable ||
-		(vma1.mappable != nil && vma1.off+uint64(ar1.Length()) != vma2.off) ||
 		vma1.realPerms != vma2.realPerms ||
 		vma1.maxPerms != vma2.maxPerms ||
 		vma1.private != vma2.private ||

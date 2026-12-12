@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -202,6 +203,59 @@ func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	}
 	if _, err := mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); err != nil {
 		t.Fatalf("map after unmap: %v", err)
+	}
+}
+
+func TestUnchangedAttributesAtMapLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	middle := addr + pageSizeAddr
+	if err := mm.MLock(ctx, middle, pageSize, memmap.MLockNone); err != nil {
+		t.Errorf("munlock unlocked page: %v", err)
+	}
+	if err := mm.SetNumaPolicy(middle, pageSize, linux.MPOL_DEFAULT, 0); err != nil {
+		t.Errorf("reapply default NUMA policy: %v", err)
+	}
+	if err := mm.SetDontFork(middle, pageSize, false); err != nil {
+		t.Errorf("MADV_DOFORK on inheritable page: %v", err)
+	}
+}
+
+func TestDontForkExtendsNeighborAtMapLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(2)
+	if err := mm.SetDontFork(addr, pageSize, true); err != nil {
+		t.Fatal(err)
+	}
+	middle := addr + pageSizeAddr
+	if err := mm.SetDontFork(middle, pageSize, true); err != nil {
+		t.Fatalf("extend MADV_DONTFORK: %v", err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if _, _, err := child.NumaPolicy(middle); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("child lookup of excluded page: got %v, want EFAULT", err)
+	}
+	if _, _, err := child.NumaPolicy(middle + pageSizeAddr); err != nil {
+		t.Errorf("child lookup of inherited page: %v", err)
+	}
+	if err := mm.SetDontFork(middle, pageSize, false); err != nil {
+		t.Fatalf("extend MADV_DOFORK from the right: %v", err)
 	}
 }
 

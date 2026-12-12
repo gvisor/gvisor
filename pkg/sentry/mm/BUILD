@@ -186,6 +186,7 @@ go_test(
     srcs = ["mm_test.go"],
     embed = [":mm"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors",
         "//pkg/errors/linuxerr",
