@@ -340,24 +340,25 @@ func TestDerivedMTUMinimum(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := Config{ID: overlayNIC, VNI: 7, Link: underlayNIC, Local: test.local}
-			for _, mtu := range []uint32{test.overhead - 1, test.overhead, 100, test.overhead + MinMTU - 1} {
+			for _, mtu := range []uint32{test.overhead - 1, test.overhead, 100, test.overhead + MinMTU - 1, test.overhead + MinMTU} {
 				s := singleNode(t, mtu+header.EthernetMinimumSize, ip4(10, 0, 0, 1))
 				ep, err := New(s, cfg)
-				if ep != nil {
-					ep.Close()
+				if err != nil {
+					t.Fatalf("underlay MTU %d: New: %v", mtu, err)
 				}
-				if !errors.Is(err, ErrBadMTU) {
-					t.Errorf("underlay MTU %d: New returned %v, want ErrBadMTU", mtu, err)
+				if got := ep.MTU(); got != MinMTU {
+					t.Errorf("underlay MTU %d: derived MTU = %d, want %d", mtu, got, MinMTU)
 				}
+				ep.Close()
 			}
-			s := singleNode(t, test.overhead+MinMTU+header.EthernetMinimumSize, ip4(10, 0, 0, 1))
-			ep, err := New(s, cfg)
+			cfg.Link = 0
+			ep, err := New(newTestStack(t), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer ep.Close()
-			if got := ep.MTU(); got != MinMTU {
-				t.Errorf("derived MTU = %d, want %d", got, MinMTU)
+			if got := ep.MTU(); got != 1500 {
+				t.Errorf("MTU without an underlay link = %d, want 1500", got)
 			}
 		})
 	}
