@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -29,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -36,6 +38,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -1381,5 +1384,129 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 			}
 		}
 		putByteSlicePtr(s)
+	}
+}
+
+// newTestMemoryFileWithID creates a test MemoryFile with the given ResourceID.
+func newTestMemoryFileWithID(t *testing.T, id checkpoint.ResourceID) *pgalloc.MemoryFile {
+	t.Helper()
+	memfd, err := memutil.CreateMemFD("mm-test-mf", 0 /* flags */)
+	if err != nil {
+		t.Fatalf("CreateMemFD failed: %v", err)
+	}
+	memfile := os.NewFile(uintptr(memfd), "mm-test-mf")
+	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
+		DisableMemoryAccounting: true,
+		ResourceID:              id,
+	})
+	if err != nil {
+		memfile.Close()
+		t.Fatalf("NewMemoryFile failed: %v", err)
+	}
+	t.Cleanup(mf.Destroy)
+	return mf
+}
+
+// TestPinnedRangeSaveRestore verifies PinnedRange state save and restore.
+func TestPinnedRangeSaveRestore(t *testing.T) {
+	ctx := context.Background()
+	prevGraph := state.GraphEngineEnabled()
+	defer state.EnableGraphEngine(prevGraph)
+
+	for _, tc := range []struct {
+		name     string
+		graph    bool
+		hasFile  bool
+		id       checkpoint.ResourceID
+		sliceCap int
+	}{
+		{
+			name:    "default",
+			graph:   true,
+			hasFile: true,
+		},
+		{
+			name:    "named",
+			graph:   true,
+			hasFile: true,
+			id:      checkpoint.ResourceID{ContainerName: "devshm", Path: "/shm-buf"},
+		},
+		{
+			name:  "zero",
+			graph: true,
+		},
+		{
+			name:     "wire extra capacity",
+			graph:    false,
+			hasFile:  true,
+			sliceCap: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Prepare source and destination MemoryFiles for this case.
+			var pr, want PinnedRange
+			restoreCtx := ctx
+			if tc.hasFile {
+				srcMF := newTestMemoryFileWithID(t, tc.id)
+				srcMF.MarkSavable()
+				dstMF := newTestMemoryFileWithID(t, tc.id)
+				if tc.id.Ok() {
+					restoreCtx = context.WithValue(ctx, pgalloc.CtxMemoryFileMap, map[checkpoint.ResourceID]*pgalloc.MemoryFile{
+						tc.id: dstMF,
+					})
+				} else {
+					restoreCtx = context.WithValue(ctx, pgalloc.CtxMemoryFile, dstMF)
+				}
+				pr = PinnedRange{Source: hostarch.AddrRange{Start: 0x1000, End: 0x2000}, File: srcMF, Offset: pageSize}
+				want = PinnedRange{Source: pr.Source, File: dstMF, Offset: pr.Offset}
+			}
+
+			// Save and restore under the selected state engine.
+			state.EnableGraphEngine(tc.graph)
+			orig := append(make([]PinnedRange, 0, max(1, tc.sliceCap)), pr)
+			var buf bytes.Buffer
+			if _, err := state.Save(ctx, &buf, &orig); err != nil {
+				t.Fatalf("state.Save failed: %v", err)
+			}
+			var restored []PinnedRange
+			if _, err := state.Load(restoreCtx, &buf, &restored); err != nil {
+				t.Fatalf("state.Load failed: %v", err)
+			}
+
+			// Verify restored range points to the expected destination MemoryFile.
+			if len(restored) != 1 || restored[0] != want {
+				t.Errorf("restored = %+v, want [%+v]", restored, want)
+			}
+		})
+	}
+}
+
+// TestPinnedRangeSaveErrors verifies saving invalid PinnedRange files fails.
+func TestPinnedRangeSaveErrors(t *testing.T) {
+	ctx := context.Background()
+	unsavableMF := newTestMemoryFile(t)
+	savableMF := newTestMemoryFile(t)
+	savableMF.MarkSavable()
+
+	for _, tc := range []struct {
+		name string
+		file memmap.File
+	}{
+		{
+			name: "non MemoryFile",
+			file: &bufferedIOFallbackFile{MemoryFile: savableMF},
+		},
+		{
+			name: "unsavable MemoryFile",
+			file: unsavableMF,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := PinnedRange{Source: hostarch.AddrRange{Start: 0x1000, End: 0x2000}, File: tc.file}
+			var buf bytes.Buffer
+			if _, err := state.Save(ctx, &buf, &pr); err == nil {
+				t.Errorf("state.Save unexpectedly succeeded for %s", tc.name)
+			}
+		})
 	}
 }
