@@ -353,7 +353,10 @@ TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
   char* addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
   Cleanup detach_initial([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
   addr[0] = 'x';
+  struct shmid_ds attr;
   ASSERT_THAT(InForkedProcess([&] {
+                TEST_CHECK_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+                TEST_CHECK(attr.shm_nattch == 2);
                 TEST_CHECK_NO_ERRNO(Shmdt(addr));
               }),
               IsPosixErrorOkAndHolds(0));
@@ -361,6 +364,8 @@ TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
       static_cast<char*>(mremap(addr, 0, size, MREMAP_MAYMOVE));
   ASSERT_NE(copy, MAP_FAILED) << errno;
   Cleanup detach_copy([&] { EXPECT_NO_ERRNO(Shmdt(copy)); });
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 2);
   ASSERT_NO_ERRNO(Shmdt(addr));
   detach_initial.Release();
   EXPECT_EQ(copy[0], 'x');
@@ -376,13 +381,17 @@ TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
   unmap_dest.Release();
   copy = static_cast<char*>(dest);
   EXPECT_EQ(copy[0], 'x');
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 1);
   ASSERT_THAT(mprotect(copy + kPageSize, kPageSize, PROT_READ),
               SyscallSucceeds());
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 3);
   ASSERT_THAT(mprotect(copy + kPageSize, kPageSize, PROT_READ | PROT_WRITE),
               SyscallSucceeds());
   ASSERT_THAT(munmap(copy + kPageSize, kPageSize), SyscallSucceeds());
-  struct shmid_ds attr;
   ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 2);
   ASSERT_NO_ERRNO(Shmdt(copy));
   detach_copy.Release();
   EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
@@ -430,9 +439,11 @@ TEST_F(ShmRmidForcedTest, LastDetachWithSharedFutexLookupOutstanding) {
     sched_yield();
   }
   ASSERT_TRUE(sleeping);
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 1);
   ASSERT_NO_ERRNO(Shmdt(addr));
   detach.Release();
-  struct shmid_ds attr;
   EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
 }
 

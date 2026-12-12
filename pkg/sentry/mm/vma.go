@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
@@ -560,6 +561,10 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 		return vma{}, false
 	}
 
+	if s, ok := vma2.mappable.(*shm.Shm); ok {
+		s.MappingsMerged()
+	}
+
 	if vma2.id != nil {
 		// This DecRef() will never be the final ref, since the vma1 is
 		// currently holding a ref to the same mapping identity. Thus, we don't
@@ -580,6 +585,9 @@ func (vmaSetFunctions) Split(ar hostarch.AddrRange, v vma, split hostarch.Addr) 
 	v2 := v
 	if v2.mappable != nil {
 		v2.off += uint64(split - ar.Start)
+		if s, ok := v2.mappable.(*shm.Shm); ok {
+			s.MappingSplit()
+		}
 	}
 	if v2.id != nil {
 		v2.id.IncRef()
