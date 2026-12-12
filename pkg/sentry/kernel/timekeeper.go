@@ -288,6 +288,26 @@ func (t *Timekeeper) update(parked bool) {
 	}
 }
 
+// Prime refreshes VDSO parameters before guest tasks start if the clock source
+// still has a pending boot-time priming sample.
+func (t *Timekeeper) Prime() {
+	p, ok := t.clocks.(interface{ PrimingPending() bool })
+	if !ok || !p.PrimingPending() {
+		return
+	}
+	t.updateMu.Lock()
+	defer t.updateMu.Unlock()
+	if t.updaterState.Load() == updaterStopped || t.restoring.Load() || !p.PrimingPending() {
+		return
+	}
+	parked := t.updaterState.Load() == updaterParked
+	t.update(parked)
+	if parked {
+		t.timer.Reset(sentrytime.ApproxUpdateInterval)
+	}
+	t.updaterState.Store(updaterActive)
+}
+
 // vdsoParamsLocked returns the VDSO parameters for the clock parameters in res.
 //
 // Preconditions: updateMu must be held
@@ -343,8 +363,8 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 	// store-then-load to synchronize with addRef
 	t.updaterState.Store(updaterParked)
 	if t.refs.Load() != 0 {
-		t.timer.Reset(sentrytime.ApproxUpdateInterval)
 		t.update(true)
+		t.timer.Reset(sentrytime.ApproxUpdateInterval)
 		t.updaterState.Store(updaterActive)
 	}
 	t.updateMu.Unlock()
@@ -382,13 +402,16 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 				if t.refs.Load() != 0 {
 					t.updaterState.Store(updaterActive)
 				} else {
+					if c, ok := t.clocks.(interface{ Park() }); ok {
+						c.Park()
+					}
 					t.updateMu.Unlock()
 					continue
 				}
 			}
 
-			t.timer.Reset(sentrytime.ApproxUpdateInterval)
 			t.update(false)
+			t.timer.Reset(sentrytime.ApproxUpdateInterval)
 			t.updateMu.Unlock()
 		}
 	}()
@@ -409,8 +432,8 @@ func (t *Timekeeper) addRef() {
 		t.updateMu.Lock()
 		cur := t.updaterState.Load()
 		if cur == updaterParked {
-			t.timer.Reset(sentrytime.ApproxUpdateInterval)
 			t.update(true)
+			t.timer.Reset(sentrytime.ApproxUpdateInterval)
 		}
 		if cur != updaterStopped {
 			t.updaterState.Store(updaterActive)

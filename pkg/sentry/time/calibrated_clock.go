@@ -19,6 +19,7 @@ package time
 import (
 	"time"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
@@ -41,16 +42,27 @@ type CalibratedClock struct {
 	// the owning mutex for the sampler's fields and methods.
 	ref *sampler
 
+	monotonicFloor atomicbitops.Int64
+
 	// ready indicates that the fields below are ready for use calculating
 	// time.
 	//
 	// +checklocks:mu
 	ready bool
 
+	// An ordinary first sample, unlike a boot retry, can seed a short
+	// restore interval before the first full calibration.
+	//
+	// +checklocks:mu
+	ordinaryAnchor bool
+
 	// params are the current timekeeping parameters.
 	//
 	// +checklocks:mu
 	params Parameters
+
+	// +checklocks:mu
+	measuredFrequency uint64
 
 	// errorNS is the estimated clock error in nanoseconds.
 	//
@@ -106,10 +118,54 @@ func (c *CalibratedClock) reset(str string, v ...any) {
 //
 // +checklocks:c.mu
 func (c *CalibratedClock) resetLocked(str string, v ...any) {
-	c.Warningf(str+" Resetting clock; time may jump.", v...)
-	c.ready = false
+	c.Warningf(str+" Resetting clock.", v...)
+	c.retireParams()
 	c.ref.Reset()
+	c.ordinaryAnchor = false
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
+}
+
+// +checklocks:c.mu
+func (c *CalibratedClock) retireParams() {
+	if c.ready && c.ref.clockID != Realtime {
+		if now, ok := c.params.ComputeTime(c.ref.Cycles()); ok {
+			c.boundTime(now)
+		}
+	}
+	c.measuredFrequency = 0
+	c.params = Parameters{}
+	c.ready = false
+}
+
+func (c *CalibratedClock) boundTime(now int64) int64 {
+	if c.ref.clockID == Realtime {
+		return now
+	}
+	for {
+		floor := c.monotonicFloor.Load()
+		if now <= floor {
+			return floor
+		}
+		if c.monotonicFloor.CompareAndSwap(floor, now) {
+			return now
+		}
+	}
+}
+
+// +checklocks:c.mu
+func (c *CalibratedClock) publish(params Parameters, errorNS ReferenceNS) {
+	if c.boundTime(int64(params.BaseRef)) > int64(params.BaseRef) {
+		if c.ready {
+			c.resetLocked("Clock would go backwards.")
+		}
+		return
+	}
+	c.params = params
+	c.errorNS = errorNS
+	if !c.ready {
+		c.ready = true
+		c.Infof("ready")
+	}
 }
 
 // updateParams updates the timekeeping parameters based on the passed
@@ -120,14 +176,9 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 //
 // +checklocks:c.mu
 func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
-	if !c.ready || parked {
-		// when parked nothing has read the time for a whole interval, so
-		// assume errors have been compensated and recalibrate from scratch
-		c.params = actual
-		if !c.ready {
-			c.ready = true
-			c.Infof("ready")
-		}
+	c.measuredFrequency = actual.Frequency
+	if !c.ready || (parked && c.ref.clockID == Realtime) {
+		c.publish(actual, 0)
 		return
 	}
 
@@ -150,8 +201,7 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 		return
 	}
 
-	c.params = newParams
-	c.errorNS = errorNS
+	c.publish(newParams, errorNS)
 }
 
 // Update runs the update step of the clock, updating its synchronization with
@@ -171,21 +221,71 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(c.ref.samples) == 0 {
+		c.ordinaryAnchor = true
+	}
+	c.updateLocked(parked)
+	return c.params, c.ready
+}
 
+// +checklocks:c.mu
+func (c *CalibratedClock) updateLocked(parked bool) (canSeed bool) {
 	if err := c.ref.Sample(); err != nil {
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
-		return Parameters{}, false
+		return false
 	}
 
+	return c.calibrate(parked)
+}
+
+// +checklocks:c.mu
+func (c *CalibratedClock) calibrate(parked bool) (canSeed bool) {
 	oldest, newest, ok := c.ref.Range()
 	if !ok {
-		// Not ready yet.
-		return Parameters{}, false
+		return !c.ready
+	}
+	elapsed := newest.ref - oldest.ref
+	if c.ref.clockID == Realtime {
+		monoElapsed := newest.mono - oldest.mono
+		if elapsed < 0 || monoElapsed < 0 || (elapsed-monoElapsed).Magnitude() > ReferenceNS(time.Millisecond) {
+			c.resetLocked("Realtime clock stepped during calibration.")
+			c.ref.samples = append(c.ref.samples, newest)
+			return false
+		}
+		elapsed = monoElapsed
+	}
+	if elapsed < 0 || newest.before < oldest.after {
+		c.resetLocked("Reference clock or counter went backwards.")
+		return false
+	}
+	if elapsed > 0 && newest.before == oldest.after {
+		c.resetLocked("Counter did not advance.")
+		return false
+	}
+	if elapsed < ReferenceNS(ApproxUpdateInterval) {
+		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
+		if !c.ready {
+			if c.ordinaryAnchor && elapsed > 0 {
+				c.seedFromPair(oldest, newest, uint64(elapsed))
+			}
+			return !c.ready
+		}
+		now, ok := c.params.ComputeTime(newest.after)
+		if !ok {
+			c.resetLocked("Unable to project the current calibration.")
+			return false
+		}
+		c.publish(Parameters{
+			BaseCycles: newest.after,
+			BaseRef:    ReferenceNS(now),
+			Frequency:  c.params.Frequency,
+		}, c.errorNS)
+		return false
 	}
 
 	minCount := uint64(newest.before - oldest.after)
 	maxCount := uint64(newest.after - oldest.before)
-	refInterval := uint64(newest.ref - oldest.ref)
+	refInterval := uint64(elapsed)
 
 	// freq hz = count / (interval ns) * (nsPerS ns) / (1 s)
 	nsPerS := uint64(time.Second.Nanoseconds())
@@ -193,22 +293,35 @@ func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 	minHz, ok := muldiv64(minCount, nsPerS, refInterval)
 	if !ok {
 		c.resetLocked("Unable to update calibrated clock: (%v - %v) * %v / %v overflows.", newest.before, oldest.after, nsPerS, refInterval)
-		return Parameters{}, false
+		return false
 	}
 
 	maxHz, ok := muldiv64(maxCount, nsPerS, refInterval)
 	if !ok {
 		c.resetLocked("Unable to update calibrated clock: (%v - %v) * %v / %v overflows.", newest.after, oldest.before, nsPerS, refInterval)
-		return Parameters{}, false
+		return false
+	}
+
+	if minHz == 0 || maxHz < minHz {
+		c.resetLocked("Invalid frequency range: %d to %d Hz.", minHz, maxHz)
+		return false
 	}
 
 	c.updateParams(Parameters{
-		Frequency:  (minHz + maxHz) / 2,
+		Frequency:  minHz + (maxHz-minHz)/2,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
 	}, parked)
 
-	return c.params, c.ready
+	return false
+}
+
+func (c *CalibratedClock) referenceTime() (int64, error) {
+	now, err := c.ref.Syscall()
+	if err != nil {
+		return 0, err
+	}
+	return c.boundTime(int64(now)), nil
 }
 
 // GetTime returns the current time based on the clock calibration.
@@ -219,9 +332,9 @@ func (c *CalibratedClock) GetTime() (int64, error) {
 
 	if !c.ready {
 		// Fallback to a syscall.
-		now, err := c.ref.Syscall()
+		now, err := c.referenceTime()
 		c.mu.RUnlock()
-		return int64(now), err
+		return now, err
 	}
 
 	now := c.ref.Cycles()
@@ -236,11 +349,12 @@ func (c *CalibratedClock) GetTime() (int64, error) {
 		if c.ready && c.params == params {
 			c.resetLocked("Time computation overflowed. params = %+v, now = %v.", params, now)
 		}
-		now, err := c.ref.Syscall()
+		now, err := c.referenceTime()
 		c.mu.Unlock()
-		return int64(now), err
+		return now, err
 	}
 
+	v = c.boundTime(v)
 	c.mu.RUnlock()
 	return v, nil
 }
@@ -252,6 +366,20 @@ func (c *CalibratedClock) Params() (Parameters, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.params, c.ready
+}
+
+// provisional reports whether c is ready only because its parameters were
+// seeded from a single sample (e.g. a boot-time frequency estimate) rather
+// than calibrated from two samples by Update.
+//
+// +checklocksexclude:c.mu
+func (c *CalibratedClock) provisional() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.ready {
+		return false
+	}
+	return len(c.ref.samples) < 2
 }
 
 // CalibratedClocks contains calibrated monotonic and realtime clocks.
@@ -283,6 +411,22 @@ func NewCalibratedClocks(monotonicRawEnabled bool) *CalibratedClocks {
 		c.monotonicRaw = NewCalibratedClock(MonotonicRaw)
 	}
 	return c
+}
+
+// Park bounds the last possible vDSO read before the updater goes idle.
+// Keep the samples for recalibration, but don't extrapolate a one-interval
+// correction through an unbounded period without readers.
+//
+// +checklocksexclude:c.monotonic.mu
+// +checklocksexclude:c.monotonicRaw.mu
+func (c *CalibratedClocks) Park() {
+	for _, clock := range [...]*CalibratedClock{c.monotonic, c.monotonicRaw} {
+		if clock != nil {
+			clock.mu.Lock()
+			clock.retireParams()
+			clock.mu.Unlock()
+		}
+	}
 }
 
 // Update implements Clocks.Update.
@@ -328,17 +472,19 @@ func (c *CalibratedClocks) GetTime(id ClockID) (int64, error) {
 }
 
 // TSCSnapshot implements Clocks.TSCSnapshot.
+//
+// +checklocksexclude:c.realtime.mu
 func (c *CalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
-	p, ok := c.realtime.Params()
-	if !ok {
+	rt := c.realtime
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if !rt.ready || len(rt.ref.samples) < 2 || rt.measuredFrequency == 0 {
 		return TSCSnapshot{}, false
 	}
-
-	// p.BaseCycles comes from tscCycleClock, which reports the guest TSC,
-	// so it is already in the snapshot's domain.
+	newest := rt.ref.samples[len(rt.ref.samples)-1]
 	return TSCSnapshot{
-		Cycle:        uint64(p.BaseCycles),
-		RealtimeNsec: uint64(p.BaseRef),
-		Frequency:    p.Frequency,
+		Cycle:        uint64(newest.after),
+		RealtimeNsec: uint64(newest.ref),
+		Frequency:    rt.measuredFrequency,
 	}, true
 }

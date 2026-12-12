@@ -64,6 +64,7 @@ func (t *testReferenceClocks) Cycles() TSCValue {
 // the given sample list and cycle counts from the given cycle list.
 func newTestSampler(samples []sample, cycles []TSCValue) *sampler {
 	return &sampler{
+		clockID: Monotonic,
 		clocks: &testReferenceClocks{
 			samples: samples,
 			cycles:  cycles,
