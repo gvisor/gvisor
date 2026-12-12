@@ -216,8 +216,8 @@ func loadString(r *Reader) String {
 }
 
 func (r *Reader) inspectString(n Uint) string {
-	if n > 64<<20 {
-		panic(fmt.Errorf("wire string length %d exceeds inspection limit", n))
+	if n > math.MaxInt {
+		panic(fmt.Errorf("invalid wire string length %d", n))
 	}
 	if n <= 512 {
 		p := make([]byte, n)

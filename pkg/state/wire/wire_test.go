@@ -55,6 +55,46 @@ func TestLoadUnknownWideTag(t *testing.T) {
 	}
 }
 
+func TestInspectLargeExplicitArrays(t *testing.T) {
+	const (
+		blocks = 256
+		size   = 64 << 10
+	)
+	root := Array{Contents: make([]Object, blocks)}
+	for i := range root.Contents {
+		root.Contents[i] = &Slice{Length: size, Capacity: size, Ref: Ref{Root: Uint(i + 2)}}
+	}
+	block := Array{Contents: make([]Object, size)}
+	for i := range block.Contents {
+		block.Contents[i] = Uint(42)
+	}
+	var stream bytes.Buffer
+	w := Writer{Writer: &stream}
+	Save(&w, Uint(1))
+	Save(&w, &root)
+	for i := range blocks {
+		Save(&w, Uint(i+2))
+		Save(&w, &block)
+	}
+
+	d := NewInspectionDecoder(&stream)
+	for id := Uint(1); id <= blocks+1; id++ {
+		if got, err := d.Load(); err != nil || got != id {
+			t.Fatalf("object ID = %v, %v; want %d", got, err, id)
+		}
+		obj, err := d.Load()
+		if err != nil {
+			t.Fatalf("object %d: %v", id, err)
+		}
+		if id != 1 {
+			values := obj.(*Array).Contents
+			if len(values) != size || values[size-1] != Uint(42) {
+				t.Fatalf("incomplete byte array %d", id)
+			}
+		}
+	}
+}
+
 func TestArrayPayloadWireRoundTrip(t *testing.T) {
 	for _, test := range []struct {
 		name   string

@@ -290,7 +290,7 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			objects []objectAndID
 			hasRoot bool
 		)
-		decoder := wire.NewInspectionDecoder(io.LimitReader(r, maxGraphBytes))
+		decoder := wire.NewInspectionDecoder(r)
 		for i := uint64(0); i < hdr.Length; {
 			// Unmarshal either a type object or object ID.
 			encoded, err := decoder.Load()
