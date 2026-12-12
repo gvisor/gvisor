@@ -21,6 +21,7 @@ func (s *Set) createBitmapPort(p *CreateParams) int {
 	if !p.given(GivenPortFrom) || !p.given(GivenPortTo) {
 		return -ErrProtocol
 	}
+	s.family = FamilyUnspec
 	s.portFrom, s.portTo = p.PortFrom, p.PortTo
 	if s.portFrom > s.portTo {
 		s.portFrom, s.portTo = s.portTo, s.portFrom
