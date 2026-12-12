@@ -957,7 +957,7 @@ func (s *Socket) DumpAckMessage(req *nlmsg.Message, ms *nlmsg.MessageSet, err *s
 		code = -int32(err.ToLinux())
 		ms.ContainsError = true
 	}
-	m := ms.AddMessage(hdr)
+	m := ms.AddMessageWithSeq(hdr, req.Header().Seq)
 	m.Put(primitive.AllocateInt32(code))
 	m.PutAlignedBytes(request)
 }
