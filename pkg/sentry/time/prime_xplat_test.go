@@ -380,6 +380,26 @@ func TestPrimeClockFromBootSampleRejectsInvalidIntervalsAndRecoversAtOneSecond(t
 	})
 }
 
+func TestEarlyPrimeRetryKeepsFirstOrdinarySample(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+	fake.advance(stdtime.Millisecond, freq)
+	p.Update(true)
+	fake.advance(500*stdtime.Microsecond, freq)
+	if res := p.Update(false); !p.PrimingPending() || res.MonotonicOk || res.RealtimeOk || res.MonotonicRawOk {
+		t.Fatalf("too-early retry published parameters or retired priming: %+v", res)
+	}
+	fake.advance(ApproxUpdateInterval-500*stdtime.Microsecond, freq)
+	res := p.Update(false)
+	if !res.MonotonicOk || !res.RealtimeOk || !res.MonotonicRawOk || res.MonotonicRaw.Frequency != freq {
+		t.Fatalf("clocks not calibrated at original deadline: %+v", res)
+	}
+	if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+		t.Fatalf("snapshot at original deadline = (%+v, %v), want %d Hz", snap, ok, freq)
+	}
+}
+
 func TestPrimeSampleFailurePreservesCalibration(t *testing.T) {
 	const freq = 3_000_000_000
 	for _, fail := range []ClockID{Monotonic, Realtime, MonotonicRaw} {

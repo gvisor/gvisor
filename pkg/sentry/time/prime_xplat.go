@@ -186,7 +186,9 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	// keep primingPending armed for a follow-up Prime call at kernel start,
 	// and do not publish unvalidated parameters.
 	if newest.ref >= boot.samp.ref && uint64(newest.ref-boot.samp.ref) < uint64(minBootSampleInterval.Nanoseconds()) {
-		setSingleSample(c, newest)
+		if len(c.ref.samples) == 0 {
+			c.ref.samples = append(c.ref.samples, newest)
+		}
 		c.mu.Unlock()
 		keepSingleSample(p.inner.realtime)
 		if p.inner.monotonicRaw != nil {
@@ -249,14 +251,14 @@ func setSingleSample(c *CalibratedClock, s sample) {
 func keepSingleSample(c *CalibratedClock) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ready {
+	if c.ready || len(c.ref.samples) != 0 {
 		return
 	}
 	s, err := c.ref.lowOverheadSample()
 	if err != nil {
 		return
 	}
-	setSingleSample(c, s)
+	c.ref.samples = append(c.ref.samples, s)
 }
 
 // primeMonotonicFromSample validates newest against boot. If an entire
