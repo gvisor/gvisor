@@ -21,10 +21,19 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/goid"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -236,6 +245,93 @@ func (a *aioTestAccountant) IOAccountant() CgroupIOAccountant { return a }
 func (a *aioTestAccountant) AccountRead(_, _ uint32, n uint64) { a.read += n }
 
 func (a *aioTestAccountant) AccountWrite(_, _ uint32, n uint64) { a.written += n }
+
+type ptraceOutputMapping struct {
+	*mm.SpecialMappable
+	ts       *TaskSet
+	admitted bool
+}
+
+func (m *ptraceOutputMapping) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	if !m.admitted {
+		return nil, m
+	}
+	return m.SpecialMappable.Translate(ctx, required, optional, at)
+}
+
+func (*ptraceOutputMapping) Error() string { return "ptrace output fault" }
+
+func (m *ptraceOutputMapping) WaitForBackingIO(ctx context.Context) (context.Context, func(), error) {
+	if !m.ts.mu.mu.TryLock() {
+		return nil, nil, linuxerr.EBUSY
+	}
+	m.ts.mu.mu.Unlock()
+	m.admitted = true
+	return ctx, func() { m.admitted = false }, nil
+}
+
+func TestPtraceCopyOutReleasesTaskSet(t *testing.T) {
+	ctx := contexttest.Context(t)
+	p := platform.FromContext(ctx)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	mem, err := mm.NewMemoryManager(p, mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.DecUsers(ctx)
+	if _, err := mem.SetMmapLayout(&arch.Context64{}, limits.FromContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	k := &Kernel{tasks: ts, mf: mf}
+	k.runningTasks.Store(2)
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root}, signalHandlers: NewSignalHandlers()}
+	tracer := newSignalTestTask(k, tg)
+	tracer.goid.Store(goid.Get())
+	tracer.setGostate(TaskGoroutineRunningSys)
+	tracer.p = p.NewContext(ctx)
+	defer tracer.p.Release()
+	tracer.image.MemoryManager = mem
+	target := newSignalTestTask(k, tg)
+	target.ptraceTracer.Store(tracer)
+	ts.mu.Lock()
+	ts.Root.tasks[2] = target
+	target.ptraceSiginfo = &linux.SignalInfo{Signo: int32(linux.SIGUSR1)}
+	target.ptraceEventMsg = 123
+	ts.mu.Unlock()
+	tg.signalHandlers.mu.Lock()
+	target.stop = &ptraceStop{}
+	tg.signalHandlers.mu.Unlock()
+	for _, req := range []int64{linux.PTRACE_GETSIGINFO, linux.PTRACE_GETEVENTMSG} {
+		fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &ptraceOutputMapping{SpecialMappable: mm.NewSpecialMappable("ptrace", mf, fr), ts: ts}
+		defer m.DecRef(ctx)
+		addr, err := mem.MMap(ctx, memmap.MMapOpts{
+			Length: fr.Length(), Mappable: m, MappingIdentity: m, Private: true,
+			Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tracer.Ptrace(req, 2, 0, addr); err != nil {
+			t.Fatalf("ptrace request %#x with cold output: %v", req, err)
+		}
+		var got [8]byte
+		if _, err := tracer.CopyInBytes(addr, got[:]); err != nil {
+			t.Fatal(err)
+		}
+		want := uint64(linux.SIGUSR1)
+		if req == linux.PTRACE_GETEVENTMSG {
+			want = 123
+		}
+		if value := hostarch.ByteOrder.Uint64(got[:]); value != want {
+			t.Errorf("ptrace request %#x copied %d, want %d", req, value, want)
+		}
+	}
+}
 
 func TestQueueAIODrainFollowsExternalStops(t *testing.T) {
 	ts := newTaskSet(NewRootPIDNamespace(nil))

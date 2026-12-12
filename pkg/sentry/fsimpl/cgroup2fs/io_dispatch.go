@@ -22,6 +22,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -244,8 +245,35 @@ func (r *ioRequest) waitForDispatch(ctx context.Context, changed chan struct{}, 
 	return nil
 }
 
+// +stateify savable
+type userCopyRead struct {
+	group *ioController
+	minor uint32
+}
+
+func (r *userCopyRead) TaskWork(t *kernel.Task) {
+	release, err := r.group.AcquireIO(t, r.minor, kernel.BackingRead)
+	if err == nil {
+		release(t, kernel.BackingIOStats{})
+	}
+}
+
 // AcquireIO runs only after the caller has dropped inode and memory locks.
 func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.BackingIOOperation) (kernel.BackingIOCompletion, error) {
+	if op == kernel.BackingRead && ctx.Value(memmap.UserCopyIOKey{}) != nil {
+		return func(ctx context.Context, transfer kernel.BackingIOStats) {
+			if transfer.ReadBytes == 0 {
+				return
+			}
+			r := ioRequest{group: ic, minor: minor}
+			ic.scheduler.mu.Lock()
+			r.chargeLocked(transfer)
+			ic.scheduler.mu.Unlock()
+			if t := kernel.TaskFromContext(ctx); t != nil {
+				t.RegisterWork(&userCopyRead{group: ic, minor: minor})
+			}
+		}, nil
+	}
 	s := ic.scheduler
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -315,16 +343,7 @@ func nextIOTime(now, last time.Time, bytes, ops, bps, iops uint64) time.Time {
 	return now.Add(cost)
 }
 
-func (r *ioRequest) complete(ctx context.Context, transfer kernel.BackingIOStats) {
-	s := r.group.scheduler
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	d := s.devices[r.minor]
-	d.busy--
-	d.notify()
-	if transfer.ReadBytes == 0 && transfer.WriteBytes == 0 {
-		return
-	}
+func (r *ioRequest) chargeLocked(transfer kernel.BackingIOStats) time.Time {
 	now := time.Now()
 	var deadline time.Time
 	for g := r.group; g != nil; g = g.parent {
@@ -353,6 +372,20 @@ func (r *ioRequest) complete(ctx context.Context, transfer kernel.BackingIOStats
 			deadline = state.nextWrite
 		}
 	}
+	return deadline
+}
+
+func (r *ioRequest) complete(ctx context.Context, transfer kernel.BackingIOStats) {
+	s := r.group.scheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.devices[r.minor]
+	d.busy--
+	d.notify()
+	if transfer.ReadBytes == 0 && transfer.WriteBytes == 0 {
+		return
+	}
+	deadline := r.chargeLocked(transfer)
 	// Charge completed bytes, not the size requested by the guest. The
 	// issuing goroutine pays the debt even for the final accepted AIO.
 	for deadline.After(time.Now()) && !r.draining() {

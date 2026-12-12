@@ -606,7 +606,7 @@ func (mm *MemoryManager) handleASIOFault(ctx context.Context, addr hostarch.Addr
 	mm.mappingMu.RUnlock()
 	if wait, ok := err.(memmap.BackingIOWait); ok {
 		mm.activeMu.Unlock()
-		return memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+		return memmap.RetryBackingIO(context.WithValue(ctx, memmap.UserCopyIOKey{}, true), wait, func(ctx context.Context) error {
 			return mm.handleASIOFault(ctx, addr, ioar, at)
 		})
 	}
@@ -680,7 +680,7 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	if wait, ok := perr.(memmap.BackingIOWait); ok {
 		mm.activeMu.Unlock()
 		var n int64
-		err := memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+		err := memmap.RetryBackingIO(context.WithValue(ctx, memmap.UserCopyIOKey{}, true), wait, func(ctx context.Context) error {
 			var err error
 			n, err = mm.withInternalMappings(ctx, original, at, ignorePermissions, f)
 			return err
@@ -773,7 +773,7 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	if wait, ok := perr.(memmap.BackingIOWait); ok {
 		mm.activeMu.Unlock()
 		var n int64
-		err := memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+		err := memmap.RetryBackingIO(context.WithValue(ctx, memmap.UserCopyIOKey{}, true), wait, func(ctx context.Context) error {
 			var err error
 			n, err = mm.withVecInternalMappings(ctx, ars, at, ignorePermissions, f)
 			return err
