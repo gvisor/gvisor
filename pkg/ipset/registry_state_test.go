@@ -60,6 +60,56 @@ func TestRegistryRestoreRetainsRemainingLifetime(t *testing.T) {
 	}
 }
 
+func TestRestoreDumpAfterSlotReuse(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, nil)
+	if got := uadt(r, "s", AdtAdd, netElem("192.0.2.0", 30), 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	d, err := r.NewDump("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, _, ok, err := d.Next(); err != nil || !ok {
+		t.Fatalf("start dump: ok=%t err=%v", ok, err)
+	}
+	c := d.Cursor()
+	if e, ok := c.Peek(); !ok || e.IP != ip4("192.0.2.0") {
+		t.Fatalf("first element = %v, %t", e.IP, ok)
+	}
+	c.Advance()
+	if e, ok := c.Peek(); !ok || e.IP != ip4("192.0.2.1") {
+		t.Fatalf("second element = %v, %t", e.IP, ok)
+	}
+	if got := uadt(r, "s", AdtDel, hostElem("192.0.2.1"), 0); got != 0 {
+		t.Fatalf("delete pending element = %d", got)
+	}
+	if got := uadt(r, "s", AdtAdd, hostElem("192.0.2.4"), 0); got != 0 {
+		t.Fatalf("add replacement = %d", got)
+	}
+
+	var image bytes.Buffer
+	if _, err := state.Save(t.Context(), &image, &d); err != nil {
+		t.Fatal(err)
+	}
+	var restored *Dump
+	if _, err := state.Load(t.Context(), &image, &restored); err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	c = restored.Cursor()
+	for _, want := range []string{"192.0.2.2", "192.0.2.3"} {
+		if e, ok := c.Peek(); !ok || e.IP != ip4(want) {
+			t.Fatalf("restored dump returned %v, %t; want %s", e.IP, ok, want)
+		}
+		c.Advance()
+	}
+	if e, ok := c.Peek(); ok {
+		t.Fatalf("restored dump returned replacement %v", e.IP)
+	}
+}
+
 func TestNamedDumpRejectsReusedSlot(t *testing.T) {
 	reg := NewRegistry(1, nil)
 	create(t, reg, "original", "hash:ip", FamilyIPv4, nil)
