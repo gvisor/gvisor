@@ -21,8 +21,6 @@ import (
 	"math"
 )
 
-const maxInspectionDepth = 256
-
 type InspectionDecoder struct {
 	r           Reader
 	OnReference func(Uint)
@@ -42,7 +40,7 @@ func (d *InspectionDecoder) Load() (obj Object, err error) {
 			err = fmt.Errorf("invalid wire object: %v", v)
 		}
 	}()
-	return d.payload(loadUint(&d.r), maxInspectionDepth), nil
+	return d.payload(), nil
 }
 
 var errInspectionDepth = errors.New("wire nesting exceeds inspection limit")
@@ -55,10 +53,88 @@ func (d *InspectionDecoder) repeatedTag() Uint {
 	return tag
 }
 
-func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
-	if depth == 0 {
-		panic(errInspectionDepth)
+type inspectionFrame struct {
+	container Object
+	remaining Uint
+	key, elem Uint
+}
+
+func (f *inspectionFrame) next(d *InspectionDecoder) (*Object, Uint) {
+	switch x := f.container.(type) {
+	case *Array:
+		if len(x.Contents) == 0 {
+			f.elem = d.repeatedTag()
+		}
+		f.remaining--
+		x.Contents = append(x.Contents, nil)
+		return &x.Contents[len(x.Contents)-1], f.elem
+	case *Map:
+		if len(x.Keys) == len(x.Values) {
+			if len(x.Keys) == 0 {
+				f.key = d.repeatedTag()
+			}
+			x.Keys = append(x.Keys, nil)
+			return &x.Keys[len(x.Keys)-1], f.key
+		}
+		if len(x.Values) == 0 {
+			f.elem = d.repeatedTag()
+		}
+		f.remaining--
+		x.Values = append(x.Values, nil)
+		return &x.Values[len(x.Values)-1], f.elem
+	default:
+		fields := x.(*multipleObjects)
+		f.remaining--
+		*fields = append(*fields, nil)
+		return &(*fields)[len(*fields)-1], loadUint(&d.r)
 	}
+}
+
+func (d *InspectionDecoder) payload() Object {
+	r := &d.r
+	var root Object
+	dst, tag := &root, loadUint(r)
+	var stack []inspectionFrame
+	for {
+		switch tag {
+		case typeArray, typeMap, typeMultipleObjects:
+			count := loadUint(r)
+			switch tag {
+			case typeArray:
+				*dst = &Array{}
+			case typeMap:
+				*dst = &Map{}
+			case typeMultipleObjects:
+				*dst = new(multipleObjects)
+			}
+			if count != 0 {
+				stack = append(stack, inspectionFrame{container: *dst, remaining: count})
+			}
+		case typeStruct:
+			s := &Struct{TypeID: TypeID(loadUint(r))}
+			*dst = s
+			dst, tag = &s.fields, loadUint(r)
+			continue
+		case typeInterface:
+			v := &Interface{Type: r.inspectType()}
+			*dst = v
+			dst, tag = &v.Value, loadUint(r)
+			continue
+		default:
+			*dst = d.leaf(tag)
+		}
+		if len(stack) == 0 {
+			return root
+		}
+		top := len(stack) - 1
+		dst, tag = stack[top].next(d)
+		if stack[top].remaining == 0 {
+			stack = stack[:top]
+		}
+	}
+}
+
+func (d *InspectionDecoder) leaf(tag Uint) Object {
 	r := &d.r
 	switch tag {
 	case typeString:
@@ -71,54 +147,15 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 			t.Fields = append(t.Fields, r.inspectString(loadUint(r)))
 		}
 		return t
-	case typeArray:
-		a := &Array{}
-		count := loadUint(r)
-		if count == 0 {
-			return a
-		}
-		elem := d.repeatedTag()
-		for range count {
-			a.Contents = append(a.Contents, d.payload(elem, depth-1))
-		}
-		return a
-	case typeMap:
-		m := &Map{}
-		count := loadUint(r)
-		if count == 0 {
-			return m
-		}
-		key := d.repeatedTag()
-		m.Keys = append(m.Keys, d.payload(key, depth-1))
-		value := d.repeatedTag()
-		m.Values = append(m.Values, d.payload(value, depth-1))
-		for i := Uint(1); i < count; i++ {
-			m.Keys = append(m.Keys, d.payload(key, depth-1))
-			m.Values = append(m.Values, d.payload(value, depth-1))
-		}
-		return m
-	case typeMultipleObjects:
-		count := loadUint(r)
-		var fields multipleObjects
-		for range count {
-			fields = append(fields, d.payload(loadUint(r), depth-1))
-		}
-		return &fields
-	case typeStruct:
-		id := TypeID(loadUint(r))
-		return &Struct{TypeID: id, fields: d.payload(loadUint(r), depth-1)}
-	case typeInterface:
-		typ := loadType(r, depth)
-		return &Interface{Type: typ, Value: d.payload(loadUint(r), depth-1)}
 	case typeRef:
-		ref := d.reference(depth)
+		ref := d.reference()
 		return &ref
 	case typeSlice:
 		length, capacity := loadUint(r), loadUint(r)
 		if length > capacity || capacity > math.MaxInt {
 			panic(fmt.Errorf("invalid slice length %d for capacity %d", length, capacity))
 		}
-		ref := d.reference(depth)
+		ref := d.reference()
 		if capacity != 0 && ref.Root == 0 {
 			panic(fmt.Errorf("nil backing reference for slice with capacity %d", capacity))
 		}
@@ -128,7 +165,49 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 	}
 }
 
-func (d *InspectionDecoder) reference(depth int) Ref {
+func (r *Reader) inspectType() TypeSpec {
+	var root TypeSpec
+	dst := &root
+	var pending []*TypeSpec
+	for {
+		switch tag := loadUint(r); tag {
+		case typeSpecTypeID:
+			*dst = TypeID(loadUint(r))
+		case typeSpecPointer:
+			p := &TypeSpecPointer{}
+			*dst = p
+			dst = &p.Type
+			continue
+		case typeSpecSlice:
+			s := &TypeSpecSlice{}
+			*dst = s
+			dst = &s.Type
+			continue
+		case typeSpecArray:
+			a := &TypeSpecArray{Count: loadUint(r)}
+			*dst = a
+			dst = &a.Type
+			continue
+		case typeSpecMap:
+			m := &TypeSpecMap{}
+			*dst = m
+			pending = append(pending, &m.Value)
+			dst = &m.Key
+			continue
+		case typeSpecNil:
+			*dst = TypeSpecNil{}
+		default:
+			panic(fmt.Errorf("unknown header: %d", tag))
+		}
+		if len(pending) == 0 {
+			return root
+		}
+		dst = pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+	}
+}
+
+func (d *InspectionDecoder) reference() Ref {
 	r := &d.r
 	ref := Ref{Root: loadUint(r)}
 	if ref.Root != 0 && d.OnReference != nil {
@@ -147,7 +226,7 @@ func (d *InspectionDecoder) reference(depth int) Ref {
 			ref.Dots = append(ref.Dots, &name)
 		}
 	}
-	ref.Type = loadType(r, depth)
+	ref.Type = r.inspectType()
 	return ref
 }
 

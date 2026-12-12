@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -159,6 +160,106 @@ func TestPrintGraphsReadsTruncatedPayloadIncrementally(t *testing.T) {
 				t.Errorf("requested a %d-byte buffer for a truncated payload", r.largest)
 			}
 		})
+	}
+}
+
+func TestPrintGraphsDeepWireArray(t *testing.T) {
+	const depth = 257
+	typ := reflect.TypeFor[uint8]()
+	for range depth {
+		typ = reflect.ArrayOf(1, typ)
+	}
+	root := reflect.New(typ)
+	leaf := root.Elem()
+	for range depth {
+		leaf = leaf.Index(0)
+	}
+	leaf.SetUint(42)
+	defer state.EnableGraphEngine(state.GraphEngineEnabled())
+	state.EnableGraphEngine(false)
+	var stream bytes.Buffer
+	if _, err := state.Save(t.Context(), &stream, root.Interface()); err != nil {
+		t.Fatal(err)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := PrintGraphs(io.Discard, bytes.NewReader(stream.Bytes()), 1, false)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("inspecting %d explicit array levels: %v", depth, err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 256<<10 {
+		t.Fatalf("allocated %d bytes inspecting %d array levels, want at most 256 KiB", got, depth)
+	}
+	var out, want strings.Builder
+	if err := PrintGraphs(&out, &stream, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	tabs := strings.Repeat("\t", depth)
+	want.WriteString("g0r1 = ")
+	for i := range depth {
+		want.WriteString("[\n")
+		want.WriteString(tabs[:i+1])
+	}
+	want.WriteString("42")
+	for i := depth - 1; i >= 0; i-- {
+		want.WriteString(",\n")
+		want.WriteString(tabs[:i])
+		want.WriteString("]")
+	}
+	want.WriteString("\n")
+	if out.String() != want.String() {
+		t.Errorf("expected 42 nested in %d single-element arrays, got %q", depth, out.String())
+	}
+}
+
+func TestPrintGraphsDeepWireType(t *testing.T) {
+	const depth = 512
+	var key wire.TypeSpec = wire.TypeID(1)
+	for range depth {
+		key = &wire.TypeSpecPointer{Type: key}
+	}
+	var stream bytes.Buffer
+	w := wire.Writer{Writer: &stream}
+	if err := state.WriteHeader(&w, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	wire.Save(&w, &wire.Type{Name: "uint8"})
+	wire.Save(&w, wire.Uint(1))
+	wire.Save(&w, &wire.Interface{
+		Type:  &wire.TypeSpecMap{Key: key, Value: &wire.TypeSpecSlice{Type: wire.TypeID(1)}},
+		Value: &wire.Ref{},
+	})
+	var out strings.Builder
+	if err := PrintGraphs(&out, &stream, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	want := "(map[" + strings.Repeat("(*", depth) + "g0t1=uint8" + strings.Repeat(")", depth) + "]([]g0t1=uint8))"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("missing map type %q in %q", want, out.String())
+	}
+}
+
+func TestPrintGraphsNestedWireZeros(t *testing.T) {
+	empty, text := wire.String(""), wire.String("x")
+	var stream bytes.Buffer
+	w := wire.Writer{Writer: &stream}
+	if err := state.WriteHeader(&w, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	wire.Save(&w, wire.Uint(1))
+	wire.Save(&w, &wire.Array{Contents: []wire.Object{
+		&wire.Array{Contents: []wire.Object{&empty, &text}},
+		&wire.Array{Contents: []wire.Object{&empty, &empty}},
+	}})
+	var out strings.Builder
+	if err := PrintGraphs(&out, &stream, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	const want = "g0r1 = [\n\t[\n\t\t\"\",\n\t\t\"x\",\n\t],\n\t... (1 zeros),\n]\n"
+	if out.String() != want {
+		t.Errorf("PrintGraphs = %q, want %q", out.String(), want)
 	}
 }
 
