@@ -808,6 +808,17 @@ func (vfs *VirtualFilesystem) SetStatAt(ctx context.Context, creds *auth.Credent
 	}
 }
 
+type inodeStatProvider interface {
+	StatInode(context.Context, *Dentry, StatOptions) (linux.Statx, bool)
+}
+
+func (vd VirtualDentry) inodeStat(ctx context.Context, opts StatOptions) (linux.Statx, bool) {
+	if fs, ok := vd.mount.fs.impl.(inodeStatProvider); ok {
+		return fs.StatInode(ctx, vd.dentry, opts)
+	}
+	return linux.Statx{}, false
+}
+
 // StatAt returns metadata for the file at the given path.
 func (vfs *VirtualFilesystem) StatAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *StatOptions) (linux.Statx, error) {
 	if pop.scoped() {

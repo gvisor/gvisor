@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/semaphore"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // IPCNamespace represents an IPC namespace.
@@ -48,17 +49,20 @@ type IPCNamespace struct {
 	// Unlike SysV utilities, mq.Registry is not map-based, but is backed by
 	// a virtual filesystem.
 	posixQueues *mq.Registry
+
+	sysctls *IPCSysctls
 }
 
 // NewIPCNamespace creates a new IPC namespace.
 func NewIPCNamespace(userNS *auth.UserNamespace) *IPCNamespace {
-	ns := &IPCNamespace{
+	shms := shm.NewRegistry(userNS)
+	return &IPCNamespace{
 		userNS:     userNS,
 		queues:     msgqueue.NewRegistry(userNS),
 		semaphores: semaphore.NewRegistry(userNS),
-		shms:       shm.NewRegistry(userNS),
+		shms:       shms,
+		sysctls:    &IPCSysctls{shms: shms, userNS: userNS},
 	}
-	return ns
 }
 
 // Type implements nsfs.Namespace.Type.
@@ -68,6 +72,15 @@ func (i *IPCNamespace) Type() string {
 
 // Destroy implements nsfs.Namespace.Destroy.
 func (i *IPCNamespace) Destroy(ctx context.Context) {
+	i.sysctls.mu.Lock()
+	i.sysctls.shms = nil
+	i.sysctls.userNS = nil
+	entries := i.sysctls.entries
+	i.sysctls.entries = nil
+	i.sysctls.mu.Unlock()
+	for entry := range entries {
+		entry.Invalidate(ctx)
+	}
 	i.shms.Release(ctx)
 	if i.posixQueues != nil {
 		i.posixQueues.Destroy(ctx)
@@ -131,6 +144,11 @@ func (i *IPCNamespace) IncRef() {
 	i.inode.IncRef()
 }
 
+// Sysctls returns the state controlled by the namespace's sysctls.
+func (i *IPCNamespace) Sysctls() *IPCSysctls {
+	return i.sysctls
+}
+
 // DecRef decrements the namespace's refcount.
 func (i *IPCNamespace) DecRef(ctx context.Context) {
 	i.inode.DecRef(ctx)
@@ -152,4 +170,71 @@ func (t *Task) GetIPCNamespace() *IPCNamespace {
 		t.ipcns.IncRef()
 	}
 	return t.ipcns
+}
+
+// IPCSysctlEntry is invalidated when its IPC namespace is destroyed.
+type IPCSysctlEntry interface {
+	Invalidate(context.Context)
+}
+
+// IPCSysctls refers to the state controlled by the sysctls of an IPC
+// namespace until the namespace is destroyed. It does not keep the
+// namespace's objects reachable after that.
+//
+// +stateify savable
+type IPCSysctls struct {
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	shms *shm.Registry
+
+	// +checklocks:mu
+	userNS *auth.UserNamespace
+
+	// +checklocks:mu
+	entries map[IPCSysctlEntry]struct{}
+}
+
+// Register records a sysctl entry while the caller holds a namespace reference.
+func (s *IPCSysctls) Register(entry IPCSysctlEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[IPCSysctlEntry]struct{})
+	}
+	s.entries[entry] = struct{}{}
+}
+
+// Unregister removes an entry that no longer needs invalidation.
+func (s *IPCSysctls) Unregister(entry IPCSysctlEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.entries, entry)
+}
+
+// Owner returns the current mapped root IDs, or NoID after namespace teardown.
+func (s *IPCSysctls) Owner() (auth.KUID, auth.KGID) {
+	s.mu.Lock()
+	userNS := s.userNS
+	s.mu.Unlock()
+	if userNS == nil {
+		return auth.NoID, auth.NoID
+	}
+	uid := userNS.MapToKUID(auth.RootUID)
+	if !uid.Ok() {
+		uid = auth.RootKUID
+	}
+	gid := userNS.MapToKGID(auth.RootGID)
+	if !gid.Ok() {
+		gid = auth.RootKGID
+	}
+	return uid, gid
+}
+
+// ShmRegistry returns the shm segment registry of the namespace, or nil if the
+// namespace has been destroyed.
+func (s *IPCSysctls) ShmRegistry() *shm.Registry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shms
 }

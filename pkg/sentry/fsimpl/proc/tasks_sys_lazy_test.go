@@ -66,6 +66,29 @@ func TestSysDirPopulatedOnDemand(t *testing.T) {
 	}
 }
 
+func TestSysDirUnscopedLookupPreservesLaziness(t *testing.T) {
+	s := setupWithDataAndStack(t, &InternalData{}, inet.NewTestStack())
+	defer s.Destroy()
+
+	for _, tc := range []struct{ dir, name string }{
+		{"/proc/sys/kernel", "hostname"},
+		{"/proc/sys/net/core", "somaxconn"},
+		{"/proc/sys/net/ipv4", "shmall"},
+	} {
+		d := sysDirAt(t, s, tc.dir)
+		scope, err := d.ChildScope(s.Ctx, tc.name)
+		if scope != nil {
+			scope.DecRef(s.Ctx)
+		}
+		if scope != nil || err != nil {
+			t.Errorf("ChildScope(%s/%s) = (%v, %v), want (nil, nil)", tc.dir, tc.name, scope, err)
+		}
+		if d.populated.Load() {
+			t.Errorf("checking the cache key for %s/%s populated the directory", tc.dir, tc.name)
+		}
+	}
+}
+
 func TestSysDirRmdir(t *testing.T) {
 	s := setupWithDataAndStack(t, &InternalData{}, inet.NewTestStack())
 	defer s.Destroy()

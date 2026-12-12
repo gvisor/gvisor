@@ -289,7 +289,7 @@ func (fd *FileDescription) SetStatusFlags(ctx context.Context, creds *auth.Crede
 	// sense. However, the check as actually implemented seems to be "O_APPEND
 	// cannot be changed if the file is marked as append-only".
 	if (flags^oldFlags)&linux.O_APPEND != 0 {
-		stat, err := fd.Stat(ctx, StatOptions{
+		stat, err := fd.StatInode(ctx, StatOptions{
 			// There is no mask bit for stx_attributes.
 			Mask: 0,
 			// Linux just reads inode::i_flags directly.
@@ -303,7 +303,7 @@ func (fd *FileDescription) SetStatusFlags(ctx context.Context, creds *auth.Crede
 		}
 	}
 	if (flags&linux.O_NOATIME != 0) && (oldFlags&linux.O_NOATIME == 0) {
-		stat, err := fd.Stat(ctx, StatOptions{
+		stat, err := fd.StatInode(ctx, StatOptions{
 			Mask: linux.STATX_UID,
 			// Linux's inode_owner_or_capable() just reads inode::i_uid
 			// directly.
@@ -593,6 +593,15 @@ func (f IterDirentsCallbackFunc) Handle(dirent Dirent) error {
 // from being closed.
 func (fd *FileDescription) OnClose(ctx context.Context) error {
 	return fd.impl.OnClose(ctx)
+}
+
+// StatInode returns metadata for internal inode checks, falling back to Stat
+// when the filesystem does not provide separate inode metadata.
+func (fd *FileDescription) StatInode(ctx context.Context, opts StatOptions) (linux.Statx, error) {
+	if stat, ok := fd.vd.inodeStat(ctx, opts); ok {
+		return stat, nil
+	}
+	return fd.Stat(ctx, opts)
 }
 
 // Stat returns metadata for the file represented by fd.
@@ -1016,7 +1025,7 @@ func (fd *FileDescription) ComputeLockRange(ctx context.Context, start uint64, l
 		}
 		off = curOff
 	case linux.SEEK_END:
-		stat, err := fd.Stat(ctx, StatOptions{Mask: linux.STATX_SIZE})
+		stat, err := fd.StatInode(ctx, StatOptions{Mask: linux.STATX_SIZE})
 		if err != nil {
 			return lock.LockRange{}, err
 		}

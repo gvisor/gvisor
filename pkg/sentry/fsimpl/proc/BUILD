@@ -29,6 +29,17 @@ go_template_instance(
 )
 
 go_template_instance(
+    name = "shm_limit_entry_refs",
+    out = "shm_limit_entry_refs.go",
+    package = "proc",
+    prefix = "shmLimitEntry",
+    template = "//pkg/refs:refs_template",
+    types = {
+        "T": "shmLimitEntry",
+    },
+)
+
+go_template_instance(
     name = "subtasks_inode_refs",
     out = "subtasks_inode_refs.go",
     package = "proc",
@@ -79,6 +90,7 @@ go_library(
         "keys.go",
         "nvproxy.go",
         "save_restore.go",
+        "shm_limit_entry_refs.go",
         "subtasks.go",
         "subtasks_inode_refs.go",
         "task.go",
@@ -144,19 +156,29 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/context",
+        "//pkg/errors",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
+        "//pkg/hostarch",
+        "//pkg/sentry/arch",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/fsimpl/kernfs",
+        "//pkg/sentry/fsimpl/lock",
+        "//pkg/sentry/fsimpl/nsfs",
         "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/inet",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/ipc",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/syscalls/linux",
         "//pkg/sentry/vfs",
         "//pkg/tcpip",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

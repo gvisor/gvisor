@@ -151,12 +151,7 @@ func (vfs *VirtualFilesystem) openOPathFD(ctx context.Context, creds *auth.Crede
 	defer vd.DecRef(ctx)
 
 	if flags&linux.O_DIRECTORY != 0 {
-		stat, err := vfs.StatAt(ctx, creds, &PathOperation{
-			Root:  vd,
-			Start: vd,
-		}, &StatOptions{
-			Mask: linux.STATX_MODE,
-		})
+		stat, err := vfs.statMountInode(ctx, creds, vd, StatOptions{Mask: linux.STATX_MODE})
 		if err != nil {
 			return nil, err
 		}

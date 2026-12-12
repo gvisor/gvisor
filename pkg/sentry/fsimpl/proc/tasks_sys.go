@@ -17,7 +17,9 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
+	"strconv"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -26,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -37,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // +stateify savable
@@ -118,10 +122,47 @@ func (d *lazySysDir) populate(ctx context.Context) {
 	d.populated.Store(true)
 }
 
+// ChildScope returns a referenced IPC namespace inode for shared memory limits.
+func (d *lazySysDir) ChildScope(ctx context.Context, name string) (kernfs.ChildScope, error) {
+	if d.path != "kernel" || (name != "shmall" && name != "shmmax" && name != "shmmni") {
+		return nil, nil
+	}
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return nil, linuxerr.ENOENT
+	}
+	return ns.GetInode(), nil
+}
+
+// LookupScoped looks up a shared memory limit in the namespace used for the dentry key.
+func (d *lazySysDir) LookupScoped(ctx context.Context, name string, scope kernfs.ChildScope) (kernfs.Inode, error) {
+	d.populate(ctx)
+	inode, err := d.StaticDirectory.Lookup(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer inode.DecRef(ctx)
+	ns := scope.(*nsfs.Inode).Namespace().(*kernel.IPCNamespace)
+	return inode.(*shmLimitEntry).lookup(ctx, ns), nil
+}
+
 // Lookup implements kernfs.Inode.Lookup.
 func (d *lazySysDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
 	d.populate(ctx)
-	return d.StaticDirectory.Lookup(ctx, name)
+	inode, err := d.StaticDirectory.Lookup(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if e, ok := inode.(*shmLimitEntry); ok {
+		defer e.DecRef(ctx)
+		ns := kernel.IPCNamespaceFromContext(ctx)
+		if ns == nil {
+			return nil, linuxerr.ENOENT
+		}
+		defer ns.DecRef(ctx)
+		return e.lookup(ctx, ns), nil
+	}
+	return inode, nil
 }
 
 // Open implements kernfs.Inode.Open.
@@ -214,9 +255,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"pid_max":            fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", kernel.TasksLimit))),
 			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
 			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
-			"shmall":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMALL)),
-			"shmmax":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMMAX)),
-			"shmmni":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMMNI)),
+			"shmall":             fs.newShmLimitEntry(ctx, root, "shmall"),
+			"shmmax":             fs.newShmLimitEntry(ctx, root, "shmmax"),
+			"shmmni":             fs.newShmLimitEntry(ctx, root, "shmmni"),
 			"msgmni":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNI)),
 			"msgmax":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMAX)),
 			"msgmnb":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNB)),
@@ -346,6 +387,347 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	}
 	panic(fmt.Sprintf("unknown /proc/sys directory %q", path))
+}
+
+func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentials, name string) kernfs.Inode {
+	e := &shmLimitEntry{fs: fs, name: name}
+	e.InitRefs()
+	e.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+	return e
+}
+
+// +stateify savable
+type shmLimitEntry struct {
+	kernfs.DynamicBytesFile
+	shmLimitEntryRefs
+	fs   *filesystem
+	name string
+
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	files map[*kernel.IPCSysctls]*shmLimitFile
+}
+
+// DecRef implements kernfs.Inode.DecRef.
+//
+// +checklocksexclude:e.mu
+func (e *shmLimitEntry) DecRef(context.Context) {
+	e.shmLimitEntryRefs.DecRef(func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for sysctls, f := range e.files {
+			sysctls.Unregister(f)
+		}
+		e.files = nil
+	})
+}
+
+func (e *shmLimitEntry) lookup(ctx context.Context, ns *kernel.IPCNamespace) *shmLimitFile {
+	sysctls := ns.Sysctls()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if f, ok := e.files[sysctls]; ok {
+		return f
+	}
+	uid, gid := sysctls.Owner()
+	f := &shmLimitFile{entry: e, sysctls: sysctls}
+	f.InitWithIDs(ctx, uid, gid, e.DevMajor(), e.DevMinor(), e.fs.NextIno(), nil, 0644)
+	if e.files == nil {
+		e.files = make(map[*kernel.IPCSysctls]*shmLimitFile)
+	}
+	e.files[sysctls] = f
+	sysctls.Register(f)
+	return f
+}
+
+// Stat implements kernfs.Inode.Stat. It reports the inode of the IPC
+// namespace of ctx, so that getdents(2) and stat(2) agree on its number, as
+// in Linux's fs/proc/proc_sysctl.c:proc_sys_fill_cache().
+func (e *shmLimitEntry) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return linux.Statx{}, linuxerr.ENOENT
+	}
+	defer ns.DecRef(ctx)
+	return e.lookup(ctx, ns).Stat(ctx, fs, opts)
+}
+
+// +stateify savable
+type shmLimitFile struct {
+	kernfs.DynamicBytesFile
+	entry   *shmLimitEntry
+	sysctls *kernel.IPCSysctls
+}
+
+// Invalidate implements kernel.IPCSysctlEntry.Invalidate.
+//
+// +checklocksexclude:f.entry.mu
+func (f *shmLimitFile) Invalidate(context.Context) {
+	f.entry.mu.Lock()
+	delete(f.entry.files, f.sysctls)
+	f.entry.mu.Unlock()
+}
+
+// RegisterDentry implements kernfs.Inode.RegisterDentry.
+func (f *shmLimitFile) RegisterDentry(d *kernfs.Dentry) {
+	f.sysctls.Register(d)
+}
+
+// UnregisterDentry implements kernfs.Inode.UnregisterDentry.
+func (f *shmLimitFile) UnregisterDentry(d *kernfs.Dentry) {
+	f.sysctls.Unregister(d)
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() {
+		return linuxerr.EACCES
+	}
+	uid, _ := f.sysctls.Owner()
+	if !uid.Ok() {
+		return linuxerr.ENOENT
+	}
+	if ats.MayWrite() && creds.EffectiveKUID != uid {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
+// StatInode provides internal inode metadata independently of proc_sys_getattr.
+func (fs *filesystem) StatInode(ctx context.Context, d *vfs.Dentry, opts vfs.StatOptions) (linux.Statx, bool) {
+	f, ok := d.Impl().(*kernfs.Dentry).Inode().(*shmLimitFile)
+	if !ok {
+		return linux.Statx{}, false
+	}
+	stat, err := f.inodeStat(ctx, fs.VFSFilesystem(), opts)
+	return stat, err == nil
+}
+
+func (f *shmLimitFile) inodeStat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
+	stat, err := f.InodeAttrs.Stat(ctx, fs, opts)
+	stat.Mask |= linux.STATX_SIZE
+	return stat, err
+}
+
+// Stat implements kernfs.Inode.Stat.
+func (f *shmLimitFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
+	if f.sysctls.ShmRegistry() == nil {
+		return linux.Statx{}, linuxerr.ENOENT
+	}
+	return f.inodeStat(ctx, fs, opts)
+}
+
+// Open implements kernfs.Inode.Open.
+func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if f.sysctls.ShmRegistry() == nil {
+		return nil, linuxerr.ENOENT
+	}
+	fd := &shmLimitFD{file: f}
+	fd.LockFD.Init(f.Locks())
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{DenySpliceIn: true}); err != nil {
+		return nil, err
+	}
+	return &fd.vfsfd, nil
+}
+
+func (f *shmLimitFile) limit() (*atomicbitops.Uint64, uint64, error) {
+	r := f.sysctls.ShmRegistry()
+	if r == nil {
+		return nil, 0, linuxerr.ENOENT
+	}
+	switch f.entry.name {
+	case "shmmax":
+		return &r.MaxSegmentBytes, math.MaxUint64, nil
+	case "shmall":
+		return &r.MaxPages, math.MaxUint64, nil
+	case "shmmni":
+		return &r.MaxSegments, 32768, nil
+	}
+	panic("unexpected shared memory control " + f.entry.name)
+}
+
+// +stateify savable
+type shmLimitFD struct {
+	vfs.FileDescriptionDefaultImpl
+	vfs.LockFD
+	vfsfd vfs.FileDescription
+	file  *shmLimitFile
+	mu    sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	offset int64
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (*shmLimitFD) Release(context.Context) {}
+
+// Stat implements vfs.FileDescriptionImpl.Stat.
+func (fd *shmLimitFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
+	return fd.file.Stat(ctx, fd.vfsfd.Mount().Filesystem(), opts)
+}
+
+// SetStat implements vfs.FileDescriptionImpl.SetStat.
+func (*shmLimitFD) SetStat(context.Context, vfs.SetStatOptions) error {
+	return linuxerr.EPERM
+}
+
+// Seek implements vfs.FileDescriptionImpl.Seek.
+//
+// +checklocksexclude:fd.mu
+func (fd *shmLimitFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	switch whence {
+	case linux.SEEK_SET, linux.SEEK_END:
+	case linux.SEEK_CUR:
+		offset += fd.offset
+	case linux.SEEK_DATA, linux.SEEK_HOLE:
+		if offset >= 0 {
+			return 0, linuxerr.ENXIO
+		}
+		if whence == linux.SEEK_HOLE {
+			offset = 0
+		}
+	default:
+		return 0, linuxerr.EINVAL
+	}
+	if offset < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	fd.offset = offset
+	return offset, nil
+}
+
+// Read implements vfs.FileDescriptionImpl.Read.
+//
+// +checklocksexclude:fd.mu
+func (fd *shmLimitFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, err := fd.PRead(ctx, dst, fd.offset, opts)
+	fd.offset += n
+	return n, err
+}
+
+func checkShmLimitIO(flags uint32, offset, count int64) error {
+	const appendFlags = linux.RWF_APPEND | linux.RWF_NOAPPEND
+	const unsupported = linux.RWF_NOWAIT | linux.RWF_ATOMIC
+	if flags&^(linux.RWF_VALID|appendFlags|unsupported) != 0 {
+		return linuxerr.EOPNOTSUPP
+	}
+	if flags&appendFlags == appendFlags {
+		return linuxerr.EINVAL
+	}
+	if flags&unsupported != 0 {
+		return linuxerr.EOPNOTSUPP
+	}
+	if offset < 0 || count > math.MaxInt64-offset {
+		return linuxerr.EINVAL
+	}
+	return nil
+}
+
+// PRead implements vfs.FileDescriptionImpl.PRead.
+func (fd *shmLimitFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	if err := checkShmLimitIO(opts.Flags, offset, dst.NumBytes()); err != nil {
+		return 0, err
+	}
+	limit, _, err := fd.file.limit()
+	if err != nil {
+		return 0, err
+	}
+	if offset != 0 {
+		return 0, io.EOF
+	}
+	var buf [21]byte
+	value := strconv.AppendUint(buf[:0], limit.Load(), 10)
+	n, err := dst.CopyOut(ctx, append(value, '\n'))
+	if err != nil {
+		return 0, err
+	}
+	return int64(n), nil
+}
+
+// Write implements vfs.FileDescriptionImpl.Write.
+//
+// +checklocksexclude:fd.mu
+func (fd *shmLimitFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, err := fd.PWrite(ctx, src, fd.offset, opts)
+	fd.offset += n
+	return n, err
+}
+
+// PWrite implements vfs.FileDescriptionImpl.PWrite.
+func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
+	if err := checkShmLimitIO(opts.Flags, offset, src.NumBytes()); err != nil {
+		return 0, err
+	}
+	if err := fd.file.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), vfs.MayWrite); err != nil {
+		if err == linuxerr.EACCES {
+			return 0, linuxerr.EPERM
+		}
+		return 0, err
+	}
+	limit, maxValue, err := fd.file.limit()
+	if err != nil {
+		return 0, err
+	}
+	count := src.NumBytes()
+	if count == 0 {
+		return 0, nil
+	}
+	buf := make([]byte, min(count, int64(hostarch.PageSize-1)))
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	if tail := src.DropFirst(len(buf)); tail.NumBytes() != 0 {
+		if _, err := io.Copy(io.Discard, tail.Reader(ctx)); err != nil {
+			return 0, err
+		}
+	}
+	if offset != 0 {
+		return count, nil
+	}
+
+	const spaces = " \t\n\v\f\r"
+	buf = bytes.TrimLeft(buf, spaces)
+	if i := bytes.IndexAny(buf, " \t\n"); i >= 0 {
+		count -= int64(len(bytes.TrimLeft(buf[i:], spaces)))
+		buf = buf[:i]
+	}
+	if len(buf) > 20 {
+		return 0, linuxerr.EINVAL
+	}
+	base := 10
+	if len(buf) > 1 && buf[0] == '0' {
+		base = 8
+		if buf[1] == 'x' || buf[1] == 'X' {
+			base = 16
+			buf = buf[2:]
+		}
+	}
+	value, err := strconv.ParseUint(string(buf), base, 64)
+	if err != nil || value > maxValue {
+		return 0, linuxerr.EINVAL
+	}
+	limit.Store(value)
+	return count, nil
+}
+
+// Epollable implements vfs.FileDescriptionImpl.Epollable.
+func (*shmLimitFD) Epollable() bool {
+	return true
+}
+
+// Readiness implements waiter.Waitable.Readiness.
+func (fd *shmLimitFD) Readiness(mask waiter.EventMask) waiter.EventMask {
+	if fd.file.sysctls.ShmRegistry() == nil {
+		return waiter.EventErr | waiter.EventHUp
+	}
+	return fd.FileDescriptionDefaultImpl.Readiness(mask)
 }
 
 // mmapMinAddrData implements vfs.DynamicBytesSource for

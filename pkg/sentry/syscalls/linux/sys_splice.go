@@ -482,7 +482,7 @@ const copyFileRangeBufSize = 64 << 10 // 64 KB
 // copyFileRangeStat returns the stat of fd for copy_file_range, rejecting
 // directories with EISDIR and non-regular files with EINVAL.
 func copyFileRangeStat(t *kernel.Task, fd *vfs.FileDescription) (linux.Statx, error) {
-	stat, err := fd.Stat(t, vfs.StatOptions{Mask: linux.STATX_TYPE | linux.STATX_INO | linux.STATX_SIZE})
+	stat, err := fd.StatInode(t, vfs.StatOptions{Mask: linux.STATX_TYPE | linux.STATX_INO | linux.STATX_SIZE})
 	if err != nil {
 		return stat, err
 	}

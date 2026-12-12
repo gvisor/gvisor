@@ -203,6 +203,7 @@ func (fs *Filesystem) processDeferredDecRefs(ctx context.Context) {
 		// when DecRef is called.
 		defer d.DecRef(ctx)
 	}
+	clear(fs.deferredDecRefs)
 	fs.deferredDecRefs = fs.deferredDecRefs[:0] // Keep slice memory for reuse.
 	fs.deferredDecRefsMu.Unlock()
 }
@@ -233,6 +234,12 @@ const (
 	// Dentry points to a regular file inode.
 	dflagsIsRegular
 )
+
+// +stateify savable
+type childKey struct {
+	name  string
+	scope uint64
+}
 
 // Dentry implements vfs.DentryImpl.
 //
@@ -280,9 +287,10 @@ type Dentry struct {
 	// revalidateChildLocked(), which is a very hot path, may modify children with
 	// fs.mu acquired for reading only.
 	dirMu    sync.Mutex `state:"nosave"`
-	children map[string]*Dentry
+	children map[childKey]*Dentry
 
 	inode Inode
+	scope uint64
 
 	// If deleted is non-zero, the file represented by this dentry has been
 	// deleted. deleted is accessed using atomic memory operations.
@@ -360,12 +368,13 @@ func (d *Dentry) Invalidate(ctx context.Context) {
 		return
 	}
 	parent.dirMu.Lock()
-	child := parent.children[d.name]
+	key := childKey{name: d.name, scope: d.scope}
+	child := parent.children[key]
 	if child != d {
 		parent.dirMu.Unlock()
 		return
 	}
-	delete(parent.children, d.name)
+	delete(parent.children, key)
 	parent.dirMu.Unlock()
 
 	d.fs.invalidateRemovedChildLocked(ctx, d.fs.vfsfs.VirtualFilesystem(), child)
@@ -378,15 +387,18 @@ func (d *Dentry) InvalidateChild(ctx context.Context, name string) {
 	defer d.fs.processDeferredDecRefs(ctx)
 	defer d.fs.mu.RUnlock()
 	d.dirMu.Lock()
-	child, ok := d.children[name]
-	if !ok {
-		d.dirMu.Unlock()
-		return
+	var children []*Dentry
+	for key, child := range d.children {
+		if key.name == name {
+			delete(d.children, key)
+			children = append(children, child)
+		}
 	}
-	delete(d.children, name)
 	d.dirMu.Unlock()
 
-	d.fs.invalidateRemovedChildLocked(ctx, d.fs.vfsfs.VirtualFilesystem(), child)
+	for _, child := range children {
+		d.fs.invalidateRemovedChildLocked(ctx, d.fs.vfsfs.VirtualFilesystem(), child)
+	}
 }
 
 // cacheLocked should be called after d's reference count becomes 0. The ref
@@ -499,7 +511,7 @@ func (d *Dentry) evictLocked(ctx context.Context) {
 			for _, rc := range rcs {
 				d.fs.deferDecRef(rc)
 			}
-			delete(parent.children, d.name) // +checklocksignore: d.fs.mu is held for writing per precondition.
+			delete(parent.children, childKey{name: d.name, scope: d.scope}) // +checklocksignore: d.fs.mu is held for writing per precondition.
 			parent.dirMu.Unlock()
 		}
 		d.destroy(ctx)
@@ -676,9 +688,9 @@ func (d *Dentry) insertChildLocked(name string, child *Dentry) {
 	child.parent.Store(d)
 	child.name = name // +checklocksignore: child is newly allocated and not yet published.
 	if d.children == nil {
-		d.children = make(map[string]*Dentry)
+		d.children = make(map[childKey]*Dentry)
 	}
-	d.children[name] = child
+	d.children[childKey{name: name, scope: child.scope}] = child
 }
 
 // Inode returns the dentry's inode.
