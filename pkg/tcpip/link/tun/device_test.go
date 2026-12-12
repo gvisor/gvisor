@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"io"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
@@ -192,6 +193,44 @@ func TestTransmitStatsOnRead(t *testing.T) {
 				t.Errorf("TX after read = %d packets/%d bytes/%d drops, want 1/%d/0", got.TxPackets, got.TxBytes, got.TxDropped, tc.frameSize)
 			}
 		})
+	}
+}
+
+// TestReadDuringEndpointUpdate checks that control operations do not stall queued reads.
+func TestReadDuringEndpointUpdate(t *testing.T) {
+	ctx := context.Background()
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	var d Device
+	if err := d.SetIff(ctx, s, "tun0", Flags{TUN: true, NoPacketInfo: true}); err != nil {
+		t.Fatalf("SetIff: %v", err)
+	}
+	defer d.Release(ctx)
+	if err := s.WriteRawPacket(1, header.IPv4ProtocolNumber, buffer.MakeWithData([]byte{0x45})); err != nil {
+		t.Fatalf("WriteRawPacket: %v", err)
+	}
+
+	d.mu.RLock()
+	ep := d.endpoint
+	d.mu.RUnlock()
+	var dst bytes.Buffer
+	var n int64
+	var err error
+	done := make(chan struct{})
+	ep.mu.Lock()
+	go func() {
+		n, err = d.ReadToWriter(&dst, 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("read stalled while the endpoint mutex was held")
+	}
+	ep.mu.Unlock()
+	<-done
+	if n != 1 || err != nil || !bytes.Equal(dst.Bytes(), []byte{0x45}) {
+		t.Errorf("read = (%d, %v, %x), want (1, nil, 45)", n, err, dst.Bytes())
 	}
 }
 

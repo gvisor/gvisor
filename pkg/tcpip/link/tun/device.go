@@ -19,6 +19,7 @@ import (
 	"io"
 	"math"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -347,26 +348,18 @@ func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
 }
 
 // +checklocksexclude:d.mu
-// +checklocksexclude:d.endpoint.mu
 func (d *Device) readFrame(count int64) (outboundFrame, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
-	if endpoint == nil {
-		return outboundFrame{}, linuxerr.EBADFD
-	}
-	endpoint.mu.Lock()
-	if endpoint.closed {
-		endpoint.mu.Unlock()
+	if endpoint == nil || endpoint.closed.Load() {
 		return outboundFrame{}, linuxerr.EBADFD
 	}
 	if count == 0 {
-		endpoint.mu.Unlock()
 		return outboundFrame{}, nil
 	}
 	pkt := endpoint.Read()
-	endpoint.mu.Unlock()
 	if pkt == nil {
 		return outboundFrame{}, linuxerr.ErrWouldBlock
 	}
@@ -415,19 +408,15 @@ func (d *Device) Flags() Flags {
 // Readiness implements waiter.Waitable.Readiness.
 //
 // +checklocksexclude:d.mu
-// +checklocksexclude:d.endpoint.mu
 func (d *Device) Readiness(mask waiter.EventMask) waiter.EventMask {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	d.mu.RUnlock()
 	if endpoint != nil {
-		endpoint.mu.Lock()
-		closed := endpoint.closed
-		endpoint.mu.Unlock()
-		if closed {
+		if endpoint.closed.Load() {
 			return waiter.EventErr
 		}
-		if endpoint.NumQueued() == 0 {
+		if mask&waiter.ReadableEvents != 0 && endpoint.NumQueued() == 0 {
 			mask &^= waiter.ReadableEvents
 		}
 	}
@@ -460,6 +449,7 @@ type tunEndpoint struct {
 
 	driverRxDropped tcpip.StatCounter
 	closeQueue      waiter.Queue
+	closed          atomicbitops.Bool
 
 	mu endpointMutex `state:"nosave"`
 	// +checklocks:mu
@@ -468,8 +458,6 @@ type tunEndpoint struct {
 	//
 	// +checklocks:mu
 	persistent bool
-	// +checklocks:mu
-	closed bool
 }
 
 // DriverRxDropped returns the number of frames rejected before network ingress.
@@ -480,7 +468,7 @@ func (e *tunEndpoint) DriverRxDropped() uint64 {
 // +checklocksexclude:e.mu
 func (e *tunEndpoint) setPersistent(v bool) error {
 	e.mu.Lock()
-	if e.closed {
+	if e.closed.Load() {
 		e.mu.Unlock()
 		return linuxerr.EBADFD
 	}
@@ -504,11 +492,11 @@ func (e *tunEndpoint) setPersistent(v bool) error {
 // +checklocksexclude:e.mu
 func (e *tunEndpoint) Close() {
 	e.mu.Lock()
-	if e.closed {
+	if e.closed.Load() {
 		e.mu.Unlock()
 		return
 	}
-	e.closed = true
+	e.closed.Store(true)
 	decref := e.persistent
 	e.persistent = false
 	action := e.onCloseAction
