@@ -641,7 +641,7 @@ TEST_F(ShmRmidForcedTest, SpliceToPipeReadsOnlyPipeSpace) {
       ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
   int fds[2];
   ASSERT_THAT(pipe(fds), SyscallSucceeds());
-  const FileDescriptor rfd(fds[0]);
+  FileDescriptor rfd(fds[0]);
   const FileDescriptor wfd(fds[1]);
   // A direct read of KMALLOC_MAX_SIZE bytes fails with ENOMEM, but splice
   // reads no more than the pipe has room for.
@@ -653,6 +653,21 @@ TEST_F(ShmRmidForcedTest, SpliceToPipeReadsOnlyPipeSpace) {
   ASSERT_THAT(read(rfd.get(), buf, sizeof(buf)),
               SyscallSucceedsWithValue(sizeof(buf)));
   EXPECT_EQ(buf[1], '\n');
+  // A splice to a full pipe fails without reading the source: EAGAIN when
+  // non-blocking, EPIPE when the pipe has no readers. A large count would be
+  // rejected with ENOMEM if it reached the sysctl handler.
+  int pipe_size = -1;
+  ASSERT_THAT(pipe_size = fcntl(wfd.get(), F_GETPIPE_SZ), SyscallSucceeds());
+  const std::string fill(pipe_size, 'x');
+  ASSERT_THAT(write(wfd.get(), fill.data(), fill.size()),
+              SyscallSucceedsWithValue(fill.size()));
+  EXPECT_THAT(splice(fd.get(), nullptr, wfd.get(), nullptr,
+                     kPageSize << max_order, SPLICE_F_NONBLOCK),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(close(rfd.release()), SyscallSucceeds());
+  EXPECT_THAT(splice(fd.get(), nullptr, wfd.get(), nullptr,
+                     kPageSize << max_order, SPLICE_F_NONBLOCK),
+              SyscallFailsWithErrno(EPIPE));
 }
 
 TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {

@@ -328,10 +328,25 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 		err error
 	)
 	fd.pipe.mu.Lock()
+	avail := fd.pipe.max - fd.pipe.size
+	if avail == 0 {
+		// Like Linux's splice_file_to_pipe(), which calls wait_for_space()
+		// before do_splice_read(), don't ask in for anything when the pipe
+		// is full: the source's size check would reject the whole count
+		// before any write. Report EPIPE when there are no readers, like
+		// writeLocked(), and ErrWouldBlock otherwise; the splice and
+		// sendfile loops turn the latter into a block or EAGAIN.
+		hasReaders := fd.pipe.HasReaders()
+		fd.pipe.mu.Unlock()
+		if !hasReaders {
+			return 0, linuxerr.EPIPE
+		}
+		return 0, linuxerr.ErrWouldBlock
+	}
 	// Like Linux's do_splice_read(), don't ask in for more than the pipe has
-	// room for. Leave full pipes and writes of up to atomicIOBytes, which
-	// must be atomic, to writeLocked.
-	if avail := fd.pipe.max - fd.pipe.size; avail > 0 && count > max(avail, atomicIOBytes) {
+	// room for. Leave writes of up to atomicIOBytes, which must be atomic,
+	// to writeLocked.
+	if count > max(avail, atomicIOBytes) {
 		count = avail
 	}
 	dst := usermem.IOSequence{
