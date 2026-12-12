@@ -30,6 +30,7 @@ type fakePrimedRefClocks struct {
 	realNS   ReferenceNS
 	rawNS    ReferenceNS
 	overhead TSCValue
+	fail     *ClockID
 }
 
 // Cycles implements referenceClocks.Cycles.
@@ -43,6 +44,9 @@ func (f *fakePrimedRefClocks) Cycles() TSCValue {
 func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.fail != nil && c == *f.fail {
+		return sample{}, errOverheadTooHigh
+	}
 	before := f.cycles
 	f.cycles += f.overhead
 	after := f.cycles
@@ -346,6 +350,39 @@ func TestPrimeClockFromBootSampleRejectsInvalidIntervalsAndRecoversAtOneSecond(t
 			t.Fatalf("expected 1 s fallback update to succeed, got mono=%v real=%v", res2.MonotonicOk, res2.RealtimeOk)
 		}
 	})
+}
+
+func TestPrimeSampleFailurePreservesCalibration(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, fail := range []ClockID{Monotonic, Realtime, MonotonicRaw} {
+		t.Run(fail.String(), func(t *testing.T) {
+			fake := &fakePrimedRefClocks{}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+			fake.advance(stdtime.Millisecond, freq)
+			if res := p.Update(true); res.MonotonicOk || !p.PrimingPending() {
+				t.Fatalf("early sample did not leave priming pending: %+v", res)
+			}
+			fake.advance(ApproxUpdateInterval-stdtime.Millisecond, freq)
+			fake.fail = &fail
+			res := p.Update(false)
+			if fail == Monotonic && res.MonotonicOk || fail == Realtime && res.RealtimeOk || fail == MonotonicRaw && res.MonotonicRawOk {
+				t.Fatalf("failed %v sample published parameters: %+v", fail, res)
+			}
+			fake.fail = nil
+			untilTick := ApproxUpdateInterval
+			if fail == Monotonic {
+				untilTick = stdtime.Millisecond
+			}
+			fake.advance(untilTick, freq)
+			res = p.Update(false)
+			if !res.MonotonicOk || !res.RealtimeOk || !res.MonotonicRawOk {
+				t.Fatalf("did not recover at the next scheduled tick: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
+			}
+		})
+	}
 }
 
 func TestPrimeClockRejectsShortSecondarySamplePair(t *testing.T) {

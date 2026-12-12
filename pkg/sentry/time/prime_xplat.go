@@ -186,9 +186,12 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	}
 	newest, err := c.ref.lowOverheadSample()
 	if err != nil {
-		c.resetLocked("Unable to update calibrated clock: %v.", err)
+		haveSample := len(c.ref.samples) != 0
 		c.mu.Unlock()
 		p.takeFirstPriming()
+		if haveSample {
+			return UpdateResult{}
+		}
 		return p.updateNonMonotonic(parked, 0)
 	}
 	// If this early Update ran before minBootSampleInterval elapsed since boot
@@ -336,7 +339,6 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 	}
 	newest, err := c.ref.lowOverheadSample()
 	if err != nil {
-		c.resetLocked("Unable to update calibrated clock: %v.", err)
 		return Parameters{}, false
 	}
 	if seedFreq == 0 {

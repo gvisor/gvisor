@@ -278,20 +278,24 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 // parameter page.
 //
 // +checklocks:t.updateMu
-func (t *Timekeeper) update(parked bool) {
+func (t *Timekeeper) update(parked bool) (monotonicReady bool) {
 	// Call Update within a Write block to prevent the VDSO from using the old
 	// params between Update and Write.
 	if err := t.params.Write(func() vdsoParams {
-		return t.vdsoParamsLocked(t.clocks.Update(parked))
+		res := t.clocks.Update(parked)
+		monotonicReady = res.MonotonicOk
+		return t.vdsoParamsLocked(res)
 	}); err != nil {
 		log.Warningf("Unable to update VDSO parameter page: %v", err)
+		return false
 	}
+	return monotonicReady
 }
 
 // Prime refreshes VDSO parameters before guest tasks start if the clock source
 // still has a pending boot-time priming sample.
 func (t *Timekeeper) Prime() {
-	p, ok := t.clocks.(*sentrytime.PrimedCalibratedClocks)
+	p, ok := t.clocks.(interface{ PrimingPending() bool })
 	if !ok || !p.PrimingPending() {
 		return
 	}
@@ -300,8 +304,10 @@ func (t *Timekeeper) Prime() {
 	if t.updaterState.Load() == updaterStopped || t.restoring.Load() || !p.PrimingPending() {
 		return
 	}
-	t.timer.Reset(sentrytime.ApproxUpdateInterval)
-	t.update(t.updaterState.Load() == updaterParked)
+	parked := t.updaterState.Load() == updaterParked
+	if t.update(parked) || parked {
+		t.timer.Reset(sentrytime.ApproxUpdateInterval)
+	}
 	t.updaterState.Store(updaterActive)
 }
 

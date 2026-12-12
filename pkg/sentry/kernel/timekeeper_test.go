@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -867,6 +868,44 @@ func TestTimekeeperPauseWaitsForInFlightAfterFunc(t *testing.T) {
 	default:
 		t.Fatal("Pause() returned while AfterFunc was still running")
 	}
+}
+
+type failedPrimeClocks struct {
+	driftingClocks
+	pending bool
+}
+
+func (c *failedPrimeClocks) PrimingPending() bool {
+	return c.pending
+}
+
+func (c *failedPrimeClocks) Update(parked bool) sentrytime.UpdateResult {
+	if c.pending {
+		if !parked {
+			c.pending = false
+		}
+		return sentrytime.UpdateResult{}
+	}
+	return c.driftingClocks.Update(parked)
+}
+
+func TestTimekeeperFailedPrimeKeepsUpdateDeadline(t *testing.T) {
+	tk, params := stateTestClocklessTimekeeper(t)
+	synctest.Test(t, func(t *testing.T) {
+		c := &failedPrimeClocks{pending: true}
+		tk.SetClocks(c, params)
+		defer tk.Destroy()
+		time.Sleep(sentrytime.ApproxUpdateInterval - time.Millisecond)
+		tk.Prime()
+		if c.PrimingPending() || readVDSOParams(t, params).monotonicReady != 0 {
+			t.Fatal("failed priming attempt did not leave the vDSO unready")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if p := readVDSOParams(t, params); p.monotonicReady != 1 || p.realtimeReady != 1 {
+			t.Errorf("vDSO not ready at the original update deadline: %+v", p)
+		}
+	})
 }
 
 // TestTimekeeperPrimeAndSaveRestore tests that priming the clocks makes the
