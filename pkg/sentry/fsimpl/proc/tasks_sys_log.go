@@ -47,7 +47,16 @@ type logSysctl struct {
 	setting logSetting
 }
 
-var _ vfs.WritableDynamicBytesSource = (*logSysctl)(nil)
+func logSysctlMaxSize() int64 {
+	maxPageOrder := 10
+	switch hostarch.PageShift {
+	case 14:
+		maxPageOrder = 11
+	case 16:
+		maxPageOrder = 13
+	}
+	return int64(hostarch.PageSize) << maxPageOrder
+}
 
 func (*logSysctl) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
 	if ats.MayExec() || (ats.MayWrite() && creds.EffectiveKUID != auth.RootKUID) {
@@ -56,11 +65,8 @@ func (*logSysctl) CheckPermissions(_ context.Context, creds *auth.Credentials, a
 	return nil
 }
 
-func (f *logSysctl) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
-	if f.setting == logPrintkDevkmsg {
-		return f.DynamicBytesFile.Open(ctx, rp, d, opts)
-	}
-	fd := &numericLogFD{src: f}
+func (f *logSysctl) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	fd := &logSysctlFD{src: f}
 	fd.LockFD.Init(f.Locks())
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
@@ -72,12 +78,12 @@ func (f *logSysctl) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.D
 }
 
 // +stateify savable
-type numericLogFD struct {
+type logSysctlFD struct {
 	logFD
 	src *logSysctl
 }
 
-func (fd *numericLogFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+func (fd *logSysctlFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	n, err := fd.PRead(ctx, dst, fd.off, opts)
@@ -85,41 +91,39 @@ func (fd *numericLogFD) Read(ctx context.Context, dst usermem.IOSequence, opts v
 	return n, err
 }
 
-func (fd *numericLogFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
-	if offset != 0 {
-		return 0, io.EOF
+func (fd *logSysctlFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
+	if dst.NumBytes() >= logSysctlMaxSize() {
+		return 0, linuxerr.ENOMEM
 	}
 	if dst.NumBytes() == 0 {
 		return 0, nil
+	}
+	if offset < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if offset != 0 && fd.src.setting != logPrintkDevkmsg {
+		return 0, io.EOF
 	}
 	var buf bytes.Buffer
 	if err := fd.src.Generate(ctx, &buf); err != nil {
 		return 0, err
 	}
-	n, err := dst.CopyOut(ctx, buf.Bytes())
+	if offset >= int64(buf.Len()) {
+		return 0, io.EOF
+	}
+	n, err := dst.CopyOut(ctx, buf.Bytes()[offset:])
 	if err != nil {
 		return 0, err
 	}
 	return int64(n), nil
 }
 
-func (fd *numericLogFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+func (fd *logSysctlFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	n, err := fd.PWrite(ctx, src, fd.off, opts)
 	fd.off += n
 	return n, err
-}
-
-func (fd *numericLogFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
-	if opts.Flags&^(linux.RWF_HIPRI|linux.RWF_DSYNC|linux.RWF_SYNC) != 0 {
-		return 0, linuxerr.EOPNOTSUPP
-	}
-	limit, err := vfs.CheckLimit(ctx, offset, src.NumBytes())
-	if err != nil {
-		return 0, err
-	}
-	return fd.src.Write(ctx, &fd.vfsfd, src.TakeFirst64(limit), offset)
 }
 
 func (f *logSysctl) Generate(_ context.Context, buf *bytes.Buffer) error {
@@ -141,11 +145,23 @@ func (f *logSysctl) Generate(_ context.Context, buf *bytes.Buffer) error {
 	return nil
 }
 
-func (f *logSysctl) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+func (fd *logSysctlFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
+	if opts.Flags&^(linux.RWF_HIPRI|linux.RWF_DSYNC|linux.RWF_SYNC) != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
+	f := fd.src
 	creds := auth.CredentialsFromContext(ctx)
 	if creds.EffectiveKUID != auth.RootKUID {
 		return 0, linuxerr.EPERM
 	}
+	if src.NumBytes() >= logSysctlMaxSize() {
+		return 0, linuxerr.ENOMEM
+	}
+	limit, err := vfs.CheckLimit(ctx, offset, src.NumBytes())
+	if err != nil {
+		return 0, err
+	}
+	src = src.TakeFirst64(limit)
 	data := make([]byte, min(src.NumBytes(), int64(hostarch.PageSize)-1))
 	if _, err := src.CopyIn(ctx, data); err != nil {
 		return 0, err
