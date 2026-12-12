@@ -40,6 +40,7 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
@@ -743,6 +744,39 @@ TEST(TeeTest, MultiPage) {
   ASSERT_THAT(read(rfd1.get(), rbuf.data(), rbuf.size()),
               SyscallSucceedsWithValue(rbuf.size()));
   EXPECT_EQ(memcmp(rbuf.data(), wbuf.data(), rbuf.size()), 0);
+}
+
+TEST(SpliceTest, ShortWriteAtFileSizeLimit) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  const FileDescriptor out_fd(memfd_create("short", 0));
+  ASSERT_THAT(out_fd.get(), SyscallSucceeds());
+  ASSERT_THAT(write(wfd.get(), "abcd", 4), SyscallSucceedsWithValue(4));
+
+  ASSERT_THAT(InForkedProcess([&] {
+                sigset_t set;
+                sigemptyset(&set);
+                sigaddset(&set, SIGXFSZ);
+                TEST_PCHECK(sigprocmask(SIG_BLOCK, &set, nullptr) == 0);
+                const rlimit limit = {2, 2};
+                TEST_PCHECK(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+                loff_t offset = 0;
+                TEST_PCHECK(splice(rfd.get(), nullptr, out_fd.get(), &offset,
+                                   4, 0) == 2);
+                TEST_CHECK(offset == 2);
+                TEST_PCHECK(sigpending(&set) == 0);
+                TEST_CHECK(sigismember(&set, SIGXFSZ) == 1);
+              }),
+              IsPosixErrorOkAndHolds(0));
+
+  char buf[4];
+  ASSERT_THAT(read(out_fd.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(memcmp(buf, "ab", 2), 0);
+  ASSERT_THAT(read(rfd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(2));
+  EXPECT_EQ(memcmp(buf, "cd", 2), 0);
 }
 
 TEST(SpliceTest, FromPipeMaxFileSize) {

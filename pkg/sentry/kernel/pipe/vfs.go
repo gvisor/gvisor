@@ -281,42 +281,50 @@ func (fd *VFSPipeFD) SetPipeSize(size int64) (int64, error) {
 
 // SpliceToNonPipe performs a splice operation from fd to a non-pipe file.
 func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescription, off, count int64) (int64, error) {
+	var total int64
+	var err error
 	fd.pipe.mu.Lock()
-	if fd.pipe.size == 0 {
-		hasWriters := fd.pipe.HasWriters()
-		fd.pipe.mu.Unlock()
-		if hasWriters && count != 0 {
-			return 0, linuxerr.ErrWouldBlock
+	for total < count {
+		if ctx.Interrupted() {
+			err = linuxerr.ErrInterrupted
+			break
 		}
-		return 0, nil
+		if fd.pipe.size == 0 {
+			if total == 0 && fd.pipe.HasWriters() {
+				err = linuxerr.ErrWouldBlock
+			}
+			break
+		}
+		remaining := min(count-total, fd.pipe.size)
+		src := usermem.IOSequence{
+			IO:    fd,
+			Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(remaining)}),
+		}
+		fd.lastAddr = 0
+		var n int64
+		if off == -1 {
+			n, err = out.Write(ctx, src, vfs.WriteOptions{})
+		} else {
+			n, err = out.PWrite(ctx, src, off+total, vfs.WriteOptions{})
+		}
+		fd.pipe.consumeLocked(n)
+		total += n
+		if n == 0 || err != nil {
+			break
+		}
 	}
-
-	// Cap the sequence at number of bytes actually available.
-	if count > fd.pipe.size {
-		count = fd.pipe.size
-	}
-	src := usermem.IOSequence{
-		IO:    fd,
-		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
-	}
-
-	var (
-		n   int64
-		err error
-	)
-	fd.lastAddr = 0
-	if off == -1 {
-		n, err = out.Write(ctx, src, vfs.WriteOptions{})
-	} else {
-		n, err = out.PWrite(ctx, src, off, vfs.WriteOptions{})
-	}
-	fd.pipe.consumeLocked(n)
 	fd.pipe.mu.Unlock()
 
-	if n > 0 {
-		fd.pipe.queue.Notify(waiter.WritableEvents)
+	if total == 0 {
+		return 0, err
 	}
-	return n, err
+	fd.pipe.queue.Notify(waiter.WritableEvents)
+	if err == linuxerr.ErrExceedsFileSizeLimit {
+		if sendSig := linux.SignalNoInfoFuncFromContext(ctx); sendSig != nil {
+			sendSig(linux.SIGXFSZ)
+		}
+	}
+	return total, nil
 }
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
