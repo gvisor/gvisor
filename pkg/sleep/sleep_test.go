@@ -448,6 +448,80 @@ func TestRaceInOrder(t *testing.T) {
 	}
 }
 
+// TestAssertFetchStress alternates Waker.Assert and Sleeper.Fetch between
+// two goroutines so that asserts land while Fetch is preparing to sleep. A
+// lost wakeup leaves Fetch blocked past the deadline and fails the test.
+func TestAssertFetchStress(t *testing.T) {
+	const iterations = 100000
+
+	var (
+		s     Sleeper
+		w     Waker
+		stopW Waker
+	)
+	s.AddWaker(&w)
+	// stopW is a waker the loop never asserts, so teardown can always
+	// wake a fetcher parked on the sleeper, including after a lost
+	// wakeup has left w asserted.
+	s.AddWaker(&stopW)
+
+	// Each iteration signals the fetcher, lets it enter Fetch, asserts the
+	// waker, then waits for Fetch to return the waker.
+	ready := make(chan struct{}, 1)
+	fetched := make(chan *Waker, 1)
+	stop := make(chan struct{})
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		for {
+			select {
+			case <-stop:
+				// Sleeper methods cannot run concurrently, so Done runs in the goroutine that calls Fetch.
+				s.Done()
+				return
+			case <-ready:
+			}
+			fetched <- s.Fetch(true)
+		}
+	}()
+	// A lost wakeup leaves the fetcher parked in Fetch; closing stop alone
+	// cannot reach it, and an already-asserted w cannot be re-asserted to
+	// wake it, so stopW, which was never asserted, is what wakes the
+	// fetcher and lets the worker observe stop and run Done.
+	defer func() {
+		close(stop)
+		stopW.Assert()
+		w.Assert()
+		select {
+		case <-workerDone:
+		case <-time.After(10 * time.Second):
+			t.Error("fetcher did not exit after teardown; wakeup lost")
+		}
+	}()
+
+	// The deadline makes a lost wakeup fail fast instead of hitting the test timeout.
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	for i := 0; i < iterations; i++ {
+		select {
+		case ready <- struct{}{}:
+		case <-timer.C:
+			t.Fatal("fetcher did not reach Fetch; lost wakeup")
+		}
+		// Give Fetch a chance to block before asserting.
+		runtime.Gosched()
+		w.Assert()
+		select {
+		case got := <-fetched:
+			if got != &w {
+				t.Fatalf("Fetch returned %p, want %p", got, &w)
+			}
+		case <-timer.C:
+			t.Fatal("Fetch blocked past deadline; lost wakeup")
+		}
+	}
+}
+
 // BenchmarkSleeperMultiSelect measures how long it takes to fetch a wake up
 // from 4 wakers when at least one is already asserted.
 func BenchmarkSleeperMultiSelect(b *testing.B) {

@@ -130,6 +130,101 @@ func TestWaiterWaitAndAckAll(t *testing.T) {
 	}
 }
 
+// TestWaiterNotifyWaitStress alternates Notify and Wait-style waits between
+// two goroutines so that notifications land while the waiter is preparing to
+// sleep. A lost wakeup leaves the waiter blocked past the deadline and fails
+// the test.
+func TestWaiterNotifyWaitStress(t *testing.T) {
+	const iterations = 100000
+	// A single closed channel gives every subtest the same deadline so a lost wakeup fails fast instead of hitting the test timeout.
+	timeout := make(chan struct{})
+	timer := time.AfterFunc(20*time.Second, func() { close(timeout) })
+	defer timer.Stop()
+
+	for _, tc := range []struct {
+		name    string
+		waitFor func(*Waiter) Set
+	}{
+		{"WaitAndAckAll", func(w *Waiter) Set { return w.WaitAndAckAll() }},
+		{"WaitFor", func(w *Waiter) Set {
+			const ev = Set(1)
+			es := w.WaitFor(ev)
+			if es&ev != NoEvents {
+				w.Ack(es)
+			}
+			return es
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var w Waiter
+			w.Init()
+			const ev = Set(1)
+			stop := make(chan struct{})
+			request := make(chan struct{})
+			notifierDone := make(chan struct{})
+			waiterDone := make(chan struct{})
+			result := make(chan error, 1)
+			go func() {
+				defer close(notifierDone)
+				for i := 0; i < iterations; i++ {
+					select {
+					case <-request:
+					case <-stop:
+						return
+					}
+					w.Notify(ev)
+				}
+			}()
+			go func() {
+				defer close(waiterDone)
+				for i := 0; i < iterations; i++ {
+					select {
+					case request <- struct{}{}:
+					case <-stop:
+						return
+					}
+					if es := tc.waitFor(&w); es == NoEvents {
+						result <- fmt.Errorf("wait returned NoEvents at iteration %d", i)
+						return
+					}
+					// A stop closed during the wait ends the goroutine before it parks again.
+					select {
+					case <-stop:
+						return
+					default:
+					}
+				}
+				result <- nil
+			}()
+			// A lost wakeup parks the waiter in waitFor, where closing stop cannot reach
+			// it. Receiver.Notify is a no-op when ev is already pending, so after a
+			// lost wakeup the pending ev would otherwise not wake the parked waiter;
+			// Ack clears it and Notify re-sets it, which runs NotifyPending and
+			// wakes the waiter, which then returns and observes stop.
+			defer func() {
+				close(stop)
+				w.Ack(ev)
+				w.Notify(ev)
+				for _, done := range []chan struct{}{waiterDone, notifierDone} {
+					select {
+					case <-done:
+					case <-time.After(10 * time.Second):
+						t.Error("waiter goroutine did not exit after teardown; lost wakeup")
+					}
+				}
+			}()
+			select {
+			case err := <-result:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-timeout:
+				t.Fatal("waiter blocked past deadline; lost wakeup")
+			}
+		})
+	}
+}
+
 // BenchmarkWaiterX, BenchmarkSleeperX, and BenchmarkChannelX benchmark usage
 // pattern X (described in terms of Waiter) with Waiter, sleep.Sleeper, and
 // buffered chan struct{} respectively. When the maximum number of event
