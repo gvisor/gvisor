@@ -2309,6 +2309,58 @@ func TestChecksumWithZeroValueOnesComplementSum(t *testing.T) {
 	}
 }
 
+func TestIPv4DefaultPMTUFragmentation(t *testing.T) {
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol}, context.Options{MTU: 1500})
+	t.Cleanup(c.Cleanup)
+	c.CreateEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber)
+	to := tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort}
+	write := func(size int) tcpip.Error {
+		t.Helper()
+		n, err := c.EP.Write(bytes.NewReader(make([]byte, size)), tcpip.WriteOptions{To: &to})
+		if err == nil && n != int64(size) {
+			t.Fatalf("Write(%d) = %d bytes", size, n)
+		}
+		return err
+	}
+	read := func() header.IPv4 {
+		t.Helper()
+		pkt := c.LinkEP.Read()
+		if pkt == nil {
+			t.Fatal("missing IPv4 packet")
+		}
+		t.Cleanup(pkt.DecRef)
+		return header.IPv4(pkt.NetworkHeader().Slice())
+	}
+
+	if err := write(1472); err != nil {
+		t.Fatalf("Write(1472): %s", err)
+	}
+	if h := read(); h.Flags() != header.IPv4FlagDontFragment || h.TotalLength() != 1500 {
+		t.Fatalf("packet at MTU: flags=%d length=%d, want DF and 1500", h.Flags(), h.TotalLength())
+	}
+	if err := write(1473); err != nil {
+		t.Fatalf("Write(1473): %s", err)
+	}
+	first, last := read(), read()
+	if first.Flags() != header.IPv4FlagMoreFragments || first.FragmentOffset() != 0 || first.TotalLength() != 1500 {
+		t.Fatalf("first fragment: flags=%d offset=%d length=%d", first.Flags(), first.FragmentOffset(), first.TotalLength())
+	}
+	if last.Flags() != 0 || last.FragmentOffset() != 1480 || last.TotalLength() != 21 || last.ID() != first.ID() {
+		t.Fatalf("last fragment: flags=%d offset=%d length=%d ID=%d, first ID=%d", last.Flags(), last.FragmentOffset(), last.TotalLength(), last.ID(), first.ID())
+	}
+	for _, mode := range []tcpip.PMTUDStrategy{tcpip.PMTUDiscoveryDo, tcpip.PMTUDiscoveryProbe} {
+		if err := c.EP.SetSockOptInt(tcpip.MTUDiscoverOption, int(mode)); err != nil {
+			t.Fatalf("SetSockOptInt(MTUDiscoverOption, %d): %s", mode, err)
+		}
+		if err := write(1473); err != (&tcpip.ErrMessageTooLong{}) {
+			t.Fatalf("Write(1473) with PMTU mode %d: got %v, want ErrMessageTooLong", mode, err)
+		}
+	}
+	if n := c.LinkEP.NumQueued(); n != 0 {
+		t.Fatalf("got %d unexpected packets", n)
+	}
+}
+
 // TestWritePayloadSizeTooBig verifies that writing anything bigger than
 // header.UDPMaximumPacketSize fails.
 func TestWritePayloadSizeTooBig(t *testing.T) {

@@ -237,7 +237,7 @@ type WriteContext struct {
 	route *stack.Route
 	ttl   uint8
 	tos   uint8
-	df    bool
+	pmtud tcpip.PMTUDStrategy
 }
 
 func (c *WriteContext) MTU() uint32 {
@@ -366,11 +366,20 @@ func (c *WriteContext) WritePacket(pkt *stack.PacketBuffer, headerIncluded bool)
 		expOptVal = c.e.ops.GetExperimentOptionValue()
 	}
 
+	df := c.pmtud == tcpip.PMTUDiscoveryDo || c.pmtud == tcpip.PMTUDiscoveryProbe
+	if c.pmtud == tcpip.PMTUDiscoveryWant && c.route.NetProto() == header.IPv4ProtocolNumber {
+		size := pkt.Size()
+		if expOptVal != 0 {
+			size += header.IPv4OptionExperimentLength
+		}
+		df = size <= int(c.MTU())
+	}
+
 	err := c.route.WritePacket(stack.NetworkHeaderParams{
 		Protocol:              c.e.transProto,
 		TTL:                   c.ttl,
 		TOS:                   c.tos,
-		DF:                    c.df,
+		DF:                    df,
 		ExperimentOptionValue: expOptVal,
 	}, pkt)
 
@@ -577,28 +586,12 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 		panic(fmt.Sprintf("invalid protocol number = %d", netProto))
 	}
 
-	// Set the DF (Don't Fragment) bit based on the PMTUD strategy,
-	// matching TCP behavior in connect.go.
-	// Note: In gVisor, WANT and DO are treated identically (both set DF).
-	// Linux kernel differentiates them (WANT allows local fragmentation,
-	// DO returns EMSGSIZE), but gVisor's IPv4 layer always allows local
-	// fragmentation for locally-generated packets regardless of DF
-	// (see gvisor.dev/issue/5919).
-	//
-	// PROBE also sets DF, matching Linux ip_dont_fragment(). In Linux,
-	// PROBE differs from DO only in that it ignores incoming ICMP
-	// "Fragmentation Needed" messages (i.e. does not update the cached
-	// route PMTU). Since gVisor does not implement ICMP-based PMTU
-	// feedback for transport sockets, PROBE and DO are functionally
-	// equivalent here.
-	df := e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe
-
 	return WriteContext{
 		e:     e,
 		route: route,
 		ttl:   ttl,
 		tos:   tos,
-		df:    df,
+		pmtud: e.pmtud,
 	}, nil
 }
 
@@ -859,8 +852,6 @@ func (e *Endpoint) GetRemoteAddress() (tcpip.FullAddress, bool) {
 func (e *Endpoint) SetSockOptInt(opt tcpip.SockOptInt, v int) tcpip.Error {
 	switch opt {
 	case tcpip.MTUDiscoverOption:
-		// Store PMTU discovery settings. The DF bit on outgoing
-		// packets is set accordingly in AcquireContextForWrite.
 		// PROBE is accepted alongside DO/WANT/DONT. In Linux,
 		// PROBE sets DF but ignores ICMP-based PMTU updates;
 		// since gVisor lacks ICMP PMTU feedback, it behaves

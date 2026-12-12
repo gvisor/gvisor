@@ -490,7 +490,6 @@ func (e *endpoint) addIPHeader(srcAddr, dstAddr netip.Addr, pkt *stack.PacketBuf
 		Options:     options,
 	}
 	if params.DF {
-		// Treat want and do the same.
 		fields.Flags = header.IPv4FlagDontFragment
 	} else {
 		// RFC 6864 section 4.3 mandates uniqueness of ID values for
