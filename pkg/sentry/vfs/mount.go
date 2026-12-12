@@ -500,6 +500,13 @@ func (vfs *VirtualFilesystem) ConnectMountAt(ctx context.Context, creds *auth.Cr
 	return vfs.attachTreeLocked(ctx, mnt, mp, false)
 }
 
+func (vfs *VirtualFilesystem) statMountInode(ctx context.Context, creds *auth.Credentials, vd VirtualDentry, opts StatOptions) (linux.Statx, error) {
+	if stat, ok := vd.inodeStat(ctx, opts); ok {
+		return stat, nil
+	}
+	return vfs.StatAt(ctx, creds, &PathOperation{Root: vd, Start: vd}, &opts)
+}
+
 // MoveMountAt connects source's mount at the path represented by target, possibly first disconnecting source's mnt.
 // The target's mountpoint may or may not be connected.
 // The path lookups for source and target checks traversal permissions against creds.
@@ -537,23 +544,13 @@ func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Crede
 	}
 
 	// Fetch source stat info
-	sourceStat, err := vfs.StatAt(ctx, creds, &PathOperation{
-		Root:  sourceVd,
-		Start: sourceVd,
-	}, &StatOptions{
-		Mask: linux.STATX_MODE,
-	})
+	sourceStat, err := vfs.statMountInode(ctx, creds, sourceVd, StatOptions{Mask: linux.STATX_MODE})
 	if err != nil {
 		return err
 	}
 
 	// Fetch target stat info
-	targetStat, err := vfs.StatAt(ctx, creds, &PathOperation{
-		Root:  targetVd,
-		Start: targetVd,
-	}, &StatOptions{
-		Mask: linux.STATX_MODE,
-	})
+	targetStat, err := vfs.statMountInode(ctx, creds, targetVd, StatOptions{Mask: linux.STATX_MODE})
 	if err != nil {
 		return err
 	}
@@ -836,21 +833,11 @@ func (vfs *VirtualFilesystem) BindAt(ctx context.Context, creds *auth.Credential
 
 	// Linux's graft_tree() (fs/namespace.c) returns ENOTDIR if the source and
 	// target have mismatched types (one is a directory, the other is not).
-	sourceStat, err := vfs.StatAt(ctx, creds, &PathOperation{
-		Root:  sourceVd,
-		Start: sourceVd,
-	}, &StatOptions{
-		Mask: linux.STATX_MODE,
-	})
+	sourceStat, err := vfs.statMountInode(ctx, creds, sourceVd, StatOptions{Mask: linux.STATX_MODE})
 	if err != nil {
 		return err
 	}
-	targetStat, err := vfs.StatAt(ctx, creds, &PathOperation{
-		Root:  targetVd,
-		Start: targetVd,
-	}, &StatOptions{
-		Mask: linux.STATX_MODE,
-	})
+	targetStat, err := vfs.statMountInode(ctx, creds, targetVd, StatOptions{Mask: linux.STATX_MODE})
 	if err != nil {
 		return err
 	}
@@ -2066,11 +2053,7 @@ func (vfs *VirtualFilesystem) GenerateProcMountInfo(ctx context.Context, taskRoo
 			continue
 		}
 		// Stat the mount root to get the major/minor device numbers.
-		pop := &PathOperation{
-			Root:  mntRootVD,
-			Start: mntRootVD,
-		}
-		statx, err := vfs.StatAt(ctx, creds, pop, &StatOptions{
+		statx, err := vfs.statMountInode(ctx, creds, mntRootVD, StatOptions{
 			// Linux's fs/proc_namespace.c:show_mountinfo() just reads
 			// super_block::s_dev directly.
 			Sync: linux.AT_STATX_DONT_SYNC,

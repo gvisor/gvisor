@@ -1213,6 +1213,65 @@ func TestShmLimitRetirementDetachesOnlyOvermounts(t *testing.T) {
 	}
 }
 
+func TestShmLimitRetiredInodeMetadata(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	fd, _ := openShmLimitOfDestroyedNamespace(t, s)
+	defer fd.DecRef(s.Ctx)
+	for _, opts := range []vfs.StatOptions{
+		{Sync: linux.AT_STATX_DONT_SYNC},
+		{Mask: linux.STATX_UID, Sync: linux.AT_STATX_DONT_SYNC},
+		{Mask: linux.STATX_SIZE},
+	} {
+		if _, err := fd.Stat(s.Ctx, opts); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			t.Errorf("Stat(%+v) = %v, want ENOENT", opts, err)
+		}
+	}
+	const flags = linux.O_APPEND | linux.O_NOATIME
+	if err := fd.SetStatusFlags(s.Ctx, s.Creds, flags); err != nil || fd.StatusFlags()&flags != flags {
+		t.Errorf("SetStatusFlags = %v, flags = %#x, want %#x", err, fd.StatusFlags(), flags)
+	}
+	if r, err := fd.ComputeLockRange(s.Ctx, 2, 5, linux.SEEK_END); err != nil || r.Start != 2 || r.End != 7 {
+		t.Errorf("SEEK_END lock = (%v, %v), want ([2,7), nil)", r, err)
+	}
+
+	var info bytes.Buffer
+	if err := s.VFS.GenerateProcMountInfo(s.Ctx, s.Root, &info); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(info.String(), " /sys/kernel/shmall//deleted /pinned ") {
+		t.Errorf("missing deleted bind root in mountinfo:\n%s", info.String())
+	}
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ns := kernel.IPCNamespaceFromContext(s.Ctx)
+	defer ns.DecRef(s.Ctx)
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	ctx := args.NewContext(k)
+	pinned := s.PathOpAtRoot("/pinned")
+	clone := s.PathOpAtRoot("/clone")
+	moved := s.PathOpAtRoot("/moved")
+	for _, pop := range []*vfs.PathOperation{clone, moved} {
+		if err := s.VFS.MknodAt(ctx, s.Creds, pop, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.VFS.BindAt(ctx, s.Creds, pinned, clone, false); err != nil {
+		t.Errorf("bind retired sysctl: %v", err)
+	}
+	if err := s.VFS.MoveMountAt(ctx, s.Creds, s.MntNs, pinned, moved); err != nil {
+		t.Errorf("move retired sysctl: %v", err)
+	}
+	for _, pop := range []*vfs.PathOperation{clone, moved} {
+		vd := s.GetDentryOrDie(pop)
+		if vd.Dentry() != fd.Dentry() {
+			t.Errorf("%v no longer refers to the retired sysctl", pop.Path)
+		}
+		vd.DecRef(s.Ctx)
+	}
+}
+
 func TestShmLimitDoesNotRetainNamespace(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

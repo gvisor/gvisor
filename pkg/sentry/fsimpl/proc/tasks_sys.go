@@ -478,6 +478,16 @@ func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentia
 	return nil
 }
 
+// StatInode provides internal inode metadata independently of proc_sys_getattr.
+func (fs *filesystem) StatInode(ctx context.Context, d *vfs.Dentry, opts vfs.StatOptions) (linux.Statx, bool) {
+	f, ok := d.Impl().(*kernfs.Dentry).Inode().(*shmLimitFile)
+	if !ok {
+		return linux.Statx{}, false
+	}
+	stat, err := f.InodeAttrs.Stat(ctx, fs.VFSFilesystem(), opts)
+	return stat, err == nil
+}
+
 // Stat implements kernfs.Inode.Stat.
 func (f *shmLimitFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
 	if f.sysctls.ShmRegistry() == nil {
