@@ -335,8 +335,6 @@ func TestReap(t *testing.T) {
 	ct.reapEverything()
 	ct.checkNumTuples(t, 0)
 
-
-
 }
 
 func TestWindowScaling(t *testing.T) {

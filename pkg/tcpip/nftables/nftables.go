@@ -889,12 +889,6 @@ func (nf *NFTables) FlowHooks(family stack.AddressFamily) (track, nat bool) {
 	return users.natChains != 0 || users.trackedRules != 0, users.natChains != 0
 }
 
-
-
-
-
-
-
 func (r *Rule) usesConnTrack() bool {
 	for _, op := range r.ops {
 		switch op.(type) {
@@ -1669,8 +1663,6 @@ func (r *Rule) AddOpFromExprInfo(tab *Table, exprInfo ExprInfo) *syserr.Annotate
 	default:
 		return syserr.NewAnnotatedError(syserr.ErrNoFileOrDir, fmt.Sprintf("unknown expression type not found: %s", exprInfo.ExprName))
 	}
-
-	
 
 	return r.addOperation(op)
 
