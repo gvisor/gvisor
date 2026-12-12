@@ -43,6 +43,7 @@ const numBuckets = 1 << 14
 const (
 	establishedTimeout   time.Duration = 5 * 24 * time.Hour
 	unestablishedTimeout time.Duration = 120 * time.Second
+	datagramTimeout      time.Duration = 30 * time.Second
 )
 
 // ConnTrackState represents the state of a connection.
@@ -71,7 +72,7 @@ const (
 )
 
 // tuple holds a connection's identifying and manipulating data in one
-// direction. It is immutable.
+// direction.
 //
 // +stateify savable
 type tuple struct {
@@ -85,7 +86,8 @@ type tuple struct {
 	// packet seen on the connection.
 	reply bool
 
-	// tupleID is set at initialization and is immutable.
+	// tupleID is immutable once indexed. Before confirmation, conn.mu protects
+	// changes to the reply tuple ID.
 	tupleID tupleID
 }
 
@@ -130,13 +132,23 @@ const (
 	// manipNotPerformed indicates that NAT has not been performed.
 	manipNotPerformed manipType = iota
 
-	// manipPerformed indicates that NAT was performed and changed the tuple.
-	manipPerformed
+	// manipIPTables is a tuple rewrite installed by iptables.
+	manipIPTables
 
 	// manipPerformedNoop indicates that NAT was performed but left the tuple
 	// unchanged.
 	manipPerformedNoop
+
+	// manipFrozen indicates a direction sealed at confirmation without a NAT binding.
+	manipFrozen
+
+	// manipNFTables is a tuple rewrite installed by nftables.
+	manipNFTables
 )
+
+func (m manipType) rewritesTuple() bool {
+	return m == manipIPTables || m == manipNFTables
+}
 
 type finalizeResult uint32
 
@@ -154,6 +166,9 @@ const (
 // +stateify savable
 type conn struct {
 	ct *ConnTrack
+
+	// id identifies this lifetime, independent of tuple reuse.
+	id uint32
 
 	// original is the tuple in original direction. It is immutable.
 	original tuple
@@ -191,53 +206,83 @@ type conn struct {
 	//
 	// +checklocks:stateMu
 	replySeen bool
+	// +checklocks:stateMu
+	dying bool
+	// +checklocks:stateMu
+	mark uint32
+	// +checklocks:stateMu
+	counters [2]ConntrackCounters
+	created  tcpip.MonotonicTime
+	// +checklocks:stateMu
+	assured bool
+	// +checklocks:stateMu
+	tcpState uint8
+	// +checklocks:stateMu
+	firstFinReply bool
 }
 
 // timedOut returns whether the connection timed out based on its state.
 func (cn *conn) timedOut(now tcpip.MonotonicTime) bool {
 	cn.stateMu.RLock()
 	defer cn.stateMu.RUnlock()
-	if cn.tcb.State() == tcpconntrack.ResultAlive {
-		// Use the same default as Linux, which doesn't delete
-		// established connections for 5(!) days.
-		return now.Sub(cn.lastUsed) > establishedTimeout
+	return cn.dying || cn.remainingLocked(now) < 0
+}
+
+// +checklocksread:cn.stateMu
+func (cn *conn) remainingLocked(now tcpip.MonotonicTime) time.Duration {
+	timeout := unestablishedTimeout
+	switch cn.original.tupleID.transProto {
+	case header.UDPProtocolNumber:
+		if !cn.assured {
+			timeout = datagramTimeout
+		}
+	case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
+		timeout = datagramTimeout
+	case header.TCPProtocolNumber:
+		switch cn.tcpState {
+		case conntrackTCPSynRecv, conntrackTCPCloseWait:
+			timeout = 60 * time.Second
+		case conntrackTCPEstablished:
+			timeout = establishedTimeout
+		case conntrackTCPLastAck:
+			timeout = 30 * time.Second
+		case conntrackTCPClose:
+			timeout = 10 * time.Second
+		}
 	}
-	// Use the same default as Linux, which lets connections in most states
-	// other than established remain for <= 120 seconds.
-	return now.Sub(cn.lastUsed) > unestablishedTimeout
+	return timeout - now.Sub(cn.lastUsed)
 }
 
 // expiresIn returns the duration from now until the connection times out.
 func (cn *conn) expiresIn() time.Duration {
-	var timeout time.Duration
-	var lastUsed tcpip.MonotonicTime
 	cn.stateMu.RLock()
-	state := cn.tcb.State()
-	lastUsed = cn.lastUsed
-	cn.stateMu.RUnlock()
-	if state == tcpconntrack.ResultAlive {
-		timeout = establishedTimeout
-	} else {
-		timeout = unestablishedTimeout
-	}
-	now := cn.ct.clock.NowMonotonic()
-	expires := timeout - now.Sub(lastUsed)
-	if expires < 0 {
-		return 0
-	}
-	return expires
+	defer cn.stateMu.RUnlock()
+	return max(0, cn.remainingLocked(cn.ct.clock.NowMonotonic()))
 }
 
 // update the connection tracking state.
 func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
+	if cn.dying {
+		return
+	}
 
 	// Mark the connection as having been used recently so it isn't reaped.
 	cn.lastUsed = cn.ct.clock.NowMonotonic()
+	if pkt.TransportProtocolNumber == header.UDPProtocolNumber && cn.replySeen && cn.lastUsed.Sub(cn.created) > 2*time.Second {
+		cn.assured = true
+	}
 	if reply {
 		cn.replySeen = true
 	}
+
+	dir := ConnTrackDirectionOriginal
+	if reply {
+		dir = ConnTrackDirectionReply
+	}
+	cn.counters[dir].Packets++
+	cn.counters[dir].Bytes += uint64(len(pkt.NetworkHeader().Slice()) + len(pkt.TransportHeader().Slice()) + pkt.Data().Size())
 
 	if pkt.TransportProtocolNumber != header.TCPProtocolNumber {
 		return
@@ -250,6 +295,7 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	// established or not, so the client/server distinction isn't important.
 	if cn.tcb.IsEmpty() {
 		cn.tcb.Init(tcpHeader, pkt.Data().Size())
+		cn.tcpState = conntrackTCPSynSent
 		return
 	}
 
@@ -257,6 +303,57 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 		cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
 	} else {
 		cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
+	}
+	cn.updateTCPStateLocked(tcpHeader, reply)
+}
+
+// +checklocks:cn.stateMu
+func (cn *conn) updateTCPStateLocked(tcp header.TCP, reply bool) {
+	switch cn.tcb.State() {
+	case tcpconntrack.ResultReset:
+		cn.tcpState = conntrackTCPClose
+		return
+	case tcpconntrack.ResultClosedByOriginator, tcpconntrack.ResultClosedByResponder:
+		cn.tcpState = conntrackTCPTimeWait
+		return
+	case tcpconntrack.ResultAlive:
+	default:
+		return
+	}
+	if cn.tcpState == conntrackTCPSynSent {
+		cn.tcpState = conntrackTCPSynRecv
+		return
+	}
+	if tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) != header.TCPFlagAck {
+		return
+	}
+	if tcp.Flags()&header.TCPFlagFin != 0 {
+		switch cn.tcpState {
+		case conntrackTCPSynRecv, conntrackTCPEstablished:
+			cn.tcpState, cn.firstFinReply = conntrackTCPFinWait, reply
+		case conntrackTCPFinWait, conntrackTCPCloseWait:
+			if reply != cn.firstFinReply {
+				cn.tcpState = conntrackTCPLastAck
+			}
+		}
+		return
+	}
+	ack := cn.tcb.ReplySendSequenceNumber()
+	if reply {
+		ack = cn.tcb.OriginalSendSequenceNumber()
+	}
+	if tcp.AckNumber() != uint32(ack) {
+		return
+	}
+	switch cn.tcpState {
+	case conntrackTCPSynRecv:
+		if !reply {
+			cn.tcpState, cn.assured = conntrackTCPEstablished, true
+		}
+	case conntrackTCPFinWait:
+		if reply != cn.firstFinReply {
+			cn.tcpState = conntrackTCPCloseWait
+		}
 	}
 }
 
@@ -294,10 +391,8 @@ type ConnTrack struct {
 	// window across save boundaries.
 	seed uint32
 
-	// nftIDSeed is a one-time random value initialized at stack startup
-	// and is used in the calculation of tuple IDs for nftables.
-	// It is immutable.
-	nftIDSeed uint32
+	// lastID sequences wire identities and is checkpointed along with the connections.
+	lastID atomicbitops.Uint32
 
 	// clock provides timing used to determine conntrack reapings.
 	clock tcpip.Clock
@@ -561,9 +656,11 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		// for this new connection.
 		conn := &conn{
 			ct:       ct,
+			id:       ct.lastID.Add(1),
 			original: tuple{tupleID: tid},
 			reply:    tuple{tupleID: tid.reply(), reply: true},
 			lastUsed: now,
+			created:  now,
 		}
 		conn.original.conn = conn
 		conn.reply.conn = conn
@@ -581,7 +678,7 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		bkt.tuples.PushFront(&conn.original)
 		return &conn.original
 	}()
-	if t != nil {
+	if t != nil && t.tupleID.transProto == pkt.TransportProtocolNumber {
 		t.conn.update(pkt, t.reply)
 	}
 	return t
@@ -677,17 +774,17 @@ func (cn *conn) FillConnTrackInfo(opts ConnTrackInfoOpts, info *ConnTrackInfo) b
 	}
 
 	dir := ConnTrackDirectionOriginal
-	t := &cn.original
+	tID := cn.original.tupleID
 	if opts.UseReplyDir {
-		t = &cn.reply
+		cn.mu.RLock()
+		tID = cn.reply.tupleID
+		cn.mu.RUnlock()
 		dir = ConnTrackDirectionReply
 	}
-	tID := t.tupleID
 
 	pID := uint32(0)
 	if opts.FillPseudoID {
-		// Generate a pseudo-ID similar to Linux nf_ct_get_id
-		pID = tupleHash(cn.original.tupleID, cn.ct.nftIDSeed)
+		pID = cn.id
 	}
 
 	var expires time.Duration
@@ -724,7 +821,7 @@ func (bkt *bucket) connForTIDRLocked(tid tupleID, now tcpip.MonotonicTime) *tupl
 	return nil
 }
 
-func (ct *ConnTrack) finalize(cn *conn) finalizeResult {
+func (ct *ConnTrack) finalize(cn *conn) {
 	ct.mu.RLock()
 	buckets := ct.buckets
 	ct.mu.RUnlock()
@@ -738,18 +835,13 @@ func (ct *ConnTrack) finalize(cn *conn) finalizeResult {
 		t := bkt.connForTIDRLocked(tid, ct.clock.NowMonotonic())
 		if t == nil {
 			bkt.tuples.PushFront(&cn.reply)
+		}
+		if t == nil || t.conn == cn {
+			cn.finalizeResult.Store(uint32(finalizeResultSuccess))
 			bkt.mu.Unlock()
-			return finalizeResultSuccess
+			return
 		}
 		bkt.mu.Unlock()
-
-		if t.conn == cn {
-			// We already have an entry for the reply tuple.
-			//
-			// This can occur when the source address/port is the same as the
-			// destination address/port. In this scenario, tid == tid.reply().
-			return finalizeResultSuccess
-		}
 	}
 
 	// Another connection for the reply already exists. Remove the original and
@@ -764,7 +856,7 @@ func (ct *ConnTrack) finalize(cn *conn) finalizeResult {
 	bkt.mu.Lock()
 	defer bkt.mu.Unlock()
 	bkt.tuples.Remove(&cn.original)
-	return finalizeResultConflict
+	cn.finalizeResult.Store(uint32(finalizeResultConflict))
 }
 
 func (cn *conn) getFinalizeResult() finalizeResult {
@@ -782,7 +874,15 @@ func (cn *conn) getFinalizeResult() finalizeResult {
 // goroutines will block until the finalizing goroutine finishes finalizing.
 func (cn *conn) finalize() bool {
 	cn.finalizeOnce.Do(func() {
-		cn.finalizeResult.Store(uint32(cn.ct.finalize(cn)))
+		cn.mu.Lock()
+		if cn.sourceManip == manipNotPerformed {
+			cn.sourceManip = manipFrozen
+		}
+		if cn.destinationManip == manipNotPerformed {
+			cn.destinationManip = manipFrozen
+		}
+		cn.mu.Unlock()
+		cn.ct.finalize(cn)
 	})
 
 	switch res := cn.getFinalizeResult(); res {
@@ -895,6 +995,11 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 		return false
 	}
 
+	if reapingTuple.conn.getFinalizeResult() != finalizeResultSuccess {
+		bkt.tuples.Remove(reapingTuple)
+		return true
+	}
+
 	var otherTuple *tuple
 	if reapingTuple.reply {
 		otherTuple = &reapingTuple.conn.original
@@ -903,7 +1008,7 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 	}
 
 	otherTupleBktID := ct.bucket(otherTuple.tupleID)
-	replyTupleInserted := reapingTuple.conn.getFinalizeResult() == finalizeResultSuccess
+	replyTupleInserted := reapingTuple.tupleID != otherTuple.tupleID
 
 	// To maintain lock order, we can only reap both tuples if the tuple for the
 	// other direction appears later in the table.
@@ -914,7 +1019,7 @@ func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket
 	bkt.tuples.Remove(reapingTuple)
 
 	if !replyTupleInserted {
-		// The other tuple is the reply which has not yet been inserted.
+		// Both directions are represented by the same indexed tuple.
 		return true
 	}
 
@@ -951,7 +1056,7 @@ func (ct *ConnTrack) originalDst(epID TransportEndpointID, netProto tcpip.Networ
 
 	t.conn.mu.RLock()
 	defer t.conn.mu.RUnlock()
-	if t.conn.destinationManip == manipNotPerformed {
+	if t.conn.destinationManip == manipNotPerformed || t.conn.destinationManip == manipFrozen {
 		// Unmanipulated destination.
 		return netip.Addr{}, 0, &tcpip.ErrInvalidOptionValue{}
 	}
@@ -967,10 +1072,10 @@ func NewConnTrack(clock tcpip.Clock, rng connTrackRNG, seed *uint32) *ConnTrack 
 		seed = &r
 	}
 	ct := &ConnTrack{
-		clock:     clock,
-		rng:       rng,
-		seed:      *seed,
-		nftIDSeed: rng.Uint32(),
+		clock:  clock,
+		rng:    rng,
+		seed:   *seed,
+		lastID: atomicbitops.FromUint32(rng.Uint32()),
 	}
 	ct.init()
 	return ct

@@ -249,7 +249,7 @@ void InitNetlinkAttr(struct nlattr* attr, int payload_size,
 
 // Helper function to find a netlink attribute in a message.
 const struct nfattr* FindNfAttr(const struct nlmsghdr* hdr,
-                                const struct nfgenmsg* msg, int16_t attr) {
+                                const struct nfgenmsg* msg, uint16_t attr) {
   // The space dedicated to the nlmsghdr and nfgenmsg headers.
   const int nf_space = NLMSG_SPACE(sizeof(nfgenmsg));
 

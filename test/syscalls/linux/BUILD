@@ -4330,13 +4330,19 @@ cc_binary(
 cc_binary(
     name = "socket_netlink_netfilter_test",
     testonly = 1,
-    srcs = ["socket_netlink_netfilter.cc"],
+    srcs = [
+        "iptables.h",
+        "socket_netlink_conntrack.cc",
+        "socket_netlink_netfilter.cc",
+    ],
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
         ":socket_netlink_netfilter_util",
+        ":socket_netlink_route_util",
         ":socket_netlink_util",
         "//test/util:capability_util",
+        "//test/util:cleanup",
         "//test/util:file_descriptor",
         "//test/util:posix_error",
         "//test/util:socket_util",
@@ -4347,6 +4353,23 @@ cc_binary(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/time",
+    ],
+)
+
+cc_binary(
+    name = "socket_netlink_ipset_test",
+    testonly = 1,
+    srcs = ["socket_netlink_ipset.cc"],
+    linkstatic = 1,
+    malloc = "//test/util:errno_safe_allocator",
+    deps = select_gtest() + [
+        ":socket_netlink_netfilter_util",
+        ":socket_netlink_util",
+        "//test/util:capability_util",
+        "//test/util:file_descriptor",
+        "//test/util:posix_error",
+        "//test/util:test_main",
+        "//test/util:test_util",
     ],
 )
 

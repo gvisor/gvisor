@@ -4803,6 +4803,99 @@ func TestDumpOperations(t *testing.T) {
 	}
 }
 
+func TestPacketHooksFollowPublishedBaseChains(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Close)
+	nf := newNFTablesStd()
+	table, err := nf.AddTable(stack.IP, "filter", false)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+	st.SetNFTables(nf)
+	if st.NFTablesForPacket() != nil {
+		t.Fatal("table without base chains activated packet hooks")
+	}
+	info := &BaseChainInfo{BcType: BaseChainTypeFilter, Hook: stack.NFOutput, Priority: NewIntPriority(0)}
+	if _, err := nf.AddChainToTable(table, "output", info, "", false, 0, nil, linux.NF_DROP); err != nil {
+		t.Fatalf("AddChainToTable: %v", err)
+	}
+	st.SetNFTables(nf)
+	hooks := st.NFTablesForPacket()
+	if hooks != nf {
+		t.Fatal("empty base chain with drop policy did not activate packet hooks")
+	}
+	pkt := makeArbitraryIPv4Packet()
+	defer pkt.DecRef()
+	verdict, err := nf.EvaluateHook(stack.IP, stack.NFOutput, pkt, nil, 0)
+	if err != nil || verdict.Code != VC(linux.NF_DROP) {
+		t.Fatalf("empty output chain returned %v, %v; want drop", verdict, err)
+	}
+	st.SetNFTables(newNFTablesStd())
+	if st.NFTablesForPacket() != nil {
+		t.Error("packet hooks remained active after replacing the ruleset")
+	}
+}
+
+func TestNATUsesStackConnTrack(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Close)
+	nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat)
+	if nf.GetConnTrack() != st.IPTables().EnableConnTrack() {
+		t.Fatal("nftables and iptables track the same flow in different tables")
+	}
+
+	next := nf.DeepCopy()
+	if deleted, err := next.DeleteTable(stack.IP, "test"); !deleted || err != nil {
+		t.Fatalf("DeleteTable: deleted = %t, error = %v", deleted, err)
+	}
+	st.SetNFTables(next)
+	if st.NFTablesForPacket() != nil {
+		t.Error("removing the last NAT chain left packet hooks active")
+	}
+	if track, nat := nf.FlowHooks(stack.IP); !track || !nat {
+		t.Error("removing a copied table altered the original hooks")
+	}
+}
+
+func TestPacketTrackingFollowsFamilyAndRuleLifetime(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	nf := newOutputInterfaceNFTables(t, st, BaseChainTypeFilter, &ctGet{key: linux.NFT_CT_STATE})
+	check := func(nf *NFTables, want bool) {
+		t.Helper()
+		pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+		defer pkt.DecRef()
+		if _, err := nf.EvaluateHook(stack.IP, stack.NFOutput, pkt, nil, 0); err != nil {
+			t.Fatalf("EvaluateHook: %v", err)
+		}
+		if got := pkt.IsConnTrackConfigured(); got != want {
+			t.Errorf("IPv4 packet tracked = %t, want %t", got, want)
+		}
+	}
+	check(nf, true)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: header.IPv6MinimumSize + header.UDPMinimumSize})
+	defer pkt.DecRef()
+	pkt.NetworkProtocolNumber, pkt.TransportProtocolNumber = header.IPv6ProtocolNumber, header.UDPProtocolNumber
+	header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize)).Encode(&header.UDPFields{SrcPort: 1234, DstPort: 4321, Length: header.UDPMinimumSize})
+	header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize)).Encode(&header.IPv6Fields{
+		SrcAddr:           netip.MustParseAddr("2001:db8::1"),
+		DstAddr:           netip.MustParseAddr("2001:db8::2"),
+		TransportProtocol: header.UDPProtocolNumber,
+		PayloadLength:     header.UDPMinimumSize,
+	})
+	if _, err := nf.EvaluateHook(stack.IP6, stack.NFOutput, pkt, nil, 0); err != nil || pkt.IsConnTrackConfigured() {
+		t.Fatalf("IPv4-only rule: IPv6 tracked = %t, error = %v", pkt.IsConnTrackConfigured(), err)
+	}
+	next := nf.DeepCopy()
+	chain, err := next.GetChain(stack.IP, "test", "postrouting")
+	if err != nil {
+		t.Fatalf("GetChain: %v", err)
+	}
+	chain.DeleteAllRules()
+	check(next, false)
+	check(nf, true)
+}
+
 // TestBaseChainEvalOrder tests that base chains are evaluated in priority order.
 func TestBaseChainEvalOrder(t *testing.T) {
 	nf := newNFTablesStd()
@@ -6585,8 +6678,6 @@ func TestMasqueradeOutputInterface(t *testing.T) {
 				st := newOutputInterfaceStack(t)
 				defer st.Destroy()
 				nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat, target.op(t))
-				nf.InitConnTrackOnce()
-				nf.SetNATState(true)
 
 				pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
 				defer pkt.DecRef()

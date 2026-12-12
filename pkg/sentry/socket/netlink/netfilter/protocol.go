@@ -43,7 +43,7 @@ var _ netlink.Protocol = (*Protocol)(nil)
 
 // NewProtocol creates a NETLINK_NETFILTER netlink.Protocol.
 func NewProtocol(t *kernel.Task) (netlink.Protocol, *syserr.Error) {
-	if !nftables.IsNFTablesEnabled() {
+	if _, ok := t.NetworkNamespace().Stack().(*netstack.Stack); !ok {
 		return nil, syserr.ErrProtocolNotSupported
 	}
 
@@ -77,9 +77,12 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 		return syserr.ErrNotPermittedNet
 	}
 
-	// TODO: b/434785410 - Support batch messages.
 	if hdr.Type == linux.NFNL_MSG_BATCH_BEGIN {
 		ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
+		if !nftables.IsNFTablesEnabled() {
+			netlink.DumpErrorMessage(hdr, ms, syserr.ErrNotSupported)
+			return s.SendResponse(ctx, ms)
+		}
 		if err := p.receiveBatchMessage(ctx, ms, buf); err != nil {
 			log.Debugf("Nftables: Failed to process batch message: %v", err)
 			netlink.DumpErrorMessage(hdr, ms, err.GetError())
@@ -859,7 +862,7 @@ func (p *Protocol) deleteChain(nft *nftables.NFTables, attrs map[uint16]nlmsg.By
 const maxExprs = 128
 
 // newRule creates a new rule in the given chain.
-func (p *Protocol) newRule(nft *nftables.NFTables, st *stack.Stack, attrs map[uint16]nlmsg.BytesView, family stack.AddressFamily, msgFlags uint16, ms *nlmsg.MessageSet) *syserr.AnnotatedError {
+func (p *Protocol) newRule(nft *nftables.NFTables, attrs map[uint16]nlmsg.BytesView, family stack.AddressFamily, msgFlags uint16, ms *nlmsg.MessageSet) *syserr.AnnotatedError {
 	tabNameBytes, ok := attrs[linux.NFTA_RULE_TABLE]
 	if !ok {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: NFTA_CHAIN_TABLE attribute is malformed or not found")
@@ -960,7 +963,7 @@ func (p *Protocol) newRule(nft *nftables.NFTables, st *stack.Stack, attrs map[ui
 	// TODO: b/486197011 - Support uninitialized register verification in gvisor.
 	// Should reject the rule if any of the registers are uninitialized.
 	for _, exprInfo := range exprInfos {
-		err = rule.AddOpFromExprInfo(nft, tab, exprInfo)
+		err = rule.AddOpFromExprInfo(tab, exprInfo)
 		// TODO - b/434244017: Create a copy of nftables structure when modifying the table.
 		// Because we will create a copy of the table, no cleanup is necessary on the error case.
 		// The table will simply be reverted to the original state.
@@ -993,12 +996,6 @@ func (p *Protocol) newRule(nft *nftables.NFTables, st *stack.Stack, attrs map[ui
 	}
 	if err != nil {
 		return err
-	}
-
-	// Once we have a at least one rule registered on a base chain, nftables can
-	// be called to potentially filter the packet.
-	if !st.IsNFTablesConfigured() && chain.IsBaseChain() {
-		st.SetNFTablesConfigured(true)
 	}
 
 	// TODO - b/434244017: Support validating the entire table before returning.
@@ -1207,6 +1204,20 @@ func netlinkMsgPayloadSize(h *linux.NetlinkMessageHeader) int {
 //     are dropped, Go's garbage collector should reclaim it.
 func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	hdr := msg.Header()
+	switch hdr.NetFilterSubsysID() {
+	case linux.NFNL_SUBSYS_IPSET:
+		return processIPSet(ctx, s, s.Stack().(*netstack.Stack).Stack, msg, ms)
+	case linux.NFNL_SUBSYS_CTNETLINK:
+		return processConntrack(ctx, s, s.Stack().(*netstack.Stack).Stack, msg, ms)
+	case linux.NFNL_SUBSYS_CTNETLINK_EXP:
+		return processExpect(msg, ms)
+	case linux.NFNL_SUBSYS_NFTABLES, linux.NFNL_SUBSYS_NFT_COMPAT:
+		if !nftables.IsNFTablesEnabled() {
+			return syserr.ErrNotSupported
+		}
+	default:
+		return syserr.ErrNotSupported
+	}
 
 	// Netlink message payloads must be of at least the size of the genmsg.
 	// Return early if it is not, from linux/net/netfilter/nfnetlink.c.
@@ -1487,7 +1498,7 @@ func (p *Protocol) processBatchMessage(ctx context.Context, buf []byte, ms *nlms
 		case linux.NFT_MSG_DELCHAIN, linux.NFT_MSG_DESTROYCHAIN:
 			subErr = p.deleteChain(nftCopy, attrs, family, hdr.Flags, hdr.NetFilterMsgType(), ms)
 		case linux.NFT_MSG_NEWRULE:
-			subErr = p.newRule(nftCopy, st, attrs, family, hdr.Flags, ms)
+			subErr = p.newRule(nftCopy, attrs, family, hdr.Flags, ms)
 		case linux.NFT_MSG_DELRULE, linux.NFT_MSG_DESTROYRULE:
 			subErr = nftCopy.DeleteRule(attrs, family, hdr.NetFilterMsgType(), ms)
 		case linux.NFT_MSG_NEWSET:

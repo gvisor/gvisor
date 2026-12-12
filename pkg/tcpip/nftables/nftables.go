@@ -184,13 +184,16 @@ func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NF
 	var e []*extraEvaluator
 	// Get ConnTrack evaluator.
 	connTrackHookPriority, connTrackOk := stack.NfConnTrackPriority(hook)
-	if nf.connTrack != nil && connTrackOk {
+	track, nat := nf.FlowHooks(family)
+	if track && connTrackOk {
 		e = append(e, &extraEvaluator{
 			priority: connTrackHookPriority,
 			handle: func() *syserr.AnnotatedError {
 				switch hook {
 				case stack.NFPrerouting, stack.NFOutput:
-					nf.connTrack.GetConnAndUpdatePkt(pkt, hook == stack.NFOutput /* skipChecksumValidation */)
+					if !pkt.IsConnTrackConfigured() {
+						nf.connTrack.GetConnAndUpdatePkt(pkt, hook == stack.NFOutput /* skipChecksumValidation */)
+					}
 				case stack.NFInput, stack.NFPostrouting:
 					if !pkt.FinalizeConnTrack() {
 						return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("failed to finalize connTrack for packet: %v", pkt))
@@ -198,22 +201,47 @@ func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NF
 				}
 				return nil
 			}})
+
 	}
 	// Get NAT evaluator.
 	natHookPriority, natOk := stack.NfNATPriority(hook)
-	if nf.natEnabled && natOk {
+	if nat && natOk {
 		e = append(e, &extraEvaluator{
 			priority: natHookPriority,
 			handle: func() *syserr.AnnotatedError {
+				if !pkt.IsConnTrackConfigured() || pkt.NATDone(stack.NfHookToNATType(hook)) {
+					return nil
+				}
 				return nf.evaluateNAT(pkt, route, outNICID, hook, family, regs)
 			},
 		})
+
 	}
 	// Sort the evaluators by priority.
 	slices.SortFunc(e, func(a, b *extraEvaluator) int {
 		return a.priority - b.priority
 	})
 	return e
+}
+
+// HasPacketHooks reports whether the ruleset evaluates chains or maintains tracked flows.
+func (nf *NFTables) HasPacketHooks() bool {
+	for _, users := range nf.flowUsers {
+		if users.trackedRules != 0 {
+			return true
+		}
+	}
+	for _, filter := range nf.filters {
+		if filter == nil {
+			continue
+		}
+		for _, hook := range filter.hfStacks {
+			if len(hook.baseChains) != 0 || len(hook.natBaseChains) != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (nf *NFTables) getBaseChainsForEvaluation(family stack.AddressFamily, hook stack.NFHook, natChains bool) ([]*Chain, *syserr.AnnotatedError) {
@@ -752,12 +780,9 @@ func (nf *NFTables) AddChainToTable(tab *Table, chainName string, bcInfo *BaseCh
 			return nil, err
 		}
 
-		// Initialize ConnTrack and NAT when the first nat expression is added to the rule.
-		// No locks are needed as each update happens
-		// in a new copy.
 		if bcInfo.BcType == BaseChainTypeNat {
 			nf.InitConnTrackOnce()
-			nf.SetNATState(true /*enabled*/)
+			nf.flowUsers[tab.GetAddressFamily()].natChains++
 		}
 	}
 	return chain, nil
@@ -839,9 +864,14 @@ func (nf *NFTables) addChainToCache(c *Chain) *syserr.AnnotatedError {
 // No need to lock the mutex as each NFTables update
 // happens in a new copy of the NFTables struct.
 func (nf *NFTables) InitConnTrackOnce() {
-	if nf.connTrack == nil {
-		nf.connTrack, nf.connTrackReaper = stack.NewConnTrackWithReaper(nf.clock, &nf.rng, nil /* seed */)
+	if nf.connTrack != nil {
+		return
 	}
+	if nf.stack != nil {
+		nf.connTrack = nf.stack.IPTables().EnableConnTrack()
+		return
+	}
+	nf.connTrack, nf.connTrackReaper = stack.NewConnTrackWithReaper(nf.clock, &nf.rng, nil /* seed */)
 }
 
 // GetConnTrack returns the conntrack.
@@ -849,14 +879,24 @@ func (nf *NFTables) GetConnTrack() *stack.ConnTrack {
 	return nf.connTrack
 }
 
-// SetNATState sets the NAT state of the NFTables object.
-// Every new connection needs to go through the NAT configuration
-// even if there are no NAT rules to apply.
-// This variable is used to skip these NAT configurations
-// for the new connections and gets only
-// enabled when a NAT chain is added.
-func (nf *NFTables) SetNATState(enabled bool) {
-	nf.natEnabled = enabled
+// FlowHooks reports which hooks have users in this packet family.
+func (nf *NFTables) FlowHooks(family stack.AddressFamily) (track, nat bool) {
+	users := nf.flowUsers[family]
+	if family == stack.IP || family == stack.IP6 {
+		users.natChains += nf.flowUsers[stack.Inet].natChains
+		users.trackedRules += nf.flowUsers[stack.Inet].trackedRules
+	}
+	return users.natChains != 0 || users.trackedRules != 0, users.natChains != 0
+}
+
+func (r *Rule) usesConnTrack() bool {
+	for _, op := range r.ops {
+		switch op.(type) {
+		case *ctGet, *ctSet, *compatCTMatch, *natOp, *masqOp, *compatNATTarget, *compatMASQTarget:
+			return true
+		}
+	}
+	return false
 }
 
 //
@@ -1085,6 +1125,9 @@ func (t *Table) addChain(name string, info *BaseChainInfo, comment string, error
 func (t *Table) deleteChain(c *Chain) bool {
 	// Detaches the chain from the pipeline if it's a base chain.
 	if c.baseChainInfo != nil {
+		if c.baseChainInfo.BcType == BaseChainTypeNat {
+			t.afFilter.nftState.flowUsers[t.GetAddressFamily()].natChains--
+		}
 		hfStack := t.afFilter.hfStacks[c.baseChainInfo.Hook]
 		if err := hfStack.detachBaseChain(c); err != nil {
 			panic(fmt.Sprintf("failed to detach base chain %s from hook %v: %v", c.GetName(), c.baseChainInfo.Hook, err))
@@ -1377,6 +1420,11 @@ func (c *Chain) RegisterRule(rule *Rule, index int) *syserr.AnnotatedError {
 	}
 
 	// Assigns chain to rule and adds rule to chain's rule list at given index with the given handle.
+	if rule.usesConnTrack() {
+		nf := c.table.afFilter.nftState
+		nf.InitConnTrackOnce()
+		nf.flowUsers[c.GetAddressFamily()].trackedRules++
+	}
 	rule.chain = c
 	rule.handle = c.table.getNewHandle()
 	c.handleToRule[rule.handle] = rule
@@ -1421,6 +1469,9 @@ func (c *Chain) UnregisterRuleByIndex(index int) (*Rule, *syserr.AnnotatedError)
 		index = c.RuleCount() - 1
 	}
 	c.rules = append(c.rules[:index], c.rules[index+1:]...)
+	if rule.usesConnTrack() {
+		c.table.afFilter.nftState.flowUsers[c.GetAddressFamily()].trackedRules--
+	}
 	rule.chain = nil
 	delete(c.handleToRule, rule.handle)
 	return rule, nil
@@ -1550,7 +1601,7 @@ func (r *Rule) addOperation(op operation) *syserr.AnnotatedError {
 }
 
 // AddOpFromExprInfo adds an operation to the rule given the expression information.
-func (r *Rule) AddOpFromExprInfo(nf *NFTables, tab *Table, exprInfo ExprInfo) *syserr.AnnotatedError {
+func (r *Rule) AddOpFromExprInfo(tab *Table, exprInfo ExprInfo) *syserr.AnnotatedError {
 	// Centralized here so that operations can do their own validation when being created.
 	var op operation
 	var err *syserr.AnnotatedError
@@ -1613,12 +1664,8 @@ func (r *Rule) AddOpFromExprInfo(nf *NFTables, tab *Table, exprInfo ExprInfo) *s
 		return syserr.NewAnnotatedError(syserr.ErrNoFileOrDir, fmt.Sprintf("unknown expression type not found: %s", exprInfo.ExprName))
 	}
 
-	if exprOpType == OpTypeCT || exprOpType == OpTypeNAT || exprOpType == OpTypeMasq || exprOpType == OpTypeMatch || exprOpType == OpTypeTarget {
-		// NAT, Masq, and xtables operations require connection tracking.
-		nf.InitConnTrackOnce()
-	}
-
 	return r.addOperation(op)
+
 }
 
 // GetChain returns the chain that the rule is registered to.
@@ -1816,10 +1863,12 @@ func (c *Chain) deleteRuleAtIndex(index int) *syserr.AnnotatedError {
 	if index < 0 || index >= len(c.rules) {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("invalid rule index %d for chain %s", index, c.name))
 	}
-	rule := c.rules[index]
+	rule, err := c.UnregisterRuleByIndex(index)
+	if err != nil {
+		return err
+	}
 	rule.destroy()
-	_, err := c.UnregisterRuleByIndex(index)
-	return err
+	return nil
 }
 
 // DeleteRule removes the rule from the chain.
@@ -1836,6 +1885,9 @@ func (c *Chain) DeleteRule(rule *Rule) *syserr.AnnotatedError {
 // Ref: net/netfilter/nf_tables_api.c:nft_delrule_by_chain
 func (c *Chain) DeleteAllRules() {
 	for _, rule := range c.rules {
+		if rule.usesConnTrack() {
+			c.table.afFilter.nftState.flowUsers[c.GetAddressFamily()].trackedRules--
+		}
 		rule.destroy()
 	}
 	c.rules = nil

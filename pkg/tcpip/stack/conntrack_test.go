@@ -17,6 +17,7 @@ package stack
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
@@ -25,6 +26,266 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack"
 )
+
+func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
+	ct := ConnTrack{
+		clock: faketime.NewManualClock(),
+	}
+	ct.init()
+
+	pkt := genTCPPacket(genTCPOpts{})
+	defer pkt.DecRef()
+
+	tu := ct.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
+	if tu == nil {
+		t.Fatal("getConnAndUpdate() returned nil tuple")
+	}
+
+	key := tupleOfID(tu.tupleID)
+	if _, ok := ct.Lookup(key); ok {
+		t.Fatalf("Lookup(%v) before finalize = found, want not found", key)
+	}
+	if !tu.conn.finalize() {
+		t.Fatal("conn.finalize() = false, want true")
+	}
+
+	got, ok := ct.Lookup(tupleOfID(tu.tupleID.reply()))
+	if !ok {
+		t.Fatal("Lookup(reply) = not found, want found")
+	}
+	if got.Original != key {
+		t.Fatalf("Lookup(reply).Original = %v, want %v", got.Original, key)
+	}
+
+	if !got.SetMark(0xabc, 0xfff) {
+		t.Fatal("SetMark(0xabc, 0xfff) = false, want true")
+	}
+	if !got.SetMark(0x310, 0xf0) {
+		t.Fatal("SetMark(0x310, 0xf0) = false, want true")
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after SetMark = not found, want found", key)
+	}
+	if got.Mark != 0x91c {
+		t.Fatalf("Lookup(%v) after SetMark: Mark = %#x, want 0x91c", key, got.Mark)
+	}
+
+	wantCounters := [2]ConntrackCounters{
+		{Packets: 1, Bytes: uint64(pkt.Size())},
+		{},
+	}
+	if counters := got.TakeCounters(); counters != wantCounters {
+		t.Fatalf("TakeCounters() = %+v, want %+v", counters, wantCounters)
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after TakeCounters = not found, want found", key)
+	}
+	if want := ([2]ConntrackCounters{}); got.Counters != want {
+		t.Fatalf("Lookup(%v) after TakeCounters: Counters = %+v, want %+v", key, got.Counters, want)
+	}
+
+	originalID := got.ID
+	if !got.Delete() {
+		t.Fatal("first Delete() = false, want true")
+	}
+	if got.Delete() {
+		t.Fatal("second Delete() = true, want false")
+	}
+
+	if _, ok := ct.Lookup(key); ok {
+		t.Fatalf("Lookup(%v) after Delete = found, want not found", key)
+	}
+
+	tu = ct.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
+	if tu == nil {
+		t.Fatal("getConnAndUpdate() after Delete returned nil tuple")
+	}
+	if !tu.conn.finalize() {
+		t.Fatal("conn.finalize() after Delete = false, want true")
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after recreation = not found, want found", key)
+	}
+	if got.ID == originalID {
+		t.Fatalf("recreated connection reused ID %d", originalID)
+	}
+	if got.Mark != 0 {
+		t.Fatalf("recreated Lookup(%v): Mark = %#x, want 0", key, got.Mark)
+	}
+	if got.Counters[0].Packets != 1 {
+		t.Fatalf(
+			"recreated Lookup(%v): original counters = %+v, want 1 packet",
+			key,
+			got.Counters[0],
+		)
+	}
+}
+
+func TestConntrackRelatedICMPDoesNotRefreshUDP(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	udp := v6PacketBuffer()
+	defer udp.DecRef()
+	tuple := ct.getConnAndUpdate(udp, true)
+	if tuple == nil || !tuple.conn.finalize() {
+		t.Fatal("failed to confirm UDP flow")
+	}
+	clock.Advance(1)
+	key := tupleOfID(tuple.tupleID)
+	before, ok := ct.Lookup(key)
+	if !ok {
+		t.Fatal("missing UDP flow")
+	}
+	pkt := NewPacketBuffer(PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv6MinimumSize + header.ICMPv6MinimumSize,
+		Payload:            udp.ToBuffer(),
+	})
+	defer pkt.DecRef()
+	pkt.NetworkProtocolNumber, pkt.TransportProtocolNumber = header.IPv6ProtocolNumber, header.ICMPv6ProtocolNumber
+	icmp := header.ICMPv6(pkt.TransportHeader().Push(header.ICMPv6MinimumSize))
+	icmp.SetType(header.ICMPv6DstUnreachable)
+	icmp.SetCode(header.ICMPv6PortUnreachable)
+	header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize)).Encode(&header.IPv6Fields{
+		SrcAddr:           key.Dst,
+		DstAddr:           key.Src,
+		TransportProtocol: header.ICMPv6ProtocolNumber,
+		PayloadLength:     uint16(header.ICMPv6MinimumSize + udp.Size()),
+	})
+	if related := ct.getConnAndUpdate(pkt, true); related != &tuple.conn.reply {
+		t.Fatal("ICMP error did not associate with UDP reply tuple")
+	}
+	after, ok := ct.Lookup(key)
+	if !ok || after.Counters != before.Counters || after.Status != before.Status || after.Timeout != before.Timeout {
+		t.Errorf("ICMP error changed UDP flow: before %+v, after %+v, live = %t", before, after, ok)
+	}
+}
+
+func TestConntrackUDPStreamTimeout(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	pkt := v6PacketBuffer()
+	defer pkt.DecRef()
+	tuple := ct.getConnAndUpdate(pkt, true)
+	if tuple == nil || !tuple.conn.finalize() {
+		t.Fatal("failed to confirm UDP flow")
+	}
+	key := tupleOfID(tuple.tupleID)
+	check := func(timeout time.Duration, status uint32) {
+		t.Helper()
+		entry, ok := ct.Lookup(key)
+		if !ok || entry.Timeout != timeout || entry.Status&(conntrackStatusSeenReply|conntrackStatusAssured) != status {
+			t.Fatalf("live = %t, timeout = %v, status = %#x, want %v and reply/assured bits %#x", ok, entry.Timeout, entry.Status, timeout, status)
+		}
+	}
+	check(30*time.Second, 0)
+	reply := v6PacketBuffer()
+	defer reply.DecRef()
+	ip := header.IPv6(reply.NetworkHeader().Slice())
+	ip.SetSourceAddress(key.Dst)
+	ip.SetDestinationAddress(key.Src)
+	udp := header.UDP(reply.TransportHeader().Slice())
+	udp.SetSourcePort(key.DstPort)
+	udp.SetDestinationPort(key.SrcPort)
+	scanned, ok := ct.Lookup(key)
+	if !ok {
+		t.Fatal("UDP flow disappeared before its reply")
+	}
+	ct.getConnAndUpdate(reply, true)
+	if scanned.DeleteIfMatch(ConntrackMatch{StatusMask: conntrackStatusSeenReply}) {
+		t.Fatal("an unreplied-only flush deleted a flow that received a reply after scanning")
+	}
+	check(30*time.Second, conntrackStatusSeenReply)
+	clock.Advance(2 * time.Second)
+	ct.getConnAndUpdate(pkt, true)
+	check(30*time.Second, conntrackStatusSeenReply)
+	clock.Advance(time.Second)
+	ct.getConnAndUpdate(pkt, true)
+	check(120*time.Second, conntrackStatusSeenReply|conntrackStatusAssured)
+	clock.Advance(121 * time.Second)
+	if _, live := ct.Lookup(key); live {
+		t.Error("UDP stream outlived its timeout")
+	}
+}
+
+func TestConntrackEchoTimeout(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	pkt := NewPacketBuffer(PacketBufferOptions{ReserveHeaderBytes: header.IPv6MinimumSize + header.ICMPv6MinimumSize})
+	defer pkt.DecRef()
+	pkt.NetworkProtocolNumber, pkt.TransportProtocolNumber = header.IPv6ProtocolNumber, header.ICMPv6ProtocolNumber
+	echo := header.ICMPv6(pkt.TransportHeader().Push(header.ICMPv6MinimumSize))
+	echo.SetType(header.ICMPv6EchoRequest)
+	echo.SetIdent(1)
+	header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize)).Encode(&header.IPv6Fields{
+		SrcAddr:           srcAddr,
+		DstAddr:           dstAddr,
+		TransportProtocol: header.ICMPv6ProtocolNumber,
+		PayloadLength:     header.ICMPv6MinimumSize,
+	})
+	tuple := ct.getConnAndUpdate(pkt, true)
+	if tuple == nil || !tuple.conn.finalize() {
+		t.Fatal("failed to confirm echo flow")
+	}
+	key := tupleOfID(tuple.tupleID)
+	if entry, ok := ct.Lookup(key); !ok || entry.Timeout != 30*time.Second {
+		t.Fatalf("echo timeout = %v, live = %t, want 30s and live", entry.Timeout, ok)
+	}
+	clock.Advance(31 * time.Second)
+	if _, live := ct.Lookup(key); live {
+		t.Error("echo flow outlived its timeout")
+	}
+}
+
+func TestConntrackTCPHandshakeAndClose(t *testing.T) {
+	ct := ConnTrack{clock: faketime.NewManualClock()}
+	ct.init()
+	var key ConntrackTuple
+	for _, step := range []struct {
+		reply   bool
+		seq     uint32
+		ack     uint32
+		flags   header.TCPFlags
+		state   uint8
+		timeout time.Duration
+		assured bool
+	}{
+		{false, 10, 0, header.TCPFlagSyn, 1, 120 * time.Second, false},
+		{true, 20, 11, header.TCPFlagSyn | header.TCPFlagAck, 2, 60 * time.Second, false},
+		{false, 11, 21, header.TCPFlagAck, 3, 5 * 24 * time.Hour, true},
+		{false, 11, 21, header.TCPFlagFin | header.TCPFlagAck, 4, 120 * time.Second, true},
+		{true, 21, 12, header.TCPFlagAck, 5, 60 * time.Second, true},
+		{true, 21, 12, header.TCPFlagFin | header.TCPFlagAck, 6, 30 * time.Second, true},
+		{false, 12, 22, header.TCPFlagAck, 7, 120 * time.Second, true},
+	} {
+		opts := genTCPOpts{seqNum: &step.seq, ackNum: &step.ack, flags: &step.flags}
+		if step.reply {
+			opts.srcAddr, opts.dstAddr = &key.Dst, &key.Src
+			opts.srcPort, opts.dstPort = &key.DstPort, &key.SrcPort
+		}
+		pkt := genTCPPacket(opts)
+		tuple := ct.getConnAndUpdate(pkt, true)
+		pkt.DecRef()
+		if tuple == nil || !tuple.conn.finalize() {
+			t.Fatalf("failed to confirm TCP segment %+v", step)
+		}
+		if !key.Src.IsValid() {
+			key = tupleOfID(tuple.tupleID)
+		}
+		entry, live := ct.Lookup(key)
+		if !live || entry.TCPState != step.state || entry.Timeout != step.timeout || (entry.Status&conntrackStatusAssured != 0) != step.assured {
+			t.Fatalf("after %+v: live = %t, TCP state = %d, timeout = %v, status = %#x", step, live, entry.TCPState, entry.Timeout, entry.Status)
+		}
+	}
+}
 
 func TestReap(t *testing.T) {
 	// Initialize conntrack.
@@ -45,7 +306,8 @@ func TestReap(t *testing.T) {
 	// reaping is unestablishedTimeout.
 	pkt1 := genTCPPacket(genTCPOpts{})
 	pkt1.tuple = ct.getConnAndUpdate(pkt1, true /* skipChecksumValidation */)
-	if IPTHandlePacket(pkt1, Output, &rt) {
+	IPTHandlePacket(pkt1, Output, &rt)
+	if pkt1.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -55,7 +317,8 @@ func TestReap(t *testing.T) {
 	clock.Advance(unestablishedTimeout / 2)
 	pkt2 := genTCPPacket(genTCPOpts{})
 	pkt2.tuple = ct.getConnAndUpdate(pkt2, true /* skipChecksumValidation */)
-	if IPTHandlePacket(pkt2, Output, &rt) {
+	IPTHandlePacket(pkt2, Output, &rt)
+	if pkt2.NATDone(DNAT) {
 		t.Fatal("handlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -71,6 +334,7 @@ func TestReap(t *testing.T) {
 	clock.Advance(unestablishedTimeout / 2)
 	ct.reapEverything()
 	ct.checkNumTuples(t, 0)
+
 }
 
 func TestWindowScaling(t *testing.T) {
@@ -174,7 +438,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:     &responderPort,
 	})
 	synPkt.tuple = ct.getConnAndUpdate(synPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(synPkt, Output, &rt) {
+	IPTHandlePacket(synPkt, Output, &rt)
+	if synPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -206,7 +471,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:     &originatorPort,
 	})
 	synAckPkt.tuple = ct.getConnAndUpdate(synAckPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(synAckPkt, Prerouting, &rt) {
+	IPTHandlePacket(synAckPkt, Prerouting, &rt)
+	if synAckPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 2)
@@ -237,7 +503,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:    &responderPort,
 	})
 	ackPkt.tuple = ct.getConnAndUpdate(ackPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(ackPkt, Output, &rt) {
+	IPTHandlePacket(ackPkt, Output, &rt)
+	if ackPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 2)
