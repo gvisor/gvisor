@@ -27,13 +27,7 @@ import (
 // (oif, oifname, masquerade), whether or not route is set.
 type NFTablesInterface interface {
 	HasPacketHooks() bool
-	GetConnTrack() *ConnTrack
-	NATEnabled() bool
-	CheckPrerouting(pkt *PacketBuffer, route *Route, af AddressFamily) bool
-	CheckInput(pkt *PacketBuffer, route *Route, af AddressFamily) bool
-	CheckForward(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, af AddressFamily) bool
-	CheckOutput(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, af AddressFamily) bool
-	CheckPostrouting(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, af AddressFamily) bool
+	CheckIPHook(h IPTablesHook) bool
 	CheckIngress(pkt *PacketBuffer, route *Route, af AddressFamily) bool
 	CheckEgress(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, af AddressFamily) bool
 }

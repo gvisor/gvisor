@@ -923,13 +923,6 @@ func (e *endpoint) WritePacket(r *stack.Route, params stack.NetworkHeaderParams,
 		return nil
 	}
 
-	if nft != nil {
-		if !nft.CheckOutput(pkt, r, r.OutgoingNIC(), stack.IP6) {
-			// nftables is telling us to drop the packet.
-			return nil
-		}
-	}
-
 	// If the packet is manipulated as per DNAT Output rules, handle packet
 	// based on destination address and do not send the packet to link
 	// layer.
@@ -1003,13 +996,6 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol
 		// iptables is telling us to drop the packet.
 		e.stats.ip.IPTablesPostroutingDropped.Increment()
 		return nil
-	}
-
-	if nft != nil {
-		if !nft.CheckPostrouting(pkt, r, r.OutgoingNIC(), stack.IP6) {
-			// nftables is telling us to drop the packet.
-			return nil
-		}
 	}
 
 	stats := e.stats.ip
@@ -1146,18 +1132,10 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 	if ep := e.protocol.findEndpointWithAddress(dstAddr); ep != nil {
 		inNicName := stk.FindNICNameFromID(e.nic.ID())
 		outNicName := stk.FindNICNameFromID(ep.nic.ID())
-		if ok := stk.IPTables().CheckForward(pkt, inNicName, outNicName); !ok {
+		if ok := stk.IPTables().CheckForward(pkt, nil, inNicName, outNicName, stk.NFTablesForPacket()); !ok {
 			// iptables is telling us to drop the packet.
 			e.stats.ip.IPTablesForwardDropped.Increment()
 			return nil
-		}
-
-		if nft := stk.NFTablesForPacket(); nft != nil {
-
-			if !nft.CheckForward(pkt, nil, 0 /* outNICID */, stack.IP6) {
-				// nftables is telling us to drop the packet.
-				return nil
-			}
 		}
 
 		// The packet originally arrived on e so provide its NIC as the input NIC.
@@ -1195,17 +1173,10 @@ func (e *endpoint) forwardPacketWithRoute(route *stack.Route, pkt *stack.PacketB
 
 	inNicName := stk.FindNICNameFromID(e.nic.ID())
 	outNicName := stk.FindNICNameFromID(route.NICID())
-	if ok := stk.IPTables().CheckForward(pkt, inNicName, outNicName); !ok {
+	if ok := stk.IPTables().CheckForward(pkt, route, inNicName, outNicName, stk.NFTablesForPacket()); !ok {
 		// iptables is telling us to drop the packet.
 		e.stats.ip.IPTablesForwardDropped.Increment()
 		return nil
-	}
-
-	if nft := stk.NFTablesForPacket(); nft != nil {
-		if !nft.CheckForward(pkt, route, route.OutgoingNIC(), stack.IP6) {
-			// nftables is telling us to drop the packet.
-			return nil
-		}
 	}
 
 	hopLimit := h.HopLimit()
@@ -1314,13 +1285,6 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 			// iptables is telling us to drop the packet.
 			stats.IPTablesPreroutingDropped.Increment()
 			return
-		}
-
-		if nft != nil {
-			if !nft.CheckPrerouting(pkt, nil, stack.IP6) {
-				// nftables is telling us to drop the packet.
-				return
-			}
 		}
 	}
 
@@ -1578,13 +1542,6 @@ func (e *endpoint) deliverPacketLocally(h header.IPv6, pkt *stack.PacketBuffer, 
 		// iptables is telling us to drop the packet.
 		stats.IPTablesInputDropped.Increment()
 		return
-	}
-
-	if nft != nil {
-		if !nft.CheckInput(pkt, nil, stack.IP6) {
-			// nftables is telling us to drop the packet.
-			return
-		}
 	}
 
 	// Any returned error is only useful for terminating execution early, but
