@@ -386,6 +386,62 @@ func TestHandleExitOOMExitStatus(t *testing.T) {
 	}
 }
 
+// TestShimLogWriterSharedFile verifies that a log file shared by containers is
+// appended to, not truncated, when it is opened again after it was closed, and
+// that paths that differ only in formatting refer to the same file.
+func TestShimLogWriterSharedFile(t *testing.T) {
+	dir := t.TempDir()
+	var base strings.Builder
+	w := &shimLogWriter{base: &base}
+	write := func(s string) {
+		t.Helper()
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatalf("Write(%q): %v", s, err)
+		}
+	}
+	openFiles := func() int {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.files)
+	}
+	shared := filepath.Join(dir, "shared.log")
+	other := filepath.Join(dir, "other.log")
+
+	if err := w.add(dir + "//shared.log"); err != nil {
+		t.Fatalf("add(shared): %v", err)
+	}
+	if err := w.add(shared); err != nil {
+		t.Fatalf("add(shared) again: %v", err)
+	}
+	if got := openFiles(); got != 1 {
+		t.Fatalf("%d log files open for two spellings of the same path, want 1", got)
+	}
+	if err := w.add(other); err != nil {
+		t.Fatalf("add(other): %v", err)
+	}
+	write("one\n")
+
+	// Both users of the shared file go away while another file is open, so
+	// the shared file is closed, and then a new container opens it again.
+	w.release(shared)
+	w.release(dir + "/./shared.log")
+	if got := openFiles(); got != 1 {
+		t.Fatalf("%d log files open after releasing shared, want 1", got)
+	}
+	if err := w.add(shared); err != nil {
+		t.Fatalf("add(shared) after close: %v", err)
+	}
+	write("two\n")
+
+	b, err := os.ReadFile(shared)
+	if err != nil {
+		t.Fatalf("ReadFile(shared.log): %v", err)
+	}
+	if got, want := string(b), "one\ntwo\n"; got != want {
+		t.Errorf("shared.log = %q, want %q", got, want)
+	}
+}
+
 // TestInitExitDoesNotBlockOtherContainers verifies that a slow init exit, here
 // a `runsc kill --all` that does not return, does not delay the exit events of
 // other containers served by the same shim. With shim grouping, that is every
@@ -510,6 +566,151 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 		t.Fatalf("releasing runsc kill of slow: %v", err)
 	}
 	waitExit("slow", "slow")
+}
+
+// TestShimLogWriter verifies how the shim log follows the containers of a
+// grouped shim: each container's log file gets the log from the container's
+// creation to its deletion, containers whose log_path resolves to the same
+// file share one open file, and a file that fails does not stop the others.
+func TestShimLogWriter(t *testing.T) {
+	dir := t.TempDir()
+	var base strings.Builder
+	w := &shimLogWriter{base: &base}
+	write := func(s string) {
+		t.Helper()
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatalf("Write(%q): %v", s, err)
+		}
+	}
+	readLog := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		return string(b)
+	}
+	openFiles := func() int {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.files)
+	}
+
+	a, b, shared := filepath.Join(dir, "a.log"), filepath.Join(dir, "sub", "b.log"), filepath.Join(dir, "shared.log")
+	for _, path := range []string{a, b, shared, shared} {
+		if err := w.add(path); err != nil {
+			t.Fatalf("add(%s): %v", path, err)
+		}
+	}
+	if got := openFiles(); got != 3 {
+		t.Fatalf("%d log files open, want 3", got)
+	}
+	write("one\n")
+
+	w.release(a)
+	w.release(shared)
+	if got := openFiles(); got != 2 {
+		t.Fatalf("%d log files open after releasing a and one user of shared, want 2", got)
+	}
+	write("two\n")
+
+	// A log file that fails to write must not stop the log from reaching
+	// the others.
+	w.mu.Lock()
+	w.files[b].f.Close()
+	w.mu.Unlock()
+	write("three\n")
+
+	if got, want := base.String(), "one\ntwo\nthree\n"; got != want {
+		t.Errorf("base log = %q, want %q", got, want)
+	}
+	if got, want := readLog("a.log"), "one\n"; got != want {
+		t.Errorf("a.log = %q, want %q", got, want)
+	}
+	if got, want := readLog("sub/b.log"), "one\ntwo\n"; got != want {
+		t.Errorf("sub/b.log = %q, want %q", got, want)
+	}
+	if got, want := readLog("shared.log"), "one\ntwo\nthree\n"; got != want {
+		t.Errorf("shared.log = %q, want %q", got, want)
+	}
+
+	w.release(shared)
+	w.release(shared) // More releases than adds are ignored.
+	w.release(filepath.Join(dir, "never-added.log"))
+	if got := openFiles(); got != 1 {
+		t.Errorf("%d log files open after releasing shared, want 1 (sub/b.log)", got)
+	}
+}
+
+// TestShimLogWriterKeepsLastFile verifies that the last log file stays open
+// after its container is deleted, so that it gets what the shim logs as it
+// shuts down, until another container's file is added. Without grouping, a
+// shim has a single container and its file stays open for the life of the
+// shim.
+func TestShimLogWriterKeepsLastFile(t *testing.T) {
+	dir := t.TempDir()
+	var base strings.Builder
+	w := &shimLogWriter{base: &base}
+	write := func(s string) {
+		t.Helper()
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatalf("Write(%q): %v", s, err)
+		}
+	}
+	readLog := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		return string(b)
+	}
+	openFiles := func() int {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.files)
+	}
+	add := func(name string) {
+		t.Helper()
+		if err := w.add(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("add(%s): %v", name, err)
+		}
+	}
+
+	add("first.log")
+	write("created\n")
+	w.release(filepath.Join(dir, "first.log"))
+	write("shutting down\n")
+	w.release(filepath.Join(dir, "first.log")) // More releases than adds are ignored.
+	if got := openFiles(); got != 1 {
+		t.Fatalf("%d log files open after releasing the last one, want 1", got)
+	}
+
+	// Another container: the kept file is closed and the new one is used.
+	add("second.log")
+	write("second container\n")
+	if got := openFiles(); got != 1 {
+		t.Errorf("%d log files open after adding another file, want 1", got)
+	}
+	if got, want := readLog("first.log"), "created\nshutting down\n"; got != want {
+		t.Errorf("first.log = %q, want %q", got, want)
+	}
+	if got, want := readLog("second.log"), "second container\n"; got != want {
+		t.Errorf("second.log = %q, want %q", got, want)
+	}
+
+	// A kept file that is added again is used again, and not closed by the
+	// next add.
+	w.release(filepath.Join(dir, "second.log"))
+	add("second.log")
+	add("third.log")
+	write("both\n")
+	if got, want := readLog("second.log"), "second container\nboth\n"; got != want {
+		t.Errorf("second.log = %q, want %q", got, want)
+	}
+	if got := openFiles(); got != 2 {
+		t.Errorf("%d log files open, want 2", got)
+	}
 }
 
 func TestContainerUpdateNilResources(t *testing.T) {
