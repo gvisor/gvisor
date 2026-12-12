@@ -162,8 +162,12 @@ func (s *Stack) Interfaces() map[int32]inet.Interface {
 	is := make(map[int32]inet.Interface, len(nics))
 	for id, ni := range nics {
 		iface := makeInterfaceInfo(&ni)
-		stats := interfaceStats(&ni)
-		iface.Stats = &stats
+		iface.Stats = &inet.LinkStats{
+			0: ni.RxPackets,
+			1: ni.TxPackets,
+			2: ni.RxBytes,
+			3: ni.TxBytes,
+		}
 		is[int32(id)] = iface
 	}
 	return is

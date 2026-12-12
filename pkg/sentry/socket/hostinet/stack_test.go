@@ -15,13 +15,50 @@
 package hostinet
 
 import (
+	"encoding/binary"
 	"os"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 )
+
+func TestHostLinkStatsPreserveAvailableCounters(t *testing.T) {
+	for _, fields := range []int{23, 25, 26} {
+		data := make([]byte, fields*8)
+		for i := range fields {
+			binary.NativeEndian.PutUint64(data[i*8:], 1<<40+uint64(i))
+		}
+		m := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWLINK})
+		m.Put(&linux.InterfaceInfoMessage{Index: 7})
+		m.PutAttr(linux.IFLA_STATS64, primitive.AsByteSlice(data))
+		msgs, err := syscall.ParseNetlinkMessage(m.Finalize())
+		if err != nil {
+			t.Fatalf("ParseNetlinkMessage: %v", err)
+		}
+		ifs, err := extractInterfaces(msgs)
+		if err != nil {
+			t.Fatalf("extractInterfaces: %v", err)
+		}
+		stats := ifs[7].Stats
+		if stats == nil {
+			t.Fatal("missing link statistics for interface 7")
+		}
+		for i := range 25 {
+			var want uint64
+			if i < fields {
+				want = 1<<40 + uint64(i)
+			}
+			if got := stats[i]; got != want {
+				t.Errorf("host supplied %d fields: counter %d = %d, want %d", fields, i, got, want)
+			}
+		}
+	}
+}
 
 func TestRestoreListenersContinuesAfterFailure(t *testing.T) {
 	// Socket 1: Will fail to restore because we keep the host socket open,
