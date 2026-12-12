@@ -465,6 +465,8 @@ func (s *Set) head(references int) Head {
 }
 
 // countLocked returns the count of live elements and the estimated memory.
+//
+// +checklocks:s.mu
 func (s *Set) countLocked(now time.Duration) (elements, memory int) {
 	const baseSize = 128
 	switch s.spec.kind {
