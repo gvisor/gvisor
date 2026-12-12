@@ -479,20 +479,14 @@ func (fd *specialFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpt
 // AddMapping implements memmap.Mappable.AddMapping.
 func (fd *specialFileFD) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
 	fd.mmapFile.AddMapping(ar, offset)
-	d := fd.dentry()
-	d.inode.mapsMu.Lock()
-	defer d.inode.mapsMu.Unlock()
-	d.inode.mappings.AddMapping(ms, ar, offset, writable)
+	fd.dentry().inode.addMapping(ms, ar, offset, writable)
 	return nil
 }
 
 // RemoveMapping implements memmap.Mappable.RemoveMapping.
 func (fd *specialFileFD) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
 	fd.mmapFile.RemoveMapping(ar, offset)
-	d := fd.dentry()
-	d.inode.mapsMu.Lock()
-	defer d.inode.mapsMu.Unlock()
-	d.inode.mappings.RemoveMapping(ms, ar, offset, writable)
+	fd.dentry().inode.removeMapping(ms, ar, offset, writable)
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.

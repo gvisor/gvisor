@@ -182,10 +182,8 @@ type MemoryFile struct {
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//
 	// evictable is protected by mu.
-	evictable map[EvictableMemoryUser]*evictableMemoryUserInfo
-
-	// evictionWG counts the number of goroutines currently performing evictions.
-	evictionWG sync.WaitGroup
+	evictable map[EvictableMemoryUser]*evictableRangeSet
+	reclaim   reclaimState
 
 	// opts holds options passed to NewMemoryFile. opts is immutable.
 	opts MemoryFileOpts
@@ -298,7 +296,8 @@ type memAcctInfo struct {
 	kind usage.MemoryKind
 
 	// memCgID is the memory cgroup ID to which represented pages are accounted.
-	memCgID uint32
+	memCgID          uint32
+	reclaimableCache bool
 
 	// knownCommitted is true if represented pages are definitely committed.
 	// (If knownCommitted is false, represented pages may or may not be
@@ -318,21 +317,10 @@ type memAcctInfo struct {
 // An EvictableMemoryUser represents a user of MemoryFile-allocated memory that
 // may be asked to deallocate that memory in the presence of memory pressure.
 type EvictableMemoryUser interface {
-	// Evict requests that the EvictableMemoryUser deallocate memory used by
-	// er, which was registered as evictable by a previous call to
-	// MemoryFile.MarkEvictable.
-	//
-	// Evict is not required to deallocate memory. In particular, since pgalloc
-	// must call Evict without holding locks to avoid circular lock ordering,
-	// it is possible that the passed range has already been marked as
-	// unevictable by a racing call to MemoryFile.MarkUnevictable.
-	// Implementations of EvictableMemoryUser must detect such races and handle
-	// them by making Evict have no effect on unevictable ranges.
-	//
-	// After a call to Evict, the MemoryFile will consider the evicted range
-	// unevictable (i.e. it will not call Evict on the same range again) until
-	// informed otherwise by a subsequent call to MarkEvictable.
-	Evict(ctx context.Context, er EvictableRange)
+	// Reclaim visits the user's evictable cache ranges. Use r.NextRange
+	// to select pages, MarkUnevictable to retire them, and r.Reclaimed
+	// to account for each successful eviction.
+	Reclaim(ctx context.Context, r *Reclaim)
 }
 
 // An EvictableRange represents a range of uint64 offsets in an
@@ -344,16 +332,6 @@ type EvictableMemoryUser interface {
 // package, since doing so would create a circular dependency.
 //
 // type EvictableRange <generated using go_generics>
-
-// evictableMemoryUserInfo is the value type of MemoryFile.evictable.
-type evictableMemoryUserInfo struct {
-	// ranges tracks all evictable ranges for the given user.
-	ranges evictableRangeSet
-
-	// If evicting is true, there is a goroutine currently evicting all
-	// evictable ranges for this user.
-	evicting bool
-}
 
 // MemoryFileOpts provides options to NewMemoryFile.
 type MemoryFileOpts struct {
@@ -432,9 +410,8 @@ const (
 	//	out of work (pages to release).
 	DelayedEvictionEnabled
 
-	// DelayedEvictionManual requires that evictable allocations are only
-	// evicted when MemoryFile.StartEvictions() is called. This is extremely
-	// dangerous outside of tests.
+	// DelayedEvictionManual requires an explicit StartReclaim or
+	// DrainEvictions request. This is extremely dangerous outside of tests.
 	DelayedEvictionManual
 )
 
@@ -466,7 +443,7 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 	if f.opts.DelayedEviction == DelayedEvictionEnabled && f.opts.UseHostMemcgPressure {
 		stop, err := hostmm.NotifyCurrentMemcgPressureCallback(func() {
 			f.mu.Lock()
-			startedAny := f.startEvictionsLocked()
+			startedAny := f.startReclaimLocked(ReclaimPressure, 0)
 			f.mu.Unlock()
 			if startedAny {
 				log.Debugf("pgalloc.MemoryFile performing evictions due to memcg pressure")
@@ -495,7 +472,7 @@ func (f *MemoryFile) initFields() {
 	f.unfreeSmall.InsertRange(fullFR, unfreeInfo{})
 	f.unfreeHuge.InsertRange(fullFR, unfreeInfo{})
 	f.subreleased = make(map[uint64]uint64)
-	f.evictable = make(map[EvictableMemoryUser]*evictableMemoryUserInfo)
+	f.evictable = make(map[EvictableMemoryUser]*evictableRangeSet)
 	chunks := []chunkInfo(nil)
 	f.chunks.Store(&chunks)
 }
@@ -555,9 +532,8 @@ type AllocOpts struct {
 	// Kind is the allocation's memory accounting type.
 	Kind usage.MemoryKind
 
-	// MemCgID is the memory cgroup ID and the zero value indicates that
-	// the memory will not be accounted to any cgroup.
-	MemCgID uint32
+	// Charge is the memory cgroup that owns the allocated pages.
+	Charge MemoryCgroupCharge
 
 	// Mode controls the commitment status of returned pages.
 	Mode AllocationMode
@@ -630,6 +606,7 @@ type allocState struct {
 	willCommit bool // either us or our caller
 	recycled   bool
 	huge       bool
+	chargedID  uint32
 }
 
 // Allocate returns a range of initially-zeroed pages of the given length, with
@@ -656,6 +633,9 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	fr, err := f.findAllocatableAndMarkUsed(&alloc)
 	if err != nil {
 		return fr, err
+	}
+	if alloc.chargedID != 0 {
+		opts.Charge.task.ChargedID.Store(alloc.chargedID)
 	}
 
 	var dsts safemem.BlockSeq
@@ -786,6 +766,14 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 		return memmap.FileRange{}, linuxerr.ENOMEM
 	}
 
+	var memCgID uint32
+	if !f.opts.DisableMemoryAccounting {
+		memCgID = alloc.opts.Charge.ID()
+		if f.reclaim.policy != nil && alloc.opts.Charge.task != nil {
+			alloc.chargedID = memCgID
+		}
+	}
+
 	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.
@@ -821,7 +809,8 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 					}
 				}
 				ma.kind = alloc.opts.Kind
-				ma.memCgID = alloc.opts.MemCgID
+				ma.memCgID = memCgID
+				ma.reclaimableCache = false
 				ma.wasteOrReleasing = false
 				return true
 			})
@@ -869,7 +858,7 @@ retryFree:
 	// zeroed, unless SaveOpts.ExcludeCommittedZeroPages is enabled.
 	f.memAcct.InsertRange(fr, memAcctInfo{
 		kind:           alloc.opts.Kind,
-		memCgID:        alloc.opts.MemCgID,
+		memCgID:        memCgID,
 		knownCommitted: false,
 		commitSeq:      f.commitSeq,
 	})
@@ -1478,10 +1467,9 @@ MainLoop:
 			if f.haveWaste {
 				break
 			}
-			if f.opts.DelayedEviction == DelayedEvictionEnabled && !f.opts.UseHostMemcgPressure {
-				// No work to do. Evict any pending evictable allocations to
-				// get more waste pages before going to sleep.
-				f.startEvictionsLocked()
+			if f.reclaim.idlePending {
+				f.reclaim.idlePending = false
+				f.startReclaimLocked(ReclaimIdle, 0)
 			}
 			f.releaseCond.Wait() // releases f.mu while waiting
 		}
@@ -1675,80 +1663,48 @@ func (f *MemoryFile) forEachMappingSlice(fr memmap.FileRange, fn func([]byte)) {
 	})
 }
 
-// MarkEvictable allows f to request memory deallocation by calling
-// user.Evict(er) in the future.
-//
-// Redundantly marking an already-evictable range as evictable has no effect.
 func (f *MemoryFile) MarkEvictable(user EvictableMemoryUser, er EvictableRange) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	info, ok := f.evictable[user]
-	if !ok {
-		info = &evictableMemoryUserInfo{}
-		f.evictable[user] = info
+	ranges := f.evictable[user]
+	if ranges == nil {
+		ranges = &evictableRangeSet{}
+		f.evictable[user] = ranges
 	}
-	gap := info.ranges.LowerBoundGap(er.Start)
-	for gap.Ok() && gap.Start() < er.End {
+	for gap := ranges.LowerBoundGap(er.Start); gap.Ok() && gap.Start() < er.End; {
 		gapER := gap.Range().Intersect(er)
 		if gapER.Length() == 0 {
 			gap = gap.NextGap()
 			continue
 		}
-		gap = info.ranges.Insert(gap, gapER, evictableRangeSetValue{}).NextGap()
+		gap = ranges.Insert(gap, gapER, evictableRangeSetValue{}).NextGap()
 	}
-	if !info.evicting {
-		switch f.opts.DelayedEviction {
-		case DelayedEvictionDisabled:
-			// Kick off eviction immediately.
-			f.startEvictionGoroutineLocked(user, info)
-		case DelayedEvictionEnabled:
-			if !f.opts.UseHostMemcgPressure {
-				// Ensure that the releaser goroutine is running, so that it
-				// can start eviction when necessary.
-				f.releaseCond.Signal()
-			}
+	switch f.opts.DelayedEviction {
+	case DelayedEvictionDisabled:
+		f.startReclaimLocked(ReclaimIdle, 0)
+	case DelayedEvictionEnabled:
+		if !f.opts.UseHostMemcgPressure {
+			f.reclaim.idlePending = true
+			f.releaseCond.Signal()
 		}
 	}
 }
 
-// MarkUnevictable informs f that user no longer considers er to be evictable,
-// so the MemoryFile should no longer call user.Evict(er). Note that, per
-// EvictableMemoryUser.Evict's documentation, user.Evict(er) may still be
-// called even after MarkUnevictable returns due to race conditions, and
-// implementations of EvictableMemoryUser must handle this possibility.
-//
-// Redundantly marking an already-unevictable range as unevictable has no
-// effect.
 func (f *MemoryFile) MarkUnevictable(user EvictableMemoryUser, er EvictableRange) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	info, ok := f.evictable[user]
-	if !ok {
-		return
-	}
-	info.ranges.RemoveRange(er)
-	// We can only remove info if there's no eviction goroutine running on its
-	// behalf.
-	if !info.evicting && info.ranges.IsEmpty() {
-		delete(f.evictable, user)
+	if ranges := f.evictable[user]; ranges != nil {
+		ranges.RemoveRange(er)
+		if ranges.IsEmpty() {
+			delete(f.evictable, user)
+		}
 	}
 }
 
-// MarkAllUnevictable informs f that user no longer considers any offsets to be
-// evictable. It otherwise has the same semantics as MarkUnevictable.
 func (f *MemoryFile) MarkAllUnevictable(user EvictableMemoryUser) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	info, ok := f.evictable[user]
-	if !ok {
-		return
-	}
-	info.ranges.RemoveAll()
-	// We can only remove info if there's no eviction goroutine running on its
-	// behalf.
-	if !info.evicting {
-		delete(f.evictable, user)
-	}
+	delete(f.evictable, user)
 }
 
 // ShouldCacheEvictable returns true if f is meaningfully delaying evictions of
@@ -2077,70 +2033,13 @@ func (f *MemoryFile) stringLocked() string {
 	return b.String()
 }
 
-// StartEvictions requests that f evict all evictable allocations. It does not
-// wait for eviction to complete; for this, see MemoryFile.WaitForEvictions.
-func (f *MemoryFile) StartEvictions() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.startEvictionsLocked()
-}
-
-// Preconditions: f.mu must be locked.
-func (f *MemoryFile) startEvictionsLocked() bool {
-	startedAny := false
-	for user, info := range f.evictable {
-		// Don't start multiple goroutines to evict the same user's
-		// allocations.
-		if !info.evicting {
-			f.startEvictionGoroutineLocked(user, info)
-			startedAny = true
-		}
-	}
-	return startedAny
-}
-
-// Preconditions:
-//   - info == f.evictable[user].
-//   - !info.evicting.
-//   - f.mu must be locked.
-func (f *MemoryFile) startEvictionGoroutineLocked(user EvictableMemoryUser, info *evictableMemoryUserInfo) {
-	info.evicting = true
-	f.evictionWG.Add(1)
-	go func() { // S/R-SAFE: f.evictionWG
-		defer f.evictionWG.Done()
-		for {
-			f.mu.Lock()
-			info, ok := f.evictable[user]
-			if !ok {
-				// This shouldn't happen: only this goroutine is permitted
-				// to delete this entry.
-				f.mu.Unlock()
-				panic(fmt.Sprintf("evictableMemoryUserInfo for EvictableMemoryUser %v deleted while eviction goroutine running", user))
-			}
-			if info.ranges.IsEmpty() {
-				delete(f.evictable, user)
-				f.mu.Unlock()
-				return
-			}
-			// Evict from the end of info.ranges, under the assumption that
-			// if ranges in user start being used again (and are
-			// consequently marked unevictable), such uses are more likely
-			// to start from the beginning of user.
-			seg := info.ranges.LastSegment()
-			er := seg.Range()
-			info.ranges.Remove(seg)
-			// user.Evict() must be called without holding f.mu to avoid
-			// circular lock ordering.
-			f.mu.Unlock()
-			user.Evict(context.Background(), er)
-		}
-	}()
-}
-
 // WaitForEvictions blocks until f is no longer evicting any evictable
 // allocations.
 func (f *MemoryFile) WaitForEvictions() {
-	f.evictionWG.Wait()
+	f.mu.Lock()
+	flight := f.reclaim.flight
+	f.mu.Unlock()
+	flight.Wait()
 }
 
 type unwasteSetFunctions struct{}

@@ -132,7 +132,7 @@ func (c *cgroup) newController(cType kernel.Cgroup2Ctrl) controller {
 		if parent != nil {
 			memParent = parent.(*memory)
 		}
-		memCtrl := &memory{c: c, parent: memParent, id: c.fs.nextMemoryID()}
+		memCtrl := &memory{c: c, parent: memParent, id: c.memoryID}
 		memCtrl.maxBytes.Store(math.MaxInt64)
 		memCtrl.highBytes.Store(math.MaxInt64)
 		return memCtrl

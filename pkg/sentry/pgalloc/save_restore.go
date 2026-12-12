@@ -203,7 +203,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 
 	// Ensure that there are no pending evictions.
 	if len(f.evictable) != 0 {
-		panic(fmt.Sprintf("evictions still pending for %d users; call StartEvictions and WaitForEvictions before SaveTo", len(f.evictable)))
+		panic(fmt.Sprintf("evictions still pending for %d users; call DrainEvictions before SaveTo", len(f.evictable)))
 	}
 
 	// Register this MemoryFile with async page saving if a pages file has been

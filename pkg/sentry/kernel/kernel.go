@@ -774,8 +774,9 @@ func (k *Kernel) quiescePausedAnd(ctx context.Context, f func() error) error {
 	defer k.resumeTimeLocked(ctx)
 
 	// Evict all evictable MemoryFile allocations.
-	k.mf.StartEvictions()
-	k.mf.WaitForEvictions()
+	if err := k.mf.DrainEvictions(); err != nil {
+		return fmt.Errorf("evicting cached pages: %w", err)
+	}
 
 	return f()
 }
@@ -2623,6 +2624,9 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 // +checklocksexclude:k.cgroupMountsMapMu
 // +checklocksexclude:k.devGofersMu
 func (k *Kernel) Release() {
+	if k.cgroupRegistry != nil && k.cgroupRegistry.v2fs != nil {
+		k.Cgroup2FS().Shutdown()
+	}
 	ctx := k.SupervisorContext()
 	k.releaseCgroupMounts(ctx)
 	k.hostMount.DecRef(ctx)
