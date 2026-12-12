@@ -47,6 +47,9 @@ type goferToHostRPC struct {
 	mu                sync.Mutex
 	openMountRequests chan *openMountRequest
 	goferPID          int
+	mounts            []specs.Mount
+	mountConfs        specutils.GoferMountConfFlags
+	openedIDMapped    []bool
 }
 
 // OpenMountResult is a result of the rpcp.OpenMount call.
@@ -73,6 +76,10 @@ func createIDMappedUserNS(uidMappings, gidMappings []specs.LinuxIDMapping) (*os.
 		})
 	}
 
+	// Pdeathsig is tied to the spawning thread. Keep it alive until the
+	// helper has been killed and reaped.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	proc, err := os.StartProcess("/proc/self/exe", []string{"runsc[getUsernsFD]"}, &os.ProcAttr{
 		Sys: &syscall.SysProcAttr{
 			Cloneflags:  unix.CLONE_NEWUSER,
@@ -151,20 +158,29 @@ func openIDMappedMount(req *OpenMountArgs) (*os.File, error) {
 		return nil, fmt.Errorf("mount_setattr(%q) failed: %w", req.Mount.Source, err)
 	}
 
+	// Moving the clone into the gofer user namespace locks its atime flags.
+	// Set them first, but leave read-only enforcement until mount destinations
+	// have been created in the gofer.
+	atimeFlags := req.Flags & (unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME | unix.MS_STRICTATIME)
+	if atimeFlags != 0 {
+		attrSet, attrClr := specutils.MountAttrsFromFlags(atimeFlags)
+		flags := uint(unix.AT_EMPTY_PATH)
+		if req.Flags&unix.MS_REC != 0 || slices.Contains(req.Mount.Options, "rro") {
+			flags |= unix.AT_RECURSIVE
+		}
+		if err := unix.MountSetattr(fd, "", flags, &unix.MountAttr{Attr_set: attrSet, Attr_clr: attrClr}); err != nil {
+			unix.Close(fd)
+			return nil, fmt.Errorf("setting atime attributes on %q: %w", req.Mount.Source, err)
+		}
+	}
+
 	return os.NewFile(uintptr(fd), req.Mount.Source), nil
 }
 
 func (rpc *goferToHostRPC) handleRequest(req *openMountRequest) {
 	defer close(req.done)
 
-	var fd *os.File
-	var err error
-
-	if specutils.IsIDMappedMount(*req.args.Mount) {
-		fd, err = openIDMappedMount(req.args)
-	} else {
-		fd, err = os.OpenFile(req.args.Mount.Source, unix.O_PATH|unix.O_CLOEXEC, 0)
-	}
+	fd, err := os.OpenFile(req.args.Mount.Source, unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
 		req.done <- err
 		return
@@ -197,6 +213,26 @@ func (rpc *goferToHostRPC) OpenMount(reqArg *OpenMountArgs, res *OpenMountResult
 	rpc.mu.Lock()
 	defer rpc.mu.Unlock()
 
+	if reqArg == nil || reqArg.Mount == nil {
+		return fmt.Errorf("mount request is missing a mount")
+	}
+	if specutils.IsIDMappedMount(*reqArg.Mount) {
+		trustedReq, ok := rpc.authorizeIDMappedMount(reqArg)
+		if !ok {
+			return fmt.Errorf("id-mapped mount request does not match the container specification")
+		}
+		// Clone the host source before entering the gofer's mount namespace.
+		// Inherited mounts in its user namespace have locked atime flags,
+		// which would prevent applying the requested mount options. Resolving
+		// the source here also keeps gofer mount staging from redirecting it.
+		fd, err := openIDMappedMount(trustedReq)
+		if err != nil {
+			return err
+		}
+		res.Files = []*os.File{fd}
+		return nil
+	}
+
 	if rpc.openMountRequests == nil {
 		rpc.openMountRequests = make(chan *openMountRequest)
 		go func() {
@@ -221,4 +257,44 @@ func (rpc *goferToHostRPC) OpenMount(reqArg *OpenMountArgs, res *OpenMountResult
 	rpc.openMountRequests <- &req
 	err := <-req.done
 	return err
+}
+
+func (rpc *goferToHostRPC) authorizeIDMappedMount(req *OpenMountArgs) (*OpenMountArgs, bool) {
+	mountConfIdx := 1 // Index 0 is the root filesystem.
+	for i := range rpc.mounts {
+		mount := &rpc.mounts[i]
+		if !specutils.HasMountConfig(*mount) {
+			continue
+		}
+		if mountConfIdx >= len(rpc.mountConfs) {
+			return nil, false
+		}
+		mountConf := rpc.mountConfs[mountConfIdx]
+		mountConfIdx++
+		if !mountConf.ShouldUseLisafs() || !specutils.IsIDMappedMount(*mount) {
+			continue
+		}
+		flags := specutils.OptionsToFlags(mount.Options) | unix.MS_BIND
+		if mountConf.ShouldUseOverlayfs() {
+			flags |= unix.MS_RDONLY
+		}
+		matches := flags == req.Flags &&
+			mount.Source == req.Mount.Source &&
+			mount.Destination == req.Mount.Destination &&
+			mount.Type == req.Mount.Type &&
+			slices.Equal(mount.Options, req.Mount.Options) &&
+			slices.Equal(mount.UIDMappings, req.Mount.UIDMappings) &&
+			slices.Equal(mount.GIDMappings, req.Mount.GIDMappings)
+		if matches {
+			if len(rpc.openedIDMapped) == 0 {
+				rpc.openedIDMapped = make([]bool, len(rpc.mounts))
+			}
+			if rpc.openedIDMapped[i] {
+				continue
+			}
+			rpc.openedIDMapped[i] = true
+			return &OpenMountArgs{Mount: mount, Flags: flags}, true
+		}
+	}
+	return nil, false
 }
