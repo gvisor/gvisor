@@ -39,12 +39,12 @@ func NewInspectionDecoder(r io.Reader) *InspectionDecoder {
 
 func (d *InspectionDecoder) Load() (obj Object, err error) {
 	defer func() {
-		if v := recover(); v != nil {
-			if e, ok := v.(error); ok {
-				err = e
-				return
-			}
-			panic(v)
+		switch v := recover().(type) {
+		case nil:
+		case error:
+			err = v
+		default:
+			err = fmt.Errorf("invalid wire object: %v", v)
 		}
 	}()
 	d.reserve(1, 1)
