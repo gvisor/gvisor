@@ -316,6 +316,7 @@ go_test(
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/ports",
         "//pkg/tcpip/prependable",
+        "//pkg/tcpip/seqnum",
         "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/icmp",
         "//pkg/tcpip/transport/tcp",

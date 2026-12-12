@@ -218,6 +218,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 	epState := EndpointState(e.origEndpointState)
 	switch {
 	case epState.connected():
+		scope := scopedNIC(id, boundNICID)
 		if e.stack.AllowLiveTCPMigration() {
 			// Handle dual stack addresses.
 			netProto := e.NetProto
@@ -228,14 +229,14 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 				netProto = header.IPv6ProtocolNumber
 			}
 			if boundNICID != 0 {
-				boundNICID = e.stack.CheckLocalAddress(0, netProto, id.Local.Addr())
+				boundNICID = e.stack.CheckLocalAddress(scope, netProto, id.Local.Addr())
 				if boundNICID == 0 {
 					e.closeEndpointAtRestore()
 					log.Infof("Cannot find the local address %s", id.Local.Addr())
 					return
 				}
 			}
-			r, err := e.stack.FindRouteFlow(flow, 0, id.Local.Addr(), id.Remote.Addr(), netProto, false /* multicastLoop */)
+			r, err := e.stack.FindRouteFlow(flow, scope, id.Local.Addr(), id.Remote.Addr(), netProto, false /* multicastLoop */)
 			if err != nil {
 				e.closeEndpointAtRestore()
 				log.Infof("Cannot find the route %+v", e.TransportEndpointInfo.ID)
@@ -260,7 +261,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		// Unregister the endpoint before registering again during Connect.
 		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, header.TCPProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
 		e.mu.Lock()
-		e.boundNICID = 0
+		e.boundNICID = scope
 		err := e.connect(tcpip.FullAddress{Addr: e.connectingAddress, Port: id.Remote.Port()}, false /* handshake */)
 		e.boundNICID = boundNICID
 		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {

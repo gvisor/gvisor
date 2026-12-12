@@ -2539,6 +2539,13 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 	return nil
 }
 
+func scopedNIC(id stack.TransportEndpointID, nicID tcpip.NICID) tcpip.NICID {
+	if header.IsV6LinkLocalUnicastAddress(id.Local.Addr()) || header.IsV6LinkLocalUnicastAddress(id.Remote.Addr()) {
+		return nicID
+	}
+	return 0
+}
+
 // +checklocks:e.mu
 func (e *Endpoint) routeFlowLocked() stack.RouteFlow {
 	return stack.RouteFlow{

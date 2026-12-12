@@ -698,6 +698,11 @@ func (c *Context) CreateV6Endpoint(v6only bool) {
 // and asserts that it is an IPv6 Packet with the expected src/dest addresses.
 func (c *Context) GetV6Packet() *buffer.View {
 	c.t.Helper()
+	return c.GetV6PacketWithAddrs(StackV6Addr, TestV6Addr)
+}
+
+func (c *Context) GetV6PacketWithAddrs(src, dst netip.Addr) *buffer.View {
+	c.t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -715,7 +720,7 @@ func (c *Context) GetV6Packet() *buffer.View {
 	cu := cleanup.Make(v.Release)
 	defer cu.Clean()
 
-	checker.IPv6(c.t, v, checker.SrcAddr(StackV6Addr), checker.DstAddr(TestV6Addr))
+	checker.IPv6(c.t, v, checker.SrcAddr(src), checker.DstAddr(dst))
 	cu.Release()
 	return v
 }

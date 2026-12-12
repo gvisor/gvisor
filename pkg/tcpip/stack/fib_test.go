@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	testcontext "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
@@ -314,6 +315,61 @@ func loadTCPStack(t *testing.T, original *stack.Stack) *stack.Stack {
 		t.Fatalf("Load: %v", err)
 	}
 	return restored
+}
+
+func TestTCPRestoreLinkLocalScope(t *testing.T) {
+	c := testcontext.New(t, 1500)
+	t.Cleanup(c.Cleanup)
+	c.Stack().SetAllowLiveTCPMigration(true)
+	c.Stack().SetRemoveConf(true)
+	c.Stack().SetRouteTable(nil)
+	local := netip.MustParseAddr("fe80::1")
+	peer := tcpip.FullAddress{NIC: fibEth0, Addr: netip.MustParseAddr("fe80::2"), Port: testcontext.TestPort}
+	addr := tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(local, 64)}
+	if err := c.Stack().AddProtocolAddress(peer.NIC, addr, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	c.CreateV6Endpoint(true)
+	err := c.EP.Connect(peer)
+	if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+		t.Fatalf("Connect: %v, want connection started", err)
+	}
+	syn := c.GetV6PacketWithAddrs(local, peer.Addr)
+	defer syn.Release()
+	h := header.TCP(header.IPv6(syn.AsSlice()).Payload())
+	c.SendV6PacketWithAddrs(nil, &testcontext.Headers{
+		SrcPort: peer.Port,
+		DstPort: h.SourcePort(),
+		Flags:   header.TCPFlagSyn | header.TCPFlagAck,
+		SeqNum:  testcontext.TestInitialSequenceNumber,
+		AckNum:  seqnum.Value(h.SequenceNumber()).Add(1),
+		RcvWnd:  30000,
+	}, peer.Addr, local)
+	c.GetV6PacketWithAddrs(local, peer.Addr).Release()
+	if got, err := c.EP.GetRemoteAddress(); err != nil || got != peer {
+		t.Fatalf("peer before save = (%+v, %v), want %+v", got, err, peer)
+	}
+
+	restored := loadTCPStack(t, c.Stack())
+	link := channel.New(8, 1500, "")
+	if err := restored.CreateNIC(peer.NIC, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := restored.AddProtocolAddress(peer.NIC, addr, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress after load: %v", err)
+	}
+	restored.Restore()
+	id := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(local, h.SourcePort()),
+		Remote: netip.AddrPortFrom(peer.Addr, peer.Port),
+	}
+	ep, ok := restored.FindTransportEndpoint(ipv6.ProtocolNumber, tcp.ProtocolNumber, id, peer.NIC).(*tcp.Endpoint)
+	if !ok || ep.EndpointState() != tcp.StateEstablished {
+		t.Fatal("missing established link-local connection after restore without a FIB route")
+	}
+	if got, err := ep.GetRemoteAddress(); err != nil || got != peer {
+		t.Fatalf("peer after restore = (%+v, %v), want %+v", got, err, peer)
+	}
 }
 
 func TestTCPRestoreRemapsOnlyBoundSourceNIC(t *testing.T) {
