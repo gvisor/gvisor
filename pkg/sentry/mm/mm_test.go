@@ -488,6 +488,83 @@ func TestSysVShmCommitment(t *testing.T) {
 	}
 }
 
+func TestMMapFixedFailedCommitPreservesSharedPage(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+	mm.policy.OvercommitMemory.Store(1)
+	addr := func() hostarch.Addr {
+		s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, pageSize, 0600|linux.SHM_NORESERVE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.DecRef(ctx)
+		opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, err := mm.MMap(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkDestroyed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return addr
+	}()
+	if _, err := mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr: addr, Length: pageSize, Fixed: true, Unmap: true,
+		Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+	}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("MAP_FIXED at zero commit limit: got %v, want ENOMEM", err)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, addr, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Errorf("reading original page after failed MAP_FIXED: got %v, %v, want [42], nil", buf, err)
+	}
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Errorf("backing charge after failed MAP_FIXED: got %d, want %d", got, pageSize)
+	}
+}
+
+func TestMMapFixedTransfersCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	opts := memmap.MMapOpts{Length: 3 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	opts.Addr = addr + pageSizeAddr
+	opts.Fixed = true
+	opts.Unmap = true
+	if _, err := mm.MMap(ctx, opts); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("replacing two committed pages and a hole: got %v, want ENOMEM", err)
+	}
+	opts.Length = pageSize
+	if _, err := mm.MMap(ctx, opts); err != nil {
+		t.Fatalf("replacing a committed subrange: %v", err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 3*pageSize {
+		t.Errorf("commitment after replacement: got %d, want %d", got, 3*pageSize)
+	}
+	if err := mm.MUnmap(ctx, addr, 3*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("commitment after unmap: got %d, want 0", got)
+	}
+}
+
 func TestCommitmentOnForkAndUnmap(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
