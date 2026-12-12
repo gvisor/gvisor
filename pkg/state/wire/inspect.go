@@ -21,14 +21,10 @@ import (
 	"math"
 )
 
-const (
-	maxInspectionDepth = 256
-	maxImplicitValues  = 1 << 16
-)
+const maxInspectionDepth = 256
 
 type InspectionDecoder struct {
 	r           Reader
-	implicit    Uint
 	OnReference func(Uint)
 }
 
@@ -51,13 +47,10 @@ func (d *InspectionDecoder) Load() (obj Object, err error) {
 
 var errInspectionDepth = errors.New("wire nesting exceeds inspection limit")
 
-func (d *InspectionDecoder) repeatedTag(count Uint) Uint {
+func (d *InspectionDecoder) repeatedTag() Uint {
 	tag := loadUint(&d.r)
 	if tag == typeNil || tag == typeNoObjects {
-		if count > maxImplicitValues-d.implicit {
-			panic(fmt.Errorf("too many implicit wire values: %d", count))
-		}
-		d.implicit += count
+		panic(fmt.Errorf("invalid zero-payload wire element tag %d", tag))
 	}
 	return tag
 }
@@ -84,7 +77,7 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 		if count == 0 {
 			return a
 		}
-		elem := d.repeatedTag(count)
+		elem := d.repeatedTag()
 		for range count {
 			a.Contents = append(a.Contents, d.payload(elem, depth-1))
 		}
@@ -95,9 +88,9 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 		if count == 0 {
 			return m
 		}
-		key := d.repeatedTag(count)
+		key := d.repeatedTag()
 		m.Keys = append(m.Keys, d.payload(key, depth-1))
-		value := d.repeatedTag(count)
+		value := d.repeatedTag()
 		m.Values = append(m.Values, d.payload(value, depth-1))
 		for i := Uint(1); i < count; i++ {
 			m.Keys = append(m.Keys, d.payload(key, depth-1))

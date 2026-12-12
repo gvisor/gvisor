@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -158,6 +159,29 @@ func TestPrintGraphsReadsTruncatedPayloadIncrementally(t *testing.T) {
 				t.Errorf("requested a %d-byte buffer for a truncated payload", r.largest)
 			}
 		})
+	}
+}
+
+func TestPrintGraphsImplicitArrayAllocations(t *testing.T) {
+	var stream bytes.Buffer
+	w := wire.Writer{Writer: &stream}
+	if err := state.WriteHeader(&w, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	wire.Save(&w, wire.Uint(1))
+	wire.Save(&w, &wire.Array{})
+	stream.Truncate(stream.Len() - 1)
+	wire.SaveUint(&w, 1<<16)
+	wire.Save(&w, wire.Nil{})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := PrintGraphs(io.Discard, &stream, 1, false)
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 128<<10 {
+		t.Fatalf("allocated %d bytes for an implicit array, want at most 128 KiB", got)
+	}
+	if err == nil || err.Error() != "invalid zero-payload wire element tag 5" {
+		t.Errorf("PrintGraphs error = %v, want invalid nil element tag", err)
 	}
 }
 
