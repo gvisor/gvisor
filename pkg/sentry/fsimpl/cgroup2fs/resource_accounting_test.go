@@ -22,13 +22,16 @@ import (
 	"strings"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform/ptrace"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -357,10 +360,28 @@ func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {
 	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
 	k := &kernel.Kernel{}
 	k.SetMemoryFile(mf)
-	fs := &filesystem{kernel: k}
+	ctx := context.Background()
+	if err := k.VFS().Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer k.VFS().Release(ctx)
+	minor, err := k.VFS().GetAnonBlockDevMinor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := &filesystem{kernel: k, devMinor: minor}
+	fs.VFSFilesystem().Init(k.VFS(), &FilesystemType{}, fs)
+	defer fs.VFSFilesystem().DecRef(ctx)
+	cpuid.Initialize()
+	p := (&ptrace.PTrace{}).NewContext(context.WithValue(ctx, cpuid.CtxFeatureSet, cpuid.HostFeatureSet()))
+	defer p.Release()
+	task, err := k.TestOnlyNewSignalTask(fs.VFSFilesystem(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := &cgroup{fs: fs}
 	child := &cgroup{fs: fs, parent: root}
-	leaf := &cgroup{fs: fs, parent: child}
+	leaf := &cgroup{fs: fs, parent: child, tasks: make(map[*kernel.Task]struct{})}
 	sibling := &cgroup{fs: fs, parent: root}
 	page := uint64(hostarch.PageSize)
 	limited := &memory{c: child, id: 71}
@@ -376,11 +397,19 @@ func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {
 	leaf.ctrls[kernel.Cgroup2Memory] = descendant // +checklocksforce: leaf.fs is root.fs.
 	sibling.ctrls[kernel.Cgroup2Memory] = other // +checklocksforce: sibling.fs is root.fs.
 	root.fs.treeMu.Unlock()
+	child.closestCtrls.Store(&ctrlSet{kernel.Cgroup2Memory: limited})
+	leaf.closestCtrls.Store(&ctrlSet{kernel.Cgroup2Memory: descendant})
+	task.SetCgroup2(leaf)
+	_, enter, err := leaf.CanEnter(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enter()
+	defer leaf.Exit(ctx, task)
 
 	cache := &accountingCache{mf: mf}
 	defer cache.pages.DropAll(mf)
 	defer mf.MarkAllUnevictable(cache)
-	ctx := context.Background()
 	for n, owner := range []uint32{limited.id, descendant.id, descendant.id, descendant.id, other.id} {
 		charge := pgalloc.MemoryCgroupChargeFromContext(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, owner))
 		fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.PageCache, Mode: pgalloc.AllocateUncommitted, Charge: charge})
@@ -408,6 +437,21 @@ func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {
 	}
 	if got := limited.events[memoryOOM].Load(); got != 0 {
 		t.Errorf("OOM events after successful reclaim = %d, want 0", got)
+	}
+	if task.PendingSignals()&linux.SignalSetOf(linux.SIGKILL) != 0 {
+		t.Fatal("successful reclaim killed the descendant")
+	}
+
+	limited.maxBytes.Store(0)
+	root.checkMemoryLimits(ctx, []*memory{limited, other})
+	if got := limited.events[memoryOOM].Load(); got != 1 {
+		t.Errorf("OOM events with pinned pressure = %d, want 1", got)
+	}
+	if got := descendant.localEvents[memoryOOMKill].Load(); got != 1 {
+		t.Errorf("descendant OOM kills = %d, want 1", got)
+	}
+	if task.PendingSignals()&linux.SignalSetOf(linux.SIGKILL) == 0 {
+		t.Error("pinned pressure did not signal the eligible descendant")
 	}
 }
 

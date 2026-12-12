@@ -2223,6 +2223,38 @@ func (k *Kernel) TestOnlySetGlobalInit(tg *ThreadGroup) {
 	k.globalInit = tg
 }
 
+func (k *Kernel) TestOnlyNewSignalTask(v2fs *vfs.Filesystem, p platform.Context) (*Task, error) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	ts.Root.ReserveInitTID()
+	k.tasks = ts
+	k.cgroupRegistry = &CgroupRegistry{v2fs: v2fs}
+	tg := &ThreadGroup{
+		threadGroupNode: threadGroupNode{pidns: ts.Root},
+		signalHandlers:  NewSignalHandlers(),
+	}
+	t := &Task{
+		taskNode:      taskNode{tg: tg},
+		k:             k,
+		p:             p,
+		interruptChan: make(chan struct{}, 1),
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	tg.signalHandlers.mu.Lock()
+	defer tg.signalHandlers.mu.Unlock()
+	if err := ts.assignTIDsLocked(t); err != nil {
+		return nil, err
+	}
+	t.updateInfoLocked()
+	tg.leader = t
+	tg.tasks.PushBack(t)
+	tg.tasksCount++
+	tg.liveTasks++
+	tg.activeTasks++
+	ts.liveTasks++
+	return t, nil
+}
+
 // ApplicationCores returns the number of CPUs visible to sandboxed
 // applications.
 func (k *Kernel) ApplicationCores() uint {

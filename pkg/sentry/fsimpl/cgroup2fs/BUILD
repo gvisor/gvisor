@@ -60,13 +60,16 @@ go_test(
     ],
     embed = [":cgroup2fs"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/context",
+        "//pkg/cpuid",
         "//pkg/hostarch",
         "//pkg/memutil",
         "//pkg/sentry/fsutil",
         "//pkg/sentry/kernel",
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
+        "//pkg/sentry/platform/ptrace",
         "//pkg/sentry/usage",
     ],
 )
