@@ -49,7 +49,7 @@ type icmpPacket struct {
 
 // +stateify savable
 type echoBinding struct {
-	ident        uint16
+	local        netip.AddrPort
 	netProto     tcpip.NetworkProtocolNumber
 	bindToDevice tcpip.NICID
 	flags        ports.Flags
@@ -137,8 +137,8 @@ func (e *endpoint) Close() {
 		case transport.DatagramEndpointStateClosed:
 			return false
 		case transport.DatagramEndpointStateBound, transport.DatagramEndpointStateConnected:
-			e.unregisterWithStack(e.binding, e.net.Info().ID)
-			e.stack.ReleaseICMPEchoID(e.binding.ident, e.binding.flags)
+			e.unregisterWithStack(e.binding)
+			e.stack.ReleaseICMPEchoID(e.binding.local.Port(), e.binding.flags)
 		default:
 			panic(fmt.Sprintf("unhandled state = %s", state))
 		}
@@ -333,7 +333,7 @@ func (e *endpoint) prepareForWrite(opts tcpip.WriteOptions) (network.WriteContex
 	}
 
 	ctx, err := e.net.AcquireContextForWrite(opts)
-	return ctx, e.binding.ident, err
+	return ctx, e.binding.local.Port(), err
 }
 
 func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcpip.Error) {
@@ -511,8 +511,8 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	defer e.mu.Unlock()
 
 	binding := e.binding
-	err := e.net.ConnectAndThen(addr, func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error {
-		return e.registerWithStack(&binding, netProto, previousID, nextID)
+	err := e.net.ConnectAndThen(addr, func(route *stack.Route, _, _ stack.TransportEndpointID) tcpip.Error {
+		return e.registerWithStack(&binding, route.NetProto(), netip.AddrPortFrom(route.LocalAddress(), binding.local.Port()))
 	})
 	if err != nil {
 		return err
@@ -575,36 +575,33 @@ func (*endpoint) Accept(*tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, tcpi
 	return nil, nil, &tcpip.ErrNotSupported{}
 }
 
-func (e *endpoint) registerWithStack(binding *echoBinding, netProto tcpip.NetworkProtocolNumber, previousID, id stack.TransportEndpointID) tcpip.Error {
+func (e *endpoint) registerWithStack(binding *echoBinding, netProto tcpip.NetworkProtocolNumber, local netip.AddrPort) tcpip.Error {
 	next := *binding
+	next.local = local
 	next.netProto = netProto
 	next.bindToDevice = tcpip.NICID(e.ops.GetBindToDevice())
 	register := func(ident uint16) tcpip.Error {
-		id.Local = netip.AddrPortFrom(id.Local.Addr(), ident)
+		next.local = netip.AddrPortFrom(local.Addr(), ident)
+		id := stack.TransportEndpointID{Local: next.local}
 		return e.stack.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{netProto}, e.transProto, id, e, next.flags, next.bindToDevice)
 	}
-	if next.ident == 0 {
+	if binding.local.Port() == 0 {
 		next.flags.MostRecent = e.ops.GetReuseAddress()
-		ident, err := e.stack.ReserveICMPEchoID(e.stack.SecureRNG(), id.Local.Port(), next.flags, register)
-		if err != nil {
+		if _, err := e.stack.ReserveICMPEchoID(e.stack.SecureRNG(), local.Port(), next.flags, register); err != nil {
 			return err
 		}
-		next.ident = ident
-	} else {
-		if next == *binding && id == previousID {
-			return nil
-		}
-		if err := register(next.ident); err != nil {
+	} else if next != *binding {
+		if err := register(local.Port()); err != nil {
 			return err
 		}
-		e.unregisterWithStack(*binding, previousID)
+		e.unregisterWithStack(*binding)
 	}
 	*binding = next
 	return nil
 }
 
-func (e *endpoint) unregisterWithStack(binding echoBinding, id stack.TransportEndpointID) {
-	id.Local = netip.AddrPortFrom(id.Local.Addr(), binding.ident)
+func (e *endpoint) unregisterWithStack(binding echoBinding) {
+	id := stack.TransportEndpointID{Local: binding.local}
 	e.stack.UnregisterTransportEndpoint([]tcpip.NetworkProtocolNumber{binding.netProto}, e.transProto, id, e, binding.flags, binding.bindToDevice)
 }
 
@@ -618,8 +615,7 @@ func (e *endpoint) bindLocked(addr tcpip.FullAddress) tcpip.Error {
 
 	var binding echoBinding
 	err := e.net.BindAndThen(addr, func(boundNetProto tcpip.NetworkProtocolNumber, boundAddr netip.Addr) tcpip.Error {
-		id := stack.TransportEndpointID{Local: netip.AddrPortFrom(boundAddr, addr.Port)}
-		return e.registerWithStack(&binding, boundNetProto, stack.TransportEndpointID{}, id)
+		return e.registerWithStack(&binding, boundNetProto, netip.AddrPortFrom(boundAddr, addr.Port))
 	})
 	if err != nil {
 		return err
@@ -659,7 +655,7 @@ func (e *endpoint) GetLocalAddress() (tcpip.FullAddress, tcpip.Error) {
 	defer e.mu.RUnlock()
 
 	addr := e.net.GetLocalAddress()
-	addr.Port = e.binding.ident
+	addr.Port = e.binding.local.Port()
 	return addr, nil
 }
 
@@ -799,7 +795,7 @@ func (e *endpoint) Info() tcpip.EndpointInfo {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	ret := e.net.Info()
-	ret.ID.Local = netip.AddrPortFrom(ret.ID.Local.Addr(), e.binding.ident)
+	ret.ID.Local = e.binding.local
 	return &ret
 }
 

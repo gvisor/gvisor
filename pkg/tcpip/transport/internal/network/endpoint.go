@@ -662,7 +662,7 @@ func (e *Endpoint) connectRouteRLocked(nicID tcpip.NICID, localAddr netip.Addr, 
 
 // Connect connects the endpoint to the address.
 func (e *Endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
-	return e.ConnectAndThen(addr, func(_ tcpip.NetworkProtocolNumber, _, _ stack.TransportEndpointID) tcpip.Error {
+	return e.ConnectAndThen(addr, func(*stack.Route, stack.TransportEndpointID, stack.TransportEndpointID) tcpip.Error {
 		return nil
 	})
 }
@@ -671,10 +671,8 @@ func (e *Endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 // provided function.
 //
 // If the function returns an error, the endpoint's state does not change. The
-// function will be called with the network protocol used to connect to the peer
-// and the source and destination addresses that will be used to send traffic to
-// the peer.
-func (e *Endpoint) ConnectAndThen(addr tcpip.FullAddress, f func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error) tcpip.Error {
+// function will be called with the selected route and the old and new endpoint IDs.
+func (e *Endpoint) ConnectAndThen(addr tcpip.FullAddress, f func(route *stack.Route, previousID, nextID stack.TransportEndpointID) tcpip.Error) tcpip.Error {
 	addr.Port = 0
 
 	e.mu.Lock()
@@ -713,7 +711,7 @@ func (e *Endpoint) ConnectAndThen(addr tcpip.FullAddress, f func(netProto tcpip.
 		id.Local = netip.AddrPortFrom(r.LocalAddress(), id.Local.Port())
 	}
 
-	if err := f(r.NetProto(), info.ID, id); err != nil {
+	if err := f(r, info.ID, id); err != nil {
 		r.Release()
 		return err
 	}

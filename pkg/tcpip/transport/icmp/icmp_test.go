@@ -147,6 +147,43 @@ func TestEchoIDAcrossLocalAddresses(t *testing.T) {
 	}
 }
 
+func TestConnectedEchoReplyFromOtherPeer(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{icmp.NewProtocol4})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV4, icmp.ProtocolNumber4)
+	if err := c.EP.SocketOptions().SetBindToDevice(int32(context.NICID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatal(err)
+	}
+	id := stack.TransportEndpointID{Local: netip.AddrPortFrom(context.StackAddr, context.StackPort)}
+	for _, peer := range []netip.Addr{remoteV4Addr, remoteV4Addr.Next()} {
+		if err := c.EP.Connect(tcpip.FullAddress{Addr: peer}); err != nil {
+			t.Fatal(err)
+		}
+		request := make(header.ICMPv4, header.ICMPv4MinimumSize)
+		request.SetType(header.ICMPv4Echo)
+		if _, err := c.EP.Write(bytes.NewReader(request), tcpip.WriteOptions{To: &tcpip.FullAddress{Addr: context.TestAddr}}); err != nil {
+			t.Fatalf("sendto while connected to %s: %v", peer, err)
+		}
+		buf, reply := buildEchoReplyPacket(nil, context.UnicastV4)
+		c.InjectPacket(ipv4.ProtocolNumber, buf)
+		c.ReadFromEndpointExpectSuccess(reply, context.UnicastV4)
+		other := stack.TransportEndpointID{Local: netip.AddrPortFrom(context.TestAddr, context.StackPort)}
+		if c.Stack.FindTransportEndpoint(ipv4.ProtocolNumber, icmp.ProtocolNumber4, other, context.NICID) != nil {
+			t.Fatal("wildcard registration survived connect")
+		}
+		if c.Stack.FindTransportEndpoint(ipv4.ProtocolNumber, icmp.ProtocolNumber4, id, context.NICID+1) != nil {
+			t.Fatal("reply matched on the wrong NIC")
+		}
+	}
+	c.EP.Close()
+	if c.Stack.FindTransportEndpoint(ipv4.ProtocolNumber, icmp.ProtocolNumber4, id, context.NICID) != nil {
+		t.Fatal("local registration survived close")
+	}
+}
+
 func TestEchoIDRegistrationRollback(t *testing.T) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
