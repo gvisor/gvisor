@@ -136,13 +136,13 @@ func (p *PrimedCalibratedClocks) takeFirstPriming() (first bool, boot bootClockS
 func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 	pending, boot := p.peekPriming()
 	if !pending {
-		return p.updateDelegated(parked)
+		return p.inner.Update(parked)
 	}
 
 	if p.knownFreq > 0 {
 		first, _ := p.takeFirstPriming()
 		if !first {
-			return p.updateDelegated(parked)
+			return p.inner.Update(parked)
 		}
 		var res UpdateResult
 		res.Monotonic, res.MonotonicOk = p.updateClockWithSeed(p.inner.monotonic, parked, p.knownFreq)
@@ -154,19 +154,6 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 	}
 
 	return p.updateWithBootSample(parked, boot)
-}
-
-func (p *PrimedCalibratedClocks) updateDelegated(parked bool) UpdateResult {
-	if !parked || !p.inner.monotonic.provisional() {
-		return p.inner.Update(parked)
-	}
-	var res UpdateResult
-	res.Monotonic, res.MonotonicOk = p.inner.monotonic.Update(false)
-	res.Realtime, res.RealtimeOk = p.inner.realtime.Update(parked)
-	if p.inner.monotonicRaw != nil {
-		res.MonotonicRaw, res.MonotonicRawOk = p.inner.monotonicRaw.Update(parked)
-	}
-	return res
 }
 
 // updateWithBootSample handles the amd64 startup path where counter frequency
@@ -211,7 +198,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 
 	first, claimedBoot := p.takeFirstPriming()
 	if !first {
-		return p.updateDelegated(parked)
+		return p.inner.Update(parked)
 	}
 
 	var res UpdateResult

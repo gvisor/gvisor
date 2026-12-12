@@ -518,6 +518,30 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 	}
 }
 
+func TestPrimeClockParkDuringCorrection(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, parked := range []bool{false, true} {
+		fake := &fakePrimedRefClocks{}
+		p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+		fake.advance(15*stdtime.Millisecond, freq-freq/500)
+		if res := p.Update(true); !res.MonotonicOk {
+			t.Fatal("boot sample did not prime monotonic")
+		}
+		fake.advance(ApproxUpdateInterval, freq)
+		refined := p.Update(parked)
+		last, ok := refined.Monotonic.ComputeTime(fake.Cycles())
+		if !refined.MonotonicOk || !ok || last <= int64(fake.monoNS) {
+			t.Fatalf("first refinement (parked=%t) did not preserve the boot lead: %+v", parked, refined)
+		}
+		fake.advance(500*stdtime.Microsecond, freq)
+		resumed := p.Update(true)
+		now, ok := resumed.Monotonic.ComputeTime(fake.Cycles())
+		if !resumed.MonotonicOk || !ok || now < last {
+			t.Fatalf("park during correction (first parked=%t): vDSO time %d after %d, params %+v", parked, now, last, resumed)
+		}
+	}
+}
+
 func TestTSCSnapshotUsesMeasuredRateDuringBootCorrection(t *testing.T) {
 	const freq = 3_000_000_000
 	fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}

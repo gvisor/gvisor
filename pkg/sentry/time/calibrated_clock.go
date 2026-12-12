@@ -124,9 +124,7 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 // +checklocks:c.mu
 func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 	c.measuredFrequency = actual.Frequency
-	if !c.ready || parked {
-		// when parked nothing has read the time for a whole interval, so
-		// assume errors have been compensated and recalibrate from scratch
+	if !c.ready || (parked && c.ref.clockID == Realtime) {
 		c.params = actual
 		if !c.ready {
 			c.ready = true
