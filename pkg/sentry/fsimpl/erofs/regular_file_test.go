@@ -232,6 +232,83 @@ func TestSpliceAtEOFReportsPipeErrors(t *testing.T) {
 	checkSplice(unix.EPIPE)
 }
 
+func newSplicePipe(t *testing.T, fd *vfs.FileDescription, size int64) (*vfs.FileDescription, *vfs.FileDescription) {
+	t.Helper()
+	ctx := context.Background()
+	vd := fd.Mount().Filesystem().VirtualFilesystem().NewAnonVirtualDentry("pipe")
+	defer vd.DecRef(ctx)
+	p := pipe.NewVFSPipe(false, size)
+	r, w, err := p.ReaderWriterPair(ctx, vd.Mount(), vd.Dentry(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		r.DecRef(ctx)
+		w.DecRef(ctx)
+	})
+	return r, w
+}
+
+func TestSpliceRetainsPartiallyConsumedBuffers(t *testing.T) {
+	ctx := context.Background()
+	fd := &openTestFile(t, newInlineTailImage(uint8(hostarch.PageShift), []byte("abcd"))).vfsfd
+	r, w := newSplicePipe(t, fd, 2*pipe.MinimumPipeSize)
+	writer := w.Impl().(*pipe.VFSPipeFD)
+	splice := func(off, count, want int64, wantErr error) {
+		t.Helper()
+		n, err := writer.SpliceFromNonPipe(ctx, fd, off, count, linux.SPLICE_F_NONBLOCK)
+		if n != want || !errors.Is(err, wantErr) {
+			t.Fatalf("splice at %d = (%d, %v), want (%d, %v)", off, n, err, want, wantErr)
+		}
+	}
+	splice(-1, 2, 2, nil)
+	splice(-1, 1, 1, nil)
+	splice(4, 1, 0, linuxerr.ErrWouldBlock)
+	if _, err := writer.SetPipeSize(pipe.MinimumPipeSize); !errors.Is(err, linuxerr.EBUSY) {
+		t.Fatalf("shrink with two occupied buffers: got %v, want EBUSY", err)
+	}
+	for _, want := range []byte("ab") {
+		splice(-1, 1, 0, linuxerr.ErrWouldBlock)
+		var got [1]byte
+		if n, err := r.Read(ctx, usermem.BytesIOSequence(got[:]), vfs.ReadOptions{}); n != 1 || err != nil || got[0] != want {
+			t.Fatalf("read = (%d, %v, %q), want (1, nil, %q)", n, err, got[0], want)
+		}
+	}
+	splice(-1, 1, 1, nil)
+	splice(-1, 1, 0, linuxerr.ErrWouldBlock)
+}
+
+func TestSpliceLimitedByFreeSlotsAndSourceOffset(t *testing.T) {
+	page := int64(hostarch.PageSize)
+	for _, off := range []int64{0, page - 1} {
+		for _, explicit := range []bool{false, true} {
+			t.Run(fmt.Sprintf("offset=%d/explicit=%t", off, explicit), func(t *testing.T) {
+				ctx := context.Background()
+				fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{Size: uint32(3 * page), RawBlockAddr: 4})).vfsfd
+				_, w := newSplicePipe(t, fd, 2*page)
+				if n, err := w.Write(ctx, usermem.BytesIOSequence([]byte{1}), vfs.WriteOptions{}); n != 1 || err != nil {
+					t.Fatalf("Write = (%d, %v), want (1, nil)", n, err)
+				}
+				pos, wantPos := off, int64(0)
+				if !explicit {
+					if _, err := fd.Seek(ctx, off, linux.SEEK_SET); err != nil {
+						t.Fatal(err)
+					}
+					pos, wantPos = -1, page
+				}
+				writer := w.Impl().(*pipe.VFSPipeFD)
+				n, err := writer.SpliceFromNonPipe(ctx, fd, pos, 2*page, linux.SPLICE_F_NONBLOCK)
+				if n != page-off || err != nil {
+					t.Fatalf("splice = (%d, %v), want (%d, nil)", n, err, page-off)
+				}
+				if got, err := fd.Seek(ctx, 0, linux.SEEK_CUR); got != wantPos || err != nil {
+					t.Errorf("offset = (%d, %v), want (%d, nil)", got, err, wantPos)
+				}
+			})
+		}
+	}
+}
+
 func TestSpliceAtEOFDoesNotGrowPipeCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{})).vfsfd

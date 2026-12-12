@@ -332,7 +332,7 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 			sendSIGPIPE(ctx)
 			return 0, unix.EPIPE
 		}
-		if hostarch.MustPageRoundUp(uint64(fd.pipe.size)) < hostarch.MustPageRoundUp(uint64(fd.pipe.max)) {
+		if fd.pipe.freeSlotsLocked() > 0 {
 			break
 		}
 		if nonBlock {
@@ -345,6 +345,15 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 		}
 	}
 
+	readOff := off
+	if opts := in.Options(); off == -1 && !opts.DenyPRead && !opts.SpecialFile {
+		if pos, err := in.Seek(ctx, 0, linux.SEEK_CUR); err == nil {
+			readOff = pos
+		}
+	}
+	pageOff := max(readOff, 0) & int64(hostarch.PageMask)
+	count = min(count, int64(fd.pipe.freeSlotsLocked())*int64(hostarch.PageSize)-pageOff)
+
 	dst := usermem.IOSequence{
 		IO:    fd,
 		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
@@ -355,10 +364,21 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 		err error
 	)
 	fd.lastAddr = 0
-	if off == -1 {
+	if readOff == -1 {
 		n, err = in.Read(ctx, dst, vfs.ReadOptions{})
 	} else {
-		n, err = in.PRead(ctx, dst, off, vfs.ReadOptions{})
+		n, err = in.PRead(ctx, dst, readOff, vfs.ReadOptions{})
+		if off == -1 && n > 0 {
+			if _, seekErr := in.Seek(ctx, readOff+n, linux.SEEK_SET); seekErr != nil && err == nil {
+				err = seekErr
+			}
+		}
+	}
+	for left := int64(fd.lastAddr); left > 0; {
+		length := min(left, int64(hostarch.PageSize)-pageOff)
+		fd.pipe.pushBufferLocked(pipeBuffer{length: length})
+		left -= length
+		pageOff = 0
 	}
 	fd.pipe.mu.Unlock()
 
@@ -395,7 +415,7 @@ func (fd *VFSPipeFD) CopyOut(ctx context.Context, addr hostarch.Addr, src []byte
 		log.Traceback("Non-sequential VFSPipeFD.CopyOut: lastAddr=%#x addr=%#x", fd.lastAddr, addr)
 		return 0, linuxerr.EINVAL
 	}
-	n, err := fd.pipe.writeLocked(int64(len(src)), func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := fd.pipe.appendLocked(int64(len(src)), func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
 	})
 	fd.lastAddr = addr + hostarch.Addr(n)
@@ -410,7 +430,7 @@ func (fd *VFSPipeFD) ZeroOut(ctx context.Context, addr hostarch.Addr, toZero int
 		log.Traceback("Non-sequential VFSPipeFD.ZeroOut: lastAddr=%#x addr=%#x", fd.lastAddr, addr)
 		return 0, linuxerr.EINVAL
 	}
-	n, err := fd.pipe.writeLocked(toZero, func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := fd.pipe.appendLocked(toZero, func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.ZeroSeq(dsts)
 	})
 	fd.lastAddr = addr + hostarch.Addr(n)
@@ -456,7 +476,7 @@ func (fd *VFSPipeFD) CopyOutFrom(ctx context.Context, ars hostarch.AddrRangeSeq,
 			log.Traceback("Non-sequential VFSPipeFD.CopyOutFrom: lastAddr=%#x addr=%#x", fd.lastAddr, ar.Start)
 			return total, linuxerr.EINVAL
 		}
-		n, err := fd.pipe.writeLocked(int64(ar.Length()), func(dsts safemem.BlockSeq) (uint64, error) {
+		n, err := fd.pipe.appendLocked(int64(ar.Length()), func(dsts safemem.BlockSeq) (uint64, error) {
 			return src.ReadToBlocks(dsts)
 		})
 		fd.lastAddr = ar.Start + hostarch.Addr(n)
@@ -508,17 +528,7 @@ func spliceOrTee(ctx context.Context, dst, src *VFSPipeFD, count int64, removeFr
 	}
 
 	firstLocked, secondLocked := lockTwoPipes(dst.pipe, src.pipe)
-	srcs, srcErr := src.pipe.readableBlocksLocked(0, count)
-	n, err := dst.pipe.writeLocked(count, func(dsts safemem.BlockSeq) (uint64, error) {
-		// Report source errors only after writeLocked has checked the destination.
-		if srcErr != nil {
-			return 0, srcErr
-		}
-		return safemem.CopySeq(dsts, srcs)
-	})
-	if n > 0 && removeFromSrc {
-		src.pipe.consumeLocked(n)
-	}
+	n, err := dst.pipe.spliceFromPipeLocked(src.pipe, count, removeFromSrc)
 	secondLocked.mu.NestedUnlock(pipeLockPipe)
 	firstLocked.mu.Unlock()
 
@@ -527,6 +537,45 @@ func spliceOrTee(ctx context.Context, dst, src *VFSPipeFD, count int64, removeFr
 		if removeFromSrc {
 			src.pipe.queue.Notify(waiter.WritableEvents)
 		}
+	}
+	return n, err
+}
+
+// +checklocks:dst.mu
+// +checklocks:src.mu
+func (dst *Pipe) spliceFromPipeLocked(src *Pipe, count int64, removeFromSrc bool) (int64, error) {
+	if !dst.HasReaders() {
+		return 0, unix.EPIPE
+	}
+	slots := dst.freeSlotsLocked()
+	if slots == 0 {
+		return 0, linuxerr.ErrWouldBlock
+	}
+	if slots < src.usedBuffers {
+		var limit int64
+		for i := 0; i < slots && limit < count; i++ {
+			limit += src.bufferLocked(i).length
+		}
+		count = min(count, limit)
+	}
+	srcs, err := src.readableBlocksLocked(0, count)
+	if srcs.IsEmpty() {
+		return 0, err
+	}
+	n, err := dst.appendLocked(int64(srcs.NumBytes()), func(dsts safemem.BlockSeq) (uint64, error) {
+		return safemem.CopySeq(dsts, srcs)
+	})
+	for i, left := 0, n; left > 0; i++ {
+		buf := *src.bufferLocked(i)
+		if !removeFromSrc || left < buf.length {
+			buf.mergeSpace = 0
+		}
+		buf.length = min(buf.length, left)
+		dst.pushBufferLocked(buf)
+		left -= buf.length
+	}
+	if removeFromSrc {
+		src.consumeLocked(n)
 	}
 	return n, err
 }

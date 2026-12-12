@@ -18,6 +18,7 @@ package pipe
 import (
 	"fmt"
 	"io"
+	"math/bits"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -107,6 +108,12 @@ func (wq *waitWriters) EventUnregister(e *waiter.Entry) {
 	((*Pipe)(wq)).queue.EventUnregister(e)
 }
 
+// +stateify savable
+type pipeBuffer struct {
+	length     int64
+	mergeSpace int64
+}
+
 // Pipe is an encapsulation of a platform-independent pipe.
 // It manages a buffered byte queue shared between a reader/writer
 // pair.
@@ -155,6 +162,13 @@ type Pipe struct {
 	// +checklocks:mu
 	size int64
 
+	// +checklocks:mu
+	buffers []pipeBuffer
+	// +checklocks:mu
+	firstBuffer int
+	// +checklocks:mu
+	usedBuffers int
+
 	// max is the maximum size of the pipe in bytes. When this max has been
 	// reached, writers will get EWOULDBLOCK.
 	//
@@ -174,8 +188,15 @@ func newPipe(isNamed bool, sizeBytes int64) Pipe {
 	return Pipe{
 		isNamed:          isNamed,
 		writerGeneration: atomicbitops.FromInt32(initialWriterGeneration(isNamed)),
-		max:              min(max(sizeBytes, MinimumPipeSize), MaximumPipeSize),
+		max:              roundPipeSize(min(sizeBytes, MaximumPipeSize)),
 	}
+}
+
+func roundPipeSize(size int64) int64 {
+	if size <= MinimumPipeSize {
+		return MinimumPipeSize
+	}
+	return 1 << bits.Len64(uint64(size-1))
 }
 
 // Linux starts a FIFO at generation 1, distinct from the zero stored by
@@ -242,6 +263,29 @@ func (p *Pipe) readableBlocksLocked(off, count int64) (safemem.BlockSeq, error) 
 	return p.bufBlockSeq.DropFirst64(uint64(pipeOff)).TakeFirst64(uint64(count)), nil
 }
 
+// +checklocks:p.mu
+func (p *Pipe) freeSlotsLocked() int {
+	return int(p.max>>hostarch.PageShift) - p.usedBuffers
+}
+
+// +checklocks:p.mu
+func (p *Pipe) bufferLocked(i int) *pipeBuffer {
+	return &p.buffers[(p.firstBuffer+i)%len(p.buffers)]
+}
+
+// +checklocks:p.mu
+func (p *Pipe) pushBufferLocked(buf pipeBuffer) {
+	if p.usedBuffers == len(p.buffers) {
+		buffers := make([]pipeBuffer, p.max>>hostarch.PageShift)
+		n := copy(buffers, p.buffers[p.firstBuffer:])
+		copy(buffers[n:], p.buffers[:p.firstBuffer])
+		p.buffers = buffers
+		p.firstBuffer = 0
+	}
+	*p.bufferLocked(p.usedBuffers) = buf
+	p.usedBuffers++
+}
+
 // consumeLocked consumes the first n bytes in the pipe, such that they will no
 // longer be visible to future reads.
 //
@@ -255,6 +299,16 @@ func (p *Pipe) consumeLocked(n int64) {
 		p.off -= max
 	}
 	p.size -= n
+	for n > 0 {
+		buf := &p.buffers[p.firstBuffer]
+		if n < buf.length {
+			buf.length -= n
+			break
+		}
+		n -= buf.length
+		p.firstBuffer = (p.firstBuffer + 1) % len(p.buffers)
+		p.usedBuffers--
+	}
 }
 
 // writeLocked passes a safemem.BlockSeq representing the first count bytes of
@@ -271,12 +325,19 @@ func (p *Pipe) consumeLocked(n int64) {
 //
 // +checklocks:p.mu
 func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+	if count == 0 {
+		return 0, nil
+	}
 	// Can't write to a pipe with no readers.
 	if !p.HasReaders() {
 		return 0, unix.EPIPE
 	}
 
-	avail := p.max - p.size
+	merge := count & int64(hostarch.PageMask)
+	if p.usedBuffers == 0 || merge > p.bufferLocked(p.usedBuffers-1).mergeSpace {
+		merge = 0
+	}
+	avail := int64(p.freeSlotsLocked())*int64(hostarch.PageSize) + merge
 	if avail == 0 {
 		return 0, linuxerr.ErrWouldBlock
 	}
@@ -292,6 +353,25 @@ func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)
 		short = true
 	}
 
+	done, err := p.appendLocked(count, f)
+	if merged := min(done, merge); merged > 0 {
+		last := p.bufferLocked(p.usedBuffers - 1)
+		last.length += merged
+		last.mergeSpace -= merged
+	}
+	for left := done - merge; left > 0; {
+		n := min(left, int64(hostarch.PageSize))
+		p.pushBufferLocked(pipeBuffer{length: n, mergeSpace: int64(hostarch.PageSize) - n})
+		left -= n
+	}
+	if short && done == count && err == nil {
+		return done, linuxerr.ErrWouldBlock
+	}
+	return done, err
+}
+
+// +checklocks:p.mu
+func (p *Pipe) appendLocked(count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
 	// Ensure that the buffer is big enough.
 	if newLen, oldCap := p.size+count, int64(len(p.buf)); newLen > oldCap {
 		// Allocate a new buffer.
@@ -327,16 +407,7 @@ func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)
 	doneU64, err := f(bs)
 	done := int64(doneU64)
 	p.size += done
-	if done < count || err != nil {
-		return done, err
-	}
-
-	// If we shortened the write, adjust the returned error appropriately.
-	if short {
-		return done, linuxerr.ErrWouldBlock
-	}
-
-	return done, nil
+	return done, err
 }
 
 // +checklocks:p.mu
@@ -437,7 +508,7 @@ func (p *Pipe) rReadiness(initialWriters int32) waiter.EventMask {
 // +checklocks:p.mu
 func (p *Pipe) wReadinessLocked() waiter.EventMask {
 	ready := waiter.EventMask(0)
-	if p.HasWriters() && p.size < p.max {
+	if p.HasWriters() && p.freeSlotsLocked() > 0 {
 		ready |= waiter.WritableEvents
 	}
 	if !p.HasReaders() {
@@ -490,15 +561,13 @@ func (p *Pipe) SetFifoSize(size int64) (int64, error) {
 	if size < 0 {
 		return 0, linuxerr.EINVAL
 	}
-	if size < MinimumPipeSize {
-		size = MinimumPipeSize // Per spec.
-	}
 	if size > MaximumPipeSize {
 		return 0, linuxerr.EPERM
 	}
+	size = roundPipeSize(size)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if size < p.size {
+	if int(size>>hostarch.PageShift) < p.usedBuffers {
 		return 0, linuxerr.EBUSY
 	}
 	p.max = size
