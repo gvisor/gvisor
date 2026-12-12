@@ -42,6 +42,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -56,6 +57,10 @@ import (
 // MapsCallbackFunc has all the parameters required for populating an entry of /proc/[pid]/maps.
 type MapsCallbackFunc func(start, end hostarch.Addr, permissions hostarch.AccessType, private string, offset uint64, devMajor, devMinor uint32, inode uint64, path string)
 
+type contextID int
+
+const CtxMemoryManager contextID = iota
+
 // VMPolicy holds the VM sysctls shared by all address spaces in one kernel.
 //
 // +stateify savable
@@ -64,13 +69,18 @@ type VMPolicy struct {
 	OvercommitMemory atomicbitops.Int32
 	OvercommitRatio  atomicbitops.Int32
 	committed        atomicbitops.Uint64
+	adminReserve     uint64
+	userReserve      uint64
 }
 
 // NewVMPolicy returns the initial VM limits.
 func NewVMPolicy() *VMPolicy {
+	reserve := hostarch.PageRoundDown(usage.TotalMemory(0, 0) / 32)
 	return &VMPolicy{
 		MaxMapCount:     atomicbitops.FromInt32(math.MaxInt32),
 		OvercommitRatio: atomicbitops.FromInt32(50),
+		adminReserve:    min(reserve, 8<<20),
+		userReserve:     min(reserve, 128<<20),
 	}
 }
 
@@ -97,7 +107,11 @@ func (p *VMPolicy) CommittedBytes() uint64 {
 // Reserve accounts for a potential allocation. In heuristic mode Linux
 // rejects individual requests larger than RAM plus swap. Strict mode
 // limits the sum of commitments across all address spaces.
-func (p *VMPolicy) Reserve(mf *pgalloc.MemoryFile, size uint64) bool {
+func (p *VMPolicy) Reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uint64) bool {
+	return p.reserve(ctx, mf, size, nil)
+}
+
+func (p *VMPolicy) reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uint64, caller *MemoryManager) bool {
 	var limit uint64
 	mode := p.OvercommitMemory.Load()
 	if mode == 2 || (mode == 0 && (size > usage.MinimumTotalMemoryBytes || usage.MaximumTotalMemoryBytes != 0)) {
@@ -111,6 +125,20 @@ func (p *VMPolicy) Reserve(mf *pgalloc.MemoryFile, size uint64) bool {
 		}
 		if mode == 2 {
 			limit = p.CommitLimit(total)
+			if caller == nil {
+				caller, _ = ctx.Value(CtxMemoryManager).(*MemoryManager)
+			}
+			var reserve uint64
+			if caller != nil {
+				reserve = min(hostarch.PageRoundDown(caller.usageAS.Load()/32), p.userReserve)
+			}
+			if !auth.CredentialsFromContext(ctx).HasRootCapability(linux.CAP_SYS_ADMIN) {
+				reserve += p.adminReserve
+			}
+			if reserve >= limit {
+				return false
+			}
+			limit -= reserve
 		}
 	}
 	for {
@@ -183,8 +211,9 @@ type MemoryManager struct {
 
 	// usageAS is vmas.Span(), cached to accelerate RLIMIT_AS checks.
 	//
+	// +checkatomic
 	// +checklocks:mappingMu
-	usageAS uint64
+	usageAS atomicbitops.Uint64
 
 	// lockedAS is the combined size in bytes of all vmas with vma.mlockMode !=
 	// memmap.MLockNone.

@@ -148,7 +148,7 @@ func TestDataASUpdates(t *testing.T) {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
 	}
 
-	mm.MProtect(addr+pageSizeAddr, pageSize, hostarch.Read, false)
+	mm.MProtect(ctx, addr+pageSizeAddr, pageSize, hostarch.Read, false)
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
@@ -296,16 +296,17 @@ func TestSysVShmExactCommitLimit(t *testing.T) {
 	ctx := contexttest.Context(t).(*contexttest.TestContext)
 	policy := NewVMPolicy()
 	r := testSysVShmRegistry(t, ctx, policy)
+	root := auth.ContextWithCredentials(ctx, auth.NewRootCredentials(auth.CredentialsFromContext(ctx).UserNamespace))
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	policy.OvercommitMemory.Store(2)
 	policy.OvercommitRatio.Store(100)
 	committed := usage.TotalMemory(mf.TotalSize(), 0) - pageSize
-	if !policy.Reserve(mf, committed) {
+	if !policy.Reserve(root, mf, committed) {
 		t.Fatal("failed to reserve all but one page of the commit limit")
 	}
 	defer policy.Unreserve(committed)
 
-	if s, err := r.FindOrCreate(ctx, 1, 0, 1, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+	if s, err := r.FindOrCreate(root, 1, 0, 1, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 		if s != nil {
 			s.DecRef(ctx)
 		}
@@ -313,6 +314,70 @@ func TestSysVShmExactCommitLimit(t *testing.T) {
 	}
 	if got := policy.CommittedBytes(); got != committed {
 		t.Fatalf("commitment after rejected shmget: got %d, want %d", got, committed)
+	}
+}
+
+func TestSysVShmAdminReserve(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	policy := NewVMPolicy()
+	r := testSysVShmRegistry(t, ctx, policy)
+	policy.OvercommitMemory.Store(2)
+	policy.OvercommitRatio.Store(1)
+	limit := hostarch.PageRoundDown(usage.TotalMemory(pgalloc.MemoryFileFromContext(ctx).TotalSize(), 0) / 100)
+	if s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, limit-(4<<20), 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("unprivileged shmget leaving 4 MiB: got %v, want ENOMEM", err)
+	}
+	s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, limit-(8<<20)-pageSize, 0600)
+	if err != nil {
+		t.Fatalf("unprivileged shmget leaving 8 MiB plus one page: %v", err)
+	}
+	s.DecRef(ctx)
+}
+
+func TestSysVShmStrictAllowance(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	ctx.RegisterValue(CtxMemoryManager, mm)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+	root := auth.ContextWithCredentials(ctx, auth.NewRootCredentials(auth.CredentialsFromContext(ctx).UserNamespace))
+	mm.policy.OvercommitMemory.Store(2)
+	mm.policy.OvercommitRatio.Store(1)
+	total := usage.TotalMemory(mm.mf.TotalSize(), 0)
+	limit := hostarch.PageRoundDown(total / 100)
+
+	addr, err := mm.MMap(root, memmap.MMapOpts{Length: 64 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := r.FindOrCreate(root, 1, linux.IPC_PRIVATE, limit-2*pageSize, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(root)
+		}
+		t.Fatalf("privileged shmget at the user reserve: got %v, want ENOMEM", err)
+	}
+	s, err := r.FindOrCreate(root, 1, linux.IPC_PRIVATE, limit-3*pageSize, 0600)
+	if err != nil {
+		t.Fatalf("privileged shmget below the user reserve: %v", err)
+	}
+	defer s.DecRef(root)
+	if err := mm.MProtect(root, addr, pageSize, hostarch.ReadWrite, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("mprotect at the user reserve: got %v, want ENOMEM", err)
+	}
+	if err := mm.MUnmap(root, addr+63*pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(root, addr, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("mprotect after reducing total_vm to 63 pages: %v", err)
+	}
+	if got := mm.policy.CommittedBytes(); got != limit-2*pageSize {
+		t.Errorf("committed %d bytes, want %d", got, limit-2*pageSize)
+	}
+	if got := mm.policy.CommitLimit(total); got != limit {
+		t.Errorf("reported CommitLimit = %d, want %d", got, limit)
 	}
 }
 
@@ -440,11 +505,11 @@ func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	}
 	middle := addr + pageSizeAddr
 	mm.policy.MaxMapCount.Store(2)
-	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.Read, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 		t.Fatalf("split into three mappings with two slots: got %v, want ENOMEM", err)
 	}
 	mm.policy.MaxMapCount.Store(3)
-	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); err != nil {
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.Read, false); err != nil {
 		t.Fatal(err)
 	}
 	child, err := mm.Fork(ctx)
@@ -456,7 +521,7 @@ func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	if _, err := child.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 		t.Fatalf("child above limit: got %v, want ENOMEM", err)
 	}
-	if err := mm.MProtect(middle, pageSize, hostarch.ReadWrite, false); err != nil {
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.ReadWrite, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := mm.MUnmap(ctx, middle, pageSize); !linuxerr.Equals(linuxerr.ENOMEM, err) {
@@ -596,7 +661,7 @@ func TestIOAfterMProtect(t *testing.T) {
 		t.Errorf("CopyOut got %d want 1", n)
 	}
 
-	err = mm.MProtect(addr, pageSize, hostarch.Read, false)
+	err = mm.MProtect(ctx, addr, pageSize, hostarch.Read, false)
 	if err != nil {
 		t.Errorf("MProtect got err %v want nil", err)
 	}
@@ -1386,8 +1451,8 @@ func TestSealedMapping(t *testing.T) {
 
 	wantError(t, linuxerr.EPERM, "MUnmap(sealed)", mm.MUnmap(ctx, sealedAddr, pageSize))
 	wantError(t, linuxerr.EPERM, "MUnmap(all)", mm.MUnmap(ctx, base, all))
-	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(sealedAddr, pageSize, hostarch.ReadWrite, false))
-	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(base, all, hostarch.Read, false))
+	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(ctx, sealedAddr, pageSize, hostarch.ReadWrite, false))
+	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(ctx, base, all, hostarch.Read, false))
 	wantError(t, linuxerr.EPERM, "Decommit(sealed)", mm.Decommit(sealedAddr, pageSize))
 	wantError(t, linuxerr.EPERM, "SetDontFork(all)", mm.SetDontFork(base, all, true))
 	_, err = mm.MRemap(ctx, sealedAddr, pageSize, 2*pageSize, MRemapOpts{Move: MRemapMayMove})

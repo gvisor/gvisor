@@ -625,7 +625,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	}
 
 	// Check against RLIMIT_AS.
-	newUsageAS := mm.usageAS - uint64(oldAR.Length()) + uint64(newAR.Length())
+	newUsageAS := mm.usageAS.Load() - uint64(oldAR.Length()) + uint64(newAR.Length())
 	if limitAS := limits.FromContext(ctx).Get(limits.AS).Cur; newUsageAS > limitAS {
 		return 0, linuxerr.ENOMEM
 	}
@@ -633,7 +633,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	var growth uint64
 	if vseg.ValuePtr().committed && newAR.Length() > oldAR.Length() {
 		growth = uint64(newAR.Length() - oldAR.Length())
-		if !mm.policy.Reserve(mm.mf, growth) {
+		if !mm.policy.reserve(ctx, mm.mf, growth, mm) {
 			return 0, linuxerr.ENOMEM
 		}
 	}
@@ -661,7 +661,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			vma.id.IncRef()
 		}
 		vseg := mm.vmas.Insert(mm.vmas.FindGap(newAR.Start), newAR, vma)
-		mm.usageAS += uint64(newAR.Length())
+		mm.usageAS.Store(newUsageAS)
 		if vma.isPrivateDataLocked() {
 			mm.dataAS += uint64(newAR.Length())
 		}
@@ -690,7 +690,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	vma := vseg.ValuePtr().copy()
 	mm.vmas.Remove(vseg)
 	vseg = mm.vmas.Insert(mm.vmas.FindGap(newAR.Start), newAR, vma)
-	mm.usageAS = mm.usageAS - uint64(oldAR.Length()) + uint64(newAR.Length())
+	mm.usageAS.Store(newUsageAS)
 	if vma.isPrivateDataLocked() {
 		mm.dataAS = mm.dataAS - uint64(oldAR.Length()) + uint64(newAR.Length())
 	}
@@ -722,7 +722,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
+func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	if addr.RoundDown() != addr {
 		return linuxerr.EINVAL
@@ -794,7 +794,7 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		vma := vseg.ValuePtr()
 		vmaLength := vseg.Range().Length()
 		if realPerms.Write && vma.private && !vma.noReserve && !vma.committed {
-			if !mm.policy.Reserve(mm.mf, uint64(vmaLength)) {
+			if !mm.policy.reserve(ctx, mm.mf, uint64(vmaLength), mm) {
 				return linuxerr.ENOMEM
 			}
 			vma.committed = true
@@ -1644,7 +1644,7 @@ func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Ad
 func (mm *MemoryManager) VirtualMemorySize() uint64 {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
-	return mm.usageAS
+	return mm.usageAS.Load()
 }
 
 // VirtualMemorySizeRange returns the combined length in bytes of all mappings

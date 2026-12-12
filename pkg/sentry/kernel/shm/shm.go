@@ -52,7 +52,7 @@ import (
 
 type CommitPolicy interface {
 	StrictOvercommit() bool
-	Reserve(mf *pgalloc.MemoryFile, size uint64) bool
+	Reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uint64) bool
 	Unreserve(size uint64)
 }
 
@@ -233,7 +233,7 @@ func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, fla
 
 	policy := ctx.Value(CtxCommitPolicy).(CommitPolicy)
 	deferred := flags&linux.SHM_NORESERVE != 0 && !policy.StrictOvercommit()
-	if !deferred && !policy.Reserve(mf, effectiveSize) {
+	if !deferred && !policy.Reserve(ctx, mf, effectiveSize) {
 		return nil, linuxerr.ENOMEM
 	}
 	fr, err := mf.Allocate(effectiveSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
@@ -609,7 +609,7 @@ func (s *Shm) Translate(ctx context.Context, required, optional memmap.MappableR
 			if c.words[word]&mask != 0 {
 				continue
 			}
-			if !s.commitPolicy.Reserve(s.mf, uint64(hostarch.PageSize)) {
+			if !s.commitPolicy.Reserve(ctx, s.mf, uint64(hostarch.PageSize)) {
 				source.End = off
 				err = &memmap.BusError{linuxerr.ENOSPC}
 				break
