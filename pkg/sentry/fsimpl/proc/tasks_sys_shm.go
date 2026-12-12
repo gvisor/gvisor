@@ -255,7 +255,10 @@ func (f *shmRmidForcedFD) PRead(ctx context.Context, dst usermem.IOSequence, off
 		value[0] = '1'
 	}
 	n, err := dst.CopyOut(ctx, value[:])
-	return int64(n), err
+	if err != nil {
+		return 0, err
+	}
+	return int64(n), nil
 }
 
 func (f *shmRmidForcedFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
