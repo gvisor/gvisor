@@ -211,8 +211,8 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"domainname":         fs.newInode(ctx, root, 0444, &domainnameData{}),
 			"overflowgid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowGID))),
 			"overflowuid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowUID))),
-			"pid_max":            fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.TaskSet().PIDMax, min: kernel.ReservedPIDs + 1, max: kernel.TasksLimit}),
-			"threads-max":        fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.TaskSet().ThreadsMax, min: 20, max: 1<<30 - 1}),
+			"pid_max":            fs.newInode(ctx, root, 0644, &taskLimitFile{atomicInt32File{val: &k.TaskSet().PIDMax, min: kernel.ReservedPIDs + 1, max: kernel.TasksLimit}}),
+			"threads-max":        fs.newInode(ctx, root, 0644, &taskLimitFile{atomicInt32File{val: &k.TaskSet().ThreadsMax, min: 20, max: 1<<30 - 1}}),
 			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
 			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
 			"shmall":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMALL)),
@@ -835,6 +835,25 @@ func (pr *portRange) Write(ctx context.Context, _ *vfs.FileDescription, src user
 		return 0, err
 	}
 	return n, nil
+}
+
+// +stateify savable
+type taskLimitFile struct {
+	atomicInt32File
+}
+
+func (*taskLimitFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() || (ats.MayWrite() && creds.EffectiveKUID != auth.RootKUID) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
+func (f *taskLimitFile) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if err := f.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), vfs.MayWrite); err != nil {
+		return 0, linuxerr.EPERM
+	}
+	return f.atomicInt32File.Write(ctx, fd, src, offset)
 }
 
 // atomicInt32File implements vfs.WritableDynamicBytesSource sysctls

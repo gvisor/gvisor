@@ -856,6 +856,44 @@ func TestFdInfoRecursion(t *testing.T) {
 	}
 }
 
+func TestTaskLimitWritePermissions(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	user := auth.NewUserCredentials(auth.NobodyKUID, auth.NobodyKGID, nil, nil, s.Creds.UserNamespace)
+	override := user.Fork()
+	override.PermittedCaps = auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	override.EffectiveCaps = override.PermittedCaps
+
+	for _, path := range []string{"/proc/sys/kernel/pid_max", "/proc/sys/kernel/threads-max"} {
+		pop := s.PathOpAtRoot(path)
+		opts := &vfs.OpenOptions{Flags: linux.O_WRONLY}
+		fd, err := s.VFS.OpenAt(s.Ctx, override, pop, opts)
+		if err == nil {
+			fd.DecRef(s.Ctx)
+		}
+		if !linuxerr.Equals(linuxerr.EACCES, err) {
+			t.Errorf("OpenAt(%q) with CAP_DAC_OVERRIDE: got %v, want EACCES", path, err)
+		}
+
+		fd, err = s.VFS.OpenAt(s.Ctx, s.Creds, pop, opts)
+		if err != nil {
+			t.Fatalf("OpenAt(%q) as root: %v", path, err)
+		}
+		src := usermem.BytesIOSequence([]byte("512\n"))
+		if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); err != nil || n != src.NumBytes() {
+			t.Errorf("PWrite(%q) as root: got (%d, %v), want (%d, nil)", path, n, err, src.NumBytes())
+		}
+		for _, creds := range []*auth.Credentials{user, override} {
+			ctx := auth.ContextWithCredentials(s.Ctx, creds)
+			if n, err := fd.Write(ctx, src, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("Write(%q) with effective caps %#x: got (%d, %v), want (0, EPERM)", path, creds.EffectiveCaps, n, err)
+			}
+		}
+		fd.DecRef(s.Ctx)
+	}
+}
+
 // TestSysNetIPv4FileModes verifies the permission bits of files under
 // /proc/sys/net/ipv4. In particular ip_forward must be writable (0644), matching
 // Linux's /proc/sys/net/ipv4/ip_forward; a read-only stub is checked as a
