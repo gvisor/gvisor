@@ -307,7 +307,14 @@ func (r *RootfsHint) setField(key, val string) error {
 	case "type":
 		return r.setType(val)
 	case "overlay":
-		return r.Overlay.Set(val)
+		if err := r.Overlay.Set(val); err != nil {
+			return err
+		}
+		if r.Overlay.IsBackedByExt4() {
+			r.Overlay = config.NoOverlay
+			return fmt.Errorf("ext4 overlay medium is not allowed in OCI rootfs annotations")
+		}
+		return nil
 	case "options":
 		return r.setOptions(val)
 	case "directfs":
