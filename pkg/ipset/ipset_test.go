@@ -935,6 +935,53 @@ func TestPurgeOfExpiredElementsKeepsTheStoreIntact(t *testing.T) {
 	}
 }
 
+func TestHashIPRangeCoalescesMaskedHosts(t *testing.T) {
+	for _, tc := range []struct {
+		mask string
+		from byte
+		to   byte
+	}{
+		{"255.255.255.0", 1, 3},
+		{"255.255.255.5", 11, 2},
+		{"255.255.255.170", 39, 255},
+	} {
+		t.Run(tc.mask, func(t *testing.T) {
+			r, _ := newTestRegistry(t)
+			mask := ip4(tc.mask)
+			create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+				p.Given, p.Bitmask = GivenBitmask, mask
+			})
+			e := Element{Has: HasIP | HasIPTo, IP: Addr{192, 0, 2, tc.from}, IPTo: Addr{192, 0, 2, tc.to}}
+			if got := uadt(r, "s", AdtAdd, e, 0); got != 0 {
+				t.Fatalf("add range = %d", got)
+			}
+			want := make(map[Addr]bool)
+			for i := int(min(tc.from, tc.to)); i <= int(max(tc.from, tc.to)); i++ {
+				host := Element{Has: HasIP, IP: Addr{192, 0, 2, byte(i)}}
+				if got := uadt(r, "s", AdtTest, host, 0); got <= 0 {
+					t.Fatalf("test %v = %d, want a match", host.IP, got)
+				}
+				want[Addr{192, 0, 2, byte(i) & mask[3]}] = true
+			}
+			for _, elem := range listAll(t, r, "s") {
+				if !want[elem.IP] {
+					t.Fatalf("unexpected or duplicate address %v", elem.IP)
+				}
+				delete(want, elem.IP)
+			}
+			if len(want) != 0 {
+				t.Fatalf("missing addresses: %v", want)
+			}
+			if got := uadt(r, "s", AdtDel, e, 0); got != 0 {
+				t.Fatalf("delete range = %d", got)
+			}
+			if got := listAll(t, r, "s"); len(got) != 0 {
+				t.Errorf("addresses left after delete: %v", got)
+			}
+		})
+	}
+}
+
 func TestNetmaskSetsStepFromNetworkToNetwork(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "masked", "hash:ip", FamilyIPv4, func(p *CreateParams) {
