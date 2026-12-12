@@ -260,6 +260,23 @@ type memoryPressure struct {
 	killed    bool
 }
 
+func (c *cgroup) ThrottleMemory(ctx context.Context, chargedID uint32) {
+	m, _ := c.closestCtrls.Load()[kernel.Cgroup2Memory].(*memory)
+	if m == nil || m.id != chargedID {
+		return
+	}
+	throttle := false
+	for ; m != nil; m = m.parent {
+		if m.overHigh.Load() && m.isActive() {
+			m.recordMemoryEvent(ctx, memoryHitHigh)
+			throttle = true
+		}
+	}
+	if throttle {
+		_, _ = ctx.BlockWithTimeout(nil, true, memoryPollInterval)
+	}
+}
+
 // +checklocksread:c.fs.treeMu
 func (scan *memoryLimitScan) checkMemorySubtree(ctx context.Context, c *cgroup) memoryPressure {
 	var pressure memoryPressure
@@ -278,9 +295,16 @@ func (scan *memoryLimitScan) checkMemorySubtree(ctx context.Context, c *cgroup) 
 	s := scan.charged[m.id]
 	pressure.resident += totalMemoryUsage(s.MemoryStats)
 	pressure.hasCache = pressure.hasCache || s.PageCache > s.UnevictablePageCache
-	if !scan.afterReclaim && pressure.hasCache && pressure.resident > uint64(m.highBytes.Load()) {
-		c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh, m.id)
-		pressure.reclaim = true
+	if high := uint64(m.highBytes.Load()); high != math.MaxInt64 {
+		over := pressure.resident > high
+		pressure.nearLimit = pressure.nearLimit || over
+		if !m.overHigh.Swap(over) && over {
+			m.recordMemoryEvent(ctx, memoryHitHigh)
+		}
+		if over && !scan.afterReclaim && pressure.hasCache {
+			c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh, m.id)
+			pressure.reclaim = true
+		}
 	}
 	limit := uint64(m.maxBytes.Load())
 	if limit == math.MaxInt64 {

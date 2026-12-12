@@ -29,7 +29,7 @@ const (
 	CtxMemoryFile contextID = iota
 
 	// CtxMemoryCgroupID is the memory cgroup id which the task belongs to.
-	// Its value is *atomicbitops.Uint32 (live task source) or uint32
+	// Its value is *TaskMemoryCgroup (live task source) or uint32
 	// (fixed non-task source).
 	CtxMemoryCgroupID
 
@@ -47,16 +47,22 @@ func MemoryFileFromContext(ctx context.Context) *MemoryFile {
 	return nil
 }
 
+// +stateify savable
+type TaskMemoryCgroup struct {
+	ID        atomicbitops.Uint32
+	ChargedID atomicbitops.Uint32 `state:"nosave"`
+}
+
 // MemoryCgroupCharge resolves the owner of a new allocation at registration.
 type MemoryCgroupCharge struct {
-	taskID  *atomicbitops.Uint32
+	task    *TaskMemoryCgroup
 	fixedID uint32
 }
 
 // ID snapshots the current numeric owner for consumers outside MemoryFile.
 func (c MemoryCgroupCharge) ID() uint32 {
-	if c.taskID != nil {
-		return c.taskID.Load()
+	if c.task != nil {
+		return c.task.ID.Load()
 	}
 	return c.fixedID
 }
@@ -64,8 +70,8 @@ func (c MemoryCgroupCharge) ID() uint32 {
 // MemoryCgroupChargeFromContext returns the source of the current memory charge.
 func MemoryCgroupChargeFromContext(ctx context.Context) MemoryCgroupCharge {
 	switch v := ctx.Value(CtxMemoryCgroupID).(type) {
-	case *atomicbitops.Uint32:
-		return MemoryCgroupCharge{taskID: v}
+	case *TaskMemoryCgroup:
+		return MemoryCgroupCharge{task: v}
 	case uint32:
 		return MemoryCgroupCharge{fixedID: v}
 	case nil:

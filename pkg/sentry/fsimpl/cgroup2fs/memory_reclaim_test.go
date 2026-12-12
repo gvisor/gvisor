@@ -18,6 +18,7 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -252,6 +253,61 @@ func TestMemoryHighReclaimsRelativeToTarget(t *testing.T) {
 	if target.localEvents[memoryHitHigh].Load() != 1 || target.localEvents[memoryHitLow].Load() != 0 {
 		t.Errorf("high and low counts = %d and %d, want 1 and 0", target.localEvents[memoryHitHigh].Load(), target.localEvents[memoryHitLow].Load())
 	}
+}
+
+func TestMemoryHighThrottlesAnonymousCharges(t *testing.T) {
+	root, mf := newReclaimHierarchy(t)
+	parent := newMemoryGroup(root, 2)
+	child := newMemoryGroup(parent, 3)
+	other := newMemoryGroup(root, 4)
+	writeMemoryThreshold(t, parent, thresholdHigh, 0)
+	task := &kernel.Task{}
+	task.SetMemCgID(child.id)
+	charge := pgalloc.MemoryCgroupChargeFromContext(task.AsyncContext())
+	allocate := func() {
+		t.Helper()
+		fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{
+			Kind:       usage.Anonymous,
+			Charge:     charge,
+			ReaderFunc: safemem.ZeroSeq,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { mf.DecRef(fr) })
+	}
+	allocate()
+	live := task.AsyncContext().Value(pgalloc.CtxMemoryCgroupID).(*pgalloc.TaskMemoryCgroup)
+	live.ChargedID.Store(0)
+	for range 2 {
+		root.c.checkMemoryLimits(context.Background(), []*memory{parent})
+	}
+	if parent.localEvents[memoryHitHigh].Load() != 1 || root.events[memoryHitHigh].Load() != 1 {
+		t.Fatal("anonymous pressure should report one high event without counting idle polls")
+	}
+	allocate()
+	id := live.ChargedID.Swap(0)
+	if id != child.id {
+		t.Fatalf("continued charge owner = %d, want %d", id, child.id)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := task.AsyncContext()
+		start := time.Now()
+		child.c.ThrottleMemory(ctx, id)
+		if delay := time.Since(start); delay <= 0 || delay > linux.ClockTick {
+			t.Errorf("continued anonymous charge delayed by %v, want a positive delay of at most one tick", delay)
+		}
+		if parent.localEvents[memoryHitHigh].Load() != 2 || child.localEvents[memoryHitHigh].Load() != 0 {
+			t.Error("continued pressure should count against the over-high ancestor only")
+		}
+		start = time.Now()
+		other.c.ThrottleMemory(ctx, other.id)
+		writeMemoryThreshold(t, parent, thresholdHigh, 4)
+		child.c.ThrottleMemory(ctx, id)
+		if delay := time.Since(start); delay != 0 {
+			t.Errorf("sibling or relieved charge delayed by %v", delay)
+		}
+	})
 }
 
 func TestMemoryMaxReclaimsProtectedCacheBeforeOOM(t *testing.T) {

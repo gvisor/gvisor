@@ -49,6 +49,8 @@ type memory struct {
 	// +checkatomic
 	highBytes atomicbitops.Int64
 	// +checkatomic
+	overHigh atomicbitops.Bool `state:"nosave"`
+	// +checkatomic
 	minBytes atomicbitops.Int64
 	// +checkatomic
 	lowBytes atomicbitops.Int64
@@ -208,7 +210,9 @@ func (mh *memoryThreshold) Write(ctx context.Context, fd *vfs.FileDescription, s
 	}
 	switch mh.kind {
 	case thresholdHigh:
-		m.highBytes.Store(val)
+		if val > m.highBytes.Swap(val) {
+			m.overHigh.Store(false)
+		}
 	case thresholdMin:
 		m.minBytes.Store(val)
 	case thresholdLow:
