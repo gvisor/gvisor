@@ -1289,6 +1289,70 @@ func (f *bufferedIOFallbackFile) BufferWriteAt(off uint64, src []byte) (uint64, 
 	return safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
 }
 
+type admissionMapping struct {
+	*SpecialMappable
+	mm       *MemoryManager
+	addr     hostarch.Addr
+	released bool
+}
+
+func (m *admissionMapping) Translate(context.Context, memmap.MappableRange, memmap.MappableRange, hostarch.AccessType) ([]memmap.Translation, error) {
+	return nil, m
+}
+
+func (*admissionMapping) Error() string { return "backing transfer needs admission" }
+
+func (m *admissionMapping) WaitForBackingIO(ctx context.Context) (context.Context, func(), error) {
+	// This needs both memory manager locks. A retry must discard the old
+	// vma and notice the unmap instead of translating the old file again.
+	if err := m.mm.MUnmap(ctx, m.addr, pageSize); err != nil {
+		return nil, nil, err
+	}
+	return ctx, func() { m.released = true }, nil
+}
+
+func TestBackingIORevalidatesUnmappedPage(t *testing.T) {
+	for _, op := range []string{"copy", "pin", "nested copy"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			mf := pgalloc.MemoryFileFromContext(ctx)
+			fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := &admissionMapping{SpecialMappable: NewSpecialMappable("admission", mf, fr), mm: mm}
+			defer m.DecRef(ctx)
+			m.addr, err = mm.MMap(ctx, memmap.MMapOpts{
+				Length:          pageSize,
+				MappingIdentity: m,
+				Mappable:        m,
+				Perms:           hostarch.ReadWrite,
+				MaxPerms:        hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			copyIn := func(ctx context.Context) error {
+				_, err := mm.CopyIn(ctx, m.addr, make([]byte, pageSize), usermem.IOOpts{})
+				return err
+			}
+			switch op {
+			case "pin":
+				_, err = mm.Pin(ctx, hostarch.AddrRange{Start: m.addr, End: m.addr + pageSizeAddr}, hostarch.Read, false)
+			case "nested copy":
+				err = memmap.WithBackingIO(ctx, copyIn)
+			default:
+				err = copyIn(ctx)
+			}
+			if !linuxerr.Equals(linuxerr.EFAULT, err) || !m.released {
+				t.Fatalf("access after unmap: error %v, released %t, want EFAULT and released", err, m.released)
+			}
+		})
+	}
+}
+
 type bufferedIOFallbackMappable struct {
 	*SpecialMappable
 	file *bufferedIOFallbackFile

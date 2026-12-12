@@ -20,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -33,8 +34,9 @@ var noHandle = handle{
 //
 // These are explicitly not savable.
 type handle struct {
-	fdLisa lisafs.ClientFD
-	fd     int32 // -1 if unavailable
+	fdLisa  lisafs.ClientFD
+	fd      int32  // -1 if unavailable
+	storage *inode // non-nil only for handles performing regular-file backing transfers
 }
 
 func (h *handle) close(ctx context.Context) {
@@ -47,28 +49,42 @@ func (h *handle) close(ctx context.Context) {
 	}
 }
 
-func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offset uint64) (uint64, error) {
+func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offset uint64) (n uint64, err error) {
 	if dsts.IsEmpty() {
 		return 0, nil
 	}
+	var backingBytes uint64
+	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingRead)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { h.finishBackingRead(account, grant, backingBytes) }()
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
-		n, err := hostfd.Preadv2(h.fd, dsts, int64(offset), 0 /* flags */)
+		n, err = hostfd.Preadv2(h.fd, dsts, int64(offset), 0 /* flags */)
 		ctx.UninterruptibleSleepFinish()
+		backingBytes = n
 		return n, err
 	}
 	rw := getHandleReadWriter(ctx, h, int64(offset))
 	defer putHandleReadWriter(rw)
-	return safemem.FromIOReader{rw}.ReadToBlocks(dsts)
+	n, err = safemem.FromIOReader{rw}.ReadToBlocks(dsts)
+	backingBytes = rw.off - offset
+	return n, err
 }
 
-func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
+func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (n uint64, err error) {
 	if srcs.IsEmpty() {
 		return 0, nil
 	}
+	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingWrite)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { h.finishBackingWrite(account, grant, n) }()
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
-		n, err := hostfd.Pwritev2(h.fd, srcs, int64(offset), 0 /* flags */)
+		n, err = hostfd.Pwritev2(h.fd, srcs, int64(offset), 0 /* flags */)
 		ctx.UninterruptibleSleepFinish()
 		return n, err
 	}

@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/fsmetric"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -36,6 +37,14 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+type writebackOwner struct {
+	kernel.TaskIOAccounting
+}
+
+func (o writebackOwner) WritebackContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, kernel.CtxTaskIOAccounting, &o.TaskIOAccounting)
+}
 
 func (i *inode) isRegularFile() bool {
 	return i.fileType() == linux.S_IFREG
@@ -108,6 +117,12 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	return readWithAdmission(ctx, func(ctx context.Context) (int64, error) {
+		return fd.preadOnce(ctx, dst, offset, opts)
+	})
+}
+
+func (fd *regularFileFD) preadOnce(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	start := fsmetric.StartReadWait()
 	d := fd.dentry()
 	defer func() {
@@ -186,6 +201,12 @@ func (fd *regularFileFD) PWrite(ctx context.Context, src usermem.IOSequence, off
 // pwrite returns the number of bytes written, final offset, error. The final
 // offset should be ignored by PWrite.
 func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+	return writeWithAdmission(ctx, offset, func(ctx context.Context) (int64, int64, error) {
+		return fd.pwriteOnce(ctx, src, offset, opts)
+	})
+}
+
+func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
 	if offset < 0 {
 		return 0, offset, linuxerr.EINVAL
 	}
@@ -237,6 +258,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	}
 
 	rw := getDentryReadWriter(ctx, d, offset)
+	rw.syncWrite = fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0
 	defer putDentryReadWriter(rw)
 
 	if fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0 {
@@ -252,7 +274,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	if err != nil {
 		return n, offset + n, err
 	}
-	if n > 0 && fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0 {
+	if n > 0 && rw.syncWrite {
 		// Note that if any of the following fail, then we can't guarantee that
 		// any data was actually written with the semantics of O_DSYNC or
 		// O_SYNC, so we return zero bytes written. Compare Linux's
@@ -333,10 +355,11 @@ func (fd *regularFileFD) Write(ctx context.Context, src usermem.IOSequence, opts
 }
 
 type dentryReadWriter struct {
-	ctx    context.Context
-	d      *dentry
-	off    uint64
-	direct bool
+	ctx       context.Context
+	d         *dentry
+	off       uint64
+	direct    bool
+	syncWrite bool
 }
 
 var dentryReadWriterPool = sync.Pool{
@@ -490,6 +513,9 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 	h := rw.d.inode.writeHandle()
 	if (rw.d.inode.mmapFD.RacyLoad() >= 0 && !rw.d.inode.fs.opts.forcePageCache) || rw.d.inode.fs.opts.interop == InteropModeShared || rw.direct {
 		n, err := h.writeFromBlocksAt(rw.ctx, srcs, rw.off)
+		if n == 0 {
+			return 0, err
+		}
 		rw.off += n
 		rw.d.inode.dataMu.Lock()
 		defer rw.d.inode.dataMu.Unlock()
@@ -501,6 +527,13 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		return n, err
 	}
 
+	// Admit synchronous writes after faulting the source, but before
+	// dirtying the cache. Retrying after writeback could duplicate an append.
+	if rw.syncWrite || rw.d.inode.fs.opts.interop == InteropModeWritethrough {
+		if _, _, err := h.storage.beginBackingIO(rw.ctx, kernel.BackingWrite); err != nil {
+			return 0, err
+		}
+	}
 	// Otherwise write to/through the cache.
 	mf := rw.d.inode.fs.mf
 	rw.d.inode.dataMu.Lock()
@@ -535,7 +568,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)
-			rw.d.inode.dirty.MarkDirty(segMR)
+			rw.d.inode.dirty.MarkDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)})
 			if err != nil {
 				retErr = err
 				goto exitLoop
@@ -566,7 +599,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		}
 	}
 exitLoop:
-	if rw.off > rw.d.inode.size.Load() {
+	if done != 0 && rw.off > rw.d.inode.size.Load() {
 		rw.d.inode.size.Store(rw.off)
 		// The remote file's size will implicitly be extended to the correct
 		// value when we write back to it.
@@ -804,7 +837,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		if at.Write {
 			// From this point forward, this memory can be dirtied through the
 			// mapping at any time.
-			d.inode.dirty.KeepDirty(segMR)
+			d.inode.dirty.KeepDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(ctx)})
 			perms.Write = true
 		}
 		ts = append(ts, memmap.Translation{
@@ -819,6 +852,9 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 	// Don't return the error returned by c.cache.Fill if it occurred outside
 	// of required.
 	if translatedEnd < required.End && cerr != nil {
+		if _, wait := cerr.(memmap.BackingIOWait); wait {
+			return ts, cerr
+		}
 		return ts, &memmap.BusError{cerr}
 	}
 	if beyondEOF {
@@ -845,6 +881,7 @@ func maxFillRange(required, optional memmap.MappableRange) memmap.MappableRange 
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
 func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
+	ctx = maintenanceIO(ctx)
 	// Whether we have a host fd (and consequently what memmap.File is
 	// mapped) can change across save/restore, so invalidate all translations
 	// unconditionally.
@@ -875,6 +912,7 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 
 // Evict implements pgalloc.EvictableMemoryUser.Evict.
 func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
+	ctx = maintenanceIO(ctx)
 	mr := memmap.MappableRange{er.Start, er.End}
 	mf := i.fs.mf
 	i.mapsMu.Lock()
