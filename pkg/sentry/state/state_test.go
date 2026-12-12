@@ -35,7 +35,7 @@ func TestRestoreGuestPageSize(t *testing.T) {
 		{"4KiB", "4096", hostarch.PageSize == 4096},
 		{"16KiB", "16384", hostarch.PageSize == 16384},
 		{"64KiB", "65536", hostarch.PageSize == 65536},
-		{"legacy", "", hostarch.PageSize == 4096},
+		{"untagged", "", false},
 		{"malformed", "invalid", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
