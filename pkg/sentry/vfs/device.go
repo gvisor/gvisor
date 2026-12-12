@@ -283,6 +283,13 @@ func (vfs *VirtualFilesystem) TryIncBackingDevMinor(minor uint32) bool {
 	return true
 }
 
+func (vfs *VirtualFilesystem) BackingDevMinorPinned(minor uint32) bool {
+	vfs.anonBlockDevMinorMu.Lock()
+	defer vfs.anonBlockDevMinorMu.Unlock()
+	dev := vfs.anonBlockDevMinor[minor]
+	return dev.backing && dev.refs > 1
+}
+
 func (vfs *VirtualFilesystem) PutBackingDevMinor(minor uint32) {
 	vfs.anonBlockDevMinorMu.Lock()
 	defer vfs.anonBlockDevMinorMu.Unlock()

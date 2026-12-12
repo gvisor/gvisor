@@ -239,6 +239,48 @@ func TestGoferRestoreTransportUsesMappedServer(t *testing.T) {
 	requireMountTransportReleased(t, raw, identity)
 }
 
+func TestRestorePinnedDeviceWithoutLiveInodes(t *testing.T) {
+	server := mountTransportServer(0644)
+	server.targetStat.DevMinor = 2
+	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, server.targetStat)
+	fs := root.Mount().Filesystem().Impl().(*filesystem)
+	fs.iopts.UniqueID = checkpoint.ResourceID{ContainerName: "pinned-device", Path: "/"}
+	statMinor := func() uint32 {
+		t.Helper()
+		pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+		st, err := vfsObj.StatAt(ctx, creds, &pop, &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.DevMinor
+	}
+	minor := statMinor()
+	if !vfsObj.TryIncBackingDevMinor(minor) {
+		t.Fatalf("cannot pin backing minor %d", minor)
+	}
+	defer vfsObj.PutAnonBlockDevMinor(minor)
+	if err := fs.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	peer, mapped := newMountTransportPair(t)
+	serverDone := startMountTransportPeer(t, peer, server)
+	fs.client.Close()
+	fs.client = nil
+	restoreCtx := context.WithValue(ctx, vfs.CtxRestoreFilesystemFDMap, map[checkpoint.ResourceID]int{fs.iopts.UniqueID: mapped.Release()})
+	if err := fs.CompleteRestore(restoreCtx, vfs.CompleteRestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := statMinor(); got != minor {
+		t.Fatalf("reopened device has minor %d, want pinned minor %d", got, minor)
+	}
+	if !vfsObj.TryIncBackingDevMinor(minor) {
+		t.Fatalf("restored minor %d is no longer a backing device", minor)
+	}
+	vfsObj.PutAnonBlockDevMinor(minor)
+	fs.client.Close()
+	waitMountTransportPeer(t, serverDone)
+}
+
 func mountTransportServer(permissions uint16) *recycledInoConnImpl {
 	return &recycledInoConnImpl{
 		rootStat: lisafs.Statx{
