@@ -731,8 +731,11 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 }
 
 func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
+	text, err := archiveText(path)
+	if err != nil {
+		return nil, err
+	}
 	code := &compiledCode{lines: make(map[string]callSet)}
-	var text []textSymbol
 	var symbol *textSymbol
 	var current *compiledFunction
 	var entryPending bool
@@ -750,12 +753,7 @@ func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
 			continue
 		}
 		if header, ok := strings.CutPrefix(line, "TEXT "); ok {
-			if symbol == nil {
-				text, err = archiveText(path)
-				if err != nil {
-					return nil, err
-				}
-			} else if len(symbol.code) != 0 {
+			if symbol != nil && len(symbol.code) != 0 {
 				return nil, fmt.Errorf("incomplete %q at %#x", symbol.name, symbol.pc)
 			}
 			if len(text) == 0 {
@@ -1294,22 +1292,6 @@ func run(pass *analysis.Pass, binary io.Reader) (any, error) {
 		}
 		bodyCalls[fn] = found
 		return found
-	}
-	if flags.Objdump != "" {
-		var hasBody, hasCode bool
-		for _, fn := range state.SrcFuncs {
-			if len(fn.Blocks) == 0 || fn.Name() == "_" || isGeneric(fn) {
-				continue
-			}
-			hasBody = true
-			if _, ok := calls.lines[linePosition(fn, nil).Simplified()]; ok || functionCalls(fn) != nil {
-				hasCode = true
-				break
-			}
-		}
-		if hasBody && !hasCode {
-			return nil, fmt.Errorf("%w: %q produced no usable disassembly for %q", ErrObjdump, flags.Objdump, pass.Pkg.Path())
-		}
 	}
 	type callEvidence struct {
 		detail   string

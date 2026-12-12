@@ -265,29 +265,35 @@ func TestObjdumpToolSelection(t *testing.T) {
 
 func TestObjdumpOutput(t *testing.T) {
 	const heap = "package p\nfunc Heap() *int { var n int; return &n }\n"
+	const generic = "package p\nfunc Heap[T any]() *T { return new(T) }\n"
 	for _, tc := range []struct {
 		name    string
 		source  string
 		output  string
-		wantErr bool
+		emitted string
 	}{
-		{"empty", heap, "", true},
-		{"header_only", heap, "TEXT p.Heap(SB) input.go\n", true},
-		{"unrelated", heap, "TEXT p.Other(SB) other.go\n  other.go:2 0x10 c3 RET\n", true},
-		{"declaration", "package p\nfunc External()\n", "", false},
-		{"generic", "package p\nfunc Heap[T any]() *T { return new(T) }\n", "", false},
+		{"empty", heap, "", "p.Heap(SB)"},
+		{"header_only", heap, "TEXT p.Heap(SB) input.go\n", "p.Heap(SB)"},
+		{"unrelated", heap, "TEXT p.Other(SB) other.go\n  other.go:2 0x10 c3 RET\n", "p.Heap(SB)"},
+		{"declaration", "package p\nfunc External()\n", "", ""},
+		{"generic", generic, "", ""},
+		{"instantiation", generic + "var Alloc = Heap[int]\n", "", "p.Heap["},
+		{"initializer", generic + "var Events = make(chan int)\n", "", "p.init(SB)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			i, src, _ := newObjdumpTest(t, "input.go", tc.source)
+			i, src, dump := newObjdumpTest(t, "input.go", tc.source)
+			if tc.emitted != "" && !strings.Contains(dump, "TEXT "+tc.emitted) {
+				t.Fatalf("expected compiled code for %q:\n%s", tc.emitted, dump)
+			}
 			t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", tc.output)
 			pkg, findings, fs, err := i.checkPackage("p", []string{src})
-			if !tc.wantErr {
+			if tc.emitted == "" {
 				if err != nil || len(findings) != 0 {
 					t.Fatalf("checkPackage() error = %v, findings = %v", err, findings)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), flags.Objdump) || !strings.Contains(err.Error(), "no usable disassembly") {
+			if !errors.Is(err, checkescape.ErrObjdump) || !strings.Contains(err.Error(), flags.Objdump) || !strings.Contains(err.Error(), "no usable disassembly") {
 				t.Fatalf("checkPackage() error = %v, want unusable output from %q (findings: %v)", err, flags.Objdump, findings)
 			}
 			if fs.ImportFact(pkg.Scope().Lookup("Heap"), new(checkescape.Escapes)) {
