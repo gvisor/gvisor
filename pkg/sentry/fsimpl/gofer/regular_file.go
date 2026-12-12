@@ -922,6 +922,7 @@ func (i *inode) Reclaim(ctx context.Context, r *pgalloc.Reclaim) {
 		mr := memmap.MappableRange{Start: start, End: start + fr.Length()}
 		offset = mr.End
 		if err := fsutil.SyncDirty(ctx, mr, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+			r.WritebackFailed(err)
 			log.Warningf("Failed to write back cached data %v: %v", mr, err)
 			seg = i.cache.LowerBoundSegment(offset)
 			continue
@@ -931,31 +932,5 @@ func (i *inode) Reclaim(ctx context.Context, r *pgalloc.Reclaim) {
 		i.dirty.KeepClean(mr)
 		r.Reclaimed()
 		seg = i.cache.LowerBoundSegment(offset)
-	}
-}
-
-// Evict implements pgalloc.EvictableMemoryUser.Evict.
-func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
-	mr := memmap.MappableRange{er.Start, er.End}
-	mf := i.fs.mf
-	i.mapsMu.Lock()
-	defer i.mapsMu.Unlock()
-	i.handleMu.RLock()
-	defer i.handleMu.RUnlock()
-	h := i.writeHandle()
-	i.dataMu.Lock()
-	defer i.dataMu.Unlock()
-
-	// Only allow pages that are no longer memory-mapped to be evicted.
-	for mgap := i.mappings.LowerBoundGap(mr.Start); mgap.Ok() && mgap.Start() < mr.End; mgap = mgap.NextGap() {
-		mgapMR := mgap.Range().Intersect(mr)
-		if mgapMR.Length() == 0 {
-			continue
-		}
-		if err := fsutil.SyncDirty(ctx, mgapMR, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
-			log.Warningf("Failed to writeback cached data %v: %v", mgapMR, err)
-		}
-		i.cache.Drop(mgapMR, mf)
-		i.dirty.KeepClean(mgapMR)
 	}
 }

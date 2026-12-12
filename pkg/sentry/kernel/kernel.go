@@ -773,8 +773,9 @@ func (k *Kernel) quiescePausedAnd(ctx context.Context, f func() error) error {
 	defer k.resumeTimeLocked(ctx)
 
 	// Evict all evictable MemoryFile allocations.
-	k.mf.StartEvictions()
-	k.mf.WaitForEvictions()
+	if err := k.mf.DrainEvictions(); err != nil {
+		return fmt.Errorf("evicting cached pages: %w", err)
+	}
 
 	return f()
 }

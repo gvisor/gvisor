@@ -15,6 +15,8 @@
 package pgalloc
 
 import (
+	"fmt"
+
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -31,6 +33,7 @@ const (
 	ReclaimHigh
 	// ReclaimIdle is the allocator's background cache cleanup.
 	ReclaimIdle
+	reclaimDrain
 )
 
 // reclaimState is protected by MemoryFile.mu. Only one worker may consume
@@ -41,6 +44,7 @@ type reclaimState struct {
 	pending     ReclaimReason
 	running     bool
 	idlePending bool
+	drainErr    error
 }
 
 // SetReclaimPolicy installs the memory controller's policy for ordinary cache
@@ -57,6 +61,24 @@ func (f *MemoryFile) SetReclaimPolicy(policy func(*Reclaim)) {
 	}
 }
 
+func (f *MemoryFile) DrainEvictions() error {
+	f.mu.Lock()
+	f.reclaim.idlePending = false
+	f.reclaim.drainErr = nil
+	f.startReclaimLocked(reclaimDrain)
+	f.mu.Unlock()
+	f.WaitForEvictions()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reclaim.drainErr != nil {
+		return f.reclaim.drainErr
+	}
+	if len(f.evictable) != 0 {
+		return fmt.Errorf("failed to drain evictable memory for %d users", len(f.evictable))
+	}
+	return nil
+}
+
 // StartReclaim requests cache eviction subject to memory cgroup protection.
 // WaitForEvictions waits for the request to finish.
 func (f *MemoryFile) StartReclaim(reason ReclaimReason) {
@@ -69,9 +91,6 @@ func (f *MemoryFile) StartReclaim(reason ReclaimReason) {
 func (f *MemoryFile) startReclaimLocked(reason ReclaimReason) bool {
 	if len(f.evictable) == 0 || f.destroyed {
 		return false
-	}
-	if f.reclaim.policy == nil {
-		return reason != ReclaimHigh && f.startEvictionsLocked()
 	}
 	f.reclaim.pending |= reason
 	if f.reclaim.running {
@@ -89,7 +108,7 @@ func (f *MemoryFile) reclaimCache() {
 		f.mu.Lock()
 		policy := f.reclaim.policy
 		pending := f.reclaim.pending
-		if pending == 0 || policy == nil || len(f.evictable) == 0 || f.destroyed {
+		if pending == 0 || len(f.evictable) == 0 || f.destroyed {
 			f.reclaim.running = false
 			f.reclaim.pending = 0
 			f.mu.Unlock()
@@ -98,25 +117,31 @@ func (f *MemoryFile) reclaimCache() {
 		reason := pending & -pending
 		f.reclaim.pending &^= reason
 		generation := f.reclaim.generation
-		f.mu.Unlock()
-
-		if err := f.UpdateUsage(nil); err != nil {
-			log.Debugf("pgalloc: scanning memory for cache reclaim: %v", err)
-			continue
-		}
-		f.mu.Lock()
-		if generation != f.reclaim.generation {
-			f.reclaim.pending |= reason
+		if reason == reclaimDrain {
+			policy = nil
+		} else if policy == nil && reason == ReclaimHigh {
 			f.mu.Unlock()
 			continue
 		}
-		r := &Reclaim{Reason: reason, Charged: make(map[uint32]uint64), file: f, generation: generation}
-		for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
-			ma := s.ValuePtr()
-			// Cache owners register populated pages after filling them. A
-			// throttled commitment scan may not have observed the fill yet.
-			if !ma.wasteOrReleasing && (ma.knownCommitted || ma.reclaimableCache) {
-				r.Charged[ma.memCgID] += s.Range().Length()
+		r := &Reclaim{Reason: reason, file: f, generation: generation}
+		if policy != nil {
+			f.mu.Unlock()
+			if err := f.UpdateUsage(nil); err != nil {
+				log.Debugf("pgalloc: scanning memory for cache reclaim: %v", err)
+				continue
+			}
+			f.mu.Lock()
+			if generation != f.reclaim.generation {
+				f.reclaim.pending |= reason
+				f.mu.Unlock()
+				continue
+			}
+			r.Charged = make(map[uint32]uint64)
+			for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
+				ma := s.ValuePtr()
+				if !ma.wasteOrReleasing && (ma.knownCommitted || ma.reclaimableCache) {
+					r.Charged[ma.memCgID] += s.Range().Length()
+				}
 			}
 		}
 		r.users = make([]EvictableMemoryUser, 0, len(f.evictable))
@@ -124,7 +149,16 @@ func (f *MemoryFile) reclaimCache() {
 			r.users = append(r.users, user)
 		}
 		f.mu.Unlock()
-		policy(r)
+		if policy != nil {
+			policy(r)
+		} else {
+			r.Evict(nil, nil)
+		}
+		if reason == reclaimDrain && r.err != nil {
+			f.mu.Lock()
+			f.reclaim.drainErr = r.err
+			f.mu.Unlock()
+		}
 	}
 }
 
@@ -142,6 +176,7 @@ type Reclaim struct {
 	debit      func(id uint32, bytes uint64)
 	selectedID uint32
 	selected   uint64
+	err        error
 }
 
 // Evict scans all cache owners once. allow selects up to bytes from id in
@@ -163,7 +198,7 @@ func (r *Reclaim) NextRange(fr memmap.FileRange) memmap.FileRange {
 	f := r.file
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.generation != f.reclaim.generation {
+	if r.Reason != reclaimDrain && r.generation != f.reclaim.generation {
 		return memmap.FileRange{}
 	}
 	for s := f.memAcct.LowerBoundSegment(fr.Start); s.Ok() && s.Start() < fr.End; s = s.NextSegment() {
@@ -172,6 +207,9 @@ func (r *Reclaim) NextRange(fr memmap.FileRange) memmap.FileRange {
 			continue
 		}
 		candidate := s.Range().Intersect(fr)
+		if r.allow == nil {
+			return candidate
+		}
 		if n := r.allow(ma.memCgID, candidate.Length()); n != 0 {
 			r.selectedID, r.selected = ma.memCgID, n
 			candidate.End = candidate.Start + n
@@ -184,6 +222,14 @@ func (r *Reclaim) NextRange(fr memmap.FileRange) memmap.FileRange {
 // Reclaimed accounts for the last range returned by NextRange. The owner
 // calls it once after dropping that range, and not if writeback failed.
 func (r *Reclaim) Reclaimed() {
-	r.debit(r.selectedID, r.selected)
-	r.selected = 0
+	if r.debit != nil {
+		r.debit(r.selectedID, r.selected)
+		r.selected = 0
+	}
+}
+
+func (r *Reclaim) WritebackFailed(err error) {
+	if r.err == nil {
+		r.err = err
+	}
 }
