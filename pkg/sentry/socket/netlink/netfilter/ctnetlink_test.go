@@ -493,11 +493,11 @@ func TestConntrackFlushRechecksMarkAfterScan(t *testing.T) {
 	if !ok {
 		t.Fatal("missing flush header")
 	}
-	attrs, err := parseConntrackAttrs(ipctnlMsgCtDelete, view)
+	attrs, err := parseConntrackAttrs(view)
 	if err != nil {
 		t.Fatalf("flush attributes: %v", err)
 	}
-	filter, err := attrs.parseFilter(ipctnlMsgCtDelete, gen)
+	filter, err := attrs.parseFilter(linux.AF_UNSPEC)
 	if err != nil {
 		t.Fatalf("flush filter: %v", err)
 	}
@@ -548,7 +548,7 @@ func TestConntrackVersionZeroFlushPreservesMarkFilter(t *testing.T) {
 }
 
 func TestExpectationDumpRequiresRequest(t *testing.T) {
-	for _, flags := range []uint16{linux.NLM_F_DUMP, linux.NLM_F_DUMP | linux.NLM_F_REQUEST} {
+	for _, flags := range []uint16{linux.NLM_F_DUMP, linux.NLM_F_DUMP | linux.NLM_F_REQUEST, linux.NLM_F_ROOT | linux.NLM_F_REQUEST, linux.NLM_F_MATCH | linux.NLM_F_REQUEST} {
 		msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_CTNETLINK_EXP<<8 | ipctnlMsgExpGet, Flags: flags})
 		msg.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET, Version: linux.NFNETLINK_V0})
 		ms := nlmsg.NewMessageSet(0, 0)
