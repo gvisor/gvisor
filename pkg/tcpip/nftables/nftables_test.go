@@ -4889,6 +4889,30 @@ func (port udpDestinationPort) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _
 	return header.UDP(pkt.TransportHeader().Slice()).DestinationPort() == uint16(port), false
 }
 
+func installOutputDNAT(t *testing.T, st *stack.Stack, priority int, port uint16) {
+	t.Helper()
+	nf := NewNFTables(st, st.Clock(), rand.RNGFrom(&fixedReader{}))
+	tab, err := nf.AddTable(stack.IP, "test", false)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+	info := &BaseChainInfo{BcType: BaseChainTypeNat, Hook: stack.NFOutput, Priority: NewIntPriority(priority)}
+	bc, err := nf.AddChainToTable(tab, "output", info, "", false, 0, nil, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatalf("adding OUTPUT: %v", err)
+	}
+	dnat := &compatNATTarget{info: natTargetInfo{
+		netProto:      header.IPv4ProtocolNumber,
+		natType:       stack.DNAT,
+		portsOrIdents: stack.PortOrIdentRange{Start: port, Size: 1},
+		changePort:    true,
+	}}
+	if err := bc.RegisterRule(&Rule{ops: []operation{dnat}}, -1); err != nil {
+		t.Fatalf("adding DNAT: %v", err)
+	}
+	st.SetNFTables(nf)
+}
+
 func TestMixedOutputNATPriority(t *testing.T) {
 	enabled := IsNFTablesEnabled()
 	EnableNFTables()
@@ -4927,26 +4951,7 @@ func TestMixedOutputNATPriority(t *testing.T) {
 				}
 				it.ReplaceTable(stack.FilterID, filter, false)
 			}
-			nf := NewNFTables(st, st.Clock(), rand.RNGFrom(&fixedReader{}))
-			tab, err := nf.AddTable(stack.IP, "test", false)
-			if err != nil {
-				t.Fatalf("AddTable: %v", err)
-			}
-			info := &BaseChainInfo{BcType: BaseChainTypeNat, Hook: stack.NFOutput, Priority: NewIntPriority(tc.priority)}
-			bc, err := nf.AddChainToTable(tab, "output", info, "", false, 0, nil, linux.NF_ACCEPT)
-			if err != nil {
-				t.Fatalf("adding OUTPUT: %v", err)
-			}
-			dnat := &compatNATTarget{info: natTargetInfo{
-				netProto:      header.IPv4ProtocolNumber,
-				natType:       stack.DNAT,
-				portsOrIdents: stack.PortOrIdentRange{Start: nftPort, Size: 1},
-				changePort:    true,
-			}}
-			if err := bc.RegisterRule(&Rule{ops: []operation{dnat}}, -1); err != nil {
-				t.Fatalf("adding DNAT: %v", err)
-			}
-			st.SetNFTables(nf)
+			installOutputDNAT(t, st, tc.priority, nftPort)
 			for i := range 2 {
 				pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
 				defer pkt.DecRef()
@@ -4959,6 +4964,42 @@ func TestMixedOutputNATPriority(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDroppedOutputDoesNotBindDNAT(t *testing.T) {
+	enabled := IsNFTablesEnabled()
+	EnableNFTables()
+	t.Cleanup(func() { enableNFTables.Store(enabled) })
+	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
+	t.Cleanup(st.Destroy)
+	it := st.IPTables()
+	accept := it.GetTable(stack.FilterID, false)
+	drop := stack.EmptyFilterTable()
+	drop.Rules = []stack.Rule{{Target: &stack.DropTarget{}}}
+
+	for _, tc := range []struct {
+		filter   stack.Table
+		rulePort uint16
+		wantPort uint16
+		accept   bool
+	}{
+		{drop, 1053, 1053, false},
+		{accept, 2053, 2053, true},
+		{drop, 3053, 2053, false},
+		{accept, 3053, 2053, true},
+	} {
+		it.ReplaceTable(stack.FilterID, tc.filter, false)
+		installOutputDNAT(t, st, -101, tc.rulePort)
+		pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+		defer pkt.DecRef()
+		ok := it.CheckOutput(pkt, nil, "eth0", st.NFTablesForPacket())
+		if port := header.UDP(pkt.TransportHeader().Slice()).DestinationPort(); port != tc.wantPort || ok != tc.accept {
+			t.Fatalf("DNAT to %d: OUTPUT port = %d, accept = %t; want %d, %t", tc.rulePort, port, ok, tc.wantPort, tc.accept)
+		}
+		if ok && !it.CheckPostrouting(pkt, nil, nil, "eth0", st.NFTablesForPacket()) {
+			t.Fatal("POSTROUTING failed to confirm translation")
+		}
 	}
 }
 
