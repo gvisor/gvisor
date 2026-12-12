@@ -50,6 +50,7 @@ func (i *kmsgInode) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Den
 	fd.LockFD.Init(i.Locks())
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		ReadBySegment:     true,
 	}); err != nil {
 		return nil, err
 	}

@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -53,13 +54,14 @@ func ReadKmsgSegments(ctx context.Context, dst usermem.IOSequence, flags uint32,
 	}
 	var total int64
 	for dst.NumBytes() != 0 {
-		size := int64(dst.Addrs.Head().Length())
-		n, err := read(ctx, dst.TakeFirst64(size))
+		segment := dst
+		segment.Addrs = hostarch.AddrRangeSeqOf(dst.Addrs.Head())
+		n, err := read(ctx, segment)
 		if err != nil && total != 0 && !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 			break
 		}
 		total += n
-		if err != nil || n != size {
+		if err != nil || n != segment.NumBytes() {
 			return total, err
 		}
 		dst.Addrs = dst.Addrs.Tail()

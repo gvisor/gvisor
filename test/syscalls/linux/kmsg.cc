@@ -15,10 +15,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <sched.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <limits>
@@ -304,6 +307,71 @@ TEST_F(KmsgTest, ProcKmsgReadvStopsAtNullSegment) {
   ASSERT_THAT(syscall(SYS_syslog, kRead, data.data() + 1, unread - 1),
               SyscallSucceedsWithValue(unread - 1));
   EXPECT_THAT(data, ::testing::EndsWith(std::string(marker) + "\n"));
+}
+
+TEST_F(KmsgTest, BlockingReadvResumesAtTheSameSegment) {
+  const DisableSave disable_save;
+  for (bool positioned : {false, true}) {
+    const FileDescriptor blocking =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(kDevice, O_RDONLY));
+    ASSERT_THAT(lseek(blocking.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+    std::string first;
+    if (positioned) {
+      ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END),
+                  SyscallSucceedsWithValue(0));
+      ASSERT_THAT(write(writer_.get(), "first", 5), SyscallSucceedsWithValue(5));
+      first = ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(reader_.get(), "first"));
+    }
+
+    char buf[4096] = {};
+    ASSERT_LT(first.size(), sizeof(buf));
+    const pid_t child = fork();
+    if (child == 0) {
+      alarm(10);
+      struct iovec dst[] = {{buf, first.size()}, {buf, 0}, {buf, 0},
+                            {buf + first.size(), sizeof(buf) - first.size()}};
+      if (positioned) {
+        const ssize_t n = preadv(blocking.get(), dst, 4, 37);
+        const bool ok = n >= static_cast<ssize_t>(first.size() + 6) &&
+                        memcmp(buf, first.data(), first.size()) == 0 &&
+                        memcmp(buf + n - 6, ";next\n", 6) == 0;
+        _exit(ok ? 0 : 1);
+      }
+      const ssize_t n = readv(blocking.get(), dst + 2, 2);
+      _exit(n == -1 && errno == EINVAL && buf[0] == 0 ? 0 : 1);
+    }
+    ASSERT_THAT(child, SyscallSucceeds());
+
+    const std::string path = "/proc/" + std::to_string(child) + "/stat";
+    bool blocked = false;
+    while (true) {
+      const auto stat = GetContents(path);
+      if (!stat.ok()) {
+        break;
+      }
+      const std::string& text = stat.ValueOrDie();
+      const size_t end = text.rfind(')');
+      if (end == std::string::npos || end + 2 >= text.size() ||
+          text[end + 2] == 'Z') {
+        break;
+      }
+      if (text[end + 2] == 'S') {
+        blocked = true;
+        break;
+      }
+      sched_yield();
+    }
+    EXPECT_TRUE(blocked);
+    EXPECT_THAT(write(writer_.get(), "next", 4), SyscallSucceedsWithValue(4));
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+                SyscallSucceedsWithValue(child));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0) << "positioned = " << positioned;
+    ASSERT_THAT(fcntl(blocking.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+    EXPECT_THAT(read(blocking.get(), buf, sizeof(buf)),
+                SyscallFailsWithErrno(EAGAIN));
+  }
 }
 
 TEST_F(KmsgTest, DeviceReadvConsumesOneRecordPerSegment) {
