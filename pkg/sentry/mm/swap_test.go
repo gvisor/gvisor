@@ -312,6 +312,54 @@ func TestForkSharedSwapQuota(t *testing.T) {
 	checkSwapData(t, ctx, child, addr, data[:pageSizeInt])
 }
 
+func TestReclaimSoleResidentSwapSharer(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent, addr, data := swapTestMapping(t, ctx, 2)
+	account := &testSwapAccount{limit: 1}
+	parent.mf.SetSwapAccount(0, account)
+	pins, err := parent.Pin(ctx, hostarch.AddrRange{Start: addr, End: addr + pageSizeAddr}, hostarch.ReadWrite, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := parent.SwapOut(0, pageSize)
+	Unpin(pins)
+	if n != pageSize || err != nil {
+		t.Fatalf("initial eviction = %d, %v", n, err)
+	}
+	child, err := parent.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if err := parent.MUnmap(ctx, addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	checkSwapData(t, ctx, child, addr, data)
+	sibling, err := child.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err = child.SwapOut(0, pageSize)
+	sibling.DecUsers(ctx)
+	if n != 0 || err != nil {
+		t.Fatalf("reclaimed with two resident sharers: %d, %v", n, err)
+	}
+	if n, err := child.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("reclaim past full quota into existing slot = %d, %v", n, err)
+	}
+	if account.pages != 1 || parent.SwappedBytes() != pageSize || child.SwappedBytes() != pageSize || child.ResidentSetSize() != pageSize {
+		t.Fatalf("slots = %d, parent swap = %d, child swap = %d, child RSS = %d", account.pages, parent.SwappedBytes(), child.SwappedBytes(), child.ResidentSetSize())
+	}
+	checkSwapData(t, ctx, parent, addr+pageSizeAddr, data[pageSizeInt:])
+	if account.pages != 1 {
+		t.Fatalf("first refault left %d slots, want 1", account.pages)
+	}
+	checkSwapData(t, ctx, child, addr, data)
+	if account.pages != 0 {
+		t.Fatalf("last refault left %d slots, want 0", account.pages)
+	}
+}
+
 func TestSwappedForkCopyOnWrite(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent, addr, want := swapTestMapping(t, ctx, 2)

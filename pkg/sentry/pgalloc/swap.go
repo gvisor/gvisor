@@ -258,34 +258,73 @@ func (f *MemoryFile) unchargeResidentLocked(ma *memAcctInfo, size uint64) {
 	}
 }
 
+type SwapSelection int
+
+const (
+	SwapAny SwapSelection = iota
+	SwapCacheOnly
+)
+
 // NextSwapCandidate returns the first committed anonymous page in fr charged
-// to id. The caller must hold a reference on fr.
-func (f *MemoryFile) NextSwapCandidate(fr memmap.FileRange, id uint32) (uint64, bool) {
+// to id with one resident reference. The caller must hold a reference on fr.
+func (f *MemoryFile) NextSwapCandidate(fr memmap.FileRange, id uint32, selection SwapSelection) (uint64, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	seg, off := f.nextSwapCandidateLocked(fr, id, selection)
+	return off, seg.Ok()
+}
+
+// +checklocks:f.mu
+func (f *MemoryFile) nextSwapCandidateLocked(fr memmap.FileRange, id uint32, selection SwapSelection) (memAcctIterator, uint64) {
 	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil {
-		return 0, false
+		return memAcctIterator{}, 0
 	}
 	for seg := f.memAcct.FindSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; seg = seg.NextSegment() {
 		ma := seg.ValuePtr()
-		if ma.swap == nil && ma.knownCommitted && ma.memCgID == id && ma.kind == usage.Anonymous {
-			return max(fr.Start, seg.Start()), true
+		if !ma.knownCommitted || ma.memCgID != id || ma.kind != usage.Anonymous {
+			continue
+		}
+		wantRefs := uint64(1)
+		if ma.swap != nil {
+			wantRefs += ma.swap.refs
+		} else if selection == SwapCacheOnly {
+			continue
+		}
+		end := min(fr.End, seg.End())
+		for off := max(fr.Start, seg.Start()); off < end; {
+			unfree := &f.unfreeSmall
+			if f.chunksLoad()[off/chunkSize].huge {
+				unfree = &f.unfreeHuge
+			}
+			ufseg := unfree.FindSegment(off)
+			if ufseg.ValuePtr().refs == wantRefs {
+				return seg, off
+			}
+			off = ufseg.End()
 		}
 	}
-	return 0, false
+	return memAcctIterator{}, 0
 }
 
-// SwapOut replaces one page with a compressed slot. The caller holds the
-// sole reference, excludes new users and has revoked all address space
-// mappings. A failed admission leaves the original backing intact.
+// SwapOut replaces one resident reference with a swap reference. The caller
+// has revoked its address space mappings and excludes new users of them.
+// A failed admission leaves the original backing intact.
 func (f *MemoryFile) SwapOut(off uint64, id uint32) error {
 	fr := memmap.FileRange{Start: off, End: off + uint64(hostarch.PageSize)}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	seg := f.memAcct.FindSegment(off)
-	ma := seg.ValuePtr()
-	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil || ma.swap != nil || !ma.knownCommitted || ma.memCgID != id || ma.kind != usage.Anonymous {
+	seg, _ := f.nextSwapCandidateLocked(fr, id, SwapAny)
+	if !seg.Ok() {
 		return linuxerr.EAGAIN
+	}
+	ma := seg.ValuePtr()
+	if ma.swap != nil {
+		if err := f.decommitFile(fr); err != nil {
+			return err
+		}
+		ma.swap.refs++
+		f.unchargeResidentLocked(ma, fr.Length())
+		return nil
 	}
 	account := f.swap.accounts[id]
 	if account != nil && account.SwapFull() {

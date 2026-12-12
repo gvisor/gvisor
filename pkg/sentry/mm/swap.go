@@ -19,6 +19,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 type swapFaultWindow struct {
@@ -73,6 +74,7 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 
 	var reclaimed uint64
 	var lastErr error
+	selection := pgalloc.SwapAny
 	last := mm.pmas.LastSegment()
 	if !last.Ok() {
 		return 0, nil
@@ -119,7 +121,7 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 			continue
 		}
 		fr := pseg.fileRangeOf(hostarch.AddrRange{Start: addr, End: end})
-		off, ok := mm.mf.NextSwapCandidate(fr, id)
+		off, ok := mm.mf.NextSwapCandidate(fr, id, selection)
 		if !ok {
 			addr = end
 			continue
@@ -131,16 +133,12 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 			deferred = true
 			continue
 		}
-		if shared, ok := mm.mf.FirstSharedRange(memmap.FileRange{Start: off, End: fr.End}); ok && shared.Start == off {
-			addr = ar.Start + hostarch.Addr(shared.Length())
-			continue
-		}
 		attempts++
 		mm.unmapASLocked(ar)
 		if err := mm.mf.SwapOut(off, id); err != nil {
 			lastErr = err
 			if err == linuxerr.ENOSPC || err == linuxerr.EDQUOT {
-				break
+				selection = pgalloc.SwapCacheOnly
 			}
 			continue
 		}
