@@ -274,12 +274,13 @@ type PortOrIdentRange struct {
 	Size  uint32
 }
 
-// ConfigureNAT setups up the connection for the specified NAT and rewrites the
-// packet.
+// ConfigureNAT sets up the connection for the specified NAT.
 //
-// If NAT has already been performed on the connection, then the packet will
-// be rewritten with the NAT performed on the connection, ignoring the passed
-// address and port range.
+// If NAT has already been configured for the connection, the caller uses
+// that binding instead of the address and port range passed here.
+//
+// A confirmed connection keeps its binding, or lack of one, when NAT rules
+// change. In particular, its indexed reply key cannot change.
 //
 // Generally, only the first packet of a connection reaches this method; other
 // packets will be manipulated without needing to modify the connection.
@@ -295,6 +296,13 @@ func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 
 	cn.mu.Lock()
 	defer cn.mu.Unlock()
+
+	switch cn.getFinalizeResult() {
+	case finalizeResultSuccess:
+		return true
+	case finalizeResultConflict:
+		return false
+	}
 
 	var manip *manipType
 	var address *netip.Addr
@@ -433,7 +441,7 @@ func IPTMaybePerformNoopNAT(pkt *PacketBuffer, hook Hook, r *Route, dnat bool) {
 	} else {
 		manip = &cn.sourceManip
 	}
-	if *manip != manipNotPerformed {
+	if *manip != manipNotPerformed || cn.getFinalizeResult() == finalizeResultSuccess {
 		cn.mu.Unlock()
 		_ = IPTHandlePacket(pkt, hook, r)
 		return
@@ -492,14 +500,16 @@ func NFTApplyNAT(pkt *PacketBuffer, hook NFHook, rt *Route) bool {
 }
 
 // IsNATConfigured returns whether NAT has been configured for the given NAT type.
+// A confirmed connection with no NAT binding also bypasses NAT rule evaluation.
 func (cn *conn) IsNATConfigured(natType NATType) bool {
 	cn.mu.RLock()
 	defer cn.mu.RUnlock()
+	confirmed := cn.getFinalizeResult() == finalizeResultSuccess
 	switch natType {
 	case SNAT:
-		return cn.sourceManip != manipNotPerformed
+		return confirmed || cn.sourceManip != manipNotPerformed
 	case DNAT:
-		return cn.destinationManip != manipNotPerformed
+		return confirmed || cn.destinationManip != manipNotPerformed
 	}
 	return false
 }
@@ -524,6 +534,14 @@ func (cn *conn) IsNATApplied(natType NATType) bool {
 // Similar to the func `IPTMaybePerformNoopNAT` except that this one only configures NO-OP NAT and is independent of IPTables.
 func (cn *conn) ConfigureNoopNAT(pkt *PacketBuffer, natType NATType) bool {
 	cn.mu.Lock()
+	switch cn.getFinalizeResult() {
+	case finalizeResultSuccess:
+		cn.mu.Unlock()
+		return true
+	case finalizeResultConflict:
+		cn.mu.Unlock()
+		return false
+	}
 	var manip *manipType
 	if natType == DNAT {
 		manip = &cn.destinationManip

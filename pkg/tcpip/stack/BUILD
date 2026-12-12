@@ -327,6 +327,7 @@ go_test(
     size = "small",
     srcs = [
         "bridge_internal_test.go",
+        "conntrack_reopen_bound_test.go",
         "conntrack_test.go",
         "forwarding_test.go",
         "iptables_test.go",

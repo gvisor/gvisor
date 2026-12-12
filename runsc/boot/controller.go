@@ -466,7 +466,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	// Pause the kernel while we build a new one.
 	cm.l.k.Pause()
 
-	countStr, ok := cm.restorer.metadata[ContainerCountKey]
+	countStr, ok := cm.restorer.metadata[sentryapi.ContainerCountKey]
 	if !ok {
 		return errors.New("container count not present in state file")
 	}
@@ -480,7 +480,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	cm.restorer.totalContainers = count
 	log.Infof("Restoring a total of %d containers", cm.restorer.totalContainers)
 
-	containerSpecs, ok := cm.restorer.metadata[ContainerSpecsKey]
+	containerSpecs, ok := cm.restorer.metadata[sentryapi.ContainerSpecsKey]
 	if !ok {
 		return fmt.Errorf("container specs not found in metadata during restore")
 	}
@@ -490,7 +490,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	}
 	cm.restorer.checkpointedSpecs = specs
 
-	checkpointVersion := cm.restorer.metadata[VersionKey]
+	checkpointVersion := cm.restorer.metadata[sentryapi.VersionKey]
 	currentVersion := version.Version()
 	if checkpointVersion != currentVersion {
 		return fmt.Errorf("runsc version does not match across checkpoint restore, checkpoint: %v current: %v", checkpointVersion, currentVersion)
