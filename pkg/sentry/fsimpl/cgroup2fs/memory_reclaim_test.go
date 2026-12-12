@@ -18,6 +18,7 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -137,6 +138,36 @@ func TestMemoryPressureFallsBackToLowButNotMin(t *testing.T) {
 	if protected.fr.Length() != 0 {
 		t.Fatal("checkpoint drain left protected cache behind")
 	}
+}
+
+func TestEvictionWaitersStayWithTheirFlight(t *testing.T) {
+	root, mf := newReclaimHierarchy(t)
+	cacheForGroup(t, root)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	mf.SetReclaimPolicy(func(r *pgalloc.Reclaim) {
+		if r.Reason == pgalloc.ReclaimHigh {
+			close(started)
+			<-release
+		}
+	})
+	first := mf.StartReclaim(pgalloc.ReclaimPressure)
+	first.Wait()
+	second := mf.StartReclaim(pgalloc.ReclaimHigh)
+	<-started
+	woke := make(chan struct{})
+	go func() {
+		first.Wait()
+		close(woke)
+	}()
+	select {
+	case <-woke:
+	case <-time.After(5 * time.Second):
+		t.Error("waiter for completed pressure reclaim blocked on the next eviction")
+	}
+	close(release)
+	second.Wait()
+	<-woke
 }
 
 func TestMemoryPressureAfterFailedWriteback(t *testing.T) {

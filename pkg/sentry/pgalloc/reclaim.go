@@ -42,9 +42,19 @@ type reclaimState struct {
 	policy      func(*Reclaim)
 	generation  uint64
 	pending     ReclaimReason
-	running     bool
+	flight      *Eviction
 	idlePending bool
-	drainErr    error
+}
+
+type Eviction struct {
+	done     chan struct{}
+	drainErr error
+}
+
+func (e *Eviction) Wait() {
+	if e != nil {
+		<-e.done
+	}
 }
 
 // SetReclaimPolicy installs the memory controller's policy for ordinary cache
@@ -64,15 +74,15 @@ func (f *MemoryFile) SetReclaimPolicy(policy func(*Reclaim)) {
 func (f *MemoryFile) DrainEvictions() error {
 	f.mu.Lock()
 	f.reclaim.idlePending = false
-	f.reclaim.drainErr = nil
 	f.startReclaimLocked(reclaimDrain)
+	flight := f.reclaim.flight
 	f.mu.Unlock()
-	f.WaitForEvictions()
+	flight.Wait()
+	if flight != nil && flight.drainErr != nil {
+		return flight.drainErr
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.reclaim.drainErr != nil {
-		return f.reclaim.drainErr
-	}
 	if len(f.evictable) != 0 {
 		return fmt.Errorf("failed to drain evictable memory for %d users", len(f.evictable))
 	}
@@ -80,11 +90,11 @@ func (f *MemoryFile) DrainEvictions() error {
 }
 
 // StartReclaim requests cache eviction subject to memory cgroup protection.
-// WaitForEvictions waits for the request to finish.
-func (f *MemoryFile) StartReclaim(reason ReclaimReason) {
+func (f *MemoryFile) StartReclaim(reason ReclaimReason) *Eviction {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.startReclaimLocked(reason)
+	return f.reclaim.flight
 }
 
 // +checklocks:f.mu
@@ -93,23 +103,22 @@ func (f *MemoryFile) startReclaimLocked(reason ReclaimReason) bool {
 		return false
 	}
 	f.reclaim.pending |= reason
-	if f.reclaim.running {
+	if f.reclaim.flight != nil {
 		return false
 	}
-	f.reclaim.running = true
-	f.evictionWG.Add(1)
-	go f.reclaimCache() // S/R-SAFE: f.evictionWG
+	f.reclaim.flight = &Eviction{done: make(chan struct{})}
+	go f.reclaimCache() // S/R-SAFE: f.reclaim.flight
 	return true
 }
 
 func (f *MemoryFile) reclaimCache() {
-	defer f.evictionWG.Done()
 	for {
 		f.mu.Lock()
 		policy := f.reclaim.policy
 		pending := f.reclaim.pending
 		if pending == 0 || len(f.evictable) == 0 || f.destroyed {
-			f.reclaim.running = false
+			close(f.reclaim.flight.done)
+			f.reclaim.flight = nil
 			f.reclaim.pending = 0
 			f.mu.Unlock()
 			return
@@ -156,7 +165,7 @@ func (f *MemoryFile) reclaimCache() {
 		}
 		if reason == reclaimDrain && r.err != nil {
 			f.mu.Lock()
-			f.reclaim.drainErr = r.err
+			f.reclaim.flight.drainErr = r.err
 			f.mu.Unlock()
 		}
 	}

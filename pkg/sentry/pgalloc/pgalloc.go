@@ -185,9 +185,6 @@ type MemoryFile struct {
 	evictable map[EvictableMemoryUser]*evictableRangeSet
 	reclaim   reclaimState
 
-	// evictionWG counts the number of goroutines currently performing evictions.
-	evictionWG sync.WaitGroup
-
 	// opts holds options passed to NewMemoryFile. opts is immutable.
 	opts MemoryFileOpts
 
@@ -2032,7 +2029,10 @@ func (f *MemoryFile) stringLocked() string {
 // WaitForEvictions blocks until f is no longer evicting any evictable
 // allocations.
 func (f *MemoryFile) WaitForEvictions() {
-	f.evictionWG.Wait()
+	f.mu.Lock()
+	flight := f.reclaim.flight
+	f.mu.Unlock()
+	flight.Wait()
 }
 
 type unwasteSetFunctions struct{}
