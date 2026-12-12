@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -79,6 +80,55 @@ func TestTaskCPU(t *testing.T) {
 			t.Errorf("assignCPU(%v, %v) got %v, want %v", test.mask, test.tid, assigned, test.cpu)
 		}
 	}
+}
+
+func TestAIOKeepsUserNamespaceCharged(t *testing.T) {
+	parent := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	parent.UserNamespace.SetMaxUserNamespaces(1)
+	ctx := context.WithValue(context.Background(), ktime.CtxRealtimeClock, &ktime.SyntheticClock{})
+	ctx = auth.ContextWithCredentials(ctx, parent)
+	k := &Kernel{tasks: newTaskSet(NewRootPIDNamespace(parent.UserNamespace))}
+	if err := k.vfs.Init(ctx); err != nil {
+		t.Fatalf("vfs.Init: %v", err)
+	}
+	defer k.vfs.Release(ctx)
+	if err := k.initNSFSMount(ctx); err != nil {
+		t.Fatalf("initNSFSMount: %v", err)
+	}
+	defer k.nsfsMount.DecRef(ctx)
+
+	child, err := parent.NewChildUserNamespace()
+	if err != nil {
+		t.Fatalf("NewChildUserNamespace: %v", err)
+	}
+	child.SetInode(k.GetNamespaceInode(ctx, child))
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: k.tasks.Root}}
+	task := &Task{taskNode: taskNode{tg: tg}, k: k}
+	task.creds.Store(parent.ForkIntoUserNamespace(child))
+
+	release := make(chan struct{})
+	task.QueueAIO(func(ctx context.Context) {
+		<-release
+		if got := auth.CredentialsFromContext(ctx).UserNamespace; got != child {
+			t.Errorf("AIO user namespace = %p, want %p", got, child)
+		}
+	})
+	task.creds.Store(parent)
+	child.DecRef(ctx)
+	sibling, err := parent.NewChildUserNamespace()
+	close(release)
+	k.tasks.aioGoroutines.Wait()
+	if sibling != nil {
+		sibling.Destroy(ctx)
+	}
+	if err != linuxerr.ENOSPC {
+		t.Fatalf("NewChildUserNamespace during AIO: got %v, want ENOSPC", err)
+	}
+	sibling, err = parent.NewChildUserNamespace()
+	if err != nil {
+		t.Fatalf("NewChildUserNamespace after AIO: %v", err)
+	}
+	sibling.Destroy(ctx)
 }
 
 func TestFSCheckpointedMemoryFilesFromContext(t *testing.T) {

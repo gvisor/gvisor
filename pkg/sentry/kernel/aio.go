@@ -22,14 +22,21 @@ import (
 // AIOCallback is an function that does asynchronous I/O on behalf of a task.
 type AIOCallback func(context.Context)
 
+func (t *Task) snapshotAIOContext() context.Context {
+	return auth.ContextWithCredentials(t.AsyncContext(), t.Credentials())
+}
+
 // QueueAIO queues an AIOCallback which will be run asynchronously with the
 // credentials t has when QueueAIO is called.
 func (t *Task) QueueAIO(cb AIOCallback) {
-	ctx := auth.ContextWithCredentials(t.AsyncContext(), t.Credentials())
+	ctx := t.snapshotAIOContext()
+	userns := auth.CredentialsFromContext(ctx).UserNamespace
+	userns.IncRef()
 	wg := &t.TaskSet().aioGoroutines
 	wg.Add(1)
 	go func() {
+		defer wg.Done()
+		defer userns.DecRef(ctx)
 		cb(ctx)
-		wg.Done()
 	}()
 }
