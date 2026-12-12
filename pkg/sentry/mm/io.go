@@ -171,7 +171,7 @@ func (mm *MemoryManager) asCopyOut(ctx context.Context, ar hostarch.AddrRange, s
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) imCopyOut(ctx context.Context, ar hostarch.AddrRange, src []byte, opts usermem.IOOpts) (int, error) {
-	n64, err := mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
+	n64, err := mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, mappedPrefixMode, func(ims safemem.BlockSeq) (uint64, error) {
 		n, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
 		return n, translateIOError(ctx, err)
 	})
@@ -233,7 +233,7 @@ func (mm *MemoryManager) asCopyIn(ctx context.Context, ar hostarch.AddrRange, ds
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) imCopyIn(ctx context.Context, ar hostarch.AddrRange, dst []byte, opts usermem.IOOpts) (int, error) {
-	n64, err := mm.withInternalMappings(ctx, ar, hostarch.Read, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
+	n64, err := mm.withInternalMappings(ctx, ar, hostarch.Read, opts.IgnorePermissions, mappedPrefixMode, func(ims safemem.BlockSeq) (uint64, error) {
 		n, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(dst)), ims)
 		return n, translateIOError(ctx, err)
 	})
@@ -290,7 +290,7 @@ func (mm *MemoryManager) asZeroOut(ctx context.Context, ar hostarch.AddrRange, o
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) imZeroOut(ctx context.Context, ar hostarch.AddrRange, opts usermem.IOOpts) (int64, error) {
-	return mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(dsts safemem.BlockSeq) (uint64, error) {
+	return mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, mappedPrefixMode, func(dsts safemem.BlockSeq) (uint64, error) {
 		n, err := safemem.ZeroSeq(dsts)
 		return n, translateIOError(ctx, err)
 	})
@@ -411,7 +411,7 @@ func (mm *MemoryManager) EnsurePMAsExist(ctx context.Context, addr hostarch.Addr
 		return 0, nil
 	}
 	var numBytes int64
-	_, err := mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
+	_, err := mm.withInternalMappings(ctx, ar, hostarch.Write, opts.IgnorePermissions, mappedPrefixMode, func(ims safemem.BlockSeq) (uint64, error) {
 		numBytes = int64(ims.NumBytes())
 		return 0, nil
 	})
@@ -451,7 +451,7 @@ func (mm *MemoryManager) SwapUint32(ctx context.Context, addr hostarch.Addr, new
 
 	// Go through internal mappings.
 	var old uint32
-	_, err := mm.withInternalMappings(ctx, ar, hostarch.ReadWrite, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
+	_, err := mm.withInternalMappings(ctx, ar, hostarch.ReadWrite, opts.IgnorePermissions, mappedPrefixMode, func(ims safemem.BlockSeq) (uint64, error) {
 		if ims.NumBlocks() != 1 || ims.NumBytes() != 4 {
 			// Atomicity is unachievable across mappings.
 			return 0, linuxerr.EFAULT
@@ -501,7 +501,7 @@ func (mm *MemoryManager) CompareAndSwapUint32(ctx context.Context, addr hostarch
 
 	// Go through internal mappings.
 	var prev uint32
-	_, err := mm.withInternalMappings(ctx, ar, hostarch.ReadWrite, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
+	_, err := mm.withInternalMappings(ctx, ar, hostarch.ReadWrite, opts.IgnorePermissions, mappedPrefixMode, func(ims safemem.BlockSeq) (uint64, error) {
 		if ims.NumBlocks() != 1 || ims.NumBytes() != 4 {
 			// Atomicity is unachievable across mappings.
 			return 0, linuxerr.EFAULT
@@ -551,7 +551,7 @@ func (mm *MemoryManager) LoadUint32(ctx context.Context, addr hostarch.Addr, opt
 
 	// Go through internal mappings.
 	var val uint32
-	_, err := mm.withInternalMappings(ctx, ar, hostarch.Read, opts.IgnorePermissions, func(ims safemem.BlockSeq) (uint64, error) {
+	_, err := mm.withInternalMappings(ctx, ar, hostarch.Read, opts.IgnorePermissions, mappedPrefixMode, func(ims safemem.BlockSeq) (uint64, error) {
 		if ims.NumBlocks() != 1 || ims.NumBytes() != 4 {
 			// Atomicity is unachievable across mappings.
 			return 0, linuxerr.EFAULT
@@ -621,10 +621,26 @@ func (mm *MemoryManager) handleASIOFault(ctx context.Context, addr hostarch.Addr
 	return translateIOError(ctx, err)
 }
 
+// internalMappingsMode selects how much of ar withInternalMappings maps for f.
+type internalMappingsMode int
+
+const (
+	// mappedPrefixMode calls f with the mappings of the longest prefix of ar
+	// that has vmas and pmas. Addresses whose memmap.File has no internal
+	// mappings are accessed through buffered I/O.
+	mappedPrefixMode internalMappingsMode = iota
+
+	// wholeRangeMode calls f only with internal mappings of all of ar. If a
+	// part of ar has no vma or pma, or its memmap.File has no internal
+	// mappings, f is not called and withInternalMappings returns an error.
+	wholeRangeMode
+)
+
 // withInternalMappings ensures that pmas exist for all addresses in ar,
 // support access of type (at, ignorePermissions), and have internal mappings
 // cached. It then calls f with mm.activeMu locked for reading, passing
-// internal mappings for the subrange of ar for which this property holds.
+// internal mappings for the subrange of ar for which this property holds,
+// as selected by mode.
 //
 // withInternalMappings takes a function returning uint64 since many safemem
 // functions have this property, but returns an int64 since this is usually
@@ -638,7 +654,7 @@ func (mm *MemoryManager) handleASIOFault(ctx context.Context, addr hostarch.Addr
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.AddrRange, at hostarch.AccessType, ignorePermissions bool, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.AddrRange, at hostarch.AccessType, ignorePermissions bool, mode internalMappingsMode, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
 	// If pmas are already available, we can do IO without touching mm.vmas or
 	// mm.mappingMu.
 	mm.activeMu.RLock()
@@ -658,7 +674,7 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	mm.mappingMu.RLock()
 	vseg, vend, verr := mm.getVMAsLocked(ctx, ar, at, ignorePermissions)
 	if vendaddr := vend.Start(); vendaddr < ar.End {
-		if vendaddr <= ar.Start {
+		if vendaddr <= ar.Start || mode == wholeRangeMode {
 			mm.mappingMu.RUnlock()
 			return 0, translateIOError(ctx, verr)
 		}
@@ -670,17 +686,17 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	pseg, pend, perr := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
 	mm.mappingMu.RUnlock()
 	if pendaddr := pend.Start(); pendaddr < ar.End {
-		if pendaddr <= ar.Start {
+		if pendaddr <= ar.Start || mode == wholeRangeMode {
 			mm.activeMu.Unlock()
 			return 0, translateIOError(ctx, perr)
 		}
 		ar.End = pendaddr
 	}
-	imbs, t, imerr := mm.getIOMappingsLocked(pseg, ar, at)
+	imbs, t, imerr := mm.getIOMappingsLocked(pseg, ar, at, mode)
 	mm.activeMu.DowngradeLock()
 	defer mm.activeMu.RUnlock()
 	if imlen := imbs.NumBytes(); imlen < uint64(ar.Length()) {
-		if imlen == 0 {
+		if imlen == 0 || mode == wholeRangeMode {
 			t.flush(0, nil)
 			return 0, translateIOError(ctx, imerr)
 		}
@@ -705,6 +721,39 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	return n, translateIOError(ctx, verr)
 }
 
+// WithPinnedMappings calls f with the internal mappings of the length bytes at
+// addr. The mappings stay valid, and keep backing addr, until f returns: a
+// call that unmaps or replaces the range, such as munmap(2), mmap(2) with
+// MAP_FIXED, or mprotect(2), waits for f. A caller that needs several writes to
+// reach one set of frames makes them all in f, because each CopyOut call looks
+// up the frames again.
+//
+// f writes through the mappings and ignores the permissions of the range. The
+// mappings are the internal mappings of the memmap.File that backs the range
+// (memmap.File.MapInternal): if a part of the range cannot be mapped
+// internally, such as a file that only supports buffered I/O,
+// WithPinnedMappings returns EFAULT without calling f, so f never runs on a
+// copy of the bytes. f must run synchronously, and it must not retain the
+// mappings after it returns. It must not call into mm, because mm.activeMu is
+// locked.
+//
+// WithPinnedMappings returns EFAULT, and does not call f, if a part of the
+// range has no mapping.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) WithPinnedMappings(ctx context.Context, addr hostarch.Addr, length int, f func(safemem.BlockSeq) error) error {
+	ar, ok := mm.CheckIORange(addr, int64(length))
+	if !ok || length == 0 {
+		return linuxerr.EFAULT
+	}
+	// Setup failures arrive as EFAULT. Errors returned by f are unchanged.
+	_, err := mm.withInternalMappings(ctx, ar, hostarch.Write, true /* ignorePermissions */, wholeRangeMode, func(ims safemem.BlockSeq) (uint64, error) {
+		return 0, f(ims)
+	})
+	return err
+}
+
 // withVecInternalMappings ensures that pmas exist for all addresses in ars,
 // support access of type (at, ignorePermissions), and have internal mappings
 // cached. It then calls f with mm.activeMu locked for reading, passing
@@ -722,7 +771,7 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	// iterator plumbing (this isn't generally practical in the vector case due
 	// to iterator invalidation between AddrRanges). Use it if possible.
 	if ars.NumRanges() == 1 {
-		return mm.withInternalMappings(ctx, ars.Head(), at, ignorePermissions, f)
+		return mm.withInternalMappings(ctx, ars.Head(), at, ignorePermissions, mappedPrefixMode, f)
 	}
 
 	// If pmas are already available, we can do IO without touching mm.vmas or
@@ -784,7 +833,9 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 
 // getIOMappingsLocked returns internal mappings appropriate for I/O for
 // addresses in ar. If mappings are only available for a strict subset of ar,
-// the returned error is non-nil.
+// the returned error is non-nil. In wholeRangeMode, a memmap.File that
+// requires buffered I/O ends the traversal with memmap.BufferedIOFallbackErr
+// before a buffer is allocated.
 //
 // ioBufTracker.flush() must be called on the returned ioBufTracker when the
 // returned mappings are no longer in use, and its return value indicates the
@@ -800,7 +851,7 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 // Postconditions: getIOMappingsLocked does not invalidate iterators into mm.pmas.
 //
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) getIOMappingsLocked(pseg pmaIterator, ar hostarch.AddrRange, at hostarch.AccessType) (safemem.BlockSeq, *ioBufTracker, error) {
+func (mm *MemoryManager) getIOMappingsLocked(pseg pmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, mode internalMappingsMode) (safemem.BlockSeq, *ioBufTracker, error) {
 	if checkInvariants {
 		if !ar.WellFormed() || ar.Length() == 0 {
 			panic(fmt.Sprintf("invalid ar: %v", ar))
@@ -824,7 +875,7 @@ func (mm *MemoryManager) getIOMappingsLocked(pseg pmaIterator, ar hostarch.AddrR
 	}
 
 slowPath:
-	ims, t, _, err := mm.getIOMappingsTrackedLocked(pseg, ar, at, nil, nil, 0)
+	ims, t, _, err := mm.getIOMappingsTrackedLocked(pseg, ar, at, mode, nil, nil, 0)
 	return safemem.BlockSeqFromSlice(ims), t, err
 }
 
@@ -847,7 +898,7 @@ slowPath:
 func (mm *MemoryManager) getVecIOMappingsLocked(ars hostarch.AddrRangeSeq, at hostarch.AccessType) (safemem.BlockSeq, *ioBufTracker, error) {
 	if ars.NumRanges() == 1 {
 		ar := ars.Head()
-		return mm.getIOMappingsLocked(mm.pmas.FindSegment(ar.Start), ar, at)
+		return mm.getIOMappingsLocked(mm.pmas.FindSegment(ar.Start), ar, at, mappedPrefixMode)
 	}
 
 	var ims []safemem.Block
@@ -859,7 +910,7 @@ func (mm *MemoryManager) getVecIOMappingsLocked(ars hostarch.AddrRangeSeq, at ho
 			continue
 		}
 		var err error
-		ims, t, unbufBytes, err = mm.getIOMappingsTrackedLocked(mm.pmas.FindSegment(ar.Start), ar, at, ims, t, unbufBytes)
+		ims, t, unbufBytes, err = mm.getIOMappingsTrackedLocked(mm.pmas.FindSegment(ar.Start), ar, at, mappedPrefixMode, ims, t, unbufBytes)
 		if err != nil {
 			return safemem.BlockSeqFromSlice(ims), t, err
 		}
@@ -870,7 +921,8 @@ func (mm *MemoryManager) getVecIOMappingsLocked(ars hostarch.AddrRangeSeq, at ho
 // getIOMappingsTrackedLocked collects internal mappings appropriate for I/O
 // for addresses in ar, appends them to ims, and returns an updated slice. If
 // mappings are only available for a strict subset of ar, the returned error is
-// non-nil.
+// non-nil. In wholeRangeMode, a memmap.File that requires buffered I/O ends
+// the traversal with memmap.BufferedIOFallbackErr before a buffer is allocated.
 //
 // If any iterated memmap.Files require buffering for I/O, they are recorded in
 // an ioBufTracker. Since the ioBufTracker pointer is initially nil (to
@@ -894,7 +946,7 @@ func (mm *MemoryManager) getVecIOMappingsLocked(ars hostarch.AddrRangeSeq, at ho
 // into mm.pmas.
 //
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) getIOMappingsTrackedLocked(pseg pmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, ims []safemem.Block, t *ioBufTracker, unbufBytes uint64) ([]safemem.Block, *ioBufTracker, uint64, error) {
+func (mm *MemoryManager) getIOMappingsTrackedLocked(pseg pmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, mode internalMappingsMode, ims []safemem.Block, t *ioBufTracker, unbufBytes uint64) ([]safemem.Block, *ioBufTracker, uint64, error) {
 	for {
 		pmaAR := ar.Intersect(pseg.Range())
 		if pims, err := pseg.getInternalMappingsLocked(pmaAR); err == nil {
@@ -904,6 +956,8 @@ func (mm *MemoryManager) getIOMappingsTrackedLocked(pseg pmaIterator, ar hostarc
 			}
 			unbufBytes += uint64(pmaAR.Length())
 		} else if _, ok := err.(memmap.BufferedIOFallbackErr); !ok {
+			return ims, t, unbufBytes, err
+		} else if mode == wholeRangeMode {
 			return ims, t, unbufBytes, err
 		} else {
 			// Fall back to buffered I/O as instructed.

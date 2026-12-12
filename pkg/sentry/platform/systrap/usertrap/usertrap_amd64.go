@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -71,6 +72,7 @@ type memoryManager interface {
 	usermem.IO
 	MMap(ctx context.Context, opts memmap.MMapOpts) (hostarch.Addr, error)
 	FindVMAByName(ar hostarch.AddrRange, hint string) (hostarch.Addr, uint64, error)
+	WithPinnedMappings(ctx context.Context, addr hostarch.Addr, length int, f func(safemem.BlockSeq) error) error
 }
 
 // +stateify savable
@@ -285,7 +287,7 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 
 	// Check that another thread has not patched this syscall yet.
 	// 0xb8 is the first byte of "mov sysno, %eax".
-	if prevCode[0] == movInstOpcode {
+	if prevCode == origSyscallCode(uint32(sysno)) {
 		ctx.Debugf("Found the pattern at ip %x:sysno %d", patchAddr, sysno)
 
 		trapAddr, err := s.addTrapLocked(ctx, ac, mm, uint32(sysno))
@@ -300,8 +302,6 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 		binary.LittleEndian.PutUint32(newCode[jmpInstOpcodeLen:], uint32(trapAddr))
 
 		ctx.Debugf("Apply the binary patch addr %x trap addr %x (%v -> %v)", patchAddr, trapAddr, prevCode, newCode)
-
-		ignorePermContext := task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true})
 
 		// The patch can't be applied atomically, so we need to
 		// guarantee that in each moment other threads will read a
@@ -327,26 +327,7 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 		// patched code the mov reading a garbage immediate operand
 		// doesn’t impact correctness.
 
-		// The patch is applied in three steps:
-		//
-		// The first step is to replace the first byte of the syscall
-		// instruction by one-byte invalid instruction (0x06), so that
-		// other threads which have passed the mov instruction fault on
-		// the invalid instruction and restart a patched code.
-		faultInstB := primitive.ByteSlice(faultInst[:])
-		if _, err := faultInstB.CopyOut(ignorePermContext, hostarch.Addr(patchAddr+faultInstOffset)); err != nil {
-			return err
-		}
-		// The second step is to replace all bytes except the first one
-		// which is the opcode of the mov instruction, so that the first
-		// five bytes remain "mov XXX, %rax".
-		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr+1), newCode[1:]); err != nil {
-			return err
-		}
-		// The final step is to replace the first byte of the patch.
-		// After this point, all threads will read the valid jmp
-		// instruction.
-		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr), newCode[0:1]); err != nil {
+		if applied, err := patchSyscallSite(ctx, mm, patchAddr, sysno, newCode); err != nil || !applied {
 			return err
 		}
 
@@ -563,46 +544,22 @@ func (s *State) UnpatchSyscalls(ctx context.Context, mm memoryManager) error {
 		// guarantee that in each moment other threads will read a
 		// valid set of instructions, detect any inconsistent states
 		// and restart the unpatched code via HandleFault.
-		//
-		// The unpatch is applied in three steps:
-		//
-		// The first step is to replace the first byte of the jmp
-		// instruction with a one-byte invalid instruction (0x06), so that
-		// other threads which attempt to execute at patchAddr fault on
-		// the invalid instruction and restart the unpatched code via HandleFault.
-		faultInstB := primitive.ByteSlice(faultInst[:])
-		if n, err := faultInstB.CopyOut(ignorePermContext, patchAddr); err != nil {
-			// The application may have unmapped or replaced the patch site
-			// after it was validated above.
-			if n == 0 {
-				if _, readErr := primitive.CopyUint8SliceIn(ignorePermContext, patchAddr, code[:]); readErr != nil {
-					ctx.Debugf("Skipping unreadable syscall patch at %x: %v", patchAddr, readErr)
-					continue
-				}
-				if !isPatchedWith(code[:], patch.trapAddr) {
-					continue
-				}
+		written, err := unpatchSyscallSite(ctx, mm, patchAddr, patch.trapAddr, origCode)
+		if err != nil && !written {
+			// No store reached the site. The application may have unmapped or
+			// replaced it after it was validated above.
+			if _, readErr := primitive.CopyUint8SliceIn(ignorePermContext, patchAddr, code[:]); readErr != nil {
+				ctx.Debugf("Skipping unreadable syscall patch at %x: %v", patchAddr, readErr)
+				continue
 			}
-			ctx.Warningf("Failed to write faultInst when unpatching syscall at %x (sysno %d): %v", patchAddr, patch.sysno, err)
-			return err
+			if !isPatchedWith(code[:], patch.trapAddr) {
+				continue
+			}
 		}
-
-		// The second step is to replace all bytes except the first one
-		// with the remainder of the original code, so that bytes 1..4
-		// become the sysno and bytes 5..6 become the syscall opcode (0x0f05).
-		// During this write, the first byte remains 0x06, ensuring any
-		// racing threads fault on the invalid instruction.
-		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr+1), origCode[1:]); err != nil {
-			ctx.Warningf("Failed to write remaining code when unpatching syscall at %x (sysno %d): %v", patchAddr, patch.sysno, err)
-			return err
-		}
-
-		// The final step is to restore the first byte of the original
-		// instruction (0xb8, the opcode of "mov sysno, %eax").
-		// After this point, all threads will read the valid
-		// "mov sysno, %eax; syscall" instruction sequence.
-		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr, origCode[0:1]); err != nil {
-			ctx.Warningf("Failed to restore first byte when unpatching syscall at %x (sysno %d): %v", patchAddr, patch.sysno, err)
+		if err != nil {
+			// A store that failed after another store changed the site leaves
+			// a damaged instruction there.
+			ctx.Warningf("Failed to unpatch syscall at %x (sysno %d): %v", patchAddr, patch.sysno, err)
 			return err
 		}
 	}

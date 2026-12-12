@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/pinring"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -218,6 +219,9 @@ type MemoryManager interface {
 	AddressSpace() AddressSpace
 	// FindVMAByName finds a vma with the specified name.
 	FindVMAByName(ar hostarch.AddrRange, hint string) (hostarch.Addr, uint64, error)
+	// WithPinnedMappings calls f with the internal mappings of a range while
+	// no call can unmap or replace the range.
+	WithPinnedMappings(ctx context.Context, addr hostarch.Addr, length int, f func(safemem.BlockSeq) error) error
 }
 
 // Context represents the execution context for a single thread.

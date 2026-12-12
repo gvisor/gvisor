@@ -22,6 +22,7 @@ go_library(
         "//pkg/fd",
         "//pkg/hostarch",
         "//pkg/pinring",
+        "//pkg/safemem",
         "//pkg/seccomp",
         "//pkg/seccomp/precompiledseccomp",
         "//pkg/sentry/arch",

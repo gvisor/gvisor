@@ -82,6 +82,10 @@ func (*testMemoryManager) FindVMAByName(hostarch.AddrRange, string) (hostarch.Ad
 	panic("unexpected FindVMAByName call")
 }
 
+func (*testMemoryManager) WithPinnedMappings(pkgcontext.Context, hostarch.Addr, int, func(safemem.BlockSeq) error) error {
+	panic("unexpected WithPinnedMappings call")
+}
+
 const userCodeAddr = hostarch.Addr(0x100000)
 
 // newSystrapTest creates a real Systrap instance, maps userCode into a new
