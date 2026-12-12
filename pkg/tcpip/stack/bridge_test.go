@@ -498,6 +498,47 @@ func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto 
 	c.ch1.InjectInbound(proto, pkt)
 }
 
+func TestVethCarrierOffDropsOnlyAtSender(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	tx, rx := veth.NewPair(1500, 1)
+	defer tx.Close()
+	if err := s.CreateNIC(1, ethernet.New(tx)); err != nil {
+		t.Fatalf("CreateNIC(sender): %v", err)
+	}
+	if err := s.CreateNICWithOptions(2, ethernet.New(rx), stack.NICOptions{Disabled: true}); err != nil {
+		t.Fatalf("CreateNICWithOptions(peer): %v", err)
+	}
+	checkDrop := func(want uint64) {
+		t.Helper()
+		if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 64))); err != nil {
+			t.Fatalf("WriteRawPacket: %v", err)
+		}
+		info := s.NICInfo()
+		if got := info[1]; got.TxPackets != 0 || got.TxBytes != 0 || got.TxDropped != want {
+			t.Errorf("sender TX = %d packets/%d bytes/%d drops, want 0/0/%d", got.TxPackets, got.TxBytes, got.TxDropped, want)
+		}
+		if got := info[2]; got.RxPackets != 0 || got.RxBytes != 0 || got.RxDropped != 0 {
+			t.Errorf("peer RX = %d packets/%d bytes/%d drops, want 0/0/0", got.RxPackets, got.RxBytes, got.RxDropped)
+		}
+	}
+	checkDrop(1)
+	if err := s.EnableNIC(2); err != nil {
+		t.Fatalf("EnableNIC: %v", err)
+	}
+	if err := s.DisableNIC(2); err != nil {
+		t.Fatalf("DisableNIC: %v", err)
+	}
+	checkDrop(2)
+
+	pkt := makeEthernetFrame(tx.LinkAddress(), rx.LinkAddress(), header.IPv4ProtocolNumber, nil)
+	defer pkt.DecRef()
+	rx.InjectInbound(header.IPv4ProtocolNumber, pkt)
+	if got := s.NICInfo()[2].RxDropped; got != 1 {
+		t.Errorf("peer drops after delivery while disabled = %d, want 1", got)
+	}
+}
+
 func TestBridgeLinkStatsCountEthernetFrames(t *testing.T) {
 	c := newDispatchTestContext(t, true)
 	const (
