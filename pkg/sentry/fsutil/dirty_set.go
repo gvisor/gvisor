@@ -143,7 +143,7 @@ func (s *DirtySet) setDirty(mr memmap.MappableRange, info DirtyInfo) {
 			if info.Keep && !seg.Value().Keep {
 				changedAny = true
 				seg = s.Isolate(seg, mr)
-				seg.ValuePtr().Keep = true
+				seg.SetValue(info)
 			}
 			seg, gap = seg.NextNonEmpty()
 

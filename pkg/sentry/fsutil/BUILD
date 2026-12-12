@@ -162,6 +162,7 @@ go_test(
     ],
     embed = [":fsutil"],
     deps = [
+        "//pkg/context",
         "//pkg/hostarch",
         "//pkg/sentry/memmap",
         "//pkg/sentry/usage",
