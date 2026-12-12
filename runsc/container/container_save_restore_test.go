@@ -33,6 +33,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -664,9 +665,10 @@ func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T)
 }
 
 type containerManager struct {
-	conn           *urpc.Client
-	stateFile      *os.File
-	pageSizeOffset int64
+	conn          *urpc.Client
+	proxyPath     string
+	beforeNetwork func() error
+	networkCalls  atomic.Int32
 }
 
 func (cm *containerManager) CheckRestore(opts *sentryapi.RestoreOpts, _ *struct{}) error {
@@ -674,8 +676,11 @@ func (cm *containerManager) CheckRestore(opts *sentryapi.RestoreOpts, _ *struct{
 }
 
 func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesArgs, _ *struct{}) error {
-	if _, err := cm.stateFile.WriteAt([]byte("0"), cm.pageSizeOffset); err != nil {
-		return err
+	cm.networkCalls.Add(1)
+	if cm.beforeNetwork != nil {
+		if err := cm.beforeNetwork(); err != nil {
+			return err
+		}
 	}
 	return cm.conn.Call(sentryapi.ContMgrSetNetworkArgs, args, nil)
 }
@@ -684,7 +689,16 @@ func (cm *containerManager) Restore(files *urpc.FilePayload, reply *sentryapi.Re
 	return cm.conn.Call(sentryapi.ContMgrRestore, files, reply)
 }
 
-func TestRestoreUsesCheckedHeader(t *testing.T) {
+func (cm *containerManager) restore(dst *Container, conf *config.Config, dir string) error {
+	s := dst.Sandbox
+	path := s.ControlSocketPath
+	s.ControlSocketPath = cm.proxyPath
+	defer func() { s.ControlSocketPath = path }()
+	return s.Restore(conf, dst.Spec, dst.ID, dir, sandbox.DirectIOOff, false, nil)
+}
+
+func newRestoreTarget(t *testing.T) (*Container, *config.Config, string) {
+	t.Helper()
 	spec, conf := sleepSpecConf(t)
 	bundle := setupBundle(t, conf, spec)
 	src := startContainer(t, conf, spec, bundle, nil)
@@ -698,6 +712,35 @@ func TestRestoreUsesCheckedHeader(t *testing.T) {
 	if err := src.Destroy(); err != nil {
 		t.Fatal(err)
 	}
+	return newContainer(t, conf, spec, bundle, nil), conf, dir
+}
+
+func watchRestoreNetwork(t *testing.T, dst *Container, beforeNetwork func() error) *containerManager {
+	t.Helper()
+	fd, err := unix.Open(dst.Sandbox.GetControlSocketPath(), unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	conn, err := client.ConnectTo(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	path := filepath.Join(t.TempDir(), "restore.sock")
+	proxy, err := server.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { proxy.Stop(0) })
+	cm := &containerManager{conn: conn, proxyPath: path, beforeNetwork: beforeNetwork}
+	proxy.Register(cm)
+	proxy.StartServing()
+	return cm
+}
+
+func TestRestoreUsesCheckedHeader(t *testing.T) {
+	dst, conf, dir := newRestoreTarget(t)
 	f, err := os.OpenFile(filepath.Join(dir, checkpointfiles.StateFileName), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -712,28 +755,11 @@ func TestRestoreUsesCheckedHeader(t *testing.T) {
 	if offset < 0 {
 		t.Fatal("checkpoint has no guest page size")
 	}
-
-	dst := newContainer(t, conf, spec, bundle, nil)
-	fd, err := unix.Open(dst.Sandbox.GetControlSocketPath(), unix.O_PATH|unix.O_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(fd)
-	conn, err := client.ConnectTo(fmt.Sprintf("/proc/self/fd/%d", fd))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	path := filepath.Join(t.TempDir(), "restore.sock")
-	proxy, err := server.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer proxy.Stop(0)
-	proxy.Register(&containerManager{conn: conn, stateFile: f, pageSizeOffset: int64(offset + len(key))})
-	proxy.StartServing()
-	s := &sandbox.Sandbox{ID: dst.ID, ControlSocketPath: path, Creating: true}
-	if err := s.Restore(conf, spec, dst.ID, dir, sandbox.DirectIOOff, false, nil); err != nil {
+	cm := watchRestoreNetwork(t, dst, func() error {
+		_, err := f.WriteAt([]byte("0"), int64(offset+len(key)))
+		return err
+	})
+	if err := cm.restore(dst, conf, dir); err != nil {
 		t.Fatalf("restoring after the checked header changed: %v", err)
 	}
 	var digit [1]byte
@@ -742,6 +768,52 @@ func TestRestoreUsesCheckedHeader(t *testing.T) {
 	}
 	if err := dst.Sandbox.WaitRestore(); err != nil {
 		t.Fatal(err)
+	}
+	if procs, err := dst.Sandbox.Processes(dst.ID); err != nil || len(procs) != 1 {
+		t.Fatalf("restored processes = %v, %v; want the sleeping init process", procs, err)
+	}
+}
+
+func TestRestoreAfterPageSizeRejection(t *testing.T) {
+	dst, conf, dir := newRestoreTarget(t)
+	cm := watchRestoreNetwork(t, dst, nil)
+	bad := makeTempDir(t, "incompatible-restore")
+	f, err := os.Create(filepath.Join(bad, checkpointfiles.StateFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := statefile.CompressionLevelNone.ToMetadata()
+	metadata["guest_page_size"] = "8192"
+	w, err := statefile.NewWriter(f, nil, metadata)
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	creating := dst.Sandbox.Creating
+	if err := cm.restore(dst, conf, bad); err == nil || !strings.Contains(err.Error(), "page size") {
+		t.Fatalf("incompatible restore = %v, want page size error", err)
+	}
+	if dst.Sandbox.Creating != creating || dst.Sandbox.Restored || cm.networkCalls.Load() != 0 {
+		t.Fatalf("rejected restore: creating=%t, restored=%t, network calls=%d", dst.Sandbox.Creating, dst.Sandbox.Restored, cm.networkCalls.Load())
+	}
+	if err := cm.restore(dst, conf, dir); err != nil {
+		t.Fatalf("compatible restore after rejection: %v", err)
+	}
+	if err := dst.Sandbox.WaitRestore(); err != nil {
+		t.Fatal(err)
+	}
+	if !dst.Sandbox.Restored || cm.networkCalls.Load() != 1 {
+		t.Fatalf("compatible restore: restored=%t, network calls=%d; want true, 1", dst.Sandbox.Restored, cm.networkCalls.Load())
+	}
+	network, err := dst.Sandbox.GetNetworkConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !network.IsRestore || len(network.LoopbackLinks) != 1 || network.LoopbackLinks[0].Name != "lo" {
+		t.Fatalf("restored network = %+v, want one loopback link", network)
 	}
 	if procs, err := dst.Sandbox.Processes(dst.ID); err != nil || len(procs) != 1 {
 		t.Fatalf("restored processes = %v, %v; want the sleeping init process", procs, err)
