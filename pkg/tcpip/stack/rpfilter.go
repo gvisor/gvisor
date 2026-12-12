@@ -153,17 +153,16 @@ func (r *IPv4DeviceRegistration) configRLocked(s *Stack) (*ipv4DeviceConfig, tcp
 func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, flow RouteFlow, transport tcpip.TransportProtocolNumber) bool {
 	s.mu.RLock()
 	nic := s.nics[nicID]
-	if nic == nil {
-		s.mu.RUnlock()
-		return false
+	mode := s.ipv4AllDevices.values[IPv4RPFilter]
+	if nic != nil {
+		mode = max(mode, nic.ipv4Device.values[IPv4RPFilter])
 	}
-	mode := max(s.ipv4AllDevices.values[IPv4RPFilter], nic.ipv4Device.values[IPv4RPFilter])
 	if mode == 0 {
 		defer s.mu.RUnlock()
 		for _, n := range s.nics {
 			// With HandleLocal off, traffic to the sender itself can loop
 			// back through its own link.
-			if n == nic && !s.handleLocal && src == dst {
+			if nic != nil && n == nic && !s.handleLocal && src == dst {
 				continue
 			}
 			ep, ok := n.getNetworkEndpoint(header.IPv4ProtocolNumber).(AddressableEndpoint)
@@ -177,6 +176,10 @@ func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, flow 
 			}
 		}
 		return true
+	}
+	if nic == nil {
+		s.mu.RUnlock()
+		return false
 	}
 	useMark := s.ipv4AllDevices.values[IPv4SourceValidMark] != 0 || nic.ipv4Device.values[IPv4SourceValidMark] != 0
 	s.mu.RUnlock()
