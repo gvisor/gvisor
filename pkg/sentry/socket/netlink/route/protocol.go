@@ -188,10 +188,8 @@ func (p *Protocol) setLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		return syserr.ErrProtocolNotSupported
 	}
 
-	if msg.Header().Flags&linux.NLM_F_CREATE == linux.NLM_F_CREATE {
-		return syserr.ErrInvalidArgument
-	}
-
+	// NLM_F_CREATE, NLM_F_EXCL and NLM_F_REPLACE only apply to RTM_NEWLINK.
+	// As in Linux's rtnl_setlink, SetInterface ignores them for RTM_SETLINK.
 	return stack.SetInterface(ctx, msg)
 }
 

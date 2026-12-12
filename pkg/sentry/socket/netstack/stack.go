@@ -236,7 +236,7 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 			return syserr.ErrNotSupported
 		}
 	}
-	flags := msg.Header().Flags
+	flags := setLinkFlags(msg.Header())
 	if ifinfomsg.Index == 0 {
 		if flags&linux.NLM_F_CREATE != 0 {
 			return s.newInterface(ctx, msg, attrs)
@@ -254,6 +254,17 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 	}
 	defer s.unlockSrcAndDst(ctx, dstNs)
 	return s.setLinkLocked(ctx, tcpip.NICID(ifinfomsg.Index), attrs, ifinfomsg.Flags, ifinfomsg.Change, dstNs)
+}
+
+// setLinkFlags returns the flags of an RTM_NEWLINK or RTM_SETLINK request
+// that SetInterface acts on. NLM_F_CREATE, NLM_F_EXCL and NLM_F_REPLACE only
+// apply to RTM_NEWLINK: Linux's rtnl_setlink ignores them, and netavark sends
+// RTM_SETLINK with NLM_F_CREATE|NLM_F_EXCL to change an existing link.
+func setLinkFlags(hdr linux.NetlinkMessageHeader) uint16 {
+	if hdr.Type == linux.RTM_SETLINK {
+		return hdr.Flags &^ (linux.NLM_F_CREATE | linux.NLM_F_EXCL | linux.NLM_F_REPLACE)
+	}
+	return hdr.Flags
 }
 
 // If the linkAttrs map contains IFLA_NET_NS_FD, locks the source and
