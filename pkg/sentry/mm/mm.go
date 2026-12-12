@@ -74,6 +74,10 @@ func NewVMPolicy() *VMPolicy {
 	}
 }
 
+func (p *VMPolicy) StrictOvercommit() bool {
+	return p.OvercommitMemory.Load() == 2
+}
+
 // CommitLimit returns the strict commitment budget in bytes, without swap.
 func (p *VMPolicy) CommitLimit(totalMemory uint64) uint64 {
 	hi, lo := bits.Mul64(totalMemory, uint64(p.OvercommitRatio.Load()))

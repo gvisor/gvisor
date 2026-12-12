@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -172,6 +173,52 @@ func testSysVShmRegistry(t *testing.T, ctx *contexttest.TestContext, policy *VMP
 	return r
 }
 
+func TestSysVShmNoReserve(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	policy := NewVMPolicy()
+	r := testSysVShmRegistry(t, ctx, policy)
+	policy.OvercommitRatio.Store(0)
+	const flags = 0600 | linux.SHM_NORESERVE
+
+	for _, mode := range []int32{0, 1} {
+		policy.OvercommitMemory.Store(mode)
+		s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, 1, flags)
+		if err != nil {
+			t.Fatalf("shmget(SHM_NORESERVE) in mode %d: %v", mode, err)
+		}
+		if got := policy.CommittedBytes(); got != 0 {
+			t.Errorf("SHM_NORESERVE in mode %d charged %d bytes", mode, got)
+		}
+		policy.OvercommitMemory.Store(2)
+		err = s.MarkDestroyed(ctx)
+		s.DecRef(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := policy.CommittedBytes(); got != 0 {
+			t.Fatalf("destroying an uncharged segment left %d committed bytes", got)
+		}
+	}
+
+	if s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, 1, flags); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget(SHM_NORESERVE) at zero strict limit: got %v, want ENOMEM", err)
+	}
+
+	policy.OvercommitMemory.Store(1)
+	if s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, (1<<63)-pageSize, flags); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("oversized shmget(SHM_NORESERVE): got %v, want ENOMEM", err)
+	}
+	if got := policy.CommittedBytes(); got != 0 {
+		t.Fatalf("failed SHM_NORESERVE allocation left %d committed bytes", got)
+	}
+}
+
 func TestSysVShmExactCommitLimit(t *testing.T) {
 	ctx := contexttest.Context(t).(*contexttest.TestContext)
 	policy := NewVMPolicy()
@@ -185,7 +232,7 @@ func TestSysVShmExactCommitLimit(t *testing.T) {
 	}
 	defer policy.Unreserve(committed)
 
-	if s, err := r.FindOrCreate(ctx, 1, 0, 1, 0600, true, false, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 		if s != nil {
 			s.DecRef(ctx)
 		}
@@ -204,7 +251,7 @@ func TestSysVShmCommitment(t *testing.T) {
 
 	mm.policy.OvercommitRatio.Store(0)
 	mm.policy.OvercommitMemory.Store(2)
-	if s, err := r.FindOrCreate(ctx, 1, 0, 1, 0600, true, false, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 		if s != nil {
 			s.DecRef(ctx)
 		}
@@ -212,13 +259,13 @@ func TestSysVShmCommitment(t *testing.T) {
 	}
 
 	mm.policy.OvercommitMemory.Store(1)
-	if s, err := r.FindOrCreate(ctx, 1, 0, 1<<63, 0600, true, false, false); !linuxerr.Equals(linuxerr.EINVAL, err) {
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1<<63, 0600); !linuxerr.Equals(linuxerr.EINVAL, err) {
 		if s != nil {
 			s.DecRef(ctx)
 		}
 		t.Fatalf("shmget with negative backing file size: got %v, want EINVAL", err)
 	}
-	if s, err := r.FindOrCreate(ctx, 1, 0, (1<<63)-pageSize, 0600, true, false, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+	if s, err := r.FindOrCreate(ctx, 1, 0, (1<<63)-pageSize, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 		if s != nil {
 			s.DecRef(ctx)
 		}
@@ -230,7 +277,7 @@ func TestSysVShmCommitment(t *testing.T) {
 
 	var addrs [2]hostarch.Addr
 	func() {
-		s, err := r.FindOrCreate(ctx, 1, 0, pageSize+1, 0600, true, false, false)
+		s, err := r.FindOrCreate(ctx, 1, 0, pageSize+1, 0600)
 		if err != nil {
 			t.Fatal(err)
 		}
