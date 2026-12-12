@@ -650,10 +650,11 @@ TEST(ElfTest, UnalignedOffset) {
 }
 
 TEST(ElfTest, ZeroMemoryLoadSegment) {
+  const size_t empty_offset = IsRunningOnGvisor() ? 4096 : kPageSize;
   const struct {
     size_t offset;
     size_t file_size;
-  } cases[] = {{0, 0}, {4096, 0}, {4096, 1}};
+  } cases[] = {{0, 0}, {empty_offset, 0}, {4096, 1}};
   for (const auto& tc : cases) {
     if (tc.file_size != 0 && !IsRunningOnGvisor()) {
       continue;
@@ -667,8 +668,12 @@ TEST(ElfTest, ZeroMemoryLoadSegment) {
     tail.p_filesz = tc.file_size;
     tail.p_memsz = 0;
     elf.phdrs.push_back(tail);
+    elf.header.e_phnum = elf.phdrs.size();
+    const size_t headers = sizeof(elf.header) + elf.phdrs.size() * sizeof(tail);
+    elf.header.e_entry += headers;
+    elf.phdrs[1].p_filesz += headers;
+    elf.phdrs[1].p_memsz += headers;
     elf.data.resize(std::max(elf.data.size(), tc.offset + tc.file_size));
-    elf.UpdateOffsets();
 
     TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
     pid_t child;
