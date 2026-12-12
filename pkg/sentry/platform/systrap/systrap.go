@@ -174,27 +174,27 @@ func (c *platformContext) FullStateChanged() {
 }
 
 // Switch runs the provided platformContext in the given address space.
-func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error) {
+func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, platform.Fault, error) {
 	as := mm.AddressSpace()
 	s := as.(*subprocess)
 	if s.dead.Load() {
-		return nil, hostarch.NoAccess, errDeadSubprocessContext
+		return nil, platform.Fault{}, errDeadSubprocessContext
 	}
 	if err := s.activateContext(c); err != nil {
-		return nil, hostarch.NoAccess, err
+		return nil, platform.Fault{}, err
 	}
 
 restart:
-	isSyscall, needPatch, at, err := s.switchToApp(c, ac)
+	isSyscall, needPatch, fault, err := s.switchToApp(c, ac)
 	if err != nil {
-		return nil, hostarch.NoAccess, err
+		return nil, platform.Fault{}, err
 	}
 	// Expose the application PC before the Sentry can report a ptrace stop.
 	ip, rewindErr := s.usertrap.RewindPC(ctx, hostarch.Addr(ac.IP()), mm)
 	if rewindErr != nil {
 		ctx.Warningf("Killing subprocess after failing to rewind a syscall trampoline PC: %v", rewindErr)
 		s.kill()
-		return nil, hostarch.NoAccess, rewindErr
+		return nil, platform.Fault{}, rewindErr
 	}
 	ac.SetIP(uintptr(ip))
 	if needPatch {
@@ -212,18 +212,18 @@ restart:
 	}
 
 	if isSyscall {
-		return nil, hostarch.NoAccess, nil
+		return nil, platform.Fault{}, nil
 	}
 
 	si := c.signalInfo
 
 	// See if this can be handled as a CPUID exception.
-	if linux.Signal(si.Signo) == linux.SIGSEGV && platform.TryCPUIDEmulate(ctx, mm, ac) {
+	if linux.Signal(si.Signo) == linux.SIGSEGV && si.Code == linux.SI_KERNEL && platform.TryCPUIDEmulate(ctx, mm, ac) {
 		goto restart
 	}
 
 	// Handle as a signal.
-	return &si, at, platform.ErrContextSignal
+	return &si, fault, platform.ErrContextSignal
 }
 
 // Interrupt interrupts the running guest application associated with this platformContext.

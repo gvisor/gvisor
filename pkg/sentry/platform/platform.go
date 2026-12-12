@@ -220,6 +220,41 @@ type MemoryManager interface {
 	FindVMAByName(ar hostarch.AddrRange, hint string) (hostarch.Addr, uint64, error)
 }
 
+// Fault is evidence for one platform stop. Access is the memory operation used
+// to resolve a fault. Hardware is the original architecture record, independent
+// of the access and of the possibly rewritten SignalInfo.
+type Fault struct {
+	Access      hostarch.AccessType
+	Hardware    arch.HardwareFault
+	LatchPolicy FaultLatchPolicy
+	// Resolved indicates a page fault satisfied by the platform without a hardware record.
+	Resolved bool
+}
+
+// FaultLatchPolicy controls how a Fault is recorded in a signal frame.
+type FaultLatchPolicy uint8
+
+const (
+	// FaultLatchRecord records Hardware unchanged.
+	FaultLatchRecord FaultLatchPolicy = iota
+	// FaultLatchPreserve leaves the previous guest record intact.
+	FaultLatchPreserve
+	// FaultLatchClearAddress records the syndrome with the guest saved address cleared.
+	FaultLatchClearAddress
+)
+
+// SignalFrameRecord returns the HardwareFault to record in a signal frame
+// according to f.LatchPolicy. The original value remains unmodified.
+func (f Fault) SignalFrameRecord() arch.HardwareFault {
+	switch f.LatchPolicy {
+	case FaultLatchPreserve:
+		return arch.HardwareFault{}
+	case FaultLatchClearAddress:
+		f.Hardware.Address = 0
+	}
+	return f.Hardware
+}
+
 // Context represents the execution context for a single thread.
 type Context interface {
 	// Switch resumes execution of the thread specified by the arch.Context64
@@ -237,10 +272,10 @@ type Context interface {
 	//	- nil: The Context invoked a system call.
 	//
 	//	- ErrContextSignal: The Context was interrupted by a signal. The
-	//		returned *linux.SignalInfo contains information about the signal. If
-	//		linux.SignalInfo.Signo == SIGSEGV, the returned hostarch.AccessType
-	//		contains the access type of the triggering fault. The caller owns
-	//		the returned SignalInfo.
+	//		returned *linux.SignalInfo contains information about the signal.
+	//		Fault.Access is nonempty for a fault the caller may resolve.
+	//		Fault.Hardware provides the original hardware record when valid.
+	//		The caller owns the returned SignalInfo.
 	//
 	//	- ErrContextInterrupt: The Context was interrupted by a call to
 	//		Interrupt(). Switch() may return ErrContextInterrupt spuriously. In
@@ -251,7 +286,7 @@ type Context interface {
 	//	- ErrContextCPUPreempted: See the definition of that error for details.
 	//
 	// Preconditions: The caller must be running on the task goroutine.
-	Switch(ctx context.Context, mm MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error)
+	Switch(ctx context.Context, mm MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, Fault, error)
 
 	// PullFullState() pulls a full state of the application thread.
 	//
@@ -377,7 +412,7 @@ const SignalInterrupt = linux.SIGCHLD
 // execute.
 type AddressSpace interface {
 	// MapFile creates a shared mapping of offsets fr from f at address addr.
-	// Any existing overlapping mappings are silently replaced.
+	// Any existing overlapping mappings of different backing are silently replaced.
 	//
 	// If precommit is true, the platform should eagerly commit resources (e.g.
 	// physical memory) to the mapping. The precommit flag is advisory and
@@ -390,6 +425,13 @@ type AddressSpace interface {
 	//	* At least one reference must be held on all pages in fr, and must
 	//		continue to be held as long as pages are mapped.
 	MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error
+
+	// Protect updates permissions on existing translations without
+	// installing translations for missing addresses. NoAccess makes
+	// existing mappings inaccessible without replacing their backing.
+	// addr and length must be page-aligned and length must be positive.
+	// Failure leaves old permissions in effect for retained mappings.
+	Protect(addr hostarch.Addr, length uint64, at hostarch.AccessType) error
 
 	// Unmap unmaps the given range.
 	//

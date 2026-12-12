@@ -286,6 +286,12 @@ type ThreadContext struct {
 	Debug uint64
 	// SigError is an error code that clarifies the nature of the signal.
 	SigError uint64
+	// FaultAddress is the faulting address for a signal.
+	FaultAddress uint64
+	// FaultVector is the fault vector for a signal.
+	FaultVector uint64
+	// FaultValid indicates whether FaultAddress and FaultVector are valid.
+	FaultValid uint64
 }
 
 // StubError are values that represent known stub-thread failure modes.

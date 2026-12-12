@@ -182,10 +182,14 @@ go_library(
 go_test(
     name = "mm_test",
     size = "small",
-    srcs = ["mm_test.go"],
+    srcs = [
+        "mm_test.go",
+        "ptrace_fault_test.go",
+    ],
     embed = [":mm"],
     deps = [
         "//pkg/context",
+        "//pkg/cpuid",
         "//pkg/errors",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",

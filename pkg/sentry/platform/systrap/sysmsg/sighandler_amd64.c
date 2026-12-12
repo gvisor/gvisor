@@ -34,10 +34,6 @@
 #include "sysmsg_offsets.h"
 #include "sysmsg_offsets_amd64.h"
 
-#ifndef X86_TRAP_PF
-#define X86_TRAP_PF 14
-#endif
-
 // TODO(b/271631387): These globals are shared between AMD64 and ARM64; move to
 // sysmsg_lib.c.
 struct arch_state __export_arch_state;
@@ -302,6 +298,7 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
       ctx->ptregs.gs_base = gs_base;
     }
     ctx->err = 0;
+    ctx->fault_valid = 0;
     gregs_to_ptregs(ucontext, &ctx->ptregs);
     memcpy(ctx->fpstate, (uint8_t*)ucontext->uc_mcontext.fpregs,
            __export_arch_state.fp_len);
@@ -384,15 +381,16 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
       break;
     }
     case SIGSEGV:
-      if (ucontext->uc_mcontext.gregs[REG_TRAPNO] == X86_TRAP_PF) {
-        ctx->err = ucontext->uc_mcontext.gregs[REG_ERR];
-      }
-    // fallthrough
-    case SIGCHLD:
     case SIGBUS:
     case SIGFPE:
     case SIGTRAP:
     case SIGILL:
+      ctx->err = ucontext->uc_mcontext.gregs[REG_ERR];
+      ctx->fault_address = ucontext->uc_mcontext.gregs[REG_CR2];
+      ctx->fault_vector = ucontext->uc_mcontext.gregs[REG_TRAPNO];
+      ctx->fault_valid = 1;
+      // fallthrough
+    case SIGCHLD:
       ctx->ptregs.orig_rax = -1;
       ctx_state = CONTEXT_STATE_FAULT;
       break;

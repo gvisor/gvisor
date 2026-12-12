@@ -42,20 +42,13 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		return linuxerr.EFAULT
 	}
 
-	// Don't bother trying existingPMAsLocked; in most cases, if we did have
-	// existing pmas, we wouldn't have faulted.
-
-	// Ensure that we have a usable vma. Here and below, since we are only
-	// asking for a single page, there is no possibility of partial success,
-	// and any error is immediately fatal.
+	// This is a single page, so neither lookup can partially succeed.
 	mm.mappingMu.RLock()
 	vseg, _, err := mm.getVMAsLocked(ctx, ar, at, false)
 	if err != nil {
 		mm.mappingMu.RUnlock()
 		return err
 	}
-
-	// Ensure that we have a usable pma.
 	mm.activeMu.Lock()
 	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
 	mm.mappingMu.RUnlock()
@@ -63,15 +56,56 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		mm.activeMu.Unlock()
 		return err
 	}
-
-	// Downgrade to a read-lock on activeMu since we don't need to mutate pmas
-	// anymore.
 	mm.activeMu.DowngradeLock()
-
-	// Map the faulted page into the active AddressSpace.
 	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
 	mm.activeMu.RUnlock()
 	return err
+}
+
+// ResolveAnonymousUserFault resolves an ambiguous ptrace miss only when all
+// candidate accesses are allowed and no COW is needed.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) ResolveAnonymousUserFault(ctx context.Context, addr hostarch.Addr, possibleAccess hostarch.AccessType) bool {
+	addr = hostarch.UntaggedUserAddr(addr)
+	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
+	if !ok {
+		return false
+	}
+
+	mm.mappingMu.RLock()
+	vseg := mm.vmas.FindSegment(ar.Start)
+	if !vseg.Ok() {
+		mm.mappingMu.RUnlock()
+		return false
+	}
+	vma := vseg.ValuePtr()
+	if vma.mappable != nil || !vma.private {
+		mm.mappingMu.RUnlock()
+		return false
+	}
+	if !vma.effectivePerms.SupersetOf(possibleAccess) {
+		mm.mappingMu.RUnlock()
+		return false
+	}
+
+	mm.activeMu.Lock()
+	if pseg := mm.pmas.FindSegment(ar.Start); pseg.Ok() && pseg.ValuePtr().needCOW {
+		mm.activeMu.Unlock()
+		mm.mappingMu.RUnlock()
+		return false
+	}
+	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, possibleAccess, true /* callerIndirectCommit */, false /* forPin */)
+	mm.mappingMu.RUnlock()
+	if err != nil {
+		mm.activeMu.Unlock()
+		return false
+	}
+	mm.activeMu.DowngradeLock()
+	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	mm.activeMu.RUnlock()
+	return err == nil
 }
 
 // MMap establishes a memory mapping.
@@ -161,13 +195,7 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 		// Get pmas and map as requested.
 		mm.populateVMAAndUnlock(ctx, vseg, ar, opts.PlatformEffect)
 
-	case opts.Mappable == nil && length <= hostarch.Addr(hostarch.HugePageSize):
-		// NOTE(b/63077076, b/63360184): Get pmas and map eagerly in the hope
-		// that doing so will save on future page faults. We only do this for
-		// anonymous mappings, since otherwise the cost of
-		// memmap.Mappable.Translate is unknown; and only for small mappings,
-		// to avoid needing to allocate large amounts of memory that we may
-		// subsequently need to checkpoint.
+	case opts.Mappable == nil && length <= hostarch.Addr(hostarch.HugePageSize) && vseg.ValuePtr().effectivePerms.Write:
 		mm.populateVMAAndUnlock(ctx, vseg, ar, memmap.PlatformEffectDefault)
 
 	default:
@@ -755,7 +783,6 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		mm.pmas.MergeOutsideRange(ar)
 	}()
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
-	var didUnmapAS bool
 	for {
 		// Check for permission validity before splitting vmas, for consistency
 		// with Linux.
@@ -763,6 +790,12 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 			return linuxerr.EACCES
 		}
 		vseg = mm.vmas.Isolate(vseg, ar)
+
+		var err error
+		pseg, err = mm.protectVMATranslationsLocked(pseg, vseg.Range(), effectivePerms)
+		if err != nil {
+			return err
+		}
 
 		// Update vma permissions.
 		vma := vseg.ValuePtr()
@@ -777,25 +810,6 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 			mm.dataAS += uint64(vmaLength)
 		}
 
-		// Propagate vma permission changes to pmas.
-		for pseg.Ok() && pseg.Start() < vseg.End() {
-			if pseg.Range().Overlaps(vseg.Range()) {
-				pseg = mm.pmas.Isolate(pseg, vseg.Range())
-				pma := pseg.ValuePtr()
-				if !effectivePerms.SupersetOf(pma.effectivePerms) && !didUnmapAS {
-					// Unmap all of ar, not just vseg.Range(), to minimize host
-					// syscalls.
-					mm.unmapASLocked(ar)
-					didUnmapAS = true
-				}
-				pma.effectivePerms = effectivePerms.Intersect(pma.translatePerms)
-				if pma.needCOW {
-					pma.effectivePerms.Write = false
-				}
-			}
-			pseg = pseg.NextSegment()
-		}
-
 		// Continue to the next vma.
 		if ar.End <= vseg.End() {
 			return nil
@@ -805,6 +819,66 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 			return linuxerr.ENOMEM
 		}
 	}
+}
+
+// protectVMATranslationsLocked applies effectivePerms to the PMAs overlapping
+// ar in the active AddressSpace and returns the first PMA iterator at or
+// after ar.End. PMA effectivePerms metadata is only committed if all
+// AddressSpace protections succeed. If protecting a PMA fails, previously
+// changed PMAs in ar are restored to their original effectivePerms, or
+// unmapped from the AddressSpace if restoration fails, and the failing
+// iterator and original error are returned unchanged.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) protectVMATranslationsLocked(first pmaIterator, ar hostarch.AddrRange, effectivePerms hostarch.AccessType) (pmaIterator, error) {
+	pseg := first
+	for ; pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		pseg = mm.pmas.Isolate(pseg, ar)
+		perms := pseg.ValuePtr().protectPerms(effectivePerms)
+		if pseg.ValuePtr().effectivePerms == perms {
+			continue
+		}
+		if err := mm.protectASLocked(pseg.Range(), perms); err != nil {
+			mm.restoreVMAProtectionLocked(hostarch.AddrRange{Start: ar.Start, End: pseg.Start()}, effectivePerms)
+			return pseg, err
+		}
+	}
+
+	for seg := mm.pmas.LowerBoundSegment(ar.Start); seg.Ok() && seg.Start() < ar.End; seg = seg.NextSegment() {
+		pma := seg.ValuePtr()
+		pma.effectivePerms = pma.protectPerms(effectivePerms)
+	}
+	return pseg, nil
+}
+
+// restoreVMAProtectionLocked attempts to restore the original effective
+// permissions of PMAs in ar that were changed while attempting to apply
+// attempted. PMAs whose requested permissions are unchanged are skipped.
+// PMAs whose restoration fails are unmapped from the AddressSpace. PMA
+// effectivePerms metadata is not modified, preserving the old permissions
+// on failure.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) restoreVMAProtectionLocked(ar hostarch.AddrRange, attempted hostarch.AccessType) {
+	for old := mm.pmas.LowerBoundSegment(ar.Start); old.Ok() && old.Start() < ar.End; old = old.NextSegment() {
+		vp := old.ValuePtr()
+		if vp.protectPerms(attempted) == vp.effectivePerms {
+			continue
+		}
+		if rollbackErr := mm.protectASLocked(old.Range(), vp.effectivePerms); rollbackErr != nil {
+			mm.unmapASLocked(old.Range())
+		}
+	}
+}
+
+// protectPerms returns the effective permissions for p given the VMA's
+// effective permissions vmaPerms.
+func (p *pma) protectPerms(vmaPerms hostarch.AccessType) hostarch.AccessType {
+	perms := vmaPerms.Intersect(p.translatePerms)
+	if p.needCOW {
+		perms.Write = false
+	}
+	return perms
 }
 
 // BrkSetup sets mm's brk address to addr and its brk size to 0.

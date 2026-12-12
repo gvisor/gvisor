@@ -136,6 +136,16 @@ func (t *Task) accountTaskGoroutineLeave(state TaskGoroutineState) {
 	t.setGostate(TaskGoroutineRunningSys)
 }
 
+// PlatformFaultStart charges in-switch fault resolution to the sentry.
+func (t *Task) PlatformFaultStart() {
+	t.accountTaskGoroutineLeave(TaskGoroutineRunningApp)
+}
+
+// PlatformFaultFinish restores the accounting state expected by the caller of Switch.
+func (t *Task) PlatformFaultFinish() {
+	t.accountTaskGoroutineEnter(TaskGoroutineRunningApp)
+}
+
 // touchGostateTime refreshes the timestamp of the current task goroutine state.
 //
 // Preconditions: The caller must be running on the task goroutine.
@@ -309,40 +319,44 @@ func (k *Kernel) runCPUClockTicker() {
 		rand.Shuffle(numIncTasks, func(i, j int) {
 			incTasks[i], incTasks[j] = incTasks[j], incTasks[i]
 		})
-		// userTickInc counts ticks accounted as application (user) time;
-		// userSysTickInc counts ticks accounted as application+sentry time.
-		// These mirror the per-task appCPUClock and appSysCPUClock increments
-		// below and feed the kernel-wide CPU time accumulators.
-		var userTickInc, userSysTickInc int64
-		for _, t := range incTasks[:numIncTasks] {
-			switch t.TaskGoroutineState() {
-			case TaskGoroutineRunningApp:
-				t.appCPUClock.Add(linux.ClockTick)
-				t.tg.appCPUClockLast.Store(t)
-				t.tg.appCPUClock.Add(linux.ClockTick)
-				userTickInc++
-				if preempt {
-					t.p.Preempt()
-				}
-				fallthrough
-			case TaskGoroutineRunningSys:
-				t.appSysCPUClock.Add(linux.ClockTick)
-				t.tg.appSysCPUClockLast.Store(t)
-				t.tg.appSysCPUClock.Add(linux.ClockTick)
-				userSysTickInc++
-			}
-		}
-		if userTickInc != 0 {
-			k.userCPUClock.Add(userTickInc * linux.ClockTick.Nanoseconds())
-		}
-		if userSysTickInc != 0 {
-			k.userSysCPUClock.Add(userSysTickInc * linux.ClockTick.Nanoseconds())
-		}
+		k.accountCPUClockTick(incTasks[:numIncTasks], preempt)
 
 		// Reset storage for the next iteration.
 		clear(allTasks)
 		allTasks = allTasks[:0]
 		clear(incTasks[:numIncTasks])
+	}
+}
+
+func (k *Kernel) accountCPUClockTick(tasks []*Task, preempt bool) {
+	// userTickInc counts ticks accounted as application (user) time;
+	// userSysTickInc counts ticks accounted as application+sentry time.
+	// These mirror the per-task appCPUClock and appSysCPUClock increments
+	// below and feed the kernel-wide CPU time accumulators.
+	var userTickInc, userSysTickInc int64
+	for _, t := range tasks {
+		switch t.TaskGoroutineState() {
+		case TaskGoroutineRunningApp:
+			t.appCPUClock.Add(linux.ClockTick)
+			t.tg.appCPUClockLast.Store(t)
+			t.tg.appCPUClock.Add(linux.ClockTick)
+			userTickInc++
+			if preempt {
+				t.p.Preempt()
+			}
+			fallthrough
+		case TaskGoroutineRunningSys:
+			t.appSysCPUClock.Add(linux.ClockTick)
+			t.tg.appSysCPUClockLast.Store(t)
+			t.tg.appSysCPUClock.Add(linux.ClockTick)
+			userSysTickInc++
+		}
+	}
+	if userTickInc != 0 {
+		k.userCPUClock.Add(userTickInc * linux.ClockTick.Nanoseconds())
+	}
+	if userSysTickInc != 0 {
+		k.userSysCPUClock.Add(userSysTickInc * linux.ClockTick.Nanoseconds())
 	}
 }
 

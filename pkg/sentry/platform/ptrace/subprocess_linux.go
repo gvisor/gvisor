@@ -77,7 +77,14 @@ func attachedThread(flags uintptr, defaultAction seccomp.Action) (*thread, error
 	if !ok {
 		panic(fmt.Sprintf("precompiled seccomp program %q not found", name))
 	}
-	instrs, err := program.RenderInstructions(nil)
+	var instrs []bpf.Instruction
+	var err error
+	if defaultAction == seccomp.Allow {
+		// The legacy program has no parameters.
+		instrs, err = program.RenderInstructions(nil)
+	} else {
+		instrs, err = program.RenderInstructions(stubfilter.Bounds(stubStart, stubStart-faultStackReserve))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot render precompiled seccomp program %q: %w", name, err)
 	}
@@ -147,6 +154,10 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	// Explicitly unmask all signals to ensure that the tracer can see
 	// them.
 	if errno := unmaskAllSignals(); errno != 0 {
+		unix.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
+	}
+
+	if errno := installFaultHandlers(); errno != 0 {
 		unix.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
 	}
 

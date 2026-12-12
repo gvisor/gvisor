@@ -88,6 +88,9 @@ type addressSpace struct {
 	// pageTables are for this particular address space.
 	pageTables *pagetables.PageTables
 
+	// protected are parked translations for protected ranges.
+	protected pagetables.ParkedTranslations
+
 	// dirtySet is the set of dirty vCPUs.
 	dirtySet dirtySet
 
@@ -149,7 +152,34 @@ func (as *addressSpace) mapHost(addr hostarch.Addr, m hostMapEntry, at hostarch.
 func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if err := as.mapFileLocked(addr, f, fr, at, precommit); err != nil {
+		return err
+	}
+	ar, _ := addr.ToRange(fr.Length())
+	as.protected.Forget(ar)
+	return nil
+}
 
+// MapForkTranslation installs a disjoint translation into an unpublished child.
+func (as *addressSpace) MapForkTranslation(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType) error {
+	perms := at
+	if !at.Any() {
+		perms = hostarch.Read
+	}
+	as.mu.Lock()
+	err := as.mapFileLocked(addr, f, fr, perms, false)
+	as.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !at.Any() {
+		return as.Protect(addr, fr.Length(), at)
+	}
+	return nil
+}
+
+// +checklocks:as.mu
+func (as *addressSpace) mapFileLocked(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	// Get mappings in the sentry's address space, which are guaranteed to be
 	// valid as long as a reference is held on the mapped pages (which is in
 	// turn required by AddressSpace.MapFile precondition).
@@ -196,17 +226,47 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	return nil
 }
 
+// Protect implements platform.AddressSpace.Protect.
+func (as *addressSpace) Protect(addr hostarch.Addr, length uint64, at hostarch.AccessType) error {
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
+	return as.protect(ar, at, &as.protected)
+}
+
+// WriteProtectForFork only downgrades writable PMAs, which cannot contain parked translations.
+func (as *addressSpace) WriteProtectForFork(ar hostarch.AddrRange, at hostarch.AccessType) error {
+	return as.protect(ar, at, &pagetables.ParkedTranslations{})
+}
+
+func (as *addressSpace) protect(ar hostarch.AddrRange, at hostarch.AccessType, parked *pagetables.ParkedTranslations) error {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if parked.Protect(as.pageTables, ar, at, nil) {
+		as.invalidate()
+		as.pageTables.Allocator.Recycle()
+	}
+	return nil
+}
+
 // Unmap unmaps the given range by calling pagetables.PageTables.Unmap.
 func (as *addressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
 
+	as.protected.Forget(hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)})
 	if as.pageTables.Unmap(addr, uintptr(length)) {
 		as.invalidate()
 
 		// Recycle any freed intermediate pages.
 		as.pageTables.Allocator.Recycle()
 	}
+}
+
+// VisitForkTranslations visits live and parked translations with the
+// parent address space locked.
+func (as *addressSpace) VisitForkTranslations(ar hostarch.AddrRange, visit func(hostarch.AddrRange) error) error {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	return as.protected.VisitForkTranslations(as.pageTables, ar, visit)
 }
 
 // PreFork implements platform.AddressSpace.PreFork.

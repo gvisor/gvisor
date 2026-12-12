@@ -270,7 +270,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 	region := trace.StartRegion(t.traceContext, runRegion)
 	t.accountTaskGoroutineEnter(TaskGoroutineRunningApp)
-	info, at, err := t.p.Switch(t, t.MemoryManager(), t.Arch(), t.rseqCPU)
+	info, fault, err := t.p.Switch(t, t.MemoryManager(), t.Arch(), t.rseqCPU)
 	t.accountTaskGoroutineLeave(TaskGoroutineRunningApp)
 	region.End()
 
@@ -295,6 +295,10 @@ func (app *runApp) execute(t *Task) taskRunState {
 		return (*runApp)(nil)
 
 	case platform.ErrContextSignal:
+		if fault.Resolved {
+			faultCounter.Increment()
+			return (*runApp)(nil)
+		}
 		// Looks like a signal has been delivered to us. If it's a synchronous
 		// signal (SEGV, SIGBUS, etc.), it should be sent to the application
 		// thread that received it.
@@ -303,12 +307,22 @@ func (app *runApp) execute(t *Task) taskRunState {
 		// Was it a fault that we should handle internally? If so, this wasn't
 		// an application-generated signal and we should continue execution
 		// normally.
+		at := fault.Access
 		if at.Any() {
 			faultCounter.Increment()
 
 			region := trace.StartRegion(t.traceContext, faultRegion)
 			addr := hostarch.Addr(info.Addr())
 			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
+			// Linux/x86 may populate a readable mapping on its non-present
+			// instruction fetch before deciding that the installed PTE is not
+			// executable.
+			if err == linuxerr.EPERM && at.Execute && fault.Hardware.MissingInstructionTranslation() {
+				retryErr := t.MemoryManager().HandleUserFault(t, addr, hostarch.Read, hostarch.Addr(t.Arch().Stack()))
+				if _, backingFault := retryErr.(*memmap.BusError); retryErr == nil || backingFault {
+					err = retryErr
+				}
+			}
 			region.End()
 			if err == nil {
 				// The fault was handled appropriately.
@@ -327,6 +341,14 @@ func (app *runApp) execute(t *Task) taskRunState {
 				if sysno, ok := t.image.st.LookupEmulate(addr); ok {
 					return t.doVsyscall(addr, sysno)
 				}
+			}
+
+			// Convert a mapped backing fault to SIGBUS; retain the
+			// real address and hardware evidence.
+			if _, ok := err.(*memmap.BusError); ok {
+				sig = linux.SIGBUS
+				info.Signo = int32(linux.SIGBUS)
+				info.Code = linux.BUS_ADRERR
 			}
 
 			// The platform's code describes the host or hardware fault, not our
@@ -356,15 +378,6 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// Faults are common, log only at debug level.
 			t.Debugf("Unhandled user fault: addr=%x ip=%x access=%v sig=%v err=%v", addr, t.Arch().IP(), at, sig, err)
 			t.DebugDumpState()
-
-			// Continue to signal handling.
-			//
-			// Convert a BusError error to a SIGBUS from a SIGSEGV. All
-			// other info bits stay the same (address, etc.).
-			if _, ok := err.(*memmap.BusError); ok {
-				sig = linux.SIGBUS
-				info.Signo = int32(linux.SIGBUS)
-			}
 		}
 
 		switch sig {
@@ -373,6 +386,9 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// legitimate and force it (work around the signal being ignored or
 			// blocked) like Linux does. Conveniently, this is even the correct
 			// behavior for SIGTRAP from single-stepping.
+			if record := fault.SignalFrameRecord(); record.Valid {
+				t.Arch().SetFaultInfo(record)
+			}
 			t.forceSignal(linux.Signal(sig), false /* unconditional */)
 			t.SendSignal(info)
 

@@ -15,13 +15,18 @@
 package ptrace
 
 import (
+	"encoding/binary"
+	"fmt"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
 // getRegs gets the general purpose register set.
@@ -78,6 +83,9 @@ func (t *thread) getFPRegs(fpState *fpu.State, ac *archContext) error {
 	if errno != 0 {
 		return errno
 	}
+	if runtime.GOARCH == "arm64" {
+		arm64HostToCanonicalFPState(*fpState)
+	}
 	return nil
 }
 
@@ -87,6 +95,15 @@ func (t *thread) setFPRegs(fpState *fpu.State, ac *archContext) error {
 		Base: fpState.BytePointer(),
 		Len:  ac.floatingPointLength(),
 	}
+	if runtime.GOARCH == "arm64" {
+		s := *fpState
+		fpsr := binary.LittleEndian.Uint32(s[0:])
+		fpcr := binary.LittleEndian.Uint32(s[8:])
+		copy(s[:512], s[16:528])
+		binary.LittleEndian.PutUint32(s[512:], fpsr)
+		binary.LittleEndian.PutUint32(s[516:], fpcr)
+		binary.LittleEndian.PutUint64(s[520:], 0)
+	}
 	_, _, errno := unix.RawSyscall6(
 		unix.SYS_PTRACE,
 		unix.PTRACE_SETREGSET,
@@ -94,10 +111,23 @@ func (t *thread) setFPRegs(fpState *fpu.State, ac *archContext) error {
 		ac.floatingPointRegSet(),
 		uintptr(unsafe.Pointer(&iovec)),
 		0, 0)
+	if runtime.GOARCH == "arm64" {
+		arm64HostToCanonicalFPState(*fpState)
+	}
 	if errno != 0 {
 		return errno
 	}
 	return nil
+}
+
+// arm64HostToCanonicalFPState converts Linux NT_PRFPREG's V0..V31, FPSR, FPCR
+// into the ring0 layout's two 8-byte FPSR/FPCR slots and V0..V31, in place.
+func arm64HostToCanonicalFPState(s fpu.State) {
+	fpsr := binary.LittleEndian.Uint32(s[512:])
+	fpcr := binary.LittleEndian.Uint32(s[516:])
+	copy(s[16:528], s[:512])
+	binary.LittleEndian.PutUint64(s[0:], uint64(fpsr))
+	binary.LittleEndian.PutUint64(s[8:], uint64(fpcr))
 }
 
 // getSignalInfo retrieves information about the signal that caused the stop.
@@ -170,4 +200,142 @@ func (t *thread) getEventMessage() (uintptr, error) {
 		return msg, errno
 	}
 	return msg, nil
+}
+
+const (
+	// Linux limits an arm64 expanded signal frame to 64 KiB. Leave
+	// room for the frame record and for hosts with 64 KiB pages.
+	faultStackSize = 128 << 10
+
+	// faultStackReserve preserves the guest address limit used to render
+	// the ptrace stub's seccomp policy.
+	faultStackReserve = 2 << 30
+)
+
+// faultStackBase returns the base of the fault-capture scratch area
+// immediately below the ptrace stub. Capture serializes scratch use
+// within each subprocess, so the area can be shared by its threads.
+func faultStackBase() uintptr { return stubStart - faultStackSize }
+
+var faultTrapPC uintptr
+
+//go:nosplit
+//go:norace
+func installFaultHandlers() unix.Errno {
+	action := linux.SigAction{
+		Handler:  uint64(faultTrapPC),
+		Restorer: uint64(faultTrapPC),
+	}
+	for _, signo := range [...]linux.Signal{linux.SIGSEGV, linux.SIGBUS, linux.SIGILL, linux.SIGFPE, linux.SIGTRAP} {
+		if capturesFault(signo) {
+			action.Flags = linux.SA_SIGINFO | linux.SA_RESTORER
+			if signo == linux.SIGTRAP {
+				action.Flags |= linux.SA_NODEFER
+			}
+			_, _, errno := unix.RawSyscall6(unix.SYS_RT_SIGACTION, uintptr(signo), uintptr(unsafe.Pointer(&action)), 0, 8, 0, 0)
+			if errno != 0 {
+				return errno
+			}
+		}
+	}
+	return 0
+}
+
+func (t *thread) faultSignalMask(req uintptr, mask *linux.SignalSet) error {
+	_, _, errno := unix.RawSyscall6(unix.SYS_PTRACE, req, uintptr(t.tid), 8, uintptr(unsafe.Pointer(mask)), 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// captureFault consumes the original host signal-delivery stop, not a replay
+// of the guest instruction. All guest threads that share this mm must be
+// stopped from before the stack is mapped until after it is unmapped.
+func (s *subprocess) captureFault(ctx pkgcontext.Context, t *thread, regs *arch.Registers, info *linux.SignalInfo) (platform.Fault, error) {
+	s.beginFaultCapture(ctx, t)
+	defer s.finishFaultCapture()
+	base := faultStackBase()
+
+	mapped, err := s.syscall(unix.SYS_MMAP,
+		arch.SyscallArgument{Value: base},
+		arch.SyscallArgument{Value: faultStackSize},
+		arch.SyscallArgument{Value: unix.PROT_READ | unix.PROT_WRITE},
+		arch.SyscallArgument{Value: unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_FIXED_NOREPLACE},
+		arch.SyscallArgument{Value: ^uintptr(0)},
+		arch.SyscallArgument{})
+	if err != nil {
+		return platform.Fault{}, fmt.Errorf("mapping ptrace fault stack: %w", err)
+	}
+	defer func() {
+		if _, unmapErr := s.syscall(unix.SYS_MUNMAP, arch.SyscallArgument{Value: mapped}, arch.SyscallArgument{Value: faultStackSize}); unmapErr != nil {
+			t.dumpAndPanic(fmt.Sprintf("unmapping ptrace fault stack: %v", unmapErr))
+		}
+	}()
+	if mapped != base {
+		return platform.Fault{}, fmt.Errorf("ptrace fault stack mapped at %#x instead of %#x", mapped, base)
+	}
+
+	var oldMask linux.SignalSet
+	if err := t.faultSignalMask(linux.PTRACE_GETSIGMASK, &oldMask); err != nil {
+		return platform.Fault{}, fmt.Errorf("reading ptrace signal mask: %w", err)
+	}
+	signo := linux.Signal(info.Signo)
+	mask := ^linux.SignalSetOf(signo) &^ (linux.SignalSetOf(linux.SIGTRAP) | linux.SignalSetOf(linux.SIGSEGV) | linux.SignalSetOf(linux.SIGBUS))
+	if err := t.faultSignalMask(linux.PTRACE_SETSIGMASK, &mask); err != nil {
+		return platform.Fault{}, fmt.Errorf("isolating ptrace fault signal: %w", err)
+	}
+	defer func() {
+		if restoreErr := t.faultSignalMask(linux.PTRACE_SETSIGMASK, &oldMask); restoreErr != nil {
+			t.dumpAndPanic(fmt.Sprintf("restoring ptrace signal mask: %v", restoreErr))
+		}
+	}()
+
+	temporary := *regs
+	setFaultStack(&temporary, mapped+faultStackSize)
+	if err := t.setRegs(&temporary); err != nil {
+		return platform.Fault{}, fmt.Errorf("setting ptrace fault stack: %w", err)
+	}
+	defer func() {
+		if restoreErr := t.setRegs(regs); restoreErr != nil {
+			t.dumpAndPanic(fmt.Sprintf("restoring ptrace guest registers: %v", restoreErr))
+		}
+	}()
+
+	for deliver := uintptr(signo); ; deliver = 0 {
+		// CONT disables the host single-step request. The next guest
+		// switch selects SYSEMU_SINGLESTEP from the saved guest registers.
+		if _, _, errno := unix.RawSyscall6(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(t.tid), 0, deliver, 0, 0); errno != 0 {
+			return platform.Fault{}, fmt.Errorf("delivering native fault under ptrace: %w", errno)
+		}
+		stop := t.wait(stopped)
+		if stop == unix.SIGSTOP {
+			continue
+		}
+		if stop != unix.SIGTRAP {
+			return platform.Fault{}, fmt.Errorf("native ptrace fault handler stopped with %v", stop)
+		}
+		break
+	}
+	var trap linux.SignalInfo
+	if err := t.getSignalInfo(&trap); err != nil {
+		return platform.Fault{}, fmt.Errorf("reading ptrace fault handler stop: %w", err)
+	}
+	if err := t.getRegs(&temporary); err != nil {
+		return platform.Fault{}, fmt.Errorf("reading ptrace fault handler registers: %w", err)
+	}
+	return t.nativeFault(&temporary, &trap, info)
+}
+
+func (t *thread) peekFaultFrame(addr uintptr, dst []byte) error {
+	base := faultStackBase()
+	if addr < base || addr > base+faultStackSize || uintptr(len(dst)) > base+faultStackSize-addr {
+		return fmt.Errorf("native ptrace fault record at %#x outside capture stack", addr)
+	}
+	if n, err := unix.PtracePeekData(int(t.tid), addr, dst); err != nil {
+		return fmt.Errorf("reading native ptrace fault record: %w", err)
+	} else if n != len(dst) {
+		return fmt.Errorf("short native ptrace fault record: got %d bytes, want %d", n, len(dst))
+	}
+	return nil
 }

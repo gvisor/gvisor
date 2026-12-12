@@ -37,11 +37,6 @@
 //
 //	The requested operation is performed in the traced subprocess thread
 //	(e.g. set registers, execute, return).
-//
-// Lock order:
-//
-//	 subprocess.mu
-//		context.mu
 package ptrace
 
 import (
@@ -80,27 +75,14 @@ type context struct {
 	// signalInfo is the signal info, if and when a signal is received.
 	signalInfo linux.SignalInfo
 
+	// fault is the fault information, if and when a fault is received.
+	fault platform.Fault
+
 	// interrupt is the interrupt context.
 	interrupt interrupt.Forwarder
 
 	// thread is the subprocess thread this context used for its last switch.
 	thread atomic.Pointer[thread]
-
-	// mu protects the following fields.
-	mu sync.Mutex
-
-	// If lastFaultSP is non-nil, the last context switch was due to a fault
-	// received while executing lastFaultSP. Only context.Switch may set
-	// lastFaultSP to a non-nil value.
-	lastFaultSP *subprocess
-
-	// lastFaultAddr is the last faulting address; this is only meaningful if
-	// lastFaultSP is non-nil.
-	lastFaultAddr hostarch.Addr
-
-	// lastFaultIP is the address of the last faulting instruction;
-	// this is also only meaningful if lastFaultSP is non-nil.
-	lastFaultIP hostarch.Addr
 }
 
 // NewContext implements platform.Platform.NewContext.
@@ -119,93 +101,20 @@ func (c *context) NotifyInterrupt() {
 }
 
 // Switch runs the provided context in the given address space.
-func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error) {
-	as := mm.AddressSpace()
-	s := as.(*subprocess)
-restart:
-	isSyscall, err := s.switchToApp(c, ac)
-	if err != nil {
-		return nil, hostarch.NoAccess, err
-	}
-
-	var (
-		faultSP   *subprocess
-		faultAddr hostarch.Addr
-		faultIP   hostarch.Addr
-	)
-	if !isSyscall && linux.Signal(c.signalInfo.Signo) == linux.SIGSEGV {
-		faultSP = s
-		faultAddr = hostarch.Addr(c.signalInfo.Addr())
-		faultIP = hostarch.Addr(ac.IP())
-	}
-
-	// Update the context to reflect the outcome of this context switch.
-	c.mu.Lock()
-	lastFaultSP := c.lastFaultSP
-	lastFaultAddr := c.lastFaultAddr
-	lastFaultIP := c.lastFaultIP
-	// At this point, c may not yet be in s.contexts, so c.lastFaultSP won't be
-	// updated by s.Unmap(). This is fine; we only need to synchronize with
-	// calls to s.Unmap() that occur after the handling of this fault.
-	c.lastFaultSP = faultSP
-	c.lastFaultAddr = faultAddr
-	c.lastFaultIP = faultIP
-	c.mu.Unlock()
-
-	// Update subprocesses to reflect the outcome of this context switch.
-	if lastFaultSP != faultSP {
-		if lastFaultSP != nil {
-			lastFaultSP.mu.Lock()
-			delete(lastFaultSP.contexts, c)
-			lastFaultSP.mu.Unlock()
+func (c *context) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, platform.Fault, error) {
+	s := mm.AddressSpace().(*subprocess)
+	for {
+		c.fault = platform.Fault{}
+		isSyscall, err := s.switchToApp(ctx, mm, c, ac)
+		if err != nil || isSyscall {
+			return nil, platform.Fault{}, err
 		}
-		if faultSP != nil {
-			faultSP.mu.Lock()
-			faultSP.contexts[c] = struct{}{}
-			faultSP.mu.Unlock()
+		si := c.signalInfo
+		if si.Signo == int32(linux.SIGSEGV) && si.Code == linux.SI_KERNEL && platform.TryCPUIDEmulate(ctx, mm, ac) {
+			continue
 		}
+		return &si, c.fault, platform.ErrContextSignal
 	}
-
-	if isSyscall {
-		return nil, hostarch.NoAccess, nil
-	}
-
-	si := c.signalInfo
-	if faultSP == nil {
-		// Non-fault signal.
-		return &si, hostarch.NoAccess, platform.ErrContextSignal
-	}
-
-	// See if this can be handled as a CPUID instruction.
-	if linux.Signal(si.Signo) == linux.SIGSEGV && platform.TryCPUIDEmulate(ctx, mm, ac) {
-		goto restart
-	}
-
-	// Only page faults carry an access type. Other SIGSEGVs, e.g. general
-	// protection faults (SI_KERNEL), are delivered as plain signals.
-	if si.Code != linux.SEGV_MAPERR && si.Code != linux.SEGV_ACCERR {
-		return &si, hostarch.NoAccess, platform.ErrContextSignal
-	}
-
-	// Got a page fault. Ideally, we'd get real fault type here, but ptrace
-	// doesn't expose this information. Instead, we use a simple heuristic:
-	//
-	// It was an instruction fault iff the faulting addr == instruction
-	// pointer.
-	//
-	// It was a write fault if the fault is immediately repeated.
-	at := hostarch.Read
-	if faultAddr == faultIP {
-		at.Execute = true
-	}
-	if lastFaultSP == faultSP &&
-		lastFaultAddr == faultAddr &&
-		lastFaultIP == faultIP {
-		at.Write = true
-	}
-
-	// Handle as a signal.
-	return &si, at, platform.ErrContextSignal
 }
 
 // Interrupt interrupts the running guest application associated with this context.
@@ -297,7 +206,7 @@ func (*PTrace) MapUnit() uint64 {
 // MaxUserAddress returns the first address that may not be used by user
 // applications.
 func (*PTrace) MaxUserAddress() hostarch.Addr {
-	return hostarch.Addr(stubStart)
+	return hostarch.Addr(stubStart - faultStackReserve)
 }
 
 // NewAddressSpace returns a new subprocess.

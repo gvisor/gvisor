@@ -161,3 +161,15 @@ func TestAllocatorAlignment64K(t *testing.T) {
 		ptes.as64K()[entriesPerPage64K-1].Clear()
 	}
 }
+
+func TestObserveParkedLeafDoesNotReclaimPageTables64K(t *testing.T) {
+	use64KPagesForTest(t)
+
+	testObserveParkedLeafDoesNotReclaimPageTables(t, pteSize64K, pmdSize64K)
+}
+
+func TestVisitForkTranslationsStopsAtUpperPage64K(t *testing.T) {
+	use64KPagesForTest(t)
+
+	testVisitForkTranslationsStopsAtUpperPage(t)
+}

@@ -78,6 +78,29 @@ void BM_MapTouchUnmap(benchmark::State& state) {
 
 BENCHMARK(BM_MapTouchUnmap)->Range(1, 1 << 17)->UseRealTime();
 
+void BM_PrivateMappingFirstTouch(benchmark::State& state) {
+  constexpr size_t kLength = 32 << 20;
+  for (auto _ : state) {
+    state.PauseTiming();
+    void* addr = mmap(nullptr, kLength, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(addr != MAP_FAILED);
+    state.ResumeTiming();
+
+    volatile char* c = reinterpret_cast<volatile char*>(addr);
+    for (size_t i = 0; i < kLength; i += kPageSize) {
+      c[i] = 42;
+    }
+
+    state.PauseTiming();
+    TEST_PCHECK(munmap(addr, kLength) == 0);
+    state.ResumeTiming();
+  }
+  state.SetBytesProcessed(kLength * state.iterations());
+}
+
+BENCHMARK(BM_PrivateMappingFirstTouch)->UseRealTime();
+
 // Map and touch many pages, unmapping all at once.
 //
 // NOTE(b/111429208): This is a regression test to ensure performant mapping and

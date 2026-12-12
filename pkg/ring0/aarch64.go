@@ -98,10 +98,9 @@ const (
 	El0SyncWfx
 	El0SyncInv
 
-	El0ErrNMI
-	El0ErrBounce
+	El0ErrBounce = 35
 
-	_NR_INTERRUPTS
+	_NR_INTERRUPTS = El0ErrBounce + 1
 )
 
 // System call vectors.
