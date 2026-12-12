@@ -61,7 +61,7 @@ func (i *inode) beginBackingIO(ctx context.Context, op kernel.BackingIOOperation
 		if grant == nil {
 			return account, nil, nil
 		}
-		if grant.minor == minor && grant.account.Cgroup == account.Cgroup {
+		if grant.minor == minor && grant.op == op && grant.account.Cgroup == account.Cgroup {
 			return account, grant, nil
 		}
 	}
