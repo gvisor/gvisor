@@ -162,15 +162,45 @@ func TestDataASUpdates(t *testing.T) {
 	}
 }
 
+func testSysVShmRegistry(t *testing.T, ctx *contexttest.TestContext, policy *VMPolicy) *shm.Registry {
+	t.Helper()
+	ctx.RegisterValue(auth.CtxThreadGroupID, int32(1))
+	ctx.RegisterValue(shm.CtxDeviceID, uint32(1))
+	ctx.RegisterValue(shm.CtxCommitPolicy, policy)
+	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+	t.Cleanup(func() { r.Release(ctx) })
+	return r
+}
+
+func TestSysVShmExactCommitLimit(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	policy := NewVMPolicy()
+	r := testSysVShmRegistry(t, ctx, policy)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	policy.OvercommitMemory.Store(2)
+	policy.OvercommitRatio.Store(100)
+	committed := usage.TotalMemory(mf.TotalSize(), 0) - pageSize
+	if !policy.Reserve(mf, committed) {
+		t.Fatal("failed to reserve all but one page of the commit limit")
+	}
+	defer policy.Unreserve(committed)
+
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1, 0600, true, false, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget with one page of budget left: got %v, want ENOMEM", err)
+	}
+	if got := policy.CommittedBytes(); got != committed {
+		t.Fatalf("commitment after rejected shmget: got %d, want %d", got, committed)
+	}
+}
+
 func TestSysVShmCommitment(t *testing.T) {
 	ctx := contexttest.Context(t).(*contexttest.TestContext)
 	mm := testMemoryManager(ctx, t)
 	defer mm.DecUsers(ctx)
-	ctx.RegisterValue(auth.CtxThreadGroupID, int32(1))
-	ctx.RegisterValue(shm.CtxDeviceID, uint32(1))
-	ctx.RegisterValue(shm.CtxCommitPolicy, mm.policy)
-	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
-	defer r.Release(ctx)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
 
 	mm.policy.OvercommitRatio.Store(0)
 	mm.policy.OvercommitMemory.Store(2)
