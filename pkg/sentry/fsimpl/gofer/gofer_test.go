@@ -701,6 +701,91 @@ func TestGoferDirtyPageSurvivesFailedEviction(t *testing.T) {
 	}
 }
 
+func openDirtyCachedFile(t *testing.T, opts string) (context.Context, *vfs.FileDescription, *inode) {
+	t.Helper()
+	page := uint64(hostarch.PageSize)
+	ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0666,
+		DevMinor: 1,
+		Ino:      100,
+		Size:     page,
+	}, "cache=fscache,force_page_cache,"+opts)
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := fd.Dentry().Impl().(*dentry).inode
+	full, err := unix.Open("/dev/full", unix.O_WRONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		fd.DecRef(ctx)
+		t.Fatal(err)
+	}
+	i.handleMu.Lock()
+	i.writeFD.Store(int32(full))
+	i.handleMu.Unlock()
+	mf := i.fs.mf
+	mf.SetReclaimPolicy(func(*pgalloc.Reclaim) {})
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.PageCache, ReaderFunc: safemem.ZeroSeq})
+	if err != nil {
+		fd.DecRef(ctx)
+		t.Fatal(err)
+	}
+	mr := memmap.MappableRange{End: page}
+	i.dataMu.Lock()
+	i.cache.InsertRange(mr, fr.Start)
+	i.updateCacheReclaimabilityLocked(mr)
+	i.dataMu.Unlock()
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte{42}), 1024, vfs.WriteOptions{}); n != 1 || err != nil {
+		fd.DecRef(ctx)
+		t.Fatalf("buffered write = (%d, %v), want (1, nil)", n, err)
+	}
+	return ctx, fd, i
+}
+
+func enableWriteback(t *testing.T, i *inode) *os.File {
+	t.Helper()
+	dst, err := os.CreateTemp(t.TempDir(), "writeback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dst.Close() })
+	i.handleMu.Lock()
+	err = unix.Dup3(int(dst.Fd()), int(i.writeFD.Load()), unix.O_CLOEXEC)
+	i.handleMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+func TestPartialDirectWritePreservesDirtyByte(t *testing.T) {
+	ctx, fd, i := openDirtyCachedFile(t, "")
+	defer fd.DecRef(ctx)
+	if err := fd.SetStatusFlags(ctx, auth.CredentialsFromContext(ctx), linux.O_DIRECT); err != nil {
+		t.Fatal(err)
+	}
+	src := usermem.BytesIOSequence(make([]byte, 512))
+	if n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); n != 0 || !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("direct write = (%d, %v), want (0, ENOSPC)", n, err)
+	}
+	if err := i.fs.mf.DrainEvictions(); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("drain after failed direct write = %v, want ENOSPC", err)
+	}
+	dst := enableWriteback(t, i)
+	if n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); n != 512 || err != nil {
+		t.Fatalf("direct write retry = (%d, %v), want (512, nil)", n, err)
+	}
+	var got [1]byte
+	if _, err := dst.ReadAt(got[:], 1024); err != nil || got[0] != 42 {
+		t.Fatalf("byte outside direct write = %d, err = %v, want 42", got[0], err)
+	}
+	if !i.cache.IsEmpty() || !i.dirty.IsEmpty() {
+		t.Fatal("direct write left a cached or dirty range")
+	}
+}
+
 func TestDirectWriteRetiresLastEvictablePage(t *testing.T) {
 	page := uint64(hostarch.PageSize)
 	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{

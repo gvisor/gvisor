@@ -289,38 +289,39 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 }
 
 func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64, src usermem.IOSequence) error {
-	// Write dirty cached pages that will be touched by the write back to
-	// the remote file.
-	if err := d.writeback(ctx, offset, src.NumBytes()); err != nil {
-		return err
-	}
-
-	// Remove touched pages from the cache.
 	pgstart := hostarch.PageRoundDown(uint64(offset))
-	pgend, ok := hostarch.PageRoundUp(uint64(offset + src.NumBytes()))
+	pgend, ok := hostarch.PageRoundUp(uint64(offset) + uint64(src.NumBytes()))
 	if !ok {
 		return linuxerr.EINVAL
 	}
-	mr := memmap.MappableRange{pgstart, pgend}
-	var freed []memmap.FileRange
-	mf := d.inode.fs.mf
-
-	d.inode.dataMu.Lock()
-	mf.MarkUnevictable(d.inode, pgalloc.EvictableRange{Start: pgstart, End: pgend})
-	d.inode.cache.RemoveRangeWith(mr, func(cseg fsutil.FileRangeIterator) {
-		freed = append(freed, memmap.FileRange{cseg.Value(), cseg.Value() + cseg.Range().Length()})
-	})
-	d.inode.dataMu.Unlock()
-
-	// Invalidate mappings of removed pages.
-	d.inode.mapsMu.Lock()
-	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
-	d.inode.mapsMu.Unlock()
-
-	// Finally free pages removed from the cache.
-	for _, freedFR := range freed {
-		mf.DecRef(freedFR)
+	mr := memmap.MappableRange{Start: pgstart, End: pgend}
+	i := d.inode
+	i.mapsMu.Lock()
+	defer i.mapsMu.Unlock()
+	for {
+		i.dataMu.Lock()
+		i.invalidating = mr
+		i.dataMu.Unlock()
+		i.mappings.Invalidate(mr, memmap.InvalidateOpts{})
+		i.handleMu.RLock()
+		i.dataMu.Lock()
+		if i.invalidating == mr {
+			break
+		}
+		i.dataMu.Unlock()
+		i.handleMu.RUnlock()
 	}
+	defer i.handleMu.RUnlock()
+	defer i.dataMu.Unlock()
+	i.invalidating = memmap.MappableRange{}
+	mf := i.fs.mf
+	h := i.writeHandle()
+	if err := fsutil.SyncDirty(ctx, mr, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+		return err
+	}
+	mf.MarkUnevictable(i, pgalloc.EvictableRange{Start: pgstart, End: pgend})
+	i.cache.Drop(mr, mf)
+	i.dirty.KeepClean(mr)
 	return nil
 }
 
@@ -823,6 +824,9 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 	var translatedEnd uint64
 	for seg := d.inode.cache.FindSegment(required.Start); seg.Ok() && seg.Start() < required.End; seg, _ = seg.NextNonEmpty() {
 		segMR := seg.Range().Intersect(optional)
+		if d.inode.invalidating.Intersect(segMR).Length() != 0 {
+			d.inode.invalidating = memmap.MappableRange{}
+		}
 		// TODO(jamieliu): Make Translations writable even if writability is
 		// not required if already kept-dirty by another writable translation.
 		perms := hostarch.ReadExecute

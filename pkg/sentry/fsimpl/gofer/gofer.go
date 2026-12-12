@@ -1050,6 +1050,8 @@ type inode struct {
 	// If this inode represents a regular file that is client-cached, dirty
 	// tracks dirty segments in cache. dirty is protected by dataMu.
 	dirty fsutil.DirtySet
+	// +checklocks:dataMu
+	invalidating memmap.MappableRange `state:"nosave"`
 
 	// If this inode represents a deleted regular file, savedDeletedData is used
 	// to store file data for save/restore.
