@@ -41,4 +41,5 @@ type BackingIOController interface {
 	CgroupIOAccountant
 	ControlsIO(minor uint32) bool
 	AcquireIO(ctx context.Context, minor uint32, op BackingIOOperation) (BackingIOCompletion, error)
+	ChargeIO(minor uint32, transfer BackingIOStats)
 }

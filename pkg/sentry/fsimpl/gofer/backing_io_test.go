@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -38,6 +39,10 @@ type admissionProbe struct {
 }
 
 func (*admissionProbe) ControlsIO(uint32) bool { return true }
+
+func (p *admissionProbe) ChargeIO(_ uint32, stats kernel.BackingIOStats) {
+	p.charged = append(p.charged, stats)
+}
 
 func (p *admissionProbe) AcquireIO(_ context.Context, minor uint32, op kernel.BackingIOOperation) (kernel.BackingIOCompletion, error) {
 	if err := p.acquire(minor, op); err != nil {
@@ -284,6 +289,37 @@ func TestInterruptedAppendKeepsPosition(t *testing.T) {
 			}
 			if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); off != 0 || err != nil {
 				t.Fatalf("position after interrupted append = (%d, %v), want (0, nil)", off, err)
+			}
+		})
+	}
+}
+
+func TestMaintenanceWritebackChargesDirtyOwner(t *testing.T) {
+	for _, op := range []string{"evict", "checkpoint"} {
+		t.Run(op, func(t *testing.T) {
+			ctx, fd := openCachedGofer(t, 1)
+			d := fd.Dentry().Impl().(*dentry)
+			page := uint64(hostarch.PageSize)
+			mr := memmap.MappableRange{End: page}
+			if _, err := d.Translate(ctx, mr, mr, hostarch.Read); err != nil {
+				t.Fatal(err)
+			}
+			owner := &admissionProbe{acquire: func(uint32, kernel.BackingIOOperation) error {
+				t.Fatal("maintenance waited for admission")
+				return linuxerr.EINTR
+			}}
+			task := context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: owner})
+			if _, err := d.Translate(task, mr, mr, hostarch.ReadWrite); err != nil {
+				t.Fatal(err)
+			}
+			if op == "evict" {
+				d.inode.Evict(ctx, pgalloc.EvictableRange{End: page})
+			} else if err := d.InvalidateUnsavable(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want := kernel.BackingIOStats{WriteBytes: page, Writes: 1}
+			if len(owner.charged) != 1 || owner.charged[0] != want || owner.writeBytes != page {
+				t.Fatalf("maintenance charged %v, accounted %d, want %+v", owner.charged, owner.writeBytes, want)
 			}
 		})
 	}

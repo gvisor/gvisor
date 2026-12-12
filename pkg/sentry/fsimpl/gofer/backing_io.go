@@ -90,6 +90,8 @@ func (h *handle) finishBackingWrite(account kernel.TaskIOAccounting, grant *back
 	if grant != nil {
 		grant.stats.WriteBytes += n
 		grant.stats.Writes++
+	} else if ctrl, ok := account.Cgroup.(kernel.BackingIOController); ok {
+		ctrl.ChargeIO(h.storage.devMinor, kernel.BackingIOStats{WriteBytes: n, Writes: 1})
 	}
 }
 
