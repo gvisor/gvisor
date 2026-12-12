@@ -85,12 +85,28 @@ const (
 //
 // MemoryLocked.Copy and CopyPerCg return detached MemoryStats scalar values.
 type memoryStats struct {
-	System    atomicbitops.Uint64
-	Anonymous atomicbitops.Uint64
-	PageCache atomicbitops.Uint64
-	Tmpfs     atomicbitops.Uint64
-	Mapped    atomicbitops.Uint64
-	Ramdiskfs atomicbitops.Uint64
+	System      atomicbitops.Uint64
+	Anonymous   atomicbitops.Uint64
+	PageCache   atomicbitops.Uint64
+	Tmpfs       atomicbitops.Uint64
+	Mapped      atomicbitops.Uint64
+	Ramdiskfs   atomicbitops.Uint64
+	mappedOwner *MappedCharge
+}
+
+// MappedCharge tracks the owner of mapped bytes across cgroup removal.
+//
+// +stateify savable
+type MappedCharge struct {
+	id     uint32
+	parent *MappedCharge
+}
+
+func (c *MappedCharge) ID() uint32 {
+	for c.parent != nil {
+		c = c.parent
+	}
+	return c.id
 }
 
 // incLocked adds a usage of 'val' bytes from memory category 'kind'.
@@ -173,6 +189,26 @@ type MemoryStats struct {
 	Tmpfs     uint64
 	Mapped    uint64
 	Ramdiskfs uint64
+}
+
+// AddBytes adds bytes to the MemoryStats field corresponding to kind.
+func (s *MemoryStats) AddBytes(kind MemoryKind, bytes uint64) {
+	switch kind {
+	case System:
+		s.System += bytes
+	case Anonymous:
+		s.Anonymous += bytes
+	case PageCache:
+		s.PageCache += bytes
+	case Mapped:
+		s.Mapped += bytes
+	case Tmpfs:
+		s.Tmpfs += bytes
+	case Ramdiskfs:
+		s.Ramdiskfs += bytes
+	default:
+		panic(fmt.Sprintf("invalid memory kind: %v", kind))
+	}
 }
 
 // DirtyMemoryAccounting tracks global dirty and writeback memory.
@@ -322,6 +358,11 @@ func (m *MemoryLocked) incLockedPerCg(val uint64, kind MemoryKind, memCgID uint3
 func (m *MemoryLocked) Inc(val uint64, kind MemoryKind, memCgID uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.incUsageLocked(val, kind, memCgID)
+}
+
+// +checklocks:m.mu
+func (m *MemoryLocked) incUsageLocked(val uint64, kind MemoryKind, memCgID uint32) {
 	m.incLocked(val, kind)
 	if memCgID != 0 {
 		m.incLockedPerCg(val, kind, memCgID)
@@ -353,6 +394,11 @@ func (m *MemoryLocked) decLockedPerCg(val uint64, kind MemoryKind, memCgID uint3
 func (m *MemoryLocked) Dec(val uint64, kind MemoryKind, memCgID uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.decUsageLocked(val, kind, memCgID)
+}
+
+// +checklocks:m.mu
+func (m *MemoryLocked) decUsageLocked(val uint64, kind MemoryKind, memCgID uint32) {
 	m.decLocked(val, kind)
 	if memCgID != 0 {
 		m.decLockedPerCg(val, kind, memCgID)
@@ -362,6 +408,87 @@ func (m *MemoryLocked) Dec(val uint64, kind MemoryKind, memCgID uint32) {
 	if kind == Mapped {
 		m.RTMapped.Add(^(val - 1))
 	}
+}
+
+// +checklocks:m.mu
+func (m *MemoryLocked) mappedOwnerLocked(id uint32) *MappedCharge {
+	ms := &m.memoryStats
+	if id != 0 {
+		ms = m.MemCgIDToMemStats[id]
+	}
+	if ms.mappedOwner == nil {
+		ms.mappedOwner = &MappedCharge{id: id}
+	}
+	return ms.mappedOwner
+}
+
+// IncMapped charges n mapped bytes to the cgroup returned by owner and
+// returns the charge to use with DecMapped. It calls owner with m.mu held.
+//
+// +checklocksexclude:m.mu
+func (m *MemoryLocked) IncMapped(n uint64, owner func() uint32) *MappedCharge {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := owner()
+	m.incUsageLocked(n, Mapped, id)
+	return m.mappedOwnerLocked(id)
+}
+
+// DecMapped releases n mapped bytes from the current owner of charge.
+//
+// +checklocksexclude:m.mu
+func (m *MemoryLocked) DecMapped(n uint64, charge *MappedCharge) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.decUsageLocked(n, Mapped, charge.ID())
+}
+
+// ReparentMapped transfers mapped bytes from one cgroup to another and
+// redirects outstanding charges to the new owner.
+//
+// +checklocksexclude:m.mu
+func (m *MemoryLocked) ReparentMapped(from, to uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms := m.MemCgIDToMemStats[from]
+	if ms == nil || from == to {
+		return
+	}
+	n := ms.Mapped.RacyLoad()
+	if n == 0 {
+		return
+	}
+	if to != 0 {
+		m.incLockedPerCg(n, Mapped, to)
+	}
+	if ms.mappedOwner != nil {
+		ms.mappedOwner.parent = m.mappedOwnerLocked(to)
+		ms.mappedOwner = nil
+	}
+	m.decLockedPerCg(n, Mapped, from)
+	if ms.totalLocked() == 0 {
+		delete(m.MemCgIDToMemStats, from)
+	}
+}
+
+// MappedBytes returns the mapped bytes charged to memory cgroup id. For id 0 it
+// returns the mapped bytes not charged to any memory cgroup.
+//
+// +checklocksexclude:m.mu
+func (m *MemoryLocked) MappedBytes(id uint32) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id == 0 {
+		n := m.Mapped.RacyLoad()
+		for _, ms := range m.MemCgIDToMemStats {
+			n -= ms.Mapped.RacyLoad()
+		}
+		return n
+	}
+	if ms := m.MemCgIDToMemStats[id]; ms != nil {
+		return ms.Mapped.RacyLoad()
+	}
+	return 0
 }
 
 // Move moves a usage of 'val' bytes from 'from' to 'to' for a cgroup with
@@ -381,6 +508,22 @@ func (m *MemoryLocked) Move(val uint64, to MemoryKind, from MemoryKind, memCgID 
 	if memCgID != 0 {
 		m.decLockedPerCg(val, from, memCgID)
 		m.incLockedPerCg(val, to, memCgID)
+	}
+}
+
+// ReassignCgroup transfers bytes between cgroup totals without changing global usage.
+// +checklocksexclude:m.mu
+func (m *MemoryLocked) ReassignCgroup(val uint64, kind MemoryKind, from, to uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if from != 0 {
+		m.decLockedPerCg(val, kind, from)
+		if m.MemCgIDToMemStats[from].totalLocked() == 0 {
+			delete(m.MemCgIDToMemStats, from)
+		}
+	}
+	if to != 0 {
+		m.incLockedPerCg(val, kind, to)
 	}
 }
 

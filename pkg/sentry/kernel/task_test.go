@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -204,11 +205,13 @@ func (f *stubCgroup2FS) RUnlockTree()          { f.runlocks++ }
 type stubCgroup2 struct {
 	kernfs.Inode
 	Cgroup2
+	memoryID       uint32
 	watches        vfs.Watches
 	canEnterCalled bool
 	canEnterErr    error
 }
 
+func (c *stubCgroup2) MemoryCgroupID() uint32        { return c.memoryID }
 func (*stubCgroup2) Mode() linux.FileMode            { return linux.ModeDirectory | 0o755 }
 func (*stubCgroup2) RegisterDentry(*kernfs.Dentry)   {}
 func (*stubCgroup2) UnregisterDentry(*kernfs.Dentry) {}
@@ -312,5 +315,30 @@ func TestNewTaskKilledCallerRejected(t *testing.T) {
 				t.Fatalf("cgroup2fs tree lock counts = (%d locks, %d unlocks), want (1, 1)", cgFS.rlocks, cgFS.runlocks)
 			}
 		})
+	}
+}
+
+func TestCreateProcessMemoryChargeBeforeTaskEntry(t *testing.T) {
+	root := &stubCgroup2{memoryID: 81}
+	nsRoot := &stubCgroup2{memoryID: 82}
+	explicit := &stubCgroup2{memoryID: 83}
+	k := &Kernel{rootCgroupNamespace: newCgroupNamespace(root, nil)}
+	args := CreateProcessArgs{}
+	ctx := args.NewContext(k)
+	if got := pgalloc.MemoryCgroupChargeFromContext(ctx).ID(); got != root.memoryID {
+		t.Errorf("sandbox root charge = %d, want %d", got, root.memoryID)
+	}
+	args.CgroupNamespace = newCgroupNamespace(nsRoot, nil)
+	if got := pgalloc.MemoryCgroupChargeFromContext(ctx).ID(); got != nsRoot.memoryID {
+		t.Errorf("namespace root charge = %d, want %d", got, nsRoot.memoryID)
+	}
+	args.InitialCgroupV2 = explicit
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
+	if got := charge.ID(); got != explicit.memoryID {
+		t.Errorf("explicit cgroup charge = %d, want %d", got, explicit.memoryID)
+	}
+	explicit.memoryID = nsRoot.memoryID
+	if got := charge.ID(); got != nsRoot.memoryID {
+		t.Errorf("charge after controller retirement = %d, want %d", got, nsRoot.memoryID)
 	}
 }

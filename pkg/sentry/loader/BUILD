@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -43,5 +43,26 @@ go_library(
         "//pkg/syserr",
         "//pkg/timing",
         "//pkg/usermem",
+    ],
+)
+
+go_test(
+    name = "loader_test",
+    size = "small",
+    srcs = ["loader_test.go"],
+    embed = [":loader"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/cpuid",
+        "//pkg/hostarch",
+        "//pkg/memutil",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/mm",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/platform",
+        "//pkg/sentry/usage",
     ],
 )

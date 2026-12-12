@@ -16,7 +16,6 @@ package pgalloc
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +24,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
@@ -638,8 +638,8 @@ func TestSharedBytesDiscountsAsyncLoadTempRef(t *testing.T) {
 	// pages 1..2 have 1 real ref plus the loader's temporary ref.
 	page0FR := memmap.FileRange{Start: fr.Start, End: fr.Start + page}
 	page3FR := memmap.FileRange{Start: fr.Start + 3*page, End: fr.Start + 4*page}
-	dst.IncRef(page0FR, 0)
-	dst.IncRef(page3FR, 0)
+	dst.IncRef(context.Background(), page0FR)
+	dst.IncRef(context.Background(), page3FR)
 	page0Refs, page3Refs := 1, 1
 	t.Cleanup(func() {
 		for range page0Refs {
@@ -657,11 +657,11 @@ func TestSharedBytesDiscountsAsyncLoadTempRef(t *testing.T) {
 
 	// Raise [0, 4*page) to a single merged unfree segment with refs=3: pages 0
 	// and 3 have 3 real refs, while pages 1..2 have 2 real refs plus tempRef.
-	dst.IncRef(page0FR, 0)
+	dst.IncRef(context.Background(), page0FR)
 	page0Refs++
-	dst.IncRef(page3FR, 0)
+	dst.IncRef(context.Background(), page3FR)
 	page3Refs++
-	dst.IncRef(loadedFR, 0)
+	dst.IncRef(context.Background(), loadedFR)
 	loadedExtraRef := true
 	t.Cleanup(func() {
 		if loadedExtraRef {

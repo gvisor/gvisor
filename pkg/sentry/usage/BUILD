@@ -30,6 +30,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/bits",
         "//pkg/memutil",
+        "//pkg/state",
         "//pkg/sync",
         "//pkg/sync/locking",
         "@org_golang_x_sys//unix:go_default_library",

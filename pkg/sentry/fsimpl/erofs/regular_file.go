@@ -251,7 +251,7 @@ func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.Fil
 		return memmap.FileRange{}, err
 	}
 	length, _ := hostarch.PageRoundUp(e.Length)
-	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, Charge: pgalloc.MemoryCgroupChargeFromContext(ctx)})
 	if err != nil {
 		return memmap.FileRange{}, err
 	}
@@ -284,7 +284,7 @@ type imageMemmapFile struct {
 }
 
 // IncRef implements memmap.File.IncRef.
-func (mf *imageMemmapFile) IncRef(fr memmap.FileRange, memCgID uint32) {}
+func (mf *imageMemmapFile) IncRef(context.Context, memmap.FileRange) {}
 
 // DecRef implements memmap.File.DecRef.
 func (mf *imageMemmapFile) DecRef(fr memmap.FileRange) {}

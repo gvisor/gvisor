@@ -19,10 +19,12 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 // MmapCachedFile implements MmapFile. It differs from MmapPreciseFile in the
@@ -151,11 +153,12 @@ func (f *MmapCachedFile) MappableRelease() {
 }
 
 // IncRef implements memmap.File.IncRef.
-func (f *MmapCachedFile) IncRef(fr memmap.FileRange, memCgID uint32) {
+func (f *MmapCachedFile) IncRef(ctx context.Context, fr memmap.FileRange) {
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	f.incRefUnaccounted(fr)
-	f.memAcct.IncRefAndAccount(fr, memCgID)
+	f.memAcct.IncRefAndAccount(fr, charge)
 }
 
 // AddMapping is called by implementations of memmap.Mappable.AddMapping to

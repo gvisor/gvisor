@@ -1450,7 +1450,14 @@ func (ctx *createProcessContext) Value(key any) any {
 	case limits.CtxLimits:
 		return ctx.args.Limits
 	case pgalloc.CtxMemoryCgroupID:
-		return ctx.getMemoryCgroupID()
+		for cg := range ctx.args.InitialCgroups {
+			for _, ctl := range cg.Controllers() {
+				if ctl.Type() == CgroupControllerMemory {
+					return cg.ID()
+				}
+			}
+		}
+		return ctx.kernel.initialCgroupV2(ctx.args.InitialCgroupV2, ctx.args.CgroupNamespace)
 	case pgalloc.CtxMemoryFile:
 		return ctx.kernel.mf
 	case platform.CtxPlatform:
@@ -1466,17 +1473,6 @@ func (ctx *createProcessContext) Value(key any) any {
 	default:
 		return nil
 	}
-}
-
-func (ctx *createProcessContext) getMemoryCgroupID() uint32 {
-	for cg := range ctx.args.InitialCgroups {
-		for _, ctl := range cg.Controllers() {
-			if ctl.Type() == CgroupControllerMemory {
-				return cg.ID()
-			}
-		}
-	}
-	return InvalidCgroupID
 }
 
 // CreateProcess creates a new task in a new thread group with the given
@@ -2623,6 +2619,9 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 // +checklocksexclude:k.cgroupMountsMapMu
 // +checklocksexclude:k.devGofersMu
 func (k *Kernel) Release() {
+	if k.cgroupRegistry != nil && k.cgroupRegistry.v2fs != nil {
+		k.Cgroup2FS().Shutdown()
+	}
 	ctx := k.SupervisorContext()
 	k.releaseCgroupMounts(ctx)
 	k.hostMount.DecRef(ctx)

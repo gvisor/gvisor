@@ -80,7 +80,8 @@ type cgroup struct {
 	// path relative to the root cgroup. Immutable.
 	path string
 	// Makes searching for common ancestors faster. Immutable.
-	level int
+	level    int
+	memoryID uint32
 
 	// Used to make operations on FDs pointing to deleted cgroups fail.
 	// +checklocks:fs.treeMu
@@ -271,6 +272,11 @@ func (c *cgroup) NewDir(ctx context.Context, name string, opts vfs.MkdirOptions)
 		return nil, err
 	}
 
+	memoryID, err := c.fs.kernel.CgroupRegistry().NextCgroupID()
+	if err != nil {
+		return nil, linuxerr.ENOSPC
+	}
+
 	mode := opts.Mode.Permissions() | linux.ModeDirectory
 	return c.OrderedChildren.Inserter(name, func() kernfs.Inode {
 		c.IncLinks(1)
@@ -279,7 +285,7 @@ func (c *cgroup) NewDir(ctx context.Context, name string, opts vfs.MkdirOptions)
 			childPath += "/"
 		}
 		childPath += name
-		return c.fs.newCgroupLocked(ctx, auth.CredentialsFromContext(ctx), mode, childPath, c) // +checklocksforce: c.fs.treeMu is locked
+		return c.fs.newCgroupLocked(ctx, auth.CredentialsFromContext(ctx), mode, childPath, c, memoryID) // +checklocksforce: c.fs.treeMu is locked
 	})
 }
 
@@ -304,18 +310,24 @@ func (c *cgroup) RmDir(ctx context.Context, name string, child kernfs.Inode) err
 	c.fs.treeMu.Lock()
 	defer c.fs.treeMu.Unlock()
 
+	c.fs.tasksMu.Lock()
 	if childCgroup.InodeAttrs.Links()-2 > 0 || childCgroup.populated() {
+		c.fs.tasksMu.Unlock()
 		return linuxerr.EBUSY
 	}
-
-	err := c.OrderedChildren.RmDir(ctx, name, child)
-	if err != nil {
+	if err := c.OrderedChildren.RmDir(ctx, name, child); err != nil {
+		c.fs.tasksMu.Unlock()
 		return err
 	}
 	c.InodeAttrs.DecLinks()
 
 	delete(c.children, childCgroup)
-	childCgroup.deleted.Store(true) // +checklocksforce: c.fs.treeMu is locked
+	childCgroup.deleted.Store(true) // +checklocksforce: childCgroup.fs is c.fs.
+	c.fs.tasksMu.Unlock()
+	if m := childCgroup.ctrls[kernel.Cgroup2Memory]; m != nil { // +checklocksforce: childCgroup.fs is c.fs.
+		m.detach()
+		c.reparentMemoryChargesLocked(m.(*memory))
+	}
 
 	// Walk up the ancestry to keep nrDescendants up to date.
 	for curr := c; curr != nil; curr = curr.parent {
@@ -558,6 +570,7 @@ func (c *cgroup) rebuildCtrlsLocked(ctx context.Context, cTypes []kernel.Cgroup2
 		panic("cgroup tree inconsistency: rebuildCtrlsLocked called on root")
 	}
 
+	var retiredMemory *memory
 	for _, cType := range cTypes {
 		if c.parent.subtreeCtrls[cType] && c.ctrls[cType] == nil {
 			ctrl := c.newController(cType)
@@ -571,6 +584,9 @@ func (c *cgroup) rebuildCtrlsLocked(ctx context.Context, cTypes []kernel.Cgroup2
 			c.ctrls[cType] = nil
 			c.removeInterfaceFiles(ctx, ctrl)
 			ctrl.detach()
+			if m, ok := ctrl.(*memory); ok {
+				retiredMemory = m
+			}
 			// Reparent the cpu controller's tasks and accumulated usage onto
 			// the parent so disabling +cpu does not discard them.
 			if oldCPU, ok := ctrl.(*cpu); ok {
@@ -579,25 +595,26 @@ func (c *cgroup) rebuildCtrlsLocked(ctx context.Context, cTypes []kernel.Cgroup2
 		}
 	}
 
+	c.fs.tasksMu.Lock()
 	if !c.updateClosestCtrlsLocked(cTypes) {
+		c.fs.tasksMu.Unlock()
 		return
 	}
 	c.walkSubtreeLocked(func(child *cgroup) bool {
-		return child.updateClosestCtrlsLocked(cTypes) // +checklocksforce: c.fs.treeMu is locked
+		return child.updateClosestCtrlsLocked(cTypes) // +checklocksforce: child.fs is c.fs.
 	})
-
 	for _, cType := range cTypes {
 		if cType == kernel.Cgroup2Memory {
-			// Update the memory cgroup IDs of existing tasks in this subtree
-			// because the memory controller has been enabled/disabled.
-			c.fs.tasksMu.Lock()
 			c.updateTaskMemoryCgIDsLocked()
 			c.walkSubtreeLocked(func(child *cgroup) bool {
-				child.updateTaskMemoryCgIDsLocked() // +checklocksforce: child.fs.treeMu and child.fs.tasksMu are locked.
+				child.updateTaskMemoryCgIDsLocked() // +checklocksforce: child.fs is c.fs.
 				return true
 			})
-			c.fs.tasksMu.Unlock()
 		}
+	}
+	c.fs.tasksMu.Unlock()
+	if retiredMemory != nil {
+		c.reparentMemoryChargesLocked(retiredMemory)
 	}
 }
 
@@ -698,6 +715,11 @@ func (c *cgroup) CanEnter(ctx context.Context, t *kernel.Task) (func(), func(), 
 		// or a concurrent thaw could miss t and never freeze it.
 		delta, creditCg := t.ApplyFreezeTasksLocked(c, c.freezeOrderedLocked())
 		applyFreezeCreditDeltaLocked(ctx, delta, creditCg, true)
+		if c.deleted.Load() {
+			t.SetMemCgID(0)
+		} else if m, ok := c.closestCtrls.Load()[kernel.Cgroup2Memory].(*memory); ok {
+			t.SetMemCgID(m.id)
+		}
 		c.fs.tasksMu.Unlock()
 
 		for _, ctrl := range curSet {
@@ -723,6 +745,7 @@ func (c *cgroup) removeTaskLocked(ctx context.Context, t *kernel.Task) {
 // Exit is called when a task dies.
 func (c *cgroup) Exit(ctx context.Context, t *kernel.Task) {
 	c.fs.tasksMu.Lock()
+	t.SetMemCgID(0)
 	c.removeTaskLocked(ctx, t)
 	// Retract any credit t still holds -- it may die unparked (e.g.
 	// SIGKILLed while frozen) and nothing else would resolve it.
@@ -898,6 +921,16 @@ func (c *cgroup) removeInterfaceFiles(ctx context.Context, ctrl controller) {
 // Path returns the path of the cgroup (`without " (deleted)"`).
 func (c *cgroup) Path() string {
 	return c.path
+}
+
+func (c *cgroup) MemoryCgroupID() uint32 {
+	if c.deleted.Load() {
+		return kernel.InvalidCgroupID
+	}
+	if m, ok := c.closestCtrls.Load()[kernel.Cgroup2Memory].(*memory); ok {
+		return m.id
+	}
+	return kernel.InvalidCgroupID
 }
 
 // PathFrom implements kernel.Cgroup2.PathFrom.
@@ -1427,10 +1460,7 @@ func (c *cgroup) returnController(ctx context.Context, cType kernel.Cgroup2Ctrl)
 // +checklocks:c.fs.treeMu
 // +checklocks:c.fs.tasksMu
 func (c *cgroup) updateTaskMemoryCgIDsLocked() {
-	var memCgID uint32
-	if mem := c.closestCtrls.Load()[kernel.Cgroup2Memory]; mem != nil {
-		memCgID = mem.(*memory).id
-	}
+	memCgID := c.MemoryCgroupID()
 	for t := range c.tasks {
 		t.SetMemCgID(memCgID)
 	}
@@ -1442,12 +1472,11 @@ func (c *cgroup) ReadControl(ctx context.Context, name string) (string, error) {
 	// The true root cgroup does not expose memory.current as a file, but
 	// external queries of the root's usage are still answered here.
 	if c.parent == nil && name == "memory.current" {
-		memCgIDs := make(map[uint32]struct{})
-		c.fs.treeMu.RLock()
-		collectMemCgIDs(c, memCgIDs)
-		c.fs.treeMu.RUnlock()
-		total := getUsage(kernel.KernelFromContext(ctx), memCgIDs)
-		return fmt.Sprintf("%d\n", total), nil
+		stats, err := c.memoryUsage()
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%d\n", totalMemoryUsage(stats.MemoryStats)), nil
 	}
 	cfi, err := c.Lookup(ctx, name)
 	if err != nil {

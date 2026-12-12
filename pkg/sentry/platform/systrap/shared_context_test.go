@@ -27,6 +27,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/pool"
@@ -476,7 +477,7 @@ func isFreed(mf *pgalloc.MemoryFile, fr memmap.FileRange) (freed bool) {
 			freed = true
 		}
 	}()
-	mf.IncRef(fr, 0)
+	mf.IncRef(context.Background(), fr)
 	recoverArmed = false
 	mf.DecRef(fr)
 	return false
