@@ -1125,6 +1125,120 @@ func TestListSetGivesTheSkbInfoOfTheMatchingMember(t *testing.T) {
 	}
 }
 
+func TestFailedHashRangeDoesNotPublishAPrefix(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.MaxElem = GivenMaxElem, rangeChunk+1
+	})
+	if got := uadt(r, "s", AdtAdd, netElem("192.0.0.0", 16), 0); got != -ErrHashFull {
+		t.Fatalf("oversized range add = %d, want -ErrHashFull", got)
+	}
+	if got := uadt(r, "s", AdtTest, hostElem("192.0.0.1"), 0); got != 0 {
+		t.Errorf("first chunk visible after failed range add: test = %d", got)
+	}
+	if got := uadt(r, "s", AdtAdd, hostElem("192.0.0.3"), 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	if got := uadt(r, "s", AdtAdd, netElem("192.0.0.0", 30), 0); got != -ErrExist {
+		t.Fatalf("short range add = %d, want -ErrExist", got)
+	}
+	if got := listAll(t, r, "s"); len(got) != 1 || got[0].IP != ip4("192.0.0.3") {
+		t.Errorf("members after failed short range = %v, want only the seed", got)
+	}
+}
+
+func TestHashRangePublishesAtOnce(t *testing.T) {
+	var probe func()
+	calls := 0
+	r := NewRegistry(DefaultMaxSets, func() time.Duration {
+		if probe != nil {
+			calls++
+			if calls == 2 {
+				probe()
+			}
+		}
+		return time.Second
+	})
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given = GivenCadtFlags | GivenMaxElem
+		p.CadtFlags = CadtWithCounters
+		p.MaxElem = defaultMaxElem + 1
+	})
+	id, _, _ := r.Lookup("s")
+	seed := hostElem("192.0.0.7")
+	if got := uadt(r, "s", AdtAdd, seed, 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	check := func(want int) {
+		t.Helper()
+		for _, ip := range []string{"192.0.0.1", "192.0.255.254"} {
+			pkt := &Packet{Family: FamilyIPv4, Dst: ip4(ip)}
+			if got := r.Test(id, pkt, &KOpt{Dim: 1}); got != want {
+				t.Errorf("packet test %s = %d, want %d", ip, got, want)
+			}
+			if got := uadt(r, "s", AdtTest, hostElem(ip), 0); got != want {
+				t.Errorf("userspace test %s = %d, want %d", ip, got, want)
+			}
+		}
+	}
+	concurrent := &Packet{Family: FamilyIPv4, Dst: ip4("198.51.100.1"), Len: 47}
+	var during *Dump
+	probe = func() {
+		check(0)
+		pkt := &Packet{Family: FamilyIPv4, Dst: seed.IP, Len: 83}
+		if got := r.Test(id, pkt, &KOpt{Dim: 1}); got != 1 {
+			t.Fatalf("existing member during range add = %d", got)
+		}
+		var err error
+		during, err = r.NewDump("s", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(during.Close)
+		if _, head, ok, err := during.Next(); err != nil || !ok || head.Elements != 1 {
+			t.Errorf("dump during range add: elements=%d ok=%t err=%v, want 1", head.Elements, ok, err)
+		}
+		if got := r.Add(id, concurrent, &KOpt{Dim: 1}); got != 0 {
+			t.Fatalf("concurrent packet add = %d", got)
+		}
+	}
+	network := netElem("192.0.0.0", 16)
+	if got := uadt(r, "s", AdtAdd, network, FlagExist); got != 0 {
+		t.Fatalf("range add = %d", got)
+	}
+	probe = nil
+	if during == nil {
+		t.Fatal("range add did not yield")
+	}
+	check(1)
+	c := during.Cursor()
+	if got, ok := c.Peek(); !ok || got.IP != seed.IP || got.Packets != 1 || got.Bytes != 83 {
+		t.Fatalf("seed after publication = %+v, %t; want one 83-byte packet", got, ok)
+	}
+	c.Advance()
+	if got, ok := c.Peek(); ok {
+		t.Errorf("dump contains new member %v", got.IP)
+	}
+	calls = 0
+	probe = func() {
+		check(1)
+		if got := r.Test(id, concurrent, &KOpt{Dim: 1}); got != 1 {
+			t.Errorf("packet addition lost across publication: test = %d", got)
+		}
+	}
+	if got := uadt(r, "s", AdtDel, network, 0); got != 0 {
+		t.Fatalf("range delete = %d", got)
+	}
+	probe = nil
+	if calls < 2 {
+		t.Fatal("range delete did not yield")
+	}
+	check(0)
+	if got := listAll(t, r, "s"); len(got) != 1 || got[0].IP != concurrent.Dst || got[0].Packets != 2 || got[0].Bytes != 94 {
+		t.Errorf("survivor after range delete = %+v, want the concurrent addition and both packets", got)
+	}
+}
+
 // TestHugeRangeDoesNotBlockPackets deletes a multi-chunk address range alongside a packet lookup.
 // It verifies that the lookup acquires the set lock at a chunk boundary.
 func TestHugeRangeDoesNotBlockPackets(t *testing.T) {
