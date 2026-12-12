@@ -37,16 +37,12 @@ import (
 type regularFileFD struct {
 	fileDescription
 
-	// offMu protects off and reader.
+	// offMu protects off.
 	offMu sync.Mutex `state:"nosave"`
 
 	// off is the file offset.
 	// +checklocks:offMu
 	off int64
-
-	// reader is scratch for the synchronous CopyOutFrom in Read.
-	// +checklocks:offMu
-	reader regularFileReader `state:"nosave"`
 }
 
 func checkRegularFileRead(offset int64, opts vfs.ReadOptions) error {
@@ -119,20 +115,22 @@ func (r *regularFileReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
 	fd.offMu.Lock()
-	defer func() {
-		fd.reader.inode = nil
-		fd.offMu.Unlock()
-	}()
+	defer fd.offMu.Unlock()
 	if err := checkRegularFileRead(fd.off, opts); err != nil {
 		return 0, err
 	}
 	if dst.NumBytes() == 0 {
 		return 0, nil
 	}
-	fd.reader = regularFileReader{inode: fd.inode(), off: uint64(fd.off)}
-	n, err := dst.CopyOutFrom(ctx, &fd.reader)
+	n, err := dst.CopyOutFrom(ctx, fd)
 	fd.off += n
 	return n, err
+}
+
+// +checklocks:fd.offMu
+func (fd *regularFileFD) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
+	r := regularFileReader{inode: fd.inode(), off: uint64(fd.off)}
+	return r.ReadToBlocks(dsts)
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.

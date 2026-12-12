@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"testing"
+	"unsafe"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -70,6 +71,7 @@ func BenchmarkEROFSSequentialRead(b *testing.B) {
 					b.Fatalf("Read tail = (%d, %v), want (%d, EOF)", n, err, tailBytes)
 				}
 			}
+			b.ReportMetric(float64(unsafe.Sizeof(*fd)), "B/fd")
 			if !bytes.Equal(buf[:len(payload)], payload) {
 				b.Fatal("sequential reads returned incorrect data")
 			}
