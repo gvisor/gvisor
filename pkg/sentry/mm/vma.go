@@ -91,11 +91,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 			if mlockLimit == 0 {
 				return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.EPERM
 			}
-			newLockedAS := mm.lockedAS + opts.Length
-			if opts.Unmap {
-				newLockedAS -= mm.mlockedBytesRangeLocked(ar)
-			}
-			if newLockedAS > mlockLimit {
+			if mm.lockedAS+opts.Length > mlockLimit {
 				return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.EAGAIN
 			}
 		}

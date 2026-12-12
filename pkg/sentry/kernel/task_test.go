@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -300,6 +301,40 @@ func TestShmMProtectBoundaryShift(t *testing.T) {
 				t.Fatalf("shmdt after boundary shift: %v", err)
 			}
 		})
+	}
+}
+
+// TestShmRemapMemlockCharge checks the prospective MCL_FUTURE charge.
+func TestShmRemapMemlockCharge(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	s := newShmAttachmentTest(t, page)
+	ctx := s.ctx
+	limits.FromContext(ctx).SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: page, Max: page})
+	if err := s.mm.MLockAll(ctx, mm.MLockAllOpts{Future: true, Mode: memmap.MLockEager}); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := s.mm.MMap(ctx, memmap.MMapOpts{
+		Length:   page,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mm.CopyOut(ctx, addr, []byte{'x'}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.attach(ctx, addr, shm.AttachOpts{Fixed: true, Remap: true}); !linuxerr.Equals(linuxerr.EAGAIN, err) {
+		t.Errorf("shmat(SHM_REMAP) = %v, want EAGAIN", err)
+	}
+	var buf [1]byte
+	if _, err := s.mm.CopyIn(ctx, addr, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 'x' {
+		t.Errorf("old mapping = (%q, %v), want ('x', nil)", buf[0], err)
+	}
+	if got := s.ns.ShmRegistry().FindByID(s.seg.ID()); got != nil {
+		got.DecRef(ctx)
+		t.Error("failed shmat retained the segment")
 	}
 }
 
