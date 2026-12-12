@@ -73,9 +73,11 @@ go_test(
         "//pkg/buffer",
         "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
         "//pkg/tcpip",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/channel",
         "//pkg/tcpip/stack",
+        "//pkg/usermem",
     ],
 )

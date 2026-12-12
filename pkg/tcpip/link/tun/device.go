@@ -318,6 +318,8 @@ func (d *Device) Read() (buffer.Buffer, error) {
 	return frame.data, nil
 }
 
+// ReadToWriter copies up to count bytes of one outbound frame to dst.
+//
 // +checklocksexclude:d.mu
 func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
 	frame, err := d.readFrame(count)
@@ -330,9 +332,10 @@ func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
 		return 0, linuxerr.EINVAL
 	}
 	n, err := frame.data.ReadToWriter(dst, count)
-	if n >= infoSize {
-		frame.tx.Complete(uint64(frame.size))
+	if n < infoSize {
+		return 0, err
 	}
+	frame.tx.Complete(uint64(frame.size))
 	return n, err
 }
 
