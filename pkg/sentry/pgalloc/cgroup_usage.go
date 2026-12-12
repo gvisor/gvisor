@@ -15,6 +15,8 @@
 package pgalloc
 
 import (
+	"fmt"
+
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
@@ -124,12 +126,23 @@ const (
 func (f *MemoryFile) SetPageCacheReclaimability(fr memmap.FileRange, state PageCacheReclaimability) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.memAcct.MutateFullRange(fr, func(s memAcctIterator) bool {
+	s := f.memAcct.FindSegment(fr.Start)
+	for fr.Start < fr.End {
+		if !s.Ok() {
+			panic(fmt.Sprintf("missing memory accounting segment at %v", fr.Start))
+		}
+		s = f.memAcct.Isolate(s, fr)
 		ma := s.ValuePtr()
 		if state == PageCacheReclaimable && !ma.reclaimableCache && !ma.knownCommitted {
 			f.recordChargeLocked(ma.memCgID)
 		}
 		ma.reclaimableCache = bool(state)
-		return true
-	})
+		s = f.memAcct.MergePrev(s)
+		fr.Start = s.End()
+		if fr.Start == fr.End {
+			f.memAcct.MergeNext(s)
+			return
+		}
+		s, _ = s.NextNonEmpty()
+	}
 }
