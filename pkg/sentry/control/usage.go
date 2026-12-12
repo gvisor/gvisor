@@ -123,9 +123,9 @@ type UsageReduceOutput struct{}
 // Reduce requests that the sentry attempt to reduce its memory usage.
 func (u *Usage) Reduce(opts *UsageReduceOpts, out *UsageReduceOutput) error {
 	mf := u.Kernel.MemoryFile()
-	mf.StartReclaim(pgalloc.ReclaimPressure)
+	flight := mf.StartReclaim(pgalloc.ReclaimPressure)
 	if opts.Wait {
-		mf.WaitForEvictions()
+		flight.Wait()
 	}
 	if !opts.DoNotGC {
 		runtime.GC()
