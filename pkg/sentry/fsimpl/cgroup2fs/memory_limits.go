@@ -44,9 +44,14 @@ type memoryEnforcer struct {
 	done    chan struct{}
 }
 
-// +checklocksread:fs.treeMu
+// +checklocks:fs.treeMu
 func (fs *filesystem) setMemoryLimitLocked(m *memory, limit int64) {
-	m.maxBytes.Store(limit)
+	if m.maxBytes.Swap(limit) != limit {
+		m.oomGate.bestExcess = 0
+		m.oomGate.faultScans = 0
+		m.overMax = false
+		fs.memoryGeneration++
+	}
 	fs.updateMemoryEnforcer(m)
 }
 
