@@ -26,16 +26,19 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 type admissionProbe struct {
 	testIOAccountant
-	acquire func(uint32, kernel.BackingIOOperation) error
-	charged []kernel.BackingIOStats
+	acquire  func(uint32, kernel.BackingIOOperation) error
+	complete func(kernel.BackingIOStats)
+	charged  []kernel.BackingIOStats
 }
 
 func (*admissionProbe) ControlsIO(uint32) bool { return true }
@@ -50,6 +53,9 @@ func (p *admissionProbe) AcquireIO(_ context.Context, minor uint32, op kernel.Ba
 	}
 	return func(_ context.Context, stats kernel.BackingIOStats) {
 		p.charged = append(p.charged, stats)
+		if p.complete != nil {
+			p.complete(stats)
+		}
 	}, nil
 }
 
@@ -320,6 +326,117 @@ func TestMaintenanceWritebackChargesDirtyOwner(t *testing.T) {
 			want := kernel.BackingIOStats{WriteBytes: page, Writes: 1}
 			if len(owner.charged) != 1 || owner.charged[0] != want || owner.writeBytes != page {
 				t.Fatalf("maintenance charged %v, accounted %d, want %+v", owner.charged, owner.writeBytes, want)
+			}
+		})
+	}
+}
+
+func TestBackingIORevalidatesOffsetsAndPipeState(t *testing.T) {
+	for _, opts := range []string{"", moptDisableFileHandleSharing} {
+		t.Run(opts, func(t *testing.T) {
+			ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+				Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+				Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: 1, Size: 23,
+			}, opts)
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+			fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_DIRECT})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fd.DecRef(ctx)
+			var mu *sync.Mutex
+			switch impl := fd.Impl().(type) {
+			case *regularFileFD:
+				mu = &impl.mu
+			case *specialFileFD:
+				mu = &impl.mu
+			default:
+				t.Fatalf("unexpected FD %T", impl)
+			}
+			vd := vfsObj.NewAnonVirtualDentry("pipe")
+			defer vd.DecRef(ctx)
+			r, w, err := pipe.NewVFSPipe(false, pipe.DefaultPipeSize).ReaderWriterPair(ctx, vd.Mount(), vd.Dentry(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.DecRef(ctx)
+			defer w.DecRef(ctx)
+			probe := &admissionProbe{}
+			ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: probe})
+			seek := func(off int64, whence int32) int64 {
+				t.Helper()
+				if !mu.TryLock() {
+					t.Fatal("descriptor locked during backing I/O wait")
+				}
+				mu.Unlock()
+				pos, err := fd.Seek(ctx, off, whence)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return pos
+			}
+			push := func(data string) {
+				t.Helper()
+				if n, err := w.Write(ctx, usermem.BytesIOSequence([]byte(data)), vfs.WriteOptions{}); n != int64(len(data)) || err != nil {
+					t.Fatalf("pipe write = (%d, %v)", n, err)
+				}
+			}
+			popBytes := func(want string) {
+				t.Helper()
+				buf := make([]byte, len(want))
+				n, err := r.Read(ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+				if n != int64(len(want)) || err != nil || string(buf) != want {
+					t.Fatalf("pipe read = (%q, %d, %v), want %q", buf, n, err, want)
+				}
+			}
+			for _, splice := range []bool{false, true} {
+				seek(0, linux.SEEK_SET)
+				probe.acquire = func(_ uint32, op kernel.BackingIOOperation) error {
+					seek(17, linux.SEEK_SET)
+					if splice {
+						if op == kernel.BackingRead {
+							push("a")
+						} else {
+							popBytes("b")
+						}
+					}
+					return nil
+				}
+				probe.complete = func(stats kernel.BackingIOStats) {
+					pos := seek(0, linux.SEEK_CUR)
+					if want := 17 + int64(stats.ReadBytes+stats.WriteBytes); pos != want {
+						t.Fatalf("offset during completion = %d, want %d", pos, want)
+					}
+					if splice && stats.ReadBytes != 0 {
+						popBytes("axxxxxx")
+					}
+					if splice && stats.WriteBytes != 0 {
+						if n, err := r.Read(ctx, usermem.BytesIOSequence(make([]byte, 1)), vfs.ReadOptions{}); n != 0 || err != linuxerr.ErrWouldBlock {
+							t.Fatalf("pipe after splice = (%d, %v), want empty", n, err)
+						}
+					}
+				}
+				var n int64
+				if splice {
+					n, err = w.Impl().(*pipe.VFSPipeFD).SpliceFromNonPipe(ctx, fd, -1, 8)
+				} else {
+					n, err = fd.Read(ctx, usermem.BytesIOSequence(make([]byte, 8)), vfs.ReadOptions{})
+				}
+				if n != 6 || err != nil {
+					t.Fatalf("read after seek = (%d, %v), want (6, nil)", n, err)
+				}
+				if splice {
+					push("bcd")
+					n, err = r.Impl().(*pipe.VFSPipeFD).SpliceToNonPipe(ctx, fd, -1, 3)
+				} else {
+					n, err = fd.Write(ctx, usermem.BytesIOSequence([]byte("cd")), vfs.WriteOptions{})
+				}
+				if n != 2 || err != nil || seek(0, linux.SEEK_CUR) != 19 {
+					t.Fatalf("write after seek = (%d, %v), want (2, nil) at offset 19", n, err)
+				}
+			}
+			if probe.readBytes != 12 || probe.writeBytes != 4 || len(probe.charged) != 4 {
+				t.Fatalf("unexpected service: %+v", probe.charged)
 			}
 		})
 	}

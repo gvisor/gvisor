@@ -52,6 +52,7 @@ go_library(
         "//pkg/sentry/arch",
         "//pkg/sentry/fsutil",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/memmap",
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/sync/locking",

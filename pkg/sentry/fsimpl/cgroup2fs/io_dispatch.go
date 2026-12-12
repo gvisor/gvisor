@@ -260,13 +260,14 @@ func (ic *ioController) ChargeIO(minor uint32, transfer kernel.BackingIOStats) {
 }
 
 // +stateify savable
-type userCopyRead struct {
+type copyIOService struct {
 	group *ioController
 	minor uint32
+	op    kernel.BackingIOOperation
 }
 
-func (r *userCopyRead) TaskWork(t *kernel.Task) {
-	release, err := r.group.AcquireIO(t, r.minor, kernel.BackingRead)
+func (r *copyIOService) TaskWork(t *kernel.Task) {
+	release, err := r.group.AcquireIO(t, r.minor, r.op)
 	if err == nil {
 		release(t, kernel.BackingIOStats{})
 	}
@@ -274,14 +275,21 @@ func (r *userCopyRead) TaskWork(t *kernel.Task) {
 
 // AcquireIO runs only after the caller has dropped inode and memory locks.
 func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.BackingIOOperation) (kernel.BackingIOCompletion, error) {
-	if op == kernel.BackingRead && ctx.Value(memmap.UserCopyIOKey{}) != nil {
+	if copyIO := ctx.Value(memmap.UserCopyIOKey{}); copyIO != nil {
 		return func(ctx context.Context, transfer kernel.BackingIOStats) {
-			if transfer.ReadBytes == 0 {
+			if transfer.ReadBytes == 0 && transfer.WriteBytes == 0 {
 				return
 			}
 			ic.ChargeIO(minor, transfer)
 			if t := kernel.TaskFromContext(ctx); t != nil {
-				t.RegisterWork(&userCopyRead{group: ic, minor: minor})
+				register := func() {
+					t.RegisterWork(&copyIOService{group: ic, minor: minor, op: op})
+				}
+				if once, ok := copyIO.(*sync.Once); ok {
+					once.Do(register)
+				} else {
+					register()
+				}
 			}
 		}, nil
 	}

@@ -117,6 +117,12 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	return withRegularFileIO(ctx, func(ctx context.Context, cursor *writebackCursor) (int64, error) {
+		return fd.preadOnce(ctx, dst, offset, opts, cursor)
+	})
+}
+
+func (fd *regularFileFD) preadOnce(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions, cursor *writebackCursor) (int64, error) {
 	start := fsmetric.StartReadWait()
 	d := fd.dentry()
 	defer func() {
@@ -148,19 +154,14 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 
 	direct := fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0
 	if direct {
-		var cursor writebackCursor
-		if err := memmap.WithBackingIO(ctx, func(ctx context.Context) error {
-			return d.writeback(ctx, offset, dst.NumBytes(), &cursor)
-		}); err != nil {
+		if err := d.writeback(ctx, offset, dst.NumBytes(), cursor); err != nil {
 			return 0, err
 		}
 	}
-	n, err := readWithAdmission(ctx, func(ctx context.Context) (int64, error) {
-		rw := getDentryReadWriter(ctx, d, offset)
-		defer putDentryReadWriter(rw)
-		rw.direct = direct
-		return dst.CopyOutFrom(ctx, rw)
-	})
+	rw := getDentryReadWriter(ctx, d, offset)
+	rw.direct = direct
+	n, err := dst.CopyOutFrom(ctx, rw)
+	putDentryReadWriter(rw)
 	if d.inode.fs.opts.interop != InteropModeShared {
 		d.touchAtime(fd.vfsfd.Mount())
 	}
@@ -169,25 +170,20 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	fd.mu.Lock()
-	n, err := fd.PRead(ctx, dst, fd.off, opts)
-	fd.off += n
-	fd.mu.Unlock()
-	return n, err
+	return withRegularFileIO(ctx, func(ctx context.Context, cursor *writebackCursor) (int64, error) {
+		fd.mu.Lock()
+		defer fd.mu.Unlock()
+		n, err := fd.preadOnce(ctx, dst, fd.off, opts, cursor)
+		fd.off += n
+		return n, err
+	})
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
 func (fd *regularFileFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
-	n, _, err := fd.pwrite(ctx, src, offset, opts)
-	return n, err
-}
-
-// pwrite returns the number of bytes written, final offset, error. The final
-// offset should be ignored by PWrite.
-func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
-	var cursor writebackCursor
-	return writeWithAdmission(ctx, offset, func(ctx context.Context) (int64, int64, error) {
-		return fd.pwriteOnce(ctx, src, offset, opts, &cursor)
+	return withRegularFileIO(ctx, func(ctx context.Context, cursor *writebackCursor) (int64, error) {
+		n, _, err := fd.pwriteOnce(ctx, src, offset, opts, cursor)
+		return n, err
 	})
 }
 
@@ -316,11 +312,15 @@ func (d *dentry) invalidateWrittenPages(mr memmap.MappableRange) {
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *regularFileFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
-	fd.mu.Lock()
-	n, off, err := fd.pwrite(ctx, src, fd.off, opts)
-	fd.off = off
-	fd.mu.Unlock()
-	return n, err
+	return withRegularFileIO(ctx, func(ctx context.Context, cursor *writebackCursor) (int64, error) {
+		fd.mu.Lock()
+		defer fd.mu.Unlock()
+		n, off, err := fd.pwriteOnce(ctx, src, fd.off, opts, cursor)
+		if n != 0 {
+			fd.off = off
+		}
+		return n, err
+	})
 }
 
 type dentryReadWriter struct {
@@ -599,10 +599,15 @@ exitLoop:
 }
 
 type writebackCursor struct {
-	next uint64
+	inode *inode
+	start uint64
+	next  uint64
 }
 
 func (c *writebackCursor) syncLocked(ctx context.Context, i *inode, mr memmap.MappableRange) error {
+	if c.inode != i || c.start != mr.Start {
+		*c = writebackCursor{inode: i, start: mr.Start}
+	}
 	mr.Start = max(mr.Start, c.next)
 	if mr.Start >= mr.End {
 		return nil

@@ -423,7 +423,7 @@ func TestUserCopyFaultDefersReadService(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
 		group := &ioController{scheduler: &ioScheduler{}}
-		group.scheduler.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 1}})
+		group.scheduler.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 1, wbps: 1}})
 		busy, err := group.AcquireIO(ctx, 7, kernel.BackingRead)
 		if err != nil {
 			t.Fatal(err)
@@ -435,6 +435,11 @@ func TestUserCopyFaultDefersReadService(t *testing.T) {
 			t.Fatalf("fault waited for a busy device: %v", err)
 		}
 		complete(fault, kernel.BackingIOStats{Reads: 1, ReadBytes: 4096})
+		write, err := group.AcquireIO(fault, 7, kernel.BackingWrite)
+		if err != nil {
+			t.Fatalf("locked copy waited for a busy device: %v", err)
+		}
+		write(fault, kernel.BackingIOStats{Writes: 1, WriteBytes: 8192})
 		busy(ctx, kernel.BackingIOStats{})
 		if time.Since(start) != 0 {
 			t.Fatal("fault paid service under the caller's lock")
@@ -446,6 +451,14 @@ func TestUserCopyFaultDefersReadService(t *testing.T) {
 		next(ctx, kernel.BackingIOStats{})
 		if got := time.Since(start); got != 4096*time.Second {
 			t.Fatalf("read after fault waited %v, want 4096s", got)
+		}
+		next, err = group.AcquireIO(ctx, 7, kernel.BackingWrite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next(ctx, kernel.BackingIOStats{})
+		if got := time.Since(start); got != 8192*time.Second {
+			t.Fatalf("write after locked copy waited until %v, want 8192s", got)
 		}
 	})
 }

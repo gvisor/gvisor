@@ -56,6 +56,19 @@ func WithBackingIO(ctx context.Context, attempt func(context.Context) error) err
 	return err
 }
 
+func WithBackingIOTransfer(ctx context.Context, attempt func(context.Context) (int64, error)) (int64, error) {
+	var n int64
+	err := WithBackingIO(ctx, func(ctx context.Context) error {
+		var err error
+		n, err = attempt(ctx)
+		if _, wait := err.(BackingIOWait); wait && n != 0 {
+			return nil
+		}
+		return err
+	})
+	return n, err
+}
+
 // RetryBackingIO restarts a fault or copy after the caller has released
 // its locks. Only the outermost operation may wait for admission.
 func RetryBackingIO(ctx context.Context, wait BackingIOWait, attempt func(context.Context) error) error {

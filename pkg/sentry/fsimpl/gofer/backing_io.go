@@ -28,6 +28,7 @@ type backingIO struct {
 	minor   uint32
 	op      kernel.BackingIOOperation
 	stats   kernel.BackingIOStats
+	cursor  writebackCursor
 }
 
 // maintenanceIO marks background eviction and supervisor save/restore. They
@@ -95,32 +96,16 @@ func (h *handle) finishBackingWrite(account kernel.TaskIOAccounting, grant *back
 	}
 }
 
-func readWithAdmission(ctx context.Context, attempt func(context.Context) (int64, error)) (int64, error) {
-	var n int64
-	err := memmap.WithBackingIO(ctx, func(ctx context.Context) error {
-		var err error
-		n, err = attempt(ctx)
-		if _, wait := err.(memmap.BackingIOWait); wait && n != 0 {
-			return nil
+func withRegularFileIO(ctx context.Context, attempt func(context.Context, *writebackCursor) (int64, error)) (int64, error) {
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		var cursor writebackCursor
+		if grant, _ := ctx.Value(backingIOKey{}).(*backingIO); grant != nil {
+			cursor = grant.cursor
 		}
-		return err
-	})
-	return n, err
-}
-
-func writeWithAdmission(ctx context.Context, offset int64, attempt func(context.Context) (int64, int64, error)) (int64, int64, error) {
-	var n int64
-	end := offset
-	err := memmap.WithBackingIO(ctx, func(ctx context.Context) error {
-		var err error
-		n, end, err = attempt(ctx)
-		if _, wait := err.(memmap.BackingIOWait); wait && n != 0 {
-			return nil
+		n, err := attempt(ctx, &cursor)
+		if wait, ok := err.(*backingIO); ok {
+			wait.cursor = cursor
 		}
-		return err
+		return n, err
 	})
-	if n == 0 {
-		end = offset
-	}
-	return n, end, err
 }
