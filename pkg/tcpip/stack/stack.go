@@ -1486,6 +1486,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	info.RxDropped = info.Stats.DisabledRx.Packets.Value() + nic.stats.rxUnclaimed.Value()
 	info.TxDropped = info.Stats.TxPacketsDroppedNoBufferSpace.Value()
 	nic.stats.packetStatsMu.Unlock()
+	info.RxDropped += nic.driverRxDropped()
 
 	for proto := range s.networkProtocols {
 		if forwarding, ok := forwardingValue(nic.forwarding, proto, id, "forwarding"); ok {

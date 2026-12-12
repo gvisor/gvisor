@@ -984,6 +984,20 @@ func AdmitInboundPackets(d NetworkDispatcher, pkts PacketBufferList) bool {
 	}
 }
 
+func (n *nic) driverRxDropped() uint64 {
+	ep := n.NetworkLinkEndpoint
+	for {
+		if driver, ok := ep.(interface{ DriverRxDropped() uint64 }); ok {
+			return driver.DriverRxDropped()
+		}
+		wrapper, ok := ep.(interface{ Child() LinkEndpoint })
+		if !ok {
+			return 0
+		}
+		ep = wrapper.Child()
+	}
+}
+
 func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool) {
 	packets := uint64(1) + uint64(pkt.groMergedPackets)
 	size := uint64(pkt.Data().Size()) + uint64(pkt.groStrippedBytes)

@@ -498,6 +498,39 @@ func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto 
 	c.ch1.InjectInbound(proto, pkt)
 }
 
+type rxDropEndpoint struct {
+	*channel.Endpoint
+	drops tcpip.StatCounter
+}
+
+// DriverRxDropped returns the number of frames rejected before injection.
+func (e *rxDropEndpoint) DriverRxDropped() uint64 {
+	return e.drops.Value()
+}
+
+func TestNICInfoIncludesDriverRxDrops(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	ep := &rxDropEndpoint{Endpoint: channel.New(0, 1500, dispatchPort1Addr)}
+	if err := s.CreateNIC(1, ethernet.New(ep)); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	ep.drops.Increment()
+	before := s.NICInfo()[1]
+	if before.RxDropped != 1 || before.RxPackets != 0 || before.RxBytes != 0 {
+		t.Errorf("driver rejection = %d drops/%d packets/%d bytes, want 1/0/0", before.RxDropped, before.RxPackets, before.RxBytes)
+	}
+	if err := s.DisableNIC(1); err != nil {
+		t.Fatalf("DisableNIC: %v", err)
+	}
+	pkt := makeEthernetFrame(dispatchRemoteAddr, dispatchPort1Addr, header.IPv4ProtocolNumber, nil)
+	defer pkt.DecRef()
+	ep.InjectInbound(header.IPv4ProtocolNumber, pkt)
+	if got := s.NICInfo()[1]; got.RxDropped != 2 || got.Stats.DisabledRx.Packets.Value() != 1 {
+		t.Errorf("RX drops = %d total/%d disabled, want 2/1", got.RxDropped, got.Stats.DisabledRx.Packets.Value())
+	}
+}
+
 func TestVethCarrierOffDropsOnlyAtSender(t *testing.T) {
 	s := stack.New(stack.Options{})
 	defer s.Destroy()
