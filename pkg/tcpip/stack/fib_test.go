@@ -578,7 +578,8 @@ func TestOutputDNATMatchesPacketPolicy(t *testing.T) {
 				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
 			})
 			defer s.Destroy()
-			if err := s.CreateNIC(fibEth0, channel.New(4, 1500, "")); err != nil {
+			eth0 := channel.New(4, 1500, "")
+			if err := s.CreateNIC(fibEth0, eth0); err != nil {
 				t.Fatalf("CreateNIC: %v", err)
 			}
 			if err := s.AddProtocolAddress(fibEth0, tcpip.ProtocolAddress{Protocol: tc.proto, AddressWithPrefix: tcpip.FullPrefix(tc.src)}, stack.AddressProperties{}); err != nil {
@@ -627,8 +628,24 @@ func TestOutputDNATMatchesPacketPolicy(t *testing.T) {
 				t.Fatalf("SetBindToDevice(eth0): %v", err)
 			}
 			_, err = ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: &dst})
-			if _, ok := err.(*tcpip.ErrNetworkUnreachable); !ok {
-				t.Fatalf("Write bound to eth0 after DNAT = %v, want network unreachable", err)
+			if tc.proto == ipv4.ProtocolNumber {
+				if err != nil {
+					t.Fatalf("Write bound to eth0 after IPv4 DNAT: %v", err)
+				}
+				pkt := eth0.Read()
+				if pkt == nil {
+					t.Fatal("no on-link packet on eth0 after IPv4 DNAT")
+				}
+				defer pkt.DecRef()
+				if got := pkt.Network().DestinationAddress(); got != tc.backend {
+					t.Fatalf("packet on eth0 sent to %s, want %s", got, tc.backend)
+				}
+			} else if _, ok := err.(*tcpip.ErrNetworkUnreachable); !ok {
+				t.Fatalf("Write bound to eth0 after IPv6 DNAT = %v, want network unreachable", err)
+			}
+			if pkt := wg0.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Fatal("bound DNAT packet escaped on wg0")
 			}
 			if err := ep.SocketOptions().SetBindToDevice(0); err != nil {
 				t.Fatalf("SetBindToDevice(0): %v", err)
