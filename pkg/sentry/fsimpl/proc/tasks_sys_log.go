@@ -159,18 +159,10 @@ func (f *logSysctl) Write(ctx context.Context, _ *vfs.FileDescription, src userm
 	if len(data) == 0 {
 		return 0, nil
 	}
-	text := string(data)
 	log := f.kernel.KernelLog()
-	switch f.setting {
-	case logDmesgRestrict:
-		v, err := strconv.ParseInt(strings.TrimSpace(text), 10, 32)
-		if err != nil || v < 0 || v > 1 {
-			return 0, linuxerr.EINVAL
-		}
-		log.SetDmesgRestrict(v == 1)
-	case logPrintkDevkmsg:
+	if f.setting == logPrintkDevkmsg {
 		var mode kernel.DevkmsgMode
-		switch strings.TrimSuffix(text, "\n") {
+		switch strings.TrimSuffix(string(data), "\n") {
 		case "off":
 			mode = kernel.DevkmsgOff
 		case "on":
@@ -181,20 +173,50 @@ func (f *logSysctl) Write(ctx context.Context, _ *vfs.FileDescription, src userm
 			return 0, linuxerr.EINVAL
 		}
 		log.SetDevkmsgMode(mode)
-	case logPrintk:
-		var levels [4]int32
-		fields := strings.Fields(text)
-		if len(fields) == 0 || len(fields) > len(levels) {
-			return 0, linuxerr.EINVAL
+		return src.NumBytes(), nil
+	}
+
+	const spaces = " \t\n\r\v\f"
+	data = bytes.TrimLeft(data, spaces)
+	if len(data) == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	for i := 0; i < 4 && len(data) != 0; i++ {
+		end := bytes.IndexAny(data, " \t\n")
+		if end < 0 {
+			end = len(data)
 		}
-		for i, field := range fields {
-			v, err := strconv.ParseInt(field, 10, 32)
-			if err != nil {
+		v, err := parseLogInt(data[:end])
+		if err != nil {
+			return 0, err
+		}
+		data = bytes.TrimLeft(data[end:], spaces)
+		if f.setting == logDmesgRestrict {
+			if v < 0 || v > 1 {
 				return 0, linuxerr.EINVAL
 			}
-			levels[i] = int32(v)
+			log.SetDmesgRestrict(v == 1)
+			break
 		}
-		log.SetPrintkLevels(levels[:len(fields)])
+		log.SetPrintkLevel(i, v)
 	}
-	return src.NumBytes(), nil
+	return src.NumBytes() - int64(len(data)), nil
+}
+
+func parseLogInt(field []byte) (int32, error) {
+	digits := bytes.TrimPrefix(field, []byte("-"))
+	if len(field) > 20 || len(digits) == 0 || digits[0] < '0' || digits[0] > '9' || bytes.IndexByte(digits, '_') >= 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if len(digits) > 1 && digits[0] == '0' {
+		switch digits[1] {
+		case 'b', 'B', 'o', 'O':
+			return 0, linuxerr.EINVAL
+		}
+	}
+	v, err := strconv.ParseInt(string(field), 0, 32)
+	if err != nil {
+		return 0, linuxerr.EINVAL
+	}
+	return int32(v), nil
 }

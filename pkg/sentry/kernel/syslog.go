@@ -249,6 +249,12 @@ func (l *KernelLog) SetPrintkLevels(levels []int32) {
 	copy(l.levels[:], levels)
 }
 
+func (l *KernelLog) SetPrintkLevel(index int, level int32) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.levels[index] = level
+}
+
 // SetConsoleLevel sets the current console level to a requested level of 1..8,
 // subject to the configured minimum.
 func (l *KernelLog) SetConsoleLevel(level int32) bool {
