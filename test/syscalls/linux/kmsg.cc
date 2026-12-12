@@ -54,6 +54,10 @@ constexpr int kClear = 5;
 constexpr int kSizeUnread = 9;
 constexpr int kSizeBuffer = 10;
 constexpr off_t kMaxOffset = std::numeric_limits<off_t>::max();
+constexpr int kRwfAppend = 0x10;
+constexpr int kRwfNoAppend = 0x20;
+constexpr int kRwfDontCache = 0x80;
+constexpr int kRwfNoSignal = 0x100;
 
 PosixErrorOr<std::string> ReadMarker(int fd, const std::string& marker) {
   for (int i = 0; i < 1024; ++i) {
@@ -241,6 +245,34 @@ TEST_F(KmsgTest, DeviceVectorFlagsProtectRecordsAndCursors) {
               SyscallFailsWithErrno(EAGAIN));
 }
 
+TEST_F(KmsgTest, IteratorFlagsRespectLogHandlerCapabilities) {
+  const FileDescriptor printk =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kPrintk, O_RDWR));
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  char text[] = "7\n";
+  struct iovec src = {text, 2};
+  for (int fd : {writer_.get(), printk.get()}) {
+    EXPECT_THAT(syscall(SYS_pwritev2, fd, &src, 1, 37, 0, kRwfDontCache),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(syscall(SYS_pwritev2, fd, &src, 1, 37, 0,
+                        kRwfDontCache | kRwfAppend | kRwfNoAppend),
+                SyscallFailsWithErrno(EINVAL));
+    ASSERT_THAT(syscall(SYS_pwritev2, fd, &src, 1, 37, 0, kRwfNoSignal),
+                SyscallSucceedsWithValue(2));
+  }
+  char buf[4096];
+  struct iovec dst = {buf, sizeof(buf)};
+  EXPECT_THAT(syscall(SYS_preadv2, printk.get(), &dst, 1, 0, 0, kRwfNoSignal),
+              SyscallSucceedsWithValue(::testing::Gt(0)));
+  EXPECT_THAT(syscall(SYS_preadv2, reader_.get(), &dst, 1, 0, 0, kRwfNoSignal),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  const ssize_t n = read(reader_.get(), buf, sizeof(buf));
+  ASSERT_GT(n, 0);
+  EXPECT_THAT(std::string(buf, n), ::testing::EndsWith(";7\n"));
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
 TEST_F(KmsgTest, EscapedRecordFitsTheLinuxReadBuffer) {
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   const std::string payload =
@@ -313,6 +345,8 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
   EXPECT_THAT(syscall(SYS_preadv2, stream.get(), &dst, 1, 37, 0, RWF_NOWAIT),
               SyscallFailsWithErrno(EOPNOTSUPP));
   EXPECT_THAT(syscall(SYS_preadv2, stream.get(), &dst, 1, -1L, 0, RWF_SYNC),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(syscall(SYS_preadv2, stream.get(), &dst, 1, 37, 0, kRwfNoSignal),
               SyscallFailsWithErrno(EOPNOTSUPP));
   EXPECT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),
               SyscallSucceedsWithValue(unread));

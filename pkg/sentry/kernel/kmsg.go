@@ -39,7 +39,7 @@ func CheckLogIterFlags(flags uint32) error {
 	if flags&linux.RWF_APPEND != 0 && flags&linux.RWF_NOAPPEND != 0 {
 		return linuxerr.EINVAL
 	}
-	if flags&(linux.RWF_NOWAIT|linux.RWF_ATOMIC) != 0 {
+	if flags&(linux.RWF_NOWAIT|linux.RWF_ATOMIC|linux.RWF_DONTCACHE) != 0 {
 		return linuxerr.EOPNOTSUPP
 	}
 	return nil
