@@ -654,9 +654,19 @@ PosixErrorOr<FileDescriptor> GetPinnedProgram(const std::string& path,
   return FileDescriptor(fd);
 }
 
+// BpfObjPathFdAttr has the layout of union bpf_attr for the BPF_OBJ_PIN and
+// BPF_OBJ_GET commands through path_fd. The CI image ships linux/bpf.h
+// without path_fd, so the test cannot name that member of the system union.
+struct BpfObjPathFdAttr {
+  uint64_t pathname;
+  uint32_t bpf_fd;
+  uint32_t file_flags;
+  int32_t path_fd;
+};
+
 int PinProgramAt(int prog_fd, int path_fd, const std::string& path,
                  uint32_t flags) {
-  union bpf_attr attr = {};
+  BpfObjPathFdAttr attr = {};
   attr.pathname = reinterpret_cast<uint64_t>(path.c_str());
   attr.bpf_fd = prog_fd;
   attr.file_flags = flags;
@@ -667,7 +677,7 @@ int PinProgramAt(int prog_fd, int path_fd, const std::string& path,
 PosixErrorOr<FileDescriptor> GetPinnedProgramAt(int path_fd,
                                                 const std::string& path,
                                                 uint32_t flags) {
-  union bpf_attr attr = {};
+  BpfObjPathFdAttr attr = {};
   attr.pathname = reinterpret_cast<uint64_t>(path.c_str());
   attr.file_flags = flags;
   attr.path_fd = path_fd;
@@ -689,6 +699,9 @@ PosixErrorOr<FileDescriptor> GetPinnedProgramAt(int path_fd,
 #ifndef FSCONFIG_SET_FLAG
 #define FSCONFIG_SET_FLAG 0x0
 #define FSCONFIG_CMD_CREATE 0x6
+#endif
+#ifndef BPF_F_PATH_FD
+#define BPF_F_PATH_FD (1U << 14)
 #endif
 #ifndef MOVE_MOUNT_F_EMPTY_PATH
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
