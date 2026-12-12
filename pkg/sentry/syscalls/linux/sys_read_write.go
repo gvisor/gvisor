@@ -64,25 +64,7 @@ func Read(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 
 // Readv implements Linux syscall readv(2).
 func Readv(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
-	fd := args[0].Int()
-	addr := args[1].Pointer()
-	iovcnt := int(args[2].Int())
-
-	file := t.GetFile(fd)
-	if file == nil {
-		return 0, nil, linuxerr.EBADF
-	}
-	defer file.DecRef(t)
-
-	// Get the destination of the read.
-	dst, err := t.IovecsIOSequence(addr, iovcnt, usermem.IOOpts{})
-	if err != nil {
-		return 0, nil, err
-	}
-
-	n, err := read(t, file, dst, vfs.ReadOptions{})
-	t.IOUsage().AccountReadSyscall(n)
-	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "readv", file)
+	return readv(t, args, -1, vfs.ReadOptions{}, "readv")
 }
 
 func read(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
@@ -165,31 +147,11 @@ func Pread64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 
 // Preadv implements Linux syscall preadv(2).
 func Preadv(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
-	fd := args[0].Int()
-	addr := args[1].Pointer()
-	iovcnt := int(args[2].Int())
 	offset := args[3].Int64()
-
-	file := t.GetFile(fd)
-	if file == nil {
-		return 0, nil, linuxerr.EBADF
-	}
-	defer file.DecRef(t)
-
-	// Check that the offset is legitimate.
 	if offset < 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
-
-	// Get the destination of the read.
-	dst, err := t.IovecsIOSequence(addr, iovcnt, usermem.IOOpts{})
-	if err != nil {
-		return 0, nil, err
-	}
-
-	n, err := pread(t, file, dst, offset, vfs.ReadOptions{})
-	t.IOUsage().AccountReadSyscall(n)
-	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "preadv", file)
+	return readv(t, args, offset, vfs.ReadOptions{}, "preadv")
 }
 
 // Preadv2 implements Linux syscall preadv2(2).
@@ -200,40 +162,39 @@ func Preadv2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	// (https://elixir.bootlin.com/linux/v5.5/source/fs/read_write.c#L1142)
 	// splits the offset argument into a high/low value for compatibility with
 	// 32-bit architectures. The flags argument is the 6th argument (index 5).
-	fd := args[0].Int()
-	addr := args[1].Pointer()
-	iovcnt := int(args[2].Int())
 	offset := args[3].Int64()
-	flags := args[5].Int()
+	if offset < -1 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	return readv(t, args, offset, vfs.ReadOptions{Flags: uint32(args[5].Int())}, "preadv2")
+}
 
-	file := t.GetFile(fd)
+func readv(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.ReadOptions, op string) (uintptr, *kernel.SyscallControl, error) {
+	file := t.GetFile(args[0].Int())
 	if file == nil {
 		return 0, nil, linuxerr.EBADF
 	}
 	defer file.DecRef(t)
-
-	// Check that the offset is legitimate.
-	if offset < -1 {
-		return 0, nil, linuxerr.EINVAL
+	if offset != -1 && file.Options().DenyPRead {
+		return 0, nil, linuxerr.ESPIPE
 	}
-
-	// Get the destination of the read.
-	dst, err := t.IovecsIOSequence(addr, iovcnt, usermem.IOOpts{})
+	if !file.IsReadable() {
+		return 0, nil, linuxerr.EBADF
+	}
+	dst, err := t.IovecsIOSequence(args[1].Pointer(), int(args[2].Int()), usermem.IOOpts{})
 	if err != nil {
 		return 0, nil, err
 	}
-
-	opts := vfs.ReadOptions{
-		Flags: uint32(flags),
-	}
 	var n int64
-	if offset == -1 {
-		n, err = read(t, file, dst, opts)
-	} else {
-		n, err = pread(t, file, dst, offset, opts)
+	if dst.NumBytes() != 0 {
+		if offset == -1 {
+			n, err = read(t, file, dst, opts)
+		} else {
+			n, err = pread(t, file, dst, offset, opts)
+		}
 	}
 	t.IOUsage().AccountReadSyscall(n)
-	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "preadv2", file)
+	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, op, file)
 }
 
 func pread(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
@@ -308,25 +269,7 @@ func Write(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 
 // Writev implements Linux syscall writev(2).
 func Writev(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
-	fd := args[0].Int()
-	addr := args[1].Pointer()
-	iovcnt := int(args[2].Int())
-
-	file := t.GetFile(fd)
-	if file == nil {
-		return 0, nil, linuxerr.EBADF
-	}
-	defer file.DecRef(t)
-
-	// Get the source of the write.
-	src, err := t.IovecsIOSequence(addr, iovcnt, usermem.IOOpts{})
-	if err != nil {
-		return 0, nil, err
-	}
-
-	n, err := write(t, file, src, vfs.WriteOptions{})
-	t.IOUsage().AccountWriteSyscall(n)
-	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "writev", file)
+	return writev(t, args, -1, vfs.WriteOptions{}, "writev")
 }
 
 func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
@@ -408,31 +351,11 @@ func Pwrite64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 
 // Pwritev implements Linux syscall pwritev(2).
 func Pwritev(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
-	fd := args[0].Int()
-	addr := args[1].Pointer()
-	iovcnt := int(args[2].Int())
 	offset := args[3].Int64()
-
-	file := t.GetFile(fd)
-	if file == nil {
-		return 0, nil, linuxerr.EBADF
-	}
-	defer file.DecRef(t)
-
-	// Check that the offset is legitimate.
 	if offset < 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
-
-	// Get the source of the write.
-	src, err := t.IovecsIOSequence(addr, iovcnt, usermem.IOOpts{})
-	if err != nil {
-		return 0, nil, err
-	}
-
-	n, err := pwrite(t, file, src, offset, vfs.WriteOptions{})
-	t.IOUsage().AccountReadSyscall(n)
-	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "pwritev", file)
+	return writev(t, args, offset, vfs.WriteOptions{}, "pwritev")
 }
 
 // Pwritev2 implements Linux syscall pwritev2(2).
@@ -443,40 +366,39 @@ func Pwritev2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	// (https://elixir.bootlin.com/linux/v5.5/source/fs/read_write.c#L1162)
 	// splits the offset argument into a high/low value for compatibility with
 	// 32-bit architectures. The flags argument is the 6th argument (index 5).
-	fd := args[0].Int()
-	addr := args[1].Pointer()
-	iovcnt := int(args[2].Int())
 	offset := args[3].Int64()
-	flags := args[5].Int()
+	if offset < -1 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	return writev(t, args, offset, vfs.WriteOptions{Flags: uint32(args[5].Int())}, "pwritev2")
+}
 
-	file := t.GetFile(fd)
+func writev(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.WriteOptions, op string) (uintptr, *kernel.SyscallControl, error) {
+	file := t.GetFile(args[0].Int())
 	if file == nil {
 		return 0, nil, linuxerr.EBADF
 	}
 	defer file.DecRef(t)
-
-	// Check that the offset is legitimate.
-	if offset < -1 {
-		return 0, nil, linuxerr.EINVAL
+	if offset != -1 && file.Options().DenyPWrite {
+		return 0, nil, linuxerr.ESPIPE
 	}
-
-	// Get the source of the write.
-	src, err := t.IovecsIOSequence(addr, iovcnt, usermem.IOOpts{})
+	if !file.IsWritable() {
+		return 0, nil, linuxerr.EBADF
+	}
+	src, err := t.IovecsIOSequence(args[1].Pointer(), int(args[2].Int()), usermem.IOOpts{})
 	if err != nil {
 		return 0, nil, err
 	}
-
-	opts := vfs.WriteOptions{
-		Flags: uint32(flags),
-	}
 	var n int64
-	if offset == -1 {
-		n, err = write(t, file, src, opts)
-	} else {
-		n, err = pwrite(t, file, src, offset, opts)
+	if src.NumBytes() != 0 {
+		if offset == -1 {
+			n, err = write(t, file, src, opts)
+		} else {
+			n, err = pwrite(t, file, src, offset, opts)
+		}
 	}
 	t.IOUsage().AccountWriteSyscall(n)
-	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "pwritev2", file)
+	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, op, file)
 }
 
 func pwrite(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
