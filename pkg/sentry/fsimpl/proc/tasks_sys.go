@@ -17,8 +17,10 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -890,18 +892,27 @@ var _ vfs.WritableDynamicBytesSource = (*vmInt32File)(nil)
 // Write implements vfs.WritableDynamicBytesSource.Write.
 func (f *vmInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	count := src.NumBytes()
-	if count == 0 || offset != 0 {
-		return count, nil
+	if count == 0 {
+		return 0, nil
 	}
 
 	buf := make([]byte, min(count, int64(hostarch.PageSize)-1))
 	if _, err := src.CopyIn(ctx, buf); err != nil {
-		return 0, err
+		return 0, linuxerr.EFAULT
 	}
-	const whitespace = " \t\n\v\f\r"
-	token := bytes.TrimLeft(buf, whitespace)
+	if remaining := count - int64(len(buf)); remaining > 0 {
+		tail := src.DropFirst(len(buf))
+		if n, err := io.Copy(io.Discard, tail.Reader(ctx)); err != nil || n != remaining {
+			return 0, linuxerr.EFAULT
+		}
+	}
+	if offset != 0 {
+		return count, nil
+	}
+
+	token := skipSysctlSpaces(buf)
 	if i := bytes.IndexAny(token, " \t\n"); i >= 0 {
-		count -= int64(len(bytes.TrimLeft(token[i:], whitespace)))
+		count -= int64(len(skipSysctlSpaces(token[i:])))
 		token = token[:i]
 	}
 	val, err := f.parseValue(token)
@@ -910,6 +921,14 @@ func (f *vmInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src use
 	}
 	f.val.Store(val)
 	return count, nil
+}
+
+func skipSysctlSpaces(buf []byte) []byte {
+	const whitespace = " \t\n\v\f\r\xa0"
+	for len(buf) != 0 && strings.IndexByte(whitespace, buf[0]) >= 0 {
+		buf = buf[1:]
+	}
+	return buf
 }
 
 func (f *vmInt32File) parseValue(token []byte) (int32, error) {

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -951,6 +952,34 @@ func TestSysVMEmptyWrite(t *testing.T) {
 	}
 }
 
+// TestSysVMWriteFault checks that unreadable bytes prevent the entire write at any offset.
+func TestSysVMWriteFault(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openVMSysctl(t, s, "overcommit_memory")
+	defer fd.DecRef(s.Ctx)
+
+	pageSize := os.Getpagesize()
+	buf := bytes.Repeat([]byte(" "), 2*pageSize)
+	buf[0], buf[pageSize-1] = '1', '2'
+	src := usermem.BytesIOSequence(buf)
+	if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != int64(len(buf)) || err != nil {
+		t.Fatalf("two-page PWrite = (%d, %v), want (%d, nil)", n, err, len(buf))
+	}
+
+	buf[0] = '2'
+	src.IO = &usermem.BytesIO{Bytes: buf[:pageSize]}
+	if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("PWrite with unreadable second page = (%d, %v), want (0, EFAULT)", n, err)
+	}
+	if n, err := fd.PWrite(s.Ctx, src.DropFirst(pageSize), 1, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("unreadable PWrite at offset 1 = (%d, %v), want (0, EFAULT)", n, err)
+	}
+	if got, err := s.ReadToEnd(fd); err != nil || got != "1\n" {
+		t.Errorf("read after write faults = (%q, %v), want (1\\n, nil)", got, err)
+	}
+}
+
 // TestSysVMNumericWrites checks the first value and subsequent writes on the same descriptor.
 func TestSysVMNumericWrites(t *testing.T) {
 	s := setup(t)
@@ -966,6 +995,7 @@ func TestSysVMNumericWrites(t *testing.T) {
 		{"overcommit_ratio", "-1", 2, "-1\n"},
 		{"overcommit_ratio", "-2147483648", 11, "-2147483648\n"},
 		{"overcommit_memory", "0x2", 3, "2\n"},
+		{"overcommit_memory", "\xa01 \xa0", 4, "1\n"},
 		{"max_map_count", " \t0X10\n 9", 8, "16\n"},
 		{"max_map_count", "17", 2, "17\n"},
 	} {
@@ -1002,7 +1032,7 @@ func TestSysVMInvalidWrites(t *testing.T) {
 	}{
 		{"overcommit_memory", []string{"-1", "0x3"}},
 		{"max_map_count", []string{"-1", "0x80000000"}},
-		{"overcommit_ratio", []string{" \t", "+2", "08", "0x", "0b10", "0o10", "1_0", "2\r\n", "2147483648", "-2147483649", "000000000000000000002"}},
+		{"overcommit_ratio", []string{" \t", "+2", "08", "0x", "0b10", "0o10", "1_0", "\xa12", "2\xa0", "2\r\n", "2147483648", "-2147483649", "000000000000000000002"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fd := openVMSysctl(t, s, tc.name)
