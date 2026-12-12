@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(default_applicable_licenses = ["//:license"])
@@ -75,4 +75,19 @@ go_template_instance(
         "Value": "mm.PinnedRange",
         "Functions": "devAddrSetFuncs",
     },
+)
+
+go_test(
+    name = "vfio_release_test",
+    srcs = ["vfio_release_test.go"],
+    embed = [":vfio"],
+    deps = [
+        "//pkg/context",
+        "//pkg/fdnotifier",
+        "//pkg/hostarch",
+        "//pkg/memutil",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/mm",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
