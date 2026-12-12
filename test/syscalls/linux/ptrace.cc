@@ -2515,6 +2515,63 @@ TEST(PtraceTest, Seize_Interrupt_Listen) {
       << " status " << status;
 }
 
+TEST(PtraceTest, Seize_GroupStop_Sigcont_Detach) {
+  int pipe_fds[2];
+  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(close(pipe_fds[1]) == 0);
+    char c;
+    ssize_t n;
+    do {
+      n = read(pipe_fds[0], &c, 1);
+    } while (n == -1 && errno == EINTR);
+    TEST_PCHECK(n == 1);
+    _exit(42);
+  }
+  // In parent process.
+  FileDescriptor read_fd(pipe_fds[0]);
+  FileDescriptor write_fd(pipe_fds[1]);
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  read_fd.reset();
+  auto reap_child = Cleanup([child_pid] {
+    kill(child_pid, SIGKILL);
+    waitpid(child_pid, nullptr, 0);
+  });
+
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 0), SyscallSucceeds());
+
+  // Send SIGSTOP and wait for signal-delivery-stop.
+  ASSERT_THAT(kill(child_pid, SIGSTOP), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+      << " status " << status;
+
+  // Deliver SIGSTOP so the tracee enters group-stop (PTRACE_EVENT_STOP).
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, SIGSTOP), SyscallSucceeds());
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_EQ(SIGSTOP | (kPtraceEventStop << 8), status >> 8);
+
+  // End the group stop with SIGCONT while the tracee remains stopped in
+  // PTRACE_EVENT_STOP, then detach before the tracee runs.
+  ASSERT_THAT(kill(child_pid, SIGCONT), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_DETACH, child_pid, 0, 0), SyscallSucceeds());
+
+  // Unblock the child and verify it continues and exits normally.
+  const char byte = 'x';
+  ASSERT_THAT(WriteFd(write_fd.get(), &byte, 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  reap_child.Release();
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 42)
+      << " status " << status;
+}
+
 TEST(PtraceTest, Interrupt_Listen_RequireSeize) {
   pid_t const child_pid = fork();
   if (child_pid == 0) {

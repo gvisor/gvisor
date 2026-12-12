@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -26,6 +27,104 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+// initShareRefs tracks how many live tasks inside and outside Kernel.globalInit
+// currently reference a shared resource such as an FDTable or FSContext.
+//
+// +stateify savable
+type initShareRefs struct {
+	// globalInitRefs is the number of live tasks in Kernel.globalInit currently
+	// referencing this resource.
+	//
+	// +checkatomic
+	globalInitRefs atomicbitops.Int32
+
+	// nonInitRefs is the number of live tasks outside Kernel.globalInit
+	// currently referencing this resource.
+	//
+	// +checkatomic
+	nonInitRefs atomicbitops.Int32
+}
+
+func (r *initShareRefs) add(isGlobalInit bool, delta int32) {
+	if isGlobalInit {
+		r.globalInitRefs.Add(delta)
+	} else {
+		r.nonInitRefs.Add(delta)
+	}
+}
+
+func (r *initShareRefs) promoteToGlobalInit() {
+	r.globalInitRefs.Add(1)
+	r.nonInitRefs.Add(-1)
+}
+
+func (r *initShareRefs) sharedByGlobalInit() bool {
+	return r.globalInitRefs.Load() > 0
+}
+
+func (r *initShareRefs) sharedWithNonInit() bool {
+	return r.nonInitRefs.Load() > 0
+}
+
+// replaceFDTableLocked replaces t.fdTable with newFDT and updates initShareRefs
+// on both tables, returning the previous FDTable.
+//
+// +checklocks:t.mu
+func (t *Task) replaceFDTableLocked(newFDT *FDTable) *FDTable {
+	isInit := t.tg == t.k.globalInit
+	if newFDT != nil {
+		newFDT.initRefs.add(isInit, 1)
+	}
+	oldFDT := t.fdTable
+	t.fdTable = newFDT
+	if oldFDT != nil {
+		oldFDT.initRefs.add(isInit, -1)
+	}
+	return oldFDT
+}
+
+// replaceFSContextLocked replaces t.fsContext with newFSC and updates
+// initShareRefs on both contexts, returning the previous FSContext.
+//
+// +checklocks:t.mu
+func (t *Task) replaceFSContextLocked(newFSC *FSContext) *FSContext {
+	isInit := t.tg == t.k.globalInit
+	if newFSC != nil {
+		newFSC.initRefs.add(isInit, 1)
+	}
+	oldFSC := t.fsContext.Load()
+	t.fsContext.Store(newFSC)
+	if oldFSC != nil {
+		oldFSC.initRefs.add(isInit, -1)
+	}
+	return oldFSC
+}
+
+// sharesGlobalInitResourcesLocked reports whether t currently holds a live
+// FDTable or FSContext shared with Kernel.globalInit.
+//
+// +checklocks:t.mu
+func (t *Task) sharesGlobalInitResourcesLocked() bool {
+	if t.fdTable == nil {
+		// runExitMain clears t.fdTable in the same t.mu critical section in
+		// which it drops t's FSContext initRefs (t.fsContext itself stays
+		// non-nil after exit; see FSContext.DecRef).
+		return false
+	}
+	if t.fdTable.initRefs.sharedByGlobalInit() {
+		return true
+	}
+	fsc := t.FSContext()
+	return fsc != nil && fsc.initRefs.sharedByGlobalInit()
+}
+
+type ptraceTargetState struct {
+	mm           *mm.MemoryManager
+	userDumpable bool
+	fdTable      *FDTable
+	fsContext    *FSContext
+}
 
 // ptraceOptions are the subset of options controlling a task's ptrace behavior
 // that are set by ptrace(PTRACE_SETOPTIONS).
@@ -112,25 +211,28 @@ const (
 //
 // +checklocksexclude:target.mu
 func (t *Task) CanTrace(target *Task, attach bool) bool {
-	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
-	return t.canTraceWithMM(target, attach, targetMM, targetUserDumpable)
+	state := target.ptraceTargetState()
+	return t.canTraceWithState(target, attach, &state)
 }
 
-// memoryManagerAndUserDumpable returns t's MemoryManager and, for use when it
-// is nil, the dumpability it had when it was released.
-func (t *Task) memoryManagerAndUserDumpable() (*mm.MemoryManager, bool) {
-	var targetMM *mm.MemoryManager
-	var targetUserDumpable bool
+// ptraceTargetState snapshots t's MemoryManager, cached dumpability, FDTable,
+// and live FSContext under t.mu.
+func (t *Task) ptraceTargetState() ptraceTargetState {
+	var st ptraceTargetState
 	t.WithMuLocked(func(t *Task) {
-		targetMM = t.MemoryManager()
-		targetUserDumpable = t.userDumpable
+		st.mm = t.MemoryManager()
+		st.userDumpable = t.userDumpable
+		st.fdTable = t.fdTable
+		if t.fdTable != nil {
+			st.fsContext = t.FSContext()
+		}
 	})
-	return targetMM, targetUserDumpable
+	return st
 }
 
-// canTraceWithMM implements CanTrace, performing the dumpability check
-// against the given targetMM and targetUserDumpable.
-func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool) bool {
+// canTraceWithState implements CanTrace, performing the init-ptrace and
+// dumpability checks against the given target state snapshot.
+func (t *Task) canTraceWithState(target *Task, attach bool, state *ptraceTargetState) bool {
 	// "If the calling thread and the target thread are in the same thread
 	// group, access is always allowed." - ptrace(2)
 	//
@@ -142,8 +244,11 @@ func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryMana
 	if t.tg == target.tg {
 		return true
 	}
+	if !t.initPtraceAllowed(target, attach, state, false /* tasksLocked */) {
+		return false
+	}
 
-	if !t.canTraceStandardWithMM(target, attach, targetMM, targetUserDumpable) {
+	if !t.canTraceStandardWithMM(target, attach, state.mm, state.userDumpable) {
 		return false
 	}
 	if !t.landlockMayTrace(target) {
@@ -172,20 +277,20 @@ func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryMana
 //
 // +checklocksexclude:target.mu
 func (t *Task) CanTraceAndGetMM(target *Task, attach bool) (*mm.MemoryManager, error) {
-	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
-	if targetMM == nil {
+	state := target.ptraceTargetState()
+	if state.mm == nil {
 		return nil, linuxerr.ESRCH
 	}
-	if !targetMM.IncUsers() {
+	if !state.mm.IncUsers() {
 		return nil, linuxerr.EFAULT
 	}
-	if !t.canTraceWithMM(target, attach, targetMM, targetUserDumpable) {
-		// canTraceWithMM holds no locks on return, so dropping what may be
+	if !t.canTraceWithState(target, attach, &state) {
+		// canTraceWithState holds no locks on return, so dropping what may be
 		// the last reference to the MemoryManager is safe here.
-		targetMM.DecUsers(t)
+		state.mm.DecUsers(t)
 		return nil, linuxerr.EACCES
 	}
-	return targetMM, nil
+	return state.mm, nil
 }
 
 // canTraceLocked is the same as CanTrace, except the caller must already hold
@@ -196,8 +301,12 @@ func (t *Task) canTraceLocked(target *Task, attach bool) bool {
 	if t.tg == target.tg {
 		return true
 	}
+	state := target.ptraceTargetState()
+	if !t.initPtraceAllowed(target, attach, &state, true /* tasksLocked */) {
+		return false
+	}
 
-	if !t.canTraceStandard(target, attach) {
+	if !t.canTraceStandardWithMM(target, attach, state.mm, state.userDumpable) {
 		return false
 	}
 	if !t.landlockMayTrace(target) {
@@ -212,13 +321,166 @@ func (t *Task) canTraceLocked(target *Task, attach bool) bool {
 	return true
 }
 
-// canTraceStandard performs standard ptrace access checks as defined by
-// kernel/ptrace.c:__ptrace_may_access as well as the commoncap LSM
-// implementation of the security_ptrace_access_check() interface, which is
-// always invoked.
+// globalInitHasResourcePeersLocked reports whether any non-globalInit task
+// currently shares an FDTable or FSContext with a live globalInit task.
+//
+// Preconditions: k.tasks.mu must be locked (for reading or writing).
+func (k *Kernel) globalInitHasResourcePeersLocked() bool {
+	if k.globalInit == nil {
+		return false
+	}
+	for initTask := k.globalInit.tasks.Front(); initTask != nil; initTask = initTask.Next() {
+		var fdt *FDTable
+		var fsc *FSContext
+		initTask.WithMuLocked(func(t *Task) {
+			fdt = t.fdTable
+			if fdt != nil {
+				fsc = t.FSContext()
+			}
+		})
+		if (fdt != nil && fdt.initRefs.sharedWithNonInit()) || (fsc != nil && fsc.initRefs.sharedWithNonInit()) {
+			return true
+		}
+	}
+	return false
+}
+
+// tgOrMMSharesGlobalInitResourcesLocked reports whether any live task in tg
+// (when tg != nil) or using memory manager m (when m != nil) currently
+// references an FDTable or FSContext shared with globalInit.
+//
+// Preconditions: k.tasks.mu must be locked (for reading or writing).
+func (k *Kernel) tgOrMMSharesGlobalInitResourcesLocked(tg *ThreadGroup, m *mm.MemoryManager) bool {
+	if !k.globalInitHasResourcePeersLocked() {
+		return false
+	}
+	if tg != nil {
+		for sib := tg.tasks.Front(); sib != nil; sib = sib.Next() {
+			sib.mu.Lock()
+			shared := sib.sharesGlobalInitResourcesLocked()
+			sib.mu.Unlock()
+			if shared {
+				return true
+			}
+		}
+	}
+	if m != nil {
+		for task := range k.tasks.Root.tids {
+			task.mu.Lock()
+			shared := task.MemoryManager() == m && task.sharesGlobalInitResourcesLocked()
+			task.mu.Unlock()
+			if shared {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// initPtraceAllowed reports whether the kernel's InitPtracePolicy permits t to
+// access target (or, when target is nil, state.mm directly through a pre-opened
+// handle such as /proc/[pid]/mem). When target is non-nil and state is nil,
+// target's state is snapshotted lazily after the lockless thread-group checks.
+//
+// Preconditions: t.k.tasks.mu must be locked (for reading or writing) iff
+// tasksLocked is true.
+func (t *Task) initPtraceAllowed(target *Task, attach bool, state *ptraceTargetState, tasksLocked bool) bool {
+	if !attach || t.k.initPtrace == InitPtraceAllow || t.k.globalInit == nil || t.tg == t.k.globalInit {
+		return true
+	}
+	var targetTG *ThreadGroup
+	var st ptraceTargetState
+	if target != nil {
+		if t.tg == target.tg {
+			return true
+		}
+		if target.tg == t.k.globalInit {
+			return false
+		}
+		targetTG = target.tg
+		if state != nil {
+			st = *state
+		} else {
+			st = target.ptraceTargetState()
+		}
+	} else {
+		st = *state
+		if st.mm == nil {
+			return true
+		}
+		var ownMM *mm.MemoryManager
+		t.WithMuLocked(func(t *Task) {
+			ownMM = t.MemoryManager()
+		})
+		if ownMM == st.mm {
+			return true
+		}
+	}
+	if st.mm != nil && st.mm == t.k.globalInitMM.Load() {
+		return false
+	}
+	if (st.fdTable != nil && st.fdTable.initRefs.sharedByGlobalInit()) ||
+		(st.fsContext != nil && st.fsContext.initRefs.sharedByGlobalInit()) {
+		return false
+	}
+	if st.mm != nil && !st.mm.InitResourceShared() {
+		return true
+	}
+	if !tasksLocked {
+		t.k.tasks.mu.RLock()
+		defer t.k.tasks.mu.RUnlock()
+	}
+	return !t.k.tgOrMMSharesGlobalInitResourcesLocked(targetTG, st.mm)
+}
+
+// InitPtraceAllowsMM reports whether the kernel's InitPtracePolicy permits t
+// to access memory manager m through an already-open handle such as
+// /proc/[pid]/mem.
+//
+// +checklocksexclude:t.mu
+func (t *Task) InitPtraceAllowsMM(m *mm.MemoryManager) bool {
+	return t.initPtraceAllowed(nil, true /* attach */, &ptraceTargetState{mm: m}, false /* tasksLocked */)
+}
+
+// InitPtraceAllowsProcLink reports whether the kernel's InitPtracePolicy
+// permits t to traverse target's /proc/[pid]/{fd/*,exe,cwd,root} symlinks.
 //
 // +checklocksexclude:target.mu
-func (t *Task) canTraceStandard(target *Task, attach bool) bool {
+func (t *Task) InitPtraceAllowsProcLink(target *Task) bool {
+	return t.initPtraceAllowed(target, true /* attach */, nil, false /* tasksLocked */)
+}
+
+// CanTraceAndGetFSContext checks whether t may traverse target's
+// /proc/[pid]/{cwd,root} symlinks and returns target's live FSContext from the
+// same task-state snapshot used for the access check. If the access check
+// fails, it returns (nil, false). If the access check succeeds but target has
+// already released its resources during exit, it returns (nil, true).
+//
+// +checklocksexclude:target.mu
+func (t *Task) CanTraceAndGetFSContext(target *Task) (*FSContext, bool) {
+	state := target.ptraceTargetState()
+	if !t.canTraceWithState(target, false /* attach */, &state) {
+		return nil, false
+	}
+	if !t.initPtraceAllowed(target, true /* attach */, &state, false /* tasksLocked */) {
+		return nil, false
+	}
+	return state.fsContext, true
+}
+
+// LiveFSContext returns t's FSContext if t has not yet released its resources
+// during exit, or nil otherwise.
+//
+// +checklocksexclude:t.mu
+func (t *Task) LiveFSContext() *FSContext {
+	return t.ptraceTargetState().fsContext
+}
+
+// canTraceStandardWithMM performs standard ptrace access checks as defined by
+// kernel/ptrace.c:__ptrace_may_access as well as the commoncap LSM
+// implementation of the security_ptrace_access_check() interface, which is
+// always invoked, using the given targetMM and targetUserDumpable.
+func (t *Task) canTraceStandardWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool) bool {
 	// """
 	// TODO(gvisor.dev/issue/260): 1. If the access mode specifies
 	// PTRACE_MODE_FSCREDS (ED: snipped, doesn't exist until Linux 4.5).
@@ -262,14 +524,6 @@ func (t *Task) canTraceStandard(target *Task, attach bool) bool {
 	// PTRACE_MODE_READ and PTRACE_MODE_ATTACH. (ED: From earlier in this
 	// section: "the commoncap LSM ... is always invoked".)
 	// """
-	targetMM, targetUserDumpable := target.memoryManagerAndUserDumpable()
-	return t.canTraceStandardWithMM(target, attach, targetMM, targetUserDumpable)
-}
-
-// canTraceStandardWithMM is the same as canTraceStandard, but performs the
-// dumpability check against the given targetMM and targetUserDumpable rather
-// than fetching them from target.
-func (t *Task) canTraceStandardWithMM(target *Task, attach bool, targetMM *mm.MemoryManager, targetUserDumpable bool) bool {
 	callerCreds := t.Credentials()
 	targetCreds := target.Credentials()
 	hasPtraceCapInTargetNS := callerCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, targetCreds.UserNamespace)
@@ -646,6 +900,9 @@ func (t *Task) ptraceTraceme() error {
 	if !t.parent.landlockMayTrace(t) {
 		return linuxerr.EPERM
 	}
+	if !t.parent.initPtraceAllowed(t, true /* attach */, nil, true /* tasksLocked */) {
+		return linuxerr.EPERM
+	}
 	if !t.canTracemeLocked() {
 		return linuxerr.EPERM
 	}
@@ -666,7 +923,7 @@ func (t *Task) ptraceTraceme() error {
 // to call after t has released its MemoryManager or after the address space has
 // already been prepared.
 func (t *Task) prepareForPtrace(ctx context.Context) error {
-	targetMM, _ := t.memoryManagerAndUserDumpable()
+	targetMM := t.ptraceTargetState().mm
 	if targetMM == nil || !targetMM.IncUsers() {
 		return nil
 	}
@@ -828,6 +1085,10 @@ func (t *Task) forgetTracerLocked() {
 	// Unset t.trapStopPending, which might have been set by PTRACE_INTERRUPT. If
 	// it wasn't, it will be reset via t.groupStopPending after the following.
 	t.trapStopPending = false
+	// Unset t.trapNotifyPending, which might have been set by a group stop
+	// transition while PTRACE_SEIZEd. Leaving it set with no tracer would cause
+	// runInterrupt to park the task in a spurious groupStop.
+	t.trapNotifyPending = false
 	// If t's thread group is in a group stop and t is eligible to participate,
 	// make it do so. This is essentially the reverse of the special case in
 	// ptraceAttach, which converts a group stop to a ptrace stop. ("Handling

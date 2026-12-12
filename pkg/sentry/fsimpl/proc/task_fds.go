@@ -231,7 +231,7 @@ func (s *fdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) 
 
 // +checklocksexclude:s.task.mu
 func (s *fdSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDentry, string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
+	if !canTraverseTaskLink(ctx, s.task) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
 	file, _ := s.task.GetFileAndFlags(s.fd)

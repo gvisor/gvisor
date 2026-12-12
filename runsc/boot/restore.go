@@ -254,6 +254,11 @@ type restorer struct {
 	// restorer.restore() returns.
 	background bool
 
+	// initPtracePolicyOverride, when hasInitPtracePolicyOverride is true,
+	// overrides the checkpointed kernel's InitPtracePolicy during restore.
+	initPtracePolicyOverride    config.InitPtracePolicy
+	hasInitPtracePolicyOverride bool
+
 	// mainMF is the main MemoryFile of the sandbox.
 	// It is created as soon as possible, and may be restored to as soon as
 	// the first container is restored, which is earlier than when the sandbox's
@@ -280,6 +285,20 @@ type restorer struct {
 
 	// rootFsOutputTar is the file to write the rootfs upper layer tar archive to.
 	rootFsOutputTar *os.File
+}
+
+func validateNoRootContainerInitPtrace(noRootContainer bool, createPolicy config.InitPtracePolicy, hasOverride bool, override config.InitPtracePolicy) error {
+	if !noRootContainer {
+		return nil
+	}
+	effective := createPolicy
+	if hasOverride {
+		effective = override
+	}
+	if effective == config.InitPtraceDenyAttach {
+		return fmt.Errorf("--init-ptrace-policy=deny-attach cannot be used with --no-root-container (no root PID namespace init process)")
+	}
+	return nil
 }
 
 // restoreSubcontainer restores a subcontainer.
@@ -575,6 +594,14 @@ func (r *restorer) restore(l *Loader) error {
 	// Stop the restore if a hash does not cover all of the statefile data.
 	if err := r.stateFile.Verify(); err != nil {
 		return fmt.Errorf("statefile integrity check failed: %w", err)
+	}
+	if err := validateNoRootContainerInitPtrace(l.noRootContainer.enabled, l.root.conf.InitPtracePolicy, r.hasInitPtracePolicyOverride, r.initPtracePolicyOverride); err != nil {
+		return err
+	}
+	if r.hasInitPtracePolicyOverride {
+		l.k.SetInitPtracePolicy(initPtracePolicy(r.initPtracePolicyOverride))
+	} else if l.root.conf.InitPtracePolicy != config.InitPtraceAllow {
+		l.k.SetInitPtracePolicy(initPtracePolicy(l.root.conf.InitPtracePolicy))
 	}
 	r.timer.Reached("kernel loaded")
 	if oldNvidiaDriverVersion.Major() > 0 && !l.k.NvidiaDriverVersion.Equals(oldNvidiaDriverVersion) {
