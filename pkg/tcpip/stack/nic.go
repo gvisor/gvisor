@@ -964,6 +964,27 @@ func (n *nic) isInGroup(addr netip.Addr) bool {
 	return false
 }
 
+func AdmitInboundPackets(d NetworkDispatcher, pkts PacketBufferList) bool {
+	var n *nic
+	switch v := d.(type) {
+	case *nic:
+		n = v
+	case *bridgePort:
+		n = v.nic
+	case interface{ AdmitInboundPackets(PacketBufferList) bool }:
+		return v.AdmitInboundPackets(pkts)
+	default:
+		return d != nil
+	}
+	if n.Enabled() {
+		return true
+	}
+	for _, pkt := range pkts.AsSlice() {
+		n.stats.disabledRx.recordPacket(uint64(pkt.Size()))
+	}
+	return false
+}
+
 func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool) {
 	if !n.Enabled() {
 		n.stats.disabledRx.packets.Increment()

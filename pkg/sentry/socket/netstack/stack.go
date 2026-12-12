@@ -167,6 +167,7 @@ func (s *Stack) Interfaces() map[int32]inet.Interface {
 			1: ni.TxPackets,
 			2: ni.RxBytes,
 			3: ni.TxBytes,
+			6: ni.RxDropped,
 			7: ni.TxDropped,
 		}
 		is[int32(id)] = iface
@@ -1133,6 +1134,7 @@ func interfaceStats(ni *stack.NICInfo) inet.StatDev {
 	return inet.StatDev{
 		0:  ni.RxBytes,
 		1:  ni.RxPackets,
+		3:  ni.RxDropped,
 		8:  ni.TxBytes,
 		9:  ni.TxPackets,
 		11: ni.TxDropped,
