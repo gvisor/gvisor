@@ -140,7 +140,7 @@ func (b *memoryReclaim) allow(id uint32, bytes uint64) uint64 {
 	if b.target != nil {
 		bytes = min(bytes, b.remaining)
 	}
-	for p := group; p != nil; p = p.parent {
+	if p := group; p != nil {
 		if p.used <= p.min {
 			return 0
 		}
@@ -157,9 +157,10 @@ func (b *memoryReclaim) allow(id uint32, bytes uint64) uint64 {
 }
 
 func (b *memoryReclaim) debit(id uint32, bytes uint64) {
-	for p := b.groups[id]; p != nil; p = p.parent {
+	group := b.groups[id]
+	for p := group; p != nil; p = p.parent {
 		p.used -= bytes
-		if p.used < p.low {
+		if p == group && p.used < p.low {
 			p.hitLow = true
 		}
 	}

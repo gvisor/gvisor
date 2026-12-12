@@ -110,17 +110,25 @@ func TestMemoryPressureFallsBackToLowButNotMin(t *testing.T) {
 	hard := newMemoryGroup(root, 2)
 	leaf := newMemoryGroup(hard, 3)
 	soft := newMemoryGroup(root, 4)
-	other := newMemoryGroup(root, 5)
-	writeMemoryThreshold(t, hard, thresholdMin, 1)
-	writeMemoryThreshold(t, soft, thresholdLow, 1)
+	unprotectedMin := newMemoryGroup(hard, 5)
+	unprotectedLow := newMemoryGroup(soft, 6)
+	lowLeaf := newMemoryGroup(soft, 7)
+	writeMemoryThreshold(t, hard, thresholdMin, 2)
+	writeMemoryThreshold(t, leaf, thresholdMin, 1)
+	writeMemoryThreshold(t, soft, thresholdLow, 2)
+	writeMemoryThreshold(t, lowLeaf, thresholdLow, 1)
 	protected := cacheForGroup(t, leaf)
-	last := cacheForGroup(t, soft)
-	first := cacheForGroup(t, other)
+	last := cacheForGroup(t, lowLeaf)
+	first := cacheForGroup(t, unprotectedMin)
+	second := cacheForGroup(t, unprotectedLow)
 
 	mf.StartReclaim(pgalloc.ReclaimPressure, 0)
 	mf.WaitForEvictions()
-	if first.fr.Length() != 0 || last.fr.Length() == 0 || protected.fr.Length() == 0 {
-		t.Fatalf("first pressure: unprotected %v, low %v, min %v; only unprotected should be empty", first.fr, last.fr, protected.fr)
+	if first.fr.Length() != 0 || second.fr.Length() != 0 || last.fr.Length() == 0 || protected.fr.Length() == 0 {
+		t.Fatalf("first pressure: unprotected %v and %v, low %v, min %v; only unprotected should be empty", first.fr, second.fr, last.fr, protected.fr)
+	}
+	if soft.localEvents[memoryHitLow].Load() != 0 {
+		t.Error("reclaiming an unprotected child reported a parent low event")
 	}
 	mf.StartReclaim(pgalloc.ReclaimIdle, 0)
 	mf.WaitForEvictions()
@@ -129,8 +137,8 @@ func TestMemoryPressureFallsBackToLowButNotMin(t *testing.T) {
 	}
 	mf.StartReclaim(pgalloc.ReclaimPressure, 0)
 	mf.WaitForEvictions()
-	if last.fr.Length() != 0 || protected.fr.Length() == 0 || soft.localEvents[memoryHitLow].Load() != 1 {
-		t.Fatalf("second pressure: low %v, min %v, low events %d; want only min retained and one low event", last.fr, protected.fr, soft.localEvents[memoryHitLow].Load())
+	if last.fr.Length() != 0 || protected.fr.Length() == 0 || lowLeaf.localEvents[memoryHitLow].Load() != 1 {
+		t.Fatalf("second pressure: low %v, min %v, low events %d; want only min retained and one low event", last.fr, protected.fr, lowLeaf.localEvents[memoryHitLow].Load())
 	}
 	if err := mf.DrainEvictions(); err != nil {
 		t.Fatal(err)
