@@ -254,6 +254,49 @@ func TestRefaultsCannotDeferOOMIndefinitely(t *testing.T) {
 	}
 }
 
+func TestHighThrottleRequiresChargeAndFault(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	k.Swappiness.Store(0)
+	c := &cgroup{fs: &filesystem{kernel: k}}
+	m := &memory{c: c, parent: &memory{}, id: 7}
+	mf.SetSwapAccount(m.id, m)
+	page := uint64(hostarch.PageSize)
+	m.maxBytes.Store(int64(4 * page))
+	m.highBytes.Store(int64(page))
+	c.fs.treeMu.Lock()
+	c.ctrls[kernel.Cgroup2Memory] = m
+	c.fs.treeMu.Unlock()
+	var s pgalloc.CgroupMemoryStats
+	s.Tmpfs = 2 * page
+	poll := func() {
+		c.fs.treeMu.RLock()
+		defer c.fs.treeMu.RUnlock()
+		m.planReclaim(ctx, map[uint32]pgalloc.CgroupMemoryStats{m.id: s}) // +checklocksforce: m.c is c.
+	}
+	for range 3 {
+		poll()
+	}
+	if got := m.events[memoryHitHigh].Load(); got != 0 {
+		t.Fatalf("idle polls generated %d throttles", got)
+	}
+	if d := mf.SwapDelay(ctx, m.id); d <= 0 {
+		t.Fatalf("new over-high charge did not delay the next fault: %v", d)
+	}
+	poll()
+	if d := mf.SwapDelay(ctx, m.id); d != 0 || m.events[memoryHitHigh].Load() != 1 {
+		t.Fatalf("unchanged charges caused a second delay: %v, events %d", d, m.events[memoryHitHigh].Load())
+	}
+	s.Tmpfs += page
+	poll()
+	if d := mf.SwapDelay(ctx, m.id); d <= 0 || m.events[memoryHitHigh].Load() != 2 {
+		t.Fatalf("additional charge: delay %v, events %d", d, m.events[memoryHitHigh].Load())
+	}
+}
+
 func TestPressureReclaimsAnonymousPagesBeforeOOM(t *testing.T) {
 	ctx := context.Background()
 	page := uint64(hostarch.PageSize)
@@ -273,8 +316,8 @@ func TestPressureReclaimsAnonymousPagesBeforeOOM(t *testing.T) {
 	if req.target != 2*page || len(req.owners) != 1 || req.owners[0] != m {
 		t.Fatalf("reclaim target %d, owners %v: want two anonymous pages from this cgroup", req.target, req.owners)
 	}
-	if got := m.events[memoryHitHigh].Load(); got != 1 {
-		t.Errorf("high events = %d, want 1", got)
+	if got := m.events[memoryHitHigh].Load(); got != 0 {
+		t.Errorf("reclaim planning reported %d task throttles", got)
 	}
 	p := checkMemorySubtree(ctx, c, charged, map[uint32]bool{m.id: true})
 	if p.killed || !p.nearLimit || p.used != 3*page {

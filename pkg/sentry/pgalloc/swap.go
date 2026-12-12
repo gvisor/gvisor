@@ -56,9 +56,8 @@ func (f *MemoryFile) SetSwapAccount(id uint32, account SwapAccount) {
 	f.swap.accounts[id] = account
 }
 
-// SwapDelay returns a delay for a user fault while above memory.swap.high.
 func (f *MemoryFile) SwapDelay(ctx context.Context, id uint32) time.Duration {
-	if !f.swap.active.Load() {
+	if id == 0 && !f.swap.active.Load() {
 		return 0
 	}
 	f.mu.Lock()

@@ -40,7 +40,10 @@ type memory struct {
 	eventsFile, localEventsFile *eventFile
 	oomGate                     oomGate
 	swap                        swapAccounting
+	lastPressure                uint64
 
+	// +checkatomic
+	pendingHigh atomicbitops.Uint64
 	// maxBytes is the memory limit representing the memory.max limit.
 	// +checkatomic
 	maxBytes atomicbitops.Int64
