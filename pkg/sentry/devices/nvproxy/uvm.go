@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -91,13 +92,41 @@ type uvmFD struct {
 	// UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE to the flags that the
 	// application passed to UVM_INITIALIZE.
 	multiProcessSharingAdded atomicbitops.Bool `state:"nosave"`
+
+	// osDescMu serializes UVM_CREATE_EXTERNAL_RANGE, UVM_FREE and
+	// UVM_MAP_EXTERNAL_ALLOCATION of OS descriptor memory, and protects
+	// externalRanges and osDescMaps.
+	osDescMu sync.Mutex `state:"nosave"`
+	// externalRanges maps the base of each external range in the VA space to
+	// its end.
+	externalRanges map[uint64]uint64 `state:"nosave"`
+	// osDescMaps maps the base of each external mapping of OS descriptor
+	// memory to the descriptors mapped there. The driver keeps a duplicate of
+	// the memory for each mapping, so each mapping holds its descriptor's pin
+	// until UVM_FREE frees the external range that contains it or the file is
+	// released.
+	osDescMaps map[uint64][]*osDescMem `state:"nosave"`
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
-func (fd *uvmFD) Release(context.Context) {
+func (fd *uvmFD) Release(ctx context.Context) {
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
 	fd.memmapFile.MappableRelease()
+	// The driver destroys the VA space and its external mappings when the
+	// host file is closed. Application mappings of this file and UVM tools
+	// event trackers of its VA space hold references on this file, so that
+	// happens here.
+	fd.osDescMu.Lock()
+	osDescMaps := fd.osDescMaps
+	fd.osDescMaps = nil
+	fd.externalRanges = nil
+	fd.osDescMu.Unlock()
+	for _, descs := range osDescMaps {
+		for _, desc := range descs {
+			desc.decPinRef(ctx)
+		}
+	}
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -301,6 +330,149 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 	ioctlParams.SetFrontendFD(ctlFile.hostFD)
 	n, err := uvmIoctlInvoke(ui, ioctlParams)
 	ioctlParams.SetFrontendFD(origFD)
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(ui.t, ui.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// uvmMapExternalAllocation implements UVM_MAP_EXTERNAL_ALLOCATION. A mapping
+// of an OS descriptor's memory holds the descriptor's pin (uvmFD.osDescMaps).
+func uvmMapExternalAllocation[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
+	if ui.fd == nil {
+		return uvmIoctlHasFrontendFD[Params, PtrParams](ui)
+	}
+	var ioctlParamsValue Params
+	ioctlParams := PtrParams(&ioctlParamsValue)
+	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	var base uint64
+	var hClient, hMemory nvgpu.Handle
+	switch p := any(ioctlParams).(type) {
+	case *nvgpu.UVM_MAP_EXTERNAL_ALLOCATION_PARAMS:
+		base, hClient, hMemory = p.Base, nvgpu.Handle{Val: p.HClient}, nvgpu.Handle{Val: p.HMemory}
+	case *nvgpu.UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550:
+		base, hClient, hMemory = p.Base, nvgpu.Handle{Val: p.HClient}, nvgpu.Handle{Val: p.HMemory}
+	}
+
+	origFD := ioctlParams.GetFrontendFD()
+	if origFD >= 0 {
+		ctlFileGeneric, _ := ui.t.FDTable().Get(origFD)
+		if ctlFileGeneric == nil {
+			return 0, linuxerr.EINVAL
+		}
+		// Deferred before the client is locked so that it runs after the
+		// client is unlocked, since releasing a control file locks clients.
+		defer ctlFileGeneric.DecRef(ui.ctx)
+		ctlFile, ok := ctlFileGeneric.Impl().(*frontendFD)
+		if !ok {
+			return 0, linuxerr.EINVAL
+		}
+		ioctlParams.SetFrontendFD(ctlFile.hostFD)
+	}
+
+	// Hold the client's lock across the ioctl, so that hMemory names the same
+	// object for nvproxy and the driver.
+	client, unlock := ui.nvp.getClientWithLock(ui.ctx, hClient)
+	var desc *osDescMem
+	if client != nil {
+		desc = osDescOf(client.resources[hMemory])
+	}
+	if desc != nil {
+		ui.fd.osDescMu.Lock()
+	}
+	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	ioctlParams.SetFrontendFD(origFD)
+	if desc != nil {
+		if err == nil && ioctlParams.GetStatus() == nvgpu.NV_OK {
+			desc.incPinRef()
+			if ui.fd.osDescMaps == nil {
+				ui.fd.osDescMaps = make(map[uint64][]*osDescMem)
+			}
+			ui.fd.osDescMaps[base] = append(ui.fd.osDescMaps[base], desc)
+		}
+		ui.fd.osDescMu.Unlock()
+	}
+	if client != nil {
+		unlock()
+	}
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(ui.t, ui.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// uvmCreateExternalRange implements UVM_CREATE_EXTERNAL_RANGE.
+func uvmCreateExternalRange(ui *uvmIoctlState) (uintptr, error) {
+	if ui.fd == nil {
+		return uvmIoctlSimple[nvgpu.UVM_CREATE_EXTERNAL_RANGE_PARAMS](ui)
+	}
+	var ioctlParams nvgpu.UVM_CREATE_EXTERNAL_RANGE_PARAMS
+	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	ui.fd.osDescMu.Lock()
+	n, err := uvmIoctlInvoke(ui, &ioctlParams)
+	if err == nil && ioctlParams.RMStatus == nvgpu.NV_OK {
+		if ui.fd.externalRanges == nil {
+			ui.fd.externalRanges = make(map[uint64]uint64)
+		}
+		ui.fd.externalRanges[ioctlParams.Base] = ioctlParams.Base + ioctlParams.Length
+	}
+	ui.fd.osDescMu.Unlock()
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(ui.t, ui.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// uvmFree implements UVM_FREE. Freeing an external range frees its external
+// mappings, so it drops their holds of OS descriptors' pins.
+func uvmFree[Params any, PtrParams hasStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
+	if ui.fd == nil {
+		return uvmIoctlSimple[Params, PtrParams](ui)
+	}
+	var ioctlParamsValue Params
+	ioctlParams := PtrParams(&ioctlParamsValue)
+	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	var base uint64
+	switch p := any(ioctlParams).(type) {
+	case *nvgpu.UVM_FREE_PARAMS:
+		base = p.Base
+	case *nvgpu.UVM_FREE_PARAMS_V590:
+		base = p.Base
+	}
+
+	ui.fd.osDescMu.Lock()
+	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	var unheld []*osDescMem
+	if err == nil && ioctlParams.GetStatus() == nvgpu.NV_OK {
+		if end, ok := ui.fd.externalRanges[base]; ok {
+			delete(ui.fd.externalRanges, base)
+			for mapBase, descs := range ui.fd.osDescMaps {
+				if base <= mapBase && mapBase < end {
+					unheld = append(unheld, descs...)
+					delete(ui.fd.osDescMaps, mapBase)
+				}
+			}
+		}
+	}
+	ui.fd.osDescMu.Unlock()
+	for _, desc := range unheld {
+		desc.decPinRef(ui.ctx)
+	}
 	if err != nil {
 		return n, err
 	}

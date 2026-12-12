@@ -104,13 +104,32 @@ go_library(
 
 go_test(
     name = "nvproxy_test",
-    srcs = ["nvproxy_test.go"],
+    srcs = [
+        "nvproxy_test.go",
+        "osdesc_test.go",
+    ],
     embed = [":nvproxy"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
+        "//pkg/fdnotifier",
+        "//pkg/hostarch",
         "//pkg/log",
+        "//pkg/marshal",
+        "//pkg/safemem",
         "//pkg/seccomp",
+        "//pkg/sentry/arch",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/kernel",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/mm",
+        "//pkg/sentry/vfs",
+        "//pkg/sync",
+        "//pkg/usermem",
+        "//pkg/waiter",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
