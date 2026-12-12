@@ -17,6 +17,7 @@ package cgroup2fs
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"strconv"
@@ -404,7 +405,9 @@ func TestHighThrottleRequiresChargeAndFault(t *testing.T) {
 	poll := func() {
 		c.fs.treeMu.RLock()
 		defer c.fs.treeMu.RUnlock()
-		m.planReclaim(ctx, map[uint32]pgalloc.CgroupMemoryStats{m.id: s}) // +checklocksforce: m.c is c.
+		charged := map[uint32]pgalloc.CgroupMemoryStats{m.id: s}
+		m.planReclaim(ctx, charged) // +checklocksforce: m.c is c.
+		checkMemorySubtree(ctx, c, charged, nil)
 	}
 	for range 3 {
 		poll()
@@ -423,6 +426,55 @@ func TestHighThrottleRequiresChargeAndFault(t *testing.T) {
 	poll()
 	if d := mf.SwapDelay(ctx, m.id); d <= 0 || m.events[memoryHitHigh].Load() != 2 {
 		t.Fatalf("additional charge: delay %v, events %d", d, m.events[memoryHitHigh].Load())
+	}
+}
+
+func TestHighThrottleAfterReclaim(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	for _, tc := range []struct {
+		name   string
+		pages  uint64
+		events uint64
+	}{
+		{"satisfied", 6, 0},
+		{"retry hits quota", 7, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			m, mgr := reclaimTestGroup(t, ctx, make([]byte, tc.pages*page))
+			m.maxBytes.Store(math.MaxInt64)
+			m.highBytes.Store(int64(4 * page))
+			m.swap.maxBytes.Store(int64(2 * page))
+			m.swap.highBytes.Store(math.MaxInt64)
+			mf := pgalloc.MemoryFileFromContext(ctx)
+			mf.SetSwapAccount(m.id, m)
+			charged := map[uint32]pgalloc.CgroupMemoryStats{m.id: {}}
+			if _, err := mf.CgroupUsage(charged); err != nil {
+				t.Fatal(err)
+			}
+			m.c.fs.treeMu.RLock()
+			req := m.planReclaim(ctx, charged)
+			m.c.fs.treeMu.RUnlock()
+			if d := mf.SwapDelay(ctx, m.id); d != 0 {
+				t.Fatalf("fault before reclaim incurred delay %v", d)
+			}
+			progress := make(map[uint32]bool)
+			req.reclaim(ctx, charged, progress)
+			m.c.fs.treeMu.RLock()
+			checkMemorySubtree(ctx, m.c, charged, progress)
+			m.c.fs.treeMu.RUnlock()
+			if got := mgr.SwappedBytes(); got != 2*page {
+				t.Fatalf("first batch swapped %d bytes, want %d", got, 2*page)
+			}
+			if d := mf.SwapDelay(ctx, m.id); d != 0 || m.events[memoryHitHigh].Load() != 0 {
+				t.Fatalf("fault after successful batch incurred delay %v, high events %d", d, m.events[memoryHitHigh].Load())
+			}
+			m.c.fs.checkMemoryLimits(ctx, []*memory{m})
+			want := highDelay((tc.pages-2)*page, 4*page)
+			if d := mf.SwapDelay(ctx, m.id); d != want || m.events[memoryHitHigh].Load() != tc.events {
+				t.Fatalf("after retry: delay %v, events %d, want %v and %d", d, m.events[memoryHitHigh].Load(), want, tc.events)
+			}
+		})
 	}
 }
 
