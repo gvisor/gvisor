@@ -1573,6 +1573,26 @@ TEST_F(BpfFsTest, MountOptionsAndSysFsMountpoint) {
   }
 }
 
+TEST_F(BpfFsTest, InheritedFsopenRequiresCreatorPrivilege) {
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  const int fd = syscall(SYS_fsopen, "bpf", 0);
+  SKIP_IF(!IsRunningOnGvisor() && fd < 0 &&
+          (errno == ENOSYS || errno == EPERM));
+  ASSERT_THAT(fd, SyscallSucceeds());
+  const FileDescriptor fs_fd(fd);
+
+  ASSERT_THAT(InForkedUserMountNamespace([] {}, [fd] {
+                TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fd, FSCONFIG_CMD_CREATE,
+                                         nullptr, nullptr, 0),
+                                 EPERM);
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(syscall(SYS_fsconfig, fs_fd.get(), FSCONFIG_CMD_CREATE, nullptr,
+                      nullptr, 0),
+              SyscallSucceeds());
+}
+
 TEST_F(BpfFsTest, FsopenReadOnlyCreatesReadOnlySuperblock) {
   int raw_fs_fd = syscall(SYS_fsopen, "bpf", 0);
   SKIP_IF(!IsRunningOnGvisor() && raw_fs_fd < 0 &&

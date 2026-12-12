@@ -309,7 +309,7 @@ func (fd *Fd) DoCmdCreate(ctx context.Context, vfsObj *vfs.VirtualFilesystem) er
 	// can be mounted by CAP_SYS_ADMIN in a non-initial user namespace. This matches the behavior
 	// of the traditional mount(2) API in gVisor.
 	creds := fdContext.creds
-	if !creds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+	if !auth.CredentialsFromContext(ctx).HasCapabilityIn(linux.CAP_SYS_ADMIN, creds.UserNamespace) {
 		return linuxerr.EPERM
 	}
 
