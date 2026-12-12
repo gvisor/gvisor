@@ -310,6 +310,33 @@ func TestPrintGraphNestedArrayValues(t *testing.T) {
 	}
 }
 
+func TestPrintGraphUnhashableMapKey(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		key, value any
+		wantType   string
+	}{
+		{"slice", 0, []byte(nil), "[]uint8"},
+		{"array-of-slices", 0, [1][]byte{}, "[1][]uint8"},
+		{"interface-in-array", [1][1]any{{0}}, []byte(nil), "[]uint8"},
+		{"wrapped-array", [1]any{[1]any{0}}, []byte(nil), "[]uint8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := map[any]any{tc.key: tc.value}
+			raw := encodeRawGraph(t, &m)
+			if err := PrintGraph(io.Discard, raw, 0, false); err != nil {
+				t.Fatalf("valid map: %v", err)
+			}
+			keyType, valueType := len(raw)-4, len(raw)-2
+			raw[keyType], raw[valueType] = raw[valueType], raw[keyType]
+			want := "unhashable map key type " + tc.wantType
+			if err := PrintGraph(io.Discard, raw, 0, false); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("PrintGraph error = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
 func TestPrintGraphDeterministic(t *testing.T) {
 	x := printMapHolder{m: make(map[int]string)}
 	for i := 0; i < 32; i++ {

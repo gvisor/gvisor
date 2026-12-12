@@ -190,11 +190,58 @@ func (ds *graphDecodeState) readPrintElems(ti *typeInfo, count uintptr) reflect.
 	return values
 }
 
+func checkPrintKey(key reflect.Value) {
+	type fields struct {
+		value reflect.Value
+		index int
+		count int
+	}
+	var stack []fields
+	for {
+		if key.Kind() == reflect.Interface {
+			key = key.Elem()
+		}
+		if key.IsValid() {
+			typ := key.Type()
+			if typ == reflect.TypeFor[*printArrayValue]() {
+				a := (*printArrayValue)(key.UnsafePointer())
+				typ, key = a.ti.typ, a.values
+			}
+			if !typ.Comparable() {
+				Failf("unhashable map key type %v", typ)
+			}
+			switch key.Kind() {
+			case reflect.Struct:
+				stack = append(stack, fields{value: key, count: key.NumField()})
+			case reflect.Array, reflect.Slice:
+				elem := key.Type().Elem()
+				if elem.Size() != 0 && (elem.Kind() == reflect.Interface || elem.Kind() == reflect.Struct || elem.Kind() == reflect.Array) {
+					stack = append(stack, fields{value: key, count: key.Len()})
+				}
+			}
+		}
+		for len(stack) != 0 && stack[len(stack)-1].index == stack[len(stack)-1].count {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) == 0 {
+			return
+		}
+		f := &stack[len(stack)-1]
+		if f.value.Kind() == reflect.Struct {
+			key = f.value.Field(f.index)
+		} else {
+			key = f.value.Index(f.index)
+		}
+		f.index++
+	}
+}
+
 func (ds *graphDecodeState) readPrintMap(o *decObject) {
 	var entries []printMapEntry
 	for range o.size {
 		before := ds.in.pos
 		key := ds.readPrintValue(o.mapType.key)
+		checkPrintKey(key)
 		value := ds.readPrintValue(o.mapType.elem)
 		entries = append(entries, printMapEntry{key, value})
 		if ds.in.pos == before {
