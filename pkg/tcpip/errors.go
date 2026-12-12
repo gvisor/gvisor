@@ -355,6 +355,16 @@ func (*ErrMessageTooLong) IgnoreStats() bool {
 }
 func (*ErrMessageTooLong) String() string { return "message too long" }
 
+// +stateify savable
+type ErrNetworkDown struct{}
+
+func (*ErrNetworkDown) isError() {}
+
+func (*ErrNetworkDown) IgnoreStats() bool {
+	return false
+}
+func (*ErrNetworkDown) String() string { return "network is down" }
+
 // ErrNetworkUnreachable indicates the operation is not able to reach the
 // destination network.
 //

@@ -1462,7 +1462,7 @@ func forwardingValue(forwardingFn forwardingFn, proto tcpip.NetworkProtocolNumbe
 // +checklocksread:s.mu
 func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	flags := NICStateFlags{
-		Up:          !nic.adminDown.Load(),
+		Up:          nic.IsAdminUp(),
 		Running:     nic.Enabled(),
 		Promiscuous: nic.Promiscuous(),
 		Loopback:    nic.IsLoopback(),
@@ -2997,7 +2997,7 @@ func (s *Stack) EnableAllNonLoopbackNICs() {
 	defer s.mu.Unlock()
 	s.externalNetworkingDisabled = false
 	for _, nic := range s.nics {
-		if !nic.IsLoopback() && !nic.adminDown.Load() {
+		if !nic.IsLoopback() && nic.IsAdminUp() {
 			nic.enable()
 		}
 	}
