@@ -64,6 +64,13 @@ func dumpTestSocket(t *testing.T) *Socket {
 	return s
 }
 
+func NewTestSocket(t *testing.T, p Protocol) *Socket {
+	t.Helper()
+	s := dumpTestSocket(t)
+	s.protocol = p
+	return s
+}
+
 func receiveDumpMessage(t *testing.T, s *Socket, peek bool, header linux.NetlinkMessageHeader, want int32) {
 	t.Helper()
 	ctx := context.Background()

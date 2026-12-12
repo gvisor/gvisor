@@ -994,13 +994,16 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 		buf = rest
 		hdr := msg.Header()
 
-		// Ignore control messages.
-		if hdr.Type < linux.NLMSG_MIN_TYPE {
+		dispatch := hdr.Flags&linux.NLM_F_REQUEST != 0 && hdr.Type >= linux.NLMSG_MIN_TYPE
+		if !dispatch && hdr.Flags&linux.NLM_F_ACK == 0 {
 			continue
 		}
 
 		ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
-		processErr := s.protocol.ProcessMessage(ctx, s, msg, ms)
+		var processErr *syserr.Error
+		if dispatch {
+			processErr = s.protocol.ProcessMessage(ctx, s, msg, ms)
+		}
 		if processErr != nil {
 			DumpErrorMessage(hdr, ms, processErr)
 		} else if ms.DumpStarted {
