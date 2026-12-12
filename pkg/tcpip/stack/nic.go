@@ -107,7 +107,6 @@ type nic struct {
 	packetEPs map[tcpip.NetworkProtocolNumber]*packetEndpointList
 
 	qDisc        QueueingDiscipline
-	bridgeWrites sync.Gate `state:"nosave"`
 	packetWrites packetWrites `state:"nosave"`
 
 	// deliverLinkPackets specifies whether this NIC delivers packets to
@@ -488,7 +487,6 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 	// netstack operations. Packets delivered meanwhile are dropped, as n is
 	// disabled.
 	detach := func() {
-		n.bridgeWrites.Close()
 		// Prevent packets from going down to the link before shutting the link down.
 		n.qDisc.Close()
 		ep.Attach(nil)
