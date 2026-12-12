@@ -199,11 +199,14 @@ func (p *protocol) NewEndpoint(nic stack.NetworkInterface, dispatcher stack.Tran
 	return e
 }
 
-func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
+func (p *protocol) findEndpointWithAddress(addr netip.Addr, boundNIC tcpip.NICID) *endpoint {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	for _, e := range p.eps {
+	for id, e := range p.eps {
+		if boundNIC != 0 && id != boundNIC {
+			continue
+		}
 		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
 			return e
 		}
@@ -616,7 +619,7 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 	// removing this check short circuits broadcasts before they are sent out to
 	// other hosts.
 	if newDstAddr := netHeader.DestinationAddress(); dstAddr != newDstAddr {
-		if ep := e.protocol.findEndpointWithAddress(newDstAddr); ep != nil {
+		if ep := e.protocol.findEndpointWithAddress(newDstAddr, r.BoundNIC()); ep != nil {
 			// Since we rewrote the packet but it is being routed back to us, we
 			// can safely assume the checksum is valid.
 			ep.handleLocalPacket(pkt, true /* canSkipRXChecksum */)
@@ -903,7 +906,7 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 	stk := e.protocol.stack
 
 	// Check if the destination is owned by the stack.
-	if ep := e.protocol.findEndpointWithAddress(dstAddr); ep != nil {
+	if ep := e.protocol.findEndpointWithAddress(dstAddr, 0); ep != nil {
 		inNicName := stk.FindNICNameFromID(e.nic.ID())
 		outNicName := stk.FindNICNameFromID(ep.nic.ID())
 		if ok := stk.IPTables().CheckForward(pkt, inNicName, outNicName); !ok {

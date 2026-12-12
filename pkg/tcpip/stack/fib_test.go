@@ -489,6 +489,77 @@ func TestConnectHonorsBoundDevicePolicy(t *testing.T) {
 	}
 }
 
+func setOutputDNAT(s *stack.Stack, proto tcpip.NetworkProtocolNumber, backend netip.Addr) {
+	ipt := s.IPTables()
+	table := ipt.GetTable(stack.NATID, backend.Is6())
+	i := table.BuiltinChains[stack.Output]
+	table.Rules[i].Filter = stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true}
+	table.Rules[i].Target = &stack.DNATTarget{NetworkProtocol: proto, Addr: backend, ChangeAddress: true}
+	table.Rules[i+1].Target = &stack.AcceptTarget{}
+	ipt.ForceReplaceTable(stack.NATID, table, backend.Is6())
+}
+
+func TestOutputDNATLocalDestinationHonorsBoundDevice(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		proto   tcpip.NetworkProtocolNumber
+		src     netip.Addr
+		dst     netip.Addr
+		backend netip.Addr
+	}{
+		{"IPv4", ipv4.ProtocolNumber, fibAddr(10, 0, 0, 2), fibAddr(203, 0, 113, 1), fibAddr(192, 0, 2, 1)},
+		{"IPv6 link-local", ipv6.ProtocolNumber, netip.MustParseAddr("fe80::1"), netip.MustParseAddr("fe80::3"), netip.MustParseAddr("fe80::2")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+				HandleLocal:        true,
+			})
+			defer s.Destroy()
+			eth0 := channel.New(4, 1500, "")
+			for _, n := range []struct {
+				id   tcpip.NICID
+				link *channel.Endpoint
+				addr netip.Addr
+			}{
+				{fibEth0, eth0, tc.src},
+				{fibWG0, channel.New(4, 1500, ""), tc.backend},
+			} {
+				if err := s.CreateNIC(n.id, n.link); err != nil {
+					t.Fatalf("CreateNIC(%d): %v", n.id, err)
+				}
+				addr := tcpip.ProtocolAddress{Protocol: tc.proto, AddressWithPrefix: tcpip.FullPrefix(n.addr)}
+				if err := s.AddProtocolAddress(n.id, addr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d): %v", n.id, err)
+				}
+			}
+			s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(tc.src, 0).Masked(), NIC: fibEth0})
+			setOutputDNAT(s, tc.proto, tc.backend)
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, tc.proto, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			if err := ep.SocketOptions().SetBindToDevice(int32(fibEth0)); err != nil {
+				t.Fatalf("SetBindToDevice: %v", err)
+			}
+			dst := tcpip.FullAddress{Addr: tc.dst, Port: 8080}
+			if _, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: &dst}); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			pkt := eth0.Read()
+			if pkt == nil {
+				t.Fatal("no packet on eth0 for a backend owned only by wg0")
+			}
+			defer pkt.DecRef()
+			if got := pkt.Network().DestinationAddress(); got != tc.backend {
+				t.Fatalf("destination = %s, want %s", got, tc.backend)
+			}
+		})
+	}
+}
+
 func TestOutputDNATMatchesPacketPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -534,13 +605,7 @@ func TestOutputDNATMatchesPacketPolicy(t *testing.T) {
 			if err := s.AddRule(tc.proto, rule, stack.RuleInsert{}); err != nil {
 				t.Fatalf("AddRule: %v", err)
 			}
-			ipt := s.IPTables()
-			table := ipt.GetTable(stack.NATID, tc.src.Is6())
-			i := table.BuiltinChains[stack.Output]
-			table.Rules[i].Filter = stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true}
-			table.Rules[i].Target = &stack.DNATTarget{NetworkProtocol: tc.proto, Addr: tc.backend, ChangeAddress: true}
-			table.Rules[i+1].Target = &stack.AcceptTarget{}
-			ipt.ForceReplaceTable(stack.NATID, table, tc.src.Is6())
+			setOutputDNAT(s, tc.proto, tc.backend)
 
 			ep, err := s.NewEndpoint(udp.ProtocolNumber, tc.proto, &waiter.Queue{})
 			if err != nil {
