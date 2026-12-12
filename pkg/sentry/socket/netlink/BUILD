@@ -58,6 +58,7 @@ go_test(
         "//pkg/marshal/primitive",
         "//pkg/sentry/socket/netlink/genetlink",
         "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/netlink/port",
         "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",
         "//pkg/state",
