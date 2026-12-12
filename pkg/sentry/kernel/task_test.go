@@ -361,25 +361,30 @@ func TestShmGetAfterOwnershipTransfer(t *testing.T) {
 	defer seg.DecRef(ctx)
 
 	for _, test := range []struct {
-		mode    uint16
-		request linux.FileMode
-		want    error
+		mode      uint16
+		request   linux.FileMode
+		create    bool
+		exclusive bool
+		want      error
 	}{
 		{mode: 0400, request: 0444},
 		{mode: 0400, request: 0204, want: linuxerr.EACCES},
 		{mode: 0400, request: 0024, want: linuxerr.EACCES},
 		{mode: 0400, request: 0402, want: linuxerr.EACCES},
+		{mode: 0004, request: 0004, create: true, exclusive: true, want: linuxerr.EEXIST},
+		{mode: 0004, request: 0004, create: true, want: linuxerr.EACCES},
+		{mode: 0004, request: 0004, exclusive: true, want: linuxerr.EACCES},
 	} {
 		ds := linux.ShmidDS{ShmPerm: linux.IPCPerm{UID: 1001, GID: 1001, Mode: test.mode}}
 		if err := seg.Set(ctx, &ds); err != nil {
 			t.Fatal(err)
 		}
-		got, err := r.FindOrCreate(ctx, r, creator, 1, key, 1, test.request, false, false, false)
+		got, err := r.FindOrCreate(ctx, r, creator, 1, key, 1, test.request, false, test.create, test.exclusive)
 		if got != nil {
 			got.DecRef(ctx)
 		}
 		if !errors.Is(err, test.want) {
-			t.Errorf("shmget with mode %#o, request %#o: got %v, want %v", test.mode, test.request, err, test.want)
+			t.Errorf("shmget with mode %#o, request %#o, create=%t, exclusive=%t: got %v, want %v", test.mode, test.request, test.create, test.exclusive, err, test.want)
 		}
 	}
 }
