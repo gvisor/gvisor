@@ -1393,7 +1393,13 @@ type NICInfo struct {
 	// MTU is the maximum transmission unit.
 	MTU uint32
 
+	// Stats holds live counters that continue to change after enumeration.
 	Stats tcpip.NICStats
+
+	// RxPackets, RxBytes, TxPackets and TxBytes are a consistent snapshot
+	// of the link counters at enumeration time.
+	RxPackets, RxBytes uint64
+	TxPackets, TxBytes uint64
 
 	// NetworkStats holds the stats of each NetworkEndpoint bound to the NIC.
 	NetworkStats map[tcpip.NetworkProtocolNumber]NetworkEndpointStats
@@ -1475,6 +1481,13 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 		MulticastForwarding: make(map[tcpip.NetworkProtocolNumber]bool),
 		Kind:                nic.kind,
 	}
+
+	nic.packetStatsMu.Lock()
+	info.RxPackets = info.Stats.Rx.Packets.Value()
+	info.RxBytes = info.Stats.Rx.Bytes.Value()
+	info.TxPackets = info.Stats.Tx.Packets.Value()
+	info.TxBytes = info.Stats.Tx.Bytes.Value()
+	nic.packetStatsMu.Unlock()
 
 	for proto := range s.networkProtocols {
 		if forwarding, ok := forwardingValue(nic.forwarding, proto, id, "forwarding"); ok {

@@ -189,6 +189,9 @@ type Interface struct {
 
 	// Kind is the link kind (e.g. "veth", "bridge").
 	Kind string
+
+	// Stats holds the counters for this interface at enumeration time, if available.
+	Stats *StatDev
 }
 
 // InterfaceAddr contains information about a network interface address.

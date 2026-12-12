@@ -22,8 +22,10 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/syserr"
@@ -41,6 +43,48 @@ func TestDestroyNilStack(t *testing.T) {
 	}
 	// This should not panic.
 	s.Destroy()
+}
+
+func TestLinkStatsDuringTraffic(t *testing.T) {
+	s := netstack.NewStack(stack.New(stack.Options{}), 1)
+	defer s.Stack.Destroy()
+	if err := s.Stack.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{Name: "lo"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+
+	const (
+		size  = 64
+		count = 4096
+	)
+	start := make(chan struct{})
+	done := make(chan tcpip.Error, 1)
+	go func() {
+		payload := make([]byte, size)
+		<-start
+		for range count {
+			if err := s.Stack.WriteRawPacket(1, 0, buffer.MakeWithData(payload)); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	close(start)
+	for range count {
+		stats := s.Interfaces()[1].Stats
+		if stats[0] != size*stats[1] || stats[8] != size*stats[9] {
+			t.Errorf("inconsistent counters for %d-byte packets: RX %d bytes/%d packets, TX %d bytes/%d packets", size, stats[0], stats[1], stats[8], stats[9])
+			break
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("WriteRawPacket: %v", err)
+	}
+	want := inet.StatDev{0: count * size, 1: count, 8: count * size, 9: count}
+	if got := *s.Interfaces()[1].Stats; got != want {
+		t.Errorf("loopback counters after traffic = %v, want %v", got, want)
+	}
 }
 
 func TestRemoveRouteRemovesFirstMatchOnly(t *testing.T) {
