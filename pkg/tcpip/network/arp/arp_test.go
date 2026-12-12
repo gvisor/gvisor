@@ -434,6 +434,9 @@ func TestCrossInterfaceRequest(t *testing.T) {
 		unnumbered     bool
 		wantReply      bool
 	}{
+		{name: "local sender on another NIC", sender: unknownAddr, target: stackAddr, reverseNIC: nicID},
+		{name: "local sender on ingress", sender: stackAddr, target: unknownAddr, reverseNIC: nicID},
+		{name: "local sender for proxy target", sender: unknownAddr, target: proxyTarget, reverseNIC: nicID},
 		{name: "strict matching route", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: nicID, wantReply: true},
 		{name: "strict asymmetric route", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: otherNIC},
 		{name: "loose asymmetric route", sender: remoteAddr, target: unknownAddr, mode: 2, reverseNIC: otherNIC, wantReply: true},
