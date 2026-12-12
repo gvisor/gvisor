@@ -102,7 +102,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 		cn.stateMu.RUnlock()
 		return ConntrackEntry{}, false
 	}
-	tcpState, replySeen := cn.tcb.State(), cn.replySeen
+	tcpState, replySeen, assured := cn.tcb.State(), cn.replySeen, cn.assured
 	mark, counters := cn.mark, cn.counters
 	cn.stateMu.RUnlock()
 
@@ -133,7 +133,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 	}
 	switch e.Original.TransProto {
 	case header.UDPProtocolNumber:
-		if replySeen {
+		if assured {
 			e.Status |= conntrackStatusAssured
 		}
 	case header.TCPProtocolNumber:

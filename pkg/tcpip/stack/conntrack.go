@@ -43,6 +43,7 @@ const numBuckets = 1 << 14
 const (
 	establishedTimeout   time.Duration = 5 * 24 * time.Hour
 	unestablishedTimeout time.Duration = 120 * time.Second
+	datagramTimeout      time.Duration = 30 * time.Second
 )
 
 // ConnTrackState represents the state of a connection.
@@ -211,6 +212,9 @@ type conn struct {
 	mark uint32
 	// +checklocks:stateMu
 	counters [2]ConntrackCounters
+	created tcpip.MonotonicTime
+	// +checklocks:stateMu
+	assured bool
 }
 
 // timedOut returns whether the connection timed out based on its state.
@@ -223,8 +227,17 @@ func (cn *conn) timedOut(now tcpip.MonotonicTime) bool {
 // +checklocksread:cn.stateMu
 func (cn *conn) remainingLocked(now tcpip.MonotonicTime) time.Duration {
 	timeout := unestablishedTimeout
-	if cn.tcb.State() == tcpconntrack.ResultAlive {
-		timeout = establishedTimeout
+	switch cn.original.tupleID.transProto {
+	case header.UDPProtocolNumber:
+		if !cn.assured {
+			timeout = datagramTimeout
+		}
+	case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
+		timeout = datagramTimeout
+	case header.TCPProtocolNumber:
+		if cn.tcb.State() == tcpconntrack.ResultAlive {
+			timeout = establishedTimeout
+		}
 	}
 	return timeout - now.Sub(cn.lastUsed)
 }
@@ -246,6 +259,9 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 
 	// Mark the connection as having been used recently so it isn't reaped.
 	cn.lastUsed = cn.ct.clock.NowMonotonic()
+	if pkt.TransportProtocolNumber == header.UDPProtocolNumber && cn.replySeen && cn.lastUsed.Sub(cn.created) > 2*time.Second {
+		cn.assured = true
+	}
 	if reply {
 		cn.replySeen = true
 	}
@@ -581,6 +597,7 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 			original: tuple{tupleID: tid},
 			reply:    tuple{tupleID: tid.reply(), reply: true},
 			lastUsed: now,
+			created:  now,
 		}
 		conn.original.conn = conn
 		conn.reply.conn = conn

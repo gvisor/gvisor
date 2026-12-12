@@ -288,7 +288,7 @@ func TestNATedConnectionReap(t *testing.T) {
 
 	// Time must advance past the unestablished timeout for a connection to be
 	// reaped.
-	clock.Advance(unestablishedTimeout)
+	clock.Advance(datagramTimeout)
 	reapAndCheckForConnections()
 
 	// Connection should now be reaped.
