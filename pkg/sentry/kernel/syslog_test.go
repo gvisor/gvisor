@@ -19,8 +19,27 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
+
+func TestRestrictedKernelLogRequiresRootNamespaceSyslog(t *testing.T) {
+	ns := auth.NewRootUserNamespace()
+	k := Kernel{rootUserNamespace: ns}
+	creds := auth.NewRootCredentials(ns)
+	creds.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_SYS_ADMIN)
+	if k.CanReadKernelLog(creds) {
+		t.Error("CAP_SYS_ADMIN alone permitted a restricted log action")
+	}
+	creds.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_SYSLOG)
+	if !k.CanReadKernelLog(creds) {
+		t.Error("CAP_SYSLOG alone did not permit a restricted log action")
+	}
+	if k.CanReadKernelLog(auth.NewRootCredentials(auth.NewRootUserNamespace())) {
+		t.Error("capabilities outside the kernel's root namespace permitted a restricted log action")
+	}
+}
 
 func TestKernelLogDescriptorEviction(t *testing.T) {
 	var log KernelLog

@@ -233,7 +233,7 @@ func (l *KernelLog) SetDmesgRestrict(restrict bool) {
 
 // CanReadKernelLog reports whether creds can perform restricted log operations.
 func (k *Kernel) CanReadKernelLog(creds *auth.Credentials) bool {
-	return creds.HasCapabilityIn(linux.CAP_SYSLOG, k.rootUserNamespace) || creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, k.rootUserNamespace)
+	return creds.HasCapabilityIn(linux.CAP_SYSLOG, k.rootUserNamespace)
 }
 
 // PrintkLevels returns the current, default-message, minimum, and default
