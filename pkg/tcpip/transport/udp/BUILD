@@ -75,14 +75,21 @@ go_test(
 go_test(
     name = "udp_test",
     size = "small",
-    srcs = ["codec_queue_benchmark_test.go"],
+    srcs = [
+        "codec_queue_benchmark_test.go",
+        "conntrack_test.go",
+    ],
     embed = [":udp"],
     deps = [
         "//pkg/buffer",
         "//pkg/state",
         "//pkg/state/wire",
         "//pkg/tcpip",
+        "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/nftables",
         "//pkg/tcpip/stack",
+        "//pkg/waiter",
     ],
 )
