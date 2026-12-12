@@ -155,6 +155,45 @@ func TestIOAsyncDrainAtAncestorRate(t *testing.T) {
 	})
 }
 
+func TestIOPauseDrainsAcceptedWritesAndPreservesDebt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &ioScheduler{}
+		group := &ioController{scheduler: s}
+		s.setPolicy(group, 7, ioPolicy{limits: ioLimits{wbps: 1}})
+		drain := make(chan struct{})
+		ctx := context.WithValue(&dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}, kernel.CtxAIODrain, (<-chan struct{})(drain))
+		start := time.Now()
+		done := make(chan error, 2)
+		for range 2 {
+			go func() {
+				complete, err := group.AcquireIO(ctx, 7, kernel.BackingWrite)
+				if err == nil {
+					complete(ctx, kernel.BackingIOStats{Writes: 1, WriteBytes: 4096})
+				}
+				done <- err
+			}()
+			synctest.Wait()
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("write returned before pause: %v", err)
+		default:
+		}
+		close(drain)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatalf("lost accepted write: %v", err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("checkpoint waited %v for write debt", elapsed)
+		}
+		if debt := time.Until(group.service[7].nextWrite); debt != 8192*time.Second {
+			t.Fatalf("unpaid write service = %v, want 8192s", debt)
+		}
+	})
+}
+
 func TestIOCappingChangeWakesPendingTransfers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &ioScheduler{}

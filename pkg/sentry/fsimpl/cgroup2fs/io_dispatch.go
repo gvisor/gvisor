@@ -58,6 +58,16 @@ type ioRequest struct {
 	group *ioController
 	minor uint32
 	op    kernel.BackingIOOperation
+	drain <-chan struct{}
+}
+
+func (r *ioRequest) draining() bool {
+	select {
+	case <-r.drain:
+		return true
+	default:
+		return false
+	}
 }
 
 func (d *ioDevice) notify() {
@@ -191,7 +201,7 @@ func (d *ioDevice) selectNext(now time.Time) (*ioRequest, time.Time) {
 	var best *ioRequest
 	var earliest time.Time
 	for _, r := range d.queue {
-		if when := r.readyAt(r.op); when.After(now) {
+		if when := r.readyAt(r.op); when.After(now) && !r.draining() {
 			if earliest.IsZero() || when.Before(earliest) {
 				earliest = when
 			}
@@ -204,11 +214,21 @@ func (d *ioDevice) selectNext(now time.Time) (*ioRequest, time.Time) {
 	return best, earliest
 }
 
-func waitForDispatch(ctx context.Context, changed chan struct{}, at time.Time) error {
+func (r *ioRequest) waitForDispatch(ctx context.Context, changed chan struct{}, at time.Time) error {
 	if at.IsZero() {
 		return ctx.Block(changed)
 	}
 	if delay := time.Until(at); delay > 0 {
+		if r.drain != nil {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-r.drain:
+			case <-changed:
+			case <-timer.C:
+			}
+			return nil
+		}
 		left, err := ctx.BlockWithTimeout(changed, true, delay)
 		if left > 0 {
 			return err
@@ -230,7 +250,8 @@ func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.B
 		d = &ioDevice{}
 		s.devices[minor] = d
 	}
-	r := &ioRequest{group: ic, minor: minor, op: op}
+	drain, _ := ctx.Value(kernel.CtxAIODrain).(<-chan struct{})
+	r := &ioRequest{group: ic, minor: minor, op: op, drain: drain}
 	d.queue = append(d.queue, r)
 	defer func() {
 		i := slices.Index(d.queue, r)
@@ -250,7 +271,7 @@ func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.B
 		}
 		ch := d.wakeup()
 		s.mu.Unlock()
-		err := waitForDispatch(ctx, ch, wake)
+		err := r.waitForDispatch(ctx, ch, wake)
 		s.mu.Lock()
 		if err != nil {
 			return nil, err
@@ -327,10 +348,10 @@ func (r *ioRequest) complete(ctx context.Context, transfer kernel.BackingIOStats
 	}
 	// Charge completed bytes, not the size requested by the guest. The
 	// issuing goroutine pays the debt even for the final accepted AIO.
-	for deadline.After(time.Now()) {
+	for deadline.After(time.Now()) && !r.draining() {
 		ch := d.wakeup()
 		s.mu.Unlock()
-		err := waitForDispatch(ctx, ch, deadline)
+		err := r.waitForDispatch(ctx, ch, deadline)
 		s.mu.Lock()
 		if err != nil {
 			return
