@@ -175,4 +175,3 @@ func TestVisitForkTranslationsStopsAtUpperPage64K(t *testing.T) {
 	use64KPagesForTest(t)
 	testVisitForkTranslationsStopsAtUpperPage(t)
 }
-

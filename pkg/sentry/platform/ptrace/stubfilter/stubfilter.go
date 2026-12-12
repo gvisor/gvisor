@@ -92,8 +92,8 @@ func Program(defaultAction seccomp.Action, vars precompiledseccomp.Values) *secc
 				unix.SYS_KILL:   seccomp.PerArg{seccomp.AnyValue{}, seccomp.EqualTo(unix.SIGSTOP)},
 
 				// Injected to support the address space operations.
-				unix.SYS_MMAP:     seccomp.MatchAll{},
-				unix.SYS_MUNMAP:   seccomp.MatchAll{},
+				unix.SYS_MMAP:   seccomp.MatchAll{},
+				unix.SYS_MUNMAP: seccomp.MatchAll{},
 				unix.SYS_MPROTECT: seccomp.And{
 					seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.BitsAllowlist(unix.PROT_READ | unix.PROT_WRITE | unix.PROT_EXEC)},
 					seccomp.PerArg{seccomp.RuleIP: seccomp.GreaterThanOrEqual(vars.GetUint64(stubStartVar))},

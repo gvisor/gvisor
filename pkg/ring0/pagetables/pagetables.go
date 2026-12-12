@@ -360,9 +360,9 @@ type ParkedTranslations struct {
 }
 
 type parkedTranslation struct {
-	ar hostarch.AddrRange
+	ar       hostarch.AddrRange
 	physical uintptr
-	opts MapOpts
+	opts     MapOpts
 }
 
 // VisitForkTranslations visits only current valid leaves and parked leaves,
@@ -371,7 +371,7 @@ type parkedTranslation struct {
 func (p *ParkedTranslations) VisitForkTranslations(pt *PageTables, ar hostarch.AddrRange, visit func(hostarch.AddrRange) error) error {
 	var run hostarch.AddrRange
 	for cursor := ar.Start; cursor < ar.End; {
-		base, _, size, _ := pt.lookup(cursor &^ hostarch.Addr(pteSize - 1), ar.End)
+		base, _, size, _ := pt.lookup(cursor&^hostarch.Addr(pteSize-1), ar.End)
 		if size == 0 || base >= ar.End {
 			break
 		}
@@ -417,9 +417,9 @@ func (p *ParkedTranslations) Forget(ar hostarch.AddrRange) {
 		if e.ar.Start < overlap.Start {
 			if overlap.End < e.ar.End {
 				tail := parkedTranslation{
-					ar: hostarch.AddrRange{Start: overlap.End, End: e.ar.End},
-					physical: e.physical+uintptr(overlap.End-e.ar.Start),
-					opts: e.opts,
+					ar:       hostarch.AddrRange{Start: overlap.End, End: e.ar.End},
+					physical: e.physical + uintptr(overlap.End-e.ar.Start),
+					opts:     e.opts,
 				}
 				e.ar.End = overlap.Start
 				p.entries = append(p.entries, tail)
@@ -430,12 +430,12 @@ func (p *ParkedTranslations) Forget(ar hostarch.AddrRange) {
 			continue
 		}
 		if overlap.End < e.ar.End {
-			e.physical += uintptr(overlap.End-e.ar.Start)
+			e.physical += uintptr(overlap.End - e.ar.Start)
 			e.ar.Start = overlap.End
 			i++
 			continue
 		}
-		last := len(p.entries)-1
+		last := len(p.entries) - 1
 		p.entries[i] = p.entries[last]
 		p.entries = p.entries[:last]
 	}
@@ -453,7 +453,7 @@ func (p *ParkedTranslations) Protect(pt *PageTables, ar hostarch.AddrRange, at h
 			break
 		}
 		mapped := hostarch.AddrRange{Start: max(cursor, base), End: base + min(hostarch.Addr(size), ar.End-base)}
-		phys += uintptr(mapped.Start-base)
+		phys += uintptr(mapped.Start - base)
 		cursor = mapped.End
 		if !at.Any() {
 			changed = true
