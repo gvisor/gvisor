@@ -131,6 +131,30 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 	}
 }
 
+func TestRefaultsCannotDeferOOMIndefinitely(t *testing.T) {
+	ctx := context.Background()
+	page := uint64(hostarch.PageSize)
+	c := &cgroup{fs: &filesystem{kernel: &kernel.Kernel{}}}
+	m := &memory{c: c, id: 7}
+	m.maxBytes.Store(int64(page))
+	c.fs.treeMu.Lock()
+	defer c.fs.treeMu.Unlock()
+	c.ctrls[kernel.Cgroup2Memory] = m
+	c.closestCtrls.Store(&c.ctrls)
+	charged := make(map[uint32]pgalloc.CgroupMemoryStats)
+	progress := map[uint32]bool{m.id: true}
+	for i, pages := range []uint64{4, 3, 2, 2} {
+		var s pgalloc.CgroupMemoryStats
+		s.Tmpfs = 2 * page
+		s.Anonymous = (pages - 2) * page
+		charged[m.id] = s
+		checkMemorySubtree(ctx, c, charged, progress)
+		if got := m.events[memoryOOM].Load(); (got != 0) != (i == 3) {
+			t.Fatalf("scan %d with %d pages after reclaim: got %d OOM events, want OOM only on stalled scan", i, pages, got)
+		}
+	}
+}
+
 func TestPressureReclaimsAnonymousPagesBeforeOOM(t *testing.T) {
 	ctx := context.Background()
 	page := uint64(hostarch.PageSize)
