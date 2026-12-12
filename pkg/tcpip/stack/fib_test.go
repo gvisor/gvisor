@@ -321,9 +321,12 @@ func TestTCPRestoreRemapsOnlyBoundSourceNIC(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		wantNIC tcpip.NICID
+		device  tcpip.NICID
+		egress  tcpip.NICID
 	}{
-		{"unbound", 0},
-		{"bound", sourceNIC},
+		{"unbound", 0, 0, fibWG0},
+		{"bound", sourceNIC, 0, fibWG0},
+		{"bound to device", sourceNIC, fibEth0, fibEth0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testcontext.New(t, 1500)
@@ -331,6 +334,9 @@ func TestTCPRestoreRemapsOnlyBoundSourceNIC(t *testing.T) {
 			c.Stack().SetAllowLiveTCPMigration(true)
 			c.Stack().SetRemoveConf(true)
 			c.Create(-1)
+			if err := c.EP.SocketOptions().SetBindToDevice(int32(tc.device)); err != nil {
+				t.Fatalf("SetBindToDevice: %v", err)
+			}
 			if tc.wantNIC != 0 {
 				if err := c.EP.Bind(tcpip.FullAddress{NIC: fibEth0, Addr: testcontext.StackAddr}); err != nil {
 					t.Fatalf("Bind: %v", err)
@@ -339,14 +345,16 @@ func TestTCPRestoreRemapsOnlyBoundSourceNIC(t *testing.T) {
 			c.Connect(testcontext.TestInitialSequenceNumber, 30000, nil)
 
 			restored := loadTCPStack(t, c.Stack())
+			egress := channel.New(8, 1500, "")
 			for _, n := range []struct {
 				id   tcpip.NICID
 				addr netip.Prefix
+				link *channel.Endpoint
 			}{
-				{sourceNIC, testcontext.StackAddrWithPrefix},
-				{fibWG0, tcpip.FullPrefix(fibAddr(10, 9, 0, 2))},
+				{sourceNIC, testcontext.StackAddrWithPrefix, channel.New(8, 1500, "")},
+				{tc.egress, tcpip.FullPrefix(fibAddr(10, 9, 0, 2)), egress},
 			} {
-				if err := restored.CreateNIC(n.id, channel.New(8, 1500, "")); err != nil {
+				if err := restored.CreateNIC(n.id, n.link); err != nil {
 					t.Fatalf("CreateNIC(%d): %v", n.id, err)
 				}
 				addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: n.addr}
@@ -361,7 +369,10 @@ func TestTCPRestoreRemapsOnlyBoundSourceNIC(t *testing.T) {
 			if err := restored.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
 				t.Fatalf("AddRule: %v", err)
 			}
-			restored.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: rule.Table}}})
+			restored.SetRouteTable([]tcpip.Route{
+				{Destination: header.IPv4EmptySubnet, NIC: tc.egress, RouteAttrs: tcpip.RouteAttrs{Table: rule.Table}},
+				{Destination: header.IPv4EmptySubnet, NIC: sourceNIC},
+			})
 			restored.Restore()
 			for _, ep := range restored.RegisteredEndpoints() {
 				e, ok := ep.(*tcp.Endpoint)
@@ -371,6 +382,17 @@ func TestTCPRestoreRemapsOnlyBoundSourceNIC(t *testing.T) {
 				local, err := e.GetLocalAddress()
 				if err != nil || local.Addr != testcontext.StackAddr || local.NIC != tc.wantNIC {
 					t.Fatalf("GetLocalAddress = (%+v, %v), want %s on NIC %d", local, err, testcontext.StackAddr, tc.wantNIC)
+				}
+				if _, err := e.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write after migration: %v", err)
+				}
+				pkt := egress.Read()
+				if pkt == nil {
+					t.Fatalf("no packet on NIC %d after migration", tc.egress)
+				}
+				defer pkt.DecRef()
+				if got := pkt.Network().SourceAddress(); got != testcontext.StackAddr {
+					t.Fatalf("source = %s, want %s", got, testcontext.StackAddr)
 				}
 				return
 			}
