@@ -125,9 +125,6 @@ analyzers:
     external: # Enabled.
   checklocks:
     checklocks_tests: # Enabled.
-    internal:
-      exclude:
-        - "^-$" # b/181776900: analyzer fails on buildkite.
   shadow: # Disable for now.
     generated:
       exclude: [".*"]

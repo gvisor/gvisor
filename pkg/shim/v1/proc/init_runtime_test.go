@@ -626,7 +626,7 @@ func TestRuntimeDeadlineIncludesLockWait(t *testing.T) {
 	mu := &p.mu
 	mu.Lock()
 	start := time.Now()
-	timer := time.AfterFunc(50*time.Millisecond, mu.Unlock)
+	timer := time.AfterFunc(50*time.Millisecond, mu.Unlock) // +checklocksignore=already unlocked or locked differently: the timer releases the lock acquired above.
 	defer timer.Stop()
 	ctx, unlock, err := lockRuntimeFor(mu, context.Background(), time.Second)
 	if err != nil {

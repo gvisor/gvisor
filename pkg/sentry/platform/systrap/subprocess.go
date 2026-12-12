@@ -1173,7 +1173,7 @@ func initSysmsgThreadPriority() {
 // createSysmsgThread creates a new sysmsg thread.
 // The thread starts processing any available context in the context queue.
 func (s *subprocess) createSysmsgThread() error {
-	return s.withAliveRLock(s.createSysmsgThreadLocked)
+	return s.withAliveRLock(s.createSysmsgThreadLocked) // +checklocksignore=to call createSysmsgThreadLocked, but not held: withAliveRLock holds the read lock across the call.
 }
 
 // +checklocksread:s.aliveMu
