@@ -407,6 +407,46 @@ func TestMemoryMaxReclaimsProtectedCacheBeforeOOM(t *testing.T) {
 	}
 }
 
+func TestIdleMemoryMaxDoesNotRepeatPressureEvents(t *testing.T) {
+	root, mf := newReclaimHierarchy(t)
+	limited := newMemoryGroup(root, 2)
+	ctx := context.WithValue(context.Background(), pgalloc.CtxMemoryCgroupID, limited.id)
+	charge := func() {
+		t.Helper()
+		fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{
+			Kind:       usage.Tmpfs,
+			Charge:     pgalloc.MemoryCgroupChargeFromContext(ctx),
+			ReaderFunc: safemem.ZeroSeq,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { mf.DecRef(fr) })
+	}
+	charge()
+	limit := memoryMax{m: limited}
+	if _, err := limit.Write(ctx, nil, usermem.BytesIOSequence([]byte("0")), 0); err != nil {
+		t.Fatal(err)
+	}
+	if limited.localEvents[memoryOOM].Load() != 1 {
+		t.Fatal("blocking memory.max did not attempt OOM handling for unreclaimable tmpfs")
+	}
+	for want := uint64(1); want <= 2; want++ {
+		if want == 2 {
+			charge()
+		}
+		for range 3 {
+			root.c.checkMemoryLimits(ctx, []*memory{limited})
+		}
+		if got, oom := limited.localEvents[memoryHitMax].Load(), limited.localEvents[memoryOOM].Load(); got != want || oom != 1 {
+			t.Fatalf("with %d persistent tmpfs pages: max = %d, oom = %d; want %d and 1", want, got, oom, want)
+		}
+		if root.events[memoryHitMax].Load() != want || root.events[memoryOOM].Load() != 1 {
+			t.Fatal("idle polls notified an ancestor of pressure")
+		}
+	}
+}
+
 func TestNonblockingMemoryLimitsWaitForSubtreeCharge(t *testing.T) {
 	for _, name := range []string{"high", "max"} {
 		t.Run(name, func(t *testing.T) {

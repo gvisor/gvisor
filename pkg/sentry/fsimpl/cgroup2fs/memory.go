@@ -41,6 +41,8 @@ type memory struct {
 	events, localEvents         [memoryEventCount]atomicbitops.Uint64
 	eventsFile, localEventsFile *eventFile
 	oomGate                     oomGate
+	lastHighCharge              uint64
+	lastMaxCharge               uint64
 
 	// maxBytes is the memory limit representing the memory.max limit.
 	// +checkatomic

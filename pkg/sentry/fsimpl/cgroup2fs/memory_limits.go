@@ -240,8 +240,9 @@ func (root *cgroup) scanMemoryLimits(ctx context.Context, limited []*memory, max
 
 // +stateify savable
 type oomGate struct {
-	pending []*kernel.ThreadGroup
-	checks  uint8
+	requested bool
+	pending   []*kernel.ThreadGroup
+	checks    uint8
 }
 
 // allow waits for a killed process to leave and gives its pages another scan
@@ -327,12 +328,16 @@ func (scan *memoryLimitScan) checkMemorySubtree(ctx context.Context, c *cgroup) 
 		m.highDeferred.Store(0)
 		over := pressure.resident > high
 		pressure.nearLimit = pressure.nearLimit || over
-		if !m.overHigh.Swap(over) && over {
+		newCharge := pressure.lastCharge > m.lastHighCharge
+		if !m.overHigh.Swap(over) && over && newCharge {
 			m.recordMemoryEvent(ctx, memoryHitHigh)
 		}
-		if over && !scan.afterReclaim && pressure.hasCache {
-			c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh, m.id)
-			pressure.reclaim = true
+		if !scan.afterReclaim {
+			m.lastHighCharge = pressure.lastCharge
+			if over && pressure.hasCache && (newCharge || c.populated()) {
+				c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh, m.id)
+				pressure.reclaim = true
+			}
 		}
 	}
 	limit := uint64(m.maxBytes.Load())
@@ -346,16 +351,31 @@ func (scan *memoryLimitScan) checkMemorySubtree(ctx context.Context, c *cgroup) 
 		return pressure
 	}
 	if !scan.afterReclaim {
+		newPressure := scan.maxTarget == m || pressure.lastCharge > m.lastMaxCharge
+		if newPressure {
+			m.oomGate.requested = true
+			m.lastMaxCharge = pressure.lastCharge
+			m.recordMemoryEvent(ctx, memoryHitMax)
+		} else if !c.populated() {
+			m.oomGate = oomGate{}
+			return pressure
+		}
+		if pressure.hasCache {
+			scan.maxReclaim = c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimMax, m.id)
+			pressure.reclaim = true
+		}
+		if !m.oomGate.requested && len(m.oomGate.pending) == 0 {
+			return pressure
+		}
 		if scan.overMax == nil {
 			scan.overMax = make(map[*memory]struct{})
 		}
 		scan.overMax[m] = struct{}{}
-		m.recordMemoryEvent(ctx, memoryHitMax)
-		if pressure.hasCache {
-			scan.maxReclaim = c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimMax, m.id)
-		}
 	} else if _, over := scan.overMax[m]; over && !pressure.killed {
-		pressure.killed = m.killOverLimit(ctx, limit) // +checklocksforce: m.c is c.
+		m.oomGate.requested = false
+		if scan.maxTarget == m || c.populated() {
+			pressure.killed = scan.killOverLimit(ctx, m, limit) // +checklocksforce: m.c is c.
+		}
 	}
 	return pressure
 }
@@ -388,7 +408,7 @@ func selectOOMVictim(candidates []oomCandidate, limit uint64) oomCandidate {
 }
 
 // +checklocksread:m.c.fs.treeMu
-func (m *memory) killOverLimit(ctx context.Context, limit uint64) bool {
+func (scan *memoryLimitScan) killOverLimit(ctx context.Context, m *memory, limit uint64) bool {
 	var candidates []oomCandidate
 	fs := m.c.fs
 	fs.tasksMu.RLock()
@@ -414,8 +434,10 @@ func (m *memory) killOverLimit(ctx context.Context, limit uint64) bool {
 	if !m.oomGate.allow(true, present) {
 		return true
 	}
-	m.recordMemoryEvent(ctx, memoryOOM)
 	victim := selectOOMVictim(candidates, limit)
+	if scan.maxTarget == m || victim.pid != 0 {
+		m.recordMemoryEvent(ctx, memoryOOM)
+	}
 	if victim.pid == 0 {
 		return false
 	}
