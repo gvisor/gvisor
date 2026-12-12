@@ -752,6 +752,63 @@ func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	}
 }
 
+func TestMRemapMapCountHeadroom(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		move       MRemapMoveMode
+		remaining  int32
+		wantENOMEM bool
+	}{
+		{"move at threshold", MRemapMayMove, 3, true},
+		{"move above threshold", MRemapMayMove, 4, false},
+		{"fixed below threshold", MRemapMustMove, 4, true},
+		{"fixed at threshold", MRemapMustMove, 5, true},
+		{"fixed above threshold", MRemapMustMove, 6, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			src, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length: pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst, err := mm.MMap(ctx, memmap.MMapOpts{
+				Addr: src + pageSizeAddr, Fixed: true, Length: pageSize,
+				Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mm.CopyOut(ctx, src, []byte{42}, usermem.IOOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mm.CopyOut(ctx, dst, []byte{73}, usermem.IOOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			mm.policy.MaxMapCount.Store(2 + test.remaining)
+			moved, err := mm.MRemap(ctx, src, pageSize, 2*pageSize, MRemapOpts{Move: test.move, NewAddr: dst})
+			var buf [1]byte
+			if test.wantENOMEM {
+				if !linuxerr.Equals(linuxerr.ENOMEM, err) {
+					t.Errorf("MRemap returned (%#x, %v), want ENOMEM", moved, err)
+				}
+				if _, err := mm.CopyIn(ctx, dst, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 73 {
+					t.Errorf("destination after failed move: got %v, %v, want [73], nil", buf, err)
+				}
+				moved = src
+			} else if err != nil || moved == src || (test.move == MRemapMustMove && moved != dst) {
+				t.Fatalf("MRemap from %#x with destination %#x: got (%#x, %v)", src, dst, moved, err)
+			}
+			if _, err := mm.CopyIn(ctx, moved, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+				t.Errorf("source data at %#x: got %v, %v, want [42], nil", moved, buf, err)
+			}
+		})
+	}
+}
+
 // TestMRemapCopyOntoSource checks mremap(addr, 0, n, MREMAP_MAYMOVE |
 // MREMAP_FIXED, addr): unmapping the destination removes the source vma, so
 // MRemap must fail with EFAULT. Linux returns EFAULT here for shared mappings;

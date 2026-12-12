@@ -543,15 +543,15 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 	}
 
-	// Linux reserves space for the destination and up to two source splits.
-	if mm.availableVMAsLocked() < 3 {
-		return 0, linuxerr.ENOMEM
-	}
+	const moveHeadroom = 3
 
 	// Find a location for the new mapping.
 	var newAR hostarch.AddrRange
 	switch opts.Move {
 	case MRemapMayMove:
+		if mm.availableVMAsLocked() <= moveHeadroom {
+			return 0, linuxerr.ENOMEM
+		}
 		vma := vseg.ValuePtr()
 		newAddr, err := mm.findAvailableLocked(newSize, findAvailableOpts{
 			Mappable:  vma.mappable,
@@ -576,6 +576,9 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 		if (hostarch.AddrRange{oldAddr, oldEnd}).Overlaps(newAR) {
 			return 0, linuxerr.EINVAL
+		}
+		if mm.availableVMAsLocked() <= moveHeadroom+2 {
+			return 0, linuxerr.ENOMEM
 		}
 
 		// Check that the new region is valid.
