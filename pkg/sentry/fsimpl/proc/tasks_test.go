@@ -29,13 +29,17 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/devices/memdev"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 var (
@@ -60,6 +64,7 @@ var (
 		"fs":             linux.DT_DIR,
 		"gvisor":         linux.DT_DIR,
 		"irq":            linux.DT_DIR,
+		"kmsg":           linux.DT_REG,
 		"loadavg":        linux.DT_REG,
 		"meminfo":        linux.DT_REG,
 		"modules":        linux.DT_REG,
@@ -285,6 +290,482 @@ func TestSpecEnvironPermissions(t *testing.T) {
 	other := auth.NewUserCredentials(344, 2401, nil, nil, s.Creds.UserNamespace)
 	if _, err := s.VFS.OpenAt(s.Ctx, other, s.PathOpAtRoot(path), opts); !linuxerr.Equals(linuxerr.EACCES, err) {
 		t.Errorf("OpenAt(%q) as UID 344 got error %v, want EACCES", path, err)
+	}
+}
+
+func openLogSysctl(t *testing.T, s *testutil.System, name string) *vfs.FileDescription {
+	t.Helper()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/sys/kernel/"+name), &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatalf("open %s: %v", name, err)
+	}
+	return fd
+}
+
+func TestLogSysctlPermissionsUseEffectiveUID(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	withOverride := auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace)
+	withOverride.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	fsRoot := withOverride.Fork()
+	fsRoot.FilesystemKUID = auth.RootKUID
+	fsRoot.EffectiveCaps = 0
+	effectiveRoot := s.Creds.Fork()
+	effectiveRoot.FilesystemKUID = 1000
+	effectiveRoot.EffectiveCaps = 0
+	for _, name := range []string{"printk", "printk_devkmsg", "dmesg_restrict"} {
+		t.Run(name, func(t *testing.T) {
+			path := s.PathOpAtRoot("/proc/sys/kernel/" + name)
+			for _, creds := range []*auth.Credentials{withOverride, fsRoot} {
+				fd, err := s.VFS.OpenAt(s.Ctx, creds, path, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+				if err == nil {
+					fd.DecRef(s.Ctx)
+				}
+				if !linuxerr.Equals(linuxerr.EACCES, err) {
+					t.Errorf("open for write with fsuid %d: got %v, want EACCES", creds.FilesystemKUID, err)
+				}
+			}
+			fd, err := s.VFS.OpenAt(s.Ctx, effectiveRoot, path, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+			if err != nil {
+				t.Fatalf("open as effective root: %v", err)
+			}
+			defer fd.DecRef(s.Ctx)
+			ctx := auth.ContextWithCredentials(s.Ctx, withOverride)
+			if _, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("1\n")), vfs.WriteOptions{}); !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("write as non-root through root's fd: got %v, want EPERM", err)
+			}
+		})
+	}
+}
+
+func TestPrintkDevkmsgRequiresTrailingByte(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "printk_devkmsg")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	log.SetDevkmsgMode(kernel.DevkmsgOn)
+	for _, input := range []string{"off", "ratelimit", "off\n\n"} {
+		n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte(input)), vfs.WriteOptions{})
+		if n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) || log.DevkmsgMode() != kernel.DevkmsgOn {
+			t.Fatalf("write %q = %d, %v, mode = %v, want EINVAL and on", input, n, err, log.DevkmsgMode())
+		}
+	}
+	n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("off\n")), vfs.WriteOptions{})
+	if n != 4 || err != nil || log.DevkmsgMode() != kernel.DevkmsgOff {
+		t.Errorf("terminated write = %d, %v, mode = %v, want 4, nil, off", n, err, log.DevkmsgMode())
+	}
+}
+
+func TestNumericLogSysctlPosition(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	for _, name := range []string{"printk", "dmesg_restrict"} {
+		t.Run(name, func(t *testing.T) {
+			fd := openLogSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			for _, input := range []string{"1\n", "0\n"} {
+				n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte(input)), vfs.WriteOptions{})
+				if err != nil || n != int64(len(input)) {
+					t.Fatalf("write %q = %d, %v", input, n, err)
+				}
+			}
+			if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != 4 {
+				t.Errorf("position after writes = %d, %v, want 4", pos, err)
+			}
+			if _, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil {
+				t.Fatal(err)
+			}
+			var b [1]byte
+			buf := usermem.BytesIOSequence(b[:])
+			if n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); err != nil || n != 1 || b[0] != '1' {
+				t.Fatalf("first read = %d, %v, data: %q, want 1", n, err, b)
+			}
+			if n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+				t.Errorf("second read = %d, %v, want EOF", n, err)
+			}
+			if n, err := fd.PRead(s.Ctx, buf, 1, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+				t.Errorf("pread at 1 = %d, %v, want EOF", n, err)
+			}
+		})
+	}
+}
+
+func TestLogSysctlTransferLimit(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	before := log.PrintkLevels()
+	size := 4 << 20
+	switch hostarch.PageShift {
+	case 14:
+		size = 32 << 20
+	case 16:
+		size = 512 << 20
+	}
+	faulting := usermem.IOSequence{
+		IO:    &usermem.BytesIO{},
+		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{End: hostarch.Addr(size)}),
+	}
+	unprivileged := auth.ContextWithCredentials(s.Ctx, auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace))
+	for _, name := range []string{"printk", "dmesg_restrict", "printk_devkmsg"} {
+		t.Run(name, func(t *testing.T) {
+			fd := openLogSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.Write(unprivileged, faulting, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("unprivileged oversized write = %d, %v, want EPERM", n, err)
+			}
+			if n, err := fd.Write(s.Ctx, faulting, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("oversized write = %d, %v, want ENOMEM", n, err)
+			}
+			for _, offset := range []int64{0, 100} {
+				if n, err := fd.PRead(s.Ctx, faulting, offset, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
+					t.Errorf("oversized pread at %d = %d, %v, want ENOMEM", offset, n, err)
+				}
+			}
+			if n, err := fd.Read(s.Ctx, faulting.TakeFirst(size-1), vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+				t.Errorf("read below limit = %d, %v, want EFAULT", n, err)
+			}
+			if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != 0 {
+				t.Errorf("position after rejected requests = %d, %v, want 0", pos, err)
+			}
+		})
+	}
+	if hostarch.PageShift == 12 {
+		fd := openLogSysctl(t, s, "printk")
+		defer fd.DecRef(s.Ctx)
+		data := bytes.Repeat([]byte{' '}, size)
+		copy(data, "5\n")
+		n, err := fd.Write(s.Ctx, usermem.BytesIOSequence(data), vfs.WriteOptions{})
+		if n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) || log.PrintkLevels() != before {
+			t.Errorf("oversized printk write = %d, %v, levels = %v, want ENOMEM and %v", n, err, log.PrintkLevels(), before)
+		}
+	}
+}
+
+func TestLogSysctlLargeWrites(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "printk")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	page := int(hostarch.PageSize)
+	data := bytes.Repeat([]byte{' '}, page+1)
+	copy(data, "5\n")
+	if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence(data[:page]), 0, vfs.WriteOptions{}); err != nil || n != int64(page) || log.PrintkLevels()[0] != 5 {
+		t.Fatalf("page write = %d, %v, levels = %v, want %d bytes and level 5", n, err, log.PrintkLevels(), page)
+	}
+	copy(data, "6\n")
+	data[page-1] = 'x'
+	if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence(data), 0, vfs.WriteOptions{}); err != nil || n != int64(len(data)) || log.PrintkLevels()[0] != 6 {
+		t.Fatalf("write beyond parse window = %d, %v, levels = %v, want %d bytes and level 6", n, err, log.PrintkLevels(), len(data))
+	}
+	copy(data, "3\n")
+	faulting := usermem.BytesIOSequence(data)
+	faulting.IO = &usermem.BytesIO{Bytes: data[:page]}
+	n, err := fd.PWrite(s.Ctx, faulting, 0, vfs.WriteOptions{})
+	if n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) || log.PrintkLevels()[0] != 6 {
+		t.Errorf("fault beyond parse window = %d, %v, levels = %v, want EFAULT and level 6", n, err, log.PrintkLevels())
+	}
+}
+
+func TestPrintkIntegerVector(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "printk")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	for _, tc := range []struct {
+		input string
+		n     int64
+		want  [4]int32
+	}{
+		{"0x1 010 -0X2\n", 13, [4]int32{1, 8, -2, 7}},
+		{"5 bad\n", 0, [4]int32{5, 4, 1, 7}},
+		{"2 3 4 5 \t6\n", 9, [4]int32{2, 3, 4, 5}},
+		{"1 -2147483648 2147483648", 0, [4]int32{1, math.MinInt32, 1, 7}},
+		{"+1\n", 0, [4]int32{7, 4, 1, 7}},
+		{"0b1\n", 0, [4]int32{7, 4, 1, 7}},
+		{"0o1\n", 0, [4]int32{7, 4, 1, 7}},
+		{"1_0\n", 0, [4]int32{7, 4, 1, 7}},
+		{"1\r\n", 0, [4]int32{7, 4, 1, 7}},
+		{"000000000000000000001", 0, [4]int32{7, 4, 1, 7}},
+	} {
+		log.SetPrintkLevels([]int32{7, 4, 1, 7})
+		n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte(tc.input)), 0, vfs.WriteOptions{})
+		var wantErr error
+		if tc.n == 0 {
+			wantErr = linuxerr.EINVAL
+		}
+		if n != tc.n || !errors.Is(err, wantErr) {
+			t.Errorf("write %q = %d, %v, want %d, %v", tc.input, n, err, tc.n, wantErr)
+		}
+		if got := log.PrintkLevels(); got != tc.want {
+			t.Errorf("levels after %q = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestDmesgRestrictIntegerVector(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "dmesg_restrict")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	for _, input := range []string{"+1\n", "2\n", "-1\n"} {
+		n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte(input)), 0, vfs.WriteOptions{})
+		if n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) || log.DmesgRestrict() {
+			t.Errorf("write %q = %d, %v, restricted = %t, want EINVAL and false", input, n, err, log.DmesgRestrict())
+		}
+	}
+	n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte("0x1\n0")), 0, vfs.WriteOptions{})
+	if n != 4 || err != nil || !log.DmesgRestrict() {
+		t.Errorf("write past one field = %d, %v, restricted = %t, want 4, nil, true", n, err, log.DmesgRestrict())
+	}
+}
+
+func TestProcKmsgWritableOpen(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	path := s.PathOpAtRoot("/proc/kmsg")
+	opts := &vfs.OpenOptions{Flags: linux.O_RDWR}
+	withoutOverride := s.Creds.Fork()
+	withoutOverride.EffectiveCaps &^= auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	if fd, err := s.VFS.OpenAt(s.Ctx, withoutOverride, path, opts); err == nil {
+		fd.DecRef(s.Ctx)
+		t.Fatal("opened mode 0400 for write without DAC override")
+	} else if !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Fatalf("open without DAC override: got %v, want EACCES", err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, path, opts)
+	if err != nil {
+		t.Fatalf("open with DAC override: %v", err)
+	}
+	defer fd.DecRef(s.Ctx)
+	buf := usermem.BytesIOSequence([]byte("message"))
+	if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EIO, err) {
+		t.Errorf("write = %d, %v, want EIO", n, err)
+	}
+	if n, err := fd.PWrite(s.Ctx, buf, 37, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EIO, err) {
+		t.Errorf("pwrite = %d, %v, want EIO", n, err)
+	}
+}
+
+func TestProcKmsgConsumesSyslog(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/kmsg"), &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_NONBLOCK})
+	if err != nil {
+		t.Fatalf("OpenAt(/proc/kmsg): %v", err)
+	}
+	defer fd.DecRef(s.Ctx)
+	k := kernel.KernelFromContext(s.Ctx)
+	m, err := mm.NewMemoryManager(k, k.MemoryFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.DecUsers(s.Ctx)
+	null := usermem.IOSequence{IO: m, Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{End: 1})}
+	log := k.KernelLog()
+	log.Printk(kernel.LogInfo, "proc log marker")
+	unread := log.SyslogUnreadSize()
+	for _, size := range []int{1, 0} {
+		n, err := fd.PRead(s.Ctx, null.TakeFirst(size), 37, vfs.ReadOptions{})
+		if n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("pread(NULL, %d, 37) = %d, %v, want EINVAL", size, n, err)
+		}
+		if got := log.SyslogUnreadSize(); got != unread {
+			t.Fatalf("unread after null pread = %d, want %d", got, unread)
+		}
+	}
+	empty := usermem.BytesIOSequence(nil)
+	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); err != nil || n != 0 {
+		t.Fatalf("zero-length read with data = %d, %v, want 0, nil", n, err)
+	}
+	buf := make([]byte, log.SyslogUnreadSize())
+	n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil || n != int64(len(buf)) || !strings.HasSuffix(string(buf), "proc log marker\n") {
+		t.Fatalf("read(/proc/kmsg) = %d, %v, data: %q", n, err, buf)
+	}
+	if n := log.SyslogUnreadSize(); n != 0 {
+		t.Errorf("syslog still has %d bytes after draining /proc/kmsg", n)
+	}
+	if _, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		t.Errorf("read after draining /proc/kmsg: got %v, want EAGAIN", err)
+	}
+	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		t.Errorf("nonblocking zero-length read after drain = %d, %v, want EAGAIN", n, err)
+	}
+	if n, err := fd.Read(s.Ctx, null, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		t.Errorf("nonblocking read(NULL) after drain = %d, %v, want EAGAIN", n, err)
+	}
+	if err := fd.SetStatusFlags(s.Ctx, s.Creds, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := fd.Read(s.Ctx, null, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("blocking read(NULL) after drain = %d, %v, want EINVAL", n, err)
+	}
+	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); n != 0 || err != nil {
+		t.Errorf("blocking zero-length read after drain = %d, %v, want 0, nil", n, err)
+	}
+}
+
+func TestProcKmsgPositionDoesNotControlSyslog(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/kmsg"), &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_NONBLOCK})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	log.Printk(kernel.LogInfo, "positioned marker")
+	buf := make([]byte, log.SyslogUnreadSize())
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil || pos != 0 {
+		t.Fatalf("seek to start = %d, %v", pos, err)
+	}
+	if pos, err := fd.Seek(s.Ctx, 9, linux.SEEK_CUR); err != nil || pos != 9 {
+		t.Fatalf("relative seek = %d, %v", pos, err)
+	}
+	n, err := fd.PRead(s.Ctx, usermem.BytesIOSequence(buf), 37, vfs.ReadOptions{})
+	if err != nil || n != int64(len(buf)) || !bytes.HasSuffix(buf, []byte("positioned marker\n")) {
+		t.Fatalf("pread = %d, %v, data: %q", n, err, buf)
+	}
+	if log.SyslogUnreadSize() != 0 {
+		t.Fatal("pread did not consume the shared stream")
+	}
+	log.Printk(kernel.LogInfo, "ordinary marker")
+	n, err = fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil || !bytes.HasSuffix(buf[:n], []byte("ordinary marker\n")) {
+		t.Fatalf("read = %d, %v, data: %q", n, err, buf[:n])
+	}
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != 9 {
+		t.Errorf("position after reads = %d, %v, want 9", pos, err)
+	}
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_END); err != nil || pos != 0 {
+		t.Errorf("seek to end = %d, %v, want 0", pos, err)
+	}
+	for _, whence := range []int32{linux.SEEK_DATA, linux.SEEK_HOLE} {
+		if _, err := fd.Seek(s.Ctx, 0, whence); !linuxerr.Equals(linuxerr.ENXIO, err) {
+			t.Errorf("seek whence %d: got %v, want ENXIO", whence, err)
+		}
+	}
+}
+
+func openKmsgWriter(t *testing.T, s *testutil.System) *vfs.FileDescription {
+	t.Helper()
+	if err := memdev.Register(s.VFS); err != nil {
+		t.Fatalf("register mem devices: %v", err)
+	}
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, s.PathOpAtRoot("/kmsg"), &vfs.MknodOptions{
+		Mode: linux.ModeCharacterDevice | 0600, DevMajor: linux.MEM_MAJOR, DevMinor: 11,
+	}); err != nil {
+		t.Fatalf("mknod kmsg: %v", err)
+	}
+	writer, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/kmsg"), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatalf("open writer: %v", err)
+	}
+	return writer
+}
+
+func TestWriteOnlyKmsgReadiness(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openKmsgWriter(t, s)
+	defer fd.DecRef(s.Ctx)
+	if _, err := fd.Seek(s.Ctx, 0, linux.SEEK_END); err != nil {
+		t.Fatal(err)
+	}
+	if got := fd.Readiness(waiter.EventIn); got != 0 {
+		t.Fatalf("readiness at end = %v, want 0", got)
+	}
+	buf := usermem.BytesIOSequence([]byte("poll marker"))
+	if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); err != nil || n != buf.NumBytes() {
+		t.Fatalf("write = %d, %v", n, err)
+	}
+	if got := fd.Readiness(waiter.EventIn); got != waiter.EventIn {
+		t.Errorf("readiness after write = %v, want POLLIN", got)
+	}
+	if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Errorf("read on O_WRONLY = %v, want EBADF", err)
+	}
+}
+
+func TestKmsgReadSurvivesLastDescriptorClose(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	writer := openKmsgWriter(t, s)
+	defer writer.DecRef(s.Ctx)
+	for _, path := range []string{"/kmsg", "/proc/kmsg"} {
+		t.Run(path, func(t *testing.T) {
+			fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer fd.DecRef(s.Ctx)
+			table := kernel.KernelFromContext(s.Ctx).NewFDTable()
+			defer table.DecRef(s.Ctx)
+			fds, err := table.NewFDs(s.Ctx, 0, []*vfs.FileDescription{fd, fd}, kernel.FDFlags{})
+			if err != nil {
+				t.Fatalf("install descriptors: %v", err)
+			}
+			data := make([]byte, 4096)
+			buf := usermem.BytesIOSequence(data)
+			for {
+				n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{})
+				if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+					break
+				}
+				if err != nil || n == 0 {
+					t.Fatalf("draining log: got %d, %v", n, err)
+				}
+			}
+			entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp)
+			if err := fd.EventRegister(&entry); err != nil {
+				t.Fatal(err)
+			}
+			defer fd.EventUnregister(&entry)
+			closeFD := func(num int32) {
+				t.Helper()
+				removed := table.Remove(s.Ctx, num)
+				defer removed.DecRef(s.Ctx)
+				if err := removed.OnClose(s.Ctx); err != nil {
+					t.Fatalf("close(%d): %v", num, err)
+				}
+			}
+			closeFD(fds[0])
+			if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+				t.Fatalf("remaining descriptor read: got %v, want EAGAIN", err)
+			}
+			select {
+			case <-ch:
+				t.Fatal("closing a duplicate woke the reader")
+			default:
+			}
+			closeFD(fds[1])
+			select {
+			case <-ch:
+				t.Fatal("last close woke the reader")
+			default:
+			}
+			if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+				t.Fatalf("retry after last close: got %v, want EAGAIN", err)
+			}
+			const marker = "message after close\n"
+			if n, err := writer.Write(s.Ctx, usermem.BytesIOSequence([]byte(marker)), vfs.WriteOptions{}); err != nil || n != int64(len(marker)) {
+				t.Fatalf("write: got %d, %v", n, err)
+			}
+			select {
+			case <-ch:
+			default:
+				t.Fatal("new record did not wake the reader")
+			}
+			n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{})
+			if err != nil || !bytes.HasSuffix(data[:n], []byte(marker)) {
+				t.Errorf("retry after write: got %q, %v, want suffix %q", data[:n], err, marker)
+			}
+		})
 	}
 }
 
