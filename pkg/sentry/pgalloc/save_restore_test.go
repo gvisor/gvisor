@@ -301,11 +301,18 @@ func TestSkipInlineMemoryFileStopsAtInvalidMetadataField(t *testing.T) {
 }
 
 func TestSkipInlineMemoryFileRejectsUnrepresentableMetadataLength(t *testing.T) {
-	record := binary.LittleEndian.AppendUint64(nil, 1<<63)
+	record := binary.LittleEndian.AppendUint64(nil, math.MaxInt64)
+	if err := SkipInlineMemoryFile(bytes.NewReader(record)); !errors.Is(err, io.EOF) {
+		t.Fatalf("MaxInt64 metadata length: got %v, want EOF reading the first tag", err)
+	}
+
+	const length = uint64(math.MaxInt64) + 1
+	binary.LittleEndian.PutUint64(record, length)
 	const pages = "page contents"
 	r := bytes.NewReader(append(record, pages...))
-	if err := SkipInlineMemoryFile(r); err == nil || r.Len() != len(pages) {
-		t.Fatalf("oversize metadata: error = %v, unread page bytes = %d, want error and %d", err, r.Len(), len(pages))
+	want := fmt.Sprintf("invalid MemoryFile metadata length %d", length)
+	if err := SkipInlineMemoryFile(r); err == nil || err.Error() != want || r.Len() != len(pages) {
+		t.Fatalf("error = %v, unread page bytes = %d, want %q and %d", err, r.Len(), want, len(pages))
 	}
 }
 
