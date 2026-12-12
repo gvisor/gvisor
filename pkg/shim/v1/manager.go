@@ -16,7 +16,6 @@ package v1
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,11 +25,13 @@ import (
 
 	types "github.com/containerd/containerd/api/types"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/pkg/identifiers"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/shim"
 	"github.com/containerd/containerd/v2/pkg/sys"
 	"github.com/containerd/log"
 	typeurl "github.com/containerd/typeurl/v2"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
@@ -98,38 +99,31 @@ func (m manager) Name() string {
 	return m.name
 }
 
-// resolveGrouping determines the grouping key from the OCI spec annotations.
-// It checks the containerd annotation first, then falls back to the CRI-O
-// annotation. If neither is found, it returns the container ID unchanged.
-func resolveGrouping(id string, annotations map[string]string) string {
-	if groupID, ok := annotations[kubernetesGroupAnnotation]; ok {
-		log.L.Debugf("group label found %v: %v", kubernetesGroupAnnotation, groupID)
-		return groupID
+// socketKey returns the shim socket key for the container with the given ID
+// and spec, which may be nil. A subcontainer uses the sandbox ID in its spec,
+// so that it joins the shim of its pod; other containers use their own ID.
+// The "runsc/" prefix keeps runsc apart from other shims, such as runc, that
+// also use the sandbox ID. containerd cleans the key as a path, so the sandbox
+// ID must be a valid identifier, or ".." could remove the prefix.
+func socketKey(id string, spec *specs.Spec) (string, error) {
+	if spec != nil && !specutils.IsRootContainer(spec) {
+		if sandboxID, ok := specutils.SandboxID(spec); ok {
+			if err := identifiers.Validate(sandboxID); err != nil {
+				return "", fmt.Errorf("invalid sandbox ID: %w", err)
+			}
+			id = sandboxID
+		}
 	}
-	if groupID, ok := annotations[specutils.CRIOSandboxIDAnnotation]; ok {
-		log.L.Debugf("group label found %v: %v", specutils.CRIOSandboxIDAnnotation, groupID)
-		return groupID
-	}
-	return id
+	return "runsc/" + id, nil
 }
 
 // Start implements shim.Manager.Start.
 func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (shim.BootstrapParams, error) {
-	grouping := id
-	enableGrouping := getEnableGrouping()
-	if enableGrouping {
-		// The config.json is always at the current directory by containerd.
-		configFile, err := os.Open("config.json")
-		if err != nil {
-			return shim.BootstrapParams{}, fmt.Errorf("failed to read config.json when starting shim: %w", err)
-		}
-		var readSpec spec
-		if err := json.NewDecoder(configFile).Decode(&readSpec); err != nil {
-			configFile.Close()
-			return shim.BootstrapParams{}, err
-		}
-		configFile.Close()
-		grouping = resolveGrouping(id, readSpec.Annotations)
+	// containerd writes config.json to the current directory, unless the
+	// container has no OCI spec.
+	spec, err := utils.ReadSpec(".")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return shim.BootstrapParams{}, fmt.Errorf("failed to read config.json when starting shim: %w", err)
 	}
 
 	cmd, err := newCommand(ctx, id, opts.Address, opts.Debug)
@@ -137,16 +131,18 @@ func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (sh
 		return shim.BootstrapParams{}, err
 	}
 
-	address, err := shim.SocketAddress(ctx, opts.Address, grouping, opts.Debug)
+	key, err := socketKey(id, spec)
+	if err != nil {
+		return shim.BootstrapParams{}, err
+	}
+	address, err := shim.SocketAddress(ctx, opts.Address, key, opts.Debug)
 	if err != nil {
 		return shim.BootstrapParams{}, err
 	}
 	socket, err := shim.NewSocket(address)
 	if err != nil {
-		// The only time where this would happen is if there is a bug and the socket
-		// was not cleaned up in the cleanup method of the shim or we are using the
-		// grouping functionality where the new process should be run with the same
-		// shim as an existing container.
+		// The socket is in use if another container of the pod already started
+		// the shim, or if a previous shim did not remove its socket.
 		if !shim.SocketEaddrinuse(err) {
 			return shim.BootstrapParams{}, fmt.Errorf("create new shim socket: %w", err)
 		}
@@ -250,14 +246,6 @@ func (manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
 		ExitedAt:   time.Now(),
 		ExitStatus: 128 + int(unix.SIGKILL),
 	}, nil
-}
-
-func getEnableGrouping() bool {
-	opts := runsc.GetRuntimeOptions()
-	if opts == nil {
-		return false
-	}
-	return opts.Grouping
 }
 
 func (m *manager) Info(ctx context.Context, optionsR io.Reader) (*types.RuntimeInfo, error) {
