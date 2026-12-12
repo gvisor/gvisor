@@ -1157,7 +1157,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		}
 	}
 	s.nics[id] = n
-	if n.kind == "tun" {
+	if n.kind == "tun" || linkForCheckpoint(ep) != nil {
 		s.preservedNICs[id] = n
 	}
 	if n.IsLoopback() {
@@ -1260,6 +1260,14 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 	if !ok {
 		return nil, &tcpip.ErrUnknownNICID{}
 	}
+	nic.packetWrites.mu.Lock()
+	if !closeLinkEndpoint && nic.packetWrites.active != 0 {
+		nic.packetWrites.mu.Unlock()
+		return nil, &tcpip.ErrEndpointBusy{}
+	}
+	nic.packetWrites.stopped = true
+	nic.packetWrites.mu.Unlock()
+
 	delete(s.nics, id)
 	delete(s.preservedNICs, id)
 
@@ -1271,9 +1279,12 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 	}
 	// s.mu protects Primary, so unlink the ports of a removed coordinator here
 	// rather than when its link endpoint is detached.
-	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
+	if b, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
 		for _, port := range s.nics {
 			if port.Primary == nic {
+				if err := b.DelNIC(port); err != nil {
+					return nil, err
+				}
 				port.Primary = nil
 			}
 		}
@@ -1328,6 +1339,16 @@ func (s *Stack) SetNICCoordinator(id tcpip.NICID, mid tcpip.NICID) tcpip.Error {
 	b, ok := m.NetworkLinkEndpoint.(CoordinatorNIC)
 	if !ok {
 		return &tcpip.ErrNotSupported{}
+	}
+	if nic.Primary == m {
+		return nil
+	}
+	if nic.Primary != nil {
+		old := nic.Primary.NetworkLinkEndpoint.(CoordinatorNIC)
+		if err := old.DelNIC(nic); err != nil {
+			return err
+		}
+		nic.Primary = nil
 	}
 	if err := b.AddNIC(nic); err != nil {
 		return err
@@ -1449,7 +1470,7 @@ func forwardingValue(forwardingFn forwardingFn, proto tcpip.NetworkProtocolNumbe
 // +checklocksread:s.mu
 func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	flags := NICStateFlags{
-		Up:          !nic.adminDown.Load(),
+		Up:          nic.IsAdminUp(),
 		Running:     nic.Enabled(),
 		Promiscuous: nic.Promiscuous(),
 		Loopback:    nic.IsLoopback(),
@@ -2113,15 +2134,19 @@ func (s *Stack) Neighbors(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumbe
 
 // AddStaticNeighbor statically associates an IP address to a MAC address.
 func (s *Stack) AddStaticNeighbor(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress) tcpip.Error {
-	s.mu.RLock()
-	nic, ok := s.nics[nicID]
-	s.mu.RUnlock()
+	return s.AddStaticNeighborWithOptions(nicID, protocol, addr, linkAddr, StaticNeighborOptions{Create: true, Replace: true})
+}
 
-	if !ok {
-		return &tcpip.ErrUnknownNICID{}
+type StaticNeighborOptions struct {
+	Create, Exclusive, Replace bool
+}
+
+func (s *Stack) AddStaticNeighborWithOptions(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress, opts StaticNeighborOptions) tcpip.Error {
+	cache, err := s.neighborCacheOf(nicID, protocol)
+	if err != nil {
+		return err
 	}
-
-	return nic.addStaticNeighbor(addr, protocol, linkAddr)
+	return cache.addStaticEntry(addr, linkAddr, opts)
 }
 
 // RemoveNeighbor removes an IP to MAC address association previously created
@@ -2320,8 +2345,11 @@ func (s *Stack) Destroy() {
 	s.Wait()
 }
 
-// Pause pauses any protocol level background workers.
+// Pause pauses any link endpoints and protocol level background workers.
 func (s *Stack) Pause() {
+	for _, link := range s.checkpointLinks() {
+		link.PauseLink()
+	}
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
@@ -2468,6 +2496,9 @@ func (s *Stack) Resume() {
 	for _, p := range s.transportProtocols {
 		p.proto.Resume()
 	}
+	for _, link := range s.checkpointLinks() {
+		link.ResumeLink()
+	}
 }
 
 // RegisterPacketEndpoint registers ep with the stack, causing it to receive
@@ -2571,7 +2602,7 @@ func (s *Stack) WriteRawPacketWithMark(nicID tcpip.NICID, proto tcpip.NetworkPro
 	})
 	defer pkt.DecRef()
 	pkt.NetworkProtocolNumber = proto
-	return nic.writeRawPacketWithLinkHeaderInPayload(pkt)
+	return nic.WriteRawPacketWithLinkHeaderInPayload(pkt)
 }
 
 // NetworkProtocolInstance returns the protocol instance in the stack for the
@@ -2974,7 +3005,7 @@ func (s *Stack) EnableAllNonLoopbackNICs() {
 	defer s.mu.Unlock()
 	s.externalNetworkingDisabled = false
 	for _, nic := range s.nics {
-		if !nic.IsLoopback() && !nic.adminDown.Load() {
+		if !nic.IsLoopback() && nic.IsAdminUp() {
 			nic.enable()
 		}
 	}

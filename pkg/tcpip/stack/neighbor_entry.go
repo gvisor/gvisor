@@ -104,6 +104,9 @@ type neighborEntryMu struct {
 	onResolve []func(LinkResolutionResult) `state:"nosave"`
 
 	// +checklocks:neighborEntryRWMutex
+	notifications neighborNotifications `state:"nosave"`
+
+	// +checklocks:neighborEntryRWMutex
 	isRouter bool
 
 	// +checklocks:neighborEntryRWMutex
@@ -114,6 +117,32 @@ type neighborEntryMu struct {
 
 	// +checklocks:neighborEntryRWMutex
 	pendingPackets []pendingPacket
+}
+
+type neighborNotifications []func()
+
+func (n *neighborNotifications) dispatch() {
+	for _, notify := range *n {
+		notify()
+	}
+}
+
+// +checklocksrelease:m.neighborEntryRWMutex
+func (m *neighborEntryMu) unlockInto(n *neighborNotifications) {
+	if *n == nil {
+		*n = m.notifications
+	} else {
+		*n = append(*n, m.notifications...)
+	}
+	m.notifications = nil
+	m.neighborEntryRWMutex.Unlock()
+}
+
+// +checklocksrelease:m.neighborEntryRWMutex
+func (m *neighborEntryMu) Unlock() {
+	var notifications neighborNotifications
+	m.unlockInto(&notifications)
+	notifications.dispatch()
 }
 
 // neighborEntry implements a neighbor entry's individual node behavior, as per
@@ -177,29 +206,28 @@ func newStaticNeighborEntry(cache *neighborCache, addr netip.Addr, linkAddr tcpi
 //
 // +checklocks:e.mu.neighborEntryRWMutex
 func (e *neighborEntry) notifyCompletionLocked(err tcpip.Error) {
+	ch := e.mu.done
+	if ch == nil {
+		return
+	}
 	res := LinkResolutionResult{LinkAddress: e.mu.neigh.LinkAddr, Err: err}
-	for _, callback := range e.mu.onResolve {
-		callback(res)
-	}
+	callbacks := e.mu.onResolve
 	e.mu.onResolve = nil
-	if ch := e.mu.done; ch != nil {
+	e.mu.done = nil
+	e.mu.notifications = append(e.mu.notifications, func() {
+		if err == nil {
+			e.cache.nic.linkResQueue.dequeue(ch, res.LinkAddress, nil)
+		}
+		for _, callback := range callbacks {
+			callback(res)
+		}
 		close(ch)
-		e.mu.done = nil
-		// Dequeue the pending packets asynchronously to not hold up the current
-		// goroutine as writing packets may be a costly operation.
-		//
-		// At the time of writing, when writing packets, a neighbor's link address
-		// is resolved (which ends up obtaining the entry's lock) while holding the
-		// link resolution queue's lock. Dequeuing packets asynchronously avoids a
-		// lock ordering violation.
-		//
-		// NB: this is equivalent to spawning a goroutine directly using the go
-		// keyword but allows tests that use manual clocks to deterministically
-		// wait for this work to complete.
-		e.cache.nic.stack.clock.AfterFunc(0, func() {
-			e.cache.nic.linkResQueue.dequeue(ch, res.LinkAddress, err)
-		})
-	}
+		if err != nil {
+			e.cache.nic.stack.clock.AfterFunc(0, func() {
+				e.cache.nic.linkResQueue.dequeue(ch, res.LinkAddress, err)
+			})
+		}
+	})
 }
 
 // dispatchAddEventLocked signals to stack's NUD Dispatcher that the entry has
@@ -208,7 +236,8 @@ func (e *neighborEntry) notifyCompletionLocked(err tcpip.Error) {
 // +checklocks:e.mu.neighborEntryRWMutex
 func (e *neighborEntry) dispatchAddEventLocked() {
 	if nudDisp := e.cache.nic.stack.nudDisp; nudDisp != nil {
-		nudDisp.OnNeighborAdded(e.cache.nic.id, e.mu.neigh)
+		id, neigh := e.cache.nic.id, e.mu.neigh
+		e.mu.notifications = append(e.mu.notifications, func() { nudDisp.OnNeighborAdded(id, neigh) })
 	}
 }
 
@@ -218,7 +247,8 @@ func (e *neighborEntry) dispatchAddEventLocked() {
 // +checklocks:e.mu.neighborEntryRWMutex
 func (e *neighborEntry) dispatchChangeEventLocked() {
 	if nudDisp := e.cache.nic.stack.nudDisp; nudDisp != nil {
-		nudDisp.OnNeighborChanged(e.cache.nic.id, e.mu.neigh)
+		id, neigh := e.cache.nic.id, e.mu.neigh
+		e.mu.notifications = append(e.mu.notifications, func() { nudDisp.OnNeighborChanged(id, neigh) })
 	}
 }
 
@@ -228,7 +258,8 @@ func (e *neighborEntry) dispatchChangeEventLocked() {
 // +checklocks:e.mu.neighborEntryRWMutex
 func (e *neighborEntry) dispatchRemoveEventLocked() {
 	if nudDisp := e.cache.nic.stack.nudDisp; nudDisp != nil {
-		nudDisp.OnNeighborRemoved(e.cache.nic.id, e.mu.neigh)
+		id, neigh := e.cache.nic.id, e.mu.neigh
+		e.mu.notifications = append(e.mu.notifications, func() { nudDisp.OnNeighborRemoved(id, neigh) })
 	}
 }
 
@@ -602,7 +633,8 @@ func (e *neighborEntry) handleConfirmationLocked(linkAddr tcpip.LinkAddress, fla
 			}
 
 			if ndpEP, ok := ep.(NDPEndpoint); ok {
-				ndpEP.InvalidateDefaultRouter(e.mu.neigh.Addr)
+				addr := e.mu.neigh.Addr
+				e.mu.notifications = append(e.mu.notifications, func() { ndpEP.InvalidateDefaultRouter(addr) })
 			}
 		}
 		e.mu.isRouter = flags.IsRouter

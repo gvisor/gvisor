@@ -83,6 +83,8 @@ type neighborCache struct {
 // cache is not full, a new entry with state incomplete is allocated and
 // returned.
 func (n *neighborCache) getOrCreateEntry(remoteAddr netip.Addr) *neighborEntry {
+	var notifications neighborNotifications
+	defer notifications.dispatch()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
@@ -108,7 +110,7 @@ func (n *neighborCache) getOrCreateEntry(remoteAddr netip.Addr) *neighborEntry {
 		n.mu.dynamic.count--
 
 		e.removeLocked()
-		e.mu.Unlock()
+		e.mu.unlockInto(&notifications)
 	}
 	n.mu.cache[remoteAddr] = entry
 	n.mu.dynamic.lru.PushFront(entry)
@@ -128,15 +130,12 @@ func (n *neighborCache) getOrCreateEntry(remoteAddr netip.Addr) *neighborEntry {
 // link address and whether resolution succeeded. After any callbacks have been
 // called, the returned notification channel is closed.
 //
-// NB: if a callback is provided, it should not call into the neighbor cache.
-//
 // If specified, the local address must be an address local to the interface the
 // neighbor cache belongs to. The local address is the source address of a
 // packet prompting NUD/link address resolution.
 func (n *neighborCache) entry(remoteAddr, localAddr netip.Addr, onResolve func(LinkResolutionResult)) (*neighborEntry, <-chan struct{}, tcpip.Error) {
 	entry := n.getOrCreateEntry(remoteAddr)
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
 
 	switch s := entry.mu.neigh.State; s {
 	case Stale:
@@ -148,8 +147,10 @@ func (n *neighborCache) entry(remoteAddr, localAddr netip.Addr, onResolve func(L
 		//   of packets to a neighbor. While reasserting a neighbor's reachability,
 		//   a node continues sending packets to that neighbor using the cached
 		//   link-layer address."
+		linkAddr := entry.mu.neigh.LinkAddr
+		entry.mu.Unlock()
 		if onResolve != nil {
-			onResolve(LinkResolutionResult{LinkAddress: entry.mu.neigh.LinkAddr, Err: nil})
+			onResolve(LinkResolutionResult{LinkAddress: linkAddr})
 		}
 		return entry, nil, nil
 	case Unknown, Incomplete, Unreachable:
@@ -161,8 +162,11 @@ func (n *neighborCache) entry(remoteAddr, localAddr netip.Addr, onResolve func(L
 			entry.mu.done = make(chan struct{})
 		}
 		entry.handlePacketQueuedLocked(localAddr)
-		return entry, entry.mu.done, &tcpip.ErrWouldBlock{}
+		done := entry.mu.done
+		entry.mu.Unlock()
+		return entry, done, &tcpip.ErrWouldBlock{}
 	default:
+		entry.mu.Unlock()
 		panic(fmt.Sprintf("Invalid cache entry state: %s", s))
 	}
 }
@@ -181,49 +185,62 @@ func (n *neighborCache) entries() []NeighborEntry {
 	return entries
 }
 
-// addStaticEntry adds a static entry to the neighbor cache, mapping an IP
-// address to a link address. If a dynamic entry exists in the neighbor cache
-// with the same address, it will be replaced with this static entry. If a
-// static entry exists with the same address but different link address, it
-// will be updated with the new link address. If a static entry exists with the
-// same address and link address, nothing will happen.
-func (n *neighborCache) addStaticEntry(addr netip.Addr, linkAddr tcpip.LinkAddress) {
+func (n *neighborCache) addStaticEntry(addr netip.Addr, linkAddr tcpip.LinkAddress, opts StaticNeighborOptions) tcpip.Error {
+	var notifications neighborNotifications
+	defer notifications.dispatch()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
 	if entry, ok := n.mu.cache[addr]; ok {
-		entry.mu.Lock()
-		if entry.mu.neigh.State != Static {
-			// Dynamic entry found with the same address.
-			n.mu.dynamic.lru.Remove(entry)
-			n.mu.dynamic.count--
-		} else if entry.mu.neigh.LinkAddr == linkAddr {
-			// Static entry found with the same address and link address.
-			entry.mu.Unlock()
-			return
-		} else {
-			// Static entry found with the same address but different link address.
-			entry.mu.neigh.LinkAddr = linkAddr
-			entry.dispatchChangeEventLocked()
-			entry.mu.Unlock()
-			return
+		if opts.Exclusive {
+			return &tcpip.ErrDuplicateAddress{}
 		}
-
+		entry.mu.Lock()
+		switch entry.mu.neigh.State {
+		case Reachable, Stale, Delay, Probe, Static:
+			if !opts.Replace && entry.mu.neigh.LinkAddr != linkAddr {
+				entry.mu.unlockInto(&notifications)
+				return nil
+			}
+		}
+		if entry.mu.neigh.State == Static {
+			if entry.mu.neigh.LinkAddr != linkAddr {
+				entry.mu.neigh.LinkAddr = linkAddr
+				entry.dispatchChangeEventLocked()
+			}
+			entry.mu.unlockInto(&notifications)
+			return nil
+		}
+		n.mu.dynamic.lru.Remove(entry)
+		n.mu.dynamic.count--
+		if entry.mu.neigh.State == Incomplete {
+			entry.mu.neigh.LinkAddr = linkAddr
+			entry.setStateLocked(Static)
+			entry.dispatchChangeEventLocked()
+			entry.notifyCompletionLocked(nil)
+			entry.mu.unlockInto(&notifications)
+			return nil
+		}
 		entry.removeLocked()
-		entry.mu.Unlock()
+		entry.mu.unlockInto(&notifications)
+	} else if !opts.Create {
+		return &tcpip.ErrNoSuchFile{}
 	}
 
 	entry := newStaticNeighborEntry(n, addr, linkAddr, n.state)
 	n.mu.cache[addr] = entry
 
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	defer entry.mu.unlockInto(&notifications)
 	entry.dispatchAddEventLocked()
+	return nil
 }
 
 // removeEntry removes a dynamic or static entry by address from the neighbor
 // cache. Returns true if the entry was found and deleted.
 func (n *neighborCache) removeEntry(addr netip.Addr) bool {
+	var notifications neighborNotifications
+	defer notifications.dispatch()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
@@ -233,7 +250,7 @@ func (n *neighborCache) removeEntry(addr netip.Addr) bool {
 	}
 
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	defer entry.mu.unlockInto(&notifications)
 
 	if entry.mu.neigh.State != Static {
 		n.mu.dynamic.lru.Remove(entry)
@@ -247,13 +264,15 @@ func (n *neighborCache) removeEntry(addr netip.Addr) bool {
 
 // clear removes all dynamic and static entries from the neighbor cache.
 func (n *neighborCache) clear() {
+	var notifications neighborNotifications
+	defer notifications.dispatch()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
 	for _, entry := range n.mu.cache {
 		entry.mu.Lock()
 		entry.removeLocked()
-		entry.mu.Unlock()
+		entry.mu.unlockInto(&notifications)
 	}
 
 	n.mu.dynamic.lru = neighborEntryList{}

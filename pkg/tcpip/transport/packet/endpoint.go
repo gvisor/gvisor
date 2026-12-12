@@ -258,27 +258,72 @@ func (ep *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tc
 		return 0, &tcpip.ErrInvalidOptionValue{}
 	}
 
-	// Prevents giant buffer allocations.
-	if p.Len() > header.DatagramMaximumSize {
+	nic, err := ep.stack.GetNICByID(nicID)
+	missingNIC := tcpip.Error(&tcpip.ErrUnknownNICID{})
+	if ep.cooked {
+		missingNIC = &tcpip.ErrUnknownDevice{}
+	}
+	if err != nil {
+		return 0, missingNIC
+	}
+	if !nic.IsAdminUp() {
+		return 0, &tcpip.ErrNetworkDown{}
+	}
+
+	size := int64(p.Len())
+	if size > header.DatagramMaximumSize {
+		return 0, &tcpip.ErrMessageTooLong{}
+	}
+	limit := int64(nic.MTU())
+	reserve := 0
+	if ep.cooked {
+		reserve = int(nic.MaxHeaderLength())
+	} else if nic.ARPHardwareType() == header.ARPHardwareEther {
+		limit += header.EthernetMinimumSize
+	} else {
+		limit += int64(nic.MaxHeaderLength())
+	}
+	const vlanLen = header.EthernetMaximumSize - header.EthernetMinimumSize
+	if size > limit && (size > limit+vlanLen || nic.ARPHardwareType() != header.ARPHardwareEther || ep.cooked && proto != header.EthernetProtocol8021Q) {
 		return 0, &tcpip.ErrMessageTooLong{}
 	}
 
 	var payload buffer.Buffer
-	if _, err := payload.WriteFromReader(p, int64(p.Len())); err != nil {
+	if _, err := payload.WriteFromReader(p, size); err != nil {
+		payload.Release()
 		return 0, &tcpip.ErrBadBuffer{}
 	}
-	payloadSz := payload.Size()
-
-	mark := ep.ops.GetMark()
-	if err := func() tcpip.Error {
-		if ep.cooked {
-			return ep.stack.WritePacketToRemoteWithMark(nicID, remote, proto, payload, mark)
+	if !ep.cooked && size > limit {
+		eth, ok := payload.PullUp(0, header.EthernetMinimumSize)
+		if !ok || header.Ethernet(eth.AsSlice()).Type() != header.EthernetProtocol8021Q {
+			payload.Release()
+			return 0, &tcpip.ErrMessageTooLong{}
 		}
-		return ep.stack.WriteRawPacketWithMark(nicID, proto, payload, mark)
-	}(); err != nil {
+	}
+
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: reserve,
+		Payload:            payload,
+		Mark:               ep.ops.GetMark(),
+	})
+	defer pkt.DecRef()
+	if !nic.BeginPacketWrite() {
+		return 0, missingNIC
+	}
+	defer nic.EndPacketWrite()
+	if !nic.IsAdminUp() {
+		return 0, &tcpip.ErrNetworkDown{}
+	}
+	pkt.NetworkProtocolNumber = proto
+	if ep.cooked {
+		err = nic.WritePacketToRemote(remote, pkt)
+	} else {
+		err = nic.WriteRawPacketWithLinkHeaderInPayload(pkt)
+	}
+	if err != nil {
 		return 0, err
 	}
-	return payloadSz, nil
+	return size, nil
 }
 
 // Disconnect implements tcpip.Endpoint.Disconnect. Packet sockets cannot be

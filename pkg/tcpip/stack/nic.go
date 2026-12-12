@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
@@ -105,7 +106,8 @@ type nic struct {
 	// +checklocks:packetEPsMu
 	packetEPs map[tcpip.NetworkProtocolNumber]*packetEndpointList
 
-	qDisc QueueingDiscipline
+	qDisc        QueueingDiscipline
+	packetWrites packetWrites `state:"nosave"`
 
 	// deliverLinkPackets specifies whether this NIC delivers packets to
 	// packet sockets. It is immutable.
@@ -260,6 +262,10 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 
 func (n *nic) getNetworkEndpoint(proto tcpip.NetworkProtocolNumber) NetworkEndpoint {
 	return n.networkEndpoints[proto]
+}
+
+func (n *nic) IsAdminUp() bool {
+	return !n.adminDown.Load()
 }
 
 // Enabled implements NetworkInterface.
@@ -418,6 +424,43 @@ func (n *nic) setAdminState(up, paused bool) tcpip.Error {
 	return n.enableLocked()
 }
 
+type packetWrites struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	active int
+	// +checklocks:mu
+	stopped bool
+	// +checklocks:mu
+	detach func()
+}
+
+func (n *nic) BeginPacketWrite() bool {
+	w := &n.packetWrites
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return false
+	}
+	w.active++
+	return true
+}
+
+func (n *nic) EndPacketWrite() {
+	w := &n.packetWrites
+	w.mu.Lock()
+	w.active--
+	if w.active != 0 {
+		w.mu.Unlock()
+		return
+	}
+	detach := w.detach
+	w.detach = nil
+	w.mu.Unlock()
+	if detach != nil {
+		detach()
+	}
+}
+
 // remove releases network endpoint resources. This guarantees no packets
 // between this NIC and the network stack.
 //
@@ -447,13 +490,24 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 	// packets into the stack, and closing the link endpoint can trigger other
 	// netstack operations. Packets delivered meanwhile are dropped, as n is
 	// disabled.
-	return func() {
+	detach := func() {
 		// Prevent packets from going down to the link before shutting the link down.
 		n.qDisc.Close()
 		ep.Attach(nil)
 		if closeLinkEndpoint {
 			ep.Close()
 		}
+	}
+	return func() {
+		w := &n.packetWrites
+		w.mu.Lock()
+		if w.active != 0 {
+			w.detach = detach
+			w.mu.Unlock()
+			return
+		}
+		w.mu.Unlock()
+		detach()
 	}, nil
 }
 
@@ -525,7 +579,7 @@ func (n *nic) writePacket(pkt *PacketBuffer) tcpip.Error {
 	return n.writeRawPacket(pkt)
 }
 
-func (n *nic) writeRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Error {
+func (n *nic) WriteRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Error {
 	if !n.NetworkLinkEndpoint.ParseHeader(pkt) {
 		return &tcpip.ErrMalformedHeader{}
 	}
@@ -801,15 +855,6 @@ func (n *nic) neighbors(protocol tcpip.NetworkProtocolNumber) ([]NeighborEntry, 
 	}
 
 	return nil, &tcpip.ErrNotSupported{}
-}
-
-func (n *nic) addStaticNeighbor(addr netip.Addr, protocol tcpip.NetworkProtocolNumber, linkAddress tcpip.LinkAddress) tcpip.Error {
-	if linkRes, ok := n.linkAddrResolvers[protocol]; ok {
-		linkRes.neigh.addStaticEntry(addr, linkAddress)
-		return nil
-	}
-
-	return &tcpip.ErrNotSupported{}
 }
 
 func (n *nic) removeNeighbor(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.Error {
