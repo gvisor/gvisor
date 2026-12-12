@@ -83,7 +83,7 @@ func saveFPState(ctx *sharedContext, ac *arch.Context64) {
 	fpState := ac.FloatingPointData().BytePointer()
 	dst := unsafe.Slice(fpState, archState.FpLen())
 	src := ctx.shared.FPState[:]
-	copy(dst, src)
+	copyFPStateFromHost(dst, src)
 }
 
 // restoreFPStateDecoupledContext writes FPState from c to the thread context
@@ -98,7 +98,7 @@ func restoreFPState(ctx *sharedContext, c *platformContext, ac *arch.Context64) 
 	fpState := ac.FloatingPointData().BytePointer()
 	src := unsafe.Slice(fpState, archState.FpLen())
 	dst := ctx.shared.FPState[:]
-	copy(dst, src)
+	copyFPStateToHost(dst, src)
 }
 
 // alive returns true if the subprocess is alive.

@@ -63,6 +63,18 @@ func (a Arch) Platform() string {
 	}
 }
 
+// HardwareFault is the architecture record captured for one exception stop.
+// On x86 Syndrome is the error code and Vector is the trap number. On
+// arm64 Syndrome is ESR and Address is the kernel's saved fault address.
+//
+// +stateify savable
+type HardwareFault struct {
+	Address  uint64
+	Syndrome uint64
+	Vector   uint64
+	Valid    bool
+}
+
 // contextInterface provides architecture-dependent information for a thread.
 // This is currently not referenced, because there exists only one concrete
 // implementation of this interface (*Context64), which we reference directly
@@ -141,6 +153,10 @@ type contextInterface interface {
 	// FramePointer returns the current frame pointer. It may not point to a
 	// frame if user code omits frame pointers.
 	FramePointer() uintptr
+
+	// SetFaultInfo records one rejected hardware exception,
+	// independently of signal delivery.
+	SetFaultInfo(fault HardwareFault)
 
 	// TLS returns the current TLS pointer.
 	TLS() uintptr

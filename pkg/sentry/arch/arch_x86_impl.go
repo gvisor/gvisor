@@ -34,6 +34,8 @@ type State struct {
 
 	// Our floating point state.
 	fpState fpu.State `state:"wait"`
+
+	fault HardwareFault
 }
 
 // afterLoad is invoked by stateify.

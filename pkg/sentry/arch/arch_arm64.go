@@ -128,6 +128,18 @@ var (
 	CPUIDInstruction = []byte{}
 )
 
+// layoutTaskSize returns the largest supported address space layout that fits
+// in taskSize. Sizes below the smallest supported layout pass through
+// unchanged, preserving the existing unsupported-size handling below.
+func layoutTaskSize(taskSize uintptr) uintptr {
+	for _, size := range []uintptr{1 << 52, 1 << 48, 1 << 39} {
+		if taskSize >= size {
+			return size
+		}
+	}
+	return taskSize
+}
+
 // ConfigureAddressSpace sets the active address space layout parameters
 // based on the host virtual address space size (taskSize).
 //
@@ -137,7 +149,7 @@ var (
 //   - systrap: ConfigureAddressSpace(uintptr(linux.TaskSize))
 //   - KVM:     ConfigureAddressSpace(1 << 48)
 func ConfigureAddressSpace(taskSize uintptr) {
-	switch taskSize {
+	switch layoutTaskSize(taskSize) {
 	case 1 << 39:
 		maxAddr64 = maxAddr64VA39
 		maxMmapRand64 = maxMmapRand64VA39
@@ -170,7 +182,7 @@ func ConfigureAddressSpace(taskSize uintptr) {
 // +stateify savable
 type Context64 struct {
 	State
-	sigFPState []fpu.State // fpstate to be restored on sigreturn.
+	fault HardwareFault // last user memory fault, reported in the signal frame.
 }
 
 // Arch implements Context.Arch.
@@ -178,21 +190,16 @@ func (c *Context64) Arch() Arch {
 	return ARM64
 }
 
-func (c *Context64) copySigFPState() []fpu.State {
-	var sigfps []fpu.State
-	for _, s := range c.sigFPState {
-		sigfps = append(sigfps, s.Fork())
-	}
-	return sigfps
-}
-
 // Fork returns an exact copy of this context.
 func (c *Context64) Fork() *Context64 {
 	return &Context64{
-		State:      c.State.Fork(),
-		sigFPState: c.copySigFPState(),
+		State: c.State.Fork(),
+		fault: c.fault,
 	}
 }
+
+// SetFaultInfo implements Context.SetFaultInfo.
+func (c *Context64) SetFaultInfo(fault HardwareFault) { c.fault = fault }
 
 // General purpose registers usage on Arm64:
 // R0...R7: parameter/result registers.

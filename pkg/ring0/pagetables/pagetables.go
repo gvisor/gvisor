@@ -143,7 +143,7 @@ func (v *mapVisitor) visit(start uintptr, pte *PTE, align uintptr) bool {
 func (*mapVisitor) requiresAlloc() bool { return true }
 
 //go:nosplit
-func (*mapVisitor) requiresSplit() bool { return true }
+func (*mapVisitor) mutates() bool { return true }
 
 // Map installs a mapping with the given physical address.
 //
@@ -191,7 +191,7 @@ type unmapVisitor struct {
 func (*unmapVisitor) requiresAlloc() bool { return false }
 
 //go:nosplit
-func (*unmapVisitor) requiresSplit() bool { return true }
+func (*unmapVisitor) mutates() bool { return true }
 
 // visit unmaps the given entry.
 //
@@ -246,7 +246,7 @@ type emptyVisitor struct {
 func (*emptyVisitor) requiresAlloc() bool { return false }
 
 //go:nosplit
-func (*emptyVisitor) requiresSplit() bool { return false }
+func (*emptyVisitor) mutates() bool { return false }
 
 // visit unmaps the given entry.
 //
@@ -273,11 +273,10 @@ func (p *PageTables) IsEmpty(addr hostarch.Addr, length uintptr) bool {
 
 // lookupVisitor is used for lookup.
 type lookupVisitor struct {
-	target    uintptr // Input & Output.
-	findFirst bool    // Input.
-	physical  uintptr // Output.
-	size      uintptr // Output.
-	opts      MapOpts // Output.
+	target   uintptr // Output.
+	physical uintptr // Output.
+	size     uintptr // Output.
+	opts     MapOpts // Output.
 }
 
 // visit matches the given address.
@@ -285,12 +284,10 @@ type lookupVisitor struct {
 //go:nosplit
 func (v *lookupVisitor) visit(start uintptr, pte *PTE, align uintptr) bool {
 	if !pte.Valid() {
-		// If looking for the first, then we just keep iterating until
-		// we find a valid entry.
-		return v.findFirst
+		return true
 	}
 	// Is this within the current range?
-	v.target = start
+	v.target = start &^ align
 	v.physical = pte.Address()
 	v.size = (align + 1)
 	v.opts = pte.Opts()
@@ -301,12 +298,13 @@ func (v *lookupVisitor) visit(start uintptr, pte *PTE, align uintptr) bool {
 func (*lookupVisitor) requiresAlloc() bool { return false }
 
 //go:nosplit
-func (*lookupVisitor) requiresSplit() bool { return false }
+func (*lookupVisitor) mutates() bool { return false }
 
-// Lookup returns the physical address for the given virtual address.
+// Lookup returns the virtual and physical bases, size and options of the
+// leaf containing addr.
 //
-// If findFirst is true, then the next valid address after addr is returned.
-// If findFirst is false, then only a mapping for addr will be returned.
+// If findFirst is true, it may select the next valid leaf if addr is not
+// mapped. If findFirst is false, then only a mapping for addr will be returned.
 //
 // Note that if size is zero, then no matching entry was found.
 //
@@ -316,18 +314,19 @@ func (*lookupVisitor) requiresSplit() bool { return false }
 func (p *PageTables) Lookup(addr hostarch.Addr, findFirst bool) (virtual hostarch.Addr, physical, size uintptr, opts MapOpts) {
 	mask := uintptr(pteSize - 1)
 	addr &^= hostarch.Addr(mask)
-	w := lookupWalker{
-		pageTables: p,
-		visitor: lookupVisitor{
-			target:    uintptr(addr),
-			findFirst: findFirst,
-		},
-	}
 	end := ^hostarch.Addr(0) &^ hostarch.Addr(mask)
 	if !findFirst {
 		end = addr + 1
 	}
-	w.iterateRange(uintptr(addr), uintptr(end))
+	return p.lookup(addr, end)
+}
+
+// +checkescape:hard,stack
+//
+//go:nosplit
+func (p *PageTables) lookup(start, end hostarch.Addr) (virtual hostarch.Addr, physical, size uintptr, opts MapOpts) {
+	w := lookupWalker{pageTables: p, visitor: lookupVisitor{target: uintptr(start)}}
+	w.iterateRange(uintptr(start), uintptr(end))
 	return hostarch.Addr(w.visitor.target), w.visitor.physical, w.visitor.size, w.visitor.opts
 }
 
@@ -350,4 +349,164 @@ func (p *PageTables) MarkReadOnlyShared() {
 //go:noinline
 func (p *PageTables) PrefaultRootTable() PTE {
 	return p.root[0]
+}
+
+// ParkedTranslations keeps the backing of actual PTEs made inaccessible by
+// Protect. It does not include unpopulated addresses and does not own backing
+// references. Callers serialize it with the associated page tables, and forget
+// an address before replacing its backing or releasing the backing reference.
+type ParkedTranslations struct {
+	entries []parkedTranslation
+}
+
+type parkedTranslation struct {
+	ar       hostarch.AddrRange
+	physical uintptr
+	opts     MapOpts
+}
+
+// VisitForkTranslations visits only current valid leaves and parked leaves,
+// clipped to ar. Callers serialize it with page table edits, and parked
+// ranges may be visited out of order.
+func (p *ParkedTranslations) VisitForkTranslations(pt *PageTables, ar hostarch.AddrRange, visit func(hostarch.AddrRange) error) error {
+	var run hostarch.AddrRange
+	for cursor := ar.Start; cursor < ar.End; {
+		base, _, size, _ := pt.lookup(cursor&^hostarch.Addr(pteSize-1), ar.End)
+		if size == 0 || base >= ar.End {
+			break
+		}
+		leaf := hostarch.AddrRange{Start: max(base, cursor), End: base + min(hostarch.Addr(size), ar.End-base)}
+		cursor = leaf.End
+		if run.Length() != 0 && run.End == leaf.Start {
+			run.End = leaf.End
+			continue
+		}
+		if run.Length() != 0 {
+			if err := visit(run); err != nil {
+				return err
+			}
+		}
+		run = leaf
+	}
+	if run.Length() != 0 {
+		if err := visit(run); err != nil {
+			return err
+		}
+	}
+	for _, e := range p.entries {
+		mapped := ar.Intersect(e.ar)
+		if mapped.Length() == 0 {
+			continue
+		}
+		if err := visit(mapped); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Forget discards parked PTEs whose backing is unmapped or replaced.
+func (p *ParkedTranslations) Forget(ar hostarch.AddrRange) {
+	for i := 0; i < len(p.entries); {
+		e := &p.entries[i]
+		overlap := e.ar.Intersect(ar)
+		if overlap.Length() == 0 {
+			i++
+			continue
+		}
+		if e.ar.Start < overlap.Start {
+			if overlap.End < e.ar.End {
+				tail := parkedTranslation{
+					ar:       hostarch.AddrRange{Start: overlap.End, End: e.ar.End},
+					physical: e.physical + uintptr(overlap.End-e.ar.Start),
+					opts:     e.opts,
+				}
+				e.ar.End = overlap.Start
+				p.entries = append(p.entries, tail)
+				return
+			}
+			e.ar.End = overlap.Start
+			i++
+			continue
+		}
+		if overlap.End < e.ar.End {
+			e.physical += uintptr(overlap.End - e.ar.Start)
+			e.ar.Start = overlap.End
+			i++
+			continue
+		}
+		last := len(p.entries) - 1
+		p.entries[i] = p.entries[last]
+		p.entries = p.entries[:last]
+	}
+}
+
+// Protect updates only installed or parked translations. prepare switches to
+// the execution mode required to edit a page table, if the backend needs it.
+// The caller must invalidate active TLBs before recycling freed page tables.
+func (p *ParkedTranslations) Protect(pt *PageTables, ar hostarch.AddrRange, at hostarch.AccessType, prepare func()) bool {
+	at = at.Effective()
+	changed := false
+	for cursor := ar.Start; cursor < ar.End; {
+		base, phys, size, opts := pt.lookup(cursor, ar.End)
+		if size == 0 || base >= ar.End {
+			break
+		}
+		mapped := hostarch.AddrRange{Start: max(cursor, base), End: base + min(hostarch.Addr(size), ar.End-base)}
+		phys += uintptr(mapped.Start - base)
+		cursor = mapped.End
+		if !at.Any() {
+			changed = true
+			if n := len(p.entries); n > 0 {
+				last := &p.entries[n-1]
+				if last.ar.End == mapped.Start && last.opts == opts && last.physical+uintptr(last.ar.Length()) == phys {
+					last.ar.End = mapped.End
+					continue
+				}
+			}
+			p.entries = append(p.entries, parkedTranslation{
+				ar:       mapped,
+				physical: phys,
+				opts:     opts,
+			})
+			continue
+		}
+		perms := at
+		// A new write permission requires a writable host backing mapping.
+		// Keep the translation read-only until MapFile handles the write.
+		perms.Write = perms.Write && opts.AccessType.Write
+		if opts.AccessType != perms {
+			opts.AccessType = perms
+			if prepare != nil {
+				prepare()
+			}
+			pt.Map(mapped.Start, uintptr(mapped.Length()), opts, phys)
+			changed = true
+		}
+	}
+	if !at.Any() {
+		if changed {
+			if prepare != nil {
+				prepare()
+			}
+			pt.Unmap(ar.Start, uintptr(ar.Length()))
+		}
+		return changed
+	}
+	for _, e := range p.entries {
+		mapped := ar.Intersect(e.ar)
+		if mapped.Length() == 0 {
+			continue
+		}
+		opts := e.opts
+		opts.AccessType = at
+		opts.AccessType.Write = at.Write && e.opts.AccessType.Write
+		if prepare != nil {
+			prepare()
+		}
+		pt.Map(mapped.Start, uintptr(mapped.Length()), opts, e.physical+uintptr(mapped.Start-e.ar.Start))
+		changed = true
+	}
+	p.Forget(ar)
+	return changed
 }
