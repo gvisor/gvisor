@@ -474,7 +474,16 @@ func (d *shmLimitData) Write(ctx context.Context, _ *vfs.FileDescription, src us
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
 	}
-	value, err := strconv.ParseUint(string(bytes.TrimSpace(buf)), 10, 64)
+	buf = bytes.TrimSpace(buf)
+	base := 10
+	if len(buf) > 1 && buf[0] == '0' {
+		base = 8
+		if buf[1] == 'x' || buf[1] == 'X' {
+			base = 16
+			buf = buf[2:]
+		}
+	}
+	value, err := strconv.ParseUint(string(buf), base, 64)
 	if err != nil || value > d.max {
 		return 0, linuxerr.EINVAL
 	}

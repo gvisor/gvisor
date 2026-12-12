@@ -948,6 +948,45 @@ func TestShmLimitNamespaceOwner(t *testing.T) {
 	}
 }
 
+func TestShmLimitNumericPrefixes(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	ns := kernel.IPCNamespaceFromContext(s.Ctx)
+	defer ns.DecRef(s.Ctx)
+	pop := s.PathOpAtRoot("/proc/sys/kernel/shmall")
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+
+	for _, tc := range []struct {
+		input string
+		want  uint64
+	}{
+		{"01000", 512},
+		{"1000", 1000},
+		{"0x200", 512},
+		{"0Xff\n", 255},
+	} {
+		src := usermem.BytesIOSequence([]byte(tc.input))
+		if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != src.NumBytes() || err != nil {
+			t.Errorf("PWrite(%q) = (%d, %v), want (%d, nil)", tc.input, n, err, src.NumBytes())
+			continue
+		}
+		if got := ns.ShmRegistry().IPCInfo().ShmAll; got != tc.want {
+			t.Errorf("shmall after writing %q = %d, want %d", tc.input, got, tc.want)
+		}
+	}
+	for _, input := range []string{"08", "0x", "0b10", "0o10", "1_000"} {
+		src := usermem.BytesIOSequence([]byte(input))
+		if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("PWrite(%q) = (%d, %v), want (0, EINVAL)", input, n, err)
+		}
+	}
+}
+
 // TestSysNetIPv4FileModes verifies the permission bits of files under
 // /proc/sys/net/ipv4. In particular ip_forward must be writable (0644), matching
 // Linux's /proc/sys/net/ipv4/ip_forward; a read-only stub is checked as a
