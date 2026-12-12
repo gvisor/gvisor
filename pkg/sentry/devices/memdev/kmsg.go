@@ -95,8 +95,8 @@ func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 	return ready & mask
 }
 
-func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
-	return kernel.ReadKmsgSegments(ctx, dst, fd.read)
+func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	return kernel.ReadKmsgSegments(ctx, dst, opts.Flags, fd.read)
 }
 
 func (fd *kmsgFD) read(ctx context.Context, dst usermem.IOSequence) (int64, error) {
@@ -130,7 +130,10 @@ func (fd *kmsgFD) PRead(ctx context.Context, dst usermem.IOSequence, _ int64, op
 	return fd.Read(ctx, dst, opts)
 }
 
-func (fd *kmsgFD) Write(ctx context.Context, src usermem.IOSequence, _ vfs.WriteOptions) (int64, error) {
+func (fd *kmsgFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	if err := kernel.CheckLogIterFlags(opts.Flags); err != nil {
+		return 0, err
+	}
 	n, err := fd.log.WriteDevkmsg(&fd.limit, int(src.NumBytes()), func(buf []byte) error {
 		_, err := src.CopyIn(ctx, buf)
 		return err

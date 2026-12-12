@@ -540,6 +540,14 @@ func TestLogSysctlTransferLimit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fd := openLogSysctl(t, s, name)
 			defer fd.DecRef(s.Ctx)
+			readOpts := vfs.ReadOptions{Flags: linux.RWF_NOWAIT}
+			writeOpts := vfs.WriteOptions{Flags: linux.RWF_NOWAIT}
+			if n, err := fd.Read(s.Ctx, faulting, readOpts); n != 0 || !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+				t.Errorf("oversized NOWAIT read = %d, %v, want EOPNOTSUPP before ENOMEM", n, err)
+			}
+			if n, err := fd.Write(unprivileged, faulting, writeOpts); n != 0 || !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+				t.Errorf("unprivileged NOWAIT write = %d, %v, want EOPNOTSUPP before EPERM", n, err)
+			}
 			if n, err := fd.Write(unprivileged, faulting, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
 				t.Errorf("unprivileged oversized write = %d, %v, want EPERM", n, err)
 			}
@@ -563,6 +571,12 @@ func TestLogSysctlTransferLimit(t *testing.T) {
 			if _, err := fd.Seek(s.Ctx, math.MaxInt64, linux.SEEK_SET); err != nil {
 				t.Fatal(err)
 			}
+			if n, err := fd.Read(s.Ctx, faulting, readOpts); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("overflowing NOWAIT read = %d, %v, want EINVAL before EOPNOTSUPP", n, err)
+			}
+			if n, err := fd.Write(unprivileged, faulting, writeOpts); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("overflowing NOWAIT write = %d, %v, want EINVAL before EOPNOTSUPP", n, err)
+			}
 			if n, err := fd.Read(s.Ctx, faulting, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
 				t.Errorf("oversized read at INT64_MAX = %d, %v, want EINVAL", n, err)
 			}
@@ -583,6 +597,48 @@ func TestLogSysctlTransferLimit(t *testing.T) {
 		if n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) || log.PrintkLevels() != before {
 			t.Errorf("oversized printk write = %d, %v, levels = %v, want ENOMEM and %v", n, err, log.PrintkLevels(), before)
 		}
+	}
+}
+
+func TestLogSysctlVectorFlags(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	log.SetDevkmsgMode(kernel.DevkmsgOn)
+	fd := openLogSysctl(t, s, "printk_devkmsg")
+	defer fd.DecRef(s.Ctx)
+	src := usermem.BytesIOSequence([]byte("off\n"))
+	var buf [4]byte
+	dst := usermem.BytesIOSequence(buf[:])
+	for _, tc := range []struct {
+		flags uint32
+		want  error
+	}{
+		{linux.RWF_NOWAIT, linuxerr.EOPNOTSUPP},
+		{linux.RWF_ATOMIC, linuxerr.EOPNOTSUPP},
+		{linux.RWF_APPEND | linux.RWF_NOAPPEND, linuxerr.EINVAL},
+		{linux.RWF_APPEND | linux.RWF_NOAPPEND | 1<<31, linuxerr.EOPNOTSUPP},
+	} {
+		if n, err := fd.Read(s.Ctx, dst, vfs.ReadOptions{Flags: tc.flags}); n != 0 || !errors.Is(err, tc.want) {
+			t.Errorf("read flags %#x = %d, %v, want 0, %v", tc.flags, n, err, tc.want)
+		}
+		if n, err := fd.Write(s.Ctx, src, vfs.WriteOptions{Flags: tc.flags}); n != 0 || !errors.Is(err, tc.want) {
+			t.Errorf("write flags %#x = %d, %v, want 0, %v", tc.flags, n, err, tc.want)
+		}
+	}
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != 0 {
+		t.Errorf("position after rejected flags = %d, %v, want 0", pos, err)
+	}
+	if log.DevkmsgMode() != kernel.DevkmsgOn || log.DevkmsgSetting() != "on" {
+		t.Errorf("rejected flags changed mode to %v, setting to %q", log.DevkmsgMode(), log.DevkmsgSetting())
+	}
+	n, err := fd.PRead(s.Ctx, dst, 0, vfs.ReadOptions{Flags: linux.RWF_SYNC | linux.RWF_NOAPPEND})
+	if err != nil || n != 3 || string(buf[:n]) != "on\n" {
+		t.Errorf("supported pread = %d, %v, data %q, want on", n, err, buf)
+	}
+	n, err = fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{Flags: linux.RWF_DSYNC | linux.RWF_APPEND})
+	if err != nil || n != 4 || log.DevkmsgMode() != kernel.DevkmsgOff {
+		t.Errorf("supported pwrite = %d, %v, mode %v, want off", n, err, log.DevkmsgMode())
 	}
 }
 

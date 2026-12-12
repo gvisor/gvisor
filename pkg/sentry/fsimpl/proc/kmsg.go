@@ -123,8 +123,8 @@ func (fd *kmsgFD) PRead(ctx context.Context, dst usermem.IOSequence, _ int64, op
 	return fd.Read(ctx, dst, opts)
 }
 
-func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
-	return kernel.ReadKmsgSegments(ctx, dst, fd.read)
+func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	return kernel.ReadKmsgSegments(ctx, dst, opts.Flags, fd.read)
 }
 
 func (fd *kmsgFD) read(ctx context.Context, dst usermem.IOSequence) (int64, error) {
@@ -151,10 +151,13 @@ func (fd *kmsgFD) read(ctx context.Context, dst usermem.IOSequence) (int64, erro
 	return int64(n), err
 }
 
-func (*kmsgFD) Write(context.Context, usermem.IOSequence, vfs.WriteOptions) (int64, error) {
+func (*kmsgFD) Write(_ context.Context, _ usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	if opts.Flags&^linux.RWF_HIPRI != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
 	return 0, linuxerr.EIO
 }
 
-func (*kmsgFD) PWrite(context.Context, usermem.IOSequence, int64, vfs.WriteOptions) (int64, error) {
-	return 0, linuxerr.EIO
+func (fd *kmsgFD) PWrite(ctx context.Context, src usermem.IOSequence, _ int64, opts vfs.WriteOptions) (int64, error) {
+	return fd.Write(ctx, src, opts)
 }

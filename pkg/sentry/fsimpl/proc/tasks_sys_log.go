@@ -102,8 +102,11 @@ func (fd *logSysctlFD) Read(ctx context.Context, dst usermem.IOSequence, opts vf
 	return n, err
 }
 
-func (fd *logSysctlFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
+func (fd *logSysctlFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	if err := checkLogSysctlRange(offset, dst.NumBytes()); err != nil {
+		return 0, err
+	}
+	if err := kernel.CheckLogIterFlags(opts.Flags); err != nil {
 		return 0, err
 	}
 	if err := checkLogSysctlSize(dst.NumBytes()); err != nil {
@@ -162,8 +165,8 @@ func (fd *logSysctlFD) write(ctx context.Context, src usermem.IOSequence, offset
 	if err := checkLogSysctlRange(*offset, src.NumBytes()); err != nil {
 		return 0, err
 	}
-	if opts.Flags&^(linux.RWF_HIPRI|linux.RWF_DSYNC|linux.RWF_SYNC) != 0 {
-		return 0, linuxerr.EOPNOTSUPP
+	if err := kernel.CheckLogIterFlags(opts.Flags); err != nil {
+		return 0, err
 	}
 	f := fd.src
 	creds := auth.CredentialsFromContext(ctx)
