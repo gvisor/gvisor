@@ -15,6 +15,8 @@
 package netlink_test
 
 import (
+	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -24,9 +26,12 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/genetlink"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
+
+const nlmFCapped = 0x100
 
 func getFamilyRequest(name string, flags uint16) []byte {
 	const (
@@ -68,10 +73,68 @@ func TestGetFamilyWithoutRequestFlag(t *testing.T) {
 		t.Fatalf("GETFAMILY with NLM_F_ACK: %v", err)
 	}
 	msg := readSingleReply(t, s)
+	if got := msg.Header().Flags; got != nlmFCapped {
+		t.Errorf("success ACK flags = %#x, want NLM_F_CAPPED", got)
+	}
 	var ack linux.NetlinkErrorMessage
 	payload, ok := msg.GetData(&ack)
 	hdr, _ := nlmsg.PeekHeader(req)
 	if !ok || msg.Header().Type != linux.NLMSG_ERROR || msg.Header().Seq != hdr.Seq || ack.Error != 0 || ack.Header != hdr || len(payload) != 0 {
 		t.Errorf("got %x, want a success ACK for %+v", msg.Buffer(), hdr)
+	}
+}
+
+func TestGetFamilyErrorPayload(t *testing.T) {
+	want := getFamilyRequest("nosuch", linux.NLM_F_REQUEST)
+	binary.NativeEndian.PutUint32(want, uint32(len(want)-1))
+	req := bytes.Clone(want)
+	req[len(req)-1] = 0xa5
+	for _, tc := range []struct {
+		name      string
+		opt       []byte
+		wantFlags uint16
+		wantEcho  []byte
+	}{
+		{"default", nil, 0, want},
+		{"capped", binary.NativeEndian.AppendUint32(nil, 7), nlmFCapped, want[:linux.NetlinkMessageHeaderSize]},
+		{"uncapped", binary.NativeEndian.AppendUint32(nil, 0), 0, want},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &genetlink.Protocol{}
+			s := netlink.NewTestSocket(t, p)
+			if tc.opt != nil {
+				if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_CAP_ACK, tc.opt); err != nil {
+					t.Fatalf("set NETLINK_CAP_ACK: %v", err)
+				}
+			}
+			if err := p.Receive(context.Background(), s, req); err != nil {
+				t.Fatalf("GETFAMILY: %v", err)
+			}
+			msg := readSingleReply(t, s)
+			hdr := msg.Header()
+			if hdr.Type != linux.NLMSG_ERROR || hdr.Flags != tc.wantFlags || hdr.Seq != 42 {
+				t.Fatalf("got %+v, want NLMSG_ERROR with flags %#x and sequence 42", hdr, tc.wantFlags)
+			}
+			payload := msg.Buffer()[linux.NetlinkMessageHeaderSize:]
+			if len(payload) < 4 || int32(binary.NativeEndian.Uint32(payload)) != -int32(syserr.ErrNoFileOrDir.ToLinux()) {
+				t.Fatalf("error payload = %x, want -ENOENT", payload)
+			}
+			if !bytes.Equal(payload[4:], tc.wantEcho) {
+				t.Errorf("echoed request = %x, want %x", payload[4:], tc.wantEcho)
+			}
+			opt, err := s.GetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_CAP_ACK, 0, 4)
+			if err != nil {
+				t.Fatalf("get NETLINK_CAP_ACK: %v", err)
+			}
+			var value [4]byte
+			opt.MarshalBytes(value[:])
+			var wantCap uint32
+			if tc.wantFlags == nlmFCapped {
+				wantCap = 1
+			}
+			if got := binary.NativeEndian.Uint32(value[:]); got != wantCap {
+				t.Errorf("NETLINK_CAP_ACK = %d, want %d", got, wantCap)
+			}
+		})
 	}
 }
