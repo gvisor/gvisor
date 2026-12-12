@@ -891,6 +891,22 @@ TEST(ProcSysNetPortRange, ReservedPortsOnlyExcludeAutomaticBinds) {
     EXPECT_THAT(bind(second.get(), sa, sizeof(addr)), SyscallSucceeds());
   }
   ASSERT_NO_ERRNO(SetContents(kReserved, "48000-48003\n"));
+  sockaddr_in peer = {};
+  peer.sin_family = AF_INET;
+  peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  peer.sin_port = htons(12345);
+  for (int flags : {0, static_cast<int>(SOCK_NONBLOCK)}) {
+    const auto tcp =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM | flags, 0));
+    EXPECT_THAT(connect(tcp.get(), AsSockAddr(&peer), sizeof(peer)),
+                SyscallFailsWithErrno(EADDRNOTAVAIL));
+  }
+  const auto listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  EXPECT_THAT(listen(listener.get(), 1), SyscallFailsWithErrno(EADDRINUSE));
+  const auto udp = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  EXPECT_THAT(connect(udp.get(), AsSockAddr(&peer), sizeof(peer)),
+              SyscallFailsWithErrno(EAGAIN));
   FileDescriptor cleared =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
   sockaddr_in6 addr6 = {};
