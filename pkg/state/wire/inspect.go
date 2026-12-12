@@ -162,6 +162,12 @@ func (d *InspectionDecoder) reference(depth int) Ref {
 	return ref
 }
 
+func (r *Reader) ExpectByte(want byte) {
+	if got := r.readByte(); got != want {
+		panic(fmt.Errorf("got byte %d, want %d in slice record", got, want))
+	}
+}
+
 // ExpectUint consumes the given sequence of unsigned integers or panics.
 func (r *Reader) ExpectUint(values ...Uint) {
 	for _, want := range values {

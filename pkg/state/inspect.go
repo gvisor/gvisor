@@ -71,19 +71,22 @@ func readGraphStructSlice(r *wire.Reader, root, elem wire.Type) uint64 {
 	if types != 1 && types != 2 {
 		Failf("unexpected slice graph type count %d", types)
 	}
-	r.ExpectUint(typeNamed)
+	r.ExpectByte(typeNamed)
 	r.ExpectString(root.Name)
 	if types == 2 {
-		r.ExpectUint(typeNamed)
+		r.ExpectByte(typeNamed)
 		r.ExpectString(elem.Name)
 	}
-	r.ExpectUint(wire.Uint(types), objKindValue, 0)
+	r.ExpectUint(wire.Uint(types))
+	r.ExpectByte(objKindValue)
+	r.ExpectUint(0)
 	if types == 1 {
 		// No targets and a nil slice.
 		r.ExpectUint(0, 0)
 		return 0
 	}
-	r.ExpectUint(objKindArray, 1)
+	r.ExpectByte(objKindArray)
+	r.ExpectUint(1)
 	capacity := wire.LoadUint(r)
 	// One target at the start of object 1.
 	r.ExpectUint(1, 2<<1)

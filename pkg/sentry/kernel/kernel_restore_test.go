@@ -98,6 +98,48 @@ func TestCheckpointInspectionRejectsUnrelatedObjects(t *testing.T) {
 	}
 }
 
+func TestCheckpointInspectionRejectsOverlongGraphTags(t *testing.T) {
+	old := state.GraphEngineEnabled()
+	state.EnableGraphEngine(true)
+	defer state.EnableGraphEngine(old)
+
+	meta := privateMemoryFileMetadata{owners: []checkpoint.ResourceID{{Path: "private"}}}
+	elem := new(checkpoint.ResourceID)
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := state.ReadStructSliceLength(bytes.NewReader(buf.Bytes()), &meta, elem); err != nil || n != 1 {
+		t.Fatalf("saved owners: count = %d, err = %v, want 1, nil", n, err)
+	}
+	header, n := binary.Uvarint(buf.Bytes())
+	if n <= 0 {
+		t.Fatal("missing graph header")
+	}
+	body := buf.Bytes()[n:]
+	afterName := func(name string) int {
+		t.Helper()
+		i := bytes.Index(body, []byte(name))
+		if i < 0 {
+			t.Fatalf("missing type %q", name)
+		}
+		return i + len(name)
+	}
+	const rootTag = 12 + 1
+	elemTag := afterName(meta.StateTypeName())
+	rootKind := afterName(elem.StateTypeName()) + 1
+	arrayKind := rootKind + 2
+	for _, offset := range []int{rootTag, elemTag, rootKind, arrayKind} {
+		graph := binary.AppendUvarint(nil, header+1)
+		graph = append(graph, body[:offset]...)
+		graph = append(graph, body[offset]|0x80, 0)
+		graph = append(graph, body[offset+1:]...)
+		if _, err := state.ReadStructSliceLength(bytes.NewReader(graph), &meta, elem); err == nil {
+			t.Errorf("accepted overlong tag at byte %d", offset)
+		}
+	}
+}
+
 func TestCheckpointInspectionRespectsGraphLength(t *testing.T) {
 	old := state.GraphEngineEnabled()
 	state.EnableGraphEngine(true)
