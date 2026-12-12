@@ -2594,6 +2594,9 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 		name          string
 		originalRange portOrIdentRange
 		targetRange   portOrIdentRange
+		// noRangeTargetRange overrides targetRange for a rule without a port
+		// range.
+		noRangeTargetRange portOrIdentRange
 	}
 
 	srcPortRanges := []srcPortOrIdentRangeTest{
@@ -2603,9 +2606,10 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 			targetRange:   portOrIdentRange{first: 1, last: 511},
 		},
 		{
-			name:          "Greater than or equal to 512 but less than 1024",
-			originalRange: portOrIdentRange{first: 512, last: 1023},
-			targetRange:   portOrIdentRange{first: 1, last: 1023},
+			name:               "Greater than or equal to 512 but less than 1024",
+			originalRange:      portOrIdentRange{first: 512, last: 1023},
+			targetRange:        portOrIdentRange{first: 1, last: 1023},
+			noRangeTargetRange: portOrIdentRange{first: 600, last: 1023},
 		},
 		{
 			name:          "Greater than or equal to 1024",
@@ -2817,8 +2821,9 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 	}
 
 	natTypes := []struct {
-		name   string
-		target func(tcpip.NetworkProtocolNumber, netip.Addr) stack.Target
+		name    string
+		target  func(tcpip.NetworkProtocolNumber, netip.Addr) stack.Target
+		noRange bool
 	}{
 		{
 			name: "Masquerade",
@@ -2831,6 +2836,13 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 			target: func(netProto tcpip.NetworkProtocolNumber, addr netip.Addr) stack.Target {
 				return &stack.SNATTarget{NetworkProtocol: netProto, Addr: addr, ChangeAddress: true, ChangePort: true}
 			},
+		},
+		{
+			name: "SNAT without port range",
+			target: func(netProto tcpip.NetworkProtocolNumber, addr tcpip.Address) stack.Target {
+				return &stack.SNATTarget{NetworkProtocol: netProto, Addr: addr, ChangeAddress: true}
+			},
+			noRange: true,
 		},
 	}
 
@@ -2916,7 +2928,11 @@ func TestSNATHandlePortOrIdentConflicts(t *testing.T) {
 													pktView := stack.PayloadSince(pkt.NetworkHeader())
 													defer pktView.Release()
 													pkt.DecRef()
-													transportType.checkNATed(t, pktView, srcPortOrIdent, i == 0, srcPortOrIdentRange.targetRange)
+													targetRange := srcPortOrIdentRange.targetRange
+													if natType.noRange && srcPortOrIdentRange.noRangeTargetRange != (portOrIdentRange{}) {
+														targetRange = srcPortOrIdentRange.noRangeTargetRange
+													}
+													transportType.checkNATed(t, pktView, srcPortOrIdent, i == 0, targetRange)
 												})
 											}
 										})
