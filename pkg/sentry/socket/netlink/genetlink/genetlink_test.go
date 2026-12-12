@@ -17,6 +17,7 @@ package genetlink
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -408,9 +409,13 @@ func TestDumpOfAnySizeFitsOneChunkAtATime(t *testing.T) {
 // nlctrl continues in later chunks when the chunk is small, and that it keeps
 // the order of the family IDs.
 func TestControllerDumpListsEveryFamilyAcrossChunks(t *testing.T) {
+	want := []uint16{ControllerID}
 	for range 5 {
-		registerTestFamily(t, &Family{Name: uniqueName("t-chunks"), Ops: []Op{{Cmd: 1, Do: noop}}})
+		f := &Family{Name: uniqueName("t-chunks"), Ops: []Op{{Cmd: 1, Do: noop}}}
+		registerTestFamily(t, f)
+		want = append(want, f.ID())
 	}
+	slices.Sort(want)
 	dumper, err := ctrlDumpFamilies(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("ctrlDumpFamilies failed with %v", err)
@@ -432,21 +437,18 @@ func TestControllerDumpListsEveryFamilyAcrossChunks(t *testing.T) {
 				t.Fatal("a family message does not parse")
 			}
 			v := attrs[ctrlAttrFamilyID]
-			id, _ := v.Uint16()
+			id, ok := v.Uint16()
+			if !ok {
+				t.Fatalf("invalid family ID in chunk %d: %x", chunks, v)
+			}
 			ids = append(ids, id)
 		}
 		if !more {
 			break
 		}
 	}
-	want := families()
-	if len(ids) != len(want) {
-		t.Fatalf("the dump lists %d families, want %d", len(ids), len(want))
-	}
-	for i, f := range want {
-		if ids[i] != f.ID() {
-			t.Errorf("family %d has the ID %#x, want %#x", i, ids[i], f.ID())
-		}
+	if !slices.Equal(ids, want) {
+		t.Errorf("dumped family IDs = %#x, want %#x", ids, want)
 	}
 	if chunks < 2 {
 		t.Errorf("the dump used %d chunks, want several for a 300-byte limit", chunks)
