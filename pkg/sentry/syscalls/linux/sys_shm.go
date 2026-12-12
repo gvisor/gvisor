@@ -62,6 +62,15 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	id := ipc.ID(args[0].Int())
 	addr := args[1].Pointer()
 	flag := args[2].Int()
+	remap := flag&linux.SHM_REMAP != 0
+	if flag&linux.SHM_RND != 0 {
+		addr = addr.RoundDown()
+	} else if addr != addr.RoundDown() {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if remap && addr == 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
 
 	ipcns := t.IPCNamespace()
 	segment, err := findSegment(ipcns.ShmRegistry(), id)
@@ -73,7 +82,7 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	opts, err := segment.BeginAttach(t, ipcns, addr, shm.AttachOpts{
 		Execute:  flag&linux.SHM_EXEC == linux.SHM_EXEC,
 		Readonly: flag&linux.SHM_RDONLY == linux.SHM_RDONLY,
-		Remap:    flag&linux.SHM_REMAP == linux.SHM_REMAP,
+		Remap:    remap,
 	})
 	if err != nil {
 		return 0, nil, err
