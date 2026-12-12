@@ -23,8 +23,6 @@
 //     way to implement hugetlb support on a per-map basis, and it has no impact
 //     on correctness.
 //
-//   - SHM_NORESERVE for shmget(2) is ignored.
-//
 //   - No per-process segment size enforcement. This feature probably isn't used
 //     much anyways, since Linux sets the per-process limits to the system-wide
 //     limits by default.
@@ -53,6 +51,7 @@ import (
 )
 
 type CommitPolicy interface {
+	StrictOvercommit() bool
 	Reserve(mf *pgalloc.MemoryFile, size uint64) bool
 	Unreserve(size uint64)
 }
@@ -150,7 +149,9 @@ func (r *Registry) dissociateKeyLocked(s *Shm) {
 // FindOrCreate returns a reference on Shm.
 //
 // +checklocksexclude:r.reg.Mu
-func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, size uint64, mode linux.FileMode, private, create, exclusive bool) (*Shm, error) {
+func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, size uint64, flags int32) (*Shm, error) {
+	private := key == linux.IPC_PRIVATE
+	create := flags&linux.IPC_CREAT != 0
 	if (create || private) && (size < linux.SHMMIN || size > linux.SHMMAX) {
 		// "A new segment was to be created and size is less than SHMMIN or
 		// greater than SHMMAX." - man shmget(2)
@@ -169,8 +170,9 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 		return nil, linuxerr.ENOSPC
 	}
 
+	mode := linux.FileMode(flags & 0777)
 	if !private {
-		shm, err := r.reg.Find(ctx, key, mode, create, exclusive)
+		shm, err := r.reg.Find(ctx, key, mode, create, flags&linux.IPC_EXCL != 0)
 		if err != nil {
 			return nil, err
 		}
@@ -206,8 +208,11 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 		return nil, linuxerr.EINVAL
 	}
 
-	// Need to create a new segment.
-	s, err := r.newShmLocked(ctx, pid, key, mode, size, sizeAligned)
+	policy := ctx.Value(CtxCommitPolicy).(CommitPolicy)
+	if flags&linux.SHM_NORESERVE != 0 && !policy.StrictOvercommit() {
+		policy = nil
+	}
+	s, err := r.newShmLocked(ctx, pid, key, mode, size, sizeAligned, policy)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +225,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 // newShmLocked creates a new segment in the registry.
 //
 // +checklocks:r.reg.Mu
-func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, mode linux.FileMode, size, effectiveSize uint64) (*Shm, error) {
+func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, mode linux.FileMode, size, effectiveSize uint64, policy CommitPolicy) (*Shm, error) {
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	if mf == nil {
 		panic(fmt.Sprintf("context.Context %T lacks non-nil value for key %T", ctx, pgalloc.CtxMemoryFile))
@@ -230,13 +235,14 @@ func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, mod
 		panic(fmt.Sprintf("context.Context %T lacks value for key %T", ctx, CtxDeviceID))
 	}
 
-	policy := ctx.Value(CtxCommitPolicy).(CommitPolicy)
-	if !policy.Reserve(mf, effectiveSize) {
+	if policy != nil && !policy.Reserve(mf, effectiveSize) {
 		return nil, linuxerr.ENOMEM
 	}
 	fr, err := mf.Allocate(effectiveSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
 	if err != nil {
-		policy.Unreserve(effectiveSize)
+		if policy != nil {
+			policy.Unreserve(effectiveSize)
+		}
 		return nil, err
 	}
 
@@ -510,7 +516,9 @@ func (s *Shm) DecRef(ctx context.Context) {
 
 func (s *Shm) releaseBacking() {
 	s.mf.DecRef(s.fr)
-	s.commitPolicy.Unreserve(s.effectiveSize)
+	if s.commitPolicy != nil {
+		s.commitPolicy.Unreserve(s.effectiveSize)
+	}
 }
 
 // Msync implements memmap.MappingIdentity.Msync. Msync is a no-op for shm
