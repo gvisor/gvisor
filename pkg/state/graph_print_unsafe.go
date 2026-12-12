@@ -380,6 +380,14 @@ func (p *printer) object(o *decObject) error {
 		if len(chunks) == 1 && chunks[0].count == n {
 			return p.elements(chunks[0].values, ti, n, 0)
 		}
+		_, width := leafArray(ti, 1)
+		var leaves uintptr
+		for _, ch := range chunks {
+			leaves += uintptr(ch.values.Len())
+		}
+		if len(chunks) > 1 && leaves == n*width {
+			return p.denseChunks(chunks, ti, int(width))
+		}
 		if err := p.printf("[%d]{", n); err != nil {
 			return err
 		}
@@ -405,6 +413,39 @@ func (p *printer) object(o *decObject) error {
 		return p.mapValue(reflect.NewAt(o.mapType.typ, unsafe.Pointer(&m)).Elem(), 0)
 	}
 	return nil
+}
+
+func (p *printer) denseChunks(chunks []printChunk, ti *typeInfo, width int) error {
+	if ti.kind == reflect.Uint8 {
+		for _, ch := range chunks {
+			if err := p.array(ch.values, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := p.write("["); err != nil {
+		return err
+	}
+	for _, ch := range chunks {
+		for i := 0; i < ch.values.Len(); i += width {
+			if ch.start != 0 || i != 0 {
+				if err := p.write(", "); err != nil {
+					return err
+				}
+			}
+			var err error
+			if ti.kind == reflect.Array {
+				err = p.elements(ch.values.Slice(i, i+width), ti.elem, ti.length, 0)
+			} else {
+				err = p.value(ch.values.Index(i), 0)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return p.write("]")
 }
 
 func (p *printer) value(v reflect.Value, depth int) error {
