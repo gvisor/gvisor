@@ -71,9 +71,14 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 		return nil
 	}
 
-	// Currently, the kernel is the only valid destination so simply return
-	// the error to the caller.
+	// nfnetlink_rcv sends a permission error for the first message, even
+	// when it did not request an acknowledgment.
 	if !s.NetworkNamespace().HasCapability(ctx, linux.CAP_NET_ADMIN) {
+		if hdr.NetFilterSubsysID() == linux.NFNL_SUBSYS_IPSET {
+			ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
+			ipsetError(ms, int(syserr.ErrNotPermittedNet.ToLinux()), buf[:hdr.Length])
+			return s.SendResponse(ctx, ms)
+		}
 		return syserr.ErrNotPermittedNet
 	}
 

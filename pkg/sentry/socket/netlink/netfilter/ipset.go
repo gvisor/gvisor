@@ -419,7 +419,14 @@ func (a *attrBuilder) ipaddr(typ uint16, family uint8, addr ipset.Addr) {
 
 // processIPSet handles one message of the subsystem NFNL_SUBSYS_IPSET.
 func processIPSet(ctx context.Context, s *netlink.Socket, st *stack.Stack, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
-	return serveIPSet(st.IPSets(), func(d netlink.Dumper) *syserr.Error { return s.StartDump(ctx, ms, d) }, msg, ms)
+	err := serveIPSet(st.IPSets(), func(d netlink.Dumper) *syserr.Error { return s.StartDump(ctx, ms, d) }, msg, ms)
+	if err != nil || ms.ContainsError || len(ms.Messages) == 0 || msg.Header().Flags&linux.NLM_F_ACK == 0 {
+		return err
+	}
+	// IPSET unicasts query data before netlink_rcv_skb sends the ACK.
+	err = s.SendResponse(ctx, ms)
+	ms.Clear()
+	return err
 }
 
 // ipsetRequest is one message that serveIPSet answers.
@@ -439,12 +446,15 @@ func serveIPSet(reg *ipset.Registry, startDump func(netlink.Dumper) *syserr.Erro
 	hdr := msg.Header()
 	r := &ipsetRequest{reg: reg, startDump: startDump, msg: msg, ms: ms, hdr: hdr}
 	cmd := int(hdr.NetFilterMsgType())
-	if cmd >= ipsetMsgMax {
-		return r.fail(errnoInval)
+	if hdr.Flags&linux.NLM_F_REQUEST == 0 {
+		return nil
 	}
 	var gen linux.NetFilterGenMsg
 	view, ok := msg.GetData(&gen)
-	if !ok || gen.Version != linux.NFNETLINK_V0 {
+	if !ok {
+		return nil
+	}
+	if cmd >= ipsetMsgMax {
 		return r.fail(errnoInval)
 	}
 	offset := len(msg.Buffer()) - len(view)
@@ -510,18 +520,18 @@ const (
 // fail answers the request with an error. An error with a failing element in
 // a batch carries the line number of that element.
 func (r *ipsetRequest) fail(errno int) *syserr.Error {
-	r.failWith(errno, r.msg.Buffer())
+	ipsetError(r.ms, errno, r.msg.Buffer())
 	return nil
 }
 
-// failWith echoes the request, including the failing line for a batch error.
-func (r *ipsetRequest) failWith(errno int, request []byte) {
-	m := r.ms.AddMessage(linux.NetlinkMessageHeader{Type: linux.NLMSG_ERROR})
+// ipsetError echoes the request, including the failing line for a batch error.
+func ipsetError(ms *nlmsg.MessageSet, errno int, request []byte) {
+	m := ms.AddMessage(linux.NetlinkMessageHeader{Type: linux.NLMSG_ERROR})
 	m.Put(primitive.AllocateInt32(-int32(errno)))
 	m.Put(primitive.AsByteSlice(request))
 	var pad [linux.NLMSG_ALIGNTO]byte
 	m.Put(primitive.AsByteSlice(pad[:(-len(request))&(linux.NLMSG_ALIGNTO-1)]))
-	r.ms.ContainsError = true
+	ms.ContainsError = true
 }
 
 // codeOf converts the error of the registry to a negative code.
@@ -953,7 +963,7 @@ func (r *ipsetRequest) applyOne(op *ipset.UserOperation, data ipsetAttr) int {
 	if top, ok := r.attrs[ipsetAttrLineno]; ok && lineno != nil && binary.NativeEndian.Uint32(lineno) != 0 {
 		request := bytes.Clone(r.msg.Buffer())
 		copy(request[top.offset:top.offset+4], lineno)
-		r.failWith(-code, request)
+		ipsetError(r.ms, -code, request)
 		return codeAnswered
 	}
 	return code

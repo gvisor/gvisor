@@ -58,6 +58,81 @@ std::vector<char> IPSetRequest(uint8_t cmd, uint32_t seq, uint16_t flags,
   return msg;
 }
 
+TEST(IPSetNetlinkTest, QueryReplyPrecedesSeparateCappedAck) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  auto request =
+      IPSetRequest(IPSET_CMD_PROTOCOL, 1, NLM_F_ACK,
+                   NlNestedAttr().U8Attr(IPSET_ATTR_PROTOCOL, IPSET_PROTOCOL));
+  auto* gen = static_cast<nfgenmsg*>(
+      NLMSG_DATA(reinterpret_cast<nlmsghdr*>(request.data())));
+  gen->version = 1;
+  ASSERT_NO_ERRNO(NetlinkRequest(fd, request.data(), request.size()));
+
+  alignas(nlmsghdr) char buf[512];
+  const auto* hdr = reinterpret_cast<const nlmsghdr*>(buf);
+  const auto reply = recv(fd.get(), buf, sizeof(buf), MSG_DONTWAIT);
+  ASSERT_GE(reply, static_cast<ssize_t>(sizeof(*hdr)));
+  EXPECT_EQ(reply, static_cast<ssize_t>(NLMSG_ALIGN(hdr->nlmsg_len)));
+  EXPECT_EQ(hdr->nlmsg_type,
+            MakeNetlinkMsgType(NFNL_SUBSYS_IPSET, IPSET_CMD_PROTOCOL));
+  EXPECT_EQ(hdr->nlmsg_seq, 1u);
+
+  const auto ack = recv(fd.get(), buf, sizeof(buf), MSG_DONTWAIT);
+  ASSERT_EQ(ack, static_cast<ssize_t>(NLMSG_LENGTH(sizeof(nlmsgerr))));
+  ASSERT_EQ(hdr->nlmsg_type, NLMSG_ERROR);
+  EXPECT_NE(hdr->nlmsg_flags & NLM_F_CAPPED, 0);
+  EXPECT_EQ(hdr->nlmsg_seq, 1u);
+  EXPECT_EQ(static_cast<const nlmsgerr*>(NLMSG_DATA(hdr))->error, 0);
+}
+
+TEST(IPSetNetlinkTest, PermissionDeniedIsQueuedWithoutAckFlag) {
+  AutoCapability drop(CAP_NET_ADMIN, false);
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  auto request =
+      IPSetRequest(IPSET_CMD_PROTOCOL, 1, 0,
+                   NlNestedAttr().U8Attr(IPSET_ATTR_PROTOCOL, IPSET_PROTOCOL));
+  ASSERT_NO_ERRNO(NetlinkRequest(fd, request.data(), request.size()));
+  alignas(nlmsghdr) char buf[512];
+  const auto n = recv(fd.get(), buf, sizeof(buf), MSG_DONTWAIT);
+  ASSERT_EQ(n, static_cast<ssize_t>(NLMSG_LENGTH(sizeof(int) + request.size())));
+  const auto* hdr = reinterpret_cast<const nlmsghdr*>(buf);
+  ASSERT_EQ(hdr->nlmsg_type, NLMSG_ERROR);
+  EXPECT_EQ(hdr->nlmsg_seq, 1u);
+  const auto* err = static_cast<const nlmsgerr*>(NLMSG_DATA(hdr));
+  EXPECT_EQ(err->error, -EPERM);
+  EXPECT_EQ(std::memcmp(&err->msg, request.data(), request.size()), 0);
+}
+
+TEST(IPSetNetlinkTest, IgnoreNonRequestAndShortHeader) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  NlNestedAttr attrs;
+  attrs.U8Attr(IPSET_ATTR_PROTOCOL, IPSET_PROTOCOL)
+      .StrAttr(IPSET_ATTR_SETNAME, "keep_until_requested");
+  auto create = IPSetRequest(IPSET_CMD_CREATE, 1, NLM_F_ACK | NLM_F_EXCL,
+                             NlNestedAttr(attrs)
+                                 .StrAttr(IPSET_ATTR_TYPENAME, "hash:ip")
+                                 .U8Attr(IPSET_ATTR_FAMILY, AF_INET)
+                                 .U8Attr(IPSET_ATTR_REVISION, 0));
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, 1, create.data(), create.size()));
+  auto request = IPSetRequest(IPSET_CMD_DESTROY, 2, NLM_F_ACK | NLM_F_EXCL,
+                              attrs);
+  auto* hdr = reinterpret_cast<nlmsghdr*>(request.data());
+  hdr->nlmsg_flags &= ~NLM_F_REQUEST;
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, 2, request.data(), request.size()));
+  hdr->nlmsg_flags |= NLM_F_REQUEST;
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, 2, request.data(), request.size()));
+  hdr->nlmsg_len = NLMSG_HDRLEN;
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, 2, request.data(), NLMSG_HDRLEN));
+}
+
 TEST(IPSetNetlinkTest, ListLargeBitmapWithoutLosingPorts) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
