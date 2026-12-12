@@ -14,7 +14,10 @@
 
 package memmap
 
-import "gvisor.dev/gvisor/pkg/context"
+import (
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+)
 
 // BackingIOWait requests admission outside the locks held by Translate or a
 // user-memory copy. The returned context grants one synchronous attempt; the
@@ -25,6 +28,18 @@ type BackingIOWait interface {
 }
 
 type ioBoundaryKey struct{}
+
+type BackingIOProgress struct {
+	Mapped  uint64
+	Written uint64
+}
+
+func RecordBackingIOProgress(ctx context.Context, advanced BackingIOProgress) {
+	if p, ok := ctx.Value(ioBoundaryKey{}).(*BackingIOProgress); ok {
+		p.Mapped = max(p.Mapped, advanced.Mapped)
+		p.Written = max(p.Written, advanced.Written)
+	}
+}
 
 // WithBackingIO retries an operation that has unwound without user-visible
 // progress. Nested copies must propagate the wait through the outer operation
@@ -46,8 +61,11 @@ func RetryBackingIO(ctx context.Context, wait BackingIOWait, attempt func(contex
 	if ctx.Value(ioBoundaryKey{}) != nil {
 		return wait
 	}
-	ctx = context.WithValue(ctx, ioBoundaryKey{}, true)
-	for {
+	var progress BackingIOProgress
+	ctx = context.WithValue(ctx, ioBoundaryKey{}, &progress)
+	const maxStalledAttempts = 16
+	for stalled := 0; stalled < maxStalledAttempts; {
+		before := progress
 		current, release, err := wait.WaitForBackingIO(ctx)
 		if err != nil {
 			return err
@@ -58,6 +76,12 @@ func RetryBackingIO(ctx context.Context, wait BackingIOWait, attempt func(contex
 		if !ok {
 			return err
 		}
+		if progress == before {
+			stalled++
+		} else {
+			stalled = 0
+		}
 		wait = next
 	}
+	return linuxerr.EAGAIN
 }

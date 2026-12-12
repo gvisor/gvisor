@@ -138,6 +138,9 @@ func (mm *MemoryManager) getPMAsLocked(ctx context.Context, vseg vmaIterator, ar
 	if pend.Start() <= ar.Start {
 		return pmaIterator{}, pend, perr
 	}
+	if _, waiting := perr.(memmap.BackingIOWait); waiting {
+		memmap.RecordBackingIOProgress(ctx, memmap.BackingIOProgress{Mapped: uint64(pend.Start() - ar.Start)})
+	}
 	// getPMAsInternalLocked may not have returned pstart due to iterator
 	// invalidation.
 	if !pstart.Ok() {
@@ -182,7 +185,11 @@ func (mm *MemoryManager) getVecPMAsLocked(ctx context.Context, ars hostarch.Addr
 
 		_, pend, perr := mm.getPMAsInternalLocked(ctx, mm.vmas.FindSegment(ar.Start), ar, at, callerIndirectCommit, false /* forPin */)
 		if perr != nil {
-			return truncatedAddrRangeSeq(ars, arsit, pend.Start()), perr
+			covered := truncatedAddrRangeSeq(ars, arsit, pend.Start())
+			if _, waiting := perr.(memmap.BackingIOWait); waiting {
+				memmap.RecordBackingIOProgress(ctx, memmap.BackingIOProgress{Mapped: uint64(covered.NumBytes())})
+			}
+			return covered, perr
 		}
 		if alignerr != nil {
 			return truncatedAddrRangeSeq(ars, arsit, pend.Start()), alignerr
