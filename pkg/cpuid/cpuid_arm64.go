@@ -30,8 +30,6 @@ import (
 // a set of flags(HWCAP/HWCAP2) bits, exposed in the auxiliary vector. See
 // Documentation/arm64/elf_hwcaps.rst for more info.
 //
-// Currently, only the HWCAP bits are supported.
-//
 // +stateify savable
 type FeatureSet struct {
 	hwCap      hwCap
@@ -87,6 +85,9 @@ func (fs FeatureSet) ExtendedStateSize() (size, align uint) {
 
 // HasFeature checks for the presence of a feature.
 func (fs FeatureSet) HasFeature(feature Feature) bool {
+	if feature >= arm64HWCap2Offset {
+		return fs.hwCap.hwCap2&(1<<(feature-arm64HWCap2Offset)) != 0
+	}
 	return fs.hwCap.hwCap1&(1<<feature) != 0
 }
 
@@ -123,9 +124,17 @@ func (fs FeatureSet) WriteCPUInfoTo(cpu, numCPU uint, freqMHz float64, w io.Writ
 	fmt.Fprintf(w, "\n") // The /proc/cpuinfo file ends with an extra newline.
 }
 
-var archIgnoredFeatures []Feature
+// Only HWCAP2 features hidden from the guest are ignored during restore.
+var archIgnoredFeatures = func() []Feature {
+	var ignored []Feature
+	for feature := range allFeatures {
+		if feature >= arm64HWCap2Offset && allowedHWCap2Mask&(1<<(feature-arm64HWCap2Offset)) == 0 {
+			ignored = append(ignored, feature)
+		}
+	}
+	return ignored
+}()
 
-// archCheckHostCompatible is a noop on arm64.
 func (FeatureSet) archCheckHostCompatible(FeatureSet) error {
 	return nil
 }
@@ -164,20 +173,20 @@ func (fs FeatureSet) AllowedHWCap1() uint64 {
 	return fs.hwCap.hwCap1 & uint64(allowed)
 }
 
+// These features keep no state outside the general-purpose and FP/SIMD
+// registers and the flags, which gVisor restores after a context switch.
+// SVE and MTE have registers or tags of their own.
+const allowedHWCap2Mask uint64 = HWCAP2_BF16 |
+	HWCAP2_DCPODP |
+	HWCAP2_DGH |
+	HWCAP2_FLAGM2 |
+	HWCAP2_FRINT |
+	HWCAP2_I8MM
+
 // AllowedHWCap2 returns the HWCAP2 bits that the guest is allowed to depend
 // on.
 func (fs FeatureSet) AllowedHWCap2() uint64 {
-	// Pick a set of safe HWCAP2s to expose. Their instructions keep no state
-	// outside the general-purpose and FP/SIMD registers and the flags, which
-	// gvisor restores after a context switch. SVE and MTE are not safe: they
-	// have registers or tags of their own.
-	allowed := HWCAP2_BF16 |
-		HWCAP2_DCPODP |
-		HWCAP2_DGH |
-		HWCAP2_FLAGM2 |
-		HWCAP2_FRINT |
-		HWCAP2_I8MM
-	return fs.hwCap.hwCap2 & uint64(allowed)
+	return fs.hwCap.hwCap2 & allowedHWCap2Mask
 }
 
 // UnsetFSGSBASE unsets features that should not be exposed to the guest workload.
