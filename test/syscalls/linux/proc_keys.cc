@@ -69,6 +69,34 @@ PosixErrorOr<bool> CanSetKeySysctl() {
   return have_sys_admin && in_init_userns && geteuid() == 0;
 }
 
+TEST(ProcSysKernelKeysMax, RejectsOversizedIOBeforeCopy) {
+  const long page = sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page, 0);
+  const int max_order = page == 65536 ? 13 : (page == 16384 ? 11 : 10);
+  const auto limit = page << max_order;
+  void* data = mmap(nullptr, limit, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1, 0);
+  ASSERT_NE(data, MAP_FAILED);
+  auto unmap = Cleanup([data, limit] {
+    EXPECT_THAT(munmap(data, limit), SyscallSucceeds());
+  });
+
+  const auto reader = ASSERT_NO_ERRNO_AND_VALUE(Open(kMaxKeysPath, O_RDONLY));
+  EXPECT_THAT(pread(reader.get(), data, limit, 1),
+              SyscallFailsWithErrno(ENOMEM));
+  if (ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl())) {
+    const auto writer = ASSERT_NO_ERRNO_AND_VALUE(Open(kMaxKeysPath, O_WRONLY));
+    EXPECT_THAT(pwrite(writer.get(), data, limit, 0),
+                SyscallFailsWithErrno(ENOMEM));
+    EXPECT_THAT(pwrite(writer.get(), data, limit, 1),
+                SyscallFailsWithErrno(ENOMEM));
+    if (IsRunningOnGvisor() || page == 4096) {
+      EXPECT_THAT(pwrite(writer.get(), data, limit - 1, 1),
+                  SyscallFailsWithErrno(EFAULT));
+    }
+  }
+}
+
 TEST(ProcSysKernelKeysMax, InvalidMaxKeysValue) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
   const std::string before =

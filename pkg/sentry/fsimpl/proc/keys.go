@@ -136,6 +136,8 @@ type keyQuotaFD struct {
 
 var _ vfs.FileDescriptionImpl = (*keyQuotaFD)(nil)
 
+var kmallocMaxSize = max(int64(hostarch.PageSize)<<10, int64(hostarch.HugePageSize))
+
 func (*keyQuotaFD) Release(context.Context) {}
 
 func (f *keyQuotaFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
@@ -168,6 +170,9 @@ func (f *keyQuotaFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.
 }
 
 func (f *keyQuotaFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
+	if dst.NumBytes() >= kmallocMaxSize {
+		return 0, linuxerr.ENOMEM
+	}
 	if offset != 0 {
 		return 0, io.EOF
 	}
@@ -196,6 +201,9 @@ func (f *keyQuotaFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 		return 0, linuxerr.EPERM
 	}
 	count := src.NumBytes()
+	if count >= kmallocMaxSize {
+		return 0, linuxerr.ENOMEM
+	}
 	if count == 0 {
 		return 0, nil
 	}
