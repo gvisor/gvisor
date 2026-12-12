@@ -366,6 +366,36 @@ func TestStatefileCheckpointWithoutCPUFeatures(t *testing.T) {
 	}
 }
 
+func TestStatefileCheckpointRequiresGraphRoots(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []wire.Uint
+	}{
+		{"empty-graphs", nil},
+		{"missing-root-id", []wire.Uint{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			for range 2 {
+				if err := state.WriteHeader(&w, uint64(len(tc.ids)), true); err != nil {
+					t.Fatal(err)
+				}
+				for _, id := range tc.ids {
+					wire.Save(&w, id)
+					wire.Save(&w, wire.Nil{})
+				}
+			}
+			writeCheckpointMainMemoryFile(t, &stream)
+			writeCheckpointPrivateOwners(t, &stream)
+			cmd := Statefile{ValidateMemoryFileTail: kernel.ValidateInlineMemoryFiles}
+			if err := cmd.printCheckpoint(t.Context(), io.Discard, &stream); err == nil {
+				t.Fatal("accepted checkpoint graphs without roots")
+			}
+		})
+	}
+}
+
 func TestStatefileCheckpointFraming(t *testing.T) {
 	truncatedObject := func(t *testing.T, dst io.Writer) {
 		t.Helper()
