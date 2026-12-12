@@ -67,6 +67,71 @@ func TestClockResolution(t *testing.T) {
 	}
 }
 
+type packetTapLink struct {
+	*channel.Endpoint
+	dispatcher stack.NetworkDispatcher
+	received   int
+}
+
+// Attach implements stack.LinkEndpoint.
+func (e *packetTapLink) Attach(d stack.NetworkDispatcher) {
+	e.dispatcher = d
+	e.Endpoint.Attach(d)
+}
+
+// HandlePacket implements stack.PacketEndpoint.
+func (e *packetTapLink) HandlePacket(tcpip.NICID, tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {
+	e.received++
+}
+
+func TestUnclaimedIngressDrops(t *testing.T) {
+	const proto = 0x88b5
+	for _, test := range []struct {
+		name     string
+		nicTaps  bool
+		listener tcpip.NetworkProtocolNumber
+	}{
+		{name: "link tap", listener: header.EthernetProtocolAll},
+		{name: "NIC tap", nicTaps: true, listener: proto},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{})
+			defer s.Destroy()
+			ep := &packetTapLink{Endpoint: channel.New(0, 1500, "")}
+			if err := s.CreateNICWithOptions(1, ep, stack.NICOptions{DeliverLinkPackets: test.nicTaps}); err != nil {
+				t.Fatalf("CreateNICWithOptions: %v", err)
+			}
+			const size = 64
+			newFrame := func() *stack.PacketBuffer {
+				return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, size))})
+			}
+			unclaimed := newFrame()
+			defer unclaimed.DecRef()
+			ep.InjectInbound(proto, unclaimed)
+			if got := s.NICInfo()[1]; got.RxPackets != 1 || got.RxBytes != size || got.RxDropped != 1 || got.Stats.DisabledRx.Packets.Value() != 0 {
+				t.Errorf("unclaimed RX = %d packets/%d bytes/%d drops/%d disabled, want 1/%d/1/0", got.RxPackets, got.RxBytes, got.RxDropped, got.Stats.DisabledRx.Packets.Value(), size)
+			}
+
+			if err := s.RegisterPacketEndpoint(1, test.listener, ep); err != nil {
+				t.Fatalf("RegisterPacketEndpoint: %v", err)
+			}
+			claimed := newFrame()
+			defer claimed.DecRef()
+			if !test.nicTaps {
+				ep.dispatcher.DeliverLinkPacket(proto, claimed)
+				s.UnregisterPacketEndpoint(1, test.listener, ep)
+			}
+			ep.InjectInbound(proto, claimed)
+			if ep.received != 1 {
+				t.Errorf("tap received %d frames, want 1", ep.received)
+			}
+			if got := s.NICInfo()[1]; got.RxPackets != 2 || got.RxBytes != 2*size || got.RxDropped != 1 {
+				t.Errorf("RX after tap = %d packets/%d bytes/%d drops, want 2/%d/1", got.RxPackets, got.RxBytes, got.RxDropped, 2*size)
+			}
+		})
+	}
+}
+
 type readDuringMoveEndpoint struct {
 	*channel.Endpoint
 	tx stack.DeferredTX

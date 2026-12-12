@@ -1483,7 +1483,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	info.RxBytes = info.Stats.Rx.Bytes.Value()
 	info.TxPackets = info.Stats.Tx.Packets.Value()
 	info.TxBytes = info.Stats.Tx.Bytes.Value()
-	info.RxDropped = info.Stats.DisabledRx.Packets.Value()
+	info.RxDropped = info.Stats.DisabledRx.Packets.Value() + nic.stats.rxUnclaimed.Value()
 	info.TxDropped = info.Stats.TxPacketsDroppedNoBufferSpace.Value()
 	nic.stats.packetStatsMu.Unlock()
 
