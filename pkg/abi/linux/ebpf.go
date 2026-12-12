@@ -301,8 +301,15 @@ type BPFAttrObj struct {
 	PathFD int32 `marshal:"unaligned"`
 }
 
-// BPF_ATTR_SIZE is the wire size of union bpf_attr in Linux v6.12.
-const BPF_ATTR_SIZE = 152
+// BPF_ATTR_SIZE is the size of union bpf_attr, determined by its largest member.
+//
+// BPF_ATTR_SIZE is immutable.
+var BPF_ATTR_SIZE = max(
+	(*BPFAttrProgLoad)(nil).SizeBytes(),
+	(*BPFAttrProgQuery)(nil).SizeBytes(),
+	(*BPFAttrProgAttach)(nil).SizeBytes(),
+	(*BPFAttrObj)(nil).SizeBytes(),
+)
 
 const (
 	// BPF_F_RDONLY requests read-only access to a pinned object.

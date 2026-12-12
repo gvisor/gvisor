@@ -91,6 +91,10 @@ func bpfProgLoad(t *kernel.Task, attr *linux.BPFAttrProgLoad) (uintptr, error) {
 		return 0, linuxerr.EINVAL
 	}
 
+	if attr.Signature != 0 || attr.SignatureSize != 0 || attr.KeyringID != 0 {
+		return 0, linuxerr.EINVAL
+	}
+
 	if attr.InstructionCount == 0 || attr.InstructionCount > linux.BPF_COMPLEXITY_LIMIT_INSNS {
 		// Instruction count out of range
 		return 0, linuxerr.E2BIG

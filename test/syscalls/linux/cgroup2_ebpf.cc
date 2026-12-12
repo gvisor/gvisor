@@ -305,6 +305,22 @@ TEST_F(EbpfTest, LoadWithAttachBtfIDFails) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+TEST_F(EbpfTest, LoadRejectsUnsupportedSignatureFields) {
+  SKIP_IF(!IsRunningOnGvisor());
+  BpfAttrProgLoad attr;
+  InitProgLoadAttr(&attr);
+  auto* bytes = reinterpret_cast<uint8_t*>(&attr);
+  for (size_t offset : {offsetof(BpfAttrProgLoad, signature),
+                        offsetof(BpfAttrProgLoad, signature_size),
+                        offsetof(BpfAttrProgLoad, keyring_id)}) {
+    SCOPED_TRACE(offset);
+    bytes[offset] = 1;
+    EXPECT_THAT(bpf(BPF_PROG_LOAD, &attr, sizeof(attr)),
+                SyscallFailsWithErrno(EINVAL));
+    bytes[offset] = 0;
+  }
+}
+
 TEST_F(EbpfTest, LoadBadInstructionPointerFails) {
   BpfAttrProgLoad attr;
   InitProgLoadAttr(&attr);
@@ -1591,22 +1607,38 @@ TEST(BpfObjectTest, EmptyPinAttributeDoesNotAccessUserMemory) {
               IsPosixErrorOkAndHolds(0));
 }
 
-TEST(BpfObjectTest, DistinguishesUnionPaddingFromExtensions) {
-  SKIP_IF(!bpfObjectCallsReachValidation());
+void CheckBpfAttrUnionBoundary(std::initializer_list<int> commands) {
+  constexpr size_t kSignatureOffset = offsetof(BpfAttrProgLoad, signature);
+  size_t union_size = kBpfAttrSize;
   if (!IsRunningOnGvisor()) {
     const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
-    SKIP_IF(version.major != 6 || version.minor < 9 || version.minor >= 18);
+    SKIP_IF(version.major < 6 || (version.major == 6 && version.minor < 9));
+    if (version.major == 6 && version.minor < 18) {
+      union_size = kSignatureOffset;
+    }
   }
 
-  constexpr size_t kUnionSize = 152;
-  for (int cmd : {BPF_OBJ_PIN, BPF_OBJ_GET}) {
-    uint8_t attr[kUnionSize + 1] = {};
-    attr[kUnionSize - 1] = 1;
-    EXPECT_THAT(bpf(cmd, attr, kUnionSize), SyscallFailsWithErrno(EINVAL));
-    attr[kUnionSize - 1] = 0;
-    attr[kUnionSize] = 1;
-    EXPECT_THAT(bpf(cmd, attr, sizeof(attr)), SyscallFailsWithErrno(E2BIG));
+  for (int cmd : commands) {
+    SCOPED_TRACE(cmd);
+    uint8_t attr[kBpfAttrSize + 1] = {};
+    for (size_t offset : {kSignatureOffset - 1, kSignatureOffset,
+                          kBpfAttrSize - 1, kBpfAttrSize}) {
+      SCOPED_TRACE(offset);
+      attr[offset] = 1;
+      EXPECT_THAT(bpf(cmd, attr, offset + 1),
+                  SyscallFailsWithErrno(offset < union_size ? EINVAL : E2BIG));
+      attr[offset] = 0;
+    }
   }
+}
+
+TEST(BpfObjectTest, DistinguishesUnionPaddingFromExtensions) {
+  SKIP_IF(!bpfObjectCallsReachValidation());
+  CheckBpfAttrUnionBoundary({BPF_OBJ_PIN, BPF_OBJ_GET});
+}
+
+TEST_F(EbpfTest, DistinguishesUnionPaddingFromExtensions) {
+  CheckBpfAttrUnionBoundary({BPF_PROG_ATTACH, BPF_PROG_QUERY});
 }
 
 TEST_F(BpfPinTest, ObjectChecksUnionExtensionBeforeCopyIn) {
@@ -1893,7 +1925,7 @@ TEST_F(EbpfTest, LargerAttrWithZeroedTailSucceeds) {
 
   // A caller built against a newer kernel may pass more than BPF_PROG_ATTACH
   // reads. That is accepted as long as the extra bytes are zeroed.
-  alignas(8) char buf[sizeof(BpfAttrProgAttach) + 100] = {};
+  alignas(8) char buf[kBpfAttrSize + 1] = {};
   auto* attr = reinterpret_cast<BpfAttrProgAttach*>(buf);
   attr->target_fd = cgroup_fd();
   attr->attach_bpf_fd = prog.get();
