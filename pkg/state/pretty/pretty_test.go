@@ -280,6 +280,45 @@ func TestPrintGraphsRejectsInvalidReferences(t *testing.T) {
 	}
 }
 
+func TestPrintGraphsWireSliceBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		length, capacity wire.Uint
+		wantErr          bool
+	}{
+		{"empty", 0, 1, false},
+		{"full", 1, 1, false},
+		{"too-long", 2, 1, true},
+		{"capacity-overflow", 0, math.MaxInt + 1, true},
+		{"length-overflow", math.MaxInt + 1, math.MaxInt + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			if err := state.WriteHeader(&w, 2, true); err != nil {
+				t.Fatal(err)
+			}
+			wire.Save(&w, wire.Uint(1))
+			wire.Save(&w, &wire.Slice{Length: tc.length, Capacity: tc.capacity, Ref: wire.Ref{Root: 2}})
+			wire.Save(&w, wire.Uint(2))
+			wire.Save(&w, &wire.Array{Contents: []wire.Object{wire.Uint(42)}})
+			var out strings.Builder
+			err := PrintGraphs(&out, &stream, 1, false)
+			if tc.wantErr {
+				want := fmt.Sprintf("invalid slice length %d for capacity %d", tc.length, tc.capacity)
+				if err == nil || err.Error() != want {
+					t.Errorf("PrintGraphs error = %v, want %q", err, want)
+				}
+				return
+			}
+			want := fmt.Sprintf("g0r1 = g0r2{len:%d,cap:1}", tc.length)
+			if err != nil || !strings.Contains(out.String(), want) {
+				t.Errorf("PrintGraphs = %q, %v, want %q", out.String(), err, want)
+			}
+		})
+	}
+}
+
 func TestPrintGraphsLeavesRemainderUnread(t *testing.T) {
 	var stream bytes.Buffer
 	ww := wire.Writer{Writer: &stream}
