@@ -34,6 +34,7 @@ const Host = ARM64
 
 type addressSpaceLayout struct {
 	taskSize                hostarch.Addr
+	mapWindow               hostarch.Addr
 	maxMmapRand             hostarch.Addr
 	minMmapRand             hostarch.Addr
 	maxStackRand            hostarch.Addr
@@ -48,6 +49,7 @@ func layoutForTaskSize(nativeTaskSize, pageSize uintptr) addressSpaceLayout {
 	page := hostarch.Addr(pageSize)
 	layout := addressSpaceLayout{
 		taskSize:     hostarch.Addr(taskSize),
+		mapWindow:    hostarch.Addr(taskSize),
 		maxMmapRand:  (1 << 28) * page,
 		minMmapRand:  1 << 30,
 		maxStackRand: 0x3ffff * page,
@@ -75,7 +77,8 @@ func layoutForTaskSize(nativeTaskSize, pageSize uintptr) addressSpaceLayout {
 		// CONFIG_ARM64_FORCE_52BIT is enabled.
 		pieWindow = 1 << 48
 		if pageSize == 16<<10 {
-			pieWindow = 1 << 47
+			layout.mapWindow = 1 << 47
+			pieWindow = layout.mapWindow
 		}
 	default:
 		panic(fmt.Sprintf("unsupported ARM64 task size: %#x", taskSize))
@@ -221,6 +224,10 @@ func mmapRand(max uint64) hostarch.Addr {
 	return hostarch.Addr(rand.Int63n(int64(max))).RoundDown()
 }
 
+func (l *MmapLayout) DefaultMapWindow() hostarch.Addr {
+	return min(l.MaxAddr, activeAddressSpaceLayout.mapWindow)
+}
+
 // NewMmapLayout implements Context.NewMmapLayout consistently with Linux.
 func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (MmapLayout, error) {
 	return activeAddressSpaceLayout.newMmapLayout(min, max, r)
@@ -231,10 +238,8 @@ func (a addressSpaceLayout) newMmapLayout(minAddr, maxAddr hostarch.Addr, r *lim
 	if !ok {
 		return MmapLayout{}, unix.EINVAL
 	}
-	if maxAddr > a.taskSize {
-		maxAddr = a.taskSize
-	}
-	maxAddr = maxAddr.RoundDown()
+	maxUserAddr := min(maxAddr, a.taskSize).RoundDown()
+	maxAddr = min(maxUserAddr, a.mapWindow)
 
 	if minAddr > maxAddr {
 		return MmapLayout{}, unix.EINVAL
@@ -275,7 +280,7 @@ func (a addressSpaceLayout) newMmapLayout(minAddr, maxAddr hostarch.Addr, r *lim
 	rnd := mmapRand(uint64(maxRand))
 	l := MmapLayout{
 		MinAddr: minAddr,
-		MaxAddr: maxAddr,
+		MaxAddr: maxUserAddr,
 		// TASK_UNMAPPED_BASE in Linux.
 		BottomUpBase:     bottomUpBase + rnd,
 		TopDownBase:      (topDownBase - rnd).RoundDown(),
