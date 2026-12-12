@@ -30,10 +30,6 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-type fixedOffsetSpliceReader interface {
-	FixedSpliceOffset() int64
-}
-
 // Splice implements Linux syscall splice(2).
 func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	inFD := args[0].Int()
@@ -124,6 +120,11 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		}
 	}
 
+	var src pipe.SpliceSource
+	if outIsPipe && !inIsPipe {
+		src = pipe.NewSpliceSource(t, inFile, inOffset)
+	}
+
 	// Move data.
 	var (
 		n   int64
@@ -149,15 +150,8 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 				outOffset += n
 			}
 		case outIsPipe:
-			readOffset := inOffset
-			fixed, keepOffset := inFile.Impl().(fixedOffsetSpliceReader)
-			if keepOffset && readOffset == -1 {
-				readOffset = fixed.FixedSpliceOffset()
-			}
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, readOffset, count, flags)
-			if inOffset != -1 && !keepOffset {
-				inOffset += n
-			}
+			n, err = outPipeFD.SpliceFromNonPipe(t, &src, count, flags)
+			inOffset = src.Offset
 		default:
 			panic("at least one end of splice must be a pipe")
 		}
@@ -363,10 +357,9 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		err   error
 	)
 	if outPipeFD, ok := outFile.Impl().(*pipe.VFSPipeFD); ok {
-		total, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count, 0)
-		if offset != -1 {
-			offset += total
-		}
+		src := pipe.NewSpliceSource(t, inFile, offset)
+		total, err = outPipeFD.SpliceFromNonPipe(t, &src, count, 0)
+		offset = src.Offset
 	} else {
 		dw := dualWaiter{
 			inFile:  inFile,

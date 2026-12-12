@@ -355,8 +355,41 @@ func (p *Pipe) waitForSpaceLocked(ctx context.Context) error {
 	return unix.EPIPE
 }
 
+type fixedOffsetSpliceReader interface {
+	FixedSpliceOffset() int64
+}
+
+// SpliceSource holds the input position for one splice, including waits.
+type SpliceSource struct {
+	file       *vfs.FileDescription
+	useFilePos bool
+	fixed      bool
+
+	// Offset is the current read position, or -1 for a stream.
+	Offset int64
+}
+
+// NewSpliceSource captures the file position when off is -1.
+func NewSpliceSource(ctx context.Context, in *vfs.FileDescription, off int64) SpliceSource {
+	src := SpliceSource{file: in, Offset: off}
+	if fixed, ok := in.Impl().(fixedOffsetSpliceReader); ok {
+		src.fixed = true
+		if off == -1 {
+			src.Offset = fixed.FixedSpliceOffset()
+		}
+		return src
+	}
+	if opts := in.Options(); off == -1 && !opts.DenyPRead && !opts.SpecialFile {
+		if pos, err := in.Seek(ctx, 0, linux.SEEK_CUR); err == nil {
+			src.Offset = pos
+			src.useFilePos = true
+		}
+	}
+	return src
+}
+
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
-func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64, flags int32) (int64, error) {
+func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, src *SpliceSource, count int64, flags int32) (int64, error) {
 	fd.pipe.mu.Lock()
 	if err := fd.waitWritableLocked(ctx, flags); err != nil {
 		fd.pipe.mu.Unlock()
@@ -366,16 +399,10 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 		return 0, err
 	}
 
-	readOff := off
-	opts := in.Options()
-	if off == -1 && !opts.DenyPRead && !opts.SpecialFile {
-		if pos, err := in.Seek(ctx, 0, linux.SEEK_CUR); err == nil {
-			readOff = pos
-		}
-	}
+	in := src.file
 	var pageOff int64
-	if readOff >= 0 && !opts.SpecialFile && in.StatusFlags()&linux.O_DIRECT == 0 {
-		pageOff = readOff & int64(hostarch.PageMask)
+	if src.Offset >= 0 && !in.Options().SpecialFile && in.StatusFlags()&linux.O_DIRECT == 0 {
+		pageOff = src.Offset & int64(hostarch.PageMask)
 	}
 	count = min(count, int64(fd.pipe.freeSlotsLocked())*int64(hostarch.PageSize)-pageOff)
 
@@ -389,14 +416,12 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 		err error
 	)
 	fd.lastAddr = 0
-	if readOff == -1 {
+	if src.Offset == -1 {
 		n, err = in.Read(ctx, dst, vfs.ReadOptions{})
 	} else {
-		n, err = in.PRead(ctx, dst, readOff, vfs.ReadOptions{})
-		if off == -1 && n > 0 {
-			if _, seekErr := in.Seek(ctx, readOff+n, linux.SEEK_SET); seekErr != nil && err == nil {
-				err = seekErr
-			}
+		n, err = in.PRead(ctx, dst, src.Offset, vfs.ReadOptions{})
+		if !src.fixed {
+			src.Offset += n
 		}
 	}
 	for left := int64(fd.lastAddr); left > 0; {
@@ -409,6 +434,11 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 
 	if n > 0 {
 		fd.pipe.queue.Notify(waiter.ReadableEvents)
+		if src.useFilePos {
+			if _, seekErr := in.Seek(ctx, src.Offset, linux.SEEK_SET); seekErr != nil && err == nil {
+				err = seekErr
+			}
+		}
 	}
 	return n, err
 }
