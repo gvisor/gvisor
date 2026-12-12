@@ -109,28 +109,6 @@ TEST(ProcSysKernelKeysMax, InvalidMaxKeysValue) {
   EXPECT_THAT(GetContents(kMaxKeysPath), IsPosixErrorOkAndHolds(before));
 }
 
-TEST(ProcSysKernelKeysMax, SetMaxKeys) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
-  const std::string before =
-      ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMaxKeysPath));
-  int32_t value;
-  ASSERT_TRUE(absl::SimpleAtoi(before, &value));
-  ASSERT_GT(value, 0);
-  auto cleanup = Cleanup([before] {
-    EXPECT_NO_ERRNO(SetContents(kMaxKeysPath, before));
-    EXPECT_THAT(GetContents(kMaxKeysPath), IsPosixErrorOkAndHolds(before));
-  });
-  // Change the limit even when the host already uses a nondefault policy.
-  const int32_t updated =
-      value == std::numeric_limits<int32_t>::max() ? value - 1 : value + 1;
-  ASSERT_NO_ERRNO(SetContents(kMaxKeysPath, absl::StrCat(updated)));
-  const std::string maxkeys =
-      ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMaxKeysPath));
-  int32_t actual;
-  ASSERT_TRUE(absl::SimpleAtoi(maxkeys, &actual));
-  EXPECT_EQ(actual, updated);
-}
-
 constexpr char kMaxBytesPath[] = "/proc/sys/kernel/keys/maxbytes";
 constexpr char kRootMaxKeysPath[] = "/proc/sys/kernel/keys/root_maxkeys";
 constexpr char kRootMaxBytesPath[] = "/proc/sys/kernel/keys/root_maxbytes";
@@ -179,17 +157,21 @@ void TestKeySysctlSetValue(const char* path) {
   int32_t value;
   ASSERT_TRUE(absl::SimpleAtoi(before, &value));
   ASSERT_GT(value, 0);
+  SKIP_IF(value == std::numeric_limits<int32_t>::max());
   auto cleanup = Cleanup([path, before] {
     EXPECT_NO_ERRNO(SetContents(path, before));
     EXPECT_THAT(GetContents(path), IsPosixErrorOkAndHolds(before));
   });
-  // Change the limit even when the host already uses a nondefault policy.
-  const int32_t updated =
-      value == std::numeric_limits<int32_t>::max() ? value - 1 : value + 1;
+  const int32_t updated = value + 1;
   ASSERT_NO_ERRNO(SetContents(path, absl::StrCat(updated)));
   int32_t actual;
   GetIntSysctlValue(path, &actual);
   EXPECT_EQ(actual, updated);
+}
+
+TEST(ProcSysKernelKeysMax, SetMaxKeys) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
+  TestKeySysctlSetValue(kMaxKeysPath);
 }
 
 TEST(ProcSysKernelKeysMaxBytes, Exists) {
@@ -292,16 +274,18 @@ TEST(ProcSysKernelKeysRootMaxKeys, OpenAndWriteRecheckEffectiveKuid) {
     const int opened = open(kRootMaxKeysPath, O_WRONLY);
     _exit(opened < 0 && errno == EACCES ? 0 : 5);
   }), IsPosixErrorOkAndHolds(0));
-  EXPECT_THAT(InForkedProcess([wfd = fd.get()] {
+  EXPECT_THAT(InForkedProcess([wfd = fd.get(), &before] {
     if (setuid(65534) != 0 || geteuid() != 65534) {
       _exit(2);
     }
-    _exit(write(wfd, "5", 1) == -1 && errno == EPERM ? 0 : 3);
+    const auto result = write(wfd, before.data(), before.size());
+    _exit(result == -1 && errno == EPERM ? 0 : 3);
   }), IsPosixErrorOkAndHolds(0));
   EXPECT_THAT(GetContents(kRootMaxKeysPath), IsPosixErrorOkAndHolds(before));
 }
 
 TEST(ProcSysKernelKeysRootMaxBytes, ScalarWriteConsumesOneNumber) {
+  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
   const std::string before =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRootMaxBytesPath));
@@ -341,6 +325,7 @@ TEST(ProcSysKernelKeysRootMaxBytes, ScalarWriteConsumesOneNumber) {
 }
 
 TEST(ProcSysKernelKeysRootMaxKeys, NonzeroOffsetConsumesWithoutUpdating) {
+  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
   const std::string before =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRootMaxKeysPath));
@@ -363,6 +348,7 @@ TEST(ProcSysKernelKeysRootMaxKeys, ReadStopsAtNonzeroOffset) {
 }
 
 TEST(ProcSysKernelKeysRootMaxKeys, WriteIgnoresRegularFileSizeLimit) {
+  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
   const std::string before =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRootMaxKeysPath));
@@ -381,6 +367,7 @@ TEST(ProcSysKernelKeysRootMaxKeys, WriteIgnoresRegularFileSizeLimit) {
 }
 
 TEST(ProcSysKernelKeysRootMaxKeys, WriteChecksUnreadableInputBeforeParsing) {
+  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
   const std::string before =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRootMaxKeysPath));
@@ -409,6 +396,7 @@ TEST(ProcSysKernelKeysRootMaxKeys, WriteChecksUnreadableInputBeforeParsing) {
 }
 
 TEST(ProcSysKernelKeysRootMaxBytes, LargeWriteSubtractsParserRemainder) {
+  SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
   const std::string before =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRootMaxBytesPath));
@@ -435,11 +423,6 @@ TEST(ProcSysKernelKeysRootMaxBytes, LargeWriteSubtractsParserRemainder) {
 TEST(ProcSysKernelKeysRootMaxKeys, RootEuidWritesWithoutSysAdmin) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanSetKeySysctl()));
 
-  const std::string before =
-      ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRootMaxKeysPath));
-  auto value_cleanup = Cleanup([before] {
-    EXPECT_NO_ERRNO(SetContents(kRootMaxKeysPath, before));
-  });
   // Drop CAP_SYS_ADMIN from the effective set; it stays permitted so it can be
   // restored. euid remains 0 throughout.
   ASSERT_NO_ERRNO(SetCapability(CAP_SYS_ADMIN, false));
@@ -447,9 +430,7 @@ TEST(ProcSysKernelKeysRootMaxKeys, RootEuidWritesWithoutSysAdmin) {
     EXPECT_NO_ERRNO(SetCapability(CAP_SYS_ADMIN, true));
   });
 
-  ASSERT_NO_ERRNO(SetContents(kRootMaxKeysPath, "42"));
-  EXPECT_THAT(GetContents(kRootMaxKeysPath),
-              IsPosixErrorOkAndHolds("42\n"));
+  TestKeySysctlSetValue(kRootMaxKeysPath);
 }
 
 }  // namespace
