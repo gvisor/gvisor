@@ -431,6 +431,7 @@ func TestCrossInterfaceRequest(t *testing.T) {
 		reverseNIC     tcpip.NICID
 		mark           uint32
 		srcValidMark   int32
+		unnumbered     bool
 		wantReply      bool
 	}{
 		{name: "strict matching route", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: nicID, wantReply: true},
@@ -444,10 +445,18 @@ func TestCrossInterfaceRequest(t *testing.T) {
 		{name: "strict marked reverse route", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: otherNIC, mark: 17, srcValidMark: 1, wantReply: true},
 		{name: "strict ignored packet mark", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: otherNIC, mark: 17},
 		{name: "strict unmatched packet mark", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: otherNIC, mark: 18, srcValidMark: 1},
+		{name: "loose unnumbered matching route", sender: remoteAddr, target: unknownAddr, mode: 2, reverseNIC: nicID, unnumbered: true, wantReply: true},
+		{name: "loose unnumbered asymmetric route", sender: remoteAddr, target: unknownAddr, mode: 2, reverseNIC: otherNIC, unnumbered: true},
+		{name: "unfiltered unnumbered asymmetric route", sender: remoteAddr, target: unknownAddr, reverseNIC: otherNIC, unnumbered: true, wantReply: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := makeTestContext(t, 2, 1)
 			defer c.cleanup()
+			if tc.unnumbered {
+				if err := c.s.RemoveAddress(nicID, stackAddr); err != nil {
+					t.Fatalf("RemoveAddress: %v", err)
+				}
+			}
 			if err := c.s.CreateNIC(otherNIC, channel.New(1, 1500, "")); err != nil {
 				t.Fatalf("CreateNIC: %v", err)
 			}
