@@ -16,6 +16,7 @@ package state
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"io"
@@ -34,6 +35,11 @@ import (
 func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error) {
 	defer recoverState(&err)
 	ds := graphDecodeState{ctx: context.Background(), in: decBuf{b: data}, noCallbacks: true}
+	ds.printArrays = &printArrays{
+		targets: make(map[uint64]printArrayRef),
+		refs:    make(map[unsafe.Pointer]printArrayRef),
+		chunks:  make(map[*decObject][]printChunk),
+	}
 	d := &ds.in
 	if magic := d.uint32(); magic != streamMagic {
 		return stateError(fmt.Errorf("invalid stream: bad magic %#x", magic))
@@ -83,6 +89,70 @@ func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error)
 	return nil
 }
 
+type printArrays struct {
+	targets map[uint64]printArrayRef
+	refs    map[unsafe.Pointer]printArrayRef
+	chunks  map[*decObject][]printChunk
+}
+
+type printArrayRef struct {
+	obj              int32
+	off              uintptr
+	length, capacity int
+}
+
+type printChunk struct {
+	start, count uintptr
+	values       reflect.Value
+}
+
+func (ds *graphDecodeState) printArrayTarget(target uint64, elem *typeInfo, count uintptr) printArrayRef {
+	ref := ds.printArrays.targets[target]
+	o := &ds.objs[ref.obj]
+	if ref.off&elem.alignMask != 0 || (elem.size != 0 && count > (o.size-ref.off)/elem.size) {
+		Failf("invalid array target %d of %v at offset %d", count, elem.typ, ref.off)
+	}
+	ds.checkTarget(o, ref.off, elem, count)
+	ds.lastRef, ds.refs = ref.obj, ds.refs+1
+	if o.inexact {
+		ds.noteRef(ref.obj, ref.off, elem)
+	}
+	return ref
+}
+
+func (ds *graphDecodeState) readPrintChunk(o *decObject, ti *typeInfo, start, count uintptr) {
+	chunks := ds.printArrays.chunks
+	if ti.kind == reflect.Uint8 {
+		b := ds.in.next(int(count))
+		chunks[o] = append(chunks[o], printChunk{start, count, reflect.ValueOf(b)})
+		return
+	}
+	if ti.pod && count*ti.size > uintptr(len(ds.in.b)-ds.in.pos) {
+		ds.in.truncated()
+	}
+	for count > 0 {
+		n := count
+		if !ti.pod {
+			n = min(n, max(1, min((64<<10)/ti.size, uintptr(len(ds.in.b)-ds.in.pos))))
+		}
+		values := reflect.MakeSlice(ti.sliceTypeOf(), int(n), int(n))
+		before := ds.in.pos
+		ds.decodeElems(ti, values.UnsafePointer(), n)
+		if ds.in.pos == before {
+			if n > 1 {
+				single := reflect.MakeSlice(values.Type(), 1, 1)
+				single.Index(0).Set(values.Index(0))
+				values = single
+			}
+			chunks[o] = append(chunks[o], printChunk{start, count, values})
+			return
+		}
+		chunks[o] = append(chunks[o], printChunk{start, n, values})
+		start += n
+		count -= n
+	}
+}
+
 // printer prints decoded objects.
 type printer struct {
 	w     io.Writer
@@ -105,6 +175,9 @@ func (p *printer) index() {
 	p.inlineMaps = make(map[unsafe.Pointer]struct{})
 	for i := range p.ds.objs {
 		o := &p.ds.objs[i]
+		if o.kind == objKindArray {
+			continue
+		}
 		if o.kind == objKindMap {
 			if o.base != nil {
 				p.maps[o.base] = i
@@ -149,6 +222,13 @@ func (p *printer) text(s string) string {
 	return s
 }
 
+func (p *printer) objectRef(obj int, off uintptr, t reflect.Type) string {
+	if off == 0 {
+		return p.link(obj, p.objName(obj))
+	}
+	return p.link(obj, fmt.Sprintf("(*%v)(%s+%d)", t, p.objName(obj), off))
+}
+
 // ref returns a reference to the location of type t at addr.
 func (p *printer) ref(addr uintptr, t reflect.Type) string {
 	if addr == uintptr(zeroSizedPtr()) {
@@ -164,10 +244,7 @@ func (p *printer) ref(addr uintptr, t reflect.Type) string {
 		obj := p.byAddr[i]
 		o := &p.ds.objs[obj]
 		if off := addr - uintptr(o.base); off < max(o.size, 1) {
-			if off == 0 {
-				return p.link(obj, p.objName(obj))
-			}
-			return p.link(obj, fmt.Sprintf("(*%v)(%s+%d)", t, p.objName(obj), off))
+			return p.objectRef(obj, off, t)
 		}
 	}
 	return p.text(fmt.Sprintf("(*%v)(%#x)", t, addr))
@@ -196,8 +273,33 @@ func (p *printer) object(o *decObject) error {
 	case objKindValue:
 		return p.value(reflect.NewAt(ti.typ, o.base).Elem(), 0)
 	case objKindArray:
-		n := int(o.size / ti.size)
-		return p.value(reflect.NewAt(reflect.ArrayOf(n, ti.typ), o.base).Elem(), 0)
+		chunks := p.ds.printArrays.chunks[o]
+		n := o.size / ti.size
+		if len(chunks) == 1 && uintptr(chunks[0].values.Len()) == n {
+			return p.array(chunks[0].values, 0)
+		}
+		if err := p.printf("[%d]{", n); err != nil {
+			return err
+		}
+		for i, ch := range chunks {
+			if i > 0 {
+				if err := p.write(", "); err != nil {
+					return err
+				}
+			}
+			if err := p.printf("[%d:%d]: ", ch.start, ch.start+ch.count); err != nil {
+				return err
+			}
+			if ch.count > uintptr(ch.values.Len()) {
+				if err := p.printf("%d x ", ch.count); err != nil {
+					return err
+				}
+			}
+			if err := p.array(ch.values, 0); err != nil {
+				return err
+			}
+		}
+		return p.write("}")
 	case objKindMap:
 		if o.mapType == nil {
 			return p.write("map(unreferenced)")
@@ -226,34 +328,20 @@ func (p *printer) value(v reflect.Value, depth int) error {
 		if v.IsNil() {
 			return p.write("nil")
 		}
+		if ref, ok := p.ds.printArrays.refs[v.UnsafePointer()]; ok {
+			return p.write(p.objectRef(int(ref.obj), ref.off, v.Type().Elem()))
+		}
 		return p.write(p.ref(v.Pointer(), v.Type().Elem()))
 	case reflect.Slice:
 		if v.IsNil() {
 			return p.write("nil")
 		}
+		if ref, ok := p.ds.printArrays.refs[v.UnsafePointer()]; ok {
+			return p.printf("%s[:%d:%d]", p.objectRef(int(ref.obj), ref.off, v.Type().Elem()), ref.length, ref.capacity)
+		}
 		return p.printf("%s[:%d:%d]", p.ref(v.Pointer(), v.Type().Elem()), v.Len(), v.Cap())
 	case reflect.Array:
-		if v.Type().Elem().Kind() == reflect.Uint8 {
-			b := make([]byte, v.Len())
-			for i := range b {
-				b[i] = byte(v.Index(i).Uint())
-			}
-			return p.printf("%x", b)
-		}
-		if err := p.write("["); err != nil {
-			return err
-		}
-		for i := 0; i < v.Len(); i++ {
-			if i > 0 {
-				if err := p.write(", "); err != nil {
-					return err
-				}
-			}
-			if err := p.value(v.Index(i), depth); err != nil {
-				return err
-			}
-		}
-		return p.write("]")
+		return p.array(v, depth)
 	case reflect.Map:
 		if v.IsNil() {
 			return p.write("nil")
@@ -337,6 +425,27 @@ func (p *printer) value(v reflect.Value, depth int) error {
 	default:
 		return p.write(p.text(fmt.Sprintf("(%v)", v.Type())))
 	}
+}
+
+func (p *printer) array(v reflect.Value, depth int) error {
+	if v.Type().Elem().Kind() == reflect.Uint8 {
+		_, err := hex.NewEncoder(p.w).Write(v.Bytes())
+		return err
+	}
+	if err := p.write("["); err != nil {
+		return err
+	}
+	for i := 0; i < v.Len(); i++ {
+		if i > 0 {
+			if err := p.write(", "); err != nil {
+				return err
+			}
+		}
+		if err := p.value(v.Index(i), depth); err != nil {
+			return err
+		}
+	}
+	return p.write("]")
 }
 
 func (p *printer) mapValue(v reflect.Value, depth int) error {
