@@ -69,7 +69,7 @@ func TestIOControlRoundTripAndRetirement(t *testing.T) {
 	write(weights, device+" 10001", linuxerr.EINVAL)
 	write(weights, device+" 200", nil)
 	read(weights, "default 100\n"+device+" 200\n")
-	read(limits, device+" rbps=1024 wbps=4096 riops=max wiops=max\n")
+	read(limits, device+" rbps=1024 wbps=4096 riops=3 wiops=max\n")
 	write(weights, device+" default", nil)
 	if !root.ControlsIO(minor) || root.ControlsIO(minor+1) {
 		t.Fatal("clearing weight lost a limit or admitted an unrelated device")
