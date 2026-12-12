@@ -912,12 +912,19 @@ func TestWriteOnlyKmsgReadiness(t *testing.T) {
 	if got := fd.Readiness(waiter.EventIn); got != 0 {
 		t.Fatalf("readiness at end = %v, want 0", got)
 	}
-	buf := usermem.BytesIOSequence([]byte("poll marker"))
+	unterminated := usermem.BytesIOSequence([]byte("poll marker"))
+	if n, err := fd.Write(s.Ctx, unterminated, vfs.WriteOptions{}); err != nil || n != unterminated.NumBytes() {
+		t.Fatalf("write unterminated = %d, %v", n, err)
+	}
+	if got := fd.Readiness(waiter.EventIn); got != 0 {
+		t.Fatalf("readiness after unterminated write = %v, want 0", got)
+	}
+	buf := usermem.BytesIOSequence([]byte("\n"))
 	if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); err != nil || n != buf.NumBytes() {
-		t.Fatalf("write = %d, %v", n, err)
+		t.Fatalf("write newline = %d, %v", n, err)
 	}
 	if got := fd.Readiness(waiter.EventIn); got != waiter.EventIn {
-		t.Errorf("readiness after write = %v, want POLLIN", got)
+		t.Errorf("readiness after newline = %v, want POLLIN", got)
 	}
 	if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.EBADF, err) {
 		t.Errorf("read on O_WRONLY = %v, want EBADF", err)
