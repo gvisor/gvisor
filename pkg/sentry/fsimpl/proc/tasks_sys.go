@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -120,26 +121,34 @@ func (d *lazySysDir) populate(ctx context.Context) {
 	d.populated.Store(true)
 }
 
-// ChildScope returns the ID of the IPC namespace of ctx if name is a shared
-// memory limit, and 0 otherwise. Each IPC namespace thus caches its own
-// dentries for the shared memory limits, as in Linux's
-// fs/proc/proc_sysctl.c:proc_sys_compare().
-func (d *lazySysDir) ChildScope(ctx context.Context, name string) uint64 {
+// ChildScope returns a referenced IPC namespace inode for shared memory limits.
+func (d *lazySysDir) ChildScope(ctx context.Context, name string) (kernfs.ChildScope, error) {
 	d.populate(ctx)
 	inode, err := d.StaticDirectory.Lookup(ctx, name)
 	if err != nil {
-		return 0
+		return nil, nil
 	}
 	defer inode.DecRef(ctx)
 	if _, ok := inode.(*shmLimitEntry); !ok {
-		return 0
+		return nil, nil
 	}
 	ns := kernel.IPCNamespaceFromContext(ctx)
 	if ns == nil {
-		return 0
+		return nil, linuxerr.ENOENT
 	}
-	defer ns.DecRef(ctx)
-	return ns.GetInode().Ino()
+	return ns.GetInode(), nil
+}
+
+// LookupScoped looks up a shared memory limit in the namespace used for the dentry key.
+func (d *lazySysDir) LookupScoped(ctx context.Context, name string, scope kernfs.ChildScope) (kernfs.Inode, error) {
+	d.populate(ctx)
+	inode, err := d.StaticDirectory.Lookup(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer inode.DecRef(ctx)
+	ns := scope.(*nsfs.Inode).Namespace().(*kernel.IPCNamespace)
+	return inode.(*shmLimitEntry).lookup(ctx, ns), nil
 }
 
 // Lookup implements kernfs.Inode.Lookup.
@@ -150,7 +159,13 @@ func (d *lazySysDir) Lookup(ctx context.Context, name string) (kernfs.Inode, err
 		return nil, err
 	}
 	if e, ok := inode.(*shmLimitEntry); ok {
-		return e.lookup(ctx)
+		defer e.DecRef(ctx)
+		ns := kernel.IPCNamespaceFromContext(ctx)
+		if ns == nil {
+			return nil, linuxerr.ENOENT
+		}
+		defer ns.DecRef(ctx)
+		return e.lookup(ctx, ns), nil
 	}
 	return inode, nil
 }
@@ -397,17 +412,12 @@ type shmLimitEntry struct {
 	files map[*kernel.IPCSysctls]*shmLimitFile
 }
 
-func (e *shmLimitEntry) lookup(ctx context.Context) (kernfs.Inode, error) {
-	ns := kernel.IPCNamespaceFromContext(ctx)
-	if ns == nil {
-		return nil, linuxerr.ENOENT
-	}
-	defer ns.DecRef(ctx)
+func (e *shmLimitEntry) lookup(ctx context.Context, ns *kernel.IPCNamespace) *shmLimitFile {
 	sysctls := ns.Sysctls()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if f, ok := e.files[sysctls]; ok {
-		return f, nil
+		return f
 	}
 	for s := range e.files {
 		if s.ShmRegistry() == nil {
@@ -425,18 +435,19 @@ func (e *shmLimitEntry) lookup(ctx context.Context) (kernfs.Inode, error) {
 		e.files = make(map[*kernel.IPCSysctls]*shmLimitFile)
 	}
 	e.files[sysctls] = f
-	return f, nil
+	return f
 }
 
 // Stat implements kernfs.Inode.Stat. It reports the inode of the IPC
 // namespace of ctx, so that getdents(2) and stat(2) agree on its number, as
 // in Linux's fs/proc/proc_sysctl.c:proc_sys_fill_cache().
 func (e *shmLimitEntry) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
-	f, err := e.lookup(ctx)
-	if err != nil {
-		return linux.Statx{}, err
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return linux.Statx{}, linuxerr.ENOENT
 	}
-	return f.Stat(ctx, fs, opts)
+	defer ns.DecRef(ctx)
+	return e.lookup(ctx, ns).Stat(ctx, fs, opts)
 }
 
 // +stateify savable

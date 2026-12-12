@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -95,8 +96,15 @@ func (fs *Filesystem) stepExistingLocked(ctx context.Context, rp *vfs.ResolvingP
 	return next, false, nil
 }
 
+// ChildScope identifies a directory lookup scope held until the child is cached.
+type ChildScope interface {
+	refs.RefCounter
+	Ino() uint64
+}
+
 type scopedDirectory interface {
-	ChildScope(context.Context, string) uint64
+	ChildScope(context.Context, string) (ChildScope, error)
+	LookupScoped(context.Context, string, ChildScope) (Inode, error)
 }
 
 // revalidateChildLocked is called to look up the child of parent named name,
@@ -109,12 +117,22 @@ type scopedDirectory interface {
 //
 // Postconditions: Caller must call fs.processDeferredDecRefs*.
 func (fs *Filesystem) revalidateChildLocked(ctx context.Context, vfsObj *vfs.VirtualFilesystem, parent *Dentry, name string) (*Dentry, error) {
-	key := childKey{name: name}
-	if dir, ok := parent.inode.(scopedDirectory); ok {
-		key.scope = dir.ChildScope(ctx, name)
+	dir, _ := parent.inode.(scopedDirectory)
+	var scope ChildScope
+	if dir != nil {
+		var err error
+		scope, err = dir.ChildScope(ctx, name)
+		if err != nil {
+			return nil, err
+		}
 	}
 	parent.dirMu.Lock()
 	defer parent.dirMu.Unlock() // may be temporarily unlocked and re-locked below
+	key := childKey{name: name}
+	if scope != nil {
+		defer fs.deferDecRef(scope)
+		key.scope = scope.Ino()
+	}
 	child := parent.children[key]
 	for child != nil {
 		// Cached dentry exists, revalidate.
@@ -131,7 +149,13 @@ func (fs *Filesystem) revalidateChildLocked(ctx context.Context, vfsObj *vfs.Vir
 	if child == nil {
 		// Dentry isn't cached; it either doesn't exist or failed revalidation.
 		// Attempt to resolve it via Lookup.
-		childInode, err := parent.inode.Lookup(ctx, name)
+		var childInode Inode
+		var err error
+		if scope != nil {
+			childInode, err = dir.LookupScoped(ctx, name, scope)
+		} else {
+			childInode, err = parent.inode.Lookup(ctx, name)
+		}
 		if err != nil {
 			return nil, err
 		}

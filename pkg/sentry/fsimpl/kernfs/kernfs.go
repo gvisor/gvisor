@@ -203,6 +203,7 @@ func (fs *Filesystem) processDeferredDecRefs(ctx context.Context) {
 		// when DecRef is called.
 		defer d.DecRef(ctx)
 	}
+	clear(fs.deferredDecRefs)
 	fs.deferredDecRefs = fs.deferredDecRefs[:0] // Keep slice memory for reuse.
 	fs.deferredDecRefsMu.Unlock()
 }

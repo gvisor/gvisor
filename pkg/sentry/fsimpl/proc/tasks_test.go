@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -860,6 +861,52 @@ func TestFdInfoRecursion(t *testing.T) {
 	content := string(buf[:n])
 	if !strings.Contains(content, "pos:\t0") {
 		t.Errorf("pos should be 0, got: %q", content)
+	}
+}
+
+type switchingIPCContext struct {
+	context.Context
+	first *kernel.IPCNamespace
+}
+
+// Value switches IPC namespaces after returning the first reference.
+func (ctx *switchingIPCContext) Value(key any) any {
+	if key == ipc.CtxIPCNamespace && ctx.first != nil {
+		ns := ctx.first
+		ctx.first = nil
+		ns.IncRef()
+		return ns
+	}
+	return ctx.Context.Value(key)
+}
+
+func TestShmLimitLookupNamespaceSnapshot(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ns := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ns.SetInode(k.GetNamespaceInode(s.Ctx, ns).(*nsfs.Inode))
+	defer ns.DecRef(s.Ctx)
+	ns.ShmRegistry().MaxPages.Store(123)
+	pop := s.PathOpAtRoot("/proc/sys/kernel/shmall")
+	ctx := &switchingIPCContext{Context: s.Ctx, first: ns}
+	vd, err := s.VFS.GetDentryAt(ctx, s.Creds, pop, &vfs.GetDentryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vd.DecRef(s.Ctx)
+
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	fd, err := s.VFS.OpenAt(args.NewContext(k), s.Creds, pop, &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	var buf [32]byte
+	n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+	if err != nil || string(buf[:n]) != "123\n" {
+		t.Errorf("read after namespace switch = (%q, %v), want (123\\n, nil)", buf[:n], err)
 	}
 }
 
