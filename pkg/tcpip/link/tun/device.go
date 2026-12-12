@@ -317,6 +317,8 @@ func (d *Device) Read() (buffer.Buffer, error) {
 	return frame.data, nil
 }
 
+// ReadToWriter copies up to count bytes of one outbound frame to dst.
+//
 // +checklocksexclude:d.mu
 func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
 	if count == 0 {
