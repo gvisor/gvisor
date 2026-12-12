@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
@@ -183,6 +184,16 @@ const (
 	// ConnectWithGroups is analogous to connect(2) but it asks the server to
 	// connect with the provided effective uid/gid and supplementary groups.
 	ConnectWithGroups MID = 34
+
+	// PReadProgress is analogous to pread(2). Its reply word reports partial
+	// progress with a Linux errno. It is advertised only through
+	// MountResp.SupportedMs.
+	PReadProgress MID = 35
+
+	// PWriteProgress is analogous to pwrite(2). Its reply word reports partial
+	// progress with a Linux errno. It is advertised only through
+	// MountResp.SupportedMs.
+	PWriteProgress MID = 36
 )
 
 const (
@@ -892,7 +903,7 @@ func (r *PReadReq) String() string {
 	return fmt.Sprintf("PReadReq{Offset: %d, FD: %d, Count: %d}", r.Offset, r.FD, r.Count)
 }
 
-// PReadResp is used to return the result of pread(2).
+// PReadResp returns the result of pread(2).
 type PReadResp struct {
 	NumBytes primitive.Uint64
 	Buf      []byte
@@ -920,11 +931,45 @@ func (r *PReadResp) CheckedUnmarshal(src []byte) ([]byte, bool) {
 	if !ok || uint64(r.NumBytes) > uint64(len(srcRemain)) || uint64(r.NumBytes) > uint64(len(r.Buf)) {
 		return src, false
 	}
-
-	// We expect the client to have already allocated r.Buf. r.Buf probably
-	// (optimally) points to usermem. Directly copy into that.
 	r.Buf = r.Buf[:r.NumBytes]
 	return srcRemain[copy(r.Buf, srcRemain[:r.NumBytes]):], true
+}
+
+// PReadProgressResp returns the result of pread(2) as an eight-byte I/O reply
+// word followed by exactly NumBytes bytes of file data.
+type PReadProgressResp struct {
+	NumBytes primitive.Uint64
+	Buf      []byte
+	errno    unix.Errno
+}
+
+// String implements fmt.Stringer.String.
+func (r *PReadProgressResp) String() string {
+	return fmt.Sprintf("PReadProgressResp{NumBytes: %d, Buf: [...%d bytes...], Errno: %d}", r.NumBytes, len(r.Buf), r.errno)
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (r *PReadProgressResp) SizeBytes() int {
+	return ioReplyHeaderSize + int(r.NumBytes)
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (r *PReadProgressResp) MarshalBytes(dst []byte) []byte {
+	dst = marshalIOReplyCount(dst, r.NumBytes, r.errno)
+	return dst[copy(dst[:r.NumBytes], r.Buf[:r.NumBytes]):]
+}
+
+// CheckedUnmarshal implements marshal.CheckedMarshallable.CheckedUnmarshal.
+func (r *PReadProgressResp) CheckedUnmarshal(src []byte) ([]byte, bool) {
+	remain, count, errno, ok := unmarshalIOReplyCount(src)
+	if !ok || uint64(count) != uint64(len(remain)) || uint64(count) > uint64(len(r.Buf)) {
+		return src, false
+	}
+	r.NumBytes = count
+	r.errno = errno
+	r.Buf = r.Buf[:count]
+	copy(r.Buf, remain)
+	return remain[count:], true
 }
 
 // PWriteReq is used to pwrite(2) on an FD.
@@ -982,6 +1027,82 @@ type PWriteResp struct {
 // String implements fmt.Stringer.String.
 func (w *PWriteResp) String() string {
 	return fmt.Sprintf("PWriteResp{Count: %d}", w.Count)
+}
+
+// PWriteProgressResp returns the result of pwrite(2) as an eight-byte I/O
+// reply word.
+type PWriteProgressResp struct {
+	Count primitive.Uint64
+	errno unix.Errno
+	// Exact fragment size used for decoding; not a wire field.
+	requestCount uint64
+}
+
+// String implements fmt.Stringer.String.
+func (w *PWriteProgressResp) String() string {
+	return fmt.Sprintf("PWriteProgressResp{Count: %d, Errno: %d}", w.Count, w.errno)
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (w *PWriteProgressResp) SizeBytes() int {
+	return ioReplyHeaderSize
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (w *PWriteProgressResp) MarshalBytes(dst []byte) []byte {
+	return marshalIOReplyCount(dst, w.Count, w.errno)
+}
+
+// CheckedUnmarshal implements marshal.CheckedMarshallable.CheckedUnmarshal.
+func (w *PWriteProgressResp) CheckedUnmarshal(src []byte) ([]byte, bool) {
+	remain, count, errno, ok := unmarshalIOReplyCount(src)
+	if !ok || len(remain) != 0 || uint64(count) > w.requestCount {
+		return src, false
+	}
+	w.Count = count
+	w.errno = errno
+	return remain, true
+}
+
+// Mount advertises a uint32 payload limit, and PRead, PWrite,
+// PReadProgress, and PWriteProgress bound their transfer counts by the
+// payload. The progress reply word has bit 63 set for a positive-progress
+// error, bits 32-43 hold the Linux errno, bits 44-62 are reserved, and
+// bits 0-31 hold the count. Successful replies carry only the count. Only
+// PReadProgress and PWriteProgress use this encoding, and legacy PRead
+// and PWrite replies do not.
+const (
+	ioReplyHeaderSize                  = 8
+	ioReplyCountMask  primitive.Uint64 = math.MaxUint32
+	ioReplyErrnoShift                  = 32
+	ioReplyMaxErrno                    = 4095
+	ioReplyErrnoMask  primitive.Uint64 = ioReplyMaxErrno << ioReplyErrnoShift
+	ioReplyErrorBit   primitive.Uint64 = 1 << 63
+)
+
+func marshalIOReplyCount(dst []byte, count primitive.Uint64, errno unix.Errno) []byte {
+	if errno != 0 {
+		count |= ioReplyErrorBit | primitive.Uint64(errno)<<ioReplyErrnoShift
+	}
+	return count.MarshalUnsafe(dst)
+}
+
+func unmarshalIOReplyCount(src []byte) ([]byte, primitive.Uint64, unix.Errno, bool) {
+	var word primitive.Uint64
+	remain, ok := word.CheckedUnmarshal(src)
+	if !ok {
+		return src, 0, 0, false
+	}
+	if word <= ioReplyCountMask {
+		return remain, word, 0, true
+	}
+	if word&ioReplyErrorBit == 0 || word&^(ioReplyErrorBit|ioReplyErrnoMask|ioReplyCountMask) != 0 {
+		return src, 0, 0, false
+	}
+
+	count := word & ioReplyCountMask
+	errno := unix.Errno((word & ioReplyErrnoMask) >> ioReplyErrnoShift)
+	return remain, count, errno, count != 0 && errno != 0
 }
 
 // MkdirAtReq is used to make MkdirAt requests.

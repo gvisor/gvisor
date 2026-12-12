@@ -63,6 +63,8 @@ var handlers = [...]RPCHandler{
 	FSync:             FSyncHandler,
 	PWrite:            PWriteHandler,
 	PRead:             PReadHandler,
+	PWriteProgress:    PWriteProgressHandler,
+	PReadProgress:     PReadProgressHandler,
 	MkdirAt:           MkdirAtHandler,
 	MknodAt:           MknodAtHandler,
 	SymlinkAt:         SymlinkAtHandler,
@@ -730,6 +732,47 @@ func PWriteHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 	return respLen, nil
 }
 
+// PWriteProgressHandler handles the PWriteProgress RPC.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
+func PWriteProgressHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, error) {
+	if c.opts.Readonly {
+		return 0, unix.EROFS
+	}
+	var req PWriteReq
+	// Note that it is an optimized Unmarshal operation which avoids any buffer
+	// allocation and copying. req.Buf just points to payload. This is safe to do
+	// as the handler owns payload and req's lifetime is limited to the handler.
+	if _, ok := req.CheckedUnmarshal(comm.PayloadBuf(payloadLen)); !ok {
+		return 0, unix.EIO
+	}
+
+	fd, err := c.lookupOpenFD(req.FD)
+	if err != nil {
+		return 0, err
+	}
+	defer fd.DecRef(nil)
+	if !fd.writable {
+		return 0, unix.EBADF
+	}
+	var count uint64
+	err = fd.controlFD.safelyWrite(func() error {
+		count, err = fd.impl.Write(req.Buf, uint64(req.Offset))
+		return err
+	})
+	if count == 0 && err != nil {
+		return 0, err
+	}
+	if count > uint64(len(req.Buf)) {
+		return 0, unix.EIO
+	}
+	resp := PWriteProgressResp{Count: primitive.Uint64(count), errno: extractIOProgressErrno(err)}
+	respLen := uint32(resp.SizeBytes())
+	resp.MarshalBytes(comm.PayloadBuf(respLen))
+	return respLen, nil
+}
+
 // PReadHandler handles the PRead RPC.
 //
 // +checklocksexclude:c.fdsMu
@@ -766,12 +809,61 @@ func PReadHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 	}); err != nil {
 		return 0, err
 	}
-
-	// Write the response metadata onto the payload buffer. The response contents
-	// already have been written immediately after it.
 	resp.NumBytes = primitive.Uint64(n)
 	resp.NumBytes.MarshalUnsafe(payloadBuf)
 	return respMetaSize + uint32(n), nil
+}
+
+// PReadProgressHandler handles the PReadProgress RPC.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
+func PReadProgressHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, error) {
+	var req PReadReq
+	if _, ok := req.CheckedUnmarshal(comm.PayloadBuf(payloadLen)); !ok {
+		return 0, unix.EIO
+	}
+
+	fd, err := c.lookupOpenFD(req.FD)
+	if err != nil {
+		return 0, err
+	}
+	defer fd.DecRef(nil)
+	if !fd.readable {
+		return 0, unix.EBADF
+	}
+
+	// To save an allocation and a copy, we directly read into the payload
+	// buffer. The rest of the response message is manually marshalled.
+	// Compute in uint64 so that a large req.Count can not wrap around.
+	if uint64(req.Count)+ioReplyHeaderSize > uint64(c.maxMessageSize) {
+		return 0, unix.ENOBUFS
+	}
+	payloadBuf := comm.PayloadBuf(ioReplyHeaderSize + req.Count)
+	var n uint64
+	err = fd.controlFD.safelyRead(func() error {
+		n, err = fd.impl.Read(payloadBuf[ioReplyHeaderSize:], req.Offset)
+		return err
+	})
+	if n == 0 && err != nil {
+		return 0, err
+	}
+	if n > uint64(req.Count) {
+		return 0, unix.EIO
+	}
+	marshalIOReplyCount(payloadBuf, primitive.Uint64(n), extractIOProgressErrno(err))
+	return ioReplyHeaderSize + uint32(n), nil
+}
+
+func extractIOProgressErrno(err error) unix.Errno {
+	if err == nil {
+		return 0
+	}
+	errno := ExtractErrno(err)
+	if errno == 0 || errno > ioReplyMaxErrno {
+		return unix.EIO
+	}
+	return errno
 }
 
 // MkdirAtHandler handles the MkdirAt RPC.

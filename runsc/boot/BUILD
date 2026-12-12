@@ -178,6 +178,7 @@ go_test(
     srcs = [
         "compat_test.go",
         "fscheckpoint_test.go",
+        "gofer_monitor_test.go",
         "lifecyclecpus_test.go",
         "loader_test.go",
         "mount_hints_test.go",
