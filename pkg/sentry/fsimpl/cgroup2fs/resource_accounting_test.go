@@ -25,9 +25,16 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 func TestOOMScoreUsesLimitWithoutOverflow(t *testing.T) {
@@ -131,12 +138,82 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 	}
 }
 
+func chargedTask(t *testing.T, ctx context.Context, id uint32, data []byte) (*kernel.Task, *mm.MemoryManager) {
+	t.Helper()
+	ctx = context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, id)
+	mgr, err := mm.NewMemoryManager(platform.FromContext(ctx), pgalloc.MemoryFileFromContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mgr.DecUsers(ctx) })
+	if _, err := mgr.SetMmapLayout(arch.New(arch.Host), limits.FromContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := mgr.MMap(ctx, memmap.MMapOpts{
+		Length:   uint64(len(data)),
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+		Private:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CopyOut(ctx, addr, data, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	task := &kernel.Task{}
+	task.WithMuLocked(func(t *kernel.Task) { t.TaskImage().MemoryManager = mgr })
+	task.SetMemCgID(id)
+	return task, mgr
+}
+
+func TestReclaimFollowsChargesAfterMigration(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	k.Swappiness.Store(60)
+	root := &cgroup{fs: &filesystem{kernel: k}}
+	a := &cgroup{fs: root.fs, parent: root}
+	b := &cgroup{fs: root.fs, parent: root}
+	m := &memory{c: a, id: 7}
+	page := uint64(hostarch.PageSize)
+	m.maxBytes.Store(int64(page))
+	m.highBytes.Store(int64(page))
+	moved, mgr := chargedTask(t, ctx, m.id, make([]byte, 2*page))
+	moved.SetMemCgID(8)
+	other := &kernel.Task{}
+	root.fs.treeMu.Lock()
+	root.children = map[*cgroup]struct{}{a: {}, b: {}}
+	a.ctrls[kernel.Cgroup2Memory] = m // +checklocksforce: a.fs is root.fs.
+	root.fs.tasksMu.Lock()
+	a.tasks = map[*kernel.Task]struct{}{other: {}} // +checklocksforce: a.fs is root.fs.
+	b.tasks = map[*kernel.Task]struct{}{moved: {}} // +checklocksforce: b.fs is root.fs.
+	root.fs.tasksMu.Unlock()
+	root.fs.treeMu.Unlock()
+	charged := map[uint32]pgalloc.CgroupMemoryStats{m.id: {}}
+	if _, err := mf.CgroupUsage(charged); err != nil {
+		t.Fatal(err)
+	}
+	root.fs.treeMu.RLock()
+	req := m.planReclaim(ctx, charged) // +checklocksforce: m.c.fs is root.fs.
+	root.fs.treeMu.RUnlock()
+	req.reclaim(ctx, charged, make(map[uint32]bool))
+	if mgr.SwappedBytes() != page || charged[m.id].Anonymous != page {
+		t.Fatalf("migrated MM swapped %d, original charge %d; want one page each", mgr.SwappedBytes(), charged[m.id].Anonymous)
+	}
+}
+
 func TestRefaultsCannotDeferOOMIndefinitely(t *testing.T) {
 	ctx := context.Background()
 	page := uint64(hostarch.PageSize)
 	c := &cgroup{fs: &filesystem{kernel: &kernel.Kernel{}}}
 	m := &memory{c: c, id: 7}
 	m.maxBytes.Store(int64(page))
+	c.fs.tasksMu.Lock()
+	c.tasksCount.Store(1)
+	c.fs.tasksMu.Unlock()
 	c.fs.treeMu.Lock()
 	defer c.fs.treeMu.Unlock()
 	c.ctrls[kernel.Cgroup2Memory] = m
