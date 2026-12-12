@@ -437,7 +437,7 @@ func (r *Registry) sweepLocked(orphansOnly bool) []*Shm {
 // +checklocks:r.reg.Mu
 // +checklocks:s.mu
 func (r *Registry) shouldDestroyLocked(s *Shm) bool {
-	return !s.removed && s.mappedPages == 0 && s.attaching == 0 && (s.pendingDestruction || r.rmidForced)
+	return !s.removed && s.attachments.Load() == 0 && (s.pendingDestruction || r.rmidForced)
 }
 
 // destroyLocked removes the ID. The caller must drop the registry reference
@@ -498,6 +498,8 @@ type Shm struct {
 	// fr is the range in mf that backs the contents of this segment. Immutable.
 	fr memmap.FileRange
 
+	attachments atomicbitops.Int64
+
 	// mu protects mutable state below, including the mutable fields of obj.
 	mu sync.Mutex `state:"nosave"`
 
@@ -546,14 +548,6 @@ type Shm struct {
 
 	// +checklocks:mu
 	removed bool
-
-	// mappedPages sums mapped ranges; VMA splits and merges do not change it.
-	// +checklocks:mu
-	mappedPages uint64
-
-	// attaching counts shmat reservations made before installing the mapping.
-	// +checklocks:mu
-	attaching uint64
 
 	// +checklocks:mu
 	ipcns refs.RefCounter
@@ -640,18 +634,20 @@ type mappingIdentity struct {
 
 func (m *mappingIdentity) DecRef(ctx context.Context) {
 	s := m.Shm
-	s.mu.Lock()
-	ns := s.takeDetachedNamespaceLocked()
-	s.mu.Unlock()
-	if ns != nil {
-		ns.DecRef(ctx)
+	if s.attachments.Load() == 0 {
+		s.mu.Lock()
+		ns := s.takeDetachedNamespaceLocked()
+		s.mu.Unlock()
+		if ns != nil {
+			ns.DecRef(ctx)
+		}
 	}
 	s.DecRef(ctx)
 }
 
 // +checklocks:s.mu
 func (s *Shm) takeDetachedNamespaceLocked() refs.RefCounter {
-	if s.mappedPages != 0 || s.attaching != 0 {
+	if s.attachments.Load() != 0 {
 		return nil
 	}
 	ns := s.ipcns
@@ -662,10 +658,10 @@ func (s *Shm) takeDetachedNamespaceLocked() refs.RefCounter {
 // AddMapping implements memmap.Mappable.AddMapping.
 //
 // +checklocksexclude:s.mu
-func (s *Shm) AddMapping(ctx context.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, _ uint64, _ bool) error {
+func (s *Shm) AddMapping(ctx context.Context, _ memmap.MappingSpace, _ hostarch.AddrRange, _ uint64, _ bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.mappedPages += uint64(ar.Length()) >> hostarch.PageShift
+	s.attachments.Add(1)
 	s.attachTime = ktime.NowFromContext(ctx)
 	if pid, ok := auth.ThreadGroupIDFromContext(ctx); ok {
 		s.lastAttachDetachPID = pid
@@ -681,7 +677,7 @@ func (s *Shm) AddMapping(ctx context.Context, _ memmap.MappingSpace, ar hostarch
 //
 // +checklocksexclude:s.mu
 // +checklocksexclude:s.registry.reg.Mu
-func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, _ uint64, _ bool) {
+func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, _ hostarch.AddrRange, _ uint64, _ bool) {
 	r := s.registry
 	r.reg.Mu.Lock()
 	s.mu.Lock()
@@ -701,7 +697,7 @@ func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, ar hosta
 		log.Debugf("Couldn't obtain pid when removing mapping to %s, not updating the last detach pid.", s.debugLocked())
 	}
 
-	s.mappedPages -= uint64(ar.Length()) >> hostarch.PageShift
+	s.attachments.Add(-1)
 	destroy := r.shouldDestroyLocked(s)
 	if destroy {
 		r.destroyLocked(s)
@@ -716,13 +712,17 @@ func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, ar hosta
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.
-//
-// +checklocksexclude:s.mu
-func (s *Shm) CopyMapping(_ context.Context, _ memmap.MappingSpace, _ hostarch.AddrRange, dstAR hostarch.AddrRange, _ uint64, _ bool) error {
-	s.mu.Lock()
-	s.mappedPages += uint64(dstAR.Length()) >> hostarch.PageShift
-	s.mu.Unlock()
+func (s *Shm) CopyMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange, hostarch.AddrRange, uint64, bool) error {
+	s.attachments.Add(1)
 	return nil
+}
+
+func (s *Shm) MappingSplit() {
+	s.attachments.Add(1)
+}
+
+func (s *Shm) MappingsMerged() {
+	s.attachments.Add(-1)
 }
 
 // Translate implements memmap.Mappable.Translate.
@@ -796,7 +796,7 @@ func (s *Shm) BeginAttach(ctx context.Context, ipcns refs.RefCounter, addr hosta
 		ipcns.IncRef()
 		s.ipcns = ipcns
 	}
-	s.attaching++
+	s.attachments.Add(1)
 	noReplace := addr != 0 && !opts.Remap
 	return memmap.MMapOpts{
 		Length:    s.size,
@@ -824,7 +824,7 @@ func (s *Shm) EndAttach(ctx context.Context) {
 	r := s.registry
 	r.reg.Mu.Lock()
 	s.mu.Lock()
-	s.attaching--
+	s.attachments.Add(-1)
 	ns := s.takeDetachedNamespaceLocked()
 	destroy := r.shouldDestroyLocked(s)
 	if destroy {
@@ -873,10 +873,6 @@ func (s *Shm) IPCStat(ctx context.Context) (*linux.ShmidDS, error) {
 		mode |= linux.SHM_DEST
 	}
 
-	// Exclude the registry and the caller; other transient refs may still
-	// inflate IPC_STAT, but do not participate in destruction.
-	nattach := uint64(s.ReadRefs() - 2)
-
 	ds := &linux.ShmidDS{
 		ShmPerm: linux.IPCPerm{
 			Key:  uint32(s.obj.Key),
@@ -893,7 +889,7 @@ func (s *Shm) IPCStat(ctx context.Context) (*linux.ShmidDS, error) {
 		ShmCtime:   s.changeTime.TimeT(),
 		ShmCpid:    s.creatorPID,
 		ShmLpid:    s.lastAttachDetachPID,
-		ShmNattach: nattach,
+		ShmNattach: uint64(s.attachments.Load()),
 	}
 
 	return ds, nil
