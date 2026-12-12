@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -188,6 +189,48 @@ func TestPrintGraphPointerIntoSpareCapacity(t *testing.T) {
 	for _, want := range []string{"g0r1[:1:8]", fmt.Sprintf("g0r1+%d", 7*reflect.TypeFor[string]().Size()), `[0:1]: ["first"]`, `[7:8]: ["last"]`} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in %s", want, out.String())
+		}
+	}
+}
+
+func TestPrintGraphLargeZeroSizedArray(t *testing.T) {
+	const count = 1<<30 + 1
+	root := reflect.New(reflect.ArrayOf(count, reflect.TypeFor[struct{}]()))
+	raw := encodeRawGraph(t, root.Interface())
+	var out strings.Builder
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := PrintGraph(&out, raw, 0, false)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 256<<10 {
+		t.Fatalf("allocated %d bytes for a zero-sized array, want at most 256 KiB", got)
+	}
+	if got, want := out.String(), "g0r0 = 1073741825 x [struct{}]\n"; got != want {
+		t.Errorf("PrintGraph = %q, want %q", got, want)
+	}
+}
+
+func TestPrintGraphArrayDescriptorBounds(t *testing.T) {
+	for _, tc := range []struct {
+		count uint64
+		want  string
+	}{
+		{1<<27 + 1, "state data truncated"},
+		{math.MaxInt/8 + 1, "invalid array length"},
+		{math.MaxInt + 1, "invalid array length"},
+	} {
+		var data encBuf
+		data.uint32(streamMagic)
+		data.uint64(schemaFingerprint())
+		data.uvarint(2)
+		data.bytes([]byte{typeBuiltin, byte(reflect.Uint64), typeArray})
+		data.uvarint(tc.count)
+		data.bytes([]byte{0, 1, objKindValue, 1, 0})
+		if err := PrintGraph(io.Discard, data.b, 0, false); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("PrintGraph for [%d]uint64 error = %v, want %q", tc.count, err, tc.want)
 		}
 	}
 }

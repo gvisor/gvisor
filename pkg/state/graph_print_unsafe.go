@@ -55,7 +55,7 @@ func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error)
 		return stateError(fmt.Errorf("invalid root object"))
 	}
 	rootType := ds.typeAt(d.uvarint())
-	if uint64(rootType.size) > maxDecodeObjectBytes {
+	if rootType.kind != reflect.Array && uint64(rootType.size) > maxDecodeObjectBytes {
 		return stateError(fmt.Errorf("root object %v (%d bytes) exceeds limit", rootType.typ, rootType.size))
 	}
 	d.pos = pos

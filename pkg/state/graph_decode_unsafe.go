@@ -207,7 +207,11 @@ func (ds *graphDecodeState) readTypes() {
 		case typeArray:
 			n := d.uvarint()
 			el := elem()
-			if n > maxDecodeObjectBytes || (el.Size() > 0 && n > maxDecodeObjectBytes/uint64(el.Size())) {
+			limit := uint64(maxDecodeObjectBytes)
+			if ds.printArrays != nil {
+				limit = math.MaxInt
+			}
+			if n > limit/uint64(max(el.Size(), 1)) {
 				Failf("invalid array length %d of %v", n, el)
 			}
 			t = reflect.ArrayOf(int(n), el)
