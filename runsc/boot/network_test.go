@@ -56,6 +56,7 @@ func TestUnprivilegedPortStartSysctl(t *testing.T) {
 		{"Default", config.NetworkSandbox, nil, 1024},
 		{"NoPrivilegedPorts", config.NetworkSandbox, map[string]string{key: "0"}, 0},
 		{"CustomBoundary", config.NetworkNone, map[string]string{key: "2048"}, 2048},
+		{"SlashSpelling", config.NetworkSandbox, map[string]string{"net/ipv4/ip_unprivileged_port_start": "2048"}, 2048},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := testConfig()
@@ -90,6 +91,33 @@ func TestInvalidUnprivilegedPortStartSysctl(t *testing.T) {
 				t.Errorf("error %q does not identify %s", err, key)
 			}
 		})
+	}
+}
+
+func TestLocalPortRangeWithUnprivilegedPortStartSysctls(t *testing.T) {
+	const (
+		rangeKey     = "net.ipv4.ip_local_port_range"
+		thresholdKey = "net.ipv4.ip_unprivileged_port_start"
+	)
+	conf := testConfig()
+	conf.Network = config.NetworkSandbox
+	spec := testSpec()
+	spec.Linux = &specs.Linux{Sysctl: map[string]string{
+		rangeKey:     "40000 49999",
+		thresholdKey: "20000",
+	}}
+	l, cleanup, err := createLoader(conf, spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	pm := l.k.RootNetworkNamespace().Stack().(*netstack.Stack).Stack.PortManager
+	if low, high := pm.PortRange(); low != 40000 || high != 49999 {
+		t.Errorf("root %s = [%d, %d], want [40000, 49999]", rangeKey, low, high)
+	}
+	if got := pm.UnprivilegedPortStart(); got != 20000 {
+		t.Errorf("root %s = %d, want 20000", thresholdKey, got)
 	}
 }
 
