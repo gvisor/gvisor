@@ -157,11 +157,6 @@ func (fd *logSysctlFD) PWrite(ctx context.Context, src usermem.IOSequence, offse
 	if src.NumBytes() >= logSysctlMaxSize() {
 		return 0, linuxerr.ENOMEM
 	}
-	limit, err := vfs.CheckLimit(ctx, offset, src.NumBytes())
-	if err != nil {
-		return 0, err
-	}
-	src = src.TakeFirst64(limit)
 	data := make([]byte, min(src.NumBytes(), int64(hostarch.PageSize)-1))
 	if _, err := src.CopyIn(ctx, data); err != nil {
 		return 0, err
