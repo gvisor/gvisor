@@ -357,6 +357,9 @@ func parseConntrackFilter(cmd, family uint8, v nlmsg.AttrsView) (conntrackFilter
 		present |= bit
 		switch typ {
 		case ctaTupleOrig, ctaTupleReply:
+			if len(data) != 0 && len(data) < linux.NetlinkAttrHeaderSize {
+				return f, syserr.ErrRange
+			}
 			tuples[typ] = data
 		case ctaMark, ctaMarkMask, ctaID:
 			if len(data) < 4 {
