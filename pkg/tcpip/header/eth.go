@@ -88,6 +88,8 @@ const (
 
 	// EthernetProtocolPUP is the PARC Universal Packet protocol ethertype.
 	EthernetProtocolPUP tcpip.NetworkProtocolNumber = 0x0200
+
+	EthernetProtocol8021Q tcpip.NetworkProtocolNumber = 0x8100
 )
 
 // Ethertypes holds the protocol numbers describing the payload of an ethernet
