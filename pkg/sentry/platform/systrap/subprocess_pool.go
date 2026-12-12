@@ -46,11 +46,12 @@ func (p *subprocessPool) markAvailable(s *subprocess) {
 func (p *subprocessPool) fetchAvailable() *subprocess {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.available) > 0 {
-		s := p.available[len(p.available)-1]
-		p.available = p.available[:len(p.available)-1]
-
-		return s
+	if len(p.available) == 0 {
+		return nil
 	}
-	return nil
+	last := len(p.available) - 1
+	s := p.available[last]
+	p.available[last] = nil
+	p.available = p.available[:last]
+	return s
 }
