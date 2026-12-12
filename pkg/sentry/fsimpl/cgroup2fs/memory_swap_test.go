@@ -153,6 +153,30 @@ func TestSwapPeakPerOpen(t *testing.T) {
 	check(second, 1)
 }
 
+func TestSwapHighCountsEachExceededThreshold(t *testing.T) {
+	ctx := context.Background()
+	parent := &memory{parent: &memory{}}
+	child := &memory{parent: parent}
+	child.swap.highBytes.Store(3 * int64(hostarch.PageSize))
+	for range 4 {
+		child.ChargeSwap()
+	}
+	delay := child.SwapDelay(ctx)
+	if got := child.swap.high.Load(); got != 1 {
+		t.Errorf("child high = %d, want one local event", got)
+	}
+	if got := parent.swap.high.Load(); got != 2 {
+		t.Errorf("parent high = %d, want local and child events", got)
+	}
+	child.swap.highBytes.Store(math.MaxInt64)
+	if parentOnly := child.SwapDelay(ctx); parentOnly <= 0 || delay != parentOnly {
+		t.Errorf("combined delay %v, want larger parent delay %v", delay, parentOnly)
+	}
+	for range 4 {
+		child.UnchargeSwap()
+	}
+}
+
 func TestSwapLimitsAndEvents(t *testing.T) {
 	ctx := context.Background()
 	parent := &memory{parent: &memory{}}
