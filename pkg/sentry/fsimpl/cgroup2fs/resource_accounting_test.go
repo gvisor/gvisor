@@ -158,7 +158,7 @@ func TestHostMappedChargesFollowFirstOwnerAcrossRetirement(t *testing.T) {
 	k.SetMemoryFile(mf)
 	root := &cgroup{fs: &filesystem{kernel: k}}
 	const owner, other, parent, ancestor uint32 = 61, 62, 63, 64
-	const page = uint64(hostarch.PageSize)
+	page := uint64(hostarch.PageSize)
 	m := &memory{c: root, id: owner}
 	m.maxBytes.Store(int64(2 * page))
 	root.fs.treeMu.Lock()
@@ -223,7 +223,7 @@ func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {
 	child := &cgroup{fs: fs, parent: root}
 	leaf := &cgroup{fs: fs, parent: child}
 	sibling := &cgroup{fs: fs, parent: root}
-	const page = uint64(hostarch.PageSize)
+	page := uint64(hostarch.PageSize)
 	limited := &memory{c: child, id: 71}
 	limited.maxBytes.Store(int64(3 * page))
 	descendant := &memory{c: leaf, id: 72, parent: limited}
@@ -269,5 +269,40 @@ func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {
 	}
 	if got := limited.events[memoryOOM].Load(); got != 0 {
 		t.Errorf("OOM events after successful reclaim = %d, want 0", got)
+	}
+}
+
+func TestProcessImageUsesNearestMemoryController(t *testing.T) {
+	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{})
+	k := &kernel.Kernel{}
+	parent := &cgroup{fs: &filesystem{kernel: k}}
+	child := &cgroup{fs: parent.fs, parent: parent, memoryID: 102}
+	ancestor := &memory{c: parent, id: 101}
+	child.closestCtrls.Store(&ctrlSet{kernel.Cgroup2Memory: ancestor})
+	args := kernel.CreateProcessArgs{InitialCgroupV2: child}
+	charge := pgalloc.MemoryCgroupChargeFromContext(args.NewContext(k))
+	if got := charge.ID(); got != ancestor.id {
+		t.Errorf("inherited owner = %d, want %d", got, ancestor.id)
+	}
+	child.closestCtrls.Store(&ctrlSet{kernel.Cgroup2Memory: &memory{c: child, id: child.memoryID, parent: ancestor}})
+	page := uint64(hostarch.PageSize)
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateUncommitted, Charge: charge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	if _, err := file.WriteAt([]byte{1}, int64(fr.Start)); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[uint32]pgalloc.CgroupMemoryStats{ancestor.id: {}, child.memoryID: {}}
+	if _, err := mf.CgroupUsage(ids); err != nil {
+		t.Fatal(err)
+	}
+	if ids[child.memoryID].Anonymous != page || ids[ancestor.id].Anonymous != 0 {
+		t.Errorf("image charges after enabling controller = %v, want %d bytes charged only to child", ids, page)
+	}
+	child.closestCtrls.Store(&ctrlSet{})
+	if got := charge.ID(); got != kernel.InvalidCgroupID {
+		t.Errorf("owner without a v2 memory controller = %d, want 0", got)
 	}
 }

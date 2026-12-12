@@ -88,6 +88,8 @@ type Cgroup2 interface {
 	// Used by procfs.
 	Path() string
 
+	MemoryCgroupID() uint32
+
 	// ReadControl implements background accessible reading for cgroup v2 control files.
 	ReadControl(ctx context.Context, name string) (string, error)
 
@@ -180,6 +182,19 @@ type Cgroup2FS interface {
 // Cgroup2FS returns the cgroup v2 filesystem singleton.
 func (k *Kernel) Cgroup2FS() Cgroup2FS {
 	return k.cgroupRegistry.v2fs.Impl().(Cgroup2FS)
+}
+
+func (k *Kernel) initialCgroupV2(initial Cgroup2, ns *CgroupNamespace) Cgroup2 {
+	if initial != nil {
+		return initial
+	}
+	if ns == nil {
+		ns = k.rootCgroupNamespace
+	}
+	if ns != nil {
+		return ns.Root()
+	}
+	return k.Cgroup2FS().RootCgroup()
 }
 
 // SetCgroup2 sets the cgroup v2 node for the task t.

@@ -204,7 +204,7 @@ func allocStack(ctx context.Context, m *mm.MemoryManager, a *arch.Context64) (*a
 	if err != nil {
 		return nil, err
 	}
-	return &arch.Stack{Arch: a, IO: m, Bottom: ar.End}, nil
+	return &arch.Stack{Context: ctx, Arch: a, IO: m, Bottom: ar.End}, nil
 }
 
 const (

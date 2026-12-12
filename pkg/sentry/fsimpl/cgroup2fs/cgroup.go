@@ -921,6 +921,16 @@ func (c *cgroup) Path() string {
 	return c.path
 }
 
+func (c *cgroup) MemoryCgroupID() uint32 {
+	if c.deleted.Load() {
+		return kernel.InvalidCgroupID
+	}
+	if m, ok := c.closestCtrls.Load()[kernel.Cgroup2Memory].(*memory); ok {
+		return m.id
+	}
+	return kernel.InvalidCgroupID
+}
+
 // PathFrom implements kernel.Cgroup2.PathFrom.
 //
 // It mirrors Linux's cgroup_path_ns(): the returned path is relative
@@ -1448,10 +1458,7 @@ func (c *cgroup) returnController(ctx context.Context, cType kernel.Cgroup2Ctrl)
 // +checklocks:c.fs.treeMu
 // +checklocks:c.fs.tasksMu
 func (c *cgroup) updateTaskMemoryCgIDsLocked() {
-	var memCgID uint32
-	if mem := c.closestCtrls.Load()[kernel.Cgroup2Memory]; mem != nil {
-		memCgID = mem.(*memory).id
-	}
+	memCgID := c.MemoryCgroupID()
 	for t := range c.tasks {
 		t.SetMemCgID(memCgID)
 	}
