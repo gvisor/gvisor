@@ -55,7 +55,9 @@ func GetRuntimeOptions() *Options {
 
 // Options is runtime options for io.containerd.runsc.v1.
 type Options struct {
-	// ShimCgroup is the cgroup the shim should be in.
+	// ShimCgroup names an existing cgroup v2 group for the shim. An absolute path is
+	// rooted at the cgroup mount. A single name selects a sibling of the
+	// bootstrap container under an operator-managed pod cgroup.
 	ShimCgroup string `toml:"shim_cgroup" json:"shimCgroup"`
 
 	// IoUID is the I/O's pipes uid.

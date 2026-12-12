@@ -86,11 +86,12 @@ func newCgroupV2Systemd(cgv2 *cgroupV2) (*cgroupSystemd, error) {
 	cg.Parent = parts[0]
 	cg.ScopePrefix = parts[1]
 	cg.Name = parts[2]
-	if err := validSlice(cg.Parent); err != nil {
+	parentPath, err := SystemdSlicePath(cg.Parent)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidGroupPath, err)
 	}
 	// Rewrite Path so that it is compatible with cgroupv2 methods.
-	cg.Path = filepath.Join(expandSlice(cg.Parent), cg.unitName())
+	cg.Path = filepath.Join(parentPath, cg.unitName())
 	conn, err := systemdDbus.NewWithContext(ctx)
 	if err != nil {
 		return nil, err
@@ -291,6 +292,14 @@ func unitAlreadyExists(err error) bool {
 		}
 	}
 	return false
+}
+
+// SystemdSlicePath returns the absolute cgroup path for a systemd slice name.
+func SystemdSlicePath(slice string) (string, error) {
+	if err := validSlice(slice); err != nil {
+		return "", err
+	}
+	return expandSlice(slice), nil
 }
 
 // systemd represents slice hierarchy using `-`, so we need to follow suit when
