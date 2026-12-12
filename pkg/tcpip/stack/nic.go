@@ -527,17 +527,21 @@ func (n *nic) WritePacketToRemote(remoteLinkAddr tcpip.LinkAddress, pkt *PacketB
 
 func (n *nic) writePacket(pkt *PacketBuffer) tcpip.Error {
 	n.NetworkLinkEndpoint.AddHeader(pkt)
-	return n.writeRawPacket(pkt)
+	frameSize := pkt.Size()
+	if _, bridge := n.NetworkLinkEndpoint.(*BridgeEndpoint); bridge {
+		frameSize += header.EthernetMinimumSize
+	}
+	return n.writeRawPacket(pkt, frameSize)
 }
 
 func (n *nic) writeRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Error {
 	if !n.NetworkLinkEndpoint.ParseHeader(pkt) {
 		return &tcpip.ErrMalformedHeader{}
 	}
-	return n.writeRawPacket(pkt)
+	return n.writeRawPacket(pkt, pkt.Size())
 }
 
-func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
+func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 	// Always an outgoing packet.
 	pkt.PktType = tcpip.PacketOutgoing
 
@@ -545,7 +549,6 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
 		n.DeliverLinkPacket(pkt.NetworkProtocolNumber, pkt)
 	}
 
-	size := uint64(pkt.Size())
 	if err := n.qDisc.WritePacket(pkt); err != nil {
 		if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
 			n.packetStatsMu.RLock()
@@ -557,7 +560,7 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
 
 	if !n.IsLoopback() {
 		n.packetStatsMu.RLock()
-		n.stats.tx.recordPacket(size)
+		n.stats.tx.recordPacket(uint64(frameSize))
 		n.packetStatsMu.RUnlock()
 	}
 	return nil

@@ -100,7 +100,7 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 				ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
 				Payload:            pkt.ToBuffer(),
 			})
-			port.nic.writeRawPacket(newPkt)
+			port.nic.writeRawPacket(newPkt, newPkt.Size())
 			newPkt.DecRef()
 		}
 	case entry.port != p:
@@ -109,7 +109,7 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 			ReserveHeaderBytes: int(destPort.nic.MaxHeaderLength()),
 			Payload:            pkt.ToBuffer(),
 		})
-		destPort.nic.writeRawPacket(newPkt)
+		destPort.nic.writeRawPacket(newPkt, newPkt.Size())
 		newPkt.DecRef()
 	}
 
