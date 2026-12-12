@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
@@ -105,7 +106,8 @@ type nic struct {
 	// +checklocks:packetEPsMu
 	packetEPs map[tcpip.NetworkProtocolNumber]*packetEndpointList
 
-	qDisc QueueingDiscipline
+	qDisc        QueueingDiscipline
+	bridgeWrites sync.Gate `state:"nosave"`
 
 	// deliverLinkPackets specifies whether this NIC delivers packets to
 	// packet sockets. It is immutable.
@@ -448,6 +450,7 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 	// netstack operations. Packets delivered meanwhile are dropped, as n is
 	// disabled.
 	return func() {
+		n.bridgeWrites.Close()
 		// Prevent packets from going down to the link before shutting the link down.
 		n.qDisc.Close()
 		ep.Attach(nil)
@@ -801,15 +804,6 @@ func (n *nic) neighbors(protocol tcpip.NetworkProtocolNumber) ([]NeighborEntry, 
 	}
 
 	return nil, &tcpip.ErrNotSupported{}
-}
-
-func (n *nic) addStaticNeighbor(addr netip.Addr, protocol tcpip.NetworkProtocolNumber, linkAddress tcpip.LinkAddress) tcpip.Error {
-	if linkRes, ok := n.linkAddrResolvers[protocol]; ok {
-		linkRes.neigh.addStaticEntry(addr, linkAddress)
-		return nil
-	}
-
-	return &tcpip.ErrNotSupported{}
 }
 
 func (n *nic) removeNeighbor(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.Error {

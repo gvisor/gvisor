@@ -32,6 +32,12 @@ type bridgePort struct {
 	addr tcpip.LinkAddress
 }
 
+func (p *bridgePort) beginWrite() bool {
+	p.bridge.mu.RLock()
+	defer p.bridge.mu.RUnlock()
+	return p.bridge.ports[p.nic.id] == p && p.nic.bridgeWrites.Enter()
+}
+
 // BridgeFDBKey is the MAC address of a device which a bridge port is associated with.
 type BridgeFDBKey tcpip.LinkAddress
 
@@ -86,35 +92,31 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 	default:
 		pkt.PktType = tcpip.PacketOtherHost
 	}
-	entry, inFDB := bridge.fdbTable[BridgeFDBKey(destAddress)]
-	switch {
-	case isLocal:
-		// Passed up below.
-	case !inFDB:
-		// When no FDB entry is found, send the packet to all ports.
-		for _, port := range bridge.ports {
-			if p == port {
-				continue
-			}
-			newPkt := NewPacketBuffer(PacketBufferOptions{
-				ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
-				Payload:            pkt.ToBuffer(),
-			})
-			port.nic.writeRawPacket(newPkt)
-			newPkt.DecRef()
+	var scratch [8]*bridgePort
+	ports := scratch[:0]
+	if !isLocal {
+		if entry, ok := bridge.fdbTable[BridgeFDBKey(destAddress)]; !ok {
+			ports = bridge.appendPortsLocked(ports, p)
+		} else if entry.port != p {
+			ports = append(ports, entry.port)
 		}
-	case entry.port != p:
-		destPort := entry.port
-		newPkt := NewPacketBuffer(PacketBufferOptions{
-			ReserveHeaderBytes: int(destPort.nic.MaxHeaderLength()),
-			Payload:            pkt.ToBuffer(),
-		})
-		destPort.nic.writeRawPacket(newPkt)
-		newPkt.DecRef()
 	}
-
 	d := bridge.dispatcher
 	bridge.mu.RUnlock()
+
+	for _, port := range ports {
+		if !port.beginWrite() {
+			continue
+		}
+		dst := port.nic
+		newPkt := NewPacketBuffer(PacketBufferOptions{
+			ReserveHeaderBytes: int(dst.MaxHeaderLength()),
+			Payload:            pkt.ToBuffer(),
+		})
+		dst.writeRawPacket(newPkt)
+		newPkt.DecRef()
+		dst.bridgeWrites.Leave()
+	}
 	if updateFDB {
 		bridge.mu.Lock()
 		// The port or the bridge's addresses may have changed while bridge.mu
@@ -176,26 +178,43 @@ type BridgeEndpoint struct {
 	maxHeaderLength atomicbitops.Uint32
 }
 
+// +checklocksread:b.mu
+func (b *BridgeEndpoint) appendPortsLocked(dst []*bridgePort, except *bridgePort) []*bridgePort {
+	for _, p := range b.ports {
+		if p != except {
+			dst = append(dst, p)
+		}
+	}
+	return dst
+}
+
 // WritePackets implements stack.LinkEndpoint.WritePackets.
 func (b *BridgeEndpoint) WritePackets(pkts PacketBufferList) (int, tcpip.Error) {
+	var scratch [8]*bridgePort
 	b.mu.RLock()
-	defer b.mu.RUnlock()
+	ports := b.appendPortsLocked(scratch[:0], nil)
+	b.mu.RUnlock()
 
 	pktsSlice := pkts.AsSlice()
 	n := len(pktsSlice)
-	for _, p := range b.ports {
+	for _, port := range ports {
 		for _, pkt := range pktsSlice {
+			if !port.beginWrite() {
+				break
+			}
+			dst := port.nic
 			// In order to properly loop back to the inbound side we must create a
 			// fresh packet that only contains the underlying payload with no headers
 			// or struct fields set.
 			newPkt := NewPacketBuffer(PacketBufferOptions{
 				Payload:            pkt.ToBuffer(),
-				ReserveHeaderBytes: int(p.nic.MaxHeaderLength()),
+				ReserveHeaderBytes: int(dst.MaxHeaderLength()),
 			})
 			newPkt.EgressRoute = pkt.EgressRoute
 			newPkt.NetworkProtocolNumber = pkt.NetworkProtocolNumber
-			p.nic.writePacket(newPkt)
+			dst.writePacket(newPkt)
 			newPkt.DecRef()
+			dst.bridgeWrites.Leave()
 		}
 	}
 

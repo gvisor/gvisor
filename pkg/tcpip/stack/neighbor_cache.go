@@ -181,36 +181,32 @@ func (n *neighborCache) entries() []NeighborEntry {
 	return entries
 }
 
-// addStaticEntry adds a static entry to the neighbor cache, mapping an IP
-// address to a link address. If a dynamic entry exists in the neighbor cache
-// with the same address, it will be replaced with this static entry. If a
-// static entry exists with the same address but different link address, it
-// will be updated with the new link address. If a static entry exists with the
-// same address and link address, nothing will happen.
-func (n *neighborCache) addStaticEntry(addr netip.Addr, linkAddr tcpip.LinkAddress) {
+func (n *neighborCache) addStaticEntry(addr netip.Addr, linkAddr tcpip.LinkAddress, opts StaticNeighborOptions) tcpip.Error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
 	if entry, ok := n.mu.cache[addr]; ok {
-		entry.mu.Lock()
-		if entry.mu.neigh.State != Static {
-			// Dynamic entry found with the same address.
-			n.mu.dynamic.lru.Remove(entry)
-			n.mu.dynamic.count--
-		} else if entry.mu.neigh.LinkAddr == linkAddr {
-			// Static entry found with the same address and link address.
-			entry.mu.Unlock()
-			return
-		} else {
-			// Static entry found with the same address but different link address.
-			entry.mu.neigh.LinkAddr = linkAddr
-			entry.dispatchChangeEventLocked()
-			entry.mu.Unlock()
-			return
+		if opts.Exclusive {
+			return &tcpip.ErrDuplicateAddress{}
 		}
-
+		if !opts.Replace {
+			return nil
+		}
+		entry.mu.Lock()
+		if entry.mu.neigh.State == Static {
+			if entry.mu.neigh.LinkAddr != linkAddr {
+				entry.mu.neigh.LinkAddr = linkAddr
+				entry.dispatchChangeEventLocked()
+			}
+			entry.mu.Unlock()
+			return nil
+		}
+		n.mu.dynamic.lru.Remove(entry)
+		n.mu.dynamic.count--
 		entry.removeLocked()
 		entry.mu.Unlock()
+	} else if !opts.Create {
+		return &tcpip.ErrNoSuchFile{}
 	}
 
 	entry := newStaticNeighborEntry(n, addr, linkAddr, n.state)
@@ -219,6 +215,7 @@ func (n *neighborCache) addStaticEntry(addr netip.Addr, linkAddr tcpip.LinkAddre
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	entry.dispatchAddEventLocked()
+	return nil
 }
 
 // removeEntry removes a dynamic or static entry by address from the neighbor

@@ -1157,7 +1157,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		}
 	}
 	s.nics[id] = n
-	if n.kind == "tun" {
+	if n.kind == "tun" || linkForCheckpoint(ep) != nil {
 		s.preservedNICs[id] = n
 	}
 	if n.IsLoopback() {
@@ -1271,9 +1271,12 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 	}
 	// s.mu protects Primary, so unlink the ports of a removed coordinator here
 	// rather than when its link endpoint is detached.
-	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
+	if b, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
 		for _, port := range s.nics {
 			if port.Primary == nic {
+				if err := b.DelNIC(port); err != nil {
+					return nil, err
+				}
 				port.Primary = nil
 			}
 		}
@@ -2113,15 +2116,19 @@ func (s *Stack) Neighbors(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumbe
 
 // AddStaticNeighbor statically associates an IP address to a MAC address.
 func (s *Stack) AddStaticNeighbor(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress) tcpip.Error {
-	s.mu.RLock()
-	nic, ok := s.nics[nicID]
-	s.mu.RUnlock()
+	return s.AddStaticNeighborWithOptions(nicID, protocol, addr, linkAddr, StaticNeighborOptions{Create: true, Replace: true})
+}
 
-	if !ok {
-		return &tcpip.ErrUnknownNICID{}
+type StaticNeighborOptions struct {
+	Create, Exclusive, Replace bool
+}
+
+func (s *Stack) AddStaticNeighborWithOptions(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress, opts StaticNeighborOptions) tcpip.Error {
+	cache, err := s.neighborCacheOf(nicID, protocol)
+	if err != nil {
+		return err
 	}
-
-	return nic.addStaticNeighbor(addr, protocol, linkAddr)
+	return cache.addStaticEntry(addr, linkAddr, opts)
 }
 
 // RemoveNeighbor removes an IP to MAC address association previously created
@@ -2320,8 +2327,11 @@ func (s *Stack) Destroy() {
 	s.Wait()
 }
 
-// Pause pauses any protocol level background workers.
+// Pause pauses any link endpoints and protocol level background workers.
 func (s *Stack) Pause() {
+	for _, link := range s.checkpointLinks() {
+		link.PauseLink()
+	}
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
@@ -2467,6 +2477,9 @@ func (s *Stack) Resume() {
 	// Now resume any protocol level background workers.
 	for _, p := range s.transportProtocols {
 		p.proto.Resume()
+	}
+	for _, link := range s.checkpointLinks() {
+		link.ResumeLink()
 	}
 }
 
