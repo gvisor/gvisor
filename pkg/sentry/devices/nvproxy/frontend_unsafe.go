@@ -320,8 +320,9 @@ func ctrlDebugWriteMemory(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARA
 		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_OBJECT_HANDLE)
 	}
 	// The driver's kernel mapping can bypass the pin's write permissions.
-	// OS descriptor duplicates retain their class but do not own the pin, so
-	// only the original osDescMem can permit writes to application memory.
+	// OS descriptor duplicates retain their class, but only the original
+	// osDescMem records whether the pin permits writes, so only it can permit
+	// writes to application memory.
 	writable := false
 	if mem, ok := memory.impl.(*osDescMem); ok {
 		writable = mem.pinnedWritable

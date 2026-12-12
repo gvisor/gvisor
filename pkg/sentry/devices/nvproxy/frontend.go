@@ -428,7 +428,17 @@ func frontendRegisterFD(fi *frontendIoctlState) (uintptr, error) {
 	}
 	ioctlParams.CtlFD = ctlFile.hostFD
 	// The returned ctl_fd can't change, so skip copying out.
-	return frontendIoctlInvokeNoStatus(fi, &ioctlParams)
+	n, err := frontendIoctlInvokeNoStatus(fi, &ioctlParams)
+	if err == nil {
+		mf := &fi.fd.memmapFile
+		mf.exportMu.Lock()
+		if mf.registeredCtlFile == nil {
+			ctlFileGeneric.IncRef()
+			mf.registeredCtlFile = ctlFileGeneric
+		}
+		mf.exportMu.Unlock()
+	}
+	return n, err
 }
 
 // frontendExportToDMABufFD handles NV_ESC_EXPORT_TO_DMABUF_FD. CUDA uses this
@@ -464,8 +474,13 @@ func frontendExportToDMABufFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Pa
 		if !ok {
 			return 0, linuxerr.EINVAL
 		}
+		unlock, ok := lockExportToDMABufClient(fi, ioctlParams)
+		if !ok {
+			return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_NOT_SUPPORTED)
+		}
 		ioctlParams.SetFrontendFD(wrapper.hostFD)
 		n, err := frontendIoctlInvokeNoStatus(fi, ioctlParams)
+		unlock()
 		ioctlParams.SetFrontendFD(appFD)
 		if err != nil {
 			return n, err
@@ -478,7 +493,12 @@ func frontendExportToDMABufFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Pa
 
 	// Create path: FD == -1 (any other negative value is rejected by the
 	// driver, so FD < -1 will fail below).
+	unlock, ok := lockExportToDMABufClient(fi, ioctlParams)
+	if !ok {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_NOT_SUPPORTED)
+	}
 	n, err := frontendIoctlInvokeNoStatus(fi, ioctlParams)
+	unlock()
 	if err != nil {
 		return n, err
 	}
@@ -506,6 +526,38 @@ func frontendExportToDMABufFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Pa
 		return n, err
 	}
 	return n, nil
+}
+
+// lockExportToDMABufClient locks the client of NV_ESC_EXPORT_TO_DMABUF_FD
+// parameters p, for the caller to hold across the ioctl so that p's handles
+// name the same objects for nvproxy and the driver, and returns the function
+// that unlocks it. If p exports an OS descriptor's memory, it returns false
+// with the client unlocked. The driver keeps a copy of each exported object
+// until the dma-buf is released, which can be after the application closes
+// its last FD of the dma-buf, so nvproxy could not tell when the descriptor's
+// pages may be unpinned.
+func lockExportToDMABufClient(fi *frontendIoctlState, p any) (func(), bool) {
+	var hClient nvgpu.Handle
+	var handles []nvgpu.Handle
+	switch p := p.(type) {
+	case *nvgpu.IoctlExportToDMABufFD:
+		hClient, handles = p.HClient, p.Handles[:min(int(p.NumObjects), len(p.Handles))]
+	case *nvgpu.IoctlExportToDMABufFD_V570:
+		hClient, handles = p.HClient, p.Handles[:min(int(p.NumObjects), len(p.Handles))]
+	case *nvgpu.IoctlExportToDMABufFD_V580:
+		hClient, handles = p.HClient, p.Handles[:min(int(p.NumObjects), len(p.Handles))]
+	}
+	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, hClient)
+	if client == nil {
+		return func() {}, true
+	}
+	for _, h := range handles {
+		if osDescOf(client.resources[h]) != nil {
+			unlock()
+			return nil, false
+		}
+	}
+	return unlock, true
 }
 
 // dmaBufFDWrapper wraps a host dma-buf fd returned by the NVIDIA driver's
@@ -940,6 +992,7 @@ func pinOSDescriptor(fi *frontendIoctlState, pMemory nvgpu.P64, limit uint64, at
 	return &osDescMem{
 		appMirror:      am,
 		pinnedWritable: at.Write,
+		pinRefs:        atomicbitops.FromInt64(1),
 	}, m, nvgpu.NV_OK, nil
 }
 
@@ -1125,6 +1178,83 @@ func ctrlHasFrontendFD[Params any, PtrParams hasFrontendFDPtr[Params]](fi *front
 		return n, err
 	}
 	return n, nil
+}
+
+// ctrlExportFile implements NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD,
+// NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD,
+// NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD and
+// NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD, which export objects to and
+// import objects from an export file. The driver keeps a copy of
+// each exported object in a slot of the export file, and each imported object
+// is a copy of a slot's object, so both hold the pin of an OS descriptor whose
+// memory they copy.
+func ctrlExportFile[Params any, PtrParams hasFrontendFDPtr[Params]](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+	var ctrlParamsValue Params
+	ctrlParams := PtrParams(&ctrlParamsValue)
+	if ctrlParams.SizeBytes() != int(ioctlParams.ParamsSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
+		return 0, err
+	}
+
+	origFD := ctrlParams.GetFrontendFD()
+	exportFileGeneric, _ := fi.t.FDTable().Get(origFD)
+	if exportFileGeneric == nil {
+		return 0, linuxerr.EINVAL
+	}
+	defer exportFileGeneric.DecRef(fi.ctx)
+	exportFile, ok := exportFileGeneric.Impl().(*frontendFD)
+	if !ok {
+		return 0, linuxerr.EINVAL
+	}
+
+	// Hold the client's lock and the export file's slots across the control,
+	// so that the handles and slots it names are the driver's.
+	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HClient)
+	if client == nil {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	mf := &exportFile.memmapFile
+	mf.exportMu.Lock()
+	ctrlParams.SetFrontendFD(exportFile.hostFD)
+	n, err := rmControlInvoke(fi, ioctlParams, ctrlParams)
+	ctrlParams.SetFrontendFD(origFD)
+	var unheld []*osDescMem
+	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
+		switch p := any(ctrlParams).(type) {
+		case *nvgpu.NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TO_FD_PARAMS:
+			_, hObject := exportObjectHandles(&p.Object)
+			unheld = mf.exportLocked(client, 0, []nvgpu.Handle{hObject})
+		case *nvgpu.NV0000_CTRL_OS_UNIX_EXPORT_OBJECTS_TO_FD_PARAMS:
+			unheld = mf.exportLocked(client, uint32(p.Index), p.Objects[:min(int(p.NumObjects), len(p.Objects))])
+		case *nvgpu.NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS:
+			hParent, hObject := exportObjectHandles(&p.Object)
+			mf.importLocked(fi.ctx, client, hParent, 0, []nvgpu.Handle{hObject})
+		case *nvgpu.NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_FROM_FD_PARAMS:
+			mf.importLocked(fi.ctx, client, p.HParent, uint32(p.Index), p.Objects[:min(int(p.NumObjects), len(p.Objects))])
+		}
+	}
+	mf.exportMu.Unlock()
+	unlock()
+	for _, desc := range unheld {
+		desc.decPinRef(fi.ctx)
+	}
+	if err != nil {
+		return n, err
+	}
+	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// exportObjectHandles returns the parent and object handles of o, an
+// NV0000_CTRL_OS_UNIX_EXPORT_OBJECT of type
+// NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM.
+func exportObjectHandles(o *nvgpu.NV0000_CTRL_OS_UNIX_EXPORT_OBJECT) (nvgpu.Handle, nvgpu.Handle) {
+	// o.Data holds the NvHandles hDevice, hParent and hObject, in that order.
+	return nvgpu.Handle{Val: hostarch.ByteOrder.Uint32(o.Data[4:])}, nvgpu.Handle{Val: hostarch.ByteOrder.Uint32(o.Data[8:])}
 }
 
 // ctrlOsUnixMemacctGetLimits translates cgroupFd. Compare

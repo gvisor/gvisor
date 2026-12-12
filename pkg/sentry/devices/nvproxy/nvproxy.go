@@ -22,6 +22,8 @@
 // - nvproxy.fdsMu
 // - rootClient.objsMu
 //   - nvproxy.clientsMu
+//   - frontendFDMemmapFile.exportMu
+//   - uvmFD.osDescMu
 package nvproxy
 
 import (
