@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -1996,6 +1997,64 @@ func TestCheckDirectFSMount(t *testing.T) {
 				t.Errorf("checkDirectFSMount() = nil, want an error")
 			} else if !tc.wantErr && err != nil {
 				t.Errorf("checkDirectFSMount() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestFsMountRejectsUndonatedGoferFD(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, stopGofer, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopGofer()
+	defer l.Destroy()
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.k.WaitExited()
+	}()
+
+	fs := control.Fs{Kernel: l.k}
+	for _, tc := range []struct {
+		name   string
+		fsType string
+		donate bool
+		want   error
+	}{
+		{"no payload", "gofer", false, control.ErrInvalidFiles},
+		{"conflicting payload", "9p.test", true, unix.EINVAL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			defer w.Close()
+			opts := control.MountOpts{
+				Target: "/tmp",
+				FSType: tc.fsType,
+				Data:   fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,cache=invalid", r.Fd(), r.Fd()),
+			}
+			if tc.donate {
+				payload, err := os.Open(os.DevNull)
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts.FilePayload.Files = []*os.File{payload}
+			}
+			err = fs.Mount(&opts, nil)
+			if _, statErr := r.Stat(); statErr != nil {
+				t.Fatalf("Mount returned %v and closed an unrelated pipe: %v", err, statErr)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Mount returned %v, want %v", err, tc.want)
 			}
 		})
 	}
