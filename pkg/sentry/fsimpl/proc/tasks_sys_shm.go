@@ -164,6 +164,19 @@ func (i *shmRmidForcedInode) Stat(ctx context.Context, fs *vfs.Filesystem, opts 
 	return i.InodeAttrs.Stat(ctx, fs, opts)
 }
 
+func (i *shmRmidForcedInode) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *auth.Credentials, opts vfs.SetStatOptions) error {
+	if opts.Stat.Mask&(linux.STATX_MODE|linux.STATX_UID|linux.STATX_GID) != 0 {
+		return linuxerr.EPERM
+	}
+	if opts.NeedWritePerm {
+		if err := i.CheckPermissions(ctx, creds, vfs.MayWrite); err != nil {
+			return err
+		}
+		opts.NeedWritePerm = false
+	}
+	return i.InodeAttrs.SetStat(ctx, fs, creds, opts)
+}
+
 // CheckPermissions implements kernfs.Inode.CheckPermissions. IPC sysctls use
 // namespace root's effective UID, without a capability-based DAC override.
 func (i *shmRmidForcedInode) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
@@ -225,8 +238,8 @@ func (f *shmRmidForcedFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux
 	return f.inode.Stat(ctx, f.vfsfd.Mount().Filesystem(), opts)
 }
 
-func (*shmRmidForcedFD) SetStat(context.Context, vfs.SetStatOptions) error {
-	return linuxerr.EPERM
+func (f *shmRmidForcedFD) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
+	return f.inode.SetStat(ctx, f.vfsfd.Mount().Filesystem(), auth.CredentialsFromContext(ctx), opts)
 }
 
 func (f *shmRmidForcedFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {

@@ -658,6 +658,22 @@ TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {
   EXPECT_THAT(pread(fd.get(), &byte, 1, 1), SyscallSucceedsWithValue(0));
 }
 
+TEST_F(ShmRmidForcedTest, TruncatePreservesValueAndZeroSize) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
+  ASSERT_THAT(ftruncate(fd.get(), 0), SyscallSucceeds());
+  EXPECT_THAT(ftruncate(fd.get(), kPageSize), SyscallSucceeds());
+  EXPECT_THAT(truncate(kShmRmidForced, kPageSize), SyscallSucceeds());
+  struct stat st;
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
+  EXPECT_THAT(fchmod(fd.get(), 0600), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fchown(fd.get(), st.st_uid, -1), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fchown(fd.get(), -1, st.st_gid), SyscallFailsWithErrno(EPERM));
+}
+
 TEST_F(ShmRmidForcedTest, SeekDataAndHoleUseZeroInodeSize) {
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
