@@ -192,11 +192,13 @@ func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds
 		return err
 	}
 	defer d.DecRef(ctx)
-	if err := vfs.CheckMountAccess(rp, ats, linux.FileMode(d.inode.Mode())); err != nil {
-		return err
+	mode := linux.FileMode(d.inode.Mode())
+	mountAccess := ats
+	if mode.IsSpecialFile() {
+		mountAccess &^= vfs.MayWrite
 	}
-	if ats.MayWrite() {
-		return linuxerr.EROFS
+	if err := vfs.CheckMountAccess(rp, mountAccess, mode); err != nil {
+		return err
 	}
 	return d.inode.checkPermissions(creds, ats)
 }

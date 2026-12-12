@@ -137,11 +137,7 @@ func (c *createParamsContext) parseMountOptions() (*vfs.MountOptions, error) {
 
 	var opts vfs.MountOptions
 
-	// Handle mount-specific options
-	_, ro := params["ro"]
-	if ro {
-		opts.ReadOnly = true
-	}
+	_, opts.GetFilesystemOptions.ReadOnly = params["ro"]
 
 	var data []string
 	for key, param := range params {
@@ -313,7 +309,7 @@ func (fd *Fd) DoCmdCreate(ctx context.Context, vfsObj *vfs.VirtualFilesystem) er
 	// can be mounted by CAP_SYS_ADMIN in a non-initial user namespace. This matches the behavior
 	// of the traditional mount(2) API in gVisor.
 	creds := fdContext.creds
-	if !creds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+	if !auth.CredentialsFromContext(ctx).HasCapabilityIn(linux.CAP_SYS_ADMIN, creds.UserNamespace) {
 		return linuxerr.EPERM
 	}
 
@@ -329,11 +325,13 @@ func (fd *Fd) DoCmdCreate(ctx context.Context, vfsObj *vfs.VirtualFilesystem) er
 		return err
 	}
 
-	// Transition into the awaitingMountContext state
+	// Transition into the awaitingMountContext state. The mount-local
+	// readOnly fallback is for filesystems without independent
+	// superblock readonly state.
 	fd.context = &awaitingMountContext{
 		filesystem: fs,
 		root:       root,
-		readOnly:   opts.ReadOnly,
+		readOnly:   opts.GetFilesystemOptions.ReadOnly && !fs.SuperblockReadOnly(),
 		creds:      creds,
 	}
 

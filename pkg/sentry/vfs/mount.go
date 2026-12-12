@@ -218,37 +218,34 @@ func (mnt *Mount) canChangeLockedFlags(opts *MountOptions) bool {
 	return true
 }
 
-// setMountOptions sets mnt's options to the given opts.
-//
-// Preconditions:
-//   - `vfs.mountMu` must be locked.
-//   - `opts` is non-nil.
-func (mnt *Mount) setMountOptions(opts *MountOptions) error {
-	if err := mnt.setReadOnlyLocked(opts.ReadOnly); err != nil {
-		return err
-	}
-	mnt.flags = opts.Flags
-	return nil
-}
-
-// MountFlags returns a bit mask that indicates mount options.
-func (mnt *Mount) MountFlags() uint64 {
+// effectiveOptions returns the mount options with readonly restrictions from
+// both the mount and the filesystem.
+func (mnt *Mount) effectiveOptions() MountOptions {
 	mnt.vfs.lockMounts()
 	defer mnt.vfs.unlockMounts(context.Background())
+	return MountOptions{
+		Flags:    mnt.flags,
+		ReadOnly: mnt.ReadOnlyLocked() || mnt.fs.SuperblockReadOnly(),
+	}
+}
+
+// MountFlags returns the effective mount flags for statfs.
+func (mnt *Mount) MountFlags() uint64 {
+	opts := mnt.effectiveOptions()
 	var flags uint64
-	if mnt.flags.NoExec {
+	if opts.Flags.NoExec {
 		flags |= linux.ST_NOEXEC
 	}
-	if mnt.flags.NoATime {
+	if opts.Flags.NoATime {
 		flags |= linux.ST_NOATIME
 	}
-	if mnt.flags.NoDev {
+	if opts.Flags.NoDev {
 		flags |= linux.ST_NODEV
 	}
-	if mnt.flags.NoSUID {
+	if opts.Flags.NoSUID {
 		flags |= linux.ST_NOSUID
 	}
-	if mnt.ReadOnlyLocked() {
+	if opts.ReadOnly {
 		flags |= linux.ST_RDONLY
 	}
 	return flags
@@ -909,8 +906,21 @@ func (vfs *VirtualFilesystem) BindAt(ctx context.Context, creds *auth.Credential
 	return nil
 }
 
-// RemountAt changes the mountflags and data of an existing mount without having to unmount and remount the filesystem.
-func (vfs *VirtualFilesystem) RemountAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *MountOptions) error {
+// RemountScope specifies which readonly state a remount may change.
+type RemountScope uint8
+
+const (
+	// MountOnly changes only the target mount, as in a bind remount.
+	MountOnly RemountScope = iota
+
+	// FilesystemAndMount also reconfigures the superblock if the filesystem
+	// supports independent superblock state.
+	FilesystemAndMount
+)
+
+// RemountAt changes the target mount's flags and, if requested and supported,
+// its superblock's readonly state.
+func (vfs *VirtualFilesystem) RemountAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *MountOptions, scope RemountScope) error {
 	vd, err := vfs.getMountpoint(ctx, creds, pop)
 	if err != nil {
 		return err
@@ -922,16 +932,47 @@ func (vfs *VirtualFilesystem) RemountAt(ctx context.Context, creds *auth.Credent
 	if !vfs.validInMountNS(ctx, mnt) {
 		return linuxerr.EINVAL
 	}
-	if opts == nil {
+	if opts == nil || (scope != MountOnly && scope != FilesystemAndMount) {
 		return linuxerr.EINVAL
 	}
-	if !mnt.canChangeLockedFlags(opts) {
-		return linuxerr.EPERM
-	}
-	if err := mnt.setMountOptions(opts); err != nil {
+	if err := mnt.remountLocked(creds, opts, scope); err != nil {
 		return err
 	}
 	mnt.ns.notify()
+	return nil
+}
+
+// Preconditions: VirtualFilesystem.mountMu must be locked.
+func (mnt *Mount) remountLocked(creds *auth.Credentials, opts *MountOptions, scope RemountScope) error {
+	if !mnt.canChangeLockedFlags(opts) {
+		return linuxerr.EPERM
+	}
+	fs := mnt.fs
+	// A permanently sealed superblock has no owner and cannot be reconfigured.
+	changeSuperblock := scope == FilesystemAndMount && fs.superblockOwner != nil
+	if changeSuperblock && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, fs.superblockOwner) {
+		return linuxerr.EPERM
+	}
+	sharedChanged := changeSuperblock && fs.SuperblockReadOnly() != opts.ReadOnly
+	if changeSuperblock && opts.ReadOnly {
+		if sharedChanged && !fs.superblockWriters.CompareAndSwap(0, math.MinInt64) {
+			return linuxerr.EBUSY
+		}
+		// A sealed superblock excludes all local writers, including admissions
+		// that have yet to reach the mount gate.
+		mnt.writers.Store(math.MinInt64)
+	} else if err := mnt.setReadOnlyLocked(opts.ReadOnly); err != nil {
+		return err
+	}
+	flags := opts.Flags
+	const atimeMask = linux.MS_NOATIME | linux.MS_NODIRATIME | linux.MS_RELATIME | linux.MS_STRICTATIME
+	if opts.RemountFlags&linux.MS_REMOUNT != 0 && opts.RemountFlags&atimeMask == 0 {
+		flags.NoATime = mnt.flags.NoATime
+	}
+	mnt.flags = flags
+	if sharedChanged && !opts.ReadOnly {
+		fs.superblockWriters.Store(0)
+	}
 	return nil
 }
 
@@ -1801,22 +1842,35 @@ func (vfs *VirtualFilesystem) PivotRoot(ctx context.Context, creds *auth.Credent
 	return
 }
 
-// SetMountReadOnly sets the mount as ReadOnly.
+// SetMountReadOnly changes only the mount-local readonly flag.
 func (vfs *VirtualFilesystem) SetMountReadOnly(mnt *Mount, ro bool) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(context.Background())
 	return mnt.setReadOnlyLocked(ro)
 }
 
-// CheckBeginWrite increments the counter of in-progress write operations on
-// mnt. If mnt is mounted MS_RDONLY, CheckBeginWrite does nothing and returns
-// EROFS.
+// CheckBeginWrite takes a write reference on the mount and, when supported,
+// its superblock. It returns EROFS if either is readonly.
 //
 // If CheckBeginWrite succeeds, EndWrite must be called when the write
 // operation is finished.
 func (mnt *Mount) CheckBeginWrite() error {
+	fs := mnt.fs
+	trackWrites := fs.superblockOwner != nil
+	for {
+		writers := fs.superblockWriters.Load()
+		if writers < 0 {
+			return linuxerr.EROFS
+		}
+		if !trackWrites || fs.superblockWriters.CompareAndSwap(writers, writers+1) {
+			break
+		}
+	}
 	if mnt.writers.Add(1) < 0 {
 		mnt.writers.Add(-1)
+		if trackWrites {
+			fs.superblockWriters.Add(-1)
+		}
 		return linuxerr.EROFS
 	}
 	return nil
@@ -1826,6 +1880,9 @@ func (mnt *Mount) CheckBeginWrite() error {
 // call to CheckBeginWrite has finished.
 func (mnt *Mount) EndWrite() {
 	mnt.writers.Add(-1)
+	if fs := mnt.fs; fs.superblockOwner != nil {
+		fs.superblockWriters.Add(-1)
+	}
 }
 
 // checkWritable returns EROFS if mnt is read-only, and nil otherwise. Unlike
@@ -1857,14 +1914,14 @@ func (mnt *Mount) setReadOnlyLocked(ro bool) error {
 	return nil
 }
 
-// ReadOnly returns true if mount is readonly.
+// ReadOnly reports the mount-local readonly flag.
 func (mnt *Mount) ReadOnly() bool {
 	mnt.vfs.lockMounts()
 	defer mnt.vfs.unlockMounts(context.Background())
 	return mnt.writers.Load() < 0
 }
 
-// ReadOnlyLocked returns true if mount is readonly.
+// ReadOnlyLocked reports the mount-local readonly flag.
 //
 // Preconditions: VirtualFilesystem.mountMu must be locked.
 func (mnt *Mount) ReadOnlyLocked() bool {
@@ -1966,7 +2023,7 @@ func (vfs *VirtualFilesystem) GenerateProcMounts(ctx context.Context, taskRootDi
 			continue
 		}
 
-		mntOpts := mnt.Options()
+		mntOpts := mnt.effectiveOptions()
 		opts := "rw"
 		if mntOpts.ReadOnly {
 			opts = "ro"
@@ -2156,10 +2213,8 @@ func manglePath(p string) string {
 // superBlockOpts returns the super block options string for the mount at
 // the given path.
 func superBlockOpts(mountPath string, mnt *Mount) string {
-	// Compose super block options by combining global mount flags with
-	// FS-specific mount options.
 	opts := "rw"
-	if mnt.ReadOnly() {
+	if mnt.fs.SuperblockReadOnly() || (mnt.fs.superblockOwner == nil && mnt.ReadOnly()) {
 		opts = "ro"
 	}
 

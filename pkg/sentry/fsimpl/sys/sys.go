@@ -130,6 +130,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if k.CgroupRegistry() != nil {
 		fsDirChildren["cgroup"] = fs.newCgroupDir(ctx, creds, defaultSysDirMode, nil)
 	}
+	// /sys/fs/bpf is the conventional mountpoint for bpffs; it is an
+	// ordinary empty directory until userspace mounts bpffs on it.
+	fsDirChildren["bpf"] = fs.newDir(ctx, creds, defaultSysDirMode, nil)
 
 	classSub := map[string]kernfs.Inode{ // /sys/class
 		"power_supply": fs.newDir(ctx, creds, defaultSysDirMode, nil),

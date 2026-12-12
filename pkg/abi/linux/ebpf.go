@@ -210,6 +210,7 @@ type BPFAttr interface {
 func (a *BPFAttrProgLoad) implementsBPFAttr()   {}
 func (a *BPFAttrProgQuery) implementsBPFAttr()  {}
 func (a *BPFAttrProgAttach) implementsBPFAttr() {}
+func (a *BPFAttrObj) implementsBPFAttr()        {}
 
 // BPFAttrProgLoad contains parameters for a BPF_PROG_LOAD command.
 //
@@ -284,11 +285,40 @@ type BPFAttrProgAttach struct {
 	ExpectedRevision uint64
 }
 
-// BPF_ATTR_SIZE is the size of union bpf_attr, which is the largest of
-// the sub-command attribute structures.
+// BPFAttrObj contains parameters for BPF_OBJ_PIN and BPF_OBJ_GET.
+//
+// +marshal
+type BPFAttrObj struct {
+	_ structs.HostLayout
+
+	// Pathname points to the NUL-terminated pin path.
+	Pathname uint64
+	// BPFFD identifies the object to pin.
+	BPFFD uint32
+	// FileFlags specifies access and path resolution flags.
+	FileFlags uint32
+	// PathFD is the directory descriptor used with BPF_F_PATH_FD.
+	PathFD int32 `marshal:"unaligned"`
+}
+
+// BPF_ATTR_SIZE is the size of union bpf_attr, determined by its largest member.
 //
 // BPF_ATTR_SIZE is immutable.
-var BPF_ATTR_SIZE = max((*BPFAttrProgLoad)(nil).SizeBytes(), (*BPFAttrProgQuery)(nil).SizeBytes(), (*BPFAttrProgAttach)(nil).SizeBytes())
+var BPF_ATTR_SIZE = max(
+	(*BPFAttrProgLoad)(nil).SizeBytes(),
+	(*BPFAttrProgQuery)(nil).SizeBytes(),
+	(*BPFAttrProgAttach)(nil).SizeBytes(),
+	(*BPFAttrObj)(nil).SizeBytes(),
+)
+
+const (
+	// BPF_F_RDONLY requests read-only access to a pinned object.
+	BPF_F_RDONLY = 1 << 3
+	// BPF_F_WRONLY requests write-only access to a pinned object.
+	BPF_F_WRONLY = 1 << 4
+	// BPF_F_PATH_FD resolves relative pin paths from PathFD.
+	BPF_F_PATH_FD = 1 << 14
+)
 
 // eBPF-related flags
 const (

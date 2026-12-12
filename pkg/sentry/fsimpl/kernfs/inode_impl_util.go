@@ -685,8 +685,25 @@ func (o *OrderedChildren) RmDir(ctx context.Context, name string, child Inode) e
 // implementation must use OrderedChildren for all directory implementations
 // that will support Rename.
 //
-// Postcondition: reference on any replaced dentry transferred to caller.
+// Rename does not overwrite an existing entry.
 func (o *OrderedChildren) Rename(ctx context.Context, oldname, newname string, child, dstDir Inode) error {
+	return o.RenameReplacing(oldname, newname, child, dstDir, nil)
+}
+
+// RenameReplacing renames child from o to dstDir, optionally replacing an
+// existing destination entry.
+//
+// Precondition: RenameReplacing may only be called across two directory
+// inodes with identical implementations of Rename. Practically, this means
+// filesystems that implement Rename by embedding OrderedChildren for any
+// directory implementation must use OrderedChildren for all directory
+// implementations that will support Rename.
+//
+// If replaced is non-nil, it must identify the existing destination entry
+// to be replaced. If replaced is nil, the destination must be absent.
+//
+// The caller serializes filesystem mutations and manages inode link counts.
+func (o *OrderedChildren) RenameReplacing(oldname, newname string, child, dstDir, replaced Inode) error {
 	if !o.writable {
 		return linuxerr.EPERM
 	}
@@ -706,28 +723,40 @@ func (o *OrderedChildren) Rename(ctx context.Context, oldname, newname string, c
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if dst == o {
-		return o.renameLocked(oldname, newname, child, o)
+		return o.renameLocked(oldname, newname, child, o, replaced)
 	}
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
-	return o.renameLocked(oldname, newname, child, dst)
+	return o.renameLocked(oldname, newname, child, dst, replaced)
 }
 
 // +checklocks:o.mu
 // +checklocks:dst.mu
-func (o *OrderedChildren) renameLocked(oldname, newname string, child Inode, dst *OrderedChildren) error {
+func (o *OrderedChildren) renameLocked(oldname, newname string, child Inode, dst *OrderedChildren, replaced Inode) error {
 	// Ensure target inode exists in src.
 	if err := o.checkExistingLocked(oldname, child); err != nil {
 		return err
 	}
 
-	// Ensure no name collision in dst.
-	if _, ok := dst.set[newname]; ok {
-		return linuxerr.EEXIST
+	// Ensure no name collision in dst, unless replaced identifies the
+	// existing destination entry. Do not mutate any slots before all
+	// checks have passed.
+	if s := dst.set[newname]; s != nil {
+		if replaced == nil || s.inode != replaced {
+			return linuxerr.EEXIST
+		}
+		if s.static {
+			return linuxerr.EPERM
+		}
+	} else if replaced != nil {
+		return linuxerr.ENOENT
 	}
 
 	// Remove from src.
 	o.removeLocked(oldname)
+	if replaced != nil {
+		dst.removeLocked(newname)
+	}
 
 	// Add to dst.
 	s := &slot{
@@ -863,6 +892,20 @@ type InodeNoStatFS struct{}
 // StatFS implements Inode.StatFS.
 func (*InodeNoStatFS) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, error) {
 	return linux.Statfs{}, linuxerr.ENOSYS
+}
+
+// InodeLinkCountedWatches gates watch deletion at detach of an unlinked
+// dentry: the inode must maintain its Links count, and any unlinked dentry
+// detaching after the link count reaches zero may trigger watch deletion.
+//
+// +stateify savable
+type InodeLinkCountedWatches struct{}
+
+func (InodeLinkCountedWatches) linkCountedWatches() {}
+
+type inodeLinkCountedWatches interface {
+	linkCountedWatches()
+	Links() uint32
 }
 
 // InodeWatches partially implements Inode.

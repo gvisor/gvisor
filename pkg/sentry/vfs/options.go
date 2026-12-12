@@ -110,6 +110,9 @@ type MountOptions struct {
 	// ReadOnly is equivalent to MS_RDONLY.
 	ReadOnly bool
 
+	// RemountFlags holds the original mount(2) flags for an MS_REMOUNT request.
+	RemountFlags uint64 `state:"nosave"`
+
 	// GetFilesystemOptions contains options to FilesystemType.GetFilesystem().
 	GetFilesystemOptions GetFilesystemOptions
 
