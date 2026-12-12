@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/lock"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
@@ -985,6 +986,56 @@ func TestShmLimitNumericPrefixes(t *testing.T) {
 		if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
 			t.Errorf("PWrite(%q) = (%d, %v), want (0, EINVAL)", input, n, err)
 		}
+	}
+}
+
+func TestShmLimitLookupPreservesMountAndLocks(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ns := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ns.SetInode(k.GetNamespaceInode(s.Ctx, ns).(*nsfs.Inode))
+	defer ns.DecRef(s.Ctx)
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	other := args.NewContext(k)
+	const limit = "/proc/sys/kernel/shmall"
+	const pinned = "/pinned"
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, s.PathOpAtRoot(pinned), &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	bindArgs := args
+	bindArgs.IPCNamespace = kernel.IPCNamespaceFromContext(s.Ctx)
+	defer bindArgs.IPCNamespace.DecRef(s.Ctx)
+	if err := s.VFS.BindAt(bindArgs.NewContext(k), s.Creds, s.PathOpAtRoot(limit), s.PathOpAtRoot(pinned), false); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(pinned), &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	if err := fd.LockBSD(s.Ctx, 0, lock.WriteLock, false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.VFS.OpenAt(other, s.Creds, s.PathOpAtRoot(limit), &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.DecRef(other)
+	if err := b.LockBSD(other, 0, lock.WriteLock, false); err != nil {
+		t.Fatalf("lock in independent IPC namespace: %v", err)
+	}
+	if fd.Dentry().IsDead() {
+		t.Error("lookup in another IPC namespace invalidated the bind source")
+	}
+	a, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(limit), &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.DecRef(s.Ctx)
+	if err := a.LockBSD(s.Ctx, 0, lock.WriteLock, false); err != linuxerr.ErrWouldBlock {
+		t.Errorf("lock through original path: got %v, want EWOULDBLOCK", err)
 	}
 }
 

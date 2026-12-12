@@ -95,6 +95,10 @@ func (fs *Filesystem) stepExistingLocked(ctx context.Context, rp *vfs.ResolvingP
 	return next, false, nil
 }
 
+type scopedDirectory interface {
+	ChildScope(context.Context, string) uint64
+}
+
 // revalidateChildLocked is called to look up the child of parent named name,
 // while verifying that any cached lookups are still correct.
 //
@@ -105,20 +109,24 @@ func (fs *Filesystem) stepExistingLocked(ctx context.Context, rp *vfs.ResolvingP
 //
 // Postconditions: Caller must call fs.processDeferredDecRefs*.
 func (fs *Filesystem) revalidateChildLocked(ctx context.Context, vfsObj *vfs.VirtualFilesystem, parent *Dentry, name string) (*Dentry, error) {
+	key := childKey{name: name}
+	if dir, ok := parent.inode.(scopedDirectory); ok {
+		key.scope = dir.ChildScope(ctx, name)
+	}
 	parent.dirMu.Lock()
 	defer parent.dirMu.Unlock() // may be temporarily unlocked and re-locked below
-	child := parent.children[name]
+	child := parent.children[key]
 	for child != nil {
 		// Cached dentry exists, revalidate.
 		if child.inode.Valid(ctx, parent, name) {
 			break
 		}
-		delete(parent.children, name)
+		delete(parent.children, key)
 		parent.dirMu.Unlock()
 		fs.invalidateRemovedChildLocked(ctx, vfsObj, child)
 		parent.dirMu.Lock()
 		// Check for concurrent insertion of a new cached dentry.
-		child = parent.children[name]
+		child = parent.children[key]
 	}
 	if child == nil {
 		// Dentry isn't cached; it either doesn't exist or failed revalidation.
@@ -127,7 +135,7 @@ func (fs *Filesystem) revalidateChildLocked(ctx context.Context, vfsObj *vfs.Vir
 		if err != nil {
 			return nil, err
 		}
-		var newChild Dentry
+		newChild := Dentry{scope: key.scope}
 		newChild.Init(fs, childInode) // childInode's ref is transferred to newChild.
 		parent.insertChildLocked(name, &newChild)
 		child = &newChild
@@ -287,7 +295,7 @@ func checkCreateOrFindExistingLocked(ctx context.Context, creds *auth.Credential
 		if !linuxerr.Equals(linuxerr.ENOENT, err) {
 			return nil, err
 		}
-	} else if child := parent.children[name]; child != nil {
+	} else if child := parent.children[childKey{name: name}]; child != nil {
 		return child, nil
 	}
 	if parent.VFSDentry().IsDead() {
@@ -1085,17 +1093,18 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 	virtfs.RenameBegin(&handle)
-	delete(srcDir.children, oldName)
+	delete(srcDir.children, childKey{name: oldName, scope: src.scope})
 	if srcDir != dstDir {
 		fs.deferDecRef(srcDir) // child (src) drops ref on old parent.
 		dstDir.IncRef()        // child (src) takes a ref on the new parent.
 	}
 	genericSetParentAndName(fs, src, dstDir, newName)
 	if dstDir.children == nil {
-		dstDir.children = make(map[string]*Dentry)
+		dstDir.children = make(map[childKey]*Dentry)
 	}
-	replaced := dstDir.children[newName]
-	dstDir.children[newName] = src
+	key := childKey{name: newName, scope: src.scope}
+	replaced := dstDir.children[key]
+	dstDir.children[key] = src
 	var replaceVFSD *vfs.Dentry
 	if replaced != nil {
 		// deferDecRef so that fs.mu and dstDir.mu are unlocked by then.
@@ -1160,7 +1169,7 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		virtfs.AbortDeleteDentry(vfsd)
 		return err
 	}
-	delete(parent.children, name)
+	delete(parent.children, childKey{name: name, scope: child.scope})
 	// Linux sends the parent's IN_DELETE|IN_ISDIR at rmdir() time, but
 	// defers the child's IN_DELETE_SELF/IN_IGNORED until the last ref is
 	// dropped. A removed kernfs dentry keeps one tree ref until we drop it
@@ -1342,7 +1351,7 @@ func (fs *Filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		virtfs.AbortDeleteDentry(vfsd)
 		return err
 	}
-	delete(parentDentry.children, name)
+	delete(parentDentry.children, childKey{name: name, scope: d.scope})
 	vfs.InotifyRemoveChild(ctx, d.inode.Watches(), parentDentry.inode.Watches(), name)
 	// Defer decref so that fs.mu and parentDentry.dirMu are unlocked by then.
 	fs.deferDecRef(d)
@@ -1532,7 +1541,7 @@ func (fs *Filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
 	parent := d.Impl().(*Dentry)
 	parent.dirMu.Lock()
 	defer parent.dirMu.Unlock()
-	child := parent.children[name]
+	child := parent.children[childKey{name: name}]
 	if child == nil || !child.TryIncRef() {
 		return nil
 	}

@@ -119,6 +119,28 @@ func (d *lazySysDir) populate(ctx context.Context) {
 	d.populated.Store(true)
 }
 
+// ChildScope returns the ID of the IPC namespace of ctx if name is a shared
+// memory limit, and 0 otherwise. Each IPC namespace thus caches its own
+// dentries for the shared memory limits, as in Linux's
+// fs/proc/proc_sysctl.c:proc_sys_compare().
+func (d *lazySysDir) ChildScope(ctx context.Context, name string) uint64 {
+	d.populate(ctx)
+	inode, err := d.StaticDirectory.Lookup(ctx, name)
+	if err != nil {
+		return 0
+	}
+	defer inode.DecRef(ctx)
+	if _, ok := inode.(*shmLimitEntry); !ok {
+		return 0
+	}
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return 0
+	}
+	defer ns.DecRef(ctx)
+	return ns.GetInode().Ino()
+}
+
 // Lookup implements kernfs.Inode.Lookup.
 func (d *lazySysDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
 	d.populate(ctx)
@@ -396,15 +418,6 @@ func ipcRootKUID(userNS *auth.UserNamespace) auth.KUID {
 		return uid
 	}
 	return auth.RootKUID
-}
-
-func (f *shmLimitFile) Valid(ctx context.Context, _ *kernfs.Dentry, _ string) bool {
-	ns := kernel.IPCNamespaceFromContext(ctx)
-	if ns == nil {
-		return false
-	}
-	defer ns.DecRef(ctx)
-	return ns == f.ns
 }
 
 func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
