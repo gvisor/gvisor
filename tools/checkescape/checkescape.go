@@ -633,7 +633,7 @@ type compiledCode struct {
 	functions []compiledFunction
 }
 
-var ErrObjdumpStart = errors.New("unable to start objdump")
+var ErrObjdump = errors.New("objdump failed")
 
 // loadObjdump reads the objdump output.
 //
@@ -712,7 +712,7 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 	var bufErr bytes.Buffer
 	cmd.Stderr = &bufErr
 	if startErr := cmd.Start(); startErr != nil {
-		return nil, fmt.Errorf("%w: %w", ErrObjdumpStart, startErr)
+		return nil, fmt.Errorf("%w: %w", ErrObjdump, startErr)
 	}
 
 	// Retain call identity and source ownership for effect classification.
@@ -1014,7 +1014,7 @@ func isDirectInterfaceValue(typ types.Type) bool {
 // run performs the analysis.
 func run(pass *analysis.Pass, binary io.Reader) (any, error) {
 	calls, callsErr := loadObjdump(binary)
-	if flags.Objdump != "" && errors.Is(callsErr, ErrObjdumpStart) {
+	if flags.Objdump != "" && errors.Is(callsErr, ErrObjdump) {
 		return nil, callsErr
 	}
 	allEscapes := make(map[string][]Escapes)
@@ -1267,6 +1267,22 @@ func run(pass *analysis.Pass, binary io.Reader) (any, error) {
 		}
 		bodyCalls[fn] = found
 		return found
+	}
+	if flags.Objdump != "" && callsErr == nil {
+		var hasBody, hasCode bool
+		for _, fn := range state.SrcFuncs {
+			if len(fn.Blocks) == 0 || fn.Name() == "_" || isGeneric(fn) {
+				continue
+			}
+			hasBody = true
+			if _, ok := calls.lines[linePosition(fn, nil).Simplified()]; ok || functionCalls(fn) != nil {
+				hasCode = true
+				break
+			}
+		}
+		if hasBody && !hasCode {
+			return nil, fmt.Errorf("%w: %q produced no usable disassembly for %q", ErrObjdump, flags.Objdump, pass.Pkg.Path())
+		}
 	}
 	type callEvidence struct {
 		detail   string

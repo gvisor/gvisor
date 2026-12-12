@@ -133,15 +133,24 @@ func TestDeclaredFactsErrors(t *testing.T) {
 	}
 }
 
-func TestObjdumpStartFailure(t *testing.T) {
+func TestMain(m *testing.M) {
+	if output, ok := os.LookupEnv("NOGO_TEST_OBJDUMP_OUTPUT"); ok {
+		fmt.Print(output)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
+	t.Helper()
 	oldGo, oldObjdump, oldArchives := flags.Go, flags.Objdump, flags.ArchiveMap
 	t.Cleanup(func() {
 		flags.Go, flags.Objdump, flags.ArchiveMap = oldGo, oldObjdump, oldArchives
 	})
 	t.Setenv("GOROOT", "")
+	t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", output)
 	dir := t.TempDir()
-	src := filepath.Join(dir, "leaf.go")
-	const source = "package p\n// +mustescape:local,stack\nfunc F() int { return 1 }\n"
+	src := filepath.Join(dir, "input.go")
 	if err := os.WriteFile(src, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -151,12 +160,52 @@ func TestObjdumpStartFailure(t *testing.T) {
 	}
 	flags.ArchiveMap = flags.StringMap{"p": binary}
 	flags.Go = filepath.Join(dir, "missing-go")
-	flags.Objdump = filepath.Join(dir, "missing-objdump")
+	flags.Objdump = binary
 	i := &importer{
 		fset:      token.NewFileSet(),
 		analyzers: make(map[*analysis.Analyzer]analyzer),
 	}
 	register(i.analyzers, checkescape.Analyzer)
+	return i, src
+}
+
+func TestObjdumpOutput(t *testing.T) {
+	const heap = "package p\nfunc Heap() *int { var n int; return &n }\n"
+	for _, tc := range []struct {
+		name    string
+		source  string
+		output  string
+		wantErr bool
+	}{
+		{"empty", heap, "", true},
+		{"header_only", heap, "TEXT p.Heap(SB) input.go\n", true},
+		{"unrelated", heap, "TEXT p.Other(SB) other.go\n  other.go:2 0x10 c3 RET\n", true},
+		{"call_free", "package p\n// +checkescape:all\nfunc Leaf() {}\n", "TEXT p.Leaf(SB) input.go\n  input.go:3 0x10 c3 RET\n", false},
+		{"declaration", "package p\nfunc External()\n", "", false},
+		{"generic", "package p\nfunc Heap[T any]() *T { return new(T) }\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i, src := newObjdumpTest(t, tc.source, tc.output)
+			pkg, findings, fs, err := i.checkPackage("p", []string{src})
+			if !tc.wantErr {
+				if err != nil || len(findings) != 0 {
+					t.Fatalf("checkPackage() error = %v, findings = %v", err, findings)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), flags.Objdump) || !strings.Contains(err.Error(), "no usable disassembly") {
+				t.Fatalf("checkPackage() error = %v, want unusable output from %q (findings: %v)", err, flags.Objdump, findings)
+			}
+			if fs.ImportFact(pkg.Scope().Lookup("Heap"), new(checkescape.Escapes)) {
+				t.Error("checkPackage published escape facts for Heap without disassembly")
+			}
+		})
+	}
+}
+
+func TestObjdumpStartFailure(t *testing.T) {
+	i, src := newObjdumpTest(t, "package p\n// +mustescape:local,stack\nfunc F() int { return 1 }\n", "")
+	flags.Objdump = filepath.Join(t.TempDir(), "missing-objdump")
 	_, findings, _, err := i.checkPackage("p", []string{src})
 	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), flags.Objdump) {
 		t.Fatalf("checkPackage() error = %v, want launch failure for %q (findings: %v)", err, flags.Objdump, findings)

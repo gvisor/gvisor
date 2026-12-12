@@ -754,7 +754,7 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 		// this as a finding that can be suppressed. Some analyzers
 		// will fail on some packages.
 		if err := errs[a]; err != nil {
-			if errors.Is(err, checkescape.ErrObjdumpStart) {
+			if errors.Is(err, checkescape.ErrObjdump) {
 				return astPackage, findings, astFacts, err
 			}
 			filename := ""
