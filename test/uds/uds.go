@@ -171,6 +171,51 @@ func createNonListeningSocket(path string, protocol int) (cleanup func(), err er
 	return cleanup, nil
 }
 
+// createFullListener creates a listening socket whose accept queue is full.
+// It never accepts, so a non-blocking connect to it fails with EAGAIN.
+//
+// Only relevant for stream, seqpacket sockets.
+func createFullListener(path string, protocol int) (func(), error) {
+	fd, err := unix.Socket(unix.AF_UNIX, protocol, 0)
+	if err != nil {
+		return nil, fmt.Errorf("error creating full(%d) socket: %w", protocol, err)
+	}
+	fds := []int{fd}
+	cu := cleanup.Make(func() { closeAll(protocol, fds) })
+	defer cu.Clean()
+
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: path}); err != nil {
+		return nil, fmt.Errorf("error binding full(%d) socket: %w", protocol, err)
+	}
+	if err := unix.Listen(fd, 0); err != nil {
+		return nil, fmt.Errorf("error listening full(%d) socket: %w", protocol, err)
+	}
+	for {
+		client, err := unix.Socket(unix.AF_UNIX, protocol|unix.SOCK_NONBLOCK, 0)
+		if err != nil {
+			return nil, fmt.Errorf("error creating full(%d) client socket: %w", protocol, err)
+		}
+		err = unix.Connect(client, &unix.SockaddrUnix{Name: path})
+		if err == unix.EAGAIN {
+			_ = unix.Close(client)
+			break
+		}
+		fds = append(fds, client)
+		if err != nil {
+			return nil, fmt.Errorf("error filling full(%d) socket: %w", protocol, err)
+		}
+	}
+	return cu.Release(), nil
+}
+
+func closeAll(protocol int, fds []int) {
+	for _, fd := range fds {
+		if err := unix.Close(fd); err != nil {
+			log.Warningf("Failed to close socket(%d): %v", protocol, err)
+		}
+	}
+}
+
 // createNullSocket creates a socket that reads anything received.
 //
 // Only works for dgram sockets.
@@ -357,8 +402,10 @@ func createSocketTree(baseDir string, specs []socketCreatorSpec) (string, func()
 //   - /stream/echo
 //   - /stream/echo-group
 //   - /stream/nonlistening
+//   - /stream/full
 //   - /seqpacket/echo
 //   - /seqpacket/nonlistening
+//   - /seqpacket/full
 //   - /dgram/null
 func CreateBoundUDSTree(baseDir string) (string, func(), error) {
 	return createSocketTree(baseDir, []socketCreatorSpec{
@@ -369,6 +416,7 @@ func CreateBoundUDSTree(baseDir string) (string, func(), error) {
 				"echo":         createEchoServer,
 				"echo-group":   createGroupEchoServer,
 				"nonlistening": createNonListeningSocket,
+				"full":         createFullListener,
 			},
 		},
 		{
@@ -377,6 +425,7 @@ func CreateBoundUDSTree(baseDir string) (string, func(), error) {
 			sockets: map[string]socketCreator{
 				"echo":         createEchoServer,
 				"nonlistening": createNonListeningSocket,
+				"full":         createFullListener,
 			},
 		},
 		{

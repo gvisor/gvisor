@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <grp.h>
 #include <linux/capability.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -105,7 +106,8 @@ TEST_P(GoferStreamSeqpacketTest, Echo) {
   ASSERT_EQ(0, memcmp(send_buffer, recv_buffer, sizeof(send_buffer)));
 }
 
-// It is not possible to connect to a bound but non-listening socket.
+// It is not possible to connect to a bound but non-listening socket, with or
+// without SOCK_NONBLOCK.
 TEST_P(GoferStreamSeqpacketTest, NonListening) {
   std::string env;
   ProtocolSocket proto;
@@ -115,10 +117,36 @@ TEST_P(GoferStreamSeqpacketTest, NonListening) {
   ASSERT_NE(val, nullptr);
   std::string root(val);
 
-  FileDescriptor sock =
-      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_UNIX, proto.protocol, 0));
-
   std::string socket_path = JoinPath(root, proto.name, "nonlistening");
+
+  struct sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, socket_path.c_str(), socket_path.length());
+
+  for (int flags : {0, static_cast<int>(SOCK_NONBLOCK)}) {
+    FileDescriptor sock =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_UNIX, proto.protocol | flags, 0));
+    ASSERT_THAT(connect(sock.get(), reinterpret_cast<struct sockaddr*>(&addr),
+                        sizeof(addr)),
+                SyscallFailsWithErrno(ECONNREFUSED));
+  }
+}
+
+// A non-blocking connect to a socket whose accept queue is full fails at once,
+// and the socket can then connect to another socket.
+TEST_P(GoferStreamSeqpacketTest, NonBlockingFullBacklog) {
+  std::string env;
+  ProtocolSocket proto;
+  std::tie(env, proto) = GetParam();
+
+  char* val = getenv(env.c_str());
+  ASSERT_NE(val, nullptr);
+  std::string root(val);
+
+  FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(AF_UNIX, proto.protocol | SOCK_NONBLOCK, 0));
+
+  std::string socket_path = JoinPath(root, proto.name, "full");
 
   struct sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;
@@ -126,7 +154,59 @@ TEST_P(GoferStreamSeqpacketTest, NonListening) {
 
   ASSERT_THAT(connect(sock.get(), reinterpret_cast<struct sockaddr*>(&addr),
                       sizeof(addr)),
-              SyscallFailsWithErrno(ECONNREFUSED));
+              SyscallFailsWithErrno(EAGAIN));
+
+  std::string echo_path = JoinPath(root, proto.name, "echo");
+  struct sockaddr_un echo_addr = {};
+  echo_addr.sun_family = AF_UNIX;
+  memcpy(echo_addr.sun_path, echo_path.c_str(), echo_path.length());
+
+  ASSERT_THAT(
+      connect(sock.get(), reinterpret_cast<struct sockaddr*>(&echo_addr),
+              sizeof(echo_addr)),
+      SyscallSucceeds());
+}
+
+// A non-blocking connect to a listening socket succeeds at once, and the
+// connection works.
+TEST_P(GoferStreamSeqpacketTest, NonBlockingEcho) {
+  std::string env;
+  ProtocolSocket proto;
+  std::tie(env, proto) = GetParam();
+
+  char* val = getenv(env.c_str());
+  ASSERT_NE(val, nullptr);
+  std::string root(val);
+
+  FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(AF_UNIX, proto.protocol | SOCK_NONBLOCK, 0));
+
+  std::string socket_path = JoinPath(root, proto.name, "echo");
+
+  struct sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, socket_path.c_str(), socket_path.length());
+
+  ASSERT_THAT(connect(sock.get(), reinterpret_cast<struct sockaddr*>(&addr),
+                      sizeof(addr)),
+              SyscallSucceeds());
+
+  constexpr int kBufferSize = 64;
+  char send_buffer[kBufferSize];
+  memset(send_buffer, 'a', sizeof(send_buffer));
+
+  ASSERT_THAT(WriteFd(sock.get(), send_buffer, sizeof(send_buffer)),
+              SyscallSucceedsWithValue(sizeof(send_buffer)));
+
+  struct pollfd pfd = {.fd = sock.get(), .events = POLLIN};
+  constexpr int kPollTimeoutMs = 10000;
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kPollTimeoutMs),
+              SyscallSucceedsWithValue(1));
+
+  char recv_buffer[kBufferSize];
+  ASSERT_THAT(ReadFd(sock.get(), recv_buffer, sizeof(recv_buffer)),
+              SyscallSucceedsWithValue(sizeof(recv_buffer)));
+  ASSERT_EQ(0, memcmp(send_buffer, recv_buffer, sizeof(send_buffer)));
 }
 
 INSTANTIATE_TEST_SUITE_P(
