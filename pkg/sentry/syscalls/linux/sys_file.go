@@ -301,7 +301,11 @@ func accessAt(t *kernel.Task, dirfd int32, pathAddr hostarch.Addr, mode uint32, 
 		}
 	}
 
-	return t.Kernel().VFS().AccessAt(t, creds, vfs.AccessTypes(mode), &tpop.pop)
+	// Bind the adjusted credentials to ptrace access checks performed
+	// during resolution (e.g. for /proc magic links), so that plain
+	// access(2)/faccessat(2) checks apply the real IDs as Linux does,
+	// without affecting ordinary opens.
+	return t.Kernel().VFS().AccessAt(kernel.ContextWithCanTraceCreds(t, creds), creds, vfs.AccessTypes(mode), &tpop.pop)
 }
 
 // Ioctl implements Linux syscall ioctl(2).

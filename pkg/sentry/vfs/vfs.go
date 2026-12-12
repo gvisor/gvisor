@@ -284,7 +284,6 @@ func (vfs *VirtualFilesystem) AccessAt(ctx context.Context, creds *auth.Credenti
 		// This method does not support scoped path resolution.
 		return linuxerr.EINVAL
 	}
-
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {
