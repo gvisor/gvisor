@@ -820,16 +820,19 @@ func TestWildcardBoundUDPSourceAfterRestore(t *testing.T) {
 			if got, err := conn.GetLocalAddress(); err != nil || got != local {
 				t.Fatalf("restored local address = (%+v, %v), want %+v", got, err, local)
 			}
-			if _, err := conn.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
-				t.Fatalf("Write: %v", err)
-			}
-			pkt := link.Read()
-			if pkt == nil {
-				t.Fatal("no datagram after restore")
-			}
-			defer pkt.DecRef()
-			if got := pkt.Network().SourceAddress(); got != local.Addr {
-				t.Fatalf("source = %s, want %s", got, local.Addr)
+			for _, to := range []*tcpip.FullAddress{nil, &dst} {
+				if _, err := conn.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: to}); err != nil {
+					t.Fatalf("Write(To: %v): %v", to, err)
+				}
+				pkt := link.Read()
+				if pkt == nil {
+					t.Fatalf("no datagram after restore for To: %v", to)
+				}
+				got := pkt.Network().SourceAddress()
+				pkt.DecRef()
+				if got != local.Addr {
+					t.Fatalf("Write(To: %v) source = %s, want %s", to, got, local.Addr)
+				}
 			}
 			if err := conn.Disconnect(); err != nil {
 				t.Fatalf("Disconnect: %v", err)
