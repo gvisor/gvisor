@@ -35,7 +35,7 @@ type bridgePort struct {
 func (p *bridgePort) beginWrite() bool {
 	p.bridge.mu.RLock()
 	defer p.bridge.mu.RUnlock()
-	return p.bridge.ports[p.nic.id] == p && p.nic.bridgeWrites.Enter()
+	return p.bridge.ports[p.nic.id] == p && p.nic.BeginPacketWrite()
 }
 
 // BridgeFDBKey is the MAC address of a device which a bridge port is associated with.
@@ -115,7 +115,7 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 		})
 		dst.writeRawPacket(newPkt)
 		newPkt.DecRef()
-		dst.bridgeWrites.Leave()
+		dst.EndPacketWrite()
 	}
 	if updateFDB {
 		bridge.mu.Lock()
@@ -214,7 +214,7 @@ func (b *BridgeEndpoint) WritePackets(pkts PacketBufferList) (int, tcpip.Error) 
 			newPkt.NetworkProtocolNumber = pkt.NetworkProtocolNumber
 			dst.writePacket(newPkt)
 			newPkt.DecRef()
-			dst.bridgeWrites.Leave()
+			dst.EndPacketWrite()
 		}
 	}
 

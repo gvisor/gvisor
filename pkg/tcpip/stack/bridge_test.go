@@ -498,6 +498,50 @@ func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto 
 	c.ch1.InjectInbound(proto, pkt)
 }
 
+type removePortOnWrite struct {
+	c        *dispatchTestContext
+	err      tcpip.Error
+	attached bool
+}
+
+func (r *removePortOnWrite) WriteNotify() {
+	r.err = r.c.s.RemoveNIC(dispatchPort2ID)
+	r.attached = r.c.ch2.IsAttached()
+}
+
+func TestBridgeRemoveDestinationFromWriteNotify(t *testing.T) {
+	for _, name := range []string{"local output", "forwarded"} {
+		t.Run(name, func(t *testing.T) {
+			c := newDispatchTestContext(t, true)
+			remove := &removePortOnWrite{c: c}
+			c.ch2.AddNotify(remove)
+			done := make(chan tcpip.Error, 1)
+			go func() {
+				if name == "local output" {
+					done <- c.s.WritePacketToRemote(dispatchBridgeID, dispatchRemoteAddr, header.IPv4ProtocolNumber, buffer.Buffer{})
+					return
+				}
+				c.injectFromPort1(dispatchSrcAddr, dispatchRemoteAddr, header.IPv4ProtocolNumber, nil)
+				done <- nil
+			}()
+			select {
+			case err := <-done:
+				if err != nil || remove.err != nil {
+					t.Fatalf("write: %v, RemoveNIC: %v", err, remove.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("RemoveNIC waited for its own WriteNotify callback")
+			}
+			if !remove.attached || c.ch2.IsAttached() {
+				t.Fatalf("destination attached during callback=%t, after write=%t; want true, false", remove.attached, c.ch2.IsAttached())
+			}
+			if _, err := c.s.GetNICByID(dispatchPort2ID); err == nil {
+				t.Fatal("removed bridge port is still registered")
+			}
+		})
+	}
+}
+
 type bridgeWriteGate struct {
 	entered chan struct{}
 	release chan struct{}
