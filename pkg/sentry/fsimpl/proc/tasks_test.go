@@ -471,6 +471,33 @@ func TestDmesgRestrictIntegerVector(t *testing.T) {
 	}
 }
 
+func TestProcKmsgWritableOpen(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	path := s.PathOpAtRoot("/proc/kmsg")
+	opts := &vfs.OpenOptions{Flags: linux.O_RDWR}
+	withoutOverride := s.Creds.Fork()
+	withoutOverride.EffectiveCaps &^= auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	if fd, err := s.VFS.OpenAt(s.Ctx, withoutOverride, path, opts); err == nil {
+		fd.DecRef(s.Ctx)
+		t.Fatal("opened mode 0400 for write without DAC override")
+	} else if !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Fatalf("open without DAC override: got %v, want EACCES", err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, path, opts)
+	if err != nil {
+		t.Fatalf("open with DAC override: %v", err)
+	}
+	defer fd.DecRef(s.Ctx)
+	buf := usermem.BytesIOSequence([]byte("message"))
+	if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EIO, err) {
+		t.Errorf("write = %d, %v, want EIO", n, err)
+	}
+	if n, err := fd.PWrite(s.Ctx, buf, 37, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EIO, err) {
+		t.Errorf("pwrite = %d, %v, want EIO", n, err)
+	}
+}
+
 func TestProcKmsgConsumesSyslog(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
