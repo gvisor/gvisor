@@ -23,10 +23,12 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 type networkDispatcher func(tcpip.NetworkProtocolNumber, *stack.PacketBuffer)
@@ -210,6 +212,38 @@ func TestTransmitStatsOnShortReadsAndFullQueue(t *testing.T) {
 	}
 	if got := s.NICInfo()[1]; got.TxPackets != 1 || got.TxBytes != size || got.TxDropped != 1 {
 		t.Errorf("TX after truncated read = %d packets/%d bytes/%d drops, want 1/%d/1", got.TxPackets, got.TxBytes, got.TxDropped, size)
+	}
+}
+
+// TestPartialPacketInfoFault checks that a short tun_pi copy cannot mask EFAULT.
+func TestPartialPacketInfoFault(t *testing.T) {
+	ctx := context.Background()
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	var d Device
+	if err := d.SetIff(ctx, s, "tun0", Flags{TUN: true}); err != nil {
+		t.Fatalf("SetIff: %v", err)
+	}
+	defer d.Release(ctx)
+	if err := s.WriteRawPacket(1, header.IPv4ProtocolNumber, buffer.MakeWithData([]byte{0x45, 1})); err != nil {
+		t.Fatalf("WriteRawPacket: %v", err)
+	}
+	var flags [2]byte
+	dst := usermem.IOSequence{
+		IO: &usermem.BytesIO{Bytes: flags[:]},
+		Addrs: hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{
+			{Start: 0, End: 2},
+			{Start: 4, End: 6},
+		}),
+	}
+	if n, err := d.ReadToWriter(dst.Writer(ctx), dst.NumBytes()); n != 0 || err != linuxerr.EFAULT {
+		t.Errorf("partial packet info read = (%d, %v), want (0, EFAULT)", n, err)
+	}
+	if got := binary.NativeEndian.Uint16(flags[:]); got != 1 {
+		t.Errorf("flags copied to the first iovec = %#x, want TUN_PKT_STRIP", got)
+	}
+	if got := s.NICInfo()[1]; got.TxPackets != 0 || got.TxBytes != 0 {
+		t.Errorf("TX after failed packet info copy = %d packets/%d bytes, want zero", got.TxPackets, got.TxBytes)
 	}
 }
 
