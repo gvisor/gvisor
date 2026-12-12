@@ -263,6 +263,40 @@ func TestBoundEchoIDReuseAddress(t *testing.T) {
 	}
 }
 
+func TestEchoIDCursorAcrossFamilies(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4, icmp.NewProtocol6},
+		SecureRNG:          zeroReader{},
+	})
+	t.Cleanup(s.Destroy)
+	v4 := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	if err := v4.Bind(tcpip.FullAddress{}); err != nil {
+		t.Fatal(err)
+	}
+	if addr, err := v4.GetLocalAddress(); err != nil || addr.Port != 1 {
+		t.Fatalf("first automatic bind: got %+v, %v, want ID 1", addr, err)
+	}
+	v4.Close()
+	explicit := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	if err := explicit.Bind(tcpip.FullAddress{Port: 42}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.ReserveICMPEchoID(s.SecureRNG(), 0, ports.Flags{}, func(uint16) tcpip.Error {
+		return &tcpip.ErrUnknownProtocol{}
+	})
+	if _, ok := err.(*tcpip.ErrUnknownProtocol); !ok {
+		t.Fatalf("failed automatic registration: got %v, want ErrUnknownProtocol", err)
+	}
+	v6 := newEchoEndpoint(t, s, ipv6.ProtocolNumber)
+	if err := v6.Bind(tcpip.FullAddress{}); err != nil {
+		t.Fatal(err)
+	}
+	if addr, err := v6.GetLocalAddress(); err != nil || addr.Port != 2 {
+		t.Fatalf("automatic bind after close and failed registration: got %+v, %v, want ID 2", addr, err)
+	}
+}
+
 func TestEchoIDAcrossFamiliesAfterRestore(t *testing.T) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
@@ -306,6 +340,14 @@ func TestEchoIDAcrossFamiliesAfterRestore(t *testing.T) {
 	v4.Abort()
 	if err := v6.Bind(tcpip.FullAddress{Port: 1}); err != nil {
 		t.Fatalf("binding released IPv4 echo ID from IPv6: %v", err)
+	}
+	v6.Close()
+	auto := newEchoEndpoint(t, restored, ipv4.ProtocolNumber)
+	if err := auto.Bind(tcpip.FullAddress{}); err != nil {
+		t.Fatal(err)
+	}
+	if addr, err := auto.GetLocalAddress(); err != nil || addr.Port != 3 {
+		t.Fatalf("automatic bind after restore: got %+v, %v, want ID 3", addr, err)
 	}
 }
 

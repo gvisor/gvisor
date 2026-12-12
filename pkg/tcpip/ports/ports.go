@@ -226,6 +226,9 @@ type PortManager struct {
 	// +checklocks:mu
 	echoIDs map[uint16]FlagCounter
 
+	// +checklocks:mu
+	nextEchoID uint16
+
 	ephemeralMu sync.RWMutex `state:"nosave"`
 
 	// +checklocks:ephemeralMu
@@ -289,7 +292,10 @@ func (pm *PortManager) ReserveICMPEchoID(rng rand.RNG, id uint16, flags Flags, r
 
 	if id == 0 {
 		ids := pm.echoIDs
-		offset := rng.Uint32() % math.MaxUint16
+		if pm.nextEchoID == 0 {
+			pm.nextEchoID = uint16(rng.Uint32()%math.MaxUint16) + 1
+		}
+		offset := uint32(pm.nextEchoID - 1)
 		var err tcpip.Error
 		id, err = pickEphemeralPort(offset, 1, math.MaxUint16, func(candidate uint16) (bool, tcpip.Error) {
 			if _, used := ids[candidate]; used {
@@ -304,6 +310,7 @@ func (pm *PortManager) ReserveICMPEchoID(rng rand.RNG, id uint16, flags Flags, r
 		if err != nil {
 			return 0, err
 		}
+		pm.nextEchoID = id%math.MaxUint16 + 1
 	} else {
 		if counter, used := pm.echoIDs[id]; used && counter.SharedFlags()&flags.Bits() == 0 {
 			return 0, &tcpip.ErrPortInUse{}
