@@ -245,6 +245,20 @@ func (r *ioRequest) waitForDispatch(ctx context.Context, changed chan struct{}, 
 	return nil
 }
 
+func (ic *ioController) ChargeIO(minor uint32, transfer kernel.BackingIOStats) {
+	s := ic.scheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.defaults == 0 && s.rules[minor] == 0 {
+		return
+	}
+	r := ioRequest{group: ic, minor: minor}
+	r.chargeLocked(transfer)
+	if d := s.devices[minor]; d != nil {
+		d.notify()
+	}
+}
+
 // +stateify savable
 type userCopyRead struct {
 	group *ioController
@@ -265,10 +279,7 @@ func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.B
 			if transfer.ReadBytes == 0 {
 				return
 			}
-			r := ioRequest{group: ic, minor: minor}
-			ic.scheduler.mu.Lock()
-			r.chargeLocked(transfer)
-			ic.scheduler.mu.Unlock()
+			ic.ChargeIO(minor, transfer)
 			if t := kernel.TaskFromContext(ctx); t != nil {
 				t.RegisterWork(&userCopyRead{group: ic, minor: minor})
 			}

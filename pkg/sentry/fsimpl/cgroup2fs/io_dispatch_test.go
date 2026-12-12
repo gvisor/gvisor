@@ -339,6 +339,40 @@ func (*ioInterrupt) BlockWithTimeout(_ chan struct{}, _ bool, delay time.Duratio
 	return delay, linuxerr.EINTR
 }
 
+func TestMaintenanceDebtSurvivesRestore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		s := &ioScheduler{}
+		parent := &ioController{scheduler: s}
+		group := &ioController{parent: parent, depth: 1, scheduler: s}
+		s.setPolicy(parent, 7, ioPolicy{limits: ioLimits{wbps: 1024}})
+		s.setPolicy(group, 7, ioPolicy{limits: ioLimits{wiops: 1}})
+		start := time.Now()
+		group.ChargeIO(7, kernel.BackingIOStats{WriteBytes: 2048, Writes: 1})
+		if time.Since(start) != 0 || s.devices[7] != nil {
+			t.Fatal("writeback waited or occupied a dispatch slot")
+		}
+		var saved bytes.Buffer
+		if _, err := state.Save(ctx, &saved, &group); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		var restored *ioController
+		if _, err := state.Load(ctx, &saved, &restored); err != nil {
+			t.Fatal(err)
+		}
+		start = time.Now()
+		release, err := restored.AcquireIO(ctx, 7, kernel.BackingWrite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release(ctx, kernel.BackingIOStats{})
+		if got := time.Since(start); got != 2*time.Second {
+			t.Fatalf("restored write delayed %v, want 2s", got)
+		}
+	})
+}
+
 func TestIORestoreRebasesUnpaidService(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
