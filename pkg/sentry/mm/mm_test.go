@@ -1353,6 +1353,110 @@ func TestBackingIORevalidatesUnmappedPage(t *testing.T) {
 	}
 }
 
+type prefaultMapping struct {
+	*SpecialMappable
+	replace  func(context.Context) error
+	ready    bool
+	released bool
+}
+
+func (m *prefaultMapping) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	if !m.ready {
+		return nil, m
+	}
+	return m.SpecialMappable.Translate(ctx, required, optional, at)
+}
+
+func (*prefaultMapping) Error() string { return "prefault requires admission" }
+
+func (m *prefaultMapping) WaitForBackingIO(ctx context.Context) (context.Context, func(), error) {
+	if m.replace != nil {
+		if err := m.replace(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+	m.ready = true
+	return ctx, func() { m.released = true }, nil
+}
+
+func TestBackingIOPrefault(t *testing.T) {
+	for _, op := range []string{"populate", "locked", "lockall", "remap", "replace", "past EOF"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := contexttest.RootContext(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			mf := pgalloc.MemoryFileFromContext(ctx)
+			fr, err := mf.Allocate(2*pageSize, pgalloc.AllocOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := &prefaultMapping{SpecialMappable: NewSpecialMappable("prefault", mf, fr)}
+			defer m.DecRef(ctx)
+			opts := memmap.MMapOpts{
+				Length:          pageSize,
+				MappingIdentity: m,
+				Mappable:        m,
+				Addr:            mm.layout.MinAddr + pageSizeAddr,
+				Fixed:           true,
+				Perms:           hostarch.Read,
+				MaxPerms:        hostarch.AnyAccess,
+			}
+			switch op {
+			case "populate":
+				opts.PlatformEffect = memmap.PlatformEffectCommit
+			case "locked", "remap":
+				opts.MLockMode = memmap.MLockEager
+				m.ready = op == "remap"
+			case "replace":
+				replacement := opts
+				replacement.Offset = pageSize
+				replacement.Unmap = true
+				m.replace = func(ctx context.Context) error {
+					_, err := mm.MMap(ctx, replacement)
+					return err
+				}
+				opts.PlatformEffect = memmap.PlatformEffectCommit
+			case "past EOF":
+				opts.Offset = fr.Length()
+				opts.PlatformEffect = memmap.PlatformEffectCommit
+			}
+			addr, err := mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch op {
+			case "lockall":
+				if err := mm.MLockAll(ctx, MLockAllOpts{Current: true, Mode: memmap.MLockEager}); err != nil {
+					t.Fatal(err)
+				}
+			case "remap":
+				m.ready = false
+				if _, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, MRemapOpts{}); err != nil {
+					t.Fatal(err)
+				}
+				addr += pageSizeAddr
+			}
+			if !m.released {
+				t.Fatal("prefault did not acquire and release backing I/O")
+			}
+			mm.activeMu.RLock()
+			present := mm.pmas.FindSegment(addr).Ok()
+			mm.activeMu.RUnlock()
+			if want := op != "replace" && op != "past EOF"; present != want {
+				t.Fatalf("PMA present = %t, want %t", present, want)
+			}
+			if op == "replace" {
+				mm.mappingMu.RLock()
+				defer mm.mappingMu.RUnlock()
+				vseg := mm.vmas.FindSegment(addr)
+				if !vseg.Ok() || vseg.ValuePtr().mappable != m || vseg.mappableOffsetAt(addr) != pageSize {
+					t.Fatal("prefault displaced the replacement mapping")
+				}
+			}
+		})
+	}
+}
+
 type bufferedIOFallbackMappable struct {
 	*SpecialMappable
 	file *bufferedIOFallbackFile
