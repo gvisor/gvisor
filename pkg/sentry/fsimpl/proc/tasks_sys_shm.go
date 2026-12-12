@@ -236,6 +236,13 @@ func (f *shmRmidForcedFD) Seek(_ context.Context, offset int64, whence int32) (i
 	case linux.SEEK_SET, linux.SEEK_END:
 	case linux.SEEK_CUR:
 		offset += f.off
+	case linux.SEEK_DATA, linux.SEEK_HOLE:
+		if offset >= 0 {
+			return 0, linuxerr.ENXIO
+		}
+		if whence == linux.SEEK_HOLE {
+			offset = 0
+		}
 	default:
 		return 0, linuxerr.EINVAL
 	}
