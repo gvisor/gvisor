@@ -274,6 +274,33 @@ TEST_F(ShmRmidForcedTest, EnablingSweepsOrphansButKeepsLiveCreators) {
   EXPECT_NO_ERRNO(Shmctl(live.id(), IPC_STAT, &attr));
 }
 
+TEST_F(ShmRmidForcedTest, InvalidAttachAddressPreservesSegment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  void* const unaligned = reinterpret_cast<void*>(1);
+  EXPECT_THAT(Shmat(id, unaligned, SHM_REMAP), PosixErrorIs(EINVAL));
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 0);
+  EXPECT_THAT(Shmat(id, nullptr, SHM_REMAP), PosixErrorIs(EINVAL));
+  EXPECT_THAT(Shmat(id, unaligned, SHM_RND | SHM_REMAP), PosixErrorIs(EINVAL));
+  EXPECT_THAT(Shmat(id, unaligned, 0), PosixErrorIs(EINVAL));
+  const char* addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  ASSERT_NO_ERRNO(Shmdt(addr));
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
+TEST_F(ShmRmidForcedTest, MappingFailureReleasesAttachment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  void* const last_page = reinterpret_cast<void*>(-kPageSize);
+  EXPECT_THAT(Shmat(id, last_page, SHM_REMAP), PosixErrorIs(ENOMEM));
+  struct shmid_ds attr;
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
 TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const size_t size = 3 * kPageSize;
