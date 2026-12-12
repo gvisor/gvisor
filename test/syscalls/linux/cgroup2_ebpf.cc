@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -47,6 +48,7 @@
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
@@ -1532,6 +1534,44 @@ TEST_F(BpfFsTest, GetRejectsOrdinaryFileThroughReadOnlyBind) {
   EXPECT_THAT(GetPinnedProgram(bound_file, BPF_F_WRONLY), PosixErrorIs(EACCES));
   EXPECT_THAT(GetPinnedProgram(JoinPath(alias.path(), "missing")),
               PosixErrorIs(ENOENT));
+}
+
+TEST_F(BpfPinTest, ObjectChecksUnionExtensionBeforeCopyIn) {
+  const Mapping pages = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  auto* attr = static_cast<uint8_t*>(pages.ptr()) + kPageSize - 16;
+  ASSERT_THAT(mprotect(pages.ptr(), kPageSize, PROT_NONE), SyscallSucceeds());
+  for (int cmd : {BPF_OBJ_PIN, BPF_OBJ_GET}) {
+    attr[kPageSize - 1] = 1;
+    EXPECT_THAT(bpf(cmd, attr, kPageSize), SyscallFailsWithErrno(E2BIG));
+    attr[kPageSize - 1] = 0;
+    EXPECT_THAT(bpf(cmd, attr, kPageSize), SyscallFailsWithErrno(EFAULT));
+  }
+}
+
+TEST_F(BpfPinTest, ObjectAttributesEndAfterPathFD) {
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  union bpf_attr attr = {};
+  attr.pathname = reinterpret_cast<uint64_t>(path.c_str());
+  auto* bytes = reinterpret_cast<uint8_t*>(&attr);
+
+  attr.bpf_fd = program_.get();
+  for (size_t i = 20; i < 24; ++i) {
+    bytes[i] = 1;
+    EXPECT_THAT(bpf(BPF_OBJ_PIN, &attr, i + 1), SyscallFailsWithErrno(EINVAL));
+    bytes[i] = 0;
+  }
+  ASSERT_THAT(bpf(BPF_OBJ_PIN, &attr, 12), SyscallSucceedsWithValue(0));
+
+  attr.bpf_fd = 0;
+  for (size_t i = 20; i < 24; ++i) {
+    bytes[i] = 1;
+    EXPECT_THAT(bpf(BPF_OBJ_GET, &attr, i + 1), SyscallFailsWithErrno(EINVAL));
+    bytes[i] = 0;
+  }
+  const int fd = bpf(BPF_OBJ_GET, &attr, 8);
+  ASSERT_THAT(fd, SyscallSucceeds());
+  const FileDescriptor pinned(fd);
 }
 
 TEST_F(BpfPinTest, PinAndGetWithPathFD) {

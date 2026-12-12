@@ -210,6 +210,7 @@ type BPFAttr interface {
 func (a *BPFAttrProgLoad) implementsBPFAttr()   {}
 func (a *BPFAttrProgQuery) implementsBPFAttr()  {}
 func (a *BPFAttrProgAttach) implementsBPFAttr() {}
+func (a *BPFAttrObj) implementsBPFAttr()        {}
 
 // BPFAttrProgLoad contains parameters for a BPF_PROG_LOAD command.
 //
@@ -284,11 +285,32 @@ type BPFAttrProgAttach struct {
 	ExpectedRevision uint64
 }
 
+// +marshal
+type BPFAttrObj struct {
+	_ structs.HostLayout
+
+	Pathname  uint64
+	BPFFD     uint32
+	FileFlags uint32
+	PathFD    int32 `marshal:"unaligned"`
+}
+
 // BPF_ATTR_SIZE is the size of union bpf_attr, which is the largest of
 // the sub-command attribute structures.
 //
 // BPF_ATTR_SIZE is immutable.
-var BPF_ATTR_SIZE = max((*BPFAttrProgLoad)(nil).SizeBytes(), (*BPFAttrProgQuery)(nil).SizeBytes(), (*BPFAttrProgAttach)(nil).SizeBytes())
+var BPF_ATTR_SIZE = max(
+	(*BPFAttrProgLoad)(nil).SizeBytes(),
+	(*BPFAttrProgQuery)(nil).SizeBytes(),
+	(*BPFAttrProgAttach)(nil).SizeBytes(),
+	(*BPFAttrObj)(nil).SizeBytes(),
+)
+
+const (
+	BPF_F_RDONLY  = 1 << 3
+	BPF_F_WRONLY  = 1 << 4
+	BPF_F_PATH_FD = 1 << 14
+)
 
 // eBPF-related flags
 const (
