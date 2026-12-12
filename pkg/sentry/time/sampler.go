@@ -34,6 +34,8 @@ const (
 // overhead is too high.
 var errOverheadTooHigh = errors.New("time syscall overhead exceeds maximum")
 
+var errClockRead = errors.New("reference clock read failed")
+
 // TSCValue is a value from the TSC.
 type TSCValue int64
 
@@ -80,6 +82,7 @@ type sample struct {
 	before TSCValue
 	after  TSCValue
 	ref    ReferenceNS
+	mono   ReferenceNS
 }
 
 // Overhead returns the sample overhead in TSC cycles.
@@ -235,7 +238,16 @@ func (sc syscallTSCReferenceClocks) Sample(c ClockID) (sample, error) {
 	// Don't call clockGettime to avoid a call which may call morestack.
 	var ts unix.Timespec
 
-	vdsoClockGettime(c, &ts)
+	if vdsoClockGettime(c, &ts) != 0 {
+		return sample{}, errClockRead
+	}
+	if c == Realtime {
+		var mono unix.Timespec
+		if vdsoClockGettime(Monotonic, &mono) != 0 {
+			return sample{}, errClockRead
+		}
+		s.mono = ReferenceNS(mono.Nano())
+	}
 
 	s.after = sc.Cycles()
 	s.ref = ReferenceNS(ts.Nano())

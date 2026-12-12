@@ -33,13 +33,13 @@ func newTestCalibratedClock(samples []sample, cycles []TSCValue) *CalibratedCloc
 func TestConstantFrequency(t *testing.T) {
 	// Perfectly constant frequency.
 	samples := []sample{
-		{before: 100000, after: 100000 + defaultOverheadCycles, ref: 100},
-		{before: 200000, after: 200000 + defaultOverheadCycles, ref: 200},
-		{before: 300000, after: 300000 + defaultOverheadCycles, ref: 300},
-		{before: 400000, after: 400000 + defaultOverheadCycles, ref: 400},
-		{before: 500000, after: 500000 + defaultOverheadCycles, ref: 500},
-		{before: 600000, after: 600000 + defaultOverheadCycles, ref: 600},
-		{before: 700000, after: 700000 + defaultOverheadCycles, ref: 700},
+		{before: 100000, after: 100000 + defaultOverheadCycles, ref: ReferenceNS(1 * time.Second)},
+		{before: 200000, after: 200000 + defaultOverheadCycles, ref: ReferenceNS(2 * time.Second)},
+		{before: 300000, after: 300000 + defaultOverheadCycles, ref: ReferenceNS(3 * time.Second)},
+		{before: 400000, after: 400000 + defaultOverheadCycles, ref: ReferenceNS(4 * time.Second)},
+		{before: 500000, after: 500000 + defaultOverheadCycles, ref: ReferenceNS(5 * time.Second)},
+		{before: 600000, after: 600000 + defaultOverheadCycles, ref: ReferenceNS(6 * time.Second)},
+		{before: 700000, after: 700000 + defaultOverheadCycles, ref: ReferenceNS(7 * time.Second)},
 	}
 
 	c := newTestCalibratedClock(samples, nil)
@@ -66,8 +66,8 @@ func TestConstantFrequency(t *testing.T) {
 
 	// Time should be between the current sample and where we'd expect the
 	// next sample.
-	if now < 700 || now > 800 {
-		t.Errorf("now got %v want > 700 && < 800", now)
+	if now < 7*time.Second.Nanoseconds() || now > 8*time.Second.Nanoseconds() {
+		t.Errorf("now got %v want between 7s and 8s", time.Duration(now))
 	}
 }
 
