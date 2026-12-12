@@ -307,6 +307,9 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	for _, it := range its {
 		it.DestroyTimer()
 	}
+	// The TaskSet mutex must not be locked while reading the old
+	// MemoryManager's max RSS; see updateRSSLocked.
+	mmMaxRSS := t.MemoryManager().MaxResidentSetSize()
 	t.tg.pidns.owner.mu.Lock()
 	// "During an execve(2), the dispositions of handled signals are reset to
 	// the default; the dispositions of ignored signals are left unchanged. ...
@@ -336,7 +339,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// See the Setpgid function in sys_thread.go for more context.
 	t.tg.execed = true
 	// Maximum RSS is preserved across execve(2).
-	t.updateRSSLocked()
+	t.updateRSSLocked(mmMaxRSS)
 	// Restartable sequence state is discarded.
 	t.rseqPreempted = false
 	t.rseqCPU = -1

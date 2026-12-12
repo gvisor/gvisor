@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -222,9 +223,13 @@ func (t *Task) StartTime() ktime.Time {
 // flags.
 func (t *Task) MaxRSS(which int32) uint64 {
 	t.tg.pidns.owner.mu.RLock()
-	defer t.tg.pidns.owner.mu.RUnlock()
 
 	maxRSS := uint64(0)
+	// memMgr is captured while the TaskSet mutex is held, so that a concurrent
+	// exit or execve (which records the MM's peak in t.tg.maxRSS before
+	// clearing or replacing the task's MM) cannot make us miss the peak: either
+	// we observe the updated t.tg.maxRSS, or we still hold the old MM pointer.
+	var memMgr *mm.MemoryManager
 	switch which {
 	case linux.RUSAGE_CHILDREN:
 		maxRSS = t.tg.childMaxRSS
@@ -234,11 +239,15 @@ func (t *Task) MaxRSS(which int32) uint64 {
 	case linux.RUSAGE_SELF, linux.RUSAGE_THREAD:
 		maxRSS = max(maxRSS, t.tg.maxRSS)
 		t.mu.Lock()
-		mm := t.MemoryManager()
+		memMgr = t.MemoryManager()
 		t.mu.Unlock()
-		if mm != nil {
-			maxRSS = max(maxRSS, mm.MaxResidentSetSize())
-		}
+	}
+	t.tg.pidns.owner.mu.RUnlock()
+
+	// As in updateRSSLocked, the TaskSet mutex must not be locked while
+	// reading the MemoryManager's max RSS.
+	if memMgr != nil {
+		maxRSS = max(maxRSS, memMgr.MaxResidentSetSize())
 	}
 	return maxRSS
 }
