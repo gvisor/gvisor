@@ -16,6 +16,7 @@ package mm
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -94,7 +95,7 @@ type reclaimingFaultContext struct {
 	blocks int
 }
 
-func (ctx *reclaimingFaultContext) BlockWithTimeout(<-chan struct{}, bool, time.Duration) (time.Duration, error) {
+func (ctx *reclaimingFaultContext) BlockWithTimeout(chan struct{}, bool, time.Duration) (time.Duration, error) {
 	ctx.blocks++
 	_, err := ctx.mm.SwapOut(0, pageSize)
 	return 0, err
@@ -142,6 +143,23 @@ func TestSwapFaultAndSentryIO(t *testing.T) {
 	if got := mm.ResidentSetSize(); got != 3*pageSize {
 		t.Fatalf("sentry read did not restore the remaining page: RSS = %d", got)
 	}
+}
+
+func TestSwapContinuesPastIncompressibleBatch(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, 257)
+	random := rand.NewChaCha8([32]byte{})
+	prefix := data[:256*pageSizeInt]
+	if _, err := random.Read(prefix); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, prefix, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mm.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("eviction past 256 incompressible pages = %d, %v, want one page", n, err)
+	}
+	checkSwapData(t, ctx, mm, addr, data)
 }
 
 func TestSwapSkipsPinnedAndSharedPages(t *testing.T) {
