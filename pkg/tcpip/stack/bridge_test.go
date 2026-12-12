@@ -513,8 +513,8 @@ func TestBridgeLinkStatsCountEthernetFrames(t *testing.T) {
 	info := c.s.NICInfo()[dispatchBridgeID]
 	rxPackets, txPackets := info.RxPackets-before.RxPackets, info.TxPackets-before.TxPackets
 	rxBytes, txBytes := info.RxBytes-before.RxBytes, info.TxBytes-before.TxBytes
-	if rxPackets != 1 || txPackets != 1 || rxBytes != frameSize || txBytes != frameSize {
-		t.Errorf("bridge RX %d bytes/%d packets, TX %d bytes/%d packets, want %d bytes/1 packet each", rxBytes, rxPackets, txBytes, txPackets, frameSize)
+	if rxPackets != 1 || txPackets != 1 || rxBytes != payloadSize || txBytes != frameSize {
+		t.Errorf("bridge RX %d bytes/%d packets, TX %d bytes/%d packets, want RX %d bytes/1 packet, TX %d bytes/1 packet", rxBytes, rxPackets, txBytes, txPackets, payloadSize, frameSize)
 	}
 }
 
