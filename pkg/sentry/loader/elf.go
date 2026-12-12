@@ -404,7 +404,7 @@ type loadedELF struct {
 // Preconditions: f is an ELF file.
 func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescription, info elfInfo, sharedLoadOffset hostarch.Addr) (loadedELF, error) {
 	first := true
-	var start, end hostarch.Addr
+	var start, end, mappedEnd hostarch.Addr
 	var interpreter string
 	for _, phdr := range info.phdrs {
 		switch phdr.Type {
@@ -413,26 +413,27 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 				ctx.Infof("PT_LOAD file size %#x exceeds memory size %#x", phdr.Filesz, phdr.Memsz)
 				return loadedELF{}, linuxerr.ENOEXEC
 			}
-			if phdr.Memsz == 0 {
-				continue
-			}
 			vaddr := hostarch.Addr(phdr.Vaddr)
-			if first {
-				first = false
-				start = vaddr
-			}
-			if vaddr < end {
-				// NOTE(b/37474556): Linux allows out-of-order
-				// segments, in violation of the spec.
-				ctx.Infof("PT_LOAD headers out-of-order. %#x < %#x", vaddr, end)
-				return loadedELF{}, linuxerr.ENOEXEC
-			}
-			var ok bool
-			end, ok = vaddr.AddLength(phdr.Memsz)
+			segmentEnd, ok := vaddr.AddLength(phdr.Memsz)
 			if !ok {
 				ctx.Infof("PT_LOAD header size overflows. %#x + %#x", vaddr, phdr.Memsz)
 				return loadedELF{}, linuxerr.ENOEXEC
 			}
+			end = max(end, segmentEnd)
+			if phdr.Memsz == 0 {
+				continue
+			}
+			if first {
+				first = false
+				start = vaddr
+			}
+			if vaddr < mappedEnd {
+				// NOTE(b/37474556): Linux allows out-of-order
+				// segments, in violation of the spec.
+				ctx.Infof("PT_LOAD headers out-of-order. %#x < %#x", vaddr, mappedEnd)
+				return loadedELF{}, linuxerr.ENOEXEC
+			}
+			mappedEnd = segmentEnd
 
 		case elf.PT_INTERP:
 			if phdr.Filesz < 2 {

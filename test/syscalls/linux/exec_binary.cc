@@ -2177,11 +2177,7 @@ TEST(ExecveTest, BinaryAsDirectory) {
   EXPECT_EQ(execve_errno, ENOTDIR);
 }
 
-// The initial brk value is after the page at the end of the binary.
-TEST(ExecveTest, BrkAfterBinary) {
-  ElfBinary<64> elf = StandardElf();
-  elf.UpdateOffsets();
-
+void CheckInitialBrk(const ElfBinary<64>& elf, uint64_t minimum) {
   TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
 
   pid_t child;
@@ -2197,10 +2193,10 @@ TEST(ExecveTest, BrkAfterBinary) {
   struct iovec iov;
   iov.iov_base = &regs;
   iov.iov_len = sizeof(regs);
-  EXPECT_THAT(ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov),
+  ASSERT_THAT(ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov),
               SyscallSucceeds());
   // Read exactly the full register set.
-  EXPECT_EQ(iov.iov_len, sizeof(regs));
+  ASSERT_EQ(iov.iov_len, sizeof(regs));
 
   // RIP is just beyond the final syscall instruction. Rewind to execute a brk
   // syscall.
@@ -2227,18 +2223,34 @@ TEST(ExecveTest, BrkAfterBinary) {
 
   iov.iov_base = &regs;
   iov.iov_len = sizeof(regs);
-  EXPECT_THAT(ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov),
+  ASSERT_THAT(ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov),
               SyscallSucceeds());
   // Read exactly the full register set.
-  EXPECT_EQ(iov.iov_len, sizeof(regs));
+  ASSERT_EQ(iov.iov_len, sizeof(regs));
 
-  // brk is after the text page.
-  //
   // The kernel does brk randomization, so we can't be sure what the exact
   // address will be, but it is always beyond the final page in the binary.
   // i.e., it does not start immediately after memsz in the middle of a page.
   // Userspace may expect to use that space.
-  EXPECT_GE(RETURN_REG(regs), 0x40000 + kPageSize);
+  EXPECT_GE(RETURN_REG(regs), minimum);
+}
+
+TEST(ExecveTest, BrkAfterBinary) {
+  ElfBinary<64> elf = StandardElf();
+  elf.UpdateOffsets();
+  CheckInitialBrk(elf, 0x40000 + kPageSize);
+}
+
+TEST(ExecveTest, BrkAfterEmptyLoad) {
+  ElfBinary<64> elf = StandardElf();
+  elf.phdrs.emplace_back();
+  elf.UpdateOffsets();
+  auto& tail = elf.phdrs.back();
+  tail.p_type = PT_LOAD;
+  tail.p_flags = PF_R;
+  tail.p_offset = 0;
+  tail.p_vaddr = 0x40000000;
+  CheckInitialBrk(elf, tail.p_vaddr);
 }
 
 }  // namespace
