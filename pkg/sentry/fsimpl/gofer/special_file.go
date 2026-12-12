@@ -93,10 +93,10 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 	ftype := d.inode.fileType()
 	seekable := ftype == linux.S_IFREG || ftype == linux.S_IFCHR || ftype == linux.S_IFBLK
 	fd := &specialFileFD{
-		handle:        h,
 		isRegularFile: ftype == linux.S_IFREG,
 		seekable:      seekable,
 	}
+	fd.installHandle(h, d.inode)
 	fd.LockFD.Init(&d.inode.locks)
 	if err := fd.initWaitQueue(ftype); err != nil {
 		return nil, err
@@ -125,6 +125,13 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 		fsmetric.GoferOpens9P.Increment()
 	}
 	return fd, nil
+}
+
+func (fd *specialFileFD) installHandle(h handle, i *inode) {
+	if fd.isRegularFile {
+		h.storage = i
+	}
+	fd.handle = h
 }
 
 // initWaitQueue attaches the file's waiters to its host descriptor on open
@@ -223,6 +230,12 @@ func (fd *specialFileFD) Allocate(ctx context.Context, mode, offset, length uint
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *specialFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		return fd.preadOnce(ctx, dst, offset, opts)
+	})
+}
+
+func (fd *specialFileFD) preadOnce(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	start := fsmetric.StartReadWait()
 	defer func() {
 		if fd.handle.fd >= 0 {
@@ -288,22 +301,24 @@ func (fd *specialFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts 
 		return fd.PRead(ctx, dst, -1, opts)
 	}
 
-	fd.mu.Lock()
-	n, err := fd.PRead(ctx, dst, fd.off, opts)
-	fd.off += n
-	fd.mu.Unlock()
-	return n, err
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		fd.mu.Lock()
+		defer fd.mu.Unlock()
+		n, err := fd.preadOnce(ctx, dst, fd.off, opts)
+		fd.off += n
+		return n, err
+	})
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
 func (fd *specialFileFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
-	n, _, err := fd.pwrite(ctx, src, offset, opts)
-	return n, err
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		n, _, err := fd.pwriteOnce(ctx, src, offset, opts)
+		return n, err
+	})
 }
 
-// pwrite returns the number of bytes written, final offset, error. The final
-// offset should be ignored by PWrite.
-func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+func (fd *specialFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
 	if fd.seekable && offset < 0 {
 		return 0, offset, linuxerr.EINVAL
 	}
@@ -357,22 +372,19 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		}
 	}
 
-	// handleReadWriter always writes to the remote file. So O_DIRECT is
-	// effectively always set. Invalidate pages in d.inode.mappings that have been
-	// written to.
-	pgstart := hostarch.PageRoundDown(uint64(offset))
-	pgend, ok := hostarch.PageRoundUp(uint64(offset + src.NumBytes()))
-	if !ok {
+	if _, ok := hostarch.PageRoundUp(uint64(offset + src.NumBytes())); !ok {
 		return 0, offset, linuxerr.EINVAL
 	}
-	mr := memmap.MappableRange{pgstart, pgend}
-	d.inode.mapsMu.Lock()
-	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
-	d.inode.mapsMu.Unlock()
-
 	rw := getHandleReadWriter(ctx, &fd.handle, offset)
 	n, err := src.CopyInTo(ctx, rw)
 	putHandleReadWriter(rw)
+	if n > 0 && fd.seekable {
+		start := hostarch.PageRoundDown(uint64(offset))
+		end, _ := hostarch.PageRoundUp(uint64(offset + n))
+		d.inode.mapsMu.Lock()
+		d.inode.mappings.Invalidate(memmap.MappableRange{Start: start, End: end}, memmap.InvalidateOpts{})
+		d.inode.mapsMu.Unlock()
+	}
 	if n > 0 && fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0 {
 		// Note that if syncing the remote file fails, then we can't guarantee that
 		// any data was actually written with the semantics of O_DSYNC or
@@ -399,7 +411,7 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		offset += n
 	}
 	// Update file size for regular files.
-	if fd.isRegularFile {
+	if fd.isRegularFile && n > 0 {
 		// d.inode.metadataMu is already locked at this point.
 		if uint64(offset) > d.inode.size.RacyLoad() {
 			d.inode.dataMu.Lock()
@@ -416,11 +428,15 @@ func (fd *specialFileFD) Write(ctx context.Context, src usermem.IOSequence, opts
 		return fd.PWrite(ctx, src, -1, opts)
 	}
 
-	fd.mu.Lock()
-	n, off, err := fd.pwrite(ctx, src, fd.off, opts)
-	fd.off = off
-	fd.mu.Unlock()
-	return n, err
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		fd.mu.Lock()
+		defer fd.mu.Unlock()
+		n, off, err := fd.pwriteOnce(ctx, src, fd.off, opts)
+		if n != 0 {
+			fd.off = off
+		}
+		return n, err
+	})
 }
 
 // Seek implements vfs.FileDescriptionImpl.Seek.

@@ -2765,27 +2765,15 @@ func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
 		t.Fatal(`HasNonExitingContainerTasks("foo") = true after exit, want false`)
 	}
 
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatalf("Socketpair: %v", err)
-	}
-	defer unix.Close(fds[0])
+	eid := execID{cid: "foo"}
+	l.mu.Lock()
+	ep := l.processes[eid]
+	l.mu.Unlock()
 
-	killed := make(chan bool, 1)
-	go func() {
-		killed <- l.monitorGofer("foo", fds[0])
-	}()
-	if err := unix.Close(fds[1]); err != nil {
-		t.Fatalf("Close peer: %v", err)
-	}
-
-	select {
-	case got := <-killed:
-		if got {
-			t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("monitorGofer did not return after peer close")
+	disconnected := make(chan struct{})
+	close(disconnected)
+	if got := l.monitorGofer(eid, ep, disconnected, nil); got {
+		t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
 	}
 }
 

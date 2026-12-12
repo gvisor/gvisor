@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -281,6 +282,12 @@ func (fd *VFSPipeFD) SetPipeSize(size int64) (int64, error) {
 
 // SpliceToNonPipe performs a splice operation from fd to a non-pipe file.
 func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescription, off, count int64) (int64, error) {
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		return fd.spliceToNonPipeOnce(ctx, out, off, count)
+	})
+}
+
+func (fd *VFSPipeFD) spliceToNonPipeOnce(ctx context.Context, out *vfs.FileDescription, off, count int64) (int64, error) {
 	fd.pipe.mu.Lock()
 
 	// Cap the sequence at number of bytes actually available.
@@ -323,6 +330,12 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
 func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		return fd.spliceFromNonPipeOnce(ctx, in, off, count)
+	})
+}
+
+func (fd *VFSPipeFD) spliceFromNonPipeOnce(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
 	dst := usermem.IOSequence{
 		IO:    fd,
 		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),

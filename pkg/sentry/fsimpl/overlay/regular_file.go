@@ -322,6 +322,12 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		return fd.readOnce(ctx, dst, opts)
+	})
+}
+
+func (fd *regularFileFD) readOnce(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
 	// Hold fd.mu during the read to serialize the file offset.
 	fdIdx := fd.lockIndex()
 	fd.mu.NestedLock(fdIdx)
@@ -349,6 +355,12 @@ func (fd *regularFileFD) PWrite(ctx context.Context, src usermem.IOSequence, off
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *regularFileFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	return memmap.WithBackingIOTransfer(ctx, func(ctx context.Context) (int64, error) {
+		return fd.writeOnce(ctx, src, opts)
+	})
+}
+
+func (fd *regularFileFD) writeOnce(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	// Hold fd.mu during the write to serialize the file offset.
 	fdIdx := fd.lockIndex()
 	fd.mu.NestedLock(fdIdx)

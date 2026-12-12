@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/fsmetric"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -36,6 +37,14 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+type writebackOwner struct {
+	kernel.TaskIOAccounting
+}
+
+func (o writebackOwner) WritebackContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, kernel.CtxTaskIOAccounting, &o.TaskIOAccounting)
+}
 
 func (i *inode) isRegularFile() bool {
 	return i.fileType() == linux.S_IFREG
@@ -108,6 +117,12 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	return withRegularFileIO(ctx, func(ctx context.Context, cursor *writebackCursor) (int64, error) {
+		return fd.preadOnce(ctx, dst, offset, opts, cursor)
+	})
+}
+
+func (fd *regularFileFD) preadOnce(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions, cursor *writebackCursor) (int64, error) {
 	start := fsmetric.StartReadWait()
 	d := fd.dentry()
 	defer func() {
@@ -137,55 +152,42 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		return 0, io.EOF
 	}
 
-	var (
-		n       int64
-		readErr error
-	)
-	if fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0 {
-		// Write dirty cached pages that will be touched by the read back to
-		// the remote file.
-		if err := d.writeback(ctx, offset, dst.NumBytes()); err != nil {
+	direct := fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0
+	if direct {
+		if err := d.writeback(ctx, offset, dst.NumBytes(), cursor); err != nil {
 			return 0, err
 		}
-		rw := getDentryReadWriter(ctx, d, offset)
-		// Require the read to go to the remote file.
-		rw.direct = true
-		n, readErr = dst.CopyOutFrom(ctx, rw)
-		putDentryReadWriter(rw)
-		if d.inode.fs.opts.interop != InteropModeShared {
-			// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
-			d.touchAtimeLocked(fd.vfsfd.Mount())
-		}
-	} else {
-		rw := getDentryReadWriter(ctx, d, offset)
-		n, readErr = dst.CopyOutFrom(ctx, rw)
-		putDentryReadWriter(rw)
-		if d.inode.fs.opts.interop != InteropModeShared {
-			// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
-			d.touchAtime(fd.vfsfd.Mount())
-		}
 	}
-	return n, readErr
+	rw := getDentryReadWriter(ctx, d, offset)
+	rw.direct = direct
+	n, err := dst.CopyOutFrom(ctx, rw)
+	putDentryReadWriter(rw)
+	if d.inode.fs.opts.interop != InteropModeShared {
+		d.touchAtime(fd.vfsfd.Mount())
+	}
+	return n, err
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	fd.mu.Lock()
-	n, err := fd.PRead(ctx, dst, fd.off, opts)
-	fd.off += n
-	fd.mu.Unlock()
-	return n, err
+	return withRegularFileIO(ctx, func(ctx context.Context, cursor *writebackCursor) (int64, error) {
+		fd.mu.Lock()
+		defer fd.mu.Unlock()
+		n, err := fd.preadOnce(ctx, dst, fd.off, opts, cursor)
+		fd.off += n
+		return n, err
+	})
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
 func (fd *regularFileFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
-	n, _, err := fd.pwrite(ctx, src, offset, opts)
-	return n, err
+	return withRegularFileIO(ctx, func(ctx context.Context, cursor *writebackCursor) (int64, error) {
+		n, _, err := fd.pwriteOnce(ctx, src, offset, opts, cursor)
+		return n, err
+	})
 }
 
-// pwrite returns the number of bytes written, final offset, error. The final
-// offset should be ignored by PWrite.
-func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions, cursor *writebackCursor) (written, finalOff int64, err error) {
 	if offset < 0 {
 		return 0, offset, linuxerr.EINVAL
 	}
@@ -237,33 +239,36 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	}
 
 	rw := getDentryReadWriter(ctx, d, offset)
+	rw.syncWrite = fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0
 	defer putDentryReadWriter(rw)
 
-	if fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0 {
-		if err := fd.writeCache(ctx, d, offset, src); err != nil {
+	rw.direct = fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0
+	if rw.direct {
+		start := hostarch.PageRoundDown(uint64(offset))
+		end, ok := hostarch.PageRoundUp(uint64(offset) + uint64(src.NumBytes()))
+		if !ok || end-start > math.MaxInt64 {
+			return 0, offset, linuxerr.EINVAL
+		}
+		if err := d.writeback(ctx, int64(start), int64(end-start), cursor); err != nil {
 			return 0, offset, err
 		}
-
-		// Require the write to go to the remote file.
-		rw.direct = true
 	}
 
 	n, err := src.CopyInTo(ctx, rw)
+	if rw.direct && n > 0 {
+		end, _ := hostarch.PageRoundUp(uint64(offset) + uint64(n))
+		d.invalidateWrittenPages(memmap.MappableRange{Start: hostarch.PageRoundDown(uint64(offset)), End: end})
+	}
 	if err != nil {
 		return n, offset + n, err
 	}
-	if n > 0 && fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0 {
+	if n > 0 && rw.syncWrite {
 		// Note that if any of the following fail, then we can't guarantee that
 		// any data was actually written with the semantics of O_DSYNC or
 		// O_SYNC, so we return zero bytes written. Compare Linux's
 		// mm/filemap.c:generic_file_write_iter() =>
 		// include/linux/fs.h:generic_write_sync().
 		//
-		// Write dirty cached pages touched by the write back to the remote
-		// file.
-		if err := d.writeback(ctx, offset, src.NumBytes()); err != nil {
-			return 0, offset, err
-		}
 		// Request the remote filesystem to sync the remote file.
 		statusFlags := fd.vfsfd.StatusFlags()
 		dataOnly := (statusFlags&linux.O_SYNC) == 0 && (statusFlags&linux.O_DSYNC) != 0
@@ -288,55 +293,42 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	return n, offset + n, nil
 }
 
-func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64, src usermem.IOSequence) error {
-	// Write dirty cached pages that will be touched by the write back to
-	// the remote file.
-	if err := d.writeback(ctx, offset, src.NumBytes()); err != nil {
-		return err
-	}
-
-	// Remove touched pages from the cache.
-	pgstart := hostarch.PageRoundDown(uint64(offset))
-	pgend, ok := hostarch.PageRoundUp(uint64(offset + src.NumBytes()))
-	if !ok {
-		return linuxerr.EINVAL
-	}
-	mr := memmap.MappableRange{pgstart, pgend}
+func (d *dentry) invalidateWrittenPages(mr memmap.MappableRange) {
 	var freed []memmap.FileRange
-
 	d.inode.dataMu.Lock()
+	d.inode.dirty.KeepClean(mr)
 	d.inode.cache.RemoveRangeWith(mr, func(cseg fsutil.FileRangeIterator) {
-		freed = append(freed, memmap.FileRange{cseg.Value(), cseg.Value() + cseg.Range().Length()})
+		freed = append(freed, cseg.FileRange())
 	})
 	d.inode.dataMu.Unlock()
 
-	// Invalidate mappings of removed pages.
 	d.inode.mapsMu.Lock()
 	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
 	d.inode.mapsMu.Unlock()
-
-	// Finally free pages removed from the cache.
-	mf := d.inode.fs.mf
-	for _, freedFR := range freed {
-		mf.DecRef(freedFR)
+	for _, fr := range freed {
+		d.inode.fs.mf.DecRef(fr)
 	}
-	return nil
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *regularFileFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
-	fd.mu.Lock()
-	n, off, err := fd.pwrite(ctx, src, fd.off, opts)
-	fd.off = off
-	fd.mu.Unlock()
-	return n, err
+	return withRegularFileIO(ctx, func(ctx context.Context, cursor *writebackCursor) (int64, error) {
+		fd.mu.Lock()
+		defer fd.mu.Unlock()
+		n, off, err := fd.pwriteOnce(ctx, src, fd.off, opts, cursor)
+		if n != 0 {
+			fd.off = off
+		}
+		return n, err
+	})
 }
 
 type dentryReadWriter struct {
-	ctx    context.Context
-	d      *dentry
-	off    uint64
-	direct bool
+	ctx       context.Context
+	d         *dentry
+	off       uint64
+	direct    bool
+	syncWrite bool
 }
 
 var dentryReadWriterPool = sync.Pool{
@@ -490,6 +482,9 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 	h := rw.d.inode.writeHandle()
 	if (rw.d.inode.mmapFD.RacyLoad() >= 0 && !rw.d.inode.fs.opts.forcePageCache) || rw.d.inode.fs.opts.interop == InteropModeShared || rw.direct {
 		n, err := h.writeFromBlocksAt(rw.ctx, srcs, rw.off)
+		if n == 0 {
+			return 0, err
+		}
 		rw.off += n
 		rw.d.inode.dataMu.Lock()
 		defer rw.d.inode.dataMu.Unlock()
@@ -501,6 +496,21 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		return n, err
 	}
 
+	// Admit synchronous writes after faulting the source, but before
+	// dirtying the cache. Retrying after writeback could duplicate an append.
+	flush := rw.syncWrite || rw.d.inode.fs.opts.interop == InteropModeWritethrough
+	var owner writebackOwner
+	writeAt := h.writeFromBlocksAt
+	if flush {
+		write, err := h.admitWrite(rw.ctx, srcs.NumBytes())
+		if err != nil {
+			return 0, err
+		}
+		owner = writebackOwner{write.account}
+		writeAt = write.writeAt
+	} else {
+		owner = writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)}
+	}
 	// Otherwise write to/through the cache.
 	mf := rw.d.inode.fs.mf
 	rw.d.inode.dataMu.Lock()
@@ -535,7 +545,10 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)
-			rw.d.inode.dirty.MarkDirty(segMR)
+			if n != 0 {
+				segMR.End = rw.off
+				rw.d.inode.dirty.MarkDirty(segMR, owner)
+			}
 			if err != nil {
 				retErr = err
 				goto exitLoop
@@ -551,7 +564,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			// for detecting or avoiding this.
 			gapMR := gap.Range().Intersect(mr)
 			gapSrcs := srcs.TakeFirst64(gapMR.Length())
-			n, err := h.writeFromBlocksAt(rw.ctx, gapSrcs, gapMR.Start)
+			n, err := writeAt(rw.ctx, gapSrcs, gapMR.Start)
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)
@@ -566,18 +579,16 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		}
 	}
 exitLoop:
-	if rw.off > rw.d.inode.size.Load() {
+	if done != 0 && rw.off > rw.d.inode.size.Load() {
 		rw.d.inode.size.Store(rw.off)
 		// The remote file's size will implicitly be extended to the correct
 		// value when we write back to it.
 	}
-	// If InteropModeWritethrough is in effect, flush written data back to the
-	// remote filesystem.
-	if rw.d.inode.fs.opts.interop == InteropModeWritethrough && done != 0 {
+	if flush && done != 0 {
 		if err := fsutil.SyncDirty(rw.ctx, memmap.MappableRange{
 			Start: start,
 			End:   rw.off,
-		}, &rw.d.inode.cache, &rw.d.inode.dirty, rw.d.inode.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+		}, &rw.d.inode.cache, &rw.d.inode.dirty, rw.d.inode.size.Load(), mf, writeAt); err != nil {
 			// We have no idea how many bytes were actually flushed.
 			rw.off = start
 			done = 0
@@ -587,28 +598,44 @@ exitLoop:
 	return done, retErr
 }
 
-func (d *dentry) writeback(ctx context.Context, offset, size int64) error {
+type writebackCursor struct {
+	inode *inode
+	start uint64
+	next  uint64
+}
+
+func (c *writebackCursor) syncLocked(ctx context.Context, i *inode, mr memmap.MappableRange) error {
+	if c.inode != i || c.start != mr.Start {
+		*c = writebackCursor{inode: i, start: mr.Start}
+	}
+	mr.Start = max(mr.Start, c.next)
+	if mr.Start >= mr.End {
+		return nil
+	}
+	h := i.writeHandle()
+	return fsutil.SyncDirty(ctx, mr, &i.cache, &i.dirty, i.size.Load(), i.fs.mf, func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
+		n, err := h.writeFromBlocksAt(ctx, srcs, offset)
+		c.next = offset + n
+		if n != 0 {
+			memmap.RecordBackingIOProgress(ctx, memmap.BackingIOProgress{Written: c.next})
+		}
+		return n, err
+	})
+}
+
+func (d *dentry) writeback(ctx context.Context, offset, size int64, cursor *writebackCursor) error {
 	if size == 0 {
 		return nil
 	}
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
-	h := d.inode.writeHandle()
 	d.inode.dataMu.Lock()
 	defer d.inode.dataMu.Unlock()
-	// Compute the range of valid bytes (overflow-checked).
-	dentrySize := d.inode.size.Load()
-	if uint64(offset) >= dentrySize {
-		return nil
+	end := d.inode.size.Load()
+	if rend := offset + size; rend > offset && uint64(rend) < end {
+		end = uint64(rend)
 	}
-	end := int64(dentrySize)
-	if rend := offset + size; rend > offset && rend < end {
-		end = rend
-	}
-	return fsutil.SyncDirty(ctx, memmap.MappableRange{
-		Start: uint64(offset),
-		End:   uint64(end),
-	}, &d.inode.cache, &d.inode.dirty, dentrySize, d.inode.fs.mf, h.writeFromBlocksAt)
+	return cursor.syncLocked(ctx, d.inode, memmap.MappableRange{Start: uint64(offset), End: end})
 }
 
 // Seek implements vfs.FileDescriptionImpl.Seek.
@@ -804,7 +831,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		if at.Write {
 			// From this point forward, this memory can be dirtied through the
 			// mapping at any time.
-			d.inode.dirty.KeepDirty(segMR)
+			d.inode.dirty.KeepDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(ctx)})
 			perms.Write = true
 		}
 		ts = append(ts, memmap.Translation{
@@ -819,6 +846,9 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 	// Don't return the error returned by c.cache.Fill if it occurred outside
 	// of required.
 	if translatedEnd < required.End && cerr != nil {
+		if _, wait := cerr.(memmap.BackingIOWait); wait {
+			return ts, cerr
+		}
 		return ts, &memmap.BusError{cerr}
 	}
 	if beyondEOF {
@@ -845,6 +875,7 @@ func maxFillRange(required, optional memmap.MappableRange) memmap.MappableRange 
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
 func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
+	ctx = maintenanceIO(ctx)
 	// Whether we have a host fd (and consequently what memmap.File is
 	// mapped) can change across save/restore, so invalidate all translations
 	// unconditionally.
@@ -875,6 +906,7 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 
 // Evict implements pgalloc.EvictableMemoryUser.Evict.
 func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
+	ctx = maintenanceIO(ctx)
 	mr := memmap.MappableRange{er.Start, er.End}
 	mf := i.fs.mf
 	i.mapsMu.Lock()

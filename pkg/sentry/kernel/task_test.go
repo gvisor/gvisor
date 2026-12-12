@@ -20,11 +20,22 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/goid"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -223,6 +234,220 @@ func (*stubCgroup2) KillSeq() uint64 { return 0 }
 func (c *stubCgroup2) CanEnter(context.Context, *Task) (func(), func(), error) {
 	c.canEnterCalled = true
 	return nil, nil, c.canEnterErr
+}
+
+type aioTestAccountant struct {
+	Cgroup2
+	read, written uint64
+}
+
+func (a *aioTestAccountant) IOAccountant() CgroupIOAccountant { return a }
+
+func (a *aioTestAccountant) AccountRead(_, _ uint32, n uint64) { a.read += n }
+
+func (a *aioTestAccountant) AccountWrite(_, _ uint32, n uint64) { a.written += n }
+
+type ptraceOutputMapping struct {
+	*mm.SpecialMappable
+	ts       *TaskSet
+	admitted bool
+}
+
+func (m *ptraceOutputMapping) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	if !m.admitted {
+		return nil, m
+	}
+	return m.SpecialMappable.Translate(ctx, required, optional, at)
+}
+
+func (*ptraceOutputMapping) Error() string { return "ptrace output fault" }
+
+func (m *ptraceOutputMapping) WaitForBackingIO(ctx context.Context) (context.Context, func(), error) {
+	if !m.ts.mu.mu.TryLock() {
+		return nil, nil, linuxerr.EBUSY
+	}
+	m.ts.mu.mu.Unlock()
+	m.admitted = true
+	return ctx, func() { m.admitted = false }, nil
+}
+
+func TestPtraceCopyOutReleasesTaskSet(t *testing.T) {
+	cpuid.Initialize()
+	ctx := contexttest.Context(t)
+	p := platform.FromContext(ctx)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	mem, err := mm.NewMemoryManager(p, mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.DecUsers(ctx)
+	if _, err := mem.SetMmapLayout(&arch.Context64{}, limits.FromContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	k := &Kernel{tasks: ts, mf: mf, featureSet: cpuid.HostFeatureSet()}
+	k.runningTasks.Store(2)
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root}, signalHandlers: NewSignalHandlers()}
+	tracer := newSignalTestTask(k, tg)
+	tracer.goid.Store(goid.Get())
+	tracer.setGostate(TaskGoroutineRunningSys)
+	tracer.p = p.NewContext(tracer.AsyncContext())
+	defer tracer.p.Release()
+	tracer.image.MemoryManager = mem
+	target := newSignalTestTask(k, tg)
+	target.ptraceTracer.Store(tracer)
+	ts.mu.Lock()
+	ts.Root.tasks[2] = target
+	target.ptraceSiginfo = &linux.SignalInfo{Signo: int32(linux.SIGUSR1)}
+	target.ptraceEventMsg = 123
+	ts.mu.Unlock()
+	tg.signalHandlers.mu.Lock()
+	target.stop = &ptraceStop{}
+	tg.signalHandlers.mu.Unlock()
+	for _, req := range []int64{linux.PTRACE_GETSIGINFO, linux.PTRACE_GETEVENTMSG} {
+		fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &ptraceOutputMapping{SpecialMappable: mm.NewSpecialMappable("ptrace", mf, fr), ts: ts}
+		defer m.DecRef(ctx)
+		addr, err := mem.MMap(ctx, memmap.MMapOpts{
+			Length: fr.Length(), Mappable: m, MappingIdentity: m, Private: true,
+			Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tracer.Ptrace(req, 2, 0, addr); err != nil {
+			t.Fatalf("ptrace request %#x with cold output: %v", req, err)
+		}
+		var got [8]byte
+		if _, err := tracer.CopyInBytes(addr, got[:]); err != nil {
+			t.Fatal(err)
+		}
+		want := uint64(linux.SIGUSR1)
+		if req == linux.PTRACE_GETEVENTMSG {
+			want = 123
+		}
+		if value := hostarch.ByteOrder.Uint64(got[:]); value != want {
+			t.Errorf("ptrace request %#x copied %d, want %d", req, value, want)
+		}
+	}
+}
+
+func TestQueueAIODrainFollowsExternalStops(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root}}
+	task := &Task{taskNode: taskNode{tg: tg}}
+	submit := func() <-chan struct{} {
+		t.Helper()
+		var drain <-chan struct{}
+		task.QueueAIO(func(ctx context.Context) {
+			drain, _ = ctx.Value(CtxAIODrain).(<-chan struct{})
+		})
+		ts.aioGoroutines.Wait()
+		if drain == nil {
+			t.Fatal("AIO has no checkpoint notification")
+		}
+		return drain
+	}
+	syncDrain := task.contextValue(CtxAIODrain, true).(<-chan struct{})
+	before := submit()
+	ts.BeginExternalStop()
+	ts.BeginExternalStop()
+	ts.EndExternalStop()
+	for _, ch := range []<-chan struct{}{syncDrain, before, submit()} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("paused I/O is still waiting for service")
+		}
+	}
+	ts.EndExternalStop()
+	select {
+	case <-submit():
+		t.Fatal("new AIO bypassed service after resume")
+	default:
+	}
+}
+
+func TestQueueAIOUsesSubmissionAccountingAfterMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		haveController bool
+	}{
+		{name: "captured source", haveController: true},
+		{name: "captured absence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := newTaskSet(NewRootPIDNamespace(nil))
+			tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root}}
+			task := &Task{taskNode: taskNode{tg: tg}, ioUsage: &usage.IO{}}
+			from, to := &aioTestAccountant{}, &aioTestAccountant{}
+			if tc.haveController {
+				task.SetCgroup2(from)
+			}
+
+			migrated := make(chan struct{})
+			task.QueueAIO(func(ctx context.Context) {
+				<-migrated
+				account := TaskIOAccountingFromContext(ctx)
+				account.AccountRead(0, 7, 37)
+				account.AccountWrite(0, 7, 19)
+			})
+			task.SetCgroup2(to)
+			close(migrated)
+			ts.aioGoroutines.Wait()
+
+			if to.read != 0 || to.written != 0 {
+				t.Errorf("destination accounting = read %d, written %d; want neither", to.read, to.written)
+			}
+			if tc.haveController && (from.read != 37 || from.written != 19) {
+				t.Errorf("source accounting = read %d, written %d; want 37, 19", from.read, from.written)
+			}
+			if r, w := task.IOUsage().BytesRead.Load(), task.IOUsage().BytesWritten.Load(); r != 37 || w != 19 {
+				t.Errorf("submitting task accounting = read %d, written %d; want 37, 19", r, w)
+			}
+		})
+	}
+}
+
+func TestQueueAIORetainsProcessIOAfterExitFold(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	tg := &ThreadGroup{
+		threadGroupNode: threadGroupNode{pidns: ts.Root},
+		ioUsage:         &usage.IO{},
+	}
+	task := &Task{taskNode: taskNode{tg: tg}, ioUsage: &usage.IO{}}
+	task.tg.pidns.owner.mu.Lock()
+	task.tg.tasks.PushBack(task)
+	task.tg.pidns.owner.mu.Unlock()
+
+	beforeFold, afterFold := make(chan struct{}), make(chan struct{})
+	task.QueueAIO(func(ctx context.Context) {
+		account := TaskIOAccountingFromContext(ctx)
+		account.AccountRead(0, 7, 31)
+		account.AccountWrite(0, 7, 17)
+		close(beforeFold)
+		<-afterFold
+		account.AccountRead(0, 7, 43)
+		account.AccountWrite(0, 7, 29)
+	})
+	<-beforeFold
+	if io := tg.IOUsage(); io.BytesRead.Load() != 31 || io.BytesWritten.Load() != 17 {
+		t.Errorf("live process totals = %d read, %d written; want 31, 17", io.BytesRead.Load(), io.BytesWritten.Load())
+	}
+
+	task.tg.pidns.owner.mu.Lock()
+	task.tg.tasks.Remove(task)
+	task.foldIOUsageLocked()
+	task.tg.pidns.owner.mu.Unlock()
+	close(afterFold)
+	ts.aioGoroutines.Wait()
+
+	if io := tg.IOUsage(); io.BytesRead.Load() != 74 || io.BytesWritten.Load() != 46 {
+		t.Errorf("process totals after exit and AIO completion = %d read, %d written; want 74, 46", io.BytesRead.Load(), io.BytesWritten.Load())
+	}
 }
 
 func TestNewTaskKilledCallerRejected(t *testing.T) {

@@ -44,6 +44,7 @@ package gofer
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"strconv"
 	"strings"
@@ -56,6 +57,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
@@ -484,6 +486,15 @@ const (
 //
 // +stateify savable
 type InternalFilesystemOptions struct {
+	// TransportFD optionally owns the matching FD in the mount options
+	// until Gofer accepts the pair. If non-nil, it must refer to the same
+	// FD as specified in the mount options.
+	TransportFD *fd.FD `state:"nosave"`
+
+	// MountDisconnect receives the initialized client's disconnect notification
+	// on a successful mount. The filesystem does not retain this pointer.
+	MountDisconnect *<-chan struct{} `state:"nosave"`
+
 	// If UniqueID is non-empty, it is used to reassociate the filesystem with
 	// a new server FD during restoration from checkpoint.
 	UniqueID checkpoint.ResourceID
@@ -520,21 +531,38 @@ func (FilesystemType) Name() string {
 func (FilesystemType) Release(ctx context.Context) {}
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
+// Once a matching transport FD pair is accepted, Gofer owns its FD even if construction fails.
 func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	mopts := vfs.GenericParseMountOptions(opts.Data)
+	var fsopts filesystemOptions
+
+	rawFD, err := getFDFromMountOptionsMap(ctx, mopts)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	iopts, ok := opts.InternalData.(InternalFilesystemOptions)
+	transportFD := iopts.TransportFD
+	if transportFD == nil {
+		transportFD = fd.New(rawFD)
+	} else if transportFD.FD() != rawFD {
+		ctx.Warningf("gofer.FilesystemType.GetFilesystem: mount FD does not match TransportFD")
+		return nil, nil, linuxerr.EINVAL
+	}
+	defer transportFD.Close()
+	iopts.TransportFD = nil
+	mountDisconnect := iopts.MountDisconnect
+	iopts.MountDisconnect = nil
+	if opts.InternalData != nil && !ok {
+		ctx.Warningf("gofer.FilesystemType.GetFilesystem: GetFilesystemOptions.InternalData has type %T, wanted gofer.InternalFilesystemOptions", opts.InternalData)
+		return nil, nil, linuxerr.EINVAL
+	}
+
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	if mf == nil {
 		ctx.Warningf("gofer.FilesystemType.GetFilesystem: CtxMemoryFile is nil")
 		return nil, nil, linuxerr.EINVAL
 	}
-
-	mopts := vfs.GenericParseMountOptions(opts.Data)
-	var fsopts filesystemOptions
-
-	fd, err := getFDFromMountOptionsMap(ctx, mopts)
-	if err != nil {
-		return nil, nil, err
-	}
-	fsopts.fd = fd
 
 	// Get the attach name.
 	fsopts.aname = "/"
@@ -670,16 +698,12 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, linuxerr.EINVAL
 	}
 
-	// Handle internal options.
-	iopts, ok := opts.InternalData.(InternalFilesystemOptions)
-	if opts.InternalData != nil && !ok {
-		ctx.Warningf("gofer.FilesystemType.GetFilesystem: GetFilesystemOptions.InternalData has type %T, wanted gofer.InternalFilesystemOptions", opts.InternalData)
-		return nil, nil, linuxerr.EINVAL
-	}
-	// If !ok, iopts being the zero value is correct.
-
 	// Construct the filesystem object.
-	devMinor, err := vfsObj.GetAnonBlockDevMinor()
+	allocateMinor := vfsObj.GetAnonBlockDevMinor
+	if fsopts.virtualInodeNumbers {
+		allocateMinor = vfsObj.GetBackingDevMinor
+	}
+	devMinor, err := allocateMinor()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -703,6 +727,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
 
+	fs.opts.fd = transportFD.Release()
 	rootInode, rootHostFD, err := fs.initClientAndGetRoot(ctx)
 	if err != nil {
 		fs.vfsfs.DecRef(ctx)
@@ -722,14 +747,19 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	// caller, and the other is held by fs to prevent the root from being "cached"
 	// and subsequently evicted.
 	fs.root.refs = atomicbitops.FromInt64(2)
+	if mountDisconnect != nil {
+		*mountDisconnect = fs.client.Disconnected()
+	}
 	return &fs.vfsfs, &fs.root.vfsd, nil
 }
 
 // initClientAndGetRoot initializes fs.client and returns the root inode for
 // this mount point. It handles the attach point (fs.opts.aname) resolution.
+// It consumes fs.opts.fd on both success and failure.
 func (fs *filesystem) initClientAndGetRoot(ctx context.Context) (lisafs.Inode, int, error) {
 	sock, err := unet.NewSocket(fs.opts.fd)
 	if err != nil {
+		_ = unix.Close(fs.opts.fd)
 		return lisafs.Inode{}, -1, err
 	}
 
@@ -798,8 +828,8 @@ func getFDFromMountOptionsMap(ctx context.Context, mopts map[string]string) (int
 		return -1, linuxerr.EINVAL
 	}
 	delete(mopts, moptReadFD)
-	rfd, err := strconv.Atoi(rfdstr)
-	if err != nil {
+	rfd, err := strconv.ParseInt(rfdstr, 10, 32)
+	if err != nil || rfd < 0 {
 		ctx.Warningf("gofer.getFDFromMountOptionsMap: invalid read FD: %s=%s", moptReadFD, rfdstr)
 		return -1, linuxerr.EINVAL
 	}
@@ -809,8 +839,8 @@ func getFDFromMountOptionsMap(ctx context.Context, mopts map[string]string) (int
 		return -1, linuxerr.EINVAL
 	}
 	delete(mopts, moptWriteFD)
-	wfd, err := strconv.Atoi(wfdstr)
-	if err != nil {
+	wfd, err := strconv.ParseInt(wfdstr, 10, 32)
+	if err != nil || wfd < 0 {
 		ctx.Warningf("gofer.getFDFromMountOptionsMap: invalid write FD: %s=%s", moptWriteFD, wfdstr)
 		return -1, linuxerr.EINVAL
 	}
@@ -818,11 +848,12 @@ func getFDFromMountOptionsMap(ctx context.Context, mopts map[string]string) (int
 		ctx.Warningf("gofer.getFDFromMountOptionsMap: read FD (%d) and write FD (%d) must be equal", rfd, wfd)
 		return -1, linuxerr.EINVAL
 	}
-	return rfd, nil
+	return int(rfd), nil
 }
 
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	ctx = maintenanceIO(ctx)
 	fs.released.Store(1)
 
 	mf := fs.mf
@@ -876,9 +907,13 @@ func (fs *filesystem) Release(ctx context.Context) {
 	}
 
 	vfsObj := fs.vfsfs.VirtualFilesystem()
-	vfsObj.PutAnonBlockDevMinor(fs.devMinor)
+	if fs.opts.virtualInodeNumbers {
+		vfsObj.PutBackingDevMinor(fs.devMinor)
+	} else {
+		vfsObj.PutAnonBlockDevMinor(fs.devMinor)
+	}
 	for _, devMinor := range fs.devMinorByHostDev {
-		vfsObj.PutAnonBlockDevMinor(devMinor)
+		vfsObj.PutBackingDevMinor(devMinor)
 	}
 }
 
@@ -1152,6 +1187,7 @@ func (i *inode) cachedMetadataAuthoritative() bool {
 }
 
 func (i *inode) destroy(ctx context.Context, d *dentry) {
+	ctx = maintenanceIO(ctx)
 	i.handleMu.Lock()
 	defer i.handleMu.Unlock()
 	i.dataMu.Lock()
@@ -1364,7 +1400,7 @@ func (fs *filesystem) devMinorFromKey(key inoKey) (uint32, error) {
 
 // Preconditions: fs.devMu is locked.
 func (fs *filesystem) newDevMinorLocked(dev uint64) (uint32, error) {
-	devMinor, err := fs.vfsfs.VirtualFilesystem().GetAnonBlockDevMinor()
+	devMinor, err := fs.vfsfs.VirtualFilesystem().GetBackingDevMinor()
 	if err != nil {
 		return 0, err
 	}
@@ -1400,17 +1436,24 @@ func (fs *filesystem) restoreDevMinor(key inoKey, saved uint32) (uint32, error) 
 	return saved, nil
 }
 
-// releaseDevMinors releases the minor device numbers in prevDevMinors, the
-// devMinorByHostDev saved at checkpoint, that restore did not reuse.
-func (fs *filesystem) releaseDevMinors(prevDevMinors map[uint64]uint32) {
+func (fs *filesystem) reconcileDevMinors(prevDevMinors map[uint64]uint32) error {
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	fs.devMu.Lock()
 	defer fs.devMu.Unlock()
-	for _, devMinor := range prevDevMinors {
-		if !hasDevMinor(fs.devMinorByHostDev, devMinor) {
-			vfsObj.PutAnonBlockDevMinor(devMinor)
+	for dev, minor := range prevDevMinors {
+		if hasDevMinor(fs.devMinorByHostDev, minor) {
+			continue
 		}
+		if !vfsObj.BackingDevMinorPinned(minor) {
+			vfsObj.PutBackingDevMinor(minor)
+			continue
+		}
+		if other, ok := fs.devMinorByHostDev[dev]; ok {
+			return fmt.Errorf("host device %d:%d restored as minor %d conflicts with pinned minor %d", unix.Major(dev), unix.Minor(dev), other, minor)
+		}
+		fs.devMinorByHostDev[dev] = minor
 	}
+	return nil
 }
 
 // restoreInoKey records the host identity of a restored inode, and updates
@@ -2595,13 +2638,19 @@ func (d *dentry) syncRemoteFileLocked(ctx context.Context, dataOnly bool) error 
 }
 
 func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dataOnly bool) error {
+	var cursor writebackCursor
+	return memmap.WithBackingIO(ctx, func(ctx context.Context) error {
+		return d.syncCachedFileOnce(ctx, forFilesystemSync, dataOnly, &cursor)
+	})
+}
+
+func (d *dentry) syncCachedFileOnce(ctx context.Context, forFilesystemSync, dataOnly bool, cursor *writebackCursor) error {
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
 	if d.inode.isWriteHandleOk() {
 		// Write back dirty pages to the remote file.
 		d.inode.dataMu.Lock()
-		h := d.inode.writeHandle()
-		err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), d.inode.fs.mf, h.writeFromBlocksAt)
+		err := cursor.syncLocked(ctx, d.inode, memmap.MappableRange{End: math.MaxUint64})
 		d.inode.dataMu.Unlock()
 		if err != nil {
 			return err

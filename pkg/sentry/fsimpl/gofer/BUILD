@@ -67,6 +67,7 @@ go_template_instance(
 go_library(
     name = "gofer",
     srcs = [
+        "backing_io.go",
         "dentry_list.go",
         "directfs_inode.go",
         "directory.go",
@@ -138,20 +139,33 @@ go_library(
 
 go_test(
     name = "gofer_test",
-    srcs = ["gofer_test.go"],
+    srcs = [
+        "backing_io_test.go",
+        "gofer_test.go",
+        "io_accounting_test.go",
+        "io_dispatch_bench_test.go",
+        "mount_transport_test.go",
+    ],
     embed = [":gofer"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/fd",
         "//pkg/fspath",
         "//pkg/hostarch",
         "//pkg/lisafs",
+        "//pkg/safemem",
+        "//pkg/sentry/checkpoint",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/pipe",
         "//pkg/sentry/ktime",
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
+        "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/unet",

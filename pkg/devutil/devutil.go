@@ -58,6 +58,11 @@ func NewGoferClient(ctx context.Context, contName string, fd int) (*GoferClient,
 	}, nil
 }
 
+// Disconnected reports termination of the device gofer connection.
+func (g *GoferClient) Disconnected() <-chan struct{} {
+	return g.clientFD.Client().Disconnected()
+}
+
 // Close closes the LISAFS connection.
 func (g *GoferClient) Close() {
 	// Close the connection to the server. This implicitly closes all FDs.

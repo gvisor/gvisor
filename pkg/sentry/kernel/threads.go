@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
@@ -78,6 +79,9 @@ type TaskSet struct {
 	//
 	// +checklocks:mu
 	stopCount int32 `state:"nosave"`
+
+	// User copies may fault while holding locks ordered after mu.
+	aioDrain atomic.Pointer[chan struct{}] `state:"nosave"`
 
 	// liveTasks is the number of tasks in the TaskSet whose goroutines have
 	// not exited.

@@ -200,6 +200,9 @@ func (ts *TaskSet) BeginExternalStop() {
 	if ts.stopCount <= 0 {
 		panic(fmt.Sprintf("Invalid stopCount: %d", ts.stopCount))
 	}
+	if ts.stopCount == 1 {
+		close(ts.ioDrain())
+	}
 	if ts.Root == nil {
 		return
 	}
@@ -238,6 +241,10 @@ func (ts *TaskSet) EndExternalStop() {
 	ts.stopCount--
 	if ts.stopCount < 0 {
 		panic(fmt.Sprintf("Invalid stopCount: %d", ts.stopCount))
+	}
+	if ts.stopCount == 0 {
+		ch := make(chan struct{})
+		ts.aioDrain.Store(&ch)
 	}
 	if ts.Root == nil {
 		return

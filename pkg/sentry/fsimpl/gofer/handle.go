@@ -16,10 +16,12 @@ package gofer
 
 import (
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -33,8 +35,9 @@ var noHandle = handle{
 //
 // These are explicitly not savable.
 type handle struct {
-	fdLisa lisafs.ClientFD
-	fd     int32 // -1 if unavailable
+	fdLisa  lisafs.ClientFD
+	fd      int32  // -1 if unavailable
+	storage *inode // non-nil only for handles performing regular-file backing transfers
 }
 
 func (h *handle) close(ctx context.Context) {
@@ -51,21 +54,110 @@ func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offs
 	if dsts.IsEmpty() {
 		return 0, nil
 	}
+	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingRead, dsts.NumBytes())
+	if err != nil {
+		return 0, err
+	}
+	var done, backingBytes uint64
+	reads := uint64(1)
+	for !dsts.IsEmpty() {
+		chunk := dsts
+		if grant != nil {
+			chunk = dsts.TakeFirst64(maxBackingIOBytes)
+			grant.Dispatch(ctx, chunk.NumBytes(), reads)
+		}
+		var n, read uint64
+		n, read, err = h.readChunk(ctx, chunk, offset+done)
+		if grant != nil {
+			grant.Complete(kernel.BackingIOStats{ReadBytes: read, Reads: min(reads, read)})
+			reads = 0
+		}
+		done += n
+		backingBytes += read
+		if err != nil || n != chunk.NumBytes() {
+			break
+		}
+		dsts = dsts.DropFirst64(n)
+	}
+	if backingBytes != 0 && h.storage != nil {
+		account.AccountRead(linux.UNNAMED_MAJOR, h.storage.devMinor, backingBytes)
+	}
+	return done, err
+}
+
+func (h *handle) readChunk(ctx context.Context, dsts safemem.BlockSeq, offset uint64) (copied, read uint64, err error) {
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
 		n, err := hostfd.Preadv2(h.fd, dsts, int64(offset), 0 /* flags */)
 		ctx.UninterruptibleSleepFinish()
-		return n, err
+		return n, n, err
 	}
 	rw := getHandleReadWriter(ctx, h, int64(offset))
 	defer putHandleReadWriter(rw)
-	return safemem.FromIOReader{rw}.ReadToBlocks(dsts)
+	n, err := safemem.FromIOReader{rw}.ReadToBlocks(dsts)
+	return n, rw.off - offset, err
+}
+
+type admittedWrite struct {
+	h       *handle
+	account kernel.TaskIOAccounting
+	grant   kernel.BackingIOGrant
+}
+
+func (h *handle) admitWrite(ctx context.Context, bytes uint64) (admittedWrite, error) {
+	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingWrite, bytes)
+	return admittedWrite{h: h, account: account, grant: grant}, err
 }
 
 func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
 	if srcs.IsEmpty() {
 		return 0, nil
 	}
+	write, err := h.admitWrite(ctx, srcs.NumBytes())
+	if err != nil {
+		if retry, ok := ctx.Value(backingIOKey{}).(*backingIO); !ok || retry != nil {
+			return 0, err
+		}
+		wait := err.(*backingIO)
+		_, release, err := wait.WaitForBackingIO(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer release()
+		write.account, write.grant = wait.account, wait.grant
+	}
+	return write.writeAt(ctx, srcs, offset)
+}
+
+func (w admittedWrite) writeAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
+	var done uint64
+	var err error
+	writes := uint64(1)
+	for !srcs.IsEmpty() {
+		chunk := srcs
+		if w.grant != nil {
+			chunk = srcs.TakeFirst64(maxBackingIOBytes)
+			w.grant.Dispatch(ctx, chunk.NumBytes(), writes)
+		}
+		var n uint64
+		n, err = w.h.writeChunk(ctx, chunk, offset+done)
+		if w.grant != nil {
+			w.grant.Complete(kernel.BackingIOStats{WriteBytes: n, Writes: min(writes, n)})
+			writes = 0
+		}
+		done += n
+		if err != nil || n != chunk.NumBytes() {
+			break
+		}
+		srcs = srcs.DropFirst64(n)
+	}
+	if done != 0 && w.h.storage != nil {
+		w.account.AccountWrite(linux.UNNAMED_MAJOR, w.h.storage.devMinor, done)
+	}
+	return done, err
+}
+
+func (h *handle) writeChunk(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
 		n, err := hostfd.Pwritev2(h.fd, srcs, int64(offset), 0 /* flags */)
