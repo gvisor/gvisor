@@ -623,10 +623,81 @@ func TestGoferReclaimByChargeAcrossCacheOffsets(t *testing.T) {
 			t.Errorf("page %d still cached = %t, want %t", j, got, want)
 		}
 	}
-	mf.StartEvictions()
-	mf.WaitForEvictions()
+	if err := mf.DrainEvictions(); err != nil {
+		t.Fatal(err)
+	}
 	if !i.cache.IsEmpty() {
 		t.Fatal("checkpoint did not drain the remaining cache ranges")
+	}
+}
+
+func TestGoferDirtyPageSurvivesFailedEviction(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+	fd, err := memutil.CreateMemFD("gofer-dirty-cache", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "gofer-dirty-cache")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionDisabled})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	i := &inode{fs: &filesystem{mf: mf}, impl: &directfsInode{}}
+	defer i.cache.DropAll(mf)
+	defer i.dirty.RemoveAllAndAccount()
+	i.writeFD.Store(int32(full.Fd()))
+	page := uint64(hostarch.PageSize)
+	i.size.Store(page)
+	mr := memmap.MappableRange{End: page}
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.PageCache, ReaderFunc: safemem.ZeroSeq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := mf.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.Head().ToSlice()[0] = 42
+	mf.SetReclaimPolicy(func(*pgalloc.Reclaim) {})
+	i.dataMu.Lock()
+	i.cache.InsertRange(mr, fr.Start)
+	i.dirty.KeepDirty(mr)
+	i.dirty.AllowClean(mr)
+	i.updateCacheReclaimabilityLocked(mr)
+	i.dataMu.Unlock()
+	mf.WaitForEvictions()
+	mf.SetReclaimPolicy(nil)
+	mf.WaitForEvictions()
+	if i.cache.IsEmpty() || i.dirty.IsEmpty() {
+		t.Fatal("removing protection lost a dirty page after failed writeback")
+	}
+	if err := mf.DrainEvictions(); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("checkpoint drain: got %v, want ENOSPC", err)
+	}
+	if i.cache.IsEmpty() || i.dirty.IsEmpty() {
+		t.Fatal("checkpoint lost a dirty page after failed writeback")
+	}
+	dst, err := os.CreateTemp(t.TempDir(), "writeback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	i.writeFD.Store(int32(dst.Fd()))
+	if err := mf.DrainEvictions(); err != nil {
+		t.Fatal(err)
+	}
+	var got [1]byte
+	if _, err := dst.ReadAt(got[:], 0); err != nil || got[0] != 42 || !i.cache.IsEmpty() || !i.dirty.IsEmpty() {
+		t.Fatalf("retry: first byte = %d, err = %v, want persisted data and empty cache", got[0], err)
 	}
 }
 

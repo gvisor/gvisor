@@ -52,8 +52,9 @@ func newReclaimHierarchy(t *testing.T) (*memory, *pgalloc.MemoryFile) {
 	fs.pauseMemoryEnforcer()
 	t.Cleanup(func() {
 		fs.Shutdown()
-		mf.StartEvictions()
-		mf.WaitForEvictions()
+		if err := mf.DrainEvictions(); err != nil {
+			t.Error(err)
+		}
 		mf.Destroy()
 	})
 	return root, mf
@@ -94,15 +95,11 @@ func cacheForGroup(t *testing.T, m *memory) *cachePage {
 	return p
 }
 
-func (p *cachePage) Evict(ctx context.Context, er pgalloc.EvictableRange) {
-	p.mf.DecRef(p.fr)
-	p.fr = memmap.FileRange{}
-}
-
 func (p *cachePage) Reclaim(ctx context.Context, r *pgalloc.Reclaim) {
 	if p.fr.Length() != 0 && r.NextRange(p.fr).Length() != 0 && !p.writebackFailed {
 		p.mf.MarkAllUnevictable(p)
-		p.Evict(ctx, pgalloc.EvictableRange{End: p.fr.Length()})
+		p.mf.DecRef(p.fr)
+		p.fr = memmap.FileRange{}
 		r.Reclaimed()
 	}
 }
@@ -134,8 +131,9 @@ func TestMemoryPressureFallsBackToLowButNotMin(t *testing.T) {
 	if last.fr.Length() != 0 || protected.fr.Length() == 0 || soft.localEvents[memoryHitLow].Load() != 1 {
 		t.Fatalf("second pressure: low %v, min %v, low events %d; want only min retained and one low event", last.fr, protected.fr, soft.localEvents[memoryHitLow].Load())
 	}
-	mf.StartEvictions()
-	mf.WaitForEvictions()
+	if err := mf.DrainEvictions(); err != nil {
+		t.Fatal(err)
+	}
 	if protected.fr.Length() != 0 {
 		t.Fatal("checkpoint drain left protected cache behind")
 	}
@@ -148,6 +146,7 @@ func TestMemoryPressureAfterFailedWriteback(t *testing.T) {
 	writeMemoryThreshold(t, soft, thresholdLow, 1)
 	dirty := cacheForGroup(t, other)
 	dirty.writebackFailed = true
+	defer func() { dirty.writebackFailed = false }()
 	clean := cacheForGroup(t, soft)
 
 	mf.StartReclaim(pgalloc.ReclaimPressure)
