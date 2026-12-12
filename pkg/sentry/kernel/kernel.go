@@ -686,12 +686,9 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	pipeMount := k.vfs.NewDisconnectedMount(pipeFilesystem, nil, &vfs.MountOptions{Internal: true})
 	k.pipeMount = pipeMount
 
-	nsfsFilesystem, err := nsfs.NewFilesystem(&k.vfs)
-	if err != nil {
-		return fmt.Errorf("failed to create nsfs filesystem: %v", err)
+	if err := k.initNSFSMount(ctx); err != nil {
+		return err
 	}
-	defer nsfsFilesystem.DecRef(ctx)
-	k.nsfsMount = k.vfs.NewDisconnectedMount(nsfsFilesystem, nil, &vfs.MountOptions{Internal: true})
 	k.rootUserNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootUserNamespace))
 	k.rootNetworkNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootNetworkNamespace))
 	k.rootIPCNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootIPCNamespace))
@@ -749,6 +746,16 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.rootCgroupNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootCgroupNamespace))
 
 	k.MaxKeySetSize = atomicbitops.FromInt32(auth.MaxSetSize)
+	return nil
+}
+
+func (k *Kernel) initNSFSMount(ctx context.Context) error {
+	nsfsFilesystem, err := nsfs.NewFilesystem(&k.vfs)
+	if err != nil {
+		return fmt.Errorf("failed to create nsfs filesystem: %v", err)
+	}
+	defer nsfsFilesystem.DecRef(ctx)
+	k.nsfsMount = k.vfs.NewDisconnectedMount(nsfsFilesystem, nil, &vfs.MountOptions{Internal: true})
 	return nil
 }
 

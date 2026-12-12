@@ -16,18 +16,57 @@ package kernel
 
 import (
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // AIOCallback is an function that does asynchronous I/O on behalf of a task.
 type AIOCallback func(context.Context)
 
-// QueueAIO queues an AIOCallback which will be run asynchronously.
+type aioContext struct {
+	taskAsyncContext
+	creds *auth.Credentials
+}
+
+// Value implements context.Context.Value.
+func (ctx *aioContext) Value(key any) any {
+	if key == auth.CtxCredentials {
+		return ctx.creds
+	}
+	return ctx.taskAsyncContext.Value(key)
+}
+
+func (t *Task) snapshotAIOContext() *aioContext {
+	return &aioContext{
+		taskAsyncContext: taskAsyncContext{fallbackTask: fallbackTask{t}},
+		creds:            t.Credentials(),
+	}
+}
+
+func (ctx *aioContext) pinUserNamespace() refs.RefCounter {
+	ns := ctx.creds.UserNamespace
+	if inode := ns.TryGetInode(); inode != nil {
+		return inode
+	}
+	return nil
+}
+
+// QueueAIO queues an AIOCallback which will be run asynchronously with the
+// credentials t has when QueueAIO is called.
 func (t *Task) QueueAIO(cb AIOCallback) {
-	ctx := t.AsyncContext()
+	ctx := t.snapshotAIOContext()
+	usernsRef := ctx.pinUserNamespace()
+	dom := vfs.LandlockDomainOf(ctx.creds)
+	dom.IncRef()
 	wg := &t.TaskSet().aioGoroutines
 	wg.Add(1)
 	go func() {
+		defer wg.Done()
+		if usernsRef != nil {
+			defer usernsRef.DecRef(ctx)
+		}
+		defer dom.DecRef(ctx)
 		cb(ctx)
-		wg.Done()
 	}()
 }
