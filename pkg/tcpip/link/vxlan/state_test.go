@@ -24,13 +24,81 @@ import (
 
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/pipe"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
+
+func TestResolvedVXLANQueueAcrossCheckpoint(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              &faketime.NullClock{},
+	})
+	t.Cleanup(s.Destroy)
+	s.SetRemoveConf(true)
+	underlay := ip4(10, 0, 0, 1)
+	addUnderlay := func(stk *stack.Stack) *channel.Endpoint {
+		t.Helper()
+		out := channel.New(4, 1500, "")
+		if err := stk.CreateNIC(underlayNIC, out); err != nil {
+			t.Fatal(err)
+		}
+		addAddr(t, stk, underlayNIC, underlay, 24)
+		stk.SetRouteTable([]tcpip.Route{subnetRoute(underlay, underlayNIC)})
+		return out
+	}
+	out := addUnderlay(s)
+	ep, err := New(s, Config{ID: overlayNIC, VNI: 42, Group: ip4(10, 0, 0, 2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateNIC(overlayNIC, ep); err != nil {
+		t.Fatal(err)
+	}
+	local, remote := ip4(192, 0, 2, 1), ip4(192, 0, 2, 2)
+	addAddr(t, s, overlayNIC, local, 24)
+	s.AddRoute(subnetRoute(local, overlayNIC))
+	sender, sendErr := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if sendErr != nil {
+		t.Fatal(sendErr)
+	}
+	to := tcpip.FullAddress{Addr: remote, Port: 9000}
+	_, sendErr = sender.Write(bytes.NewReader([]byte("queued")), tcpip.WriteOptions{To: &to})
+	sender.Close()
+	if sendErr != nil {
+		t.Fatal(sendErr)
+	}
+	if n := out.NumQueued(); n != 0 {
+		t.Fatalf("sent %d packets before resolution", n)
+	}
+	if err := s.AddStaticNeighbor(overlayNIC, ipv4.ProtocolNumber, remote, "\x02\x00\x00\x00\x00\x02"); err != nil {
+		t.Fatal(err)
+	}
+	s.Pause()
+	before := out.NumQueued()
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, &s); err != nil {
+		t.Fatal(err)
+	}
+	var restored *stack.Stack
+	if _, err := state.Load(context.Background(), &buf, &restored); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restored.Destroy)
+	restored.ResetConfig()
+	after := addUnderlay(restored)
+	restored.Restore()
+	if got := before + after.NumQueued(); got != 1 {
+		t.Fatalf("sent %d packets before save and %d after restore, want one in total", before, after.NumQueued())
+	}
+}
 
 func TestCreateNICPreservesVXLANAcrossRestore(t *testing.T) {
 	s := stack.New(stack.Options{
