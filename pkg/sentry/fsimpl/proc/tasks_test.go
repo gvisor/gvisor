@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -506,8 +507,25 @@ func TestProcKmsgConsumesSyslog(t *testing.T) {
 		t.Fatalf("OpenAt(/proc/kmsg): %v", err)
 	}
 	defer fd.DecRef(s.Ctx)
-	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	k := kernel.KernelFromContext(s.Ctx)
+	m, err := mm.NewMemoryManager(k, k.MemoryFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.DecUsers(s.Ctx)
+	null := usermem.IOSequence{IO: m, Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{End: 1})}
+	log := k.KernelLog()
 	log.Printk(kernel.LogInfo, "proc log marker")
+	unread := log.SyslogUnreadSize()
+	for _, size := range []int{1, 0} {
+		n, err := fd.PRead(s.Ctx, null.TakeFirst(size), 37, vfs.ReadOptions{})
+		if n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("pread(NULL, %d, 37) = %d, %v, want EINVAL", size, n, err)
+		}
+		if got := log.SyslogUnreadSize(); got != unread {
+			t.Fatalf("unread after null pread = %d, want %d", got, unread)
+		}
+	}
 	empty := usermem.BytesIOSequence(nil)
 	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); err != nil || n != 0 {
 		t.Fatalf("zero-length read with data = %d, %v, want 0, nil", n, err)
@@ -526,8 +544,14 @@ func TestProcKmsgConsumesSyslog(t *testing.T) {
 	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		t.Errorf("nonblocking zero-length read after drain = %d, %v, want EAGAIN", n, err)
 	}
+	if n, err := fd.Read(s.Ctx, null, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		t.Errorf("nonblocking read(NULL) after drain = %d, %v, want EAGAIN", n, err)
+	}
 	if err := fd.SetStatusFlags(s.Ctx, s.Creds, 0); err != nil {
 		t.Fatal(err)
+	}
+	if n, err := fd.Read(s.Ctx, null, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("blocking read(NULL) after drain = %d, %v, want EINVAL", n, err)
 	}
 	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); n != 0 || err != nil {
 		t.Errorf("blocking zero-length read after drain = %d, %v, want 0, nil", n, err)
