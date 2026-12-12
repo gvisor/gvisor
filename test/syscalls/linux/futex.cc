@@ -26,6 +26,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -35,6 +36,7 @@
 #include <ctime>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,7 @@
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -187,6 +190,72 @@ int futex_unlock_pi(bool priv, std::atomic<int>* uaddr) {
   }
   return RetryEINTR(syscall)(SYS_futex, uaddr, op, nullptr, nullptr);
 }
+
+// Waits until the thread that publishes its tid in tid is sleeping. The thread
+// must publish its tid immediately before it enters a blocking syscall, so
+// that no other wait can be observed. Returns false if the thread is not
+// sleeping within 5 seconds.
+bool WaitForThreadToSleep(const std::atomic<pid_t>& tid) {
+  const absl::Time deadline = absl::Now() + absl::Seconds(5);
+  while (absl::Now() < deadline) {
+    const pid_t published = tid.load();
+    if (published != 0) {
+      const auto contents =
+          GetContents(absl::StrCat("/proc/self/task/", published, "/stat"));
+      if (contents.ok()) {
+        const std::string& stat = contents.ValueOrDie();
+        const size_t end = stat.rfind(')');
+        // The state character follows the comm field, which is in
+        // parentheses and can contain spaces and parentheses.
+        if (end != std::string::npos && end + 2 < stat.size() &&
+            stat[end + 2] == 'S') {
+          return true;
+        }
+      }
+    }
+    sched_yield();
+  }
+  return false;
+}
+
+// Waits until time. The wait sleeps, then spins during the last millisecond so
+// that the wake-up latency of the sleep does not delay the return.
+void SleepUntilPrecisely(absl::Time time) {
+  absl::SleepFor(time - absl::Now() - absl::Milliseconds(1));
+  while (absl::Now() < time) {
+  }
+}
+
+// RacingSignal sends sig to tid from a separate thread when Release is called.
+// The signal is then in flight while the caller continues, so that it can race
+// with an operation that the caller starts at the same time.
+class RacingSignal {
+ public:
+  RacingSignal(pid_t pid, pid_t tid, int sig)
+      : pid_(pid), tid_(tid), sig_(sig), thread_([this] {
+          ready_.store(true);
+          while (!go_.load()) {
+          }
+          tgkill(pid_, tid_, sig_);
+        }) {
+    // Return only when the sending thread is about to wait for go_.
+    while (!ready_.load()) {
+      sched_yield();
+    }
+  }
+
+  // Requests the signal. The sending thread enters the kernel when it
+  // observes the request.
+  void Release() { go_.store(true); }
+
+ private:
+  const pid_t pid_;
+  const pid_t tid_;
+  const int sig_;
+  std::atomic<bool> ready_ = false;
+  std::atomic<bool> go_ = false;
+  ScopedThread thread_;
+};
 
 // Fixture for futex tests parameterized by whether to use private or shared
 // futexes.
@@ -604,6 +673,303 @@ TEST_P(PrivateAndSharedFutexTest, WakeWrongKind) {
   // The value of priv passed to futex_wake is the opposite of that passed to
   // the futex_waiter; we expect this not to wake the waiter.
   EXPECT_THAT(futex_wake(!IsPrivate(), &a, 1), SyscallSucceedsWithValue(0));
+}
+
+// Number of waiter attempts per signal delay or wakeup offset in the wakeup
+// race tests.
+constexpr int kWakeRaceIterations = 10;
+
+// Timeout of the waiters in the wakeup race tests that use a timeout.
+constexpr absl::Duration kRaceTimeout = absl::Milliseconds(2);
+
+// Offsets after the nominal expiry of kRaceTimeout at which a wakeup is
+// issued, so that some wakeups land while a waiter is timing out.
+const std::vector<absl::Duration> kWakeRaceOffsets = {
+    absl::ZeroDuration(),    absl::Microseconds(15),  absl::Microseconds(30),
+    absl::Microseconds(45),  absl::Microseconds(60),  absl::Microseconds(80),
+    absl::Microseconds(100), absl::Microseconds(130), absl::Microseconds(170),
+    absl::Microseconds(220), absl::Microseconds(300), absl::Microseconds(450)};
+
+// Delays between the request for a signal and the wakeup that must race with
+// it, so that some signals interrupt a waiter while a wakeup is in flight.
+const std::vector<absl::Duration> kSignalRaceDelays = {
+    absl::ZeroDuration(),   absl::Microseconds(5),  absl::Microseconds(10),
+    absl::Microseconds(15), absl::Microseconds(20), absl::Microseconds(30),
+    absl::Microseconds(45), absl::Microseconds(60)};
+
+// A wakeup that FUTEX_WAKE counts must be reported by FUTEX_WAIT, even when a
+// signal interrupts the same wait.
+TEST_P(PrivateAndSharedFutexTest, Wait_WakeRacesSignal) {
+  DisableSave ds;
+
+  // A handler without SA_RESTART makes an interrupted FUTEX_WAIT return
+  // EINTR.
+  struct sigaction sa = {};
+  sigfillset(&sa.sa_mask);
+  sa.sa_handler = +[](int) {};
+  const auto handler_cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const pid_t pid = getpid();
+
+  for (const absl::Duration delay : kSignalRaceDelays) {
+    for (int i = 0; i < kWakeRaceIterations; i++) {
+      std::atomic<int> a(0);
+      std::atomic<pid_t> waiter_tid(0);
+      int ret = 0;
+      int wait_errno = 0;
+      // The timeout only ends the wait if its wakeup is lost.
+      const struct timespec timeout = absl::ToTimespec(kIneffectiveWakeTimeout);
+      ScopedThread waiter([&] {
+        waiter_tid.store(gettid());
+        ret = syscall(SYS_futex, &a, FUTEX_WAIT | PrivateFlag(), 0, &timeout);
+        wait_errno = errno;
+      });
+      ASSERT_TRUE(WaitForThreadToSleep(waiter_tid));
+
+      a.fetch_add(1);
+      RacingSignal signal(pid, waiter_tid.load(), SIGUSR1);
+      const absl::Time released = absl::Now();
+      signal.Release();
+      while (absl::Now() < released + delay) {
+      }
+      const int woken = futex_wake(IsPrivate(), &a, 1);
+      const int wake_errno = errno;
+      waiter.Join();
+
+      if (woken == 1) {
+        EXPECT_EQ(ret, 0) << "FUTEX_WAKE at signal delay " << delay
+                          << " counted the waiter, but FUTEX_WAIT returned "
+                             "errno "
+                          << wait_errno;
+      } else {
+        EXPECT_EQ(woken, 0)
+            << "FUTEX_WAKE at signal delay " << delay << " returned " << woken
+            << " with errno " << wake_errno;
+        EXPECT_TRUE(ret == -1 && wait_errno == EINTR)
+            << "FUTEX_WAKE at signal delay " << delay
+            << " found no waiter, but FUTEX_WAIT returned " << ret
+            << " with errno " << wait_errno;
+      }
+    }
+  }
+}
+
+// A wakeup that FUTEX_WAKE counts must be reported by FUTEX_WAIT, even when
+// the timeout of the same wait expires.
+TEST_P(PrivateAndSharedFutexTest, Wait_WakeRacesTimeout) {
+  DisableSave ds;
+
+  for (const absl::Duration offset : kWakeRaceOffsets) {
+    for (int i = 0; i < kWakeRaceIterations; i++) {
+      std::atomic<int> a(0);
+      std::atomic<int64_t> start_nanos(0);
+      int ret = 0;
+      int wait_errno = 0;
+      ScopedThread waiter([&] {
+        start_nanos.store(absl::ToUnixNanos(absl::Now()));
+        const struct timespec timeout = absl::ToTimespec(kRaceTimeout);
+        ret = syscall(SYS_futex, &a, FUTEX_WAIT | PrivateFlag(), 0, &timeout);
+        wait_errno = errno;
+      });
+
+      while (start_nanos.load() == 0) {
+        sched_yield();
+      }
+      SleepUntilPrecisely(absl::FromUnixNanos(start_nanos.load()) +
+                          kRaceTimeout + offset);
+      // The futex word is not changed, so that a waiter that has not yet
+      // entered FUTEX_WAIT times out instead of returning EAGAIN.
+      const int woken = futex_wake(IsPrivate(), &a, 1);
+      const int wake_errno = errno;
+      waiter.Join();
+
+      if (woken == 1) {
+        EXPECT_EQ(ret, 0) << "FUTEX_WAKE at offset " << offset
+                          << " counted the waiter, but FUTEX_WAIT returned "
+                             "errno "
+                          << wait_errno;
+      } else {
+        EXPECT_EQ(woken, 0) << "FUTEX_WAKE at offset " << offset << " returned "
+                            << woken << " with errno " << wake_errno;
+        EXPECT_TRUE(ret == -1 && wait_errno == ETIMEDOUT)
+            << "FUTEX_WAKE at offset " << offset
+            << " found no waiter, but FUTEX_WAIT returned " << ret
+            << " with errno " << wait_errno;
+      }
+    }
+  }
+}
+
+// A wakeup that FUTEX_WAKE_BITSET counts must be reported by
+// FUTEX_WAIT_BITSET, even when the absolute timeout of the same wait
+// expires. FUTEX_WAIT_BITSET takes an absolute CLOCK_MONOTONIC deadline
+// when FUTEX_CLOCK_REALTIME is not set.
+TEST_P(PrivateAndSharedFutexTest, WaitBitset_WakeRacesTimeout) {
+  DisableSave ds;
+
+  // The wake mask must match the bitmask of the waiter.
+  constexpr int kBitset = 0b01001000;
+
+  for (const absl::Duration offset : kWakeRaceOffsets) {
+    for (int i = 0; i < kWakeRaceIterations; i++) {
+      std::atomic<int> a(0);
+      int ret = 0;
+      int wait_errno = 0;
+      timespec start;
+      ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &start), SyscallSucceeds());
+      const absl::Time start_time = absl::Now();
+      const absl::Time start_mono =
+          absl::UnixEpoch() + absl::Seconds(start.tv_sec) +
+          absl::Nanoseconds(start.tv_nsec);
+      const struct timespec deadline =
+          absl::ToTimespec(start_mono + kRaceTimeout);
+      const absl::Time wake_time = start_time + kRaceTimeout + offset;
+      ScopedThread waiter([&] {
+        ret = syscall(SYS_futex, &a, FUTEX_WAIT_BITSET | PrivateFlag(), 0,
+                      &deadline, nullptr, kBitset);
+        wait_errno = errno;
+      });
+      SleepUntilPrecisely(wake_time);
+      // The futex word is not changed, so that a waiter that has not yet
+      // entered FUTEX_WAIT_BITSET times out instead of returning EAGAIN.
+      const int woken = futex_wake_bitset(IsPrivate(), &a, 1, kBitset);
+      const int wake_errno = errno;
+      waiter.Join();
+
+      if (woken == 1) {
+        EXPECT_EQ(ret, 0) << "FUTEX_WAKE_BITSET at offset " << offset
+                          << " counted the waiter, but FUTEX_WAIT_BITSET "
+                             "returned errno "
+                          << wait_errno;
+      } else {
+        EXPECT_EQ(woken, 0)
+            << "FUTEX_WAKE_BITSET at offset " << offset << " returned "
+            << woken << " with errno " << wake_errno;
+        EXPECT_TRUE(ret == -1 && wait_errno == ETIMEDOUT)
+            << "FUTEX_WAKE_BITSET at offset " << offset
+            << " found no waiter, but FUTEX_WAIT_BITSET returned " << ret
+            << " with errno " << wait_errno;
+      }
+    }
+  }
+}
+
+// An ownership transfer that FUTEX_UNLOCK_PI completes must be reported by
+// FUTEX_LOCK_PI, even when a signal or a timeout interrupts the same wait.
+TEST_P(PrivateAndSharedFutexTest, LockPI_WakeRacesSignalOrTimeout) {
+  DisableSave ds;
+
+  struct sigaction sa = {};
+  sigfillset(&sa.sa_mask);
+  sa.sa_handler = +[](int) {};
+  const auto handler_cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const pid_t pid = getpid();
+  const int owner = gettid();
+
+  // Unlocks the futex race_delay after a signal is requested, if signaled.
+  // Otherwise unlocks it race_delay after the nominal expiry of a timeout
+  // that interrupts the waiter.
+  const auto attempt = [&](bool signaled, absl::Duration race_delay) {
+    const absl::Duration timeout =
+        signaled ? kIneffectiveWakeTimeout : kRaceTimeout;
+    std::atomic<int> a(0);
+    ASSERT_THAT(futex_lock_pi(IsPrivate(), &a), SyscallSucceeds());
+
+    std::atomic<pid_t> waiter_tid(0);
+    std::atomic<int64_t> start_nanos(0);
+    int ret = 0;
+    int wait_errno = 0;
+    int word = 0;
+    int unlock_ret = 0;
+    int unlock_errno = 0;
+    ScopedThread waiter([&] {
+      waiter_tid.store(gettid());
+      const int64_t start = absl::ToUnixNanos(absl::Now());
+      start_nanos.store(start);
+      // FUTEX_LOCK_PI takes an absolute CLOCK_REALTIME timeout.
+      const struct timespec deadline =
+          absl::ToTimespec(absl::FromUnixNanos(start) + timeout);
+      ret = syscall(SYS_futex, &a, FUTEX_LOCK_PI | PrivateFlag(), 0, &deadline,
+                    nullptr, 0);
+      wait_errno = errno;
+      word = a.load();
+      if (ret == 0) {
+        // The new owner releases the lock through the kernel.
+        unlock_ret = syscall(SYS_futex, &a, FUTEX_UNLOCK_PI | PrivateFlag(), 0,
+                             nullptr, nullptr, 0);
+        unlock_errno = errno;
+      }
+    });
+
+    // FUTEX_LOCK_PI sets FUTEX_WAITERS before the waiter blocks.
+    const int contended = owner | FUTEX_WAITERS;
+    const absl::Time queued_by = absl::Now() + absl::Seconds(5);
+    while (a.load() != contended && absl::Now() < queued_by) {
+      sched_yield();
+    }
+    ASSERT_EQ(a.load(), contended);
+
+    std::optional<RacingSignal> signal;
+    if (signaled) {
+      while (waiter_tid.load() == 0 || (a.load() & FUTEX_WAITERS) == 0) { sched_yield(); }
+      signal.emplace(pid, waiter_tid.load(), SIGUSR1);
+      const absl::Time released = absl::Now();
+      signal->Release();
+      while (absl::Now() < released + race_delay) {
+      }
+    } else {
+      while (start_nanos.load() == 0) {
+        sched_yield();
+      }
+      SleepUntilPrecisely(absl::FromUnixNanos(start_nanos.load()) + timeout +
+                          race_delay);
+    }
+    ASSERT_THAT(futex_unlock_pi(IsPrivate(), &a), SyscallSucceeds());
+    signal.reset();
+    waiter.Join();
+
+    // FUTEX_UNLOCK_PI transfers ownership to the waiter or to nobody. An
+    // unreported transfer leaves the lock owned by a task that does not hold
+    // it.
+    const bool transferred = (word & FUTEX_TID_MASK) == waiter_tid.load();
+    EXPECT_EQ(ret == 0, transferred)
+        << "FUTEX_LOCK_PI returned " << ret << " with errno " << wait_errno
+        << ", and the futex word is " << word;
+    if (transferred) {
+      EXPECT_EQ(unlock_ret, 0) << "FUTEX_UNLOCK_PI by the new owner failed "
+                                  "with errno "
+                               << unlock_errno;
+      EXPECT_EQ(a.load(), 0);
+    } else if (signaled) {
+      // Native Linux may restart FUTEX_LOCK_PI after the signal
+      // (ERESTARTNOINTR), so the wait can still expire as ETIMEDOUT
+      // instead of returning EINTR. The invariant under test is the
+      // reported-transfer check above.
+      EXPECT_TRUE(ret == -1 &&
+                  (wait_errno == EINTR || wait_errno == ETIMEDOUT))
+          << "FUTEX_LOCK_PI without ownership transfer returned " << ret
+          << " with errno " << wait_errno << ", wanted EINTR or ETIMEDOUT";
+    } else {
+      EXPECT_TRUE(ret == -1 && wait_errno == ETIMEDOUT)
+          << "FUTEX_LOCK_PI without ownership transfer returned " << ret
+          << " with errno " << wait_errno << ", wanted ETIMEDOUT";
+    }
+    // A lock that the waiter did not release must not block the next
+    // attempt.
+    a.store(0);
+  };
+
+  for (const absl::Duration delay : kSignalRaceDelays) {
+    for (int i = 0; i < kWakeRaceIterations; i++) {
+      attempt(true, delay);
+    }
+  }
+  for (const absl::Duration offset : kWakeRaceOffsets) {
+    for (int i = 0; i < kWakeRaceIterations; i++) {
+      attempt(false, offset);
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedPrivate, PrivateAndSharedFutexTest,

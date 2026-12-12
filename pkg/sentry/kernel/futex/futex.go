@@ -719,6 +719,34 @@ func (m *Manager) WaitComplete(w *Waiter, t Target) {
 	w.key.release(t)
 }
 
+// CompleteWait is WaitComplete for a waiter whose block on w.C returned
+// blockErr. It reports whether w was woken.
+//
+// When a wakeup races an interrupt or timeout, the block can consume the
+// interrupt or timeout and leave the wakeup unread in w.C. A waker that
+// counted w, or transferred PI lock ownership to w, has already committed
+// that effect, so CompleteWait consumes the unread wakeup and reports true.
+//
+// blockErr must be the error returned by the block on w.C. It must be nil
+// only if that block received from w.C.
+//
+// The caller must not hold the waiter's current bucket mutex.
+func (m *Manager) CompleteWait(w *Waiter, t Target, blockErr error) bool {
+	m.WaitComplete(w, t)
+	if blockErr == nil {
+		return true
+	}
+	// A waker removes w and sends the wakeup while holding the bucket mutex.
+	// WaitComplete returns with w in no bucket, so the wakeup has been sent
+	// or can no longer be sent.
+	select {
+	case <-w.C:
+		return true
+	default:
+		return false
+	}
+}
+
 // LockPI attempts to lock the futex following the Priority-inheritance futex
 // rules. The lock is acquired only when 'addr' points to 0. The TID of the
 // calling task is set to 'addr' to indicate the futex is owned. It returns true
