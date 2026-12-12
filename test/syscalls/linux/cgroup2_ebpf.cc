@@ -1556,7 +1556,16 @@ TEST_F(BpfFsTest, GetRejectsOrdinaryFileThroughReadOnlyBind) {
               PosixErrorIs(ENOENT));
 }
 
+static bool bpfObjectCallsReachValidation() {
+  if (IsRunningOnGvisor()) {
+    return true;
+  }
+  const int rc = bpf(BPF_OBJ_PIN, reinterpret_cast<void*>(-1), 1);
+  return rc != -1 || (errno != EPERM && errno != ENOSYS);
+}
+
 TEST(BpfObjectTest, EmptyPinAttributeDoesNotAccessUserMemory) {
+  SKIP_IF(!bpfObjectCallsReachValidation());
   const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
@@ -1570,6 +1579,7 @@ TEST(BpfObjectTest, EmptyPinAttributeDoesNotAccessUserMemory) {
 }
 
 TEST(BpfObjectTest, DistinguishesUnionPaddingFromExtensions) {
+  SKIP_IF(!bpfObjectCallsReachValidation());
   if (!IsRunningOnGvisor()) {
     const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
     SKIP_IF(version.major != 6 || version.minor < 9 || version.minor >= 18);
