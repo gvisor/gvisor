@@ -34,6 +34,7 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -4182,6 +4183,11 @@ TEST(ProcSysVmOvercommitMemory, EnforcesCommitments) {
   for (int flags : {MAP_PRIVATE, MAP_PRIVATE | MAP_NORESERVE, MAP_SHARED}) {
     EXPECT_THAT(MmapAnon(kPageSize, PROT_READ | PROT_WRITE, flags),
                 PosixErrorIs(ENOMEM));
+  }
+  const int shmid = shmget(IPC_PRIVATE, 1, 0600);
+  EXPECT_THAT(shmid, SyscallFailsWithErrno(ENOMEM));
+  if (shmid >= 0) {
+    EXPECT_THAT(shmctl(shmid, IPC_RMID, nullptr), SyscallSucceeds());
   }
   const uintptr_t old_brk = syscall(SYS_brk, 0);
   const uintptr_t grown = syscall(SYS_brk, old_brk + kPageSize);

@@ -194,6 +194,8 @@ go_test(
         "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/shm",
         "//pkg/sentry/limits",
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
