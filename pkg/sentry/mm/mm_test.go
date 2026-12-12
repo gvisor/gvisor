@@ -770,6 +770,62 @@ func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	}
 }
 
+func TestMRemapReadOnlyCommitment(t *testing.T) {
+	for _, backing := range []string{"anonymous", "private file"} {
+		t.Run(backing, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			opts := memmap.MMapOpts{
+				Length: pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+			}
+			if backing == "private file" {
+				mf := pgalloc.MemoryFileFromContext(ctx)
+				fr, err := mf.Allocate(3*pageSize, pgalloc.AllocOpts{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				file := NewSpecialMappable("private", mf, fr)
+				defer file.DecRef(ctx)
+				opts.Mappable = file
+				opts.MappingIdentity = file
+			}
+			addr, err := mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if backing == "anonymous" {
+				if _, err := mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, MRemapOpts{}); err != nil || got != addr {
+				t.Fatalf("growing read-only mapping: got (%#x, %v), want (%#x, nil)", got, err, addr)
+			}
+			if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+				t.Errorf("commitment after growth: got %d, want %d", got, 2*pageSize)
+			}
+			want := hostarch.AddrRange{Start: addr, End: addr + 2*pageSizeAddr}
+			if got, err := mm.FindVMARange(addr); err != nil || got != want {
+				t.Errorf("grown VMA: got (%v, %v), want (%v, nil)", got, err, want)
+			}
+			mm.policy.OvercommitRatio.Store(0)
+			mm.policy.OvercommitMemory.Store(2)
+			_, err = mm.MRemap(ctx, addr, 2*pageSize, 3*pageSize, MRemapOpts{})
+			wantError(t, linuxerr.ENOMEM, "growing read-only mapping at zero commit limit", err)
+			if err := mm.MUnmap(ctx, addr, 2*pageSize); err != nil {
+				t.Fatal(err)
+			}
+			if got := mm.policy.CommittedBytes(); got != 0 {
+				t.Errorf("unmapping grown VMA left %d bytes reserved", got)
+			}
+		})
+	}
+}
+
 func TestMRemapMapCountHeadroom(t *testing.T) {
 	for _, test := range []struct {
 		name       string

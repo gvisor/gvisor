@@ -223,6 +223,46 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	return vseg, ar, droppedIDs, nil
 }
 
+// +checklocks:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) growVMALocked(ctx context.Context, vseg vmaIterator, oldEnd hostarch.Addr, growth uint64) error {
+	if mm.availableVMAsLocked() < 0 {
+		return linuxerr.ENOMEM
+	}
+	ar, ok := oldEnd.ToRange(growth)
+	if !ok || !mm.applicationAddrRange().IsSupersetOf(ar) || !vseg.NextGap().availableRange().IsSupersetOf(ar) {
+		return linuxerr.ENOMEM
+	}
+	if mm.usageAS.Load()+growth > limits.FromContext(ctx).Get(limits.AS).Cur {
+		return linuxerr.ENOMEM
+	}
+	v := vseg.ValuePtr()
+	if v.committed && !mm.policy.reserve(ctx, mm.mf, growth, mm) {
+		return linuxerr.ENOMEM
+	}
+	if v.mappable != nil {
+		if err := v.mappable.AddMapping(ctx, mm, ar, vseg.mappableRange().End, v.canWriteMappableLocked()); err != nil {
+			if v.committed {
+				mm.policy.Unreserve(growth)
+			}
+			return err
+		}
+	}
+	mm.usageAS.Add(growth)
+	if v.isPrivateDataLocked() {
+		mm.dataAS += growth
+	}
+	if v.mlockMode != memmap.MLockNone {
+		mm.lockedAS += growth
+	}
+	vseg.SetEnd(ar.End)
+	vseg = mm.vmas.MergeNext(vseg)
+	if vseg.ValuePtr().mlockMode == memmap.MLockEager {
+		mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit)
+	}
+	return nil
+}
+
 type findAvailableOpts struct {
 	// These fields are equivalent to those in memmap.MMapOpts, except that:
 	//
