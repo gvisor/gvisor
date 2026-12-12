@@ -558,13 +558,13 @@ func spliceOrTee(ctx context.Context, dst, src *VFSPipeFD, count int64, removeFr
 	return n, err
 }
 
-// +checklocks:dst.mu
+// +checklocks:p.mu
 // +checklocks:src.mu
-func (dst *Pipe) spliceFromPipeLocked(src *Pipe, count int64, removeFromSrc bool) (int64, error) {
-	if !dst.HasReaders() {
+func (p *Pipe) spliceFromPipeLocked(src *Pipe, count int64, removeFromSrc bool) (int64, error) {
+	if !p.HasReaders() {
 		return 0, unix.EPIPE
 	}
-	slots := dst.freeSlotsLocked()
+	slots := p.freeSlotsLocked()
 	if slots == 0 {
 		return 0, linuxerr.ErrWouldBlock
 	}
@@ -579,7 +579,7 @@ func (dst *Pipe) spliceFromPipeLocked(src *Pipe, count int64, removeFromSrc bool
 	if srcs.IsEmpty() {
 		return 0, err
 	}
-	n, err := dst.appendLocked(int64(srcs.NumBytes()), func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := p.appendLocked(int64(srcs.NumBytes()), func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.CopySeq(dsts, srcs)
 	})
 	for i, left := 0, n; left > 0; i++ {
@@ -588,7 +588,7 @@ func (dst *Pipe) spliceFromPipeLocked(src *Pipe, count int64, removeFromSrc bool
 			buf.mergeSpace = 0
 		}
 		buf.length = min(buf.length, left)
-		dst.pushBufferLocked(buf)
+		p.pushBufferLocked(buf)
 		left -= buf.length
 	}
 	if removeFromSrc {
