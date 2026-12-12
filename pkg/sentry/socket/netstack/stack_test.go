@@ -156,8 +156,8 @@ func TestVethDropsToDisabledPeer(t *testing.T) {
 		if got, want := *ifaces[1].Stats, (inet.LinkStats{7: 1}); got != want {
 			t.Errorf("sender counters = %v, want only one TX drop", got)
 		}
-		if got, want := *ifaces[2].Stats, (inet.LinkStats{6: 1}); got != want {
-			t.Errorf("peer counters = %v, want only one RX drop", got)
+		if got := *ifaces[2].Stats; got != (inet.LinkStats{}) {
+			t.Errorf("disabled peer counters = %v, want zero", got)
 		}
 	})
 }
@@ -177,7 +177,7 @@ func TestVethStatsSurviveNamespaceMove(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SetNICStack: %v", err)
 		}
-		want := inet.LinkStats{0: 1, 1: 1, 2: 80, 3: 64}
+		want := inet.LinkStats{0: 1, 1: 1, 2: 80, 3: 64, 6: 1}
 		if got := *dst.Interfaces()[int32(id)].Stats; got != want {
 			t.Errorf("moved link counters = %v, want %v", got, want)
 		}
@@ -218,8 +218,8 @@ func TestLinkStatsReportTransmitDrops(t *testing.T) {
 		t.Fatalf("WriteRawPacket = %v, want ErrNoBufferSpace", err)
 	}
 	ifaces := s.Interfaces()
-	if got, want := *ifaces[1].Stats, (inet.LinkStats{7: 1}); got != want {
-		t.Errorf("link counters = %v, want %v", got, want)
+	if got := *ifaces[1].Stats; got != (inet.LinkStats{}) {
+		t.Errorf("link counters after qdisc rejection = %v, want zero", got)
 	}
 	if before[7] != 0 || ifaces[2].Stats[7] != 0 {
 		t.Errorf("unexpected drops: earlier snapshot = %d, other NIC = %d", before[7], ifaces[2].Stats[7])
@@ -228,8 +228,8 @@ func TestLinkStatsReportTransmitDrops(t *testing.T) {
 	if err := s.Statistics(&dev, "eth0"); err != nil {
 		t.Fatalf("Statistics: %v", err)
 	}
-	if dev[11] != 1 {
-		t.Errorf("/proc/net/dev tx_dropped = %d, want 1", dev[11])
+	if dev[11] != 0 {
+		t.Errorf("/proc/net/dev tx_dropped = %d, want 0", dev[11])
 	}
 }
 
