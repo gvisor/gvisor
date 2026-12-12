@@ -112,6 +112,9 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 		}
 		return nil, err
 	}
+	if fd.isRegularFile {
+		fd.mmapFile.ShareAccounting(&d.inode.mmapFile)
+	}
 	fd.mmapFile.SetFD(int(h.fd))
 	d.inode.fs.syncMu.Lock()
 	d.inode.fs.specialFileFDs.PushBack(fd)

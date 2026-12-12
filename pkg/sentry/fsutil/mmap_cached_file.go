@@ -25,7 +25,6 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
-	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 // MmapCachedFile implements MmapFile. It differs from MmapPreciseFile in the
@@ -58,7 +57,7 @@ type MmapCachedFile struct {
 	refs map[uint64]int64
 
 	// +checklocks:refsMu
-	memAcct FrameRefSet
+	memAcct *MappedFileAccounting
 
 	mapsMu mapsMutex `state:"nosave"`
 
@@ -178,13 +177,29 @@ func (f *MmapCachedFile) TranslateHostFD(required memmap.MappableRange) ([]memma
 	}}, err
 }
 
+// +checklocks:f.refsMu
+func (f *MmapCachedFile) accountingLocked() *MappedFileAccounting {
+	if f.memAcct == nil {
+		f.memAcct = &MappedFileAccounting{}
+	}
+	return f.memAcct
+}
+
+func (f *MmapCachedFile) ShareAccounting(inode *MmapCachedFile) {
+	inode.refsMu.Lock()
+	acct := inode.accountingLocked()
+	inode.refsMu.Unlock()
+	f.refsMu.Lock()
+	f.memAcct = acct
+	f.refsMu.Unlock()
+}
+
 // IncRef implements memmap.File.IncRef.
 func (f *MmapCachedFile) IncRef(ctx context.Context, fr memmap.FileRange) {
-	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	f.incRefUnaccounted(fr)
-	f.memAcct.IncRefAndAccount(fr, charge)
+	f.accountingLocked().IncRef(ctx, fr)
 }
 
 // AddMapping is called by implementations of memmap.Mappable.AddMapping to
@@ -234,7 +249,7 @@ func (f *MmapCachedFile) DecRef(fr memmap.FileRange) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	f.decRefUnaccounted(fr)
-	f.memAcct.DecRefAndAccount(fr)
+	f.memAcct.DecRef(fr)
 }
 
 // RemoveMapping is called by implementations of memmap.Mappable.RemoveMapping

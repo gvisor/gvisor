@@ -17,9 +17,11 @@ package fsutil
 import (
 	"math"
 
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // FrameRefSegInfo holds reference count and memory cgroup id of the segment.
@@ -62,8 +64,18 @@ func (FrameRefSetFunctions) Split(_ memmap.FileRange, val FrameRefSegInfo, _ uin
 	return val, val
 }
 
-// IncRefAndAccount charges newly referenced host pages to their first owner.
-func (s *FrameRefSet) IncRefAndAccount(fr memmap.FileRange, charge pgalloc.MemoryCgroupCharge) {
+// +stateify savable
+type MappedFileAccounting struct {
+	mu sync.Mutex `state:"nosave"`
+	// +checklocks:mu
+	frames FrameRefSet
+}
+
+func (a *MappedFileAccounting) IncRef(ctx context.Context, fr memmap.FileRange) {
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := &a.frames
 	seg, gap := s.Find(fr.Start)
 	for {
 		switch {
@@ -83,9 +95,10 @@ func (s *FrameRefSet) IncRefAndAccount(fr memmap.FileRange, charge pgalloc.Memor
 	}
 }
 
-// DecRefAndAccount removes a reference on the range fr and untracks segments
-// that are removed from memory accounting.
-func (s *FrameRefSet) DecRefAndAccount(fr memmap.FileRange) {
+func (a *MappedFileAccounting) DecRef(fr memmap.FileRange) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := &a.frames
 	seg := s.FindSegment(fr.Start)
 
 	for seg.Ok() && seg.Start() < fr.End {

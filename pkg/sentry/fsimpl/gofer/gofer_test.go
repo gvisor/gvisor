@@ -678,6 +678,62 @@ func TestRegularFileDirectWriteZeroLength(t *testing.T) {
 	}
 }
 
+func TestIndependentOpensShareHostPageCharges(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	page := uint64(hostarch.PageSize)
+	ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0666,
+		DevMinor: 1,
+		Ino:      105,
+		Size:     2 * page,
+	}, moptDisableFileHandleSharing)
+	path := t.TempDir() + "/shared"
+	if err := os.WriteFile(path, make([]byte, 2*page), 0600); err != nil {
+		t.Fatal(err)
+	}
+	open := func(length uint64) memmap.Translation {
+		t.Helper()
+		pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+		file, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { file.DecRef(ctx) })
+		fd := file.Impl().(*specialFileFD)
+		hostFD, err := unix.Open(path, unix.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd.mmapFile.SetFD(hostFD)
+		mr := memmap.MappableRange{End: length}
+		ts, err := fd.Translate(ctx, mr, mr, hostarch.Read)
+		if err != nil || len(ts) != 1 {
+			t.Fatalf("Translate(%v) = %v, %v", mr, ts, err)
+		}
+		return ts[0]
+	}
+	first, second := open(page), open(2 * page)
+	const owner, other = uint32(87), uint32(88)
+	check := func(wantFirst, wantSecond uint64) {
+		t.Helper()
+		a, _ := usage.MemoryAccounting.CopyPerCg(owner)
+		b, _ := usage.MemoryAccounting.CopyPerCg(other)
+		if a.Mapped != wantFirst || b.Mapped != wantSecond {
+			t.Errorf("mapped charges = (%d, %d), want (%d, %d)", a.Mapped, b.Mapped, wantFirst, wantSecond)
+		}
+	}
+	first.File.IncRef(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, owner), first.FileRange())
+	second.File.IncRef(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, other), second.FileRange())
+	check(page, page)
+	first.File.DecRef(first.FileRange())
+	check(page, page)
+	second.File.DecRef(second.FileRange())
+	check(0, 0)
+}
+
 func TestSpecialFileZeroLengthWrite(t *testing.T) {
 	t.Run("regular_file", func(t *testing.T) {
 		pageSize := uint64(hostarch.PageSize)
