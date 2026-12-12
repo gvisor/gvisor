@@ -69,6 +69,7 @@ func newTestSampler(samples []sample, cycles []TSCValue) *sampler {
 			cycles:  cycles,
 		},
 		overhead: defaultOverheadCycles,
+		clockID:  Monotonic,
 	}
 }
 

@@ -217,30 +217,52 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 	if !ok {
 		return c.params, c.ready
 	}
-	if newest.ref < oldest.ref || newest.before < oldest.after {
+	elapsed := newest.ref - oldest.ref
+	if c.ref.clockID == Realtime {
+		monoElapsed := newest.mono - oldest.mono
+		if elapsed < 0 || monoElapsed < 0 || (elapsed-monoElapsed).Magnitude() > ReferenceNS(time.Millisecond) {
+			c.resetLocked("Realtime clock stepped during calibration.")
+			c.ref.samples = append(c.ref.samples, newest)
+			return Parameters{}, false
+		}
+		elapsed = monoElapsed
+	}
+	if elapsed < 0 || newest.before < oldest.after {
 		c.resetLocked("Reference clock or counter went backwards.")
 		return Parameters{}, false
 	}
-	if uint64(newest.ref-oldest.ref) < uint64(ApproxUpdateInterval) {
+	if elapsed > 0 && newest.before == oldest.after {
+		c.resetLocked("Counter did not advance.")
+		return Parameters{}, false
+	}
+	if elapsed < ReferenceNS(ApproxUpdateInterval) {
 		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
 		if c.ready {
-			now, ok := c.params.ComputeTime(newest.after)
-			if !ok {
-				c.resetLocked("Unable to project the current calibration.")
-				return Parameters{}, false
+			if parked && c.ref.clockID == Realtime {
+				c.publish(Parameters{
+					BaseCycles: newest.after,
+					BaseRef:    newest.ref,
+					Frequency:  c.params.Frequency,
+				}, 0)
+			} else {
+				now, ok := c.params.ComputeTime(newest.after)
+				if !ok {
+					c.resetLocked("Unable to project the current calibration.")
+					return Parameters{}, false
+				}
+				c.publish(Parameters{
+					BaseCycles: newest.after,
+					BaseRef:    ReferenceNS(now),
+					Frequency:  c.params.Frequency,
+				}, c.errorNS)
 			}
-			c.publish(Parameters{
-				BaseCycles: newest.after,
-				BaseRef:    ReferenceNS(now),
-				Frequency:  c.params.Frequency,
-			}, c.errorNS)
 		}
 		return c.params, c.ready
 	}
 
 	minCount := uint64(newest.before - oldest.after)
 	maxCount := uint64(newest.after - oldest.before)
-	refInterval := uint64(newest.ref - oldest.ref)
+	refInterval := uint64(elapsed)
 
 	// freq hz = count / (interval ns) * (nsPerS ns) / (1 s)
 	nsPerS := uint64(time.Second.Nanoseconds())
@@ -257,8 +279,13 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 		return Parameters{}, false
 	}
 
+	if minHz == 0 || maxHz < minHz {
+		c.resetLocked("Invalid frequency range: %d to %d Hz.", minHz, maxHz)
+		return Parameters{}, false
+	}
+
 	c.updateParams(Parameters{
-		Frequency:  (minHz + maxHz) / 2,
+		Frequency:  minHz + (maxHz-minHz)/2,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
 	}, parked)

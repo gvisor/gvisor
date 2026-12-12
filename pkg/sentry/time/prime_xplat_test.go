@@ -65,7 +65,7 @@ func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
 	default:
 		ref = f.monoNS
 	}
-	return sample{before: before, after: after, ref: ref}, nil
+	return sample{before: before, after: after, ref: ref, mono: f.monoNS}, nil
 }
 
 // advance moves all reference domains forward by dt at freq Hz.
@@ -449,6 +449,90 @@ func TestPrimeClockRejectsShortSecondarySamplePair(t *testing.T) {
 				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
 			}
 		})
+	}
+}
+
+func TestShortParkedRealtimeStepFallsBackToReference(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, step := range []stdtime.Duration{500 * stdtime.Millisecond, -500 * stdtime.Millisecond} {
+		t.Run(step.String(), func(t *testing.T) {
+			fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+			fake.advance(15*stdtime.Millisecond, freq)
+			if seed := p.Update(true); !seed.RealtimeOk {
+				t.Fatalf("boot sample did not seed realtime: %+v", seed)
+			}
+			fake.advance(10*stdtime.Millisecond, freq)
+			fake.stepRealtime(step)
+			res := p.Update(true)
+			if res.RealtimeOk {
+				t.Fatalf("short parked realtime step %v stayed ready: %+v", step, res.Realtime)
+			}
+			if got, err := p.GetTime(Realtime); err != nil || got != int64(fake.realNS) {
+				t.Fatalf("GetTime(Realtime) after step %v = (%d, %v), want %d", step, got, err, fake.realNS)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Fatalf("step %v leaked into TSCSnapshot: %+v", step, snap)
+			}
+			fake.advance(ApproxUpdateInterval, freq)
+			res = p.Update(false)
+			if !res.RealtimeOk || res.Realtime.Frequency != freq {
+				t.Fatalf("failed to recalibrate after step %v: %+v", step, res)
+			}
+			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+				t.Fatalf("snapshot after recalibration = (%+v, %v), want %d Hz", snap, ok, freq)
+			}
+		})
+	}
+
+	t.Run("sub_ms_reanchors_immediately", func(t *testing.T) {
+		fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}
+		p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+		fake.advance(15*stdtime.Millisecond, freq)
+		if seed := p.Update(true); !seed.RealtimeOk {
+			t.Fatalf("boot sample did not seed realtime: %+v", seed)
+		}
+		fake.advance(10*stdtime.Millisecond, freq)
+		fake.stepRealtime(500 * stdtime.Microsecond)
+		res := p.Update(true)
+		if !res.RealtimeOk || res.Realtime.BaseRef != fake.realNS {
+			t.Fatalf("short parked realtime update = (%+v, %v), want BaseRef %d", res.Realtime, res.RealtimeOk, fake.realNS)
+		}
+		if snap, ok := p.TSCSnapshot(); ok {
+			t.Fatalf("short parked realtime update produced snapshot: %+v", snap)
+		}
+		fake.advance(ApproxUpdateInterval-10*stdtime.Millisecond, freq)
+		res = p.Update(false)
+		if !res.RealtimeOk || res.Realtime.Frequency != freq {
+			t.Fatalf("full interval after sub-ms parked adjustment = %+v, want %d Hz", res, freq)
+		}
+		if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+			t.Fatalf("snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
+		}
+	})
+}
+
+func TestPrimeClockRejectsRealtimeStep(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, dt := range []stdtime.Duration{20 * stdtime.Microsecond, ApproxUpdateInterval} {
+		for _, step := range []stdtime.Duration{stdtime.Second, -stdtime.Second, 24 * stdtime.Hour} {
+			fake := &fakePrimedRefClocks{cycles: 10_000_000, realNS: 1_700_000_000_000_000_000}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+			fake.cycles = 0
+			fake.advance(1990*stdtime.Microsecond, freq)
+			p.Update(true)
+			fake.advance(dt, freq)
+			fake.stepRealtime(step)
+			res := p.Update(false)
+			if snap, ok := p.TSCSnapshot(); ok || res.RealtimeOk {
+				t.Fatalf("step %v over %v produced realtime %+v, snapshot %+v", step, dt, res, snap)
+			}
+			fake.advance(ApproxUpdateInterval, freq)
+			res = p.Update(false)
+			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq || !res.RealtimeOk || res.Realtime.Frequency != freq {
+				t.Fatalf("step %v over %v: failed to recalibrate: %+v, %+v", step, dt, res, snap)
+			}
+		}
 	}
 }
 
