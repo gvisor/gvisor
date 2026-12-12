@@ -56,8 +56,8 @@ func TestSwapLimitAndReparent(t *testing.T) {
 	mf.SetSwapAccount(parent.id, parent)
 	mf.SetSwapAccount(child.id, child)
 	fr, err := mf.Allocate(2*page, pgalloc.AllocOpts{
-		Kind: usage.Anonymous,
-		Mode: pgalloc.AllocateAndCommit,
+		Kind:   usage.Anonymous,
+		Mode:   pgalloc.AllocateAndCommit,
 		Charge: pgalloc.MemoryCgroupChargeFromContext(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, child.id)),
 	})
 	if err != nil {
