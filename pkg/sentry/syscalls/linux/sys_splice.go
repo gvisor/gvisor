@@ -115,7 +115,7 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		if _, err := primitive.CopyInt64In(t, outOffsetPtr, &outOffset); err != nil {
 			return 0, nil, err
 		}
-		if outOffset < 0 {
+		if outOffset < 0 || outOffset+count < 0 {
 			return 0, nil, linuxerr.EINVAL
 		}
 	}
@@ -171,7 +171,7 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 			return 0, nil, err
 		}
 	}
-	if outOffsetPtr != 0 {
+	if outOffsetPtr != 0 && (n != 0 || err == nil) {
 		if _, err := primitive.CopyInt64Out(t, outOffsetPtr, outOffset); err != nil {
 			return 0, nil, err
 		}
