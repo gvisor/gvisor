@@ -176,17 +176,12 @@ func (f *ioControl) Write(ctx context.Context, _ *vfs.FileDescription, src userm
 		}
 		p.weight = w
 	}
-	// A visible root row pins this identity even after the mount goes away.
-	root := ic
-	for root.parent != nil {
-		root = root.parent
-	}
-	root.mu.Lock()
-	_, known := root.stats[uint64(minor)]
-	root.mu.Unlock()
-	if !known {
+	if _, held := ic.policies[minor]; !held && !ic.vfs.TryIncBackingDevMinor(minor) {
 		return 0, linuxerr.ENODEV
 	}
 	s.setPolicy(ic, minor, p)
+	if p == (ioPolicy{}) {
+		ic.vfs.PutAnonBlockDevMinor(minor)
+	}
 	return src.NumBytes(), nil
 }

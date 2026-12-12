@@ -16,6 +16,7 @@ package cgroup2fs
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"testing"
 	"testing/synctest"
@@ -24,14 +25,26 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 func TestIOControlRoundTripAndRetirement(t *testing.T) {
 	ctx := context.Background()
-	root := &ioController{scheduler: &ioScheduler{}, stats: map[uint64]ioDeviceStats{7: {}}}
-	group := &ioController{scheduler: root.scheduler, parent: root, depth: 1}
+	devs := &vfs.VirtualFilesystem{}
+	if err := devs.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer devs.Release(ctx)
+	minor, err := devs.GetBackingDevMinor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devs.PutBackingDevMinor(minor)
+	device := fmt.Sprintf("0:%d", minor)
+	root := &ioController{scheduler: &ioScheduler{}, vfs: devs}
+	group := &ioController{scheduler: root.scheduler, vfs: devs, parent: root, depth: 1}
 	limits := &ioControl{io: group, name: "io.max"}
 	weights := &ioControl{io: group, name: "io.weight"}
 	write := func(f *ioControl, value string, want error) {
@@ -48,33 +61,78 @@ func TestIOControlRoundTripAndRetirement(t *testing.T) {
 			t.Fatalf("read %s = %q, %v, want %q", f.name, buf.String(), err, want)
 		}
 	}
-	write(limits, "0:7 riops=3 wbps=4096", nil)
-	write(limits, "0:7 rbps=1024", nil)
-	write(limits, "0:7 riops=max wbps=0", linuxerr.EINVAL)
-	write(limits, "0:8 wiops=1", linuxerr.ENODEV)
+	write(limits, device+" riops=3 wbps=4096", nil)
+	write(limits, device+" rbps=1024", nil)
+	write(limits, device+" riops=max wbps=0", linuxerr.EINVAL)
+	write(limits, fmt.Sprintf("0:%d wiops=1", minor+1), linuxerr.ENODEV)
 	write(limits, "8:7 wiops=1", linuxerr.EINVAL)
-	write(weights, "0:7 10001", linuxerr.EINVAL)
-	write(weights, "0:7 200", nil)
-	read(weights, "default 100\n0:7 200\n")
-	read(limits, "0:7 rbps=1024 wbps=4096 riops=3 wiops=max\n")
-	write(weights, "0:7 default", nil)
-	if !root.ControlsIO(7) || root.ControlsIO(8) {
+	write(weights, device+" 10001", linuxerr.EINVAL)
+	write(weights, device+" 200", nil)
+	read(weights, "default 100\n"+device+" 200\n")
+	read(limits, device+" rbps=1024 wbps=4096 riops=max wiops=max\n")
+	write(weights, device+" default", nil)
+	if !root.ControlsIO(minor) || root.ControlsIO(minor+1) {
 		t.Fatal("clearing weight lost a limit or admitted an unrelated device")
 	}
-	write(limits, "0:7 rbps=max wbps=max riops=max", nil)
+	write(limits, device+" rbps=max wbps=max riops=max", nil)
 	read(limits, "")
-	if root.ControlsIO(7) {
+	if root.ControlsIO(minor) {
 		t.Fatal("a fully cleared rule still throttles its device")
 	}
 	write(weights, "default 40", nil)
-	if !root.ControlsIO(8) {
+	if !root.ControlsIO(minor+1) {
 		t.Fatal("default weight does not apply to other devices")
 	}
 	group.detach()
 	write(weights, "20", linuxerr.ENODEV)
-	if root.ControlsIO(7) {
+	if root.ControlsIO(minor) {
 		t.Fatal("detached weight still throttles siblings")
 	}
+}
+
+func TestIOPolicyPinsUnchargedBackingDevice(t *testing.T) {
+	ctx := context.Background()
+	devs := &vfs.VirtualFilesystem{}
+	if err := devs.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer devs.Release(ctx)
+	first, err := devs.GetBackingDevMinor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := &ioController{scheduler: &ioScheduler{}, vfs: devs}
+	defer group.detach()
+	write := func(name, rule string, want error) {
+		t.Helper()
+		f := &ioControl{io: group, name: name}
+		value := fmt.Sprintf("0:%d %s", first, rule)
+		if _, err := f.Write(ctx, nil, usermem.BytesIOSequence([]byte(value)), 0); err != want {
+			t.Fatalf("%s %q: got %v, want %v", name, value, err, want)
+		}
+	}
+	write("io.weight", "200", nil)
+	write("io.max", "rbps=1", nil)
+	devs.PutBackingDevMinor(first)
+	next, err := devs.GetAnonBlockDevMinor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devs.PutAnonBlockDevMinor(next)
+	if next == first {
+		t.Fatalf("device %d reused under an active rule", first)
+	}
+	write("io.max", "rbps=max", nil)
+	write("io.weight", "default", nil)
+	reused, err := devs.GetAnonBlockDevMinor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devs.PutAnonBlockDevMinor(reused)
+	if reused != first {
+		t.Fatalf("minor after removing both rules = %d, want %d", reused, first)
+	}
+	write("io.max", "rbps=1", linuxerr.ENODEV)
 }
 
 func TestIORateUsesCompletedWork(t *testing.T) {

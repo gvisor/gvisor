@@ -3347,13 +3347,12 @@ TEST_F(Cgroup2Test, IOMaxPacesGoferAndAsyncCompletion) {
   ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
   const auto device = absl::StrCat(major(st.st_dev), ":", minor(st.st_dev));
   alignas(4096) char data[4096] = {'g'};
-  ASSERT_THAT(pwrite(fd.get(), data, sizeof(data), 0),
-              SyscallSucceedsWithValue(sizeof(data)));
   ASSERT_NO_ERRNO(child.WriteControlFile(
       "io.max", absl::StrCat(device, " rbps=16384 wiops=4")));
   EXPECT_THAT(child.ReadControlFile("io.max"),
               IsPosixErrorOkAndHolds(absl::StrCat(
                   device, " rbps=16384 wbps=max riops=max wiops=4\n")));
+  ASSERT_THAT(ftruncate(fd.get(), sizeof(data)), SyscallSucceeds());
   ASSERT_NO_ERRNO(child.Enter(getpid()));
   const auto start = absl::Now();
   ASSERT_THAT(pread(fd.get(), data, sizeof(data), 0),
@@ -3401,13 +3400,12 @@ TEST_F(Cgroup2Test, IOWeightSharesContendedGoferReads) {
   ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
   const auto device = absl::StrCat(major(st.st_dev), ":", minor(st.st_dev));
   alignas(4096) char data[1024 * 1024] = {'g'};
-  ASSERT_THAT(pwrite(fd.get(), data, sizeof(data), 0),
-              SyscallSucceedsWithValue(sizeof(data)));
   ASSERT_NO_ERRNO(
       heavy.WriteControlFile("io.weight", absl::StrCat(device, " 1600")));
   EXPECT_THAT(
       heavy.ReadControlFile("io.weight"),
       IsPosixErrorOkAndHolds(absl::StrCat("default 100\n", device, " 1600\n")));
+  ASSERT_THAT(ftruncate(fd.get(), sizeof(data)), SyscallSucceeds());
 
   // Use 1 MiB reads so the device stays busy while workers report results.
   int start[2], results[2];

@@ -699,7 +699,11 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	// Construct the filesystem object.
-	devMinor, err := vfsObj.GetAnonBlockDevMinor()
+	allocateMinor := vfsObj.GetAnonBlockDevMinor
+	if fsopts.virtualInodeNumbers {
+		allocateMinor = vfsObj.GetBackingDevMinor
+	}
+	devMinor, err := allocateMinor()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -903,9 +907,13 @@ func (fs *filesystem) Release(ctx context.Context) {
 	}
 
 	vfsObj := fs.vfsfs.VirtualFilesystem()
-	vfsObj.PutAnonBlockDevMinor(fs.devMinor)
+	if fs.opts.virtualInodeNumbers {
+		vfsObj.PutBackingDevMinor(fs.devMinor)
+	} else {
+		vfsObj.PutAnonBlockDevMinor(fs.devMinor)
+	}
 	for _, devMinor := range fs.devMinorByHostDev {
-		vfsObj.PutAnonBlockDevMinor(devMinor)
+		vfsObj.PutBackingDevMinor(devMinor)
 	}
 }
 
@@ -1392,7 +1400,7 @@ func (fs *filesystem) devMinorFromKey(key inoKey) (uint32, error) {
 
 // Preconditions: fs.devMu is locked.
 func (fs *filesystem) newDevMinorLocked(dev uint64) (uint32, error) {
-	devMinor, err := fs.vfsfs.VirtualFilesystem().GetAnonBlockDevMinor()
+	devMinor, err := fs.vfsfs.VirtualFilesystem().GetBackingDevMinor()
 	if err != nil {
 		return 0, err
 	}
@@ -1436,7 +1444,7 @@ func (fs *filesystem) releaseDevMinors(prevDevMinors map[uint64]uint32) {
 	defer fs.devMu.Unlock()
 	for _, devMinor := range prevDevMinors {
 		if !hasDevMinor(fs.devMinorByHostDev, devMinor) {
-			vfsObj.PutAnonBlockDevMinor(devMinor)
+			vfsObj.PutBackingDevMinor(devMinor)
 		}
 	}
 }
