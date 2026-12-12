@@ -319,21 +319,8 @@ type memAcctInfo struct {
 // An EvictableMemoryUser represents a user of MemoryFile-allocated memory that
 // may be asked to deallocate that memory in the presence of memory pressure.
 type EvictableMemoryUser interface {
-	// Evict requests that the EvictableMemoryUser deallocate memory used by
-	// er, which was registered as evictable by a previous call to
-	// MemoryFile.MarkEvictable.
-	//
-	// Evict is not required to deallocate memory. In particular, since pgalloc
-	// must call Evict without holding locks to avoid circular lock ordering,
-	// it is possible that the passed range has already been marked as
-	// unevictable by a racing call to MemoryFile.MarkUnevictable.
-	// Implementations of EvictableMemoryUser must detect such races and handle
-	// them by making Evict have no effect on unevictable ranges.
-	//
-	// After a call to Evict, the MemoryFile will consider the evicted range
-	// unevictable (i.e. it will not call Evict on the same range again) until
-	// informed otherwise by a subsequent call to MarkEvictable.
-	Evict(ctx context.Context, er EvictableRange)
+	// Evict consumes TakeEvictableRanges under the user's cache lock.
+	Evict(ctx context.Context, memCgIDs map[uint32]struct{})
 }
 
 // An EvictableRange represents a range of uint64 offsets in an
@@ -354,6 +341,8 @@ type evictableMemoryUserInfo struct {
 	// If evicting is true, there is a goroutine currently evicting all
 	// evictable ranges for this user.
 	evicting bool
+	hostOwner uint32
+	hostRange EvictableRange
 }
 
 // MemoryFileOpts provides options to NewMemoryFile.
@@ -1681,67 +1670,8 @@ func (f *MemoryFile) forEachMappingSlice(fr memmap.FileRange, fn func([]byte)) {
 	})
 }
 
-// MarkEvictable allows f to request memory deallocation by calling
-// user.Evict(er) in the future.
-//
-// Redundantly marking an already-evictable range as evictable has no effect.
-func (f *MemoryFile) MarkEvictable(user EvictableMemoryUser, er EvictableRange) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	info, ok := f.evictable[user]
-	if !ok {
-		info = &evictableMemoryUserInfo{}
-		f.evictable[user] = info
-	}
-	gap := info.ranges.LowerBoundGap(er.Start)
-	for gap.Ok() && gap.Start() < er.End {
-		gapER := gap.Range().Intersect(er)
-		if gapER.Length() == 0 {
-			gap = gap.NextGap()
-			continue
-		}
-		gap = info.ranges.Insert(gap, gapER, evictableRangeSetValue{}).NextGap()
-	}
-	if !info.evicting {
-		switch f.opts.DelayedEviction {
-		case DelayedEvictionDisabled:
-			// Kick off eviction immediately.
-			f.startEvictionGoroutineLocked(user, info)
-		case DelayedEvictionEnabled:
-			if !f.opts.UseHostMemcgPressure {
-				// Ensure that the releaser goroutine is running, so that it
-				// can start eviction when necessary.
-				f.releaseCond.Signal()
-			}
-		}
-	}
-}
-
-// MarkUnevictable informs f that user no longer considers er to be evictable,
-// so the MemoryFile should no longer call user.Evict(er). Note that, per
-// EvictableMemoryUser.Evict's documentation, user.Evict(er) may still be
-// called even after MarkUnevictable returns due to race conditions, and
-// implementations of EvictableMemoryUser must handle this possibility.
-//
-// Redundantly marking an already-unevictable range as unevictable has no
-// effect.
-func (f *MemoryFile) MarkUnevictable(user EvictableMemoryUser, er EvictableRange) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	info, ok := f.evictable[user]
-	if !ok {
-		return
-	}
-	info.ranges.RemoveRange(er)
-	// We can only remove info if there's no eviction goroutine running on its
-	// behalf.
-	if !info.evicting && info.ranges.IsEmpty() {
-		delete(f.evictable, user)
-	}
-}
-
 // MarkAllUnevictable informs f that user no longer considers any offsets to be
-// evictable. It otherwise has the same semantics as MarkUnevictable.
+// evictable.
 func (f *MemoryFile) MarkAllUnevictable(user EvictableMemoryUser) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -2123,22 +2053,16 @@ func (f *MemoryFile) startEvictionGoroutineLocked(user EvictableMemoryUser, info
 				f.mu.Unlock()
 				panic(fmt.Sprintf("evictableMemoryUserInfo for EvictableMemoryUser %v deleted while eviction goroutine running", user))
 			}
+			info.hostRange = EvictableRange{}
 			if info.ranges.IsEmpty() {
 				delete(f.evictable, user)
 				f.mu.Unlock()
 				return
 			}
-			// Evict from the end of info.ranges, under the assumption that
-			// if ranges in user start being used again (and are
-			// consequently marked unevictable), such uses are more likely
-			// to start from the beginning of user.
-			seg := info.ranges.LastSegment()
-			er := seg.Range()
-			info.ranges.Remove(seg)
 			// user.Evict() must be called without holding f.mu to avoid
 			// circular lock ordering.
 			f.mu.Unlock()
-			user.Evict(context.Background(), er)
+			user.Evict(context.Background(), nil)
 		}
 	}()
 }
@@ -2213,7 +2137,9 @@ func (memAcctSetFunctions) Split(_ memmap.FileRange, val memAcctInfo, _ uint64) 
 }
 
 // evictableRangeSetValue is the value type of evictableRangeSet.
-type evictableRangeSetValue struct{}
+type evictableRangeSetValue struct {
+	memCgID uint32
+}
 
 type evictableRangeSetFunctions struct{}
 
@@ -2228,12 +2154,12 @@ func (evictableRangeSetFunctions) MaxKey() uint64 {
 func (evictableRangeSetFunctions) ClearValue(val *evictableRangeSetValue) {
 }
 
-func (evictableRangeSetFunctions) Merge(_ EvictableRange, _ evictableRangeSetValue, _ EvictableRange, _ evictableRangeSetValue) (evictableRangeSetValue, bool) {
-	return evictableRangeSetValue{}, true
+func (evictableRangeSetFunctions) Merge(_ EvictableRange, a evictableRangeSetValue, _ EvictableRange, b evictableRangeSetValue) (evictableRangeSetValue, bool) {
+	return a, a == b
 }
 
-func (evictableRangeSetFunctions) Split(_ EvictableRange, _ evictableRangeSetValue, _ uint64) (evictableRangeSetValue, evictableRangeSetValue) {
-	return evictableRangeSetValue{}, evictableRangeSetValue{}
+func (evictableRangeSetFunctions) Split(_ EvictableRange, v evictableRangeSetValue, _ uint64) (evictableRangeSetValue, evictableRangeSetValue) {
+	return v, v
 }
 
 // tempRefInfo is the value type of MemoryFile.asyncLoadTempRefs.

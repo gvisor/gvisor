@@ -15,6 +15,7 @@
 package pgalloc
 
 import (
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
@@ -95,6 +96,16 @@ func (f *MemoryFile) ReparentCgroupCharges(retired, ancestor uint32) {
 		}
 		ma.memCgID = ancestor
 	}
+	for _, info := range f.evictable {
+		if info.hostOwner == retired {
+			info.hostOwner = ancestor
+		}
+		for seg := info.ranges.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+			if seg.Value().memCgID == retired {
+				seg.ValuePtr().memCgID = ancestor
+			}
+		}
+	}
 	if !f.opts.DisableMemoryAccounting {
 		usage.MemoryAccounting.ReparentMapped(retired, ancestor)
 	}
@@ -110,13 +121,93 @@ const (
 	PageCacheReclaimable PageCacheReclaimability = true
 )
 
-// SetPageCacheReclaimability updates cache ranges in MemoryFile coordinates.
 // +checklocksexclude:f.mu
-func (f *MemoryFile) SetPageCacheReclaimability(fr memmap.FileRange, state PageCacheReclaimability) {
+func (f *MemoryFile) SetPageCacheReclaimability(user EvictableMemoryUser, er EvictableRange, fr memmap.FileRange, state PageCacheReclaimability) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	info := f.evictable[user]
+	if info != nil {
+		info.ranges.RemoveRange(er)
+	} else if state == PageCacheReclaimable {
+		info = &evictableMemoryUserInfo{}
+		f.evictable[user] = info
+	}
 	f.memAcct.MutateFullRange(fr, func(s memAcctIterator) bool {
-		s.ValuePtr().reclaimableCache = bool(state)
+		ma := s.ValuePtr()
+		ma.reclaimableCache = bool(state)
+		if state == PageCacheReclaimable {
+			start := er.Start + (s.Start() - fr.Start)
+			info.ranges.InsertRange(EvictableRange{Start: start, End: start + s.Range().Length()}, evictableRangeSetValue{memCgID: ma.memCgID})
+		}
 		return true
 	})
+	if info == nil || info.evicting {
+		return
+	}
+	if info.ranges.IsEmpty() {
+		delete(f.evictable, user)
+		return
+	}
+	if state == PageCacheReclaimable {
+		switch f.opts.DelayedEviction {
+		case DelayedEvictionDisabled:
+			f.startEvictionGoroutineLocked(user, info)
+		case DelayedEvictionEnabled:
+			if !f.opts.UseHostMemcgPressure {
+				f.releaseCond.Signal()
+			}
+		}
+	}
+}
+
+// +checklocksexclude:f.mu
+func (f *MemoryFile) TakeEvictableRanges(user EvictableMemoryUser, memCgIDs map[uint32]struct{}) []EvictableRange {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	info := f.evictable[user]
+	if info == nil || info.ranges.IsEmpty() {
+		return nil
+	}
+	if memCgIDs == nil {
+		seg := info.ranges.LastSegment()
+		info.hostRange = seg.Range()
+		info.hostOwner = seg.Value().memCgID
+		info.ranges.Remove(seg)
+		return []EvictableRange{info.hostRange}
+	}
+	var ranges []EvictableRange
+	for seg := info.ranges.FirstSegment(); seg.Ok(); {
+		if _, ok := memCgIDs[seg.Value().memCgID]; !ok {
+			seg = seg.NextSegment()
+			continue
+		}
+		ranges = append(ranges, seg.Range())
+		seg = info.ranges.Remove(seg).NextSegment()
+	}
+	if !info.evicting && info.ranges.IsEmpty() {
+		delete(f.evictable, user)
+	}
+	return ranges
+}
+
+// +checklocksexclude:f.mu
+func (f *MemoryFile) ReclaimCgroupCache(ctx context.Context, memCgIDs map[uint32]struct{}) {
+	var users []EvictableMemoryUser
+	f.mu.Lock()
+	for user, info := range f.evictable {
+		if _, ok := memCgIDs[info.hostOwner]; ok && info.hostRange.Length() != 0 {
+			users = append(users, user)
+			continue
+		}
+		for seg := info.ranges.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+			if _, ok := memCgIDs[seg.Value().memCgID]; ok {
+				users = append(users, user)
+				break
+			}
+		}
+	}
+	f.mu.Unlock()
+	for _, user := range users {
+		user.Evict(ctx, memCgIDs)
+	}
 }

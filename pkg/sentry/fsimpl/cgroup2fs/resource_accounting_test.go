@@ -80,8 +80,21 @@ func newAccountingFile(t *testing.T, opts pgalloc.MemoryFileOpts) (*pgalloc.Memo
 	return mf, file
 }
 
+type accountingCache struct {
+	mf    *pgalloc.MemoryFile
+	pages fsutil.FileRangeSet
+}
+
+func (cache *accountingCache) Evict(_ context.Context, ids map[uint32]struct{}) {
+	for _, er := range cache.mf.TakeEvictableRanges(cache, ids) {
+		cache.pages.Drop(memmap.MappableRange{Start: er.Start, End: er.End}, cache.mf)
+	}
+}
+
 func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
-	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{})
+	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
+	cache := &accountingCache{mf: mf}
+	defer mf.MarkAllUnevictable(cache)
 	k := &kernel.Kernel{}
 	k.SetMemoryFile(mf)
 	root := &cgroup{fs: &filesystem{kernel: k}}
@@ -111,7 +124,7 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 			t.Fatalf("populate page for cgroup ID %d: %v", id, err)
 		}
 		if i == 1 {
-			mf.SetPageCacheReclaimability(fr, pgalloc.PageCacheReclaimable)
+			mf.SetPageCacheReclaimability(cache, pgalloc.EvictableRange{End: page}, fr, pgalloc.PageCacheReclaimable)
 		}
 	}
 
@@ -199,4 +212,62 @@ func TestHostMappedChargesFollowFirstOwnerAcrossRetirement(t *testing.T) {
 	check(page, 0, 0)
 	host.DecRef(newRange)
 	check(0, 0, 0)
+}
+
+func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {
+	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	fs := &filesystem{kernel: k}
+	root := &cgroup{fs: fs}
+	child := &cgroup{fs: fs, parent: root}
+	leaf := &cgroup{fs: fs, parent: child}
+	sibling := &cgroup{fs: fs, parent: root}
+	const page = uint64(hostarch.PageSize)
+	limited := &memory{c: child, id: 71}
+	limited.maxBytes.Store(int64(3 * page))
+	descendant := &memory{c: leaf, id: 72, parent: limited}
+	descendant.maxBytes.Store(int64(8 * page))
+	other := &memory{c: sibling, id: 73}
+	other.maxBytes.Store(int64(4 * page))
+	root.fs.treeMu.Lock()
+	root.children = map[*cgroup]struct{}{child: {}, sibling: {}}
+	child.children = map[*cgroup]struct{}{leaf: {}} // +checklocksforce: child.fs is root.fs.
+	child.ctrls[kernel.Cgroup2Memory] = limited // +checklocksforce: child.fs is root.fs.
+	leaf.ctrls[kernel.Cgroup2Memory] = descendant // +checklocksforce: leaf.fs is root.fs.
+	sibling.ctrls[kernel.Cgroup2Memory] = other // +checklocksforce: sibling.fs is root.fs.
+	root.fs.treeMu.Unlock()
+
+	cache := &accountingCache{mf: mf}
+	defer cache.pages.DropAll(mf)
+	defer mf.MarkAllUnevictable(cache)
+	ctx := context.Background()
+	for n, owner := range []uint32{limited.id, descendant.id, descendant.id, descendant.id, other.id} {
+		charge := pgalloc.MemoryCgroupChargeFromContext(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, owner))
+		fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.PageCache, Mode: pgalloc.AllocateUncommitted, Charge: charge})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := uint64(n+16) * page
+		cache.pages.InsertRange(memmap.MappableRange{Start: start, End: start + page}, fr.Start)
+		if _, err := file.WriteAt([]byte{1}, int64(fr.Start)); err != nil {
+			t.Fatal(err)
+		}
+		if owner != limited.id {
+			mf.SetPageCacheReclaimability(cache, pgalloc.EvictableRange{Start: start, End: start + page}, fr, pgalloc.PageCacheReclaimable)
+		}
+	}
+	if root.checkMemoryLimits(ctx, []*memory{limited, other}) {
+		t.Error("scan still reported pressure after reclaim left only one pinned page below half the limit")
+	}
+	ids := map[uint32]pgalloc.CgroupMemoryStats{limited.id: {}, descendant.id: {}, other.id: {}}
+	if _, err := mf.CgroupUsage(ids); err != nil {
+		t.Fatal(err)
+	}
+	if ids[limited.id].PageCache != page || ids[descendant.id].PageCache != 0 || ids[other.id].PageCache != page {
+		t.Errorf("cache after reclaim = %v; want only the over-limit subtree's unpinned page evicted", ids)
+	}
+	if got := limited.events[memoryOOM].Load(); got != 0 {
+		t.Errorf("OOM events after successful reclaim = %d, want 0", got)
+	}
 }

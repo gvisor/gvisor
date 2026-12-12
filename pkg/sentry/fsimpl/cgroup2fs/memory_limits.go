@@ -108,14 +108,12 @@ func (fs *filesystem) enforceMemoryLimits(stop <-chan struct{}, done chan struct
 			return
 		}
 		for m := range e.limited {
-			if m.c.populated() {
-				limited = append(limited, m)
-			}
+			limited = append(limited, m)
 		}
 		e.mu.Unlock()
 		start := time.Now()
 		delay := memoryIdlePollInterval
-		if len(limited) != 0 && fs.checkMemoryLimits(ctx, limited) {
+		if fs.root.Inode().(*cgroup).checkMemoryLimits(ctx, limited) {
 			delay = memoryPollInterval
 		}
 		clear(limited)
@@ -153,26 +151,71 @@ func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOption
 	return nil
 }
 
-// checkMemoryLimits skips reclaimable file cache, which the host can reclaim
-// without killing a guest process. The limit can be exceeded between scans.
-func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) bool {
+func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bool {
 	charged := make(map[uint32]pgalloc.CgroupMemoryStats)
-	fs.treeMu.RLock()
-	generation := fs.memoryGeneration
+	root.fs.treeMu.RLock()
+	generation := root.fs.memoryGeneration
 	for _, m := range limited {
-		collectMemCgIDs(m.c, charged) // +checklocksforce: m.c.fs is fs.
+		collectMemCgIDs(m.c, charged) // +checklocksforce: m.c.fs is root.fs.
 	}
-	fs.treeMu.RUnlock()
-	if _, err := fs.kernel.MemoryFile().CgroupUsage(charged); err != nil {
-		log.Debugf("cgroup2: scanning memory limits: %v", err)
-		return false
+	root.fs.treeMu.RUnlock()
+	mf := root.fs.kernel.MemoryFile()
+	reclaim := make(map[uint32]struct{})
+	for {
+		if _, err := mf.CgroupUsage(charged); err != nil {
+			log.Debugf("cgroup2: scanning memory limits: %v", err)
+			return false
+		}
+		root.fs.treeMu.RLock()
+		if generation != root.fs.memoryGeneration {
+			root.fs.treeMu.RUnlock()
+			return true
+		}
+		if reclaim != nil {
+			root.collectCachePressureLocked(charged, reclaim)
+		}
+		if len(reclaim) == 0 {
+			pressure := checkMemorySubtree(ctx, root, charged)
+			root.fs.treeMu.RUnlock()
+			return pressure.nearLimit
+		}
+		root.fs.treeMu.RUnlock()
+		mf.ReclaimCgroupCache(ctx, reclaim)
+		reclaim = nil
 	}
-	fs.treeMu.RLock()
-	defer fs.treeMu.RUnlock()
-	if generation != fs.memoryGeneration {
+}
+
+func limitUsage(s pgalloc.CgroupMemoryStats) uint64 {
+	return s.Anonymous + s.Tmpfs + s.Ramdiskfs + s.Mapped + s.PageCache
+}
+
+// +checklocksread:c.fs.treeMu
+func (c *cgroup) collectCachePressureLocked(charged map[uint32]pgalloc.CgroupMemoryStats, reclaim map[uint32]struct{}) uint64 {
+	var used uint64
+	for child := range c.children {
+		used += child.collectCachePressureLocked(charged, reclaim) // +checklocksforce: child.fs is c.fs.
+	}
+	m, ok := c.ctrls[kernel.Cgroup2Memory].(*memory)
+	if !ok {
+		return used
+	}
+	used += limitUsage(charged[m.id])
+	if used <= uint64(m.maxBytes.Load()) {
+		return used
+	}
+	add := func(n *cgroup) bool {
+		ctrl, ok := n.ctrls[kernel.Cgroup2Memory].(*memory) // +checklocksforce: n.fs is c.fs.
+		if !ok {
+			return false
+		}
+		if s := charged[ctrl.id]; s.PageCache > s.UnevictablePageCache {
+			reclaim[ctrl.id] = struct{}{}
+		}
 		return true
 	}
-	return checkMemorySubtree(ctx, fs.root.Inode().(*cgroup), charged).nearLimit // +checklocksforce: root belongs to fs.
+	add(c)
+	c.walkSubtreeLocked(add)
+	return used
 }
 
 // +stateify savable
@@ -224,8 +267,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	if !ok {
 		return pressure
 	}
-	s := charged[m.id]
-	pressure.used += s.Anonymous + s.Tmpfs + s.Ramdiskfs + s.Mapped + s.UnevictablePageCache
+	pressure.used += limitUsage(charged[m.id])
 	limit := uint64(m.maxBytes.Load())
 	if limit == math.MaxInt64 {
 		return pressure
@@ -235,7 +277,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		m.oomGate = oomGate{}
 		return pressure
 	}
-	if !pressure.killed {
+	if !pressure.killed && c.populated() {
 		pressure.killed = m.killOverLimit(ctx, limit) // +checklocksforce: m.c is c.
 	}
 	return pressure

@@ -564,7 +564,15 @@ func TestGoferCacheReclaimabilityTracksMappedRanges(t *testing.T) {
 	check(0)
 	i.addMapping(ms, ar, cached.Start, false)
 	check(page)
+	mf.ReclaimCgroupCache(context.Background(), map[uint32]struct{}{0: {}})
+	if !i.cache.FindSegment(cached.Start).Ok() || i.cache.FindSegment(cached.Start+page).Ok() {
+		t.Errorf("guest reclaim did not preserve only the mapped page: %v", &i.cache)
+	}
 	i.removeMapping(ms, ar, cached.Start, false)
+	mf.ReclaimCgroupCache(context.Background(), map[uint32]struct{}{0: {}})
+	if !i.cache.IsEmpty() {
+		t.Errorf("guest reclaim left cache after unmap: %v", &i.cache)
+	}
 }
 
 func TestRegularFileDirectWriteZeroLength(t *testing.T) {
