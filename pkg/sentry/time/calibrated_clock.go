@@ -19,6 +19,7 @@ package time
 import (
 	"time"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
@@ -40,6 +41,8 @@ type CalibratedClock struct {
 	// The sampler has no link back to this clock, so checklocks cannot name
 	// the owning mutex for the sampler's fields and methods.
 	ref *sampler
+
+	monotonicFloor atomicbitops.Int64
 
 	// ready indicates that the fields below are ready for use calculating
 	// time.
@@ -109,10 +112,47 @@ func (c *CalibratedClock) reset(str string, v ...any) {
 //
 // +checklocks:c.mu
 func (c *CalibratedClock) resetLocked(str string, v ...any) {
-	c.Warningf(str+" Resetting clock; time may jump.", v...)
+	c.Warningf(str+" Resetting clock.", v...)
+	if c.ready && c.ref.clockID != Realtime {
+		if now, ok := c.params.ComputeTime(c.ref.Cycles()); ok {
+			c.boundTime(now)
+		}
+	}
+	c.measuredFrequency = 0
 	c.ready = false
 	c.ref.Reset()
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
+}
+
+func (c *CalibratedClock) boundTime(now int64) int64 {
+	if c.ref.clockID == Realtime {
+		return now
+	}
+	for {
+		floor := c.monotonicFloor.Load()
+		if now <= floor {
+			return floor
+		}
+		if c.monotonicFloor.CompareAndSwap(floor, now) {
+			return now
+		}
+	}
+}
+
+// +checklocks:c.mu
+func (c *CalibratedClock) publish(params Parameters, errorNS ReferenceNS) {
+	if c.boundTime(int64(params.BaseRef)) > int64(params.BaseRef) {
+		if c.ready {
+			c.resetLocked("Clock would go backwards.")
+		}
+		return
+	}
+	c.params = params
+	c.errorNS = errorNS
+	if !c.ready {
+		c.ready = true
+		c.Infof("ready")
+	}
 }
 
 // updateParams updates the timekeeping parameters based on the passed
@@ -125,11 +165,7 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 	c.measuredFrequency = actual.Frequency
 	if !c.ready || (parked && c.ref.clockID == Realtime) {
-		c.params = actual
-		if !c.ready {
-			c.ready = true
-			c.Infof("ready")
-		}
+		c.publish(actual, 0)
 		return
 	}
 
@@ -152,8 +188,7 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 		return
 	}
 
-	c.params = newParams
-	c.errorNS = errorNS
+	c.publish(newParams, errorNS)
 }
 
 // Update runs the update step of the clock, updating its synchronization with
@@ -218,6 +253,14 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 	return c.params, c.ready
 }
 
+func (c *CalibratedClock) referenceTime() (int64, error) {
+	now, err := c.ref.Syscall()
+	if err != nil {
+		return 0, err
+	}
+	return c.boundTime(int64(now)), nil
+}
+
 // GetTime returns the current time based on the clock calibration.
 //
 // +checklocksexclude:c.mu
@@ -226,9 +269,9 @@ func (c *CalibratedClock) GetTime() (int64, error) {
 
 	if !c.ready {
 		// Fallback to a syscall.
-		now, err := c.ref.Syscall()
+		now, err := c.referenceTime()
 		c.mu.RUnlock()
-		return int64(now), err
+		return now, err
 	}
 
 	now := c.ref.Cycles()
@@ -243,11 +286,12 @@ func (c *CalibratedClock) GetTime() (int64, error) {
 		if c.ready && c.params == params {
 			c.resetLocked("Time computation overflowed. params = %+v, now = %v.", params, now)
 		}
-		now, err := c.ref.Syscall()
+		now, err := c.referenceTime()
 		c.mu.Unlock()
-		return int64(now), err
+		return now, err
 	}
 
+	v = c.boundTime(v)
 	c.mu.RUnlock()
 	return v, nil
 }

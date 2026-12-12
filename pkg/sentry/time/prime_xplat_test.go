@@ -542,6 +542,49 @@ func TestPrimeClockParkDuringCorrection(t *testing.T) {
 	}
 }
 
+func TestPrimeClockLongParkPreservesMonotonicFloor(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+	fake.advance(15*stdtime.Millisecond, freq-freq/500)
+	seed := p.Update(true)
+	if !seed.MonotonicOk {
+		t.Fatal("boot sample did not prime monotonic")
+	}
+	for range 1500 {
+		fake.advance(stdtime.Second, freq)
+	}
+	saved, ok := seed.Monotonic.ComputeTime(fake.Cycles())
+	if !ok || saved-int64(fake.monoNS) < 3*stdtime.Second.Nanoseconds() {
+		t.Fatalf("expected a lead of at least 3 s, got %d ns", saved-int64(fake.monoNS))
+	}
+	if res := p.Update(true); res.MonotonicOk {
+		t.Fatalf("extreme boot error did not reset the clock: %+v", res)
+	}
+	last, err := p.GetTime(Monotonic)
+	if err != nil || last < saved {
+		t.Fatalf("fallback time (%d, %v) after %d", last, err, saved)
+	}
+	for tick := 1; tick <= 4; tick++ {
+		fake.advance(ApproxUpdateInterval, freq)
+		res := p.Update(false)
+		if res.MonotonicOk {
+			now, ok := res.Monotonic.ComputeTime(fake.Cycles())
+			if !ok || now < last {
+				t.Fatalf("tick %d: vDSO time %d after %d", tick, now, last)
+			}
+			last = now
+		} else if tick == 4 {
+			t.Fatal("monotonic clock did not recover when the reference caught up")
+		}
+		now, err := p.GetTime(Monotonic)
+		if err != nil || now < last {
+			t.Fatalf("tick %d: GetTime = (%d, %v) after %d", tick, now, err, last)
+		}
+		last = now
+	}
+}
+
 func TestTSCSnapshotUsesMeasuredRateDuringBootCorrection(t *testing.T) {
 	const freq = 3_000_000_000
 	fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}

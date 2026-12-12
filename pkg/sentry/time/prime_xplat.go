@@ -307,14 +307,12 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 	if !ok || maxHz < minHz || maxHz-minHz > minHz/maxBootRelSpreadDiv {
 		return Parameters{}, false
 	}
-	c.params = Parameters{
+	c.publish(Parameters{
 		Frequency:  minHz + (maxHz-minHz)/2,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
-	}
-	c.errorNS = 0
-	c.ready = true
-	return c.params, true
+	}, 0)
+	return c.params, c.ready
 }
 
 // +checklocksexclude:c.mu
@@ -333,14 +331,12 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 		return c.params, c.ready
 	}
 	setSingleSample(c, newest)
-	c.params = Parameters{
+	c.publish(Parameters{
 		Frequency:  seedFreq,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
-	}
-	c.errorNS = 0
-	c.ready = true
-	return c.params, true
+	}, 0)
+	return c.params, c.ready
 }
 
 // updateClockWithSeed runs the inner update for a clock when a fixed hardware
@@ -376,14 +372,12 @@ func primeFirstSampleWithKnownFreq(c *CalibratedClock, freq uint64) (Parameters,
 		return Parameters{}, false
 	}
 	newest := c.ref.samples[0]
-	c.params = Parameters{
+	c.publish(Parameters{
 		Frequency:  freq,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
-	}
-	c.errorNS = 0
-	c.ready = true
-	return c.params, true
+	}, 0)
+	return c.params, c.ready
 }
 
 // GetTime implements Clocks.GetTime.
