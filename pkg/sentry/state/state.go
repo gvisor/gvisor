@@ -220,15 +220,21 @@ func NewStatefileReader(source io.ReadCloser, key []byte) (statefile.Reader, map
 		source.Close()
 		return nil, nil, fmt.Errorf("statefile.NewReader failed: %w", err)
 	}
-	saved, ok := m[metadataPageSize]
-	if !ok {
+	if err := CheckRestoreMetadata(m); err != nil {
 		r.Close()
-		return nil, nil, errors.New("checkpoint is missing guest page size")
-	}
-	if saved != strconv.Itoa(int(hostarch.PageSize)) {
-		r.Close()
-		return nil, nil, fmt.Errorf("checkpoint guest page size %q does not match host page size %d", saved, hostarch.PageSize)
+		return nil, nil, err
 	}
 	previousMetadata = m
 	return r, m, nil
+}
+
+func CheckRestoreMetadata(m map[string]string) error {
+	saved, ok := m[metadataPageSize]
+	if !ok {
+		return errors.New("checkpoint is missing guest page size")
+	}
+	if saved != strconv.Itoa(int(hostarch.PageSize)) {
+		return fmt.Errorf("checkpoint guest page size %q does not match host page size %d", saved, hostarch.PageSize)
+	}
+	return nil
 }

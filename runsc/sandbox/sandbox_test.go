@@ -28,6 +28,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	controlserver "gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
+	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
@@ -693,6 +695,50 @@ func TestSentryGODEBUG(t *testing.T) {
 				t.Errorf("sentryGODEBUG() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func (cm *containerManager) CheckRestore(opts *sentryapi.RestoreOpts, _ *struct{}) error {
+	if len(opts.Files) != 1 {
+		return fmt.Errorf("got %d checkpoint files, want 1", len(opts.Files))
+	}
+	m, err := statefile.Metadata(opts.Files[0], nil)
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("incompatible page size %s", m["guest_page_size"])
+}
+
+func TestRestoreChecksMetadataBeforeNetwork(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, checkpointfiles.StateFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := statefile.NewWriter(f, nil, map[string]string{"guest_page_size": "8192"})
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	socketPath := filepath.Join(dir, "control.sock")
+	server, err := controlserver.Create(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop(0)
+	server.Register(&containerManager{})
+	server.StartServing()
+	s := &Sandbox{ControlSocketPath: socketPath, Creating: true}
+	conf := &config.Config{HostSettings: config.HostSettingsIgnore, Platform: "ptrace"}
+	err = s.Restore(conf, &specs.Spec{}, "cid", dir, DirectIOOff, false, &sentryapi.CreateLinksAndRoutesArgs{})
+	if err == nil || !strings.Contains(err.Error(), "incompatible page size 8192") {
+		t.Fatalf("Restore = %v, want page size rejection before setting network args", err)
+	}
+	if !s.Creating || s.Restored {
+		t.Errorf("rejected restore changed sandbox: Creating=%t, Restored=%t", s.Creating, s.Restored)
 	}
 }
 

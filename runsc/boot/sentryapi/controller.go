@@ -107,6 +107,8 @@ type PortForwardOpts struct {
 	Port uint16
 }
 
+const ContMgrCheckRestore = "containerManager.CheckRestore"
+
 // ContMgrRestore restores a container from a statefile.
 const ContMgrRestore = "containerManager.Restore"
 
