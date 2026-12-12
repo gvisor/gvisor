@@ -1332,6 +1332,16 @@ func (s *Stack) SetNICCoordinator(id tcpip.NICID, mid tcpip.NICID) tcpip.Error {
 	if !ok {
 		return &tcpip.ErrNotSupported{}
 	}
+	if nic.Primary == m {
+		return nil
+	}
+	if nic.Primary != nil {
+		old := nic.Primary.NetworkLinkEndpoint.(CoordinatorNIC)
+		if err := old.DelNIC(nic); err != nil {
+			return err
+		}
+		nic.Primary = nil
+	}
 	if err := b.AddNIC(nic); err != nil {
 		return err
 	}

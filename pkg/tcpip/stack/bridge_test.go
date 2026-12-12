@@ -498,6 +498,47 @@ func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto 
 	c.ch1.InjectInbound(proto, pkt)
 }
 
+func TestBridgePortReassignment(t *testing.T) {
+	c := newDispatchTestContext(t, true)
+	const otherID = dispatchBridgeID + 1
+	other := stack.NewBridgeEndpoint(1500)
+	if err := c.s.CreateNIC(otherID, other); err != nil {
+		t.Fatal(err)
+	}
+	assign := func(master tcpip.NICID) {
+		t.Helper()
+		if err := c.s.SetNICCoordinator(dispatchPort2ID, master); err != nil {
+			t.Fatalf("SetNICCoordinator(port2, %d): %s", master, err)
+		}
+	}
+	checkForwarding := func(want int) {
+		t.Helper()
+		c.injectFromPort1(dispatchSrcAddr, dispatchRemoteAddr, header.IPv4ProtocolNumber, nil)
+		if got := c.ch2.Drain(); got != want {
+			t.Fatalf("forwarded %d packets to port 2, want %d", got, want)
+		}
+	}
+	assign(dispatchBridgeID)
+	if got := c.bridge.FindFDBEntry(dispatchRemoteAddr).PortLinkAddress(); got != dispatchPort2Addr {
+		t.Fatalf("same-master assignment lost learned address: got %s", got)
+	}
+	checkForwarding(1)
+	assign(otherID)
+	if got := c.bridge.FindFDBEntry(dispatchRemoteAddr).PortLinkAddress(); got != "" {
+		t.Fatalf("old bridge retained learned address on %s", got)
+	}
+	checkForwarding(0)
+	assign(dispatchBridgeID)
+	checkForwarding(1)
+	learn := makeEthernetFrame(dispatchRemoteAddr, dispatchUnknownAddr, header.IPv4ProtocolNumber, nil)
+	c.ch2.InjectInbound(header.IPv4ProtocolNumber, learn)
+	learn.DecRef()
+	if got := c.bridge.FindFDBEntry(dispatchRemoteAddr).PortLinkAddress(); got != dispatchPort2Addr {
+		t.Fatalf("returning port did not relearn remote: got %s", got)
+	}
+	checkForwarding(1)
+}
+
 type removePortOnWrite struct {
 	c        *dispatchTestContext
 	err      tcpip.Error
