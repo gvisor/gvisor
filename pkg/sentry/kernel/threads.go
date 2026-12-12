@@ -19,6 +19,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -282,10 +283,21 @@ func (ns *PIDNamespace) Type() string {
 
 // NewChild returns a new, empty PID namespace that is a child of ns. Authority
 // over the new PID namespace is controlled by userns.
-func (ns *PIDNamespace) NewChild(ctx context.Context, k *Kernel, userns *auth.UserNamespace) *PIDNamespace {
+func (ns *PIDNamespace) NewChild(ctx context.Context, k *Kernel, userns *auth.UserNamespace) (*PIDNamespace, error) {
+	if !userns.IsWithin(ns.userns) {
+		return nil, linuxerr.EINVAL
+	}
+	const maxPIDNamespaceLevel = 32
+	level := 0
+	for parent := ns; parent != nil; parent = parent.parent {
+		level++
+	}
+	if level > maxPIDNamespaceLevel {
+		return nil, linuxerr.ENOSPC
+	}
 	pidns := newPIDNamespace(ns.owner, ns, userns)
 	pidns.InitInode(ctx, k)
-	return pidns
+	return pidns, nil
 }
 
 // ReserveInitTID marks initTID as used without assigning it to a task. ns then

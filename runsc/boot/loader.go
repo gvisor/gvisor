@@ -1859,7 +1859,11 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		}
 		if pidns == nil {
 			log.Warningf("PID namespace %q not found, running in new PID namespace", ns.Path)
-			pidns = l.k.RootPIDNamespace().NewChild(l.k.SupervisorContext(), l.k, l.k.RootUserNamespace())
+			var err error
+			pidns, err = l.k.RootPIDNamespace().NewChild(l.k.SupervisorContext(), l.k, l.k.RootUserNamespace())
+			if err != nil {
+				return fmt.Errorf("creating PID namespace: %w", err)
+			}
 		}
 		// Publish the namespace, not just the path, so that containers joining it
 		// do not depend on this container ever starting.

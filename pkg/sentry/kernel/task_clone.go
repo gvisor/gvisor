@@ -170,6 +170,18 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		return 0, nil, linuxerr.EPERM
 	}
 
+	pidns := t.tg.pidns
+	if t.childPIDNamespace != nil {
+		pidns = t.childPIDNamespace
+	} else if args.Flags&linux.CLONE_NEWPID != 0 {
+		var err error
+		pidns, err = pidns.NewChild(t, t.k, userns)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer pidns.DecRef(t)
+	}
+
 	utsns := t.utsns
 	if args.Flags&linux.CLONE_NEWUTS != 0 {
 		// Note that this must happen after NewUserNamespace so we get
@@ -289,14 +301,6 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	} else {
 		fdTable = t.fdTable
 		fdTable.IncRef()
-	}
-
-	pidns := t.tg.pidns
-	if t.childPIDNamespace != nil {
-		pidns = t.childPIDNamespace
-	} else if args.Flags&linux.CLONE_NEWPID != 0 {
-		pidns = pidns.NewChild(t, t.k, userns)
-		defer pidns.DecRef(t)
 	}
 
 	tg := t.tg
@@ -1021,7 +1025,11 @@ func (t *Task) Unshare(flags uint64) error {
 		if t.childPIDNamespace != nil && t.childPIDNamespace != t.tg.pidns {
 			return linuxerr.EINVAL
 		}
-		newChildPIDNS = t.tg.pidns.NewChild(t, t.k, creds.UserNamespace)
+		var err error
+		newChildPIDNS, err = t.tg.pidns.NewChild(t, t.k, creds.UserNamespace)
+		if err != nil {
+			return err
+		}
 	}
 	if flags&linux.CLONE_NEWNET != 0 {
 		newNetNS = inet.NewNamespace(t.netns, creds.UserNamespace)
