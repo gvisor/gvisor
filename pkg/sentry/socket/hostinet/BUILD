@@ -12,7 +12,9 @@ go_test(
     embed = [":hostinet"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/marshal/primitive",
         "//pkg/sentry/inet",
+        "//pkg/sentry/socket/netlink/nlmsg",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

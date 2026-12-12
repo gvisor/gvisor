@@ -88,6 +88,14 @@ func makeInterfaceInfo(ni *stack.NICInfo) inet.Interface {
 		MTU:        ni.MTU,
 		Master:     uint32(ni.Primary),
 		Kind:       ni.Kind,
+		Stats: &inet.LinkStats{
+			0: ni.RxPackets,
+			1: ni.TxPackets,
+			2: ni.RxBytes,
+			3: ni.TxBytes,
+			6: ni.RxDropped,
+			7: ni.TxDropped,
+		},
 	}
 }
 
@@ -158,8 +166,9 @@ func toLinuxARPHardwareType(t header.ARPHardwareType) uint16 {
 
 // Interfaces implements inet.Stack.Interfaces.
 func (s *Stack) Interfaces() map[int32]inet.Interface {
-	is := make(map[int32]inet.Interface)
-	for id, ni := range s.Stack.NICInfo() {
+	nics := s.Stack.NICInfo()
+	is := make(map[int32]inet.Interface, len(nics))
+	for id, ni := range nics {
 		is[int32(id)] = makeInterfaceInfo(&ni)
 	}
 	return is
@@ -1120,6 +1129,17 @@ func (s *Stack) SetTCPRecovery(recovery inet.TCPLossRecovery) error {
 	return syserr.TranslateNetstackError(s.Stack.SetTransportProtocolOption(tcp.ProtocolNumber, &opt)).ToError()
 }
 
+func interfaceStats(ni *stack.NICInfo) inet.StatDev {
+	return inet.StatDev{
+		0:  ni.RxBytes,
+		1:  ni.RxPackets,
+		3:  ni.RxDropped,
+		8:  ni.TxBytes,
+		9:  ni.TxPackets,
+		11: ni.TxDropped,
+	}
+}
+
 // Statistics implements inet.Stack.Statistics.
 func (s *Stack) Statistics(stat any, arg string) error {
 	netStats := s.Stats()
@@ -1129,27 +1149,7 @@ func (s *Stack) Statistics(stat any, arg string) error {
 			if ni.Name != arg {
 				continue
 			}
-			// TODO(gvisor.dev/issue/2103) Support stubbed stats.
-			*stats = inet.StatDev{
-				// Receive section.
-				ni.Stats.Rx.Bytes.Value(),   // bytes.
-				ni.Stats.Rx.Packets.Value(), // packets.
-				0,                           // errs.
-				0,                           // drop.
-				0,                           // fifo.
-				0,                           // frame.
-				0,                           // compressed.
-				0,                           // multicast.
-				// Transmit section.
-				ni.Stats.Tx.Bytes.Value(),   // bytes.
-				ni.Stats.Tx.Packets.Value(), // packets.
-				0,                           // errs.
-				0,                           // drop.
-				0,                           // fifo.
-				0,                           // colls.
-				0,                           // carrier.
-				0,                           // compressed.
-			}
+			*stats = interfaceStats(&ni)
 			break
 		}
 	case *inet.StatSNMPIP:

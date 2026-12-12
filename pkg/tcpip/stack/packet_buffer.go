@@ -144,6 +144,9 @@ type PacketBuffer struct {
 	EgressRoute RouteInfo
 	GSOOptions  GSO
 
+	queuedNIC       *nic
+	queuedFrameSize int
+
 	// snatDone indicates if the packet's source has been manipulated as per
 	// iptables NAT table.
 	snatDone bool
@@ -151,6 +154,8 @@ type PacketBuffer struct {
 	// dnatDone indicates if the packet's destination has been manipulated as per
 	// iptables NAT table.
 	dnatDone bool
+
+	linkPacketDelivered bool
 
 	// PktType indicates the SockAddrLink.PacketType of the packet as defined in
 	// https://www.man7.org/linux/man-pages/man7/packet.7.html.
@@ -167,9 +172,15 @@ type PacketBuffer struct {
 	// safely skipped.
 	RXChecksumValidated bool
 
+	// RXAlreadyAccounted is consumed by the first receiving NIC, before any bridge forwarding.
+	RXAlreadyAccounted bool
+
 	// GROSegmentSize is the payload size of the TCP segments that GRO
 	// coalesced into an incoming packet, or zero.
 	GROSegmentSize uint16
+
+	groMergedPackets uint32
+	groStrippedBytes uint32
 
 	// NetworkPacketInfo holds an incoming packet's network-layer information.
 	NetworkPacketInfo NetworkPacketInfo
@@ -182,6 +193,37 @@ type PacketBuffer struct {
 	// onRelease is a function to be run when the packet buffer is no longer
 	// referenced (released back to the pool).
 	onRelease func() `state:"nosave"`
+}
+
+// VethRX identifies the receiving counters for an admitted batch of veth frames.
+type VethRX struct {
+	stats *sharedStats
+}
+
+// PrepareVethRX checks peer admission without counting any frames not yet queued.
+func PrepareVethRX(d NetworkDispatcher, pkts PacketBufferList) (VethRX, bool) {
+	var rx VethRX
+	switch v := d.(type) {
+	case *nic:
+		rx.stats = &v.stats
+	case *bridgePort:
+		rx.stats = &v.nic.stats
+	case interface {
+		PrepareVethRX(PacketBufferList) (VethRX, bool)
+	}:
+		return v.PrepareVethRX(pkts)
+	}
+	return rx, AdmitInboundPackets(d, pkts)
+}
+
+// Complete credits one frame successfully queued by the peer.
+func (rx VethRX) Complete(size uint64) {
+	if rx.stats == nil {
+		return
+	}
+	rx.stats.packetStatsMu.RLock()
+	rx.stats.rx.recordPackets(1, size)
+	rx.stats.packetStatsMu.RUnlock()
 }
 
 // NewPacketBuffer creates a new PacketBuffer with opts.
@@ -219,6 +261,7 @@ func (pk *PacketBuffer) DecRef() {
 		}
 
 		pk.buf.Release()
+		pk.queuedNIC = nil
 		pkPool.Put(pk)
 	})
 }
@@ -383,6 +426,13 @@ func (pk *PacketBuffer) headerView(typ headerType) buffer.View {
 		panic("PullUp failed")
 	}
 	return v
+}
+
+func (pk *PacketBuffer) MergeGROPacket(pkt *PacketBuffer, headerBytes int) {
+	pk.groMergedPackets++
+	pk.groStrippedBytes += uint32(headerBytes)
+	pkt.Data().TrimFront(headerBytes)
+	pk.Data().Merge(pkt.Data())
 }
 
 // Clone makes a semi-deep copy of pk. The underlying packet payload is

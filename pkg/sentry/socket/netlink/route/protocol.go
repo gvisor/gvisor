@@ -17,6 +17,8 @@ package route
 
 import (
 	"bytes"
+	"cmp"
+	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -91,21 +93,48 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	// The RTM_GETLINK dump response is a set of messages each containing
 	// an InterfaceInfoMessage followed by a set of netlink attributes.
 
-	// We always send back an NLMSG_DONE.
-	ms.Multi = true
+	return s.StartDump(ctx, ms, &linkDump{protocol: p, stack: s.Stack()})
+}
 
-	stack := s.Stack()
-	if stack == nil {
-		// No network devices.
-		return nil
+type dumpLink struct {
+	index int32
+	iface inet.Interface
+}
+
+type linkDump struct {
+	protocol *Protocol
+	stack    inet.Stack
+	links    []dumpLink
+}
+
+func (d *linkDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
+	if d.stack != nil {
+		ifaces := d.stack.Interfaces()
+		d.stack = nil
+		d.links = make([]dumpLink, 0, len(ifaces))
+		for idx, iface := range ifaces {
+			d.links = append(d.links, dumpLink{index: idx, iface: iface})
+		}
+		slices.SortFunc(d.links, func(a, b dumpLink) int {
+			return cmp.Compare(a.index, b.index)
+		})
 	}
-
-	ifaces := stack.Interfaces()
-	for _, idx := range stack.InterfaceIDs() {
-		p.AddNewLinkMessage(ms, idx, ifaces[idx])
+	for len(d.links) != 0 {
+		link := d.links[0]
+		n := len(chunk.Messages)
+		d.protocol.AddNewLinkMessage(chunk, link.index, link.iface)
+		limit -= netlink.MessageSize(chunk.Messages[n])
+		if limit < 0 && n != 0 {
+			chunk.Messages = chunk.Messages[:n]
+			return true, nil
+		}
+		d.links = d.links[1:]
 	}
+	return false, nil
+}
 
-	return nil
+func (d *linkDump) DumpDone() {
+	d.links = nil
 }
 
 // getLinks handles RTM_GETLINK requests.
@@ -271,6 +300,10 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 		var nestedAttrs nlmsg.NestedAttr
 		nestedAttrs.PutAttrString(linux.IFLA_INFO_KIND, i.Kind)
 		m.PutNestedAttr(linux.IFLA_LINKINFO, nestedAttrs)
+	}
+
+	if i.Stats != nil {
+		writeLinkStats(m, i.Stats)
 	}
 
 	// TODO(gvisor.dev/issue/578): There are many more attributes.

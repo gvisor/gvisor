@@ -189,7 +189,12 @@ type Interface struct {
 
 	// Kind is the link kind (e.g. "veth", "bridge").
 	Kind string
+
+	// Stats holds the counters for this interface at enumeration time, if available.
+	Stats *LinkStats
 }
+
+type LinkStats [25]uint64
 
 // InterfaceAddr contains information about a network interface address.
 type InterfaceAddr struct {

@@ -824,6 +824,9 @@ type NetworkInterface interface {
 	// Enabled returns true if the interface is enabled.
 	Enabled() bool
 
+	// IncrementRxOtherHostDropped records an IP frame rejected for its link destination.
+	IncrementRxOtherHostDropped()
+
 	// Promiscuous returns true if the interface is in promiscuous mode.
 	//
 	// When in promiscuous mode, the interface should accept all packets.

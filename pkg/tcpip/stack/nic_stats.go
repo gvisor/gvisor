@@ -20,7 +20,7 @@ import (
 
 // +stateify savable
 type sharedStats struct {
-	local tcpip.NICStats
+	*localNICStats
 	multiCounterNICStats
 }
 

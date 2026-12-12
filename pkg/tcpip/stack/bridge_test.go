@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -496,6 +497,134 @@ func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto 
 		pkt.LinkHeader().Consume(header.EthernetMinimumSize)
 	}
 	c.ch1.InjectInbound(proto, pkt)
+}
+
+type rxDropEndpoint struct {
+	*channel.Endpoint
+	drops tcpip.StatCounter
+}
+
+// DriverRxDropped returns the number of frames rejected before injection.
+func (e *rxDropEndpoint) DriverRxDropped() uint64 {
+	return e.drops.Value()
+}
+
+func TestNICInfoIncludesDriverRxDrops(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	ep := &rxDropEndpoint{Endpoint: channel.New(0, 1500, dispatchPort1Addr)}
+	if err := s.CreateNIC(1, ethernet.New(ep)); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	ep.drops.Increment()
+	before := s.NICInfo()[1]
+	if before.RxDropped != 1 || before.RxPackets != 0 || before.RxBytes != 0 {
+		t.Errorf("driver rejection = %d drops/%d packets/%d bytes, want 1/0/0", before.RxDropped, before.RxPackets, before.RxBytes)
+	}
+	if err := s.DisableNIC(1); err != nil {
+		t.Fatalf("DisableNIC: %v", err)
+	}
+	pkt := makeEthernetFrame(dispatchRemoteAddr, dispatchPort1Addr, header.IPv4ProtocolNumber, nil)
+	defer pkt.DecRef()
+	ep.InjectInbound(header.IPv4ProtocolNumber, pkt)
+	if got := s.NICInfo()[1]; got.RxDropped != 2 || got.Stats.DisabledRx.Packets.Value() != 1 {
+		t.Errorf("RX drops = %d total/%d disabled, want 2/1", got.RxDropped, got.Stats.DisabledRx.Packets.Value())
+	}
+}
+
+func TestVethReceiveCreditStopsAtBridgePort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := stack.New(stack.Options{})
+		defer s.Destroy()
+		tx, rx := veth.NewPair(1500, 1)
+		defer tx.Close()
+		bridge := stack.NewBridgeEndpoint(1500)
+		for i, ep := range []stack.LinkEndpoint{ethernet.New(tx), ethernet.New(rx), bridge} {
+			if err := s.CreateNIC(tcpip.NICID(i+1), ep); err != nil {
+				t.Fatalf("CreateNIC(%d): %v", i+1, err)
+			}
+		}
+		if err := s.SetNICCoordinator(2, 3); err != nil {
+			t.Fatalf("SetNICCoordinator: %v", err)
+		}
+		const payloadSize = 64
+		const frameSize = payloadSize + header.EthernetMinimumSize
+		if err := s.WritePacketToRemote(1, bridge.LinkAddress(), header.IPv4ProtocolNumber, buffer.MakeWithData(make([]byte, payloadSize))); err != nil {
+			t.Fatalf("WritePacketToRemote: %v", err)
+		}
+		if got := s.NICInfo()[2]; got.RxPackets != 1 || got.RxBytes != frameSize {
+			t.Errorf("port RX at TX completion = %d packets/%d bytes, want 1/%d", got.RxPackets, got.RxBytes, frameSize)
+		}
+		synctest.Wait()
+		info := s.NICInfo()
+		if got := info[2]; got.RxPackets != 1 || got.RxBytes != frameSize || got.RxDropped != 0 {
+			t.Errorf("port RX after delivery = %d packets/%d bytes/%d drops, want 1/%d/0", got.RxPackets, got.RxBytes, got.RxDropped, frameSize)
+		}
+		if got := info[3]; got.RxPackets != 1 || got.RxBytes != payloadSize {
+			t.Errorf("bridge RX after delivery = %d packets/%d bytes, want 1/%d", got.RxPackets, got.RxBytes, payloadSize)
+		}
+	})
+}
+
+func TestVethCarrierOffDropsOnlyAtSender(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	tx, rx := veth.NewPair(1500, 1)
+	defer tx.Close()
+	if err := s.CreateNIC(1, ethernet.New(tx)); err != nil {
+		t.Fatalf("CreateNIC(sender): %v", err)
+	}
+	if err := s.CreateNICWithOptions(2, ethernet.New(rx), stack.NICOptions{Disabled: true}); err != nil {
+		t.Fatalf("CreateNICWithOptions(peer): %v", err)
+	}
+	checkDrop := func(want uint64) {
+		t.Helper()
+		if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 64))); err != nil {
+			t.Fatalf("WriteRawPacket: %v", err)
+		}
+		info := s.NICInfo()
+		if got := info[1]; got.TxPackets != 0 || got.TxBytes != 0 || got.TxDropped != want {
+			t.Errorf("sender TX = %d packets/%d bytes/%d drops, want 0/0/%d", got.TxPackets, got.TxBytes, got.TxDropped, want)
+		}
+		if got := info[2]; got.RxPackets != 0 || got.RxBytes != 0 || got.RxDropped != 0 {
+			t.Errorf("peer RX = %d packets/%d bytes/%d drops, want 0/0/0", got.RxPackets, got.RxBytes, got.RxDropped)
+		}
+	}
+	checkDrop(1)
+	if err := s.EnableNIC(2); err != nil {
+		t.Fatalf("EnableNIC: %v", err)
+	}
+	if err := s.DisableNIC(2); err != nil {
+		t.Fatalf("DisableNIC: %v", err)
+	}
+	checkDrop(2)
+
+	pkt := makeEthernetFrame(tx.LinkAddress(), rx.LinkAddress(), header.IPv4ProtocolNumber, nil)
+	defer pkt.DecRef()
+	rx.InjectInbound(header.IPv4ProtocolNumber, pkt)
+	if got := s.NICInfo()[2].RxDropped; got != 1 {
+		t.Errorf("peer drops after delivery while disabled = %d, want 1", got)
+	}
+}
+
+func TestBridgeLinkStatsCountEthernetFrames(t *testing.T) {
+	c := newDispatchTestContext(t, true)
+	const (
+		proto       = 55
+		payloadSize = 64
+		frameSize   = header.EthernetMinimumSize + payloadSize
+	)
+	before := c.s.NICInfo()[dispatchBridgeID]
+	if err := c.s.WritePacketToRemote(dispatchBridgeID, dispatchSrcAddr, proto, buffer.MakeWithData(make([]byte, payloadSize))); err != nil {
+		t.Fatalf("WritePacketToRemote: %v", err)
+	}
+	c.injectFromPort1(dispatchSrcAddr, dispatchBridgeAddr, proto, make([]byte, payloadSize))
+	info := c.s.NICInfo()[dispatchBridgeID]
+	rxPackets, txPackets := info.RxPackets-before.RxPackets, info.TxPackets-before.TxPackets
+	rxBytes, txBytes := info.RxBytes-before.RxBytes, info.TxBytes-before.TxBytes
+	if rxPackets != 1 || txPackets != 1 || rxBytes != payloadSize || txBytes != frameSize {
+		t.Errorf("bridge RX %d bytes/%d packets, TX %d bytes/%d packets, want RX %d bytes/1 packet, TX %d bytes/1 packet", rxBytes, rxPackets, txBytes, txPackets, payloadSize, frameSize)
+	}
 }
 
 type dispatchTest struct {

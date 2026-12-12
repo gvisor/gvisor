@@ -219,6 +219,41 @@ func TestDispatchMalformedIPv4(t *testing.T) {
 	}
 }
 
+func TestGROCountsOriginalEthernetFrames(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	ep := &endpoint{hdrSize: header.EthernetMinimumSize}
+	if err := s.CreateNIC(1, ep); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	m := newProcessorManager(&Options{ProcessorsPerChannel: 1, GRO: true}, ep)
+	defer m.processors[0].sleeper.Done()
+	const payloadSize = 1460
+	for i := range 2 {
+		frame := make([]byte, header.EthernetMinimumSize+1500)
+		header.Ethernet(frame).Encode(&header.EthernetFields{Type: header.IPv4ProtocolNumber})
+		ip := header.IPv4(frame[header.EthernetMinimumSize:])
+		copy(ip, ipv4TCPPacket(5))
+		ip.SetTotalLength(uint16(len(ip)))
+		header.TCP(ip[header.IPv4MinimumSize:]).SetSequenceNumber(uint32(i * payloadSize))
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+		defer pkt.DecRef()
+		if !ep.ParseHeader(pkt) {
+			t.Fatal("failed to parse Ethernet header")
+		}
+		pkt.RXChecksumValidated = true
+		m.queuePacket(pkt, true)
+	}
+	m.wakeReady()
+	info := s.NICInfo()[1]
+	if count, ok := info.Stats.UnknownL3ProtocolRcvdPacketCounts.Get(uint64(header.IPv4ProtocolNumber)); !ok || count.Value() != 1 {
+		t.Fatal("expected one coalesced IPv4 packet at the network layer")
+	}
+	if info.RxPackets != 2 || info.RxBytes != 3028 {
+		t.Errorf("RX = %d packets/%d bytes, want 2/3028", info.RxPackets, info.RxBytes)
+	}
+}
+
 // BenchmarkReceiveProcessor includes enqueueing, delivery and downstream packet
 // ownership after the link header has already been parsed.
 func BenchmarkReceiveProcessor(b *testing.B) {

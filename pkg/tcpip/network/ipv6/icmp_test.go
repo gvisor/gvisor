@@ -110,6 +110,7 @@ var _ stack.NetworkInterface = (*testInterface)(nil)
 
 type testInterface struct {
 	stack.LinkEndpoint
+	rxOtherHostDropped tcpip.StatCounter
 
 	probeCount        int
 	confirmationCount int
@@ -131,6 +132,11 @@ func (*testInterface) Name() string {
 
 func (*testInterface) Enabled() bool {
 	return true
+}
+
+// IncrementRxOtherHostDropped implements stack.NetworkInterface.
+func (t *testInterface) IncrementRxOtherHostDropped() {
+	t.rxOtherHostDropped.Increment()
 }
 
 func (*testInterface) Promiscuous() bool {

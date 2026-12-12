@@ -8,6 +8,7 @@ package(
 go_library(
     name = "route",
     srcs = [
+        "link_stats.go",
         "protocol.go",
     ],
     visibility = ["//pkg/sentry:internal"],
@@ -29,15 +30,20 @@ go_test(
     name = "route_test",
     size = "small",
     srcs = [
+        "link_stats_test.go",
         "protocol_test.go",
     ],
     embed = [":route"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/buffer",
         "//pkg/marshal/primitive",
         "//pkg/sentry/inet",
         "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/netstack",
         "//pkg/syserr",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/link/loopback",
+        "//pkg/tcpip/stack",
     ],
 )

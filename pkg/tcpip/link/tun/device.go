@@ -16,6 +16,8 @@ package tun
 
 import (
 	"fmt"
+	"io"
+	"math"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
@@ -179,10 +181,11 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 		// Linux's tun_net_initialize sets IFF_MULTICAST for TUN and uses
 		// ether_setup for TAP.
 		err := s.CreateNICWithOptions(id, packetsocket.New(endpoint), stack.NICOptions{
-			Name:      endpoint.name,
-			Kind:      "tun",
-			Multicast: true,
-			MinMTU:    header.IPv4MinimumMTU,
+			Name:       endpoint.name,
+			Kind:       "tun",
+			DeferredTX: &endpoint.tx,
+			Multicast:  true,
+			MinMTU:     header.IPv4MinimumMTU,
 			// Linux drivers/net/tun.c:tun_net_initialize sets max_mtu to
 			// MAX_MTU minus hard_header_len, excluding packet-info bytes.
 			MaxMTU: maxMTU - uint32(endpoint.MaxHeaderLength()),
@@ -282,6 +285,9 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 			protocol = header.IPv4ProtocolNumber
 		case 6:
 			protocol = header.IPv6ProtocolNumber
+		default:
+			endpoint.driverRxDropped.Increment()
+			return 0, linuxerr.EINVAL
 		}
 	}
 
@@ -296,24 +302,72 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	return dataLen, nil
 }
 
+type outboundFrame struct {
+	data buffer.Buffer
+	size int64
+	tx   *stack.DeferredTX
+}
+
 // Read reads one outgoing packet from the network interface. The caller owns
 // the returned buffer.
 //
 // +checklocksexclude:d.mu
 func (d *Device) Read() (buffer.Buffer, error) {
+	frame, err := d.readFrame(math.MaxInt64)
+	if err != nil {
+		return buffer.Buffer{}, err
+	}
+	frame.tx.Complete(uint64(frame.size))
+	return frame.data, nil
+}
+
+// ReadToWriter copies up to count bytes of one outbound frame to dst.
+//
+// +checklocksexclude:d.mu
+func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
+	frame, err := d.readFrame(count)
+	if err != nil || count == 0 {
+		return 0, err
+	}
+	defer frame.data.Release()
+	infoSize := frame.data.Size() - frame.size
+	if count < infoSize {
+		return 0, linuxerr.EINVAL
+	}
+	n, err := frame.data.ReadToWriter(dst, count)
+	if n < infoSize {
+		return 0, err
+	}
+	frame.tx.Complete(uint64(frame.size))
+	return n, err
+}
+
+// +checklocksexclude:d.mu
+// +checklocksexclude:d.endpoint.mu
+func (d *Device) readFrame(count int64) (outboundFrame, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
 	if endpoint == nil {
-		return buffer.Buffer{}, linuxerr.EBADFD
+		return outboundFrame{}, linuxerr.EBADFD
 	}
-
+	endpoint.mu.Lock()
+	if endpoint.closed {
+		endpoint.mu.Unlock()
+		return outboundFrame{}, linuxerr.EBADFD
+	}
+	if count == 0 {
+		endpoint.mu.Unlock()
+		return outboundFrame{}, nil
+	}
 	pkt := endpoint.Read()
+	endpoint.mu.Unlock()
 	if pkt == nil {
-		return buffer.Buffer{}, linuxerr.ErrWouldBlock
+		return outboundFrame{}, linuxerr.ErrWouldBlock
 	}
 	data := pkt.ToBuffer()
+	size := data.Size()
 	protocol := pkt.NetworkProtocolNumber
 	pkt.DecRef()
 
@@ -321,13 +375,15 @@ func (d *Device) Read() (buffer.Buffer, error) {
 	if !noPacketInfo {
 		view := buffer.NewViewSize(PacketInfoHeaderSize)
 		hdr := PacketInfoHeader(view.AsSlice())
-		hdr.Encode(&PacketInfoFields{
-			Protocol: protocol,
-		})
+		info := PacketInfoFields{Protocol: protocol}
+		if count < PacketInfoHeaderSize+size {
+			info.Flags = tunPktStrip
+		}
+		hdr.Encode(&info)
 		data.Prepend(view)
 	}
 
-	return data, nil
+	return outboundFrame{data: data, size: size, tx: &endpoint.tx}, nil
 }
 
 // Name returns the name of the attached network interface. Empty string if
@@ -384,6 +440,9 @@ type tunEndpoint struct {
 
 	name  string
 	isTap bool
+	tx    stack.DeferredTX
+
+	driverRxDropped tcpip.StatCounter
 
 	mu endpointMutex `state:"nosave"`
 	// +checklocks:mu
@@ -394,6 +453,11 @@ type tunEndpoint struct {
 	persistent bool
 	// +checklocks:mu
 	closed bool
+}
+
+// DriverRxDropped returns the number of frames rejected before network ingress.
+func (e *tunEndpoint) DriverRxDropped() uint64 {
+	return e.driverRxDropped.Value()
 }
 
 // +checklocksexclude:e.mu

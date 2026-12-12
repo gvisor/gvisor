@@ -17,12 +17,12 @@ package stack
 import (
 	"fmt"
 	"net/netip"
-	"reflect"
 	"slices"
 	"sort"
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
@@ -60,7 +60,8 @@ type nic struct {
 	// It is immutable.
 	multicast bool
 
-	stats sharedStats
+	stats      sharedStats
+	deferredTX *DeferredTX
 
 	// enableDisableMu is used to synchronize attempts to enable/disable the NIC.
 	// Without this mutex, calls to enable/disable the NIC may interleave and
@@ -126,11 +127,25 @@ type nic struct {
 	allowExternalIPv4LoopbackTraffic bool
 }
 
+// +stateify savable
+type localNICStats struct {
+	local              tcpip.NICStats
+	rxUnclaimed        tcpip.StatCounter
+	rxOtherHostDropped tcpip.StatCounter
+	txDropped          tcpip.StatCounter
+
+	// Packet updates may run concurrently under a shared lock. An exclusive
+	// snapshot waits for every packet to be counted in both counters.
+	packetStatsMu sync.RWMutex `state:"nosave"`
+}
+
 // makeNICStats initializes the NIC statistics and associates them to the global
 // NIC statistics.
-func makeNICStats(global tcpip.NICStats) sharedStats {
-	var stats sharedStats
-	tcpip.InitStatCounters(reflect.ValueOf(&stats.local).Elem())
+func makeNICStats(global tcpip.NICStats, local *localNICStats) sharedStats {
+	if local == nil {
+		local = &localNICStats{local: tcpip.NICStats{}.FillIn()}
+	}
+	stats := sharedStats{localNICStats: local}
 	stats.init(&stats.local, &global)
 	return stats
 }
@@ -177,35 +192,11 @@ func (p *packetEndpointList) forEach(fn func(PacketEndpoint)) {
 	}
 }
 
-var _ QueueingDiscipline = (*delegatingQueueingDiscipline)(nil)
-
-// +stateify savable
-type delegatingQueueingDiscipline struct {
-	LinkWriter
-}
-
-func (*delegatingQueueingDiscipline) Close() {}
-
-// WritePacket passes the packet through to the underlying LinkWriter's WritePackets.
-func (qDisc *delegatingQueueingDiscipline) WritePacket(pkt *PacketBuffer) tcpip.Error {
-	var pkts PacketBufferList
-	pkts.PushBack(pkt)
-	_, err := qDisc.LinkWriter.WritePackets(pkts)
-	return err
-}
-
 // newNIC returns a new NIC using the default NDP configurations from stack.
 func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic {
 	// TODO(b/141011931): Validate a LinkEndpoint (ep) is valid. For
 	// example, make sure that the link address it provides is a valid
 	// unicast ethernet address.
-
-	// If no queueing discipline was specified provide a stub implementation that
-	// just delegates to the lower link endpoint.
-	qDisc := opts.QDisc
-	if qDisc == nil {
-		qDisc = &delegatingQueueingDiscipline{LinkWriter: ep}
-	}
 
 	// TODO(b/143357959): RFC 8200 section 5 requires that IPv6 endpoints
 	// observe an MTU of at least 1280 bytes. Ensure that this requirement
@@ -215,12 +206,13 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		stack:                            stack,
 		id:                               id,
 		context:                          opts.Context,
-		stats:                            makeNICStats(stack.Stats().NICs),
+		stats:                            makeNICStats(stack.Stats().NICs, opts.localStats),
 		networkEndpoints:                 make(map[tcpip.NetworkProtocolNumber]NetworkEndpoint),
 		linkAddrResolvers:                make(map[tcpip.NetworkProtocolNumber]*linkResolver),
 		duplicateAddressDetectors:        make(map[tcpip.NetworkProtocolNumber]DuplicateAddressDetector),
 		packetEPs:                        make(map[tcpip.NetworkProtocolNumber]*packetEndpointList),
-		qDisc:                            qDisc,
+		qDisc:                            opts.QDisc,
+		deferredTX:                       opts.DeferredTX,
 		deliverLinkPackets:               opts.DeliverLinkPackets,
 		experimentIPOptionEnabled:        opts.EnableExperimentIPOption,
 		allowExternalIPv4LoopbackTraffic: opts.AllowExternalIPv4LoopbackTraffic,
@@ -253,6 +245,9 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		}
 	}
 
+	if nic.deferredTX != nil {
+		nic.deferredTX.bind(nic)
+	}
 	nic.NetworkLinkEndpoint.Attach(nic)
 
 	return nic
@@ -265,6 +260,11 @@ func (n *nic) getNetworkEndpoint(proto tcpip.NetworkProtocolNumber) NetworkEndpo
 // Enabled implements NetworkInterface.
 func (n *nic) Enabled() bool {
 	return n.enabled.Load()
+}
+
+// IncrementRxOtherHostDropped implements NetworkInterface.
+func (n *nic) IncrementRxOtherHostDropped() {
+	n.stats.rxOtherHostDropped.Increment()
 }
 
 // setEnabled sets the enabled status for the NIC.
@@ -449,9 +449,14 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 	// disabled.
 	return func() {
 		// Prevent packets from going down to the link before shutting the link down.
-		n.qDisc.Close()
+		if n.qDisc != nil {
+			n.qDisc.Close()
+		}
 		ep.Attach(nil)
 		if closeLinkEndpoint {
+			if n.deferredTX != nil {
+				n.deferredTX.bind(nil)
+			}
 			ep.Close()
 		}
 	}, nil
@@ -522,17 +527,21 @@ func (n *nic) WritePacketToRemote(remoteLinkAddr tcpip.LinkAddress, pkt *PacketB
 
 func (n *nic) writePacket(pkt *PacketBuffer) tcpip.Error {
 	n.NetworkLinkEndpoint.AddHeader(pkt)
-	return n.writeRawPacket(pkt)
+	frameSize := pkt.Size()
+	if _, bridge := n.NetworkLinkEndpoint.(*BridgeEndpoint); bridge {
+		frameSize += header.EthernetMinimumSize
+	}
+	return n.writeRawPacket(pkt, frameSize)
 }
 
 func (n *nic) writeRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Error {
 	if !n.NetworkLinkEndpoint.ParseHeader(pkt) {
 		return &tcpip.ErrMalformedHeader{}
 	}
-	return n.writeRawPacket(pkt)
+	return n.writeRawPacket(pkt, pkt.Size())
 }
 
-func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
+func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 	// Always an outgoing packet.
 	pkt.PktType = tcpip.PacketOutgoing
 
@@ -540,16 +549,106 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
 		n.DeliverLinkPacket(pkt.NetworkProtocolNumber, pkt)
 	}
 
-	if err := n.qDisc.WritePacket(pkt); err != nil {
-		if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
+	if n.qDisc != nil {
+		pkt.queuedNIC = n
+		pkt.queuedFrameSize = frameSize
+		err := n.qDisc.WritePacket(pkt)
+		if _, full := err.(*tcpip.ErrNoBufferSpace); full {
 			n.stats.txPacketsDroppedNoBufferSpace.Increment()
 		}
 		return err
 	}
 
-	n.stats.tx.packets.Increment()
-	n.stats.tx.bytes.IncrementBy(uint64(pkt.Size()))
-	return nil
+	var pkts PacketBufferList
+	pkts.PushBack(pkt)
+	written, err := n.NetworkLinkEndpoint.(LinkWriter).WritePackets(pkts)
+	if written != 0 {
+		n.accountTx(1, frameSize, 0)
+	} else {
+		switch err.(type) {
+		case nil, *tcpip.ErrNoBufferSpace, *tcpip.ErrWouldBlock:
+			n.accountTx(0, 0, 1)
+		}
+	}
+	return err
+}
+
+// DeferredTX credits transmissions that a driver completes after the stack
+// hands it a frame.
+//
+// +stateify savable
+type DeferredTX struct {
+	mu sync.RWMutex `state:"nosave"`
+	// +checklocks:mu
+	nic *nic
+}
+
+func (tx *DeferredTX) bind(n *nic) {
+	tx.mu.Lock()
+	tx.nic = n
+	tx.mu.Unlock()
+}
+
+// Complete credits one transmitted frame of size bytes to the bound NIC.
+func (tx *DeferredTX) Complete(size uint64) {
+	tx.mu.RLock()
+	n := tx.nic
+	tx.mu.RUnlock()
+	if n != nil {
+		n.stats.packetStatsMu.RLock()
+		n.stats.tx.recordPackets(1, size)
+		n.stats.packetStatsMu.RUnlock()
+	}
+}
+
+func (n *nic) accountTx(packets, bytes, dropped int) {
+	countPackets := packets != 0 && n.deferredTX == nil && !n.IsLoopback()
+	if !countPackets && dropped == 0 {
+		return
+	}
+	n.stats.packetStatsMu.RLock()
+	if countPackets {
+		n.stats.tx.recordPackets(uint64(packets), uint64(bytes))
+	}
+	if dropped != 0 {
+		n.stats.txDropped.IncrementBy(uint64(dropped))
+		n.stats.txPacketsDroppedNoBufferSpace.IncrementBy(uint64(dropped))
+	}
+	n.stats.packetStatsMu.RUnlock()
+}
+
+// QueuedPacketBatch is a batch of queued packets sent to a lower link.
+type QueuedPacketBatch struct {
+	PacketBufferList
+	frameSizes []int
+}
+
+// Dispatch writes the batch to lower and accounts the result to its NIC.
+func (b *QueuedPacketBatch) Dispatch(lower LinkWriter) {
+	pkts := b.AsSlice()
+	n := pkts[0].queuedNIC
+	if n == nil {
+		lower.WritePackets(b.PacketBufferList)
+		b.Reset()
+		return
+	}
+	b.frameSizes = slices.Grow(b.frameSizes[:0], len(pkts))[:len(pkts)]
+	for i, pkt := range pkts {
+		b.frameSizes[i] = pkt.queuedFrameSize
+		pkt.queuedNIC = nil
+	}
+	written, _ := lower.WritePackets(b.PacketBufferList)
+	bytes := 0
+	for _, size := range b.frameSizes[:written] {
+		bytes += size
+	}
+	n.accountTx(written, bytes, len(b.frameSizes)-written)
+	b.Reset()
+}
+
+func (stats *multiCounterNICPacketStats) recordPackets(packets, size uint64) {
+	stats.bytes.IncrementBy(size)
+	stats.packets.IncrementBy(packets)
 }
 
 // setSpoofing enables or disables address spoofing.
@@ -885,36 +984,96 @@ func (n *nic) isInGroup(addr netip.Addr) bool {
 	return false
 }
 
+// AdmitInboundPackets reports whether the peer can accept a batch for delivery.
+func AdmitInboundPackets(d NetworkDispatcher, pkts PacketBufferList) bool {
+	switch v := d.(type) {
+	case *nic:
+		return v.Enabled()
+	case *bridgePort:
+		return v.nic.Enabled()
+	case interface{ AdmitInboundPackets(PacketBufferList) bool }:
+		return v.AdmitInboundPackets(pkts)
+	default:
+		return d != nil
+	}
+}
+
+func (n *nic) driverRxDropped() uint64 {
+	ep := n.NetworkLinkEndpoint
+	for {
+		if driver, ok := ep.(interface{ DriverRxDropped() uint64 }); ok {
+			return driver.DriverRxDropped()
+		}
+		wrapper, ok := ep.(interface{ Child() LinkEndpoint })
+		if !ok {
+			return 0
+		}
+		ep = wrapper.Child()
+	}
+}
+
+func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool) {
+	if pkt.RXAlreadyAccounted {
+		pkt.RXAlreadyAccounted = false
+		if !n.Enabled() {
+			return 0, false
+		}
+		return n.NetworkLinkEndpoint.Capabilities(), true
+	}
+	packets := uint64(1) + uint64(pkt.groMergedPackets)
+	size := uint64(pkt.Data().Size()) + uint64(pkt.groStrippedBytes)
+	if packets > 1 {
+		pkt.groMergedPackets = 0
+		pkt.groStrippedBytes = 0
+	}
+	if !n.Enabled() {
+		n.stats.disabledRx.recordPackets(packets, size)
+		return 0, false
+	}
+
+	caps := n.NetworkLinkEndpoint.Capabilities()
+	_, bridge := n.NetworkLinkEndpoint.(*BridgeEndpoint)
+	if !bridge && caps&CapabilityLoopback == 0 && pkt.headers[linkHeader].length != 0 && n.NetworkLinkEndpoint.ARPHardwareType() == header.ARPHardwareEther {
+		size += packets * uint64(pkt.headers[linkHeader].length)
+	}
+	n.stats.packetStatsMu.RLock()
+	n.stats.rx.recordPackets(packets, size)
+	if caps&CapabilityLoopback != 0 {
+		n.stats.tx.recordPackets(packets, size)
+	}
+	n.stats.packetStatsMu.RUnlock()
+	return caps, true
+}
+
 // DeliverNetworkPacket finds the appropriate network protocol endpoint and
 // hands the packet over for further processing. This function is called when
 // the NIC receives a packet from the link endpoint.
 func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
-	enabled := n.Enabled()
-	// If the NIC is not yet enabled, don't receive any packets.
+	caps, enabled := n.accountRxPacket(pkt)
 	if !enabled {
-		n.stats.disabledRx.packets.Increment()
-		n.stats.disabledRx.bytes.IncrementBy(uint64(pkt.Data().Size()))
+		pkt.linkPacketDelivered = false
 		return
 	}
 
-	n.stats.rx.packets.Increment()
-	n.stats.rx.bytes.IncrementBy(uint64(pkt.Data().Size()))
+	pkt.RXChecksumValidated = caps&CapabilityRXChecksumOffload != 0
+	if n.deliverLinkPackets {
+		n.DeliverLinkPacket(protocol, pkt)
+	}
+	delivered := pkt.linkPacketDelivered
+	pkt.linkPacketDelivered = false
 
 	networkEndpoint := n.getNetworkEndpoint(protocol)
 	if networkEndpoint == nil {
 		n.stats.unknownL3ProtocolRcvdPacketCounts.Increment(uint64(protocol))
+		if !delivered {
+			n.stats.rxUnclaimed.Increment()
+		}
 		return
 	}
-
-	pkt.RXChecksumValidated = n.NetworkLinkEndpoint.Capabilities()&CapabilityRXChecksumOffload != 0
-
-	if n.deliverLinkPackets {
-		n.DeliverLinkPacket(protocol, pkt)
-	}
-
 	networkEndpoint.HandlePacket(pkt)
 }
 
+// DeliverLinkPacket sends the frame to matching packet endpoints.
 func (n *nic) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
 	// Deliver to interested packet endpoints without holding NIC lock.
 	var packetEPPkt *PacketBuffer
@@ -925,6 +1084,9 @@ func (n *nic) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Packe
 	}()
 	deliverPacketEPs := func(ep PacketEndpoint) {
 		if packetEPPkt == nil {
+			if pkt.PktType != tcpip.PacketOutgoing {
+				pkt.linkPacketDelivered = true
+			}
 			// Packet endpoints hold the full packet.
 			//
 			// We perform a deep copy because higher-level endpoints may point to
