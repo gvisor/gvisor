@@ -131,6 +131,29 @@ func TestAIOKeepsUserNamespaceCharged(t *testing.T) {
 	sibling.Destroy(ctx)
 }
 
+func TestAIOContextSnapshotAllocations(t *testing.T) {
+	task := &Task{}
+	task.creds.Store(auth.NewRootCredentials(auth.NewRootUserNamespace()))
+	live := task.AsyncContext()
+	var snapshot context.Context
+	if got := testing.AllocsPerRun(100, func() {
+		snapshot = task.snapshotAIOContext()
+	}); got > 1 {
+		t.Errorf("AIO context allocations = %g, want at most 1", got)
+	}
+
+	task.creds.Store(auth.NewAnonymousCredentials())
+	if got := auth.CredentialsFromContext(snapshot).EffectiveKUID; got != auth.RootKUID {
+		t.Errorf("AIO effective UID = %d, want %d", got, auth.RootKUID)
+	}
+	if got := auth.CredentialsFromContext(live).EffectiveKUID; got != auth.NobodyKUID {
+		t.Errorf("AsyncContext effective UID = %d, want %d", got, auth.NobodyKUID)
+	}
+	if got := TaskFromContext(snapshot); got != task {
+		t.Errorf("AIO task = %p, want %p", got, task)
+	}
+}
+
 func TestFSCheckpointedMemoryFilesFromContext(t *testing.T) {
 	if got := FSCheckpointedMemoryFilesFromContext(nil); got != nil {
 		t.Errorf("FSCheckpointedMemoryFilesFromContext(nil) = %v, want nil", got)
