@@ -358,7 +358,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		}
 	}
 
-	fs.releaseDevMinors(prevDevMinors)
+	if err := fs.reconcileDevMinors(prevDevMinors); err != nil {
+		return err
+	}
 
 	// Discard state only required during restore.
 	fs.savedDeletedOpenDentries = nil

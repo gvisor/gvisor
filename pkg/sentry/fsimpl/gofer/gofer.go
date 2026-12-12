@@ -1436,17 +1436,24 @@ func (fs *filesystem) restoreDevMinor(key inoKey, saved uint32) (uint32, error) 
 	return saved, nil
 }
 
-// releaseDevMinors releases the minor device numbers in prevDevMinors, the
-// devMinorByHostDev saved at checkpoint, that restore did not reuse.
-func (fs *filesystem) releaseDevMinors(prevDevMinors map[uint64]uint32) {
+func (fs *filesystem) reconcileDevMinors(prevDevMinors map[uint64]uint32) error {
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	fs.devMu.Lock()
 	defer fs.devMu.Unlock()
-	for _, devMinor := range prevDevMinors {
-		if !hasDevMinor(fs.devMinorByHostDev, devMinor) {
-			vfsObj.PutBackingDevMinor(devMinor)
+	for dev, minor := range prevDevMinors {
+		if hasDevMinor(fs.devMinorByHostDev, minor) {
+			continue
 		}
+		if !vfsObj.BackingDevMinorPinned(minor) {
+			vfsObj.PutBackingDevMinor(minor)
+			continue
+		}
+		if other, ok := fs.devMinorByHostDev[dev]; ok {
+			return fmt.Errorf("host device %d:%d restored as minor %d conflicts with pinned minor %d", unix.Major(dev), unix.Minor(dev), other, minor)
+		}
+		fs.devMinorByHostDev[dev] = minor
 	}
+	return nil
 }
 
 // restoreInoKey records the host identity of a restored inode, and updates
