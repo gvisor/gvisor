@@ -18,10 +18,64 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/vxlan"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
+
+func TestVxlanCreationMTU(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		mtu, want uint32
+	}{
+		{"above lower link limit", 1500, 1450},
+		{"below lower link limit", 1400, 1400},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stk := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			t.Cleanup(stk.Destroy)
+			lower := stk.NextNICID()
+			if err := stk.CreateNIC(lower, channel.New(1, 1500, "")); err != nil {
+				t.Fatal(err)
+			}
+			var data, info nlmsg.NestedAttr
+			data.PutAttr(iflaVxlanID, primitive.AllocateUint32(42))
+			data.PutAttr(iflaVxlanLink, primitive.AllocateUint32(uint32(lower)))
+			info.PutAttrString(linux.IFLA_INFO_KIND, "vxlan")
+			info.PutAttr(linux.IFLA_INFO_DATA, primitive.AsByteSlice(data))
+			msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{
+				Type:  linux.RTM_NEWLINK,
+				Flags: linux.NLM_F_REQUEST | linux.NLM_F_CREATE,
+			})
+			msg.Put(&linux.InterfaceInfoMessage{})
+			msg.PutAttrString(linux.IFLA_IFNAME, "vxlan0")
+			msg.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(test.mtu))
+			msg.PutNestedAttr(linux.IFLA_LINKINFO, info)
+			if err := NewStack(stk, 1).SetInterface(context.Background(), msg); err != nil {
+				t.Fatalf("RTM_NEWLINK: %v", err)
+			}
+			for _, nic := range stk.NICInfo() {
+				if nic.Name == "vxlan0" {
+					if nic.MTU != test.want {
+						t.Fatalf("MTU = %d, want %d", nic.MTU, test.want)
+					}
+					return
+				}
+			}
+			t.Fatal("missing vxlan0")
+		})
+	}
+}
 
 func vxlanData(extra map[uint16]nlmsg.BytesView) map[uint16]nlmsg.BytesView {
 	data := map[uint16]nlmsg.BytesView{iflaVxlanID: binary.NativeEndian.AppendUint32(nil, 42)}
