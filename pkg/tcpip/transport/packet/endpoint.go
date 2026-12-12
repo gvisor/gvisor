@@ -258,10 +258,6 @@ func (ep *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tc
 		return 0, &tcpip.ErrInvalidOptionValue{}
 	}
 
-	size := int64(p.Len())
-	if size > header.DatagramMaximumSize {
-		return 0, &tcpip.ErrMessageTooLong{}
-	}
 	nic, err := ep.stack.GetNICByID(nicID)
 	missingNIC := tcpip.Error(&tcpip.ErrUnknownNICID{})
 	if ep.cooked {
@@ -269,6 +265,14 @@ func (ep *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tc
 	}
 	if err != nil {
 		return 0, missingNIC
+	}
+	if !nic.IsAdminUp() {
+		return 0, &tcpip.ErrNetworkDown{}
+	}
+
+	size := int64(p.Len())
+	if size > header.DatagramMaximumSize {
+		return 0, &tcpip.ErrMessageTooLong{}
 	}
 	limit := int64(nic.MTU())
 	reserve := 0
@@ -307,6 +311,9 @@ func (ep *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tc
 		return 0, missingNIC
 	}
 	defer nic.EndPacketWrite()
+	if !nic.IsAdminUp() {
+		return 0, &tcpip.ErrNetworkDown{}
+	}
 	pkt.NetworkProtocolNumber = proto
 	if ep.cooked {
 		err = nic.WritePacketToRemote(remote, pkt)

@@ -264,6 +264,10 @@ func (n *nic) getNetworkEndpoint(proto tcpip.NetworkProtocolNumber) NetworkEndpo
 	return n.networkEndpoints[proto]
 }
 
+func (n *nic) IsAdminUp() bool {
+	return !n.adminDown.Load()
+}
+
 // Enabled implements NetworkInterface.
 func (n *nic) Enabled() bool {
 	return n.enabled.Load()

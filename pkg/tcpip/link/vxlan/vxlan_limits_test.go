@@ -851,6 +851,21 @@ func TestPacketSocketVXLANMTU(t *testing.T) {
 				binary.BigEndian.PutUint16(data[size-mtu-2:], uint16(ipv4.ProtocolNumber))
 			}
 			opts := tcpip.WriteOptions{To: &to}
+			if err := s.DisableNIC(overlayNIC); err != nil {
+				t.Fatal(err)
+			}
+			for _, frame := range [][]byte{data[:size], data} {
+				n, err := ep.Write(bytes.NewReader(frame), opts)
+				if _, ok := err.(*tcpip.ErrNetworkDown); !ok || n != 0 {
+					t.Errorf("write of %d bytes while down = (%d, %v), want (0, ENETDOWN)", len(frame), n, err)
+				}
+			}
+			if got := out.Drain(); got != 0 {
+				t.Fatalf("sent %d packets while down, want 0", got)
+			}
+			if err := s.EnableNIC(overlayNIC); err != nil {
+				t.Fatal(err)
+			}
 			if n, err := ep.Write(bytes.NewReader(data[:size]), opts); err != nil || n != int64(size) {
 				t.Fatalf("write at MTU = (%d, %v), want (%d, nil)", n, err, size)
 			}
