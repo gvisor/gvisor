@@ -245,6 +245,45 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
   EXPECT_THAT(device_record, ::testing::StartsWith("10,"));
 }
 
+TEST_F(KmsgTest, ProcKmsgReadvStopsAtNullSegment) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const FileDescriptor stream =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_RDONLY | O_NONBLOCK));
+  constexpr char marker[] = "gvisor-proc-kmsg-vector";
+  ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
+              SyscallSucceedsWithValue(sizeof(marker) - 1));
+  const long unread = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
+  ASSERT_GT(unread, 1);
+  std::string data(unread, '\0');
+  struct iovec dst[] = {{data.data(), 1}, {nullptr, 1}};
+  ASSERT_THAT(readv(stream.get(), dst, 2), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),
+              SyscallSucceedsWithValue(unread - 1));
+  ASSERT_THAT(syscall(SYS_syslog, kRead, data.data() + 1, unread - 1),
+              SyscallSucceedsWithValue(unread - 1));
+  EXPECT_THAT(data, ::testing::EndsWith(std::string(marker) + "\n"));
+}
+
+TEST_F(KmsgTest, DeviceReadvConsumesOneRecordPerSegment) {
+  const FileDescriptor other =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kDevice, O_RDONLY | O_NONBLOCK));
+  ASSERT_THAT(lseek(other.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(write(writer_.get(), "first", 5), SyscallSucceedsWithValue(5));
+  ASSERT_THAT(write(writer_.get(), "second", 6), SyscallSucceedsWithValue(6));
+  const std::string first =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(other.get(), "first"));
+  char buf[4096];
+  ASSERT_LT(first.size(), sizeof(buf));
+  struct iovec dst[] = {{buf, first.size()}, {buf + first.size(), 1}};
+  ASSERT_THAT(preadv(reader_.get(), dst, 2, 37),
+              SyscallSucceedsWithValue(first.size()));
+  EXPECT_EQ(std::string(buf, first.size()), first);
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
 TEST_F(KmsgTest, ProcKmsgEmptyWriteVectorsBypassScalarHandler) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_OVERRIDE)));
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&

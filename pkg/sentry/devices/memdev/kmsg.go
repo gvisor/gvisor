@@ -96,6 +96,10 @@ func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 }
 
 func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
+	return kernel.ReadKmsgSegments(ctx, dst, fd.read)
+}
+
+func (fd *kmsgFD) read(ctx context.Context, dst usermem.IOSequence) (int64, error) {
 	fd.mu.Lock()
 	record, ok := fd.log.Lookup(fd.seq)
 	if !ok {
