@@ -353,13 +353,14 @@ func (d *tarTestDentry) TryIncRef() bool {
 func (d *tarTestDentry) DecRef(context.Context) { d.refs.Add(-1) }
 
 func TestTarContainerRootfsUpperLayer(t *testing.T) {
-	ctx := contexttest.Context(t)
-	creds := auth.CredentialsFromContext(ctx)
+	ctx := context.Background()
+	creds := auth.NewAnonymousCredentials()
 
 	var vfsObj vfs.VirtualFilesystem
 	if err := vfsObj.Init(ctx); err != nil {
 		t.Fatalf("vfs.Init() failed: %v", err)
 	}
+	t.Cleanup(func() { vfsObj.Release(ctx) })
 	vfsObj.MustRegisterFilesystemType("tartest", tarTestFSType{serializable: true}, &vfs.RegisterFilesystemTypeOptions{
 		AllowUserMount: true,
 	})
@@ -385,12 +386,14 @@ func TestTarContainerRootfsUpperLayer(t *testing.T) {
 	ts := newTaskSet(NewRootPIDNamespace(auth.NewRootUserNamespace()))
 	addTG := func(tid ThreadID, cid string, containerInit bool, mntns *vfs.MountNamespace) *ThreadGroup {
 		tg := &ThreadGroup{
-			pidns:         ts.Root,
-			containerInit: containerInit,
-			leader: &Task{
-				containerID:    cid,
-				mountNamespace: mntns,
+			threadGroupNode: threadGroupNode{
+				pidns: ts.Root,
+				leader: &Task{
+					containerID:    cid,
+					mountNamespace: mntns,
+				},
 			},
+			containerInit: containerInit,
 		}
 		ts.Root.tgids[tg] = tid
 		return tg
@@ -402,6 +405,7 @@ func TestTarContainerRootfsUpperLayer(t *testing.T) {
 	addTG(2, "sub", false, nonInitMntNS)
 	addTG(3, "sub", true, subMntNS)
 	addTG(4, "plain", true, plainMntNS)
+	addTG(5, "non-init-only", false, nonInitMntNS)
 
 	extractToString := func(containerID string) (string, error) {
 		f, err := os.CreateTemp(t.TempDir(), "upper-*.tar")
@@ -431,6 +435,11 @@ func TestTarContainerRootfsUpperLayer(t *testing.T) {
 	// (ignoring non-container-init thread groups sharing the same containerID).
 	if got, err := extractToString("sub"); err != nil || got != "sub-upper" {
 		t.Errorf("tarContainerRootfsUpperLayer(\"sub\") = (%q, %v), want (\"sub-upper\", nil)", got, err)
+	}
+
+	// Container ID with only non-init thread groups returns a missing-namespace error.
+	if _, err := extractToString("non-init-only"); err == nil || !strings.Contains(err.Error(), `failed to find mount namespace for container "non-init-only"`) {
+		t.Errorf("tarContainerRootfsUpperLayer(\"non-init-only\") = %v, want container not found error", err)
 	}
 
 	// Unknown containerID returns a descriptive error.
