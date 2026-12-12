@@ -738,6 +738,22 @@ func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Index text symbols by name in definition order. `go tool objdump`
+	// prints TEXT blocks sorted by address, while the archive lists
+	// symbols in definition order; the orders agree except for symbols
+	// that share an address. Zero-size bodies have no code and no line
+	// table, so the address sort can place them anywhere among their
+	// neighbors (e.g. outlined range-over-func bodies in Go 1.27
+	// archives). Match each TEXT header by name so such ties cannot
+	// desynchronize the stream; same-named symbols pop in definition
+	// order, which agrees with the address order wherever the addresses
+	// differ.
+	byName := make(map[string][]int, len(text))
+	for i := range text {
+		name := text[i].name
+		byName[name] = append(byName[name], i)
+	}
+	used := make([]bool, len(text))
 	code := &compiledCode{lines: make(map[string]callSet)}
 	var symbol *textSymbol
 	var current *compiledFunction
@@ -759,14 +775,17 @@ func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
 			if symbol != nil && len(symbol.code) != 0 {
 				return nil, fmt.Errorf("incomplete %q at %#x", symbol.name, symbol.pc)
 			}
-			if len(text) == 0 {
+			name, filename, ok := strings.Cut(header, "(SB) ")
+			if !ok {
+				return nil, fmt.Errorf("invalid TEXT header %q", line)
+			}
+			queue := byName[name]
+			if len(queue) == 0 {
 				return nil, fmt.Errorf("unexpected %q", line)
 			}
-			symbol, text = &text[0], text[1:]
-			filename, ok := strings.CutPrefix(header, symbol.name+"(SB) ")
-			if !ok {
-				return nil, fmt.Errorf("expected TEXT for %q, got %q", symbol.name, line)
-			}
+			symbol = &text[queue[0]]
+			byName[name] = queue[1:]
+			used[queue[0]] = true
 			current = nil
 			entryPending = true
 			if filename != "" && !strings.HasPrefix(filename, "<") {
@@ -825,8 +844,10 @@ func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
 	if symbol != nil && len(symbol.code) != 0 {
 		return nil, fmt.Errorf("incomplete %q at %#x", symbol.name, symbol.pc)
 	}
-	if len(text) != 0 {
-		return nil, fmt.Errorf("missing TEXT for %q", text[0].name)
+	for i := range text {
+		if !used[i] {
+			return nil, fmt.Errorf("missing TEXT for %q", text[i].name)
+		}
 	}
 	return code, nil
 }
