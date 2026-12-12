@@ -27,6 +27,8 @@ import (
 //
 // Stack is not thread-safe.
 type Stack struct {
+	Context context.Context
+
 	// Our arch info.
 	// We use this for automatic Native conversion of hostarch.Addrs during
 	// Push() and Pop().
@@ -71,7 +73,7 @@ func (s *Stack) CopyOutBytes(sentinel hostarch.Addr, b []byte) (int, error) {
 		panic("Attempted to copy out to stack with absolute address")
 	}
 	c := len(b)
-	n, err := s.IO.CopyOut(context.Background(), s.Bottom-hostarch.Addr(c), b, usermem.IOOpts{})
+	n, err := s.IO.CopyOut(s.Context, s.Bottom-hostarch.Addr(c), b, usermem.IOOpts{})
 	if err == nil && n == c {
 		s.Bottom -= hostarch.Addr(n)
 	}
@@ -86,7 +88,7 @@ func (s *Stack) CopyInBytes(sentinel hostarch.Addr, b []byte) (int, error) {
 	if sentinel != StackBottomMagic {
 		panic("Attempted to copy in from stack with absolute address")
 	}
-	n, err := s.IO.CopyIn(context.Background(), s.Bottom, b, usermem.IOOpts{})
+	n, err := s.IO.CopyIn(s.Context, s.Bottom, b, usermem.IOOpts{})
 	if err == nil {
 		s.Bottom += hostarch.Addr(n)
 	}

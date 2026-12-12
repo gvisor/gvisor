@@ -323,9 +323,10 @@ func (t *Task) deliverSignalToHandler(info *linux.SignalInfo, act linux.SigActio
 	// handler should run with the current mask, but sigreturn should restore
 	// the saved one.
 	st := &arch.Stack{
-		Arch:   t.Arch(),
-		IO:     mm,
-		Bottom: sp,
+		Context: t,
+		Arch:    t.Arch(),
+		IO:      mm,
+		Bottom:  sp,
 	}
 	mask := linux.SignalSet(t.signalMask.Load())
 	if t.haveSavedSignalMask {

@@ -143,9 +143,10 @@ func (t *Task) SyscallTable() *SyscallTable {
 // must be locked.
 func (t *Task) Stack() *arch.Stack {
 	return &arch.Stack{
-		Arch:   t.Arch(),
-		IO:     t.MemoryManager(),
-		Bottom: hostarch.Addr(t.Arch().Stack()),
+		Context: t,
+		Arch:    t.Arch(),
+		IO:      t.MemoryManager(),
+		Bottom:  hostarch.Addr(t.Arch().Stack()),
 	}
 }
 
