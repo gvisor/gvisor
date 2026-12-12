@@ -827,6 +827,72 @@ func TestInitPtracePolicyMapping(t *testing.T) {
 	})
 }
 
+func TestRestoreRejectsNoRootContainerDenyAttach(t *testing.T) {
+	const wantPolicyErr = "--init-ptrace-policy=deny-attach cannot be used with --no-root-container"
+	for _, tc := range []struct {
+		name         string
+		createPolicy config.InitPtracePolicy
+		override     string
+		wantErr      string
+	}{
+		{
+			name:         "override_deny_attach_rejected_before_readers",
+			createPolicy: config.InitPtraceAllow,
+			override:     "deny-attach",
+			wantErr:      wantPolicyErr,
+		},
+		{
+			name:         "create_deny_attach_without_override_rejected_before_readers",
+			createPolicy: config.InitPtraceDenyAttach,
+			override:     "",
+			wantErr:      wantPolicyErr,
+		},
+		{
+			name:         "override_allow_reaches_readers",
+			createPolicy: config.InitPtraceAllow,
+			override:     "allow",
+			wantErr:      "statefile cannot be empty",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, cleanup, err := createLoader(testConfig(), testSpec())
+			if err != nil {
+				t.Fatalf("error creating loader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			l.noRootContainer.enabled = true
+			l.root.conf.InitPtracePolicy = tc.createPolicy
+
+			// Pass an empty statefile so reaching getRestoreReaders yields
+			// "statefile cannot be empty", proving policy rejection happens up front.
+			emptyFile, err := os.CreateTemp(t.TempDir(), "empty-state")
+			if err != nil {
+				t.Fatalf("os.CreateTemp: %v", err)
+			}
+			opts := &sentryapi.RestoreOpts{
+				FilePayload:              urpc.FilePayload{Files: []*os.File{emptyFile}},
+				InitPtracePolicyOverride: tc.override,
+			}
+			defer func() {
+				if len(opts.Files) > 0 && opts.Files[0] != nil {
+					opts.Files[0].Close()
+				}
+			}()
+
+			var reply sentryapi.RestoreReply
+			err = l.ctrl.manager.Restore(opts, &reply)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Restore() error = %v, want substring %q", err, tc.wantErr)
+			}
+			if waitErr := l.waitRestore(); waitErr == nil || !strings.Contains(waitErr.Error(), tc.wantErr) {
+				t.Errorf("waitRestore() error = %v, want substring %q", waitErr, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestRunRecordsHostFS(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

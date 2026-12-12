@@ -409,6 +409,9 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		}
 		hasInitPtraceOverride = true
 	}
+	if err := validateNoRootContainerInitPtrace(cm.l.noRootContainer.enabled, cm.l.root.conf.InitPtracePolicy, hasInitPtraceOverride, initPtraceOverride); err != nil {
+		return err
+	}
 
 	readerCPUs := cm.l.lifecycleCPUs.num
 	if o.Background {

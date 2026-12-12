@@ -870,14 +870,45 @@ func TestGlobalInitFSContextUnshareLifecycle(t *testing.T) {
 
 	t.Run("ExitedTaskFSContextIgnoredWhenFDTableCleared", func(t *testing.T) {
 		s2 := newSetup(t)
+		initFSC := s2.initLeader.FSContext()
+		if fsc, ok := s2.peer.CanTraceAndGetFSContext(s2.cloneFSKid); ok || fsc != nil {
+			t.Fatalf("live peer.CanTraceAndGetFSContext(cloneFSKid) = (%p, %t), want (nil, false)", fsc, ok)
+		}
+		if fsc, ok := s2.peer.CanTraceAndGetFSContext(s2.initLeader); ok || fsc != nil {
+			t.Fatalf("peer.CanTraceAndGetFSContext(initLeader) = (%p, %t), want (nil, false)", fsc, ok)
+		}
+		if fsc, ok := s2.initWorker.CanTraceAndGetFSContext(s2.initLeader); !ok || fsc != initFSC {
+			t.Fatalf("initWorker.CanTraceAndGetFSContext(initLeader) = (%p, %t), want (%p, true)", fsc, ok, initFSC)
+		}
+		if fsc, ok := s2.peer.CanTraceAndGetFSContext(s2.peer2); !ok || fsc != s2.peer2.FSContext() {
+			t.Fatalf("peer.CanTraceAndGetFSContext(peer2) = (%p, %t), want (%p, true)", fsc, ok, s2.peer2.FSContext())
+		}
+
 		// Simulate runExitMain: fsContext stays non-nil, while initRefs and
-		// fdTable are released together under t.mu.
+		// fdTable are released together under t.mu in TaskExitInitiated.
+		s2.k.tasks.mu.Lock()
+		s2.cloneFSKid.exitState.Store(uint32(TaskExitInitiated))
+		s2.k.tasks.mu.Unlock()
 		s2.cloneFSKid.mu.Lock()
 		s2.cloneFSKid.FSContext().initRefs.add(false, -1)
 		s2.cloneFSKid.replaceFDTableLocked(nil)
 		s2.cloneFSKid.mu.Unlock()
+		cwd := initFSC.WorkingDirectory()
+		if !cwd.Ok() {
+			t.Fatalf("initFSC.WorkingDirectory() unexpectedly empty while globalInit is live")
+		}
+		cwd.DecRef(ctx)
+		if fsc, ok := s2.peer.CanTraceAndGetFSContext(s2.cloneFSKid); !ok || fsc != nil {
+			t.Errorf("exiting peer.CanTraceAndGetFSContext(cloneFSKid) = (%p, %t), want (nil, true)", fsc, ok)
+		}
+		if fsc := s2.cloneFSKid.LiveFSContext(); fsc != nil {
+			t.Errorf("exiting cloneFSKid.LiveFSContext() = %p, want nil", fsc)
+		}
 		if !s2.peer.CanTrace(s2.cloneFSUnsharedSib, true) {
 			t.Errorf("peer denied tracing cloneFSUnsharedSib after cloneFSKid released resources")
+		}
+		if fsc, ok := s2.peer.CanTraceAndGetFSContext(s2.cloneFSUnsharedSib); !ok || fsc != s2.cloneFSUnsharedSib.FSContext() {
+			t.Errorf("peer.CanTraceAndGetFSContext(cloneFSUnsharedSib) = (%p, %t), want (%p, true)", fsc, ok, s2.cloneFSUnsharedSib.FSContext())
 		}
 		if !s2.peer.InitPtraceAllowsMM(s2.cloneFSMM) {
 			t.Errorf("peer.InitPtraceAllowsMM(cloneFSMM) = false after cloneFSKid released resources, want true")

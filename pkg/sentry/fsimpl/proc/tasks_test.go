@@ -946,3 +946,103 @@ func TestCPUInfo(t *testing.T) {
 		t.Errorf("/proc/cpuinfo does not report the recorded frequency:\n%s", out)
 	}
 }
+
+func TestCwdAndRootSymlinkRejectReleasedFSContext(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	k.SetInitPtracePolicy(kernel.InitPtraceDenyAttach)
+
+	initTask, err := testutil.CreateTask(s.Ctx, "init", k.GlobalInit(), s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatalf("CreateTask(init): %v", err)
+	}
+	peerTG := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	peer, err := testutil.CreateTask(s.Ctx, "peer", peerTG, s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatalf("CreateTask(peer): %v", err)
+	}
+
+	sharedFSC := initTask.FSContext()
+	newCloneFSChild := func(name string, fdt *kernel.FDTable) *kernel.Task {
+		t.Helper()
+		sharedFSC.IncRef()
+		s.MntNs.IncRef()
+		k.RootNetworkNamespace().IncRef()
+		k.RootCgroupNamespace().IncRef()
+		s.Creds.UserNamespace.IncRef()
+		uts := k.RootUTSNamespace()
+		uts.IncRef()
+		ipc := k.RootIPCNamespace()
+		ipc.IncRef()
+		tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+		task, err := k.TaskSet().NewTask(s.Ctx, &kernel.TaskConfig{
+			Kernel:           k,
+			ThreadGroup:      tg,
+			TaskImage:        &kernel.TaskImage{Name: name},
+			Credentials:      s.Creds,
+			NetworkNamespace: k.RootNetworkNamespace(),
+			AllowedCPUMask:   initTask.CPUMask(),
+			UTSNamespace:     uts,
+			IPCNamespace:     ipc,
+			CgroupNamespace:  k.RootCgroupNamespace(),
+			MountNamespace:   s.MntNs,
+			FSContext:        sharedFSC,
+			FDTable:          fdt,
+			UserCounters:     k.GetUserCounters(s.Creds.RealKUID),
+		})
+		if err != nil {
+			t.Fatalf("NewTask(%q): %v", name, err)
+		}
+		return task
+	}
+
+	live := newCloneFSChild("live-clone-fs", k.NewFDTable())
+	// Simulate an exiting task whose FDTable was cleared in runExitMain while
+	// its retained FSContext pointer stays live (kept alive by PID 1).
+	exiting := newCloneFSChild("exiting-clone-fs", nil)
+
+	if vd, _, err := (&cwdSymlink{task: live}).Getlink(peer.AsyncContext(), nil); !linuxerr.Equals(linuxerr.EACCES, err) || vd.Ok() {
+		if vd.Ok() {
+			vd.DecRef(s.Ctx)
+		}
+		t.Errorf("live cwdSymlink.Getlink(peer) = (%v, %v), want (empty, EACCES)", vd, err)
+	}
+	if vd, _, err := (&rootSymlink{task: live}).Getlink(peer.AsyncContext(), nil); !linuxerr.Equals(linuxerr.EACCES, err) || vd.Ok() {
+		if vd.Ok() {
+			vd.DecRef(s.Ctx)
+		}
+		t.Errorf("live rootSymlink.Getlink(peer) = (%v, %v), want (empty, EACCES)", vd, err)
+	}
+	if vd, _, err := (&cwdSymlink{task: live}).Getlink(s.Ctx, nil); err != nil || !vd.Ok() {
+		t.Errorf("live cwdSymlink.Getlink(supervisor) = (%v, %v), want valid dentry", vd, err)
+	} else {
+		vd.DecRef(s.Ctx)
+	}
+
+	cwdLink := &cwdSymlink{task: exiting}
+	rootLink := &rootSymlink{task: exiting}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{name: "peer_task", ctx: peer.AsyncContext()},
+		{name: "supervisor", ctx: s.Ctx},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if vd, _, err := cwdLink.Getlink(tc.ctx, nil); !linuxerr.Equals(linuxerr.ESRCH, err) || vd.Ok() {
+				if vd.Ok() {
+					vd.DecRef(s.Ctx)
+				}
+				t.Errorf("cwdSymlink.Getlink() = (%v, %v), want (empty, ESRCH)", vd, err)
+			}
+			if vd, _, err := rootLink.Getlink(tc.ctx, nil); !linuxerr.Equals(linuxerr.ESRCH, err) || vd.Ok() {
+				if vd.Ok() {
+					vd.DecRef(s.Ctx)
+				}
+				t.Errorf("rootSymlink.Getlink() = (%v, %v), want (empty, ESRCH)", vd, err)
+			}
+		})
+	}
+}

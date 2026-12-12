@@ -287,6 +287,20 @@ type restorer struct {
 	rootFsOutputTar *os.File
 }
 
+func validateNoRootContainerInitPtrace(noRootContainer bool, createPolicy config.InitPtracePolicy, hasOverride bool, override config.InitPtracePolicy) error {
+	if !noRootContainer {
+		return nil
+	}
+	effective := createPolicy
+	if hasOverride {
+		effective = override
+	}
+	if effective == config.InitPtraceDenyAttach {
+		return fmt.Errorf("--init-ptrace-policy=deny-attach cannot be used with --no-root-container (no root PID namespace init process)")
+	}
+	return nil
+}
+
 // restoreSubcontainer restores a subcontainer.
 // It returns whether this started the kernel.
 func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
@@ -581,10 +595,8 @@ func (r *restorer) restore(l *Loader) error {
 	if err := r.stateFile.Verify(); err != nil {
 		return fmt.Errorf("statefile integrity check failed: %w", err)
 	}
-	if l.noRootContainer.enabled &&
-		((r.hasInitPtracePolicyOverride && r.initPtracePolicyOverride == config.InitPtraceDenyAttach) ||
-			(!r.hasInitPtracePolicyOverride && l.root.conf.InitPtracePolicy == config.InitPtraceDenyAttach)) {
-		return fmt.Errorf("--init-ptrace-policy=deny-attach cannot be used with --no-root-container (no root PID namespace init process)")
+	if err := validateNoRootContainerInitPtrace(l.noRootContainer.enabled, l.root.conf.InitPtracePolicy, r.hasInitPtracePolicyOverride, r.initPtracePolicyOverride); err != nil {
+		return err
 	}
 	if r.hasInitPtracePolicyOverride {
 		l.k.SetInitPtracePolicy(initPtracePolicy(r.initPtracePolicyOverride))
