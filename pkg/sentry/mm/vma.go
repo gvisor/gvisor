@@ -33,21 +33,31 @@ func (mm *MemoryManager) availableVMAsLocked() int {
 	return int(mm.policy.MaxMapCount.Load()) - mm.vmas.countSegments()
 }
 
-// Splitting a range can create a new VMA at either boundary.
-//
-// +checklocksread:mm.mappingMu
-func (mm *MemoryManager) canSplitVMAsLocked(ar hostarch.AddrRange) bool {
-	available := mm.availableVMAsLocked()
-	if available >= 2 {
-		return true
+// +checklocks:mm.mappingMu
+func (mm *MemoryManager) modifyVMALocked(vseg vmaIterator, ar hostarch.AddrRange, update func(vmaIterator) error) (vmaIterator, error) {
+	original := vseg.Range()
+	vseg = mm.vmas.Isolate(vseg, ar)
+	isolated := vseg.Range()
+	mustMerge := isolated != original && mm.availableVMAsLocked() < 0
+	var before vma
+	if mustMerge {
+		before = vseg.ValuePtr().copy()
 	}
-	needed := 0
-	for _, addr := range [...]hostarch.Addr{ar.Start, ar.End} {
-		if vseg := mm.vmas.FindSegment(addr); vseg.Ok() && vseg.Start() != addr {
-			needed++
-		}
+	if err := update(vseg); err != nil {
+		mm.vmas.Unisolate(vseg)
+		return vmaIterator{}, err
 	}
-	return needed == 0 || needed <= available
+
+	vseg = mm.vmas.MergePrev(vseg)
+	if mustMerge || ar.End <= vseg.End() {
+		vseg = mm.vmas.MergeNext(vseg)
+	}
+	if mustMerge && vseg.Range() == isolated {
+		vseg.SetValue(before)
+		mm.vmas.Unisolate(vseg)
+		return vmaIterator{}, linuxerr.ENOMEM
+	}
+	return vseg, nil
 }
 
 // +checklocksread:mm.mappingMu

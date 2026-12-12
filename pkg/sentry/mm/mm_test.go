@@ -639,6 +639,74 @@ func TestCommitmentOnForkAndUnmap(t *testing.T) {
 	}
 }
 
+func TestMapCountMProtectBoundaryMerge(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 3 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.NoAccess, false); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(2)
+	middle := addr + pageSizeAddr
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.ReadWrite, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("creating a third protection range: got %v, want ENOMEM", err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("failed split charged %d bytes, want 0", got)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, middle, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatalf("reading after failed split: %v", err)
+	}
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.NoAccess, false); err != nil {
+		t.Fatalf("extending the left VMA at max_map_count: %v", err)
+	}
+	if _, err := mm.CopyIn(ctx, middle, buf[:], usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Fatalf("reading newly protected page: got %v, want EFAULT", err)
+	}
+	if _, err := mm.CopyIn(ctx, middle+pageSizeAddr, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatalf("reading unchanged right page: %v", err)
+	}
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.Read, false); err != nil {
+		t.Fatalf("extending the right VMA at max_map_count: %v", err)
+	}
+	if _, err := mm.CopyIn(ctx, middle, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatalf("reading restored page: %v", err)
+	}
+}
+
+func TestMapCountUnchangedVMAs(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 3 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	middle := addr + pageSizeAddr
+	if err := mm.MLock(ctx, middle, pageSize, memmap.MLockNone); err != nil {
+		t.Errorf("munlock of an unlocked page at max_map_count: %v", err)
+	}
+	if err := mm.SetNumaPolicy(middle, pageSize, linux.MPOL_DEFAULT, 0); err != nil {
+		t.Errorf("unchanged memory policy at max_map_count: %v", err)
+	}
+	if err := mm.SetDontFork(middle, pageSize, false); err != nil {
+		t.Errorf("MADV_DOFORK on an inherited page at max_map_count: %v", err)
+	}
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.NoAccess, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Errorf("splitting after no-ops: got %v, want ENOMEM", err)
+	}
+}
+
 func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
