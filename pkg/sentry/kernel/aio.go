@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 // AIOCallback is an function that does asynchronous I/O on behalf of a task.
@@ -23,11 +24,98 @@ type AIOCallback func(context.Context)
 
 // QueueAIO queues an AIOCallback which will be run asynchronously.
 func (t *Task) QueueAIO(cb AIOCallback) {
-	ctx := t.AsyncContext()
-	wg := &t.TaskSet().aioGoroutines
+	ts := t.TaskSet()
+	ts.mu.Lock()
+	if ts.aioDrain == nil {
+		ts.aioDrain = make(chan struct{})
+		if ts.stopCount != 0 {
+			close(ts.aioDrain)
+		}
+	}
+	drain := ts.aioDrain
+	ts.mu.Unlock()
+	ctx := &taskAsyncContext{
+		fallbackTask:    fallbackTask{t},
+		ioAccounting:    t.ioAccountingSnapshot(),
+		hasIOAccounting: true,
+	}
+	wg := &ts.aioGoroutines
 	wg.Add(1)
 	go func() {
-		cb(ctx)
-		wg.Done()
+		defer wg.Done()
+		cb(context.WithValue(ctx, CtxAIODrain, (<-chan struct{})(drain)))
 	}()
+}
+
+// TaskIOAccounting attributes completed logical backing transfers to a task
+// and, when present, to the cgroup of the submission.
+type TaskIOAccounting struct {
+	task   *Task
+	Usage  *usage.IO
+	Cgroup CgroupIOAccountant
+}
+
+// TaskIOAccountingFromContext captures accounting for a new transfer. An
+// asynchronous request carries its submission identity, including when the
+// submitting task had no cgroup accountant.
+func TaskIOAccountingFromContext(ctx context.Context) TaskIOAccounting {
+	if captured, ok := ctx.Value(CtxTaskIOAccounting).(*TaskIOAccounting); ok {
+		return *captured
+	}
+	if t := TaskFromContext(ctx); t != nil {
+		return t.ioAccountingSnapshot()
+	}
+	return TaskIOAccounting{}
+}
+
+func (t *Task) ioAccountingSnapshot() TaskIOAccounting {
+	return TaskIOAccounting{task: t, Cgroup: t.cgroupIOAccountant()}
+}
+
+// AccountRead charges a completed read that transferred bytes.
+func (a TaskIOAccounting) AccountRead(major, minor uint32, n uint64) {
+	if n == 0 {
+		return
+	}
+	if a.task != nil {
+		a.task.ioUsageMu.Lock()
+		a.task.ioUsage.BytesRead.Add(n)
+		if a.task.ioUsageFolded {
+			a.task.tg.ioUsage.BytesRead.Add(n)
+		}
+		a.task.ioUsageMu.Unlock()
+	} else if a.Usage != nil {
+		a.Usage.BytesRead.Add(n)
+	}
+	if a.Cgroup != nil {
+		a.Cgroup.AccountRead(major, minor, n)
+	}
+}
+
+// AccountWrite charges a completed write that transferred bytes.
+func (a TaskIOAccounting) AccountWrite(major, minor uint32, n uint64) {
+	if n == 0 {
+		return
+	}
+	if a.task != nil {
+		a.task.ioUsageMu.Lock()
+		a.task.ioUsage.BytesWritten.Add(n)
+		if a.task.ioUsageFolded {
+			a.task.tg.ioUsage.BytesWritten.Add(n)
+		}
+		a.task.ioUsageMu.Unlock()
+	} else if a.Usage != nil {
+		a.Usage.BytesWritten.Add(n)
+	}
+	if a.Cgroup != nil {
+		a.Cgroup.AccountWrite(major, minor, n)
+	}
+}
+
+// +checklocks:t.tg.pidns.owner.mu
+func (t *Task) foldIOUsageLocked() {
+	t.ioUsageMu.Lock()
+	defer t.ioUsageMu.Unlock()
+	t.tg.ioUsage.Accumulate(t.ioUsage)
+	t.ioUsageFolded = true
 }

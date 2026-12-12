@@ -59,6 +59,7 @@ go_library(
         "//pkg/sentry/devices/tpuproxy/vfio",
         "//pkg/sentry/fdcollector",
         "//pkg/sentry/fdimport",
+        "//pkg/sentry/fsimpl/gofer",
         "//pkg/sentry/fsimpl/host",
         "//pkg/sentry/fsimpl/pipefs",
         "//pkg/sentry/fsimpl/user",
