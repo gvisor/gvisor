@@ -1099,6 +1099,37 @@ TEST(ShmTest, IpcStat) {
   EXPECT_EQ(attr.shm_nattch, 0);
 }
 
+// IPC_STAT reports the process that split an attachment by its ID in the
+// caller's PID namespace.
+TEST(ShmTest, SplitLastPidInCallerPidNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const ShmSegment shm = ASSERT_NO_ERRNO_AND_VALUE(
+      Shmget(IPC_PRIVATE, 2 * kPageSize, IPC_CREAT | 0600));
+  char* const addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(shm.id(), nullptr, 0));
+  const Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+
+  // The child is init in a new PID namespace and shares our IPC namespace.
+  const int id = shm.id();
+  const pid_t child = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+  if (child == 0) {
+    TEST_PCHECK(mprotect(addr, kPageSize, PROT_READ) == 0);
+    struct shmid_ds attr;
+    TEST_PCHECK(shmctl(id, IPC_STAT, &attr) == 0);
+    TEST_CHECK(attr.shm_lpid == getpid());
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_lpid, child);
+}
+
 TEST(ShmTest, ShmStat) {
   // This test relies on the segment we create to be the first one on the
   // system, causing it to occupy slot 1. We can't reasonably expect this on a

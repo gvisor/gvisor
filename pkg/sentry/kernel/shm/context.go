@@ -24,6 +24,9 @@ const (
 	// CtxDeviceID is a Context.Value key for kernel.Kernel.sysVShmDevID, which
 	// this package cannot refer to due to dependency cycles.
 	CtxDeviceID contextID = iota
+
+	// CtxPID is a Context.Value key for the PID of the calling process.
+	CtxPID
 )
 
 func deviceIDFromContext(ctx context.Context) (uint32, bool) {
@@ -32,4 +35,11 @@ func deviceIDFromContext(ctx context.Context) (uint32, bool) {
 		return 0, false
 	}
 	return v.(uint32), true
+}
+
+func pidFromContext(ctx context.Context) PID {
+	if v := ctx.Value(CtxPID); v != nil {
+		return v.(PID)
+	}
+	return nil
 }

@@ -75,6 +75,14 @@ func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
 	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
 }
 
+// testPID is a process with the same ID in every PID namespace.
+type testPID int32
+
+// IDIn implements shm.PID.IDIn.
+func (p testPID) IDIn(context.Context) int32 {
+	return int32(p)
+}
+
 func newTestShm(t *testing.T, ctx context.Context, size uint64) *shm.Shm {
 	t.Helper()
 	ctx = context.WithValue(ctx, shm.CtxDeviceID, uint32(1))
@@ -134,7 +142,7 @@ func TestShmBoundaryShift(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := context.WithValue(contexttest.Context(t), auth.CtxThreadGroupID, int32(1))
+			ctx := context.WithValue(contexttest.Context(t), shm.CtxPID, testPID(1))
 			t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
 			mm := testMemoryManager(ctx, t)
 			defer mm.DecUsers(ctx)
@@ -162,7 +170,7 @@ func TestShmBoundaryShift(t *testing.T) {
 				}
 			}
 			change(ctx, addr+test.first, [3]byte{1, 2, 3})
-			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
+			other := context.WithValue(ctx, shm.CtxPID, testPID(2))
 			change(other, addr+pageSizeAddr, [3]byte{4, 5, 6})
 			ds, err := seg.IPCStat(ctx)
 			if err != nil {

@@ -134,6 +134,14 @@ func TestMatchesPathsDefaultRoot(t *testing.T) {
 	}
 }
 
+// testShmPID is a process with the same ID in every PID namespace.
+type testShmPID int32
+
+// IDIn implements shm.PID.IDIn.
+func (p testShmPID) IDIn(context.Context) int32 {
+	return int32(p)
+}
+
 type shmAttachmentTest struct {
 	ctx context.Context
 	ns  *IPCNamespace
@@ -191,13 +199,60 @@ func (s *shmAttachmentTest) attach(ctx context.Context, addr hostarch.Addr, opts
 	return s.mm.MMap(ctx, mopts)
 }
 
+// TestShmLastPIDInCallerPIDNamespace checks that IPC_STAT names the process
+// that split an attachment by its ID in the caller's PID namespace.
+func TestShmLastPIDInCallerPIDNamespace(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	childNS := newPIDNamespace(ts, ts.Root, nil)
+	siblingNS := newPIDNamespace(ts, ts.Root, nil)
+	newProcess := func(pidns *PIDNamespace) *ThreadGroup {
+		task := &Task{}
+		task.tg = &ThreadGroup{threadGroupNode: threadGroupNode{pidns: pidns}}
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		if err := ts.assignTIDsLocked(task); err != nil {
+			t.Fatal(err)
+		}
+		return task.tg
+	}
+	parent := newProcess(ts.Root)
+	child := newProcess(childNS)
+
+	page := uint64(hostarch.PageSize)
+	s := newShmAttachmentTest(t, 2*page)
+	addr, err := s.attach(context.WithValue(s.ctx, shm.CtxPID, parent.pids), 0, shm.AttachOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mm.MProtect(context.WithValue(s.ctx, shm.CtxPID, child.pids), addr, page, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		pidns *PIDNamespace
+		want  int32
+	}{
+		{"root", ts.Root, 2},
+		{"child", childNS, 1},
+		{"sibling", siblingNS, 0},
+	} {
+		ds, err := s.seg.IPCStat(context.WithValue(s.ctx, CtxPIDNamespace, test.pidns))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ds.ShmLpid != test.want {
+			t.Errorf("IPC_STAT in the %s PID namespace: lpid = %d, want %d", test.name, ds.ShmLpid, test.want)
+		}
+	}
+}
+
 // TestShmGrowInPlace checks that shmdt removes the entire grown attachment.
 func TestShmGrowInPlace(t *testing.T) {
 	page := uint64(hostarch.PageSize)
 	for _, advice := range []string{"DONTFORK", "DONTDUMP"} {
 		t.Run(advice, func(t *testing.T) {
 			s := newShmAttachmentTest(t, page)
-			ctx := context.WithValue(s.ctx, auth.CtxThreadGroupID, int32(1))
+			ctx := context.WithValue(s.ctx, shm.CtxPID, testShmPID(1))
 			addr, err := s.attach(ctx, 0, shm.AttachOpts{})
 			if err != nil {
 				t.Fatal(err)
@@ -209,7 +264,7 @@ func TestShmGrowInPlace(t *testing.T) {
 			if err := advise(ctx, addr, page, true); err != nil {
 				t.Fatal(err)
 			}
-			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
+			other := context.WithValue(ctx, shm.CtxPID, testShmPID(2))
 			if got, err := s.mm.MRemap(other, addr, page, 2*page, mm.MRemapOpts{}); err != nil || got != addr {
 				t.Fatalf("MRemap = (%#x, %v), want (%#x, nil)", got, err, addr)
 			}
@@ -250,7 +305,7 @@ func TestShmMProtectBoundaryShift(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s := newShmAttachmentTest(t, 3*uint64(page))
-			ctx := context.WithValue(s.ctx, auth.CtxThreadGroupID, int32(1))
+			ctx := context.WithValue(s.ctx, shm.CtxPID, testShmPID(1))
 			addr, err := s.attach(ctx, 0, shm.AttachOpts{})
 			if err != nil {
 				t.Fatal(err)
@@ -279,7 +334,7 @@ func TestShmMProtectBoundaryShift(t *testing.T) {
 				}
 			}
 			protect(ctx, addr+test.first, [3]byte{1, 2, 3})
-			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
+			other := context.WithValue(ctx, shm.CtxPID, testShmPID(2))
 			protect(other, addr+page, [3]byte{4, 5, 6})
 			ds, err := s.seg.IPCStat(ctx)
 			if err != nil {
@@ -336,7 +391,7 @@ func TestShmRemapAttachmentMetadata(t *testing.T) {
 			var clock ktime.SyntheticClock
 			clock.Add(time.Second)
 			ctx := context.WithValue(s.ctx, ktime.CtxRealtimeClock, &clock)
-			ctx = context.WithValue(ctx, auth.CtxThreadGroupID, int32(1))
+			ctx = context.WithValue(ctx, shm.CtxPID, testShmPID(1))
 			src, err := s.attach(ctx, 0, shm.AttachOpts{})
 			if err != nil {
 				t.Fatal(err)
@@ -345,7 +400,7 @@ func TestShmRemapAttachmentMetadata(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
+			other := context.WithValue(ctx, shm.CtxPID, testShmPID(2))
 			if err := s.mm.MUnmap(other, src+hostarch.Addr(page), page); err != nil {
 				t.Fatal(err)
 			}

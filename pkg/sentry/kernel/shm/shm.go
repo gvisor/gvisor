@@ -102,6 +102,14 @@ type Registry struct {
 // Creator identifies a task throughout its lifetime.
 type Creator interface{ ShmCreator() }
 
+// PID identifies a process in every PID namespace in which it is visible,
+// like Linux's struct pid.
+type PID interface {
+	// IDIn returns the process's ID in the PID namespace of ctx, or 0 if the
+	// process is not visible there.
+	IDIn(ctx context.Context) int32
+}
+
 // NewRegistry creates a new shm registry.
 func NewRegistry(userNS *auth.UserNamespace) *Registry {
 	return &Registry{
@@ -568,11 +576,12 @@ type Shm struct {
 	// +checklocks:mu
 	creator Creator
 
-	// lastAttachDetachPID is the pid of the process that issued the last shmat
-	// or shmdt syscall.
+	// lastAttachDetachPID identifies the process that last attached, split or
+	// detached a mapping of the segment. IPC_STAT reports its ID in the caller's
+	// PID namespace, like Linux's shm_lprid.
 	//
 	// +checklocks:mu
-	lastAttachDetachPID int32
+	lastAttachDetachPID PID
 
 	// pendingDestruction records IPC_RMID: the key is gone, but the ID is
 	// still usable until the last attachment ends.
@@ -707,7 +716,7 @@ func (s *Shm) OpenMapping(ctx context.Context) {
 	if clock := ktime.RealtimeClockFromContext(ctx); clock != nil {
 		s.attachTime = clock.Now()
 	}
-	if pid, ok := auth.ThreadGroupIDFromContext(ctx); ok {
+	if pid := pidFromContext(ctx); pid != nil {
 		s.lastAttachDetachPID = pid
 	}
 }
@@ -728,9 +737,9 @@ func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, _ hostar
 		s.detachTime = clock.Now()
 	}
 
-	// If called from a non-task context we also won't have a threadgroup
-	// id. Silently skip updating the lastAttachDetachPid in that case.
-	if pid, ok := auth.ThreadGroupIDFromContext(ctx); ok {
+	// If called from a non-task context we also won't have a process. Silently
+	// skip updating the lastAttachDetachPID in that case.
+	if pid := pidFromContext(ctx); pid != nil {
 		s.lastAttachDetachPID = pid
 	} else {
 		log.Debugf("Couldn't obtain pid when removing mapping to %s, not updating the last detach pid.", s.debugLocked())
@@ -903,6 +912,11 @@ func (s *Shm) IPCStat(ctx context.Context) (*linux.ShmidDS, error) {
 		mode |= linux.SHM_DEST
 	}
 
+	var lpid int32
+	if s.lastAttachDetachPID != nil {
+		lpid = s.lastAttachDetachPID.IDIn(ctx)
+	}
+
 	ds := &linux.ShmidDS{
 		ShmPerm: linux.IPCPerm{
 			Key:  uint32(s.obj.Key),
@@ -918,7 +932,7 @@ func (s *Shm) IPCStat(ctx context.Context) (*linux.ShmidDS, error) {
 		ShmDtime:   s.detachTime.TimeT(),
 		ShmCtime:   s.changeTime.TimeT(),
 		ShmCpid:    s.creatorPID,
-		ShmLpid:    s.lastAttachDetachPID,
+		ShmLpid:    lpid,
 		ShmNattach: uint64(s.attachments.Load()),
 	}
 

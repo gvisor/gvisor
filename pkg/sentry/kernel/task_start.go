@@ -526,6 +526,9 @@ func (ts *TaskSet) assignTIDsLocked(t *Task) error {
 		}
 		return err
 	}
+	if t.tg.leader == nil {
+		t.tg.pids = &threadGroupPIDs{ids: t.tg.pidNamespacedIDsLocked()}
+	}
 	t.tg.pidWithinNS.Store(int32(t.tg.pidns.tgids[t.tg]))
 	return nil
 }
