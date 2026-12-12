@@ -102,8 +102,15 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 
 	// Check against RLIMIT_AS.
 	newUsageAS := mm.usageAS.Load() + opts.Length
+	var accounted uint64
 	if opts.Unmap {
-		newUsageAS -= uint64(mm.vmas.SpanRange(ar))
+		for vseg := mm.vmas.LowerBoundSegment(ar.Start); vseg.Ok() && vseg.Start() < ar.End; vseg = vseg.NextSegment() {
+			overlap := uint64(vseg.Range().Intersect(ar).Length())
+			newUsageAS -= overlap
+			if vseg.ValuePtr().committed {
+				accounted += overlap
+			}
+		}
 	}
 	if limitAS := limits.FromContext(ctx).Get(limits.AS).Cur; newUsageAS > limitAS {
 		return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
@@ -126,10 +133,6 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		}
 	}
 
-	// Remove overwritten mappings. This ordering is consistent with Linux:
-	// compare Linux's mm/mmap.c:mmap_region() => do_munmap(),
-	// file->f_op->mmap().
-	var vgap vmaGapIterator
 	if opts.Unmap {
 		if mm.isSealedLocked(ar) {
 			return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.EPERM
@@ -137,14 +140,26 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		if !mm.canUnmapLocked(ar) {
 			return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
 		}
-		vgap, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
-	} else {
-		vgap = mm.vmas.FindGap(ar.Start)
 	}
 
 	committed := opts.Private && opts.Perms.Write && !opts.NoReserve
-	if committed && !mm.policy.reserve(ctx, mm.mf, opts.Length, mm) {
-		return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
+	if committed {
+		if charge := opts.Length - accounted; charge != 0 && !mm.policy.reserve(ctx, mm.mf, charge, mm) {
+			return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
+		}
+		if accounted != 0 {
+			for vseg := mm.vmas.LowerBoundSegmentSplitBefore(ar.Start); vseg.Ok() && vseg.Start() < ar.End; vseg = vseg.NextSegment() {
+				vseg = mm.vmas.SplitAfter(vseg, ar.End)
+				vseg.ValuePtr().committed = false
+			}
+		}
+	}
+
+	var vgap vmaGapIterator
+	if opts.Unmap {
+		vgap, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
+	} else {
+		vgap = mm.vmas.FindGap(ar.Start)
 	}
 
 	// Inform the Mappable, if any, of the new mapping.
