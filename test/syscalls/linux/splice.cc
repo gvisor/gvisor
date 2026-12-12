@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -238,6 +239,8 @@ TEST(SpliceTest, ToPipe) {
   // Splice to the pipe.
   EXPECT_THAT(splice(in_fd.get(), nullptr, wfd.get(), nullptr, kPageSize, 0),
               SyscallSucceedsWithValue(kPageSize));
+  EXPECT_THAT(lseek(in_fd.get(), 0, SEEK_CUR),
+              SyscallSucceedsWithValue(kPageSize));
 
   // Contents should be equal.
   std::vector<char> rbuf(kPageSize);
@@ -407,6 +410,32 @@ TEST(SpliceTest, ToPipeEOFWithNonBlockingInputWaitsForBlockingOutput) {
   });
 }
 
+TEST(SpliceTest, MemoryDevicesFillFreshPagesWithoutAdvancingOffsets) {
+  for (const char* path : {"/dev/zero", "/dev/full", "/dev/urandom"}) {
+    SCOPED_TRACE(path);
+    const FileDescriptor in = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    int fds[2];
+    ASSERT_THAT(pipe(fds), SyscallSucceeds());
+    const FileDescriptor reader(fds[0]);
+    const FileDescriptor writer(fds[1]);
+    ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, kPageSize),
+                SyscallSucceedsWithValue(kPageSize));
+
+    loff_t offset = kPageSize - 1;
+    ASSERT_THAT(splice(in.get(), &offset, writer.get(), nullptr, kPageSize, 0),
+                SyscallSucceedsWithValue(kPageSize));
+    EXPECT_EQ(offset, kPageSize - 1);
+    std::vector<char> buf(kPageSize);
+    ASSERT_THAT(read(reader.get(), buf.data(), buf.size()),
+                SyscallSucceedsWithValue(kPageSize));
+
+    ASSERT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+    ASSERT_THAT(splice(in.get(), nullptr, writer.get(), nullptr, 1, 0),
+                SyscallSucceedsWithValue(1));
+    EXPECT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+  }
+}
+
 TEST(SpliceTest, ToPipeOffset) {
   // Open the input file.
   const TempPath in_file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
@@ -430,6 +459,7 @@ TEST(SpliceTest, ToPipeOffset) {
   EXPECT_THAT(
       splice(in_fd.get(), &in_offset, wfd.get(), nullptr, kPageSize / 2, 0),
       SyscallSucceedsWithValue(kPageSize / 2));
+  EXPECT_EQ(in_offset, kPageSize);
 
   // Contents should be equal to only the second part.
   std::vector<char> rbuf(kPageSize / 2);

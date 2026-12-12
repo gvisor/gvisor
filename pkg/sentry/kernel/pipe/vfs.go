@@ -367,12 +367,16 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 	}
 
 	readOff := off
-	if opts := in.Options(); off == -1 && !opts.DenyPRead && !opts.SpecialFile {
+	opts := in.Options()
+	if off == -1 && !opts.DenyPRead && !opts.SpecialFile {
 		if pos, err := in.Seek(ctx, 0, linux.SEEK_CUR); err == nil {
 			readOff = pos
 		}
 	}
-	pageOff := max(readOff, 0) & int64(hostarch.PageMask)
+	var pageOff int64
+	if readOff >= 0 && !opts.SpecialFile && in.StatusFlags()&linux.O_DIRECT == 0 {
+		pageOff = readOff & int64(hostarch.PageMask)
+	}
 	count = min(count, int64(fd.pipe.freeSlotsLocked())*int64(hostarch.PageSize)-pageOff)
 
 	dst := usermem.IOSequence{

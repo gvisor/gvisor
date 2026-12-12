@@ -65,6 +65,11 @@ func (fd *randomFD) Release(context.Context) {
 	// noop
 }
 
+// FixedSpliceOffset returns the position preserved by splice reads.
+func (fd *randomFD) FixedSpliceOffset() int64 {
+	return fd.off.Load()
+}
+
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *randomFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	return dst.CopyOutFrom(ctx, safemem.FromIOReader{rand.Reader})

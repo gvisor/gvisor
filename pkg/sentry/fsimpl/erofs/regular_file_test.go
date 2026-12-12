@@ -309,6 +309,20 @@ func TestSpliceLimitedByFreeSlotsAndSourceOffset(t *testing.T) {
 	}
 }
 
+func TestDirectSpliceFillsOnePageAtUnalignedOffset(t *testing.T) {
+	ctx := context.Background()
+	page := int64(hostarch.PageSize)
+	fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{Size: uint32(2 * page), RawBlockAddr: 4})).vfsfd
+	if err := fd.SetStatusFlags(ctx, auth.CredentialsFromContext(ctx), linux.O_DIRECT); err != nil {
+		t.Fatal(err)
+	}
+	_, w := newSplicePipe(t, fd, page)
+	writer := w.Impl().(*pipe.VFSPipeFD)
+	if n, err := writer.SpliceFromNonPipe(ctx, fd, page/2, page, linux.SPLICE_F_NONBLOCK); n != page || err != nil {
+		t.Fatalf("direct splice = (%d, %v), want (%d, nil)", n, err, page)
+	}
+}
+
 func TestSpliceAtEOFDoesNotGrowPipeCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{})).vfsfd

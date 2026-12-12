@@ -30,6 +30,10 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+type fixedOffsetSpliceReader interface {
+	FixedSpliceOffset() int64
+}
+
 // Splice implements Linux syscall splice(2).
 func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	inFD := args[0].Int()
@@ -145,8 +149,13 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 				outOffset += n
 			}
 		case outIsPipe:
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count, flags)
-			if inOffset != -1 {
+			readOffset := inOffset
+			fixed, keepOffset := inFile.Impl().(fixedOffsetSpliceReader)
+			if keepOffset && readOffset == -1 {
+				readOffset = fixed.FixedSpliceOffset()
+			}
+			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, readOffset, count, flags)
+			if inOffset != -1 && !keepOffset {
 				inOffset += n
 			}
 		default:
