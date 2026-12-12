@@ -781,8 +781,10 @@ func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {
 	return s.ep.Shutdown(f)
 }
 
-// RecvMsg implements the linux syscall recvmsg(2) for sockets backed by
-// a transport.Endpoint.
+// RecvMsg implements recvmsg(2) for sockets backed by a transport.Endpoint,
+// reporting whether the endpoint's peer has hung up via EOF in the returned
+// ControlMessages. Packet sockets distinguish a peer hangup from a
+// zero-length packet; only the former reports EOF.
 func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, controlDataLen uint64) (n int, msgFlags int, senderAddr linux.SockAddr, senderAddrLen uint32, controlMessages socket.ControlMessages, err *syserr.Error) {
 	trunc := flags&linux.MSG_TRUNC != 0
 	peek := flags&linux.MSG_PEEK != 0
@@ -815,6 +817,15 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		Creds:     wantCreds,
 		NumRights: numRights,
 		Peek:      peek,
+	}
+
+	// peerClosed reports whether the endpoint's peer has hung up. Only
+	// EOF from the reader signals a hangup; a zero-length packet is not EOF.
+	// Host-backed endpoints only report ErrClosedForReceive when the host
+	// fd is severed; a peer write-shutdown there is indistinguishable from
+	// a queued empty packet, so it does not surface as EOF here.
+	peerClosed := func() bool {
+		return isPacket && r.EOF
 	}
 
 	doRead := func() (int64, error) {
@@ -853,6 +864,10 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 
 	var total int64
 	if n, err := doRead(); err != linuxerr.ErrWouldBlock || dontWait {
+		if err == nil && peerClosed() {
+			r.Control.Release(t)
+			return 0, 0, nil, 0, socket.ControlMessages{EOF: true}, nil
+		}
 		var from linux.SockAddr
 		var fromLen uint32
 		if senderRequested && len([]byte(r.From.Addr)) != 0 {
@@ -888,6 +903,10 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 
 	for {
 		if n, err := doRead(); err != linuxerr.ErrWouldBlock {
+			if err == nil && peerClosed() {
+				r.Control.Release(t)
+				return 0, 0, nil, 0, socket.ControlMessages{EOF: true}, nil
+			}
 			var from linux.SockAddr
 			var fromLen uint32
 			if senderRequested {

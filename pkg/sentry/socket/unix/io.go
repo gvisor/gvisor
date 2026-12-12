@@ -18,6 +18,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
+	"gvisor.dev/gvisor/pkg/syserr"
 )
 
 // EndpointWriter implements safemem.Writer that writes to a transport.Endpoint.
@@ -95,10 +96,15 @@ type EndpointReader struct {
 	// ReadToBlocks and should be called without mm.activeMu held (i.e.
 	// after CopyIn completes).
 	Notify func()
+
+	// EOF is set when the endpoint's peer has closed, rather than when a
+	// zero-length message was received.
+	EOF bool
 }
 
 // Truncate calls RecvMsg on the endpoint without writing to a destination.
 func (r *EndpointReader) Truncate() error {
+	r.EOF = false
 	args := transport.RecvArgs{
 		Creds:     r.Creds,
 		NumRights: r.NumRights,
@@ -113,6 +119,10 @@ func (r *EndpointReader) Truncate() error {
 	if notify != nil {
 		notify()
 	}
+	if err == syserr.ErrClosedForReceive {
+		r.EOF = true
+		return nil
+	}
 	if err != nil {
 		return err.ToError()
 	}
@@ -122,6 +132,7 @@ func (r *EndpointReader) Truncate() error {
 // ReadToBlocks implements safemem.Reader.ReadToBlocks.
 func (r *EndpointReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 	return safemem.FromVecReaderFunc{func(bufs [][]byte) (int64, error) {
+		r.EOF = false
 		args := transport.RecvArgs{
 			Creds:     r.Creds,
 			NumRights: r.NumRights,
@@ -134,6 +145,10 @@ func (r *EndpointReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 		r.UnusedRights = out.UnusedRights
 		r.From = out.Source
 		r.Notify = notify
+		if err == syserr.ErrClosedForReceive {
+			r.EOF = true
+			return int64(out.RecvLen), nil
+		}
 		if err != nil {
 			return int64(out.RecvLen), err.ToError()
 		}

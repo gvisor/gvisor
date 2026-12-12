@@ -19,22 +19,27 @@
 #include <linux/capability.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
@@ -51,6 +56,50 @@ namespace gvisor {
 namespace testing {
 
 namespace {
+
+// Timeout for waiting for a receiver thread to reach its blocking wait, in
+// seconds.
+constexpr int kRecvBlockedTimeoutSec = 10;
+
+// Polls /proc/self/task/<tid>/status until <tid> is in interruptible sleep
+// (`State:\tS (sleeping)`) or kRecvBlockedTimeoutSec elapses, returning
+// whether the thread was observed in that state.
+//
+// Pipe-based synchronization with the receiver thread only orders thread
+// start: it shows that the receiver has started and is about to block, but
+// not that it has actually entered its blocking wait. Observing the
+// interruptible-sleep state proves the receiver is parked in its blocking
+// wait, so the subsequent shutdown exercises the blocked-receiver wake
+// path rather than racing against thread startup.
+bool WaitForInterruptibleSleep(pid_t tid) {
+  struct timespec deadline = {};
+  if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+    return false;
+  }
+  deadline.tv_sec += static_cast<time_t>(kRecvBlockedTimeoutSec);
+
+  const std::string path = absl::StrCat("/proc/self/task/", tid, "/status");
+
+  while (true) {
+    auto status_or = GetContents(path);
+    if (status_or.ok()) {
+      const std::string status = status_or.ValueOrDie();
+      if (status.find("State:\tS (sleeping)") != std::string::npos) {
+        return true;
+      }
+    }
+
+    struct timespec now = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+      return false;
+    }
+    if (now.tv_sec > deadline.tv_sec ||
+        (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+      return false;
+    }
+    sched_yield();
+  }
+}
 
 TEST_P(UnixSocketPairCmsgTest, BasicFDPass) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
@@ -1892,10 +1941,270 @@ TEST_P(UnixSocketPairCmsgTest, ZeroLengthSendWithFD) {
   char sent = 'a';
   ASSERT_THAT(WriteFd(received_write_end.get(), &sent, sizeof(sent)),
               SyscallSucceedsWithValue(sizeof(sent)));
+
   char received;
   ASSERT_THAT(ReadFd(read_end.get(), &received, sizeof(received)),
               SyscallSucceedsWithValue(sizeof(received)));
   EXPECT_EQ(sent, received);
+}
+
+// A receive at peer EOF with SO_PASSCRED must not fabricate SCM_CREDENTIALS,
+// set MSG_CTRUNC, or report a sender address. Both EOF sources are
+// covered: SOCK_SEQPACKET on peer write shutdown, and blocking SOCK_DGRAM
+// on local receive shutdown (a DGRAM peer close does not produce EOF);
+// streams are excluded.
+TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoCreds) {
+  int skType = GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+  bool blockingDgram =
+      skType == SOCK_DGRAM && !(GetParam().type & SOCK_NONBLOCK);
+  SKIP_IF(skType != SOCK_SEQPACKET && !blockingDgram);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  SetSoPassCred(sockets->first_fd());
+  struct msghdr msg = {};
+  char control[CMSG_SPACE(sizeof(struct ucred))];
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  struct sockaddr_un name = {};
+  msg.msg_name = &name;
+  msg.msg_namelen = sizeof(name);
+
+  char received_data[16];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  if (blockingDgram) {
+    // Local receive shutdown is the blocking DGRAM EOF case: the receiver
+    // must already be waiting in recvmsg when the shutdown fires, so that
+    // shutdown exercises the blocking wake path. The receiver publishes
+    // its TID and then blocks in recvmsg, its only possible blocking
+    // operation; the main thread observes the TID in interruptible sleep
+    // via WaitForInterruptibleSleep before shutting down. SO_RCVTIMEO
+    // bounds the wait if the shutdown misses waking the receiver.
+    struct timeval tv{.tv_sec = 10, .tv_usec = 0};
+    ASSERT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv,
+                           sizeof(tv)),
+                SyscallSucceeds());
+    int syncFds[2];
+    ASSERT_THAT(pipe(syncFds), SyscallSucceeds());
+    FileDescriptor syncRead(syncFds[0]);
+    ssize_t recvRet = -1;
+    pid_t recvTid = -1;
+    ScopedThread receiver([&] {
+      FileDescriptor syncWrite(syncFds[1]);
+      pid_t tid = gettid();
+      ASSERT_THAT(WriteFd(syncWrite.get(), &tid, sizeof(tid)),
+                  SyscallSucceedsWithValue(sizeof(tid)));
+      recvRet = RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0);
+    });
+    ASSERT_THAT(ReadFd(syncRead.get(), &recvTid, sizeof(recvTid)),
+                SyscallSucceedsWithValue(sizeof(recvTid)));
+    ASSERT_TRUE(WaitForInterruptibleSleep(recvTid))
+        << "receiver tid " << recvTid << " never reached interruptible sleep";
+    ASSERT_THAT(shutdown(sockets->first_fd(), SHUT_RD), SyscallSucceeds());
+    receiver.Join();
+    ASSERT_THAT(recvRet, SyscallSucceedsWithValue(0));
+  } else {
+    ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+    ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+                SyscallSucceedsWithValue(0));
+  }
+  EXPECT_EQ(msg.msg_controllen, 0);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(msg.msg_flags, 0);
+  EXPECT_EQ(msg.msg_namelen, 0);
+}
+
+// A receive at peer EOF with SO_PASSCRED and no control buffer must not
+// report MSG_CTRUNC.
+TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoControlBuffer) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  SetSoPassCred(sockets->first_fd());
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  struct msghdr msg = {};
+  char received_data[16];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_flags, 0);
+}
+
+// An explicit zero-length packet still delivers the sender's credentials,
+// unlike a peer hangup.
+TEST_P(UnixSocketPairCmsgTest, PasscredZeroBytePacketKeepsCreds) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  struct ucred sent_creds;
+  ASSERT_THAT(sent_creds.pid = getpid(), SyscallSucceeds());
+  ASSERT_THAT(sent_creds.uid = getuid(), SyscallSucceeds());
+  ASSERT_THAT(sent_creds.gid = getgid(), SyscallSucceeds());
+
+  char sent_data[1] = {};
+  ASSERT_NO_FATAL_FAILURE(
+      SendCreds(sockets->second_fd(), sent_creds, sent_data, 0));
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  SetSoPassCred(sockets->first_fd());
+
+  struct msghdr msg = {};
+  char control[CMSG_SPACE(sizeof(struct ucred))];
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  char received_data[16];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, sizeof(control));
+  EXPECT_EQ(msg.msg_flags, 0);
+
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  ASSERT_NE(cmsg, nullptr);
+  EXPECT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct ucred)));
+  EXPECT_EQ(cmsg->cmsg_level, SOL_SOCKET);
+  EXPECT_EQ(cmsg->cmsg_type, SCM_CREDENTIALS);
+  struct ucred received_creds = {};
+  memcpy(&received_creds, CMSG_DATA(cmsg), sizeof(received_creds));
+  EXPECT_EQ(sent_creds.pid, received_creds.pid);
+  EXPECT_EQ(sent_creds.uid, received_creds.uid);
+  EXPECT_EQ(sent_creds.gid, received_creds.gid);
+
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, 0);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(msg.msg_flags, 0);
+}
+
+// A recvmmsg(2) at peer EOF must not fabricate SCM_CREDENTIALS either.
+TEST_P(UnixSocketPairCmsgTest, RecvMMsgEOFNoCreds) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  SetSoPassCred(sockets->first_fd());
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  constexpr int kVlen = 2;
+  struct mmsghdr msgs[kVlen] = {};
+  struct iovec iovs[kVlen];
+  char received_data[kVlen][16];
+  char control[kVlen][CMSG_SPACE(sizeof(struct ucred))];
+  for (int i = 0; i < kVlen; i++) {
+    iovs[i].iov_base = received_data[i];
+    iovs[i].iov_len = sizeof(received_data[i]);
+    msgs[i].msg_hdr.msg_iov = &iovs[i];
+    msgs[i].msg_hdr.msg_iovlen = 1;
+    msgs[i].msg_hdr.msg_control = control[i];
+    msgs[i].msg_hdr.msg_controllen = sizeof(control[i]);
+  }
+
+  int n = 0;
+  ASSERT_THAT(n = RetryEINTR(recvmmsg)(sockets->first_fd(), &msgs[0], kVlen,
+                                       MSG_DONTWAIT, nullptr),
+              SyscallSucceeds());
+  ASSERT_GT(n, 0);
+  for (int i = 0; i < n; i++) {
+    EXPECT_EQ(msgs[i].msg_len, 0u);
+    EXPECT_EQ(msgs[i].msg_hdr.msg_controllen, 0u);
+    EXPECT_EQ(CMSG_FIRSTHDR(&msgs[i].msg_hdr), nullptr);
+    EXPECT_EQ(msgs[i].msg_hdr.msg_flags & MSG_CTRUNC, 0);
+  }
+}
+
+// A zero-iovec receive at peer EOF with SO_PASSCRED returns a clean EOF: no
+// fabricated SCM_CREDENTIALS and no MSG_CTRUNC. Only SOCK_SEQPACKET reaches
+// EOF here.
+TEST_P(UnixSocketPairCmsgTest, PasscredEOFZeroLengthRecv) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  SetSoPassCred(sockets->first_fd());
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  char control[CMSG_SPACE(sizeof(struct ucred))] = {};
+  struct msghdr msg = {};
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  msg.msg_iov = nullptr;
+  msg.msg_iovlen = 0;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, 0);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(msg.msg_flags, 0);
+
+  // The same is true of a single zero-length iovec at EOF.
+  char received_data[16] = {};
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = 0;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(msg.msg_controllen, 0);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(msg.msg_flags, 0);
+}
+
+// When a packet-socket peer closes with data sent to it still unread, a
+// receive on the other end fails with ECONNRESET rather than returning a
+// clean EOF.
+TEST_P(UnixSocketPairCmsgTest, PacketPeerCloseWithUnreadDataConnReset) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) !=
+          SOCK_SEQPACKET);
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  char sent_data[20];
+  RandomizeBuffer(sent_data, sizeof(sent_data));
+  ASSERT_THAT(WriteFd(sockets->first_fd(), sent_data, sizeof(sent_data)),
+              SyscallSucceedsWithValue(sizeof(sent_data)));
+
+  // Close the peer without reading sent_data.
+  ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
+
+  char received_data[sizeof(sent_data)];
+  struct iovec iov = {};
+  iov.iov_base = received_data;
+  iov.iov_len = sizeof(received_data);
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  EXPECT_THAT(
+      RetryEINTR(recvmsg)(sockets->first_fd(), &msg, MSG_DONTWAIT),
+      SyscallFailsWithErrno(ECONNRESET));
 }
 
 }  // namespace
