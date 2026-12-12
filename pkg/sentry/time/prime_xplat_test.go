@@ -436,7 +436,7 @@ func TestPrimeSampleFailurePreservesCalibration(t *testing.T) {
 		t.Run(fail.String(), func(t *testing.T) {
 			fake := &fakePrimedRefClocks{}
 			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
-			fake.advance(stdtime.Millisecond, freq)
+			fake.advance(stdtime.Millisecond, freq-freq/1000)
 			if res := p.Update(true); res.MonotonicOk || !p.PrimingPending() {
 				t.Fatalf("early sample did not leave priming pending: %+v", res)
 			}
@@ -446,21 +446,25 @@ func TestPrimeSampleFailurePreservesCalibration(t *testing.T) {
 			if fail == Monotonic && res.MonotonicOk || fail == Realtime && res.RealtimeOk || fail == MonotonicRaw && res.MonotonicRawOk {
 				t.Fatalf("failed %v sample published parameters: %+v", fail, res)
 			}
+			if fail == MonotonicRaw && (!res.MonotonicOk || !res.RealtimeOk || res.Monotonic.BaseRef != fake.monoNS || res.Realtime.BaseRef != fake.realNS) {
+				t.Fatalf("partial prime did not publish the current references: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Fatalf("snapshot accepted a short pair: %+v", snap)
+			}
 			fake.fail = nil
 			fake.advance(stdtime.Millisecond, freq)
 			res = p.Update(false)
 			if !res.MonotonicOk || !res.RealtimeOk || !res.MonotonicRawOk {
 				t.Fatalf("did not recover at the next scheduled tick: %+v", res)
 			}
-			if fail == MonotonicRaw {
-				if snap, ok := p.TSCSnapshot(); ok {
-					t.Fatalf("new realtime seed refined too early: %+v", snap)
-				}
-				fake.advance(ApproxUpdateInterval-stdtime.Millisecond, freq)
-				p.Update(false)
+			wantSnap := TSCSnapshot{Cycle: uint64(fake.Cycles()), RealtimeNsec: uint64(fake.realNS), Frequency: freq}
+			if snap, ok := p.TSCSnapshot(); !ok || snap != wantSnap {
+				t.Errorf("snapshot at original deadline = (%+v, %v), want (%+v, true)", snap, ok, wantSnap)
 			}
-			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
-				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
+			want := int64(fake.monoNS) + stdtime.Second.Nanoseconds()
+			if got, ok := res.Monotonic.ComputeTime(fake.Cycles() + freq); !ok || got != want {
+				t.Errorf("monotonic projected one second from original deadline = (%d, %v), want %d", got, ok, want)
 			}
 		})
 	}

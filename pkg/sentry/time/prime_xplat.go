@@ -233,16 +233,6 @@ func (p *PrimedCalibratedClocks) updateNonMonotonic(parked bool, seedFreq uint64
 	return res
 }
 
-// +checklocks:c.mu
-func setSingleSample(c *CalibratedClock, s sample) {
-	if len(c.ref.samples) == 0 {
-		c.ref.samples = append(c.ref.samples, s)
-	} else {
-		c.ref.samples[0] = s
-		c.ref.samples = c.ref.samples[:1]
-	}
-}
-
 // +checklocksexclude:c.mu
 func keepSingleSample(c *CalibratedClock) {
 	c.mu.Lock()
@@ -288,7 +278,6 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 	if !ok || maxHz < minHz || maxHz-minHz > minHz/maxBootRelSpreadDiv {
 		return Parameters{}, false
 	}
-	setSingleSample(c, newest)
 	c.publish(Parameters{
 		Frequency:  minHz + (maxHz-minHz)/2,
 		BaseRef:    newest.ref,
@@ -312,7 +301,6 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 	if canSeed := c.calibrate(parked); !canSeed || seedFreq == 0 {
 		return c.params, c.ready
 	}
-	setSingleSample(c, newest)
 	c.publish(Parameters{
 		Frequency:  seedFreq,
 		BaseRef:    newest.ref,
