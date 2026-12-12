@@ -21,11 +21,13 @@ import (
 	"strconv"
 	"strings"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -185,7 +187,7 @@ func (mh *memoryThreshold) Generate(ctx context.Context, buf *bytes.Buffer) erro
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
-func (mh *memoryThreshold) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+func (mh *memoryThreshold) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	if src.NumBytes() > 1024 {
 		return 0, linuxerr.EINVAL
 	}
@@ -200,8 +202,8 @@ func (mh *memoryThreshold) Write(ctx context.Context, _ *vfs.FileDescription, sr
 	}
 	m := mh.m
 	m.c.fs.treeMu.Lock()
-	defer m.c.fs.treeMu.Unlock()
 	if !m.isActive() || m.c.deleted.Load() {
+		m.c.fs.treeMu.Unlock()
 		return 0, linuxerr.ENODEV
 	}
 	switch mh.kind {
@@ -213,6 +215,10 @@ func (mh *memoryThreshold) Write(ctx context.Context, _ *vfs.FileDescription, sr
 		m.lowBytes.Store(val)
 	}
 	m.c.fs.updateMemoryEnforcer(m)
+	m.c.fs.treeMu.Unlock()
+	if mh.kind == thresholdHigh && val != math.MaxInt64 && (fd == nil || fd.StatusFlags()&linux.O_NONBLOCK == 0) {
+		m.c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh, m.id).Wait()
+	}
 	return int64(len(buf)), nil
 }
 
