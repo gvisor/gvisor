@@ -381,7 +381,7 @@ func (d *dentry) restoreMappedCache(ctx context.Context) error {
 		}
 		chargeCtx := context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, owner)
 		if _, err := d.Translate(chargeCtx, mr, mr, hostarch.Read); err != nil {
-			return fmt.Errorf("restoring mapped cache for %q: %w", d.name, err)
+			return fmt.Errorf("restoring mapped cache for %q: %w", d.loadName(), err)
 		}
 	}
 }
