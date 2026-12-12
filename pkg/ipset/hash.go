@@ -260,16 +260,15 @@ func (s *Set) isHost(cidr uint8) bool { return cidr == hostBits(s.family) }
 func (st *store) hashAdd(s *Set, k hashKey, nomatch bool, x *ext, flags uint32, now time.Duration) int {
 	if i, ok := st.index[k]; ok {
 		e := &st.entries[i]
-		expired := s.expired(&e.extensionData, now)
-		if !expired && flags&FlagExist == 0 {
-			return -ErrExist
+		if !s.expired(&e.extensionData, now) {
+			if flags&FlagExist == 0 {
+				return -ErrExist
+			}
+			e.nomatch = nomatch
+			s.initExtensions(&e.extensionData, x, now)
+			return 0
 		}
-		if expired {
-			e.extensionData = extensionData{}
-		}
-		e.nomatch = nomatch
-		s.initExtensions(&e.extensionData, x, now)
-		return 0
+		st.remove(s, i)
 	}
 	if s.withTimeout && (len(st.entries) >= st.purgeAt || len(st.entries) >= int(s.maxElem)) {
 		st.purgeExpired(s, now)
