@@ -60,6 +60,9 @@ type Route struct {
 	// If mtu is 0, this field is ignored and the MTU of the outgoing NIC
 	// is used for egress packets.
 	mtu uint32
+
+	boundNIC        tcpip.NICID
+	localIPv4Output bool
 }
 
 // +stateify savable
@@ -110,6 +113,10 @@ func (r *Route) Loop() PacketLooping {
 // OutgoingNIC returns the route's outgoing NIC.
 func (r *Route) OutgoingNIC() tcpip.NICID {
 	return r.outgoingNIC.id
+}
+
+func (r *Route) BoundNIC() tcpip.NICID {
+	return r.boundNIC
 }
 
 // RouteInfo contains all of Route's exported fields.
@@ -493,13 +500,12 @@ func (r *Route) isValidForOutgoingRLocked() bool {
 		return false
 	}
 
-	// If the source NIC and outgoing NIC are different, make sure the stack has
-	// forwarding enabled, or the packet will be handled locally.
-	if r.outgoingNIC != r.localAddressNIC && !isNICForwarding(r.localAddressNIC, r.NetProto()) && (!r.outgoingNIC.stack.handleLocal || !r.outgoingNIC.hasAddress(r.NetProto(), r.RemoteAddress())) {
-		return false
+	if r.outgoingNIC == r.localAddressNIC || r.localIPv4Output {
+		return true
 	}
 
-	return true
+	return isNICForwarding(r.localAddressNIC, r.NetProto()) ||
+		(r.outgoingNIC.stack.handleLocal && r.outgoingNIC.hasAddress(r.NetProto(), r.RemoteAddress()))
 }
 
 // WritePacket writes the packet through the given route.

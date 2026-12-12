@@ -2539,6 +2539,22 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 	return nil
 }
 
+func scopedNIC(id stack.TransportEndpointID, nicID tcpip.NICID) tcpip.NICID {
+	if header.IsV6LinkLocalUnicastAddress(id.Local.Addr()) || header.IsV6LinkLocalUnicastAddress(id.Remote.Addr()) {
+		return nicID
+	}
+	return 0
+}
+
+// +checklocks:e.mu
+func (e *Endpoint) routeFlowLocked() stack.RouteFlow {
+	return stack.RouteFlow{
+		Mark:     e.ops.GetMark(),
+		TOS:      e.sendTOS,
+		BoundNIC: tcpip.NICID(e.ops.GetBindToDevice()),
+	}
+}
+
 // connect connects the endpoint to its peer.
 // +checklocks:e.mu
 // +checklocksexclude:e.segmentQueue.mu
@@ -2596,7 +2612,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	}
 
 	// Find a route to the desired destination.
-	r, err := e.stack.FindRoute(nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
+	r, err := e.stack.FindRouteFlow(e.routeFlowLocked(), nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}

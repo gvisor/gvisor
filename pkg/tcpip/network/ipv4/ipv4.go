@@ -199,11 +199,14 @@ func (p *protocol) NewEndpoint(nic stack.NetworkInterface, dispatcher stack.Tran
 	return e
 }
 
-func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
+func (p *protocol) findEndpointWithAddress(addr netip.Addr, boundNIC tcpip.NICID) *endpoint {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	for _, e := range p.eps {
+	for id, e := range p.eps {
+		if boundNIC != 0 && id != boundNIC {
+			continue
+		}
 		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
 			return e
 		}
@@ -616,17 +619,18 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 	// removing this check short circuits broadcasts before they are sent out to
 	// other hosts.
 	if newDstAddr := netHeader.DestinationAddress(); dstAddr != newDstAddr {
-		if ep := e.protocol.findEndpointWithAddress(newDstAddr); ep != nil {
+		if ep := e.protocol.findEndpointWithAddress(newDstAddr, r.BoundNIC()); ep != nil {
 			// Since we rewrote the packet but it is being routed back to us, we
 			// can safely assume the checksum is valid.
 			ep.handleLocalPacket(pkt, true /* canSkipRXChecksum */)
 			return nil
 		}
 
-		// Find a new route for the rewritten destination, like Linux
-		// ip_route_me_harder. As there, the packet's source address does not
-		// restrict the route and is left unchanged.
-		newRoute, err := stk.FindRoute(0 /* nic id */, netip.Addr{} /* localAddr */, newDstAddr, header.IPv4ProtocolNumber, false /* multicastLoop */)
+		// The packet source participates in policy matching but does not
+		// constrain address selection on the new output interface.
+		tos, _ := netHeader.TOS()
+		flow := stack.RouteFlow{Mark: pkt.Mark, Source: netHeader.SourceAddress(), TOS: tos, BoundNIC: r.BoundNIC()}
+		newRoute, err := stk.FindRouteFlow(flow, 0, netip.Addr{}, newDstAddr, ProtocolNumber, false /* multicastLoop */)
 		if err != nil {
 			e.stats.ip.OutgoingPacketErrors.Increment()
 			return err // Drop the packet
@@ -902,7 +906,7 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 	stk := e.protocol.stack
 
 	// Check if the destination is owned by the stack.
-	if ep := e.protocol.findEndpointWithAddress(dstAddr); ep != nil {
+	if ep := e.protocol.findEndpointWithAddress(dstAddr, 0); ep != nil {
 		inNicName := stk.FindNICNameFromID(e.nic.ID())
 		outNicName := stk.FindNICNameFromID(ep.nic.ID())
 		if ok := stk.IPTables().CheckForward(pkt, inNicName, outNicName); !ok {
@@ -923,9 +927,18 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 		return nil
 	}
 
-	r, err := stk.FindRoute(0, netip.Addr{}, dstAddr, ProtocolNumber, false /* multicastLoop */)
+	tos, _ := h.TOS()
+	r, err := stk.FindRouteFlow(stack.RouteFlow{Mark: pkt.Mark, InputNIC: pkt.NICID, Source: h.SourceAddress(), TOS: tos}, 0, netip.Addr{}, dstAddr, ProtocolNumber, false /* multicastLoop */)
 	switch err.(type) {
 	case nil:
+	case *tcpip.ErrRouteBlackhole:
+		return nil
+	case *tcpip.ErrRouteProhibited:
+		_ = e.protocol.returnError(&icmpReasonAdministrativelyProhibited{}, pkt, false)
+		return &ip.ErrHostUnreachable{}
+	case *tcpip.ErrHostUnreachable:
+		_ = e.protocol.returnError(&icmpReasonHostUnreachable{}, pkt, false)
+		return &ip.ErrHostUnreachable{}
 	case *tcpip.ErrNetworkUnreachable:
 		// We return the original error rather than the result of returning
 		// the ICMP packet because the original error is more relevant to

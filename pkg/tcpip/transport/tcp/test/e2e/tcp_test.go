@@ -2193,13 +2193,15 @@ func TestTrafficClassV6(t *testing.T) {
 
 func TestConnectBindToDevice(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		device tcpip.NICID
-		want   tcp.EndpointState
+		name      string
+		device    tcpip.NICID
+		synNIC    tcpip.NICID
+		wantReply header.TCPFlags
+		want      tcp.EndpointState
 	}{
-		{"RightDevice", 1, tcp.StateEstablished},
-		{"WrongDevice", 2, tcp.StateSynSent},
-		{"AnyDevice", 0, tcp.StateEstablished},
+		{"RightDevice", 1, 1, header.TCPFlagAck, tcp.StateEstablished},
+		{"WrongDevice", 2, 2, header.TCPFlagRst, tcp.StateSynSent},
+		{"AnyDevice", 0, 1, header.TCPFlagAck, tcp.StateEstablished},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c := context.New(t, e2e.DefaultMTU)
@@ -2219,8 +2221,8 @@ func TestConnectBindToDevice(t *testing.T) {
 				t.Fatalf("c.EP.Connect(...) mismatch (-want +got):\n%s", d)
 			}
 
-			// Receive SYN packet.
-			v := c.GetPacket()
+			// A bound IPv4 socket sends on link even when its NIC has no route.
+			v := c.GetPacketOnNIC(test.synNIC)
 			defer v.Release()
 			checker.IPv4(t, v,
 				checker.TCP(
@@ -2236,6 +2238,7 @@ func TestConnectBindToDevice(t *testing.T) {
 
 			iss := seqnum.Value(context.TestInitialSequenceNumber)
 			rcvWnd := seqnum.Size(30000)
+			// The SYN-ACK always arrives on NIC 1, even when the SYN left on NIC 2.
 			c.SendPacket(nil, &context.Headers{
 				SrcPort: tcpHdr.DestinationPort(),
 				DstPort: tcpHdr.SourcePort(),
@@ -2248,6 +2251,7 @@ func TestConnectBindToDevice(t *testing.T) {
 
 			v = c.GetPacket()
 			defer v.Release()
+			checker.IPv4(t, v, checker.TCP(checker.TCPFlags(test.wantReply)))
 			if got, want := tcp.EndpointState(c.EP.State()), test.want; got != want {
 				t.Fatalf("unexpected endpoint state: want %s, got %s", want, got)
 			}

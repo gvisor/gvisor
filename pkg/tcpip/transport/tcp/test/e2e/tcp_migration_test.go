@@ -17,6 +17,7 @@ package tcp_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -178,6 +179,101 @@ func TestTCPMigration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newPassiveMigrationContext(t *testing.T, cookies tcpip.TCPAlwaysUseSynCookies) *testcontext.Context {
+	t.Helper()
+	c := testcontext.New(t, e2e.DefaultMTU)
+	t.Cleanup(c.Cleanup)
+	c.Stack().SetAllowLiveTCPMigration(true)
+	c.Stack().SetRemoveConf(true)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cookies); err != nil {
+		t.Fatalf("SetTransportProtocolOption: %v", err)
+	}
+	c.Create(-1)
+	return c
+}
+
+func TestAcceptedTCPRestoreTrafficClass(t *testing.T) {
+	const tos = 0x10
+	for _, cookies := range []tcpip.TCPAlwaysUseSynCookies{false, true} {
+		t.Run(fmt.Sprintf("cookies=%t", cookies), func(t *testing.T) {
+			c := newPassiveMigrationContext(t, cookies)
+			route := tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1, RouteAttrs: tcpip.RouteAttrs{TOS: tos}}
+			c.Stack().SetRouteTable([]tcpip.Route{route})
+			rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, OutputName: "nic1", TOS: tos}
+			if err := c.Stack().AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+				t.Fatalf("AddRule: %v", err)
+			}
+			if err := c.EP.SetSockOptInt(tcpip.IPv4TOSOption, tos); err != nil {
+				t.Fatalf("SetSockOptInt: %v", err)
+			}
+			child := listenAndAccept(t, c, bool(cookies))
+			defer child.Close()
+			if got, err := child.GetSockOptInt(tcpip.IPv4TOSOption); err != nil || got != tos {
+				t.Fatalf("accepted TOS = (%#x, %v), want %#x", got, err, tos)
+			}
+			restored := restoreAcceptedTCP(t, c.Stack(), route)
+			if got := restored.EndpointState(); got != tcp.StateEstablished {
+				t.Fatalf("restored state on TOS-only route = %v, want %v", got, tcp.StateEstablished)
+			}
+		})
+	}
+}
+
+func TestAcceptedTCPRestoreMissingBoundDevice(t *testing.T) {
+	for _, cookies := range []tcpip.TCPAlwaysUseSynCookies{false, true} {
+		t.Run(fmt.Sprintf("cookies=%t", cookies), func(t *testing.T) {
+			c := newPassiveMigrationContext(t, cookies)
+			if err := c.EP.SocketOptions().SetBindToDevice(1); err != nil {
+				t.Fatalf("SetBindToDevice: %v", err)
+			}
+			child := listenAndAccept(t, c, bool(cookies))
+			defer child.Close()
+			if got := child.SocketOptions().GetBindToDevice(); got != 1 {
+				t.Errorf("accepted device = %d, want 1", got)
+			}
+			restored := restoreAcceptedTCP(t, c.Stack(), tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 2})
+			if got := restored.EndpointState(); got != tcp.StateError {
+				t.Fatalf("restored state without device 1 = %v, want %v", got, tcp.StateError)
+			}
+		})
+	}
+}
+
+func restoreAcceptedTCP(t *testing.T, original *stack.Stack, route tcpip.Route) *tcp.Endpoint {
+	t.Helper()
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, original); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	restored := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	t.Cleanup(restored.Destroy)
+	restored.SetAllowLiveTCPMigration(true)
+	if _, err := state.Load(t.Context(), &buf, restored); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := restored.CreateNIC(route.NIC, channel.New(8, e2e.DefaultMTU, "")); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: testcontext.StackAddrWithPrefix}
+	if err := restored.AddProtocolAddress(route.NIC, addr, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	restored.SetRouteTable([]tcpip.Route{route})
+	id := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(testcontext.StackAddr, testcontext.StackPort),
+		Remote: netip.AddrPortFrom(testcontext.TestAddr, testcontext.TestPort),
+	}
+	child, ok := restored.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1).(*tcp.Endpoint)
+	restored.Restore()
+	if !ok {
+		t.Fatal("accepted socket missing from checkpoint")
+	}
+	return child
 }
 
 // TestRestoreListenWithPreexistingConnection tests that a listening endpoint
