@@ -196,6 +196,8 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 
 	e.mu.Lock()
 	id := e.ID
+	boundNICID := e.boundNICID
+	flow := e.routeFlowLocked()
 	terminateAtRestore := e.terminateAtRestore
 	e.mu.Unlock()
 
@@ -225,16 +227,20 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			case header.IPv6AddressSizeBits:
 				netProto = header.IPv6ProtocolNumber
 			}
-			// Get the new local NIC for source IP and do a FindRoute here to
-			// identify if the network config is same. Then only attempt restore,
-			// else close the connection on our end.
-			r, err := e.stack.FindRoute(0, e.TransportEndpointInfo.ID.Local.Addr(), e.TransportEndpointInfo.ID.Remote.Addr(), netProto, false /* multicastLoop */)
+			if boundNICID != 0 {
+				boundNICID = e.stack.CheckLocalAddress(0, netProto, id.Local.Addr())
+				if boundNICID == 0 {
+					e.closeEndpointAtRestore()
+					log.Infof("Cannot find the local address %s", id.Local.Addr())
+					return
+				}
+			}
+			r, err := e.stack.FindRouteFlow(flow, boundNICID, id.Local.Addr(), id.Remote.Addr(), netProto, false /* multicastLoop */)
 			if err != nil {
 				e.closeEndpointAtRestore()
 				log.Infof("Cannot find the route %+v", e.TransportEndpointInfo.ID)
 				return
 			}
-			e.boundNICID = r.NICID()
 			r.Release()
 		}
 		bind()
@@ -254,7 +260,8 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		// Unregister the endpoint before registering again during Connect.
 		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, header.TCPProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
 		e.mu.Lock()
-		err := e.connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.Remote.Port()}, false /* handshake */)
+		e.boundNICID = boundNICID
+		err := e.connect(tcpip.FullAddress{Addr: e.connectingAddress, Port: id.Remote.Port()}, false /* handshake */)
 		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
 			log.Warningf("TCP endpoint connect failed for connected endpoint with ID: %+v err: %v", id, err)
 			e.mu.Unlock()
@@ -335,7 +342,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			bind()
 			e.mu.Lock()
 			e.setEndpointState(epState)
-			r, err := e.stack.FindRoute(e.boundNICID, e.TransportEndpointInfo.ID.Local.Addr(), e.TransportEndpointInfo.ID.Remote.Addr(), e.effectiveNetProtos[0], false /* multicastLoop */)
+			r, err := e.stack.FindRouteFlow(flow, e.boundNICID, e.TransportEndpointInfo.ID.Local.Addr(), e.TransportEndpointInfo.ID.Remote.Addr(), e.effectiveNetProtos[0], false /* multicastLoop */)
 			if err != nil {
 				e.mu.Unlock()
 				log.Warningf("FindRoute failed when restoring endpoint w/ ID: %+v err: %v", id, err)

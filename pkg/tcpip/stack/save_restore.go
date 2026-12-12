@@ -30,9 +30,14 @@ func (s *Stack) beforeSave() {
 	s.routeMu.RLock()
 	s.preservedRoutes = nil
 	for r := s.routeTable.Front(); r != nil; r = r.Next() {
-		if _, ok := s.preservedNICs[r.NIC]; ok {
+		_, nicPreserved := s.preservedNICs[r.NIC]
+		isRejectOrThrow := r.RouteType().IsReject() || r.Type == tcpip.RouteTypeThrow
+		if nicPreserved || r.NIC == 0 || isRejectOrThrow {
 			rCopy := *r
 			rCopy.RouteEntry = tcpip.RouteEntry{}
+			if isRejectOrThrow && !nicPreserved {
+				rCopy.NIC = 0
+			}
 			s.preservedRoutes = append(s.preservedRoutes, rCopy)
 		}
 	}

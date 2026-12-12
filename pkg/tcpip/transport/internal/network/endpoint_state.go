@@ -17,7 +17,6 @@ package network
 import (
 	"fmt"
 
-	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport"
 )
@@ -49,16 +48,16 @@ func (e *Endpoint) Resume(s *stack.Stack) error {
 			}
 		}
 	case transport.DatagramEndpointStateConnected:
-		var err tcpip.Error
-		multicastLoop := e.ops.GetMulticastLoop()
-		// Release the connectedRoute if present.
+		key := e.routeKeyRLocked(e.effectiveNetProto)
+		r, err := e.stack.FindRouteFlow(key.flow, info.RegisterNICID, info.ID.Local.Addr(), info.ID.Remote.Addr(), e.effectiveNetProto, key.multicastLoop)
+		if err != nil {
+			return fmt.Errorf("restoring route to %s: %s", info.ID.Remote, err)
+		}
 		if e.connectedRoute != nil {
 			e.connectedRoute.Release()
 		}
-		e.connectedRoute, err = e.stack.FindRoute(info.RegisterNICID, info.ID.Local.Addr(), info.ID.Remote.Addr(), e.effectiveNetProto, multicastLoop)
-		if err != nil {
-			return fmt.Errorf("e.stack.FindRoute(%d, %s, %s, %d, %t): %s", info.RegisterNICID, info.ID.Local.Addr(), info.ID.Remote.Addr(), e.effectiveNetProto, multicastLoop, err)
-		}
+		e.connectedRoute = r
+		e.connectedKey = key
 	default:
 		panic(fmt.Sprintf("unhandled state = %s", state))
 	}
