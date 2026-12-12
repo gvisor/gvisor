@@ -187,6 +187,7 @@ go_test(
         "//pkg/sentry/mm",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/platform",
+        "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/usermem",
     ],
