@@ -194,17 +194,11 @@ func (l *listenContext) isCookieValid(id stack.TransportEndpointID, cookie seqnu
 // the connection parameters given by the arguments. The newly created endpoint
 // will be locked.
 // +checklocksacquire:n.mu
-func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.TCPSynOptions, queue *waiter.Queue) (n *Endpoint, _ tcpip.Error) {
+func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.TCPSynOptions, queue *waiter.Queue, flow stack.RouteFlow) (n *Endpoint, _ tcpip.Error) {
 	// Create a new endpoint.
 	netProto := l.netProto
 	if netProto == 0 {
 		netProto = s.pkt.NetworkProtocolNumber
-	}
-
-	var flow stack.RouteFlow
-	if l.listenEP != nil {
-		flow.Mark = l.listenEP.ops.GetMark()
-		flow.BoundNIC = tcpip.NICID(l.listenEP.ops.GetBindToDevice())
 	}
 
 	route, err := l.stack.FindRouteFlow(flow, s.pkt.NICID, s.pkt.Network().DestinationAddress(), s.pkt.Network().SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
@@ -220,6 +214,8 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	}
 	n.mu.Lock()
 	n.ops.SetV6Only(l.v6Only)
+	n.ops.SetMark(flow.Mark)
+	n.sendTOS = flow.TOS
 	n.TransportEndpointInfo.ID = s.id
 	n.boundNICID = s.pkt.NICID
 	n.route = route
@@ -255,11 +251,11 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 // modified.
 //
 // Precondition: if l.listenEP != nil, l.listenEP.mu must be locked.
-func (l *listenContext) startHandshake(s *segment, opts header.TCPSynOptions, queue *waiter.Queue, owner tcpip.PacketOwner) (h *handshake, _ tcpip.Error) {
+func (l *listenContext) startHandshake(s *segment, opts header.TCPSynOptions, queue *waiter.Queue, owner tcpip.PacketOwner, flow stack.RouteFlow) (h *handshake, _ tcpip.Error) {
 	// Create new endpoint.
 	irs := s.sequenceNumber
 	isn := generateSecureISN(s.id, l.stack.Clock(), l.protocol.seqnumSecret)
-	ep, err := l.createConnectingEndpoint(s, opts, queue)
+	ep, err := l.createConnectingEndpoint(s, opts, queue, flow)
 	if err != nil {
 		return nil, err // +checklocksignore
 	}
@@ -329,7 +325,7 @@ func (l *listenContext) performHandshake(s *segment, opts header.TCPSynOptions, 
 	queue.EventRegister(&waitEntry)
 	defer queue.EventUnregister(&waitEntry)
 
-	h, err := l.startHandshake(s, opts, queue, owner)
+	h, err := l.startHandshake(s, opts, queue, owner, stack.RouteFlow{})
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +385,6 @@ func (e *Endpoint) propagateInheritableOptionsLocked(n *Endpoint) {
 	n.boundBindToDevice = e.boundBindToDevice
 	n.boundPortFlags = e.boundPortFlags
 	n.userMSS = e.userMSS
-	n.ops.SetMark(e.ops.GetMark())
 	// n is not yet connected, so there is no delayed data for the handler to
 	// flush. The handler also acquires n.mu, which is already held.
 	n.ops.SetDelayOptionNoNotify(e.ops.GetDelayOption())
@@ -517,6 +512,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		}
 
 		opts := parseSynSegmentOptions(s)
+		flow := e.routeFlowLocked()
 
 		useSynCookies, err := func() (bool, tcpip.Error) {
 			var alwaysUseSynCookies tcpip.TCPAlwaysUseSynCookies
@@ -540,7 +536,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 				return true, nil
 			}
 
-			h, err := ctx.startHandshake(s, opts, &waiter.Queue{}, e.owner)
+			h, err := ctx.startHandshake(s, opts, &waiter.Queue{}, e.owner, flow)
 			if err != nil {
 				e.stack.Stats().TCP.FailedConnectionAttempts.Increment()
 				e.stats.FailedConnectionAttempts.Increment()
@@ -558,7 +554,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		}
 
 		net := s.pkt.Network()
-		route, err := e.stack.FindRouteFlow(e.routeFlowLocked(), s.pkt.NICID, net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+		route, err := e.stack.FindRouteFlow(flow, s.pkt.NICID, net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
 		if err != nil {
 			return err
 		}
@@ -683,7 +679,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			rcvdSynOptions.SACKPermitted = s.parsedOptions.TSEcr&cookieTimestampSACK != 0
 		}
 
-		n, err := ctx.createConnectingEndpoint(s, rcvdSynOptions, &waiter.Queue{})
+		n, err := ctx.createConnectingEndpoint(s, rcvdSynOptions, &waiter.Queue{}, e.routeFlowLocked())
 		if err != nil {
 			e.acceptMu.Unlock()
 			return err

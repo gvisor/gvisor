@@ -181,17 +181,46 @@ func TestTCPMigration(t *testing.T) {
 	}
 }
 
+func newPassiveMigrationContext(t *testing.T, cookies tcpip.TCPAlwaysUseSynCookies) *testcontext.Context {
+	t.Helper()
+	c := testcontext.New(t, e2e.DefaultMTU)
+	t.Cleanup(c.Cleanup)
+	c.Stack().SetAllowLiveTCPMigration(true)
+	c.Stack().SetRemoveConf(true)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cookies); err != nil {
+		t.Fatalf("SetTransportProtocolOption: %v", err)
+	}
+	c.Create(-1)
+	return c
+}
+
+func TestAcceptedTCPRestoreTrafficClass(t *testing.T) {
+	const tos = 0x10
+	for _, cookies := range []tcpip.TCPAlwaysUseSynCookies{false, true} {
+		t.Run(fmt.Sprintf("cookies=%t", cookies), func(t *testing.T) {
+			c := newPassiveMigrationContext(t, cookies)
+			route := tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1, RouteAttrs: tcpip.RouteAttrs{TOS: tos}}
+			c.Stack().SetRouteTable([]tcpip.Route{route})
+			if err := c.EP.SetSockOptInt(tcpip.IPv4TOSOption, tos); err != nil {
+				t.Fatalf("SetSockOptInt: %v", err)
+			}
+			child := listenAndAccept(t, c, bool(cookies))
+			defer child.Close()
+			if got, err := child.GetSockOptInt(tcpip.IPv4TOSOption); err != nil || got != tos {
+				t.Fatalf("accepted TOS = (%#x, %v), want %#x", got, err, tos)
+			}
+			restored := restoreAcceptedTCP(t, c.Stack(), route)
+			if got := restored.EndpointState(); got != tcp.StateEstablished {
+				t.Fatalf("restored state on TOS-only route = %v, want %v", got, tcp.StateEstablished)
+			}
+		})
+	}
+}
+
 func TestAcceptedTCPRestoreMissingBoundDevice(t *testing.T) {
 	for _, cookies := range []tcpip.TCPAlwaysUseSynCookies{false, true} {
 		t.Run(fmt.Sprintf("cookies=%t", cookies), func(t *testing.T) {
-			c := testcontext.New(t, e2e.DefaultMTU)
-			defer c.Cleanup()
-			c.Stack().SetAllowLiveTCPMigration(true)
-			c.Stack().SetRemoveConf(true)
-			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cookies); err != nil {
-				t.Fatalf("SetTransportProtocolOption: %v", err)
-			}
-			c.Create(-1)
+			c := newPassiveMigrationContext(t, cookies)
 			if err := c.EP.SocketOptions().SetBindToDevice(1); err != nil {
 				t.Fatalf("SetBindToDevice: %v", err)
 			}
