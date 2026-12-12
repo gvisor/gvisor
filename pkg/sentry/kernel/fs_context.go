@@ -29,6 +29,10 @@ import (
 type FSContext struct {
 	FSContextRefs
 
+	// initRefs tracks live globalInit and non-init task references to this
+	// FSContext.
+	initRefs initShareRefs
+
 	mu fsContextMutex `state:"nosave"`
 
 	// root is the filesystem root.
@@ -289,7 +293,7 @@ func (f *FSContext) share() bool {
 func (f *FSContext) unshareFromTask(t *Task, newF *FSContext) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	t.fsContext.Store(newF)
+	t.replaceFSContextLocked(newF)
 	destroy := false
 	f.FSContextRefs.DecRef(func() { destroy = true })
 	return destroy

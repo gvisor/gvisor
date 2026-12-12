@@ -152,9 +152,9 @@ type Config struct {
 	// from signals under Linux SIGNAL_UNKILLABLE semantics (see SignalUnkillablePolicy).
 	SignalUnkillablePolicy SignalUnkillablePolicy `flag:"signal-unkillable-policy"`
 
-	// InitPtracePolicy controls PTRACE_MODE_ATTACH access and /proc/[pid]/fd/*
-	// symlink traversal against the root PID namespace init process from other
-	// thread groups (see InitPtracePolicy).
+	// InitPtracePolicy controls PTRACE_MODE_ATTACH access and
+	// /proc/[pid]/{fd/*,exe,cwd,root} symlink traversal against the root PID
+	// namespace init process from other thread groups (see InitPtracePolicy).
 	InitPtracePolicy InitPtracePolicy `flag:"init-ptrace-policy"`
 
 	// HostGSO indicates that host segmentation offload is enabled.
@@ -2019,7 +2019,8 @@ func (p SignalUnkillablePolicy) String() string {
 }
 
 // InitPtracePolicy controls whether other thread groups may attach to or
-// traverse /proc/[pid]/fd/* symlinks of the root PID namespace init process.
+// traverse /proc/[pid]/{fd/*,exe,cwd,root} symlinks of the root PID namespace
+// init process.
 type InitPtracePolicy int
 
 // InitPtracePolicy values.
@@ -2029,9 +2030,10 @@ const (
 	InitPtraceAllow InitPtracePolicy = iota
 
 	// InitPtraceDenyAttach denies PTRACE_MODE_ATTACH operations and
-	// /proc/[pid]/fd/* symlink traversal against the root PID namespace init
-	// process (and any other thread group sharing its MemoryManager or FDTable)
-	// from other thread groups, regardless of CAP_SYS_PTRACE.
+	// /proc/[pid]/{fd/*,exe,cwd,root} symlink traversal (and readlink on exe,
+	// cwd, and root) against the root PID namespace init process (and any other
+	// thread group sharing its MemoryManager, FDTable, or FSContext) from other
+	// thread groups, regardless of CAP_SYS_PTRACE.
 	InitPtraceDenyAttach
 )
 

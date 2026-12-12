@@ -587,6 +587,12 @@ func TestSpecInvalid(t *testing.T) {
 			noRootContainer: true,
 			error:           "Spec.Windows is not supported",
 		},
+		{
+			name:            "sandbox spec rejects init-ptrace-policy deny-attach",
+			conf:            config.Config{InitPtracePolicy: config.InitPtraceDenyAttach},
+			noRootContainer: true,
+			error:           "--init-ptrace-policy=deny-attach cannot be used with --no-root-container",
+		},
 	} {
 		err := ValidateSpec(&test.spec, &test.conf, test.noRootContainer)
 		if len(test.error) == 0 {
