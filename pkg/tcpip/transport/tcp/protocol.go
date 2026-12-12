@@ -126,6 +126,8 @@ type protocol struct {
 	maxRetries uint32
 	// +checklocks:mu
 	synRetries uint8
+	// +checklocks:mu
+	keepaliveDefaults tcpip.TCPKeepaliveDefaultsOption
 
 	dispatcher dispatcher
 
@@ -220,8 +222,7 @@ func (p *protocol) tsOffset(src, dst netip.Addr) tcp.TSOffset {
 // then the route's default TTL will be used.
 func replyWithReset(st *stack.Stack, s *segment, tos, ipv4TTL uint8, ipv6HopLimit int16) tcpip.Error {
 	net := s.pkt.Network()
-	// TODO: b/528377510 - Verify if passing the NICID is correct.
-	route, err := st.FindRoute(s.pkt.NICID, net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+	route, err := st.FindRoute(s.replyNIC(nil), net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}
@@ -348,6 +349,33 @@ func (p *protocol) SetOption(option tcpip.SettableTransportProtocolOption) tcpip
 			p.lingerTimeout = time.Duration(*v)
 		}
 		p.mu.Unlock()
+		return nil
+
+	case *tcpip.TCPKeepaliveDefaultsOption:
+		if v.Idle <= 0 || v.Interval <= 0 || v.Count <= 0 {
+			return &tcpip.ErrInvalidOptionValue{}
+		}
+		p.mu.Lock()
+		p.keepaliveDefaults = *v
+		p.mu.Unlock()
+		return nil
+
+	case *tcpip.TCPKeepaliveDefaultOption:
+		if v.Value <= 0 {
+			return &tcpip.ErrInvalidOptionValue{}
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		switch v.Setting {
+		case tcpip.TCPKeepaliveIdle:
+			p.keepaliveDefaults.Idle = time.Duration(v.Value) * time.Second
+		case tcpip.TCPKeepaliveInterval:
+			p.keepaliveDefaults.Interval = time.Duration(v.Value) * time.Second
+		case tcpip.TCPKeepaliveProbes:
+			p.keepaliveDefaults.Count = int(v.Value)
+		default:
+			return &tcpip.ErrInvalidOptionValue{}
+		}
 		return nil
 
 	case *tcpip.TCPTimeWaitTimeoutOption:
@@ -488,6 +516,12 @@ func (p *protocol) Option(option tcpip.GettableTransportProtocolOption) tcpip.Er
 	case *tcpip.TCPLingerTimeoutOption:
 		p.mu.RLock()
 		*v = tcpip.TCPLingerTimeoutOption(p.lingerTimeout)
+		p.mu.RUnlock()
+		return nil
+
+	case *tcpip.TCPKeepaliveDefaultsOption:
+		p.mu.RLock()
+		*v = p.keepaliveDefaults
 		p.mu.RUnlock()
 		return nil
 
@@ -633,13 +667,18 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
 		timeWaitTimeout:            DefaultTCPTimeWaitTimeout,
 		timeWaitReuse:              tcpip.TCPTimeWaitReuseLoopbackOnly,
 		synRetries:                 DefaultSynRetries,
-		minRTO:                     MinRTO,
-		maxRTO:                     MaxRTO,
-		maxRetries:                 MaxRetries,
-		recovery:                   tcpip.TCPRACKLossDetection,
-		seqnumSecret:               seqnumSecret,
-		tsOffsetSecret:             tsOffsetSecret,
-		probe:                      probe,
+		keepaliveDefaults: tcpip.TCPKeepaliveDefaultsOption{
+			Idle:     DefaultKeepaliveIdle,
+			Interval: DefaultKeepaliveInterval,
+			Count:    DefaultKeepaliveCount,
+		},
+		minRTO:         MinRTO,
+		maxRTO:         MaxRTO,
+		maxRetries:     MaxRetries,
+		recovery:       tcpip.TCPRACKLossDetection,
+		seqnumSecret:   seqnumSecret,
+		tsOffsetSecret: tsOffsetSecret,
+		probe:          probe,
 	}
 	p.dispatcher.init(s.InsecureRNG(), gomaxprocs.Base())
 	return &p

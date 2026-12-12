@@ -377,8 +377,14 @@ func (so *SocketOptions) GetKeepAlive() bool {
 
 // SetKeepAlive sets value for SO_KEEPALIVE option.
 func (so *SocketOptions) SetKeepAlive(v bool) {
-	storeAtomicBool(&so.keepAliveEnabled, v)
+	so.SetKeepAliveNoNotify(v)
 	so.handler.OnKeepAliveSet(v)
+}
+
+// SetKeepAliveNoNotify sets SO_KEEPALIVE without arming the timer. It is
+// only safe before the endpoint is connected.
+func (so *SocketOptions) SetKeepAliveNoNotify(v bool) {
+	storeAtomicBool(&so.keepAliveEnabled, v)
 }
 
 // GetMulticastLoop gets value for IP_MULTICAST_LOOP option.

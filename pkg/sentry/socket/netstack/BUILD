@@ -17,10 +17,12 @@ declare_mutex(
 go_library(
     name = "netstack",
     srcs = [
+        "bindport.go",
         "netstack.go",
         "netstack_link_mutex.go",
         "netstack_state.go",
         "provider.go",
+        "route.go",
         "socketopt_custom.go",
         "stack.go",
         "tun.go",
