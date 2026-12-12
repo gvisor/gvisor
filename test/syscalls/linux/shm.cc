@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -540,6 +541,26 @@ TEST_F(ShmRmidForcedTest, OpenFilesDoNotKeepIPCNamespaceAlive) {
   EXPECT_THAT(Open(absl::StrCat("/proc/self/fd/", path_fd.get()), O_RDONLY),
               PosixErrorIs(ENOENT));
   EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
+}
+
+TEST_F(ShmRmidForcedTest, FaultingReadvPreservesFilePosition) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  void* const inaccessible =
+      mmap(nullptr, kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(inaccessible, MAP_FAILED) << errno;
+  Cleanup unmap([&] {
+    EXPECT_THAT(munmap(inaccessible, kPageSize), SyscallSucceeds());
+  });
+  char first = 0;
+  const struct iovec iov[] = {{&first, 1}, {inaccessible, 1}};
+  EXPECT_THAT(readv(fd.get(), iov, 2), SyscallFailsWithErrno(EFAULT));
+  EXPECT_EQ(first, '1');
+  char value[2];
+  ASSERT_THAT(read(fd.get(), value, sizeof(value)),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(std::string(value, sizeof(value)), "1\n");
 }
 
 TEST_F(ShmRmidForcedTest, FaultingWriteDoesNotSweepOrChangeValue) {
