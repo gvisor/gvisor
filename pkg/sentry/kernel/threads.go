@@ -79,6 +79,9 @@ type TaskSet struct {
 	// +checklocks:mu
 	stopCount int32 `state:"nosave"`
 
+	// +checklocks:mu
+	aioDrain chan struct{} `state:"nosave"`
+
 	// liveTasks is the number of tasks in the TaskSet whose goroutines have
 	// not exited.
 	//

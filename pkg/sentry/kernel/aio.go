@@ -24,16 +24,26 @@ type AIOCallback func(context.Context)
 
 // QueueAIO queues an AIOCallback which will be run asynchronously.
 func (t *Task) QueueAIO(cb AIOCallback) {
+	ts := t.TaskSet()
+	ts.mu.Lock()
+	if ts.aioDrain == nil {
+		ts.aioDrain = make(chan struct{})
+		if ts.stopCount != 0 {
+			close(ts.aioDrain)
+		}
+	}
+	drain := ts.aioDrain
+	ts.mu.Unlock()
 	ctx := &taskAsyncContext{
 		fallbackTask:    fallbackTask{t},
 		ioAccounting:    t.ioAccountingSnapshot(),
 		hasIOAccounting: true,
 	}
-	wg := &t.TaskSet().aioGoroutines
+	wg := &ts.aioGoroutines
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		cb(ctx)
+		cb(context.WithValue(ctx, CtxAIODrain, (<-chan struct{})(drain)))
 	}()
 }
 

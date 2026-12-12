@@ -48,6 +48,7 @@ const (
 
 	// CtxTaskIOAccounting is a Context.Value key for a *TaskIOAccounting captured when backing I/O was submitted.
 	CtxTaskIOAccounting
+	CtxAIODrain
 )
 
 // ContextCanTrace returns true if ctx is permitted to trace t, in the same sense

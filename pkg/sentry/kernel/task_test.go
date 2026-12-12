@@ -237,6 +237,41 @@ func (a *aioTestAccountant) AccountRead(_, _ uint32, n uint64) { a.read += n }
 
 func (a *aioTestAccountant) AccountWrite(_, _ uint32, n uint64) { a.written += n }
 
+func TestQueueAIODrainFollowsExternalStops(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root}}
+	task := &Task{taskNode: taskNode{tg: tg}}
+	submit := func() <-chan struct{} {
+		t.Helper()
+		var drain <-chan struct{}
+		task.QueueAIO(func(ctx context.Context) {
+			drain, _ = ctx.Value(CtxAIODrain).(<-chan struct{})
+		})
+		ts.aioGoroutines.Wait()
+		if drain == nil {
+			t.Fatal("AIO has no checkpoint notification")
+		}
+		return drain
+	}
+	before := submit()
+	ts.BeginExternalStop()
+	ts.BeginExternalStop()
+	ts.EndExternalStop()
+	for _, ch := range []<-chan struct{}{before, submit()} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("paused AIO is still waiting for service")
+		}
+	}
+	ts.EndExternalStop()
+	select {
+	case <-submit():
+		t.Fatal("new AIO bypassed service after resume")
+	default:
+	}
+}
+
 func TestQueueAIOUsesSubmissionAccountingAfterMigration(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
