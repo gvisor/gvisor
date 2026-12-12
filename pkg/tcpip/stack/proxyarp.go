@@ -150,12 +150,9 @@ const (
 	arpProxyReply
 )
 
+// ShouldReplyToARP reports whether the NIC should answer a local or proxy ARP request.
 func (s *Stack) ShouldReplyToARP(nicID tcpip.NICID, sender, target netip.Addr) bool {
-	reply := s.arpReply(nicID, sender, target)
-	if reply == arpLocalReply && !sender.IsUnspecified() {
-		return s.SourceAddressValid(nicID, sender, target, RouteFlow{}, 0)
-	}
-	return reply != arpNoReply
+	return s.arpReply(nicID, sender, target) != arpNoReply
 }
 
 // ProxyARPReply reports whether the NIC answers an ARP request from sender for
@@ -171,17 +168,28 @@ func (s *Stack) ProxyARPReply(nicID tcpip.NICID, sender, target netip.Addr) bool
 }
 
 func (s *Stack) arpReply(nicID tcpip.NICID, sender, target netip.Addr) arpReplyKind {
+	reply := s.arpReplyForTarget(nicID, sender, target)
+	if reply != arpNoReply && !sender.IsUnspecified() && !s.SourceAddressValid(nicID, sender, target, RouteFlow{}, 0) {
+		return arpNoReply
+	}
+	return reply
+}
+
+func (s *Stack) arpReplyForTarget(nicID tcpip.NICID, sender, target netip.Addr) arpReplyKind {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	nic, ok := s.nics[nicID]
+	if !ok || !nic.Enabled() || !sender.IsValid() {
+		return arpNoReply
+	}
+	if nic.CheckLocalAddress(header.IPv4ProtocolNumber, target) {
+		return arpLocalReply
+	}
 	// arp_process() answers a probe from the address 0.0.0.0 (RFC 5227
 	// duplicate address detection) only for a local address, and it drops a
 	// request for a broadcast, unspecified, multicast or loopback address
 	// before it asks the route table. So none of them gets a proxy reply.
-	if !sender.IsValid() || target.IsUnspecified() || target == header.IPv4Broadcast || header.IsV4MulticastAddress(target) || header.IsV4LoopbackAddress(target) {
-		return arpNoReply
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	nic, ok := s.nics[nicID]
-	if !ok || !nic.Enabled() {
+	if target.IsUnspecified() || target == header.IPv4Broadcast || header.IsV4MulticastAddress(target) || header.IsV4LoopbackAddress(target) {
 		return arpNoReply
 	}
 	var broadcast bool

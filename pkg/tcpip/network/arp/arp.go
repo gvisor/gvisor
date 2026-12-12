@@ -192,7 +192,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		localAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
 		remoteAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
 
-		if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) && !e.protocol.stack.ShouldReplyToARP(e.nic.ID(), remoteAddr, localAddr) {
+		if !e.protocol.stack.ShouldReplyToARP(e.nic.ID(), remoteAddr, localAddr) {
 			stats.requestsReceivedUnknownTargetAddress.Increment()
 			return // we have no useful answer, ignore the request
 		}

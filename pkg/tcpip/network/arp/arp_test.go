@@ -423,17 +423,22 @@ func TestDirectRequest(t *testing.T) {
 
 func TestCrossInterfaceRequest(t *testing.T) {
 	const otherNIC = 2
+	proxyTarget := testutil.MustParse4("192.0.2.9")
 	for _, tc := range []struct {
-		name       string
-		sender     netip.Addr
-		mode       int32
-		reverseNIC tcpip.NICID
-		wantReply  bool
+		name           string
+		sender, target netip.Addr
+		mode           int32
+		reverseNIC     tcpip.NICID
+		wantReply      bool
 	}{
-		{"strict matching route", remoteAddr, 1, nicID, true},
-		{"strict asymmetric route", remoteAddr, 1, otherNIC, false},
-		{"loose asymmetric route", remoteAddr, 2, otherNIC, true},
-		{"duplicate address probe", header.IPv4Any, 1, otherNIC, true},
+		{name: "strict matching route", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: nicID, wantReply: true},
+		{name: "strict asymmetric route", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: otherNIC},
+		{name: "loose asymmetric route", sender: remoteAddr, target: unknownAddr, mode: 2, reverseNIC: otherNIC, wantReply: true},
+		{name: "duplicate address probe", sender: header.IPv4Any, target: unknownAddr, mode: 1, reverseNIC: otherNIC, wantReply: true},
+		{name: "strict local matching route", sender: remoteAddr, target: stackAddr, mode: 1, reverseNIC: nicID, wantReply: true},
+		{name: "strict local asymmetric route", sender: remoteAddr, target: stackAddr, mode: 1, reverseNIC: otherNIC},
+		{name: "strict proxy matching route", sender: remoteAddr, target: proxyTarget, mode: 1, reverseNIC: nicID, wantReply: true},
+		{name: "strict proxy asymmetric route", sender: remoteAddr, target: proxyTarget, mode: 1, reverseNIC: otherNIC},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := makeTestContext(t, 2, 1)
@@ -452,13 +457,22 @@ func TestCrossInterfaceRequest(t *testing.T) {
 			if err := c.s.SetIPv4DeviceSetting("cni0", stack.IPv4RPFilter, tc.mode); err != nil {
 				t.Fatalf("SetIPv4DeviceSetting: %v", err)
 			}
+			if tc.target == proxyTarget {
+				if _, err := c.s.SetNICForwarding(nicID, ipv4.ProtocolNumber, true); err != nil {
+					t.Fatalf("SetNICForwarding: %v", err)
+				}
+				if err := c.s.AddProxyARPEntry(stack.ProxyARPEntry{NIC: nicID, Address: proxyTarget}); err != nil {
+					t.Fatalf("AddProxyARPEntry: %v", err)
+				}
+				c.s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(proxyTarget), NIC: otherNIC})
+			}
 
 			req := make(header.ARP, header.ARPSize)
 			req.SetIPv4OverEthernet()
 			req.SetOp(header.ARPRequest)
 			copy(req.HardwareAddressSender(), remoteLinkAddr)
 			copy(req.ProtocolAddressSender(), tc.sender.AsSlice())
-			copy(req.ProtocolAddressTarget(), unknownAddr.AsSlice())
+			copy(req.ProtocolAddressTarget(), tc.target.AsSlice())
 			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(req)})
 			pkt.PktType = tcpip.PacketBroadcast
 			c.linkEP.InjectInbound(arp.ProtocolNumber, pkt)
@@ -469,12 +483,12 @@ func TestCrossInterfaceRequest(t *testing.T) {
 				defer reply.DecRef()
 			}
 			if got := reply != nil; got != tc.wantReply {
-				t.Fatalf("ARP reply on cni0 = %t, want %t", got, tc.wantReply)
+				t.Errorf("ARP reply on cni0 = %t, want %t", got, tc.wantReply)
 			}
 			if reply != nil {
 				h := header.ARP(reply.NetworkHeader().Slice())
-				if !h.IsValid() || h.Op() != header.ARPReply || netip.AddrFrom4([4]byte(h.ProtocolAddressSender())) != unknownAddr {
-					t.Fatalf("invalid ARP reply for %s: %x", unknownAddr, h)
+				if !h.IsValid() || h.Op() != header.ARPReply || netip.AddrFrom4([4]byte(h.ProtocolAddressSender())) != tc.target {
+					t.Fatalf("invalid ARP reply for %s: %x", tc.target, h)
 				}
 				if got := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget())); got != tc.sender {
 					t.Errorf("ARP reply target = %s, want %s", got, tc.sender)
