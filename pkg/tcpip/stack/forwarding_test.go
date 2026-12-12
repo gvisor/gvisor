@@ -531,6 +531,38 @@ func TestForwardingWithNoResolver(t *testing.T) {
 	}
 }
 
+func TestStaticNeighborResolutionCallbackCanReadNeighbors(t *testing.T) {
+	proto := &fwdTestNetworkProtocol{}
+	clock, _, _ := fwdTestNetFactory(t, proto)
+	defer proto.stack.Destroy()
+	addr := netip.AddrFrom4([4]byte{3, 0, 0, 0})
+	const mac = tcpip.LinkAddress("c")
+	var calls int
+	check := func(res LinkResolutionResult) {
+		calls++
+		if res.Err != nil || res.LinkAddress != mac {
+			t.Errorf("resolution = %+v, want %s", res, mac)
+		}
+		neighbors, err := proto.stack.Neighbors(2, fwdTestNetNumber)
+		if err != nil || len(neighbors) != 1 || neighbors[0].Addr != addr || neighbors[0].LinkAddr != mac || neighbors[0].State != Static {
+			t.Errorf("Neighbors = (%+v, %v), want static %s at %s", neighbors, err, addr, mac)
+		}
+	}
+	if err := proto.stack.GetLinkAddress(2, addr, netip.Addr{}, fwdTestNetNumber, check); err != (&tcpip.ErrWouldBlock{}) {
+		t.Fatalf("GetLinkAddress = %v, want pending resolution", err)
+	}
+	if err := proto.stack.AddStaticNeighborWithOptions(2, fwdTestNetNumber, addr, mac, StaticNeighborOptions{Create: true}); err != nil {
+		t.Fatal(err)
+	}
+	clock.RunImmediatelyScheduledJobs()
+	if err := proto.stack.GetLinkAddress(2, addr, netip.Addr{}, fwdTestNetNumber, check); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("got %d callbacks, want one pending and one cached", calls)
+	}
+}
+
 func TestStaticNeighborCompletesPendingResolution(t *testing.T) {
 	proto := &fwdTestNetworkProtocol{}
 	clock, _, out := fwdTestNetFactory(t, proto)
