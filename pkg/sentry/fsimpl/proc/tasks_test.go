@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
@@ -853,6 +854,97 @@ func TestFdInfoRecursion(t *testing.T) {
 	content := string(buf[:n])
 	if !strings.Contains(content, "pos:\t0") {
 		t.Errorf("pos should be 0, got: %q", content)
+	}
+}
+
+func TestShmLimitPermissions(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	user := auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace)
+	override := user.Fork()
+	override.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	override.PermittedCaps = override.EffectiveCaps
+	for _, name := range []string{"shmmax", "shmall", "shmmni"} {
+		t.Run(name, func(t *testing.T) {
+			pop := s.PathOpAtRoot("/proc/sys/kernel/" + name)
+			opts := &vfs.OpenOptions{Flags: linux.O_WRONLY}
+			fd, err := s.VFS.OpenAt(auth.ContextWithCredentials(s.Ctx, override), override, pop, opts)
+			if fd != nil {
+				fd.DecRef(s.Ctx)
+			}
+			if !linuxerr.Equals(linuxerr.EACCES, err) {
+				t.Errorf("OpenAt with CAP_DAC_OVERRIDE: got %v, want EACCES", err)
+			}
+
+			fd, err = s.VFS.OpenAt(s.Ctx, s.Creds, pop, opts)
+			if err != nil {
+				t.Fatalf("OpenAt as root: %v", err)
+			}
+			defer fd.DecRef(s.Ctx)
+			ctx := auth.ContextWithCredentials(s.Ctx, user)
+			if n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("512")), vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("Write after dropping privileges: got (%d, %v), want (0, EPERM)", n, err)
+			}
+		})
+	}
+}
+
+func TestShmLimitNamespaceOwner(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	userNS, err := s.Creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userNS.SetInode(k.GetNamespaceInode(s.Ctx, userNS))
+	defer userNS.DecRef(s.Ctx)
+	mapping := []auth.IDMapEntry{{FirstParentID: 1000, Length: 1}}
+	if err := userNS.SetUIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	if err := userNS.SetGIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	ipcNS := kernel.NewIPCNamespace(userNS)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	defer ipcNS.DecRef(s.Ctx)
+	creds := auth.NewUserCredentials(1000, 1000, nil, nil, userNS)
+	args := kernel.CreateProcessArgs{Credentials: creds, IPCNamespace: ipcNS, Limits: k.GlobalInit().Limits()}
+	ctx := args.NewContext(k)
+
+	pop := s.PathOpAtRoot("/proc/sys/kernel/shmall")
+	opts := vfs.StatOptions{Mask: linux.STATX_UID | linux.STATX_GID}
+	stat, err := s.VFS.StatAt(ctx, creds, pop, &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat.UID != 1000 || stat.GID != 1000 {
+		t.Errorf("StatAt owner = %d:%d, want 1000:1000", stat.UID, stat.GID)
+	}
+	fd, err := s.VFS.OpenAt(ctx, creds, pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatalf("OpenAt as mapped root: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	stat, err = fd.Stat(s.Ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat.UID != 1000 || stat.GID != 1000 {
+		t.Errorf("Stat from parent namespace: owner = %d:%d, want 1000:1000", stat.UID, stat.GID)
+	}
+	src := usermem.BytesIOSequence([]byte("512"))
+	if n, err := fd.Write(s.Ctx, src, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Errorf("Write as parent root: got (%d, %v), want (0, EPERM)", n, err)
+	}
+	if n, err := fd.Write(ctx, src, vfs.WriteOptions{}); n != src.NumBytes() || err != nil {
+		t.Fatalf("Write as mapped root: got (%d, %v), want (%d, nil)", n, err, src.NumBytes())
+	}
+	if got := ipcNS.ShmRegistry().IPCInfo().ShmAll; got != 512 {
+		t.Errorf("shmall = %d, want 512", got)
 	}
 }
 

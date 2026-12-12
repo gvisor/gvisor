@@ -350,41 +350,109 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 }
 
 func (fs *filesystem) newShmLimitFile(ctx context.Context, root *auth.Credentials, name string) kernfs.Inode {
-	f := &kernfs.DynamicBytesFile{}
+	f := &shmLimitFile{name: name}
 	f.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
-	f.SetDataSourceProvider(&shmLimitFile{name: name})
 	return f
 }
 
 // +stateify savable
 type shmLimitFile struct {
+	kernfs.DynamicBytesFile
 	name string
 }
 
-// DataSource selects the IPC namespace in which the file was opened.
-func (f *shmLimitFile) DataSource(ctx context.Context) (vfs.DynamicBytesSource, error) {
+func ipcRootKUID(userNS *auth.UserNamespace) auth.KUID {
+	if uid := userNS.MapToKUID(auth.RootUID); uid.Ok() {
+		return uid
+	}
+	return auth.RootKUID
+}
+
+func (*shmLimitFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() {
+		return linuxerr.EACCES
+	}
+	if !ats.MayWrite() {
+		return nil
+	}
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return linuxerr.ENOENT
+	}
+	defer ns.DecRef(ctx)
+	if creds.EffectiveKUID != ipcRootKUID(ns.UserNamespace()) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
+func (f *shmLimitFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return linux.Statx{}, linuxerr.ENOENT
+	}
+	defer ns.DecRef(ctx)
+	return f.stat(ctx, fs, opts, ns.UserNamespace())
+}
+
+func (f *shmLimitFile) stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions, userNS *auth.UserNamespace) (linux.Statx, error) {
+	stat, err := f.InodeAttrs.Stat(ctx, fs, opts)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	stat.UID = uint32(ipcRootKUID(userNS))
+	gid := userNS.MapToKGID(auth.RootGID)
+	if !gid.Ok() {
+		gid = auth.RootKGID
+	}
+	stat.GID = uint32(gid)
+	return stat, nil
+}
+
+func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 	ns := kernel.IPCNamespaceFromContext(ctx)
 	if ns == nil {
 		return nil, linuxerr.ENOENT
 	}
 	defer ns.DecRef(ctx)
 	r := ns.ShmRegistry()
+	fd := &shmLimitFD{
+		file: f,
+		data: shmLimitData{userNS: ns.UserNamespace(), max: math.MaxUint64},
+	}
 	switch f.name {
 	case "shmmax":
-		return &shmLimitData{value: &r.MaxSegmentBytes, max: math.MaxUint64}, nil
+		fd.data.value = &r.MaxSegmentBytes
 	case "shmall":
-		return &shmLimitData{value: &r.MaxPages, max: math.MaxUint64}, nil
+		fd.data.value = &r.MaxPages
 	case "shmmni":
-		return &shmLimitData{value: &r.MaxSegments, max: 32768}, nil
+		fd.data.value = &r.MaxSegments
+		fd.data.max = 32768
 	default:
 		panic("unexpected shared memory control " + f.name)
 	}
+	if err := fd.InitWithImpl(fd, rp.Mount(), d, &fd.data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		return nil, err
+	}
+	return fd.VFSFileDescription(), nil
+}
+
+// +stateify savable
+type shmLimitFD struct {
+	kernfs.DynamicBytesFD
+	file *shmLimitFile
+	data shmLimitData
+}
+
+func (fd *shmLimitFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
+	return fd.file.stat(ctx, fd.VFSFileDescription().Mount().Filesystem(), opts, fd.data.userNS)
 }
 
 // +stateify savable
 type shmLimitData struct {
-	value *atomicbitops.Uint64
-	max   uint64
+	userNS *auth.UserNamespace
+	value  *atomicbitops.Uint64
+	max    uint64
 }
 
 func (d *shmLimitData) Generate(_ context.Context, buf *bytes.Buffer) error {
@@ -393,6 +461,9 @@ func (d *shmLimitData) Generate(_ context.Context, buf *bytes.Buffer) error {
 }
 
 func (d *shmLimitData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if auth.CredentialsFromContext(ctx).EffectiveKUID != ipcRootKUID(d.userNS) {
+		return 0, linuxerr.EPERM
+	}
 	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
 		return 0, linuxerr.EINVAL
 	}
