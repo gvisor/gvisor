@@ -108,6 +108,7 @@ type nic struct {
 
 	qDisc        QueueingDiscipline
 	bridgeWrites sync.Gate `state:"nosave"`
+	packetWrites packetWrites `state:"nosave"`
 
 	// deliverLinkPackets specifies whether this NIC delivers packets to
 	// packet sockets. It is immutable.
@@ -420,6 +421,43 @@ func (n *nic) setAdminState(up, paused bool) tcpip.Error {
 	return n.enableLocked()
 }
 
+type packetWrites struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	active int
+	// +checklocks:mu
+	stopped bool
+	// +checklocks:mu
+	detach func()
+}
+
+func (n *nic) BeginPacketWrite() bool {
+	w := &n.packetWrites
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return false
+	}
+	w.active++
+	return true
+}
+
+func (n *nic) EndPacketWrite() {
+	w := &n.packetWrites
+	w.mu.Lock()
+	w.active--
+	if w.active != 0 {
+		w.mu.Unlock()
+		return
+	}
+	detach := w.detach
+	w.detach = nil
+	w.mu.Unlock()
+	if detach != nil {
+		detach()
+	}
+}
+
 // remove releases network endpoint resources. This guarantees no packets
 // between this NIC and the network stack.
 //
@@ -449,7 +487,7 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 	// packets into the stack, and closing the link endpoint can trigger other
 	// netstack operations. Packets delivered meanwhile are dropped, as n is
 	// disabled.
-	return func() {
+	detach := func() {
 		n.bridgeWrites.Close()
 		// Prevent packets from going down to the link before shutting the link down.
 		n.qDisc.Close()
@@ -457,6 +495,17 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 		if closeLinkEndpoint {
 			ep.Close()
 		}
+	}
+	return func() {
+		w := &n.packetWrites
+		w.mu.Lock()
+		if w.active != 0 {
+			w.detach = detach
+			w.mu.Unlock()
+			return
+		}
+		w.mu.Unlock()
+		detach()
 	}, nil
 }
 
