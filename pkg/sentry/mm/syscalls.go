@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 // HandleUserFault handles an application page fault. sp is the faulting
@@ -40,6 +41,9 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
 	if !ok {
 		return linuxerr.EFAULT
+	}
+	if delay := mm.mf.SwapDelay(ctx, pgalloc.MemoryCgroupChargeFromContext(ctx).ID()); delay > 0 {
+		ctx.BlockWithTimeout(nil, true, delay)
 	}
 
 	// Don't bother trying existingPMAsLocked; in most cases, if we did have
@@ -1250,7 +1254,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 		}
 		for pseg.Ok() && pseg.Start() < vsegAR.End {
 			pma := pseg.ValuePtr()
-			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
+			if vma.mappable == nil && !pma.nonresident && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
 				psegAR := pseg.Range().Intersect(vsegAR)
 				if !psegAR.IsHugePageAligned() {
 					firstHugeStart := psegAR.Start.HugeRoundDown()
@@ -1283,7 +1287,6 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 					// normally.
 					if psegAR.Start < lastWholeHugeEnd {
 						pseg = mm.pmas.Isolate(pseg, hostarch.AddrRange{psegAR.Start, lastWholeHugeEnd})
-						pma = pseg.ValuePtr()
 						if !didUnmapAS {
 							// Unmap all of ar, not just pseg.Range(), to minimize host
 							// syscalls. AddressSpace mappings must be removed before
@@ -1291,9 +1294,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 							mm.unmapASLocked(ar)
 							didUnmapAS = true
 						}
-						pma.file.DecRef(pseg.fileRange())
-						mm.removeRSSLocked(pseg.Range())
-						pseg = mm.pmas.Remove(pseg).NextSegment()
+						pseg = mm.dropPMALocked(pseg)
 					}
 					if lastWholeHugeEnd != psegAR.End {
 						// psegAR.End is not hugepage-aligned.
@@ -1304,7 +1305,6 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 				}
 			}
 			pseg = mm.pmas.Isolate(pseg, vsegAR)
-			pma = pseg.ValuePtr()
 			if !didUnmapAS {
 				// Unmap all of ar, not just pseg.Range(), to minimize host
 				// syscalls. AddressSpace mappings must be removed before
@@ -1312,9 +1312,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 				mm.unmapASLocked(ar)
 				didUnmapAS = true
 			}
-			pma.file.DecRef(pseg.fileRange())
-			mm.removeRSSLocked(pseg.Range())
-			pseg = mm.pmas.Remove(pseg).NextSegment()
+			pseg = mm.dropPMALocked(pseg)
 		}
 		if ar.End <= vseg.End() {
 			break

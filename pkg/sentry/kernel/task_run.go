@@ -311,8 +311,6 @@ func (app *runApp) execute(t *Task) taskRunState {
 			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
 			region.End()
 			if err == nil {
-				// The fault was handled appropriately.
-				// We can resume running the application.
 				return (*runApp)(nil)
 			}
 

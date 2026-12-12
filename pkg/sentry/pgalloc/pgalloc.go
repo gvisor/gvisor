@@ -178,6 +178,7 @@ type MemoryFile struct {
 	nextCommitScan      time.Time
 	ongoingCommitScan   atomicbitops.Bool
 	isSaving            bool
+	swap                swapStore
 
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//
@@ -298,7 +299,10 @@ type memAcctInfo struct {
 	kind usage.MemoryKind
 
 	// memCgID is the memory cgroup ID to which represented pages are accounted.
-	memCgID uint32
+	memCgID          uint32
+	reclaimableCache bool
+
+	swap *swapPage
 
 	// knownCommitted is true if represented pages are definitely committed.
 	// (If knownCommitted is false, represented pages may or may not be
@@ -555,9 +559,8 @@ type AllocOpts struct {
 	// Kind is the allocation's memory accounting type.
 	Kind usage.MemoryKind
 
-	// MemCgID is the memory cgroup ID and the zero value indicates that
-	// the memory will not be accounted to any cgroup.
-	MemCgID uint32
+	// Charge is the memory cgroup that owns the allocated pages.
+	Charge MemoryCgroupCharge
 
 	// Mode controls the commitment status of returned pages.
 	Mode AllocationMode
@@ -786,6 +789,11 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 		return memmap.FileRange{}, linuxerr.ENOMEM
 	}
 
+	var memCgID uint32
+	if !f.opts.DisableMemoryAccounting {
+		memCgID = alloc.opts.Charge.ID()
+	}
+
 	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.
@@ -821,7 +829,8 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 					}
 				}
 				ma.kind = alloc.opts.Kind
-				ma.memCgID = alloc.opts.MemCgID
+				ma.memCgID = memCgID
+				ma.reclaimableCache = false
 				ma.wasteOrReleasing = false
 				return true
 			})
@@ -869,7 +878,7 @@ retryFree:
 	// zeroed, unless SaveOpts.ExcludeCommittedZeroPages is enabled.
 	f.memAcct.InsertRange(fr, memAcctInfo{
 		kind:           alloc.opts.Kind,
-		memCgID:        alloc.opts.MemCgID,
+		memCgID:        memCgID,
 		knownCommitted: false,
 		commitSeq:      f.commitSeq,
 	})
@@ -1410,8 +1419,12 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 	if asyncLoadTempRef {
 		f.asyncLoadTempRefs.RemoveFullRange(fr)
 	}
+	f.decRefLocked(fr)
+}
 
-	haveWaste := false
+// +checklocks:f.mu
+func (f *MemoryFile) decRefLocked(fr memmap.FileRange) {
+	var haveWaste, haveRefs bool
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unwaste := &f.unwasteSmall
 		unfree := &f.unfreeSmall
@@ -1434,6 +1447,9 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 				// released.
 				f.memAcct.MutateFullRange(wasteFR, func(maseg memAcctIterator) bool {
 					ma := maseg.ValuePtr()
+					if ma.swap != nil {
+						f.swap.drop(ma)
+					}
 					if !f.opts.DisableMemoryAccounting && ma.knownCommitted {
 						usage.MemoryAccounting.Move(maseg.Range().Length(), usage.System, ma.kind, ma.memCgID)
 					}
@@ -1445,11 +1461,16 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 				if apl := f.asyncPageLoad.Load(); apl != nil {
 					apl.cancelWasteLoad(wasteFR)
 				}
+			} else {
+				haveRefs = true
 			}
 			return true
 		})
 		return true
 	})
+	if haveRefs && f.swap.pages != 0 && f.asyncPageLoad.Load() == nil {
+		f.discardSwapCacheLocked(fr)
+	}
 
 	// Wake the releaser if we marked any pages as waste. Leave this until just
 	// before unlocking f.mu.
@@ -1852,7 +1873,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 	unscannedStart := uint64(0)
 	for maseg.Ok() {
 		ma := maseg.ValuePtr()
-		if ma.wasteOrReleasing {
+		if ma.wasteOrReleasing || ma.swap != nil {
 			// Skip scanning of waste and releasing pages. This isn't
 			// necessarily correct, since !knownCommitted may have become
 			// committed after the last call to updateUsageLocked(), then
@@ -1940,7 +1961,7 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 				// Update pages overlapping commitFR, but don't mark ranges as
 				// committed if they might have raced with decommit.
 				for maseg.Ok() && maseg.Start() < commitFR.End {
-					if ma := maseg.ValuePtr(); !ma.wasteOrReleasing && !ma.knownCommitted && ma.commitSeq <= lastCommitSeq {
+					if ma := maseg.ValuePtr(); !ma.wasteOrReleasing && ma.swap == nil && !ma.knownCommitted && ma.commitSeq <= lastCommitSeq {
 						maseg = f.memAcct.Isolate(maseg, commitFR)
 						ma := maseg.ValuePtr()
 						amount := maseg.Range().Length()
@@ -2196,6 +2217,7 @@ func (memAcctSetFunctions) MaxKey() uint64 {
 }
 
 func (memAcctSetFunctions) ClearValue(val *memAcctInfo) {
+	val.swap = nil
 }
 
 func (memAcctSetFunctions) Merge(_ memmap.FileRange, val1 memAcctInfo, _ memmap.FileRange, val2 memAcctInfo) (memAcctInfo, bool) {

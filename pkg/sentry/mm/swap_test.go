@@ -1,0 +1,274 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mm
+
+import (
+	"bytes"
+	"math/rand/v2"
+	"testing"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/usermem"
+)
+
+func swapTestMapping(t *testing.T, ctx context.Context, pages int) (*MemoryManager, hostarch.Addr, []byte) {
+	t.Helper()
+	mm := testMemoryManager(ctx, t)
+	t.Cleanup(func() { mm.DecUsers(ctx) })
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   uint64(pages) * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, pages*pageSizeInt)
+	for i := range data {
+		data[i] = byte(i%127 + i/pageSizeInt + 1)
+	}
+	if _, err := mm.CopyOut(ctx, addr, data, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.mf.CgroupUsage(map[uint32]pgalloc.CgroupMemoryStats{0: {}}); err != nil {
+		t.Fatal(err)
+	}
+	return mm, addr, data
+}
+
+func checkSwapData(t *testing.T, ctx context.Context, mm *MemoryManager, addr hostarch.Addr, want []byte) {
+	t.Helper()
+	got := make([]byte, len(want))
+	if _, err := mm.CopyIn(ctx, addr, got, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("wrong page contents at %#x", addr)
+	}
+}
+
+type testSwapAccount struct {
+	pages int
+	limit int
+}
+
+func (a *testSwapAccount) SwapFull() bool {
+	return a.pages >= a.limit
+}
+
+func (a *testSwapAccount) ChargeSwap() {
+	a.pages++
+}
+
+func (a *testSwapAccount) UnchargeSwap() {
+	a.pages--
+}
+
+func (a *testSwapAccount) SwapDelay(context.Context) time.Duration {
+	if a.pages == 0 {
+		return 0
+	}
+	return time.Second
+}
+
+type reclaimingFaultContext struct {
+	context.Context
+	mm     *MemoryManager
+	blocks int
+}
+
+func (ctx *reclaimingFaultContext) BlockWithTimeout(chan struct{}, bool, time.Duration) (time.Duration, error) {
+	ctx.blocks++
+	_, err := ctx.mm.SwapOut(0, pageSize)
+	return 0, err
+}
+
+func TestSwapThrottlePrecedesPageIn(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, 2)
+	mm.mf.SetSwapAccount(0, &testSwapAccount{limit: 2})
+	if n, err := mm.SwapOut(0, 2*pageSize); n != 2*pageSize || err != nil {
+		t.Fatalf("evicted %d bytes: %v", n, err)
+	}
+	fault := &reclaimingFaultContext{Context: ctx, mm: mm}
+	if err := mm.HandleUserFault(fault, addr, hostarch.Read, 0); err != nil {
+		t.Fatal(err)
+	}
+	if fault.blocks != 1 || mm.ResidentSetSize() != pageSize {
+		t.Fatalf("after %d delays, RSS = %d, want one delay and one resident page", fault.blocks, mm.ResidentSetSize())
+	}
+	checkSwapData(t, ctx, mm, addr, data[:pageSizeInt])
+}
+
+func TestSwapFaultAndSentryIO(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, 3)
+	if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mm.SwapOut(1, pageSize); n != 0 || err != nil {
+		t.Fatalf("reclaimed a different cgroup's pages: %d, %v", n, err)
+	}
+	if n, err := mm.SwapOut(0, 2*pageSize); n != 2*pageSize || err != nil {
+		t.Fatalf("SwapOut: got %d, %v", n, err)
+	}
+	if got := mm.ResidentSetSize(); got != pageSize {
+		t.Fatalf("resident after eviction = %d, want %d", got, pageSize)
+	}
+	if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.ResidentSetSize(); got != 2*pageSize {
+		t.Fatalf("fault restored more than one page: RSS = %d", got)
+	}
+	checkSwapData(t, ctx, mm, addr, data)
+	if got := mm.ResidentSetSize(); got != 3*pageSize {
+		t.Fatalf("sentry read did not restore the remaining page: RSS = %d", got)
+	}
+}
+
+func TestSwapContinuesPastIncompressibleBatch(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, 257)
+	random := rand.NewChaCha8([32]byte{})
+	prefix := data[:256*pageSizeInt]
+	if _, err := random.Read(prefix); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, prefix, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mm.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("eviction past 256 incompressible pages = %d, %v, want one page", n, err)
+	}
+	checkSwapData(t, ctx, mm, addr, data)
+}
+
+func TestSwapSkipsPinnedAndSharedPages(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, 2)
+	ar := hostarch.AddrRange{Start: addr, End: addr + pageSizeAddr}
+	pins, err := mm.Pin(ctx, ar, hostarch.ReadWrite, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Unpin(pins)
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if n, err := mm.SwapOut(0, 2*pageSize); n != 0 || err != nil {
+		t.Fatalf("reclaimed pinned or shared memory: %d, %v", n, err)
+	}
+	checkSwapData(t, ctx, mm, addr, data)
+	checkSwapData(t, ctx, child, addr, data)
+}
+
+func TestForkSharedSwapQuota(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent, addr, data := swapTestMapping(t, ctx, 2)
+	account := &testSwapAccount{limit: 1}
+	parent.mf.SetSwapAccount(0, account)
+	if n, err := parent.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("evicted %d bytes: %v", n, err)
+	}
+	child, err := parent.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if err := child.MUnmap(ctx, addr+pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	checkSwapData(t, ctx, child, addr, data[:pageSizeInt])
+	if n, err := parent.SwapOut(0, pageSize); n != 0 || err != linuxerr.EDQUOT {
+		t.Fatalf("swap while parent still holds the first slot = %d, %v, want quota refusal", n, err)
+	}
+	if err := parent.MUnmap(ctx, addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := parent.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("reuse after last swapped mapping disappeared = %d, %v", n, err)
+	}
+	checkSwapData(t, ctx, child, addr, data[:pageSizeInt])
+}
+
+func TestSwappedForkCopyOnWrite(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent, addr, want := swapTestMapping(t, ctx, 2)
+	if n, err := parent.SwapOut(0, 2*pageSize); n != 2*pageSize || err != nil {
+		t.Fatalf("SwapOut: got %d, %v", n, err)
+	}
+	child, err := parent.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if parent.ResidentSetSize() != 0 || child.ResidentSetSize() != 0 || child.SwappedBytes() != 2*pageSize {
+		t.Fatal("fork faulted in swapped backing or charged it as resident")
+	}
+	if _, err := child.CopyOut(ctx, addr, []byte{0xfe}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.MUnmap(ctx, addr+pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	checkSwapData(t, ctx, parent, addr, want)
+	want[0] = 0xfe
+	checkSwapData(t, ctx, child, addr, want[:pageSizeInt])
+	if child.SwappedBytes() != 0 || parent.SwappedBytes() != 0 {
+		t.Fatal("stale swap accounting after COW, unmap and page-in")
+	}
+}
+
+func TestSwappedRemapDiscardUnmap(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, want := swapTestMapping(t, ctx, 3)
+	if n, err := mm.SwapOut(0, 3*pageSize); n != 3*pageSize || err != nil {
+		t.Fatalf("SwapOut: got %d, %v", n, err)
+	}
+	dst, err := mm.MRemap(ctx, addr, 3*pageSize, 3*pageSize, MRemapOpts{
+		Move:    MRemapMustMove,
+		NewAddr: addr + 8*pageSizeAddr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.SwappedBytes(); got != 3*pageSize {
+		t.Fatalf("remap left %d bytes swapped, want %d", got, 3*pageSize)
+	}
+	if err := mm.Decommit(dst+pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MUnmap(ctx, dst+2*pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if mm.ResidentSetSize() != 0 || mm.SwappedBytes() != pageSize {
+		t.Fatal("discard or unmap faulted in the page or dropped its neighbor")
+	}
+	clear(want[pageSizeInt : 2*pageSizeInt])
+	checkSwapData(t, ctx, mm, dst, want[:2*pageSizeInt])
+	if err := mm.HandleUserFault(ctx, dst+2*pageSizeAddr, hostarch.Read, 0); err == nil {
+		t.Fatal("fault resurrected an unmapped slot")
+	}
+}

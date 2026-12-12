@@ -1,0 +1,303 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cgroup2fs
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/usermem"
+)
+
+func TestOOMScoreUsesLimitWithoutOverflow(t *testing.T) {
+	const limit = 1 << 62
+	candidates := []oomCandidate{
+		{pid: 1, rss: 1 << 60, adj: -1000},
+		{pid: 2, rss: 4096, adj: 990},
+		{pid: 3, rss: 4096, adj: 995},
+	}
+	if got := selectOOMVictim(candidates, limit).pid; got != 3 {
+		t.Fatalf("victim = %d, want 3 (highest eligible adjustment at 4 EiB)", got)
+	}
+}
+
+func TestOOMGateWaitsForKilledGroupAndReclaim(t *testing.T) {
+	var gate oomGate
+	if !gate.allow(true, nil) {
+		t.Fatal("initial over-limit check did not permit an OOM kill")
+	}
+	group := &kernel.ThreadGroup{}
+	gate.pending = append(gate.pending, group)
+	for i := 0; i < 3; i++ {
+		if gate.allow(true, map[*kernel.ThreadGroup]struct{}{group: {}}) {
+			t.Fatal("another victim was permitted before the prior victim left")
+		}
+	}
+	if gate.allow(true, nil) || !gate.allow(true, nil) {
+		t.Fatal("continued pressure must allow a victim only after the settling check")
+	}
+}
+
+func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("cgroup-memory-stat-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "cgroup-memory-stat-test")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(mf.Destroy)
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	root := &cgroup{fs: &filesystem{kernel: k}}
+	const rootID, foreignID uint32 = 41, 42
+	mem := &memory{c: root, id: rootID}
+	root.fs.treeMu.Lock()
+	root.ctrls[kernel.Cgroup2Memory] = mem
+	root.fs.treeMu.Unlock()
+
+	ctx := context.Background()
+	page := uint64(hostarch.PageSize)
+	for i, id := range []uint32{rootID, rootID, foreignID, 0} {
+		kind := usage.PageCache
+		if i >= 2 {
+			kind = usage.Anonymous
+		}
+		fr, err := mf.Allocate(page, pgalloc.AllocOpts{
+			Kind:   kind,
+			Mode:   pgalloc.AllocateUncommitted,
+			Charge: pgalloc.MemoryCgroupChargeFromContext(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, id)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { mf.DecRef(fr) })
+		if _, err := file.WriteAt([]byte{1}, int64(fr.Start)); err != nil {
+			t.Fatalf("populate page for cgroup ID %d: %v", id, err)
+		}
+		if i == 1 {
+			mf.SetPageCacheReclaimability(fr, pgalloc.PageCacheReclaimable)
+		}
+	}
+
+	current, err := root.ReadControl(ctx, "memory.current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := strconv.ParseUint(strings.TrimSpace(current), 10, 64); err != nil || got != 2*page {
+		t.Errorf("root control query memory.current = %q; want %d", current, 2*page)
+	}
+	var stat bytes.Buffer
+	if err := (&memoryStat{m: mem}).Generate(ctx, &stat); err != nil {
+		t.Fatal(err)
+	}
+	fields := make(map[string]string)
+	for line := range strings.SplitSeq(stat.String(), "\n") {
+		if name, value, ok := strings.Cut(line, " "); ok {
+			fields[name] = value
+		}
+	}
+	for name, want := range map[string]uint64{"anon": 2 * page, "file": 2 * page, "inactive_file": page} {
+		if fields[name] != fmt.Sprint(want) {
+			t.Errorf("root memory.stat %s = %q, want %d", name, fields[name], want)
+		}
+	}
+}
+
+// accountedContext returns a test context whose MemoryFile charges pages to
+// memory cgroups, which the MemoryFile of contexttest.Context does not.
+func accountedContext(t *testing.T) context.Context {
+	t.Helper()
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("cgroup-accounted-memory", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "cgroup-accounted-memory")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	ctx := contexttest.Context(t)
+	pgalloc.MemoryFileFromContext(ctx).Destroy()
+	return context.WithValue(ctx, pgalloc.CtxMemoryFile, mf)
+}
+
+func chargedTask(t *testing.T, ctx context.Context, id uint32, data []byte) (*kernel.Task, *mm.MemoryManager) {
+	t.Helper()
+	cpuid.Initialize()
+	ctx = context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, id)
+	mgr, err := mm.NewMemoryManager(platform.FromContext(ctx), pgalloc.MemoryFileFromContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mgr.DecUsers(ctx) })
+	if _, err := mgr.SetMmapLayout(arch.New(arch.Host), limits.FromContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := mgr.MMap(ctx, memmap.MMapOpts{
+		Length:   uint64(len(data)),
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+		Private:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CopyOut(ctx, addr, data, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	task := &kernel.Task{}
+	task.WithMuLocked(func(t *kernel.Task) { t.TaskImage().MemoryManager = mgr })
+	task.SetMemCgID(id)
+	return task, mgr
+}
+
+func TestReclaimFollowsChargesAfterMigration(t *testing.T) {
+	ctx := accountedContext(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	k.Swappiness.Store(60)
+	root := &cgroup{fs: &filesystem{kernel: k}}
+	a := &cgroup{fs: root.fs, parent: root}
+	b := &cgroup{fs: root.fs, parent: root}
+	m := &memory{c: a, id: 7}
+	page := uint64(hostarch.PageSize)
+	m.maxBytes.Store(int64(page))
+	m.highBytes.Store(int64(page))
+	moved, mgr := chargedTask(t, ctx, m.id, make([]byte, 2*page))
+	moved.SetMemCgID(8)
+	other := &kernel.Task{}
+	root.fs.treeMu.Lock()
+	root.children = map[*cgroup]struct{}{a: {}, b: {}}
+	a.ctrls[kernel.Cgroup2Memory] = m // +checklocksforce: a.fs is root.fs.
+	root.fs.tasksMu.Lock()
+	a.tasks = map[*kernel.Task]struct{}{other: {}} // +checklocksforce: a.fs is root.fs.
+	b.tasks = map[*kernel.Task]struct{}{moved: {}} // +checklocksforce: b.fs is root.fs.
+	root.fs.tasksMu.Unlock()
+	root.fs.treeMu.Unlock()
+	charged := map[uint32]pgalloc.CgroupMemoryStats{m.id: {}}
+	if _, err := mf.CgroupUsage(charged); err != nil {
+		t.Fatal(err)
+	}
+	root.fs.treeMu.RLock()
+	req := m.planReclaim(ctx, charged) // +checklocksforce: m.c.fs is root.fs.
+	root.fs.treeMu.RUnlock()
+	req.reclaim(ctx, charged, make(map[uint32]bool))
+	if mgr.SwappedBytes() != page || charged[m.id].Anonymous != page {
+		t.Fatalf("migrated MM swapped %d, original charge %d; want one page each", mgr.SwappedBytes(), charged[m.id].Anonymous)
+	}
+}
+
+func TestRefaultsCannotDeferOOMIndefinitely(t *testing.T) {
+	ctx := context.Background()
+	page := uint64(hostarch.PageSize)
+	c := &cgroup{fs: &filesystem{kernel: &kernel.Kernel{}}}
+	m := &memory{c: c, id: 7}
+	m.maxBytes.Store(int64(page))
+	c.fs.tasksMu.Lock()
+	c.tasksCount.Store(1)
+	c.fs.tasksMu.Unlock()
+	c.fs.treeMu.Lock()
+	defer c.fs.treeMu.Unlock()
+	c.ctrls[kernel.Cgroup2Memory] = m
+	c.closestCtrls.Store(&c.ctrls)
+	charged := make(map[uint32]pgalloc.CgroupMemoryStats)
+	progress := map[uint32]bool{m.id: true}
+	for i, pages := range []uint64{4, 3, 2, 2} {
+		var s pgalloc.CgroupMemoryStats
+		s.Tmpfs = 2 * page
+		s.Anonymous = (pages - 2) * page
+		charged[m.id] = s
+		checkMemorySubtree(ctx, c, charged, progress)
+		if got := m.events[memoryOOM].Load(); (got != 0) != (i == 3) {
+			t.Fatalf("scan %d with %d pages after reclaim: got %d OOM events, want OOM only on stalled scan", i, pages, got)
+		}
+	}
+}
+
+func TestPressureReclaimsAnonymousPagesBeforeOOM(t *testing.T) {
+	ctx := context.Background()
+	page := uint64(hostarch.PageSize)
+	k := &kernel.Kernel{}
+	k.Swappiness.Store(60)
+	c := &cgroup{fs: &filesystem{kernel: k}}
+	m := &memory{c: c, id: 7}
+	m.highBytes.Store(int64(page))
+	m.maxBytes.Store(int64(2 * page))
+	c.fs.treeMu.Lock()
+	defer c.fs.treeMu.Unlock()
+	c.ctrls[kernel.Cgroup2Memory] = m
+	s := pgalloc.CgroupMemoryStats{}
+	s.Anonymous, s.PageCache = 3*page, 4*page
+	charged := map[uint32]pgalloc.CgroupMemoryStats{m.id: s}
+	req := m.planReclaim(ctx, charged) // +checklocksforce: m.c is c.
+	if req.target != 2*page || len(req.owners) != 1 || req.owners[0] != m {
+		t.Fatalf("reclaim target %d, owners %v: want two anonymous pages from this cgroup", req.target, req.owners)
+	}
+	if got := m.events[memoryHitHigh].Load(); got != 1 {
+		t.Errorf("high events = %d, want 1", got)
+	}
+	p := checkMemorySubtree(ctx, c, charged, map[uint32]bool{m.id: true})
+	if p.killed || !p.nearLimit || p.used != 3*page {
+		t.Fatalf("pressure after partial reclaim = %+v, want a rescan without killing", p)
+	}
+	m.highBytes.Store(int64(4 * page))
+	if got := m.planReclaim(ctx, charged).target; got != page { // +checklocksforce: m.c is c.
+		t.Errorf("hard limit reclaim target = %d, want %d", got, page)
+	}
+	s.Anonymous = 1024 * page
+	charged[m.id] = s
+	var previous uint64
+	for _, value := range []int32{0, 1, 60, 100, 200} {
+		k.Swappiness.Store(value)
+		got := m.planReclaim(ctx, charged).target // +checklocksforce: m.c is c.
+		if value == 0 && got != 0 {
+			t.Errorf("zero swappiness scheduled %d bytes of anonymous reclaim", got)
+		}
+		if value > 0 && (got <= previous || got > 256*page || got%page != 0) {
+			t.Errorf("swappiness %d: got %d after %d, want increasing whole-page budget within one pass", value, got, previous)
+		}
+		previous = got
+	}
+}

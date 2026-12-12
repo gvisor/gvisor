@@ -49,6 +49,9 @@ func (mm *MemoryManager) existingPMAsLocked(ar hostarch.AddrRange, at hostarch.A
 	pseg := first
 	for pseg.Ok() {
 		pma := pseg.ValuePtr()
+		if pma.nonresident {
+			return pmaIterator{}
+		}
 		perms := pma.effectivePerms
 		if ignorePermissions {
 			perms = pma.maxPerms
@@ -256,7 +259,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	}()
 
 	vma := vseg.ValuePtr()
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 	allocDir := mm.getAllocationDirection(ar, vma)
 	atomic.StoreUintptr(&vma.lastFault, uintptr(ar.Start))
 
@@ -320,11 +323,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					allocOpts := pgalloc.AllocOpts{
-						Kind:    usage.Anonymous,
-						MemCgID: memCgID,
-						Mode:    pgalloc.AllocateUncommitted,
-						Huge:    huge,
-						Dir:     allocDir,
+						Kind:   usage.Anonymous,
+						Charge: charge,
+						Mode:   pgalloc.AllocateUncommitted,
+						Huge:   huge,
+						Dir:    allocDir,
 					}
 					// If the allocation is hugepage-backed and
 					// callerIndirectCommit is true, the caller will commit every
@@ -401,7 +404,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							newpma.needCOW = true
 						}
 						mm.addRSSLocked(newpmaAR)
-						t.File.IncRef(t.FileRange(), memCgID)
+						t.File.IncRef(t.FileRange(), charge.ID())
 						// This is valid because memmap.Mappable.Translate is
 						// required to return Translations in increasing
 						// Translation.Source order.
@@ -420,6 +423,15 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 				}
 
 			case pseg.Ok() && pseg.Start() < vsegAR.End:
+				if pseg.ValuePtr().nonresident {
+					if err := mm.swapInLocked(pseg); err != nil {
+						return pstart, pseg.PrevGap(), err
+					}
+					if !pseg.ValuePtr().needCOW {
+						pseg = mm.pmas.Unisolate(pseg)
+						pstart = pmaIterator{}
+					}
+				}
 				oldpma := pseg.ValuePtr()
 				if (at.Write || forPin) && mm.isPMACopyOnWriteLocked(vseg, pseg) {
 					// Break copy-on-write by copying.
@@ -474,7 +486,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					reader := safemem.BlockSeqReader{Blocks: ims}
 					fr, err := mm.mf.Allocate(uint64(copyAR.Length()), pgalloc.AllocOpts{
 						Kind:       usage.Anonymous,
-						MemCgID:    memCgID,
+						Charge:     charge,
 						Mode:       pgalloc.AllocateAndWritePopulate,
 						Huge:       huge,
 						Dir:        allocDir,
@@ -577,7 +589,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							newpma.maxPerms.Write = false
 							newpma.needCOW = true
 						}
-						t.File.IncRef(t.FileRange(), memCgID)
+						t.File.IncRef(t.FileRange(), charge.ID())
 						pseg = mm.pmas.Insert(pgap, newpmaAR, newpma)
 						pgap = pseg.NextGap()
 					}
@@ -700,7 +712,6 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 		pma := pseg.ValuePtr()
 		if (invalidatePrivate && pma.private) || (invalidateShared && !pma.private) {
 			pseg = mm.pmas.Isolate(pseg, ar)
-			pma = pseg.ValuePtr()
 			if !didUnmapAS {
 				// Unmap all of ar, not just pseg.Range(), to minimize host
 				// syscalls. AddressSpace mappings must be removed before
@@ -728,9 +739,7 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 				mm.unmapASLocked(unmapAR)
 				didUnmapAS = true
 			}
-			mm.removeRSSLocked(pseg.Range())
-			pma.file.DecRef(pseg.fileRange())
-			pseg = mm.pmas.Remove(pseg).NextSegment()
+			pseg = mm.dropPMALocked(pseg)
 		} else {
 			pseg = pseg.NextSegment()
 		}
@@ -787,7 +796,7 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 		ar.End = pendaddr
 	}
 
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	memCgID := pgalloc.MemoryCgroupChargeFromContext(ctx).ID()
 	// Gather pmas.
 	var prs []PinnedRange
 	for pseg.Ok() && pseg.Start() < ar.End {
@@ -994,7 +1003,8 @@ func (pmaSetFunctions) ClearValue(pma *pma) {
 }
 
 func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.AddrRange, pma2 pma) (pma, bool) {
-	if pma1.file != pma2.file ||
+	if pma1.nonresident || pma2.nonresident ||
+		pma1.file != pma2.file ||
 		pma1.off+uint64(ar1.Length()) != pma2.off ||
 		pma1.translatePerms != pma2.translatePerms ||
 		pma1.effectivePerms != pma2.effectivePerms ||
