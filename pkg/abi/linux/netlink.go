@@ -103,6 +103,9 @@ const (
 	NLM_F_BULK   = 0x200
 )
 
+// Netlink acknowledgment flags, from uapi/linux/netlink.h.
+const NLM_F_CAPPED = 0x100
+
 // Standard netlink message types, from uapi/linux/netlink.h.
 const (
 	NLMSG_NOOP    = 0x1

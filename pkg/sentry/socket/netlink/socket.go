@@ -973,7 +973,8 @@ func DumpErrorMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet, err 
 // DumpAckMessage adds an ack message to the message set.
 func DumpAckMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
-		Type: linux.NLMSG_ERROR,
+		Type:  linux.NLMSG_ERROR,
+		Flags: linux.NLM_F_CAPPED,
 	})
 	m.Put(&linux.NetlinkErrorMessage{
 		Error:  0,
