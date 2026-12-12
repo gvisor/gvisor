@@ -1167,7 +1167,7 @@ func TestDuplicateAddDoesNotRestartHashRange(t *testing.T) {
 	}
 }
 
-func TestFailedHashRangeDoesNotPublishAPrefix(t *testing.T) {
+func TestFailedHashRangeKeepsCompletedKeys(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
 		p.Given, p.MaxElem = GivenMaxElem, rangeChunk+1
@@ -1175,8 +1175,16 @@ func TestFailedHashRangeDoesNotPublishAPrefix(t *testing.T) {
 	if got := uadt(r, "s", AdtAdd, netElem("192.0.0.0", 16), 0); got != -ErrHashFull {
 		t.Fatalf("oversized range add = %d, want -ErrHashFull", got)
 	}
-	if got := uadt(r, "s", AdtTest, hostElem("192.0.0.1"), 0); got != 0 {
-		t.Errorf("first chunk visible after failed range add: test = %d", got)
+	for _, ip := range []string{"192.0.0.1", "192.0.64.0"} {
+		if got := uadt(r, "s", AdtTest, hostElem(ip), 0); got != 1 {
+			t.Errorf("test %s after -ErrHashFull = %d, want 1", ip, got)
+		}
+	}
+	if got := uadt(r, "s", AdtTest, hostElem("192.0.64.1"), 0); got != 0 {
+		t.Errorf("test first rejected key = %d, want 0", got)
+	}
+	if err := r.Flush("s", false); err != nil {
+		t.Fatal(err)
 	}
 	if got := uadt(r, "s", AdtAdd, hostElem("192.0.0.3"), 0); got != 0 {
 		t.Fatalf("seed = %d", got)
@@ -1184,12 +1192,23 @@ func TestFailedHashRangeDoesNotPublishAPrefix(t *testing.T) {
 	if got := uadt(r, "s", AdtAdd, netElem("192.0.0.0", 30), 0); got != -ErrExist {
 		t.Fatalf("short range add = %d, want -ErrExist", got)
 	}
+	for _, ip := range []string{"192.0.0.0", "192.0.0.1", "192.0.0.2", "192.0.0.3"} {
+		if got := uadt(r, "s", AdtTest, hostElem(ip), 0); got != 1 {
+			t.Errorf("test %s after duplicate add = %d, want 1", ip, got)
+		}
+	}
+	if got := uadt(r, "s", AdtDel, hostElem("192.0.0.2"), 0); got != 0 {
+		t.Fatalf("delete third key = %d", got)
+	}
+	if got := uadt(r, "s", AdtDel, netElem("192.0.0.0", 30), 0); got != -ErrExist {
+		t.Fatalf("short range delete = %d, want -ErrExist", got)
+	}
 	if got := listAll(t, r, "s"); len(got) != 1 || got[0].IP != ip4("192.0.0.3") {
-		t.Errorf("members after failed short range = %v, want only the seed", got)
+		t.Errorf("members after failed delete = %v, want only the key after the hole", got)
 	}
 }
 
-func TestHashRangePublishesAtOnce(t *testing.T) {
+func TestHashRangeExposesCompletedKeys(t *testing.T) {
 	var probe func()
 	calls := 0
 	r := NewRegistry(DefaultMaxSets, func() time.Duration {
@@ -1211,22 +1230,23 @@ func TestHashRangePublishesAtOnce(t *testing.T) {
 	if got := uadt(r, "s", AdtAdd, seed, 0); got != 0 {
 		t.Fatalf("seed = %d", got)
 	}
-	check := func(want int) {
+	const first, last = "192.0.0.1", "192.0.255.254"
+	check := func(ip string, want int) {
 		t.Helper()
-		for _, ip := range []string{"192.0.0.1", "192.0.255.254"} {
-			pkt := &Packet{Family: FamilyIPv4, Dst: ip4(ip)}
-			if got := r.Test(id, pkt, &KOpt{Dim: 1}); got != want {
-				t.Errorf("packet test %s = %d, want %d", ip, got, want)
-			}
-			if got := uadt(r, "s", AdtTest, hostElem(ip), 0); got != want {
-				t.Errorf("userspace test %s = %d, want %d", ip, got, want)
-			}
+		pkt := &Packet{Family: FamilyIPv4, Dst: ip4(ip)}
+		if got := r.Test(id, pkt, &KOpt{Dim: 1}); got != want {
+			t.Errorf("packet test %s = %d, want %d", ip, got, want)
+		}
+		if got := uadt(r, "s", AdtTest, hostElem(ip), 0); got != want {
+			t.Errorf("userspace test %s = %d, want %d", ip, got, want)
 		}
 	}
 	concurrent := &Packet{Family: FamilyIPv4, Dst: ip4("198.51.100.1"), Len: 47}
 	var during *Dump
+	var visible uint32
 	probe = func() {
-		check(0)
+		check(first, 1)
+		check(last, 0)
 		pkt := &Packet{Family: FamilyIPv4, Dst: seed.IP, Len: 83}
 		if got := r.Test(id, pkt, &KOpt{Dim: 1}); got != 1 {
 			t.Fatalf("existing member during range add = %d", got)
@@ -1237,9 +1257,11 @@ func TestHashRangePublishesAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(during.Close)
-		if _, head, ok, err := during.Next(); err != nil || !ok || head.Elements != 1 {
-			t.Errorf("dump during range add: elements=%d ok=%t err=%v, want 1", head.Elements, ok, err)
+		_, head, ok, err := during.Next()
+		if err != nil || !ok || head.Elements <= 1 || head.Elements >= 1<<16 {
+			t.Fatalf("dump during range add: elements=%d ok=%t err=%v, want a partial range", head.Elements, ok, err)
 		}
+		visible = head.Elements
 		if got := r.Add(id, concurrent, &KOpt{Dim: 1}); got != 0 {
 			t.Fatalf("concurrent packet add = %d", got)
 		}
@@ -1252,20 +1274,29 @@ func TestHashRangePublishesAtOnce(t *testing.T) {
 	if during == nil {
 		t.Fatal("range add did not yield")
 	}
-	check(1)
+	check(first, 1)
+	check(last, 1)
 	c := during.Cursor()
 	if got, ok := c.Peek(); !ok || got.IP != seed.IP || got.Packets != 1 || got.Bytes != 83 {
-		t.Fatalf("seed after publication = %+v, %t; want one 83-byte packet", got, ok)
+		t.Fatalf("seed after range add = %+v, %t; want one 83-byte packet", got, ok)
 	}
 	c.Advance()
+	for i := uint32(1); i < visible; i++ {
+		got, ok := c.Peek()
+		if !ok || got.IP.ip4()-network.IP.ip4() >= visible {
+			t.Fatalf("dump entry %d = %v, %t; want a key from the completed prefix", i, got.IP, ok)
+		}
+		c.Advance()
+	}
 	if got, ok := c.Peek(); ok {
 		t.Errorf("dump contains new member %v", got.IP)
 	}
 	calls = 0
 	probe = func() {
-		check(1)
+		check(first, 0)
+		check(last, 1)
 		if got := r.Test(id, concurrent, &KOpt{Dim: 1}); got != 1 {
-			t.Errorf("packet addition lost across publication: test = %d", got)
+			t.Errorf("packet addition lost during range update: test = %d", got)
 		}
 	}
 	if got := uadt(r, "s", AdtDel, network, 0); got != 0 {
@@ -1275,7 +1306,8 @@ func TestHashRangePublishesAtOnce(t *testing.T) {
 	if calls < 2 {
 		t.Fatal("range delete did not yield")
 	}
-	check(0)
+	check(first, 0)
+	check(last, 0)
 	if got := listAll(t, r, "s"); len(got) != 1 || got[0].IP != concurrent.Dst || got[0].Packets != 2 || got[0].Bytes != 94 {
 		t.Errorf("survivor after range delete = %+v, want the concurrent addition and both packets", got)
 	}
