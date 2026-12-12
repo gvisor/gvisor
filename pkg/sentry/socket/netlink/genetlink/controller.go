@@ -87,6 +87,17 @@ func ParseAttrs(view nlmsg.AttrsView) (map[uint16]nlmsg.BytesView, bool) {
 	return attrs, true
 }
 
+func parseFamilyName(value []byte) ([]byte, *syserr.Error) {
+	end := bytes.IndexByte(value[:min(len(value), maxNameLen)], 0)
+	if end < 0 {
+		return nil, syserr.ErrInvalidArgument
+	}
+	if len(value) > maxNameLen || (len(value) == maxNameLen && value[maxNameLen-1] != 0) {
+		return nil, syserr.ErrRange
+	}
+	return value[:end], nil
+}
+
 // ctrlGetFamily answers CTRL_CMD_GETFAMILY for one family, selected by its
 // ID or its name. From net/netlink/genetlink.c:ctrl_getfamily.
 func ctrlGetFamily(_ context.Context, req *Request, reply *Reply) *syserr.Error {
@@ -104,14 +115,11 @@ func ctrlGetFamily(_ context.Context, req *Request, reply *Reply) *syserr.Error 
 			}
 			id = value
 		case ctrlAttrFamilyName:
-			end := bytes.IndexByte(value[:min(len(value), maxNameLen)], 0)
-			if end < 0 {
-				return syserr.ErrInvalidArgument
+			var err *syserr.Error
+			name, err = parseFamilyName(value)
+			if err != nil {
+				return err
 			}
-			if len(value) > maxNameLen || (len(value) == maxNameLen && value[maxNameLen-1] != 0) {
-				return syserr.ErrRange
-			}
-			name = value[:end]
 		}
 	}
 
@@ -133,7 +141,26 @@ func ctrlGetFamily(_ context.Context, req *Request, reply *Reply) *syserr.Error 
 
 // ctrlDumpFamilies answers CTRL_CMD_GETFAMILY with NLM_F_DUMP. It sends one
 // message for each registered family.
-func ctrlDumpFamilies(context.Context, *Request) (Dumper, *syserr.Error) {
+func ctrlDumpFamilies(_ context.Context, req *Request) (Dumper, *syserr.Error) {
+	for view := req.Attrs; !view.Empty(); {
+		hdr, value, rest, ok := view.ParseFirst()
+		if !ok || hdr.Type&linux.NLA_F_NESTED != 0 {
+			return nil, syserr.ErrInvalidArgument
+		}
+		view = rest
+		switch hdr.Type & linux.NLA_TYPE_MASK {
+		case ctrlAttrFamilyID:
+			if len(value) != 2 {
+				return nil, syserr.ErrInvalidArgument
+			}
+		case ctrlAttrFamilyName:
+			if _, err := parseFamilyName(value); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, syserr.ErrInvalidArgument
+		}
+	}
 	return &familyDump{families: families()}, nil
 }
 
