@@ -43,9 +43,6 @@ func (i *kmsgInode) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Den
 	if !i.k.CanReadKernelLog(rp.Credentials()) {
 		return nil, linuxerr.EPERM
 	}
-	if vfs.MayWriteFileWithOpenFlags(opts.Flags) {
-		return nil, linuxerr.EACCES
-	}
 	fd := &kmsgFD{log: i.k.KernelLog()}
 	fd.LockFD.Init(i.Locks())
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
@@ -131,4 +128,12 @@ func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOp
 		return 0, linuxerr.ErrWouldBlock
 	}
 	return int64(n), err
+}
+
+func (*kmsgFD) Write(context.Context, usermem.IOSequence, vfs.WriteOptions) (int64, error) {
+	return 0, linuxerr.EIO
+}
+
+func (*kmsgFD) PWrite(context.Context, usermem.IOSequence, int64, vfs.WriteOptions) (int64, error) {
+	return 0, linuxerr.EIO
 }
