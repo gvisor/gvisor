@@ -1251,6 +1251,58 @@ func TestShmLimitPageWrite(t *testing.T) {
 	}
 }
 
+func TestShmLimitVectoredIOFlags(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openShmall(t, s, 123)
+	defer fd.DecRef(s.Ctx)
+
+	buf := []byte("456\n")
+	vec := usermem.BytesIOSequence(buf)
+	vec.Addrs = hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{
+		{End: 2},
+		{Start: 2, End: 4},
+	})
+	for _, tc := range []struct {
+		flags uint32
+		want  *linuxerrors.Error
+	}{
+		{linux.RWF_NOWAIT, linuxerr.EOPNOTSUPP},
+		{linux.RWF_ATOMIC, linuxerr.EOPNOTSUPP},
+		{1 << 31, linuxerr.EOPNOTSUPP},
+		{linux.RWF_APPEND | linux.RWF_NOAPPEND, linuxerr.EINVAL},
+		{linux.RWF_APPEND | linux.RWF_NOAPPEND | linux.RWF_NOWAIT, linuxerr.EINVAL},
+	} {
+		ro := vfs.ReadOptions{Flags: tc.flags}
+		wo := vfs.WriteOptions{Flags: tc.flags}
+		if n, err := fd.PRead(s.Ctx, vec, 0, ro); n != 0 || !linuxerr.Equals(tc.want, err) {
+			t.Errorf("preadv2(0, %#x) = (%d, %v), want (0, %v)", tc.flags, n, err, tc.want)
+		}
+		if n, err := fd.Read(s.Ctx, vec, ro); n != 0 || !linuxerr.Equals(tc.want, err) {
+			t.Errorf("preadv2(-1, %#x) = (%d, %v), want (0, %v)", tc.flags, n, err, tc.want)
+		}
+		if n, err := fd.PWrite(s.Ctx, vec, 0, wo); n != 0 || !linuxerr.Equals(tc.want, err) {
+			t.Errorf("pwritev2(0, %#x) = (%d, %v), want (0, %v)", tc.flags, n, err, tc.want)
+		}
+		if n, err := fd.Write(s.Ctx, vec, wo); n != 0 || !linuxerr.Equals(tc.want, err) {
+			t.Errorf("pwritev2(-1, %#x) = (%d, %v), want (0, %v)", tc.flags, n, err, tc.want)
+		}
+	}
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); pos != 0 || err != nil {
+		t.Errorf("position after rejected I/O = (%d, %v), want (0, nil)", pos, err)
+	}
+	for _, flags := range []uint32{linux.RWF_APPEND, linux.RWF_NOAPPEND, linux.RWF_SYNC | linux.RWF_HIPRI} {
+		copy(buf, "456\n")
+		if n, err := fd.PWrite(s.Ctx, vec, 0, vfs.WriteOptions{Flags: flags}); n != 4 || err != nil {
+			t.Errorf("pwritev2(0, %#x) = (%d, %v), want (4, nil)", flags, n, err)
+		}
+		clear(buf)
+		if n, err := fd.PRead(s.Ctx, vec, 0, vfs.ReadOptions{Flags: flags}); n != 4 || err != nil || string(buf) != "456\n" {
+			t.Errorf("preadv2(0, %#x) = (%d, %q, %v), want (4, 456\\n, nil)", flags, n, buf, err)
+		}
+	}
+}
+
 func TestShmLimitNumericOffsets(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
@@ -1322,6 +1374,9 @@ func TestShmLimitFDAfterNamespaceDestroyed(t *testing.T) {
 		t.Fatalf("Read before the namespace is destroyed: got (%d, %v), want (1, nil)", n, err)
 	}
 	ipcNS.DecRef(s.Ctx)
+	if n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{Flags: linux.RWF_NOWAIT}); n != 0 || !linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+		t.Errorf("NOWAIT read after retirement = (%d, %v), want (0, EOPNOTSUPP)", n, err)
+	}
 
 	if _, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
 		t.Errorf("Read of the buffered remainder: got %v, want ENOENT", err)

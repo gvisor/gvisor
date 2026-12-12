@@ -342,6 +342,14 @@ const (
 	RWF_DSYNC = 0x00000002
 	RWF_SYNC  = 0x00000004
 	RWF_VALID = RWF_HIPRI | RWF_DSYNC | RWF_SYNC
+	// RWF_NOWAIT requests nonblocking I/O.
+	RWF_NOWAIT = 0x00000008
+	// RWF_APPEND requests append mode for one write.
+	RWF_APPEND = 0x00000010
+	// RWF_NOAPPEND overrides O_APPEND for one write.
+	RWF_NOAPPEND = 0x00000020
+	// RWF_ATOMIC requests an atomic write.
+	RWF_ATOMIC = 0x00000040
 )
 
 // SizeOfStat is the size of a Stat struct.
