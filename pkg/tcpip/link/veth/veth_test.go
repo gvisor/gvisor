@@ -188,6 +188,32 @@ func TestVethBacklogBatchDrops(t *testing.T) {
 	})
 }
 
+// TestVethBacklogStats checks both NICs while the receiving side is stalled.
+func TestVethBacklogStats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _, release := newGatedVeth(t)
+		defer close(release)
+		for _, size := range []int{64, 80} {
+			if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, size))); err != nil {
+				t.Fatalf("WriteRawPacket(%d): %v", size, err)
+			}
+			synctest.Wait()
+		}
+		err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 96)))
+		if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok {
+			t.Fatalf("full backlog: %v, want ErrNoBufferSpace", err)
+		}
+
+		info := s.NICInfo()
+		if got := info[1]; got.TxPackets != 2 || got.TxBytes != 144 || got.TxDropped != 1 {
+			t.Errorf("sender TX = %d packets/%d bytes/%d drops, want 2/144/1", got.TxPackets, got.TxBytes, got.TxDropped)
+		}
+		if got := info[2]; got.RxPackets != 2 || got.RxBytes != 144 || got.RxDropped != 1 {
+			t.Errorf("peer RX = %d packets/%d bytes/%d drops, want 2/144/1", got.RxPackets, got.RxBytes, got.RxDropped)
+		}
+	})
+}
+
 func TestVethOverflows(t *testing.T) {
 	const (
 		localLinkAddr  = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x06")
