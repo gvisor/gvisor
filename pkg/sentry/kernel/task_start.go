@@ -506,26 +506,29 @@ func (ts *TaskSet) assignTIDsLocked(t *Task) error {
 		return linuxerr.EAGAIN
 	}
 	type allocatedTID struct {
-		ns  *PIDNamespace
-		tid ThreadID
+		ns   *PIDNamespace
+		last ThreadID
 	}
 	var allocatedTIDs []allocatedTID
 	var tid ThreadID
 	var err error
 	for ns := t.tg.pidns; ns != nil; ns = ns.parent {
+		last := ns.last
 		if tid, err = ns.allocateTID(); err != nil {
 			break
 		}
 		if err = ns.addTask(t, tid); err != nil {
+			ns.last = last
 			break
 		}
-		allocatedTIDs = append(allocatedTIDs, allocatedTID{ns, tid})
+		allocatedTIDs = append(allocatedTIDs, allocatedTID{ns, last})
 	}
 	if err != nil {
 		// Failure. Remove the tids we already allocated in descendant
 		// namespaces.
 		for _, a := range allocatedTIDs {
 			a.ns.deleteTask(t)
+			a.ns.last = a.last
 		}
 		return err
 	}

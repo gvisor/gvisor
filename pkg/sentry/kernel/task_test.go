@@ -158,6 +158,40 @@ func TestPIDLimitBelowAllocatorCursor(t *testing.T) {
 	}
 }
 
+func TestPIDAllocationRollback(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	parent := newPIDNamespace(ts, ts.Root, nil)
+	parent.ReserveInitTID()
+	child := newPIDNamespace(ts, parent, nil)
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: child}}
+	task := &Task{taskNode: taskNode{tg: tg}}
+
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.PIDMax.Store(ReservedPIDs + 1)
+	ts.Root.last = ReservedPIDs
+	ts.Root.tasks[ReservedPIDs] = &Task{}
+	if err := ts.assignTIDsLocked(task); err != linuxerr.EAGAIN {
+		t.Fatalf("allocate with exhausted root namespace: got %v, want EAGAIN", err)
+	}
+	for _, ns := range []*PIDNamespace{child, parent} {
+		if len(ns.tasks) != 0 || len(ns.tids) != 0 || len(ns.tgids) != 0 {
+			t.Errorf("failed allocation left task mappings in namespace %d", ns.ID())
+		}
+	}
+
+	delete(ts.Root.tasks, ReservedPIDs)
+	if err := ts.assignTIDsLocked(task); err != nil {
+		t.Fatalf("allocate after releasing root PID: %v", err)
+	}
+	if got := tg.ID(); got != initTID {
+		t.Errorf("first child PID = %d, want %d", got, initTID)
+	}
+	if got := parent.tids[task]; got != initTID+1 {
+		t.Errorf("PID in parent namespace = %d, want %d", got, initTID+1)
+	}
+}
+
 func TestHasNonExitingContainerTasks(t *testing.T) {
 	ts := newTaskSet(NewRootPIDNamespace(nil))
 	k := &Kernel{tasks: ts}
