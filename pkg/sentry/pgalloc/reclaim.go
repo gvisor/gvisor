@@ -163,11 +163,13 @@ func (f *MemoryFile) reclaimCache() {
 		} else {
 			r.Evict(nil, nil)
 		}
-		if reason == reclaimDrain && r.err != nil {
-			f.mu.Lock()
+		f.mu.Lock()
+		if reason == reclaimDrain {
 			f.reclaim.flight.drainErr = r.err
-			f.mu.Unlock()
+		} else if generation != f.reclaim.generation {
+			f.reclaim.pending |= reason
 		}
+		f.mu.Unlock()
 	}
 }
 
