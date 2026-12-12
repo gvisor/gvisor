@@ -188,6 +188,30 @@ func TestPrintGraphsRejectsExcessiveImplicitValues(t *testing.T) {
 	}
 }
 
+func TestPrintGraphsRejectsMalformedWireVarints(t *testing.T) {
+	for _, position := range []string{"object-id", "payload"} {
+		t.Run(position, func(t *testing.T) {
+			for _, last := range []byte{2, 0x80} {
+				var stream bytes.Buffer
+				w := wire.Writer{Writer: &stream}
+				if err := state.WriteHeader(&w, 1, true); err != nil {
+					t.Fatal(err)
+				}
+				if position == "payload" {
+					wire.Save(&w, wire.Uint(1))
+				}
+				wire.Save(&w, wire.Uint(0))
+				stream.Truncate(stream.Len() - 1)
+				stream.Write(bytes.Repeat([]byte{0x80}, 9))
+				stream.WriteByte(last)
+				if err := PrintGraphs(io.Discard, &stream, 1, false); err == nil {
+					t.Errorf("accepted a varint with tenth byte %#x", last)
+				}
+			}
+		})
+	}
+}
+
 func TestPrintGraphsLeavesRemainderUnread(t *testing.T) {
 	var stream bytes.Buffer
 	ww := wire.Writer{Writer: &stream}
