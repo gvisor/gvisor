@@ -225,7 +225,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		return pressure
 	}
 	s := charged[m.id]
-	pressure.used += s.Anonymous + s.Tmpfs + s.Ramdiskfs + s.UnevictablePageCache
+	pressure.used += s.Anonymous + s.Tmpfs + s.Ramdiskfs + s.Mapped + s.UnevictablePageCache
 	limit := uint64(m.maxBytes.Load())
 	if limit == math.MaxInt64 {
 		return pressure

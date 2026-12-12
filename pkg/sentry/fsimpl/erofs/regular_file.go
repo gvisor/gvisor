@@ -284,7 +284,7 @@ type imageMemmapFile struct {
 }
 
 // IncRef implements memmap.File.IncRef.
-func (mf *imageMemmapFile) IncRef(fr memmap.FileRange, memCgID uint32) {}
+func (mf *imageMemmapFile) IncRef(context.Context, memmap.FileRange) {}
 
 // DecRef implements memmap.File.DecRef.
 func (mf *imageMemmapFile) DecRef(fr memmap.FileRange) {}

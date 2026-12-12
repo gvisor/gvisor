@@ -1372,7 +1372,7 @@ func (f *MemoryFile) decAsyncLoadTempRef(fr memmap.FileRange) {
 }
 
 // IncRef implements memmap.File.IncRef.
-func (f *MemoryFile) IncRef(fr memmap.FileRange, memCgID uint32) {
+func (f *MemoryFile) IncRef(_ context.Context, fr memmap.FileRange) {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}

@@ -235,6 +235,7 @@ go_test(
     embed = [":pgalloc"],
     deps = [
         "//pkg/atomicbitops",
+        "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/memutil",

@@ -14,11 +14,21 @@
 
 package fsutil
 
-import "context"
+import (
+	"context"
+
+	"gvisor.dev/gvisor/pkg/sentry/usage"
+)
 
 // afterLoad is invoked by stateify.
 func (f *MmapCachedFile) afterLoad(context.Context) {
 	f.fd.RacyStore(-1)
+	f.refsMu.Lock()
+	defer f.refsMu.Unlock()
+	for seg := f.memAcct.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		info := seg.ValuePtr()
+		info.owner = usage.MemoryAccounting.IncMapped(seg.Range().Length(), info.owner.ID)
+	}
 }
 
 // afterLoad is invoked by stateify.
