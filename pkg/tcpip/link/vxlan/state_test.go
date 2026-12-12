@@ -77,6 +77,24 @@ func TestCreateNICPreservesVXLANAcrossRestore(t *testing.T) {
 }
 
 func TestStateRoundTripEndpointFDBAndOverlayTraffic(t *testing.T) {
+	testStateRoundTrip(t, nil)
+}
+
+func TestRestoreVXLANAfterBridgeRemoval(t *testing.T) {
+	testStateRoundTrip(t, func(s *stack.Stack) {
+		const bridgeNIC = 3
+		if err := s.CreateNIC(bridgeNIC, stack.NewBridgeEndpoint(1500)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetNICCoordinator(overlayNIC, bridgeNIC); err != nil {
+			t.Fatal(err)
+		}
+		s.SetRemoveConf(true)
+	})
+}
+
+func testStateRoundTrip(t *testing.T, beforeSave func(*stack.Stack)) {
+	t.Helper()
 	cfgA := Config{VNI: 42, Port: 4789, Learning: true}
 	cfgB := Config{
 		VNI:           42,
@@ -127,6 +145,9 @@ func TestStateRoundTripEndpointFDBAndOverlayTraffic(t *testing.T) {
 	CloseStack(a.stack)
 	a.vxlan.Close()
 
+	if beforeSave != nil {
+		beforeSave(b.stack)
+	}
 	b.stack.Pause()
 	var buf bytes.Buffer
 	saved := []any{b.stack, b.vxlan}
