@@ -619,11 +619,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 func (p *pma) setPrivatePerms(v *vma, at hostarch.AccessType) {
 	p.effectivePerms = v.effectivePerms
 	p.maxPerms = v.maxPerms
-	if v.mappable != nil || !v.private || atomic.LoadUint32(&v.hasAnonVMA) != 0 {
+	if v.mappable != nil || !v.private || atomic.LoadUintptr(&v.hasAnonVMA) != 0 {
 		return
 	}
 	if at.Write {
-		atomic.StoreUint32(&v.hasAnonVMA, 1)
+		atomic.StoreUintptr(&v.hasAnonVMA, 1)
 		return
 	}
 	p.effectivePerms.Write = false

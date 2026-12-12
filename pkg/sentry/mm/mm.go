@@ -462,7 +462,7 @@ type vma struct {
 	nameMut memmap.NameMut
 
 	// +checkatomic
-	hasAnonVMA uint32
+	hasAnonVMA uintptr
 
 	// lastFault records the last address that was paged faulted. It hints at
 	// which direction addresses in this vma are being accessed.
@@ -498,7 +498,7 @@ func (v *vma) copy() vma {
 		id:             v.id,
 		name:           v.name,
 		nameMut:        v.nameMut,
-		hasAnonVMA:     atomic.LoadUint32(&v.hasAnonVMA),
+		hasAnonVMA:     atomic.LoadUintptr(&v.hasAnonVMA),
 		lastFault:      atomic.LoadUintptr(&v.lastFault),
 	}
 }

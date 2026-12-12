@@ -759,7 +759,7 @@ func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, lengt
 		wasData := old.isPrivateDataLocked()
 		charge := realPerms.Write && old.private && !old.noReserve && !old.committed
 		populate := !old.realPerms.Write && realPerms.Write && old.private && old.mappable == nil && old.mlockMode == memmap.MLockEager
-		release := old.realPerms != realPerms && !realPerms.Write && old.committed && old.mappable == nil && atomic.LoadUint32(&old.hasAnonVMA) == 0
+		release := old.realPerms != realPerms && !realPerms.Write && old.committed && old.mappable == nil && atomic.LoadUintptr(&old.hasAnonVMA) == 0
 		if charge && !mm.policy.reserve(ctx, mm.mf, length, mm) {
 			return linuxerr.ENOMEM
 		}
