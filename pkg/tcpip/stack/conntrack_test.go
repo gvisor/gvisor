@@ -238,6 +238,48 @@ func TestConntrackEchoTimeout(t *testing.T) {
 	}
 }
 
+func TestConntrackTCPHandshakeAndClose(t *testing.T) {
+	ct := ConnTrack{clock: faketime.NewManualClock()}
+	ct.init()
+	var key ConntrackTuple
+	for _, step := range []struct {
+		reply   bool
+		seq     uint32
+		ack     uint32
+		flags   header.TCPFlags
+		state   uint8
+		timeout time.Duration
+		assured bool
+	}{
+		{false, 10, 0, header.TCPFlagSyn, 1, 120 * time.Second, false},
+		{true, 20, 11, header.TCPFlagSyn | header.TCPFlagAck, 2, 60 * time.Second, false},
+		{false, 11, 21, header.TCPFlagAck, 3, 5 * 24 * time.Hour, true},
+		{false, 11, 21, header.TCPFlagFin | header.TCPFlagAck, 4, 120 * time.Second, true},
+		{true, 21, 12, header.TCPFlagAck, 5, 60 * time.Second, true},
+		{true, 21, 12, header.TCPFlagFin | header.TCPFlagAck, 6, 30 * time.Second, true},
+		{false, 12, 22, header.TCPFlagAck, 7, 120 * time.Second, true},
+	} {
+		opts := genTCPOpts{seqNum: &step.seq, ackNum: &step.ack, flags: &step.flags}
+		if step.reply {
+			opts.srcAddr, opts.dstAddr = &key.Dst, &key.Src
+			opts.srcPort, opts.dstPort = &key.DstPort, &key.SrcPort
+		}
+		pkt := genTCPPacket(opts)
+		tuple := ct.getConnAndUpdate(pkt, true)
+		pkt.DecRef()
+		if tuple == nil || !tuple.conn.finalize() {
+			t.Fatalf("failed to confirm TCP segment %+v", step)
+		}
+		if !key.Src.IsValid() {
+			key = tupleOfID(tuple.tupleID)
+		}
+		entry, live := ct.Lookup(key)
+		if !live || entry.TCPState != step.state || entry.Timeout != step.timeout || (entry.Status&conntrackStatusAssured != 0) != step.assured {
+			t.Fatalf("after %+v: live = %t, TCP state = %d, timeout = %v, status = %#x", step, live, entry.TCPState, entry.Timeout, entry.Status)
+		}
+	}
+}
+
 func TestReap(t *testing.T) {
 	// Initialize conntrack.
 	clock := faketime.NewManualClock()
@@ -285,6 +327,7 @@ func TestReap(t *testing.T) {
 	clock.Advance(unestablishedTimeout / 2)
 	ct.reapEverything()
 	ct.checkNumTuples(t, 0)
+
 
 
 }
