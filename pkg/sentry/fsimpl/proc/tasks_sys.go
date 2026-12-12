@@ -141,11 +141,11 @@ func (d *lazySysDir) Valid(ctx context.Context, _ *kernfs.Dentry, _ string) bool
 
 // Open implements kernfs.Inode.Open.
 func (d *lazySysDir) Open(ctx context.Context, rp *vfs.ResolvingPath, kd *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	// Populate before GenericDirectoryFD reads d.OrderedChildren.
+	d.populate(ctx)
 	if d.path == "net/ipv4/conf" {
 		return d.openIPv4DevicePolicyDir(ctx, rp, kd, opts)
 	}
-	// Populate before GenericDirectoryFD reads d.OrderedChildren.
-	d.populate(ctx)
 	return d.StaticDirectory.Open(ctx, rp, kd, opts)
 }
 
