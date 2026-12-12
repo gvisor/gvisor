@@ -69,6 +69,9 @@ func TestSwapLimitAndReparent(t *testing.T) {
 			t.Errorf("after final release: parent still charged %d bytes", got)
 		}
 	}()
+	if _, err := file.WriteAt([]byte{17}, int64(fr.Start)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := file.WriteAt([]byte{42}, int64(fr.Start+page)); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +99,9 @@ func TestSwapLimitAndReparent(t *testing.T) {
 	mf.ReparentCgroupCharges(child.id, parent.id)
 	if err := mf.SwapIn(fr.Start); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := file.ReadAt(value[:], int64(fr.Start)); err != nil || value[0] != 17 {
+		t.Fatalf("reparented page changed: %v, %v", value, err)
 	}
 	if got := parent.swap.current.Load(); got != 0 || mf.SwapDelay(ctx, parent.id) != 0 {
 		t.Errorf("after page-in: parent swap %d, want no charge or delay", got)
