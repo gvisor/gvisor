@@ -1208,6 +1208,49 @@ func TestShmLimitPositionOverflow(t *testing.T) {
 	}
 }
 
+func TestShmLimitPageWrite(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openShmall(t, s, 123)
+	defer fd.DecRef(s.Ctx)
+	ns := kernel.IPCNamespaceFromContext(s.Ctx)
+	defer ns.DecRef(s.Ctx)
+
+	buf := bytes.Repeat([]byte{' '}, int(hostarch.PageSize))
+	copy(buf, "512\n")
+	buf[len(buf)-1] = 'x'
+	src := usermem.BytesIOSequence(buf)
+	if _, err := fd.Seek(s.Ctx, 1, linux.SEEK_SET); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := fd.Write(s.Ctx, src, vfs.WriteOptions{}); n != src.NumBytes() || err != nil {
+		t.Errorf("write at offset 1 = (%d, %v), want (%d, nil)", n, err, src.NumBytes())
+	}
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); pos != 1+src.NumBytes() || err != nil {
+		t.Errorf("position after ignored write = (%d, %v), want (%d, nil)", pos, err, 1+src.NumBytes())
+	}
+	fault := usermem.BytesIOSequence(buf[:len(buf)-1])
+	fault.Addrs = src.Addrs
+	for _, offset := range []int64{0, 1} {
+		if n, err := fd.PWrite(s.Ctx, fault, offset, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+			t.Errorf("fault beyond parsing window at offset %d = (%d, %v), want (0, EFAULT)", offset, n, err)
+		}
+	}
+	if got := ns.ShmRegistry().MaxPages.Load(); got != 123 {
+		t.Errorf("shmall after ignored and faulting writes = %d, want 123", got)
+	}
+	if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != src.NumBytes() || err != nil {
+		t.Errorf("write at offset 0 = (%d, %v), want (%d, nil)", n, err, src.NumBytes())
+	}
+	if got := ns.ShmRegistry().MaxPages.Load(); got != 512 {
+		t.Errorf("shmall after page write = %d, want 512", got)
+	}
+	buf[4] = '7'
+	if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != 5 || err != nil {
+		t.Errorf("page with second number = (%d, %v), want (5, nil)", n, err)
+	}
+}
+
 func TestShmLimitNumericOffsets(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

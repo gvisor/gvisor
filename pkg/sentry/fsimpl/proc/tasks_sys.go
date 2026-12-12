@@ -654,20 +654,32 @@ func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset
 	if err != nil {
 		return 0, err
 	}
-	if src.NumBytes() >= int64(hostarch.PageSize) {
-		return 0, linuxerr.EINVAL
-	}
-	if src.NumBytes() == 0 {
+	count := src.NumBytes()
+	if count == 0 {
 		return 0, nil
 	}
-	buf := make([]byte, src.NumBytes())
+	buf := make([]byte, min(count, int64(hostarch.PageSize-1)))
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
 	}
-	if offset != 0 {
-		return src.NumBytes(), nil
+	if tail := src.DropFirst(len(buf)); tail.NumBytes() != 0 {
+		if _, err := io.Copy(io.Discard, tail.Reader(ctx)); err != nil {
+			return 0, err
+		}
 	}
-	buf = bytes.TrimSpace(buf)
+	if offset != 0 {
+		return count, nil
+	}
+
+	const spaces = " \t\n\v\f\r"
+	buf = bytes.TrimLeft(buf, spaces)
+	if i := bytes.IndexAny(buf, " \t\n"); i >= 0 {
+		count -= int64(len(bytes.TrimLeft(buf[i:], spaces)))
+		buf = buf[:i]
+	}
+	if len(buf) > 20 {
+		return 0, linuxerr.EINVAL
+	}
 	base := 10
 	if len(buf) > 1 && buf[0] == '0' {
 		base = 8
@@ -681,7 +693,7 @@ func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset
 		return 0, linuxerr.EINVAL
 	}
 	limit.Store(value)
-	return src.NumBytes(), nil
+	return count, nil
 }
 
 // Epollable implements vfs.FileDescriptionImpl.Epollable.
