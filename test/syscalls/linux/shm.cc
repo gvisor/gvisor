@@ -43,6 +43,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -341,6 +342,51 @@ TEST_F(ShmRmidForcedTest, OverlapWithoutRemapReleasesAttachment) {
   const int id =
       ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
   EXPECT_THAT(Shmat(id, page, 0), PosixErrorIs(EINVAL));
+  struct shmid_ds attr;
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
+TEST_F(ShmRmidForcedTest, RoundedZeroAddressReleasesAttachment) {
+  uintptr_t floor;
+  ASSERT_TRUE(absl::SimpleAtoi(
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/vm/mmap_min_addr")),
+      &floor));
+  SKIP_IF(floor == 0);
+  AutoCapability no_rawio(CAP_SYS_RAWIO, false);
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  EXPECT_THAT(Shmat(id, reinterpret_cast<void*>(1), SHM_RND),
+              PosixErrorIs(EPERM));
+  struct shmid_ds attr;
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+TEST_F(ShmRmidForcedTest, OverlapPrecedesLowAddressCheck) {
+  uintptr_t floor;
+  ASSERT_TRUE(absl::SimpleAtoi(
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/vm/mmap_min_addr")),
+      &floor));
+  SKIP_IF(floor <= kPageSize);
+  floor = (floor + kPageSize - 1) & ~(kPageSize - 1);
+  AutoCapability no_rawio(CAP_SYS_RAWIO, false);
+  void* const page =
+      mmap(reinterpret_cast<void*>(floor), kPageSize, PROT_NONE,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  ASSERT_NE(page, MAP_FAILED) << errno;
+  Cleanup unmap([&] {
+    EXPECT_THAT(munmap(page, kPageSize), SyscallSucceeds());
+  });
+  ASSERT_EQ(page, reinterpret_cast<void*>(floor));
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const int id = ASSERT_NO_ERRNO_AND_VALUE(
+      ShmgetRaw(IPC_PRIVATE, 2 * kPageSize, 0600));
+  EXPECT_THAT(Shmat(id, reinterpret_cast<void*>(floor - kPageSize), 0),
+              PosixErrorIs(EINVAL));
   struct shmid_ds attr;
   EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
 }

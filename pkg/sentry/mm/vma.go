@@ -57,6 +57,15 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		Map32Bit:  opts.Map32Bit,
 	})
 	if err != nil {
+		if _, ok := opts.Mappable.(*shm.Shm); ok && opts.Fixed && err == linuxerr.ENOMEM {
+			ar, valid := opts.Addr.ToRange(opts.Length)
+			switch {
+			case opts.NoReplace && valid && !mm.vmas.IsEmptyRange(ar):
+				err = linuxerr.EEXIST
+			case opts.Addr < mm.p.MinUserAddress() && !auth.CredentialsFromContext(ctx).HasRootCapability(linux.CAP_SYS_RAWIO):
+				err = linuxerr.EPERM
+			}
+		}
 		// Can't force without opts.Unmap and opts.Fixed.
 		if opts.Force && opts.Unmap && opts.Fixed {
 			addr = opts.Addr
