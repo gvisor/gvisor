@@ -17,6 +17,7 @@ package kernel
 import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // AIOCallback is an function that does asynchronous I/O on behalf of a task.
@@ -47,11 +48,14 @@ func (t *Task) snapshotAIOContext() *aioContext {
 func (t *Task) QueueAIO(cb AIOCallback) {
 	ctx := t.snapshotAIOContext()
 	ctx.creds.UserNamespace.IncRef()
+	dom := vfs.LandlockDomainOf(ctx.creds)
+	dom.IncRef()
 	wg := &t.TaskSet().aioGoroutines
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer ctx.creds.UserNamespace.DecRef(ctx)
+		defer dom.DecRef(ctx)
 		cb(ctx)
 	}()
 }

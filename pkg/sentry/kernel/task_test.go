@@ -82,16 +82,79 @@ func TestTaskCPU(t *testing.T) {
 	}
 }
 
-func TestAIOKeepsUserNamespaceCharged(t *testing.T) {
-	parent := auth.NewRootCredentials(auth.NewRootUserNamespace())
-	parent.UserNamespace.SetMaxUserNamespaces(1)
+func newAIOTestTask(t *testing.T) (context.Context, *Task) {
+	t.Helper()
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	ctx := context.WithValue(context.Background(), ktime.CtxRealtimeClock, &ktime.SyntheticClock{})
-	ctx = auth.ContextWithCredentials(ctx, parent)
-	k := &Kernel{tasks: newTaskSet(NewRootPIDNamespace(parent.UserNamespace))}
+	ctx = auth.ContextWithCredentials(ctx, creds)
+	k := &Kernel{tasks: newTaskSet(NewRootPIDNamespace(creds.UserNamespace))}
 	if err := k.vfs.Init(ctx); err != nil {
 		t.Fatalf("vfs.Init: %v", err)
 	}
-	defer k.vfs.Release(ctx)
+	t.Cleanup(func() { k.vfs.Release(ctx) })
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: k.tasks.Root}}
+	task := &Task{taskNode: taskNode{tg: tg}, k: k}
+	task.creds.Store(creds)
+	return ctx, task
+}
+
+type aioTestFilesystem struct {
+	kernfs.Filesystem
+}
+
+// MountOptions implements vfs.FilesystemImpl.MountOptions.
+func (*aioTestFilesystem) MountOptions() string { return "" }
+
+func TestAIOKeepsLandlockRulesAfterTaskExit(t *testing.T) {
+	ctx, task := newAIOTestTask(t)
+	vfsObj := task.Kernel().VFS()
+	fs := &aioTestFilesystem{}
+	fs.VFSFilesystem().Init(vfsObj, nil, fs)
+	defer fs.VFSFilesystem().DecRef(ctx)
+	var root kernfs.Dentry
+	root.InitRoot(&fs.Filesystem, kernfs.NewStaticDir(ctx, task.Credentials(), 0, 0, fs.NextIno(), 0755, nil, kernfs.GenericDirectoryFDOptions{}))
+	defer root.DecRef(ctx)
+	mnt := vfsObj.NewDisconnectedMount(fs.VFSFilesystem(), root.VFSDentry(), &vfs.MountOptions{})
+	defer mnt.DecRef(ctx)
+	vd := vfs.MakeVirtualDentry(mnt, root.VFSDentry())
+
+	obj, err := fs.VFSFilesystem().LandlockObject(vd.Dentry())
+	if err != nil {
+		t.Fatalf("LandlockObject: %v", err)
+	}
+	ruleset := vfsObj.NewLandlockRuleset(linux.LANDLOCK_ACCESS_FS_READ_DIR | linux.LANDLOCK_ACCESS_FS_MAKE_REG)
+	ruleset.AddRule(ctx, obj, linux.LANDLOCK_ACCESS_FS_READ_DIR)
+	dom, err := vfs.StackLandlockDomain(nil, ruleset)
+	ruleset.Release(ctx)
+	if err != nil {
+		t.Fatalf("StackLandlockDomain: %v", err)
+	}
+	task.SetLandlockDomain(dom)
+
+	exited := make(chan struct{})
+	task.QueueAIO(func(ctx context.Context) {
+		<-exited
+		submitted := vfs.LandlockDomainOf(auth.CredentialsFromContext(ctx))
+		if err := submitted.CheckAccessFS(ctx, vd, linux.LANDLOCK_ACCESS_FS_READ_DIR, nil); err != nil {
+			t.Errorf("AIO read directory after task exit: %v", err)
+		}
+		if err := submitted.CheckAccessFS(ctx, vd, linux.LANDLOCK_ACCESS_FS_MAKE_REG, nil); err != linuxerr.EACCES {
+			t.Errorf("AIO create file after task exit: got %v, want EACCES", err)
+		}
+	})
+	task.LandlockDomain().DecRef(task)
+	close(exited)
+	task.TaskSet().aioGoroutines.Wait()
+	if vd.Dentry().LookupLandlockObject() != nil {
+		t.Error("AIO retained the Landlock rule after completion")
+	}
+}
+
+func TestAIOKeepsUserNamespaceCharged(t *testing.T) {
+	ctx, task := newAIOTestTask(t)
+	k := task.Kernel()
+	parent := task.Credentials()
+	parent.UserNamespace.SetMaxUserNamespaces(1)
 	if err := k.initNSFSMount(ctx); err != nil {
 		t.Fatalf("initNSFSMount: %v", err)
 	}
@@ -102,8 +165,6 @@ func TestAIOKeepsUserNamespaceCharged(t *testing.T) {
 		t.Fatalf("NewChildUserNamespace: %v", err)
 	}
 	child.SetInode(k.GetNamespaceInode(ctx, child))
-	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: k.tasks.Root}}
-	task := &Task{taskNode: taskNode{tg: tg}, k: k}
 	task.creds.Store(parent.ForkIntoUserNamespace(child))
 
 	release := make(chan struct{})
