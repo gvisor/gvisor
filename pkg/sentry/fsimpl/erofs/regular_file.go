@@ -26,7 +26,6 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
-	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -60,14 +59,6 @@ func checkRegularFileRead(offset int64, opts vfs.ReadOptions) error {
 	return nil
 }
 
-func (i *inode) eofBeforeCopy(offset int64, dst usermem.IO) bool {
-	if uint64(offset) < i.Size() {
-		return false
-	}
-	_, isPipe := dst.(*pipe.VFSPipeFD)
-	return !isPipe
-}
-
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	if err := checkRegularFileRead(offset, opts); err != nil {
@@ -79,7 +70,7 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 	}
 
 	i := fd.inode()
-	if i.eofBeforeCopy(offset, dst.IO) {
+	if uint64(offset) >= i.Size() {
 		return 0, io.EOF
 	}
 
@@ -136,7 +127,7 @@ func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts 
 	if dst.NumBytes() == 0 {
 		return 0, nil
 	}
-	if fd.inode().eofBeforeCopy(fd.off, dst.IO) {
+	if uint64(fd.off) >= fd.inode().Size() {
 		return 0, io.EOF
 	}
 	n, err := dst.CopyOutFrom(ctx, fd)

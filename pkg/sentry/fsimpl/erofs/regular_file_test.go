@@ -39,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -229,6 +230,38 @@ func TestSpliceAtEOFReportsPipeErrors(t *testing.T) {
 	checkSplice(linuxerr.ErrWouldBlock)
 	r.DecRef(ctx)
 	checkSplice(unix.EPIPE)
+}
+
+func TestSpliceAtEOFDoesNotGrowPipeCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{})).vfsfd
+	vd := fd.Mount().Filesystem().VirtualFilesystem().NewAnonVirtualDentry("pipe")
+	defer vd.DecRef(ctx)
+	p := pipe.NewVFSPipe(false, pipe.DefaultPipeSize)
+	r, w, err := p.ReaderWriterPair(ctx, vd.Mount(), vd.Dentry(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.DecRef(ctx)
+	defer w.DecRef(ctx)
+	checkpointSize := func() int {
+		t.Helper()
+		var buf bytes.Buffer
+		if _, err := state.Save(ctx, &buf, p.Pipe()); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Len()
+	}
+	before := checkpointSize()
+	writer := w.Impl().(*pipe.VFSPipeFD)
+	for _, off := range []int64{-1, 0} {
+		if n, err := writer.SpliceFromNonPipe(ctx, fd, off, pipe.DefaultPipeSize); n != 0 || err != io.EOF {
+			t.Fatalf("SpliceFromNonPipe at offset %d = (%d, %v), want (0, EOF)", off, n, err)
+		}
+		if after := checkpointSize(); after != before {
+			t.Errorf("empty pipe checkpoint after splice at offset %d grew from %d to %d bytes", off, before, after)
+		}
+	}
 }
 
 type readCopyIO struct {
