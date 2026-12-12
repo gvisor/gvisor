@@ -1200,7 +1200,9 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 		return err
 	}
 
-	// Skip SIGSTOP.
+	// Skip SIGSTOP. If p.attach() ran before the clone entered group-stop,
+	// the kernel coalesced both SIGSTOP signals. PTRACE_CONT then resumes
+	// the clone at its done trap.
 	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(p.tid), 0); errno != 0 {
 		return fmt.Errorf("ptrace cont failed: %w", errno)
 	}
@@ -1208,8 +1210,8 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	if err != nil {
 		return fmt.Errorf("error waiting for new clone: %w", err)
 	}
-	if sig != unix.SIGSTOP {
-		return fmt.Errorf("error waiting for new clone: expected SIGSTOP, got %v", sig)
+	if sig != unix.SIGSTOP && sig != unix.SIGTRAP {
+		return fmt.Errorf("error waiting for new clone: expected SIGSTOP or SIGTRAP, got %v", sig)
 	}
 
 	// Allocate a new stack for the BPF process.
