@@ -72,6 +72,7 @@ func layoutForTaskSize(nativeTaskSize, pageSize uintptr) addressSpaceLayout {
 		layout.mapWindow = 1 << 48
 		if taskSize == 1<<52 && pageSize == 16<<10 {
 			layout.mapWindow = 1 << 47
+			layout.maxMmapRand = (1 << 16) * page
 		} else {
 			layout.preferredTopDownBaseMin = 0xfc8000000000 + (128 << 30)
 		}

@@ -75,6 +75,26 @@ func TestARM64MmapLayout(t *testing.T) {
 	}
 }
 
+func TestARM64VA52MmapRandomization16K(t *testing.T) {
+	const (
+		pieBase = (1 << 47) / 3 * 2
+		maxRand = 1 << 30
+	)
+	a := layoutForTaskSize(1<<52, 16<<10)
+	if a.maxMmapRand != maxRand {
+		t.Errorf("mmap randomization bound = %#x, want %#x", a.maxMmapRand, maxRand)
+	}
+	// The VA52 PIE range fits below 96 TiB, but the VA48 randomization
+	// range would force a lower PIE base.
+	l, err := a.newMmapLayout(1<<16, 96<<40, limits.NewLimitSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.pieLoadAddress(l); got < pieBase || got >= pieBase+maxRand {
+		t.Errorf("PIE address = %#x, want [%#x, %#x)", got, pieBase, pieBase+maxRand)
+	}
+}
+
 func TestARM64MmapLayoutWithSmallerPlatformLimit(t *testing.T) {
 	a := layoutForTaskSize(1<<48, 16<<10)
 	const maxAddr = 1 << 36
