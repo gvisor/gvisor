@@ -444,6 +444,55 @@ func TestNumericLogSysctlPosition(t *testing.T) {
 	}
 }
 
+func TestLogSysctlPositionOverflow(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	for _, name := range []string{"printk", "dmesg_restrict", "printk_devkmsg"} {
+		t.Run(name, func(t *testing.T) {
+			fd := openLogSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			before, err := s.ReadToEnd(fd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pos, err := fd.Seek(s.Ctx, math.MaxInt64, linux.SEEK_SET); err != nil || pos != math.MaxInt64 {
+				t.Fatalf("seek to INT64_MAX = %d, %v", pos, err)
+			}
+			buf := usermem.BytesIOSequence([]byte("1"))
+			if n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("overflowing read = %d, %v, want EINVAL", n, err)
+			}
+			if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("overflowing write = %d, %v, want EINVAL", n, err)
+			}
+			if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != math.MaxInt64 {
+				t.Fatalf("position after overflow = %d, %v, want INT64_MAX", pos, err)
+			}
+			if n, err := fd.Read(s.Ctx, buf.TakeFirst(0), vfs.ReadOptions{}); n != 0 || err != nil {
+				t.Errorf("zero-length read = %d, %v, want 0, nil", n, err)
+			}
+			faulting := usermem.IOSequence{
+				IO:    &usermem.BytesIO{},
+				Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{End: 2}),
+			}
+			if n, err := fd.PWrite(s.Ctx, faulting, math.MaxInt64-1, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("overflowing pwrite = %d, %v, want EINVAL before EFAULT", n, err)
+			}
+			if name != "printk_devkmsg" {
+				if n, err := fd.PWrite(s.Ctx, buf, math.MaxInt64-1, vfs.WriteOptions{}); n != 1 || err != nil {
+					t.Errorf("write ending at INT64_MAX = %d, %v, want 1, nil", n, err)
+				}
+			}
+			if _, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != before {
+				t.Errorf("setting after overflow = %q, %v, want %q", got, err, before)
+			}
+		})
+	}
+}
+
 func TestPrintkIgnoresFileSizeLimit(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
@@ -493,7 +542,7 @@ func TestLogSysctlTransferLimit(t *testing.T) {
 			if n, err := fd.Write(s.Ctx, faulting, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
 				t.Errorf("oversized write = %d, %v, want ENOMEM", n, err)
 			}
-			for _, offset := range []int64{0, 100} {
+			for _, offset := range []int64{0, 100, math.MaxInt64} {
 				if n, err := fd.PRead(s.Ctx, faulting, offset, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
 					t.Errorf("oversized pread at %d = %d, %v, want ENOMEM", offset, n, err)
 				}
