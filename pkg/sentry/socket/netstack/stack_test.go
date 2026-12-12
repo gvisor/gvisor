@@ -117,8 +117,9 @@ func TestVethCountsEthernetFrame(t *testing.T) {
 		if got := nics[2]; got.RxPackets != 3 || got.RxBytes != 3*frameSize {
 			t.Errorf("veth RX = %d packets/%d bytes, want 3/%d", got.RxPackets, got.RxBytes, 3*frameSize)
 		}
-		if got := nics[3]; got.RxPackets != 1 || got.RxBytes != frameSize {
-			t.Errorf("bridge RX = %d packets/%d bytes, want 1/%d", got.RxPackets, got.RxBytes, frameSize)
+		const payloadSize = frameSize - header.EthernetMinimumSize
+		if got := nics[3]; got.RxPackets != 1 || got.RxBytes != payloadSize {
+			t.Errorf("bridge RX = %d packets/%d bytes, want 1/%d", got.RxPackets, got.RxBytes, payloadSize)
 		}
 		if got := nics[4]; got.TxPackets != 1 || got.TxBytes != frameSize || out.NumQueued() != 1 {
 			t.Errorf("forwarded = %d packets/%d bytes, queued = %d, want 1/%d, queued = 1", got.TxPackets, got.TxBytes, out.NumQueued(), frameSize)
