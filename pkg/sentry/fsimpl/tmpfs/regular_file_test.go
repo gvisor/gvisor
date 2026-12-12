@@ -330,7 +330,7 @@ func TestPReadChargesOnlyCopiedSysVPages(t *testing.T) {
 
 // TestCopyOutFromLeavesUnreadSharedPagesUncommitted covers EOF and short reads.
 func TestCopyOutFromLeavesUnreadSharedPagesUncommitted(t *testing.T) {
-	const length = 2 * uint64(hostarch.PageSize)
+	length := 2 * uint64(hostarch.PageSize)
 	t.Run("SysV", func(t *testing.T) {
 		ctx := contexttest.Context(t).(*contexttest.TestContext)
 		policy := mm.NewVMPolicy()
