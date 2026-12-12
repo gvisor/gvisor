@@ -291,6 +291,49 @@ func TestSpecEnvironPermissions(t *testing.T) {
 	}
 }
 
+func openLogSysctl(t *testing.T, s *testutil.System, name string) *vfs.FileDescription {
+	t.Helper()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/sys/kernel/"+name), &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatalf("open %s: %v", name, err)
+	}
+	return fd
+}
+
+func TestNumericLogSysctlPosition(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	for _, name := range []string{"printk", "dmesg_restrict"} {
+		t.Run(name, func(t *testing.T) {
+			fd := openLogSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			for _, input := range []string{"1\n", "0\n"} {
+				n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte(input)), vfs.WriteOptions{})
+				if err != nil || n != int64(len(input)) {
+					t.Fatalf("write %q = %d, %v", input, n, err)
+				}
+			}
+			if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != 4 {
+				t.Errorf("position after writes = %d, %v, want 4", pos, err)
+			}
+			if _, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil {
+				t.Fatal(err)
+			}
+			var b [1]byte
+			buf := usermem.BytesIOSequence(b[:])
+			if n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); err != nil || n != 1 || b[0] != '1' {
+				t.Fatalf("first read = %d, %v, data: %q, want 1", n, err, b)
+			}
+			if n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+				t.Errorf("second read = %d, %v, want EOF", n, err)
+			}
+			if n, err := fd.PRead(s.Ctx, buf, 1, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+				t.Errorf("pread at 1 = %d, %v, want EOF", n, err)
+			}
+		})
+	}
+}
+
 func TestProcKmsgConsumesSyslog(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
