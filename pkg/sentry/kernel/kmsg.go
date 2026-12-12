@@ -15,6 +15,7 @@
 package kernel
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 	"time"
@@ -59,7 +60,42 @@ func (l *KernelLog) DevkmsgMode() DevkmsgMode {
 
 // SetDevkmsgMode updates kernel.printk_devkmsg.
 func (l *KernelLog) SetDevkmsgMode(mode DevkmsgMode) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.devkmsgText = mode.String()
 	l.devkmsgMode.Store(int32(mode))
+}
+
+func (l *KernelLog) DevkmsgSetting() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.devkmsgText
+}
+
+func (l *KernelLog) WriteDevkmsgSetting(data []byte, offset int64) (int64, error) {
+	if offset < 0 {
+		return offset, linuxerr.EINVAL
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	text, next := l.devkmsgText, offset
+	if offset <= int64(len(text)) {
+		next += int64(len(data))
+		part := data[:min(len(data), len("ratelimit")-int(offset))]
+		if end := bytes.IndexAny(part, "\x00\n"); end >= 0 {
+			part = part[:end]
+		}
+		text = text[:offset] + string(part)
+	}
+	for _, mode := range [...]DevkmsgMode{DevkmsgOn, DevkmsgOff, DevkmsgRatelimit} {
+		prefix := mode.String()
+		if len(data) == len(prefix)+1 && strings.HasPrefix(text, prefix) {
+			l.devkmsgText = text
+			l.devkmsgMode.Store(int32(mode))
+			return next, nil
+		}
+	}
+	return offset, linuxerr.EINVAL
 }
 
 // AppendKmsg appends a record in /dev/kmsg format (priority,seq,usec,-;text).

@@ -121,9 +121,7 @@ func (fd *logSysctlFD) PRead(ctx context.Context, dst usermem.IOSequence, offset
 func (fd *logSysctlFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	n, err := fd.PWrite(ctx, src, fd.off, opts)
-	fd.off += n
-	return n, err
+	return fd.write(ctx, src, &fd.off, opts)
 }
 
 func (f *logSysctl) Generate(_ context.Context, buf *bytes.Buffer) error {
@@ -136,7 +134,7 @@ func (f *logSysctl) Generate(_ context.Context, buf *bytes.Buffer) error {
 			buf.WriteString("0\n")
 		}
 	case logPrintkDevkmsg:
-		buf.WriteString(log.DevkmsgMode().String())
+		buf.WriteString(log.DevkmsgSetting())
 		buf.WriteByte('\n')
 	case logPrintk:
 		levels := log.PrintkLevels()
@@ -146,6 +144,10 @@ func (f *logSysctl) Generate(_ context.Context, buf *bytes.Buffer) error {
 }
 
 func (fd *logSysctlFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
+	return fd.write(ctx, src, &offset, opts)
+}
+
+func (fd *logSysctlFD) write(ctx context.Context, src usermem.IOSequence, offset *int64, opts vfs.WriteOptions) (int64, error) {
 	if opts.Flags&^(linux.RWF_HIPRI|linux.RWF_DSYNC|linux.RWF_SYNC) != 0 {
 		return 0, linuxerr.EOPNOTSUPP
 	}
@@ -169,32 +171,17 @@ func (fd *logSysctlFD) PWrite(ctx context.Context, src usermem.IOSequence, offse
 	if f.setting == logDmesgRestrict && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, f.kernel.RootUserNamespace()) {
 		return 0, linuxerr.EPERM
 	}
-	if offset != 0 {
-		if f.setting != logPrintkDevkmsg {
-			return src.NumBytes(), nil
-		}
-		return 0, linuxerr.EINVAL
-	}
-	if len(data) == 0 {
-		if f.setting == logPrintkDevkmsg {
-			return 0, linuxerr.EINVAL
-		}
-		return 0, nil
-	}
 	log := f.kernel.KernelLog()
 	if f.setting == logPrintkDevkmsg {
-		var mode kernel.DevkmsgMode
-		switch string(data[:len(data)-1]) {
-		case "off":
-			mode = kernel.DevkmsgOff
-		case "on":
-			mode = kernel.DevkmsgOn
-		case "ratelimit":
-			mode = kernel.DevkmsgRatelimit
-		default:
-			return 0, linuxerr.EINVAL
+		next, err := log.WriteDevkmsgSetting(data, *offset)
+		if err != nil {
+			return 0, err
 		}
-		log.SetDevkmsgMode(mode)
+		*offset = next
+		return src.NumBytes(), nil
+	}
+	if *offset != 0 || len(data) == 0 {
+		*offset += src.NumBytes()
 		return src.NumBytes(), nil
 	}
 
@@ -222,7 +209,8 @@ func (fd *logSysctlFD) PWrite(ctx context.Context, src usermem.IOSequence, offse
 		}
 		log.SetPrintkLevel(i, v)
 	}
-	return src.NumBytes() - int64(len(data)), nil
+	*offset = src.NumBytes() - int64(len(data))
+	return *offset, nil
 }
 
 func parseLogInt(field []byte) (int32, error) {

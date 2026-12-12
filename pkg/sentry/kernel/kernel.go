@@ -609,6 +609,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.dumpGoroutinesSignal = args.DumpGoroutinesSignal
 	k.timekeeper = args.Timekeeper
 	k.kernelLog.clock = args.Timekeeper
+	k.kernelLog.SetDevkmsgMode(DevkmsgRatelimit)
 	k.kernelLog.SetPrintkLevels([]int32{7, 4, 1, 7})
 	k.kernelLog.Printk(LogInfo, "Starting gVisor...")
 	k.tasks = newTaskSet(args.RootPIDNamespace)

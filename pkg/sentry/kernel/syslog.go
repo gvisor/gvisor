@@ -77,6 +77,8 @@ type KernelLog struct {
 	// +checklocks:mu
 	syslogPartial int
 	// +checklocks:mu
+	devkmsgText string
+	// +checklocks:mu
 	levels [4]int32
 	// +checklocks:mu
 	savedConsole int32

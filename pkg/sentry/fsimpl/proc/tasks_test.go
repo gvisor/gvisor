@@ -358,6 +358,58 @@ func TestPrintkDevkmsgRequiresTrailingByte(t *testing.T) {
 	}
 }
 
+func TestPrintkDevkmsgStringWrites(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "printk_devkmsg")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	check := func(want string, mode kernel.DevkmsgMode) {
+		t.Helper()
+		reader := openLogSysctl(t, s, "printk_devkmsg")
+		defer reader.DecRef(s.Ctx)
+		got, err := s.ReadToEnd(reader)
+		if err != nil || got != want+"\n" || log.DevkmsgMode() != mode {
+			t.Fatalf("readback = %q, %v, mode %v, want %q and %v", got, err, log.DevkmsgMode(), want+"\n", mode)
+		}
+		if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); pos != 4 || err != nil {
+			t.Fatalf("position = %d, %v, want 4", pos, err)
+		}
+	}
+	if n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("offX")), vfs.WriteOptions{}); n != 4 || err != nil {
+		t.Fatalf("write offX = %d, %v, want 4, nil", n, err)
+	}
+	check("offX", kernel.DevkmsgOff)
+	for _, input := range []string{"", "on\nx", "bogus"} {
+		if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte(input)), 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Fatalf("pwrite %q = %d, %v, want EINVAL", input, n, err)
+		}
+		check("offX", kernel.DevkmsgOff)
+	}
+	for _, tc := range []struct {
+		input  string
+		offset int64
+		want   string
+		mode   kernel.DevkmsgMode
+	}{
+		{"off\n", 0, "off", kernel.DevkmsgOff},
+		{"n\nx", 1, "on", kernel.DevkmsgOn},
+		{"Y\x00x", 2, "onY", kernel.DevkmsgOn},
+		{"ratelimitX", 0, "ratelimit", kernel.DevkmsgRatelimit},
+		{"on\n", 0, "on", kernel.DevkmsgOn},
+	} {
+		n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte(tc.input)), tc.offset, vfs.WriteOptions{})
+		if n != int64(len(tc.input)) || err != nil {
+			t.Fatalf("pwrite %q at %d = %d, %v", tc.input, tc.offset, n, err)
+		}
+		check(tc.want, tc.mode)
+	}
+	if n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("off")), vfs.WriteOptions{}); n != 3 || err != nil {
+		t.Fatalf("write past end = %d, %v, want 3, nil", n, err)
+	}
+	check("on", kernel.DevkmsgOn)
+}
+
 func TestNumericLogSysctlPosition(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
