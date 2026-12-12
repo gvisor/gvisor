@@ -68,6 +68,9 @@ type ContainerNamespaces struct {
 	MountNamespace  *vfs.MountNamespace
 	PIDNamespace    *kernel.PIDNamespace
 	CgroupNamespace *kernel.CgroupNamespace
+	// InitialCgroupV2, if non-nil, overrides CgroupNamespace.Root() as the
+	// initial cgroup v2 node for the container's init process.
+	InitialCgroupV2 kernel.Cgroup2
 }
 
 // containerState is the state of the container.
@@ -277,6 +280,7 @@ func (l *Lifecycle) StartContainer(args *StartContainerArgs, _ *uint32) error {
 		IPCNamespace:         l.Kernel.RootIPCNamespace(),
 		PIDNamespace:         contNS.PIDNamespace,
 		CgroupNamespace:      contNS.CgroupNamespace,
+		InitialCgroupV2:      contNS.InitialCgroupV2,
 		ContainerID:          args.ContainerID,
 	}
 
@@ -537,6 +541,39 @@ func (l *Lifecycle) IsContainerRunning(args *ContainerArgs, isRunning *bool) err
 	}
 
 	*isRunning = true
+	return nil
+}
+
+// GetContainerInitRootPID returns the PID of the container's init process in
+// the sandbox's root PID namespace. If ContainerID is empty, the global init
+// process is used.
+//
+// +checklocksexclude:l.mu
+func (l *Lifecycle) GetContainerInitRootPID(args *ContainerArgs, pid *int32) error {
+	var tg *kernel.ThreadGroup
+	if args.ContainerID != "" {
+		l.mu.RLock()
+		if c, ok := l.containerMap[args.ContainerID]; ok {
+			if c.state == stateStopped {
+				l.mu.RUnlock()
+				return fmt.Errorf("container %q init process has exited", args.ContainerID)
+			}
+			tg = c.tg
+		}
+		l.mu.RUnlock()
+	}
+	if tg == nil {
+		leader, err := findContainerInitProcess(l.Kernel, args.ContainerID)
+		if err != nil {
+			return err
+		}
+		tg = leader.ThreadGroup()
+	}
+	rootPID := l.Kernel.RootPIDNamespace().IDOfThreadGroup(tg)
+	if rootPID == 0 {
+		return fmt.Errorf("container %q init process has exited", args.ContainerID)
+	}
+	*pid = int32(rootPID)
 	return nil
 }
 

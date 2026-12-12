@@ -107,8 +107,8 @@ type TaskConfig struct {
 	InitialCgroups map[Cgroup]struct{}
 
 	// InitialCgroupV2 is the cgroup2 node the new task starts in. Only
-	// consulted when the task is created from a non-task context (i.e.
-	// CreateProcess); if nil, the root cgroup is used.
+	// valid when the task is created from a non-task context (i.e.
+	// CreateProcess); if nil, CgroupNamespace.Root() is used.
 	InitialCgroupV2 Cgroup2
 
 	// UserCounters is user resource counters.
@@ -207,8 +207,16 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		t                  *Task
 		cg                 Cgroup
 		charged, committed bool
+		// If we acquire the cgroup2 tree read lock below, unlock it on error
+		// paths (after cu.Clean() releases signalHandlers.mu and rolls back
+		// CanEnter, and before v1 cg.DecRef). On the happy path we unlock
+		// immediately after commitCgroupV2 and clear lockedCgroup2FS.
+		lockedCgroup2FS Cgroup2FS
 	)
 	defer func() {
+		if lockedCgroup2FS != nil {
+			lockedCgroup2FS.RUnlockTree()
+		}
 		if !charged {
 			return
 		}
@@ -221,6 +229,10 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		// TaskSet.mu critical sections.
 		cg.DecRef(ctx)
 	}()
+
+	if (cfg.cloneIntoCgroup && srcT == nil) || (srcT != nil && cfg.InitialCgroupV2 != nil) {
+		return nil, linuxerr.EINVAL
+	}
 
 	var cu cleanup.Cleanup
 	defer cu.Clean()
@@ -239,19 +251,35 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		// only lock this after we have extracted the destination cgroup to
 		// respect the prevailing lock order between the kernfs's filesystem
 		// mutex and the cgroup2 tree mutex.
-		srcT.k.Cgroup2FS().RLockTree()
-		cu.Add(func() {
-			// Note how the unlock is not deferred but added to cu.
-			// This means in the happy path, when cu is Release'd, we
-			// must unlock further down in this function, just after
-			// committing the entry of the new task into the cgroup.
-			srcT.k.Cgroup2FS().RUnlockTree()
-		})
+		fs := srcT.k.Cgroup2FS()
+		fs.RLockTree()
+		lockedCgroup2FS = fs
 		if err := c.CanCloneInto(ctx, srcT.Credentials(), srcCgroupNS); err != nil {
 			return nil, err
 		}
 		cgroup2 = c
-		cachedKillSeq = cgroup2.KillSeq()
+	} else if srcT == nil {
+		// Non-task creation determines the destination cgroup from cfg
+		// rather than inheriting from a parent task under ts.mu. For
+		// non-root destinations, hold the cgroup2 tree read lock through
+		// task enrollment so the destination cannot be removed or enable
+		// subtree controllers between eligibility validation and
+		// commitCgroupV2.
+		fs := cfg.Kernel.Cgroup2FS()
+		if cfg.InitialCgroupV2 != nil {
+			cgroup2 = cfg.InitialCgroupV2
+		} else if cfg.CgroupNamespace != nil {
+			cgroup2 = cfg.CgroupNamespace.Root()
+		} else {
+			cgroup2 = fs.RootCgroup()
+		}
+		if cgroup2 != fs.RootCgroup() {
+			fs.RLockTree()
+			lockedCgroup2FS = fs
+			if err := fs.CanAcceptTaskLocked(cgroup2); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	t = &Task{
@@ -351,19 +379,8 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// write that might migrate the parent to a different cgroup. Note that
 	// task migration locks the taskset mutex for reading, and hence is mutually
 	// excluded from clone here.
-	if !cfg.cloneIntoCgroup {
-		if srcT != nil {
-			cgroup2 = srcT.Cgroup2()
-		} else if cfg.InitialCgroupV2 != nil {
-			// Container start or exec into an existing container.
-			cgroup2 = cfg.InitialCgroupV2
-		} else if cfg.CgroupNamespace != nil {
-			// Container start with dedicated cgroup namespace.
-			cgroup2 = cfg.CgroupNamespace.Root()
-		} else {
-			// Direct exec into the sandbox.
-			cgroup2 = cfg.Kernel.Cgroup2FS().RootCgroup()
-		}
+	if !cfg.cloneIntoCgroup && srcT != nil {
+		cgroup2 = srcT.Cgroup2()
 		t.cgroup2 = cgroup2 // +checklocksignore: task not visible to anything yet
 
 		// This new task should not escape from a racing cgroup.kill.
@@ -374,7 +391,6 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		// to have been killed() below.
 		cachedKillSeq = cgroup2.KillSeq()
 	}
-
 	// Reject task creation if the calling task already has SIGKILL pending.
 	// Together with ts.mu serialization against SendContainerSignal and
 	// cgroup.kill's KillSeq check above, this ensures racing forks cannot
@@ -483,15 +499,20 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		// order reasons.
 		commitCgroupV2()
 	}
-	if cfg.cloneIntoCgroup {
-		// Unlock the cgroup v2 tree mutex now that the task is in the desired cgroup.
-		t.k.Cgroup2FS().RUnlockTree()
-	}
-	// We raced with a cgroup.kill write.
-	// Kills occurring after this check will find t in the cgroup's task
-	// list and will kill the task naturally.
-	if t.Cgroup2().KillSeq() != cachedKillSeq {
-		t.SendSignalFrom(srcT, SignalInfoPriv(linux.SIGKILL))
+	if lockedCgroup2FS != nil {
+		// Unlock the cgroup v2 tree mutex now that the task is in the desired
+		// cgroup. Holding treeMu across commitCgroupV2 serializes against
+		// cgroup.kill (which takes treeMu exclusively), so no post-commit
+		// KillSeq check is needed.
+		lockedCgroup2FS.RUnlockTree()
+		lockedCgroup2FS = nil
+	} else if srcT != nil {
+		// We raced with a cgroup.kill write.
+		// Kills occurring after this check will find t in the cgroup's task
+		// list and will kill the task naturally.
+		if cgroup2.KillSeq() != cachedKillSeq {
+			t.SendSignalFrom(srcT, SignalInfoPriv(linux.SIGKILL))
+		}
 	}
 
 	return t, nil
