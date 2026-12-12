@@ -504,6 +504,46 @@ func TestIOAfterUnmap(t *testing.T) {
 	}
 }
 
+func TestMProtectDoesNotSplitUnrelatedPMA(t *testing.T) {
+	ctx := contexttest.Context(t)
+	t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, make([]byte, 3*pageSizeInt), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.Decommit(addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	// The PMA for the last two pages straddles a VMA boundary.
+	if err := mm.SetDontFork(ctx, addr+2*pageSizeAddr, pageSize, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	want := hostarch.AddrRange{Start: addr + pageSizeAddr, End: addr + 3*pageSizeAddr}
+	pseg := mm.pmas.FindSegment(want.Start)
+	if !pseg.Ok() {
+		t.Fatalf("no PMA at %#x", want.Start)
+	}
+	if got := pseg.Range(); got != want {
+		t.Errorf("PMA after mprotect on the first page = %v, want %v", got, want)
+	}
+}
+
 // TestIOAfterMProtect tests IO interaction with mprotect permissions.
 func TestIOAfterMProtect(t *testing.T) {
 	ctx := contexttest.Context(t)
