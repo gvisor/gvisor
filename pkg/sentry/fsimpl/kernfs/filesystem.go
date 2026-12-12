@@ -488,10 +488,17 @@ func (fs *Filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds
 	if err != nil {
 		return err
 	}
+	mode := d.inode.Mode()
+	if err := vfs.CheckMountAccess(rp, ats&vfs.MayExec, mode); err != nil {
+		return err
+	}
+	if err := fs.VFSFilesystem().CheckSuperblockAccess(ats, mode); err != nil {
+		return err
+	}
 	if err := d.inode.CheckPermissions(ctx, creds, ats); err != nil {
 		return err
 	}
-	return vfs.CheckMountAccess(rp, ats, d.inode.Mode())
+	return vfs.CheckMountAccess(rp, ats&vfs.MayWrite, mode)
 }
 
 // GetDentryAt implements vfs.FilesystemImpl.GetDentryAt.
@@ -627,6 +634,67 @@ func (fs *Filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	child.Init(fs, childI)
 	parent.inode.Watches().Notify(ctx, pc, linux.IN_CREATE|linux.IN_ISDIR, 0, vfs.InodeEvent, false /* unlinked */)
 	parent.insertChildLocked(pc, &child)
+	return nil
+}
+
+// CreateRegularFileInDirectory creates a regular file on behalf of an operation other than open or mknod.
+//
+// parentVD must be a referenced directory in fs, and leaf must be one
+// nonempty relative path component, possibly with a trailing slash. The
+// create function runs under the filesystem and parent directory mutation
+// locks and must insert the inode in the parent's inode storage before
+// returning its reference.
+func (fs *Filesystem) CreateRegularFileInDirectory(ctx context.Context, creds *auth.Credentials, parentVD vfs.VirtualDentry, leaf fspath.Path, create func() (Inode, error)) error {
+	parent := parentVD.Dentry().Impl().(*Dentry)
+	name := leaf.Begin.String()
+	var deferred vfs.DeferredDecRefs
+	defer deferred.Release(ctx)
+	fs.mu.Lock()
+	defer fs.processDeferredDecRefs(ctx)
+	defer fs.mu.Unlock()
+	if parentVD.Dentry().IsDead() {
+		return linuxerr.ENOENT
+	}
+	if err := parent.inode.CheckPermissions(ctx, creds, vfs.MayExec); err != nil {
+		return err
+	}
+	if name == "." || name == ".." {
+		return linuxerr.EEXIST
+	}
+	if len(name) > linux.NAME_MAX {
+		return linuxerr.ENAMETOOLONG
+	}
+	// Failed mount writes must not mask final lookup errors, so look up
+	// the name before acquiring a mount write.
+	if _, err := fs.revalidateChildLocked(ctx, fs.vfsfs.VirtualFilesystem(), parent, name); err == nil {
+		return linuxerr.EEXIST
+	} else if !linuxerr.Equals(linuxerr.ENOENT, err) {
+		return err
+	}
+	if leaf.Dir {
+		return linuxerr.ENOENT
+	}
+	mnt := parentVD.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	if err := vfs.LandlockDomainOf(creds).CheckAccessFS(ctx, parentVD, linux.LANDLOCK_ACCESS_FS_MAKE_REG, &deferred); err != nil {
+		return err
+	}
+	if err := parent.inode.CheckPermissions(ctx, creds, vfs.MayWrite|vfs.MayExec); err != nil {
+		return err
+	}
+	parent.dirMu.Lock()
+	defer parent.dirMu.Unlock()
+	childI, err := create()
+	if err != nil {
+		return err
+	}
+	var child Dentry
+	child.Init(fs, childI)
+	parent.inode.Watches().Notify(ctx, name, linux.IN_CREATE, 0, vfs.InodeEvent, false /* unlinked */)
+	parent.insertChildLocked(name, &child)
 	return nil
 }
 
@@ -894,6 +962,14 @@ func (fs *Filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (st
 	return d.inode.Readlink(ctx, rp.Mount())
 }
 
+// inodeRenameReplacer opts into an existing-destination rename. The caller
+// serializes mutations and checks that the destination differs, is type
+// compatible, and is empty if it is a directory. The implementation
+// updates the namespace and corresponding inode link counts.
+type inodeRenameReplacer interface {
+	RenameReplace(ctx context.Context, oldName, newName string, child, dstDir, replaced Inode) error
+}
+
 // RenameAt implements vfs.FilesystemImpl.RenameAt.
 func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldParentVD vfs.VirtualDentry, oldName string, opts vfs.RenameOptions) error {
 	fs.mu.Lock()
@@ -920,8 +996,11 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 	defer mnt.EndWrite()
-	oldParentDir := oldParentVD.Dentry().Impl().(*Dentry).Inode()
-	if fs.NoNegativeDentries {
+	srcDirVFSD := oldParentVD.Dentry()
+	srcDir := srcDirVFSD.Impl().(*Dentry)
+	replacer, canReplace := srcDir.inode.(inodeRenameReplacer)
+	oldParentDir := srcDir.inode
+	if fs.NoNegativeDentries || canReplace {
 		// As in Linux's do_renameat2, look up both names before checking
 		// whether either directory can be modified.
 		// checkCreateOrFindExistingLocked will check search permission on
@@ -938,8 +1017,6 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 	}
 
-	srcDirVFSD := oldParentVD.Dentry()
-	srcDir := srcDirVFSD.Impl().(*Dentry)
 	src, err := fs.revalidateChildLocked(ctx, rp.VirtualFilesystem(), srcDir, oldName)
 	if err != nil {
 		return err
@@ -1016,18 +1093,19 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err := rp.CheckLandlockRename(ctx, srcDirVFSD, dstDir.VFSDentry(), landlockFileType(src.inode), dstType, opts.Flags); err != nil {
 		return err
 	}
+	sameInode := dst != nil && src.inode == dst.inode
+	if canReplace && sameInode {
+		return nil
+	}
 	if opts.Flags&(linux.RENAME_EXCHANGE|linux.RENAME_WHITEOUT) != 0 {
 		// Only RENAME_NOREPLACE is supported.
 		return linuxerr.EINVAL
 	}
+	if fs.NoNegativeDentries && sameInode {
+		return nil
+	}
 
 	if fs.NoNegativeDentries {
-		// checkCreateOrFindExistingLocked found dst, since it returns the
-		// existing dentry or the lookup's error. vfs_rename succeeds for the
-		// same inode before may_delete.
-		if src.inode == dst.inode {
-			return nil
-		}
 		if err := checkDeletableLocked(src); err != nil {
 			return err
 		}
@@ -1036,7 +1114,7 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 	if dst != nil {
-		if fs.NoNegativeDentries {
+		if fs.NoNegativeDentries || canReplace {
 			if err := dstDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
 				return err
 			}
@@ -1049,6 +1127,16 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			auth.KGID(dst.inode.GID()),
 		); err != nil {
 			return err
+		}
+	}
+	if dst != nil && canReplace {
+		switch {
+		case src.isDir() && !dst.isDir():
+			return linuxerr.ENOTDIR
+		case !src.isDir() && dst.isDir():
+			return linuxerr.EISDIR
+		case dst.isDir() && dst.inode.HasChildren():
+			return linuxerr.ENOTEMPTY
 		}
 	}
 
@@ -1079,7 +1167,11 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err != nil {
 		return err
 	}
-	err = srcDir.inode.Rename(ctx, oldName, newName, src.inode, dstDir.inode)
+	if dst != nil && canReplace {
+		err = replacer.RenameReplace(ctx, oldName, newName, src.inode, dstDir.inode, dst.inode)
+	} else {
+		err = srcDir.inode.Rename(ctx, oldName, newName, src.inode, dstDir.inode)
+	}
 	if err != nil {
 		virtfs.AbortRenameDentry(&handle, srcVFSD, dstVFSD)
 		return err
@@ -1103,7 +1195,11 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		replaceVFSD = replaced.VFSDentry()
 		replaced.setDeleted()
 	}
-	vfs.InotifyRename(ctx, src.inode.Watches(), srcDir.inode.Watches(), dstDir.inode.Watches(), oldName, newName, src.isDir())
+	vfs.InotifyRename(ctx, nil, srcDir.inode.Watches(), dstDir.inode.Watches(), oldName, newName, src.isDir())
+	if replaced != nil && canReplace {
+		replaced.inode.Watches().Notify(ctx, "", linux.IN_ATTRIB, 0, vfs.InodeEvent, false /* unlinked */)
+	}
+	src.inode.Watches().Notify(ctx, "", linux.IN_MOVE_SELF, 0, vfs.InodeEvent, false /* unlinked */)
 	for _, rc := range virtfs.CommitRenameReplaceDentry(ctx, &handle, srcVFSD, replaceVFSD) { // +checklocksforce: to may be nil, that's okay.
 		fs.deferDecRef(rc)
 	}
@@ -1182,6 +1278,16 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.
 func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
+	return fs.setStatAt(ctx, rp, opts, false)
+}
+
+// SetStatAtWithMountWrite is like SetStatAt, but acquires a mount write
+// after exact resolution and before applying the stat change.
+func (fs *Filesystem) SetStatAtWithMountWrite(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
+	return fs.setStatAt(ctx, rp, opts, true)
+}
+
+func (fs *Filesystem) setStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions, requireMountWrite bool) error {
 	fs.mu.RLock()
 	defer fs.processDeferredDecRefs(ctx)
 	d, err := fs.walkExistingLocked(ctx, rp)
@@ -1192,6 +1298,14 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 	if opts.Stat.Mask == 0 {
 		fs.mu.RUnlock()
 		return nil
+	}
+	if requireMountWrite {
+		mnt := rp.Mount()
+		if err := mnt.CheckBeginWrite(); err != nil {
+			fs.mu.RUnlock()
+			return err
+		}
+		defer mnt.EndWrite()
 	}
 	err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
 	fs.mu.RUnlock()

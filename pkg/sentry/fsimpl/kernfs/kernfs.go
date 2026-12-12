@@ -203,6 +203,7 @@ func (fs *Filesystem) processDeferredDecRefs(ctx context.Context) {
 		// when DecRef is called.
 		defer d.DecRef(ctx)
 	}
+	clear(fs.deferredDecRefs)
 	fs.deferredDecRefs = fs.deferredDecRefs[:0] // Keep slice memory for reuse.
 	fs.deferredDecRefsMu.Unlock()
 }
@@ -433,7 +434,9 @@ func (d *Dentry) cacheLocked(ctx context.Context) {
 			d.cached = false
 		}
 		if d.isDeleted() {
-			d.inode.Watches().HandleDeletion(ctx)
+			if inode, ok := d.inode.(inodeLinkCountedWatches); !ok || inode.Links() == 0 {
+				d.inode.Watches().HandleDeletion(ctx)
+			}
 		}
 		d.destroy(ctx)
 		if parent != nil {

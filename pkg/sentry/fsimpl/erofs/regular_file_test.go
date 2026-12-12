@@ -20,15 +20,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/erofs"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/bpffs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -36,19 +40,21 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
-const testFileNid = 127
+const (
+	testRootNid = 96
+	testFileNid = 127
+)
 
 // newTestImage returns a 10-block image whose root directory contains the
 // regular file "file", described by the compact inode file.
 func newTestImage(features uint32, file erofs.InodeCompact) []byte {
-	const rootNid = 96
 	data := make([]byte, 10*hostarch.PageSize)
-	sb := erofs.SuperBlock{Magic: erofs.SuperBlockMagicV1, BlockSizeBits: uint8(hostarch.PageShift), RootNid: rootNid, Blocks: 10, FeatureIncompat: features}
+	sb := erofs.SuperBlock{Magic: erofs.SuperBlockMagicV1, BlockSizeBits: uint8(hostarch.PageShift), RootNid: testRootNid, Blocks: 10, FeatureIncompat: features}
 	sb.MarshalUnsafe(data[erofs.SuperBlockOffset:])
-	rootOff := rootNid << erofs.InodeSlotBits
+	rootOff := testRootNid << erofs.InodeSlotBits
 	root := erofs.InodeCompact{Format: erofs.InodeDataLayoutFlatInline << erofs.InodeDataLayoutBit, Mode: linux.S_IFDIR | 0755, Size: 16, Nlink: 2}
 	root.MarshalUnsafe(data[rootOff:])
-	dirent := erofs.Dirent{NidLow: testFileNid, NameOff: erofs.DirentSize, FileType: 1}
+	dirent := erofs.Dirent{NidLow: testFileNid, NameOff: erofs.DirentSize, FileType: linux.FT_REG_FILE}
 	dirent.MarshalUnsafe(data[rootOff+erofs.InodeCompactSize:])
 	copy(data[rootOff+erofs.InodeCompactSize+erofs.DirentSize:], "file")
 	file.Mode = linux.S_IFREG | 0444
@@ -57,8 +63,8 @@ func newTestImage(features uint32, file erofs.InodeCompact) []byte {
 	return data
 }
 
-// openTestFile mounts image and opens its file "file".
-func openTestFile(t *testing.T, image []byte) *regularFileFD {
+// mountTestImage mounts image with a locally writable mount.
+func mountTestImage(t *testing.T, image []byte) (context.Context, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "image")
 	if err != nil {
@@ -75,22 +81,192 @@ func openTestFile(t *testing.T, image []byte) *regularFileFD {
 	}
 	ctx := contexttest.Context(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
 	vfsObj := &vfs.VirtualFilesystem{}
 	if err := vfsObj.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { vfsObj.Release(ctx) })
 	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
 	mntns, err := vfsObj.NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: fmt.Sprintf("ifd=%d", imageFD)}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { mntns.DecRef(ctx) })
 	rootVD := mntns.Root(ctx)
+	t.Cleanup(func() { rootVD.DecRef(ctx) })
+	return vfs.WithRoot(vfs.WithMountNamespace(ctx, mntns), rootVD), vfsObj, rootVD
+}
+
+// openTestFile mounts image and opens its file "file".
+func openTestFile(t *testing.T, image []byte) *regularFileFD {
+	t.Helper()
+	ctx, vfsObj, rootVD := mountTestImage(t, image)
 	vfsfd, err := vfsObj.OpenAt(ctx, auth.CredentialsFromContext(ctx), &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse("file")}, &vfs.OpenOptions{Flags: linux.O_RDONLY})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { vfsfd.DecRef(ctx); rootVD.DecRef(ctx); mntns.DecRef(ctx); vfsObj.Release(ctx); mf.Destroy() })
+	t.Cleanup(func() { vfsfd.DecRef(ctx) })
 	return vfsfd.Impl().(*regularFileFD)
+}
+
+func newPermissionTestImage(specialMode uint16) []byte {
+	const regularName, specialName = "file", "special"
+	const specialNid = testFileNid + 1
+	const namesOffset = 2 * erofs.DirentSize
+	image := newTestImage(0, erofs.InodeCompact{})
+	rootOff := testRootNid << erofs.InodeSlotBits
+	root := erofs.InodeCompact{
+		Format: erofs.InodeDataLayoutFlatInline << erofs.InodeDataLayoutBit,
+		Mode:   linux.S_IFDIR | 0755,
+		Size:   uint32(namesOffset + len(regularName) + len(specialName)),
+		Nlink:  2,
+	}
+	root.MarshalUnsafe(image[rootOff:])
+	dir := image[rootOff+erofs.InodeCompactSize:]
+	regular := erofs.Dirent{NidLow: testFileNid, NameOff: namesOffset, FileType: linux.FT_REG_FILE}
+	regular.MarshalUnsafe(dir)
+	special := erofs.Dirent{NidLow: specialNid, NameOff: uint16(namesOffset + len(regularName)), FileType: linux.FT_CHRDEV}
+	special.MarshalUnsafe(dir[erofs.DirentSize:])
+	copy(dir[namesOffset:], regularName+specialName)
+	device := erofs.InodeCompact{Mode: linux.S_IFCHR | specialMode, Nlink: 1}
+	device.MarshalUnsafe(image[specialNid<<erofs.InodeSlotBits:])
+	return image
+}
+
+func TestReadOnlySuperblockPermissions(t *testing.T) {
+	ctx, vfsObj, root := mountTestImage(t, newPermissionTestImage(0222))
+	creds := auth.CredentialsFromContext(ctx)
+	for _, tc := range []struct {
+		name string
+		mode vfs.AccessTypes
+		want error
+	}{
+		{"file", vfs.MayRead | vfs.MayWrite, linuxerr.EROFS},
+		{"file", vfs.MayWrite, linuxerr.EROFS},
+		{"file", vfs.MayRead, linuxerr.EACCES},
+		{".", vfs.MayRead | vfs.MayWrite, linuxerr.EROFS},
+		{".", vfs.MayWrite, linuxerr.EROFS},
+		{".", vfs.MayRead, linuxerr.EACCES},
+		{"special", vfs.MayWrite, linuxerr.EACCES},
+	} {
+		pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(tc.name)}
+		vd, err := vfsObj.GetDentryAt(ctx, creds, pop, &vfs.GetDentryOptions{})
+		if err != nil {
+			t.Fatalf("resolving %q: %v", tc.name, err)
+		}
+		_, err = bpffs.ProgramOf(ctx, creds, vd, tc.mode)
+		vd.DecRef(ctx)
+		if err != tc.want {
+			t.Errorf("ProgramOf(%q, access %d) = %v, want %v", tc.name, tc.mode, err, tc.want)
+		}
+	}
+
+	file := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("file")}
+	if err := vfsObj.AccessAt(ctx, creds, vfs.MayWrite, file); err != linuxerr.EROFS {
+		t.Errorf("AccessAt(W_OK) on regular file = %v, want EROFS", err)
+	}
+	special := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("special")}
+	if err := vfsObj.SetMountReadOnly(root.Mount(), true); err != nil {
+		t.Fatalf("setting local readonly: %v", err)
+	}
+	if err := vfsObj.AccessAt(ctx, creds, vfs.MayWrite, special); err != nil {
+		t.Errorf("AccessAt(W_OK) on writable character device: %v", err)
+	}
+	if err := vfsObj.AccessAt(ctx, creds, vfs.MayRead|vfs.MayWrite, special); err != linuxerr.EACCES {
+		t.Errorf("AccessAt(R_OK|W_OK) on write-only character device = %v, want EACCES", err)
+	}
+	deniedCtx, deniedVFS, deniedRoot := mountTestImage(t, newPermissionTestImage(0444))
+	denied := &vfs.PathOperation{Root: deniedRoot, Start: deniedRoot, Path: fspath.Parse("special")}
+	if err := deniedVFS.AccessAt(deniedCtx, auth.CredentialsFromContext(deniedCtx), vfs.MayWrite, denied); err != linuxerr.EACCES {
+		t.Errorf("AccessAt(W_OK) on read-only character device = %v, want EACCES", err)
+	}
+}
+
+func TestReadOnlySuperblockRemount(t *testing.T) {
+	ctx, vfsObj, root := mountTestImage(t, newPermissionTestImage(0222))
+	creds := auth.CredentialsFromContext(ctx)
+	mnt := root.Mount()
+	pop := &vfs.PathOperation{Root: root, Start: root}
+	for _, scope := range []vfs.RemountScope{vfs.MountOnly, vfs.FilesystemAndMount} {
+		if err := vfsObj.SetMountReadOnly(mnt, true); err != nil {
+			t.Fatalf("setting local readonly: %v", err)
+		}
+		if err := vfsObj.RemountAt(ctx, creds, pop, &vfs.MountOptions{Flags: vfs.MountFlags{NoSUID: true}}, scope); err != nil {
+			t.Fatalf("remount scope %d: %v", scope, err)
+		}
+		if opts := mnt.Options(); opts.ReadOnly || !opts.Flags.NoSUID {
+			t.Errorf("remount scope %d did not apply local options: %+v", scope, opts)
+		}
+		err := mnt.CheckBeginWrite()
+		if err == nil {
+			mnt.EndWrite()
+		}
+		if err != linuxerr.EROFS {
+			t.Errorf("remount scope %d left write admission = %v, want EROFS", scope, err)
+		}
+	}
+
+	stat, err := vfsObj.StatFSAt(ctx, creds, pop)
+	if err != nil {
+		t.Fatalf("StatFSAt: %v", err)
+	}
+	if want := uint64(linux.ST_RDONLY | linux.ST_NOSUID); stat.Flags&want != want {
+		t.Errorf("statfs flags = %#x, missing %#x", stat.Flags, want)
+	}
+	var buf bytes.Buffer
+	if err := vfsObj.GenerateProcMounts(ctx, root, &buf); err != nil {
+		t.Fatalf("generating /proc/mounts: %v", err)
+	}
+	if fields := strings.Fields(buf.String()); len(fields) < 4 || !strings.HasPrefix(fields[3], "ro,") {
+		t.Errorf("/proc/mounts does not show the effective ro flag: %q", buf.String())
+	}
+
+	buf.Reset()
+	if err := vfsObj.GenerateProcMountInfo(ctx, root, &buf); err != nil {
+		t.Fatalf("generating mountinfo: %v", err)
+	}
+	local, superblock, ok := strings.Cut(buf.String(), " - ")
+	mntFields, sbFields := strings.Fields(local), strings.Fields(superblock)
+	if !ok || len(mntFields) < 6 || len(sbFields) < 3 ||
+		!strings.HasPrefix(mntFields[5], "rw,") || !strings.HasPrefix(sbFields[2], "ro,") {
+		t.Errorf("mountinfo does not show local rw and superblock ro: %q", buf.String())
+	}
+}
+
+func TestResolvedInodePermissionsIgnoreMountPromise(t *testing.T) {
+	ctx, vfsObj, root := mountTestImage(t, newPermissionTestImage(0222))
+	creds := auth.CredentialsFromContext(ctx)
+	file := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("file")}
+	special := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("special")}
+	retained, err := vfsObj.GetDentryAt(ctx, creds, file, &vfs.GetDentryOptions{})
+	if err != nil {
+		t.Fatalf("resolving file: %v", err)
+	}
+	defer retained.DecRef(ctx)
+	replacement, err := vfsObj.GetDentryAt(ctx, creds, special, &vfs.GetDentryOptions{})
+	if err != nil {
+		t.Fatalf("resolving character device: %v", err)
+	}
+	defer replacement.DecRef(ctx)
+	mnt := vfsObj.NewDisconnectedMount(replacement.Mount().Filesystem(), replacement.Dentry(), &vfs.MountOptions{})
+	defer mnt.DecRef(ctx)
+	if err := vfsObj.RegisterMountPromise(retained, vfs.MountPromiseOptions{}); err != nil {
+		t.Fatalf("registering mount promise: %v", err)
+	}
+	if err := vfsObj.ConnectMountAt(ctx, creds, mnt, file); err != nil {
+		t.Fatalf("resolving mount promise with device bind: %v", err)
+	}
+	stat, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{Root: retained, Start: retained}, &vfs.StatOptions{Mask: linux.STATX_TYPE})
+	if err != nil || linux.FileMode(stat.Mode).FileType() != linux.ModeCharacterDevice {
+		t.Fatalf("public StatAt on retained start = mode %#o, %v; want promised device", stat.Mode, err)
+	}
+	if err := vfs.CheckResolvedInodePermissions(ctx, creds, retained, vfs.MayRead); err != nil {
+		t.Errorf("reading retained regular inode: %v", err)
+	}
+	if _, err := bpffs.ProgramOf(ctx, creds, retained, vfs.MayWrite); err != linuxerr.EROFS {
+		t.Errorf("ProgramOf write on retained regular inode = %v, want EROFS", err)
+	}
 }
 
 func TestReadSpansInlineTail(t *testing.T) {

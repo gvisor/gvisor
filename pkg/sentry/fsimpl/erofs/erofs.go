@@ -190,7 +190,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		mf:                imageMemmapFile{image: image},
 		maxCachedDentries: defaultMaxCachedDentries,
 	}
-	fs.vfsfs.Init(vfsObj, &fstype, fs)
+	fs.vfsfs.InitWithReadOnlySuperblock(vfsObj, &fstype, fs)
 	cu.Add(func() { fs.vfsfs.DecRef(ctx) })
 	imageCu.Release()
 

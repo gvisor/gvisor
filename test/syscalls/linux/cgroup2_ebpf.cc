@@ -17,26 +17,39 @@
 #include <linux/bpf.h>
 #include <linux/bpf_common.h>
 #include <linux/capability.h>
+#include <linux/magic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <sys/inotify.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/util/cgroup_util.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/temp_path.h"
+#include "test/util/temp_umask.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
@@ -620,6 +633,963 @@ TEST_F(EbpfTest, QueryRequiresCapability) {
     EXPECT_THAT(bpf(BPF_PROG_QUERY, &attr, sizeof(attr)),
                 SyscallFailsWithErrno(EPERM));
   });
+}
+
+int PinProgram(int prog_fd, const std::string& path) {
+  union bpf_attr attr = {};
+  attr.pathname = reinterpret_cast<uint64_t>(path.c_str());
+  attr.bpf_fd = prog_fd;
+  return bpf(BPF_OBJ_PIN, &attr, sizeof(attr));
+}
+
+PosixErrorOr<FileDescriptor> GetPinnedProgram(const std::string& path,
+                                              uint32_t flags = 0) {
+  union bpf_attr attr = {};
+  attr.pathname = reinterpret_cast<uint64_t>(path.c_str());
+  attr.file_flags = flags;
+  int fd = bpf(BPF_OBJ_GET, &attr, sizeof(attr));
+  if (fd < 0) {
+    return PosixError(errno, "bpf(BPF_OBJ_GET)");
+  }
+  return FileDescriptor(fd);
+}
+
+int PinProgramAt(int prog_fd, int path_fd, const std::string& path,
+                 uint32_t flags) {
+  union bpf_attr attr = {};
+  attr.pathname = reinterpret_cast<uint64_t>(path.c_str());
+  attr.bpf_fd = prog_fd;
+  attr.file_flags = flags;
+  attr.path_fd = path_fd;
+  return bpf(BPF_OBJ_PIN, &attr, sizeof(attr));
+}
+
+PosixErrorOr<FileDescriptor> GetPinnedProgramAt(int path_fd,
+                                                const std::string& path,
+                                                uint32_t flags) {
+  union bpf_attr attr = {};
+  attr.pathname = reinterpret_cast<uint64_t>(path.c_str());
+  attr.file_flags = flags;
+  attr.path_fd = path_fd;
+  int fd = bpf(BPF_OBJ_GET, &attr, sizeof(attr));
+  if (fd < 0) {
+    return PosixError(errno, "bpf(BPF_OBJ_GET)");
+  }
+  return FileDescriptor(fd);
+}
+
+#ifndef SYS_fsopen
+#if defined(__x86_64__) || defined(__aarch64__)
+#define SYS_move_mount 429
+#define SYS_fsopen 430
+#define SYS_fsconfig 431
+#define SYS_fsmount 432
+#endif
+#endif
+#ifndef FSCONFIG_SET_FLAG
+#define FSCONFIG_SET_FLAG 0x0
+#define FSCONFIG_CMD_CREATE 0x6
+#endif
+#ifndef MOVE_MOUNT_F_EMPTY_PATH
+#define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#endif
+
+class BpfFsTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    mountpoint_ = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto mount = Mount("none", mountpoint_.path(), "bpf", 0, "mode=0700", 0);
+    SKIP_IF(!IsRunningOnGvisor() && !mount.ok() &&
+            mount.error().errno_value() == EPERM);
+    mount_ = ASSERT_NO_ERRNO_AND_VALUE(std::move(mount));
+  }
+
+  TempPath mountpoint_;
+  Cleanup mount_;
+};
+
+class BpfPinTest : public BpfFsTest {
+ protected:
+  void SetUp() override {
+    BpfFsTest::SetUp();
+    if (HasFatalFailure() || IsSkipped()) {
+      return;
+    }
+
+    auto program = LoadProgram();
+    SKIP_IF(!IsRunningOnGvisor() && !program.ok() &&
+            program.error().errno_value() == EPERM);
+    program_ = ASSERT_NO_ERRNO_AND_VALUE(std::move(program));
+  }
+
+  const TempUmask umask_{0};
+  FileDescriptor program_;
+};
+
+TEST_F(BpfPinTest, ProgramOutlivesRemovedPinsAndClosedFDs) {
+  Mounter mounter{ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir())};
+  const Cgroup root = ASSERT_NO_ERRNO_AND_VALUE(mounter.MountCgroup2fs());
+  Cgroup cgroup = ASSERT_NO_ERRNO_AND_VALUE(root.CreateChild("pin-lifecycle"));
+  const Cleanup remove_cgroup([&cgroup] {
+    EXPECT_NO_ERRNO(cgroup.Delete());
+  });
+  const FileDescriptor target =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(cgroup.Path(), O_RDONLY | O_DIRECTORY));
+
+  const std::string first_pin = JoinPath(mountpoint_.path(), "first");
+  const std::string second_pin = JoinPath(mountpoint_.path(), "second");
+  ASSERT_THAT(PinProgram(program_.get(), first_pin), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(PinProgram(program_.get(), second_pin),
+              SyscallSucceedsWithValue(0));
+  program_.reset();
+
+  const FileDescriptor first =
+      ASSERT_NO_ERRNO_AND_VALUE(GetPinnedProgram(first_pin));
+  ASSERT_THAT(unlink(first_pin.c_str()), SyscallSucceeds());
+  EXPECT_THAT(GetPinnedProgram(first_pin), PosixErrorIs(ENOENT));
+
+  const FileDescriptor second =
+      ASSERT_NO_ERRNO_AND_VALUE(GetPinnedProgram(second_pin));
+  FileDescriptor another =
+      ASSERT_NO_ERRNO_AND_VALUE(GetPinnedProgram(second_pin));
+  ASSERT_THAT(unlink(second_pin.c_str()), SyscallSucceeds());
+  EXPECT_THAT(GetPinnedProgram(second_pin), PosixErrorIs(ENOENT));
+  another.reset();
+
+  ASSERT_THAT(PinProgram(first.get(), first_pin), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(unlink(first_pin.c_str()), SyscallSucceeds());
+  ASSERT_THAT(AttachProgram(second.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallSucceeds());
+  EXPECT_THAT(AttachProgram(first.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallFailsWithErrno(EINVAL));
+  BpfAttrProgQuery query = MakeQueryAttr(target.get(), 0, nullptr);
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &query, sizeof(query)), SyscallSucceeds());
+  EXPECT_EQ(query.prog_cnt, 1);
+}
+
+TEST_F(BpfPinTest, PinRejectsExistingName) {
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
+  const FileDescriptor replacement = ASSERT_NO_ERRNO_AND_VALUE(LoadProgram());
+  EXPECT_THAT(PinProgram(replacement.get(), path), SyscallFailsWithErrno(EEXIST));
+}
+
+TEST_F(BpfPinTest, PinOutsideBpffsFails) {
+  const TempPath outside = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  EXPECT_THAT(PinProgram(program_.get(), JoinPath(outside.path(), "program")),
+              SyscallFailsWithErrno(EPERM));
+}
+
+TEST_F(BpfPinTest, PinRequiresWritableParent) {
+  const std::string parent = JoinPath(mountpoint_.path(), "readonly");
+  ASSERT_THAT(mkdir(parent.c_str(), 0555), SyscallSucceeds());
+  const AutoCapability no_dac_override(CAP_DAC_OVERRIDE, false);
+  EXPECT_THAT(PinProgram(program_.get(), JoinPath(parent, "program")),
+              SyscallFailsWithErrno(EACCES));
+}
+
+TEST_F(BpfPinTest, GetRejectsDirectory) {
+  EXPECT_THAT(GetPinnedProgram(mountpoint_.path()), PosixErrorIs(EACCES));
+}
+
+TEST_F(BpfFsTest, MountRejectsNonOctalMode) {
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  EXPECT_THAT(Mount("none", dir.path(), "bpf", 0, "mode=0788", 0),
+              PosixErrorIs(EINVAL));
+}
+
+TEST_F(BpfPinTest, GetRejectsUnsupportedFlags) {
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(GetPinnedProgram(path, 1u << 31), PosixErrorIs(EINVAL));
+  EXPECT_THAT(GetPinnedProgram(path, BPF_F_RDONLY | BPF_F_WRONLY),
+              PosixErrorIs(EINVAL));
+}
+
+TEST_F(BpfPinTest, GetReadOnlyChecksPinPermissions) {
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  {
+    const TempUmask umask(0200);
+    ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
+  }
+  const AutoCapability no_dac_override(CAP_DAC_OVERRIDE, false);
+  const AutoCapability no_dac_read_search(CAP_DAC_READ_SEARCH, false);
+  EXPECT_THAT(GetPinnedProgram(path), PosixErrorIs(EACCES));
+  EXPECT_THAT(GetPinnedProgram(path, BPF_F_WRONLY), PosixErrorIs(EACCES));
+
+  const FileDescriptor obtained =
+      ASSERT_NO_ERRNO_AND_VALUE(GetPinnedProgram(path, BPF_F_RDONLY));
+  const int flags = fcntl(obtained.get(), F_GETFL);
+  ASSERT_THAT(flags, SyscallSucceeds());
+  EXPECT_EQ(flags & O_ACCMODE, O_RDWR);
+}
+
+TEST_F(BpfPinTest, ReadOnlyBindRejectsWritesButAllowsGet) {
+  const std::string program = JoinPath(mountpoint_.path(), "program");
+  ASSERT_THAT(PinProgram(program_.get(), program), SyscallSucceedsWithValue(0));
+
+  const TempPath alias = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup bind = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(mountpoint_.path(), alias.path(), "", MS_BIND, "", 0));
+  ASSERT_THAT(mount(nullptr, alias.path().c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  const std::string bound_program = JoinPath(alias.path(), "program");
+  EXPECT_NO_ERRNO(GetPinnedProgram(bound_program));
+  EXPECT_NO_ERRNO(GetPinnedProgram(bound_program, BPF_F_RDONLY));
+  EXPECT_NO_ERRNO(GetPinnedProgram(bound_program, BPF_F_WRONLY));
+  EXPECT_THAT(PinProgram(program_.get(), bound_program),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(PinProgram(program_.get(), JoinPath(alias.path(), "fresh")),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(chmod(bound_program.c_str(), 0400), SyscallFailsWithErrno(EROFS));
+
+  const FileDescriptor dir = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(alias.path(), O_RDONLY | O_DIRECTORY));
+  EXPECT_THAT(fchmod(dir.get(), 0500), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(PinProgram(program_.get(), JoinPath(mountpoint_.path(), "fresh")),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(chmod(program.c_str(), 0400), SyscallSucceeds());
+  const FileDescriptor original_dir = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(mountpoint_.path(), O_RDONLY | O_DIRECTORY));
+  EXPECT_THAT(fchmod(original_dir.get(), 0700), SyscallSucceeds());
+}
+
+TEST_F(BpfPinTest, GetWritesRequireWritableSuperblock) {
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
+
+  const TempPath rw_alias = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup rw_bind = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(mountpoint_.path(), rw_alias.path(), "", MS_BIND, "", 0));
+  const TempPath ro_alias = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup ro_bind = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(mountpoint_.path(), ro_alias.path(), "", MS_BIND, "", 0));
+  ASSERT_THAT(mount(nullptr, ro_alias.path().c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  const FileDescriptor dir = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(rw_alias.path(), O_RDONLY | O_DIRECTORY));
+
+  ASSERT_THAT(chmod(path.c_str(), 0400), SyscallSucceeds());
+  const AutoCapability no_dac_override(CAP_DAC_OVERRIDE, false);
+  const AutoCapability no_dac_read_search(CAP_DAC_READ_SEARCH, false);
+  ASSERT_THAT(GetPinnedProgram(path), PosixErrorIs(EACCES));
+  ASSERT_THAT(GetPinnedProgram(path, BPF_F_WRONLY), PosixErrorIs(EACCES));
+  ASSERT_THAT(GetPinnedProgram(mountpoint_.path()), PosixErrorIs(EACCES));
+
+  ASSERT_THAT(mount(nullptr, mountpoint_.path().c_str(), nullptr,
+                    MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  const TempPath* const views[] = {&mountpoint_, &rw_alias, &ro_alias};
+  for (const TempPath* view : views) {
+    SCOPED_TRACE(view->path());
+    const std::string pin = JoinPath(view->path(), "program");
+    EXPECT_THAT(GetPinnedProgram(pin), PosixErrorIs(EROFS));
+    EXPECT_THAT(GetPinnedProgram(pin, BPF_F_WRONLY), PosixErrorIs(EROFS));
+    EXPECT_NO_ERRNO(GetPinnedProgram(pin, BPF_F_RDONLY));
+    EXPECT_THAT(GetPinnedProgram(view->path()), PosixErrorIs(EROFS));
+    EXPECT_THAT(GetPinnedProgram(view->path(), BPF_F_RDONLY),
+                PosixErrorIs(EACCES));
+    EXPECT_THAT(chmod(pin.c_str(), 0600), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(PinProgram(program_.get(), JoinPath(view->path(), "blocked")),
+                SyscallFailsWithErrno(EROFS));
+  }
+  EXPECT_THAT(fchmod(dir.get(), 0700), SyscallFailsWithErrno(EROFS));
+
+  ASSERT_THAT(
+      mount(nullptr, mountpoint_.path().c_str(), nullptr, MS_REMOUNT, nullptr),
+      SyscallSucceeds());
+  const std::string rw_pin = JoinPath(rw_alias.path(), "program");
+  const std::string ro_pin = JoinPath(ro_alias.path(), "program");
+  EXPECT_THAT(chmod(path.c_str(), 0600), SyscallSucceeds());
+  EXPECT_THAT(chmod(rw_pin.c_str(), 0640), SyscallSucceeds());
+  EXPECT_THAT(chmod(ro_pin.c_str(), 0400), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fchmod(dir.get(), 0700), SyscallSucceeds());
+  EXPECT_NO_ERRNO(GetPinnedProgram(ro_pin, BPF_F_WRONLY));
+
+  EXPECT_THAT(PinProgram(program_.get(), JoinPath(mountpoint_.path(), "fresh")),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(PinProgram(program_.get(), JoinPath(rw_alias.path(), "aliaspin")),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(PinProgram(program_.get(), JoinPath(ro_alias.path(), "blocked")),
+              SyscallFailsWithErrno(EROFS));
+}
+
+TEST_F(BpfPinTest, AccessChecksSuperblockBeforeWriteDAC) {
+  const std::string pin = JoinPath(mountpoint_.path(), "program");
+  ASSERT_THAT(PinProgram(program_.get(), pin), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(chmod(pin.c_str(), 0500), SyscallSucceeds());
+
+  const TempPath alias = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup bind = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(mountpoint_.path(), alias.path(), "", MS_BIND, "", 0));
+  ASSERT_THAT(mount(nullptr, alias.path().c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOEXEC, nullptr),
+              SyscallSucceeds());
+  const std::string bound_pin = JoinPath(alias.path(), "program");
+  const AutoCapability no_dac_override(CAP_DAC_OVERRIDE, false);
+  ASSERT_THAT(faccessat(AT_FDCWD, bound_pin.c_str(), W_OK, AT_EACCESS),
+              SyscallFailsWithErrno(EACCES));
+
+  ASSERT_THAT(mount(nullptr, mountpoint_.path().c_str(), nullptr,
+                    MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  EXPECT_THAT(faccessat(AT_FDCWD, pin.c_str(), W_OK, AT_EACCESS),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(faccessat(AT_FDCWD, bound_pin.c_str(), W_OK, AT_EACCESS),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(faccessat(AT_FDCWD, pin.c_str(), X_OK, AT_EACCESS),
+              SyscallSucceeds());
+  EXPECT_THAT(faccessat(AT_FDCWD, pin.c_str(), W_OK | X_OK, AT_EACCESS),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(faccessat(AT_FDCWD, bound_pin.c_str(), W_OK | X_OK, AT_EACCESS),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(faccessat(AT_FDCWD, bound_pin.c_str(), R_OK, AT_EACCESS),
+              SyscallSucceeds());
+}
+
+TEST_F(BpfFsTest, FreshReadOnlySuperblockChecksGetBeforeObjectType) {
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("none", dir.path(), "bpf", MS_RDONLY, "mode=0700", 0));
+  EXPECT_THAT(GetPinnedProgram(dir.path()), PosixErrorIs(EROFS));
+  EXPECT_THAT(GetPinnedProgram(dir.path(), BPF_F_WRONLY), PosixErrorIs(EROFS));
+  EXPECT_THAT(GetPinnedProgram(dir.path(), BPF_F_RDONLY), PosixErrorIs(EACCES));
+}
+
+TEST_F(BpfPinTest, PinRejectsTrailingSlash) {
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  EXPECT_THAT(PinProgram(program_.get(), path + "/"),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(GetPinnedProgram(path), PosixErrorIs(ENOENT));
+
+  ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(PinProgram(program_.get(), path + "/"),
+              SyscallFailsWithErrno(EEXIST));
+}
+
+TEST_F(BpfFsTest, MountRejectsUnrepresentableOwner) {
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  EXPECT_THAT(Mount("none", dir.path(), "bpf", 0, "uid=4294967295", 0),
+              PosixErrorIs(EINVAL));
+  EXPECT_THAT(Mount("none", dir.path(), "bpf", 0, "gid=4294967295", 0),
+              PosixErrorIs(EINVAL));
+}
+
+TEST(BpfMountTest, MountRequiresInitialNamespacePrivilege) {
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const char* path = dir.path().c_str();
+  EXPECT_THAT(InForkedUserMountNamespace([] {}, [path] {
+                TEST_CHECK_SUCCESS(mount("none", path, "tmpfs", 0, nullptr));
+                TEST_CHECK_SUCCESS(umount(path));
+                TEST_CHECK_ERRNO(mount("none", path, "bpf", 0, nullptr), EPERM);
+              }),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST_F(BpfPinTest, CreationRejectsReservedDottedNames) {
+  const std::string dir = JoinPath(mountpoint_.path(), "ordinary");
+  ASSERT_THAT(mkdir(dir.c_str(), 0700), SyscallSucceeds());
+  const std::string pin = JoinPath(dir, "program");
+  ASSERT_THAT(PinProgram(program_.get(), pin), SyscallSucceedsWithValue(0));
+
+  EXPECT_THAT(mkdir(JoinPath(dir, "reserved.dir").c_str(), 0700),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(symlink("program", JoinPath(dir, "reserved.symlink").c_str()),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(link(pin.c_str(), JoinPath(dir, "reserved.link").c_str()),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(rename(pin.c_str(), JoinPath(dir, "reserved.rename").c_str()),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_NO_ERRNO(GetPinnedProgram(pin));
+}
+
+TEST_F(BpfPinTest, PinInheritsSetgidDirectoryGroup) {
+  SKIP_IF(!IsRunningOnGvisor() &&
+          (!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_CHOWN)) ||
+           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_FSETID))));
+  const std::string parent = JoinPath(mountpoint_.path(), "group");
+  ASSERT_THAT(mkdir(parent.c_str(), 0700), SyscallSucceeds());
+  const gid_t group = getegid() == 1 ? 2 : 1;
+  ASSERT_THAT(chown(parent.c_str(), -1, group), SyscallSucceeds());
+  ASSERT_THAT(chmod(parent.c_str(), 02700), SyscallSucceeds());
+  struct stat st = {};
+  ASSERT_THAT(stat(parent.c_str(), &st), SyscallSucceeds());
+  ASSERT_NE(st.st_mode & S_ISGID, 0);
+  ASSERT_EQ(st.st_gid, group);
+
+  const std::string path = JoinPath(parent, "program");
+  ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_gid, group);
+  const std::string child = JoinPath(parent, "child");
+  ASSERT_THAT(mkdir(child.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(stat(child.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_gid, group);
+  EXPECT_NE(st.st_mode & S_ISGID, 0);
+}
+
+TEST_F(BpfPinTest, DirectoryMoveTransfersParentLink) {
+  const std::string from = JoinPath(mountpoint_.path(), "from");
+  const std::string to = JoinPath(mountpoint_.path(), "to");
+  ASSERT_THAT(mkdir(from.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(to.c_str(), 0700), SyscallSucceeds());
+  const std::string child = JoinPath(from, "child");
+  const std::string moved = JoinPath(to, "child");
+  ASSERT_THAT(mkdir(child.c_str(), 0700), SyscallSucceeds());
+
+  struct stat from_before = {};
+  struct stat to_before = {};
+  ASSERT_THAT(stat(from.c_str(), &from_before), SyscallSucceeds());
+  ASSERT_THAT(stat(to.c_str(), &to_before), SyscallSucceeds());
+  ASSERT_THAT(rename(child.c_str(), moved.c_str()), SyscallSucceeds());
+
+  struct stat from_after = {};
+  struct stat to_after = {};
+  ASSERT_THAT(stat(from.c_str(), &from_after), SyscallSucceeds());
+  ASSERT_THAT(stat(to.c_str(), &to_after), SyscallSucceeds());
+  EXPECT_EQ(from_after.st_nlink + 1, from_before.st_nlink);
+  EXPECT_EQ(to_after.st_nlink, to_before.st_nlink + 1);
+  ASSERT_THAT(rmdir(moved.c_str()), SyscallSucceeds());
+  ASSERT_THAT(stat(to.c_str(), &to_after), SyscallSucceeds());
+  EXPECT_EQ(to_after.st_nlink, to_before.st_nlink);
+}
+
+TEST_F(BpfPinTest, RenamePinOverPinKeepsPreviouslyRetrievedProgram) {
+  const std::string source = JoinPath(mountpoint_.path(), "source");
+  const std::string destination = JoinPath(mountpoint_.path(), "destination");
+  const FileDescriptor old_program = ASSERT_NO_ERRNO_AND_VALUE(LoadProgram());
+  ASSERT_THAT(PinProgram(program_.get(), source), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(PinProgram(old_program.get(), destination),
+              SyscallSucceedsWithValue(0));
+  const FileDescriptor before =
+      ASSERT_NO_ERRNO_AND_VALUE(GetPinnedProgram(destination));
+  ASSERT_THAT(rename(source.c_str(), destination.c_str()), SyscallSucceeds());
+  EXPECT_THAT(GetPinnedProgram(source), PosixErrorIs(ENOENT));
+  const FileDescriptor after =
+      ASSERT_NO_ERRNO_AND_VALUE(GetPinnedProgram(destination));
+
+  Mounter mounter{ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir())};
+  const Cgroup root = ASSERT_NO_ERRNO_AND_VALUE(mounter.MountCgroup2fs());
+  Cgroup cgroup = ASSERT_NO_ERRNO_AND_VALUE(root.CreateChild("pin-replace"));
+  const Cleanup remove_cgroup([&cgroup] { EXPECT_NO_ERRNO(cgroup.Delete()); });
+  const FileDescriptor target =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(cgroup.Path(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(AttachProgram(before.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallSucceeds());
+  EXPECT_THAT(AttachProgram(old_program.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallFailsWithErrno(EINVAL));
+  ASSERT_THAT(AttachProgram(after.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallSucceeds());
+  EXPECT_THAT(AttachProgram(program_.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallFailsWithErrno(EINVAL));
+  BpfAttrProgQuery query = MakeQueryAttr(target.get(), 0, nullptr);
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &query, sizeof(query)), SyscallSucceeds());
+  EXPECT_EQ(query.prog_cnt, 2);
+}
+
+TEST_F(BpfPinTest, RenameBetweenHardLinksPreservesBothNames) {
+  const std::string first = JoinPath(mountpoint_.path(), "first");
+  const std::string second = JoinPath(mountpoint_.path(), "second");
+  ASSERT_THAT(PinProgram(program_.get(), first), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(link(first.c_str(), second.c_str()), SyscallSucceeds());
+  const struct stat before = ASSERT_NO_ERRNO_AND_VALUE(Stat(first));
+  ASSERT_EQ(before.st_nlink, 2);
+  ASSERT_THAT(rename(first.c_str(), second.c_str()), SyscallSucceeds());
+
+  const std::string* const names[] = {&first, &second};
+  for (const std::string* name : names) {
+    SCOPED_TRACE(*name);
+    const struct stat after = ASSERT_NO_ERRNO_AND_VALUE(Stat(*name));
+    EXPECT_EQ(after.st_ino, before.st_ino);
+    EXPECT_EQ(after.st_nlink, before.st_nlink);
+    EXPECT_NO_ERRNO(GetPinnedProgram(*name));
+  }
+}
+
+TEST_F(BpfPinTest, SameInodeRenameRequiresSearchNotWriteDAC) {
+  const std::string from = JoinPath(mountpoint_.path(), "from");
+  const std::string to = JoinPath(mountpoint_.path(), "to");
+  ASSERT_THAT(mkdir(from.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(to.c_str(), 0700), SyscallSucceeds());
+  const std::string first = JoinPath(from, "first");
+  const std::string second = JoinPath(to, "second");
+  const std::string missing = JoinPath(to, "missing");
+  ASSERT_THAT(PinProgram(program_.get(), first), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(link(first.c_str(), second.c_str()), SyscallSucceeds());
+  ASSERT_THAT(chmod(from.c_str(), 0500), SyscallSucceeds());
+  ASSERT_THAT(chmod(to.c_str(), 0500), SyscallSucceeds());
+  const AutoCapability no_dac_override(CAP_DAC_OVERRIDE, false);
+  const AutoCapability no_dac_search(CAP_DAC_READ_SEARCH, false);
+  const unsigned int no_op_flags[] = {0, RENAME_EXCHANGE, RENAME_WHITEOUT};
+  for (const unsigned int flags : no_op_flags) {
+    SCOPED_TRACE(flags);
+    ASSERT_THAT(
+        renameat2(AT_FDCWD, first.c_str(), AT_FDCWD, second.c_str(), flags),
+        SyscallSucceeds());
+  }
+  EXPECT_THAT(renameat2(AT_FDCWD, first.c_str(), AT_FDCWD, second.c_str(),
+                        RENAME_NOREPLACE),
+              SyscallFailsWithErrno(EEXIST));
+  EXPECT_THAT(renameat2(AT_FDCWD, first.c_str(), AT_FDCWD, second.c_str(),
+                        RENAME_EXCHANGE | RENAME_WHITEOUT),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(rename(first.c_str(), missing.c_str()),
+              SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(chmod(to.c_str(), 0400), SyscallSucceeds());
+  EXPECT_THAT(rename(first.c_str(), second.c_str()),
+              SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(chmod(to.c_str(), 0500), SyscallSucceeds());
+
+  ASSERT_THAT(mount(nullptr, mountpoint_.path().c_str(), nullptr,
+                    MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  EXPECT_THAT(rename(first.c_str(), second.c_str()),
+              SyscallFailsWithErrno(EROFS));
+}
+
+TEST_F(BpfPinTest, HardlinkWatchSurvivesReplacementAndUnlink) {
+  const std::string watched = JoinPath(mountpoint_.path(), "watched");
+  const std::string replaced = JoinPath(mountpoint_.path(), "replaced");
+  const std::string removed = JoinPath(mountpoint_.path(), "removed");
+  const std::string source = JoinPath(mountpoint_.path(), "source");
+  ASSERT_THAT(PinProgram(program_.get(), watched), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(PinProgram(program_.get(), source), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(link(watched.c_str(), replaced.c_str()), SyscallSucceeds());
+  ASSERT_THAT(link(watched.c_str(), removed.c_str()), SyscallSucceeds());
+  int notify_fd;
+  ASSERT_THAT(notify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC),
+              SyscallSucceeds());
+  const FileDescriptor notify(notify_fd);
+  int wd;
+  ASSERT_THAT(wd = inotify_add_watch(notify.get(), watched.c_str(),
+                                     IN_DELETE_SELF | IN_MODIFY | IN_ATTRIB),
+              SyscallSucceeds());
+  struct inotify_event event = {};
+
+  ASSERT_THAT(rename(source.c_str(), replaced.c_str()), SyscallSucceeds());
+  ASSERT_THAT(read(notify.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+  EXPECT_EQ(event.wd, wd);
+  EXPECT_EQ(event.mask, IN_ATTRIB);
+  const struct timespec times[] = {{0, UTIME_OMIT}, {123, 0}};
+  ASSERT_THAT(utimensat(AT_FDCWD, watched.c_str(), times, 0),
+              SyscallSucceeds());
+  ASSERT_THAT(read(notify.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+  EXPECT_EQ(event.wd, wd);
+  EXPECT_EQ(event.mask, IN_MODIFY);
+  ASSERT_THAT(unlink(removed.c_str()), SyscallSucceeds());
+  ASSERT_THAT(read(notify.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+  EXPECT_EQ(event.wd, wd);
+  EXPECT_EQ(event.mask, IN_ATTRIB);
+
+  FileDescriptor held = ASSERT_NO_ERRNO_AND_VALUE(Open(watched, O_PATH));
+  ASSERT_THAT(unlink(watched.c_str()), SyscallSucceeds());
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(held.get())).st_nlink, 0);
+  ASSERT_THAT(read(notify.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+  EXPECT_EQ(event.wd, wd);
+  EXPECT_EQ(event.mask, IN_ATTRIB);
+  ASSERT_THAT(read(notify.get(), &event, sizeof(event)),
+              SyscallFailsWithErrno(EAGAIN));
+
+  held.reset();
+  ASSERT_THAT(read(notify.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+  EXPECT_EQ(event.wd, wd);
+  EXPECT_EQ(event.mask, IN_DELETE_SELF);
+  ASSERT_THAT(read(notify.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+  EXPECT_EQ(event.wd, wd);
+  EXPECT_EQ(event.mask, IN_IGNORED);
+}
+
+TEST_F(BpfPinTest, HardlinkWatchDeletionDoesNotWaitForUnlinkedAlias) {
+  const std::string watched = JoinPath(mountpoint_.path(), "watched");
+  const std::string alias = JoinPath(mountpoint_.path(), "alias");
+  ASSERT_THAT(PinProgram(program_.get(), watched), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(link(watched.c_str(), alias.c_str()), SyscallSucceeds());
+
+  int notify_fd;
+  ASSERT_THAT(notify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC),
+              SyscallSucceeds());
+  const FileDescriptor notify(notify_fd);
+  int wd;
+  ASSERT_THAT(
+      wd = inotify_add_watch(notify.get(), watched.c_str(), IN_DELETE_SELF),
+      SyscallSucceeds());
+  const FileDescriptor held = ASSERT_NO_ERRNO_AND_VALUE(Open(alias, O_PATH));
+
+  struct inotify_event events[2] = {};
+  ASSERT_THAT(unlink(alias.c_str()), SyscallSucceeds());
+  ASSERT_THAT(read(notify.get(), events, sizeof(events)),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(unlink(watched.c_str()), SyscallSucceeds());
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(held.get())).st_nlink, 0);
+  ASSERT_THAT(read(notify.get(), events, sizeof(events)),
+              SyscallSucceedsWithValue(sizeof(events)));
+  EXPECT_EQ(events[0].wd, wd);
+  EXPECT_EQ(events[0].mask, IN_DELETE_SELF);
+  EXPECT_EQ(events[1].wd, wd);
+  EXPECT_EQ(events[1].mask, IN_IGNORED);
+}
+
+TEST_F(BpfPinTest, HardlinkWatchDeletionCanBeTriggeredByOlderAliasClose) {
+  const std::string watched = JoinPath(mountpoint_.path(), "watched");
+  const std::string alias = JoinPath(mountpoint_.path(), "alias");
+  ASSERT_THAT(PinProgram(program_.get(), watched), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(link(watched.c_str(), alias.c_str()), SyscallSucceeds());
+
+  int notify_fd;
+  ASSERT_THAT(notify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC),
+              SyscallSucceeds());
+  const FileDescriptor notify(notify_fd);
+  int wd;
+  ASSERT_THAT(
+      wd = inotify_add_watch(notify.get(), watched.c_str(), IN_DELETE_SELF),
+      SyscallSucceeds());
+  const FileDescriptor last = ASSERT_NO_ERRNO_AND_VALUE(Open(watched, O_PATH));
+  FileDescriptor older = ASSERT_NO_ERRNO_AND_VALUE(Open(alias, O_PATH));
+  ASSERT_THAT(unlink(alias.c_str()), SyscallSucceeds());
+  ASSERT_THAT(unlink(watched.c_str()), SyscallSucceeds());
+  struct inotify_event events[2] = {};
+  ASSERT_THAT(read(notify.get(), events, sizeof(events)),
+              SyscallFailsWithErrno(EAGAIN));
+  older.reset();
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(last.get())).st_nlink, 0);
+  ASSERT_THAT(read(notify.get(), events, sizeof(events)),
+              SyscallSucceedsWithValue(sizeof(events)));
+  EXPECT_EQ(events[0].wd, wd);
+  EXPECT_EQ(events[0].mask, IN_DELETE_SELF);
+  EXPECT_EQ(events[1].wd, wd);
+  EXPECT_EQ(events[1].mask, IN_IGNORED);
+}
+
+TEST_F(BpfPinTest, RejectedRenamePreservesEntriesAndLinkCounts) {
+  const std::string from = JoinPath(mountpoint_.path(), "from");
+  const std::string to = JoinPath(mountpoint_.path(), "to");
+  const std::string source_dir = JoinPath(from, "child");
+  const std::string destination_dir = JoinPath(to, "child");
+  const std::string nested_dir = JoinPath(destination_dir, "nested");
+  const std::string source_pin = JoinPath(from, "program");
+  const std::string destination_pin = JoinPath(to, "program");
+  ASSERT_THAT(mkdir(from.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(to.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(source_dir.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(destination_dir.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(nested_dir.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(PinProgram(program_.get(), source_pin),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(PinProgram(program_.get(), destination_pin),
+              SyscallSucceedsWithValue(0));
+
+  const struct {
+    const std::string& path;
+    struct stat before;
+  } entries[] = {
+      {from, ASSERT_NO_ERRNO_AND_VALUE(Stat(from))},
+      {to, ASSERT_NO_ERRNO_AND_VALUE(Stat(to))},
+      {source_dir, ASSERT_NO_ERRNO_AND_VALUE(Stat(source_dir))},
+      {destination_dir, ASSERT_NO_ERRNO_AND_VALUE(Stat(destination_dir))},
+      {nested_dir, ASSERT_NO_ERRNO_AND_VALUE(Stat(nested_dir))},
+      {source_pin, ASSERT_NO_ERRNO_AND_VALUE(Stat(source_pin))},
+      {destination_pin, ASSERT_NO_ERRNO_AND_VALUE(Stat(destination_pin))},
+  };
+  ASSERT_THAT(rename(source_dir.c_str(), destination_pin.c_str()),
+              SyscallFailsWithErrno(ENOTDIR));
+  ASSERT_THAT(rename(source_pin.c_str(), destination_dir.c_str()),
+              SyscallFailsWithErrno(EISDIR));
+  ASSERT_THAT(rename(source_dir.c_str(), destination_dir.c_str()),
+              SyscallFailsWithErrno(ENOTEMPTY));
+
+  for (const auto& entry : entries) {
+    SCOPED_TRACE(entry.path);
+    const struct stat after = ASSERT_NO_ERRNO_AND_VALUE(Stat(entry.path));
+    EXPECT_EQ(after.st_ino, entry.before.st_ino);
+    EXPECT_EQ(after.st_nlink, entry.before.st_nlink);
+  }
+}
+
+TEST_F(BpfFsTest, ReplacingEmptyDirectoriesUpdatesParentLinks) {
+  const std::string from = JoinPath(mountpoint_.path(), "from");
+  const std::string to = JoinPath(mountpoint_.path(), "to");
+  const std::string source = JoinPath(from, "source");
+  const std::string destination = JoinPath(to, "destination");
+  const std::string sibling = JoinPath(to, "sibling");
+  ASSERT_THAT(mkdir(from.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(to.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(source.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(destination.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(sibling.c_str(), 0700), SyscallSucceeds());
+  const struct stat from_before = ASSERT_NO_ERRNO_AND_VALUE(Stat(from));
+  const struct stat to_before = ASSERT_NO_ERRNO_AND_VALUE(Stat(to));
+  const struct stat source_before = ASSERT_NO_ERRNO_AND_VALUE(Stat(source));
+  const FileDescriptor replaced = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(destination, O_PATH | O_DIRECTORY));
+
+  ASSERT_THAT(rename(source.c_str(), destination.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Stat(source), PosixErrorIs(ENOENT));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(destination)).st_ino,
+            source_before.st_ino);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(replaced.get())).st_nlink, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(from)).st_nlink + 1,
+            from_before.st_nlink);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(to)).st_nlink, to_before.st_nlink);
+
+  ASSERT_THAT(rename(destination.c_str(), sibling.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Stat(destination), PosixErrorIs(ENOENT));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(sibling)).st_ino,
+            source_before.st_ino);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(to)).st_nlink + 1,
+            to_before.st_nlink);
+}
+
+TEST_F(BpfFsTest, SymlinkDescriptorStatfsReportsEffectiveMountFlags) {
+  const std::string link_path = JoinPath(mountpoint_.path(), "symlink");
+  ASSERT_THAT(symlink("missing", link_path.c_str()), SyscallSucceeds());
+  const TempPath alias = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup bind = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(mountpoint_.path(), alias.path(), "", MS_BIND, "", 0));
+  ASSERT_THAT(mount(nullptr, alias.path().c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  const FileDescriptor original =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(link_path, O_PATH | O_NOFOLLOW));
+  const FileDescriptor bound = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(alias.path(), "symlink"), O_PATH | O_NOFOLLOW));
+  struct statfs st = {};
+  ASSERT_THAT(fstatfs(original.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.f_type, BPF_FS_MAGIC);
+  EXPECT_EQ(st.f_flags & ST_RDONLY, 0);
+  ASSERT_THAT(fstatfs(bound.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.f_type, BPF_FS_MAGIC);
+  EXPECT_NE(st.f_flags & ST_RDONLY, 0);
+}
+
+TEST_F(BpfPinTest, SymlinkRetainsMetadataAndTargetAfterDescriptorClose) {
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_CHOWN)));
+  const std::string program = JoinPath(mountpoint_.path(), "program");
+  const std::string symlink_path = JoinPath(mountpoint_.path(), "alias");
+  ASSERT_THAT(PinProgram(program_.get(), program), SyscallSucceedsWithValue(0));
+  const struct stat target_before = ASSERT_NO_ERRNO_AND_VALUE(Stat(program));
+  ASSERT_THAT(symlink("program", symlink_path.c_str()), SyscallSucceeds());
+  const struct stat initial = ASSERT_NO_ERRNO_AND_VALUE(Lstat(symlink_path));
+  const gid_t group = initial.st_gid == 1 ? 2 : 1;
+  const struct timespec times[] = {{123, 456}, {789, 123}};
+  ASSERT_THAT(lchown(symlink_path.c_str(), -1, group), SyscallSucceeds());
+  ASSERT_THAT(utimensat(AT_FDCWD, symlink_path.c_str(), times,
+                        AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+
+  FileDescriptor link_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(symlink_path, O_PATH | O_NOFOLLOW));
+  link_fd.reset();
+
+  const TempPath alias = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup bind = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(mountpoint_.path(), alias.path(), "", MS_BIND, "", 0));
+  ASSERT_THAT(mount(nullptr, alias.path().c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  const std::string bound_link = JoinPath(alias.path(), "alias");
+  EXPECT_THAT(lchown(bound_link.c_str(), -1, initial.st_gid),
+              SyscallFailsWithErrno(EROFS));
+  const struct timespec changed_times[] = {{234, 0}, {345, 0}};
+  EXPECT_THAT(utimensat(AT_FDCWD, bound_link.c_str(), changed_times,
+                        AT_SYMLINK_NOFOLLOW),
+              SyscallFailsWithErrno(EROFS));
+
+  const struct stat after = ASSERT_NO_ERRNO_AND_VALUE(Lstat(symlink_path));
+  EXPECT_TRUE(S_ISLNK(after.st_mode));
+  EXPECT_EQ(after.st_ino, initial.st_ino);
+  EXPECT_EQ(after.st_gid, group);
+  EXPECT_EQ(after.st_atim.tv_sec, times[0].tv_sec);
+  EXPECT_EQ(after.st_atim.tv_nsec, times[0].tv_nsec);
+  EXPECT_EQ(after.st_mtim.tv_sec, times[1].tv_sec);
+  EXPECT_EQ(after.st_mtim.tv_nsec, times[1].tv_nsec);
+  const struct stat target_after = ASSERT_NO_ERRNO_AND_VALUE(Stat(program));
+  EXPECT_EQ(target_after.st_gid, target_before.st_gid);
+  EXPECT_EQ(target_after.st_mtim.tv_sec, target_before.st_mtim.tv_sec);
+  EXPECT_EQ(target_after.st_mtim.tv_nsec, target_before.st_mtim.tv_nsec);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(ReadLink(bound_link)), "program");
+  EXPECT_NO_ERRNO(GetPinnedProgram(bound_link));
+
+  ASSERT_THAT(unlink(program.c_str()), SyscallSucceeds());
+  EXPECT_THAT(GetPinnedProgram(bound_link), PosixErrorIs(ENOENT));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(ReadLink(bound_link)), "program");
+}
+
+TEST_F(BpfFsTest, GetRejectsOrdinaryFileThroughReadOnlyBind) {
+  const TempPath source = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup tmpfs = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("none", source.path(), "tmpfs", 0, "", 0));
+  const std::string ordinary = JoinPath(source.path(), "ordinary");
+  ASSERT_NO_ERRNO(Open(ordinary, O_CREAT | O_EXCL | O_WRONLY, 0600));
+
+  const TempPath alias = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup bind = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(source.path(), alias.path(), "", MS_BIND, "", 0));
+  ASSERT_THAT(mount(nullptr, alias.path().c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(chmod(ordinary.c_str(), 0640), SyscallSucceeds());
+  const std::string bound_file = JoinPath(alias.path(), "ordinary");
+  ASSERT_THAT(open(bound_file.c_str(), O_WRONLY), SyscallFailsWithErrno(EROFS));
+  ASSERT_THAT(access(bound_file.c_str(), W_OK), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(GetPinnedProgram(bound_file), PosixErrorIs(EACCES));
+  EXPECT_THAT(GetPinnedProgram(bound_file, BPF_F_RDONLY), PosixErrorIs(EACCES));
+  EXPECT_THAT(GetPinnedProgram(bound_file, BPF_F_WRONLY), PosixErrorIs(EACCES));
+  EXPECT_THAT(GetPinnedProgram(JoinPath(alias.path(), "missing")),
+              PosixErrorIs(ENOENT));
+}
+
+TEST_F(BpfPinTest, PinAndGetWithPathFD) {
+  const std::string sub = JoinPath(mountpoint_.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0700), SyscallSucceeds());
+  const FileDescriptor dir_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(sub, O_RDONLY | O_DIRECTORY));
+  const FileDescriptor path_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(sub, O_PATH | O_DIRECTORY));
+
+  EXPECT_THAT(PinProgramAt(program_.get(), dir_fd.get(), "missing_flag", 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(PinProgramAt(program_.get(), 99999, "bad_fd", BPF_F_PATH_FD),
+              SyscallFailsWithErrno(EBADF));
+  ASSERT_THAT(
+      PinProgramAt(program_.get(), dir_fd.get(), "rel_prog", BPF_F_PATH_FD),
+      SyscallSucceedsWithValue(0));
+  EXPECT_THAT(GetPinnedProgramAt(dir_fd.get(), "rel_prog", 0),
+              PosixErrorIs(EINVAL));
+  EXPECT_THAT(GetPinnedProgramAt(99999, "rel_prog", BPF_F_PATH_FD),
+              PosixErrorIs(EBADF));
+
+  const FileDescriptor from_path_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      GetPinnedProgramAt(path_fd.get(), "rel_prog", BPF_F_PATH_FD));
+  const FileDescriptor from_abs =
+      ASSERT_NO_ERRNO_AND_VALUE(GetPinnedProgram(JoinPath(sub, "rel_prog")));
+
+  const TempPath regular_file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor reg_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(regular_file.path(), O_RDONLY));
+  EXPECT_THAT(
+      PinProgramAt(program_.get(), reg_fd.get(), "not_dir", BPF_F_PATH_FD),
+      SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(GetPinnedProgramAt(reg_fd.get(), "not_dir", BPF_F_PATH_FD),
+              PosixErrorIs(ENOTDIR));
+
+  Mounter mounter{ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir())};
+  const Cgroup root = ASSERT_NO_ERRNO_AND_VALUE(mounter.MountCgroup2fs());
+  Cgroup cgroup = ASSERT_NO_ERRNO_AND_VALUE(root.CreateChild("pin-path-fd"));
+  const Cleanup remove_cgroup([&cgroup] { EXPECT_NO_ERRNO(cgroup.Delete()); });
+  const FileDescriptor target =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(cgroup.Path(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(AttachProgram(from_path_fd.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallSucceeds());
+  EXPECT_THAT(AttachProgram(from_abs.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(BpfPinTest, HardLinkOutlivesFirstPinUnlink) {
+  const std::string first = JoinPath(mountpoint_.path(), "first");
+  const std::string second = JoinPath(mountpoint_.path(), "second");
+  ASSERT_THAT(PinProgram(program_.get(), first), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(link(first.c_str(), second.c_str()), SyscallSucceeds());
+  program_.reset();
+
+  ASSERT_THAT(unlink(first.c_str()), SyscallSucceeds());
+  EXPECT_THAT(GetPinnedProgram(first), PosixErrorIs(ENOENT));
+  const FileDescriptor retrieved =
+      ASSERT_NO_ERRNO_AND_VALUE(GetPinnedProgram(second));
+
+  Mounter mounter{ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir())};
+  const Cgroup root = ASSERT_NO_ERRNO_AND_VALUE(mounter.MountCgroup2fs());
+  Cgroup cgroup = ASSERT_NO_ERRNO_AND_VALUE(root.CreateChild("pin-hardlink"));
+  const Cleanup remove_cgroup([&cgroup] { EXPECT_NO_ERRNO(cgroup.Delete()); });
+  const FileDescriptor target =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(cgroup.Path(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(AttachProgram(retrieved.get(), target.get(), BPF_F_ALLOW_MULTI),
+              SyscallSucceeds());
+  BpfAttrProgQuery query = MakeQueryAttr(target.get(), 0, nullptr);
+  ASSERT_THAT(bpf(BPF_PROG_QUERY, &query, sizeof(query)), SyscallSucceeds());
+  EXPECT_EQ(query.prog_cnt, 1);
+
+  ASSERT_THAT(unlink(second.c_str()), SyscallSucceeds());
+  EXPECT_THAT(GetPinnedProgram(second), PosixErrorIs(ENOENT));
+}
+
+TEST_F(BpfPinTest, OpenCreateAndMknodRestrictions) {
+  struct statfs stfs = {};
+  ASSERT_THAT(statfs(mountpoint_.path().c_str(), &stfs), SyscallSucceeds());
+  EXPECT_EQ(stfs.f_type, BPF_FS_MAGIC);
+
+  const std::string pin = JoinPath(mountpoint_.path(), "program");
+  ASSERT_THAT(PinProgram(program_.get(), pin), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(open(pin.c_str(), O_RDONLY), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(
+      open(JoinPath(mountpoint_.path(), "plain").c_str(), O_CREAT | O_RDWR, 0600),
+      SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(mknod(JoinPath(mountpoint_.path(), "node").c_str(),
+                    S_IFIFO | 0600, 0),
+              SyscallFailsWithErrno(EPERM));
+}
+
+TEST_F(BpfFsTest, MountOptionsAndSysFsMountpoint) {
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup custom_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("none", dir.path(), "bpf", 0, "uid=100,gid=200,mode=0750,unknown=1",
+            0));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
+  EXPECT_EQ(st.st_uid, 100);
+  EXPECT_EQ(st.st_gid, 200);
+  EXPECT_EQ(st.st_mode & 07777, 01750);
+  struct statfs stfs = {};
+  ASSERT_THAT(statfs(dir.path().c_str(), &stfs), SyscallSucceeds());
+  EXPECT_EQ(stfs.f_type, BPF_FS_MAGIC);
+
+  if (IsRunningOnGvisor()) {
+    const struct stat sys_bpf = ASSERT_NO_ERRNO_AND_VALUE(Stat("/sys/fs/bpf"));
+    EXPECT_TRUE(S_ISDIR(sys_bpf.st_mode));
+  }
+}
+
+TEST_F(BpfFsTest, FsopenReadOnlyCreatesReadOnlySuperblock) {
+  int raw_fs_fd = syscall(SYS_fsopen, "bpf", 0);
+  SKIP_IF(!IsRunningOnGvisor() && raw_fs_fd < 0 &&
+          (errno == ENOSYS || errno == EPERM));
+  ASSERT_THAT(raw_fs_fd, SyscallSucceeds());
+  const FileDescriptor fs_fd(raw_fs_fd);
+
+  ASSERT_THAT(syscall(SYS_fsconfig, fs_fd.get(), FSCONFIG_SET_FLAG, "ro",
+                      nullptr, 0),
+              SyscallSucceeds());
+  ASSERT_THAT(syscall(SYS_fsconfig, fs_fd.get(), FSCONFIG_CMD_CREATE, nullptr,
+                      nullptr, 0),
+              SyscallSucceeds());
+  int raw_mnt_fd = syscall(SYS_fsmount, fs_fd.get(), 0, 0);
+  ASSERT_THAT(raw_mnt_fd, SyscallSucceeds());
+  const FileDescriptor mnt_fd(raw_mnt_fd);
+
+  const TempPath target = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(syscall(SYS_move_mount, mnt_fd.get(), "", AT_FDCWD,
+                      target.path().c_str(), MOVE_MOUNT_F_EMPTY_PATH),
+              SyscallSucceeds());
+  const Cleanup unmount([path = target.path()] {
+    EXPECT_THAT(umount2(path.c_str(), MNT_DETACH), SyscallSucceeds());
+  });
+
+  EXPECT_THAT(GetPinnedProgram(target.path()), PosixErrorIs(EROFS));
+  EXPECT_THAT(GetPinnedProgram(target.path(), BPF_F_RDONLY),
+              PosixErrorIs(EACCES));
+  EXPECT_THAT(mkdir(JoinPath(target.path(), "sub").c_str(), 0700),
+              SyscallFailsWithErrno(EROFS));
 }
 
 // bpf(2) argument handling
