@@ -336,6 +336,25 @@ func TestLogSysctlPermissionsUseEffectiveUID(t *testing.T) {
 	}
 }
 
+func TestPrintkDevkmsgRequiresTrailingByte(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "printk_devkmsg")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	log.SetDevkmsgMode(kernel.DevkmsgOn)
+	for _, input := range []string{"off", "ratelimit", "off\n\n"} {
+		n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte(input)), vfs.WriteOptions{})
+		if n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) || log.DevkmsgMode() != kernel.DevkmsgOn {
+			t.Fatalf("write %q = %d, %v, mode = %v, want EINVAL and on", input, n, err, log.DevkmsgMode())
+		}
+	}
+	n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("off\n")), vfs.WriteOptions{})
+	if n != 4 || err != nil || log.DevkmsgMode() != kernel.DevkmsgOff {
+		t.Errorf("terminated write = %d, %v, mode = %v, want 4, nil, off", n, err, log.DevkmsgMode())
+	}
+}
+
 func TestNumericLogSysctlPosition(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
