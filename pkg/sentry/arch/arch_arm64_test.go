@@ -64,11 +64,36 @@ func TestARM64MmapLayout(t *testing.T) {
 					t.Fatalf("newMmapLayout(max=%#x, stack=%#x) = %+v, want a valid layout with MaxAddr %#x", scenario.maxAddr, scenario.stackSize, l, want)
 				}
 				pieWindow := min(l.MaxAddr, hostarch.Addr(1)<<tc.pieBits)
+				if tc.pageSize == 16<<10 && (l.BottomUpBase >= pieWindow || l.TopDownBase >= pieWindow) {
+					t.Errorf("mmap bases %#x and %#x must be below %#x", l.BottomUpBase, l.TopDownBase, pieWindow)
+				}
 				if pie := a.pieLoadAddress(l); pie < l.MinAddr || pie >= pieWindow {
 					t.Errorf("PIE address %#x outside [%#x, %#x)", pie, l.MinAddr, pieWindow)
 				}
 			}
 		})
+	}
+}
+
+func TestARM64VA52MmapRandomization16K(t *testing.T) {
+	const (
+		window  = 1 << 47
+		pieBase = window / 3 * 2
+		maxRand = 32 << 40
+	)
+	a := layoutForTaskSize(1<<52, 16<<10)
+	if a.maxMmapRand != maxRand {
+		t.Errorf("mmap randomization bound = %#x, want %#x", a.maxMmapRand, maxRand)
+	}
+	if a.mapWindow != window || pieBase+maxRand > a.mapWindow {
+		t.Fatalf("VA52 map window = %#x, want a 47-bit window covering the full PIE range", a.mapWindow)
+	}
+	l, err := a.newMmapLayout(1<<16, 1<<52, limits.NewLimitSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.pieLoadAddress(l); got < pieBase || got >= pieBase+maxRand {
+		t.Errorf("PIE address = %#x, want [%#x, %#x)", got, pieBase, pieBase+maxRand)
 	}
 }
 

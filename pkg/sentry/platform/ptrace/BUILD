@@ -62,7 +62,15 @@ go_library(
 go_test(
     name = "ptrace_test",
     size = "small",
-    srcs = ["stubfilter_test.go"],
+    srcs = [
+        "ptrace_arm64_test.go",
+        "stubfilter_test.go",
+    ],
     embed = [":ptrace"],
-    deps = ["//pkg/sentry/platform/ptrace/stubfilter"],
+    deps = [
+        "//pkg/hostarch",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/platform/ptrace/stubfilter",
+    ],
 )

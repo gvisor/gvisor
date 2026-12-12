@@ -417,7 +417,7 @@ func (cm *containerManager) CheckRestore(o *sentryapi.RestoreOpts, _ *struct{}) 
 		return err
 	}
 	readers := &restoreReaders{pagesMetadata: pagesMetadata, pagesFile: pagesFile, background: o.Background}
-	readers.stateFile, readers.metadata, err = state.NewStatefileReader(stateFile, nil)
+	readers.stateFile, readers.metadata, err = state.NewStatefileReader(stateFile, nil, cm.l.k.Platform.MaxUserAddress())
 	if err != nil {
 		readers.Close()
 		return fmt.Errorf("creating statefile reader: %w", err)

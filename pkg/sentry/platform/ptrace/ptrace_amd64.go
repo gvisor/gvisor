@@ -24,6 +24,10 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
+func configureAddressSpace(nativeTaskSize uintptr) {
+	stubStart = nativeTaskSize
+}
+
 // archContext is architecture-specific context.
 type archContext struct {
 	// fpLen is the size of the floating point state.
