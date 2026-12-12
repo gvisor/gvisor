@@ -125,7 +125,11 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 		if length > capacity || capacity > math.MaxInt {
 			panic(fmt.Errorf("invalid slice length %d for capacity %d", length, capacity))
 		}
-		return &Slice{Length: length, Capacity: capacity, Ref: d.reference(depth)}
+		ref := d.reference(depth)
+		if capacity != 0 && ref.Root == 0 {
+			panic(fmt.Errorf("nil backing reference for slice with capacity %d", capacity))
+		}
+		return &Slice{Length: length, Capacity: capacity, Ref: ref}
 	default:
 		return loadScalar(r, tag)
 	}

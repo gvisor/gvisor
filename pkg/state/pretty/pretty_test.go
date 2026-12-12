@@ -264,6 +264,8 @@ func TestPrintGraphsRejectsInvalidReferences(t *testing.T) {
 		{"overflow", &wire.Ref{Root: math.MaxUint32 + 1}, "invalid object reference 4294967296 in state graph 1"},
 		{"nested", &wire.Array{Contents: []wire.Object{&wire.Ref{Root: 3}}}, "undefined object reference 3 in state graph 1"},
 		{"slice", &wire.Slice{Capacity: 1, Ref: wire.Ref{Root: 4}}, "undefined object reference 4 in state graph 1"},
+		{"nil-empty-backing", &wire.Slice{Capacity: 1}, "nil backing reference for slice with capacity 1"},
+		{"nil-full-backing", &wire.Slice{Length: 1, Capacity: 1}, "nil backing reference for slice with capacity 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stream bytes.Buffer
@@ -277,6 +279,23 @@ func TestPrintGraphsRejectsInvalidReferences(t *testing.T) {
 				t.Errorf("PrintGraphs error = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestPrintGraphsNilWireSlice(t *testing.T) {
+	var stream bytes.Buffer
+	w := wire.Writer{Writer: &stream}
+	if err := state.WriteHeader(&w, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	wire.Save(&w, wire.Uint(1))
+	wire.Save(&w, &wire.Slice{})
+	var out strings.Builder
+	if err := PrintGraphs(&out, &stream, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := out.String(), "g0r1 = g0r0{len:0,cap:0}\n"; got != want {
+		t.Errorf("PrintGraphs = %q, want %q", got, want)
 	}
 }
 
