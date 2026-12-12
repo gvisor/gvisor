@@ -15,6 +15,7 @@
 package kernel
 
 import (
+	stdcontext "context"
 	"fmt"
 	"io"
 	"math"
@@ -328,6 +329,34 @@ func (k *Kernel) loadMemoryFiles(ctx context.Context, r io.Reader) error {
 	}
 	if err := loadPrivateMemoryFiles(ctx, r, pgalloc.MemoryFileMapFromContext(ctx), FSCheckpointedMemoryFilesFromContext(ctx), &opts); err != nil {
 		return fmt.Errorf("failed to load private MemoryFiles: %w", err)
+	}
+	return nil
+}
+
+// ValidateInlineMemoryFiles checks the framing of the inline MemoryFiles at the end of Sentry state.
+func ValidateInlineMemoryFiles(ctx stdcontext.Context, r io.Reader) error {
+	if err := pgalloc.SkipInlineMemoryFile(r); err != nil {
+		return fmt.Errorf("main MemoryFile: %w", err)
+	}
+	var meta privateMemoryFileMetadata
+	stats, err := state.Load(ctx, r, &meta)
+	if err != nil {
+		return fmt.Errorf("private MemoryFile owners: %w", err)
+	}
+	if stats.ObjectCount() == 0 {
+		return fmt.Errorf("private MemoryFile owners graph has no root record")
+	}
+	for _, owner := range meta.owners {
+		if err := pgalloc.SkipInlineMemoryFile(r); err != nil {
+			return fmt.Errorf("private MemoryFile %q: %w", owner, err)
+		}
+	}
+	var trailing [1]byte
+	if _, err := io.ReadFull(r, trailing[:]); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("unexpected data after inline MemoryFiles")
 	}
 	return nil
 }
