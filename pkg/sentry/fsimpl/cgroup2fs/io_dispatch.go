@@ -144,6 +144,7 @@ func (ic *ioController) retirePolicies() {
 	s.setDefaultWeight(ic, defaultIOWeight)
 	for minor := range ic.policies {
 		s.setPolicy(ic, minor, ioPolicy{})
+		ic.vfs.PutAnonBlockDevMinor(minor)
 	}
 	ic.service = nil
 }

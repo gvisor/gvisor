@@ -137,14 +137,13 @@ type VirtualFilesystem struct {
 	dynCharDevMajorShared map[SharedDynamicCharDevMajorKey]uint32
 
 	// anonBlockDevMinor contains all allocated anonymous block device minor
-	// numbers, mapping each allocated anonymous minor to the number of
-	// references held on it. anonBlockDevMinorNext is a lower bound for the
+	// numbers. anonBlockDevMinorNext is a lower bound for the
 	// smallest unallocated anonymous block device number.
 	// anonBlockDevMinorNext and anonBlockDevMinor are protected by
 	// anonBlockDevMinorMu.
 	anonBlockDevMinorMu   sync.Mutex `state:"nosave"`
 	anonBlockDevMinorNext uint32
-	anonBlockDevMinor     map[uint32]uint64
+	anonBlockDevMinor     map[uint32]anonBlockDevice
 
 	// fsTypes contains all registered FilesystemTypes. fsTypes is protected by
 	// fsTypesMu.
@@ -200,7 +199,7 @@ func (vfs *VirtualFilesystem) Init(ctx context.Context) error {
 	vfs.dynCharDevMajorUsed = make(map[uint32]struct{})
 	vfs.dynCharDevMajorShared = make(map[SharedDynamicCharDevMajorKey]uint32)
 	vfs.anonBlockDevMinorNext = 1
-	vfs.anonBlockDevMinor = make(map[uint32]uint64)
+	vfs.anonBlockDevMinor = make(map[uint32]anonBlockDevice)
 	vfs.fsTypes = make(map[string]*registeredFilesystemType)
 	vfs.filesystems = make(map[*Filesystem]struct{})
 	vfs.mounts.Init()

@@ -225,16 +225,30 @@ func (vfs *VirtualFilesystem) PutDynamicCharDevMajor(major uint32) {
 	delete(vfs.dynCharDevMajorUsed, major)
 }
 
+// +stateify savable
+type anonBlockDevice struct {
+	refs    uint64
+	backing bool
+}
+
 // GetAnonBlockDevMinor allocates and returns an unused minor device number for
 // an "anonymous" block device with major number UNNAMED_MAJOR.
 func (vfs *VirtualFilesystem) GetAnonBlockDevMinor() (uint32, error) {
+	return vfs.allocateAnonBlockDevMinor(anonBlockDevice{refs: 1})
+}
+
+func (vfs *VirtualFilesystem) GetBackingDevMinor() (uint32, error) {
+	return vfs.allocateAnonBlockDevMinor(anonBlockDevice{refs: 1, backing: true})
+}
+
+func (vfs *VirtualFilesystem) allocateAnonBlockDevMinor(dev anonBlockDevice) (uint32, error) {
 	vfs.anonBlockDevMinorMu.Lock()
 	defer vfs.anonBlockDevMinorMu.Unlock()
 	minor := vfs.anonBlockDevMinorNext
 	const maxDevMinor = (1 << 20) - 1
 	for minor < maxDevMinor {
 		if _, ok := vfs.anonBlockDevMinor[minor]; !ok {
-			vfs.anonBlockDevMinor[minor] = 1
+			vfs.anonBlockDevMinor[minor] = dev
 			vfs.anonBlockDevMinorNext = minor + 1
 			return minor, nil
 		}
@@ -249,11 +263,32 @@ func (vfs *VirtualFilesystem) GetAnonBlockDevMinor() (uint32, error) {
 func (vfs *VirtualFilesystem) IncAnonBlockDevMinor(minor uint32) {
 	vfs.anonBlockDevMinorMu.Lock()
 	defer vfs.anonBlockDevMinorMu.Unlock()
-	refs := vfs.anonBlockDevMinor[minor]
-	if refs == 0 {
+	dev := vfs.anonBlockDevMinor[minor]
+	if dev.refs == 0 {
 		panic("retaining an unallocated anonymous device minor")
 	}
-	vfs.anonBlockDevMinor[minor] = refs + 1
+	dev.refs++
+	vfs.anonBlockDevMinor[minor] = dev
+}
+
+func (vfs *VirtualFilesystem) TryIncBackingDevMinor(minor uint32) bool {
+	vfs.anonBlockDevMinorMu.Lock()
+	defer vfs.anonBlockDevMinorMu.Unlock()
+	dev := vfs.anonBlockDevMinor[minor]
+	if !dev.backing {
+		return false
+	}
+	dev.refs++
+	vfs.anonBlockDevMinor[minor] = dev
+	return true
+}
+
+func (vfs *VirtualFilesystem) PutBackingDevMinor(minor uint32) {
+	vfs.anonBlockDevMinorMu.Lock()
+	defer vfs.anonBlockDevMinorMu.Unlock()
+	dev := vfs.anonBlockDevMinor[minor]
+	dev.backing = false
+	vfs.putAnonBlockDevMinorLocked(minor, dev)
 }
 
 // PutAnonBlockDevMinor releases a reference to a minor device number returned
@@ -263,8 +298,13 @@ func (vfs *VirtualFilesystem) IncAnonBlockDevMinor(minor uint32) {
 func (vfs *VirtualFilesystem) PutAnonBlockDevMinor(minor uint32) {
 	vfs.anonBlockDevMinorMu.Lock()
 	defer vfs.anonBlockDevMinorMu.Unlock()
-	if refs := vfs.anonBlockDevMinor[minor]; refs > 1 {
-		vfs.anonBlockDevMinor[minor] = refs - 1
+	vfs.putAnonBlockDevMinorLocked(minor, vfs.anonBlockDevMinor[minor])
+}
+
+func (vfs *VirtualFilesystem) putAnonBlockDevMinorLocked(minor uint32, dev anonBlockDevice) {
+	if dev.refs > 1 {
+		dev.refs--
+		vfs.anonBlockDevMinor[minor] = dev
 		return
 	}
 	delete(vfs.anonBlockDevMinor, minor)

@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 func TestIOChargesRemainInAncestorsAfterDetach(t *testing.T) {
@@ -57,18 +58,21 @@ func TestIOStatRetainsDeviceIdentityAcrossRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer devs.Release(ctx)
-	first, err := devs.GetAnonBlockDevMinor()
+	first, err := devs.GetBackingDevMinor()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer devs.PutAnonBlockDevMinor(first)
+	defer devs.PutBackingDevMinor(first)
 
 	root := &ioController{vfs: devs, scheduler: &ioScheduler{}}
 	defer root.detach()
 	child := &ioController{vfs: devs, parent: root, scheduler: root.scheduler, depth: 1}
 	defer child.detach()
 	child.AccountRead(linux.UNNAMED_MAJOR, first, 21)
-	root.scheduler.setPolicy(child, first, ioPolicy{limits: ioLimits{wiops: 4}})
+	limits := &ioControl{io: child, name: "io.max"}
+	if _, err := limits.Write(ctx, nil, usermem.BytesIOSequence([]byte(fmt.Sprintf("0:%d wiops=4", first))), 0); err != nil {
+		t.Fatal(err)
+	}
 
 	var saved bytes.Buffer
 	if _, err := state.Save(ctx, &saved, &child); err != nil {
@@ -95,7 +99,7 @@ func TestIOStatRetainsDeviceIdentityAcrossRestore(t *testing.T) {
 		t.Errorf("retired io.stat read = %v, want ENODEV", err)
 	}
 	restored.AccountWrite(linux.UNNAMED_MAJOR, first, 17)
-	restoredDevs.PutAnonBlockDevMinor(first)
+	restoredDevs.PutBackingDevMinor(first)
 
 	second, err := restoredDevs.GetAnonBlockDevMinor()
 	if err != nil {
