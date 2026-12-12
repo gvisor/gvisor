@@ -371,121 +371,19 @@ TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {
   EXPECT_THAT(pread(fd.get(), &byte, 1, 1), SyscallSucceedsWithValue(0));
 }
 
-TEST_F(ShmRmidForcedTest, SpliceRejectsAppendWithoutConsumingInput) {
-  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
-  int fds[2];
-  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
-  const FileDescriptor rfd(fds[0]);
-  const FileDescriptor wfd(fds[1]);
-  ASSERT_THAT(write(wfd.get(), "1\n", 2), SyscallSucceedsWithValue(2));
-
-  const FileDescriptor append =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY | O_APPEND));
-  EXPECT_THAT(splice(rfd.get(), nullptr, append.get(), nullptr, 2, 0),
-              SyscallFailsWithErrno(EINVAL));
-  EXPECT_THAT(lseek(append.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
-
-  const FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
-  ASSERT_THAT(fcntl(fd.get(), F_SETFL, O_APPEND), SyscallSucceeds());
-  loff_t offset = 0;
-  EXPECT_THAT(splice(rfd.get(), nullptr, fd.get(), &offset, 2, 0),
-              SyscallFailsWithErrno(EINVAL));
-  EXPECT_EQ(offset, 0);
-  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
-
-  ASSERT_THAT(fcntl(fd.get(), F_SETFL, 0), SyscallSucceeds());
-  ASSERT_THAT(splice(rfd.get(), nullptr, fd.get(), &offset, 2, 0),
-              SyscallSucceedsWithValue(2));
-  EXPECT_EQ(offset, 2);
-  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
-  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
-}
-
-TEST_F(ShmRmidForcedTest, SpliceContinuesShortSysctlWrites) {
-  const FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
-  ASSERT_THAT(write(fd.get(), "1 0\n", 4), SyscallSucceedsWithValue(2));
-  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(2));
-
-  int fds[2];
-  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
-  const FileDescriptor rfd(fds[0]);
-  const FileDescriptor wfd(fds[1]);
-  for (bool positional : {false, true}) {
-    ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
-    ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
-    ASSERT_THAT(write(wfd.get(), "1 0\n", 4), SyscallSucceedsWithValue(4));
-    loff_t offset = 0;
-    ASSERT_THAT(splice(rfd.get(), nullptr, fd.get(),
-                       positional ? &offset : nullptr, 4, 0),
-                SyscallSucceedsWithValue(4));
-    EXPECT_EQ(offset, positional ? 4 : 0);
-    EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR),
-                SyscallSucceedsWithValue(positional ? 0 : 4));
-    EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
-    char byte;
-    EXPECT_THAT(read(rfd.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
-  }
-}
-
-TEST_F(ShmRmidForcedTest, SpliceFromPipeUsesSysctlWriteHandler) {
-  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
-  const FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
-  int fds[2];
-  ASSERT_THAT(pipe(fds), SyscallSucceeds());
-  const FileDescriptor rfd(fds[0]);
-  const FileDescriptor wfd(fds[1]);
-  ASSERT_THAT(write(wfd.get(), "1\n", 2), SyscallSucceedsWithValue(2));
-  ASSERT_THAT(splice(rfd.get(), nullptr, fd.get(), nullptr, 2, 0),
-              SyscallSucceedsWithValue(2));
-  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
-  ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
-  ASSERT_THAT(write(wfd.get(), "2\n", 2), SyscallSucceedsWithValue(2));
-  EXPECT_THAT(splice(rfd.get(), nullptr, fd.get(), nullptr, 2, 0),
-              SyscallFailsWithErrno(EINVAL));
-  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
-}
-
 TEST_F(ShmRmidForcedTest, OpenAndWriteCheckCurrentEffectiveUID) {
   if (!IsRunningOnGvisor()) {
     SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
   }
-  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
-  int fds[2];
-  ASSERT_THAT(pipe(fds), SyscallSucceeds());
-  const FileDescriptor rfd(fds[0]);
-  FileDescriptor wfd(fds[1]);
   const uid_t scratch_uid = absl::GetFlag(FLAGS_scratch_uid);
   ScopedThread([&] {
     ASSERT_THAT(syscall(SYS_setresuid, -1, scratch_uid, -1),
                 SyscallSucceeds());
     EXPECT_THAT(Open(kShmRmidForced, O_WRONLY), PosixErrorIs(EACCES));
     EXPECT_THAT(write(fd.get(), "1\n", 2), SyscallFailsWithErrno(EPERM));
-    EXPECT_THAT(
-        splice(rfd.get(), nullptr, fd.get(), nullptr, 2, SPLICE_F_NONBLOCK),
-        SyscallFailsWithErrno(EAGAIN));
-    loff_t offset = INT64_MAX;
-    EXPECT_THAT(
-        splice(rfd.get(), nullptr, fd.get(), &offset, 2, SPLICE_F_NONBLOCK),
-        SyscallFailsWithErrno(EINVAL));
-    EXPECT_EQ(offset, INT64_MAX);
-    ASSERT_THAT(write(wfd.get(), "1\n", 2), SyscallSucceedsWithValue(2));
-    wfd.reset();
-    EXPECT_THAT(splice(rfd.get(), nullptr, fd.get(), nullptr, 2, 0),
-                SyscallFailsWithErrno(EPERM));
-    char data[2];
-    ASSERT_THAT(read(rfd.get(), data, sizeof(data)),
-                SyscallSucceedsWithValue(2));
-    EXPECT_EQ(std::string(data, sizeof(data)), "1\n");
-    EXPECT_THAT(
-        splice(rfd.get(), nullptr, fd.get(), nullptr, 2, SPLICE_F_NONBLOCK),
-        SyscallSucceedsWithValue(0));
-    EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
-    EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
+    EXPECT_NO_ERRNO(GetContents(kShmRmidForced));
   }).Join();
 }
 

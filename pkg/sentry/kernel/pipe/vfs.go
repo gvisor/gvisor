@@ -281,50 +281,44 @@ func (fd *VFSPipeFD) SetPipeSize(size int64) (int64, error) {
 
 // SpliceToNonPipe performs a splice operation from fd to a non-pipe file.
 func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescription, off, count int64) (int64, error) {
-	var total int64
-	var err error
 	fd.pipe.mu.Lock()
-	for total < count {
-		if ctx.Interrupted() {
-			err = linuxerr.ErrInterrupted
-			break
-		}
-		if fd.pipe.size == 0 {
-			if total == 0 && fd.pipe.HasWriters() {
-				err = linuxerr.ErrWouldBlock
-			}
-			break
-		}
-		remaining := min(count-total, fd.pipe.size)
-		src := usermem.IOSequence{
-			IO:    fd,
-			Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(remaining)}),
-		}
-		fd.lastAddr = 0
-		var n int64
-		if off == -1 {
-			n, err = out.Write(ctx, src, vfs.WriteOptions{})
-		} else {
-			n, err = out.PWrite(ctx, src, off+total, vfs.WriteOptions{})
-		}
-		fd.pipe.consumeLocked(n)
-		total += n
-		if n == 0 || err != nil {
-			break
-		}
+
+	// Cap the sequence at number of bytes actually available.
+	if count > fd.pipe.size {
+		count = fd.pipe.size
 	}
+	src := usermem.IOSequence{
+		IO:    fd,
+		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
+	}
+
+	var (
+		n   int64
+		err error
+	)
+	fd.lastAddr = 0
+	if off == -1 {
+		n, err = out.Write(ctx, src, vfs.WriteOptions{})
+	} else {
+		n, err = out.PWrite(ctx, src, off, vfs.WriteOptions{})
+	}
+	// Implementations of out.[P]Write() that ignore written data (e.g.
+	// /dev/null) may skip calling src.CopyIn[To](), so:
+	//
+	// - We must call Pipe.consumeLocked() here rather than in fd.CopyIn[To]().
+	//
+	// - We must check if Pipe.peekLocked() would have returned ErrWouldBlock.
+	fd.pipe.consumeLocked(n)
+	if n == 0 && err == nil && fd.pipe.size == 0 && fd.pipe.HasWriters() {
+		err = linuxerr.ErrWouldBlock
+	}
+
 	fd.pipe.mu.Unlock()
 
-	if total == 0 {
-		return 0, err
+	if n > 0 {
+		fd.pipe.queue.Notify(waiter.WritableEvents)
 	}
-	fd.pipe.queue.Notify(waiter.WritableEvents)
-	if err == linuxerr.ErrExceedsFileSizeLimit {
-		if sendSig := linux.SignalNoInfoFuncFromContext(ctx); sendSig != nil {
-			sendSig(linux.SIGXFSZ)
-		}
-	}
-	return total, nil
+	return n, err
 }
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
