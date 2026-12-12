@@ -294,6 +294,7 @@ func (s *Stack) newVxlan(ctx context.Context, msg *nlmsg.Message, attrs, info ma
 			return syserr.ErrInvalidArgument
 		}
 		cfg.MTU = value
+		delete(attrs, linux.IFLA_MTU)
 	}
 	ep, verr := vxlan.New(s.Stack, cfg)
 	if verr != nil {

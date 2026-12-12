@@ -88,9 +88,16 @@ go_test(
     srcs = ["vxlan_test.go"],
     embed = [":netstack"],
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/marshal/primitive",
         "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/syserr",
+        "//pkg/tcpip/link/channel",
         "//pkg/tcpip/link/vxlan",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/stack",
+        "//pkg/tcpip/transport/udp",
     ],
 )
 
