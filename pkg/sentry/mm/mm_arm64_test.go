@@ -34,7 +34,7 @@ func TestVA52DefaultMapWindow(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^TestVA52DefaultMapWindow$")
 		cmd.Env = append(os.Environ(), child+"=1")
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("testing 16 KiB guest: %v\n%s", err, out)
+			t.Fatalf("testing VA52 guest: %v\n%s", err, out)
 		}
 		return
 	}
@@ -65,6 +65,24 @@ func TestVA52DefaultMapWindow(t *testing.T) {
 			t.Errorf("fallback for hint %#x = (%#x, %v), want a page below %#x", hint, got, err, end)
 		}
 	}
+	for _, tc := range []struct {
+		shift  uint
+		window hostarch.Addr
+	}{
+		{12, 1 << 48},
+		{14, 1 << 47},
+		{16, 1 << 48},
+	} {
+		checkVA52Mappings(t, tc.shift, tc.window)
+	}
+}
+
+func checkVA52Mappings(t *testing.T, shift uint, window hostarch.Addr) {
+	t.Helper()
+	defer hostarch.SetPageShiftForTesting(shift)()
+	arch.ConfigureAddressSpace(1 << 52)
+	const high = 1 << 49
+	page := uint64(1) << shift
 	for _, stackLimit := range []uint64{8 << 20, limits.Infinity} {
 		ls := limits.NewLimitSet()
 		ls.SetUnchecked(limits.Stack, limits.Limit{Cur: stackLimit, Max: stackLimit})
@@ -77,21 +95,21 @@ func TestVA52DefaultMapWindow(t *testing.T) {
 		mm := &MemoryManager{layout: layout}
 		addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: page, Private: true})
 		if err != nil || addr >= window {
-			t.Errorf("unhinted mmap with stack limit %#x = (%#x, %v), want below %#x", stackLimit, addr, err, window)
+			t.Errorf("unhinted mmap with page size %d and stack limit %#x = (%#x, %v), want below %#x", page, stackLimit, addr, err, window)
 		}
 		stack, err := mm.MapStack(ctx)
 		if err != nil || stack.End > window {
-			t.Errorf("stack with limit %#x = (%v, %v), want end at or below %#x", stackLimit, stack, err, window)
+			t.Errorf("stack with page size %d and stack limit %#x = (%v, %v), want end at or below %#x", page, stackLimit, stack, err, window)
 		}
 		for _, opts := range []memmap.MMapOpts{
 			{Addr: high, Length: page, Private: true},
-			{Addr: high + page, Length: page, Private: true, Fixed: true},
+			{Addr: high + hostarch.Addr(page), Length: page, Private: true, Fixed: true},
 		} {
 			if got, err := mm.MMap(ctx, opts); err != nil || got != opts.Addr {
 				t.Errorf("high mmap = (%#x, %v), want %#x", got, err, opts.Addr)
 			}
 		}
-		if got, err := mm.MMap(ctx, memmap.MMapOpts{Length: window, Private: true}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if got, err := mm.MMap(ctx, memmap.MMapOpts{Length: uint64(window), Private: true}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 			t.Errorf("unhinted mmap larger than default window = (%#x, %v), want ENOMEM", got, err)
 		}
 	}
