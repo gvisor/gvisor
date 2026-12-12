@@ -77,7 +77,7 @@ func SyncFileRange(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (u
 	flags := args[3].Uint()
 
 	// Check for negative values and overflow.
-	if offset < 0 || offset+nbytes < 0 {
+	if offset < 0 || nbytes < 0 || offset+nbytes < 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 	if flags&^(linux.SYNC_FILE_RANGE_WAIT_BEFORE|linux.SYNC_FILE_RANGE_WRITE|linux.SYNC_FILE_RANGE_WAIT_AFTER) != 0 {
