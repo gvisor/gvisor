@@ -199,7 +199,7 @@ TEST_F(ShmRmidForcedTest, CreatorExitReclaimsUnattachedSegment) {
 TEST_F(ShmRmidForcedTest, InvalidUnsharePreservesCreatorSegment) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const key_t key = getpid();
-  constexpr uint64_t kInvalidFlags[] = {1ULL << 48, CLONE_PARENT_SETTID};
+  constexpr uint64_t kInvalidFlags[] = {1ULL << 48, CLONE_CHILD_SETTID};
   ASSERT_THAT(InForkedProcess([&] {
                 const int id = TEST_CHECK_NO_ERRNO_AND_VALUE(
                     ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
