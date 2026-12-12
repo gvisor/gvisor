@@ -277,6 +277,28 @@ TEST(MadviseDontforkTest, AddressLength) {
   EXPECT_THAT(madvise(addr, kPageSize, MADV_DONTFORK), SyscallSucceeds());
 }
 
+TEST(MadviseIgnoredAdviceTest, ValidatesAddrRange) {
+  auto m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  char* addr = static_cast<char*>(m.ptr());
+  ASSERT_THAT(munmap(addr + kPageSize, kPageSize), SyscallSucceeds());
+
+  for (int advice : {MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED,
+                     MADV_NOHUGEPAGE, MADV_DONTDUMP, MADV_DODUMP}) {
+    // Address must be page aligned.
+    EXPECT_THAT(madvise(addr + 1, kPageSize, advice),
+                SyscallFailsWithErrno(EINVAL));
+    // Length must not roll over after rounding up.
+    EXPECT_THAT(madvise(addr, std::numeric_limits<size_t>::max(), advice),
+                SyscallFailsWithErrno(EINVAL));
+    // Range must be mapped.
+    EXPECT_THAT(madvise(addr + kPageSize, kPageSize, advice),
+                SyscallFailsWithErrno(ENOMEM));
+    // Mapped range succeeds.
+    EXPECT_THAT(madvise(addr, kPageSize, advice), SyscallSucceeds());
+  }
+}
+
 TEST(MadviseDontforkTest, DontforkShared) {
   // Mmap two shared file-backed pages and MADV_DONTFORK the second page.
   TempPath f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(

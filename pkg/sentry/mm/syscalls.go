@@ -1405,6 +1405,30 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 	return nil
 }
 
+// ValidateMadviseRange checks the addr and length arguments of madvise(2) for
+// advice that does not otherwise modify mm. It returns EINVAL for an unaligned
+// addr or an overflowing length, and ENOMEM if any part of the range is not
+// mapped.
+//
+// +checklocksexclude:mm.mappingMu
+func (mm *MemoryManager) ValidateMadviseRange(addr hostarch.Addr, length uint64) error {
+	addr = hostarch.UntaggedUserAddr(addr)
+	ar, err := madviseAddrRange(addr, length)
+	if err != nil {
+		return err
+	}
+	if length == 0 {
+		return nil
+	}
+
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	if uint64(mm.vmas.SpanRange(ar)) != uint64(ar.Length()) {
+		return linuxerr.ENOMEM
+	}
+	return nil
+}
+
 // SetDontFork implements the semantics of madvise MADV_DONTFORK.
 //
 // Preconditions: addr and length are page-aligned.
