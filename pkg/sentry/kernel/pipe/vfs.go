@@ -282,6 +282,14 @@ func (fd *VFSPipeFD) SetPipeSize(size int64) (int64, error) {
 // SpliceToNonPipe performs a splice operation from fd to a non-pipe file.
 func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescription, off, count int64) (int64, error) {
 	fd.pipe.mu.Lock()
+	if fd.pipe.size == 0 {
+		hasWriters := fd.pipe.HasWriters()
+		fd.pipe.mu.Unlock()
+		if hasWriters && count != 0 {
+			return 0, linuxerr.ErrWouldBlock
+		}
+		return 0, nil
+	}
 
 	// Cap the sequence at number of bytes actually available.
 	if count > fd.pipe.size {
@@ -302,17 +310,7 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 	} else {
 		n, err = out.PWrite(ctx, src, off, vfs.WriteOptions{})
 	}
-	// Implementations of out.[P]Write() that ignore written data (e.g.
-	// /dev/null) may skip calling src.CopyIn[To](), so:
-	//
-	// - We must call Pipe.consumeLocked() here rather than in fd.CopyIn[To]().
-	//
-	// - We must check if Pipe.peekLocked() would have returned ErrWouldBlock.
 	fd.pipe.consumeLocked(n)
-	if n == 0 && err == nil && fd.pipe.size == 0 && fd.pipe.HasWriters() {
-		err = linuxerr.ErrWouldBlock
-	}
-
 	fd.pipe.mu.Unlock()
 
 	if n > 0 {
