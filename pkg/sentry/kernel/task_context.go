@@ -125,7 +125,7 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 			return t.SendSignal(SignalInfoNoInfo(sig, t, t))
 		}
 	case pgalloc.CtxMemoryCgroupID:
-		return t.memCgID.Load()
+		return &t.memCgID
 	case pgalloc.CtxMemoryFile:
 		return t.k.mf
 	case platform.CtxPlatform:

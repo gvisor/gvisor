@@ -121,7 +121,7 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		if pma.needCOW {
 			perms.Write = false
 		}
-		if perms.Any() { // MapFile precondition
+		if !pma.nonresident && perms.Any() { // MapFile precondition
 			// If the length of the mapping exceeds singleMapThreshold, call
 			// AddressSpace.MapFile() on singleMapThreshold-aligned chunks so
 			// we can check ctx.Killed() reasonably frequently.

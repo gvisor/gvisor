@@ -66,6 +66,7 @@ func (f *MemoryFile) ResourceID() checkpoint.ResourceID {
 func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 	pb := &pgallocpb.MemoryFileMetadataProto{
 		Version:     1,
+		SwapPages:   uint64(f.swap.pages),
 		Subreleased: make(map[uint64]uint64, len(f.subreleased)),
 	}
 	for k, v := range f.subreleased {
@@ -80,13 +81,18 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 	}
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		val := s.Value()
-		pb.MemAcct = append(pb.MemAcct, &pgallocpb.MemAcctRangeProto{
+		entry := &pgallocpb.MemAcctRangeProto{
 			Start:          s.Start(),
 			End:            s.End(),
 			Kind:           uint32(val.kind),
 			MemCgId:        val.memCgID,
 			KnownCommitted: val.knownCommitted,
-		})
+		}
+		if val.swap != nil {
+			pb.Version = 2
+			entry.SwapData = val.swap.data
+		}
+		pb.MemAcct = append(pb.MemAcct, entry)
 	}
 	for s := f.unfreeSmall.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		val := s.Value()
@@ -120,7 +126,7 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 }
 
 func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
-	if pb.Version != 1 {
+	if pb.Version != 1 && pb.Version != 2 {
 		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
 	}
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
@@ -136,12 +142,35 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	f.chunks.Store(&chunks)
 
 	f.memAcct.RemoveAll()
+	var scratch []byte
 	for _, s := range pb.MemAcct {
-		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfo{
+		fr := memmap.FileRange{Start: s.Start, End: s.End}
+		ma := memAcctInfo{
 			kind:           usage.MemoryKind(s.Kind),
 			memCgID:        s.MemCgId,
 			knownCommitted: s.KnownCommitted,
-		})
+		}
+		if len(s.SwapData) != 0 {
+			if pb.Version != 2 || ma.knownCommitted || ma.kind != usage.Anonymous ||
+				!fr.WellFormed() || !hostarch.IsPageAligned(fr.Start) || fr.Length() != uint64(hostarch.PageSize) || fr.End > f.TotalSize() {
+				return fmt.Errorf("invalid swapped memory range %v", fr)
+			}
+			slot, err := f.swap.reserve(s.SwapData)
+			if err != nil {
+				return fmt.Errorf("cannot admit swapped range %v: %w", fr, err)
+			}
+			if scratch == nil {
+				scratch = make([]byte, hostarch.PageSize)
+			}
+			if err := f.swap.read(slot, scratch); err != nil {
+				return fmt.Errorf("invalid swap data at %v: %w", fr, err)
+			}
+			ma.swap = slot
+		}
+		f.memAcct.InsertRange(fr, ma)
+	}
+	if uint64(f.swap.pages) != pb.SwapPages {
+		return fmt.Errorf("loaded %d swap slots, metadata specifies %d", f.swap.pages, pb.SwapPages)
 	}
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {
@@ -483,6 +512,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		switch {
 		case scanErr != nil:
 			// Keep resetting commitSeq above; the save fails below.
+		case ma.swap != nil:
+			// The compressed slot, not the hole in the backing file, is authoritative.
+			alreadyUncommittedBytes += fr.Length()
 		case wasCommitted && !opts.ExcludeCommittedZeroPages:
 			alreadyCommittedBytes += fr.Length()
 			maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)

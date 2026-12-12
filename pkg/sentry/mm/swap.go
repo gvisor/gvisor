@@ -1,0 +1,126 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mm
+
+import (
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+)
+
+// SwapOut reclaims up to target bytes of private anonymous memory charged to
+// id. The caller must hold a user reference. A bounded pass limits the time
+// for which page faults and sentry I/O are excluded.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+
+	var reclaimed uint64
+	var lastErr error
+	addr := mm.swapCursor
+	endScan := ^hostarch.Addr(0)
+	for attempts := 0; attempts < 256 && reclaimed < target; {
+		pseg := mm.pmas.LowerBoundSegment(addr)
+		if !pseg.Ok() || pseg.Start() >= endScan || addr >= endScan {
+			addr = 0
+			if mm.swapCursor == 0 || endScan == mm.swapCursor {
+				break
+			}
+			endScan = mm.swapCursor
+			continue
+		}
+		if p := pseg.ValuePtr(); !p.private || p.nonresident {
+			addr = pseg.End()
+			continue
+		}
+		addr = max(addr, pseg.Start())
+		vseg := mm.vmas.FindSegment(addr)
+		end := min(pseg.End(), vseg.End(), endScan)
+		v := vseg.ValuePtr()
+		if v.mappable != nil || v.mlockMode != memmap.MLockNone || v.eagerForkCopy {
+			addr = end
+			continue
+		}
+		fr := pseg.fileRangeOf(hostarch.AddrRange{Start: addr, End: end})
+		off, ok := mm.mf.NextSwapCandidate(fr, id)
+		if !ok {
+			addr = end
+			continue
+		}
+		addr += hostarch.Addr(off - fr.Start)
+		ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(hostarch.PageSize)}
+		addr = ar.End
+		if shared, ok := mm.mf.FirstSharedRange(memmap.FileRange{Start: off, End: fr.End}); ok && shared.Start == off {
+			addr = ar.Start + hostarch.Addr(shared.Length())
+			continue
+		}
+		attempts++
+		mm.unmapASLocked(ar)
+		if err := mm.mf.SwapOut(off, id); err != nil {
+			lastErr = err
+			if err == linuxerr.ENOSPC {
+				break
+			}
+			continue
+		}
+		p := mm.pmas.Isolate(pseg, ar).ValuePtr()
+		p.nonresident = true
+		p.internalMappings = safemem.BlockSeq{}
+		mm.removeRSSLocked(ar)
+		mm.swappedBytes += uint64(ar.Length())
+		reclaimed += uint64(ar.Length())
+	}
+	mm.swapCursor = addr
+	return reclaimed, lastErr
+}
+
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) swapInLocked(pseg pmaIterator) error {
+	p := pseg.ValuePtr()
+	if err := mm.mf.SwapIn(p.off); err != nil {
+		return err
+	}
+	p.nonresident = false
+	mm.swappedBytes -= uint64(pseg.Range().Length())
+	mm.addRSSLocked(pseg.Range())
+	return nil
+}
+
+// SwappedBytes returns the size of private mappings awaiting page-in.
+//
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) SwappedBytes() uint64 {
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	return mm.swappedBytes
+}
+
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) dropPMALocked(pseg pmaIterator) pmaIterator {
+	p := pseg.ValuePtr()
+	if p.nonresident {
+		mm.swappedBytes -= uint64(pseg.Range().Length())
+	} else {
+		mm.removeRSSLocked(pseg.Range())
+	}
+	p.file.DecRef(pseg.fileRange())
+	return mm.pmas.Remove(pseg).NextSegment()
+}

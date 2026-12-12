@@ -325,7 +325,7 @@ func (rf *regularFile) CopyMapping(ctx context.Context, ms memmap.MappingSpace, 
 
 // Translate implements memmap.Mappable.Translate.
 func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 	mayHuge := rf.huge && rf.inode.fs.mf.HugepagesEnabled()
 
 	// Constrain allocation to required, rounded to the nearest
@@ -384,10 +384,10 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		allocMode = pgalloc.AllocateCallerIndirectCommit
 	}
 	pagesAlloced, cerr := rf.data.Fill(ctx, required, fillRange, rf.size.RacyLoad(), rf.inode.fs.mf, pgalloc.AllocOpts{
-		Kind:    rf.memoryUsageKind,
-		MemCgID: memCgID,
-		Mode:    allocMode,
-		Huge:    mayHuge,
+		Kind:   rf.memoryUsageKind,
+		Charge: charge,
+		Mode:   allocMode,
+		Huge:   mayHuge,
 	}, nil)
 	// rf.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
@@ -478,7 +478,7 @@ func (fd *regularFileFD) Release(context.Context) {
 // Allocate implements vfs.FileDescriptionImpl.Allocate.
 func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
 	f := fd.inode().impl.(*regularFile)
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 
 	// To be consistent with Linux, inode.mu must be locked throughout.
 	f.inode.mu.Lock()
@@ -503,7 +503,7 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 			newSize = curPgEnd
 		}
 		required := memmap.MappableRange{Start: curPgStart, End: curPgEnd}
-		if err := f.allocateLocked(ctx, mode, newSize, required, memCgID); err != nil {
+		if err := f.allocateLocked(ctx, mode, newSize, required, charge); err != nil {
 			return err
 		}
 		// This loop can take a long time to process, so periodically check for
@@ -522,7 +522,7 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 // - rf.inode.mu is locked.
 // - required must be page-aligned.
 // - required.Start < newSize <= required.End.
-func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64, required memmap.MappableRange, memCgID uint32) error {
+func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64, required memmap.MappableRange, charge pgalloc.MemoryCgroupCharge) error {
 	rf.dataMu.Lock()
 	defer rf.dataMu.Unlock()
 
@@ -549,10 +549,10 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 		allocMode = pgalloc.AllocateAndWritePopulate
 	}
 	pagesAlloced, err := rf.data.Fill(ctx, required, required, newSize, rf.inode.fs.mf, pgalloc.AllocOpts{
-		Kind:    rf.memoryUsageKind,
-		MemCgID: memCgID,
-		Mode:    allocMode,
-		Huge:    rf.huge && rf.inode.fs.mf.HugepagesEnabled(),
+		Kind:   rf.memoryUsageKind,
+		Charge: charge,
+		Mode:   allocMode,
+		Huge:   rf.huge && rf.inode.fs.mf.HugepagesEnabled(),
 	}, nil /* r */)
 	// f.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
@@ -590,9 +590,7 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		return 0, nil
 	}
 	f := fd.inode().impl.(*regularFile)
-	// memCgID can be 0 here because regularFileReadWriter.ReadToBlocks() never
-	// allocates from pgalloc.
-	rw := getRegularFileReadWriter(f, offset, 0)
+	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupCharge{})
 	n, err := dst.CopyOutFrom(ctx, rw)
 	putRegularFileReadWriter(rw)
 	fd.inode().touchAtime(fd.vfsfd.Mount())
@@ -654,7 +652,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	src = src.TakeFirst64(srclen)
 
 	// Perform the write.
-	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupIDFromContext(ctx))
+	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupChargeFromContext(ctx))
 	n, err := src.CopyInTo(ctx, rw)
 
 	f.inode.touchCMtimeLocked()
@@ -729,9 +727,7 @@ type regularFileReadWriter struct {
 	// different from the FD offset if PRead/PWrite is used.
 	off uint64
 
-	// memCgID is the memory cgroup ID used for accounting the allocated
-	// pages.
-	memCgID uint32
+	charge pgalloc.MemoryCgroupCharge
 }
 
 var regularFileReadWriterPool = sync.Pool{
@@ -740,16 +736,17 @@ var regularFileReadWriterPool = sync.Pool{
 	},
 }
 
-func getRegularFileReadWriter(file *regularFile, offset int64, memCgID uint32) *regularFileReadWriter {
+func getRegularFileReadWriter(file *regularFile, offset int64, charge pgalloc.MemoryCgroupCharge) *regularFileReadWriter {
 	rw := regularFileReadWriterPool.Get().(*regularFileReadWriter)
 	rw.file = file
 	rw.off = uint64(offset)
-	rw.memCgID = memCgID
+	rw.charge = charge
 	return rw
 }
 
 func putRegularFileReadWriter(rw *regularFileReadWriter) {
 	rw.file = nil
+	rw.charge = pgalloc.MemoryCgroupCharge{}
 	regularFileReadWriterPool.Put(rw)
 }
 
@@ -919,9 +916,9 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 				allocMode = pgalloc.AllocateCallerIndirectCommit
 			}
 			fr, err := fs.mf.Allocate(gapMR.Length(), pgalloc.AllocOpts{
-				Kind:    rw.file.memoryUsageKind,
-				MemCgID: rw.memCgID,
-				Mode:    allocMode,
+				Kind:   rw.file.memoryUsageKind,
+				Charge: rw.charge,
+				Mode:   allocMode,
 				// TODO: If mayHuge is true and gap spans at least one aligned
 				// hugepage, but either start or end are not hugepage-aligned,
 				// consider allocating small pages on either end and huge pages
