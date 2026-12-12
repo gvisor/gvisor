@@ -123,8 +123,14 @@ func (s *ioScheduler) setPolicy(ic *ioController, minor uint32, p ioPolicy) {
 		}
 		ic.policies[minor] = p
 	}
-	if old.limits != p.limits {
-		delete(ic.service, minor)
+	if state, ok := ic.service[minor]; ok && old.limits != p.limits {
+		if old.limits.rbps != p.limits.rbps || old.limits.riops != p.limits.riops {
+			state.nextRead = time.Time{}
+		}
+		if old.limits.wbps != p.limits.wbps || old.limits.wiops != p.limits.wiops {
+			state.nextWrite = time.Time{}
+		}
+		ic.service[minor] = state
 	}
 	if d := s.devices[minor]; d != nil {
 		d.notify()

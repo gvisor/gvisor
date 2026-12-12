@@ -195,6 +195,49 @@ func TestIOPauseDrainsAcceptedWritesAndPreservesDebt(t *testing.T) {
 	})
 }
 
+func TestIOReadPolicyChangePreservesWriteService(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &ioScheduler{}
+		root := &ioController{scheduler: s}
+		group := &ioController{parent: root, scheduler: s, depth: 1}
+		leaf := &ioController{parent: group, scheduler: s, depth: 2}
+		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		policy := ioPolicy{limits: ioLimits{wbps: 1}}
+		s.setPolicy(group, 7, policy)
+		for range 2 {
+			complete, err := leaf.AcquireIO(ctx, 7, kernel.BackingRead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			complete(ctx, kernel.BackingIOStats{Reads: 1, ReadBytes: 8})
+		}
+		start := time.Now()
+		complete, err := leaf.AcquireIO(ctx, 7, kernel.BackingWrite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			complete(ctx, kernel.BackingIOStats{Writes: 1, WriteBytes: 4096})
+			close(done)
+		}()
+		synctest.Wait()
+		s.mu.Lock()
+		before := group.service[7]
+		policy.limits.riops = 10
+		s.setPolicy(group, 7, policy)
+		after := group.service[7]
+		s.mu.Unlock()
+		<-done
+		if elapsed := time.Since(start); elapsed != 4096*time.Second {
+			t.Errorf("read policy changed write wait to %v, want 4096s", elapsed)
+		}
+		if before.pass == 0 || before.floor == 0 || after.pass != before.pass || after.floor != before.floor {
+			t.Errorf("read policy changed service history: %+v -> %+v", before, after)
+		}
+	})
+}
+
 func TestIOCappingChangeWakesPendingTransfers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &ioScheduler{}
