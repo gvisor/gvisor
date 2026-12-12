@@ -930,10 +930,10 @@ func outerPacket(t *testing.T, cfg Config) (header.UDP, []byte) {
 	return header.UDP(ip.Payload()), b[header.EthernetMinimumSize:]
 }
 
-func TestUDPChecksumDefaultsToOff(t *testing.T) {
-	udpHdr, _ := outerPacket(t, Config{})
+func TestUDPChecksumDisabled(t *testing.T) {
+	udpHdr, _ := outerPacket(t, Config{UDPCsum: false})
 	if udpHdr.Checksum() != 0 {
-		t.Errorf("outer checksum = %#x, want 0 without udpcsum", udpHdr.Checksum())
+		t.Errorf("outer checksum = %#x, want 0 with noudpcsum", udpHdr.Checksum())
 	}
 	if udpHdr.DestinationPort() != 4789 {
 		t.Errorf("outer destination port = %d, want 4789", udpHdr.DestinationPort())

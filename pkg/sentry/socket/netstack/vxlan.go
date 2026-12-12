@@ -119,7 +119,7 @@ func (a vxlanAttrs) addr(typ uint16, size int) (netip.Addr, *syserr.Error) {
 // attributes that the sandbox supports.
 func parseVxlanConfig(s *Stack, id tcpip.NICID, data map[uint16]nlmsg.BytesView) (vxlan.Config, *syserr.Error) {
 	a := vxlanAttrs(data)
-	cfg := vxlan.Config{ID: id, Learning: true, AgeingSeconds: vxlan.DefaultAgeing}
+	cfg := vxlan.Config{ID: id, Learning: true, AgeingSeconds: vxlan.DefaultAgeing, UDPCsum: true}
 	var err *syserr.Error
 
 	vni, ok, err := a.u32(iflaVxlanID)
