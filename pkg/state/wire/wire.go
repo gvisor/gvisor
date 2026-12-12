@@ -215,6 +215,26 @@ func loadString(r *Reader) String {
 	return String(gohacks.StringFromImmutableBytes(p))
 }
 
+func (r *Reader) inspectString(n Uint) string {
+	if n > 64<<20 {
+		panic(fmt.Errorf("wire string length %d exceeds inspection limit", n))
+	}
+	if n <= 512 {
+		p := make([]byte, n)
+		readFull(r, p)
+		return gohacks.StringFromImmutableBytes(p)
+	}
+	lr := io.LimitedReader{R: r, N: int64(n)}
+	data, err := io.ReadAll(&lr)
+	if lr.N != 0 {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		panic(err)
+	}
+	return gohacks.StringFromImmutableBytes(data)
+}
+
 // save implements Object.save.
 func (s *String) save(w *Writer) {
 	l := Uint(len(*s))

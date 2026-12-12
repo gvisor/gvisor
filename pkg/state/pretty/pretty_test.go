@@ -117,6 +117,77 @@ func TestPrintStreamNonObjectPropagatesReadError(t *testing.T) {
 	}
 }
 
+type readSizeRecorder struct {
+	io.Reader
+	largest int
+}
+
+func (r *readSizeRecorder) Read(p []byte) (int, error) {
+	r.largest = max(r.largest, len(p))
+	return r.Reader.Read(p)
+}
+
+func TestPrintGraphsReadsTruncatedPayloadIncrementally(t *testing.T) {
+	const size = 1 << 20
+	for _, format := range []string{"graph", "wire-string"} {
+		t.Run(format, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			if format == "graph" {
+				const graphFlag = 1 << 62
+				if err := state.WriteHeader(&w, graphFlag|size, true); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := state.WriteHeader(&w, 1, true); err != nil {
+					t.Fatal(err)
+				}
+				wire.Save(&w, wire.Uint(1))
+				wire.Save(&w, new(wire.String))
+				stream.Truncate(stream.Len() - 1)
+				wire.SaveUint(&w, size)
+			}
+			stream.WriteByte('x')
+			r := readSizeRecorder{Reader: &stream}
+			if err := PrintGraphs(io.Discard, &r, 1, false); err == nil {
+				t.Fatal("accepted a one-byte payload")
+			}
+			if r.largest > 64<<10 {
+				t.Errorf("requested a %d-byte buffer for a truncated payload", r.largest)
+			}
+		})
+	}
+}
+
+func TestPrintGraphsRejectsExcessiveImplicitValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		obj  wire.Object
+		tags int
+	}{
+		{"array", &wire.Array{}, 1},
+		{"map", &wire.Map{}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			if err := state.WriteHeader(&w, 1, true); err != nil {
+				t.Fatal(err)
+			}
+			wire.Save(&w, wire.Uint(1))
+			wire.Save(&w, tc.obj)
+			stream.Truncate(stream.Len() - 1)
+			wire.SaveUint(&w, 1<<16+1)
+			for range tc.tags {
+				wire.Save(&w, wire.Nil{})
+			}
+			if err := PrintGraphs(io.Discard, &stream, 1, false); err == nil {
+				t.Fatal("accepted an oversized collection without element payloads")
+			}
+		})
+	}
+}
+
 func TestPrintGraphsLeavesRemainderUnread(t *testing.T) {
 	var stream bytes.Buffer
 	ww := wire.Writer{Writer: &stream}
