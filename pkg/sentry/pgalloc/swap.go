@@ -240,6 +240,9 @@ func (f *MemoryFile) discardSwapCacheLocked(fr memmap.FileRange, refs uint64) {
 			log.Debugf("retaining resident swap cache at %v: %v", seg.Range(), err)
 			return true
 		}
+		if apl := f.asyncPageLoad.Load(); apl != nil {
+			apl.cancelUnusedLoad(seg.Range())
+		}
 		f.unchargeResidentLocked(ma, seg.Range().Length())
 		return true
 	})

@@ -22,6 +22,8 @@ import (
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -200,6 +202,82 @@ func TestSwapCheckpointSharedSlot(t *testing.T) {
 	restored.forEachMappingSlice(fr, func(bs []byte) {
 		if bs[17] != 73 {
 			t.Fatalf("restored byte = %d, want 73", bs[17])
+		}
+	})
+}
+
+func TestSwapCacheReleaseDuringAsyncRestore(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	src := newSaveTestMemoryFile(t, "", false)
+	fr, err := src.Allocate(4*page, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.DecRef(fr)
+	for i := range 4 {
+		writeMappedPage(src, fr, i, byte(73+i))
+	}
+	if _, err := src.CgroupUsage(nil); err != nil {
+		t.Fatal(err)
+	}
+	cached := memmap.FileRange{Start: fr.Start, End: fr.End - page}
+	for off := cached.Start; off < cached.End; off += page {
+		if err := src.SwapOut(off, 0); err != nil {
+			t.Fatal(err)
+		}
+		r := memmap.FileRange{Start: off, End: off + page}
+		src.IncSwapRef(r)
+		defer src.DecSwapRef(r)
+		if err := src.SwapIn(off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta, pages := saveTestPageFiles(t, src, false)
+	dst := newSaveTestMemoryFile(t, "", false)
+	reader := &blockingPageReader{
+		AsyncReader: stateio.NewIOReader(bytes.NewReader(pages), page, 1, 1),
+		started:     make(chan struct{}, 1),
+		release:     make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	loader, err := StartAsyncPagesFileLoad(reader, func(err error) { done <- err }, nil, AsyncPagesFileLoadOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = dst.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader})
+	loader.MemoryFilesDone()
+	if err == nil {
+		<-reader.started
+		reader.release <- struct{}{}
+		<-reader.started
+		dst.DecRef(cached)
+		reader.release <- struct{}{}
+		<-reader.started
+		dst.mu.Lock()
+		resident, slots := dst.knownCommittedBytes, dst.swap.pages
+		dst.mu.Unlock()
+		if resident != page || slots != 3 {
+			t.Errorf("while unrelated load pending: %d resident bytes, %d slots, want %d and 3", resident, slots, page)
+		}
+	}
+	close(reader.release)
+	if loadErr := <-done; loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.DecRef(fr)
+	for off := cached.Start; off < cached.End; off += page {
+		if err := dst.SwapIn(off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst.forEachMappingSlice(fr, func(bs []byte) {
+		for i := range 4 {
+			if got := bs[uint64(i)*page+17]; got != byte(73+i) {
+				t.Errorf("page %d: got %d, want %d", i, got, 73+i)
+			}
 		}
 	})
 }
