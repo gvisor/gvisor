@@ -3905,6 +3905,11 @@ TEST(NetlinkNetfilterTest, ErrRuleTooManyExpressions) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
   std::string test_table_name = GetUniqueTestTableName();
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  int cap_ack = 0;
+  socklen_t len = sizeof(cap_ack);
+  ASSERT_THAT(getsockopt(fd.get(), SOL_NETLINK, NETLINK_CAP_ACK, &cap_ack, &len),
+              SyscallSucceeds());
+  EXPECT_EQ(cap_ack, 1);
 
   uint8_t udata[] = {0, 1, 2, 3, 4};
   std::vector<char> rule_expr_data = NlImmExpr::DefaultAcceptAll();
