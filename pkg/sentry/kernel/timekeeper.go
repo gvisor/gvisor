@@ -278,18 +278,14 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 // parameter page.
 //
 // +checklocks:t.updateMu
-func (t *Timekeeper) update(parked bool) (allReady bool) {
+func (t *Timekeeper) update(parked bool) {
 	// Call Update within a Write block to prevent the VDSO from using the old
 	// params between Update and Write.
 	if err := t.params.Write(func() vdsoParams {
-		res := t.clocks.Update(parked)
-		allReady = res.MonotonicOk && res.RealtimeOk && (t.monotonicRawClock == nil || res.MonotonicRawOk)
-		return t.vdsoParamsLocked(res)
+		return t.vdsoParamsLocked(t.clocks.Update(parked))
 	}); err != nil {
 		log.Warningf("Unable to update VDSO parameter page: %v", err)
-		return false
 	}
-	return allReady
 }
 
 // Prime refreshes VDSO parameters before guest tasks start if the clock source
@@ -305,7 +301,8 @@ func (t *Timekeeper) Prime() {
 		return
 	}
 	parked := t.updaterState.Load() == updaterParked
-	if t.update(parked) || parked {
+	t.update(parked)
+	if parked {
 		t.timer.Reset(sentrytime.ApproxUpdateInterval)
 	}
 	t.updaterState.Store(updaterActive)
@@ -366,8 +363,8 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 	// store-then-load to synchronize with addRef
 	t.updaterState.Store(updaterParked)
 	if t.refs.Load() != 0 {
-		t.timer.Reset(sentrytime.ApproxUpdateInterval)
 		t.update(true)
+		t.timer.Reset(sentrytime.ApproxUpdateInterval)
 		t.updaterState.Store(updaterActive)
 	}
 	t.updateMu.Unlock()
@@ -410,8 +407,8 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 				}
 			}
 
-			t.timer.Reset(sentrytime.ApproxUpdateInterval)
 			t.update(false)
+			t.timer.Reset(sentrytime.ApproxUpdateInterval)
 			t.updateMu.Unlock()
 		}
 	}()
@@ -432,8 +429,8 @@ func (t *Timekeeper) addRef() {
 		t.updateMu.Lock()
 		cur := t.updaterState.Load()
 		if cur == updaterParked {
-			t.timer.Reset(sentrytime.ApproxUpdateInterval)
 			t.update(true)
+			t.timer.Reset(sentrytime.ApproxUpdateInterval)
 		}
 		if cur != updaterStopped {
 			t.updaterState.Store(updaterActive)

@@ -877,8 +877,11 @@ func TestTimekeeperPauseWaitsForInFlightAfterFunc(t *testing.T) {
 
 type failedPrimeClocks struct {
 	driftingClocks
-	pending bool
-	prime   sentrytime.UpdateResult
+	pending       bool
+	prime         sentrytime.UpdateResult
+	initialDelay  time.Duration
+	tickDelay     time.Duration
+	firstRealtime time.Time
 }
 
 func (c *failedPrimeClocks) PrimingPending() bool {
@@ -891,9 +894,15 @@ func (c *failedPrimeClocks) Update(parked bool) sentrytime.UpdateResult {
 			c.pending = false
 			return c.prime
 		}
+		time.Sleep(c.initialDelay)
+		c.firstRealtime = time.Now()
 		return sentrytime.UpdateResult{}
 	}
 	res := c.driftingClocks.Update(parked)
+	time.Sleep(c.tickDelay)
+	elapsed := time.Since(c.firstRealtime)
+	res.RealtimeOk = elapsed >= sentrytime.ApproxUpdateInterval
+	res.Realtime.BaseRef = sentrytime.ReferenceNS(elapsed)
 	if c.monotonicRawEnabled {
 		res.MonotonicRaw, res.MonotonicRawOk = res.Monotonic, true
 	}
@@ -920,27 +929,40 @@ func TestTimekeeperFailedPrimeKeepsUpdateDeadline(t *testing.T) {
 }
 
 func TestTimekeeperPartialPrimeKeepsUpdateDeadline(t *testing.T) {
-	for _, failed := range []sentrytime.ClockID{sentrytime.Realtime, sentrytime.MonotonicRaw} {
-		t.Run(failed.String(), func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		realtimeReady uint64
+		rawEnabled    bool
+	}{
+		{name: "realtime_failure"},
+		{name: "raw_failure", realtimeReady: 1, rawEnabled: true},
+		{name: "provisional", realtimeReady: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			tk, params := stateTestClocklessTimekeeper(t)
 			synctest.Test(t, func(t *testing.T) {
-				c := &failedPrimeClocks{pending: true}
-				c.monotonicRawEnabled = failed == sentrytime.MonotonicRaw
+				c := &failedPrimeClocks{
+					pending:      true,
+					initialDelay: 700 * time.Microsecond,
+					tickDelay:    100 * time.Microsecond,
+				}
+				c.monotonicRawEnabled = tc.rawEnabled
 				c.prime = c.driftingClocks.Update(false)
-				c.prime.RealtimeOk = failed != sentrytime.Realtime
+				c.prime.RealtimeOk = tc.realtimeReady == 1
 				tk.SetClocks(c, params)
 				defer tk.Destroy()
-				time.Sleep(sentrytime.ApproxUpdateInterval - time.Millisecond)
+				time.Sleep(sentrytime.ApproxUpdateInterval - time.Millisecond - c.initialDelay)
 				tk.Prime()
 				before := readVDSOParams(t, params)
-				if before.monotonicReady != 1 || (failed == sentrytime.Realtime && before.realtimeReady != 0) || before.monotonicRawReady != 0 {
-					t.Fatalf("unexpected partial prime: %+v", before)
+				if before.monotonicReady != 1 || before.realtimeReady != tc.realtimeReady || before.monotonicRawReady != 0 {
+					t.Fatalf("unexpected provisional parameters: %+v", before)
 				}
-				time.Sleep(time.Millisecond)
+				wantElapsed := sentrytime.ApproxUpdateInterval + c.tickDelay
+				time.Sleep(time.Until(c.firstRealtime.Add(wantElapsed)))
 				synctest.Wait()
 				after := readVDSOParams(t, params)
-				if after.realtimeReady != 1 || (c.monotonicRawEnabled && after.monotonicRawReady != 1) {
-					t.Fatalf("%v missed its original update deadline: %+v", failed, after)
+				if after.realtimeReady != 1 || after.realtimeBaseRef != wantElapsed.Nanoseconds() || (tc.rawEnabled && after.monotonicRawReady != 1) {
+					t.Fatalf("vDSO at first full interval = %+v, want realtime sample at %v", after, wantElapsed)
 				}
 			})
 		})
