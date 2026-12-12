@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -2005,6 +2006,64 @@ func TestCheckDirectFSMount(t *testing.T) {
 	}
 }
 
+func TestFsMountRejectsUndonatedGoferFD(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, stopGofer, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopGofer()
+	defer l.Destroy()
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.k.WaitExited()
+	}()
+
+	fs := control.Fs{Kernel: l.k}
+	for _, tc := range []struct {
+		name   string
+		fsType string
+		donate bool
+		want   error
+	}{
+		{"no payload", "gofer", false, control.ErrInvalidFiles},
+		{"donated descriptor with transport options", "gofer", true, unix.EINVAL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			defer w.Close()
+			opts := control.MountOpts{
+				Target: "/tmp",
+				FSType: tc.fsType,
+				Data:   fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,cache=invalid", r.Fd(), r.Fd()),
+			}
+			if tc.donate {
+				payload, err := os.Open(os.DevNull)
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts.FilePayload.Files = []*os.File{payload}
+			}
+			err = fs.Mount(&opts, nil)
+			if _, statErr := r.Stat(); statErr != nil {
+				t.Fatalf("Mount returned %v and closed an unrelated pipe: %v", err, statErr)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Mount returned %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestControllerDirectFSMountCheck(t *testing.T) {
 	conf := testConfig()
 	conf.DisableSeccomp = false
@@ -2765,27 +2824,15 @@ func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
 		t.Fatal(`HasNonExitingContainerTasks("foo") = true after exit, want false`)
 	}
 
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatalf("Socketpair: %v", err)
-	}
-	defer unix.Close(fds[0])
+	eid := execID{cid: "foo"}
+	l.mu.Lock()
+	ep := l.processes[eid]
+	l.mu.Unlock()
 
-	killed := make(chan bool, 1)
-	go func() {
-		killed <- l.monitorGofer("foo", fds[0])
-	}()
-	if err := unix.Close(fds[1]); err != nil {
-		t.Fatalf("Close peer: %v", err)
-	}
-
-	select {
-	case got := <-killed:
-		if got {
-			t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("monitorGofer did not return after peer close")
+	disconnected := make(chan struct{})
+	close(disconnected)
+	if got := l.monitorGofer(eid, ep, disconnected, nil); got {
+		t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
 	}
 }
 
