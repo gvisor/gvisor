@@ -15,16 +15,17 @@
 package mm
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
-	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
-	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -61,9 +62,8 @@ const (
 	copyMapMinBytes = 32 << 10 // 32 KB
 
 	// rwMapMinBytes is the size threshold for switching to internally-mapped
-	// copying in CopyOutFrom and CopyInTo. It's lower than copyMapMinBytes
-	// since AddressSpace copying in this case requires additional buffering;
-	// see CopyOutFrom for details.
+	// copying in CopyInTo. It's lower than copyMapMinBytes since AddressSpace
+	// copying in this case requires additional buffering.
 	rwMapMinBytes = 512
 )
 
@@ -313,39 +313,39 @@ func (mm *MemoryManager) CopyOutFrom(ctx context.Context, ars hostarch.AddrRange
 		return 0, nil
 	}
 
-	// Do AddressSpace IO if applicable.
-	if mm.asioEnabled(opts) && ars.NumBytes() < rwMapMinBytes {
-		// We have to introduce a buffered copy, instead of just passing a
-		// safemem.BlockSeq representing addresses in the AddressSpace to src.
-		// This is because usermem.IO.CopyOutFrom() guarantees that it calls
-		// src.ReadToBlocks() at most once, which is incompatible with handling
-		// faults between calls. In the future, this is probably best resolved
-		// by introducing a CopyOutFrom variant or option that allows it to
-		// call src.ReadToBlocks() any number of times.
-		//
-		// This issue applies to CopyInTo as well.
-		buf := make([]byte, int(ars.NumBytes()))
-		bufN, bufErr := src.ReadToBlocks(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)))
-		var done int64
-		for done < int64(bufN) {
-			ar := ars.Head()
-			rem := int64(bufN) - done
-			if int64(ar.Length()) > rem {
-				ar = hostarch.AddrRange{ar.Start, ar.Start + hostarch.Addr(rem)}
-			}
-			n, err := mm.asCopyOut(ctx, ar, buf[int(done):int(done+int64(ar.Length()))], opts)
-			done += int64(n)
-			if err != nil {
-				return done, err
-			}
-			ars = ars.Tail()
+	var endErr error
+	switch r := src.(type) {
+	case *safemem.BlockSeqReader:
+		if n := r.Blocks.NumBytes(); n < uint64(ars.NumBytes()) {
+			ars = ars.TakeFirst64(int64(n))
+			endErr = io.EOF
 		}
-		// Do not convert errors returned by src to EFAULT.
-		return done, bufErr
+	case safemem.FromIOReader:
+		ars = limitToUnreadBytes(ars, r.Reader)
+	case *safemem.FromIOReader:
+		ars = limitToUnreadBytes(ars, r.Reader)
 	}
+	if ars.NumBytes() == 0 {
+		return 0, io.EOF
+	}
+	n, err := mm.withVecInternalMappings(ctx, ars, hostarch.Write, opts.IgnorePermissions, src.ReadToBlocks)
+	if err != nil {
+		return n, err
+	}
+	return n, endErr
+}
 
-	// Go through internal mappings.
-	return mm.withVecInternalMappings(ctx, ars, hostarch.Write, opts.IgnorePermissions, src.ReadToBlocks)
+func limitToUnreadBytes(ars hostarch.AddrRangeSeq, r io.Reader) hostarch.AddrRangeSeq {
+	switch r := r.(type) {
+	case *bytes.Reader:
+		return ars.TakeFirst(r.Len())
+	case *bytes.Buffer:
+		return ars.TakeFirst(r.Len())
+	case *strings.Reader:
+		return ars.TakeFirst(r.Len())
+	default:
+		return ars
+	}
 }
 
 // CopyInTo implements usermem.IO.CopyInTo.
@@ -694,7 +694,7 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	n := int64(un)
 
 	// Return the first error in order of progress through ar.
-	if err != nil {
+	if err != nil || (at.Write && un != 0 && un < imbs.NumBytes()) {
 		// Do not convert errors returned by f to EFAULT.
 		return n, err
 	}
@@ -705,60 +705,6 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 		return n, translateIOError(ctx, perr)
 	}
 	return n, translateIOError(ctx, verr)
-}
-
-// +checklocksread:mm.mappingMu
-func (mm *MemoryManager) hasDeferredCommitLocked(ars hostarch.AddrRangeSeq) bool {
-	for ; ars.NumBytes() != 0; ars = ars.Tail() {
-		ar := ars.Head()
-		if ar.Length() == 0 {
-			continue
-		}
-		for vseg := mm.vmas.FindSegment(ar.Start); ; vseg = vseg.NextSegment() {
-			if m, ok := vseg.ValuePtr().mappable.(interface{ HasDeferredCommit() bool }); ok && m.HasDeferredCommit() {
-				return true
-			}
-			if vseg.End() >= ar.End {
-				break
-			}
-		}
-	}
-	return false
-}
-
-// +checklocksexclude:mm.mappingMu
-// +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) bufferedCopyOutFrom(ctx context.Context, ars hostarch.AddrRangeSeq, ignorePermissions bool, read safemem.ReaderFunc) (int64, error) {
-	length := uint64(ars.NumBytes())
-	size, _ := hostarch.PageRoundUp(length)
-	fr, err := mm.mf.Allocate(size, pgalloc.AllocOpts{
-		Kind:    usage.System,
-		MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx),
-		Mode:    pgalloc.AllocateUncommitted,
-	})
-	if err != nil {
-		return 0, translateIOError(ctx, err)
-	}
-	defer mm.mf.DecRef(fr)
-	buf, err := mm.mf.MapInternal(fr, hostarch.ReadWrite)
-	if err != nil {
-		return 0, translateIOError(ctx, err)
-	}
-	n, readErr := read(buf.TakeFirst64(length))
-	src := safemem.BlockSeqReader{Blocks: buf.TakeFirst64(n)}
-	var done int64
-	for ars = ars.TakeFirst64(int64(n)); ars.NumBytes() != 0; ars = ars.Tail() {
-		ar := ars.Head()
-		if ar.Length() == 0 {
-			continue
-		}
-		written, err := mm.withInternalMappings(ctx, ar, hostarch.Write, ignorePermissions, src.ReadToBlocks)
-		done += written
-		if err != nil {
-			return done, translateIOError(ctx, err)
-		}
-	}
-	return int64(n), readErr
 }
 
 // f has the same mapping-lifetime and lock-order requirements as in
@@ -772,27 +718,19 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	// withInternalMappings is faster than withVecInternalMappings because of
 	// iterator plumbing (this isn't generally practical in the vector case due
 	// to iterator invalidation between AddrRanges). Use it if possible.
-	if !at.Write && ars.NumRanges() == 1 {
+	if ars.NumRanges() == 1 {
 		return mm.withInternalMappings(ctx, ars.Head(), at, ignorePermissions, f)
 	}
 
 	// If pmas are already available, we can do IO without touching mm.vmas or
 	// mm.mappingMu.
 	mm.activeMu.RLock()
-	var ims safemem.BlockSeq
-	var err error
-	if ars.NumRanges() == 1 {
-		ar := ars.Head()
-		if pseg := mm.existingPMAsLocked(ar, at, ignorePermissions, true); pseg.Ok() {
-			ims, err = mm.internalMappingsLocked(pseg, ar)
+	if mm.existingVecPMAsLocked(ars, at, ignorePermissions, true) {
+		if ims, err := mm.vecInternalMappingsLocked(ars); err == nil {
+			defer mm.activeMu.RUnlock()
+			n, err := f(ims)
+			return int64(n), err
 		}
-	} else if mm.existingVecPMAsLocked(ars, at, ignorePermissions, true) {
-		ims, err = mm.vecInternalMappingsLocked(ars)
-	}
-	if err == nil && !ims.IsEmpty() {
-		defer mm.activeMu.RUnlock()
-		n, err := f(ims)
-		return int64(n), err
 	}
 	mm.activeMu.RUnlock()
 
@@ -802,14 +740,6 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	if vars.NumBytes() == 0 {
 		mm.mappingMu.RUnlock()
 		return 0, translateIOError(ctx, verr)
-	}
-	if at.Write && mm.hasDeferredCommitLocked(vars) {
-		mm.mappingMu.RUnlock()
-		n, err := mm.bufferedCopyOutFrom(ctx, vars, ignorePermissions, f)
-		if err == nil && (n == 0 || n == vars.NumBytes()) {
-			err = translateIOError(ctx, verr)
-		}
-		return n, err
 	}
 
 	// Ensure that we have usable pmas.
@@ -833,7 +763,7 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	n := int64(un)
 
 	// Return the first error in order of progress through ars.
-	if err != nil {
+	if err != nil || (at.Write && un != 0 && un < imbs.NumBytes()) {
 		// Do not convert errors from f to EFAULT.
 		return n, err
 	}
