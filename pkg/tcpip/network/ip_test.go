@@ -828,10 +828,10 @@ func TestIPv4ReceiveControl(t *testing.T) {
 		trunc          int
 	}{
 		{
-			name:           "Fragmentation needed for another NIC's source",
-			quotedSource:   netip.MustParseAddr("192.0.2.1"),
-			expectedCount:  1,
-			code:           header.ICMPv4FragmentationNeeded,
+			name:          "Fragmentation needed for another NIC's source",
+			quotedSource:  netip.MustParseAddr("192.0.2.1"),
+			expectedCount: 1,
+			code:          header.ICMPv4FragmentationNeeded,
 			transErr: transportError{
 				origin: tcpip.SockExtErrorOriginICMP,
 				typ:    uint8(header.ICMPv4DstUnreachable),
