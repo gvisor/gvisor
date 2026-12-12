@@ -64,7 +64,11 @@ func HostSupportsMadvFree() (bool, error) {
 //
 // timer, if non-nil, is used to record the duration of the individual steps
 // of filter installation. It may be nil.
-func Install(opt Options, timer *timing.Timer) error {
+//
+// beforeInstall, if non-nil, is called once the filters are ready, immediately
+// before they are installed. beforeInstall is not called if preparing the
+// filters fails.
+func Install(opt Options, timer *timing.Timer, beforeInstall func()) error {
 	for _, warning := range config.Warnings(opt) {
 		log.Warningf("*** SECCOMP WARNING: %s", warning)
 	}
@@ -76,6 +80,9 @@ func Install(opt Options, timer *timing.Timer) error {
 		insns, err := precompiled.RenderInstructions(vars)
 		if err == nil {
 			timer.Reached("precompiled seccomp program rendered")
+			if beforeInstall != nil {
+				beforeInstall()
+			}
 			return seccomp.SetFilter(insns)
 		}
 		if !errors.Is(err, precompiledseccomp.ErrSyscallVarsNotRenderable) {
@@ -111,5 +118,5 @@ func Install(opt Options, timer *timing.Timer) error {
 		},
 		Options: seccompOpts,
 	}
-	return program.Install(timer)
+	return program.InstallWithHook(timer, beforeInstall)
 }

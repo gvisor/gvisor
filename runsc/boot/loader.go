@@ -1539,11 +1539,20 @@ func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
 	return nil
 }
 
+// blockBeforeSeccomp waits until the platform no longer needs syscalls that
+// the seccomp filters don't allow (see Platform.BlockBeforeSeccomp). It must
+// be called before the filters are installed.
+func (l *Loader) blockBeforeSeccomp() {
+	l.k.Platform.BlockBeforeSeccomp()
+	l.startupTimer.Reached("platform ready for seccomp")
+}
+
 func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 	if err := l.prepareSeccompFilters(hostFS); err != nil {
 		return err
 	}
 	if l.root.conf.DisableSeccomp {
+		l.blockBeforeSeccomp()
 		log.Warningf("*** SECCOMP WARNING: syscall filter is DISABLED. Running in less secure mode.")
 	} else {
 		hostnet := l.root.conf.Network == config.NetworkHost
@@ -1585,7 +1594,9 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 			PluginNetwork:         l.root.conf.Network == config.NetworkPlugin,
 			VendorSyscalls:        filter.HostVendorSyscalls(),
 		}
-		if err := filter.Install(opts, l.startupTimer); err != nil {
+		// Build the filters while the platform may still be initializing
+		// (see Platform.BlockBeforeSeccomp).
+		if err := filter.Install(opts, l.startupTimer, l.blockBeforeSeccomp); err != nil {
 			return fmt.Errorf("installing seccomp filters: %w", err)
 		}
 	}
