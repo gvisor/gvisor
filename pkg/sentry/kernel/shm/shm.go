@@ -43,6 +43,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
@@ -553,6 +554,9 @@ type Shm struct {
 	// attaching counts shmat reservations made before installing the mapping.
 	// +checklocks:mu
 	attaching uint64
+
+	// +checklocks:mu
+	ipcns refs.RefCounter
 }
 
 // afterLoad is invoked by stateify.
@@ -627,6 +631,32 @@ func (s *Shm) DecRef(context.Context) {
 // segments.
 func (s *Shm) Msync(context.Context, memmap.MappableRange) error {
 	return nil
+}
+
+// +stateify savable
+type mappingIdentity struct {
+	*Shm
+}
+
+func (m *mappingIdentity) DecRef(ctx context.Context) {
+	s := m.Shm
+	s.mu.Lock()
+	ns := s.takeDetachedNamespaceLocked()
+	s.mu.Unlock()
+	if ns != nil {
+		ns.DecRef(ctx)
+	}
+	s.DecRef(ctx)
+}
+
+// +checklocks:s.mu
+func (s *Shm) takeDetachedNamespaceLocked() refs.RefCounter {
+	if s.mappedPages != 0 || s.attaching != 0 {
+		return nil
+	}
+	ns := s.ipcns
+	s.ipcns = nil
+	return ns
 }
 
 // AddMapping implements memmap.Mappable.AddMapping.
@@ -736,7 +766,7 @@ type AttachOpts struct {
 // continues to be held on s.
 //
 // +checklocksexclude:s.mu
-func (s *Shm) BeginAttach(ctx context.Context, addr hostarch.Addr, opts AttachOpts) (memmap.MMapOpts, error) {
+func (s *Shm) BeginAttach(ctx context.Context, ipcns refs.RefCounter, addr hostarch.Addr, opts AttachOpts) (memmap.MMapOpts, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.removed {
@@ -761,6 +791,10 @@ func (s *Shm) BeginAttach(ctx context.Context, addr hostarch.Addr, opts AttachOp
 	if opts.Readonly {
 		maxPerms.Write = false
 	}
+	if s.ipcns == nil {
+		ipcns.IncRef()
+		s.ipcns = ipcns
+	}
 	s.attaching++
 	return memmap.MMapOpts{
 		Length: s.size,
@@ -774,7 +808,7 @@ func (s *Shm) BeginAttach(ctx context.Context, addr hostarch.Addr, opts AttachOp
 		},
 		MaxPerms:        maxPerms,
 		Mappable:        s,
-		MappingIdentity: s,
+		MappingIdentity: &mappingIdentity{Shm: s},
 	}, nil
 }
 
@@ -787,12 +821,16 @@ func (s *Shm) EndAttach(ctx context.Context) {
 	r.reg.Mu.Lock()
 	s.mu.Lock()
 	s.attaching--
+	ns := s.takeDetachedNamespaceLocked()
 	destroy := r.shouldDestroyLocked(s)
 	if destroy {
 		r.destroyLocked(s)
 	}
 	s.mu.Unlock()
 	r.reg.Mu.Unlock()
+	if ns != nil {
+		ns.DecRef(ctx)
+	}
 	if destroy {
 		s.DecRef(ctx)
 	}
