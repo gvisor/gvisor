@@ -35,8 +35,9 @@ func Shmget(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	mode := linux.FileMode(flag & 0777)
 
 	pid := int32(t.ThreadGroup().ID())
+	creatorIndex := t.Kernel().RootIPCNamespace().ShmRegistry()
 	r := t.IPCNamespace().ShmRegistry()
-	segment, err := r.FindOrCreate(t, pid, key, size, mode, private, create, exclusive)
+	segment, err := r.FindOrCreate(t, creatorIndex, t, pid, key, size, mode, private, create, exclusive)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -69,7 +70,7 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	}
 	defer segment.DecRef(t)
 
-	opts, err := segment.ConfigureAttach(t, addr, shm.AttachOpts{
+	opts, err := segment.BeginAttach(t, addr, shm.AttachOpts{
 		Execute:  flag&linux.SHM_EXEC == linux.SHM_EXEC,
 		Readonly: flag&linux.SHM_RDONLY == linux.SHM_RDONLY,
 		Remap:    flag&linux.SHM_REMAP == linux.SHM_REMAP,
@@ -77,6 +78,7 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	if err != nil {
 		return 0, nil, err
 	}
+	defer segment.EndAttach(t)
 	addr, err = t.MemoryManager().MMap(t, opts)
 	return uintptr(addr), nil, err
 }
