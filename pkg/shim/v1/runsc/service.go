@@ -865,6 +865,7 @@ func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateC
 	p.IoUID = int(options.IoUID)
 	p.IoGID = int(options.IoGID)
 	p.Sandbox = specutils.SpecContainerType(spec) == specutils.ContainerTypeSandbox
+	p.Root = specutils.IsRootContainer(spec)
 	p.UserLog = utils.UserLogPath(spec)
 	if uid, err := utils.PodUID(spec, r.Bundle); err == nil {
 		p.K8sPodUID = uid
