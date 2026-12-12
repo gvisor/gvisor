@@ -207,6 +207,14 @@ func (n *neighborCache) addStaticEntry(addr netip.Addr, linkAddr tcpip.LinkAddre
 		}
 		n.mu.dynamic.lru.Remove(entry)
 		n.mu.dynamic.count--
+		if entry.mu.neigh.State == Incomplete {
+			entry.mu.neigh.LinkAddr = linkAddr
+			entry.setStateLocked(Static)
+			entry.dispatchChangeEventLocked()
+			entry.notifyCompletionLocked(nil)
+			entry.mu.Unlock()
+			return nil
+		}
 		entry.removeLocked()
 		entry.mu.Unlock()
 	} else if !opts.Create {

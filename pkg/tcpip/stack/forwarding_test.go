@@ -531,6 +531,57 @@ func TestForwardingWithNoResolver(t *testing.T) {
 	}
 }
 
+func TestStaticNeighborCompletesPendingResolution(t *testing.T) {
+	proto := &fwdTestNetworkProtocol{}
+	clock, _, out := fwdTestNetFactory(t, proto)
+	defer proto.stack.Destroy()
+	addr := netip.AddrFrom4([4]byte{3, 0, 0, 0})
+	r, err := proto.stack.FindRoute(2, netip.Addr{}, addr, fwdTestNetNumber, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Release()
+	for i := range 2 {
+		pkt := NewPacketBuffer(PacketBufferOptions{
+			ReserveHeaderBytes: int(r.MaxHeaderLength()),
+			Payload:            buffer.MakeWithData([]byte{byte(i)}),
+		})
+		err := r.WritePacket(NetworkHeaderParams{}, pkt)
+		pkt.DecRef()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var result ResolvedFieldsResult
+	err = r.ResolvedFields(func(res ResolvedFieldsResult) { result = res })
+	if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Fatalf("ResolvedFields: %v, want pending resolution", err)
+	}
+	const mac = tcpip.LinkAddress("c")
+	if err := proto.stack.AddStaticNeighborWithOptions(2, fwdTestNetNumber, addr, mac, StaticNeighborOptions{Replace: true}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Minute)
+	if result.Err != nil || result.RouteInfo.RemoteLinkAddress != mac {
+		t.Errorf("resolution = %+v, want success at %s", result, mac)
+	}
+	for i := range 2 {
+		select {
+		case pkt := <-out.C:
+			data, ok := pkt.Data().PullUp(1)
+			if !ok || data[0] != byte(i) || pkt.EgressRoute.RemoteLinkAddress != mac {
+				t.Errorf("packet %d: payload %v sent to %s, want %d sent to %s", i, data, pkt.EgressRoute.RemoteLinkAddress, i, mac)
+			}
+			pkt.DecRef()
+		default:
+			t.Fatalf("queued packet %d was not released", i)
+		}
+	}
+	if entry, ok, err := proto.stack.NeighborLookup(2, fwdTestNetNumber, addr); err != nil || !ok || entry.State != Static || entry.LinkAddr != mac {
+		t.Errorf("neighbor after probe timeout = (%+v, %t, %v), want static %s", entry, ok, err, mac)
+	}
+}
+
 func TestForwardingResolutionFailsForQueuedPackets(t *testing.T) {
 	proto := &fwdTestNetworkProtocol{
 		addrResolveDelay: 50 * time.Millisecond,
