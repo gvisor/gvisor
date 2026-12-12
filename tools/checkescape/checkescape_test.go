@@ -18,11 +18,14 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
+	"gvisor.dev/gvisor/tools/nogo/flags"
 )
 
 func TestAnnotationSyntax(t *testing.T) {
@@ -103,6 +106,56 @@ func TestCallTargetIdentity(t *testing.T) {
 						t.Errorf("target kind %d lost its evidence for kind %d", test.target.kind, kind)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestObjdumpToolSelection(t *testing.T) {
+	oldGo, oldObjdump := flags.Go, flags.Objdump
+	t.Cleanup(func() {
+		flags.Go, flags.Objdump = oldGo, oldObjdump
+	})
+	t.Setenv("GOROOT", "")
+	dir := t.TempDir()
+	archive, err := os.Create(filepath.Join(dir, "input archive.a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	goTool := filepath.Join(dir, "custom-go")
+	objdump := filepath.Join(dir, "custom-objdump")
+	const script = `#!/bin/sh
+printf '%s\n' "$0" "$@" >> "$OBJDUMP_LOG"
+`
+	for _, tool := range []string{goTool, objdump} {
+		if err := os.WriteFile(tool, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	flags.Go = goTool
+	for _, tc := range []struct {
+		name    string
+		objdump string
+		want    []string
+	}{
+		{"fallback", "", []string{goTool, "tool", "objdump", archive.Name()}},
+		{"explicit", objdump, []string{objdump, archive.Name()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "invocations")
+			t.Setenv("OBJDUMP_LOG", log)
+			flags.Objdump = tc.objdump
+			if _, err := loadObjdump(archive); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := strings.Join(tc.want, "\n") + "\n"; string(got) != want {
+				t.Errorf("tool invocations = %q, want %q", got, want)
 			}
 		})
 	}

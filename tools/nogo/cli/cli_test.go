@@ -123,6 +123,22 @@ func TestGoVersionResolutionFailure(t *testing.T) {
 	}
 }
 
+func TestEmptyObjdumpFlag(t *testing.T) {
+	nogo, err := testutil.FindFile("tools/nogo/nogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), nogo, "-objdump=", "help")
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+		t.Fatalf("nogo -objdump=: got %v, want exit status 2; output:\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "objdump executable must not be empty") {
+		t.Fatalf("nogo -objdump=: missing empty executable error in output:\n%s", output)
+	}
+}
+
 func TestResolveGOVERSION(t *testing.T) {
 	oldVersion, oldModFile := flags.GOVERSION, flags.GOVERSIONModFile
 	t.Cleanup(func() {
