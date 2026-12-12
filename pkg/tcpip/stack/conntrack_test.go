@@ -44,35 +44,63 @@ func TestReap(t *testing.T) {
 	// the connection won't be considered established. Thus the timeout for
 	// reaping is unestablishedTimeout.
 	pkt1 := genTCPPacket(genTCPOpts{})
+	defer pkt1.DecRef()
 	pkt1.tuple = ct.getConnAndUpdate(pkt1, true /* skipChecksumValidation */)
 	IPTHandlePacket(pkt1, Output, &rt)
 	if pkt1.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
-	ct.checkNumTuples(t, 1)
+	ct.checkNumTuples(t, 0)
+	if !pkt1.FinalizeConnTrack() {
+		t.Fatal("failed to confirm SYN")
+	}
+	ct.checkNumTuples(t, 2)
 
 	// Travel a little into the future and send the same SYN. This should update
 	// lastUsed, but per #6748 didn't.
 	clock.Advance(unestablishedTimeout / 2)
 	pkt2 := genTCPPacket(genTCPOpts{})
+	defer pkt2.DecRef()
 	pkt2.tuple = ct.getConnAndUpdate(pkt2, true /* skipChecksumValidation */)
 	IPTHandlePacket(pkt2, Output, &rt)
 	if pkt2.NATDone(DNAT) {
 		t.Fatal("handlePacket() shouldn't perform any NAT")
 	}
-	ct.checkNumTuples(t, 1)
+	ct.checkNumTuples(t, 2)
 
 	// Travel farther into the future - enough that failing to update lastUsed
 	// would cause a reaping - and reap the whole table. Make sure the connection
 	// hasn't been reaped.
 	clock.Advance(unestablishedTimeout * 3 / 4)
 	ct.reapEverything()
-	ct.checkNumTuples(t, 1)
+	ct.checkNumTuples(t, 2)
 
 	// Travel past unestablishedTimeout to confirm the tuple is gone.
 	clock.Advance(unestablishedTimeout / 2)
 	ct.reapEverything()
 	ct.checkNumTuples(t, 0)
+}
+
+func TestCompetingConfirmations(t *testing.T) {
+	ct := ConnTrack{clock: faketime.NewManualClock()}
+	ct.init()
+	first := genTCPPacket(genTCPOpts{})
+	defer first.DecRef()
+	second := genTCPPacket(genTCPOpts{})
+	defer second.DecRef()
+	ct.GetConnAndUpdatePkt(first, true)
+	ct.GetConnAndUpdatePkt(second, true)
+	if !second.ConfigureNAT(PortOrIdentRange{Size: 1}, testutil.MustParse4("1.0.0.3"), DNAT, false, true) {
+		t.Fatal("failed to configure competing DNAT")
+	}
+	reply := second.tuple.conn.reply.tupleID
+	if !first.FinalizeConnTrack() || second.FinalizeConnTrack() {
+		t.Fatal("only the first confirmation of the original tuple should succeed")
+	}
+	ct.checkNumTuples(t, 2)
+	if ct.connForTID(reply) != nil {
+		t.Fatal("conflicting confirmation published the translated reply tuple")
+	}
 }
 
 func TestWindowScaling(t *testing.T) {
@@ -180,7 +208,7 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 	if synPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
-	ct.checkNumTuples(t, 1)
+	ct.checkNumTuples(t, 0)
 
 	// Simulate the Postrouting hook.
 	synPkt.tuple.conn.finalize()
