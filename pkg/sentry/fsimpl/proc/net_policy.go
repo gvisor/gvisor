@@ -73,6 +73,14 @@ func (f *netPolicyFile) checkPermissions(ctx context.Context, creds *auth.Creden
 	if creds.HasCapabilityIn(linux.CAP_NET_ADMIN, ns.UserNamespace()) && ats&vfs.MayExec == 0 {
 		return nil
 	}
+	// These root-owned 0644 files grant write only through ownership, so
+	// CAP_DAC_OVERRIDE must not bypass it.
+	if ats.MayWrite() {
+		if creds.EffectiveKUID == auth.RootKUID {
+			return nil
+		}
+		return linuxerr.EACCES
+	}
 	return f.DynamicBytesFile.CheckPermissions(ctx, creds, ats)
 }
 

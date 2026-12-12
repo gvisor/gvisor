@@ -27,6 +27,8 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -396,6 +398,38 @@ func TestParseInt32Vec(t *testing.T) {
 			n, err := ParseInt32Vec(ctx, usermem.BytesIOSequence(test.src), test.buf)
 			if !slices.Equal(test.buf, test.expectedBuf) || n != test.expectedBytes {
 				t.Errorf("ParseInt32Vec(ctx, %v, %v) returns %v, %v, result buffer is %v; expected: %v, %v", test.src, originalBuf, n, err, test.buf, test.expectedBuf, test.expectedBytes)
+			}
+		})
+	}
+}
+
+func TestNetPolicyWriteRequiresOwnershipNotDACOverride(t *testing.T) {
+	userns := auth.NewRootUserNamespace()
+	ns := inet.NewRootNamespace(nil, nil, userns)
+	f := &netPolicyFile{kind: unprivilegedPortStart}
+	dacOverride := auth.TaskCapabilities{
+		PermittedCaps: auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE),
+		EffectiveCaps: auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE),
+	}
+	netAdmin := auth.TaskCapabilities{
+		PermittedCaps: auth.CapabilitySetOf(linux.CAP_NET_ADMIN),
+		EffectiveCaps: auth.CapabilitySetOf(linux.CAP_NET_ADMIN),
+	}
+	for _, tc := range []struct {
+		name    string
+		kuid    auth.KUID
+		caps    *auth.TaskCapabilities
+		wantErr error
+	}{
+		{name: "NonRootWithoutCaps", kuid: 12345, wantErr: linuxerr.EACCES},
+		{name: "NonRootDACOverride", kuid: 12345, caps: &dacOverride, wantErr: linuxerr.EACCES},
+		{name: "NonRootNetAdmin", kuid: 12345, caps: &netAdmin},
+		{name: "GlobalRoot", kuid: auth.RootKUID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			creds := auth.NewUserCredentials(tc.kuid, auth.KGID(tc.kuid), nil, tc.caps, userns)
+			if err := f.checkPermissions(context.Background(), creds, ns, vfs.MayWrite); err != tc.wantErr {
+				t.Errorf("checkPermissions(MayWrite) = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}
