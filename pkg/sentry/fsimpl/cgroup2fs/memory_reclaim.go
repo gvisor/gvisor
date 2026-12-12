@@ -51,6 +51,10 @@ func (m *memory) planReclaim(ctx context.Context, charged map[uint32]pgalloc.Cgr
 	account(m.c)
 	m.c.walkSubtreeLocked(account)
 	high, hard := uint64(m.highBytes.Load()), uint64(m.maxBytes.Load())
+	if used > hard && (!m.overMax || used > m.lastPressure) {
+		m.recordMemoryEvent(ctx, memoryHitMax)
+	}
+	m.overMax = used > hard
 	if used <= high {
 		m.pendingHigh.Store(0)
 	} else if used > m.lastPressure {
