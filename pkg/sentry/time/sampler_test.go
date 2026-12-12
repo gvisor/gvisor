@@ -65,7 +65,7 @@ func (t *testReferenceClocks) Cycles() TSCValue {
 func newTestSampler(samples []sample, cycles []TSCValue) *sampler {
 	return &sampler{
 		clockID: Monotonic,
-		clocks:  &testReferenceClocks{
+		clocks: &testReferenceClocks{
 			samples: samples,
 			cycles:  cycles,
 		},
