@@ -262,6 +262,8 @@ func (s *recycledInoConnImpl) SupportedMessages() []lisafs.MID {
 	supported := make([]lisafs.MID, 0, 10)
 	if s.backingFile == nil {
 		supported = append(supported, lisafs.OpenCreateAt)
+	} else {
+		supported = append(supported, lisafs.FSync)
 	}
 	return append(supported,
 		lisafs.Mount,
@@ -381,6 +383,7 @@ type recycledInoOpenFD struct {
 
 func (fd *recycledInoOpenFD) FD() *lisafs.OpenFD          { return &fd.OpenFD }
 func (fd *recycledInoOpenFD) Close()                      {}
+func (fd *recycledInoOpenFD) Sync() error                 { return fd.connImpl.backingFile.Sync() }
 func (fd *recycledInoOpenFD) Stat() (lisafs.Statx, error) { return fd.stat, nil }
 
 const partialIOSize = 5

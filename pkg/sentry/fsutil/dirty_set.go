@@ -39,7 +39,19 @@ type DirtyInfo struct {
 	// that writing the data for that offset back to the source does not
 	// guarantee that the offset is clean (since it may be concurrently
 	// rewritten after the writeback).
-	Keep bool
+	Keep  bool
+	Owner WritebackOwner `state:"nosave"`
+}
+
+type WritebackOwner interface {
+	WritebackContext(context.Context) context.Context
+}
+
+func (info DirtyInfo) writebackContext(ctx context.Context) context.Context {
+	if info.Owner == nil {
+		return ctx
+	}
+	return info.Owner.WritebackContext(ctx)
 }
 
 // dirtySetFunctions implements segment.Functions for DirtySet.
@@ -57,6 +69,7 @@ func (dirtySetFunctions) MaxKey() uint64 {
 
 // ClearValue implements segment.Functions.ClearValue.
 func (dirtySetFunctions) ClearValue(val *DirtyInfo) {
+	*val = DirtyInfo{}
 }
 
 // Merge implements segment.Functions.Merge.
@@ -105,17 +118,17 @@ func (s *DirtySet) KeepClean(mr memmap.MappableRange) {
 }
 
 // MarkDirty marks all offsets in mr as dirty.
-func (s *DirtySet) MarkDirty(mr memmap.MappableRange) {
-	s.setDirty(mr, false)
+func (s *DirtySet) MarkDirty(mr memmap.MappableRange, owner WritebackOwner) {
+	s.setDirty(mr, DirtyInfo{Owner: owner})
 }
 
 // KeepDirty marks all offsets in mr as dirty and prevents them from being
 // marked as clean by MarkClean.
-func (s *DirtySet) KeepDirty(mr memmap.MappableRange) {
-	s.setDirty(mr, true)
+func (s *DirtySet) KeepDirty(mr memmap.MappableRange, owner WritebackOwner) {
+	s.setDirty(mr, DirtyInfo{Keep: true, Owner: owner})
 }
 
-func (s *DirtySet) setDirty(mr memmap.MappableRange, keep bool) {
+func (s *DirtySet) setDirty(mr memmap.MappableRange, info DirtyInfo) {
 	var changedAny bool
 	defer func() {
 		if changedAny {
@@ -127,7 +140,7 @@ func (s *DirtySet) setDirty(mr memmap.MappableRange, keep bool) {
 	for {
 		switch {
 		case seg.Ok() && seg.Start() < mr.End:
-			if keep && !seg.Value().Keep {
+			if info.Keep && !seg.Value().Keep {
 				changedAny = true
 				seg = s.Isolate(seg, mr)
 				seg.ValuePtr().Keep = true
@@ -138,7 +151,7 @@ func (s *DirtySet) setDirty(mr memmap.MappableRange, keep bool) {
 			changedAny = true
 			gapMR := gap.Range().Intersect(mr)
 			usage.DirtyMemoryAccounting.IncDirty(gapMR.Length())
-			seg = s.Insert(gap, gapMR, DirtyInfo{keep})
+			seg = s.Insert(gap, gapMR, info)
 			seg, gap = seg.NextNonEmpty()
 
 		default:
@@ -194,7 +207,7 @@ func SyncDirty(ctx context.Context, mr memmap.MappableRange, cache *FileRangeSet
 		// Track writeback: these bytes are now being written to storage.
 		drLen := dr.Length()
 		usage.DirtyMemoryAccounting.IncWriteback(drLen)
-		err := syncDirtyRange(ctx, dr, cache, max, mem, writeAt)
+		err := syncDirtyRange(dseg.Value().writebackContext(ctx), dr, cache, max, mem, writeAt)
 		usage.DirtyMemoryAccounting.DecWriteback(drLen)
 		if err != nil {
 			return err
@@ -222,7 +235,7 @@ func SyncDirtyAll(ctx context.Context, cache *FileRangeSet, dirty *DirtySet, max
 		// Track writeback: these bytes are now being written to storage.
 		drLen := dr.Length()
 		usage.DirtyMemoryAccounting.IncWriteback(drLen)
-		err := syncDirtyRange(ctx, dr, cache, max, mem, writeAt)
+		err := syncDirtyRange(dseg.Value().writebackContext(ctx), dr, cache, max, mem, writeAt)
 		usage.DirtyMemoryAccounting.DecWriteback(drLen)
 		if err != nil {
 			return err
