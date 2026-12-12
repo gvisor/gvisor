@@ -288,8 +288,11 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 		var (
 			tid     uint64 = 1
 			objects []objectAndID
-			hasRoot bool
+			seen    map[wire.Uint]struct{}
 		)
+		if p.graphLimit != 0 {
+			seen = make(map[wire.Uint]struct{})
+		}
 		decoder := wire.NewInspectionDecoder(r)
 		for i := uint64(0); i < hdr.Length; {
 			// Unmarshal either a type object or object ID.
@@ -311,20 +314,28 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 				}
 				tid++
 			case wire.Uint:
+				if seen != nil {
+					if we == 0 || we > math.MaxUint32 {
+						return fmt.Errorf("invalid object ID %d in state graph %d", we, graph+1)
+					}
+					if _, ok := seen[we]; ok {
+						return fmt.Errorf("duplicate object ID %d in state graph %d", we, graph+1)
+					}
+					seen[we] = struct{}{}
+				}
 				// Unmarshal the actual object.
 				obj, err := decoder.Load()
 				if err != nil {
 					return err
 				}
 				objects = append(objects, objectAndID{id: uint64(we), obj: obj})
-				hasRoot = hasRoot || we == 1
 				i++
 			default:
 				return fmt.Errorf("wanted type or object ID, got %#v", encoded)
 			}
 		}
 
-		if p.graphLimit != 0 && !hasRoot {
+		if _, hasRoot := seen[1]; seen != nil && !hasRoot {
 			return fmt.Errorf("state graph %d has no root object", graph+1)
 		}
 		for _, objAndID := range objects {

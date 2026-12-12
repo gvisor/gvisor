@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 
@@ -207,6 +208,37 @@ func TestPrintGraphsRejectsMalformedWireVarints(t *testing.T) {
 				if err := PrintGraphs(io.Discard, &stream, 1, false); err == nil {
 					t.Errorf("accepted a varint with tenth byte %#x", last)
 				}
+			}
+		})
+	}
+}
+
+func TestPrintGraphsObjectIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ids     []wire.Uint
+		wantErr bool
+	}{
+		{"zero", []wire.Uint{1, 0}, true},
+		{"overflow", []wire.Uint{1, math.MaxUint32 + 1}, true},
+		{"duplicate-root", []wire.Uint{1, 1}, true},
+		{"duplicate-object", []wire.Uint{1, 2, 3, 2}, true},
+		{"missing-root", []wire.Uint{2, 3}, true},
+		{"gap", []wire.Uint{1, 2, 4}, false},
+		{"largest", []wire.Uint{1, math.MaxUint32}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			if err := state.WriteHeader(&w, uint64(len(tc.ids)), true); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range tc.ids {
+				wire.Save(&w, id)
+				wire.Save(&w, wire.Uint(42))
+			}
+			if err := PrintGraphs(io.Discard, &stream, 1, true); (err != nil) != tc.wantErr {
+				t.Errorf("object IDs %v: error = %v, want error = %t", tc.ids, err, tc.wantErr)
 			}
 		})
 	}
