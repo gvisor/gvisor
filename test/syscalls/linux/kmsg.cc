@@ -164,7 +164,11 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
   const long initial = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
   ASSERT_GE(initial, 0);
   ASSERT_LE(initial, static_cast<long>(sizeof(buf)));
-  ASSERT_THAT(read(stream.get(), buf, initial), SyscallSucceedsWithValue(initial));
+  if (initial != 0) {
+    ASSERT_THAT(read(stream.get(), buf, initial),
+                SyscallSucceedsWithValue(initial));
+  }
+  EXPECT_THAT(read(stream.get(), buf, 0), SyscallFailsWithErrno(EAGAIN));
   ASSERT_THAT(read(stream.get(), buf, sizeof(buf)),
               SyscallFailsWithErrno(EAGAIN));
   ASSERT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),

@@ -115,6 +115,9 @@ func (fd *kmsgFD) PRead(ctx context.Context, dst usermem.IOSequence, _ int64, op
 func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
 	size := int(dst.NumBytes())
 	if size == 0 {
+		if fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0 && !fd.log.SyslogReadable() {
+			return 0, linuxerr.ErrWouldBlock
+		}
 		return 0, nil
 	}
 	n, err := fd.log.ReadSyslog(size, func(record []byte) error {
