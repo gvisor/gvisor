@@ -218,6 +218,13 @@ func TestAttrView(t *testing.T) {
 			isEmpty: false,
 		},
 		{
+			desc:  "partial padding on last attribute",
+			input: []byte{0x06, 0x00, 0x01, 0x00, 0x30, 0x31, 0x00},
+			hdr:   linux.NetlinkAttrHeader{Length: 6, Type: 1},
+			value: []byte{0x30, 0x31},
+			ok:    true,
+		},
+		{
 			desc: "at alignment",
 			input: []byte{
 				0x08, 0x00, // Length

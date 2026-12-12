@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -8,8 +8,10 @@ package(
 go_library(
     name = "netlink",
     srcs = [
+        "dump.go",
         "provider.go",
         "socket.go",
+        "test_socket.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/socket/netlink",
     visibility = ["//pkg/sentry:internal"],
@@ -36,6 +38,47 @@ go_library(
         "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",
         "//pkg/sync",
+        "//pkg/syserr",
+        "//pkg/usermem",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
+    name = "netlink_test",
+    size = "small",
+    srcs = [
+        "dump_lifecycle_test.go",
+        "dump_test.go",
+    ],
+    embed = [":netlink"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/marshal/primitive",
+        "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/unix/transport",
+        "//pkg/sentry/vfs",
+        "//pkg/state",
+        "//pkg/syserr",
+        "//pkg/usermem",
+    ],
+)
+
+go_test(
+    name = "netlink_x_test",
+    size = "small",
+    srcs = [
+        "generic_test.go",
+    ],
+    deps = [
+        ":netlink",
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/marshal/primitive",
+        "//pkg/sentry/socket/netlink/genetlink",
+        "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/vfs",
         "//pkg/syserr",
         "//pkg/usermem",
         "//pkg/waiter",

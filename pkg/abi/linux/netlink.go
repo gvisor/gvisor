@@ -103,6 +103,8 @@ const (
 	NLM_F_BULK   = 0x200
 )
 
+const NLM_F_CAPPED = 0x100
+
 // Standard netlink message types, from uapi/linux/netlink.h.
 const (
 	NLMSG_NOOP    = 0x1
@@ -113,6 +115,8 @@ const (
 	// NLMSG_MIN_TYPE is the first value for protocol-level types.
 	NLMSG_MIN_TYPE = 0x10
 )
+
+const GENL_ID_CTRL = NLMSG_MIN_TYPE
 
 // NLMSG_ALIGNTO is the alignment of netlink messages, from
 // uapi/linux/netlink.h.

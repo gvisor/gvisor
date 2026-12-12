@@ -40,10 +40,20 @@ var (
 
 // NewConnectionless creates a new unbound dgram endpoint.
 func NewConnectionless(ctx context.Context) Endpoint {
+	return newConnectionless(&queue{})
+}
+
+func NewNetlinkConnectionless() Endpoint {
+	return newConnectionless(&queue{allowOversizedFirst: true})
+}
+
+func newConnectionless(q *queue) Endpoint {
 	ep := &connectionlessEndpoint{baseEndpoint: baseEndpoint{WaitQueue: &waiter.Queue{}}}
-	q := queue{readerWaiters: ep.WaitQueue, writerWaiters: &waiter.Queue{}, limit: defaultBufferSize}
+	q.readerWaiters = ep.WaitQueue
+	q.writerWaiters = &waiter.Queue{}
+	q.limit = defaultBufferSize
 	q.InitRefs()
-	ep.receiver = &queueReceiver{readQueue: &q}
+	ep.receiver = &queueReceiver{readQueue: q}
 	ep.ops.InitHandler(ep, &stackHandler{}, getSendBufferLimits, getReceiveBufferLimits)
 	ep.ops.SetSendBufferSize(defaultBufferSize, false /* notify */)
 	ep.ops.SetReceiveBufferSize(defaultBufferSize, false /* notify */)

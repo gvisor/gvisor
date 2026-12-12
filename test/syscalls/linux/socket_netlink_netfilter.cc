@@ -1214,6 +1214,24 @@ TEST(NetlinkNetfilterTest, DeleteAllTablesInetFamily) {
   ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
 }
 
+TEST(NetlinkNetfilterTest, BatchErrorUsesMemberSequence) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+
+  std::vector<char> batch =
+      NlBatchReq()
+          .SeqStart(kSeq)
+          .Req(NlReq("newchain req ack inet").Seq(kSeq + 1).Build())
+          .SeqEnd(kSeq + 2)
+          .Build();
+  auto* begin = reinterpret_cast<struct nlmsghdr*>(batch.data());
+  begin->nlmsg_flags &= ~NLM_F_ACK;
+
+  ASSERT_THAT(
+      NetlinkRequestAckOrError(fd, kSeq + 1, batch.data(), batch.size()),
+      PosixErrorIs(EINVAL, _));
+}
+
 TEST(NetlinkNetfilterTest, ErrNewChainWithNoSpecifiedTableName) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
   std::string test_table_name = GetUniqueTestTableName();
@@ -3905,6 +3923,11 @@ TEST(NetlinkNetfilterTest, ErrRuleTooManyExpressions) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
   std::string test_table_name = GetUniqueTestTableName();
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  int cap_ack = 0;
+  socklen_t len = sizeof(cap_ack);
+  ASSERT_THAT(getsockopt(fd.get(), SOL_NETLINK, NETLINK_CAP_ACK, &cap_ack, &len),
+              SyscallSucceeds());
+  EXPECT_EQ(cap_ack, 1);
 
   uint8_t udata[] = {0, 1, 2, 3, 4};
   std::vector<char> rule_expr_data = NlImmExpr::DefaultAcceptAll();

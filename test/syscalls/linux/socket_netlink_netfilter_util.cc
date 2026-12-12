@@ -74,14 +74,9 @@ PosixErrorOr<FileDescriptor> NetfilterBoundSocket() {
   tv.tv_usec = 0;
   RETURN_ERROR_IF_SYSCALL_FAIL(setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO,
                                           (const char*)&tv, sizeof(tv)));
-  if (!IsRunningOnGvisor()) {
-    // The kernel may fail to allocate the necessary room for the
-    // acknowledgement message back to user space.
-    // This option trims off the payload of the original netlink message.
-    int val = 1;
-    RETURN_ERROR_IF_SYSCALL_FAIL(
-        setsockopt(fd.get(), SOL_NETLINK, NETLINK_CAP_ACK, &val, sizeof(val)));
-  }
+  const int val = 1;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      setsockopt(fd.get(), SOL_NETLINK, NETLINK_CAP_ACK, &val, sizeof(val)));
   MaybeSave();
 
   return std::move(fd);
