@@ -334,6 +334,61 @@ func TestNumericLogSysctlPosition(t *testing.T) {
 	}
 }
 
+func TestPrintkIntegerVector(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "printk")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	for _, tc := range []struct {
+		input string
+		n     int64
+		want  [4]int32
+	}{
+		{"0x1 010 -0X2\n", 13, [4]int32{1, 8, -2, 7}},
+		{"5 bad\n", 0, [4]int32{5, 4, 1, 7}},
+		{"2 3 4 5 \t6\n", 9, [4]int32{2, 3, 4, 5}},
+		{"1 -2147483648 2147483648", 0, [4]int32{1, math.MinInt32, 1, 7}},
+		{"+1\n", 0, [4]int32{7, 4, 1, 7}},
+		{"0b1\n", 0, [4]int32{7, 4, 1, 7}},
+		{"0o1\n", 0, [4]int32{7, 4, 1, 7}},
+		{"1_0\n", 0, [4]int32{7, 4, 1, 7}},
+		{"1\r\n", 0, [4]int32{7, 4, 1, 7}},
+		{"000000000000000000001", 0, [4]int32{7, 4, 1, 7}},
+	} {
+		log.SetPrintkLevels([]int32{7, 4, 1, 7})
+		n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte(tc.input)), 0, vfs.WriteOptions{})
+		var wantErr error
+		if tc.n == 0 {
+			wantErr = linuxerr.EINVAL
+		}
+		if n != tc.n || !errors.Is(err, wantErr) {
+			t.Errorf("write %q = %d, %v, want %d, %v", tc.input, n, err, tc.n, wantErr)
+		}
+		if got := log.PrintkLevels(); got != tc.want {
+			t.Errorf("levels after %q = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestDmesgRestrictIntegerVector(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "dmesg_restrict")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	for _, input := range []string{"+1\n", "2\n", "-1\n"} {
+		n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte(input)), 0, vfs.WriteOptions{})
+		if n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) || log.DmesgRestrict() {
+			t.Errorf("write %q = %d, %v, restricted = %t, want EINVAL and false", input, n, err, log.DmesgRestrict())
+		}
+	}
+	n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte("0x1\n0")), 0, vfs.WriteOptions{})
+	if n != 4 || err != nil || !log.DmesgRestrict() {
+		t.Errorf("write past one field = %d, %v, restricted = %t, want 4, nil, true", n, err, log.DmesgRestrict())
+	}
+}
+
 func TestProcKmsgConsumesSyslog(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
