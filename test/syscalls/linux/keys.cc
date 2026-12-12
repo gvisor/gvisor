@@ -662,6 +662,32 @@ TEST(KeysTest, CloneIntoUserNamespaceRetainsSessionKeyring) {
   }), IsPosixErrorOkAndHolds(0));
 }
 
+TEST(KeysTest, NewUserNamespaceCannotChangeAnotherUsersSessionPermissions) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(getuid() != 0 || geteuid() != 0);
+
+  EXPECT_THAT(InForkedProcess([] {
+    const auto id = syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0);
+    TEST_PCHECK(id > 0);
+    TEST_CHECK_SUCCESS(setuid(65534));
+    const pid_t pid = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    TEST_PCHECK(pid >= 0);
+    if (pid == 0) {
+      TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                          KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == id);
+      TEST_CHECK_ERRNO(syscall(SYS_keyctl, KEYCTL_SETPERM, id, 0, 0, 0),
+                       EACCES);
+      _exit(0);
+    }
+    int status;
+    TEST_PCHECK(waitpid(pid, &status, 0) == pid);
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, id, 0, 0, 0) == id);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+}
+
 enum class KeyAccessor { kOwner, kGroup, kSupplementaryGroup, kOther };
 
 struct KeyPermissionTestCase {

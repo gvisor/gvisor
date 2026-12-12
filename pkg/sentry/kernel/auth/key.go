@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/rand"
@@ -157,10 +158,13 @@ func (k *Key) KGID() KGID { return k.kgid }
 // Permissions returns the permission bits of the key.
 func (k *Key) Permissions() KeyPermissions { return KeyPermissions(k.perms.Load()) }
 
-// SetPermsIfAllowed sets the permissions if creds has SetAttr permission.
+// SetPermsIfAllowed requires SetAttr and either ownership or root CAP_SYS_ADMIN.
 // possessed is the caller's possession snapshot.
 func (k *Key) SetPermsIfAllowed(creds *Credentials, possessed *PossessedKeys, newPerms KeyPermissions) error {
 	if !creds.HasKeyPermission(k, possessed, KeySetAttr) {
+		return linuxerr.EACCES
+	}
+	if creds.FilesystemKUID != k.kuid && !creds.HasRootCapability(linux.CAP_SYS_ADMIN) {
 		return linuxerr.EACCES
 	}
 	k.perms.Store(uint64(newPerms))
