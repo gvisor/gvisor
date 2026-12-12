@@ -211,7 +211,7 @@ type stubCgroup2 struct {
 	canEnterErr    error
 }
 
-func (c *stubCgroup2) MemoryCgroupID() uint32 { return c.memoryID }
+func (c *stubCgroup2) MemoryCgroupID() uint32        { return c.memoryID }
 func (*stubCgroup2) Mode() linux.FileMode            { return linux.ModeDirectory | 0o755 }
 func (*stubCgroup2) RegisterDentry(*kernfs.Dentry)   {}
 func (*stubCgroup2) UnregisterDentry(*kernfs.Dentry) {}

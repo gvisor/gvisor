@@ -233,9 +233,9 @@ func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {
 	root.fs.treeMu.Lock()
 	root.children = map[*cgroup]struct{}{child: {}, sibling: {}}
 	child.children = map[*cgroup]struct{}{leaf: {}} // +checklocksforce: child.fs is root.fs.
-	child.ctrls[kernel.Cgroup2Memory] = limited // +checklocksforce: child.fs is root.fs.
-	leaf.ctrls[kernel.Cgroup2Memory] = descendant // +checklocksforce: leaf.fs is root.fs.
-	sibling.ctrls[kernel.Cgroup2Memory] = other // +checklocksforce: sibling.fs is root.fs.
+	child.ctrls[kernel.Cgroup2Memory] = limited     // +checklocksforce: child.fs is root.fs.
+	leaf.ctrls[kernel.Cgroup2Memory] = descendant   // +checklocksforce: leaf.fs is root.fs.
+	sibling.ctrls[kernel.Cgroup2Memory] = other     // +checklocksforce: sibling.fs is root.fs.
 	root.fs.treeMu.Unlock()
 
 	cache := &accountingCache{mf: mf}
