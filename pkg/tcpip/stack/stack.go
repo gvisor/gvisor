@@ -1091,6 +1091,8 @@ type NICOptions struct {
 	// value leaves the corresponding bound unrestricted.
 	MinMTU uint32
 	MaxMTU uint32
+
+	localStats *localNICStats
 }
 
 // GetNICByID return a network device associated with the specified ID.
@@ -1476,14 +1478,14 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 		Kind:                nic.kind,
 	}
 
-	nic.packetStatsMu.Lock()
+	nic.stats.packetStatsMu.Lock()
 	info.RxPackets = info.Stats.Rx.Packets.Value()
 	info.RxBytes = info.Stats.Rx.Bytes.Value()
 	info.TxPackets = info.Stats.Tx.Packets.Value()
 	info.TxBytes = info.Stats.Tx.Bytes.Value()
 	info.RxDropped = info.Stats.DisabledRx.Packets.Value()
 	info.TxDropped = info.Stats.TxPacketsDroppedNoBufferSpace.Value()
-	nic.packetStatsMu.Unlock()
+	nic.stats.packetStatsMu.Unlock()
 
 	for proto := range s.networkProtocols {
 		if forwarding, ok := forwardingValue(nic.forwarding, proto, id, "forwarding"); ok {
@@ -2903,6 +2905,7 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 		Name:       nic.Name(),
 		Kind:       nic.kind,
 		DeferredTX: nic.deferredTX,
+		localStats: nic.stats.localNICStats,
 		Multicast:  nic.multicast,
 		MinMTU:     nic.minMTU,
 		MaxMTU:     nic.maxMTU,

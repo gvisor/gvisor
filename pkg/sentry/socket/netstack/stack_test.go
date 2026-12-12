@@ -128,17 +128,23 @@ func TestVethCountsEthernetFrame(t *testing.T) {
 	})
 }
 
+func newVethStack(t *testing.T) *netstack.Stack {
+	t.Helper()
+	s := netstack.NewStack(stack.New(stack.Options{}), 1)
+	t.Cleanup(s.Stack.Destroy)
+	tx, rx := veth.NewPair(1500, 1)
+	t.Cleanup(tx.Close)
+	for i, ep := range []*veth.Endpoint{tx, rx} {
+		if err := s.Stack.CreateNIC(tcpip.NICID(i+1), packetsocket.New(ethernet.NewWithNetworkMTU(ep))); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", i+1, err)
+		}
+	}
+	return s
+}
+
 func TestVethDropsToDisabledPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := netstack.NewStack(stack.New(stack.Options{}), 1)
-		defer s.Stack.Destroy()
-		tx, rx := veth.NewPair(1500, 1)
-		defer tx.Close()
-		for id, ep := range map[tcpip.NICID]*veth.Endpoint{1: tx, 2: rx} {
-			if err := s.Stack.CreateNIC(id, packetsocket.New(ethernet.NewWithNetworkMTU(ep))); err != nil {
-				t.Fatalf("CreateNIC(%d): %v", id, err)
-			}
-		}
+		s := newVethStack(t)
 		if err := s.Stack.DisableNIC(2); err != nil {
 			t.Fatalf("DisableNIC: %v", err)
 		}
@@ -152,6 +158,44 @@ func TestVethDropsToDisabledPeer(t *testing.T) {
 		}
 		if got, want := *ifaces[2].Stats, (inet.LinkStats{6: 1}); got != want {
 			t.Errorf("peer counters = %v, want only one RX drop", got)
+		}
+	})
+}
+
+func TestVethStatsSurviveNamespaceMove(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newVethStack(t)
+		dst := netstack.NewStack(stack.New(stack.Options{}), 2)
+		t.Cleanup(dst.Stack.Destroy)
+		for i, size := range []int{64, 80} {
+			if err := src.Stack.WriteRawPacket(tcpip.NICID(i+1), 0, buffer.MakeWithData(make([]byte, size))); err != nil {
+				t.Fatalf("WriteRawPacket(%d): %v", i+1, err)
+			}
+			synctest.Wait()
+		}
+		id, err := src.Stack.SetNICStack(1, dst.Stack)
+		if err != nil {
+			t.Fatalf("SetNICStack: %v", err)
+		}
+		want := inet.LinkStats{0: 1, 1: 1, 2: 80, 3: 64}
+		if got := *dst.Interfaces()[int32(id)].Stats; got != want {
+			t.Errorf("moved link counters = %v, want %v", got, want)
+		}
+		if stats := dst.Stack.Stats().NICs; stats.Tx.Packets.Value() != 0 || stats.Rx.Packets.Value() != 0 {
+			t.Errorf("destination inherited %d TX and %d RX packets", stats.Tx.Packets.Value(), stats.Rx.Packets.Value())
+		}
+		if err := dst.Stack.WriteRawPacket(id, 0, buffer.MakeWithData(make([]byte, 96))); err != nil {
+			t.Fatalf("WriteRawPacket after move: %v", err)
+		}
+		synctest.Wait()
+		if got := dst.Interfaces()[int32(id)].Stats; got[1] != 2 || got[3] != 160 {
+			t.Errorf("moved TX = %d packets/%d bytes, want 2/160", got[1], got[3])
+		}
+		if got := dst.Stack.Stats().NICs.Tx.Bytes.Value(); got != 96 {
+			t.Errorf("destination TX bytes = %d, want 96", got)
+		}
+		if got := src.Stack.Stats().NICs.Tx.Bytes.Value(); got != 144 {
+			t.Errorf("source TX bytes = %d, want 144", got)
 		}
 	})
 }

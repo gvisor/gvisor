@@ -220,7 +220,7 @@ func entryTestSetup(c NUDConfigurations) (*neighborEntry, *testNUDDispatcher, *e
 			nudConfigs:  c,
 			insecureRNG: rand.New(rand.NewSource(time.Now().UnixNano())),
 		},
-		stats: makeNICStats(tcpip.NICStats{}.FillIn()),
+		stats: makeNICStats(tcpip.NICStats{}.FillIn(), nil),
 	}
 	netEP := (&testIPv6Protocol{}).NewEndpoint(&nic, nil)
 	nic.networkEndpoints = map[tcpip.NetworkProtocolNumber]NetworkEndpoint{

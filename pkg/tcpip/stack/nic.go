@@ -17,7 +17,6 @@ package stack
 import (
 	"fmt"
 	"net/netip"
-	"reflect"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -63,10 +62,6 @@ type nic struct {
 
 	stats      sharedStats
 	deferredTX *DeferredTX
-
-	// Packet updates may run concurrently under a shared lock. An exclusive
-	// snapshot waits for every packet to be counted in both counters.
-	packetStatsMu sync.RWMutex `state:"nosave"`
 
 	// enableDisableMu is used to synchronize attempts to enable/disable the NIC.
 	// Without this mutex, calls to enable/disable the NIC may interleave and
@@ -132,11 +127,22 @@ type nic struct {
 	allowExternalIPv4LoopbackTraffic bool
 }
 
+// +stateify savable
+type localNICStats struct {
+	local tcpip.NICStats
+
+	// Packet updates may run concurrently under a shared lock. An exclusive
+	// snapshot waits for every packet to be counted in both counters.
+	packetStatsMu sync.RWMutex `state:"nosave"`
+}
+
 // makeNICStats initializes the NIC statistics and associates them to the global
 // NIC statistics.
-func makeNICStats(global tcpip.NICStats) sharedStats {
-	var stats sharedStats
-	tcpip.InitStatCounters(reflect.ValueOf(&stats.local).Elem())
+func makeNICStats(global tcpip.NICStats, local *localNICStats) sharedStats {
+	if local == nil {
+		local = &localNICStats{local: tcpip.NICStats{}.FillIn()}
+	}
+	stats := sharedStats{localNICStats: local}
 	stats.init(&stats.local, &global)
 	return stats
 }
@@ -197,7 +203,7 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		stack:                            stack,
 		id:                               id,
 		context:                          opts.Context,
-		stats:                            makeNICStats(stack.Stats().NICs),
+		stats:                            makeNICStats(stack.Stats().NICs, opts.localStats),
 		networkEndpoints:                 make(map[tcpip.NetworkProtocolNumber]NetworkEndpoint),
 		linkAddrResolvers:                make(map[tcpip.NetworkProtocolNumber]*linkResolver),
 		duplicateAddressDetectors:        make(map[tcpip.NetworkProtocolNumber]DuplicateAddressDetector),
@@ -577,9 +583,9 @@ func (tx *DeferredTX) Complete(size uint64) {
 	n := tx.nic
 	tx.mu.RUnlock()
 	if n != nil {
-		n.packetStatsMu.RLock()
+		n.stats.packetStatsMu.RLock()
 		n.stats.tx.recordPacket(size)
-		n.packetStatsMu.RUnlock()
+		n.stats.packetStatsMu.RUnlock()
 	}
 }
 
@@ -588,7 +594,7 @@ func (n *nic) accountTx(packets, bytes, dropped int) {
 	if !countPackets && dropped == 0 {
 		return
 	}
-	n.packetStatsMu.RLock()
+	n.stats.packetStatsMu.RLock()
 	if countPackets {
 		n.stats.tx.packets.IncrementBy(uint64(packets))
 		n.stats.tx.bytes.IncrementBy(uint64(bytes))
@@ -596,7 +602,7 @@ func (n *nic) accountTx(packets, bytes, dropped int) {
 	if dropped != 0 {
 		n.stats.txPacketsDroppedNoBufferSpace.IncrementBy(uint64(dropped))
 	}
-	n.packetStatsMu.RUnlock()
+	n.stats.packetStatsMu.RUnlock()
 }
 
 type QueuedPacketBatch struct {
@@ -998,12 +1004,12 @@ func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool
 	if !bridge && caps&CapabilityLoopback == 0 && pkt.headers[linkHeader].length != 0 && n.NetworkLinkEndpoint.ARPHardwareType() == header.ARPHardwareEther {
 		size += uint64(pkt.headers[linkHeader].length)
 	}
-	n.packetStatsMu.RLock()
+	n.stats.packetStatsMu.RLock()
 	n.stats.rx.recordPacket(size)
 	if caps&CapabilityLoopback != 0 {
 		n.stats.tx.recordPacket(size)
 	}
-	n.packetStatsMu.RUnlock()
+	n.stats.packetStatsMu.RUnlock()
 	return caps, true
 }
 
