@@ -565,6 +565,43 @@ func TestMMapFixedTransfersCommitment(t *testing.T) {
 	}
 }
 
+func TestMProtectRetainsPrivateFileCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := NewSpecialMappable("private", mf, fr)
+	defer file.DecRef(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: pageSize, Mappable: file, MappingIdentity: file,
+		Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Errorf("read-only private file charge: got %d, want %d", got, pageSize)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("restoring write access at zero commit limit: %v", err)
+	}
+	if err := mm.MUnmap(ctx, addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("charge after unmapping private file: got %d, want 0", got)
+	}
+}
+
 func TestCommitmentOnForkAndUnmap(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)

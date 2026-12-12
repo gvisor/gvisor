@@ -798,7 +798,7 @@ func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, lengt
 				return linuxerr.ENOMEM
 			}
 			vma.committed = true
-		} else if !realPerms.Write && vma.committed && mm.pmas.IsEmptyRange(vseg.Range()) {
+		} else if !realPerms.Write && vma.committed && vma.mappable == nil && mm.pmas.IsEmptyRange(vseg.Range()) {
 			mm.policy.Unreserve(uint64(vmaLength))
 			vma.committed = false
 		}
