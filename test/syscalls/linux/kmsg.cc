@@ -295,8 +295,7 @@ TEST_F(KmsgTest, ProcKmsgRequiresLogPrivilege) {
 }
 
 TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
-          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)));
   const FileDescriptor stream =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_RDONLY | O_NONBLOCK));
   char buf[4096];
@@ -370,8 +369,7 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
 }
 
 TEST_F(KmsgTest, ProcKmsgReadvStopsAtNullSegment) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
-          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)));
   const FileDescriptor stream =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_RDONLY | O_NONBLOCK));
   constexpr char marker[] = "gvisor-proc-kmsg-vector";
@@ -475,8 +473,7 @@ TEST_F(KmsgTest, DeviceReadvConsumesOneRecordPerSegment) {
 
 TEST_F(KmsgTest, ProcKmsgEmptyWriteVectorsBypassScalarHandler) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_OVERRIDE)));
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
-          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)));
   const FileDescriptor stream =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_WRONLY | O_NONBLOCK));
   struct iovec empty[2] = {};
@@ -514,8 +511,7 @@ TEST_F(KmsgTest, SyslogSnapshotContainsDeviceWrites) {
 }
 
 TEST_F(KmsgTest, ReadClearDoesNotConsumeAnOpenDeviceCursor) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
-          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)));
   constexpr char marker[] = "gvisor-kmsg-retained-after-clear";
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
@@ -535,8 +531,7 @@ class SyslogCopyFaultTest : public KmsgTest,
                             public ::testing::WithParamInterface<int> {};
 
 TEST_P(SyslogCopyFaultTest, StopsAtTheFaultingRecord) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
-          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)));
 
   char buf[4096];
   if (GetParam() == kRead) {
@@ -695,16 +690,24 @@ TEST_F(KmsgTest, SysctlWritesRecheckCurrentEffectiveUID) {
 
 TEST_F(KmsgTest, DmesgRestrictionChecksOpenerAndSyscallCredentials) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  AutoCapability no_syslog(CAP_SYSLOG, false);
+  EXPECT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(open(kProcKmsg, O_RDONLY | O_NONBLOCK),
+              SyscallFailsWithErrno(EPERM));
+  const std::string original =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents(kDmesgRestrict));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kDmesgRestrict, original)); });
   ASSERT_NO_ERRNO(SetContents(kDmesgRestrict, "1\n"));
   const FileDescriptor dmesg =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kDmesgRestrict, O_WRONLY));
   const Mapping unreadable =
       ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
-  AutoCapability no_syslog(CAP_SYSLOG, false);
-  AutoCapability no_admin(CAP_SYS_ADMIN, false);
   EXPECT_THAT(syscall(SYS_syslog, kSizeBuffer, nullptr, 0),
               SyscallFailsWithErrno(EPERM));
   EXPECT_THAT(open(kDevice, O_RDONLY | O_NONBLOCK), SyscallFailsWithErrno(EPERM));
+  AutoCapability no_admin(CAP_SYS_ADMIN, false);
   EXPECT_THAT(write(dmesg.get(), unreadable.ptr(), 1),
               SyscallFailsWithErrno(EFAULT));
   EXPECT_THAT(write(dmesg.get(), "0\n", 2), SyscallFailsWithErrno(EPERM));
