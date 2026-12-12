@@ -287,6 +287,34 @@ func TestControllerLiberalAttributePolicy(t *testing.T) {
 	}
 }
 
+func TestControllerDumpAttributePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		typ   uint16
+		value []byte
+		tail  []byte
+		want  *syserr.Error
+	}{
+		{"short ID", ctrlAttrFamilyID, []byte{16}, nil, syserr.ErrInvalidArgument},
+		{"wide ID", ctrlAttrFamilyID, []byte{16, 0, 0, 0}, nil, syserr.ErrInvalidArgument},
+		{"nested ID", ctrlAttrFamilyID | linux.NLA_F_NESTED, []byte{16, 0}, nil, syserr.ErrInvalidArgument},
+		{"unterminated name", ctrlAttrFamilyName, []byte("nlctrl"), nil, syserr.ErrInvalidArgument},
+		{"overlong name", ctrlAttrFamilyName, []byte("nlctrl\x00more bytes"), nil, syserr.ErrRange},
+		{"unknown attribute", ctrlAttrVersion, []byte{2, 0, 0, 0}, nil, syserr.ErrInvalidArgument},
+		{"trailing bytes", ctrlAttrFamilyID, []byte{16, 0}, []byte{1}, syserr.ErrInvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attrs nlmsg.NestedAttr
+			attrs.PutAttr(tc.typ, primitive.AsByteSlice(tc.value))
+			req := &Request{Attrs: nlmsg.AttrsView(append(attrs, tc.tail...))}
+			dumper, err := ctrlDumpFamilies(context.Background(), req)
+			if err != tc.want || dumper != nil {
+				t.Fatalf("GETFAMILY dump = (%v, %v), want (nil, %v)", dumper, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestControllerFinalAttributeLength(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -416,7 +444,9 @@ func TestControllerDumpListsEveryFamilyAcrossChunks(t *testing.T) {
 		want = append(want, f.ID())
 	}
 	slices.Sort(want)
-	dumper, err := ctrlDumpFamilies(context.Background(), nil)
+	var attrs nlmsg.NestedAttr
+	attrs.PutAttr(ctrlAttrFamilyID, primitive.AllocateUint16(0xffff))
+	dumper, err := ctrlDumpFamilies(context.Background(), &Request{Attrs: nlmsg.AttrsView(attrs)})
 	if err != nil {
 		t.Fatalf("ctrlDumpFamilies failed with %v", err)
 	}
