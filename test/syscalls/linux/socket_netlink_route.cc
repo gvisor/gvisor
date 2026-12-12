@@ -37,6 +37,7 @@
 #include <linux/if_arp.h>
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/veth.h>
@@ -5708,6 +5709,58 @@ TEST(NetlinkRouteTest, LinkDownIPv6MulticastGroups) {
   ASSERT_NE(addr, nullptr) << "no RTM_DELADDR for ::1/128";
   EXPECT_EQ(addr->nlmsg_pid, 0u);
   EXPECT_EQ(addr->nlmsg_seq, 0u);
+}
+
+// Setting an interface's MTU below the IPv6 minimum MTU (1280) removes its
+// IPv6 addresses and routes, like Linux's addrconf_ifdown. The kernel removes
+// them rather than the request, so the notifications carry port ID 0 and
+// sequence number 0.
+TEST(NetlinkRouteTest, MTUBelowMinimumIPv6MulticastGroups) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  FileDescriptor tun_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/net/tun", O_RDWR));
+  struct ifreq ifr = {};
+  ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+  ASSERT_THAT(ioctl(tun_fd.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+  ASSERT_THAT(ioctl(tun_fd.get(), TUNGETIFF, &ifr), SyscallSucceeds());
+  const Link tun_link =
+      ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifr.ifr_name));
+  ASSERT_NO_ERRNO(LinkChangeFlags(tun_link.index, IFF_UP, IFF_UP));
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  const std::string addr = AddrBytes(AF_INET6, "fd00::1");
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, tun_link.index, AF_INET6,
+                                   /*prefixlen=*/128, addr.data(),
+                                   addr.size()));
+
+  struct sockaddr_nl sa = {};
+  sa.nl_family = AF_NETLINK;
+  sa.nl_groups = RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
+  FileDescriptor mcast_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &sa));
+
+  MtuRequest req = GetMtuRequest(tun_link, RTM_SETLINK, 1279);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+
+  auto msgs = DrainNetlinkMessages(mcast_fd);
+
+  const struct nlmsghdr* route = FindRouteMessage(
+      msgs, RTM_DELROUTE, AF_INET6, tun_link.index, /*prefixlen=*/128, addr);
+  ASSERT_NE(route, nullptr) << "no RTM_DELROUTE for fd00::1/128";
+  EXPECT_EQ(route->nlmsg_pid, 0u);
+  EXPECT_EQ(route->nlmsg_seq, 0u);
+
+  const struct nlmsghdr* deladdr = FindAddrMessage(
+      msgs, RTM_DELADDR, AF_INET6, tun_link.index, /*prefixlen=*/128, addr);
+  ASSERT_NE(deladdr, nullptr) << "no RTM_DELADDR for fd00::1/128";
+  EXPECT_EQ(deladdr->nlmsg_pid, 0u);
+  EXPECT_EQ(deladdr->nlmsg_seq, 0u);
 }
 
 // Creates a veth pair in the current network namespace, brings both ends up,

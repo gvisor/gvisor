@@ -343,7 +343,7 @@ func (n *nic) enableLocked() tcpip.Error {
 	}
 
 	for netProto, ep := range n.networkEndpoints {
-		if n.isNetworkProtocolDisabledRLocked(netProto) {
+		if n.isNetworkProtocolDisabledRLocked(netProto) || n.ipv6Blocked(netProto) {
 			continue
 		}
 		if err := ep.Enable(); err != nil {
@@ -352,6 +352,68 @@ func (n *nic) enableLocked() tcpip.Error {
 	}
 
 	return nil
+}
+
+// ipv6Blocked reports whether n's MTU stops the network protocol proto. Only
+// IPv6 can be stopped. A NIC without MTU bounds, and a loopback NIC, keep
+// IPv6 at every MTU.
+func (n *nic) ipv6Blocked(proto tcpip.NetworkProtocolNumber) bool {
+	if proto != header.IPv6ProtocolNumber || (n.minMTU == 0 && n.maxMTU == 0) || n.IsLoopback() {
+		return false
+	}
+	return n.MTU() < header.IPv6MinimumMTU
+}
+
+// ipv6MTUChanged applies a change of n's MTU from oldMTU to the current MTU.
+// A fall below the IPv6 minimum removes the IPv6 addresses and routes and
+// disables the IPv6 endpoint. A return to the minimum enables the endpoint
+// again, unless the IPv6 protocol is disabled on n. The endpoint then
+// generates its link-local address if the IPv6 protocol has the option
+// AutoGenLinkLocal. It returns the addresses and routes it removed. The
+// caller holds Stack.mu.
+func (n *nic) ipv6MTUChanged(oldMTU uint32) (removedAddresses []tcpip.ProtocolAddress, removedRoutes []tcpip.Route) {
+	if (n.minMTU == 0 && n.maxMTU == 0) || n.IsLoopback() {
+		return nil, nil
+	}
+	wasBlocked := oldMTU < header.IPv6MinimumMTU
+	isBlocked := n.ipv6Blocked(header.IPv6ProtocolNumber)
+	if wasBlocked == isBlocked {
+		return nil, nil
+	}
+	ep := n.getNetworkEndpoint(header.IPv6ProtocolNumber)
+	if ep == nil {
+		return nil, nil
+	}
+
+	n.enableDisableMu.Lock()
+	defer n.enableDisableMu.Unlock()
+	if !isBlocked {
+		if n.Enabled() && !n.isNetworkProtocolDisabledRLocked(header.IPv6ProtocolNumber) {
+			// Enable fails only when the NIC is disabled, which the check above excludes.
+			_ = ep.Enable()
+		}
+		return nil, nil
+	}
+
+	if addressable, ok := ep.(AddressableEndpoint); ok {
+		for _, a := range addressable.PermanentAddresses() {
+			if !header.IsV6UnicastAddress(a.Addr()) {
+				continue
+			}
+			if err := addressable.RemovePermanentAddress(a.Addr()); err == nil {
+				removedAddresses = append(removedAddresses, tcpip.ProtocolAddress{Protocol: header.IPv6ProtocolNumber, AddressWithPrefix: a})
+			}
+		}
+	}
+	ep.Disable()
+	n.stack.RemoveRoutes(func(r tcpip.Route) bool {
+		if r.NIC != n.id || !r.Destination.Addr().Is6() {
+			return false
+		}
+		removedRoutes = append(removedRoutes, r)
+		return true
+	})
+	return removedAddresses, removedRoutes
 }
 
 // +checklocksread:n.enableDisableMu
@@ -374,7 +436,10 @@ func (n *nic) setNetworkProtocolEnabled(protocol tcpip.NetworkProtocolNumber, en
 		n.disabledNetworkProtocols = slices.DeleteFunc(n.disabledNetworkProtocols, func(p tcpip.NetworkProtocolNumber) bool {
 			return p == protocol
 		})
-		if n.Enabled() {
+		// The MTU can stop IPv6 below the IPv6 minimum MTU; the protocol
+		// stays enabled and ipv6MTUChanged enables the endpoint when the
+		// MTU allows it again.
+		if n.Enabled() && !n.ipv6Blocked(protocol) {
 			return ep.Enable()
 		}
 		return nil
@@ -651,6 +716,9 @@ func (n *nic) addAddress(protocolAddress tcpip.ProtocolAddress, properties Addre
 	ep := n.getNetworkEndpoint(protocolAddress.Protocol)
 	if ep == nil {
 		return &tcpip.ErrUnknownProtocol{}
+	}
+	if n.ipv6Blocked(protocolAddress.Protocol) {
+		return &tcpip.ErrInvalidOptionValue{}
 	}
 
 	addressableEndpoint, ok := ep.(AddressableEndpoint)
