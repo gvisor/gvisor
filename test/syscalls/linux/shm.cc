@@ -470,6 +470,21 @@ TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {
   EXPECT_THAT(pread(fd.get(), &byte, 1, 1), SyscallSucceedsWithValue(0));
 }
 
+TEST_F(ShmRmidForcedTest, SeekDataAndHoleUseZeroInodeSize) {
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  ASSERT_THAT(lseek(fd.get(), 7, SEEK_SET), SyscallSucceedsWithValue(7));
+  for (int whence : {SEEK_DATA, SEEK_HOLE}) {
+    EXPECT_THAT(lseek(fd.get(), 0, whence), SyscallFailsWithErrno(ENXIO));
+    EXPECT_THAT(lseek(fd.get(), 1, whence), SyscallFailsWithErrno(ENXIO));
+    EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(7));
+  }
+  EXPECT_THAT(lseek(fd.get(), -1, SEEK_DATA), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(7));
+  EXPECT_THAT(lseek(fd.get(), -1, SEEK_HOLE), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+}
+
 TEST_F(ShmRmidForcedTest, OpenAndWriteCheckCurrentEffectiveUID) {
   if (!IsRunningOnGvisor()) {
     SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
