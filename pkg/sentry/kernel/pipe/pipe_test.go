@@ -17,7 +17,6 @@ package pipe
 import (
 	"bytes"
 	"testing"
-	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -62,24 +61,12 @@ func TestLastReaderCloseWakesWriterRegisteringOnFullPipe(t *testing.T) {
 	}
 
 	p := w.Impl().(*VFSPipeFD).Pipe()
-	p.mu.Lock()
-	started := make(chan struct{})
-	closed := make(chan struct{})
-	go func() {
-		close(started)
-		r.DecRef(ctx)
-		close(closed)
-	}()
-	<-started
-	select {
-	case <-closed:
-	case <-time.After(20 * time.Millisecond):
-	}
 	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
 	p.queue.EventRegister(&e)
-	p.mu.Unlock()
 	defer p.queue.EventUnregister(&e)
-	<-closed
+	p.mu.Lock()
+	r.DecRef(ctx)
+	p.mu.Unlock()
 	select {
 	case <-ch:
 	default:

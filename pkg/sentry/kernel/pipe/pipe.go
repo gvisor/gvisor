@@ -446,8 +446,6 @@ func (p *Pipe) wOpen() {
 
 // rClose signals that a reader has closed their end of the pipe.
 func (p *Pipe) rClose() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if newReaders := p.readers.Add(-1); newReaders < 0 {
 		panic(fmt.Sprintf("Refcounting bug, pipe has negative readers: %v", newReaders))
 	}

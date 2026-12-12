@@ -324,31 +324,35 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 
 // +checklocks:fd.pipe.mu
 func (fd *VFSPipeFD) waitWritableLocked(ctx context.Context, flags int32) error {
-	nonBlock := flags&linux.SPLICE_F_NONBLOCK != 0 || fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0
-	var ch chan struct{}
-	for {
-		if !fd.pipe.HasReaders() {
-			return unix.EPIPE
-		}
-		if fd.pipe.freeSlotsLocked() > 0 {
+	if !fd.pipe.HasReaders() {
+		return unix.EPIPE
+	}
+	if fd.pipe.freeSlotsLocked() > 0 {
+		return nil
+	}
+	if flags&linux.SPLICE_F_NONBLOCK != 0 || fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0 {
+		return linuxerr.ErrWouldBlock
+	}
+	return fd.pipe.waitForSpaceLocked(ctx)
+}
+
+// +checklocks:p.mu
+func (p *Pipe) waitForSpaceLocked(ctx context.Context) error {
+	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	p.queue.EventRegister(&e)
+	defer p.queue.EventUnregister(&e)
+	for p.HasReaders() {
+		if p.freeSlotsLocked() > 0 {
 			return nil
 		}
-		if nonBlock {
-			return linuxerr.ErrWouldBlock
-		}
-		if ch == nil {
-			var e waiter.Entry
-			e, ch = waiter.NewChannelEntry(waiter.WritableEvents)
-			fd.pipe.queue.EventRegister(&e)
-			defer fd.pipe.queue.EventUnregister(&e)
-		}
-		fd.pipe.mu.Unlock()
+		p.mu.Unlock()
 		err := ctx.Block(ch)
-		fd.pipe.mu.Lock()
+		p.mu.Lock()
 		if err != nil {
 			return err
 		}
 	}
+	return unix.EPIPE
 }
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.

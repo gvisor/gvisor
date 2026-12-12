@@ -14,14 +14,17 @@
 
 #include <fcntl.h>
 #include <linux/limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sendfile.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -258,6 +261,39 @@ TEST(SpliceTest, ToPipeEOF) {
   // Splice from the empty file to the pipe.
   EXPECT_THAT(splice(in_fd.get(), nullptr, wfd.get(), nullptr, 123, 0),
               SyscallSucceedsWithValue(0));
+}
+
+TEST(SpliceTest, UnixStreamReleasesLastPipeReader) {
+  int sockets[2];
+  ASSERT_THAT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), SyscallSucceeds());
+  const FileDescriptor sender(sockets[0]);
+  const FileDescriptor receiver(sockets[1]);
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor reader(fds[0]);
+  const FileDescriptor writer(fds[1]);
+
+  char byte = 'x';
+  struct iovec iov = {&byte, 1};
+  alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &fds[0], sizeof(int));
+  ASSERT_THAT(sendmsg(sender.get(), &msg, 0), SyscallSucceedsWithValue(1));
+  reader.reset();
+
+  ASSERT_THAT(splice(receiver.get(), nullptr, writer.get(), nullptr, 1, 0),
+              SyscallSucceedsWithValue(1));
+  struct pollfd pfd = {writer.get(), 0, 0};
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLERR);
 }
 
 TEST(SpliceTest, ReaderlessPipeSignalsBeforeEOF) {
