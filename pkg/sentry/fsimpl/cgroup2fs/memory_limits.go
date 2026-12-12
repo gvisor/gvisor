@@ -38,7 +38,7 @@ const memoryScanBackoff = 8
 
 type memoryEnforcer struct {
 	mu      sync.Mutex
-	limited map[*memory]struct{}
+	limited map[uint32]*memory
 	reclaim map[*memory]struct{}
 	paused  bool
 	stop    chan struct{}
@@ -78,13 +78,13 @@ func (fs *filesystem) updateMemoryEnforcer(m *memory) {
 		fs.kernel.MemoryFile().SetReclaimPolicy(policy)
 	}
 	if !m.isActive() || (!high && m.maxBytes.Load() == math.MaxInt64) {
-		delete(e.limited, m)
+		delete(e.limited, m.id)
 		return
 	}
 	if e.limited == nil {
-		e.limited = make(map[*memory]struct{})
+		e.limited = make(map[uint32]*memory)
 	}
-	e.limited[m] = struct{}{}
+	e.limited[m.id] = m
 	fs.startMemoryEnforcerLocked()
 }
 
@@ -130,7 +130,7 @@ func (fs *filesystem) enforceMemoryLimits(stop <-chan struct{}, done chan struct
 			e.mu.Unlock()
 			return
 		}
-		for m := range e.limited {
+		for _, m := range e.limited {
 			if m.c.populated() || m.highBytes.Load() != math.MaxInt64 {
 				limited = append(limited, m)
 			}
@@ -196,9 +196,6 @@ func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) 
 		return true
 	}
 	pressure := checkMemorySubtree(ctx, fs.root.Inode().(*cgroup), charged) // +checklocksforce: root belongs to fs.
-	if pressure.reclaim {
-		fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh)
-	}
 	return pressure.nearLimit || pressure.reclaim
 }
 
@@ -261,6 +258,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	pressure.resident += totalMemoryUsage(s.MemoryStats)
 	pressure.hasCache = pressure.hasCache || s.PageCache > s.UnevictablePageCache
 	if pressure.hasCache && pressure.resident > uint64(m.highBytes.Load()) {
+		c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh, m.id)
 		pressure.reclaim = true
 	}
 	pressure.used += s.Anonymous + s.Tmpfs + s.Ramdiskfs + s.UnevictablePageCache

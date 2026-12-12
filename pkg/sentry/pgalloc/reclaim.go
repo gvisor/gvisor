@@ -28,7 +28,7 @@ type ReclaimReason uint8
 
 const (
 	// ReclaimPressure requests relief across the memory file.
-	ReclaimPressure ReclaimReason = 1 << iota
+	ReclaimPressure ReclaimReason = iota
 	// ReclaimHigh targets subtrees exceeding memory.high.
 	ReclaimHigh
 	// ReclaimIdle is the allocator's background cache cleanup.
@@ -36,12 +36,17 @@ const (
 	reclaimDrain
 )
 
+type reclaimRequest struct {
+	reason ReclaimReason
+	target uint32
+}
+
 // reclaimState is protected by MemoryFile.mu. Only one worker may consume
 // subtree budgets at a time, even when multiple pressure sources fire.
 type reclaimState struct {
 	policy      func(*Reclaim)
 	generation  uint64
-	pending     ReclaimReason
+	pending     map[reclaimRequest]struct{}
 	flight      *Eviction
 	idlePending bool
 }
@@ -67,14 +72,14 @@ func (f *MemoryFile) SetReclaimPolicy(policy func(*Reclaim)) {
 	f.reclaim.generation++
 	if f.opts.DelayedEviction == DelayedEvictionDisabled || (f.opts.DelayedEviction == DelayedEvictionEnabled && !f.opts.UseHostMemcgPressure) {
 		f.reclaim.idlePending = false
-		f.startReclaimLocked(ReclaimIdle)
+		f.startReclaimLocked(ReclaimIdle, 0)
 	}
 }
 
 func (f *MemoryFile) DrainEvictions() error {
 	f.mu.Lock()
 	f.reclaim.idlePending = false
-	f.startReclaimLocked(reclaimDrain)
+	f.startReclaimLocked(reclaimDrain, 0)
 	flight := f.reclaim.flight
 	f.mu.Unlock()
 	flight.Wait()
@@ -89,20 +94,22 @@ func (f *MemoryFile) DrainEvictions() error {
 	return nil
 }
 
-// StartReclaim requests cache eviction subject to memory cgroup protection.
-func (f *MemoryFile) StartReclaim(reason ReclaimReason) *Eviction {
+func (f *MemoryFile) StartReclaim(reason ReclaimReason, target uint32) *Eviction {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.startReclaimLocked(reason)
+	f.startReclaimLocked(reason, target)
 	return f.reclaim.flight
 }
 
 // +checklocks:f.mu
-func (f *MemoryFile) startReclaimLocked(reason ReclaimReason) bool {
+func (f *MemoryFile) startReclaimLocked(reason ReclaimReason, target uint32) bool {
 	if len(f.evictable) == 0 || f.destroyed {
 		return false
 	}
-	f.reclaim.pending |= reason
+	if f.reclaim.pending == nil {
+		f.reclaim.pending = make(map[reclaimRequest]struct{})
+	}
+	f.reclaim.pending[reclaimRequest{reason, target}] = struct{}{}
 	if f.reclaim.flight != nil {
 		return false
 	}
@@ -112,37 +119,33 @@ func (f *MemoryFile) startReclaimLocked(reason ReclaimReason) bool {
 }
 
 func (f *MemoryFile) reclaimCache() {
-	for {
-		f.mu.Lock()
-		policy := f.reclaim.policy
-		pending := f.reclaim.pending
-		if pending == 0 || len(f.evictable) == 0 || f.destroyed {
-			close(f.reclaim.flight.done)
-			f.reclaim.flight = nil
-			f.reclaim.pending = 0
-			f.mu.Unlock()
-			return
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	pending := f.reclaim.pending
+	for len(pending) != 0 && len(f.evictable) != 0 && !f.destroyed {
+		var request reclaimRequest
+		for request = range pending {
+			break
 		}
-		reason := pending & -pending
-		f.reclaim.pending &^= reason
+		delete(pending, request)
 		generation := f.reclaim.generation
-		if reason == reclaimDrain {
+		policy := f.reclaim.policy
+		if request.reason == reclaimDrain {
 			policy = nil
-		} else if policy == nil && reason == ReclaimHigh {
-			f.mu.Unlock()
+		} else if policy == nil && request.target != 0 {
 			continue
 		}
-		r := &Reclaim{Reason: reason, file: f, generation: generation}
+		r := &Reclaim{Reason: request.reason, Target: request.target, file: f, generation: generation}
 		if policy != nil {
 			f.mu.Unlock()
-			if err := f.UpdateUsage(nil); err != nil {
+			err := f.UpdateUsage(nil)
+			f.mu.Lock()
+			if err != nil {
 				log.Debugf("pgalloc: scanning memory for cache reclaim: %v", err)
 				continue
 			}
-			f.mu.Lock()
 			if generation != f.reclaim.generation {
-				f.reclaim.pending |= reason
-				f.mu.Unlock()
+				pending[request] = struct{}{}
 				continue
 			}
 			r.Charged = make(map[uint32]uint64)
@@ -164,13 +167,15 @@ func (f *MemoryFile) reclaimCache() {
 			r.Evict(nil, nil)
 		}
 		f.mu.Lock()
-		if reason == reclaimDrain {
+		if request.reason == reclaimDrain {
 			f.reclaim.flight.drainErr = r.err
 		} else if generation != f.reclaim.generation {
-			f.reclaim.pending |= reason
+			pending[request] = struct{}{}
 		}
-		f.mu.Unlock()
 	}
+	clear(pending)
+	close(f.reclaim.flight.done)
+	f.reclaim.flight = nil
 }
 
 // Reclaim is one memory pressure request. Charged counts resident bytes by
@@ -178,6 +183,7 @@ func (f *MemoryFile) reclaimCache() {
 // valid only for the duration of the policy callback.
 type Reclaim struct {
 	Reason  ReclaimReason
+	Target  uint32
 	Charged map[uint32]uint64
 
 	file       *MemoryFile

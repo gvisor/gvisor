@@ -443,7 +443,7 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 	if f.opts.DelayedEviction == DelayedEvictionEnabled && f.opts.UseHostMemcgPressure {
 		stop, err := hostmm.NotifyCurrentMemcgPressureCallback(func() {
 			f.mu.Lock()
-			startedAny := f.startReclaimLocked(ReclaimPressure)
+			startedAny := f.startReclaimLocked(ReclaimPressure, 0)
 			f.mu.Unlock()
 			if startedAny {
 				log.Debugf("pgalloc.MemoryFile performing evictions due to memcg pressure")
@@ -1462,7 +1462,7 @@ MainLoop:
 			}
 			if f.reclaim.idlePending {
 				f.reclaim.idlePending = false
-				f.startReclaimLocked(ReclaimIdle)
+				f.startReclaimLocked(ReclaimIdle, 0)
 			}
 			f.releaseCond.Wait() // releases f.mu while waiting
 		}
@@ -1674,7 +1674,7 @@ func (f *MemoryFile) MarkEvictable(user EvictableMemoryUser, er EvictableRange) 
 	}
 	switch f.opts.DelayedEviction {
 	case DelayedEvictionDisabled:
-		f.startReclaimLocked(ReclaimIdle)
+		f.startReclaimLocked(ReclaimIdle, 0)
 	case DelayedEvictionEnabled:
 		if !f.opts.UseHostMemcgPressure {
 			f.reclaim.idlePending = true

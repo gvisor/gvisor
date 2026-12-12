@@ -117,17 +117,17 @@ func TestMemoryPressureFallsBackToLowButNotMin(t *testing.T) {
 	last := cacheForGroup(t, soft)
 	first := cacheForGroup(t, other)
 
-	mf.StartReclaim(pgalloc.ReclaimPressure)
+	mf.StartReclaim(pgalloc.ReclaimPressure, 0)
 	mf.WaitForEvictions()
 	if first.fr.Length() != 0 || last.fr.Length() == 0 || protected.fr.Length() == 0 {
 		t.Fatalf("first pressure: unprotected %v, low %v, min %v; only unprotected should be empty", first.fr, last.fr, protected.fr)
 	}
-	mf.StartReclaim(pgalloc.ReclaimIdle)
+	mf.StartReclaim(pgalloc.ReclaimIdle, 0)
 	mf.WaitForEvictions()
 	if last.fr.Length() == 0 || protected.fr.Length() == 0 {
 		t.Fatal("idle eviction consumed protected cache")
 	}
-	mf.StartReclaim(pgalloc.ReclaimPressure)
+	mf.StartReclaim(pgalloc.ReclaimPressure, 0)
 	mf.WaitForEvictions()
 	if last.fr.Length() != 0 || protected.fr.Length() == 0 || soft.localEvents[memoryHitLow].Load() != 1 {
 		t.Fatalf("second pressure: low %v, min %v, low events %d; want only min retained and one low event", last.fr, protected.fr, soft.localEvents[memoryHitLow].Load())
@@ -151,9 +151,9 @@ func TestEvictionWaitersStayWithTheirFlight(t *testing.T) {
 			<-release
 		}
 	})
-	first := mf.StartReclaim(pgalloc.ReclaimPressure)
+	first := mf.StartReclaim(pgalloc.ReclaimPressure, 0)
 	first.Wait()
-	second := mf.StartReclaim(pgalloc.ReclaimHigh)
+	second := mf.StartReclaim(pgalloc.ReclaimHigh, root.id)
 	<-started
 	woke := make(chan struct{})
 	go func() {
@@ -183,7 +183,7 @@ func TestPressureRetriesAfterProtectionChangesDuringWalk(t *testing.T) {
 		<-resume
 		r.Evict(nil, nil)
 	})
-	flight := mf.StartReclaim(pgalloc.ReclaimPressure)
+	flight := mf.StartReclaim(pgalloc.ReclaimPressure, 0)
 	<-walking
 	writeMemoryThreshold(t, leaf, thresholdMin, 1)
 	close(resume)
@@ -203,42 +203,56 @@ func TestMemoryPressureAfterFailedWriteback(t *testing.T) {
 	defer func() { dirty.writebackFailed = false }()
 	clean := cacheForGroup(t, soft)
 
-	mf.StartReclaim(pgalloc.ReclaimPressure)
+	mf.StartReclaim(pgalloc.ReclaimPressure, 0)
 	mf.WaitForEvictions()
 	if dirty.fr.Length() == 0 || clean.fr.Length() != 0 || soft.localEvents[memoryHitLow].Load() != 1 {
 		t.Fatalf("after failed writeback: dirty %v, clean %v, low events %d; want dirty page and one low event", dirty.fr, clean.fr, soft.localEvents[memoryHitLow].Load())
 	}
 }
 
-func TestMemoryHighRespectsSharedSubtreeFloor(t *testing.T) {
+func TestMemoryHighReclaimsRelativeToTarget(t *testing.T) {
 	root, mf := newReclaimHierarchy(t)
 	parent := newMemoryGroup(root, 2)
-	a := newMemoryGroup(parent, 3)
-	b := newMemoryGroup(parent, 4)
-	other := newMemoryGroup(root, 5)
-	writeMemoryThreshold(t, parent, thresholdMin, 1)
-	writeMemoryThreshold(t, parent, thresholdLow, 2)
-	writeMemoryThreshold(t, parent, thresholdHigh, 0)
-	first := cacheForGroup(t, a)
-	second := cacheForGroup(t, b)
+	target := newMemoryGroup(parent, 3)
+	child := newMemoryGroup(target, 4)
+	other := newMemoryGroup(parent, 5)
+	writeMemoryThreshold(t, parent, thresholdMin, 4)
+	writeMemoryThreshold(t, target, thresholdMin, 2)
+	writeMemoryThreshold(t, target, thresholdLow, 2)
+	writeMemoryThreshold(t, target, thresholdHigh, 0)
+	direct := cacheForGroup(t, target)
+	below := cacheForGroup(t, child)
 	outside := cacheForGroup(t, other)
 
-	charged := map[uint32]pgalloc.CgroupMemoryStats{a.id: {}, b.id: {}}
+	charged := map[uint32]pgalloc.CgroupMemoryStats{target.id: {}, child.id: {}}
 	if _, err := mf.CgroupUsage(charged); err != nil {
 		t.Fatal(err)
 	}
 	root.c.fs.treeMu.RLock()
 	pressure := checkMemorySubtree(context.Background(), root.c, charged)
 	root.c.fs.treeMu.RUnlock()
+	mf.WaitForEvictions()
 	if !pressure.reclaim || pressure.killed {
 		t.Fatalf("pressure = %+v, want cache reclaim without an OOM kill", pressure)
 	}
-	mf.StartReclaim(pgalloc.ReclaimHigh)
-	mf.WaitForEvictions()
-	if first.fr.Length()+second.fr.Length() != uint64(hostarch.PageSize) || outside.fr.Length() == 0 {
-		t.Fatalf("after high: children %v and %v, outside %v; want one child page and the outside page", first.fr, second.fr, outside.fr)
+	if direct.fr.Length() != 0 || below.fr.Length() != 0 || outside.fr.Length() == 0 {
+		t.Fatalf("after high: target %v, child %v, sibling %v; want only the sibling retained", direct.fr, below.fr, outside.fr)
 	}
-	if parent.localEvents[memoryHitHigh].Load() != 1 || parent.localEvents[memoryHitLow].Load() != 1 {
-		t.Errorf("high and low counts = %d and %d, want 1 each", parent.localEvents[memoryHitHigh].Load(), parent.localEvents[memoryHitLow].Load())
+	if target.localEvents[memoryHitHigh].Load() != 1 || target.localEvents[memoryHitLow].Load() != 0 {
+		t.Errorf("high and low counts = %d and %d, want 1 and 0", target.localEvents[memoryHitHigh].Load(), target.localEvents[memoryHitLow].Load())
+	}
+}
+
+func TestMemoryHighHonorsImmediateChildMin(t *testing.T) {
+	root, mf := newReclaimHierarchy(t)
+	target := newMemoryGroup(root, 2)
+	child := newMemoryGroup(target, 3)
+	writeMemoryThreshold(t, target, thresholdHigh, 0)
+	writeMemoryThreshold(t, child, thresholdMin, 1)
+	protected := cacheForGroup(t, child)
+	direct := cacheForGroup(t, target)
+	mf.StartReclaim(pgalloc.ReclaimHigh, target.id).Wait()
+	if direct.fr.Length() != 0 || protected.fr.Length() == 0 {
+		t.Fatalf("after high: target %v, child %v; want only the child's min retained", direct.fr, protected.fr)
 	}
 }
