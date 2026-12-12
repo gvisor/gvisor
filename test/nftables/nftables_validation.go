@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"time"
@@ -38,6 +40,7 @@ var validationTests = []TestCase{
 	&fibTest{},
 	&ctTest{},
 	&tcpMasq{},
+	&tcpRedir{},
 	&deletionTest{},
 }
 
@@ -1431,6 +1434,296 @@ func (*tcpMasq) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
 
 // Timeout implements TestCase.Timeout.
 func (*tcpMasq) Timeout() time.Duration {
+	return 30 * time.Second
+}
+
+// tcpRedir verifies native redirect in output and prerouting hooks.
+type tcpRedir struct{ containerCase }
+
+var _ TestCase = (*tcpRedir)(nil)
+
+// Name returns the name of the test case.
+func (*tcpRedir) Name() string {
+	return "tcpRedir"
+}
+
+// ContainerAction implements TestCase.ContainerAction.
+// Verifies output redirects to loopback and prerouting redirects over veth.
+func (*tcpRedir) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	network := netutils.TCPNetwork(ipv6)
+	localAddr := netutils.LocalIP(ipv6)
+	nowhereAddr := netutils.NowhereIP(ipv6)
+	ipMatch := "ip"
+	if ipv6 {
+		ipMatch = "ip6"
+	}
+
+	// Program output (with and without port rewrite) and prerouting rules.
+	if err := runCmds([][]string{
+		{"nft", "add", "table", "inet", "nat"},
+		{"nft", "add", "chain", "inet", "nat", "output", "{ type nat hook output priority 100; }"},
+		{"nft", "add", "chain", "inet", "nat", "prerouting", "{ type nat hook prerouting priority -100; }"},
+		{"nft", "add", "rule", "inet", "nat", "output", ipMatch, "daddr", nowhereAddr, "tcp", "dport", "8080", "redirect", "to", ":9000"},
+		{"nft", "add", "rule", "inet", "nat", "output", ipMatch, "daddr", nowhereAddr, "tcp", "dport", "9002", "redirect"},
+		{"nft", "add", "rule", "inet", "nat", "prerouting", "tcp", "dport", "8081", "redirect", "to", ":9001"},
+	}); err != nil {
+		return err
+	}
+
+	// Verify output hook redirects local dials to loopback.
+	localIP := net.ParseIP(localAddr)
+	for _, tc := range []struct {
+		listenPort int
+		dialPort   string
+		msg        string
+	}{
+		{9000, "8080", "output port redirect"},
+		{9002, "9002", "output bare redirect"},
+	} {
+		l, err := net.ListenTCP(network, &net.TCPAddr{IP: localIP, Port: tc.listenPort})
+		if err != nil {
+			return fmt.Errorf("net.ListenTCP(%d) failed: %v", tc.listenPort, err)
+		}
+		err = acceptRedirect(l, localIP, tc.listenPort, tc.msg, func() error {
+			conn, err := net.DialTimeout(network, net.JoinHostPort(nowhereAddr, tc.dialPort), 5*time.Second)
+			if err != nil {
+				return fmt.Errorf("net.Dial(%s) failed: %v", tc.dialPort, err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(10 * time.Second))
+			_, err = conn.Write([]byte(tc.msg))
+			return err
+		})
+		l.Close()
+		if err != nil {
+			return fmt.Errorf("%s: %w", tc.msg, err)
+		}
+	}
+
+	return verifyPreroutingRedir(ipv6)
+}
+
+// runCmds executes shell commands sequentially, stopping on the first error.
+func runCmds(cmds [][]string) error {
+	for _, cmd := range cmds {
+		if err := runCmd(cmd[0], cmd[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// acceptRedirect accepts a redirected connection and checks target and data.
+func acceptRedirect(l *net.TCPListener, wantIP net.IP, wantPort int, msg string, dial func() error) error {
+	errCh := make(chan error, 1)
+	// Run client dial concurrently so Accept receives the redirected packet.
+	go func() { errCh <- dial() }()
+
+	l.SetDeadline(time.Now().Add(10 * time.Second))
+	conn, err := l.Accept()
+	if err != nil {
+		return fmt.Errorf("accept failed: %v (client err: %v)", err, <-errCh)
+	}
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	gotAddr := conn.LocalAddr().(*net.TCPAddr)
+	if !gotAddr.IP.Equal(wantIP) || gotAddr.Port != wantPort {
+		conn.Close()
+		return fmt.Errorf("got local %s:%d, want %s:%d", gotAddr.IP, gotAddr.Port, wantIP, wantPort)
+	}
+	buf := make([]byte, len(msg))
+	_, readErr := io.ReadFull(conn, buf)
+	conn.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if string(buf) != msg {
+		return fmt.Errorf("got message %q, want %q", string(buf), msg)
+	}
+	return <-errCh
+}
+
+// waitIPv6Ready waits until no IPv6 addresses on the veth pair are tentative.
+func waitIPv6Ready(ns string) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		out1, err := exec.Command("ip", "-6", "addr", "show", "dev", "veth-redir", "tentative").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("ip addr show veth-redir: %v (%s)", err, out1)
+		}
+		out2, err := exec.Command("ip", "-n", ns, "-6", "addr", "show", "dev", "veth-client", "tentative").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("ip addr show veth-client: %v (%s)", err, out2)
+		}
+		if strings.TrimSpace(string(out1)) == "" && strings.TrimSpace(string(out2)) == "" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for IPv6 DAD:\n%s\n%s", out1, out2)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// verifyPreroutingRedir verifies prerouting redirects over a veth/netns pair.
+func verifyPreroutingRedir(ipv6 bool) error {
+	const ns = "redir_ns"
+	if err := runCmd("ip", "netns", "add", ns); err != nil {
+		return err
+	}
+	defer runCmd("ip", "netns", "del", ns)
+
+	// Create veth pair with peer in client namespace.
+	if err := runCmds([][]string{
+		{"ip", "link", "add", "veth-redir", "type", "veth", "peer", "name", "veth-client"},
+		{"ip", "link", "set", "veth-client", "netns", ns},
+	}); err != nil {
+		return err
+	}
+
+	// New interfaces inherit container default disable_ipv6 on Linux.
+	if ipv6 {
+		if err := os.WriteFile("/proc/sys/net/ipv6/conf/veth-redir/disable_ipv6", []byte("0"), 0644); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("enable IPv6 on veth-redir: %w", err)
+		}
+	}
+	if err := runCmds([][]string{
+		{"ip", "link", "set", "veth-redir", "up"},
+		{"ip", "-n", ns, "link", "set", "lo", "up"},
+		{"ip", "-n", ns, "link", "set", "veth-client", "up"},
+	}); err != nil {
+		return err
+	}
+
+	bindIP, ncFlag := net.IPv4zero, "-4"
+	if ipv6 {
+		bindIP, ncFlag = net.IPv6unspecified, "-6"
+	}
+	l, err := net.ListenTCP(netutils.TCPNetwork(ipv6), &net.TCPAddr{IP: bindIP, Port: 9001})
+	if err != nil {
+		return fmt.Errorf("net.ListenTCP(9001) failed: %v", err)
+	}
+	defer l.Close()
+
+	dialNS := func(target string, port, timeoutSec int, msg string) error {
+		cmd := fmt.Sprintf("printf %%s %q | nc %s -n -N -w %d %s %d", msg, ncFlag, timeoutSec, target, port)
+		return runCmd("ip", "netns", "exec", ns, "sh", "-c", cmd)
+	}
+	check := func(target string, port int, wantIP, msg string) error {
+		return acceptRedirect(l, net.ParseIP(wantIP), 9001 /* wantPort */, msg, func() error {
+			return dialNS(target, port, 5 /* timeoutSec */, msg)
+		})
+	}
+
+	if !ipv6 {
+		const (
+			redirIP   = "198.51.100.1"
+			clientIP  = "198.51.100.2"
+			foreignIP = "203.0.113.99"
+		)
+		// Route foreign IPv4 destination via veth-redir.
+		if err := runCmds([][]string{
+			{"ip", "addr", "add", redirIP + "/24", "dev", "veth-redir"},
+			{"ip", "-n", ns, "addr", "add", clientIP + "/24", "dev", "veth-client"},
+			{"ip", "-n", ns, "route", "replace", foreignIP + "/32", "via", redirIP, "dev", "veth-client"},
+		}); err != nil {
+			return err
+		}
+		return check(foreignIP, 8081 /* port */, redirIP, "ipv4 prerouting redirect")
+	}
+
+	// IPv6 prerouting checks all four destination vs interface scope cases.
+	const (
+		globalPrefix = "fc00:1::/64"
+		redirGlobal  = "fc00:1::1"
+		redirLL      = "fe80::1"
+		clientGlobal = "fc00:1::2"
+		clientLL     = "fe80::2"
+		foreignIP    = "2001:db8:2::99"
+		llTarget     = redirLL + "%veth-client"
+	)
+
+	// Case 1 & 2 (global + link local on NIC): pick address matching dst scope.
+	if err := runCmds([][]string{
+		// Flush auto generated link local addresses so redirLL is the only one.
+		{"ip", "-6", "addr", "flush", "dev", "veth-redir"},
+		{"ip", "-6", "addr", "add", redirGlobal + "/64", "dev", "veth-redir"},
+		{"ip", "-6", "addr", "add", redirLL + "/64", "dev", "veth-redir"},
+		{"ip", "-n", ns, "-6", "addr", "flush", "dev", "veth-client"},
+		{"ip", "-n", ns, "-6", "addr", "add", clientGlobal + "/64", "dev", "veth-client"},
+		{"ip", "-n", ns, "-6", "addr", "add", clientLL + "/64", "dev", "veth-client"},
+		{"ip", "-n", ns, "-6", "route", "replace", foreignIP + "/128", "via", redirGlobal, "dev", "veth-client"},
+	}); err != nil {
+		return err
+	}
+	if err := waitIPv6Ready(ns); err != nil {
+		return err
+	}
+	if err := check(foreignIP, 8081 /* port */, redirGlobal, "global scope"); err != nil {
+		return fmt.Errorf("global+ll global dst: %w", err)
+	}
+	if err := check(llTarget, 8081 /* port */, redirLL, "link-local scope"); err != nil {
+		return fmt.Errorf("global+ll link-local dst: %w", err)
+	}
+
+	// Case 3 (global only on NIC): DNAT on 8082 proves delivery, redirect drops.
+	if err := runCmds([][]string{
+		// Remove link local IP so only redirGlobal remains on veth-redir.
+		{"ip", "-6", "addr", "del", redirLL + "/64", "dev", "veth-redir"},
+		// Keep a return route to clientLL after deleting redirLL drops fe80::/64.
+		{"ip", "-6", "route", "replace", clientLL + "/128", "dev", "veth-redir"},
+		// Control DNAT rule proves link local traffic still reaches prerouting.
+		{"nft", "add", "rule", "inet", "nat", "prerouting", "ip6", "daddr", redirLL, "tcp", "dport", "8082", "dnat", "ip6", "to", fmt.Sprintf("[%s]:9001", redirGlobal)},
+	}); err != nil {
+		return err
+	}
+	if err := check(llTarget, 8082 /* port */, redirGlobal, "control dnat"); err != nil {
+		return fmt.Errorf("global-only link-local control dnat: %w", err)
+	}
+	clientErrCh := make(chan error, 1)
+	// Dial port 8081 concurrently while confirming server sees no connection.
+	go func() {
+		clientErrCh <- dialNS(llTarget, 8081 /* port */, 1 /* timeoutSec */, "x")
+	}()
+	l.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+	if conn, err := l.Accept(); err == nil {
+		localAddr := conn.LocalAddr()
+		conn.Close()
+		return fmt.Errorf("global-only link-local dst unexpectedly redirected to %s", localAddr)
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		return fmt.Errorf("unexpected accept error during drop check: %w", err)
+	}
+	if err := <-clientErrCh; err == nil {
+		return fmt.Errorf("global-only link-local dst unexpectedly connected")
+	}
+
+	// Case 4 (link local only on NIC): global dst falls back to link local.
+	if err := runCmds([][]string{
+		// Swap to link local only on veth-redir (add redirLL, drop redirGlobal).
+		{"ip", "-6", "addr", "add", redirLL + "/64", "dev", "veth-redir"},
+		{"ip", "-6", "addr", "del", redirGlobal + "/64", "dev", "veth-redir"},
+		// Keep a return route to clientGlobal after dropping redirGlobal's subnet.
+		{"ip", "-6", "route", "replace", globalPrefix, "via", clientLL, "dev", "veth-redir"},
+		// Route foreignIP via redirLL since redirGlobal was removed.
+		{"ip", "-n", ns, "-6", "route", "replace", foreignIP + "/128", "via", redirLL, "dev", "veth-client"},
+	}); err != nil {
+		return err
+	}
+	if err := waitIPv6Ready(ns); err != nil {
+		return err
+	}
+	if err := check(foreignIP, 8081 /* port */, redirLL, "global fallback"); err != nil {
+		return fmt.Errorf("ll-only global dst fallback: %w", err)
+	}
+	return nil
+}
+
+// LocalAction implements TestCase.LocalAction.
+func (*tcpRedir) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	return nil
+}
+
+// Timeout implements TestCase.Timeout.
+func (*tcpRedir) Timeout() time.Duration {
 	return 30 * time.Second
 }
 

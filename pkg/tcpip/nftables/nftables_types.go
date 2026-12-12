@@ -792,6 +792,7 @@ var (
 	_ operation = (*ctGet)(nil)
 	_ operation = (*ctSet)(nil)
 	_ operation = (*masqOp)(nil)
+	_ operation = (*redirOp)(nil)
 	// xtables operations
 	_ operation = (*compatAddrtypeMatch)(nil)
 	_ operation = (*compatCTMatch)(nil)
@@ -838,6 +839,8 @@ const (
 	OpTypeMatch
 	// OpTypeTarget is the xtables target operation type.
 	OpTypeTarget
+	// OpTypeRedir is the redirect operation type.
+	OpTypeRedir
 	// OpTypeUnknown is the unknown operation type.
 	OpTypeUnknown
 )
@@ -860,6 +863,7 @@ var opTypeStrings = []string{
 	OpTypeMasq:       "masq",
 	OpTypeMatch:      "match",
 	OpTypeTarget:     "target",
+	OpTypeRedir:      "redir",
 	OpTypeUnknown:    "unknown",
 }
 
@@ -1192,6 +1196,9 @@ func dumpVerdictDataAttr(verdict Verdict) ([]byte, *syserr.AnnotatedError) {
 // regNumToIdx converts a register number to an index for the registerSet.data.
 // Also validates that the data register and it's access is valid.
 func regNumToIdx(reg uint8, dataLenBytes int) (int, *syserr.AnnotatedError) {
+	if isVerdictRegister(reg) {
+		return -1, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "verdict register is not allowed")
+	}
 	regIdx, ok := func() (int, bool) {
 		if is4ByteRegister(reg) {
 			return int((reg - linux.NFT_REG32_00) * linux.NFT_REG32_SIZE), true

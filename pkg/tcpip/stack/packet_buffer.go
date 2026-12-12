@@ -561,6 +561,14 @@ func (pk *PacketBuffer) ConfigureMasquerade(portsOrIdents PortOrIdentRange, rout
 	return pk.tuple.conn.configureMasquerade(pk, route, outNICID, stk, portsOrIdents, changePort)
 }
 
+// ConfigureRedirect configures NAT redirect to loopback or the incoming NIC.
+func (pk *PacketBuffer) ConfigureRedirect(portsOrIdents PortOrIdentRange, hook NFHook, stk *Stack, changePort bool) bool {
+	if !pk.IsConnTrackConfigured() {
+		return false
+	}
+	return pk.tuple.conn.configureRedirect(pk, hook, stk, portsOrIdents, changePort)
+}
+
 // FinalizeConnTrack finalizes the connection tracking state for the packet.
 func (pk *PacketBuffer) FinalizeConnTrack() bool {
 	if pk.tuple == nil || pk.tuple.conn == nil {
