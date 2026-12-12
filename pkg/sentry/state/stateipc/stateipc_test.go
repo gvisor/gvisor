@@ -82,6 +82,46 @@ func (s *testWriteServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
 	return nil, fs.ErrNotExist
 }
 
+// blockingReadServer serves a single file whose reads block until release is closed.
+type blockingReadServer struct {
+	path    string
+	release chan struct{}
+}
+
+func (s *blockingReadServer) Destroy() {}
+
+func (s *blockingReadServer) OpenRead(path string) (stateio.AsyncReader, error) {
+	if path == s.path {
+		return stateio.NewIOReader(s, 4096 /* maxReadBytes */, 2 /* maxRanges */, testParallel), nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (s *blockingReadServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
+	return nil, fs.ErrNotExist
+}
+
+func (s *blockingReadServer) ReadAt(dst []byte, off int64) (int, error) {
+	<-s.release
+	return 0, io.ErrUnexpectedEOF
+}
+
+// blockingWriteServer serves a single file whose writes block until release is
+// closed.
+type blockingWriteServer struct{ blockingReadServer }
+
+func (s *blockingWriteServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
+	if path == s.path {
+		return stateio.NewIOWriter(s, 4096 /* maxWriteBytes */, 2 /* maxRanges */, testParallel), nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func (s *blockingWriteServer) Write([]byte) (int, error) {
+	<-s.release
+	return 0, io.ErrClosedPipe
+}
+
 func TestRead(t *testing.T) {
 	// Create random data.
 	const testPath = "testfile"
@@ -501,4 +541,146 @@ func TestClientWatchdog(t *testing.T) {
 		t.Errorf("AsyncReader.Wait after shutdown got error nil, completions: %+v", cs)
 	}
 	t.Logf("AsyncReader.Wait after shutdown got error: %v", err)
+}
+
+func TestClientWatchdogStalledRead(t *testing.T) {
+	defer func(tick time.Duration, ticks int) {
+		watchdogTick, ioStallTicks = tick, ticks
+	}(watchdogTick, ioStallTicks)
+	watchdogTick, ioStallTicks = 10*time.Millisecond, 3
+
+	const testPath = "testfile"
+	const chunkSize = 4096
+	memfd, buf, err := stateio.CreateMappedMemoryFD("stateipc.TestClientWatchdogStalledRead", chunkSize)
+	if err != nil {
+		t.Fatalf("failed to create destination file: %v", err)
+	}
+	defer unix.Close(int(memfd))
+	defer unix.Munmap(buf)
+
+	release := make(chan struct{})
+	defer close(release)
+	usrv := urpc.NewServer()
+	server, err := NewAsyncFileServer(&blockingReadServer{
+		path:    testPath,
+		release: release,
+	})
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileServer: %v", err)
+	}
+	usrv.Register(server)
+	clientSock, serverSock, err := unet.SocketPair(false /* packet */)
+	if err != nil {
+		t.Fatalf("failed to create socketpair: %v", err)
+	}
+	client, err := NewAsyncFileClient(urpc.NewClient(clientSock))
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileClient: %v", err)
+	}
+	defer client.DecRef()
+	usrv.StartHandling(serverSock)
+
+	ar, err := client.OpenRead(testPath)
+	if err != nil {
+		t.Fatalf("failed to open remote file: %v", err)
+	}
+	df, err := ar.RegisterDestinationFD(memfd, chunkSize, nil)
+	if err != nil {
+		t.Fatalf("failed to register destination file: %v", err)
+	}
+	ar.AddRead(0 /* id */, 0 /* off */, df, memmap.FileRange{0, chunkSize}, buf)
+	waited := make(chan error, 1)
+	go func() {
+		_, err := ar.Wait(nil, 1 /* minCompletions */)
+		waited <- err
+	}()
+	select {
+	case err := <-waited:
+		if err == nil {
+			t.Errorf("AsyncReader.Wait of a stalled read got error nil")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("AsyncReader.Wait of a stalled read didn't return")
+	}
+	closed := make(chan error, 1)
+	go func() {
+		closed <- ar.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("AsyncReader.Close after a stalled read didn't return")
+	}
+}
+
+func TestClientWatchdogStalledWrite(t *testing.T) {
+	defer func(tick time.Duration, ticks int) {
+		watchdogTick, ioStallTicks = tick, ticks
+	}(watchdogTick, ioStallTicks)
+	watchdogTick, ioStallTicks = 10*time.Millisecond, 3
+
+	const testPath = "testfile"
+	const chunkSize = 4096
+	memfd, buf, err := stateio.CreateMappedMemoryFD("stateipc.TestClientWatchdogStalledWrite", chunkSize)
+	if err != nil {
+		t.Fatalf("failed to create source file: %v", err)
+	}
+	defer unix.Close(int(memfd))
+	defer unix.Munmap(buf)
+
+	release := make(chan struct{})
+	defer close(release)
+	usrv := urpc.NewServer()
+	server, err := NewAsyncFileServer(&blockingWriteServer{
+		blockingReadServer: blockingReadServer{
+			path:    testPath,
+			release: release,
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileServer: %v", err)
+	}
+	usrv.Register(server)
+	clientSock, serverSock, err := unet.SocketPair(false /* packet */)
+	if err != nil {
+		t.Fatalf("failed to create socketpair: %v", err)
+	}
+	client, err := NewAsyncFileClient(urpc.NewClient(clientSock))
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileClient: %v", err)
+	}
+	defer client.DecRef()
+	usrv.StartHandling(serverSock)
+
+	aw, err := client.OpenWrite(testPath)
+	if err != nil {
+		t.Fatalf("failed to open remote file: %v", err)
+	}
+	sf, err := aw.RegisterSourceFD(memfd, chunkSize, nil)
+	if err != nil {
+		t.Fatalf("failed to register source file: %v", err)
+	}
+	aw.AddWrite(0 /* id */, sf, memmap.FileRange{0, chunkSize}, buf)
+	waited := make(chan error, 1)
+	go func() {
+		_, err := aw.Wait(nil, 1 /* minCompletions */)
+		waited <- err
+	}()
+	select {
+	case err := <-waited:
+		if err == nil {
+			t.Errorf("AsyncWriter.Wait of a stalled write got error nil")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("AsyncWriter.Wait of a stalled write didn't return")
+	}
+	closed := make(chan error, 1)
+	go func() {
+		closed <- aw.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("AsyncWriter.Close after a stalled write didn't return")
+	}
 }

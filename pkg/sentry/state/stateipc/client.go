@@ -17,8 +17,10 @@ package stateipc
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/eventfd"
 	"gvisor.dev/gvisor/pkg/flipcall"
 	"gvisor.dev/gvisor/pkg/log"
@@ -26,6 +28,16 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/urpc"
+)
+
+// A Wait or Finalize call that gets no response for ioStallTicks watchdog
+// ticks shuts the client down as if its server had disconnected, since a
+// stopped server would otherwise block page faults or writes forever. Counting
+// ticks rather than wall time leaves out time during which the sandbox is
+// frozen.
+var (
+	watchdogTick = 10 * time.Second
+	ioStallTicks = 12
 )
 
 // AsyncFileClient provides async I/O by communicating with an AsyncFileServer,
@@ -66,7 +78,7 @@ func NewAsyncFileClient(uc *urpc.Client) (*AsyncFileClient, error) {
 }
 
 // watchdogMain is the main function of the watchdog goroutine, which shuts
-// down Flipcall endpoints if c.uc.Socket is disconnected.
+// down Flipcall endpoints if c.uc.Socket is disconnected or an I/O call stalls.
 func (c *AsyncFileClient) watchdogMain() {
 	defer c.watchdog.Done()
 	events := []unix.PollFd{
@@ -79,27 +91,68 @@ func (c *AsyncFileClient) watchdogMain() {
 			Events: unix.POLLHUP | unix.POLLRDHUP,
 		},
 	}
+	tick := unix.NsecToTimespec(watchdogTick.Nanoseconds())
 	for {
-		_, err := unix.Ppoll(events, nil, nil)
+		// Linux ppoll(2) updates its timespec argument with the remaining time
+		// on return, so pass a fresh copy on each iteration.
+		ts := tick
+		n, err := unix.Ppoll(events, &ts, nil)
 		if err != nil {
 			if err == unix.EINTR {
 				continue
 			}
 			panic(fmt.Sprintf("stateipc.AsyncFileClient: watchdog got ppoll error: %v", err))
 		}
+		if n == 0 {
+			if c.ioStalled() {
+				log.Warningf("stateipc.AsyncFileClient: no I/O completions for %d watchdog ticks, shutting down file connections", ioStallTicks)
+				c.shutdown()
+				c.uc.Socket.Shutdown()
+				return
+			}
+			continue
+		}
 		if events[0].Revents != 0 {
 			return
 		}
 		if events[1].Revents != 0 {
 			log.Infof("stateipc.AsyncFileClient: socket disconnected, shutting down file connections")
-			c.filesMu.Lock()
-			defer c.filesMu.Unlock()
-			for rw := range c.files {
-				rw.ioep.Shutdown()
-			}
+			c.shutdown()
 			return
 		}
 	}
+}
+
+// +checklocksexclude:c.filesMu
+func (c *AsyncFileClient) shutdown() {
+	c.filesMu.Lock()
+	defer c.filesMu.Unlock()
+	for rw := range c.files {
+		rw.ioep.Shutdown()
+	}
+}
+
+// ioStalled returns true if the same Wait or Finalize call has been in
+// progress for ioStallTicks of its calls.
+//
+// +checklocksexclude:c.filesMu
+func (c *AsyncFileClient) ioStalled() bool {
+	c.filesMu.Lock()
+	defer c.filesMu.Unlock()
+	for rw := range c.files {
+		waits := rw.waits.Load()
+		if waits%2 == 0 {
+			rw.lastWaits, rw.stalls = waits, 0
+			continue
+		}
+		if waits != rw.lastWaits {
+			rw.lastWaits, rw.stalls = waits, 0
+		}
+		if rw.stalls++; rw.stalls >= ioStallTicks {
+			return true
+		}
+	}
+	return false
 }
 
 // DecRef decrements c's reference count.
@@ -204,6 +257,13 @@ type asyncReadWriter struct {
 	connectorWG sync.WaitGroup
 
 	reserve uint64
+
+	// waits is incremented when Wait or Finalize starts and when it returns.
+	waits atomicbitops.Uint64
+
+	// lastWaits and stalls are the watchdog's, protected by client.filesMu.
+	lastWaits uint64
+	stalls    int
 }
 
 // Close implements stateio.AsyncReader.Close and stateio.AsyncWriter.Close.
@@ -369,6 +429,8 @@ func (rw *asyncReadWriter) AddWritev(id int, total uint64, srcFile stateio.Sourc
 
 // Wait implements stateio.AsyncReader.Wait and stateio.AsyncWriter.Wait.
 func (rw *asyncReadWriter) Wait(cs []stateio.Completion, minCompletions int) ([]stateio.Completion, error) {
+	rw.waits.Add(1)
+	defer rw.waits.Add(1)
 	if err := rw.ensureConnected(); err != nil {
 		return cs, err
 	}
@@ -418,6 +480,8 @@ func (rw *asyncReadWriter) Reserve(size uint64) {
 
 // Finalize implements stateio.AsyncWriter.Finalize.
 func (rw *asyncReadWriter) Finalize() error {
+	rw.waits.Add(1)
+	defer rw.waits.Add(1)
 	if err := rw.ensureConnected(); err != nil {
 		return err
 	}
