@@ -18,6 +18,7 @@
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <string>
@@ -169,6 +170,12 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
                 SyscallSucceedsWithValue(initial));
   }
   EXPECT_THAT(read(stream.get(), buf, 0), SyscallFailsWithErrno(EAGAIN));
+  struct iovec empty[2] = {};
+  EXPECT_THAT(readv(stream.get(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(preadv(stream.get(), empty, 2, 37), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(syscall(SYS_preadv2, stream.get(), empty, 2, -1L, 0, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(writev(stream.get(), nullptr, 0), SyscallFailsWithErrno(EBADF));
   ASSERT_THAT(read(stream.get(), buf, sizeof(buf)),
               SyscallFailsWithErrno(EAGAIN));
   ASSERT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),
@@ -203,6 +210,21 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
   const std::string device_record =
       ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(reader_.get(), "gvisor-proc-kmsg"));
   EXPECT_THAT(device_record, ::testing::StartsWith("10,"));
+}
+
+TEST_F(KmsgTest, ProcKmsgEmptyWriteVectorsBypassScalarHandler) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_OVERRIDE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)) &&
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const FileDescriptor stream =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_WRONLY | O_NONBLOCK));
+  struct iovec empty[2] = {};
+  EXPECT_THAT(write(stream.get(), "", 0), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(writev(stream.get(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pwritev(stream.get(), empty, 2, 37), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(syscall(SYS_pwritev2, stream.get(), empty, 2, -1L, 0, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(readv(stream.get(), nullptr, 0), SyscallFailsWithErrno(EBADF));
 }
 
 TEST_F(KmsgTest, SyslogSnapshotContainsDeviceWrites) {
