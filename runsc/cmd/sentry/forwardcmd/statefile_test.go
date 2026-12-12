@@ -15,14 +15,22 @@
 package forwardcmd
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/subcommands"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/state/statefile"
+	"gvisor.dev/gvisor/pkg/state/wire"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/runsc/flag"
 )
@@ -245,5 +253,248 @@ func TestStatefileOutputPermissions(t *testing.T) {
 		t.Fatalf("ReadFile(%s): %v", targetPath, err)
 	} else if string(got) != "v\n" {
 		t.Errorf("ReadFile(%s) = %q, want %q", targetPath, got, "v\n")
+	}
+}
+
+func writeCheckpointMainMemoryFile(t *testing.T, dst io.Writer) {
+	t.Helper()
+	metadata := []byte{8, 1}
+	var size [8]byte
+	binary.LittleEndian.PutUint64(size[:], uint64(len(metadata)))
+	if _, err := dst.Write(size[:]); err != nil {
+		t.Fatalf("Write main memory-file metadata length: %v", err)
+	}
+	if _, err := dst.Write(metadata); err != nil {
+		t.Fatalf("Write main memory-file metadata: %v", err)
+	}
+}
+
+func writeCheckpointPrivateOwners(t *testing.T, dst io.Writer) {
+	t.Helper()
+	mw := wire.Writer{Writer: dst}
+	if err := state.WriteHeader(&mw, 1, true); err != nil {
+		t.Fatalf("Write private owners header: %v", err)
+	}
+	wire.Save(&mw, &wire.Type{Name: "pkg/sentry/kernel.privateMemoryFileMetadata", Fields: []string{"owners"}})
+	owners := wire.Struct{TypeID: 1}
+	owners.Alloc(1)
+	*owners.Field(0) = wire.Nil{}
+	wire.Save(&mw, wire.Uint(1))
+	wire.Save(&mw, &owners)
+}
+
+func TestStatefileCheckpointWithoutCPUFeatures(t *testing.T) {
+	const key = "checkpoint-integrity-test"
+	metadata := statefile.CompressionLevelFlateBestSpeed.ToMetadata()
+	metadata["container_count"] = "1"
+	metadata["container_specs"] = "{}"
+	metadata["runsc_version"] = "test"
+
+	var image bytes.Buffer
+	w, err := statefile.NewWriter(&image, []byte(key), metadata)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	ww := wire.Writer{Writer: w}
+	for _, value := range []wire.String{"cpu-feature-state", "kernel-state"} {
+		if err := state.WriteHeader(&ww, 1, true); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		wire.Save(&ww, wire.Uint(1))
+		wire.Save(&ww, &value)
+	}
+	var memory bytes.Buffer
+	writeCheckpointMainMemoryFile(t, &memory)
+	writeCheckpointPrivateOwners(t, &memory)
+	if _, err := w.Write(memory.Bytes()); err != nil {
+		t.Fatalf("Write memory-file section: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "checkpoint.img")
+	if err := os.WriteFile(imgPath, image.Bytes(), 0600); err != nil {
+		t.Fatalf("WriteFile(checkpoint): %v", err)
+	}
+	data := image.Bytes()
+	data[len(data)-1] ^= 1
+	badPath := filepath.Join(dir, "bad-integrity.img")
+	if err := os.WriteFile(badPath, data, 0600); err != nil {
+		t.Fatalf("WriteFile(bad-integrity): %v", err)
+	}
+
+	wantSummary := fmt.Sprintf("(%d bytes memory-file data)", memory.Len())
+	for _, mode := range []string{"text", "html"} {
+		t.Run(mode, func(t *testing.T) {
+			run := func(img, out string) subcommands.ExitStatus {
+				t.Helper()
+				cmd := Statefile{ValidateMemoryFileTail: kernel.ValidateInlineMemoryFiles}
+				fs := flag.NewFlagSet("statefile", flag.ContinueOnError)
+				cmd.SetFlags(fs)
+				args := []string{"-key=" + key, "-output=" + out}
+				if mode == "html" {
+					args = append(args, "-html")
+				}
+				if err := fs.Parse(append(args, img)); err != nil {
+					t.Fatalf("Parse: %v", err)
+				}
+				return cmd.Execute(t.Context(), fs)
+			}
+
+			out := filepath.Join(dir, mode)
+			if status := run(imgPath, out); status != subcommands.ExitSuccess {
+				t.Fatalf("statefile exit = %v, want success", status)
+			}
+			dump, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatalf("ReadFile(dump): %v", err)
+			}
+			if !strings.Contains(string(dump), wantSummary) {
+				t.Errorf("statefile output missing %q:\n%s", wantSummary, dump)
+			}
+
+			badOut := filepath.Join(dir, "bad-"+mode)
+			if status := run(badPath, badOut); status != subcommands.ExitFailure {
+				t.Errorf("statefile exit with corrupted integrity tag = %v, want failure", status)
+			}
+			if _, err := os.Stat(badOut); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("statefile with corrupted integrity tag published output: stat error %v", err)
+			}
+		})
+	}
+}
+
+func TestStatefileCheckpointRequiresGraphRoots(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []wire.Uint
+	}{
+		{"empty-graphs", nil},
+		{"missing-root-id", []wire.Uint{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			for range 2 {
+				if err := state.WriteHeader(&w, uint64(len(tc.ids)), true); err != nil {
+					t.Fatal(err)
+				}
+				for _, id := range tc.ids {
+					wire.Save(&w, id)
+					wire.Save(&w, wire.Nil{})
+				}
+			}
+			writeCheckpointMainMemoryFile(t, &stream)
+			writeCheckpointPrivateOwners(t, &stream)
+			cmd := Statefile{ValidateMemoryFileTail: kernel.ValidateInlineMemoryFiles}
+			if err := cmd.printCheckpoint(t.Context(), io.Discard, &stream); err == nil {
+				t.Fatal("accepted checkpoint graphs without roots")
+			}
+		})
+	}
+}
+
+func TestStatefileCheckpointFraming(t *testing.T) {
+	truncatedObject := func(t *testing.T, dst io.Writer) {
+		t.Helper()
+		if err := state.WriteHeader(&wire.Writer{Writer: dst}, 1, true); err != nil {
+			t.Fatalf("WriteHeader of incomplete object: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		name, count, specs string
+		graphs             int
+		tail               func(*testing.T, io.Writer)
+		want               string
+	}{
+		{name: "truncated-inline", count: "1", specs: "{}", graphs: 2, tail: truncatedObject},
+		{name: "missing-private-owners", count: "1", specs: "{}", graphs: 2, tail: writeCheckpointMainMemoryFile},
+		{name: "owner-graph-without-root", count: "1", specs: "{}", graphs: 2, tail: func(t *testing.T, dst io.Writer) {
+			t.Helper()
+			writeCheckpointMainMemoryFile(t, dst)
+			if err := state.WriteHeader(&wire.Writer{Writer: dst}, 0, true); err != nil {
+				t.Fatalf("Write empty graph header: %v", err)
+			}
+		}},
+		{name: "trailing-data", count: "1", specs: "{}", graphs: 2, tail: func(t *testing.T, dst io.Writer) {
+			t.Helper()
+			writeCheckpointMainMemoryFile(t, dst)
+			writeCheckpointPrivateOwners(t, dst)
+			if _, err := io.WriteString(dst, "x"); err != nil {
+				t.Fatalf("Write trailing byte: %v", err)
+			}
+		}},
+		{name: "no-inline-tail", count: "1", specs: "{}", graphs: 2, want: "(0 bytes inline memory-file data; pages and metadata are in separate files, or the state file is truncated)"},
+		{name: "invalid-count", count: "0", specs: "{}", graphs: 1, want: "generic-state"},
+		{name: "invalid-specs", count: "1", specs: "not JSON", graphs: 1, want: "generic-state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			img := filepath.Join(dir, "state.img")
+			f, err := os.Create(img)
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			metadata := statefile.CompressionLevelNone.ToMetadata()
+			metadata["container_count"] = tc.count
+			metadata["container_specs"] = tc.specs
+			metadata["runsc_version"] = "other-binary"
+			w, err := statefile.NewWriter(f, nil, metadata)
+			if err != nil {
+				f.Close()
+				t.Fatalf("NewWriter: %v", err)
+			}
+			ww := wire.Writer{Writer: w}
+			value := wire.String("generic-state")
+			for range tc.graphs {
+				if err := state.WriteHeader(&ww, 1, true); err != nil {
+					t.Fatalf("WriteHeader: %v", err)
+				}
+				wire.Save(&ww, wire.Uint(1))
+				wire.Save(&ww, &value)
+			}
+			if tc.tail != nil {
+				tc.tail(t, w)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			for _, mode := range []string{"text", "html"} {
+				t.Run(mode, func(t *testing.T) {
+					cmd := Statefile{ValidateMemoryFileTail: kernel.ValidateInlineMemoryFiles}
+					fs := flag.NewFlagSet("statefile", flag.ContinueOnError)
+					cmd.SetFlags(fs)
+					out := filepath.Join(dir, mode)
+					if err := fs.Parse([]string{"-html=" + fmt.Sprint(mode == "html"), "-output=" + out, img}); err != nil {
+						t.Fatalf("Parse: %v", err)
+					}
+					status := cmd.Execute(t.Context(), fs)
+					if tc.want == "" {
+						if status != subcommands.ExitFailure {
+							t.Errorf("statefile exit = %v, want failure", status)
+						}
+						if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+							t.Errorf("failed dump published output: stat error %v", err)
+						}
+						return
+					}
+					if status != subcommands.ExitSuccess {
+						t.Fatalf("statefile exit = %v, want success", status)
+					}
+					got, err := os.ReadFile(out)
+					if err != nil {
+						t.Fatalf("ReadFile(dump): %v", err)
+					}
+					if !strings.Contains(string(got), tc.want) {
+						t.Errorf("statefile output = %q, want %q", got, tc.want)
+					}
+					if tc.graphs == 1 && strings.Contains(string(got), "memory-file data") {
+						t.Errorf("generic statefile output includes a memory-file summary: %q", got)
+					}
+				})
+			}
+		})
 	}
 }

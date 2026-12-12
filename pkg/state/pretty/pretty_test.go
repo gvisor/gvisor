@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 
@@ -114,5 +115,182 @@ func TestPrintStreamNonObjectPropagatesReadError(t *testing.T) {
 	out.Reset()
 	if err := PrintHTML(&out, io.MultiReader(bytes.NewReader(stream.Bytes()), errReader{err: wantErr})); !errors.Is(err, wantErr) {
 		t.Errorf("PrintHTML err = %v, want %v", err, wantErr)
+	}
+}
+
+type readSizeRecorder struct {
+	io.Reader
+	largest int
+}
+
+func (r *readSizeRecorder) Read(p []byte) (int, error) {
+	r.largest = max(r.largest, len(p))
+	return r.Reader.Read(p)
+}
+
+func TestPrintGraphsReadsTruncatedPayloadIncrementally(t *testing.T) {
+	const size = 1 << 20
+	for _, format := range []string{"graph", "wire-string"} {
+		t.Run(format, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			if format == "graph" {
+				const graphFlag = 1 << 62
+				if err := state.WriteHeader(&w, graphFlag|size, true); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := state.WriteHeader(&w, 1, true); err != nil {
+					t.Fatal(err)
+				}
+				wire.Save(&w, wire.Uint(1))
+				wire.Save(&w, new(wire.String))
+				stream.Truncate(stream.Len() - 1)
+				wire.SaveUint(&w, size)
+			}
+			stream.WriteByte('x')
+			r := readSizeRecorder{Reader: &stream}
+			if err := PrintGraphs(io.Discard, &r, 1, false); err == nil {
+				t.Fatal("accepted a one-byte payload")
+			}
+			if r.largest > 64<<10 {
+				t.Errorf("requested a %d-byte buffer for a truncated payload", r.largest)
+			}
+		})
+	}
+}
+
+func TestPrintGraphsRejectsExcessiveImplicitValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		obj  wire.Object
+		tags int
+	}{
+		{"array", &wire.Array{}, 1},
+		{"map", &wire.Map{}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			if err := state.WriteHeader(&w, 1, true); err != nil {
+				t.Fatal(err)
+			}
+			wire.Save(&w, wire.Uint(1))
+			wire.Save(&w, tc.obj)
+			stream.Truncate(stream.Len() - 1)
+			wire.SaveUint(&w, 1<<16+1)
+			for range tc.tags {
+				wire.Save(&w, wire.Nil{})
+			}
+			if err := PrintGraphs(io.Discard, &stream, 1, false); err == nil {
+				t.Fatal("accepted an oversized collection without element payloads")
+			}
+		})
+	}
+}
+
+func TestPrintGraphsRejectsMalformedWireVarints(t *testing.T) {
+	for _, position := range []string{"object-id", "payload"} {
+		t.Run(position, func(t *testing.T) {
+			for _, last := range []byte{2, 0x80} {
+				var stream bytes.Buffer
+				w := wire.Writer{Writer: &stream}
+				if err := state.WriteHeader(&w, 1, true); err != nil {
+					t.Fatal(err)
+				}
+				if position == "payload" {
+					wire.Save(&w, wire.Uint(1))
+				}
+				wire.Save(&w, wire.Uint(0))
+				stream.Truncate(stream.Len() - 1)
+				stream.Write(bytes.Repeat([]byte{0x80}, 9))
+				stream.WriteByte(last)
+				if err := PrintGraphs(io.Discard, &stream, 1, false); err == nil {
+					t.Errorf("accepted a varint with tenth byte %#x", last)
+				}
+			}
+		})
+	}
+}
+
+func TestPrintGraphsObjectIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ids     []wire.Uint
+		wantErr bool
+	}{
+		{"zero", []wire.Uint{1, 0}, true},
+		{"overflow", []wire.Uint{1, math.MaxUint32 + 1}, true},
+		{"duplicate-root", []wire.Uint{1, 1}, true},
+		{"duplicate-object", []wire.Uint{1, 2, 3, 2}, true},
+		{"missing-root", []wire.Uint{2, 3}, true},
+		{"gap", []wire.Uint{1, 2, 4}, false},
+		{"largest", []wire.Uint{1, math.MaxUint32}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			if err := state.WriteHeader(&w, uint64(len(tc.ids)), true); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range tc.ids {
+				wire.Save(&w, id)
+				wire.Save(&w, wire.Uint(42))
+			}
+			if err := PrintGraphs(io.Discard, &stream, 1, true); (err != nil) != tc.wantErr {
+				t.Errorf("object IDs %v: error = %v, want error = %t", tc.ids, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPrintGraphsLeavesRemainderUnread(t *testing.T) {
+	var stream bytes.Buffer
+	ww := wire.Writer{Writer: &stream}
+	for _, value := range []wire.String{"cpu-feature-state", "kernel-state"} {
+		if err := state.WriteHeader(&ww, 1, true); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		wire.Save(&ww, &wire.Type{Name: "state", Fields: []string{"value"}})
+		root := wire.Struct{TypeID: 1}
+		root.Alloc(1)
+		*root.Field(0) = &value
+		wire.Save(&ww, wire.Uint(1))
+		wire.Save(&ww, &root)
+	}
+	const remainder = "opaque trailing data"
+	stream.WriteString(remainder)
+	for _, tc := range []struct {
+		name string
+		html bool
+	}{
+		{name: "text"},
+		{name: "html", html: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			r := bytes.NewReader(stream.Bytes())
+			if err := PrintGraphs(&out, r, 2, tc.html); err != nil {
+				t.Fatalf("PrintGraphs: %v", err)
+			}
+			got := out.String()
+			cpu := strings.Index(got, "cpu-feature-state")
+			kernel := strings.Index(got, "kernel-state")
+			if cpu < 0 || kernel <= cpu || strings.Contains(got, remainder) {
+				t.Errorf("want two graphs without trailing data, got:\n%s", got)
+			}
+			for _, id := range []string{"g0r1", "g0t1", "g1r1", "g1t1"} {
+				definition := id + " = "
+				if tc.html {
+					definition = `<a name="` + id + `">`
+				}
+				if n := strings.Count(got, definition); n != 1 {
+					t.Errorf("found %d definitions of %s, want one:\n%s", n, id, got)
+				}
+			}
+			if left, err := io.ReadAll(r); err != nil || string(left) != remainder {
+				t.Errorf("remaining stream = %q, err = %v; want %q", left, err, remainder)
+			}
+		})
 	}
 }

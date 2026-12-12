@@ -28,8 +28,9 @@ import (
 )
 
 type printer struct {
-	html      bool
-	typeSpecs map[string]*wire.Type
+	html       bool
+	graphLimit int
+	typeSpecs  map[string]*wire.Type
 }
 
 func (p *printer) escape(s string) string {
@@ -206,9 +207,6 @@ func (p *printer) format(graph uint64, depth int, encoded wire.Object) (string, 
 func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 	wr := wire.Reader{Reader: r}
 
-	// current graph ID.
-	var graph uint64
-
 	if p.html {
 		fmt.Fprintf(w, "<pre>")
 		defer fmt.Fprintf(w, "</pre>")
@@ -226,17 +224,22 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 
 	p.typeSpecs = make(map[string]*wire.Type)
 
-	for {
+	for graph := uint64(0); p.graphLimit == 0 || graph < uint64(p.graphLimit); graph++ {
 		// Find the first object to begin generation.
 		hdr, err := state.ReadHeaderMode(&wr)
 		if err == io.EOF {
+			if p.graphLimit != 0 {
+				return io.ErrUnexpectedEOF
+			}
 			// Nothing else to do.
 			break
 		} else if err != nil {
 			return err
 		}
 		if !hdr.Object {
-			graph++ // Increment the graph.
+			if p.graphLimit != 0 {
+				return fmt.Errorf("expected state graph %d", graph+1)
+			}
 			if hdr.Length > 0 {
 				if _, err := fmt.Fprintf(w, "(%d bytes non-object data)\n", hdr.Length); err != nil {
 					return err
@@ -254,18 +257,22 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			}
 			continue
 		}
+		const maxGraphBytes = 4 << 30
 		if hdr.Graph {
-			if hdr.Length > 4<<30 {
+			if hdr.Length > maxGraphBytes {
 				return fmt.Errorf("invalid object graph length %d", hdr.Length)
 			}
-			data := make([]byte, hdr.Length)
-			if _, err := io.ReadFull(r, data); err != nil {
+			lr := io.LimitedReader{R: r, N: int64(hdr.Length)}
+			data, err := io.ReadAll(&lr)
+			if lr.N != 0 {
+				if err == nil {
+					err = io.ErrUnexpectedEOF
+				}
 				return err
 			}
 			if err := state.PrintGraph(w, data, graph, p.html); err != nil {
 				return err
 			}
-			graph++
 			continue
 		}
 
@@ -281,10 +288,18 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 		var (
 			tid     uint64 = 1
 			objects []objectAndID
+			seen    map[wire.Uint]struct{}
 		)
+		if p.graphLimit != 0 {
+			seen = make(map[wire.Uint]struct{})
+		}
+		decoder := wire.NewInspectionDecoder(r)
 		for i := uint64(0); i < hdr.Length; {
 			// Unmarshal either a type object or object ID.
-			encoded := wire.Load(&wr)
+			encoded, err := decoder.Load()
+			if err != nil {
+				return err
+			}
 			switch we := encoded.(type) {
 			case *wire.Type:
 				str, _ := p.format(graph, 0, encoded)
@@ -299,17 +314,30 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 				}
 				tid++
 			case wire.Uint:
+				if seen != nil {
+					if we == 0 || we > math.MaxUint32 {
+						return fmt.Errorf("invalid object ID %d in state graph %d", we, graph+1)
+					}
+					if _, ok := seen[we]; ok {
+						return fmt.Errorf("duplicate object ID %d in state graph %d", we, graph+1)
+					}
+					seen[we] = struct{}{}
+				}
 				// Unmarshal the actual object.
-				objects = append(objects, objectAndID{
-					id:  uint64(we),
-					obj: wire.Load(&wr),
-				})
+				obj, err := decoder.Load()
+				if err != nil {
+					return err
+				}
+				objects = append(objects, objectAndID{id: uint64(we), obj: obj})
 				i++
 			default:
 				return fmt.Errorf("wanted type or object ID, got %#v", encoded)
 			}
 		}
 
+		if _, hasRoot := seen[1]; seen != nil && !hasRoot {
+			return fmt.Errorf("state graph %d has no root object", graph+1)
+		}
 		for _, objAndID := range objects {
 			// Format the node.
 			str, _ := p.format(graph, 0, objAndID.obj)
@@ -335,4 +363,12 @@ func PrintText(w io.Writer, r io.Reader) error {
 // PrintHTML reads the stream from r and prints html to w.
 func PrintHTML(w io.Writer, r io.Reader) error {
 	return (&printer{html: true}).printStream(w, r)
+}
+
+// PrintGraphs prints exactly count object graphs, leaving the rest of r unread.
+func PrintGraphs(w io.Writer, r io.Reader, count int, asHTML bool) error {
+	if count < 1 {
+		return fmt.Errorf("invalid graph count %d", count)
+	}
+	return (&printer{html: asHTML, graphLimit: count}).printStream(w, r)
 }

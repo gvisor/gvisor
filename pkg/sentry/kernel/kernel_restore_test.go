@@ -16,6 +16,8 @@ package kernel
 
 import (
 	"bytes"
+	stdcontext "context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"runtime"
@@ -26,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -33,7 +36,159 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
+	"gvisor.dev/gvisor/pkg/state"
 )
+
+type inspectionCallback struct {
+	privateMemoryFileMetadata
+}
+
+var errInspectionCallback = errors.New("inspection ran a restore callback")
+
+func (*inspectionCallback) StateTypeName() string { return "kernel.inspectionCallback" }
+
+func (*inspectionCallback) StateFields() []string {
+	return new(privateMemoryFileMetadata).StateFields()
+}
+
+func (c *inspectionCallback) StateLoad(ctx stdcontext.Context, s state.Source) {
+	c.privateMemoryFileMetadata.StateLoad(ctx, s)
+	s.AfterLoad(func() { panic(errInspectionCallback) })
+}
+
+func init() {
+	state.RegisterStruct((*inspectionCallback)(nil))
+}
+
+func TestCheckpointInspectionRejectsUnrelatedObjects(t *testing.T) {
+	old := state.GraphEngineEnabled()
+	state.EnableGraphEngine(true)
+	defer state.EnableGraphEngine(old)
+
+	var buf bytes.Buffer
+	var meta privateMemoryFileMetadata
+	if _, err := state.Save(t.Context(), &buf, &meta); err != nil {
+		t.Fatal(err)
+	}
+	header, n := binary.Uvarint(buf.Bytes())
+	if n <= 0 {
+		t.Fatal("missing graph header")
+	}
+	// Keep the saver's magic and fingerprint, but add an unreferenced
+	// object with a post-restore callback alongside the empty owners root.
+	body := buf.Bytes()[n:]
+	graph := append([]byte(nil), body[:12]...)
+	graph = append(graph, 2)
+	for _, name := range []string{meta.StateTypeName(), new(inspectionCallback).StateTypeName()} {
+		graph = append(graph, 0)
+		graph = binary.AppendUvarint(graph, uint64(len(name)))
+		graph = append(graph, name...)
+	}
+	graph = append(graph, 2, 0, 0, 0, 1, 0, 0, 0)
+	tail := binary.LittleEndian.AppendUint64(nil, 2)
+	tail = append(tail, 8, 1)
+	tail = binary.AppendUvarint(tail, header-uint64(len(body))+uint64(len(graph)))
+	tail = append(tail, graph...)
+	err := ValidateInlineMemoryFiles(t.Context(), bytes.NewReader(tail))
+	if errors.Is(err, errInspectionCallback) {
+		t.Fatal(errInspectionCallback)
+	}
+	if err == nil {
+		t.Fatal("inspection accepted an unrelated object")
+	}
+}
+
+func TestCheckpointInspectionRejectsOverlongGraphTags(t *testing.T) {
+	old := state.GraphEngineEnabled()
+	state.EnableGraphEngine(true)
+	defer state.EnableGraphEngine(old)
+
+	meta := privateMemoryFileMetadata{owners: []checkpoint.ResourceID{{Path: "private"}}}
+	elem := new(checkpoint.ResourceID)
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := state.ReadStructSliceLength(bytes.NewReader(buf.Bytes()), &meta, elem); err != nil || n != 1 {
+		t.Fatalf("saved owners: count = %d, err = %v, want 1, nil", n, err)
+	}
+	header, n := binary.Uvarint(buf.Bytes())
+	if n <= 0 {
+		t.Fatal("missing graph header")
+	}
+	body := buf.Bytes()[n:]
+	afterName := func(name string) int {
+		t.Helper()
+		i := bytes.Index(body, []byte(name))
+		if i < 0 {
+			t.Fatalf("missing type %q", name)
+		}
+		return i + len(name)
+	}
+	const rootTag = 12 + 1
+	elemTag := afterName(meta.StateTypeName())
+	rootKind := afterName(elem.StateTypeName()) + 1
+	arrayKind := rootKind + 2
+	for _, offset := range []int{rootTag, elemTag, rootKind, arrayKind} {
+		graph := binary.AppendUvarint(nil, header+1)
+		graph = append(graph, body[:offset]...)
+		graph = append(graph, body[offset]|0x80, 0)
+		graph = append(graph, body[offset+1:]...)
+		if _, err := state.ReadStructSliceLength(bytes.NewReader(graph), &meta, elem); err == nil {
+			t.Errorf("accepted overlong tag at byte %d", offset)
+		}
+	}
+}
+
+func TestCheckpointInspectionRespectsGraphLength(t *testing.T) {
+	old := state.GraphEngineEnabled()
+	state.EnableGraphEngine(true)
+	defer state.EnableGraphEngine(old)
+
+	meta := privateMemoryFileMetadata{owners: []checkpoint.ResourceID{{Path: "private"}}}
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, &meta); err != nil {
+		t.Fatal(err)
+	}
+	header, n := binary.Uvarint(buf.Bytes())
+	if n <= 0 {
+		t.Fatal("missing graph header")
+	}
+	tail := binary.LittleEndian.AppendUint64(nil, 2)
+	tail = append(tail, 8, 1)
+	tail = binary.AppendUvarint(tail, header-1)
+	tail = append(tail, buf.Bytes()[n:]...)
+	r := bytes.NewReader(tail)
+	if err := ValidateInlineMemoryFiles(t.Context(), r); err == nil || r.Len() == 0 {
+		t.Fatalf("shortened graph: err = %v, bytes left outside graph = %d", err, r.Len())
+	}
+}
+
+func TestCheckpointInspectionCountsPrivateFiles(t *testing.T) {
+	old := state.GraphEngineEnabled()
+	defer state.EnableGraphEngine(old)
+	file := binary.LittleEndian.AppendUint64(nil, 2)
+	file = append(file, 8, 1)
+	for _, graph := range []bool{false, true} {
+		state.EnableGraphEngine(graph)
+		var meta privateMemoryFileMetadata
+		for n := 0; n <= 3; n++ {
+			var buf bytes.Buffer
+			buf.Write(file)
+			if _, err := state.Save(t.Context(), &buf, &meta); err != nil {
+				t.Fatal(err)
+			}
+			for files := 0; files <= n+1; files++ {
+				err := ValidateInlineMemoryFiles(t.Context(), bytes.NewReader(buf.Bytes()))
+				if (err == nil) != (files == n) {
+					t.Errorf("graph=%t, owners=%d, files=%d: error = %v", graph, n, files, err)
+				}
+				buf.Write(file)
+			}
+			meta.owners = append(meta.owners, checkpoint.ResourceID{Path: string(rune('a' + n))})
+		}
+	}
+}
 
 func TestAsyncMFLoaderStartupError(t *testing.T) {
 	// The bubble detects a missing mainMFStartWg completion as a deadlock,

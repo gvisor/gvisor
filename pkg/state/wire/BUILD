@@ -8,6 +8,7 @@ package(
 go_library(
     name = "wire",
     srcs = [
+        "inspect.go",
         "load.go",
         "wire.go",
     ],

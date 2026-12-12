@@ -23,22 +23,28 @@ import (
 	"html"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state/pretty"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 // Statefile implements subcommands.Command for the "statefile" command.
 type Statefile struct {
+	// ValidateMemoryFileTail validates inline Sentry memory files without restoring them.
+	ValidateMemoryFileTail func(context.Context, io.Reader) error
+
 	list    bool
 	get     string
 	bitmask bool
@@ -85,7 +91,7 @@ func (*Statefile) FetchSpec(_ *config.Config, _ *flag.FlagSet) (string, *specs.S
 }
 
 // Execute implements subcommands.Command.Execute.
-func (s *Statefile) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+func (s *Statefile) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	// Validate flags and positional arguments before opening or modifying files.
 	if s.list && s.get != "" {
 		return util.Errorf("error: can't specify -list and -get simultaneously.")
@@ -109,14 +115,14 @@ func (s *Statefile) Execute(_ context.Context, f *flag.FlagSet, args ...any) sub
 	}
 
 	if s.output == "" {
-		if err := s.writeTo(os.Stdout, input); err != nil {
+		if err := s.writeTo(ctx, os.Stdout, input); err != nil {
 			return util.Errorf("%v", err)
 		}
 		return subcommands.ExitSuccess
 	}
 
 	if err := writeOutputFile(s.output, &inStat, func(outFile *os.File) error {
-		return s.writeTo(outFile, input)
+		return s.writeTo(ctx, outFile, input)
 	}); err != nil {
 		return util.Errorf("%v", err)
 	}
@@ -485,7 +491,56 @@ func writeStagedExistingFile(dirFD int, base, outPath string, inStat, origStat *
 	return nil
 }
 
-func (s *Statefile) writeTo(output io.Writer, input *os.File) error {
+func isSentryCheckpoint(metadata map[string]string) bool {
+	count, err := strconv.Atoi(metadata[sentryapi.ContainerCountKey])
+	if err != nil || count < 1 {
+		return false
+	}
+	if _, ok := metadata[sentryapi.VersionKey]; !ok {
+		return false
+	}
+	_, err = specutils.GetSpecsFromString(metadata[sentryapi.ContainerSpecsKey])
+	return err == nil
+}
+
+type checkpointTailReader struct {
+	io.Reader
+	bytes int64
+}
+
+func (r *checkpointTailReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.bytes += int64(n)
+	return n, err
+}
+
+// printCheckpoint prints the state graphs and summarizes the inline memory files.
+// An asynchronous save keeps pages and metadata in separate files. A state file
+// truncated just after its graphs also has no inline tail.
+func (s *Statefile) printCheckpoint(ctx context.Context, output io.Writer, input io.Reader) error {
+	if err := pretty.PrintGraphs(output, input, checkpointfiles.SentryGraphCount, s.html); err != nil {
+		return fmt.Errorf("metadata identifies a Sentry checkpoint: %w", err)
+	}
+	if s.ValidateMemoryFileTail == nil {
+		return errors.New("validation of Sentry memory files is unavailable")
+	}
+	prefix := ""
+	if s.html {
+		prefix = "\n"
+	}
+	tail := checkpointTailReader{Reader: input}
+	if err := s.ValidateMemoryFileTail(ctx, &tail); err != nil {
+		if tail.bytes == 0 && errors.Is(err, io.EOF) {
+			_, err := io.WriteString(output, prefix+"(0 bytes inline memory-file data; pages and metadata are in separate files, or the state file is truncated)\n")
+			return err
+		}
+		return fmt.Errorf("invalid inline MemoryFile data: %w", err)
+	}
+	_, err := fmt.Fprintf(output, "%s(%d bytes memory-file data)\n", prefix, tail.bytes)
+	return err
+}
+
+func (s *Statefile) writeTo(ctx context.Context, output io.Writer, input *os.File) error {
 	var key []byte
 	if s.key != "" {
 		key = []byte(s.key)
@@ -493,30 +548,32 @@ func (s *Statefile) writeTo(output io.Writer, input *os.File) error {
 
 	// Dump the full file?
 	if !s.list && s.get == "" {
-		rc, _, err := statefile.NewReader(input, key)
+		rc, metadata, err := statefile.NewReader(input, key)
 		if err != nil {
 			return fmt.Errorf("error parsing statefile: %w", err)
 		}
 		defer rc.Close()
+		printState := pretty.PrintText
 		if s.html {
+			printState = pretty.PrintHTML
 			if _, err := fmt.Fprintf(output, "<html><body>\n"); err != nil {
 				return fmt.Errorf("error writing output: %w", err)
 			}
-			if err := pretty.PrintHTML(output, rc); err != nil {
-				return fmt.Errorf("error printing state: %w", err)
-			}
-			if err := rc.Verify(); err != nil {
-				return fmt.Errorf("error verifying statefile: %w", err)
-			}
+		}
+		if isSentryCheckpoint(metadata) {
+			err = s.printCheckpoint(ctx, output, rc)
+		} else {
+			err = printState(output, rc)
+		}
+		if err != nil {
+			return fmt.Errorf("error printing state: %w", err)
+		}
+		if err := rc.Verify(); err != nil {
+			return fmt.Errorf("error verifying statefile: %w", err)
+		}
+		if s.html {
 			if _, err := fmt.Fprintf(output, "</body></html>\n"); err != nil {
 				return fmt.Errorf("error writing output: %w", err)
-			}
-		} else {
-			if err := pretty.PrintText(output, rc); err != nil {
-				return fmt.Errorf("error printing state: %w", err)
-			}
-			if err := rc.Verify(); err != nil {
-				return fmt.Errorf("error verifying statefile: %w", err)
 			}
 		}
 		return nil

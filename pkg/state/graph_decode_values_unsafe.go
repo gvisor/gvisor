@@ -243,6 +243,15 @@ func (ds *graphDecodeState) ptrRef(ti *typeInfo, v uint64) unsafe.Pointer {
 		}
 		return t
 	}
+	if ds.printArrays != nil && ds.objs[obj].isArray() {
+		ref := ds.printArrayTarget(v, elem, 1)
+		if t == nil {
+			t = unsafe.Pointer(new(uint64))
+			ds.targets[v-1] = t
+			ds.printArrays.refs[t] = ref
+		}
+		return t
+	}
 	if t == nil {
 		Failf("pointer %v to map", ti.typ)
 	}
@@ -256,7 +265,7 @@ func (ds *graphDecodeState) ptrRef(ti *typeInfo, v uint64) unsafe.Pointer {
 	}
 	ds.lastRef, ds.refs = obj, ds.refs+1
 	if o.inexact {
-		ds.noteRef(obj, t, elem)
+		ds.noteRef(obj, uintptr(t)-uintptr(o.base), elem)
 	}
 	return t
 }
@@ -323,9 +332,13 @@ func (ds *graphDecodeState) mapRef(ti *typeInfo, v uint64) unsafe.Pointer {
 	o := &ds.objs[obj]
 	if o.mapType == nil {
 		o.mapType = ti
-		// Limit the size hint of invalid streams by their length.
-		hint := min(int(o.size), len(ds.in.b))
-		o.base = reflect.MakeMapWithSize(ti.typ, hint).UnsafePointer()
+		if ds.printArrays != nil {
+			o.base = reflect.MakeMap(ti.typ).UnsafePointer()
+		} else {
+			// Limit the size hint of invalid streams by their length.
+			hint := min(int(o.size), len(ds.in.b))
+			o.base = reflect.MakeMapWithSize(ti.typ, hint).UnsafePointer()
+		}
 	} else if o.mapType != ti && (o.mapType.key != ti.key || o.mapType.elem != ti.elem) {
 		Failf("map is both %v and %v", o.mapType.typ, ti.typ)
 	}
@@ -363,10 +376,18 @@ func (ds *graphDecodeState) decodeSlice(ti *typeInfo, h *sliceHeader) {
 		*h = sliceHeader{data: zeroSizedPtr(), len: int(length), cap: 0}
 		return
 	}
-	if capacity > 1<<40 {
+	if ds.printArrays == nil && capacity > 1<<40 {
 		Failf("invalid slice capacity %d", capacity)
 	}
-	t, obj := ds.target(d.uvarint() + 1)
+	target := d.uvarint() + 1
+	t, obj := ds.target(target)
+	if ds.printArrays != nil && obj >= 0 && ds.objs[obj].isArray() {
+		ref := ds.printArrayTarget(target, ti.elem, uintptr(capacity))
+		ref.length, ref.capacity = int(length), int(capacity)
+		*h = sliceHeader{data: unsafe.Pointer(new(uint64))}
+		ds.printArrays.refs[h.data] = ref
+		return
+	}
 	if obj < 0 || t == nil {
 		Failf("invalid slice target")
 	}
@@ -381,7 +402,7 @@ func (ds *graphDecodeState) decodeSlice(ti *typeInfo, h *sliceHeader) {
 	*h = sliceHeader{data: t, len: int(length), cap: int(capacity)}
 	ds.lastRef, ds.refs = obj, ds.refs+1
 	if o.inexact {
-		ds.noteRef(obj, t, ti.elem)
+		ds.noteRef(obj, uintptr(t)-uintptr(o.base), ti.elem)
 	}
 }
 
@@ -424,6 +445,15 @@ func (ds *graphDecodeState) decodeInterface(ti *typeInfo, p unsafe.Pointer) {
 	dyn := ds.typeAt(v - 1)
 	if dyn.kind == reflect.Interface {
 		Failf("interface dynamic type %v is an interface", dyn.typ)
+	}
+	if ds.printArrays != nil && dyn.kind == reflect.Array {
+		if !dyn.typ.Implements(ti.typ) {
+			Failf("%v does not implement %v", dyn.typ, ti.typ)
+		}
+		if ti.emptyIface {
+			*(*any)(p) = ds.readPrintValue(dyn).Interface()
+			return
+		}
 	}
 	keepZero := ds.keepZero
 	ds.keepZero = false

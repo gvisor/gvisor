@@ -16,6 +16,7 @@ package state
 
 import (
 	"context"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -100,6 +101,7 @@ type graphDecodeState struct {
 
 	// noCallbacks disables user callbacks.
 	noCallbacks bool
+	printArrays *printArrays
 
 	// hooks counts the runs of code that may retain the addresses of
 	// decoded values: callbacks, and the methods of structs with hooks.
@@ -305,10 +307,16 @@ func (ds *graphDecodeState) readObjects(root unsafe.Pointer, rootType *typeInfo)
 				o.ti = rootType
 				o.size = o.ti.size
 				o.base = root
+				if ds.printArrays != nil && !o.isArray() {
+					o.base = reflect.New(o.ti.typ).UnsafePointer()
+				}
 				continue
 			}
 			o.ti = ds.typeAt(d.uvarint())
 			o.size = o.ti.size
+			if ds.printArrays != nil && o.isArray() {
+				continue
+			}
 			if uint64(o.size) > maxDecodeObjectBytes || totalBytes+uint64(o.size) > maxDecodeTotalBytes {
 				Failf("object allocation %v (%d bytes) exceeds limit", o.ti.typ, o.size)
 			}
@@ -320,10 +328,17 @@ func (ds *graphDecodeState) readObjects(root unsafe.Pointer, rootType *typeInfo)
 		case objKindArray:
 			o.ti = ds.typeAt(d.uvarint())
 			count := d.uvarint()
-			if o.ti.size == 0 || count > maxDecodeObjectBytes/uint64(o.ti.size) {
+			limit := uint64(maxDecodeObjectBytes)
+			if ds.printArrays != nil {
+				limit = math.MaxInt
+			}
+			if o.ti.size == 0 || count > limit/uint64(o.ti.size) {
 				Failf("invalid array of %d %v", count, o.ti.typ)
 			}
 			o.size = uintptr(count) * o.ti.size
+			if ds.printArrays != nil {
+				continue
+			}
 			if totalBytes+uint64(o.size) > maxDecodeTotalBytes {
 				Failf("array allocation %d*%v exceeds limit", count, o.ti.typ)
 			}
@@ -370,6 +385,8 @@ func (ds *graphDecodeState) readTargets() {
 			}
 		} else if (o.size == 0 && off != 0) || (o.size > 0 && off >= uint64(o.size)) {
 			Failf("invalid target offset %d in %v", off, o.ti.typ)
+		} else if ds.printArrays != nil && o.isArray() {
+			ds.printArrays.targets[uint64(i+1)] = printArrayRef{obj: int32(obj), off: uintptr(off)}
 		} else {
 			ds.targets[i] = add(o.base, uintptr(off))
 		}
@@ -386,9 +403,9 @@ func (ds *graphDecodeState) target(v uint64) (unsafe.Pointer, int32) {
 	return ds.targets[v-1], ds.targetObjs[v-1]
 }
 
-// noteRef notes a reference to a value of type ti at t in the object obj,
+// noteRef notes a reference to a value of type ti at off in the object obj,
 // which tells the exact type of inexact objects.
-func (ds *graphDecodeState) noteRef(obj int32, t unsafe.Pointer, ti *typeInfo) {
+func (ds *graphDecodeState) noteRef(obj int32, off uintptr, ti *typeInfo) {
 	o := &ds.objs[obj]
 	if !o.inexact || o.exact != nil {
 		return
@@ -399,7 +416,6 @@ func (ds *graphDecodeState) noteRef(obj int32, t unsafe.Pointer, ti *typeInfo) {
 	if ti.size != o.ti.size || ti.kind != o.ti.kind {
 		return
 	}
-	off := uintptr(t) - uintptr(o.base)
 	if off == 0 || (o.kind == objKindArray && ti.size > 0 && off%ti.size == 0) {
 		o.exact = ti
 	}

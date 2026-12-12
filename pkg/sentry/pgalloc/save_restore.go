@@ -22,10 +22,12 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -119,10 +121,15 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 	return pb
 }
 
-func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
-	if pb.Version != 1 {
-		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
+func memAcctInfoFromProto(s *pgallocpb.MemAcctRangeProto) memAcctInfo {
+	return memAcctInfo{
+		kind:           usage.MemoryKind(s.Kind),
+		memCgID:        s.MemCgId,
+		knownCommitted: s.KnownCommitted,
 	}
+}
+
+func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) {
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
 	for k, v := range pb.Subreleased {
 		f.subreleased[k] = v
@@ -137,11 +144,7 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 
 	f.memAcct.RemoveAll()
 	for _, s := range pb.MemAcct {
-		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfo{
-			kind:           usage.MemoryKind(s.Kind),
-			memCgID:        s.MemCgId,
-			knownCommitted: s.KnownCommitted,
-		})
+		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfoFromProto(s))
 	}
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {
@@ -159,7 +162,6 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	for _, s := range pb.UnwasteHuge {
 		f.unwasteHuge.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unwasteInfo{})
 	}
-	return nil
 }
 
 // SaveOpts provides options to MemoryFile.SaveTo().
@@ -1115,6 +1117,197 @@ func (apfs *AsyncPagesFileSave) main() {
 	}
 }
 
+// Restore normally reads straight into the final buffer. For unusually
+// large records, grow with the input rather than trust the declared size.
+const maxRestoreMetadataPrealloc = 64 << 20
+
+func memoryFileMetadataLength(r io.Reader, maxLength uint64) (uint64, error) {
+	var lengthBuf [8]byte
+	if _, err := io.ReadFull(r, lengthBuf[:]); err != nil {
+		return 0, fmt.Errorf("failed to read metadata length: %w", err)
+	}
+	length := binary.LittleEndian.Uint64(lengthBuf[:])
+	if length > maxLength {
+		return 0, fmt.Errorf("invalid MemoryFile metadata length %d", length)
+	}
+	return length, nil
+}
+
+func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto, preallocLimit, maxLength uint64) error {
+	length, err := memoryFileMetadataLength(r, maxLength)
+	if err != nil {
+		return err
+	}
+	var data []byte
+	if length <= preallocLimit {
+		data = make([]byte, length)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return fmt.Errorf("failed to read metadata: %w", err)
+		}
+	} else {
+		metadata := io.LimitedReader{R: r, N: int64(length)}
+		data, err = io.ReadAll(&metadata)
+		if metadata.N != 0 {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("failed to read metadata: %w", err)
+		}
+	}
+	if err := proto.Unmarshal(data, pb); err != nil {
+		return fmt.Errorf("failed to unmarshal metadata: %w", err)
+	}
+	if pb.Version != 1 {
+		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
+	}
+	return nil
+}
+
+type inlineMetadataReader struct {
+	io.LimitedReader
+	scratch [1]byte
+}
+
+func (r *inlineMetadataReader) ReadByte() (byte, error) {
+	_, err := io.ReadFull(&r.LimitedReader, r.scratch[:])
+	return r.scratch[0], err
+}
+
+func inspectMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto) error {
+	length, err := memoryFileMetadataLength(r, math.MaxInt64)
+	if err != nil {
+		return err
+	}
+	mr := inlineMetadataReader{LimitedReader: io.LimitedReader{R: r, N: int64(length)}}
+	fields := pb.ProtoReflect().Descriptor().Fields()
+	var field []byte
+	opts := proto.UnmarshalOptions{Merge: true}
+	for mr.N > 0 {
+		tag, err := binary.ReadUvarint(&mr)
+		if err != nil {
+			return fmt.Errorf("failed to read metadata tag: %w", err)
+		}
+		num, typ := protowire.DecodeTag(tag)
+		fd := fields.ByNumber(num)
+		if fd == nil || (fd.Message() == nil && typ != protowire.VarintType) || (fd.Message() != nil && typ != protowire.BytesType) {
+			return fmt.Errorf("invalid MemoryFile metadata tag %d", tag)
+		}
+		v, err := binary.ReadUvarint(&mr)
+		if err != nil {
+			return fmt.Errorf("failed to read metadata field %d: %w", num, err)
+		}
+		field = protowire.AppendVarint(field[:0], tag)
+		field = protowire.AppendVarint(field, v)
+		if typ == protowire.BytesType {
+			maxSize := uint64(fd.Message().Fields().Len() * (protowire.SizeTag(protowire.MaxValidNumber) + binary.MaxVarintLen64))
+			if v > maxSize || v > uint64(mr.N) {
+				return fmt.Errorf("invalid MemoryFile %s length %d", fd.Name(), v)
+			}
+			start := len(field)
+			field = slices.Grow(field, int(v))[:start+int(v)]
+			if _, err := io.ReadFull(&mr, field[start:]); err != nil {
+				return fmt.Errorf("failed to read metadata field %d: %w", num, err)
+			}
+		}
+		if err := opts.Unmarshal(field, pb); err != nil {
+			return fmt.Errorf("failed to unmarshal metadata: %w", err)
+		}
+	}
+	if pb.Version != 1 {
+		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
+	}
+	return nil
+}
+
+func readMemoryFilePageHeader(r *wire.Reader, amount uint64) error {
+	length, object, err := state.ReadHeader(r)
+	if err != nil {
+		return fmt.Errorf("failed to read header: %w", err)
+	}
+	if object {
+		return fmt.Errorf("unexpected object")
+	}
+	if length != amount {
+		return fmt.Errorf("mismatched segment: expected %d, got %d", amount, length)
+	}
+	return nil
+}
+
+func validateMemoryFileRanges[R interface {
+	GetStart() uint64
+	GetEnd() uint64
+}](name string, ranges []R, fileSize, voidEnd uint64) error {
+	var previousEnd uint64
+	for _, r := range ranges {
+		start, end := r.GetStart(), r.GetEnd()
+		if start < previousEnd || end <= start || start > fileSize || (end > fileSize && end != voidEnd) {
+			return fmt.Errorf("invalid MemoryFile %s range [%d, %d)", name, start, end)
+		}
+		previousEnd = end
+	}
+	return nil
+}
+
+// SkipInlineMemoryFile reads one inline MemoryFile without restoring its pages.
+// It requires the saver's segment order and rejects out-of-order ranges.
+// The allocator's unfree and unwaste sets include the void range beyond EOF,
+// which ends at math.MaxUint64.
+func SkipInlineMemoryFile(r io.Reader) error {
+	var pb pgallocpb.MemoryFileMetadataProto
+	if err := inspectMemoryFileMetadata(r, &pb); err != nil {
+		return err
+	}
+	if len(pb.Chunks) > maxChunks {
+		return fmt.Errorf("invalid MemoryFile chunk count %d", len(pb.Chunks))
+	}
+	fileSize := uint64(len(pb.Chunks)) * chunkSize
+	if err := validateMemoryFileRanges("mem_acct", pb.MemAcct, fileSize, 0); err != nil {
+		return err
+	}
+	if err := validateMemoryFileRanges("unfree_small", pb.UnfreeSmall, fileSize, math.MaxUint64); err != nil {
+		return err
+	}
+	if err := validateMemoryFileRanges("unfree_huge", pb.UnfreeHuge, fileSize, math.MaxUint64); err != nil {
+		return err
+	}
+	if err := validateMemoryFileRanges("unwaste_small", pb.UnwasteSmall, fileSize, math.MaxUint64); err != nil {
+		return err
+	}
+	if err := validateMemoryFileRanges("unwaste_huge", pb.UnwasteHuge, fileSize, math.MaxUint64); err != nil {
+		return err
+	}
+
+	wr := wire.Reader{Reader: r}
+	var amount uint64
+	for i, seg := range pb.MemAcct {
+		if !seg.KnownCommitted {
+			continue
+		}
+		amount += seg.End - seg.Start
+		if i+1 < len(pb.MemAcct) {
+			next := pb.MemAcct[i+1]
+			if seg.End == next.Start && memAcctInfoFromProto(seg) == memAcctInfoFromProto(next) {
+				continue
+			}
+		}
+		hdr, err := state.ReadHeaderMode(&wr)
+		if err != nil {
+			return fmt.Errorf("failed to read header: %w", err)
+		}
+		if hdr.Object || hdr.Graph {
+			return fmt.Errorf("unexpected object or graph flag in page header")
+		}
+		if hdr.Length != amount {
+			return fmt.Errorf("mismatched segment: expected %d, got %d", amount, hdr.Length)
+		}
+		if _, err := io.CopyN(io.Discard, r, int64(amount)); err != nil {
+			return fmt.Errorf("failed to read pages: %w", err)
+		}
+		amount = 0
+	}
+	return nil
+}
+
 // LoadOpts provides options to MemoryFile.LoadFrom().
 type LoadOpts struct {
 	// If PagesFile is not nil, then page contents will be read from PagesFile,
@@ -1152,22 +1345,11 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 
 	// Load metadata.
 	timeMetadataStart := gohacks.Nanotime()
-	var lengthBuf [8]byte
-	if _, err := io.ReadFull(r, lengthBuf[:]); err != nil {
-		return fmt.Errorf("failed to read metadata length: %w", err)
-	}
-	length := binary.LittleEndian.Uint64(lengthBuf[:])
-	data := make([]byte, length)
-	if _, err := io.ReadFull(r, data); err != nil {
-		return fmt.Errorf("failed to read metadata: %w", err)
-	}
 	var pb pgallocpb.MemoryFileMetadataProto
-	if err := proto.Unmarshal(data, &pb); err != nil {
-		return fmt.Errorf("failed to unmarshal metadata: %w", err)
+	if err := readMemoryFileMetadata(r, &pb, maxRestoreMetadataPrealloc, math.MaxInt64); err != nil {
+		return err
 	}
-	if err := f.importMetadataProto(&pb); err != nil {
-		return fmt.Errorf("failed to import metadata: %w", err)
-	}
+	f.importMetadataProto(&pb)
 	chunks := f.chunksLoad()
 	mfTimeline.Reached("metadata loaded")
 	log.Infof("MemoryFile(%p): loaded metadata in %s", f, time.Duration(gohacks.Nanotime()-timeMetadataStart))
@@ -1297,18 +1479,8 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			opts.PagesFileOffset += amount
 			amfl.pf.lfStatus.Notify(aplLFPending)
 		} else {
-			// Verify header.
-			length, object, err := state.ReadHeader(&wr)
-			if err != nil {
-				return fmt.Errorf("failed to read header: %w", err)
-			}
-			if object {
-				// Not expected.
-				return fmt.Errorf("unexpected object")
-			}
-			if length != amount {
-				// Size mismatch.
-				return fmt.Errorf("mismatched segment: expected %d, got %d", amount, length)
+			if err := readMemoryFilePageHeader(&wr, amount); err != nil {
+				return err
 			}
 			// Read data.
 			var ioErr error
