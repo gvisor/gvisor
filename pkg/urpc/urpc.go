@@ -134,6 +134,14 @@ type filePayloader interface {
 	setFilePayload([]*os.File)
 }
 
+type Session struct {
+	Pending io.Closer `json:"-"`
+}
+
+func (s *Session) session() *Session {
+	return s
+}
+
 // clientCall is the client=>server method call on the client side.
 type clientCall struct {
 	Method string `json:"method"`
@@ -331,7 +339,7 @@ func (s *Server) lookup(method string) (registeredMethod, bool) {
 // handleOne handles a single call.
 //
 // +checklocksexclude:s.mu
-func (s *Server) handleOne(client *unet.Socket) error {
+func (s *Server) handleOne(client *unet.Socket, session *Session) error {
 	// Unmarshal the call.
 	var c serverCall
 	newFs, err := unmarshal(client, &c, nil)
@@ -377,6 +385,12 @@ func (s *Server) handleOne(client *unet.Socket) error {
 	// Set the file payload as an argument.
 	if fp, ok := na.Interface().(filePayloader); ok {
 		fp.setFilePayload(newFs)
+	}
+
+	if arg, ok := na.Interface().(interface{ session() *Session }); ok {
+		current := arg.session()
+		current.Pending = session.Pending
+		defer func() { session.Pending = current.Pending }()
 	}
 
 	// Call the method.
@@ -500,9 +514,15 @@ func (s *Server) clientUnregister(client *unet.Socket) {
 //
 // +checklocksexclude:s.mu
 func (s *Server) handleRegistered(client *unet.Socket) error {
+	var session Session
+	defer func() {
+		if session.Pending != nil {
+			session.Pending.Close()
+		}
+	}()
 	for {
 		// Handle one call.
-		if err := s.handleOne(client); err != nil {
+		if err := s.handleOne(client, &session); err != nil {
 			// Client is dead.
 			return err
 		}

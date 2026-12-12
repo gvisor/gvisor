@@ -24,6 +24,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -38,6 +39,8 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/control/client"
+	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
@@ -46,6 +49,7 @@ import (
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
@@ -656,6 +660,91 @@ func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("page load failure was not reported while the post-restore hook was blocked")
+	}
+}
+
+type containerManager struct {
+	conn           *urpc.Client
+	stateFile      *os.File
+	pageSizeOffset int64
+}
+
+func (cm *containerManager) CheckRestore(opts *sentryapi.RestoreOpts, _ *struct{}) error {
+	return cm.conn.Call(sentryapi.ContMgrCheckRestore, opts, nil)
+}
+
+func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesArgs, _ *struct{}) error {
+	if _, err := cm.stateFile.WriteAt([]byte("0"), cm.pageSizeOffset); err != nil {
+		return err
+	}
+	return cm.conn.Call(sentryapi.ContMgrSetNetworkArgs, args, nil)
+}
+
+func (cm *containerManager) Restore(files *urpc.FilePayload, reply *sentryapi.RestoreReply) error {
+	return cm.conn.Call(sentryapi.ContMgrRestore, files, reply)
+}
+
+func TestRestoreUsesCheckedHeader(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	bundle := setupBundle(t, conf, spec)
+	src := startContainer(t, conf, spec, bundle, nil)
+	if err := waitForProcessCount(src, 1); err != nil {
+		t.Fatal(err)
+	}
+	dir := makeTempDir(t, "restore-header")
+	if err := src.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, checkpointfiles.StateFileName), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var header bytes.Buffer
+	if _, err := statefile.Metadata(io.TeeReader(f, &header), nil); err != nil {
+		t.Fatal(err)
+	}
+	const key = `"guest_page_size":"`
+	offset := bytes.Index(header.Bytes(), []byte(key))
+	if offset < 0 {
+		t.Fatal("checkpoint has no guest page size")
+	}
+
+	dst := newContainer(t, conf, spec, bundle, nil)
+	fd, err := unix.Open(dst.Sandbox.GetControlSocketPath(), unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	conn, err := client.ConnectTo(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	path := filepath.Join(t.TempDir(), "restore.sock")
+	proxy, err := server.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Stop(0)
+	proxy.Register(&containerManager{conn: conn, stateFile: f, pageSizeOffset: int64(offset + len(key))})
+	proxy.StartServing()
+	s := &sandbox.Sandbox{ID: dst.ID, ControlSocketPath: path, Creating: true}
+	if err := s.Restore(conf, spec, dst.ID, dir, sandbox.DirectIOOff, false, nil); err != nil {
+		t.Fatalf("restoring after the checked header changed: %v", err)
+	}
+	var digit [1]byte
+	if _, err := f.ReadAt(digit[:], int64(offset+len(key))); err != nil || digit[0] != '0' {
+		t.Fatalf("page size was not changed during network setup: first digit = %q, err = %v", digit, err)
+	}
+	if err := dst.Sandbox.WaitRestore(); err != nil {
+		t.Fatal(err)
+	}
+	if procs, err := dst.Sandbox.Processes(dst.ID); err != nil || len(procs) != 1 {
+		t.Fatalf("restored processes = %v, %v; want the sleeping init process", procs, err)
 	}
 }
 

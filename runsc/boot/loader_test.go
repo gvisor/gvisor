@@ -326,10 +326,10 @@ func TestRestoreRejectsIncompatiblePageSize(t *testing.T) {
 			t.Fatal(err)
 		}
 		opts := &sentryapi.RestoreOpts{FilePayload: urpc.FilePayload{Files: []*os.File{f}}}
-		err = l.ctrl.manager.Restore(opts, nil)
+		err = l.ctrl.manager.CheckRestore(opts, nil)
 		opts.Close()
 		if err == nil || !strings.Contains(err.Error(), "page size") {
-			t.Fatalf("Restore = %v, want page size error", err)
+			t.Fatalf("CheckRestore = %v, want page size error", err)
 		}
 		if got := l.containerRuntimeState("foo"); got != sentryapi.RuntimeStateCreating {
 			t.Fatalf("container state = %v, want creating", got)
@@ -346,7 +346,7 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 	defer l.Destroy()
 	defer cleanup()
-	if err := l.ctrl.manager.Restore(&sentryapi.RestoreOpts{}, nil); err == nil {
+	if err := l.ctrl.manager.Restore(&sentryapi.RestoreRequest{}, nil); err == nil {
 		t.Fatalf("restoring without files succeeded")
 	}
 	if err := l.waitRestore(); err == nil {

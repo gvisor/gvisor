@@ -118,22 +118,26 @@ type RestoreOpts struct {
 	// 1. checkpoint state file.
 	// 2. optional checkpoint pages metadata file.
 	// 3. optional checkpoint pages file.
-	// 4. optional platform device file.
 	urpc.FilePayload
-	HavePagesFile  bool
-	HaveDeviceFile bool
-	Background     bool
+	urpc.Session
+	HavePagesFile bool
+	Background    bool
 
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
 	// domain socket connected to a URPC server implementing
 	// stateipc.AsyncFileServer and providing checkpoint files. In this case,
 	// RestoreOpts.HavePagesFile is unknown and must be determined by
-	// containerManager.Restore.
+	// containerManager.CheckRestore.
 	UseCheckpointGofer bool `json:"use_checkpoint_gofer"`
 
 	// SplitFSRestore indicates if we should restore the filesystem from a
 	// split filesystem checkpoint.
 	SplitFSRestore bool `json:"split_fsrestore"`
+}
+
+type RestoreRequest struct {
+	urpc.Session
+	urpc.FilePayload
 }
 
 // RestoreReply is the reply of ContMgrRestore and ContMgrRestoreSubcontainer.

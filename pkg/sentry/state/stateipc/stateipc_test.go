@@ -82,55 +82,6 @@ func (s *testWriteServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
 	return nil, fs.ErrNotExist
 }
 
-func TestReadAfterCheckpointPreflight(t *testing.T) {
-	const path = "checkpoint.img"
-	server, err := NewAsyncFileServer(&testReadServer{path: path, data: []byte("checkpoint"), maxReadBytes: 4096})
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := urpc.NewServer()
-	srv.Register(server)
-	defer srv.Stop(0)
-	clientSock, serverSock, err := unet.SocketPair(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer clientSock.Close()
-	srv.StartHandling(serverSock)
-	for range 2 {
-		fd, err := unix.Dup(clientSock.FD())
-		if err != nil {
-			t.Fatal(err)
-		}
-		sock, err := unet.NewSocket(fd)
-		if err != nil {
-			unix.Close(fd)
-			t.Fatal(err)
-		}
-		client, err := NewAsyncFileClient(urpc.NewClient(sock))
-		if err != nil {
-			t.Fatal(err)
-		}
-		ar, err := client.OpenRead(path)
-		if err != nil {
-			client.DecRef()
-			t.Fatalf("reopening checkpoint: %v", err)
-		}
-		r, err := stateio.NewBufReader(ar, 64<<10)
-		if err != nil {
-			client.DecRef()
-			t.Fatal(err)
-		}
-		var data [4]byte
-		_, err = io.ReadFull(r, data[:])
-		closeErr := r.Close()
-		client.DecRefWithoutShutdown()
-		if err != nil || closeErr != nil || string(data[:]) != "chec" {
-			t.Fatalf("checkpoint prefix = %q, read error = %v, close error = %v", data, err, closeErr)
-		}
-	}
-}
-
 func TestRead(t *testing.T) {
 	// Create random data.
 	const testPath = "testfile"

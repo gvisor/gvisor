@@ -658,11 +658,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		Background:     background,
 		SplitFSRestore: s.FSRestore,
 	}
-	defer func() {
-		for _, f := range opt.FilePayload.Files {
-			_ = f.Close()
-		}
-	}()
+	defer opt.Close()
 	if directIO == DirectIOAuto && !specutils.NVProxyEnabled(spec, conf) {
 		directIO = DirectIOOff
 	}
@@ -692,13 +688,13 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		log.Warningf("PERF: [Lifecycle CPU] Restore will run under the creation CPU limit: %v. This affects gVisor restore speed.", err)
 	}
 
+	var request sentryapi.RestoreRequest
 	// If the platform needs a device FD we must pass it in.
 	if deviceFile, err := deviceFileForPlatform(conf.Platform, conf.PlatformDeviceFor(conf.Platform)); err != nil {
 		return err
 	} else if deviceFile != nil {
-		defer deviceFile.Close()
-		opt.HaveDeviceFile = true
-		opt.FilePayload.Files = append(opt.FilePayload.Files, deviceFile.ReleaseToFile("device file"))
+		request.Files = []*os.File{deviceFile.ReleaseToFile("device file")}
+		defer request.Close()
 	}
 
 	if networkArgs == nil {
@@ -731,7 +727,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 
 	// Restore the container and start the root container.
 	var reply sentryapi.RestoreReply
-	if err := conn.Call(sentryapi.ContMgrRestore, &opt, &reply); err != nil {
+	if err := conn.Call(sentryapi.ContMgrRestore, &request, &reply); err != nil {
 		s.stopNetgofer()
 		if opt.UseCheckpointGofer {
 			if target := getGCSURIFromImagePath(imagePath); target != "" {

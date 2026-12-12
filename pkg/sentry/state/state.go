@@ -230,8 +230,11 @@ func NewStatefileReader(source io.ReadCloser, key []byte, maxAddr hostarch.Addr)
 		r.Close()
 		return nil, nil, err
 	}
-	previousMetadata = m
 	return r, m, nil
+}
+
+func ImportRestoreMetadata(m map[string]string) {
+	previousMetadata = m
 }
 
 func mmapLayoutKey(maxAddr hostarch.Addr) string {
