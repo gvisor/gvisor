@@ -101,7 +101,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	ar, _ := addr.ToRange(opts.Length)
 
 	// Check against RLIMIT_AS.
-	newUsageAS := mm.usageAS + opts.Length
+	newUsageAS := mm.usageAS.Load() + opts.Length
 	if opts.Unmap {
 		newUsageAS -= uint64(mm.vmas.SpanRange(ar))
 	}
@@ -143,7 +143,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	}
 
 	committed := opts.Private && opts.Perms.Write && !opts.NoReserve
-	if committed && !mm.policy.Reserve(mm.mf, opts.Length) {
+	if committed && !mm.policy.reserve(ctx, mm.mf, opts.Length, mm) {
 		return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
 	}
 
@@ -187,7 +187,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	}
 
 	vseg := mm.vmas.Insert(vgap, ar, v)
-	mm.usageAS += opts.Length
+	mm.usageAS.Add(opts.Length)
 	if v.isPrivateDataLocked() {
 		mm.dataAS += opts.Length
 	}
@@ -517,7 +517,7 @@ func (mm *MemoryManager) removeVMAsLocked(ctx context.Context, ar hostarch.AddrR
 		if vma.committed {
 			mm.policy.Unreserve(uint64(vmaAR.Length()))
 		}
-		mm.usageAS -= uint64(vmaAR.Length()) // +checklocksignore
+		mm.usageAS.Add(-uint64(vmaAR.Length())) // +checklocksignore
 		if vma.isPrivateDataLocked() {
 			mm.dataAS -= uint64(vmaAR.Length()) // +checklocksignore
 		}

@@ -183,7 +183,7 @@ func NewZeroFile(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount,
 	rf.huge = true
 	if !opts.NoReserve {
 		length, ok := hostarch.Addr(opts.Length).RoundUp()
-		if !ok || !policy.Reserve(rf.inode.fs.mf, uint64(length)) {
+		if !ok || !policy.Reserve(ctx, rf.inode.fs.mf, uint64(length)) {
 			fd.vfsfd.DecRef(ctx)
 			return nil, linuxerr.ENOMEM
 		}

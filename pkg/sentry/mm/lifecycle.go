@@ -152,7 +152,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		users:    atomicbitops.FromInt32(1),
 		as:       as,
 		brk:      mm.brk,
-		usageAS:  mm.usageAS,
+		usageAS:  atomicbitops.FromUint64(mm.usageAS.Load()),
 		dataAS:   mm.dataAS,
 		// "The child does not inherit its parent's memory locks (mlock(2),
 		// mlockall(2))." - fork(2). So lockedAS is 0 and defMLockMode is
@@ -180,7 +180,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 
 		if vma.dontfork {
 			length := uint64(vmaAR.Length())
-			mm2.usageAS -= length
+			mm2.usageAS.Add(-length)
 			if vma.isPrivateDataLocked() {
 				mm2.dataAS -= length
 			}
@@ -192,7 +192,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		}
 
 		var mapErr error
-		if vma.committed && !mm.policy.Reserve(mm.mf, uint64(vmaAR.Length())) {
+		if vma.committed && !mm.policy.reserve(ctx, mm.mf, uint64(vmaAR.Length()), mm) {
 			mapErr = linuxerr.ENOMEM
 		} else if vma.mappable != nil {
 			mapErr = vma.mappable.AddMapping(ctx, mm2, vmaAR, vma.off, vma.canWriteMappableLocked())
