@@ -686,16 +686,15 @@ TEST(ElfTest, ZeroMemoryLoadSegment) {
 
 TEST(ElfTest, LoadSegmentPagePermissions) {
   // Put text immediately after the segment containing the ELF headers.
-  // Only the 16 KiB guest ABI rejects conflicting subpage permissions.
   const struct {
     uint32_t first_flags;
     size_t text_offset;
-    bool conflict;
   } cases[] = {
-      {PF_R, 4096, true},
-      {0, 4096, true},
-      {PF_R | PF_X, 4096, false},
-      {PF_R, 16384, false},
+      {PF_R | PF_W, 1024},
+      {PF_R, 4096},
+      {0, 4096},
+      {PF_R | PF_X, 4096},
+      {PF_R, 16384},
   };
   for (const auto& tc : cases) {
     SCOPED_TRACE(absl::StrCat("flags=", tc.first_flags,
@@ -718,11 +717,13 @@ TEST(ElfTest, LoadSegmentPagePermissions) {
     int execve_errno;
     auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
         ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
-    if (IsRunningOnGvisor() && kPageSize == 16384 && tc.conflict) {
-      EXPECT_EQ(execve_errno, ENOEXEC);
-    } else {
-      ASSERT_EQ(execve_errno, 0);
-      ASSERT_NO_ERRNO(WaitStopped(child));
+    ASSERT_EQ(execve_errno, 0);
+    ASSERT_NO_ERRNO(WaitStopped(child));
+    if (tc.text_offset < kPageSize) {
+      EXPECT_THAT(child, ContainsMappings(std::vector<ProcMapsEntry>({
+                             {0x40000, 0x40000 + kPageSize, true, false, true,
+                              true, 0, 0, 0, 0, file.path().c_str()},
+                         })));
     }
   }
 }
