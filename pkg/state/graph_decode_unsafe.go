@@ -307,10 +307,16 @@ func (ds *graphDecodeState) readObjects(root unsafe.Pointer, rootType *typeInfo)
 				o.ti = rootType
 				o.size = o.ti.size
 				o.base = root
+				if ds.printArrays != nil && !o.isArray() {
+					o.base = reflect.New(o.ti.typ).UnsafePointer()
+				}
 				continue
 			}
 			o.ti = ds.typeAt(d.uvarint())
 			o.size = o.ti.size
+			if ds.printArrays != nil && o.isArray() {
+				continue
+			}
 			if uint64(o.size) > maxDecodeObjectBytes || totalBytes+uint64(o.size) > maxDecodeTotalBytes {
 				Failf("object allocation %v (%d bytes) exceeds limit", o.ti.typ, o.size)
 			}
@@ -379,7 +385,7 @@ func (ds *graphDecodeState) readTargets() {
 			}
 		} else if (o.size == 0 && off != 0) || (o.size > 0 && off >= uint64(o.size)) {
 			Failf("invalid target offset %d in %v", off, o.ti.typ)
-		} else if ds.printArrays != nil && o.kind == objKindArray {
+		} else if ds.printArrays != nil && o.isArray() {
 			ds.printArrays.targets[uint64(i+1)] = printArrayRef{obj: int32(obj), off: uintptr(off)}
 		} else {
 			ds.targets[i] = add(o.base, uintptr(off))
