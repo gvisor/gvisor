@@ -811,6 +811,37 @@ func TestReturnNomatch(t *testing.T) {
 	}
 }
 
+func TestCommandSerializesBitmapBatchWithFlush(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "ports", "bitmap:port", FamilyUnspec, func(p *CreateParams) {
+		p.Given, p.PortFrom, p.PortTo = GivenPortFrom|GivenPortTo, 80, 443
+	})
+	got := r.RunCommand(func(yield func()) int {
+		op := r.BeginUadt("ports", AdtAdd, 0)
+		defer op.Close()
+		if ret := op.Apply(&Element{Has: HasPort, Port: 80}, yield); ret != 0 {
+			return ret
+		}
+		if r.commandMu.TryLock() {
+			err := r.Flush("ports", false)
+			r.commandMu.Unlock() // +checklocksforce: TryLock.
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return op.Apply(&Element{Has: HasPort, Port: 443}, yield)
+	})
+	if got != 0 {
+		t.Fatalf("batch add = %d", got)
+	}
+	if ports := listAll(t, r, "ports"); len(ports) != 2 {
+		t.Errorf("flush entered between batch members: %v", ports)
+	}
+	if err := r.Destroy("ports", false, false); err != nil {
+		t.Errorf("destroy after batch: %v", err)
+	}
+}
+
 func TestBitmapPortNormalizesFamily(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	for name, family := range map[string]uint8{"v4": FamilyIPv4, "v6": FamilyIPv6} {

@@ -32,6 +32,8 @@ type Registry struct {
 	clockSource tcpip.Clock          `state:"wait"`
 	savedNow    time.Duration
 
+	commandMu sync.Mutex `state:"nosave"`
+
 	// mu guards the table and the reference counts and names of the sets.
 	// A method never holds mu while it calls into a Set that takes the
 	// lock of the Set, except where a comment says so.
@@ -369,6 +371,21 @@ func (r *Registry) GetRef(id ID) bool {
 // PutRef drops the reference that GetRef took. It is ip_set_nfnl_put.
 func (r *Registry) PutRef(id ID) { r.put(id) }
 
+// RunCommand serializes netlink commands across sockets in this namespace.
+// A range update may yield between chunks while its UserOperation pins the set.
+func (r *Registry) RunCommand(command func(yield func()) int) int {
+	r.commandMu.Lock()
+	defer r.commandMu.Unlock()
+	return command(r.yieldCommand)
+}
+
+// +checklocks:r.commandMu
+func (r *Registry) yieldCommand() {
+	r.commandMu.Unlock()
+	runtime.Gosched()
+	r.commandMu.Lock()
+}
+
 // Uadt runs an operation of a request on the set with the name. It returns
 // the code of uadt: negative for an error, and for TEST positive when the
 // element is in the set.
@@ -378,7 +395,7 @@ func (r *Registry) Uadt(name string, adt Adt, e *Element, flags uint32) int {
 		return -errnoENOENT
 	}
 	defer op.Close()
-	return op.Apply(e)
+	return op.Apply(e, runtime.Gosched)
 }
 
 type UserOperation struct {
@@ -414,11 +431,11 @@ func (op *UserOperation) Family() uint8 { return op.set.family }
 // TypeName selects the element policy of the pinned set.
 func (op *UserOperation) TypeName() string { return op.set.spec.name }
 
-func (op *UserOperation) Apply(e *Element) int {
+func (op *UserOperation) Apply(e *Element, yield func()) int {
 	s := op.set
 	switch s.spec.kind {
 	case kindHash:
-		return s.hashUadt(op.adt, e, op.flags, runtime.Gosched)
+		return s.hashUadt(op.adt, e, op.flags, yield)
 	case kindBitmapPort:
 		return s.bitmapUadt(op.adt, e, op.flags)
 	}
