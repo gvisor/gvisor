@@ -361,7 +361,7 @@ func TestMaxElemAndForceadd(t *testing.T) {
 
 func TestForceaddRangeWithPausedDump(t *testing.T) {
 	const maxElem = 128
-	r, clock := newTestRegistry(t)
+	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
 		p.Given = GivenMaxElem | GivenCadtFlags
 		p.MaxElem, p.CadtFlags = maxElem, CadtWithForceadd
@@ -388,19 +388,16 @@ func TestForceaddRangeWithPausedDump(t *testing.T) {
 			t.Fatalf("paused dump retained %d slots (capacity %d) for maxelem %d", n, capacity, maxElem)
 		}
 	}
-	calls := 0
-	r.clock = func() time.Duration {
-		calls++
-		if calls > 1 {
-			checkSlots()
-		}
-		return clock.read()
+	yielded := false
+	yield := func() {
+		yielded = true
+		checkSlots()
 	}
-	if got := uadt(r, "s", AdtAdd, netElem("198.18.0.0", 16), 0); got != 0 {
+	network := netElem("198.18.0.0", 16)
+	if got := s.hashUadt(AdtAdd, &network, 0, yield); got != 0 {
 		t.Fatalf("forceadd /16 = %d", got)
 	}
-	r.clock = clock.read
-	if calls < 2 {
+	if !yielded {
 		t.Fatal("forceadd did not yield to the packet path")
 	}
 	checkSlots()
@@ -1219,19 +1216,73 @@ func TestListSetGivesTheSkbInfoOfTheMatchingMember(t *testing.T) {
 	}
 }
 
-func TestDuplicateAddDoesNotRestartHashRange(t *testing.T) {
-	now := time.Second
-	var atBoundary func()
-	calls := 0
-	r := NewRegistry(DefaultMaxSets, func() time.Duration {
-		if atBoundary != nil {
-			calls++
-			if calls == 2 {
-				atBoundary()
-			}
-		}
-		return now
+func TestHashRangeTimeoutAfterCompetingWriter(t *testing.T) {
+	r, clock := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.Timeout = GivenTimeout, 1
 	})
+	op := r.BeginUadt("s", AdtAdd, 0)
+	defer op.Close()
+	last := hostElem("192.0.64.1")
+	network := Element{Has: HasIP | HasIPTo, IP: ip4("192.0.0.0"), IPTo: last.IP}
+	yield := func() {
+		if !op.set.updateMu.TryLock() {
+			t.Fatal("range held the writer lock while yielding")
+		}
+		op.set.updateMu.Unlock()
+		r.clock = func() time.Duration {
+			now := clock.read()
+			clock.now += 2 * time.Second
+			return now
+		}
+		if got := uadt(r, "s", AdtAdd, last, 0); got != 0 {
+			t.Fatalf("competing add = %d", got)
+		}
+		r.clock = func() time.Duration {
+			if op.set.updateMu.TryLock() {
+				op.set.updateMu.Unlock()
+				t.Error("range sampled time before reacquiring the writer lock")
+			}
+			return clock.read()
+		}
+	}
+	if got := op.set.hashUadt(AdtAdd, &network, 0, yield); got != 0 {
+		t.Errorf("range add over expired key = %d, want 0", got)
+	}
+	r.clock = clock.read
+	if got := uadt(r, "s", AdtTest, hostElem("192.0.63.255"), 0); got != 0 {
+		t.Errorf("last key before writer wait = %d, want expired", got)
+	}
+	for _, ip := range []string{"192.0.64.0", "192.0.64.1"} {
+		if got := uadt(r, "s", AdtTest, hostElem(ip), 0); got != 1 {
+			t.Errorf("test %s after writer wait = %d, want 1", ip, got)
+		}
+	}
+}
+
+func TestHashRangeTimeoutWithinChunk(t *testing.T) {
+	r, clock := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.Timeout = GivenTimeout, 1
+	})
+	r.clock = func() time.Duration {
+		clock.now += 2 * time.Second
+		return clock.read()
+	}
+	if got := uadt(r, "s", AdtAdd, netElem("192.0.2.0", 31), 0); got != 0 {
+		t.Fatalf("range add = %d", got)
+	}
+	r.clock = clock.read
+	if got := uadt(r, "s", AdtTest, hostElem("192.0.2.0"), 0); got != 0 {
+		t.Errorf("first key = %d, want expired", got)
+	}
+	if got := uadt(r, "s", AdtTest, hostElem("192.0.2.1"), 0); got != 1 {
+		t.Errorf("last key = %d, want 1", got)
+	}
+}
+
+func TestDuplicateAddDoesNotRestartHashRange(t *testing.T) {
+	r, clock := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
 		p.Given = GivenTimeout
 	})
@@ -1239,8 +1290,8 @@ func TestDuplicateAddDoesNotRestartHashRange(t *testing.T) {
 	if got := uadt(r, "s", AdtAdd, seed, 0); got != 0 {
 		t.Fatalf("seed = %d", got)
 	}
-	atBoundary = func() {
-		now += time.Second
+	atBoundary := func() {
+		clock.now += time.Second
 		if got := uadt(r, "s", AdtAdd, seed, 0); got != -ErrExist {
 			t.Fatalf("duplicate add = %d, want -ErrExist", got)
 		}
@@ -1248,11 +1299,11 @@ func TestDuplicateAddDoesNotRestartHashRange(t *testing.T) {
 	network := netElem("192.0.0.0", 17)
 	network.Has |= HasTimeout
 	network.Timeout = 2
-	if got := uadt(r, "s", AdtAdd, network, 0); got != 0 {
+	id, _, _ := r.Lookup("s")
+	if got := r.setByID(id).hashUadt(AdtAdd, &network, 0, atBoundary); got != 0 {
 		t.Fatalf("range add = %d", got)
 	}
-	atBoundary = nil
-	now += time.Second
+	clock.now += time.Second
 	if got := uadt(r, "s", AdtTest, hostElem("192.0.0.1"), 0); got != 0 {
 		t.Errorf("duplicate add refreshed the first chunk: test = %d, want 0", got)
 	}
@@ -1303,23 +1354,14 @@ func TestFailedHashRangeKeepsCompletedKeys(t *testing.T) {
 }
 
 func TestHashRangeExposesCompletedKeys(t *testing.T) {
-	var probe func()
-	calls := 0
-	r := NewRegistry(DefaultMaxSets, func() time.Duration {
-		if probe != nil {
-			calls++
-			if calls == 2 {
-				probe()
-			}
-		}
-		return time.Second
-	})
+	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
 		p.Given = GivenCadtFlags | GivenMaxElem
 		p.CadtFlags = CadtWithCounters
 		p.MaxElem = defaultMaxElem + 1
 	})
 	id, _, _ := r.Lookup("s")
+	s := r.setByID(id)
 	seed := hostElem("192.0.0.7")
 	if got := uadt(r, "s", AdtAdd, seed, 0); got != 0 {
 		t.Fatalf("seed = %d", got)
@@ -1338,7 +1380,7 @@ func TestHashRangeExposesCompletedKeys(t *testing.T) {
 	concurrent := &Packet{Family: FamilyIPv4, Dst: ip4("198.51.100.1"), Len: 47}
 	var during *Dump
 	var visible uint32
-	probe = func() {
+	probe := func() {
 		check(first, 1)
 		check(last, 0)
 		pkt := &Packet{Family: FamilyIPv4, Dst: seed.IP, Len: 83}
@@ -1361,10 +1403,9 @@ func TestHashRangeExposesCompletedKeys(t *testing.T) {
 		}
 	}
 	network := netElem("192.0.0.0", 16)
-	if got := uadt(r, "s", AdtAdd, network, FlagExist); got != 0 {
+	if got := s.hashUadt(AdtAdd, &network, FlagExist, sync.OnceFunc(probe)); got != 0 {
 		t.Fatalf("range add = %d", got)
 	}
-	probe = nil
 	if during == nil {
 		t.Fatal("range add did not yield")
 	}
@@ -1385,19 +1426,19 @@ func TestHashRangeExposesCompletedKeys(t *testing.T) {
 	if got, ok := c.Peek(); ok {
 		t.Errorf("dump contains new member %v", got.IP)
 	}
-	calls = 0
+	yielded := false
 	probe = func() {
+		yielded = true
 		check(first, 0)
 		check(last, 1)
 		if got := r.Test(id, concurrent, &KOpt{Dim: 1}); got != 1 {
 			t.Errorf("packet addition lost during range update: test = %d", got)
 		}
 	}
-	if got := uadt(r, "s", AdtDel, network, 0); got != 0 {
+	if got := s.hashUadt(AdtDel, &network, 0, sync.OnceFunc(probe)); got != 0 {
 		t.Fatalf("range delete = %d", got)
 	}
-	probe = nil
-	if calls < 2 {
+	if !yielded {
 		t.Fatal("range delete did not yield")
 	}
 	check(first, 0)
@@ -1412,38 +1453,20 @@ func TestHashRangeExposesCompletedKeys(t *testing.T) {
 func TestHugeRangeDoesNotBlockPackets(t *testing.T) {
 	yielded := make(chan struct{})
 	resume := make(chan struct{})
-	var armYield sync.Mutex
-	var armed bool
-	var rangeCalls int
-	r := NewRegistry(DefaultMaxSets, func() time.Duration {
-		armYield.Lock()
-		active := armed
-		if active {
-			rangeCalls++
-		}
-		call := rangeCalls
-		armYield.Unlock()
-		// Call 1 happens before the range operation takes the set lock. Call 2
-		// refreshes the timestamp at the first rangeChunk boundary while hashUadt
-		// releases the set lock.
-		if active && call == 2 {
-			close(yielded)
-			<-resume
-		}
-		return time.Second
+	pause := sync.OnceFunc(func() {
+		close(yielded)
+		<-resume
 	})
+	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, nil)
 	uadt(r, "s", AdtAdd, hostElem("10.0.0.1"), 0)
 	id, _, _ := r.Lookup("s")
-
-	armYield.Lock()
-	armed = true
-	armYield.Unlock()
+	s := r.setByID(id)
 
 	done := make(chan int, 1)
 	go func() {
 		e := Element{Has: HasIP | HasCIDR, IP: ip4("11.0.0.0"), CIDR: 16}
-		done <- uadt(r, "s", AdtDel, e, FlagExist)
+		done <- s.hashUadt(AdtDel, &e, FlagExist, pause)
 	}()
 
 	select {
