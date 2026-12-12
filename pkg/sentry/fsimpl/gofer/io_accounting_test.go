@@ -22,10 +22,13 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -47,6 +50,51 @@ func (a *testIOAccountant) AccountWrite(major, minor uint32, n uint64) {
 	a.writeBytes += n
 	a.writes++
 	a.writeDevice = [2]uint32{major, minor}
+}
+
+func TestGoferWritebackChargesDirtyingGroup(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { file.Close() })
+	size := uint64(hostarch.PageSize)
+	if err := file.Truncate(int64(size)); err != nil {
+		t.Fatal(err)
+	}
+	server := &recycledInoConnImpl{
+		backingFile: file,
+		targetStat: lisafs.Statx{
+			Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+			Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: 1, Size: size,
+		},
+	}
+	ctx, creds, vfsObj, root := mountTestGoferFS(t, server, "cache=fscache")
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	d := fd.Dentry().Impl().(*dentry)
+	writer, flusher := &testIOAccountant{}, &testIOAccountant{}
+	account := &kernel.TaskIOAccounting{Cgroup: writer}
+	task := context.WithValue(ctx, kernel.CtxTaskIOAccounting, account)
+	mr := memmap.MappableRange{End: size}
+	if _, err := d.Translate(task, mr, mr, hostarch.ReadWrite); err != nil {
+		t.Fatal(err)
+	}
+	account.Cgroup = flusher
+	if err := fd.Sync(task); err != nil {
+		t.Fatal(err)
+	}
+	if writer.writeBytes != size || writer.writes != 1 || flusher.writes != 0 {
+		t.Fatalf("fsync: writer = %+v, flusher = %+v, want one page charged to writer", writer, flusher)
+	}
+	d.inode.Evict(ctx, pgalloc.EvictableRange{End: size})
+	if writer.writeBytes != 2*size || writer.writes != 2 || flusher.writes != 0 {
+		t.Fatalf("eviction: writer = %+v, flusher = %+v, want both pages charged to writer", writer, flusher)
+	}
 }
 
 func TestGoferAccountsOnlyTransferredBytes(t *testing.T) {

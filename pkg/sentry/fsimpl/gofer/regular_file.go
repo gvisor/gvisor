@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/fsmetric"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -36,6 +37,14 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+type writebackOwner struct {
+	kernel.TaskIOAccounting
+}
+
+func (o writebackOwner) WritebackContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, kernel.CtxTaskIOAccounting, &o.TaskIOAccounting)
+}
 
 func (i *inode) isRegularFile() bool {
 	return i.fileType() == linux.S_IFREG
@@ -535,7 +544,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)
-			rw.d.inode.dirty.MarkDirty(segMR)
+			rw.d.inode.dirty.MarkDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)})
 			if err != nil {
 				retErr = err
 				goto exitLoop
@@ -804,7 +813,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		if at.Write {
 			// From this point forward, this memory can be dirtied through the
 			// mapping at any time.
-			d.inode.dirty.KeepDirty(segMR)
+			d.inode.dirty.KeepDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(ctx)})
 			perms.Write = true
 		}
 		ts = append(ts, memmap.Translation{

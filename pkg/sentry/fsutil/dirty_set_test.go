@@ -28,8 +28,8 @@ var pageSize = uint64(hostarch.PageSize)
 
 func TestDirtySet(t *testing.T) {
 	var set DirtySet
-	set.MarkDirty(memmap.MappableRange{Start: 0, End: 2 * pageSize})
-	set.KeepDirty(memmap.MappableRange{Start: pageSize, End: 2 * pageSize})
+	set.MarkDirty(memmap.MappableRange{Start: 0, End: 2 * pageSize}, nil)
+	set.KeepDirty(memmap.MappableRange{Start: pageSize, End: 2 * pageSize}, nil)
 	set.MarkClean(memmap.MappableRange{Start: 0, End: 2 * pageSize})
 	want := []DirtyFlatSegment{
 		{pageSize, 2 * pageSize, DirtyInfo{Keep: true}},
@@ -46,7 +46,7 @@ func TestDirtySetAccounting(t *testing.T) {
 	var set DirtySet
 
 	// Mark 2 pages dirty - should increment dirty counter
-	set.MarkDirty(memmap.MappableRange{Start: 0, End: 2 * pageSize})
+	set.MarkDirty(memmap.MappableRange{Start: 0, End: 2 * pageSize}, nil)
 	dirty, _ := usage.DirtyMemoryAccounting.Copy()
 	expectedDirty := initialDirty + 2*pageSize
 	if dirty != expectedDirty {
@@ -54,14 +54,14 @@ func TestDirtySetAccounting(t *testing.T) {
 	}
 
 	// Mark overlapping range dirty - should not double-count
-	set.MarkDirty(memmap.MappableRange{Start: 0, End: pageSize})
+	set.MarkDirty(memmap.MappableRange{Start: 0, End: pageSize}, nil)
 	dirty, _ = usage.DirtyMemoryAccounting.Copy()
 	if dirty != expectedDirty {
 		t.Errorf("after overlapping MarkDirty: dirty = %d, want %d", dirty, expectedDirty)
 	}
 
 	// Mark 1 more page dirty
-	set.MarkDirty(memmap.MappableRange{Start: 2 * pageSize, End: 3 * pageSize})
+	set.MarkDirty(memmap.MappableRange{Start: 2 * pageSize, End: 3 * pageSize}, nil)
 	dirty, _ = usage.DirtyMemoryAccounting.Copy()
 	expectedDirty += pageSize
 	if dirty != expectedDirty {
@@ -69,7 +69,7 @@ func TestDirtySetAccounting(t *testing.T) {
 	}
 
 	// MarkClean should decrement (but not for Keep segments)
-	set.KeepDirty(memmap.MappableRange{Start: pageSize, End: 2 * pageSize})
+	set.KeepDirty(memmap.MappableRange{Start: pageSize, End: 2 * pageSize}, nil)
 	set.MarkClean(memmap.MappableRange{Start: 0, End: 3 * pageSize})
 	dirty, _ = usage.DirtyMemoryAccounting.Copy()
 	// Only the Keep segment remains, so we lost 2 pages (0-1 and 2-3)
