@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -138,8 +139,31 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 	}
 }
 
+// accountedContext returns a test context whose MemoryFile charges pages to
+// memory cgroups, which the MemoryFile of contexttest.Context does not.
+func accountedContext(t *testing.T) context.Context {
+	t.Helper()
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("cgroup-accounted-memory", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "cgroup-accounted-memory")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	ctx := contexttest.Context(t)
+	pgalloc.MemoryFileFromContext(ctx).Destroy()
+	return context.WithValue(ctx, pgalloc.CtxMemoryFile, mf)
+}
+
 func chargedTask(t *testing.T, ctx context.Context, id uint32, data []byte) (*kernel.Task, *mm.MemoryManager) {
 	t.Helper()
+	cpuid.Initialize()
 	ctx = context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, id)
 	mgr, err := mm.NewMemoryManager(platform.FromContext(ctx), pgalloc.MemoryFileFromContext(ctx))
 	if err != nil {
@@ -168,7 +192,7 @@ func chargedTask(t *testing.T, ctx context.Context, id uint32, data []byte) (*ke
 }
 
 func TestReclaimFollowsChargesAfterMigration(t *testing.T) {
-	ctx := contexttest.Context(t)
+	ctx := accountedContext(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	t.Cleanup(mf.Destroy)
 	k := &kernel.Kernel{}

@@ -65,6 +65,7 @@ go_test(
     embed = [":cgroup2fs"],
     deps = [
         "//pkg/context",
+        "//pkg/cpuid",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/memutil",
