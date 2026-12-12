@@ -146,12 +146,14 @@ func (f *logSysctl) Write(ctx context.Context, _ *vfs.FileDescription, src userm
 	if creds.EffectiveKUID != auth.RootKUID {
 		return 0, linuxerr.EPERM
 	}
-	if src.NumBytes() >= int64(hostarch.PageSize) {
-		return 0, linuxerr.EINVAL
-	}
-	data := make([]byte, src.NumBytes())
+	data := make([]byte, min(src.NumBytes(), int64(hostarch.PageSize)-1))
 	if _, err := src.CopyIn(ctx, data); err != nil {
 		return 0, err
+	}
+	if src.NumBytes() > int64(len(data)) {
+		if _, err := io.Copy(io.Discard, src.DropFirst(len(data)).Reader(ctx)); err != nil {
+			return 0, err
+		}
 	}
 	if f.setting == logDmesgRestrict && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, f.kernel.RootUserNamespace()) {
 		return 0, linuxerr.EPERM
