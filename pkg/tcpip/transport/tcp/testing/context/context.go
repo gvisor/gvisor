@@ -160,9 +160,10 @@ func (e *writeErrorEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcp
 // Context provides an initialized Network stack and a link layer endpoint
 // for use in TCP tests.
 type Context struct {
-	t      *testing.T
-	linkEP *channel.Endpoint
-	s      *stack.Stack
+	t       *testing.T
+	linkEP  *channel.Endpoint
+	linkEP2 *channel.Endpoint
+	s       *stack.Stack
 
 	// IRS holds the initial sequence number in the SYN sent by endpoint in
 	// case of an active connect or the sequence number sent by the endpoint
@@ -280,9 +281,10 @@ func NewWithOpts(t *testing.T, opts Options) *Context {
 	if err := s.CreateNICWithOptions(1, wep, nicOpts); err != nil {
 		t.Fatalf("CreateNICWithOptions(_, _, %+v) failed: %v", opts, err)
 	}
-	wep2 := stack.LinkEndpoint(channel.New(1000, opts.MTU, ""))
+	ep2 := channel.New(1000, opts.MTU, "")
+	wep2 := stack.LinkEndpoint(ep2)
 	if testing.Verbose() {
-		wep2 = sniffer.New(channel.New(1000, opts.MTU, ""))
+		wep2 = sniffer.New(ep2)
 	}
 	opts2 := stack.NICOptions{Name: "nic2", EnableExperimentIPOption: opts.EnableExperimentIPOption}
 	if err := s.CreateNICWithOptions(2, wep2, opts2); err != nil {
@@ -325,6 +327,7 @@ func NewWithOpts(t *testing.T, opts Options) *Context {
 		t:           t,
 		s:           s,
 		linkEP:      ep,
+		linkEP2:     ep2,
 		WindowScale: uint8(tcp.FindWndScale(recvBufferSize)),
 	}
 }
@@ -338,6 +341,7 @@ func (c *Context) Cleanup() {
 	c.Stack().Close()
 	c.Stack().Wait()
 	c.linkEP.Close()
+	c.linkEP2.Close()
 }
 
 // CloseNoWait closes the link and transport endpoints and does not wait for
@@ -345,6 +349,7 @@ func (c *Context) Cleanup() {
 func (c *Context) CloseNoWait() {
 	c.EP.Close()
 	c.linkEP.Close()
+	c.linkEP2.Close()
 }
 
 // Stack returns a reference to the stack in the Context.
@@ -376,10 +381,15 @@ func (c *Context) CheckNoPacket(errMsg string) {
 // nil.
 func (c *Context) GetPacketWithTimeout(timeout time.Duration) *buffer.View {
 	c.t.Helper()
+	return c.getPacketWithTimeout(c.linkEP, timeout)
+}
+
+func (c *Context) getPacketWithTimeout(ep *channel.Endpoint, timeout time.Duration) *buffer.View {
+	c.t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	pkt := c.linkEP.ReadContext(ctx)
+	pkt := ep.ReadContext(ctx)
 	if pkt == nil {
 		return nil
 	}
@@ -393,13 +403,26 @@ func (c *Context) GetPacketWithTimeout(timeout time.Duration) *buffer.View {
 // addresses.
 func (c *Context) GetPacket() *buffer.View {
 	c.t.Helper()
+	return c.GetPacketOnNIC(1)
+}
 
-	p := c.GetPacketWithTimeout(5 * time.Second)
-	if p == nil {
-		c.t.Fatalf("Packet wasn't written out")
-		return nil
+// GetPacketOnNIC is like GetPacket but reads from the specified NIC.
+func (c *Context) GetPacketOnNIC(id tcpip.NICID) *buffer.View {
+	c.t.Helper()
+
+	var ep *channel.Endpoint
+	switch id {
+	case 1:
+		ep = c.linkEP
+	case 2:
+		ep = c.linkEP2
+	default:
+		c.t.Fatalf("Unknown NIC %d", id)
 	}
-
+	p := c.getPacketWithTimeout(ep, 5*time.Second)
+	if p == nil {
+		c.t.Fatalf("Packet wasn't written out on NIC %d", id)
+	}
 	return p
 }
 
