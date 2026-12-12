@@ -9,6 +9,7 @@ go_library(
     name = "ipset",
     srcs = [
         "bitmap.go",
+        "bucket.go",
         "dump.go",
         "element.go",
         "hash.go",
