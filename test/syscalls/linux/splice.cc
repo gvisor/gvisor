@@ -22,6 +22,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -256,6 +257,31 @@ TEST(SpliceTest, ToPipeEOF) {
   // Splice from the empty file to the pipe.
   EXPECT_THAT(splice(in_fd.get(), nullptr, wfd.get(), nullptr, 123, 0),
               SyscallSucceedsWithValue(0));
+}
+
+TEST(SpliceTest, ReaderlessPipeSignalsBeforeEOF) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor in =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor out(fds[1]);
+  ASSERT_THAT(close(fds[0]), SyscallSucceeds());
+
+  sigset_t mask;
+  ASSERT_THAT(sigemptyset(&mask), SyscallSucceeds());
+  ASSERT_THAT(sigaddset(&mask, SIGPIPE), SyscallSucceeds());
+  const auto restore =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+  const struct timespec zero = {};
+  EXPECT_THAT(splice(in.get(), nullptr, out.get(), nullptr, 1, 0),
+              SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+  EXPECT_THAT(sendfile(out.get(), in.get(), nullptr, 1),
+              SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
 }
 
 TEST(SpliceTest, ToPipeOffset) {

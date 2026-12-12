@@ -15,6 +15,7 @@
 package pipe
 
 import (
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -333,6 +334,11 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 		err error
 	)
 	fd.pipe.mu.Lock()
+	if !fd.pipe.HasReaders() {
+		fd.pipe.mu.Unlock()
+		sendSIGPIPE(ctx)
+		return 0, unix.EPIPE
+	}
 	fd.lastAddr = 0
 	if off == -1 {
 		n, err = in.Read(ctx, dst, vfs.ReadOptions{})

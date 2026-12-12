@@ -185,7 +185,11 @@ func TestReadCopyFaultsAroundEOF(t *testing.T) {
 }
 
 func TestSpliceAtEOFReportsPipeErrors(t *testing.T) {
-	ctx := context.Background()
+	var signals []linux.Signal
+	ctx := context.WithValue(context.Background(), linux.CtxSignalNoInfoFunc, func(sig linux.Signal) error {
+		signals = append(signals, sig)
+		return nil
+	})
 	fd := &openTestFile(t, newInlineTailImage(uint8(hostarch.PageShift), []byte("abc"))).vfsfd
 	end, err := fd.Seek(ctx, 0, linux.SEEK_END)
 	if err != nil {
@@ -204,8 +208,16 @@ func TestSpliceAtEOFReportsPipeErrors(t *testing.T) {
 	checkSplice := func(want error) {
 		t.Helper()
 		for _, off := range []int64{-1, end + 1} {
+			signals = signals[:0]
 			if n, err := writer.SpliceFromNonPipe(ctx, fd, off, 1); n != 0 || !errors.Is(err, want) {
 				t.Errorf("SpliceFromNonPipe at offset %d = (%d, %v), want (0, %v)", off, n, err, want)
+			}
+			if want == unix.EPIPE {
+				if len(signals) != 1 || signals[0] != linux.SIGPIPE {
+					t.Errorf("SpliceFromNonPipe at offset %d sent %v, want [SIGPIPE]", off, signals)
+				}
+			} else if len(signals) != 0 {
+				t.Errorf("SpliceFromNonPipe at offset %d unexpectedly sent %v", off, signals)
 			}
 		}
 	}
