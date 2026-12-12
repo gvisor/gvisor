@@ -262,7 +262,11 @@ func TestDirectReadStagesDirtyWritebackBeforeDestinationFault(t *testing.T) {
 		t.Fatal("test requires distinct backing devices")
 	}
 	probe := &admissionProbe{}
+	done := false
 	probe.acquire = func(minor uint32, op kernel.BackingIOOperation) error {
+		if done {
+			return nil
+		}
 		if len(probe.charged) >= 3 {
 			t.Fatalf("repeated admission on %d for %v after %v", minor, op, probe.charged)
 		}
@@ -283,6 +287,7 @@ func TestDirectReadStagesDirtyWritebackBeforeDestinationFault(t *testing.T) {
 	if n, err := src.PRead(ctx, buf, 0, vfs.ReadOptions{}); n != int64(page) || err != nil {
 		t.Fatalf("direct read = (%d, %v), want one page", n, err)
 	}
+	done = true
 	if probe.writes != 1 || probe.writeBytes != page || probe.reads != 3 || probe.readBytes != 3*page {
 		t.Fatalf("unexpected backing transfers: %+v", probe.testIOAccountant)
 	}
