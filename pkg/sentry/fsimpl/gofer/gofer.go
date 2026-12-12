@@ -44,6 +44,7 @@ package gofer
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"strconv"
 	"strings"
@@ -2622,19 +2623,19 @@ func (d *dentry) syncRemoteFileLocked(ctx context.Context, dataOnly bool) error 
 }
 
 func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dataOnly bool) error {
+	var cursor writebackCursor
 	return memmap.WithBackingIO(ctx, func(ctx context.Context) error {
-		return d.syncCachedFileOnce(ctx, forFilesystemSync, dataOnly)
+		return d.syncCachedFileOnce(ctx, forFilesystemSync, dataOnly, &cursor)
 	})
 }
 
-func (d *dentry) syncCachedFileOnce(ctx context.Context, forFilesystemSync, dataOnly bool) error {
+func (d *dentry) syncCachedFileOnce(ctx context.Context, forFilesystemSync, dataOnly bool, cursor *writebackCursor) error {
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
 	if d.inode.isWriteHandleOk() {
 		// Write back dirty pages to the remote file.
 		d.inode.dataMu.Lock()
-		h := d.inode.writeHandle()
-		err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), d.inode.fs.mf, h.writeFromBlocksAt)
+		err := cursor.syncLocked(ctx, d.inode, memmap.MappableRange{End: math.MaxUint64})
 		d.inode.dataMu.Unlock()
 		if err != nil {
 			return err

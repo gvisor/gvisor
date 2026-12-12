@@ -117,12 +117,6 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
-	return readWithAdmission(ctx, func(ctx context.Context) (int64, error) {
-		return fd.preadOnce(ctx, dst, offset, opts)
-	})
-}
-
-func (fd *regularFileFD) preadOnce(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	start := fsmetric.StartReadWait()
 	d := fd.dentry()
 	defer func() {
@@ -152,35 +146,25 @@ func (fd *regularFileFD) preadOnce(ctx context.Context, dst usermem.IOSequence, 
 		return 0, io.EOF
 	}
 
-	var (
-		n       int64
-		readErr error
-	)
-	if fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0 {
-		// Write dirty cached pages that will be touched by the read back to
-		// the remote file.
-		if err := d.writeback(ctx, offset, dst.NumBytes()); err != nil {
+	direct := fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0
+	if direct {
+		var cursor writebackCursor
+		if err := memmap.WithBackingIO(ctx, func(ctx context.Context) error {
+			return d.writeback(ctx, offset, dst.NumBytes(), &cursor)
+		}); err != nil {
 			return 0, err
 		}
-		rw := getDentryReadWriter(ctx, d, offset)
-		// Require the read to go to the remote file.
-		rw.direct = true
-		n, readErr = dst.CopyOutFrom(ctx, rw)
-		putDentryReadWriter(rw)
-		if d.inode.fs.opts.interop != InteropModeShared {
-			// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
-			d.touchAtimeLocked(fd.vfsfd.Mount())
-		}
-	} else {
-		rw := getDentryReadWriter(ctx, d, offset)
-		n, readErr = dst.CopyOutFrom(ctx, rw)
-		putDentryReadWriter(rw)
-		if d.inode.fs.opts.interop != InteropModeShared {
-			// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
-			d.touchAtime(fd.vfsfd.Mount())
-		}
 	}
-	return n, readErr
+	n, err := readWithAdmission(ctx, func(ctx context.Context) (int64, error) {
+		rw := getDentryReadWriter(ctx, d, offset)
+		defer putDentryReadWriter(rw)
+		rw.direct = direct
+		return dst.CopyOutFrom(ctx, rw)
+	})
+	if d.inode.fs.opts.interop != InteropModeShared {
+		d.touchAtime(fd.vfsfd.Mount())
+	}
+	return n, err
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.
@@ -201,12 +185,13 @@ func (fd *regularFileFD) PWrite(ctx context.Context, src usermem.IOSequence, off
 // pwrite returns the number of bytes written, final offset, error. The final
 // offset should be ignored by PWrite.
 func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+	var cursor writebackCursor
 	return writeWithAdmission(ctx, offset, func(ctx context.Context) (int64, int64, error) {
-		return fd.pwriteOnce(ctx, src, offset, opts)
+		return fd.pwriteOnce(ctx, src, offset, opts, &cursor)
 	})
 }
 
-func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions, cursor *writebackCursor) (written, finalOff int64, err error) {
 	if offset < 0 {
 		return 0, offset, linuxerr.EINVAL
 	}
@@ -262,7 +247,7 @@ func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 	defer putDentryReadWriter(rw)
 
 	if fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0 {
-		if err := fd.writeCache(ctx, d, offset, src); err != nil {
+		if err := fd.writeCache(ctx, d, offset, src, cursor); err != nil {
 			return 0, offset, err
 		}
 
@@ -283,7 +268,7 @@ func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 		//
 		// Write dirty cached pages touched by the write back to the remote
 		// file.
-		if err := d.writeback(ctx, offset, src.NumBytes()); err != nil {
+		if err := d.writeback(ctx, offset, n, &writebackCursor{}); err != nil {
 			return 0, offset, err
 		}
 		// Request the remote filesystem to sync the remote file.
@@ -310,10 +295,10 @@ func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 	return n, offset + n, nil
 }
 
-func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64, src usermem.IOSequence) error {
+func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64, src usermem.IOSequence, cursor *writebackCursor) error {
 	// Write dirty cached pages that will be touched by the write back to
 	// the remote file.
-	if err := d.writeback(ctx, offset, src.NumBytes()); err != nil {
+	if err := d.writeback(ctx, offset, src.NumBytes(), cursor); err != nil {
 		return err
 	}
 
@@ -568,7 +553,10 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)
-			rw.d.inode.dirty.MarkDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)})
+			if n != 0 {
+				segMR.End = rw.off
+				rw.d.inode.dirty.MarkDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)})
+			}
 			if err != nil {
 				retErr = err
 				goto exitLoop
@@ -620,28 +608,36 @@ exitLoop:
 	return done, retErr
 }
 
-func (d *dentry) writeback(ctx context.Context, offset, size int64) error {
+type writebackCursor struct {
+	next uint64
+}
+
+func (c *writebackCursor) syncLocked(ctx context.Context, i *inode, mr memmap.MappableRange) error {
+	mr.Start = max(mr.Start, c.next)
+	if mr.Start >= mr.End {
+		return nil
+	}
+	h := i.writeHandle()
+	return fsutil.SyncDirty(ctx, mr, &i.cache, &i.dirty, i.size.Load(), i.fs.mf, func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
+		n, err := h.writeFromBlocksAt(ctx, srcs, offset)
+		c.next = offset + n
+		return n, err
+	})
+}
+
+func (d *dentry) writeback(ctx context.Context, offset, size int64, cursor *writebackCursor) error {
 	if size == 0 {
 		return nil
 	}
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
-	h := d.inode.writeHandle()
 	d.inode.dataMu.Lock()
 	defer d.inode.dataMu.Unlock()
-	// Compute the range of valid bytes (overflow-checked).
-	dentrySize := d.inode.size.Load()
-	if uint64(offset) >= dentrySize {
-		return nil
+	end := d.inode.size.Load()
+	if rend := offset + size; rend > offset && uint64(rend) < end {
+		end = uint64(rend)
 	}
-	end := int64(dentrySize)
-	if rend := offset + size; rend > offset && rend < end {
-		end = rend
-	}
-	return fsutil.SyncDirty(ctx, memmap.MappableRange{
-		Start: uint64(offset),
-		End:   uint64(end),
-	}, &d.inode.cache, &d.inode.dirty, dentrySize, d.inode.fs.mf, h.writeFromBlocksAt)
+	return cursor.syncLocked(ctx, d.inode, memmap.MappableRange{Start: uint64(offset), End: end})
 }
 
 // Seek implements vfs.FileDescriptionImpl.Seek.
