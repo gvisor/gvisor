@@ -343,13 +343,25 @@ TEST(SpliceTest, ToPipeEOFWithNonBlockingInputWaitsForBlockingOutput) {
   ASSERT_THAT(write(wfd.get(), buf.data(), buf.size()),
               SyscallSucceedsWithValue(pipe_size));
 
-  ScopedThread reader([&] {
-    absl::SleepFor(absl::Milliseconds(100));
-    ASSERT_THAT(read(rfd.get(), buf.data(), buf.size()),
-                SyscallSucceedsWithValue(pipe_size));
-  });
+  DisableSave ds;
+  struct sigaction sa = {};
+  sa.sa_handler = [](int) {};
+  const auto restore_handler =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const auto restore_mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGUSR1));
+  struct sigevent sev = {};
+  sev.sigev_notify = SIGEV_THREAD_ID;
+  sev.sigev_signo = SIGUSR1;
+  sev.sigev_notify_thread_id = gettid();
+  auto timer = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  struct itimerspec its = {};
+  its.it_value = absl::ToTimespec(absl::Milliseconds(100));
+  its.it_interval = its.it_value;
+  ASSERT_NO_ERRNO(timer.Set(0, its));
+
   EXPECT_THAT(splice(in.get(), nullptr, wfd.get(), nullptr, 1, 0),
-              SyscallSucceedsWithValue(0));
+              SyscallFailsWithErrno(EINTR));
 }
 
 TEST(SpliceTest, ToPipeOffset) {
