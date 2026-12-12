@@ -221,6 +221,16 @@ such as
 
 --------------------------------------------------------------------------------
 
+### [Simafri](https://www.simafri.com/en/)
+
+Simafri provides VPS and managed VPS hosting.
+
+> Simafri uses gVisor, through a Kubernetes RuntimeClass, to sandbox the
+> containers of its uptime monitoring.
+> ([gVisor on k3s: how we sandbox our monitoring pods](https://www.simafri.com/en/guides/gvisor-on-k3s/)).
+
+--------------------------------------------------------------------------------
+
 ### [Snowflake](https://snowflake.com/)
 
 <img src="https://gvisor.dev/assets/logos/snowflake_logo.svg" alt="Snowflake logo" height="45" align="right" />
@@ -257,10 +267,3 @@ networking between devices and servers.
 
 Wordfully provides grammar checking, rephrasing, and tone suggestions. It uses
 gVisor to isolate containerized backend workloads.
-
---------------------------------------------------------------------------------
-
-### [Simafri](https://www.simafri.com/en/)
-
-Simafri provides VPS and managed VPS hosting. It uses gVisor, through a
-Kubernetes RuntimeClass, to sandbox the containers of its uptime monitoring.
