@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -247,6 +248,51 @@ func TestPrintGraphTruncatedCompositeArray(t *testing.T) {
 				t.Fatalf("PrintGraph error = %v, want %q", err, want)
 			}
 		})
+	}
+}
+
+func TestPrintGraphNestedArrayAllocations(t *testing.T) {
+	const leaves = 1 << 14
+	typ := reflect.TypeFor[string]()
+	for range 64 {
+		typ = reflect.ArrayOf(1, typ)
+	}
+	root := reflect.New(reflect.ArrayOf(leaves, typ))
+	raw := encodeRawGraph(t, root.Interface())
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err := PrintGraph(io.Discard, raw[:len(raw)-1], 0, false)
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 512<<10 {
+		t.Fatalf("allocated %d bytes for %d truncated nested strings, want at most 512 KiB", got, leaves)
+	}
+	if err == nil || !strings.Contains(err.Error(), "truncated array payload: 16384 string elements with 16383 bytes remaining") {
+		t.Fatalf("PrintGraph error = %v, want truncated string array", err)
+	}
+
+	m := map[string]any{"array": root.Elem().Interface()}
+	raw = encodeRawGraph(t, &m)
+	runtime.ReadMemStats(&before)
+	err = PrintGraph(io.Discard, raw, 0, false)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 2<<20 {
+		t.Fatalf("allocated %d bytes rendering %d nested strings, want at most 2 MiB", got, leaves)
+	}
+}
+
+func TestPrintGraphNestedDimensions(t *testing.T) {
+	x := [2]any{[2][2]string{{"a", "b"}, {"c", "d"}}, [2][2]byte{{1, 2}, {3, 4}}}
+	var out strings.Builder
+	if err := PrintGraph(&out, encodeRawGraph(t, &x), 0, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`[["a", "b"], ["c", "d"]]`, `[0102, 0304]`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %s", want, out.String())
+		}
 	}
 }
 
