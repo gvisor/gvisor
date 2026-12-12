@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
@@ -88,6 +89,38 @@ func TestVethCountsEthernetFrame(t *testing.T) {
 		}
 		if got := nics[2].RxBytes; got != frameSize {
 			t.Errorf("veth RX bytes = %d, want %d", got, frameSize)
+		}
+
+		bridge := stack.NewBridgeEndpoint(1500)
+		bridge.SetLinkAddress("\x02\x00\x00\x00\x00\x03")
+		rx.SetLinkAddress("\x02\x00\x00\x00\x00\x02")
+		out := channel.New(1, 1500, "\x02\x00\x00\x00\x00\x04")
+		if err := s.CreateNIC(3, bridge); err != nil {
+			t.Fatalf("CreateNIC(bridge): %v", err)
+		}
+		if err := s.CreateNIC(4, ethernet.New(out)); err != nil {
+			t.Fatalf("CreateNIC(out): %v", err)
+		}
+		for _, id := range []tcpip.NICID{2, 4} {
+			if err := s.SetNICCoordinator(id, 3); err != nil {
+				t.Fatalf("SetNICCoordinator(%d): %v", id, err)
+			}
+		}
+		for _, dst := range []tcpip.LinkAddress{"\x02\x00\x00\x00\x00\x05", bridge.LinkAddress()} {
+			if err := s.WritePacketToRemote(1, dst, 0, buffer.MakeWithData(make([]byte, frameSize-header.EthernetMinimumSize))); err != nil {
+				t.Fatalf("WritePacketToRemote(%s): %v", dst, err)
+			}
+			synctest.Wait()
+		}
+		nics = s.NICInfo()
+		if got := nics[2]; got.RxPackets != 3 || got.RxBytes != 3*frameSize {
+			t.Errorf("veth RX = %d packets/%d bytes, want 3/%d", got.RxPackets, got.RxBytes, 3*frameSize)
+		}
+		if got := nics[3]; got.RxPackets != 1 || got.RxBytes != frameSize {
+			t.Errorf("bridge RX = %d packets/%d bytes, want 1/%d", got.RxPackets, got.RxBytes, frameSize)
+		}
+		if got := nics[4]; got.TxPackets != 1 || got.TxBytes != frameSize || out.NumQueued() != 1 {
+			t.Errorf("forwarded = %d packets/%d bytes, queued = %d, want 1/%d, queued = 1", got.TxPackets, got.TxBytes, out.NumQueued(), frameSize)
 		}
 	})
 }

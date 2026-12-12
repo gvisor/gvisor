@@ -894,16 +894,11 @@ func (n *nic) isInGroup(addr netip.Addr) bool {
 	return false
 }
 
-// DeliverNetworkPacket finds the appropriate network protocol endpoint and
-// hands the packet over for further processing. This function is called when
-// the NIC receives a packet from the link endpoint.
-func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
-	enabled := n.Enabled()
-	// If the NIC is not yet enabled, don't receive any packets.
-	if !enabled {
+func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool) {
+	if !n.Enabled() {
 		n.stats.disabledRx.packets.Increment()
 		n.stats.disabledRx.bytes.IncrementBy(uint64(pkt.Data().Size()))
-		return
+		return 0, false
 	}
 
 	caps := n.NetworkLinkEndpoint.Capabilities()
@@ -917,6 +912,17 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
 		n.stats.tx.recordPacket(size)
 	}
 	n.packetStatsMu.RUnlock()
+	return caps, true
+}
+
+// DeliverNetworkPacket finds the appropriate network protocol endpoint and
+// hands the packet over for further processing. This function is called when
+// the NIC receives a packet from the link endpoint.
+func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
+	caps, enabled := n.accountRxPacket(pkt)
+	if !enabled {
+		return
+	}
 
 	networkEndpoint := n.getNetworkEndpoint(protocol)
 	if networkEndpoint == nil {
