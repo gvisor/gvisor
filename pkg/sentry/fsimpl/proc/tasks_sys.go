@@ -250,11 +250,14 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"pipe-max-size": fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", pipe.MaximumPipeSize))),
 		}
 	case "vm":
+		vmInt := func(val *atomicbitops.Int32, min, max int32) kernfs.Inode {
+			return fs.newInode(ctx, root, 0644, &vmInt32File{atomicInt32File{val: val, min: min, max: max}})
+		}
 		return map[string]kernfs.Inode{
-			"max_map_count":     fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.VMPolicy.MaxMapCount, min: 0, max: math.MaxInt32}),
+			"max_map_count":     vmInt(&k.VMPolicy.MaxMapCount, 0, math.MaxInt32),
 			"mmap_min_addr":     fs.newInode(ctx, root, 0444, &mmapMinAddrData{k: k}),
-			"overcommit_memory": fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.VMPolicy.OvercommitMemory, min: 0, max: 2}),
-			"overcommit_ratio":  fs.newInode(ctx, root, 0644, &atomicInt32File{val: &k.VMPolicy.OvercommitRatio, min: 0, max: math.MaxInt32}),
+			"overcommit_memory": vmInt(&k.VMPolicy.OvercommitMemory, 0, 2),
+			"overcommit_ratio":  vmInt(&k.VMPolicy.OvercommitRatio, 0, math.MaxInt32),
 		}
 	case "user":
 		return map[string]kernfs.Inode{
@@ -874,6 +877,21 @@ func (f *atomicInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src
 
 	f.val.Store(buf[0])
 	return n, nil
+}
+
+// +stateify savable
+type vmInt32File struct {
+	atomicInt32File
+}
+
+var _ vfs.WritableDynamicBytesSource = (*vmInt32File)(nil)
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (f *vmInt32File) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
+	return f.atomicInt32File.Write(ctx, fd, src, offset)
 }
 
 // fileNrData implements /proc/sys/fs/file-nr.

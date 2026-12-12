@@ -918,6 +918,39 @@ func TestSysFsAIO(t *testing.T) {
 	}
 }
 
+func openVMSysctl(t *testing.T, s *testutil.System, name string) *vfs.FileDescription {
+	t.Helper()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/sys/vm/"+name), &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatalf("OpenAt(%q): %v", name, err)
+	}
+	return fd
+}
+
+// TestSysVMEmptyWrite checks that empty writes at any offset preserve the policy.
+func TestSysVMEmptyWrite(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	for _, name := range []string{"max_map_count", "overcommit_memory", "overcommit_ratio"} {
+		t.Run(name, func(t *testing.T) {
+			fd := openVMSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte("2")), 0, vfs.WriteOptions{}); n != 1 || err != nil {
+				t.Fatalf("PWrite(2) = (%d, %v), want (1, nil)", n, err)
+			}
+			for _, offset := range []int64{0, 1} {
+				if n, err := fd.PWrite(s.Ctx, usermem.IOSequence{}, offset, vfs.WriteOptions{}); n != 0 || err != nil {
+					t.Errorf("empty PWrite at %d = (%d, %v), want (0, nil)", offset, n, err)
+				}
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != "2\n" {
+				t.Errorf("read after empty writes = (%q, %v), want (2\\n, nil)", got, err)
+			}
+		})
+	}
+}
+
 // TestCPUInfo checks that /proc/cpuinfo is generated from the kernel state and
 // reports the CPU frequency recorded at mount.
 func TestCPUInfo(t *testing.T) {
