@@ -35,6 +35,17 @@ const (
 	maxSwapPages = 64 << 10
 )
 
+func (f *MemoryFile) SwapSpace() (total, free uint64) {
+	if f.opts.DiskBackedFile {
+		return 0, 0
+	}
+	f.mu.Lock()
+	used := f.swap.pages
+	f.mu.Unlock()
+	page := uint64(hostarch.PageSize)
+	return maxSwapPages * page, uint64(maxSwapPages-used) * page
+}
+
 // SwapAccount tracks uncompressed pages charged to a memory cgroup. The
 // first three methods run under MemoryFile.mu and must not enter the VFS or
 // take cgroup hierarchy locks. SwapDelay runs on the faulting task instead.

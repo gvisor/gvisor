@@ -47,12 +47,15 @@ func Sysinfo(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	}
 
 	// Only a subset of the fields in sysinfo_t make sense to return.
+	swapTotal, swapFree := mf.SwapSpace()
 	si := linux.Sysinfo{
-		Procs:    uint16(t.Kernel().TaskSet().Root.NumTasks()),
-		Uptime:   uptime,
-		TotalRAM: totalSize,
-		FreeRAM:  memFree,
-		Unit:     1,
+		Procs:     uint16(t.Kernel().TaskSet().Root.NumTasks()),
+		Uptime:    uptime,
+		TotalRAM:  totalSize,
+		FreeRAM:   memFree,
+		TotalSwap: swapTotal,
+		FreeSwap:  swapFree,
+		Unit:      1,
 	}
 	_, err = si.CopyOut(t, addr)
 	return 0, nil, err
