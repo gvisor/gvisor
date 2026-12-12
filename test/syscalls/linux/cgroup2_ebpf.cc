@@ -1075,7 +1075,20 @@ TEST_F(BpfPinTest, PinRejectsTrailingSlash) {
               SyscallFailsWithErrno(EEXIST));
 }
 
+PosixErrorOr<bool> SupportsBpfMountOwnerOptions() {
+  if (IsRunningOnGvisor()) {
+    return true;
+  }
+  auto version_or_error = GetKernelVersion();
+  if (!version_or_error.ok()) {
+    return version_or_error.error();
+  }
+  const auto version = std::move(version_or_error).ValueOrDie();
+  return version.major > 6 || (version.major == 6 && version.minor >= 8);
+}
+
 TEST_F(BpfFsTest, MountRejectsUnrepresentableOwner) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(SupportsBpfMountOwnerOptions()));
   const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   EXPECT_THAT(Mount("none", dir.path(), "bpf", 0, "uid=4294967295", 0),
               PosixErrorIs(EINVAL));
@@ -1749,8 +1762,6 @@ TEST_F(BpfFsTest, MountOptionsAndSysFsMountpoint) {
       Mount("none", dir.path(), "bpf", 0, "uid=100,gid=200,mode=0750,unknown=1",
             0));
   const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
-  EXPECT_EQ(st.st_uid, 100);
-  EXPECT_EQ(st.st_gid, 200);
   EXPECT_EQ(st.st_mode & 07777, 01750);
   struct statfs stfs = {};
   ASSERT_THAT(statfs(dir.path().c_str(), &stfs), SyscallSucceeds());
@@ -1762,8 +1773,14 @@ TEST_F(BpfFsTest, MountOptionsAndSysFsMountpoint) {
                                     return e.mount_point == dir.path();
                                   });
   ASSERT_NE(entry, entries.end());
-  EXPECT_THAT(entry->super_opts,
-              ::testing::HasSubstr("uid=100,gid=200,mode=750"));
+  const auto opts = ParseMountOptions(entry->super_opts);
+  EXPECT_THAT(opts, ::testing::Contains(::testing::Pair("mode", "750")));
+  if (ASSERT_NO_ERRNO_AND_VALUE(SupportsBpfMountOwnerOptions())) {
+    EXPECT_EQ(st.st_uid, 100);
+    EXPECT_EQ(st.st_gid, 200);
+    EXPECT_THAT(opts, ::testing::Contains(::testing::Pair("uid", "100")));
+    EXPECT_THAT(opts, ::testing::Contains(::testing::Pair("gid", "200")));
+  }
 
   if (IsRunningOnGvisor()) {
     const struct stat sys_bpf = ASSERT_NO_ERRNO_AND_VALUE(Stat("/sys/fs/bpf"));
