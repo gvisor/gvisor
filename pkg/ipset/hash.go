@@ -103,7 +103,6 @@ type store struct {
 	live    int
 	// listings counts the cursors that read the entries.
 	listings int `state:"nosave"`
-	preserve int `state:"nosave"`
 	prefix   [2]prefixSet
 	// purgeAt is the entry count at which the next add looks for expired
 	// elements.
@@ -182,11 +181,11 @@ func (st *store) track(s *Set, k *hashKey, add bool) {
 
 // compact removes the dead slots when they take most of the entries.
 func (st *store) compact() {
-	if st.listings > 0 || len(st.entries) < 64 || st.live*2+st.preserve > len(st.entries) {
+	if st.listings > 0 || len(st.entries) < 64 || st.live*2 > len(st.entries) {
 		return
 	}
-	kept := st.entries[:st.preserve]
-	for _, e := range st.entries[st.preserve:] {
+	kept := st.entries[:0]
+	for _, e := range st.entries {
 		if e.live {
 			st.index[e.key] = len(kept)
 			kept = append(kept, e)
@@ -399,16 +398,6 @@ func (st *store) update(s *Set, adt Adt, k hashKey, nomatch bool, x *ext, flags 
 	return -errnoEINVAL
 }
 
-// +checklocks:s.mu
-func (s *Set) updateHash(adt Adt, k hashKey, nomatch bool, x *ext, flags uint32, now time.Duration) int {
-	live := s.store.live
-	ret := s.store.update(s, adt, k, nomatch, x, flags, now)
-	if ret == 0 || s.store.live != live {
-		s.generation++
-	}
-	return ret
-}
-
 // component is one address of an element together with its prefix length.
 type component struct {
 	addr Addr
@@ -522,59 +511,6 @@ func (s *Set) newDimension(adt Adt, ip, ipTo Addr, hasTo bool, cidr uint8, hasCI
 
 const rangeChunk = 1 << 14
 
-func (s *Set) stageRange() (store, uint64, bool) {
-	s.mu.Lock()
-	slots := len(s.store.entries)
-	generation := s.generation
-	st := store{
-		live:     s.store.live,
-		purgeAt:  s.store.purgeAt,
-		prefix:   s.store.prefix,
-	}
-	if s.store.listings != 0 {
-		st.preserve = slots
-	}
-	for i := range st.prefix {
-		st.prefix[i].list = slices.Clone(st.prefix[i].list)
-	}
-	s.mu.Unlock()
-
-	st.entries = make([]entry, slots)
-	st.index = make(map[hashKey]int, st.live)
-	for start := 0; start < slots; start += rangeChunk {
-		end := min(start+rangeChunk, slots)
-		s.mu.Lock()
-		if s.generation != generation || len(s.store.entries) != slots {
-			s.mu.Unlock()
-			return store{}, 0, false
-		}
-		copy(st.entries[start:end], s.store.entries[start:end])
-		s.mu.Unlock()
-		for i := start; i < end; i++ {
-			if st.entries[i].live {
-				st.index[st.entries[i].key] = i
-			}
-		}
-	}
-	return st, generation, true
-}
-
-func (s *Set) publishRange(st *store, generation uint64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.generation != generation || (s.store.listings != 0 && len(s.store.entries) != st.preserve) {
-		return false
-	}
-	st.listings = s.store.listings
-	st.preserve = 0
-	if st.listings == 0 && st.live == 0 {
-		st.entries = nil
-	}
-	s.store = *st
-	s.generation++
-	return true
-}
-
 // hashUadt is the uadt function of the hash types: it runs the operation on
 // the element that a request names.
 func (s *Set) hashUadt(adt Adt, e *Element, flags uint32) int {
@@ -659,51 +595,33 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32) int {
 		defer s.mu.Unlock()
 		return s.testResult(s.hashTest(makeKey(first.one, second.one, port), &x, nil, flags, now), nomatch)
 	}
-	apply := func(st *store) int {
-		now := s.now()
-		remaining := rangeChunk
-		update := func(k hashKey) int {
-			if remaining == 0 {
-				s.updateMu.Unlock()
-				now = s.now()
-				s.updateMu.Lock()
-				remaining = rangeChunk
-			}
-			remaining--
-			if st != &s.store {
-				return st.update(s, adt, k, nomatch, &x, flags, now)
-			}
-			s.mu.Lock()
-			ret := s.updateHash(adt, k, nomatch, &x, flags, now)
-			s.mu.Unlock()
-			return ret
-		}
-		aDim := first
-		for a, ok := aDim.next(); ok; a, ok = aDim.next() {
-			for p := uint32(port); p <= uint32(portTo); p++ {
-				bDim := second
-				for b, ok := bDim.next(); ok; b, ok = bDim.next() {
-					r := update(makeKey(a, b, uint16(p)))
-					if r != 0 && !(r == -ErrExist && flags&FlagExist != 0) {
-						return r
-					}
+	s.updateMu.Lock()
+	now := s.now()
+	remaining := rangeChunk
+	for a, ok := first.next(); ok; a, ok = first.next() {
+		for p := uint32(port); p <= uint32(portTo); p++ {
+			bDim := second
+			for b, ok := bDim.next(); ok; b, ok = bDim.next() {
+				if remaining == 0 {
+					s.updateMu.Unlock()
+					now = s.now()
+					s.updateMu.Lock()
+					remaining = rangeChunk
+				}
+				remaining--
+				k := makeKey(a, b, uint16(p))
+				s.mu.Lock()
+				ret = s.store.update(s, adt, k, nomatch, &x, flags, now)
+				s.mu.Unlock()
+				if ret != 0 && !(ret == -ErrExist && flags&FlagExist != 0) {
+					s.updateMu.Unlock()
+					return ret
 				}
 			}
 		}
-		return 0
 	}
-	s.updateMu.Lock()
-	if first.from != first.to || second.from != second.to || port != portTo {
-		if staged, generation, ok := s.stageRange(); ok {
-			if ret := apply(&staged); ret != 0 || s.publishRange(&staged, generation) {
-				s.updateMu.Unlock()
-				return ret
-			}
-		}
-	}
-	ret = apply(&s.store)
 	s.updateMu.Unlock()
-	return ret
+	return 0
 }
 
 // testResult converts the result of a lookup for a TEST command to the code
@@ -786,7 +704,7 @@ func (s *Set) hashKadt(adt Adt, pkt *Packet, o *KOpt) int {
 	if adt == AdtTest {
 		return s.hashTest(k, &x, o, o.CmdFlags, now)
 	}
-	return s.updateHash(adt, k, false, &x, o.CmdFlags, now)
+	return s.store.update(s, adt, k, false, &x, o.CmdFlags, now)
 }
 
 // hashElement builds the listed form of a stored element.
