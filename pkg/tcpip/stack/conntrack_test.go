@@ -17,6 +17,7 @@ package stack
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
@@ -166,6 +167,77 @@ func TestConntrackRelatedICMPDoesNotRefreshUDP(t *testing.T) {
 	}
 }
 
+func TestConntrackUDPStreamTimeout(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	pkt := v6PacketBuffer()
+	defer pkt.DecRef()
+	tuple := ct.getConnAndUpdate(pkt, true)
+	if tuple == nil || !tuple.conn.finalize() {
+		t.Fatal("failed to confirm UDP flow")
+	}
+	key := tupleOfID(tuple.tupleID)
+	check := func(timeout time.Duration, status uint32) {
+		t.Helper()
+		entry, ok := ct.Lookup(key)
+		if !ok || entry.Timeout != timeout || entry.Status&(conntrackStatusSeenReply|conntrackStatusAssured) != status {
+			t.Fatalf("live = %t, timeout = %v, status = %#x, want %v and reply/assured bits %#x", ok, entry.Timeout, entry.Status, timeout, status)
+		}
+	}
+	check(30*time.Second, 0)
+	reply := v6PacketBuffer()
+	defer reply.DecRef()
+	ip := header.IPv6(reply.NetworkHeader().Slice())
+	ip.SetSourceAddress(key.Dst)
+	ip.SetDestinationAddress(key.Src)
+	udp := header.UDP(reply.TransportHeader().Slice())
+	udp.SetSourcePort(key.DstPort)
+	udp.SetDestinationPort(key.SrcPort)
+	ct.getConnAndUpdate(reply, true)
+	check(30*time.Second, conntrackStatusSeenReply)
+	clock.Advance(2 * time.Second)
+	ct.getConnAndUpdate(pkt, true)
+	check(30*time.Second, conntrackStatusSeenReply)
+	clock.Advance(time.Second)
+	ct.getConnAndUpdate(pkt, true)
+	check(120*time.Second, conntrackStatusSeenReply|conntrackStatusAssured)
+	clock.Advance(121 * time.Second)
+	if _, live := ct.Lookup(key); live {
+		t.Error("UDP stream outlived its timeout")
+	}
+}
+
+func TestConntrackEchoTimeout(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	pkt := NewPacketBuffer(PacketBufferOptions{ReserveHeaderBytes: header.IPv6MinimumSize + header.ICMPv6MinimumSize})
+	defer pkt.DecRef()
+	pkt.NetworkProtocolNumber, pkt.TransportProtocolNumber = header.IPv6ProtocolNumber, header.ICMPv6ProtocolNumber
+	echo := header.ICMPv6(pkt.TransportHeader().Push(header.ICMPv6MinimumSize))
+	echo.SetType(header.ICMPv6EchoRequest)
+	echo.SetIdent(1)
+	header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize)).Encode(&header.IPv6Fields{
+		SrcAddr:           srcAddr,
+		DstAddr:           dstAddr,
+		TransportProtocol: header.ICMPv6ProtocolNumber,
+		PayloadLength:     header.ICMPv6MinimumSize,
+	})
+	tuple := ct.getConnAndUpdate(pkt, true)
+	if tuple == nil || !tuple.conn.finalize() {
+		t.Fatal("failed to confirm echo flow")
+	}
+	key := tupleOfID(tuple.tupleID)
+	if entry, ok := ct.Lookup(key); !ok || entry.Timeout != 30*time.Second {
+		t.Fatalf("echo timeout = %v, live = %t, want 30s and live", entry.Timeout, ok)
+	}
+	clock.Advance(31 * time.Second)
+	if _, live := ct.Lookup(key); live {
+		t.Error("echo flow outlived its timeout")
+	}
+}
+
 func TestReap(t *testing.T) {
 	// Initialize conntrack.
 	clock := faketime.NewManualClock()
@@ -213,6 +285,7 @@ func TestReap(t *testing.T) {
 	clock.Advance(unestablishedTimeout / 2)
 	ct.reapEverything()
 	ct.checkNumTuples(t, 0)
+
 
 }
 
