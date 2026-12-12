@@ -88,6 +88,14 @@ func makeInterfaceInfo(ni *stack.NICInfo) inet.Interface {
 		MTU:        ni.MTU,
 		Master:     uint32(ni.Primary),
 		Kind:       ni.Kind,
+		Stats: &inet.LinkStats{
+			0: ni.RxPackets,
+			1: ni.TxPackets,
+			2: ni.RxBytes,
+			3: ni.TxBytes,
+			6: ni.RxDropped,
+			7: ni.TxDropped,
+		},
 	}
 }
 
@@ -161,16 +169,7 @@ func (s *Stack) Interfaces() map[int32]inet.Interface {
 	nics := s.Stack.NICInfo()
 	is := make(map[int32]inet.Interface, len(nics))
 	for id, ni := range nics {
-		iface := makeInterfaceInfo(&ni)
-		iface.Stats = &inet.LinkStats{
-			0: ni.RxPackets,
-			1: ni.TxPackets,
-			2: ni.RxBytes,
-			3: ni.TxBytes,
-			6: ni.RxDropped,
-			7: ni.TxDropped,
-		}
-		is[int32(id)] = iface
+		is[int32(id)] = makeInterfaceInfo(&ni)
 	}
 	return is
 }

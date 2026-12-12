@@ -20,14 +20,18 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/route"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -87,6 +91,67 @@ func TestLinkDumpLargerThanReceiveQueue(t *testing.T) {
 				t.Fatalf("link %d: invalid statistics %x", info.Index, stats)
 			}
 			received++
+		}
+	}
+}
+
+func TestLinkNotificationsCarryTrafficCounters(t *testing.T) {
+	ctx := context.Background()
+	ns := netstack.NewStack(stack.New(stack.Options{}), 1)
+	defer ns.Stack.Destroy()
+	if err := ns.Stack.CreateNICWithOptions(1, channel.New(2, 1500, ""), stack.NICOptions{Name: "eth0"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	s, _ := netlink.NewDumpTestSocket(t, &route.Protocol{}, ns)
+	group := binary.NativeEndian.AppendUint32(nil, linux.RTNLGRP_LINK)
+	if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_ADD_MEMBERSHIP, group); err != nil {
+		t.Fatalf("join RTNLGRP_LINK: %v", err)
+	}
+	if err := ns.Stack.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 64))); err != nil {
+		t.Fatalf("first WriteRawPacket: %v", err)
+	}
+	change := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.RTM_SETLINK})
+	change.Put(&linux.InterfaceInfoMessage{Index: 1})
+	change.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(1400))
+	if err := ns.SetInterface(ctx, change); err != nil {
+		t.Fatalf("change MTU: %v", err)
+	}
+	if err := ns.Stack.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 96))); err != nil {
+		t.Fatalf("second WriteRawPacket: %v", err)
+	}
+	if err := ns.RemoveInterface(ctx, 1); err != nil {
+		t.Fatalf("RemoveInterface: %v", err)
+	}
+	for _, want := range []struct {
+		typ     uint16
+		packets uint64
+		bytes   uint64
+	}{{linux.RTM_NEWLINK, 1, 64}, {linux.RTM_DELLINK, 2, 160}} {
+		var buf [1024]byte
+		n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil {
+			t.Fatalf("read notification %d: %v", want.typ, err)
+		}
+		m, rest, ok := nlmsg.ParseMessage(buf[:n])
+		if !ok || len(rest) != 0 || m.Header().Type != want.typ {
+			t.Fatalf("received %x, want notification %d", buf[:n], want.typ)
+		}
+		var info linux.InterfaceInfoMessage
+		view, ok := m.GetData(&info)
+		if !ok || info.Index != 1 {
+			t.Fatalf("notification %d: invalid link header %+v", want.typ, info)
+		}
+		attrs, ok := view.Parse()
+		if !ok {
+			t.Fatalf("notification %d: invalid attributes", want.typ)
+		}
+		stats := attrs[linux.IFLA_STATS64]
+		if len(stats) < 32 || binary.NativeEndian.Uint64(stats[8:]) != want.packets || binary.NativeEndian.Uint64(stats[24:]) != want.bytes {
+			t.Errorf("notification %d: IFLA_STATS64 = %x, want TX %d packets/%d bytes", want.typ, stats, want.packets, want.bytes)
+		}
+		legacy := attrs[linux.IFLA_STATS]
+		if len(legacy) < 16 || binary.NativeEndian.Uint32(legacy[4:]) != uint32(want.packets) || binary.NativeEndian.Uint32(legacy[12:]) != uint32(want.bytes) {
+			t.Errorf("notification %d: IFLA_STATS = %x, want TX %d packets/%d bytes", want.typ, legacy, want.packets, want.bytes)
 		}
 	}
 }
