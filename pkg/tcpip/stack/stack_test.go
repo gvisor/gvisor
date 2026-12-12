@@ -67,6 +67,61 @@ func TestClockResolution(t *testing.T) {
 	}
 }
 
+type singlePacketQDisc struct {
+	queued *stack.PacketBuffer
+}
+
+// WritePacket enqueues one packet until the queue is full.
+func (q *singlePacketQDisc) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
+	if q.queued != nil {
+		return &tcpip.ErrNoBufferSpace{}
+	}
+	q.queued = pkt.IncRef()
+	return nil
+}
+
+// Close releases the queued packet.
+func (q *singlePacketQDisc) Close() {
+	if q.queued != nil {
+		q.queued.DecRef()
+		q.queued = nil
+	}
+}
+
+func TestQDiscRejectionIsNotADeviceDrop(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	if err := s.CreateNICWithOptions(1, channel.New(1, 1500, ""), stack.NICOptions{QDisc: &singlePacketQDisc{}}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	if err := s.CreateNIC(2, channel.New(0, 1500, "")); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	write := func(id tcpip.NICID) tcpip.Error {
+		return s.WriteRawPacket(id, 0, buffer.MakeWithData(make([]byte, 64)))
+	}
+	if err := write(1); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	err := write(1)
+	if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok {
+		t.Fatalf("full qdisc: %v, want ErrNoBufferSpace", err)
+	}
+	if err := write(2); err != nil {
+		t.Fatalf("full link: %v", err)
+	}
+	info := s.NICInfo()
+	if got := info[1]; got.TxDropped != 0 || got.TxPackets != 0 || got.TxBytes != 0 {
+		t.Errorf("qdisc rejection = %d device drops/%d packets/%d bytes, want 0/0/0", got.TxDropped, got.TxPackets, got.TxBytes)
+	}
+	if got := info[2].TxDropped; got != 1 {
+		t.Errorf("full link TX drops = %d, want 1", got)
+	}
+	if got := s.Stats().NICs.TxPacketsDroppedNoBufferSpace.Value(); got != 2 {
+		t.Errorf("no-buffer-space drops = %d, want 2", got)
+	}
+}
+
 type packetTapLink struct {
 	*channel.Endpoint
 	dispatcher stack.NetworkDispatcher
