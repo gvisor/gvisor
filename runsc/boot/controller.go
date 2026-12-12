@@ -427,9 +427,17 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		timer:      timer,
 	}
 
+	cm.restorer.stateFile, cm.restorer.metadata, err = state.NewStatefileReader(stateFile, nil)
+	stateFile = nil
+	if err != nil {
+		return fmt.Errorf("creating statefile reader: %w", err)
+	}
+	timer.Reached("created statefile reader")
+
 	// Create the main MemoryFile.
 	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
 	if err != nil {
+		cm.restorer.stateFile.Close()
 		return fmt.Errorf("creating memory file: %v", err)
 	}
 	timer.Reached("created MemoryFile")
@@ -443,13 +451,6 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		pagesFile = nil
 		timer.Reached("created async MF loader")
 	}
-
-	cm.restorer.stateFile, cm.restorer.metadata, err = state.NewStatefileReader(stateFile /* transfers ownership on success */, nil)
-	if err != nil {
-		return fmt.Errorf("creating statefile reader: %w", err)
-	}
-	stateFile = nil
-	timer.Reached("created statefile reader")
 
 	cm.l.state = restoringUnstarted
 

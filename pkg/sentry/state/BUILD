@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -17,6 +17,7 @@ go_library(
     deps = [
         "//pkg/abi/linux",
         "//pkg/context",
+        "//pkg/hostarch",
         "//pkg/log",
         "//pkg/sentry/kernel",
         "//pkg/sentry/platform",
@@ -26,5 +27,16 @@ go_library(
         "//pkg/sentry/watchdog",
         "//pkg/state/statefile",
         "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "state_test",
+    size = "small",
+    srcs = ["state_test.go"],
+    embed = [":state"],
+    deps = [
+        "//pkg/hostarch",
+        "//pkg/state/statefile",
     ],
 )
