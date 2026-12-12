@@ -27,25 +27,50 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-func addUDPFlow(t *testing.T, ct *stack.ConnTrack) stack.ConntrackEntry {
+func addUDPFlow(t *testing.T, ct *stack.ConnTrack, family uint8) stack.ConntrackEntry {
 	t.Helper()
 	key := stack.ConntrackTuple{
-		NetProto:   header.IPv4ProtocolNumber,
 		TransProto: header.UDPProtocolNumber,
-		Src:        netip.MustParseAddr("192.0.2.1"),
-		Dst:        netip.MustParseAddr("192.0.2.2"),
 		SrcPort:    1234,
 		DstPort:    4321,
 	}
-	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize})
+	var ipSize int
+	switch family {
+	case linux.AF_INET:
+		ipSize = header.IPv4MinimumSize
+		key.NetProto = header.IPv4ProtocolNumber
+		key.Src = netip.MustParseAddr("192.0.2.1")
+		key.Dst = netip.MustParseAddr("192.0.2.2")
+	case linux.AF_INET6:
+		ipSize = header.IPv6MinimumSize
+		key.NetProto = header.IPv6ProtocolNumber
+		key.Src = netip.MustParseAddr("2001:db8::1")
+		key.Dst = netip.MustParseAddr("2001:db8::2")
+	default:
+		t.Fatalf("unsupported UDP address family %d", family)
+	}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: ipSize + header.UDPMinimumSize})
 	defer pkt.DecRef()
 	pkt.NetworkProtocolNumber, pkt.TransportProtocolNumber = key.NetProto, key.TransProto
 	header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize)).Encode(&header.UDPFields{
 		SrcPort: key.SrcPort, DstPort: key.DstPort, Length: header.UDPMinimumSize,
 	})
-	header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize)).Encode(&header.IPv4Fields{
-		SrcAddr: key.Src, DstAddr: key.Dst, Protocol: uint8(key.TransProto), TotalLength: uint16(pkt.Size()),
-	})
+	ip := pkt.NetworkHeader().Push(ipSize)
+	if family == linux.AF_INET {
+		header.IPv4(ip).Encode(&header.IPv4Fields{
+			SrcAddr:     key.Src,
+			DstAddr:     key.Dst,
+			Protocol:    uint8(key.TransProto),
+			TotalLength: uint16(pkt.Size()),
+		})
+	} else {
+		header.IPv6(ip).Encode(&header.IPv6Fields{
+			SrcAddr:           key.Src,
+			DstAddr:           key.Dst,
+			TransportProtocol: key.TransProto,
+			PayloadLength:     header.UDPMinimumSize,
+		})
+	}
 	ct.GetConnAndUpdatePkt(pkt, true)
 	if !pkt.FinalizeConnTrack() {
 		t.Fatal("failed to confirm UDP connection")
@@ -57,9 +82,9 @@ func addUDPFlow(t *testing.T, ct *stack.ConnTrack) stack.ConntrackEntry {
 	return entry
 }
 
-func conntrackDeleteMessage(flags uint16) *nlmsg.Message {
+func conntrackDeleteMessage(family uint8, flags uint16) *nlmsg.Message {
 	msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_CTNETLINK<<8 | ipctnlMsgCtDelete, Flags: flags})
-	msg.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET, Version: linux.NFNETLINK_V0})
+	msg.Put(&linux.NetFilterGenMsg{Family: family, Version: linux.NFNETLINK_V0})
 	return msg
 }
 
@@ -77,7 +102,7 @@ func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Destroy)
 	ct := st.IPTables().EnableConnTrack()
-	entry := addUDPFlow(t, ct)
+	entry := addUDPFlow(t, ct, linux.AF_INET)
 	key := entry.Original
 	for _, tc := range []struct {
 		name        string
@@ -88,7 +113,7 @@ func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
 		{"incomplete original with complete reply", udpTupleWithoutPorts(entry.Original), tupleAttrs(entry.Reply, true)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msg := conntrackDeleteMessage(linux.NLM_F_REQUEST)
+			msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
 			if tc.reply != nil {
 				msg.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, tc.reply)
 			}
@@ -103,13 +128,13 @@ func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
 			}
 		})
 	}
-	if err := processConntrack(context.Background(), nil, st, conntrackDeleteMessage(0), nil); err != nil {
+	if err := processConntrack(context.Background(), nil, st, conntrackDeleteMessage(linux.AF_INET, 0), nil); err != nil {
 		t.Fatalf("non-request delete: %v", err)
 	}
 	if _, ok := ct.Lookup(key); !ok {
 		t.Fatal("delete without NLM_F_REQUEST flushed the UDP connection")
 	}
-	if err := processConntrack(context.Background(), nil, st, conntrackDeleteMessage(linux.NLM_F_REQUEST), nil); err != nil {
+	if err := processConntrack(context.Background(), nil, st, conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST), nil); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
 	if _, ok := ct.Lookup(key); ok {
@@ -133,8 +158,8 @@ func TestConntrackDeletePrefersOriginal(t *testing.T) {
 			st := stack.New(stack.Options{})
 			t.Cleanup(st.Destroy)
 			ct := st.IPTables().EnableConnTrack()
-			entry := addUDPFlow(t, ct)
-			msg := conntrackDeleteMessage(linux.NLM_F_REQUEST)
+			entry := addUDPFlow(t, ct, linux.AF_INET)
+			msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
 			msg.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, tc.reply(entry.Reply))
 			msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(entry.Original, false))
 			if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
@@ -144,6 +169,62 @@ func TestConntrackDeletePrefersOriginal(t *testing.T) {
 				t.Error("delete preferring original left the UDP connection in the table")
 			}
 		})
+	}
+}
+
+func TestConntrackVersionZeroFlushIgnoresFamilyAndID(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family uint8
+		withID bool
+	}{
+		{"IPv4 header", linux.AF_INET, false},
+		{"non-IP header", linux.AF_UNIX, false},
+		{"ID only", linux.AF_UNSPEC, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stack.New(stack.Options{})
+			t.Cleanup(st.Destroy)
+			ct := st.IPTables().EnableConnTrack()
+			v4 := addUDPFlow(t, ct, linux.AF_INET)
+			v6 := addUDPFlow(t, ct, linux.AF_INET6)
+			msg := conntrackDeleteMessage(tc.family, linux.NLM_F_REQUEST)
+			if tc.withID {
+				msg.PutAttr(ctaID, nlmsg.PutU32(v4.ID))
+			}
+			if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			if _, ok := ct.Lookup(v4.Original); ok {
+				t.Error("flush left the IPv4 flow in the table")
+			}
+			if _, ok := ct.Lookup(v6.Original); ok {
+				t.Error("flush left the IPv6 flow in the table")
+			}
+		})
+	}
+}
+
+func TestConntrackVersionZeroFlushPreservesMarkFilter(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	v4 := addUDPFlow(t, ct, linux.AF_INET)
+	v6 := addUDPFlow(t, ct, linux.AF_INET6)
+	if !v6.SetMark(1, ^uint32(0)) {
+		t.Fatal("failed to mark the IPv6 flow")
+	}
+	msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
+	msg.PutAttr(ctaID, nlmsg.PutU32(v4.ID))
+	msg.PutAttr(ctaMark, nlmsg.PutU32(1))
+	if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
+		t.Fatalf("flush by mark: %v", err)
+	}
+	if _, ok := ct.Lookup(v4.Original); !ok {
+		t.Error("flush deleted the unmarked IPv4 flow")
+	}
+	if _, ok := ct.Lookup(v6.Original); ok {
+		t.Error("flush left the marked IPv6 flow in the table")
 	}
 }
 
