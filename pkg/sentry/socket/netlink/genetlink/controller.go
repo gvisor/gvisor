@@ -16,6 +16,7 @@ package genetlink
 
 import (
 	"bytes"
+	"encoding/binary"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -87,25 +88,38 @@ func ParseAttrs(view nlmsg.AttrsView) (map[uint16]nlmsg.BytesView, bool) {
 // ctrlGetFamily answers CTRL_CMD_GETFAMILY for one family, selected by its
 // ID or its name. From net/netlink/genetlink.c:ctrl_getfamily.
 func ctrlGetFamily(_ context.Context, req *Request, reply *Reply) *syserr.Error {
-	attrs, ok := req.ParseAttrs()
-	if !ok {
-		return syserr.ErrInvalidArgument
-	}
-	var f *Family
-	if v, ok := attrs[ctrlAttrFamilyID]; ok {
-		id, ok := v.Uint16()
+	var id, name []byte
+	for view := req.Attrs; !view.Empty(); {
+		hdr, value, rest, ok := view.ParseFirst()
 		if !ok {
-			return syserr.ErrInvalidArgument
+			break
 		}
-		f = lookupID(id)
+		view = rest
+		switch hdr.Type & linux.NLA_TYPE_MASK {
+		case ctrlAttrFamilyID:
+			if len(value) < 2 {
+				return syserr.ErrRange
+			}
+			id = value
+		case ctrlAttrFamilyName:
+			end := bytes.IndexByte(value[:min(len(value), maxNameLen)], 0)
+			if end < 0 {
+				return syserr.ErrInvalidArgument
+			}
+			if len(value) > maxNameLen || (len(value) == maxNameLen && value[maxNameLen-1] != 0) {
+				return syserr.ErrRange
+			}
+			name = value[:end]
+		}
 	}
-	if v, ok := attrs[ctrlAttrFamilyName]; ok {
-		end := bytes.IndexByte(v, 0)
-		if end < 0 || len(v) > maxNameLen || (len(v) == maxNameLen && v[maxNameLen-1] != 0) {
-			return syserr.ErrInvalidArgument
-		}
-		f = lookupName(string(v[:end]))
-	} else if _, hasID := attrs[ctrlAttrFamilyID]; !hasID {
+
+	var f *Family
+	switch {
+	case name != nil:
+		f = lookupName(string(name))
+	case id != nil:
+		f = lookupID(binary.NativeEndian.Uint16(id))
+	default:
 		return syserr.ErrInvalidArgument
 	}
 	if f == nil {
