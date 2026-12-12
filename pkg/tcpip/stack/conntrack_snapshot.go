@@ -165,7 +165,7 @@ func (e ConntrackEntry) TakeCounters() [2]ConntrackCounters {
 	return counters
 }
 
-// SetMark updates the selected bits of a live connection's mark.
+// SetMark clears the masked bits, then XORs the supplied mark into the result.
 func (e ConntrackEntry) SetMark(mark, mask uint32) bool {
 	cn := e.conn
 	cn.stateMu.Lock()
@@ -173,7 +173,7 @@ func (e ConntrackEntry) SetMark(mark, mask uint32) bool {
 	if cn.dying || cn.remainingLocked(cn.ct.clock.NowMonotonic()) < 0 {
 		return false
 	}
-	cn.mark = cn.mark&^mask | mark&mask
+	cn.mark = cn.mark&^mask ^ mark
 	return true
 }
 
