@@ -22,10 +22,12 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -1118,16 +1120,23 @@ func (apfs *AsyncPagesFileSave) main() {
 // Restore normally reads straight into the final buffer. For unusually
 // large records, grow with the input rather than trust the declared size.
 const maxRestoreMetadataPrealloc = 64 << 20
-const maxInspectionMetadataSize = 64 << 20
 
-func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto, preallocLimit, maxLength uint64) error {
+func memoryFileMetadataLength(r io.Reader, maxLength uint64) (uint64, error) {
 	var lengthBuf [8]byte
 	if _, err := io.ReadFull(r, lengthBuf[:]); err != nil {
-		return fmt.Errorf("failed to read metadata length: %w", err)
+		return 0, fmt.Errorf("failed to read metadata length: %w", err)
 	}
 	length := binary.LittleEndian.Uint64(lengthBuf[:])
 	if length > maxLength {
-		return fmt.Errorf("invalid MemoryFile metadata length %d", length)
+		return 0, fmt.Errorf("invalid MemoryFile metadata length %d", length)
+	}
+	return length, nil
+}
+
+func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto, preallocLimit, maxLength uint64) error {
+	length, err := memoryFileMetadataLength(r, maxLength)
+	if err != nil {
+		return err
 	}
 	var data []byte
 	if length <= preallocLimit {
@@ -1137,7 +1146,6 @@ func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto, 
 		}
 	} else {
 		metadata := io.LimitedReader{R: r, N: int64(length)}
-		var err error
 		data, err = io.ReadAll(&metadata)
 		if metadata.N != 0 {
 			if err == nil {
@@ -1148,6 +1156,62 @@ func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto, 
 	}
 	if err := proto.Unmarshal(data, pb); err != nil {
 		return fmt.Errorf("failed to unmarshal metadata: %w", err)
+	}
+	if pb.Version != 1 {
+		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
+	}
+	return nil
+}
+
+type inlineMetadataReader struct {
+	io.LimitedReader
+	scratch [1]byte
+}
+
+func (r *inlineMetadataReader) ReadByte() (byte, error) {
+	_, err := io.ReadFull(&r.LimitedReader, r.scratch[:])
+	return r.scratch[0], err
+}
+
+func inspectMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto) error {
+	length, err := memoryFileMetadataLength(r, math.MaxInt64)
+	if err != nil {
+		return err
+	}
+	mr := inlineMetadataReader{LimitedReader: io.LimitedReader{R: r, N: int64(length)}}
+	fields := pb.ProtoReflect().Descriptor().Fields()
+	var field []byte
+	opts := proto.UnmarshalOptions{Merge: true}
+	for mr.N > 0 {
+		tag, err := binary.ReadUvarint(&mr)
+		if err != nil {
+			return fmt.Errorf("failed to read metadata tag: %w", err)
+		}
+		num, typ := protowire.DecodeTag(tag)
+		fd := fields.ByNumber(num)
+		if fd == nil || (fd.Message() == nil && typ != protowire.VarintType) || (fd.Message() != nil && typ != protowire.BytesType) {
+			return fmt.Errorf("invalid MemoryFile metadata tag %d", tag)
+		}
+		v, err := binary.ReadUvarint(&mr)
+		if err != nil {
+			return fmt.Errorf("failed to read metadata field %d: %w", num, err)
+		}
+		field = protowire.AppendVarint(field[:0], tag)
+		field = protowire.AppendVarint(field, v)
+		if typ == protowire.BytesType {
+			maxSize := uint64(fd.Message().Fields().Len() * (protowire.SizeTag(protowire.MaxValidNumber) + binary.MaxVarintLen64))
+			if v > maxSize || v > uint64(mr.N) {
+				return fmt.Errorf("invalid MemoryFile %s length %d", fd.Name(), v)
+			}
+			start := len(field)
+			field = slices.Grow(field, int(v))[:start+int(v)]
+			if _, err := io.ReadFull(&mr, field[start:]); err != nil {
+				return fmt.Errorf("failed to read metadata field %d: %w", num, err)
+			}
+		}
+		if err := opts.Unmarshal(field, pb); err != nil {
+			return fmt.Errorf("failed to unmarshal metadata: %w", err)
+		}
 	}
 	if pb.Version != 1 {
 		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
@@ -1190,7 +1254,7 @@ func validateMemoryFileRanges[R interface {
 // which ends at math.MaxUint64.
 func SkipInlineMemoryFile(r io.Reader) error {
 	var pb pgallocpb.MemoryFileMetadataProto
-	if err := readMemoryFileMetadata(r, &pb, 0, maxInspectionMetadataSize); err != nil {
+	if err := inspectMemoryFileMetadata(r, &pb); err != nil {
 		return err
 	}
 	if len(pb.Chunks) > maxChunks {

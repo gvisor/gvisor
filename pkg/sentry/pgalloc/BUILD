@@ -216,6 +216,7 @@ go_library(
         "//pkg/syncevent",
         "//pkg/timing",
         "//pkg/usermem",
+        "@org_golang_google_protobuf//encoding/protowire:go_default_library",
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
