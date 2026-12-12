@@ -412,8 +412,7 @@ type dimension struct {
 	to     uint32
 	ranged bool
 	blocks bool
-	start  uint32
-	mask   uint32
+	step   uint32
 	done   bool
 }
 
@@ -437,23 +436,12 @@ func (d *dimension) next() (component, bool) {
 		}
 		return out, true
 	}
-	out := component{addr: addr4(d.from & d.mask)}
-	step := d.mask & -d.mask
-	d.from |= step - 1
-	for d.from < d.to {
-		d.from++
-		wildcards := d.from &^ d.mask
-		if wildcards == 0 {
-			return out, true
-		}
-		bit := wildcards & -wildcards
-		previousAlias := (d.from - bit) | ((bit - 1) &^ d.mask)
-		if previousAlias < d.start {
-			return out, true
-		}
-		d.from |= bit - 1
+	out := component{addr: addr4(d.from)}
+	if d.to-d.from < d.step {
+		d.done = true
+	} else {
+		d.from += d.step
 	}
-	d.done = true
 	return out, true
 }
 
@@ -485,19 +473,28 @@ func (s *Set) newDimension(adt Adt, ip, ipTo Addr, hasTo bool, cidr uint8, hasCI
 		}
 		return dimension{from: from, to: to, ranged: true, blocks: true}, 0
 	}
-	if adt == AdtTest || (!hasTo && !hasCIDR) {
-		return dimension{one: component{addr: ip}}, 0
+	if s.family == FamilyIPv6 && adt != AdtTest && (hasTo || (hasCIDR && cidr != host)) {
+		return dimension{}, -ErrHashRangeUnsupported
 	}
-	if s.family == FamilyIPv6 {
-		if hasTo || cidr != host {
-			return dimension{}, -ErrHashRangeUnsupported
+	if s.spec.netmask || s.spec.bitmask {
+		ip = ip.and(s.bitmask)
+		if ip == (Addr{}) {
+			if s.spec.hasPort {
+				return dimension{}, -errnoEINVAL
+			}
+			return dimension{}, -ErrHashElem
 		}
+	}
+	if adt == AdtTest || s.family == FamilyIPv6 || (!hasTo && !hasCIDR) {
 		return dimension{one: component{addr: ip}}, 0
 	}
 	from := ip.ip4()
 	to := from
 	if hasTo {
 		to = ipTo.ip4()
+		if to == 0 && !s.spec.hasPort {
+			return dimension{}, -ErrHashElem
+		}
 		if from > to {
 			from, to = to, from
 		}
@@ -506,7 +503,11 @@ func (s *Set) newDimension(adt Adt, ip, ipTo Addr, hasTo bool, cidr uint8, hasCI
 		from &= mask
 		to = from | ^mask
 	}
-	return dimension{start: from, from: from, to: to, ranged: true, mask: s.bitmask.ip4()}, 0
+	step := uint32(1)
+	if !s.spec.hasPort {
+		step <<= 32 - s.netmask
+	}
+	return dimension{from: from, to: to, ranged: true, step: step}, 0
 }
 
 const rangeChunk = 1 << 14
@@ -557,15 +558,6 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32) int {
 	first, ret := s.newDimension(adt, e.IP, e.IPTo, e.has(HasIPTo), e.CIDR, e.has(HasCIDR), spec.ipNet)
 	if ret != 0 {
 		return ret
-	}
-	if !first.ranged && !spec.ipNet && (spec.netmask || spec.bitmask) {
-		first.one.addr = first.one.addr.and(s.bitmask)
-		if !e.has(HasIPTo|HasCIDR) && first.one.addr == (Addr{}) {
-			if spec.hasPort {
-				return -errnoEINVAL
-			}
-			return -ErrHashElem
-		}
 	}
 	second := dimension{}
 	if spec.hasIP2 {
