@@ -163,17 +163,67 @@ func (s *memorySwapLimit) Generate(_ context.Context, buf *bytes.Buffer) error {
 	return nil
 }
 
+func parseSwapLimit(text string) (int64, error) {
+	text, _, _ = strings.Cut(text, "\x00")
+	text = strings.Trim(text, " \t\n\r\v\f")
+	if text == "max" {
+		return math.MaxInt64, nil
+	}
+	base := uint64(10)
+	switch {
+	case strings.HasPrefix(text, "0x"), strings.HasPrefix(text, "0X"):
+		base = 16
+		text = text[2:]
+	case strings.HasPrefix(text, "0"):
+		base = 8
+	}
+	var value uint64
+	i := 0
+	for i < len(text) {
+		c := text[i]
+		var digit uint64
+		switch {
+		case c >= '0' && c <= '9':
+			digit = uint64(c - '0')
+		case c|0x20 >= 'a' && c|0x20 <= 'f':
+			digit = uint64(c|0x20-'a') + 10
+		default:
+			digit = base
+		}
+		if digit >= base {
+			break
+		}
+		value = value*base + digit
+		i++
+	}
+	if base == 16 && i == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if i < len(text) {
+		suffix := strings.IndexByte("kmgtpe", text[i]|0x20)
+		if i+1 != len(text) || suffix < 0 {
+			return 0, linuxerr.EINVAL
+		}
+		value <<= 10 * (suffix + 1)
+	}
+	page := uint64(hostarch.PageSize)
+	if value/page >= math.MaxInt64/page {
+		return math.MaxInt64, nil
+	}
+	return int64(value / page * page), nil
+}
+
 func (s *memorySwapLimit) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, _ int64) (int64, error) {
-	if src.NumBytes() > 1024 {
+	if src.NumBytes() > int64(hostarch.PageSize) {
 		return 0, linuxerr.EINVAL
 	}
 	buf := make([]byte, src.NumBytes())
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
 	}
-	v, err := parseMemoryLimit(strings.TrimSpace(string(buf)))
+	v, err := parseSwapLimit(string(buf))
 	if err != nil {
-		return 0, linuxerr.EINVAL
+		return 0, err
 	}
 	s.limit.Store(v)
 	return src.NumBytes(), nil
