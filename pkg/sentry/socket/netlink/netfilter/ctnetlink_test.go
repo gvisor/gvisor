@@ -244,6 +244,132 @@ func TestConntrackVersionZeroFlushIgnoresFamilyAndID(t *testing.T) {
 	}
 }
 
+const ctaFilterWire = 25
+
+func TestConntrackFlushFamilySelection(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		version  uint8
+		filtered bool
+	}{
+		{"empty filter", linux.NFNETLINK_V0, true},
+		{"nonzero version", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stack.New(stack.Options{})
+			t.Cleanup(st.Destroy)
+			ct := st.IPTables().EnableConnTrack()
+			v4 := addUDPFlow(t, ct, linux.AF_INET)
+			v6 := addUDPFlow(t, ct, linux.AF_INET6)
+			msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_CTNETLINK<<8 | ipctnlMsgCtDelete, Flags: linux.NLM_F_REQUEST})
+			msg.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET, Version: tc.version})
+			if tc.filtered {
+				msg.PutNestedAttr(ctaFilterWire|linux.NLA_F_NESTED, nil)
+			}
+			msg.PutAttr(ctaID, nlmsg.PutU32(v6.ID))
+			if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			if _, ok := ct.Lookup(v4.Original); ok {
+				t.Error("flush left the IPv4 flow in the table")
+			}
+			if _, ok := ct.Lookup(v6.Original); !ok {
+				t.Error("IPv4 flush deleted the IPv6 flow")
+			}
+		})
+	}
+}
+
+func TestConntrackFilteredFlushTupleFlags(t *testing.T) {
+	const (
+		srcIP   = 1 << 0
+		proto   = 1 << 3
+		dstPort = 1 << 5
+	)
+	for _, tc := range []struct {
+		name                  string
+		origFlags, replyFlags uint32
+		matchSrc, matchPort   bool
+		wantDeleted           bool
+	}{
+		{"source only", srcIP, 0, true, false, true},
+		{"wrong source", srcIP, 0, false, true, false},
+		{"reply port only", 0, proto | dstPort, false, true, true},
+		{"wrong reply port", 0, proto | dstPort, true, false, false},
+		{"both directions", srcIP, proto | dstPort, true, true, true},
+		{"only original matches", srcIP, proto | dstPort, true, false, false},
+		{"unselected tuples", 0, 0, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stack.New(stack.Options{})
+			t.Cleanup(st.Destroy)
+			ct := st.IPTables().EnableConnTrack()
+			entry := addUDPFlow(t, ct, linux.AF_INET)
+			src := entry.Original.Src
+			if !tc.matchSrc {
+				src = entry.Original.Dst
+			}
+			var ip, orig, filter nlmsg.NestedAttr
+			ip.PutAttr(ctaIPv4Src, primitive.AsByteSlice(src.AsSlice()))
+			orig.PutAttr(ctaTupleIP|linux.NLA_F_NESTED, primitive.AsByteSlice(ip))
+			reply := entry.Reply
+			reply.SrcPort++
+			if !tc.matchPort {
+				reply.DstPort++
+			}
+			filter.PutAttr(1, primitive.AllocateUint32(tc.origFlags))
+			filter.PutAttr(2, primitive.AllocateUint32(tc.replyFlags))
+			msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
+			msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, orig)
+			msg.PutNestedAttr(ctaFilterWire|linux.NLA_F_NESTED, filter)
+			msg.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, tupleAttrs(reply, true))
+			if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
+				t.Fatalf("filtered flush: %v", err)
+			}
+			_, live := ct.Lookup(entry.Original)
+			if deleted := !live; deleted != tc.wantDeleted {
+				t.Errorf("flow deleted = %t, want %t", deleted, tc.wantDeleted)
+			}
+		})
+	}
+}
+
+func TestConntrackFilteredFlushValidation(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	entry := addUDPFlow(t, ct, linux.AF_INET)
+	for _, tc := range []struct {
+		name   string
+		family uint8
+		attr   uint16
+		flags  uint32
+		want   *syserr.Error
+	}{
+		{"unknown attribute", linux.AF_INET, 3, 0, syserr.ErrInvalidArgument},
+		{"nested scalar", linux.AF_INET, 1 | linux.NLA_F_NESTED, 1, syserr.ErrInvalidArgument},
+		{"unknown flags", linux.AF_INET, 1, 1 << 12, syserr.ErrNotSupported},
+		{"missing reply", linux.AF_INET, 2, 1, syserr.ErrInvalidArgument},
+		{"missing selected port", linux.AF_INET, 1, 1<<3 | 1<<4, syserr.ErrInvalidArgument},
+		{"port without protocol flag", linux.AF_INET, 1, 1 << 4, syserr.ErrInvalidArgument},
+		{"unspecified tuple family", linux.AF_UNSPEC, 1, 1, syserr.ErrNotSupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var filter nlmsg.NestedAttr
+			filter.PutAttr(tc.attr, primitive.AllocateUint32(tc.flags))
+			msg := conntrackDeleteMessage(tc.family, linux.NLM_F_REQUEST)
+			msg.PutNestedAttr(ctaFilterWire|linux.NLA_F_NESTED, filter)
+			msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, udpTupleWithoutPorts(entry.Original))
+			if err := processConntrack(context.Background(), nil, st, msg, nil); err != tc.want {
+				t.Errorf("filtered flush: got %v, want %v", err, tc.want)
+			}
+			if _, ok := ct.Lookup(entry.Original); !ok {
+				t.Fatal("invalid filter removed the connection")
+			}
+		})
+	}
+}
+
 func TestConntrackFlushMarkOutsideMask(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Destroy)
