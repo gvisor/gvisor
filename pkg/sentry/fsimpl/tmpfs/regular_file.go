@@ -382,11 +382,6 @@ func (rf *regularFile) accountFaultPrefix(ctx context.Context, required memmap.M
 	return pages, required.End
 }
 
-// HasDeferredCommit reports whether faults charge the file's pages.
-func (rf *regularFile) HasDeferredCommit() bool {
-	return rf.deferredCommit
-}
-
 // Translate implements memmap.Mappable.Translate.
 func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
