@@ -323,8 +323,8 @@ func TestNicExitingStackExitsBridgeToo(t *testing.T) {
 
 	// Now move the nic into dst.
 	dst := stack.New(stack.Options{})
-	if _, err := src.SetNICStack(nicID, dst); err != nil {
-		t.Fatalf("s.SetNICStack(%d, %p) = %s, want nil", nicID, dst, err)
+	if _, err := src.SetNICStack(nicID, dst, ""); err != nil {
+		t.Fatalf("s.SetNICStack(%d, %p, \"\") = %s, want nil", nicID, dst, err)
 	}
 
 	// The bridge should no longer forward pkts to the nic, lest it defeat the purpose of network
@@ -363,6 +363,57 @@ func TestRemoveBridgeUnlinksPorts(t *testing.T) {
 	}
 	if id, ok := s.GetNICCoordinatorID(nicID); ok {
 		t.Errorf("s.GetNICCoordinatorID(%d) = (%d, true), want (_, false)", nicID, id)
+	}
+}
+
+// TestRemoveBridgeReattachesPorts checks that the ports of a removed bridge
+// receive packets again.
+func TestRemoveBridgeReattachesPorts(t *testing.T) {
+	const (
+		portMAC   = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x23")
+		remoteMAC = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x24")
+	)
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	defer s.Destroy()
+	portCh := channel.New(4, 1500, portMAC)
+	if err := s.CreateNICWithOptions(1, ethernet.New(portCh), stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+		t.Fatalf("s.CreateNICWithOptions(veth0): %s", err)
+	}
+	if err := s.CreateNICWithOptions(2, stack.NewBridgeEndpoint(1500), stack.NICOptions{Name: "br0", Kind: "bridge"}); err != nil {
+		t.Fatalf("s.CreateNICWithOptions(br0): %s", err)
+	}
+	if err := s.SetNICCoordinator(1, 2); err != nil {
+		t.Fatalf("s.SetNICCoordinator: %s", err)
+	}
+	if err := s.RemoveNIC(2); err != nil {
+		t.Fatalf("s.RemoveNIC(br0): %s", err)
+	}
+	before := s.Stats().IP.PacketsReceived.Value()
+	frame := makeEthernetFrame(remoteMAC, portMAC, header.IPv4ProtocolNumber, nil)
+	portCh.InjectInbound(header.IPv4ProtocolNumber, frame)
+	frame.DecRef()
+	if got := s.Stats().IP.PacketsReceived.Value(); got != before+1 {
+		t.Errorf("IP.PacketsReceived after bridge removal = %d, want %d", got, before+1)
+	}
+}
+
+// TestSetNICStackRejectsBridge checks that a bridge cannot move to another
+// stack.
+func TestSetNICStackRejectsBridge(t *testing.T) {
+	src := stack.New(stack.Options{})
+	defer src.Destroy()
+	dst := stack.New(stack.Options{})
+	defer dst.Destroy()
+	if err := src.CreateNICWithOptions(1, stack.NewBridgeEndpoint(1500), stack.NICOptions{Name: "br0", Kind: "bridge"}); err != nil {
+		t.Fatalf("src.CreateNICWithOptions(br0): %s", err)
+	}
+	if _, err := src.SetNICStack(1, dst, ""); err == nil {
+		t.Fatal("src.SetNICStack(br0) = nil, want *tcpip.ErrNotSupported")
+	} else if _, ok := err.(*tcpip.ErrNotSupported); !ok {
+		t.Fatalf("src.SetNICStack(br0) = %T (%v), want *tcpip.ErrNotSupported", err, err)
+	}
+	if !src.HasNIC(1) {
+		t.Error("src.HasNIC(1) = false after rejected move, want true")
 	}
 }
 
