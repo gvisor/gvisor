@@ -1502,6 +1502,9 @@ func (s *Stack) NewRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error 
 	if err := s.checkGateway(msg, &localRoute); err != nil {
 		return err
 	}
+	if localRoute.NIC == 0 {
+		return syserr.ErrNoDevice
+	}
 	found := false
 	sameDst := false
 	for _, rt := range s.Stack.GetRouteTable() {
