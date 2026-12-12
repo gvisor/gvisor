@@ -190,13 +190,13 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	case header.ARPRequest:
 		stats.requestsReceived.Increment()
 		localAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
+		remoteAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
 
-		if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) {
+		if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) && !e.protocol.stack.ProxyARPReply(e.nic.ID(), remoteAddr, localAddr) {
 			stats.requestsReceivedUnknownTargetAddress.Increment()
 			return // we have no useful answer, ignore the request
 		}
 
-		remoteAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
 		remoteLinkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
 
 		switch err := e.nic.HandleNeighborProbe(header.IPv4ProtocolNumber, remoteAddr, remoteLinkAddr); err.(type) {
@@ -334,11 +334,15 @@ func (e *endpoint) LinkAddressRequest(targetAddr, localAddr netip.Addr, remoteLi
 		}
 
 		if !addr.Addr().IsValid() {
-			stats.outgoingRequestInterfaceHasNoLocalAddressErrors.Increment()
-			return &tcpip.ErrNetworkUnreachable{}
+			var ok bool
+			localAddr, ok = e.protocol.stack.FallbackARPSource(e.nic.ID())
+			if !ok {
+				stats.outgoingRequestInterfaceHasNoLocalAddressErrors.Increment()
+				return &tcpip.ErrNetworkUnreachable{}
+			}
+		} else {
+			localAddr = addr.Addr()
 		}
-
-		localAddr = addr.Addr()
 	} else if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) {
 		stats.outgoingRequestBadLocalAddressErrors.Increment()
 		return &tcpip.ErrBadLocalAddress{}

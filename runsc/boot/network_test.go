@@ -18,11 +18,14 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -31,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/config"
 )
 
 type testUniqueIDProvider struct {
@@ -39,6 +43,82 @@ type testUniqueIDProvider struct {
 
 func (p *testUniqueIDProvider) UniqueID() uint64 {
 	return p.next.Add(1)
+}
+
+func TestUnprivilegedPortStartSysctl(t *testing.T) {
+	const key = "net.ipv4.ip_unprivileged_port_start"
+	for _, tc := range []struct {
+		name    string
+		network config.NetworkType
+		sysctls map[string]string
+		want    uint16
+	}{
+		{"Default", config.NetworkSandbox, nil, 1024},
+		{"NoPrivilegedPorts", config.NetworkSandbox, map[string]string{key: "0"}, 0},
+		{"CustomBoundary", config.NetworkNone, map[string]string{key: "2048"}, 2048},
+		{"SlashSpelling", config.NetworkSandbox, map[string]string{"net/ipv4/ip_unprivileged_port_start": "2048"}, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testConfig()
+			conf.Network = tc.network
+			spec := testSpec()
+			spec.Linux = &specs.Linux{Sysctl: tc.sysctls}
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("createLoader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+			s := l.k.RootNetworkNamespace().Stack().(*netstack.Stack)
+			if got := s.Stack.PortManager.UnprivilegedPortStart(); got != tc.want {
+				t.Errorf("root %s = %d, want %d", key, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInvalidUnprivilegedPortStartSysctl(t *testing.T) {
+	const key = "net.ipv4.ip_unprivileged_port_start"
+	for _, value := range []string{"invalid", "-1", "65536", "65535"} {
+		t.Run(value, func(t *testing.T) {
+			spec := &specs.Linux{Sysctl: map[string]string{key: value}}
+			ns, err := newRootNetworkNamespace(testConfig(), spec, tcpip.NewStdClock(), auth.NewRootUserNamespace(), &testUniqueIDProvider{})
+			if err == nil {
+				ns.Stack().Destroy()
+				t.Fatalf("accepted %s=%q", key, value)
+			}
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("error %q does not identify %s", err, key)
+			}
+		})
+	}
+}
+
+func TestLocalPortRangeWithUnprivilegedPortStartSysctls(t *testing.T) {
+	const (
+		rangeKey     = "net.ipv4.ip_local_port_range"
+		thresholdKey = "net.ipv4.ip_unprivileged_port_start"
+	)
+	conf := testConfig()
+	conf.Network = config.NetworkSandbox
+	spec := testSpec()
+	spec.Linux = &specs.Linux{Sysctl: map[string]string{
+		rangeKey:     "40000 49999",
+		thresholdKey: "20000",
+	}}
+	l, cleanup, err := createLoader(conf, spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	pm := l.k.RootNetworkNamespace().Stack().(*netstack.Stack).Stack.PortManager
+	if low, high := pm.PortRange(); low != 40000 || high != 49999 {
+		t.Errorf("root %s = [%d, %d], want [40000, 49999]", rangeKey, low, high)
+	}
+	if got := pm.UnprivilegedPortStart(); got != 20000 {
+		t.Errorf("root %s = %d, want 20000", thresholdKey, got)
+	}
 }
 
 func buildICMPv4EchoPacket(src, dst netip.Addr) []byte {

@@ -225,9 +225,20 @@ PosixError ModifyLookupInTableRule(int family, int table, int priority,
   req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.rule));
   req.hdr.nlmsg_seq = kSeq;
   req.rule.family = family;
-  req.rule.table = table;
+  req.rule.table = table > UINT8_MAX ? RT_TABLE_UNSPEC : table;
   req.rule.action = FR_ACT_TO_TBL;
   req.rule.dst_len = prefixlen;
+
+  if (table > UINT8_MAX) {
+    struct rtattr* fra_table = reinterpret_cast<struct rtattr*>(
+        reinterpret_cast<int8_t*>(&req) + NLMSG_ALIGN(req.hdr.nlmsg_len));
+    const uint32_t table_id = table;
+    fra_table->rta_type = FRA_TABLE;
+    fra_table->rta_len = RTA_LENGTH(sizeof(table_id));
+    req.hdr.nlmsg_len =
+        NLMSG_ALIGN(req.hdr.nlmsg_len) + fra_table->rta_len;
+    memcpy(RTA_DATA(fra_table), &table_id, sizeof(table_id));
+  }
 
   struct rtattr* fra_priority = reinterpret_cast<struct rtattr*>(
       reinterpret_cast<int8_t*>(&req) + NLMSG_ALIGN(req.hdr.nlmsg_len));

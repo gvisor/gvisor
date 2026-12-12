@@ -904,7 +904,7 @@ func New(args Args) (*Loader, error) {
 		}
 	}
 	// Create root network namespace/stack.
-	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
+	netns, err := newRootNetworkNamespace(args.Conf, args.Spec.Linux, tk, rootUserNs, l.k)
 	if err != nil {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
@@ -2509,7 +2509,7 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 	return l.k.GlobalInit().ExitStatus()
 }
 
-func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider) (*inet.Namespace, error) {
+func newRootNetworkNamespace(conf *config.Config, linuxSpec *specs.Linux, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider) (*inet.Namespace, error) {
 	// Create an empty network stack because the network namespace may be empty at
 	// this point. Netns is configured before Run() is called. Netstack is
 	// configured using a control uRPC message. Host network is configured inside
@@ -2537,6 +2537,10 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		if err != nil {
 			return nil, err
 		}
+		if err := setPortPolicy(s.Stack, linuxSpec); err != nil {
+			s.Destroy()
+			return nil, err
+		}
 		return inet.NewRootNamespace(s, creator, userns), nil
 	case config.NetworkPlugin:
 		return inet.NewRootNamespace(plugin.GetPluginStack(), nil, userns), nil
@@ -2545,6 +2549,80 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		panic(fmt.Sprintf("invalid network configuration: %v", conf.Network))
 	}
 
+}
+
+// setPortPolicy applies net.ipv4.ip_local_port_range and
+// net.ipv4.ip_unprivileged_port_start from the spec to the root netstack. The
+// pair is validated together, so the spec may list them in either order.
+func setPortPolicy(s *stack.Stack, linuxSpec *specs.Linux) error {
+	if linuxSpec == nil {
+		return nil
+	}
+	pm := s.PortManager
+	start, end := pm.PortRange()
+	threshold := pm.UnprivilegedPortStart()
+
+	rangeKey, rangeValue, hasRange, err := netSysctl(linuxSpec.Sysctl, "ip_local_port_range")
+	if err != nil {
+		return err
+	}
+	if hasRange {
+		fields := strings.Fields(rangeValue)
+		if len(fields) != 2 {
+			return fmt.Errorf("setting %s=%q: want a low and a high port", rangeKey, rangeValue)
+		}
+		if start, err = parsePort(rangeKey, fields[0]); err != nil {
+			return err
+		}
+		if end, err = parsePort(rangeKey, fields[1]); err != nil {
+			return err
+		}
+	}
+
+	thresholdKey, thresholdValue, hasThreshold, err := netSysctl(linuxSpec.Sysctl, "ip_unprivileged_port_start")
+	if err != nil {
+		return err
+	}
+	if hasThreshold {
+		if threshold, err = parsePort(thresholdKey, thresholdValue); err != nil {
+			return err
+		}
+	}
+	if !hasRange && !hasThreshold {
+		return nil
+	}
+	if err := pm.SetPortPolicy(threshold, start, end); err != nil {
+		return fmt.Errorf("setting %s=%d and %s=%d-%d: %s", thresholdKey, threshold, rangeKey, start, end, err)
+	}
+	return nil
+}
+
+// netSysctl returns the spec value of the network sysctl name, which is given
+// without its net.ipv4 prefix. runc accepts the dotted and the slash-separated
+// spelling of a sysctl key, so both are matched; they must agree when both are
+// set. The returned key is the dotted spelling.
+func netSysctl(sysctls map[string]string, name string) (key, value string, ok bool, err error) {
+	dotted := "net.ipv4." + name
+	slashed := "net/ipv4/" + name
+	dottedValue, hasDotted := sysctls[dotted]
+	slashedValue, hasSlashed := sysctls[slashed]
+	switch {
+	case hasDotted && hasSlashed && dottedValue != slashedValue:
+		return dotted, "", false, fmt.Errorf("setting %s=%q conflicts with %s=%q", dotted, dottedValue, slashed, slashedValue)
+	case hasDotted:
+		return dotted, dottedValue, true, nil
+	case hasSlashed:
+		return dotted, slashedValue, true, nil
+	}
+	return dotted, "", false, nil
+}
+
+func parsePort(key, value string) (uint16, error) {
+	port, err := strconv.ParseUint(strings.TrimSpace(value), 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("setting %s=%q: %w", key, value, err)
+	}
+	return uint16(port), nil
 }
 
 func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack, error) {
