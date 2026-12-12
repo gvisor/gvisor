@@ -563,7 +563,6 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 		return s.testResult(s.hashTest(makeKey(first.one, second.one, port), &x, nil, flags, now), nomatch)
 	}
 	s.updateMu.Lock()
-	now := s.now()
 	remaining := rangeChunk
 	for a, ok := first.next(); ok; a, ok = first.next() {
 		for p := uint32(port); p <= uint32(portTo); p++ {
@@ -571,7 +570,6 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 			for b, ok := bDim.next(); ok; b, ok = bDim.next() {
 				if remaining == 0 {
 					s.updateMu.Unlock()
-					now = s.now()
 					yield()
 					s.updateMu.Lock()
 					remaining = rangeChunk
@@ -579,6 +577,10 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 				remaining--
 				k := makeKey(a, b, uint16(p))
 				s.mu.Lock()
+				var now time.Duration
+				if s.withTimeout {
+					now = s.now()
+				}
 				ret = s.store.update(s, adt, k, nomatch, &x, flags, now)
 				s.mu.Unlock()
 				if ret != 0 && !(ret == -ErrExist && flags&FlagExist != 0) {
