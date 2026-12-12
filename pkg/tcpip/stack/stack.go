@@ -1388,10 +1388,11 @@ type NICInfo struct {
 	// Stats holds live counters that continue to change after enumeration.
 	Stats tcpip.NICStats
 
-	// RxPackets, RxBytes, TxPackets and TxBytes are a consistent snapshot
-	// of the link counters at enumeration time.
+	// RxPackets, RxBytes, TxPackets, TxBytes and TxDropped are a consistent
+	// snapshot of the link counters at enumeration time.
 	RxPackets, RxBytes uint64
 	TxPackets, TxBytes uint64
+	TxDropped          uint64
 
 	// NetworkStats holds the stats of each NetworkEndpoint bound to the NIC.
 	NetworkStats map[tcpip.NetworkProtocolNumber]NetworkEndpointStats
@@ -1479,6 +1480,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	info.RxBytes = info.Stats.Rx.Bytes.Value()
 	info.TxPackets = info.Stats.Tx.Packets.Value()
 	info.TxBytes = info.Stats.Tx.Bytes.Value()
+	info.TxDropped = info.Stats.TxPacketsDroppedNoBufferSpace.Value()
 	nic.packetStatsMu.Unlock()
 
 	for proto := range s.networkProtocols {
