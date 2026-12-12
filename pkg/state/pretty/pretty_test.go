@@ -17,6 +17,7 @@ package pretty
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"strings"
@@ -233,12 +234,47 @@ func TestPrintGraphsObjectIDs(t *testing.T) {
 			if err := state.WriteHeader(&w, uint64(len(tc.ids)), true); err != nil {
 				t.Fatal(err)
 			}
+			target := tc.ids[len(tc.ids)-1]
 			for _, id := range tc.ids {
 				wire.Save(&w, id)
-				wire.Save(&w, wire.Uint(42))
+				if id == 1 && !tc.wantErr {
+					wire.Save(&w, &wire.Ref{Root: target})
+				} else {
+					wire.Save(&w, wire.Uint(42))
+				}
 			}
-			if err := PrintGraphs(io.Discard, &stream, 1, true); (err != nil) != tc.wantErr {
-				t.Errorf("object IDs %v: error = %v, want error = %t", tc.ids, err, tc.wantErr)
+			var out strings.Builder
+			if err := PrintGraphs(&out, &stream, 1, true); (err != nil) != tc.wantErr {
+				t.Fatalf("object IDs %v: error = %v, want error = %t", tc.ids, err, tc.wantErr)
+			}
+			if want := fmt.Sprintf(`href="#g0r%d"`, target); !tc.wantErr && !strings.Contains(out.String(), want) {
+				t.Errorf("missing link %q in %s", want, out.String())
+			}
+		})
+	}
+}
+
+func TestPrintGraphsRejectsInvalidReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		obj  wire.Object
+		want string
+	}{
+		{"missing", &wire.Ref{Root: 2}, "undefined object reference 2 in state graph 1"},
+		{"overflow", &wire.Ref{Root: math.MaxUint32 + 1}, "invalid object reference 4294967296 in state graph 1"},
+		{"nested", &wire.Array{Contents: []wire.Object{&wire.Ref{Root: 3}}}, "undefined object reference 3 in state graph 1"},
+		{"slice", &wire.Slice{Capacity: 1, Ref: wire.Ref{Root: 4}}, "undefined object reference 4 in state graph 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream bytes.Buffer
+			w := wire.Writer{Writer: &stream}
+			if err := state.WriteHeader(&w, 1, true); err != nil {
+				t.Fatal(err)
+			}
+			wire.Save(&w, wire.Uint(1))
+			wire.Save(&w, tc.obj)
+			if err := PrintGraphs(io.Discard, &stream, 1, false); err == nil || err.Error() != tc.want {
+				t.Errorf("PrintGraphs error = %v, want %q", err, tc.want)
 			}
 		})
 	}

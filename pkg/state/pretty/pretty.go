@@ -288,12 +288,17 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 		var (
 			tid     uint64 = 1
 			objects []objectAndID
-			seen    map[wire.Uint]struct{}
+			defined map[wire.Uint]bool
 		)
-		if p.graphLimit != 0 {
-			seen = make(map[wire.Uint]struct{})
-		}
 		decoder := wire.NewInspectionDecoder(r)
+		if p.graphLimit != 0 {
+			defined = make(map[wire.Uint]bool)
+			decoder.OnReference = func(id wire.Uint) {
+				if _, ok := defined[id]; !ok {
+					defined[id] = false
+				}
+			}
+		}
 		for i := uint64(0); i < hdr.Length; {
 			// Unmarshal either a type object or object ID.
 			encoded, err := decoder.Load()
@@ -314,14 +319,14 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 				}
 				tid++
 			case wire.Uint:
-				if seen != nil {
+				if defined != nil {
 					if we == 0 || we > math.MaxUint32 {
 						return fmt.Errorf("invalid object ID %d in state graph %d", we, graph+1)
 					}
-					if _, ok := seen[we]; ok {
+					if defined[we] {
 						return fmt.Errorf("duplicate object ID %d in state graph %d", we, graph+1)
 					}
-					seen[we] = struct{}{}
+					defined[we] = true
 				}
 				// Unmarshal the actual object.
 				obj, err := decoder.Load()
@@ -335,8 +340,16 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			}
 		}
 
-		if _, hasRoot := seen[1]; seen != nil && !hasRoot {
+		if defined != nil && !defined[1] {
 			return fmt.Errorf("state graph %d has no root object", graph+1)
+		}
+		for id, ok := range defined {
+			if id > math.MaxUint32 {
+				return fmt.Errorf("invalid object reference %d in state graph %d", id, graph+1)
+			}
+			if !ok {
+				return fmt.Errorf("undefined object reference %d in state graph %d", id, graph+1)
+			}
 		}
 		for _, objAndID := range objects {
 			// Format the node.

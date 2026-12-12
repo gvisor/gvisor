@@ -27,8 +27,9 @@ const (
 )
 
 type InspectionDecoder struct {
-	r        Reader
-	implicit Uint
+	r           Reader
+	implicit    Uint
+	OnReference func(Uint)
 }
 
 func NewInspectionDecoder(r io.Reader) *InspectionDecoder {
@@ -130,6 +131,9 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 func (d *InspectionDecoder) reference(depth int) Ref {
 	r := &d.r
 	ref := Ref{Root: loadUint(r)}
+	if ref.Root != 0 && d.OnReference != nil {
+		d.OnReference(ref.Root)
+	}
 	count := loadUint(r)
 	if count == 0 {
 		return ref
