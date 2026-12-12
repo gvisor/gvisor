@@ -10,20 +10,23 @@ DepsInfo = provider(
 
 def _deps_check_impl(target, ctx):
     # Check the target's dependencies and add any of our own deps.
+    # A label can be in both deps and implementation_deps; list it once.
     deps = []
-    if hasattr(ctx.rule.attr, "deps"):
-        for dep in ctx.rule.attr.deps:
-            deps.append(dep)
+    seen = {}
+    for attr in ["deps", "implementation_deps"]:
+        for dep in getattr(ctx.rule.attr, attr, []):
+            if dep.label not in seen:
+                seen[dep.label] = True
+                deps.append(dep)
 
     nodes = {}
     if len(deps) != 0:
         nodes[target] = deps
 
     # Keep and propagate each dep's providers.
-    if hasattr(ctx.rule.attr, "deps"):
-        for dep in ctx.rule.attr.deps:
-            if DepsInfo in dep:
-                nodes.update(dep[DepsInfo].nodes)
+    for dep in deps:
+        if DepsInfo in dep:
+            nodes.update(dep[DepsInfo].nodes)
 
     if hasattr(ctx.rule.attr, "actual_binary"):
         dep = ctx.rule.attr.actual_binary
@@ -38,7 +41,7 @@ def _deps_check_impl(target, ctx):
 
 _deps_check = aspect(
     implementation = _deps_check_impl,
-    attr_aspects = ["deps", "actual_binary"],
+    attr_aspects = ["deps", "implementation_deps", "actual_binary"],
 )
 
 def _workspace_of(label):
@@ -157,9 +160,9 @@ def _deps_test_impl(ctx):
 # be specified directly, or prefixes can be used to allow entire packages or
 # directory trees.
 #
-# This recursively checks the "deps" attribute of each target, dependencies
-# expressed other ways are not checked. For example, protobuf targets pull in
-# protobuf code, but aren't analyzed by deps_test.
+# This recursively checks the "deps" and "implementation_deps" attributes of
+# each target, dependencies expressed other ways are not checked. For example,
+# protobuf targets pull in protobuf code, but aren't analyzed by deps_test.
 deps_test = rule(
     implementation = _deps_test_impl,
     attrs = {

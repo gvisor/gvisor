@@ -23,6 +23,8 @@ load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 # Source extensions that end up in the compile commands database.
 _CC_SRC_EXTENSIONS = (".c", ".cc", ".cpp", ".cxx", ".c++", ".S", ".s", ".inc")
 
+_ATTR_ASPECTS = ["deps", "implementation_deps"]
+
 def _cc_compile_inputs_impl(target, ctx):
     inputs = []
 
@@ -39,11 +41,19 @@ def _cc_compile_inputs_impl(target, ctx):
         if not f.is_source and f.path.endswith(_CC_SRC_EXTENSIONS)
     ]))
 
+    # Merge transitive compile inputs upward, since Bazel only builds
+    # --output_groups on top-level targets.
+    for attr in _ATTR_ASPECTS:
+        for dep in getattr(ctx.rule.attr, attr, []):
+            if OutputGroupInfo in dep and hasattr(dep[OutputGroupInfo], "cc_compile_inputs"):
+                inputs.append(dep[OutputGroupInfo].cc_compile_inputs)
+
     return [OutputGroupInfo(cc_compile_inputs = depset(transitive = inputs))]
 
-# Propagates over deps so that a generated source belonging to a dependency is
-# built too; headers alone would already be complete at the top-level target.
+# Propagates over deps and implementation_deps to build generated sources and
+# implementation_deps headers that top-level CcInfo omits.
 cc_compile_inputs = aspect(
     implementation = _cc_compile_inputs_impl,
-    attr_aspects = ["deps"],
+    attr_aspects = _ATTR_ASPECTS,
+    required_providers = [CcInfo],
 )
