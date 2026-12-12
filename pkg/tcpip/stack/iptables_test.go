@@ -389,8 +389,8 @@ func TestNATAlwaysPerformed(t *testing.T) {
 			clock := faketime.NewManualClock()
 			iptables := DefaultTables(clock, rand.New(rand.NewSource(0 /* seed */)))
 
-			// Just to make sure the iptables is not short circuited.
-			iptables.ForceReplaceTable(NATID, iptables.GetTable(NATID, ipv6), ipv6)
+			iptables.GetTable(NATID, ipv6)
+			iptables.ReplaceTable(RawID, Table{Rules: []Rule{{Target: &CTTarget{NetworkProtocol: netProto}}}}, ipv6)
 
 			pkt := v6PacketBuffer()
 
@@ -422,7 +422,8 @@ func TestIsNATApplied(t *testing.T) {
 
 	t.Run("Default tables", func(t *testing.T) {
 		iptables := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(0 /* seed */)))
-		iptables.ForceReplaceTable(NATID, iptables.GetTable(NATID, ipv6), ipv6)
+		iptables.GetTable(NATID, ipv6)
+		iptables.ReplaceTable(RawID, Table{Rules: []Rule{{Target: &CTTarget{NetworkProtocol: netProto}}}}, ipv6)
 		pkt := v6PacketBuffer()
 		if !iptables.CheckPrerouting(pkt, nil /* addressEP */, "" /* inNicName */, nil /* nft */) {
 			t.Fatal("got iptables.CheckPrerouting(...) = false, want = true")

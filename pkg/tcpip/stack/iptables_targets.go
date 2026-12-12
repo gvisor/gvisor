@@ -457,3 +457,10 @@ type CTTarget struct {
 func (*CTTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleVerdict, int) {
 	return RuleAccept, 0
 }
+
+// These targets acquire a conntrack reference when their table is installed.
+func (*CTTarget) RequiresConnTrack() bool         { return true }
+func (*DNATTarget) RequiresConnTrack() bool       { return true }
+func (*SNATTarget) RequiresConnTrack() bool       { return true }
+func (*RedirectTarget) RequiresConnTrack() bool   { return true }
+func (*MasqueradeTarget) RequiresConnTrack() bool { return true }

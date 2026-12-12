@@ -261,9 +261,32 @@ type NFTables struct {
 	genid              uint32                              // Generation ID for nftables.
 	connTrack          *stack.ConnTrack                    // Conntrack object for tracking connections.
 	connTrackReaper    tcpip.Timer                         // Reaper timer for reaping timed out connections.
-	natEnabled         bool                                // Whether the nat module is enabled.
+	connTrackHooks     familyHooks
+	natHooks           familyHooks
 	stack              *stack.Stack                        // Parent stack object.
 	localHookSequence  uint64
+}
+
+// Each IP family registers its outer hooks on the first user and removes
+// them on the last. An inet user participates in both registrations.
+type familyHooks [stack.NumAFs]struct {
+	users int
+	order uint64
+}
+
+func (hooks *familyHooks) update(nf *NFTables, family stack.AddressFamily, delta int) {
+	for _, ip := range [...]stack.AddressFamily{stack.IP, stack.IP6} {
+		if family != ip && family != stack.Inet {
+			continue
+		}
+		h := &hooks[ip]
+		h.users += delta
+		if h.users == 0 {
+			h.order = 0
+		} else if h.order == 0 {
+			h.order = nf.nextHookOrder()
+		}
+	}
 }
 
 // Ensures NFTables implements the NFTablesInterface.
@@ -1486,7 +1509,8 @@ func (nf *NFTables) DeepCopy() *NFTables {
 		genid:              nf.genid,
 		connTrack:          nf.connTrack,
 		connTrackReaper:    nf.connTrackReaper,
-		natEnabled:         nf.natEnabled,
+		connTrackHooks:     nf.connTrackHooks,
+		natHooks:           nf.natHooks,
 		stack:              nf.stack,
 		localHookSequence:  nf.localHookSequence,
 	}

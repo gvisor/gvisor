@@ -138,9 +138,6 @@ const (
 	// unchanged.
 	manipPerformedNoop
 
-	// manipFrozen indicates a direction sealed at confirmation without a NAT binding.
-	manipFrozen
-
 	// manipNFTables is a tuple rewrite installed by nftables.
 	manipNFTables
 )
@@ -574,6 +571,10 @@ func (ct *ConnTrack) GetConnAndUpdatePkt(pkt *PacketBuffer, skipChecksumValidati
 
 func (ct *ConnTrack) connForTID(tid tupleID) *tuple {
 	ct.mu.RLock()
+	if len(ct.buckets) == 0 {
+		ct.mu.RUnlock()
+		return nil
+	}
 	bkt := &ct.buckets[ct.bucket(tid)]
 	ct.mu.RUnlock()
 
@@ -761,13 +762,7 @@ func (cn *conn) finalize() bool {
 			return
 		}
 		cn.mu.Lock()
-		if cn.sourceManip == manipNotPerformed {
-			cn.sourceManip = manipFrozen
-		}
-		if cn.destinationManip == manipNotPerformed {
-			cn.destinationManip = manipFrozen
-		}
-		cn.mu.Unlock()
+		defer cn.mu.Unlock()
 		cn.ct.finalize(cn)
 	})
 
@@ -935,13 +930,6 @@ func (ct *ConnTrack) originalDst(epID TransportEndpointID, netProto tcpip.Networ
 		return netip.Addr{}, 0, &tcpip.ErrNoSuchFile{}
 	}
 
-	t.conn.mu.RLock()
-	defer t.conn.mu.RUnlock()
-	if t.conn.destinationManip == manipNotPerformed || t.conn.destinationManip == manipFrozen {
-		// Unmanipulated destination.
-		return netip.Addr{}, 0, &tcpip.ErrInvalidOptionValue{}
-	}
-
 	id := t.conn.original.tupleID
 	return id.dstAddr, id.dstPortOrEchoReplyIdent, nil
 }
@@ -978,13 +966,16 @@ func NewConnTrackWithReaper(clock tcpip.Clock, rng connTrackRNG, seed *uint32) (
 
 // NfConnTrackPriority returns the priority of the conntrack hook.
 // Check `ipv4/ipv6_conntrack_ops` in nf_conntrack_proto.c.
-func NfConnTrackPriority(hook NFHook) (int, bool) {
+func NfConnTrackPriority(family AddressFamily, hook NFHook) (int, bool) {
 	switch hook {
 	case NFPrerouting:
 		// NF_IP_PRI_CONNTRACK
 		return -200, true
 	case NFInput:
 		// NF_IP_PRI_CONNTRACK_CONFIRM
+		if family == IP6 {
+			return math.MaxInt32 - 1, true
+		}
 		return math.MaxInt32, true
 	case NFPostrouting:
 		// NF_IP_PRI_CONNTRACK_CONFIRM

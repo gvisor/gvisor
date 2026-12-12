@@ -81,6 +81,7 @@ go_test(
     ],
     embed = [":udp"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/buffer",
         "//pkg/state",
         "//pkg/state/wire",

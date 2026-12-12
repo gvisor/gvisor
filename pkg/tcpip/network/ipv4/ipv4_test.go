@@ -3451,10 +3451,10 @@ func TestWriteStats(t *testing.T) {
 			name: "Drop all with Postrouting chain",
 			setup: func(t *testing.T, stk *stack.Stack) {
 				ipt := stk.IPTables()
-				filter := ipt.GetTable(stack.NATID, false /* ipv6 */)
+				filter := ipt.GetTable(stack.MangleID, false /* ipv6 */)
 				ruleIdx := filter.BuiltinChains[stack.Postrouting]
 				filter.Rules[ruleIdx].Target = &stack.DropTarget{}
-				ipt.ForceReplaceTable(stack.NATID, filter, false /* ipv6 */)
+				ipt.ForceReplaceTable(stack.MangleID, filter, false /* ipv6 */)
 			},
 			allowPackets:             math.MaxInt32,
 			expectSent:               0,
@@ -3487,14 +3487,14 @@ func TestWriteStats(t *testing.T) {
 				// Install Postrouting DROP rule that matches only 1
 				// of the 3 packets.
 				ipt := stk.IPTables()
-				filter := ipt.GetTable(stack.NATID, false /* ipv6 */)
+				filter := ipt.GetTable(stack.MangleID, false /* ipv6 */)
 				// We'll match and DROP the last packet.
 				ruleIdx := filter.BuiltinChains[stack.Postrouting]
 				filter.Rules[ruleIdx].Target = &stack.DropTarget{}
 				filter.Rules[ruleIdx].Matchers = []stack.Matcher{&limitedMatcher{nPackets - 1}}
 				// Make sure the next rule is ACCEPT.
 				filter.Rules[ruleIdx+1].Target = &stack.AcceptTarget{}
-				ipt.ForceReplaceTable(stack.NATID, filter, false /* ipv6 */)
+				ipt.ForceReplaceTable(stack.MangleID, filter, false /* ipv6 */)
 			},
 			allowPackets:             math.MaxInt32,
 			expectSent:               nPackets - 1,

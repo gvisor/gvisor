@@ -63,6 +63,7 @@ go_library(
 go_test(
     name = "nftables_test",
     srcs = [
+        "hook_activation_test.go",
         "nftables_test.go",
         "nftinterp_test.go",
     ],

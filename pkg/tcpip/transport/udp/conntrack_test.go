@@ -16,9 +16,11 @@ package udp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net/netip"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -89,11 +91,34 @@ func TestQueuedDatagramCheckpoint(t *testing.T) {
 			defer s.Destroy()
 			it := s.IPTables()
 			if tc.legacy {
-				it.ForceReplaceTable(stack.FilterID, it.GetTable(stack.FilterID, false), false)
+				it.ReplaceTable(stack.RawID, stack.Table{Rules: []stack.Rule{{Target: &stack.CTTarget{NetworkProtocol: header.IPv4ProtocolNumber}}}}, false)
 			}
 			if tc.nft {
 				nf := nftables.NewNFTables(s, s.Clock(), s.SecureRNG())
-				nf.InitConnTrackOnce()
+				tab, err := nf.AddTable(stack.IP, "filter", true)
+				if err != nil {
+					t.Fatalf("AddTable: %v", err)
+				}
+				chain, err := nf.AddChainToTable(tab, "input", &nftables.BaseChainInfo{Hook: stack.NFInput, BcType: nftables.BaseChainTypeFilter}, "", true, 0, nil, linux.NF_ACCEPT)
+				if err != nil {
+					t.Fatalf("AddChainToTable: %v", err)
+				}
+				var attrs []byte
+				for _, attr := range [...]struct {
+					kind uint16
+					val  uint32
+				}{{linux.NFTA_CT_KEY, linux.NFT_CT_STATE}, {linux.NFTA_CT_DREG, linux.NFT_REG_1}} {
+					attrs = binary.NativeEndian.AppendUint16(attrs, linux.NetlinkAttrHeaderSize+4)
+					attrs = binary.NativeEndian.AppendUint16(attrs, attr.kind)
+					attrs = binary.BigEndian.AppendUint32(attrs, attr.val)
+				}
+				rule := &nftables.Rule{}
+				if err := rule.AddOpFromExprInfo(tab, nftables.ExprInfo{ExprName: "ct", ExprData: attrs}); err != nil {
+					t.Fatalf("adding ct state expression: %v", err)
+				}
+				if err := chain.RegisterRule(rule, -1); err != nil {
+					t.Fatalf("RegisterRule: %v", err)
+				}
 				s.SetNFTables(nf)
 			}
 			nft := s.NFTablesForPacket()

@@ -27,6 +27,7 @@ import (
 // (oif, oifname, masquerade), whether or not route is set.
 type NFTablesInterface interface {
 	HasPacketHooks() bool
+	IPHookOrders(family AddressFamily) (connTrack, nat uint64)
 	CheckIPHook(h IPTablesHook) bool
 	CheckIngress(pkt *PacketBuffer, route *Route, af AddressFamily) bool
 	CheckEgress(pkt *PacketBuffer, route *Route, outNICID tcpip.NICID, af AddressFamily) bool
