@@ -245,7 +245,10 @@ func (mm *MemoryManager) growVMALocked(ctx context.Context, vseg vmaIterator, ol
 	if v.mlockMode != memmap.MLockNone {
 		mm.lockedAS += growth
 	}
-	vseg.SetEnd(ar.End)
+	vmaVal := *v
+	start := vseg.Start()
+	gap := mm.vmas.Remove(vseg)
+	vseg = mm.vmas.InsertWithoutMerging(gap, hostarch.AddrRange{Start: start, End: ar.End}, vmaVal)
 	vseg = mm.vmas.MergeNext(vseg)
 	if vseg.ValuePtr().mlockMode == memmap.MLockEager {
 		mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit)
