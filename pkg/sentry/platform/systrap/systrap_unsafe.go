@@ -78,8 +78,12 @@ func (t *thread) getSignalInfo(si *linux.SignalInfo) error {
 
 // clone creates a new sysmsg thread from this one.
 //
-// The returned thread will be stopped and available for any system thread to
-// call attach on it.
+// The returned thread belongs to the caller's OS tracer thread.
+//
+// A non-nil thread may be returned together with a non-nil error: if the
+// clone event PID was received, the child has already been created and the
+// returned trace-owned thread still belongs to the locked tracer, so the
+// caller must handle it even though err is non-nil.
 //
 // Precondition: the OS thread must be locked and own t.
 func (t *thread) clone() (*thread, error) {
@@ -95,18 +99,22 @@ func (t *thread) clone() (*thread, error) {
 			unix.CLONE_PTRACE |
 			unix.CLONE_VM |
 			linux.SIGKILL)
-	rval, err := t.syscallIgnoreInterrupt(
-		&t.initRegs,
-		unix.SYS_CLONE,
-		arch.SyscallArgument{Value: flags})
-	if err != nil {
+	for {
+		regs := createSyscallRegs(&t.initRegs, unix.SYS_CLONE, arch.SyscallArgument{Value: flags})
+		child, err := t.cloneSyscall(&regs)
+		if child != nil {
+			return child, err
+		}
+		switch err {
+		case ERESTARTSYS, ERESTARTNOINTR, ERESTARTNOHAND:
+			continue
+		case nil:
+			return nil, errNoForkEvent
+		case errStubSeccompRejected:
+			return nil, err
+		}
 		return nil, err
 	}
-
-	return &thread{
-		tgid: int32(rval),
-		tid:  int32(rval),
-	}, nil
 }
 
 // getEventMessage retrieves a message about the ptrace event that just happened.

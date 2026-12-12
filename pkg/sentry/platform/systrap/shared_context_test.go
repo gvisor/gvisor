@@ -61,12 +61,20 @@ func newTestSharedContext(t *testing.T) *sharedContext {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { stopChild(cmd) })
-	return newChildSharedContext(cmd.Process.Pid)
+	sc, err := newChildSharedContext(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sc.subprocess.syscallThread.thread.closePidfd)
+	return sc
 }
 
-func newChildSharedContext(pid int) *sharedContext {
+func newChildSharedContext(pid int) (*sharedContext, error) {
 	threadID := uint32(1)
 	child := &thread{tgid: int32(pid), tid: int32(pid)}
+	if err := child.pin(); err != nil {
+		return nil, err
+	}
 	queue := &contextQueue{}
 	queue.init()
 	atomic.AddUint32(&queue.end, 1)
@@ -87,7 +95,7 @@ func newChildSharedContext(pid int) *sharedContext {
 	return &sharedContext{
 		subprocess: s,
 		shared:     shared,
-	}
+	}, nil
 }
 
 func TestSleepOnStateStuckContext(t *testing.T) {
@@ -189,7 +197,11 @@ func hostStallChild() error {
 		return err
 	}
 	defer stopChild(cmd)
-	sc := newChildSharedContext(cmd.Process.Pid)
+	sc, err := newChildSharedContext(cmd.Process.Pid)
+	if err != nil {
+		return err
+	}
+	defer sc.subprocess.syscallThread.thread.closePidfd()
 	go func() {
 		for last := time.Now(); ; {
 			time.Sleep(10 * time.Millisecond)
@@ -255,6 +267,82 @@ func TestWithAliveRLockDeadSubprocess(t *testing.T) {
 	}
 }
 
+// TestKillWakesContextsUnderAliveMu verifies that kill() marks the subprocess
+// dead and wakes its contexts only while holding aliveMu for reading. Teardown
+// takes aliveMu for writing before it unmaps the context slots.
+func TestKillWakesContextsUnderAliveMu(t *testing.T) {
+	const regionLen = sysmsg.AllocatedSizeofThreadContextStruct * (maxGuestContexts + 1)
+	addr, errno := hostsyscall.RawSyscall6(
+		unix.SYS_MMAP,
+		0,
+		regionLen,
+		unix.PROT_READ|unix.PROT_WRITE,
+		unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
+		0, 0)
+	if errno != 0 {
+		t.Fatalf("mmap failed: %v", errno)
+	}
+	var killed chan struct{}
+	defer func() {
+		if killed != nil {
+			select {
+			case <-killed:
+			default:
+				// A failed assertion must not unmap slots still in use.
+				go func() {
+					<-killed
+					unmapFromSentry(addr, regionLen)
+				}()
+				return
+			}
+		}
+		unmapFromSentry(addr, regionLen)
+	}()
+
+	s := &subprocess{threadContextRegion: addr}
+	slot := s.getThreadContextFromID(0)
+	if got := slot.State.Get(); got != sysmsg.ContextStateNone {
+		t.Fatalf("context slot state before kill() = %v, want %v", got, sysmsg.ContextStateNone)
+	}
+
+	// Teardown holds aliveMu for writing.
+	s.aliveMu.Lock()
+	killed = make(chan struct{})
+	go func() {
+		defer close(killed)
+		s.kill()
+	}()
+	finishedEarly := false
+	select {
+	case <-killed:
+		finishedEarly = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	dead, state := s.dead.Load(), slot.State.Get()
+	s.aliveMu.Unlock()
+	if finishedEarly {
+		t.Fatal("kill() finished while teardown held aliveMu for writing")
+	}
+	if dead {
+		t.Fatal("kill() marked the subprocess dead while teardown held aliveMu for writing")
+	}
+	if state != sysmsg.ContextStateNone {
+		t.Fatalf("kill() woke a context slot while teardown held aliveMu for writing: state %v, want %v", state, sysmsg.ContextStateNone)
+	}
+
+	select {
+	case <-killed:
+	case <-time.After(stubExitTimeout):
+		t.Fatal("kill() did not finish after teardown released aliveMu")
+	}
+	if !s.dead.Load() {
+		t.Fatal("kill() did not mark the subprocess dead")
+	}
+	if got := slot.State.Get(); got != sysmsg.ContextStateUnexpectedDeath {
+		t.Fatalf("context slot state after kill() = %v, want %v", got, sysmsg.ContextStateUnexpectedDeath)
+	}
+}
+
 func TestSyscallDeadSubprocess(t *testing.T) {
 	s := &subprocess{}
 	s.dead.Store(true)
@@ -292,19 +380,19 @@ func TestReleaseDeadSubprocessDecRefs(t *testing.T) {
 func TestThreadWaitStoppedWhenSignaled(t *testing.T) {
 	sc := newTestSharedContext(t)
 	child := sc.subprocess.syscallThread.thread
-	child.kill()
+	child.killPinned()
 
-	_, err := child.wait(stopped)
+	_, err := child.waitStopped()
 	if !errors.Is(err, errDeadSubprocess) {
-		t.Fatalf("wait(stopped) got error %v, want %v", err, errDeadSubprocess)
+		t.Fatalf("waitStopped() got error %v, want %v", err, errDeadSubprocess)
 	}
 }
 
 func TestThreadWaitECHILD(t *testing.T) {
 	missing := &thread{tgid: 1 << 30, tid: 1 << 30}
-	_, err := missing.wait(stopped)
+	_, err := missing.waitStopped()
 	if !errors.Is(err, unix.ECHILD) {
-		t.Fatalf("wait(stopped) got error %v, want %v", err, unix.ECHILD)
+		t.Fatalf("waitStopped() got error %v, want %v", err, unix.ECHILD)
 	}
 }
 
@@ -323,6 +411,30 @@ func TestThreadCreateStubForgedTrap(t *testing.T) {
 	}
 }
 
+func TestRetireAmbiguousStubClone(t *testing.T) {
+	src := newTestStub(t)
+	childPID := 0
+	failCloneEventForTest = func(parent *thread) error {
+		pid, err := parent.getEventMessage()
+		if err != nil {
+			return err
+		}
+		childPID = int(pid)
+		return errors.New("test suppressed real fork event")
+	}
+	defer func() { failCloneEventForTest = nil }()
+	child, err := src.createStub()
+	if child != nil {
+		child.destroy()
+	}
+	if !errors.Is(err, errCloneOutcomeUnknown) || childPID == 0 {
+		t.Fatalf("createStub returned child=%v, err=%v after actual fork event for PID %d", child, err, childPID)
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", childPID)); !os.IsNotExist(err) {
+		t.Fatalf("retired fork child %d still exists in /proc: %v", childPID, err)
+	}
+}
+
 // TestThreadCreateStubRepeatedly verifies that a thread can create stub
 // processes one after the other.
 func TestThreadCreateStubRepeatedly(t *testing.T) {
@@ -333,8 +445,7 @@ func TestThreadCreateStubRepeatedly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("createStub failed: %v", err)
 		}
-		child.kill()
-		_, _ = child.wait(killed)
+		child.destroy()
 	}
 }
 
@@ -350,7 +461,7 @@ func TestDetachForkedUnexpectedStop(t *testing.T) {
 	if err := unix.PtraceCont(int(th.tid), 0); err != nil {
 		t.Fatalf("cannot resume the stub: %v", err)
 	}
-	if err := detachForked(uintptr(th.tid)); err == nil {
+	if err := th.prepareForkedChild(); err == nil {
 		t.Error("detachForked succeeded, want error")
 	}
 	if !threadDead(t, th.tid) {
@@ -361,7 +472,7 @@ func TestDetachForkedUnexpectedStop(t *testing.T) {
 // TestDetachForkedNoProcess verifies that `detachForked` fails when
 // the wait for the process fails.
 func TestDetachForkedNoProcess(t *testing.T) {
-	if err := detachForked(1 << 30); !errors.Is(err, unix.ECHILD) {
+	if err := (&thread{tid: 1 << 30}).prepareForkedChild(); !errors.Is(err, unix.ECHILD) {
 		t.Errorf("detachForked got error %v, want %v", err, unix.ECHILD)
 	}
 }
@@ -409,37 +520,6 @@ func TestSysmsgThreadInitDeadThread(t *testing.T) {
 	}
 }
 
-func TestCreateSysmsgThreadDeadClone(t *testing.T) {
-	s := &subprocess{
-		requests:        make(chan any, 1),
-		sysmsgStackPool: pool.Pool{Start: 0, Limit: 1},
-	}
-	id, ok := s.sysmsgStackPool.Get()
-	if !ok {
-		t.Fatalf("failed to allocate stack ID")
-	}
-	go func() {
-		req := (<-s.requests).(requestThread)
-		req.thread <- &thread{
-			tgid:          1 << 30,
-			tid:           1 << 30,
-			sysmsgStackID: id,
-		}
-	}()
-
-	if err := s.createSysmsgThread(); err == nil {
-		t.Fatalf("createSysmsgThread succeeded, want error")
-	}
-	if _, ok := s.sysmsgStackPool.Get(); !ok {
-		t.Fatalf("expected sysmsgStackID to be returned to pool on failure")
-	}
-	s.kickSysmsgMu.Lock()
-	defer s.kickSysmsgMu.Unlock()
-	if s.numSysmsgStacksOutOfUse != 0 {
-		t.Errorf("numSysmsgStacksOutOfUse: got %d, want 0", s.numSysmsgStacksOutOfUse)
-	}
-}
-
 func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
 	sc := newTestSharedContext(t)
 	s := sc.subprocess
@@ -451,10 +531,10 @@ func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
 	if err := s.createSysmsgThread(); !errors.Is(err, errDeadSubprocess) {
 		t.Fatalf("createSysmsgThread got error %v, want %v", err, errDeadSubprocess)
 	}
-	req := requestThread{thread: make(chan *thread, 1)}
+	req := &requestThread{done: make(chan error, 1)}
 	s.handlePtraceSyscallRequest(req)
-	if got := <-req.thread; got != nil {
-		t.Fatalf("handlePtraceSyscallRequest got %v, want nil when subprocess is dead", got)
+	if !errors.Is(<-req.done, errDeadSubprocess) {
+		t.Fatalf("handlePtraceSyscallRequest did not return %v when subprocess is dead", errDeadSubprocess)
 	}
 }
 

@@ -28,7 +28,6 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -101,33 +100,80 @@ func restoreFPState(ctx *sharedContext, c *platformContext, ac *arch.Context64) 
 	copy(dst, src)
 }
 
+// waitForStop blocks until the thread stops and consumes the stop event,
+// returning the signal that stopped it.
+//
+// Exit status must remain wait-owned so teardown can safely signal and reap
+// the original child.
+func (t *thread) waitForStop() (unix.Signal, error) {
+	for {
+		siginfo := linux.SignalInfo{}
+		_, _, errno := unix.Syscall6(
+			unix.SYS_WAITID,
+			unix.P_PID,
+			uintptr(int(t.tid)),
+			uintptr(unsafe.Pointer(&siginfo)),
+			uintptr(unix.WALL|unix.WSTOPPED|unix.WEXITED|unix.WNOWAIT),
+			0, 0)
+		if errno == unix.EINTR || errno == unix.EAGAIN {
+			continue
+		}
+		if errno != 0 {
+			return 0, fmt.Errorf("waitid for thread %d: %w", t.tid, errno)
+		}
+		if siginfo.Code != linux.CLD_TRAPPED && siginfo.Code != linux.CLD_STOPPED {
+			return 0, fmt.Errorf("thread %d died before stopping: %w", t.tid, errDeadSubprocess)
+		}
+
+		// Consume only the stop event; never consume a terminal exit
+		// status here.
+		siginfo = linux.SignalInfo{}
+		_, _, errno = unix.Syscall6(
+			unix.SYS_WAITID,
+			unix.P_PID,
+			uintptr(int(t.tid)),
+			uintptr(unsafe.Pointer(&siginfo)),
+			uintptr(unix.WALL|unix.WSTOPPED|unix.WNOHANG),
+			0, 0)
+		if errno == unix.EINTR || errno == unix.EAGAIN {
+			continue
+		}
+		if errno != 0 {
+			return 0, fmt.Errorf("waitid (consume stop) for thread %d: %w", t.tid, errno)
+		}
+		if siginfo.PID() == 0 {
+			// The stop raced with exit; repeat to observe the
+			// terminal event without consuming it.
+			continue
+		}
+		if siginfo.Status() != 0 {
+			sig := unix.Signal(siginfo.Status())
+			t.ptraceExitStopped = sig == unix.SIGTRAP|unix.PTRACE_EVENT_EXIT<<8
+			return sig, nil
+		}
+	}
+}
+
 // alive returns true if the subprocess is alive.
 func (s *subprocess) alive() bool {
 	if s.dead.Load() {
 		return false
 	}
 
-	// Wait4 doesn't support WNOWAIT, but here is no other way to find out
-	// whether a process exited or was stopped by ptrace.
+	// Probe the stable process handle without consuming exit or ptrace status.
 	siginfo := linux.SignalInfo{}
 	_, _, errno := unix.Syscall6(
 		unix.SYS_WAITID,
-		unix.P_PID,
-		uintptr(s.syscallThread.thread.tid),
+		unix.P_PIDFD,
+		uintptr(s.syscallThread.thread.pidfd-1),
 		uintptr(unsafe.Pointer(&siginfo)),
 		uintptr(unix.WEXITED|unix.WNOHANG|unix.WNOWAIT),
 		0, 0)
-	if errno == 0 && siginfo.PID() == 0 {
-		return true
-	}
-	if errno == 0 && siginfo.Code != linux.CLD_EXITED && siginfo.Code != linux.CLD_KILLED {
+	if errno == 0 && (siginfo.PID() == 0 || (siginfo.Code != linux.CLD_EXITED && siginfo.Code != linux.CLD_KILLED && siginfo.Code != linux.CLD_DUMPED)) {
 		return true
 	}
 
-	// The process is dead, let's collect its zombie.
-	wstatus := unix.WaitStatus(0)
-	pid, err := unix.Wait4(int(s.syscallThread.thread.tid), &wstatus, unix.WNOHANG, nil)
-	log.Warningf("the subprocess %d exited (status: %d, err %s)", pid, wstatus, err)
+	// Final teardown owns the terminal reap; do not reap here.
 	s.dead.Store(true)
 	return false
 }

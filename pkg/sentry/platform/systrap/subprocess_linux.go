@@ -20,6 +20,7 @@ package systrap
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/bpf"
@@ -33,13 +34,6 @@ import (
 //
 // Precondition: the runtime OS thread must be locked.
 func createStub() (*thread, error) {
-	// When creating the new child process, we specify SIGKILL as the
-	// signal to deliver when the child exits. We never expect a subprocess
-	// to exit; they are pooled and reused. This is done to ensure that if
-	// a subprocess is OOM-killed, this process (and all other stubs,
-	// transitively) will be killed as well. It's simply not possible to
-	// safely handle a single stub getting killed: the exact state of
-	// execution is unknown and not recoverable.
 	t, err := attachedThread(unix.CLONE_FILES | uintptr(unix.SIGCHLD))
 	if err != nil {
 		return nil, err
@@ -49,6 +43,7 @@ func createStub() (*thread, error) {
 	//
 	// TODO(gvisor.dev/issue/13542): Preserve PAC keys across checkpoint/restore.
 	if err := t.disablePointerAuth(); err != nil {
+		t.destroyTraced()
 		return nil, err
 	}
 	return t, nil
@@ -77,6 +72,7 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 		errno           unix.Errno
 		disableDumpable bool
 	)
+	var pidfd int32
 
 	// Remember the current ppid for the pdeathsig race.
 	ppid, _ = hostsyscall.RawSyscall(unix.SYS_GETPID, 0, 0, 0)
@@ -89,7 +85,7 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	beforeFork()
 
 	// Do the clone.
-	pid, errno = hostsyscall.RawSyscall(unix.SYS_CLONE, flags, 0, 0)
+	pid, errno = cloneStubWithPidfd(flags, &pidfd)
 	if errno != 0 {
 		afterFork()
 		return nil, errno
@@ -102,15 +98,20 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 
 		// Initialize the first thread.
 		t := &thread{
-			tgid: int32(pid),
-			tid:  int32(pid),
+			tgid:  int32(pid),
+			tid:   int32(pid),
+			pgid:  int32(pid),
+			pidfd: int(pidfd) + 1,
 		}
-		if sig, err := t.wait(stopped); err != nil {
+		if sig, err := t.waitStopped(); err != nil {
+			t.retireUnattachedStub()
 			return nil, fmt.Errorf("wait failed: %w", err)
 		} else if sig != unix.SIGSTOP {
+			t.retireUnattachedStub()
 			return nil, fmt.Errorf("wait failed: expected SIGSTOP, got %v", sig)
 		}
 		if err := t.attach(); err != nil {
+			t.retireUnattachedStub()
 			return nil, err
 		}
 		t.grabInitRegs()
@@ -118,6 +119,7 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 			arch.SyscallArgument{Value: stubROMapEnd},
 			arch.SyscallArgument{Value: maximumUserAddress - stubROMapEnd})
 		if err != nil {
+			t.destroyTraced()
 			return nil, err
 		}
 
@@ -168,25 +170,33 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	panic("unreachable")
 }
 
-// detachForked waits for the first stop of a process that a traced thread
-// created, and detaches from the process without a signal.
-// If the first stop is not for `SIGSTOP`, the process is killed.
-func detachForked(pid uintptr) error {
-	child := &thread{
-		tgid: int32(pid),
-		tid:  int32(pid),
+func (t *thread) retireUnattachedStub() {
+	// The startup goroutine owns the backing file until this child
+	// exits, even if its caller has already timed out.
+	t.killPinned()
+	t.awaitPinnedExit()
+	t.closePidfd()
+}
+
+func (t *thread) prepareForkedChild() error {
+	sig, err := t.waitForStop()
+	if err != nil {
+		if !errors.Is(err, unix.ECHILD) {
+			t.destroyTraced()
+		}
+		return err
 	}
-	// With `PTRACE_O_TRACEFORK`, the tracer of a thread is also the tracer
-	// of processes that the thread creates, and such processes start with a
-	// pending `SIGSTOP`.
-	if sig, err := child.wait(stopped); err != nil {
-		return fmt.Errorf("cannot wait for the first stop of the new process: %w", err)
-	} else if sig != unix.SIGSTOP {
-		child.destroy()
+	if sig != unix.SIGSTOP {
+		t.destroyTraced()
 		return fmt.Errorf("first stop of the new process: expected SIGSTOP, got %v", sig)
 	}
-	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(child.tid), 0); errno != 0 {
-		return fmt.Errorf("cannot detach from the new process: %w", errno)
+	if err := t.pin(); err != nil {
+		t.destroyTraced()
+		return err
+	}
+	if err := t.detachSignal(0); err != nil {
+		t.destroyTraced()
+		return err
 	}
 	return nil
 }
@@ -211,28 +221,28 @@ func (t *thread) createStub() (*thread, error) {
 	// Call fork in a subprocess.
 	//
 	// The new child must set up PDEATHSIG to ensure it dies if this
-	// process dies. The child does this itself: it runs untraced after
-	// the detach in t.syscall, does the PDEATHSIG setup and then stops
-	// itself with SIGSTOP.
-	//
-	// See above re: SIGKILL.
+	// process dies. The child does this itself: it runs untraced
+	// after the tracer detaches it, sets up PDEATHSIG, and stops itself with SIGSTOP.
 	cloneRegs := createSyscallRegs(&regs, unix.SYS_CLONE,
 		arch.SyscallArgument{Value: uintptr(unix.CLONE_FILES | unix.CLONE_PARENT | uintptr(unix.SIGCHLD))})
-	_, childPID, err := t.syscall(&cloneRegs)
+	childT, err := t.cloneSyscall(&cloneRegs)
 	if err != nil {
+		if childT != nil {
+			childT.destroyTraced()
+		}
 		return nil, fmt.Errorf("creating stub process: %w", err)
 	}
-	if childPID == 0 {
+	if childT == nil {
 		return nil, fmt.Errorf("creating stub process: %w", errNoForkEvent)
 	}
-	childT := &thread{
-		tgid: int32(childPID),
-		tid:  int32(childPID),
+	if err := childT.prepareForkedChild(); err != nil {
+		return nil, fmt.Errorf("preparing forked stub: %w", err)
 	}
 
 	// Wait for the child to enter group-stop, so that attaching later
 	// doesn't stop its bootstrapping.
-	if _, err := childT.wait(stopped); err != nil {
+	if _, err := childT.waitStopped(); err != nil {
+		childT.destroy()
 		return nil, fmt.Errorf("cannot wait for the group-stop of the new stub process: %w", err)
 	}
 
@@ -240,15 +250,28 @@ func (t *thread) createStub() (*thread, error) {
 }
 
 func (s *subprocess) createStub() (*thread, error) {
-	req := requestStub{}
-	req.done = make(chan *thread, 1)
-	s.requests <- req
+	cancel := make(chan struct{})
+	defer close(cancel)
+	req := requestStub{done: make(chan *thread), cancel: cancel}
+	timer := time.NewTimer(stubExitTimeout)
+	defer timer.Stop()
+	select {
+	case s.requests <- req:
+	case <-timer.C:
+		return nil, fmt.Errorf("waiting to request a stub from the source: %w", errDeadSubprocess)
+	}
 
-	childT := <-req.done
+	var childT *thread
+	select {
+	case childT = <-req.done:
+	case <-timer.C:
+		return nil, fmt.Errorf("waiting for the source to create its stub: %w", errDeadSubprocess)
+	}
 	if childT == nil {
 		return nil, fmt.Errorf("createStub: failed to get clone")
 	}
 	if err := childT.attach(); err != nil {
+		childT.destroy()
 		return nil, err
 	}
 	childT.grabInitRegs()

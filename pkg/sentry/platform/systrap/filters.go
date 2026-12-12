@@ -77,7 +77,7 @@ func (systrapSeccomp) SyscallFilters(vars precompiledseccomp.Values) seccomp.Sys
 				seccomp.EqualTo(unix.PTRACE_SETOPTIONS),
 				seccomp.AnyValue{},
 				seccomp.EqualTo(0),
-				seccomp.EqualTo(unix.PTRACE_O_TRACESYSGOOD | unix.PTRACE_O_TRACEEXIT | unix.PTRACE_O_EXITKILL | unix.PTRACE_O_TRACEFORK),
+				seccomp.EqualTo(stubPtraceOptions),
 			},
 			seccomp.PerArg{
 				seccomp.EqualTo(unix.PTRACE_SETREGSET),
@@ -96,6 +96,12 @@ func (systrapSeccomp) SyscallFilters(vars precompiledseccomp.Values) seccomp.Sys
 				seccomp.EqualTo(0),
 			},
 			seccomp.PerArg{
+				seccomp.EqualTo(unix.PTRACE_KILL),
+				seccomp.AnyValue{},
+				seccomp.EqualTo(0),
+				seccomp.EqualTo(0),
+			},
+			seccomp.PerArg{
 				seccomp.EqualTo(unix.PTRACE_DETACH),
 			},
 		},
@@ -104,6 +110,11 @@ func (systrapSeccomp) SyscallFilters(vars precompiledseccomp.Values) seccomp.Sys
 			seccomp.EqualTo(vars.GetUint64(selfPIDVarName)),
 			seccomp.AnyValue{}, // tid
 			seccomp.EqualTo(unix.SIGKILL),
+		},
+		unix.SYS_PIDFD_OPEN: seccomp.PerArg{seccomp.AnyValue{}, seccomp.EqualTo(0)},
+		unix.SYS_PIDFD_SEND_SIGNAL: seccomp.Or{
+			seccomp.PerArg{seccomp.NonNegativeFD{}, seccomp.EqualTo(unix.SIGKILL), seccomp.EqualTo(0), seccomp.EqualTo(0)},
+			seccomp.PerArg{seccomp.NonNegativeFD{}, seccomp.EqualTo(unix.SIGCONT), seccomp.EqualTo(0), seccomp.EqualTo(0)},
 		},
 		unix.SYS_WAIT4: seccomp.MatchAll{},
 		unix.SYS_IOCTL: seccomp.Or{
@@ -121,11 +132,31 @@ func (systrapSeccomp) SyscallFilters(vars precompiledseccomp.Values) seccomp.Sys
 				seccomp.EqualTo(linux.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP),
 			},
 		},
-		unix.SYS_WAITID: seccomp.PerArg{
-			seccomp.EqualTo(unix.P_PID),
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.WEXITED | unix.WNOHANG | unix.WNOWAIT),
+		unix.SYS_WAITID: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.EqualTo(unix.P_PIDFD),
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.WEXITED | unix.WNOHANG | unix.WNOWAIT),
+			},
+			seccomp.PerArg{
+				seccomp.EqualTo(unix.P_PIDFD),
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.WEXITED | unix.WNOHANG | unix.WALL),
+			},
+			seccomp.PerArg{
+				seccomp.EqualTo(unix.P_PID),
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.WALL | unix.WSTOPPED | unix.WEXITED | unix.WNOWAIT),
+			},
+			seccomp.PerArg{
+				seccomp.EqualTo(unix.P_PID),
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.WALL | unix.WSTOPPED | unix.WNOHANG),
+			},
 		},
 		unix.SYS_SETPRIORITY: seccomp.PerArg{
 			seccomp.EqualTo(unix.PRIO_PROCESS),

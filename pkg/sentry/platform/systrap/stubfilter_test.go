@@ -740,21 +740,8 @@ func newTestStub(t *testing.T) *thread {
 		t.Fatalf("cannot create stub: %v", err)
 	}
 	t.Cleanup(func() {
-		// The stub may be in any state, including ptrace exit stop
-		// (that `thread.wait` may already have consumed) or reaped,
-		// so do not use `thread.destroy`. Resume before each wait,
-		// as stopped stubs may have no new event.
-		unix.Kill(int(th.tgid), unix.SIGKILL)
-		for {
-			unix.PtraceCont(int(th.tid), 0)
-			var status unix.WaitStatus
-			_, err := unix.Wait4(int(th.tid), &status, unix.WALL, nil)
-			if err == unix.EINTR {
-				continue
-			}
-			if err != nil || status.Exited() || status.Signaled() {
-				return
-			}
+		if th.pidfd != 0 {
+			th.destroyTraced()
 		}
 	})
 	return th

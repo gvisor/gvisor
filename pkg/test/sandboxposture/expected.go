@@ -212,6 +212,8 @@ type ExpectedOpts struct {
 	NetworkMode          string
 	EnableRaw            bool
 	RequiresCapSysPtrace bool
+	// Platform is the gVisor platform the sandbox runs on.
+	Platform             string
 	SpecHasUserNamespace bool
 	NetNamespaceTarget   string
 	CgoEnabled           bool
@@ -377,6 +379,10 @@ func expectedFDs(opts ExpectedOpts) FDTable {
 			FDAnonPrefix+"seccomp-notify",
 			FDMemfdPrefix+"systrap-memory",
 		)
+	}
+	if opts.Platform == "systrap" {
+		// systrap holds a pidfd for each stub process and stub thread.
+		classes = append(classes, FDAnonPrefix+"pidfd")
 	}
 	hasDirs := false
 	if opts.DirectFS && !opts.NoDirectFSMounts {
