@@ -314,6 +314,10 @@ type Loader struct {
 	// +checklocks:mu
 	processes map[execID]*execProcess
 
+	// nextGoferMonitorID distinguishes attempts across container ID reuse.
+	// +checklocks:mu
+	nextGoferMonitorID uint64
+
 	// containerIDs store container names and IDs to assist with restore and container
 	// naming when user didn't provide one.
 	//
@@ -446,6 +450,9 @@ type execID struct {
 type execProcess struct {
 	// tg will be nil for containers that haven't started yet.
 	tg *kernel.ThreadGroup
+
+	// goferMonitorID is zero before the first start attempt and after kernel replacement.
+	goferMonitorID uint64
 
 	// tty will be nil if the process is not attached to a terminal.
 	tty *host.TTYFileDescription
@@ -2073,7 +2080,22 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 // startGoferMonitor runs a goroutine to monitor gofer's health. It polls on
 // the gofer FD looking for disconnects, and kills the container processes if
 // the gofer connection disconnects.
+//
+// +checklocks:l.mu
 func (l *Loader) startGoferMonitor(info *containerInfo) {
+	monitorID, goferFD := l.prepareGoferMonitor(info)
+	if goferFD >= 0 {
+		go l.monitorGofer(info.cid, goferFD, monitorID)
+	}
+}
+
+// prepareGoferMonitor assigns a new start attempt and selects its connection.
+//
+// +checklocks:l.mu
+func (l *Loader) prepareGoferMonitor(info *containerInfo) (uint64, int) {
+	l.nextGoferMonitorID++
+	monitorID := l.nextGoferMonitorID
+	l.processes[execID{cid: info.cid}].goferMonitorID = monitorID
 	// We need to pick a suitable gofer connection that is expected to be alive
 	// for the entire container lifecycle. Only the following can be used:
 	// 1. Rootfs gofer connection
@@ -2088,15 +2110,24 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 	}
 	if goferFD < 0 {
 		log.Warningf("could not find a suitable gofer FD to monitor")
-		return
 	}
-	go l.monitorGofer(info.cid, goferFD)
+	return monitorID, goferFD
+}
+
+// invalidateGoferMonitorsLocked fences callbacks attached to the replaced kernel.
+// A callback validates its ID under mu before it can read the kernel pointer.
+//
+// +checklocks:l.mu
+func (l *Loader) invalidateGoferMonitorsLocked() {
+	for _, proc := range l.processes {
+		proc.goferMonitorID = 0
+	}
 }
 
 // monitorGofer waits for goferFD to disconnect and kills cid's processes if
 // any task in cid has not yet begun exiting. It returns true if SIGKILL was
 // sent (for testing).
-func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+func (l *Loader) monitorGofer(cid string, goferFD int, monitorID uint64) bool {
 	log.Debugf("Monitoring gofer health for container %q", cid)
 	events := []unix.PollFd{
 		{
@@ -2113,9 +2144,21 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
-	tg, err := l.threadGroupFromID(execID{cid: cid})
-	if tg == nil {
-		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.killContainerForGoferLocked(cid, monitorID)
+}
+
+// killContainerForGoferLocked kills the tasks of the monitored container instance.
+//
+// +checklocks:l.mu
+func (l *Loader) killContainerForGoferLocked(cid string, monitorID uint64) bool {
+	instance := l.processes[execID{cid: cid}]
+	if instance == nil || instance.goferMonitorID != monitorID {
+		return false
+	}
+	if instance.tg == nil {
+		log.Debugf("Gofer socket disconnected for container %q, no running thread group; skipping SIGKILL", cid)
 		return false
 	}
 	if !l.k.HasNonExitingContainerTasks(cid) {
@@ -2123,7 +2166,7 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		return false
 	}
 	log.Infof("Gofer socket disconnected, killing container %q", cid)
-	if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
+	if err := l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
 		log.Warningf("Error killing container %q after gofer stopped: %s", cid, err)
 	}
 	return true

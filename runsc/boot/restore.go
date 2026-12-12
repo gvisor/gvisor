@@ -423,6 +423,11 @@ func (r *restorer) restore(l *Loader) error {
 	// Start the old watchdog before replacing it with a new one below.
 	l.watchdog.Start()
 
+	// Monitors attached to the replaced kernel must not identify restored tasks.
+	l.mu.Lock()
+	l.invalidateGoferMonitorsLocked()
+	l.mu.Unlock()
+
 	// Release the kernel and replace it with a new one that will be restored into.
 	var oldNvidiaDriverVersion nvconf.DriverVersion
 	if l.k != nil {
@@ -675,7 +680,7 @@ func (r *restorer) restore(l *Loader) error {
 	// Refresh the control server with the newly created kernel.
 	l.ctrl.refreshHandlers()
 
-	// Release `l.mu` before calling into callbacks.
+	// Release the loader lock before calling into callbacks.
 	cu.Clean()
 
 	l.lifecycleCPUs.releaseForRestore()

@@ -2771,9 +2771,12 @@ func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
 	}
 	defer unix.Close(fds[0])
 
+	l.mu.Lock()
+	monitorID := l.processes[execID{cid: "foo"}].goferMonitorID
+	l.mu.Unlock()
 	killed := make(chan bool, 1)
 	go func() {
-		killed <- l.monitorGofer("foo", fds[0])
+		killed <- l.monitorGofer("foo", fds[0], monitorID)
 	}()
 	if err := unix.Close(fds[1]); err != nil {
 		t.Fatalf("Close peer: %v", err)
@@ -2836,73 +2839,219 @@ func TestGoferMonitorKillsRunningContainer(t *testing.T) {
 	}
 }
 
-func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
+func TestGoferMonitorSkipsReusedContainer(t *testing.T) {
 	spec := testSpec()
-	spec.Process.Args = []string{"/bin/sleep", "60"}
+	spec.Process.Args = []string{"/bin/sleep", "1000"}
 	l, cleanup, err := createLoader(testConfig(), spec)
 	if err != nil {
-		t.Fatalf("createLoader: %v", err)
+		t.Fatalf("creating loader: %v", err)
 	}
-	defer l.Destroy()
 	defer cleanup()
-
-	var wg sync.WaitGroup
-	wg.Add(1)
+	defer l.Destroy()
+	started := make(chan struct{})
 	go func() {
 		<-l.ctrl.manager.startResultChan
-		wg.Done()
+		close(started)
 	}()
 	if err := l.Run(); err != nil {
-		t.Fatalf("l.Run: %v", err)
+		t.Fatalf("starting loader: %v", err)
 	}
-	wg.Wait()
-
-	tg, err := l.threadGroupFromID(execID{cid: "foo"})
-	if err != nil {
-		t.Fatalf("threadGroupFromID: %v", err)
-	}
-
-	// Queue an AIO goroutine that stays blocked so Kernel.Pause() would hang on
-	// aioGoroutines.Wait(). signalAllProcesses must still succeed and kill the
-	// container without pausing the kernel.
-	aioStarted := make(chan struct{})
-	unblockAIO := make(chan struct{})
-	defer close(unblockAIO)
-
-	tg.Leader().QueueAIO(func(context.Context) {
-		close(aioStarted)
-		<-unblockAIO
-	})
-	<-aioStarted
-
-	sigErr := make(chan error, 1)
-	go func() {
-		sigErr <- l.signalAllProcesses("foo", int32(linux.SIGKILL))
+	<-started
+	defer func() {
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.WaitExit()
 	}()
-	select {
-	case err := <-sigErr:
+	if !l.k.HasNonExitingContainerTasks("foo") {
+		t.Fatal("replacement has no running task")
+	}
+	newSocket := func() *fd.FD {
+		t.Helper()
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 		if err != nil {
-			t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("signalAllProcesses blocked while an AIO goroutine prevented Kernel.Pause")
-	}
-
-	if l.k.IsPaused() {
-		t.Fatal("kernel is paused after signalAllProcesses")
-	}
-
-	done := make(chan linux.WaitStatus, 1)
-	go func() {
-		done <- l.WaitExit()
-	}()
-	select {
-	case status := <-done:
-		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
-			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+		if err := unix.Close(fds[1]); err != nil {
+			unix.Close(fds[0])
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
+		conn := fd.New(fds[0])
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	first, second := newSocket(), newSocket()
+	l.mu.Lock()
+	instance := l.processes[execID{cid: "foo"}]
+	monitorID := instance.goferMonitorID
+	replacement := *instance
+	replacement.goferMonitorID = 0
+	l.processes[execID{cid: "foo"}] = &replacement
+	info := &containerInfo{
+		cid:             "foo",
+		goferMountConfs: []specutils.GoferMountConf{{Lower: specutils.Erofs}},
+		devGoferFD:      first,
+	}
+	firstID, firstFD := l.prepareGoferMonitor(info)
+	info.devGoferFD = second
+	secondID, secondFD := l.prepareGoferMonitor(info)
+	installedID := replacement.goferMonitorID
+	l.mu.Unlock()
+	if firstFD != first.FD() || secondFD != second.FD() || firstFD == secondFD {
+		t.Fatalf("start attempts selected gofer FDs %d and %d, want distinct socket FDs", firstFD, secondFD)
+	}
+	if monitorID == 0 || firstID == 0 || secondID == 0 || firstID == monitorID || firstID == secondID || installedID != secondID {
+		t.Fatal("socket-backed start attempts did not install distinct gofer monitor IDs")
+	}
+	// Use the production poll-and-kill path after both registrations. No
+	// fixture goroutine may keep polling a descriptor after cleanup closes it.
+	if l.monitorGofer("foo", firstFD, monitorID) {
+		t.Fatal("old container's gofer monitor killed the replacement")
+	}
+	if l.monitorGofer("foo", firstFD, firstID) {
+		t.Fatal("old socket-backed start attempt killed the replacement")
+	}
+	l.mu.Lock()
+	info.devGoferFD = nil
+	_, unmonitoredFD := l.prepareGoferMonitor(info)
+	l.mu.Unlock()
+	if unmonitoredFD != -1 {
+		t.Fatalf("unmonitored retry selected FD %d, want -1", unmonitoredFD)
+	}
+	if l.monitorGofer("foo", secondFD, secondID) {
+		t.Fatal("monitor predating an unmonitored retry killed the replacement")
+	}
+	if !l.k.HasNonExitingContainerTasks("foo") {
+		t.Fatal("replacement stopped after the old gofer disconnected")
+	}
+	// Keep the nil-kernel replacement window separate from the running
+	// loader, whose signal-forwarding goroutine still uses its kernel.
+	restoring := &Loader{processes: map[execID]*execProcess{
+		{cid: "foo"}: {tg: &kernel.ThreadGroup{}},
+	}}
+	restoring.mu.Lock()
+	info.devGoferFD = second
+	restoreID, restoreFD := restoring.prepareGoferMonitor(info)
+	restoring.invalidateGoferMonitorsLocked()
+	restoring.mu.Unlock()
+	if restoreID == 0 || restoreFD != secondFD {
+		t.Fatalf("restore fixture registration = %d/%d, want nonzero ID and FD %d", restoreID, restoreFD, secondFD)
+	}
+	// The invalidated socket-backed callback must reject its ID before it
+	// can access the missing kernel.
+	if restoring.monitorGofer("foo", restoreFD, restoreID) {
+		t.Fatal("invalidated monitor reached the replacement kernel")
+	}
+}
+
+func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
+	for _, monitor := range []bool{false, true} {
+		name := "direct signal"
+		if monitor {
+			name = "gofer disconnect"
+		}
+		t.Run(name, func(t *testing.T) {
+			spec := testSpec()
+			spec.Process.Args = []string{"/bin/sleep", "60"}
+			l, cleanup, err := createLoader(testConfig(), spec)
+			if err != nil {
+				t.Fatalf("createLoader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				<-l.ctrl.manager.startResultChan
+				wg.Done()
+			}()
+			if err := l.Run(); err != nil {
+				t.Fatalf("l.Run: %v", err)
+			}
+			wg.Wait()
+
+			tg, err := l.threadGroupFromID(execID{cid: "foo"})
+			if err != nil {
+				t.Fatalf("threadGroupFromID: %v", err)
+			}
+
+			// Queue an AIO goroutine that stays blocked so Kernel.Pause() would hang on
+			// aioGoroutines.Wait(). Both signal paths must still kill the
+			// container without pausing the kernel.
+			aioStarted := make(chan struct{})
+			unblockAIO := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseAIO := func() { releaseOnce.Do(func() { close(unblockAIO) }) }
+			defer releaseAIO()
+
+			tg.Leader().QueueAIO(func(context.Context) {
+				close(aioStarted)
+				<-unblockAIO
+			})
+			<-aioStarted
+
+			sigErr := make(chan error, 1)
+			if monitor {
+				fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Close(fds[0])
+				unix.Close(fds[1])
+				l.mu.Lock()
+				l.nextGoferMonitorID++
+				monitorID := l.nextGoferMonitorID
+				l.processes[execID{cid: "foo"}].goferMonitorID = monitorID
+				l.mu.Unlock()
+				go func() {
+					if !l.monitorGofer("foo", fds[0], monitorID) {
+						sigErr <- fmt.Errorf("current gofer monitor did not send SIGKILL")
+						return
+					}
+					sigErr <- nil
+				}()
+			} else {
+				go func() {
+					sigErr <- l.signalAllProcesses("foo", int32(linux.SIGKILL))
+				}()
+			}
+			signalJoined := false
+			defer func() {
+				releaseAIO()
+				if !signalJoined {
+					select {
+					case <-sigErr:
+					case <-time.After(5 * time.Second):
+						t.Error("container signal did not finish during cleanup")
+					}
+				}
+			}()
+			select {
+			case err := <-sigErr:
+				signalJoined = true
+				if err != nil {
+					t.Fatalf("container SIGKILL: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("container SIGKILL blocked while an AIO goroutine prevented Kernel.Pause")
+			}
+
+			if l.k.IsPaused() {
+				t.Fatal("kernel is paused after container SIGKILL")
+			}
+
+			done := make(chan linux.WaitStatus, 1)
+			go func() {
+				done <- l.WaitExit()
+			}()
+			select {
+			case status := <-done:
+				if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+					t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("container did not exit after SIGKILL")
+			}
+		})
 	}
 }
 
