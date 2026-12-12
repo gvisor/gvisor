@@ -1490,11 +1490,13 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 
 	case linux.PTRACE_GETSIGINFO:
 		t.tg.pidns.owner.mu.RLock()
-		defer t.tg.pidns.owner.mu.RUnlock()
 		if target.ptraceSiginfo == nil {
+			t.tg.pidns.owner.mu.RUnlock()
 			return linuxerr.EINVAL
 		}
-		_, err := target.ptraceSiginfo.CopyOut(t, data)
+		info := *target.ptraceSiginfo
+		t.tg.pidns.owner.mu.RUnlock()
+		_, err := info.CopyOut(t, data)
 		return err
 
 	case linux.PTRACE_SETSIGINFO:
@@ -1537,8 +1539,9 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 
 	case linux.PTRACE_GETEVENTMSG:
 		t.tg.pidns.owner.mu.RLock()
-		defer t.tg.pidns.owner.mu.RUnlock()
-		_, err := primitive.CopyUint64Out(t, hostarch.Addr(data), target.ptraceEventMsg)
+		msg := target.ptraceEventMsg
+		t.tg.pidns.owner.mu.RUnlock()
+		_, err := primitive.CopyUint64Out(t, data, msg)
 		return err
 
 	// PEEKSIGINFO is unimplemented but seems to have no users anywhere.

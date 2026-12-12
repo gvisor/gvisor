@@ -17,6 +17,7 @@
 
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/aio_abi.h>
 #include <linux/capability.h>
 #include <poll.h>
 #include <sched.h>
@@ -26,6 +27,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -33,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -3225,6 +3228,250 @@ TEST_F(Cgroup2Test, MemoryOOMGroup) {
               IsPosixErrorOkAndHolds("0\n"));
   EXPECT_THAT(parent.ReadControlFile("memory.oom.group"),
               IsPosixErrorOkAndHolds("1\n"));
+}
+
+TEST_F(Cgroup2Test, IOStatDoesNotCountPipeTraffic) {
+  DisableSave ds;
+  const bool gvisor = IsRunningOnGvisor();
+  const std::string controllers =
+      ASSERT_NO_ERRNO_AND_VALUE(c().ReadControlFile("cgroup.controllers"));
+  const std::vector<std::string> available = absl::StrSplit(
+      controllers, absl::ByAnyChar(" \n"), absl::SkipEmpty());
+  SKIP_IF(!gvisor &&
+          std::find(available.begin(), available.end(), "io") == available.end());
+  ASSERT_THAT(available, ::testing::Contains("io"));
+  ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+io"));
+  Cgroup child = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("io"));
+
+  std::optional<TempPath> backing;
+  FileDescriptor backing_fd;
+  struct stat st = {};
+  if (gvisor) {
+    backing.emplace(ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile()));
+    ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(backing->path())));
+    backing_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(backing->path(), O_RDWR | O_DIRECT));
+    ASSERT_THAT(fstat(backing_fd.get(), &st), SyscallSucceeds());
+  }
+
+  int start_pipe[2];
+  int ready_pipe[2];
+  ASSERT_THAT(pipe2(start_pipe, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor start_read(start_pipe[0]);
+  FileDescriptor start_write(start_pipe[1]);
+  ASSERT_THAT(pipe2(ready_pipe, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor ready_read(ready_pipe[0]);
+  FileDescriptor ready_write(ready_pipe[1]);
+  constexpr int kTransfer = 4096;
+  const pid_t pid = fork();
+  ASSERT_THAT(pid, SyscallSucceeds());
+  if (pid == 0) {
+    start_write.CloseSignalSafe();
+    ready_read.CloseSignalSafe();
+    char byte;
+    if (read(start_read.get(), &byte, 1) != 1) {
+      _exit(1);
+    }
+    if (gvisor) {
+      alignas(kTransfer) char buf[kTransfer] = {'v'};
+      if (pwrite(backing_fd.get(), buf, sizeof(buf), 0) != kTransfer) {
+        _exit(2);
+      }
+      buf[0] = '\0';
+      if (pread(backing_fd.get(), buf, sizeof(buf), 0) != kTransfer ||
+          buf[0] != 'v') {
+        _exit(2);
+      }
+    }
+    if (write(ready_write.get(), "x", 1) != 1 ||
+        read(start_read.get(), &byte, 1) != 1) {
+      _exit(3);
+    }
+    int data_pipe[2];
+    if (pipe(data_pipe) != 0 || write(data_pipe[1], "x", 1) != 1 ||
+        read(data_pipe[0], &byte, 1) != 1) {
+      _exit(4);
+    }
+    _exit(0);
+  }
+  start_read.reset();
+  ready_write.reset();
+  bool reaped = false;
+  auto reap = Cleanup([&] {
+    if (!reaped) {
+      kill(pid, SIGKILL);
+      waitpid(pid, nullptr, 0);
+    }
+  });
+  ASSERT_NO_ERRNO(child.Enter(pid));
+  const auto initial = ASSERT_NO_ERRNO_AND_VALUE(child.ReadControlFile("io.stat"));
+  ASSERT_THAT(write(start_write.get(), "x", 1), SyscallSucceedsWithValue(1));
+  char ready;
+  ASSERT_THAT(RetryEINTR(read)(ready_read.get(), &ready, 1),
+              SyscallSucceedsWithValue(1));
+  const auto transferred =
+      ASSERT_NO_ERRNO_AND_VALUE(child.ReadControlFile("io.stat"));
+  if (gvisor) {
+    const auto device = absl::StrCat(major(st.st_dev), ":", minor(st.st_dev), " ");
+    const std::vector<std::string> before =
+        absl::StrSplit(initial, '\n', absl::SkipEmpty());
+    const std::vector<std::string> after =
+        absl::StrSplit(transferred, '\n', absl::SkipEmpty());
+    EXPECT_THAT(before, ::testing::Not(::testing::Contains(
+                            ::testing::StartsWith(device))));
+    EXPECT_THAT(after, ::testing::Contains(absl::StrCat(
+                           device, "rbytes=", kTransfer, " wbytes=", kTransfer,
+                           " rios=1 wios=1 dbytes=0 dios=0")));
+  }
+
+  ASSERT_THAT(write(start_write.get(), "x", 1), SyscallSucceedsWithValue(1));
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0), SyscallSucceedsWithValue(pid));
+  reaped = true;
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+  EXPECT_THAT(child.ReadControlFile("io.stat"),
+              IsPosixErrorOkAndHolds(transferred));
+}
+
+TEST_F(Cgroup2Test, IOMaxPacesGoferAndAsyncCompletion) {
+  DisableSave ds;
+  SKIP_IF(!IsRunningOnGvisor());
+  ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+io"));
+  Cgroup child = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("limited"));
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(file.path())));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR | O_DIRECT));
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  const auto device = absl::StrCat(major(st.st_dev), ":", minor(st.st_dev));
+  alignas(4096) char data[4096] = {'g'};
+  ASSERT_NO_ERRNO(child.WriteControlFile(
+      "io.max", absl::StrCat(device, " rbps=16384 wiops=4")));
+  EXPECT_THAT(child.ReadControlFile("io.max"),
+              IsPosixErrorOkAndHolds(absl::StrCat(
+                  device, " rbps=16384 wbps=max riops=max wiops=4\n")));
+  ASSERT_THAT(ftruncate(fd.get(), sizeof(data)), SyscallSucceeds());
+  ASSERT_NO_ERRNO(child.Enter(getpid()));
+  const auto start = absl::Now();
+  ASSERT_THAT(pread(fd.get(), data, sizeof(data), 0),
+              SyscallSucceedsWithValue(sizeof(data)));
+  EXPECT_GE(absl::Now() - start, absl::Milliseconds(200));
+
+  aio_context_t aio = 0;
+  ASSERT_THAT(syscall(__NR_io_setup, 1, &aio), SyscallSucceeds());
+  auto destroy = Cleanup([&] { syscall(__NR_io_destroy, aio); });
+  struct iocb cb = {};
+  cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+  cb.aio_fildes = fd.get();
+  cb.aio_buf = reinterpret_cast<uintptr_t>(data);
+  cb.aio_nbytes = sizeof(data);
+  struct iocb* requests[] = {&cb};
+  const auto submit = absl::Now();
+  ASSERT_THAT(syscall(__NR_io_submit, aio, 1, requests),
+              SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(RestoreOriginalCgroup());
+  struct io_event event = {};
+  struct timespec timeout = {10, 0};
+  ASSERT_THAT(syscall(__NR_io_getevents, aio, 1, 1, &event, &timeout),
+              SyscallSucceedsWithValue(1));
+  ASSERT_EQ(event.res, sizeof(data));
+  EXPECT_GE(absl::Now() - submit, absl::Milliseconds(200));
+  const auto stat = ASSERT_NO_ERRNO_AND_VALUE(child.ReadControlFile("io.stat"));
+  EXPECT_THAT(stat, ::testing::HasSubstr(absl::StrCat(
+                        device, " rbytes=4096 wbytes=4096 rios=1 wios=1 ")));
+  ASSERT_NO_ERRNO(child.WriteControlFile(
+      "io.max", absl::StrCat(device, " rbps=max wiops=max")));
+  EXPECT_THAT(child.ReadControlFile("io.max"), IsPosixErrorOkAndHolds(""));
+}
+
+TEST_F(Cgroup2Test, IOWeightSharesContendedGoferReads) {
+  DisableSave ds;
+  SKIP_IF(!IsRunningOnGvisor());
+  ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+io"));
+  Cgroup light = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("light"));
+  Cgroup heavy = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("heavy"));
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(file.path())));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR | O_DIRECT));
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  const auto device = absl::StrCat(major(st.st_dev), ":", minor(st.st_dev));
+  alignas(4096) char data[1024 * 1024] = {'g'};
+  ASSERT_NO_ERRNO(
+      heavy.WriteControlFile("io.weight", absl::StrCat(device, " 1600")));
+  EXPECT_THAT(
+      heavy.ReadControlFile("io.weight"),
+      IsPosixErrorOkAndHolds(absl::StrCat("default 100\n", device, " 1600\n")));
+  ASSERT_THAT(ftruncate(fd.get(), sizeof(data)), SyscallSucceeds());
+
+  // Use 1 MiB reads so the device stays busy while workers report results.
+  int start[2], results[2];
+  ASSERT_THAT(pipe2(start, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor start_read(start[0]), start_write(start[1]);
+  ASSERT_THAT(pipe2(results, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor result_read(results[0]), result_write(results[1]);
+  std::vector<pid_t> workers;
+  auto reap = Cleanup([&] {
+    for (pid_t pid : workers) {
+      kill(pid, SIGKILL);
+    }
+    for (pid_t pid : workers) {
+      RetryEINTR(waitpid)(pid, nullptr, 0);
+    }
+  });
+  constexpr int kWorkers = 16;
+  for (int i = 0; i < kWorkers; ++i) {
+    const char group = i % 2 == 0 ? 'l' : 'h';
+    const pid_t pid = fork();
+    ASSERT_THAT(pid, SyscallSucceeds());
+    if (pid == 0) {
+      start_write.CloseSignalSafe();
+      result_read.CloseSignalSafe();
+      char token;
+      if (read(start_read.get(), &token, 1) != 1) {
+        _exit(1);
+      }
+      for (;;) {
+        if (pread(fd.get(), data, sizeof(data), 0) != sizeof(data)) {
+          const char error = 'e';
+          if (write(result_write.get(), &error, 1) != 1) {
+            _exit(3);
+          }
+          _exit(2);
+        }
+        if (write(result_write.get(), &group, 1) != 1) {
+          _exit(3);
+        }
+      }
+    }
+    workers.push_back(pid);
+    ASSERT_NO_ERRNO((group == 'h' ? heavy : light).Enter(pid));
+  }
+  start_read.reset();
+  result_write.reset();
+  char tokens[kWorkers] = {};
+  ASSERT_THAT(write(start_write.get(), tokens, sizeof(tokens)),
+              SyscallSucceedsWithValue(kWorkers));
+  int light_reads = 0, heavy_reads = 0;
+  constexpr int kWarmup = 32;
+  for (int i = 0; i < kWarmup + 384; ++i) {
+    char group;
+    ASSERT_THAT(RetryEINTR(read)(result_read.get(), &group, 1),
+                SyscallSucceedsWithValue(1));
+    ASSERT_NE(group, 'e');
+    if (i >= kWarmup) {
+      (group == 'h' ? heavy_reads : light_reads)++;
+    }
+  }
+  EXPECT_GT(light_reads, 0);
+  EXPECT_GT(heavy_reads, 2 * light_reads);
+  ASSERT_NO_ERRNO(
+      heavy.WriteControlFile("io.weight", absl::StrCat(device, " default")));
+  EXPECT_THAT(heavy.ReadControlFile("io.weight"),
+              IsPosixErrorOkAndHolds("default 100\n"));
 }
 
 TEST_F(Cgroup2Test, CpuLimits) {

@@ -45,6 +45,7 @@ type savedDentryRW struct {
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
+	ctx = maintenanceIO(ctx)
 	if len(fs.iopts.UniqueID.Path) == 0 {
 		return fmt.Errorf("gofer.filesystem with no UniqueID cannot be saved")
 	}
@@ -267,6 +268,7 @@ func (d *dentry) loadParent(_ goContext.Context, parent *dentry) {
 // CompleteRestore implements
 // vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
 func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
+	ctx = maintenanceIO(ctx)
 	fs.renameMu.Lock()
 	defer fs.renameMu.Unlock()
 	if fs.opts.directfs.enabled && procSelfFD < 0 {
@@ -356,7 +358,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		}
 	}
 
-	fs.releaseDevMinors(prevDevMinors)
+	if err := fs.reconcileDevMinors(prevDevMinors); err != nil {
+		return err
+	}
 
 	// Discard state only required during restore.
 	fs.savedDeletedOpenDentries = nil
@@ -521,7 +525,7 @@ func (fd *specialFileFD) completeRestore(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to open handle for specialFileFD for %q: %w", genericDebugPathname(d.inode.fs, d), err)
 	}
-	fd.handle = h
+	fd.installHandle(h, d.inode)
 	fd.mmapFile.SetFD(int(h.fd))
 
 	if h.fd < 0 && !fd.queue.IsEmpty() {

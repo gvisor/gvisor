@@ -18,6 +18,7 @@ import (
 	"slices"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -28,14 +29,38 @@ var pageSize = uint64(hostarch.PageSize)
 
 func TestDirtySet(t *testing.T) {
 	var set DirtySet
-	set.MarkDirty(memmap.MappableRange{Start: 0, End: 2 * pageSize})
-	set.KeepDirty(memmap.MappableRange{Start: pageSize, End: 2 * pageSize})
+	set.MarkDirty(memmap.MappableRange{Start: 0, End: 2 * pageSize}, nil)
+	set.KeepDirty(memmap.MappableRange{Start: pageSize, End: 2 * pageSize}, nil)
 	set.MarkClean(memmap.MappableRange{Start: 0, End: 2 * pageSize})
 	want := []DirtyFlatSegment{
 		{pageSize, 2 * pageSize, DirtyInfo{Keep: true}},
 	}
 	if got := set.ExportSlice(); !slices.Equal(got, want) {
 		t.Errorf("set:\n\tgot %v,\n\twant %v", got, want)
+	}
+}
+
+type mappingWriter int
+
+func (w mappingWriter) WritebackContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mappingWriterKey{}, w)
+}
+
+type mappingWriterKey struct{}
+
+func TestDirtyMappingOwnerHandoff(t *testing.T) {
+	var set DirtySet
+	defer set.RemoveAllAndAccount()
+	both := memmap.MappableRange{End: 2 * pageSize}
+	first := memmap.MappableRange{End: pageSize}
+	set.KeepDirty(both, mappingWriter(1))
+	set.AllowClean(first)
+	set.KeepDirty(both, mappingWriter(2))
+	for page, want := range []mappingWriter{2, 1} {
+		info := set.FindSegment(uint64(page) * pageSize).Value()
+		if got := info.writebackContext(context.Background()).Value(mappingWriterKey{}); got != want {
+			t.Errorf("writeback owner for page %d = %v, want %d", page, got, want)
+		}
 	}
 }
 
@@ -46,7 +71,7 @@ func TestDirtySetAccounting(t *testing.T) {
 	var set DirtySet
 
 	// Mark 2 pages dirty - should increment dirty counter
-	set.MarkDirty(memmap.MappableRange{Start: 0, End: 2 * pageSize})
+	set.MarkDirty(memmap.MappableRange{Start: 0, End: 2 * pageSize}, nil)
 	dirty, _ := usage.DirtyMemoryAccounting.Copy()
 	expectedDirty := initialDirty + 2*pageSize
 	if dirty != expectedDirty {
@@ -54,14 +79,14 @@ func TestDirtySetAccounting(t *testing.T) {
 	}
 
 	// Mark overlapping range dirty - should not double-count
-	set.MarkDirty(memmap.MappableRange{Start: 0, End: pageSize})
+	set.MarkDirty(memmap.MappableRange{Start: 0, End: pageSize}, nil)
 	dirty, _ = usage.DirtyMemoryAccounting.Copy()
 	if dirty != expectedDirty {
 		t.Errorf("after overlapping MarkDirty: dirty = %d, want %d", dirty, expectedDirty)
 	}
 
 	// Mark 1 more page dirty
-	set.MarkDirty(memmap.MappableRange{Start: 2 * pageSize, End: 3 * pageSize})
+	set.MarkDirty(memmap.MappableRange{Start: 2 * pageSize, End: 3 * pageSize}, nil)
 	dirty, _ = usage.DirtyMemoryAccounting.Copy()
 	expectedDirty += pageSize
 	if dirty != expectedDirty {
@@ -69,7 +94,7 @@ func TestDirtySetAccounting(t *testing.T) {
 	}
 
 	// MarkClean should decrement (but not for Keep segments)
-	set.KeepDirty(memmap.MappableRange{Start: pageSize, End: 2 * pageSize})
+	set.KeepDirty(memmap.MappableRange{Start: pageSize, End: 2 * pageSize}, nil)
 	set.MarkClean(memmap.MappableRange{Start: 0, End: 3 * pageSize})
 	dirty, _ = usage.DirtyMemoryAccounting.Copy()
 	// Only the Keep segment remains, so we lost 2 pages (0-1 and 2-3)

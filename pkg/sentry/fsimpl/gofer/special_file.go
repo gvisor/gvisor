@@ -93,10 +93,10 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 	ftype := d.inode.fileType()
 	seekable := ftype == linux.S_IFREG || ftype == linux.S_IFCHR || ftype == linux.S_IFBLK
 	fd := &specialFileFD{
-		handle:        h,
 		isRegularFile: ftype == linux.S_IFREG,
 		seekable:      seekable,
 	}
+	fd.installHandle(h, d.inode)
 	fd.LockFD.Init(&d.inode.locks)
 	if err := fd.initWaitQueue(ftype); err != nil {
 		return nil, err
@@ -125,6 +125,13 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 		fsmetric.GoferOpens9P.Increment()
 	}
 	return fd, nil
+}
+
+func (fd *specialFileFD) installHandle(h handle, i *inode) {
+	if fd.isRegularFile {
+		h.storage = i
+	}
+	fd.handle = h
 }
 
 // initWaitQueue attaches the file's waiters to its host descriptor on open
@@ -223,6 +230,12 @@ func (fd *specialFileFD) Allocate(ctx context.Context, mode, offset, length uint
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *specialFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
+	return readWithAdmission(ctx, func(ctx context.Context) (int64, error) {
+		return fd.preadOnce(ctx, dst, offset, opts)
+	})
+}
+
+func (fd *specialFileFD) preadOnce(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	start := fsmetric.StartReadWait()
 	defer func() {
 		if fd.handle.fd >= 0 {
@@ -304,6 +317,12 @@ func (fd *specialFileFD) PWrite(ctx context.Context, src usermem.IOSequence, off
 // pwrite returns the number of bytes written, final offset, error. The final
 // offset should be ignored by PWrite.
 func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+	return writeWithAdmission(ctx, offset, func(ctx context.Context) (int64, int64, error) {
+		return fd.pwriteOnce(ctx, src, offset, opts)
+	})
+}
+
+func (fd *specialFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
 	if fd.seekable && offset < 0 {
 		return 0, offset, linuxerr.EINVAL
 	}
@@ -399,7 +418,7 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		offset += n
 	}
 	// Update file size for regular files.
-	if fd.isRegularFile {
+	if fd.isRegularFile && n > 0 {
 		// d.inode.metadataMu is already locked at this point.
 		if uint64(offset) > d.inode.size.RacyLoad() {
 			d.inode.dataMu.Lock()

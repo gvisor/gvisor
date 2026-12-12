@@ -604,6 +604,12 @@ func (mm *MemoryManager) handleASIOFault(ctx context.Context, addr hostarch.Addr
 	mm.activeMu.Lock()
 	pseg, pend, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
 	mm.mappingMu.RUnlock()
+	if wait, ok := err.(memmap.BackingIOWait); ok {
+		mm.activeMu.Unlock()
+		return memmap.RetryBackingIO(context.WithValue(ctx, memmap.UserCopyIOKey{}, true), wait, func(ctx context.Context) error {
+			return mm.handleASIOFault(ctx, addr, ioar, at)
+		})
+	}
 	if pendaddr := pend.Start(); pendaddr < ar.End {
 		if pendaddr <= ar.Start {
 			mm.activeMu.Unlock()
@@ -654,6 +660,8 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	}
 	mm.activeMu.RUnlock()
 
+	original := ar
+
 	// Ensure that we have usable vmas.
 	mm.mappingMu.RLock()
 	vseg, vend, verr := mm.getVMAsLocked(ctx, ar, at, ignorePermissions)
@@ -669,6 +677,16 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	mm.activeMu.Lock()
 	pseg, pend, perr := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
 	mm.mappingMu.RUnlock()
+	if wait, ok := perr.(memmap.BackingIOWait); ok {
+		mm.activeMu.Unlock()
+		var n int64
+		err := memmap.RetryBackingIO(context.WithValue(ctx, memmap.UserCopyIOKey{}, true), wait, func(ctx context.Context) error {
+			var err error
+			n, err = mm.withInternalMappings(ctx, original, at, ignorePermissions, f)
+			return err
+		})
+		return n, err
+	}
 	if pendaddr := pend.Start(); pendaddr < ar.End {
 		if pendaddr <= ar.Start {
 			mm.activeMu.Unlock()
@@ -752,6 +770,16 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	mm.activeMu.Lock()
 	pars, perr := mm.getVecPMAsLocked(ctx, vars, at, true /* callerIndirectCommit */)
 	mm.mappingMu.RUnlock()
+	if wait, ok := perr.(memmap.BackingIOWait); ok {
+		mm.activeMu.Unlock()
+		var n int64
+		err := memmap.RetryBackingIO(context.WithValue(ctx, memmap.UserCopyIOKey{}, true), wait, func(ctx context.Context) error {
+			var err error
+			n, err = mm.withVecInternalMappings(ctx, ars, at, ignorePermissions, f)
+			return err
+		})
+		return n, err
+	}
 	if pars.NumBytes() == 0 {
 		mm.activeMu.Unlock()
 		return 0, translateIOError(ctx, perr)
