@@ -53,7 +53,7 @@ func TestLinkStatsDuringTraffic(t *testing.T) {
 	}
 
 	const (
-		size = 64
+		size  = 64
 		count = 4096
 	)
 	start := make(chan struct{})
