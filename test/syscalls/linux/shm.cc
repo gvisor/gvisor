@@ -210,6 +210,20 @@ TEST_F(ShmRmidForcedTest, InvalidUnsharePreservesCreatorSegment) {
   EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
 }
 
+TEST_F(ShmRmidForcedTest, RepeatedPidUnsharePreservesCreatorSegment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const key_t key = getpid();
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_PCHECK(unshare(CLONE_NEWPID) == 0);
+                const int id = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+                TEST_CHECK_ERRNO(unshare(CLONE_NEWPID | CLONE_NEWIPC), EINVAL);
+                TEST_PCHECK(shmget(key, kPageSize, 0600) == id);
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+}
+
 TEST_F(ShmRmidForcedTest, UnshareReclaimsSegmentBeforeCreatorExit) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const pid_t child = fork();
