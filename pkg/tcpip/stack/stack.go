@@ -1920,10 +1920,6 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 		return r, nil
 	}
 
-	if lookup.err != nil && chosenRoute.Equal(tcpip.Route{}) {
-		return nil, lookup.err
-	}
-
 	if !chosenRoute.Equal(tcpip.Route{}) {
 		// At this point we know the stack has forwarding enabled since chosenRoute is
 		// only set when forwarding is enabled.
@@ -1962,6 +1958,10 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 				return r, nil
 			}
 		}
+	}
+
+	if lookup.err != nil {
+		return nil, lookup.err
 	}
 
 	if needRoute {

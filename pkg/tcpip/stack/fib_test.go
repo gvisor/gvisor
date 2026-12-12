@@ -581,20 +581,37 @@ func TestConnectHonorsBoundDevicePolicy(t *testing.T) {
 		if err := ep.SocketOptions().SetBindToDevice(int32(fibWG0)); err != nil {
 			t.Fatalf("SetBindToDevice: %v", err)
 		}
-		dst := tcpip.FullAddress{Addr: fibAddr(192, 0, 2, 1), Port: 8080}
-		s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibWG0})
+		dst := tcpip.FullAddress{NIC: fibEth0, Addr: fibAddr(192, 0, 2, 1), Port: 8080}
+		s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibWG0, Gateway: fibAddr(10, 9, 0, 1)})
 		if err := s.AddRule(ipv4.ProtocolNumber, stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, OutputName: "wg0"}, stack.RuleInsert{}); err != nil {
 			t.Fatalf("AddRule: %v", err)
 		}
 		err = ep.Connect(dst)
-		if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
-			t.Errorf("protocol %d: Connect bound to wg0 = %v, want prohibited", proto, err)
-		}
-		dst.NIC = fibEth0
-		err = ep.Connect(dst)
 		if _, ok := err.(*tcpip.ErrHostUnreachable); !ok {
 			t.Errorf("protocol %d: Connect with conflicting NIC = %v, want host unreachable", proto, err)
 		}
+		dst.NIC = 0
+		err = ep.Connect(dst)
+		if proto == tcp.ProtocolNumber {
+			if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+				t.Fatalf("TCP Connect bound to wg0: %v, want connection started", err)
+			}
+		} else {
+			if err != nil {
+				t.Fatalf("UDP Connect bound to wg0: %v", err)
+			}
+			if _, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("UDP Write: %v", err)
+			}
+		}
+		pkt := s.GetLinkEndpointByName("wg0").(*channel.Endpoint).Read()
+		if pkt == nil {
+			t.Fatalf("protocol %d: no packet on wg0 after FIB rejection", proto)
+		}
+		if next := pkt.EgressRoute.NextHop; next.IsValid() {
+			t.Errorf("protocol %d: packet on wg0 via %s, want on-link", proto, next)
+		}
+		pkt.DecRef()
 	}
 }
 
@@ -1025,7 +1042,22 @@ func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
 				t.Fatalf("Connect: %v", err)
 			}
 			tc.change(t, s, ep)
-			if n, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); n != 0 || err == nil {
+			n, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{})
+			if tc.rule.OutputName != "" {
+				if err != nil || n != 1 {
+					t.Fatalf("Write after rename = (%d, %v), want (1, nil)", n, err)
+				}
+				pkt := s.GetLinkEndpointByName(tc.rule.OutputName).(*channel.Endpoint).Read()
+				if pkt == nil {
+					t.Fatal("no datagram on the renamed device")
+				}
+				defer pkt.DecRef()
+				if next := pkt.EgressRoute.NextHop; next.IsValid() {
+					t.Fatalf("datagram after rename via %s, want on-link", next)
+				}
+				return
+			}
+			if n != 0 || err == nil {
 				t.Fatalf("Write after policy change = (%d, %v), want prohibited", n, err)
 			} else if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
 				t.Fatalf("Write after policy change: %v, want prohibited", err)
