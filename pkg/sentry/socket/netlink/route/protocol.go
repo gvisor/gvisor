@@ -17,7 +17,7 @@ package route
 
 import (
 	"bytes"
-	"maps"
+	"cmp"
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -96,35 +96,45 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	return s.StartDump(ctx, ms, &linkDump{protocol: p, stack: s.Stack()})
 }
 
+type dumpLink struct {
+	index int32
+	iface inet.Interface
+}
+
 type linkDump struct {
 	protocol *Protocol
 	stack    inet.Stack
-	after    int32
+	links    []dumpLink
 }
 
 func (d *linkDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
-	if d.stack == nil {
-		return false, nil
-	}
-	ifaces := d.stack.Interfaces()
-	for _, idx := range slices.Sorted(maps.Keys(ifaces)) {
-		if idx <= d.after {
-			continue
+	if d.stack != nil {
+		ifaces := d.stack.Interfaces()
+		d.stack = nil
+		d.links = make([]dumpLink, 0, len(ifaces))
+		for idx, iface := range ifaces {
+			d.links = append(d.links, dumpLink{index: idx, iface: iface})
 		}
+		slices.SortFunc(d.links, func(a, b dumpLink) int {
+			return cmp.Compare(a.index, b.index)
+		})
+	}
+	for len(d.links) != 0 {
+		link := d.links[0]
 		n := len(chunk.Messages)
-		d.protocol.addNewLinkMessageWithStats(chunk, idx, ifaces[idx])
+		d.protocol.addNewLinkMessageWithStats(chunk, link.index, link.iface)
 		limit -= netlink.MessageSize(chunk.Messages[n])
 		if limit < 0 && n != 0 {
 			chunk.Messages = chunk.Messages[:n]
 			return true, nil
 		}
-		d.after = idx
+		d.links = d.links[1:]
 	}
 	return false, nil
 }
 
 func (d *linkDump) DumpDone() {
-	d.stack = nil
+	d.links = nil
 }
 
 // getLinks handles RTM_GETLINK requests.

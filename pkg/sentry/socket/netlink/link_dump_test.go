@@ -54,6 +54,8 @@ func TestLinkDumpLargerThanReceiveQueue(t *testing.T) {
 	if err := s.ProcessMessages(ctx, linkDumpRequest(seq)); err != nil {
 		t.Fatalf("RTM_GETLINK: %v", err)
 	}
+	delete(stack.InterfacesMap, 1)
+	stack.InterfacesMap[links+1] = inet.Interface{Stats: &inet.LinkStats{0: uint64(links + 1)}}
 	var buf [8192]byte
 	var received int32
 	for {
