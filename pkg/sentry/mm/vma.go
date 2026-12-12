@@ -139,7 +139,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		nameMut:        opts.NameMut,
 	}
 
-	vseg := mm.vmas.Insert(vgap, ar, v)
+	vseg := mm.vmas.insertNew(vgap, ar, v)
 	mm.usageAS += opts.Length
 	if v.isPrivateDataLocked() {
 		mm.dataAS += opts.Length
@@ -522,6 +522,16 @@ func (v *vma) isPrivateDataLocked() bool {
 	return v.realPerms.Write && v.private && !v.growsDown
 }
 
+func (s *vmaSet) insertNew(gap vmaGapIterator, ar hostarch.AddrRange, v vma) vmaIterator {
+	if _, ok := v.mappable.(*shm.Shm); !ok {
+		return s.Insert(gap, ar, v)
+	}
+	v.shmNewRange = true
+	seg := s.Insert(gap, ar, v)
+	seg.ValuePtr().shmNewRange = false
+	return seg
+}
+
 // vmaSetFunctions implements segment.Functions for vmaSet.
 type vmaSetFunctions struct{}
 
@@ -562,6 +572,10 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 	}
 
 	if s, ok := vma2.mappable.(*shm.Shm); ok {
+		if !vma1.shmNewRange && !vma2.shmNewRange {
+			return vma{}, false
+		}
+		vma1.shmNewRange = false
 		s.MappingsMerged()
 	}
 

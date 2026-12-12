@@ -350,6 +350,8 @@ type vma struct {
 
 	nameMut memmap.NameMut
 
+	shmNewRange bool `state:"nosave"`
+
 	// lastFault records the last address that was paged faulted. It hints at
 	// which direction addresses in this vma are being accessed.
 	//
@@ -382,6 +384,7 @@ func (v *vma) copy() vma {
 		id:             v.id,
 		name:           v.name,
 		nameMut:        v.nameMut,
+		shmNewRange:    v.shmNewRange,
 		lastFault:      atomic.LoadUintptr(&v.lastFault),
 	}
 }
