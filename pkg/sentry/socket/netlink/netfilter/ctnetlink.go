@@ -118,7 +118,7 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 		d := &conntrackDump{scan: table.Scanner(), filter: filter, zero: cmd == ipctnlMsgCtGetCtrZero}
 		return s.StartDump(ctx, ms, d)
 	}
-	if cmd == ipctnlMsgCtDelete && !filter.orig.present && !filter.reply.present {
+	if filter.flush {
 		scan := table.Scanner()
 		var entries []stack.ConntrackEntry
 		for more := true; more; {
@@ -176,7 +176,6 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 
 type conntrackTupleFilter struct {
 	tuple                  stack.ConntrackTuple
-	present                bool
 	missingICMPFields      bool
 	hasProto               bool
 	hasSrcPort, hasDstPort bool
@@ -227,7 +226,6 @@ func parseConntrackTuple(v nlmsg.AttrsView, reply bool) (conntrackTupleFilter, *
 		(t.tuple.TransProto == header.ICMPv6ProtocolNumber && t.tuple.NetProto == header.IPv4ProtocolNumber) {
 		return t, syserr.ErrInvalidArgument
 	}
-	t.present = true
 	return t, nil
 }
 
@@ -335,6 +333,7 @@ func (t *conntrackTupleFilter) parseL4(v nlmsg.AttrsView, reply bool) *syserr.Er
 type conntrackFilter struct {
 	orig, reply    conntrackTupleFilter
 	family         uint8
+	flush          bool
 	hasMark, hasID bool
 	mark, markMask uint32
 	id             uint32
@@ -342,11 +341,6 @@ type conntrackFilter struct {
 
 func parseConntrackFilter(cmd, family uint8, v nlmsg.AttrsView) (conntrackFilter, *syserr.Error) {
 	f := conntrackFilter{family: family, markMask: ^uint32(0)}
-	switch family {
-	case linux.AF_UNSPEC, linux.AF_INET, linux.AF_INET6:
-	default:
-		return f, syserr.ErrAddressFamilyNotSupported
-	}
 	var present uint32
 	var tuples [ctaTupleReply + 1]nlmsg.AttrsView
 	for !v.Empty() {
@@ -386,6 +380,17 @@ func parseConntrackFilter(cmd, family uint8, v nlmsg.AttrsView) (conntrackFilter
 	}
 	if present&(1<<ctaMarkMask) != 0 && !f.hasMark {
 		return f, syserr.ErrInvalidArgument
+	}
+	if cmd == ipctnlMsgCtDelete && present&(1<<ctaTupleOrig|1<<ctaTupleReply) == 0 {
+		f.flush = true
+		f.family = linux.AF_UNSPEC
+		f.hasID = false
+		return f, nil
+	}
+	switch family {
+	case linux.AF_UNSPEC, linux.AF_INET, linux.AF_INET6:
+	default:
+		return f, syserr.ErrAddressFamilyNotSupported
 	}
 	for _, typ := range [...]uint16{ctaTupleOrig, ctaTupleReply} {
 		if present&(1<<typ) == 0 {
