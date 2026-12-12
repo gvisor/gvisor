@@ -106,6 +106,13 @@ type IPTables struct {
 	//
 	// +checklocks:mu
 	modified bool
+
+	// +checklocks:mu
+	hookSequence uint64
+	// +checklocks:mu
+	v4HookOrder [NumTables]uint64
+	// +checklocks:mu
+	v6HookOrder [NumTables]uint64
 }
 
 // Modified returns whether iptables has been modified. It is inherently racy

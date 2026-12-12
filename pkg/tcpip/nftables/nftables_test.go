@@ -4913,6 +4913,15 @@ func installOutputDNAT(t *testing.T, st *stack.Stack, priority int, port uint16)
 	st.SetNFTables(nf)
 }
 
+func installLegacyOutputDNAT(it *stack.IPTables, port uint16) {
+	nat := stack.EmptyNATTable()
+	nat.Rules = []stack.Rule{{Target: &stack.DNATTarget{
+		NetworkProtocol: header.IPv4ProtocolNumber, ChangePort: true, Port: port,
+	}}, {Target: &stack.AcceptTarget{}}}
+	nat.BuiltinChains[stack.Postrouting] = 1
+	it.ReplaceTable(stack.NATID, nat, false)
+}
+
 func TestMixedOutputNATPriority(t *testing.T) {
 	enabled := IsNFTablesEnabled()
 	EnableNFTables()
@@ -4927,6 +4936,7 @@ func TestMixedOutputNATPriority(t *testing.T) {
 		wantAccept bool
 	}{
 		{"nft first", -101, true, 0, nftPort, true},
+		{"newer nft at dstnat", linux.NF_IP_PRI_NAT_DST, true, 0, nftPort, true},
 		{"legacy first", -99, true, 0, legacyPort, true},
 		{"filter sees nft translation", -101, false, nftPort, nftPort, false},
 		{"legacy miss before nft", -99, false, nftPort, nftPort, false},
@@ -4936,12 +4946,7 @@ func TestMixedOutputNATPriority(t *testing.T) {
 			t.Cleanup(st.Destroy)
 			it := st.IPTables()
 			if tc.legacyDNAT {
-				nat := stack.EmptyNATTable()
-				nat.Rules = []stack.Rule{{Target: &stack.DNATTarget{
-					NetworkProtocol: header.IPv4ProtocolNumber, ChangePort: true, Port: legacyPort,
-				}}, {Target: &stack.AcceptTarget{}}}
-				nat.BuiltinChains[stack.Postrouting] = 1
-				it.ReplaceTable(stack.NATID, nat, false)
+				installLegacyOutputDNAT(it, legacyPort)
 			}
 			if tc.dropPort != 0 {
 				filter := stack.EmptyFilterTable()
@@ -4964,6 +4969,80 @@ func TestMixedOutputNATPriority(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNATRegistrationOrder(t *testing.T) {
+	enabled := IsNFTablesEnabled()
+	EnableNFTables()
+	t.Cleanup(func() { enableNFTables.Store(enabled) })
+	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
+	t.Cleanup(st.Destroy)
+	it := st.IPTables()
+	installOutputDNAT(t, st, linux.NF_IP_PRI_NAT_DST, 1053)
+	installLegacyOutputDNAT(it, 2053)
+	check := func(srcPort, want uint16) {
+		t.Helper()
+		pkt := makeUDPv4Packet(oifClient, oifRemote, srcPort, oifRemotePort)
+		defer pkt.DecRef()
+		if !it.CheckOutput(pkt, nil, "eth0", st.NFTablesForPacket()) {
+			t.Fatal("OUTPUT dropped packet")
+		}
+		if got := header.UDP(pkt.TransportHeader().Slice()).DestinationPort(); got != want {
+			t.Fatalf("source port %d: translated destination port = %d, want %d", srcPort, got, want)
+		}
+		if !it.CheckPostrouting(pkt, nil, nil, "eth0", st.NFTablesForPacket()) {
+			t.Fatal("POSTROUTING dropped packet")
+		}
+	}
+	check(1234, 2053)
+	nf := st.NFTables().(*NFTables).DeepCopy()
+	tab, err := nf.GetTable(stack.IP, "test", 0)
+	if err != nil {
+		t.Fatalf("GetTable: %v", err)
+	}
+	tab.SetDormant(true)
+	st.SetNFTables(nf)
+	nf = nf.DeepCopy()
+	tab, err = nf.GetTable(stack.IP, "test", 0)
+	if err != nil {
+		t.Fatalf("GetTable: %v", err)
+	}
+	tab.SetDormant(false)
+	st.SetNFTables(nf.DeepCopy())
+	installLegacyOutputDNAT(it, 3053)
+	check(1235, 1053)
+	check(1234, 2053)
+}
+
+func TestNewerPostroutingNATChainWinsTie(t *testing.T) {
+	enabled := IsNFTablesEnabled()
+	EnableNFTables()
+	t.Cleanup(func() { enableNFTables.Store(enabled) })
+	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
+	t.Cleanup(st.Destroy)
+	it := st.IPTables()
+	nat := stack.EmptyNATTable()
+	nat.Rules = []stack.Rule{
+		{Target: &stack.AcceptTarget{}},
+		{Target: &stack.SNATTarget{NetworkProtocol: header.IPv4ProtocolNumber, ChangePort: true, Port: 2053}},
+	}
+	nat.BuiltinChains[stack.Postrouting] = 1
+	it.ReplaceTable(stack.NATID, nat, false)
+	snat := &compatNATTarget{info: natTargetInfo{
+		netProto:      header.IPv4ProtocolNumber,
+		natType:       stack.SNAT,
+		portsOrIdents: stack.PortOrIdentRange{Start: 1053, Size: 1},
+		changePort:    true,
+	}}
+	st.SetNFTables(newOutputInterfaceNFTables(t, st, BaseChainTypeNat, snat))
+	pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+	defer pkt.DecRef()
+	if !it.CheckOutput(pkt, nil, "eth0", st.NFTablesForPacket()) || !it.CheckPostrouting(pkt, nil, nil, "eth0", st.NFTablesForPacket()) {
+		t.Fatal("outbound packet dropped")
+	}
+	if got := header.UDP(pkt.TransportHeader().Slice()).SourcePort(); got != 1053 {
+		t.Fatalf("translated source port = %d, want 1053", got)
 	}
 }
 

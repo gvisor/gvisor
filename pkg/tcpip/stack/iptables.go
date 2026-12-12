@@ -318,6 +318,14 @@ func (it *IPTables) replaceTable(id TableID, table Table, ipv6, force bool) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 
+	order := &it.v4HookOrder
+	if ipv6 {
+		order = &it.v6HookOrder
+	}
+	if order[id] == 0 {
+		it.hookSequence++
+		order[id] = it.hookSequence
+	}
 	if !it.modified && !force && ((ipv6 && reflect.DeepEqual(table, it.v6Tables[id])) || (!ipv6 && reflect.DeepEqual(table, it.v4Tables[id]))) {
 		return
 	}
@@ -328,6 +336,13 @@ func (it *IPTables) replaceTable(id TableID, table Table, ipv6, force bool) {
 	} else {
 		it.v4Tables[id] = table
 	}
+}
+
+func (it *IPTables) RegisterNFTablesHook() uint64 {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.hookSequence++
+	return it.hookSequence
 }
 
 // EnableConnTrack starts tracking without enabling legacy iptables rules.
@@ -363,10 +378,11 @@ const (
 )
 
 type IPTablesHook struct {
-	Packet *PacketBuffer
-	Route  *Route
-	Hook   Hook
-	Family AddressFamily
+	Packet    *PacketBuffer
+	Route     *Route
+	Hook      Hook
+	Family    AddressFamily
+	HookOrder [NumTables]uint64
 
 	it        *IPTables
 	tables    [NumTables]Table
@@ -390,8 +406,10 @@ func (it *IPTables) checkHook(h IPTablesHook, nft NFTablesInterface) bool {
 		h.it = it
 		if h.Family == IP6 {
 			h.tables = it.v6Tables
+			h.HookOrder = it.v6HookOrder
 		} else {
 			h.tables = it.v4Tables
+			h.HookOrder = it.v4HookOrder
 		}
 	}
 	it.mu.RUnlock()
