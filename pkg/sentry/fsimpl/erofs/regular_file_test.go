@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -181,6 +182,41 @@ func TestReadCopyFaultsAroundEOF(t *testing.T) {
 	if n, err := fd.PRead(ctx, usermem.IOSequence{}, -1, vfs.ReadOptions{Flags: unsupportedFlags}); n != 0 || !errors.Is(err, linuxerr.EINVAL) {
 		t.Errorf("PRead at negative offset with unsupported flags = (%d, %v), want (0, EINVAL)", n, err)
 	}
+}
+
+func TestSpliceAtEOFReportsPipeErrors(t *testing.T) {
+	ctx := context.Background()
+	fd := &openTestFile(t, newInlineTailImage(uint8(hostarch.PageShift), []byte("abc"))).vfsfd
+	end, err := fd.Seek(ctx, 0, linux.SEEK_END)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vd := fd.Mount().Filesystem().VirtualFilesystem().NewAnonVirtualDentry("pipe")
+	defer vd.DecRef(ctx)
+	p := pipe.NewVFSPipe(false /* isNamed */, pipe.MinimumPipeSize)
+	r, w, err := p.ReaderWriterPair(ctx, vd.Mount(), vd.Dentry(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.DecRef(ctx)
+	writer := w.Impl().(*pipe.VFSPipeFD)
+	checkSplice := func(want error) {
+		t.Helper()
+		for _, off := range []int64{-1, end + 1} {
+			if n, err := writer.SpliceFromNonPipe(ctx, fd, off, 1); n != 0 || !errors.Is(err, want) {
+				t.Errorf("SpliceFromNonPipe at offset %d = (%d, %v), want (0, %v)", off, n, err, want)
+			}
+		}
+	}
+
+	checkSplice(io.EOF)
+	if n, err := w.Write(ctx, usermem.BytesIOSequence(make([]byte, pipe.MinimumPipeSize)), vfs.WriteOptions{}); n != pipe.MinimumPipeSize || err != nil {
+		t.Fatalf("filling pipe = (%d, %v), want (%d, nil)", n, err, pipe.MinimumPipeSize)
+	}
+	checkSplice(linuxerr.ErrWouldBlock)
+	r.DecRef(ctx)
+	checkSplice(unix.EPIPE)
 }
 
 type readCopyIO struct {
