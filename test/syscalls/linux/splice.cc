@@ -14,14 +14,18 @@
 
 #include <fcntl.h>
 #include <linux/limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sendfile.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -29,6 +33,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -233,6 +239,8 @@ TEST(SpliceTest, ToPipe) {
   // Splice to the pipe.
   EXPECT_THAT(splice(in_fd.get(), nullptr, wfd.get(), nullptr, kPageSize, 0),
               SyscallSucceedsWithValue(kPageSize));
+  EXPECT_THAT(lseek(in_fd.get(), 0, SEEK_CUR),
+              SyscallSucceedsWithValue(kPageSize));
 
   // Contents should be equal.
   std::vector<char> rbuf(kPageSize);
@@ -258,6 +266,202 @@ TEST(SpliceTest, ToPipeEOF) {
               SyscallSucceedsWithValue(0));
 }
 
+TEST(SpliceTest, UnixStreamReleasesLastPipeReader) {
+  int sockets[2];
+  ASSERT_THAT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), SyscallSucceeds());
+  const FileDescriptor sender(sockets[0]);
+  const FileDescriptor receiver(sockets[1]);
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor reader(fds[0]);
+  const FileDescriptor writer(fds[1]);
+
+  char byte = 'x';
+  struct iovec iov = {&byte, 1};
+  alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &fds[0], sizeof(int));
+  ASSERT_THAT(sendmsg(sender.get(), &msg, 0), SyscallSucceedsWithValue(1));
+  reader.reset();
+
+  ASSERT_THAT(splice(receiver.get(), nullptr, writer.get(), nullptr, 1, 0),
+              SyscallSucceedsWithValue(1));
+  struct pollfd pfd = {writer.get(), 0, 0};
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLERR);
+}
+
+TEST(SpliceTest, ReaderlessPipeSignalsBeforeEOF) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor in =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor out(fds[1]);
+  ASSERT_THAT(close(fds[0]), SyscallSucceeds());
+
+  sigset_t mask;
+  ASSERT_THAT(sigemptyset(&mask), SyscallSucceeds());
+  ASSERT_THAT(sigaddset(&mask, SIGPIPE), SyscallSucceeds());
+  const auto restore =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+  const struct timespec zero = {};
+  EXPECT_THAT(splice(in.get(), nullptr, out.get(), nullptr, 1, 0),
+              SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+  EXPECT_THAT(sendfile(out.get(), in.get(), nullptr, 1),
+              SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+}
+
+TEST(SpliceTest, ToPipeEOFWithOccupiedRingFailsNonBlocking) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor in =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(fcntl(wfd.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
+  constexpr char kByte = 'x';
+  ASSERT_THAT(write(wfd.get(), &kByte, 1), SyscallSucceedsWithValue(1));
+
+  EXPECT_THAT(splice(in.get(), nullptr, wfd.get(), nullptr, 1, 0),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(sendfile(wfd.get(), in.get(), nullptr, 1),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST(SpliceTest, PipeGrowthDoesNotSignalAsyncIO) {
+  sigset_t mask;
+  ASSERT_THAT(sigemptyset(&mask), SyscallSucceeds());
+  ASSERT_THAT(sigaddset(&mask, SIGIO), SyscallSucceeds());
+  const auto restore =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor writer(fds[1]);
+  const FileDescriptor reader(fds[0]);
+  ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
+  struct f_owner_ex owner = {F_OWNER_TID, gettid()};
+  ASSERT_THAT(fcntl(reader.get(), F_SETOWN_EX, &owner), SyscallSucceeds());
+  ASSERT_THAT(fcntl(reader.get(), F_SETFL, O_ASYNC), SyscallSucceeds());
+
+  const struct timespec zero = {};
+  ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, 2 * kPageSize),
+              SyscallSucceedsWithValue(2 * kPageSize));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(write(writer.get(), "x", 1), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGIO));
+}
+
+TEST(SpliceTest, SendfileReturnsAfterFillingOnePipeSlot) {
+  const FileDescriptor in(memfd_create("sendfile", 0));
+  ASSERT_THAT(in.get(), SyscallSucceeds());
+  std::vector<char> data(2 * kPageSize, 'x');
+  ASSERT_THAT(write(in.get(), data.data(), data.size()),
+              SyscallSucceedsWithValue(data.size()));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(fcntl(wfd.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
+
+  ScopedThread reader([&] {
+    std::vector<char> buf(kPageSize);
+    EXPECT_THAT(read(rfd.get(), buf.data(), buf.size()),
+                SyscallSucceedsWithValue(kPageSize));
+  });
+  off_t offset = 0;
+  EXPECT_THAT(sendfile(wfd.get(), in.get(), &offset, data.size()),
+              SyscallSucceedsWithValue(kPageSize));
+  EXPECT_EQ(offset, kPageSize);
+  wfd.reset();
+}
+
+template <typename F>
+void WithSpliceInterrupt(F fn) {
+  DisableSave ds;
+  struct sigaction sa = {};
+  sa.sa_handler = [](int) {};
+  const auto restore_handler =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const auto restore_mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGUSR1));
+  struct sigevent sev = {};
+  sev.sigev_notify = SIGEV_THREAD_ID;
+  sev.sigev_signo = SIGUSR1;
+  sev.sigev_notify_thread_id = gettid();
+  auto timer = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  struct itimerspec its = {};
+  its.it_value = absl::ToTimespec(absl::Milliseconds(100));
+  its.it_interval = its.it_value;
+  ASSERT_NO_ERRNO(timer.Set(0, its));
+
+  fn();
+}
+
+TEST(SpliceTest, ToPipeEOFWithNonBlockingInputWaitsForBlockingOutput) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor in =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY | O_NONBLOCK));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  int pipe_size = -1;
+  ASSERT_THAT(pipe_size = fcntl(wfd.get(), F_GETPIPE_SZ), SyscallSucceeds());
+  std::vector<char> buf(pipe_size);
+  ASSERT_THAT(write(wfd.get(), buf.data(), buf.size()),
+              SyscallSucceedsWithValue(pipe_size));
+
+  WithSpliceInterrupt([&] {
+    EXPECT_THAT(splice(in.get(), nullptr, wfd.get(), nullptr, 1, 0),
+                SyscallFailsWithErrno(EINTR));
+  });
+}
+
+TEST(SpliceTest, MemoryDevicesFillFreshPagesWithoutAdvancingOffsets) {
+  for (const char* path : {"/dev/zero", "/dev/full", "/dev/urandom"}) {
+    SCOPED_TRACE(path);
+    const FileDescriptor in = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+    int fds[2];
+    ASSERT_THAT(pipe(fds), SyscallSucceeds());
+    const FileDescriptor reader(fds[0]);
+    const FileDescriptor writer(fds[1]);
+    ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, kPageSize),
+                SyscallSucceedsWithValue(kPageSize));
+
+    loff_t offset = kPageSize - 1;
+    ASSERT_THAT(splice(in.get(), &offset, writer.get(), nullptr, kPageSize, 0),
+                SyscallSucceedsWithValue(kPageSize));
+    EXPECT_EQ(offset, kPageSize - 1);
+    std::vector<char> buf(kPageSize);
+    ASSERT_THAT(read(reader.get(), buf.data(), buf.size()),
+                SyscallSucceedsWithValue(kPageSize));
+
+    ASSERT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+    ASSERT_THAT(splice(in.get(), nullptr, writer.get(), nullptr, 1, 0),
+                SyscallSucceedsWithValue(1));
+    EXPECT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+  }
+}
+
 TEST(SpliceTest, ToPipeOffset) {
   // Open the input file.
   const TempPath in_file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
@@ -281,6 +485,7 @@ TEST(SpliceTest, ToPipeOffset) {
   EXPECT_THAT(
       splice(in_fd.get(), &in_offset, wfd.get(), nullptr, kPageSize / 2, 0),
       SyscallSucceedsWithValue(kPageSize / 2));
+  EXPECT_EQ(in_offset, kPageSize);
 
   // Contents should be equal to only the second part.
   std::vector<char> rbuf(kPageSize / 2);
@@ -391,6 +596,69 @@ TEST(SpliceTest, FromPipeOffset) {
   memset(zbuf.data(), 0, zbuf.size());
   EXPECT_EQ(memcmp(rbuf.data(), zbuf.data(), zbuf.size()), 0);
   EXPECT_EQ(memcmp(rbuf.data() + kPageSize / 2, buf.data(), kPageSize / 2), 0);
+}
+
+TEST(SpliceTest, EmptyInputPrecedesReaderlessOutput) {
+  int src[2], dst[2];
+  ASSERT_THAT(pipe(src), SyscallSucceeds());
+  const FileDescriptor in(src[0]);
+  FileDescriptor writer(src[1]);
+  ASSERT_THAT(pipe(dst), SyscallSucceeds());
+  const FileDescriptor out(dst[1]);
+  ASSERT_THAT(close(dst[0]), SyscallSucceeds());
+
+  sigset_t mask;
+  ASSERT_THAT(sigemptyset(&mask), SyscallSucceeds());
+  ASSERT_THAT(sigaddset(&mask, SIGPIPE), SyscallSucceeds());
+  const auto restore =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+  EXPECT_THAT(splice(in.get(), nullptr, out.get(), nullptr, 1,
+                     SPLICE_F_NONBLOCK),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(tee(in.get(), out.get(), 1, SPLICE_F_NONBLOCK),
+              SyscallFailsWithErrno(EAGAIN));
+  WithSpliceInterrupt([&] {
+    EXPECT_THAT(splice(in.get(), nullptr, out.get(), nullptr, 1, 0),
+                SyscallFailsWithErrno(EINTR));
+    EXPECT_THAT(tee(in.get(), out.get(), 1, 0), SyscallFailsWithErrno(EINTR));
+  });
+  const struct timespec zero = {};
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallFailsWithErrno(EAGAIN));
+
+  writer.reset();
+  EXPECT_THAT(splice(in.get(), nullptr, out.get(), nullptr, 1, 0),
+              SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+  EXPECT_THAT(tee(in.get(), out.get(), 1, 0), SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+}
+
+TEST(SpliceTest, SpliceAndTeeSignalOnReaderlessOutput) {
+  int src[2], dst[2];
+  ASSERT_THAT(pipe(src), SyscallSucceeds());
+  const FileDescriptor in(src[0]);
+  const FileDescriptor writer(src[1]);
+  ASSERT_THAT(pipe(dst), SyscallSucceeds());
+  const FileDescriptor out(dst[1]);
+  ASSERT_THAT(close(dst[0]), SyscallSucceeds());
+  ASSERT_THAT(write(writer.get(), "x", 1), SyscallSucceedsWithValue(1));
+
+  sigset_t mask;
+  ASSERT_THAT(sigemptyset(&mask), SyscallSucceeds());
+  ASSERT_THAT(sigaddset(&mask, SIGPIPE), SyscallSucceeds());
+  const auto restore =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+  const struct timespec zero = {};
+  EXPECT_THAT(splice(in.get(), nullptr, out.get(), nullptr, 1, 0),
+              SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+  EXPECT_THAT(tee(in.get(), out.get(), 1, 0), SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
 }
 
 TEST(SpliceTest, TwoPipes) {

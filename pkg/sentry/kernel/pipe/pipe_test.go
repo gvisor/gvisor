@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
@@ -26,24 +27,114 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-func runTest(t *testing.T, sizeBytes int64, tester func(ctx context.Context, r, w *vfs.FileDescription)) {
+func newTestPipe(t *testing.T, sizeBytes int64) (context.Context, *vfs.FileDescription, *vfs.FileDescription) {
+	t.Helper()
 	ctx := contexttest.Context(t)
 	vfsObj := &vfs.VirtualFilesystem{}
 	if err := vfsObj.Init(ctx); err != nil {
 		t.Fatalf("VFS init: %v", err)
 	}
 	vd := vfsObj.NewAnonVirtualDentry("pipe")
-	defer vd.DecRef(ctx)
+	t.Cleanup(func() { vd.DecRef(ctx) })
 
 	vp := NewVFSPipe(false /* isNamed */, sizeBytes)
 	r, w, err := vp.ReaderWriterPair(ctx, vd.Mount(), vd.Dentry(), 0)
 	if err != nil {
 		t.Fatalf("ReaderWriterPair failed: %v", err)
 	}
+	return ctx, r, w
+}
+
+func runTest(t *testing.T, sizeBytes int64, tester func(ctx context.Context, r, w *vfs.FileDescription)) {
+	ctx, r, w := newTestPipe(t, sizeBytes)
 	defer r.DecRef(ctx)
 	defer w.DecRef(ctx)
 
 	tester(ctx, r, w)
+}
+
+type interruptOnBlockContext struct {
+	context.Context
+	blocked bool
+}
+
+// Block records an unexpected wait and interrupts it.
+func (c *interruptOnBlockContext) Block(<-chan struct{}) error {
+	c.blocked = true
+	return linuxerr.ErrInterrupted
+}
+
+func TestLastReaderCloseWakesWriterRegisteringOnFullPipe(t *testing.T) {
+	ctx, r, w := newTestPipe(t, MinimumPipeSize)
+	defer w.DecRef(ctx)
+	if n, err := w.Write(ctx, usermem.BytesIOSequence([]byte{1}), vfs.WriteOptions{}); n != 1 || err != nil {
+		r.DecRef(ctx)
+		t.Fatalf("Write = (%d, %v), want (1, nil)", n, err)
+	}
+
+	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	if err := w.EventRegister(&e); err != nil {
+		r.DecRef(ctx)
+		t.Fatal(err)
+	}
+	defer w.EventUnregister(&e)
+
+	writer := w.Impl().(*VFSPipeFD)
+	waitCtx := &interruptOnBlockContext{Context: ctx}
+	writer.pipe.mu.Lock()
+	before := writer.waitWritableLocked(waitCtx, linux.SPLICE_F_NONBLOCK)
+	r.DecRef(ctx)
+	after := writer.pipe.waitForSpaceLocked(waitCtx)
+	writer.pipe.mu.Unlock()
+	if before != linuxerr.ErrWouldBlock {
+		t.Errorf("full pipe with reader: got %v, want ErrWouldBlock", before)
+	}
+	if !linuxerr.Equals(linuxerr.EPIPE, after) || waitCtx.blocked {
+		t.Errorf("wait after close = %v, blocked = %t, want EPIPE without blocking", after, waitCtx.blocked)
+	}
+	select {
+	case <-ch:
+	default:
+		t.Fatal("last reader closed without waking the writer")
+	}
+}
+
+func TestPipeTransferPreservesBufferBoundaries(t *testing.T) {
+	for _, op := range []struct {
+		name     string
+		transfer func(context.Context, *VFSPipeFD, *VFSPipeFD, int64) (int64, error)
+		wantErr  error
+	}{
+		{"splice", Splice, nil},
+		{"tee", Tee, linuxerr.ErrWouldBlock},
+	} {
+		t.Run(op.name, func(t *testing.T) {
+			ctx, r, w := newTestPipe(t, 2*MinimumPipeSize)
+			defer r.DecRef(ctx)
+			defer w.DecRef(ctx)
+			_, dr, dw := newTestPipe(t, MinimumPipeSize)
+			defer dr.DecRef(ctx)
+			defer dw.DecRef(ctx)
+			for _, size := range []int64{MinimumPipeSize - 1, 2} {
+				if n, err := w.Write(ctx, usermem.BytesIOSequence(make([]byte, size)), vfs.WriteOptions{}); n != size || err != nil {
+					t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, size)
+				}
+			}
+			n, err := op.transfer(ctx, dw.Impl().(*VFSPipeFD), r.Impl().(*VFSPipeFD), MinimumPipeSize)
+			if n != MinimumPipeSize-1 || err != nil {
+				t.Fatalf("%s = (%d, %v), want (%d, nil)", op.name, n, err, MinimumPipeSize-1)
+			}
+			if got := dw.Readiness(waiter.WritableEvents); got != 0 {
+				t.Errorf("full destination reports writable events: %v", got)
+			}
+			if n, err := dw.Write(ctx, usermem.IOSequence{}, vfs.WriteOptions{}); n != 0 || err != nil {
+				t.Errorf("empty write to full pipe = (%d, %v), want (0, nil)", n, err)
+			}
+			if _, err := dw.Write(ctx, usermem.BytesIOSequence([]byte{1}), vfs.WriteOptions{}); err != op.wantErr {
+				t.Errorf("write after %s: got %v, want %v", op.name, err, op.wantErr)
+			}
+		})
+	}
 }
 
 func TestPipeRW(t *testing.T) {

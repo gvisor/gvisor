@@ -69,6 +69,7 @@ go_test(
     ],
     embed = [":pipe"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/sentry/contexttest",

@@ -104,12 +104,15 @@ func (p *Pipe) Write(ctx context.Context, src usermem.IOSequence) (int64, error)
 		p.queue.Notify(waiter.ReadableEvents)
 	}
 	if linuxerr.Equals(linuxerr.EPIPE, err) {
-		// If we are returning EPIPE send SIGPIPE to the task.
-		if sendSig := linux.SignalNoInfoFuncFromContext(ctx); sendSig != nil {
-			sendSig(linux.SIGPIPE)
-		}
+		sendSIGPIPE(ctx)
 	}
 	return n, err
+}
+
+func sendSIGPIPE(ctx context.Context) {
+	if sendSig := linux.SignalNoInfoFuncFromContext(ctx); sendSig != nil {
+		sendSig(linux.SIGPIPE)
+	}
 }
 
 func (p *Pipe) write(count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {

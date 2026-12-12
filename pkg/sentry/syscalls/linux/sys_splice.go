@@ -120,6 +120,11 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		}
 	}
 
+	var src pipe.SpliceSource
+	if outIsPipe && !inIsPipe {
+		src = pipe.NewSpliceSource(t, inFile, inOffset)
+	}
+
 	// Move data.
 	var (
 		n   int64
@@ -145,10 +150,8 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 				outOffset += n
 			}
 		case outIsPipe:
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count)
-			if inOffset != -1 {
-				inOffset += n
-			}
+			n, err = outPipeFD.SpliceFromNonPipe(t, &src, count, flags)
+			inOffset = src.Offset
 		default:
 			panic("at least one end of splice must be a pipe")
 		}
@@ -353,39 +356,18 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		total int64
 		err   error
 	)
-	dw := dualWaiter{
-		inFile:  inFile,
-		outFile: outFile,
-	}
-	defer dw.destroy()
-	outPipeFD, outIsPipe := outFile.Impl().(*pipe.VFSPipeFD)
-	// Reading from input file should never block, since it is regular or
-	// block device. We only need to check if writing to the output file
-	// can block.
-	nonBlock := outFile.StatusFlags()&linux.O_NONBLOCK != 0
-	if outIsPipe {
-		for {
-			var n int64
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total)
-			if offset != -1 {
-				offset += n
-			}
-			total += n
-			if total == count {
-				break
-			}
-			if err == nil && t.Interrupted() {
-				err = linuxerr.ErrInterrupted
-				break
-			}
-			if linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !nonBlock {
-				err = dw.waitForBoth(t)
-			}
-			if err != nil {
-				break
-			}
-		}
+	if outPipeFD, ok := outFile.Impl().(*pipe.VFSPipeFD); ok {
+		src := pipe.NewSpliceSource(t, inFile, offset)
+		total, err = outPipeFD.SpliceFromNonPipe(t, &src, count, 0)
+		offset = src.Offset
 	} else {
+		dw := dualWaiter{
+			inFile:  inFile,
+			outFile: outFile,
+		}
+		defer dw.destroy()
+		nonBlock := outFile.StatusFlags()&linux.O_NONBLOCK != 0
+
 		// Read inFile to buffer, then write the contents to outFile.
 		//
 		// The buffer size has to be limited to avoid large memory
