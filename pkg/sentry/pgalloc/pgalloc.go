@@ -775,10 +775,7 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 		return memmap.FileRange{}, linuxerr.ENOMEM
 	}
 
-	var memCgID uint32
-	if !f.opts.DisableMemoryAccounting {
-		memCgID = alloc.opts.Charge.ID()
-	}
+	memCgID := alloc.opts.Charge.ID()
 
 	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
