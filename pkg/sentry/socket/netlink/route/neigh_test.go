@@ -178,6 +178,39 @@ func TestStaticNeighborUpdateFlags(t *testing.T) {
 			t.Errorf("flags %#x: neighbors = (%v, %v), want %s", test.flags, entries, err, test.want)
 		}
 	}
+
+	attrs[ndaDst] = nlmsg.BytesView{192, 0, 2, 2}
+	k, err := parseNeighKey(st, nd, attrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nic, terr := st.Stack.GetNICByID(k.nic)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	if err := nic.HandleNeighborProbe(k.proto, k.addr, first); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want stack.NeighborState) {
+		t.Helper()
+		if got, ok, err := findNeigh(st, k); err != nil || !ok || got.State != want || got.LinkAddr != first {
+			t.Fatalf("learned neighbor = (%+v, %t, %v), want %s at %s", got, ok, err, want, first)
+		}
+	}
+	check(stack.Stale)
+	if err := newNeigh(st, nd, attrs, linux.NLM_F_CREATE|linux.NLM_F_EXCL|linux.NLM_F_REPLACE); err != syserr.ErrExists {
+		t.Fatalf("exclusive replace: %v, want EEXIST", err)
+	}
+	check(stack.Stale)
+	if err := newNeigh(st, nd, attrs, linux.NLM_F_CREATE); err != nil {
+		t.Fatal(err)
+	}
+	check(stack.Stale)
+	attrs[ndaLLAddr] = nlmsg.BytesView(first)
+	if err := newNeigh(st, nd, attrs, linux.NLM_F_CREATE); err != nil {
+		t.Fatal(err)
+	}
+	check(stack.Static)
 }
 
 func TestVxlanSelfFDB(t *testing.T) {
