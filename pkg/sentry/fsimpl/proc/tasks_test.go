@@ -21,14 +21,20 @@ import (
 	"io"
 	"math"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"weak"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	linuxerrors "gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/lock"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
@@ -36,6 +42,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 var (
@@ -853,6 +860,430 @@ func TestFdInfoRecursion(t *testing.T) {
 	content := string(buf[:n])
 	if !strings.Contains(content, "pos:\t0") {
 		t.Errorf("pos should be 0, got: %q", content)
+	}
+}
+
+func TestShmLimitPermissions(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	user := auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace)
+	override := user.Fork()
+	override.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	override.PermittedCaps = override.EffectiveCaps
+	for _, name := range []string{"shmmax", "shmall", "shmmni"} {
+		t.Run(name, func(t *testing.T) {
+			pop := s.PathOpAtRoot("/proc/sys/kernel/" + name)
+			opts := &vfs.OpenOptions{Flags: linux.O_WRONLY}
+			fd, err := s.VFS.OpenAt(auth.ContextWithCredentials(s.Ctx, override), override, pop, opts)
+			if fd != nil {
+				fd.DecRef(s.Ctx)
+			}
+			if !linuxerr.Equals(linuxerr.EACCES, err) {
+				t.Errorf("OpenAt with CAP_DAC_OVERRIDE: got %v, want EACCES", err)
+			}
+
+			fd, err = s.VFS.OpenAt(s.Ctx, s.Creds, pop, opts)
+			if err != nil {
+				t.Fatalf("OpenAt as root: %v", err)
+			}
+			defer fd.DecRef(s.Ctx)
+			ctx := auth.ContextWithCredentials(s.Ctx, user)
+			if n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("512")), vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("Write after dropping privileges: got (%d, %v), want (0, EPERM)", n, err)
+			}
+		})
+	}
+}
+
+func TestShmLimitNamespaceOwner(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	userNS, err := s.Creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userNS.SetInode(k.GetNamespaceInode(s.Ctx, userNS))
+	defer userNS.DecRef(s.Ctx)
+	mapping := []auth.IDMapEntry{{FirstParentID: 1000, Length: 1}}
+	if err := userNS.SetUIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	if err := userNS.SetGIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	ipcNS := kernel.NewIPCNamespace(userNS)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	defer ipcNS.DecRef(s.Ctx)
+	creds := auth.NewUserCredentials(1000, 1000, nil, nil, userNS)
+	args := kernel.CreateProcessArgs{Credentials: creds, IPCNamespace: ipcNS, Limits: k.GlobalInit().Limits()}
+	ctx := args.NewContext(k)
+
+	pop := s.PathOpAtRoot("/proc/sys/kernel/shmall")
+	opts := vfs.StatOptions{Mask: linux.STATX_UID | linux.STATX_GID}
+	stat, err := s.VFS.StatAt(ctx, creds, pop, &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat.UID != 1000 || stat.GID != 1000 {
+		t.Errorf("StatAt owner = %d:%d, want 1000:1000", stat.UID, stat.GID)
+	}
+	fd, err := s.VFS.OpenAt(ctx, creds, pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatalf("OpenAt as mapped root: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	stat, err = fd.Stat(s.Ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat.UID != 1000 || stat.GID != 1000 {
+		t.Errorf("Stat from parent namespace: owner = %d:%d, want 1000:1000", stat.UID, stat.GID)
+	}
+	src := usermem.BytesIOSequence([]byte("512"))
+	if n, err := fd.Write(s.Ctx, src, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Errorf("Write as parent root: got (%d, %v), want (0, EPERM)", n, err)
+	}
+	if n, err := fd.Write(ctx, src, vfs.WriteOptions{}); n != src.NumBytes() || err != nil {
+		t.Fatalf("Write as mapped root: got (%d, %v), want (%d, nil)", n, err, src.NumBytes())
+	}
+	if got := ipcNS.ShmRegistry().IPCInfo().ShmAll; got != 512 {
+		t.Errorf("shmall = %d, want 512", got)
+	}
+}
+
+func TestShmLimitAfterNamespaceDestroyed(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	userNS, err := s.Creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userNS.SetInode(k.GetNamespaceInode(s.Ctx, userNS))
+	defer userNS.DecRef(s.Ctx)
+	mapping := []auth.IDMapEntry{{FirstParentID: 1000, Length: 1}}
+	if err := userNS.SetUIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	if err := userNS.SetGIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	ipcNS := kernel.NewIPCNamespace(userNS)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	owner := auth.NewUserCredentials(1000, 1000, nil, nil, userNS)
+	args := kernel.CreateProcessArgs{Credentials: owner, IPCNamespace: ipcNS, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	pop := s.PathOpAtRoot("/pinned")
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, pop, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.BindAt(args.NewContext(k), s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), pop, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.AccessAt(s.Ctx, owner, vfs.MayRead|vfs.MayWrite, pop); err != nil {
+		t.Fatalf("AccessAt(R_OK|W_OK) as owner before the namespace is destroyed: %v", err)
+	}
+	ipcNS.DecRef(s.Ctx)
+
+	for _, tc := range []struct {
+		ats  vfs.AccessTypes
+		want *linuxerrors.Error
+	}{
+		{vfs.MayRead, linuxerr.ENOENT},
+		{vfs.MayWrite, linuxerr.ENOENT},
+		{vfs.MayExec, linuxerr.EACCES},
+	} {
+		if err := s.VFS.AccessAt(s.Ctx, owner, tc.ats, pop); !linuxerr.Equals(tc.want, err) {
+			t.Errorf("AccessAt(%v) as owner: got %v, want %v", tc.ats, err, tc.want)
+		}
+	}
+	if _, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_WRONLY}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("OpenAt(O_WRONLY) as nonowner: got %v, want ENOENT", err)
+	}
+	if _, err := s.VFS.StatAt(s.Ctx, s.Creds, pop, &vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("StatAt: got %v, want ENOENT", err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_PATH})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	if _, err := fd.Stat(s.Ctx, vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("Stat of O_PATH file: got %v, want ENOENT", err)
+	}
+}
+
+func TestShmLimitFDAfterNamespaceDestroyed(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ipcNS := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ipcNS, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	pop := s.PathOpAtRoot("/pinned")
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, pop, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.BindAt(args.NewContext(k), s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), pop, false); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	buf := make([]byte, 1)
+	if n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); n != 1 || err != nil {
+		t.Fatalf("Read before the namespace is destroyed: got (%d, %v), want (1, nil)", n, err)
+	}
+	ipcNS.DecRef(s.Ctx)
+
+	if _, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("Read of the buffered remainder: got %v, want ENOENT", err)
+	}
+	if _, err := fd.PRead(s.Ctx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("PRead: got %v, want ENOENT", err)
+	}
+	if _, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("1")), vfs.WriteOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("Write: got %v, want ENOENT", err)
+	}
+	if _, err := fd.Stat(s.Ctx, vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("Stat: got %v, want ENOENT", err)
+	}
+	reopened, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{})
+	if err == nil {
+		reopened.DecRef(s.Ctx)
+	}
+	if !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("OpenAt: got %v, want ENOENT", err)
+	}
+	if got, want := fd.Readiness(waiter.ReadableEvents), waiter.EventErr|waiter.EventHUp; got != want {
+		t.Errorf("Readiness: got %#x, want %#x", got, want)
+	}
+}
+
+func TestShmLimitDoesNotRetainNamespace(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	fd, registryReachable := openShmLimitOfDestroyedNamespace(t, s)
+	defer fd.DecRef(s.Ctx)
+	runtime.GC()
+	if registryReachable() {
+		t.Error("a bind mount and an open file of /proc/sys/kernel/shmall keep the registries of their destroyed IPC namespace reachable")
+	}
+}
+
+func openShmLimitOfDestroyedNamespace(t *testing.T, s *testutil.System) (*vfs.FileDescription, func() bool) {
+	t.Helper()
+	k := kernel.KernelFromContext(s.Ctx)
+	ipcNS := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ipcNS, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	pop := s.PathOpAtRoot("/pinned")
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, pop, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.BindAt(args.NewContext(k), s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), pop, false); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queues := weak.Make(ipcNS.MsgqueueRegistry())
+	ipcNS.DecRef(s.Ctx)
+	return fd, func() bool { return queues.Value() != nil }
+}
+
+func TestShmLimitInodePerNamespace(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ipcNS := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	defer ipcNS.DecRef(s.Ctx)
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ipcNS, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	other := s.WithTemporaryContext(args.NewContext(k))
+	const limit = "/proc/sys/kernel/shmall"
+	ino := func(sys *testutil.System, p string) uint64 {
+		t.Helper()
+		stat, err := sys.VFS.StatAt(sys.Ctx, sys.Creds, sys.PathOpAtRoot(p), &vfs.StatOptions{Mask: linux.STATX_INO})
+		if err != nil {
+			t.Fatalf("StatAt(%s): %v", p, err)
+		}
+		return stat.Ino
+	}
+	rootIno, otherIno := ino(s, limit), ino(other, limit)
+	if rootIno == otherIno {
+		t.Errorf("%s has inode number %d in both IPC namespaces", limit, rootIno)
+	}
+	for _, tc := range []struct {
+		sys  *testutil.System
+		want uint64
+	}{{s, rootIno}, {other, otherIno}} {
+		dirent, ok := tc.sys.ListDirents(tc.sys.PathOpAtRoot("/proc/sys/kernel")).Dirents()["shmall"]
+		if !ok {
+			t.Fatal("getdents of /proc/sys/kernel did not report shmall")
+		}
+		if dirent.Ino != tc.want {
+			t.Errorf("getdents reported inode number %d for shmall, want %d", dirent.Ino, tc.want)
+		}
+	}
+	pinned := s.PathOpAtRoot("/pinned")
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, pinned, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.BindAt(other.Ctx, s.Creds, s.PathOpAtRoot(limit), pinned, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := ino(s, "/pinned"); got != otherIno {
+		t.Errorf("/pinned has inode number %d, want %d of the bound IPC namespace", got, otherIno)
+	}
+}
+
+func TestShmLimitNumericPrefixes(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	ns := kernel.IPCNamespaceFromContext(s.Ctx)
+	defer ns.DecRef(s.Ctx)
+	pop := s.PathOpAtRoot("/proc/sys/kernel/shmall")
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+
+	for _, tc := range []struct {
+		input string
+		want  uint64
+	}{
+		{"01000", 512},
+		{"1000", 1000},
+		{"0x200", 512},
+		{"0Xff\n", 255},
+	} {
+		src := usermem.BytesIOSequence([]byte(tc.input))
+		if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != src.NumBytes() || err != nil {
+			t.Errorf("PWrite(%q) = (%d, %v), want (%d, nil)", tc.input, n, err, src.NumBytes())
+			continue
+		}
+		if got := ns.ShmRegistry().IPCInfo().ShmAll; got != tc.want {
+			t.Errorf("shmall after writing %q = %d, want %d", tc.input, got, tc.want)
+		}
+	}
+	for _, input := range []string{"08", "0x", "0b10", "0o10", "1_000"} {
+		src := usermem.BytesIOSequence([]byte(input))
+		if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("PWrite(%q) = (%d, %v), want (0, EINVAL)", input, n, err)
+		}
+	}
+}
+
+func TestShmLimitLookupPreservesMountAndLocks(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ns := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ns.SetInode(k.GetNamespaceInode(s.Ctx, ns).(*nsfs.Inode))
+	defer ns.DecRef(s.Ctx)
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	other := args.NewContext(k)
+	const limit = "/proc/sys/kernel/shmall"
+	const pinned = "/pinned"
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, s.PathOpAtRoot(pinned), &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	bindArgs := args
+	bindArgs.IPCNamespace = kernel.IPCNamespaceFromContext(s.Ctx)
+	defer bindArgs.IPCNamespace.DecRef(s.Ctx)
+	if err := s.VFS.BindAt(bindArgs.NewContext(k), s.Creds, s.PathOpAtRoot(limit), s.PathOpAtRoot(pinned), false); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(pinned), &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	if err := fd.LockBSD(s.Ctx, 0, lock.WriteLock, false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.VFS.OpenAt(other, s.Creds, s.PathOpAtRoot(limit), &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.DecRef(other)
+	if err := b.LockBSD(other, 0, lock.WriteLock, false); err != nil {
+		t.Fatalf("lock in independent IPC namespace: %v", err)
+	}
+	if fd.Dentry().IsDead() {
+		t.Error("lookup in another IPC namespace invalidated the bind source")
+	}
+	a, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(limit), &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.DecRef(s.Ctx)
+	if err := a.LockBSD(s.Ctx, 0, lock.WriteLock, false); err != linuxerr.ErrWouldBlock {
+		t.Errorf("lock through original path: got %v, want EWOULDBLOCK", err)
+	}
+}
+
+func TestShmLimitBindMountKeepsNamespace(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ipcA := kernel.IPCNamespaceFromContext(s.Ctx)
+	defer ipcA.DecRef(s.Ctx)
+	ipcB := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ipcB.SetInode(k.GetNamespaceInode(s.Ctx, ipcB).(*nsfs.Inode))
+	defer ipcB.DecRef(s.Ctx)
+	argsA := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ipcA, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	argsB := argsA
+	argsB.IPCNamespace = ipcB
+	ctxA, ctxB := argsA.NewContext(k), argsB.NewContext(k)
+
+	const pinned = "/pinned"
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, s.PathOpAtRoot(pinned), &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatalf("MknodAt(%s): %v", pinned, err)
+	}
+	if err := s.VFS.BindAt(ctxA, s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), s.PathOpAtRoot(pinned), false); err != nil {
+		t.Fatalf("BindAt(%s): %v", pinned, err)
+	}
+	for _, tc := range []struct {
+		path  string
+		value string
+	}{
+		{"/proc/sys/kernel/shmall", "1"},
+		{pinned, "1000"},
+	} {
+		fd, err := s.VFS.OpenAt(ctxB, s.Creds, s.PathOpAtRoot(tc.path), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(%s) in namespace B: %v", tc.path, err)
+		}
+		src := usermem.BytesIOSequence([]byte(tc.value))
+		n, err := fd.Write(ctxB, src, vfs.WriteOptions{})
+		fd.DecRef(ctxB)
+		if n != src.NumBytes() || err != nil {
+			t.Fatalf("Write(%s, %q) in namespace B: got (%d, %v), want (%d, nil)", tc.path, tc.value, n, err, src.NumBytes())
+		}
+	}
+	if got := ipcA.ShmRegistry().IPCInfo().ShmAll; got != 1000 {
+		t.Fatalf("namespace A shmall = %d, want 1000", got)
+	}
+	if got := ipcB.ShmRegistry().IPCInfo().ShmAll; got != 1 {
+		t.Fatalf("namespace B shmall = %d, want 1", got)
+	}
+	if _, err := ipcB.ShmRegistry().FindOrCreate(ctxB, 1, 0, uint64(2*hostarch.PageSize), 0600, true, true, false); !linuxerr.Equals(linuxerr.ENOSPC, err) {
+		t.Errorf("allocating 2 pages in namespace B: got %v, want ENOSPC", err)
 	}
 }
 
