@@ -40,6 +40,7 @@ func TestRestoreGuestPageSize(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			metadata := statefile.CompressionLevelNone.ToMetadata()
+			metadata["guest_mmap_layout"] = "0x1000000000/0x1000000000"
 			if tc.saved != "" {
 				metadata["guest_page_size"] = tc.saved
 			}
@@ -52,7 +53,7 @@ func TestRestoreGuestPageSize(t *testing.T) {
 				t.Fatal(err)
 			}
 			previousMetadata = nil
-			r, _, err := NewStatefileReader(io.NopCloser(&checkpoint), nil)
+			r, _, err := NewStatefileReader(io.NopCloser(&checkpoint), nil, 1<<36)
 			if r != nil {
 				defer r.Close()
 			}

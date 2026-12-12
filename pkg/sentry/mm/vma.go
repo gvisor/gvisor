@@ -257,10 +257,12 @@ func (mm *MemoryManager) findAlignedAvailableLocked(length, alignment uint64, al
 		return mm.findLowestAvailableLocked(length, alignment, allowedAR)
 	}
 	if mm.layout.DefaultDirection == arch.MmapBottomUp {
-		return mm.findLowestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.BottomUpBase, allowedAR.End})
+		allowedAR.Start = max(allowedAR.Start, mm.layout.BottomUpBase)
+		return mm.findLowestAvailableLocked(length, alignment, allowedAR)
 	}
-	top := mm.layout.TopDownBase + (allowedAR.End - mm.layout.DefaultMapWindow())
-	return mm.findHighestAvailableLocked(length, alignment, hostarch.AddrRange{allowedAR.Start, top})
+	window := mm.layout.DefaultMapWindow()
+	allowedAR.End -= window - min(window, mm.layout.TopDownBase)
+	return mm.findHighestAvailableLocked(length, alignment, allowedAR)
 }
 
 // +checklocksread:mm.mappingMu

@@ -19,6 +19,7 @@ go_library(
         "//pkg/context",
         "//pkg/hostarch",
         "//pkg/log",
+        "//pkg/sentry/arch",
         "//pkg/sentry/kernel",
         "//pkg/sentry/platform",
         "//pkg/sentry/state/stateio",
@@ -33,10 +34,14 @@ go_library(
 go_test(
     name = "state_test",
     size = "small",
-    srcs = ["state_test.go"],
+    srcs = [
+        "state_arm64_test.go",
+        "state_test.go",
+    ],
     embed = [":state"],
     deps = [
         "//pkg/hostarch",
+        "//pkg/sentry/arch",
         "//pkg/state/statefile",
     ],
 )

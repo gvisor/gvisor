@@ -39,12 +39,32 @@ func TestVA52DefaultMapWindow(t *testing.T) {
 		return
 	}
 	defer hostarch.SetPageShiftForTesting(14)()
+	arch.ConfigureAddressSpace(1 << 48)
+	ls := limits.NewLimitSet()
+	ls.SetUnchecked(limits.Stack, limits.Limit{Cur: 8 << 20, Max: 8 << 20})
+	var ac arch.Context64
+	saved, err := ac.NewMmapLayout(1<<16, 1<<48, ls)
+	if err != nil {
+		t.Fatal(err)
+	}
 	arch.ConfigureAddressSpace(1 << 52)
 	const (
 		window = 1 << 47
 		high   = 1 << 49
 		page   = 16 << 10
 	)
+	restored := &MemoryManager{layout: saved}
+	ctx := contexttest.WithLimitSet(context.Background(), ls)
+	for _, hint := range []hostarch.Addr{0, high} {
+		got, err := restored.MMap(ctx, memmap.MMapOpts{Addr: hint, Length: page, Private: true})
+		end := saved.MaxAddr
+		if hint == 0 {
+			end = window
+		}
+		if err != nil || got > end-page {
+			t.Errorf("fallback for hint %#x = (%#x, %v), want a page below %#x", hint, got, err, end)
+		}
+	}
 	for _, stackLimit := range []uint64{8 << 20, limits.Infinity} {
 		ls := limits.NewLimitSet()
 		ls.SetUnchecked(limits.Stack, limits.Limit{Cur: stackLimit, Max: stackLimit})

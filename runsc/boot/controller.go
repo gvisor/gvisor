@@ -391,7 +391,7 @@ func (cm *containerManager) CheckRestore(o *sentryapi.RestoreOpts, _ *struct{}) 
 	if err != nil {
 		return fmt.Errorf("reading checkpoint metadata: %w", err)
 	}
-	return state.CheckRestoreMetadata(metadata)
+	return state.CheckRestoreMetadata(metadata, cm.l.k.Platform.MaxUserAddress())
 }
 
 // Restore loads a container from a statefile.
@@ -448,7 +448,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	}()
 	timer.Reached("got restore readers")
 
-	reader, metadata, err := state.NewStatefileReader(stateFile, nil)
+	reader, metadata, err := state.NewStatefileReader(stateFile, nil, cm.l.k.Platform.MaxUserAddress())
 	stateFile = nil
 	if err != nil {
 		return fmt.Errorf("creating statefile reader: %w", err)
