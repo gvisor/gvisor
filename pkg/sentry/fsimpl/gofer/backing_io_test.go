@@ -123,6 +123,50 @@ func TestColdSourceDoesNotAdmitBackingWrite(t *testing.T) {
 	}
 }
 
+func TestBackingAdmissionWithoutProgress(t *testing.T) {
+	var attempts int
+	probe := &admissionProbe{acquire: func(uint32, kernel.BackingIOOperation) error {
+		attempts++
+		if attempts > 64 {
+			return linuxerr.EINTR
+		}
+		return nil
+	}}
+	wait := &backingIO{account: kernel.TaskIOAccounting{Cgroup: probe}}
+	err := memmap.RetryBackingIO(context.Background(), wait, func(context.Context) error { return wait })
+	if !linuxerr.Equals(linuxerr.EAGAIN, err) || len(probe.charged) != attempts {
+		t.Fatalf("stalled admission: err = %v, released %d of %d grants", err, len(probe.charged), attempts)
+	}
+}
+
+func TestDirectWriteFromOverlappingMapping(t *testing.T) {
+	ctx, fd := openCachedGofer(t, 1)
+	d := fd.Dentry().Impl().(*dentry)
+	probe := &admissionProbe{}
+	probe.acquire = func(_ uint32, op kernel.BackingIOOperation) error {
+		if len(probe.charged) >= 2 {
+			t.Fatalf("repeated admission for %v after %v", op, probe.charged)
+		}
+		return nil
+	}
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: probe})
+	page := uint64(hostarch.PageSize)
+	src := usermem.BytesIOSequence(make([]byte, page))
+	src.IO = mappedIO{IO: src.IO, d: d}
+	if n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); n != int64(page) || err != nil {
+		t.Fatalf("overlapping direct write = (%d, %v), want one page", n, err)
+	}
+	if probe.readBytes != page || probe.writeBytes != page || probe.reads != 1 || probe.writes != 1 {
+		t.Fatalf("backing transfers = %+v, want one read and one write", probe.testIOAccountant)
+	}
+	d.inode.dataMu.RLock()
+	cached := d.inode.cache.FindSegment(0).Ok()
+	d.inode.dataMu.RUnlock()
+	if cached {
+		t.Fatal("direct write left its source page cached")
+	}
+}
+
 func TestDirectReadStagesDirtyWritebackBeforeDestinationFault(t *testing.T) {
 	ctx, src := openCachedGofer(t, 1)
 	_, dst := openCachedGofer(t, 2)

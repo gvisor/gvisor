@@ -246,16 +246,23 @@ func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 	rw.syncWrite = fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0
 	defer putDentryReadWriter(rw)
 
-	if fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0 {
-		if err := fd.writeCache(ctx, d, offset, src, cursor); err != nil {
+	rw.direct = fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0
+	if rw.direct {
+		start := hostarch.PageRoundDown(uint64(offset))
+		end, ok := hostarch.PageRoundUp(uint64(offset) + uint64(src.NumBytes()))
+		if !ok || end-start > math.MaxInt64 {
+			return 0, offset, linuxerr.EINVAL
+		}
+		if err := d.writeback(ctx, int64(start), int64(end-start), cursor); err != nil {
 			return 0, offset, err
 		}
-
-		// Require the write to go to the remote file.
-		rw.direct = true
 	}
 
 	n, err := src.CopyInTo(ctx, rw)
+	if rw.direct && n > 0 {
+		end, _ := hostarch.PageRoundUp(uint64(offset) + uint64(n))
+		d.invalidateWrittenPages(memmap.MappableRange{Start: hostarch.PageRoundDown(uint64(offset)), End: end})
+	}
 	if err != nil {
 		return n, offset + n, err
 	}
@@ -295,39 +302,21 @@ func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 	return n, offset + n, nil
 }
 
-func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64, src usermem.IOSequence, cursor *writebackCursor) error {
-	// Write dirty cached pages that will be touched by the write back to
-	// the remote file.
-	if err := d.writeback(ctx, offset, src.NumBytes(), cursor); err != nil {
-		return err
-	}
-
-	// Remove touched pages from the cache.
-	pgstart := hostarch.PageRoundDown(uint64(offset))
-	pgend, ok := hostarch.PageRoundUp(uint64(offset + src.NumBytes()))
-	if !ok {
-		return linuxerr.EINVAL
-	}
-	mr := memmap.MappableRange{pgstart, pgend}
+func (d *dentry) invalidateWrittenPages(mr memmap.MappableRange) {
 	var freed []memmap.FileRange
-
 	d.inode.dataMu.Lock()
+	d.inode.dirty.KeepClean(mr)
 	d.inode.cache.RemoveRangeWith(mr, func(cseg fsutil.FileRangeIterator) {
-		freed = append(freed, memmap.FileRange{cseg.Value(), cseg.Value() + cseg.Range().Length()})
+		freed = append(freed, cseg.FileRange())
 	})
 	d.inode.dataMu.Unlock()
 
-	// Invalidate mappings of removed pages.
 	d.inode.mapsMu.Lock()
 	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
 	d.inode.mapsMu.Unlock()
-
-	// Finally free pages removed from the cache.
-	mf := d.inode.fs.mf
-	for _, freedFR := range freed {
-		mf.DecRef(freedFR)
+	for _, fr := range freed {
+		d.inode.fs.mf.DecRef(fr)
 	}
-	return nil
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.
@@ -621,6 +610,9 @@ func (c *writebackCursor) syncLocked(ctx context.Context, i *inode, mr memmap.Ma
 	return fsutil.SyncDirty(ctx, mr, &i.cache, &i.dirty, i.size.Load(), i.fs.mf, func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
 		n, err := h.writeFromBlocksAt(ctx, srcs, offset)
 		c.next = offset + n
+		if n != 0 {
+			memmap.RecordBackingIOProgress(ctx, memmap.BackingIOProgress{Written: c.next})
+		}
 		return n, err
 	})
 }
