@@ -23,6 +23,7 @@ import (
 	"go/types"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -136,6 +137,10 @@ func TestDeclaredFactsErrors(t *testing.T) {
 func TestMain(m *testing.M) {
 	if output, ok := os.LookupEnv("NOGO_TEST_OBJDUMP_OUTPUT"); ok {
 		fmt.Print(output)
+		if os.Getenv("NOGO_TEST_OBJDUMP_FAIL") == "1" {
+			fmt.Fprintln(os.Stderr, "truncated archive")
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
@@ -149,6 +154,7 @@ func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
 	})
 	t.Setenv("GOROOT", "")
 	t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", output)
+	t.Setenv("NOGO_TEST_OBJDUMP_FAIL", "")
 	dir := t.TempDir()
 	src := filepath.Join(dir, "input.go")
 	if err := os.WriteFile(src, []byte(source), 0600); err != nil {
@@ -200,6 +206,34 @@ func TestObjdumpOutput(t *testing.T) {
 				t.Error("checkPackage published escape facts for Heap without disassembly")
 			}
 		})
+	}
+}
+
+func TestObjdumpExitFailure(t *testing.T) {
+	const source = `package p
+// +mustescape:local,stack
+func Promote() []int {
+	var values []int
+	values = append(values, 1) // escapes: source growth only.
+	values = append(values, 2) // escapes: source growth only.
+	return values
+}
+`
+	const partial = "TEXT p.Promote(SB) input.go\n  input.go:3 0x10 55 PUSHQ BP\n"
+	i, src := newObjdumpTest(t, source, partial)
+	t.Setenv("NOGO_TEST_OBJDUMP_FAIL", "1")
+	pkg, findings, fs, err := i.checkPackage("p", []string{src})
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 || !strings.Contains(err.Error(), "truncated archive") {
+		t.Fatalf("checkPackage() error = %v, want objdump exit 1 and stderr (findings: %v)", err, findings)
+	}
+	if fs.ImportFact(pkg.Scope().Lookup("Promote"), new(checkescape.Escapes)) {
+		t.Error("checkPackage published escape facts for Promote after a partial dump")
+	}
+
+	flags.Go, flags.Objdump = flags.Objdump, ""
+	_, findings, _, err = i.checkPackage("p", []string{src})
+	if err != nil || len(findings) != 0 {
+		t.Fatalf("failed Go driver: got error %v, findings %v, want conservative stack escape", err, findings)
 	}
 }
 

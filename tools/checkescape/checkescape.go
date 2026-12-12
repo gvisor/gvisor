@@ -712,7 +712,7 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 	var bufErr bytes.Buffer
 	cmd.Stderr = &bufErr
 	if startErr := cmd.Start(); startErr != nil {
-		return nil, fmt.Errorf("%w: %w", ErrObjdump, startErr)
+		return nil, fmt.Errorf("unable to start objdump: %w", startErr)
 	}
 
 	// Retain call identity and source ownership for effect classification.
@@ -790,7 +790,8 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 		}
 	}
 	if err := s.Err(); err != nil {
-		return nil, err
+		cancel()
+		return nil, errors.Join(fmt.Errorf("reading output of %q: %w", cmd, err), cmd.Wait())
 	}
 
 	// Ensure that the command has finished successfully. Note that even if
@@ -798,7 +799,7 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 	// indicate that the dump was incomplete and we could be missed some
 	// escapes that would have appeared. We need to force failure.
 	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("error running %q: %s (%s)", cmd, err, bufErr.String())
+		return nil, fmt.Errorf("error running %q: %w (%s)", cmd, err, bufErr.String())
 	}
 
 	return code, nil
@@ -1014,8 +1015,8 @@ func isDirectInterfaceValue(typ types.Type) bool {
 // run performs the analysis.
 func run(pass *analysis.Pass, binary io.Reader) (any, error) {
 	calls, callsErr := loadObjdump(binary)
-	if flags.Objdump != "" && errors.Is(callsErr, ErrObjdump) {
-		return nil, callsErr
+	if flags.Objdump != "" && callsErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrObjdump, callsErr)
 	}
 	allEscapes := make(map[string][]Escapes)
 	mergedEscapes := make(map[string]Escapes)
@@ -1268,7 +1269,7 @@ func run(pass *analysis.Pass, binary io.Reader) (any, error) {
 		bodyCalls[fn] = found
 		return found
 	}
-	if flags.Objdump != "" && callsErr == nil {
+	if flags.Objdump != "" {
 		var hasBody, hasCode bool
 		for _, fn := range state.SrcFuncs {
 			if len(fn.Blocks) == 0 || fn.Name() == "_" || isGeneric(fn) {
