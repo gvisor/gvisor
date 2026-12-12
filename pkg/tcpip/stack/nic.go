@@ -1001,6 +1001,13 @@ func (n *nic) driverRxDropped() uint64 {
 }
 
 func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool) {
+	if pkt.RXAlreadyAccounted {
+		pkt.RXAlreadyAccounted = false
+		if !n.Enabled() {
+			return 0, false
+		}
+		return n.NetworkLinkEndpoint.Capabilities(), true
+	}
 	packets := uint64(1) + uint64(pkt.groMergedPackets)
 	size := uint64(pkt.Data().Size()) + uint64(pkt.groStrippedBytes)
 	if packets > 1 {

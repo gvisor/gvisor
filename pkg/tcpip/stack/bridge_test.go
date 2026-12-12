@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -529,6 +530,40 @@ func TestNICInfoIncludesDriverRxDrops(t *testing.T) {
 	if got := s.NICInfo()[1]; got.RxDropped != 2 || got.Stats.DisabledRx.Packets.Value() != 1 {
 		t.Errorf("RX drops = %d total/%d disabled, want 2/1", got.RxDropped, got.Stats.DisabledRx.Packets.Value())
 	}
+}
+
+func TestVethReceiveCreditStopsAtBridgePort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := stack.New(stack.Options{})
+		defer s.Destroy()
+		tx, rx := veth.NewPair(1500, 1)
+		defer tx.Close()
+		bridge := stack.NewBridgeEndpoint(1500)
+		for i, ep := range []stack.LinkEndpoint{ethernet.New(tx), ethernet.New(rx), bridge} {
+			if err := s.CreateNIC(tcpip.NICID(i+1), ep); err != nil {
+				t.Fatalf("CreateNIC(%d): %v", i+1, err)
+			}
+		}
+		if err := s.SetNICCoordinator(2, 3); err != nil {
+			t.Fatalf("SetNICCoordinator: %v", err)
+		}
+		const payloadSize = 64
+		const frameSize = payloadSize + header.EthernetMinimumSize
+		if err := s.WritePacketToRemote(1, bridge.LinkAddress(), header.IPv4ProtocolNumber, buffer.MakeWithData(make([]byte, payloadSize))); err != nil {
+			t.Fatalf("WritePacketToRemote: %v", err)
+		}
+		if got := s.NICInfo()[2]; got.RxPackets != 1 || got.RxBytes != frameSize {
+			t.Errorf("port RX at TX completion = %d packets/%d bytes, want 1/%d", got.RxPackets, got.RxBytes, frameSize)
+		}
+		synctest.Wait()
+		info := s.NICInfo()
+		if got := info[2]; got.RxPackets != 1 || got.RxBytes != frameSize || got.RxDropped != 0 {
+			t.Errorf("port RX after delivery = %d packets/%d bytes/%d drops, want 1/%d/0", got.RxPackets, got.RxBytes, got.RxDropped, frameSize)
+		}
+		if got := info[3]; got.RxPackets != 1 || got.RxBytes != payloadSize {
+			t.Errorf("bridge RX after delivery = %d packets/%d bytes, want 1/%d", got.RxPackets, got.RxBytes, payloadSize)
+		}
+	})
 }
 
 func TestVethCarrierOffDropsOnlyAtSender(t *testing.T) {
