@@ -1032,6 +1032,10 @@ func (t *Task) Unshare(flags int32) error {
 		}
 	}
 
+	if newIPCNS != nil {
+		t.exitShm()
+	}
+
 	// Switch to new execution context. Store replaced resources in new* so
 	// that they're cleaned up by the deferred function.
 	t.mu.Lock()

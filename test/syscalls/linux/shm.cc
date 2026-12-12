@@ -195,6 +195,28 @@ TEST_F(ShmRmidForcedTest, CreatorExitReclaimsUnattachedSegment) {
   EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
 }
 
+TEST_F(ShmRmidForcedTest, UnshareReclaimsSegmentBeforeCreatorExit) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const pid_t child = fork();
+  if (child == 0) {
+    TEST_PCHECK(shmget(getpid(), kPageSize, IPC_CREAT | IPC_EXCL | 0600) >= 0);
+    TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+    TEST_PCHECK(raise(SIGSTOP) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, WUNTRACED),
+              SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFSTOPPED(status)) << status;
+  EXPECT_EQ(WSTOPSIG(status), SIGSTOP);
+  EXPECT_THAT(ShmgetRaw(child, kPageSize, 0600), PosixErrorIs(ENOENT));
+  ASSERT_THAT(kill(child, SIGCONT), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+}
+
 TEST_F(ShmRmidForcedTest, EnablingSweepsOrphansButKeepsLiveCreators) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
   const TempPath keyfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
