@@ -149,8 +149,9 @@ func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
 		return nil
 	}
 
-	// If we are the foreground process group, then the change is allowed.
-	if fgpg, _ := ttyTG.ForegroundProcessGroup(tty); pg == fgpg {
+	// If tty is not the controlling terminal of the task, or we are the
+	// foreground process group, then the change is allowed.
+	if fgpg, err := tg.ForegroundProcessGroup(tty); err != nil || pg == fgpg {
 		return nil
 	}
 

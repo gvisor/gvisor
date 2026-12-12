@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -232,6 +233,53 @@ TEST(HostPtyTest, SigwinchOnWindowSizeChange) {
   ASSERT_THAT(waitpid(child, &wstatus, 0), SyscallSucceedsWithValue(child));
   ASSERT_TRUE(WIFEXITED(wstatus));
   EXPECT_EQ(WEXITSTATUS(wstatus), 42);
+}
+
+// Job control applies only to the controlling terminal of the caller. A
+// background process that releases the terminal can read it.
+TEST(HostPtyTest, BackgroundReadAfterRelease) {
+  char* fd_str = getenv("TEST_HOST_PTY_FD");
+  ASSERT_NE(fd_str, nullptr) << "TEST_HOST_PTY_FD environment variable not set";
+  int fd;
+  ASSERT_TRUE(absl::SimpleAtoi(fd_str, &fd))
+      << "Invalid TEST_HOST_PTY_FD: " << fd_str;
+
+  pid_t child = fork();
+  if (child == 0) {
+    TEST_PCHECK(setsid() >= 0);
+    // The host TTY might already be the controlling terminal of a process on
+    // the host.
+    if (ioctl(fd, TIOCSCTTY, 0) < 0) {
+      TEST_PCHECK(ioctl(fd, TIOCSCTTY, 1) >= 0);
+    }
+
+    pid_t grandchild = fork();
+    if (grandchild == 0) {
+      // With SIGTTIN ignored, a read from a background process group fails
+      // with EIO.
+      TEST_PCHECK(signal(SIGTTIN, SIG_IGN) != SIG_ERR);
+      TEST_PCHECK(setpgid(0, 0) == 0);
+      int flags = fcntl(fd, F_GETFL);
+      TEST_PCHECK(flags >= 0);
+      TEST_PCHECK(fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0);
+      char c;
+      TEST_PCHECK(read(fd, &c, 1) == -1 && errno == EIO);
+
+      TEST_PCHECK(ioctl(fd, TIOCNOTTY) == 0);
+      ssize_t n = read(fd, &c, 1);
+      TEST_PCHECK(n >= 0 || errno == EAGAIN);
+      TEST_PCHECK(fcntl(fd, F_SETFL, flags) == 0);
+      _exit(0);
+    }
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
+    TEST_PCHECK(wstatus == 0);
+    _exit(0);
+  }
+  ASSERT_GT(child, 0);
+  int wstatus;
+  ASSERT_THAT(waitpid(child, &wstatus, 0), SyscallSucceedsWithValue(child));
+  EXPECT_EQ(wstatus, 0);
 }
 
 }  // namespace

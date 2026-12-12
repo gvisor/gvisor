@@ -1939,10 +1939,198 @@ TEST_F(JobControlTest, SetTTY) {
   ASSERT_NO_ERRNO(res);
 }
 
+// The master and the replica of a PTY are the same controlling terminal.
+TEST_F(JobControlTest, SetTTYReplicaThenMaster) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+TEST_F(JobControlTest, SetTTYMasterThenReplica) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// The master is never the controlling terminal, even after TIOCSCTTY on the
+// master, so TIOCNOTTY on the master fails.
+TEST_F(JobControlTest, ReleaseTTYSetThroughMaster) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
+    TEST_PCHECK(ioctl(master_.get(), TIOCNOTTY) < 0 && errno == ENOTTY);
+
+    pid_t sid;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGSID, &sid));
+    TEST_PCHECK(sid == getpid());
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// A session leader that releases its controlling terminal can set it again,
+// also through the master.
+TEST_F(JobControlTest, SetTTYMasterAfterReleaseThroughReplica) {
+  auto res = RunInChild([=]() {
+    // TIOCNOTTY by the session leader sends SIGHUP to its process group.
+    TEST_PCHECK(signal(SIGHUP, SIG_IGN) != SIG_ERR);
+
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCNOTTY));
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
+
+    pid_t sid;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGSID, &sid));
+    TEST_PCHECK(sid == getpid());
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// TIOCSPGRP and TIOCGPGRP on either end act on the same foreground process
+// group.
+TEST_F(JobControlTest, SetGetForegroundProcessGroupMasterAndReplica) {
+  auto res = RunInChild([=]() {
+    // Ignore SIGTTOU so that we can set the foreground process group from the
+    // background.
+    struct sigaction sa = {};
+    sa.sa_handler = SIG_IGN;
+    TEST_PCHECK(sigaction(SIGTTOU, &sa, nullptr) == 0);
+
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    int pipefd[2];
+    TEST_PCHECK(pipe(pipefd) == 0);
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      TEST_PCHECK(setpgid(0, 0) == 0);
+      TEST_PCHECK(close(pipefd[1]) == 0);
+      char c;
+      TEST_PCHECK(read(pipefd[0], &c, 1) == 0);
+      _exit(0);
+    }
+    TEST_PCHECK(setpgid(grandchild, grandchild) == 0);
+    TEST_PCHECK(close(pipefd[0]) == 0);
+
+    pid_t pgid = grandchild;
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSPGRP, &pgid));
+    pid_t got = -1;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGPGRP, &got));
+    TEST_PCHECK(got == grandchild);
+
+    pgid = getpgrp();
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSPGRP, &pgid));
+    got = -1;
+    TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &got));
+    TEST_PCHECK(got == getpgrp());
+
+    TEST_PCHECK(close(pipefd[1]) == 0);
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
+    TEST_PCHECK(wstatus == 0);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// Line discipline signals go to the foreground process group of the
+// controlling terminal, also when it was set through the master.
+TEST_F(JobControlTest, SigintAfterSetTTYThroughMaster) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
+
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    TEST_PCHECK(sigprocmask(SIG_BLOCK, &set, nullptr) == 0);
+
+    const char c = ControlCharacter('C');
+    TEST_PCHECK(write(master_.get(), &c, 1) == 1);
+
+    struct timespec timeout = {5, 0};
+    TEST_PCHECK(sigtimedwait(&set, nullptr, &timeout) == SIGINT);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// Closing the master sends SIGHUP to a session that made the terminal its
+// controlling terminal through the master.
+TEST_F(JobControlTest, SighupAfterSetTTYThroughMasterAndClose) {
+  auto res = RunInChild([=]() {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGHUP);
+    TEST_PCHECK(sigprocmask(SIG_BLOCK, &set, nullptr) == 0);
+
+    // Use a new terminal, so that this process has the only reference to its
+    // master.
+    TEST_PCHECK(setsid() >= 0);
+    FileDescriptor master = TEST_CHECK_NO_ERRNO_AND_VALUE(
+        Open("/dev/ptmx", O_RDWR | O_NONBLOCK | O_NOCTTY));
+    FileDescriptor replica = TEST_CHECK_NO_ERRNO_AND_VALUE(OpenReplica(master));
+    TEST_PCHECK(!ioctl(master.get(), TIOCSCTTY, 0));
+    master.reset();
+
+    struct timespec timeout = {5, 0};
+    TEST_PCHECK(sigtimedwait(&set, nullptr, &timeout) == SIGHUP);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+TEST_F(JobControlTest, SetTTYWithOtherControllingTTY) {
+  FileDescriptor master2 =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NONBLOCK));
+  FileDescriptor replica2 = ASSERT_NO_ERRNO_AND_VALUE(OpenReplica(master2));
+
+  auto res = RunInChild([&]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    // A process that has a controlling terminal cannot set another one, even
+    // if it asks to steal it.
+    TEST_PCHECK(ioctl(replica2.get(), TIOCSCTTY, 0) == -1 && errno == EPERM);
+    TEST_PCHECK(ioctl(replica2.get(), TIOCSCTTY, 1) == -1 && errno == EPERM);
+
+    pid_t sid;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGSID, &sid));
+    TEST_PCHECK(sid == getpid());
+    TEST_PCHECK(ioctl(replica2.get(), TIOCGSID, &sid) == -1 && errno == ENOTTY);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+TEST_F(JobControlTest, OpenTTYWithOtherControllingTTY) {
+  FileDescriptor master2 =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NONBLOCK));
+
+  auto res = RunInChild([&]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    // Opening a terminal without O_NOCTTY does not replace the controlling
+    // terminal.
+    FileDescriptor replica2 = TEST_CHECK_NO_ERRNO_AND_VALUE(
+        OpenReplica(master2, O_RDWR | O_NONBLOCK));
+
+    pid_t sid;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGSID, &sid));
+    TEST_PCHECK(sid == getpid());
+    TEST_PCHECK(ioctl(replica2.get(), TIOCGSID, &sid) == -1 && errno == ENOTTY);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
 TEST_F(JobControlTest, SetTTYNonLeader) {
   // Fork a process that won't be the session leader.
-  auto res =
-      RunInChild([=]() { TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0)); });
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0) == -1 && errno == EPERM);
+  });
   ASSERT_NO_ERRNO(res);
 }
 
@@ -1975,6 +2163,56 @@ TEST_F(JobControlTest, SetTTYDifferentSession) {
     int gcwstatus;
     TEST_PCHECK(waitpid(grandchild, &gcwstatus, 0) == grandchild);
     TEST_PCHECK(gcwstatus == 0);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// A session cannot make a PTY its controlling terminal through the master
+// while the replica is the controlling terminal of another session.
+TEST_F(JobControlTest, SetTTYMasterAfterReplicaInOtherSession) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      TEST_PCHECK(setsid() >= 0);
+      TEST_PCHECK(ioctl(master_.get(), TIOCSCTTY, 0) == -1 && errno == EPERM);
+      _exit(0);
+    }
+
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
+    TEST_PCHECK(wstatus == 0);
+
+    pid_t sid;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGSID, &sid));
+    TEST_PCHECK(sid == getpid());
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// A session cannot make a PTY its controlling terminal through the replica
+// after another session did so through the master.
+TEST_F(JobControlTest, SetTTYReplicaAfterMasterInOtherSession) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
+
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      TEST_PCHECK(setsid() >= 0);
+      TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0) == -1 && errno == EPERM);
+      _exit(0);
+    }
+
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
+    TEST_PCHECK(wstatus == 0);
+
+    pid_t sid;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGSID, &sid));
+    TEST_PCHECK(sid == getpid());
   });
   ASSERT_NO_ERRNO(res);
 }
@@ -2290,6 +2528,60 @@ TEST_F(JobControlTest, GetForegroundProcessGroupNonControlling) {
               SyscallFailsWithErrno(ENOTTY));
 }
 
+// TIOCGPGRP on the master does not require the terminal to be the controlling
+// terminal of the caller.
+TEST_F(JobControlTest, GetForegroundProcessGroupMasterNonControlling) {
+  auto res = RunInChild([=]() {
+    // The terminal has no session, so it has no foreground process group.
+    pid_t pgid = -1;
+    TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &pgid));
+    TEST_PCHECK(pgid == 0);
+
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      TEST_PCHECK(setsid() >= 0);
+      pgid = -1;
+      TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &pgid));
+      TEST_PCHECK(pgid == getppid());
+      _exit(0);
+    }
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
+    TEST_PCHECK(wstatus == 0);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// The terminal keeps the foreground process group after the last process in
+// the group exits.
+TEST_F(JobControlTest, GetForegroundProcessGroupAfterExit) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      while (true) {
+        pause();
+      }
+    }
+    TEST_PCHECK(grandchild > 0);
+    TEST_PCHECK(!setpgid(grandchild, grandchild));
+    TEST_PCHECK(!tcsetpgrp(replica_.get(), grandchild));
+    TEST_PCHECK(!kill(grandchild, SIGKILL));
+    TEST_PCHECK(waitpid(grandchild, nullptr, 0) == grandchild);
+
+    pid_t pgid = -1;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGPGRP, &pgid));
+    TEST_PCHECK(pgid == grandchild);
+    pgid = -1;
+    TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &pgid));
+    TEST_PCHECK(pgid == grandchild);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
 TEST_F(JobControlTest, GetSessionId) {
   auto res = RunInChild([=]() {
     TEST_PCHECK(setsid() >= 0);
@@ -2493,6 +2785,62 @@ TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUBackground) {
     // taken effect. Verify that.
     TEST_PCHECK(tcgetpgrp(replica_.get()) == getpid());
     EXPECT_THAT(kill(grandchild, SIGKILL), SyscallSucceeds());
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// TIOCSPGRP on the master from a background process sends SIGTTOU, as on the
+// replica.
+TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUBackgroundMaster) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      TEST_PCHECK(!setpgid(0, 0));
+      pid_t pgid = getpgrp();
+      TEST_PCHECK(!ioctl(master_.get(), TIOCSPGRP, &pgid));
+      // SIGTTOU stops this process before it gets here.
+      _exit(1);
+    }
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, WSTOPPED) == grandchild);
+    TEST_PCHECK(WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == SIGTTOU);
+
+    pid_t pgid;
+    TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &pgid));
+    TEST_PCHECK(pgid == getpid());
+    TEST_PCHECK(!kill(grandchild, SIGKILL));
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// A background process that gave up its controlling terminal gets ENOTTY from
+// TIOCSPGRP on the terminal, and no SIGTTOU.
+TEST_F(JobControlTest, SetForegroundProcessGroupAfterRelease) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      TEST_PCHECK(!setpgid(0, 0));
+      TEST_PCHECK(!ioctl(replica_.get(), TIOCNOTTY));
+      pid_t pgid = getpgrp();
+      TEST_PCHECK(ioctl(master_.get(), TIOCSPGRP, &pgid) == -1 &&
+                  errno == ENOTTY);
+      TEST_PCHECK(ioctl(replica_.get(), TIOCSPGRP, &pgid) == -1 &&
+                  errno == ENOTTY);
+      _exit(0);
+    }
+
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, WUNTRACED) == grandchild);
+    if (WIFSTOPPED(wstatus)) {
+      kill(grandchild, SIGKILL);
+    }
+    TEST_PCHECK(wstatus == 0);
+    TEST_PCHECK(tcgetpgrp(replica_.get()) == getpid());
   });
   ASSERT_NO_ERRNO(res);
 }

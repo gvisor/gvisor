@@ -84,6 +84,48 @@ TEST(JobControlRootTest, StealTTY) {
   ASSERT_EQ(wstatus, 0);
 }
 
+// A session leader that already has a controlling terminal cannot steal
+// another one, even with CAP_SYS_ADMIN.
+TEST(JobControlRootTest, StealTTYWithOtherControllingTTY) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NONBLOCK));
+  FileDescriptor replica = ASSERT_NO_ERRNO_AND_VALUE(OpenReplica(master));
+  FileDescriptor master2 =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NONBLOCK));
+  FileDescriptor replica2 = ASSERT_NO_ERRNO_AND_VALUE(OpenReplica(master2));
+
+  pid_t child = fork();
+  if (!child) {
+    // Make replica the controlling terminal of a new session.
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica.get(), TIOCSCTTY, 0));
+
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      TEST_PCHECK(setsid() >= 0);
+      TEST_PCHECK(!ioctl(replica2.get(), TIOCSCTTY, 0));
+      TEST_PCHECK(ioctl(replica.get(), TIOCSCTTY, 1) == -1 && errno == EPERM);
+      _exit(0);
+    }
+
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
+    TEST_PCHECK(wstatus == 0);
+
+    // The refused steal did not change the controlling terminal.
+    pid_t sid;
+    TEST_PCHECK(!ioctl(replica.get(), TIOCGSID, &sid));
+    TEST_PCHECK(sid == getpid());
+    _exit(0);
+  }
+
+  int wstatus;
+  ASSERT_THAT(waitpid(child, &wstatus, 0), SyscallSucceedsWithValue(child));
+  ASSERT_EQ(wstatus, 0);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace gvisor
