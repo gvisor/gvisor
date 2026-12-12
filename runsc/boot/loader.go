@@ -1575,6 +1575,7 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 			HostFS:                hostFS,
 			NoMadvFree:            !madvFree,
 			ProcSelfFD:            uint32(l.procSelfFD),
+			UsePathControlFDs:     gofer.UsesPathControlFDs(),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
 			NVProxyCaps:           nvproxyCaps,

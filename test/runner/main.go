@@ -28,7 +28,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -38,6 +40,7 @@ import (
 	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
@@ -150,6 +153,16 @@ func addHostKernelVersionEnv(env []string) []string {
 	}
 	return env
 }
+
+// The host runner and the runtime processes inherit the same seccomp policy.
+var hostProcXattrs = sync.OnceValue(func() bool {
+	fd, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return fsutil.SupportsProcXattrs(fd)
+})
 
 // runTestCaseNative runs the test case directly on the host machine.
 func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *testing.T) {
@@ -1085,6 +1098,11 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	)
 	env := append(os.Environ(), platformVar+"="+*platform, networkVar+"="+*network, runtimeVar+"=runsc")
 	env = addHostKernelVersionEnv(env)
+	env = filterEnv(env, []string{"GVISOR_HOST_PROC_XATTRS", "GVISOR_DIRECTFS"})
+	env = append(env,
+		"GVISOR_HOST_PROC_XATTRS="+strings.ToUpper(strconv.FormatBool(hostProcXattrs())),
+		"GVISOR_DIRECTFS="+strings.ToUpper(strconv.FormatBool(*directfs)),
+	)
 	if *platformSupport != "" {
 		env = append(env, fmt.Sprintf("%s=%s", platformSupportEnvVar, *platformSupport))
 	}

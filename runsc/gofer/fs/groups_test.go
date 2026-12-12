@@ -18,13 +18,20 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/lisafs"
+	"gvisor.dev/gvisor/pkg/unet"
+	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/gofer/fs/filter"
 )
 
 const nGroupsMax = 65536
@@ -183,4 +190,249 @@ func TestProcSelfFD(t *testing.T) {
 	if got := ProcSelfFD(); got < 0 {
 		t.Errorf("ProcSelfFD() after OpenProcSelfFD = %d, want >= 0", got)
 	}
+}
+
+func TestControlFDDirOPathAndNoHostFS(t *testing.T) {
+	prevFD, prevUsePath := procSelfFD, usePathControlFD
+	defer func() {
+		if procSelfFD != nil && procSelfFD != prevFD {
+			procSelfFD.Close()
+		}
+		procSelfFD = prevFD
+		usePathControlFD = prevUsePath
+	}()
+	if procSelfFD == nil {
+		if err := OpenProcSelfFD("/proc/self/fd"); err != nil {
+			t.Fatalf("OpenProcSelfFD() failed: %v", err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name           string
+		usePath        bool
+		noHostFSAccess bool
+		wantFileOPath  bool
+		wantDirOPath   bool
+	}{
+		{
+			name:           "usePath_normal",
+			usePath:        true,
+			noHostFSAccess: false,
+			wantFileOPath:  true,
+			wantDirOPath:   true,
+		},
+		{
+			name:           "usePath_noHostFSAccess",
+			usePath:        true,
+			noHostFSAccess: true,
+			wantFileOPath:  true,
+			wantDirOPath:   true,
+		},
+		{
+			name:           "fallback_oldKernel",
+			usePath:        false,
+			noHostFSAccess: false,
+			wantFileOPath:  false,
+			wantDirOPath:   false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usePathControlFD = tc.usePath
+			dir := t.TempDir()
+			filePath := filepath.Join(dir, "file")
+			if err := os.WriteFile(filePath, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			dirPath := filepath.Join(dir, "sub")
+			if err := os.Mkdir(dirPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, mountCase := range []struct {
+				label     string
+				path      string
+				wantOPath bool
+			}{
+				{label: "file", path: filePath, wantOPath: tc.wantFileOPath},
+				{label: "dir", path: dirPath, wantOPath: tc.wantDirOPath},
+			} {
+				t.Run(mountCase.label, func(t *testing.T) {
+					serverSock, clientSock, err := unet.SocketPair(false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					server := lisafs.NewServer()
+					defer server.Destroy()
+					impl := NewConnectionImpl(&Config{
+						DonateMountPointFD: true,
+						NoHostFSAccess:     tc.noHostFSAccess,
+					})
+					conn, err := server.CreateConnection(serverSock, mountCase.path, ConnectionOpts(false), impl)
+					if err != nil {
+						clientSock.Close()
+						serverSock.Close()
+						t.Fatal(err)
+					}
+					server.StartConnection(conn)
+					defer server.Wait()
+					defer clientSock.Close()
+
+					client, _, hostFD, err := lisafs.NewClient(clientSock)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer client.Close()
+					if hostFD < 0 {
+						t.Fatalf("donated hostFD = %d, want >= 0", hostFD)
+					}
+					defer unix.Close(hostFD)
+					flags, err := unix.FcntlInt(uintptr(hostFD), unix.F_GETFL, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := flags&unix.O_PATH != 0; got != mountCase.wantOPath {
+						t.Errorf("O_PATH = %t, want %t (flags %#x)", got, mountCase.wantOPath, flags)
+					}
+				})
+			}
+		})
+	}
+}
+
+func runHostFSNoneMountHelper(mode, filePath, dirPath string) {
+	if err := OpenProcSelfFD("/proc/self/fd"); err != nil {
+		fmt.Fprintf(os.Stderr, "OpenProcSelfFD: %v\n", err)
+		os.Exit(2)
+	}
+	usePathControlFD = true
+
+	type mountCase struct {
+		label          string
+		path           string
+		noHostFSAccess bool
+		wantOPath      bool
+		serverSock     *unet.Socket
+		clientSock     *unet.Socket
+	}
+	var cases []mountCase
+	switch mode {
+	case "allowed":
+		cases = []mountCase{
+			{label: "file", path: filePath, noHostFSAccess: true, wantOPath: true},
+			{label: "dir", path: dirPath, noHostFSAccess: true, wantOPath: true},
+		}
+	case "fstatfs_blocked":
+		cases = []mountCase{
+			{label: "dir", path: dirPath, noHostFSAccess: false, wantOPath: true},
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown helper mode %q\n", mode)
+		os.Exit(2)
+	}
+	for i := range cases {
+		var err error
+		cases[i].serverSock, cases[i].clientSock, err = unet.SocketPair(false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "SocketPair(%s): %v\n", cases[i].label, err)
+			os.Exit(2)
+		}
+	}
+
+	server := lisafs.NewServer()
+	if err := filter.Install(filter.Options{
+		HostFS:         filter.HostFSNone,
+		CgoEnabled:     config.CgoEnabled,
+		VendorSyscalls: filter.HostVendorSyscalls(),
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "filter.Install: %v\n", err)
+		os.Exit(2)
+	}
+
+	for _, tc := range cases {
+		impl := NewConnectionImpl(&Config{
+			DonateMountPointFD: true,
+			NoHostFSAccess:     tc.noHostFSAccess,
+		})
+		conn, err := server.CreateConnection(tc.serverSock, tc.path, ConnectionOpts(false), impl)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "CreateConnection(%s): %v\n", tc.label, err)
+			os.Exit(3)
+		}
+		server.StartConnection(conn)
+		client, _, hostFD, err := lisafs.NewClient(tc.clientSock)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "NewClient(%s): %v\n", tc.label, err)
+			os.Exit(4)
+		}
+		if hostFD < 0 {
+			fmt.Fprintf(os.Stderr, "NewClient(%s): hostFD = %d\n", tc.label, hostFD)
+			os.Exit(5)
+		}
+		flags, err := unix.FcntlInt(uintptr(hostFD), unix.F_GETFL, 0)
+		_ = unix.Close(hostFD)
+		client.Close()
+		_ = tc.clientSock.Close()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "F_GETFL(%s): %v\n", tc.label, err)
+			os.Exit(6)
+		}
+		if got := flags&unix.O_PATH != 0; got != tc.wantOPath {
+			fmt.Fprintf(os.Stderr, "%s: O_PATH = %t, want %t (flags %#x)\n", tc.label, got, tc.wantOPath, flags)
+			os.Exit(7)
+		}
+	}
+	server.Wait()
+	server.Destroy()
+	_, _ = unix.Write(1, []byte("HOSTFS_NONE_OK\n"))
+	os.Exit(0)
+}
+
+func TestControlFDHostFSNoneSeccomp(t *testing.T) {
+	const modeEnv = "GVISOR_TEST_HOSTFS_NONE_MODE"
+	if mode := os.Getenv(modeEnv); mode != "" {
+		runHostFSNoneMountHelper(mode, os.Getenv("GVISOR_TEST_HOSTFS_NONE_FILE"), os.Getenv("GVISOR_TEST_HOSTFS_NONE_DIR"))
+		return
+	}
+
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "file")
+	if err := os.WriteFile(filePath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	dirPath := filepath.Join(dir, "sub")
+	if err := os.Mkdir(dirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	runHelper := func(mode string) ([]byte, error) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestControlFDHostFSNoneSeccomp$")
+		cmd.Env = append(os.Environ(),
+			modeEnv+"="+mode,
+			"GVISOR_TEST_HOSTFS_NONE_FILE="+filePath,
+			"GVISOR_TEST_HOSTFS_NONE_DIR="+dirPath,
+		)
+		return cmd.CombinedOutput()
+	}
+
+	t.Run("allowed", func(t *testing.T) {
+		out, err := runHelper("allowed")
+		if err != nil {
+			t.Fatalf("HostFSNone Mount helper failed: %v\noutput:\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "HOSTFS_NONE_OK") {
+			t.Fatalf("HostFSNone Mount helper did not report success:\n%s", out)
+		}
+	})
+
+	t.Run("fstatfs_blocked", func(t *testing.T) {
+		out, err := runHelper("fstatfs_blocked")
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("expected seccomp SIGSYS kill, got err=%v output:\n%s", err, out)
+		}
+		ws, ok := exitErr.Sys().(syscall.WaitStatus)
+		if !ok || !ws.Signaled() || ws.Signal() != unix.SIGSYS {
+			t.Fatalf("expected SIGSYS under HostFSNone seccomp, got wait status %v (err=%v) output:\n%s", ws, err, out)
+		}
+	})
 }

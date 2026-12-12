@@ -55,6 +55,11 @@ type ConnectionOpts struct {
 	// for deleted files.
 	SetAttrOnDeleted bool
 
+	// XattrOnDeleted permits xattr operations on unlinked regular files and
+	// directories. The implementation must operate on the original inode
+	// through its control FD without resolving a pathname.
+	XattrOnDeleted bool
+
 	// AllocateOnDeleted is set to true if it's safe to call OpenFDImpl.Allocate
 	// for deleted files.
 	AllocateOnDeleted bool

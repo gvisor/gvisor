@@ -15,8 +15,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "gmock/gmock.h"
@@ -67,6 +69,30 @@ TEST(CreateTest, HonorsUmask) {
   struct stat statbuf;
   ASSERT_THAT(fstat(fd.get(), &statbuf), SyscallSucceeds());
   EXPECT_EQ(0444, statbuf.st_mode & 0777);
+}
+
+TEST(CreateTest, WriteOnlyCreateWithNoPermissions) {
+  if (IsRunningOnRunsc()) {
+    const auto proc_xattrs =
+        absl::NullSafeStringView(getenv("GVISOR_HOST_PROC_XATTRS"));
+    ASSERT_TRUE(proc_xattrs == "TRUE" || proc_xattrs == "FALSE")
+        << "test/runner must set GVISOR_HOST_PROC_XATTRS";
+    SKIP_IF(proc_xattrs == "FALSE");
+  }
+  const DisableSave disable_save;  // The pathname cannot be reopened for I/O.
+  const auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const auto path = JoinPath(dir.path(), "NoPermissions");
+  auto fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_CREAT | O_EXCL | O_WRONLY, 0000));
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777, 0000);
+  ASSERT_THAT(write(fd.get(), "v", 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(fchmod(fd.get(), 0444), SyscallSucceeds());
+  const struct timespec times[2] = {{100, 0}, {200, 0}};
+  ASSERT_THAT(futimens(fd.get(), times), SyscallSucceeds());
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mtim.tv_sec, 200);
 }
 
 TEST(CreateTest, CreateExclusively) {

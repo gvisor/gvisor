@@ -1620,7 +1620,7 @@ func FGetXattrHandler(c *Connection, comm Communicator, payloadLen uint32) (uint
 	bufSize := min(uint32(req.BufSize), linux.XATTR_SIZE_MAX)
 	var n uint16
 	if err := fd.safelyRead(func() error {
-		if fd.node.isDeleted() {
+		if fd.node.isDeleted() && !(c.opts.XattrOnDeleted && (fd.IsRegular() || fd.IsDir())) {
 			return unix.EINVAL
 		}
 		n, err = fd.impl.GetXattr(string(req.Name), bufSize, func(dataLen uint32) []byte {
@@ -1655,7 +1655,7 @@ func FSetXattrHandler(c *Connection, comm Communicator, payloadLen uint32) (uint
 	}
 	defer fd.DecRef(nil)
 	return 0, fd.safelyWrite(func() error {
-		if fd.node.isDeleted() {
+		if fd.node.isDeleted() && !(c.opts.XattrOnDeleted && (fd.IsRegular() || fd.IsDir())) {
 			return unix.EINVAL
 		}
 		return fd.impl.SetXattr(string(req.Name), string(req.Value), uint32(req.Flags))
@@ -1680,7 +1680,7 @@ func FListXattrHandler(c *Connection, comm Communicator, payloadLen uint32) (uin
 
 	var resp FListXattrResp
 	if fd.safelyRead(func() error {
-		if fd.node.isDeleted() {
+		if fd.node.isDeleted() && !(c.opts.XattrOnDeleted && (fd.IsRegular() || fd.IsDir())) {
 			return unix.EINVAL
 		}
 		// Linux's fs/xattr.c:listxattr() caps the list at XATTR_LIST_MAX.
@@ -1714,7 +1714,7 @@ func FRemoveXattrHandler(c *Connection, comm Communicator, payloadLen uint32) (u
 	defer fd.DecRef(nil)
 
 	return 0, fd.safelyWrite(func() error {
-		if fd.node.isDeleted() {
+		if fd.node.isDeleted() && !(c.opts.XattrOnDeleted && (fd.IsRegular() || fd.IsDir())) {
 			return unix.EINVAL
 		}
 		return fd.impl.RemoveXattr(string(req.Name))
