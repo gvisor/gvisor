@@ -390,8 +390,8 @@ func TestConnectICMPError(t *testing.T) {
 
 	select {
 	case <-notifyCh:
-	default:
-		t.Fatal("ICMP error did not notify the endpoint")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ICMP error notification")
 	}
 
 	// The stack would have unregistered the endpoint because of the ICMP error.
@@ -412,6 +412,110 @@ func TestConnectICMPError(t *testing.T) {
 		checker.TCPSeqNum(uint32(c.IRS+1)),
 		checker.TCPAckNum(0),
 		checker.TCPFlags(header.TCPFlagRst)))
+}
+
+func TestConnectICMPErrorDuringSynSend(t *testing.T) {
+	var c *context.Context
+	var quote *buffer.View
+	inject := sync.OnceFunc(func() {
+		c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
+		c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
+	})
+	c = context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		LinkWriteError: func(stack.PacketBufferList) tcpip.Error {
+			inject()
+			return nil
+		},
+	})
+	wedged := false
+	defer func() {
+		if wedged {
+			return
+		}
+		c.Cleanup()
+	}()
+
+	var wq waiter.Queue
+	ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %s", err)
+	}
+	c.EP = ep
+	ep.SocketOptions().SetIPv4RecvError(true)
+	if err := c.Stack().SetPortRange(context.StackPort, context.StackPort); err != nil {
+		t.Fatalf("SetPortRange failed: %s", err)
+	}
+
+	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.EventHUp)
+	wq.EventRegister(&waitEntry)
+	defer wq.EventUnregister(&waitEntry)
+
+	quoted := c.BuildSegmentWithAddrs(nil, &context.Headers{
+		SrcPort: context.StackPort,
+		DstPort: context.TestPort,
+		Flags:   header.TCPFlagSyn,
+	}, context.StackAddr, context.TestAddr)
+	defer quoted.Release()
+	quote = buffer.NewViewWithData(quoted.Flatten())
+
+	errCh := make(chan tcpip.Error, 1)
+	go func() {
+		defer quote.Release()
+		errCh <- ep.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
+	}()
+	select {
+	case err := <-errCh:
+		if d := cmp.Diff(&tcpip.ErrConnectStarted{}, err); d != "" {
+			t.Fatalf("ep.Connect(...) mismatch (-want +got):\n%s", d)
+		}
+	case <-time.After(5 * time.Second):
+		wedged = true
+		t.Fatal("timed out waiting for Connect to return")
+	}
+
+	select {
+	case <-notifyCh:
+	case <-time.After(5 * time.Second):
+		wedged = true
+		t.Fatal("timed out waiting for ICMP error notification")
+	}
+
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateError; got != want {
+		t.Errorf("got State() = %s, want %s", got, want)
+	}
+
+	tcpEP := ep.(*tcp.Endpoint)
+	tcpEP.LockUser()
+	softError := tcpEP.LastErrorLocked()
+	tcpEP.UnlockUser()
+	if d := cmp.Diff(&tcpip.ErrHostUnreachable{}, softError); d != "" {
+		t.Errorf("ep.LastErrorLocked() mismatch (-want +got):\n%s", d)
+	}
+
+	if got, want := c.Stack().Stats().TCP.FailedConnectionAttempts.Value(), uint64(1); got != want {
+		t.Errorf("got stats.TCP.FailedConnectionAttempts.Value() = %d, want = %d", got, want)
+	}
+
+	syn := c.GetPacket()
+	defer syn.Release()
+	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
+
+	for i := 0; i < 2; i++ {
+		sockErr := ep.SocketOptions().DequeueErr()
+		if sockErr == nil {
+			t.Fatalf("DequeueErr() = nil, want non-nil socket error #%d", i+1)
+		}
+		if got, want := sockErr.Offender.Port, uint16(context.StackPort); got != want {
+			t.Errorf("ICMP error #%d local port = %d, want %d", i+1, got, want)
+		}
+		sockErr.Payload.Release()
+	}
+	if sockErr := ep.SocketOptions().DequeueErr(); sockErr != nil {
+		sockErr.Payload.Release()
+		t.Fatalf("DequeueErr() = %+v, want nil", sockErr)
+	}
 }
 
 func TestConnectIncrementActiveConnection(t *testing.T) {

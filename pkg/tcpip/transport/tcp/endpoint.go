@@ -3105,23 +3105,53 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 	}
 
 	if e.EndpointState().connecting() {
-		e.mu.Lock()
-		if e.h != nil && e.h.listenEP != nil {
-			lEP := e.h.listenEP
-			// Remove from listening endpoints pending list.
-			lEP.acceptMu.Lock()
-			delete(lEP.acceptQueue.pendingEndpoints, e)
-			lEP.acceptMu.Unlock()
-			lEP.stats.FailedConnectionAttempts.Increment()
-		}
-		e.stack.Stats().TCP.FailedConnectionAttempts.Increment()
-		e.cleanupLocked()
-		e.hardError = err
-		e.setEndpointState(StateError)
-		e.mu.Unlock()
-		e.drainClosingSegmentQueue()
-		e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+		e.failConnecting(err)
 	}
+}
+
+// failConnecting moves a connecting endpoint to the error state after an ICMP
+// error. If e.mu is available it fails the endpoint inline; otherwise it runs
+// in a new goroutine: a REJECT rule on the OUTPUT chain sends the error back
+// over the loopback link inside the call that sends the SYN, which belongs to
+// Connect, so a wait for e.mu in the caller of the error handler never ends
+// (and TryLock fails in that case). The goroutine checks the state again
+// after Connect returns because a reply from the peer can move the endpoint
+// out of the connecting states first.
+func (e *Endpoint) failConnecting(err tcpip.Error) {
+	if e.mu.TryLock() {
+		e.failConnectingLocked(err) // +checklocksforce: TryLock succeeded.
+		return
+	}
+	go func() {
+		e.mu.Lock()
+		e.failConnectingLocked(err)
+	}()
+}
+
+// failConnectingLocked is like failConnecting, but requires e.mu to be held
+// and releases it before returning.
+//
+// +checklocksrelease:e.mu
+func (e *Endpoint) failConnectingLocked(err tcpip.Error) {
+	if !e.EndpointState().connecting() {
+		e.mu.Unlock()
+		return
+	}
+	if e.h != nil && e.h.listenEP != nil {
+		lEP := e.h.listenEP
+		// Remove from listening endpoints pending list.
+		lEP.acceptMu.Lock()
+		delete(lEP.acceptQueue.pendingEndpoints, e)
+		lEP.acceptMu.Unlock()
+		lEP.stats.FailedConnectionAttempts.Increment()
+	}
+	e.stack.Stats().TCP.FailedConnectionAttempts.Increment()
+	e.cleanupLocked()
+	e.hardError = err
+	e.setEndpointState(StateError)
+	e.mu.Unlock()
+	e.drainClosingSegmentQueue()
+	e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
 }
 
 // HandleError implements stack.TransportEndpoint.
