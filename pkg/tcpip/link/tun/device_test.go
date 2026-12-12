@@ -83,6 +83,55 @@ func TestWriteSplitHeaders(t *testing.T) {
 	}
 }
 
+type packetTap struct {
+	packets int
+}
+
+// HandlePacket counts frames delivered to the packet socket.
+func (p *packetTap) HandlePacket(tcpip.NICID, tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {
+	p.packets++
+}
+
+// TestTAPUnclaimedEtherType checks that only frames without a listener incur a drop.
+func TestTAPUnclaimedEtherType(t *testing.T) {
+	ctx := context.Background()
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	var d Device
+	if err := d.SetIff(ctx, s, "tap0", Flags{TAP: true, NoPacketInfo: true}); err != nil {
+		t.Fatalf("SetIff: %v", err)
+	}
+	defer d.Release(ctx)
+
+	const proto = 0x88b5
+	var tap packetTap
+	if err := s.RegisterPacketEndpoint(1, proto, &tap); err != nil {
+		t.Fatalf("RegisterPacketEndpoint: %v", err)
+	}
+	const size = 64
+	for i := range 2 {
+		if i == 1 {
+			s.UnregisterPacketEndpoint(1, proto, &tap)
+		}
+		frame := make([]byte, size)
+		header.Ethernet(frame).Encode(&header.EthernetFields{
+			SrcAddr: "\x02\x00\x00\x00\x00\x01",
+			DstAddr: header.EthernetBroadcastAddress,
+			Type:    proto,
+		})
+		if n, err := d.Write(buffer.MakeWithData(frame)); n != size || err != nil {
+			t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, size)
+		}
+		if tap.packets != 1 {
+			t.Errorf("packet socket received %d frames, want 1", tap.packets)
+		}
+		count := uint64(i + 1)
+		if got := s.NICInfo()[1]; got.RxPackets != count || got.RxBytes != count*size || got.RxDropped != uint64(i) {
+			t.Errorf("RX = %d packets/%d bytes/%d drops, want %d/%d/%d", got.RxPackets, got.RxBytes, got.RxDropped, count, count*size, i)
+		}
+	}
+}
+
 func TestTransmitStatsOnRead(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
