@@ -79,17 +79,31 @@ func (m *memory) UnchargeSwap() {
 	}
 }
 
+func highDelay(current, high uint64) time.Duration {
+	if current <= high {
+		return 0
+	}
+	denom := max(high, uint64(hostarch.PageSize))
+	ratio := 32 * min(current-high, denom) / denom
+	return time.Millisecond + time.Duration(ratio*ratio)*time.Millisecond/10
+}
+
 // SwapDelay implements pgalloc.SwapAccount.SwapDelay.
 func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 	var delay time.Duration
+	var memoryDelay time.Duration
 	var over *memory
 	for p := m; p.parent != nil; p = p.parent {
-		current, high := p.swap.current.Load(), p.swap.highBytes.Load()
-		if current <= high || !p.isActive() {
+		if !p.isActive() {
 			continue
 		}
-		ratio := min(int64(32), 32*(current-high)/max(high, int64(hostarch.PageSize)))
-		d := time.Millisecond + time.Duration(ratio*ratio)*time.Millisecond/10
+		if p.pendingHigh.Load() != 0 {
+			if d := highDelay(p.pendingHigh.Swap(0), uint64(p.highBytes.Load())); d != 0 {
+				p.recordMemoryEvent(ctx, memoryHitHigh)
+				memoryDelay = max(memoryDelay, d)
+			}
+		}
+		d := highDelay(uint64(p.swap.current.Load()), uint64(p.swap.highBytes.Load()))
 		if d > delay {
 			delay, over = d, p
 		}
@@ -102,7 +116,7 @@ func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 			}
 		}
 	}
-	return delay
+	return max(delay, memoryDelay)
 }
 
 func (m *memory) recordSwapFailure(ctx context.Context, err error) {

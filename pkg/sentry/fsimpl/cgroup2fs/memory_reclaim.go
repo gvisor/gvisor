@@ -51,9 +51,12 @@ func (m *memory) planReclaim(ctx context.Context, charged map[uint32]pgalloc.Cgr
 	account(m.c)
 	m.c.walkSubtreeLocked(account)
 	high, hard := uint64(m.highBytes.Load()), uint64(m.maxBytes.Load())
-	if used > high {
-		m.recordMemoryEvent(ctx, memoryHitHigh)
+	if used <= high {
+		m.pendingHigh.Store(0)
+	} else if used > m.lastPressure {
+		m.pendingHigh.Store(used)
 	}
+	m.lastPressure = used
 	fs := m.c.fs
 	swappiness := fs.kernel.Swappiness.Load()
 	if used <= min(high, hard) || len(req.owners) == 0 || swappiness == 0 {

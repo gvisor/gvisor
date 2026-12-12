@@ -247,6 +247,10 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	}
 	s := charged[m.id]
 	pressure.used += pressureBytes(s)
+	m.lastPressure = pressure.used
+	if pressure.used <= uint64(m.highBytes.Load()) {
+		m.pendingHigh.Store(0)
+	}
 	pressure.reclaimed = pressure.reclaimed || progress[m.id]
 	limit := uint64(m.maxBytes.Load())
 	pressure.nearLimit = pressure.nearLimit || pressure.used >= uint64(m.highBytes.Load())/2
