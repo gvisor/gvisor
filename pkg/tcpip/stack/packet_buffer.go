@@ -170,6 +170,9 @@ type PacketBuffer struct {
 	// safely skipped.
 	RXChecksumValidated bool
 
+	// RXAlreadyAccounted is consumed by the first receiving NIC, before any bridge forwarding.
+	RXAlreadyAccounted bool
+
 	// GROSegmentSize is the payload size of the TCP segments that GRO
 	// coalesced into an incoming packet, or zero.
 	GROSegmentSize uint16
@@ -188,6 +191,37 @@ type PacketBuffer struct {
 	// onRelease is a function to be run when the packet buffer is no longer
 	// referenced (released back to the pool).
 	onRelease func() `state:"nosave"`
+}
+
+// VethRX identifies the receiving counters for an admitted batch of veth frames.
+type VethRX struct {
+	stats *sharedStats
+}
+
+// PrepareVethRX checks peer admission without counting any frames not yet queued.
+func PrepareVethRX(d NetworkDispatcher, pkts PacketBufferList) (VethRX, bool) {
+	var rx VethRX
+	switch v := d.(type) {
+	case *nic:
+		rx.stats = &v.stats
+	case *bridgePort:
+		rx.stats = &v.nic.stats
+	case interface {
+		PrepareVethRX(PacketBufferList) (VethRX, bool)
+	}:
+		return v.PrepareVethRX(pkts)
+	}
+	return rx, AdmitInboundPackets(d, pkts)
+}
+
+// Complete credits one frame successfully queued by the peer.
+func (rx VethRX) Complete(size uint64) {
+	if rx.stats == nil {
+		return
+	}
+	rx.stats.packetStatsMu.RLock()
+	rx.stats.rx.recordPackets(1, size)
+	rx.stats.packetStatsMu.RUnlock()
 }
 
 // NewPacketBuffer creates a new PacketBuffer with opts.

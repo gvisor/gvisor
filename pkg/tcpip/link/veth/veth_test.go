@@ -17,6 +17,7 @@ package veth_test
 import (
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -99,6 +100,57 @@ func TestWritePacket(t *testing.T) {
 	if got := eth.Type(); got != netProto {
 		t.Errorf("got eth.Type() = %d, want = %d", got, netProto)
 	}
+}
+
+type gatedReceiver struct {
+	*ethernet.Endpoint
+	release <-chan struct{}
+}
+
+// DeliverNetworkPacket waits for the peer to finish inspecting the backlog.
+func (r *gatedReceiver) DeliverNetworkPacket(proto tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	<-r.release
+	r.Endpoint.DeliverNetworkPacket(proto, pkt)
+}
+
+// TestVethRXAtEnqueue checks that disabling a peer cannot undo a successful send.
+func TestVethRXAtEnqueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := stack.New(stack.Options{})
+		defer s.Destroy()
+		tx, rx := veth.NewPair(1500, 1)
+		defer tx.Close()
+		if err := s.CreateNIC(1, ethernet.New(tx)); err != nil {
+			t.Fatalf("CreateNIC(tx): %v", err)
+		}
+		peer := ethernet.New(rx)
+		if err := s.CreateNIC(2, peer); err != nil {
+			t.Fatalf("CreateNIC(rx): %v", err)
+		}
+		release := make(chan struct{})
+		rx.Attach(&gatedReceiver{Endpoint: peer, release: release})
+
+		const size = 64
+		if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, size))); err != nil {
+			t.Fatalf("WriteRawPacket: %v", err)
+		}
+		before := s.NICInfo()
+		if got := before[1]; got.TxPackets != 1 || got.TxBytes != size {
+			t.Errorf("TX at enqueue = %d packets/%d bytes, want 1/%d", got.TxPackets, got.TxBytes, size)
+		}
+		if got := before[2]; got.RxPackets != 1 || got.RxBytes != size {
+			t.Errorf("RX at enqueue = %d packets/%d bytes, want 1/%d", got.RxPackets, got.RxBytes, size)
+		}
+		err := s.DisableNIC(2)
+		close(release)
+		if err != nil {
+			t.Fatalf("DisableNIC: %v", err)
+		}
+		synctest.Wait()
+		if got := s.NICInfo()[2]; got.RxPackets != 1 || got.RxBytes != size || got.RxDropped != 0 {
+			t.Errorf("RX after disable = %d packets/%d bytes/%d drops, want 1/%d/0", got.RxPackets, got.RxBytes, got.RxDropped, size)
+		}
+	})
 }
 
 func TestVethOverflows(t *testing.T) {
