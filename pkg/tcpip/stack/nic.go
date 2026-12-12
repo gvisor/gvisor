@@ -61,7 +61,8 @@ type nic struct {
 	// It is immutable.
 	multicast bool
 
-	stats sharedStats
+	stats      sharedStats
+	deferredTX *DeferredTX
 
 	// Packet updates may run concurrently under a shared lock. An exclusive
 	// snapshot waits for every packet to be counted in both counters.
@@ -202,6 +203,7 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		duplicateAddressDetectors:        make(map[tcpip.NetworkProtocolNumber]DuplicateAddressDetector),
 		packetEPs:                        make(map[tcpip.NetworkProtocolNumber]*packetEndpointList),
 		qDisc:                            opts.QDisc,
+		deferredTX:                       opts.DeferredTX,
 		deliverLinkPackets:               opts.DeliverLinkPackets,
 		experimentIPOptionEnabled:        opts.EnableExperimentIPOption,
 		allowExternalIPv4LoopbackTraffic: opts.AllowExternalIPv4LoopbackTraffic,
@@ -234,6 +236,9 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		}
 	}
 
+	if nic.deferredTX != nil {
+		nic.deferredTX.bind(nic)
+	}
 	nic.NetworkLinkEndpoint.Attach(nic)
 
 	return nic
@@ -434,6 +439,9 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 			n.qDisc.Close()
 		}
 		ep.Attach(nil)
+		if n.deferredTX != nil {
+			n.deferredTX.bind(nil)
+		}
 		if closeLinkEndpoint {
 			ep.Close()
 		}
@@ -551,8 +559,32 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 	return err
 }
 
+// +stateify savable
+type DeferredTX struct {
+	mu sync.RWMutex `state:"nosave"`
+	// +checklocks:mu
+	nic *nic
+}
+
+func (tx *DeferredTX) bind(n *nic) {
+	tx.mu.Lock()
+	tx.nic = n
+	tx.mu.Unlock()
+}
+
+func (tx *DeferredTX) Complete(size uint64) {
+	tx.mu.RLock()
+	n := tx.nic
+	tx.mu.RUnlock()
+	if n != nil {
+		n.packetStatsMu.RLock()
+		n.stats.tx.recordPacket(size)
+		n.packetStatsMu.RUnlock()
+	}
+}
+
 func (n *nic) accountTx(packets, bytes, dropped int) {
-	countPackets := packets != 0 && !n.IsLoopback()
+	countPackets := packets != 0 && n.deferredTX == nil && !n.IsLoopback()
 	if !countPackets && dropped == 0 {
 		return
 	}

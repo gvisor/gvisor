@@ -71,6 +71,8 @@ go_test(
     embed = [":tun"],
     deps = [
         "//pkg/buffer",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
         "//pkg/tcpip",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/channel",
