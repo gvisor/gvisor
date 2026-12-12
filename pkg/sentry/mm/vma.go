@@ -226,9 +226,6 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 // +checklocks:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) growVMALocked(ctx context.Context, vseg vmaIterator, oldEnd hostarch.Addr, growth uint64) error {
-	if mm.availableVMAsLocked() < 0 {
-		return linuxerr.ENOMEM
-	}
 	ar, ok := oldEnd.ToRange(growth)
 	if !ok || !mm.applicationAddrRange().IsSupersetOf(ar) || !vseg.NextGap().availableRange().IsSupersetOf(ar) {
 		return linuxerr.ENOMEM

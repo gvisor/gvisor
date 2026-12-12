@@ -826,6 +826,32 @@ func TestMRemapReadOnlyCommitment(t *testing.T) {
 	}
 }
 
+func TestMRemapInPlaceAboveMapCount(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.NoAccess, false); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	src := addr + pageSizeAddr
+	if got, err := mm.MRemap(ctx, src, pageSize, 2*pageSize, MRemapOpts{}); err != nil || got != src {
+		t.Fatalf("in-place growth above max_map_count: got (%#x, %v), want (%#x, nil)", got, err, src)
+	}
+	want := hostarch.AddrRange{Start: src, End: src + 2*pageSizeAddr}
+	if got, err := mm.FindVMARange(src); err != nil || got != want {
+		t.Errorf("grown VMA: got (%v, %v), want (%v, nil)", got, err, want)
+	}
+	_, err = mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true})
+	wantError(t, linuxerr.ENOMEM, "new mapping above max_map_count", err)
+}
+
 func TestMRemapMapCountHeadroom(t *testing.T) {
 	for _, test := range []struct {
 		name       string
