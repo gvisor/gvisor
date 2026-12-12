@@ -124,13 +124,7 @@ func (d *lazySysDir) populate(ctx context.Context) {
 
 // ChildScope returns a referenced IPC namespace inode for shared memory limits.
 func (d *lazySysDir) ChildScope(ctx context.Context, name string) (kernfs.ChildScope, error) {
-	d.populate(ctx)
-	inode, err := d.StaticDirectory.Lookup(ctx, name)
-	if err != nil {
-		return nil, nil
-	}
-	defer inode.DecRef(ctx)
-	if _, ok := inode.(*shmLimitEntry); !ok {
+	if d.path != "kernel" || (name != "shmall" && name != "shmmax" && name != "shmmni") {
 		return nil, nil
 	}
 	ns := kernel.IPCNamespaceFromContext(ctx)
