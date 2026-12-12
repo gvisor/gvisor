@@ -7,7 +7,10 @@ package(
 
 go_library(
     name = "checkescape",
-    srcs = ["checkescape.go"],
+    srcs = [
+        "archive.go",
+        "checkescape.go",
+    ],
     importpath = "gvisor.dev/gvisor/tools/checkescape",
     nogo = False,
     visibility = ["//tools/nogo:__subpackages__"],

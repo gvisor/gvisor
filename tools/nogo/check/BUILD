@@ -1,3 +1,4 @@
+load("@bazel_skylib//rules:select_file.bzl", "select_file")
 load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
@@ -61,13 +62,29 @@ go_library(
     ],
 )
 
+select_file(
+    name = "compile",
+    testonly = True,
+    srcs = "@go_sdk//:tools",
+    subpath = "/compile",
+)
+
 go_test(
     name = "check_test",
     size = "small",
     srcs = ["check_test.go"],
+    data = [
+        ":compile",
+        "//tools/nogo:objdump",
+    ],
     embed = [":check"],
+    env = {
+        "NOGO_TEST_COMPILE": "$(rootpath :compile)",
+        "NOGO_TEST_OBJDUMP": "$(rootpath //tools/nogo:objdump)",
+    },
     deps = [
         "//pkg/zip",
+        "//tools/checkescape",
         "//tools/nogo/facts",
         "//tools/nogo/flags",
         "@org_golang_x_tools//go/analysis:go_default_library",

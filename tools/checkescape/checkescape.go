@@ -76,6 +76,7 @@ import (
 	"cmp"
 	"context"
 	"debug/gosym"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -84,6 +85,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -632,6 +634,8 @@ type compiledCode struct {
 	functions []compiledFunction
 }
 
+var ErrObjdump = errors.New("objdump failed")
+
 // loadObjdump reads the objdump output.
 //
 // This records compiled source lines and their calls, retaining TEXT ownership
@@ -666,6 +670,7 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 		}
 		// Ensure the file is deleted.
 		defer os.Remove(f.Name())
+		defer f.Close()
 		// Populate the file contents.
 		if _, err := io.Copy(f, binary); err != nil {
 			return nil, fmt.Errorf("unable to populate temp file: %w", err)
@@ -680,31 +685,26 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Execute go tool objdump given the input.
-	cmd := exec.CommandContext(ctx, flags.Go, "tool", "objdump", input.Name())
-	if goroot, ok := os.LookupEnv("GOROOT"); ok && strings.HasPrefix(goroot, "bazel-out/") {
-		// Under Bazel, our nogo machinery sets GOROOT to a stdlib output tree,
-		// which does not include the prebuilt objdump tool. Some Go versions
-		// may build objdump on-demand via `go tool objdump`, which requires a
-		// writable build cache.
-		//
-		// See https://go.dev/issue/71867 and
-		// https://github.com/bazel-contrib/rules_go/issues/4535.
-		cacheDirRel := filepath.Join("bazel-out", ".checkescape-gocache")
-		if err := os.MkdirAll(cacheDirRel, 0755); err != nil {
-			return nil, fmt.Errorf("unable to create build cache dir %q: %w", cacheDirRel, err)
+	var cmd *exec.Cmd
+	if flags.Objdump != "" {
+		cmd = exec.CommandContext(ctx, flags.Objdump, input.Name())
+	} else {
+		cmd = exec.CommandContext(ctx, flags.Go, "tool", "objdump", input.Name())
+		if goroot, ok := os.LookupEnv("GOROOT"); ok && strings.HasPrefix(goroot, "bazel-out/") {
+			cacheDirRel := filepath.Join("bazel-out", ".checkescape-gocache")
+			if err := os.MkdirAll(cacheDirRel, 0755); err != nil {
+				return nil, fmt.Errorf("unable to create build cache dir %q: %w", cacheDirRel, err)
+			}
+			cacheDirAbs, err := filepath.Abs(cacheDirRel)
+			if err != nil {
+				return nil, fmt.Errorf("unable to get absolute path of build cache dir %q: %w", cacheDirRel, err)
+			}
+			env := os.Environ()
+			env = slices.DeleteFunc(env, func(kv string) bool {
+				return strings.HasPrefix(kv, "GOROOT=") || strings.HasPrefix(kv, "GOCACHE=")
+			})
+			cmd.Env = append(env, "GOCACHE="+cacheDirAbs)
 		}
-		// GOCACHE must be an absolute path.
-		cacheDirAbs, err := filepath.Abs(cacheDirRel)
-		if err != nil {
-			return nil, fmt.Errorf("unable to get absolute path of build cache dir %q: %w", cacheDirRel, err)
-		}
-		env := os.Environ()
-		env = slices.DeleteFunc(env, func(kv string) bool {
-			return strings.HasPrefix(kv, "GOROOT=") || strings.HasPrefix(kv, "GOCACHE=")
-		})
-		env = append(env, "GOCACHE="+cacheDirAbs)
-		cmd.Env = env
 	}
 	pipeOut, err := cmd.StdoutPipe()
 	if err != nil {
@@ -714,95 +714,141 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 	var bufErr bytes.Buffer
 	cmd.Stderr = &bufErr
 	if startErr := cmd.Start(); startErr != nil {
-		return nil, fmt.Errorf("unable to start objdump: %w: %s", startErr, bufErr.String())
+		return nil, fmt.Errorf("unable to start objdump: %w", startErr)
 	}
 
-	// Retain call identity and source ownership for effect classification.
+	code, parseErr := parseObjdump(pipeOut, input.Name())
+	if parseErr != nil {
+		_, drainErr := io.Copy(io.Discard, pipeOut)
+		parseErr = errors.Join(parseErr, drainErr)
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil, fmt.Errorf("%w: error running %q: %w (%s)", ErrObjdump, cmd, err, bufErr.String())
+	}
+	if parseErr != nil {
+		return nil, fmt.Errorf("%w: %q produced no usable disassembly: %w", ErrObjdump, cmd, parseErr)
+	}
+	return code, nil
+}
+
+var objdumpLineNumber = regexp.MustCompile(`:-?[0-9]+[ \t]+0x`)
+
+func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
+	text, err := archiveText(path)
+	if err != nil {
+		return nil, err
+	}
+	// Index text symbols by name in definition order. `go tool objdump`
+	// prints TEXT blocks sorted by address, while the archive lists
+	// symbols in definition order; the orders agree except for symbols
+	// that share an address. Zero-size bodies have no code and no line
+	// table, so the address sort can place them anywhere among their
+	// neighbors (e.g. outlined range-over-func bodies in Go 1.27
+	// archives). Match each TEXT header by name so such ties cannot
+	// desynchronize the stream; same-named symbols pop in definition
+	// order, which agrees with the address order wherever the addresses
+	// differ.
+	byName := make(map[string][]int, len(text))
+	for i := range text {
+		name := text[i].name
+		byName[name] = append(byName[name], i)
+	}
+	used := make([]bool, len(text))
 	code := &compiledCode{lines: make(map[string]callSet)}
+	var symbol *textSymbol
 	var current *compiledFunction
 	var entryPending bool
-	s := bufio.NewScanner(pipeOut)
-	for s.Scan() {
-		line := s.Text()
-		fields := strings.Fields(line)
-
-		if len(fields) >= 2 && fields[0] == "TEXT" {
+	r := bufio.NewReader(output)
+	for {
+		line, err := r.ReadString('\n')
+		if err == io.EOF && len(line) == 0 {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading instruction: %w", err)
+		}
+		line = strings.TrimSuffix(line, "\n")
+		if line == "" {
+			continue
+		}
+		if header, ok := strings.CutPrefix(line, "TEXT "); ok {
+			if symbol != nil && len(symbol.code) != 0 {
+				return nil, fmt.Errorf("incomplete %q at %#x", symbol.name, symbol.pc)
+			}
+			name, filename, ok := strings.Cut(header, "(SB) ")
+			if !ok {
+				return nil, fmt.Errorf("invalid TEXT header %q", line)
+			}
+			queue := byName[name]
+			if len(queue) == 0 {
+				return nil, fmt.Errorf("unexpected %q", line)
+			}
+			symbol = &text[queue[0]]
+			byName[name] = queue[1:]
+			used[queue[0]] = true
 			current = nil
 			entryPending = true
-			if len(fields) >= 3 && !strings.HasPrefix(fields[2], "<") {
+			if filename != "" && !strings.HasPrefix(filename, "<") {
 				code.functions = append(code.functions, compiledFunction{
-					symbol:   gosym.Sym{Name: strings.TrimSuffix(fields[1], "(SB)")},
-					filename: filepath.Base(fields[2]),
+					symbol:   gosym.Sym{Name: symbol.name},
+					filename: filepath.Base(filename),
 				})
 				current = &code.functions[len(code.functions)-1]
 			}
+			continue
 		}
 
-		// We recognize lines corresponding to actual code (not the
-		// symbol name or other metadata) and annotate them if they
-		// correspond to an explicit CALL instruction. We assume that
-		// the lack of a CALL for a given line is evidence that escape
-		// analysis has eliminated an allocation.
-		//
-		// Lines look like this (including the first space):
-		//  gohacks_unsafe.go:33  0xa39                   488b442408              MOVQ 0x8(SP), AX
-		if len(fields) >= 4 && line[0] == ' ' {
-			site := fields[0]
-			filename, line, located := "", 0, false
-			if i := strings.LastIndexByte(site, ':'); i >= 0 {
-				filename = site[:i]
-				line, _ = strconv.Atoi(site[i+1:])
-				located = line > 0 && filename != "" && !strings.HasPrefix(filename, "<")
+		row, ok := strings.CutPrefix(line, "  ")
+		number := objdumpLineNumber.FindStringIndex(row)
+		if symbol == nil || !ok || number == nil {
+			return nil, fmt.Errorf("invalid instruction %q", line)
+		}
+		filename := row[:number[0]]
+		fields := strings.Fields(row[len(filename)+1:])
+		if len(fields) < 4 || !symbol.consume(fields[1], fields[2]) {
+			return nil, fmt.Errorf("expected instruction for %q at %#x, got %q", symbol.name, symbol.pc, line)
+		}
+		lineNo, err := strconv.Atoi(fields[0])
+		if err != nil {
+			return nil, fmt.Errorf("invalid source line: %w", err)
+		}
+		site := row[:len(filename)+1+len(fields[0])]
+		located := lineNo > 0 && filename != "" && !strings.HasPrefix(filename, "<")
+		if entryPending {
+			if current != nil && located && filepath.Base(filename) == current.filename {
+				current.entryLine = lineNo
 			}
-			if entryPending {
-				// Only the entry instruction can anchor this TEXT block. A
-				// later position might belong to an inlined callee instead.
-				if current != nil && located && filepath.Base(filename) == current.filename {
-					current.entryLine = line
-				}
-				entryPending = false
-			}
-			// An empty entry distinguishes compiled code without calls from
-			// source that is absent from this archive, including RET-only bodies.
-			if located {
-				if _, ok := code.lines[site]; !ok {
-					code.lines[site] = nil
-				}
-			}
-			if len(fields) < 5 || !strings.Contains(fields[3], "CALL") {
-				continue
-			}
-			call := parseCallTarget(fields)
-			if located {
-				if code.lines[site] == nil {
-					code.lines[site] = make(callSet)
-				}
-				code.lines[site][call] = struct{}{}
-			} else if current != nil {
-				// Keep the TEXT owner without inventing a source position.
-				// Go's equality helper generation can overwrite the caller's
-				// position: https://github.com/golang/go/commit/4400f9ad3.
-				// All-autogenerated TEXT blocks have no source function to
-				// analyze; calls to them remain in their source caller.
-				if current.unlocated == nil {
-					current.unlocated = make(callSet)
-				}
-				current.unlocated[call] = struct{}{}
+			entryPending = false
+		}
+		if located {
+			if _, ok := code.lines[site]; !ok {
+				code.lines[site] = nil
 			}
 		}
+		if len(fields) < 5 || !strings.Contains(fields[3], "CALL") {
+			continue
+		}
+		call := parseCallTarget(fields)
+		if located {
+			if code.lines[site] == nil {
+				code.lines[site] = make(callSet)
+			}
+			code.lines[site][call] = struct{}{}
+		} else if current != nil {
+			if current.unlocated == nil {
+				current.unlocated = make(callSet)
+			}
+			current.unlocated[call] = struct{}{}
+		}
 	}
-	if err := s.Err(); err != nil {
-		return nil, err
+	if symbol != nil && len(symbol.code) != 0 {
+		return nil, fmt.Errorf("incomplete %q at %#x", symbol.name, symbol.pc)
 	}
-
-	// Ensure that the command has finished successfully. Note that even if
-	// we parse the first few lines correctly, and early exit could
-	// indicate that the dump was incomplete and we could be missed some
-	// escapes that would have appeared. We need to force failure.
-	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("error running %q: %s (%s)", cmd, err, bufErr.String())
+	for i := range text {
+		if !used[i] {
+			return nil, fmt.Errorf("missing TEXT for %q", text[i].name)
+		}
 	}
-
 	return code, nil
 }
 
@@ -1015,10 +1061,13 @@ func isDirectInterfaceValue(typ types.Type) bool {
 
 // run performs the analysis.
 func run(pass *analysis.Pass, binary io.Reader) (any, error) {
-	// Note that if this analysis fails, then we don't actually
-	// fail the analyzer itself. We simply report every possible
-	// escape. In most cases this will work just fine.
 	calls, callsErr := loadObjdump(binary)
+	if errors.Is(callsErr, ErrObjdump) {
+		return nil, callsErr
+	}
+	if flags.Objdump != "" && callsErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrObjdump, callsErr)
+	}
 	allEscapes := make(map[string][]Escapes)
 	mergedEscapes := make(map[string]Escapes)
 	linePosition := func(inst, parent poser) LinePosition {

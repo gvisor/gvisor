@@ -3,6 +3,51 @@
 load("//tools:arch.bzl", "ARCHITECTURES", "arch_transition")
 load("//tools/bazeldefs:go.bzl", "go_binary_archive", "go_context", "go_embed_libraries", "go_has_source", "go_importpath", "go_rule", "go_source_files", "nogo_extra_proto_deps")
 
+_GO_TOOLCHAIN = "@io_bazel_rules_go//go:toolchain"
+_COREUTILS_TOOLCHAIN = "@bazel_lib//lib:coreutils_toolchain_type"
+
+def _sdk_objdump_impl(ctx):
+    toolchains = ctx.exec_groups["build"].toolchains
+    go_toolchain = toolchains[_GO_TOOLCHAIN]
+    sdk = go_toolchain.sdk
+    coreutils = toolchains[_COREUTILS_TOOLCHAIN].coreutils_info.bin
+    objdump = ctx.actions.declare_file(ctx.label.name + (".exe" if go_toolchain.default_goos == "windows" else ""))
+    ctx.actions.run_shell(
+        inputs = depset(direct = [sdk.root_file], transitive = [sdk.srcs, sdk.headers, sdk.libs, sdk.tools]),
+        tools = [sdk.go, coreutils],
+        outputs = [objdump],
+        arguments = [sdk.go.path, sdk.root_file.dirname, objdump.path, coreutils.path],
+        env = {
+            "CGO_ENABLED": "0",
+            "GO111MODULE": "off",
+            "GOARCH": go_toolchain.default_goarch,
+            "GOENV": "off",
+            "GOEXPERIMENT": sdk.experiments,
+            "GOOS": go_toolchain.default_goos,
+            "GOPROXY": "off",
+            "GOTELEMETRY": "off",
+            "GOTOOLCHAIN": "local",
+        },
+        mnemonic = "GoBuildObjdump",
+        exec_group = "build",
+        command = """
+set -euo pipefail
+scratch=$("$4" mktemp -d -- "${TMPDIR:-/tmp}/gvisor-objdump.XXXXXXXX") || exit
+trap '"$4" rm -rf -- "${scratch:?}"' EXIT
+export GOROOT="$PWD/$2" HOME="$scratch" GOCACHE="$scratch/cache" GOTMPDIR="$scratch"
+"$1" build -trimpath -buildvcs=false -ldflags=-buildid= -o "$3" cmd/objdump
+""",
+    )
+    return [DefaultInfo(executable = objdump, files = depset([objdump]))]
+
+sdk_objdump = rule(
+    implementation = _sdk_objdump_impl,
+    executable = True,
+    exec_groups = {
+        "build": exec_group(toolchains = [_GO_TOOLCHAIN, _COREUTILS_TOOLCHAIN]),
+    },
+)
+
 NogoConfigInfo = provider(
     "information about a nogo configuration",
     fields = {
@@ -72,6 +117,8 @@ def _nogo_stdlib_impl(ctx):
 
     # GOVERSION of std is set by the std go.mod.
     args.add("-GOVERSION-mod-file=%s" % go_ctx.stdlib_mod.path)
+    objdump = ctx.executable._objdump
+    args.add("-objdump=%s" % objdump.path)
 
     # Build the analyzer command.
     facts_file = ctx.actions.declare_file(ctx.label.name + ".facts")
@@ -89,7 +136,7 @@ def _nogo_stdlib_impl(ctx):
         # sources in the inputs.
         inputs = inputs + stdlib_srcs,
         outputs = [facts_file, findings_file],
-        tools = depset(go_ctx.runfiles.to_list() + ctx.files._nogo),
+        tools = depset(direct = ctx.files._nogo + [objdump], transitive = [go_ctx.runfiles]),
         executable = ctx.files._nogo[0],
         env = go_ctx.env,
         mnemonic = "GoStandardLibraryAnalysis",
@@ -121,6 +168,11 @@ nogo_stdlib = go_rule(
         "_nogo": attr.label(
             default = "//tools/nogo:nogo_tool",
             cfg = "exec",
+        ),
+        "_objdump": attr.label(
+            default = "//tools/nogo:objdump",
+            cfg = "exec",
+            executable = True,
         ),
         "_target": attr.label(
             default = "//tools/nogo:target",
@@ -314,13 +366,22 @@ def _nogo_aspect_impl(target, ctx):
 
     # Binary analysis needs the compiled Go archive, not the linked executable:
     # the linker can remove functions that checkescape still needs to inspect.
+    external_test_archive = None
     if is_binary:
         archive = go_binary_archive(target)
         importpath = archive.importpath
         objfiles = (archive.file, archive.export_file)
         binaries = list(objfiles)
+    elif ctx.rule.kind == "go_test":
+        importpath = "test"
+        binaries = target.files.to_list()
+
+        # rules_go exposes the internal and external archives in this order.
+        # Only the analyzer knows the package name after build constraints.
+        internal_archive, external_test_archive = target.output_groups.compilation_outputs.to_list()
+        objfiles = (internal_archive, internal_archive)
     else:
-        importpath = "test" if ctx.rule.kind == "go_test" else go_importpath(target)
+        importpath = go_importpath(target)
         binaries = target.files.to_list()
         compilation_outputs = binaries
         if hasattr(target.output_groups, "compilation_outputs"):
@@ -331,6 +392,11 @@ def _nogo_aspect_impl(target, ctx):
     # tags, rather than the aspect's own attributes.
     args = ctx.actions.args()
     go_ctx, inputs, raw_findings = _nogo_package_config(ctx, args, deps, importpath = importpath, objfiles = objfiles, attr = ctx.rule.attr)
+    if external_test_archive:
+        args.add("-external-test-archive=%s" % external_test_archive.path)
+        inputs.append(external_test_archive)
+    objdump = ctx.executable._objdump
+    args.add("-objdump=%s" % objdump.path)
 
     # Build the argument file, and the runner.
     # Keep this separate from the rules_go package facts output.
@@ -346,7 +412,7 @@ def _nogo_aspect_impl(target, ctx):
     ctx.actions.run(
         inputs = inputs + srcs,
         outputs = [findings_file, facts_file],
-        tools = depset(go_ctx.runfiles.to_list() + ctx.files._nogo),
+        tools = depset(direct = ctx.files._nogo + [objdump], transitive = [go_ctx.runfiles]),
         executable = ctx.files._nogo[0],
         env = go_ctx.env,
         mnemonic = "GoStaticAnalysis",
@@ -389,6 +455,11 @@ nogo_aspect = go_rule(
         "_nogo": attr.label(
             default = "//tools/nogo:nogo_tool",
             cfg = "exec",
+        ),
+        "_objdump": attr.label(
+            default = "//tools/nogo:objdump",
+            cfg = "exec",
+            executable = True,
         ),
         "_target": attr.label(
             default = "//tools/nogo:target",
