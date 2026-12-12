@@ -374,6 +374,22 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 
 var _ tcpip.SocketOptionsHandler = (*endpoint)(nil)
 
+// +checklocksexclude:e.mu
+func (e *endpoint) OnReuseAddressSet(bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	b := &e.binding
+	reuse := e.ops.GetReuseAddress()
+	if b.local.Port() == 0 || e.net.State() == transport.DatagramEndpointStateClosed || b.flags.MostRecent == reuse {
+		return
+	}
+	next := b.flags
+	next.MostRecent = reuse
+	e.stack.UpdateICMPEchoReuse(b.netProto, e.transProto, b.local, b.bindToDevice, b.flags, next)
+	b.flags = next
+}
+
 // HasNIC implements tcpip.SocketOptionsHandler.
 func (e *endpoint) HasNIC(id int32) bool {
 	return e.stack.HasNIC(tcpip.NICID(id))

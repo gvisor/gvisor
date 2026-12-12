@@ -209,6 +209,60 @@ func TestEchoIDRegistrationRollback(t *testing.T) {
 	}
 }
 
+func TestBoundEchoIDReuseAddress(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4, icmp.NewProtocol6},
+	})
+	t.Cleanup(s.Destroy)
+	first := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	first.SocketOptions().SetReuseAddress(true)
+	if err := first.Bind(tcpip.FullAddress{}); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := first.GetLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.SocketOptions().SetReuseAddress(false)
+	v6 := newEchoEndpoint(t, s, ipv6.ProtocolNumber)
+	v6.SocketOptions().SetReuseAddress(true)
+	err = v6.Bind(addr)
+	if _, ok := err.(*tcpip.ErrPortInUse); !ok {
+		t.Fatalf("binding IPv6 after disabling reuse: got %v, want ErrPortInUse", err)
+	}
+	first.SocketOptions().SetReuseAddress(true)
+	if err := v6.Bind(addr); err != nil {
+		t.Fatalf("binding IPv6 after enabling reuse: %v", err)
+	}
+	second := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	if err := second.Bind(tcpip.FullAddress{}); err != nil {
+		t.Fatal(err)
+	}
+	secondAddr, err := second.GetLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.SocketOptions().SetReuseAddress(true)
+	shared := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	shared.SocketOptions().SetReuseAddress(true)
+	if err := shared.Bind(secondAddr); err != nil {
+		t.Fatalf("sharing IPv4 demux key after enabling reuse: %v", err)
+	}
+	shared.SocketOptions().SetReuseAddress(false)
+	id := stack.TransportEndpointID{Local: netip.AddrPortFrom(secondAddr.Addr, secondAddr.Port)}
+	err = s.CheckRegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}, icmp.ProtocolNumber4, id, ports.Flags{MostRecent: true}, 0)
+	if _, ok := err.(*tcpip.ErrPortInUse); !ok {
+		t.Fatalf("demux check after disabling reuse: got %v, want ErrPortInUse", err)
+	}
+	shared.Close()
+	replacement := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	replacement.SocketOptions().SetReuseAddress(true)
+	if err := replacement.Bind(secondAddr); err != nil {
+		t.Fatalf("reusing ID after closing the non-reusable socket: %v", err)
+	}
+}
+
 func TestEchoIDAcrossFamiliesAfterRestore(t *testing.T) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},

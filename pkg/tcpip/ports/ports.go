@@ -323,6 +323,18 @@ func (pm *PortManager) ReserveICMPEchoID(rng rand.RNG, id uint16, flags Flags, r
 }
 
 // +checklocksexclude:pm.mu
+func (pm *PortManager) UpdateICMPEchoID(id uint16, from, to Flags, updateDemux func()) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	updateDemux()
+	counter := pm.echoIDs[id]
+	counter.DropRef(from.Bits())
+	counter.AddRef(to.Bits())
+	pm.echoIDs[id] = counter
+}
+
+// +checklocksexclude:pm.mu
 func (pm *PortManager) ReleaseICMPEchoID(id uint16, flags Flags) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
