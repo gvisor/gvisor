@@ -35,5 +35,11 @@ func (p *Protocol) addNewLinkMessageWithStats(ms *nlmsg.MessageSet, idx int32, i
 			binary.NativeEndian.PutUint64(counters[j*8:], count)
 		}
 		m.PutAttr(linux.IFLA_STATS64, primitive.AsByteSlice(counters[:]))
+		const legacyFields = 24
+		var legacy [legacyFields * 4]byte
+		for j, count := range i.Stats[:legacyFields] {
+			binary.NativeEndian.PutUint32(legacy[j*4:], uint32(count))
+		}
+		m.PutAttr(linux.IFLA_STATS, primitive.AsByteSlice(legacy[:]))
 	}
 }

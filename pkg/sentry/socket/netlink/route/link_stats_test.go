@@ -92,4 +92,13 @@ func TestLinkStats64FollowsTheKernelLayout(t *testing.T) {
 			t.Errorf("rtnl_link_stats64 field %d = %d, want %d", i, got, want)
 		}
 	}
+	legacy := attrs[linux.IFLA_STATS]
+	if len(legacy) != 24*4 {
+		t.Fatalf("IFLA_STATS size = %d, want 96", len(legacy))
+	}
+	for i := range 24 {
+		if got, want := binary.NativeEndian.Uint32(legacy[i*4:]), uint32(i); got != want {
+			t.Errorf("rtnl_link_stats field %d = %d, want %d (low bits of %d)", i, got, want, stats[i])
+		}
+	}
 }
