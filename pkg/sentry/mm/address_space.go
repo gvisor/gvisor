@@ -67,6 +67,44 @@ func (mm *MemoryManager) UserModifiedGS(ctx context.Context) error {
 // unnecessarily large ranges, resulting in unnecessarily long waits.
 const asyncLoadMapUnit = 32 << 20
 
+// alignToMapUnit returns ar aligned outward to mapUnit boundaries, capping End
+// at the maximum page-aligned address if rounding up overflows.
+//
+// Preconditions: mapUnit must be a non-zero power of 2 and a multiple of
+// hostarch.PageSize.
+func alignToMapUnit(ar hostarch.AddrRange, mapUnit uint64) hostarch.AddrRange {
+	mapMask := hostarch.Addr(mapUnit - 1)
+	mapAR := hostarch.AddrRange{ar.Start &^ mapMask, ^hostarch.Addr(hostarch.PageSize - 1)}
+	// If rounding ar.End up overflows, keep the maximum page-aligned End.
+	if end := (ar.End + mapMask) &^ mapMask; end >= ar.End {
+		mapAR.End = end
+	}
+	return mapAR
+}
+
+// unloadedMapRangeLocked returns the range of pseg's MemoryFile that
+// mapASLocked would wait for async page loading of to map ar, and true if any
+// of it isn't loaded yet.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) unloadedMapRangeLocked(pseg pmaIterator, ar hostarch.AddrRange) (*pgalloc.MemoryFile, memmap.FileRange, bool) {
+	mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile)
+	// !ok -> not MemoryFile
+	if !ok || !mf.IsAsyncLoading() {
+		return nil, memmap.FileRange{}, false
+	}
+	mapUnit := mm.p.MapUnit()
+	if mapUnit == 0 {
+		mapUnit = asyncLoadMapUnit
+	}
+	fr := pseg.fileRangeOf(pseg.Range().Intersect(alignToMapUnit(ar, mapUnit)))
+	// all pages to map are loaded, don't need to wait
+	if mf.IsLoaded(fr) {
+		return nil, memmap.FileRange{}, false
+	}
+	return mf, fr, true
+}
+
 // mapASLocked maps addresses in ar into mm.as.
 //
 // Preconditions:
@@ -85,14 +123,6 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 	// By default, map entire pmas at a time, under the assumption that there
 	// is no cost to mapping more of a pma than necessary.
 	mapAR := hostarch.AddrRange{0, ^hostarch.Addr(hostarch.PageSize - 1)}
-	setMapUnit := func(mapUnit uint64) {
-		mapMask := hostarch.Addr(mapUnit - 1)
-		mapAR.Start = ar.Start &^ mapMask
-		// If rounding ar.End up overflows, just keep the existing mapAR.End.
-		if end := (ar.End + mapMask) &^ mapMask; end >= ar.End {
-			mapAR.End = end
-		}
-	}
 	if platformEffect != memmap.PlatformEffectDefault {
 		// When explicitly committing, only map ar, since overmapping may incur
 		// unexpected resource usage. When explicitly populating, do the same
@@ -101,9 +131,9 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		mapAR = ar
 	} else if mapUnit := mm.p.MapUnit(); mapUnit != 0 {
 		// Limit the range we map to ar, aligned to mapUnit.
-		setMapUnit(mapUnit)
+		mapAR = alignToMapUnit(ar, mapUnit)
 	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
-		setMapUnit(asyncLoadMapUnit)
+		mapAR = alignToMapUnit(ar, asyncLoadMapUnit)
 	}
 	if checkInvariants {
 		if !mapAR.IsSupersetOf(ar) {

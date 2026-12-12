@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -1162,21 +1164,14 @@ func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	return mf
 }
 
-// TestIODuringAsyncPageLoad tests that I/O to part of a pma whose pages are
-// being loaded asynchronously does not wait for the rest of the pma to load.
-func TestIODuringAsyncPageLoad(t *testing.T) {
-	const (
-		size  = 2 * asyncLoadMapUnit
-		gated = asyncLoadMapUnit
-	)
-	ctx := contexttest.Context(t)
-
+func setupAsyncLoadingMM(t *testing.T, ctx context.Context, size, gated uint64) (*MemoryManager, *pgalloc.MemoryFile, memmap.FileRange, hostarch.Addr, chan struct{}, <-chan error) {
+	t.Helper()
 	src := newTestMemoryFile(t)
 	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatalf("Allocate got err %v want nil", err)
 	}
-	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, size), int64(fr.Start)); err != nil {
+	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, int(size)), int64(fr.Start)); err != nil {
 		t.Fatalf("Pwrite got err %v want nil", err)
 	}
 	var metadata, pages bytes.Buffer
@@ -1196,7 +1191,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	mf := newTestMemoryFile(t)
 	gate := make(chan struct{})
 	loadDone := make(chan error, 1)
-	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), gated, gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
+	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), int64(gated), gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
 	if err != nil {
 		t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
 	}
@@ -1208,7 +1203,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	// Map the restored pages with a single pma.
 	mm := testMemoryManager(ctx, t)
 	mm.mf = mf // mm has no mappings yet.
-	defer mm.DecUsers(ctx)
+	t.Cleanup(func() { mm.DecUsers(ctx) })
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
 		Length:   size,
 		Private:  true,
@@ -1218,7 +1213,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MMap got err %v want nil", err)
 	}
-	ar := hostarch.AddrRange{addr, addr + size}
+	ar := hostarch.AddrRange{addr, addr + hostarch.Addr(size)}
 	mm.activeMu.Lock()
 	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
 		file:           mf,
@@ -1230,6 +1225,19 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	})
 	mm.addRSSLocked(ar)
 	mm.activeMu.Unlock()
+	return mm, mf, fr, addr, gate, loadDone
+}
+
+// TestIODuringAsyncPageLoad tests that I/O to part of a pma whose pages are
+// being loaded asynchronously does not wait for the rest of the pma to load.
+func TestIODuringAsyncPageLoad(t *testing.T) {
+	const (
+		size  = 2 * asyncLoadMapUnit
+		gated = asyncLoadMapUnit
+	)
+	ctx := contexttest.Context(t)
+	mm, _, _, addr, gate, loadDone := setupAsyncLoadingMM(t, ctx, size, gated)
+	var err error
 
 	// I/O to pages past offset gated waits until gate is closed, but should
 	// not block concurrent I/O to other pages.
@@ -1381,5 +1389,70 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 			}
 		}
 		putByteSlicePtr(s)
+	}
+}
+
+// TestFaultDuringAsyncPageLoad tests that a fault on pages that are being
+// loaded asynchronously does not block a fault on pages that are already
+// loaded.
+func TestFaultDuringAsyncPageLoad(t *testing.T) {
+	const (
+		size  = 2 * asyncLoadMapUnit
+		gated = asyncLoadMapUnit
+	)
+	ctx := contexttest.Context(t)
+	mm, mf, fr, addr, gate, loadDone := setupAsyncLoadingMM(t, ctx, size, gated)
+	releaseGate := sync.OnceFunc(func() { close(gate) })
+	defer releaseGate()
+
+	// Ensure the ungated first half is loaded before testing concurrent faults.
+	if _, err := mf.MapInternal(memmap.FileRange{fr.Start, fr.Start + gated}, hostarch.Read); err != nil {
+		t.Fatalf("MapInternal ungated half got err %v want nil", err)
+	}
+
+	gatedErr := make(chan error, 1)
+	go func() {
+		gatedErr <- mm.HandleUserFault(ctx, addr+size-pageSizeAddr, hostarch.Read, 0)
+	}()
+
+	loadedErr := make(chan error, 1)
+	go func() {
+		lastGatedPage := memmap.FileRange{fr.End - pageSize, fr.End}
+		for {
+			if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
+				loadedErr <- err
+				return
+			}
+			if !mf.HasUniqueRef(lastGatedPage) {
+				loadedErr <- mm.HandleUserFault(ctx, addr, hostarch.Read, 0)
+				return
+			}
+			select {
+			case <-gate:
+				loadedErr <- nil
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+	select {
+	case err := <-loadedErr:
+		if err != nil {
+			t.Errorf("HandleUserFault on loaded page got err %v want nil", err)
+		}
+		releaseGate()
+	case <-time.After(2 * time.Second):
+		t.Errorf("HandleUserFault on loaded page blocked behind unloaded fault")
+		releaseGate()
+		if err := <-loadedErr; err != nil {
+			t.Errorf("HandleUserFault on loaded page got err %v want nil", err)
+		}
+	}
+	if err := <-gatedErr; err != nil {
+		t.Errorf("HandleUserFault past offset %#x got err %v want nil", gated, err)
+	}
+	if err := <-loadDone; err != nil {
+		t.Errorf("async page load got err %v want nil", err)
 	}
 }
