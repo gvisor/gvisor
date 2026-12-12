@@ -1536,6 +1536,23 @@ TEST_F(BpfFsTest, GetRejectsOrdinaryFileThroughReadOnlyBind) {
               PosixErrorIs(ENOENT));
 }
 
+TEST(BpfObjectTest, DistinguishesUnionPaddingFromExtensions) {
+  if (!IsRunningOnGvisor()) {
+    const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    SKIP_IF(version.major != 6 || version.minor < 9 || version.minor >= 18);
+  }
+
+  constexpr size_t kUnionSize = 152;
+  for (int cmd : {BPF_OBJ_PIN, BPF_OBJ_GET}) {
+    uint8_t attr[kUnionSize + 1] = {};
+    attr[kUnionSize - 1] = 1;
+    EXPECT_THAT(bpf(cmd, attr, kUnionSize), SyscallFailsWithErrno(EINVAL));
+    attr[kUnionSize - 1] = 0;
+    attr[kUnionSize] = 1;
+    EXPECT_THAT(bpf(cmd, attr, sizeof(attr)), SyscallFailsWithErrno(E2BIG));
+  }
+}
+
 TEST_F(BpfPinTest, ObjectChecksUnionExtensionBeforeCopyIn) {
   const Mapping pages = ASSERT_NO_ERRNO_AND_VALUE(
       MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
