@@ -229,11 +229,19 @@ func (e *Endpoint) SetLinkAddress(addr tcpip.LinkAddress) {
 // Multiple concurrent calls are permitted.
 //
 // +checklocksexclude:e.veth.mu
+// +checklocksexclude:e.peer.mu
 func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 	e.veth.mu.RLock()
 	defer e.veth.mu.RUnlock()
 
 	if e.veth.closed {
+		return 0, nil
+	}
+
+	e.peer.mu.RLock()
+	d := e.peer.dispatcher
+	e.peer.mu.RUnlock()
+	if !stack.AdmitInboundPackets(d, pkts) {
 		return 0, nil
 	}
 

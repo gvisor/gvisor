@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/link/packetsocket"
 	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo"
 	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/tbf"
 	"gvisor.dev/gvisor/pkg/tcpip/link/veth"
@@ -123,6 +124,34 @@ func TestVethCountsEthernetFrame(t *testing.T) {
 		}
 		if got := nics[4]; got.TxPackets != 1 || got.TxBytes != frameSize || out.NumQueued() != 1 {
 			t.Errorf("forwarded = %d packets/%d bytes, queued = %d, want 1/%d, queued = 1", got.TxPackets, got.TxBytes, out.NumQueued(), frameSize)
+		}
+	})
+}
+
+func TestVethDropsToDisabledPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := netstack.NewStack(stack.New(stack.Options{}), 1)
+		defer s.Stack.Destroy()
+		tx, rx := veth.NewPair(1500, 1)
+		defer tx.Close()
+		for id, ep := range map[tcpip.NICID]*veth.Endpoint{1: tx, 2: rx} {
+			if err := s.Stack.CreateNIC(id, packetsocket.New(ethernet.NewWithNetworkMTU(ep))); err != nil {
+				t.Fatalf("CreateNIC(%d): %v", id, err)
+			}
+		}
+		if err := s.Stack.DisableNIC(2); err != nil {
+			t.Fatalf("DisableNIC: %v", err)
+		}
+		if err := s.Stack.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 64))); err != nil {
+			t.Fatalf("WriteRawPacket: %v", err)
+		}
+		synctest.Wait()
+		ifaces := s.Interfaces()
+		if got, want := *ifaces[1].Stats, (inet.LinkStats{7: 1}); got != want {
+			t.Errorf("sender counters = %v, want only one TX drop", got)
+		}
+		if got, want := *ifaces[2].Stats, (inet.LinkStats{6: 1}); got != want {
+			t.Errorf("peer counters = %v, want only one RX drop", got)
 		}
 	})
 }
