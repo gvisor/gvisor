@@ -271,6 +271,11 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 	// isn't needed at all for mapASLocked.
 	mm.mappingMu.DowngradeLock()
 	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	if wait, ok := err.(memmap.BackingIOWait); ok {
+		mm.activeMu.Unlock()
+		mm.retryPopulateVMAAndUnlock(ctx, vseg, ar, platformEffect, wait)
+		return
+	}
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		// mm/util.c:vm_mmap_pgoff() ignores the error, if any, from
@@ -284,6 +289,33 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 	mm.activeMu.DowngradeLock()
 	mm.mapASLocked(ctx, pseg, ar, platformEffect)
 	mm.activeMu.RUnlock()
+}
+
+// +checklocksreleaseread:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) retryPopulateVMAAndUnlock(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, effect memmap.MMapPlatformEffect, wait memmap.BackingIOWait) {
+	v := vseg.ValuePtr()
+	mappable, id, offset := v.mappable, v.id, vseg.mappableOffsetAt(ar.Start)
+	perms, private, mode := v.effectivePerms, v.private, v.mlockMode
+	if id != nil {
+		id.IncRef()
+		defer id.DecRef(ctx)
+	}
+	mm.mappingMu.RUnlock()
+	memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+		mm.mappingMu.RLock()
+		defer mm.mappingMu.RUnlock()
+		vseg := mm.vmas.FindSegment(ar.Start)
+		if !vseg.Ok() || !vseg.Range().IsSupersetOf(ar) {
+			return nil
+		}
+		v := vseg.ValuePtr()
+		if v.mappable != mappable || v.id != id || vseg.mappableOffsetAt(ar.Start) != offset ||
+			v.effectivePerms != perms || v.private != private || v.mlockMode != mode {
+			return nil
+		}
+		return mm.populateVMA(ctx, vseg, ar, effect)
+	})
 }
 
 // MapStack allocates the initial process stack.
@@ -437,8 +469,16 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 	}()
 
+	var eagerVMA vmaIterator
+	var eagerRange hostarch.AddrRange
 	mm.mappingMu.Lock()
-	defer mm.mappingMu.Unlock()
+	defer func() {
+		if eagerVMA.Ok() {
+			mm.populateVMAAndUnlock(ctx, eagerVMA, eagerRange, memmap.PlatformEffectCommit)
+		} else {
+			mm.mappingMu.Unlock()
+		}
+	}()
 
 	// All cases require that a vma exists at oldAddr.
 	vseg := mm.vmas.FindSegment(oldAddr)
@@ -545,7 +585,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 				vseg = mm.vmas.Unisolate(vseg)
 			}
 			if mlockMode == memmap.MLockEager {
-				mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit)
+				eagerVMA, eagerRange = vseg, ar
 			}
 			return oldAddr, nil
 		}
@@ -666,7 +706,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		if vma.mlockMode != memmap.MLockNone {
 			mm.lockedAS += uint64(newAR.Length())
 			if vma.mlockMode == memmap.MLockEager {
-				mm.populateVMA(ctx, vseg, newAR, memmap.PlatformEffectCommit)
+				eagerVMA, eagerRange = vseg, newAR
 			}
 		}
 		return newAR.Start, nil
@@ -710,7 +750,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	}
 
 	if vma.mlockMode == memmap.MLockEager {
-		mm.populateVMA(ctx, vseg, newAR, memmap.PlatformEffectCommit)
+		eagerVMA, eagerRange = vseg, newAR
 	}
 
 	return newAR.Start, nil
@@ -1114,10 +1154,27 @@ func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error 
 		// Try to get usable pmas.
 		mm.activeMu.Lock()
 		mm.mappingMu.DowngradeLock()
-		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
-			if vseg.ValuePtr().effectivePerms.Any() {
-				mm.getPMAsLocked(ctx, vseg, vseg.Range(), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+		var resumedAt hostarch.Addr
+		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); {
+			v := vseg.ValuePtr()
+			if !v.effectivePerms.Any() || v.mlockMode != memmap.MLockEager {
+				vseg = vseg.NextSegment()
+				continue
 			}
+			ar := vseg.Range()
+			ar.Start = max(ar.Start, resumedAt)
+			_, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, true, false)
+			wait, ok := err.(memmap.BackingIOWait)
+			if !ok {
+				vseg = vseg.NextSegment()
+				continue
+			}
+			mm.activeMu.Unlock()
+			mm.retryPopulateVMAAndUnlock(ctx, vseg, ar, memmap.PlatformEffectCommit, wait)
+			mm.mappingMu.RLock()
+			mm.activeMu.Lock()
+			resumedAt = ar.End
+			vseg = mm.vmas.LowerBoundSegment(resumedAt)
 		}
 
 		// Map all pmas into the active AddressSpace, if we have one.
