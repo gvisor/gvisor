@@ -16,14 +16,16 @@ package kernel
 
 import (
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
 
 // AIOCallback is an function that does asynchronous I/O on behalf of a task.
 type AIOCallback func(context.Context)
 
-// QueueAIO queues an AIOCallback which will be run asynchronously.
+// QueueAIO queues an AIOCallback which will be run asynchronously with the
+// credentials t has when QueueAIO is called.
 func (t *Task) QueueAIO(cb AIOCallback) {
-	ctx := t.AsyncContext()
+	ctx := auth.ContextWithCredentials(t.AsyncContext(), t.Credentials())
 	wg := &t.TaskSet().aioGoroutines
 	wg.Add(1)
 	go func() {

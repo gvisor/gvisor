@@ -894,6 +894,78 @@ func TestTaskLimitWritePermissions(t *testing.T) {
 	}
 }
 
+func TestTaskLimitAIOWriteUsesSubmitterCredentials(t *testing.T) {
+	nobody := auth.UID(auth.NobodyKUID)
+	for _, tc := range []struct {
+		name       string
+		submitEUID auth.UID
+		runEUID    auth.UID
+		wantWrite  bool
+	}{
+		{name: "raised after submission", submitEUID: nobody, runEUID: auth.RootUID},
+		{name: "dropped after submission", submitEUID: auth.RootUID, runEUID: nobody, wantWrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setup(t)
+			defer s.Destroy()
+
+			k := kernel.KernelFromContext(s.Ctx)
+			tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+			task, err := testutil.CreateTask(s.Ctx, "aio", tg, s.MntNs, s.Root, s.Root)
+			if err != nil {
+				t.Fatalf("CreateTask(): %v", err)
+			}
+			const path = "/proc/sys/kernel/threads-max"
+			fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+			if err != nil {
+				t.Fatalf("OpenAt(%q) as root: %v", path, err)
+			}
+			defer fd.DecRef(s.Ctx)
+			if err := task.SetRESUID(auth.NoID, tc.submitEUID, auth.NoID); err != nil {
+				t.Fatalf("SetRESUID(-1, %d, -1) before submission: %v", tc.submitEUID, err)
+			}
+
+			before := k.TaskSet().ThreadsMax.Load()
+			limit := before + 1
+			src := usermem.BytesIOSequence([]byte(strconv.Itoa(int(limit)) + "\n"))
+			type result struct {
+				n   int64
+				err error
+			}
+			run := make(chan struct{})
+			done := make(chan result, 1)
+			task.QueueAIO(func(ctx context.Context) {
+				<-run
+				n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{})
+				done <- result{n, err}
+			})
+			setErr := task.SetRESUID(auth.NoID, tc.runEUID, auth.NoID)
+			close(run)
+			res := <-done
+			if setErr != nil {
+				t.Fatalf("SetRESUID(-1, %d, -1) after submission: %v", tc.runEUID, setErr)
+			}
+
+			got := k.TaskSet().ThreadsMax.Load()
+			if tc.wantWrite {
+				if res.err != nil || res.n != src.NumBytes() {
+					t.Errorf("AIO PWrite(%q) submitted with EUID %d: got (%d, %v), want (%d, nil)", path, tc.submitEUID, res.n, res.err, src.NumBytes())
+				}
+				if got != limit {
+					t.Errorf("threads-max = %d, want %d", got, limit)
+				}
+				return
+			}
+			if res.n != 0 || !linuxerr.Equals(linuxerr.EPERM, res.err) {
+				t.Errorf("AIO PWrite(%q) submitted with EUID %d: got (%d, %v), want (0, EPERM)", path, tc.submitEUID, res.n, res.err)
+			}
+			if got != before {
+				t.Errorf("threads-max = %d, want unchanged %d", got, before)
+			}
+		})
+	}
+}
+
 // TestSysNetIPv4FileModes verifies the permission bits of files under
 // /proc/sys/net/ipv4. In particular ip_forward must be writable (0644), matching
 // Linux's /proc/sys/net/ipv4/ip_forward; a read-only stub is checked as a
