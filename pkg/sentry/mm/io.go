@@ -22,7 +22,9 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -705,11 +707,60 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	return n, translateIOError(ctx, verr)
 }
 
-// withVecInternalMappings ensures that pmas exist for all addresses in ars,
-// support access of type (at, ignorePermissions), and have internal mappings
-// cached. It then calls f with mm.activeMu locked for reading, passing
-// internal mappings for the subset of ars for which this property holds.
-//
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) hasDeferredCommitLocked(ars hostarch.AddrRangeSeq) bool {
+	for ; ars.NumBytes() != 0; ars = ars.Tail() {
+		ar := ars.Head()
+		if ar.Length() == 0 {
+			continue
+		}
+		for vseg := mm.vmas.FindSegment(ar.Start); ; vseg = vseg.NextSegment() {
+			if m, ok := vseg.ValuePtr().mappable.(interface{ HasDeferredCommit() bool }); ok && m.HasDeferredCommit() {
+				return true
+			}
+			if vseg.End() >= ar.End {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) bufferedCopyOutFrom(ctx context.Context, ars hostarch.AddrRangeSeq, ignorePermissions bool, read safemem.ReaderFunc) (int64, error) {
+	length := uint64(ars.NumBytes())
+	size, _ := hostarch.PageRoundUp(length)
+	fr, err := mm.mf.Allocate(size, pgalloc.AllocOpts{
+		Kind:    usage.System,
+		MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx),
+		Mode:    pgalloc.AllocateUncommitted,
+	})
+	if err != nil {
+		return 0, translateIOError(ctx, err)
+	}
+	defer mm.mf.DecRef(fr)
+	buf, err := mm.mf.MapInternal(fr, hostarch.ReadWrite)
+	if err != nil {
+		return 0, translateIOError(ctx, err)
+	}
+	n, readErr := read(buf.TakeFirst64(length))
+	src := safemem.BlockSeqReader{Blocks: buf.TakeFirst64(n)}
+	var done int64
+	for ars = ars.TakeFirst64(int64(n)); ars.NumBytes() != 0; ars = ars.Tail() {
+		ar := ars.Head()
+		if ar.Length() == 0 {
+			continue
+		}
+		written, err := mm.withInternalMappings(ctx, ar, hostarch.Write, ignorePermissions, src.ReadToBlocks)
+		done += written
+		if err != nil {
+			return done, translateIOError(ctx, err)
+		}
+	}
+	return int64(n), readErr
+}
+
 // f has the same mapping-lifetime and lock-order requirements as in
 // withInternalMappings.
 //
@@ -721,22 +772,27 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	// withInternalMappings is faster than withVecInternalMappings because of
 	// iterator plumbing (this isn't generally practical in the vector case due
 	// to iterator invalidation between AddrRanges). Use it if possible.
-	if ars.NumRanges() == 1 {
+	if !at.Write && ars.NumRanges() == 1 {
 		return mm.withInternalMappings(ctx, ars.Head(), at, ignorePermissions, f)
 	}
 
 	// If pmas are already available, we can do IO without touching mm.vmas or
 	// mm.mappingMu.
 	mm.activeMu.RLock()
-	if mm.existingVecPMAsLocked(ars, at, ignorePermissions, true /* needInternalMappings */) {
-		// On failure, fall back to the slow path, which handles partial
-		// success.
-		if ims, err := mm.vecInternalMappingsLocked(ars); err == nil {
-			defer mm.activeMu.RUnlock()
-			n, err := f(ims)
-			// Do not convert errors returned by f to EFAULT.
-			return int64(n), err
+	var ims safemem.BlockSeq
+	var err error
+	if ars.NumRanges() == 1 {
+		ar := ars.Head()
+		if pseg := mm.existingPMAsLocked(ar, at, ignorePermissions, true); pseg.Ok() {
+			ims, err = mm.internalMappingsLocked(pseg, ar)
 		}
+	} else if mm.existingVecPMAsLocked(ars, at, ignorePermissions, true) {
+		ims, err = mm.vecInternalMappingsLocked(ars)
+	}
+	if err == nil && !ims.IsEmpty() {
+		defer mm.activeMu.RUnlock()
+		n, err := f(ims)
+		return int64(n), err
 	}
 	mm.activeMu.RUnlock()
 
@@ -746,6 +802,14 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	if vars.NumBytes() == 0 {
 		mm.mappingMu.RUnlock()
 		return 0, translateIOError(ctx, verr)
+	}
+	if at.Write && mm.hasDeferredCommitLocked(vars) {
+		mm.mappingMu.RUnlock()
+		n, err := mm.bufferedCopyOutFrom(ctx, vars, ignorePermissions, f)
+		if err == nil && (n == 0 || n == vars.NumBytes()) {
+			err = translateIOError(ctx, verr)
+		}
+		return n, err
 	}
 
 	// Ensure that we have usable pmas.
