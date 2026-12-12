@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
@@ -87,6 +88,7 @@ type swapStore struct {
 // +stateify savable
 type swapPage struct {
 	data []byte
+	refs uint64
 }
 
 func (s *swapStore) reserve(data []byte) (*swapPage, error) {
@@ -101,7 +103,7 @@ func (s *swapStore) reserve(data []byte) (*swapPage, error) {
 	if s.pages == 1 {
 		s.active.Store(true)
 	}
-	return &swapPage{data: data}, nil
+	return &swapPage{data: data, refs: 1}, nil
 }
 
 func (s *swapStore) put(page []byte) (*swapPage, error) {
@@ -178,6 +180,61 @@ func (s *swapStore) drop(ma *memAcctInfo) {
 	ma.swap = nil
 }
 
+func (f *MemoryFile) IncSwapRef(fr memmap.FileRange) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.incRefLocked(fr)
+	if slot := f.memAcct.FindSegment(fr.Start).ValuePtr().swap; slot != nil {
+		slot.refs++
+	}
+}
+
+// +checklocks:f.mu
+func (f *MemoryFile) putSwapRefLocked(seg memAcctIterator) {
+	ma := seg.ValuePtr()
+	ma.swap.refs--
+	if ma.swap.refs == 0 {
+		f.swap.drop(ma)
+		f.memAcct.Unisolate(seg)
+	}
+}
+
+func (f *MemoryFile) DecSwapRef(fr memmap.FileRange) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seg := f.memAcct.FindSegment(fr.Start)
+	if seg.ValuePtr().swap != nil {
+		f.putSwapRefLocked(seg)
+	}
+	f.decRefLocked(fr)
+}
+
+// +checklocks:f.mu
+func (f *MemoryFile) discardSwapCacheLocked(fr memmap.FileRange, refs uint64) {
+	f.memAcct.VisitFullRange(fr, func(seg memAcctIterator) bool {
+		ma := seg.ValuePtr()
+		if ma.swap == nil || ma.swap.refs != refs || !ma.knownCommitted {
+			return true
+		}
+		if err := f.decommitFile(seg.Range()); err != nil {
+			log.Debugf("retaining resident swap cache at %v: %v", seg.Range(), err)
+			return true
+		}
+		f.unchargeResidentLocked(ma, seg.Range().Length())
+		return true
+	})
+}
+
+// +checklocks:f.mu
+func (f *MemoryFile) unchargeResidentLocked(ma *memAcctInfo, size uint64) {
+	ma.knownCommitted = false
+	ma.commitSeq = f.commitSeq
+	f.knownCommittedBytes -= size
+	if !f.opts.DisableMemoryAccounting {
+		usage.MemoryAccounting.Dec(size, ma.kind, ma.memCgID)
+	}
+}
+
 // NextSwapCandidate returns the first committed anonymous page in fr charged
 // to id. The caller must hold a reference on fr.
 func (f *MemoryFile) NextSwapCandidate(fr memmap.FileRange, id uint32) (uint64, bool) {
@@ -188,7 +245,7 @@ func (f *MemoryFile) NextSwapCandidate(fr memmap.FileRange, id uint32) (uint64, 
 	}
 	for seg := f.memAcct.FindSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; seg = seg.NextSegment() {
 		ma := seg.ValuePtr()
-		if ma.knownCommitted && ma.memCgID == id && ma.kind == usage.Anonymous {
+		if ma.swap == nil && ma.knownCommitted && ma.memCgID == id && ma.kind == usage.Anonymous {
 			return max(fr.Start, seg.Start()), true
 		}
 	}
@@ -204,7 +261,7 @@ func (f *MemoryFile) SwapOut(off uint64, id uint32) error {
 	defer f.mu.Unlock()
 	seg := f.memAcct.FindSegment(off)
 	ma := seg.ValuePtr()
-	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil || !ma.knownCommitted || ma.memCgID != id || ma.kind != usage.Anonymous {
+	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil || ma.swap != nil || !ma.knownCommitted || ma.memCgID != id || ma.kind != usage.Anonymous {
 		return linuxerr.EAGAIN
 	}
 	account := f.swap.accounts[id]
@@ -225,12 +282,7 @@ func (f *MemoryFile) SwapOut(off uint64, id uint32) error {
 	if account != nil {
 		account.ChargeSwap()
 	}
-	ma.knownCommitted = false
-	ma.commitSeq = f.commitSeq
-	f.knownCommittedBytes -= fr.Length()
-	if !f.opts.DisableMemoryAccounting {
-		usage.MemoryAccounting.Dec(fr.Length(), ma.kind, id)
-	}
+	f.unchargeResidentLocked(ma, fr.Length())
 	return nil
 }
 
@@ -244,6 +296,10 @@ func (f *MemoryFile) SwapIn(off uint64) error {
 	if ma.swap == nil {
 		return nil
 	}
+	if ma.knownCommitted {
+		f.putSwapRefLocked(seg)
+		return nil
+	}
 	fr := seg.Range()
 	if err := f.commitFile(fr); err != nil {
 		return err
@@ -251,13 +307,12 @@ func (f *MemoryFile) SwapIn(off uint64) error {
 	if err := f.swap.read(ma.swap, f.chunksLoad()[off/chunkSize].sliceAt(fr)); err != nil {
 		return err
 	}
-	f.swap.drop(ma)
 	ma.knownCommitted = true
 	ma.commitSeq = 0
 	f.knownCommittedBytes += fr.Length()
 	if !f.opts.DisableMemoryAccounting {
 		usage.MemoryAccounting.Inc(fr.Length(), ma.kind, ma.memCgID)
 	}
-	f.memAcct.Unisolate(seg)
+	f.putSwapRefLocked(seg)
 	return nil
 }

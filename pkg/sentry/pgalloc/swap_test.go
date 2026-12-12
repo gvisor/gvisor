@@ -152,6 +152,58 @@ func TestSwapCheckpointMixedPages(t *testing.T) {
 	}
 }
 
+func TestSwapCheckpointSharedSlot(t *testing.T) {
+	f := newSaveTestMemoryFile(t, "", false)
+	page := uint64(hostarch.PageSize)
+	fr, err := f.Allocate(page, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.DecRef(fr)
+	writeMappedPage(f, fr, 0, 73)
+	if _, err := f.CgroupUsage(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SwapOut(fr.Start, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.IncSwapRef(fr)
+	f.IncSwapRef(fr)
+	defer f.DecSwapRef(fr)
+	defer f.DecSwapRef(fr)
+	if err := f.SwapIn(fr.Start); err != nil {
+		t.Fatal(err)
+	}
+	var checkpoint bytes.Buffer
+	if err := f.SaveTo(context.Background(), &checkpoint, &SaveOpts{ExcludeCommittedZeroPages: true}); err != nil {
+		t.Fatal(err)
+	}
+	restored := newSaveTestMemoryFile(t, "", false)
+	if err := restored.LoadFrom(context.Background(), &checkpoint, &LoadOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	restored.DecRef(fr)
+	if restored.swap.pages != 1 || restored.knownCommittedBytes != 0 {
+		t.Fatalf("last resident released: %d slots, %d resident bytes", restored.swap.pages, restored.knownCommittedBytes)
+	}
+	restored.DecSwapRef(fr)
+	if restored.swap.pages != 1 {
+		t.Fatal("lost charge while one swapped mapping remained")
+	}
+	defer restored.DecRef(fr)
+	if err := restored.SwapIn(fr.Start); err != nil {
+		t.Fatal(err)
+	}
+	if restored.swap.pages != 0 || restored.knownCommittedBytes != page {
+		t.Fatal("last fault failed to transfer the charge")
+	}
+	restored.forEachMappingSlice(fr, func(bs []byte) {
+		if bs[17] != 73 {
+			t.Fatalf("restored byte = %d, want 73", bs[17])
+		}
+	})
+}
+
 func TestSwapCheckpointRejectsBadSlot(t *testing.T) {
 	f := newSaveTestMemoryFile(t, "", false)
 	fr, err := f.Allocate(uint64(hostarch.PageSize), AllocOpts{Kind: usage.Anonymous})

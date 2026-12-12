@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -181,6 +182,35 @@ func TestSwapSkipsPinnedAndSharedPages(t *testing.T) {
 	}
 	checkSwapData(t, ctx, mm, addr, data)
 	checkSwapData(t, ctx, child, addr, data)
+}
+
+func TestForkSharedSwapQuota(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent, addr, data := swapTestMapping(t, ctx, 2)
+	account := &testSwapAccount{limit: 1}
+	parent.mf.SetSwapAccount(0, account)
+	if n, err := parent.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("evicted %d bytes: %v", n, err)
+	}
+	child, err := parent.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if err := child.MUnmap(ctx, addr+pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	checkSwapData(t, ctx, child, addr, data[:pageSizeInt])
+	if n, err := parent.SwapOut(0, pageSize); n != 0 || err != linuxerr.EDQUOT {
+		t.Fatalf("swap while parent still holds the first slot = %d, %v, want quota refusal", n, err)
+	}
+	if err := parent.MUnmap(ctx, addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := parent.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("reuse after last swapped mapping disappeared = %d, %v", n, err)
+	}
+	checkSwapData(t, ctx, child, addr, data[:pageSizeInt])
 }
 
 func TestSwappedForkCopyOnWrite(t *testing.T) {
