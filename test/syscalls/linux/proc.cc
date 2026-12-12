@@ -4656,15 +4656,19 @@ TEST(ProcSysKernel, ThreadsMaxHoldsUntilReap) {
   const auto original = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath));
   int limit;
   ASSERT_TRUE(absl::SimpleAtoi(original, &limit));
-  ASSERT_GE(limit, 20);
+  ASSERT_GT(limit, 0);
   // Never lower the native host's thread budget.
   if (!IsRunningOnGvisor()) {
     return;
   }
   const DisableSave ds;
-  ASSERT_NO_ERRNO(SetContents(kPath, "20\n"));
+  ASSERT_NO_ERRNO(SetContents(kPath, "1\n"));
   const Cleanup restore([&] { EXPECT_NO_ERRNO(SetContents(kPath, original)); });
-  EXPECT_FALSE(SetContents(kPath, "19\n").ok());
+  EXPECT_THAT(SetContents(kPath, "0\n"), PosixErrorIs(EINVAL));
+  EXPECT_THAT(SetContents(kPath, "-1\n"), PosixErrorIs(EINVAL));
+  EXPECT_THAT(GetContents(kPath), IsPosixErrorOkAndHolds("1\n"));
+
+  ASSERT_NO_ERRNO(SetContents(kPath, "20\n"));
   std::vector<pid_t> children;
   const Cleanup reap([&] {
     for (pid_t pid : children) {

@@ -212,7 +212,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"overflowgid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowGID))),
 			"overflowuid":        fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", auth.OverflowUID))),
 			"pid_max":            fs.newInode(ctx, root, 0644, &taskLimitFile{atomicInt32File{val: &k.TaskSet().PIDMax, min: kernel.ReservedPIDs + 1, max: kernel.TasksLimit}}),
-			"threads-max":        fs.newInode(ctx, root, 0644, &taskLimitFile{atomicInt32File{val: &k.TaskSet().ThreadsMax, min: 20, max: 1<<30 - 1}}),
+			"threads-max":        fs.newInode(ctx, root, 0644, &taskLimitFile{atomicInt32File{val: &k.TaskSet().ThreadsMax, min: 1, max: 1<<30 - 1}}),
 			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
 			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
 			"shmall":             fs.newInode(ctx, root, 0444, ipcData(linux.SHMALL)),
