@@ -91,8 +91,7 @@ func highDelay(current, high uint64) time.Duration {
 // SwapDelay implements pgalloc.SwapAccount.SwapDelay.
 func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 	var delay time.Duration
-	var memoryDelay time.Duration
-	var over *memory
+	var highEvents uint64
 	for p := m; p.parent != nil; p = p.parent {
 		if !p.isActive() {
 			continue
@@ -100,23 +99,21 @@ func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 		if p.pendingHigh.Load() != 0 {
 			if d := highDelay(p.pendingHigh.Swap(0), uint64(p.highBytes.Load())); d != 0 {
 				p.recordMemoryEvent(ctx, memoryHitHigh)
-				memoryDelay = max(memoryDelay, d)
+				delay = max(delay, d)
 			}
 		}
-		d := highDelay(uint64(p.swap.current.Load()), uint64(p.swap.highBytes.Load()))
-		if d > delay {
-			delay, over = d, p
+		if d := highDelay(uint64(p.swap.current.Load()), uint64(p.swap.highBytes.Load())); d != 0 {
+			highEvents++
+			delay = max(delay, d)
 		}
-	}
-	if over != nil {
-		for p := over; p.parent != nil; p = p.parent {
-			p.swap.high.Add(1)
+		if highEvents != 0 {
+			p.swap.high.Add(highEvents)
 			if f := p.swap.eventsFile; f != nil {
 				f.Notify(ctx)
 			}
 		}
 	}
-	return max(delay, memoryDelay)
+	return delay
 }
 
 func (m *memory) recordSwapFailure(ctx context.Context, err error) {
