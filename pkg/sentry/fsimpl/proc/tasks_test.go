@@ -267,6 +267,38 @@ func TestManyProcMounts(t *testing.T) {
 	}
 }
 
+func TestMaxMapCountWritePermissions(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	const path = "/proc/sys/vm/max_map_count"
+	opts := &vfs.OpenOptions{Flags: linux.O_WRONLY}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), opts)
+	if err != nil {
+		t.Fatalf("open as root: %v", err)
+	}
+	defer fd.DecRef(s.Ctx)
+
+	user := auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace)
+	override := user.Fork()
+	override.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	override.PermittedCaps = override.EffectiveCaps
+	if other, err := s.VFS.OpenAt(s.Ctx, override, s.PathOpAtRoot(path), opts); err == nil {
+		other.DecRef(s.Ctx)
+		t.Error("open for writing with CAP_DAC_OVERRIDE succeeded, want EACCES")
+	} else if !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("open for writing with CAP_DAC_OVERRIDE: got %v, want EACCES", err)
+	}
+
+	ctx := auth.ContextWithCredentials(s.Ctx, user)
+	if n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("42")), vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Errorf("non-root write through root fd: got (%d, %v), want (0, EPERM)", n, err)
+	}
+	if n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("123")), vfs.WriteOptions{}); n != 3 || err != nil {
+		t.Errorf("root write: got (%d, %v), want (3, nil)", n, err)
+	}
+}
+
 func TestSpecEnvironPermissions(t *testing.T) {
 	s := setupWithData(t, &InternalData{ContainerUID: 343, ContainerGID: 2401})
 	defer s.Destroy()

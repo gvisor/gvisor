@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -47,9 +48,9 @@ var (
 	pageSizeInt  = int(hostarch.PageSize)
 )
 
-func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapDirection arch.MmapDirection) *MemoryManager {
+func testMemoryManagerWithMmapDirection(ctx context.Context, t testing.TB, mmapDirection arch.MmapDirection) *MemoryManager {
 	p := platform.FromContext(ctx)
-	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx))
+	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx), NewVMPolicy())
 	if err != nil {
 		t.Fatalf("failed to create MemoryManager: %s", err)
 	}
@@ -68,7 +69,7 @@ func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapD
 	return mm
 }
 
-func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
+func testMemoryManager(ctx context.Context, t testing.TB) *MemoryManager {
 	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
 }
 
@@ -160,6 +161,242 @@ func TestDataASUpdates(t *testing.T) {
 	}
 }
 
+func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+		Private:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	middle := addr + pageSizeAddr
+	mm.policy.MaxMapCount.Store(2)
+	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("split into three mappings with two slots: got %v, want ENOMEM", err)
+	}
+	mm.policy.MaxMapCount.Store(3)
+	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	mm.policy.MaxMapCount.Store(1)
+	if _, err := child.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("child above limit: got %v, want ENOMEM", err)
+	}
+	if err := mm.MProtect(middle, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MUnmap(ctx, middle, pageSize); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("unmap creating a hole: got %v, want ENOMEM", err)
+	}
+	if err := mm.MUnmap(ctx, addr, 3*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); err != nil {
+		t.Fatalf("map after unmap: %v", err)
+	}
+}
+
+func TestUnchangedAttributesAtMapLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	middle := addr + pageSizeAddr
+	if err := mm.MLock(ctx, middle, pageSize, memmap.MLockNone); err != nil {
+		t.Errorf("munlock unlocked page: %v", err)
+	}
+	if err := mm.SetNumaPolicy(middle, pageSize, linux.MPOL_DEFAULT, 0); err != nil {
+		t.Errorf("reapply default NUMA policy: %v", err)
+	}
+	if err := mm.SetDontFork(middle, pageSize, false); err != nil {
+		t.Errorf("MADV_DOFORK on inheritable page: %v", err)
+	}
+}
+
+func mapThreePages(tb testing.TB) (*MemoryManager, hostarch.Addr) {
+	ctx := contexttest.Context(tb)
+	tb.Cleanup(func() { pgalloc.MemoryFileFromContext(ctx).Destroy() })
+	mm := testMemoryManager(ctx, tb)
+	tb.Cleanup(func() { mm.DecUsers(ctx) })
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return mm, addr
+}
+
+func TestSetDontDumpPartialVMAAllocations(t *testing.T) {
+	mm, addr := mapThreePages(t)
+	toggleAllocs := func(start hostarch.Addr, length uint64) float64 {
+		return testing.AllocsPerRun(100, func() {
+			if err := mm.SetDontDump(start, length, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := mm.SetDontDump(start, length, false); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	whole := toggleAllocs(addr, 3*pageSize)
+	if middle := toggleAllocs(addr+pageSizeAddr, pageSize); middle > whole {
+		t.Errorf("SetDontDump toggle allocated %g objects on the middle page, want at most %g as for the whole VMA", middle, whole)
+	}
+}
+
+func BenchmarkSetDontDumpPartialVMA(b *testing.B) {
+	mm, addr := mapThreePages(b)
+	middle := addr + pageSizeAddr
+	dontdump := true
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := mm.SetDontDump(middle, pageSize, dontdump); err != nil {
+			b.Fatal(err)
+		}
+		dontdump = !dontdump
+	}
+}
+
+func TestDontForkSplitFailureAndHole(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	if err := mm.SetDontFork(addr+pageSizeAddr, pageSize, true); !linuxerr.Equals(linuxerr.EAGAIN, err) {
+		t.Errorf("MADV_DONTFORK requiring a split: got %v, want EAGAIN", err)
+	}
+	if err := mm.SetDontFork(addr, 4*pageSize, true); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Errorf("MADV_DONTFORK across a hole: got %v, want ENOMEM", err)
+	}
+}
+
+func TestDontForkExtendsNeighborAtMapLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(2)
+	if err := mm.SetDontFork(addr, pageSize, true); err != nil {
+		t.Fatal(err)
+	}
+	middle := addr + pageSizeAddr
+	if err := mm.SetDontFork(middle, pageSize, true); err != nil {
+		t.Fatalf("extend MADV_DONTFORK: %v", err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if _, _, err := child.NumaPolicy(middle); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("child lookup of excluded page: got %v, want EFAULT", err)
+	}
+	if _, _, err := child.NumaPolicy(middle + pageSizeAddr); err != nil {
+		t.Errorf("child lookup of inherited page: %v", err)
+	}
+	if err := mm.SetDontFork(middle, pageSize, false); err != nil {
+		t.Fatalf("extend MADV_DOFORK from the right: %v", err)
+	}
+}
+
+func TestMProtectExtendsNeighborAtMapLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(2)
+	if err := mm.MProtect(addr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	middle := addr + pageSizeAddr
+	if err := mm.MProtect(middle, pageSize, hostarch.ReadExecute, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("incompatible neighbor: got %v, want ENOMEM", err)
+	}
+	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); err != nil {
+		t.Fatalf("extend read-only mapping: %v", err)
+	}
+	if _, err := mm.CopyOut(ctx, middle, []byte{1}, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Fatalf("write to read-only page: got %v, want EFAULT", err)
+	}
+	if got := mm.VirtualDataSize(); got != pageSize {
+		t.Fatalf("writable bytes after extension: got %d, want %d", got, pageSize)
+	}
+	if err := mm.MProtect(middle, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("extend writable mapping: %v", err)
+	}
+	if _, err := mm.CopyOut(ctx, middle, []byte{1}, usermem.IOOpts{}); err != nil {
+		t.Fatalf("write to reprotected page: %v", err)
+	}
+}
+
+func TestMRemapFixedReservesMapCountBeforeUnmap(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	src, err := mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr:     src + 2*pageSizeAddr,
+		Length:   2 * pageSize,
+		Fixed:    true,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, dst, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := MRemapOpts{Move: MRemapMustMove, NewAddr: dst}
+	mm.policy.MaxMapCount.Store(5)
+	if _, err := mm.MRemap(ctx, src, 2*pageSize, 2*pageSize, opts); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Errorf("fixed move with three free slots: got %v, want ENOMEM", err)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, dst, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Fatalf("destination after failed move: got (%d, %v), want (42, nil)", buf[0], err)
+	}
+
+	mm.policy.MaxMapCount.Store(8)
+	if got, err := mm.MRemap(ctx, src, pageSize, 2*pageSize, opts); err != nil || got != dst {
+		t.Errorf("fixed move with six free slots: got (%#x, %v), want (%#x, nil)", got, err, dst)
+	}
+}
+
 // TestMRemapCopyOntoSource checks mremap(addr, 0, n, MREMAP_MAYMOVE |
 // MREMAP_FIXED, addr): unmapping the destination removes the source vma, so
 // MRemap must fail with EFAULT. Linux returns EFAULT here for shared mappings;
@@ -202,6 +439,47 @@ func TestMRemapCopyOntoSource(t *testing.T) {
 				t.Errorf("MRemap got (%#x, %v), want (_, EFAULT)", newAddr, err)
 			}
 		})
+	}
+}
+
+func TestBrkShrinkSplitsReplacementAtMapLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	base := platform.FromContext(ctx).MinUserAddress().MustRoundUp() + pageSizeAddr
+	mm.BrkSetup(ctx, base)
+	oldBrk := base + 3*pageSizeAddr
+	if got, err := mm.Brk(ctx, oldBrk); err != nil || got != oldBrk {
+		t.Fatalf("grow brk: got (%#x, %v), want (%#x, nil)", got, err, oldBrk)
+	}
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr:     base + pageSizeAddr,
+		Length:   3 * pageSize,
+		Fixed:    true,
+		Unmap:    true,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	newBrk := oldBrk - pageSizeAddr
+	mm.policy.MaxMapCount.Store(2)
+	if got, err := mm.Brk(ctx, newBrk); got != oldBrk || !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("shrink at map limit: got (%#x, %v), want (%#x, ENOMEM)", got, err, oldBrk)
+	}
+	if _, err := mm.CopyOut(ctx, newBrk, []byte{1}, usermem.IOOpts{}); err != nil {
+		t.Fatalf("heap tail after rejected shrink: %v", err)
+	}
+
+	mm.policy.MaxMapCount.Store(3)
+	if got, err := mm.Brk(ctx, newBrk); err != nil || got != newBrk {
+		t.Fatalf("retry shrink: got (%#x, %v), want (%#x, nil)", got, err, newBrk)
+	}
+	if _, err := mm.CopyOut(ctx, newBrk, []byte{1}, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Fatalf("write to removed heap tail: got %v, want EFAULT", err)
 	}
 }
 

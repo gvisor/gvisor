@@ -32,12 +32,13 @@ import (
 )
 
 // NewMemoryManager returns a new MemoryManager with no mappings and 1 user.
-func NewMemoryManager(p platform.Platform, mf *pgalloc.MemoryFile) (*MemoryManager, error) {
+func NewMemoryManager(p platform.Platform, mf *pgalloc.MemoryFile, policy *VMPolicy) (*MemoryManager, error) {
 	as, err := p.NewAddressSpace(platform.AddressSpaceOptions{})
 	if err != nil {
 		return nil, err
 	}
 	return &MemoryManager{
+		policy:      policy,
 		p:           p,
 		mf:          mf,
 		haveASIO:    p.SupportsAddressSpaceIO(),
@@ -143,6 +144,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
 	mm2 := &MemoryManager{
+		policy:   mm.policy,
 		p:        mm.p,
 		mf:       mm.mf,
 		haveASIO: mm.haveASIO,

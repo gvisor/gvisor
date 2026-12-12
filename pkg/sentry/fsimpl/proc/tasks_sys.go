@@ -251,7 +251,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	case "vm":
 		return map[string]kernfs.Inode{
-			"max_map_count":     fs.newInode(ctx, root, 0444, newStaticFile("2147483647\n")),
+			"max_map_count":     fs.newInode(ctx, root, 0644, &maxMapCountFile{atomicInt32File{val: &k.VMPolicy.MaxMapCount, max: math.MaxInt32}}),
 			"mmap_min_addr":     fs.newInode(ctx, root, 0444, &mmapMinAddrData{k: k}),
 			"overcommit_memory": fs.newInode(ctx, root, 0444, newStaticFile("0\n")),
 		}
@@ -834,6 +834,25 @@ func (pr *portRange) Write(ctx context.Context, _ *vfs.FileDescription, src user
 		return 0, err
 	}
 	return n, nil
+}
+
+// +stateify savable
+type maxMapCountFile struct {
+	atomicInt32File
+}
+
+func (*maxMapCountFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() || (ats.MayWrite() && creds.EffectiveKUID != auth.RootKUID) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
+func (f *maxMapCountFile) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if auth.CredentialsFromContext(ctx).EffectiveKUID != auth.RootKUID {
+		return 0, linuxerr.EPERM
+	}
+	return f.atomicInt32File.Write(ctx, fd, src, offset)
 }
 
 // atomicInt32File implements vfs.WritableDynamicBytesSource sysctls

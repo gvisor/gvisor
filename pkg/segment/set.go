@@ -36,6 +36,9 @@ type Range any
 // Value is a required type parameter.
 type Value any
 
+// Set trackCount to 1 for constant-time countSegments.
+const trackCount = 0
+
 // trackGaps is an optional parameter.
 //
 // If trackGaps is 1, the Set will track maximum gap size recursively,
@@ -119,7 +122,8 @@ const (
 //
 // +stateify savable
 type Set struct {
-	root node `state:".([]FlatSegment)"`
+	segmentCount [trackCount]int `state:"nosave"`
+	root         node            `state:".([]FlatSegment)"`
 }
 
 // IsEmpty returns true if the set contains no segments.
@@ -444,6 +448,9 @@ func (s *Set) InsertWithoutMergingUnchecked(gap GapIterator, r Range, val Value)
 	gap.node.keys[gap.index] = r
 	gap.node.values[gap.index] = val
 	gap.node.nrSegments++
+	if trackCount != 0 {
+		s.segmentCount[:][0]++
+	}
 	if splitMaxGap {
 		gap.node.updateMaxGapLeaf()
 	}
@@ -583,6 +590,9 @@ func (s *Set) Remove(seg Iterator) GapIterator {
 	copy(seg.node.values[seg.index:], seg.node.values[seg.index+1:seg.node.nrSegments])
 	Functions{}.ClearValue(&seg.node.values[seg.node.nrSegments-1])
 	seg.node.nrSegments--
+	if trackCount != 0 {
+		s.segmentCount[:][0]--
+	}
 	if trackGaps != 0 {
 		seg.node.updateMaxGapLeaf()
 	}
@@ -592,7 +602,7 @@ func (s *Set) Remove(seg Iterator) GapIterator {
 // RemoveAll removes all segments from the set. All existing iterators are
 // invalidated.
 func (s *Set) RemoveAll() {
-	s.root = node{}
+	*s = Set{}
 }
 
 // RemoveRange removes all segments in the given range. An iterator to the
@@ -2134,16 +2144,20 @@ func (s *Set) segmentTestCheck(expectedSegments int, segFunc func(int, Range, Va
 		havePrev = true
 		nrSegments++
 	}
+	if trackCount != 0 && s.countSegments() != nrSegments {
+		return fmt.Errorf("cached segment count is %d, found %d", s.countSegments(), nrSegments)
+	}
 	if nrSegments != expectedSegments {
 		return fmt.Errorf("incorrect number of segments: got %d, wanted %d", nrSegments, expectedSegments)
 	}
 	return nil
 }
 
-// countSegments counts the number of segments in the set.
-//
-// Similar to Check, this should only be used for testing.
+// countSegments returns the number of segments, walking the tree unless trackCount is enabled.
 func (s *Set) countSegments() (segments int) {
+	if trackCount != 0 {
+		return s.segmentCount[:][0]
+	}
 	for seg := s.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		segments++
 	}
