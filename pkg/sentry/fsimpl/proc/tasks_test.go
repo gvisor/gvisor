@@ -314,6 +314,48 @@ func TestProcKmsgConsumesSyslog(t *testing.T) {
 	}
 }
 
+func TestProcKmsgPositionDoesNotControlSyslog(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/kmsg"), &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_NONBLOCK})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	log.Printk(kernel.LogInfo, "positioned marker")
+	buf := make([]byte, log.SyslogUnreadSize())
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil || pos != 0 {
+		t.Fatalf("seek to start = %d, %v", pos, err)
+	}
+	if pos, err := fd.Seek(s.Ctx, 9, linux.SEEK_CUR); err != nil || pos != 9 {
+		t.Fatalf("relative seek = %d, %v", pos, err)
+	}
+	n, err := fd.PRead(s.Ctx, usermem.BytesIOSequence(buf), 37, vfs.ReadOptions{})
+	if err != nil || n != int64(len(buf)) || !bytes.HasSuffix(buf, []byte("positioned marker\n")) {
+		t.Fatalf("pread = %d, %v, data: %q", n, err, buf)
+	}
+	if log.SyslogUnreadSize() != 0 {
+		t.Fatal("pread did not consume the shared stream")
+	}
+	log.Printk(kernel.LogInfo, "ordinary marker")
+	n, err = fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil || !bytes.HasSuffix(buf[:n], []byte("ordinary marker\n")) {
+		t.Fatalf("read = %d, %v, data: %q", n, err, buf[:n])
+	}
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != 9 {
+		t.Errorf("position after reads = %d, %v, want 9", pos, err)
+	}
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_END); err != nil || pos != 0 {
+		t.Errorf("seek to end = %d, %v, want 0", pos, err)
+	}
+	for _, whence := range []int32{linux.SEEK_DATA, linux.SEEK_HOLE} {
+		if _, err := fd.Seek(s.Ctx, 0, whence); !linuxerr.Equals(linuxerr.ENXIO, err) {
+			t.Errorf("seek whence %d: got %v, want ENXIO", whence, err)
+		}
+	}
+}
+
 func TestKmsgReadSurvivesLastDescriptorClose(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

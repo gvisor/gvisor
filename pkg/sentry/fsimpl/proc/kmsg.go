@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -49,7 +50,6 @@ func (i *kmsgInode) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Den
 	fd.LockFD.Init(i.Locks())
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
-		DenyPRead:         true,
 	}); err != nil {
 		return nil, err
 	}
@@ -63,6 +63,9 @@ type kmsgFD struct {
 	vfs.LockFD
 	vfsfd vfs.FileDescription
 	log   *kernel.KernelLog
+	mu    sync.Mutex `state:"nosave"`
+	// +checklocks:mu
+	off int64
 }
 
 func (*kmsgFD) Release(context.Context) {}
@@ -82,6 +85,29 @@ func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 		return mask & waiter.ReadableEvents
 	}
 	return 0
+}
+
+func (fd *kmsgFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	switch whence {
+	case linux.SEEK_SET, linux.SEEK_END:
+	case linux.SEEK_CUR:
+		offset += fd.off
+	case linux.SEEK_DATA, linux.SEEK_HOLE:
+		return 0, linuxerr.ENXIO
+	default:
+		return 0, linuxerr.EINVAL
+	}
+	if offset < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	fd.off = offset
+	return offset, nil
+}
+
+func (fd *kmsgFD) PRead(ctx context.Context, dst usermem.IOSequence, _ int64, opts vfs.ReadOptions) (int64, error) {
+	return fd.Read(ctx, dst, opts)
 }
 
 func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
