@@ -91,16 +91,16 @@ type memoryReclaim struct {
 // reclaimMemory runs without treeMu across cache writeback. A global pressure
 // notification has no byte target, so any progress satisfies it. A high limit
 // has a target, and can still need a second pass after partial progress.
-func (root *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
-	root.fs.treeMu.RLock()
-	budget := memoryReclaim{groups: effectiveMemoryProtection(root, r.Charged), rootID: root.memoryID, reason: r.Reason}
-	root.fs.treeMu.RUnlock()
+func (c *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
+	c.fs.treeMu.RLock()
+	budget := memoryReclaim{groups: effectiveMemoryProtection(c, r.Charged), rootID: c.memoryID, reason: r.Reason}
+	c.fs.treeMu.RUnlock()
 	r.Evict(budget.allow, budget.debit)
 	if budget.lowSkipped && (r.Reason == pgalloc.ReclaimHigh || (r.Reason == pgalloc.ReclaimPressure && budget.reclaimed == 0)) {
 		budget.breakLow = true
 		r.Evict(budget.allow, budget.debit)
 	}
-	ctx := root.fs.kernel.SupervisorContext()
+	ctx := c.fs.kernel.SupervisorContext()
 	for _, p := range budget.groups {
 		if p.hitLow {
 			p.mem.recordMemoryEvent(ctx, memoryHitLow)
