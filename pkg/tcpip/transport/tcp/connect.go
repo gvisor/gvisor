@@ -1438,7 +1438,7 @@ func (e *Endpoint) keepaliveTimerExpired() tcpip.Error {
 		return &tcpip.ErrTimeout{}
 	}
 
-	if e.keepalive.unacked >= e.keepalive.count {
+	if e.keepalive.unacked >= e.keepalive.probeCount(e.protocol) {
 		e.keepalive.Unlock()
 		e.stack.Stats().TCP.EstablishedTimedout.Increment()
 		return &tcpip.ErrTimeout{}
@@ -1476,9 +1476,9 @@ func (e *Endpoint) resetKeepaliveTimer(receivedData bool) {
 		return
 	}
 	if e.keepalive.unacked > 0 {
-		e.keepalive.timer.enable(e.keepalive.interval)
+		e.keepalive.timer.enable(e.keepalive.probeInterval(e.protocol))
 	} else {
-		e.keepalive.timer.enable(e.keepalive.idle)
+		e.keepalive.timer.enable(e.keepalive.idleTime(e.protocol))
 	}
 }
 

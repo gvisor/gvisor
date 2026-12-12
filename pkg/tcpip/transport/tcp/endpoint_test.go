@@ -72,8 +72,12 @@ func TestKeepaliveDefaultsForNewEndpoints(t *testing.T) {
 			t.Errorf("count = (%d, %v), want %d", got, err, count)
 		}
 	}
-	check(first, initial.Interval, 7)
+	check(first, 8*time.Second, 7)
 	check(open(), 8*time.Second, initial.Count)
+	if err := first.SetSockOptInt(tcpip.KeepaliveCountOption, 0); err != nil {
+		t.Fatal(err)
+	}
+	check(first, 8*time.Second, 0)
 }
 
 func TestSendBufferStateSnapshot(t *testing.T) {

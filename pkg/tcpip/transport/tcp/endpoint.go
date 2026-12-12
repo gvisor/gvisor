@@ -538,10 +538,7 @@ type Endpoint struct {
 	// default, which accepted endpoints should query when they are created.
 	ccSetBySockOpt bool
 
-	// keepalive manages TCP keepalive state. When the connection is idle
-	// (no data sent or received) for keepaliveIdle, we start sending
-	// keepalives every keepalive.interval. If we send keepalive.count
-	// without hearing a response, the connection is closed.
+	// keepalive tracks socket overrides and outstanding probes.
 	keepalive keepalive
 
 	// userTimeout if non-zero specifies a user specified timeout for
@@ -862,6 +859,20 @@ func calculateTTL(route *stack.Route, ipv4TTL uint8, ipv6HopLimit int16) uint8 {
 	}
 }
 
+// keepaliveOverrides distinguishes unset options from explicit zero values
+// accepted by the netstack endpoint API.
+//
+// +stateify savable
+type keepaliveOverrides struct {
+	idle     time.Duration
+	interval time.Duration
+	count    int
+
+	idleSet     bool
+	intervalSet bool
+	countSet    bool
+}
+
 // keepalive is a synchronization wrapper used to appease stateify. See the
 // comment in endpoint, where it is used.
 //
@@ -870,11 +881,7 @@ type keepalive struct {
 	keepaliveMutex `state:"nosave"`
 
 	// +checklocks:keepaliveMutex
-	idle time.Duration
-	// +checklocks:keepaliveMutex
-	interval time.Duration
-	// +checklocks:keepaliveMutex
-	count int
+	overrides keepaliveOverrides
 	// +checklocks:keepaliveMutex
 	unacked int
 
@@ -883,10 +890,37 @@ type keepalive struct {
 	waker sleep.Waker `state:"nosave"`
 }
 
+// +checklocks:k.keepaliveMutex
+func (k *keepalive) idleTime(p *protocol) time.Duration {
+	if k.overrides.idleSet {
+		return k.overrides.idle
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.keepaliveDefaults.Idle
+}
+
+// +checklocks:k.keepaliveMutex
+func (k *keepalive) probeInterval(p *protocol) time.Duration {
+	if k.overrides.intervalSet {
+		return k.overrides.interval
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.keepaliveDefaults.Interval
+}
+
+// +checklocks:k.keepaliveMutex
+func (k *keepalive) probeCount(p *protocol) int {
+	if k.overrides.countSet {
+		return k.overrides.count
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.keepaliveDefaults.Count
+}
+
 func newEndpoint(s *stack.Stack, protocol *protocol, netProto tcpip.NetworkProtocolNumber, waiterQueue *waiter.Queue) *Endpoint {
-	protocol.mu.RLock()
-	defaults := protocol.keepaliveDefaults
-	protocol.mu.RUnlock()
 	e := &Endpoint{
 		stack:    s,
 		protocol: protocol,
@@ -899,13 +933,8 @@ func newEndpoint(s *stack.Stack, protocol *protocol, netProto tcpip.NetworkProto
 				SndMTU: math.MaxInt32,
 			},
 		},
-		waiterQueue: waiterQueue,
-		state:       atomicbitops.FromUint32(uint32(StateInitial)),
-		keepalive: keepalive{
-			idle:     defaults.Idle,
-			interval: defaults.Interval,
-			count:    defaults.Count,
-		},
+		waiterQueue:  waiterQueue,
+		state:        atomicbitops.FromUint32(uint32(StateInitial)),
 		ipv4TTL:      tcpip.UseDefaultIPv4TTL,
 		ipv6HopLimit: tcpip.UseDefaultIPv6HopLimit,
 		// txHash only determines which outgoing queue to use, so
@@ -1992,7 +2021,8 @@ func (e *Endpoint) SetSockOptInt(opt tcpip.SockOptInt, v int) tcpip.Error {
 	case tcpip.KeepaliveCountOption:
 		e.LockUser()
 		e.keepalive.Lock()
-		e.keepalive.count = v
+		e.keepalive.overrides.count = v
+		e.keepalive.overrides.countSet = true
 		e.keepalive.Unlock()
 		e.resetKeepaliveTimer(true /* receivedData */)
 		e.UnlockUser()
@@ -2092,7 +2122,8 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 	case *tcpip.KeepaliveIdleOption:
 		e.LockUser()
 		e.keepalive.Lock()
-		e.keepalive.idle = time.Duration(*v)
+		e.keepalive.overrides.idle = time.Duration(*v)
+		e.keepalive.overrides.idleSet = true
 		e.keepalive.Unlock()
 		e.resetKeepaliveTimer(true /* receivedData */)
 		e.UnlockUser()
@@ -2100,7 +2131,8 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 	case *tcpip.KeepaliveIntervalOption:
 		e.LockUser()
 		e.keepalive.Lock()
-		e.keepalive.interval = time.Duration(*v)
+		e.keepalive.overrides.interval = time.Duration(*v)
+		e.keepalive.overrides.intervalSet = true
 		e.keepalive.Unlock()
 		e.resetKeepaliveTimer(true /* receivedData */)
 		e.UnlockUser()
@@ -2207,7 +2239,7 @@ func (e *Endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 	switch opt {
 	case tcpip.KeepaliveCountOption:
 		e.keepalive.Lock()
-		v := e.keepalive.count
+		v := e.keepalive.probeCount(e.protocol)
 		e.keepalive.Unlock()
 		return v, nil
 
@@ -2327,12 +2359,12 @@ func (e *Endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 
 	case *tcpip.KeepaliveIdleOption:
 		e.keepalive.Lock()
-		*o = tcpip.KeepaliveIdleOption(e.keepalive.idle)
+		*o = tcpip.KeepaliveIdleOption(e.keepalive.idleTime(e.protocol))
 		e.keepalive.Unlock()
 
 	case *tcpip.KeepaliveIntervalOption:
 		e.keepalive.Lock()
-		*o = tcpip.KeepaliveIntervalOption(e.keepalive.interval)
+		*o = tcpip.KeepaliveIntervalOption(e.keepalive.probeInterval(e.protocol))
 		e.keepalive.Unlock()
 
 	case *tcpip.TCPUserTimeoutOption:

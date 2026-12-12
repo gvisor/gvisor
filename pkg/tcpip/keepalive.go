@@ -16,11 +16,9 @@ package tcpip
 
 import "time"
 
-// TCPKeepaliveDefaultsOption is used by SetTransportProtocolOption and
-// TransportProtocolOption to set or get the keepalive parameters that new TCP
-// endpoints of a stack start with. It models net.ipv4.tcp_keepalive_time,
-// tcp_keepalive_intvl, and tcp_keepalive_probes. A socket option on an
-// endpoint overrides these values for that endpoint.
+// TCPKeepaliveDefaultsOption holds a stack's current tcp_keepalive_time,
+// tcp_keepalive_intvl, and tcp_keepalive_probes defaults. Each applies to
+// existing and new TCP endpoints unless overridden by a socket option.
 //
 // +stateify savable
 type TCPKeepaliveDefaultsOption struct {

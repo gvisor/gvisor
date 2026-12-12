@@ -6760,6 +6760,51 @@ func TestEndpointSetCongestionControl(t *testing.T) {
 	}
 }
 
+func checkKeepaliveProbeAfter(t *testing.T, c *context.Context, clock *faketime.ManualClock, delay time.Duration) {
+	t.Helper()
+	clock.Advance(delay - time.Nanosecond)
+	if pkt := c.GetPacketNonBlocking(); pkt != nil {
+		pkt.Release()
+		t.Fatalf("unexpected packet before keepalive deadline of %v", delay)
+	}
+	clock.Advance(time.Nanosecond)
+	pkt := c.GetPacketNonBlocking()
+	if pkt == nil {
+		t.Fatalf("no keepalive probe after %v", delay)
+	}
+	defer pkt.Release()
+	checker.IPv4(t, pkt, checker.TCP(
+		checker.DstPort(context.TestPort),
+		checker.TCPAckNum(context.TestInitialSequenceNumber+1),
+		checker.TCPFlags(header.TCPFlagAck),
+	))
+}
+
+func TestKeepaliveUsesCurrentDefaults(t *testing.T) {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1)
+
+	setDefault := func(setting tcpip.TCPKeepaliveSetting, value int32) {
+		t.Helper()
+		opt := tcpip.TCPKeepaliveDefaultOption{Setting: setting, Value: value}
+		if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setDefault(tcpip.TCPKeepaliveIdle, 5)
+	c.EP.SocketOptions().SetKeepAlive(true)
+	setDefault(tcpip.TCPKeepaliveInterval, 3)
+	checkKeepaliveProbeAfter(t, c, clock, 5*time.Second)
+	checkKeepaliveProbeAfter(t, c, clock, 3*time.Second)
+	setDefault(tcpip.TCPKeepaliveProbes, 2)
+	clock.Advance(3 * time.Second)
+	if err := c.EP.LastError(); !cmp.Equal(&tcpip.ErrTimeout{}, err) {
+		t.Errorf("LastError after two unacknowledged probes = %v, want timeout", err)
+	}
+}
+
 func TestKeepalive(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
