@@ -350,6 +350,37 @@ func (d *Dentry) decRefLocked(ctx context.Context) {
 	}
 }
 
+// ScopedInode is an immutable directory entry that may refer to different
+// inodes in different namespaces. Its cache key must be stable, unique within
+// the directory and distinct from all filenames. Its visible name is unchanged.
+type ScopedInode interface {
+	Inode
+	DentryCacheKey() string
+}
+
+// scopedDirectory supplies a borrowed inode for namespace-dependent entries
+// and nil for ordinary names. The directory must keep the inode alive for the
+// duration of the lookup.
+type scopedDirectory interface {
+	ScopedChild(ctx context.Context, name string) ScopedInode
+}
+
+func (d *Dentry) childKey(ctx context.Context, name string) (string, ScopedInode) {
+	if dir, ok := d.inode.(scopedDirectory); ok {
+		if i := dir.ScopedChild(ctx, name); i != nil {
+			return i.DentryCacheKey(), i
+		}
+	}
+	return name, nil
+}
+
+func dentryKey(name string, inode Inode) string {
+	if i, ok := inode.(ScopedInode); ok {
+		return i.DentryCacheKey()
+	}
+	return name
+}
+
 // Invalidate invalidates the dentry and its children.
 func (d *Dentry) Invalidate(ctx context.Context) {
 	d.fs.mu.RLock()
@@ -360,12 +391,13 @@ func (d *Dentry) Invalidate(ctx context.Context) {
 		return
 	}
 	parent.dirMu.Lock()
-	child := parent.children[d.name]
+	key := dentryKey(d.name, d.inode)
+	child := parent.children[key]
 	if child != d {
 		parent.dirMu.Unlock()
 		return
 	}
-	delete(parent.children, d.name)
+	delete(parent.children, key)
 	parent.dirMu.Unlock()
 
 	d.fs.invalidateRemovedChildLocked(ctx, d.fs.vfsfs.VirtualFilesystem(), child)
@@ -378,12 +410,13 @@ func (d *Dentry) InvalidateChild(ctx context.Context, name string) {
 	defer d.fs.processDeferredDecRefs(ctx)
 	defer d.fs.mu.RUnlock()
 	d.dirMu.Lock()
-	child, ok := d.children[name]
+	key, _ := d.childKey(ctx, name)
+	child, ok := d.children[key]
 	if !ok {
 		d.dirMu.Unlock()
 		return
 	}
-	delete(d.children, name)
+	delete(d.children, key)
 	d.dirMu.Unlock()
 
 	d.fs.invalidateRemovedChildLocked(ctx, d.fs.vfsfs.VirtualFilesystem(), child)
@@ -499,7 +532,7 @@ func (d *Dentry) evictLocked(ctx context.Context) {
 			for _, rc := range rcs {
 				d.fs.deferDecRef(rc)
 			}
-			delete(parent.children, d.name) // +checklocksignore: d.fs.mu is held for writing per precondition.
+			delete(parent.children, dentryKey(d.name, d.inode)) // +checklocksignore: d.fs.mu is held for writing per precondition.
 			parent.dirMu.Unlock()
 		}
 		d.destroy(ctx)
@@ -678,7 +711,7 @@ func (d *Dentry) insertChildLocked(name string, child *Dentry) {
 	if d.children == nil {
 		d.children = make(map[string]*Dentry)
 	}
-	d.children[name] = child
+	d.children[dentryKey(name, child.inode)] = child
 }
 
 // Inode returns the dentry's inode.

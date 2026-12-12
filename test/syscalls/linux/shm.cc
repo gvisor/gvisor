@@ -12,30 +12,48 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/futex.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdio.h>
+#include <sys/file.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/shm.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
+#include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
+#include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/cleanup.h"
+#include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -127,6 +145,521 @@ PosixErrorOr<int> ShmgetRaw(key_t key, size_t size, int shmflg) {
 PosixErrorOr<ShmSegment> Shmget(key_t key, size_t size, int shmflg) {
   ASSIGN_OR_RETURN_ERRNO(int id, ShmgetRaw(key, size, shmflg));
   return ShmSegment(id);
+}
+
+constexpr char kShmRmidForced[] = "/proc/sys/kernel/shm_rmid_forced";
+
+class ShmRmidForcedTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!IsRunningOnGvisor()) {
+      SKIP_IF(geteuid() != 0 ||
+              !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+    }
+    original_ns_ = ASSERT_NO_ERRNO_AND_VALUE(
+        Open("/proc/self/ns/ipc", O_RDONLY));
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    entered_ = true;
+    const auto probe = Open(kShmRmidForced, O_WRONLY);
+    if (!IsRunningOnGvisor() && !probe.ok()) {
+      SKIP_IF(probe.error().errno_value() == EROFS);
+    }
+    ASSERT_NO_ERRNO(probe);
+    original_value_ = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kShmRmidForced));
+  }
+
+  void TearDown() override {
+    if (!original_value_.empty()) {
+      EXPECT_NO_ERRNO(SetContents(kShmRmidForced, original_value_));
+    }
+    if (entered_) {
+      EXPECT_THAT(setns(original_ns_.get(), CLONE_NEWIPC), SyscallSucceeds());
+    }
+  }
+
+ private:
+  FileDescriptor original_ns_;
+  bool entered_ = false;
+  std::string original_value_;
+};
+
+TEST_F(ShmRmidForcedTest, CreatorExitReclaimsUnattachedSegment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const TempPath keyfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const key_t key = ftok(keyfile.path().c_str(), 1);
+  ASSERT_NE(key, IPC_PRIVATE);
+  ASSERT_NE(key, -1);
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_CHECK_NO_ERRNO(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+}
+
+TEST_F(ShmRmidForcedTest, InvalidUnsharePreservesCreatorSegment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const key_t key = getpid();
+  constexpr uint64_t kInvalidFlags[] = {1ULL << 48, CLONE_CHILD_SETTID};
+  ASSERT_THAT(InForkedProcess([&] {
+                const int id = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+                for (uint64_t flag : kInvalidFlags) {
+                  TEST_CHECK_ERRNO(syscall(SYS_unshare, CLONE_NEWIPC | flag),
+                                   EINVAL);
+                  TEST_PCHECK(shmget(key, kPageSize, 0600) == id);
+                }
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+}
+
+TEST_F(ShmRmidForcedTest, RepeatedPidUnsharePreservesCreatorSegment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const key_t key = getpid();
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_PCHECK(unshare(CLONE_NEWPID) == 0);
+                const int id = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+                TEST_CHECK_ERRNO(unshare(CLONE_NEWPID | CLONE_NEWIPC), EINVAL);
+                TEST_PCHECK(shmget(key, kPageSize, 0600) == id);
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+}
+
+TEST_F(ShmRmidForcedTest, UnshareReclaimsSegmentBeforeCreatorExit) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const pid_t child = fork();
+  if (child == 0) {
+    TEST_PCHECK(shmget(getpid(), kPageSize, IPC_CREAT | IPC_EXCL | 0600) >= 0);
+    TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+    TEST_PCHECK(raise(SIGSTOP) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, WUNTRACED),
+              SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFSTOPPED(status)) << status;
+  EXPECT_EQ(WSTOPSIG(status), SIGSTOP);
+  EXPECT_THAT(ShmgetRaw(child, kPageSize, 0600), PosixErrorIs(ENOENT));
+  ASSERT_THAT(kill(child, SIGCONT), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+}
+
+TEST_F(ShmRmidForcedTest, EnablingSweepsOrphansButKeepsLiveCreators) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
+  const TempPath keyfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const key_t key = ftok(keyfile.path().c_str(), 1);
+  ASSERT_NE(key, IPC_PRIVATE);
+  ASSERT_NE(key, -1);
+  ASSERT_THAT(InForkedProcess([&] {
+                const int id = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+                const char* addr =
+                    TEST_CHECK_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+                TEST_CHECK_NO_ERRNO(Shmdt(addr));
+              }),
+              IsPosixErrorOkAndHolds(0));
+  const int orphan =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(key, kPageSize, 0600));
+  ShmSegment live =
+      ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, kPageSize, 0600));
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+  struct shmid_ds attr;
+  EXPECT_THAT(Shmctl(orphan, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+  EXPECT_NO_ERRNO(Shmctl(live.id(), IPC_STAT, &attr));
+}
+
+TEST_F(ShmRmidForcedTest, InvalidAttachAddressPreservesSegment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  void* const unaligned = reinterpret_cast<void*>(1);
+  EXPECT_THAT(Shmat(id, unaligned, SHM_REMAP), PosixErrorIs(EINVAL));
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 0);
+  EXPECT_THAT(Shmat(id, nullptr, SHM_REMAP), PosixErrorIs(EINVAL));
+  EXPECT_THAT(Shmat(id, unaligned, SHM_RND | SHM_REMAP), PosixErrorIs(EINVAL));
+  EXPECT_THAT(Shmat(id, unaligned, 0), PosixErrorIs(EINVAL));
+  const char* addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  ASSERT_NO_ERRNO(Shmdt(addr));
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
+TEST_F(ShmRmidForcedTest, MappingFailureReleasesAttachment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  void* const last_page = reinterpret_cast<void*>(-kPageSize);
+  EXPECT_THAT(Shmat(id, last_page, SHM_REMAP), PosixErrorIs(ENOMEM));
+  struct shmid_ds attr;
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
+TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const size_t size = 3 * kPageSize;
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, size, 0600));
+  char* addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  Cleanup detach_initial([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+  addr[0] = 'x';
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_CHECK_NO_ERRNO(Shmdt(addr));
+              }),
+              IsPosixErrorOkAndHolds(0));
+  char* copy =
+      static_cast<char*>(mremap(addr, 0, size, MREMAP_MAYMOVE));
+  ASSERT_NE(copy, MAP_FAILED) << errno;
+  Cleanup detach_copy([&] { EXPECT_NO_ERRNO(Shmdt(copy)); });
+  ASSERT_NO_ERRNO(Shmdt(addr));
+  detach_initial.Release();
+  EXPECT_EQ(copy[0], 'x');
+  void* const dest =
+      mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(dest, MAP_FAILED) << errno;
+  Cleanup unmap_dest([&] {
+    EXPECT_THAT(munmap(dest, size), SyscallSucceeds());
+  });
+  ASSERT_EQ(mremap(copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, dest),
+            dest)
+      << errno;
+  unmap_dest.Release();
+  copy = static_cast<char*>(dest);
+  EXPECT_EQ(copy[0], 'x');
+  ASSERT_THAT(mprotect(copy + kPageSize, kPageSize, PROT_READ),
+              SyscallSucceeds());
+  ASSERT_THAT(mprotect(copy + kPageSize, kPageSize, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+  ASSERT_THAT(munmap(copy + kPageSize, kPageSize), SyscallSucceeds());
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  ASSERT_NO_ERRNO(Shmdt(copy));
+  detach_copy.Release();
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
+TEST_F(ShmRmidForcedTest, LastDetachWithSharedFutexLookupOutstanding) {
+  DisableSave ds;
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const int id = ASSERT_NO_ERRNO_AND_VALUE(
+      ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  char* addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  const auto restore_handler =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const auto restore_mask = ASSERT_NO_ERRNO_AND_VALUE(
+      ScopedSignalMask(SIG_UNBLOCK, SIGUSR1));
+  std::atomic<pid_t> waiter_tid(0);
+  // A shared futex wait can pin the backing object without retaining the
+  // segment ID.
+  ScopedThread waiter([&] {
+    const struct timespec timeout = {10, 0};
+    waiter_tid.store(gettid());
+    EXPECT_THAT(syscall(SYS_futex, addr, FUTEX_WAIT, 0, &timeout),
+                SyscallFailsWithErrno(EINTR));
+  });
+  Cleanup interrupt_waiter([&] {
+    if (const pid_t tid = waiter_tid.load(); tid != 0) {
+      EXPECT_THAT(tgkill(getpid(), tid, SIGUSR1), SyscallSucceeds());
+    }
+  });
+  const absl::Time deadline = absl::Now() + absl::Seconds(5);
+  bool sleeping = false;
+  while (!sleeping && absl::Now() < deadline) {
+    if (const pid_t tid = waiter_tid.load(); tid != 0) {
+      const auto stat =
+          GetContents(absl::StrCat("/proc/self/task/", tid, "/stat"));
+      ASSERT_NO_ERRNO(stat);
+      const auto& contents = stat.ValueOrDie();
+      const size_t end = contents.rfind(')');
+      sleeping = end != std::string::npos && end + 2 < contents.size() &&
+                 contents[end + 2] == 'S';
+    }
+    sched_yield();
+  }
+  ASSERT_TRUE(sleeping);
+  ASSERT_NO_ERRNO(Shmdt(addr));
+  detach.Release();
+  struct shmid_ds attr;
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
+TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {
+  EXPECT_THAT(ListDir("/proc/sys/kernel", /*skipdots=*/true),
+              IsPosixErrorOkAndHolds(::testing::Contains("shm_rmid_forced")));
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
+  for (const char* invalid : {"-1\n", "2\n", "garbage\n", " \n"}) {
+    EXPECT_THAT(SetContents(kShmRmidForced, invalid), PosixErrorIs(EINVAL))
+        << invalid;
+  }
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDWR));
+  struct stat st;
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777, 0644);
+  EXPECT_THAT(pwrite(fd.get(), "1\n", 2, 1), SyscallSucceedsWithValue(2));
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
+  EXPECT_THAT(pwrite(fd.get(), "1\n", 2, 0), SyscallSucceedsWithValue(2));
+  char byte;
+  ASSERT_THAT(pread(fd.get(), &byte, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(byte, '1');
+  EXPECT_THAT(pread(fd.get(), &byte, 1, 1), SyscallSucceedsWithValue(0));
+}
+
+TEST_F(ShmRmidForcedTest, OpenAndWriteCheckCurrentEffectiveUID) {
+  if (!IsRunningOnGvisor()) {
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  }
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
+  const uid_t scratch_uid = absl::GetFlag(FLAGS_scratch_uid);
+  ScopedThread([&] {
+    ASSERT_THAT(syscall(SYS_setresuid, -1, scratch_uid, -1),
+                SyscallSucceeds());
+    EXPECT_THAT(Open(kShmRmidForced, O_WRONLY), PosixErrorIs(EACCES));
+    EXPECT_THAT(write(fd.get(), "1\n", 2), SyscallFailsWithErrno(EPERM));
+    EXPECT_NO_ERRNO(GetContents(kShmRmidForced));
+  }).Join();
+}
+
+TEST_F(ShmRmidForcedTest, OtherNamespaceLookupPreservesBindMount) {
+  // Never mount over the host's sysctl.
+  SKIP_IF(!IsRunningOnGvisor());
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  ASSERT_NO_ERRNO(SetContents(file.path(), "mounted\n"));
+  ASSERT_THAT(mount(file.path().c_str(), kShmRmidForced, nullptr, MS_BIND,
+                    nullptr),
+              SyscallSucceeds());
+  Cleanup unmount([] {
+    EXPECT_THAT(umount2(kShmRmidForced, MNT_DETACH), SyscallSucceeds());
+  });
+  ASSERT_THAT(GetContents(kShmRmidForced),
+              IsPosixErrorOkAndHolds("mounted\n"));
+  ASSERT_THAT(InForkedProcess([] {
+                TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+                const auto value = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                    GetContents(kShmRmidForced));
+                TEST_CHECK(value == "0\n");
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(GetContents(kShmRmidForced),
+              IsPosixErrorOkAndHolds("mounted\n"));
+}
+
+TEST_F(ShmRmidForcedTest, NamespaceChangeDoesNotMoveOpenFileOrCreator) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  const FileDescriptor path_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_PATH));
+  struct stat original;
+  ASSERT_THAT(fstat(path_fd.get(), &original), SyscallSucceeds());
+  const TempPath keyfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const key_t key = ftok(keyfile.path().c_str(), 1);
+  ASSERT_NE(key, IPC_PRIVATE);
+  ASSERT_NE(key, -1);
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_CHECK_NO_ERRNO(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+                TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+                const auto current = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                    GetContents(kShmRmidForced));
+                TEST_CHECK(current == "0\n");
+                struct stat actual;
+                TEST_PCHECK(stat(kShmRmidForced, &actual) == 0);
+                TEST_CHECK(actual.st_ino != original.st_ino);
+                TEST_PCHECK(fstat(path_fd.get(), &actual) == 0);
+                TEST_CHECK(actual.st_ino == original.st_ino);
+                for (int old_fd : {fd.get(), path_fd.get()}) {
+                  const auto reopened_value = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                      GetContents(absl::StrCat("/proc/self/fd/", old_fd)));
+                  TEST_CHECK(reopened_value == "1\n");
+                }
+                char val[2];
+                TEST_PCHECK(pread(fd.get(), val, sizeof(val), 0) == 2);
+                TEST_CHECK(val[0] == '1');
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+}
+
+TEST_F(ShmRmidForcedTest, InodeSurvivesOtherNamespaceLookups) {
+  const FileDescriptor original =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  struct stat before;
+  ASSERT_THAT(fstat(original.get(), &before), SyscallSucceeds());
+  ASSERT_THAT(flock(original.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+
+  ASSERT_THAT(InForkedProcess([] {
+                TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+                TEST_CHECK_NO_ERRNO(ListDir("/proc/sys/kernel", true));
+              }),
+              IsPosixErrorOkAndHolds(0));
+  DIR* dir = opendir("/proc/sys/kernel");
+  ASSERT_NE(dir, nullptr);
+  Cleanup close_dir([&] { EXPECT_THAT(closedir(dir), SyscallSucceeds()); });
+  ino_t listed = 0;
+  while (const auto* entry = readdir(dir)) {
+    if (strcmp(entry->d_name, "shm_rmid_forced") == 0) {
+      listed = entry->d_ino;
+      break;
+    }
+  }
+  EXPECT_EQ(listed, before.st_ino);
+
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_PCHECK(unshare(CLONE_NEWIPC) == 0);
+                struct stat other;
+                TEST_PCHECK(stat(kShmRmidForced, &other) == 0);
+                TEST_CHECK(other.st_ino != before.st_ino);
+              }),
+              IsPosixErrorOkAndHolds(0));
+  const FileDescriptor reopened =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  struct stat after;
+  ASSERT_THAT(fstat(reopened.get(), &after), SyscallSucceeds());
+  EXPECT_EQ(after.st_ino, before.st_ino);
+  EXPECT_THAT(flock(reopened.get(), LOCK_EX | LOCK_NB),
+              SyscallFailsWithErrno(EWOULDBLOCK));
+}
+
+void ExpectShmSysctlRemoved(int fd) {
+  const auto deadline = absl::Now() + absl::Seconds(5);
+  char buf[2];
+  ssize_t n;
+  // Linux can unregister the old namespace's sysctls asynchronously.
+  do {
+    n = pread(fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+      break;
+    }
+    sched_yield();
+  } while (absl::Now() < deadline);
+  ASSERT_EQ(n, -1) << "Exited IPC namespace still has a registered sysctl";
+  EXPECT_EQ(errno, ENOENT);
+}
+
+TEST_F(ShmRmidForcedTest, LastDetachReleasesIPCNamespace) {
+  const FileDescriptor fixture_ns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/ns/ipc", O_RDONLY));
+  ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+  Cleanup restore_ns([&] {
+    EXPECT_THAT(setns(fixture_ns.get(), CLONE_NEWIPC), SyscallSucceeds());
+  });
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  const int id = ASSERT_NO_ERRNO_AND_VALUE(
+      ShmgetRaw(IPC_PRIVATE, 2 * kPageSize, 0600));
+  char* addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+  ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+  char buf[2];
+  ASSERT_THAT(pread(fd.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(buf[0], '1');
+  ASSERT_THAT(munmap(addr + kPageSize, kPageSize), SyscallSucceeds());
+  ASSERT_THAT(pread(fd.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(buf[0], '1');
+  ASSERT_NO_ERRNO(Shmdt(addr));
+  detach.Release();
+  ExpectShmSysctlRemoved(fd.get());
+}
+
+TEST_F(ShmRmidForcedTest, OpenFilesDoNotKeepIPCNamespaceAlive) {
+  const FileDescriptor fixture_ns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/ns/ipc", O_RDONLY));
+  ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+  Cleanup restore_ns([&] {
+    EXPECT_THAT(setns(fixture_ns.get(), CLONE_NEWIPC), SyscallSucceeds());
+  });
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDWR));
+  const FileDescriptor path_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_PATH));
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  EXPECT_THAT(Shmat(id, reinterpret_cast<void*>(1), SHM_REMAP),
+              PosixErrorIs(EINVAL));
+  ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectShmSysctlRemoved(fd.get()));
+  EXPECT_THAT(pwrite(fd.get(), "1\n", 2, 0), SyscallFailsWithErrno(ENOENT));
+  struct stat st;
+  EXPECT_THAT(fstat(path_fd.get(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(Open(absl::StrCat("/proc/self/fd/", path_fd.get()), O_RDONLY),
+              PosixErrorIs(ENOENT));
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
+}
+
+TEST_F(ShmRmidForcedTest, FaultingReadvPreservesFilePosition) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  void* const inaccessible =
+      mmap(nullptr, kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(inaccessible, MAP_FAILED) << errno;
+  Cleanup unmap([&] {
+    EXPECT_THAT(munmap(inaccessible, kPageSize), SyscallSucceeds());
+  });
+  char first = 0;
+  const struct iovec iov[] = {{&first, 1}, {inaccessible, 1}};
+  EXPECT_THAT(readv(fd.get(), iov, 2), SyscallFailsWithErrno(EFAULT));
+  EXPECT_EQ(first, '1');
+  char value[2];
+  ASSERT_THAT(read(fd.get(), value, sizeof(value)),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(std::string(value, sizeof(value)), "1\n");
+}
+
+TEST_F(ShmRmidForcedTest, FaultingWriteDoesNotSweepOrChangeValue) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
+  const TempPath keyfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const key_t key = ftok(keyfile.path().c_str(), 1);
+  ASSERT_NE(key, IPC_PRIVATE);
+  ASSERT_NE(key, -1);
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_CHECK_NO_ERRNO(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+              }),
+              IsPosixErrorOkAndHolds(0));
+  const int orphan =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(key, kPageSize, 0600));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
+  char* buf = static_cast<char*>(
+      mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(buf, MAP_FAILED) << errno;
+  Cleanup unmap([&] {
+    EXPECT_THAT(munmap(buf, 2 * kPageSize), SyscallSucceeds());
+  });
+  std::memset(buf, ' ', kPageSize + 1);
+  buf[0] = '1';
+  ASSERT_THAT(mprotect(buf + kPageSize, kPageSize, PROT_NONE),
+              SyscallSucceeds());
+  EXPECT_THAT(pwrite(fd.get(), buf + kPageSize, 1, 1),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(pwrite(fd.get(), buf, kPageSize + 1, 0),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(orphan, IPC_STAT, &attr));
+  ASSERT_THAT(mprotect(buf + kPageSize, kPageSize, PROT_READ),
+              SyscallSucceeds());
+  EXPECT_THAT(pwrite(fd.get(), buf, kPageSize + 1, 0),
+              SyscallSucceedsWithValue(kPageSize + 1));
+  EXPECT_THAT(Shmctl(orphan, IPC_STAT, &attr), PosixErrorIs(EINVAL));
 }
 
 TEST(ShmTest, AttachDetach) {

@@ -21,10 +21,16 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/goid"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -116,6 +122,79 @@ func TestMatchesPathsDefaultRoot(t *testing.T) {
 	rid := checkpoint.ResourceID{Path: "/"}
 	if !matchesPaths(rid, pathsMap, true /* isTmpfs */) {
 		t.Errorf("matchesPaths(%+v, isTmpfs=true) = false, want true", rid)
+	}
+}
+
+func TestUnshareIPCQueueInitFailurePreservesSegment(t *testing.T) {
+	ctx := contexttest.RootContext(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	defer mf.Destroy()
+	fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	tk := NewTimekeeper()
+	tk.SetClocks(&mockClocks{}, NewVDSOParamPage(mf, fr))
+	defer tk.Destroy()
+	creds := auth.CredentialsFromContext(ctx)
+	ns := NewIPCNamespace(creds.UserNamespace)
+	k := &Kernel{mf: mf, timekeeper: tk, cgroupRegistry: sharedFakeRegistry, rootIPCNamespace: ns}
+	if err := k.VFS().Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer k.VFS().Release(ctx)
+	fs, err := nsfs.NewFilesystem(k.VFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.DecRef(ctx)
+	k.nsfsMount = k.VFS().NewDisconnectedMount(fs, nil, &vfs.MountOptions{Internal: true})
+	defer k.nsfsMount.DecRef(ctx)
+	ns.SetInode(nsfs.NewInode(ctx, k.nsfsMount, ns))
+	defer ns.DecRef(ctx)
+	if err := ns.InitPosixQueues(ctx, k.VFS(), creds); err != nil {
+		t.Fatal(err)
+	}
+	ns.IncRef()
+	task := &Task{k: k, ipcns: ns}
+	task.goid.Store(goid.Get())
+	task.creds.Store(creds)
+	defer func() { task.IPCNamespace().DecRef(ctx) }()
+
+	r := ns.ShmRegistry()
+	if err := r.SetRmidForced(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	const key = 42
+	seg, err := r.FindOrCreate(task, r, task, 1, key, 1, 0600, false, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := seg.ID()
+	seg.DecRef(ctx)
+
+	for {
+		if _, err := k.VFS().GetAnonBlockDevMinor(); err != nil {
+			if !linuxerr.Equals(linuxerr.EMFILE, err) {
+				t.Fatalf("GetAnonBlockDevMinor: %v", err)
+			}
+			break
+		}
+	}
+	if err := task.Unshare(linux.CLONE_NEWIPC); !linuxerr.Equals(linuxerr.EMFILE, err) {
+		t.Errorf("Unshare(CLONE_NEWIPC) = %v, want EMFILE", err)
+	}
+	if task.IPCNamespace() != ns {
+		t.Error("failed unshare changed the IPC namespace")
+	}
+	got, err := r.FindOrCreate(task, r, task, 1, key, 1, 0600, false, false, false)
+	if err != nil {
+		t.Fatalf("looking up original segment: %v", err)
+	}
+	defer got.DecRef(ctx)
+	if got.ID() != id {
+		t.Errorf("segment ID = %d, want %d", got.ID(), id)
 	}
 }
 
