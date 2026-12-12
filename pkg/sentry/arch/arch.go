@@ -297,12 +297,12 @@ type MmapLayout struct {
 	// MaxAddr is the highest mappable address.
 	MaxAddr hostarch.Addr
 
-	// BottomUpBase is the lowest address that may be returned for a
-	// MmapBottomUp mmap.
+	// BottomUpBase is the lower limit for bottom-up searches, including a
+	// retry after a failed top-down search.
 	BottomUpBase hostarch.Addr
 
-	// TopDownBase is the highest address that may be returned for a
-	// MmapTopDown mmap.
+	// TopDownBase is the upper limit for the initial top-down search
+	// within the default mapping window.
 	TopDownBase hostarch.Addr
 
 	// DefaultDirection is the direction for most non-fixed mmaps in this
