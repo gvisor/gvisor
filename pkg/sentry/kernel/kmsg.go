@@ -19,79 +19,10 @@ import (
 	"strings"
 	"time"
 
-	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
-	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
-
-// KernelLogReader tracks the descriptor lifetime and waiters of one open
-// /dev/kmsg or /proc/kmsg file. A blocked read keeps the file description
-// alive, so Release is too late to wake it.
-//
-// +stateify savable
-type KernelLogReader struct {
-	vfs.FileDescriptionDefaultImpl
-	Log *KernelLog
-
-	descriptors atomicbitops.Int64
-	mu          sync.Mutex `state:"nosave"`
-	entry       waiter.Entry
-	waiters     waiter.Queue
-}
-
-// NewReader returns a reader that is usable before its first FD installation.
-func (l *KernelLog) NewReader() KernelLogReader {
-	return KernelLogReader{Log: l, descriptors: atomicbitops.FromInt64(-1)}
-}
-
-func (r *KernelLogReader) descriptorInstalled() {
-	if !r.descriptors.CompareAndSwap(-1, 1) {
-		r.descriptors.Add(1)
-	}
-}
-
-func (r *KernelLogReader) descriptorRemoved() {
-	if r.descriptors.Add(-1) == 0 {
-		r.waiters.Notify(waiter.ReadableEvents | waiter.EventHUp)
-	}
-}
-
-// Closed reports whether the last descriptor has been removed.
-func (r *KernelLogReader) Closed() bool {
-	return r.descriptors.Load() == 0
-}
-
-// Epollable implements vfs.FileDescriptionImpl.Epollable.
-func (*KernelLogReader) Epollable() bool { return true }
-
-// EventRegister subscribes to log appends only while this file has waiters.
-func (r *KernelLogReader) EventRegister(e *waiter.Entry) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.waiters.IsEmpty() {
-		r.entry.Init(r, waiter.ReadableEvents | waiter.EventErr | waiter.EventPri)
-		r.Log.queue.EventRegister(&r.entry)
-	}
-	r.waiters.EventRegister(e)
-	return nil
-}
-
-// EventUnregister implements waiter.Waitable.EventUnregister.
-func (r *KernelLogReader) EventUnregister(e *waiter.Entry) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.waiters.EventUnregister(e)
-	if r.waiters.IsEmpty() {
-		r.Log.queue.EventUnregister(&r.entry)
-	}
-}
-
-// NotifyEvent forwards log appends to this file's waiters.
-func (r *KernelLogReader) NotifyEvent(mask waiter.EventMask) {
-	r.waiters.Notify(mask)
-}
 
 // KmsgRecordSize bounds an encoded /dev/kmsg record.
 const KmsgRecordSize = kernelLogFormattedMax
