@@ -86,6 +86,43 @@ func (m mappedIO) CopyOutFrom(ctx context.Context, _ hostarch.AddrRangeSeq, src 
 	return int64(n), err
 }
 
+func (m mappedIO) CopyInTo(ctx context.Context, _ hostarch.AddrRangeSeq, dst safemem.Writer, _ usermem.IOOpts) (int64, error) {
+	src, err := m.blocks(ctx, hostarch.Read)
+	if err != nil {
+		return 0, err
+	}
+	n, err := dst.WriteFromBlocks(src)
+	return int64(n), err
+}
+
+func TestColdSourceDoesNotAdmitBackingWrite(t *testing.T) {
+	ctx, fd := openCachedGofer(t, 1)
+	d := fd.Dentry().Impl().(*dentry)
+	probe := &admissionProbe{}
+	probe.acquire = func(minor uint32, op kernel.BackingIOOperation) error {
+		if minor != d.inode.devMinor {
+			t.Fatalf("unexpected device %d", minor)
+		}
+		if op == kernel.BackingWrite {
+			return linuxerr.EINTR
+		}
+		if probe.reads != 0 {
+			t.Fatal("faulted the source more than once")
+		}
+		return nil
+	}
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: probe})
+	page := uint64(hostarch.PageSize)
+	src := usermem.BytesIOSequence(make([]byte, page))
+	src.IO = mappedIO{IO: src.IO, d: d}
+	if n, err := fd.PWrite(ctx, src, int64(page), vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
+		t.Fatalf("write with only a read grant = (%d, %v), want (0, EINTR)", n, err)
+	}
+	if probe.reads != 1 || probe.readBytes != page || probe.writes != 0 {
+		t.Fatalf("backing transfers = %+v, want a single page read", probe.testIOAccountant)
+	}
+}
+
 func TestDirectReadStagesDirtyWritebackBeforeDestinationFault(t *testing.T) {
 	ctx, src := openCachedGofer(t, 1)
 	_, dst := openCachedGofer(t, 2)
