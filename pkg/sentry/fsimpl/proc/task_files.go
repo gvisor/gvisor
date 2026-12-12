@@ -567,7 +567,7 @@ type memFD struct {
 // Init initializes memFD.
 func (fd *memFD) Init(m *vfs.Mount, d *kernfs.Dentry, inode *memInode, flags uint32, creds *auth.Credentials) error {
 	fd.LockFD.Init(&inode.locks)
-	if err := fd.vfsfd.Init(fd, flags, creds, m, d.VFSDentry(), &vfs.FileDescriptionOptions{}); err != nil {
+	if err := fd.vfsfd.Init(fd, flags, creds, m, d.VFSDentry(), &vfs.FileDescriptionOptions{UnsignedOffset: true}); err != nil {
 		return err
 	}
 	fd.inode = inode

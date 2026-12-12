@@ -39,6 +39,7 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <syscall.h>
@@ -737,6 +738,18 @@ TEST(ProcPidMem, Read) {
   ASSERT_STREQ(input, output);
 }
 
+TEST(ProcPidMem, PositionedVectorsCrossSignedOffsetLimit) {
+  auto memfd = ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/mem", O_RDWR));
+  char byte = 0;
+  struct iovec iov = {&byte, 1};
+  EXPECT_THAT(preadv(memfd.get(), &iov, 1, INT64_MAX),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(preadv(memfd.get(), &iov, 1, INT64_MIN),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(pwritev(memfd.get(), &iov, 1, INT64_MIN),
+              SyscallFailsWithErrno(EINVAL));
+}
+
 TEST(ProcPidMem, PWrite) {
   auto memfd = ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/mem", O_RDWR));
   char input[] = "hello-world";
@@ -916,6 +929,7 @@ TEST(ProcPidMem, AfterExit) {
   // Open /proc/pid/mem fd
   std::string mempath = absl::StrCat("/proc/", child_pid, "/mem");
   auto memfd = ASSERT_NO_ERRNO_AND_VALUE(Open(mempath, O_RDONLY));
+  auto writer = ASSERT_NO_ERRNO_AND_VALUE(Open(mempath, O_WRONLY));
 
   // Expect that we can read
   char output[sizeof(expected)];
@@ -938,6 +952,11 @@ TEST(ProcPidMem, AfterExit) {
   // Expect that we can't read anymore
   EXPECT_THAT(pread(memfd.get(), &output, sizeof(output),
                     reinterpret_cast<off_t>(&expected)),
+              SyscallSucceedsWithValue(0));
+  struct iovec iov = {output, sizeof(output)};
+  EXPECT_THAT(preadv(memfd.get(), &iov, 1, INT64_MAX),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pwritev(writer.get(), &iov, 1, INT64_MAX),
               SyscallSucceedsWithValue(0));
 }
 
