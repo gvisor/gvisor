@@ -1310,7 +1310,7 @@ func (f *MemoryFile) FirstSharedRange(fr memmap.FileRange) (memmap.FileRange, bo
 const PSSShift = 12
 
 // SharedBytes returns the number of bytes in fr on which more than one
-// non-loader reference is held, and the sum over those pages of the page size
+// resident non-loader reference is held, and the sum over those pages of the page size
 // divided by the page's reference count, in units of 2^-PSSShift bytes.
 // Temporary references held by an in-progress AsyncPagesFileLoad are
 // discounted. As for HasUniqueRef, the result is racy unless the caller
@@ -1331,6 +1331,21 @@ func (f *MemoryFile) SharedBytes(fr memmap.FileRange) (shared, pss uint64) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	addResident := func(start, end, refs uint64) {
+		if f.swap.pages == 0 {
+			add(end-start, refs)
+			return
+		}
+		r := memmap.FileRange{Start: start, End: end}
+		f.memAcct.VisitFullRange(r, func(seg memAcctIterator) bool {
+			resident := refs
+			if slot := seg.ValuePtr().swap; slot != nil {
+				resident -= slot.refs
+			}
+			add(seg.Range().Intersect(r).Length(), resident)
+			return true
+		})
+	}
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unfree := &f.unfreeSmall
 		if chunk.huge {
@@ -1340,20 +1355,20 @@ func (f *MemoryFile) SharedBytes(fr memmap.FileRange) (shared, pss uint64) {
 			if refs := ufseg.ValuePtr().refs; refs > 1 {
 				segFR := ufseg.Range().Intersect(chunkFR)
 				if f.asyncLoadTempRefs.IsEmpty() {
-					add(segFR.Length(), refs)
+					addResident(segFR.Start, segFR.End, refs)
 				} else {
 					cur := segFR.Start
 					for tseg := f.asyncLoadTempRefs.LowerBoundSegment(cur); tseg.Ok() && tseg.Start() < segFR.End; tseg = tseg.NextSegment() {
 						if tseg.Start() > cur {
-							add(tseg.Start()-cur, refs)
+							addResident(cur, tseg.Start(), refs)
 							cur = tseg.Start()
 						}
 						tEnd := min(tseg.End(), segFR.End)
-						add(tEnd-cur, refs-1)
+						addResident(cur, tEnd, refs-1)
 						cur = tEnd
 					}
 					if cur < segFR.End {
-						add(segFR.End-cur, refs)
+						addResident(cur, segFR.End, refs)
 					}
 				}
 			}
