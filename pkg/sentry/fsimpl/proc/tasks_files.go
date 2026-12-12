@@ -321,14 +321,10 @@ func (*meminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 		memFree = 0
 	}
 	dirty, writeback := usage.DirtyMemoryAccounting.Copy()
-	// We use MemFree as MemAvailable because we don't swap.
-	// TODO(rahat): When reclaim is implemented the value of MemAvailable
-	// should change.
 	fmt.Fprintf(buf, "MemFree:        %8d kB\n", memFree/1024)
 	fmt.Fprintf(buf, "MemAvailable:   %8d kB\n", memFree/1024)
 	fmt.Fprintf(buf, "Buffers:               0 kB\n") // memory usage by block devices
 	fmt.Fprintf(buf, "Cached:         %8d kB\n", (file+snapshot.Tmpfs)/1024)
-	// Emulate a system with no swap, which disables inactivation of anon pages.
 	fmt.Fprintf(buf, "SwapCache:             0 kB\n")
 	fmt.Fprintf(buf, "Active:         %8d kB\n", (anon+activeFile)/1024)
 	fmt.Fprintf(buf, "Inactive:       %8d kB\n", inactiveFile/1024)
@@ -338,8 +334,9 @@ func (*meminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	fmt.Fprintf(buf, "Inactive(file): %8d kB\n", inactiveFile/1024)
 	fmt.Fprintf(buf, "Unevictable:           0 kB\n") // TODO(b/31823263)
 	fmt.Fprintf(buf, "Mlocked:               0 kB\n") // TODO(b/31823263)
-	fmt.Fprintf(buf, "SwapTotal:             0 kB\n")
-	fmt.Fprintf(buf, "SwapFree:              0 kB\n")
+	swapTotal, swapFree := mf.SwapSpace()
+	fmt.Fprintf(buf, "SwapTotal:      %8d kB\n", swapTotal/1024)
+	fmt.Fprintf(buf, "SwapFree:       %8d kB\n", swapFree/1024)
 	fmt.Fprintf(buf, "Dirty:          %8d kB\n", dirty/1024)
 	fmt.Fprintf(buf, "Writeback:      %8d kB\n", writeback/1024)
 	fmt.Fprintf(buf, "AnonPages:      %8d kB\n", anon/1024)

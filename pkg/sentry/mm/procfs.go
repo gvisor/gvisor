@@ -181,7 +181,7 @@ func (mm *MemoryManager) vmaSmapsEntryIntoLocked(ctx context.Context, vseg vmaIt
 	// writing like faults.
 	const smapsMaxPMAsPerLock = 256
 	smapsMaxCOWBytes := 1024 * uint64(hostarch.PageSize)
-	var rss, anon, shared, sharedPSS uint64
+	var rss, anon, shared, sharedPSS, swapped, swapPSS uint64
 	vsegAR := vseg.Range()
 	for addr := vsegAR.Start; addr < vsegAR.End; {
 		mm.activeMu.RLock()
@@ -196,8 +196,13 @@ func (mm *MemoryManager) vmaSmapsEntryIntoLocked(ctx context.Context, vseg vmaIt
 				}
 			}
 			size := uint64(psegAR.Length())
-			rss += size
-			if pma.private {
+			if pma.nonresident {
+				swapped += size
+				swapPSS += mm.mf.SwapPSS(pma.off)
+			} else {
+				rss += size
+			}
+			if pma.private && !pma.nonresident {
 				anon += size
 				// Only copy-on-write pmas share private pages with other pmas,
 				// so their reference counts are mapcounts; extra references on
@@ -246,9 +251,8 @@ func (mm *MemoryManager) vmaSmapsEntryIntoLocked(ctx context.Context, vseg vmaIt
 	fmt.Fprintf(b, "AnonHugePages:  %8d kB\n", 0)
 	fmt.Fprintf(b, "Shared_Hugetlb: %8d kB\n", 0)
 	fmt.Fprintf(b, "Private_Hugetlb: %7d kB\n", 0)
-	// Swap is not implemented.
-	fmt.Fprintf(b, "Swap:           %8d kB\n", 0)
-	fmt.Fprintf(b, "SwapPss:        %8d kB\n", 0)
+	fmt.Fprintf(b, "Swap:           %8d kB\n", swapped/1024)
+	fmt.Fprintf(b, "SwapPss:        %8d kB\n", (swapPSS>>pgalloc.PSSShift)/1024)
 	fmt.Fprintf(b, "KernelPageSize: %8d kB\n", hostarch.PageSize/1024)
 	fmt.Fprintf(b, "MMUPageSize:    %8d kB\n", hostarch.PageSize/1024)
 	var locked uint64

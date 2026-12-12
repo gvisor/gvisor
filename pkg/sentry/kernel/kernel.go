@@ -423,6 +423,9 @@ type Kernel struct {
 	// used by processes.
 	MaxFDLimit atomicbitops.Int32
 
+	// Swappiness sets the relative cost of guest swap for cgroup reclaim.
+	Swappiness atomicbitops.Int32
+
 	// devGofers maps containers (using its name) to its device gofer client.
 	//
 	// +checklocks:devGofersMu
@@ -662,6 +665,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 		args.MaxFDLimit = MaxFdLimit
 	}
 	k.MaxFDLimit.Store(args.MaxFDLimit)
+	k.Swappiness.Store(60)
 	k.extMu.Lock()
 	k.containerNames = make(map[string]string)
 	k.containerEnvs = make(map[string][]string)
@@ -2623,6 +2627,9 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 // +checklocksexclude:k.cgroupMountsMapMu
 // +checklocksexclude:k.devGofersMu
 func (k *Kernel) Release() {
+	if k.cgroupRegistry != nil && k.cgroupRegistry.v2fs != nil {
+		k.Cgroup2FS().Shutdown()
+	}
 	ctx := k.SupervisorContext()
 	k.releaseCgroupMounts(ctx)
 	k.hostMount.DecRef(ctx)

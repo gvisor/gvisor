@@ -33,6 +33,8 @@ message MemAcctRangeProto {
   uint32 kind = 3;
   uint32 mem_cg_id = 4;
   bool known_committed = 5;
+  bytes swap_data = 6;
+  uint64 swap_refs = 7;
 }
 
 message ChunkInfoProto {
@@ -54,4 +56,5 @@ message MemoryFileMetadataProto {
   repeated FileRangeProto unwaste_small = 6;
   repeated FileRangeProto unwaste_huge = 7;
   map<uint64, uint64> subreleased = 8;
+  uint64 swap_pages = 9;
 }

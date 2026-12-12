@@ -66,6 +66,7 @@ func (f *MemoryFile) ResourceID() checkpoint.ResourceID {
 func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 	pb := &pgallocpb.MemoryFileMetadataProto{
 		Version:     1,
+		SwapPages:   uint64(f.swap.pages),
 		Subreleased: make(map[uint64]uint64, len(f.subreleased)),
 	}
 	for k, v := range f.subreleased {
@@ -80,13 +81,19 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 	}
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		val := s.Value()
-		pb.MemAcct = append(pb.MemAcct, &pgallocpb.MemAcctRangeProto{
+		entry := &pgallocpb.MemAcctRangeProto{
 			Start:          s.Start(),
 			End:            s.End(),
 			Kind:           uint32(val.kind),
 			MemCgId:        val.memCgID,
 			KnownCommitted: val.knownCommitted,
-		})
+		}
+		if val.swap != nil {
+			pb.Version = 3
+			entry.SwapData = val.swap.data
+			entry.SwapRefs = val.swap.refs
+		}
+		pb.MemAcct = append(pb.MemAcct, entry)
 	}
 	for s := f.unfreeSmall.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		val := s.Value()
@@ -120,7 +127,7 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 }
 
 func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
-	if pb.Version != 1 {
+	if pb.Version < 1 || pb.Version > 3 {
 		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
 	}
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
@@ -135,14 +142,6 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	}
 	f.chunks.Store(&chunks)
 
-	f.memAcct.RemoveAll()
-	for _, s := range pb.MemAcct {
-		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfo{
-			kind:           usage.MemoryKind(s.Kind),
-			memCgID:        s.MemCgId,
-			knownCommitted: s.KnownCommitted,
-		})
-	}
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {
 		f.unfreeSmall.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs})
@@ -150,6 +149,56 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	f.unfreeHuge.RemoveAll()
 	for _, s := range pb.UnfreeHuge {
 		f.unfreeHuge.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs})
+	}
+	f.memAcct.RemoveAll()
+	var scratch []byte
+	for _, s := range pb.MemAcct {
+		fr := memmap.FileRange{Start: s.Start, End: s.End}
+		ma := memAcctInfo{
+			kind:           usage.MemoryKind(s.Kind),
+			memCgID:        s.MemCgId,
+			knownCommitted: s.KnownCommitted,
+		}
+		if s.SwapRefs != 0 && (pb.Version < 3 || len(s.SwapData) == 0) {
+			return fmt.Errorf("unexpected swap references for %v", fr)
+		}
+		if len(s.SwapData) != 0 {
+			if pb.Version < 2 || (pb.Version == 2 && ma.knownCommitted) || ma.kind != usage.Anonymous ||
+				!fr.WellFormed() || !hostarch.IsPageAligned(fr.Start) || fr.Length() != uint64(hostarch.PageSize) || fr.End > f.TotalSize() {
+				return fmt.Errorf("invalid swapped memory range %v", fr)
+			}
+			unfree := &f.unfreeSmall
+			if chunks[fr.Start/chunkSize].huge {
+				unfree = &f.unfreeHuge
+			}
+			uf := unfree.FindSegment(fr.Start)
+			if !uf.Ok() || uf.End() < fr.End {
+				return fmt.Errorf("missing backing for swapped range %v", fr)
+			}
+			refs := s.SwapRefs
+			if pb.Version == 2 {
+				refs = uf.ValuePtr().refs
+			}
+			if refs == 0 || refs > uf.ValuePtr().refs || (!ma.knownCommitted && refs != uf.ValuePtr().refs) {
+				return fmt.Errorf("invalid swap reference count %d for %v", refs, fr)
+			}
+			slot, err := f.swap.reserve(s.SwapData)
+			if err != nil {
+				return fmt.Errorf("cannot admit swapped range %v: %w", fr, err)
+			}
+			if scratch == nil {
+				scratch = make([]byte, hostarch.PageSize)
+			}
+			if err := f.swap.read(slot, scratch); err != nil {
+				return fmt.Errorf("invalid swap data at %v: %w", fr, err)
+			}
+			slot.refs = refs
+			ma.swap = slot
+		}
+		f.memAcct.InsertRange(fr, ma)
+	}
+	if uint64(f.swap.pages) != pb.SwapPages {
+		return fmt.Errorf("loaded %d swap slots, metadata specifies %d", f.swap.pages, pb.SwapPages)
 	}
 	f.unwasteSmall.RemoveAll()
 	for _, s := range pb.UnwasteSmall {
@@ -483,7 +532,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		switch {
 		case scanErr != nil:
 			// Keep resetting commitSeq above; the save fails below.
-		case wasCommitted && !opts.ExcludeCommittedZeroPages:
+		case ma.swap != nil && !wasCommitted:
+			alreadyUncommittedBytes += fr.Length()
+		case wasCommitted && (ma.swap != nil || !opts.ExcludeCommittedZeroPages):
 			alreadyCommittedBytes += fr.Length()
 			maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)
 		case wasCommitted:
@@ -1837,7 +1888,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 	var wakeups []*aplWaiter
 	var decRefs []aplFileRange
 
-	// DecRef can enter cancelWasteLoad and take mu. Drop these references
+	// DecRef can enter cancelUnusedLoad and take mu. Drop these references
 	// only after releasing both loader locks.
 	collectRefs := func(op *aplOp) {
 		if op.tempRef {
@@ -2177,9 +2228,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 }
 
 // Preconditions:
-// - All pages in fr must be becoming waste pages.
+// - No resident references to pages in fr may remain.
 // - fr must be page-aligned.
-func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
+func (amfl *asyncMemoryFileLoad) cancelUnusedLoad(fr memmap.FileRange) {
 	// Lockless fast path:
 	if fr.End <= amfl.minUnloaded.Load() {
 		return
@@ -2192,12 +2243,12 @@ func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
 		if ul.started {
 			// This shouldn't be possible since page references are held while
 			// reading (see MemoryFile.asyncPageLoadMain()).
-			panic(fmt.Sprintf("pages %v becoming waste during inflight read from async loading", ulseg.Range()))
+			panic(fmt.Sprintf("pages %v released during inflight read from async loading", ulseg.Range()))
 		}
 		if n := len(ul.waiters); n != 0 {
 			// This shouldn't be possible since the waiters should hold page
 			// references.
-			panic(fmt.Sprintf("pages %v becoming waste with %d async load waiters", ulseg.Range(), n))
+			panic(fmt.Sprintf("pages %v released with %d async load waiters", ulseg.Range(), n))
 		}
 	})
 }

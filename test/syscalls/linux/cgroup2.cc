@@ -49,6 +49,7 @@
 #include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
+#include "absl/strings/strip.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
@@ -118,6 +119,19 @@ namespace {
 
 using ::testing::Eq;
 using ::testing::HasSubstr;
+
+int64_t ReadStatValue(absl::string_view stats, absl::string_view key) {
+  for (absl::string_view line : absl::StrSplit(stats, '\n')) {
+    if (!absl::ConsumePrefix(&line, key) || !absl::ConsumePrefix(&line, " ")) {
+      continue;
+    }
+    int64_t value;
+    if (absl::SimpleAtoi(line, &value)) {
+      return value;
+    }
+  }
+  return -1;
+}
 
 // Mounting cgroup2 requires CAP_SYS_ADMIN in the user namespace that owns the
 // cgroup namespace, which is normally the initial user namespace.
@@ -2930,6 +2944,49 @@ TEST_F(Cgroup2Test, V1MountRejectedWhenControllerEnabledInV2) {
   EXPECT_THAT(m_->MountCgroupfs("pids"), PosixErrorIs(EBUSY));
 }
 
+TEST_F(Cgroup2Test, MemoryChargesSurviveControllerRetirement) {
+  DisableSave ds;
+  const std::string controllers =
+      ASSERT_NO_ERRNO_AND_VALUE(c().ReadControlFile("cgroup.controllers"));
+  SKIP_IF(!absl::StrContains(controllers, "memory"));
+  ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+memory"));
+  Cgroup parent = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("parent"));
+  ASSERT_NO_ERRNO(parent.WriteControlFile("cgroup.subtree_control", "+memory"));
+  Cgroup source = ASSERT_NO_ERRNO_AND_VALUE(parent.CreateChild("source"));
+  Cgroup target = ASSERT_NO_ERRNO_AND_VALUE(parent.CreateChild("target"));
+  auto restore = Cleanup([&] { EXPECT_NO_ERRNO(RestoreOriginalCgroup()); });
+  ASSERT_NO_ERRNO(source.Enter(getpid()));
+
+  constexpr size_t kSize = 16 * 1024 * 1024;
+  constexpr int64_t kFloor = kSize - 2 * 1024 * 1024;
+  void* pages = mmap(nullptr, kSize, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(pages, MAP_FAILED);
+  auto unmap = Cleanup([&] { munmap(pages, kSize); });
+  memset(pages, 1, kSize);
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  int64_t resident;
+  do {
+    resident = ASSERT_NO_ERRNO_AND_VALUE(
+        source.ReadIntegerControlFile("memory.current"));
+    if (resident >= kFloor) {
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(15));
+  } while (absl::Now() < deadline);
+  ASSERT_GE(resident, kFloor);
+
+  ASSERT_NO_ERRNO(target.Enter(getpid()));
+  ASSERT_NO_ERRNO(source.Delete());
+  EXPECT_GE(ASSERT_NO_ERRNO_AND_VALUE(
+                parent.ReadIntegerControlFile("memory.current")),
+            kFloor);
+  ASSERT_NO_ERRNO(parent.WriteControlFile("cgroup.subtree_control", "-memory"));
+  EXPECT_GE(ASSERT_NO_ERRNO_AND_VALUE(
+                parent.ReadIntegerControlFile("memory.current")),
+            kFloor);
+}
+
 TEST_F(Cgroup2Test, MemoryCurrent) {
   DisableSave ds;  // Avoid S/R memory overhead.
   ASSERT_NO_ERRNO(c().Enter(getpid()));
@@ -2966,26 +3023,33 @@ TEST_F(Cgroup2Test, MemoryCurrent) {
   }
   EXPECT_GE(usage_after, usage + kMemSize - kMemFloorSlack);
   EXPECT_LE(usage_after, usage + kMemSize + kMemCeilingSlack);
+  const std::string stat =
+      ASSERT_NO_ERRNO_AND_VALUE(c().ReadControlFile("memory.stat"));
+  EXPECT_GE(ReadStatValue(stat, "anon"),
+            static_cast<int64_t>(kMemSize - kMemFloorSlack));
 }
 
 TEST_F(Cgroup2Test, MemoryFilesNotOnRoot) {
-  // The memory controller's interface files are CFTYPE_NOT_ON_ROOT in Linux:
-  // they must not exist on the root cgroup of a cgroup2 hierarchy, only on
-  // non-root cgroups.
+  // The following memory controller files are CFTYPE_NOT_ON_ROOT in Linux.
   const std::string available =
       ASSERT_NO_ERRNO_AND_VALUE(root().ReadControlFile("cgroup.controllers"));
   SKIP_IF(!absl::StrContains(available, "memory"));
 
+  EXPECT_THAT(Exists(root().Relpath("memory.stat")),
+              IsPosixErrorOkAndHolds(true));
+
   // Absent on the root cgroup.
-  for (const char* name : {"memory.current", "memory.max", "memory.high",
-                           "memory.events", "memory.oom.group"}) {
+  for (const char* name :
+       {"memory.current", "memory.max", "memory.high", "memory.events",
+        "memory.events.local", "memory.oom.group"}) {
     EXPECT_THAT(Exists(root().Relpath(name)), IsPosixErrorOkAndHolds(false))
         << name << " should not exist on the root cgroup";
   }
 
   // Present on a non-root cgroup that has the memory controller.
-  for (const char* name : {"memory.current", "memory.max", "memory.high",
-                           "memory.events", "memory.oom.group"}) {
+  for (const char* name :
+       {"memory.current", "memory.max", "memory.high", "memory.events",
+        "memory.events.local", "memory.oom.group"}) {
     EXPECT_THAT(Exists(c().Relpath(name)), IsPosixErrorOkAndHolds(true))
         << name << " should exist on a non-root cgroup";
   }
@@ -3180,6 +3244,184 @@ TEST_F(Cgroup2Test, MemoryLimits) {
               PosixErrorIs(EINVAL));
   EXPECT_THAT(parent.WriteControlFile("memory.max", "abc100"),
               PosixErrorIs(EINVAL));
+}
+
+TEST_F(Cgroup2Test, MemorySwapControls) {
+  SKIP_IF(!IsRunningOnGvisor());
+  for (const char* name :
+       {"memory.swap.current", "memory.swap.peak", "memory.swap.max",
+        "memory.swap.high", "memory.swap.events"}) {
+    EXPECT_THAT(Exists(root().Relpath(name)), IsPosixErrorOkAndHolds(false));
+    EXPECT_THAT(Exists(c().Relpath(name)), IsPosixErrorOkAndHolds(true));
+  }
+  for (const char* name : {"memory.swap.high", "memory.swap.max"}) {
+    EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("max\n"));
+    ASSERT_NO_ERRNO(c().WriteControlFile(name, "1M"));
+    EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
+    EXPECT_THAT(c().WriteControlFile(name, "-1"), PosixErrorIs(EINVAL));
+    EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
+    ASSERT_NO_ERRNO(c().WriteControlFile(name, "max"));
+  }
+}
+
+TEST_F(Cgroup2Test, MemorySwapPreservesAnonymousPages) {
+  SKIP_IF(!IsRunningOnGvisor());
+  DisableSave ds;
+  ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+memory"));
+  Cgroup child = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("swap"));
+  auto restore = Cleanup([&] { EXPECT_NO_ERRNO(RestoreOriginalCgroup()); });
+  ASSERT_NO_ERRNO(child.Enter(getpid()));
+  constexpr size_t kBytes = 8 * 1024 * 1024;
+  const size_t page = getpagesize();
+  void* mapping = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  auto unmap = Cleanup([&] { munmap(mapping, kBytes); });
+  auto* data = static_cast<unsigned char*>(mapping);
+  for (size_t i = 0; i < kBytes; i += page) {
+    memset(data + i, 1 + (i / page) % 251, page);
+  }
+
+  ASSERT_NO_ERRNO(c().WriteControlFile("memory.swap.max", "0"));
+  ASSERT_NO_ERRNO(child.WriteControlFile("memory.high", "2M"));
+  const absl::Time refusal_deadline = absl::Now() + absl::Seconds(10);
+  std::string events;
+  do {
+    events = ASSERT_NO_ERRNO_AND_VALUE(c().ReadControlFile("memory.swap.events"));
+    if (ReadStatValue(events, "max") > 0) break;
+    absl::SleepFor(absl::Milliseconds(15));
+  } while (absl::Now() < refusal_deadline);
+  ASSERT_GT(ReadStatValue(events, "max"), 0);
+  EXPECT_GE(ReadStatValue(events, "fail"), ReadStatValue(events, "max"));
+  EXPECT_THAT(child.ReadIntegerControlFile("memory.swap.current"),
+              IsPosixErrorOkAndHolds(0));
+
+  ASSERT_NO_ERRNO(c().WriteControlFile("memory.swap.max", "4M"));
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  int64_t swapped;
+  do {
+    swapped = ASSERT_NO_ERRNO_AND_VALUE(
+        child.ReadIntegerControlFile("memory.swap.current"));
+    if (swapped >= 2 * 1024 * 1024) break;
+    absl::SleepFor(absl::Milliseconds(15));
+  } while (absl::Now() < deadline);
+  ASSERT_GE(swapped, 2 * 1024 * 1024);
+  ASSERT_NO_ERRNO(child.WriteControlFile("memory.high", "max"));
+  ASSERT_NO_ERRNO(c().WriteControlFile("memory.swap.max", "0"));
+  const int64_t peak = ASSERT_NO_ERRNO_AND_VALUE(
+      child.ReadIntegerControlFile("memory.swap.peak"));
+  EXPECT_GE(peak, swapped);
+  EXPECT_LE(peak, 4 * 1024 * 1024);
+
+  ASSERT_NO_ERRNO(child.WriteControlFile("memory.swap.high", "0"));
+  void* fresh = mmap(nullptr, page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(fresh, MAP_FAILED);
+  *static_cast<volatile char*>(fresh) = 1;
+  ASSERT_THAT(munmap(fresh, page), SyscallSucceeds());
+  ASSERT_NO_ERRNO(child.WriteControlFile("memory.swap.high", "max"));
+  events = ASSERT_NO_ERRNO_AND_VALUE(
+      child.ReadControlFile("memory.swap.events"));
+  EXPECT_GT(ReadStatValue(events, "high"), 0);
+
+  for (size_t i = 0; i < kBytes; ++i) {
+    if (data[i] != 1 + (i / page) % 251) {
+      FAIL() << "Wrong byte after page-in at offset " << i;
+    }
+  }
+  const int64_t remaining = ASSERT_NO_ERRNO_AND_VALUE(
+      child.ReadIntegerControlFile("memory.swap.current"));
+  EXPECT_LT(remaining, swapped);
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(child.Relpath("memory.swap.peak"), O_RDWR));
+  ASSERT_THAT(write(fd.get(), "reset", 5), SyscallSucceedsWithValue(5));
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  std::string after_reset;
+  ASSERT_NO_ERRNO(GetContentsFD(fd.get(), &after_reset));
+  EXPECT_EQ(after_reset, absl::StrCat(remaining, "\n"));
+  EXPECT_THAT(child.ReadIntegerControlFile("memory.swap.peak"),
+              IsPosixErrorOkAndHolds(peak));
+}
+
+TEST_F(Cgroup2Test, MemoryMaxKillsInCappedSubtree) {
+  DisableSave ds;
+  const std::string controllers =
+      ASSERT_NO_ERRNO_AND_VALUE(c().ReadControlFile("cgroup.controllers"));
+  SKIP_IF(!absl::StrContains(controllers, "memory"));
+  ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+memory"));
+  Cgroup limited = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("limited"));
+  Cgroup sibling = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("sibling"));
+  ASSERT_NO_ERRNO(limited.WriteControlFile("memory.max", "16777216"));
+  if (ASSERT_NO_ERRNO_AND_VALUE(Exists(limited.Relpath("memory.swap.max")))) {
+    ASSERT_NO_ERRNO(limited.WriteControlFile("memory.swap.max", "0"));
+  }
+
+  int start_pipe[2];
+  ASSERT_THAT(pipe2(start_pipe, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor start_read(start_pipe[0]);
+  FileDescriptor start_write(start_pipe[1]);
+  const int page_size = getpagesize();
+  const pid_t child = fork();
+  ASSERT_THAT(child, SyscallSucceeds());
+  if (child == 0) {
+    char byte;
+    if (read(start_read.get(), &byte, 1) != 1) _exit(1);
+    constexpr size_t kBytes = 64 * 1024 * 1024;
+    void* p = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) _exit(2);
+    auto* data = static_cast<volatile char*>(p);
+    for (size_t i = 0; i < kBytes; i += page_size) data[i] = 1;
+    for (;;) pause();
+  }
+
+  bool reaped = false;
+  auto reap = Cleanup([&] {
+    if (!reaped) {
+      kill(child, SIGKILL);
+      waitpid(child, nullptr, 0);
+    }
+  });
+  const int pidfd = syscall(SYS_pidfd_open, child, 0);
+  ASSERT_THAT(pidfd, SyscallSucceeds());
+  FileDescriptor child_fd(pidfd);
+  ASSERT_NO_ERRNO(limited.Enter(child));
+  ASSERT_THAT(write(start_write.get(), "x", 1), SyscallSucceedsWithValue(1));
+  struct pollfd pfd = {child_fd.get(), POLLIN, 0};
+  ASSERT_THAT(poll(&pfd, 1, 5000), SyscallSucceedsWithValue(1));
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  reaped = true;
+  ASSERT_TRUE(WIFSIGNALED(status));
+  EXPECT_EQ(WTERMSIG(status), SIGKILL);
+
+  // The OOM killer may publish its counters just after SIGKILL delivery, so
+  // poll memory.events.local until oom_kill is observed or the deadline
+  // expires.
+  std::string events;
+  const absl::Time deadline = absl::Now() + absl::Seconds(5);
+  while (true) {
+    events = ASSERT_NO_ERRNO_AND_VALUE(
+        limited.ReadControlFile("memory.events.local"));
+    if (ReadStatValue(events, "oom_kill") != 0 || absl::Now() >= deadline) {
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  EXPECT_GT(ReadStatValue(events, "max"), 0);
+  EXPECT_EQ(ReadStatValue(events, "oom_kill"), 1);
+  EXPECT_EQ(ReadStatValue(ASSERT_NO_ERRNO_AND_VALUE(
+                              c().ReadControlFile("memory.events.local")),
+                          "oom_kill"),
+            0);
+  EXPECT_EQ(ReadStatValue(
+                ASSERT_NO_ERRNO_AND_VALUE(c().ReadControlFile("memory.events")),
+                "oom_kill"),
+            1);
+  EXPECT_EQ(ReadStatValue(ASSERT_NO_ERRNO_AND_VALUE(
+                              sibling.ReadControlFile("memory.events")),
+                          "oom_kill"),
+            0);
 }
 
 TEST_F(Cgroup2Test, MemoryOOMGroup) {

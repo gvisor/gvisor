@@ -118,6 +118,19 @@ func (t *Task) MemoryManager() *mm.MemoryManager {
 	return t.image.MemoryManager
 }
 
+// OOMMemorySize returns the footprint in bytes used to score t for OOM
+// selection, or zero if t has no memory manager.
+//
+// +checklocksexclude:t.mu
+func (t *Task) OOMMemorySize() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if mm := t.MemoryManager(); mm != nil {
+		return mm.OOMMemorySize()
+	}
+	return 0
+}
+
 // SyscallTable returns t's syscall table.
 //
 // Preconditions: The caller must be running on the task goroutine, or t.mu

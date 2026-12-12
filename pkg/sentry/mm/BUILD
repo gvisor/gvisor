@@ -143,6 +143,7 @@ go_library(
         "shm.go",
         "special_mappable.go",
         "special_mappable_refs.go",
+        "swap.go",
         "syscalls.go",
         "vma.go",
         "vma_set.go",
@@ -156,6 +157,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/goid",
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/rand",
@@ -182,10 +184,14 @@ go_library(
 go_test(
     name = "mm_test",
     size = "small",
-    srcs = ["mm_test.go"],
+    srcs = [
+        "mm_test.go",
+        "swap_test.go",
+    ],
     embed = [":mm"],
     deps = [
         "//pkg/context",
+        "//pkg/cpuid",
         "//pkg/errors",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
