@@ -217,8 +217,7 @@ func (gb *groBucket) found(gd *GRO, groPkt *groPacket, flushGROPkt bool, pkt *st
 		if groPkt.pkt.GROSegmentSize == 0 {
 			groPkt.pkt.GROSegmentSize = uint16(groPkt.payloadSize())
 		}
-		pkt.Data().TrimFront(len(ipHdr) + int(dataOff))
-		groPkt.pkt.Data().Merge(pkt.Data())
+		groPkt.pkt.MergeGROPacket(pkt, len(ipHdr)+int(dataOff))
 		// Update the IP total length.
 		updateIPHdr(groPkt.ipHdr, tcpPayloadSize)
 		// Add flags from the packet to the GRO packet.
