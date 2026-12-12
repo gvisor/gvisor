@@ -69,7 +69,6 @@ const (
 
 	listDefaultSize = 8
 	listMinSize     = 4
-	listMaxSize     = 65536
 )
 
 // ID is the index of a set in the table of sets of a Registry (ip_set_id_t).
