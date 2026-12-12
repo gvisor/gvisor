@@ -124,6 +124,10 @@ func (fd *kmsgFD) PRead(ctx context.Context, dst usermem.IOSequence, _ int64, op
 }
 
 func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
+	return kernel.ReadKmsgSegments(ctx, dst, fd.read)
+}
+
+func (fd *kmsgFD) read(ctx context.Context, dst usermem.IOSequence) (int64, error) {
 	if fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0 && !fd.log.SyslogReadable() {
 		return 0, linuxerr.ErrWouldBlock
 	}

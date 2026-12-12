@@ -20,13 +20,38 @@ import (
 	"strings"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // KmsgRecordSize bounds an encoded /dev/kmsg record.
 const KmsgRecordSize = kernelLogFormattedMax
+
+func ReadKmsgSegments(ctx context.Context, dst usermem.IOSequence, read func(context.Context, usermem.IOSequence) (int64, error)) (int64, error) {
+	if dst.Addrs.NumRanges() <= 1 {
+		return read(ctx, dst)
+	}
+	var total int64
+	for dst.NumBytes() != 0 {
+		size := int64(dst.Addrs.Head().Length())
+		n, err := read(ctx, dst.TakeFirst64(size))
+		if err != nil && total != 0 && !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+			break
+		}
+		total += n
+		if err != nil || n != size {
+			return total, err
+		}
+		dst.Addrs = dst.Addrs.Tail()
+		for !dst.Addrs.IsEmpty() && dst.Addrs.Head().Length() == 0 {
+			dst.Addrs = dst.Addrs.Tail()
+		}
+	}
+	return total, nil
+}
 
 // DevkmsgMode is the write policy for /dev/kmsg.
 //
