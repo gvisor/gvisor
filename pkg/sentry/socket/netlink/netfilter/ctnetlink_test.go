@@ -205,6 +205,28 @@ func TestConntrackVersionZeroFlushIgnoresFamilyAndID(t *testing.T) {
 	}
 }
 
+func TestConntrackFlushMarkOutsideMask(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	v4 := addUDPFlow(t, ct, linux.AF_INET)
+	v6 := addUDPFlow(t, ct, linux.AF_INET6)
+	if !v6.SetMark(1, ^uint32(0)) {
+		t.Fatal("failed to mark the IPv6 flow")
+	}
+	msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
+	msg.PutAttr(ctaMark, nlmsg.PutU32(1))
+	msg.PutAttr(ctaMarkMask, nlmsg.PutU32(0))
+	if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
+		t.Fatalf("flush by mark: %v", err)
+	}
+	for _, flow := range []stack.ConntrackEntry{v4, v6} {
+		if _, ok := ct.Lookup(flow.Original); !ok {
+			t.Errorf("mark 1 with mask 0 deleted %v", flow.Original)
+		}
+	}
+}
+
 func TestConntrackVersionZeroFlushPreservesMarkFilter(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Destroy)
