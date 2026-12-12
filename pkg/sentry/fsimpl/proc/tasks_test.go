@@ -1149,6 +1149,41 @@ func TestShmLimitIgnoresFileSizeLimit(t *testing.T) {
 	}
 }
 
+func openShmall(t *testing.T, s *testutil.System, value uint64) *vfs.FileDescription {
+	t.Helper()
+	ns := kernel.IPCNamespaceFromContext(s.Ctx)
+	defer ns.DecRef(s.Ctx)
+	ns.ShmRegistry().MaxPages.Store(value)
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fd
+}
+
+func TestShmLimitReadFaultPreservesPosition(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openShmall(t, s, 123)
+	defer fd.DecRef(s.Ctx)
+
+	var buf [4]byte
+	dst := usermem.BytesIOSequence(buf[:1])
+	dst.Addrs = hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{
+		{End: 1},
+		{Start: 1, End: 4},
+	})
+	if n, err := fd.Read(s.Ctx, dst, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("read across invalid iovec = (%d, %v), want (0, EFAULT)", n, err)
+	}
+	if buf[0] != '1' {
+		t.Errorf("first iovec = %q, want 1", buf[:1])
+	}
+	if n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); err != nil || string(buf[:n]) != "123\n" {
+		t.Errorf("read after fault = (%q, %v), want (123\\n, nil)", buf[:n], err)
+	}
+}
+
 func TestShmLimitNumericOffsets(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

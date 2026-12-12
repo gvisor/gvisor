@@ -619,7 +619,10 @@ func (fd *shmLimitFD) PRead(ctx context.Context, dst usermem.IOSequence, offset 
 	var buf [21]byte
 	value := strconv.AppendUint(buf[:0], limit.Load(), 10)
 	n, err := dst.CopyOut(ctx, append(value, '\n'))
-	return int64(n), err
+	if err != nil {
+		return 0, err
+	}
+	return int64(n), nil
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.
