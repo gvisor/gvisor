@@ -429,6 +429,33 @@ TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
   EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
 }
 
+TEST_F(ShmRmidForcedTest, ChildCopyAndSplitUpdateAttachmentMetadata) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const size_t size = 2 * kPageSize;
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, size, 0600));
+  char* const addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+  for (bool copy : {true, false}) {
+    ASSERT_THAT(InForkedProcess([&] {
+                  const time_t start = time(nullptr);
+                  if (copy) {
+                    TEST_PCHECK(mremap(addr, 0, size, MREMAP_MAYMOVE) !=
+                                MAP_FAILED);
+                  } else {
+                    TEST_PCHECK(mprotect(addr, kPageSize, PROT_READ) == 0);
+                  }
+                  struct shmid_ds attr;
+                  TEST_CHECK_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+                  TEST_CHECK(attr.shm_lpid == getpid());
+                  TEST_CHECK(attr.shm_atime >= start);
+                  TEST_CHECK(attr.shm_nattch == 3);
+                }),
+                IsPosixErrorOkAndHolds(0))
+        << "copy=" << copy;
+  }
+}
+
 TEST_F(ShmRmidForcedTest, LastDetachWithSharedFutexLookupOutstanding) {
   DisableSave ds;
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));

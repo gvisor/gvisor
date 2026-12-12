@@ -659,18 +659,21 @@ func (s *Shm) takeDetachedNamespaceLocked() refs.RefCounter {
 //
 // +checklocksexclude:s.mu
 func (s *Shm) AddMapping(ctx context.Context, _ memmap.MappingSpace, _ hostarch.AddrRange, _ uint64, _ bool) error {
+	s.OpenMapping(ctx)
+	return nil
+}
+
+// +checklocksexclude:s.mu
+func (s *Shm) OpenMapping(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.attachments.Add(1)
-	s.attachTime = ktime.NowFromContext(ctx)
+	if clock := ktime.RealtimeClockFromContext(ctx); clock != nil {
+		s.attachTime = clock.Now()
+	}
 	if pid, ok := auth.ThreadGroupIDFromContext(ctx); ok {
 		s.lastAttachDetachPID = pid
-	} else {
-		// AddMapping is called during a syscall, so ctx should always be a task
-		// context.
-		log.Warningf("Adding mapping to %s but couldn't get the current pid; not updating the last attach pid", s.debugLocked())
 	}
-	return nil
 }
 
 // RemoveMapping implements memmap.Mappable.RemoveMapping.
@@ -712,13 +715,9 @@ func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, _ hostar
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.
-func (s *Shm) CopyMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange, hostarch.AddrRange, uint64, bool) error {
-	s.attachments.Add(1)
+func (s *Shm) CopyMapping(ctx context.Context, _ memmap.MappingSpace, _, _ hostarch.AddrRange, _ uint64, _ bool) error {
+	s.OpenMapping(ctx)
 	return nil
-}
-
-func (s *Shm) MappingSplit() {
-	s.attachments.Add(1)
 }
 
 func (s *Shm) MappingsMerged() {

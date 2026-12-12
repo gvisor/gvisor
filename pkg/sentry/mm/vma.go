@@ -455,10 +455,12 @@ func (mm *MemoryManager) removeVMAsLocked(ctx context.Context, ar hostarch.AddrR
 			panic(fmt.Sprintf("invalid ar: %v", ar))
 		}
 	}
-	// RemoveRangeWith invokes this callback synchronously, so this method's
-	// entry ownership contract covers its updates. checklocks does not
-	// propagate that contract into a passed callback.
-	vgap := mm.vmas.RemoveRangeWith(ar, func(vseg vmaIterator) {
+	vseg, vgap := mm.vmas.Find(ar.Start)
+	if !vseg.Ok() {
+		vseg = vgap.NextSegment()
+	}
+	for vseg.Ok() && vseg.Start() < ar.End {
+		vseg = mm.vmas.isolate(ctx, vseg, ar)
 		vmaAR := vseg.Range()
 		vma := vseg.ValuePtr()
 		if vma.mappable != nil {
@@ -467,14 +469,16 @@ func (mm *MemoryManager) removeVMAsLocked(ctx context.Context, ar hostarch.AddrR
 		if vma.id != nil {
 			droppedIDs = append(droppedIDs, vma.id)
 		}
-		mm.usageAS -= uint64(vmaAR.Length()) // +checklocksignore
+		mm.usageAS -= uint64(vmaAR.Length())
 		if vma.isPrivateDataLocked() {
-			mm.dataAS -= uint64(vmaAR.Length()) // +checklocksignore
+			mm.dataAS -= uint64(vmaAR.Length())
 		}
 		if vma.mlockMode != memmap.MLockNone {
-			mm.lockedAS -= uint64(vmaAR.Length()) // +checklocksignore
+			mm.lockedAS -= uint64(vmaAR.Length())
 		}
-	})
+		vgap = mm.vmas.Remove(vseg)
+		vseg = vgap.NextSegment()
+	}
 	return vgap, droppedIDs
 }
 
@@ -520,6 +524,18 @@ func (v *vma) canWriteMappableLocked() bool {
 // The vma type describes the missing owner link for checklocks.
 func (v *vma) isPrivateDataLocked() bool {
 	return v.realPerms.Write && v.private && !v.growsDown
+}
+
+func (s *vmaSet) isolate(ctx context.Context, seg vmaIterator, ar hostarch.AddrRange) vmaIterator {
+	if m, ok := seg.ValuePtr().mappable.(*shm.Shm); ok {
+		if seg.Start() < ar.Start {
+			m.OpenMapping(ctx)
+		}
+		if seg.End() > ar.End {
+			m.OpenMapping(ctx)
+		}
+	}
+	return s.Isolate(seg, ar)
 }
 
 func (s *vmaSet) insertNew(gap vmaGapIterator, ar hostarch.AddrRange, v vma) vmaIterator {
@@ -599,9 +615,6 @@ func (vmaSetFunctions) Split(ar hostarch.AddrRange, v vma, split hostarch.Addr) 
 	v2 := v
 	if v2.mappable != nil {
 		v2.off += uint64(split - ar.Start)
-		if s, ok := v2.mappable.(*shm.Shm); ok {
-			s.MappingSplit()
-		}
 	}
 	if v2.id != nil {
 		v2.id.IncRef()
