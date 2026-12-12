@@ -17,6 +17,7 @@ package kernel
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -31,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
+	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
@@ -307,6 +309,64 @@ func TestShmMProtectBoundaryShift(t *testing.T) {
 			}
 			if err := s.mm.DetachShm(ctx, addr); err != nil {
 				t.Fatalf("shmdt after boundary shift: %v", err)
+			}
+		})
+	}
+}
+
+// TestShmRemapAttachmentMetadata checks when copying or moving opens a new VMA.
+func TestShmRemapAttachmentMetadata(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	for _, test := range []struct {
+		name        string
+		oldSize     uint64
+		holeSize    uint64
+		wantNattach uint64
+		wantLpid    int32
+		wantAtime   linux.TimeT
+		wantDtime   linux.TimeT
+	}{
+		{"copy", 0, 2 * page, 2, 1, 2, 1},
+		{"move", page, 2 * page, 1, 1, 2, 2},
+		{"merged copy", 0, page, 2, 2, 1, 1},
+		{"merged move", page, page, 1, 1, 1, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newShmAttachmentTest(t, 2*page)
+			var clock ktime.SyntheticClock
+			clock.Add(time.Second)
+			ctx := context.WithValue(s.ctx, ktime.CtxRealtimeClock, &clock)
+			ctx = context.WithValue(ctx, auth.CtxThreadGroupID, int32(1))
+			src, err := s.attach(ctx, 0, shm.AttachOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst, err := s.mm.MRemap(ctx, src, 0, 2*page, mm.MRemapOpts{Move: mm.MRemapMayMove})
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
+			if err := s.mm.MUnmap(other, src+hostarch.Addr(page), page); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.mm.MUnmap(other, dst, test.holeSize); err != nil {
+				t.Fatal(err)
+			}
+
+			clock.Add(time.Second)
+			got, err := s.mm.MRemap(ctx, src, test.oldSize, page, mm.MRemapOpts{Move: mm.MRemapMustMove, NewAddr: dst})
+			if err != nil || got != dst {
+				t.Fatalf("MRemap = (%#x, %v), want (%#x, nil)", got, err, dst)
+			}
+			ds, err := s.seg.IPCStat(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds.ShmNattach != test.wantNattach || ds.ShmLpid != test.wantLpid {
+				t.Errorf("nattch = %d, lpid = %d, want %d, %d", ds.ShmNattach, ds.ShmLpid, test.wantNattach, test.wantLpid)
+			}
+			if ds.ShmAtime != test.wantAtime || ds.ShmDtime != test.wantDtime {
+				t.Errorf("atime = %d, dtime = %d, want %d, %d", ds.ShmAtime, ds.ShmDtime, test.wantAtime, test.wantDtime)
 			}
 		})
 	}

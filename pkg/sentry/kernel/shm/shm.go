@@ -751,13 +751,8 @@ func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, _ hostar
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.
-func (s *Shm) CopyMapping(ctx context.Context, _ memmap.MappingSpace, _, _ hostarch.AddrRange, _ uint64, _ bool) error {
-	s.OpenMapping(ctx)
+func (s *Shm) CopyMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange, hostarch.AddrRange, uint64, bool) error {
 	return nil
-}
-
-func (s *Shm) MappingsMerged() {
-	s.attachments.Add(-1)
 }
 
 // Translate implements memmap.Mappable.Translate.

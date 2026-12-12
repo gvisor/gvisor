@@ -145,7 +145,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		nameMut:        opts.NameMut,
 	}
 
-	vseg := mm.vmas.insertNew(vgap, ar, v)
+	vseg := mm.vmas.Insert(vgap, ar, v)
 	mm.usageAS += opts.Length
 	if v.isPrivateDataLocked() {
 		mm.dataAS += opts.Length
@@ -628,13 +628,17 @@ func (s *vmaSet) modify(ctx context.Context, seg vmaIterator, ar hostarch.AddrRa
 	return seg
 }
 
-func (s *vmaSet) insertNew(gap vmaGapIterator, ar hostarch.AddrRange, v vma) vmaIterator {
-	if _, ok := v.mappable.(*shm.Shm); !ok {
+func (s *vmaSet) insertNew(ctx context.Context, gap vmaGapIterator, ar hostarch.AddrRange, v vma) vmaIterator {
+	m, ok := v.mappable.(*shm.Shm)
+	if !ok {
 		return s.Insert(gap, ar, v)
 	}
 	v.shmNewRange = true
 	seg := s.Insert(gap, ar, v)
-	seg.ValuePtr().shmNewRange = false
+	if seg.ValuePtr().shmNewRange {
+		m.OpenMapping(ctx)
+		seg.ValuePtr().shmNewRange = false
+	}
 	return seg
 }
 
@@ -682,12 +686,11 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 		return vma{}, false
 	}
 
-	if s, ok := vma2.mappable.(*shm.Shm); ok {
+	if _, ok := vma2.mappable.(*shm.Shm); ok {
 		if !vma1.shmNewRange && !vma2.shmNewRange {
 			return vma{}, false
 		}
 		vma1.shmNewRange = false
-		s.MappingsMerged()
 	}
 
 	if vma2.id != nil {
