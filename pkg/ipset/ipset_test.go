@@ -377,6 +377,78 @@ func TestDumpExcludesReaddedExpiredKey(t *testing.T) {
 	}
 }
 
+func TestTimedForceaddBoundsExpiryWork(t *testing.T) {
+	for _, timeout := range []uint32{0, 1} {
+		t.Run(fmt.Sprintf("timeout=%d", timeout), func(t *testing.T) {
+			r, clock := newTestRegistry(t)
+			create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+				p.Given = GivenTimeout | GivenMaxElem | GivenCadtFlags | GivenInitVal | GivenHashSize
+				p.Timeout, p.MaxElem, p.CadtFlags = timeout, 256, CadtWithForceadd
+				p.HashSize, p.InitVal = 1024, 0
+			})
+			if got := uadt(r, "s", AdtAdd, netElem("192.0.2.0", 24), 0); got != 0 {
+				t.Fatalf("fill set = %d", got)
+			}
+			clock.now += 2 * time.Second
+			r.clock = func() time.Duration {
+				now := clock.read()
+				clock.now += 2 * time.Second
+				r.clock = clock.read
+				return now
+			}
+			replacement := hostElem("192.0.4.143")
+			replacement.Has |= HasTimeout
+			replacement.Timeout = 1
+			if got := uadt(r, "s", AdtAdd, replacement, 0); got != 0 {
+				t.Fatalf("add replacement = %d", got)
+			}
+			id, _, _ := r.Lookup("s")
+			s := r.setByID(id)
+			s.mu.Lock()
+			slots := len(s.store.entries)
+			s.mu.Unlock()
+			if slots != 256 {
+				t.Errorf("one insertion left %d slots, want 256 after reclaiming one slot", slots)
+			}
+			if got := uadt(r, "s", AdtTest, replacement, 0); got != 1 {
+				t.Errorf("replacement at installation = %d, want live", got)
+			}
+			clock.now += time.Second
+			if got := uadt(r, "s", AdtTest, replacement, 0); got != 0 {
+				t.Errorf("replacement after its timeout = %d, want expired", got)
+			}
+		})
+	}
+}
+
+func TestHashReclaimsEarliestUpdatedDeadline(t *testing.T) {
+	r, clock := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.MaxElem = GivenTimeout|GivenMaxElem, 3
+	})
+	add := func(ip string, timeout uint32) {
+		t.Helper()
+		e := hostElem(ip)
+		e.Has |= HasTimeout
+		e.Timeout = timeout
+		if got := uadt(r, "s", AdtAdd, e, FlagExist); got != 0 {
+			t.Fatalf("add %s timeout %d = %d", ip, timeout, got)
+		}
+	}
+	add("192.0.2.1", 1)
+	add("192.0.2.2", 5)
+	add("192.0.2.3", 10)
+	add("192.0.2.1", 0)
+	add("192.0.2.3", 2)
+	clock.now += 3 * time.Second
+	add("192.0.2.4", 4)
+	clock.now += 3 * time.Second
+	add("192.0.2.5", 0)
+	if got := listAll(t, r, "s"); len(got) != 3 || got[0].IP != ip4("192.0.2.1") || got[1].IP != ip4("192.0.2.4") || got[2].IP != ip4("192.0.2.5") {
+		t.Errorf("members after deadline changes and compaction = %v", got)
+	}
+}
+
 func TestMaxElemAndForceadd(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "small", "hash:ip", FamilyIPv4, func(p *CreateParams) {
