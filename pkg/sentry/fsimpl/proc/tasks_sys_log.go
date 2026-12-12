@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -47,7 +48,7 @@ type logSysctl struct {
 	setting logSetting
 }
 
-func logSysctlMaxSize() int64 {
+func checkLogSysctlRange(offset, count int64) error {
 	maxPageOrder := 10
 	switch hostarch.PageShift {
 	case 14:
@@ -55,7 +56,13 @@ func logSysctlMaxSize() int64 {
 	case 16:
 		maxPageOrder = 13
 	}
-	return int64(hostarch.PageSize) << maxPageOrder
+	if count >= int64(hostarch.PageSize)<<maxPageOrder {
+		return linuxerr.ENOMEM
+	}
+	if count != 0 && (offset < 0 || offset > math.MaxInt64-count) {
+		return linuxerr.EINVAL
+	}
+	return nil
 }
 
 func (*logSysctl) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
@@ -92,14 +99,11 @@ func (fd *logSysctlFD) Read(ctx context.Context, dst usermem.IOSequence, opts vf
 }
 
 func (fd *logSysctlFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
-	if dst.NumBytes() >= logSysctlMaxSize() {
-		return 0, linuxerr.ENOMEM
+	if err := checkLogSysctlRange(offset, dst.NumBytes()); err != nil {
+		return 0, err
 	}
 	if dst.NumBytes() == 0 {
 		return 0, nil
-	}
-	if offset < 0 {
-		return 0, linuxerr.EINVAL
 	}
 	if offset != 0 && fd.src.setting != logPrintkDevkmsg {
 		return 0, io.EOF
@@ -156,8 +160,8 @@ func (fd *logSysctlFD) write(ctx context.Context, src usermem.IOSequence, offset
 	if creds.EffectiveKUID != auth.RootKUID {
 		return 0, linuxerr.EPERM
 	}
-	if src.NumBytes() >= logSysctlMaxSize() {
-		return 0, linuxerr.ENOMEM
+	if err := checkLogSysctlRange(*offset, src.NumBytes()); err != nil {
+		return 0, err
 	}
 	data := make([]byte, min(src.NumBytes(), int64(hostarch.PageSize)-1))
 	if _, err := src.CopyIn(ctx, data); err != nil {
