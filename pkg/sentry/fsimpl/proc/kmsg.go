@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -113,11 +114,14 @@ func (fd *kmsgFD) PRead(ctx context.Context, dst usermem.IOSequence, _ int64, op
 }
 
 func (fd *kmsgFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
+	if fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0 && !fd.log.SyslogReadable() {
+		return 0, linuxerr.ErrWouldBlock
+	}
+	if _, guest := dst.IO.(*mm.MemoryManager); guest && !dst.Addrs.IsEmpty() && dst.Addrs.Head().Start == 0 {
+		return 0, linuxerr.EINVAL
+	}
 	size := int(dst.NumBytes())
 	if size == 0 {
-		if fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0 && !fd.log.SyslogReadable() {
-			return 0, linuxerr.ErrWouldBlock
-		}
 		return 0, nil
 	}
 	n, err := fd.log.ReadSyslog(size, func(record []byte) error {
