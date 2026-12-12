@@ -32,6 +32,15 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+func linkDumpTestSocket(t *testing.T, stack inet.Stack) (*netlink.Socket, int64) {
+	t.Helper()
+	s, capacity, err := netlink.NewTestSocket(context.Background(), &route.Protocol{}, inet.NewRootNamespace(stack, nil, nil))
+	if err != nil {
+		t.Fatalf("netlink test socket: %v", err)
+	}
+	return s, capacity
+}
+
 func linkDumpRequest(seq uint32) []byte {
 	m := nlmsg.NewMessage(linux.NetlinkMessageHeader{
 		Type:  linux.RTM_GETLINK,
@@ -45,7 +54,7 @@ func linkDumpRequest(seq uint32) []byte {
 func TestLinkDumpLargerThanReceiveQueue(t *testing.T) {
 	ctx := context.Background()
 	stack := inet.NewTestStack()
-	s, capacity := netlink.NewDumpTestSocket(t, &route.Protocol{}, stack)
+	s, capacity := linkDumpTestSocket(t, stack)
 	const seq = 41
 	links := int32(capacity/200) + 1
 	for i := int32(1); i <= links; i++ {
@@ -95,7 +104,7 @@ func TestLinkDumpBusyIncludesRequestBeforeSplitDone(t *testing.T) {
 	ctx := context.Background()
 	stack := inet.NewTestStack()
 	stack.InterfacesMap[1] = inet.Interface{Name: "lo", Stats: &inet.LinkStats{}}
-	s, _ := netlink.NewDumpTestSocket(t, &route.Protocol{}, stack)
+	s, _ := linkDumpTestSocket(t, stack)
 	second := linkDumpRequest(42)
 	if err := s.ProcessMessages(ctx, append(linkDumpRequest(41), second...)); err != nil {
 		t.Fatalf("RTM_GETLINK: %v", err)
