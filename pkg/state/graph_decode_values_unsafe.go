@@ -243,6 +243,22 @@ func (ds *graphDecodeState) ptrRef(ti *typeInfo, v uint64) unsafe.Pointer {
 		}
 		return t
 	}
+	if ds.printArrays != nil && ds.objs[obj].kind == objKindArray {
+		ref := ds.printArrayTarget(v, elem, 1)
+		if t == nil {
+			if elem.pod && elem.size > uintptr(len(ds.in.b)) {
+				Failf("truncated array target %v", elem.typ)
+			}
+			if elem.size == 0 {
+				t = unsafe.Pointer(new(uint64))
+			} else {
+				t = reflect.New(elem.typ).UnsafePointer()
+			}
+			ds.targets[v-1] = t
+			ds.printArrays.refs[t] = ref
+		}
+		return t
+	}
 	if t == nil {
 		Failf("pointer %v to map", ti.typ)
 	}
@@ -256,7 +272,7 @@ func (ds *graphDecodeState) ptrRef(ti *typeInfo, v uint64) unsafe.Pointer {
 	}
 	ds.lastRef, ds.refs = obj, ds.refs+1
 	if o.inexact {
-		ds.noteRef(obj, t, elem)
+		ds.noteRef(obj, uintptr(t)-uintptr(o.base), elem)
 	}
 	return t
 }
@@ -363,10 +379,18 @@ func (ds *graphDecodeState) decodeSlice(ti *typeInfo, h *sliceHeader) {
 		*h = sliceHeader{data: zeroSizedPtr(), len: int(length), cap: 0}
 		return
 	}
-	if capacity > 1<<40 {
+	if ds.printArrays == nil && capacity > 1<<40 {
 		Failf("invalid slice capacity %d", capacity)
 	}
-	t, obj := ds.target(d.uvarint() + 1)
+	target := d.uvarint() + 1
+	t, obj := ds.target(target)
+	if ds.printArrays != nil && obj >= 0 && ds.objs[obj].kind == objKindArray {
+		ref := ds.printArrayTarget(target, ti.elem, uintptr(capacity))
+		ref.length, ref.capacity = int(length), int(capacity)
+		*h = sliceHeader{data: unsafe.Pointer(new(uint64))}
+		ds.printArrays.refs[h.data] = ref
+		return
+	}
 	if obj < 0 || t == nil {
 		Failf("invalid slice target")
 	}
@@ -381,7 +405,7 @@ func (ds *graphDecodeState) decodeSlice(ti *typeInfo, h *sliceHeader) {
 	*h = sliceHeader{data: t, len: int(length), cap: int(capacity)}
 	ds.lastRef, ds.refs = obj, ds.refs+1
 	if o.inexact {
-		ds.noteRef(obj, t, ti.elem)
+		ds.noteRef(obj, uintptr(t)-uintptr(o.base), ti.elem)
 	}
 }
 
