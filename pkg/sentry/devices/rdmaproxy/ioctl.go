@@ -139,6 +139,11 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 	// Translate each attribute strictly by its schema-declared type.
 	for i := range attrs {
 		a := &attrs[i]
+		if findAttr(attrs[:i], a.AttrID) != nil {
+			log.Warningf("rdmaproxy: duplicate attr id=%#x on object=%d method=%d", a.AttrID, hdr.ObjectID, hdr.MethodID)
+			return 0, linuxerr.EINVAL
+		}
+		
 		typ, ok := schema.Attrs[a.AttrID]
 		if !ok || typ == AttrUnsupported {
 			log.Warningf("rdmaproxy: unsupported attr id=%#x on object=%d method=%d", a.AttrID, hdr.ObjectID, hdr.MethodID)
