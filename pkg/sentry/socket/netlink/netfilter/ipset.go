@@ -433,6 +433,7 @@ func processIPSet(ctx context.Context, s *netlink.Socket, st *stack.Stack, msg *
 type ipsetRequest struct {
 	reg       *ipset.Registry
 	startDump func(netlink.Dumper) *syserr.Error
+	yield     func()
 	msg       *nlmsg.Message
 	ms        *nlmsg.MessageSet
 	hdr       linux.NetlinkMessageHeader
@@ -463,39 +464,7 @@ func serveIPSet(reg *ipset.Registry, startDump func(netlink.Dumper) *syserr.Erro
 		return r.fail(errno)
 	}
 	r.attrs = attrs
-	var code int
-	switch cmd {
-	case ipsetCmdProtocol:
-		code = r.protocol()
-	case ipsetCmdCreate:
-		code = r.create()
-	case ipsetCmdDestroy:
-		code = r.destroy()
-	case ipsetCmdFlush:
-		code = r.flush()
-	case ipsetCmdRename:
-		code = r.rename()
-	case ipsetCmdSwap:
-		code = r.swap()
-	case ipsetCmdList, ipsetCmdSave:
-		code = r.list()
-	case ipsetCmdAdd:
-		code = r.adt(ipset.AdtAdd)
-	case ipsetCmdDel:
-		code = r.adt(ipset.AdtDel)
-	case ipsetCmdTest:
-		code = r.test()
-	case ipsetCmdHeader:
-		code = r.header()
-	case ipsetCmdType:
-		code = r.typeInfo()
-	case ipsetCmdGetByName:
-		code = r.getByName()
-	case ipsetCmdGetByIndex:
-		code = r.getByIndex()
-	default:
-		code = -errnoNotSupported
-	}
+	code := reg.RunCommand(r.execute)
 	if code == codeAnswered {
 		return nil
 	}
@@ -503,6 +472,42 @@ func serveIPSet(reg *ipset.Registry, startDump func(netlink.Dumper) *syserr.Erro
 		return r.fail(-code)
 	}
 	return nil
+}
+
+func (r *ipsetRequest) execute(yield func()) int {
+	r.yield = yield
+	switch r.hdr.NetFilterMsgType() {
+	case ipsetCmdProtocol:
+		return r.protocol()
+	case ipsetCmdCreate:
+		return r.create()
+	case ipsetCmdDestroy:
+		return r.destroy()
+	case ipsetCmdFlush:
+		return r.flush()
+	case ipsetCmdRename:
+		return r.rename()
+	case ipsetCmdSwap:
+		return r.swap()
+	case ipsetCmdList, ipsetCmdSave:
+		return r.list()
+	case ipsetCmdAdd:
+		return r.adt(ipset.AdtAdd)
+	case ipsetCmdDel:
+		return r.adt(ipset.AdtDel)
+	case ipsetCmdTest:
+		return r.test()
+	case ipsetCmdHeader:
+		return r.header()
+	case ipsetCmdType:
+		return r.typeInfo()
+	case ipsetCmdGetByName:
+		return r.getByName()
+	case ipsetCmdGetByIndex:
+		return r.getByIndex()
+	default:
+		return -errnoNotSupported
+	}
 }
 
 // codeAnswered is the result of a command that already wrote its error
@@ -955,7 +960,7 @@ func (r *ipsetRequest) applyOne(op *ipset.UserOperation, data ipsetAttr) int {
 	lineno := attrs[ipsetAttrLineno].value
 	e, code := decodeElement(op.Family(), attrs)
 	if code == 0 {
-		code = op.Apply(&e)
+		code = op.Apply(&e, r.yield)
 	}
 	if code >= 0 || (code == -ipset.ErrExist && r.existFlag() != 0) {
 		return 0
@@ -989,7 +994,7 @@ func (r *ipsetRequest) test() int {
 		delete(attrs, ipsetAttrIPTo)
 	}
 	e, code := decodeElement(op.Family(), attrs)
-	if code == 0 && op.Apply(&e) > 0 {
+	if code == 0 && op.Apply(&e, r.yield) > 0 {
 		return 0
 	}
 	return -ipset.ErrExist
