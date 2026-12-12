@@ -184,18 +184,18 @@ func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOption
 	return nil
 }
 
-func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bool {
-	root.fs.memoryEnforcer.scanMu.Lock()
-	defer root.fs.memoryEnforcer.scanMu.Unlock()
-	near, err := root.scanMemoryLimits(ctx, limited, nil)
+func (c *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bool {
+	c.fs.memoryEnforcer.scanMu.Lock()
+	defer c.fs.memoryEnforcer.scanMu.Unlock()
+	near, err := c.scanMemoryLimits(ctx, limited, nil)
 	if err != nil {
 		log.Debugf("cgroup2: scanning memory limits: %v", err)
 	}
 	return near
 }
 
-func (root *cgroup) scanMemoryLimits(ctx context.Context, limited []*memory, maxTarget *memory) (bool, error) {
-	fs := root.fs
+func (c *cgroup) scanMemoryLimits(ctx context.Context, limited []*memory, maxTarget *memory) (bool, error) {
+	fs := c.fs
 	mf := fs.kernel.MemoryFile()
 	for {
 		scan := memoryLimitScan{charged: make(map[uint32]pgalloc.CgroupMemoryStats), maxTarget: maxTarget}
@@ -216,7 +216,7 @@ func (root *cgroup) scanMemoryLimits(ctx context.Context, limited []*memory, max
 			}
 			continue
 		}
-		pressure := scan.checkMemorySubtree(ctx, root) // +checklocksforce: root.fs is fs.
+		pressure := scan.checkMemorySubtree(ctx, c)
 		fs.treeMu.RUnlock()
 		if len(scan.overMax) == 0 {
 			return pressure.nearLimit || pressure.reclaim, nil
@@ -232,7 +232,7 @@ func (root *cgroup) scanMemoryLimits(ctx context.Context, limited []*memory, max
 		stale := generation != fs.memoryGeneration
 		if !stale {
 			scan.afterReclaim = true
-			scan.checkMemorySubtree(ctx, root) // +checklocksforce: root.fs is fs.
+			scan.checkMemorySubtree(ctx, c)
 		}
 		fs.treeMu.RUnlock()
 		if !stale || maxTarget == nil {
