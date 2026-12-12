@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -502,6 +503,7 @@ func (t *Task) ptraceTrapLocked(code int32) {
 		Signo: int32(linux.SIGTRAP),
 		Code:  code,
 	}
+	t.ptraceFault = arch.FaultInfo{}
 	t.ptraceSiginfo.SetPID(int32(t.tg.pidns.tids[t]))
 	t.ptraceSiginfo.SetUID(int32(t.Credentials().RealKUID.In(t.UserNamespace()).OrOverflow()))
 	if t.beginPtraceStopLocked() {
@@ -847,14 +849,16 @@ func (t *Task) forgetTracerLocked() {
 }
 
 // ptraceSignalLocked is called after signal dequeueing to check if t should
-// enter ptrace signal-delivery-stop.
+// enter ptrace signal-delivery-stop. fault is the fault bound to info's queued
+// signal, if any; it is saved alongside ptraceSiginfo so the stop does not
+// drop the signal's fault description.
 //
 // Preconditions:
 //   - The signal mutex must be locked.
 //   - The caller must be running on the task goroutine.
 //
 // +checklocks:t.tg.signalHandlers.mu
-func (t *Task) ptraceSignalLocked(info *linux.SignalInfo) bool {
+func (t *Task) ptraceSignalLocked(info *linux.SignalInfo, fault arch.FaultInfo) bool {
 	if linux.Signal(info.Signo) == linux.SIGKILL {
 		return false
 	}
@@ -878,6 +882,7 @@ func (t *Task) ptraceSignalLocked(info *linux.SignalInfo) bool {
 	}
 	t.ptraceCode = info.Signo
 	t.ptraceSiginfo = info
+	t.ptraceFault = fault
 	t.Debugf("Entering signal-delivery-stop for signal %d", info.Signo)
 	if t.beginPtraceStopLocked() {
 		tracer.signalStop(t, linux.CLD_TRAPPED, info.Signo)
@@ -1039,7 +1044,7 @@ func (t *Task) ptraceClone(kind ptraceCloneKind, child *Task, args *linux.CloneA
 			} else {
 				child.pendingSignals.enqueue(&linux.SignalInfo{
 					Signo: int32(linux.SIGSTOP),
-				}, nil)
+				}, nil, arch.FaultInfo{})
 			}
 			// The child will self-interrupt() when its task goroutine starts
 			// running, so we don't have to.
