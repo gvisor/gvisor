@@ -280,68 +280,30 @@ func parseMemoryLimit(str string) (int64, error) {
 	if str == "max" {
 		return math.MaxInt64, nil
 	}
+	base := 10
+	switch {
+	case strings.HasPrefix(str, "0x"), strings.HasPrefix(str, "0X"):
+		base = 16
+		str = str[2:]
+	case strings.HasPrefix(str, "0"):
+		base = 8
+	}
 	if len(str) == 0 {
-		return 0, fmt.Errorf("empty memory limit")
+		return 0, linuxerr.EINVAL
 	}
-
-	idx := -1
-	for i := 0; i < len(str); i++ {
-		c := str[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-			idx = i
-			break
-		}
+	var shift uint
+	last := str[len(str)-1]
+	if suffix := strings.IndexByte("kKmMgGtTpPeE", last); suffix >= 0 && !(base == 16 && (last == 'e' || last == 'E')) {
+		shift = uint(suffix/2+1) * 10
+		str = str[:len(str)-1]
 	}
-
-	var numStr, suffix string
-	if idx == -1 {
-		numStr = str
-	} else {
-		numStr = str[:idx]
-		suffix = strings.ToLower(str[idx:])
-	}
-
-	val, err := strconv.ParseInt(numStr, 10, 64)
+	value, err := strconv.ParseUint(str, base, 64)
 	if err != nil {
-		return 0, err
+		return 0, linuxerr.EINVAL
 	}
-	if val < 0 {
-		return 0, fmt.Errorf("negative memory limit: %d", val)
+	bytes := hostarch.PageRoundDown(value << shift)
+	if bytes >= hostarch.PageRoundDown(math.MaxInt64) {
+		return math.MaxInt64, nil
 	}
-
-	result := val
-	if suffix != "" {
-		var shift uint
-		switch {
-		case strings.HasPrefix(suffix, "k"):
-			shift = 10
-		case strings.HasPrefix(suffix, "m"):
-			shift = 20
-		case strings.HasPrefix(suffix, "g"):
-			shift = 30
-		case strings.HasPrefix(suffix, "t"):
-			shift = 40
-		case strings.HasPrefix(suffix, "p"):
-			shift = 50
-		case strings.HasPrefix(suffix, "e"):
-			shift = 60
-		default:
-			return 0, fmt.Errorf("invalid suffix %q", suffix)
-		}
-
-		rem := suffix[1:]
-		if rem != "" && rem != "b" && rem != "ib" {
-			return 0, fmt.Errorf("invalid suffix configuration %q", suffix)
-		}
-
-		if val > (math.MaxInt64 >> shift) {
-			return 0, fmt.Errorf("value overflowed")
-		}
-		result = val << shift
-	}
-
-	if result != math.MaxInt64 {
-		result = result &^ int64(hostarch.PageSize-1)
-	}
-	return result, nil
+	return int64(bytes), nil
 }

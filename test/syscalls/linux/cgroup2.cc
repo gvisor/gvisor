@@ -3242,6 +3242,18 @@ TEST_F(Cgroup2Test, MemoryLimits) {
     EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds(rounded));
     EXPECT_THAT(parent.WriteControlFile(name, "invalid"), PosixErrorIs(EINVAL));
     EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds(rounded));
+    for (const char* value : {"0x10000", "0200000", "64K", "0x40k"}) {
+      ASSERT_NO_ERRNO(parent.WriteControlFile(name, value));
+      EXPECT_THAT(parent.ReadControlFile(name),
+                  IsPosixErrorOkAndHolds("65536\n"));
+    }
+    for (const char* value : {"1MiB", "1MB", "08", "0x", "1_024", "-1"}) {
+      EXPECT_THAT(parent.WriteControlFile(name, value), PosixErrorIs(EINVAL));
+      EXPECT_THAT(parent.ReadControlFile(name),
+                  IsPosixErrorOkAndHolds("65536\n"));
+    }
+    ASSERT_NO_ERRNO(parent.WriteControlFile(name, "max"));
+    EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds("max\n"));
   }
 
   // Check invalid formats.
