@@ -1,0 +1,190 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package state
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"reflect"
+	"sort"
+	"testing"
+)
+
+func TestHashTypeSigDistinguishesInterfaces(t *testing.T) {
+	ifaceA := reflect.TypeFor[interface{ Read([]byte) (int, error) }]()
+	ifaceB := reflect.TypeFor[interface{ Write([]byte) (int, error) }]()
+	ifaceC := reflect.TypeFor[interface {
+		Read([]byte) (int, error)
+		Close() error
+	}]()
+	namedReader := reflect.TypeFor[io.Reader]()
+	namedReadCloser := reflect.TypeFor[io.ReadCloser]()
+	empty := reflect.TypeFor[any]()
+
+	hA1 := hashTypeSig(fnvOffset, ifaceA, 0, nil)
+	hA2 := hashTypeSig(fnvOffset, ifaceA, 0, nil)
+	if hA1 != hA2 {
+		t.Fatalf("hashTypeSig not deterministic: %#x != %#x", hA1, hA2)
+	}
+
+	hashes := map[string]uint64{
+		"ifaceA":          hA1,
+		"ifaceB":          hashTypeSig(fnvOffset, ifaceB, 0, nil),
+		"ifaceC":          hashTypeSig(fnvOffset, ifaceC, 0, nil),
+		"namedReader":     hashTypeSig(fnvOffset, namedReader, 0, nil),
+		"namedReadCloser": hashTypeSig(fnvOffset, namedReadCloser, 0, nil),
+		"empty":           hashTypeSig(fnvOffset, empty, 0, nil),
+	}
+	seen := make(map[uint64]string, len(hashes))
+	for label, h := range hashes {
+		if prev, dup := seen[h]; dup {
+			t.Errorf("interface hash collision between %s and %s: %#x", prev, label, h)
+		}
+		seen[h] = label
+	}
+}
+
+// sigUnexportedIface exercises unexported interface methods.
+type sigUnexportedIface interface{ unexported() }
+
+// sigGenericIface exercises instantiated generic interfaces.
+type sigGenericIface[T any] interface {
+	Get() T
+	Set(T)
+}
+
+// sigRecursiveIface exercises recursive interface method signatures.
+type sigRecursiveIface interface {
+	M(sigRecursiveIface) error
+}
+
+// sigVariadicIface exercises variadic interface methods.
+type sigVariadicIface interface {
+	V(string, ...int) (map[string]int, error)
+}
+
+// sigMixedIface exercises an interface mixing exported and unexported methods.
+type sigMixedIface interface {
+	io.Reader
+	sigUnexportedIface
+}
+
+// sigCycleA and sigCycleB exercise mutually recursive interface methods.
+type sigCycleA interface{ M(sigCycleB) }
+type sigCycleB interface{ N(sigCycleA) }
+
+// collectIfaces returns every interface type reachable from typ by descending
+// through pointers, slices, arrays, maps, struct fields, function parameters
+// and results, and channels using only public reflect accessors. Method
+// signatures are not descended into: each interface is checked as a whole
+// against reflect.
+func collectIfaces(typ reflect.Type, seen map[reflect.Type]bool, out *[]reflect.Type) {
+	if typ == nil || seen[typ] {
+		return
+	}
+	seen[typ] = true
+	switch typ.Kind() {
+	case reflect.Interface:
+		*out = append(*out, typ)
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Chan:
+		collectIfaces(typ.Elem(), seen, out)
+	case reflect.Map:
+		collectIfaces(typ.Key(), seen, out)
+		collectIfaces(typ.Elem(), seen, out)
+	case reflect.Struct:
+		for i := 0; i < typ.NumField(); i++ {
+			collectIfaces(typ.Field(i).Type, seen, out)
+		}
+	case reflect.Func:
+		for i := 0; i < typ.NumIn(); i++ {
+			collectIfaces(typ.In(i), seen, out)
+		}
+		for i := 0; i < typ.NumOut(); i++ {
+			collectIfaces(typ.Out(i), seen, out)
+		}
+	}
+}
+
+// TestIfaceMethodAgainstReflect checks the direct walk of runtime interface
+// metadata against reflect: for every interface in the corpus, including
+// those nested in containers, the method count, order, package path, name,
+// and signature type must match t.Method. The corpus covers named and
+// anonymous interfaces, embedded and unexported methods, instantiated
+// generics, self-recursive and mutually recursive signatures, and variadic
+// methods. The end-to-end effect of renames and signature changes on the
+// fingerprint is covered by the TestSchemaFingerprintCompleteness subtests in
+// graph_typeinfo_test.go.
+func TestIfaceMethodAgainstReflect(t *testing.T) {
+	types := []reflect.Type{
+		reflect.TypeFor[any](),
+		reflect.TypeFor[io.Reader](),
+		reflect.TypeFor[io.ReadCloser](),
+		reflect.TypeFor[io.ReadWriter](),
+		reflect.TypeFor[io.ReadSeekCloser](),
+		reflect.TypeFor[io.Writer](),
+		reflect.TypeFor[error](),
+		reflect.TypeFor[fmt.Stringer](),
+		reflect.TypeFor[fmt.Formatter](),
+		reflect.TypeFor[sort.Interface](),
+		reflect.TypeFor[context.Context](),
+		reflect.TypeFor[reflect.Type](),
+		reflect.TypeFor[interface{ Foo() }](),
+		reflect.TypeFor[interface{ Foo(int) string }](),
+		reflect.TypeFor[interface{ Bar() }](),
+		reflect.TypeFor[interface{ Read([]byte) (int, error) }](),
+		reflect.TypeFor[interface {
+			io.Reader
+			io.Closer
+		}](),
+		reflect.TypeFor[sigUnexportedIface](),
+		reflect.TypeFor[sigGenericIface[string]](),
+		reflect.TypeFor[sigRecursiveIface](),
+		reflect.TypeFor[sigVariadicIface](),
+		reflect.TypeFor[interface{ sigUnexportedIface }](),
+		reflect.TypeFor[sigMixedIface](),
+		reflect.TypeFor[sigCycleA](),
+		reflect.TypeFor[sigCycleB](),
+		reflect.TypeFor[[]interface{ Foo(int) }](),
+		reflect.TypeFor[map[interface{ A() }]interface{ B() }](),
+		reflect.TypeFor[chan interface{ C() }](),
+		reflect.TypeFor[func(interface{ A() }) interface{ B() }](),
+		reflect.TypeFor[[3]interface{ D() }](),
+		reflect.TypeFor[*interface{ E() }](),
+		reflect.TypeFor[[][][]map[string][]*interface{ E() }](),
+	}
+	for _, typ := range types {
+		var ifaces []reflect.Type
+		collectIfaces(typ, make(map[reflect.Type]bool), &ifaces)
+		if len(ifaces) == 0 {
+			t.Errorf("no interface found under %v", typ)
+			continue
+		}
+		for _, it := range ifaces {
+			if got, want := ifaceMethodCount(it), it.NumMethod(); got != want {
+				t.Errorf("ifaceMethodCount(%v) = %d, want NumMethod %d", it, got, want)
+				continue
+			}
+			for i := 0; i < it.NumMethod(); i++ {
+				m := it.Method(i)
+				pkg, name, sig := ifaceMethod(it, i)
+				if pkg != m.PkgPath || name != m.Name || sig != m.Type {
+					t.Errorf("ifaceMethod(%v, %d) = (%q, %q, %v), want (%q, %q, %v)",
+						it, i, pkg, name, sig, m.PkgPath, m.Name, m.Type)
+				}
+			}
+		}
+	}
+}

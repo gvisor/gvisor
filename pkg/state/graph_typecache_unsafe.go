@@ -133,6 +133,125 @@ var (
 // fingerprint is the cached schemaFingerprint, or zero.
 var fingerprint atomic.Uint64
 
+// Mirrors of the internal/abi types and name accessors needed to walk
+// interface methods without calling reflect.Type.Method. The linker keeps
+// every exported method of every reachable type in any binary containing
+// such a call, so pkg/state avoids it. Binaries that link pkg/state without
+// pkg/urpc, such as standalone state and graph tooling or embedded Sentry
+// consumers, no longer carry those methods.
+//
+// The walk reads only pkgPath and methods, which follow the Type header, so
+// the header is opaque: renames or reorderings of internal/abi Type fields
+// cannot fail state_nogo while the header size and the offsets actually
+// consumed stay correct.
+type abiTypePrefix [4*unsafe.Sizeof(uintptr(0)) + 16]byte
+
+type abiName struct {
+	bytes *byte
+}
+
+type abiImethod struct {
+	name int32
+	typ  int32
+}
+
+type abiInterfaceType struct {
+	prefix  abiTypePrefix
+	pkgPath abiName
+	methods []abiImethod
+}
+
+const (
+	_ = unsafe.Sizeof(abiTypePrefix{})              // +checksize internal/abi Type
+	_ = unsafe.Sizeof(abiInterfaceType{})           // +checksize internal/abi InterfaceType
+	_ = unsafe.Offsetof(abiInterfaceType{}.pkgPath) // +checkoffset internal/abi InterfaceType.PkgPath
+	_ = unsafe.Offsetof(abiInterfaceType{}.methods) // +checkoffset internal/abi InterfaceType.Methods
+	_ = unsafe.Sizeof(abiImethod{})                 // +checksize internal/abi Imethod
+	_ = unsafe.Offsetof(abiImethod{}.name)          // +checkoffset internal/abi Imethod.Name
+	_ = unsafe.Offsetof(abiImethod{}.typ)           // +checkoffset internal/abi Imethod.Typ
+	_ = unsafe.Sizeof(abiName{})                    // +checksize internal/abi Name
+	_ = unsafe.Offsetof(abiName{}.bytes)            // +checkoffset internal/abi Name.Bytes
+)
+
+//go:linkname resolveNameOff reflect.resolveNameOff
+//go:noescape
+func resolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer
+
+//go:linkname resolveTypeOff reflect.resolveTypeOff
+//go:noescape
+func resolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer
+
+func (n abiName) isExported() bool {
+	return n.bytes != nil && *n.bytes&(1<<0) != 0
+}
+
+func (n abiName) readVarint(off int) (int, int64) {
+	v := int64(0)
+	for i := 0; ; i++ {
+		x := *(*byte)(unsafe.Add(unsafe.Pointer(n.bytes), uintptr(off+i)))
+		v += int64(x&0x7f) << (7 * i)
+		if x&0x80 == 0 {
+			return i + 1, v
+		}
+	}
+}
+
+func (n abiName) name() string {
+	if n.bytes == nil {
+		return ""
+	}
+	i := 1
+	l, v := n.readVarint(i)
+	i += l
+	return unsafe.String((*byte)(unsafe.Add(unsafe.Pointer(n.bytes), uintptr(i))), int(v))
+}
+
+func (n abiName) pkgPath() string {
+	if n.bytes == nil || *n.bytes&(1<<2) == 0 {
+		return ""
+	}
+	i := 1
+	l, v := n.readVarint(i)
+	i += l
+	i += int(v)
+	if *n.bytes&(1<<1) != 0 {
+		l, v = n.readVarint(i)
+		i += l
+		i += int(v)
+	}
+	var off int32
+	copy((*[4]byte)(unsafe.Pointer(&off))[:], unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(n.bytes), uintptr(i))), 4))
+	return abiName{bytes: (*byte)(resolveTypeOff(unsafe.Pointer(n.bytes), off))}.name()
+}
+
+// ifaceMethodCount returns the number of methods of interface type t, read
+// directly from runtime metadata without calling reflect.Type.NumMethod.
+func ifaceMethodCount(t reflect.Type) int {
+	return len((*abiInterfaceType)(rtypeOf(t)).methods)
+}
+
+// ifaceMethod returns the package path, name, and signature type of the i'th
+// method of interface type t, read directly from runtime metadata without
+// calling reflect.Type.Method. The signature type is nil if the method's
+// type descriptor is absent.
+func ifaceMethod(t reflect.Type, i int) (pkgPath, name string, sig reflect.Type) {
+	rt := rtypeOf(t)
+	it := (*abiInterfaceType)(rt)
+	m := &it.methods[i]
+	mname := abiName{bytes: (*byte)(resolveNameOff(rt, m.name))}
+	if !mname.isExported() {
+		pkgPath = mname.pkgPath()
+		if pkgPath == "" {
+			pkgPath = it.pkgPath.name()
+		}
+	}
+	name = mname.name()
+	if mtyp := resolveTypeOff(rt, m.typ); mtyp != nil {
+		sig = typeOfRtype(mtyp)
+	}
+	return pkgPath, name, sig
+}
+
 // Inline 64-bit FNV-1a constants. Inline helpers hash length-prefixed strings
 // and uint64s directly in registers without hash.Hash64 interface dispatch,
 // string-to-[]byte conversions, or scratch slice allocations.
@@ -226,17 +345,17 @@ func hashTypeSig(h uint64, t reflect.Type, depth int, seen []reflect.Type) uint6
 		}
 		return h
 	case reflect.Interface:
-		n := t.NumMethod()
+		n := ifaceMethodCount(t)
 		h = hashUint(h, uint64(n))
 		if depth >= 31 {
 			return h
 		}
 		for i := 0; i < n; i++ {
-			m := t.Method(i)
-			h = hashStr(h, m.PkgPath)
-			h = hashStr(h, m.Name)
-			if m.Type != nil {
-				h = hashTypeSig(h, m.Type, max(depth+1, 30), seen)
+			pkg, name, mtyp := ifaceMethod(t, i)
+			h = hashStr(h, pkg)
+			h = hashStr(h, name)
+			if mtyp != nil {
+				h = hashTypeSig(h, mtyp, max(depth+1, 30), seen)
 			}
 		}
 		return h
