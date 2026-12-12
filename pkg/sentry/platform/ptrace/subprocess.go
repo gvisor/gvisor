@@ -297,13 +297,26 @@ func (s *subprocess) newThread() *thread {
 	return t
 }
 
-func (s *subprocess) enterGuest(t *thread) {
+type faultAccounting interface {
+	PlatformFaultStart()
+	PlatformFaultFinish()
+}
+
+func (s *subprocess) enterGuest(ctx pkgcontext.Context, t *thread) {
 	s.faultMu.Lock()
-	defer s.faultMu.Unlock()
-	for s.faultWaiters != 0 {
-		s.faultCond.Wait()
+	if s.faultWaiters != 0 {
+		if accounting, ok := ctx.(faultAccounting); ok {
+			accounting.PlatformFaultStart()
+			defer accounting.PlatformFaultFinish()
+			ctx.UninterruptibleSleepStart()
+			defer ctx.UninterruptibleSleepFinish()
+		}
+		for s.faultWaiters != 0 {
+			s.faultCond.Wait()
+		}
 	}
 	s.running[t] = struct{}{}
+	s.faultMu.Unlock()
 }
 
 func (s *subprocess) leaveGuest(t *thread) {
@@ -321,7 +334,7 @@ func (s *subprocess) FaultCaptureCount() uint64 {
 	return s.faultCaptureCount
 }
 
-func (s *subprocess) beginFaultCapture(t *thread) {
+func (s *subprocess) beginFaultCapture(ctx pkgcontext.Context, t *thread) {
 	s.faultMu.Lock()
 	defer s.faultMu.Unlock()
 	s.faultCaptureCount++
@@ -335,8 +348,12 @@ func (s *subprocess) beginFaultCapture(t *thread) {
 	if len(s.running) == 0 {
 		s.faultCond.Broadcast()
 	}
-	for len(s.running) != 0 || s.faultCapturing {
-		s.faultCond.Wait()
+	if len(s.running) != 0 || s.faultCapturing {
+		ctx.UninterruptibleSleepStart()
+		defer ctx.UninterruptibleSleepFinish()
+		for len(s.running) != 0 || s.faultCapturing {
+			s.faultCond.Wait()
+		}
 	}
 	s.faultCapturing = true
 }
@@ -586,17 +603,14 @@ func (c *context) resolveAnonymousFault(ctx pkgcontext.Context, mm platform.Memo
 }
 
 func (s *subprocess) resolveOrCaptureFault(ctx pkgcontext.Context, mm platform.MemoryManager, c *context, ac *arch.Context64, t *thread) (platform.Fault, error) {
-	if accounting, ok := ctx.(interface {
-		PlatformFaultStart()
-		PlatformFaultFinish()
-	}); ok {
+	if accounting, ok := ctx.(faultAccounting); ok {
 		accounting.PlatformFaultStart()
 		defer accounting.PlatformFaultFinish()
 	}
 	if c.resolveAnonymousFault(ctx, mm, hostarch.Addr(ac.IP())) {
 		return platform.Fault{Resolved: true}, nil
 	}
-	return s.captureFault(t, &ac.StateData().Regs, &c.signalInfo)
+	return s.captureFault(ctx, t, &ac.StateData().Regs, &c.signalInfo)
 }
 
 // switchToApp is called from the main SwitchToApp entrypoint.
@@ -643,7 +657,7 @@ func (s *subprocess) switchToApp(ctx pkgcontext.Context, mm platform.MemoryManag
 		return false, fmt.Errorf("ptrace set tls (%+v) failed: %w", tls, err)
 	}
 
-	s.enterGuest(t)
+	s.enterGuest(ctx, t)
 	defer s.leaveGuest(t)
 
 	for {

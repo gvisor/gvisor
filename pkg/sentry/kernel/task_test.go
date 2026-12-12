@@ -16,12 +16,15 @@ package kernel
 
 import (
 	"errors"
+	"runtime"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/goid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -33,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 type accountingFaultTask struct {
@@ -122,6 +126,106 @@ func TestPtraceFaultResolverCPUAccounting(t *testing.T) {
 				t.Errorf("thread group user clock advanced by %d ns during fault handling", user)
 			}
 		})
+	}
+}
+
+type heldFaultResolver struct {
+	platform.MemoryManager
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *heldFaultResolver) ResolveAnonymousUserFault(context.Context, hostarch.Addr, hostarch.AccessType) bool {
+	close(r.entered)
+	<-r.release
+	return true
+}
+
+func TestPtraceFaultCaptureWaitCPUAccounting(t *testing.T) {
+	cpuid.Initialize()
+	ctx := contexttest.Context(t)
+	p := platform.FromContext(ctx)
+	memory, err := mm.NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer memory.DecUsers(ctx)
+	native := struct{ platform.MemoryManager }{memory}
+	resolver := &heldFaultResolver{memory, make(chan struct{}), make(chan struct{})}
+	var k Kernel
+	k.runningTasks.Store(3)
+	var tg ThreadGroup
+	var workers sync.WaitGroup
+	start := func(m platform.MemoryManager, want linux.Signal) *Task {
+		task := &Task{k: &k, p: p.NewContext(context.WithValue(ctx, cpuid.CtxFeatureSet, cpuid.HostFeatureSet()))}
+		task.tg = &tg
+		task.setGostate(TaskGoroutineRunningApp)
+		workers.Go(func() {
+			defer task.p.Release()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			task.goid.Store(goid.Get())
+			regs := arch.New(arch.Host)
+			regs.SetIP(uintptr(p.MinUserAddress().MustHugeRoundUp()))
+			info, fault, err := task.p.Switch(task, m, regs, -1)
+			if err != platform.ErrContextSignal || info.Signo != int32(want) {
+				t.Errorf("Switch returned (%+v, %v), want signal %v", info, err, want)
+			}
+			if state := task.TaskGoroutineState(); state != TaskGoroutineRunningApp {
+				t.Errorf("Switch returned in state %v, want TaskGoroutineRunningApp", state)
+			}
+			if fault.Resolved {
+				info, _, err = task.p.Switch(context.Background(), native, regs, -1)
+				if err != platform.ErrContextSignal || info.Signo != int32(platform.SignalInterrupt) {
+					t.Errorf("draining capture interrupt: got (%+v, %v)", info, err)
+				}
+			}
+		})
+		return task
+	}
+	defer func() {
+		close(resolver.release)
+		workers.Wait()
+		if running, blocked := k.RunningTasks(), k.BlockedTasks(); running != 3 || blocked != 0 {
+			t.Errorf("after capture: %d running, %d blocked, want 3 running and 0 blocked", running, blocked)
+		}
+	}()
+
+	start(resolver, linux.SIGSEGV)
+	select {
+	case <-resolver.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first task did not reach the fault resolver")
+	}
+	counter := memory.AddressSpace().(interface{ FaultCaptureCount() uint64 })
+	before := counter.FaultCaptureCount()
+	capturer := start(native, linux.SIGSEGV)
+	deadline := time.Now().Add(5 * time.Second)
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for counter.FaultCaptureCount() == before {
+		if time.Now().After(deadline) {
+			t.Fatal("second task did not start native capture")
+		}
+		<-poll.C
+	}
+	sibling := start(native, platform.SignalInterrupt)
+	for k.BlockedTasks() != 2 && time.Now().Before(deadline) {
+		<-poll.C
+	}
+	sibling.p.Interrupt()
+	waiting := []*Task{capturer, sibling}
+	k.accountCPUClockTick(waiting, false)
+	for _, task := range waiting {
+		if state := task.TaskGoroutineState(); state != TaskGoroutineBlockedUninterruptible {
+			t.Errorf("waiting task state = %v, want TaskGoroutineBlockedUninterruptible", state)
+		}
+		if stats := task.CPUStats(); stats.UserTime != 0 || stats.SysTime != 0 {
+			t.Errorf("waiting task CPU stats = %+v, want no user or system time", stats)
+		}
+	}
+	if user := tg.UserCPUClock().Now().Nanoseconds(); user != 0 {
+		t.Errorf("ITIMER_VIRTUAL clock advanced by %d ns while waiting for capture", user)
 	}
 }
 

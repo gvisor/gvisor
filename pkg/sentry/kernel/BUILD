@@ -456,6 +456,7 @@ go_test(
         "//pkg/context",
         "//pkg/cpuid",
         "//pkg/errors/linuxerr",
+        "//pkg/goid",
         "//pkg/hostarch",
         "//pkg/safemem",
         "//pkg/sentry/arch",
