@@ -425,13 +425,15 @@ func TestCrossInterfaceRequest(t *testing.T) {
 	const otherNIC = 2
 	for _, tc := range []struct {
 		name       string
+		sender     netip.Addr
 		mode       int32
 		reverseNIC tcpip.NICID
 		wantReply  bool
 	}{
-		{"strict matching route", 1, nicID, true},
-		{"strict asymmetric route", 1, otherNIC, false},
-		{"loose asymmetric route", 2, otherNIC, true},
+		{"strict matching route", remoteAddr, 1, nicID, true},
+		{"strict asymmetric route", remoteAddr, 1, otherNIC, false},
+		{"loose asymmetric route", remoteAddr, 2, otherNIC, true},
+		{"duplicate address probe", header.IPv4Any, 1, otherNIC, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := makeTestContext(t, 2, 1)
@@ -455,7 +457,7 @@ func TestCrossInterfaceRequest(t *testing.T) {
 			req.SetIPv4OverEthernet()
 			req.SetOp(header.ARPRequest)
 			copy(req.HardwareAddressSender(), remoteLinkAddr)
-			copy(req.ProtocolAddressSender(), remoteAddr.AsSlice())
+			copy(req.ProtocolAddressSender(), tc.sender.AsSlice())
 			copy(req.ProtocolAddressTarget(), unknownAddr.AsSlice())
 			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(req)})
 			pkt.PktType = tcpip.PacketBroadcast
@@ -473,6 +475,21 @@ func TestCrossInterfaceRequest(t *testing.T) {
 				h := header.ARP(reply.NetworkHeader().Slice())
 				if !h.IsValid() || h.Op() != header.ARPReply || netip.AddrFrom4([4]byte(h.ProtocolAddressSender())) != unknownAddr {
 					t.Fatalf("invalid ARP reply for %s: %x", unknownAddr, h)
+				}
+				if got := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget())); got != tc.sender {
+					t.Errorf("ARP reply target = %s, want %s", got, tc.sender)
+				}
+			}
+			if tc.sender.IsUnspecified() || !tc.wantReply {
+				if event, ok := c.nudDisp.nextEvent(); ok {
+					t.Errorf("unexpected neighbor event: %s", event)
+				}
+				neighbors, err := c.s.Neighbors(nicID, ipv4.ProtocolNumber)
+				if err != nil {
+					t.Fatalf("Neighbors: %v", err)
+				}
+				if len(neighbors) != 0 {
+					t.Errorf("unexpected neighbors: %+v", neighbors)
 				}
 			}
 		})
