@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -30,6 +31,8 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -70,6 +73,117 @@ func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapD
 
 func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
 	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
+}
+
+func newTestShm(t *testing.T, ctx context.Context, size uint64) *shm.Shm {
+	t.Helper()
+	ctx = context.WithValue(ctx, shm.CtxDeviceID, uint32(1))
+	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+	t.Cleanup(func() { r.Release(ctx) })
+	seg, err := r.FindOrCreate(ctx, r, nil, 1, linux.IPC_PRIVATE, size, 0600, true, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { seg.DecRef(ctx) })
+	return seg
+}
+
+func attachTestShm(ctx context.Context, mm *MemoryManager, seg *shm.Shm, addr hostarch.Addr, opts shm.AttachOpts) (hostarch.Addr, error) {
+	mopts, err := seg.BeginAttach(ctx, auth.CredentialsFromContext(ctx).UserNamespace, addr, opts)
+	if err != nil {
+		return 0, err
+	}
+	defer seg.EndAttach(ctx)
+	return mm.MMap(ctx, mopts)
+}
+
+// TestShmBoundaryShift checks that changing an adjacent page does not reopen the segment.
+func TestShmBoundaryShift(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		first      hostarch.Addr
+		change     func(context.Context, *MemoryManager, hostarch.Addr) error
+		wantLocked uint64
+	}{
+		{
+			name: "mlock",
+			change: func(ctx context.Context, mm *MemoryManager, addr hostarch.Addr) error {
+				return mm.MLock(ctx, addr, pageSize, memmap.MLockEager)
+			},
+			wantLocked: 2 * pageSize,
+		},
+		{
+			name:  "dontfork",
+			first: 2 * pageSizeAddr,
+			change: func(ctx context.Context, mm *MemoryManager, addr hostarch.Addr) error {
+				return mm.SetDontFork(ctx, addr, pageSize, true)
+			},
+		},
+		{
+			name: "dontdump",
+			change: func(ctx context.Context, mm *MemoryManager, addr hostarch.Addr) error {
+				return mm.SetDontDump(ctx, addr, pageSize, true)
+			},
+		},
+		{
+			name:  "mbind",
+			first: 2 * pageSizeAddr,
+			change: func(ctx context.Context, mm *MemoryManager, addr hostarch.Addr) error {
+				return mm.SetNumaPolicy(ctx, addr, pageSize, linux.MPOL_BIND, 1)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.WithValue(contexttest.Context(t), auth.CtxThreadGroupID, int32(1))
+			t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			seg := newTestShm(t, ctx, 3*pageSize)
+			addr, err := attachTestShm(ctx, mm, seg, 0, shm.AttachOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			change := func(ctx context.Context, target hostarch.Addr, want [3]byte) {
+				t.Helper()
+				for i, b := range want {
+					if _, err := mm.CopyOut(ctx, addr+hostarch.Addr(i)*pageSizeAddr, []byte{b}, usermem.IOOpts{}); err != nil {
+						t.Fatalf("write page %d: %v", i, err)
+					}
+				}
+				if err := test.change(ctx, mm, target); err != nil {
+					t.Fatal(err)
+				}
+				mm.Invalidate(hostarch.AddrRange{Start: addr, End: addr + 3*pageSizeAddr}, memmap.InvalidateOpts{})
+				for i, b := range want {
+					var got [1]byte
+					if _, err := mm.CopyIn(ctx, addr+hostarch.Addr(i)*pageSizeAddr, got[:], usermem.IOOpts{}); err != nil || got[0] != b {
+						t.Errorf("page %d = (%d, %v), want (%d, nil)", i, got[0], err, b)
+					}
+				}
+			}
+			change(ctx, addr+test.first, [3]byte{1, 2, 3})
+			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
+			change(other, addr+pageSizeAddr, [3]byte{4, 5, 6})
+			ds, err := seg.IPCStat(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds.ShmNattach != 2 || ds.ShmLpid != 1 {
+				t.Errorf("nattch = %d, lpid = %d, want 2, 1", ds.ShmNattach, ds.ShmLpid)
+			}
+			start := addr + min(test.first, pageSizeAddr)
+			want := hostarch.AddrRange{Start: start, End: start + 2*pageSizeAddr}
+			if got, err := mm.FindVMARange(addr + pageSizeAddr); err != nil || got != want {
+				t.Errorf("middle page VMA = (%v, %v), want (%v, nil)", got, err, want)
+			}
+			mm.mappingMu.RLock()
+			locked := mm.lockedAS
+			mm.mappingMu.RUnlock()
+			if locked != test.wantLocked {
+				t.Errorf("locked bytes = %d, want %d", locked, test.wantLocked)
+			}
+		})
+	}
 }
 
 // +checklocksexclude:mm.mappingMu

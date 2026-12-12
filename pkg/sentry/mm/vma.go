@@ -577,15 +577,20 @@ func (s *vmaSet) isolate(ctx context.Context, seg vmaIterator, ar hostarch.AddrR
 	return s.Isolate(seg, ar)
 }
 
-func (s *vmaSet) isolateForMProtect(ctx context.Context, seg vmaIterator, ar hostarch.AddrRange, perms hostarch.AccessType) vmaIterator {
+func (s *vmaSet) modify(ctx context.Context, seg vmaIterator, ar hostarch.AddrRange, update func(*vma)) vmaIterator {
 	v := seg.ValuePtr()
-	if _, ok := v.mappable.(*shm.Shm); !ok {
-		return s.Isolate(seg, ar)
+	if _, ok := v.mappable.(*shm.Shm); !ok || ar.IsSupersetOf(seg.Range()) {
+		seg = s.Isolate(seg, ar)
+		update(seg.ValuePtr())
+		return seg
 	}
+
+	changed := v.copy()
+	update(&changed)
 	switch {
 	case ar.Start <= seg.Start() && ar.End < seg.End():
 		prev, _ := seg.PrevNonEmpty()
-		if prev.Ok() && prev.ValuePtr().realPerms == perms && prev.ValuePtr().compatibleExceptPerms(prev.Range(), v) {
+		if prev.Ok() && prev.ValuePtr().compatible(prev.Range(), &changed) {
 			v.off = seg.mappableOffsetAt(ar.End)
 			seg.SetStart(ar.End)
 			prev.SetEnd(ar.End)
@@ -593,14 +598,17 @@ func (s *vmaSet) isolateForMProtect(ctx context.Context, seg vmaIterator, ar hos
 		}
 	case seg.Start() < ar.Start && seg.End() <= ar.End:
 		next, _ := seg.NextNonEmpty()
-		if next.Ok() && next.ValuePtr().realPerms == perms && v.compatibleExceptPerms(seg.Range(), next.ValuePtr()) {
+		if next.Ok() && changed.compatible(seg.Range(), next.ValuePtr()) {
 			next.ValuePtr().off = seg.mappableOffsetAt(ar.Start)
 			seg.SetEnd(ar.Start)
 			next.SetStart(ar.Start)
 			return next
 		}
 	}
-	return s.isolate(ctx, seg, ar)
+	seg = s.isolate(ctx, seg, ar)
+	changed.off = seg.ValuePtr().off
+	seg.SetValue(changed)
+	return seg
 }
 
 func (s *vmaSet) insertNew(gap vmaGapIterator, ar hostarch.AddrRange, v vma) vmaIterator {
@@ -631,9 +639,10 @@ func (vmaSetFunctions) ClearValue(vma *vma) {
 	atomic.StoreUintptr(&vma.lastFault, 0)
 }
 
-func (v *vma) compatibleExceptPerms(ar hostarch.AddrRange, next *vma) bool {
+func (v *vma) compatible(ar hostarch.AddrRange, next *vma) bool {
 	return v.mappable == next.mappable &&
 		(v.mappable == nil || v.off+uint64(ar.Length()) == next.off) &&
+		v.realPerms == next.realPerms &&
 		v.maxPerms == next.maxPerms &&
 		v.private == next.private &&
 		v.growsDown == next.growsDown &&
@@ -652,7 +661,7 @@ func (v *vma) compatibleExceptPerms(ar hostarch.AddrRange, next *vma) bool {
 
 // Merge implements segment.Functions.Merge.
 func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
-	if vma1.realPerms != vma2.realPerms || !vma1.compatibleExceptPerms(ar1, &vma2) {
+	if !vma1.compatible(ar1, &vma2) {
 		return vma{}, false
 	}
 

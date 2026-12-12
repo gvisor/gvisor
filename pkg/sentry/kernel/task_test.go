@@ -253,16 +253,32 @@ func TestShmMProtectBoundaryShift(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.mm.CopyOut(ctx, addr+page, []byte{1}, usermem.IOOpts{}); err != nil {
-				t.Fatal(err)
+			protect := func(ctx context.Context, target hostarch.Addr, want [3]byte) {
+				t.Helper()
+				for i, b := range want {
+					p := addr + hostarch.Addr(i)*page
+					opts := usermem.IOOpts{IgnorePermissions: p != target}
+					if _, err := s.mm.CopyOut(ctx, p, []byte{b}, opts); err != nil {
+						t.Fatalf("write page %d: %v", i, err)
+					}
+				}
+				if err := s.mm.MProtect(ctx, target, uint64(page), hostarch.Read, false); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.mm.CopyOut(ctx, target, []byte{0}, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+					t.Errorf("write to protected page = %v, want EFAULT", err)
+				}
+				s.mm.Invalidate(hostarch.AddrRange{Start: addr, End: addr + 3*page}, memmap.InvalidateOpts{})
+				for i, b := range want {
+					var got [1]byte
+					if _, err := s.mm.CopyIn(ctx, addr+hostarch.Addr(i)*page, got[:], usermem.IOOpts{}); err != nil || got[0] != b {
+						t.Errorf("page %d = (%d, %v), want (%d, nil)", i, got[0], err, b)
+					}
+				}
 			}
-			if err := s.mm.MProtect(ctx, addr+test.first, uint64(page), hostarch.Read, false); err != nil {
-				t.Fatal(err)
-			}
+			protect(ctx, addr+test.first, [3]byte{1, 2, 3})
 			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
-			if err := s.mm.MProtect(other, addr+page, uint64(page), hostarch.Read, false); err != nil {
-				t.Fatal(err)
-			}
+			protect(other, addr+page, [3]byte{4, 5, 6})
 			ds, err := s.seg.IPCStat(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -270,16 +286,8 @@ func TestShmMProtectBoundaryShift(t *testing.T) {
 			if ds.ShmNattach != 2 || ds.ShmLpid != 1 {
 				t.Errorf("after boundary shift: nattch = %d, lpid = %d, want 2, 1", ds.ShmNattach, ds.ShmLpid)
 			}
-			if _, err := s.mm.CopyOut(ctx, addr+page, []byte{2}, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
-				t.Errorf("write to protected page = %v, want EFAULT", err)
-			}
 			remaining := addr + test.remaining
-			if _, err := s.mm.CopyOut(ctx, remaining, []byte{3}, usermem.IOOpts{}); err != nil {
-				t.Fatalf("write to remaining page: %v", err)
-			}
-			if err := s.mm.MProtect(other, remaining, uint64(page), hostarch.Read, false); err != nil {
-				t.Fatal(err)
-			}
+			protect(other, remaining, [3]byte{7, 8, 9})
 			ds, err = s.seg.IPCStat(ctx)
 			if err != nil {
 				t.Fatal(err)
