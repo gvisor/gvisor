@@ -1263,9 +1263,12 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 	}
 	// s.mu protects Primary, so unlink the ports of a removed coordinator here
 	// rather than when its link endpoint is detached.
-	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
+	if b, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
 		for _, port := range s.nics {
 			if port.Primary == nic {
+				if err := b.DelNIC(port); err != nil {
+					return nil, err
+				}
 				port.Primary = nil
 			}
 		}
