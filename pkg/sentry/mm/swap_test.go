@@ -17,6 +17,7 @@ package mm
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -61,6 +62,59 @@ func checkSwapData(t *testing.T, ctx context.Context, mm *MemoryManager, addr ho
 	if !bytes.Equal(got, want) {
 		t.Fatalf("wrong page contents at %#x", addr)
 	}
+}
+
+type testSwapAccount struct {
+	pages int
+	limit int
+}
+
+func (a *testSwapAccount) SwapFull() bool {
+	return a.pages >= a.limit
+}
+
+func (a *testSwapAccount) ChargeSwap() {
+	a.pages++
+}
+
+func (a *testSwapAccount) UnchargeSwap() {
+	a.pages--
+}
+
+func (a *testSwapAccount) SwapDelay(context.Context) time.Duration {
+	if a.pages == 0 {
+		return 0
+	}
+	return time.Second
+}
+
+type reclaimingFaultContext struct {
+	context.Context
+	mm     *MemoryManager
+	blocks int
+}
+
+func (ctx *reclaimingFaultContext) BlockWithTimeout(<-chan struct{}, bool, time.Duration) (time.Duration, error) {
+	ctx.blocks++
+	_, err := ctx.mm.SwapOut(0, pageSize)
+	return 0, err
+}
+
+func TestSwapThrottlePrecedesPageIn(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, 2)
+	mm.mf.SetSwapAccount(0, &testSwapAccount{limit: 2})
+	if n, err := mm.SwapOut(0, 2*pageSize); n != 2*pageSize || err != nil {
+		t.Fatalf("evicted %d bytes: %v", n, err)
+	}
+	fault := &reclaimingFaultContext{Context: ctx, mm: mm}
+	if err := mm.HandleUserFault(fault, addr, hostarch.Read, 0); err != nil {
+		t.Fatal(err)
+	}
+	if fault.blocks != 1 || mm.ResidentSetSize() != pageSize {
+		t.Fatalf("after %d delays, RSS = %d, want one delay and one resident page", fault.blocks, mm.ResidentSetSize())
+	}
+	checkSwapData(t, ctx, mm, addr, data[:pageSizeInt])
 }
 
 func TestSwapFaultAndSentryIO(t *testing.T) {

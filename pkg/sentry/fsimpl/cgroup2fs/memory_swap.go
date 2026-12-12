@@ -79,9 +79,7 @@ func (m *memory) UnchargeSwap() {
 	}
 }
 
-// SwapDelay implements pgalloc.SwapAccount.SwapDelay. Delay the task on
-// return from a fault, never the reclaim worker or a lock holder. Use the
-// largest proportional excess and cap the penalty for a zero threshold.
+// SwapDelay implements pgalloc.SwapAccount.SwapDelay.
 func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 	var delay time.Duration
 	var over *memory

@@ -311,9 +311,6 @@ func (app *runApp) execute(t *Task) taskRunState {
 			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
 			region.End()
 			if err == nil {
-				if delay := t.k.mf.SwapDelay(t, t.memCgID.Load()); delay != 0 {
-					t.BlockWithTimeout(nil, true, delay)
-				}
 				return (*runApp)(nil)
 			}
 
