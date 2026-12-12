@@ -230,22 +230,28 @@ func (f *MemoryFile) DecSwapRef(fr memmap.FileRange) {
 }
 
 // +checklocks:f.mu
-func (f *MemoryFile) discardSwapCacheLocked(fr memmap.FileRange, refs uint64) {
-	f.memAcct.VisitFullRange(fr, func(seg memAcctIterator) bool {
+func (f *MemoryFile) discardSwapCacheLocked(fr memmap.FileRange) {
+	for seg := f.memAcct.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; seg = seg.NextSegment() {
 		ma := seg.ValuePtr()
-		if ma.swap == nil || ma.swap.refs != refs || !ma.knownCommitted {
-			return true
+		if ma.swap == nil || !ma.knownCommitted {
+			continue
+		}
+		unfree := &f.unfreeSmall
+		if f.chunksLoad()[seg.Start()/chunkSize].huge {
+			unfree = &f.unfreeHuge
+		}
+		if unfree.FindSegment(seg.Start()).ValuePtr().refs != ma.swap.refs {
+			continue
 		}
 		if err := f.decommitFile(seg.Range()); err != nil {
 			log.Debugf("retaining resident swap cache at %v: %v", seg.Range(), err)
-			return true
+			continue
 		}
 		if apl := f.asyncPageLoad.Load(); apl != nil {
 			apl.cancelUnusedLoad(seg.Range())
 		}
 		f.unchargeResidentLocked(ma, seg.Range().Length())
-		return true
-	})
+	}
 }
 
 // +checklocks:f.mu
