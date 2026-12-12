@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -301,6 +302,31 @@ TEST(SpliceTest, ToPipeEOFWithOccupiedRingFailsNonBlocking) {
               SyscallFailsWithErrno(EAGAIN));
   EXPECT_THAT(sendfile(wfd.get(), in.get(), nullptr, 1),
               SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST(SpliceTest, SendfileReturnsAfterFillingOnePipeSlot) {
+  const FileDescriptor in(memfd_create("sendfile", 0));
+  ASSERT_THAT(in.get(), SyscallSucceeds());
+  std::vector<char> data(2 * kPageSize, 'x');
+  ASSERT_THAT(write(in.get(), data.data(), data.size()),
+              SyscallSucceedsWithValue(data.size()));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(fcntl(wfd.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
+
+  ScopedThread reader([&] {
+    std::vector<char> buf(kPageSize);
+    EXPECT_THAT(read(rfd.get(), buf.data(), buf.size()),
+                SyscallSucceedsWithValue(kPageSize));
+  });
+  off_t offset = 0;
+  EXPECT_THAT(sendfile(wfd.get(), in.get(), &offset, data.size()),
+              SyscallSucceedsWithValue(kPageSize));
+  EXPECT_EQ(offset, kPageSize);
+  wfd.reset();
 }
 
 TEST(SpliceTest, ToPipeEOFWithNonBlockingInputWaitsForBlockingOutput) {
