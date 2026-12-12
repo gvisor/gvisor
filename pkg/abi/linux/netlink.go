@@ -116,6 +116,8 @@ const (
 	NLMSG_MIN_TYPE = 0x10
 )
 
+const GENL_ID_CTRL = NLMSG_MIN_TYPE
+
 // NLMSG_ALIGNTO is the alignment of netlink messages, from
 // uapi/linux/netlink.h.
 const NLMSG_ALIGNTO = 4

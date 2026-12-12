@@ -176,3 +176,67 @@ func TestOversizedErrorEcho(t *testing.T) {
 		t.Error("queued a second oversized echo on a full socket")
 	}
 }
+
+func TestControllerNotifyMembership(t *testing.T) {
+	s := netlink.NewTestSocket(t, &genetlink.Protocol{})
+	const mask = 1 << (genetlink.ControllerID - 1)
+	group := binary.NativeEndian.AppendUint32(nil, genetlink.ControllerID)
+	check := func(want uint64) {
+		t.Helper()
+		opt, err := s.GetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_LIST_MEMBERSHIPS, 0, 8)
+		if err != nil || opt.SizeBytes() != 8 {
+			t.Fatalf("list memberships = (%v, %v), want a 64-bit bitmap", opt, err)
+		}
+		var buf [8]byte
+		opt.MarshalBytes(buf[:])
+		if got := binary.NativeEndian.Uint64(buf[:]); got != want {
+			t.Errorf("memberships = %#x, want %#x", got, want)
+		}
+		addr, _, err := s.GetSockName(nil)
+		if err != nil || addr.(*linux.SockAddrNetlink).Groups != uint32(want) {
+			t.Errorf("getsockname = (%+v, %v), want groups %#x", addr, err, want)
+		}
+	}
+	opt, err := s.GetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_LIST_MEMBERSHIPS, 0, 8)
+	if err != nil || opt.SizeBytes() != 0 {
+		t.Errorf("initial memberships = (%v, %v), want empty", opt, err)
+	}
+	for range 2 {
+		if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_ADD_MEMBERSHIP, group); err != nil {
+			t.Fatalf("join notify: %v", err)
+		}
+		check(mask)
+	}
+	other := binary.NativeEndian.AppendUint32(nil, linux.RTNLGRP_LINK)
+	if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_ADD_MEMBERSHIP, other); err != syserr.ErrNoFileOrDir {
+		t.Fatalf("join unregistered group = %v, want ENOENT", err)
+	}
+	check(mask)
+	for range 2 {
+		if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_DROP_MEMBERSHIP, group); err != nil {
+			t.Fatalf("drop notify: %v", err)
+		}
+		check(0)
+	}
+
+	addr := linux.SockAddrNetlink{Family: linux.AF_NETLINK, PortID: 123, Groups: mask}
+	var sa [linux.SockAddrNetlinkSize]byte
+	addr.MarshalBytes(sa[:])
+	if err := s.Bind(nil, sa[:]); err != nil {
+		t.Fatalf("bind notify: %v", err)
+	}
+	check(mask)
+	addr.Groups = 0
+	addr.PortID++
+	addr.MarshalBytes(sa[:])
+	if err := s.Bind(nil, sa[:]); err != syserr.ErrInvalidArgument {
+		t.Fatalf("rebind with a different port = %v, want EINVAL", err)
+	}
+	check(mask)
+	addr.PortID--
+	addr.MarshalBytes(sa[:])
+	if err := s.Bind(nil, sa[:]); err != nil {
+		t.Fatalf("unbind notify: %v", err)
+	}
+	check(0)
+}

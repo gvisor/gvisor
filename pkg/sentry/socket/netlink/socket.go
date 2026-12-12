@@ -60,13 +60,6 @@ const (
 
 	// maxBufferSize is the largest size a send buffer can grow to.
 	maxSendBufferSize = 4 << 20 // 4MB
-
-	// supportedGroups is the set of multicast groups that are supported.
-	supportedGroups = 1<<(linux.RTNLGRP_LINK-1) |
-		1<<(linux.RTNLGRP_IPV4_IFADDR-1) |
-		1<<(linux.RTNLGRP_IPV4_ROUTE-1) |
-		1<<(linux.RTNLGRP_IPV6_IFADDR-1) |
-		1<<(linux.RTNLGRP_IPV6_ROUTE-1)
 )
 
 var errNoFilter = syserr.New("no filter attached", errno.ENOENT)
@@ -113,8 +106,9 @@ type Socket struct {
 
 	// groups is a bitmap of the set of multicast groups this socket is bound to.
 	// Writing to it requires the per-netns table lock to be held, reading it does not.
-	groups atomicbitops.Uint64
-	capAck atomicbitops.Bool
+	groups          atomicbitops.Uint64
+	groupsAllocated atomicbitops.Bool
+	capAck          atomicbitops.Bool
 
 	// mu protects the fields below. In lock order it follows the per-netns multicast
 	// table lock.
@@ -348,75 +342,58 @@ func (s *Socket) bindPortLocked(t *kernel.Task, port int32) *syserr.Error {
 	return nil
 }
 
-func (s *Socket) checkMcastSupport() *syserr.Error {
-	// Currently only ROUTE family sockets support multicast.
-	if s.Protocol() != linux.NETLINK_ROUTE {
-		return syserr.ErrNotSupported
+func (s *Socket) multicastGroups() uint64 {
+	switch s.Protocol() {
+	case linux.NETLINK_GENERIC:
+		return 1 << (linux.GENL_ID_CTRL - 1)
+	case linux.NETLINK_ROUTE:
+		if _, ok := s.Stack().(inet.InterfaceEventPublisher); ok {
+			return 1<<(linux.RTNLGRP_LINK-1) |
+				1<<(linux.RTNLGRP_IPV4_IFADDR-1) |
+				1<<(linux.RTNLGRP_IPV4_ROUTE-1) |
+				1<<(linux.RTNLGRP_IPV6_IFADDR-1) |
+				1<<(linux.RTNLGRP_IPV6_ROUTE-1)
+		}
 	}
-	// Not all inet.Stacks relay interface events, currently only netstack/tcpip does.
-	if _, ok := s.Stack().(inet.InterfaceEventPublisher); !ok {
-		return syserr.ErrNotSupported
-	}
-	return nil
+	return 0
 }
 
-// preconditions: the netlink multicast table is locked.
-func (s *Socket) joinGroups(groups uint64) *syserr.Error {
-	if groups&supportedGroups != groups {
-		return syserr.ErrNotSupported
-	}
-	if err := s.checkMcastSupport(); err != nil {
-		return err
-	}
-
-	oldGroups := s.groups.Load()
+func (s *Socket) setGroupsLocked(groups uint64) {
+	old := s.groups.Load()
 	s.groups.Store(groups)
-	if oldGroups == 0 && s.groups.Load() != 0 {
+	if old == 0 && groups != 0 {
 		s.netns.NetlinkMcastTable().AddSocket(s)
-	} else if oldGroups != 0 && s.groups.Load() == 0 {
+	} else if old != 0 && groups == 0 {
 		s.netns.NetlinkMcastTable().RemoveSocket(s)
 	}
-	return nil
 }
 
-// preconditions: the netlink multicast table is locked.
-func (s *Socket) joinGroup(group uint32) *syserr.Error {
+func (s *Socket) setMembership(option int, group uint32) *syserr.Error {
+	supported := s.multicastGroups()
+	if supported == 0 {
+		return syserr.ErrNotSupported
+	}
+	s.groupsAllocated.Store(true)
 	if group == 0 || group > 64 {
 		return syserr.ErrInvalidArgument
 	}
-	groups := uint64(1) << (group - 1)
-	if groups&supportedGroups != groups {
-		return syserr.ErrNotSupported
+	bit := uint64(1) << (group - 1)
+	if supported&bit == 0 {
+		if s.Protocol() != linux.NETLINK_GENERIC {
+			return syserr.ErrNotSupported
+		}
+		if option == linux.NETLINK_ADD_MEMBERSHIP {
+			return syserr.ErrNoFileOrDir
+		}
+		return nil
 	}
-	if err := s.checkMcastSupport(); err != nil {
-		return err
-	}
-
-	oldGroups := s.groups.Load()
-	s.groups.Store(oldGroups | groups)
-	if oldGroups == 0 {
-		s.netns.NetlinkMcastTable().AddSocket(s)
-	}
-	return nil
-}
-
-// preconditions: the netlink multicast table is locked.
-func (s *Socket) leaveGroup(group uint32) *syserr.Error {
-	if group == 0 || group > 64 {
-		return syserr.ErrInvalidArgument
-	}
-	groups := uint64(1) << (group - 1)
-	if groups&supportedGroups != groups {
-		return syserr.ErrNotSupported
-	}
-	if err := s.checkMcastSupport(); err != nil {
-		return err
-	}
-
-	s.groups.Store(s.groups.Load() &^ groups)
-	if s.groups.Load() == 0 {
-		s.netns.NetlinkMcastTable().RemoveSocket(s)
-	}
+	s.netns.NetlinkMcastTable().WithTableLocked(func() {
+		if option == linux.NETLINK_ADD_MEMBERSHIP {
+			s.setGroupsLocked(s.groups.Load() | bit)
+		} else {
+			s.setGroupsLocked(s.groups.Load() &^ bit)
+		}
+	})
 	return nil
 }
 
@@ -502,19 +479,28 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 		return err
 	}
 
-	if a.Groups != 0 {
-		var err *syserr.Error
-		s.netns.NetlinkMcastTable().WithTableLocked(func() {
-			err = s.joinGroups(uint64(a.Groups))
-		})
-		if err != nil {
-			return err
+	groups := uint64(a.Groups)
+	if groups != 0 {
+		supported := s.multicastGroups()
+		if supported == 0 {
+			return syserr.ErrNotSupported
+		}
+		s.groupsAllocated.Store(true)
+		if s.Protocol() == linux.NETLINK_GENERIC {
+			groups &= supported
+		} else if groups&^supported != 0 {
+			return syserr.ErrNotSupported
 		}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.bindPortLocked(t, int32(a.PortID))
+	s.netns.NetlinkMcastTable().WithTableLocked(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err = s.bindPortLocked(t, int32(a.PortID)); err == nil {
+			s.setGroupsLocked(groups)
+		}
+	})
+	return err
 }
 
 // Connect implements socket.Socket.Connect.
@@ -598,6 +584,9 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 	case linux.SOL_NETLINK:
 		switch name {
 		case linux.NETLINK_LIST_MEMBERSHIPS:
+			if !s.groupsAllocated.Load() {
+				return primitive.AsByteSlice(nil), nil
+			}
 			return &memberships{Uint64: primitive.Uint64(s.groups.Load())}, nil
 
 		case linux.NETLINK_CAP_ACK:
@@ -735,27 +724,11 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 		}
 	case linux.SOL_NETLINK:
 		switch name {
-		case linux.NETLINK_ADD_MEMBERSHIP:
+		case linux.NETLINK_ADD_MEMBERSHIP, linux.NETLINK_DROP_MEMBERSHIP:
 			if len(opt) < sizeOfInt32 {
 				return syserr.ErrInvalidArgument
 			}
-			group := hostarch.ByteOrder.Uint32(opt)
-			var err *syserr.Error
-			s.netns.NetlinkMcastTable().WithTableLocked(func() {
-				err = s.joinGroup(group)
-			})
-			return err
-
-		case linux.NETLINK_DROP_MEMBERSHIP:
-			if len(opt) < sizeOfInt32 {
-				return syserr.ErrInvalidArgument
-			}
-			group := hostarch.ByteOrder.Uint32(opt)
-			var err *syserr.Error
-			s.netns.NetlinkMcastTable().WithTableLocked(func() {
-				err = s.leaveGroup(group)
-			})
-			return err
+			return s.setMembership(name, hostarch.ByteOrder.Uint32(opt))
 
 		case linux.NETLINK_CAP_ACK:
 			s.capAck.Store(len(opt) >= sizeOfInt32 && hostarch.ByteOrder.Uint32(opt) != 0)
@@ -784,6 +757,7 @@ func (s *Socket) GetSockName(t *kernel.Task) (linux.SockAddr, uint32, *syserr.Er
 	sa := &linux.SockAddrNetlink{
 		Family: linux.AF_NETLINK,
 		PortID: uint32(s.portID),
+		Groups: uint32(s.groups.Load()),
 	}
 	return sa, uint32(sa.SizeBytes()), nil
 }
@@ -1055,8 +1029,8 @@ func (s *Socket) sendMsg(ctx context.Context, src usermem.IOSequence, to []byte,
 			// man 7 netlink: "Since Linux 2.6.13, messages can't be broadcast to multiple groups"
 			// So we pick one like Linux.
 			dstGroup = bits.TrailingZeros32(a.Groups) + 1
-			if err := s.checkMcastSupport(); err != nil {
-				return 0, err
+			if s.multicastGroups() == 0 {
+				return 0, syserr.ErrNotSupported
 			}
 			if !s.netns.HasCapability(ctx, linux.CAP_NET_ADMIN) {
 				return 0, syserr.ErrNotPermitted
