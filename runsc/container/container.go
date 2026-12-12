@@ -273,6 +273,9 @@ func New(conf *config.Config, args Args) (*Container, error) {
 		if len(args.PassFiles) > 0 || args.ExecFile != nil {
 			return nil, fmt.Errorf("PassFiles and ExecFile cannot be set with NoRootContainer: there is no root container process to pass them to")
 		}
+		if conf.InitPtracePolicy == config.InitPtraceDenyAttach {
+			return nil, fmt.Errorf("--init-ptrace-policy=deny-attach cannot be used with NoRootContainer: there is no root PID namespace init process")
+		}
 	}
 
 	c := &Container{

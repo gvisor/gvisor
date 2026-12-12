@@ -340,17 +340,20 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	// Releasing the MM unblocks a blocked CLONE_VFORK parent.
 	t.unstopVforkParent()
 
-	t.FSContext().DecRef(t)
 	t.mu.Lock()
-	fdt := t.fdTable
-	t.fdTable = nil
+	fsc := t.FSContext()
+	if fsc != nil {
+		// Keep t.fsContext non-nil after exit (see FSContext.DecRef); clearing
+		// t.fdTable below in the same t.mu critical section marks both
+		// resources as released for init-ptrace checks.
+		fsc.initRefs.add(t.tg == t.k.globalInit, -1)
+	}
+	fdt := t.replaceFDTableLocked(nil)
 	t.mu.Unlock()
+	if fsc != nil {
+		fsc.DecRef(t)
+	}
 	if fdt != nil {
-		if t.tg == t.k.globalInit {
-			fdt.globalInitRefs.Add(-1)
-		} else {
-			fdt.nonInitRefs.Add(-1)
-		}
 		fdt.DecRef(t)
 	}
 

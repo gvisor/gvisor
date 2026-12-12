@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1836,9 +1837,10 @@ func TestSignalUnkillablePolicyForcedSignals(t *testing.T) {
 // container process or its rootfs are refused rather than dropped.
 func TestNoRootContainerRejectsRootArgs(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		args    Args
-		wantErr string
+		name      string
+		args      Args
+		configure func(*config.Config)
+		wantErr   string
 	}{
 		{
 			name:    "console socket",
@@ -1855,9 +1857,19 @@ func TestNoRootContainerRejectsRootArgs(t *testing.T) {
 			args:    Args{ExecFile: os.Stdin},
 			wantErr: "PassFiles and ExecFile cannot be set with NoRootContainer",
 		},
+		{
+			name: "init ptrace policy deny-attach",
+			configure: func(c *config.Config) {
+				c.InitPtracePolicy = config.InitPtraceDenyAttach
+			},
+			wantErr: "--init-ptrace-policy=deny-attach cannot be used with NoRootContainer",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := testutil.TestConfig(t)
+			if tc.configure != nil {
+				tc.configure(conf)
+			}
 			rootDir, cleanupRoot, err := testutil.SetupRootDir()
 			if err != nil {
 				t.Fatalf("error creating root dir: %v", err)
@@ -1956,12 +1968,14 @@ func TestSignalUnkillablePolicyFaultKillsInit(t *testing.T) {
 
 // TestInitPtracePolicy verifies InitPtracePolicy enforcement against root PID 1:
 //   - Under InitPtraceDenyAttach, a root peer with CAP_SYS_PTRACE cannot
-//     perform PTRACE_MODE_ATTACH operations or traverse /proc/1/fd/* symlinks
-//     against PID 1, while read-only metadata (/proc/1/maps and readlink on
+//     perform PTRACE_MODE_ATTACH operations or traverse
+//     /proc/[pid]/{fd/*,exe,cwd,root} symlinks against PID 1 or children
+//     sharing its MemoryManager, FDTable, or FSContext (until they exec or
+//     unshare), while read-only metadata (/proc/1/maps and readlink on
 //     /proc/1/fd/*), attaching to non-init root PID namespace peers, and
 //     attaching to child PID namespace inits continue to succeed.
 //   - Under InitPtraceAllow, a root peer with CAP_SYS_PTRACE can attach to and
-//     traverse /proc/1/fd/* of PID 1.
+//     traverse /proc/1/{fd/*,exe,cwd,root} of PID 1.
 func TestInitPtracePolicy(t *testing.T) {
 	app, err := testutil.FindFile("test/cmd/test_app/test_app")
 	if err != nil {
@@ -2023,6 +2037,87 @@ func TestInitPtracePolicy(t *testing.T) {
 					t.Fatalf("ptrace-probe on non-init peer %d failed: %v, output: %s", peerPID, err, out)
 				}
 			})
+
+			for _, mode := range []string{"vfork", "files", "fs"} {
+				t.Run("DenyAttachBlocksSharedChild_"+mode, func(t *testing.T) {
+					testConf := *conf
+					testConf.InitPtracePolicy = config.InitPtraceDenyAttach
+
+					workDir, err := os.MkdirTemp(testutil.TmpDir(), "ptrace-clone")
+					if err != nil {
+						t.Fatalf("os.MkdirTemp failed: %v", err)
+					}
+					defer os.RemoveAll(workDir)
+					if err := os.Chmod(workDir, 0777); err != nil {
+						t.Fatalf("os.Chmod failed: %v", err)
+					}
+					readyPath := filepath.Join(workDir, "ready")
+					goPath := filepath.Join(workDir, "go.fifo")
+					donePath := filepath.Join(workDir, "done")
+					logPath := filepath.Join(workDir, "init.log")
+
+					initCmd := fmt.Sprintf(
+						"exec 0</dev/null 1>%q 2>&1; exec %q ptrace-probe --clone-mode=%q --clone-ready=%q --clone-go=%q --clone-done=%q",
+						logPath, app, mode, readyPath, goPath, donePath,
+					)
+					spec := testutil.NewSpecWithArgs("/bin/sh", "-c", initCmd)
+					_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &testConf)
+					if err != nil {
+						t.Fatalf("error setting up container: %v", err)
+					}
+					defer cleanup()
+					cont, err := New(&testConf, Args{
+						ID:        testutil.RandomContainerID(),
+						Spec:      spec,
+						BundleDir: bundleDir,
+					})
+					if err != nil {
+						t.Fatalf("error creating container: %v", err)
+					}
+					defer cont.Destroy()
+					if err := cont.Start(&testConf); err != nil {
+						t.Fatalf("error starting container: %v", err)
+					}
+
+					var childPID uint32
+					if err := testutil.Poll(func() error {
+						b, err := os.ReadFile(readyPath)
+						if err != nil {
+							return err
+						}
+						if len(b) != 4 {
+							return fmt.Errorf("ready file has %d bytes, want 4", len(b))
+						}
+						childPID = binary.LittleEndian.Uint32(b)
+						return nil
+					}, 15*time.Second); err != nil {
+						initLog, _ := os.ReadFile(logPath)
+						t.Fatalf("timed out waiting for %s child PID: %v (init log: %s)", mode, err, initLog)
+					}
+					if out, err := executeCombinedOutput(&testConf, cont, nil, app, "ptrace-probe", fmt.Sprintf("--pid=%d", childPID), "--expect-attach=deny"); err != nil {
+						t.Fatalf("ptrace-probe on shared %s child %d failed: %v, output: %s", mode, childPID, err, out)
+					}
+					if out, err := executeCombinedOutput(&testConf, cont, nil, "/bin/sh", "-c", fmt.Sprintf("printf x > %q", goPath)); err != nil {
+						t.Fatalf("signaling %s child via %s failed: %v, output: %s", mode, goPath, err, out)
+					}
+					if err := testutil.Poll(func() error {
+						b, err := os.ReadFile(donePath)
+						if err != nil {
+							return err
+						}
+						if len(b) < 1 {
+							return fmt.Errorf("done file is still empty")
+						}
+						return nil
+					}, 15*time.Second); err != nil {
+						initLog, _ := os.ReadFile(logPath)
+						t.Fatalf("timed out waiting for %s child to detach shared resource: %v (init log: %s)", mode, err, initLog)
+					}
+					if out, err := executeCombinedOutput(&testConf, cont, nil, app, "ptrace-probe", fmt.Sprintf("--pid=%d", childPID), "--expect-attach=allow"); err != nil {
+						t.Fatalf("ptrace-probe on %s child %d after exec/unshare failed: %v, output: %s", mode, childPID, err, out)
+					}
+				})
+			}
 
 			t.Run("AllowPolicyPermitsPeerAttach", func(t *testing.T) {
 				cont, testConf := startSleep(t, conf, config.InitPtraceAllow)

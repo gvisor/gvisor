@@ -195,10 +195,10 @@ type Kernel struct {
 	// signals under Linux SIGNAL_UNKILLABLE semantics (see SignalUnkillablePolicy).
 	signalUnkillable SignalUnkillablePolicy
 
-	// initPtrace controls PTRACE_MODE_ATTACH access and /proc/[pid]/fd/*
-	// symlink traversal against the root PID namespace init process from other
-	// thread groups (see InitPtracePolicy). Mutable before Start via
-	// SetInitPtracePolicy; immutable thereafter.
+	// initPtrace controls PTRACE_MODE_ATTACH access and
+	// /proc/[pid]/{fd/*,exe,cwd,root} symlink traversal against the root PID
+	// namespace init process from other thread groups (see InitPtracePolicy).
+	// Mutable before Start via SetInitPtracePolicy; immutable thereafter.
 	initPtrace InitPtracePolicy
 
 	// dumpGoroutinesSignal is the signal that triggers a non-fatal goroutine
@@ -226,7 +226,7 @@ type Kernel struct {
 	globalInit *ThreadGroup
 
 	// globalInitMM is the MemoryManager currently in use by globalInit, or nil
-	// if globalInit has not been created or has exited.
+	// if globalInit has not been created or has been reaped.
 	globalInitMM atomic.Pointer[mm.MemoryManager] `state:".(*mm.MemoryManager)"`
 
 	// syslog is the kernel log.
@@ -535,7 +535,8 @@ const (
 )
 
 // InitPtracePolicy controls whether other thread groups may attach to or
-// traverse /proc/[pid]/fd/* symlinks of the root PID namespace init process.
+// traverse /proc/[pid]/{fd/*,exe,cwd,root} symlinks of the root PID namespace
+// init process.
 type InitPtracePolicy int
 
 // InitPtracePolicy values.
@@ -547,12 +548,13 @@ const (
 	// InitPtraceDenyAttach denies PTRACE_MODE_ATTACH operations (including
 	// ptrace(2) attach, seize, and traceme, /proc/[pid]/mem opens and I/O on
 	// pre-opened handles, process_vm_readv(2), process_vm_writev(2), and
-	// pidfd_getfd(2)) as well as /proc/[pid]/fd/* symlink traversal against
-	// the root PID namespace init process and any other thread group sharing
-	// its MemoryManager or FDTable, regardless of CAP_SYS_PTRACE. Read-only
-	// /proc metadata (such as /proc/1/maps and readlink on /proc/1/fd/*),
-	// same-thread-group access, and tracing of unrelated peers or child PID
-	// namespace init processes are unaffected.
+	// pidfd_getfd(2)) as well as /proc/[pid]/{fd/*,exe,cwd,root} symlink
+	// traversal (and readlink on exe, cwd, and root) against the root PID
+	// namespace init process and any other thread group sharing its
+	// MemoryManager, FDTable, or FSContext, regardless of CAP_SYS_PTRACE.
+	// Read-only /proc metadata (such as /proc/1/maps and readlink on
+	// /proc/1/fd/*), same-thread-group access, and tracing of unrelated peers
+	// or child PID namespace init processes are unaffected.
 	InitPtraceDenyAttach
 )
 
@@ -614,9 +616,9 @@ type InitKernelArgs struct {
 	// signals under Linux SIGNAL_UNKILLABLE semantics.
 	SignalUnkillable SignalUnkillablePolicy
 
-	// InitPtrace controls PTRACE_MODE_ATTACH access and /proc/[pid]/fd/*
-	// symlink traversal against the root PID namespace init process from other
-	// thread groups.
+	// InitPtrace controls PTRACE_MODE_ATTACH access and
+	// /proc/[pid]/{fd/*,exe,cwd,root} symlink traversal against the root PID
+	// namespace init process from other thread groups.
 	InitPtrace InitPtracePolicy
 
 	// DumpGoroutinesSignal is the signal that triggers a non-fatal goroutine
@@ -1699,12 +1701,14 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 	if k.globalInit == nil && !k.tasks.Root.noInit {
 		k.globalInit = tg
 		if m := t.MemoryManager(); m != nil {
-			m.MarkInitFDTableShared()
+			m.MarkInitResourceShared()
 			k.globalInitMM.Store(m)
 		}
 		if fdt := t.FDTable(); fdt != nil {
-			fdt.globalInitRefs.Add(1)
-			fdt.nonInitRefs.Add(-1)
+			fdt.initRefs.promoteToGlobalInit()
+		}
+		if fsc := t.FSContext(); fsc != nil {
+			fsc.initRefs.promoteToGlobalInit()
 		}
 	}
 	return tg, tgid, nil
@@ -2268,8 +2272,11 @@ func (k *Kernel) SetInitPtracePolicy(p InitPtracePolicy) {
 	if p != InitPtraceAllow && p != InitPtraceDenyAttach {
 		panic(fmt.Sprintf("invalid init ptrace policy %d", p))
 	}
+	if k.initPtrace == InitPtraceDenyAttach && p == InitPtraceAllow {
+		log.Warningf("SECURITY: downgrading init ptrace policy from deny-attach to allow.")
+	}
 	k.initPtrace = p
-	if p != InitPtraceDenyAttach || k.globalInit == nil || k.tasks == nil {
+	if p != InitPtraceDenyAttach || k.globalInit == nil {
 		return
 	}
 	k.tasks.mu.Lock()
@@ -2277,11 +2284,10 @@ func (k *Kernel) SetInitPtracePolicy(p InitPtracePolicy) {
 	var toDetach []*Task
 	for task := range k.tasks.Root.tids {
 		tracer := task.Tracer()
-		if tracer == nil || tracer.tg == task.tg {
+		if tracer == nil {
 			continue
 		}
-		taskMM, _, taskFDT := task.ptraceTargetState()
-		if !tracer.initPtraceAllowedLocked(task, true /* attach */, taskMM, taskFDT) {
+		if !tracer.initPtraceAllowed(task, true /* attach */, nil, true /* tasksLocked */) {
 			toDetach = append(toDetach, task)
 		}
 	}

@@ -35,12 +35,19 @@ type ptraceTestSetup struct {
 	vforkChild            *Task
 	cloneFilesKid         *Task
 	cloneFilesUnsharedSib *Task
+	cloneFSKid            *Task
+	cloneFSUnsharedSib    *Task
 	initMM                *mm.MemoryManager
 	cloneFilesMM          *mm.MemoryManager
+	cloneFSMM             *mm.MemoryManager
 	otherMM               *mm.MemoryManager
 }
 
 func newPtraceTestSetup(policy InitPtracePolicy) *ptraceTestSetup {
+	return newPtraceTestSetupWithOptions(policy, true /* withResourcePeers */, vfs.VirtualDentry{})
+}
+
+func newPtraceTestSetupWithOptions(policy InitPtracePolicy, withResourcePeers bool, rootVD vfs.VirtualDentry) *ptraceTestSetup {
 	rootUserNS := auth.NewRootUserNamespace()
 	rootCreds := auth.NewRootCredentials(rootUserNS)
 	rootPIDNS := NewRootPIDNamespace(rootUserNS)
@@ -57,59 +64,71 @@ func newPtraceTestSetup(policy InitPtracePolicy) *ptraceTestSetup {
 	initMM := &mm.MemoryManager{}
 	initMM.SetDumpability(mm.UserDumpable)
 	initMM.SetUserNamespace(rootUserNS)
-	initMM.MarkInitFDTableShared()
-	cloneFilesMM := &mm.MemoryManager{}
-	cloneFilesMM.SetDumpability(mm.UserDumpable)
-	cloneFilesMM.SetUserNamespace(rootUserNS)
-	cloneFilesMM.MarkInitFDTableShared()
+	initMM.MarkInitResourceShared()
 	otherMM := &mm.MemoryManager{}
 	otherMM.SetDumpability(mm.UserDumpable)
 	otherMM.SetUserNamespace(rootUserNS)
+
 	initFDT := k.NewFDTable()
-	initFDT.IncRef()              // initWorker
-	initFDT.IncRef()              // cloneFilesKid
-	initFDT.globalInitRefs.Add(2) // initLeader + initWorker
-	initFDT.nonInitRefs.Add(1)    // cloneFilesKid
-
-	newNonInitFDT := func() *FDTable {
-		fdt := k.NewFDTable()
-		fdt.nonInitRefs.Add(1)
-		return fdt
+	initFDT.IncRef() // initWorker
+	if withResourcePeers {
+		initFDT.IncRef() // cloneFilesKid
 	}
 
-	makeTask := func(tg *ThreadGroup, m *mm.MemoryManager, fdt *FDTable) *Task {
-		task := &Task{
-			k:            k,
-			userDumpable: true,
-			image:        TaskImage{MemoryManager: m},
-			fdTable:      fdt,
+	newFSC := func() *FSContext {
+		if rootVD.Ok() {
+			return NewFSContext(rootVD, rootVD, 0022)
 		}
-		task.tg = tg
-		task.creds.Store(rootCreds)
-		return task
+		fsc := &FSContext{}
+		fsc.InitRefs()
+		return fsc
 	}
-	makeTG := func(pidns *PIDNamespace, m *mm.MemoryManager, fdt *FDTable) *Task {
-		tg := &ThreadGroup{
-			threadGroupNode: threadGroupNode{pidns: pidns},
-			signalHandlers:  NewSignalHandlers(),
-		}
-		leader := makeTask(tg, m, fdt)
-		tg.leader = leader
-		tg.tasks.PushBack(leader)
-		return leader
+	initFSC := newFSC()
+	initFSC.IncRef() // initWorker
+	if withResourcePeers {
+		initFSC.IncRef() // cloneFSKid
 	}
 
 	initTG := &ThreadGroup{
 		threadGroupNode: threadGroupNode{pidns: rootPIDNS},
 		signalHandlers:  NewSignalHandlers(),
 	}
-	initLeader := makeTask(initTG, initMM, initFDT)
-	initTG.leader = initLeader
-	initTG.tasks.PushBack(initLeader)
-	initWorker := makeTask(initTG, initMM, initFDT)
-	initTG.tasks.PushBack(initWorker)
 	k.globalInit = initTG
 	k.globalInitMM.Store(initMM)
+
+	makeTask := func(tg *ThreadGroup, m *mm.MemoryManager, fdt *FDTable, fsc *FSContext) *Task {
+		task := &Task{
+			k:            k,
+			userDumpable: true,
+			image:        TaskImage{MemoryManager: m},
+		}
+		task.tg = tg
+		task.creds.Store(rootCreds)
+		task.mu.Lock()
+		task.replaceFDTableLocked(fdt)
+		task.replaceFSContextLocked(fsc)
+		if m != nil && task.sharesGlobalInitResourcesLocked() {
+			m.MarkInitResourceShared()
+		}
+		task.mu.Unlock()
+		return task
+	}
+	makeTG := func(pidns *PIDNamespace, m *mm.MemoryManager, fdt *FDTable, fsc *FSContext) *Task {
+		tg := &ThreadGroup{
+			threadGroupNode: threadGroupNode{pidns: pidns},
+			signalHandlers:  NewSignalHandlers(),
+		}
+		leader := makeTask(tg, m, fdt, fsc)
+		tg.leader = leader
+		tg.tasks.PushBack(leader)
+		return leader
+	}
+
+	initLeader := makeTask(initTG, initMM, initFDT, initFSC)
+	initTG.leader = initLeader
+	initTG.tasks.PushBack(initLeader)
+	initWorker := makeTask(initTG, initMM, initFDT, initFSC)
+	initTG.tasks.PushBack(initWorker)
 
 	rootPIDNS.tasks = map[ThreadID]*Task{}
 	rootPIDNS.tids = map[*Task]ThreadID{}
@@ -124,21 +143,39 @@ func newPtraceTestSetup(policy InitPtracePolicy) *ptraceTestSetup {
 		nextTID++
 	}
 
-	peer := makeTG(rootPIDNS, otherMM, newNonInitFDT())
-	peer2 := makeTG(rootPIDNS, otherMM, newNonInitFDT())
+	peer := makeTG(rootPIDNS, otherMM, k.NewFDTable(), newFSC())
+	peer2 := makeTG(rootPIDNS, otherMM, k.NewFDTable(), newFSC())
 
 	childPIDNS := &PIDNamespace{
 		owner:  ts,
 		parent: rootPIDNS,
 		userns: rootUserNS,
 	}
-	childInit := makeTG(childPIDNS, otherMM, newNonInitFDT())
-	vforkChild := makeTG(rootPIDNS, initMM, newNonInitFDT())
-	cloneFilesKid := makeTG(rootPIDNS, cloneFilesMM, initFDT)
-	cloneFilesUnsharedSib := makeTask(cloneFilesKid.tg, cloneFilesMM, newNonInitFDT())
-	cloneFilesKid.tg.tasks.PushBack(cloneFilesUnsharedSib)
+	childInit := makeTG(childPIDNS, otherMM, k.NewFDTable(), newFSC())
+	vforkChild := makeTG(rootPIDNS, initMM, k.NewFDTable(), newFSC())
+	tasks := []*Task{initLeader, initWorker, peer, peer2, childInit, vforkChild}
 
-	for _, task := range []*Task{initLeader, initWorker, peer, peer2, childInit, vforkChild, cloneFilesKid, cloneFilesUnsharedSib} {
+	var cloneFilesKid, cloneFilesUnsharedSib, cloneFSKid, cloneFSUnsharedSib *Task
+	var cloneFilesMM, cloneFSMM *mm.MemoryManager
+	if withResourcePeers {
+		cloneFilesMM = &mm.MemoryManager{}
+		cloneFilesMM.SetDumpability(mm.UserDumpable)
+		cloneFilesMM.SetUserNamespace(rootUserNS)
+		cloneFilesKid = makeTG(rootPIDNS, cloneFilesMM, initFDT, newFSC())
+		cloneFilesUnsharedSib = makeTask(cloneFilesKid.tg, cloneFilesMM, k.NewFDTable(), newFSC())
+		cloneFilesKid.tg.tasks.PushBack(cloneFilesUnsharedSib)
+
+		cloneFSMM = &mm.MemoryManager{}
+		cloneFSMM.SetDumpability(mm.UserDumpable)
+		cloneFSMM.SetUserNamespace(rootUserNS)
+		cloneFSKid = makeTG(rootPIDNS, cloneFSMM, k.NewFDTable(), initFSC)
+		cloneFSUnsharedSib = makeTask(cloneFSKid.tg, cloneFSMM, k.NewFDTable(), newFSC())
+		cloneFSKid.tg.tasks.PushBack(cloneFSUnsharedSib)
+
+		tasks = append(tasks, cloneFilesKid, cloneFilesUnsharedSib, cloneFSKid, cloneFSUnsharedSib)
+	}
+
+	for _, task := range tasks {
 		register(task)
 	}
 
@@ -152,8 +189,11 @@ func newPtraceTestSetup(policy InitPtracePolicy) *ptraceTestSetup {
 		vforkChild:            vforkChild,
 		cloneFilesKid:         cloneFilesKid,
 		cloneFilesUnsharedSib: cloneFilesUnsharedSib,
+		cloneFSKid:            cloneFSKid,
+		cloneFSUnsharedSib:    cloneFSUnsharedSib,
 		initMM:                initMM,
 		cloneFilesMM:          cloneFilesMM,
+		cloneFSMM:             cloneFSMM,
 		otherMM:               otherMM,
 	}
 }
@@ -226,6 +266,30 @@ func TestInitPtracePolicy(t *testing.T) {
 			target:    func(s *ptraceTestSetup) *Task { return s.cloneFilesUnsharedSib },
 			attach:    true,
 			wantAllow: false,
+		},
+		{
+			name:      "deny attach blocks root peer attach to CLONE_FS child sharing global init FSContext",
+			policy:    InitPtraceDenyAttach,
+			caller:    func(s *ptraceTestSetup) *Task { return s.peer },
+			target:    func(s *ptraceTestSetup) *Task { return s.cloneFSKid },
+			attach:    true,
+			wantAllow: false,
+		},
+		{
+			name:      "deny attach blocks root peer attach to unshared sibling thread in CLONE_FS thread group",
+			policy:    InitPtraceDenyAttach,
+			caller:    func(s *ptraceTestSetup) *Task { return s.peer },
+			target:    func(s *ptraceTestSetup) *Task { return s.cloneFSUnsharedSib },
+			attach:    true,
+			wantAllow: false,
+		},
+		{
+			name:      "deny attach allows read access to CLONE_FS child",
+			policy:    InitPtraceDenyAttach,
+			caller:    func(s *ptraceTestSetup) *Task { return s.peer },
+			target:    func(s *ptraceTestSetup) *Task { return s.cloneFSKid },
+			attach:    false,
+			wantAllow: true,
 		},
 		{
 			name:      "deny attach allows global init to attach to CLONE_VM child",
@@ -306,7 +370,8 @@ func TestInitPtracePolicy(t *testing.T) {
 			if tc.noGlobal {
 				s.k.globalInit = nil
 				s.k.globalInitMM.Store(nil)
-				s.initLeader.fdTable.globalInitRefs.Store(0)
+				s.initLeader.fdTable.initRefs.globalInitRefs.Store(0)
+				s.initLeader.FSContext().initRefs.globalInitRefs.Store(0)
 			}
 			if tc.ptracerAny {
 				noCapCreds := auth.NewUserCredentials(0, 0, nil, nil, s.k.rootUserNamespace)
@@ -331,6 +396,44 @@ func TestInitPtracePolicy(t *testing.T) {
 	}
 }
 
+func TestInitPtracePolicyWithoutResourcePeers(t *testing.T) {
+	s := newPtraceTestSetupWithOptions(InitPtraceDenyAttach, false /* withResourcePeers */, vfs.VirtualDentry{})
+	if got := s.initLeader.fdTable.initRefs.nonInitRefs.Load(); got != 0 {
+		t.Fatalf("initFDT.initRefs.nonInitRefs = %d, want 0", got)
+	}
+	if got := s.initLeader.FSContext().initRefs.nonInitRefs.Load(); got != 0 {
+		t.Fatalf("initFSC.initRefs.nonInitRefs = %d, want 0", got)
+	}
+	s.k.tasks.mu.RLock()
+	hasPeers := s.k.globalInitHasResourcePeersLocked()
+	s.k.tasks.mu.RUnlock()
+	if hasPeers {
+		t.Fatalf("globalInitHasResourcePeersLocked() = true, want false")
+	}
+
+	if s.peer.CanTrace(s.vforkChild, true) {
+		t.Errorf("peer.CanTrace(vforkChild, true) = true, want false")
+	}
+	s.k.tasks.mu.RLock()
+	vforkLocked := s.peer.canTraceLocked(s.vforkChild, true)
+	s.k.tasks.mu.RUnlock()
+	if vforkLocked {
+		t.Errorf("peer.canTraceLocked(vforkChild, true) = true, want false")
+	}
+	if s.peer.InitPtraceAllowsMM(s.initMM) {
+		t.Errorf("peer.InitPtraceAllowsMM(initMM) = true, want false")
+	}
+	if s.peer.InitPtraceAllowsProcLink(s.vforkChild) {
+		t.Errorf("peer.InitPtraceAllowsProcLink(vforkChild) = true, want false")
+	}
+	if !s.initLeader.CanTrace(s.vforkChild, true) {
+		t.Errorf("initLeader.CanTrace(vforkChild, true) = false, want true")
+	}
+	if !s.peer.CanTrace(s.peer2, true) {
+		t.Errorf("peer.CanTrace(peer2, true) = false, want true")
+	}
+}
+
 func TestInitPtraceAllowsMM(t *testing.T) {
 	s := newPtraceTestSetup(InitPtraceDenyAttach)
 	if s.peer.InitPtraceAllowsMM(s.initMM) {
@@ -338,6 +441,9 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 	}
 	if s.peer.InitPtraceAllowsMM(s.cloneFilesMM) {
 		t.Errorf("peer.InitPtraceAllowsMM(cloneFilesMM) = true, want false while cloneFilesKid shares init FDTable")
+	}
+	if s.peer.InitPtraceAllowsMM(s.cloneFSMM) {
+		t.Errorf("peer.InitPtraceAllowsMM(cloneFSMM) = true, want false while cloneFSKid shares init FSContext")
 	}
 	if !s.vforkChild.InitPtraceAllowsMM(s.initMM) {
 		t.Errorf("vforkChild.InitPtraceAllowsMM(initMM) = false, want true for its own MM")
@@ -347,6 +453,12 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 	}
 	if !s.cloneFilesUnsharedSib.InitPtraceAllowsMM(s.cloneFilesMM) {
 		t.Errorf("cloneFilesUnsharedSib.InitPtraceAllowsMM(cloneFilesMM) = false, want true for its own MM")
+	}
+	if !s.cloneFSKid.InitPtraceAllowsMM(s.cloneFSMM) {
+		t.Errorf("cloneFSKid.InitPtraceAllowsMM(cloneFSMM) = false, want true for its own MM")
+	}
+	if !s.cloneFSUnsharedSib.InitPtraceAllowsMM(s.cloneFSMM) {
+		t.Errorf("cloneFSUnsharedSib.InitPtraceAllowsMM(cloneFSMM) = false, want true for its own MM")
 	}
 	if !s.peer.InitPtraceAllowsMM(s.otherMM) {
 		t.Errorf("peer.InitPtraceAllowsMM(otherMM) = false, want true")
@@ -360,6 +472,9 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 	if !s.initLeader.InitPtraceAllowsMM(s.cloneFilesMM) {
 		t.Errorf("initLeader.InitPtraceAllowsMM(cloneFilesMM) = false, want true")
 	}
+	if !s.initLeader.InitPtraceAllowsMM(s.cloneFSMM) {
+		t.Errorf("initLeader.InitPtraceAllowsMM(cloneFSMM) = false, want true")
+	}
 
 	// Verify the check stays bound to the MM referenced by the handle: if the
 	// CLONE_FILES task execs into a new MM while an unrelated task retains the
@@ -367,7 +482,7 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 	execMM := &mm.MemoryManager{}
 	execMM.SetDumpability(mm.UserDumpable)
 	execMM.SetUserNamespace(s.k.rootUserNamespace)
-	execMM.MarkInitFDTableShared()
+	execMM.MarkInitResourceShared()
 	s.cloneFilesKid.image.MemoryManager = execMM
 	s.cloneFilesUnsharedSib.image.MemoryManager = execMM
 	s.peer2.image.MemoryManager = s.cloneFilesMM
@@ -387,8 +502,8 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 
 	t.Run("UnrelatedMMSkipsTaskScan", func(t *testing.T) {
 		s2 := newPtraceTestSetup(InitPtraceDenyAttach)
-		if s2.otherMM.InitFDTableShared() {
-			t.Fatalf("unrelated otherMM unexpectedly marked InitFDTableShared")
+		if s2.otherMM.InitResourceShared() {
+			t.Fatalf("unrelated otherMM unexpectedly marked InitResourceShared")
 		}
 		// Insert a nil sentinel into Root.tids: iterating Root.tids would
 		// dereference nil, so passing proves unrelated MMs and peers return in
@@ -399,9 +514,8 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 		if !s2.cloneFilesKid.InitPtraceAllowsMM(s2.otherMM) {
 			t.Errorf("cloneFilesKid.InitPtraceAllowsMM(otherMM) = false, want true")
 		}
-		allowed, decided := s2.peer.initPtraceAllowedFast(s2.peer2, true, s2.otherMM, s2.peer2.fdTable)
-		if !allowed || !decided {
-			t.Errorf("initPtraceAllowedFast(peer2) = (%t, %t), want (true, true)", allowed, decided)
+		if !s2.peer.CanTrace(s2.peer2, true) {
+			t.Errorf("peer.CanTrace(peer2, true) = false, want true")
 		}
 	})
 
@@ -411,7 +525,7 @@ func TestInitPtraceAllowsMM(t *testing.T) {
 	}
 }
 
-func TestInitPtraceAllowsProcFD(t *testing.T) {
+func TestInitPtraceAllowsProcLink(t *testing.T) {
 	s := newPtraceTestSetup(InitPtraceDenyAttach)
 	for _, tc := range []struct {
 		name      string
@@ -450,6 +564,18 @@ func TestInitPtraceAllowsProcFD(t *testing.T) {
 			wantAllow: false,
 		},
 		{
+			name:      "peer to CLONE_FS child denied",
+			caller:    s.peer,
+			target:    s.cloneFSKid,
+			wantAllow: false,
+		},
+		{
+			name:      "peer to unshared sibling in CLONE_FS TG denied",
+			caller:    s.peer,
+			target:    s.cloneFSUnsharedSib,
+			wantAllow: false,
+		},
+		{
 			name:      "same thread group allowed",
 			caller:    s.initWorker,
 			target:    s.initLeader,
@@ -481,15 +607,15 @@ func TestInitPtraceAllowsProcFD(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.caller.InitPtraceAllowsProcFD(tc.target); got != tc.wantAllow {
-				t.Errorf("InitPtraceAllowsProcFD() = %t, want %t", got, tc.wantAllow)
+			if got := tc.caller.InitPtraceAllowsProcLink(tc.target); got != tc.wantAllow {
+				t.Errorf("InitPtraceAllowsProcLink() = %t, want %t", got, tc.wantAllow)
 			}
 		})
 	}
 
 	s.k.SetInitPtracePolicy(InitPtraceAllow)
-	if !s.peer.InitPtraceAllowsProcFD(s.initLeader) {
-		t.Errorf("peer.InitPtraceAllowsProcFD(initLeader) under allow = false, want true")
+	if !s.peer.InitPtraceAllowsProcLink(s.initLeader) {
+		t.Errorf("peer.InitPtraceAllowsProcLink(initLeader) under allow = false, want true")
 	}
 }
 
@@ -527,6 +653,18 @@ func TestInitPtraceTraceme(t *testing.T) {
 		}
 		if s.cloneFilesUnsharedSib.Tracer() != nil {
 			t.Errorf("cloneFilesUnsharedSib unexpectedly gained a tracer")
+		}
+	})
+
+	t.Run("NonInitParentDeniedOnSharedFSContext", func(t *testing.T) {
+		s := newPtraceTestSetup(InitPtraceDenyAttach)
+		s.peer.ptraceTracees = map[*Task]struct{}{}
+		s.cloneFSKid.parent = s.peer
+		if err := s.cloneFSKid.ptraceTraceme(); err != linuxerr.EPERM {
+			t.Errorf("cloneFSKid.ptraceTraceme() = %v, want EPERM", err)
+		}
+		if s.cloneFSKid.Tracer() != nil {
+			t.Errorf("cloneFSKid unexpectedly gained a tracer")
 		}
 	})
 
@@ -597,10 +735,10 @@ func TestGlobalInitFDTableUnshareLifecycle(t *testing.T) {
 	if s.initLeader.fdTable == origInitFDT {
 		t.Fatalf("initLeader.UnshareFdTable did not replace FDTable")
 	}
-	if got := s.initLeader.fdTable.globalInitRefs.Load(); got != 1 {
+	if got := s.initLeader.fdTable.initRefs.globalInitRefs.Load(); got != 1 {
 		t.Errorf("new initLeader FDTable globalInitRefs = %d, want 1", got)
 	}
-	if got := origInitFDT.globalInitRefs.Load(); got != 1 {
+	if got := origInitFDT.initRefs.globalInitRefs.Load(); got != 1 {
 		t.Errorf("origInitFDT globalInitRefs after leader unshare = %d, want 1", got)
 	}
 	if s.peer.CanTrace(s.cloneFilesKid, true) {
@@ -610,10 +748,10 @@ func TestGlobalInitFDTableUnshareLifecycle(t *testing.T) {
 	if err := s.initWorker.Unshare(linux.CLONE_FILES); err != nil {
 		t.Fatalf("initWorker.Unshare(CLONE_FILES) failed: %v", err)
 	}
-	if got := s.initWorker.fdTable.globalInitRefs.Load(); got != 1 {
+	if got := s.initWorker.fdTable.initRefs.globalInitRefs.Load(); got != 1 {
 		t.Errorf("new initWorker FDTable globalInitRefs = %d, want 1", got)
 	}
-	if got := origInitFDT.globalInitRefs.Load(); got != 0 {
+	if got := origInitFDT.initRefs.globalInitRefs.Load(); got != 0 {
 		t.Errorf("origInitFDT globalInitRefs after all init tasks unshared = %d, want 0", got)
 	}
 	if !s.peer.CanTrace(s.cloneFilesKid, true) {
@@ -632,14 +770,14 @@ func TestGlobalInitFDTableUnshareLifecycle(t *testing.T) {
 	t.Run("NonInitUnshareClearsProtection", func(t *testing.T) {
 		s2 := newPtraceTestSetup(InitPtraceDenyAttach)
 		initFDT := s2.initLeader.fdTable
-		if got := initFDT.nonInitRefs.Load(); got != 1 {
+		if got := initFDT.initRefs.nonInitRefs.Load(); got != 1 {
 			t.Fatalf("initFDT.nonInitRefs = %d, want 1", got)
 		}
 		if s2.peer.CanTrace(s2.cloneFilesUnsharedSib, true) {
 			t.Fatalf("peer allowed to trace unshared sibling before cloneFilesKid unshares")
 		}
 		s2.cloneFilesKid.UnshareFdTable(MaxFdLimit)
-		if got := initFDT.nonInitRefs.Load(); got != 0 {
+		if got := initFDT.initRefs.nonInitRefs.Load(); got != 0 {
 			t.Errorf("initFDT.nonInitRefs after cloneFilesKid unshare = %d, want 0", got)
 		}
 		if !s2.peer.CanTrace(s2.cloneFilesKid, true) {
@@ -654,6 +792,99 @@ func TestGlobalInitFDTableUnshareLifecycle(t *testing.T) {
 	})
 }
 
+func TestGlobalInitFSContextUnshareLifecycle(t *testing.T) {
+	ctx := contexttest.Context(t)
+	newSetup := func(t *testing.T) *ptraceTestSetup {
+		t.Helper()
+		var vfsObj vfs.VirtualFilesystem
+		if err := vfsObj.Init(ctx); err != nil {
+			t.Fatalf("vfsObj.Init failed: %v", err)
+		}
+		vd := vfsObj.NewAnonVirtualDentry("testFS")
+		t.Cleanup(func() { vd.DecRef(ctx) })
+		s := newPtraceTestSetupWithOptions(InitPtraceDenyAttach, true /* withResourcePeers */, vd)
+		var v2fs vfs.Filesystem
+		v2fs.Init(&vfsObj, nil, testCgroup2FS{})
+		s.k.cgroupRegistry = &CgroupRegistry{v2fs: &v2fs}
+		return s
+	}
+
+	s := newSetup(t)
+	origInitFSC := s.initLeader.FSContext()
+	if s.peer.CanTrace(s.cloneFSKid, true) {
+		t.Fatalf("peer unexpectedly allowed to trace CLONE_FS child while globalInit shares FSContext")
+	}
+	if s.peer.CanTrace(s.cloneFSUnsharedSib, true) {
+		t.Fatalf("peer unexpectedly allowed to trace unshared sibling in CLONE_FS TG")
+	}
+	if err := s.initLeader.Unshare(linux.CLONE_FS); err != nil {
+		t.Fatalf("initLeader.Unshare(CLONE_FS) failed: %v", err)
+	}
+	if got := s.initLeader.FSContext().initRefs.globalInitRefs.Load(); got != 1 {
+		t.Errorf("new initLeader FSContext globalInitRefs = %d, want 1", got)
+	}
+	if got := origInitFSC.initRefs.globalInitRefs.Load(); got != 1 {
+		t.Errorf("origInitFSC globalInitRefs after leader unshare = %d, want 1", got)
+	}
+	if s.peer.CanTrace(s.cloneFSKid, true) {
+		t.Errorf("peer allowed to trace CLONE_FS child while initWorker still shares origInitFSC")
+	}
+	if err := s.initWorker.Unshare(linux.CLONE_FS); err != nil {
+		t.Fatalf("initWorker.Unshare(CLONE_FS) failed: %v", err)
+	}
+	if got := origInitFSC.initRefs.globalInitRefs.Load(); got != 0 {
+		t.Errorf("origInitFSC globalInitRefs after all init tasks unshared = %d, want 0", got)
+	}
+	if !s.peer.CanTrace(s.cloneFSKid, true) {
+		t.Errorf("peer denied tracing former CLONE_FS child after globalInit unshared origInitFSC")
+	}
+	if !s.peer.CanTrace(s.cloneFSUnsharedSib, true) {
+		t.Errorf("peer denied tracing unshared sibling after globalInit unshared origInitFSC")
+	}
+	if !s.peer.InitPtraceAllowsMM(s.cloneFSMM) {
+		t.Errorf("peer.InitPtraceAllowsMM(cloneFSMM) = false after globalInit unshared origInitFSC, want true")
+	}
+
+	t.Run("NonInitUnshareClearsProtection", func(t *testing.T) {
+		s2 := newSetup(t)
+		initFSC := s2.initLeader.FSContext()
+		if got := initFSC.initRefs.nonInitRefs.Load(); got != 1 {
+			t.Fatalf("initFSC.nonInitRefs = %d, want 1", got)
+		}
+		if err := s2.cloneFSKid.Unshare(linux.CLONE_FS); err != nil {
+			t.Fatalf("cloneFSKid.Unshare(CLONE_FS) failed: %v", err)
+		}
+		if got := initFSC.initRefs.nonInitRefs.Load(); got != 0 {
+			t.Errorf("initFSC.nonInitRefs after cloneFSKid unshare = %d, want 0", got)
+		}
+		if !s2.peer.CanTrace(s2.cloneFSKid, true) {
+			t.Errorf("peer denied tracing cloneFSKid after it unshared initFSC")
+		}
+		if !s2.peer.CanTrace(s2.cloneFSUnsharedSib, true) {
+			t.Errorf("peer denied tracing cloneFSUnsharedSib after cloneFSKid unshared initFSC")
+		}
+		if !s2.peer.InitPtraceAllowsMM(s2.cloneFSMM) {
+			t.Errorf("peer.InitPtraceAllowsMM(cloneFSMM) = false after cloneFSKid unshared initFSC, want true")
+		}
+	})
+
+	t.Run("ExitedTaskFSContextIgnoredWhenFDTableCleared", func(t *testing.T) {
+		s2 := newSetup(t)
+		// Simulate runExitMain: fsContext stays non-nil, while initRefs and
+		// fdTable are released together under t.mu.
+		s2.cloneFSKid.mu.Lock()
+		s2.cloneFSKid.FSContext().initRefs.add(false, -1)
+		s2.cloneFSKid.replaceFDTableLocked(nil)
+		s2.cloneFSKid.mu.Unlock()
+		if !s2.peer.CanTrace(s2.cloneFSUnsharedSib, true) {
+			t.Errorf("peer denied tracing cloneFSUnsharedSib after cloneFSKid released resources")
+		}
+		if !s2.peer.InitPtraceAllowsMM(s2.cloneFSMM) {
+			t.Errorf("peer.InitPtraceAllowsMM(cloneFSMM) = false after cloneFSKid released resources, want true")
+		}
+	})
+}
+
 func TestSetInitPtracePolicy(t *testing.T) {
 	s := newPtraceTestSetup(InitPtraceAllow)
 	s.peer.ptraceTracees = map[*Task]struct{}{
@@ -661,6 +892,8 @@ func TestSetInitPtracePolicy(t *testing.T) {
 		s.vforkChild:            {},
 		s.cloneFilesKid:         {},
 		s.cloneFilesUnsharedSib: {},
+		s.cloneFSKid:            {},
+		s.cloneFSUnsharedSib:    {},
 		s.peer2:                 {},
 	}
 	s.initLeader.ptraceTracees = map[*Task]struct{}{
@@ -679,13 +912,15 @@ func TestSetInitPtracePolicy(t *testing.T) {
 	s.vforkChild.ptraceCode = int32(linux.SIGTRAP)
 	s.cloneFilesKid.ptraceTracer.Store(s.peer)
 	s.cloneFilesUnsharedSib.ptraceTracer.Store(s.peer)
+	s.cloneFSKid.ptraceTracer.Store(s.peer)
+	s.cloneFSUnsharedSib.ptraceTracer.Store(s.peer)
 	s.peer2.ptraceTracer.Store(s.peer)
 
 	s.k.SetInitPtracePolicy(InitPtraceDenyAttach)
 	if s.k.initPtrace != InitPtraceDenyAttach {
 		t.Fatalf("k.initPtrace = %v, want %v", s.k.initPtrace, InitPtraceDenyAttach)
 	}
-	for _, detached := range []*Task{s.initLeader, s.vforkChild, s.cloneFilesKid, s.cloneFilesUnsharedSib} {
+	for _, detached := range []*Task{s.initLeader, s.vforkChild, s.cloneFilesKid, s.cloneFilesUnsharedSib, s.cloneFSKid, s.cloneFSUnsharedSib} {
 		if detached.Tracer() != nil {
 			t.Errorf("pre-existing peer tracer on %p was not detached", detached)
 		}

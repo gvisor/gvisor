@@ -1014,10 +1014,10 @@ func New(args Args) (*Loader, error) {
 		}
 		l.root.procArgs = procArgs
 	} else {
-		l.k.RootPIDNamespace().ReserveInitTID()
 		if args.Conf.InitPtracePolicy == config.InitPtraceDenyAttach {
-			log.Warningf("SECURITY: --init-ptrace-policy=deny-attach has no effect with --no-root-container (no root PID namespace init process).")
+			return nil, fmt.Errorf("--init-ptrace-policy=deny-attach cannot be used with --no-root-container (no root PID namespace init process)")
 		}
+		l.k.RootPIDNamespace().ReserveInitTID()
 	}
 	args.StartupTimer.Reached("process args created")
 

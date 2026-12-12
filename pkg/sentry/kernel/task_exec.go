@@ -392,8 +392,8 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	if t.tg == t.k.globalInit {
 		t.k.globalInitMM.Store(r.image.MemoryManager)
 	}
-	if r.image.MemoryManager != nil && t.fdTable != nil && t.fdTable.globalInitRefs.Load() > 0 {
-		r.image.MemoryManager.MarkInitFDTableShared()
+	if r.image.MemoryManager != nil && t.sharesGlobalInitResourcesLocked() {
+		r.image.MemoryManager.MarkInitResourceShared()
 	}
 	t.mu.Unlock()
 

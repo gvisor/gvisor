@@ -581,6 +581,11 @@ func (r *restorer) restore(l *Loader) error {
 	if err := r.stateFile.Verify(); err != nil {
 		return fmt.Errorf("statefile integrity check failed: %w", err)
 	}
+	if l.noRootContainer.enabled &&
+		((r.hasInitPtracePolicyOverride && r.initPtracePolicyOverride == config.InitPtraceDenyAttach) ||
+			(!r.hasInitPtracePolicyOverride && l.root.conf.InitPtracePolicy == config.InitPtraceDenyAttach)) {
+		return fmt.Errorf("--init-ptrace-policy=deny-attach cannot be used with --no-root-container (no root PID namespace init process)")
+	}
 	if r.hasInitPtracePolicyOverride {
 		l.k.SetInitPtracePolicy(initPtracePolicy(r.initPtracePolicyOverride))
 	} else if l.root.conf.InitPtracePolicy != config.InitPtraceAllow {

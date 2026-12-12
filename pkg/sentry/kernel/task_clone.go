@@ -881,9 +881,7 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 	}
 	if nss.mountNS != nil {
 		t.mountNamespace, nss.mountNS = nss.mountNS, t.mountNamespace
-		tmp := t.FSContext()
-		t.fsContext.Store(nss.fsContext)
-		nss.fsContext = tmp
+		nss.fsContext = t.replaceFSContextLocked(nss.fsContext)
 	}
 	t.mu.Unlock()
 	return nil
@@ -1052,14 +1050,7 @@ func (t *Task) Unshare(flags int32) error {
 		newFSContext = nil
 	}
 	if newFDTable != nil {
-		if t.tg == t.k.globalInit {
-			newFDTable.globalInitRefs.Add(1)
-			t.fdTable.globalInitRefs.Add(-1)
-		} else {
-			newFDTable.nonInitRefs.Add(1)
-			t.fdTable.nonInitRefs.Add(-1)
-		}
-		t.fdTable, newFDTable = newFDTable, t.fdTable
+		newFDTable = t.replaceFDTableLocked(newFDTable)
 	}
 	if newChildPIDNS != nil {
 		t.childPIDNamespace = newChildPIDNS
@@ -1089,15 +1080,7 @@ func (t *Task) Unshare(flags int32) error {
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) UnshareFdTable(maxFd int32) {
 	t.mu.Lock()
-	oldFDTable := t.fdTable
-	t.fdTable = oldFDTable.Fork(t, maxFd)
-	if t.tg == t.k.globalInit {
-		t.fdTable.globalInitRefs.Add(1)
-		oldFDTable.globalInitRefs.Add(-1)
-	} else {
-		t.fdTable.nonInitRefs.Add(1)
-		oldFDTable.nonInitRefs.Add(-1)
-	}
+	oldFDTable := t.replaceFDTableLocked(t.fdTable.Fork(t, maxFd))
 	t.mu.Unlock()
 
 	oldFDTable.DecRef(t)
