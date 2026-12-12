@@ -606,6 +606,7 @@ type allocState struct {
 	willCommit bool // either us or our caller
 	recycled   bool
 	huge       bool
+	chargedID  uint32
 }
 
 // Allocate returns a range of initially-zeroed pages of the given length, with
@@ -632,6 +633,9 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 	fr, err := f.findAllocatableAndMarkUsed(&alloc)
 	if err != nil {
 		return fr, err
+	}
+	if alloc.chargedID != 0 {
+		opts.Charge.task.ChargedID.Store(alloc.chargedID)
 	}
 
 	var dsts safemem.BlockSeq
@@ -765,6 +769,9 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	var memCgID uint32
 	if !f.opts.DisableMemoryAccounting {
 		memCgID = alloc.opts.Charge.ID()
+		if f.reclaim.policy != nil && alloc.opts.Charge.task != nil {
+			alloc.chargedID = memCgID
+		}
 	}
 
 	if alloc.willCommit {

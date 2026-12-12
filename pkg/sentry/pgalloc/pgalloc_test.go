@@ -754,8 +754,8 @@ func TestReparentMemoryChargesIncludesLateCommitAndInstall(t *testing.T) {
 
 	const oldID, ancestorID = 41, 42
 	page := uint64(hostarch.PageSize)
-	taskID := atomicbitops.FromUint32(oldID)
-	charge := MemoryCgroupCharge{taskID: &taskID}
+	task := TaskMemoryCgroup{ID: atomicbitops.FromUint32(oldID)}
+	charge := MemoryCgroupCharge{task: &task}
 	alloc := func() memmap.FileRange {
 		t.Helper()
 		fr, err := f.Allocate(page, AllocOpts{Kind: usage.Anonymous, Charge: charge, Mode: AllocateUncommitted})
@@ -787,7 +787,7 @@ func TestReparentMemoryChargesIncludesLateCommitAndInstall(t *testing.T) {
 
 	uncommitted := alloc()
 	defer f.DecRef(uncommitted)
-	taskID.Store(ancestorID)
+	task.ID.Store(ancestorID)
 	f.ReparentCgroupCharges(oldID, ancestorID)
 	checkCharges("reparent resident range", 0, page)
 

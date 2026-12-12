@@ -125,9 +125,6 @@ func (root *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
 		r.Evict(budget.allow, budget.debit)
 	}
 	ctx := root.fs.kernel.SupervisorContext()
-	if r.Reason == pgalloc.ReclaimHigh && budget.reclaimed != 0 {
-		target.recordMemoryEvent(ctx, memoryHitHigh)
-	}
 	for _, p := range budget.groups {
 		if p.hitLow {
 			p.mem.recordMemoryEvent(ctx, memoryHitLow)

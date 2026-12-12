@@ -176,6 +176,16 @@ func (app *runApp) execute(t *Task) taskRunState {
 		return (*runInterrupt)(nil)
 	}
 
+	if t.memCg.ChargedID.Load() != 0 {
+		id := t.memCg.ChargedID.Swap(0)
+		if cg := t.Cgroup2(); cg != nil {
+			cg.ThrottleMemory(t, id)
+			if t.interrupted() {
+				return (*runInterrupt)(nil)
+			}
+		}
+	}
+
 	// Execute any task work callbacks before returning to user space.
 	if t.taskWorkCount.Load() > 0 {
 		t.taskWorkMu.Lock()

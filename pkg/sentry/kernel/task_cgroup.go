@@ -191,7 +191,7 @@ func (t *Task) ResolveFreezeCreditTasksLocked() (FreezeCreditDelta, Cgroup2) {
 
 // SetMemCgID sets the given memory cgroup id to the task.
 func (t *Task) SetMemCgID(memCgID uint32) {
-	t.memCgID.Store(memCgID)
+	t.memCg.ID.Store(memCgID)
 }
 
 // SetMemCgIDFromCgroup sets the id of the given memory cgroup to the task.

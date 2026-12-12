@@ -121,6 +121,8 @@ type Cgroup2 interface {
 	// prior applyFreezeSigLocked/resolveFreezeCreditSigLocked returned.
 	ApplyFreezeCreditDelta(ctx context.Context, delta FreezeCreditDelta)
 
+	ThrottleMemory(ctx context.Context, chargedID uint32)
+
 	// Deleted returns true if the cgroup has been deleted.
 	Deleted() bool
 
