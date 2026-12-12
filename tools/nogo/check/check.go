@@ -49,6 +49,8 @@ import (
 var (
 	// showTimes indicates we should show analyzer times.
 	showTimes = flag.Bool("show_times", false, "show all analyzer times")
+
+	externalTestArchive = flag.String("external-test-archive", "", "rules_go archive for test packages whose names end in _test")
 )
 
 var (
@@ -277,10 +279,13 @@ func (i *importer) fastFacts(pkg *types.Package) *facts.Package {
 }
 
 // findArchive finds the archive for the given package.
-func (i *importer) findArchive(path string) (rc io.ReadCloser, err error) {
-	realPath, ok := flags.ArchiveMap[path]
+func (i *importer) findArchive(pkg *types.Package) (io.ReadCloser, error) {
+	if *externalTestArchive != "" && strings.HasSuffix(pkg.Name(), "_test") {
+		return os.Open(*externalTestArchive)
+	}
+	realPath, ok := flags.ArchiveMap[pkg.Path()]
 	if !ok {
-		return i.findBinary(path)
+		return i.findBinary(pkg.Path())
 	}
 	return os.Open(realPath)
 }
@@ -726,7 +731,7 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 			resultsMu.RLock()
 			if ba, ok := found.(binaryAnalyzer); ok {
 				// Load the binary and analyze.
-				rc, loadErr := i.findArchive(path)
+				rc, loadErr := i.findArchive(astPackage)
 				if loadErr != nil {
 					err = loadErr
 				} else {

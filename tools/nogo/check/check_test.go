@@ -268,6 +268,30 @@ func checkHeapFact(t *testing.T, i *importer, src string) {
 	}
 }
 
+func TestObjdumpTestArchives(t *testing.T) {
+	dir := t.TempDir()
+	emptySrc := filepath.Join(dir, "empty.go")
+	if err := os.WriteFile(emptySrc, []byte("package empty\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(dir, "empty.a")
+	runSDKTool(t, "compile", "-o", empty, emptySrc)
+
+	for _, pkg := range []string{"p", "p_test"} {
+		t.Run(pkg, func(t *testing.T) {
+			source := strings.Replace(heapSource, "package p", "package "+pkg, 1)
+			i, src, _ := newObjdumpTest(t, "input_test.go", source)
+			old := *externalTestArchive
+			t.Cleanup(func() { *externalTestArchive = old })
+			*externalTestArchive = empty
+			if pkg == "p_test" {
+				flags.ArchiveMap["p"], *externalTestArchive = empty, flags.ArchiveMap["p"]
+			}
+			checkHeapFact(t, i, src)
+		})
+	}
+}
+
 func TestObjdumpSourceFilename(t *testing.T) {
 	i, src, _ := newObjdumpTest(t, "heap file.go", heapSource)
 	checkHeapFact(t, i, src)

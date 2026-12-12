@@ -366,13 +366,22 @@ def _nogo_aspect_impl(target, ctx):
 
     # Binary analysis needs the compiled Go archive, not the linked executable:
     # the linker can remove functions that checkescape still needs to inspect.
+    external_test_archive = None
     if is_binary:
         archive = go_binary_archive(target)
         importpath = archive.importpath
         objfiles = (archive.file, archive.export_file)
         binaries = list(objfiles)
+    elif ctx.rule.kind == "go_test":
+        importpath = "test"
+        binaries = target.files.to_list()
+
+        # rules_go exposes the internal and external archives in this order.
+        # Only the analyzer knows the package name after build constraints.
+        internal_archive, external_test_archive = target.output_groups.compilation_outputs.to_list()
+        objfiles = (internal_archive, internal_archive)
     else:
-        importpath = "test" if ctx.rule.kind == "go_test" else go_importpath(target)
+        importpath = go_importpath(target)
         binaries = target.files.to_list()
         compilation_outputs = binaries
         if hasattr(target.output_groups, "compilation_outputs"):
@@ -383,6 +392,9 @@ def _nogo_aspect_impl(target, ctx):
     # tags, rather than the aspect's own attributes.
     args = ctx.actions.args()
     go_ctx, inputs, raw_findings = _nogo_package_config(ctx, args, deps, importpath = importpath, objfiles = objfiles, attr = ctx.rule.attr)
+    if external_test_archive:
+        args.add("-external-test-archive=%s" % external_test_archive.path)
+        inputs.append(external_test_archive)
     objdump = ctx.executable._objdump
     args.add("-objdump=%s" % objdump.path)
 
