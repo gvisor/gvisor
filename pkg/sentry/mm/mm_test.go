@@ -17,6 +17,7 @@ package mm
 import (
 	"bytes"
 	"io"
+	"math/rand"
 	"os"
 	"testing"
 	"time"
@@ -1381,5 +1382,135 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 			}
 		}
 		putByteSlicePtr(s)
+	}
+}
+
+// copyOnWriteCommitBound returns the most memory that one write breaking
+// copy-on-write may commit: the copy (at most maxCopyOnWriteUnit), the source
+// pages that copying reads and so commits if they were never touched (at most
+// as many again; see gvisor/gvisor#16171), and one page.
+func copyOnWriteCommitBound() uint64 {
+	return 2*maxCopyOnWriteUnit + pageSize
+}
+
+// testMemoryManagerWithSmallHostPages returns a MemoryManager whose memory
+// file asks the host for small pages, as runsc does where the host's
+// shmem_enabled is "always" or "within_size", so that committed bytes do not
+// depend on the host's huge page policy.
+func testMemoryManagerWithSmallHostPages(ctx context.Context, t *testing.T) *MemoryManager {
+	const name = "mm-test-memory"
+	memfd, err := memutil.CreateMemFD(name, 0)
+	if err != nil {
+		t.Fatalf("CreateMemFD got err %v want nil", err)
+	}
+	memfile := os.NewFile(uintptr(memfd), name)
+	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
+		DisableMemoryAccounting: true,
+		AdviseNoHugepage:        true,
+	})
+	if err != nil {
+		memfile.Close()
+		t.Fatalf("NewMemoryFile got err %v want nil", err)
+	}
+	t.Cleanup(mf.Destroy)
+	mm := testMemoryManager(ctx, t)
+	t.Cleanup(mm.mf.Destroy)
+	mm.mf = mf // mm has no mappings yet.
+	return mm
+}
+
+// committedBytes returns how many bytes of mf the host has committed.
+func committedBytes(t *testing.T, mf *pgalloc.MemoryFile) uint64 {
+	t.Helper()
+	n, err := mf.TotalUsage()
+	if err != nil {
+		t.Fatalf("TotalUsage got err %v want nil", err)
+	}
+	return n
+}
+
+// TestCopyOnWriteCommitBounded checks that a write in a forked child to a page
+// it shares with its parent commits at most copyOnWriteCommitBound, also where
+// huge pages are 512MB (64K base pages). The parent first writes bytes on both
+// sides of a 2MB boundary; after the child writes next to one of them, each
+// process must read its own values on both sides.
+func TestCopyOnWriteCommitBounded(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManagerWithSmallHostPages(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	const length = 1 << 30
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   length,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	boundary := (addr + length/2) &^ (maxCopyOnWriteUnit - 1)
+	below, at := boundary-1, boundary+1
+	for _, w := range []struct {
+		addr hostarch.Addr
+		val  byte
+	}{{below, 1}, {boundary, 2}} {
+		if _, err := mm.CopyOut(ctx, w.addr, []byte{w.val}, usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyOut got err %v want nil", err)
+		}
+	}
+	mm2, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork got err %v want nil", err)
+	}
+	defer mm2.DecUsers(ctx)
+
+	before := committedBytes(t, mm.mf)
+	if _, err := mm2.CopyOut(ctx, at, []byte{3}, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut in the child got err %v want nil", err)
+	}
+	got, want := committedBytes(t, mm.mf)-before, copyOnWriteCommitBound()
+	if got > want {
+		t.Errorf("one write after fork committed %d bytes, want at most %d", got, want)
+	}
+	t.Logf("one write after fork committed %d bytes; bound %d", got, want)
+
+	for _, c := range []struct {
+		name string
+		mm   *MemoryManager
+		addr hostarch.Addr
+		want byte
+	}{
+		{"parent", mm, below, 1},
+		{"parent", mm, boundary, 2},
+		{"parent", mm, at, 0},
+		{"child", mm2, below, 1},
+		{"child", mm2, boundary, 2},
+		{"child", mm2, at, 3},
+	} {
+		got := []byte{0}
+		if _, err := c.mm.CopyIn(ctx, c.addr, got, usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyIn got err %v want nil", err)
+		}
+		if got[0] != c.want {
+			t.Errorf("%s read %d at boundary%+d, want %d", c.name, got[0], int64(c.addr)-int64(boundary), c.want)
+		}
+	}
+}
+
+// TestCopyOnWriteAlignedBounded checks, on any host, that the range copied to
+// break copy-on-write is the written range expanded to maxCopyOnWriteUnit
+// alignment, for the huge page sizes of 4K, 16K and 64K base pages.
+func TestCopyOnWriteAlignedBounded(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for _, hugePageSize := range []uintptr{2 << 20, 32 << 20, 512 << 20} {
+		for range 1000 {
+			start := hostarch.Addr(r.Int63n(1<<47)) &^ (hostarch.MinPageSize - 1)
+			ar := hostarch.AddrRange{start, start + hostarch.Addr(1+r.Intn(1024))*hostarch.MinPageSize}
+			got := copyOnWriteAligned(ar, hugePageSize)
+			if !got.IsSupersetOf(ar) || got.Start%maxCopyOnWriteUnit != 0 || got.End%maxCopyOnWriteUnit != 0 || ar.Start-got.Start >= maxCopyOnWriteUnit || got.End-ar.End >= maxCopyOnWriteUnit {
+				t.Fatalf("copyOnWriteAligned(%#v, %#x) = %#v (%#x bytes), want the range expanded to %#x alignment", ar, hugePageSize, got, got.Length(), maxCopyOnWriteUnit)
+			}
+		}
 	}
 }

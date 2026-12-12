@@ -461,8 +461,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						copyAR = pseg.Range().Intersect(stackMaskAR)
 					} else {
 						// Hugepage-align the range to be copied, for the same
-						// reasons as for private anonymous allocations.
-						copyAR = pseg.Range().Intersect(hugeMaskAR)
+						// reasons as for private anonymous allocations, but
+						// copy at most maxCopyOnWriteUnit around ar: the copy
+						// commits every page it covers, and with 64K base
+						// pages a huge page is 512MB.
+						copyAR = pseg.Range().Intersect(copyOnWriteAligned(ar, hostarch.HugePageSize))
 					}
 					// Get internal mappings from the pma to copy from.
 					ims, err := pseg.getInternalMappingsLocked(copyAR)
@@ -611,6 +614,27 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 		}
 		vseg = vseg.NextSegment()
 	}
+}
+
+// maxCopyOnWriteUnit bounds the alignment to which getPMAsInternalLocked
+// expands the range it copies to break copy-on-write.
+const maxCopyOnWriteUnit = 2 << 20
+
+// copyOnWriteAligned returns ar expanded to hugePageSize alignment, or to
+// maxCopyOnWriteUnit alignment if that is smaller. On hosts with 4K base pages
+// both are 2MB.
+func copyOnWriteAligned(ar hostarch.AddrRange, hugePageSize uintptr) hostarch.AddrRange {
+	unit := hostarch.Addr(min(hugePageSize, maxCopyOnWriteUnit))
+	aligned := hostarch.AddrRange{ar.Start &^ (unit - 1), ar.End}
+	if end := (ar.End + unit - 1) &^ (unit - 1); end >= ar.End {
+		aligned.End = end
+	}
+	if checkInvariants {
+		if !aligned.IsSupersetOf(ar) {
+			panic(fmt.Sprintf("aligned AddrRange %#v is not a superset of ar %#v", aligned, ar))
+		}
+	}
+	return aligned
 }
 
 func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
