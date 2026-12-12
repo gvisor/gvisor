@@ -68,7 +68,9 @@ TEST(Syslog, SandboxBootRecordsAreAvailableWithoutAWriter) {
   char buf[1024];
   const int n = Syslog(SYSLOG_ACTION_READ_ALL, buf, sizeof(buf));
   ASSERT_GT(n, 0);
-  EXPECT_THAT(std::string(buf, n), ::testing::HasSubstr("Starting gVisor..."));
+  const std::string records(buf, n);
+  EXPECT_THAT(records, ::testing::HasSubstr("Starting gVisor..."));
+  EXPECT_THAT(records, ::testing::HasSubstr("Kernel initialized"));
 }
 
 }  // namespace
