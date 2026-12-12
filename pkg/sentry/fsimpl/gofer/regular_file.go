@@ -721,14 +721,8 @@ func (i *inode) updateCacheReclaimabilityLocked(mr memmap.MappableRange) {
 }
 
 func (i *inode) setCacheReclaimabilityLocked(seg fsutil.FileRangeIterator, mr memmap.MappableRange, state pgalloc.PageCacheReclaimability) {
-	mf := i.fs.mf
-	mf.SetPageCacheReclaimability(seg.FileRangeOf(mr), state)
 	er := pgalloc.EvictableRange{Start: mr.Start, End: mr.End}
-	if state == pgalloc.PageCacheReclaimable {
-		mf.MarkEvictable(i, er)
-	} else {
-		mf.MarkUnevictable(i, er)
-	}
+	i.fs.mf.SetPageCacheReclaimability(i, er, seg.FileRangeOf(mr), state)
 }
 
 func (i *inode) addMapping(ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
@@ -898,8 +892,7 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 }
 
 // Evict implements pgalloc.EvictableMemoryUser.Evict.
-func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
-	mr := memmap.MappableRange{er.Start, er.End}
+func (i *inode) Evict(ctx context.Context, memCgIDs map[uint32]struct{}) {
 	mf := i.fs.mf
 	i.mapsMu.Lock()
 	defer i.mapsMu.Unlock()
@@ -908,17 +901,22 @@ func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
 	h := i.writeHandle()
 	i.dataMu.Lock()
 	defer i.dataMu.Unlock()
-
-	// Only allow pages that are no longer memory-mapped to be evicted.
-	for mgap := i.mappings.LowerBoundGap(mr.Start); mgap.Ok() && mgap.Start() < mr.End; mgap = mgap.NextGap() {
-		mgapMR := mgap.Range().Intersect(mr)
-		if mgapMR.Length() == 0 {
-			continue
+	for _, er := range mf.TakeEvictableRanges(i, memCgIDs) {
+		mr := memmap.MappableRange{Start: er.Start, End: er.End}
+		for mgap := i.mappings.LowerBoundGap(mr.Start); mgap.Ok() && mgap.Start() < mr.End; mgap = mgap.NextGap() {
+			mgapMR := mgap.Range().Intersect(mr)
+			if mgapMR.Length() == 0 {
+				continue
+			}
+			if err := fsutil.SyncDirty(ctx, mgapMR, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+				log.Warningf("Failed to writeback cached data %v: %v", mgapMR, err)
+				for seg := i.cache.LowerBoundSegment(mgapMR.Start); seg.Ok() && seg.Start() < mgapMR.End; seg = seg.NextSegment() {
+					i.setCacheReclaimabilityLocked(seg, seg.Range().Intersect(mgapMR), pgalloc.PageCachePinned)
+				}
+				continue
+			}
+			i.cache.Drop(mgapMR, mf)
+			i.dirty.KeepClean(mgapMR)
 		}
-		if err := fsutil.SyncDirty(ctx, mgapMR, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
-			log.Warningf("Failed to writeback cached data %v: %v", mgapMR, err)
-		}
-		i.cache.Drop(mgapMR, mf)
-		i.dirty.KeepClean(mgapMR)
 	}
 }
