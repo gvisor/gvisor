@@ -840,6 +840,9 @@ func (fs *filesystem) Release(ctx context.Context) {
 			// TODO(jamieliu): Do we need to flushf/fsync d?
 		}
 		// Discard cached pages.
+		if !d.inode.cache.IsEmpty() {
+			mf.MarkAllUnevictable(d.inode)
+		}
 		d.inode.cache.DropAll(mf)
 		d.inode.dirty.RemoveAllAndAccount()
 		d.inode.dataMu.Unlock()
@@ -1003,7 +1006,12 @@ type inode struct {
 	mapsMu sync.Mutex `state:"nosave"`
 
 	// If this inode represents a regular file, mappings tracks mappings of
-	// the file into memmap.MappingSpaces. mappings is protected by mapsMu.
+	// the file into memmap.MappingSpaces. Writers of mappings hold both
+	// mapsMu and dataMu; readers may hold either mapsMu or dataMu.
+	// Translate cannot acquire mapsMu because invalidation takes a
+	// mapping space's active locks while holding mapsMu, so acquiring
+	// mapsMu in Translate would risk a lock-order inversion and deadlock.
+	// Translate therefore relies on dataMu instead.
 	mappings memmap.MappingSet
 
 	//	- If this i represents a regular file or directory, readFD (if not
@@ -1764,6 +1772,9 @@ func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
 		// truncated pages have been removed from the remote file, they
 		// should be dropped without being written back.
 		i.dataMu.Lock()
+		if newpgend < oldpgend && !i.cache.IsEmpty() {
+			i.fs.mf.MarkUnevictable(i, pgalloc.EvictableRange{Start: newpgend, End: oldpgend})
+		}
 		i.cache.Truncate(newSize, i.fs.mf)
 		i.dirty.KeepClean(memmap.MappableRange{Start: newSize, End: oldpgend})
 		i.dataMu.Unlock()

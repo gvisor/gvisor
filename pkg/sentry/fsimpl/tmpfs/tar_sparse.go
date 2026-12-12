@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 const (
@@ -117,7 +118,7 @@ func (cb *tarDefaultWriterCallbacks) tryWriteSparseRegularFile(ctx context.Conte
 		if cb.buf == nil {
 			cb.buf = make([]byte, tarWriteChunkSize)
 		}
-		rw := getRegularFileReadWriter(rf, 0, 0)
+		rw := getRegularFileReadWriter(rf, 0, pgalloc.MemoryCgroupCharge{})
 		defer putRegularFileReadWriter(rw)
 		r := safemem.ToIOReader{Reader: rw}
 		for _, ext := range extents {

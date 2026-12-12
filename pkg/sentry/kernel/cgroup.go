@@ -651,10 +651,15 @@ func (r *CgroupRegistry) GenerateProcCgroups(buf *bytes.Buffer) {
 
 // NextCgroupID returns a newly allocated, unique cgroup ID.
 func (r *CgroupRegistry) NextCgroupID() (uint32, error) {
-	if cid := r.lastCgroupID.Add(1); cid != 0 {
-		return cid, nil
+	for {
+		current := r.lastCgroupID.Load()
+		if current == ^uint32(0) {
+			return InvalidCgroupID, fmt.Errorf("cgroup ID overflow")
+		}
+		if r.lastCgroupID.CompareAndSwap(current, current+1) {
+			return current + 1, nil
+		}
 	}
-	return InvalidCgroupID, fmt.Errorf("cgroup ID overflow")
 }
 
 // AddCgroup adds the ID and cgroup in the map.
