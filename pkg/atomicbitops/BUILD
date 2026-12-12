@@ -42,6 +42,22 @@ go_test(
         "aligned_test.go",
         "atomicbitops_test.go",
     ],
+    architectures = [
+        "amd64",
+        "arm64",
+    ],
     embed = [":atomicbitops"],
     deps = ["//pkg/sync"],
+)
+
+# With native AMD64 and ARM64 executors registered, select this suite with
+# --define=multi_arch_test_workers=true to run both architecture variants.
+test_suite(
+    name = "atomicbitops_test_all_architectures",
+    tags = ["manual"],
+    tests = [
+        ":atomicbitops_test_amd64",
+        ":atomicbitops_test_arm64",
+        ":atomicbitops_test_nogo",
+    ],
 )

@@ -5,6 +5,7 @@ load("@bazel_lib//lib:run_binary.bzl", _run_binary = "run_binary")
 load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", "GoLibrary", _go_binary = "go_binary", _go_context = "go_context", _go_library = "go_library", _go_path = "go_path", _go_reset_target = "go_reset_target", _go_rule = "go_rule", _go_test = "go_test")
 load("@io_bazel_rules_go//proto:def.bzl", _go_grpc_library = "go_grpc_library", _go_proto_library = "go_proto_library")
 load("//tools/bazeldefs:defs.bzl", "select_arch", "select_system")
+load("//tools/bazeldefs:test_architectures.bzl", "test_architecture_rules", "test_architecture_variants")
 
 gazelle = _gazelle
 
@@ -183,7 +184,11 @@ def go_library(name, bazel_cgo = False, bazel_cdeps = [], bazel_clinkopts = [], 
         **kwargs
     )
 
-def go_test(name, static = False, pure = False, library = None, **kwargs):
+_GO_ARCHITECTURE_TESTS = test_architecture_rules(_go_test)
+go_amd64_test = _GO_ARCHITECTURE_TESTS["amd64"]
+go_arm64_test = _GO_ARCHITECTURE_TESTS["arm64"]
+
+def go_test(name, static = False, pure = False, library = None, architectures = [], **kwargs):
     """Build a go test.
 
     Args:
@@ -191,6 +196,7 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
         static: build a static binary.
         pure: should it be built without cgo.
         library: the library to embed.
+        architectures: Additional explicitly selected native architecture variants.
         **kwargs: rest of the arguments to pass to _go_test.
     """
     if pure:
@@ -210,6 +216,12 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
     _go_test(
         name = name,
         **kwargs
+    )
+    test_architecture_variants(
+        name,
+        architectures,
+        _GO_ARCHITECTURE_TESTS,
+        kwargs,
     )
 
 def go_rule(rule, implementation, **kwargs):
