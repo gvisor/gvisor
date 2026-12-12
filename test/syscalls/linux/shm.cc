@@ -610,6 +610,31 @@ TEST_F(ShmRmidForcedTest, LastDetachWithSharedFutexLookupOutstanding) {
   EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
 }
 
+TEST_F(ShmRmidForcedTest, SpliceFromPipeReclaimsOrphan) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
+  const key_t key = getpid();
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_CHECK_NO_ERRNO(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+              }),
+              IsPosixErrorOkAndHolds(0));
+  const int orphan =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(key, kPageSize, 0600));
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(write(wfd.get(), "1\n", 2), SyscallSucceedsWithValue(2));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
+  ASSERT_THAT(splice(rfd.get(), nullptr, fd.get(), nullptr, 2, 0),
+              SyscallSucceedsWithValue(2));
+  struct shmid_ds attr;
+  EXPECT_THAT(Shmctl(orphan, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
+}
+
 TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {
   EXPECT_THAT(ListDir("/proc/sys/kernel", /*skipdots=*/true),
               IsPosixErrorOkAndHolds(::testing::Contains("shm_rmid_forced")));
