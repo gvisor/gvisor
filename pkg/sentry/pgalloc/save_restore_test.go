@@ -286,6 +286,52 @@ func TestSkipInlineMemoryFileRejectsInvalidAllocatorRanges(t *testing.T) {
 	}
 }
 
+func TestSkipInlineMemoryFileUsesRestoredSegments(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	for _, tc := range []struct {
+		name     string
+		kind     uint32
+		memcg    uint32
+		gap      uint64
+		payloads []uint64
+		wantErr  bool
+	}{
+		{name: "merged", payloads: []uint64{2 * page}},
+		{name: "split", payloads: []uint64{page, page}, wantErr: true},
+		{name: "different-kind", kind: 1, payloads: []uint64{page, page}},
+		{name: "different-memcg", memcg: 1, payloads: []uint64{page, page}},
+		{name: "nonadjacent", gap: page, payloads: []uint64{page, page}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metadata := pgallocpb.MemoryFileMetadataProto{
+				Version: 1,
+				Chunks:  []*pgallocpb.ChunkInfoProto{{}},
+				MemAcct: []*pgallocpb.MemAcctRangeProto{
+					{End: page, KnownCommitted: true},
+					{Start: page + tc.gap, End: 2*page + tc.gap, KnownCommitted: true, Kind: tc.kind, MemCgId: tc.memcg},
+				},
+			}
+			data, err := proto.Marshal(&metadata)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := binary.LittleEndian.AppendUint64(nil, uint64(len(data)))
+			record = append(record, data...)
+			for _, amount := range tc.payloads {
+				record = binary.AppendUvarint(record, amount)
+				record = append(record, make([]byte, amount)...)
+			}
+			r := bytes.NewReader(record)
+			if err := SkipInlineMemoryFile(r); (err != nil) != tc.wantErr {
+				t.Fatalf("SkipInlineMemoryFile: error = %v, want error = %t", err, tc.wantErr)
+			}
+			if !tc.wantErr && r.Len() != 0 {
+				t.Errorf("%d page bytes left unread", r.Len())
+			}
+		})
+	}
+}
+
 func TestSkipInlineMemoryFileRejectsGraphPageHeader(t *testing.T) {
 	amount := uint64(hostarch.PageSize)
 	metadata := pgallocpb.MemoryFileMetadataProto{
