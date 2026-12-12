@@ -232,9 +232,9 @@ func (e *Endpoint) SetLinkAddress(addr tcpip.LinkAddress) {
 // +checklocksexclude:e.peer.mu
 func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 	e.veth.mu.RLock()
-	defer e.veth.mu.RUnlock()
-
-	if e.veth.closed {
+	closed := e.veth.closed
+	e.veth.mu.RUnlock()
+	if closed {
 		return 0, nil
 	}
 
@@ -243,6 +243,12 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 	e.peer.mu.RUnlock()
 	rx, admitted := stack.PrepareVethRX(d, pkts)
 	if !admitted {
+		return 0, nil
+	}
+
+	e.veth.mu.RLock()
+	defer e.veth.mu.RUnlock()
+	if e.veth.closed {
 		return 0, nil
 	}
 

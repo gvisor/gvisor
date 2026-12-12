@@ -230,6 +230,50 @@ func TestDestroyDevices(t *testing.T) {
 	}
 }
 
+type admissionDispatcher struct {
+	stack.NetworkDispatcher
+	admit func() bool
+}
+
+// AdmitInboundPackets runs a peer reconfiguration during admission.
+func (d *admissionDispatcher) AdmitInboundPackets(stack.PacketBufferList) bool {
+	return d.admit()
+}
+
+// TestCloseDuringAdmission checks that admission can reconfigure and close the pair.
+func TestCloseDuringAdmission(t *testing.T) {
+	tx, rx := veth.NewPair(1500, 1)
+	defer tx.Close()
+	done := make(chan struct{})
+	rx.Attach(&admissionDispatcher{
+		NetworkDispatcher: ethernet.New(rx),
+		admit: func() bool {
+			go func() {
+				rx.SetMTU(1400)
+				rx.Close()
+				close(done)
+			}()
+			select {
+			case <-done:
+				return true
+			case <-time.After(5 * time.Second):
+				t.Error("peer reconfiguration blocked during admission")
+				return false
+			}
+		},
+	})
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 64))})
+	defer pkt.DecRef()
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	if n, err := tx.WritePackets(pkts); n != 0 || err != nil {
+		t.Errorf("write after close during admission = (%d, %v), want (0, nil)", n, err)
+	}
+	if got := tx.MTU(); got != 1400 {
+		t.Errorf("MTU after admission = %d, want 1400", got)
+	}
+}
+
 func TestMTU(t *testing.T) {
 	mtus := []uint32{100, 200}
 	e, e2 := veth.NewPair(1500, veth.DefaultBacklogSize)
