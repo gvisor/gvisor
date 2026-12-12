@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // DefaultMountMax is the default maximum number of mounts allowed.
@@ -42,8 +43,9 @@ const (
 	sysFsName       = "sysfs"
 )
 
-// mountLockFlags records which of a Mount's flags a remount may not clear. It
-// is analogous to the MNT_LOCK_* flags in Linux.
+// mountLockFlags records which of a Mount's flags a remount or
+// mount_setattr(2) may not clear. It is analogous to the MNT_LOCK_* flags in
+// Linux.
 //
 // +stateify savable
 type mountLockFlags struct {
@@ -58,6 +60,9 @@ type mountLockFlags struct {
 
 	// noSUID is analogous to MNT_LOCK_NOSUID.
 	noSUID bool
+
+	// atime is analogous to MNT_LOCK_ATIME: the atime mode may not change.
+	atime bool
 }
 
 // A Mount is a replacement of a Dentry (Mount.key.point) from one Filesystem
@@ -150,8 +155,8 @@ type Mount struct {
 	// landlockUnnameable is immutable.
 	landlockUnnameable bool
 
-	// lockedFlags contains the flags that RemountAt may not clear. lockedFlags
-	// is protected by VirtualFilesystem.mountMu.
+	// lockedFlags contains the flags that RemountAt and SetMountAttrAt may not
+	// clear. lockedFlags is protected by VirtualFilesystem.mountMu.
 	lockedFlags mountLockFlags
 
 	// The lower 63 bits of writers is the number of calls to
@@ -159,6 +164,13 @@ type Mount struct {
 	// Mount.EndWrite(). The MSB of writers is set if MS_RDONLY is in effect.
 	// writers is accessed using atomic memory operations.
 	writers atomicbitops.Int64
+
+	// readOnlySeq is in a writer critical section while SetMountAttrAt has
+	// made the mount read-only but may still undo it. A writer that finds the
+	// mount read-only waits until the critical section ends, so that a change
+	// that is undone does not make it fail. Writer critical sections are
+	// serialized by VirtualFilesystem.mountMu.
+	readOnlySeq sync.SeqCount `state:"nosave"`
 }
 
 func newMount(vfs *VirtualFilesystem, fs *Filesystem, root *Dentry, mntns *MountNamespace, opts *MountOptions) *Mount {
@@ -291,6 +303,15 @@ func (vfs *VirtualFilesystem) validInMountNS(ctx context.Context, mnt *Mount) bo
 		return mnt.ns == mntns && !mnt.umounted
 	}
 	return false
+}
+
+// validInMountNSOrAnonRoot returns true if mnt is valid in the current mount
+// namespace or is the root of an anonymous mount namespace, such as one that
+// open_tree(2) or fsmount(2) creates.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) validInMountNSOrAnonRoot(ctx context.Context, mnt *Mount) bool {
+	return vfs.validInMountNS(ctx, mnt) || (!mnt.umounted && mnt.ns != nil && mnt.ns.anon && mnt == mnt.ns.root)
 }
 
 // NewFilesystem creates a new filesystem object not yet associated with any
@@ -426,7 +447,8 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) lockMountTree(mnt *Mount) {
 	for _, m := range mnt.submountsLocked() {
-		// TODO(b/315839347): Add equivalents for MNT_LOCK_ATIME.
+		// TODO(b/315839347): RemountAt does not check lockedFlags.atime.
+		m.lockedFlags.atime = true
 		m.lockedFlags.readOnly = m.lockedFlags.readOnly || m.ReadOnlyLocked()
 		m.lockedFlags.noExec = m.lockedFlags.noExec || m.flags.NoExec
 		m.lockedFlags.noDev = m.lockedFlags.noDev || m.flags.NoDev
@@ -459,7 +481,7 @@ func (vfs *VirtualFilesystem) CheckClonePrivateMount(ctx context.Context, creds 
 	vfs.lockMounts()
 	defer vfs.unlockMounts(ctx)
 	mnt := vd.mount
-	if !vfs.validInMountNS(ctx, mnt) && (mnt.umounted || mnt.ns == nil || !mnt.ns.anon || mnt != mnt.ns.root) {
+	if !vfs.validInMountNSOrAnonRoot(ctx, mnt) {
 		return linuxerr.EINVAL
 	}
 	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, mnt.ns.Owner) {
@@ -930,6 +952,96 @@ func (vfs *VirtualFilesystem) RemountAt(ctx context.Context, creds *auth.Credent
 	}
 	if err := mnt.setMountOptions(opts); err != nil {
 		return err
+	}
+	mnt.ns.notify()
+	return nil
+}
+
+// SetMountAttrAt changes the options and the propagation type of the mount at
+// pop, and of all mounts below it if recursive is true. For each mount, the
+// options in clr are turned off, then the options in set are turned on. Only
+// the ReadOnly and Flags fields of set and clr are used. propFlag is 0 or one
+// of MS_SHARED, MS_PRIVATE and MS_SLAVE. If an error occurs, no mount changes.
+//
+// The mount must be in the caller's mount namespace, or be the root of an
+// anonymous mount namespace.
+func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, set, clr *MountOptions, propFlag uint32, recursive bool) error {
+	vd, err := vfs.GetDentryAt(ctx, creds, pop, &GetDentryOptions{})
+	if err != nil {
+		return err
+	}
+	defer vd.DecRef(ctx)
+	mnt := vd.mount
+	// The target must be the root of a mount. A file descriptor of a
+	// directory that a mount covers refers to the directory, not to the mount.
+	if vd.dentry != mnt.root {
+		return linuxerr.EINVAL
+	}
+	vfs.lockMounts()
+	defer vfs.unlockMounts(ctx)
+	if !vfs.validInMountNSOrAnonRoot(ctx, mnt) {
+		return linuxerr.EINVAL
+	}
+	mnts := []*Mount{mnt}
+	if recursive {
+		mnts = mnt.submountsLocked()
+	}
+	if propFlag == linux.MS_SHARED {
+		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
+			return err
+		}
+	}
+	// Check the mounts in order, the target first. A mount that must become
+	// read-only does so when it is checked, and the change is undone if a
+	// later check fails. Until then, writers that find such a mount read-only
+	// wait (see CheckBeginWrite).
+	opts := make([]MountOptions, len(mnts))
+	madeReadOnly := make([]*Mount, 0, len(mnts))
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		for _, m := range madeReadOnly {
+			m.setReadOnlyLocked(false)
+			m.readOnlySeq.EndWrite()
+		}
+		if propFlag == linux.MS_SHARED {
+			vfs.cleanupGroupIDs(mnts)
+		}
+	}()
+	for i, m := range mnts {
+		o := &opts[i]
+		o.ReadOnly = (m.ReadOnlyLocked() && !clr.ReadOnly) || set.ReadOnly
+		o.Flags = MountFlags{
+			NoExec:  (m.flags.NoExec && !clr.Flags.NoExec) || set.Flags.NoExec,
+			NoATime: (m.flags.NoATime && !clr.Flags.NoATime) || set.Flags.NoATime,
+			NoDev:   (m.flags.NoDev && !clr.Flags.NoDev) || set.Flags.NoDev,
+			NoSUID:  (m.flags.NoSUID && !clr.Flags.NoSUID) || set.Flags.NoSUID,
+		}
+		if !m.canChangeLockedFlags(o) || (m.lockedFlags.atime && o.Flags.NoATime != m.flags.NoATime) {
+			return linuxerr.EPERM
+		}
+		if o.ReadOnly && !m.ReadOnlyLocked() {
+			m.readOnlySeq.BeginWrite()
+			if err := m.setReadOnlyLocked(true); err != nil {
+				m.readOnlySeq.EndWrite()
+				return err
+			}
+			madeReadOnly = append(madeReadOnly, m)
+		}
+	}
+	committed = true
+	for _, m := range madeReadOnly {
+		m.readOnlySeq.EndWrite()
+	}
+	for i, m := range mnts {
+		// This cannot fail, because the mounts that must be read-only are
+		// read-only now.
+		m.setMountOptions(&opts[i])
+		if propFlag != 0 {
+			vfs.setPropagation(m, propFlag)
+		}
 	}
 	mnt.ns.notify()
 	return nil
@@ -1810,16 +1922,32 @@ func (vfs *VirtualFilesystem) SetMountReadOnly(mnt *Mount, ro bool) error {
 
 // CheckBeginWrite increments the counter of in-progress write operations on
 // mnt. If mnt is mounted MS_RDONLY, CheckBeginWrite does nothing and returns
-// EROFS.
+// EROFS. If SetMountAttrAt may still undo a change of mnt to read-only,
+// CheckBeginWrite first waits until the change is kept or undone.
 //
 // If CheckBeginWrite succeeds, EndWrite must be called when the write
 // operation is finished.
 func (mnt *Mount) CheckBeginWrite() error {
 	if mnt.writers.Add(1) < 0 {
-		mnt.writers.Add(-1)
-		return linuxerr.EROFS
+		return mnt.checkBeginWriteReadOnly()
 	}
 	return nil
+}
+
+// checkBeginWriteReadOnly handles an increment of mnt.writers that found mnt
+// read-only. It returns EROFS with the increment undone, unless a change of
+// mnt to read-only is undone; then it returns nil with mnt.writers
+// incremented.
+func (mnt *Mount) checkBeginWriteReadOnly() error {
+	// While the increment is held, mnt cannot become read-only (see
+	// setReadOnlyLocked), so only a change that is already in progress can be
+	// undone. Wait until it is kept or undone.
+	mnt.readOnlySeq.BeginRead()
+	if mnt.writers.Load() >= 0 {
+		return nil
+	}
+	mnt.writers.Add(-1)
+	return linuxerr.EROFS
 }
 
 // EndWrite indicates that a write operation signaled by a previous successful
