@@ -252,16 +252,13 @@ func (a addressSpaceLayout) newMmapLayout(minAddr, maxAddr hostarch.Addr, r *lim
 	if gap > maxGap {
 		gap = maxGap
 	}
-	defaultDir := MmapTopDown
-	if stackSize.Cur == limits.Infinity {
-		defaultDir = MmapBottomUp
-	}
-
 	topDownBase := maxAddr - gap
 	if topDownBase < minAddr {
 		return MmapLayout{}, unix.EINVAL
 	}
-	bottomUpBase := max(minAddr, (maxAddr / 3).RoundDown())
+	// Linux randomizes TASK_UNMAPPED_BASE only for the legacy layout,
+	// not for the fallback from a failed top-down search.
+	bottomUpBase := max(minAddr, (maxAddr / 4).MustRoundUp())
 	maxRand := min(a.maxMmapRand, topDownBase-minAddr, maxAddr-bottomUpBase)
 	topDownMin := topDownBase - maxRand
 	if topDownMin < a.preferredTopDownBaseMin {
@@ -274,11 +271,15 @@ func (a addressSpaceLayout) newMmapLayout(minAddr, maxAddr hostarch.Addr, r *lim
 	}
 
 	rnd := mmapRand(uint64(maxRand))
+	defaultDir := MmapTopDown
+	if stackSize.Cur == limits.Infinity {
+		defaultDir = MmapBottomUp
+		bottomUpBase += rnd
+	}
 	l := MmapLayout{
-		MinAddr: minAddr,
-		MaxAddr: maxUserAddr,
-		// TASK_UNMAPPED_BASE in Linux.
-		BottomUpBase:     bottomUpBase + rnd,
+		MinAddr:          minAddr,
+		MaxAddr:          maxUserAddr,
+		BottomUpBase:     bottomUpBase,
 		TopDownBase:      (topDownBase - rnd).RoundDown(),
 		DefaultDirection: defaultDir,
 		MaxStackRand:     uint64(a.maxStackRand),

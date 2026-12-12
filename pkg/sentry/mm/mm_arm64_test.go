@@ -28,14 +28,60 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
+func inARM64MmapTestChild(t *testing.T) bool {
+	t.Helper()
+	const child = "GVISOR_TEST_ARM64_MMAP"
+	if os.Getenv(child) == "1" {
+		return true
+	}
+	cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), child+"=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("testing arm64 mmap: %v\n%s", err, out)
+	}
+	return false
+}
+
+func TestARM64MmapSearchBounds(t *testing.T) {
+	if !inARM64MmapTestChild(t) {
+		return
+	}
+	defer hostarch.SetPageShiftForTesting(14)()
+	const page = 16 << 10
+	for _, tc := range []struct {
+		name       string
+		taskSize   uintptr
+		stackLimit uint64
+		hint       hostarch.Addr
+		length     uint64
+		wantBase   hostarch.Addr
+		maxOffset  hostarch.Addr
+	}{
+		{"VA52Legacy", 1 << 52, limits.Infinity, 0, (90 << 40) + page, 32 << 40, (1 << 30) - page},
+		{"VA36TopDownRetry", 1 << 36, 56 << 30, 0, (16 << 30) + page, 16 << 30, 0},
+		{"VA52HighHintRetry", 1 << 52, 1 << 47, 1 << 52, (1 << 52) - (32 << 40), 32 << 40, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			arch.ConfigureAddressSpace(tc.taskSize)
+			ls := limits.NewLimitSet()
+			ls.SetUnchecked(limits.Stack, limits.Limit{Cur: tc.stackLimit, Max: tc.stackLimit})
+			var ac arch.Context64
+			layout, err := ac.NewMmapLayout(1<<16, hostarch.Addr(tc.taskSize), ls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := &MemoryManager{layout: layout}
+			ctx := contexttest.WithLimitSet(context.Background(), ls)
+			got, err := mm.MMap(ctx, memmap.MMapOpts{Addr: tc.hint, Length: tc.length, Private: true})
+			if err != nil || got < tc.wantBase || got > tc.wantBase+tc.maxOffset {
+				t.Errorf("mmap = (%#x, %v), want address in [%#x, %#x]", got, err, tc.wantBase, tc.wantBase+tc.maxOffset)
+			}
+		})
+	}
+}
+
 func TestVA52DefaultMapWindow(t *testing.T) {
-	const child = "GVISOR_TEST_VA52_MAP_WINDOW"
-	if os.Getenv(child) != "1" {
-		cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^TestVA52DefaultMapWindow$")
-		cmd.Env = append(os.Environ(), child+"=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("testing VA52 guest: %v\n%s", err, out)
-		}
+	if !inARM64MmapTestChild(t) {
 		return
 	}
 	defer hostarch.SetPageShiftForTesting(14)()
