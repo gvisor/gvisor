@@ -306,7 +306,7 @@ func parseMemoryLimit(str string) (int64, error) {
 		return 0, linuxerr.EINVAL
 	}
 	bytes := hostarch.PageRoundDown(value << shift)
-	if bytes >= hostarch.PageRoundDown(math.MaxInt64) {
+	if bytes >= hostarch.PageRoundDown(uint64(math.MaxInt64)) {
 		return math.MaxInt64, nil
 	}
 	return int64(bytes), nil
