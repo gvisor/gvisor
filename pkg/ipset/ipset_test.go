@@ -940,6 +940,83 @@ func TestDumpOrderPutsListSetsLastAndPinsTheSet(t *testing.T) {
 	}
 }
 
+func TestDumpContinuesAfterPendingSlotDeletion(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, nil)
+	if got := uadt(r, "s", AdtAdd, netElem("192.0.2.0", 24), 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	d, err := r.NewDump("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, _, ok, err := d.Next(); err != nil || !ok {
+		t.Fatalf("start dump: ok=%t err=%v", ok, err)
+	}
+	c := d.Cursor()
+	for i := range 240 {
+		if e, ok := c.Peek(); !ok || e.IP != (Addr{192, 0, 2, byte(i)}) {
+			t.Fatalf("prefix at %d = %v, %t", i, e.IP, ok)
+		}
+		c.Advance()
+	}
+	for i := 240; i < 255; i++ {
+		e, ok := c.Peek()
+		if !ok || e.IP != (Addr{192, 0, 2, byte(i)}) {
+			t.Fatalf("pending at %d = %v, %t", i, e.IP, ok)
+		}
+		if got := uadt(r, "s", AdtDel, e, 0); got != 0 {
+			t.Fatalf("delete pending %v = %d", e.IP, got)
+		}
+		want := Addr{192, 0, 2, byte(i + 1)}
+		s := d.cur
+		s.mu.Lock()
+		continues := c.slot >= 0 && c.slot < len(s.store.entries) && s.store.entries[c.slot].key.ip == want
+		s.mu.Unlock()
+		if !continues {
+			t.Fatalf("deleting %v lost the direct continuation at %v", e.IP, want)
+		}
+		c.Advance()
+	}
+	if e, ok := c.Peek(); !ok || e.IP != ip4("192.0.2.255") {
+		t.Fatalf("last survivor = %v, %t", e.IP, ok)
+	}
+}
+
+func TestDumpResamplesTimeWhileSkippingExpiredKeys(t *testing.T) {
+	r, clock := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.Timeout = GivenTimeout, 1
+	})
+	if got := uadt(r, "s", AdtAdd, netElem("192.0.2.0", 24), 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	last := hostElem("192.0.3.1")
+	last.Has |= HasTimeout
+	last.Timeout = 3
+	if got := uadt(r, "s", AdtAdd, last, 0); got != 0 {
+		t.Fatalf("add last = %d", got)
+	}
+	d, err := r.NewDump("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, _, ok, err := d.Next(); err != nil || !ok {
+		t.Fatalf("start dump: ok=%t err=%v", ok, err)
+	}
+	clock.now += 2 * time.Second
+	r.clock = func() time.Duration {
+		now := clock.read()
+		clock.now += 2 * time.Second
+		return now
+	}
+	if e, ok := d.Cursor().Peek(); ok {
+		t.Fatalf("dump returned %v after its deadline during the skipped range", e.IP)
+	}
+}
+
 func TestDumpSurvivesDeletesAndSkipsNewElements(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, nil)
