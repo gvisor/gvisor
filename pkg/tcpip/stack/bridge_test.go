@@ -556,6 +556,93 @@ func TestBridgePortRemovalDuringWrite(t *testing.T) {
 	}
 }
 
+type gatedBridgePort struct {
+	stack.LinkEndpoint
+	id      tcpip.NICID
+	writes  chan<- tcpip.NICID
+	release <-chan struct{}
+}
+
+func (p *gatedBridgePort) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	p.writes <- p.id
+	<-p.release
+	return pkts.Len(), nil
+}
+
+func TestBridgeSkipsRemovedDestination(t *testing.T) {
+	for _, name := range []string{"local output", "flood"} {
+		t.Run(name, func(t *testing.T) {
+			s := stack.New(stack.Options{})
+			defer s.Destroy()
+			if err := s.CreateNIC(dispatchBridgeID, stack.NewBridgeEndpoint(1500)); err != nil {
+				t.Fatal(err)
+			}
+			addPort := func(id tcpip.NICID, ep stack.LinkEndpoint) {
+				t.Helper()
+				if err := s.CreateNIC(id, ep); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.SetNICCoordinator(id, dispatchBridgeID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writes := make(chan tcpip.NICID, 2)
+			release := make(chan struct{})
+			for id, addr := range map[tcpip.NICID]tcpip.LinkAddress{dispatchPort1ID: dispatchPort1Addr, dispatchPort2ID: dispatchPort2Addr} {
+				addPort(id, &gatedBridgePort{
+					LinkEndpoint: ethernet.New(channel.New(1, 1500, addr)),
+					id:           id,
+					writes:       writes,
+					release:      release,
+				})
+			}
+			done := make(chan tcpip.Error, 1)
+			if name == "flood" {
+				in := channel.New(1, 1500, dispatchNewPort1Addr)
+				addPort(dispatchBridgeID+1, ethernet.New(in))
+				go func() {
+					pkt := makeEthernetFrame(dispatchSrcAddr, dispatchUnknownAddr, header.IPv4ProtocolNumber, nil)
+					in.InjectInbound(header.IPv4ProtocolNumber, pkt)
+					pkt.DecRef()
+					done <- nil
+				}()
+			} else {
+				go func() {
+					done <- s.WritePacketToRemote(dispatchBridgeID, dispatchUnknownAddr, header.IPv4ProtocolNumber, buffer.Buffer{})
+				}()
+			}
+			var first tcpip.NICID
+			select {
+			case first = <-writes:
+			case err := <-done:
+				t.Fatalf("write returned before reaching either destination: %v", err)
+			}
+			pending := dispatchPort1ID + dispatchPort2ID - first
+			removed := make(chan tcpip.Error, 1)
+			go func() { removed <- s.RemoveNIC(pending) }()
+			select {
+			case err := <-removed:
+				if err != nil {
+					t.Errorf("RemoveNIC(%d): %v", pending, err)
+				}
+				close(release)
+			case <-time.After(5 * time.Second):
+				t.Error("removal blocked on a write to another port")
+				close(release)
+				<-removed
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case id := <-writes:
+				t.Errorf("wrote to port %d after removing port %d", id, pending)
+			default:
+			}
+		})
+	}
+}
+
 type dispatchTest struct {
 	name string
 	dst  tcpip.LinkAddress
