@@ -188,7 +188,7 @@ func (i *shmRmidForcedInode) Open(_ context.Context, rp *vfs.ResolvingPath, d *k
 	}
 	fd := &shmRmidForcedFD{inode: i}
 	fd.LockFD.Init(i.Locks())
-	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{DenySpliceIn: true}); err != nil {
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{}); err != nil {
 		return nil, err
 	}
 	return &fd.vfsfd, nil

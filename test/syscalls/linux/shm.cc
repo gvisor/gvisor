@@ -357,18 +357,44 @@ TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {
   EXPECT_THAT(pread(fd.get(), &byte, 1, 1), SyscallSucceedsWithValue(0));
 }
 
+TEST_F(ShmRmidForcedTest, SpliceFromPipeUsesSysctlWriteHandler) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(write(wfd.get(), "1\n", 2), SyscallSucceedsWithValue(2));
+  ASSERT_THAT(splice(rfd.get(), nullptr, fd.get(), nullptr, 2, 0),
+              SyscallSucceedsWithValue(2));
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(write(wfd.get(), "2\n", 2), SyscallSucceedsWithValue(2));
+  EXPECT_THAT(splice(rfd.get(), nullptr, fd.get(), nullptr, 2, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
+}
+
 TEST_F(ShmRmidForcedTest, OpenAndWriteCheckCurrentEffectiveUID) {
   if (!IsRunningOnGvisor()) {
     SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
   }
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(write(wfd.get(), "1\n", 2), SyscallSucceedsWithValue(2));
   const uid_t scratch_uid = absl::GetFlag(FLAGS_scratch_uid);
   ScopedThread([&] {
     ASSERT_THAT(syscall(SYS_setresuid, -1, scratch_uid, -1),
                 SyscallSucceeds());
     EXPECT_THAT(Open(kShmRmidForced, O_WRONLY), PosixErrorIs(EACCES));
     EXPECT_THAT(write(fd.get(), "1\n", 2), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(splice(rfd.get(), nullptr, fd.get(), nullptr, 2, 0),
+                SyscallFailsWithErrno(EPERM));
     EXPECT_NO_ERRNO(GetContents(kShmRmidForced));
   }).Join();
 }
