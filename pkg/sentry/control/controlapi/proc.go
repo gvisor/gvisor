@@ -75,6 +75,23 @@ type ExecArgs struct {
 
 	// NewPIDNamespace runs the process as PID 1 of a new child PID namespace.
 	NewPIDNamespace bool
+
+	// SeccompFilters are seccomp filters to install on the process, in this
+	// order. Each one is a classic BPF program: an array of struct
+	// sock_filter in host byte order. The Sentry loads the executable, then
+	// installs the filters before the process runs its first instruction, so
+	// the filters do not see the first execve(2). The process gets the
+	// no_new_privs attribute if there is at least one filter. As with
+	// seccomp(2), the filters apply only to the process and to its
+	// descendants. The process can still control other processes of the
+	// container through ptrace(2) or /proc/[pid]/mem if its capabilities and
+	// the Yama ptrace scope permit it. The Sentry runs the filters before the
+	// ptrace system call entry stop and does not run them again after a
+	// tracer changes the system call, so filters that must hold should also
+	// deny ptrace(2). A Sentry that does not know this field
+	// ignores it, so only a control method that such a Sentry does not have
+	// takes it.
+	SeccompFilters [][]byte
 }
 
 // String prints the arguments as a string.

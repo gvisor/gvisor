@@ -331,6 +331,22 @@ func (cm *containerManager) DestroySubcontainer(cid *string, _ *struct{}) error 
 // ExecuteAsync starts running a command on a created or running sandbox. It
 // returns the PID of the new process.
 func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) error {
+	if len(args.SeccompFilters) > 0 {
+		return fmt.Errorf("containerManager.ExecuteAsync does not support seccomp filters")
+	}
+	return cm.executeAsync(args, pid)
+}
+
+// ExecuteAsyncWithSeccomp is ExecuteAsync for a command with seccomp filters.
+// The control server ignores argument fields that it does not know, so a
+// Sentry without support for ExecArgs.SeccompFilters does not have this
+// method: the call then fails rather than run the command without filters.
+func (cm *containerManager) ExecuteAsyncWithSeccomp(args *control.ExecArgs, pid *int32) error {
+	return cm.executeAsync(args, pid)
+}
+
+// executeAsync runs args and sets pid to the PID of the new process.
+func (cm *containerManager) executeAsync(args *control.ExecArgs, pid *int32) error {
 	log.Debugf("containerManager.ExecuteAsync, cid: %s, args: %+v", args.ContainerID, args)
 	tgid, err := cm.l.executeAsync(args)
 	if err != nil {

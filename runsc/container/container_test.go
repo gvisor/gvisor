@@ -42,9 +42,11 @@ import (
 	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/bpf"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -4112,6 +4114,184 @@ func TestOCISeccompKillProcess(t *testing.T) {
 	if !ws.Signaled() || ws.Signal() != unix.SIGSYS {
 		t.Errorf("test_app wait status: got %#x, want killed by SIGSYS", uint32(ws))
 	}
+}
+
+// errnoSeccompFilter returns a classic BPF seccomp filter that fails system
+// call sysno with errno and allows all other system calls of the native
+// architecture.
+func errnoSeccompFilter(sysno int, errno unix.Errno) []byte {
+	return bpf.ToBytecode([]bpf.Instruction{
+		// seccomp_data.arch
+		bpf.Stmt(bpf.Ld|bpf.Abs|bpf.W, 4),
+		bpf.Jump(bpf.Jmp|bpf.Jeq|bpf.K, seccomp.LINUX_AUDIT_ARCH, 1, 0),
+		bpf.Stmt(bpf.Ret|bpf.K, uint32(linux.SECCOMP_RET_KILL_PROCESS)),
+		// seccomp_data.nr
+		bpf.Stmt(bpf.Ld|bpf.Abs|bpf.W, 0),
+		bpf.Jump(bpf.Jmp|bpf.Jeq|bpf.K, uint32(sysno), 0, 1),
+		bpf.Stmt(bpf.Ret|bpf.K, uint32(linux.SECCOMP_RET_ERRNO)|uint32(errno)),
+		bpf.Stmt(bpf.Ret|bpf.K, uint32(linux.SECCOMP_RET_ALLOW)),
+	})
+}
+
+// TestExecSeccompFilters checks that an exec with seccomp filters installs
+// them on the new process and its children, in addition to the OCI seccomp
+// filter, and that it does not install them on other processes.
+func TestExecSeccompFilters(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	conf.OCISeccomp = true
+	enosys := uint(unix.ENOSYS)
+	spec.Linux = &specs.Linux{
+		Seccomp: &specs.LinuxSeccomp{
+			DefaultAction: specs.ActAllow,
+			Syscalls: []specs.LinuxSyscall{
+				{
+					Names:    []string{"getpriority"},
+					Action:   specs.ActErrno,
+					ErrnoRet: &enosys,
+				},
+			},
+		},
+	}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+	cont, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	// run executes argv with filters and returns its combined output.
+	run := func(filters [][]byte, argv ...string) (string, error) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return "", err
+		}
+		defer r.Close()
+		ws, err := cont.executeSync(conf, &controlapi.ExecArgs{
+			Filename:       argv[0],
+			Argv:           argv,
+			FilePayload:    controlapi.NewFilePayload(map[int]*os.File{0: os.Stdin, 1: w, 2: w}, nil),
+			SeccompFilters: filters,
+		})
+		w.Close()
+		if err != nil {
+			return "", err
+		}
+		out, err := io.ReadAll(r)
+		if err != nil {
+			return "", err
+		}
+		if !ws.Exited() || ws.ExitStatus() != 0 {
+			return string(out), fmt.Errorf("wait status %#x", uint32(ws))
+		}
+		return string(out), nil
+	}
+	syscallArgv := func(sysno int) []string {
+		return []string{app, "syscall", "--syscall=" + strconv.Itoa(sysno)}
+	}
+	getsidENOSYS := errnoSeccompFilter(unix.SYS_GETSID, unix.ENOSYS)
+	getpgidEPERM := errnoSeccompFilter(unix.SYS_GETPGID, unix.EPERM)
+	failed := func(errno unix.Errno) string { return fmt.Sprintf("failed: %v", errno) }
+
+	for _, tc := range []struct {
+		name    string
+		filters [][]byte
+		argv    []string
+		want    []string
+	}{
+		{
+			name:    "OneFilter",
+			filters: [][]byte{getsidENOSYS},
+			argv:    syscallArgv(unix.SYS_GETSID),
+			want:    []string{failed(unix.ENOSYS)},
+		},
+		{
+			name:    "OtherSyscall",
+			filters: [][]byte{getsidENOSYS},
+			argv:    syscallArgv(unix.SYS_GETPGID),
+			want:    []string{"success"},
+		},
+		{
+			name:    "OCIFilter",
+			filters: [][]byte{getsidENOSYS},
+			argv:    syscallArgv(unix.SYS_GETPRIORITY),
+			want:    []string{failed(unix.ENOSYS)},
+		},
+		{
+			// Of two filters that return SECCOMP_RET_ERRNO, the filter
+			// installed last decides the errno. The exec filters come after
+			// the OCI filter.
+			name:    "AfterOCIFilter",
+			filters: [][]byte{errnoSeccompFilter(unix.SYS_GETPRIORITY, unix.EPERM)},
+			argv:    syscallArgv(unix.SYS_GETPRIORITY),
+			want:    []string{failed(unix.EPERM)},
+		},
+		{
+			name:    "SecondFilter",
+			filters: [][]byte{getsidENOSYS, getpgidEPERM},
+			argv:    syscallArgv(unix.SYS_GETPGID),
+			want:    []string{failed(unix.EPERM)},
+		},
+		{
+			// The shell runs test_app as a child: "; true" stops it from
+			// running test_app in its own place.
+			name:    "Child",
+			filters: [][]byte{getsidENOSYS},
+			argv:    []string{"/bin/sh", "-c", strings.Join(syscallArgv(unix.SYS_GETSID), " ") + "; true"},
+			want:    []string{failed(unix.ENOSYS)},
+		},
+		{
+			name:    "Execve",
+			filters: [][]byte{getsidENOSYS},
+			argv:    []string{"/bin/sh", "-c", "exec " + strings.Join(syscallArgv(unix.SYS_GETSID), " ")},
+			want:    []string{failed(unix.ENOSYS)},
+		},
+		{
+			name:    "NoNewPrivs",
+			filters: [][]byte{getsidENOSYS},
+			argv:    []string{"/bin/cat", "/proc/self/status"},
+			want:    []string{"NoNewPrivs:\t1\n"},
+		},
+		{
+			name: "LaterExecWithoutFilters",
+			argv: syscallArgv(unix.SYS_GETSID),
+			want: []string{"success"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := run(tc.filters, tc.argv...)
+			if err != nil {
+				t.Fatalf("error executing %v: %v, output: %q", tc.argv, err, out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("output %q does not contain %q", out, want)
+				}
+			}
+		})
+	}
+
+	t.Run("InvalidFilter", func(t *testing.T) {
+		badOpcode := bpf.ToBytecode([]bpf.Instruction{bpf.RawInstruction(0xffff, 0, 0, 0)})
+		if out, err := run([][]byte{badOpcode}, syscallArgv(unix.SYS_GETSID)...); err == nil || !strings.Contains(err.Error(), "invalid BPF program") {
+			t.Errorf("exec with an invalid filter: got output %q, error %v, want error containing %q", out, err, "invalid BPF program")
+		}
+	})
 }
 
 func TestWaitOnExitedSandbox(t *testing.T) {
