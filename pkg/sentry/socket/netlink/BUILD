@@ -49,17 +49,21 @@ go_test(
     srcs = [
         "dump_lifecycle_test.go",
         "dump_test.go",
+        "link_dump_test.go",
     ],
     embed = [":netlink"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/marshal/primitive",
+        "//pkg/sentry/inet",
         "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/netlink/route",
         "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",
         "//pkg/state",
         "//pkg/syserr",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )
