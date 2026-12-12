@@ -17,7 +17,7 @@ package route
 
 import (
 	"bytes"
-	"cmp"
+	"maps"
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -93,48 +93,70 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	// The RTM_GETLINK dump response is a set of messages each containing
 	// an InterfaceInfoMessage followed by a set of netlink attributes.
 
-	return s.StartDump(ctx, ms, &linkDump{protocol: p, stack: s.Stack()})
+	return s.StartDump(ctx, ms, &linkDump{stack: s.Stack()})
 }
 
-type dumpLink struct {
-	index int32
-	iface inet.Interface
+type versionedInterfaceStack interface {
+	// InterfacesWithGeneration returns the interfaces and their registration generation in one snapshot.
+	InterfacesWithGeneration() (map[int32]inet.Interface, uint64)
 }
 
 type linkDump struct {
-	protocol *Protocol
-	stack    inet.Stack
-	links    []dumpLink
+	stack      inet.Stack
+	indices    []int32
+	nextIndex  int32
+	generation uint64
 }
 
-func (d *linkDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
-	if d.stack != nil {
-		ifaces := d.stack.Interfaces()
-		d.stack = nil
-		d.links = make([]dumpLink, 0, len(ifaces))
-		for idx, iface := range ifaces {
-			d.links = append(d.links, dumpLink{index: idx, iface: iface})
+func (d *linkDump) snapshot() (map[int32]inet.Interface, bool) {
+	var ifaces map[int32]inet.Interface
+	var generation uint64
+	if s, ok := d.stack.(versionedInterfaceStack); ok {
+		ifaces, generation = s.InterfacesWithGeneration()
+		if d.nextIndex != 0 && generation == d.generation {
+			return ifaces, false
 		}
-		slices.SortFunc(d.links, func(a, b dumpLink) int {
-			return cmp.Compare(a.index, b.index)
-		})
+	} else {
+		ifaces = d.stack.Interfaces()
 	}
-	for len(d.links) != 0 {
-		link := d.links[0]
+
+	indices := slices.Sorted(maps.Keys(ifaces))
+	changed := d.nextIndex != 0 && (generation != d.generation || !slices.Equal(indices, d.indices))
+	d.indices = indices
+	d.generation = generation
+	return ifaces, changed
+}
+
+// DumpChunk implements netlink.Dumper.DumpChunk.
+func (d *linkDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
+	if d.stack == nil {
+		return false, nil
+	}
+	ifaces, changed := d.snapshot()
+	var flags uint16
+	if changed {
+		flags = linux.NLM_F_DUMP_INTR
+	}
+	start, _ := slices.BinarySearch(d.indices, d.nextIndex)
+	for _, idx := range d.indices[start:] {
 		n := len(chunk.Messages)
-		d.protocol.AddNewLinkMessage(chunk, link.index, link.iface)
-		limit -= netlink.MessageSize(chunk.Messages[n])
+		m := chunk.AddMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWLINK, Flags: flags})
+		writeLinkInfo(m, idx, ifaces[idx])
+		limit -= netlink.MessageSize(m)
 		if limit < 0 && n != 0 {
 			chunk.Messages = chunk.Messages[:n]
+			d.nextIndex = idx
 			return true, nil
 		}
-		d.links = d.links[1:]
+		flags = 0
 	}
 	return false, nil
 }
 
+// DumpDone implements netlink.Dumper.DumpDone.
 func (d *linkDump) DumpDone() {
-	d.links = nil
+	d.stack = nil
+	d.indices = nil
 }
 
 // getLinks handles RTM_GETLINK requests.

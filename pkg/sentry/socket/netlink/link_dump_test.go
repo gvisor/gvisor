@@ -59,38 +59,82 @@ func TestLinkDumpLargerThanReceiveQueue(t *testing.T) {
 		t.Fatalf("RTM_GETLINK: %v", err)
 	}
 	delete(stack.InterfacesMap, 1)
+	delete(stack.InterfacesMap, links)
 	stack.InterfacesMap[links+1] = inet.Interface{Stats: &inet.LinkStats{0: uint64(links + 1)}}
 	var buf [8192]byte
-	var received int32
-	for {
+	var lastIndex int32
+	for chunk := 0; ; chunk++ {
 		n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
 		if err != nil || n == 0 {
-			t.Fatalf("read after %d links = (%d, %v)", received, n, err)
+			t.Fatalf("read after index %d = (%d, %v)", lastIndex, n, err)
 		}
 		for data := buf[:n]; len(data) > 0; {
+			wantFlags := uint16(linux.NLM_F_MULTI)
+			if chunk == 1 && len(data) == int(n) {
+				wantFlags |= linux.NLM_F_DUMP_INTR
+			}
 			m, rest, ok := nlmsg.ParseMessage(data)
-			if !ok || m.Header().Seq != seq || m.Header().Flags != linux.NLM_F_MULTI {
-				t.Fatalf("invalid multipart message after %d links: %x", received, data)
+			if !ok || m.Header().Seq != seq || m.Header().Flags != wantFlags {
+				t.Fatalf("invalid multipart message after index %d, want flags %#x: %x", lastIndex, wantFlags, data)
 			}
 			data = rest
 			if m.Header().Type == linux.NLMSG_DONE {
 				var status primitive.Int32
-				if _, ok := m.GetData(&status); !ok || status != 0 || received != links || len(rest) != 0 || s.Readiness(waiter.ReadableEvents) != 0 {
-					t.Fatalf("terminal after %d/%d links, status %d, valid %t, trailing bytes %d", received, links, status, ok, len(rest))
+				if _, ok := m.GetData(&status); !ok || status != 0 || lastIndex != links+1 || len(rest) != 0 || s.Readiness(waiter.ReadableEvents) != 0 {
+					t.Fatalf("terminal after index %d, want %d, status %d, valid %t, trailing bytes %d", lastIndex, links+1, status, ok, len(rest))
 				}
 				return
 			}
+			wantIndex := lastIndex + 1
+			if wantIndex == links {
+				wantIndex++
+			}
 			var info linux.InterfaceInfoMessage
 			attrs, ok := m.GetData(&info)
-			if !ok || m.Header().Type != linux.RTM_NEWLINK || info.Index != received+1 {
-				t.Fatalf("got type %d index %d, want RTM_NEWLINK index %d", m.Header().Type, info.Index, received+1)
+			if !ok || m.Header().Type != linux.RTM_NEWLINK || info.Index != wantIndex {
+				t.Fatalf("got type %d index %d, want RTM_NEWLINK index %d", m.Header().Type, info.Index, wantIndex)
 			}
 			values, ok := attrs.Parse()
 			stats := values[linux.IFLA_STATS64]
 			if !ok || len(stats) != 200 || binary.NativeEndian.Uint64(stats) != uint64(info.Index) {
 				t.Fatalf("link %d: invalid statistics %x", info.Index, stats)
 			}
-			received++
+			lastIndex = info.Index
+		}
+	}
+}
+
+// TestLinkDumpDetectsReusedIndex checks that re-registering the same NIC index interrupts the next chunk.
+func TestLinkDumpDetectsReusedIndex(t *testing.T) {
+	ctx := context.Background()
+	ns := netstack.NewStack(stack.New(stack.Options{}), 1)
+	defer ns.Stack.Destroy()
+	for range 32 {
+		id := ns.Stack.NextNICID()
+		if err := ns.Stack.CreateNIC(id, channel.New(1, 1500, "")); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", id, err)
+		}
+	}
+	s, _ := netlink.NewDumpTestSocket(t, &route.Protocol{}, ns)
+	if err := s.ProcessMessages(ctx, linkDumpRequest(41)); err != nil {
+		t.Fatalf("RTM_GETLINK: %v", err)
+	}
+	if err := ns.Stack.RemoveNIC(1); err != nil {
+		t.Fatalf("RemoveNIC(1): %v", err)
+	}
+	if err := ns.Stack.CreateNIC(1, channel.New(1, 1500, "")); err != nil {
+		t.Fatalf("recreate NIC 1: %v", err)
+	}
+
+	var buf [4096]byte
+	for i, wantFlags := range []uint16{linux.NLM_F_MULTI, linux.NLM_F_MULTI | linux.NLM_F_DUMP_INTR, linux.NLM_F_MULTI} {
+		n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil {
+			t.Fatalf("read chunk %d: %v", i, err)
+		}
+		m, _, ok := nlmsg.ParseMessage(buf[:n])
+		if !ok || m.Header().Type != linux.RTM_NEWLINK || m.Header().Flags != wantFlags {
+			t.Fatalf("chunk %d: want RTM_NEWLINK flags %#x, got %x", i, wantFlags, buf[:n])
 		}
 	}
 }
