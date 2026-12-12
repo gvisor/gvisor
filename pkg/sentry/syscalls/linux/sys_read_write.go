@@ -35,7 +35,7 @@ const (
 	eventMaskWrite = waiter.EventWrNorm | waiter.EventOut | waiter.EventHUp | waiter.EventErr
 )
 
-func scalarIOSequence(t *kernel.Task, file *vfs.FileDescription, addr hostarch.Addr, size uint) (usermem.IOSequence, error) {
+func scalarIOSequence(t *kernel.Task, file *vfs.FileDescription, addr hostarch.Addr, size uint, offset int64) (usermem.IOSequence, error) {
 	if int64(size) < 0 {
 		return usermem.IOSequence{}, linuxerr.EFAULT
 	}
@@ -43,6 +43,9 @@ func scalarIOSequence(t *kernel.Task, file *vfs.FileDescription, addr hostarch.A
 	ar, ok := mm.CheckIORange(addr, int64(size))
 	if !ok {
 		return usermem.IOSequence{}, linuxerr.EFAULT
+	}
+	if offset >= 0 && offset+int64(size) < 0 && !file.Options().UnsignedOffset {
+		return usermem.IOSequence{}, linuxerr.EINVAL
 	}
 	addrs := hostarch.AddrRangeSeqOf(ar)
 	if size > uint(linux.MAX_RW_COUNT) && !file.Options().DeferScalarIOTruncation {
@@ -63,7 +66,11 @@ func Read(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 	}
 	defer file.DecRef(t)
 
-	dst, err := scalarIOSequence(t, file, addr, size)
+	if !file.IsReadable() || file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, nil, linuxerr.EBADF
+	}
+
+	dst, err := scalarIOSequence(t, file, addr, size, -1)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -127,6 +134,9 @@ func Pread64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	addr := args[1].Pointer()
 	size := args[2].SizeT()
 	offset := args[3].Int64()
+	if offset < 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
 
 	file := t.GetFile(fd)
 	if file == nil {
@@ -134,19 +144,14 @@ func Pread64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	}
 	defer file.DecRef(t)
 
-	// Check that the offset is legitimate and does not overflow.
-	if offset < 0 || offset+int64(size) < 0 {
-		return 0, nil, linuxerr.EINVAL
+	if file.Options().DenyPRead {
+		return 0, nil, linuxerr.ESPIPE
+	}
+	if !file.IsReadable() || file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, nil, linuxerr.EBADF
 	}
 
-	// Check that the size is legitimate.
-	si := int(size)
-	if si < 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
-
-	// Get the destination of the read.
-	dst, err := t.SingleIOSequence(addr, si, usermem.IOOpts{})
+	dst, err := scalarIOSequence(t, file, addr, size, offset)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -273,7 +278,11 @@ func Write(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	}
 	defer file.DecRef(t)
 
-	src, err := scalarIOSequence(t, file, addr, size)
+	if !file.IsWritable() {
+		return 0, nil, linuxerr.EBADF
+	}
+
+	src, err := scalarIOSequence(t, file, addr, size, -1)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -336,6 +345,9 @@ func Pwrite64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	addr := args[1].Pointer()
 	size := args[2].SizeT()
 	offset := args[3].Int64()
+	if offset < 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
 
 	file := t.GetFile(fd)
 	if file == nil {
@@ -343,19 +355,14 @@ func Pwrite64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	}
 	defer file.DecRef(t)
 
-	// Check that the offset is legitimate and does not overflow.
-	if offset < 0 || offset+int64(size) < 0 {
-		return 0, nil, linuxerr.EINVAL
+	if file.Options().DenyPWrite {
+		return 0, nil, linuxerr.ESPIPE
+	}
+	if !file.IsWritable() {
+		return 0, nil, linuxerr.EBADF
 	}
 
-	// Check that the size is legitimate.
-	si := int(size)
-	if si < 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
-
-	// Get the source of the write.
-	src, err := t.SingleIOSequence(addr, si, usermem.IOOpts{})
+	src, err := scalarIOSequence(t, file, addr, size, offset)
 	if err != nil {
 		return 0, nil, err
 	}
