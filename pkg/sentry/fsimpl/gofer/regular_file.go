@@ -289,37 +289,39 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 }
 
 func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64, src usermem.IOSequence) error {
-	// Write dirty cached pages that will be touched by the write back to
-	// the remote file.
-	if err := d.writeback(ctx, offset, src.NumBytes()); err != nil {
-		return err
-	}
-
-	// Remove touched pages from the cache.
 	pgstart := hostarch.PageRoundDown(uint64(offset))
-	pgend, ok := hostarch.PageRoundUp(uint64(offset + src.NumBytes()))
+	pgend, ok := hostarch.PageRoundUp(uint64(offset) + uint64(src.NumBytes()))
 	if !ok {
 		return linuxerr.EINVAL
 	}
-	mr := memmap.MappableRange{pgstart, pgend}
-	var freed []memmap.FileRange
-
-	d.inode.dataMu.Lock()
-	d.inode.cache.RemoveRangeWith(mr, func(cseg fsutil.FileRangeIterator) {
-		freed = append(freed, memmap.FileRange{cseg.Value(), cseg.Value() + cseg.Range().Length()})
-	})
-	d.inode.dataMu.Unlock()
-
-	// Invalidate mappings of removed pages.
-	d.inode.mapsMu.Lock()
-	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
-	d.inode.mapsMu.Unlock()
-
-	// Finally free pages removed from the cache.
-	mf := d.inode.fs.mf
-	for _, freedFR := range freed {
-		mf.DecRef(freedFR)
+	mr := memmap.MappableRange{Start: pgstart, End: pgend}
+	i := d.inode
+	i.mapsMu.Lock()
+	defer i.mapsMu.Unlock()
+	for {
+		i.dataMu.Lock()
+		i.invalidating = mr
+		i.dataMu.Unlock()
+		i.mappings.Invalidate(mr, memmap.InvalidateOpts{})
+		i.handleMu.RLock()
+		i.dataMu.Lock()
+		if i.invalidating == mr {
+			break
+		}
+		i.dataMu.Unlock()
+		i.handleMu.RUnlock()
 	}
+	defer i.handleMu.RUnlock()
+	defer i.dataMu.Unlock()
+	i.invalidating = memmap.MappableRange{}
+	mf := i.fs.mf
+	h := i.writeHandle()
+	if err := fsutil.SyncDirty(ctx, mr, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+		return err
+	}
+	mf.MarkUnevictable(i, pgalloc.EvictableRange{Start: pgstart, End: pgend})
+	i.cache.Drop(mr, mf)
+	i.dirty.KeepClean(mr)
 	return nil
 }
 
@@ -381,7 +383,7 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 	}
 
 	// Otherwise read from/through the cache.
-	memCgID := pgalloc.MemoryCgroupIDFromContext(rw.ctx)
+	charge := pgalloc.MemoryCgroupChargeFromContext(rw.ctx)
 	mf := rw.d.inode.fs.mf
 	fillCache := mf.ShouldCacheEvictable()
 	var dataMuUnlock func()
@@ -438,12 +440,13 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 					End:   gapEnd,
 				}
 				optMR := gap.Range()
-				_, err := rw.d.inode.cache.Fill(rw.ctx, reqMR, maxFillRange(reqMR, optMR), rw.d.inode.size.Load(), mf, pgalloc.AllocOpts{
-					Kind:    usage.PageCache,
-					MemCgID: memCgID,
-					Mode:    pgalloc.AllocateAndWritePopulate,
+				fillRange := maxFillRange(reqMR, optMR)
+				_, err := rw.d.inode.cache.Fill(rw.ctx, reqMR, fillRange, rw.d.inode.size.Load(), mf, pgalloc.AllocOpts{
+					Kind:   usage.PageCache,
+					Charge: charge,
+					Mode:   pgalloc.AllocateAndWritePopulate,
 				}, h.readToBlocksAt)
-				mf.MarkEvictable(rw.d.inode, pgalloc.EvictableRange{Start: optMR.Start, End: optMR.End})
+				rw.d.inode.updateCacheReclaimabilityLocked(fillRange)
 				seg, gap = rw.d.inode.cache.Find(rw.off)
 				if !seg.Ok() {
 					return done, err
@@ -698,49 +701,70 @@ func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpt
 	return vfs.GenericConfigureMMap(&fd.vfsfd, d, opts)
 }
 
-func (fs *filesystem) mayCachePagesInMemoryFile() bool {
-	return fs.opts.forcePageCache || fs.opts.interop != InteropModeShared
+func (i *inode) updateCacheReclaimabilityLocked(mr memmap.MappableRange) {
+	for seg := i.cache.LowerBoundSegment(mr.Start); seg.Ok() && seg.Start() < mr.End; seg = seg.NextSegment() {
+		cached := seg.Range().Intersect(mr)
+		pos := cached.Start
+		for gap := i.mappings.LowerBoundGap(pos); gap.Ok() && gap.Start() < cached.End; gap = gap.NextGap() {
+			evictable := gap.Range().Intersect(cached)
+			if evictable.Length() == 0 {
+				continue
+			}
+			if pos < evictable.Start {
+				i.setCacheReclaimabilityLocked(seg, memmap.MappableRange{Start: pos, End: evictable.Start}, pgalloc.PageCachePinned)
+			}
+			i.setCacheReclaimabilityLocked(seg, evictable, pgalloc.PageCacheReclaimable)
+			pos = evictable.End
+		}
+		if pos < cached.End {
+			i.setCacheReclaimabilityLocked(seg, memmap.MappableRange{Start: pos, End: cached.End}, pgalloc.PageCachePinned)
+		}
+	}
+}
+
+func (i *inode) setCacheReclaimabilityLocked(seg fsutil.FileRangeIterator, mr memmap.MappableRange, state pgalloc.PageCacheReclaimability) {
+	mf := i.fs.mf
+	mf.SetPageCacheReclaimability(seg.FileRangeOf(mr), state)
+	er := pgalloc.EvictableRange{Start: mr.Start, End: mr.End}
+	if state == pgalloc.PageCacheReclaimable {
+		mf.MarkEvictable(i, er)
+	} else {
+		mf.MarkUnevictable(i, er)
+	}
+}
+
+func (i *inode) addMapping(ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
+	i.mapsMu.Lock()
+	defer i.mapsMu.Unlock()
+	i.dataMu.Lock()
+	defer i.dataMu.Unlock()
+	for _, r := range i.mappings.AddMapping(ms, ar, offset, writable) {
+		i.updateCacheReclaimabilityLocked(r)
+	}
+}
+
+func (i *inode) removeMapping(ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
+	i.mapsMu.Lock()
+	defer i.mapsMu.Unlock()
+	i.dataMu.Lock()
+	defer i.dataMu.Unlock()
+	for _, r := range i.mappings.RemoveMapping(ms, ar, offset, writable) {
+		i.dirty.AllowClean(r)
+		i.updateCacheReclaimabilityLocked(r)
+	}
 }
 
 // AddMapping implements memmap.Mappable.AddMapping.
 func (d *dentry) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
-	// Do this unconditionally since whether we have a host FD can change
-	// across save/restore.
 	d.inode.mmapFile.AddMapping(ar, offset)
-	d.inode.mapsMu.Lock()
-	defer d.inode.mapsMu.Unlock()
-	mapped := d.inode.mappings.AddMapping(ms, ar, offset, writable)
-	if d.inode.fs.mayCachePagesInMemoryFile() {
-		// d.Evict() will refuse to evict memory-mapped pages, so tell the
-		// MemoryFile to not bother trying.
-		mf := d.inode.fs.mf
-		for _, r := range mapped {
-			mf.MarkUnevictable(d.inode, pgalloc.EvictableRange{Start: r.Start, End: r.End})
-		}
-	}
+	d.inode.addMapping(ms, ar, offset, writable)
 	return nil
 }
 
 // RemoveMapping implements memmap.Mappable.RemoveMapping.
 func (d *dentry) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
 	d.inode.mmapFile.RemoveMapping(ar, offset)
-	d.inode.mapsMu.Lock()
-	defer d.inode.mapsMu.Unlock()
-	unmapped := d.inode.mappings.RemoveMapping(ms, ar, offset, writable)
-	if d.inode.fs.mayCachePagesInMemoryFile() {
-		// Pages that are no longer referenced by any application memory
-		// mappings are now considered unused; allow MemoryFile to evict them
-		// when necessary.
-		mf := d.inode.fs.mf
-		d.inode.dataMu.Lock()
-		defer d.inode.dataMu.Unlock()
-		for _, r := range unmapped {
-			// Since these pages are no longer mapped, they are no longer
-			// concurrently dirtyable by a writable memory mapping.
-			d.inode.dirty.AllowClean(r)
-			mf.MarkEvictable(d.inode, pgalloc.EvictableRange{Start: r.Start, End: r.End})
-		}
-	}
+	d.inode.removeMapping(ms, ar, offset, writable)
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.
@@ -767,7 +791,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		}, nil
 	}
 
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 	d.inode.dataMu.Lock()
 	defer d.inode.dataMu.Unlock()
 
@@ -788,16 +812,21 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 
 	mf := d.inode.fs.mf
 	h := d.inode.readHandle()
-	_, cerr := d.inode.cache.Fill(ctx, required, maxFillRange(required, optional), d.inode.size.Load(), mf, pgalloc.AllocOpts{
-		Kind:    usage.PageCache,
-		MemCgID: memCgID,
-		Mode:    pgalloc.AllocateAndWritePopulate,
+	fillRange := maxFillRange(required, optional)
+	_, cerr := d.inode.cache.Fill(ctx, required, fillRange, d.inode.size.Load(), mf, pgalloc.AllocOpts{
+		Kind:   usage.PageCache,
+		Charge: charge,
+		Mode:   pgalloc.AllocateAndWritePopulate,
 	}, h.readToBlocksAt)
+	d.inode.updateCacheReclaimabilityLocked(fillRange)
 
 	var ts []memmap.Translation
 	var translatedEnd uint64
 	for seg := d.inode.cache.FindSegment(required.Start); seg.Ok() && seg.Start() < required.End; seg, _ = seg.NextNonEmpty() {
 		segMR := seg.Range().Intersect(optional)
+		if d.inode.invalidating.Intersect(segMR).Length() != 0 {
+			d.inode.invalidating = memmap.MappableRange{}
+		}
 		// TODO(jamieliu): Make Translations writable even if writability is
 		// not required if already kept-dirty by another writable translation.
 		perms := hostarch.ReadExecute
@@ -867,34 +896,50 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 	// Discard the cache so that it's not stored in saved state. This is safe
 	// because per InvalidateUnsavable invariants, no new translations can have
 	// been returned after we invalidated all existing translations above.
+	mf.MarkAllUnevictable(d.inode)
 	d.inode.cache.DropAll(mf)
 	d.inode.dirty.RemoveAllAndAccount()
 
 	return nil
 }
 
-// Evict implements pgalloc.EvictableMemoryUser.Evict.
-func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
-	mr := memmap.MappableRange{er.Start, er.End}
-	mf := i.fs.mf
+// Reclaim implements pgalloc.EvictableMemoryUser.Reclaim.
+func (i *inode) Reclaim(ctx context.Context, r *pgalloc.Reclaim) {
 	i.mapsMu.Lock()
-	defer i.mapsMu.Unlock()
 	i.handleMu.RLock()
-	defer i.handleMu.RUnlock()
-	h := i.writeHandle()
 	i.dataMu.Lock()
-	defer i.dataMu.Unlock()
 
-	// Only allow pages that are no longer memory-mapped to be evicted.
-	for mgap := i.mappings.LowerBoundGap(mr.Start); mgap.Ok() && mgap.Start() < mr.End; mgap = mgap.NextGap() {
-		mgapMR := mgap.Range().Intersect(mr)
-		if mgapMR.Length() == 0 {
+	mf := i.fs.mf
+	h := i.writeHandle()
+	var offset uint64
+	for seg := i.cache.FirstSegment(); seg.Ok(); {
+		cached := seg.Range()
+		cached.Start = max(cached.Start, offset)
+		fr := r.NextRange(seg.FileRangeOf(cached))
+		if fr.Length() == 0 {
+			seg = seg.NextSegment()
 			continue
 		}
-		if err := fsutil.SyncDirty(ctx, mgapMR, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
-			log.Warningf("Failed to writeback cached data %v: %v", mgapMR, err)
+		start := seg.Start() + (fr.Start - seg.Value())
+		mr := memmap.MappableRange{Start: start, End: start + fr.Length()}
+		offset = mr.End
+		if err := fsutil.SyncDirty(ctx, mr, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+			r.WritebackFailed(err)
+			log.Warningf("Failed to write back cached data %v: %v", mr, err)
+			seg = i.cache.LowerBoundSegment(offset)
+			continue
 		}
-		i.cache.Drop(mgapMR, mf)
-		i.dirty.KeepClean(mgapMR)
+		mf.MarkUnevictable(i, pgalloc.EvictableRange{Start: mr.Start, End: mr.End})
+		i.cache.Drop(mr, mf)
+		i.dirty.KeepClean(mr)
+		r.Reclaimed()
+		seg = i.cache.LowerBoundSegment(offset)
+	}
+	release := i.fs.released.Load() != 0 && i.dirty.IsEmpty()
+	i.dataMu.Unlock()
+	i.handleMu.RUnlock()
+	i.mapsMu.Unlock()
+	if release {
+		i.fs.completePendingRelease(ctx, i)
 	}
 }

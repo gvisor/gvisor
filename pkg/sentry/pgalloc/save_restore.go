@@ -68,6 +68,11 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 		Version:     1,
 		Subreleased: make(map[uint64]uint64, len(f.subreleased)),
 	}
+	if f.reclaim.chargeSeq != 0 {
+		pb.Version = 2
+		pb.ChargeSeq = f.reclaim.chargeSeq
+		pb.LastCharge = f.reclaim.lastCharge
+	}
 	for k, v := range f.subreleased {
 		pb.Subreleased[k] = v
 	}
@@ -120,9 +125,11 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 }
 
 func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
-	if pb.Version != 1 {
+	if pb.Version != 1 && pb.Version != 2 {
 		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
 	}
+	f.reclaim.chargeSeq = pb.ChargeSeq
+	f.reclaim.lastCharge = pb.LastCharge
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
 	for k, v := range pb.Subreleased {
 		f.subreleased[k] = v
@@ -203,7 +210,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 
 	// Ensure that there are no pending evictions.
 	if len(f.evictable) != 0 {
-		panic(fmt.Sprintf("evictions still pending for %d users; call StartEvictions and WaitForEvictions before SaveTo", len(f.evictable)))
+		panic(fmt.Sprintf("evictions still pending for %d users; call DrainEvictions before SaveTo", len(f.evictable)))
 	}
 
 	// Register this MemoryFile with async page saving if a pages file has been

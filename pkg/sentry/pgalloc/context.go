@@ -17,6 +17,7 @@ package pgalloc
 import (
 	"context"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 )
 
@@ -28,6 +29,8 @@ const (
 	CtxMemoryFile contextID = iota
 
 	// CtxMemoryCgroupID is the memory cgroup id which the task belongs to.
+	// Its value is *TaskMemoryCgroup (live task source) or uint32
+	// (fixed non-task source).
 	CtxMemoryCgroupID
 
 	// CtxMemoryFileMap is a Context.Value key for mapping
@@ -44,13 +47,41 @@ func MemoryFileFromContext(ctx context.Context) *MemoryFile {
 	return nil
 }
 
-// MemoryCgroupIDFromContext returns the memory cgroup id of the ctx, or
-// zero if the ctx does not belong to any memory cgroup.
-func MemoryCgroupIDFromContext(ctx context.Context) uint32 {
-	if v := ctx.Value(CtxMemoryCgroupID); v != nil {
-		return v.(uint32)
+// TaskMemoryCgroup tracks a task's current memory cgroup and the last
+// charge awaiting a memory.high check on return to userspace.
+//
+// +stateify savable
+type TaskMemoryCgroup struct {
+	ID        atomicbitops.Uint32
+	ChargedID atomicbitops.Uint32 `state:"nosave"`
+}
+
+// MemoryCgroupCharge resolves the owner of a new allocation at registration.
+type MemoryCgroupCharge struct {
+	task    *TaskMemoryCgroup
+	fixedID uint32
+}
+
+// ID snapshots the current numeric owner for consumers outside MemoryFile.
+func (c MemoryCgroupCharge) ID() uint32 {
+	if c.task != nil {
+		return c.task.ID.Load()
 	}
-	return 0
+	return c.fixedID
+}
+
+// MemoryCgroupChargeFromContext returns the source of the current memory charge.
+func MemoryCgroupChargeFromContext(ctx context.Context) MemoryCgroupCharge {
+	switch v := ctx.Value(CtxMemoryCgroupID).(type) {
+	case *TaskMemoryCgroup:
+		return MemoryCgroupCharge{task: v}
+	case uint32:
+		return MemoryCgroupCharge{fixedID: v}
+	case nil:
+		return MemoryCgroupCharge{}
+	default:
+		panic("invalid memory cgroup context value")
+	}
 }
 
 // MemoryFileMapFromContext returns the memory file map used by ctx, or nil if

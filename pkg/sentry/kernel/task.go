@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -707,8 +708,7 @@ type Task struct {
 	// cgroup2Mu protects the cgroup2 field.
 	cgroup2Mu cgroup2Mutex `state:"nosave"`
 
-	// memCgID is the memory cgroup id.
-	memCgID atomicbitops.Uint32
+	memCg pgalloc.TaskMemoryCgroup
 
 	// userCounters is a pointer to a set of user counters.
 	//

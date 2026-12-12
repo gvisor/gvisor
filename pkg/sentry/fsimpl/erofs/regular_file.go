@@ -251,7 +251,7 @@ func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.Fil
 		return memmap.FileRange{}, err
 	}
 	length, _ := hostarch.PageRoundUp(e.Length)
-	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, Charge: pgalloc.MemoryCgroupChargeFromContext(ctx)})
 	if err != nil {
 		return memmap.FileRange{}, err
 	}

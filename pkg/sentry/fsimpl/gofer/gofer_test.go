@@ -17,6 +17,7 @@ package gofer
 import (
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -28,11 +29,14 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
+	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -215,6 +219,7 @@ type recycledInoConnImpl struct {
 	mu         sync.Mutex
 	rootStat   lisafs.Statx
 	targetStat lisafs.Statx
+	unmount    func()
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -401,10 +406,12 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 		_ = unix.Close(sockFD)
 		t.Fatalf("NewMountNamespace: %v", err)
 	}
-	t.Cleanup(func() { mntns.DecRef(ctx) })
-
 	root := mntns.Root(ctx)
-	t.Cleanup(func() { root.DecRef(ctx) })
+	connImpl.unmount = sync.OnceFunc(func() {
+		root.DecRef(ctx)
+		mntns.DecRef(ctx)
+	})
+	t.Cleanup(connImpl.unmount)
 	return ctx, creds, connImpl, vfsObj, root
 }
 
@@ -509,6 +516,382 @@ func (ms *recordingMappingSpace) Invalidate(ar hostarch.AddrRange, opts memmap.I
 	ms.inv = append(ms.inv, ar)
 }
 
+func TestGoferCacheReclaimabilityTracksMappedRanges(t *testing.T) {
+	fd, err := memutil.CreateMemFD("gofer-cache-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "gofer-cache-test")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionManual,
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	i := &inode{fs: &filesystem{mf: mf}}
+	defer i.cache.DropAll(mf)
+	page := uint64(hostarch.PageSize)
+	cached := memmap.MappableRange{Start: 16 * page, End: 18 * page}
+	ar := hostarch.AddrRange{Start: hostarch.Addr(32 * page), End: hostarch.Addr(33 * page)}
+	ms := &recordingMappingSpace{}
+	i.addMapping(ms, ar, cached.Start+page, false)
+	i.dataMu.Lock()
+	_, err = i.cache.Fill(context.Background(), cached, cached, cached.End, mf, pgalloc.AllocOpts{
+		Kind:       usage.PageCache,
+		ReaderFunc: safemem.ZeroSeq,
+	}, nil)
+	if err == nil {
+		i.updateCacheReclaimabilityLocked(cached)
+	}
+	i.dataMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(wantPinned uint64) {
+		t.Helper()
+		usageByID := map[uint32]pgalloc.CgroupMemoryStats{0: {}}
+		if _, err := mf.CgroupUsage(usageByID); err != nil {
+			t.Fatal(err)
+		}
+		got := usageByID[0]
+		if got.PageCache != 2*page || got.UnevictablePageCache != wantPinned {
+			t.Errorf("cache = %d bytes, pinned = %d bytes; want %d, %d", got.PageCache, got.UnevictablePageCache, 2*page, wantPinned)
+		}
+	}
+	check(page)
+	i.removeMapping(ms, ar, cached.Start+page, false)
+	check(0)
+	i.addMapping(ms, ar, cached.Start, false)
+	check(page)
+	i.removeMapping(ms, ar, cached.Start, false)
+}
+
+func TestGoferReclaimByChargeAcrossCacheOffsets(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("gofer-reclaim-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "gofer-reclaim-test")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	i := &inode{fs: &filesystem{mf: mf}}
+	defer i.cache.DropAll(mf)
+	page := uint64(hostarch.PageSize)
+	start := 16 * page
+	i.size.Store(start + 4*page)
+	for j, id := range []uint32{11, 12, 12, 11} {
+		off := start + uint64(j)*page
+		mr := memmap.MappableRange{Start: off, End: off + page}
+		ctx := context.WithValue(context.Background(), pgalloc.CtxMemoryCgroupID, id)
+		i.dataMu.Lock()
+		_, err := i.cache.Fill(ctx, mr, mr, i.size.Load(), mf, pgalloc.AllocOpts{
+			Kind:       usage.PageCache,
+			Charge:     pgalloc.MemoryCgroupChargeFromContext(ctx),
+			ReaderFunc: safemem.ZeroSeq,
+		}, nil)
+		if err == nil {
+			i.updateCacheReclaimabilityLocked(mr)
+		}
+		i.dataMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	mf.SetReclaimPolicy(func(r *pgalloc.Reclaim) {
+		remaining := page
+		r.Evict(func(id uint32, bytes uint64) uint64 {
+			if id != 12 {
+				return 0
+			}
+			return min(bytes, remaining)
+		}, func(_ uint32, bytes uint64) {
+			remaining -= bytes
+		})
+	})
+	mf.StartReclaim(pgalloc.ReclaimPressure, 0)
+	mf.WaitForEvictions()
+	for j, want := range []bool{true, false, true, true} {
+		if got := i.cache.FindSegment(start + uint64(j)*page).Ok(); got != want {
+			t.Errorf("page %d still cached = %t, want %t", j, got, want)
+		}
+	}
+	if err := mf.DrainEvictions(); err != nil {
+		t.Fatal(err)
+	}
+	if !i.cache.IsEmpty() {
+		t.Fatal("checkpoint did not drain the remaining cache ranges")
+	}
+}
+
+func TestGoferDirtyPageSurvivesFailedEviction(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+	fd, err := memutil.CreateMemFD("gofer-dirty-cache", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "gofer-dirty-cache")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionDisabled})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	i := &inode{fs: &filesystem{mf: mf}, impl: &directfsInode{}}
+	defer i.cache.DropAll(mf)
+	defer i.dirty.RemoveAllAndAccount()
+	i.writeFD.Store(int32(full.Fd()))
+	page := uint64(hostarch.PageSize)
+	i.size.Store(page)
+	mr := memmap.MappableRange{End: page}
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.PageCache, ReaderFunc: safemem.ZeroSeq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := mf.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.Head().ToSlice()[0] = 42
+	mf.SetReclaimPolicy(func(*pgalloc.Reclaim) {})
+	i.dataMu.Lock()
+	i.cache.InsertRange(mr, fr.Start)
+	i.dirty.KeepDirty(mr)
+	i.dirty.AllowClean(mr)
+	i.updateCacheReclaimabilityLocked(mr)
+	i.dataMu.Unlock()
+	mf.WaitForEvictions()
+	mf.SetReclaimPolicy(nil)
+	mf.WaitForEvictions()
+	if i.cache.IsEmpty() || i.dirty.IsEmpty() {
+		t.Fatal("removing protection lost a dirty page after failed writeback")
+	}
+	if err := mf.DrainEvictions(); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("checkpoint drain: got %v, want ENOSPC", err)
+	}
+	if i.cache.IsEmpty() || i.dirty.IsEmpty() {
+		t.Fatal("checkpoint lost a dirty page after failed writeback")
+	}
+	dst, err := os.CreateTemp(t.TempDir(), "writeback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	i.writeFD.Store(int32(dst.Fd()))
+	if err := mf.DrainEvictions(); err != nil {
+		t.Fatal(err)
+	}
+	var got [1]byte
+	if _, err := dst.ReadAt(got[:], 0); err != nil || got[0] != 42 || !i.cache.IsEmpty() || !i.dirty.IsEmpty() {
+		t.Fatalf("retry: first byte = %d, err = %v, want persisted data and empty cache", got[0], err)
+	}
+}
+
+func openDirtyCachedFile(t *testing.T, opts string) (context.Context, *vfs.FileDescription, *inode, func()) {
+	t.Helper()
+	page := uint64(hostarch.PageSize)
+	ctx, creds, conn, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0666,
+		DevMinor: 1,
+		Ino:      100,
+		Size:     page,
+	}, "cache=fscache,force_page_cache,"+opts)
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := fd.Dentry().Impl().(*dentry).inode
+	full, err := unix.Open("/dev/full", unix.O_WRONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		fd.DecRef(ctx)
+		t.Fatal(err)
+	}
+	i.handleMu.Lock()
+	i.writeFD.Store(int32(full))
+	i.handleMu.Unlock()
+	mf := i.fs.mf
+	mf.SetReclaimPolicy(func(*pgalloc.Reclaim) {})
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.PageCache, ReaderFunc: safemem.ZeroSeq})
+	if err != nil {
+		fd.DecRef(ctx)
+		t.Fatal(err)
+	}
+	mr := memmap.MappableRange{End: page}
+	i.dataMu.Lock()
+	i.cache.InsertRange(mr, fr.Start)
+	i.updateCacheReclaimabilityLocked(mr)
+	i.dataMu.Unlock()
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte{42}), 1024, vfs.WriteOptions{}); n != 1 || err != nil {
+		fd.DecRef(ctx)
+		t.Fatalf("buffered write = (%d, %v), want (1, nil)", n, err)
+	}
+	return ctx, fd, i, conn.unmount
+}
+
+func enableWriteback(t *testing.T, i *inode) *os.File {
+	t.Helper()
+	dst, err := os.CreateTemp(t.TempDir(), "writeback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dst.Close() })
+	i.handleMu.Lock()
+	err = unix.Dup3(int(dst.Fd()), int(i.writeFD.Load()), unix.O_CLOEXEC)
+	i.handleMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+func TestPartialDirectWritePreservesDirtyByte(t *testing.T) {
+	ctx, fd, i, _ := openDirtyCachedFile(t, "")
+	defer fd.DecRef(ctx)
+	if err := fd.SetStatusFlags(ctx, auth.CredentialsFromContext(ctx), linux.O_DIRECT); err != nil {
+		t.Fatal(err)
+	}
+	src := usermem.BytesIOSequence(make([]byte, 512))
+	if n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); n != 0 || !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("direct write = (%d, %v), want (0, ENOSPC)", n, err)
+	}
+	if err := i.fs.mf.DrainEvictions(); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("drain after failed direct write = %v, want ENOSPC", err)
+	}
+	dst := enableWriteback(t, i)
+	if n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); n != 512 || err != nil {
+		t.Fatalf("direct write retry = (%d, %v), want (512, nil)", n, err)
+	}
+	var got [1]byte
+	if _, err := dst.ReadAt(got[:], 1024); err != nil || got[0] != 42 {
+		t.Fatalf("byte outside direct write = %d, err = %v, want 42", got[0], err)
+	}
+	if !i.cache.IsEmpty() || !i.dirty.IsEmpty() {
+		t.Fatal("direct write left a cached or dirty range")
+	}
+}
+
+func TestDirtyDentrySurvivesFailedWriteback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts string
+	}{
+		{"drain", "dcache=8"},
+		{"lru", "dcache=0"},
+		{"release", "dcache=8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, fd, i, unmount := openDirtyCachedFile(t, tc.opts)
+			d := fd.Dentry().Impl().(*dentry)
+			fd.DecRef(ctx)
+			t.Cleanup(func() {
+				if t.Failed() && i.writeFD.Load() >= 0 {
+					enableWriteback(t, i)
+					if err := i.fs.mf.DrainEvictions(); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			if tc.name == "release" {
+				unmount()
+			} else if err := i.fs.DrainDentryCache(ctx); !errors.Is(err, unix.ENOSPC) {
+				t.Fatalf("dentry drain = %v, want ENOSPC", err)
+			}
+			if d.refs.Load() != 0 || d.vfsd.IsDead() || i.cache.IsEmpty() || i.dirty.IsEmpty() {
+				t.Fatal("failed writeback retired the dentry or dirty page")
+			}
+			if err := i.fs.mf.DrainEvictions(); !errors.Is(err, unix.ENOSPC) {
+				t.Fatalf("checkpoint drain = %v, want ENOSPC", err)
+			}
+			if usage, err := i.fs.mf.CgroupUsage(nil); err != nil || usage.PageCache != uint64(hostarch.PageSize) {
+				t.Fatalf("retained page cache = %d, err = %v, want one page", usage.PageCache, err)
+			}
+			dst := enableWriteback(t, i)
+			if tc.name != "release" {
+				if err := i.fs.DrainDentryCache(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if d.refs.Load() != -1 {
+					t.Fatal("successful dentry drain retained the dentry")
+				}
+			}
+			if err := i.fs.mf.DrainEvictions(); err != nil {
+				t.Fatal(err)
+			}
+			var got [1]byte
+			if _, err := dst.ReadAt(got[:], 1024); err != nil || got[0] != 42 {
+				t.Fatalf("retried writeback byte = %d, err = %v, want 42", got[0], err)
+			}
+			if i.writeFD.Load() != -1 {
+				t.Fatal("successful retry left the write handle open")
+			}
+		})
+	}
+}
+
+func TestDirectWriteRetiresLastEvictablePage(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0666,
+		DevMinor: 1,
+		Ino:      100,
+		Size:     2 * page,
+	})
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_DIRECT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	i := fd.Dentry().Impl().(*dentry).inode
+	backing, err := memutil.CreateMemFD("gofer-direct-write", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.handleMu.Lock()
+	i.writeFD.Store(int32(backing))
+	i.handleMu.Unlock()
+	mf := i.fs.mf
+	mf.SetReclaimPolicy(func(*pgalloc.Reclaim) {})
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.PageCache, ReaderFunc: safemem.ZeroSeq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := memmap.MappableRange{Start: page, End: 2 * page}
+	i.dataMu.Lock()
+	i.cache.InsertRange(mr, fr.Start)
+	i.updateCacheReclaimabilityLocked(mr)
+	i.dataMu.Unlock()
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(make([]byte, page)), int64(page), vfs.WriteOptions{}); n != int64(page) || err != nil {
+		t.Fatalf("direct write = (%d, %v), want (%d, nil)", n, err, page)
+	}
+	if !i.cache.IsEmpty() {
+		t.Fatal("direct write left a cached page")
+	}
+	if err := mf.DrainEvictions(); err != nil {
+		t.Fatalf("direct write left an eviction registration: %v", err)
+	}
+}
+
 func TestRegularFileDirectWriteZeroLength(t *testing.T) {
 	pageSize := uint64(hostarch.PageSize)
 	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{
@@ -549,14 +932,8 @@ func TestRegularFileDirectWriteZeroLength(t *testing.T) {
 	ms := &recordingMappingSpace{}
 	mapBase := hostarch.Addr(16 * pageSize)
 	mapAR := hostarch.AddrRange{Start: mapBase, End: mapBase + hostarch.Addr(2*pageSize)}
-	d.inode.mapsMu.Lock()
-	d.inode.mappings.AddMapping(ms, mapAR, 0, true)
-	d.inode.mapsMu.Unlock()
-	defer func() {
-		d.inode.mapsMu.Lock()
-		d.inode.mappings.RemoveMapping(ms, mapAR, 0, true)
-		d.inode.mapsMu.Unlock()
-	}()
+	d.inode.addMapping(ms, mapAR, 0, true)
+	defer d.inode.removeMapping(ms, mapAR, 0, true)
 
 	for _, offset := range []int64{0, int64(pageSize), int64(pageSize) + 128, int64(2 * pageSize)} {
 		n, err := fd.PWrite(ctx, usermem.BytesIOSequence(nil), offset, vfs.WriteOptions{})
@@ -602,14 +979,8 @@ func TestSpecialFileZeroLengthWrite(t *testing.T) {
 		ms := &recordingMappingSpace{}
 		mapBase := hostarch.Addr(16 * pageSize)
 		mapAR := hostarch.AddrRange{Start: mapBase, End: mapBase + hostarch.Addr(2*pageSize)}
-		d.inode.mapsMu.Lock()
-		d.inode.mappings.AddMapping(ms, mapAR, 0, true)
-		d.inode.mapsMu.Unlock()
-		defer func() {
-			d.inode.mapsMu.Lock()
-			d.inode.mappings.RemoveMapping(ms, mapAR, 0, true)
-			d.inode.mapsMu.Unlock()
-		}()
+		d.inode.addMapping(ms, mapAR, 0, true)
+		defer d.inode.removeMapping(ms, mapAR, 0, true)
 
 		for _, offset := range []int64{0, int64(pageSize), int64(pageSize) + 128, int64(2 * pageSize)} {
 			n, err := fd.PWrite(ctx, usermem.BytesIOSequence(nil), offset, vfs.WriteOptions{})

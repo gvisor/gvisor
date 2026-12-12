@@ -46,7 +46,9 @@ func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
 	defer fs.renameMu.Unlock()
 	// Keep renameMu locked so lookups cannot repopulate the cache during the
 	// drain. Existing references may still be released and become cacheable.
-	fs.evictAllCachedDentriesLocked(ctx, true /* keepRenameMu */)
+	if err := fs.evictAllCachedDentriesLocked(ctx, true /* keepRenameMu */); err != nil {
+		return err
+	}
 	return fs.client.FlushCloses(ctx)
 }
 

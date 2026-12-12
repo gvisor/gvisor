@@ -121,6 +121,8 @@ type Cgroup2 interface {
 	// prior applyFreezeSigLocked/resolveFreezeCreditSigLocked returned.
 	ApplyFreezeCreditDelta(ctx context.Context, delta FreezeCreditDelta)
 
+	ThrottleMemory(ctx context.Context, chargedID uint32)
+
 	// Deleted returns true if the cgroup has been deleted.
 	Deleted() bool
 
@@ -146,6 +148,9 @@ type Cgroup2 interface {
 type Cgroup2FS interface {
 	// EverMounted returns true if the filesystem has ever been mounted.
 	EverMounted() bool
+
+	// Shutdown stops background controller work before the Kernel releases its resources.
+	Shutdown()
 
 	// RootCgroup returns the root cgroup v2 node.
 	RootCgroup() Cgroup2
