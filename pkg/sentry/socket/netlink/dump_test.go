@@ -21,9 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
-	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
-	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/port"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/syserr"
 )
@@ -47,33 +45,6 @@ func (d *numberedDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, lim
 }
 
 func (d *numberedDump) DumpDone() { d.closed++ }
-
-func dumpTestSocket(t *testing.T) *Socket {
-	t.Helper()
-	ctx := context.Background()
-	ep := transport.NewNetlinkConnectionless()
-	t.Cleanup(func() { ep.Close(ctx) })
-	if err := ep.Bind(transport.Address{Addr: "test"}); err != nil {
-		t.Fatalf("bind transport: %v", err)
-	}
-	sender, err := ep.(transport.BoundEndpoint).UnidirectionalConnect(ctx)
-	if err != nil {
-		t.Fatalf("connect transport: %v", err)
-	}
-	t.Cleanup(func() { sender.Release(ctx) })
-	s := &Socket{ep: ep, connection: sender}
-	t.Cleanup(s.cancelDump)
-	return s
-}
-
-func NewTestSocket(t *testing.T, p Protocol) *Socket {
-	t.Helper()
-	s := dumpTestSocket(t)
-	s.protocol = p
-	s.ports = port.New()
-	s.netns = inet.NewRootNamespace(nil, nil, nil)
-	return s
-}
 
 func receiveDumpMessage(t *testing.T, s *Socket, peek bool, header linux.NetlinkMessageHeader, want int32) {
 	t.Helper()

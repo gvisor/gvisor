@@ -11,6 +11,7 @@ go_library(
         "dump.go",
         "provider.go",
         "socket.go",
+        "test_socket.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/socket/netlink",
     visibility = ["//pkg/sentry:internal"],
@@ -49,20 +50,35 @@ go_test(
     srcs = [
         "dump_lifecycle_test.go",
         "dump_test.go",
-        "generic_test.go",
     ],
     embed = [":netlink"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/marshal/primitive",
-        "//pkg/sentry/inet",
-        "//pkg/sentry/socket/netlink/genetlink",
         "//pkg/sentry/socket/netlink/nlmsg",
-        "//pkg/sentry/socket/netlink/port",
         "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",
         "//pkg/state",
+        "//pkg/syserr",
+        "//pkg/usermem",
+    ],
+)
+
+go_test(
+    name = "netlink_x_test",
+    size = "small",
+    srcs = [
+        "generic_test.go",
+    ],
+    deps = [
+        ":netlink",
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/marshal/primitive",
+        "//pkg/sentry/socket/netlink/genetlink",
+        "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/vfs",
         "//pkg/syserr",
         "//pkg/usermem",
         "//pkg/waiter",
