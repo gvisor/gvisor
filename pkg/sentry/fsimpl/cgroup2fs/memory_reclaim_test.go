@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
@@ -28,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -281,6 +283,34 @@ func TestMemoryMaxReclaimsProtectedCacheBeforeOOM(t *testing.T) {
 	mf.WaitForEvictions()
 	if limited.localEvents[memoryOOM].Load() != 1 || outside.fr.Length() == 0 {
 		t.Fatal("failed max reclaim should trigger OOM only in the capped subtree")
+	}
+}
+
+func TestMemoryHighWriteWaitsUnlessNonblocking(t *testing.T) {
+	root, _ := newReclaimHierarchy(t)
+	limited := newMemoryGroup(root, 2)
+	other := newMemoryGroup(root, 3)
+	page := cacheForGroup(t, limited)
+	outside := cacheForGroup(t, other)
+	ctx := context.Background()
+	var fd vfs.FileDescription
+	high := memoryThreshold{m: limited, kind: thresholdHigh}
+	write := func(flags uint32) {
+		t.Helper()
+		if err := fd.SetStatusFlags(ctx, nil, flags); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := high.Write(ctx, &fd, usermem.BytesIOSequence([]byte("0")), 0); err != nil || n != 1 {
+			t.Fatalf("write memory.high with flags %#x = (%d, %v), want (1, nil)", flags, n, err)
+		}
+	}
+	write(linux.O_NONBLOCK)
+	if limited.highBytes.Load() != 0 || page.fr.Length() == 0 {
+		t.Fatal("nonblocking write must set high without direct reclaim")
+	}
+	write(0)
+	if page.fr.Length() != 0 || outside.fr.Length() == 0 {
+		t.Fatalf("blocking write returned with limited page %v, sibling %v; want only sibling retained", page.fr, outside.fr)
 	}
 }
 
