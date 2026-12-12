@@ -246,6 +246,12 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	}
 
 	dataLen := data.Size()
+	if dataLen == 0 {
+		if flags.TUN && flags.NoPacketInfo {
+			endpoint.driverRxDropped.Increment()
+		}
+		return 0, linuxerr.EINVAL
+	}
 
 	// ReadAt may return io.EOF with a complete header, so check the count.
 	var pktInfoHdr PacketInfoHeader
@@ -280,10 +286,7 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 		// TUN interface with IFF_NO_PI enabled, thus
 		// we need to determine protocol from version field
 		var first [1]byte
-		if n, _ := data.ReadAt(first[:], 0); n != len(first) {
-			// Ignore bad packet.
-			return dataLen, nil
-		}
+		data.ReadAt(first[:], 0)
 		version := first[0] >> 4
 		switch version {
 		case 4:

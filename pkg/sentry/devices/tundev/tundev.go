@@ -153,7 +153,7 @@ func (fd *tunFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	if src.NumBytes() == 0 {
-		return 0, unix.EINVAL
+		return fd.device.Write(buffer.Buffer{})
 	}
 	mtu, err := fd.device.MTU()
 	if err != nil {
