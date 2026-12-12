@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -231,6 +232,56 @@ type ioInterrupt struct {
 }
 
 func (*ioInterrupt) Block(<-chan struct{}) error { return linuxerr.EINTR }
+
+func (*ioInterrupt) BlockWithTimeout(_ chan struct{}, _ bool, delay time.Duration) (time.Duration, error) {
+	return delay, linuxerr.EINTR
+}
+
+func TestIORestoreRebasesUnpaidService(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		group := &ioController{scheduler: &ioScheduler{}}
+		group.scheduler.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 2, wbps: 1}})
+		for _, op := range []kernel.BackingIOOperation{kernel.BackingRead, kernel.BackingWrite} {
+			complete, err := group.AcquireIO(ctx, 7, op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stats := kernel.BackingIOStats{Reads: 1, ReadBytes: 8}
+			if op == kernel.BackingWrite {
+				stats = kernel.BackingIOStats{Writes: 1, WriteBytes: 8}
+			}
+			complete(&ioInterrupt{ctx}, stats)
+		}
+		time.Sleep(time.Second)
+		var saved bytes.Buffer
+		if _, err := state.Save(ctx, &saved, &group); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		var restored *ioController
+		if _, err := state.Load(ctx, &saved, &restored); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		for _, tc := range []struct {
+			op   kernel.BackingIOOperation
+			want time.Duration
+		}{
+			{kernel.BackingRead, 3 * time.Second},
+			{kernel.BackingWrite, 7 * time.Second},
+		} {
+			complete, err := restored.AcquireIO(ctx, 7, tc.op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			complete(ctx, kernel.BackingIOStats{})
+			if got := time.Since(start); got != tc.want {
+				t.Fatalf("operation %v admitted after %v, want %v", tc.op, got, tc.want)
+			}
+		}
+	})
+}
 
 func TestIOAdmissionBoundAndCancellation(t *testing.T) {
 	ctx := context.Background()
