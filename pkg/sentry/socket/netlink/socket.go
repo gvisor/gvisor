@@ -989,9 +989,13 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 			s.DumpAckMessage(msg, ms, processErr)
 		} else if ms.DumpStarted {
 			continue
-		} else if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK && !ms.Multi && !ms.ContainsError {
-			// Linux does not ack a dump that started. See
-			// net/netlink/af_netlink.c:netlink_rcv_skb.
+		} else if hdr.Flags&linux.NLM_F_ACK != 0 && !ms.Multi && !ms.ContainsError {
+			if len(ms.Messages) != 0 {
+				if err := s.SendResponse(ctx, ms); err != nil {
+					return err
+				}
+				ms.Messages = ms.Messages[:0]
+			}
 			s.DumpAckMessage(msg, ms, nil)
 		}
 
