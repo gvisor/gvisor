@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -164,12 +163,15 @@ func (f *logSysctl) Write(ctx context.Context, _ *vfs.FileDescription, src userm
 		return 0, linuxerr.EINVAL
 	}
 	if len(data) == 0 {
+		if f.setting == logPrintkDevkmsg {
+			return 0, linuxerr.EINVAL
+		}
 		return 0, nil
 	}
 	log := f.kernel.KernelLog()
 	if f.setting == logPrintkDevkmsg {
 		var mode kernel.DevkmsgMode
-		switch strings.TrimSuffix(string(data), "\n") {
+		switch string(data[:len(data)-1]) {
 		case "off":
 			mode = kernel.DevkmsgOff
 		case "on":
