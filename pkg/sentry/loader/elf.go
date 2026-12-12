@@ -428,21 +428,25 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 				ctx.Infof("PT_LOAD header size overflows. %#x + %#x", vaddr, phdr.Memsz)
 				return loadedELF{}, linuxerr.ENOEXEC
 			}
-			if hostarch.PageSize == 16<<10 && phdr.Memsz != 0 {
-				// A fixed mapping replaces the entire page, including the
-				// end of an earlier segment. Since loads are ordered, only
-				// the last nonempty segment can constrain this page.
-				if phdr.Filesz > phdr.Memsz {
-					ctx.Infof("PT_LOAD file size %#x exceeds memory size %#x", phdr.Filesz, phdr.Memsz)
-					return loadedELF{}, linuxerr.ENOEXEC
-				}
-				perms := progFlagsAsPerms(phdr.Flags)
-				if vaddr.RoundDown() < lastLoadEnd && perms != lastLoadPerms {
-					ctx.Infof("PT_LOAD segments require different permissions on page %#x", vaddr.RoundDown())
-					return loadedELF{}, linuxerr.ENOEXEC
-				}
-				lastLoadEnd, lastLoadPerms = end, perms
+			if hostarch.PageSize != 16<<10 {
+				continue
 			}
+			if phdr.Filesz > phdr.Memsz {
+				ctx.Infof("PT_LOAD file size %#x exceeds memory size %#x", phdr.Filesz, phdr.Memsz)
+				return loadedELF{}, linuxerr.ENOEXEC
+			}
+			if phdr.Memsz == 0 {
+				continue
+			}
+			// A fixed mapping replaces the entire page, including the
+			// end of an earlier segment. Since loads are ordered, only
+			// the last nonempty segment can constrain this page.
+			perms := progFlagsAsPerms(phdr.Flags)
+			if vaddr.RoundDown() < lastLoadEnd && perms != lastLoadPerms {
+				ctx.Infof("PT_LOAD segments require different permissions on page %#x", vaddr.RoundDown())
+				return loadedELF{}, linuxerr.ENOEXEC
+			}
+			lastLoadEnd, lastLoadPerms = end, perms
 
 		case elf.PT_INTERP:
 			if phdr.Filesz < 2 {
