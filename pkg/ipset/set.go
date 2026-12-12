@@ -493,16 +493,14 @@ func (s *Set) countLocked(now time.Duration) (elements, memory int) {
 func (s *Set) sameSet(o *Set) bool {
 	if s.spec != o.spec || s.family != o.family || s.defTimeout != o.defTimeout ||
 		s.withTimeout != o.withTimeout || s.withCounter != o.withCounter ||
-		s.withComment != o.withComment || s.withSkbinfo != o.withSkbinfo ||
-		s.forceadd != o.forceadd {
+		s.withComment != o.withComment || s.withSkbinfo != o.withSkbinfo {
 		return false
 	}
 	switch s.spec.kind {
 	case kindHash:
 		// hashsize is no part of the identity: the table of Linux grows, so two
 		// sets with equal contents rarely have equal sizes.
-		return s.maxElem == o.maxElem &&
-			s.netmask == o.netmask && s.bitmask == o.bitmask
+		return s.maxElem == o.maxElem && s.bitmask == o.bitmask
 	case kindBitmapPort:
 		return s.portFrom == o.portFrom && s.portTo == o.portTo
 	}
