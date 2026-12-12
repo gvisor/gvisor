@@ -24,6 +24,7 @@ const (
 	// CtxDeviceID is a Context.Value key for kernel.Kernel.sysVShmDevID, which
 	// this package cannot refer to due to dependency cycles.
 	CtxDeviceID contextID = iota
+	CtxCommitPolicy
 )
 
 func deviceIDFromContext(ctx context.Context) (uint32, bool) {

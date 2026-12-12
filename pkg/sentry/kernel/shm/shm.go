@@ -23,8 +23,7 @@
 //     way to implement hugetlb support on a per-map basis, and it has no impact
 //     on correctness.
 //
-//   - SHM_NORESERVE for shmget(2) is ignored, the sentry doesn't implement swap
-//     so it's meaningless to reserve space for swap.
+//   - SHM_NORESERVE for shmget(2) is ignored.
 //
 //   - No per-process segment size enforcement. This feature probably isn't used
 //     much anyways, since Linux sets the per-process limits to the system-wide
@@ -51,6 +50,11 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
+
+type CommitPolicy interface {
+	Reserve(mf *pgalloc.MemoryFile, size uint64) bool
+	Unreserve(size uint64)
+}
 
 // Registry tracks all shared memory segments in an IPC namespace. The registry
 // provides the mechanisms for creating and finding segments, and reporting
@@ -198,7 +202,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 	}
 
 	// Need to create a new segment.
-	s, err := r.newShmLocked(ctx, pid, key, auth.CredentialsFromContext(ctx), mode, size)
+	s, err := r.newShmLocked(ctx, pid, key, mode, size, sizeAligned)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +215,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 // newShmLocked creates a new segment in the registry.
 //
 // +checklocks:r.reg.Mu
-func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, creator *auth.Credentials, mode linux.FileMode, size uint64) (*Shm, error) {
+func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, mode linux.FileMode, size, effectiveSize uint64) (*Shm, error) {
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	if mf == nil {
 		panic(fmt.Sprintf("context.Context %T lacks non-nil value for key %T", ctx, pgalloc.CtxMemoryFile))
@@ -221,28 +225,34 @@ func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, cre
 		panic(fmt.Sprintf("context.Context %T lacks value for key %T", ctx, CtxDeviceID))
 	}
 
-	effectiveSize := uint64(hostarch.Addr(size).MustRoundUp())
+	policy := ctx.Value(CtxCommitPolicy).(CommitPolicy)
+	if !policy.Reserve(mf, effectiveSize) {
+		return nil, linuxerr.ENOMEM
+	}
 	fr, err := mf.Allocate(effectiveSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
 	if err != nil {
+		policy.Unreserve(effectiveSize)
 		return nil, err
 	}
 
+	creator := auth.CredentialsFromContext(ctx)
 	shm := &Shm{
 		mf:            mf,
+		commitPolicy:  policy,
 		registry:      r,
 		devID:         devID,
 		size:          size,
 		effectiveSize: effectiveSize,
-		obj:           ipc.NewObject(r.reg.UserNS, ipc.Key(key), creator, creator, mode),
+		obj:           ipc.NewObject(r.reg.UserNS, key, creator, creator, mode),
 		fr:            fr,
 		creatorPID:    pid,
 		changeTime:    ktime.NowFromContext(ctx),
 	}
-	shm.InitRefs()
-
 	if err := r.reg.Register(shm); err != nil {
+		shm.releaseBacking()
 		return nil, err
 	}
+	shm.InitRefs()
 	r.totalPages += effectiveSize >> hostarch.PageShift
 
 	return shm, nil
@@ -354,6 +364,8 @@ type Shm struct {
 	// mf is initialized during construction or afterLoad, then immutable while
 	// the segment is in use.
 	mf *pgalloc.MemoryFile `state:"nosave"`
+
+	commitPolicy CommitPolicy
 
 	// registry points to the shm registry containing this segment. Immutable.
 	registry *Registry
@@ -486,9 +498,14 @@ func (s *Shm) InodeID() uint64 {
 // +checklocksexclude:s.registry.reg.Mu
 func (s *Shm) DecRef(ctx context.Context) {
 	s.ShmRefs.DecRef(func() {
-		s.mf.DecRef(s.fr)
+		s.releaseBacking()
 		s.registry.remove(s)
 	})
+}
+
+func (s *Shm) releaseBacking() {
+	s.mf.DecRef(s.fr)
+	s.commitPolicy.Unreserve(s.effectiveSize)
 }
 
 // Msync implements memmap.MappingIdentity.Msync. Msync is a no-op for shm

@@ -132,6 +132,8 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		return t.k
 	case shm.CtxDeviceID:
 		return t.k.sysVShmDevID
+	case shm.CtxCommitPolicy:
+		return shm.CommitPolicy(t.k.VMPolicy)
 	case uniqueid.CtxGlobalUniqueID:
 		return t.k.UniqueID()
 	case uniqueid.CtxGlobalUniqueIDProvider:

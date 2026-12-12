@@ -30,6 +30,8 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -157,6 +159,76 @@ func TestDataASUpdates(t *testing.T) {
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
+	}
+}
+
+func TestSysVShmCommitment(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	ctx.RegisterValue(auth.CtxThreadGroupID, int32(1))
+	ctx.RegisterValue(shm.CtxDeviceID, uint32(1))
+	ctx.RegisterValue(shm.CtxCommitPolicy, mm.policy)
+	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+	defer r.Release(ctx)
+
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1, 0600, true, false, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget at zero commit limit: got %v, want ENOMEM", err)
+	}
+
+	mm.policy.OvercommitMemory.Store(1)
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1<<63, 0600, true, false, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget beyond memory file capacity: got %v, want ENOMEM", err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("failed segment creation left %d bytes reserved", got)
+	}
+
+	var addrs [2]hostarch.Addr
+	func() {
+		s, err := r.FindOrCreate(ctx, 1, 0, pageSize+1, 0600, true, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.DecRef(ctx)
+		if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+			t.Fatalf("commitment before shmat: got %d, want %d", got, 2*pageSize)
+		}
+		mm.policy.OvercommitMemory.Store(2)
+		opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range addrs {
+			addrs[i], err = mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatalf("shmat %d at zero commit limit: %v", i, err)
+			}
+		}
+		if err := s.MarkDestroyed(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	if err := mm.DetachShm(ctx, addrs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+		t.Fatalf("commitment with one attachment left: got %d, want %d", got, 2*pageSize)
+	}
+	if err := mm.DetachShm(ctx, addrs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("final detach left %d bytes reserved", got)
 	}
 }
 
