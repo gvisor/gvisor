@@ -47,7 +47,7 @@ func (s *Set) bitmapUadt(adt Adt, e *Element, flags uint32) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if adt == AdtTest {
-		return s.hashApply(adt, hashKey{port: uint16(port)}, false, &x, flags, now)
+		return s.hashTest(hashKey{port: uint16(port)}, &x, nil, flags, now)
 	}
 	portTo := port
 	if e.has(HasPortTo) {
@@ -63,7 +63,7 @@ func (s *Set) bitmapUadt(adt Adt, e *Element, flags uint32) int {
 		return -ErrBitmapRange
 	}
 	for ; port <= portTo; port++ {
-		ret = s.hashApply(adt, hashKey{port: uint16(port)}, false, &x, flags, now)
+		ret = s.store.update(s, adt, hashKey{port: uint16(port)}, false, &x, flags, now)
 		if ret != 0 && !(ret == -ErrExist && flags&FlagExist != 0) {
 			return ret
 		}
@@ -91,7 +91,7 @@ func (s *Set) bitmapKadt(adt Adt, pkt *Packet, o *KOpt) int {
 	if adt == AdtTest {
 		return s.hashTest(k, &x, o, o.CmdFlags, now)
 	}
-	return s.hashApply(adt, k, false, &x, o.CmdFlags, now)
+	return s.store.update(s, adt, k, false, &x, o.CmdFlags, now)
 }
 
 // bitmapElement builds the listed form of a stored element.

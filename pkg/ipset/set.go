@@ -115,8 +115,9 @@ type Set struct {
 
 	mu sync.Mutex `state:"nosave"`
 	// The fields below are guarded by mu.
-	store store
-	list  []*member
+	generation uint64 `state:"nosave"`
+	store      store
+	list       []*member
 }
 
 func (s *Set) saveSpec() string {
@@ -260,7 +261,7 @@ func (s *Set) getExtensions(e *Element) (ext, int) {
 type extensionData struct {
 	// expires is the expiry time. Zero means that the element never expires.
 	expires        time.Duration
-	packets, bytes uint64
+	packets, bytes *uint64
 	comment        string
 	skbinfo        SkbInfo
 }
@@ -271,10 +272,16 @@ type extensionData struct {
 func (s *Set) initExtensions(d *extensionData, x *ext, now time.Duration) {
 	if s.withCounter {
 		if x.bytes != ^uint64(0) {
-			d.bytes = x.bytes
+			d.bytes = new(uint64)
+			*d.bytes = x.bytes
+		} else if d.bytes == nil {
+			d.bytes = new(uint64)
 		}
 		if x.packets != ^uint64(0) {
-			d.packets = x.packets
+			d.packets = new(uint64)
+			*d.packets = x.packets
+		} else if d.packets == nil {
+			d.packets = new(uint64)
 		}
 	}
 	// An element that a packet adds again keeps its comment, because the packet
@@ -303,12 +310,12 @@ func (s *Set) matchExtensions(d *extensionData, x *ext, o *KOpt, flags uint32, n
 	}
 	if s.withCounter {
 		if x.packets != ^uint64(0) && flags&FlagSkipCounterUpdate == 0 {
-			d.bytes += x.bytes
-			d.packets += x.packets
+			*d.bytes += x.bytes
+			*d.packets += x.packets
 		}
 		if flags&FlagMatchCounters != 0 && o != nil &&
-			!(matchCounter(d.packets, o.PacketsValue, o.PacketsOp) &&
-				matchCounter(d.bytes, o.BytesValue, o.BytesOp)) {
+			!(matchCounter(*d.packets, o.PacketsValue, o.PacketsOp) &&
+				matchCounter(*d.bytes, o.BytesValue, o.BytesOp)) {
 			return false
 		}
 	}
@@ -357,7 +364,7 @@ func (s *Set) outputExtensions(e *Element, d *extensionData, now time.Duration) 
 	}
 	if s.withCounter {
 		e.Has |= HasBytes | HasPackets
-		e.Bytes, e.Packets = d.bytes, d.packets
+		e.Bytes, e.Packets = *d.bytes, *d.packets
 	}
 	if s.withComment && d.comment != "" {
 		e.Has |= HasComment
