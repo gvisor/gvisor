@@ -392,6 +392,10 @@ func copyInBPFAttr(t *kernel.Task, cmd int32, addr hostarch.Addr, size int) (lin
 		return nil, nil
 	}
 
+	if size == 0 {
+		return bpfAttr, nil
+	}
+
 	for off := linux.BPF_ATTR_SIZE; off < size; {
 		tail := addr + hostarch.Addr(off)
 		n := min(size-off, int(hostarch.PageSize)-int(tail.PageOffset()))

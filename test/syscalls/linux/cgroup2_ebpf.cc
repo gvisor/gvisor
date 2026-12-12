@@ -1536,6 +1536,19 @@ TEST_F(BpfFsTest, GetRejectsOrdinaryFileThroughReadOnlyBind) {
               PosixErrorIs(ENOENT));
 }
 
+TEST(BpfObjectTest, EmptyPinAttributeDoesNotAccessUserMemory) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  EXPECT_THAT(InForkedProcess([regular_fd = fd.get()] {
+                TEST_CHECK_SUCCESS(dup2(regular_fd, STDIN_FILENO));
+                void* const invalid = reinterpret_cast<void*>(-1);
+                TEST_CHECK_ERRNO(bpf(BPF_OBJ_PIN, invalid, 0), EINVAL);
+                TEST_CHECK_ERRNO(bpf(BPF_OBJ_PIN, invalid, 1), EFAULT);
+              }),
+              IsPosixErrorOkAndHolds(0));
+}
+
 TEST(BpfObjectTest, DistinguishesUnionPaddingFromExtensions) {
   if (!IsRunningOnGvisor()) {
     const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
