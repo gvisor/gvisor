@@ -21,6 +21,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <limits>
 #include <string>
 
 #include "gmock/gmock.h"
@@ -49,6 +50,7 @@ constexpr int kReadClear = 4;
 constexpr int kClear = 5;
 constexpr int kSizeUnread = 9;
 constexpr int kSizeBuffer = 10;
+constexpr off_t kMaxOffset = std::numeric_limits<off_t>::max();
 
 PosixErrorOr<std::string> ReadMarker(int fd, const std::string& marker) {
   for (int i = 0; i < 1024; ++i) {
@@ -136,6 +138,30 @@ TEST_F(KmsgTest, PositionedIOUsesTheOpenCursorRegardlessOfOffset) {
               SyscallFailsWithErrno(EAGAIN));
 }
 
+TEST_F(KmsgTest, PositionedVectorOverflowPreservesDeviceLogAndCursor) {
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  char marker[] = "vw";
+  struct iovec src[] = {{marker, 1}, {marker + 1, 1}};
+  EXPECT_THAT(syscall(SYS_pwritev2, -1, nullptr, 1, kMaxOffset, 0, 0),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(syscall(SYS_pwritev2, writer_.get(), nullptr, 1, kMaxOffset, 0, 0),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(pwritev(writer_.get(), src, 2, kMaxOffset - 1),
+              SyscallFailsWithErrno(EINVAL));
+  char buf[4096];
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+
+  ASSERT_THAT(pwritev(writer_.get(), src, 1, kMaxOffset - 1),
+              SyscallSucceedsWithValue(1));
+  struct iovec dst = {buf, sizeof(buf)};
+  EXPECT_THAT(preadv(reader_.get(), &dst, 1, kMaxOffset),
+              SyscallFailsWithErrno(EINVAL));
+  const ssize_t n = read(reader_.get(), buf, sizeof(buf));
+  ASSERT_GT(n, 0);
+  EXPECT_THAT(std::string(buf, n), ::testing::EndsWith(";v\n"));
+}
+
 TEST_F(KmsgTest, EscapedRecordFitsTheLinuxReadBuffer) {
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   const std::string payload =
@@ -194,6 +220,13 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
   ASSERT_THAT(epoll_wait(epoll.get(), &event, 1, 1000),
               SyscallSucceedsWithValue(1));
   EXPECT_NE(event.events & EPOLLIN, 0);
+  const long unread = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
+  ASSERT_GT(unread, 0);
+  struct iovec dst = {buf, 1};
+  EXPECT_THAT(preadv(stream.get(), &dst, 1, kMaxOffset),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),
+              SyscallSucceedsWithValue(unread));
   ASSERT_THAT(read(stream.get(), buf, 4), SyscallSucceedsWithValue(4));
   EXPECT_EQ(std::string(buf, 4), "<10>");
   const long pending = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
@@ -219,6 +252,10 @@ TEST_F(KmsgTest, ProcKmsgEmptyWriteVectorsBypassScalarHandler) {
   const FileDescriptor stream =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_WRONLY | O_NONBLOCK));
   struct iovec empty[2] = {};
+  char byte = 'x';
+  struct iovec src = {&byte, 1};
+  EXPECT_THAT(pwritev(stream.get(), &src, 1, kMaxOffset),
+              SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(write(stream.get(), "", 0), SyscallFailsWithErrno(EIO));
   EXPECT_THAT(writev(stream.get(), nullptr, 0), SyscallSucceedsWithValue(0));
   EXPECT_THAT(pwritev(stream.get(), empty, 2, 37), SyscallSucceedsWithValue(0));
