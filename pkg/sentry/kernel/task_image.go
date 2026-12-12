@@ -118,6 +118,9 @@ func (t *Task) MemoryManager() *mm.MemoryManager {
 	return t.image.MemoryManager
 }
 
+// OOMMemorySize returns the footprint in bytes used to score t for OOM
+// selection, or zero if t has no memory manager.
+//
 // +checklocksexclude:t.mu
 func (t *Task) OOMMemorySize() uint64 {
 	t.mu.Lock()

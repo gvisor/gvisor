@@ -171,6 +171,8 @@ func (mm *MemoryManager) swapInLocked(pseg pmaIterator) error {
 	return nil
 }
 
+// OOMMemorySize returns the sum of resident and swapped bytes for OOM scoring.
+//
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) OOMMemorySize() uint64 {
 	mm.activeMu.RLock()
