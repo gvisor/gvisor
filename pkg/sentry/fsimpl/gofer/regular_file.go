@@ -273,11 +273,6 @@ func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 		// mm/filemap.c:generic_file_write_iter() =>
 		// include/linux/fs.h:generic_write_sync().
 		//
-		// Write dirty cached pages touched by the write back to the remote
-		// file.
-		if err := d.writeback(ctx, offset, n, &writebackCursor{}); err != nil {
-			return 0, offset, err
-		}
 		// Request the remote filesystem to sync the remote file.
 		statusFlags := fd.vfsfd.StatusFlags()
 		dataOnly := (statusFlags&linux.O_SYNC) == 0 && (statusFlags&linux.O_DSYNC) != 0
@@ -503,10 +498,18 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 
 	// Admit synchronous writes after faulting the source, but before
 	// dirtying the cache. Retrying after writeback could duplicate an append.
-	if rw.syncWrite || rw.d.inode.fs.opts.interop == InteropModeWritethrough {
-		if _, _, err := h.storage.beginBackingIO(rw.ctx, kernel.BackingWrite); err != nil {
+	flush := rw.syncWrite || rw.d.inode.fs.opts.interop == InteropModeWritethrough
+	var owner writebackOwner
+	writeAt := h.writeFromBlocksAt
+	if flush {
+		write, err := h.admitWrite(rw.ctx)
+		if err != nil {
 			return 0, err
 		}
+		owner = writebackOwner{write.account}
+		writeAt = write.writeAt
+	} else {
+		owner = writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)}
 	}
 	// Otherwise write to/through the cache.
 	mf := rw.d.inode.fs.mf
@@ -544,7 +547,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			srcs = srcs.DropFirst64(n)
 			if n != 0 {
 				segMR.End = rw.off
-				rw.d.inode.dirty.MarkDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)})
+				rw.d.inode.dirty.MarkDirty(segMR, owner)
 			}
 			if err != nil {
 				retErr = err
@@ -561,7 +564,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			// for detecting or avoiding this.
 			gapMR := gap.Range().Intersect(mr)
 			gapSrcs := srcs.TakeFirst64(gapMR.Length())
-			n, err := h.writeFromBlocksAt(rw.ctx, gapSrcs, gapMR.Start)
+			n, err := writeAt(rw.ctx, gapSrcs, gapMR.Start)
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)
@@ -581,13 +584,11 @@ exitLoop:
 		// The remote file's size will implicitly be extended to the correct
 		// value when we write back to it.
 	}
-	// If InteropModeWritethrough is in effect, flush written data back to the
-	// remote filesystem.
-	if rw.d.inode.fs.opts.interop == InteropModeWritethrough && done != 0 {
+	if flush && done != 0 {
 		if err := fsutil.SyncDirty(rw.ctx, memmap.MappableRange{
 			Start: start,
 			End:   rw.off,
-		}, &rw.d.inode.cache, &rw.d.inode.dirty, rw.d.inode.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+		}, &rw.d.inode.cache, &rw.d.inode.dirty, rw.d.inode.size.Load(), mf, writeAt); err != nil {
 			// We have no idea how many bytes were actually flushed.
 			rw.off = start
 			done = 0

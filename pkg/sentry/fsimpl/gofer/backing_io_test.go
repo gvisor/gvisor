@@ -15,6 +15,7 @@
 package gofer
 
 import (
+	"os"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -198,6 +199,63 @@ func TestDirectReadStagesDirtyWritebackBeforeDestinationFault(t *testing.T) {
 	}
 	if probe.writes != 1 || probe.writeBytes != page || probe.reads != 3 || probe.readBytes != 3*page {
 		t.Fatalf("unexpected backing transfers: %+v", probe.testIOAccountant)
+	}
+}
+
+type migratingWriter struct {
+	admissionProbe
+	account *kernel.TaskIOAccounting
+	next    *admissionProbe
+}
+
+func (w *migratingWriter) ControlsIO(uint32) bool {
+	w.account.Cgroup = w.next
+	return false
+}
+
+func TestSyncAppendRetainsAdmittedWriter(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "append")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteString("a"); err != nil {
+		t.Fatal(err)
+	}
+	server := &recycledInoConnImpl{
+		backingFile: file,
+		targetStat: lisafs.Statx{
+			Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+			Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: 1, Size: 1,
+		},
+	}
+	ctx, creds, vfsObj, root := mountTestGoferFS(t, server, "cache=fscache")
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_SYNC | linux.O_APPEND})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	d := fd.Dentry().Impl().(*dentry)
+	mr := memmap.MappableRange{End: uint64(hostarch.PageSize)}
+	if _, err := d.Translate(ctx, mr, mr, hostarch.Read); err != nil {
+		t.Fatal(err)
+	}
+	account := &kernel.TaskIOAccounting{}
+	writer := &migratingWriter{account: account, next: &admissionProbe{
+		acquire: func(uint32, kernel.BackingIOOperation) error { return linuxerr.EINTR },
+	}}
+	account.Cgroup = writer
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, account)
+	if n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("b")), vfs.WriteOptions{}); n != 1 || err != nil {
+		t.Fatalf("synchronous append = (%d, %v), want (1, nil)", n, err)
+	}
+	if account.Cgroup != writer.next || writer.writeBytes != 1 || writer.next.writeBytes != 0 {
+		t.Fatalf("writer after migration = %v, charges = %d/%d, want 1/0", account.Cgroup, writer.writeBytes, writer.next.writeBytes)
+	}
+	data, err := os.ReadFile(file.Name())
+	if err != nil || string(data) != "ab" || d.inode.size.Load() != 2 {
+		t.Fatalf("file after append = %q, size %d, err %v", data, d.inode.size.Load(), err)
 	}
 }
 
