@@ -75,6 +75,10 @@ func (*ioController) interfaceFileNames() []string { return []string{"io.stat"} 
 
 // IOAccountant returns the I/O controller of the nearest enclosing domain.
 func (c *cgroup) IOAccountant() kernel.CgroupIOAccountant {
+	// io.stat is only observable through a mounted cgroup2 filesystem, so v1 sandboxes that never mount it must not pay for per-completion ancestor updates.
+	if !c.fs.EverMounted() {
+		return nil
+	}
 	if set := c.closestCtrls.Load(); set != nil {
 		if ic, ok := set[kernel.Cgroup2IO].(*ioController); ok {
 			return ic
