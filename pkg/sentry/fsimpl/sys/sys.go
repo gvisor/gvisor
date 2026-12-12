@@ -340,17 +340,14 @@ func (fs *filesystem) buildNUMATopology(ctx context.Context, creds *auth.Credent
 	for _, name := range []string{"online", "possible", "has_cpu", "has_memory", "has_normal_memory"} {
 		entries[name] = fs.newStaticFile(ctx, creds, defaultSysMode, "0\n")
 	}
-	node := map[string]kernfs.Inode{
+	node := fs.newLazyDir(ctx, creds, cores, numaNodeDir)
+	node.OrderedChildren.Populate(map[string]kernfs.Inode{
 		"cpumap":  fs.newStaticFile(ctx, creds, defaultSysMode, fullCPUMask(cores)+"\n"),
 		"cpulist": fs.newStaticFile(ctx, creds, defaultSysMode, cpuListString(0, cores)),
 		// The only node's distance to itself (LOCAL_DISTANCE).
 		"distance": fs.newStaticFile(ctx, creds, defaultSysMode, "10\n"),
-	}
-	for i := range cores {
-		name := "cpu" + strconv.FormatUint(uint64(i), 10)
-		node[name] = kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "../../cpu/"+name)
-	}
-	entries["node0"] = fs.newDir(ctx, creds, defaultSysDirMode, node)
+	})
+	entries["node0"] = node
 	return fs.newDir(ctx, creds, defaultSysDirMode, entries)
 }
 
@@ -490,16 +487,13 @@ func (d *dir) StatFS(ctx context.Context, fs *vfs.Filesystem) (linux.Statfs, err
 	return vfs.GenericStatFS(linux.SYSFS_MAGIC), nil
 }
 
-// cpuRootDir is the value of lazyDir.cpu for /sys/devices/system/cpu.
-const cpuRootDir = -1
+const (
+	cpuRootDir  = -1
+	numaNodeDir = -2
+)
 
-// lazyDir is a directory in /sys/devices/system/cpu whose children are created
-// on first use.
-//
-// Most workloads never access the per-CPU directories in
-// /sys/devices/system/cpu. Creating them lazily keeps unused inodes out of
-// memory and out of checkpoints: directories that were never populated are
-// saved empty, and are populated after restore if needed.
+// lazyDir creates per-CPU entries on first use, keeping unused inodes out
+// of memory and checkpoints.
 //
 // +stateify savable
 type lazyDir struct {
@@ -509,8 +503,7 @@ type lazyDir struct {
 	creds *auth.Credentials
 	cores uint
 
-	// cpu is the CPU index for /sys/devices/system/cpu/cpuN, or cpuRootDir
-	// for /sys/devices/system/cpu itself. Immutable.
+	// cpu is a CPU index, cpuRootDir, or numaNodeDir. Immutable.
 	cpu int
 
 	// populateMu serializes populate calls.
@@ -558,22 +551,29 @@ func (fs *filesystem) newLazyDir(ctx context.Context, creds *auth.Credentials, c
 	return d
 }
 
-// subdirs returns the number of subdirectories that populate creates. That
-// is either one cpuN directory per core in /sys/devices/system/cpu, or the
-// single topology directory in each cpuN directory.
+// subdirs returns the number of subdirectories that populate creates.
 func (d *lazyDir) subdirs() uint32 {
-	if d.cpu == cpuRootDir {
+	switch d.cpu {
+	case cpuRootDir:
 		return uint32(d.cores)
+	case numaNodeDir:
+		return 0
+	default:
+		return 1
 	}
-	return 1
 }
 
 // children returns the children of d that populate creates.
 func (d *lazyDir) children(ctx context.Context) map[string]kernfs.Inode {
-	if d.cpu == cpuRootDir {
+	if d.cpu < 0 {
 		children := make(map[string]kernfs.Inode, d.cores)
-		for i := uint(0); i < d.cores; i++ {
-			children["cpu"+strconv.FormatUint(uint64(i), 10)] = d.fs.newLazyCPUDir(ctx, d.creds, d.cores, i)
+		for i := range d.cores {
+			name := "cpu" + strconv.FormatUint(uint64(i), 10)
+			if d.cpu == cpuRootDir {
+				children[name] = d.fs.newLazyCPUDir(ctx, d.creds, d.cores, i)
+			} else {
+				children[name] = kernfs.NewStaticSymlink(ctx, d.creds, linux.UNNAMED_MAJOR, d.fs.devMinor, d.fs.NextIno(), "../../cpu/"+name)
+			}
 		}
 		return children
 	}
@@ -627,9 +627,7 @@ func (d *lazyDir) populate(ctx context.Context) {
 
 // Lookup implements kernfs.Inode.Lookup.
 func (d *lazyDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
-	// Only populate the cpuN directories when they are accessed directly,
-	// not on access of the general cpu directory.
-	if d.cpu != cpuRootDir || isCPUDirName(name) {
+	if d.cpu >= 0 || isCPUDirName(name) {
 		d.populate(ctx)
 	}
 	return d.dir.Lookup(ctx, name)

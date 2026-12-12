@@ -301,6 +301,39 @@ func TestNUMATopology(t *testing.T) {
 	}
 }
 
+func TestNUMANodeCPULinksAreLazy(t *testing.T) {
+	s := newTestSystem(t, "")
+	defer s.Destroy()
+	const node = "/devices/system/node/node0"
+	fs := s.Root.Mount().Filesystem().Impl().(interface{ NextIno() uint64 })
+	afterMount := fs.NextIno()
+	for _, name := range []string{"cpulist", "cpumap", "distance"} {
+		if _, err := readTestFile(s, node+"/"+name); err != nil {
+			t.Fatalf("reading %s: %v", name, err)
+		}
+	}
+	beforeLookup := fs.NextIno()
+	if got := beforeLookup - afterMount - 1; got != 0 {
+		t.Errorf("reading node0 attributes allocated %d inodes, want 0", got)
+	}
+
+	stat, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(node+"/cpu0"), &vfs.StatOptions{Mask: linux.STATX_INO})
+	if err != nil {
+		t.Fatalf("StatAt(node0/cpu0): %v", err)
+	}
+	if stat.Ino < afterMount {
+		t.Fatalf("node0/cpu0 inode %d was allocated at mount (next inode %d)", stat.Ino, afterMount)
+	}
+	cores := kernel.KernelFromContext(s.Ctx).ApplicationCores()
+	if got := fs.NextIno() - beforeLookup - 1; got != uint64(cores) {
+		t.Errorf("first CPU lookup allocated %d inodes, want %d", got, cores)
+	}
+	entries := s.ListDirents(s.PathOpAtRoot(node)).Dirents()
+	if link := entries["cpu0"]; link == nil || link.Type != linux.DT_LNK || link.Ino != stat.Ino {
+		t.Errorf("listed cpu0 as %+v, want symlink with inode %d", link, stat.Ino)
+	}
+}
+
 func TestNUMATopologyCPUFormats(t *testing.T) {
 	for _, tc := range []struct {
 		cores       int
