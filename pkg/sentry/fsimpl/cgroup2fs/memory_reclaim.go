@@ -71,8 +71,12 @@ func (m *memory) planReclaim(ctx context.Context, charged map[uint32]pgalloc.Cgr
 		}
 		return true
 	}
-	collectTasks(m.c)
-	m.c.walkSubtreeLocked(collectTasks)
+	root := m.c
+	for root.parent != nil {
+		root = root.parent
+	}
+	collectTasks(root)
+	root.walkSubtreeLocked(collectTasks) // +checklocksforce: root.fs is fs.
 	fs.tasksMu.RUnlock()
 	return req
 }

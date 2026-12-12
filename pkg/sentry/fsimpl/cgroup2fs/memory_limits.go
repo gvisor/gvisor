@@ -108,9 +108,7 @@ func (fs *filesystem) enforceMemoryLimits(stop <-chan struct{}, done chan struct
 			return
 		}
 		for m := range e.limited {
-			if m.c.populated() {
-				limited = append(limited, m)
-			}
+			limited = append(limited, m)
 		}
 		e.mu.Unlock()
 		start := time.Now()
@@ -265,7 +263,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		m.oomGate.bestExcess = excess
 		return pressure
 	}
-	if !pressure.killed {
+	if !pressure.killed && c.populated() {
 		pressure.killed = m.killOverLimit(ctx, limit) // +checklocksforce: m.c is c.
 	}
 	return pressure
