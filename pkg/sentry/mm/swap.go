@@ -124,6 +124,13 @@ func (mm *MemoryManager) swapInLocked(pseg pmaIterator) error {
 	return nil
 }
 
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) OOMMemorySize() uint64 {
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	return mm.curRSS + mm.swappedBytes
+}
+
 // SwappedBytes returns the size of private mappings awaiting page-in.
 //
 // +checklocksexclude:mm.activeMu

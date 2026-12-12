@@ -270,17 +270,17 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 }
 
 type oomCandidate struct {
-	task *kernel.Task
-	mem  *memory
-	pid  kernel.ThreadID
-	rss  uint64
-	adj  int32
+	task      *kernel.Task
+	mem       *memory
+	pid       kernel.ThreadID
+	footprint uint64
+	adj       int32
 }
 
 func (c oomCandidate) score(limit uint64) int64 {
 	adj := int64(c.adj)
 	limit = min(limit, math.MaxInt64/2)
-	return int64(min(c.rss, math.MaxInt64/2)) + adj*int64(limit/1000) + adj*int64(limit%1000)/1000
+	return int64(min(c.footprint, math.MaxInt64/2)) + adj*int64(limit/1000) + adj*int64(limit%1000)/1000
 }
 
 func selectOOMVictim(candidates []oomCandidate, limit uint64) oomCandidate {
@@ -318,7 +318,7 @@ func (m *memory) killOverLimit(ctx context.Context, limit uint64) bool {
 		}
 		candidates[i].pid = rootPIDNS.IDOfThreadGroup(t.ThreadGroup())
 		candidates[i].adj = t.OOMScoreAdj()
-		candidates[i].rss = t.OOMResidentSize()
+		candidates[i].footprint = t.OOMMemorySize()
 	}
 	if !m.oomGate.allow(true, present) {
 		return true

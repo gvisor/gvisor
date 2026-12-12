@@ -40,9 +40,9 @@ import (
 func TestOOMScoreUsesLimitWithoutOverflow(t *testing.T) {
 	const limit = 1 << 62
 	candidates := []oomCandidate{
-		{pid: 1, rss: 1 << 60, adj: -1000},
-		{pid: 2, rss: 4096, adj: 990},
-		{pid: 3, rss: 4096, adj: 995},
+		{pid: 1, footprint: 1 << 60, adj: -1000},
+		{pid: 2, footprint: 4096, adj: 990},
+		{pid: 3, footprint: 4096, adj: 995},
 	}
 	if got := selectOOMVictim(candidates, limit).pid; got != 3 {
 		t.Fatalf("victim = %d, want 3 (highest eligible adjustment at 4 EiB)", got)
@@ -165,6 +165,28 @@ func chargedTask(t *testing.T, ctx context.Context, id uint32, data []byte) (*ke
 	task.WithMuLocked(func(t *kernel.Task) { t.TaskImage().MemoryManager = mgr })
 	task.SetMemCgID(id)
 	return task, mgr
+}
+
+func TestOOMVictimIncludesSwappedPages(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
+	page := uint64(hostarch.PageSize)
+	large, mgr := chargedTask(t, ctx, 7, make([]byte, 5*page))
+	small, _ := chargedTask(t, ctx, 7, make([]byte, 2*page))
+	if _, err := mf.CgroupUsage(nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mgr.SwapOut(7, 4*page); n != 4*page || err != nil {
+		t.Fatalf("evicted %d bytes: %v", n, err)
+	}
+	candidates := []oomCandidate{
+		{pid: 2, footprint: small.OOMMemorySize()},
+		{pid: 3, footprint: large.OOMMemorySize()},
+	}
+	if got := selectOOMVictim(candidates, 2*page).pid; got != 3 || mgr.ResidentSetSize() != page {
+		t.Fatalf("victim = %d, large RSS = %d; want PID 3 with one resident page", got, mgr.ResidentSetSize())
+	}
 }
 
 func TestReclaimFollowsChargesAfterMigration(t *testing.T) {

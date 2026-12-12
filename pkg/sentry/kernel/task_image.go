@@ -118,13 +118,12 @@ func (t *Task) MemoryManager() *mm.MemoryManager {
 	return t.image.MemoryManager
 }
 
-// OOMResidentSize returns the resident memory used to rank this task for OOM.
 // +checklocksexclude:t.mu
-func (t *Task) OOMResidentSize() uint64 {
+func (t *Task) OOMMemorySize() uint64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if mm := t.MemoryManager(); mm != nil {
-		return mm.ResidentSetSize()
+		return mm.OOMMemorySize()
 	}
 	return 0
 }
