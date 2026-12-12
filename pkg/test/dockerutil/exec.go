@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/docker/docker/api/types"
@@ -63,26 +64,42 @@ func (ee *ExecError) Error() string {
 // If the process exits with a non-zero error code, the error will be of
 // type `ExecError`.
 func (c *Container) Exec(ctx context.Context, opts ExecOpts, args ...string) (string, error) {
+	var out bytes.Buffer
+	err := c.ExecTo(ctx, &out, &out, opts, args...)
+	if _, exited := err.(*ExecError); err != nil && !exited {
+		return "", err
+	}
+	return out.String(), err
+}
+
+// ExecTo creates a process inside the container and writes its multiplexed
+// output to stdout and stderr. Use the same writer to combine the streams or
+// io.Discard to ignore a stream.
+func (c *Container) ExecTo(ctx context.Context, stdout, stderr io.Writer, opts ExecOpts, args ...string) error {
 	p, err := c.doExec(ctx, opts, args)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer p.conn.Close()
 	stop := context.AfterFunc(ctx, p.conn.Close)
 	defer stop()
 
-	// Drain output before inspecting the exit status to avoid polling while
-	// the process is running. WaitExitStatus handles early stream closure.
-	// Cancellation closes the connection because the hijacked stream does not
-	// observe the request context.
-	out, outErr := p.Logs()
-	if exitStatus, err := p.WaitExitStatus(ctx); err != nil {
-		return "", err
-	} else if exitStatus != 0 {
-		return out, &ExecError{exitStatus}
+	// Drain output before inspecting the exit status. If a sink fails,
+	// close the connection before the process can block on more output.
+	if err := p.LogsTo(stdout, stderr); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
 	}
-
-	return out, outErr
+	exitStatus, err := p.WaitExitStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if exitStatus != 0 {
+		return &ExecError{exitStatus}
+	}
+	return nil
 }
 
 // ExecProcess creates a process inside the container and returns a process struct
@@ -144,7 +161,7 @@ func (p *Process) Write(timeout time.Duration, buf []byte) (int, error) {
 // Read returns process's stdout and stderr.
 func (p *Process) Read() (string, string, error) {
 	var stdout, stderr bytes.Buffer
-	if err := p.read(&stdout, &stderr); err != nil {
+	if err := p.LogsTo(&stdout, &stderr); err != nil {
 		return "", "", err
 	}
 	return stdout.String(), stderr.String(), nil
@@ -153,13 +170,15 @@ func (p *Process) Read() (string, string, error) {
 // Logs returns combined stdout/stderr from the process.
 func (p *Process) Logs() (string, error) {
 	var out bytes.Buffer
-	if err := p.read(&out, &out); err != nil {
+	if err := p.LogsTo(&out, &out); err != nil {
 		return "", err
 	}
 	return out.String(), nil
 }
 
-func (p *Process) read(stdout, stderr *bytes.Buffer) error {
+// LogsTo copies the process's multiplexed output to stdout and stderr.
+// Use the same writer to combine the streams or io.Discard to ignore one.
+func (p *Process) LogsTo(stdout, stderr io.Writer) error {
 	_, err := stdcopy.StdCopy(stdout, stderr, p.conn.Reader)
 	return err
 }
