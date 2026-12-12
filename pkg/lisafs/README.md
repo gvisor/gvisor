@@ -862,6 +862,8 @@ paths.
 :     :                   :                      :                                                             : guarantee on the file    :
 :     :                   :                      :                                                             : node during this         :
 :     :                   :                      :                                                             : operation.               :
+| 35  | PReadProgress     | PReadReq             | PReadProgressResp                                           | PReadProgress is analogous to pread(2). The reply word reports partial progress with a Linux errno. Advertised only in MountResp.supportedMs. Clients use PRead when it is absent. |
+| 36  | PWriteProgress    | PWriteReq            | PWriteProgressResp                                          | PWriteProgress is analogous to pwrite(2). The reply word reports partial progress with a Linux errno. Advertised only in MountResp.supportedMs. Clients use PWrite when it is absent. |
 
 ### Chunking
 

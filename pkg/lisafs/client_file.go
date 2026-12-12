@@ -155,8 +155,15 @@ func chunkify(chunkSize uint64, buf []byte, fn func([]byte, uint64) (uint64, err
 
 // Read makes the PRead RPC.
 func (f *ClientFD) Read(ctx context.Context, dst []byte, offset uint64) (uint64, error) {
+	if f.client.IsSupported(PReadProgress) {
+		return f.readProgress(ctx, dst, offset)
+	}
 	var resp PReadResp
-	maxDataReadSize := uint64(f.client.maxMessageSize) - ioReplyHeaderSize
+	// maxDataReadSize represents the maximum amount of data we can read at
+	// once (maximum message size - metadata size present in resp). Uninitialized
+	// resp.SizeBytes() correctly returns the metadata size only (since the read
+	// buffer is empty).
+	maxDataReadSize := uint64(f.client.maxMessageSize) - uint64(resp.SizeBytes())
 	return chunkify(maxDataReadSize, dst, func(buf []byte, curOff uint64) (uint64, error) {
 		req := PReadReq{
 			Offset: offset + curOff,
@@ -174,24 +181,55 @@ func (f *ClientFD) Read(ctx context.Context, dst []byte, offset uint64) (uint64,
 		if err != nil {
 			return 0, err
 		}
+		return readResult(uint64(resp.NumBytes), buf)
+	})
+}
+
+// readProgress makes the PReadProgress RPC.
+func (f *ClientFD) readProgress(ctx context.Context, dst []byte, offset uint64) (uint64, error) {
+	var resp PReadProgressResp
+	maxDataReadSize := uint64(f.client.maxMessageSize) - ioReplyHeaderSize
+	return chunkify(maxDataReadSize, dst, func(buf []byte, curOff uint64) (uint64, error) {
+		req := PReadReq{
+			Offset: offset + curOff,
+			FD:     f.fd,
+			Count:  uint32(len(buf)),
+		}
+
+		// This will be unmarshalled into. Already set Buf so that we don't need to
+		// allocate a temporary buffer during unmarshalling.
+		// PReadProgressResp.CheckedUnmarshal expects this to be set.
+		resp.Buf = buf
+		ctx.UninterruptibleSleepStart()
+		err := f.client.SndRcvMessage(PReadProgress, uint32(req.SizeBytes()), req.MarshalUnsafe, resp.CheckedUnmarshal, nil, req.String, resp.String)
+		ctx.UninterruptibleSleepFinish()
+		if err != nil {
+			return 0, err
+		}
 		if resp.errno != 0 {
 			return uint64(resp.NumBytes), resp.errno
 		}
-
-		// io.EOF is not an error that a lisafs server can return. Use POSIX
-		// semantics to return io.EOF manually: zero bytes were returned and a
-		// non-zero buffer was used.
-		// NOTE(b/237442794): Some callers like splice really depend on a non-nil
-		// error being returned in such a case. This is consistent with P9.
-		if resp.NumBytes == 0 && len(buf) > 0 {
-			return 0, io.EOF
-		}
-		return uint64(resp.NumBytes), nil
+		return readResult(uint64(resp.NumBytes), buf)
 	})
+}
+
+func readResult(n uint64, buf []byte) (uint64, error) {
+	// io.EOF is not an error that a lisafs server can return. Use POSIX
+	// semantics to return io.EOF manually: zero bytes were returned and a
+	// non-zero buffer was used.
+	// NOTE(b/237442794): Some callers like splice really depend on a non-nil
+	// error being returned in such a case. This is consistent with P9.
+	if n == 0 && len(buf) > 0 {
+		return 0, io.EOF
+	}
+	return n, nil
 }
 
 // Write makes the PWrite RPC.
 func (f *ClientFD) Write(ctx context.Context, src []byte, offset uint64) (uint64, error) {
+	if f.client.IsSupported(PWriteProgress) {
+		return f.writeProgress(ctx, src, offset)
+	}
 	var req PWriteReq
 	// maxDataWriteSize represents the maximum amount of data we can write at
 	// once (maximum message size - metadata size present in req). Uninitialized
@@ -206,9 +244,29 @@ func (f *ClientFD) Write(ctx context.Context, src []byte, offset uint64) (uint64
 			Buf:      buf,
 		}
 
-		resp := PWriteResp{requestCount: uint64(len(buf))}
+		var resp PWriteResp
 		ctx.UninterruptibleSleepStart()
 		err := f.client.SndRcvMessage(PWrite, uint32(req.SizeBytes()), req.MarshalBytes, resp.CheckedUnmarshal, nil, req.String, resp.String)
+		ctx.UninterruptibleSleepFinish()
+		return resp.Count, err
+	})
+}
+
+// writeProgress makes the PWriteProgress RPC.
+func (f *ClientFD) writeProgress(ctx context.Context, src []byte, offset uint64) (uint64, error) {
+	var req PWriteReq
+	maxDataWriteSize := uint64(f.client.maxMessageSize) - uint64(req.SizeBytes())
+	return chunkify(maxDataWriteSize, src, func(buf []byte, curOff uint64) (uint64, error) {
+		req = PWriteReq{
+			Offset:   primitive.Uint64(offset + curOff),
+			FD:       f.fd,
+			NumBytes: primitive.Uint32(len(buf)),
+			Buf:      buf,
+		}
+
+		resp := PWriteProgressResp{requestCount: uint64(len(buf))}
+		ctx.UninterruptibleSleepStart()
+		err := f.client.SndRcvMessage(PWriteProgress, uint32(req.SizeBytes()), req.MarshalBytes, resp.CheckedUnmarshal, nil, req.String, resp.String)
 		ctx.UninterruptibleSleepFinish()
 		if err != nil {
 			return 0, err

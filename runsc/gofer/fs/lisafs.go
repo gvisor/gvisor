@@ -225,6 +225,8 @@ func (i *connectionImpl) SupportedMessages() []lisafs.MID {
 		lisafs.FSync,
 		lisafs.PWrite,
 		lisafs.PRead,
+		lisafs.PReadProgress,
+		lisafs.PWriteProgress,
 		lisafs.MkdirAt,
 		lisafs.MknodAt,
 		lisafs.SymlinkAt,
