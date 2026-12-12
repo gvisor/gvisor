@@ -71,7 +71,7 @@ const (
 )
 
 // tuple holds a connection's identifying and manipulating data in one
-// direction. It is immutable.
+// direction.
 //
 // +stateify savable
 type tuple struct {
@@ -85,7 +85,7 @@ type tuple struct {
 	// packet seen on the connection.
 	reply bool
 
-	// tupleID is set at initialization and is immutable.
+	// tupleID is immutable while indexed. conn.mu protects the unindexed reply key.
 	tupleID tupleID
 }
 
@@ -163,7 +163,8 @@ type conn struct {
 
 	// TODO(b/341946753): Restore when netstack is savable.
 	finalizeOnce sync.Once `state:"nosave"`
-	// Holds a finalizeResult.
+	// Holds a finalizeResult. Success publishes the immutable reply key
+	// before releasing either indexed bucket lock.
 	finalizeResult atomicbitops.Uint32
 
 	mu connRWMutex `state:"nosave"`
@@ -191,12 +192,36 @@ type conn struct {
 	//
 	// +checklocks:stateMu
 	replySeen bool
+	// dying indicates that the connection is expired. Lookups skip the
+	// connection, and packets leave its state unchanged.
+	//
+	// +checklocks:stateMu
+	dying bool
 }
 
-// timedOut returns whether the connection timed out based on its state.
+// timedOut retires a connection before a lookup treats it as absent.
 func (cn *conn) timedOut(now tcpip.MonotonicTime) bool {
 	cn.stateMu.RLock()
-	defer cn.stateMu.RUnlock()
+	dying := cn.dying
+	expired := cn.timedOutLocked(now)
+	cn.stateMu.RUnlock()
+	if dying || !expired {
+		return expired
+	}
+	cn.stateMu.Lock()
+	defer cn.stateMu.Unlock()
+	if !cn.timedOutLocked(now) {
+		return false
+	}
+	cn.dying = true
+	return true
+}
+
+// +checklocksread:cn.stateMu
+func (cn *conn) timedOutLocked(now tcpip.MonotonicTime) bool {
+	if cn.dying {
+		return true
+	}
 	if cn.tcb.State() == tcpconntrack.ResultAlive {
 		// Use the same default as Linux, which doesn't delete
 		// established connections for 5(!) days.
@@ -214,6 +239,7 @@ func (cn *conn) expiresIn() time.Duration {
 	cn.stateMu.RLock()
 	state := cn.tcb.State()
 	lastUsed = cn.lastUsed
+	dying := cn.dying
 	cn.stateMu.RUnlock()
 	if state == tcpconntrack.ResultAlive {
 		timeout = establishedTimeout
@@ -222,7 +248,7 @@ func (cn *conn) expiresIn() time.Duration {
 	}
 	now := cn.ct.clock.NowMonotonic()
 	expires := timeout - now.Sub(lastUsed)
-	if expires < 0 {
+	if dying || expires < 0 {
 		return 0
 	}
 	return expires
@@ -232,6 +258,9 @@ func (cn *conn) expiresIn() time.Duration {
 func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
+	if cn.dying {
+		return
+	}
 
 	// Mark the connection as having been used recently so it isn't reaped.
 	cn.lastUsed = cn.ct.clock.NowMonotonic()
@@ -254,10 +283,80 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	}
 
 	if reply {
-		cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
+		oldState := cn.tcb.State()
+		newState := cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
+		if oldState == tcpconntrack.ResultConnecting && newState == tcpconntrack.ResultReset {
+			// A refusal uses this binding for the RST itself, but neither
+			// direction may reuse it for subsequent packets.
+			cn.dying = true
+		}
 	} else {
 		cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
 	}
+}
+
+// reopensOnSYN reports whether a bare SYN in direction replyDir expires
+// this connection so that the SYN starts a new one, as Linux does when a SYN
+// arrives on a connection in TIME_WAIT or CLOSE.
+func (cn *conn) reopensOnSYN(replyDir bool) bool {
+	cn.stateMu.RLock()
+	defer cn.stateMu.RUnlock()
+	return cn.tcb.ReopensOnSYN(replyDir)
+}
+
+// expireIfReopensOnSYN checks the close history and retires a connection
+// under the same state lock. The caller unlinks its tuples; in-flight
+// packets can still use its binding but cannot renew its timeout.
+// A caller which already holds the dying tuple may unlink it as well.
+func (cn *conn) expireIfReopensOnSYN(replyDir bool) bool {
+	cn.stateMu.Lock()
+	defer cn.stateMu.Unlock()
+	if cn.dying {
+		return true
+	}
+	if !cn.tcb.ReopensOnSYN(replyDir) {
+		return false
+	}
+	cn.dying = true
+	return true
+}
+
+// removeRetiredLocked unlinks both indexed tuples of a dying connection.
+//
+// ct.mu is read locked and bkt.mu is write locked on entry and return.
+// The lower-bucket case releases bkt.mu, so the caller must recheck the key.
+// +checklocksread:ct.mu
+// +checklocks:bkt.mu
+func (ct *ConnTrack) removeRetiredLocked(retired *tuple, bkt *bucket) {
+	cn := retired.conn
+	other := &cn.original
+	if retired == &cn.original {
+		other = &cn.reply
+	}
+	bkt.tuples.Remove(retired)
+	if cn.getFinalizeResult() != finalizeResultSuccess {
+		return
+	}
+	bktID := ct.bucket(retired.tupleID)
+	otherBktID := ct.bucket(other.tupleID)
+	if otherBktID == bktID {
+		bkt.tuples.Remove(other)
+		return
+	}
+	otherBkt := &ct.buckets[otherBktID]
+	if otherBktID > bktID {
+		otherBkt.mu.NestedLock(bucketLockOthertuple)
+		otherBkt.tuples.Remove(other)
+		otherBkt.mu.NestedUnlock(bucketLockOthertuple)
+		return
+	}
+	// The looked-up tuple is already unlinked and dying. Its peer cannot be
+	// republished, and is safe to unlink under its own lock alone.
+	bkt.mu.Unlock()
+	otherBkt.mu.Lock()
+	otherBkt.tuples.Remove(other)
+	otherBkt.mu.Unlock()
+	bkt.mu.Lock()
 }
 
 type connTrackRNG interface {
@@ -493,6 +592,7 @@ func (ct *ConnTrack) init() {
 // match the contents of the packet.
 func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation bool) *tuple {
 	// Get or (maybe) create a connection.
+	created := false
 	t := func() *tuple {
 		var allowNewConn bool
 		tid, res := getTupleID(pkt)
@@ -536,12 +636,25 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		}
 
 		ct.mu.RLock()
+		defer ct.mu.RUnlock()
 		bkt := &ct.buckets[ct.bucket(tid)]
-		ct.mu.RUnlock()
 
 		now := ct.clock.NowMonotonic()
+
+		// A bare SYN may reopen a closed TCP connection. Compute it once so
+		// that the fast path keeps the read lock for every other packet.
+		reopenSYN := false
+		if pkt.TransportProtocolNumber == header.TCPProtocolNumber {
+			if tcpHeader := header.TCP(pkt.TransportHeader().Slice()); len(tcpHeader) >= header.TCPMinimumSize {
+				const flags = header.TCPFlagSyn | header.TCPFlagAck | header.TCPFlagRst | header.TCPFlagFin
+				reopenSYN = tcpHeader.Flags()&flags == header.TCPFlagSyn
+			}
+		}
+
 		if t := bkt.connForTID(tid, now); t != nil {
-			return t
+			if !reopenSYN || !t.conn.reopensOnSYN(t.reply) {
+				return t
+			}
 		}
 
 		if !allowNewConn {
@@ -551,10 +664,15 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		bkt.mu.Lock()
 		defer bkt.mu.Unlock()
 
-		// Make sure a connection wasn't added between when we last checked the
-		// bucket and acquired the bucket's write lock.
-		if t := bkt.connForTIDRLocked(tid, now); t != nil {
-			return t
+		for {
+			t := bkt.tupleForTIDLocked(tid)
+			if t == nil {
+				break
+			}
+			if !t.conn.timedOut(ct.clock.NowMonotonic()) && (!reopenSYN || !t.conn.expireIfReopensOnSYN(t.reply)) {
+				return t
+			}
+			ct.removeRetiredLocked(t, bkt)
 		}
 
 		// This is the first packet we're seeing for the connection. Create an entry
@@ -568,6 +686,11 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		conn.original.conn = conn
 		conn.reply.conn = conn
 
+		// The first packet initializes the TCB, so it runs before the connection
+		// is published. A concurrent packet of the flow then cannot initialize
+		// the TCB from a packet other than this one.
+		conn.update(pkt, false /* reply */)
+
 		// For now, we only map an entry for the packet's original tuple as NAT may be
 		// performed on this connection. Until the packet goes through all the hooks
 		// and its final address/port is known, we cannot know what the response
@@ -579,9 +702,10 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		//
 		// See (*conn).finalize.
 		bkt.tuples.PushFront(&conn.original)
+		created = true
 		return &conn.original
 	}()
-	if t != nil {
+	if t != nil && !created {
 		t.conn.update(pkt, t.reply)
 	}
 	return t
@@ -677,12 +801,13 @@ func (cn *conn) FillConnTrackInfo(opts ConnTrackInfoOpts, info *ConnTrackInfo) b
 	}
 
 	dir := ConnTrackDirectionOriginal
-	t := &cn.original
+	tID := cn.original.tupleID
 	if opts.UseReplyDir {
-		t = &cn.reply
+		cn.mu.RLock()
+		tID = cn.reply.tupleID
+		cn.mu.RUnlock()
 		dir = ConnTrackDirectionReply
 	}
-	tID := t.tupleID
 
 	pID := uint32(0)
 	if opts.FillPseudoID {
@@ -724,47 +849,70 @@ func (bkt *bucket) connForTIDRLocked(tid tupleID, now tcpip.MonotonicTime) *tupl
 	return nil
 }
 
-func (ct *ConnTrack) finalize(cn *conn) finalizeResult {
-	ct.mu.RLock()
-	buckets := ct.buckets
-	ct.mu.RUnlock()
-
-	{
-		tid := cn.reply.tupleID
-		id := ct.bucketWithTableLength(tid, len(buckets))
-
-		bkt := &buckets[id]
-		bkt.mu.Lock()
-		t := bkt.connForTIDRLocked(tid, ct.clock.NowMonotonic())
-		if t == nil {
-			bkt.tuples.PushFront(&cn.reply)
-			bkt.mu.Unlock()
-			return finalizeResultSuccess
+// tupleForTIDLocked includes expired tuples so the write path can unlink
+// them before reusing a key.
+// +checklocks:bkt.mu
+func (bkt *bucket) tupleForTIDLocked(tid tupleID) *tuple {
+	for t := bkt.tuples.Front(); t != nil; t = t.Next() {
+		if tid == t.tupleID {
+			return t
 		}
-		bkt.mu.Unlock()
+	}
+	return nil
+}
 
-		if t.conn == cn {
-			// We already have an entry for the reply tuple.
-			//
-			// This can occur when the source address/port is the same as the
-			// destination address/port. In this scenario, tid == tid.reply().
-			return finalizeResultSuccess
+// finalize locks both buckets in index order so an original cannot be
+// removed between checking it and publishing its reply.
+//
+// +checklocks:cn.mu
+func (ct *ConnTrack) finalize(cn *conn) {
+	ct.mu.RLock()
+	defer ct.mu.RUnlock()
+	originalID := ct.bucket(cn.original.tupleID)
+	replyID := ct.bucket(cn.reply.tupleID)
+	originalBkt := &ct.buckets[originalID]
+	if originalID == replyID {
+		originalBkt.mu.Lock()
+		defer originalBkt.mu.Unlock()
+		ct.finalizeLocked(cn, originalBkt, originalBkt)
+		return
+	}
+	replyBkt := &ct.buckets[replyID]
+	if originalID < replyID {
+		originalBkt.mu.Lock()
+		defer originalBkt.mu.Unlock()
+		replyBkt.mu.NestedLock(bucketLockOthertuple)
+		defer replyBkt.mu.NestedUnlock(bucketLockOthertuple)
+	} else {
+		replyBkt.mu.Lock()
+		defer replyBkt.mu.Unlock()
+		originalBkt.mu.NestedLock(bucketLockOthertuple)
+		defer originalBkt.mu.NestedUnlock(bucketLockOthertuple)
+	}
+	ct.finalizeLocked(cn, originalBkt, replyBkt)
+}
+
+// +checklocks:originalBkt.mu
+// +checklocks:replyBkt.mu
+func (ct *ConnTrack) finalizeLocked(cn *conn, originalBkt, replyBkt *bucket) {
+	now := ct.clock.NowMonotonic()
+	if originalBkt.connForTIDRLocked(cn.original.tupleID, now) == &cn.original {
+		t := replyBkt.connForTIDRLocked(cn.reply.tupleID, now)
+		if t == nil {
+			replyBkt.tuples.PushFront(&cn.reply)
+			cn.finalizeResult.Store(uint32(finalizeResultSuccess))
+			return
+		}
+		// Identical original and reply keys share the original entry.
+		if t == &cn.original {
+			cn.finalizeResult.Store(uint32(finalizeResultSuccess))
+			return
 		}
 	}
 
-	// Another connection for the reply already exists. Remove the original and
-	// let the caller know we failed.
-	//
-	// TODO(https://gvisor.dev/issue/6850): Investigate handling this clash
-	// better.
-
-	tid := cn.original.tupleID
-	id := ct.bucketWithTableLength(tid, len(buckets))
-	bkt := &buckets[id]
-	bkt.mu.Lock()
-	defer bkt.mu.Unlock()
-	bkt.tuples.Remove(&cn.original)
-	return finalizeResultConflict
+	// Either the original has retired or another connection owns the reply.
+	originalBkt.tuples.Remove(&cn.original)
+	cn.finalizeResult.Store(uint32(finalizeResultConflict))
 }
 
 func (cn *conn) getFinalizeResult() finalizeResult {
@@ -782,7 +930,9 @@ func (cn *conn) getFinalizeResult() finalizeResult {
 // goroutines will block until the finalizing goroutine finishes finalizing.
 func (cn *conn) finalize() bool {
 	cn.finalizeOnce.Do(func() {
-		cn.finalizeResult.Store(uint32(cn.ct.finalize(cn)))
+		cn.mu.Lock()
+		defer cn.mu.Unlock()
+		cn.ct.finalize(cn)
 	})
 
 	switch res := cn.getFinalizeResult(); res {
@@ -851,16 +1001,15 @@ func (ct *ConnTrack) reapUnused(start int, prevInterval time.Duration) (int, tim
 		idx = (i + start) % len(ct.buckets)
 		bkt := &ct.buckets[idx]
 		bkt.mu.Lock()
-		for tuple := bkt.tuples.Front(); tuple != nil; {
-			// reapTupleLocked updates tuple's next pointer so we grab it here.
-			nextTuple := tuple.Next()
+		for tup := bkt.tuples.Front(); tup != nil; {
+			next := tup.Next()
 
 			checked++
-			if ct.reapTupleLocked(tuple, idx, bkt, now) {
+			if ct.reapTupleLocked(tup, idx, bkt, now, &next) {
 				expired++
 			}
 
-			tuple = nextTuple
+			tup = next
 		}
 		bkt.mu.Unlock()
 	}
@@ -886,48 +1035,55 @@ func (ct *ConnTrack) reapUnused(start int, prevInterval time.Duration) (int, tim
 
 // reapTupleLocked tries to remove tuple and its reply from the table. It
 // returns whether the tuple's connection has timed out.
+// If the other tuple is the next entry, advance the scan past both removals.
 //
 // Precondition: ct.mu is read locked and bkt.mu is write locked.
 // +checklocksread:ct.mu
 // +checklocks:bkt.mu
-func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket, now tcpip.MonotonicTime) bool {
-	if !reapingTuple.conn.timedOut(now) {
+func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket, now tcpip.MonotonicTime, next **tuple) bool {
+	cn := reapingTuple.conn
+	finalized := cn.getFinalizeResult() == finalizeResultSuccess
+	otherTuple := &cn.original
+	if !reapingTuple.reply {
+		otherTuple = &cn.reply
+	}
+	// Reap confirmed pairs from their lower bucket to preserve lock order.
+	// An unconfirmed reply is neither indexed nor safe to read here.
+	otherTupleBktID := bktID
+	if finalized {
+		otherTupleBktID = ct.bucket(otherTuple.tupleID)
+	}
+
+	cn.stateMu.Lock()
+	if !cn.timedOutLocked(now) {
+		cn.stateMu.Unlock()
 		return false
 	}
-
-	var otherTuple *tuple
-	if reapingTuple.reply {
-		otherTuple = &reapingTuple.conn.original
-	} else {
-		otherTuple = &reapingTuple.conn.reply
-	}
-
-	otherTupleBktID := ct.bucket(otherTuple.tupleID)
-	replyTupleInserted := reapingTuple.conn.getFinalizeResult() == finalizeResultSuccess
-
-	// To maintain lock order, we can only reap both tuples if the tuple for the
-	// other direction appears later in the table.
-	if bktID > otherTupleBktID && replyTupleInserted {
+	if otherTupleBktID < bktID {
+		cn.stateMu.Unlock()
 		return true
 	}
+	cn.dying = true
+	cn.stateMu.Unlock()
 
 	bkt.tuples.Remove(reapingTuple)
-
-	if !replyTupleInserted {
-		// The other tuple is the reply which has not yet been inserted.
+	if !finalized {
 		return true
 	}
 
 	// Reap the other connection.
 	if bktID == otherTupleBktID {
-		// Don't re-lock if both tuples are in the same bucket.
+		if *next == otherTuple {
+			*next = otherTuple.Next()
+		}
 		bkt.tuples.Remove(otherTuple)
-	} else {
-		otherTupleBkt := &ct.buckets[otherTupleBktID]
-		otherTupleBkt.mu.NestedLock(bucketLockOthertuple)
-		otherTupleBkt.tuples.Remove(otherTuple)
-		otherTupleBkt.mu.NestedUnlock(bucketLockOthertuple)
+		return true
 	}
+
+	otherTupleBkt := &ct.buckets[otherTupleBktID]
+	otherTupleBkt.mu.NestedLock(bucketLockOthertuple)
+	otherTupleBkt.tuples.Remove(otherTuple)
+	otherTupleBkt.mu.NestedUnlock(bucketLockOthertuple)
 
 	return true
 }

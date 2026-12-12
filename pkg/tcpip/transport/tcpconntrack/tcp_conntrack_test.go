@@ -135,6 +135,12 @@ func TestConnectionRefusedInSynRcvd(t *testing.T) {
 	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
 		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
 	}
+	if tcb.ReopensOnSYN(false /* replyDir */) {
+		t.Error("original SYN reopened the connection after a responder reset in SYN-RCVD")
+	}
+	if tcb.ReopensOnSYN(true /* replyDir */) {
+		t.Error("reply SYN reopened the connection refused in SYN-RCVD")
+	}
 }
 
 func TestConnectionResetInSynRcvd(t *testing.T) {
@@ -509,6 +515,264 @@ func TestIgnoreBadResetOnSynSent(t *testing.T) {
 
 	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
 		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+	}
+}
+
+// TestRejectedAckKeepsInitiatorResetForReopen checks that an out-of-window ACK
+// after a RST from the initiator does not erase the RST, so a SYN in the
+// original direction still reopens the connection, as Linux does.
+func TestRejectedAckKeepsInitiatorResetForReopen(t *testing.T) {
+	const isw, irw = 30000, 30000
+	tcb := connected(t, 1000, 5000, isw, irw)
+
+	// Send a RST in the original direction, inside the window.
+	tcp := make(header.TCP, header.TCPMinimumSize)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     1001,
+		AckNum:     0,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagRst,
+	})
+	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	// Send an ACK beyond the window of the original stream, which is rejected.
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     1001 + 2*isw,
+		AckNum:     5001,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: irw,
+	})
+	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	if !tcb.ReopensOnSYN(false /* replyDir */) {
+		t.Error("ReopensOnSYN(original) = false after a rejected ACK, want true")
+	}
+}
+
+// TestResetConnectionResynchronizesOnSYNACK checks that a connection reset by
+// the responder tracks a new handshake of the same tuple: the SYN the reset
+// connection ignores and the SYN-ACK that answers it restart the handshake, and
+// the reconnected flow reaches the established state.
+func TestResetConnectionResynchronizesOnSYNACK(t *testing.T) {
+	tcb := connected(t, 1000, 5000, 30000, 30000)
+
+	// Send a RST from the responder, inside its window.
+	tcp := make(header.TCP, header.TCPMinimumSize)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     5001,
+		AckNum:     1001,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagRst | header.TCPFlagAck,
+	})
+	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	// The client reconnects, and its SYN is ignored by the reset connection.
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     9000,
+		AckNum:     0,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn,
+		WindowSize: 30000,
+	})
+	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	// The responder answers the ignored SYN, which restarts the handshake.
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     7000,
+		AckNum:     9001,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn | header.TCPFlagAck,
+		WindowSize: 30000,
+	})
+	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+	}
+
+	// The client completes the handshake.
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     9001,
+		AckNum:     7001,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: 30000,
+	})
+	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+	}
+	if got := tcb.State(); got != tcpconntrack.ResultAlive {
+		t.Fatalf("State() = %v, want %v", got, tcpconntrack.ResultAlive)
+	}
+}
+
+// TestRejectedReplyAckKeepsOriginatorResetForReopen checks that an ACK that
+// the opposite stream rejects must not replace the recorded originator reset,
+// so a SYN in the original direction still reopens the connection.
+func TestRejectedReplyAckKeepsOriginatorResetForReopen(t *testing.T) {
+	const isw, irw = 30000, 30000
+	tcb := connected(t, 1000, 5000, isw, irw)
+
+	// Send a RST in the original direction, inside the window.
+	tcp := make(header.TCP, header.TCPMinimumSize)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     1001,
+		AckNum:     0,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagRst,
+	})
+	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	// Send an ACK that acknowledges data the original stream has not sent. The
+	// opposite-stream ack check rejects it.
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     5001,
+		AckNum:     2000,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: irw,
+	})
+	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	if !tcb.ReopensOnSYN(false /* replyDir */) {
+		t.Error("ReopensOnSYN(original) = false after a rejected reply ACK, want true")
+	}
+}
+
+// TestStaleReplyAckPreservesOriginatorResetForReopen checks that a stale
+// reply ACK does not replace the recorded originator reset, so a SYN in
+// the original direction still reopens the connection, while a duplicate
+// reply ACK is still recorded and does replace it.
+//
+// The stale ACK is below original.nxt minus MAXACKWINDOW (66000 floor), so
+// Linux ignores it per rule IV, while the duplicate ACK at una stays
+// within the window and is still recorded.
+func TestStaleReplyAckPreservesOriginatorResetForReopen(t *testing.T) {
+	tcb := connected(t, 1000, 5000, 30000, 30000)
+
+	// Send a RST in the original direction, inside the window.
+	tcp := make(header.TCP, header.TCPMinimumSize)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     1001,
+		AckNum:     0,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagRst,
+	})
+	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	// Send a reply ACK with an in-window sequence number but a stale
+	// acknowledgment number, below original.nxt minus MAXACKWINDOW.
+	// The ACK wraps below zero, so it is computed at runtime.
+	staleAck := int32(1001 - 66001)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     5001,
+		AckNum:     uint32(staleAck),
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: 30000,
+	})
+	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	if !tcb.ReopensOnSYN(false /* replyDir */) {
+		t.Error("ReopensOnSYN(original) = false after a stale reply ACK, want true")
+	}
+
+	// Send a duplicate reply ACK at una, which stays within the window
+	// and is still recorded.
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     5001,
+		AckNum:     1001,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: 30000,
+	})
+	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	if tcb.ReopensOnSYN(false /* replyDir */) {
+		t.Error("ReopensOnSYN(original) = true after a duplicate reply ACK, want false")
+	}
+}
+
+// TestResetConnectionResynchronizesOnSYNWithPayload checks that a connection
+// reset by the responder resynchronizes on a SYN with payload: the SYN-ACK
+// must acknowledge the SYN including its payload to restart the handshake.
+func TestResetConnectionResynchronizesOnSYNWithPayload(t *testing.T) {
+	tcb := connected(t, 1000, 5000, 30000, 30000)
+
+	// Send a RST from the responder, inside its window.
+	tcp := make(header.TCP, header.TCPMinimumSize)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     5001,
+		AckNum:     1001,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagRst | header.TCPFlagAck,
+	})
+	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	// The client reconnects with a SYN carrying 10 bytes of payload, and its
+	// SYN is ignored by the reset connection.
+	tcp = make(header.TCP, header.TCPMinimumSize+10)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     9000,
+		AckNum:     0,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn,
+		WindowSize: 30000,
+	})
+	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
+	}
+
+	// The responder answers the ignored SYN with a SYN-ACK acknowledging the
+	// SYN including its payload (logical length 1 + 10), which restarts the
+	// handshake.
+	// Allocate a fresh header-only buffer so the SYN-ACK carries no payload.
+	tcp = make(header.TCP, header.TCPMinimumSize)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     7000,
+		AckNum:     9011,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn | header.TCPFlagAck,
+		WindowSize: 30000,
+	})
+	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+	}
+
+	// The client completes the handshake.
+	// Allocate a fresh header-only buffer so the final ACK carries no payload bytes.
+	tcp = make(header.TCP, header.TCPMinimumSize)
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     9011,
+		AckNum:     7001,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: 30000,
+	})
+	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
+		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+	}
+	if got := tcb.State(); got != tcpconntrack.ResultAlive {
+		t.Fatalf("State() = %v, want %v", got, tcpconntrack.ResultAlive)
 	}
 }
 

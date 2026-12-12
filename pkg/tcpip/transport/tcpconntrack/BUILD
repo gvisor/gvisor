@@ -19,7 +19,10 @@ go_library(
 go_test(
     name = "tcpconntrack_test",
     size = "small",
-    srcs = ["tcp_conntrack_test.go"],
+    srcs = [
+        "tcp_conntrack_reopen_test.go",
+        "tcp_conntrack_test.go",
+    ],
     deps = [
         ":tcpconntrack",
         "//pkg/refs",
