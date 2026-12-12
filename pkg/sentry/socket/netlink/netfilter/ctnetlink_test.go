@@ -392,6 +392,52 @@ func TestConntrackFlushMarkOutsideMask(t *testing.T) {
 	}
 }
 
+func TestConntrackFlushRechecksMarkAfterScan(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	entry := addUDPFlow(t, ct, linux.AF_INET6)
+	if !entry.SetMark(1, ^uint32(0)) {
+		t.Fatal("failed to mark the IPv6 flow")
+	}
+	msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
+	msg.PutAttr(ctaMark, nlmsg.PutU32(1))
+	var gen linux.NetFilterGenMsg
+	view, ok := msg.GetData(&gen)
+	if !ok {
+		t.Fatal("missing flush header")
+	}
+	attrs, err := parseConntrackAttrs(ipctnlMsgCtDelete, view)
+	if err != nil {
+		t.Fatalf("flush attributes: %v", err)
+	}
+	filter, err := attrs.parseFilter(ipctnlMsgCtDelete, gen)
+	if err != nil {
+		t.Fatalf("flush filter: %v", err)
+	}
+	update := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType, Flags: linux.NLM_F_REQUEST})
+	update.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET6, Version: linux.NFNETLINK_V0})
+	update.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(entry.Original, false))
+	update.PutAttr(ctaMark, nlmsg.PutU32(2))
+	scan := ct.Scanner()
+	filter.flushTable(func(dst []stack.ConntrackEntry) ([]stack.ConntrackEntry, bool) {
+		entries, more := scan(dst)
+		if len(entries) != 0 {
+			if entries[0].Mark != 1 {
+				t.Fatalf("scanned mark = %d, want 1", entries[0].Mark)
+			}
+			if err := processConntrack(context.Background(), nil, st, update, nil); err != nil {
+				t.Fatalf("update between scan and deletion: %v", err)
+			}
+		}
+		return entries, more
+	})
+	got, ok := ct.Lookup(entry.Original)
+	if !ok || got.Mark != 2 {
+		t.Fatalf("after flush: live = %t, mark = %d, want a live flow with mark 2", ok, got.Mark)
+	}
+}
+
 func TestConntrackVersionZeroFlushPreservesMarkFilter(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Destroy)
