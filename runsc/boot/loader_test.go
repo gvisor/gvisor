@@ -48,6 +48,7 @@ import (
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -297,6 +298,43 @@ func TestStartSignal(t *testing.T) {
 	}
 }
 
+func TestRestoreRejectsIncompatiblePageSize(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	path := filepath.Join(t.TempDir(), "checkpoint.img")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := statefile.CompressionLevelNone.ToMetadata()
+	metadata["guest_page_size"] = "8192"
+	w, err := statefile.NewWriter(f, nil, metadata)
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err = os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &sentryapi.RestoreOpts{FilePayload: urpc.FilePayload{Files: []*os.File{f}}}
+	err = l.ctrl.manager.CheckRestore(opts, nil)
+	opts.Close()
+	if err == nil || !strings.Contains(err.Error(), "page size") {
+		t.Fatalf("CheckRestore = %v, want page size error", err)
+	}
+	if got := l.containerRuntimeState("foo"); got != sentryapi.RuntimeStateCreating {
+		t.Fatalf("container state = %v, want creating", got)
+	}
+}
+
 // TestRestoreFailBeforeStart checks that a restore that fails before it starts
 // restoring reports the failure.
 func TestRestoreFailBeforeStart(t *testing.T) {
@@ -306,7 +344,7 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 	defer l.Destroy()
 	defer cleanup()
-	if err := l.ctrl.manager.Restore(&sentryapi.RestoreOpts{}, nil); err == nil {
+	if err := l.ctrl.manager.Restore(&sentryapi.RestoreRequest{}, nil); err == nil {
 		t.Fatalf("restoring without files succeeded")
 	}
 	if err := l.waitRestore(); err == nil {

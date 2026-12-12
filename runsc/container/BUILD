@@ -83,6 +83,8 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/cleanup",
+        "//pkg/control/client",
+        "//pkg/control/server",
         "//pkg/cpuid",
         "//pkg/hostos",
         "//pkg/log",
@@ -103,6 +105,7 @@ go_test(
         "//pkg/sync",
         "//pkg/test/testutil",
         "//pkg/unet",
+        "//pkg/urpc",
         "//runsc/boot/procfs",
         "//runsc/boot/sentryapi",
         "//runsc/cgroup",

@@ -17,9 +17,11 @@ package control
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
@@ -101,11 +103,14 @@ func TestSaveGraphEngineOverride(t *testing.T) {
 				t.Fatalf("os.Open(%s) failed: %v", statePath, err)
 			}
 			defer inFile.Close()
-			rc, _, err := statefile.NewReader(inFile, nil)
+			rc, metadata, err := statefile.NewReader(inFile, nil)
 			if err != nil {
 				t.Fatalf("statefile.NewReader failed: %v", err)
 			}
 			defer rc.Close()
+			if got, want := metadata["guest_page_size"], strconv.Itoa(int(hostarch.PageSize)); got != want {
+				t.Errorf("checkpoint guest page size = %q, want %q", got, want)
+			}
 
 			hdr, err := pkgstate.ReadHeaderMode(&wire.Reader{Reader: rc})
 			if err != nil {

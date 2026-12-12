@@ -330,10 +330,19 @@ type pool struct {
 // This should only be called once.
 //
 // +checklocks:p.mu
-func (p *pool) init(key []byte, workers int, compress bool, level int) {
+func (p *pool) init(key []byte) {
 	if len(key) > 0 {
 		p.hashPool = &hashPool{key: bytes.Clone(key)}
 	}
+	runtime.SetFinalizer(p, func(p *pool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.stop()
+	})
+}
+
+// +checklocks:p.mu
+func (p *pool) startWorkers(workers int, compress bool, level int) {
 	p.workers = make([]worker, workers)
 	for i := 0; i < len(p.workers); i++ {
 		p.workers[i] = worker{
@@ -343,11 +352,6 @@ func (p *pool) init(key []byte, workers int, compress bool, level int) {
 		}
 		go p.workers[i].work(compress, level) // S/R-SAFE: In save path only.
 	}
-	runtime.SetFinalizer(p, func(p *pool) {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		p.stop()
-	})
 }
 
 // stop closes worker inputs and drains all submitted work. Worker goroutines
@@ -467,8 +471,7 @@ func NewReader(in io.ReadCloser, key []byte) (*Reader, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// Use double buffering for read.
-	r.init(key, 2*runtime.GOMAXPROCS(0), false, 0)
+	r.init(key)
 
 	if _, err := io.ReadFull(in, r.scratch[:4]); err != nil {
 		return nil, err
@@ -686,6 +689,10 @@ func (r *Reader) read(p []byte) (int, error) {
 			c = newChunk(r.lastSum, sum, compressed, nil)
 		}
 		r.lastSum = sum
+		if r.workers == nil {
+			// Restore may raise GOMAXPROCS after checking the stream header.
+			r.startWorkers(2*runtime.GOMAXPROCS(0), false, 0)
+		}
 		if err := r.schedule(c, callback); err == errNewBuffer {
 			// A new buffer was completed while we were reading.
 			// That's great, but we need to force schedule the
@@ -773,7 +780,8 @@ func NewWriter(out io.Writer, key []byte, chunkSize uint32, level int) (*Writer,
 	// finalizer cleanup, including when a header write fails.
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.init(key, 1+runtime.GOMAXPROCS(0), true, level)
+	w.init(key)
+	w.startWorkers(1+runtime.GOMAXPROCS(0), true, level)
 
 	binary.BigEndian.PutUint32(w.scratch[:], chunkSize)
 	if _, err := w.out.Write(w.scratch[:4]); err != nil {

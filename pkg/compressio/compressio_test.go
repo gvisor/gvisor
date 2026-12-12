@@ -208,6 +208,41 @@ func TestCompress(t *testing.T) {
 	}
 }
 
+func TestReaderUsesPayloadCPUCount(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	var compressed bytes.Buffer
+	w, err := NewWriter(&compressed, nil, bytes.MinRead, flate.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewReader(io.NopCloser(&compressed), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	runtime.GOMAXPROCS(8)
+	var first [1]byte
+	if _, err := io.ReadFull(r, first[:]); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	got := len(r.workers)
+	r.mu.Unlock()
+	if got != 16 {
+		t.Errorf("decompression workers = %d, want 16 for 8 CPUs", got)
+	}
+	rest, err := io.ReadAll(r)
+	if err != nil || first[0] != 'd' || string(rest) != "ata" {
+		t.Fatalf("decoded payload = %q + %q, %v; want data", first, rest, err)
+	}
+}
+
 func TestReaderOwnsKey(t *testing.T) {
 	doTest(t, testOpts{
 		Name: "reader owns key",

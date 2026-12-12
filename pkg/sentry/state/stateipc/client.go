@@ -105,13 +105,7 @@ func (c *AsyncFileClient) watchdogMain() {
 // DecRef decrements c's reference count.
 func (c *AsyncFileClient) DecRef() {
 	c.asyncFileClientRefs.DecRef(func() {
-		// Note that since each asyncReadWriter holds a reference on c, if c
-		// has reached 0 references, there are no asyncReadWriters that need to
-		// be shut down.
 		if err := c.watchdogStop.Notify(); err != nil {
-			// This is unexpected, but probably not panic-worthy since the
-			// watchdog should still stop (but with a spurious disconnection
-			// warning) after c.uc.Close() below.
 			log.Warningf("stateipc.AsyncFileClient: failed to stop watchdog: %v", err)
 		} else {
 			c.watchdog.Wait()

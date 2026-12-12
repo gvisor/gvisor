@@ -19,10 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
@@ -40,6 +42,8 @@ const (
 	// GvisorWallTimeKey is the metadata key to store and retrieve wall time
 	// across save restore.
 	GvisorWallTimeKey = "gvisor_wall_time"
+
+	metadataPageSize = "guest_page_size"
 )
 
 // SaveOpts contains save-related options.
@@ -168,6 +172,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	if wt != 0 {
 		opts.Metadata[GvisorWallTimeKey] = wt.String()
 	}
+	opts.Metadata[metadataPageSize] = strconv.Itoa(int(hostarch.PageSize))
 	addSaveMetadata(opts.Metadata, k)
 
 	// Open the statefile.
@@ -205,15 +210,34 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 }
 
 // NewStatefileReader returns the statefile's metadata and a reader for it.
-// The ownership of source is transferred to the returned reader.
+// It takes ownership of source, including on error.
 //
 // Callers that use the data must call Verify on the reader when they stop
 // reading. See statefile.Reader.
 func NewStatefileReader(source io.ReadCloser, key []byte) (statefile.Reader, map[string]string, error) {
 	r, m, err := statefile.NewReader(source, key)
 	if err != nil {
+		source.Close()
 		return nil, nil, fmt.Errorf("statefile.NewReader failed: %w", err)
 	}
-	previousMetadata = m
+	if err := CheckRestoreMetadata(m); err != nil {
+		r.Close()
+		return nil, nil, err
+	}
 	return r, m, nil
+}
+
+func ImportRestoreMetadata(m map[string]string) {
+	previousMetadata = m
+}
+
+func CheckRestoreMetadata(m map[string]string) error {
+	saved, ok := m[metadataPageSize]
+	if !ok {
+		return errors.New("checkpoint is missing guest page size")
+	}
+	if saved != strconv.Itoa(int(hostarch.PageSize)) {
+		return fmt.Errorf("checkpoint guest page size %q does not match host page size %d", saved, hostarch.PageSize)
+	}
+	return nil
 }
