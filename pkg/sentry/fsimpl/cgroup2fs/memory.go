@@ -49,6 +49,10 @@ type memory struct {
 	// +checkatomic
 	highBytes atomicbitops.Int64
 	// +checkatomic
+	maxDeferred atomicbitops.Uint64
+	// +checkatomic
+	highDeferred atomicbitops.Uint64
+	// +checkatomic
 	overHigh atomicbitops.Bool `state:"nosave"`
 	// +checkatomic
 	minBytes atomicbitops.Int64
@@ -152,6 +156,12 @@ func (mm *memoryMax) Write(ctx context.Context, fd *vfs.FileDescription, src use
 	m := mm.m
 	fs := m.c.fs
 	blocking := val != math.MaxInt64 && (fd == nil || fd.StatusFlags()&linux.O_NONBLOCK == 0)
+	deferred := val != math.MaxInt64 && !blocking
+	if deferred {
+		if _, err := m.c.memoryUsage(); err != nil {
+			return 0, err
+		}
+	}
 	if blocking {
 		fs.memoryEnforcer.scanMu.Lock()
 		defer fs.memoryEnforcer.scanMu.Unlock()
@@ -163,7 +173,12 @@ func (mm *memoryMax) Write(ctx context.Context, fd *vfs.FileDescription, src use
 	}
 	m.maxBytes.Store(val)
 	fs.memoryGeneration++
-	fs.updateMemoryEnforcer(m)
+	seq := fs.updateMemoryEnforcer(m, limitsChanged)
+	if deferred {
+		m.maxDeferred.Store(seq + 1)
+	} else {
+		m.maxDeferred.Store(0)
+	}
 	fs.treeMu.Unlock()
 	if blocking {
 		if _, err := m.c.scanMemoryLimits(ctx, []*memory{m}, m); err != nil {
@@ -221,6 +236,12 @@ func (mh *memoryThreshold) Write(ctx context.Context, fd *vfs.FileDescription, s
 		return 0, linuxerr.EINVAL
 	}
 	m := mh.m
+	deferred := mh.kind == thresholdHigh && val != math.MaxInt64 && fd != nil && fd.StatusFlags()&linux.O_NONBLOCK != 0
+	if deferred {
+		if _, err := m.c.memoryUsage(); err != nil {
+			return 0, err
+		}
+	}
 	m.c.fs.treeMu.Lock()
 	if !m.isActive() || m.c.deleted.Load() {
 		m.c.fs.treeMu.Unlock()
@@ -228,7 +249,7 @@ func (mh *memoryThreshold) Write(ctx context.Context, fd *vfs.FileDescription, s
 	}
 	switch mh.kind {
 	case thresholdHigh:
-		if val > m.highBytes.Swap(val) {
+		if val > m.highBytes.Swap(val) || deferred {
 			m.overHigh.Store(false)
 		}
 	case thresholdMin:
@@ -236,9 +257,19 @@ func (mh *memoryThreshold) Write(ctx context.Context, fd *vfs.FileDescription, s
 	case thresholdLow:
 		m.lowBytes.Store(val)
 	}
-	m.c.fs.updateMemoryEnforcer(m)
+	if mh.kind == thresholdHigh {
+		m.c.fs.memoryGeneration++
+		seq := m.c.fs.updateMemoryEnforcer(m, limitsChanged)
+		if deferred {
+			m.highDeferred.Store(seq + 1)
+		} else {
+			m.highDeferred.Store(0)
+		}
+	} else {
+		m.c.fs.updateMemoryEnforcer(m, protectionChanged)
+	}
 	m.c.fs.treeMu.Unlock()
-	if mh.kind == thresholdHigh && val != math.MaxInt64 && (fd == nil || fd.StatusFlags()&linux.O_NONBLOCK == 0) {
+	if mh.kind == thresholdHigh && val != math.MaxInt64 && !deferred {
 		m.c.fs.kernel.MemoryFile().StartReclaim(pgalloc.ReclaimHigh, m.id).Wait()
 	}
 	return int64(len(buf)), nil
@@ -280,7 +311,7 @@ func (mo *memoryOOMGroup) Write(ctx context.Context, _ *vfs.FileDescription, src
 // detach implements controller.detach.
 func (m *memory) detach() {
 	m.detached.Store(true)
-	m.c.fs.updateMemoryEnforcer(m)
+	m.c.fs.updateMemoryEnforcer(m, protectionChanged)
 }
 
 // +checklocks:c.fs.treeMu

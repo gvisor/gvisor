@@ -45,7 +45,15 @@ type memoryEnforcer struct {
 	done    chan struct{}
 }
 
-func (fs *filesystem) updateMemoryEnforcer(m *memory) {
+type memoryChange uint8
+
+const (
+	limitsChanged memoryChange = iota
+	protectionChanged
+)
+
+func (fs *filesystem) updateMemoryEnforcer(m *memory, change memoryChange) uint64 {
+	var chargeSeq uint64
 	e := &fs.memoryEnforcer
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -69,17 +77,22 @@ func (fs *filesystem) updateMemoryEnforcer(m *memory) {
 			}
 			policy = root.reclaimMemory
 		}
-		fs.kernel.MemoryFile().SetReclaimPolicy(policy)
+		if change == limitsChanged {
+			chargeSeq = fs.kernel.MemoryFile().SetReclaimLimits(policy)
+		} else {
+			fs.kernel.MemoryFile().SetReclaimPolicy(policy)
+		}
 	}
 	if !m.isActive() || !limited {
 		delete(e.limited, m.id)
-		return
+		return chargeSeq
 	}
 	if e.limited == nil {
 		e.limited = make(map[uint32]*memory)
 	}
 	e.limited[m.id] = m
 	fs.startMemoryEnforcerLocked()
+	return chargeSeq
 }
 
 // +checklocks:fs.memoryEnforcer.mu
@@ -159,7 +172,7 @@ func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOption
 	root := fs.root.Inode().(*cgroup)
 	restore := func(c *cgroup) bool {
 		if m, ok := c.ctrls[kernel.Cgroup2Memory].(*memory); ok { // +checklocksforce: c.fs is fs.
-			fs.updateMemoryEnforcer(m)
+			fs.updateMemoryEnforcer(m, limitsChanged)
 		}
 		return true
 	}
@@ -262,11 +275,12 @@ type memoryLimitScan struct {
 }
 
 type memoryPressure struct {
-	resident  uint64
-	hasCache  bool
-	reclaim   bool
-	nearLimit bool
-	killed    bool
+	resident   uint64
+	lastCharge uint64
+	hasCache   bool
+	reclaim    bool
+	nearLimit  bool
+	killed     bool
 }
 
 func (c *cgroup) ThrottleMemory(ctx context.Context, chargedID uint32) {
@@ -292,6 +306,7 @@ func (scan *memoryLimitScan) checkMemorySubtree(ctx context.Context, c *cgroup) 
 	for child := range c.children {
 		p := scan.checkMemorySubtree(ctx, child) // +checklocksforce: child.fs is c.fs.
 		pressure.resident += p.resident
+		pressure.lastCharge = max(pressure.lastCharge, p.lastCharge)
 		pressure.hasCache = pressure.hasCache || p.hasCache
 		pressure.reclaim = pressure.reclaim || p.reclaim
 		pressure.nearLimit = pressure.nearLimit || p.nearLimit
@@ -303,11 +318,13 @@ func (scan *memoryLimitScan) checkMemorySubtree(ctx context.Context, c *cgroup) 
 	}
 	s := scan.charged[m.id]
 	pressure.resident += totalMemoryUsage(s.MemoryStats)
+	pressure.lastCharge = max(pressure.lastCharge, s.LastCharge)
 	pressure.hasCache = pressure.hasCache || s.PageCache > s.UnevictablePageCache
 	if scan.maxTarget != nil && m != scan.maxTarget {
 		return pressure
 	}
-	if high := uint64(m.highBytes.Load()); scan.maxTarget == nil && high != math.MaxInt64 {
+	if high := uint64(m.highBytes.Load()); scan.maxTarget == nil && high != math.MaxInt64 && pressure.lastCharge >= m.highDeferred.Load() {
+		m.highDeferred.Store(0)
 		over := pressure.resident > high
 		pressure.nearLimit = pressure.nearLimit || over
 		if !m.overHigh.Swap(over) && over {
@@ -319,9 +336,10 @@ func (scan *memoryLimitScan) checkMemorySubtree(ctx context.Context, c *cgroup) 
 		}
 	}
 	limit := uint64(m.maxBytes.Load())
-	if limit == math.MaxInt64 {
+	if limit == math.MaxInt64 || pressure.lastCharge < m.maxDeferred.Load() {
 		return pressure
 	}
+	m.maxDeferred.Store(0)
 	pressure.nearLimit = pressure.nearLimit || pressure.resident >= limit/2
 	if pressure.resident <= limit {
 		m.oomGate = oomGate{}

@@ -1900,6 +1900,9 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 						maseg = f.memAcct.Isolate(maseg, commitFR)
 						ma := maseg.ValuePtr()
 						amount := maseg.Range().Length()
+						if !ma.reclaimableCache {
+							f.recordChargeLocked(ma.memCgID)
+						}
 						ma.knownCommitted = true
 						ma.commitSeq = 0
 						f.knownCommittedBytes += amount

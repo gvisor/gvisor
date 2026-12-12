@@ -23,6 +23,7 @@ import (
 type CgroupMemoryStats struct {
 	usage.MemoryStats
 	UnevictablePageCache uint64
+	LastCharge           uint64
 }
 
 // CgroupUsage updates dst with resident bytes by cgroup ID in this memory
@@ -43,6 +44,10 @@ func (f *MemoryFile) CgroupUsage(dst map[uint32]CgroupMemoryStats) (CgroupMemory
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var total CgroupMemoryStats
+	for id, stats := range dst {
+		stats.LastCharge = f.reclaim.lastCharge[id]
+		dst[id] = stats
+	}
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		ma := s.ValuePtr()
 		if ma.wasteOrReleasing || (!ma.knownCommitted && !ma.reclaimableCache) {
@@ -69,12 +74,28 @@ func (f *MemoryFile) CgroupUsage(dst map[uint32]CgroupMemoryStats) (CgroupMemory
 	return total, err
 }
 
+// +checklocks:f.mu
+func (f *MemoryFile) recordChargeLocked(id uint32) {
+	if id == 0 || f.reclaim.policy == nil {
+		return
+	}
+	if f.reclaim.lastCharge == nil {
+		f.reclaim.lastCharge = make(map[uint32]uint64)
+	}
+	f.reclaim.chargeSeq++
+	f.reclaim.lastCharge[id] = f.reclaim.chargeSeq
+}
+
 // ReparentCgroupCharges transfers every range owned by retired to ancestor,
 // including ranges whose commitment has not yet been observed.
 // +checklocksexclude:f.mu
 func (f *MemoryFile) ReparentCgroupCharges(retired, ancestor uint32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if seq := f.reclaim.lastCharge[retired]; seq > f.reclaim.lastCharge[ancestor] {
+		f.reclaim.lastCharge[ancestor] = seq
+	}
+	delete(f.reclaim.lastCharge, retired)
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		ma := s.ValuePtr()
 		if ma.memCgID != retired {
@@ -103,7 +124,11 @@ func (f *MemoryFile) SetPageCacheReclaimability(fr memmap.FileRange, state PageC
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.memAcct.MutateFullRange(fr, func(s memAcctIterator) bool {
-		s.ValuePtr().reclaimableCache = bool(state)
+		ma := s.ValuePtr()
+		if state == PageCacheReclaimable && !ma.reclaimableCache && !ma.knownCommitted {
+			f.recordChargeLocked(ma.memCgID)
+		}
+		ma.reclaimableCache = bool(state)
 		return true
 	})
 }

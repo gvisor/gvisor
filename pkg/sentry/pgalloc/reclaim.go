@@ -47,6 +47,8 @@ type reclaimRequest struct {
 type reclaimState struct {
 	policy      func(*Reclaim)
 	generation  uint64
+	chargeSeq   uint64
+	lastCharge  map[uint32]uint64
 	pending     map[reclaimRequest]struct{}
 	flight      *Eviction
 	idlePending bool
@@ -69,12 +71,24 @@ func (e *Eviction) Wait() {
 func (f *MemoryFile) SetReclaimPolicy(policy func(*Reclaim)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.reclaim.policy = policy
-	f.reclaim.generation++
+	f.setReclaimPolicyLocked(policy)
 	if f.opts.DelayedEviction == DelayedEvictionDisabled || (f.opts.DelayedEviction == DelayedEvictionEnabled && !f.opts.UseHostMemcgPressure) {
 		f.reclaim.idlePending = false
 		f.startReclaimLocked(ReclaimIdle, 0)
 	}
+}
+
+func (f *MemoryFile) SetReclaimLimits(policy func(*Reclaim)) uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.setReclaimPolicyLocked(policy)
+	return f.reclaim.chargeSeq
+}
+
+// +checklocks:f.mu
+func (f *MemoryFile) setReclaimPolicyLocked(policy func(*Reclaim)) {
+	f.reclaim.policy = policy
+	f.reclaim.generation++
 }
 
 func (f *MemoryFile) DrainEvictions() error {

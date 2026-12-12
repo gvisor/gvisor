@@ -54,4 +54,6 @@ message MemoryFileMetadataProto {
   repeated FileRangeProto unwaste_small = 6;
   repeated FileRangeProto unwaste_huge = 7;
   map<uint64, uint64> subreleased = 8;
+  uint64 charge_seq = 9;
+  map<uint32, uint64> last_charge = 10;
 }

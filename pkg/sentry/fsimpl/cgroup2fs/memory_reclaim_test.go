@@ -374,6 +374,48 @@ func TestMemoryMaxReclaimsProtectedCacheBeforeOOM(t *testing.T) {
 	}
 }
 
+func TestNonblockingMemoryLimitsWaitForSubtreeCharge(t *testing.T) {
+	for _, name := range []string{"high", "max"} {
+		t.Run(name, func(t *testing.T) {
+			root, mf := newReclaimHierarchy(t)
+			limited := newMemoryGroup(root, 2)
+			child := newMemoryGroup(limited, 3)
+			other := newMemoryGroup(root, 4)
+			page := cacheForGroup(t, child)
+			ctx := context.Background()
+			var fd vfs.FileDescription
+			if err := fd.SetStatusFlags(ctx, nil, linux.O_NONBLOCK); err != nil {
+				t.Fatal(err)
+			}
+			var limit vfs.WritableDynamicBytesSource = &memoryMax{m: limited}
+			event := memoryHitMax
+			if name == "high" {
+				limit = &memoryThreshold{m: limited, kind: thresholdHigh}
+				event = memoryHitHigh
+			}
+			if _, err := limit.Write(ctx, &fd, usermem.BytesIOSequence([]byte("0")), 0); err != nil {
+				t.Fatal(err)
+			}
+			outside := cacheForGroup(t, other)
+			for range 3 {
+				root.c.checkMemoryLimits(ctx, []*memory{limited})
+				mf.WaitForEvictions()
+			}
+			if page.fr.Length() == 0 || limited.localEvents[event].Load() != 0 || limited.localEvents[memoryOOM].Load() != 0 {
+				t.Fatal("idle polls or a sibling charge enforced a deferred limit")
+			}
+			mf.MarkAllUnevictable(page)
+			mf.DecRef(page.fr)
+			replacement := cacheForGroup(t, child)
+			root.c.checkMemoryLimits(ctx, []*memory{limited})
+			mf.WaitForEvictions()
+			if replacement.fr.Length() != 0 || outside.fr.Length() == 0 || limited.localEvents[event].Load() != 1 {
+				t.Fatalf("after same-size replacement: child %v, sibling %v, events %d", replacement.fr, outside.fr, limited.localEvents[event].Load())
+			}
+		})
+	}
+}
+
 func TestMemoryMaxWriteWaitsUnlessNonblocking(t *testing.T) {
 	root, _ := newReclaimHierarchy(t)
 	limited := newMemoryGroup(root, 2)

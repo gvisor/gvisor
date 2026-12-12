@@ -102,6 +102,11 @@ func (root *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
 		root = target.c
 	}
 	root.fs.treeMu.RLock()
+	if target != nil && ((r.Reason == pgalloc.ReclaimHigh && target.highDeferred.Load() != 0) ||
+		(r.Reason == pgalloc.ReclaimMax && target.maxDeferred.Load() != 0)) {
+		root.fs.treeMu.RUnlock()
+		return
+	}
 	groups := effectiveMemoryProtection(root, r.Charged)
 	root.fs.treeMu.RUnlock()
 	budget := memoryReclaim{groups: groups, rootID: root.memoryID, target: target}
