@@ -528,7 +528,7 @@ func (n *nic) writePacket(pkt *PacketBuffer) tcpip.Error {
 	return n.writeRawPacket(pkt)
 }
 
-func (n *nic) writeRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Error {
+func (n *nic) WriteRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Error {
 	if !n.NetworkLinkEndpoint.ParseHeader(pkt) {
 		return &tcpip.ErrMalformedHeader{}
 	}

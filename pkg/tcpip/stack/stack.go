@@ -2576,7 +2576,7 @@ func (s *Stack) WriteRawPacketWithMark(nicID tcpip.NICID, proto tcpip.NetworkPro
 	})
 	defer pkt.DecRef()
 	pkt.NetworkProtocolNumber = proto
-	return nic.writeRawPacketWithLinkHeaderInPayload(pkt)
+	return nic.WriteRawPacketWithLinkHeaderInPayload(pkt)
 }
 
 // NetworkProtocolInstance returns the protocol instance in the stack for the
