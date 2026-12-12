@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/lock"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
@@ -42,6 +43,8 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	slinux "gvisor.dev/gvisor/pkg/sentry/syscalls/linux"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -1100,6 +1103,13 @@ func TestShmLimitAfterNamespaceDestroyed(t *testing.T) {
 	if _, err := s.VFS.StatAt(s.Ctx, s.Creds, pop, &vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
 		t.Errorf("StatAt: got %v, want ENOENT", err)
 	}
+	dir, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_PATH | linux.O_DIRECTORY})
+	if dir != nil {
+		dir.DecRef(s.Ctx)
+	}
+	if !linuxerr.Equals(linuxerr.ENOTDIR, err) {
+		t.Errorf("OpenAt(O_PATH|O_DIRECTORY) = %v, want ENOTDIR", err)
+	}
 	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_PATH})
 	if err != nil {
 		t.Fatal(err)
@@ -1479,6 +1489,87 @@ func TestShmLimitRetiredEpoll(t *testing.T) {
 	}
 	if got := ep.ReadEvents(nil, 1); len(got) != 1 || got[0].Events != linux.EPOLLERR|linux.EPOLLHUP {
 		t.Errorf("epoll events = %v, want EPOLLERR | EPOLLHUP", got)
+	}
+}
+
+func shmLimitSyscallTask(t *testing.T, s *testutil.System, files ...*vfs.FileDescription) (*kernel.Task, []int32) {
+	t.Helper()
+	k := kernel.KernelFromContext(s.Ctx)
+	tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	task, err := testutil.CreateTask(s.Ctx, "sysctl", tg, s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := task.AsyncContext()
+	fds, err := task.FDTable().NewFDs(ctx, 0, files, kernel.FDFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, fd := range fds {
+			task.FDTable().Remove(ctx, fd).DecRef(ctx)
+		}
+	})
+	return task, fds
+}
+
+func TestShmLimitRetiredLandlockParent(t *testing.T) {
+	s := setup(t)
+	t.Cleanup(s.Destroy)
+	k := kernel.KernelFromContext(s.Ctx)
+	k.LandlockEnabled = true
+	pinned, _ := openShmLimitOfDestroyedNamespace(t, s)
+	pinned.DecRef(s.Ctx)
+	parent, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/pinned"), &vfs.OpenOptions{Flags: linux.O_PATH})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.DecRef(s.Ctx)
+	ruleset := s.VFS.NewLandlockRuleset(linux.LANDLOCK_ACCESS_FS_READ_DIR | linux.LANDLOCK_ACCESS_FS_READ_FILE)
+	rules, err := s.VFS.NewLandlockRulesetFD(s.Ctx, s.Creds, ruleset)
+	if err != nil {
+		ruleset.Release(s.Ctx)
+		t.Fatal(err)
+	}
+	defer rules.DecRef(s.Ctx)
+	task, fds := shmLimitSyscallTask(t, s, rules, parent)
+	mm := task.MemoryManager()
+	if _, err := mm.SetMmapLayout(&arch.Context64{}, k.GlobalInit().Limits()); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := mm.MMap(s.Ctx, memmap.MMapOpts{
+		Length:   uint64(hostarch.PageSize),
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := mm.MUnmap(s.Ctx, addr, uint64(hostarch.PageSize)); err != nil {
+			t.Error(err)
+		}
+	}()
+	args := arch.SyscallArguments{
+		{Value: uintptr(fds[0])},
+		{Value: linux.LANDLOCK_RULE_PATH_BENEATH},
+		{Value: uintptr(addr)},
+	}
+	for _, tc := range []struct {
+		access uint64
+		want   *linuxerrors.Error
+	}{
+		{linux.LANDLOCK_ACCESS_FS_READ_DIR, linuxerr.EINVAL},
+		{linux.LANDLOCK_ACCESS_FS_READ_FILE, nil},
+	} {
+		attr := linux.LandlockPathBeneathAttr{AllowedAccess: tc.access, ParentFD: fds[1]}
+		if _, err := attr.CopyOut(task.CopyContext(s.Ctx, usermem.IOOpts{}), addr); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := slinux.LandlockAddRule(task, 0, args); !linuxerr.Equals(tc.want, err) {
+			t.Errorf("landlock_add_rule(%#x) on retired sysctl = %v, want %v", tc.access, err, tc.want)
+		}
 	}
 }
 

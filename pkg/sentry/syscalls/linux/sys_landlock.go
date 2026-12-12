@@ -171,7 +171,7 @@ func LandlockAddRule(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 	if !parent.Mount().LandlockNameable() {
 		return 0, nil, linuxerr.EBADFD
 	}
-	stat, err := parent.Stat(t, vfs.StatOptions{Mask: linux.STATX_TYPE})
+	stat, err := parent.StatInode(t, vfs.StatOptions{Mask: linux.STATX_TYPE})
 	if err != nil {
 		return 0, nil, err
 	}
