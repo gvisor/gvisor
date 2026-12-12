@@ -650,19 +650,24 @@ TEST(ElfTest, UnalignedOffset) {
 }
 
 TEST(ElfTest, ZeroMemoryLoadSegment) {
-  SKIP_IF(!IsRunningOnGvisor() || kPageSize != 16384);
-
-  for (const size_t file_size : {0, 1}) {
-    SCOPED_TRACE(file_size);
+  const struct {
+    size_t offset;
+    size_t file_size;
+  } cases[] = {{0, 0}, {4096, 0}, {4096, 1}};
+  for (const auto& tc : cases) {
+    if (tc.file_size != 0 && !IsRunningOnGvisor()) {
+      continue;
+    }
+    SCOPED_TRACE(absl::StrCat("offset=", tc.offset, ", size=", tc.file_size));
     ElfBinary<64> elf = StandardElf();
     auto tail = elf.phdrs.back();
     tail.p_flags = PF_R;
-    tail.p_offset = 4096;
+    tail.p_offset = tc.offset;
     tail.p_vaddr += tail.p_offset;
-    tail.p_filesz = file_size;
+    tail.p_filesz = tc.file_size;
     tail.p_memsz = 0;
     elf.phdrs.push_back(tail);
-    elf.data.resize(tail.p_offset + file_size);
+    elf.data.resize(std::max(elf.data.size(), tc.offset + tc.file_size));
     elf.UpdateOffsets();
 
     TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
@@ -670,7 +675,7 @@ TEST(ElfTest, ZeroMemoryLoadSegment) {
     int execve_errno;
     auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
         ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
-    if (file_size == 0) {
+    if (tc.file_size == 0) {
       ASSERT_EQ(execve_errno, 0);
       ASSERT_NO_ERRNO(WaitStopped(child));
     } else {

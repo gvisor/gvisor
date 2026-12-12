@@ -411,6 +411,13 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 	for _, phdr := range info.phdrs {
 		switch phdr.Type {
 		case elf.PT_LOAD:
+			if phdr.Filesz > phdr.Memsz {
+				ctx.Infof("PT_LOAD file size %#x exceeds memory size %#x", phdr.Filesz, phdr.Memsz)
+				return loadedELF{}, linuxerr.ENOEXEC
+			}
+			if phdr.Memsz == 0 {
+				continue
+			}
 			vaddr := hostarch.Addr(phdr.Vaddr)
 			if first {
 				first = false
@@ -429,13 +436,6 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 				return loadedELF{}, linuxerr.ENOEXEC
 			}
 			if hostarch.PageSize != 16<<10 {
-				continue
-			}
-			if phdr.Filesz > phdr.Memsz {
-				ctx.Infof("PT_LOAD file size %#x exceeds memory size %#x", phdr.Filesz, phdr.Memsz)
-				return loadedELF{}, linuxerr.ENOEXEC
-			}
-			if phdr.Memsz == 0 {
 				continue
 			}
 			// A fixed mapping replaces the entire page, including the
