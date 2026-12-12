@@ -148,6 +148,9 @@ type MemoryManager struct {
 	swapCursor hostarch.Addr `state:"nosave"`
 
 	// +checklocks:activeMu
+	swapFaults map[int64]*swapFaultWindow `state:"nosave"`
+
+	// +checklocks:activeMu
 	swappedBytes uint64
 
 	// curRSS is the resident span of pmas, excluding swapped pages. It is

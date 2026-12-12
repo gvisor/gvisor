@@ -157,6 +157,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/goid",
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/rand",
@@ -190,6 +191,7 @@ go_test(
     embed = [":mm"],
     deps = [
         "//pkg/context",
+        "//pkg/cpuid",
         "//pkg/errors",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",

@@ -110,6 +110,10 @@ func (r *reclaimRequest) reclaim(ctx context.Context, charged map[uint32]pgalloc
 			switch err {
 			case linuxerr.EDQUOT, linuxerr.ENOSPC:
 				owner.recordSwapFailure(ctx, err)
+			case linuxerr.EBUSY:
+				if _, ok := progress[owner.id]; !ok {
+					progress[owner.id] = false
+				}
 			case nil, linuxerr.EAGAIN, linuxerr.E2BIG:
 			default:
 				log.Debugf("cgroup2: swapping anonymous pages: %v", err)

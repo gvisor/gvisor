@@ -16,6 +16,7 @@ package mm
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -23,11 +24,14 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -119,6 +123,64 @@ func TestSwapThrottlePrecedesPageIn(t *testing.T) {
 		t.Fatalf("after %d delays, RSS = %d, want one delay and one resident page", fault.blocks, mm.ResidentSetSize())
 	}
 	checkSwapData(t, ctx, mm, addr, data[:pageSizeInt])
+}
+
+func TestSwapThrottleAcrossSplitLoad(t *testing.T) {
+	cpuid.Initialize()
+	ctx := context.WithValue(contexttest.Context(t), cpuid.CtxFeatureSet, cpuid.HostFeatureSet())
+	t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+	mm, addr, data := swapTestMapping(t, ctx, 2)
+	mm.mf.SetSwapAccount(0, &testSwapAccount{limit: 2})
+	if n, err := mm.SwapOut(0, 2*pageSize); n != 2*pageSize || err != nil {
+		t.Fatalf("evicted %d bytes: %v", n, err)
+	}
+	code := []byte{0x48, 0x8b, 0x30, 0x0f, 0x05}
+	if arch.Host == arch.ARM64 {
+		code = []byte{0x01, 0x00, 0x40, 0xf9, 0x01, 0x00, 0x00, 0xd4}
+	}
+	codeCtx := context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, uint32(1))
+	ip, err := mm.MMap(codeCtx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.AnyAccess,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(codeCtx, ip, code, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.HandleUserFault(codeCtx, ip, hostarch.Execute, ip); err != nil {
+		t.Fatal(err)
+	}
+	fault := &reclaimingFaultContext{Context: ctx, mm: mm}
+	pctx := platform.FromContext(ctx).NewContext(ctx)
+	defer pctx.Release()
+	ac := arch.New(arch.Host)
+	ac.SetIP(uintptr(ip))
+	ac.SetReturn(uintptr(addr + pageSizeAddr - 4))
+	for _, page := range []hostarch.Addr{addr, addr + pageSizeAddr} {
+		si, at, err := pctx.Switch(ctx, mm, ac, -1)
+		if err != platform.ErrContextSignal || !at.Read || ac.IP() != uintptr(ip) || hostarch.Addr(si.Addr()).RoundDown() != page {
+			t.Fatalf("expected read fault on %#x at %#x, got %+v, %v, %v at %#x", page, ip, si, at, err, ac.IP())
+		}
+		if err := mm.HandleUserFault(fault, hostarch.Addr(si.Addr()), at, hostarch.Addr(ac.IP())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if si, _, err := pctx.Switch(ctx, mm, ac, -1); err != nil {
+		t.Fatalf("split load faulted again after %d delays: %+v, %v", fault.blocks, si, err)
+	}
+	if got, want := uint64(ac.SyscallArgs()[1].Value), binary.LittleEndian.Uint64(data[pageSizeInt-4:]); got != want || fault.blocks != 2 {
+		t.Fatalf("load = %#x after %d delays, want %#x after two delays", got, fault.blocks, want)
+	}
+	if n, err := mm.SwapOut(0, 2*pageSize); n != 0 || err != linuxerr.EBUSY {
+		t.Fatalf("first scan reclaimed %d bytes: %v", n, err)
+	}
+	if n, err := mm.SwapOut(0, 2*pageSize); n != 2*pageSize || err != nil {
+		t.Fatalf("retry window did not expire: reclaimed %d bytes: %v", n, err)
+	}
 }
 
 func TestSwapFaultAndSentryIO(t *testing.T) {
