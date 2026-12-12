@@ -978,10 +978,13 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	}
 
 	// Only page faults carry an access type. Other SIGSEGVs, e.g. general
-	// protection faults (SI_KERNEL), have unrelated bits in SigError.
+	// protection faults (SI_KERNEL), have unrelated bits in SigError. The
+	// amd64 stub also keeps the host page-fault error code for a SIGBUS, so a
+	// SIGBUS gets an access type only from a page fault.
 	at = hostarch.NoAccess
-	if c.signalInfo.Signo == int32(linux.SIGSEGV) &&
-		(c.signalInfo.Code == linux.SEGV_MAPERR || c.signalInfo.Code == linux.SEGV_ACCERR) {
+	isPageFaultSEGV := c.signalInfo.Signo == int32(linux.SIGSEGV) &&
+		(c.signalInfo.Code == linux.SEGV_MAPERR || c.signalInfo.Code == linux.SEGV_ACCERR)
+	if isPageFaultSEGV || c.signalInfo.Signo == int32(linux.SIGBUS) {
 		at = sigErrorToAccessType(ctx.shared.SigError)
 	}
 	return false, false, at, nil

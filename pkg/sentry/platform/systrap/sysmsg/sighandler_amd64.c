@@ -384,12 +384,12 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
       break;
     }
     case SIGSEGV:
+    case SIGBUS:
       if (ucontext->uc_mcontext.gregs[REG_TRAPNO] == X86_TRAP_PF) {
         ctx->err = ucontext->uc_mcontext.gregs[REG_ERR];
       }
     // fallthrough
     case SIGCHLD:
-    case SIGBUS:
     case SIGFPE:
     case SIGTRAP:
     case SIGILL:
