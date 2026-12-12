@@ -348,21 +348,16 @@ func TestPrimeClockFromBootSampleRejectsInvalidIntervalsAndRecoversAtOneSecond(t
 	})
 }
 
-// TestPrimeClockProvisionalSaveResumePreservesMonotonicity verifies that a
-// provisional clock primed from a boot sample with a ±0.4% frequency error
-// does not jump backwards when an Update(true) simulating Timekeeper.Pause +
-// Resume during save-resume refines it after 500 ms, and that TSCSnapshot is
-// gated while provisional and available afterwards. The slow_boot_freq case
-// makes oldT exceed the actual BaseRef, so skipping the errorAdjust step
-// would step VDSO monotonic time backwards.
 func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 	const trueFreq = 3_000_000_000
 	tests := []struct {
-		name     string
-		bootFreq uint64
+		name        string
+		bootFreq    uint64
+		resumeAfter stdtime.Duration
 	}{
-		{"fast_boot_freq", trueFreq + trueFreq/250},
-		{"slow_boot_freq", trueFreq - trueFreq/250},
+		{"fast_boot_freq", trueFreq + trueFreq/250, 500 * stdtime.Millisecond},
+		{"slow_boot_freq", trueFreq - trueFreq/250, 500 * stdtime.Millisecond},
+		{"slow_crosses_one_second", trueFreq - trueFreq/500, 999500 * stdtime.Microsecond},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,12 +380,16 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 				t.Fatalf("expected TSCSnapshot to be gated while primed parameters are provisional")
 			}
 
-			fake.advance(500*stdtime.Millisecond, trueFreq)
+			fake.advance(tc.resumeAfter-stdtime.Millisecond, trueFreq)
+			lastRead, ok := res1.Monotonic.ComputeTime(fake.Cycles())
+			if !ok {
+				t.Fatal("provisional monotonic read overflowed")
+			}
 			if _, ok := p.TSCSnapshot(); ok {
-				t.Fatalf("expected TSCSnapshot to stay gated while provisional after 500 ms")
+				t.Fatalf("expected TSCSnapshot to stay gated while provisional")
 			}
 
-			// Simulate Timekeeper.Pause + Resume during save-resume.
+			fake.advance(stdtime.Millisecond, trueFreq)
 			res2 := p.Update(true)
 			if !res2.MonotonicOk || !res2.RealtimeOk {
 				t.Fatalf("save-resume Update failed: mono=%v real=%v",
@@ -401,6 +400,9 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 			newT, okNew := res2.Monotonic.ComputeTime(transition)
 			if !okOld || !okNew {
 				t.Fatalf("ComputeTime overflow at save-resume handoff: old=%v new=%v", okOld, okNew)
+			}
+			if newT < lastRead {
+				t.Errorf("vDSO monotonic time regressed across resume: before=%d after=%d", lastRead, newT)
 			}
 			if oldT != newT {
 				t.Fatalf("monotonic time changed at save-resume handoff (backward jump): before=%d after=%d", oldT, newT)
