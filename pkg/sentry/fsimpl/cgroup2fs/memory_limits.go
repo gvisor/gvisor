@@ -193,10 +193,6 @@ func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bo
 	}
 }
 
-func limitUsage(s pgalloc.CgroupMemoryStats) uint64 {
-	return s.Anonymous + s.Tmpfs + s.Ramdiskfs + s.Mapped + s.PageCache
-}
-
 // +checklocksread:c.fs.treeMu
 func (c *cgroup) collectCachePressureLocked(charged map[uint32]pgalloc.CgroupMemoryStats, reclaim map[uint32]struct{}) uint64 {
 	var used uint64
@@ -207,7 +203,7 @@ func (c *cgroup) collectCachePressureLocked(charged map[uint32]pgalloc.CgroupMem
 	if !ok {
 		return used
 	}
-	used += limitUsage(charged[m.id])
+	used += totalMemoryUsage(charged[m.id].MemoryStats)
 	if used <= uint64(m.maxBytes.Load()) {
 		return used
 	}
@@ -275,7 +271,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	if !ok {
 		return pressure
 	}
-	pressure.used += limitUsage(charged[m.id])
+	pressure.used += totalMemoryUsage(charged[m.id].MemoryStats)
 	limit := uint64(m.maxBytes.Load())
 	if limit == math.MaxInt64 {
 		return pressure

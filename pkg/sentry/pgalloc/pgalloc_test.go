@@ -736,6 +736,45 @@ func TestZeroDiskBackedPanicsOnNonzeroUnwritablePage(t *testing.T) {
 	zeroDiskBacked(fd, 0, m)
 }
 
+func TestCgroupUsageExcludesWasteBeforeRelease(t *testing.T) {
+	fd, err := memutil.CreateMemFD("retired-pages", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "retired-pages")
+	f := &MemoryFile{file: file, opts: MemoryFileOpts{DisableMemoryAccounting: true}}
+	f.initFields()
+	defer f.releaserMain()
+	defer f.Destroy()
+
+	const owner = 51
+	page := uint64(hostarch.PageSize)
+	fr, err := f.Allocate(2*page, AllocOpts{Kind: usage.System, Charge: MemoryCgroupCharge{fixedID: owner}, Mode: AllocateUncommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pos := fr.Start; pos < fr.End; pos += page {
+		if _, err := file.WriteAt([]byte{1}, int64(pos)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := map[uint32]CgroupMemoryStats{owner: {}}
+	for remaining := uint64(2); ; remaining-- {
+		total, err := f.CgroupUsage(ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := remaining * page; total.System != want || ids[owner].System != want {
+			t.Errorf("live system bytes = %d, owner = %d, want %d", total.System, ids[owner].System, want)
+		}
+		if remaining == 0 {
+			break
+		}
+		f.DecRef(memmap.FileRange{Start: fr.Start, End: fr.Start + page})
+		fr.Start += page
+	}
+}
+
 type testChargeSource struct{ atomicbitops.Uint32 }
 
 func (s *testChargeSource) MemoryCgroupID() uint32 { return s.Load() }

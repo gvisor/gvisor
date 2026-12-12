@@ -252,6 +252,57 @@ func TestCgroupUsageKeepsMappedTransfersAtomic(t *testing.T) {
 	}
 }
 
+func TestMemoryMaxCountsLiveSystemCharges(t *testing.T) {
+	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	c := &cgroup{fs: &filesystem{kernel: k}}
+	m := &memory{c: c, id: 75}
+	page := uint64(hostarch.PageSize)
+	m.maxBytes.Store(int64(page))
+	c.fs.treeMu.Lock()
+	c.ctrls[kernel.Cgroup2Memory] = m
+	c.fs.treeMu.Unlock()
+	ctx := context.Background()
+	charge := pgalloc.MemoryCgroupChargeFromContext(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, m.id))
+	cache := &accountingCache{mf: mf}
+	defer cache.pages.DropAll(mf)
+	defer mf.MarkAllUnevictable(cache)
+	for _, kind := range []usage.MemoryKind{usage.System, usage.PageCache} {
+		fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: kind, Mode: pgalloc.AllocateUncommitted, Charge: charge})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == usage.System {
+			defer mf.DecRef(fr)
+		} else {
+			cache.pages.InsertRange(memmap.MappableRange{End: page}, fr.Start)
+			mf.SetPageCacheReclaimability(cache, pgalloc.EvictableRange{End: page}, fr, pgalloc.PageCacheReclaimable)
+		}
+		if _, err := file.WriteAt([]byte{1}, int64(fr.Start)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkCurrent := func(want uint64) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := (&memoryCurrent{m: m}).Generate(ctx, &buf); err != nil {
+			t.Fatal(err)
+		}
+		if buf.String() != fmt.Sprintf("%d\n", want) {
+			t.Errorf("memory.current = %q, want %d", buf.String(), want)
+		}
+	}
+	checkCurrent(2 * page)
+	if !c.checkMemoryLimits(ctx, []*memory{m}) {
+		t.Error("one live system page should still be at the limit after reclaim")
+	}
+	if !cache.pages.IsEmpty() {
+		t.Error("limit did not reclaim the cache page alongside a live system charge")
+	}
+	checkCurrent(page)
+}
+
 func TestMemoryMaxReclaimsNewSiblingPressure(t *testing.T) {
 	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
 	k := &kernel.Kernel{}

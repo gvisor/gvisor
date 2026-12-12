@@ -57,7 +57,7 @@ func (f *MemoryFile) CgroupUsage(dst map[uint32]CgroupMemoryStats) (CgroupMemory
 	}
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		ma := s.ValuePtr()
-		if !ma.knownCommitted || (ma.kind == usage.Mapped && !f.opts.DisableMemoryAccounting) {
+		if ma.wasteOrReleasing || !ma.knownCommitted || (ma.kind == usage.Mapped && !f.opts.DisableMemoryAccounting) {
 			continue
 		}
 		stats, ok := dst[ma.memCgID]
