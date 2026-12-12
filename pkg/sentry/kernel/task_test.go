@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 func TestTaskCPU(t *testing.T) {
@@ -228,6 +229,75 @@ func TestShmGrowInPlace(t *testing.T) {
 			}
 			if got := s.ns.GetInode().ReadRefs(); got != 1 {
 				t.Errorf("IPC namespace refs after shmdt = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestShmMProtectBoundaryShift checks attachment counts when either neighbor grows.
+func TestShmMProtectBoundaryShift(t *testing.T) {
+	page := hostarch.Addr(hostarch.PageSize)
+	for _, test := range []struct {
+		name      string
+		first     hostarch.Addr
+		remaining hostarch.Addr
+	}{
+		{"grow left", 0, 2 * page},
+		{"grow right", 2 * page, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newShmAttachmentTest(t, 3*uint64(page))
+			ctx := context.WithValue(s.ctx, auth.CtxThreadGroupID, int32(1))
+			addr, err := s.attach(ctx, 0, shm.AttachOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.mm.CopyOut(ctx, addr+page, []byte{1}, usermem.IOOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.mm.MProtect(ctx, addr+test.first, uint64(page), hostarch.Read, false); err != nil {
+				t.Fatal(err)
+			}
+			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
+			if err := s.mm.MProtect(other, addr+page, uint64(page), hostarch.Read, false); err != nil {
+				t.Fatal(err)
+			}
+			ds, err := s.seg.IPCStat(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds.ShmNattach != 2 || ds.ShmLpid != 1 {
+				t.Errorf("after boundary shift: nattch = %d, lpid = %d, want 2, 1", ds.ShmNattach, ds.ShmLpid)
+			}
+			if _, err := s.mm.CopyOut(ctx, addr+page, []byte{2}, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+				t.Errorf("write to protected page = %v, want EFAULT", err)
+			}
+			remaining := addr + test.remaining
+			if _, err := s.mm.CopyOut(ctx, remaining, []byte{3}, usermem.IOOpts{}); err != nil {
+				t.Fatalf("write to remaining page: %v", err)
+			}
+			if err := s.mm.MProtect(other, remaining, uint64(page), hostarch.Read, false); err != nil {
+				t.Fatal(err)
+			}
+			ds, err = s.seg.IPCStat(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds.ShmNattach != 2 {
+				t.Errorf("after protecting an entire VMA: nattch = %d, want 2", ds.ShmNattach)
+			}
+			if err := s.mm.MUnmap(other, remaining, uint64(page)); err != nil {
+				t.Fatal(err)
+			}
+			ds, err = s.seg.IPCStat(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds.ShmNattach != 1 || ds.ShmLpid != 2 {
+				t.Errorf("after munmap: nattch = %d, lpid = %d, want 1, 2", ds.ShmNattach, ds.ShmLpid)
+			}
+			if err := s.mm.DetachShm(ctx, addr); err != nil {
+				t.Fatalf("shmdt after boundary shift: %v", err)
 			}
 		})
 	}

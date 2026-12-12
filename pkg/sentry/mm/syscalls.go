@@ -724,7 +724,7 @@ func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, lengt
 			return linuxerr.EACCES
 		}
 		if vseg.ValuePtr().realPerms != realPerms {
-			vseg = mm.vmas.isolate(ctx, vseg, ar)
+			vseg = mm.vmas.isolateForMProtect(ctx, vseg, ar, realPerms)
 		}
 
 		// Update vma permissions.

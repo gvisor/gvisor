@@ -581,6 +581,32 @@ func (s *vmaSet) isolate(ctx context.Context, seg vmaIterator, ar hostarch.AddrR
 	return s.Isolate(seg, ar)
 }
 
+func (s *vmaSet) isolateForMProtect(ctx context.Context, seg vmaIterator, ar hostarch.AddrRange, perms hostarch.AccessType) vmaIterator {
+	v := seg.ValuePtr()
+	if _, ok := v.mappable.(*shm.Shm); !ok {
+		return s.Isolate(seg, ar)
+	}
+	switch {
+	case ar.Start <= seg.Start() && ar.End < seg.End():
+		prev, _ := seg.PrevNonEmpty()
+		if prev.Ok() && prev.ValuePtr().realPerms == perms && prev.ValuePtr().compatibleExceptPerms(prev.Range(), v) {
+			v.off = seg.mappableOffsetAt(ar.End)
+			seg.SetStart(ar.End)
+			prev.SetEnd(ar.End)
+			return prev
+		}
+	case seg.Start() < ar.Start && seg.End() <= ar.End:
+		next, _ := seg.NextNonEmpty()
+		if next.Ok() && next.ValuePtr().realPerms == perms && v.compatibleExceptPerms(seg.Range(), next.ValuePtr()) {
+			next.ValuePtr().off = seg.mappableOffsetAt(ar.Start)
+			seg.SetEnd(ar.Start)
+			next.SetStart(ar.Start)
+			return next
+		}
+	}
+	return s.isolate(ctx, seg, ar)
+}
+
 func (s *vmaSet) insertNew(gap vmaGapIterator, ar hostarch.AddrRange, v vma) vmaIterator {
 	if _, ok := v.mappable.(*shm.Shm); !ok {
 		return s.Insert(gap, ar, v)
@@ -609,24 +635,28 @@ func (vmaSetFunctions) ClearValue(vma *vma) {
 	atomic.StoreUintptr(&vma.lastFault, 0)
 }
 
+func (v *vma) compatibleExceptPerms(ar hostarch.AddrRange, next *vma) bool {
+	return v.mappable == next.mappable &&
+		(v.mappable == nil || v.off+uint64(ar.Length()) == next.off) &&
+		v.maxPerms == next.maxPerms &&
+		v.private == next.private &&
+		v.growsDown == next.growsDown &&
+		v.isStack == next.isStack &&
+		v.mlockMode == next.mlockMode &&
+		v.numaPolicy == next.numaPolicy &&
+		v.numaNodemask == next.numaNodemask &&
+		v.dontfork == next.dontfork &&
+		v.dontdump == next.dontdump &&
+		v.eagerForkCopy == next.eagerForkCopy &&
+		v.sealed == next.sealed &&
+		v.id == next.id &&
+		v.name == next.name &&
+		v.nameMut == next.nameMut
+}
+
+// Merge implements segment.Functions.Merge.
 func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
-	if vma1.mappable != vma2.mappable ||
-		(vma1.mappable != nil && vma1.off+uint64(ar1.Length()) != vma2.off) ||
-		vma1.realPerms != vma2.realPerms ||
-		vma1.maxPerms != vma2.maxPerms ||
-		vma1.private != vma2.private ||
-		vma1.growsDown != vma2.growsDown ||
-		vma1.isStack != vma2.isStack ||
-		vma1.mlockMode != vma2.mlockMode ||
-		vma1.numaPolicy != vma2.numaPolicy ||
-		vma1.numaNodemask != vma2.numaNodemask ||
-		vma1.dontfork != vma2.dontfork ||
-		vma1.dontdump != vma2.dontdump ||
-		vma1.eagerForkCopy != vma2.eagerForkCopy ||
-		vma1.sealed != vma2.sealed ||
-		vma1.id != vma2.id ||
-		vma1.name != vma2.name ||
-		vma1.nameMut != vma2.nameMut {
+	if vma1.realPerms != vma2.realPerms || !vma1.compatibleExceptPerms(ar1, &vma2) {
 		return vma{}, false
 	}
 
