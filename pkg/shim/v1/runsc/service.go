@@ -19,9 +19,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +56,7 @@ import (
 	taskServer "gvisor.dev/gvisor/pkg/shim/v1/taskserver"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -844,6 +847,9 @@ func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateC
 		return nil, fmt.Errorf("update volume annotations: %w", err)
 	}
 	updated = setPodCgroup(spec) || updated
+	if options.ApplyCRISandboxLimits {
+		updated = applyCRISandboxLimits(spec) || updated
+	}
 
 	if updated {
 		if err := utils.WriteSpec(r.Bundle, spec); err != nil {
@@ -913,6 +919,52 @@ func setPodCgroup(spec *specs.Spec) bool {
 		}
 	}
 	return false
+}
+
+// applyCRISandboxLimits copies containerd's CRI sandbox limits into the OCI
+// spec for the sandbox scope.
+func applyCRISandboxLimits(spec *specs.Spec) bool {
+	if spec.Linux == nil || spec.Annotations[specutils.ContainerdContainerTypeAnnotation] != specutils.ContainerdContainerTypeSandbox {
+		return false
+	}
+	if _, ok := spec.Annotations[cgroupParentAnnotation]; ok {
+		return false
+	}
+	if !cgroup.LikelySystemdPath(spec.Linux.CgroupsPath) || !cgroup.IsOnlyV2() {
+		return false
+	}
+
+	quota, quotaErr := strconv.ParseInt(spec.Annotations["io.kubernetes.cri.sandbox-cpu-quota"], 10, 64)
+	period, periodErr := strconv.ParseUint(spec.Annotations["io.kubernetes.cri.sandbox-cpu-period"], 10, 64)
+	memory, memoryErr := strconv.ParseInt(spec.Annotations["io.kubernetes.cri.sandbox-memory"], 10, 64)
+	// The systemd cgroup code multiplies the quota by one million.
+	hasCPU := quotaErr == nil && periodErr == nil && quota > 0 && quota <= math.MaxInt64/1_000_000 && period > 0
+	hasMemory := memoryErr == nil && memory > 0
+	if !hasCPU && !hasMemory {
+		return false
+	}
+
+	if spec.Linux.Resources == nil {
+		spec.Linux.Resources = &specs.LinuxResources{}
+	}
+	res := spec.Linux.Resources
+	updated := false
+	if _, explicit := res.Unified["cpu.max"]; hasCPU && !explicit && (res.CPU == nil || (res.CPU.Quota == nil && res.CPU.Period == nil)) {
+		if res.CPU == nil {
+			res.CPU = &specs.LinuxCPU{}
+		}
+		res.CPU.Quota = &quota
+		res.CPU.Period = &period
+		updated = true
+	}
+	if _, explicit := res.Unified["memory.max"]; hasMemory && !explicit && (res.Memory == nil || res.Memory.Limit == nil) {
+		if res.Memory == nil {
+			res.Memory = &specs.LinuxMemory{}
+		}
+		res.Memory.Limit = &memory
+		updated = true
+	}
+	return updated
 }
 
 // GvisorTaskServer adapters runscService to taskServer.GvisorTaskServiceExt.

@@ -1884,8 +1884,8 @@ func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) 
 }
 
 // calculateCPUNum calculates the number of CPUs to configure for the sandbox,
-// out of the `cgCPUNum` CPUs that `cg` can run on, along with the cgroup CPU
-// quota and period.
+// out of the `cgCPUNum` CPUs that `cg` can run on. It also returns the quota
+// and period to report in the guest cgroupfs.
 // `limits`, if set, holds the application CPU limit, which `cg` does not have
 // yet.
 func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFromQuota bool) (int, int64, int64, error) {
@@ -1902,20 +1902,24 @@ func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFr
 		}
 	} else if cg != nil {
 		var err error
-		if cpuQuota, err = cg.CPUQuota(); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw cpu quota from cgroups: %v", err)
-		}
-		if cpuPeriod, err = cg.CPUPeriod(); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw cpu period from cgroups: %v", err)
+		if cpuQuota, cpuPeriod, err = cgroup.CPUQuotaAndPeriod(cg); err != nil {
+			return 0, 0, 0, fmt.Errorf("getting raw CPU quota and period from cgroup: %w", err)
 		}
 	}
-	if cpuNumFromQuota && cpuQuota > 0 && cpuPeriod > 0 {
+	if !cpuNumFromQuota {
+		return cpuNum, cpuQuota, cpuPeriod, nil
+	}
+	effectiveQuota, effectivePeriod, err := cgroup.EffectiveCPUQuota(cg, cpuQuota, cpuPeriod)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("getting CPU bandwidth from cgroups: %w", err)
+	}
+	if effectiveQuota > 0 && effectivePeriod > 0 {
 		// Dropping below 2 CPUs can trigger application to disable
 		// locks that can lead do hard to debug errors, so just
 		// leaving two cores as reasonable default.
 		const minCPUs = 2
 
-		quota := float64(cpuQuota) / float64(cpuPeriod)
+		quota := float64(effectiveQuota) / float64(effectivePeriod)
 		if n := int(math.Ceil(quota)); n > 0 {
 			if n < minCPUs {
 				n = minCPUs

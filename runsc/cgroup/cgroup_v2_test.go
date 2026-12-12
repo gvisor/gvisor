@@ -353,6 +353,47 @@ func TestConvertBlkIOToIOWeightValue(t *testing.T) {
 	}
 }
 
+func TestEffectiveLimitsInCgroupHierarchy(t *testing.T) {
+	root := t.TempDir()
+	leaf := "outer.slice/outer-inner.slice/container.scope"
+	for path, limits := range map[string]struct{ cpu, memory string }{
+		"outer.slice":                   {"500000 250000", "1073741824"},
+		"outer.slice/outer-inner.slice": {"max 100000", "max"},
+		leaf:                            {"400000 100000", "4294967296"},
+	} {
+		dir := filepath.Join(root, path)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(limits.cpu), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(limits.memory), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cg := &cgroupSystemd{cgroupV2: cgroupV2{Mountpoint: root, Path: leaf}}
+	if got, err := cg.MemoryLimit(); err != nil || got != 1<<30 {
+		t.Errorf("MemoryLimit() = %d, %v, want 1 GiB", got, err)
+	}
+	for _, tc := range []struct {
+		name                  string
+		quota, period         int64
+		wantQuota, wantPeriod int64
+	}{
+		{"quota above ancestor limit", 400000, 100000, 500000, 250000},
+		{"quota below ancestor limit", 50000, 100000, 50000, 100000},
+		{"no quota", -1, 100000, 500000, 250000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quota, period, err := EffectiveCPUQuota(cg, tc.quota, tc.period)
+			if err != nil || quota != tc.wantQuota || period != tc.wantPeriod {
+				t.Errorf("EffectiveCPUQuota() = %d/%d, %v, want %d/%d", quota, period, err, tc.wantQuota, tc.wantPeriod)
+			}
+		})
+	}
+}
+
 func TestConvertCPUSharesToCgroupV2Value(t *testing.T) {
 	cases := map[uint64]uint64{
 		0:      0,
