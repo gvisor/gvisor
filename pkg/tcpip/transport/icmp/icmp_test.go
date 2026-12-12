@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -28,6 +29,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
@@ -84,6 +87,134 @@ func addNICWithDefaultRoute(t *testing.T, s *stack.Stack, id tcpip.NICID, name s
 func writePayload(buf []byte) {
 	for i := range buf {
 		buf[i] = byte(i)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func newEchoEndpoint(t *testing.T, s *stack.Stack, netProto tcpip.NetworkProtocolNumber) tcpip.Endpoint {
+	t.Helper()
+	proto := icmp.ProtocolNumber4
+	if netProto == ipv6.ProtocolNumber {
+		proto = icmp.ProtocolNumber6
+	}
+	ep, err := s.NewEndpoint(proto, netProto, &waiter.Queue{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ep.Close)
+	return ep
+}
+
+func TestEchoIDAcrossLocalAddresses(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4},
+		SecureRNG:          zeroReader{},
+	})
+	t.Cleanup(s.Destroy)
+	addNICWithDefaultRoute(t, s, 1, "default", localV4Addr1)
+	if err := s.SetReservedPorts("0-65535"); err != nil {
+		t.Fatal(err)
+	}
+
+	wildcard := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	if err := wildcard.Bind(tcpip.FullAddress{Port: 1}); err != nil {
+		t.Fatal(err)
+	}
+	local := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	if err := local.Bind(tcpip.FullAddress{Addr: localV4Addr1}); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := local.GetLocalAddress()
+	if err != nil || addr.Port != 2 {
+		t.Fatalf("auto-bind with wildcard ID 1 in use: got %+v, %v, want ID 2", addr, err)
+	}
+	for range 2 {
+		if err := local.Connect(tcpip.FullAddress{Addr: remoteV4Addr}); err != nil {
+			t.Fatalf("Connect with a bound echo ID: %v", err)
+		}
+	}
+	local.Close()
+	replacement := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	if err := replacement.Bind(addr); err != nil {
+		t.Fatalf("reusing echo ID after close: %v", err)
+	}
+}
+
+func TestEchoIDRegistrationRollback(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4},
+		SecureRNG:          zeroReader{},
+	})
+	t.Cleanup(s.Destroy)
+	blocker := newEchoEndpoint(t, s, ipv4.ProtocolNumber).(stack.TransportEndpoint)
+	protos := []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}
+	id := stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, 1)}
+	if err := s.RegisterTransportEndpoint(protos, icmp.ProtocolNumber4, id, blocker, ports.Flags{}, 0); err != nil {
+		t.Fatal(err)
+	}
+	auto := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	err := auto.Bind(tcpip.FullAddress{})
+	s.UnregisterTransportEndpoint(protos, icmp.ProtocolNumber4, id, blocker, ports.Flags{}, 0)
+	if err != nil {
+		t.Fatalf("auto-bind after a demux collision: %v", err)
+	}
+	retry := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	if err := retry.Bind(tcpip.FullAddress{Port: 1}); err != nil {
+		t.Fatalf("failed registration leaked echo ID 1: %v", err)
+	}
+}
+
+func TestEchoIDAcrossFamiliesAfterRestore(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4, icmp.NewProtocol6},
+		SecureRNG:          zeroReader{},
+	})
+	t.Cleanup(s.Destroy)
+	for i, proto := range []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber, ipv6.ProtocolNumber} {
+		ep := newEchoEndpoint(t, s, proto)
+		ep.SocketOptions().SetReuseAddress(true)
+		if err := ep.Bind(tcpip.FullAddress{}); err != nil {
+			t.Fatal(err)
+		}
+		addr, err := ep.GetLocalAddress()
+		if err != nil || addr.Port != uint16(i+1) {
+			t.Fatalf("auto-bind protocol %d: got %+v, %v, want echo ID %d", proto, addr, err, i+1)
+		}
+	}
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, s); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	s.Resume()
+	restored := stack.New(stack.Options{})
+	t.Cleanup(restored.Destroy)
+	if _, err := state.Load(t.Context(), &buf, restored); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	restored.Restore()
+
+	id := stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, 1)}
+	v4 := restored.FindTransportEndpoint(ipv4.ProtocolNumber, icmp.ProtocolNumber4, id, 0)
+	if v4 == nil {
+		t.Fatal("missing restored IPv4 echo ID 1")
+	}
+	v6 := newEchoEndpoint(t, restored, ipv6.ProtocolNumber)
+	err := v6.Bind(tcpip.FullAddress{Port: 1})
+	if _, ok := err.(*tcpip.ErrPortInUse); !ok {
+		t.Fatalf("binding restored IPv4 echo ID from IPv6: got %v, want ErrPortInUse", err)
+	}
+	v4.Abort()
+	if err := v6.Bind(tcpip.FullAddress{Port: 1}); err != nil {
+		t.Fatalf("binding released IPv4 echo ID from IPv6: %v", err)
 	}
 }
 

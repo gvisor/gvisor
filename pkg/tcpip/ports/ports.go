@@ -223,6 +223,9 @@ type PortManager struct {
 	// +checklocks:mu
 	allocatedPorts map[portDescriptor]addrToDevice
 
+	// +checklocks:mu
+	echoIDs map[uint16]FlagCounter
+
 	ephemeralMu sync.RWMutex `state:"nosave"`
 
 	// +checklocks:ephemeralMu
@@ -279,9 +282,58 @@ func (pm *PortManager) PickEphemeralPort(rng rand.RNG, testPort PortTester) (por
 	return pickEphemeralPort(rng.Uint32(), firstEphemeral, numEphemeral, testPort)
 }
 
-func PickICMPEchoID(rng rand.RNG, testID PortTester) (uint16, tcpip.Error) {
-	offset := rng.Uint32() % math.MaxUint16
-	return pickEphemeralPort(offset, 1, math.MaxUint16, testID)
+// +checklocksexclude:pm.mu
+func (pm *PortManager) ReserveICMPEchoID(rng rand.RNG, id uint16, flags Flags, register func(uint16) tcpip.Error) (uint16, tcpip.Error) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	if id == 0 {
+		ids := pm.echoIDs
+		offset := rng.Uint32() % math.MaxUint16
+		var err tcpip.Error
+		id, err = pickEphemeralPort(offset, 1, math.MaxUint16, func(candidate uint16) (bool, tcpip.Error) {
+			if _, used := ids[candidate]; used {
+				return false, nil
+			}
+			err := register(candidate)
+			if _, busy := err.(*tcpip.ErrPortInUse); busy {
+				return false, nil
+			}
+			return err == nil, err
+		})
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		if counter, used := pm.echoIDs[id]; used && counter.SharedFlags()&flags.Bits() == 0 {
+			return 0, &tcpip.ErrPortInUse{}
+		}
+		if err := register(id); err != nil {
+			return 0, err
+		}
+	}
+
+	if pm.echoIDs == nil {
+		pm.echoIDs = make(map[uint16]FlagCounter)
+	}
+	counter := pm.echoIDs[id]
+	counter.AddRef(flags.Bits())
+	pm.echoIDs[id] = counter
+	return id, nil
+}
+
+// +checklocksexclude:pm.mu
+func (pm *PortManager) ReleaseICMPEchoID(id uint16, flags Flags) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	counter := pm.echoIDs[id]
+	counter.DropRef(flags.Bits())
+	if counter.TotalRefs() == 0 {
+		delete(pm.echoIDs, id)
+	} else {
+		pm.echoIDs[id] = counter
+	}
 }
 
 // pickEphemeralPort starts at the offset specified from the FirstEphemeral port
