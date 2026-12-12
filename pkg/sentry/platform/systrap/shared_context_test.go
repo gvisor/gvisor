@@ -420,11 +420,11 @@ func TestCreateSysmsgThreadDeadClone(t *testing.T) {
 	}
 	go func() {
 		req := (<-s.requests).(requestThread)
-		req.thread <- &thread{
+		req.result <- sysmsgStartResult{thread: &thread{
 			tgid:          1 << 30,
 			tid:           1 << 30,
 			sysmsgStackID: id,
-		}
+		}}
 	}()
 
 	if err := s.createSysmsgThread(); err == nil {
@@ -435,8 +435,8 @@ func TestCreateSysmsgThreadDeadClone(t *testing.T) {
 	}
 	s.kickSysmsgMu.Lock()
 	defer s.kickSysmsgMu.Unlock()
-	if s.numSysmsgStacksOutOfUse != 0 {
-		t.Errorf("numSysmsgStacksOutOfUse: got %d, want 0", s.numSysmsgStacksOutOfUse)
+	if len(s.strandedSysmsgStacks) != 0 {
+		t.Errorf("stranded sysmsg stacks: got %d, want 0", len(s.strandedSysmsgStacks))
 	}
 }
 
@@ -451,10 +451,11 @@ func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
 	if err := s.createSysmsgThread(); !errors.Is(err, errDeadSubprocess) {
 		t.Fatalf("createSysmsgThread got error %v, want %v", err, errDeadSubprocess)
 	}
-	req := requestThread{thread: make(chan *thread, 1)}
+	req := requestThread{result: make(chan sysmsgStartResult, 1)}
 	s.handlePtraceSyscallRequest(req)
-	if got := <-req.thread; got != nil {
-		t.Fatalf("handlePtraceSyscallRequest got %v, want nil when subprocess is dead", got)
+	got := <-req.result
+	if got.thread != nil || !errors.Is(got.err, errDeadSubprocess) {
+		t.Fatalf("handlePtraceSyscallRequest got %+v, want {thread: nil, err: %v} when subprocess is dead", got, errDeadSubprocess)
 	}
 }
 
@@ -482,51 +483,26 @@ func isFreed(mf *pgalloc.MemoryFile, fr memmap.FileRange) (freed bool) {
 	return false
 }
 
-// TestSyscallThreadDestroy verifies that `destroy` frees the stack range and
-// stack ID, unless it cannot unmap the message from the stub.
-func TestSyscallThreadDestroy(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		stubAddr  uintptr
-		wantFreed bool
-	}{
-		{name: "stub munmap fails", stubAddr: hostarch.PageSize, wantFreed: false},
-		{name: "not mapped in stub", stubAddr: 0, wantFreed: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mf, err := createMemoryFile()
-			if err != nil {
-				t.Fatalf("cannot create memory file: %v", err)
-			}
-			defer mf.Destroy()
-			fr, err := mf.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
-			if err != nil {
-				t.Fatalf("cannot allocate the message: %v", err)
-			}
-			s := &subprocess{
-				memoryFile:      mf,
-				sysmsgStackPool: pool.Pool{Start: 0, Limit: 1},
-			}
-			id, ok := s.sysmsgStackPool.Get()
-			if !ok {
-				t.Fatalf("cannot get a stack ID")
-			}
-			st := &syscallThread{
-				subproc: s,
-				// The thread does not exist, so munmap in stub fails.
-				thread:        &thread{tgid: 1 << 30, tid: 1 << 30, sysmsgStackID: id},
-				stackRange:    fr,
-				stubAddr:      tc.stubAddr,
-				seccompNotify: atomicbitops.FromInt32(-1),
-			}
-			st.destroy()
-
-			if freed := isFreed(mf, fr); freed != tc.wantFreed {
-				t.Errorf("stack range freed: got %t, want %t", freed, tc.wantFreed)
-			}
-			if _, ok := s.sysmsgStackPool.Get(); ok != tc.wantFreed {
-				t.Errorf("stack ID returned to the pool: got %t, want %t", ok, tc.wantFreed)
-			}
-		})
+func TestRetiredSubprocessDropsUnmappedLeaderRange(t *testing.T) {
+	mf, err := createMemoryFile()
+	if err != nil {
+		t.Fatalf("cannot create memory file: %v", err)
+	}
+	t.Cleanup(mf.Destroy)
+	fr, err := mf.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("cannot allocate the message: %v", err)
+	}
+	s := &subprocess{
+		requests:   make(chan any),
+		memoryFile: mf,
+		syscallThread: &syscallThread{
+			stackRange:    fr,
+			seccompNotify: atomicbitops.FromInt32(-1),
+		},
+	}
+	s.disposeRetired()
+	if !isFreed(mf, fr) {
+		t.Errorf("unmapped leader allocation %v still owns a reference after disposal", fr)
 	}
 }

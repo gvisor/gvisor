@@ -46,6 +46,9 @@ type sysmsgThread struct {
 	// stackRange is a sysmsg stack in the memory file.
 	stackRange memmap.FileRange
 
+	// sentryStackAddr is the base of the Sentry mapping of stackRange.
+	sentryStackAddr uintptr
+
 	// fpuStateToMsgOffset is the offset of a thread fpu state relative to sysmsg.
 	fpuStateToMsgOffset uint64
 }
