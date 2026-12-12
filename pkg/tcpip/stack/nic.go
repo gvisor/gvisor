@@ -545,6 +545,7 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
 		n.DeliverLinkPacket(pkt.NetworkProtocolNumber, pkt)
 	}
 
+	size := uint64(pkt.Size())
 	if err := n.qDisc.WritePacket(pkt); err != nil {
 		if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
 			n.stats.txPacketsDroppedNoBufferSpace.Increment()
@@ -552,15 +553,17 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
 		return err
 	}
 
-	n.recordPacket(&n.stats.tx, uint64(pkt.Size()))
+	if !n.IsLoopback() {
+		n.packetStatsMu.RLock()
+		n.stats.tx.recordPacket(size)
+		n.packetStatsMu.RUnlock()
+	}
 	return nil
 }
 
-func (n *nic) recordPacket(stats *multiCounterNICPacketStats, size uint64) {
-	n.packetStatsMu.RLock()
+func (stats *multiCounterNICPacketStats) recordPacket(size uint64) {
 	stats.bytes.IncrementBy(size)
 	stats.packets.Increment()
-	n.packetStatsMu.RUnlock()
 }
 
 // setSpoofing enables or disables address spoofing.
@@ -908,7 +911,14 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
 		return
 	}
 
-	n.recordPacket(&n.stats.rx, uint64(pkt.Data().Size()))
+	caps := n.NetworkLinkEndpoint.Capabilities()
+	size := uint64(pkt.Data().Size())
+	n.packetStatsMu.RLock()
+	n.stats.rx.recordPacket(size)
+	if caps&CapabilityLoopback != 0 {
+		n.stats.tx.recordPacket(size)
+	}
+	n.packetStatsMu.RUnlock()
 
 	networkEndpoint := n.getNetworkEndpoint(protocol)
 	if networkEndpoint == nil {
@@ -916,7 +926,7 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
 		return
 	}
 
-	pkt.RXChecksumValidated = n.NetworkLinkEndpoint.Capabilities()&CapabilityRXChecksumOffload != 0
+	pkt.RXChecksumValidated = caps&CapabilityRXChecksumOffload != 0
 
 	if n.deliverLinkPackets {
 		n.DeliverLinkPacket(protocol, pkt)
