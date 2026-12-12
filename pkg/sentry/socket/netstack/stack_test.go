@@ -304,46 +304,67 @@ func TestLinkStatsOnQDiscCompletion(t *testing.T) {
 	}
 }
 
-func TestLinkStatsDuringTraffic(t *testing.T) {
-	s := netstack.NewStack(stack.New(stack.Options{}), 1)
-	defer s.Stack.Destroy()
-	if err := s.Stack.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{Name: "lo"}); err != nil {
-		t.Fatalf("CreateNICWithOptions: %v", err)
-	}
+type pausedLoopback struct {
+	stack.LinkEndpoint
+	resume chan struct{}
+}
 
-	const (
-		size  = 64
-		count = 4096
-	)
-	start := make(chan struct{})
-	done := make(chan tcpip.Error, 1)
-	go func() {
-		payload := make([]byte, size)
-		<-start
+// WritePackets pauses after loopback delivery and before transmit completion.
+func (e *pausedLoopback) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	n, err := e.LinkEndpoint.WritePackets(pkts)
+	<-e.resume
+	return n, err
+}
+
+// TestLinkStatsDuringTraffic checks that loopback publishes both directions together.
+func TestLinkStatsDuringTraffic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := netstack.NewStack(stack.New(stack.Options{
+			NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		}), 1)
+		defer s.Stack.Destroy()
+		ep := &pausedLoopback{LinkEndpoint: loopback.New(), resume: make(chan struct{})}
+		if err := s.Stack.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "lo"}); err != nil {
+			t.Fatalf("CreateNICWithOptions: %v", err)
+		}
+
+		const (
+			size  = 64
+			count = 4096
+		)
+		done := make(chan tcpip.Error, 1)
+		go func() {
+			payload := make([]byte, size)
+			for range count {
+				if err := s.Stack.WriteRawPacket(1, ipv4.ProtocolNumber, buffer.MakeWithData(payload)); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+
+		synctest.Wait()
+		inFlight := *s.Interfaces()[1].Stats
+		close(ep.resume)
+		if want := (inet.LinkStats{0: 1, 1: 1, 2: size, 3: size}); inFlight != want {
+			t.Errorf("loopback counters during first write = %v, want %v", inFlight, want)
+		}
 		for range count {
-			if err := s.Stack.WriteRawPacket(1, 0, buffer.MakeWithData(payload)); err != nil {
-				done <- err
-				return
+			stats := s.Interfaces()[1].Stats
+			if stats[0] != stats[1] || stats[2] != stats[3] || stats[2] != size*stats[0] {
+				t.Errorf("inconsistent counters for %d-byte packets: RX %d bytes/%d packets, TX %d bytes/%d packets", size, stats[2], stats[0], stats[3], stats[1])
+				break
 			}
 		}
-		done <- nil
-	}()
-
-	close(start)
-	for range count {
-		stats := s.Interfaces()[1].Stats
-		if stats[2] != size*stats[0] || stats[3] != size*stats[1] {
-			t.Errorf("inconsistent counters for %d-byte packets: RX %d bytes/%d packets, TX %d bytes/%d packets", size, stats[2], stats[0], stats[3], stats[1])
-			break
+		if err := <-done; err != nil {
+			t.Fatalf("WriteRawPacket: %v", err)
 		}
-	}
-	if err := <-done; err != nil {
-		t.Fatalf("WriteRawPacket: %v", err)
-	}
-	want := inet.LinkStats{0: count, 1: count, 2: count * size, 3: count * size}
-	if got := *s.Interfaces()[1].Stats; got != want {
-		t.Errorf("loopback counters after traffic = %v, want %v", got, want)
-	}
+		want := inet.LinkStats{0: count, 1: count, 2: count * size, 3: count * size}
+		if got := *s.Interfaces()[1].Stats; got != want {
+			t.Errorf("loopback counters after traffic = %v, want %v", got, want)
+		}
+	})
 }
 
 func TestLinkStatsReportFullChannelDrops(t *testing.T) {
