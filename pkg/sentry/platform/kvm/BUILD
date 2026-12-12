@@ -204,6 +204,16 @@ go_test(
     tags = ["nogotsan"],
 )
 
+# The bluepill SIGILL fallback test uses only host signal plumbing and
+# needs no /dev/kvm, so it is kept separate from kvm_test.
+go_test(
+    name = "bluepill_arm64_test",
+    srcs = ["bluepill_arm64_test.go"],
+    embed = [":kvm"],
+    pure = True,
+    tags = ["nogotsan"],
+)
+
 go_test(
     name = "kvm_cgo_test",
     srcs = [

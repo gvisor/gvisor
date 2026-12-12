@@ -19,6 +19,7 @@ package kvm
 
 import (
 	"fmt"
+	"sync"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/ring0"
@@ -139,9 +140,22 @@ func inKernelMode() bool {
 	return currentEL() == 1
 }
 
-func init() {
-	// Install the handler.
-	if err := sighandling.ReplaceSignalHandler(bluepillSignal, addrOfSighandler(), &savedHandler); err != nil {
-		panic(fmt.Sprintf("Unable to set handler for signal %d: %v", bluepillSignal, err))
-	}
+// bluepillHandlerOnce and bluepillHandlerErr record the one-time installation
+// of the SIGILL handler that starts bluepill.
+var (
+	bluepillHandlerOnce sync.Once
+	bluepillHandlerErr  error
+)
+
+// installBluepillHandler installs the SIGILL handler that starts bluepill
+// on the first call. KVM initialization calls it so processes that never
+// enter the guest keep their SIGILL disposition. The result of the first
+// attempt is sticky.
+func installBluepillHandler() error {
+	bluepillHandlerOnce.Do(func() {
+		if err := sighandling.ReplaceSignalHandler(bluepillSignal, addrOfSighandler(), &savedHandler); err != nil {
+			bluepillHandlerErr = fmt.Errorf("unable to set handler for signal %d: %w", bluepillSignal, err)
+		}
+	})
+	return bluepillHandlerErr
 }
