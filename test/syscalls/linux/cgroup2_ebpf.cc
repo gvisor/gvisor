@@ -1535,6 +1535,11 @@ TEST_F(BpfFsTest, GetRejectsOrdinaryFileThroughReadOnlyBind) {
 }
 
 TEST_F(BpfPinTest, PinAndGetWithPathFD) {
+  if (!IsRunningOnGvisor()) {
+    const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    SKIP_IF(version.major < 6 || (version.major == 6 && version.minor < 5));
+  }
+
   const std::string sub = JoinPath(mountpoint_.path(), "sub");
   ASSERT_THAT(mkdir(sub.c_str(), 0700), SyscallSucceeds());
   const FileDescriptor dir_fd =
