@@ -30,8 +30,8 @@ func (wholeDeviceMapping) DataFD(fr memmap.FileRange) (int, error) { return 7, n
 func (wholeDeviceMapping) RequiresWholeASMapping() {}
 
 func TestNativeMappingsRestoresWholeDeviceMapping(t *testing.T) {
-	const pageSize = hostarch.PageSize
-	const addr = hostarch.Addr(4 * pageSize)
+	pageSize := uint64(hostarch.PageSize)
+	addr := hostarch.Addr(4 * pageSize)
 	whole := memmap.FileRange{End: 3 * pageSize}
 	var m NativeMappings
 	maps := 0
