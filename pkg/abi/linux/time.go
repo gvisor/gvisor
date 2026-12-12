@@ -132,7 +132,8 @@ func (ts Timespec) ToNsec() int64 {
 
 // ToNsecCapped returns the safe nanosecond representation.
 func (ts Timespec) ToNsecCapped() int64 {
-	if ts.Sec > maxSecInDuration {
+	// At maxSecInDuration seconds, adding the nanoseconds can overflow.
+	if ts.Sec >= maxSecInDuration {
 		return math.MaxInt64
 	}
 	return ts.ToNsec()
@@ -174,7 +175,8 @@ type Timeval struct {
 
 // ToNsecCapped returns the safe nanosecond representation.
 func (tv Timeval) ToNsecCapped() int64 {
-	if tv.Sec > maxSecInDuration {
+	// At maxSecInDuration seconds, adding the microseconds can overflow.
+	if tv.Sec >= maxSecInDuration {
 		return math.MaxInt64
 	}
 	return int64(tv.Sec)*1e9 + int64(tv.Usec)*1e3
@@ -190,9 +192,15 @@ func (tv Timeval) ToTime() time.Time {
 	return time.Unix(tv.Sec, tv.Usec*1e3)
 }
 
+// Valid returns whether the timeval contains valid values.
+func (tv Timeval) Valid() bool {
+	return !(tv.Sec < 0 || tv.Usec < 0 || tv.Usec >= int64(time.Second/time.Microsecond))
+}
+
 // NsecToTimeval translates nanosecond to Timeval.
 func NsecToTimeval(nsec int64) (tv Timeval) {
-	nsec += 999 // round up to microsecond
+	// Round up to microsecond, but not above math.MaxInt64.
+	nsec = min(nsec, math.MaxInt64-999) + 999
 	tv.Sec = nsec / 1e9
 	tv.Usec = nsec % 1e9 / 1e3
 	return
@@ -229,6 +237,11 @@ type ItimerVal struct {
 	_        structs.HostLayout
 	Interval Timeval
 	Value    Timeval
+}
+
+// Valid returns whether the itimerval contains valid values.
+func (itv ItimerVal) Valid() bool {
+	return itv.Interval.Valid() && itv.Value.Valid()
 }
 
 // ClockT represents type clock_t.

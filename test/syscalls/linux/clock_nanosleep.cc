@@ -121,6 +121,28 @@ TEST_P(WallClockNanosleepTest, InterruptedNanosleep) {
   EXPECT_GE(after - before + remaining, kSleepDuration);
 }
 
+// On Linux, a time of 9223372036 seconds or more becomes the largest time,
+// 2^63 - 1 nanoseconds. Thus the sleep lasts until a signal interrupts it.
+TEST_P(WallClockNanosleepTest, LargestTimeSleepsUntilInterrupted) {
+  // Install no-op signal handler for SIGALRM.
+  struct sigaction sa = {};
+  sigfillset(&sa.sa_mask);
+  sa.sa_handler = +[](int signo) {};
+  const auto cleanup_sa =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGALRM, sa));
+
+  // Set an alarm to go off while sleeping.
+  struct itimerval timer = {};
+  timer.it_value.tv_sec = 1;
+  timer.it_interval.tv_sec = 1;
+  const auto cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedItimer(ITIMER_REAL, timer));
+
+  const struct timespec duration = {9223372036, 999999999};
+  EXPECT_THAT(sys_clock_nanosleep(GetParam(), 0, &duration, nullptr),
+              SyscallFailsWithErrno(EINTR));
+}
+
 // Remaining time is *not* updated if nanosleep completes uninterrupted.
 TEST_P(WallClockNanosleepTest, UninterruptedNanosleep) {
   constexpr absl::Duration kSleepDuration = absl::Milliseconds(10);
