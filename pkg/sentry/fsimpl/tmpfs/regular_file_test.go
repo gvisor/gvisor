@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/lock"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
@@ -265,6 +266,64 @@ func TestLocks(t *testing.T) {
 	}
 	if err := fd.Impl().UnlockPOSIX(ctx, uid1, lock.LockRange{Start: 0, End: 1}); err != nil {
 		t.Fatalf("fd.Impl().UnlockPOSIX failed: err = %v", err)
+	}
+}
+
+func TestPReadChargesOnlyCopiedSysVPages(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	policy := mm.NewVMPolicy()
+	policy.OvercommitMemory.Store(1)
+	policy.OvercommitRatio.Store(0)
+	ctx.RegisterValue(auth.CtxThreadGroupID, int32(1))
+	ctx.RegisterValue(shm.CtxDeviceID, uint32(1))
+	ctx.RegisterValue(shm.CtxCommitPolicy, policy)
+	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+	t.Cleanup(func() { r.Release(ctx) })
+	m := newTestMemoryManager(t, ctx, policy)
+	page := uint64(hostarch.PageSize)
+	s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, 2*page, 0600|linux.SHM_NORESERVE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DecRef(ctx)
+	opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := m.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := usermem.IOSequence{
+		IO:    m,
+		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(2*page)}),
+	}
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(ctx)
+
+	policy.OvercommitMemory.Store(2)
+	if n, err := fd.PRead(ctx, dst, 0, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Errorf("empty file at zero commit limit: got %d, %v, want 0, EOF", n, err)
+	}
+	policy.OvercommitMemory.Store(1)
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte{1, 2}), 0, vfs.WriteOptions{}); n != 2 || err != nil {
+		t.Fatalf("PWrite: got %d, %v, want 2, nil", n, err)
+	}
+	if n, err := fd.PRead(ctx, dst, 2, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Fatalf("read at EOF: got %d, %v, want 0, EOF", n, err)
+	}
+	if got := policy.CommittedBytes(); got != 0 {
+		t.Fatalf("read at EOF charged %d bytes", got)
+	}
+	if n, err := fd.PRead(ctx, dst, 1, vfs.ReadOptions{}); n != 1 || err != nil {
+		t.Fatalf("short read: got %d, %v, want 1, nil", n, err)
+	}
+	if got := policy.CommittedBytes(); got != page {
+		t.Errorf("short read charged %d bytes, want %d", got, page)
 	}
 }
 

@@ -658,12 +658,19 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		return 0, nil
 	}
 	f := fd.inode().impl.(*regularFile)
+	defer f.inode.touchAtime(fd.vfsfd.Mount())
+	size := f.size.Load()
+	if uint64(offset) >= size {
+		return 0, io.EOF
+	}
+	if remaining := size - uint64(offset); remaining < uint64(dst.NumBytes()) {
+		dst = dst.TakeFirst64(int64(remaining))
+	}
 	// memCgID can be 0 here because regularFileReadWriter.ReadToBlocks() never
 	// allocates from pgalloc.
 	rw := getRegularFileReadWriter(f, offset, 0)
 	n, err := dst.CopyOutFrom(ctx, rw)
 	putRegularFileReadWriter(rw)
-	fd.inode().touchAtime(fd.vfsfd.Mount())
 	return n, err
 }
 
