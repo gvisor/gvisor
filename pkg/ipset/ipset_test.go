@@ -1125,6 +1125,48 @@ func TestListSetGivesTheSkbInfoOfTheMatchingMember(t *testing.T) {
 	}
 }
 
+func TestDuplicateAddDoesNotRestartHashRange(t *testing.T) {
+	now := time.Second
+	var atBoundary func()
+	calls := 0
+	r := NewRegistry(DefaultMaxSets, func() time.Duration {
+		if atBoundary != nil {
+			calls++
+			if calls == 2 {
+				atBoundary()
+			}
+		}
+		return now
+	})
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given = GivenTimeout
+	})
+	seed := hostElem("198.51.100.1")
+	if got := uadt(r, "s", AdtAdd, seed, 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	atBoundary = func() {
+		now += time.Second
+		if got := uadt(r, "s", AdtAdd, seed, 0); got != -ErrExist {
+			t.Fatalf("duplicate add = %d, want -ErrExist", got)
+		}
+	}
+	network := netElem("192.0.0.0", 17)
+	network.Has |= HasTimeout
+	network.Timeout = 2
+	if got := uadt(r, "s", AdtAdd, network, 0); got != 0 {
+		t.Fatalf("range add = %d", got)
+	}
+	atBoundary = nil
+	now += time.Second
+	if got := uadt(r, "s", AdtTest, hostElem("192.0.0.1"), 0); got != 0 {
+		t.Errorf("duplicate add refreshed the first chunk: test = %d, want 0", got)
+	}
+	if got := uadt(r, "s", AdtTest, hostElem("192.0.127.255"), 0); got != 1 {
+		t.Errorf("last host after duplicate add: test = %d, want 1", got)
+	}
+}
+
 func TestFailedHashRangeDoesNotPublishAPrefix(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
