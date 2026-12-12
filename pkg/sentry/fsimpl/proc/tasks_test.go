@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/devices/memdev"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
@@ -386,6 +387,32 @@ func TestNumericLogSysctlPosition(t *testing.T) {
 				t.Errorf("pread at 1 = %d, %v, want EOF", n, err)
 			}
 		})
+	}
+}
+
+func TestLogSysctlLargeWrites(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openLogSysctl(t, s, "printk")
+	defer fd.DecRef(s.Ctx)
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	page := int(hostarch.PageSize)
+	data := bytes.Repeat([]byte{' '}, page+1)
+	copy(data, "5\n")
+	if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence(data[:page]), 0, vfs.WriteOptions{}); err != nil || n != int64(page) || log.PrintkLevels()[0] != 5 {
+		t.Fatalf("page write = %d, %v, levels = %v, want %d bytes and level 5", n, err, log.PrintkLevels(), page)
+	}
+	copy(data, "6\n")
+	data[page-1] = 'x'
+	if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence(data), 0, vfs.WriteOptions{}); err != nil || n != int64(len(data)) || log.PrintkLevels()[0] != 6 {
+		t.Fatalf("write beyond parse window = %d, %v, levels = %v, want %d bytes and level 6", n, err, log.PrintkLevels(), len(data))
+	}
+	copy(data, "3\n")
+	faulting := usermem.BytesIOSequence(data)
+	faulting.IO = &usermem.BytesIO{Bytes: data[:page]}
+	n, err := fd.PWrite(s.Ctx, faulting, 0, vfs.WriteOptions{})
+	if n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) || log.PrintkLevels()[0] != 6 {
+		t.Errorf("fault beyond parse window = %d, %v, levels = %v, want EFAULT and level 6", n, err, log.PrintkLevels())
 	}
 }
 
