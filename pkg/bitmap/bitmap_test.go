@@ -125,6 +125,39 @@ func TestRemove(t *testing.T) {
 
 }
 
+func TestContains(t *testing.T) {
+	bitmap := New(uint32(128))
+	for _, i := range []uint32{0, 63, 64, 127} {
+		bitmap.Add(i)
+	}
+	for _, tt := range []struct {
+		i    uint32
+		want bool
+	}{
+		{0, true},
+		{1, false},
+		{62, false},
+		{63, true},
+		{64, true},
+		{65, false},
+		{127, true},
+		{128, false},            // Just past the last block.
+		{math.MaxUint32, false}, // Far past the last block.
+	} {
+		if got := bitmap.Contains(tt.i); got != tt.want {
+			t.Errorf("Contains(%d): got %v, wanted %v", tt.i, got, tt.want)
+		}
+	}
+
+	bitmap.Remove(63)
+	if bitmap.Contains(63) {
+		t.Errorf("Contains(63) after Remove(63): got true, wanted false")
+	}
+	if !bitmap.Contains(0) || !bitmap.Contains(64) {
+		t.Errorf("Contains(0), Contains(64) after Remove(63): got false, wanted true")
+	}
+}
+
 // Verify flip bits within one bitBlock, one bit and bits cross multi bitBlocks.
 func TestFlipRange(t *testing.T) {
 	tests := []struct {

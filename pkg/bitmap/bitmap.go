@@ -158,6 +158,12 @@ func (b *Bitmap) Remove(i uint32) {
 	}
 }
 
+// Contains returns true if i is in the Bitmap.
+func (b *Bitmap) Contains(i uint32) bool {
+	blockNum, mask := i/64, uint64(1)<<(i%64)
+	return int(blockNum) < len(b.bitBlock) && b.bitBlock[blockNum]&mask != 0
+}
+
 // Clone the Bitmap.
 func (b *Bitmap) Clone() Bitmap {
 	bitmap := Bitmap{b.numOnes, make([]uint64, len(b.bitBlock))}
