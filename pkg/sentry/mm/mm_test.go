@@ -229,6 +229,7 @@ func TestUnchangedAttributesAtMapLimit(t *testing.T) {
 
 func mapThreePages(tb testing.TB) (*MemoryManager, hostarch.Addr) {
 	ctx := contexttest.Context(tb)
+	tb.Cleanup(func() { pgalloc.MemoryFileFromContext(ctx).Destroy() })
 	mm := testMemoryManager(ctx, tb)
 	tb.Cleanup(func() { mm.DecUsers(ctx) })
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
