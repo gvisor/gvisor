@@ -67,6 +67,26 @@ func TestClockResolution(t *testing.T) {
 	}
 }
 
+func TestOtherHostDropsAtIPIngress(t *testing.T) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
+	defer s.Destroy()
+	ep := channel.New(1, 1500, "")
+	if err := s.CreateNIC(1, ep); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	for i, proto := range []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber} {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 64))})
+		pkt.PktType = tcpip.PacketOtherHost
+		ep.InjectInbound(proto, pkt)
+		pkt.DecRef()
+		info := s.NICInfo()[1]
+		want := uint64(i + 1)
+		if info.RxOtherHostDropped != want || info.RxDropped != 0 || info.RxPackets != want {
+			t.Errorf("after protocol %#x: RX other-host drops/ordinary drops/packets = %d/%d/%d, want %d/0/%d", proto, info.RxOtherHostDropped, info.RxDropped, info.RxPackets, want, want)
+		}
+	}
+}
+
 type singlePacketQDisc struct {
 	queued *stack.PacketBuffer
 }

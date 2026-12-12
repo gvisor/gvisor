@@ -1397,6 +1397,9 @@ type NICInfo struct {
 	TxPackets, TxBytes   uint64
 	RxDropped, TxDropped uint64
 
+	// RxOtherHostDropped counts IP frames rejected for another host's link address.
+	RxOtherHostDropped uint64
+
 	// NetworkStats holds the stats of each NetworkEndpoint bound to the NIC.
 	NetworkStats map[tcpip.NetworkProtocolNumber]NetworkEndpointStats
 
@@ -1485,6 +1488,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	info.TxBytes = info.Stats.Tx.Bytes.Value()
 	info.RxDropped = info.Stats.DisabledRx.Packets.Value() + nic.stats.rxUnclaimed.Value()
 	info.TxDropped = nic.stats.txDropped.Value()
+	info.RxOtherHostDropped = nic.stats.rxOtherHostDropped.Value()
 	nic.stats.packetStatsMu.Unlock()
 	info.RxDropped += nic.driverRxDropped()
 
