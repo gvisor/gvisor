@@ -1453,7 +1453,7 @@ func (f *MemoryFile) decRefLocked(fr memmap.FileRange) {
 				panic(fmt.Sprintf("DecRef(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
 			}
 			uf.refs--
-			if uf.refs != 0 && f.swap.pages != 0 && f.asyncPageLoad.Load() == nil {
+			if uf.refs != 0 && f.swap.pages != 0 {
 				f.discardSwapCacheLocked(ufseg.Range(), uf.refs)
 			}
 			if uf.refs == 0 {
@@ -1477,7 +1477,7 @@ func (f *MemoryFile) decRefLocked(fr memmap.FileRange) {
 				})
 				// Cancel any pending async load on waste pages.
 				if apl := f.asyncPageLoad.Load(); apl != nil {
-					apl.cancelWasteLoad(wasteFR)
+					apl.cancelUnusedLoad(wasteFR)
 				}
 			}
 			return true

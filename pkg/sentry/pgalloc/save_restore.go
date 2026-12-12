@@ -1888,7 +1888,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 	var wakeups []*aplWaiter
 	var decRefs []aplFileRange
 
-	// DecRef can enter cancelWasteLoad and take mu. Drop these references
+	// DecRef can enter cancelUnusedLoad and take mu. Drop these references
 	// only after releasing both loader locks.
 	collectRefs := func(op *aplOp) {
 		if op.tempRef {
@@ -2228,9 +2228,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 }
 
 // Preconditions:
-// - All pages in fr must be becoming waste pages.
+// - No resident references to pages in fr may remain.
 // - fr must be page-aligned.
-func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
+func (amfl *asyncMemoryFileLoad) cancelUnusedLoad(fr memmap.FileRange) {
 	// Lockless fast path:
 	if fr.End <= amfl.minUnloaded.Load() {
 		return
@@ -2243,12 +2243,12 @@ func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
 		if ul.started {
 			// This shouldn't be possible since page references are held while
 			// reading (see MemoryFile.asyncPageLoadMain()).
-			panic(fmt.Sprintf("pages %v becoming waste during inflight read from async loading", ulseg.Range()))
+			panic(fmt.Sprintf("pages %v released during inflight read from async loading", ulseg.Range()))
 		}
 		if n := len(ul.waiters); n != 0 {
 			// This shouldn't be possible since the waiters should hold page
 			// references.
-			panic(fmt.Sprintf("pages %v becoming waste with %d async load waiters", ulseg.Range(), n))
+			panic(fmt.Sprintf("pages %v released with %d async load waiters", ulseg.Range(), n))
 		}
 	})
 }
