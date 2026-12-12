@@ -42,6 +42,7 @@ package nftables
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -845,7 +846,7 @@ const (
 var opTypeStrings = []string{
 	OpTypeImmediate:  "immediate",
 	OpTypeComparison: "cmp",
-	OpTypeRanged:     "ranged",
+	OpTypeRanged:     "range",
 	OpTypePayload:    "payload",
 	OpTypeBitwise:    "bitwise",
 	OpTypeCounter:    "counter",
@@ -1148,6 +1149,33 @@ func parseDataAttrs(dataAttrs map[uint16]nlmsg.BytesView) ([]byte, *syserr.Annot
 	return nlmsg.AttrsView(vBytes), nil
 }
 
+// validateDataValue checks that a value slice is not empty and fits maxLen.
+func validateDataValue(val []byte, maxLen int) *syserr.AnnotatedError {
+	if len(val) == 0 {
+		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "data value cannot be empty")
+	}
+	if len(val) > maxLen {
+		return syserr.NewAnnotatedError(syserr.ErrOverflow, fmt.Sprintf("data size %d exceeds limit %d", len(val), maxLen))
+	}
+	return nil
+}
+
+// parseDataValue parses and validates a nested NFTA_DATA_VALUE attribute.
+func parseDataValue(raw nlmsg.BytesView, maxLen int) ([]byte, *syserr.AnnotatedError) {
+	dataAttrs, ok := NfParse(nlmsg.AttrsView(raw))
+	if !ok {
+		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "failed to parse data attribute")
+	}
+	val, err := parseDataAttrs(dataAttrs)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateDataValue(val, maxLen); err != nil {
+		return nil, err
+	}
+	return val, nil
+}
+
 // validateDataRegister ensures that the data register and it's access is valid.
 func validateDataRegister(regStartIdx int, dataSizeBytes int) *syserr.AnnotatedError {
 	if dataSizeBytes == 0 {
@@ -1187,6 +1215,20 @@ func dumpVerdictDataAttr(verdict Verdict) ([]byte, *syserr.AnnotatedError) {
 	m := &nlmsg.Message{}
 	m.PutNestedAttr(linux.NFTA_DATA_VERDICT, nestedAttr)
 	return m.Buffer(), nil
+}
+
+// parseRegisterLoad validates a uint32 source register and access length.
+func parseRegisterLoad(reg uint32, dataLenBytes int) (int, *syserr.AnnotatedError) {
+	if reg > math.MaxUint8 {
+		return -1, syserr.NewAnnotatedError(syserr.ErrRange, fmt.Sprintf("unsupported register number: %d", reg))
+	}
+	if isVerdictRegister(uint8(reg)) {
+		return -1, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "verdict register cannot be used as source register")
+	}
+	if dataLenBytes == 0 {
+		return -1, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "data size cannot be zero")
+	}
+	return regNumToIdx(uint8(reg), dataLenBytes)
 }
 
 // regNumToIdx converts a register number to an index for the registerSet.data.

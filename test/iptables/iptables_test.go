@@ -79,14 +79,6 @@ func skipIfNFTMode(test TestCase, ipv6 bool) (reason string, skip bool) {
 		return "REDIRECT target is not supported in nftables compat yet", true
 
 	case
-		// Range Operation tests
-		"FilterInputDropTCPSrcPort",
-		"FilterInputDropTCPDestPort",
-		"FilterOutputDropTCPDestPort":
-
-		return "Range Operation not supported in nftables yet", true
-
-	case
 		// Multiport Match tests
 		"FilterInputDropAllSrcPorts",
 		"FilterInputDropAllExceptOneDstPort",

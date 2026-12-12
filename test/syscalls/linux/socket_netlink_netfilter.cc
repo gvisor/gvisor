@@ -5047,6 +5047,285 @@ INSTANTIATE_TEST_SUITE_P(CmpRuleTest, AddRuleWithExprTest,
                            return info.param.test_name;
                          });
 
+std::vector<RuleWithExprTestParams> GetRangeRuleTestParams() {
+  return {
+      RuleWithExprTestParams{
+          .test_name = "Valid",
+          .expr_name = "range",
+          .expr_attrs =
+              []() {
+                std::vector<char> from_data =
+                    NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 1).Build();
+                std::vector<char> to_data =
+                    NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+                return NlNestedAttr()
+                    .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                    .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                    .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                             from_data.size())
+                    .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(),
+                             to_data.size());
+              }(),
+          .regs_to_init = {NFT_REG_1}},
+      RuleWithExprTestParams{
+          .test_name = "InvalidRangeOp",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> from_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 1).Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                .U32Attr(NFTA_RANGE_OP, 100)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = EINVAL,
+          .regs_to_init = {NFT_REG_1}},
+      RuleWithExprTestParams{
+          .test_name = "ValidNeq",
+          .expr_name = "range",
+          .expr_attrs =
+              []() {
+                std::vector<char> from_data =
+                    NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 1).Build();
+                std::vector<char> to_data =
+                    NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+                return NlNestedAttr()
+                    .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                    .U32Attr(NFTA_RANGE_OP, NFT_RANGE_NEQ)
+                    .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                             from_data.size())
+                    .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(),
+                             to_data.size());
+              }(),
+          .regs_to_init = {NFT_REG_1}},
+      RuleWithExprTestParams{
+          .test_name = "ValidReg32_15_2Byte",
+          .expr_name = "range",
+          .expr_attrs =
+              []() {
+                std::vector<char> from_data =
+                    NlNestedAttr().U16Attr(NFTA_DATA_VALUE, 1000).Build();
+                std::vector<char> to_data =
+                    NlNestedAttr().U16Attr(NFTA_DATA_VALUE, 2000).Build();
+                return NlNestedAttr()
+                    .U32Attr(NFTA_RANGE_SREG, NFT_REG32_15)
+                    .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                    .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                             from_data.size())
+                    .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(),
+                             to_data.size());
+              }(),
+          .regs_to_init = {NFT_REG32_15}},
+      RuleWithExprTestParams{
+          .test_name = "InvalidSregTruncated",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> from_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 1).Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, 257)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = ERANGE},
+      RuleWithExprTestParams{
+          .test_name = "ZeroLengthBounds",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> empty_data =
+                NlNestedAttr().RawAttr(NFTA_DATA_VALUE, "", 0).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, empty_data.data(),
+                         empty_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, empty_data.data(),
+                         empty_data.size());
+          }(),
+          .expected_error_no = EINVAL},
+      RuleWithExprTestParams{
+          .test_name = "OversizedBounds",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> big(20, 1);
+            std::vector<char> big_data =
+                NlNestedAttr()
+                    .RawAttr(NFTA_DATA_VALUE, big.data(), big.size())
+                    .Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, big_data.data(), big_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, big_data.data(), big_data.size());
+          }(),
+          .expected_error_no = EOVERFLOW},
+      RuleWithExprTestParams{
+          .test_name = "MissingFromData",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = EINVAL},
+      RuleWithExprTestParams{
+          .test_name = "MismatchedBoundLengths",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> from_data =
+                NlNestedAttr().U16Attr(NFTA_DATA_VALUE, 1).Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = EINVAL},
+      RuleWithExprTestParams{
+          .test_name = "OpAboveU8Max",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> from_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 1).Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                .U32Attr(NFTA_RANGE_OP, 256)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = ERANGE,
+          .regs_to_init = {NFT_REG_1}},
+      RuleWithExprTestParams{
+          .test_name = "VerdictSreg",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> from_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 1).Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_VERDICT)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = EINVAL},
+      RuleWithExprTestParams{
+          .test_name = "SregOverflow",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> from_data =
+                NlNestedAttr().U64Attr(NFTA_DATA_VALUE, 1).Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U64Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG32_15)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = ERANGE,
+          .regs_to_init = {NFT_REG32_15}},
+      RuleWithExprTestParams{
+          .test_name = "OversizedAndMismatchedBounds",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> big(20, 1);
+            std::vector<char> from_data =
+                NlNestedAttr()
+                    .RawAttr(NFTA_DATA_VALUE, big.data(), big.size())
+                    .Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = EOVERFLOW},
+      RuleWithExprTestParams{
+          .test_name = "InvalidSregOutOfRange",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> from_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 1).Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG32_15 + 1)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = ERANGE},
+      RuleWithExprTestParams{
+          .test_name = "InvalidSregGap",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> from_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 1).Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_4 + 1)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = ERANGE},
+      RuleWithExprTestParams{
+          .test_name = "VerdictDataRejected",
+          .expr_name = "range",
+          .expr_attrs = []() -> NlNestedAttr {
+            std::vector<char> verdict =
+                NlNestedAttr().U32Attr(NFTA_VERDICT_CODE, NF_ACCEPT).Build();
+            std::vector<char> from_data =
+                NlNestedAttr()
+                    .RawAttr(NFTA_DATA_VERDICT, verdict.data(), verdict.size())
+                    .Build();
+            std::vector<char> to_data =
+                NlNestedAttr().U32Attr(NFTA_DATA_VALUE, 5).Build();
+            return NlNestedAttr()
+                .U32Attr(NFTA_RANGE_SREG, NFT_REG_1)
+                .U32Attr(NFTA_RANGE_OP, NFT_RANGE_EQ)
+                .RawAttr(NFTA_RANGE_FROM_DATA, from_data.data(),
+                         from_data.size())
+                .RawAttr(NFTA_RANGE_TO_DATA, to_data.data(), to_data.size());
+          }(),
+          .expected_error_no = EINVAL},
+  };
+}
+
+INSTANTIATE_TEST_SUITE_P(RangeRuleTest, AddRuleWithExprTest,
+                         /*param_generator=*/ValuesIn(GetRangeRuleTestParams()),
+                         /*param_name_generator=*/
+                         [](const TestParamInfo<RuleWithExprTestParams>& info) {
+                           return info.param.test_name;
+                         });
+
 std::vector<RuleWithExprTestParams> GetCounterRuleTestParams() {
   return {
       RuleWithExprTestParams{.test_name = "ValidWithDefaultValues",
