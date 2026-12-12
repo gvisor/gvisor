@@ -72,6 +72,32 @@ func TestGetFamilyWithoutRequestFlag(t *testing.T) {
 	if err := p.Receive(ctx, s, req); err != nil {
 		t.Fatalf("GETFAMILY with NLM_F_ACK: %v", err)
 	}
+	checkSuccessAck(t, s, req)
+}
+
+func TestGetFamilyReplyBeforeAck(t *testing.T) {
+	ctx := context.Background()
+	p := &genetlink.Protocol{}
+	s := netlink.NewTestSocket(t, p)
+	req := getFamilyRequest("nlctrl", linux.NLM_F_REQUEST|linux.NLM_F_ACK)
+	if err := p.Receive(ctx, s, req); err != nil {
+		t.Fatalf("GETFAMILY with NLM_F_ACK: %v", err)
+	}
+	var buf [512]byte
+	n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+	if err != nil {
+		t.Fatalf("read family reply: %v", err)
+	}
+	msg, rest, ok := nlmsg.ParseMessage(buf[:n])
+	hdr, _ := nlmsg.PeekHeader(req)
+	if !ok || len(rest) != 0 || msg.Header().Type != genetlink.ControllerID || msg.Header().Seq != hdr.Seq {
+		t.Fatalf("first datagram = %x, want only the family reply", buf[:n])
+	}
+	checkSuccessAck(t, s, req)
+}
+
+func checkSuccessAck(t *testing.T, s *netlink.Socket, req []byte) {
+	t.Helper()
 	msg := readSingleReply(t, s)
 	if got := msg.Header().Flags; got != nlmFCapped {
 		t.Errorf("success ACK flags = %#x, want NLM_F_CAPPED", got)
