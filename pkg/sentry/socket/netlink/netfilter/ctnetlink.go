@@ -31,28 +31,38 @@ import (
 )
 
 const (
-	ipctnlMsgCtNew        = 0
-	ipctnlMsgCtGet        = 1
-	ipctnlMsgCtDelete     = 2
-	ipctnlMsgCtGetCtrZero = 3
-	ipctnlMsgExpGet       = 1
+	ipctnlMsgCtNew            = 0
+	ipctnlMsgCtGet            = 1
+	ipctnlMsgCtDelete         = 2
+	ipctnlMsgCtGetCtrZero     = 3
+	ipctnlMsgCtGetStatsCPU    = 4
+	ipctnlMsgCtGetStats       = 5
+	ipctnlMsgCtGetDying       = 6
+	ipctnlMsgCtGetUnconfirmed = 7
+	ipctnlMsgExpGet           = 1
 
 	ctnetlinkNewMsgType = linux.NFNL_SUBSYS_CTNETLINK<<8 | ipctnlMsgCtNew
+	nlmFDumpFiltered    = 0x20
 )
 
 const (
-	ctaTupleOrig     = 1
-	ctaTupleReply    = 2
-	ctaStatus        = 3
-	ctaProtoInfo     = 4
-	ctaTimeout       = 7
-	ctaMark          = 8
-	ctaCountersOrig  = 9
-	ctaCountersReply = 10
-	ctaUse           = 11
-	ctaID            = 12
-	ctaMarkMask      = 21
-	ctaFilter        = 25
+	ctaTupleOrig      = 1
+	ctaTupleReply     = 2
+	ctaStatus         = 3
+	ctaProtoInfo      = 4
+	ctaNATSrc         = 6
+	ctaTimeout        = 7
+	ctaMark           = 8
+	ctaCountersOrig   = 9
+	ctaCountersReply  = 10
+	ctaUse            = 11
+	ctaID             = 12
+	ctaNATDst         = 13
+	ctaZone           = 18
+	ctaMarkMask       = 21
+	ctaFilter         = 25
+	ctaStatusMask     = 26
+	ctaTimestampEvent = 27
 
 	ctaFilterOrigFlags  = 1
 	ctaFilterReplyFlags = 2
@@ -106,12 +116,12 @@ func processExpect(msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	if hdr.Flags&linux.NLM_F_REQUEST == 0 {
 		return nil
 	}
-	if hdr.NetFilterMsgType() != ipctnlMsgExpGet || hdr.Flags&linux.NLM_F_DUMP != linux.NLM_F_DUMP {
-		return syserr.ErrInvalidArgument
-	}
 	var gen linux.NetFilterGenMsg
 	attrs, ok := msg.GetData(&gen)
-	if !ok || gen.Version != linux.NFNETLINK_V0 || len(attrs) != 0 {
+	if !ok {
+		return nil
+	}
+	if hdr.NetFilterMsgType() != ipctnlMsgExpGet || hdr.Flags&linux.NLM_F_DUMP == 0 || len(attrs) != 0 {
 		return syserr.ErrInvalidArgument
 	}
 	ms.Multi = true
@@ -125,51 +135,66 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 	}
 	var gen linux.NetFilterGenMsg
 	view, ok := msg.GetData(&gen)
-	cmd := uint8(hdr.NetFilterMsgType())
-	if !ok || (cmd != ipctnlMsgCtDelete && gen.Version != linux.NFNETLINK_V0) {
+	if !ok {
+		return nil
+	}
+	cmd := hdr.NetFilterMsgType()
+	switch cmd {
+	case ipctnlMsgCtNew, ipctnlMsgCtGet, ipctnlMsgCtGetCtrZero, ipctnlMsgCtDelete:
+	case ipctnlMsgCtGetStatsCPU, ipctnlMsgCtGetStats, ipctnlMsgCtGetDying, ipctnlMsgCtGetUnconfirmed:
+		return syserr.ErrNotSupported
+	default:
 		return syserr.ErrInvalidArgument
 	}
-	attrs, err := parseConntrackAttrs(cmd, view)
+	attrs, err := parseConntrackAttrs(view)
 	if err != nil {
 		return err
 	}
 	table := st.IPTables().ConnTrack()
-	if cmd == ipctnlMsgCtDelete {
-		return attrs.deleteConntrack(table, gen)
-	}
-	filter, err := attrs.parseFilter(cmd, gen)
-	if err != nil {
-		return err
-	}
-	if (cmd == ipctnlMsgCtGet || cmd == ipctnlMsgCtGetCtrZero) && hdr.Flags&linux.NLM_F_DUMP == linux.NLM_F_DUMP {
+	dump := (cmd == ipctnlMsgCtGet || cmd == ipctnlMsgCtGetCtrZero) && hdr.Flags&linux.NLM_F_DUMP != 0
+	flush := cmd == ipctnlMsgCtDelete && (attrs.filter != nil || (attrs.tuples[ctaTupleOrig] == nil && attrs.tuples[ctaTupleReply] == nil))
+	if dump || flush {
+		if flush && attrs.filter == nil && gen.Version == linux.NFNETLINK_V0 {
+			gen.Family = linux.AF_UNSPEC
+		}
+		filter, err := attrs.parseFilter(gen.Family)
+		if err != nil {
+			return err
+		}
+		if flush {
+			filter.flushTable(table.Scanner())
+			return nil
+		}
 		d := &conntrackDump{scan: table.Scanner(), filter: filter, zero: cmd == ipctnlMsgCtGetCtrZero}
 		return s.StartDump(ctx, ms, d)
 	}
+	e, err := attrs.lookup(table, gen.Family, hdr)
+	if err != nil {
+		return err
+	}
 	switch cmd {
+	case ipctnlMsgCtDelete:
+		if (attrs.id != nil && binary.BigEndian.Uint32(attrs.id) != e.ID) || !e.Delete() {
+			return syserr.ErrNoFileOrDir
+		}
+		return nil
 	case ipctnlMsgCtNew:
-		if !filter.hasMark || hdr.Flags&(linux.NLM_F_CREATE|linux.NLM_F_EXCL) != 0 {
+		if hdr.Flags&linux.NLM_F_EXCL != 0 {
+			return syserr.ErrExists
+		}
+		if attrs.hasNAT || attrs.hasProtoInfo || attrs.timeout != nil || attrs.status != nil {
 			return syserr.ErrNotSupported
 		}
-		filter.hasMark = false
-	case ipctnlMsgCtGet, ipctnlMsgCtGetCtrZero:
-	default:
-		return syserr.ErrNotSupported
-	}
-	tuple, ok := filter.fullTuple()
-	if !ok {
-		return syserr.ErrInvalidArgument
-	}
-	e, ok := table.Lookup(tuple)
-	if !ok || !filter.matches(e) {
-		return syserr.ErrNoFileOrDir
-	}
-	if cmd == ipctnlMsgCtNew {
-		if !e.SetMark(filter.mark, filter.markMask) {
+		if attrs.mark != nil && !e.SetMark(binary.BigEndian.Uint32(attrs.mark), attrs.markMask()) {
 			return syserr.ErrNoFileOrDir
 		}
 		return nil
 	}
-	m := ms.AddMessage(linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType})
+	reply := linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType}
+	if ms.PortID != 0 {
+		reply.Flags = linux.NLM_F_MULTI
+	}
+	m := ms.AddMessage(reply)
 	putConntrackEntry(m, e)
 	if cmd == ipctnlMsgCtGetCtrZero {
 		e.Counters = e.TakeCounters()
@@ -178,36 +203,47 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 	return nil
 }
 
-func (a *conntrackAttrs) deleteConntrack(table *stack.ConnTrack, gen linux.NetFilterGenMsg) *syserr.Error {
-	if a.filtered || (a.tuples[ctaTupleOrig] == nil && a.tuples[ctaTupleReply] == nil) {
-		filter, err := a.parseFilter(ipctnlMsgCtDelete, gen)
-		if err != nil {
-			return err
+func (a *conntrackAttrs) lookup(table *stack.ConnTrack, family uint8, hdr linux.NetlinkMessageHeader) (stack.ConntrackEntry, *syserr.Error) {
+	update := hdr.NetFilterMsgType() == ipctnlMsgCtNew
+	zone := a.zone
+	sel := conntrackTupleSelector{zone: &zone, flags: ctFilterAll, family: family}
+	var keys [ctaTupleReply + 1]conntrackTupleFilter
+	var zoneDirection int
+	preferred := ctaTupleOrig
+	if a.tuples[ctaTupleOrig] == nil {
+		preferred = ctaTupleReply
+	}
+	for _, typ := range [...]int{ctaTupleOrig, ctaTupleReply} {
+		if a.tuples[typ] == nil || (!update && typ != preferred) {
+			continue
 		}
-		filter.flushTable(table.Scanner())
-		return nil
+		key, err := parseConntrackTuple(a.tuples[typ], sel)
+		if err != nil {
+			return stack.ConntrackEntry{}, err
+		}
+		keys[typ] = key
+		if zone != 0 && a.zone == 0 && zoneDirection == 0 {
+			zoneDirection = typ
+		}
 	}
-
-	tuple := a.tuples[ctaTupleOrig]
-	if tuple == nil {
-		tuple = a.tuples[ctaTupleReply]
+	key := keys[preferred]
+	if a.tuples[preferred] == nil && !update {
+		return stack.ConntrackEntry{}, syserr.ErrInvalidArgument
 	}
-	var zone uint16
-	key, err := parseConntrackTuple(tuple, conntrackTupleSelector{zone: &zone, flags: ctFilterAll, family: gen.Family})
-	if err != nil {
-		return err
+	if key.hasProto && !key.noMatch && a.zone == 0 {
+		if e, ok := table.Lookup(key.tuple); ok {
+			if zoneDirection == 0 || (zoneDirection == ctaTupleOrig && key.tuple == e.Reply) || (zoneDirection == ctaTupleReply && key.tuple == e.Original) {
+				return e, nil
+			}
+		}
 	}
-	if zone != 0 || key.noMatch {
-		return syserr.ErrNoFileOrDir
+	if update && hdr.Flags&linux.NLM_F_CREATE != 0 {
+		if a.tuples[ctaTupleOrig] == nil || a.tuples[ctaTupleReply] == nil || keys[ctaTupleOrig].tuple.TransProto != keys[ctaTupleReply].tuple.TransProto || a.timeout == nil {
+			return stack.ConntrackEntry{}, syserr.ErrInvalidArgument
+		}
+		return stack.ConntrackEntry{}, syserr.ErrNotSupported
 	}
-	e, ok := table.Lookup(key.tuple)
-	if !ok || (a.id != nil && binary.BigEndian.Uint32(a.id) != e.ID) {
-		return syserr.ErrNoFileOrDir
-	}
-	if !e.Delete() {
-		return syserr.ErrNoFileOrDir
-	}
-	return nil
+	return stack.ConntrackEntry{}, syserr.ErrNoFileOrDir
 }
 
 func (f conntrackFilter) flushTable(scan stack.ConntrackScan) {
@@ -215,7 +251,7 @@ func (f conntrackFilter) flushTable(scan stack.ConntrackScan) {
 	for more := true; more; {
 		entries, more = scan(entries[:0])
 		for _, e := range entries {
-			if f.matchesTuples(e) {
+			if f.matchesTuples(e) && e.Status&f.statusMask == f.status {
 				e.DeleteIfMark(f.mark, f.markMask)
 			}
 		}
@@ -232,13 +268,8 @@ type conntrackTupleSelector struct {
 type conntrackTupleFilter struct {
 	tuple                  stack.ConntrackTuple
 	noMatch                bool
-	missingICMPFields      bool
 	hasProto               bool
 	hasSrcPort, hasDstPort bool
-}
-
-func (t conntrackTupleFilter) full() bool {
-	return t.tuple.Src.IsValid() && t.tuple.Dst.IsValid() && t.hasProto && t.hasSrcPort && t.hasDstPort && !t.missingICMPFields
 }
 
 func (t conntrackTupleFilter) matches(tuple stack.ConntrackTuple) bool {
@@ -266,34 +297,24 @@ func parseConntrackTuple(v nlmsg.AttrsView, sel conntrackTupleSelector) (conntra
 				return t, syserr.ErrRange
 			}
 		case ctaTupleZone:
-			if sel.flags == 0 {
-				return t, syserr.ErrNotSupported
-			}
 			if len(data) < 2 {
 				return t, syserr.ErrRange
 			}
 		default:
-			return t, syserr.ErrNotSupported
-		}
-		if sel.flags == 0 && attrs[typ] != nil {
-			return t, syserr.ErrInvalidArgument
+			continue
 		}
 		attrs[typ] = data
 	}
-	if sel.flags != 0 && sel.family != linux.AF_INET && sel.family != linux.AF_INET6 {
+	if sel.family != linux.AF_INET && sel.family != linux.AF_INET6 {
 		return t, syserr.ErrNotSupported
 	}
-	ip, proto := attrs[ctaTupleIP], attrs[ctaTupleProto]
-	if sel.flags == 0 && ip == nil && proto == nil {
-		return t, syserr.ErrInvalidArgument
-	}
-	if sel.flags&(ctFilterSrcIP|ctFilterDstIP) != 0 || (sel.flags == 0 && ip != nil) {
-		if err := t.parseIPs(ip, sel); err != nil {
+	if sel.flags&(ctFilterSrcIP|ctFilterDstIP) != 0 {
+		if err := t.parseIPs(attrs[ctaTupleIP], sel); err != nil {
 			return t, err
 		}
 	}
-	if sel.flags&ctFilterProto != 0 || (sel.flags == 0 && proto != nil) {
-		if err := t.parseL4(proto, sel); err != nil {
+	if sel.flags&ctFilterProto != 0 {
+		if err := t.parseL4(attrs[ctaTupleProto], sel); err != nil {
 			return t, err
 		}
 	} else if sel.flags&^(ctFilterSrcIP|ctFilterDstIP|ctFilterZone) != 0 {
@@ -313,9 +334,6 @@ func parseConntrackTuple(v nlmsg.AttrsView, sel conntrackTupleSelector) (conntra
 }
 
 func (t *conntrackTupleFilter) parseIPs(v nlmsg.AttrsView, sel conntrackTupleSelector) *syserr.Error {
-	if v.Empty() {
-		return syserr.ErrInvalidArgument
-	}
 	for !v.Empty() {
 		hdr, data, rest, ok := v.ParseFirst()
 		if !ok {
@@ -331,7 +349,7 @@ func (t *conntrackTupleFilter) parseIPs(v nlmsg.AttrsView, sel conntrackTupleSel
 		case ctaIPv6Src, ctaIPv6Dst:
 			proto, wantLen = header.IPv6ProtocolNumber, header.IPv6AddressSize
 		default:
-			return syserr.ErrNotSupported
+			continue
 		}
 		if len(data) < wantLen {
 			return syserr.ErrRange
@@ -340,12 +358,8 @@ func (t *conntrackTupleFilter) parseIPs(v nlmsg.AttrsView, sel conntrackTupleSel
 		if typ == ctaIPv4Src || typ == ctaIPv6Src {
 			addr, flag = &t.tuple.Src, ctFilterSrcIP
 		}
-		if sel.flags != 0 {
-			if sel.flags&flag == 0 || familyOf(proto) != sel.family {
-				continue
-			}
-		} else if len(data) != wantLen || addr.IsValid() || (t.tuple.NetProto != 0 && t.tuple.NetProto != proto) {
-			return syserr.ErrInvalidArgument
+		if sel.flags&flag == 0 || familyOf(proto) != sel.family {
+			continue
 		}
 		*addr, _ = netip.AddrFromSlice(data[:wantLen])
 		t.tuple.NetProto = proto
@@ -380,7 +394,6 @@ func (data *conntrackProtoAttrs) selectFields(proto tcpip.TransportProtocolNumbe
 
 func (t *conntrackTupleFilter) parseL4(v nlmsg.AttrsView, sel conntrackTupleSelector) *syserr.Error {
 	var data conntrackProtoAttrs
-	var found bool
 	for !v.Empty() {
 		hdr, value, rest, ok := v.ParseFirst()
 		if !ok {
@@ -389,7 +402,7 @@ func (t *conntrackTupleFilter) parseL4(v nlmsg.AttrsView, sel conntrackTupleSele
 		v = rest
 		typ := hdr.Type & linux.NLA_TYPE_MASK
 		if typ == 0 || typ >= uint16(len(data)) {
-			return syserr.ErrNotSupported
+			continue
 		}
 		wantLen := 1
 		switch typ {
@@ -399,24 +412,14 @@ func (t *conntrackTupleFilter) parseL4(v nlmsg.AttrsView, sel conntrackTupleSele
 		if len(value) < wantLen {
 			return syserr.ErrRange
 		}
-		if sel.flags == 0 && (len(value) != wantLen || data[typ] != nil) {
-			return syserr.ErrInvalidArgument
-		}
-		data[typ], found = value, true
+		data[typ] = value
 	}
-	if !found {
+	if data[ctaProtoNum] == nil {
 		return syserr.ErrInvalidArgument
 	}
-	if p := data[ctaProtoNum]; p != nil {
-		t.tuple.TransProto, t.hasProto = tcpip.TransportProtocolNumber(p[0]), true
-	}
-	if sel.flags != 0 {
-		if !t.hasProto {
-			return syserr.ErrInvalidArgument
-		}
-		if err := data.selectFields(t.tuple.TransProto, sel.flags); err != nil {
-			return err
-		}
+	t.tuple.TransProto, t.hasProto = tcpip.TransportProtocolNumber(data[ctaProtoNum][0]), true
+	if err := data.selectFields(t.tuple.TransProto, sel.flags); err != nil {
+		return err
 	}
 	reply := sel.direction == ctaTupleReply
 	id, typ, code, expected := echoFields(t.tuple.TransProto, reply)
@@ -424,10 +427,6 @@ func (t *conntrackTupleFilter) parseL4(v nlmsg.AttrsView, sel conntrackTupleSele
 		if sel.direction == 0 && data[typ][0] != expected {
 			reply = true
 			_, _, _, expected = echoFields(t.tuple.TransProto, reply)
-		}
-		t.missingICMPFields = data[typ] == nil || data[code] == nil
-		if data[ctaProtoSrcPort] != nil || data[ctaProtoDstPort] != nil {
-			return syserr.ErrInvalidArgument
 		}
 		if p := data[id]; p != nil {
 			if reply {
@@ -438,21 +437,13 @@ func (t *conntrackTupleFilter) parseL4(v nlmsg.AttrsView, sel conntrackTupleSele
 			t.hasSrcPort, t.hasDstPort = true, true
 		}
 		if p := data[typ]; p != nil && p[0] != expected {
-			if sel.flags == 0 || !validConntrackICMPType(t.tuple.TransProto, p[0]) {
+			if !validConntrackICMPType(t.tuple.TransProto, p[0]) {
 				return syserr.ErrInvalidArgument
 			}
 			t.noMatch = true
 		}
 		if p := data[code]; p != nil && p[0] != 0 {
-			if sel.flags == 0 {
-				return syserr.ErrInvalidArgument
-			}
 			t.noMatch = true
-		}
-	}
-	for n := ctaProtoICMPID; n < len(data); n++ {
-		if n != int(id) && n != int(typ) && n != int(code) && data[n] != nil {
-			return syserr.ErrInvalidArgument
 		}
 	}
 	if p := data[ctaProtoSrcPort]; p != nil {
@@ -472,25 +463,29 @@ func validConntrackICMPType(proto tcpip.TransportProtocolNumber, typ uint8) bool
 }
 
 type conntrackFilter struct {
-	orig, reply    conntrackTupleFilter
-	family         uint8
-	hasMark, hasID bool
-	mark, markMask uint32
-	id             uint32
+	orig, reply        conntrackTupleFilter
+	family             uint8
+	filtered           bool
+	zone               uint16
+	mark, markMask     uint32
+	status, statusMask uint32
 }
 
 type conntrackAttrs struct {
-	tuples         [ctaTupleReply + 1]nlmsg.AttrsView
-	flags          [ctaTupleReply + 1]uint32
-	filtered       bool
-	mark, mask, id []byte
+	tuples             [ctaTupleReply + 1]nlmsg.AttrsView
+	filter             nlmsg.AttrsView
+	filterNested       bool
+	zone               uint16
+	hasZone            bool
+	mark, mask, id     []byte
+	status, statusMask []byte
+	timeout            []byte
+	hasNAT             bool
+	hasProtoInfo       bool
 }
 
-func parseConntrackAttrs(cmd uint8, v nlmsg.AttrsView) (conntrackAttrs, *syserr.Error) {
+func parseConntrackAttrs(v nlmsg.AttrsView) (conntrackAttrs, *syserr.Error) {
 	var a conntrackAttrs
-	var present uint32
-	var filter nlmsg.AttrsView
-	var filterType uint16
 	for !v.Empty() {
 		hdr, data, rest, ok := v.ParseFirst()
 		if !ok {
@@ -498,30 +493,29 @@ func parseConntrackAttrs(cmd uint8, v nlmsg.AttrsView) (conntrackAttrs, *syserr.
 		}
 		v = rest
 		typ := hdr.Type & linux.NLA_TYPE_MASK
-		bit := uint32(1) << typ
-		if cmd != ipctnlMsgCtDelete && present&bit != 0 {
-			return a, syserr.ErrInvalidArgument
-		}
-		present |= bit
 		switch typ {
-		case ctaTupleOrig, ctaTupleReply, ctaFilter:
+		case ctaTupleOrig, ctaTupleReply, ctaFilter, ctaNATSrc, ctaNATDst, ctaProtoInfo:
 			if len(data) != 0 && len(data) < linux.NetlinkAttrHeaderSize {
 				return a, syserr.ErrRange
 			}
-			if typ == ctaFilter {
-				if cmd != ipctnlMsgCtDelete {
-					return a, syserr.ErrNotSupported
-				}
-				filter, filterType = data, hdr.Type
-			} else {
+			switch typ {
+			case ctaTupleOrig, ctaTupleReply:
 				a.tuples[typ] = data
+			case ctaFilter:
+				a.filter, a.filterNested = data, hdr.Type&linux.NLA_F_NESTED != 0
+			case ctaNATSrc, ctaNATDst:
+				a.hasNAT = true
+			case ctaProtoInfo:
+				a.hasProtoInfo = true
 			}
-		case ctaMark, ctaMarkMask, ctaID:
-			if len(data) < 4 {
+		case ctaZone:
+			if len(data) < 2 {
 				return a, syserr.ErrRange
 			}
-			if cmd != ipctnlMsgCtDelete && len(data) > 4 {
-				return a, syserr.ErrInvalidArgument
+			a.zone, a.hasZone = binary.BigEndian.Uint16(data), true
+		case ctaMark, ctaMarkMask, ctaID, ctaStatus, ctaStatusMask, ctaTimeout:
+			if len(data) < 4 {
+				return a, syserr.ErrRange
 			}
 			switch typ {
 			case ctaMark:
@@ -530,87 +524,99 @@ func parseConntrackAttrs(cmd uint8, v nlmsg.AttrsView) (conntrackAttrs, *syserr.
 				a.mask = data
 			case ctaID:
 				a.id = data
+			case ctaStatus:
+				a.status = data
+			case ctaStatusMask:
+				a.statusMask = data
+			case ctaTimeout:
+				a.timeout = data
 			}
-		default:
-			return a, syserr.ErrNotSupported
-		}
-	}
-	if filterType != 0 {
-		if filterType&linux.NLA_F_NESTED == 0 {
+		case ctaTimestampEvent:
 			return a, syserr.ErrInvalidArgument
-		}
-		a.filtered = true
-		if err := a.parseFlags(filter); err != nil {
-			return a, err
+		default:
+			if typ != 0 && typ < ctaTimestampEvent {
+				return a, syserr.ErrNotSupported
+			}
 		}
 	}
 	return a, nil
 }
 
-func (a *conntrackAttrs) parseFlags(v nlmsg.AttrsView) *syserr.Error {
+func (a *conntrackAttrs) markMask() uint32 {
+	if a.mask == nil {
+		return ^uint32(0)
+	}
+	return binary.BigEndian.Uint32(a.mask)
+}
+
+func parseFlags(v nlmsg.AttrsView) ([ctaTupleReply + 1]uint32, *syserr.Error) {
+	var flags [ctaTupleReply + 1]uint32
 	for !v.Empty() {
 		hdr, data, rest, ok := v.ParseFirst()
 		if !ok || len(data) != 4 || hdr.Type&linux.NLA_F_NESTED != 0 {
-			return syserr.ErrInvalidArgument
+			return flags, syserr.ErrInvalidArgument
 		}
 		v = rest
 		switch hdr.Type & linux.NLA_TYPE_MASK {
 		case ctaFilterOrigFlags:
-			a.flags[ctaTupleOrig] = binary.NativeEndian.Uint32(data)
+			flags[ctaTupleOrig] = binary.NativeEndian.Uint32(data)
 		case ctaFilterReplyFlags:
-			a.flags[ctaTupleReply] = binary.NativeEndian.Uint32(data)
+			flags[ctaTupleReply] = binary.NativeEndian.Uint32(data)
 		default:
-			return syserr.ErrInvalidArgument
+			return flags, syserr.ErrInvalidArgument
 		}
 	}
-	if (a.flags[ctaTupleOrig]|a.flags[ctaTupleReply])&^ctFilterAll != 0 {
-		return syserr.ErrNotSupported
+	if (flags[ctaTupleOrig]|flags[ctaTupleReply])&^ctFilterAll != 0 {
+		return flags, syserr.ErrNotSupported
 	}
-	return nil
+	return flags, nil
 }
 
-func (a *conntrackAttrs) parseFilter(cmd uint8, gen linux.NetFilterGenMsg) (conntrackFilter, *syserr.Error) {
-	f := conntrackFilter{family: gen.Family}
+func (a *conntrackAttrs) parseFilter(family uint8) (conntrackFilter, *syserr.Error) {
+	f := conntrackFilter{family: family, zone: a.zone}
+	f.filtered = family != linux.AF_UNSPEC || a.mark != nil || a.status != nil || a.hasZone || a.filter != nil
+	if !f.filtered {
+		return f, nil
+	}
 	if a.mark != nil {
-		f.mark, f.hasMark = binary.BigEndian.Uint32(a.mark), true
-		f.markMask = ^uint32(0)
-		if a.mask != nil {
-			f.markMask = binary.BigEndian.Uint32(a.mask)
-		}
+		f.mark, f.markMask = binary.BigEndian.Uint32(a.mark), a.markMask()
 	} else if a.mask != nil {
 		return f, syserr.ErrInvalidArgument
 	}
-	flush := cmd == ipctnlMsgCtDelete
-	if flush {
-		if !a.filtered && gen.Version == linux.NFNETLINK_V0 {
-			f.family = linux.AF_UNSPEC
+	if a.status != nil {
+		f.status = binary.BigEndian.Uint32(a.status)
+		f.statusMask = f.status
+		if a.statusMask != nil {
+			f.statusMask = binary.BigEndian.Uint32(a.statusMask)
 		}
-	} else {
-		if gen.Family != linux.AF_UNSPEC && gen.Family != linux.AF_INET && gen.Family != linux.AF_INET6 {
-			return f, syserr.ErrAddressFamilyNotSupported
+		if f.statusMask == 0 {
+			return f, syserr.ErrInvalidArgument
 		}
-		if a.id != nil {
-			f.id, f.hasID = binary.BigEndian.Uint32(a.id), true
-		}
+	} else if a.statusMask != nil {
+		return f, syserr.ErrInvalidArgument
 	}
-	var zone uint16
+	if a.filter == nil {
+		return f, nil
+	}
+	if !a.filterNested {
+		return f, syserr.ErrInvalidArgument
+	}
+	flags, err := parseFlags(a.filter)
+	if err != nil {
+		return f, err
+	}
+	zone := a.zone
 	for _, typ := range [...]uint16{ctaTupleOrig, ctaTupleReply} {
-		if flush && a.flags[typ] == 0 {
+		if flags[typ] == 0 {
 			continue
 		}
 		if a.tuples[typ] == nil {
-			if a.flags[typ] != 0 {
-				return f, syserr.ErrInvalidArgument
-			}
-			continue
+			return f, syserr.ErrInvalidArgument
 		}
-		sel := conntrackTupleSelector{zone: &zone, flags: a.flags[typ], family: gen.Family, direction: typ}
+		sel := conntrackTupleSelector{zone: &zone, flags: flags[typ], family: family, direction: typ}
 		t, err := parseConntrackTuple(a.tuples[typ], sel)
 		if err != nil {
 			return f, err
-		}
-		if t.tuple.NetProto != 0 && f.family != linux.AF_UNSPEC && familyOf(t.tuple.NetProto) != f.family {
-			return f, syserr.ErrInvalidArgument
 		}
 		if typ == ctaTupleReply {
 			f.reply = t
@@ -618,24 +624,19 @@ func (a *conntrackAttrs) parseFilter(cmd uint8, gen linux.NetFilterGenMsg) (conn
 			f.orig = t
 		}
 	}
+	if a.hasZone {
+		f.zone = zone
+	}
 	return f, nil
 }
 
 func (f conntrackFilter) matchesTuples(e stack.ConntrackEntry) bool {
-	return (f.family == linux.AF_UNSPEC || f.family == familyOf(e.Original.NetProto)) &&
+	return f.zone == 0 && (f.family == linux.AF_UNSPEC || f.family == familyOf(e.Original.NetProto)) &&
 		f.orig.matches(e.Original) && f.reply.matches(e.Reply)
 }
 
 func (f conntrackFilter) matches(e stack.ConntrackEntry) bool {
-	return f.matchesTuples(e) && (!f.hasMark || e.Mark&f.markMask == f.mark) &&
-		(!f.hasID || f.id == e.ID)
-}
-
-func (f conntrackFilter) fullTuple() (stack.ConntrackTuple, bool) {
-	if f.orig.full() {
-		return f.orig.tuple, true
-	}
-	return f.reply.tuple, f.reply.full()
+	return f.matchesTuples(e) && e.Mark&f.markMask == f.mark && e.Status&f.statusMask == f.status
 }
 
 type conntrackDump struct {
@@ -649,6 +650,10 @@ type conntrackDump struct {
 
 func (d *conntrackDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
 	size := 0
+	hdr := linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType}
+	if d.filter.filtered {
+		hdr.Flags = nlmFDumpFiltered
+	}
 	for {
 		for d.next < len(d.entries) {
 			e := d.entries[d.next]
@@ -656,7 +661,7 @@ func (d *conntrackDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, li
 				d.next++
 				continue
 			}
-			m := chunk.AddMessage(linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType})
+			m := chunk.AddMessage(hdr)
 			putConntrackEntry(m, e)
 			const countersSize = 2 * (linux.NetlinkAttrHeaderSize + 2*(linux.NetlinkAttrHeaderSize+8))
 			size += netlink.MessageSize(m) + countersSize

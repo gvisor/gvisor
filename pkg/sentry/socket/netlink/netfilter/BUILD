@@ -38,7 +38,10 @@ go_library(
 go_test(
     name = "ctnetlink_test",
     size = "small",
-    srcs = ["ctnetlink_test.go"],
+    srcs = [
+        "ctnetlink_request_test.go",
+        "ctnetlink_test.go",
+    ],
     embed = [":netfilter"],
     deps = [
         "//pkg/abi/linux",
