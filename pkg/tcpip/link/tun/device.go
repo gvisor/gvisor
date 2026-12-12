@@ -16,7 +16,10 @@ package tun
 
 import (
 	"fmt"
+	"io"
+	"math"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -56,6 +59,7 @@ type Device struct {
 	endpoint *tunEndpoint
 	// +checklocks:mu
 	notifyHandle *channel.NotificationHandle
+	closeEntry   waiter.Entry
 
 	// flags is set by SetIff and immutable for that association.
 	//
@@ -99,6 +103,7 @@ func (d *Device) Release(ctx context.Context) {
 	if d.endpoint != nil {
 		d.endpoint.Drain()
 		d.endpoint.RemoveNotify(d.notifyHandle)
+		d.endpoint.closeQueue.EventUnregister(&d.closeEntry)
 		d.endpoint.DecRef(ctx)
 		d.endpoint = nil
 	}
@@ -137,6 +142,8 @@ func (d *Device) SetIff(ctx context.Context, s *stack.Stack, name string, flags 
 
 	d.endpoint = endpoint
 	d.notifyHandle = d.endpoint.AddNotify(d)
+	d.closeEntry.Init(d, waiter.EventErr|waiter.EventHUp)
+	d.endpoint.closeQueue.EventRegister(&d.closeEntry)
 	d.flags = flags
 	return nil
 }
@@ -171,6 +178,9 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 			name:     name,
 			isTap:    prefix == "tap",
 		}
+		if endpoint.isTap {
+			endpoint.SetLinkAddress(tcpip.GetRandMacAddr())
+		}
 		endpoint.InitRefs()
 		endpoint.Endpoint.LinkEPCapabilities = linkCaps
 		if endpoint.name == "" {
@@ -179,10 +189,11 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 		// Linux's tun_net_initialize sets IFF_MULTICAST for TUN and uses
 		// ether_setup for TAP.
 		err := s.CreateNICWithOptions(id, packetsocket.New(endpoint), stack.NICOptions{
-			Name:      endpoint.name,
-			Kind:      "tun",
-			Multicast: true,
-			MinMTU:    header.IPv4MinimumMTU,
+			Name:       endpoint.name,
+			Kind:       "tun",
+			DeferredTX: &endpoint.tx,
+			Multicast:  true,
+			MinMTU:     header.IPv4MinimumMTU,
 			// Linux drivers/net/tun.c:tun_net_initialize sets max_mtu to
 			// MAX_MTU minus hard_header_len, excluding packet-info bytes.
 			MaxMTU: maxMTU - uint32(endpoint.MaxHeaderLength()),
@@ -238,6 +249,12 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	}
 
 	dataLen := data.Size()
+	if dataLen == 0 {
+		if flags.TUN && flags.NoPacketInfo {
+			endpoint.driverRxDropped.Increment()
+		}
+		return 0, linuxerr.EINVAL
+	}
 
 	// ReadAt may return io.EOF with a complete header, so check the count.
 	var pktInfoHdr PacketInfoHeader
@@ -272,16 +289,16 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 		// TUN interface with IFF_NO_PI enabled, thus
 		// we need to determine protocol from version field
 		var first [1]byte
-		if n, _ := data.ReadAt(first[:], 0); n != len(first) {
-			// Ignore bad packet.
-			return dataLen, nil
-		}
+		data.ReadAt(first[:], 0)
 		version := first[0] >> 4
 		switch version {
 		case 4:
 			protocol = header.IPv4ProtocolNumber
 		case 6:
 			protocol = header.IPv6ProtocolNumber
+		default:
+			endpoint.driverRxDropped.Increment()
+			return 0, linuxerr.EINVAL
 		}
 	}
 
@@ -292,8 +309,17 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	defer pkt.DecRef()
 	pkt.Data().MergeBuffer(&data)
 	copy(pkt.LinkHeader().Push(len(ethHdr)), ethHdr)
+	if ethHdr != nil {
+		pkt.PktType = ethHdr.PacketType(endpoint.LinkAddress())
+	}
 	endpoint.InjectInbound(protocol, pkt)
 	return dataLen, nil
+}
+
+type outboundFrame struct {
+	data buffer.Buffer
+	size int64
+	tx   *stack.DeferredTX
 }
 
 // Read reads one outgoing packet from the network interface. The caller owns
@@ -301,19 +327,53 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 //
 // +checklocksexclude:d.mu
 func (d *Device) Read() (buffer.Buffer, error) {
+	frame, err := d.readFrame(math.MaxInt64)
+	if err != nil {
+		return buffer.Buffer{}, err
+	}
+	frame.tx.Complete(uint64(frame.size))
+	return frame.data, nil
+}
+
+// ReadToWriter copies up to count bytes of one outbound frame to dst.
+//
+// +checklocksexclude:d.mu
+func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
+	frame, err := d.readFrame(count)
+	if err != nil || count == 0 {
+		return 0, err
+	}
+	defer frame.data.Release()
+	infoSize := frame.data.Size() - frame.size
+	if count < infoSize {
+		return 0, linuxerr.EINVAL
+	}
+	n, err := frame.data.ReadToWriter(dst, count)
+	if n < infoSize {
+		return 0, err
+	}
+	frame.tx.Complete(uint64(frame.size))
+	return n, err
+}
+
+// +checklocksexclude:d.mu
+func (d *Device) readFrame(count int64) (outboundFrame, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
-	if endpoint == nil {
-		return buffer.Buffer{}, linuxerr.EBADFD
+	if endpoint == nil || endpoint.closed.Load() {
+		return outboundFrame{}, linuxerr.EBADFD
 	}
-
+	if count == 0 {
+		return outboundFrame{}, nil
+	}
 	pkt := endpoint.Read()
 	if pkt == nil {
-		return buffer.Buffer{}, linuxerr.ErrWouldBlock
+		return outboundFrame{}, linuxerr.ErrWouldBlock
 	}
 	data := pkt.ToBuffer()
+	size := data.Size()
 	protocol := pkt.NetworkProtocolNumber
 	pkt.DecRef()
 
@@ -321,13 +381,15 @@ func (d *Device) Read() (buffer.Buffer, error) {
 	if !noPacketInfo {
 		view := buffer.NewViewSize(PacketInfoHeaderSize)
 		hdr := PacketInfoHeader(view.AsSlice())
-		hdr.Encode(&PacketInfoFields{
-			Protocol: protocol,
-		})
+		info := PacketInfoFields{Protocol: protocol}
+		if count < PacketInfoHeaderSize+size {
+			info.Flags = tunPktStrip
+		}
+		hdr.Encode(&info)
 		data.Prepend(view)
 	}
 
-	return data, nil
+	return outboundFrame{data: data, size: size, tx: &endpoint.tx}, nil
 }
 
 // Name returns the name of the attached network interface. Empty string if
@@ -356,12 +418,15 @@ func (d *Device) Flags() Flags {
 //
 // +checklocksexclude:d.mu
 func (d *Device) Readiness(mask waiter.EventMask) waiter.EventMask {
-	if mask&waiter.ReadableEvents != 0 {
-		d.mu.RLock()
-		endpoint := d.endpoint
-		d.mu.RUnlock()
-		if endpoint != nil && endpoint.NumQueued() == 0 {
-			mask &= ^waiter.ReadableEvents
+	d.mu.RLock()
+	endpoint := d.endpoint
+	d.mu.RUnlock()
+	if endpoint != nil {
+		if endpoint.closed.Load() {
+			return waiter.EventErr
+		}
+		if mask&waiter.ReadableEvents != 0 && endpoint.NumQueued() == 0 {
+			mask &^= waiter.ReadableEvents
 		}
 	}
 	return mask & (waiter.ReadableEvents | waiter.WritableEvents)
@@ -370,6 +435,11 @@ func (d *Device) Readiness(mask waiter.EventMask) waiter.EventMask {
 // WriteNotify implements channel.Notification.WriteNotify.
 func (d *Device) WriteNotify() {
 	d.Notify(waiter.ReadableEvents)
+}
+
+// NotifyEvent forwards endpoint shutdown to the file's waiters.
+func (d *Device) NotifyEvent(mask waiter.EventMask) {
+	d.Notify(mask)
 }
 
 // tunEndpoint is the link endpoint for the NIC created by the tun device.
@@ -384,6 +454,11 @@ type tunEndpoint struct {
 
 	name  string
 	isTap bool
+	tx    stack.DeferredTX
+
+	driverRxDropped tcpip.StatCounter
+	closeQueue      waiter.Queue
+	closed          atomicbitops.Bool
 
 	mu endpointMutex `state:"nosave"`
 	// +checklocks:mu
@@ -392,14 +467,17 @@ type tunEndpoint struct {
 	//
 	// +checklocks:mu
 	persistent bool
-	// +checklocks:mu
-	closed bool
+}
+
+// DriverRxDropped returns the number of frames rejected before network ingress.
+func (e *tunEndpoint) DriverRxDropped() uint64 {
+	return e.driverRxDropped.Value()
 }
 
 // +checklocksexclude:e.mu
 func (e *tunEndpoint) setPersistent(v bool) error {
 	e.mu.Lock()
-	if e.closed {
+	if e.closed.Load() {
 		e.mu.Unlock()
 		return linuxerr.EBADFD
 	}
@@ -418,19 +496,22 @@ func (e *tunEndpoint) setPersistent(v bool) error {
 	return nil
 }
 
+// Close detaches the endpoint and wakes all attached files.
+//
 // +checklocksexclude:e.mu
 func (e *tunEndpoint) Close() {
 	e.mu.Lock()
-	if e.closed {
+	if e.closed.Load() {
 		e.mu.Unlock()
 		return
 	}
-	e.closed = true
+	e.closed.Store(true)
 	decref := e.persistent
 	e.persistent = false
 	action := e.onCloseAction
 	e.onCloseAction = nil
 	e.mu.Unlock()
+	e.closeQueue.Notify(waiter.EventErr | waiter.EventHUp)
 	if decref {
 		e.DecRef(context.Background())
 	}

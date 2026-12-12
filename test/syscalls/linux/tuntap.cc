@@ -563,13 +563,11 @@ PosixErrorOr<TunTapInterface> OpenAndAttachTunTap(const std::string& dev_name,
   EXPECT_NO_ERRNO(LinkAddLocalAddr(nlsk, link.index, AF_INET, /*prefixlen=*/24,
                                    &dev_ipv4_addr, sizeof(dev_ipv4_addr)));
 
-  if (!IsRunningOnGvisor()) {
-    // FIXME(b/110961832): gVisor doesn't support setting MAC address on
-    // interfaces yet.
-    if (tap) {
-      RETURN_IF_ERRNO(LinkSetMacAddr(link.index, kMacA, sizeof(kMacA)));
-    }
+  if (tap) {
+    RETURN_IF_ERRNO(LinkSetMacAddr(link.index, kMacA, sizeof(kMacA)));
+  }
 
+  if (!IsRunningOnGvisor()) {
     // FIXME(b/110961832): gVisor always creates enabled/up'd interfaces.
     RETURN_IF_ERRNO(LinkChangeFlags(link.index, IFF_UP, IFF_UP));
   }

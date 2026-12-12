@@ -1252,8 +1252,9 @@ func (e *endpoint) forwardPacketWithRoute(route *stack.Route, pkt *stack.PacketB
 // this endpoint.
 func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	// As in ip6_rcv_core, frames for another host's link address are dropped
-	// before they are counted.
+	// before they are counted as received by IPv6.
 	if pkt.PktType == tcpip.PacketOtherHost {
+		e.nic.IncrementRxOtherHostDropped()
 		return
 	}
 

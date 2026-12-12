@@ -355,6 +355,7 @@ go_test(
     name = "bridge_test",
     size = "small",
     srcs = [
+        "bridge_forwarding_test.go",
         "bridge_test.go",
     ],
     deps = [

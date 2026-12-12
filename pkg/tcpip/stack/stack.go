@@ -99,6 +99,8 @@ type Stack struct {
 	// +checklocks:mu
 	nics map[tcpip.NICID]*nic `state:"nosave"`
 	// +checklocks:mu
+	nicGeneration uint64 `state:"nosave"`
+	// +checklocks:mu
 	loopbackNIC *nic `state:"nosave"`
 	// +checklocks:mu
 	defaultForwardingEnabled map[tcpip.NetworkProtocolNumber]struct{}
@@ -1069,6 +1071,9 @@ type NICOptions struct {
 	// QDisc is the queue discipline to use for this NIC.
 	QDisc QueueingDiscipline
 
+	// DeferredTX, if set, credits transmissions when the driver completes them.
+	DeferredTX *DeferredTX
+
 	// DeliverLinkPackets specifies whether the NIC is responsible for
 	// delivering raw packets to packet sockets.
 	DeliverLinkPackets bool
@@ -1089,6 +1094,8 @@ type NICOptions struct {
 	// value leaves the corresponding bound unrestricted.
 	MinMTU uint32
 	MaxMTU uint32
+
+	localStats *localNICStats
 }
 
 // GetNICByID return a network device associated with the specified ID.
@@ -1101,6 +1108,14 @@ func (s *Stack) GetNICByID(id tcpip.NICID) (*nic, tcpip.Error) {
 		return nil, &tcpip.ErrNoSuchFile{}
 	}
 	return n, nil
+}
+
+// +checklocks:s.mu
+func (s *Stack) bumpNICGenerationLocked() {
+	s.nicGeneration++
+	if s.nicGeneration == 0 {
+		s.nicGeneration++
+	}
 }
 
 // CreateNICWithOptions creates a NIC with the provided id, LinkEndpoint, and
@@ -1149,6 +1164,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		}
 	}
 	s.nics[id] = n
+	s.bumpNICGenerationLocked()
 	if n.kind == "tun" {
 		s.preservedNICs[id] = n
 	}
@@ -1253,6 +1269,7 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 		return nil, &tcpip.ErrUnknownNICID{}
 	}
 	delete(s.nics, id)
+	s.bumpNICGenerationLocked()
 	delete(s.preservedNICs, id)
 
 	if nic.Primary != nil {
@@ -1385,7 +1402,17 @@ type NICInfo struct {
 	// MTU is the maximum transmission unit.
 	MTU uint32
 
+	// Stats holds live counters that continue to change after enumeration.
 	Stats tcpip.NICStats
+
+	// Link counters at enumeration time.
+	RxPackets, RxBytes   uint64
+	TxPackets, TxBytes   uint64
+	RxDropped, TxDropped uint64
+	RxMulticast          uint64
+
+	// RxOtherHostDropped counts IP frames rejected for another host's link address.
+	RxOtherHostDropped uint64
 
 	// NetworkStats holds the stats of each NetworkEndpoint bound to the NIC.
 	NetworkStats map[tcpip.NetworkProtocolNumber]NetworkEndpointStats
@@ -1468,6 +1495,18 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 		Kind:                nic.kind,
 	}
 
+	nic.stats.packetStatsMu.Lock()
+	info.RxPackets = info.Stats.Rx.Packets.Value()
+	info.RxBytes = info.Stats.Rx.Bytes.Value()
+	info.TxPackets = info.Stats.Tx.Packets.Value()
+	info.TxBytes = info.Stats.Tx.Bytes.Value()
+	info.RxDropped = info.Stats.DisabledRx.Packets.Value() + nic.stats.rxUnclaimed.Value()
+	info.TxDropped = nic.stats.txDropped.Value()
+	info.RxMulticast = nic.stats.rxMulticast.Value()
+	info.RxOtherHostDropped = nic.stats.rxOtherHostDropped.Value()
+	nic.stats.packetStatsMu.Unlock()
+	info.RxDropped += nic.driverRxDropped()
+
 	for proto := range s.networkProtocols {
 		if forwarding, ok := forwardingValue(nic.forwarding, proto, id, "forwarding"); ok {
 			info.Forwarding[proto] = forwarding
@@ -1499,14 +1538,20 @@ func (s *Stack) SingleNICInfo(id tcpip.NICID) (*NICInfo, bool) {
 
 // NICInfo returns a map of NICIDs to their associated information.
 func (s *Stack) NICInfo() map[tcpip.NICID]NICInfo {
+	nics, _ := s.NICInfoWithGeneration()
+	return nics
+}
+
+// NICInfoWithGeneration returns a NIC snapshot and its membership generation.
+func (s *Stack) NICInfoWithGeneration() (map[tcpip.NICID]NICInfo, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	nics := make(map[tcpip.NICID]NICInfo)
+	nics := make(map[tcpip.NICID]NICInfo, len(s.nics))
 	for id, nic := range s.nics {
 		nics[id] = *s.nicInfo(nic, id)
 	}
-	return nics
+	return nics, s.nicGeneration
 }
 
 // NICStateFlags holds information about the state of an NIC.
@@ -2332,6 +2377,9 @@ func (s *Stack) ResetConfig() {
 	nics := make(map[tcpip.NICID]*nic)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.nics) != 0 {
+		s.bumpNICGenerationLocked()
+	}
 	s.nics = nics
 	s.loopbackNIC = nil
 	s.nicIDGen.Store(0)
@@ -2356,7 +2404,10 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 	s.SetNFTables(st.NFTables())
 	for id, nic := range nics {
 		nic.stack = s
-		s.nics[id] = nic
+		if s.nics[id] != nic {
+			s.nics[id] = nic
+			s.bumpNICGenerationLocked()
+		}
 		if nic.IsLoopback() {
 			s.loopbackNIC = nic
 		} else if s.externalNetworkingDisabled {
@@ -2374,7 +2425,10 @@ func (s *Stack) Restore() {
 	s.mu.Lock()
 	for id, nic := range s.preservedNICs {
 		nic.stack = s
-		s.nics[id] = nic
+		if s.nics[id] != nic {
+			s.nics[id] = nic
+			s.bumpNICGenerationLocked()
+		}
 		nic.NetworkLinkEndpoint.SetOnCloseAction(func() {
 			s.RemoveNIC(id)
 		})
@@ -2883,11 +2937,13 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 
 	linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
 	opts := NICOptions{
-		Name:      nic.Name(),
-		Kind:      nic.kind,
-		Multicast: nic.multicast,
-		MinMTU:    nic.minMTU,
-		MaxMTU:    nic.maxMTU,
+		Name:       nic.Name(),
+		Kind:       nic.kind,
+		DeferredTX: nic.deferredTX,
+		localStats: nic.stats.localNICStats,
+		Multicast:  nic.multicast,
+		MinMTU:     nic.minMTU,
+		MaxMTU:     nic.maxMTU,
 	}
 
 	deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)

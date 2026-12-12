@@ -40,6 +40,10 @@ func getInterfaces() (map[int32]inet.Interface, error) {
 	if err != nil {
 		return nil, err
 	}
+	return extractInterfaces(msgs)
+}
+
+func extractInterfaces(msgs []syscall.NetlinkMessage) (map[int32]inet.Interface, error) {
 	ifs := make(map[int32]inet.Interface, len(msgs))
 	for _, msg := range msgs {
 		if msg.Header.Type != unix.RTM_NEWLINK {
@@ -67,6 +71,15 @@ func getInterfaces() (map[int32]inet.Interface, error) {
 				inetIF.Addr = attr.Value
 			case unix.IFLA_IFNAME:
 				inetIF.Name = string(attr.Value[:len(attr.Value)-1])
+			case unix.IFLA_STATS64:
+				if len(attr.Value) < 9*8 || len(attr.Value)%8 != 0 {
+					return nil, fmt.Errorf("RTM_GETLINK returned invalid IFLA_STATS64 length (%d bytes)", len(attr.Value))
+				}
+				var stats inet.LinkStats
+				for j := range min(len(stats), len(attr.Value)/8) {
+					stats[j] = hostarch.ByteOrder.Uint64(attr.Value[j*8:])
+				}
+				inetIF.Stats = &stats
 			}
 		}
 		ifs[ifinfo.Index] = inetIF

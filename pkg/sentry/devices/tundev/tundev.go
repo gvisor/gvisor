@@ -142,12 +142,7 @@ func (fd *tunFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *tunFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	data, err := fd.device.Read()
-	if err != nil {
-		return 0, err
-	}
-	defer data.Release()
-	return data.ReadToWriter(dst.Writer(ctx), dst.NumBytes())
+	return fd.device.ReadToWriter(dst.Writer(ctx), dst.NumBytes())
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
@@ -158,7 +153,7 @@ func (fd *tunFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	if src.NumBytes() == 0 {
-		return 0, unix.EINVAL
+		return fd.device.Write(buffer.Buffer{})
 	}
 	mtu, err := fd.device.MTU()
 	if err != nil {

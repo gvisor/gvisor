@@ -321,6 +321,7 @@ var _ stack.NetworkInterface = (*testInterface)(nil)
 
 type testInterface struct {
 	testObject
+	rxOtherHostDropped tcpip.StatCounter
 
 	mu struct {
 		sync.RWMutex
@@ -346,6 +347,11 @@ func (t *testInterface) Enabled() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return !t.mu.disabled
+}
+
+// IncrementRxOtherHostDropped implements stack.NetworkInterface.
+func (t *testInterface) IncrementRxOtherHostDropped() {
+	t.rxOtherHostDropped.Increment()
 }
 
 func (*testInterface) Promiscuous() bool {

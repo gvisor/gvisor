@@ -67,13 +67,23 @@ go_library(
 go_test(
     name = "tun_test",
     size = "small",
-    srcs = ["device_test.go"],
+    srcs = [
+        "device_test.go",
+        "tap_test.go",
+    ],
     embed = [":tun"],
     deps = [
         "//pkg/buffer",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
         "//pkg/tcpip",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/stack",
+        "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

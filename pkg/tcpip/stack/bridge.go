@@ -56,6 +56,9 @@ func (p *bridgePort) ParseHeader(pkt *PacketBuffer) bool {
 
 // DeliverNetworkPacket implements stack.NetworkDispatcher.
 func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
+	if _, enabled := p.nic.accountRxPacket(pkt); !enabled {
+		return
+	}
 	bridge := p.bridge
 	eth := header.Ethernet(pkt.LinkHeader().Slice())
 	bridge.mu.RLock()
@@ -91,26 +94,13 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 	case isLocal:
 		// Passed up below.
 	case !inFDB:
-		// When no FDB entry is found, send the packet to all ports.
 		for _, port := range bridge.ports {
-			if p == port {
-				continue
+			if p != port {
+				port.forward(pkt)
 			}
-			newPkt := NewPacketBuffer(PacketBufferOptions{
-				ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
-				Payload:            pkt.ToBuffer(),
-			})
-			port.nic.writeRawPacket(newPkt)
-			newPkt.DecRef()
 		}
 	case entry.port != p:
-		destPort := entry.port
-		newPkt := NewPacketBuffer(PacketBufferOptions{
-			ReserveHeaderBytes: int(destPort.nic.MaxHeaderLength()),
-			Payload:            pkt.ToBuffer(),
-		})
-		destPort.nic.writeRawPacket(newPkt)
-		newPkt.DecRef()
+		entry.port.forward(pkt)
 	}
 
 	d := bridge.dispatcher
@@ -134,6 +124,25 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 		// bridge.mu to avoid circular locking.
 		d.DeliverNetworkPacket(protocol, pkt)
 	}
+}
+
+func (p *bridgePort) canForward(pkt *PacketBuffer, frameSize int) bool {
+	return p.nic.Enabled() && (pkt.GSOOptions.Type != GSONone || pkt.GROSegmentSize != 0 ||
+		frameSize <= int(p.nic.MTU())+header.EthernetMaximumSize)
+}
+
+func (p *bridgePort) forward(pkt *PacketBuffer) {
+	size := pkt.Size()
+	if !p.canForward(pkt, size) {
+		return
+	}
+	out := NewPacketBuffer(PacketBufferOptions{
+		ReserveHeaderBytes: int(p.nic.MaxHeaderLength()),
+		Payload:            pkt.ToBuffer(),
+	})
+	out.GSOOptions = pkt.GSOOptions
+	p.nic.writeRawPacket(out, size)
+	out.DecRef()
 }
 
 func (p *bridgePort) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
@@ -185,13 +194,14 @@ func (b *BridgeEndpoint) WritePackets(pkts PacketBufferList) (int, tcpip.Error) 
 	n := len(pktsSlice)
 	for _, p := range b.ports {
 		for _, pkt := range pktsSlice {
-			// In order to properly loop back to the inbound side we must create a
-			// fresh packet that only contains the underlying payload with no headers
-			// or struct fields set.
+			if !p.canForward(pkt, pkt.Size()+header.EthernetMinimumSize) {
+				continue
+			}
 			newPkt := NewPacketBuffer(PacketBufferOptions{
 				Payload:            pkt.ToBuffer(),
 				ReserveHeaderBytes: int(p.nic.MaxHeaderLength()),
 			})
+			newPkt.GSOOptions = pkt.GSOOptions
 			newPkt.EgressRoute = pkt.EgressRoute
 			newPkt.NetworkProtocolNumber = pkt.NetworkProtocolNumber
 			p.nic.writePacket(newPkt)

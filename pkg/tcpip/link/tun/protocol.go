@@ -24,6 +24,8 @@ const (
 	// PacketInfoHeaderSize is the size of the packet information header.
 	PacketInfoHeaderSize = 4
 
+	tunPktStrip = 0x0001
+
 	offsetFlags    = 0
 	offsetProtocol = 2
 )
@@ -41,13 +43,13 @@ type PacketInfoHeader []byte
 
 // Encode encodes f into h.
 func (h PacketInfoHeader) Encode(f *PacketInfoFields) {
-	binary.BigEndian.PutUint16(h[offsetFlags:][:2], f.Flags)
+	binary.NativeEndian.PutUint16(h[offsetFlags:][:2], f.Flags)
 	binary.BigEndian.PutUint16(h[offsetProtocol:][:2], uint16(f.Protocol))
 }
 
 // Flags returns the flag field in h.
 func (h PacketInfoHeader) Flags() uint16 {
-	return binary.BigEndian.Uint16(h[offsetFlags:])
+	return binary.NativeEndian.Uint16(h[offsetFlags:])
 }
 
 // Protocol returns the protocol field in h.

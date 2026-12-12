@@ -164,7 +164,7 @@ func TestDisabledRxStatsWhenNICDisabled(t *testing.T) {
 	// When the NIC is disabled, the only field that matters is the stats field.
 	// This test is limited to stats counter checks.
 	nic := nic{
-		stats: makeNICStats(tcpip.NICStats{}.FillIn()),
+		stats: makeNICStats(tcpip.NICStats{}.FillIn(), nil),
 	}
 
 	if got := nic.stats.local.DisabledRx.Packets.Value(); got != 0 {
@@ -204,8 +204,9 @@ func TestDisabledRxStatsWhenNICDisabled(t *testing.T) {
 
 func TestPacketWithUnknownNetworkProtocolNumber(t *testing.T) {
 	nic := nic{
-		stats:   makeNICStats(tcpip.NICStats{}.FillIn()),
-		enabled: atomicbitops.FromBool(true),
+		NetworkLinkEndpoint: &fwdTestLinkEndpoint{},
+		stats:               makeNICStats(tcpip.NICStats{}.FillIn(), nil),
+		enabled:             atomicbitops.FromBool(true),
 	}
 	// IPv4 isn't recognized since we haven't initialized the NIC with an IPv4
 	// endpoint.
@@ -224,7 +225,7 @@ func TestPacketWithUnknownNetworkProtocolNumber(t *testing.T) {
 func TestPacketWithUnknownTransportProtocolNumber(t *testing.T) {
 	nic := nic{
 		stack:   &Stack{},
-		stats:   makeNICStats(tcpip.NICStats{}.FillIn()),
+		stats:   makeNICStats(tcpip.NICStats{}.FillIn(), nil),
 		enabled: atomicbitops.FromBool(true),
 	}
 	// UDP isn't recognized since we haven't initialized the NIC with a UDP
@@ -244,7 +245,7 @@ func TestPacketWithUnknownTransportProtocolNumber(t *testing.T) {
 func TestMultiCounterStatsInitialization(t *testing.T) {
 	global := tcpip.NICStats{}.FillIn()
 	nic := nic{
-		stats: makeNICStats(global),
+		stats: makeNICStats(global, nil),
 	}
 	multi := nic.stats.multiCounterNICStats
 	local := nic.stats.local

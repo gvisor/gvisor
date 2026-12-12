@@ -109,6 +109,21 @@ func (b Ethernet) DestinationAddress() tcpip.LinkAddress {
 	return tcpip.LinkAddress(b[dstMAC:][:EthernetAddressSize])
 }
 
+// PacketType classifies the frame relative to the receiving interface.
+func (b Ethernet) PacketType(local tcpip.LinkAddress) tcpip.PacketType {
+	dst := b.DestinationAddress()
+	switch {
+	case dst == EthernetBroadcastAddress:
+		return tcpip.PacketBroadcast
+	case IsMulticastEthernetAddress(dst):
+		return tcpip.PacketMulticast
+	case dst == local:
+		return tcpip.PacketHost
+	default:
+		return tcpip.PacketOtherHost
+	}
+}
+
 // Type returns the "ethertype" field of the ethernet frame header.
 func (b Ethernet) Type() tcpip.NetworkProtocolNumber {
 	return tcpip.NetworkProtocolNumber(binary.BigEndian.Uint16(b[ethType:]))

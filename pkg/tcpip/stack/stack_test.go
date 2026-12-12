@@ -67,6 +67,243 @@ func TestClockResolution(t *testing.T) {
 	}
 }
 
+func TestNICGenerationTracksMembership(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	_, initial := s.NICInfoWithGeneration()
+	if err := s.CreateNIC(1, channel.New(0, 1500, "")); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	first, added := s.NICInfoWithGeneration()
+	if _, ok := first[1]; !ok || added == initial {
+		t.Fatalf("NIC 1 present = %t, generation %d -> %d, want new membership", ok, initial, added)
+	}
+	if err := s.SetNICMTU(1, 1400); err != nil {
+		t.Fatalf("SetNICMTU: %v", err)
+	}
+	if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 64))); err != nil {
+		t.Fatalf("WriteRawPacket: %v", err)
+	}
+	if info, got := s.NICInfoWithGeneration(); got != added || info[1].MTU != 1400 || info[1].TxDropped != 1 {
+		t.Errorf("after link updates: generation/MTU/drops = %d/%d/%d, want %d/1400/1", got, info[1].MTU, info[1].TxDropped, added)
+	}
+	if err := s.RemoveNIC(1); err != nil {
+		t.Fatalf("RemoveNIC: %v", err)
+	}
+	empty, removed := s.NICInfoWithGeneration()
+	if len(empty) != 0 || removed == added {
+		t.Fatalf("after removal: %d NICs, generation %d -> %d, want empty new generation", len(empty), added, removed)
+	}
+	if err := s.CreateNICWithOptions(1, channel.New(0, 1500, ""), stack.NICOptions{Kind: "tun"}); err != nil {
+		t.Fatalf("recreate NIC: %v", err)
+	}
+	_, replaced := s.NICInfoWithGeneration()
+	if replaced == added || replaced == removed {
+		t.Errorf("reused NIC ID has stale generation %d", replaced)
+	}
+	s.ResetConfig()
+	_, reset := s.NICInfoWithGeneration()
+	if reset == replaced {
+		t.Errorf("reset retained generation %d", reset)
+	}
+	s.Restore()
+	if restored, got := s.NICInfoWithGeneration(); got == reset || restored[1].Kind != "tun" {
+		t.Errorf("after restore: kind = %q, generation %d -> %d, want restored tun and new generation", restored[1].Kind, reset, got)
+	}
+}
+
+func TestOtherHostDropsAtIPIngress(t *testing.T) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}})
+	defer s.Destroy()
+	ep := channel.New(1, 1500, "")
+	if err := s.CreateNIC(1, ep); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	for i, proto := range []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber, header.IPv6ProtocolNumber} {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 64))})
+		pkt.PktType = tcpip.PacketOtherHost
+		ep.InjectInbound(proto, pkt)
+		pkt.DecRef()
+		info := s.NICInfo()[1]
+		want := uint64(i + 1)
+		if info.RxOtherHostDropped != want || info.RxDropped != 0 || info.RxPackets != want {
+			t.Errorf("after protocol %#x: RX other-host drops/ordinary drops/packets = %d/%d/%d, want %d/0/%d", proto, info.RxOtherHostDropped, info.RxDropped, info.RxPackets, want, want)
+		}
+	}
+}
+
+type singlePacketQDisc struct {
+	queued *stack.PacketBuffer
+}
+
+// WritePacket enqueues one packet until the queue is full.
+func (q *singlePacketQDisc) WritePacket(pkt *stack.PacketBuffer) tcpip.Error {
+	if q.queued != nil {
+		return &tcpip.ErrNoBufferSpace{}
+	}
+	q.queued = pkt.IncRef()
+	return nil
+}
+
+// Close releases the queued packet.
+func (q *singlePacketQDisc) Close() {
+	if q.queued != nil {
+		q.queued.DecRef()
+		q.queued = nil
+	}
+}
+
+func TestQDiscRejectionIsNotADeviceDrop(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	if err := s.CreateNICWithOptions(1, channel.New(1, 1500, ""), stack.NICOptions{QDisc: &singlePacketQDisc{}}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	if err := s.CreateNIC(2, channel.New(0, 1500, "")); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	write := func(id tcpip.NICID) tcpip.Error {
+		return s.WriteRawPacket(id, 0, buffer.MakeWithData(make([]byte, 64)))
+	}
+	if err := write(1); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	err := write(1)
+	if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok {
+		t.Fatalf("full qdisc: %v, want ErrNoBufferSpace", err)
+	}
+	if err := write(2); err != nil {
+		t.Fatalf("full link: %v", err)
+	}
+	info := s.NICInfo()
+	if got := info[1]; got.TxDropped != 0 || got.TxPackets != 0 || got.TxBytes != 0 {
+		t.Errorf("qdisc rejection = %d device drops/%d packets/%d bytes, want 0/0/0", got.TxDropped, got.TxPackets, got.TxBytes)
+	}
+	if got := info[2].TxDropped; got != 1 {
+		t.Errorf("full link TX drops = %d, want 1", got)
+	}
+	if got := s.Stats().NICs.TxPacketsDroppedNoBufferSpace.Value(); got != 2 {
+		t.Errorf("no-buffer-space drops = %d, want 2", got)
+	}
+}
+
+type packetTapLink struct {
+	*channel.Endpoint
+	dispatcher stack.NetworkDispatcher
+	received   int
+}
+
+// Attach implements stack.LinkEndpoint.
+func (e *packetTapLink) Attach(d stack.NetworkDispatcher) {
+	e.dispatcher = d
+	e.Endpoint.Attach(d)
+}
+
+// HandlePacket implements stack.PacketEndpoint.
+func (e *packetTapLink) HandlePacket(tcpip.NICID, tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {
+	e.received++
+}
+
+func TestUnclaimedIngressDrops(t *testing.T) {
+	const proto = 0x88b5
+	for _, test := range []struct {
+		name     string
+		nicTaps  bool
+		listener tcpip.NetworkProtocolNumber
+	}{
+		{name: "link tap", listener: header.EthernetProtocolAll},
+		{name: "NIC tap", nicTaps: true, listener: proto},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{})
+			defer s.Destroy()
+			ep := &packetTapLink{Endpoint: channel.New(0, 1500, "")}
+			if err := s.CreateNICWithOptions(1, ep, stack.NICOptions{DeliverLinkPackets: test.nicTaps}); err != nil {
+				t.Fatalf("CreateNICWithOptions: %v", err)
+			}
+			const size = 64
+			newFrame := func() *stack.PacketBuffer {
+				return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, size))})
+			}
+			unclaimed := newFrame()
+			defer unclaimed.DecRef()
+			ep.InjectInbound(proto, unclaimed)
+			if got := s.NICInfo()[1]; got.RxPackets != 1 || got.RxBytes != size || got.RxDropped != 1 || got.Stats.DisabledRx.Packets.Value() != 0 {
+				t.Errorf("unclaimed RX = %d packets/%d bytes/%d drops/%d disabled, want 1/%d/1/0", got.RxPackets, got.RxBytes, got.RxDropped, got.Stats.DisabledRx.Packets.Value(), size)
+			}
+
+			if err := s.RegisterPacketEndpoint(1, test.listener, ep); err != nil {
+				t.Fatalf("RegisterPacketEndpoint: %v", err)
+			}
+			claimed := newFrame()
+			defer claimed.DecRef()
+			if !test.nicTaps {
+				ep.dispatcher.DeliverLinkPacket(proto, claimed)
+				s.UnregisterPacketEndpoint(1, test.listener, ep)
+			}
+			ep.InjectInbound(proto, claimed)
+			if ep.received != 1 {
+				t.Errorf("tap received %d frames, want 1", ep.received)
+			}
+			if got := s.NICInfo()[1]; got.RxPackets != 2 || got.RxBytes != 2*size || got.RxDropped != 1 {
+				t.Errorf("RX after tap = %d packets/%d bytes/%d drops, want 2/%d/1", got.RxPackets, got.RxBytes, got.RxDropped, 2*size)
+			}
+		})
+	}
+}
+
+type readDuringMoveEndpoint struct {
+	*channel.Endpoint
+	tx stack.DeferredTX
+}
+
+// Capabilities completes a queued read while the destination NIC is being created.
+func (e *readDuringMoveEndpoint) Capabilities() stack.LinkEndpointCapabilities {
+	if !e.IsAttached() {
+		if pkt := e.Read(); pkt != nil {
+			e.tx.Complete(uint64(pkt.Size()))
+			pkt.DecRef()
+		}
+	}
+	return e.Endpoint.Capabilities()
+}
+
+func TestDeferredTXReadDuringNICMove(t *testing.T) {
+	src := stack.New(stack.Options{})
+	defer src.Destroy()
+	dst := stack.New(stack.Options{})
+	defer dst.Destroy()
+	ep := &readDuringMoveEndpoint{Endpoint: channel.New(1, 1500, "")}
+	if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Kind: "tun", DeferredTX: &ep.tx}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	const size = 64
+	if err := src.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, size))); err != nil {
+		t.Fatalf("WriteRawPacket: %v", err)
+	}
+	if got := src.NICInfo()[1].TxPackets; got != 0 {
+		t.Fatalf("TX before read = %d packets, want 0", got)
+	}
+	id, err := src.SetNICStack(1, dst)
+	if err != nil {
+		t.Fatalf("SetNICStack: %v", err)
+	}
+	if got := ep.NumQueued(); got != 0 {
+		t.Fatalf("queued frames after move = %d, want 0", got)
+	}
+	info := dst.NICInfo()[id]
+	if info.TxPackets != 1 || info.TxBytes != size {
+		t.Errorf("moved TX = %d packets/%d bytes, want 1/%d", info.TxPackets, info.TxBytes, size)
+	}
+	if err := dst.RemoveNIC(id); err != nil {
+		t.Fatalf("RemoveNIC: %v", err)
+	}
+	ep.tx.Complete(size)
+	if got := info.Stats.Tx.Packets.Value(); got != 1 {
+		t.Errorf("TX after final removal = %d packets, want 1", got)
+	}
+}
+
 func TestNICMTULimitsSurviveMove(t *testing.T) {
 	src := stack.New(stack.Options{})
 	defer src.Close()

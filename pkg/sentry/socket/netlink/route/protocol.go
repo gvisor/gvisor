@@ -17,6 +17,8 @@ package route
 
 import (
 	"bytes"
+	"maps"
+	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -91,21 +93,70 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	// The RTM_GETLINK dump response is a set of messages each containing
 	// an InterfaceInfoMessage followed by a set of netlink attributes.
 
-	// We always send back an NLMSG_DONE.
-	ms.Multi = true
+	return s.StartDump(ctx, ms, &linkDump{stack: s.Stack()})
+}
 
-	stack := s.Stack()
-	if stack == nil {
-		// No network devices.
-		return nil
+type versionedInterfaceStack interface {
+	// InterfacesWithGeneration returns the interfaces and their registration generation in one snapshot.
+	InterfacesWithGeneration() (map[int32]inet.Interface, uint64)
+}
+
+type linkDump struct {
+	stack      inet.Stack
+	indices    []int32
+	nextIndex  int32
+	generation uint64
+}
+
+func (d *linkDump) snapshot() (map[int32]inet.Interface, bool) {
+	var ifaces map[int32]inet.Interface
+	var generation uint64
+	if s, ok := d.stack.(versionedInterfaceStack); ok {
+		ifaces, generation = s.InterfacesWithGeneration()
+		if d.nextIndex != 0 && generation == d.generation {
+			return ifaces, false
+		}
+	} else {
+		ifaces = d.stack.Interfaces()
 	}
 
-	ifaces := stack.Interfaces()
-	for _, idx := range stack.InterfaceIDs() {
-		p.AddNewLinkMessage(ms, idx, ifaces[idx])
-	}
+	indices := slices.Sorted(maps.Keys(ifaces))
+	changed := d.nextIndex != 0 && (generation != d.generation || !slices.Equal(indices, d.indices))
+	d.indices = indices
+	d.generation = generation
+	return ifaces, changed
+}
 
-	return nil
+// DumpChunk implements netlink.Dumper.DumpChunk.
+func (d *linkDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
+	if d.stack == nil {
+		return false, nil
+	}
+	ifaces, changed := d.snapshot()
+	var flags uint16
+	if changed {
+		flags = linux.NLM_F_DUMP_INTR
+	}
+	start, _ := slices.BinarySearch(d.indices, d.nextIndex)
+	for _, idx := range d.indices[start:] {
+		n := len(chunk.Messages)
+		m := chunk.AddMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWLINK, Flags: flags})
+		writeLinkInfo(m, idx, ifaces[idx])
+		limit -= netlink.MessageSize(m)
+		if limit < 0 && n != 0 {
+			chunk.Messages = chunk.Messages[:n]
+			d.nextIndex = idx
+			return true, nil
+		}
+		flags = 0
+	}
+	return false, nil
+}
+
+// DumpDone implements netlink.Dumper.DumpDone.
+func (d *linkDump) DumpDone() {
+	d.stack = nil
+	d.indices = nil
 }
 
 // getLinks handles RTM_GETLINK requests.
@@ -271,6 +322,10 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 		var nestedAttrs nlmsg.NestedAttr
 		nestedAttrs.PutAttrString(linux.IFLA_INFO_KIND, i.Kind)
 		m.PutNestedAttr(linux.IFLA_LINKINFO, nestedAttrs)
+	}
+
+	if i.Stats != nil {
+		writeLinkStats(m, i.Stats)
 	}
 
 	// TODO(gvisor.dev/issue/578): There are many more attributes.
