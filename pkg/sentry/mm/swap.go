@@ -138,9 +138,10 @@ func (mm *MemoryManager) dropPMALocked(pseg pmaIterator) pmaIterator {
 	p := pseg.ValuePtr()
 	if p.nonresident {
 		mm.swappedBytes -= uint64(pseg.Range().Length())
+		mm.mf.DecSwapRef(pseg.fileRange())
 	} else {
 		mm.removeRSSLocked(pseg.Range())
+		p.file.DecRef(pseg.fileRange())
 	}
-	p.file.DecRef(pseg.fileRange())
 	return mm.pmas.Remove(pseg).NextSegment()
 }

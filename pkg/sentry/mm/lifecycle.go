@@ -95,10 +95,9 @@ func (mm *MemoryManager) isolatePMAToVMALocked(pseg pmaIterator, vseg vmaIterato
 //
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) abortForkLocked(ctx context.Context, droppedIDs []memmap.MappingIdentity) []memmap.MappingIdentity {
-	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
-		pseg.ValuePtr().file.DecRef(pseg.fileRange())
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); {
+		pseg = mm.dropPMALocked(pseg)
 	}
-	mm.pmas.RemoveAll()
 	// Fork still exclusively owns mm2's VMA and mapping-accounting
 	// state. AddMapping only exposes its activeMu-protected
 	// invalidation state.
@@ -331,13 +330,12 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		}
 		fr := srcpseg.fileRange()
 		// srcpseg.ValuePtr().file == mm.mf since pma.private == true.
-		mm.mf.IncRef(fr, charge.ID())
 		addrRange := srcpseg.Range()
 		if pma.nonresident {
-			// The file reference also keeps the swap slot alive. The first
-			// fault restores the shared backing before any COW break.
+			mm.mf.IncSwapRef(fr)
 			mm2.swappedBytes += uint64(addrRange.Length())
 		} else {
+			mm.mf.IncRef(fr, charge.ID())
 			mm2.addRSSLocked(addrRange)
 		}
 		dstpgap = mm2.pmas.Insert(dstpgap, addrRange, *pma).NextGap()

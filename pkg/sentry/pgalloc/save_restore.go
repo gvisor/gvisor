@@ -89,8 +89,9 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 			KnownCommitted: val.knownCommitted,
 		}
 		if val.swap != nil {
-			pb.Version = 2
+			pb.Version = 3
 			entry.SwapData = val.swap.data
+			entry.SwapRefs = val.swap.refs
 		}
 		pb.MemAcct = append(pb.MemAcct, entry)
 	}
@@ -126,7 +127,7 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 }
 
 func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) error {
-	if pb.Version != 1 && pb.Version != 2 {
+	if pb.Version < 1 || pb.Version > 3 {
 		return fmt.Errorf("unsupported MemoryFileMetadataProto version %d", pb.Version)
 	}
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
@@ -141,6 +142,14 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	}
 	f.chunks.Store(&chunks)
 
+	f.unfreeSmall.RemoveAll()
+	for _, s := range pb.UnfreeSmall {
+		f.unfreeSmall.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs})
+	}
+	f.unfreeHuge.RemoveAll()
+	for _, s := range pb.UnfreeHuge {
+		f.unfreeHuge.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs})
+	}
 	f.memAcct.RemoveAll()
 	var scratch []byte
 	for _, s := range pb.MemAcct {
@@ -150,10 +159,28 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 			memCgID:        s.MemCgId,
 			knownCommitted: s.KnownCommitted,
 		}
+		if s.SwapRefs != 0 && (pb.Version < 3 || len(s.SwapData) == 0) {
+			return fmt.Errorf("unexpected swap references for %v", fr)
+		}
 		if len(s.SwapData) != 0 {
-			if pb.Version != 2 || ma.knownCommitted || ma.kind != usage.Anonymous ||
+			if pb.Version < 2 || (pb.Version == 2 && ma.knownCommitted) || ma.kind != usage.Anonymous ||
 				!fr.WellFormed() || !hostarch.IsPageAligned(fr.Start) || fr.Length() != uint64(hostarch.PageSize) || fr.End > f.TotalSize() {
 				return fmt.Errorf("invalid swapped memory range %v", fr)
+			}
+			unfree := &f.unfreeSmall
+			if chunks[fr.Start/chunkSize].huge {
+				unfree = &f.unfreeHuge
+			}
+			uf := unfree.FindSegment(fr.Start)
+			if !uf.Ok() || uf.End() < fr.End {
+				return fmt.Errorf("missing backing for swapped range %v", fr)
+			}
+			refs := s.SwapRefs
+			if pb.Version == 2 {
+				refs = uf.ValuePtr().refs
+			}
+			if refs == 0 || refs > uf.ValuePtr().refs || (!ma.knownCommitted && refs != uf.ValuePtr().refs) {
+				return fmt.Errorf("invalid swap reference count %d for %v", refs, fr)
 			}
 			slot, err := f.swap.reserve(s.SwapData)
 			if err != nil {
@@ -165,20 +192,13 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 			if err := f.swap.read(slot, scratch); err != nil {
 				return fmt.Errorf("invalid swap data at %v: %w", fr, err)
 			}
+			slot.refs = refs
 			ma.swap = slot
 		}
 		f.memAcct.InsertRange(fr, ma)
 	}
 	if uint64(f.swap.pages) != pb.SwapPages {
 		return fmt.Errorf("loaded %d swap slots, metadata specifies %d", f.swap.pages, pb.SwapPages)
-	}
-	f.unfreeSmall.RemoveAll()
-	for _, s := range pb.UnfreeSmall {
-		f.unfreeSmall.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs})
-	}
-	f.unfreeHuge.RemoveAll()
-	for _, s := range pb.UnfreeHuge {
-		f.unfreeHuge.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unfreeInfo{refs: s.Refs})
 	}
 	f.unwasteSmall.RemoveAll()
 	for _, s := range pb.UnwasteSmall {
@@ -512,10 +532,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		switch {
 		case scanErr != nil:
 			// Keep resetting commitSeq above; the save fails below.
-		case ma.swap != nil:
-			// The compressed slot, not the hole in the backing file, is authoritative.
+		case ma.swap != nil && !wasCommitted:
 			alreadyUncommittedBytes += fr.Length()
-		case wasCommitted && !opts.ExcludeCommittedZeroPages:
+		case wasCommitted && (ma.swap != nil || !opts.ExcludeCommittedZeroPages):
 			alreadyCommittedBytes += fr.Length()
 			maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)
 		case wasCommitted:

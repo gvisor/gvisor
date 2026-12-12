@@ -302,8 +302,6 @@ type memAcctInfo struct {
 	memCgID          uint32
 	reclaimableCache bool
 
-	// swap holds the only copy of a nonresident anonymous page. Its file
-	// offset stays allocated until the last mapping drops its reference.
 	swap *swapPage
 
 	// knownCommitted is true if represented pages are definitely committed.
@@ -1421,7 +1419,11 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 	if asyncLoadTempRef {
 		f.asyncLoadTempRefs.RemoveFullRange(fr)
 	}
+	f.decRefLocked(fr)
+}
 
+// +checklocks:f.mu
+func (f *MemoryFile) decRefLocked(fr memmap.FileRange) {
 	haveWaste := false
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unwaste := &f.unwasteSmall
@@ -1436,6 +1438,9 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 				panic(fmt.Sprintf("DecRef(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
 			}
 			uf.refs--
+			if uf.refs != 0 && f.swap.pages != 0 && f.asyncPageLoad.Load() == nil {
+				f.discardSwapCacheLocked(ufseg.Range(), uf.refs)
+			}
 			if uf.refs == 0 {
 				// Mark these pages as waste.
 				wasteFR := ufseg.Range()
