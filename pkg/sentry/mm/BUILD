@@ -147,9 +147,6 @@ go_library(
         "vma.go",
         "vma_set.go",
     ],
-    imports = [
-        "gvisor.dev/gvisor/pkg/sentry/checkpoint",
-    ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
         "//pkg/abi/linux",

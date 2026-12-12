@@ -20,6 +20,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
@@ -156,20 +157,28 @@ func (v *vma) loadRealPerms(_ goContext.Context, b int) {
 	}
 }
 
-func (p *pma) saveFile() checkpoint.ResourceID {
-	mf, ok := p.file.(*pgalloc.MemoryFile)
-	if !ok {
-		// InvalidateUnsavable should have caused all such pmas to be
-		// invalidated.
-		panic(fmt.Sprintf("Can't save pma with non-MemoryFile of type %T", p.file))
-	}
-	if !mf.IsSavable() {
-		panic(fmt.Sprintf("Can't save pma because its MemoryFile is not savable: %v", mf))
-	}
-	return mf.ResourceID()
+// +stateify savable
+type savedPMAFile struct {
+	resourceID checkpoint.ResourceID
+	stable     memmap.File
 }
 
-func (p *pma) loadFile(ctx goContext.Context, resourceID checkpoint.ResourceID) {
+func (p *pma) saveFile() savedPMAFile {
+	if mf, ok := p.file.(*pgalloc.MemoryFile); ok && mf.IsSavable() {
+		return savedPMAFile{resourceID: mf.ResourceID()}
+	}
+	if f, ok := p.file.(interface{ StableMapping() bool }); ok && f.StableMapping() {
+		return savedPMAFile{stable: p.file}
+	}
+	panic(fmt.Sprintf("Can't save pma with unsavable file of type %T", p.file))
+}
+
+func (p *pma) loadFile(ctx goContext.Context, saved savedPMAFile) {
+	if saved.stable != nil {
+		p.file = saved.stable
+		return
+	}
+	resourceID := saved.resourceID
 	if !resourceID.Ok() {
 		p.file = pgalloc.MemoryFileFromContext(ctx)
 		return
