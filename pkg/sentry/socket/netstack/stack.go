@@ -89,12 +89,13 @@ func makeInterfaceInfo(ni *stack.NICInfo) inet.Interface {
 		Master:     uint32(ni.Primary),
 		Kind:       ni.Kind,
 		Stats: &inet.LinkStats{
-			0: ni.RxPackets,
-			1: ni.TxPackets,
-			2: ni.RxBytes,
-			3: ni.TxBytes,
-			6: ni.RxDropped,
-			7: ni.TxDropped,
+			0:  ni.RxPackets,
+			1:  ni.TxPackets,
+			2:  ni.RxBytes,
+			3:  ni.TxBytes,
+			6:  ni.RxDropped,
+			7:  ni.TxDropped,
+			24: ni.RxOtherHostDropped,
 		},
 	}
 }

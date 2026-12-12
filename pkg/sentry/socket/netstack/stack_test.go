@@ -152,9 +152,9 @@ func TestVethCountsEthernetFrame(t *testing.T) {
 	})
 }
 
-func newVethStack(t *testing.T) *netstack.Stack {
+func newVethStack(t *testing.T, protocols ...stack.NetworkProtocolFactory) *netstack.Stack {
 	t.Helper()
-	s := netstack.NewStack(stack.New(stack.Options{}), 1)
+	s := netstack.NewStack(stack.New(stack.Options{NetworkProtocols: protocols}), 1)
 	t.Cleanup(s.Stack.Destroy)
 	tx, rx := veth.NewPair(1500, 1)
 	t.Cleanup(tx.Close)
@@ -164,6 +164,39 @@ func newVethStack(t *testing.T) *netstack.Stack {
 		}
 	}
 	return s
+}
+
+// TestVethIPv4OtherHostDrops distinguishes IPv4 MAC mismatches from ordinary RX drops.
+func TestVethIPv4OtherHostDrops(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newVethStack(t, ipv4.NewProtocol)
+		const other = tcpip.LinkAddress("\x00\x11\x22\x33\x44\x55")
+		peer := s.Stack.NICInfo()[2].LinkAddress
+		for _, dst := range []tcpip.LinkAddress{other, peer} {
+			ip := make(header.IPv4, header.IPv4MinimumSize)
+			ip.Encode(&header.IPv4Fields{
+				TotalLength: header.IPv4MinimumSize,
+				TTL:         64,
+				SrcAddr:     netip.MustParseAddr("192.0.2.1"),
+				DstAddr:     netip.MustParseAddr("192.0.2.2"),
+			})
+			ip.SetChecksum(^ip.CalculateChecksum())
+			if err := s.Stack.WritePacketToRemote(1, dst, ipv4.ProtocolNumber, buffer.MakeWithData(ip)); err != nil {
+				t.Fatalf("WritePacketToRemote(%s): %v", dst, err)
+			}
+			synctest.Wait()
+			ifaces := s.Interfaces()
+			if got := ifaces[2].Stats; got[24] != 1 || got[6] != 0 {
+				t.Errorf("after sending to %s: peer rx_otherhost_dropped = %d, rx_dropped = %d, want 1, 0", dst, got[24], got[6])
+			}
+			if got := ifaces[1].Stats[24]; got != 0 {
+				t.Errorf("sender rx_otherhost_dropped = %d, want 0", got)
+			}
+		}
+		if got := s.Stack.Stats().IP.PacketsReceived.Value(); got != 1 {
+			t.Errorf("IPv4 packets received = %d, want only the peer-addressed packet", got)
+		}
+	})
 }
 
 func TestVethDropsToDisabledPeer(t *testing.T) {
