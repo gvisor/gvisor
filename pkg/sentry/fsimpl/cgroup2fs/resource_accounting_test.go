@@ -346,9 +346,10 @@ func TestMemoryMaxReclaimsNewSiblingPressure(t *testing.T) {
 	fill(first.id, 0)
 	cache.afterEvict = func() {
 		cache.afterEvict = nil
-		root.fs.treeMu.Lock()
-		root.fs.treeMu.Unlock()
-		fill(second.id, 2*page)
+		b.fs.treeMu.Lock()
+		id := b.ctrls[kernel.Cgroup2Memory].(*memory).id
+		b.fs.treeMu.Unlock()
+		fill(id, 2*page)
 	}
 	root.checkMemoryLimits(ctx, []*memory{first, second})
 	if cache.afterEvict != nil || !cache.pages.IsEmpty() {
