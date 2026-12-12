@@ -92,6 +92,7 @@ func (mm *MemoryManager) isolatePMAToVMALocked(pseg pmaIterator, vseg vmaIterato
 //
 // Preconditions:
 //   - mm must not yet be visible outside of Fork.
+//   - All child address-space translations must already have been synchronously unmapped.
 //
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) abortForkLocked(ctx context.Context, droppedIDs []memmap.MappingIdentity) []memmap.MappingIdentity {
@@ -225,14 +226,14 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	if dontforks || mm.hasPinned {
 		defer mm.pmas.MergeInsideRange(mm.applicationAddrRange())
 	}
+	writeProtect := mm.protectASLocked
+	if parent, ok := mm.as.(interface {
+		WriteProtectForFork(hostarch.AddrRange, hostarch.AccessType) error
+	}); ok {
+		writeProtect = parent.WriteProtectForFork
+	}
 	srcvseg := mm.vmas.FirstSegment()
 	dstpgap := mm2.pmas.FirstGap()
-	var unmapAR hostarch.AddrRange
-	defer func() {
-		if unmapAR.Length() != 0 {
-			mm.unmapASLocked(unmapAR)
-		}
-	}()
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	for srcpseg := mm.pmas.FirstSegment(); srcpseg.Ok(); srcpseg = srcpseg.NextSegment() {
 		pma := srcpseg.ValuePtr()
@@ -309,24 +310,16 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		}
 
 		if !pma.needCOW {
-			pma.needCOW = true
 			if pma.effectivePerms.Write {
-				// We don't want to unmap the whole address space, even though
-				// doing so would reduce calls to unmapASLocked(), because mm
-				// will most likely continue to be used after the fork, so
-				// unmapping pmas unnecessarily will result in extra page
-				// faults. But we do want to merge consecutive AddrRanges
-				// across pma boundaries.
-				if unmapAR.End == srcpseg.Start() {
-					unmapAR.End = srcpseg.End()
-				} else {
-					if unmapAR.Length() != 0 {
-						mm.unmapASLocked(unmapAR)
-					}
-					unmapAR = srcpseg.Range()
+				perms := pma.effectivePerms
+				perms.Write = false
+				if err := writeProtect(srcpseg.Range(), perms); err != nil {
+					droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
+					return nil, err
 				}
-				pma.effectivePerms.Write = false
+				pma.effectivePerms = perms
 			}
+			pma.needCOW = true
 			pma.maxPerms.Write = false
 		}
 		fr := srcpseg.fileRange()
@@ -363,11 +356,70 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	}
 	mm2.capturedInvalidations = nil
 
+	if source, ok := mm.as.(forkTranslationSpace); ok {
+		if err := mm2.inheritForkTranslationsLocked(ctx, source); err != nil {
+			mm2.unmapASLocked(mm2.applicationAddrRange())
+			droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
+			return nil, err
+		}
+	}
+
 	if mm2.executable != nil {
 		mm2.executable.IncRef()
 		mm2.executable.DenyWriteAccess()
 	}
 	return mm2, nil
+}
+
+// forkTranslationSpace is an optional ring0 capability implemented by a
+// platform address space. VisitForkTranslations visits only actual valid or
+// parked ranges, invoking its callback synchronously under the parent
+// address-space lock and does not retain it; the callback must not reenter
+// the source. Visited ranges are disjoint. MapForkTranslation is confined
+// to the unpublished child; it must not be called for a published address
+// space.
+type forkTranslationSpace interface {
+	VisitForkTranslations(hostarch.AddrRange, func(hostarch.AddrRange) error) error
+	MapForkTranslation(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType) error
+}
+
+// inheritForkTranslationsLocked installs translations visited by source into
+// mm, the unpublished child. The caller holds both parent and child activeMu
+// exclusively. Only ranges actually visited by source are installed; PMA
+// coverage alone and source physical addresses are never used.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) inheritForkTranslationsLocked(ctx context.Context, source forkTranslationSpace) error {
+	first := mm.pmas.FirstSegment()
+	if !first.Ok() {
+		return nil
+	}
+	return source.VisitForkTranslations(hostarch.AddrRange{Start: first.Start(), End: mm.pmas.LastSegment().End()}, func(present hostarch.AddrRange) error {
+		return mm.installForkTranslationsLocked(ctx, present) // +checklocksignore: The synchronous visitor runs with the child activeMu held.
+	})
+}
+
+// installForkTranslationsLocked installs translations for the visited range
+// present in mm, installing a translation for each overlapping PMA range.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) installForkTranslationsLocked(ctx context.Context, present hostarch.AddrRange) error {
+	child := mm.as.(forkTranslationSpace)
+	for pseg := mm.pmas.LowerBoundSegment(present.Start); pseg.Ok() && pseg.Start() < present.End; pseg = pseg.NextSegment() {
+		pma := pseg.ValuePtr()
+		perms := pma.effectivePerms
+		if pma.needCOW {
+			perms.Write = false
+		}
+		ar := pseg.Range().Intersect(present)
+		if err := child.MapForkTranslation(ar.Start, pma.file, pseg.fileRangeOf(ar), perms); err != nil {
+			return err
+		}
+		if ctx.Killed() {
+			return linuxerr.EINTR
+		}
+	}
+	return nil
 }
 
 // forkCopyPMALocked copies the contents of the private pma represented by

@@ -47,6 +47,8 @@ go_library(
         "filters.go",
         "filters_amd64.go",
         "filters_arm64.go",
+        "fpstate_amd64.go",
+        "fpstate_arm64.go",
         "lib_amd64.s",
         "lib_arm64.s",
         "metrics.go",

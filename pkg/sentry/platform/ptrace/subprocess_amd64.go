@@ -23,8 +23,10 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
 const (
@@ -226,4 +228,49 @@ func probeSeccomp() bool {
 }
 
 func (s *subprocess) arm64SyscallWorkaround(t *thread, regs *arch.Registers) {
+}
+
+var faultTrapInstruction = []byte{0xcc} // INT3
+
+//go:nosplit
+func capturesFault(sig linux.Signal) bool {
+	switch sig {
+	case linux.SIGSEGV, linux.SIGBUS, linux.SIGILL, linux.SIGFPE, linux.SIGTRAP:
+		return true
+	default:
+		return false
+	}
+}
+
+func setFaultStack(regs *arch.Registers, top uintptr) {
+	regs.Rsp = uint64(top)
+}
+
+func (t *thread) nativeFault(regs *arch.Registers, trap, info *linux.SignalInfo) (platform.Fault, error) {
+	if regs.Rip != uint64(faultTrapPC)+1 || trap.Code != linux.SI_KERNEL {
+		return platform.Fault{}, fmt.Errorf("unexpected amd64 ptrace fault handler trap: rip=%#x code=%d", regs.Rip, trap.Code)
+	}
+	const errorOffset = 192 // offsetof(ucontext, uc_mcontext.gregs[REG_ERR])
+	var words [32]byte      // REG_ERR, REG_TRAPNO, REG_OLDMASK, REG_CR2
+	if err := t.peekFaultFrame(uintptr(regs.Rdx)+errorOffset, words[:]); err != nil {
+		return platform.Fault{}, err
+	}
+	raw := arch.HardwareFault{
+		Address:  hostarch.ByteOrder.Uint64(words[24:]),
+		Syndrome: hostarch.ByteOrder.Uint64(words[:8]),
+		Vector:   hostarch.ByteOrder.Uint64(words[8:16]),
+		Valid:    true,
+	}
+	fault := platform.Fault{Hardware: raw}
+	if raw.Vector == 14 && info.Signo == int32(linux.SIGSEGV) {
+		switch {
+		case raw.Syndrome&linux.X86_PF_INSTR != 0:
+			fault.Access = hostarch.Execute
+		case raw.Syndrome&linux.X86_PF_WRITE != 0:
+			fault.Access = hostarch.Write
+		default:
+			fault.Access = hostarch.Read
+		}
+	}
+	return fault, nil
 }

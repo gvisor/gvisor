@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library", "proto_library")
+load("//tools:defs.bzl", "go_library", "go_test", "proto_library")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -39,6 +39,20 @@ go_library(
         "//pkg/rand",
         "//pkg/sentry/arch/fpu",
         "//pkg/sentry/limits",
+        "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "arch_test",
+    srcs = ["signal_arm64_test.go"],
+    embed = [":arch"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/cpuid",
+        "//pkg/hostarch",
+        "//pkg/sentry/arch/fpu",
         "//pkg/usermem",
         "@org_golang_x_sys//unix:go_default_library",
     ],

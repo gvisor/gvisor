@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
@@ -193,10 +194,26 @@ func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 	info.SetAddr(addr)
 }
 
+func userSError(syndrome uint64, info *linux.SignalInfo) (platform.Fault, error) {
+	iss := syndrome & _ESR_ELx_ISS_MASK
+	var record arch.HardwareFault
+	switch {
+	case iss == _ESR_ELx_SERR_NMI:
+		// Injected host backing failure, no guest hardware record.
+	case iss&(_ESR_ELx_IDS|_ESR_ELx_FSC) == _ESR_ELx_FSC_SERROR:
+		// SError does not update FAR_EL1.
+		record = arch.HardwareFault{Syndrome: syndrome, Vector: uint64(ring0.El0Err), Valid: true}
+	default:
+		return platform.Fault{}, platform.ErrContextInterrupt
+	}
+	*info = linux.SignalInfo{Signo: int32(unix.SIGBUS), Code: linux.BUS_ADRERR}
+	return platform.Fault{Hardware: record}, platform.ErrContextSignal
+}
+
 // fault generates an appropriate fault return.
 //
 //go:nosplit
-func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) fault(vector ring0.Vector, signal int32, info *linux.SignalInfo) (platform.Fault, error) {
 	bluepill(c) // Probably no-op, but may not be.
 	faultAddr := c.FaultAddr()
 	code, user := c.ErrorCode()
@@ -204,7 +221,7 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 		// The last fault serviced by this CPU was not a user
 		// fault, so we can't reliably trust the faultAddr or
 		// the code provided here. We need to re-execute.
-		return hostarch.NoAccess, platform.ErrContextInterrupt
+		return platform.Fault{}, platform.ErrContextInterrupt
 	}
 
 	// Reset the pointed SignalInfo.
@@ -213,6 +230,18 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 	accessType := hostarch.AccessType{}
 	if signal == int32(unix.SIGSEGV) {
 		accessType = hostarch.ESRAccessType(uint64(code))
+	}
+
+	if signal == int32(unix.SIGSEGV) && hostarch.UntaggedUserAddr(hostarch.Addr(faultAddr)) >= hostarch.Addr(ring0.MaximumUserAddress) {
+		class := (code & _ESR_ELx_EC_MASK) >> _ESR_ELx_EC_SHIFT
+		switch class {
+		case _ESR_ELx_EC_IABT_LOW:
+			code = (code & (_ESR_ELx_EC_MASK | _ESR_ELx_IL)) | _ESR_SEGV_MAPERR_L0
+		case _ESR_ELx_EC_DABT_LOW:
+			code = (code & (_ESR_ELx_EC_MASK | _ESR_ELx_IL | _ESR_ELx_CM | _ESR_ELx_WNR)) | _ESR_SEGV_MAPERR_L0
+		default:
+			code = 0
+		}
 	}
 
 	ret := code & _ESR_ELx_FSC
@@ -225,7 +254,23 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 		info.Code = 2
 	}
 
-	return accessType, platform.ErrContextSignal
+	// The !user guard above ensures the captured FAR/ESR can be trusted,
+	// so the hardware fault is always valid past that point.
+	raw := arch.HardwareFault{
+		Address:  uint64(faultAddr),
+		Syndrome: uint64(code),
+		Vector:   uint64(vector),
+		Valid:    true,
+	}
+	fault := platform.Fault{
+		Access:      accessType,
+		Hardware:    raw,
+		LatchPolicy: platform.FaultLatchRecord,
+	}
+	if signal == int32(unix.SIGILL) {
+		fault.LatchPolicy = platform.FaultLatchClearAddress
+	}
+	return fault, platform.ErrContextSignal
 }
 
 // initVCPUCounts sets m.userVCPUs and m.maxVCPUs.

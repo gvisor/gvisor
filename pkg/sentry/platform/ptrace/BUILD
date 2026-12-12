@@ -22,6 +22,8 @@ go_library(
         "ptrace_amd64.go",
         "ptrace_arm64.go",
         "ptrace_arm64_unsafe.go",
+        "ptrace_fpstate_amd64.go",
+        "ptrace_fpstate_arm64.go",
         "ptrace_unsafe.go",
         "stub_amd64.s",
         "stub_arm64.s",
@@ -64,5 +66,8 @@ go_test(
     size = "small",
     srcs = ["stubfilter_test.go"],
     embed = [":ptrace"],
-    deps = ["//pkg/sentry/platform/ptrace/stubfilter"],
+    deps = [
+        "//pkg/seccomp",
+        "//pkg/sentry/platform/ptrace/stubfilter",
+    ],
 )

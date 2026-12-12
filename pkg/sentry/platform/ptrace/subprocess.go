@@ -140,6 +140,18 @@ func (tp *threadPool) lookupOrCreate(currentTID int32, newThread func() *thread)
 type subprocess struct {
 	platform.NoAddressSpaceIO
 
+	// mappings manages the native mappings in the subprocess.
+	mappings platform.NativeMappings
+
+	// faultMu prevents any guest sibling from accessing a native signal
+	// frame while its stack is mapped in the shared tracee mm.
+	faultMu           sync.Mutex
+	faultCond         *sync.Cond
+	running           map[*thread]struct{}
+	faultWaiters      int
+	faultCapturing    bool
+	faultCaptureCount uint64
+
 	// requests is used to signal creation of new threads.
 	requests chan chan *thread
 
@@ -149,13 +161,6 @@ type subprocess struct {
 	// syscallThreads are reserved for syscalls (except clone, which is
 	// handled in the dedicated goroutine corresponding to requests above).
 	syscallThreads threadPool
-
-	// mu protects the following fields.
-	mu sync.Mutex
-
-	// contexts is the set of contexts for which it's possible that
-	// context.lastFaultSP == this subprocess.
-	contexts map[*context]struct{}
 }
 
 // newSubprocess returns a usable subprocess.
@@ -239,8 +244,10 @@ func newSubprocess(create func() (*thread, error)) (*subprocess, error) {
 		syscallThreads: threadPool{
 			threads: make(map[int32]*thread),
 		},
-		contexts: make(map[*context]struct{}),
 	}
+
+	sp.faultCond = sync.NewCond(&sp.faultMu)
+	sp.running = make(map[*thread]struct{})
 
 	sp.unmap()
 	return sp, nil
@@ -288,6 +295,58 @@ func (s *subprocess) newThread() *thread {
 
 	// Return the new thread, which is now bound.
 	return t
+}
+
+func (s *subprocess) enterGuest(t *thread) {
+	s.faultMu.Lock()
+	defer s.faultMu.Unlock()
+	for s.faultWaiters != 0 {
+		s.faultCond.Wait()
+	}
+	s.running[t] = struct{}{}
+}
+
+func (s *subprocess) leaveGuest(t *thread) {
+	s.faultMu.Lock()
+	defer s.faultMu.Unlock()
+	delete(s.running, t)
+	if len(s.running) == 0 && s.faultWaiters != 0 {
+		s.faultCond.Broadcast()
+	}
+}
+
+func (s *subprocess) FaultCaptureCount() uint64 {
+	s.faultMu.Lock()
+	defer s.faultMu.Unlock()
+	return s.faultCaptureCount
+}
+
+func (s *subprocess) beginFaultCapture(t *thread) {
+	s.faultMu.Lock()
+	defer s.faultMu.Unlock()
+	s.faultCaptureCount++
+	delete(s.running, t)
+	s.faultWaiters++
+	if s.faultWaiters == 1 {
+		for peer := range s.running {
+			peer.NotifyInterrupt()
+		}
+	}
+	if len(s.running) == 0 {
+		s.faultCond.Broadcast()
+	}
+	for len(s.running) != 0 || s.faultCapturing {
+		s.faultCond.Wait()
+	}
+	s.faultCapturing = true
+}
+
+func (s *subprocess) finishFaultCapture() {
+	s.faultMu.Lock()
+	defer s.faultMu.Unlock()
+	s.faultCapturing = false
+	s.faultWaiters--
+	s.faultCond.Broadcast()
 }
 
 // attach attaches to the thread.
@@ -508,10 +567,42 @@ func (t *thread) NotifyInterrupt() {
 	unix.Tgkill(int(t.tgid), int(t.tid), unix.Signal(platform.SignalInterrupt))
 }
 
+func (c *context) resolveAnonymousFault(ctx pkgcontext.Context, mm platform.MemoryManager, ip hostarch.Addr) bool {
+	if c.signalInfo.Signo != int32(linux.SIGSEGV) || c.signalInfo.Code != linux.SEGV_MAPERR {
+		return false
+	}
+	resolver, ok := mm.(interface {
+		ResolveAnonymousUserFault(pkgcontext.Context, hostarch.Addr, hostarch.AccessType) bool
+	})
+	if !ok {
+		return false
+	}
+	addr := hostarch.UntaggedUserAddr(hostarch.Addr(c.signalInfo.Addr()))
+	ip = hostarch.UntaggedUserAddr(ip)
+	access := hostarch.ReadWrite
+	const maxInstructionLength = 15
+	access.Execute = addr.RoundDown() == ip.RoundDown() || (addr >= ip && addr-ip < maxInstructionLength)
+	return resolver.ResolveAnonymousUserFault(ctx, addr, access)
+}
+
+func (s *subprocess) resolveOrCaptureFault(ctx pkgcontext.Context, mm platform.MemoryManager, c *context, ac *arch.Context64, t *thread) (platform.Fault, error) {
+	if accounting, ok := ctx.(interface {
+		PlatformFaultStart()
+		PlatformFaultFinish()
+	}); ok {
+		accounting.PlatformFaultStart()
+		defer accounting.PlatformFaultFinish()
+	}
+	if c.resolveAnonymousFault(ctx, mm, hostarch.Addr(ac.IP())) {
+		return platform.Fault{Resolved: true}, nil
+	}
+	return s.captureFault(t, &ac.StateData().Regs, &c.signalInfo)
+}
+
 // switchToApp is called from the main SwitchToApp entrypoint.
 //
 // This function returns true on a system call, false on a signal.
-func (s *subprocess) switchToApp(c *context, ac *arch.Context64) (bool, error) {
+func (s *subprocess) switchToApp(ctx pkgcontext.Context, mm platform.MemoryManager, c *context, ac *arch.Context64) (bool, error) {
 	// Lock the thread for ptrace operations.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -551,6 +642,9 @@ func (s *subprocess) switchToApp(c *context, ac *arch.Context64) (bool, error) {
 	if err := t.setTLS(&tls); err != nil {
 		return false, fmt.Errorf("ptrace set tls (%+v) failed: %w", tls, err)
 	}
+
+	s.enterGuest(t)
+	defer s.leaveGuest(t)
 
 	for {
 		// Start running until the next system call.
@@ -611,10 +705,20 @@ func (s *subprocess) switchToApp(c *context, ac *arch.Context64) (bool, error) {
 		// either delivered from the kernel or from this process. We
 		// don't respect other signals.
 		if c.signalInfo.Code > 0 {
+			if capturesFault(linux.Signal(c.signalInfo.Signo)) {
+				var err error
+				c.fault, err = s.resolveOrCaptureFault(ctx, mm, c, ac, t)
+				if err != nil || c.fault.Resolved {
+					return false, err
+				}
+			}
 			// The signal was generated by the kernel. We inspect
 			// the signal information, and may patch it in order to
 			// facilitate vsyscall emulation. See patchSignalInfo.
 			patchSignalInfo(regs, &c.signalInfo)
+			if sig == unix.SIGSYS && linux.Signal(c.signalInfo.Signo) == linux.SIGSEGV {
+				c.fault.Access = hostarch.Execute
+			}
 			return false, nil
 		} else if c.signalInfo.Code <= 0 && c.signalInfo.PID() == int32(os.Getpid()) {
 			// The signal was generated by this process. That means
@@ -639,52 +743,18 @@ func (s *subprocess) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintp
 
 // MapFile implements platform.AddressSpace.MapFile.
 func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
-	fd, err := f.DataFD(fr)
-	if err != nil {
-		return err
-	}
-	var flags int
-	if precommit {
-		flags |= unix.MAP_POPULATE
-	}
-	_, err = s.syscall(
-		unix.SYS_MMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(fr.Length())},
-		arch.SyscallArgument{Value: uintptr(at.Prot())},
-		arch.SyscallArgument{Value: uintptr(flags | unix.MAP_SHARED | unix.MAP_FIXED)},
-		arch.SyscallArgument{Value: uintptr(fd)},
-		arch.SyscallArgument{Value: uintptr(fr.Start)})
-	return err
+	return s.mappings.MapFile(s.syscall, addr, f, fr, at, precommit)
+}
+
+// Protect implements platform.AddressSpace.Protect.
+func (s *subprocess) Protect(addr hostarch.Addr, length uint64, at hostarch.AccessType) error {
+	return s.mappings.Protect(s.syscall, addr, length, at)
 }
 
 // Unmap implements platform.AddressSpace.Unmap.
 func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
-	ar, ok := addr.ToRange(length)
-	if !ok {
-		panic(fmt.Sprintf("addr %#x + length %#x overflows", addr, length))
-	}
-	s.mu.Lock()
-	for c := range s.contexts {
-		c.mu.Lock()
-		if c.lastFaultSP == s && ar.Contains(c.lastFaultAddr) {
-			// Forget the last fault so that if c faults again, the fault isn't
-			// incorrectly reported as a write fault. If this is being called
-			// due to munmap() of the corresponding vma, handling of the second
-			// fault will fail anyway.
-			c.lastFaultSP = nil
-			delete(s.contexts, c)
-		}
-		c.mu.Unlock()
-	}
-	s.mu.Unlock()
-	_, err := s.syscall(
-		unix.SYS_MUNMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(length)})
-	if err != nil {
-		// We never expect this to happen.
-		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
+	if err := s.mappings.Unmap(s.syscall, addr, length); err != nil {
+		panic(fmt.Sprintf("munmap(%x, %x) failed: %v", addr, length, err))
 	}
 }
 
