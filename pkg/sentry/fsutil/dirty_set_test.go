@@ -18,6 +18,7 @@ import (
 	"slices"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -36,6 +37,30 @@ func TestDirtySet(t *testing.T) {
 	}
 	if got := set.ExportSlice(); !slices.Equal(got, want) {
 		t.Errorf("set:\n\tgot %v,\n\twant %v", got, want)
+	}
+}
+
+type mappingWriter int
+
+func (w mappingWriter) WritebackContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mappingWriterKey{}, w)
+}
+
+type mappingWriterKey struct{}
+
+func TestDirtyMappingOwnerHandoff(t *testing.T) {
+	var set DirtySet
+	defer set.RemoveAllAndAccount()
+	both := memmap.MappableRange{End: 2 * pageSize}
+	first := memmap.MappableRange{End: pageSize}
+	set.KeepDirty(both, mappingWriter(1))
+	set.AllowClean(first)
+	set.KeepDirty(both, mappingWriter(2))
+	for page, want := range []mappingWriter{2, 1} {
+		info := set.FindSegment(uint64(page) * pageSize).Value()
+		if got := info.writebackContext(context.Background()).Value(mappingWriterKey{}); got != want {
+			t.Errorf("writeback owner for page %d = %v, want %d", page, got, want)
+		}
 	}
 }
 
