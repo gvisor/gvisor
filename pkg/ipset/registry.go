@@ -428,6 +428,7 @@ func (s *Set) flush() {
 		return
 	}
 	s.mu.Lock()
+	s.generation++
 	s.store.flush()
 	s.mu.Unlock()
 }
