@@ -982,6 +982,15 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 		result = mask
 
 	case StateListen:
+		// Linux disconnects a listener that is shut down for reading, so it
+		// polls like a closed socket.
+		e.rcvQueueMu.Lock()
+		rcvClosed := e.RcvClosed
+		e.rcvQueueMu.Unlock()
+		if rcvClosed {
+			result |= waiter.EventHUp | (mask & waiter.WritableEvents)
+			break
+		}
 		// Check if there's anything in the accepted queue.
 		if (mask & waiter.ReadableEvents) != 0 {
 			e.acceptMu.Lock()

@@ -539,6 +539,42 @@ TEST_P(SocketInetLoopbackTest, TCPListenShutdown) {
   }
 }
 
+// Shutting down a listener for reading wakes a thread polling it.
+TEST_P(SocketInetLoopbackTest, TCPListenShutdownWakesPoll) {
+  SocketInetTestParam const& param = GetParam();
+
+  TestAddress const& listener = param.listener;
+
+  FileDescriptor listen_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(listener.family(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage listen_addr = listener.addr;
+  ASSERT_THAT(
+      bind(listen_fd.get(), AsSockAddr(&listen_addr), listener.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(listen(listen_fd.get(), SOMAXCONN), SyscallSucceeds());
+
+  ScopedThread t([&] {
+    constexpr int kTimeoutMs = 10000;
+    pollfd pfd = {
+        .fd = listen_fd.get(),
+        .events = POLLIN,
+    };
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMs),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLHUP);
+  });
+  absl::SleepFor(absl::Milliseconds(100));
+  ASSERT_THAT(shutdown(listen_fd.get(), SHUT_RD), SyscallSucceeds());
+  t.Join();
+
+  pollfd pfd = {
+      .fd = listen_fd.get(),
+      .events = POLLIN | POLLOUT,
+  };
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLOUT | POLLHUP);
+}
+
 TEST_P(SocketInetLoopbackTest, TCPListenClose) {
   SocketInetTestParam const& param = GetParam();
 
