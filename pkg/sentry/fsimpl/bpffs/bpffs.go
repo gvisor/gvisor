@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/ebpf"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -248,7 +249,7 @@ type dir struct {
 	kernfs.InodeNotAnonymous
 	kernfs.InodeNotSymlink
 	kernfs.InodeWatches
-	kernfs.InodeFSOwned
+	inodeDentries
 	implStatFS
 	kernfs.OrderedChildren
 
@@ -366,6 +367,7 @@ func (d *dir) NewSymlink(ctx context.Context, name, target string) (kernfs.Inode
 // +stateify savable
 type symlinkInode struct {
 	kernfs.StaticSymlink
+	inodeDentries
 	kernfs.InodeLinkCountedWatches
 }
 
@@ -396,7 +398,7 @@ func (d *dir) Unlink(ctx context.Context, name string, child kernfs.Inode) error
 	if err := d.OrderedChildren.Unlink(ctx, name, child); err != nil {
 		return err
 	}
-	decLinks(child)
+	d.dropLinks(child)
 	d.InodeAttrs.TouchCMtime(ctx)
 	return nil
 }
@@ -406,10 +408,7 @@ func (d *dir) RmDir(ctx context.Context, name string, child kernfs.Inode) error 
 	if err := d.OrderedChildren.RmDir(ctx, name, child); err != nil {
 		return err
 	}
-	if links, ok := child.(linkCounter); ok {
-		links.DecLinks()
-		links.DecLinks()
-	}
+	d.dropLinks(child)
 	d.InodeAttrs.DecLinks()
 	d.InodeAttrs.TouchCMtime(ctx)
 	return nil
@@ -430,12 +429,11 @@ func (d *dir) RenameReplace(ctx context.Context, oldName, newName string, child,
 		return err
 	}
 	if replaced != nil {
-		decLinks(replaced)
+		d.dropLinks(replaced)
 	}
 	if child.Mode().IsDir() {
 		switch {
 		case replaced != nil:
-			decLinks(replaced)
 			d.InodeAttrs.DecLinks()
 		case d != dst:
 			d.InodeAttrs.DecLinks()
@@ -470,7 +468,7 @@ type progInode struct {
 	kernfs.InodeNotDirectory
 	kernfs.InodeNotSymlink
 	kernfs.InodeWatches
-	kernfs.InodeFSOwned
+	inodeDentries
 	kernfs.InodeLinkCountedWatches
 	implStatFS
 
@@ -496,15 +494,44 @@ func (*progInode) Open(context.Context, *vfs.ResolvingPath, *kernfs.Dentry, vfs.
 	return nil, linuxerr.EIO
 }
 
-// linkCounter is implemented by inodes whose InodeAttrs track a link count.
+// +stateify savable
+type inodeDentries struct {
+	count        atomicbitops.Int64
+	unlinkedFrom *vfs.Filesystem
+}
+
+func (i *inodeDentries) RegisterDentry(*kernfs.Dentry) {
+	i.count.Add(1)
+}
+
+func (i *inodeDentries) UnregisterDentry(*kernfs.Dentry) {
+	if i.count.Add(-1) == 0 && i.unlinkedFrom != nil {
+		i.unlinkedFrom.DecUnlinkedInodes()
+	}
+}
+
+func (i *inodeDentries) markUnlinked(fs *vfs.Filesystem) {
+	i.unlinkedFrom = fs
+	fs.IncUnlinkedInodes()
+}
+
 type linkCounter interface {
 	IncLinks(uint32)
 	DecLinks()
 	Links() uint32
+	markUnlinked(*vfs.Filesystem)
 }
 
-func decLinks(inode kernfs.Inode) {
-	if lc, ok := inode.(linkCounter); ok {
-		lc.DecLinks()
+func (d *dir) dropLinks(inode kernfs.Inode) {
+	links, ok := inode.(linkCounter)
+	if !ok {
+		return
+	}
+	links.DecLinks()
+	if inode.Mode().IsDir() {
+		links.DecLinks()
+	}
+	if links.Links() == 0 {
+		links.markUnlinked(d.fs.VFSFilesystem())
 	}
 }

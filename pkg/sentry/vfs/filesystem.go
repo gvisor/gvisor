@@ -139,6 +139,14 @@ func (fs *Filesystem) SuperblockReadOnly() bool {
 	return fs.superblockWriters.Load() < 0
 }
 
+func (fs *Filesystem) IncUnlinkedInodes() {
+	fs.superblockWriters.Add(1)
+}
+
+func (fs *Filesystem) DecUnlinkedInodes() {
+	fs.superblockWriters.Add(-1)
+}
+
 // FilesystemType returns the FilesystemType for this Filesystem.
 func (fs *Filesystem) FilesystemType() FilesystemType {
 	return fs.fsType

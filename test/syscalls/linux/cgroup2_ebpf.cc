@@ -869,6 +869,49 @@ TEST_F(BpfPinTest, ReadOnlyBindRejectsWritesButAllowsGet) {
   EXPECT_THAT(fchmod(original_dir.get(), 0700), SyscallSucceeds());
 }
 
+TEST_F(BpfFsTest, UnlinkedDirectoryBlocksOnlySuperblockRemount) {
+  const std::string dir = JoinPath(mountpoint_.path(), "dir");
+  ASSERT_THAT(mkdir(dir.c_str(), 0700), SyscallSucceeds());
+  FileDescriptor held =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dir, O_PATH | O_DIRECTORY));
+  ASSERT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+  ASSERT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(held.get())).st_nlink, 0);
+
+  const char* path = mountpoint_.path().c_str();
+  ASSERT_THAT(mount(nullptr, path, nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+  ASSERT_THAT(mount(nullptr, path, nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  held.reset();
+  EXPECT_THAT(mount(nullptr, path, nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+}
+
+TEST_F(BpfPinTest, ReplacingLastLinkBlocksRemountUntilAliasCloses) {
+  const std::string pin = JoinPath(mountpoint_.path(), "pin");
+  const std::string alias = JoinPath(mountpoint_.path(), "alias");
+  const std::string other = JoinPath(mountpoint_.path(), "other");
+  ASSERT_THAT(PinProgram(program_.get(), pin), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(link(pin.c_str(), alias.c_str()), SyscallSucceeds());
+  ASSERT_THAT(PinProgram(program_.get(), other), SyscallSucceedsWithValue(0));
+  FileDescriptor held = ASSERT_NO_ERRNO_AND_VALUE(Open(alias, O_PATH));
+  ASSERT_THAT(unlink(alias.c_str()), SyscallSucceeds());
+
+  const char* path = mountpoint_.path().c_str();
+  ASSERT_THAT(mount(nullptr, path, nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, path, nullptr, MS_REMOUNT, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(rename(other.c_str(), pin.c_str()), SyscallSucceeds());
+  ASSERT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(held.get())).st_nlink, 0);
+  ASSERT_THAT(mount(nullptr, path, nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+  held.reset();
+  EXPECT_THAT(mount(nullptr, path, nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+}
+
 TEST_F(BpfPinTest, GetWritesRequireWritableSuperblock) {
   const std::string path = JoinPath(mountpoint_.path(), "program");
   ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
