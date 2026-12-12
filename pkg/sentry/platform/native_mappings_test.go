@@ -54,7 +54,7 @@ func TestNativeMappingsRestoresWholeDeviceMapping(t *testing.T) {
 	if err := m.MapFile(call, addr, file, whole, hostarch.Read, false); err != nil {
 		t.Fatalf("initial device map: %v", err)
 	}
-	if err := m.Unmap(call, addr+pageSize, pageSize); err != nil {
+	if err := m.Unmap(call, addr+hostarch.Addr(pageSize), pageSize); err != nil {
 		t.Fatalf("discarding middle page: %v", err)
 	}
 	if err := m.MapFile(call, addr, file, whole, hostarch.Read, false); err != nil {
