@@ -107,8 +107,6 @@ type Stack struct {
 	// +checklocks:mu
 	proxyARP proxyARPTable
 
-	reversePathConfigured atomicbitops.Bool
-
 	mu stackRWMutex `state:"nosave"`
 	// +checklocks:mu
 	nics map[tcpip.NICID]*nic `state:"nosave"`

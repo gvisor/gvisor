@@ -122,9 +122,6 @@ func (r *IPv4DeviceRegistration) Write(s *Stack, setting IPv4DeviceSetting, valu
 			}
 		}
 	}
-	if setting == IPv4RPFilter && value != 0 {
-		s.reversePathConfigured.Store(true)
-	}
 	return nil
 }
 
@@ -151,11 +148,9 @@ func (r *IPv4DeviceRegistration) configRLocked(s *Stack) (*ipv4DeviceConfig, tcp
 	return nil, &tcpip.ErrUnknownDevice{}
 }
 
-// SourceAddressValid applies IPv4 reverse-path filtering after prerouting.
+// SourceAddressValid rejects local IPv4 sources and applies reverse-path
+// filtering after prerouting.
 func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, flow RouteFlow, transport tcpip.TransportProtocolNumber) bool {
-	if !s.reversePathConfigured.Load() {
-		return true
-	}
 	s.mu.RLock()
 	nic := s.nics[nicID]
 	if nic == nil {
@@ -163,11 +158,28 @@ func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, flow 
 		return false
 	}
 	mode := max(s.ipv4AllDevices.values[IPv4RPFilter], nic.ipv4Device.values[IPv4RPFilter])
-	useMark := s.ipv4AllDevices.values[IPv4SourceValidMark] != 0 || nic.ipv4Device.values[IPv4SourceValidMark] != 0
-	s.mu.RUnlock()
 	if mode == 0 {
+		defer s.mu.RUnlock()
+		for _, n := range s.nics {
+			// With HandleLocal off, traffic to the sender itself can loop
+			// back through its own link.
+			if n == nic && !s.handleLocal && src == dst {
+				continue
+			}
+			ep, ok := n.getNetworkEndpoint(header.IPv4ProtocolNumber).(AddressableEndpoint)
+			if !ok {
+				continue
+			}
+			// A loopback subnet match is not an assigned source address.
+			addr := ep.AcquireAssignedAddress(src, false, NeverPrimaryEndpoint, true)
+			if addr != nil && addr.AddressWithPrefix().Addr() == src && addr.GetKind() == Permanent {
+				return false
+			}
+		}
 		return true
 	}
+	useMark := s.ipv4AllDevices.values[IPv4SourceValidMark] != 0 || nic.ipv4Device.values[IPv4SourceValidMark] != 0
+	s.mu.RUnlock()
 	if !src.IsValid() {
 		return false
 	}

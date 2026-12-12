@@ -401,6 +401,30 @@ func TestPacketForAddressOfDisabledNICIsNotLocal(t *testing.T) {
 	}
 }
 
+func TestLocalSourceRejectedWithoutReversePathFiltering(t *testing.T) {
+	n := newNode(t, false, true)
+	vip := netip.MustParseAddr("192.0.2.9")
+	addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(vip)}
+	if err := n.s.AddProtocolAddress(nodeLoID, addr, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+
+	stats := n.s.Stats().IP
+	for _, src := range []netip.Addr{nodeEth1Addr, vip} {
+		for _, dst := range []netip.Addr{nodeEthAddr, nodeEth1Addr} {
+			delivered := stats.PacketsDelivered.Value()
+			dropped := stats.InvalidSourceAddressesReceived.Value()
+			injectSyn(n.eth, src, dst, 40000)
+			if got := stats.PacketsDelivered.Value() - delivered; got != 0 {
+				t.Errorf("%s -> %s: delivered %d packets, want 0", src, dst, got)
+			}
+			if got := stats.InvalidSourceAddressesReceived.Value() - dropped; got != 1 {
+				t.Errorf("%s -> %s: rejected %d sources, want 1", src, dst, got)
+			}
+		}
+	}
+}
+
 func TestStrictReversePathUsesPacketTOS(t *testing.T) {
 	n := newNode(t, false, true)
 	sender := netip.MustParseAddr("198.51.100.1")
@@ -447,4 +471,5 @@ func TestStrictReversePathUsesPacketTOS(t *testing.T) {
 			t.Errorf("TOS %#x: rejected %d sources, want %d", tc.tos, got, 1-tc.delivered)
 		}
 	}
+
 }
