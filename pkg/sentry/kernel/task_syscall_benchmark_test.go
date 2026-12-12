@@ -185,6 +185,7 @@ func BenchmarkExecuteSyscall(b *testing.B) {
 			_, params := stateTestClocklessTimekeeper(b)
 			tk := NewTimekeeper()
 			tk.SetClocks(&mockClocks{}, params)
+			defer tk.Destroy()
 
 			k := &Kernel{
 				timekeeper: tk,

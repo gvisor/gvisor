@@ -15,6 +15,8 @@
 package kernel
 
 import (
+	"errors"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -137,10 +139,12 @@ func readVDSOParams(tb testing.TB, params *VDSOParamPage) vdsoParams {
 func stateTestClocklessTimekeeper(tb testing.TB) (*Timekeeper, *VDSOParamPage) {
 	ctx := contexttest.Context(tb)
 	mf := pgalloc.MemoryFileFromContext(ctx)
+	tb.Cleanup(mf.Destroy)
 	fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		tb.Fatalf("failed to allocate memory: %v", err)
 	}
+	tb.Cleanup(func() { mf.DecRef(fr) })
 	params := NewVDSOParamPage(mf, fr)
 	return &Timekeeper{}, params
 }
@@ -148,6 +152,7 @@ func stateTestClocklessTimekeeper(tb testing.TB) (*Timekeeper, *VDSOParamPage) {
 func stateTestTimekeeper(tb testing.TB) *Timekeeper {
 	t, params := stateTestClocklessTimekeeper(tb)
 	t.SetClocks(sentrytime.NewCalibratedClocks(false), params)
+	tb.Cleanup(t.Destroy)
 	return t
 }
 
@@ -985,8 +990,20 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 		t.Errorf("VDSO parameters after Resume() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
 	}
 
-	// Restore path: a new Timekeeper carrying the saved times, with
-	// regular calibrated clocks (matching runsc/boot/restore.go).
+	var restoredFile *os.File
+	synctest.Test(t, func(t *testing.T) {
+		restoredFile = checkRestoredTimekeeper(t, tk)
+	})
+	if restoredFile == nil {
+		t.Fatal("restore did not allocate a vDSO page")
+	}
+	if _, err := restoredFile.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("restored vDSO backing file Stat = %v, want closed", err)
+	}
+}
+
+func checkRestoredTimekeeper(t *testing.T, tk *Timekeeper) *os.File {
+	t.Helper()
 	clocks := sentrytime.NewCalibratedClocks(false)
 	clocks.Update(false)
 	restored := &restoreClockSamples{CalibratedClocks: clocks}
@@ -1044,4 +1061,5 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 	if now, err := tk2.GetTime(sentrytime.Boottime); err != nil || now < tk.saveMonotonic {
 		t.Errorf("GetTime(Boottime) after resume got (%d, %v) want >= (%d, nil)", now, err, tk.saveMonotonic)
 	}
+	return params2.mf.File()
 }
