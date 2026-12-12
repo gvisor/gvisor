@@ -263,11 +263,12 @@ func (ep *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tc
 		return 0, &tcpip.ErrMessageTooLong{}
 	}
 	nic, err := ep.stack.GetNICByID(nicID)
+	missingNIC := tcpip.Error(&tcpip.ErrUnknownNICID{})
+	if ep.cooked {
+		missingNIC = &tcpip.ErrUnknownDevice{}
+	}
 	if err != nil {
-		if ep.cooked {
-			return 0, &tcpip.ErrUnknownDevice{}
-		}
-		return 0, &tcpip.ErrUnknownNICID{}
+		return 0, missingNIC
 	}
 	limit := int64(nic.MTU())
 	reserve := 0
@@ -302,6 +303,10 @@ func (ep *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tc
 		Mark:               ep.ops.GetMark(),
 	})
 	defer pkt.DecRef()
+	if !nic.BeginPacketWrite() {
+		return 0, missingNIC
+	}
+	defer nic.EndPacketWrite()
 	pkt.NetworkProtocolNumber = proto
 	if ep.cooked {
 		err = nic.WritePacketToRemote(remote, pkt)

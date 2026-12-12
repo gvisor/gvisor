@@ -1252,6 +1252,14 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 	if !ok {
 		return nil, &tcpip.ErrUnknownNICID{}
 	}
+	nic.packetWrites.mu.Lock()
+	if !closeLinkEndpoint && nic.packetWrites.active != 0 {
+		nic.packetWrites.mu.Unlock()
+		return nil, &tcpip.ErrEndpointBusy{}
+	}
+	nic.packetWrites.stopped = true
+	nic.packetWrites.mu.Unlock()
+
 	delete(s.nics, id)
 	delete(s.preservedNICs, id)
 

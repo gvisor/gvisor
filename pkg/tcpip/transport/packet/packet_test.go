@@ -29,6 +29,62 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+type movingPayloader struct {
+	*bytes.Reader
+	move func()
+}
+
+func (p *movingPayloader) Read(b []byte) (int, error) {
+	if p.move != nil {
+		p.move()
+		p.move = nil
+	}
+	return p.Reader.Read(b)
+}
+
+func TestWriteWhileMovingNIC(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		cooked bool
+		want   tcpip.Error
+	}{
+		{"raw", false, &tcpip.ErrUnknownNICID{}},
+		{"cooked", true, &tcpip.ErrUnknownDevice{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const nicID = 1
+			src := stack.New(stack.Options{RawFactory: &raw.EndpointFactory{}, AllowPacketEndpointWrite: true})
+			defer src.Destroy()
+			dst := stack.New(stack.Options{})
+			defer dst.Destroy()
+			ch := channel.New(1, 1500, "")
+			if err := src.CreateNIC(nicID, ethernet.New(ch)); err != nil {
+				t.Fatal(err)
+			}
+			ep, err := src.NewPacketEndpoint(test.cooked, header.IPv4ProtocolNumber, &waiter.Queue{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ep.Close()
+			p := &movingPayloader{
+				Reader: bytes.NewReader(make([]byte, header.EthernetMinimumSize)),
+				move: func() {
+					if _, err := src.SetNICStack(nicID, dst); err != nil {
+						t.Fatalf("SetNICStack: %s", err)
+					}
+				},
+			}
+			to := tcpip.FullAddress{NIC: nicID, LinkAddr: header.EthernetBroadcastAddress}
+			if n, err := ep.Write(p, tcpip.WriteOptions{To: &to}); n != 0 || err != test.want {
+				t.Fatalf("Write = (%d, %v), want (0, %v)", n, err, test.want)
+			}
+			if got := ch.NumQueued(); got != 0 {
+				t.Fatalf("old stack sent %d packets on moved device", got)
+			}
+		})
+	}
+}
+
 func TestWriteRaw(t *testing.T) {
 	const nicID = 1
 
