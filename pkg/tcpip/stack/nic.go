@@ -129,7 +129,8 @@ type nic struct {
 
 // +stateify savable
 type localNICStats struct {
-	local tcpip.NICStats
+	local       tcpip.NICStats
+	rxUnclaimed tcpip.StatCounter
 
 	// Packet updates may run concurrently under a shared lock. An exclusive
 	// snapshot waits for every packet to be counted in both counters.
@@ -1015,24 +1016,29 @@ func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool
 func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
 	caps, enabled := n.accountRxPacket(pkt)
 	if !enabled {
-		return
-	}
-
-	networkEndpoint := n.getNetworkEndpoint(protocol)
-	if networkEndpoint == nil {
-		n.stats.unknownL3ProtocolRcvdPacketCounts.Increment(uint64(protocol))
+		pkt.linkPacketDelivered = false
 		return
 	}
 
 	pkt.RXChecksumValidated = caps&CapabilityRXChecksumOffload != 0
-
 	if n.deliverLinkPackets {
 		n.DeliverLinkPacket(protocol, pkt)
 	}
+	delivered := pkt.linkPacketDelivered
+	pkt.linkPacketDelivered = false
 
+	networkEndpoint := n.getNetworkEndpoint(protocol)
+	if networkEndpoint == nil {
+		n.stats.unknownL3ProtocolRcvdPacketCounts.Increment(uint64(protocol))
+		if !delivered {
+			n.stats.rxUnclaimed.Increment()
+		}
+		return
+	}
 	networkEndpoint.HandlePacket(pkt)
 }
 
+// DeliverLinkPacket sends the frame to matching packet endpoints.
 func (n *nic) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
 	// Deliver to interested packet endpoints without holding NIC lock.
 	var packetEPPkt *PacketBuffer
@@ -1043,6 +1049,9 @@ func (n *nic) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Packe
 	}()
 	deliverPacketEPs := func(ep PacketEndpoint) {
 		if packetEPPkt == nil {
+			if pkt.PktType != tcpip.PacketOutgoing {
+				pkt.linkPacketDelivered = true
+			}
 			// Packet endpoints hold the full packet.
 			//
 			// We perform a deep copy because higher-level endpoints may point to
