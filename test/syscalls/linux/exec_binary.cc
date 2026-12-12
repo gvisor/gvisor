@@ -649,6 +649,36 @@ TEST(ElfTest, UnalignedOffset) {
   }
 }
 
+TEST(ElfTest, ZeroMemoryLoadSegment) {
+  SKIP_IF(!IsRunningOnGvisor() || kPageSize != 16384);
+
+  for (const size_t file_size : {0, 1}) {
+    SCOPED_TRACE(file_size);
+    ElfBinary<64> elf = StandardElf();
+    auto tail = elf.phdrs.back();
+    tail.p_flags = PF_R;
+    tail.p_offset = 4096;
+    tail.p_vaddr += tail.p_offset;
+    tail.p_filesz = file_size;
+    tail.p_memsz = 0;
+    elf.phdrs.push_back(tail);
+    elf.data.resize(tail.p_offset + file_size);
+    elf.UpdateOffsets();
+
+    TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+    pid_t child;
+    int execve_errno;
+    auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+        ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+    if (file_size == 0) {
+      ASSERT_EQ(execve_errno, 0);
+      ASSERT_NO_ERRNO(WaitStopped(child));
+    } else {
+      EXPECT_EQ(execve_errno, ENOEXEC);
+    }
+  }
+}
+
 TEST(ElfTest, LoadSegmentPagePermissions) {
   // Put text immediately after the segment containing the ELF headers.
   // Only the 16 KiB guest ABI rejects conflicting subpage permissions.
