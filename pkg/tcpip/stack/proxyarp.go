@@ -151,7 +151,11 @@ const (
 )
 
 func (s *Stack) ShouldReplyToARP(nicID tcpip.NICID, sender, target netip.Addr) bool {
-	return s.arpReply(nicID, sender, target) != arpNoReply
+	reply := s.arpReply(nicID, sender, target)
+	if reply == arpLocalReply && !sender.IsUnspecified() {
+		return s.SourceAddressValid(nicID, sender, target, RouteFlow{}, 0)
+	}
+	return reply != arpNoReply
 }
 
 // ProxyARPReply reports whether the NIC answers an ARP request from sender for
