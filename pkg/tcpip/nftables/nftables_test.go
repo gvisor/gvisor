@@ -4836,6 +4836,132 @@ func TestPacketHooksFollowPublishedBaseChains(t *testing.T) {
 	}
 }
 
+func TestOutputBaseChainDropPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		first    BaseChainType
+		second   BaseChainType
+		priority int
+		ret      bool
+	}{
+		{"filter fallthrough", BaseChainTypeFilter, BaseChainTypeFilter, 0, false},
+		{"filter return", BaseChainTypeFilter, BaseChainTypeFilter, 0, true},
+		{"filter before NAT", BaseChainTypeFilter, BaseChainTypeNat, -101, false},
+		{"NAT fallthrough", BaseChainTypeNat, BaseChainTypeNat, -101, false},
+		{"NAT return", BaseChainTypeNat, BaseChainTypeNat, -101, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
+			t.Cleanup(st.Destroy)
+			nf := NewNFTables(st, st.Clock(), rand.RNGFrom(&fixedReader{}))
+			tab, err := nf.AddTable(stack.IP, "test", false)
+			if err != nil {
+				t.Fatalf("AddTable: %v", err)
+			}
+			first := &BaseChainInfo{BcType: tc.first, Hook: stack.NFOutput, Priority: NewIntPriority(tc.priority)}
+			bc, err := nf.AddChainToTable(tab, "first", first, "", false, 0, nil, linux.NF_DROP)
+			if err != nil {
+				t.Fatalf("adding first chain: %v", err)
+			}
+			if tc.ret {
+				op := mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_RETURN)})
+				if err := bc.RegisterRule(&Rule{ops: []operation{op}}, -1); err != nil {
+					t.Fatalf("adding return: %v", err)
+				}
+			}
+			second := &BaseChainInfo{BcType: tc.second, Hook: stack.NFOutput, Priority: NewIntPriority(10)}
+			if _, err := nf.AddChainToTable(tab, "second", second, "", false, 0, nil, linux.NF_ACCEPT); err != nil {
+				t.Fatalf("adding second chain: %v", err)
+			}
+			pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+			defer pkt.DecRef()
+			v, err := nf.EvaluateHook(stack.IP, stack.NFOutput, pkt, nil, 0)
+			if err != nil || v.Code != VC(linux.NF_DROP) || pkt.NATDone(stack.DNAT) {
+				t.Fatalf("OUTPUT returned %v, %v, NAT done = %t; want DROP before binding", v, err, pkt.NATDone(stack.DNAT))
+			}
+		})
+	}
+}
+
+type udpDestinationPort uint16
+
+func (port udpDestinationPort) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
+	return header.UDP(pkt.TransportHeader().Slice()).DestinationPort() == uint16(port), false
+}
+
+func TestMixedOutputNATPriority(t *testing.T) {
+	enabled := IsNFTablesEnabled()
+	EnableNFTables()
+	t.Cleanup(func() { enableNFTables.Store(enabled) })
+	const nftPort, legacyPort = 1053, 2053
+	for _, tc := range []struct {
+		name       string
+		priority   int
+		legacyDNAT bool
+		dropPort   uint16
+		wantPort   uint16
+		wantAccept bool
+	}{
+		{"nft first", -101, true, 0, nftPort, true},
+		{"legacy first", -99, true, 0, legacyPort, true},
+		{"filter sees nft translation", -101, false, nftPort, nftPort, false},
+		{"legacy miss before nft", -99, false, nftPort, nftPort, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
+			t.Cleanup(st.Destroy)
+			it := st.IPTables()
+			if tc.legacyDNAT {
+				nat := stack.EmptyNATTable()
+				nat.Rules = []stack.Rule{{Target: &stack.DNATTarget{
+					NetworkProtocol: header.IPv4ProtocolNumber, ChangePort: true, Port: legacyPort,
+				}}, {Target: &stack.AcceptTarget{}}}
+				nat.BuiltinChains[stack.Postrouting] = 1
+				it.ReplaceTable(stack.NATID, nat, false)
+			}
+			if tc.dropPort != 0 {
+				filter := stack.EmptyFilterTable()
+				filter.Rules = []stack.Rule{
+					{Matchers: []stack.Matcher{udpDestinationPort(tc.dropPort)}, Target: &stack.DropTarget{}},
+					{Target: &stack.AcceptTarget{}},
+				}
+				it.ReplaceTable(stack.FilterID, filter, false)
+			}
+			nf := NewNFTables(st, st.Clock(), rand.RNGFrom(&fixedReader{}))
+			tab, err := nf.AddTable(stack.IP, "test", false)
+			if err != nil {
+				t.Fatalf("AddTable: %v", err)
+			}
+			info := &BaseChainInfo{BcType: BaseChainTypeNat, Hook: stack.NFOutput, Priority: NewIntPriority(tc.priority)}
+			bc, err := nf.AddChainToTable(tab, "output", info, "", false, 0, nil, linux.NF_ACCEPT)
+			if err != nil {
+				t.Fatalf("adding OUTPUT: %v", err)
+			}
+			dnat := &compatNATTarget{info: natTargetInfo{
+				netProto:      header.IPv4ProtocolNumber,
+				natType:       stack.DNAT,
+				portsOrIdents: stack.PortOrIdentRange{Start: nftPort, Size: 1},
+				changePort:    true,
+			}}
+			if err := bc.RegisterRule(&Rule{ops: []operation{dnat}}, -1); err != nil {
+				t.Fatalf("adding DNAT: %v", err)
+			}
+			st.SetNFTables(nf)
+			for i := range 2 {
+				pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+				defer pkt.DecRef()
+				ok := it.CheckOutput(pkt, nil, "eth0", st.NFTablesForPacket())
+				if got := header.UDP(pkt.TransportHeader().Slice()).DestinationPort(); got != tc.wantPort || ok != tc.wantAccept || !pkt.NATDone(stack.DNAT) {
+					t.Fatalf("packet %d: OUTPUT port = %d, accept = %t, NAT done = %t; want %d, %t, true", i, got, ok, pkt.NATDone(stack.DNAT), tc.wantPort, tc.wantAccept)
+				}
+				if ok && !it.CheckPostrouting(pkt, nil, nil, "eth0", st.NFTablesForPacket()) {
+					t.Fatal("POSTROUTING failed to confirm translation")
+				}
+			}
+		})
+	}
+}
+
 func TestNATUsesStackConnTrack(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Close)
@@ -5753,7 +5879,7 @@ func runReader(t *testing.T, stk *stack.Stack, readIterations int, wg *sync.Wait
 		}
 		for jj := 0; jj < 1000; jj++ {
 			// Evaluate NFTables ruleset.
-			if !activeNFT.CheckInput(pkt, nil, stack.IP) {
+			if !stk.IPTables().CheckInput(pkt, "", activeNFT) {
 				t.Errorf("expected CheckInput to return true (accept)")
 				return
 			}
