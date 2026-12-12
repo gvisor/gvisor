@@ -25,10 +25,8 @@ type CgroupMemoryStats struct {
 	UnevictablePageCache uint64
 }
 
-// CgroupUsage updates dst with resident bytes by cgroup ID in this memory
-// file. Entries must be initialized to zero. If dst is nil, CgroupUsage
-// scans and returns the aggregate for this file, including uncharged pages.
-// On a scan error it returns the last known usage and the error.
+// CgroupUsage reports resident memory file and host mapping charges for the
+// requested owners, or all owners including uncharged pages if dst is nil.
 //
 // +checklocksexclude:f.mu
 func (f *MemoryFile) CgroupUsage(dst map[uint32]CgroupMemoryStats) (CgroupMemoryStats, error) {
@@ -37,15 +35,27 @@ func (f *MemoryFile) CgroupUsage(dst map[uint32]CgroupMemoryStats) (CgroupMemory
 		ids = make(map[uint32]struct{}, len(dst))
 		for id := range dst {
 			ids[id] = struct{}{}
+			dst[id] = CgroupMemoryStats{}
 		}
 	}
 	err := f.UpdateUsage(ids)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var total CgroupMemoryStats
+	if !f.opts.DisableMemoryAccounting {
+		if dst == nil {
+			total.Mapped = usage.MemoryAccounting.RTMapped.Load()
+		} else {
+			for id, stats := range dst {
+				stats.Mapped = usage.MemoryAccounting.MappedBytes(id)
+				total.Mapped += stats.Mapped
+				dst[id] = stats
+			}
+		}
+	}
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		ma := s.ValuePtr()
-		if !ma.knownCommitted {
+		if !ma.knownCommitted || (ma.kind == usage.Mapped && !f.opts.DisableMemoryAccounting) {
 			continue
 		}
 		stats, ok := dst[ma.memCgID]
@@ -84,6 +94,9 @@ func (f *MemoryFile) ReparentCgroupCharges(retired, ancestor uint32) {
 			usage.MemoryAccounting.ReassignCgroup(s.Range().Length(), ma.kind, retired, ancestor)
 		}
 		ma.memCgID = ancestor
+	}
+	if !f.opts.DisableMemoryAccounting {
+		usage.MemoryAccounting.ReparentMapped(retired, ancestor)
 	}
 }
 

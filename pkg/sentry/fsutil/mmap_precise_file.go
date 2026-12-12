@@ -19,6 +19,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -102,7 +103,7 @@ func (f *MmapPreciseFile) MappableRelease() {
 }
 
 // IncRef implements memmap.File.IncRef.
-func (f *MmapPreciseFile) IncRef(fr memmap.FileRange, memCgID uint32) {
+func (f *MmapPreciseFile) IncRef(_ context.Context, fr memmap.FileRange) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	seg, gap := f.refs.Find(fr.Start)

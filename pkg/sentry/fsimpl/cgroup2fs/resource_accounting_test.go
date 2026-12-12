@@ -25,7 +25,9 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
@@ -59,7 +61,8 @@ func TestOOMGateWaitsForKilledGroupAndReclaim(t *testing.T) {
 	}
 }
 
-func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
+func newAccountingFile(t *testing.T, opts pgalloc.MemoryFileOpts) (*pgalloc.MemoryFile, *os.File) {
+	t.Helper()
 	if err := usage.Init(); err != nil {
 		t.Fatal(err)
 	}
@@ -68,12 +71,17 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := os.NewFile(uintptr(fd), "cgroup-memory-stat-test")
-	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{})
+	mf, err := pgalloc.NewMemoryFile(file, opts)
 	if err != nil {
 		file.Close()
 		t.Fatal(err)
 	}
 	t.Cleanup(mf.Destroy)
+	return mf, file
+}
+
+func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
+	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{})
 	k := &kernel.Kernel{}
 	k.SetMemoryFile(mf)
 	root := &cgroup{fs: &filesystem{kernel: k}}
@@ -129,4 +137,66 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 			t.Errorf("root memory.stat %s = %q, want %d", name, fields[name], want)
 		}
 	}
+}
+
+func TestHostMappedChargesFollowFirstOwnerAcrossRetirement(t *testing.T) {
+	mf, _ := newAccountingFile(t, pgalloc.MemoryFileOpts{})
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	root := &cgroup{fs: &filesystem{kernel: k}}
+	const owner, other, parent, ancestor uint32 = 61, 62, 63, 64
+	const page = uint64(hostarch.PageSize)
+	m := &memory{c: root, id: owner}
+	m.maxBytes.Store(int64(2 * page))
+	root.fs.treeMu.Lock()
+	root.ctrls[kernel.Cgroup2Memory] = m
+	root.fs.treeMu.Unlock()
+	ctx := context.Background()
+	first := context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, owner)
+	second := context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, other)
+	var host fsutil.MmapCachedFile
+	host.SetFD(-1)
+	defer host.MappableRelease()
+	shared := memmap.FileRange{End: page}
+	both := memmap.FileRange{End: 2 * page}
+	host.IncRef(first, shared)
+	host.IncRef(second, both)
+	host.DecRef(shared)
+	current, err := root.ReadControl(ctx, "memory.current")
+	if err != nil || current != fmt.Sprintln(page) {
+		t.Errorf("memory.current for shared mapping = %q, %v; want %d", current, err, page)
+	}
+	var stat bytes.Buffer
+	if err := (&memoryStat{m: m}).Generate(ctx, &stat); err != nil {
+		t.Error(err)
+	}
+	for _, key := range []string{"file", "file_mapped"} {
+		if !strings.Contains("\n"+stat.String(), fmt.Sprintf("\n%s %d\n", key, 2*page)) {
+			t.Errorf("root memory.stat missing %s %d: %s", key, 2*page, stat.String())
+		}
+	}
+	ids := map[uint32]pgalloc.CgroupMemoryStats{owner: {}, other: {}, parent: {}, ancestor: {}}
+	check := func(wantOwner, wantOther, wantAncestor uint64) {
+		t.Helper()
+		total, err := mf.CgroupUsage(ids)
+		if err != nil || total.Mapped != wantOwner+wantOther+wantAncestor || ids[owner].Mapped != wantOwner || ids[other].Mapped != wantOther || ids[parent].Mapped != 0 || ids[ancestor].Mapped != wantAncestor {
+			t.Errorf("mapped snapshot = %v (total %d), %v; want owner=%d other=%d parent=0 ancestor=%d", ids, total.Mapped, err, wantOwner, wantOther, wantAncestor)
+		}
+	}
+	check(page, page, 0)
+	root.fs.treeMu.RLock()
+	pressure := checkMemorySubtree(ctx, root, ids)
+	root.fs.treeMu.RUnlock()
+	if !pressure.nearLimit || pressure.used != page {
+		t.Errorf("host mapping pressure = %+v, want %d bytes near limit", pressure, page)
+	}
+	mf.ReparentCgroupCharges(owner, parent)
+	mf.ReparentCgroupCharges(parent, ancestor)
+	newRange := memmap.FileRange{Start: 2 * page, End: 3 * page}
+	host.IncRef(first, newRange)
+	check(page, page, page)
+	host.DecRef(both)
+	check(page, 0, 0)
+	host.DecRef(newRange)
+	check(0, 0, 0)
 }

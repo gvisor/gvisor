@@ -18,6 +18,7 @@ import (
 	"math"
 
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -26,10 +27,8 @@ import (
 // +stateify savable
 type FrameRefSegInfo struct {
 	// refs indicates the reference count of the segment.
-	refs uint64
-	// memCgID is the memory cgroup id of the first task which touches the
-	// segment. This will not be changed over the lifetime of the segment.
-	memCgID uint32
+	refs  uint64
+	owner *usage.MappedCharge
 }
 
 // FrameRefSetFunctions implements segment.Functions for FrameRefSet.
@@ -47,6 +46,7 @@ func (FrameRefSetFunctions) MaxKey() uint64 {
 
 // ClearValue implements segment.Functions.ClearValue.
 func (FrameRefSetFunctions) ClearValue(val *FrameRefSegInfo) {
+	val.owner = nil
 }
 
 // Merge implements segment.Functions.Merge.
@@ -62,11 +62,8 @@ func (FrameRefSetFunctions) Split(_ memmap.FileRange, val FrameRefSegInfo, _ uin
 	return val, val
 }
 
-// IncRefAndAccount adds a reference on the range fr. All newly inserted segments
-// are accounted as host page cache memory mappings. The new segments will be
-// associated with the memCgID, if the segment already exists then the memCgID
-// will not be changed.
-func (s *FrameRefSet) IncRefAndAccount(fr memmap.FileRange, memCgID uint32) {
+// IncRefAndAccount charges newly referenced host pages to their first owner.
+func (s *FrameRefSet) IncRefAndAccount(fr memmap.FileRange, charge pgalloc.MemoryCgroupCharge) {
 	seg, gap := s.Find(fr.Start)
 	for {
 		switch {
@@ -76,8 +73,8 @@ func (s *FrameRefSet) IncRefAndAccount(fr memmap.FileRange, memCgID uint32) {
 			seg, gap = seg.NextNonEmpty()
 		case gap.Ok() && gap.Start() < fr.End:
 			newRange := gap.Range().Intersect(fr)
-			usage.MemoryAccounting.Inc(newRange.Length(), usage.Mapped, memCgID)
-			frInfo := FrameRefSegInfo{refs: 1, memCgID: memCgID}
+			owner := usage.MemoryAccounting.IncMapped(newRange.Length(), charge.ID)
+			frInfo := FrameRefSegInfo{refs: 1, owner: owner}
 			seg, gap = s.InsertWithoutMerging(gap, newRange, frInfo).NextNonEmpty()
 		default:
 			s.MergeOutsideRange(fr)
@@ -94,7 +91,7 @@ func (s *FrameRefSet) DecRefAndAccount(fr memmap.FileRange) {
 	for seg.Ok() && seg.Start() < fr.End {
 		seg = s.Isolate(seg, fr)
 		if old := seg.ValuePtr().refs; old == 1 {
-			usage.MemoryAccounting.Dec(seg.Range().Length(), usage.Mapped, seg.ValuePtr().memCgID)
+			usage.MemoryAccounting.DecMapped(seg.Range().Length(), seg.ValuePtr().owner)
 			seg = s.Remove(seg).NextSegment()
 		} else {
 			seg.ValuePtr().refs--

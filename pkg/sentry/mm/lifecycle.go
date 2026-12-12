@@ -331,7 +331,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		}
 		fr := srcpseg.fileRange()
 		// srcpseg.ValuePtr().file == mm.mf since pma.private == true.
-		mm.mf.IncRef(fr, charge.ID())
+		mm.mf.IncRef(ctx, fr)
 		addrRange := srcpseg.Range()
 		mm2.addRSSLocked(addrRange)
 		dstpgap = mm2.pmas.Insert(dstpgap, addrRange, *pma).NextGap()

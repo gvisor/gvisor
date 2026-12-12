@@ -465,8 +465,7 @@ type File interface {
 	// All pages in a File are reference-counted.
 
 	// IncRef increments the reference count on all pages in fr and
-	// associates each page with a memCgID (memory cgroup id) to which it
-	// belongs. memCgID will not be changed if the page already exists.
+	// associates newly referenced pages with the memory cgroup of ctx.
 	//
 	// Preconditions:
 	//	* fr.Start and fr.End must be page-aligned.
@@ -474,7 +473,7 @@ type File interface {
 	//	* At least one reference must be held on all pages in fr. (The File
 	//		interface does not provide a way to acquire an initial reference;
 	//		implementers may define mechanisms for doing so.)
-	IncRef(fr FileRange, memCgID uint32)
+	IncRef(ctx context.Context, fr FileRange)
 
 	// DecRef decrements the reference count on all pages in fr.
 	//
