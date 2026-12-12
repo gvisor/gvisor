@@ -906,11 +906,8 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 // Reclaim implements pgalloc.EvictableMemoryUser.Reclaim.
 func (i *inode) Reclaim(ctx context.Context, r *pgalloc.Reclaim) {
 	i.mapsMu.Lock()
-	defer i.mapsMu.Unlock()
 	i.handleMu.RLock()
-	defer i.handleMu.RUnlock()
 	i.dataMu.Lock()
-	defer i.dataMu.Unlock()
 
 	mf := i.fs.mf
 	h := i.writeHandle()
@@ -937,5 +934,12 @@ func (i *inode) Reclaim(ctx context.Context, r *pgalloc.Reclaim) {
 		i.dirty.KeepClean(mr)
 		r.Reclaimed()
 		seg = i.cache.LowerBoundSegment(offset)
+	}
+	release := i.fs.released.Load() != 0 && i.dirty.IsEmpty()
+	i.dataMu.Unlock()
+	i.handleMu.RUnlock()
+	i.mapsMu.Unlock()
+	if release {
+		i.fs.completePendingRelease(ctx, i)
 	}
 }

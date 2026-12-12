@@ -219,6 +219,7 @@ type recycledInoConnImpl struct {
 	mu         sync.Mutex
 	rootStat   lisafs.Statx
 	targetStat lisafs.Statx
+	unmount    func()
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -405,10 +406,12 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 		_ = unix.Close(sockFD)
 		t.Fatalf("NewMountNamespace: %v", err)
 	}
-	t.Cleanup(func() { mntns.DecRef(ctx) })
-
 	root := mntns.Root(ctx)
-	t.Cleanup(func() { root.DecRef(ctx) })
+	connImpl.unmount = sync.OnceFunc(func() {
+		root.DecRef(ctx)
+		mntns.DecRef(ctx)
+	})
+	t.Cleanup(connImpl.unmount)
 	return ctx, creds, connImpl, vfsObj, root
 }
 
@@ -701,10 +704,10 @@ func TestGoferDirtyPageSurvivesFailedEviction(t *testing.T) {
 	}
 }
 
-func openDirtyCachedFile(t *testing.T, opts string) (context.Context, *vfs.FileDescription, *inode) {
+func openDirtyCachedFile(t *testing.T, opts string) (context.Context, *vfs.FileDescription, *inode, func()) {
 	t.Helper()
 	page := uint64(hostarch.PageSize)
-	ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+	ctx, creds, conn, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
 		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
 		Mode:     linux.S_IFREG | 0666,
 		DevMinor: 1,
@@ -741,7 +744,7 @@ func openDirtyCachedFile(t *testing.T, opts string) (context.Context, *vfs.FileD
 		fd.DecRef(ctx)
 		t.Fatalf("buffered write = (%d, %v), want (1, nil)", n, err)
 	}
-	return ctx, fd, i
+	return ctx, fd, i, conn.unmount
 }
 
 func enableWriteback(t *testing.T, i *inode) *os.File {
@@ -761,7 +764,7 @@ func enableWriteback(t *testing.T, i *inode) *os.File {
 }
 
 func TestPartialDirectWritePreservesDirtyByte(t *testing.T) {
-	ctx, fd, i := openDirtyCachedFile(t, "")
+	ctx, fd, i, _ := openDirtyCachedFile(t, "")
 	defer fd.DecRef(ctx)
 	if err := fd.SetStatusFlags(ctx, auth.CredentialsFromContext(ctx), linux.O_DIRECT); err != nil {
 		t.Fatal(err)
@@ -783,6 +786,64 @@ func TestPartialDirectWritePreservesDirtyByte(t *testing.T) {
 	}
 	if !i.cache.IsEmpty() || !i.dirty.IsEmpty() {
 		t.Fatal("direct write left a cached or dirty range")
+	}
+}
+
+func TestDirtyDentrySurvivesFailedWriteback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts string
+	}{
+		{"drain", "dcache=8"},
+		{"lru", "dcache=0"},
+		{"release", "dcache=8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, fd, i, unmount := openDirtyCachedFile(t, tc.opts)
+			d := fd.Dentry().Impl().(*dentry)
+			fd.DecRef(ctx)
+			t.Cleanup(func() {
+				if t.Failed() && i.writeFD.Load() >= 0 {
+					enableWriteback(t, i)
+					if err := i.fs.mf.DrainEvictions(); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			if tc.name == "release" {
+				unmount()
+			} else if err := i.fs.DrainDentryCache(ctx); !errors.Is(err, unix.ENOSPC) {
+				t.Fatalf("dentry drain = %v, want ENOSPC", err)
+			}
+			if d.refs.Load() != 0 || d.vfsd.IsDead() || i.cache.IsEmpty() || i.dirty.IsEmpty() {
+				t.Fatal("failed writeback retired the dentry or dirty page")
+			}
+			if err := i.fs.mf.DrainEvictions(); !errors.Is(err, unix.ENOSPC) {
+				t.Fatalf("checkpoint drain = %v, want ENOSPC", err)
+			}
+			if usage, err := i.fs.mf.CgroupUsage(nil); err != nil || usage.PageCache != uint64(hostarch.PageSize) {
+				t.Fatalf("retained page cache = %d, err = %v, want one page", usage.PageCache, err)
+			}
+			dst := enableWriteback(t, i)
+			if tc.name != "release" {
+				if err := i.fs.DrainDentryCache(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if d.refs.Load() != -1 {
+					t.Fatal("successful dentry drain retained the dentry")
+				}
+			}
+			if err := i.fs.mf.DrainEvictions(); err != nil {
+				t.Fatal(err)
+			}
+			var got [1]byte
+			if _, err := dst.ReadAt(got[:], 1024); err != nil || got[0] != 42 {
+				t.Fatalf("retried writeback byte = %d, err = %v, want 42", got[0], err)
+			}
+			if i.writeFD.Load() != -1 {
+				t.Fatal("successful retry left the write handle open")
+			}
+		})
 	}
 }
 

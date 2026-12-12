@@ -248,6 +248,8 @@ type filesystem struct {
 	syncMu           sync.Mutex `state:"nosave"`
 	syncableDentries dentryList
 	specialFileFDs   specialFDList
+	// +checklocks:syncMu
+	pendingRelease map[*inode]struct{} `state:"nosave"`
 
 	// devMinorByHostDev maps host device numbers, as encoded by unix.Mkdev,
 	// to minor device numbers assigned to files on those devices. It is only
@@ -824,35 +826,55 @@ func getFDFromMountOptionsMap(ctx context.Context, mopts map[string]string) (int
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
 	fs.released.Store(1)
-
-	mf := fs.mf
 	fs.syncMu.Lock()
 	for elem := fs.syncableDentries.Front(); elem != nil; elem = elem.Next() {
-		d := elem.d
-		d.inode.handleMu.Lock()
-		d.inode.dataMu.Lock()
-		if d.inode.isWriteHandleOk() {
-			// Write dirty cached data to the remote file.
-			h := d.inode.writeHandle()
-			if err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), mf, h.writeFromBlocksAt); err != nil {
-				log.Warningf("gofer.filesystem.Release: failed to flush dentry: %v", err)
-			}
-			// TODO(jamieliu): Do we need to flushf/fsync d?
+		i := elem.d.inode
+		if _, pending := fs.pendingRelease[i]; pending {
+			continue
 		}
-		// Discard cached pages.
-		mf.MarkAllUnevictable(d.inode)
-		d.inode.cache.DropAll(mf)
-		d.inode.dirty.RemoveAllAndAccount()
-		d.inode.dataMu.Unlock()
-		// Close host FDs if they exist.
-		d.inode.closeHostFDs()
-		d.inode.handleMu.Unlock()
+		i.handleMu.Lock()
+		i.dataMu.Lock()
+		if err := i.flushDirtyLocked(ctx); err != nil {
+			if fs.pendingRelease == nil {
+				fs.pendingRelease = make(map[*inode]struct{})
+			}
+			fs.pendingRelease[i] = struct{}{}
+			log.Warningf("gofer: deferring filesystem release after writeback failure: %v", err)
+		} else {
+			i.dropCacheLocked()
+			i.closeHostFDs()
+		}
+		i.dataMu.Unlock()
+		i.handleMu.Unlock()
 	}
-	// There can't be any specialFileFDs still using fs, since each such
-	// FileDescription would hold a reference on a Mount holding a reference on
-	// fs.
+	pending := len(fs.pendingRelease) != 0
 	fs.syncMu.Unlock()
+	if !pending {
+		fs.finishRelease(ctx)
+	}
+}
 
+func (fs *filesystem) completePendingRelease(ctx context.Context, i *inode) {
+	fs.syncMu.Lock()
+	if _, pending := fs.pendingRelease[i]; !pending {
+		fs.syncMu.Unlock()
+		return
+	}
+	delete(fs.pendingRelease, i)
+	i.handleMu.Lock()
+	i.dataMu.Lock()
+	i.dropCacheLocked()
+	i.dataMu.Unlock()
+	i.closeHostFDs()
+	i.handleMu.Unlock()
+	last := len(fs.pendingRelease) == 0
+	fs.syncMu.Unlock()
+	if last {
+		fs.finishRelease(ctx)
+	}
+}
+
+func (fs *filesystem) finishRelease(ctx context.Context) {
 	// If leak checking is enabled, release all outstanding references in the
 	// filesystem. We deliberately avoid doing this outside of leak checking; we
 	// have released all external resources above rather than relying on dentry
@@ -861,7 +883,9 @@ func (fs *filesystem) Release(ctx context.Context) {
 	if refs.GetLeakMode() != refs.NoLeakChecking && fs.root != nil {
 		fs.renameMu.Lock()
 		fs.root.releaseExtraRefsRecursiveLocked(ctx)
-		fs.evictAllCachedDentriesLocked(ctx, false /* keepRenameMu */)
+		if err := fs.evictAllCachedDentriesLocked(ctx, false /* keepRenameMu */); err != nil {
+			log.Warningf("gofer: failed to drain dentry cache during release: %v", err)
+		}
 		fs.renameMu.Unlock()
 
 		// An extra reference was held by the filesystem on the root to prevent it from
@@ -1159,26 +1183,51 @@ func (i *inode) cachedMetadataAuthoritative() bool {
 	return i.fs.opts.interop != InteropModeShared || i.isSynthetic()
 }
 
+// +checklocksread:i.handleMu
+// +checklocks:i.dataMu
+func (i *inode) flushDirtyLocked(ctx context.Context) error {
+	if i.dirty.IsEmpty() {
+		return nil
+	}
+	if !i.isWriteHandleOk() {
+		return linuxerr.EIO
+	}
+	h := i.writeHandle()
+	if err := fsutil.SyncDirtyAll(ctx, &i.cache, &i.dirty, i.size.Load(), i.fs.mf, h.writeFromBlocksAt); err != nil {
+		return err
+	}
+	i.dirty.RemoveAllAndAccount()
+	return nil
+}
+
+// +checklocks:i.dataMu
+func (i *inode) dropCacheLocked() {
+	if !i.dirty.IsEmpty() {
+		panic("gofer: dropping dirty inode cache")
+	}
+	i.fs.mf.MarkAllUnevictable(i)
+	i.cache.DropAll(i.fs.mf)
+}
+
+func (i *inode) flushBeforeEviction(ctx context.Context) error {
+	if i.refs.ReadRefs() != 1 {
+		return nil
+	}
+	i.handleMu.RLock()
+	defer i.handleMu.RUnlock()
+	i.dataMu.Lock()
+	defer i.dataMu.Unlock()
+	if i.fs.released.Load() != 0 && !i.dirty.IsEmpty() {
+		return linuxerr.EBUSY
+	}
+	return i.flushDirtyLocked(ctx)
+}
+
 func (i *inode) destroy(ctx context.Context, d *dentry) {
 	i.handleMu.Lock()
 	defer i.handleMu.Unlock()
 	i.dataMu.Lock()
-
-	mf := i.fs.mf
-	if i.isWriteHandleOk() {
-		// Write dirty pages back to the remote filesystem.
-		h := i.writeHandle()
-		if err := fsutil.SyncDirtyAll(ctx, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
-			log.Warningf("gofer.dentry.destroyLocked: failed to write dirty data back: %v", err)
-		}
-	}
-	// Discard cached data.
-	mf.MarkAllUnevictable(i)
-	if !i.cache.IsEmpty() {
-		i.cache.DropAll(mf)
-		i.dirty.RemoveAllAndAccount()
-	}
-
+	i.dropCacheLocked()
 	i.dataMu.Unlock()
 
 	// Close any resources held by the implementation.
@@ -2029,9 +2078,8 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked, ke
 			// links to the inode, so the list may contain dentries other than d.
 			d.inode.watches.HandleDeletion(withCheckCachingList(ctx, &ds))
 		}
-		d.destroyLocked(ctx, keepRenameMu) // +checklocksforce: renameMu must be acquired at this point.
+		d.evictLocked(ctx, keepRenameMu) // +checklocksforce: renameMu must be acquired at this point.
 		if ds != nil {
-			// d is destroyed now, so checkCachingLocked is a no-op for it.
 			for _, td := range *ds {
 				td.checkCachingLocked(ctx, true /* renameMuWriteLocked */, keepRenameMu) // +checklocksforce: renameMu must be acquired at this point.
 			}
@@ -2064,17 +2112,10 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked, ke
 	if d.inode.fs.released.Load() != 0 {
 		d.cachingMu.Unlock()
 		if !renameMuWriteLocked {
-			// Need to lock d.inode.fs.renameMu to access d.parent. Lock it for writing as
-			// needed by d.destroyLocked() later.
 			d.inode.fs.renameMu.Lock()
 			defer d.inode.fs.renameMu.Unlock()
 		}
-		if parent := d.parent.Load(); parent != nil {
-			parent.childrenMu.Lock()
-			delete(parent.children, d.name) // +checklocksforce: renameMu is locked above or by caller.
-			parent.childrenMu.Unlock()
-		}
-		d.destroyLocked(ctx, keepRenameMu) // +checklocksforce: see above.
+		d.evictLocked(ctx, keepRenameMu) // +checklocksforce: see above.
 		return
 	}
 
@@ -2089,14 +2130,12 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked, ke
 	}
 	// Cache the dentry, then evict the least recently used cached dentry if
 	// the cache becomes over-full.
-	d.inode.fs.dentryCache.dentries.PushFront(&d.cacheEntry)
-	d.inode.fs.dentryCache.dentriesLen++
-	d.cached = true
+	d.addToCacheLocked()
 	shouldEvict := d.inode.fs.dentryCache.dentriesLen > d.inode.fs.dentryCache.maxCachedDentries
 	d.inode.fs.dentryCache.mu.Unlock()
 	d.cachingMu.Unlock()
 
-	if shouldEvict {
+	if shouldEvict && !keepRenameMu {
 		if !renameMuWriteLocked {
 			// Need to lock d.inode.fs.renameMu for writing as needed by
 			// d.evictCachedDentryLocked().
@@ -2105,6 +2144,14 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked, ke
 		}
 		d.inode.fs.evictCachedDentryLocked(ctx, keepRenameMu) // +checklocksforce: see above.
 	}
+}
+
+// +checklocks:d.cachingMu
+// +checklocks:d.inode.fs.dentryCache.mu
+func (d *dentry) addToCacheLocked() {
+	d.inode.fs.dentryCache.dentries.PushFront(&d.cacheEntry)
+	d.inode.fs.dentryCache.dentriesLen++
+	d.cached = true
 }
 
 // Preconditions: d.cachingMu must be locked.
@@ -2124,33 +2171,25 @@ func (d *dentry) removeFromCacheLocked() {
 //   - keepRenameMu requires a per-filesystem cache.
 //
 // +checklocks:fs.renameMu
-func (fs *filesystem) evictAllCachedDentriesLocked(ctx context.Context, keepRenameMu bool) {
-	// Evicting a child can release its parent's last reference and add the
-	// parent to the cache. Drain these newly eligible ancestors as well.
-	for fs.evictCachedDentryLocked(ctx, keepRenameMu) {
+func (fs *filesystem) evictAllCachedDentriesLocked(ctx context.Context, keepRenameMu bool) error {
+	for {
+		found, err := fs.evictCachedDentryLocked(ctx, keepRenameMu)
+		if err != nil || !found {
+			return err
+		}
 	}
 }
 
-// evictCachedDentryLocked attempts to evict one cached dentry. It returns whether
-// it found a victim, even if references or watches prevent destruction.
-//
-// Preconditions:
-//   - fs.renameMu must be locked for writing; it may be temporarily unlocked
-//     unless keepRenameMu is true.
-//   - keepRenameMu requires a per-filesystem cache.
-//
 // +checklocks:fs.renameMu
-func (fs *filesystem) evictCachedDentryLocked(ctx context.Context, keepRenameMu bool) bool {
+func (fs *filesystem) evictCachedDentryLocked(ctx context.Context, keepRenameMu bool) (bool, error) {
 	fs.dentryCache.mu.Lock()
 	victim := fs.dentryCache.dentries.Back()
 	fs.dentryCache.mu.Unlock()
 	if victim == nil {
-		return false
+		return false, nil
 	}
-
 	if victim.d.inode.fs == fs {
-		victim.d.evictLocked(ctx, keepRenameMu) // +checklocksforce: owned as precondition, victim.fs == fs
-		return true
+		return true, victim.d.evictLocked(ctx, keepRenameMu) // +checklocksforce: victim.fs == fs
 	}
 
 	// The dentry cache is shared between all gofer filesystems and the victim is
@@ -2159,59 +2198,44 @@ func (fs *filesystem) evictCachedDentryLocked(ctx context.Context, keepRenameMu 
 	// each others' renameMu.
 	fs.renameMu.Unlock()
 	defer fs.renameMu.Lock()
-	victim.d.evict(ctx)
-	return true
+	return true, victim.d.evict(ctx)
 }
 
-// Preconditions:
-//   - d.inode.fs.renameMu must not be locked for writing.
-func (d *dentry) evict(ctx context.Context) {
+func (d *dentry) evict(ctx context.Context) error {
 	d.inode.fs.renameMu.Lock()
 	defer d.inode.fs.renameMu.Unlock()
-	d.evictLocked(ctx, false /* keepRenameMu */)
+	return d.evictLocked(ctx, false /* keepRenameMu */)
 }
 
-// Preconditions:
-//   - d.inode.fs.renameMu must be locked for writing; it may be temporarily
-//     unlocked unless keepRenameMu is true.
-//   - keepRenameMu requires a per-filesystem cache.
-//
 // +checklocks:d.inode.fs.renameMu
-func (d *dentry) evictLocked(ctx context.Context, keepRenameMu bool) {
+func (d *dentry) evictLocked(ctx context.Context, keepRenameMu bool) error {
 	d.cachingMu.Lock()
 	d.removeFromCacheLocked()
-	// d.refs or d.inode.watches.Size() may have become non-zero from an earlier path
-	// resolution since it was inserted into fs.dentryCache.dentries.
-	if d.refs.Load() != 0 || d.inode.watches.Size() != 0 {
+	if d.refs.Load() != 0 || (!d.vfsd.IsDead() && d.inode.watches.Size() != 0) {
 		d.cachingMu.Unlock()
-		return
+		return nil
 	}
-	if parent := d.parent.Load(); parent != nil {
+	if err := d.inode.flushBeforeEviction(ctx); err != nil {
+		d.inode.fs.dentryCache.mu.Lock()
+		d.addToCacheLocked()
+		d.inode.fs.dentryCache.mu.Unlock()
+		d.cachingMu.Unlock()
+		return err
+	}
+	if parent := d.parent.Load(); parent != nil && !d.vfsd.IsDead() {
 		parent.opMu.Lock()
-		if !d.vfsd.IsDead() {
-			// Note that d can't be a mount point (in any mount namespace), since VFS
-			// holds references on mount points.
-			rcs := d.inode.fs.vfsfs.VirtualFilesystem().InvalidateDentry(ctx, &d.vfsd)
-			for _, rc := range rcs {
-				rc.DecRef(ctx)
-			}
-
-			parent.childrenMu.Lock()
-			delete(parent.children, d.name)
-			parent.childrenMu.Unlock()
-
-			// We're only deleting the dentry, not the file it
-			// represents, so we don't need to update
-			// victim parent.dirents etc.
+		rcs := d.inode.fs.vfsfs.VirtualFilesystem().InvalidateDentry(ctx, &d.vfsd)
+		for _, rc := range rcs {
+			rc.DecRef(ctx)
 		}
+		parent.childrenMu.Lock()
+		delete(parent.children, d.name)
+		parent.childrenMu.Unlock()
 		parent.opMu.Unlock()
 	}
-	// Safe to unlock cachingMu now that d.vfsd.IsDead(). Henceforth any
-	// concurrent caching attempts on d will attempt to destroy it and so will
-	// try to acquire fs.renameMu (which we have already acquiredd). Hence,
-	// fs.renameMu will synchronize the destroy attempts.
 	d.cachingMu.Unlock()
-	d.destroyLocked(ctx, keepRenameMu) // +checklocksforce: owned as precondition.
+	d.destroyLocked(ctx, keepRenameMu)
+	return nil
 }
 
 // destroyDisconnected destroys an uncached, unparented dentry. There are no
