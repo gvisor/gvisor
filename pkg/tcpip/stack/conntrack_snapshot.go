@@ -100,7 +100,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 		cn.stateMu.RUnlock()
 		return ConntrackEntry{}, false
 	}
-	tcpState, replySeen, assured := cn.tcpState, cn.replySeen, cn.assured
+	tcpState, activity := cn.tcpState, cn.activityStatusLocked()
 	mark, counters := cn.mark, cn.counters
 	cn.stateMu.RUnlock()
 
@@ -114,9 +114,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 		Counters: counters,
 		conn:     cn,
 	}
-	if replySeen {
-		e.Status |= conntrackStatusSeenReply
-	}
+	e.Status |= activity
 	if sourceManip.rewritesTuple() {
 		e.Status |= conntrackStatusSrcNAT
 	}
@@ -130,9 +128,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 		e.Status |= conntrackStatusDstNATDone
 	}
 	e.TCPState = tcpState
-	if assured {
-		e.Status |= conntrackStatusAssured
-	}
+	
 	return e, true
 }
 
@@ -160,18 +156,44 @@ func (e ConntrackEntry) SetMark(mark, mask uint32) bool {
 
 // Delete expires a live connection. Its tuples are collected by the reaper.
 func (e ConntrackEntry) Delete() bool {
-	return e.DeleteIfMark(0, 0)
+	return e.DeleteIfMatch(ConntrackMatch{})
 }
 
-func (e ConntrackEntry) DeleteIfMark(mark, mask uint32) bool {
+// ConntrackMatch selects the mutable attributes of confirmed connections.
+type ConntrackMatch struct {
+	Mark, MarkMask     uint32
+	Status, StatusMask uint32
+}
+
+// Matches reports whether the masked values equal the selectors.
+func (m ConntrackMatch) Matches(mark, status uint32) bool {
+	return mark&m.MarkMask == m.Mark && status&m.StatusMask == m.Status
+}
+
+// DeleteIfMatch checks the live mark and status under the expiry lock.
+func (e ConntrackEntry) DeleteIfMatch(m ConntrackMatch) bool {
 	cn := e.conn
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
-	if cn.dying || cn.mark&mask != mark || cn.remainingLocked(cn.ct.clock.NowMonotonic()) < 0 {
+	status := e.Status &^ (conntrackStatusSeenReply | conntrackStatusAssured)
+	status |= cn.activityStatusLocked()
+	if cn.dying || !m.Matches(cn.mark, status) || cn.remainingLocked(cn.ct.clock.NowMonotonic()) < 0 {
 		return false
 	}
 	cn.dying = true
 	return true
+}
+
+// +checklocksread:cn.stateMu
+func (cn *conn) activityStatusLocked() uint32 {
+	var status uint32
+	if cn.replySeen {
+		status |= conntrackStatusSeenReply
+	}
+	if cn.assured {
+		status |= conntrackStatusAssured
+	}
+	return status
 }
 
 func (ct *ConnTrack) snapshotBuckets() []bucket {

@@ -251,8 +251,8 @@ func (f conntrackFilter) flushTable(scan stack.ConntrackScan) {
 	for more := true; more; {
 		entries, more = scan(entries[:0])
 		for _, e := range entries {
-			if f.matchesTuples(e) && e.Status&f.statusMask == f.status {
-				e.DeleteIfMark(f.mark, f.markMask)
+			if f.matchesTuples(e) {
+				e.DeleteIfMatch(f.match)
 			}
 		}
 	}
@@ -463,12 +463,11 @@ func validConntrackICMPType(proto tcpip.TransportProtocolNumber, typ uint8) bool
 }
 
 type conntrackFilter struct {
-	orig, reply        conntrackTupleFilter
-	family             uint8
-	filtered           bool
-	zone               uint16
-	mark, markMask     uint32
-	status, statusMask uint32
+	orig, reply conntrackTupleFilter
+	family      uint8
+	filtered    bool
+	zone        uint16
+	match       stack.ConntrackMatch
 }
 
 type conntrackAttrs struct {
@@ -579,17 +578,17 @@ func (a *conntrackAttrs) parseFilter(family uint8) (conntrackFilter, *syserr.Err
 		return f, nil
 	}
 	if a.mark != nil {
-		f.mark, f.markMask = binary.BigEndian.Uint32(a.mark), a.markMask()
+		f.match.Mark, f.match.MarkMask = binary.BigEndian.Uint32(a.mark), a.markMask()
 	} else if a.mask != nil {
 		return f, syserr.ErrInvalidArgument
 	}
 	if a.status != nil {
-		f.status = binary.BigEndian.Uint32(a.status)
-		f.statusMask = f.status
+		f.match.Status = binary.BigEndian.Uint32(a.status)
+		f.match.StatusMask = f.match.Status
 		if a.statusMask != nil {
-			f.statusMask = binary.BigEndian.Uint32(a.statusMask)
+			f.match.StatusMask = binary.BigEndian.Uint32(a.statusMask)
 		}
-		if f.statusMask == 0 {
+		if f.match.StatusMask == 0 {
 			return f, syserr.ErrInvalidArgument
 		}
 	} else if a.statusMask != nil {
@@ -636,7 +635,7 @@ func (f conntrackFilter) matchesTuples(e stack.ConntrackEntry) bool {
 }
 
 func (f conntrackFilter) matches(e stack.ConntrackEntry) bool {
-	return f.matchesTuples(e) && e.Mark&f.markMask == f.mark && e.Status&f.statusMask == f.status
+	return f.matchesTuples(e) && f.match.Matches(e.Mark, e.Status)
 }
 
 type conntrackDump struct {
