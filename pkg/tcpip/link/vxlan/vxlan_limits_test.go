@@ -753,7 +753,7 @@ func TestRawAndBridgedFramesRespectMTU(t *testing.T) {
 		bridgeNIC  = 3
 		ingressNIC = 4
 	)
-	s, out := newTransmitTunnel(t, Config{MTU: mtu})
+	s, out := newTransmitTunnel(t, Config{MTU: mtu, DF: 1})
 	in := channel.New(1, 1514, "\x02\x00\x00\x00\x00\x04")
 	if err := s.CreateNIC(ingressNIC, ethernet.New(in)); err != nil {
 		t.Fatal(err)
@@ -768,25 +768,43 @@ func TestRawAndBridgedFramesRespectMTU(t *testing.T) {
 	}
 	for _, test := range []struct {
 		payload int
+		tagged  bool
+		linkMTU uint32
 		want    int
-	}{{mtu, 1}, {mtu + 1, 0}} {
-		frame := make([]byte, header.EthernetMinimumSize+test.payload)
+	}{
+		{mtu, false, 1500, 1},
+		{mtu + 1, false, 1500, 0},
+		{mtu, true, 1500, 1},
+		{mtu + 1, true, 1500, 0},
+		{mtu, true, mtu + Overhead4, 0},
+	} {
+		out.SetMTU(test.linkMTU)
+		hdrLen := header.EthernetMinimumSize
+		proto := ipv4.ProtocolNumber
+		if test.tagged {
+			hdrLen = header.EthernetMaximumSize
+			proto = header.EthernetProtocol8021Q
+		}
+		frame := make([]byte, hdrLen+test.payload)
 		header.Ethernet(frame).Encode(&header.EthernetFields{
 			SrcAddr: "\x02\x00\x00\x00\x00\x05",
 			DstAddr: header.EthernetBroadcastAddress,
-			Type:    ipv4.ProtocolNumber,
+			Type:    proto,
 		})
+		if test.tagged {
+			binary.BigEndian.PutUint16(frame[hdrLen-2:], uint16(ipv4.ProtocolNumber))
+		}
 		if err := s.WriteRawPacket(overlayNIC, ipv4.ProtocolNumber, buffer.MakeWithData(frame)); err != nil {
 			t.Fatal(err)
 		}
 		if got := out.Drain(); got != test.want {
-			t.Errorf("raw payload %d: got %d outer packets, want %d", test.payload, got, test.want)
+			t.Errorf("raw %+v: got %d outer packets", test, got)
 		}
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
 		in.InjectInbound(ipv4.ProtocolNumber, pkt)
 		pkt.DecRef()
 		if got := out.Drain(); got != test.want {
-			t.Errorf("bridged payload %d: got %d outer packets, want %d", test.payload, got, test.want)
+			t.Errorf("bridged %+v: got %d outer packets", test, got)
 		}
 	}
 }
