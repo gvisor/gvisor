@@ -117,5 +117,8 @@ func writeWithAdmission(ctx context.Context, offset int64, attempt func(context.
 		}
 		return err
 	})
+	if n == 0 {
+		end = offset
+	}
 	return n, end, err
 }
