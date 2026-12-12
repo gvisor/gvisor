@@ -458,7 +458,8 @@ func (*CTTarget) Action(*PacketBuffer, Hook, *Route, AddressableEndpoint) (RuleV
 	return RuleAccept, 0
 }
 
-// These targets acquire a conntrack reference when their table is installed.
+// RequiresConnTrack reports that the target acquires a conntrack
+// reference when its table is installed.
 func (*CTTarget) RequiresConnTrack() bool         { return true }
 func (*DNATTarget) RequiresConnTrack() bool       { return true }
 func (*SNATTarget) RequiresConnTrack() bool       { return true }
