@@ -1161,6 +1161,262 @@
   commit: 55f93686c01528224f448c19128836e7df245f72
   sha256: b8cb0ef2dd7f57f18933997c9934bb1fa962594f701cd5a8d3c2c80541559372
   license: MIT
+- dependency: nvidia_driver_535_129_03
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/e573018659734be4add3e5ab3e0ad94602498ca4.tar.gz
+  retrieved: "2026-09-27"
+  commit: e573018659734be4add3e5ab3e0ad94602498ca4
+  sha256: d34b4dc19c37c108086f0ae18506df17684b8fe3f392716aa6bcb45c90ae0344
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_535_183_06
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/c588c3877f72c1942e0c34c97c85ec78c521f7c4.tar.gz
+  retrieved: "2026-09-27"
+  commit: c588c3877f72c1942e0c34c97c85ec78c521f7c4
+  sha256: 14a10f36c29a4f5aa89c1f87e28ec04f283bf63e6df81f1856cb3655a5ac2c7d
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_535_247_01
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/f4685689585585dea3cf6d193754de92f9f9eb2f.tar.gz
+  retrieved: "2026-09-27"
+  commit: f4685689585585dea3cf6d193754de92f9f9eb2f
+  sha256: b78757d5188ab4f1088d1e2349f640f4d57de92a6c70bf0dfb00f2db21ff2864
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_535_261_03
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/9c67f19366ec495a0ec5816a379a7e80451fc1d9.tar.gz
+  retrieved: "2026-09-27"
+  commit: 9c67f19366ec495a0ec5816a379a7e80451fc1d9
+  sha256: 9a184884d9a1d72ad154a893c3fa29f663ef59f5a469b66a36a1f10600ea44ad
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_535_274_02
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/66ab8e8596b58673a18d294c1b1e165fe2d55dda.tar.gz
+  retrieved: "2026-09-27"
+  commit: 66ab8e8596b58673a18d294c1b1e165fe2d55dda
+  sha256: 0f475f961fc52ce1391d4c3ca8f668bf5bf672297df02dadacff645ad9010836
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_535_288_01
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/ef65a1309711a38041ece7ac3467d30a6e256d85.tar.gz
+  retrieved: "2026-09-27"
+  commit: ef65a1309711a38041ece7ac3467d30a6e256d85
+  sha256: f1622a77094b02f6bd13e80f2c757fc77f6cad9c486cb952e94b19b5f49a2c42
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_535_309_01
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/9756a4df56f42c1df568d2cf9e8b84e42ae03ffd.tar.gz
+  retrieved: "2026-09-27"
+  commit: 9756a4df56f42c1df568d2cf9e8b84e42ae03ffd
+  sha256: d3e15dc77e68d8fdab7845ef4c4aa403df63000f1eb3009822c2224eebef17dc
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_550_90_12
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/5efcb7f60e6682c6dd5fa3423324513be8690b5d.tar.gz
+  retrieved: "2026-09-27"
+  commit: 5efcb7f60e6682c6dd5fa3423324513be8690b5d
+  sha256: f73b49057e3cd980aa3c83c48f4b6b86a87a6aef0c95e33229bd06861f325ef2
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_570_124_06
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/25bef4626e6c5ccf5b433e1c22b6b1bd59e6f1bd.tar.gz
+  retrieved: "2026-09-27"
+  commit: 25bef4626e6c5ccf5b433e1c22b6b1bd59e6f1bd
+  sha256: 406c44395dfc42e793208dc24bf4f2a7fc5e15294168f92eab3a2dc0b1590cec
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_570_133_20
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/e8113f665d936d9f30a6d508f3bacd1e148539be.tar.gz
+  retrieved: "2026-09-27"
+  commit: e8113f665d936d9f30a6d508f3bacd1e148539be
+  sha256: 3e36c6590965b4e8ca5b029cad0ac5bcfeb86d44fa9e51bcd98d67e55a357696
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_570_172_08
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/4d6c416e7fd20dba9b24e6b1d352284473af7812.tar.gz
+  retrieved: "2026-09-27"
+  commit: 4d6c416e7fd20dba9b24e6b1d352284473af7812
+  sha256: 46993fa357e34e52ec7df0c72e33a9552dee98127c3937c751c441ae881b6d6e
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_570_195_03
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/b8c77a9a62ba4874a6a302ee30dc65c6d2cfadf9.tar.gz
+  retrieved: "2026-09-27"
+  commit: b8c77a9a62ba4874a6a302ee30dc65c6d2cfadf9
+  sha256: 7d6d5997d727f44daad9a24b7987acbabce55b1079b180282da82e37827f79c4
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_105_08
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/2af9f1f0f7de4988432d4ae875b5858ffdb09cc2.tar.gz
+  retrieved: "2026-09-27"
+  commit: 2af9f1f0f7de4988432d4ae875b5858ffdb09cc2
+  sha256: ce56c65a43268f20f535a0c1a71e3df990ed8fd18c7c24b2d0f7152f7cebf834
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_126_09
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/455d4b8b75f56d7483489c255705d064fdedf3c6.tar.gz
+  retrieved: "2026-09-27"
+  commit: 455d4b8b75f56d7483489c255705d064fdedf3c6
+  sha256: e79d42b71061ff7086a151f63db4088599b8e6a7fbe8344638bbcf11ca209cf6
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_126_20
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/beeb40f457706b7142163e5f8f7d3c3571a90e47.tar.gz
+  retrieved: "2026-09-27"
+  commit: beeb40f457706b7142163e5f8f7d3c3571a90e47
+  sha256: 1a4dfcf32fdeb3c4c0d52d2d5185f0f7ed49a14ab7f93cd91474120de9afa60c
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_159_03
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/4dbb564094c7a73fe222b9b010d7782638643c65.tar.gz
+  retrieved: "2026-09-27"
+  commit: 4dbb564094c7a73fe222b9b010d7782638643c65
+  sha256: a1a5462f61f29d915575f71d5fa66ea5415dbb9cc872b4bd5730d2cda852e974
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_159_04
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/b81d58ee0224d1d290bef1c080592b619e184042.tar.gz
+  retrieved: "2026-09-27"
+  commit: b81d58ee0224d1d290bef1c080592b619e184042
+  sha256: 3910ad699908e2c5b7e5ec77f45e5ad2ecd940dae1572a3435dfb6e8e760cfcd
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_167_08
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/58ad5550d630d648985a85bb3ea36b641baa7111.tar.gz
+  retrieved: "2026-09-27"
+  commit: 58ad5550d630d648985a85bb3ea36b641baa7111
+  sha256: 6379525629b0a97e62f884bd69e086d96ec16357f8cbdc7fff6f75b29df4692c
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_173_02
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/20e4e6e19cc26ba47b5cbe23130a396be100c427.tar.gz
+  retrieved: "2026-09-27"
+  commit: 20e4e6e19cc26ba47b5cbe23130a396be100c427
+  sha256: 3c4a763ed2aed3ec08f3a0315e889daa97b5168d2ad2891c3f3b5f03cdc7b154
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_178_04
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/c8e699821c23e4335bf23330a54a23d15cfb95e9.tar.gz
+  retrieved: "2026-09-27"
+  commit: c8e699821c23e4335bf23330a54a23d15cfb95e9
+  sha256: 6aef3721780e35ddfe222f11eef854baf5c706544f5d9d14c6dc5a5be73401b9
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_196_07
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/02e64bf229e77873c9df22ebcfed6a3e0b813206.tar.gz
+  retrieved: "2026-11-13"
+  commit: 02e64bf229e77873c9df22ebcfed6a3e0b813206
+  sha256: 5e9e92f1c70d1487a365179704ae14bab3eedfd60b5e005c214bba40a926db45
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_196_11
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/853787f5371efe9ddcaf02b139e68b5032045d7d.tar.gz
+  retrieved: "2026-12-09"
+  commit: 853787f5371efe9ddcaf02b139e68b5032045d7d
+  sha256: c682c88caecd21ff5b0bad2bef166f279ae304b3ff904d499258e7c7aab664ca
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_65_06
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/307159f2623d3bf45feb9177bd2da52ffbc5ddf9.tar.gz
+  retrieved: "2026-09-27"
+  commit: 307159f2623d3bf45feb9177bd2da52ffbc5ddf9
+  sha256: 7af87a0cecd7b91b147a8380ec42ec21d9dc76b4c05a331e1bec2993673c069a
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_580_95_05
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/2b436058a616676ec888ef3814d1db6b2220f2eb.tar.gz
+  retrieved: "2026-11-06"
+  commit: 2b436058a616676ec888ef3814d1db6b2220f2eb
+  sha256: 1c790c9f67fcd6760c82147049302fbd5fd423728ec6ff2d8faabd58f902b8d4
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_590_48_01
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/2ccbad25e1af6a6ee6f38cf569f89f8b65d658ab.tar.gz
+  retrieved: "2026-09-27"
+  commit: 2ccbad25e1af6a6ee6f38cf569f89f8b65d658ab
+  sha256: 52d25d6f3b15846fbd43b43e421a1b02a125327d2e24e0ae8ee8c4dd24890703
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_595_112_07
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/d8257d95ae5fed364163e4df51db66df8b1ee0d2.tar.gz
+  retrieved: "2026-12-09"
+  commit: d8257d95ae5fed364163e4df51db66df8b1ee0d2
+  sha256: 567d4ba082a54ef733e7ce87c87401da488a3aabe29837c92feb19011c8250c4
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_610_57_04
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/e4a5faa2567f28c8eabe0ebb6422b6d0abcf37eb.tar.gz
+  retrieved: "2026-09-27"
+  commit: e4a5faa2567f28c8eabe0ebb6422b6d0abcf37eb
+  sha256: 7fff4ba80f8295d5bdb5853c81fae9a8c07d8d0ad6de5382f5525725ab9e39ac
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_615_71_09
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/61dcc93722ecb418bb5f2e00923f05b4b8051dd1.tar.gz
+  retrieved: "2026-09-27"
+  commit: 61dcc93722ecb418bb5f2e00923f05b4b8051dd1
+  sha256: 7c6346ba45bef0ab2b7553735e93cfa758d74c55d94fc339139c9473457bffa3
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_615_71_10
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/6f3be8c9c3fb4ed6ffc607a0d32d31ce4db7fba5.tar.gz
+  retrieved: "2026-12-09"
+  commit: 6f3be8c9c3fb4ed6ffc607a0d32d31ce4db7fba5
+  sha256: c01605048cab3d988b1b3028fbee0646ba0937407949dc43514b3e4694f40f6c
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_615_78_08
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/1a82fbfda8f321b056eb3568850f9316c5e465c5.tar.gz
+  retrieved: "2026-12-09"
+  commit: 1a82fbfda8f321b056eb3568850f9316c5e465c5
+  sha256: 590ee6a5a780f946322edd17f9d235c6664eb7e6839073ac0d68c0f263e7184f
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_620_70_06
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9.tar.gz
+  retrieved: "2026-12-09"
+  commit: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+  sha256: b10b72830aa2c1367f0013d3d31fad3d0865330f37da2ed893f0a726125d4175
+  license:
+    - GPL-2.0-only
+    - MIT
+- dependency: nvidia_driver_620_70_10
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules/archive/794d19b17afe4a1fedd59e5ef358ffb2dec826bf.tar.gz
+  retrieved: "2026-12-09"
+  commit: 794d19b17afe4a1fedd59e5ef358ffb2dec826bf
+  sha256: 08c91194a39afccc4207a20e70c66751a9ca3b8d43c06e3e7120c68b3d470f06
+  license:
+    - GPL-2.0-only
+    - MIT
 - dependency: platforms
   version: https://github.com/bazelbuild/platforms/releases/download/1.1.0/platforms-1.1.0.tar.gz
   retrieved: "2026-09-25"
