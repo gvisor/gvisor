@@ -447,6 +447,7 @@ func TestNumericLogSysctlPosition(t *testing.T) {
 func TestLogSysctlPositionOverflow(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
+	unprivileged := auth.ContextWithCredentials(s.Ctx, auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace))
 	for _, name := range []string{"printk", "dmesg_restrict", "printk_devkmsg"} {
 		t.Run(name, func(t *testing.T) {
 			fd := openLogSysctl(t, s, name)
@@ -464,6 +465,9 @@ func TestLogSysctlPositionOverflow(t *testing.T) {
 			}
 			if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
 				t.Errorf("overflowing write = %d, %v, want EINVAL", n, err)
+			}
+			if n, err := fd.Write(unprivileged, buf, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("unprivileged overflowing write = %d, %v, want EINVAL before EPERM", n, err)
 			}
 			if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != math.MaxInt64 {
 				t.Fatalf("position after overflow = %d, %v, want INT64_MAX", pos, err)
@@ -542,16 +546,31 @@ func TestLogSysctlTransferLimit(t *testing.T) {
 			if n, err := fd.Write(s.Ctx, faulting, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
 				t.Errorf("oversized write = %d, %v, want ENOMEM", n, err)
 			}
-			for _, offset := range []int64{0, 100, math.MaxInt64} {
+			for _, offset := range []int64{0, 100, math.MaxInt64 - int64(size)} {
 				if n, err := fd.PRead(s.Ctx, faulting, offset, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
 					t.Errorf("oversized pread at %d = %d, %v, want ENOMEM", offset, n, err)
 				}
+			}
+			if n, err := fd.PRead(s.Ctx, faulting, math.MaxInt64, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("oversized pread at INT64_MAX = %d, %v, want EINVAL before ENOMEM", n, err)
 			}
 			if n, err := fd.Read(s.Ctx, faulting.TakeFirst(size-1), vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
 				t.Errorf("read below limit = %d, %v, want EFAULT", n, err)
 			}
 			if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != 0 {
 				t.Errorf("position after rejected requests = %d, %v, want 0", pos, err)
+			}
+			if _, err := fd.Seek(s.Ctx, math.MaxInt64, linux.SEEK_SET); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := fd.Read(s.Ctx, faulting, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("oversized read at INT64_MAX = %d, %v, want EINVAL", n, err)
+			}
+			if n, err := fd.Write(s.Ctx, faulting, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("oversized write at INT64_MAX = %d, %v, want EINVAL", n, err)
+			}
+			if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != math.MaxInt64 {
+				t.Errorf("position after rejected requests = %d, %v, want INT64_MAX", pos, err)
 			}
 		})
 	}

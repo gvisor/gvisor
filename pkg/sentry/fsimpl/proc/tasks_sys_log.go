@@ -49,6 +49,13 @@ type logSysctl struct {
 }
 
 func checkLogSysctlRange(offset, count int64) error {
+	if count != 0 && (offset < 0 || offset > math.MaxInt64-count) {
+		return linuxerr.EINVAL
+	}
+	return nil
+}
+
+func checkLogSysctlSize(count int64) error {
 	maxPageOrder := 10
 	switch hostarch.PageShift {
 	case 14:
@@ -58,9 +65,6 @@ func checkLogSysctlRange(offset, count int64) error {
 	}
 	if count >= int64(hostarch.PageSize)<<maxPageOrder {
 		return linuxerr.ENOMEM
-	}
-	if count != 0 && (offset < 0 || offset > math.MaxInt64-count) {
-		return linuxerr.EINVAL
 	}
 	return nil
 }
@@ -100,6 +104,9 @@ func (fd *logSysctlFD) Read(ctx context.Context, dst usermem.IOSequence, opts vf
 
 func (fd *logSysctlFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
 	if err := checkLogSysctlRange(offset, dst.NumBytes()); err != nil {
+		return 0, err
+	}
+	if err := checkLogSysctlSize(dst.NumBytes()); err != nil {
 		return 0, err
 	}
 	if dst.NumBytes() == 0 {
@@ -152,6 +159,9 @@ func (fd *logSysctlFD) PWrite(ctx context.Context, src usermem.IOSequence, offse
 }
 
 func (fd *logSysctlFD) write(ctx context.Context, src usermem.IOSequence, offset *int64, opts vfs.WriteOptions) (int64, error) {
+	if err := checkLogSysctlRange(*offset, src.NumBytes()); err != nil {
+		return 0, err
+	}
 	if opts.Flags&^(linux.RWF_HIPRI|linux.RWF_DSYNC|linux.RWF_SYNC) != 0 {
 		return 0, linuxerr.EOPNOTSUPP
 	}
@@ -160,7 +170,7 @@ func (fd *logSysctlFD) write(ctx context.Context, src usermem.IOSequence, offset
 	if creds.EffectiveKUID != auth.RootKUID {
 		return 0, linuxerr.EPERM
 	}
-	if err := checkLogSysctlRange(*offset, src.NumBytes()); err != nil {
+	if err := checkLogSysctlSize(src.NumBytes()); err != nil {
 		return 0, err
 	}
 	data := make([]byte, min(src.NumBytes(), int64(hostarch.PageSize)-1))
