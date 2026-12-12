@@ -210,19 +210,29 @@ func (f *MemoryFile) DecSwapRef(fr memmap.FileRange) {
 }
 
 // +checklocks:f.mu
-func (f *MemoryFile) discardSwapCacheLocked(fr memmap.FileRange, refs uint64) {
-	f.memAcct.VisitFullRange(fr, func(seg memAcctIterator) bool {
-		ma := seg.ValuePtr()
-		if ma.swap == nil || ma.swap.refs != refs || !ma.knownCommitted {
-			return true
+func (f *MemoryFile) discardSwapCacheLocked(fr memmap.FileRange) {
+	for cur := fr.Start; cur < fr.End; {
+		unfree := &f.unfreeSmall
+		if f.chunksLoad()[cur/chunkSize].huge {
+			unfree = &f.unfreeHuge
 		}
-		if err := f.decommitFile(seg.Range()); err != nil {
-			log.Debugf("retaining resident swap cache at %v: %v", seg.Range(), err)
-			return true
+		ufseg := unfree.FindSegment(cur)
+		end := min(fr.End, ufseg.End())
+		refs := ufseg.ValuePtr().refs
+		for maseg := f.memAcct.LowerBoundSegmentSplitBefore(cur); maseg.Ok() && maseg.Start() < end; maseg = maseg.NextSegment() {
+			maseg = f.memAcct.SplitAfter(maseg, end)
+			ma := maseg.ValuePtr()
+			if ma.swap == nil || !ma.knownCommitted || ma.swap.refs != refs {
+				continue
+			}
+			if err := f.decommitFile(maseg.Range()); err != nil {
+				log.Debugf("retaining resident swap cache at %v: %v", maseg.Range(), err)
+				continue
+			}
+			f.unchargeResidentLocked(ma, maseg.Range().Length())
 		}
-		f.unchargeResidentLocked(ma, seg.Range().Length())
-		return true
-	})
+		cur = end
+	}
 }
 
 // +checklocks:f.mu
