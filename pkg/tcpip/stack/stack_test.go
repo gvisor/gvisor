@@ -67,6 +67,51 @@ func TestClockResolution(t *testing.T) {
 	}
 }
 
+func TestNICGenerationTracksMembership(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	_, initial := s.NICInfoWithGeneration()
+	if err := s.CreateNIC(1, channel.New(0, 1500, "")); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	first, added := s.NICInfoWithGeneration()
+	if _, ok := first[1]; !ok || added == initial {
+		t.Fatalf("NIC 1 present = %t, generation %d -> %d, want new membership", ok, initial, added)
+	}
+	if err := s.SetNICMTU(1, 1400); err != nil {
+		t.Fatalf("SetNICMTU: %v", err)
+	}
+	if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 64))); err != nil {
+		t.Fatalf("WriteRawPacket: %v", err)
+	}
+	if info, got := s.NICInfoWithGeneration(); got != added || info[1].MTU != 1400 || info[1].TxDropped != 1 {
+		t.Errorf("after link updates: generation/MTU/drops = %d/%d/%d, want %d/1400/1", got, info[1].MTU, info[1].TxDropped, added)
+	}
+	if err := s.RemoveNIC(1); err != nil {
+		t.Fatalf("RemoveNIC: %v", err)
+	}
+	empty, removed := s.NICInfoWithGeneration()
+	if len(empty) != 0 || removed == added {
+		t.Fatalf("after removal: %d NICs, generation %d -> %d, want empty new generation", len(empty), added, removed)
+	}
+	if err := s.CreateNICWithOptions(1, channel.New(0, 1500, ""), stack.NICOptions{Kind: "tun"}); err != nil {
+		t.Fatalf("recreate NIC: %v", err)
+	}
+	_, replaced := s.NICInfoWithGeneration()
+	if replaced == added || replaced == removed {
+		t.Errorf("reused NIC ID has stale generation %d", replaced)
+	}
+	s.ResetConfig()
+	_, reset := s.NICInfoWithGeneration()
+	if reset == replaced {
+		t.Errorf("reset retained generation %d", reset)
+	}
+	s.Restore()
+	if restored, got := s.NICInfoWithGeneration(); got == reset || restored[1].Kind != "tun" {
+		t.Errorf("after restore: kind = %q, generation %d -> %d, want restored tun and new generation", restored[1].Kind, reset, got)
+	}
+}
+
 func TestOtherHostDropsAtIPIngress(t *testing.T) {
 	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}})
 	defer s.Destroy()
