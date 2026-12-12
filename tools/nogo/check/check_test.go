@@ -158,18 +158,34 @@ func TestMain(m *testing.M) {
 	os.Exit(0)
 }
 
-func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
+func runSDKTool(t *testing.T, name string, args ...string) string {
+	t.Helper()
+	tool := os.Getenv("NOGO_TEST_" + strings.ToUpper(name))
+	if tool == "" {
+		tool = "go"
+		args = append([]string{"tool", name}, args...)
+	} else {
+		tool = filepath.Join(os.Getenv("TEST_SRCDIR"), os.Getenv("TEST_WORKSPACE"), tool)
+	}
+	cmd := exec.CommandContext(t.Context(), tool, args...)
+	cmd.Stderr = os.Stderr
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%v: %v", cmd.Args, err)
+	}
+	return string(output)
+}
+
+func newObjdumpTest(t *testing.T, filename, source string) (*importer, string, string) {
 	t.Helper()
 	oldGo, oldObjdump, oldArchives := flags.Go, flags.Objdump, flags.ArchiveMap
 	t.Cleanup(func() {
 		flags.Go, flags.Objdump, flags.ArchiveMap = oldGo, oldObjdump, oldArchives
 	})
-	t.Setenv("GOROOT", "")
-	t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", output)
 	t.Setenv("NOGO_TEST_OBJDUMP_FAIL", "")
 	t.Setenv("NOGO_TEST_OBJDUMP_LOG", "")
 	dir := t.TempDir()
-	src := filepath.Join(dir, "input.go")
+	src := filepath.Join(dir, filename)
 	if err := os.WriteFile(src, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -178,9 +194,10 @@ func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(dir, "input archive.a")
-	if err := os.WriteFile(archive, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	runSDKTool(t, "compile", "-p", "p", "-o", archive, src)
+	output := runSDKTool(t, "objdump", archive)
+	t.Setenv("GOROOT", "")
+	t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", output)
 	flags.ArchiveMap = flags.StringMap{"p": archive}
 	flags.Go = filepath.Join(dir, "missing-go")
 	flags.Objdump = binary
@@ -189,22 +206,20 @@ func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
 		analyzers: make(map[*analysis.Analyzer]analyzer),
 	}
 	register(i.analyzers, checkescape.Analyzer)
-	return i, src
+	return i, src, output
 }
 
-func TestObjdumpToolSelection(t *testing.T) {
-	const source = `package p
+const heapSource = `package p
+
+//go:nosplit
 func Heap() *int {
 	var n int
 	return &n
 }
 `
-	const output = `TEXT p.Heap(SB) input.go
-  input.go:2 0x10 55 PUSHQ BP
-  input.go:3 0x11 e800000000 CALL 0x16 [1:5]R_CALL:runtime.newobject<1>
-  input.go:4 0x16 c3 RET
-`
-	i, src := newObjdumpTest(t, source, output)
+
+func TestObjdumpToolSelection(t *testing.T) {
+	i, src, _ := newObjdumpTest(t, "input.go", heapSource)
 	objdump, archive := flags.Objdump, flags.ArchiveMap["p"]
 	flags.Go = filepath.Join(t.TempDir(), "custom-go")
 	if err := os.Symlink(objdump, flags.Go); err != nil {
@@ -259,12 +274,12 @@ func TestObjdumpOutput(t *testing.T) {
 		{"empty", heap, "", true},
 		{"header_only", heap, "TEXT p.Heap(SB) input.go\n", true},
 		{"unrelated", heap, "TEXT p.Other(SB) other.go\n  other.go:2 0x10 c3 RET\n", true},
-		{"call_free", "package p\n// +checkescape:all\nfunc Leaf() {}\n", "TEXT p.Leaf(SB) input.go\n  input.go:3 0x10 c3 RET\n", false},
 		{"declaration", "package p\nfunc External()\n", "", false},
 		{"generic", "package p\nfunc Heap[T any]() *T { return new(T) }\n", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			i, src := newObjdumpTest(t, tc.source, tc.output)
+			i, src, _ := newObjdumpTest(t, "input.go", tc.source)
+			t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", tc.output)
 			pkg, findings, fs, err := i.checkPackage("p", []string{src})
 			if !tc.wantErr {
 				if err != nil || len(findings) != 0 {
@@ -282,6 +297,54 @@ func TestObjdumpOutput(t *testing.T) {
 	}
 }
 
+func TestObjdumpCallFree(t *testing.T) {
+	i, src, _ := newObjdumpTest(t, "input.go", "package p\n// +checkescape:all\nfunc Leaf() {}\n")
+	pkg, findings, fs, err := i.checkPackage("p", []string{src})
+	if err != nil || len(findings) != 0 {
+		t.Fatalf("checkPackage() error = %v, findings = %v", err, findings)
+	}
+	var escapes checkescape.Escapes
+	if !fs.ImportFact(pkg.Scope().Lookup("Leaf"), &escapes) || !escapes.IsEmpty() {
+		t.Fatalf("want a call-free Leaf fact, got %+v", escapes)
+	}
+}
+
+func TestObjdumpIncomplete(t *testing.T) {
+	i, src, dump := newObjdumpTest(t, "input.go", heapSource+"\nfunc Other() *int { var n int; return &n }\n")
+	first, last, ok := strings.Cut(dump, "\nTEXT ")
+	lines := strings.SplitN(last, "\n", 3)
+	if !ok || len(lines) != 3 || !strings.Contains(lines[2], "runtime.newobject") {
+		t.Fatalf("expected two functions and an allocation after the prologue:\n%s", dump)
+	}
+	var withoutCall strings.Builder
+	for line := range strings.SplitAfterSeq(dump, "\n") {
+		if !strings.Contains(line, "runtime.newobject") {
+			withoutCall.WriteString(line)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		output string
+	}{
+		{"prologue_only", first + "\nTEXT " + lines[0] + "\n" + lines[1] + "\n"},
+		{"missing_function", first + "\n"},
+		{"missing_call", withoutCall.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", tc.output)
+			pkg, findings, fs, err := i.checkPackage("p", []string{src})
+			if !errors.Is(err, checkescape.ErrObjdump) {
+				t.Fatalf("checkPackage() error = %v, want incomplete disassembly error (findings: %v)", err, findings)
+			}
+			for _, name := range []string{"Heap", "Other"} {
+				if fs.ImportFact(pkg.Scope().Lookup(name), new(checkescape.Escapes)) {
+					t.Errorf("published %s escape fact after incomplete disassembly", name)
+				}
+			}
+		})
+	}
+}
+
 func TestObjdumpExitFailure(t *testing.T) {
 	const source = `package p
 // +mustescape:local,stack
@@ -292,26 +355,31 @@ func Promote() []int {
 	return values
 }
 `
-	const partial = "TEXT p.Promote(SB) input.go\n  input.go:3 0x10 55 PUSHQ BP\n"
-	i, src := newObjdumpTest(t, source, partial)
+	i, src, dump := newObjdumpTest(t, "input.go", source)
+	lines := strings.SplitN(dump, "\n", 3)
+	if len(lines) != 3 {
+		t.Fatalf("expected instructions after the prologue:\n%s", dump)
+	}
+	t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", lines[0]+"\n"+lines[1]+"\n")
 	t.Setenv("NOGO_TEST_OBJDUMP_FAIL", "1")
-	pkg, findings, fs, err := i.checkPackage("p", []string{src})
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 || !strings.Contains(err.Error(), "truncated archive") {
-		t.Fatalf("checkPackage() error = %v, want objdump exit 1 and stderr (findings: %v)", err, findings)
-	}
-	if fs.ImportFact(pkg.Scope().Lookup("Promote"), new(checkescape.Escapes)) {
-		t.Error("checkPackage published escape facts for Promote after a partial dump")
-	}
-
-	flags.Go, flags.Objdump = flags.Objdump, ""
-	_, findings, _, err = i.checkPackage("p", []string{src})
-	if err != nil || len(findings) != 0 {
-		t.Fatalf("failed Go driver: got error %v, findings %v, want conservative stack escape", err, findings)
+	for _, name := range []string{"explicit", "fallback"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "fallback" {
+				flags.Go, flags.Objdump = flags.Objdump, ""
+			}
+			pkg, findings, fs, err := i.checkPackage("p", []string{src})
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 || !strings.Contains(err.Error(), "truncated archive") {
+				t.Fatalf("checkPackage() error = %v, want objdump exit 1 and stderr (findings: %v)", err, findings)
+			}
+			if fs.ImportFact(pkg.Scope().Lookup("Promote"), new(checkescape.Escapes)) {
+				t.Error("checkPackage published escape facts for Promote after a partial dump")
+			}
+		})
 	}
 }
 
 func TestObjdumpStartFailure(t *testing.T) {
-	i, src := newObjdumpTest(t, "package p\n// +mustescape:local,stack\nfunc F() int { return 1 }\n", "")
+	i, src, _ := newObjdumpTest(t, "input.go", "package p\n// +mustescape:local,stack\nfunc F() int { return 1 }\n")
 	flags.Objdump = filepath.Join(t.TempDir(), "missing-objdump")
 	_, findings, _, err := i.checkPackage("p", []string{src})
 	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), flags.Objdump) {

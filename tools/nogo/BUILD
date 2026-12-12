@@ -15,6 +15,7 @@ nogo_target(
 
 sdk_objdump(
     name = "objdump",
+    visibility = ["//tools/nogo/check:__pkg__"],
 )
 
 nogo_stdlib(
