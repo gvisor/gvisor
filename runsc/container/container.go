@@ -243,14 +243,6 @@ func New(conf *config.Config, args Args) (*Container, error) {
 		return nil, fmt.Errorf("passed files are supported only when creating a new sandbox")
 	}
 
-	if err := os.MkdirAll(conf.RootDir, 0711); err != nil {
-		return nil, fmt.Errorf("creating container root directory %q: %v", conf.RootDir, err)
-	}
-
-	if err := modifySpecForDirectfs(conf, args.Spec); err != nil {
-		return nil, fmt.Errorf("failed to modify spec for directfs: %v", err)
-	}
-
 	sandboxID := args.ID
 	if !specutils.IsRootContainer(args.Spec) {
 		var ok bool
@@ -273,6 +265,16 @@ func New(conf *config.Config, args Args) (*Container, error) {
 		if len(args.PassFiles) > 0 || args.ExecFile != nil {
 			return nil, fmt.Errorf("PassFiles and ExecFile cannot be set with NoRootContainer: there is no root container process to pass them to")
 		}
+	} else if args.ConsoleSocket != "" && specutils.IsRootContainer(args.Spec) && (args.Spec.Process == nil || !args.Spec.Process.Terminal) {
+		return nil, fmt.Errorf("ConsoleSocket cannot be set for a root container unless process.terminal is true")
+	}
+
+	if err := os.MkdirAll(conf.RootDir, 0711); err != nil {
+		return nil, fmt.Errorf("creating container root directory %q: %v", conf.RootDir, err)
+	}
+
+	if err := modifySpecForDirectfs(conf, args.Spec); err != nil {
+		return nil, fmt.Errorf("failed to modify spec for directfs: %v", err)
 	}
 
 	c := &Container{
