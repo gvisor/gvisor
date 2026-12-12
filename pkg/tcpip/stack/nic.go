@@ -445,10 +445,10 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 			n.qDisc.Close()
 		}
 		ep.Attach(nil)
-		if n.deferredTX != nil {
-			n.deferredTX.bind(nil)
-		}
 		if closeLinkEndpoint {
+			if n.deferredTX != nil {
+				n.deferredTX.bind(nil)
+			}
 			ep.Close()
 		}
 	}, nil
