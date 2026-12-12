@@ -335,14 +335,7 @@ func (cn *conn) configureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 
 	// Does the current port/ident fit in the range?
 	if portsOrIdents.Start <= *portOrIdent && *portOrIdent <= lastPortOrIdent {
-		// Yes, is the current reply tuple unique?
-		//
-		// Or, does the reply tuple refer to the same connection as the current one that
-		// we are NATing? This would apply, for example, to a self-connected socket,
-		// where the original and reply tuples are identical.
-		other := cn.ct.connForTID(cn.reply.tupleID)
-		if other == nil || other.conn == cn {
-			// Yes! No need to change the port.
+		if cn.ct.connForTID(cn.reply.tupleID) == nil {
 			return true
 		}
 	}
