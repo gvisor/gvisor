@@ -935,42 +935,38 @@ func TestPurgeOfExpiredElementsKeepsTheStoreIntact(t *testing.T) {
 	}
 }
 
-func TestHashIPRangeCoalescesMaskedHosts(t *testing.T) {
+func TestHashIPRangeMasksOnlyTheStartingAddress(t *testing.T) {
 	for _, tc := range []struct {
-		mask string
-		from byte
-		to   byte
+		mask        string
+		from, to    byte
+		first, last byte
 	}{
-		{"255.255.255.0", 1, 3},
-		{"255.255.255.5", 11, 2},
-		{"255.255.255.170", 39, 255},
+		{"255.255.255.0", 1, 3, 0, 3},
+		{"255.255.255.5", 11, 2, 1, 2},
+		{"255.255.255.170", 39, 255, 34, 255},
+		{"255.255.255.250", 15, 7, 7, 10},
 	} {
 		t.Run(tc.mask, func(t *testing.T) {
 			r, _ := newTestRegistry(t)
-			mask := ip4(tc.mask)
 			create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
-				p.Given, p.Bitmask = GivenBitmask, mask
+				p.Given, p.Bitmask = GivenBitmask, ip4(tc.mask)
 			})
 			e := Element{Has: HasIP | HasIPTo, IP: Addr{192, 0, 2, tc.from}, IPTo: Addr{192, 0, 2, tc.to}}
 			if got := uadt(r, "s", AdtAdd, e, 0); got != 0 {
 				t.Fatalf("add range = %d", got)
 			}
-			want := make(map[Addr]bool)
-			for i := int(min(tc.from, tc.to)); i <= int(max(tc.from, tc.to)); i++ {
-				host := Element{Has: HasIP, IP: Addr{192, 0, 2, byte(i)}}
-				if got := uadt(r, "s", AdtTest, host, 0); got <= 0 {
-					t.Fatalf("test %v = %d, want a match", host.IP, got)
-				}
-				want[Addr{192, 0, 2, byte(i) & mask[3]}] = true
+			got := listAll(t, r, "s")
+			if want := int(tc.last) - int(tc.first) + 1; len(got) != want {
+				t.Fatalf("listed %d addresses, want %d", len(got), want)
 			}
-			for _, elem := range listAll(t, r, "s") {
-				if !want[elem.IP] {
-					t.Fatalf("unexpected or duplicate address %v", elem.IP)
+			for i, elem := range got {
+				want := Addr{192, 0, 2, tc.first + byte(i)}
+				if elem.IP != want {
+					t.Fatalf("entry %d = %v, want %v", i, elem.IP, want)
 				}
-				delete(want, elem.IP)
 			}
-			if len(want) != 0 {
-				t.Fatalf("missing addresses: %v", want)
+			if got := uadt(r, "s", AdtTest, Element{Has: HasIP, IP: e.IP}, 0); got != 1 {
+				t.Errorf("test original address = %d, want 1", got)
 			}
 			if got := uadt(r, "s", AdtDel, e, 0); got != 0 {
 				t.Fatalf("delete range = %d", got)
@@ -979,6 +975,45 @@ func TestHashIPRangeCoalescesMaskedHosts(t *testing.T) {
 				t.Errorf("addresses left after delete: %v", got)
 			}
 		})
+	}
+}
+
+func TestHashIPBitmaskPrecedesCIDRExpansion(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.Bitmask = GivenBitmask, ip4("255.255.255.0")
+	})
+	if got := uadt(r, "s", AdtAdd, netElem("192.0.2.13", 30), 0); got != 0 {
+		t.Fatalf("add CIDR = %d", got)
+	}
+	got := listAll(t, r, "s")
+	if len(got) != 4 || got[0].IP != ip4("192.0.2.0") || got[3].IP != ip4("192.0.2.3") {
+		t.Errorf("CIDR members = %v, want 192.0.2.0 through 192.0.2.3", got)
+	}
+	e := Element{Has: HasIP | HasIPTo, IP: ip4("0.0.0.1"), IPTo: ip4("0.0.0.3")}
+	if got := uadt(r, "s", AdtAdd, e, 0); got != -ErrHashElem {
+		t.Errorf("add range with zero masked address = %d, want -ErrHashElem", got)
+	}
+	e.IP, e.IPTo = ip4("0.0.1.1"), Addr{}
+	if got := uadt(r, "s", AdtAdd, e, 0); got != -ErrHashElem {
+		t.Errorf("add reversed range ending at zero = %d, want -ErrHashElem", got)
+	}
+}
+
+func TestHashIPPortRangeStepsByHost(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip,port", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.Netmask = GivenNetmask, 30
+	})
+	e := portElem("192.0.2.254", protoTCP, 80)
+	e.Has |= HasIPTo
+	e.IPTo = ip4("192.0.2.255")
+	if got := uadt(r, "s", AdtAdd, e, 0); got != 0 {
+		t.Fatalf("add range = %d", got)
+	}
+	got := listAll(t, r, "s")
+	if len(got) != 4 || got[0].IP != ip4("192.0.2.252") || got[3].IP != e.IPTo {
+		t.Errorf("members = %v, want 192.0.2.252 through 192.0.2.255", got)
 	}
 }
 
