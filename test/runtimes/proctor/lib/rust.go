@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // Locations of the Rust standard library test binaries. The binaries in
@@ -60,9 +61,14 @@ func (rustRunner) ListTests() ([]string, error) {
 			return nil, err
 		}
 		for name := range all {
-			if _, ok := ignored[name]; !ok {
-				tests = append(tests, bin.Name()+":"+name)
+			if _, ok := ignored[name]; ok {
+				continue
 			}
+			test := bin.Name() + ":" + name
+			if err := checkRustTestName(test); err != nil {
+				return nil, err
+			}
+			tests = append(tests, test)
 		}
 	}
 
@@ -71,9 +77,22 @@ func (rustRunner) ListTests() ([]string, error) {
 		return nil, err
 	}
 	for _, bin := range standalone {
+		if err := checkRustTestName(bin.Name()); err != nil {
+			return nil, err
+		}
 		tests = append(tests, bin.Name())
 	}
 	return tests, nil
+}
+
+// checkRustTestName returns an error if test contains whitespace or a comma.
+// Lists of tests are split at whitespace and at commas, so such a name would
+// not identify one test.
+func checkRustTestName(test string) error {
+	if strings.ContainsFunc(test, func(r rune) bool { return unicode.IsSpace(r) || r == ',' }) {
+		return fmt.Errorf("test name %q contains whitespace or a comma", test)
+	}
+	return nil
 }
 
 // rustListTests returns the names of the tests in the libtest binary at path

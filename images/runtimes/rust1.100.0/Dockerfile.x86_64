@@ -25,12 +25,14 @@ RUN mkdir -p /root/sysroot/lib/rustlib/${TARGET}/lib \
   && cargo build ${CARGO_FLAGS} \
   && find target/${TARGET}/dist -name '*.rlib' -exec cp {} /root/sysroot/lib/rustlib/${TARGET}/lib/ \;
 RUN cargo test ${CARGO_FLAGS} --all-targets --no-run \
-  -p std -p coretests -p alloctests -p proc_macro -p test -p std_detect
+  --message-format=json-render-diagnostics \
+  -p std -p coretests -p alloctests -p proc_macro -p test -p std_detect \
+  > /root/cargo-test.json
 
 # RUN --mount requires BuildKit, which the public CI image builder does not
 # enable.
 COPY collect.sh /tmp/collect.sh
-RUN /tmp/collect.sh target/${TARGET}/dist/build /root/rust-tests
+RUN /tmp/collect.sh /root/cargo-test.json /root/rust-tests
 
 FROM debian:trixie
 COPY --from=builder /root/rust-tests /root/rust-tests

@@ -14,43 +14,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copies the test binaries that cargo built in the cargo build directory
-# $1 to $2/libtest (binaries that use the libtest harness) and $2/standalone
-# (binaries that do not). Each binary is named after its crate, and after its
-# target if it is an integration test or a benchmark. Benchmark binaries that
-# do not use libtest only measure performance, so they are not copied.
+# Copies the test binaries that `cargo test --no-run` built to $2/libtest
+# (binaries that use the libtest harness) and $2/standalone (binaries that do
+# not). $1 is the JSON output of that cargo command, which gives the path and
+# the root source file of each test binary. Each binary is named after its
+# crate, and after its target if it is an integration test or a benchmark.
+# Benchmark binaries that do not use libtest only measure performance, so they
+# are not copied.
 #
-# The script depends on the layout of the cargo build directory and on the
-# format of the cargo dependency files of the pinned Rust version. It fails if
-# it finds a test binary that it cannot name, or no libtest binary.
+# The script fails if it finds a test binary that it cannot name, or no
+# libtest binary.
 
 set -euo pipefail
 
-build_dir="$1"
+cargo_json="$1"
 out_dir="$2"
 mkdir -p "${out_dir}/libtest" "${out_dir}/standalone"
 
-for dep in "${build_dir}"/*/*/out/*.d; do
-  bin="${dep%.d}"
-  if [[ ! -f "${bin}" || ! -x "${bin}" ]]; then
-    continue
-  fi
-  crate="$(basename "$(dirname "$(dirname "$(dirname "${dep}")")")")"
+# In each artifact record, "src_path" comes before "executable". Records of
+# library artifacts have "executable":null, so the pattern skips them.
+sed -n 's/.*"src_path":"\([^"]*\)".*"executable":"\([^"]*\)".*/\1 \2/p' "${cargo_json}" | sort -u |
+while read -r src bin; do
+  # src is a path in the library workspace, for example
+  # /root/library/std/tests/env.rs.
+  rel="${src#*/library/}"
+  crate="${rel%%/*}"
   target="$(basename "${bin}")"
   target="${target%-*}"
-  # The first prerequisite in the dependency file is the root source file.
-  src="$(sed -n '1s/^[^:]*: *\([^ ]*\).*/\1/p' "${dep}")"
-  # Make relative paths start with "/", so that one pattern matches both forms.
-  src="/${src#/}"
-  case "${src}" in
-    */${crate}/tests/* | */${crate}/benches/*) name="${crate}-${target}" ;;
-    */${crate}/lib.rs | */${crate}/src/lib.rs) name="${crate}" ;;
+  case "${rel#*/}" in
+    tests/* | benches/*) name="${crate}-${target}" ;;
+    lib.rs | src/lib.rs) name="${crate}" ;;
     *) echo "unknown test root ${src} for ${bin}" >&2; exit 1 ;;
   esac
   # Every libtest binary has the help text of the --include-ignored flag.
   if grep -q -a -F "Run ignored and not ignored tests" "${bin}"; then
     dest="${out_dir}/libtest/${name}"
-  elif [[ "${src}" == */${crate}/benches/* ]]; then
+  elif [[ "${rel#*/}" == benches/* ]]; then
     continue
   else
     dest="${out_dir}/standalone/${name}"
@@ -63,6 +62,6 @@ for dep in "${build_dir}"/*/*/out/*.d; do
 done
 
 if [[ -z "$(ls -A "${out_dir}/libtest")" ]]; then
-  echo "no libtest binaries in ${build_dir}" >&2
+  echo "no libtest binaries in ${cargo_json}" >&2
   exit 1
 fi
