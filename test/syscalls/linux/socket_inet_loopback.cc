@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/capability.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -43,6 +44,7 @@
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/syscalls/linux/socket_inet_loopback_test_params.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
@@ -2741,6 +2743,491 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
   ASSERT_THAT(
       bind(second_fd.get(), AsSockAddr(&bound_addr), test_addr.addr_len),
       SyscallSucceeds());
+}
+
+// A listening TCP socket on a specific address conflicts with a bind on the
+// wildcard address of the same port, even when both set SO_REUSEADDR. Linux
+// rejects the second bind with EADDRINUSE.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ListeningSpecificAddrConflictsWithWildcardBind) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& listener_addr = V4Loopback().WithPort(0);
+  sockaddr_storage addr = listener_addr.addr;
+  FileDescriptor listener_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(listener_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+      SyscallSucceeds());
+  socklen_t addr_len = listener_addr.addr_len;
+  ASSERT_THAT(getsockname(listener_fd.get(), AsSockAddr(&addr), &addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener_fd.get(), 1), SyscallSucceeds());
+
+  const TestAddress& wildcard_addr = V4Any();
+  sockaddr_storage wildcard = wildcard_addr.addr;
+  uint16_t const port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener_addr.family(), addr));
+  ASSERT_NO_ERRNO(SetAddrPort(wildcard_addr.family(), &wildcard, port));
+  FileDescriptor second_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(wildcard_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  EXPECT_THAT(
+      bind(second_fd.get(), AsSockAddr(&wildcard), wildcard_addr.addr_len),
+      SyscallFailsWithErrno(EADDRINUSE));
+}
+
+// A listening TCP socket on the wildcard address conflicts with a bind on a
+// specific address of the same port, even when both set SO_REUSEADDR.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ListeningWildcardConflictsWithSpecificBind) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& listener_addr = V4Any().WithPort(0);
+  sockaddr_storage addr = listener_addr.addr;
+  FileDescriptor listener_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(listener_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+      SyscallSucceeds());
+  socklen_t addr_len = listener_addr.addr_len;
+  ASSERT_THAT(getsockname(listener_fd.get(), AsSockAddr(&addr), &addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener_fd.get(), 1), SyscallSucceeds());
+
+  const TestAddress& specific_addr = V4Loopback();
+  sockaddr_storage specific = specific_addr.addr;
+  uint16_t const port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener_addr.family(), addr));
+  ASSERT_NO_ERRNO(SetAddrPort(specific_addr.family(), &specific, port));
+  FileDescriptor second_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(specific_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(second_fd.get(), AsSockAddr(&specific), specific_addr.addr_len),
+      SyscallFailsWithErrno(EADDRINUSE));
+
+  sockaddr_storage retry = listener_addr.addr;
+  ASSERT_THAT(bind(second_fd.get(), AsSockAddr(&retry), addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(second_fd.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(getsockname(second_fd.get(), AsSockAddr(&retry), &addr_len),
+              SyscallSucceeds());
+  EXPECT_EQ(reinterpret_cast<const sockaddr_in*>(&retry)->sin_addr.s_addr,
+            htonl(INADDR_ANY));
+}
+
+// Two TCP sockets that both set SO_REUSEPORT may bind overlapping addresses
+// on the same port: one on the wildcard address and one on a specific
+// address.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ListeningReusePortAllowsOverlappingBind) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& listener_addr = V4Loopback().WithPort(0);
+  sockaddr_storage addr = listener_addr.addr;
+  FileDescriptor listener_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(listener_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+      SyscallSucceeds());
+  socklen_t addr_len = listener_addr.addr_len;
+  ASSERT_THAT(getsockname(listener_fd.get(), AsSockAddr(&addr), &addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener_fd.get(), 1), SyscallSucceeds());
+
+  const TestAddress& wildcard_addr = V4Any();
+  sockaddr_storage wildcard = wildcard_addr.addr;
+  uint16_t const port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener_addr.family(), addr));
+  ASSERT_NO_ERRNO(SetAddrPort(wildcard_addr.family(), &wildcard, port));
+  FileDescriptor second_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(wildcard_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  EXPECT_THAT(
+      bind(second_fd.get(), AsSockAddr(&wildcard), wildcard_addr.addr_len),
+      SyscallSucceeds());
+}
+
+TEST(TcpListenerTest, ReusePortRequiresSameSocketOwner) {
+  SKIP_IF(geteuid() != 0);
+  // Hostinet creates both sockets with the host credentials of the sentry,
+  // so a guest credential change cannot reach the owner check.
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  constexpr uid_t kNobody = 65534;
+  SKIP_IF(
+      !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", kNobody)));
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  const TestAddress loopback = V4Loopback().WithPort(0);
+  sockaddr_storage addr = loopback.addr;
+  socklen_t len = loopback.addr_len;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  ASSERT_THAT(seteuid(kNobody), SyscallSucceeds());
+  auto created = Socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_THAT(seteuid(0), SyscallSucceeds());
+  FileDescriptor second = ASSERT_NO_ERRNO_AND_VALUE(std::move(created));
+  for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
+    ASSERT_THAT(setsockopt(second.get(), SOL_SOCKET, option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+  }
+  EXPECT_THAT(bind(second.get(), AsSockAddr(&addr), len),
+              SyscallFailsWithErrno(EADDRINUSE));
+}
+
+// SO_REUSEPORT set after bind and before listen applies to the listener's
+// demuxer registration. SO_REUSEADDR set before bind reserves the port with
+// TupleOnly, so a second listener that sets SO_REUSEADDR and SO_REUSEPORT may
+// bind the same port on the wildcard address and must also register.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ListeningReusePortSetAfterBindAllowsOverlappingListen) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& listener_addr = V4Loopback().WithPort(0);
+  sockaddr_storage addr = listener_addr.addr;
+  FileDescriptor listener_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(listener_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  socklen_t addr_len = listener_addr.addr_len;
+  ASSERT_THAT(getsockname(listener_fd.get(), AsSockAddr(&addr), &addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener_fd.get(), 1), SyscallSucceeds());
+
+  const TestAddress& wildcard_addr = V4Any();
+  sockaddr_storage wildcard = wildcard_addr.addr;
+  uint16_t const port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener_addr.family(), addr));
+  ASSERT_NO_ERRNO(SetAddrPort(wildcard_addr.family(), &wildcard, port));
+  FileDescriptor second_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(wildcard_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(second_fd.get(), AsSockAddr(&wildcard), wildcard_addr.addr_len),
+      SyscallSucceeds());
+  EXPECT_THAT(listen(second_fd.get(), 1), SyscallSucceeds());
+}
+
+TEST(TcpListenerTest, ReusePortEnabledAfterListenAllowsWildcard) {
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  const TestAddress loopback = V4Loopback().WithPort(0);
+  sockaddr_storage addr = loopback.addr;
+  socklen_t len = loopback.addr_len;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  FileDescriptor second =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
+    ASSERT_THAT(setsockopt(second.get(), SOL_SOCKET, option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+  }
+  sockaddr_storage wildcard = V4Any().addr;
+  const uint16_t port = ASSERT_NO_ERRNO_AND_VALUE(AddrPort(AF_INET, addr));
+  ASSERT_NO_ERRNO(SetAddrPort(AF_INET, &wildcard, port));
+  ASSERT_THAT(bind(second.get(), AsSockAddr(&wildcard), len), SyscallSucceeds());
+  EXPECT_THAT(listen(second.get(), 1), SyscallSucceeds());
+}
+
+// When a listener sets SO_REUSEPORT after bind, its port reservation and
+// demuxer registration are made with different flags: SO_REUSEADDR set
+// before bind reserves the port with TupleOnly, while SO_REUSEPORT set
+// before listen applies to the demuxer registration made by listen.
+// Closing the listener must therefore unregister it from the demuxer
+// using the live registration flags and release its port reservation
+// using the bound flags. Releasing the reservation with the live flags
+// looks in the wrong bucket and leaves the bound reservation behind as
+// residue, which would block a later SO_REUSEPORT-only bind to the
+// surviving listener's tuple even after the first listener has closed.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ClosedListenerWithReusePortSetAfterBindReleasesReservation) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& listener_addr = V4Loopback().WithPort(0);
+  sockaddr_storage addr = listener_addr.addr;
+
+  FileDescriptor surviving_fd;
+  {
+    // The first listener binds with SO_REUSEADDR, then sets SO_REUSEPORT
+    // after bind and before listen.
+    FileDescriptor listener_fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(listener_addr.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(
+        bind(listener_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+        SyscallSucceeds());
+    ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    socklen_t addr_len = listener_addr.addr_len;
+    ASSERT_THAT(getsockname(listener_fd.get(), AsSockAddr(&addr), &addr_len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listener_fd.get(), 1), SyscallSucceeds());
+
+    // The second listener sets both options before bind, binds the same
+    // tuple, and listens. It is moved into surviving_fd so that it outlives
+    // the first listener.
+    FileDescriptor second_fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(listener_addr.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(
+        bind(second_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+        SyscallSucceeds());
+    ASSERT_THAT(listen(second_fd.get(), 1), SyscallSucceeds());
+    surviving_fd = std::move(second_fd);
+  }
+  // The first listener has now been closed by ending its scope.
+
+  // A third socket with only SO_REUSEPORT can bind and listen on the same
+  // tuple as the surviving listener only if the closed listener's demuxer
+  // registration and port reservation were both released.
+  FileDescriptor third_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(third_fd.get(), SOL_SOCKET, SO_REUSEPORT,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  EXPECT_THAT(
+      bind(third_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+      SyscallSucceeds());
+  EXPECT_THAT(listen(third_fd.get(), 1), SyscallSucceeds());
+}
+
+// The same overlap rules apply to IPv6: a listener on :: conflicts with a
+// bind on ::1 of the same port when SO_REUSEADDR is set on both.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ListeningV6WildcardConflictsWithLoopbackBind) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& listener_addr = V6Any().WithPort(0);
+  sockaddr_storage addr = listener_addr.addr;
+  FileDescriptor listener_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(listener_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(listener_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+      SyscallSucceeds());
+  socklen_t addr_len = listener_addr.addr_len;
+  ASSERT_THAT(getsockname(listener_fd.get(), AsSockAddr(&addr), &addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener_fd.get(), 1), SyscallSucceeds());
+
+  const TestAddress& specific_addr = V6Loopback();
+  sockaddr_storage specific = specific_addr.addr;
+  uint16_t const port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener_addr.family(), addr));
+  ASSERT_NO_ERRNO(SetAddrPort(specific_addr.family(), &specific, port));
+  FileDescriptor second_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(specific_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  EXPECT_THAT(
+      bind(second_fd.get(), AsSockAddr(&specific), specific_addr.addr_len),
+      SyscallFailsWithErrno(EADDRINUSE));
+}
+
+// A failed listen on an overlapping wildcard socket leaves it bound, so
+// listen can be retried on the same fd once the overlapping listener
+// closes.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       ListeningRetryAfterOverlappingListenerCloses) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& wildcard_addr = V4Any().WithPort(0);
+  sockaddr_storage wildcard = wildcard_addr.addr;
+  FileDescriptor wildcard_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(wildcard_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(wildcard_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(wildcard_fd.get(), AsSockAddr(&wildcard),
+                   wildcard_addr.addr_len),
+              SyscallSucceeds());
+  socklen_t addr_len = wildcard_addr.addr_len;
+  ASSERT_THAT(getsockname(wildcard_fd.get(), AsSockAddr(&wildcard), &addr_len),
+              SyscallSucceeds());
+  const uint16_t port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(wildcard_addr.family(), wildcard));
+
+  const TestAddress& specific_addr = V4Loopback();
+  sockaddr_storage specific = specific_addr.addr;
+  ASSERT_NO_ERRNO(SetAddrPort(specific_addr.family(), &specific, port));
+  FileDescriptor specific_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(specific_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(specific_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(specific_fd.get(), AsSockAddr(&specific),
+                   specific_addr.addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(specific_fd.get(), 1), SyscallSucceeds());
+
+  // The wildcard address overlaps the listening specific address, so this
+  // listen fails even though both sockets set SO_REUSEADDR.
+  EXPECT_THAT(listen(wildcard_fd.get(), 1), SyscallFailsWithErrno(EADDRINUSE));
+
+  // The failed listen leaves the wildcard socket bound.
+  sockaddr_storage bound = {};
+  socklen_t bound_len = sizeof(bound);
+  ASSERT_THAT(getsockname(wildcard_fd.get(), AsSockAddr(&bound), &bound_len),
+              SyscallSucceeds());
+  EXPECT_EQ(bound.ss_family, AF_INET);
+  EXPECT_EQ(reinterpret_cast<const sockaddr_in*>(&bound)->sin_addr.s_addr,
+            htonl(INADDR_ANY));
+  const uint16_t bound_port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(AF_INET, bound));
+  EXPECT_EQ(bound_port, port);
+
+  specific_fd.reset();
+
+  // Retrying listen on the same (still bound) fd now succeeds.
+  EXPECT_THAT(listen(wildcard_fd.get(), 1), SyscallSucceeds());
+}
+
+// Disconnecting a UDP socket bound beside an overlapping socket (with
+// SO_REUSEADDR cleared after connect) leaves it bound to its port.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       UdpDisconnectBesideOverlappingBind) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_DGRAM);
+
+  for (bool loopback_first : {true, false}) {
+    SCOPED_TRACE(absl::StrCat("loopback_first=", loopback_first));
+    TestAddress first_addr = loopback_first ? V4Loopback() : V4Any();
+    // An explicit port is required because Linux and gVisor clear the
+    // port of a UDP socket bound to an ephemeral port on disconnect.
+    const uint16_t reserved_port = static_cast<uint16_t>(
+        ASSERT_NO_ERRNO_AND_VALUE(PortAvailable(0, AddressFamily::kIpv4,
+                                                SocketType::kUdp, true)));
+    first_addr = first_addr.WithPort(reserved_port);
+    TestAddress second_addr = loopback_first ? V4Any() : V4Loopback();
+
+    sockaddr_storage first = first_addr.addr;
+    FileDescriptor first_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(first_addr.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(first_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(bind(first_fd.get(), AsSockAddr(&first), first_addr.addr_len),
+                SyscallSucceeds());
+    socklen_t addr_len = first_addr.addr_len;
+    ASSERT_THAT(getsockname(first_fd.get(), AsSockAddr(&first), &addr_len),
+                SyscallSucceeds());
+    const uint16_t port =
+        ASSERT_NO_ERRNO_AND_VALUE(AddrPort(first_addr.family(), first));
+
+    // The other address overlaps (wildcard vs loopback, or vice versa) and
+    // can be bound to the same port with SO_REUSEADDR.
+    sockaddr_storage second = second_addr.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(second_addr.family(), &second, port));
+    FileDescriptor second_fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(second_addr.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(bind(second_fd.get(), AsSockAddr(&second),
+                     second_addr.addr_len),
+                SyscallSucceeds());
+
+    // Without SO_REUSEADDR the second address+port is still taken, proving
+    // the binds above really do overlap.
+    FileDescriptor third_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(second_addr.family(), param.type, 0));
+    EXPECT_THAT(bind(third_fd.get(), AsSockAddr(&second),
+                     second_addr.addr_len),
+                SyscallFailsWithErrno(EADDRINUSE));
+
+    // Connect the first socket, clear SO_REUSEADDR, then disconnect it.
+    const TestAddress& peer_addr = V4Loopback();
+    sockaddr_storage peer = peer_addr.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(peer_addr.family(), &peer, port));
+    ASSERT_THAT(RetryEINTR(connect)(first_fd.get(), AsSockAddr(&peer),
+                                    peer_addr.addr_len),
+                SyscallSucceeds());
+    ASSERT_THAT(setsockopt(first_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOff, sizeof(kSockOptOff)),
+                SyscallSucceeds());
+    sockaddr_storage unspec = {};
+    unspec.ss_family = AF_UNSPEC;
+    ASSERT_THAT(connect(first_fd.get(), AsSockAddr(&unspec),
+                        sizeof(sockaddr_storage)),
+                SyscallSucceeds());
+
+    // Disconnecting leaves the socket bound to the same port.
+    sockaddr_storage bound = {};
+    socklen_t bound_len = sizeof(bound);
+    ASSERT_THAT(getsockname(first_fd.get(), AsSockAddr(&bound), &bound_len),
+                SyscallSucceeds());
+    EXPECT_EQ(bound.ss_family, AF_INET);
+    const uint16_t bound_port =
+        ASSERT_NO_ERRNO_AND_VALUE(AddrPort(AF_INET, bound));
+    EXPECT_EQ(bound_port, port);
+  }
 }
 
 TEST_P(SocketMultiProtocolInetLoopbackTest, PortReuseTwoSockets) {

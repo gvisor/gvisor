@@ -15,6 +15,8 @@
 package stack_test
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"math"
 	"math/rand"
@@ -23,6 +25,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -31,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -454,4 +458,106 @@ func TestBindToDeviceDistribution(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestTransportDemuxerOverlappingListeners verifies that the demuxer's
+// bound-by-port index rejects overlapping listener registrations (e.g. a
+// wildcard listener overlapping a specific-address listener on the same
+// port), including after the stack has been saved and restored.
+func TestTransportDemuxerOverlappingListeners(t *testing.T) {
+	const port = 8080
+
+	specificID := stack.TransportEndpointID{Local: netip.AddrPortFrom(testSrcAddrV4, port)}
+	disjointID := stack.TransportEndpointID{Local: netip.AddrPortFrom(testDstAddrV4, port)}
+	wildcardID := stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, port)}
+
+	opts := stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	}
+	s := stack.New(opts)
+	t.Cleanup(s.Destroy)
+
+	newListener := func() stack.TransportEndpoint {
+		var wq waiter.Queue
+		ep, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+		if err != nil {
+			t.Fatalf("s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, _) = %s", err)
+		}
+		t.Cleanup(ep.Close)
+		tEP, ok := ep.(stack.TransportEndpoint)
+		if !ok {
+			t.Fatalf("%T does not implement stack.TransportEndpoint", ep)
+		}
+		return tEP
+	}
+	check := func(s *stack.Stack, id stack.TransportEndpointID) tcpip.Error {
+		return s.CheckRegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}, tcp.ProtocolNumber, id, newListener(), ports.Flags{}, 0)
+	}
+	register := func(s *stack.Stack, id stack.TransportEndpointID, ep stack.TransportEndpoint) tcpip.Error {
+		return s.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}, tcp.ProtocolNumber, id, ep, ports.Flags{}, 0)
+	}
+	unregister := func(s *stack.Stack, id stack.TransportEndpointID, ep stack.TransportEndpoint) {
+		s.UnregisterTransportEndpoint([]tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}, tcp.ProtocolNumber, id, ep, ports.Flags{}, 0)
+	}
+	wantPortInUse := func(desc string, err tcpip.Error) {
+		t.Helper()
+		if _, ok := err.(*tcpip.ErrPortInUse); !ok {
+			t.Fatalf("%s = %v, want *tcpip.ErrPortInUse", desc, err)
+		}
+	}
+	wantNoError := func(desc string, err tcpip.Error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s = %s, want nil", desc, err)
+		}
+	}
+
+	// Register a TCP listener bound to a specific address.
+	specificEP := newListener()
+	wantNoError("s.RegisterTransportEndpoint(specific)", register(s, specificID, specificEP))
+
+	// A wildcard listener on the same port overlaps the specific listener,
+	// while a listener on a disjoint specific address does not.
+	wantPortInUse("s.CheckRegisterTransportEndpoint(wildcard)", check(s, wildcardID))
+	wantNoError("s.CheckRegisterTransportEndpoint(disjoint)", check(s, disjointID))
+
+	// Registering the overlapping wildcard listener itself must also fail.
+	wantPortInUse("s.RegisterTransportEndpoint(wildcard)", register(s, wildcardID, newListener()))
+
+	// Once the specific listener is unregistered, a wildcard listener on
+	// the same port no longer conflicts and can be registered.
+	unregister(s, specificID, specificEP)
+	wantNoError("s.CheckRegisterTransportEndpoint(wildcard after unregistering specific)", check(s, wildcardID))
+	wildcardEP := newListener()
+	wantNoError("s.RegisterTransportEndpoint(wildcard after unregistering specific)", register(s, wildcardID, wildcardEP))
+
+	// Save and restore the stack. Restore must rebuild the bound-by-port
+	// index so that overlapping registrations are still rejected.
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, s); err != nil {
+		t.Fatalf("state.Save(...) = %s", err)
+	}
+	restored := stack.New(opts)
+	t.Cleanup(restored.Destroy)
+	if _, err := state.Load(context.Background(), &buf, restored); err != nil {
+		t.Fatalf("state.Load(...) = %s", err)
+	}
+	restored.Restore()
+
+	// The restored wildcard listener still overlaps any listener on the
+	// same port, whether wildcard or specific.
+	wantPortInUse("restored.CheckRegisterTransportEndpoint(wildcard)", check(restored, wildcardID))
+	wantPortInUse("restored.CheckRegisterTransportEndpoint(specific)", check(restored, specificID))
+	wantPortInUse("restored.CheckRegisterTransportEndpoint(disjoint)", check(restored, disjointID))
+
+	// Find and unregister the restored listener.
+	restoredEP := restored.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, wildcardID, 0)
+	if restoredEP == nil {
+		t.Fatalf("restored.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, wildcard) = nil, want the restored listener")
+	}
+	unregister(restored, wildcardID, restoredEP)
+
+	// With the restored listener gone, the wildcard check passes again.
+	wantNoError("restored.CheckRegisterTransportEndpoint(wildcard after unregistering the restored listener)", check(restored, wildcardID))
 }

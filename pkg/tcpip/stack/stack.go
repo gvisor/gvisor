@@ -2162,8 +2162,8 @@ func (s *Stack) RegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumbe
 
 // CheckRegisterTransportEndpoint checks if an endpoint can be registered with
 // the stack transport dispatcher.
-func (s *Stack) CheckRegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
-	return s.demux.checkEndpoint(netProtos, protocol, id, flags, bindToDevice)
+func (s *Stack) CheckRegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+	return s.demux.checkEndpoint(netProtos, protocol, id, endpointRegistration{ep: ep, flags: flags, bindToDevice: bindToDevice})
 }
 
 // UnregisterTransportEndpoint removes the endpoint with the given id from the
@@ -2377,6 +2377,16 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 // Restore restarts the stack after a restore. This must be called after the
 // entire system has been restored.
 func (s *Stack) Restore() {
+	// Rebuild the TCP listener index before restoring individual endpoints.
+	for ids, eps := range s.demux.protocol {
+		if ids.transport != header.TCPProtocolNumber {
+			continue
+		}
+		eps.mu.Lock()
+		eps.rebuildBoundByPortLocked()
+		eps.mu.Unlock()
+	}
+
 	// RestoredEndpoint.Restore() may call other methods on s, so we can't hold
 	// s.mu while restoring the endpoints.
 	s.mu.Lock()

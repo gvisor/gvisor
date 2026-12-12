@@ -4235,6 +4235,7 @@ cc_binary(
     deps = select_gtest() + [
         ":ip_socket_test_util",
         ":socket_inet_loopback_test_params",
+        "//test/util:capability_util",
         "//test/util:file_descriptor",
         "//test/util:posix_error",
         "//test/util:save_util",
