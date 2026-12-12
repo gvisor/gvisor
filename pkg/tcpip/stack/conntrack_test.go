@@ -26,6 +26,106 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack"
 )
 
+func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
+	ct := ConnTrack{
+		clock: faketime.NewManualClock(),
+	}
+	ct.init()
+
+	pkt := genTCPPacket(genTCPOpts{})
+	defer pkt.DecRef()
+
+	tu := ct.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
+	if tu == nil {
+		t.Fatal("getConnAndUpdate() returned nil tuple")
+	}
+
+	key := tupleOfID(tu.tupleID)
+	if _, ok := ct.Lookup(key); ok {
+		t.Fatalf("Lookup(%v) before finalize = found, want not found", key)
+	}
+	if !tu.conn.finalize() {
+		t.Fatal("conn.finalize() = false, want true")
+	}
+
+	got, ok := ct.Lookup(tupleOfID(tu.tupleID.reply()))
+	if !ok {
+		t.Fatal("Lookup(reply) = not found, want found")
+	}
+	if got.Original != key {
+		t.Fatalf("Lookup(reply).Original = %v, want %v", got.Original, key)
+	}
+
+	if !got.SetMark(0xabc, 0xfff) {
+		t.Fatal("SetMark(0xabc, 0xfff) = false, want true")
+	}
+	if !got.SetMark(0x310, 0xf0) {
+		t.Fatal("SetMark(0x310, 0xf0) = false, want true")
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after SetMark = not found, want found", key)
+	}
+	if got.Mark != 0x91c {
+		t.Fatalf("Lookup(%v) after SetMark: Mark = %#x, want 0x91c", key, got.Mark)
+	}
+
+	wantCounters := [2]ConntrackCounters{
+		{Packets: 1, Bytes: uint64(pkt.Size())},
+		{},
+	}
+	if counters := got.TakeCounters(); counters != wantCounters {
+		t.Fatalf("TakeCounters() = %+v, want %+v", counters, wantCounters)
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after TakeCounters = not found, want found", key)
+	}
+	if want := ([2]ConntrackCounters{}); got.Counters != want {
+		t.Fatalf("Lookup(%v) after TakeCounters: Counters = %+v, want %+v", key, got.Counters, want)
+	}
+
+	originalID := got.ID
+	if !got.Delete() {
+		t.Fatal("first Delete() = false, want true")
+	}
+	if got.Delete() {
+		t.Fatal("second Delete() = true, want false")
+	}
+
+	if _, ok := ct.Lookup(key); ok {
+		t.Fatalf("Lookup(%v) after Delete = found, want not found", key)
+	}
+
+	tu = ct.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
+	if tu == nil {
+		t.Fatal("getConnAndUpdate() after Delete returned nil tuple")
+	}
+	if !tu.conn.finalize() {
+		t.Fatal("conn.finalize() after Delete = false, want true")
+	}
+
+	got, ok = ct.Lookup(key)
+	if !ok {
+		t.Fatalf("Lookup(%v) after recreation = not found, want found", key)
+	}
+	if got.ID == originalID {
+		t.Fatalf("recreated connection reused ID %d", originalID)
+	}
+	if got.Mark != 0 {
+		t.Fatalf("recreated Lookup(%v): Mark = %#x, want 0", key, got.Mark)
+	}
+	if got.Counters[0].Packets != 1 {
+		t.Fatalf(
+			"recreated Lookup(%v): original counters = %+v, want 1 packet",
+			key,
+			got.Counters[0],
+		)
+	}
+}
+
 func TestReap(t *testing.T) {
 	// Initialize conntrack.
 	clock := faketime.NewManualClock()
@@ -45,7 +145,8 @@ func TestReap(t *testing.T) {
 	// reaping is unestablishedTimeout.
 	pkt1 := genTCPPacket(genTCPOpts{})
 	pkt1.tuple = ct.getConnAndUpdate(pkt1, true /* skipChecksumValidation */)
-	if IPTHandlePacket(pkt1, Output, &rt) {
+	IPTHandlePacket(pkt1, Output, &rt)
+	if pkt1.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -55,7 +156,8 @@ func TestReap(t *testing.T) {
 	clock.Advance(unestablishedTimeout / 2)
 	pkt2 := genTCPPacket(genTCPOpts{})
 	pkt2.tuple = ct.getConnAndUpdate(pkt2, true /* skipChecksumValidation */)
-	if IPTHandlePacket(pkt2, Output, &rt) {
+	IPTHandlePacket(pkt2, Output, &rt)
+	if pkt2.NATDone(DNAT) {
 		t.Fatal("handlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -174,7 +276,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:     &responderPort,
 	})
 	synPkt.tuple = ct.getConnAndUpdate(synPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(synPkt, Output, &rt) {
+	IPTHandlePacket(synPkt, Output, &rt)
+	if synPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 1)
@@ -206,7 +309,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:     &originatorPort,
 	})
 	synAckPkt.tuple = ct.getConnAndUpdate(synAckPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(synAckPkt, Prerouting, &rt) {
+	IPTHandlePacket(synAckPkt, Prerouting, &rt)
+	if synAckPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 2)
@@ -237,7 +341,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		dstPort:    &responderPort,
 	})
 	ackPkt.tuple = ct.getConnAndUpdate(ackPkt, true /* skipChecksumValidation */)
-	if IPTHandlePacket(ackPkt, Output, &rt) {
+	IPTHandlePacket(ackPkt, Output, &rt)
+	if ackPkt.NATDone(DNAT) {
 		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
 	}
 	ct.checkNumTuples(t, 2)
