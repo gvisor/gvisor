@@ -218,6 +218,10 @@ func mmapRand(max uint64) hostarch.Addr {
 	return hostarch.Addr(rand.Int63n(int64(max))).RoundDown()
 }
 
+func (l *MmapLayout) DefaultMapWindow() hostarch.Addr {
+	return l.MaxAddr
+}
+
 // NewMmapLayout implements Context.NewMmapLayout consistently with Linux.
 func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (MmapLayout, error) {
 	min, ok := min.RoundUp()

@@ -64,6 +64,9 @@ func TestARM64MmapLayout(t *testing.T) {
 					t.Fatalf("newMmapLayout(max=%#x, stack=%#x) = %+v, want a valid layout with MaxAddr %#x", scenario.maxAddr, scenario.stackSize, l, want)
 				}
 				pieWindow := min(l.MaxAddr, hostarch.Addr(1)<<tc.pieBits)
+				if tc.pageSize == 16<<10 && (l.BottomUpBase >= pieWindow || l.TopDownBase >= pieWindow) {
+					t.Errorf("mmap bases %#x and %#x must be below %#x", l.BottomUpBase, l.TopDownBase, pieWindow)
+				}
 				if pie := a.pieLoadAddress(l); pie < l.MinAddr || pie >= pieWindow {
 					t.Errorf("PIE address %#x outside [%#x, %#x)", pie, l.MinAddr, pieWindow)
 				}
