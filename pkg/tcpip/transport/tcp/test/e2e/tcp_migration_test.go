@@ -201,6 +201,10 @@ func TestAcceptedTCPRestoreTrafficClass(t *testing.T) {
 			c := newPassiveMigrationContext(t, cookies)
 			route := tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1, RouteAttrs: tcpip.RouteAttrs{TOS: tos}}
 			c.Stack().SetRouteTable([]tcpip.Route{route})
+			rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, OutputName: "nic1", TOS: tos}
+			if err := c.Stack().AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+				t.Fatalf("AddRule: %v", err)
+			}
 			if err := c.EP.SetSockOptInt(tcpip.IPv4TOSOption, tos); err != nil {
 				t.Fatalf("SetSockOptInt: %v", err)
 			}
