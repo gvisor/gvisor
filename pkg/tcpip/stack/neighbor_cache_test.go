@@ -608,7 +608,9 @@ func TestNeighborCacheDuplicateStaticEntryWithSameLinkAddress(t *testing.T) {
 		t.Fatal("got c.linkRes.entries.entry(0) = _, false, want = true ")
 	}
 	staticLinkAddr := entry.LinkAddr + "static"
-	c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr)
+	if err := c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr, StaticNeighborOptions{Create: true, Replace: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	{
 		wantEvents := []testEntryEventInfo{
@@ -633,7 +635,9 @@ func TestNeighborCacheDuplicateStaticEntryWithSameLinkAddress(t *testing.T) {
 	}
 
 	// Add a duplicate static entry with the same link address.
-	c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr)
+	if err := c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr, StaticNeighborOptions{Create: true, Replace: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	c.nudDisp.mu.Lock()
 	defer c.nudDisp.mu.Unlock()
@@ -655,7 +659,9 @@ func TestNeighborCacheDuplicateStaticEntryWithDifferentLinkAddress(t *testing.T)
 		t.Fatal("got c.linkRes.entries.entry(0) = _, false, want = true ")
 	}
 	staticLinkAddr := entry.LinkAddr + "static"
-	c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr)
+	if err := c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr, StaticNeighborOptions{Create: true, Replace: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	{
 		wantEvents := []testEntryEventInfo{
@@ -681,7 +687,9 @@ func TestNeighborCacheDuplicateStaticEntryWithDifferentLinkAddress(t *testing.T)
 
 	// Add a duplicate entry with a different link address
 	staticLinkAddr += "duplicate"
-	c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr)
+	if err := c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr, StaticNeighborOptions{Create: true, Replace: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	{
 		wantEvents := []testEntryEventInfo{
@@ -725,7 +733,9 @@ func TestNeighborCacheRemoveStaticEntryThenOverflow(t *testing.T) {
 		t.Fatal("got c.linkRes.entries.entry(0) = _, false, want = true ")
 	}
 	staticLinkAddr := entry.LinkAddr + "static"
-	c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr)
+	if err := c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr, StaticNeighborOptions{Create: true, Replace: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	{
 		wantEvents := []testEntryEventInfo{
@@ -806,7 +816,9 @@ func TestNeighborCacheOverwriteWithStaticEntryThenOverflow(t *testing.T) {
 
 	// Override the entry with a static one using the same address
 	staticLinkAddr := entry.LinkAddr + "static"
-	c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr)
+	if err := c.linkRes.neigh.addStaticEntry(entry.Addr, staticLinkAddr, StaticNeighborOptions{Create: true, Replace: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	{
 		wantEvents := []testEntryEventInfo{
@@ -869,7 +881,9 @@ func TestNeighborCacheAddStaticEntryThenOverflow(t *testing.T) {
 	if !ok {
 		t.Fatal("got c.linkRes.entries.entry(0) = _, false, want = true ")
 	}
-	c.linkRes.neigh.addStaticEntry(entry.Addr, entry.LinkAddr)
+	if err := c.linkRes.neigh.addStaticEntry(entry.Addr, entry.LinkAddr, StaticNeighborOptions{Create: true, Replace: true}); err != nil {
+		t.Fatal(err)
+	}
 	e, _, err := c.linkRes.neigh.entry(entry.Addr, netip.Addr{}, nil)
 	if err != nil {
 		t.Errorf("unexpected error from c.linkRes.neigh.entry(%s, \"\", nil): %s", entry.Addr, err)
@@ -942,7 +956,9 @@ func TestNeighborCacheClear(t *testing.T) {
 	}
 
 	// Add a static entry.
-	linkRes.neigh.addStaticEntry(entryTestAddr1, entryTestLinkAddr1)
+	if err := linkRes.neigh.addStaticEntry(entryTestAddr1, entryTestLinkAddr1, StaticNeighborOptions{Create: true, Replace: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	{
 		wantEvents := []testEntryEventInfo{

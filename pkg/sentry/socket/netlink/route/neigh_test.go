@@ -16,6 +16,7 @@ package route
 
 import (
 	"encoding/binary"
+	"sync"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -24,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -92,6 +94,89 @@ func TestParseNdmsgKeepsTheStateOfARequestToChangeAnEntry(t *testing.T) {
 func TestParseNdmsgRejectsAShortBody(t *testing.T) {
 	if _, _, ok := parseNdmsg(request(linux.RTM_GETNEIGH, []byte{afBridge, 0, 0, 0}, 0)); ok {
 		t.Fatal("parseNdmsg accepted a body shorter than struct ndmsg")
+	}
+}
+
+func TestExclusiveStaticNeighborCreation(t *testing.T) {
+	st := newNeighTestStack(t)
+	nd := ndmsg{family: linux.AF_INET, ifindex: 1, state: nudPermanent}
+	const create = linux.NLM_F_CREATE | linux.NLM_F_EXCL
+	for i := range 32 {
+		dst := nlmsg.BytesView{192, 0, 2, byte(i + 1)}
+		var results [8]*syserr.Error
+		var ready, writers sync.WaitGroup
+		ready.Add(len(results))
+		start := make(chan struct{})
+		for j := range results {
+			writers.Go(func() {
+				attrs := map[uint16]nlmsg.BytesView{
+					ndaDst:    dst,
+					ndaLLAddr: {2, 0, 0, 0, 0, byte(j + 1)},
+				}
+				ready.Done()
+				<-start
+				results[j] = newNeigh(st, nd, attrs, create)
+			})
+		}
+		ready.Wait()
+		close(start)
+		writers.Wait()
+
+		var winner tcpip.LinkAddress
+		for j, err := range results {
+			switch err {
+			case nil:
+				if winner != "" {
+					t.Fatalf("multiple exclusive creates succeeded for %v", dst)
+				}
+				winner = tcpip.LinkAddress([]byte{2, 0, 0, 0, 0, byte(j + 1)})
+			case syserr.ErrExists:
+			default:
+				t.Fatalf("exclusive create for %v: %v, want success or EEXIST", dst, err)
+			}
+		}
+		if winner == "" {
+			t.Fatalf("no exclusive create succeeded for %v", dst)
+		}
+		k, err := parseNeighKey(st, nd, map[uint16]nlmsg.BytesView{ndaDst: dst})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := findNeigh(st, k); err != nil || !ok || got.State != stack.Static || got.LinkAddr != winner {
+			t.Fatalf("neighbor for %v = (%+v, %t, %v), want static %s", dst, got, ok, err, winner)
+		}
+	}
+}
+
+func TestStaticNeighborUpdateFlags(t *testing.T) {
+	st := newNeighTestStack(t)
+	nd := ndmsg{family: linux.AF_INET, ifindex: 1, state: nudPermanent}
+	attrs := map[uint16]nlmsg.BytesView{
+		ndaDst:    {192, 0, 2, 1},
+		ndaLLAddr: {2, 0, 0, 0, 0, 1},
+	}
+	if err := newNeigh(st, nd, attrs, linux.NLM_F_REPLACE); err != syserr.ErrNoFileOrDir {
+		t.Fatalf("replace missing neighbor: %v, want ENOENT", err)
+	}
+	if err := newNeigh(st, nd, attrs, linux.NLM_F_CREATE); err != nil {
+		t.Fatal(err)
+	}
+	first := tcpip.LinkAddress(attrs[ndaLLAddr])
+	attrs[ndaLLAddr] = nlmsg.BytesView{2, 0, 0, 0, 0, 2}
+	for _, test := range []struct {
+		flags uint16
+		want  tcpip.LinkAddress
+	}{
+		{linux.NLM_F_CREATE, first},
+		{linux.NLM_F_REPLACE, tcpip.LinkAddress(attrs[ndaLLAddr])},
+	} {
+		if err := newNeigh(st, nd, attrs, test.flags); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := st.Stack.Neighbors(1, ipv4.ProtocolNumber)
+		if err != nil || len(entries) != 1 || entries[0].LinkAddr != test.want {
+			t.Errorf("flags %#x: neighbors = (%v, %v), want %s", test.flags, entries, err, test.want)
+		}
 	}
 }
 
