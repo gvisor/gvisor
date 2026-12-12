@@ -151,6 +151,49 @@ func TestFillFamilyEncodesTheAttributesOfTheController(t *testing.T) {
 	}
 }
 
+func TestControllerFamilyMetadata(t *testing.T) {
+	m := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: ControllerID, Flags: linux.NLM_F_REQUEST})
+	m.Put(primitive.AsByteSlice([]byte{ctrlCmdGetFamily, 2, 0, 0}))
+	m.PutAttrString(ctrlAttrFamilyName, "nlctrl")
+	ms := nlmsg.NewMessageSet(1, 2)
+	if err := (&Protocol{}).ProcessMessage(context.Background(), nil, m, ms); err != nil {
+		t.Fatalf("GETFAMILY: %v", err)
+	}
+	if len(ms.Messages) != 1 {
+		t.Fatalf("got %d replies, want 1", len(ms.Messages))
+	}
+	parse := func(data []byte) map[uint16]nlmsg.BytesView {
+		t.Helper()
+		attrs, ok := ParseAttrs(nlmsg.AttrsView(data))
+		if !ok {
+			t.Fatalf("malformed attributes: %x", data)
+		}
+		return attrs
+	}
+	attrs := parse(ms.Messages[0].Buffer()[linux.NetlinkMessageHeaderSize+headerSize:])
+	maxAttr := attrs[ctrlAttrMaxAttr]
+	if n, ok := maxAttr.Uint32(); !ok || n != 0 {
+		t.Errorf("nlctrl maxattr = %x, want u32 0", maxAttr)
+	}
+	op := parse(parse(attrs[ctrlAttrOps])[1])
+	cmd, flags := op[ctrlAttrOpID], op[ctrlAttrOpFlags]
+	if n, ok := cmd.Uint32(); !ok || n != ctrlCmdGetFamily {
+		t.Fatalf("first nlctrl command = %x, want GETFAMILY", cmd)
+	}
+	if n, ok := flags.Uint32(); !ok || n != 0x0e {
+		t.Errorf("GETFAMILY flags = %x, want DO | DUMP | HASPOL (0x0e)", flags)
+	}
+	groups := parse(attrs[7])
+	if len(groups) != 1 {
+		t.Fatalf("nlctrl multicast groups = %v, want only notify", groups)
+	}
+	group := parse(groups[1])
+	name, id := group[1], group[2]
+	if n, ok := id.Uint32(); !ok || n != 16 || string(name) != "notify\x00" {
+		t.Errorf("nlctrl multicast group = %v, want notify with ID 16", group)
+	}
+}
+
 func TestControllerFamilySelectors(t *testing.T) {
 	tests := []struct {
 		name   string
