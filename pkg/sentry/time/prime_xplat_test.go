@@ -15,6 +15,7 @@
 package time
 
 import (
+	"runtime"
 	"sync"
 	"testing"
 	stdtime "time"
@@ -24,18 +25,22 @@ import (
 // counters, so tests drive monotonic/realtime/raw clocks deterministically
 // without real time.
 type fakePrimedRefClocks struct {
-	mu          sync.Mutex
-	cycles      TSCValue
-	monoNS      ReferenceNS
-	realNS      ReferenceNS
-	rawNS       ReferenceNS
-	overhead    TSCValue
-	fail        *ClockID
-	onRawSample func()
+	mu       sync.Mutex
+	cycles   TSCValue
+	monoNS   ReferenceNS
+	realNS   ReferenceNS
+	rawNS    ReferenceNS
+	overhead TSCValue
+	fail     *ClockID
+	onSample func(ClockID)
+	onCycles func()
 }
 
 // Cycles implements referenceClocks.Cycles.
 func (f *fakePrimedRefClocks) Cycles() TSCValue {
+	if f.onCycles != nil {
+		f.onCycles()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.cycles
@@ -43,8 +48,8 @@ func (f *fakePrimedRefClocks) Cycles() TSCValue {
 
 // Sample implements referenceClocks.Sample.
 func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
-	if c == MonotonicRaw && f.onRawSample != nil {
-		f.onRawSample()
+	if f.onSample != nil {
+		f.onSample(c)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -850,65 +855,130 @@ func TestPrimeClockResetAfterPrimingReturnsToNormalRecovery(t *testing.T) {
 	}
 }
 
-// TestNewPrimedCalibratedClocksConcurrentReadAndUpdate exercises concurrent
-// GetTime readers alongside serialized Update calls, the production
-// serialization precondition (Timekeeper.updateMu).
+type primingStage struct {
+	ready    bool
+	snapshot bool
+}
+
 func TestNewPrimedCalibratedClocksConcurrentReadAndUpdate(t *testing.T) {
 	const freq = 3_000_000_000
-	const realOffset = 1_700_000_000_000_000_000
-	fake := &fakePrimedRefClocks{realNS: realOffset}
-	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
-	var elapsed stdtime.Duration
-	for _, stage := range []struct {
-		name     string
-		advance  stdtime.Duration
-		ready    bool
-		snapshot bool
-	}{
-		{name: "unready", advance: stdtime.Millisecond},
-		{name: "provisional", advance: 15 * stdtime.Millisecond, ready: true},
-		{name: "calibrated", advance: ApproxUpdateInterval, ready: true, snapshot: true},
-	} {
-		fake.advance(stage.advance, freq)
-		elapsed += stage.advance
-		var started, readers sync.WaitGroup
-		sampled := make(chan struct{})
-		fake.onRawSample = func() {
-			close(sampled)
-			readers.Wait()
-		}
-		started.Add(4)
-		for range 4 {
-			readers.Go(func() {
-				started.Done()
-				if snap, ok := p.TSCSnapshot(); ok && (!stage.snapshot || snap.Frequency != freq) {
-					t.Errorf("%s: premature or invalid snapshot during update: %+v", stage.name, snap)
+	for _, id := range []ClockID{Monotonic, Realtime} {
+		for _, tc := range []struct {
+			name      string
+			knownFreq uint64
+		}{
+			{name: "boot"},
+			{name: "fixed", knownFreq: freq},
+		} {
+			t.Run(id.String()+"/"+tc.name, func(t *testing.T) {
+				fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}
+				p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), tc.knownFreq)
+				if tc.knownFreq == 0 {
+					fake.advance(stdtime.Millisecond, freq)
+					primingStage{}.checkUpdate(t, p, fake, id)
 				}
-				<-sampled
-				if got, err := p.GetTime(Monotonic); err != nil || got != elapsed.Nanoseconds() {
-					t.Errorf("%s: monotonic = (%d, %v), want %v", stage.name, got, err, elapsed)
-				}
-				wantReal := realOffset + elapsed.Nanoseconds()
-				if got, err := p.GetTime(Realtime); err != nil || got != wantReal {
-					t.Errorf("%s: realtime = (%d, %v), want %d", stage.name, got, err, wantReal)
-				}
-				snap, ok := p.TSCSnapshot()
-				if ok != stage.snapshot || ok && (snap.Frequency != freq || snap.RealtimeNsec != uint64(wantReal) || snap.Cycle != uint64(fake.Cycles())) {
-					t.Errorf("%s: snapshot = (%+v, %v), want valid=%v at %d Hz", stage.name, snap, ok, stage.snapshot, freq)
-				}
+				fake.advance(15*stdtime.Millisecond, freq)
+				primingStage{ready: true}.checkUpdate(t, p, fake, id)
+				fake.advance(ApproxUpdateInterval, freq)
+				primingStage{ready: true, snapshot: true}.checkUpdate(t, p, fake, id)
 			})
 		}
-		started.Wait()
-		res := p.Update(!stage.ready)
+	}
+}
+
+func (stage primingStage) checkUpdate(t *testing.T, p *PrimedCalibratedClocks, fake *fakePrimedRefClocks, id ClockID) {
+	t.Helper()
+	wantSnap := TSCSnapshot{Cycle: uint64(fake.cycles), RealtimeNsec: uint64(fake.realNS), Frequency: 3_000_000_000}
+	clock, want := p.inner.monotonic, int64(fake.monoNS)
+	if id == Realtime {
+		clock, want = p.inner.realtime, int64(fake.realNS)
+	}
+	wantParams := Parameters{BaseCycles: fake.cycles, BaseRef: ReferenceNS(want), Frequency: wantSnap.Frequency}
+	reading, finishRead := make(chan struct{}), make(chan struct{})
+	sampling, finishSample := make(chan struct{}), make(chan struct{})
+	fake.onCycles = func() {
+		close(reading)
+		<-finishRead
+	}
+	fake.onSample = func(sampleID ClockID) {
+		if sampleID != id {
+			return
+		}
 		select {
-		case <-sampled:
+		case <-reading:
+			close(sampling)
+			<-finishSample
 		default:
-			close(sampled)
+			close(reading)
+			<-finishRead
+		}
+	}
+	var readers sync.WaitGroup
+	readers.Go(func() {
+		if now, err := p.GetTime(id); err != nil || now != want {
+			t.Errorf("GetTime(%v) = (%d, %v), want %d", id, now, err, want)
+		}
+	})
+	<-reading
+	if clock.mu.TryLock() {
+		clock.mu.Unlock() // +checklocksforce: TryLock.
+		close(finishRead)
+		readers.Wait()
+		t.Fatal("writer admitted during GetTime")
+	}
+
+	updated := make(chan UpdateResult, 1)
+	go func() { updated <- p.Update(!stage.ready) }()
+	for clock.mu.TryRLock() {
+		clock.mu.RUnlock() // +checklocksforce: TryRLock.
+		select {
+		case <-sampling:
+			close(finishRead)
+			close(finishSample)
+			<-updated
 			readers.Wait()
-			t.Fatalf("%s: update did not reach raw sampling", stage.name)
+			t.Fatal("sampling entered while GetTime was reading")
+		case res := <-updated:
+			close(finishRead)
+			readers.Wait()
+			t.Fatalf("update did not wait for GetTime: %+v", res)
+		default:
+			runtime.Gosched()
 		}
-		if res.MonotonicOk != stage.ready || res.RealtimeOk != stage.ready {
-			t.Fatalf("%s: unexpected update readiness: %+v", stage.name, res)
+	}
+	close(finishRead)
+	select {
+	case <-sampling:
+	case res := <-updated:
+		readers.Wait()
+		t.Fatalf("update skipped %v sampling: %+v", id, res)
+	}
+
+	attempted := make(chan struct{})
+	readers.Go(func() {
+		if clock.mu.TryRLock() {
+			clock.mu.RUnlock() // +checklocksforce: TryRLock.
+			t.Errorf("reader admitted during %v sampling", id)
 		}
+		close(attempted)
+		if id == Monotonic || !stage.snapshot {
+			params, ok := clock.Params()
+			if ok != stage.ready || ok && params != wantParams {
+				t.Errorf("%v parameters = (%+v, %v), want (%+v, %v)", id, params, ok, wantParams, stage.ready)
+			}
+		}
+		if id == Realtime {
+			snap, ok := p.TSCSnapshot()
+			if ok != stage.snapshot || ok && snap != wantSnap {
+				t.Errorf("snapshot = (%+v, %v), want (%+v, %v)", snap, ok, wantSnap, stage.snapshot)
+			}
+		}
+	})
+	<-attempted
+	close(finishSample)
+	res := <-updated
+	readers.Wait()
+	if res.MonotonicOk != stage.ready || res.RealtimeOk != stage.ready {
+		t.Fatalf("unexpected update readiness: %+v", res)
 	}
 }

@@ -145,10 +145,10 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 			return p.inner.Update(parked)
 		}
 		var res UpdateResult
-		res.Monotonic, res.MonotonicOk = p.updateClockWithSeed(p.inner.monotonic, parked, p.knownFreq)
-		res.Realtime, res.RealtimeOk = p.updateClockWithSeed(p.inner.realtime, parked, p.knownFreq)
+		res.Monotonic, res.MonotonicOk = p.updateClockWithSeed(p.inner.monotonic, parked)
+		res.Realtime, res.RealtimeOk = p.updateClockWithSeed(p.inner.realtime, parked)
 		if p.inner.monotonicRaw != nil {
-			res.MonotonicRaw, res.MonotonicRawOk = p.updateClockWithSeed(p.inner.monotonicRaw, parked, p.knownFreq)
+			res.MonotonicRaw, res.MonotonicRawOk = p.updateClockWithSeed(p.inner.monotonicRaw, parked)
 		}
 		return res
 	}
@@ -192,15 +192,15 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 		}
 		return UpdateResult{}
 	}
-	c.mu.Unlock()
-
 	first, claimedBoot := p.takeFirstPriming()
 	if !first {
+		c.mu.Unlock()
 		return p.inner.Update(parked)
 	}
 
 	var res UpdateResult
 	res.Monotonic, res.MonotonicOk = primeMonotonicFromSample(c, claimedBoot.samp, newest, parked)
+	c.mu.Unlock()
 	if !res.MonotonicOk {
 		// Boot sample rejected (stale >10s, excessive spread, or backward cycles).
 		// Still allow non-monotonic clocks to collect their single initial sample.
@@ -264,13 +264,8 @@ func keepSingleSample(c *CalibratedClock) {
 // stay inside strict bounds, it seeds provisional parameters with a single
 // stored sample so TSCSnapshot remains gated until the next regular Update.
 //
-// +checklocksexclude:c.mu
+// +checklocks:c.mu
 func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, parked bool) (Parameters, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ready {
-		return c.params, true
-	}
 	c.ref.samples = append(c.ref.samples, newest)
 	if params, ok := c.calibrate(parked); ok {
 		return params, true
@@ -327,40 +322,20 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 }
 
 // updateClockWithSeed runs the inner update for a clock when a fixed hardware
-// counter frequency is known, and if still uncalibrated installs seedFreq on
+// counter frequency is known, and if still uncalibrated installs that rate on
 // its single sample.
 //
 // +checklocksexclude:c.mu
-func (p *PrimedCalibratedClocks) updateClockWithSeed(c *CalibratedClock, parked bool, seedFreq uint64) (Parameters, bool) {
-	params, ok := c.Update(parked)
-	if ok {
-		return params, true
-	}
-	if seedFreq == 0 {
-		return Parameters{}, false
-	}
-	return primeFirstSampleWithKnownFreq(c, seedFreq)
-}
-
-// primeFirstSampleWithKnownFreq seeds c from its single newest sample and a
-// known hardware counter frequency (CNTFRQ_EL0 on arm64).
-//
-// +checklocksexclude:c.mu
-func primeFirstSampleWithKnownFreq(c *CalibratedClock, freq uint64) (Parameters, bool) {
-	if freq == 0 {
-		return Parameters{}, false
-	}
+func (p *PrimedCalibratedClocks) updateClockWithSeed(c *CalibratedClock, parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ready {
-		return c.params, true
-	}
-	if len(c.ref.samples) != 1 {
-		return Parameters{}, false
+	params, ok := c.updateLocked(parked)
+	if ok || len(c.ref.samples) != 1 {
+		return params, ok
 	}
 	newest := c.ref.samples[0]
 	c.publish(Parameters{
-		Frequency:  freq,
+		Frequency:  p.knownFreq,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
 	}, 0)

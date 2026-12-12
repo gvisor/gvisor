@@ -208,7 +208,11 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.updateLocked(parked)
+}
 
+// +checklocks:c.mu
+func (c *CalibratedClock) updateLocked(parked bool) (Parameters, bool) {
 	if err := c.ref.Sample(); err != nil {
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
 		return Parameters{}, false
