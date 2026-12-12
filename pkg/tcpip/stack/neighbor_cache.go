@@ -189,10 +189,14 @@ func (n *neighborCache) addStaticEntry(addr netip.Addr, linkAddr tcpip.LinkAddre
 		if opts.Exclusive {
 			return &tcpip.ErrDuplicateAddress{}
 		}
-		if !opts.Replace {
-			return nil
-		}
 		entry.mu.Lock()
+		switch entry.mu.neigh.State {
+		case Reachable, Stale, Delay, Probe, Static:
+			if !opts.Replace && entry.mu.neigh.LinkAddr != linkAddr {
+				entry.mu.Unlock()
+				return nil
+			}
+		}
 		if entry.mu.neigh.State == Static {
 			if entry.mu.neigh.LinkAddr != linkAddr {
 				entry.mu.neigh.LinkAddr = linkAddr
