@@ -80,7 +80,7 @@ func TestIOControlRoundTripAndRetirement(t *testing.T) {
 		t.Fatal("a fully cleared rule still throttles its device")
 	}
 	write(weights, "default 40", nil)
-	if !root.ControlsIO(minor+1) {
+	if !root.ControlsIO(minor + 1) {
 		t.Fatal("default weight does not apply to other devices")
 	}
 	group.detach()
