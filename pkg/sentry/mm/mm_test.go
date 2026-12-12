@@ -681,6 +681,24 @@ func TestMapCountMProtectBoundaryMerge(t *testing.T) {
 	}
 }
 
+func TestMapCountMadviseSplit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite, NameMut: memmap.NameMutAnon,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	wantError(t, linuxerr.EAGAIN, "MADV_DONTFORK requiring a split", mm.SetDontFork(addr, pageSize, true))
+	wantError(t, linuxerr.EAGAIN, "MADV_DONTDUMP requiring a split", mm.SetDontDump(addr, pageSize, true))
+	wantError(t, linuxerr.EAGAIN, "PR_SET_VMA_ANON_NAME requiring a split", mm.SetVMAAnonName(addr, pageSize, "part", false))
+	wantError(t, linuxerr.ENOMEM, "MADV_DONTFORK across a hole", mm.SetDontFork(addr, 3*pageSize, true))
+	wantError(t, linuxerr.ENOMEM, "PR_SET_VMA_ANON_NAME across a hole", mm.SetVMAAnonName(addr, 3*pageSize, "all", false))
+}
+
 func TestMapCountUnchangedVMAs(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)

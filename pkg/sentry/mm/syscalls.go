@@ -1424,6 +1424,9 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 	for vseg.Start() < ar.End {
 		vseg, err = mm.modifyVMALocked(vseg, ar, f)
 		if err != nil {
+			if linuxerr.Equals(linuxerr.ENOMEM, err) {
+				return linuxerr.EAGAIN
+			}
 			return err
 		}
 		if ar.End <= vseg.End() {
