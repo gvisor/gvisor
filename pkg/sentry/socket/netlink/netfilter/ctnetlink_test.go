@@ -142,6 +142,92 @@ func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
 	}
 }
 
+func TestConntrackPointDeleteUsesEitherTupleHash(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attr     uint16
+		replyKey bool
+		extra    uint16
+		want     *syserr.Error
+	}{
+		{"reply key as original", ctaTupleOrig, true, 0, nil},
+		{"original key as reply", ctaTupleReply, false, 0, nil},
+		{"nonmatching mark", ctaTupleOrig, false, ctaMark, nil},
+		{"mask without mark", ctaTupleOrig, false, ctaMarkMask, nil},
+		{"stale ID", ctaTupleReply, true, ctaID, syserr.ErrNoFileOrDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stack.New(stack.Options{})
+			t.Cleanup(st.Destroy)
+			ct := st.IPTables().EnableConnTrack()
+			entry := addUDPFlow(t, ct, linux.AF_INET)
+			key := entry.Original
+			if tc.replyKey {
+				key = entry.Reply
+			}
+			msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
+			msg.PutNestedAttr(tc.attr|linux.NLA_F_NESTED, tupleAttrs(key, tc.replyKey))
+			id := entry.ID
+			switch tc.extra {
+			case ctaID:
+				id ^= 1
+			case ctaMark, ctaMarkMask:
+				msg.PutAttr(tc.extra, nlmsg.PutU32(1))
+			}
+			msg.PutAttr(ctaID, nlmsg.PutU32(id))
+			if err := processConntrack(context.Background(), nil, st, msg, nil); err != tc.want {
+				t.Errorf("point delete: got %v, want %v", err, tc.want)
+			}
+			for _, tuple := range []stack.ConntrackTuple{entry.Original, entry.Reply} {
+				if _, live := ct.Lookup(tuple); live != (tc.want != nil) {
+					t.Errorf("Lookup(%v): live = %t, want %t", tuple, live, tc.want != nil)
+				}
+			}
+		})
+	}
+}
+
+func TestConntrackPointDeleteEchoReplyAsOriginal(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	key := stack.ConntrackTuple{
+		NetProto:   header.IPv4ProtocolNumber,
+		TransProto: header.ICMPv4ProtocolNumber,
+		Src:        netip.MustParseAddr("192.0.2.1"),
+		Dst:        netip.MustParseAddr("192.0.2.2"),
+		SrcPort:    1234,
+	}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: header.IPv4MinimumSize + header.ICMPv4MinimumSize})
+	defer pkt.DecRef()
+	pkt.NetworkProtocolNumber, pkt.TransportProtocolNumber = key.NetProto, key.TransProto
+	echo := header.ICMPv4(pkt.TransportHeader().Push(header.ICMPv4MinimumSize))
+	echo.SetType(header.ICMPv4Echo)
+	echo.SetIdent(key.SrcPort)
+	header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize)).Encode(&header.IPv4Fields{
+		SrcAddr:     key.Src,
+		DstAddr:     key.Dst,
+		Protocol:    uint8(key.TransProto),
+		TotalLength: uint16(pkt.Size()),
+	})
+	ct.GetConnAndUpdatePkt(pkt, true)
+	if !pkt.FinalizeConnTrack() {
+		t.Fatal("failed to confirm ICMP connection")
+	}
+	entry, ok := ct.Lookup(key)
+	if !ok {
+		t.Fatal("missing ICMP connection")
+	}
+	msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
+	msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(entry.Reply, true))
+	if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
+		t.Fatalf("delete by echo reply: %v", err)
+	}
+	if _, ok := ct.Lookup(key); ok {
+		t.Error("delete by echo reply left the connection in the table")
+	}
+}
+
 func TestConntrackPointDeleteRequiresIPFamily(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Destroy)
