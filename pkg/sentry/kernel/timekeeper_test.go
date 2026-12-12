@@ -878,6 +878,7 @@ func TestTimekeeperPauseWaitsForInFlightAfterFunc(t *testing.T) {
 type failedPrimeClocks struct {
 	driftingClocks
 	pending bool
+	prime   sentrytime.UpdateResult
 }
 
 func (c *failedPrimeClocks) PrimingPending() bool {
@@ -888,10 +889,15 @@ func (c *failedPrimeClocks) Update(parked bool) sentrytime.UpdateResult {
 	if c.pending {
 		if !parked {
 			c.pending = false
+			return c.prime
 		}
 		return sentrytime.UpdateResult{}
 	}
-	return c.driftingClocks.Update(parked)
+	res := c.driftingClocks.Update(parked)
+	if c.monotonicRawEnabled {
+		res.MonotonicRaw, res.MonotonicRawOk = res.Monotonic, true
+	}
+	return res
 }
 
 func TestTimekeeperFailedPrimeKeepsUpdateDeadline(t *testing.T) {
@@ -911,6 +917,34 @@ func TestTimekeeperFailedPrimeKeepsUpdateDeadline(t *testing.T) {
 			t.Errorf("vDSO not ready at the original update deadline: %+v", p)
 		}
 	})
+}
+
+func TestTimekeeperPartialPrimeKeepsUpdateDeadline(t *testing.T) {
+	for _, failed := range []sentrytime.ClockID{sentrytime.Realtime, sentrytime.MonotonicRaw} {
+		t.Run(failed.String(), func(t *testing.T) {
+			tk, params := stateTestClocklessTimekeeper(t)
+			synctest.Test(t, func(t *testing.T) {
+				c := &failedPrimeClocks{pending: true}
+				c.monotonicRawEnabled = failed == sentrytime.MonotonicRaw
+				c.prime = c.driftingClocks.Update(false)
+				c.prime.RealtimeOk = failed != sentrytime.Realtime
+				tk.SetClocks(c, params)
+				defer tk.Destroy()
+				time.Sleep(sentrytime.ApproxUpdateInterval - time.Millisecond)
+				tk.Prime()
+				before := readVDSOParams(t, params)
+				if before.monotonicReady != 1 || (failed == sentrytime.Realtime && before.realtimeReady != 0) || before.monotonicRawReady != 0 {
+					t.Fatalf("unexpected partial prime: %+v", before)
+				}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				after := readVDSOParams(t, params)
+				if after.realtimeReady != 1 || (c.monotonicRawEnabled && after.monotonicRawReady != 1) {
+					t.Fatalf("%v missed its original update deadline: %+v", failed, after)
+				}
+			})
+		})
+	}
 }
 
 type restoreClockSamples struct {

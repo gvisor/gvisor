@@ -397,14 +397,17 @@ func TestPrimeSampleFailurePreservesCalibration(t *testing.T) {
 				t.Fatalf("failed %v sample published parameters: %+v", fail, res)
 			}
 			fake.fail = nil
-			untilTick := ApproxUpdateInterval
-			if fail == Monotonic {
-				untilTick = stdtime.Millisecond
-			}
-			fake.advance(untilTick, freq)
+			fake.advance(stdtime.Millisecond, freq)
 			res = p.Update(false)
 			if !res.MonotonicOk || !res.RealtimeOk || !res.MonotonicRawOk {
 				t.Fatalf("did not recover at the next scheduled tick: %+v", res)
+			}
+			if fail == MonotonicRaw {
+				if snap, ok := p.TSCSnapshot(); ok {
+					t.Fatalf("new realtime seed refined too early: %+v", snap)
+				}
+				fake.advance(ApproxUpdateInterval-stdtime.Millisecond, freq)
+				p.Update(false)
 			}
 			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
 				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)

@@ -278,18 +278,18 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 // parameter page.
 //
 // +checklocks:t.updateMu
-func (t *Timekeeper) update(parked bool) (monotonicReady bool) {
+func (t *Timekeeper) update(parked bool) (allReady bool) {
 	// Call Update within a Write block to prevent the VDSO from using the old
 	// params between Update and Write.
 	if err := t.params.Write(func() vdsoParams {
 		res := t.clocks.Update(parked)
-		monotonicReady = res.MonotonicOk
+		allReady = res.MonotonicOk && res.RealtimeOk && (t.monotonicRawClock == nil || res.MonotonicRawOk)
 		return t.vdsoParamsLocked(res)
 	}); err != nil {
 		log.Warningf("Unable to update VDSO parameter page: %v", err)
 		return false
 	}
-	return monotonicReady
+	return allReady
 }
 
 // Prime refreshes VDSO parameters before guest tasks start if the clock source
