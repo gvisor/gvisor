@@ -17,8 +17,10 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdio.h>
+#include <sys/epoll.h>
 #include <sys/file.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
@@ -45,6 +47,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
+#include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
@@ -628,12 +631,24 @@ TEST_F(ShmRmidForcedTest, OpenFilesDoNotKeepIPCNamespaceAlive) {
       ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDWR));
   const FileDescriptor path_fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_PATH));
+  const FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), fd.get(), EPOLLIN | EPOLLOUT, 0));
+  struct epoll_event event = {};
+  ASSERT_THAT(epoll_wait(epfd.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events, EPOLLIN | EPOLLOUT);
   const int id =
       ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
   EXPECT_THAT(Shmat(id, reinterpret_cast<void*>(1), SHM_REMAP),
               PosixErrorIs(EINVAL));
   ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
   ASSERT_NO_FATAL_FAILURE(ExpectShmSysctlRemoved(fd.get()));
+  struct pollfd pfd = {fd.get(), 0, 0};
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLERR | POLLHUP);
+  ASSERT_THAT(epoll_wait(epfd.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events, EPOLLERR | EPOLLHUP);
   EXPECT_THAT(pwrite(fd.get(), "1\n", 2, 0), SyscallFailsWithErrno(ENOENT));
   struct stat st;
   EXPECT_THAT(fstat(path_fd.get(), &st), SyscallFailsWithErrno(ENOENT));
