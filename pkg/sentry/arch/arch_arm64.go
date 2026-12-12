@@ -32,137 +32,69 @@ import (
 // Host specifies the host architecture.
 const Host = ARM64
 
-// --- 39-bit VA (3-level page tables, 512 GB) ---
-const (
-	maxAddr64VA39                hostarch.Addr = 1 << 39
-	preferredTopDownAllocMinVA39 hostarch.Addr = 0x5800000000 // ~352 GB, ~68.8%
-	preferredAllocationGapVA39   hostarch.Addr = 16 << 30     // 16 GB
-	preferredPIELoadAddrVA39     hostarch.Addr = maxAddr64VA39 / 3 * 2
-)
+type addressSpaceLayout struct {
+	taskSize                hostarch.Addr
+	maxMmapRand             hostarch.Addr
+	minMmapRand             hostarch.Addr
+	maxStackRand            hostarch.Addr
+	preferredTopDownBaseMin hostarch.Addr
+	pieLoadAddr             hostarch.Addr
+}
 
-// The mmap randomization ranges are expressed in pages, as in Linux. They are
-// variables since the page size is only known at runtime.
-var (
-	maxMmapRand64VA39 = hostarch.Addr((1 << 24) * hostarch.PageSize) // ARCH_MMAP_RND_BITS_MAX=24
-	minMmapRand64VA39 = hostarch.Addr((1 << 18) * hostarch.PageSize) // ARCH_MMAP_RND_BITS_MIN=18
-	maxMmapRand64VA48 = hostarch.Addr((1 << 28) * hostarch.PageSize) // CONFIG_ARCH_MMAP_RND_BITS=28
-	maxMmapRand64VA52 = hostarch.Addr((1 << 28) * hostarch.PageSize) // same as 48-bit
-)
+var activeAddressSpaceLayout = layoutForTaskSize(1<<48, hostarch.PageSize)
 
-// --- 48-bit VA (4-level page tables, 256 TB) ---
-const (
-	maxAddr64VA48                hostarch.Addr = 1 << 48
-	minMmapRand64VA48            hostarch.Addr = 1 << 30
-	preferredTopDownAllocMinVA48 hostarch.Addr = 0xfc8000000000
-	preferredAllocationGapVA48   hostarch.Addr = 128 << 30 // 128 GB
-	preferredPIELoadAddrVA48     hostarch.Addr = maxAddr64VA48 / 3 * 2
-)
-
-// --- 52-bit VA (5-level page tables, 4 PB) ---
-//
-// Critical notes:
-//
-//  1. PIE: Linux uses DEFAULT_MAP_WINDOW_64 (= 1<<48) rather than
-//     TASK_SIZE_64 (= 1<<52) for ELF_ET_DYN_BASE when
-//     CONFIG_ARM64_FORCE_52BIT is not set. Most processes do not
-//     need addresses above 48-bit; keeping PIE in the 48-bit
-//     window avoids compatibility issues with userspace code.
-//
-//  2. MMAP randomization: ARCH_MMAP_RND_BITS_MAX for 52-bit VA
-//     is 33 (same as 48-bit), NOT 37 as the formula would suggest.
-//     This is because mmap_rnd_bits is a global sysctl and the
-//     same process can mix 48-bit and 52-bit mmap calls.
-const (
-	maxAddr64VA52                hostarch.Addr = 1 << 52
-	minMmapRand64VA52            hostarch.Addr = 1 << 30
-	preferredTopDownAllocMinVA52 hostarch.Addr = 0x7e80000000000 // ~2024 TB
-	preferredAllocationGapVA52   hostarch.Addr = 128 << 30
-	preferredPIELoadAddrVA52     hostarch.Addr = maxAddr64VA48 / 3 * 2
-)
-
-// --- VA-width independent values ---
-var (
-	// maxStackRand64 is the maximum randomization to apply to the stack.
-	// It is defined by arch/arm64/mm/mmap.c:(STACK_RND_MASK << PAGE_SHIFT) in Linux.
-	// Fixed across all VA widths on ARM64.
-	maxStackRand64 = hostarch.Addr(0x3ffff) << hostarch.PageShift
-)
-
-var (
-	// maxAddr64 is the maximum userspace address. It is TASK_SIZE in Linux
-	// for a 64-bit process.
-	maxAddr64 hostarch.Addr = maxAddr64VA48
-
-	// maxMmapRand64 is the maximum randomization to apply to the mmap
-	// layout. It is defined by arch/arm64/mm/mmap.c:arch_mmap_rnd in Linux.
-	// For 4K pages (PageShift=12): 1 << 45 = 32TB
-	// For 64K pages (PageShift=16): 1 << 45 = 32TB (same)
-	// We use a fixed value to avoid exceeding the 48-bit address space.
-	maxMmapRand64 hostarch.Addr = maxMmapRand64VA48
-
-	// minGap64 is the minimum gap to leave at the top of the address space
-	// for the stack. It is defined by arch/arm64/mm/mmap.c:MIN_GAP in Linux.
-	minGap64 hostarch.Addr = hostarch.Addr(128<<20) + maxStackRand64
-
-	// preferredPIELoadAddr is the standard Linux position-independent
-	// executable base load address. It is ELF_ET_DYN_BASE in Linux.
-	//
-	// The Platform {Min,Max}UserAddress() may preclude loading at this
-	// address. See other preferredFoo comments below.
-	preferredPIELoadAddr hostarch.Addr = preferredPIELoadAddrVA48
-
-	// These defaults are selected as heuristics to help make the Platform's
-	// potentially limited address space conform as closely to Linux as possible.
-	// They can be overridden via ConfigureAddressSpace().
-	preferredTopDownAllocMin hostarch.Addr = preferredTopDownAllocMinVA48
-	preferredAllocationGap   hostarch.Addr = preferredAllocationGapVA48
-	preferredTopDownBaseMin  hostarch.Addr = preferredTopDownAllocMinVA48 + preferredAllocationGapVA48
-
-	// minMmapRand64 is the smallest we are willing to make the
-	// randomization to stay above preferredTopDownBaseMin.
-	minMmapRand64 hostarch.Addr = minMmapRand64VA48
-)
+func layoutForTaskSize(taskSize, pageSize uintptr) addressSpaceLayout {
+	page := hostarch.Addr(pageSize)
+	layout := addressSpaceLayout{
+		taskSize:     hostarch.Addr(taskSize),
+		maxMmapRand:  (1 << 28) * page,
+		minMmapRand:  1 << 30,
+		maxStackRand: 0x3ffff * page,
+	}
+	pieWindow := layout.taskSize
+	if pageSize == 16<<10 {
+		// 16 KiB uses the STACK_RND_MASK in Linux arch/arm64/include/asm/elf.h.
+		layout.maxStackRand = (0x3ffff >> 2) * page
+		layout.maxMmapRand = (1 << 31) * page
+	}
+	switch taskSize {
+	case 1 << 36:
+		layout.maxMmapRand = (1 << 19) * page
+	case 1 << 39:
+		layout.maxMmapRand = (1 << 24) * page
+		layout.minMmapRand = (1 << 18) * page
+		layout.preferredTopDownBaseMin = 0x5800000000 + (16 << 30)
+	case 1 << 42:
+		// The 64 KiB kernel's ASLR limit can exceed this address space.
+		layout.maxMmapRand = layout.taskSize / 8
+	case 1 << 47:
+		layout.maxMmapRand = (1 << 30) * page
+	case 1 << 48:
+		layout.preferredTopDownBaseMin = 0xfc8000000000 + (128 << 30)
+	case 1 << 52:
+		layout.preferredTopDownBaseMin = 0x7e80000000000 + (128 << 30)
+		// Linux uses DEFAULT_MAP_WINDOW_64 for ELF_ET_DYN_BASE unless
+		// CONFIG_ARM64_FORCE_52BIT is enabled.
+		pieWindow = 1 << 48
+		if pageSize == 16<<10 {
+			pieWindow = 1 << 47
+		}
+	default:
+		panic(fmt.Sprintf("unsupported ARM64 task size: %#x", taskSize))
+	}
+	layout.pieLoadAddr = pieWindow / 3 * 2
+	return layout
+}
 
 var (
 	// CPUIDInstruction doesn't exist on ARM64.
 	CPUIDInstruction = []byte{}
 )
 
-// ConfigureAddressSpace sets the active address space layout parameters
-// based on the host virtual address space size (taskSize).
-//
-// Every platform MUST call this function exactly once during initialization,
-// before any Context64 is created.
-//
-//   - systrap: ConfigureAddressSpace(uintptr(linux.TaskSize))
-//   - KVM:     ConfigureAddressSpace(1 << 48)
+// ConfigureAddressSpace sets the ARM64 guest layout for the platform's task
+// size. Call it during platform initialization, before creating contexts.
 func ConfigureAddressSpace(taskSize uintptr) {
-	switch taskSize {
-	case 1 << 39:
-		maxAddr64 = maxAddr64VA39
-		maxMmapRand64 = maxMmapRand64VA39
-		minMmapRand64 = minMmapRand64VA39
-		preferredTopDownAllocMin = preferredTopDownAllocMinVA39
-		preferredAllocationGap = preferredAllocationGapVA39
-		preferredPIELoadAddr = preferredPIELoadAddrVA39
-	case 1 << 48:
-		maxAddr64 = maxAddr64VA48
-		maxMmapRand64 = maxMmapRand64VA48
-		minMmapRand64 = minMmapRand64VA48
-		preferredTopDownAllocMin = preferredTopDownAllocMinVA48
-		preferredAllocationGap = preferredAllocationGapVA48
-		preferredPIELoadAddr = preferredPIELoadAddrVA48
-	case 1 << 52:
-		maxAddr64 = maxAddr64VA52
-		maxMmapRand64 = maxMmapRand64VA52
-		minMmapRand64 = minMmapRand64VA52
-		preferredTopDownAllocMin = preferredTopDownAllocMinVA52
-		preferredAllocationGap = preferredAllocationGapVA52
-		preferredPIELoadAddr = preferredPIELoadAddrVA52
-	default:
-		panic(fmt.Sprintf("unsupported ARM64 task size: %#x", taskSize))
-	}
-	preferredTopDownBaseMin = preferredTopDownAllocMin + preferredAllocationGap
+	activeAddressSpaceLayout = layoutForTaskSize(taskSize, hostarch.PageSize)
 }
 
 // Context64 represents an ARM64 context.
@@ -285,31 +217,38 @@ func (c *Context64) Width() uint {
 
 // mmapRand returns a random adjustment for randomizing an mmap layout.
 func mmapRand(max uint64) hostarch.Addr {
+	if max == 0 {
+		return 0
+	}
 	return hostarch.Addr(rand.Int63n(int64(max))).RoundDown()
 }
 
 // NewMmapLayout implements Context.NewMmapLayout consistently with Linux.
 func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (MmapLayout, error) {
-	min, ok := min.RoundUp()
+	return activeAddressSpaceLayout.newMmapLayout(min, max, r)
+}
+
+func (a addressSpaceLayout) newMmapLayout(minAddr, maxAddr hostarch.Addr, r *limits.LimitSet) (MmapLayout, error) {
+	minAddr, ok := minAddr.RoundUp()
 	if !ok {
 		return MmapLayout{}, unix.EINVAL
 	}
-	if max > maxAddr64 {
-		max = maxAddr64
+	if maxAddr > a.taskSize {
+		maxAddr = a.taskSize
 	}
-	max = max.RoundDown()
+	maxAddr = maxAddr.RoundDown()
 
-	if min > max {
+	if minAddr > maxAddr {
 		return MmapLayout{}, unix.EINVAL
 	}
 
 	stackSize := r.Get(limits.Stack)
 
 	// MAX_GAP in Linux.
-	maxGap := (max / 6) * 5
+	maxGap := (maxAddr / 6) * 5
 	gap := hostarch.Addr(stackSize.Cur)
-	if gap < minGap64 {
-		gap = minGap64
+	if minGap := (128 << 20) + a.maxStackRand; gap < minGap {
+		gap = minGap
 	}
 	if gap > maxGap {
 		gap = maxGap
@@ -319,13 +258,17 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 		defaultDir = MmapBottomUp
 	}
 
-	topDownMin := max - gap - maxMmapRand64
-	maxRand := maxMmapRand64
-	if topDownMin < preferredTopDownBaseMin {
-		// Try to keep TopDownBase above preferredTopDownBaseMin by
-		// shrinking maxRand.
-		maxAdjust := maxRand - minMmapRand64
-		needAdjust := preferredTopDownBaseMin - topDownMin
+	topDownBase := maxAddr - gap
+	if topDownBase < minAddr {
+		return MmapLayout{}, unix.EINVAL
+	}
+	bottomUpBase := max(minAddr, (maxAddr / 3).RoundDown())
+	maxRand := min(a.maxMmapRand, topDownBase-minAddr, maxAddr-bottomUpBase)
+	topDownMin := topDownBase - maxRand
+	if topDownMin < a.preferredTopDownBaseMin {
+		// Keep TopDownBase above the platform's preferred minimum when possible.
+		maxAdjust := maxRand - min(maxRand, a.minMmapRand)
+		needAdjust := a.preferredTopDownBaseMin - topDownMin
 		if needAdjust <= maxAdjust {
 			maxRand -= needAdjust
 		}
@@ -333,16 +276,13 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 
 	rnd := mmapRand(uint64(maxRand))
 	l := MmapLayout{
-		MinAddr: min,
-		MaxAddr: max,
+		MinAddr: minAddr,
+		MaxAddr: maxAddr,
 		// TASK_UNMAPPED_BASE in Linux.
-		BottomUpBase:     (max/3 + rnd).RoundDown(),
-		TopDownBase:      (max - gap - rnd).RoundDown(),
+		BottomUpBase:     bottomUpBase + rnd,
+		TopDownBase:      (topDownBase - rnd).RoundDown(),
 		DefaultDirection: defaultDir,
-		// Stack randomization uses STACK_RND_MASK (maxStackRand64),
-		// which is independent of mmap randomization (maxMmapRand64).
-		// On ARM64, STACK_RND_MASK is fixed at ~1 GB across all VA widths.
-		MaxStackRand: uint64(maxStackRand64),
+		MaxStackRand:     uint64(a.maxStackRand),
 	}
 
 	// Final sanity check on the layout.
@@ -355,21 +295,22 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 
 // PIELoadAddress implements Context.PIELoadAddress.
 func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
-	base := preferredPIELoadAddr
-	max, ok := base.AddLength(uint64(maxMmapRand64))
+	return activeAddressSpaceLayout.pieLoadAddress(l)
+}
+
+func (a addressSpaceLayout) pieLoadAddress(l MmapLayout) hostarch.Addr {
+	base := a.pieLoadAddr
+	preferredEnd, ok := base.AddLength(uint64(a.maxMmapRand))
 	if !ok {
 		panic(fmt.Sprintf("preferredPIELoadAddr %#x too large", base))
 	}
 
-	if max > l.MaxAddr {
-		// preferredPIELoadAddr won't fit; fall back to the standard
-		// Linux behavior of 2/3 of TopDownBase. TSAN won't like this.
-		//
-		// Don't bother trying to shrink the randomization for now.
-		base = l.TopDownBase / 3 * 2
+	if preferredEnd > l.MaxAddr {
+		// Approximate Linux's PIE base within the platform's smaller limit.
+		base = max(l.MinAddr, l.TopDownBase/3*2)
 	}
 
-	return base + mmapRand(uint64(maxMmapRand64))
+	return base + mmapRand(uint64(min(a.maxMmapRand, l.MaxAddr-base)))
 }
 
 // PtracePeekUser implements Context.PtracePeekUser.

@@ -61,6 +61,7 @@ go_library(
         "pagetables_aarch64.go",
         "pagetables_amd64.go",
         "pagetables_arm64.go",
+        "pagetables_arm64_16k.go",
         "pagetables_arm64_4k.go",
         "pagetables_arm64_64k.go",
         "pagetables_arm64_unsafe.go",

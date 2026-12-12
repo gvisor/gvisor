@@ -35,6 +35,10 @@ type granule uint8
 const (
 	granule4K granule = iota
 	granule64K
+	// granule16K is the 16K translation granule. It is recognized so that the
+	// package can be initialized on 16K hosts, but it is not implemented: the
+	// KVM platform rejects 16K hosts before creating page tables.
+	granule16K
 )
 
 // pageSize returns the page size for g.
@@ -44,6 +48,8 @@ func (g granule) pageSize() uintptr {
 		return pteSize4K
 	case granule64K:
 		return pteSize64K
+	case granule16K:
+		return pteSize16K
 	default:
 		panic("unknown translation granule")
 	}
@@ -55,6 +61,8 @@ func hostGranule() granule {
 		return granule4K
 	case pteSize64K:
 		return granule64K
+	case pteSize16K:
+		return granule16K
 	default:
 		panic("unsupported host page size")
 	}
