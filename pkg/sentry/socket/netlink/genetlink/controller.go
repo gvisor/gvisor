@@ -31,17 +31,19 @@ const (
 	ctrlCmdNewFamily = 1
 	ctrlCmdGetFamily = 3
 
-	ctrlAttrFamilyID   = 1
-	ctrlAttrFamilyName = 2
-	ctrlAttrVersion    = 3
-	ctrlAttrHdrSize    = 4
-	ctrlAttrMaxAttr    = 5
-	ctrlAttrOps        = 6
+	ctrlAttrFamilyID    = 1
+	ctrlAttrFamilyName  = 2
+	ctrlAttrVersion     = 3
+	ctrlAttrHdrSize     = 4
+	ctrlAttrMaxAttr     = 5
+	ctrlAttrOps         = 6
+	ctrlAttrMcastGroups = 7
 
 	ctrlAttrOpID    = 1
 	ctrlAttrOpFlags = 2
 
-	ctrlAttrMax = 10
+	ctrlAttrMcastGrpName = 1
+	ctrlAttrMcastGrpID   = 2
 )
 
 // registerController adds the family "nlctrl" with its fixed ID.
@@ -49,11 +51,11 @@ func registerController() {
 	c := &Family{
 		Name:    "nlctrl",
 		Version: 2,
-		MaxAttr: ctrlAttrMax,
 		Ops: []Op{{
-			Cmd:  ctrlCmdGetFamily,
-			Do:   ctrlGetFamily,
-			Dump: ctrlDumpFamilies,
+			Cmd:   ctrlCmdGetFamily,
+			Flags: opCapHasPol,
+			Do:    ctrlGetFamily,
+			Dump:  ctrlDumpFamilies,
 		}},
 		id: ControllerID,
 	}
@@ -156,8 +158,7 @@ func (d *familyDump) DumpChunk(_ context.Context, chunk *Chunk) (bool, *syserr.E
 // DumpDone implements Dumper.DumpDone.
 func (d *familyDump) DumpDone() { d.families = nil }
 
-// fillFamily adds the attributes of ctrl_fill_info to m. The family has no
-// multicast groups, so the message has no CTRL_ATTR_MCAST_GROUPS.
+// fillFamily adds the attributes of ctrl_fill_info to m.
 func fillFamily(m *nlmsg.Message, f *Family) {
 	m.PutAttr(ctrlAttrFamilyID, primitive.AllocateUint16(f.id))
 	m.PutAttrString(ctrlAttrFamilyName, f.Name)
@@ -183,5 +184,12 @@ func fillFamily(m *nlmsg.Message, f *Family) {
 		// The type of each entry is its 1-based position.
 		ops.PutAttr(uint16(i+1), primitive.AsByteSlice(entry))
 	}
-	m.PutAttr(ctrlAttrOps, primitive.AsByteSlice(ops))
+	m.PutNestedAttr(ctrlAttrOps, ops)
+	if f.id == ControllerID {
+		var notify, groups nlmsg.NestedAttr
+		notify.PutAttr(ctrlAttrMcastGrpID, primitive.AllocateUint32(ControllerID))
+		notify.PutAttrString(ctrlAttrMcastGrpName, "notify")
+		groups.PutAttr(1, primitive.AsByteSlice(notify))
+		m.PutNestedAttr(ctrlAttrMcastGroups, groups)
+	}
 }

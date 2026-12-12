@@ -64,6 +64,8 @@ const (
 	// opCapDump is GENL_CMD_CAP_DUMP. The controller reports it for a command
 	// with a Dump function.
 	opCapDump OpFlags = 0x04
+
+	opCapHasPol OpFlags = 0x08
 )
 
 // Request is one generic netlink request that the dispatcher accepted.
