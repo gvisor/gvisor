@@ -2997,7 +2997,6 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.boundPortFlags = e.portFlags
 	e.boundAddr = addr.Addr
 	e.boundNetProtos = netProtos
-	// TODO(gvisor.dev/issue/3691): Add test to verify boundNICID is correct.
 	e.boundNICID = nic
 	e.isPortReserved = true
 	e.effectiveNetProtos = netProtos

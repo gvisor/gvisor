@@ -6245,6 +6245,86 @@ func TestBindToDeviceOption(t *testing.T) {
 	}
 }
 
+func TestBindNICID(t *testing.T) {
+	const (
+		nicID1           = 1
+		nicID2           = 2
+		nonExistentNICID = 3
+	)
+
+	v4Addr1 := tcpiptestutil.MustParse4("10.0.0.1")
+	v4Addr2 := tcpiptestutil.MustParse4("10.0.0.2")
+	v6Addr1 := tcpiptestutil.MustParse6("a::1")
+	v6Addr2 := tcpiptestutil.MustParse6("a::2")
+
+	tests := []struct {
+		name     string
+		netProto tcpip.NetworkProtocolNumber
+		addr     tcpip.FullAddress
+		wantErr  tcpip.Error
+		wantNIC  tcpip.NICID
+	}{
+		{"IPv4/Wildcard", ipv4.ProtocolNumber, tcpip.FullAddress{}, nil, 0},
+		{"IPv4/AddressOnly", ipv4.ProtocolNumber, tcpip.FullAddress{Addr: v4Addr2}, nil, nicID2},
+		{"IPv4/AddressAndNIC", ipv4.ProtocolNumber, tcpip.FullAddress{Addr: v4Addr2, NIC: nicID2}, nil, nicID2},
+		// Like Linux, IPv4 only checks the NIC and not the address on it.
+		{"IPv4/AddressOnOtherNIC", ipv4.ProtocolNumber, tcpip.FullAddress{Addr: v4Addr1, NIC: nicID2}, nil, nicID2},
+		{"IPv4/NonExistentNIC", ipv4.ProtocolNumber, tcpip.FullAddress{Addr: v4Addr2, NIC: nonExistentNICID}, &tcpip.ErrBadLocalAddress{}, 0},
+		{"IPv6/AddressOnly", ipv6.ProtocolNumber, tcpip.FullAddress{Addr: v6Addr2}, nil, nicID2},
+		{"IPv6/AddressAndNIC", ipv6.ProtocolNumber, tcpip.FullAddress{Addr: v6Addr2, NIC: nicID2}, nil, nicID2},
+		{"IPv6/AddressOnOtherNIC", ipv6.ProtocolNumber, tcpip.FullAddress{Addr: v6Addr1, NIC: nicID2}, &tcpip.ErrBadLocalAddress{}, 0},
+		{"IPv6/NonExistentNIC", ipv6.ProtocolNumber, tcpip.FullAddress{Addr: v6Addr2, NIC: nonExistentNICID}, &tcpip.ErrBadLocalAddress{}, 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+			})
+			defer s.Destroy()
+			for _, nic := range []struct {
+				id     tcpip.NICID
+				v4Addr tcpip.Address
+				v6Addr tcpip.Address
+			}{
+				{nicID1, v4Addr1, v6Addr1},
+				{nicID2, v4Addr2, v6Addr2},
+			} {
+				if err := s.CreateNIC(nic.id, loopback.New()); err != nil {
+					t.Fatalf("CreateNIC(%d, _): %s", nic.id, err)
+				}
+				for _, protocolAddr := range []tcpip.ProtocolAddress{
+					{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: nic.v4Addr.WithPrefix()},
+					{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: nic.v6Addr.WithPrefix()},
+				} {
+					if err := s.AddProtocolAddress(nic.id, protocolAddr, stack.AddressProperties{}); err != nil {
+						t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nic.id, protocolAddr, err)
+					}
+				}
+			}
+			ep, err := s.NewEndpoint(tcp.ProtocolNumber, test.netProto, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint(tcp.ProtocolNumber, %d, _): %s", test.netProto, err)
+			}
+			defer ep.Close()
+
+			if err := ep.Bind(test.addr); !cmp.Equal(test.wantErr, err) {
+				t.Fatalf("Bind(%+v) = %s, want = %s", test.addr, err, test.wantErr)
+			}
+			if test.wantErr != nil {
+				return
+			}
+			got, err := ep.GetLocalAddress()
+			if err != nil {
+				t.Fatalf("GetLocalAddress(): %s", err)
+			}
+			if got.NIC != test.wantNIC {
+				t.Errorf("got GetLocalAddress().NIC = %d, want = %d", got.NIC, test.wantNIC)
+			}
+		})
+	}
+}
+
 func makeStack() (*stack.Stack, tcpip.Error) {
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
