@@ -362,9 +362,11 @@ func (d *Device) readFrame(count int64) (outboundFrame, error) {
 	if !noPacketInfo {
 		view := buffer.NewViewSize(PacketInfoHeaderSize)
 		hdr := PacketInfoHeader(view.AsSlice())
-		hdr.Encode(&PacketInfoFields{
-			Protocol: protocol,
-		})
+		info := PacketInfoFields{Protocol: protocol}
+		if count < PacketInfoHeaderSize+size {
+			info.Flags = tunPktStrip
+		}
+		hdr.Encode(&info)
 		data.Prepend(view)
 	}
 

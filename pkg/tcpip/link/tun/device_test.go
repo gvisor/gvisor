@@ -16,6 +16,7 @@ package tun
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"testing"
 
@@ -179,6 +180,51 @@ func TestTransmitStatsOnShortReadsAndFullQueue(t *testing.T) {
 	}
 	if got := s.NICInfo()[1]; got.TxPackets != 1 || got.TxBytes != size || got.TxDropped != 1 {
 		t.Errorf("TX after truncated read = %d packets/%d bytes/%d drops, want 1/%d/1", got.TxPackets, got.TxBytes, got.TxDropped, size)
+	}
+}
+
+func TestReadPacketInfoTruncation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flags     Flags
+		frameSize int64
+	}{
+		{"tun", Flags{TUN: true}, 64},
+		{"tap", Flags{TAP: true}, 64 + header.EthernetMinimumSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := stack.New(stack.Options{})
+			defer s.Destroy()
+			var d Device
+			if err := d.SetIff(ctx, s, tc.name, tc.flags); err != nil {
+				t.Fatalf("SetIff: %v", err)
+			}
+			defer d.Release(ctx)
+			full := PacketInfoHeaderSize + tc.frameSize
+			for _, read := range []struct {
+				count int64
+				flags uint16
+			}{{PacketInfoHeaderSize, 1}, {full - 1, 1}, {full, 0}} {
+				if err := s.WritePacketToRemote(1, "\x02\x00\x00\x00\x00\x01", header.IPv4ProtocolNumber, buffer.MakeWithData(make([]byte, 64))); err != nil {
+					t.Fatalf("WritePacketToRemote: %v", err)
+				}
+				var dst bytes.Buffer
+				if n, err := d.ReadToWriter(&dst, read.count); n != read.count || err != nil {
+					t.Fatalf("ReadToWriter(%d) = (%d, %v)", read.count, n, err)
+				}
+				pi := dst.Bytes()[:PacketInfoHeaderSize]
+				if got := binary.NativeEndian.Uint16(pi); got != read.flags {
+					t.Errorf("read %d/%d bytes: tun_pi.flags = %#x, want %#x", read.count, full, got, read.flags)
+				}
+				if got := binary.BigEndian.Uint16(pi[2:]); got != uint16(header.IPv4ProtocolNumber) {
+					t.Errorf("tun_pi.proto = %#x, want IPv4", got)
+				}
+			}
+			if got := s.NICInfo()[1]; got.TxPackets != 3 || got.TxBytes != 3*uint64(tc.frameSize) {
+				t.Errorf("TX = %d packets/%d bytes, want 3/%d", got.TxPackets, got.TxBytes, 3*tc.frameSize)
+			}
+		})
 	}
 }
 
