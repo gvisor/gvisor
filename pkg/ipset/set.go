@@ -368,10 +368,18 @@ func (s *Set) outputExtensions(e *Element, d *extensionData, now time.Duration) 
 		e.Comment = d.comment
 	}
 	if s.withSkbinfo {
-		e.Has |= HasSkbMark | HasSkbPrio | HasSkbQueue
-		e.SkbMark = uint64(d.skbinfo.Mark)<<32 | uint64(d.skbinfo.MarkMask)
-		e.SkbPrio = d.skbinfo.Prio
-		e.SkbQueue = d.skbinfo.Queue
+		if d.skbinfo.Mark != 0 || d.skbinfo.MarkMask != 0 {
+			e.Has |= HasSkbMark
+			e.SkbMark = uint64(d.skbinfo.Mark)<<32 | uint64(d.skbinfo.MarkMask)
+		}
+		if d.skbinfo.Prio != 0 {
+			e.Has |= HasSkbPrio
+			e.SkbPrio = d.skbinfo.Prio
+		}
+		if d.skbinfo.Queue != 0 {
+			e.Has |= HasSkbQueue
+			e.SkbQueue = d.skbinfo.Queue
+		}
 	}
 }
 
