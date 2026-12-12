@@ -146,7 +146,18 @@ func (fs *filesystem) Release(ctx context.Context) {
 
 // MountOptions implements vfs.FilesystemImpl.MountOptions.
 func (fs *filesystem) MountOptions() string {
-	return ""
+	root := fs.RootDentry().Inode()
+	var opts []string
+	if uid := root.UID(); uid != auth.RootKUID {
+		opts = append(opts, "uid="+strconv.FormatUint(uint64(uid), 10))
+	}
+	if gid := root.GID(); gid != auth.RootKGID {
+		opts = append(opts, "gid="+strconv.FormatUint(uint64(gid), 10))
+	}
+	if mode := root.Mode() & sIALLUGO &^ linux.S_ISVTX; mode != 0777 {
+		opts = append(opts, "mode="+strconv.FormatUint(uint64(mode), 8))
+	}
+	return strings.Join(opts, ",")
 }
 
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.

@@ -27,11 +27,13 @@
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <utility>
@@ -1635,9 +1637,37 @@ TEST_F(BpfFsTest, MountOptionsAndSysFsMountpoint) {
   ASSERT_THAT(statfs(dir.path().c_str(), &stfs), SyscallSucceeds());
   EXPECT_EQ(stfs.f_type, BPF_FS_MAGIC);
 
+  const auto entries = ASSERT_NO_ERRNO_AND_VALUE(ProcSelfMountInfoEntries());
+  const auto entry = std::find_if(entries.begin(), entries.end(),
+                                  [&dir](const ProcMountInfoEntry& e) {
+                                    return e.mount_point == dir.path();
+                                  });
+  ASSERT_NE(entry, entries.end());
+  EXPECT_THAT(entry->super_opts,
+              ::testing::HasSubstr("uid=100,gid=200,mode=750"));
+
   if (IsRunningOnGvisor()) {
     const struct stat sys_bpf = ASSERT_NO_ERRNO_AND_VALUE(Stat("/sys/fs/bpf"));
     EXPECT_TRUE(S_ISDIR(sys_bpf.st_mode));
+  }
+}
+
+TEST_F(BpfFsTest, MountInfoReflectsCurrentRootMode) {
+  for (mode_t mode : {0755, 01777}) {
+    ASSERT_THAT(chmod(mountpoint_.path().c_str(), mode), SyscallSucceeds());
+    const auto entries = ASSERT_NO_ERRNO_AND_VALUE(ProcSelfMountInfoEntries());
+    const auto entry = std::find_if(entries.begin(), entries.end(),
+                                    [this](const ProcMountInfoEntry& e) {
+                                      return e.mount_point == mountpoint_.path();
+                                    });
+    ASSERT_NE(entry, entries.end());
+    const auto opts = ParseMountOptions(entry->super_opts);
+    if (mode == 0755) {
+      ASSERT_TRUE(opts.contains("mode"));
+      EXPECT_EQ(opts.at("mode"), "755");
+    } else {
+      EXPECT_FALSE(opts.contains("mode"));
+    }
   }
 }
 
