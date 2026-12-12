@@ -107,11 +107,12 @@ func (r *reclaimRequest) reclaim(ctx context.Context, charged map[uint32]pgalloc
 				continue
 			}
 			n, err := mgr.SwapOut(owner.id, min(r.target, s.Anonymous))
-			if err != nil && err != linuxerr.EAGAIN {
+			switch err {
+			case linuxerr.EDQUOT, linuxerr.ENOSPC:
 				owner.recordSwapFailure(ctx, err)
-				if err != linuxerr.EDQUOT && err != linuxerr.ENOSPC && err != linuxerr.E2BIG {
-					log.Debugf("cgroup2: swapping anonymous pages: %v", err)
-				}
+			case nil, linuxerr.EAGAIN, linuxerr.E2BIG:
+			default:
+				log.Debugf("cgroup2: swapping anonymous pages: %v", err)
 			}
 			if n != 0 {
 				progress[owner.id] = true

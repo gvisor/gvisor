@@ -17,6 +17,7 @@ package cgroup2fs
 import (
 	"bytes"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"strconv"
 	"strings"
@@ -165,6 +166,35 @@ func chargedTask(t *testing.T, ctx context.Context, id uint32, data []byte) (*ke
 	task.WithMuLocked(func(t *kernel.Task) { t.TaskImage().MemoryManager = mgr })
 	task.SetMemCgID(id)
 	return task, mgr
+}
+
+func TestIncompressibleReclaimIsNotSwapExhaustion(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
+	m := &memory{parent: &memory{}, id: 7}
+	page := uint64(hostarch.PageSize)
+	m.swap.maxBytes.Store(int64(page))
+	mf.SetSwapAccount(m.id, m)
+	data := make([]byte, page)
+	if _, err := rand.NewChaCha8([32]byte{}).Read(data); err != nil {
+		t.Fatal(err)
+	}
+	task, mgr := chargedTask(t, ctx, m.id, data)
+	charged := map[uint32]pgalloc.CgroupMemoryStats{m.id: {}}
+	if _, err := mf.CgroupUsage(charged); err != nil {
+		t.Fatal(err)
+	}
+	req := reclaimRequest{target: page, owners: []*memory{m}, tasks: []*kernel.Task{task}}
+	req.reclaim(ctx, charged, make(map[uint32]bool))
+	if m.swap.fail.Load() != 0 || m.swap.current.Load() != 0 || mgr.ResidentSetSize() != page {
+		t.Fatalf("codec refusal: failures %d, swap %d, RSS %d", m.swap.fail.Load(), m.swap.current.Load(), mgr.ResidentSetSize())
+	}
+	m.swap.maxBytes.Store(0)
+	req.reclaim(ctx, charged, make(map[uint32]bool))
+	if m.swap.fail.Load() != 1 || m.swap.max.Load() != 1 {
+		t.Fatalf("quota refusal: failures %d, max %d, want 1 each", m.swap.fail.Load(), m.swap.max.Load())
+	}
 }
 
 func TestOOMVictimIncludesSwappedPages(t *testing.T) {

@@ -91,11 +91,11 @@ type swapPage struct {
 }
 
 func (s *swapStore) reserve(data []byte) (*swapPage, error) {
-	if s.pages >= maxSwapPages || len(data) > maxSwapBytes-s.bytes {
-		return nil, linuxerr.ENOSPC
-	}
 	if len(data) == 0 || len(data) > int(hostarch.PageSize)*3/4 {
 		return nil, linuxerr.E2BIG
+	}
+	if s.pages >= maxSwapPages || len(data) > maxSwapBytes-s.bytes {
+		return nil, linuxerr.ENOSPC
 	}
 	s.bytes += len(data)
 	s.pages++
