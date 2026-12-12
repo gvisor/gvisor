@@ -16,9 +16,12 @@ package tun
 
 import (
 	"bytes"
+	"io"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -74,6 +77,84 @@ func TestWriteSplitHeaders(t *testing.T) {
 	}))
 	if n, err := d.Write(data); err != nil || n != length || !delivered {
 		t.Fatalf("Write = (%d, %v), delivered = %t; want (%d, nil), delivered", n, err, delivered, length)
+	}
+}
+
+func TestTransmitStatsOnRead(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flags     Flags
+		frameSize int
+		infoSize  int
+	}{
+		{"tun", Flags{TUN: true, NoPacketInfo: true}, 64, 0},
+		{"tap", Flags{TAP: true}, 64 + header.EthernetMinimumSize, PacketInfoHeaderSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := stack.New(stack.Options{})
+			defer s.Destroy()
+			var d Device
+			if err := d.SetIff(ctx, s, tc.name, tc.flags); err != nil {
+				t.Fatalf("SetIff: %v", err)
+			}
+			defer d.Release(ctx)
+			for range 2 {
+				if err := s.WritePacketToRemote(1, "\x02\x00\x00\x00\x00\x01", header.IPv4ProtocolNumber, buffer.MakeWithData(make([]byte, 64))); err != nil {
+					t.Fatalf("WritePacketToRemote: %v", err)
+				}
+			}
+			if got := s.NICInfo()[1]; got.TxPackets != 0 || got.TxBytes != 0 || got.TxDropped != 0 {
+				t.Errorf("queued TX = %d packets/%d bytes/%d drops, want zero", got.TxPackets, got.TxBytes, got.TxDropped)
+			}
+			data, err := d.Read()
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			defer data.Release()
+			if got, want := data.Size(), int64(tc.frameSize+tc.infoSize); got != want {
+				t.Errorf("read %d bytes, want %d", got, want)
+			}
+			if got := s.NICInfo()[1]; got.TxPackets != 1 || got.TxBytes != uint64(tc.frameSize) || got.TxDropped != 0 {
+				t.Errorf("TX after read = %d packets/%d bytes/%d drops, want 1/%d/0", got.TxPackets, got.TxBytes, got.TxDropped, tc.frameSize)
+			}
+		})
+	}
+}
+
+func TestTransmitStatsOnShortReadsAndFullQueue(t *testing.T) {
+	ctx := context.Background()
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	var d Device
+	if err := d.SetIff(ctx, s, "tun0", Flags{TUN: true}); err != nil {
+		t.Fatalf("SetIff: %v", err)
+	}
+	defer d.Release(ctx)
+	const size = 64
+	for range defaultDevOutQueueLen + 1 {
+		if err := s.WriteRawPacket(1, header.IPv4ProtocolNumber, buffer.MakeWithData(make([]byte, size))); err != nil {
+			t.Fatalf("WriteRawPacket: %v", err)
+		}
+	}
+	if got := s.NICInfo()[1]; got.TxPackets != 0 || got.TxBytes != 0 || got.TxDropped != 1 {
+		t.Fatalf("full queue TX = %d packets/%d bytes/%d drops, want 0/0/1", got.TxPackets, got.TxBytes, got.TxDropped)
+	}
+	if n, err := d.ReadToWriter(io.Discard, 0); n != 0 || err != nil {
+		t.Fatalf("zero-length read = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := d.ReadToWriter(io.Discard, PacketInfoHeaderSize-1); n != 0 || err != linuxerr.EINVAL {
+		t.Fatalf("short packet info read = (%d, %v), want (0, EINVAL)", n, err)
+	}
+	if got := s.NICInfo()[1]; got.TxPackets != 0 || got.TxBytes != 0 {
+		t.Errorf("TX before a valid read = %d packets/%d bytes, want zero", got.TxPackets, got.TxBytes)
+	}
+	const limit = PacketInfoHeaderSize + 1
+	if n, err := d.ReadToWriter(io.Discard, limit); n != limit || err != nil {
+		t.Fatalf("truncated read = (%d, %v), want (%d, nil)", n, err, limit)
+	}
+	if got := s.NICInfo()[1]; got.TxPackets != 1 || got.TxBytes != size || got.TxDropped != 1 {
+		t.Errorf("TX after truncated read = %d packets/%d bytes/%d drops, want 1/%d/1", got.TxPackets, got.TxBytes, got.TxDropped, size)
 	}
 }
 
