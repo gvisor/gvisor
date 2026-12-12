@@ -343,6 +343,32 @@ TEST(SpliceTest, ToPipeEOFWithOccupiedRingFailsNonBlocking) {
               SyscallFailsWithErrno(EAGAIN));
 }
 
+TEST(SpliceTest, PipeGrowthDoesNotSignalAsyncIO) {
+  sigset_t mask;
+  ASSERT_THAT(sigemptyset(&mask), SyscallSucceeds());
+  ASSERT_THAT(sigaddset(&mask, SIGIO), SyscallSucceeds());
+  const auto restore =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor writer(fds[1]);
+  const FileDescriptor reader(fds[0]);
+  ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
+  struct f_owner_ex owner = {F_OWNER_TID, gettid()};
+  ASSERT_THAT(fcntl(reader.get(), F_SETOWN_EX, &owner), SyscallSucceeds());
+  ASSERT_THAT(fcntl(reader.get(), F_SETFL, O_ASYNC), SyscallSucceeds());
+
+  const struct timespec zero = {};
+  ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, 2 * kPageSize),
+              SyscallSucceedsWithValue(2 * kPageSize));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(write(writer.get(), "x", 1), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGIO));
+}
+
 TEST(SpliceTest, SendfileReturnsAfterFillingOnePipeSlot) {
   const FileDescriptor in(memfd_create("sendfile", 0));
   ASSERT_THAT(in.get(), SyscallSucceeds());

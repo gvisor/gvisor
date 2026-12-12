@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -561,7 +562,10 @@ func (p *Pipe) SetFifoSize(size int64) (int64, error) {
 	p.max = size
 	p.mu.Unlock()
 	if grew {
-		p.queue.Notify(waiter.WritableEvents)
+		p.queue.NotifyIf(waiter.WritableEvents, func(l waiter.EventListener) bool {
+			_, async := l.(vfs.FileAsync)
+			return !async
+		})
 	}
 	return size, nil
 }

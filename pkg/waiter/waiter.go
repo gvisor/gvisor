@@ -273,6 +273,20 @@ func (q *Queue) Notify(mask EventMask) {
 	q.mu.RUnlock()
 }
 
+// NotifyIf notifies matching listeners accepted by include. Both include and
+// the notification run with the queue read-locked.
+//
+// +checklocksexclude:q.mu
+func (q *Queue) NotifyIf(mask EventMask, include func(EventListener) bool) {
+	q.mu.RLock()
+	for e := q.list.Front(); e != nil; e = e.Next() {
+		if m := mask & e.mask; m != 0 && include(e.eventListener) {
+			e.eventListener.NotifyEvent(m)
+		}
+	}
+	q.mu.RUnlock()
+}
+
 // Events returns the set of events being waited on. It is the union of the
 // masks of all registered entries.
 //
