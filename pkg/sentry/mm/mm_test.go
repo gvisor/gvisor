@@ -145,7 +145,7 @@ func TestDataASUpdates(t *testing.T) {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
 	}
 
-	mm.MProtect(addr+pageSizeAddr, pageSize, hostarch.Read, false)
+	mm.MProtect(ctx, addr+pageSizeAddr, pageSize, hostarch.Read, false)
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
@@ -286,7 +286,7 @@ func TestIOAfterMProtect(t *testing.T) {
 		t.Errorf("CopyOut got %d want 1", n)
 	}
 
-	err = mm.MProtect(addr, pageSize, hostarch.Read, false)
+	err = mm.MProtect(ctx, addr, pageSize, hostarch.Read, false)
 	if err != nil {
 		t.Errorf("MProtect got err %v want nil", err)
 	}
@@ -697,7 +697,7 @@ func TestForkSkipsDontForkMappings(t *testing.T) {
 		t.Fatalf("CopyOut got err %v want nil", err)
 	}
 	dontForkAddr := addr + pageSizeAddr
-	if err := mm.SetDontFork(dontForkAddr, pageSize, true); err != nil {
+	if err := mm.SetDontFork(ctx, dontForkAddr, pageSize, true); err != nil {
 		t.Fatalf("SetDontFork got err %v want nil", err)
 	}
 
@@ -1076,10 +1076,10 @@ func TestSealedMapping(t *testing.T) {
 
 	wantError(t, linuxerr.EPERM, "MUnmap(sealed)", mm.MUnmap(ctx, sealedAddr, pageSize))
 	wantError(t, linuxerr.EPERM, "MUnmap(all)", mm.MUnmap(ctx, base, all))
-	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(sealedAddr, pageSize, hostarch.ReadWrite, false))
-	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(base, all, hostarch.Read, false))
+	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(ctx, sealedAddr, pageSize, hostarch.ReadWrite, false))
+	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(ctx, base, all, hostarch.Read, false))
 	wantError(t, linuxerr.EPERM, "Decommit(sealed)", mm.Decommit(sealedAddr, pageSize))
-	wantError(t, linuxerr.EPERM, "SetDontFork(all)", mm.SetDontFork(base, all, true))
+	wantError(t, linuxerr.EPERM, "SetDontFork(all)", mm.SetDontFork(ctx, base, all, true))
 	_, err = mm.MRemap(ctx, sealedAddr, pageSize, 2*pageSize, MRemapOpts{Move: MRemapMayMove})
 	wantError(t, linuxerr.EPERM, "MRemap(grow sealed)", err)
 	_, err = mm.MRemap(ctx, sealedAddr, 0, pageSize, MRemapOpts{Move: MRemapMayMove})
@@ -1113,7 +1113,7 @@ func TestSealedMapping(t *testing.T) {
 
 	// madvise operations are refused on sealed vmas, even ones that
 	// would be no-ops.
-	wantError(t, linuxerr.EPERM, "SetDontFork(sealed, false)", mm.SetDontFork(sealedAddr, pageSize, false))
+	wantError(t, linuxerr.EPERM, "SetDontFork(sealed, false)", mm.SetDontFork(ctx, sealedAddr, pageSize, false))
 	wantError(t, linuxerr.EPERM, "SetVMAAnonName(sealed)", mm.SetVMAAnonName(sealedAddr, pageSize, "x", false))
 
 	// Operations that don't touch the sealed vma still work.

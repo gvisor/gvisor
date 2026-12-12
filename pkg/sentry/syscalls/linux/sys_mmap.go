@@ -199,7 +199,7 @@ func Mremap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 func Mprotect(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	length := args[1].Uint64()
 	prot := args[2].Int()
-	err := t.MemoryManager().MProtect(args[0].Pointer(), length, hostarch.AccessType{
+	err := t.MemoryManager().MProtect(t, args[0].Pointer(), length, hostarch.AccessType{
 		Read:    linux.PROT_READ&prot != 0,
 		Write:   linux.PROT_WRITE&prot != 0,
 		Execute: linux.PROT_EXEC&prot != 0,
@@ -217,13 +217,13 @@ func Madvise(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	case linux.MADV_DONTNEED:
 		return 0, nil, t.MemoryManager().Decommit(addr, length)
 	case linux.MADV_DOFORK:
-		return 0, nil, t.MemoryManager().SetDontFork(addr, length, false)
+		return 0, nil, t.MemoryManager().SetDontFork(t, addr, length, false)
 	case linux.MADV_DONTFORK:
-		return 0, nil, t.MemoryManager().SetDontFork(addr, length, true)
+		return 0, nil, t.MemoryManager().SetDontFork(t, addr, length, true)
 	case linux.MADV_DONTDUMP:
-		return 0, nil, t.MemoryManager().SetDontDump(addr, length, true)
+		return 0, nil, t.MemoryManager().SetDontDump(t, addr, length, true)
 	case linux.MADV_DODUMP:
-		return 0, nil, t.MemoryManager().SetDontDump(addr, length, false)
+		return 0, nil, t.MemoryManager().SetDontDump(t, addr, length, false)
 	case linux.MADV_HUGEPAGE, linux.MADV_NOHUGEPAGE:
 		fallthrough
 	case linux.MADV_MERGEABLE, linux.MADV_UNMERGEABLE:

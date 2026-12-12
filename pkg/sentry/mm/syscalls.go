@@ -517,7 +517,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		if err == nil {
 			if dontfork || dontdump {
 				// Insert may have merged this range into the next vma.
-				vseg = mm.vmas.Isolate(vseg, ar)
+				vseg = mm.vmas.isolate(ctx, vseg, ar)
 				grown := vseg.ValuePtr()
 				grown.dontfork = dontfork
 				grown.dontdump = dontdump
@@ -663,7 +663,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	// 2. We can't call vma.mappable.RemoveMapping, because pmas are still at
 	// oldAR, so calling RemoveMapping could cause us to miss an invalidation
 	// overlapping oldAR.
-	vseg = mm.vmas.Isolate(vseg, oldAR)
+	vseg = mm.vmas.isolate(ctx, vseg, oldAR)
 	vma := vseg.ValuePtr().copy()
 	mm.vmas.Remove(vseg)
 	vseg = mm.vmas.insertNew(mm.vmas.FindGap(newAR.Start), newAR, vma)
@@ -699,7 +699,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
+func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	if addr.RoundDown() != addr {
 		return linuxerr.EINVAL
@@ -763,7 +763,7 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 			return linuxerr.EACCES
 		}
 		if vseg.ValuePtr().realPerms != realPerms {
-			vseg = mm.vmas.Isolate(vseg, ar)
+			vseg = mm.vmas.isolate(ctx, vseg, ar)
 		}
 
 		// Update vma permissions.
@@ -960,7 +960,7 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 			break
 		}
 		if vseg.ValuePtr().mlockMode != mode {
-			vseg = mm.vmas.Isolate(vseg, ar)
+			vseg = mm.vmas.isolate(ctx, vseg, ar)
 		}
 		vma := vseg.ValuePtr()
 		prevMode := vma.mlockMode
@@ -1130,7 +1130,7 @@ func (mm *MemoryManager) NumaPolicy(addr hostarch.Addr) (linux.NumaPolicy, uint6
 // SetNumaPolicy implements the semantics of Linux's mbind().
 //
 // +checklocksexclude:mm.mappingMu
-func (mm *MemoryManager) SetNumaPolicy(addr hostarch.Addr, length uint64, policy linux.NumaPolicy, nodemask uint64) error {
+func (mm *MemoryManager) SetNumaPolicy(ctx context.Context, addr hostarch.Addr, length uint64, policy linux.NumaPolicy, nodemask uint64) error {
 	if !addr.IsPageAligned() {
 		return linuxerr.EINVAL
 	}
@@ -1159,7 +1159,7 @@ func (mm *MemoryManager) SetNumaPolicy(addr hostarch.Addr, length uint64, policy
 			return linuxerr.EFAULT
 		}
 		if v := vseg.ValuePtr(); v.numaPolicy != policy || v.numaNodemask != nodemask {
-			vseg = mm.vmas.Isolate(vseg, ar)
+			vseg = mm.vmas.isolate(ctx, vseg, ar)
 			vma := vseg.ValuePtr()
 			vma.numaPolicy = policy
 			vma.numaNodemask = nodemask
@@ -1411,11 +1411,11 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 // Preconditions: addr and length are page-aligned.
 //
 // +checklocksexclude:mm.mappingMu
-func (mm *MemoryManager) SetDontFork(addr hostarch.Addr, length uint64, dontfork bool) error {
+func (mm *MemoryManager) SetDontFork(ctx context.Context, addr hostarch.Addr, length uint64, dontfork bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	return mm.madviseMutateVMAs(addr, length, func(vmas *vmaSet, vseg vmaIterator, ar hostarch.AddrRange) (vmaIterator, error) {
 		if vseg.ValuePtr().dontfork != dontfork {
-			vseg = vmas.Isolate(vseg, ar)
+			vseg = vmas.isolate(ctx, vseg, ar)
 			vseg.ValuePtr().dontfork = dontfork
 		}
 		return vseg, nil
@@ -1428,11 +1428,11 @@ func (mm *MemoryManager) SetDontFork(addr hostarch.Addr, length uint64, dontfork
 // TODO(b/72045799): Core dumps are not implemented; this only affects smaps.
 //
 // +checklocksexclude:mm.mappingMu
-func (mm *MemoryManager) SetDontDump(addr hostarch.Addr, length uint64, dontdump bool) error {
+func (mm *MemoryManager) SetDontDump(ctx context.Context, addr hostarch.Addr, length uint64, dontdump bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	return mm.madviseMutateVMAs(addr, length, func(vmas *vmaSet, vseg vmaIterator, ar hostarch.AddrRange) (vmaIterator, error) {
 		if vseg.ValuePtr().dontdump != dontdump {
-			vseg = vmas.Isolate(vseg, ar)
+			vseg = vmas.isolate(ctx, vseg, ar)
 			vseg.ValuePtr().dontdump = dontdump
 		}
 		return vseg, nil
