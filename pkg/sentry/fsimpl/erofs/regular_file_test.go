@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/erofs"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -32,7 +33,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -208,6 +211,53 @@ func TestMMapInlineTail(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestImageMappingsKeepFirstChargeAcrossRestore(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	page := uint64(hostarch.PageSize)
+	file := erofs.InodeCompact{Format: erofs.InodeDataLayoutFlatPlain << erofs.InodeDataLayoutBit, Size: uint32(2 * page), RawBlockAddr: 4}
+	fd := openTestFile(t, newTestImage(0, file))
+	const first, second = uint32(91), uint32(92)
+	ctx := context.WithValue(context.Background(), pgalloc.CtxMemoryCgroupID, first)
+	other := context.WithValue(context.Background(), pgalloc.CtxMemoryCgroupID, second)
+	required := memmap.MappableRange{End: page}
+	ts, err := fd.inode().Translate(ctx, required, memmap.MappableRange{End: 2 * page}, hostarch.Read)
+	if err != nil || len(ts) != 1 || ts[0].Source != required {
+		t.Fatalf("Translate = %v, %v; want only %v", ts, err, required)
+	}
+	image := ts[0].File.(*imageMemmapFile)
+	fr := ts[0].FileRange()
+	image.IncRef(ctx, fr)
+	image.IncRef(other, fr)
+	check := func(want uint64) {
+		t.Helper()
+		a, _ := usage.MemoryAccounting.CopyPerCg(first)
+		b, _ := usage.MemoryAccounting.CopyPerCg(second)
+		if a.Mapped != want || b.Mapped != 0 {
+			t.Errorf("image charges = %d, %d; want %d, 0", a.Mapped, b.Mapped, want)
+		}
+	}
+	check(page)
+	var buf bytes.Buffer
+	if _, err := state.Save(ctx, &buf, image); err != nil {
+		t.Fatal(err)
+	}
+	image.DecRef(fr)
+	check(page)
+	image.DecRef(fr)
+	check(0)
+	var restored imageMemmapFile
+	if _, err := state.Load(ctx, &buf, &restored); err != nil {
+		t.Fatal(err)
+	}
+	check(page)
+	restored.DecRef(fr)
+	check(page)
+	restored.DecRef(fr)
+	check(0)
 }
 
 func TestTranslateBeyondEOF(t *testing.T) {

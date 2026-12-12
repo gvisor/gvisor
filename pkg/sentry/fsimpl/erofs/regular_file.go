@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -153,27 +154,6 @@ func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpt
 	return vfs.GenericConfigureMMap(&fd.vfsfd, fd.inode(), opts)
 }
 
-// AddMapping implements memmap.Mappable.AddMapping.
-func (i *inode) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
-	i.mapsMu.Lock()
-	i.mappings.AddMapping(ms, ar, offset, writable)
-	i.mapsMu.Unlock()
-	return nil
-}
-
-// RemoveMapping implements memmap.Mappable.RemoveMapping.
-func (i *inode) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
-	i.mapsMu.Lock()
-	i.mappings.RemoveMapping(ms, ar, offset, writable)
-	i.mapsMu.Unlock()
-}
-
-// CopyMapping implements memmap.Mappable.CopyMapping.
-func (i *inode) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, dstAR hostarch.AddrRange, offset uint64, writable bool) error {
-	i.AddMapping(ctx, ms, dstAR, offset, writable)
-	return nil
-}
-
 // Translate implements memmap.Mappable.Translate.
 func (i *inode) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
 	pgend, _ := hostarch.PageRoundUp(i.Size())
@@ -184,9 +164,6 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 		}
 		beyondEOF = true
 		required.End = pgend
-	}
-	if optional.End > pgend {
-		optional.End = pgend
 	}
 	if at.Write {
 		// This shouldn't be possible due to the check in ConfigureMMap().
@@ -214,8 +191,8 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 			continue
 		}
 		t := memmap.Translation{
-			Source: memmap.MappableRange{Start: max(e.Off, optional.Start), End: min(e.Off+e.Length, optional.End)},
-			File:   &i.fs.mf,
+			Source: memmap.MappableRange{Start: off, End: min(e.Off+e.Length, required.End)},
+			File:   i.fs.mf,
 			Perms:  hostarch.ReadExecute,
 		}
 		start := e.ImageOff
@@ -224,7 +201,7 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 			if err != nil {
 				return ts, &memmap.BusError{Err: err}
 			}
-			t.Source.End = min(e.Off+fr.Length(), optional.End)
+			t.Source.End = min(e.Off+fr.Length(), required.End)
 			t.File = i.fs.memoryFile
 			start = fr.Start
 		}
@@ -251,7 +228,7 @@ func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.Fil
 		return memmap.FileRange{}, err
 	}
 	length, _ := hostarch.PageRoundUp(e.Length)
-	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, Charge: pgalloc.MemoryCgroupChargeFromContext(ctx)})
 	if err != nil {
 		return memmap.FileRange{}, err
 	}
@@ -267,27 +244,16 @@ func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.Fil
 	return fr, nil
 }
 
-// InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
-func (i *inode) InvalidateUnsavable(ctx context.Context) error {
-	i.mapsMu.Lock()
-	i.mappings.InvalidateAll(memmap.InvalidateOpts{})
-	i.mapsMu.Unlock()
-	return nil
-}
-
 // +stateify savable
 type imageMemmapFile struct {
 	memmap.DefaultMemoryType
 	memmap.NoBufferedIOFallback
+	fsutil.MappedFileAccounting
 
 	image *erofs.Image
 }
 
-// IncRef implements memmap.File.IncRef.
-func (mf *imageMemmapFile) IncRef(fr memmap.FileRange, memCgID uint32) {}
-
-// DecRef implements memmap.File.DecRef.
-func (mf *imageMemmapFile) DecRef(fr memmap.FileRange) {}
+func (*imageMemmapFile) StableMapping() bool { return true }
 
 // MapInternal implements memmap.File.MapInternal.
 func (mf *imageMemmapFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {

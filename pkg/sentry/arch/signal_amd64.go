@@ -22,7 +22,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -168,7 +167,7 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 
 	// Set up floating point state on the stack. Compare Linux's
 	// arch/x86/kernel/fpu/signal.c:copy_fpstate_to_sigframe().
-	if _, err := st.IO.CopyOut(context.Background(), fpStart, fpState[:fpu.FP_SW_FRAME_OFFSET], usermem.IOOpts{}); err != nil {
+	if _, err := st.IO.CopyOut(st.Context, fpStart, fpState[:fpu.FP_SW_FRAME_OFFSET], usermem.IOOpts{}); err != nil {
 		return err
 	}
 	fpsw := fpu.FPSoftwareFrame{
@@ -182,7 +181,7 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		return err
 	}
 	if len(fpState) > 512 {
-		if _, err := st.IO.CopyOut(context.Background(), fpStart+512, fpState[512:], usermem.IOOpts{}); err != nil {
+		if _, err := st.IO.CopyOut(st.Context, fpStart+512, fpState[512:], usermem.IOOpts{}); err != nil {
 			return err
 		}
 	}
@@ -296,7 +295,7 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 			fpState = fpState[:fpSize]
 		}
 
-		if _, err := st.IO.CopyIn(context.Background(), hostarch.Addr(uc.MContext.Fpstate), fpState, usermem.IOOpts{}); err != nil {
+		if _, err := st.IO.CopyIn(st.Context, hostarch.Addr(uc.MContext.Fpstate), fpState, usermem.IOOpts{}); err != nil {
 			c.fpState.Reset()
 			return 0, linux.SignalStack{}, err
 		}

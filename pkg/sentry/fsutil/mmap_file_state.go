@@ -14,11 +14,27 @@
 
 package fsutil
 
-import "context"
+import (
+	"context"
+
+	"gvisor.dev/gvisor/pkg/sentry/usage"
+)
 
 // afterLoad is invoked by stateify.
 func (f *MmapCachedFile) afterLoad(context.Context) {
 	f.fd.RacyStore(-1)
+}
+
+func (*MmapCachedFile) StableMapping() bool { return true }
+
+// afterLoad is invoked by stateify.
+func (a *MappedFileAccounting) afterLoad(context.Context) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for seg := a.frames.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		info := seg.ValuePtr()
+		info.owner = usage.MemoryAccounting.IncMapped(seg.Range().Length(), info.owner.ID)
+	}
 }
 
 // afterLoad is invoked by stateify.

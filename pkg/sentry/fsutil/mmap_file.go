@@ -20,6 +20,7 @@ import (
 	"math"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -85,7 +86,7 @@ retry:
 }
 
 // IncRef implements memmap.File.IncRef.
-func (r *MmapFileRefs) IncRef(fr memmap.FileRange, memCgID uint32) {
+func (r *MmapFileRefs) IncRef(_ context.Context, fr memmap.FileRange) {
 	n := int64(fr.Length() >> hostarch.PageShift)
 retry:
 	refs := r.refs.Load()

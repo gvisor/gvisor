@@ -85,7 +85,7 @@ func (rb *ringBuffer) init(ctx context.Context, req *tcpip.TpacketReq) error {
 		panic(fmt.Sprintf("context.Context %T lacks non-nil value for key %T", ctx, pgalloc.CtxMemoryFile))
 	}
 	rb.mf = mf
-	fr, err := rb.mf.Allocate(rb.size, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	fr, err := rb.mf.Allocate(rb.size, pgalloc.AllocOpts{Kind: usage.Anonymous, Charge: pgalloc.MemoryCgroupChargeFromContext(ctx)})
 	if err != nil {
 		return err
 	}

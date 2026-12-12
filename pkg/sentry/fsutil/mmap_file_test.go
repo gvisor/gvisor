@@ -26,6 +26,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -124,7 +125,7 @@ func TestMmapCachedFileFailedWriteUpgradePreservesReadMapping(t *testing.T) {
 	var mf MmapCachedFile
 	mf.SetFD(roFD)
 	fr := memmap.FileRange{Start: 0, End: pageSize}
-	mf.IncRef(fr, 1)
+	mf.IncRef(context.Background(), fr)
 	defer func() {
 		mf.DecRef(fr)
 		mf.MappableRelease()
@@ -187,7 +188,7 @@ func TestMmapCachedFileWriteUpgradeInPlace(t *testing.T) {
 	var mf MmapCachedFile
 	mf.SetFD(rwFD)
 	fr := memmap.FileRange{Start: 0, End: pageSize}
-	mf.IncRef(fr, 1)
+	mf.IncRef(context.Background(), fr)
 	defer mf.MappableRelease()
 
 	roSeq, err := mf.MapInternal(fr, hostarch.Read)
@@ -230,7 +231,7 @@ func TestMmapCachedFileWriteUpgradeAfterDup3RetainsOldMappingUntilDecRef(t *test
 	var mf MmapCachedFile
 	mf.SetFD(roFD)
 	fr := memmap.FileRange{Start: 0, End: pageSize}
-	mf.IncRef(fr, 1)
+	mf.IncRef(context.Background(), fr)
 	defer mf.MappableRelease()
 
 	roSeq, err := mf.MapInternal(fr, hostarch.Read)
@@ -317,7 +318,7 @@ func TestMmapCachedFileRegenerateMappings(t *testing.T) {
 	var allRanges []memmap.FileRange
 	for i := uint64(0); i < numChunks; i++ {
 		fr := memmap.FileRange{Start: i * chunkSize(), End: i*chunkSize() + pageSize}
-		mf.IncRef(fr, 1)
+		mf.IncRef(context.Background(), fr)
 		allRanges = append(allRanges, fr)
 	}
 	defer mf.MappableRelease()
@@ -443,7 +444,7 @@ func TestMmapPreciseFileWriteUpgrade(t *testing.T) {
 	}
 	var roFile MmapPreciseFile
 	roFile.SetFD(roFD)
-	roFile.IncRef(fullRange, 1)
+	roFile.IncRef(context.Background(), fullRange)
 	roSeq, err := roFile.MapInternal(fullRange, hostarch.Read)
 	if err != nil {
 		t.Fatalf("MapInternal(Read) failed: %v", err)
@@ -473,7 +474,7 @@ func TestMmapPreciseFileWriteUpgrade(t *testing.T) {
 	}
 	var rwFile MmapPreciseFile
 	rwFile.SetFD(rwFD)
-	rwFile.IncRef(fullRange, 1)
+	rwFile.IncRef(context.Background(), fullRange)
 	defer rwFile.MappableRelease()
 
 	seq1, err := rwFile.MapInternal(fullRange, hostarch.Read)
@@ -524,7 +525,7 @@ func TestMmapCachedFileConcurrentReadAndUpgrade(t *testing.T) {
 		var mf MmapCachedFile
 		mf.SetFD(roFD)
 		fr := memmap.FileRange{Start: 0, End: pageSize}
-		mf.IncRef(fr, 1)
+		mf.IncRef(context.Background(), fr)
 
 		roSeq, err := mf.MapInternal(fr, hostarch.Read)
 		if err != nil {

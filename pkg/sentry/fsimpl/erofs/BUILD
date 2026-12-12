@@ -90,6 +90,7 @@ go_test(
     embed = [":erofs"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/erofs",
         "//pkg/fspath",
         "//pkg/hostarch",
@@ -98,7 +99,9 @@ go_test(
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
+        "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
+        "//pkg/state",
         "//pkg/usermem",
         "@org_golang_x_sys//unix:go_default_library",
     ],

@@ -112,6 +112,9 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 		}
 		return nil, err
 	}
+	if fd.isRegularFile {
+		fd.mmapFile.ShareAccounting(&d.inode.mmapFile)
+	}
 	fd.mmapFile.SetFD(int(h.fd))
 	d.inode.fs.syncMu.Lock()
 	d.inode.fs.specialFileFDs.PushBack(fd)
@@ -368,6 +371,7 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	mr := memmap.MappableRange{pgstart, pgend}
 	d.inode.mapsMu.Lock()
 	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
+	d.inode.mmapFile.ReleaseRetainedCharges(mr)
 	d.inode.mapsMu.Unlock()
 
 	rw := getHandleReadWriter(ctx, &fd.handle, offset)
@@ -479,20 +483,14 @@ func (fd *specialFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpt
 // AddMapping implements memmap.Mappable.AddMapping.
 func (fd *specialFileFD) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
 	fd.mmapFile.AddMapping(ar, offset)
-	d := fd.dentry()
-	d.inode.mapsMu.Lock()
-	defer d.inode.mapsMu.Unlock()
-	d.inode.mappings.AddMapping(ms, ar, offset, writable)
+	fd.dentry().inode.addMapping(ms, ar, offset, writable)
 	return nil
 }
 
 // RemoveMapping implements memmap.Mappable.RemoveMapping.
 func (fd *specialFileFD) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
 	fd.mmapFile.RemoveMapping(ar, offset)
-	d := fd.dentry()
-	d.inode.mapsMu.Lock()
-	defer d.inode.mapsMu.Unlock()
-	d.inode.mappings.RemoveMapping(ms, ar, offset, writable)
+	fd.dentry().inode.removeMapping(ms, ar, offset, writable)
 }
 
 // CopyMapping implements memmap.Mappable.CopyMapping.
@@ -502,18 +500,7 @@ func (fd *specialFileFD) CopyMapping(ctx context.Context, ms memmap.MappingSpace
 
 // Translate implements memmap.Mappable.Translate.
 func (fd *specialFileFD) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
-	mr := optional
-	if fd.filesystem().opts.limitHostFDTranslation {
-		mr = maxFillRange(required, optional)
-	}
-	return []memmap.Translation{
-		{
-			Source: mr,
-			File:   &fd.mmapFile,
-			Offset: mr.Start,
-			Perms:  hostarch.AnyAccess,
-		},
-	}, nil
+	return fd.mmapFile.TranslateHostFD(required)
 }
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
@@ -521,6 +508,7 @@ func (fd *specialFileFD) InvalidateUnsavable(ctx context.Context) error {
 	d := fd.dentry()
 	d.inode.mapsMu.Lock()
 	defer d.inode.mapsMu.Unlock()
+	d.inode.mmapFile.RetainMappedCharges()
 	d.inode.mappings.InvalidateAll(memmap.InvalidateOpts{})
 	return nil
 }

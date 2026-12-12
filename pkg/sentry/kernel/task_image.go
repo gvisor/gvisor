@@ -118,6 +118,17 @@ func (t *Task) MemoryManager() *mm.MemoryManager {
 	return t.image.MemoryManager
 }
 
+// OOMResidentSize returns the resident memory used to rank this task for OOM.
+// +checklocksexclude:t.mu
+func (t *Task) OOMResidentSize() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if mm := t.MemoryManager(); mm != nil {
+		return mm.ResidentSetSize()
+	}
+	return 0
+}
+
 // SyscallTable returns t's syscall table.
 //
 // Preconditions: The caller must be running on the task goroutine, or t.mu
@@ -132,9 +143,10 @@ func (t *Task) SyscallTable() *SyscallTable {
 // must be locked.
 func (t *Task) Stack() *arch.Stack {
 	return &arch.Stack{
-		Arch:   t.Arch(),
-		IO:     t.MemoryManager(),
-		Bottom: hostarch.Addr(t.Arch().Stack()),
+		Context: t,
+		Arch:    t.Arch(),
+		IO:      t.MemoryManager(),
+		Bottom:  hostarch.Addr(t.Arch().Stack()),
 	}
 }
 

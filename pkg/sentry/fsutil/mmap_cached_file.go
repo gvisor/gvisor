@@ -16,9 +16,11 @@ package fsutil
 
 import (
 	"fmt"
+	"io"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -55,7 +57,7 @@ type MmapCachedFile struct {
 	refs map[uint64]int64
 
 	// +checklocks:refsMu
-	memAcct FrameRefSet
+	memAcct *MappedFileAccounting
 
 	mapsMu mapsMutex `state:"nosave"`
 
@@ -150,12 +152,53 @@ func (f *MmapCachedFile) MappableRelease() {
 	}
 }
 
+func (f *MmapCachedFile) TranslateHostFD(required memmap.MappableRange) ([]memmap.Translation, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstat(f.FD(), &stat); err != nil {
+		return nil, &memmap.BusError{Err: err}
+	}
+	var err error
+	if stat.Mode&unix.S_IFMT == unix.S_IFREG {
+		end, _ := hostarch.PageRoundUp(uint64(stat.Size))
+		if required.Start >= end {
+			return nil, &memmap.BusError{Err: io.EOF}
+		}
+		if required.End > end {
+			required.End = end
+			err = &memmap.BusError{Err: io.EOF}
+		}
+	}
+	return []memmap.Translation{{
+		Source: required,
+		File:   f,
+		Offset: required.Start,
+		Perms:  hostarch.AnyAccess,
+	}}, err
+}
+
+// +checklocks:f.refsMu
+func (f *MmapCachedFile) accountingLocked() *MappedFileAccounting {
+	if f.memAcct == nil {
+		f.memAcct = &MappedFileAccounting{}
+	}
+	return f.memAcct
+}
+
+func (f *MmapCachedFile) ShareAccounting(inode *MmapCachedFile) {
+	inode.refsMu.Lock()
+	acct := inode.accountingLocked()
+	inode.refsMu.Unlock()
+	f.refsMu.Lock()
+	f.memAcct = acct
+	f.refsMu.Unlock()
+}
+
 // IncRef implements memmap.File.IncRef.
-func (f *MmapCachedFile) IncRef(fr memmap.FileRange, memCgID uint32) {
+func (f *MmapCachedFile) IncRef(ctx context.Context, fr memmap.FileRange) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	f.incRefUnaccounted(fr)
-	f.memAcct.IncRefAndAccount(fr, memCgID)
+	f.accountingLocked().IncRef(ctx, fr)
 }
 
 // AddMapping is called by implementations of memmap.Mappable.AddMapping to
@@ -205,7 +248,7 @@ func (f *MmapCachedFile) DecRef(fr memmap.FileRange) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
 	f.decRefUnaccounted(fr)
-	f.memAcct.DecRefAndAccount(fr)
+	f.memAcct.DecRef(fr)
 }
 
 // RemoveMapping is called by implementations of memmap.Mappable.RemoveMapping

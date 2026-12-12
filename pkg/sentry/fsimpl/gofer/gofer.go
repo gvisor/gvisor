@@ -44,6 +44,7 @@ package gofer
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"strconv"
 	"strings"
@@ -346,11 +347,6 @@ type filesystemOptions struct {
 	// own caching of regular file pages. This is primarily useful for testing.
 	forcePageCache bool
 
-	// If limitHostFDTranslation is true, apply maxFillRange() constraints to
-	// host FD mappings returned by dentry.(memmap.Mappable).Translate(). This
-	// makes memory accounting behavior more consistent between cases where
-	// host FDs are / are not available, but may increase the frequency of
-	// sentry-handled page faults on files for which a host FD is available.
 	limitHostFDTranslation bool
 
 	// If overlayfsStaleRead is true, O_RDONLY host FDs provided by the remote
@@ -1003,7 +999,12 @@ type inode struct {
 	mapsMu sync.Mutex `state:"nosave"`
 
 	// If this inode represents a regular file, mappings tracks mappings of
-	// the file into memmap.MappingSpaces. mappings is protected by mapsMu.
+	// the file into memmap.MappingSpaces. Writers of mappings hold both
+	// mapsMu and dataMu; readers may hold either mapsMu or dataMu.
+	// Translate cannot acquire mapsMu because invalidation takes a
+	// mapping space's active locks while holding mapsMu, so acquiring
+	// mapsMu in Translate would risk a lock-order inversion and deadlock.
+	// Translate therefore relies on dataMu instead.
 	mappings memmap.MappingSet
 
 	//	- If this i represents a regular file or directory, readFD (if not
@@ -1043,7 +1044,8 @@ type inode struct {
 
 	// If this inode represents a regular file that is client-cached, dirty
 	// tracks dirty segments in cache. dirty is protected by dataMu.
-	dirty fsutil.DirtySet
+	dirty           fsutil.DirtySet
+	writebackFailed bool
 
 	// If this inode represents a deleted regular file, savedDeletedData is used
 	// to store file data for save/restore.
@@ -1757,6 +1759,7 @@ func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
 				// mm/memory.c:unmap_mapping_range(evencows=1).
 				InvalidatePrivate: true,
 			})
+			i.mmapFile.ReleaseRetainedCharges(memmap.MappableRange{Start: newpgend, End: oldpgend})
 			i.mapsMu.Unlock()
 		}
 		// We are now guaranteed that there are no translations of
@@ -2558,6 +2561,7 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 		// d.inode.handleMu in the lock order.
 		d.inode.mapsMu.Lock()
 		d.inode.mappings.InvalidateAll(memmap.InvalidateOpts{})
+		d.inode.mmapFile.ReleaseRetainedCharges(memmap.MappableRange{End: math.MaxUint64})
 		d.inode.mapsMu.Unlock()
 	}
 	for _, fd := range fdsToClose {
@@ -2602,6 +2606,7 @@ func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dat
 		d.inode.dataMu.Lock()
 		h := d.inode.writeHandle()
 		err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), d.inode.fs.mf, h.writeFromBlocksAt)
+		d.inode.restoreCleanCacheLocked()
 		d.inode.dataMu.Unlock()
 		if err != nil {
 			return err

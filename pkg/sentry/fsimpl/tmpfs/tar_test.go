@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -496,7 +497,7 @@ func readRegularFileBytes(t *testing.T, ctx context.Context, rf *regularFile) []
 	if size == 0 {
 		return out
 	}
-	rw := getRegularFileReadWriter(rf, 0, 0)
+	rw := getRegularFileReadWriter(rf, 0, pgalloc.MemoryCgroupCharge{})
 	defer putRegularFileReadWriter(rw)
 	n, err := usermem.BytesIOSequence(out).CopyOutFrom(ctx, rw)
 	if err != nil && err != io.EOF {
@@ -881,7 +882,7 @@ func TestTarWriteSparseRoundTrip(t *testing.T) {
 			fs := mountFromTarTestOnly(t, ctx, tarWithFile(t, "./f", nil))
 			rf := fs.root.inode.impl.(*directory).childMap["f"].inode.impl.(*regularFile)
 			rf.inode.mu.Lock()
-			rw := getRegularFileReadWriter(rf, 0, 0)
+			rw := getRegularFileReadWriter(rf, 0, pgalloc.MemoryCgroupCharge{})
 			for _, wr := range tc.writes {
 				rw.off = wr.offset
 				payload := bytes.Repeat([]byte{byte(0x11 + wr.offset%200)}, int(wr.length))
@@ -970,7 +971,7 @@ func TestTarWriteSparseMetadataAndHardLinks(t *testing.T) {
 			ino.xattrs.SetRawXattrs(wantXattrs)
 			rf := ino.impl.(*regularFile)
 			rf.inode.mu.Lock()
-			rw := getRegularFileReadWriter(rf, int64(2*pageSize), 0)
+			rw := getRegularFileReadWriter(rf, int64(2*pageSize), pgalloc.MemoryCgroupCharge{})
 			if _, err := usermem.BytesIOSequence([]byte("hello sparse")).CopyInTo(ctx, rw); err != nil {
 				putRegularFileReadWriter(rw)
 				rf.inode.mu.Unlock()
@@ -1137,7 +1138,7 @@ func TestTarWriteSparseAllocation(t *testing.T) {
 	fs := mountFromTarTestOnly(t, ctx, tarWithFile(t, "./sparse", nil))
 	rf := fs.root.inode.impl.(*directory).childMap["sparse"].inode.impl.(*regularFile)
 	rf.inode.mu.Lock()
-	rw := getRegularFileReadWriter(rf, int64(2*pageSize), 0)
+	rw := getRegularFileReadWriter(rf, int64(2*pageSize), pgalloc.MemoryCgroupCharge{})
 	if _, err := usermem.BytesIOSequence(randomBytes(pageSize)).CopyInTo(ctx, rw); err != nil {
 		putRegularFileReadWriter(rw)
 		rf.inode.mu.Unlock()
@@ -1185,7 +1186,7 @@ func TestTarWriteSparseModeOverflowFallback(t *testing.T) {
 	ino.mode.Store(uint32(tarOctalFieldLimit) | 0644)
 	rf := ino.impl.(*regularFile)
 	rf.inode.mu.Lock()
-	rw := getRegularFileReadWriter(rf, int64(2*pageSize), 0)
+	rw := getRegularFileReadWriter(rf, int64(2*pageSize), pgalloc.MemoryCgroupCharge{})
 	if _, err := usermem.BytesIOSequence([]byte("dense fallback")).CopyInTo(ctx, rw); err != nil {
 		putRegularFileReadWriter(rw)
 		rf.inode.mu.Unlock()
@@ -1418,7 +1419,7 @@ func TestTarWriteSparseGNUTarInterop(t *testing.T) {
 	fs := mountFromTarTestOnly(t, ctx, tarWithFile(t, "./sparse.bin", nil))
 	rf := fs.root.inode.impl.(*directory).childMap["sparse.bin"].inode.impl.(*regularFile)
 	rf.inode.mu.Lock()
-	rw := getRegularFileReadWriter(rf, int64(2*pageSize), 0)
+	rw := getRegularFileReadWriter(rf, int64(2*pageSize), pgalloc.MemoryCgroupCharge{})
 	wantChunk := bytes.Repeat([]byte{0x4b}, pageSize)
 	if _, err := usermem.BytesIOSequence(wantChunk).CopyInTo(ctx, rw); err != nil {
 		putRegularFileReadWriter(rw)

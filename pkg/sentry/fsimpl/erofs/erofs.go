@@ -86,7 +86,7 @@ type filesystem struct {
 	image *erofs.Image
 
 	// mf implements memmap.File for this image.
-	mf imageMemmapFile
+	mf *imageMemmapFile
 
 	// memoryFile is the application memory file. memoryFile is immutable.
 	memoryFile *pgalloc.MemoryFile `state:"nosave"`
@@ -187,14 +187,14 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		memoryFile:        memoryFile,
 		devMinor:          devMinor,
 		useReadForIO:      useReadForIO,
-		mf:                imageMemmapFile{image: image},
+		mf:                &imageMemmapFile{image: image},
 		maxCachedDentries: defaultMaxCachedDentries,
 	}
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
 	cu.Add(func() { fs.vfsfs.DecRef(ctx) })
 	imageCu.Release()
 
-	fs.zeroPage, err = fs.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	fs.zeroPage, err = fs.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, Charge: pgalloc.MemoryCgroupChargeFromContext(ctx)})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -336,6 +336,7 @@ func (fs *filesystem) inodeBucket(nid uint64) *inodeBucket {
 type inode struct {
 	erofs.Inode
 	memmap.MappableNoHugepages
+	memmap.MappableNoTrackMappings
 
 	// inodeRefs is the reference count.
 	inodeRefs
@@ -347,20 +348,6 @@ type inode struct {
 	dirMu sync.RWMutex `state:"nosave"`
 	// +checklocks:dirMu
 	dirents []vfs.Dirent `state:"nosave"`
-
-	// TODO: Since EROFS is read-only, files can't be truncated or
-	// hole-punched, so mapsMu and mappings are only used by
-	// inode.InvalidateUnsavable. However, AFAIU inode.Translate will return
-	// the same File and offset after save/restore, so this is unnecessary, and
-	// we can use memmap.MappableNoTrackMappings instead.
-
-	// mapsMu protects mappings.
-	mapsMu sync.Mutex `state:"nosave"`
-
-	// mappings tracks the mappings of the file into memmap.MappingSpaces
-	// if this inode represents a regular file.
-	// +checklocks:mapsMu
-	mappings memmap.MappingSet
 
 	// inlineTailMu protects inlineTail.
 	inlineTailMu sync.Mutex `state:"nosave"`

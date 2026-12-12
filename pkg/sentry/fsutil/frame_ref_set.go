@@ -17,8 +17,11 @@ package fsutil
 import (
 	"math"
 
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // FrameRefSegInfo holds reference count and memory cgroup id of the segment.
@@ -26,10 +29,9 @@ import (
 // +stateify savable
 type FrameRefSegInfo struct {
 	// refs indicates the reference count of the segment.
-	refs uint64
-	// memCgID is the memory cgroup id of the first task which touches the
-	// segment. This will not be changed over the lifetime of the segment.
-	memCgID uint32
+	refs     uint64
+	owner    *usage.MappedCharge
+	retained bool
 }
 
 // FrameRefSetFunctions implements segment.Functions for FrameRefSet.
@@ -47,6 +49,7 @@ func (FrameRefSetFunctions) MaxKey() uint64 {
 
 // ClearValue implements segment.Functions.ClearValue.
 func (FrameRefSetFunctions) ClearValue(val *FrameRefSegInfo) {
+	val.owner = nil
 }
 
 // Merge implements segment.Functions.Merge.
@@ -62,11 +65,23 @@ func (FrameRefSetFunctions) Split(_ memmap.FileRange, val FrameRefSegInfo, _ uin
 	return val, val
 }
 
-// IncRefAndAccount adds a reference on the range fr. All newly inserted segments
-// are accounted as host page cache memory mappings. The new segments will be
-// associated with the memCgID, if the segment already exists then the memCgID
-// will not be changed.
-func (s *FrameRefSet) IncRefAndAccount(fr memmap.FileRange, memCgID uint32) {
+// MappedFileAccounting tracks references and charges shared by mappings of
+// the same file ranges.
+//
+// +stateify savable
+type MappedFileAccounting struct {
+	mu sync.Mutex `state:"nosave"`
+	// +checklocks:mu
+	frames FrameRefSet
+}
+
+// IncRef adds a reference on fr and charges newly referenced ranges as mapped
+// memory to the memory cgroup of ctx.
+func (a *MappedFileAccounting) IncRef(ctx context.Context, fr memmap.FileRange) {
+	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := &a.frames
 	seg, gap := s.Find(fr.Start)
 	for {
 		switch {
@@ -76,8 +91,8 @@ func (s *FrameRefSet) IncRefAndAccount(fr memmap.FileRange, memCgID uint32) {
 			seg, gap = seg.NextNonEmpty()
 		case gap.Ok() && gap.Start() < fr.End:
 			newRange := gap.Range().Intersect(fr)
-			usage.MemoryAccounting.Inc(newRange.Length(), usage.Mapped, memCgID)
-			frInfo := FrameRefSegInfo{refs: 1, memCgID: memCgID}
+			owner := usage.MemoryAccounting.IncMapped(newRange.Length(), charge.ID)
+			frInfo := FrameRefSegInfo{refs: 1, owner: owner}
 			seg, gap = s.InsertWithoutMerging(gap, newRange, frInfo).NextNonEmpty()
 		default:
 			s.MergeOutsideRange(fr)
@@ -86,20 +101,97 @@ func (s *FrameRefSet) IncRefAndAccount(fr memmap.FileRange, memCgID uint32) {
 	}
 }
 
-// DecRefAndAccount removes a reference on the range fr and untracks segments
-// that are removed from memory accounting.
-func (s *FrameRefSet) DecRefAndAccount(fr memmap.FileRange) {
+// DecRef removes a reference on fr and releases the mapped charges of ranges
+// that lose their last reference and are not retained.
+func (a *MappedFileAccounting) DecRef(fr memmap.FileRange) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := &a.frames
 	seg := s.FindSegment(fr.Start)
 
 	for seg.Ok() && seg.Start() < fr.End {
 		seg = s.Isolate(seg, fr)
-		if old := seg.ValuePtr().refs; old == 1 {
-			usage.MemoryAccounting.Dec(seg.Range().Length(), usage.Mapped, seg.ValuePtr().memCgID)
+		info := seg.ValuePtr()
+		info.refs--
+		if info.refs == 0 && !info.retained {
+			usage.MemoryAccounting.DecMapped(seg.Range().Length(), seg.ValuePtr().owner)
 			seg = s.Remove(seg).NextSegment()
 		} else {
-			seg.ValuePtr().refs--
 			seg = seg.NextSegment()
 		}
 	}
 	s.MergeOutsideRange(fr)
+}
+
+// RetainMappedCharges keeps the mapped charges of all tracked ranges after
+// their references drop, so restore can charge them to the same owners.
+func (f *MmapCachedFile) RetainMappedCharges() {
+	f.refsMu.Lock()
+	defer f.refsMu.Unlock()
+	a := f.memAcct
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for seg := a.frames.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		seg.ValuePtr().retained = true
+	}
+}
+
+// ReleaseRetainedCharges stops retaining the charges in mr and releases those
+// of unreferenced ranges.
+func (f *MmapCachedFile) ReleaseRetainedCharges(mr memmap.MappableRange) {
+	f.refsMu.Lock()
+	defer f.refsMu.Unlock()
+	a := f.memAcct
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	fr := memmap.FileRange(mr)
+	s := &a.frames
+	for seg := s.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; {
+		if !seg.ValuePtr().retained {
+			seg = seg.NextSegment()
+			continue
+		}
+		seg = s.Isolate(seg, fr)
+		info := seg.ValuePtr()
+		info.retained = false
+		if info.refs == 0 {
+			usage.MemoryAccounting.DecMapped(seg.Range().Length(), info.owner)
+			seg = s.Remove(seg).NextSegment()
+		} else {
+			seg = seg.NextSegment()
+		}
+	}
+	s.MergeOutsideRange(fr)
+}
+
+// TakeRetainedCharge releases the first retained charge and returns its range
+// and owner, or false if no charges remain. Every remaining range must be
+// retained and unreferenced.
+func (f *MmapCachedFile) TakeRetainedCharge() (memmap.MappableRange, uint32, bool) {
+	f.refsMu.Lock()
+	defer f.refsMu.Unlock()
+	a := f.memAcct
+	if a == nil {
+		return memmap.MappableRange{}, 0, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	seg := a.frames.FirstSegment()
+	if !seg.Ok() {
+		return memmap.MappableRange{}, 0, false
+	}
+	info := seg.Value()
+	if !info.retained || info.refs != 0 {
+		panic("cannot transfer a live host mapping to the page cache")
+	}
+	mr := memmap.MappableRange{Start: seg.Start(), End: seg.End()}
+	a.frames.Remove(seg)
+	usage.MemoryAccounting.DecMapped(mr.Length(), info.owner)
+	return mr, info.owner.ID(), true
 }
