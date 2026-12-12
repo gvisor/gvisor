@@ -27,12 +27,22 @@ import (
 // QEMU user mode's mmap semantics. Filter generators import the platforms but
 // cannot probe native address bounds when alignment is checked first.
 func TestRegistrationWithAlignmentFirstMmap(t *testing.T) {
-	const child = "GVISOR_TEST_ALIGNMENT_FIRST_MMAP"
-	if os.Getenv(child) != "1" {
-		cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^TestRegistrationWithAlignmentFirstMmap$")
-		cmd.Env = append(os.Environ(), child+"=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("platform registration with alignment-first mmap: %v\n%s", err, out)
+	const child = "GVISOR_TEST_MMAP_PROBE"
+	var errno unix.Errno
+	switch os.Getenv(child) {
+	case "EINVAL":
+		errno = unix.EINVAL
+	case "EPERM":
+		errno = unix.EPERM
+	default:
+		for _, name := range []string{"EINVAL", "EPERM"} {
+			t.Run(name, func(t *testing.T) {
+				cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^TestRegistrationWithAlignmentFirstMmap$")
+				cmd.Env = append(os.Environ(), child+"="+name)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("platform registration with mmap returning %s: %v\n%s", name, err, out)
+				}
+			})
 		}
 		return
 	}
@@ -44,7 +54,7 @@ func TestRegistrationWithAlignmentFirstMmap(t *testing.T) {
 			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 				unix.SYS_MMAP: seccomp.PerArg{seccomp.MaskedEqual(1, 1)},
 			}),
-			Action: seccomp.ReturnError.Code(uint16(unix.EINVAL)),
+			Action: seccomp.ReturnError.Code(uint16(errno)),
 		}},
 		Options: seccomp.ProgramOptions{DefaultAction: seccomp.Allow},
 	}
