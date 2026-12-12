@@ -1345,7 +1345,12 @@ func (s *Stack) SetNICName(id tcpip.NICID, name string) tcpip.Error {
 	if !ok {
 		return &tcpip.ErrUnknownNICID{}
 	}
-	nic.setName(name)
+	if nic.Name() != name {
+		s.routeMu.Lock()
+		nic.setName(name)
+		s.fib.routesChanged()
+		s.routeMu.Unlock()
+	}
 	return nil
 }
 

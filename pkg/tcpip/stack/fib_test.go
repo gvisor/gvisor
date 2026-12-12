@@ -610,6 +610,15 @@ func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
 			},
 		},
 		{
+			name: "renamed output device",
+			rule: stack.PolicyRule{Action: stack.RuleActionProhibit, OutputName: "uplink"},
+			change: func(t *testing.T, s *stack.Stack, _ tcpip.Endpoint) {
+				if err := s.SetNICName(fibEth0, "uplink"); err != nil {
+					t.Fatalf("SetNICName: %v", err)
+				}
+			},
+		},
+		{
 			name: "new rule",
 			change: func(t *testing.T, s *stack.Stack, _ tcpip.Endpoint) {
 				if err := s.AddRule(ipv4.ProtocolNumber, stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit}, stack.RuleInsert{}); err != nil {
@@ -659,6 +668,11 @@ func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
 				t.Fatalf("NewEndpoint: %v", err)
 			}
 			defer ep.Close()
+			if tc.rule.OutputName != "" {
+				if err := ep.SocketOptions().SetBindToDevice(int32(fibEth0)); err != nil {
+					t.Fatalf("SetBindToDevice: %v", err)
+				}
+			}
 			if err := ep.Connect(tcpip.FullAddress{Addr: dst, Port: 8080}); err != nil {
 				t.Fatalf("Connect: %v", err)
 			}
