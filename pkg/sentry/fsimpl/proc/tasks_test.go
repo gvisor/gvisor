@@ -1100,6 +1100,53 @@ func openShmLimitOfDestroyedNamespace(t *testing.T, s *testutil.System) (*vfs.Fi
 	return fd, func() bool { return queues.Value() != nil }
 }
 
+func TestShmLimitInodePerNamespace(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ipcNS := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	defer ipcNS.DecRef(s.Ctx)
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ipcNS, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	other := s.WithTemporaryContext(args.NewContext(k))
+	const limit = "/proc/sys/kernel/shmall"
+	ino := func(sys *testutil.System, p string) uint64 {
+		t.Helper()
+		stat, err := sys.VFS.StatAt(sys.Ctx, sys.Creds, sys.PathOpAtRoot(p), &vfs.StatOptions{Mask: linux.STATX_INO})
+		if err != nil {
+			t.Fatalf("StatAt(%s): %v", p, err)
+		}
+		return stat.Ino
+	}
+	rootIno, otherIno := ino(s, limit), ino(other, limit)
+	if rootIno == otherIno {
+		t.Errorf("%s has inode number %d in both IPC namespaces", limit, rootIno)
+	}
+	for _, tc := range []struct {
+		sys  *testutil.System
+		want uint64
+	}{{s, rootIno}, {other, otherIno}} {
+		dirent, ok := tc.sys.ListDirents(tc.sys.PathOpAtRoot("/proc/sys/kernel")).Dirents()["shmall"]
+		if !ok {
+			t.Fatal("getdents of /proc/sys/kernel did not report shmall")
+		}
+		if dirent.Ino != tc.want {
+			t.Errorf("getdents reported inode number %d for shmall, want %d", dirent.Ino, tc.want)
+		}
+	}
+	pinned := s.PathOpAtRoot("/pinned")
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, pinned, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.BindAt(other.Ctx, s.Creds, s.PathOpAtRoot(limit), pinned, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := ino(s, "/pinned"); got != otherIno {
+		t.Errorf("/pinned has inode number %d, want %d of the bound IPC namespace", got, otherIno)
+	}
+}
+
 func TestShmLimitNumericPrefixes(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

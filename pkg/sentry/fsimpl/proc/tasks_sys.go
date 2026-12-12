@@ -380,7 +380,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 }
 
 func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentials, name string) kernfs.Inode {
-	e := &shmLimitEntry{name: name}
+	e := &shmLimitEntry{fs: fs, name: name}
 	e.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
 	return e
 }
@@ -388,7 +388,13 @@ func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentia
 // +stateify savable
 type shmLimitEntry struct {
 	kernfs.DynamicBytesFile
+	fs   *filesystem
 	name string
+
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	files map[*kernel.IPCSysctls]*shmLimitFile
 }
 
 func (e *shmLimitEntry) lookup(ctx context.Context) (kernfs.Inode, error) {
@@ -397,14 +403,40 @@ func (e *shmLimitEntry) lookup(ctx context.Context) (kernfs.Inode, error) {
 		return nil, linuxerr.ENOENT
 	}
 	defer ns.DecRef(ctx)
+	sysctls := ns.Sysctls()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if f, ok := e.files[sysctls]; ok {
+		return f, nil
+	}
+	for s := range e.files {
+		if s.ShmRegistry() == nil {
+			delete(e.files, s)
+		}
+	}
 	userNS := ns.UserNamespace()
 	gid := userNS.MapToKGID(auth.RootGID)
 	if !gid.Ok() {
 		gid = auth.RootKGID
 	}
-	f := &shmLimitFile{name: e.name, sysctls: ns.Sysctls()}
-	f.InitWithIDs(ctx, ipcRootKUID(userNS), gid, e.DevMajor(), e.DevMinor(), e.Ino(), f, 0644)
+	f := &shmLimitFile{name: e.name, sysctls: sysctls}
+	f.InitWithIDs(ctx, ipcRootKUID(userNS), gid, e.DevMajor(), e.DevMinor(), e.fs.NextIno(), f, 0644)
+	if e.files == nil {
+		e.files = make(map[*kernel.IPCSysctls]*shmLimitFile)
+	}
+	e.files[sysctls] = f
 	return f, nil
+}
+
+// Stat implements kernfs.Inode.Stat. It reports the inode of the IPC
+// namespace of ctx, so that getdents(2) and stat(2) agree on its number, as
+// in Linux's fs/proc/proc_sysctl.c:proc_sys_fill_cache().
+func (e *shmLimitEntry) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
+	f, err := e.lookup(ctx)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	return f.Stat(ctx, fs, opts)
 }
 
 // +stateify savable
