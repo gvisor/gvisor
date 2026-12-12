@@ -513,22 +513,32 @@ func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 func TestBoundIPv4OnLinkFallback(t *testing.T) {
 	primary := fibAddr(10, 9, 0, 2)
 	secondary := fibAddr(10, 9, 0, 3)
+	uplink := fibAddr(10, 0, 0, 2)
 	for _, tc := range []struct {
-		name  string
-		proto tcpip.TransportProtocolNumber
-		bind  netip.Addr
-		want  netip.Addr
+		name       string
+		proto      tcpip.TransportProtocolNumber
+		bind       netip.Addr
+		unnumbered bool
+		want       netip.Addr
 	}{
-		{"TCP wildcard", tcp.ProtocolNumber, netip.Addr{}, primary},
-		{"TCP exact", tcp.ProtocolNumber, secondary, secondary},
-		{"UDP wildcard", udp.ProtocolNumber, netip.Addr{}, primary},
-		{"UDP exact", udp.ProtocolNumber, secondary, secondary},
+		{"TCP wildcard", tcp.ProtocolNumber, netip.Addr{}, false, primary},
+		{"TCP exact", tcp.ProtocolNumber, secondary, false, secondary},
+		{"TCP unnumbered", tcp.ProtocolNumber, netip.Addr{}, true, uplink},
+		{"UDP wildcard", udp.ProtocolNumber, netip.Addr{}, false, primary},
+		{"UDP exact", udp.ProtocolNumber, secondary, false, secondary},
+		{"UDP unnumbered", udp.ProtocolNumber, netip.Addr{}, true, uplink},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newFibStack(t, tcp.NewProtocol, udp.NewProtocol)
-			addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(secondary)}
-			if err := s.AddProtocolAddress(fibWG0, addr, stack.AddressProperties{}); err != nil {
-				t.Fatalf("AddProtocolAddress: %v", err)
+			if tc.unnumbered {
+				if err := s.RemoveAddress(fibWG0, primary); err != nil {
+					t.Fatalf("RemoveAddress: %v", err)
+				}
+			} else {
+				addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(secondary)}
+				if err := s.AddProtocolAddress(fibWG0, addr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress: %v", err)
+				}
 			}
 			ep, err := s.NewEndpoint(tc.proto, ipv4.ProtocolNumber, &waiter.Queue{})
 			if err != nil {
@@ -564,6 +574,36 @@ func TestBoundIPv4OnLinkFallback(t *testing.T) {
 				t.Fatalf("packet on wg0 = %s -> %s, want %s -> %s", src, dest, tc.want, dst.Addr)
 			}
 		})
+	}
+}
+
+func TestUnnumberedBoundIPv4KeepsGateway(t *testing.T) {
+	s := newFibStack(t)
+	if err := s.RemoveAddress(fibWG0, fibAddr(10, 9, 0, 2)); err != nil {
+		t.Fatalf("RemoveAddress: %v", err)
+	}
+	for _, addr := range []struct {
+		ip  netip.Addr
+		peb stack.PrimaryEndpointBehavior
+	}{
+		{header.IPv4Loopback, stack.FirstPrimaryEndpoint},
+		{fibAddr(192, 0, 2, 2), stack.CanBePrimaryEndpoint},
+	} {
+		pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(addr.ip)}
+		if err := s.AddProtocolAddress(fibEth0, pa, stack.AddressProperties{PEB: addr.peb}); err != nil {
+			t.Fatalf("AddProtocolAddress(%s): %v", addr.ip, err)
+		}
+	}
+	dst := fibAddr(192, 0, 2, 1)
+	gw := fibAddr(10, 9, 0, 1)
+	s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(dst), Gateway: gw, NIC: fibWG0})
+	r, err := s.FindRouteFlow(stack.RouteFlow{BoundNIC: fibWG0}, 0, netip.Addr{}, dst, ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRouteFlow: %v", err)
+	}
+	defer r.Release()
+	if r.OutgoingNIC() != fibWG0 || r.NextHop() != gw || r.LocalAddress() != fibAddr(10, 0, 0, 2) {
+		t.Fatalf("route = %s via %s on NIC %d, want 10.0.0.2 via %s on NIC %d", r.LocalAddress(), r.NextHop(), r.OutgoingNIC(), gw, fibWG0)
 	}
 }
 

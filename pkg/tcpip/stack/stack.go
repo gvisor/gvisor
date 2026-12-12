@@ -1790,6 +1790,48 @@ func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, 
 	return nil
 }
 
+func globalIPv4Source(n *nic) netip.Addr {
+	ep := n.getNetworkEndpoint(header.IPv4ProtocolNumber)
+	addrs, ok := ep.(AddressableEndpoint)
+	if !ok || !ep.Enabled() {
+		return netip.Addr{}
+	}
+	addr := addrs.MainAddress().Addr()
+	if !addr.IsValid() || addr.IsGlobalUnicast() {
+		return addr
+	}
+	for _, prefix := range addrs.PrimaryAddresses() {
+		if prefix.Addr().IsGlobalUnicast() {
+			return prefix.Addr()
+		}
+	}
+	return netip.Addr{}
+}
+
+// +checklocksread:s.mu
+func (s *Stack) unnumberedIPv4RouteRLocked(outgoingNIC *nic, remoteAddr, gateway netip.Addr, multicastLoop bool, mtu uint32) *Route {
+	var owner *nic
+	var src netip.Addr
+	for id, n := range s.nics {
+		if n == outgoingNIC || (owner != nil && id > owner.id) {
+			continue
+		}
+		if addr := globalIPv4Source(n); addr.IsValid() {
+			owner, src = n, addr
+		}
+	}
+	if owner == nil {
+		return nil
+	}
+	ep := owner.getAddressOrCreateTempInner(header.IPv4ProtocolNumber, src, false, NeverPrimaryEndpoint)
+	if ep == nil {
+		return nil
+	}
+	r := constructAndValidateRoute(header.IPv4ProtocolNumber, ep, owner, outgoingNIC, gateway, src, remoteAddr, s.handleLocal, multicastLoop, mtu)
+	r.localIPv4Output = true
+	return r
+}
+
 // FindRoute creates a route to the given destination address, leaving through
 // the given NIC and local address (if provided).
 //
@@ -1865,6 +1907,7 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 	}
 
 	onlyGlobalAddresses := !header.IsV6LinkLocalUnicastAddress(localAddr) && !isLinkLocal
+	boundIPv4 := netProto == header.IPv4ProtocolNumber && flow.BoundNIC != 0 && flow.InputNIC == 0
 	localIPv4Source := netProto == header.IPv4ProtocolNumber && flow.InputNIC == 0 && needRoute &&
 		localAddr.Is4() && !header.IsV4LoopbackAddress(localAddr) && (id == 0 || flow.BoundNIC != 0)
 
@@ -1896,6 +1939,9 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 				}
 			}
 
+			if boundIPv4 && !lookup.src.IsValid() {
+				return s.unnumberedIPv4RouteRLocked(nic, remoteAddr, gateway, multicastLoop, route.MTU)
+			}
 			if !onlyGlobalAddresses || (!localIPv4Source && !isNICForwarding(nic, netProto)) {
 				continue
 			}
@@ -1944,13 +1990,18 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 		return nil, &tcpip.ErrNetworkUnreachable{}
 	}
 
-	if netProto == header.IPv4ProtocolNumber && flow.BoundNIC != 0 && flow.InputNIC == 0 {
+	if boundIPv4 {
 		nic := s.nics[flow.BoundNIC]
 		if nic == nil || !nic.Enabled() {
 			return nil, &tcpip.ErrNetworkUnreachable{}
 		}
 		if ep := s.getAddressEP(nic, lookup.src, remoteAddr, netip.Addr{}, netProto); ep != nil {
 			return constructAndValidateRoute(netProto, ep, nic, nic, netip.Addr{}, lookup.src, remoteAddr, s.handleLocal, multicastLoop, 0), nil
+		}
+		if !lookup.src.IsValid() {
+			if r := s.unnumberedIPv4RouteRLocked(nic, remoteAddr, netip.Addr{}, multicastLoop, 0); r != nil {
+				return r, nil
+			}
 		}
 		if lookup.src.Is4() && (localIPv4Source || flow.Source.Is4() || isNICForwarding(nic, netProto)) {
 			if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, lookup.src, remoteAddr, netip.Addr{}, netip.Addr{}, netProto, multicastLoop, 0); r != nil {
