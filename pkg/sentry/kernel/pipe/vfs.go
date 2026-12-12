@@ -323,16 +323,21 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
 func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
-	dst := usermem.IOSequence{
-		IO:    fd,
-		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
-	}
-
 	var (
 		n   int64
 		err error
 	)
 	fd.pipe.mu.Lock()
+	// Like Linux's do_splice_read(), don't ask in for more than the pipe has
+	// room for. Leave full pipes and writes of up to atomicIOBytes, which
+	// must be atomic, to writeLocked.
+	if avail := fd.pipe.max - fd.pipe.size; avail > 0 && count > max(avail, atomicIOBytes) {
+		count = avail
+	}
+	dst := usermem.IOSequence{
+		IO:    fd,
+		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
+	}
 	fd.lastAddr = 0
 	if off == -1 {
 		n, err = in.Read(ctx, dst, vfs.ReadOptions{})

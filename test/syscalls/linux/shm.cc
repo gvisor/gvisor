@@ -636,6 +636,25 @@ TEST_F(ShmRmidForcedTest, SpliceFromPipeReclaimsOrphan) {
   EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
 }
 
+TEST_F(ShmRmidForcedTest, SpliceToPipeReadsOnlyPipeSpace) {
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  // A direct read of KMALLOC_MAX_SIZE bytes fails with ENOMEM, but splice
+  // reads no more than the pipe has room for.
+  const int max_order = kPageSize == 65536 ? 13 : kPageSize == 16384 ? 11 : 10;
+  EXPECT_THAT(
+      splice(fd.get(), nullptr, wfd.get(), nullptr, kPageSize << max_order, 0),
+      SyscallSucceedsWithValue(2));
+  char buf[2];
+  ASSERT_THAT(read(rfd.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(sizeof(buf)));
+  EXPECT_EQ(buf[1], '\n');
+}
+
 TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {
   EXPECT_THAT(ListDir("/proc/sys/kernel", /*skipdots=*/true),
               IsPosixErrorOkAndHolds(::testing::Contains("shm_rmid_forced")));
