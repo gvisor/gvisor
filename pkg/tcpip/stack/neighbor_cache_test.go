@@ -98,7 +98,7 @@ func newTestNeighborResolver(nudDisp NUDDispatcher, config NUDConfigurations, cl
 	linkRes.neigh.init(&nic{
 		stack: stack,
 		id:    1,
-		stats: makeNICStats(stack.stats.NICs),
+		stats: makeNICStats(stack.stats.NICs, nil),
 	}, linkRes)
 	return linkRes
 }
