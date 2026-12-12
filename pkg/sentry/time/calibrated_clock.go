@@ -223,11 +223,21 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 	if !ok {
 		return c.params, c.ready
 	}
-	if newest.ref < oldest.ref || newest.before < oldest.after {
+	elapsed := newest.ref - oldest.ref
+	if c.ref.clockID == Realtime {
+		monoElapsed := newest.mono - oldest.mono
+		if elapsed < 0 || monoElapsed < 0 || (elapsed-monoElapsed).Magnitude() > ReferenceNS(time.Millisecond) {
+			c.resetLocked("Realtime clock stepped during calibration.")
+			c.ref.samples = append(c.ref.samples, newest)
+			return Parameters{}, false
+		}
+		elapsed = monoElapsed
+	}
+	if elapsed < 0 || newest.before < oldest.after {
 		c.resetLocked("Reference clock or counter went backwards.")
 		return Parameters{}, false
 	}
-	if uint64(newest.ref-oldest.ref) < uint64(ApproxUpdateInterval) {
+	if elapsed < ReferenceNS(ApproxUpdateInterval) {
 		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
 		if c.ready {
 			now, ok := c.params.ComputeTime(newest.after)
@@ -246,7 +256,7 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 
 	minCount := uint64(newest.before - oldest.after)
 	maxCount := uint64(newest.after - oldest.before)
-	refInterval := uint64(newest.ref - oldest.ref)
+	refInterval := uint64(elapsed)
 
 	// freq hz = count / (interval ns) * (nsPerS ns) / (1 s)
 	nsPerS := uint64(time.Second.Nanoseconds())
@@ -263,8 +273,13 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 		return Parameters{}, false
 	}
 
+	if minHz == 0 || maxHz < minHz {
+		c.resetLocked("Invalid frequency range: %d to %d Hz.", minHz, maxHz)
+		return Parameters{}, false
+	}
+
 	c.updateParams(Parameters{
-		Frequency:  (minHz + maxHz) / 2,
+		Frequency:  minHz + (maxHz-minHz)/2,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
 	}, parked)

@@ -65,7 +65,7 @@ func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
 	default:
 		ref = f.monoNS
 	}
-	return sample{before: before, after: after, ref: ref}, nil
+	return sample{before: before, after: after, ref: ref, mono: f.monoNS}, nil
 }
 
 // advance moves all reference domains forward by dt at freq Hz.
@@ -449,6 +449,41 @@ func TestPrimeClockRejectsShortSecondarySamplePair(t *testing.T) {
 				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
 			}
 		})
+	}
+}
+
+func TestPrimeClockRejectsRealtimeStep(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, dt := range []stdtime.Duration{20 * stdtime.Microsecond, ApproxUpdateInterval} {
+		for _, step := range []stdtime.Duration{stdtime.Second, -stdtime.Second, 24 * stdtime.Hour} {
+			fake := &fakePrimedRefClocks{cycles: 10_000_000, realNS: 1_700_000_000_000_000_000}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+			fake.cycles = 0
+			fake.advance(1990*stdtime.Microsecond, freq)
+			p.Update(true)
+			fake.advance(dt, freq)
+			fake.stepRealtime(step)
+			res := p.Update(false)
+			if snap, ok := p.TSCSnapshot(); ok || res.RealtimeOk {
+				t.Fatalf("step %v over %v produced realtime %+v, snapshot %+v", step, dt, res, snap)
+			}
+			fake.advance(ApproxUpdateInterval, freq)
+			res = p.Update(false)
+			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq || !res.RealtimeOk || res.Realtime.Frequency != freq {
+				t.Fatalf("step %v over %v: failed to recalibrate: %+v, %+v", step, dt, res, snap)
+			}
+		}
+	}
+}
+
+func TestClockRejectsZeroMeasuredFrequency(t *testing.T) {
+	fake := &fakePrimedRefClocks{}
+	c := newFakeCalibratedClocks(fake, true)
+	c.Update(true)
+	fake.advance(ApproxUpdateInterval, 0)
+	res := c.Update(false)
+	if snap, ok := c.TSCSnapshot(); ok || res.MonotonicOk || res.RealtimeOk || res.MonotonicRawOk {
+		t.Fatalf("stationary counter yielded usable parameters: %+v, %+v", res, snap)
 	}
 }
 
