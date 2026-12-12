@@ -54,6 +54,8 @@ type Endpoint struct {
 	// +checklocks:mu
 	effectiveNetProto tcpip.NetworkProtocolNumber
 	// +checklocks:mu
+	connectedSource netip.Addr `state:"wait"`
+	// +checklocks:mu
 	connectedRoute *stack.Route `state:"nosave"`
 	// +checklocks:mu
 	connectedKey routeCacheKey `state:"nosave"`
@@ -199,6 +201,7 @@ func (e *Endpoint) Close() {
 		e.connectedRoute.Release()
 		e.connectedRoute = nil
 	}
+	e.connectedSource = netip.Addr{}
 
 	e.setEndpointState(transport.DatagramEndpointStateClosed)
 }
@@ -250,6 +253,20 @@ func (e *Endpoint) routeKeyRLocked(netProto tcpip.NetworkProtocolNumber) routeCa
 		flow:          stack.RouteFlow{Mark: e.ops.GetMark(), TOS: tos, BoundNIC: tcpip.NICID(e.ops.GetBindToDevice())},
 		multicastLoop: e.ops.GetMulticastLoop(),
 	}
+}
+
+// +checklocks:e.mu
+func (e *Endpoint) refreshConnectedRouteLocked(info stack.TransportEndpointInfo, key routeCacheKey) tcpip.Error {
+	r, err := e.stack.FindRouteFlow(key.flow, info.RegisterNICID, e.connectedSource, info.ID.Remote.Addr(), e.effectiveNetProto, key.multicastLoop)
+	if err != nil {
+		return err
+	}
+	if e.connectedRoute != nil {
+		e.connectedRoute.Release()
+	}
+	e.connectedRoute = r
+	e.connectedKey = key
+	return nil
 }
 
 // WriteContext holds the context for a write.
@@ -476,14 +493,10 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 		if !ipv6PktInfoValid {
 			key = e.routeKeyRLocked(e.effectiveNetProto)
 			if key != e.connectedKey {
-				r, err := e.stack.FindRouteFlow(key.flow, info.RegisterNICID, route.LocalAddress(), route.RemoteAddress(), e.effectiveNetProto, key.multicastLoop)
-				if err != nil {
+				if err := e.refreshConnectedRouteLocked(info, key); err != nil {
 					return WriteContext{}, err
 				}
-				route.Release()
-				route = r
-				e.connectedRoute = r
-				e.connectedKey = key
+				route = e.connectedRoute
 			}
 			route.Acquire()
 			break
@@ -655,6 +668,7 @@ func (e *Endpoint) Disconnect() {
 
 	e.connectedRoute.Release()
 	e.connectedRoute = nil
+	e.connectedSource = netip.Addr{}
 }
 
 // connectRouteRLocked establishes a route to the specified interface or the
@@ -764,6 +778,7 @@ func (e *Endpoint) ConnectAndThen(addr tcpip.FullAddress, f func(netProto tcpip.
 		// If the endpoint was previously connected then release any previous route.
 		e.connectedRoute.Release()
 	}
+	e.connectedSource = r.LocalAddress()
 	e.connectedRoute = r
 	e.connectedKey = key
 	info.ID = id
@@ -874,7 +889,7 @@ func (e *Endpoint) GetLocalAddress() tcpip.FullAddress {
 	info := e.Info()
 	addr := info.BindAddr
 	if e.State() == transport.DatagramEndpointStateConnected {
-		addr = e.connectedRoute.LocalAddress()
+		addr = e.connectedSource
 	}
 
 	return tcpip.FullAddress{

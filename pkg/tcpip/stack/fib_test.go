@@ -690,6 +690,101 @@ func TestUDPConnectChecksSelectedSource(t *testing.T) {
 	}
 }
 
+func TestWildcardBoundUDPSourceAfterRestore(t *testing.T) {
+	s := newFibStack(t, udp.NewProtocol)
+	s.SetRemoveConf(true)
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	bind := tcpip.FullAddress{Port: 12345}
+	if err := ep.Bind(bind); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	dst := tcpip.FullAddress{Addr: fibAddr(192, 0, 2, 1), Port: 8080}
+	if err := ep.Connect(dst); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	local, err := ep.GetLocalAddress()
+	if err != nil || local.Addr != fibAddr(10, 0, 0, 2) {
+		t.Fatalf("connected local address = (%+v, %v), want 10.0.0.2", local, err)
+	}
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, s); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		prohibit bool
+	}{
+		{"new preferred source", false},
+		{"original source prohibited", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restored := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer restored.Destroy()
+			if _, err := state.Load(t.Context(), bytes.NewReader(buf.Bytes()), restored); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			link := channel.New(4, 1500, "")
+			if err := restored.CreateNIC(fibEth0, link); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+			preferred := fibAddr(10, 0, 0, 3)
+			for _, addr := range []netip.Addr{preferred, local.Addr} {
+				pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(addr)}
+				if err := restored.AddProtocolAddress(fibEth0, pa, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%s): %v", addr, err)
+				}
+			}
+			restored.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: fibEth0, SourceHint: preferred}})
+			if tc.prohibit {
+				rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, Src: local.Addr, SrcLen: 32}
+				if err := restored.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+					t.Fatalf("AddRule: %v", err)
+				}
+			}
+			restored.Restore()
+			eps := restored.RegisteredEndpoints()
+			if tc.prohibit {
+				if len(eps) != 0 {
+					t.Fatal("restored a socket whose selected source is prohibited")
+				}
+				return
+			}
+			if len(eps) != 1 {
+				t.Fatalf("restored %d endpoints, want 1", len(eps))
+			}
+			conn := eps[0].(tcpip.Endpoint)
+			if got, err := conn.GetLocalAddress(); err != nil || got != local {
+				t.Fatalf("restored local address = (%+v, %v), want %+v", got, err, local)
+			}
+			if _, err := conn.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			pkt := link.Read()
+			if pkt == nil {
+				t.Fatal("no datagram after restore")
+			}
+			defer pkt.DecRef()
+			if got := pkt.Network().SourceAddress(); got != local.Addr {
+				t.Fatalf("source = %s, want %s", got, local.Addr)
+			}
+			if err := conn.Disconnect(); err != nil {
+				t.Fatalf("Disconnect: %v", err)
+			}
+			if got, err := conn.GetLocalAddress(); err != nil || got != bind {
+				t.Fatalf("disconnected local address = (%+v, %v), want %+v", got, err, bind)
+			}
+		})
+	}
+}
+
 func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
 	dst := fibAddr(192, 0, 2, 1)
 	for _, tc := range []struct {

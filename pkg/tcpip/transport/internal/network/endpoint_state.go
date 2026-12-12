@@ -50,15 +50,9 @@ func (e *Endpoint) Resume(s *stack.Stack) error {
 		}
 	case transport.DatagramEndpointStateConnected:
 		key := e.routeKeyRLocked(e.effectiveNetProto)
-		r, _, err := e.routeForPeerRLocked(info.RegisterNICID, info.ID.Local.Addr(), info.ID.Remote.Addr(), e.effectiveNetProto, key)
-		if err != nil {
+		if err := e.refreshConnectedRouteLocked(info, key); err != nil {
 			return fmt.Errorf("restoring route to %s: %s", info.ID.Remote, err)
 		}
-		if e.connectedRoute != nil {
-			e.connectedRoute.Release()
-		}
-		e.connectedRoute = r
-		e.connectedKey = key
 	default:
 		panic(fmt.Sprintf("unhandled state = %s", state))
 	}
