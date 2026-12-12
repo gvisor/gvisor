@@ -1037,7 +1037,7 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 				mm.activeMu.Unlock()
 				mm.mappingMu.RUnlock()
 				// Linux: mm/mlock.c:__mlock_posix_error_return()
-				if linuxerr.Equals(linuxerr.EFAULT, err) {
+				if _, busError := err.(*memmap.BusError); busError || linuxerr.Equals(linuxerr.EFAULT, err) {
 					return linuxerr.ENOMEM
 				}
 				if linuxerr.Equals(linuxerr.ENOMEM, err) {

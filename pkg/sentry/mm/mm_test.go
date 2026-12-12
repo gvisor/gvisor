@@ -292,6 +292,41 @@ func TestSysVShmNoReserveFaults(t *testing.T) {
 	}
 }
 
+func TestMLockNoReserveFault(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	limits.FromContext(ctx).SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: pageSize, Max: pageSize})
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+	mm.policy.OvercommitMemory.Store(1)
+	s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, pageSize, 0600|linux.SHM_NORESERVE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DecRef(ctx)
+	opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if err := mm.MLock(ctx, addr, pageSize, memmap.MLockEager); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("mlock at zero commit limit: got %v, want ENOMEM", err)
+	}
+	err = mm.HandleUserFault(ctx, addr, hostarch.Write, 0)
+	if bus, ok := err.(*memmap.BusError); !ok || !linuxerr.Equals(linuxerr.ENOSPC, bus.Err) {
+		t.Fatalf("user fault after failed mlock: got %v, want BusError(ENOSPC)", err)
+	}
+	mm.policy.OvercommitMemory.Store(1)
+	if err := mm.MLock(ctx, addr, pageSize, memmap.MLockEager); err != nil {
+		t.Fatalf("mlock after lifting commit limit: %v", err)
+	}
+}
+
 func TestSysVShmExactCommitLimit(t *testing.T) {
 	ctx := contexttest.Context(t).(*contexttest.TestContext)
 	policy := NewVMPolicy()
