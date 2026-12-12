@@ -600,6 +600,51 @@ func TestClockRejectsZeroMeasuredFrequency(t *testing.T) {
 	}
 }
 
+func TestShortRestorePublishesOnlyProvisionalClocks(t *testing.T) {
+	const freq = 3_000_000_000
+	const restore = 100 * stdtime.Millisecond
+	fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}
+	c := newFakeCalibratedClocks(fake, true)
+	c.Update(false)
+	fake.advance(restore, freq)
+	res := c.Update(true)
+	if !res.MonotonicOk || !res.RealtimeOk || !res.MonotonicRawOk {
+		t.Fatalf("first post-load vDSO update left clocks unready: %+v", res)
+	}
+	for _, tc := range []struct {
+		id     ClockID
+		params Parameters
+		base   ReferenceNS
+	}{
+		{Monotonic, res.Monotonic, fake.monoNS},
+		{Realtime, res.Realtime, fake.realNS},
+		{MonotonicRaw, res.MonotonicRaw, fake.rawNS},
+	} {
+		want := int64(tc.base) + stdtime.Millisecond.Nanoseconds()
+		if got, ok := tc.params.ComputeTime(fake.Cycles() + freq/1000); !ok || got != want {
+			t.Errorf("restored %v one millisecond later = (%d, %v), want %d", tc.id, got, ok, want)
+		}
+	}
+	if snap, ok := c.TSCSnapshot(); ok {
+		t.Errorf("short restore rate saved in snapshot: %+v", snap)
+	}
+	fake.advance(ApproxUpdateInterval-restore, freq)
+	c.Update(false)
+	if snap, ok := c.TSCSnapshot(); !ok || snap.Frequency != freq {
+		t.Errorf("snapshot after a full interval = (%+v, %v), want %d Hz", snap, ok, freq)
+	}
+}
+
+func TestShortRestoreRejectsWideSampleBrackets(t *testing.T) {
+	fake := &fakePrimedRefClocks{overhead: 100}
+	c := newFakeCalibratedClocks(fake, true)
+	c.Update(false)
+	fake.advance(10*stdtime.Millisecond, 1_000_000)
+	if res := c.Update(true); res.MonotonicOk || res.RealtimeOk || res.MonotonicRawOk {
+		t.Fatalf("imprecise restore pair published parameters: %+v", res)
+	}
+}
+
 func TestDelegatedUpdateRejectsShortCalibration(t *testing.T) {
 	const freq = 3_000_000_000
 	for _, parked := range []bool{false, true} {

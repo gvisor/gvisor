@@ -50,6 +50,12 @@ type CalibratedClock struct {
 	// +checklocks:mu
 	ready bool
 
+	// An ordinary first sample, unlike a boot retry, can seed a short
+	// restore interval before the first full calibration.
+	//
+	// +checklocks:mu
+	ordinaryAnchor bool
+
 	// params are the current timekeeping parameters.
 	//
 	// +checklocks:mu
@@ -115,6 +121,7 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock.", v...)
 	c.retireParams()
 	c.ref.Reset()
+	c.ordinaryAnchor = false
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
 
@@ -214,6 +221,9 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(c.ref.samples) == 0 {
+		c.ordinaryAnchor = true
+	}
 	c.updateLocked(parked)
 	return c.params, c.ready
 }
@@ -255,7 +265,10 @@ func (c *CalibratedClock) calibrate(parked bool) (canSeed bool) {
 	if elapsed < ReferenceNS(ApproxUpdateInterval) {
 		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
 		if !c.ready {
-			return true
+			if c.ordinaryAnchor && elapsed > 0 {
+				c.seedFromPair(oldest, newest, uint64(elapsed))
+			}
+			return !c.ready
 		}
 		now, ok := c.params.ComputeTime(newest.after)
 		if !ok {

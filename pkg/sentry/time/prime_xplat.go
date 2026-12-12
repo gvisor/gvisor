@@ -272,9 +272,14 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 	if refInterval < uint64(minBootSampleInterval.Nanoseconds()) || refInterval > uint64(maxBootSampleAge.Nanoseconds()) {
 		return Parameters{}, false
 	}
+	return c.seedFromPair(boot, newest, refInterval)
+}
+
+// +checklocks:c.mu
+func (c *CalibratedClock) seedFromPair(oldest, newest sample, refInterval uint64) (Parameters, bool) {
 	nsPerS := uint64(stdtime.Second.Nanoseconds())
-	minCount := uint64(newest.before - boot.after)
-	maxCount := uint64(newest.after - boot.before)
+	minCount := uint64(newest.before - oldest.after)
+	maxCount := uint64(newest.after - oldest.before)
 	minHz, ok := muldiv64(minCount, nsPerS, refInterval)
 	if !ok || minHz == 0 {
 		return Parameters{}, false
