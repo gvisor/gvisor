@@ -1181,12 +1181,12 @@ func (fs *filesystem) MountOptions() string {
 // adjustPageAcct adjusts the accounting done against filesystem size limit in
 // case there is any discrepancy between the number of pages reserved vs the
 // number of pages actually allocated.
-func (fs *filesystem) adjustPageAcct(reserved, alloced uint64) {
+func (rf *regularFile) adjustPageAcct(reserved, alloced uint64) {
 	if reserved < alloced {
 		panic(fmt.Sprintf("More pages were allocated than the pages reserved: reserved=%d, alloced=%d", reserved, alloced))
 	}
 	if pagesDiff := reserved - alloced; pagesDiff > 0 {
-		fs.unaccountPages(pagesDiff)
+		rf.unaccountPages(pagesDiff)
 	}
 }
 
