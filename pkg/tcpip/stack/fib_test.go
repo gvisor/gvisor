@@ -897,6 +897,43 @@ func TestWildcardBoundUDPSourceAfterRestore(t *testing.T) {
 	}
 }
 
+func TestConnectedUDPSendToAcrossInterfaces(t *testing.T) {
+	s := newFibStack(t, udp.NewProtocol)
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.Bind(tcpip.FullAddress{}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	peer := tcpip.FullAddress{Addr: fibAddr(192, 0, 2, 1), Port: 8080}
+	if err := ep.Connect(peer); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	other := tcpip.FullAddress{Addr: fibAddr(198, 51, 100, 1), Port: 8080}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: tcpip.FullPrefix(other.Addr), NIC: fibWG0},
+		{Destination: tcpip.FullPrefix(peer.Addr), NIC: fibWG0},
+	})
+	link := s.GetLinkEndpointByName("wg0").(*channel.Endpoint)
+	for _, to := range []tcpip.FullAddress{other, peer} {
+		if _, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: &to}); err != nil {
+			t.Fatalf("Write(To: %v): %v", to, err)
+		}
+		pkt := link.Read()
+		if pkt == nil {
+			t.Fatalf("no datagram for %s on wg0", to.Addr)
+		}
+		src, dst := pkt.Network().SourceAddress(), pkt.Network().DestinationAddress()
+		pkt.DecRef()
+		if src != fibAddr(10, 0, 0, 2) || dst != to.Addr {
+			t.Fatalf("datagram on wg0 = %s -> %s, want 10.0.0.2 -> %s", src, dst, to.Addr)
+		}
+	}
+}
+
 func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
 	dst := fibAddr(192, 0, 2, 1)
 	for _, tc := range []struct {

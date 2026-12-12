@@ -61,7 +61,8 @@ type Route struct {
 	// is used for egress packets.
 	mtu uint32
 
-	boundNIC tcpip.NICID
+	boundNIC        tcpip.NICID
+	localIPv4Output bool
 }
 
 // +stateify savable
@@ -499,13 +500,12 @@ func (r *Route) isValidForOutgoingRLocked() bool {
 		return false
 	}
 
-	// If the source NIC and outgoing NIC are different, make sure the stack has
-	// forwarding enabled, or the packet will be handled locally.
-	if r.outgoingNIC != r.localAddressNIC && !isNICForwarding(r.localAddressNIC, r.NetProto()) && (!r.outgoingNIC.stack.handleLocal || !r.outgoingNIC.hasAddress(r.NetProto(), r.RemoteAddress())) {
-		return false
+	if r.outgoingNIC == r.localAddressNIC || r.localIPv4Output {
+		return true
 	}
 
-	return true
+	return isNICForwarding(r.localAddressNIC, r.NetProto()) ||
+		(r.outgoingNIC.stack.handleLocal && r.outgoingNIC.hasAddress(r.NetProto(), r.RemoteAddress()))
 }
 
 // WritePacket writes the packet through the given route.
