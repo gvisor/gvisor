@@ -21,6 +21,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/capability_util.h"
 #include "test/util/test_util.h"
 
