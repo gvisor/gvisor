@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -56,7 +57,7 @@ type node struct {
 func newNode(t *testing.T, forwarding, withEth1 bool) *node {
 	t.Helper()
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 		HandleLocal:        true,
 	})
@@ -306,32 +307,84 @@ func TestLoopbackCopyDoesNotKeepDisabledNICAddressLocal(t *testing.T) {
 }
 
 func TestPublishedProxyARPIgnoresLoopbackCopy(t *testing.T) {
-	n := newNode(t, true, true)
+	n := newNode(t, false, true)
 	n.holdLoopbackCopy(t)
 	n.s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(nodeEthAddr), NIC: nodeEth1ID})
-	check := func(reason string, want bool) {
+	const (
+		noReply = iota
+		localReply
+		proxyReply
+
+		podMAC    = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x05")
+		bridgeMAC = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	)
+	n.bridge.SetLinkAddress(bridgeMAC)
+	check := func(reason string, target netip.Addr, want int) {
 		t.Helper()
-		if got := n.s.ProxyARPReply(nodeBridgeID, nodePodAddr, nodeEthAddr); got != want {
-			t.Errorf("%s: ProxyARPReply(%s) = %t, want %t", reason, nodeEthAddr, got, want)
+		if got, wantProxy := n.s.ProxyARPReply(nodeBridgeID, nodePodAddr, target), want == proxyReply; got != wantProxy {
+			t.Errorf("%s: ProxyARPReply(%s) = %t, want %t", reason, target, got, wantProxy)
+		}
+
+		req := make(header.ARP, header.ARPSize)
+		req.SetIPv4OverEthernet()
+		req.SetOp(header.ARPRequest)
+		copy(req.HardwareAddressSender(), podMAC)
+		copy(req.ProtocolAddressSender(), nodePodAddr.AsSlice())
+		copy(req.ProtocolAddressTarget(), target.AsSlice())
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(req)})
+		pkt.PktType = tcpip.PacketBroadcast
+		n.bridge.InjectInbound(arp.ProtocolNumber, pkt)
+		pkt.DecRef()
+
+		reply := n.bridge.Read()
+		if reply == nil {
+			if want != noReply {
+				t.Errorf("%s: no ARP reply on the bridge for %s", reason, target)
+			}
+			return
+		}
+		defer reply.DecRef()
+		if want == noReply {
+			t.Errorf("%s: unexpected packet on the bridge for %s", reason, target)
+			return
+		}
+		h := header.ARP(reply.NetworkHeader().Slice())
+		if reply.NetworkProtocolNumber != arp.ProtocolNumber || !h.IsValid() || h.Op() != header.ARPReply {
+			t.Fatalf("%s: expected ARP reply, got protocol %d, header %x", reason, reply.NetworkProtocolNumber, h)
+		}
+		senderIP := netip.AddrFrom4([4]byte(h.ProtocolAddressSender()))
+		senderMAC := tcpip.LinkAddress(h.HardwareAddressSender())
+		if senderIP != target || senderMAC != bridgeMAC {
+			t.Errorf("%s: ARP sender = %s at %s, want %s at %s", reason, senderIP, senderMAC, target, bridgeMAC)
+		}
+		targetIP := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
+		targetMAC := tcpip.LinkAddress(h.HardwareAddressTarget())
+		if targetIP != nodePodAddr || targetMAC != podMAC {
+			t.Errorf("%s: ARP target = %s at %s, want %s at %s", reason, targetIP, targetMAC, nodePodAddr, podMAC)
 		}
 	}
-
+	check("without forwarding or publication", nodeEthAddr, localReply)
+	if err := n.s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
 	if err := n.s.DisableNIC(nodeEthID); err != nil {
 		t.Fatalf("DisableNIC: %v", err)
 	}
-	check("unpublished", false)
+	check("unpublished", nodeEthAddr, noReply)
 	if err := n.s.AddProxyARPEntry(stack.ProxyARPEntry{NIC: nodeBridgeID, Address: nodeEthAddr}); err != nil {
 		t.Fatalf("AddProxyARPEntry: %v", err)
 	}
-	check("published with eth0 down", true)
+	check("published with eth0 down", nodeEthAddr, proxyReply)
 	if err := n.s.EnableNIC(nodeEthID); err != nil {
 		t.Fatalf("EnableNIC: %v", err)
 	}
-	check("eth0 owns the target again", false)
+	check("eth0 owns the target again", nodeEthAddr, localReply)
+	check("loopback address", header.IPv4Loopback, noReply)
+	check("eth0 subnet broadcast", netip.MustParseAddr("10.0.2.255"), noReply)
 	if err := n.s.SetNICNetworkProtocolEnabled(nodeEthID, ipv4.ProtocolNumber, false); err != nil {
 		t.Fatalf("SetNICNetworkProtocolEnabled: %v", err)
 	}
-	check("IPv4 disabled on eth0", true)
+	check("IPv4 disabled on eth0", nodeEthAddr, proxyReply)
 }
 
 // TestPacketForAddressOfDisabledNICIsNotLocal checks that an address of a NIC
