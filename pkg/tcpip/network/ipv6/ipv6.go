@@ -2310,8 +2310,6 @@ func (e *endpoint) getLinkLocalAddressRLocked() netip.Addr {
 //
 // +checklocksread:e.mu.RWMutex
 func (e *endpoint) acquireOutgoingPrimaryAddressRLocked(remoteAddr, srcHint netip.Addr, allowExpired bool) stack.AddressEndpoint {
-	// TODO(b/309216156): Support IPv6 hints.
-
 	// addrCandidate is a candidate for Source Address Selection, as per
 	// RFC 6724 section 5.
 	type addrCandidate struct {
@@ -2364,12 +2362,20 @@ func (e *endpoint) acquireOutgoingPrimaryAddressRLocked(remoteAddr, srcHint neti
 
 	remoteLabel := getLabel(remoteAddr)
 
-	// Sort the addresses as per RFC 6724 section 5 rules 1-3.
+	// Sort the addresses by srcHint first, then as per RFC 6724 section 5
+	// rules 1-3.
 	//
 	// TODO(b/146021396): Implement rules 4, 5 of RFC 6724 section 5.
 	sort.Slice(cs, func(i, j int) bool {
 		sa := cs[i]
 		sb := cs[j]
+
+		if sa.addr == srcHint {
+			return true
+		}
+		if sb.addr == srcHint {
+			return false
+		}
 
 		// Prefer same address as per RFC 6724 section 5 rule 1.
 		if sa.addr == remoteAddr {
