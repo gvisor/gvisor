@@ -390,10 +390,13 @@ func parseConntrackFilter(cmd, family uint8, v nlmsg.AttrsView) (conntrackFilter
 		f.hasID = false
 		return f, nil
 	}
-	switch family {
-	case linux.AF_UNSPEC, linux.AF_INET, linux.AF_INET6:
-	default:
-		return f, syserr.ErrAddressFamilyNotSupported
+	if family != linux.AF_INET && family != linux.AF_INET6 {
+		if cmd == ipctnlMsgCtDelete {
+			return f, syserr.ErrNotSupported
+		}
+		if family != linux.AF_UNSPEC {
+			return f, syserr.ErrAddressFamilyNotSupported
+		}
 	}
 	for _, typ := range [...]uint16{ctaTupleOrig, ctaTupleReply} {
 		if present&(1<<typ) == 0 {
