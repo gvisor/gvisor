@@ -70,6 +70,7 @@ go_test(
         "//pkg/memutil",
         "//pkg/sentry/arch",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/kernfs",
         "//pkg/sentry/kernel",
         "//pkg/sentry/limits",
         "//pkg/sentry/memmap",

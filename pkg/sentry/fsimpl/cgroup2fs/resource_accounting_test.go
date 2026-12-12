@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -263,6 +264,58 @@ func TestReclaimFollowsChargesAfterMigration(t *testing.T) {
 	}
 	if mgr.SwappedBytes() != page || charged[m.id].Anonymous != page {
 		t.Fatalf("migrated MM swapped %d, original charge %d; want one page each", mgr.SwappedBytes(), charged[m.id].Anonymous)
+	}
+}
+
+func reclaimTestGroup(t *testing.T, ctx context.Context, data []byte) (*memory, *mm.MemoryManager) {
+	t.Helper()
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	k.Swappiness.Store(1)
+	fs := &filesystem{kernel: k}
+	fs.pauseMemoryEnforcer()
+	root := &cgroup{fs: fs}
+	fs.root = &kernfs.Dentry{}
+	fs.root.Init(&fs.Filesystem, root)
+	t.Cleanup(func() { fs.root.DecRef(ctx) })
+	c := &cgroup{fs: fs, parent: root}
+	m := &memory{c: c, parent: &memory{}, id: 7}
+	m.highBytes.Store(int64(len(data)))
+	task, mgr := chargedTask(t, ctx, m.id, data)
+	task.SetMemCgID(8)
+	c.fs.treeMu.Lock()
+	root.children = map[*cgroup]struct{}{c: {}} // +checklocksforce: root.fs is c.fs.
+	c.ctrls[kernel.Cgroup2Memory] = m
+	c.closestCtrls.Store(&c.ctrls)
+	fs.tasksMu.Lock()
+	root.tasks = map[*kernel.Task]struct{}{task: {}} // +checklocksforce: root.fs is fs.
+	c.tasksCount.Store(1)
+	fs.tasksMu.Unlock()
+	c.fs.treeMu.Unlock()
+	return m, mgr
+}
+
+func TestReclaimProgressAfterLoweringMax(t *testing.T) {
+	ctx := contexttest.Context(t)
+	page := uint64(hostarch.PageSize)
+	m, mgr := reclaimTestGroup(t, ctx, make([]byte, 5*page))
+
+	for i, scan := range []struct {
+		limit, want uint64
+	}{
+		{2 * page, 3 * page},
+		{0, page},
+		{0, 0},
+	} {
+		if err := (&memoryMax{m: m}).storeLimit(int64(scan.limit)); err != nil {
+			t.Fatal(err)
+		}
+		m.c.fs.checkMemoryLimits(ctx, []*memory{m})
+		if got, ooms := mgr.ResidentSetSize(), m.events[memoryOOM].Load(); got != scan.want || ooms != 0 {
+			t.Fatalf("scan %d: RSS %d, OOMs %d, want RSS %d and no OOM", i, got, ooms, scan.want)
+		}
 	}
 }
 
