@@ -24,13 +24,14 @@ import (
 // counters, so tests drive monotonic/realtime/raw clocks deterministically
 // without real time.
 type fakePrimedRefClocks struct {
-	mu       sync.Mutex
-	cycles   TSCValue
-	monoNS   ReferenceNS
-	realNS   ReferenceNS
-	rawNS    ReferenceNS
-	overhead TSCValue
-	fail     *ClockID
+	mu          sync.Mutex
+	cycles      TSCValue
+	monoNS      ReferenceNS
+	realNS      ReferenceNS
+	rawNS       ReferenceNS
+	overhead    TSCValue
+	fail        *ClockID
+	onRawSample func()
 }
 
 // Cycles implements referenceClocks.Cycles.
@@ -42,6 +43,9 @@ func (f *fakePrimedRefClocks) Cycles() TSCValue {
 
 // Sample implements referenceClocks.Sample.
 func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
+	if c == MonotonicRaw && f.onRawSample != nil {
+		f.onRawSample()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.fail != nil && c == *f.fail {
@@ -669,34 +673,61 @@ func TestPrimeClockResetAfterPrimingReturnsToNormalRecovery(t *testing.T) {
 // GetTime readers alongside serialized Update calls, the production
 // serialization precondition (Timekeeper.updateMu).
 func TestNewPrimedCalibratedClocksConcurrentReadAndUpdate(t *testing.T) {
-	p := NewPrimedCalibratedClocks(false)
-	var wg sync.WaitGroup
-	stop := make(chan struct{})
-	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-					if _, err := p.GetTime(Monotonic); err != nil {
-						t.Errorf("GetTime(Monotonic): %v", err)
-						return
-					}
-					if _, err := p.GetTime(Realtime); err != nil {
-						t.Errorf("GetTime(Realtime): %v", err)
-						return
-					}
-					_, _ = p.TSCSnapshot()
+	const freq = 3_000_000_000
+	const realOffset = 1_700_000_000_000_000_000
+	fake := &fakePrimedRefClocks{realNS: realOffset}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+	var elapsed stdtime.Duration
+	for _, stage := range []struct {
+		name     string
+		advance  stdtime.Duration
+		ready    bool
+		snapshot bool
+	}{
+		{name: "unready", advance: stdtime.Millisecond},
+		{name: "provisional", advance: 15 * stdtime.Millisecond, ready: true},
+		{name: "calibrated", advance: ApproxUpdateInterval, ready: true, snapshot: true},
+	} {
+		fake.advance(stage.advance, freq)
+		elapsed += stage.advance
+		var started, readers sync.WaitGroup
+		sampled := make(chan struct{})
+		fake.onRawSample = func() {
+			close(sampled)
+			readers.Wait()
+		}
+		started.Add(4)
+		for range 4 {
+			readers.Go(func() {
+				started.Done()
+				if snap, ok := p.TSCSnapshot(); ok && (!stage.snapshot || snap.Frequency != freq) {
+					t.Errorf("%s: premature or invalid snapshot during update: %+v", stage.name, snap)
 				}
-			}
-		}()
+				<-sampled
+				if got, err := p.GetTime(Monotonic); err != nil || got != elapsed.Nanoseconds() {
+					t.Errorf("%s: monotonic = (%d, %v), want %v", stage.name, got, err, elapsed)
+				}
+				wantReal := realOffset + elapsed.Nanoseconds()
+				if got, err := p.GetTime(Realtime); err != nil || got != wantReal {
+					t.Errorf("%s: realtime = (%d, %v), want %d", stage.name, got, err, wantReal)
+				}
+				snap, ok := p.TSCSnapshot()
+				if ok != stage.snapshot || ok && (snap.Frequency != freq || snap.RealtimeNsec != uint64(wantReal) || snap.Cycle != uint64(fake.Cycles())) {
+					t.Errorf("%s: snapshot = (%+v, %v), want valid=%v at %d Hz", stage.name, snap, ok, stage.snapshot, freq)
+				}
+			})
+		}
+		started.Wait()
+		res := p.Update(!stage.ready)
+		select {
+		case <-sampled:
+		default:
+			close(sampled)
+			readers.Wait()
+			t.Fatalf("%s: update did not reach raw sampling", stage.name)
+		}
+		if res.MonotonicOk != stage.ready || res.RealtimeOk != stage.ready {
+			t.Fatalf("%s: unexpected update readiness: %+v", stage.name, res)
+		}
 	}
-	for i := range 10 {
-		_ = p.Update(i == 0)
-	}
-	close(stop)
-	wg.Wait()
 }
