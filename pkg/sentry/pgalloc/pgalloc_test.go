@@ -736,6 +736,10 @@ func TestZeroDiskBackedPanicsOnNonzeroUnwritablePage(t *testing.T) {
 	zeroDiskBacked(fd, 0, m)
 }
 
+type testChargeSource struct{ atomicbitops.Uint32 }
+
+func (s *testChargeSource) MemoryCgroupID() uint32 { return s.Load() }
+
 func TestReparentMemoryChargesIncludesLateCommitAndInstall(t *testing.T) {
 	if err := usage.Init(); err != nil {
 		t.Fatal(err)
@@ -754,8 +758,8 @@ func TestReparentMemoryChargesIncludesLateCommitAndInstall(t *testing.T) {
 
 	const oldID, ancestorID = 41, 42
 	page := uint64(hostarch.PageSize)
-	taskID := atomicbitops.FromUint32(oldID)
-	charge := MemoryCgroupCharge{taskID: &taskID}
+	taskID := testChargeSource{atomicbitops.FromUint32(oldID)}
+	charge := MemoryCgroupCharge{source: &taskID}
 	alloc := func() memmap.FileRange {
 		t.Helper()
 		fr, err := f.Allocate(page, AllocOpts{Kind: usage.Anonymous, Charge: charge, Mode: AllocateUncommitted})
