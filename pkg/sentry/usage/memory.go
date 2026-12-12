@@ -94,12 +94,15 @@ type memoryStats struct {
 	mappedOwner *MappedCharge
 }
 
+// MappedCharge tracks the owner of mapped bytes across cgroup removal.
+//
 // +stateify savable
 type MappedCharge struct {
 	id     uint32
 	parent *MappedCharge
 }
 
+// ID returns the memory cgroup ID that currently owns c.
 func (c *MappedCharge) ID() uint32 {
 	for c.parent != nil {
 		c = c.parent
@@ -420,6 +423,9 @@ func (m *MemoryLocked) mappedOwnerLocked(id uint32) *MappedCharge {
 	return ms.mappedOwner
 }
 
+// IncMapped charges n mapped bytes to the cgroup returned by owner and
+// returns the charge to use with DecMapped. It calls owner with m.mu held.
+//
 // +checklocksexclude:m.mu
 func (m *MemoryLocked) IncMapped(n uint64, owner func() uint32) *MappedCharge {
 	m.mu.Lock()
@@ -429,6 +435,8 @@ func (m *MemoryLocked) IncMapped(n uint64, owner func() uint32) *MappedCharge {
 	return m.mappedOwnerLocked(id)
 }
 
+// DecMapped releases n mapped bytes from the current owner of charge.
+//
 // +checklocksexclude:m.mu
 func (m *MemoryLocked) DecMapped(n uint64, charge *MappedCharge) {
 	m.mu.Lock()
@@ -436,6 +444,9 @@ func (m *MemoryLocked) DecMapped(n uint64, charge *MappedCharge) {
 	m.decUsageLocked(n, Mapped, charge.ID())
 }
 
+// ReparentMapped transfers mapped bytes from one cgroup to another and
+// redirects outstanding charges to the new owner.
+//
 // +checklocksexclude:m.mu
 func (m *MemoryLocked) ReparentMapped(from, to uint32) {
 	m.mu.Lock()
@@ -461,6 +472,10 @@ func (m *MemoryLocked) ReparentMapped(from, to uint32) {
 	}
 }
 
+// CopyMappedBytes calls set with a consistent snapshot of mapped bytes for
+// each requested cgroup. ID zero denotes uncharged bytes. It calls set with
+// m.mu held.
+//
 // +checklocksexclude:m.mu
 func (m *MemoryLocked) CopyMappedBytes(ids map[uint32]struct{}, set func(uint32, uint64)) {
 	m.mu.Lock()

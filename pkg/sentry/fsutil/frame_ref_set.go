@@ -65,6 +65,9 @@ func (FrameRefSetFunctions) Split(_ memmap.FileRange, val FrameRefSegInfo, _ uin
 	return val, val
 }
 
+// MappedFileAccounting tracks references and charges shared by mappings of
+// the same file ranges.
+//
 // +stateify savable
 type MappedFileAccounting struct {
 	mu sync.Mutex `state:"nosave"`
@@ -72,6 +75,8 @@ type MappedFileAccounting struct {
 	frames FrameRefSet
 }
 
+// IncRef adds a reference on fr and charges newly referenced ranges as mapped
+// memory to the memory cgroup of ctx.
 func (a *MappedFileAccounting) IncRef(ctx context.Context, fr memmap.FileRange) {
 	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)
 	a.mu.Lock()
@@ -96,6 +101,8 @@ func (a *MappedFileAccounting) IncRef(ctx context.Context, fr memmap.FileRange) 
 	}
 }
 
+// DecRef removes a reference on fr and releases the mapped charges of ranges
+// that lose their last reference and are not retained.
 func (a *MappedFileAccounting) DecRef(fr memmap.FileRange) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -116,6 +123,8 @@ func (a *MappedFileAccounting) DecRef(fr memmap.FileRange) {
 	s.MergeOutsideRange(fr)
 }
 
+// RetainMappedCharges keeps the mapped charges of all tracked ranges after
+// their references drop, so restore can charge them to the same owners.
 func (f *MmapCachedFile) RetainMappedCharges() {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
@@ -130,6 +139,8 @@ func (f *MmapCachedFile) RetainMappedCharges() {
 	}
 }
 
+// ReleaseRetainedCharges stops retaining the charges in mr and releases those
+// of unreferenced ranges.
 func (f *MmapCachedFile) ReleaseRetainedCharges(mr memmap.MappableRange) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()
@@ -159,6 +170,9 @@ func (f *MmapCachedFile) ReleaseRetainedCharges(mr memmap.MappableRange) {
 	s.MergeOutsideRange(fr)
 }
 
+// TakeRetainedCharge releases the first retained charge and returns its range
+// and owner, or false if no charges remain. Every remaining range must be
+// retained and unreferenced.
 func (f *MmapCachedFile) TakeRetainedCharge() (memmap.MappableRange, uint32, bool) {
 	f.refsMu.Lock()
 	defer f.refsMu.Unlock()

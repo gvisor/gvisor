@@ -122,6 +122,9 @@ const (
 	PageCacheReclaimable PageCacheReclaimability = true
 )
 
+// SetPageCacheReclaimability updates the eviction state of the pages in fr
+// and the corresponding range er in user's cache.
+//
 // +checklocksexclude:f.mu
 func (f *MemoryFile) SetPageCacheReclaimability(user EvictableMemoryUser, er EvictableRange, fr memmap.FileRange, state PageCacheReclaimability) {
 	f.mu.Lock()
@@ -161,6 +164,9 @@ func (f *MemoryFile) SetPageCacheReclaimability(user EvictableMemoryUser, er Evi
 	}
 }
 
+// TakeEvictableRanges removes and returns user's evictable ranges charged to
+// memCgIDs. A nil memCgIDs selects one range for host eviction.
+//
 // +checklocksexclude:f.mu
 func (f *MemoryFile) TakeEvictableRanges(user EvictableMemoryUser, memCgIDs map[uint32]struct{}) []EvictableRange {
 	f.mu.Lock()
@@ -191,6 +197,9 @@ func (f *MemoryFile) TakeEvictableRanges(user EvictableMemoryUser, memCgIDs map[
 	return ranges
 }
 
+// ReclaimCgroupCache asks cache owners to evict pages charged to memCgIDs.
+// It drops the memory file lock before calling Evict.
+//
 // +checklocksexclude:f.mu
 func (f *MemoryFile) ReclaimCgroupCache(ctx context.Context, memCgIDs map[uint32]struct{}) {
 	var users []EvictableMemoryUser
