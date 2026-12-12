@@ -29,6 +29,17 @@ go_template_instance(
 )
 
 go_template_instance(
+    name = "shm_limit_entry_refs",
+    out = "shm_limit_entry_refs.go",
+    package = "proc",
+    prefix = "shmLimitEntry",
+    template = "//pkg/refs:refs_template",
+    types = {
+        "T": "shmLimitEntry",
+    },
+)
+
+go_template_instance(
     name = "subtasks_inode_refs",
     out = "subtasks_inode_refs.go",
     package = "proc",
@@ -79,6 +90,7 @@ go_library(
         "keys.go",
         "nvproxy.go",
         "save_restore.go",
+        "shm_limit_entry_refs.go",
         "subtasks.go",
         "subtasks_inode_refs.go",
         "task.go",

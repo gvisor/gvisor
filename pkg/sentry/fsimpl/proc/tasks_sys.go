@@ -397,6 +397,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 
 func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentials, name string) kernfs.Inode {
 	e := &shmLimitEntry{fs: fs, name: name}
+	e.InitRefs()
 	e.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
 	return e
 }
@@ -404,6 +405,7 @@ func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentia
 // +stateify savable
 type shmLimitEntry struct {
 	kernfs.DynamicBytesFile
+	shmLimitEntryRefs
 	fs   *filesystem
 	name string
 
@@ -413,6 +415,20 @@ type shmLimitEntry struct {
 	files map[*kernel.IPCSysctls]*shmLimitFile
 }
 
+// DecRef implements kernfs.Inode.DecRef.
+//
+// +checklocksexclude:e.mu
+func (e *shmLimitEntry) DecRef(context.Context) {
+	e.shmLimitEntryRefs.DecRef(func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for sysctls, f := range e.files {
+			sysctls.Unregister(f)
+		}
+		e.files = nil
+	})
+}
+
 func (e *shmLimitEntry) lookup(ctx context.Context, ns *kernel.IPCNamespace) *shmLimitFile {
 	sysctls := ns.Sysctls()
 	e.mu.Lock()
@@ -420,18 +436,14 @@ func (e *shmLimitEntry) lookup(ctx context.Context, ns *kernel.IPCNamespace) *sh
 	if f, ok := e.files[sysctls]; ok {
 		return f
 	}
-	for s := range e.files {
-		if s.ShmRegistry() == nil {
-			delete(e.files, s)
-		}
-	}
 	uid, gid := sysctls.Owner()
-	f := &shmLimitFile{name: e.name, sysctls: sysctls}
+	f := &shmLimitFile{entry: e, sysctls: sysctls}
 	f.InitWithIDs(ctx, uid, gid, e.DevMajor(), e.DevMinor(), e.fs.NextIno(), nil, 0644)
 	if e.files == nil {
 		e.files = make(map[*kernel.IPCSysctls]*shmLimitFile)
 	}
 	e.files[sysctls] = f
+	sysctls.Register(f)
 	return f
 }
 
@@ -450,8 +462,17 @@ func (e *shmLimitEntry) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.S
 // +stateify savable
 type shmLimitFile struct {
 	kernfs.DynamicBytesFile
-	name    string
+	entry   *shmLimitEntry
 	sysctls *kernel.IPCSysctls
+}
+
+// Invalidate implements kernel.IPCSysctlEntry.Invalidate.
+//
+// +checklocksexclude:f.entry.mu
+func (f *shmLimitFile) Invalidate(context.Context) {
+	f.entry.mu.Lock()
+	delete(f.entry.files, f.sysctls)
+	f.entry.mu.Unlock()
 }
 
 // RegisterDentry implements kernfs.Inode.RegisterDentry.
@@ -515,7 +536,7 @@ func (f *shmLimitFile) limit() (*atomicbitops.Uint64, uint64, error) {
 	if r == nil {
 		return nil, 0, linuxerr.ENOENT
 	}
-	switch f.name {
+	switch f.entry.name {
 	case "shmmax":
 		return &r.MaxSegmentBytes, math.MaxUint64, nil
 	case "shmall":
@@ -523,7 +544,7 @@ func (f *shmLimitFile) limit() (*atomicbitops.Uint64, uint64, error) {
 	case "shmmni":
 		return &r.MaxSegments, 32768, nil
 	}
-	panic("unexpected shared memory control " + f.name)
+	panic("unexpected shared memory control " + f.entry.name)
 }
 
 // +stateify savable

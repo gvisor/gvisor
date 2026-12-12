@@ -1344,6 +1344,37 @@ func TestShmLimitRetiredInodeMetadata(t *testing.T) {
 	}
 }
 
+func TestShmLimitReleasesRetiredInode(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	const dirPath = "/proc/sys/kernel"
+	dir := sysDirAt(t, s, dirPath)
+	retired := func() weak.Pointer[shmLimitFile] {
+		k := kernel.KernelFromContext(s.Ctx)
+		ns := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+		ns.SetInode(k.GetNamespaceInode(s.Ctx, ns).(*nsfs.Inode))
+		defer ns.DecRef(s.Ctx)
+		args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+		ctx := args.NewContext(k)
+		dirents := s.WithTemporaryContext(ctx).ListDirents(s.PathOpAtRoot(dirPath)).Dirents()
+		inode, err := dir.Lookup(ctx, "shmall")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inode.DecRef(ctx)
+		f := inode.(*shmLimitFile)
+		if got := dirents["shmall"].Ino; got != f.Ino() {
+			t.Fatalf("getdents inode = %d, lookup inode = %d", got, f.Ino())
+		}
+		return weak.Make(f)
+	}()
+	runtime.GC()
+	if retired.Value() != nil {
+		t.Error("getdents kept the retired shmall inode alive until another namespace lookup")
+	}
+}
+
 func TestShmLimitDoesNotRetainNamespace(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
