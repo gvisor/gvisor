@@ -80,8 +80,9 @@ func (f *logSysctl) Open(_ context.Context, rp *vfs.ResolvingPath, d *kernfs.Den
 	fd := &logSysctlFD{src: f}
 	fd.LockFD.Init(f.Locks())
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
-		UseDentryMetadata: true,
-		DenySpliceIn:      true,
+		UseDentryMetadata:       true,
+		DenySpliceIn:            true,
+		DeferScalarIOTruncation: true,
 	}); err != nil {
 		return nil, err
 	}
@@ -106,6 +107,7 @@ func (fd *logSysctlFD) PRead(ctx context.Context, dst usermem.IOSequence, offset
 	if err := checkLogSysctlRange(offset, dst.NumBytes()); err != nil {
 		return 0, err
 	}
+	dst = dst.TakeFirst(linux.MAX_RW_COUNT)
 	if err := kernel.CheckLogIterFlags(opts.Flags); err != nil {
 		return 0, err
 	}
@@ -165,6 +167,7 @@ func (fd *logSysctlFD) write(ctx context.Context, src usermem.IOSequence, offset
 	if err := checkLogSysctlRange(*offset, src.NumBytes()); err != nil {
 		return 0, err
 	}
+	src = src.TakeFirst(linux.MAX_RW_COUNT)
 	if err := kernel.CheckLogIterFlags(opts.Flags); err != nil {
 		return 0, err
 	}

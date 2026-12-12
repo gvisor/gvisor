@@ -569,6 +569,23 @@ TEST_F(KmsgTest, PrintkSetsDefaultMessagePriority) {
   EXPECT_THAT(record, ::testing::StartsWith("11,"));
 }
 
+TEST_F(KmsgTest, SysctlChecksScalarPositionBeforeTruncatingCount) {
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kPrintk, O_RDWR));
+  const size_t limit = std::numeric_limits<int>::max() & ~(kPageSize - 1);
+  const off_t offset = kMaxOffset - static_cast<off_t>(limit);
+  ASSERT_THAT(lseek(fd.get(), offset, SEEK_SET),
+              SyscallSucceedsWithValue(offset));
+  void* buf = reinterpret_cast<void*>(kPageSize);
+  EXPECT_THAT(syscall(SYS_read, fd.get(), buf, limit + 1),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_write, fd.get(), buf, limit + 1),
+              SyscallFailsWithErrno(EINVAL));
+  struct iovec iov = {buf, limit + 1};
+  EXPECT_THAT(readv(fd.get(), &iov, 1), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(writev(fd.get(), &iov, 1), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(offset));
+}
+
 TEST_F(KmsgTest, SysctlWritesRecheckCurrentEffectiveUID) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
   const FileDescriptor printk =
@@ -584,6 +601,12 @@ TEST_F(KmsgTest, SysctlWritesRecheckCurrentEffectiveUID) {
   EXPECT_THAT(write(printk.get(), "3\n", 2), SyscallFailsWithErrno(EPERM));
   EXPECT_THAT(write(mode.get(), "off\n", 4), SyscallFailsWithErrno(EPERM));
   EXPECT_THAT(write(restriction.get(), "1\n", 2), SyscallFailsWithErrno(EPERM));
+  const size_t limit = std::numeric_limits<int>::max() & ~(kPageSize - 1);
+  const off_t offset = kMaxOffset - static_cast<off_t>(limit);
+  ASSERT_THAT(lseek(printk.get(), offset, SEEK_SET),
+              SyscallSucceedsWithValue(offset));
+  EXPECT_THAT(syscall(SYS_write, printk.get(), kPageSize, limit + 1),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 TEST_F(KmsgTest, DmesgRestrictionChecksOpenerAndSyscallCredentials) {
