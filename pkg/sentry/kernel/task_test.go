@@ -338,6 +338,36 @@ func TestShmRemapMemlockCharge(t *testing.T) {
 	}
 }
 
+// TestShmAttachAfterOwnershipTransfer checks creator classes after IPC_SET.
+func TestShmAttachAfterOwnershipTransfer(t *testing.T) {
+	s := newShmAttachmentTest(t, uint64(hostarch.PageSize))
+	ctx := s.ctx
+	creator := auth.CredentialsFromContext(ctx)
+	ds := linux.ShmidDS{ShmPerm: linux.IPCPerm{UID: 1001, GID: 1001, Mode: 0600}}
+	if err := s.seg.Set(ctx, &ds); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.attach(ctx, 0, shm.AttachOpts{}); err != nil {
+		t.Errorf("creator shmat with mode 0600: %v", err)
+	}
+
+	ds.ShmPerm.Mode = 0060
+	if err := s.seg.Set(ctx, &ds); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.attach(ctx, 0, shm.AttachOpts{}); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("creator shmat with mode 0060 = %v, want EACCES", err)
+	}
+	member := auth.NewUserCredentials(1002, 1002, []auth.KGID{creator.EffectiveKGID}, nil, creator.UserNamespace)
+	if _, err := s.attach(auth.ContextWithCredentials(ctx, member), 0, shm.AttachOpts{}); err != nil {
+		t.Errorf("creator group shmat with mode 0060: %v", err)
+	}
+	other := auth.NewUserCredentials(1002, 1002, nil, nil, creator.UserNamespace)
+	if _, err := s.attach(auth.ContextWithCredentials(ctx, other), 0, shm.AttachOpts{}); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("unrelated shmat with mode 0060 = %v, want EACCES", err)
+	}
+}
+
 func TestUnshareIPCQueueInitFailurePreservesSegment(t *testing.T) {
 	testFailedUnsharePreservesSegment(t, func(task *Task) {
 		for {

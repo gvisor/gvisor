@@ -128,9 +128,9 @@ func (o *Object) CheckOwnership(creds *auth.Credentials) bool {
 // Preconditions: The containing mechanism's mutex must be held.
 func (o *Object) CheckPermissions(creds *auth.Credentials, req vfs.AccessTypes) bool {
 	perms := uint16(o.Mode.Permissions())
-	if o.OwnerUID == creds.EffectiveKUID {
+	if o.OwnerUID == creds.EffectiveKUID || o.CreatorUID == creds.EffectiveKUID {
 		perms >>= 6
-	} else if creds.InGroup(o.OwnerGID) {
+	} else if creds.InGroup(o.OwnerGID) || creds.InGroup(o.CreatorGID) {
 		perms >>= 3
 	}
 
