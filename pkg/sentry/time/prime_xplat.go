@@ -173,12 +173,8 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	}
 	newest, err := c.ref.lowOverheadSample()
 	if err != nil {
-		haveSample := len(c.ref.samples) != 0
 		c.mu.Unlock()
 		p.takeFirstPriming()
-		if haveSample {
-			return UpdateResult{}
-		}
 		return p.updateNonMonotonic(parked, 0)
 	}
 	// If this early Update ran before minBootSampleInterval elapsed since boot

@@ -400,6 +400,31 @@ func TestEarlyPrimeRetryKeepsFirstOrdinarySample(t *testing.T) {
 	}
 }
 
+func TestScheduledTickCalibratesDespiteMonotonicFailure(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+	fake.advance(stdtime.Millisecond, freq)
+	if res := p.Update(true); !p.PrimingPending() || res.MonotonicOk {
+		t.Fatalf("first update did not leave priming pending: %+v", res)
+	}
+	fake.advance(ApproxUpdateInterval, freq)
+	failed := Monotonic
+	fake.fail = &failed
+	res := p.Update(false)
+	if res.MonotonicOk || !res.RealtimeOk || !res.MonotonicRawOk || res.Realtime.Frequency != freq || res.MonotonicRaw.Frequency != freq {
+		t.Fatalf("monotonic failure interfered with independent calibrations: %+v", res)
+	}
+	if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+		t.Fatalf("snapshot at first tick = (%+v, %v), want %d Hz", snap, ok, freq)
+	}
+	fake.fail = nil
+	fake.advance(ApproxUpdateInterval, freq)
+	if res := p.Update(false); !res.MonotonicOk || res.Monotonic.Frequency != freq {
+		t.Fatalf("monotonic lost its original sample: %+v", res)
+	}
+}
+
 func TestPrimeSampleFailurePreservesCalibration(t *testing.T) {
 	const freq = 3_000_000_000
 	for _, fail := range []ClockID{Monotonic, Realtime, MonotonicRaw} {
