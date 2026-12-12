@@ -420,7 +420,7 @@ type dispatchTestContext struct {
 	bridge   *stack.BridgeEndpoint
 	ch1, ch2 *channel.Endpoint
 	// classifying is whether port 1 classifies frames itself, as the ethernet
-	// wrapper does. Otherwise port 1 behaves like a tap, fdbased, xdp or
+	// wrapper does. Otherwise port 1 behaves like an fdbased, xdp or
 	// sharedmem port, which leave the packet type unset.
 	classifying bool
 	passedUp    []tcpip.PacketType
@@ -489,7 +489,7 @@ func newDispatchTestContext(t *testing.T, classifying bool) *dispatchTestContext
 
 // injectFromPort1 injects a frame into port 1. A port
 // that doesn't classify frames delivers them with the ethernet header already
-// in the link header, as a tap does.
+// in the link header.
 func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto tcpip.NetworkProtocolNumber, payload []byte) {
 	pkt := makeEthernetFrame(src, dst, proto, payload)
 	defer pkt.DecRef()

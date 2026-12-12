@@ -178,6 +178,9 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 			name:     name,
 			isTap:    prefix == "tap",
 		}
+		if endpoint.isTap {
+			endpoint.SetLinkAddress(tcpip.GetRandMacAddr())
+		}
 		endpoint.InitRefs()
 		endpoint.Endpoint.LinkEPCapabilities = linkCaps
 		if endpoint.name == "" {
@@ -306,6 +309,9 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	defer pkt.DecRef()
 	pkt.Data().MergeBuffer(&data)
 	copy(pkt.LinkHeader().Push(len(ethHdr)), ethHdr)
+	if ethHdr != nil {
+		pkt.PktType = ethHdr.PacketType(endpoint.LinkAddress())
+	}
 	endpoint.InjectInbound(protocol, pkt)
 	return dataLen, nil
 }
