@@ -561,6 +561,31 @@ func TestOutputDNATMatchesPacketPolicy(t *testing.T) {
 	}
 }
 
+func TestUDPConnectChecksSelectedSource(t *testing.T) {
+	s := newFibStack(t, udp.NewProtocol)
+	rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, Src: fibAddr(10, 0, 0, 2), SrcLen: 32}
+	if err := s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	dst := tcpip.FullAddress{Addr: fibAddr(192, 0, 2, 1), Port: 8080}
+	err = ep.Connect(dst)
+	if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
+		t.Fatalf("Connect with automatic source = %v, want prohibited", err)
+	}
+	if err := ep.Bind(tcpip.FullAddress{}); err != nil {
+		t.Fatalf("Bind after rejected connect: %v", err)
+	}
+	err = ep.Connect(dst)
+	if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
+		t.Fatalf("Connect after wildcard bind = %v, want prohibited", err)
+	}
+}
+
 func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
 	dst := fibAddr(192, 0, 2, 1)
 	for _, tc := range []struct {
