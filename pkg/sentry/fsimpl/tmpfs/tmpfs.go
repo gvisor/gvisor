@@ -822,6 +822,9 @@ func (i *inode) decRef(ctx context.Context) {
 			// metadata.
 			pagesDec := impl.data.DropAll(i.fs.mf)
 			impl.inode.fs.unaccountPages(pagesDec)
+			if impl.commitPolicy != nil {
+				impl.commitPolicy.Unreserve(impl.commitBytes)
+			}
 		}
 
 		// Account for deletion of the inode itself

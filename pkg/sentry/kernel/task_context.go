@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/unimpl"
@@ -120,6 +121,11 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		return t.k.RealtimeClock()
 	case limits.CtxLimits:
 		return t.tg.limits
+	case mm.CtxMemoryManager:
+		if !isTaskGoroutine {
+			return nil
+		}
+		return t.MemoryManager()
 	case linux.CtxSignalNoInfoFunc:
 		return func(sig linux.Signal) error {
 			return t.SendSignal(SignalInfoNoInfo(sig, t, t))
@@ -132,6 +138,8 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		return t.k
 	case shm.CtxDeviceID:
 		return t.k.sysVShmDevID
+	case shm.CtxCommitPolicy:
+		return shm.CommitPolicy(t.k.VMPolicy)
 	case uniqueid.CtxGlobalUniqueID:
 		return t.k.UniqueID()
 	case uniqueid.CtxGlobalUniqueIDProvider:
