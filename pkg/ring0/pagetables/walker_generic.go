@@ -21,12 +21,14 @@ type Visitor interface {
 	visit(start uintptr, pte *PTE, align uintptr) bool
 
 	// requiresAlloc indicates that new entries should be allocated within
-	// the walked range.
+	// the walked range. It implies mutates.
 	requiresAlloc() bool
 
-	// requiresSplit indicates that entries in the given range should be
-	// split if they are huge or jumbo pages.
-	requiresSplit() bool
+	// mutates indicates that the visitor modifies the mapping. It is
+	// true only for mapping edits: the walker may split large leaves
+	// and reclaim empty subtables only for a mutating visitor, and
+	// read-only callbacks must not write PTEs.
+	mutates() bool
 }
 
 // Walker walks page tables.
@@ -100,11 +102,13 @@ func (w *Walker) iterateRange(start, end uintptr) {
 	}
 }
 
-// next returns the next address quantized by the given size.
+// addrEnd returns the next size-aligned boundary after addr, or end,
+// whichever comes first, without forming an overflowing exclusive address.
+//
+// Precondition: addr <= end.
+// Precondition: size is a power of two.
 //
 //go:nosplit
-func next(start uintptr, size uintptr) uintptr {
-	start &= ^(size - 1)
-	start += size
-	return start
+func addrEnd(addr, end, size uintptr) uintptr {
+	return addr + min(end-addr, size-(addr&(size-1)))
 }

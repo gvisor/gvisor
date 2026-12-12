@@ -114,6 +114,9 @@ func (mf *frontendFDMemmapFile) MemoryType() hostarch.MemoryType {
 	return mf.memType
 }
 
+// RequiresWholeASMapping implements memmap.WholeASMappingFile.
+func (*frontendFDMemmapFile) RequiresWholeASMapping() {}
+
 // DataFD implements memmap.File.DataFD.
 func (mf *frontendFDMemmapFile) DataFD(fr memmap.FileRange) (int, error) {
 	return mf.FD(), nil

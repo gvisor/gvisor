@@ -149,6 +149,7 @@ func (s *State) Fork() State {
 	return State{
 		Regs:    s.Regs,
 		fpState: s.fpState.Fork(),
+		fault:   s.fault,
 	}
 }
 
