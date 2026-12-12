@@ -208,11 +208,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 		return nil, linuxerr.EINVAL
 	}
 
-	policy := ctx.Value(CtxCommitPolicy).(CommitPolicy)
-	if flags&linux.SHM_NORESERVE != 0 && !policy.StrictOvercommit() {
-		policy = nil
-	}
-	s, err := r.newShmLocked(ctx, pid, key, mode, size, sizeAligned, policy)
+	s, err := r.newShmLocked(ctx, pid, key, flags, size, sizeAligned)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +221,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 // newShmLocked creates a new segment in the registry.
 //
 // +checklocks:r.reg.Mu
-func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, mode linux.FileMode, size, effectiveSize uint64, policy CommitPolicy) (*Shm, error) {
+func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, flags int32, size, effectiveSize uint64) (*Shm, error) {
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	if mf == nil {
 		panic(fmt.Sprintf("context.Context %T lacks non-nil value for key %T", ctx, pgalloc.CtxMemoryFile))
@@ -235,12 +231,14 @@ func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, mod
 		panic(fmt.Sprintf("context.Context %T lacks value for key %T", ctx, CtxDeviceID))
 	}
 
-	if policy != nil && !policy.Reserve(mf, effectiveSize) {
+	policy := ctx.Value(CtxCommitPolicy).(CommitPolicy)
+	deferred := flags&linux.SHM_NORESERVE != 0 && !policy.StrictOvercommit()
+	if !deferred && !policy.Reserve(mf, effectiveSize) {
 		return nil, linuxerr.ENOMEM
 	}
 	fr, err := mf.Allocate(effectiveSize, pgalloc.AllocOpts{Kind: usage.Anonymous, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
 	if err != nil {
-		if policy != nil {
+		if !deferred {
 			policy.Unreserve(effectiveSize)
 		}
 		return nil, err
@@ -254,10 +252,13 @@ func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, mod
 		devID:         devID,
 		size:          size,
 		effectiveSize: effectiveSize,
-		obj:           ipc.NewObject(r.reg.UserNS, key, creator, creator, mode),
+		obj:           ipc.NewObject(r.reg.UserNS, key, creator, creator, linux.FileMode(flags&0777)),
 		fr:            fr,
 		creatorPID:    pid,
 		changeTime:    ktime.NowFromContext(ctx),
+	}
+	if deferred {
+		shm.deferred = &pageCharges{words: make(map[uint64]uint64)}
 	}
 	if err := r.reg.Register(shm); err != nil {
 		shm.releaseBacking()
@@ -346,6 +347,15 @@ func (r *Registry) Release(ctx context.Context) {
 	}
 }
 
+// +stateify savable
+type pageCharges struct {
+	mu sync.Mutex `state:"nosave"`
+	// +checklocks:mu
+	words map[uint64]uint64
+	// +checklocks:mu
+	bytes uint64
+}
+
 // Shm represents a single shared memory segment.
 //
 // Shm segments are backed directly by an allocation from platform memory.
@@ -377,6 +387,7 @@ type Shm struct {
 	mf *pgalloc.MemoryFile `state:"nosave"`
 
 	commitPolicy CommitPolicy
+	deferred     *pageCharges
 
 	// registry points to the shm registry containing this segment. Immutable.
 	registry *Registry
@@ -516,8 +527,14 @@ func (s *Shm) DecRef(ctx context.Context) {
 
 func (s *Shm) releaseBacking() {
 	s.mf.DecRef(s.fr)
-	if s.commitPolicy != nil {
-		s.commitPolicy.Unreserve(s.effectiveSize)
+	charged := s.effectiveSize
+	if c := s.deferred; c != nil {
+		c.mu.Lock()
+		charged = c.bytes
+		c.mu.Unlock()
+	}
+	if charged != 0 {
+		s.commitPolicy.Unreserve(charged)
 	}
 }
 
@@ -574,21 +591,42 @@ func (*Shm) CopyMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange
 
 // Translate implements memmap.Mappable.Translate.
 func (s *Shm) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	if required.Start >= s.effectiveSize {
+		return nil, &memmap.BusError{linuxerr.EFAULT}
+	}
 	var err error
-	if required.End > s.fr.Length() {
+	if required.End > s.effectiveSize {
 		err = &memmap.BusError{linuxerr.EFAULT}
 	}
-	if source := optional.Intersect(memmap.MappableRange{0, s.fr.Length()}); source.Length() != 0 {
-		return []memmap.Translation{
-			{
-				Source: source,
-				File:   s.mf,
-				Offset: s.fr.Start + source.Start,
-				Perms:  hostarch.AnyAccess,
-			},
-		}, err
+	source := optional.Intersect(memmap.MappableRange{0, s.effectiveSize})
+	if c := s.deferred; c != nil {
+		source = source.Intersect(required)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for off := source.Start; off < source.End; off += uint64(hostarch.PageSize) {
+			page := off >> hostarch.PageShift
+			word, mask := page/64, uint64(1)<<(page%64)
+			if c.words[word]&mask != 0 {
+				continue
+			}
+			if !s.commitPolicy.Reserve(s.mf, uint64(hostarch.PageSize)) {
+				source.End = off
+				err = &memmap.BusError{linuxerr.ENOSPC}
+				break
+			}
+			c.words[word] |= mask
+			c.bytes += uint64(hostarch.PageSize)
+		}
 	}
-	return nil, err
+	if source.Length() == 0 {
+		return nil, err
+	}
+	return []memmap.Translation{{
+		Source: source,
+		File:   s.mf,
+		Offset: s.fr.Start + source.Start,
+		Perms:  hostarch.AnyAccess,
+	}}, err
 }
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.

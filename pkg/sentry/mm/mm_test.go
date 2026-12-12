@@ -219,6 +219,79 @@ func TestSysVShmNoReserve(t *testing.T) {
 	}
 }
 
+func TestSysVShmNoReserveFaults(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+	mm.policy.OvercommitMemory.Store(1)
+	mm.policy.OvercommitRatio.Store(0)
+	var addrs [2]hostarch.Addr
+	func() {
+		s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, 65*pageSize, 0600|linux.SHM_NORESERVE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.DecRef(ctx)
+		mm.policy.OvercommitMemory.Store(2)
+		opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range addrs {
+			addrs[i], err = mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.MarkDestroyed(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	wantBusError := func(addr hostarch.Addr) {
+		t.Helper()
+		err := mm.HandleUserFault(ctx, addr, hostarch.Write, 0)
+		if bus, ok := err.(*memmap.BusError); !ok || !linuxerr.Equals(linuxerr.ENOSPC, bus.Err) {
+			t.Fatalf("write fault at %#x: got %v, want BusError(ENOSPC)", addr, err)
+		}
+	}
+	wantBusError(addrs[0])
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("failed fault charged %d bytes", got)
+	}
+	mm.policy.OvercommitMemory.Store(1)
+	if _, err := mm.CopyOut(ctx, addrs[0], []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitMemory.Store(2)
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, addrs[1], buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Fatalf("reading charged page through alias: got %v, %v, want [42], nil", buf, err)
+	}
+	wantBusError(addrs[0] + pageSizeAddr)
+	wantBusError(addrs[1] + 64*pageSizeAddr)
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Fatalf("one page through two attachments charged %d bytes, want %d", got, pageSize)
+	}
+	mm.policy.OvercommitMemory.Store(1)
+	if _, err := mm.CopyIn(ctx, addrs[1]+64*pageSizeAddr, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.DetachShm(ctx, addrs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+		t.Fatalf("first detach left %d committed bytes, want %d", got, 2*pageSize)
+	}
+	if err := mm.DetachShm(ctx, addrs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("final detach left %d committed bytes", got)
+	}
+}
+
 func TestSysVShmExactCommitLimit(t *testing.T) {
 	ctx := contexttest.Context(t).(*contexttest.TestContext)
 	policy := NewVMPolicy()
