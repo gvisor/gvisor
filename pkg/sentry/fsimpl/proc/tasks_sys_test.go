@@ -50,6 +50,36 @@ func (src *releaseIPCOnCopy) CopyIn(ctx context.Context, addr hostarch.Addr, dst
 	return src.IO.CopyIn(ctx, addr, dst, opts)
 }
 
+// TestShmRmidForcedStatx checks zero size and blocks by path and descriptor.
+func TestShmRmidForcedStatx(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	const path = "/proc/sys/kernel/shm_rmid_forced"
+	const mask = linux.STATX_SIZE | linux.STATX_BLOCKS
+	opts := vfs.StatOptions{Mask: mask}
+	byPath, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &opts)
+	if err != nil {
+		t.Fatalf("StatAt: %v", err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenAt: %v", err)
+	}
+	defer fd.DecRef(s.Ctx)
+	byFD, err := fd.Stat(s.Ctx, opts)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	check := func(name string, stat *linux.Statx) {
+		t.Helper()
+		if stat.Mask&mask != mask || stat.Size != 0 || stat.Blocks != 0 {
+			t.Errorf("statx by %s: mask = %#x, size = %d, blocks = %d, want mask including %#x and both values zero", name, stat.Mask, stat.Size, stat.Blocks, mask)
+		}
+	}
+	check("path", &byPath)
+	check("fd", &byFD)
+}
+
 func TestShmRmidForcedWriteDuringUnregister(t *testing.T) {
 	userNS := auth.NewRootUserNamespace()
 	ctx := auth.ContextWithCredentials(context.Background(), auth.NewRootCredentials(userNS))

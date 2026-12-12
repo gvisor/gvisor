@@ -161,7 +161,12 @@ func (i *shmRmidForcedInode) Stat(ctx context.Context, fs *vfs.Filesystem, opts 
 	if !i.registry.RmidForcedRegistered() {
 		return linux.Statx{}, linuxerr.ENOENT
 	}
-	return i.InodeAttrs.Stat(ctx, fs, opts)
+	stat, err := i.InodeAttrs.Stat(ctx, fs, opts)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	stat.Mask |= linux.STATX_SIZE | linux.STATX_BLOCKS
+	return stat, nil
 }
 
 func (i *shmRmidForcedInode) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *auth.Credentials, opts vfs.SetStatOptions) error {
