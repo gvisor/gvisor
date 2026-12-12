@@ -205,7 +205,7 @@ func (s *Stack) arpReplyForTarget(nicID tcpip.NICID, sender, target netip.Addr) 
 	if broadcast || sender.IsUnspecified() || !isNICForwarding(nic, header.IPv4ProtocolNumber) {
 		return arpNoReply
 	}
-	if s.ipv4AllDevices[IPv4ProxyARP] == 0 && nic.ipv4Device[IPv4ProxyARP] == 0 {
+	if s.ipv4AllDevices.values[IPv4ProxyARP] == 0 && nic.ipv4Device.values[IPv4ProxyARP] == 0 {
 		_, published := nic.proxyARP[target]
 		_, unbound := s.proxyARP[target]
 		if !published && !unbound {

@@ -60,7 +60,7 @@ func (s *Stack) RestoreNamespacePolicy(p *NamespacePolicy) tcpip.Error {
 	s.mu.Lock()
 	s.ipv4AllDevices, s.ipv4DefaultDevice = p.allDevices, p.defaultDevice
 	s.proxyARP = maps.Clone(p.proxyARP)
-	s.reversePathConfigured.Store(p.allDevices[IPv4RPFilter] != 0 || p.defaultDevice[IPv4RPFilter] != 0)
+	s.reversePathConfigured.Store(p.allDevices.values[IPv4RPFilter] != 0 || p.defaultDevice.values[IPv4RPFilter] != 0)
 	s.mu.Unlock()
 	s.routeMu.Lock()
 	s.fibRules.rules4 = slices.Clone(p.rules.rules4)

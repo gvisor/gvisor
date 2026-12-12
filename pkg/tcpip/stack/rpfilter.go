@@ -34,7 +34,10 @@ const (
 )
 
 // +stateify savable
-type ipv4DeviceConfig [ipv4DeviceSettingCount]int32
+type ipv4DeviceConfig struct {
+	values  [ipv4DeviceSettingCount]int32
+	written [ipv4DeviceSettingCount]bool
+}
 
 // IPv4DeviceRegistration identifies one registration of an IPv4 sysctl
 // directory. Renaming a device unregisters the directory, even if the same
@@ -65,7 +68,7 @@ func (s *Stack) OpenIPv4Device(name string) (*IPv4DeviceRegistration, tcpip.Erro
 	return nil, &tcpip.ErrUnknownDevice{}
 }
 
-// IPv4DeviceSetting returns a setting for all devices, new devices (default),
+// IPv4DeviceSetting returns a setting for all devices, the default,
 // or the named device.
 func (s *Stack) IPv4DeviceSetting(name string, setting IPv4DeviceSetting) (int32, tcpip.Error) {
 	return (&IPv4DeviceRegistration{name: name}).Read(s, setting)
@@ -90,11 +93,11 @@ func (r *IPv4DeviceRegistration) Read(s *Stack, setting IPv4DeviceSetting) (int3
 	if err != nil {
 		return 0, err
 	}
-	return config[setting], nil
+	return config.values[setting], nil
 }
 
-// SetIPv4DeviceSetting sets a device value. The default is copied into new
-// devices; changing it does not affect existing devices.
+// SetIPv4DeviceSetting sets a device value. Changes to the default also
+// update devices on which the setting has not been written.
 func (s *Stack) SetIPv4DeviceSetting(name string, setting IPv4DeviceSetting, value int32) tcpip.Error {
 	return (&IPv4DeviceRegistration{name: name}).Write(s, setting, value)
 }
@@ -110,7 +113,15 @@ func (r *IPv4DeviceRegistration) Write(s *Stack, setting IPv4DeviceSetting, valu
 	if err != nil {
 		return err
 	}
-	config[setting] = value
+	config.values[setting] = value
+	config.written[setting] = true
+	if config == &s.ipv4DefaultDevice {
+		for _, n := range s.nics {
+			if !n.ipv4Device.written[setting] {
+				n.ipv4Device.values[setting] = value
+			}
+		}
+	}
 	if setting == IPv4RPFilter && value != 0 {
 		s.reversePathConfigured.Store(true)
 	}
@@ -151,8 +162,8 @@ func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, flow 
 		s.mu.RUnlock()
 		return false
 	}
-	mode := max(s.ipv4AllDevices[IPv4RPFilter], nic.ipv4Device[IPv4RPFilter])
-	useMark := s.ipv4AllDevices[IPv4SourceValidMark] != 0 || nic.ipv4Device[IPv4SourceValidMark] != 0
+	mode := max(s.ipv4AllDevices.values[IPv4RPFilter], nic.ipv4Device.values[IPv4RPFilter])
+	useMark := s.ipv4AllDevices.values[IPv4SourceValidMark] != 0 || nic.ipv4Device.values[IPv4SourceValidMark] != 0
 	s.mu.RUnlock()
 	if mode == 0 {
 		return true

@@ -918,6 +918,41 @@ func TestFIBUnspecifiedAddrsAndInvalidPrefix(t *testing.T) {
 	}
 }
 
+func TestIPv4DeviceDefaultPropagation(t *testing.T) {
+	s := newFibStack(t)
+	wg, err := s.OpenIPv4Device("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wg.Write(s, stack.IPv4RPFilter, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetIPv4DeviceSetting("eth0", stack.IPv4ProxyARP, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(name string, setting stack.IPv4DeviceSetting, want int32) {
+		t.Helper()
+		if got, err := s.IPv4DeviceSetting(name, setting); err != nil || got != want {
+			t.Errorf("IPv4DeviceSetting(%q, %d) = (%d, %v), want (%d, nil)", name, setting, got, err, want)
+		}
+	}
+	for _, value := range []int32{1, 2} {
+		for _, setting := range []stack.IPv4DeviceSetting{stack.IPv4RPFilter, stack.IPv4SourceValidMark, stack.IPv4ProxyARP} {
+			if err := s.SetIPv4DeviceSetting("default", setting, value); err != nil {
+				t.Fatalf("setting default %d to %d: %v", setting, value, err)
+			}
+			check("all", setting, 0)
+		}
+		check("eth0", stack.IPv4RPFilter, value)
+		check("wg0", stack.IPv4RPFilter, 0)
+		check("eth0", stack.IPv4SourceValidMark, value)
+		check("wg0", stack.IPv4SourceValidMark, value)
+		check("eth0", stack.IPv4ProxyARP, 0)
+		check("wg0", stack.IPv4ProxyARP, value)
+	}
+}
+
 func TestReversePathWithSourceValidMark(t *testing.T) {
 	s := newFibStack(t)
 	peer := fibAddr(198, 51, 100, 2)
@@ -941,6 +976,7 @@ func TestReversePathWithSourceValidMark(t *testing.T) {
 	if s.SourceAddressValid(fibWG0, peer, local, stack.RouteFlow{}, header.UDPProtocolNumber) {
 		t.Fatal("unmarked packet incorrectly used the marked reverse route")
 	}
+
 }
 
 func TestRestoreNamespacePolicyDoesNotReattachRoutesToReusedNICID(t *testing.T) {
