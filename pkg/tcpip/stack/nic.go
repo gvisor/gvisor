@@ -548,7 +548,9 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer) tcpip.Error {
 	size := uint64(pkt.Size())
 	if err := n.qDisc.WritePacket(pkt); err != nil {
 		if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
+			n.packetStatsMu.RLock()
 			n.stats.txPacketsDroppedNoBufferSpace.Increment()
+			n.packetStatsMu.RUnlock()
 		}
 		return err
 	}

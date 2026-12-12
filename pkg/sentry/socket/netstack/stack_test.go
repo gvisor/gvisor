@@ -34,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo"
 	"gvisor.dev/gvisor/pkg/tcpip/link/veth"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -89,6 +90,39 @@ func TestVethCountsEthernetFrame(t *testing.T) {
 			t.Errorf("veth RX bytes = %d, want %d", got, frameSize)
 		}
 	})
+}
+
+func TestLinkStatsReportTransmitDrops(t *testing.T) {
+	s := netstack.NewStack(stack.New(stack.Options{}), 1)
+	defer s.Stack.Destroy()
+	ep := channel.New(1, 1500, "")
+	q := fifo.New(ep, 1, 0)
+	if err := s.Stack.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "eth0", QDisc: q}); err != nil {
+		q.Close()
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	if err := s.Stack.CreateNIC(2, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	before := s.Interfaces()[1].Stats
+	err := s.Stack.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, 64)))
+	if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok {
+		t.Fatalf("WriteRawPacket = %v, want ErrNoBufferSpace", err)
+	}
+	ifaces := s.Interfaces()
+	if got, want := *ifaces[1].Stats, (inet.LinkStats{7: 1}); got != want {
+		t.Errorf("link counters = %v, want %v", got, want)
+	}
+	if before[7] != 0 || ifaces[2].Stats[7] != 0 {
+		t.Errorf("unexpected drops: earlier snapshot = %d, other NIC = %d", before[7], ifaces[2].Stats[7])
+	}
+	var dev inet.StatDev
+	if err := s.Statistics(&dev, "eth0"); err != nil {
+		t.Fatalf("Statistics: %v", err)
+	}
+	if dev[11] != 1 {
+		t.Errorf("/proc/net/dev tx_dropped = %d, want 1", dev[11])
+	}
 }
 
 func TestLinkStatsDuringTraffic(t *testing.T) {
