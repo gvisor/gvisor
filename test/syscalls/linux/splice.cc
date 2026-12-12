@@ -535,6 +535,31 @@ TEST(SpliceTest, FromPipeOffset) {
   EXPECT_EQ(memcmp(rbuf.data() + kPageSize / 2, buf.data(), kPageSize / 2), 0);
 }
 
+TEST(SpliceTest, SpliceAndTeeSignalOnReaderlessOutput) {
+  int src[2], dst[2];
+  ASSERT_THAT(pipe(src), SyscallSucceeds());
+  const FileDescriptor in(src[0]);
+  const FileDescriptor writer(src[1]);
+  ASSERT_THAT(pipe(dst), SyscallSucceeds());
+  const FileDescriptor out(dst[1]);
+  ASSERT_THAT(close(dst[0]), SyscallSucceeds());
+  ASSERT_THAT(write(writer.get(), "x", 1), SyscallSucceedsWithValue(1));
+
+  sigset_t mask;
+  ASSERT_THAT(sigemptyset(&mask), SyscallSucceeds());
+  ASSERT_THAT(sigaddset(&mask, SIGPIPE), SyscallSucceeds());
+  const auto restore =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+  const struct timespec zero = {};
+  EXPECT_THAT(splice(in.get(), nullptr, out.get(), nullptr, 1, 0),
+              SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+  EXPECT_THAT(tee(in.get(), out.get(), 1, 0), SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+}
+
 TEST(SpliceTest, TwoPipes) {
   // Create two new pipes.
   int first[2], second[2];

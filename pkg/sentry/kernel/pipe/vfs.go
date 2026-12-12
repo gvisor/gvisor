@@ -552,6 +552,9 @@ func spliceOrTee(ctx context.Context, dst, src *VFSPipeFD, count int64, removeFr
 	n, err := dst.pipe.spliceFromPipeLocked(src.pipe, count, removeFromSrc)
 	secondLocked.mu.NestedUnlock(pipeLockPipe)
 	firstLocked.mu.Unlock()
+	if err == unix.EPIPE {
+		sendSIGPIPE(ctx)
+	}
 
 	if n > 0 {
 		dst.pipe.queue.Notify(waiter.ReadableEvents)
