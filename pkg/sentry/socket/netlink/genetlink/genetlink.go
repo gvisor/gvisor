@@ -34,7 +34,7 @@ import (
 
 const (
 	// ControllerID is GENL_ID_CTRL, the family ID of the controller.
-	ControllerID = 0x10
+	ControllerID = linux.GENL_ID_CTRL
 
 	// firstDynamicID is the first family ID that RegisterFamily assigns.
 	firstDynamicID = ControllerID + 3
