@@ -142,6 +142,24 @@ func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
 	}
 }
 
+func TestConntrackPointDeleteRequiresIPFamily(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	entry := addUDPFlow(t, ct, linux.AF_INET)
+	for _, family := range []uint8{linux.AF_UNSPEC, linux.AF_UNIX} {
+		msg := conntrackDeleteMessage(family, linux.NLM_F_REQUEST)
+		msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(entry.Original, false))
+		msg.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, nil)
+		if err := processConntrack(context.Background(), nil, st, msg, nil); err != syserr.ErrNotSupported {
+			t.Errorf("point delete with family %d: got %v, want EOPNOTSUPP", family, err)
+		}
+		if _, ok := ct.Lookup(entry.Original); !ok {
+			t.Fatalf("point delete with family %d removed the connection", family)
+		}
+	}
+}
+
 func TestConntrackDeleteRejectsShortReply(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Destroy)
