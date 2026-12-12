@@ -21,9 +21,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
-// NeighborCacheSize is the size of the neighborCache. Exceeding this size will
-// result in the least recently used entry being evicted.
-const NeighborCacheSize = 512 // max entries per interface
+// NeighborCacheSize is the per-interface cache limit for link protocols other than IPv4 and IPv6.
+const NeighborCacheSize = 512
 
 // NeighborStats holds metrics for the neighbor table.
 type NeighborStats struct {
@@ -39,7 +38,7 @@ type dynamicCacheEntry struct {
 	// count tracks the amount of dynamic entries in the cache. This is
 	// needed since static entries do not count towards the LRU cache
 	// eviction strategy.
-	count uint16
+	count uint32
 }
 
 // +stateify savable
@@ -52,10 +51,11 @@ type neighborCacheMu struct {
 	dynamic dynamicCacheEntry
 }
 
-// neighborCache maps IP addresses to link addresses. It uses the Least
-// Recently Used (LRU) eviction strategy to implement a bounded cache for
-// dynamically acquired entries. It contains the state machine and configuration
-// for running Neighbor Unreachability Detection (NUD).
+// neighborCache maps IP addresses to link addresses. IPv4/6 caches share a
+// protocol-specific limit, while other protocols retain local eviction using
+// the Least Recently Used (LRU) strategy for dynamically acquired entries. It
+// contains the state machine and configuration for running Neighbor
+// Unreachability Detection (NUD).
 //
 // There are two types of entries in the neighbor cache:
 //  1. Dynamic entries are discovered automatically by neighbor discovery
@@ -73,19 +73,9 @@ type neighborCache struct {
 	mu      neighborCacheMu
 }
 
-// getOrCreateEntry retrieves a cache entry associated with addr. The
-// returned entry is always refreshed in the cache (it is reachable via the
-// map, and its place is bumped in LRU).
-//
-// If a matching entry exists in the cache, it is returned. If no matching
-// entry exists and the cache is full, an existing entry is evicted via LRU,
-// reset to state incomplete, and returned. If no matching entry exists and the
-// cache is not full, a new entry with state incomplete is allocated and
-// returned.
+// getOrCreateEntry returns a cache entry, or nil when the protocol table is at capacity.
 func (n *neighborCache) getOrCreateEntry(remoteAddr netip.Addr) *neighborEntry {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
 	if entry, ok := n.mu.cache[remoteAddr]; ok {
 		entry.mu.RLock()
 		if entry.mu.neigh.State != Static {
@@ -93,23 +83,39 @@ func (n *neighborCache) getOrCreateEntry(remoteAddr netip.Addr) *neighborEntry {
 			n.mu.dynamic.lru.PushFront(entry)
 		}
 		entry.mu.RUnlock()
+		n.mu.Unlock()
 		return entry
 	}
-
-	// The entry that needs to be created must be dynamic since all static
-	// entries are directly added to the cache via addStaticEntry.
-	entry := newNeighborEntry(n, remoteAddr, n.state)
-	if n.mu.dynamic.count == NeighborCacheSize {
+	n.mu.Unlock()
+	table := n.nic.stack.neighborTables.of(n.linkRes.LinkAddressProtocol())
+	if table != nil {
+		table.mu.Lock()
+		defer table.mu.Unlock()
+	}
+	n.mu.RLock()
+	entry := n.mu.cache[remoteAddr]
+	n.mu.RUnlock()
+	if entry != nil {
+		return entry
+	}
+	if table != nil && !table.admitLocked(n.nic.stack.clock) {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if entry, ok := n.mu.cache[remoteAddr]; ok {
+		return entry
+	}
+	if table == nil && n.mu.dynamic.count == NeighborCacheSize {
 		e := n.mu.dynamic.lru.Back()
 		e.mu.Lock()
-
 		delete(n.mu.cache, e.mu.neigh.Addr)
 		n.mu.dynamic.lru.Remove(e)
 		n.mu.dynamic.count--
-
 		e.removeLocked()
 		e.mu.Unlock()
 	}
+	entry = newNeighborEntry(n, remoteAddr, n.state)
 	n.mu.cache[remoteAddr] = entry
 	n.mu.dynamic.lru.PushFront(entry)
 	n.mu.dynamic.count++
@@ -135,6 +141,13 @@ func (n *neighborCache) getOrCreateEntry(remoteAddr netip.Addr) *neighborEntry {
 // packet prompting NUD/link address resolution.
 func (n *neighborCache) entry(remoteAddr, localAddr netip.Addr, onResolve func(LinkResolutionResult)) (*neighborEntry, <-chan struct{}, tcpip.Error) {
 	entry := n.getOrCreateEntry(remoteAddr)
+	if entry == nil {
+		err := &tcpip.ErrNoBufferSpace{}
+		if onResolve != nil {
+			onResolve(LinkResolutionResult{Err: err})
+		}
+		return nil, nil, err
+	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
@@ -280,6 +293,9 @@ func (n *neighborCache) setConfig(config NUDConfigurations) {
 // Validation of the probe is expected to be handled by the caller.
 func (n *neighborCache) handleProbe(remoteAddr netip.Addr, remoteLinkAddr tcpip.LinkAddress) {
 	entry := n.getOrCreateEntry(remoteAddr)
+	if entry == nil {
+		return
+	}
 	entry.mu.Lock()
 	entry.handleProbeLocked(remoteLinkAddr)
 	entry.mu.Unlock()
@@ -312,8 +328,7 @@ func (n *neighborCache) init(nic *nic, r LinkAddressResolver) {
 		linkRes: r,
 	}
 	n.mu.Lock()
-	// Don't presize the map: most caches only ever hold a few entries, and
-	// NeighborCacheSize is enforced as an upper bound by getOrCreateEntry.
+	// Don't presize the map: most caches only ever hold a few entries.
 	n.mu.cache = make(map[netip.Addr]*neighborEntry)
 	n.mu.Unlock()
 }

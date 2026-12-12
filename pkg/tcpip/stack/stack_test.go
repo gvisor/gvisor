@@ -6240,6 +6240,12 @@ func TestSetNICNameSaveRestore(t *testing.T) {
 	if err := s.SetNICName(nicID, renamedName); err != nil {
 		t.Fatalf("SetNICName(%d, %q): %s", nicID, renamedName, err)
 	}
+	if err := s.SetIPv4DeviceSetting(renamedName, stack.IPv4RPFilter, 2); err != nil {
+		t.Fatalf("SetIPv4DeviceSetting(%q, stack.IPv4RPFilter, 2): %s", renamedName, err)
+	}
+	if err := s.SetNeighborGCThreshold(ipv4.ProtocolNumber, 2, 450); err != nil {
+		t.Fatalf("SetNeighborGCThreshold(ipv4.ProtocolNumber, 2, 450): %s", err)
+	}
 
 	// Save and restore the stack.
 	var buf bytes.Buffer
@@ -6256,5 +6262,15 @@ func TestSetNICNameSaveRestore(t *testing.T) {
 	// Verify the restored NIC kept the updated name.
 	if got := restored.FindNICNameFromID(nicID); got != renamedName {
 		t.Errorf("restored FindNICNameFromID(%d) = %q, want %q", nicID, got, renamedName)
+	}
+	if got, err := restored.IPv4DeviceSetting(renamedName, stack.IPv4RPFilter); err != nil {
+		t.Fatalf("restored IPv4DeviceSetting(%q, stack.IPv4RPFilter): %s", renamedName, err)
+	} else if got != 2 {
+		t.Errorf("restored IPv4DeviceSetting(%q, stack.IPv4RPFilter) = %d, want 2", renamedName, got)
+	}
+	if got, err := restored.NeighborGCThreshold(ipv4.ProtocolNumber, 2); err != nil {
+		t.Fatalf("restored NeighborGCThreshold(ipv4.ProtocolNumber, 2): %s", err)
+	} else if got != 450 {
+		t.Errorf("restored NeighborGCThreshold(ipv4.ProtocolNumber, 2) = %d, want 450", got)
 	}
 }
