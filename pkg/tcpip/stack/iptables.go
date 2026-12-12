@@ -368,6 +368,16 @@ type checkTable struct {
 	table   Table
 }
 
+func nftFlowHooks(nft NFTablesInterface, pkt *PacketBuffer) (track, nat bool) {
+	if nft == nil {
+		return false, false
+	}
+	if pkt.NetworkProtocolNumber == header.IPv6ProtocolNumber {
+		return nft.FlowHooks(IP6)
+	}
+	return nft.FlowHooks(IP)
+}
+
 // shouldSkipOrPopulateTables returns true iff IPTables should be skipped.
 //
 // If IPTables should not be skipped, tables will be updated with the
@@ -483,7 +493,7 @@ func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string, nft NFTables
 		}
 	}
 
-	if nft != nil && nft.GetConnTrack() != nil {
+	if track, _ := nftFlowHooks(nft, pkt); track {
 		return true
 	}
 
@@ -611,7 +621,7 @@ func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP Addr
 		}
 	}
 
-	if nft != nil && nft.GetConnTrack() != nil {
+	if track, _ := nftFlowHooks(nft, pkt); track {
 		return true
 	}
 
@@ -649,7 +659,7 @@ func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route
 	if !it.check(table, hook, pkt, r, addressEP, inNicName, outNicName) {
 		return false
 	}
-	if pkt.tuple != nil && !pkt.NATDone(nt) && (nft == nil || !nft.NATEnabled()) {
+	if _, nat := nftFlowHooks(nft, pkt); pkt.tuple != nil && !pkt.NATDone(nt) && !nat {
 		IPTMaybePerformNoopNAT(pkt, hook, r, nt == DNAT)
 	}
 	return true
