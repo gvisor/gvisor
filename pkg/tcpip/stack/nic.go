@@ -913,6 +913,9 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
 
 	caps := n.NetworkLinkEndpoint.Capabilities()
 	size := uint64(pkt.Data().Size())
+	if caps&CapabilityLoopback == 0 && pkt.headers[linkHeader].length != 0 && n.NetworkLinkEndpoint.ARPHardwareType() == header.ARPHardwareEther {
+		size += uint64(pkt.headers[linkHeader].length)
+	}
 	n.packetStatsMu.RLock()
 	n.stats.rx.recordPacket(size)
 	if caps&CapabilityLoopback != 0 {
