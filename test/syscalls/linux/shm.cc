@@ -196,6 +196,20 @@ TEST_F(ShmRmidForcedTest, CreatorExitReclaimsUnattachedSegment) {
   EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
 }
 
+TEST_F(ShmRmidForcedTest, InvalidUnsharePreservesCreatorSegment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const key_t key = getpid();
+  ASSERT_THAT(InForkedProcess([&] {
+                const int id = TEST_CHECK_NO_ERRNO_AND_VALUE(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+                TEST_CHECK(unshare(CLONE_NEWIPC | CLONE_PARENT_SETTID) == -1);
+                TEST_CHECK(errno == EINVAL);
+                TEST_PCHECK(shmget(key, kPageSize, 0600) == id);
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+}
+
 TEST_F(ShmRmidForcedTest, UnshareReclaimsSegmentBeforeCreatorExit) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const pid_t child = fork();
