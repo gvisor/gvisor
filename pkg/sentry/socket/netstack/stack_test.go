@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -33,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/link/veth"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -60,6 +62,33 @@ func TestWrappedLoopbackCountsNetworkBytes(t *testing.T) {
 	if ni.RxPackets != 1 || ni.TxPackets != 1 || ni.RxBytes != size || ni.TxBytes != size {
 		t.Errorf("RX %d bytes/%d packets, TX %d bytes/%d packets, want %d bytes/1 packet each", ni.RxBytes, ni.RxPackets, ni.TxBytes, ni.TxPackets, size)
 	}
+}
+
+func TestVethCountsEthernetFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := stack.New(stack.Options{})
+		defer s.Destroy()
+		tx, rx := veth.NewPair(1500, 1)
+		defer tx.Close()
+		if err := s.CreateNIC(1, ethernet.NewWithNetworkMTU(tx)); err != nil {
+			t.Fatalf("CreateNIC(tx): %v", err)
+		}
+		if err := s.CreateNIC(2, ethernet.NewWithNetworkMTU(rx)); err != nil {
+			t.Fatalf("CreateNIC(rx): %v", err)
+		}
+		const frameSize = 64
+		if err := s.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, frameSize))); err != nil {
+			t.Fatalf("WriteRawPacket: %v", err)
+		}
+		synctest.Wait()
+		nics := s.NICInfo()
+		if got := nics[1].TxBytes; got != frameSize {
+			t.Errorf("veth TX bytes = %d, want %d", got, frameSize)
+		}
+		if got := nics[2].RxBytes; got != frameSize {
+			t.Errorf("veth RX bytes = %d, want %d", got, frameSize)
+		}
+	})
 }
 
 func TestLinkStatsDuringTraffic(t *testing.T) {
