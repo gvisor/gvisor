@@ -954,8 +954,9 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 // this endpoint.
 func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	// As in ip_rcv_core, frames for another host's link address are dropped
-	// before they are counted.
+	// before they are counted as received by IPv4.
 	if pkt.PktType == tcpip.PacketOtherHost {
+		e.nic.IncrementRxOtherHostDropped()
 		return
 	}
 

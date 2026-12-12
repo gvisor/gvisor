@@ -129,9 +129,10 @@ type nic struct {
 
 // +stateify savable
 type localNICStats struct {
-	local       tcpip.NICStats
-	rxUnclaimed tcpip.StatCounter
-	txDropped   tcpip.StatCounter
+	local              tcpip.NICStats
+	rxUnclaimed        tcpip.StatCounter
+	rxOtherHostDropped tcpip.StatCounter
+	txDropped          tcpip.StatCounter
 
 	// Packet updates may run concurrently under a shared lock. An exclusive
 	// snapshot waits for every packet to be counted in both counters.
@@ -259,6 +260,11 @@ func (n *nic) getNetworkEndpoint(proto tcpip.NetworkProtocolNumber) NetworkEndpo
 // Enabled implements NetworkInterface.
 func (n *nic) Enabled() bool {
 	return n.enabled.Load()
+}
+
+// IncrementRxOtherHostDropped implements NetworkInterface.
+func (n *nic) IncrementRxOtherHostDropped() {
+	n.stats.rxOtherHostDropped.Increment()
 }
 
 // setEnabled sets the enabled status for the NIC.
