@@ -274,6 +274,47 @@ func TestDataASUpdates(t *testing.T) {
 	}
 }
 
+// TestMRemapIntoStackGuard checks that only a mapped page blocks in-place growth.
+func TestMRemapIntoStackGuard(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		move MRemapMoveMode
+	}{
+		{"no move", MRemapNoMove},
+		{"may move", MRemapMayMove},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			seg := newTestShm(t, ctx, pageSize)
+			addr, err := attachTestShm(ctx, mm, seg, 0, shm.AttachOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:    pageSize,
+				Addr:      addr + 2*pageSizeAddr,
+				Fixed:     true,
+				Private:   true,
+				GrowsDown: true,
+				Perms:     hostarch.ReadWrite,
+				MaxPerms:  hostarch.AnyAccess,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if got, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, MRemapOpts{Move: test.move}); err != nil || got != addr {
+				t.Fatalf("MRemap into gap = (%#x, %v), want (%#x, nil)", got, err, addr)
+			}
+			if _, err := mm.MRemap(ctx, addr, 2*pageSize, 3*pageSize, MRemapOpts{}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("MRemap into stack got %v, want ENOMEM", err)
+			}
+		})
+	}
+}
+
 // TestMRemapCopyOntoSource checks mremap(addr, 0, n, MREMAP_MAYMOVE |
 // MREMAP_FIXED, addr): unmapping the destination removes the source vma, so
 // MRemap must fail with EFAULT. Linux returns EFAULT here for shared mappings;

@@ -161,7 +161,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 func (mm *MemoryManager) growVMALocked(ctx context.Context, seg vmaIterator, start hostarch.Addr, length uint64) error {
 	ar, ok := start.ToRange(length)
 	gap := seg.NextGap()
-	if !ok || !mm.applicationAddrRange().IsSupersetOf(ar) || !gap.availableRange().IsSupersetOf(ar) {
+	if !ok || !mm.applicationAddrRange().IsSupersetOf(ar) || !gap.Range().IsSupersetOf(ar) {
 		return linuxerr.ENOMEM
 	}
 	if mm.usageAS+length > limits.FromContext(ctx).Get(limits.AS).Cur {
