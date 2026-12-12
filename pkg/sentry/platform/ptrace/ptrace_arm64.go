@@ -18,8 +18,14 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
+
+func configureAddressSpace(nativeTaskSize uintptr) {
+	arch.ConfigureAddressSpace(nativeTaskSize)
+	stubStart = arch.GuestTaskSize(nativeTaskSize, hostarch.PageSize)
+}
 
 // archContext is architecture-specific context.
 type archContext struct {
