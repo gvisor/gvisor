@@ -23,13 +23,18 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/goid"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -122,6 +127,109 @@ func TestMatchesPathsDefaultRoot(t *testing.T) {
 	rid := checkpoint.ResourceID{Path: "/"}
 	if !matchesPaths(rid, pathsMap, true /* isTmpfs */) {
 		t.Errorf("matchesPaths(%+v, isTmpfs=true) = false, want true", rid)
+	}
+}
+
+type shmAttachmentTest struct {
+	ctx context.Context
+	ns  *IPCNamespace
+	mm  *mm.MemoryManager
+	seg *shm.Shm
+}
+
+func newShmAttachmentTest(t *testing.T, size uint64) *shmAttachmentTest {
+	t.Helper()
+	ctx := context.WithValue(contexttest.Context(t), shm.CtxDeviceID, uint32(1))
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
+	var vfsObj vfs.VirtualFilesystem
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { vfsObj.Release(ctx) })
+	fs, err := nsfs.NewFilesystem(&vfsObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fs.DecRef(ctx) })
+	mnt := vfsObj.NewDisconnectedMount(fs, nil, &vfs.MountOptions{Internal: true})
+	t.Cleanup(func() { mnt.DecRef(ctx) })
+	ns := NewIPCNamespace(auth.CredentialsFromContext(ctx).UserNamespace)
+	ns.SetInode(nsfs.NewInode(ctx, mnt, ns))
+	t.Cleanup(func() { ns.DecRef(ctx) })
+
+	r := ns.ShmRegistry()
+	if err := r.SetRmidForced(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	seg, err := r.FindOrCreate(ctx, r, &Task{}, 1, linux.IPC_PRIVATE, size, 0600, true, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { seg.DecRef(ctx) })
+	memory, err := mm.NewMemoryManager(platform.FromContext(ctx), mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { memory.DecUsers(ctx) })
+	if _, err := memory.SetMmapLayout(&arch.Context64{}, limits.FromContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	return &shmAttachmentTest{ctx: ctx, ns: ns, mm: memory, seg: seg}
+}
+
+func (s *shmAttachmentTest) attach(ctx context.Context, addr hostarch.Addr, opts shm.AttachOpts) (hostarch.Addr, error) {
+	mopts, err := s.seg.BeginAttach(ctx, s.ns, addr, opts)
+	if err != nil {
+		return 0, err
+	}
+	defer s.seg.EndAttach(ctx)
+	return s.mm.MMap(ctx, mopts)
+}
+
+// TestShmGrowInPlace checks that shmdt removes the entire grown attachment.
+func TestShmGrowInPlace(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	for _, advice := range []string{"DONTFORK", "DONTDUMP"} {
+		t.Run(advice, func(t *testing.T) {
+			s := newShmAttachmentTest(t, page)
+			ctx := context.WithValue(s.ctx, auth.CtxThreadGroupID, int32(1))
+			addr, err := s.attach(ctx, 0, shm.AttachOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			advise := s.mm.SetDontFork
+			if advice == "DONTDUMP" {
+				advise = s.mm.SetDontDump
+			}
+			if err := advise(ctx, addr, page, true); err != nil {
+				t.Fatal(err)
+			}
+			other := context.WithValue(ctx, auth.CtxThreadGroupID, int32(2))
+			if got, err := s.mm.MRemap(other, addr, page, 2*page, mm.MRemapOpts{}); err != nil || got != addr {
+				t.Fatalf("MRemap = (%#x, %v), want (%#x, nil)", got, err, addr)
+			}
+			ds, err := s.seg.IPCStat(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds.ShmNattach != 1 || ds.ShmLpid != 1 {
+				t.Errorf("after growth: nattch = %d, lpid = %d, want 1, 1", ds.ShmNattach, ds.ShmLpid)
+			}
+			if err := s.mm.DetachShm(ctx, addr); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.mm.VirtualMemorySize(); got != 0 {
+				t.Errorf("mapped bytes after shmdt = %d, want 0", got)
+			}
+			if got := s.ns.ShmRegistry().FindByID(s.seg.ID()); got != nil {
+				got.DecRef(ctx)
+				t.Error("segment still registered after shmdt")
+			}
+			if got := s.ns.GetInode().ReadRefs(); got != 1 {
+				t.Errorf("IPC namespace refs after shmdt = %d, want 1", got)
+			}
+		})
 	}
 }
 
