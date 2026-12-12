@@ -27,9 +27,8 @@ import (
 //
 // +stateify savable
 type Cursor struct {
-	set     *Set
+	set     *Set `state:"wait"`
 	members []*member
-	pos     uint64
 	end     uint64
 	next    uint64
 	slot    int
@@ -44,8 +43,25 @@ func (s *Set) newCursor() *Cursor {
 		c.members = slices.Clone(s.list)
 	} else {
 		c.end = s.store.sequence
+		c.slot = s.store.first
+		c.attach()
 	}
 	return c
+}
+
+func (c *Cursor) attach() {
+	if c.end == 0 || c.slot < 0 {
+		return
+	}
+	st := &c.set.store
+	if st.cursors == nil {
+		st.cursors = make(map[*Cursor]struct{})
+	}
+	st.cursors[c] = struct{}{}
+}
+
+func (c *Cursor) afterLoad(context.Context) {
+	c.attach()
 }
 
 // Peek returns the element at the position of the Cursor. It reports false at
@@ -54,45 +70,63 @@ func (c *Cursor) Peek() (Element, bool) {
 	s := c.set
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
-	if s.spec.kind == kindListSet {
-		for i := c.pos; i < uint64(len(c.members)); i++ {
-			m := c.members[i]
-			if m.removed || s.expired(&m.ext, now) {
+	for {
+		now := s.now()
+		for range 64 {
+			if c.slot < 0 {
+				return Element{}, false
+			}
+			if s.spec.kind == kindListSet {
+				if c.slot >= len(c.members) {
+					return Element{}, false
+				}
+				m := c.members[c.slot]
+				if m.removed || s.expired(&m.ext, now) {
+					c.slot++
+					continue
+				}
+				c.next = uint64(c.slot + 1)
+				return s.listElement(m, now), true
+			}
+			e := &s.store.entries[c.slot]
+			if e.sequence > c.end {
+				c.slot = -1
+				return Element{}, false
+			}
+			if s.expired(&e.extensionData, now) {
+				c.slot = e.next
 				continue
 			}
-			c.next = i + 1
-			return s.listElement(m, now), true
+			c.next = e.sequence
+			if s.spec.kind == kindBitmapPort {
+				return s.bitmapElement(e, now), true
+			}
+			return s.hashElement(e, now), true
 		}
-		return Element{}, false
+		s.mu.Unlock()
+		s.mu.Lock()
 	}
-	st := &s.store
-	i := st.first
-	if c.next != 0 && c.slot < len(st.entries) && st.entries[c.slot].sequence == c.next {
-		i = c.slot
-	}
-	for ; i >= 0; i = st.entries[i].next {
-		e := &st.entries[i]
-		if e.sequence > c.end {
-			break
-		}
-		if e.sequence <= c.pos || s.expired(&e.extensionData, now) {
-			continue
-		}
-		c.slot, c.next = i, e.sequence
-		if s.spec.kind == kindBitmapPort {
-			return s.bitmapElement(e, now), true
-		}
-		return s.hashElement(e, now), true
-	}
-	return Element{}, false
 }
 
 // Advance moves the Cursor past the element that Peek returned.
-func (c *Cursor) Advance() { c.pos = c.next }
+func (c *Cursor) Advance() {
+	s := c.set
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spec.kind == kindListSet {
+		c.slot = int(c.next)
+	} else if c.slot >= 0 && s.store.entries[c.slot].sequence == c.next {
+		c.slot = s.store.entries[c.slot].next
+	}
+}
 
 // Close ends the listing.
 func (c *Cursor) Close() {
+	s := c.set
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.store.cursors, c)
+	c.slot = -1
 	c.members = nil
 	c.end = 0
 }
