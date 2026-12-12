@@ -485,47 +485,8 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		if vseg.End() < oldEnd {
 			return 0, linuxerr.EFAULT
 		}
-		// "Grow" the existing vma by creating a new mergeable one.
-		vma := vseg.ValuePtr()
-		dontfork := vma.dontfork
-		dontdump := vma.dontdump
-		var newOffset uint64
-		if vma.mappable != nil {
-			newOffset = vseg.mappableRange().End
-		}
-		mlockMode := vma.mlockMode
-		var vseg vmaIterator
-		var ar hostarch.AddrRange
-		var err error
-		vseg, ar, droppedIDs, err = mm.createVMALocked(ctx, memmap.MMapOpts{
-			Length:          newSize - oldSize,
-			MappingIdentity: vma.id,
-			Mappable:        vma.mappable,
-			Offset:          newOffset,
-			Addr:            oldEnd,
-			Fixed:           true,
-			Perms:           vma.realPerms,
-			MaxPerms:        vma.maxPerms,
-			Private:         vma.private,
-			GrowsDown:       vma.growsDown,
-			Stack:           vma.isStack,
-			EagerForkCopy:   vma.eagerForkCopy,
-			MLockMode:       vma.mlockMode,
-			Name:            vma.name,
-			NameMut:         vma.nameMut,
-		}, droppedIDs)
+		err := mm.growVMALocked(ctx, vseg, oldEnd, newSize-oldSize)
 		if err == nil {
-			if dontfork || dontdump {
-				// Insert may have merged this range into the next vma.
-				vseg = mm.vmas.isolate(ctx, vseg, ar)
-				grown := vseg.ValuePtr()
-				grown.dontfork = dontfork
-				grown.dontdump = dontdump
-				vseg = mm.vmas.Unisolate(vseg)
-			}
-			if mlockMode == memmap.MLockEager {
-				mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit)
-			}
 			return oldAddr, nil
 		}
 		// In-place growth failed. In the MRemapMayMove case, fall through to

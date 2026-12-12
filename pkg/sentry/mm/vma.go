@@ -160,6 +160,40 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	return vseg, ar, droppedIDs, nil
 }
 
+// +checklocks:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) growVMALocked(ctx context.Context, seg vmaIterator, start hostarch.Addr, length uint64) error {
+	ar, ok := start.ToRange(length)
+	gap := seg.NextGap()
+	if !ok || !mm.applicationAddrRange().IsSupersetOf(ar) || !gap.availableRange().IsSupersetOf(ar) {
+		return linuxerr.ENOMEM
+	}
+	if mm.usageAS+length > limits.FromContext(ctx).Get(limits.AS).Cur {
+		return linuxerr.ENOMEM
+	}
+
+	v := seg.ValuePtr()
+	if _, isShm := v.mappable.(*shm.Shm); v.mappable != nil && !isShm {
+		if err := v.mappable.AddMapping(ctx, mm, ar, seg.mappableRange().End, v.canWriteMappableLocked()); err != nil {
+			return err
+		}
+	}
+	mm.usageAS += length
+	if v.isPrivateDataLocked() {
+		mm.dataAS += length
+	}
+	if v.mlockMode != memmap.MLockNone {
+		mm.lockedAS += length
+	}
+	seg.SetEnd(ar.End)
+	gap.node.updateMaxGapLeaf()
+	seg = mm.vmas.MergeNext(seg)
+	if seg.ValuePtr().mlockMode == memmap.MLockEager {
+		mm.populateVMA(ctx, seg, ar, memmap.PlatformEffectCommit)
+	}
+	return nil
+}
+
 type findAvailableOpts struct {
 	// These fields are equivalent to those in memmap.MMapOpts, except that:
 	//
