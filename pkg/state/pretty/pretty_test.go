@@ -219,8 +219,12 @@ func TestPrintGraphsLeavesRemainderUnread(t *testing.T) {
 		if err := state.WriteHeader(&ww, 1, true); err != nil {
 			t.Fatalf("WriteHeader: %v", err)
 		}
+		wire.Save(&ww, &wire.Type{Name: "state", Fields: []string{"value"}})
+		root := wire.Struct{TypeID: 1}
+		root.Alloc(1)
+		*root.Field(0) = &value
 		wire.Save(&ww, wire.Uint(1))
-		wire.Save(&ww, &value)
+		wire.Save(&ww, &root)
 	}
 	const remainder = "opaque trailing data"
 	stream.WriteString(remainder)
@@ -242,6 +246,15 @@ func TestPrintGraphsLeavesRemainderUnread(t *testing.T) {
 			kernel := strings.Index(got, "kernel-state")
 			if cpu < 0 || kernel <= cpu || strings.Contains(got, remainder) {
 				t.Errorf("want two graphs without trailing data, got:\n%s", got)
+			}
+			for _, id := range []string{"g0r1", "g0t1", "g1r1", "g1t1"} {
+				definition := id + " = "
+				if tc.html {
+					definition = `<a name="` + id + `">`
+				}
+				if n := strings.Count(got, definition); n != 1 {
+					t.Errorf("found %d definitions of %s, want one:\n%s", n, id, got)
+				}
 			}
 			if left, err := io.ReadAll(r); err != nil || string(left) != remainder {
 				t.Errorf("remaining stream = %q, err = %v; want %q", left, err, remainder)
