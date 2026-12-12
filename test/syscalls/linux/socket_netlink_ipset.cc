@@ -15,6 +15,7 @@
 // clang-format off
 #include <netinet/in.h>
 #include <sched.h>
+#include <sys/types.h>
 #include <sys/socket.h>
 #include <linux/capability.h>
 #include <linux/netfilter/ipset/ip_set.h>
