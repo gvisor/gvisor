@@ -485,6 +485,40 @@ func TestMaxElemAndForceadd(t *testing.T) {
 	}
 }
 
+func TestHashGrowthWithoutForceadd(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given = GivenHashSize | GivenBucketSize | GivenInitVal | GivenMaxElem
+		p.HashSize, p.BucketSize, p.MaxElem = 64, 2, 129
+	})
+	for i := 1; i <= 129; i++ {
+		if got := uadt(r, "s", AdtAdd, Element{Has: HasIP, IP: Addr{192, 0, 2, byte(i)}}, 0); got != 0 {
+			t.Fatalf("add host %d = %d", i, got)
+		}
+	}
+	d, err := r.NewDump("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, h, ok, err := d.Next(); err != nil || !ok || h.HashSize <= 64 || h.Elements != 129 {
+		t.Errorf("dump after exceeding 64 two-entry buckets: head=%+v, ok=%t, err=%v", h, ok, err)
+	}
+	if got := uadt(r, "s", AdtAdd, hostElem("192.0.2.130"), 0); got != -ErrHashFull {
+		t.Errorf("add beyond maxelem = %d, want -ErrHashFull", got)
+	}
+}
+
+func TestHashSizeAllocationLimit(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	for _, size := range []uint32{1<<27 + 1, ^uint32(0)} {
+		p := &CreateParams{Name: "s", TypeName: "hash:ip", Family: FamilyIPv4, Given: GivenHashSize, HashSize: size}
+		if got := code(r.Create(p)); got != errnoENOMEM {
+			t.Errorf("create with hashsize %d = %d, want ENOMEM", size, got)
+		}
+	}
+}
+
 func TestForceaddAfterBucketGrowth(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {

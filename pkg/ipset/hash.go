@@ -332,6 +332,9 @@ func (s *Set) createHash(p *CreateParams) int {
 		s.hashSize = max(p.HashSize, minimalHashSize)
 	}
 	// Round up to the first power of two, as the table of Linux does.
+	if s.hashSize > maxHashSize {
+		return -errnoENOMEM
+	}
 	s.hashSize = 1 << bits.Len32(s.hashSize-1)
 	s.maxElem = defaultMaxElem
 	if p.given(GivenMaxElem) {

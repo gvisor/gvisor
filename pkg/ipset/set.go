@@ -186,7 +186,7 @@ func newSet(reg *Registry, p *CreateParams) (*Set, int) {
 		s.createFlags |= createFlagForceadd
 	}
 	s.store.init()
-	if s.forceadd && spec.kind == kindHash {
+	if spec.kind == kindHash {
 		s.store.buckets = make(map[uint32]hashBucket)
 	}
 	return s, 0
