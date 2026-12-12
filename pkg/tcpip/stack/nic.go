@@ -559,6 +559,9 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 	return err
 }
 
+// DeferredTX credits transmissions that a driver completes after the stack
+// hands it a frame.
+//
 // +stateify savable
 type DeferredTX struct {
 	mu sync.RWMutex `state:"nosave"`
@@ -572,6 +575,7 @@ func (tx *DeferredTX) bind(n *nic) {
 	tx.mu.Unlock()
 }
 
+// Complete credits one transmitted frame of size bytes to the bound NIC.
 func (tx *DeferredTX) Complete(size uint64) {
 	tx.mu.RLock()
 	n := tx.nic
@@ -599,11 +603,13 @@ func (n *nic) accountTx(packets, bytes, dropped int) {
 	n.packetStatsMu.RUnlock()
 }
 
+// QueuedPacketBatch is a batch of queued packets sent to a lower link.
 type QueuedPacketBatch struct {
 	PacketBufferList
 	frameSizes []int
 }
 
+// Dispatch writes the batch to lower and accounts the result to its NIC.
 func (b *QueuedPacketBatch) Dispatch(lower LinkWriter) {
 	pkts := b.AsSlice()
 	n := pkts[0].queuedNIC
