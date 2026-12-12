@@ -120,6 +120,7 @@ func (ic *ioController) account(major, minor uint32, delta ioDeviceStats) {
 }
 
 // +stateify savable
+// ioStat renders io.stat rows. Each row is keyed by the anonymous device minor that the gofer assigned to the backing host device, not necessarily the st_dev that stat reports to the application. With the default rootfs overlay, files from lower layers report a different minor, so the row for such a file is not found under its st_dev.
 type ioStat struct {
 	io *ioController
 }
