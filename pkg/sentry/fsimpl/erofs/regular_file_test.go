@@ -138,45 +138,48 @@ func TestReadSpansInlineTail(t *testing.T) {
 	}
 }
 
-func TestReadAtEOFPreservesCopyFaults(t *testing.T) {
+func TestReadCopyFaultsAroundEOF(t *testing.T) {
 	const payload = "abc"
 	const unsupportedFlags = ^uint32(linux.RWF_VALID)
 	fd := &openTestFile(t, newInlineTailImage(uint8(hostarch.PageShift), []byte(payload))).vfsfd
 	ctx := context.Background()
 	const end = int64(len(payload))
-	if _, err := fd.Seek(ctx, end, linux.SEEK_SET); err != nil {
-		t.Fatal(err)
-	}
 	valid := usermem.BytesIOSequence(make([]byte, 1))
 	invalid := usermem.IOSequence{
 		IO:    &usermem.BytesIO{},
 		Addrs: valid.Addrs,
 	}
 	for _, tc := range []struct {
-		name string
-		dst  usermem.IOSequence
-		opts vfs.ReadOptions
-		want error
+		name     string
+		readOff  int64
+		preadOff int64
+		dst      usermem.IOSequence
+		opts     vfs.ReadOptions
+		want     error
 	}{
-		{name: "fault", dst: invalid, want: linuxerr.EFAULT},
-		{name: "valid", dst: valid, opts: vfs.ReadOptions{Flags: linux.RWF_HIPRI}, want: io.EOF},
-		{name: "empty"},
-		{name: "unsupported_even_if_empty", opts: vfs.ReadOptions{Flags: unsupportedFlags}, want: linuxerr.EOPNOTSUPP},
+		{name: "fault_before_eof", readOff: end - 1, preadOff: end - 1, dst: invalid, want: linuxerr.EFAULT},
+		{name: "inaccessible", readOff: end, preadOff: end + 1, dst: invalid, want: io.EOF},
+		{name: "valid", readOff: end, preadOff: end + 1, dst: valid, opts: vfs.ReadOptions{Flags: linux.RWF_HIPRI}, want: io.EOF},
+		{name: "empty", readOff: end, preadOff: end + 1},
+		{name: "unsupported_even_if_empty", readOff: end, preadOff: end + 1, opts: vfs.ReadOptions{Flags: unsupportedFlags}, want: linuxerr.EOPNOTSUPP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if n, err := fd.Read(ctx, tc.dst, tc.opts); n != 0 || !errors.Is(err, tc.want) {
-				t.Errorf("Read at EOF = (%d, %v), want (0, %v)", n, err, tc.want)
+			if _, err := fd.Seek(ctx, tc.readOff, linux.SEEK_SET); err != nil {
+				t.Fatal(err)
 			}
-			if n, err := fd.PRead(ctx, tc.dst, end+1, tc.opts); n != 0 || !errors.Is(err, tc.want) {
-				t.Errorf("PRead past EOF = (%d, %v), want (0, %v)", n, err, tc.want)
+			if n, err := fd.Read(ctx, tc.dst, tc.opts); n != 0 || !errors.Is(err, tc.want) {
+				t.Errorf("Read at %d = (%d, %v), want (0, %v)", tc.readOff, n, err, tc.want)
+			}
+			if n, err := fd.PRead(ctx, tc.dst, tc.preadOff, tc.opts); n != 0 || !errors.Is(err, tc.want) {
+				t.Errorf("PRead at %d = (%d, %v), want (0, %v)", tc.preadOff, n, err, tc.want)
+			}
+			if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); err != nil || off != tc.readOff {
+				t.Errorf("offset after reads = (%d, %v), want (%d, nil)", off, err, tc.readOff)
 			}
 		})
 	}
 	if n, err := fd.PRead(ctx, usermem.IOSequence{}, -1, vfs.ReadOptions{Flags: unsupportedFlags}); n != 0 || !errors.Is(err, linuxerr.EINVAL) {
 		t.Errorf("PRead at negative offset with unsupported flags = (%d, %v), want (0, EINVAL)", n, err)
-	}
-	if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); err != nil || off != end {
-		t.Errorf("offset after EOF and faults = (%d, %v), want (%d, nil)", off, err, end)
 	}
 }
 

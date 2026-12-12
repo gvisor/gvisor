@@ -69,7 +69,12 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		return 0, nil
 	}
 
-	return dst.CopyOutFrom(ctx, &regularFileReader{inode: fd.inode(), off: uint64(offset)})
+	i := fd.inode()
+	if uint64(offset) >= i.Size() {
+		return 0, io.EOF
+	}
+
+	return dst.CopyOutFrom(ctx, &regularFileReader{inode: i, off: uint64(offset)})
 }
 
 type regularFileReader struct {
@@ -121,6 +126,9 @@ func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts 
 	}
 	if dst.NumBytes() == 0 {
 		return 0, nil
+	}
+	if uint64(fd.off) >= fd.inode().Size() {
+		return 0, io.EOF
 	}
 	n, err := dst.CopyOutFrom(ctx, fd)
 	fd.off += n
