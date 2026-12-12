@@ -345,6 +345,32 @@ TEST_F(ShmRmidForcedTest, OverlapWithoutRemapReleasesAttachment) {
   EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
 }
 
+TEST_F(ShmRmidForcedTest, DetachSkipsPageMovedFromAnotherAttachment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const size_t size = 2 * kPageSize;
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, size, 0600));
+  char* const a = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  Cleanup unmap_a([&] { EXPECT_THAT(munmap(a, size), SyscallSucceeds()); });
+  char* const b = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  Cleanup detach_b([&] { EXPECT_NO_ERRNO(Shmdt(b)); });
+  b[kPageSize] = 'x';
+  ASSERT_EQ(mremap(b + kPageSize, kPageSize, kPageSize,
+                   MREMAP_FIXED | MREMAP_MAYMOVE, a + kPageSize),
+            a + kPageSize)
+      << errno;
+  ASSERT_NO_ERRNO(Shmdt(b));
+  detach_b.Release();
+  ASSERT_NO_ERRNO(Shmdt(a));
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 1);
+  EXPECT_EQ(a[kPageSize], 'x');
+  ASSERT_NO_ERRNO(Shmdt(a));
+  unmap_a.Release();
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
 TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const size_t size = 3 * kPageSize;
