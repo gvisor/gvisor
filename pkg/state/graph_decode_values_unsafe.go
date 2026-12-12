@@ -246,14 +246,7 @@ func (ds *graphDecodeState) ptrRef(ti *typeInfo, v uint64) unsafe.Pointer {
 	if ds.printArrays != nil && ds.objs[obj].kind == objKindArray {
 		ref := ds.printArrayTarget(v, elem, 1)
 		if t == nil {
-			if elem.pod && elem.size > uintptr(len(ds.in.b)) {
-				Failf("truncated array target %v", elem.typ)
-			}
-			if elem.size == 0 {
-				t = unsafe.Pointer(new(uint64))
-			} else {
-				t = reflect.New(elem.typ).UnsafePointer()
-			}
+			t = unsafe.Pointer(new(uint64))
 			ds.targets[v-1] = t
 			ds.printArrays.refs[t] = ref
 		}
