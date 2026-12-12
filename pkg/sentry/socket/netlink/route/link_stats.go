@@ -23,9 +23,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 )
 
-// Linux 6.8 ends struct rtnl_link_stats64 with rx_otherhost_dropped.
-const rtnlLinkStats64Fields = 25
-
 func (p *Protocol) addNewLinkMessageWithStats(ms *nlmsg.MessageSet, idx int32, i inet.Interface) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type: linux.RTM_NEWLINK,
@@ -33,32 +30,10 @@ func (p *Protocol) addNewLinkMessageWithStats(ms *nlmsg.MessageSet, idx int32, i
 	writeLinkInfo(m, idx, i)
 
 	if i.Stats != nil {
-		m.PutAttr(linux.IFLA_STATS64, primitive.AsByteSlice(linkStats64(*i.Stats)))
+		var counters [len(inet.LinkStats{}) * 8]byte
+		for j, count := range i.Stats {
+			binary.NativeEndian.PutUint64(counters[j*8:], count)
+		}
+		m.PutAttr(linux.IFLA_STATS64, primitive.AsByteSlice(counters[:]))
 	}
-}
-
-// linkStats64 returns struct rtnl_link_stats64 for the /proc/net/dev counters
-// of a link. The struct starts with the packet and byte counters of both
-// directions, and the other counters follow in a different order.
-func linkStats64(dev inet.StatDev) []byte {
-	const (
-		devRxBytes, devRxPackets, devRxErrors, devRxDropped, devRxMulticast = 0, 1, 2, 3, 7
-		devTxBytes, devTxPackets, devTxErrors, devTxDropped                 = 8, 9, 10, 11
-	)
-	fields := [rtnlLinkStats64Fields]uint64{
-		0: dev[devRxPackets],
-		1: dev[devTxPackets],
-		2: dev[devRxBytes],
-		3: dev[devTxBytes],
-		4: dev[devRxErrors],
-		5: dev[devTxErrors],
-		6: dev[devRxDropped],
-		7: dev[devTxDropped],
-		8: dev[devRxMulticast],
-	}
-	b := make([]byte, 0, 8*rtnlLinkStats64Fields)
-	for _, f := range fields {
-		b = binary.NativeEndian.AppendUint64(b, f)
-	}
-	return b
 }

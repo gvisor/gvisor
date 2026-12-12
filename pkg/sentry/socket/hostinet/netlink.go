@@ -40,6 +40,10 @@ func getInterfaces() (map[int32]inet.Interface, error) {
 	if err != nil {
 		return nil, err
 	}
+	return extractInterfaces(msgs)
+}
+
+func extractInterfaces(msgs []syscall.NetlinkMessage) (map[int32]inet.Interface, error) {
 	ifs := make(map[int32]inet.Interface, len(msgs))
 	for _, msg := range msgs {
 		if msg.Header.Type != unix.RTM_NEWLINK {
@@ -68,15 +72,14 @@ func getInterfaces() (map[int32]inet.Interface, error) {
 			case unix.IFLA_IFNAME:
 				inetIF.Name = string(attr.Value[:len(attr.Value)-1])
 			case unix.IFLA_STATS64:
-				// The first nine rtnl_link_stats64 fields end at multicast.
-				if len(attr.Value) < 9*8 {
-					return nil, fmt.Errorf("RTM_GETLINK returned short IFLA_STATS64 (%d bytes)", len(attr.Value))
+				if len(attr.Value) < 9*8 || len(attr.Value)%8 != 0 {
+					return nil, fmt.Errorf("RTM_GETLINK returned invalid IFLA_STATS64 length (%d bytes)", len(attr.Value))
 				}
-				field := func(n int) uint64 { return hostarch.ByteOrder.Uint64(attr.Value[n*8:]) }
-				inetIF.Stats = &inet.StatDev{
-					0: field(2), 1: field(0), 2: field(4), 3: field(6), 7: field(8),
-					8: field(3), 9: field(1), 10: field(5), 11: field(7),
+				var stats inet.LinkStats
+				for j := range min(len(stats), len(attr.Value)/8) {
+					stats[j] = hostarch.ByteOrder.Uint64(attr.Value[j*8:])
 				}
+				inetIF.Stats = &stats
 			}
 		}
 		ifs[ifinfo.Index] = inetIF

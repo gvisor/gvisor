@@ -119,15 +119,15 @@ func TestLinkStatsDuringTraffic(t *testing.T) {
 	close(start)
 	for range count {
 		stats := s.Interfaces()[1].Stats
-		if stats[0] != size*stats[1] || stats[8] != size*stats[9] {
-			t.Errorf("inconsistent counters for %d-byte packets: RX %d bytes/%d packets, TX %d bytes/%d packets", size, stats[0], stats[1], stats[8], stats[9])
+		if stats[2] != size*stats[0] || stats[3] != size*stats[1] {
+			t.Errorf("inconsistent counters for %d-byte packets: RX %d bytes/%d packets, TX %d bytes/%d packets", size, stats[2], stats[0], stats[3], stats[1])
 			break
 		}
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("WriteRawPacket: %v", err)
 	}
-	want := inet.StatDev{0: count * size, 1: count, 8: count * size, 9: count}
+	want := inet.LinkStats{0: count, 1: count, 2: count * size, 3: count * size}
 	if got := *s.Interfaces()[1].Stats; got != want {
 		t.Errorf("loopback counters after traffic = %v, want %v", got, want)
 	}
