@@ -144,6 +144,10 @@ func (s *DirtySet) setDirty(mr memmap.MappableRange, info DirtyInfo) {
 				changedAny = true
 				seg = s.Isolate(seg, mr)
 				seg.SetValue(info)
+			} else if !info.Keep && seg.Value().Owner != info.Owner {
+				changedAny = true
+				seg = s.Isolate(seg, mr)
+				seg.ValuePtr().Owner = info.Owner
 			}
 			seg, gap = seg.NextNonEmpty()
 

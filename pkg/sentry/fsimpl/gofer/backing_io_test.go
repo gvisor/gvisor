@@ -21,8 +21,11 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -42,6 +45,79 @@ func (p *admissionProbe) AcquireIO(_ context.Context, minor uint32, op kernel.Ba
 	return func(_ context.Context, stats kernel.BackingIOStats) {
 		p.charged = append(p.charged, stats)
 	}, nil
+}
+
+func openCachedGofer(t *testing.T, dev uint32) (context.Context, *vfs.FileDescription) {
+	t.Helper()
+	ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: dev, Size: uint64(hostarch.PageSize),
+	}, "cache=fscache")
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_DIRECT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fd.DecRef(ctx) })
+	return ctx, fd
+}
+
+type mappedIO struct {
+	usermem.IO
+	d *dentry
+}
+
+func (m mappedIO) blocks(ctx context.Context, at hostarch.AccessType) (safemem.BlockSeq, error) {
+	mr := memmap.MappableRange{End: uint64(hostarch.PageSize)}
+	ts, err := m.d.Translate(ctx, mr, mr, at)
+	if err != nil {
+		return safemem.BlockSeq{}, err
+	}
+	start := ts[0].Offset
+	return ts[0].File.MapInternal(memmap.FileRange{Start: start, End: start + mr.End}, at)
+}
+
+func (m mappedIO) CopyOutFrom(ctx context.Context, _ hostarch.AddrRangeSeq, src safemem.Reader, _ usermem.IOOpts) (int64, error) {
+	dst, err := m.blocks(ctx, hostarch.Write)
+	if err != nil {
+		return 0, err
+	}
+	n, err := src.ReadToBlocks(dst)
+	return int64(n), err
+}
+
+func TestDirectReadStagesDirtyWritebackBeforeDestinationFault(t *testing.T) {
+	ctx, src := openCachedGofer(t, 1)
+	_, dst := openCachedGofer(t, 2)
+	a, b := src.Dentry().Impl().(*dentry), dst.Dentry().Impl().(*dentry)
+	if a.inode.devMinor == b.inode.devMinor {
+		t.Fatal("test requires distinct backing devices")
+	}
+	probe := &admissionProbe{}
+	probe.acquire = func(minor uint32, op kernel.BackingIOOperation) error {
+		if len(probe.charged) >= 3 {
+			t.Fatalf("repeated admission on %d for %v after %v", minor, op, probe.charged)
+		}
+		return nil
+	}
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: probe})
+	page := uint64(hostarch.PageSize)
+	mr := memmap.MappableRange{End: page}
+	if err := memmap.WithBackingIO(ctx, func(ctx context.Context) error {
+		_, err := a.Translate(ctx, mr, mr, hostarch.ReadWrite)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	probe.charged = nil
+	buf := usermem.BytesIOSequence(make([]byte, page))
+	buf.IO = mappedIO{IO: buf.IO, d: b}
+	if n, err := src.PRead(ctx, buf, 0, vfs.ReadOptions{}); n != int64(page) || err != nil {
+		t.Fatalf("direct read = (%d, %v), want one page", n, err)
+	}
+	if probe.writes != 1 || probe.writeBytes != page || probe.reads != 3 || probe.readBytes != 3*page {
+		t.Fatalf("unexpected backing transfers: %+v", probe.testIOAccountant)
+	}
 }
 
 func TestGoferBackingAdmission(t *testing.T) {
