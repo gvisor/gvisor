@@ -2028,7 +2028,7 @@ func TestFsMountRejectsUndonatedGoferFD(t *testing.T) {
 		want   error
 	}{
 		{"no payload", "gofer", false, control.ErrInvalidFiles},
-		{"conflicting payload", "9p.test", true, unix.EINVAL},
+		{"donated descriptor with transport options", "gofer", true, unix.EINVAL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, w, err := os.Pipe()
