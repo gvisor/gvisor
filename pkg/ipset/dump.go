@@ -29,28 +29,21 @@ import (
 type Cursor struct {
 	set     *Set
 	members []*member
-	pos     int
-	end     int
-	next    int
-	open    bool
-}
-
-func (c *Cursor) afterLoad(context.Context) {
-	if c.open && c.set != nil && c.set.listSize == 0 {
-		c.set.store.listings++
-	}
+	pos     uint64
+	end     uint64
+	next    uint64
+	slot    int
 }
 
 // newCursor starts a listing of the elements of the set.
 func (s *Set) newCursor() *Cursor {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c := &Cursor{set: s, open: true}
+	c := &Cursor{set: s}
 	if s.spec.kind == kindListSet {
 		c.members = slices.Clone(s.list)
 	} else {
-		c.end = len(s.store.entries)
-		s.store.listings++
+		c.end = s.store.sequence
 	}
 	return c
 }
@@ -63,7 +56,7 @@ func (c *Cursor) Peek() (Element, bool) {
 	defer s.mu.Unlock()
 	now := s.now()
 	if s.spec.kind == kindListSet {
-		for i := c.pos; i < len(c.members); i++ {
+		for i := c.pos; i < uint64(len(c.members)); i++ {
 			m := c.members[i]
 			if m.removed || s.expired(&m.ext, now) {
 				continue
@@ -73,12 +66,20 @@ func (c *Cursor) Peek() (Element, bool) {
 		}
 		return Element{}, false
 	}
-	for i := c.pos; i < min(c.end, len(s.store.entries)); i++ {
-		e := &s.store.entries[i]
-		if !e.live || s.expired(&e.extensionData, now) {
+	st := &s.store
+	i := st.first
+	if c.next != 0 && c.slot < len(st.entries) && st.entries[c.slot].sequence == c.next {
+		i = c.slot
+	}
+	for ; i >= 0; i = st.entries[i].next {
+		e := &st.entries[i]
+		if e.sequence > c.end {
+			break
+		}
+		if e.sequence <= c.pos || s.expired(&e.extensionData, now) {
 			continue
 		}
-		c.next = i + 1
+		c.slot, c.next = i, e.sequence
 		if s.spec.kind == kindBitmapPort {
 			return s.bitmapElement(e, now), true
 		}
@@ -92,21 +93,8 @@ func (c *Cursor) Advance() { c.pos = c.next }
 
 // Close ends the listing.
 func (c *Cursor) Close() {
-	if !c.open {
-		return
-	}
-	c.open = false
-	s := c.set
-	if s.spec.kind == kindListSet {
-		c.members = nil
-		return
-	}
-	s.mu.Lock()
-	s.store.listings--
-	if s.store.listings == 0 {
-		s.store.compact()
-	}
-	s.mu.Unlock()
+	c.members = nil
+	c.end = 0
 }
 
 // Dump lists the sets of a registry in the order of Linux: every set in the

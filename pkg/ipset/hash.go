@@ -56,9 +56,10 @@ type hashKey struct {
 //
 // +stateify savable
 type entry struct {
-	key     hashKey
-	live    bool
-	nomatch bool
+	key        hashKey
+	sequence   uint64
+	prev, next int
+	nomatch    bool
 	extensionData
 }
 
@@ -92,18 +93,13 @@ func (p *prefixSet) del(cidr uint8) {
 	}
 }
 
-// store keeps the elements of a hash set or a bitmap set in the order of their
-// insertion. A removed element leaves a dead slot, so that a listing in
-// progress keeps its position. The slots are compacted when no listing runs.
-//
 // +stateify savable
 type store struct {
-	index   map[hashKey]int
-	entries []entry
-	live    int
-	// listings counts the cursors that read the entries.
-	listings int `state:"nosave"`
-	prefix   [2]prefixSet
+	index       map[hashKey]int
+	entries     []entry
+	first, last int
+	sequence    uint64
+	prefix      [2]prefixSet
 	// purgeAt is the entry count at which the next add looks for expired
 	// elements.
 	purgeAt int
@@ -111,54 +107,62 @@ type store struct {
 
 func (st *store) init() {
 	st.index = make(map[hashKey]int)
+	st.first, st.last = -1, -1
 	st.purgeAt = 1024
-}
-
-func (st *store) find(k hashKey) *entry {
-	if i, ok := st.index[k]; ok {
-		return &st.entries[i]
-	}
-	return nil
 }
 
 // liveCount counts the elements that have not timed out.
 func (st *store) liveCount(s *Set, now time.Duration) int {
 	if !s.withTimeout {
-		return st.live
+		return len(st.entries)
 	}
 	n := 0
 	for i := range st.entries {
-		if e := &st.entries[i]; e.live && !s.expired(&e.extensionData, now) {
+		if !s.expired(&st.entries[i].extensionData, now) {
 			n++
 		}
 	}
 	return n
 }
 
-// insert appends an element and returns it.
-func (st *store) insert(s *Set, e entry) *entry {
-	e.live = true
-	st.index[e.key] = len(st.entries)
+func (st *store) link(prev, next int) {
+	if prev < 0 {
+		st.first = next
+	} else {
+		st.entries[prev].next = next
+	}
+	if next < 0 {
+		st.last = prev
+	} else {
+		st.entries[next].prev = prev
+	}
+}
+
+func (st *store) insert(s *Set, e entry) {
+	i := len(st.entries)
+	st.sequence++
+	e.sequence = st.sequence
 	st.entries = append(st.entries, e)
-	st.live++
+	st.link(st.last, i)
+	st.link(i, -1)
+	st.index[e.key] = i
 	st.track(s, &e.key, true)
-	return &st.entries[len(st.entries)-1]
 }
 
-// remove deletes the element at slot i and compacts the slots. A caller that
-// holds slot numbers uses removeSlot instead.
 func (st *store) remove(s *Set, i int) {
-	st.removeSlot(s, i)
-	st.compact()
-}
-
-// removeSlot deletes the element at slot i and keeps every other slot number.
-func (st *store) removeSlot(s *Set, i int) {
 	e := &st.entries[i]
 	delete(st.index, e.key)
 	st.track(s, &e.key, false)
-	*e = entry{}
-	st.live--
+	st.link(e.prev, e.next)
+	last := len(st.entries) - 1
+	if i != last {
+		*e = st.entries[last]
+		st.index[e.key] = i
+		st.link(e.prev, i)
+		st.link(i, e.next)
+	}
+	st.entries[last] = entry{}
+	st.entries = st.entries[:last]
 }
 
 // track updates the prefix counts for a network component.
@@ -179,46 +183,23 @@ func (st *store) track(s *Set, k *hashKey, add bool) {
 	}
 }
 
-// compact removes the dead slots when they take most of the entries.
-func (st *store) compact() {
-	if st.listings > 0 || len(st.entries) < 64 || st.live*2 > len(st.entries) {
-		return
-	}
-	kept := st.entries[:0]
-	for _, e := range st.entries {
-		if e.live {
-			st.index[e.key] = len(kept)
-			kept = append(kept, e)
-		}
-	}
-	clear(st.entries[len(kept):])
-	st.entries = kept
-}
-
 // flush removes every element.
 func (st *store) flush() {
 	clear(st.index)
 	clear(st.entries)
-	if st.listings == 0 {
-		st.entries = st.entries[:0]
-	}
-	st.live = 0
+	st.entries = st.entries[:0]
+	st.first, st.last = -1, -1
 	st.prefix = [2]prefixSet{}
 }
 
 // purgeExpired removes the elements that have timed out.
 func (st *store) purgeExpired(s *Set, now time.Duration) {
-	if !s.withTimeout {
-		return
-	}
-	for i := range st.entries {
-		if e := &st.entries[i]; e.live && s.expired(&e.extensionData, now) {
-			st.removeSlot(s, i)
+	for i := len(st.entries) - 1; i >= 0; i-- {
+		if s.expired(&st.entries[i].extensionData, now) {
+			st.remove(s, i)
 		}
 	}
-	// Compaction moves the slots, so it runs once after the loop.
-	st.compact()
-	st.purgeAt = max(1024, 2*st.live)
+	st.purgeAt = max(1024, 2*len(st.entries))
 }
 
 // createHash fills the hash part of a set from a create request. It is the
@@ -290,20 +271,14 @@ func (st *store) hashAdd(s *Set, k hashKey, nomatch bool, x *ext, flags uint32, 
 		s.initExtensions(&e.extensionData, x, now)
 		return 0
 	}
-	if len(st.entries) >= st.purgeAt || st.live >= int(s.maxElem) {
+	if s.withTimeout && (len(st.entries) >= st.purgeAt || len(st.entries) >= int(s.maxElem)) {
 		st.purgeExpired(s, now)
 	}
-	if st.live >= int(s.maxElem) {
-		if !s.forceadd || st.live == 0 {
+	if len(st.entries) >= int(s.maxElem) {
+		if !s.forceadd || len(st.entries) == 0 {
 			return -ErrHashFull
 		}
-		// Replace the oldest element, as forceadd of Linux replaces one.
-		for i := range st.entries {
-			if st.entries[i].live {
-				st.remove(s, i)
-				break
-			}
-		}
+		st.remove(s, st.first)
 	}
 	e := entry{key: k, nomatch: nomatch}
 	s.initExtensions(&e.extensionData, x, now)
@@ -514,7 +489,7 @@ const rangeChunk = 1 << 14
 
 // hashUadt is the uadt function of the hash types: it runs the operation on
 // the element that a request names.
-func (s *Set) hashUadt(adt Adt, e *Element, flags uint32) int {
+func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 	x, ret := s.getExtensions(e)
 	if ret != 0 {
 		return ret
@@ -597,6 +572,7 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32) int {
 				if remaining == 0 {
 					s.updateMu.Unlock()
 					now = s.now()
+					yield()
 					s.updateMu.Lock()
 					remaining = rangeChunk
 				}
