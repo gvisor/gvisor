@@ -69,8 +69,8 @@ go_test(
     name = "link_dump_test",
     size = "small",
     srcs = ["link_dump_test.go"],
-    embed = [":netlink"],
     deps = [
+        ":netlink",
         "//pkg/abi/linux",
         "//pkg/buffer",
         "//pkg/context",
