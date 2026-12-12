@@ -274,6 +274,47 @@ func TestDataASUpdates(t *testing.T) {
 	}
 }
 
+// TestMMapZeroMemlockLimit distinguishes MCL_FUTURE from MAP_LOCKED.
+func TestMMapZeroMemlockLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	limitSet := limits.FromContext(ctx)
+	limitSet.SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: pageSize, Max: pageSize})
+	if err := mm.MLockAll(ctx, MLockAllOpts{Future: true, Mode: memmap.MLockEager}); err != nil {
+		t.Fatal(err)
+	}
+	opts := memmap.MMapOpts{
+		Addr:     0x40000000,
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	limitSet.SetUnchecked(limits.MemoryLocked, limits.Limit{Max: pageSize})
+	seg := newTestShm(t, ctx, pageSize)
+	if _, err := attachTestShm(ctx, mm, seg, addr, shm.AttachOpts{Fixed: true, Remap: true}); !linuxerr.Equals(linuxerr.EAGAIN, err) {
+		t.Errorf("shmat(SHM_REMAP) got %v, want EAGAIN", err)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, addr, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Errorf("original page = (%d, %v), want (42, nil)", buf[0], err)
+	}
+	opts.MLockMode = memmap.MLockEager
+	if _, err := mm.MMap(ctx, opts); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Errorf("mmap(MAP_LOCKED) got %v, want EPERM", err)
+	}
+}
+
 // TestMRemapIntoStackGuard checks that only a mapped page blocks in-place growth.
 func TestMRemapIntoStackGuard(t *testing.T) {
 	for _, test := range []struct {

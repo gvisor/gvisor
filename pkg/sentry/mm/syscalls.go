@@ -125,9 +125,6 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 
 	// Get the new vma.
 	mm.mappingMu.Lock()
-	if opts.MLockMode < mm.defMLockMode {
-		opts.MLockMode = mm.defMLockMode
-	}
 	vseg, ar, droppedIDs, err := mm.createVMALocked(ctx, opts, nil /* droppedIDs */)
 	defer func() {
 		for _, id := range droppedIDs {
@@ -157,7 +154,7 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 		}
 		fallthrough
 
-	case opts.MLockMode == memmap.MLockEager:
+	case vseg.ValuePtr().mlockMode == memmap.MLockEager:
 		// Get pmas and map as requested.
 		mm.populateVMAAndUnlock(ctx, vseg, ar, opts.PlatformEffect)
 
@@ -307,7 +304,6 @@ func (mm *MemoryManager) MapStack(ctx context.Context) (hostarch.AddrRange, erro
 		MaxPerms:  hostarch.AnyAccess,
 		Private:   true,
 		GrowsDown: true,
-		MLockMode: mm.defMLockMode,
 		Name:      "[stack]",
 		NameMut:   memmap.NameMutAnon,
 	}, nil /* droppedIDs */)
@@ -841,11 +837,8 @@ func (mm *MemoryManager) Brk(ctx context.Context, addr hostarch.Addr) (hostarch.
 			Perms:    hostarch.ReadWrite,
 			MaxPerms: hostarch.AnyAccess,
 			Private:  true,
-			// Linux: mm/mmap.c:sys_brk() => do_brk_flags() includes
-			// mm->def_flags.
-			MLockMode: mm.defMLockMode,
-			Name:      "[heap]",
-			NameMut:   memmap.NameMutAnon,
+			Name:     "[heap]",
+			NameMut:  memmap.NameMutAnon,
 		}, droppedIDs)
 		if err != nil {
 			addr = mm.brk.End

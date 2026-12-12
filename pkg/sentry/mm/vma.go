@@ -84,11 +84,12 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
 	}
 
-	if opts.MLockMode != memmap.MLockNone {
+	mlockMode := max(opts.MLockMode, mm.defMLockMode)
+	if mlockMode != memmap.MLockNone {
 		// Check against RLIMIT_MEMLOCK.
 		if !auth.CredentialsFromContext(ctx).HasRootCapability(linux.CAP_IPC_LOCK) {
 			mlockLimit := limits.FromContext(ctx).Get(limits.MemoryLocked).Cur
-			if mlockLimit == 0 {
+			if opts.MLockMode != memmap.MLockNone && mlockLimit == 0 {
 				return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.EPERM
 			}
 			if mm.lockedAS+opts.Length > mlockLimit {
@@ -137,7 +138,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		isStack:        opts.Stack,
 		eagerForkCopy:  opts.EagerForkCopy,
 		sealed:         opts.Sealed,
-		mlockMode:      opts.MLockMode,
+		mlockMode:      mlockMode,
 		numaPolicy:     linux.MPOL_DEFAULT,
 		id:             opts.MappingIdentity,
 		name:           opts.Name,
@@ -149,7 +150,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	if v.isPrivateDataLocked() {
 		mm.dataAS += opts.Length
 	}
-	if opts.MLockMode != memmap.MLockNone {
+	if mlockMode != memmap.MLockNone {
 		mm.lockedAS += opts.Length
 	}
 
