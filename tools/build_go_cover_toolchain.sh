@@ -60,7 +60,7 @@ mkdir -p go/lib/time
 cp -RL "$sdk_root/src" go/
 cp -L "$sdk_root/go.env" go/
 cp -L "$sdk_root/lib/time/zoneinfo.zip" go/lib/time/
-# @go_sdk//:files doesn't include the SDK's VERSION file, which cmd/dist needs.
+# The SDK filegroup doesn't include the SDK's VERSION file, which cmd/dist needs.
 # Using the SDK's own version also keeps the go command from trying to switch
 # toolchains (GOTOOLCHAIN) when build_cover.sh builds against go.mod.
 echo "$go_version" > go/VERSION

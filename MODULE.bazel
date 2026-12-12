@@ -515,12 +515,11 @@ register_toolchains("//:cc_toolchain_aarch64")
 ### Go
 go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
 go_sdk.from_file(
-    name = "go_sdk",
     go_mod = "//:go.mod",
     patch_strip = 1,
     patches = ["//tools:go_types_memoize.patch"],
 )
-use_repo(go_sdk, "go_sdk")
+use_repo(go_sdk, "go_host_compatible_sdk_label")
 
 go_deps = use_extension("@bazel_gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = "//:go.mod")
@@ -1066,7 +1065,16 @@ go_deps.module(
     sum = "h1:oc3QhpT8ETXcr5xIE2xgWYNSNA/Z52XA20ku9hWCchY=",
     version = "v0.1.5",
 )
-go_deps.gazelle_override(
+
+# Gazelle allows only the root to override the shared Go repositories.
+# Fabian Meumertzheim's example keeps the module declarations on go_deps
+# and puts only the overrides on the development-only use.
+# https://github.com/bazel-contrib/bazel-gazelle/issues/1768#issuecomment-2027776185
+#
+# A consuming root can opt in to these generated BUILD rules and protobuf
+# patch. A gVisor checkout can omit them with --ignore_dev_dependency.
+root_go_deps = use_extension("@bazel_gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:go_naming_convention go_default_library",
         # In Hey's generated BUILD file, @@// points to the gVisor workspace.
@@ -1075,60 +1083,60 @@ go_deps.gazelle_override(
     ],
     path = "github.com/rakyll/hey",
 )
-go_deps.module_override(
+root_go_deps.module_override(
     patch_strip = 1,
     patches = ["//tools:protobuf.disable-binary-reading-on-init.patch"],
     path = "google.golang.org/protobuf",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable",
     ],
     path = "google.golang.org/grpc",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable",
     ],
     path = "github.com/containerd/containerd/v2",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable",
     ],
     path = "github.com/containerd/cgroups/v3",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable",
     ],
     path = "github.com/containerd/errdefs",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable",
     ],
     path = "github.com/containerd/log",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable_global",
     ],
     path = "github.com/googleapis/gax-go/v2",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable_global",
     ],
     path = "github.com/googleapis/gnostic",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable_global",
     ],
     path = "k8s.io/api",
 )
-go_deps.gazelle_override(
+root_go_deps.gazelle_override(
     directives = [
         "gazelle:proto disable_global",
     ],
