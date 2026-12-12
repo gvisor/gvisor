@@ -642,6 +642,39 @@ TEST_F(ShmRmidForcedTest, OpenFilesDoNotKeepIPCNamespaceAlive) {
   EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
 }
 
+TEST_F(ShmRmidForcedTest, OversizedIODoesNotCopyOrSweep) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
+  const key_t key = getpid();
+  ASSERT_THAT(InForkedProcess([&] {
+                TEST_CHECK_NO_ERRNO(
+                    ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+              }),
+              IsPosixErrorOkAndHolds(0));
+  const int orphan =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(key, kPageSize, 0600));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDWR));
+  const int max_order = kPageSize == 65536 ? 13 : kPageSize == 16384 ? 11 : 10;
+  const size_t count = kPageSize << max_order;
+  char* const buf = static_cast<char*>(
+      mmap(nullptr, count, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE,
+           -1, 0));
+  ASSERT_NE(buf, MAP_FAILED) << errno;
+  Cleanup unmap([&] { EXPECT_THAT(munmap(buf, count), SyscallSucceeds()); });
+  buf[0] = 'x';
+  EXPECT_THAT(pread(fd.get(), buf, count, 0), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_EQ(buf[0], 'x');
+  buf[0] = '1';
+  buf[1] = '\n';
+  EXPECT_THAT(pwrite(fd.get(), buf, count, 0), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
+  struct shmid_ds attr;
+  EXPECT_NO_ERRNO(Shmctl(orphan, IPC_STAT, &attr));
+  ASSERT_THAT(mprotect(buf, kPageSize, PROT_NONE), SyscallSucceeds());
+  EXPECT_THAT(pread(fd.get(), buf, count, 1), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(pwrite(fd.get(), buf, count, 1), SyscallFailsWithErrno(ENOMEM));
+}
+
 TEST_F(ShmRmidForcedTest, FaultingReadvPreservesFilePosition) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const FileDescriptor fd =
