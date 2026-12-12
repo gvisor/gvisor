@@ -473,6 +473,50 @@ TEST_F(ShmRmidForcedTest, InodeSurvivesOtherNamespaceLookups) {
               SyscallFailsWithErrno(EWOULDBLOCK));
 }
 
+void ExpectShmSysctlRemoved(int fd) {
+  const auto deadline = absl::Now() + absl::Seconds(5);
+  char buf[2];
+  ssize_t n;
+  // Linux can unregister the old namespace's sysctls asynchronously.
+  do {
+    n = pread(fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+      break;
+    }
+    sched_yield();
+  } while (absl::Now() < deadline);
+  ASSERT_EQ(n, -1) << "Exited IPC namespace still has a registered sysctl";
+  EXPECT_EQ(errno, ENOENT);
+}
+
+TEST_F(ShmRmidForcedTest, LastDetachReleasesIPCNamespace) {
+  const FileDescriptor fixture_ns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/ns/ipc", O_RDONLY));
+  ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+  Cleanup restore_ns([&] {
+    EXPECT_THAT(setns(fixture_ns.get(), CLONE_NEWIPC), SyscallSucceeds());
+  });
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDONLY));
+  const int id = ASSERT_NO_ERRNO_AND_VALUE(
+      ShmgetRaw(IPC_PRIVATE, 2 * kPageSize, 0600));
+  char* addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(id, nullptr, 0));
+  Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+  ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+  char buf[2];
+  ASSERT_THAT(pread(fd.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(buf[0], '1');
+  ASSERT_THAT(munmap(addr + kPageSize, kPageSize), SyscallSucceeds());
+  ASSERT_THAT(pread(fd.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(buf[0], '1');
+  ASSERT_NO_ERRNO(Shmdt(addr));
+  detach.Release();
+  ExpectShmSysctlRemoved(fd.get());
+}
+
 TEST_F(ShmRmidForcedTest, OpenFilesDoNotKeepIPCNamespaceAlive) {
   const FileDescriptor fixture_ns =
       ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/ns/ipc", O_RDONLY));
@@ -484,21 +528,12 @@ TEST_F(ShmRmidForcedTest, OpenFilesDoNotKeepIPCNamespaceAlive) {
       ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_RDWR));
   const FileDescriptor path_fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_PATH));
-  ASSERT_NO_ERRNO(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  EXPECT_THAT(Shmat(id, reinterpret_cast<void*>(1), SHM_REMAP),
+              PosixErrorIs(EINVAL));
   ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
-  const auto deadline = absl::Now() + absl::Seconds(5);
-  char buf[2];
-  ssize_t n;
-  // Linux can unregister the old namespace's sysctls asynchronously.
-  do {
-    n = pread(fd.get(), buf, sizeof(buf), 0);
-    if (n < 0) {
-      break;
-    }
-    sched_yield();
-  } while (absl::Now() < deadline);
-  ASSERT_EQ(n, -1) << "Exited IPC namespace still has a registered sysctl";
-  EXPECT_EQ(errno, ENOENT);
+  ASSERT_NO_FATAL_FAILURE(ExpectShmSysctlRemoved(fd.get()));
   EXPECT_THAT(pwrite(fd.get(), "1\n", 2, 0), SyscallFailsWithErrno(ENOENT));
   struct stat st;
   EXPECT_THAT(fstat(path_fd.get(), &st), SyscallFailsWithErrno(ENOENT));
