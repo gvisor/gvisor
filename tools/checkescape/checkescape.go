@@ -76,6 +76,7 @@ import (
 	"cmp"
 	"context"
 	"debug/gosym"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -632,6 +633,8 @@ type compiledCode struct {
 	functions []compiledFunction
 }
 
+var ErrObjdumpStart = errors.New("unable to start objdump")
+
 // loadObjdump reads the objdump output.
 //
 // This records compiled source lines and their calls, retaining TEXT ownership
@@ -709,7 +712,7 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 	var bufErr bytes.Buffer
 	cmd.Stderr = &bufErr
 	if startErr := cmd.Start(); startErr != nil {
-		return nil, fmt.Errorf("unable to start objdump: %w: %s", startErr, bufErr.String())
+		return nil, fmt.Errorf("%w: %w", ErrObjdumpStart, startErr)
 	}
 
 	// Retain call identity and source ownership for effect classification.
@@ -1010,10 +1013,10 @@ func isDirectInterfaceValue(typ types.Type) bool {
 
 // run performs the analysis.
 func run(pass *analysis.Pass, binary io.Reader) (any, error) {
-	// Note that if this analysis fails, then we don't actually
-	// fail the analyzer itself. We simply report every possible
-	// escape. In most cases this will work just fine.
 	calls, callsErr := loadObjdump(binary)
+	if flags.Objdump != "" && errors.Is(callsErr, ErrObjdumpStart) {
+		return nil, callsErr
+	}
 	allEscapes := make(map[string][]Escapes)
 	mergedEscapes := make(map[string]Escapes)
 	linePosition := func(inst, parent poser) LinePosition {

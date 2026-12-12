@@ -19,6 +19,7 @@
 package check
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -40,6 +41,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/gcexportdata"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/tools/checkescape"
 	"gvisor.dev/gvisor/tools/nogo/facts"
 	"gvisor.dev/gvisor/tools/nogo/flags"
 )
@@ -751,7 +753,10 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 		// Check the error. If we generate an error here, we report
 		// this as a finding that can be suppressed. Some analyzers
 		// will fail on some packages.
-		if errs[a] != nil {
+		if err := errs[a]; err != nil {
+			if errors.Is(err, checkescape.ErrObjdumpStart) {
+				return astPackage, findings, astFacts, err
+			}
 			filename := ""
 			if len(srcs) > 0 {
 				filename = srcs[0]
@@ -759,7 +764,7 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 			findings = append(findings, Finding{
 				Category: a.Name,
 				Position: token.Position{Filename: filename},
-				Message:  errs[a].Error(),
+				Message:  err.Error(),
 				GOOS:     flags.GOOS,
 				GOARCH:   flags.GOARCH,
 			})

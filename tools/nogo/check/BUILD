@@ -68,6 +68,7 @@ go_test(
     embed = [":check"],
     deps = [
         "//pkg/zip",
+        "//tools/checkescape",
         "//tools/nogo/facts",
         "//tools/nogo/flags",
         "@org_golang_x_tools//go/analysis:go_default_library",

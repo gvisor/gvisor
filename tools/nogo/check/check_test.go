@@ -30,6 +30,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/gcexportdata"
 	"gvisor.dev/gvisor/pkg/zip"
+	"gvisor.dev/gvisor/tools/checkescape"
 	"gvisor.dev/gvisor/tools/nogo/facts"
 	"gvisor.dev/gvisor/tools/nogo/flags"
 )
@@ -129,6 +130,42 @@ func TestDeclaredFactsErrors(t *testing.T) {
 				t.Errorf("checkPackage() error = %v, want package path %q", err, dep.Path())
 			}
 		})
+	}
+}
+
+func TestObjdumpStartFailure(t *testing.T) {
+	oldGo, oldObjdump, oldArchives := flags.Go, flags.Objdump, flags.ArchiveMap
+	t.Cleanup(func() {
+		flags.Go, flags.Objdump, flags.ArchiveMap = oldGo, oldObjdump, oldArchives
+	})
+	t.Setenv("GOROOT", "")
+	dir := t.TempDir()
+	src := filepath.Join(dir, "leaf.go")
+	const source = "package p\n// +mustescape:local,stack\nfunc F() int { return 1 }\n"
+	if err := os.WriteFile(src, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags.ArchiveMap = flags.StringMap{"p": binary}
+	flags.Go = filepath.Join(dir, "missing-go")
+	flags.Objdump = filepath.Join(dir, "missing-objdump")
+	i := &importer{
+		fset:      token.NewFileSet(),
+		analyzers: make(map[*analysis.Analyzer]analyzer),
+	}
+	register(i.analyzers, checkescape.Analyzer)
+	_, findings, _, err := i.checkPackage("p", []string{src})
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), flags.Objdump) {
+		t.Fatalf("checkPackage() error = %v, want launch failure for %q (findings: %v)", err, flags.Objdump, findings)
+	}
+
+	flags.Objdump = ""
+	_, findings, _, err = i.checkPackage("p", []string{src})
+	if err != nil || len(findings) != 0 {
+		t.Fatalf("missing Go driver: got error %v, findings %v, want conservative stack escape", err, findings)
 	}
 }
 
