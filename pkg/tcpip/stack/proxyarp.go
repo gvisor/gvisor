@@ -142,6 +142,18 @@ func (s *Stack) ProxyARPEntries(id, master tcpip.NICID) []ProxyARPEntry {
 	return entries
 }
 
+type arpReplyKind uint8
+
+const (
+	arpNoReply arpReplyKind = iota
+	arpLocalReply
+	arpProxyReply
+)
+
+func (s *Stack) ShouldReplyToARP(nicID tcpip.NICID, sender, target netip.Addr) bool {
+	return s.arpReply(nicID, sender, target) != arpNoReply
+}
+
 // ProxyARPReply reports whether the NIC answers an ARP request from sender for
 // target with its own link address, as arp_process() of Linux does for
 // proxy_arp. Forwarding and either automatic proxy ARP or an explicit
@@ -151,33 +163,48 @@ func (s *Stack) ProxyARPEntries(id, master tcpip.NICID) []ProxyARPEntry {
 // for the gateway 169.254.1.1, and the host answers because the default route
 // leads out of another NIC.
 func (s *Stack) ProxyARPReply(nicID tcpip.NICID, sender, target netip.Addr) bool {
+	return s.arpReply(nicID, sender, target) == arpProxyReply
+}
+
+func (s *Stack) arpReply(nicID tcpip.NICID, sender, target netip.Addr) arpReplyKind {
 	// arp_process() answers a probe from the address 0.0.0.0 (RFC 5227
 	// duplicate address detection) only for a local address, and it drops a
 	// request for a broadcast, unspecified, multicast or loopback address
 	// before it asks the route table. So none of them gets a proxy reply.
-	if !sender.IsValid() || sender.IsUnspecified() || target.IsUnspecified() || target == header.IPv4Broadcast || header.IsV4MulticastAddress(target) || header.IsV4LoopbackAddress(target) {
-		return false
+	if !sender.IsValid() || target.IsUnspecified() || target == header.IPv4Broadcast || header.IsV4MulticastAddress(target) || header.IsV4LoopbackAddress(target) {
+		return arpNoReply
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	nic, ok := s.nics[nicID]
-	if !ok || !nic.Enabled() || !isNICForwarding(nic, header.IPv4ProtocolNumber) {
-		return false
+	if !ok || !nic.Enabled() {
+		return arpNoReply
+	}
+	var broadcast bool
+	for _, n := range s.nics {
+		if !n.ownsAddress(header.IPv4ProtocolNumber, target) {
+			continue
+		}
+		if !isSubnetBroadcastOnNIC(n, header.IPv4ProtocolNumber, target) {
+			return arpLocalReply
+		}
+		broadcast = true
+	}
+	if broadcast || sender.IsUnspecified() || !isNICForwarding(nic, header.IPv4ProtocolNumber) {
+		return arpNoReply
 	}
 	if s.ipv4AllDevices[IPv4ProxyARP] == 0 && nic.ipv4Device[IPv4ProxyARP] == 0 {
 		_, published := nic.proxyARP[target]
 		_, unbound := s.proxyARP[target]
 		if !published && !unbound {
-			return false
-		}
-	}
-	for _, n := range s.nics {
-		if n.ownsAddress(header.IPv4ProtocolNumber, target) {
-			return false
+			return arpNoReply
 		}
 	}
 	rt, err := s.lookupRouteRLocked(RouteFlow{InputNIC: nicID, Source: sender}, 0, netip.Addr{}, target, header.IPv4ProtocolNumber)
-	return err == nil && rt.NIC != nicID && rt.RouteType() == tcpip.RouteTypeUnicast
+	if err == nil && rt.NIC != nicID && rt.RouteType() == tcpip.RouteTypeUnicast {
+		return arpProxyReply
+	}
+	return arpNoReply
 }
 
 // FallbackARPSource returns the primary IPv4 address of the first NIC, other
