@@ -17,15 +17,18 @@
 #include <linux/keyctl.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -38,6 +41,8 @@
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "test/util/cleanup.h"
+#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
@@ -275,6 +280,25 @@ TEST(KeysTest, GetKeyringThatDoesNotExist) {
     }
   }
   EXPECT_TRUE(found_non_existent_key) << "Did not find any non-existent key ID";
+}
+
+TEST(KeysTest, DescribeUserSessionWithUnmappedIds) {
+  SKIP_IF(!IsRunningOnGvisor());
+  const auto fallback =
+      ASSERT_NO_ERRNO_AND_VALUE(DescribeKey(KEY_SPEC_SESSION_KEYRING));
+  EXPECT_EQ(fallback.uid, getuid());
+  EXPECT_EQ(fallback.gid, 65534);
+
+  EXPECT_THAT(InForkedProcess([id = fallback.key_id] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER));
+    char description[128];
+    constexpr char expected[] = "keyring;65534;65534;";
+    const auto size = syscall(SYS_keyctl, KEYCTL_DESCRIBE, id, description,
+                              sizeof(description), 0);
+    TEST_PCHECK(size > static_cast<long>(sizeof(expected)));
+    TEST_CHECK(std::memcmp(description, expected, sizeof(expected) - 1) == 0);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
 }
 
 TEST(KeysTest, DescribeKeyWithNullBuffer) {
@@ -638,6 +662,51 @@ TEST(KeysTest, SessionKeyringAfterUnshareUserNamespace) {
               IsPosixErrorOkAndHolds(0));
 }
 
+TEST(KeysTest, CloneIntoUserNamespaceRetainsSessionKeyring) {
+  EXPECT_THAT(InForkedProcess([] {
+    const auto id = syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0);
+    TEST_PCHECK(id > 0);
+    const pid_t pid = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    TEST_PCHECK(pid >= 0);
+    if (pid == 0) {
+      TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                          KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == id);
+      TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, id, 0, 0, 0) == id);
+      _exit(0);
+    }
+    int status;
+    TEST_PCHECK(waitpid(pid, &status, 0) == pid);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(KeysTest, NewUserNamespaceCannotChangeAnotherUsersSessionPermissions) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(getuid() != 0 || geteuid() != 0);
+
+  EXPECT_THAT(InForkedProcess([] {
+    const auto id = syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0);
+    TEST_PCHECK(id > 0);
+    TEST_CHECK_SUCCESS(setuid(65534));
+    const pid_t pid = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    TEST_PCHECK(pid >= 0);
+    if (pid == 0) {
+      TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                          KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == id);
+      TEST_CHECK_ERRNO(syscall(SYS_keyctl, KEYCTL_SETPERM, id, 0, 0, 0),
+                       EACCES);
+      _exit(0);
+    }
+    int status;
+    TEST_PCHECK(waitpid(pid, &status, 0) == pid);
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, id, 0, 0, 0) == id);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+}
+
 enum class KeyAccessor { kOwner, kGroup, kSupplementaryGroup, kOther };
 
 struct KeyPermissionTestCase {
@@ -782,7 +851,10 @@ TEST(KeysTest, JoiningSearchableNamedKeyring) {
         ASSERT_NO_ERRNO_AND_VALUE(DescribeKey(KEY_SPEC_SESSION_KEYRING));
     std::cerr << "Searchable session keyring: "
               << DescribedKeyString(searchable_key) << std::endl;
+    // The original keyring stays alive in this (first) thread while the
+    // second thread looks it up by name.
     ScopedThread([&] {
+      ASSERT_NO_ERRNO(keyctl(KEYCTL_JOIN_SESSION_KEYRING));
       ASSERT_NO_ERRNO(
           keyctl(KEYCTL_JOIN_SESSION_KEYRING, (uint64_t)(kKeyringName.data())));
       second_key =
@@ -909,6 +981,218 @@ TEST(KeysTest, SearchableKeyringIsSharedAcrossThreads) {
         << "Bit " << bit << " in second child key";
   }
   EXPECT_EQ(first_child_final_key.perm, second_child_final_key.perm);
+}
+
+TEST(KeysTest, RootMaxKeysEnforced) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(getuid() != 0 || geteuid() != 0);
+
+  const std::string path = "/proc/sys/kernel/keys/root_maxkeys";
+  const std::string before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(path));
+  auto cleanup = Cleanup([path, before] {
+    EXPECT_NO_ERRNO(SetContents(path, before));
+  });
+  // The root fallback remains charged while the child replaces its own
+  // session keyring below.
+  const auto fallback =
+      ASSERT_NO_ERRNO_AND_VALUE(DescribeKey(KEY_SPEC_SESSION_KEYRING));
+  ASSERT_EQ(fallback.description, "_uid_ses.0");
+  ASSERT_NO_ERRNO(SetContents(path, "3"));
+
+  EXPECT_THAT(InForkedProcess([] {
+    const auto first = syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                               "quota_count_first", 0, 0, 0);
+    TEST_PCHECK(first > 0);
+    const auto second = syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                                "quota_count_second", 0, 0, 0);
+    TEST_PCHECK(second > 0 && first != second);
+    TEST_CHECK_ERRNO(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, first, 0, 0, 0),
+                     ENOKEY);
+
+    const pid_t pid = fork();
+    TEST_PCHECK(pid >= 0);
+    if (pid == 0) {
+      TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                          KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == second);
+      TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                          "quota_count_third", 0, 0, 0) > 0);
+      TEST_CHECK_ERRNO(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                               "quota_count_next", 0, 0, 0), EDQUOT);
+      _exit(0);
+    }
+    int status;
+    TEST_PCHECK(waitpid(pid, &status, 0) == pid);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                        "quota_count_next", 0, 0, 0) > 0);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(KeysTest, SessionLookupHonorsCreate) {
+  SKIP_IF(!IsRunningOnGvisor());
+  const auto fallback = ASSERT_NO_ERRNO_AND_VALUE(
+      keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_SESSION_KEYRING, 0));
+  EXPECT_THAT(InForkedProcess([fallback] {
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                        KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == fallback);
+    const auto created = syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                                 KEY_SPEC_SESSION_KEYRING, 1, 0, 0);
+    TEST_PCHECK(created > 0 && created != fallback);
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                        KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == created);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_SESSION_KEYRING, 0),
+              IsPosixErrorOkAndHolds(fallback));
+}
+
+TEST(KeysTest, UserSessionFallbackRetainedAcrossUserNamespace) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(getuid() != 0 || geteuid() != 0);
+
+  const std::string path = "/proc/sys/kernel/keys/root_maxkeys";
+  const std::string before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(path));
+  auto cleanup = Cleanup([path, before] {
+    EXPECT_NO_ERRNO(SetContents(path, before));
+  });
+  const auto fallback =
+      ASSERT_NO_ERRNO_AND_VALUE(DescribeKey(KEY_SPEC_SESSION_KEYRING));
+  ASSERT_EQ(fallback.description, "_uid_ses.0");
+  ASSERT_NO_ERRNO(SetContents(path, "1"));
+
+  ASSERT_THAT(InForkedProcess([id = fallback.key_id] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER));
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                        KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == id);
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID, id, 0, 0, 0) == id);
+    TEST_CHECK_ERRNO(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                             KEY_SPEC_SESSION_KEYRING, 1, 0, 0), ENOKEY);
+    TEST_CHECK_ERRNO(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                             0, 0, 0, 0), EDQUOT);
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                        KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == id);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+
+  ASSERT_NO_ERRNO(SetContents(path, "2"));
+  EXPECT_THAT(InForkedProcess([id = fallback.key_id] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER));
+    const auto replacement = syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                                     KEY_SPEC_SESSION_KEYRING, 1, 0, 0);
+    TEST_PCHECK(replacement > 0 && replacement != id);
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_GET_KEYRING_ID,
+                        KEY_SPEC_SESSION_KEYRING, 0, 0, 0) == replacement);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(KeysTest, SessionOwnerUsesRealUidAndGid) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(geteuid() != 0 || getegid() != 0);
+
+  EXPECT_THAT(InForkedProcess([] {
+    TEST_CHECK_SUCCESS(setresgid(65431, 0, 0));
+    TEST_CHECK_SUCCESS(setresuid(65432, 0, 0));
+    for (const char* name : {static_cast<const char*>(nullptr),
+                             "real_owner_named_session"}) {
+      const auto id =
+          syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, name, 0, 0, 0);
+      TEST_PCHECK(id > 0);
+      char description[128];
+      constexpr char expected[] = "keyring;65432;65431;";
+      const auto size = syscall(SYS_keyctl, KEYCTL_DESCRIBE, id, description,
+                                sizeof(description), 0);
+      TEST_PCHECK(size > static_cast<long>(sizeof(expected)));
+      TEST_CHECK(std::memcmp(description, expected, sizeof(expected) - 1) == 0);
+    }
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(KeysTest, SessionQuotaUsesRealUid) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(geteuid() != 0);
+
+  const std::string count_path = "/proc/sys/kernel/keys/maxkeys";
+  const std::string bytes_path = "/proc/sys/kernel/keys/maxbytes";
+  const std::string count_before =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents(count_path));
+  const std::string bytes_before =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents(bytes_path));
+  auto cleanup = Cleanup([&] {
+    EXPECT_NO_ERRNO(SetContents(count_path, count_before));
+    EXPECT_NO_ERRNO(SetContents(bytes_path, bytes_before));
+  });
+
+  const auto join_two = [] {
+    TEST_CHECK_SUCCESS(setresuid(65430, 0, 0));
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                        "a", 0, 0, 0) > 0);
+    TEST_CHECK_ERRNO(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                             "b", 0, 0, 0), EDQUOT);
+    _exit(0);
+  };
+
+  ASSERT_NO_ERRNO(SetContents(count_path, "1"));
+  ASSERT_NO_ERRNO(SetContents(bytes_path, "8"));
+  EXPECT_THAT(InForkedProcess(join_two), IsPosixErrorOkAndHolds(0))
+      << "the real UID's key count limit must apply";
+
+  ASSERT_NO_ERRNO(SetContents(count_path, "2"));
+  ASSERT_NO_ERRNO(SetContents(bytes_path, "3"));
+  EXPECT_THAT(InForkedProcess(join_two), IsPosixErrorOkAndHolds(0))
+      << "the real UID's byte limit must apply";
+}
+
+TEST(KeysTest, FailedForkDoesNotRetainKeyQuota) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(geteuid() != 0);
+
+  const std::string path = "/proc/sys/kernel/keys/maxkeys";
+  const std::string before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(path));
+  auto cleanup = Cleanup([path, before] {
+    EXPECT_NO_ERRNO(SetContents(path, before));
+  });
+  ASSERT_NO_ERRNO(SetContents(path, "1"));
+  ASSERT_THAT(InForkedProcess([] {
+    TEST_CHECK_SUCCESS(setuid(65432));
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                        "quota_failed_fork", 0, 0, 0) > 0);
+    struct rlimit limit;
+    TEST_CHECK_SUCCESS(getrlimit(RLIMIT_NPROC, &limit));
+    limit.rlim_cur = 0;
+    TEST_CHECK_SUCCESS(setrlimit(RLIMIT_NPROC, &limit));
+    const pid_t pid = fork();
+    if (pid == 0) {
+      _exit(1);
+    }
+    if (pid > 0) {
+      int status;
+      TEST_PCHECK(waitpid(pid, &status, 0) == pid);
+      _exit(2);
+    }
+    TEST_PCHECK(errno == EAGAIN);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(InForkedProcess([] {
+    TEST_CHECK_SUCCESS(setuid(65432));
+    TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING,
+                        "quota_after_failed_fork", 0, 0, 0) > 0);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
 }
 
 }  // namespace

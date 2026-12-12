@@ -218,6 +218,10 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	t.mu.Lock()
 	curImage := t.image
 	sessionKeyring := t.sessionKeyring
+	if sessionKeyring != nil {
+		sessionKeyring.IncRef()
+		cu.Add(sessionKeyring.DecRef)
+	}
 	t.mu.Unlock()
 	image, err := curImage.Fork(t, t.k, args.Flags&linux.CLONE_VM != 0)
 	if err != nil {
@@ -226,11 +230,6 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	cu.Add(func() {
 		image.release(t)
 	})
-
-	if args.Flags&linux.CLONE_NEWUSER != 0 {
-		// If the task is in a new user namespace, it cannot share keys.
-		sessionKeyring = nil
-	}
 
 	// clone() returns 0 in the child.
 	image.Arch.SetReturn(0)

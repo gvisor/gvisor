@@ -235,7 +235,10 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	case "kernel/keys":
 		return map[string]kernfs.Inode{
-			"maxkeys": fs.newMaxKeySizeFile(ctx, k, root),
+			"maxkeys":       fs.newKeyQuotaFile(ctx, k, root, quotaMaxKeys),
+			"maxbytes":      fs.newKeyQuotaFile(ctx, k, root, quotaMaxBytes),
+			"root_maxkeys":  fs.newKeyQuotaFile(ctx, k, root, quotaRootMaxKeys),
+			"root_maxbytes": fs.newKeyQuotaFile(ctx, k, root, quotaRootMaxBytes),
 		}
 	case "fs":
 		return map[string]kernfs.Inode{

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/rand"
@@ -64,11 +65,6 @@ const (
 	// MaxKeyDescSize is the maximum size of the "Description" field of keys.
 	// Corresponds to `KEY_MAX_DESC_SIZE` in Linux.
 	MaxKeyDescSize = 4096
-
-	// MaxSetSize is the default maximum number of keys in a `KeySet`.
-	// By default, Linux limits this number to 200 per non-root user.
-	// Here, we limit it to 200 per Set, which is stricter.
-	MaxSetSize = 200
 )
 
 // Key represents a key in the keyrings subsystem.
@@ -102,6 +98,13 @@ type Key struct {
 	// It is immutable.
 	kgid KGID
 
+	// The serial index is weak. refs counts task, namespace, and in-flight
+	// references and is guarded by set.mu.
+	set         *KeySet
+	quotas      *KeyQuotas
+	refs        int64
+	userSession bool
+
 	// perms is a bitfield of key permissions.
 	//
 	// Readers may access shared keys concurrently with permission updates.
@@ -124,6 +127,23 @@ func (k *Key) loadPerms(_ context.Context, perms KeyPermissions) {
 	k.perms.Store(uint64(perms))
 }
 
+// IncRef acquires another reference to a live key. The caller must hold a reference.
+func (k *Key) IncRef() {
+	k.set.mu.Lock()
+	k.refs++
+	k.set.mu.Unlock()
+}
+
+// DecRef releases a reference and destroys the key if it was the last one.
+func (k *Key) DecRef() {
+	k.set.mu.Lock()
+	k.set.releaseLocked(k)
+	k.set.mu.Unlock()
+}
+
+// IsUserSession reports whether k is a shared user session keyring.
+func (k *Key) IsUserSession() bool { return k.userSession }
+
 // Type returns the type of this key.
 func (*Key) Type() KeyType {
 	return KeyTypeKeyring
@@ -138,10 +158,13 @@ func (k *Key) KGID() KGID { return k.kgid }
 // Permissions returns the permission bits of the key.
 func (k *Key) Permissions() KeyPermissions { return KeyPermissions(k.perms.Load()) }
 
-// SetPermsIfAllowed sets the permissions if creds has SetAttr permission.
+// SetPermsIfAllowed requires SetAttr and either ownership or root CAP_SYS_ADMIN.
 // possessed is the caller's possession snapshot.
 func (k *Key) SetPermsIfAllowed(creds *Credentials, possessed *PossessedKeys, newPerms KeyPermissions) error {
 	if !creds.HasKeyPermission(k, possessed, KeySetAttr) {
+		return linuxerr.EACCES
+	}
+	if creds.FilesystemKUID != k.kuid && !creds.HasRootCapability(linux.CAP_SYS_ADMIN) {
 		return linuxerr.EACCES
 	}
 	k.perms.Store(uint64(newPerms))
@@ -245,8 +268,8 @@ const (
 // PossessedKeys is short-lived; it should only live for so long as there
 // are no changes to the KeySet or to any key permissions.
 type PossessedKeys struct {
-	// possessed is a list of possessed key IDs.
-	possessed map[KeySerial]struct{}
+	// Use key identity: a retained session may come from a different serial index.
+	possessed map[*Key]struct{}
 }
 
 // PossessedKeys returns a new fully-expanded set of PossessedKeys.
@@ -255,14 +278,14 @@ type PossessedKeys struct {
 // PossessedKeys is short-lived; it should only live for so long as there
 // are no changes to the KeySet or to any key permissions.
 func (c *Credentials) PossessedKeys(sessionKeyring, processKeyring, threadKeyring *Key) *PossessedKeys {
-	possessed := &PossessedKeys{possessed: make(map[KeySerial]struct{})}
+	possessed := &PossessedKeys{possessed: make(map[*Key]struct{})}
 	for _, k := range [3]*Key{sessionKeyring, processKeyring, threadKeyring} {
 		if k == nil {
 			continue
 		}
 		// The possessor still needs "search" permission in order to actually possess anything.
 		if ((k.Permissions()&keyPossessorPermissionsMask)>>keyPossessorPermissionsShift)&keyPermissionSearch != 0 {
-			possessed.possessed[k.ID] = struct{}{}
+			possessed.possessed[k] = struct{}{}
 		}
 	}
 
@@ -288,7 +311,7 @@ func (c *Credentials) HasKeyPermission(k *Key, possessed *PossessedKeys, permiss
 	default:
 		perms = keyPerms & keyOtherPermissionsMask
 	}
-	if _, ok := possessed.possessed[k.ID]; ok {
+	if _, ok := possessed.possessed[k]; ok {
 		perms |= (keyPerms & keyPossessorPermissionsMask) >> keyPossessorPermissionsShift
 	}
 	switch permission {
@@ -313,45 +336,57 @@ func (c *Credentials) HasKeyPermission(k *Key, possessed *PossessedKeys, permiss
 //
 // +stateify savable
 type KeySet struct {
-	// mu protects the keys map.
-	mu keysetRWMutex `state:"nosave"`
+	// mu protects both indexes and references to their keys.
+	// KeySet locks precede the quota lock.
+	// A KeySet never takes a task or user-namespace lock.
+	mu keysetMutex `state:"nosave"`
 
-	// keys maps key IDs to the underlying Key struct.
-	// It is initialized on the first successful Add.
+	// keys indexes live keys by serial without owning references.
 	// +checklocks:mu
 	keys map[KeySerial]*Key
+
+	// userSessions owns one reference to each shared user session until the
+	// namespace dies.
+	// +checklocks:mu
+	userSessions map[KUID]*Key
 }
 
 // Lookup looks up a key by ID.
+// Lookup acquires a reference that the caller must release with DecRef.
 // Callers must exercise care to verify that the key can be accessed with
 // proper credentials.
 //
 // +checklocksexclude:s.mu
 func (s *KeySet) Lookup(keyID KeySerial) (*Key, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	key, found := s.keys[keyID]
 	if !found {
 		return nil, linuxerr.ENOKEY
 	}
+	key.refs++
 	return key, nil
 }
 
-// ForEach iterates over all keys.
-// If `fn` returns true, iteration stops immediately.
-// Callers must exercise care to only process keys to which they have access.
-//
-// fn runs with s.mu read-locked and must not reacquire that mutex.
-//
-// +checklocksexclude:s.mu
-func (s *KeySet) ForEach(fn func(*Key) bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, key := range s.keys {
-		if fn(key) {
-			return
-		}
+// +checklocks:s.mu
+func (s *KeySet) releaseLocked(k *Key) {
+	k.refs--
+	if k.refs == 0 {
+		delete(s.keys, k.ID)
+		k.quotas.uncharge(k.kuid, int64(len(k.Description))+1)
 	}
+}
+
+// destroy drops only the namespace's references. Tasks can retain keys
+// across a user-namespace transition.
+// +checklocksexclude:s.mu
+func (s *KeySet) destroy() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range s.userSessions {
+		s.releaseLocked(k)
+	}
+	s.userSessions = nil
 }
 
 // getNewID returns a new random key ID strictly larger than zero.
@@ -363,25 +398,73 @@ func getNewID() (KeySerial, error) {
 		if err := binary.Read(rand.Reader, binary.LittleEndian, &newID); err != nil {
 			return 0, err
 		}
-	}
-	if newID < 0 {
-		newID = -newID
+		newID &= 0x7fffffff
 	}
 	return KeySerial(newID), nil
 }
 
-// Add adds a new Key to the KeySet.
+// NewAnonymousSession acquires a reference to a new anonymous session.
+// Only the first installation may exceed quota.
 //
 // +checklocksexclude:s.mu
-func (s *KeySet) Add(description string, creds *Credentials, perms KeyPermissions, keySizeLimit int) (*Key, error) {
+func (s *KeySet) NewAnonymousSession(creds *Credentials, quotas *KeyQuotas, previous *Key) (*Key, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.newKeyLocked(DefaultSessionKeyringName, creds.RealKUID, creds.RealKGID, DefaultUnnamedSessionKeyringPermissions, quotas, previous == nil)
+}
+
+// JoinNamedSession acquires a reference to a searchable session with the
+// given description, or creates one within quota.
+//
+// +checklocksexclude:s.mu
+func (s *KeySet) JoinNamedSession(description string, creds *Credentials, possessed *PossessedKeys, quotas *KeyQuotas) (*Key, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range s.keys {
+		if k.Description == description && creds.HasKeyPermission(k, possessed, KeySearch) {
+			k.refs++
+			return k, nil
+		}
+	}
+	return s.newKeyLocked(description, creds.RealKUID, creds.RealKGID, DefaultNamedSessionKeyringPermissions, quotas, false)
+}
+
+// UserSession acquires a reference to the quota-limited fallback for the
+// caller's real KUID.
+//
+// It provides the session member of Linux's per-user registry;
+// regular user keyrings and keyring links are not implemented.
+//
+// +checklocksexclude:s.mu
+func (s *KeySet) UserSession(creds *Credentials, quotas *KeyQuotas) (*Key, error) {
+	kuid := creds.RealKUID
+	uid := creds.UserNamespace.MapFromKUID(kuid)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if k := s.userSessions[kuid]; k != nil {
+		k.refs++
+		return k, nil
+	}
+	const perms = ((keyPermissionAll &^ keyPermissionSetAttr) << keyPossessorPermissionsShift) | (keyPermissionAll << keyOwnerPermissionsShift)
+	k, err := s.newKeyLocked(fmt.Sprintf("_uid_ses.%d", uid), kuid, KGID(NoID), perms, quotas, false)
+	if err != nil {
+		return nil, err
+	}
+	k.userSession = true
+	if s.userSessions == nil {
+		s.userSessions = make(map[KUID]*Key)
+	}
+	s.userSessions[kuid] = k
+	k.refs++
+	return k, nil
+}
+
+// +checklocks:s.mu
+func (s *KeySet) newKeyLocked(description string, kuid KUID, kgid KGID, perms KeyPermissions, quotas *KeyQuotas, overrun bool) (*Key, error) {
 	if len(description) >= MaxKeyDescSize {
 		return nil, linuxerr.EINVAL
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.keys) >= keySizeLimit {
-		return nil, linuxerr.EDQUOT
-	}
+	quotalen := int64(len(description)) + 1
 	newID, err := getNewID()
 	if err != nil {
 		return nil, err
@@ -392,14 +475,20 @@ func (s *KeySet) Add(description string, creds *Credentials, perms KeyPermission
 			return nil, err
 		}
 	}
+	if err := quotas.charge(kuid, quotalen, overrun); err != nil {
+		return nil, err
+	}
 	if s.keys == nil {
 		s.keys = make(map[KeySerial]*Key)
 	}
 	k := &Key{
 		ID:          newID,
 		Description: description,
-		kuid:        creds.EffectiveKUID,
-		kgid:        creds.EffectiveKGID,
+		kuid:        kuid,
+		kgid:        kgid,
+		set:         s,
+		quotas:      quotas,
+		refs:        1,
 		perms:       atomicbitops.FromUint64(uint64(perms)),
 	}
 	s.keys[newID] = k

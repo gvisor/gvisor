@@ -20,101 +20,131 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
 
-// joinNewSessionKeyringLocked creates a new session keyring with the given
-// description, and joins it immediately.
-// Preconditions: t.mu is held.
-//
+// KeyLookupMode controls whether a session lookup can install a task keyring.
+type KeyLookupMode int
+
+const (
+	// LookupExistingKey installs the shared user session if a task has no session.
+	LookupExistingKey KeyLookupMode = iota
+	// LookupOrCreateKey installs an anonymous session in place of the fallback.
+	LookupOrCreateKey
+)
+
 // +checklocks:t.mu
-func (t *Task) joinNewSessionKeyringLocked(newKeyDesc string, newKeyPerms auth.KeyPermissions) (*auth.Key, error) {
-	creds := t.Credentials()
-	maxKeys := int(t.Kernel().MaxKeySetSize.Load())
-	sessionKeyring, err := t.UserNamespace().Keys.Add(newKeyDesc, creds, newKeyPerms, maxKeys)
+func (t *Task) dropSessionKeyringLocked() {
+	if key := t.sessionKeyring; key != nil {
+		t.sessionKeyring = nil
+		key.DecRef()
+	}
+}
+
+// +checklocks:t.mu
+func (t *Task) installAnonymousSessionLocked(creds *auth.Credentials) (*auth.Key, error) {
+	key, err := creds.UserNamespace.Keys.NewAnonymousSession(creds, t.k.KeyQuotas, t.sessionKeyring)
 	if err != nil {
 		return nil, err
 	}
-	t.Debugf("Joining newly-created session keyring with ID %d, permissions %v", sessionKeyring.ID, newKeyPerms)
-	t.sessionKeyring = sessionKeyring
-	return sessionKeyring, nil
+	t.dropSessionKeyringLocked()
+	t.sessionKeyring = key
+	return key, nil
 }
 
-// JoinSessionKeyring causes the task to join a keyring with the given
-// key description (not ID).
-// If `keyDesc` is nil, then the task joins a newly-instantiated session
-// keyring instead.
-func (t *Task) JoinSessionKeyring(keyDesc *string) (*auth.Key, error) {
+// JoinSessionKeyring joins or creates the named session. A nil description
+// installs a new anonymous session. The returned serial carries no reference.
+func (t *Task) JoinSessionKeyring(keyDesc *string) (auth.KeySerial, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	creds := t.Credentials()
-	possessed := creds.PossessedKeys(t.sessionKeyring, nil, nil)
-	var sessionKeyring *auth.Key
-	newKeyPerms := auth.DefaultUnnamedSessionKeyringPermissions
-	newKeyDesc := auth.DefaultSessionKeyringName
-	if keyDesc != nil {
-		creds.UserNamespace.Keys.ForEach(func(k *auth.Key) bool {
-			if k.Description == *keyDesc && creds.HasKeyPermission(k, possessed, auth.KeySearch) {
-				sessionKeyring = k
-				return true
-			}
-			return false
-		})
-		if sessionKeyring != nil {
-			t.Debugf("Joining existing session keyring with ID %d", sessionKeyring.ID)
-			t.sessionKeyring = sessionKeyring
-			return sessionKeyring, nil
+	if keyDesc == nil {
+		key, err := t.installAnonymousSessionLocked(creds)
+		if err != nil {
+			return 0, err
 		}
-		newKeyDesc = *keyDesc
-		newKeyPerms = auth.DefaultNamedSessionKeyringPermissions
+		return key.ID, nil
 	}
-	return t.joinNewSessionKeyringLocked(newKeyDesc, newKeyPerms)
+
+	possessed := creds.PossessedKeys(t.sessionKeyring, nil, nil)
+	key, err := creds.UserNamespace.Keys.JoinNamedSession(*keyDesc, creds, possessed, t.k.KeyQuotas)
+	if err != nil {
+		return 0, err
+	}
+	t.dropSessionKeyringLocked()
+	t.sessionKeyring = key
+	return key.ID, nil
 }
 
-// lookupKeyLocked resolves a key ID without checking permissions. The caller
-// must check the permissions required by its operation. If the session keyring
-// is requested but unset, it is implicitly initialized.
-//
-// Preconditions: t.mu is held.
+// lookupKeyLocked acquires a reference without checking operation permissions.
 //
 // +checklocks:t.mu
-func (t *Task) lookupKeyLocked(keyID auth.KeySerial) (*auth.Key, error) {
-	if keyID == linux.KEY_SPEC_SESSION_KEYRING {
-		if t.sessionKeyring == nil {
-			return t.joinNewSessionKeyringLocked(auth.DefaultSessionKeyringName, auth.DefaultUnnamedSessionKeyringPermissions)
+func (t *Task) lookupKeyLocked(creds *auth.Credentials, keyID auth.KeySerial, mode KeyLookupMode) (*auth.Key, error) {
+	key := t.sessionKeyring
+	if keyID != linux.KEY_SPEC_SESSION_KEYRING {
+		// The task can still access its session after leaving its original namespace.
+		if key != nil && key.ID == keyID {
+			key.IncRef()
+			return key, nil
 		}
-		return t.sessionKeyring, nil
+		return creds.UserNamespace.Keys.Lookup(keyID)
 	}
-	// The session keyring may belong to a previous user namespace.
-	if key := t.sessionKeyring; key != nil && key.ID == keyID {
+
+	if key == nil {
+		fallback, err := creds.UserNamespace.Keys.UserSession(creds, t.k.KeyQuotas)
+		if err != nil {
+			// Linux lookup_user_key leaves the search result at ENOKEY if
+			// it cannot resolve the quota-accounted user session.
+			return nil, linuxerr.ENOKEY
+		}
+		if mode == LookupExistingKey {
+			t.sessionKeyring = fallback
+			fallback.IncRef()
+			return fallback, nil
+		}
+		fallback.DecRef()
+	} else if mode == LookupExistingKey || !key.IsUserSession() {
+		key.IncRef()
 		return key, nil
 	}
-	return t.UserNamespace().Keys.Lookup(keyID)
+
+	key, err := t.installAnonymousSessionLocked(creds)
+	if err != nil {
+		return nil, linuxerr.ENOKEY
+	}
+	key.IncRef()
+	return key, nil
 }
 
-// LookupKey looks up a key by ID and checks search permission using this task's
-// credentials. keyID may be KEY_SPEC_SESSION_KEYRING.
-func (t *Task) LookupKey(keyID auth.KeySerial) (*auth.Key, error) {
+// LookupKey acquires a reference to the searchable key identified by keyID.
+// The caller must release the reference with DecRef.
+func (t *Task) LookupKey(keyID auth.KeySerial, mode KeyLookupMode) (*auth.Key, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	key, err := t.lookupKeyLocked(keyID)
+	creds := t.Credentials()
+	key, err := t.lookupKeyLocked(creds, keyID, mode)
 	if err != nil {
 		return nil, err
 	}
-	creds := t.Credentials()
-	if !creds.HasKeyPermission(key, creds.PossessedKeys(t.sessionKeyring, nil, nil), auth.KeySearch) {
+	session := t.sessionKeyring
+	if session == nil && key.IsUserSession() && key.KUID() == creds.RealKUID {
+		session = key
+	}
+	if !creds.HasKeyPermission(key, creds.PossessedKeys(session, nil, nil), auth.KeySearch) {
+		key.DecRef()
 		return nil, linuxerr.EACCES
 	}
 	return key, nil
 }
 
-// SetPermsOnKey sets the permission bits on the given key using the task's
-// credentials. keyID may be KEY_SPEC_SESSION_KEYRING.
+// SetPermsOnKey sets permission bits using the task's credentials. If the
+// special session ID is supplied, it may install an anonymous session.
 func (t *Task) SetPermsOnKey(keyID auth.KeySerial, perms auth.KeyPermissions) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	key, err := t.lookupKeyLocked(keyID)
+	creds := t.Credentials()
+	key, err := t.lookupKeyLocked(creds, keyID, LookupOrCreateKey)
 	if err != nil {
 		return err
 	}
-	creds := t.Credentials()
+	defer key.DecRef()
 	possessed := creds.PossessedKeys(t.sessionKeyring, nil, nil)
 	return key.SetPermsIfAllowed(creds, possessed, perms)
 }

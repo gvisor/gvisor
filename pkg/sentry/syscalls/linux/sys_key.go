@@ -51,10 +51,15 @@ func keyCtlGetKeyringID(t *kernel.Task, args arch.SyscallArguments) (uintptr, *k
 		// Other special key IDs are not implemented.
 		return 0, nil, linuxerr.ENOSYS
 	}
-	key, err := t.LookupKey(keyID)
+	mode := kernel.LookupExistingKey
+	if args[2].Int() != 0 {
+		mode = kernel.LookupOrCreateKey
+	}
+	key, err := t.LookupKey(keyID, mode)
 	if err != nil {
 		return 0, nil, err
 	}
+	defer key.DecRef()
 	return uintptr(key.ID), nil, nil
 }
 
@@ -69,13 +74,14 @@ func keyctlDescribe(t *kernel.Task, args arch.SyscallArguments) (uintptr, *kerne
 		bufSize = math.MaxInt32
 	}
 
-	key, err := t.LookupKey(keyID)
+	key, err := t.LookupKey(keyID, kernel.LookupExistingKey)
 	if err != nil {
 		return 0, nil, err
 	}
-	uid := t.UserNamespace().MapFromKUID(key.KUID())
-	gid := t.UserNamespace().MapFromKGID(key.KGID())
+	uid := t.UserNamespace().MapFromKUID(key.KUID()).OrOverflow()
+	gid := t.UserNamespace().MapFromKGID(key.KGID()).OrOverflow()
 	keyDesc := fmt.Sprintf("%s;%d;%d;%08x;%s\x00", key.Type(), uid, gid, uint64(key.Permissions()), key.Description)
+	key.DecRef()
 	if bufSize > 0 {
 		toWrite := uint(len(keyDesc))
 		if toWrite > bufSize {
@@ -93,11 +99,11 @@ func keyctlDescribe(t *kernel.Task, args arch.SyscallArguments) (uintptr, *kerne
 // KEYCTL_JOIN_SESSION_KEYRING.
 func keyctlJoinSessionKeyring(t *kernel.Task, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	keyDescPtr := args[1].Pointer()
-	var key *auth.Key
+	var id auth.KeySerial
 	var err error
 	if keyDescPtr == 0 {
 		// Creating an anonymous keyring.
-		key, err = t.JoinSessionKeyring(nil)
+		id, err = t.JoinSessionKeyring(nil)
 	} else {
 		// Joining a named keyring. Read in its description.
 		var keyringDesc string
@@ -105,12 +111,12 @@ func keyctlJoinSessionKeyring(t *kernel.Task, args arch.SyscallArguments) (uintp
 		if err != nil {
 			return 0, nil, err
 		}
-		key, err = t.JoinSessionKeyring(&keyringDesc)
+		id, err = t.JoinSessionKeyring(&keyringDesc)
 	}
 	if err != nil {
 		return 0, nil, err
 	}
-	return uintptr(key.ID), nil, nil
+	return uintptr(id), nil, nil
 }
 
 // keyctlSetPerm implements keyctl(2) with operation KEYCTL_SETPERM.
