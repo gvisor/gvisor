@@ -263,6 +263,7 @@ type NFTables struct {
 	connTrackReaper    tcpip.Timer                         // Reaper timer for reaping timed out connections.
 	natEnabled         bool                                // Whether the nat module is enabled.
 	stack              *stack.Stack                        // Parent stack object.
+	localHookSequence  uint64
 }
 
 // Ensures NFTables implements the NFTablesInterface.
@@ -385,6 +386,7 @@ type Chain struct {
 	// baseChainInfo is the base chain info for the chain if it is a base chain.
 	// Otherwise, it is nil.
 	baseChainInfo *BaseChainInfo
+	hookOrder     uint64
 
 	// rules is a list of rules for the chain.
 	rules []*Rule
@@ -1308,6 +1310,7 @@ func deepCopyChain(chain *Chain, tableCopy *Table) *Chain {
 		name:         chain.name,
 		table:        tableCopy,
 		handle:       chain.handle,
+		hookOrder:    chain.hookOrder,
 		flags:        chain.flags,
 		handleToRule: make(map[uint64]*Rule),
 		userData:     slices.Clone(chain.userData),
@@ -1485,6 +1488,7 @@ func (nf *NFTables) DeepCopy() *NFTables {
 		connTrackReaper:    nf.connTrackReaper,
 		natEnabled:         nf.natEnabled,
 		stack:              nf.stack,
+		localHookSequence:  nf.localHookSequence,
 	}
 
 	nftCopy.tableHandleCounter.Store(nf.tableHandleCounter.Load())

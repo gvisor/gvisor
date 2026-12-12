@@ -15,6 +15,7 @@
 package nftables
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -82,7 +83,7 @@ func (nf *NFTables) evaluateNATBaseChains(family stack.AddressFamily, ctx opEval
 	nt := stack.NfHookToNATType(ctx.hook)
 	pkt := ctx.pkt
 	for _, bc := range chains {
-		if legacy != nil && priority <= bc.baseChainInfo.Priority.GetValue() {
+		if legacy != nil && bc.follows(priority, legacy.HookOrder[stack.NATID]) {
 			if !legacy.CheckTable(stack.NATID) {
 				regs.verdict = Verdict{Code: VC(linux.NF_DROP)}
 				return nil
@@ -242,17 +243,28 @@ func (nf *NFTables) evaluateHook(family stack.AddressFamily, ctx opEvalCtx, lega
 	ctPriority, track := stack.NfConnTrackPriority(ctx.hook)
 	natPriority, nat := stack.NfNATPriority(ctx.hook)
 	regs := newRegisterSet()
-	for _, priority := range [...]int{
-		linux.NF_IP_PRI_RAW,
-		linux.NF_IP_PRI_CONNTRACK,
-		linux.NF_IP_PRI_MANGLE,
-		linux.NF_IP_PRI_NAT_DST,
-		linux.NF_IP_PRI_FILTER,
-		linux.NF_IP_PRI_NAT_SRC,
-		math.MaxInt32,
+	for _, step := range [...]struct {
+		priority int
+		table    stack.TableID
+	}{
+		{linux.NF_IP_PRI_RAW, stack.RawID},
+		{linux.NF_IP_PRI_CONNTRACK, stack.NumTables},
+		{linux.NF_IP_PRI_MANGLE, stack.MangleID},
+		{linux.NF_IP_PRI_NAT_DST, stack.NumTables},
+		{linux.NF_IP_PRI_FILTER, stack.FilterID},
+		{linux.NF_IP_PRI_NAT_SRC, stack.NumTables},
+		{math.MaxInt32, stack.NumTables},
 	} {
-		for len(chains) != 0 && (priority == math.MaxInt32 || chains[0].baseChainInfo.Priority.GetValue() <= priority) {
+		priority := step.priority
+		var order uint64
+		if legacy != nil && step.table != stack.NumTables {
+			order = legacy.HookOrder[step.table]
+		}
+		for len(chains) != 0 {
 			bc := chains[0]
+			if priority != math.MaxInt32 && bc.follows(priority, order) {
+				break
+			}
 			chains = chains[1:]
 			if _, dormant := bc.table.flagSet[TableFlagDormant]; dormant {
 				continue
@@ -287,19 +299,8 @@ func (nf *NFTables) evaluateHook(family stack.AddressFamily, ctx opEvalCtx, lega
 			if isTerminalCode(regs.verdict.Code) {
 				return regs.Verdict(), nil
 			}
-		case legacy != nil:
-			var table stack.TableID
-			switch priority {
-			case linux.NF_IP_PRI_RAW:
-				table = stack.RawID
-			case linux.NF_IP_PRI_MANGLE:
-				table = stack.MangleID
-			case linux.NF_IP_PRI_FILTER:
-				table = stack.FilterID
-			default:
-				continue
-			}
-			if !legacy.CheckTable(table) {
+		case legacy != nil && step.table != stack.NumTables:
+			if !legacy.CheckTable(step.table) {
 				return Verdict{Code: VC(linux.NF_DROP)}, nil
 			}
 		}
@@ -917,12 +918,44 @@ func (t *Table) IsDormant() bool {
 	return dormant
 }
 
+func (nf *NFTables) nextHookOrder() uint64 {
+	if nf.stack != nil {
+		return nf.stack.IPTables().RegisterNFTablesHook()
+	}
+	nf.localHookSequence++
+	return nf.localHookSequence
+}
+
 // SetDormant sets the dormant flag for the table.
 func (t *Table) SetDormant(dormant bool) {
 	if dormant {
 		t.flagSet[TableFlagDormant] = struct{}{}
-	} else {
-		delete(t.flagSet, TableFlagDormant)
+		return
+	}
+	if !t.IsDormant() {
+		return
+	}
+	delete(t.flagSet, TableFlagDormant)
+	nf := t.afFilter.nftState
+	for hook, hf := range t.afFilter.hfStacks {
+		v4, v6 := &nf.ip4InetBaseChains[hook], &nf.ip6InetBaseChains[hook]
+		t.reactivateChains(hf.baseChains, v4.baseChains, v6.baseChains)
+		t.reactivateChains(hf.natBaseChains, v4.natBaseChains, v6.natBaseChains)
+	}
+}
+
+func (t *Table) reactivateChains(chains, v4, v6 []*Chain) {
+	changed := false
+	for _, c := range slices.Backward(chains) {
+		if c.table == t {
+			c.hookOrder = t.afFilter.nftState.nextHookOrder()
+			changed = true
+		}
+	}
+	if changed {
+		slices.SortFunc(chains, compareBaseChains)
+		slices.SortFunc(v4, compareBaseChains)
+		slices.SortFunc(v6, compareBaseChains)
 	}
 }
 
@@ -1290,6 +1323,7 @@ func (c *Chain) setBaseChainInfo(info *BaseChainInfo) *syserr.AnnotatedError {
 
 	// Sets the base chain info and attaches to the pipeline.
 	c.baseChainInfo = info
+	c.hookOrder = c.table.afFilter.nftState.nextHookOrder()
 	hfStacks[info.Hook].attachBaseChain(c)
 
 	return nil
@@ -1648,6 +1682,18 @@ func (r *Rule) GetOperations() []operation {
 	return r.ops
 }
 
+func (c *Chain) follows(priority int, order uint64) bool {
+	p := c.baseChainInfo.Priority.GetValue()
+	return p > priority || p == priority && c.hookOrder < order
+}
+
+func compareBaseChains(a, b *Chain) int {
+	if d := cmp.Compare(a.baseChainInfo.Priority.GetValue(), b.baseChainInfo.Priority.GetValue()); d != 0 {
+		return d
+	}
+	return cmp.Compare(b.hookOrder, a.hookOrder)
+}
+
 // appendBaseChain appends a base chain to the list in ascending priority order.
 // Returns false if the chain is not a base chain.
 func appendBaseChain(list []*Chain, newBaseChain *Chain) ([]*Chain, bool) {
@@ -1657,9 +1703,7 @@ func appendBaseChain(list []*Chain, newBaseChain *Chain) ([]*Chain, bool) {
 	if len(list) == 0 {
 		return []*Chain{newBaseChain}, true
 	}
-	pos, _ := slices.BinarySearchFunc(list, newBaseChain, func(a, b *Chain) int {
-		return a.baseChainInfo.Priority.GetValue() - b.baseChainInfo.Priority.GetValue()
-	})
+	pos, _ := slices.BinarySearchFunc(list, newBaseChain, compareBaseChains)
 	return slices.Insert(list, pos, newBaseChain), true
 }
 
@@ -1838,6 +1882,7 @@ func (c *Chain) destroy() {
 	c.flags = 0
 	c.table = nil
 	c.baseChainInfo = nil
+	c.hookOrder = 0
 	c.handleToRule = nil
 	c.rules = nil
 	c.userData = nil
