@@ -41,6 +41,7 @@ type memory struct {
 	oomGate                     oomGate
 	swap                        swapAccounting
 	lastPressure                uint64
+	overMax                     bool
 
 	// +checkatomic
 	pendingHigh atomicbitops.Uint64

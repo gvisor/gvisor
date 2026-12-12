@@ -199,7 +199,7 @@ func TestReclaimFollowsChargesAfterMigration(t *testing.T) {
 	root := &cgroup{fs: &filesystem{kernel: k}}
 	a := &cgroup{fs: root.fs, parent: root}
 	b := &cgroup{fs: root.fs, parent: root}
-	m := &memory{c: a, id: 7}
+	m := &memory{c: a, parent: &memory{}, id: 7}
 	page := uint64(hostarch.PageSize)
 	m.maxBytes.Store(int64(page))
 	m.highBytes.Store(int64(page))
@@ -221,7 +221,16 @@ func TestReclaimFollowsChargesAfterMigration(t *testing.T) {
 	root.fs.treeMu.RLock()
 	req := m.planReclaim(ctx, charged) // +checklocksforce: m.c.fs is root.fs.
 	root.fs.treeMu.RUnlock()
-	req.reclaim(ctx, charged, make(map[uint32]bool))
+	progress := make(map[uint32]bool)
+	req.reclaim(ctx, charged, progress)
+	root.fs.treeMu.RLock()
+	checkMemorySubtree(ctx, a, charged, progress) // +checklocksforce: a.fs is root.fs.
+	root.fs.treeMu.RUnlock()
+	for _, controller := range []*memory{m, m.parent} {
+		if hits, ooms := controller.events[memoryHitMax].Load(), controller.events[memoryOOM].Load(); hits != 1 || ooms != 0 {
+			t.Errorf("successful hard limit reclaim: max %d, oom %d; want 1, 0", hits, ooms)
+		}
+	}
 	if mgr.SwappedBytes() != page || charged[m.id].Anonymous != page {
 		t.Fatalf("migrated MM swapped %d, original charge %d; want one page each", mgr.SwappedBytes(), charged[m.id].Anonymous)
 	}

@@ -254,6 +254,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	pressure.reclaimed = pressure.reclaimed || progress[m.id]
 	limit := uint64(m.maxBytes.Load())
 	pressure.nearLimit = pressure.nearLimit || pressure.used >= uint64(m.highBytes.Load())/2
+	m.overMax = pressure.used > limit
 	if limit == math.MaxInt64 {
 		return pressure
 	}
@@ -327,7 +328,7 @@ func (m *memory) killOverLimit(ctx context.Context, limit uint64) bool {
 	if !m.oomGate.allow(true, present) {
 		return true
 	}
-	m.recordMemoryEvent(ctx, memoryHitMax, memoryOOM)
+	m.recordMemoryEvent(ctx, memoryOOM)
 	victim := selectOOMVictim(candidates, limit)
 	if victim.pid == 0 {
 		return false
