@@ -1995,7 +1995,7 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 		if nic == nil || !nic.Enabled() {
 			return nil, &tcpip.ErrNetworkUnreachable{}
 		}
-		if ep := s.getAddressEP(nic, lookup.src, remoteAddr, netip.Addr{}, netProto); ep != nil {
+		if ep := s.getAddressEP(nic, lookup.src, netip.Addr{}, netip.Addr{}, netProto); ep != nil {
 			return constructAndValidateRoute(netProto, ep, nic, nic, netip.Addr{}, lookup.src, remoteAddr, s.handleLocal, multicastLoop, 0), nil
 		}
 		if !lookup.src.IsValid() {

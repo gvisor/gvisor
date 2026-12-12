@@ -512,7 +512,7 @@ func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 
 func TestBoundIPv4OnLinkFallback(t *testing.T) {
 	primary := fibAddr(10, 9, 0, 2)
-	secondary := fibAddr(10, 9, 0, 3)
+	secondary := fibAddr(192, 0, 2, 2)
 	uplink := fibAddr(10, 0, 0, 2)
 	for _, tc := range []struct {
 		name       string
