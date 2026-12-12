@@ -33,6 +33,7 @@ func (mm *MemoryManager) DetachShm(ctx context.Context, addr hostarch.Addr) erro
 	}
 
 	var detached *shm.Shm
+	var attachment memmap.MappingIdentity
 	var vgap vmaGapIterator
 
 	var droppedIDs []memmap.MappingIdentity
@@ -53,6 +54,7 @@ func (mm *MemoryManager) DetachShm(ctx context.Context, addr hostarch.Addr) erro
 		vma := vseg.ValuePtr()
 		if shm, ok := vma.mappable.(*shm.Shm); ok && vseg.Start() >= addr && uint64(vseg.Start()-addr) == vma.off {
 			detached = shm
+			attachment = vma.id
 			vgap, droppedIDs = mm.unmapLocked(ctx, vseg.Range(), droppedIDs)
 			vseg = vgap.NextSegment()
 			break
@@ -70,7 +72,7 @@ func (mm *MemoryManager) DetachShm(ctx context.Context, addr hostarch.Addr) erro
 	end := addr + hostarch.Addr(detached.EffectiveSize())
 	for vseg.Ok() && vseg.End() <= end {
 		vma := vseg.ValuePtr()
-		if vma.mappable == detached && uint64(vseg.Start()-addr) == vma.off {
+		if vma.mappable == detached && vma.id == attachment && uint64(vseg.Start()-addr) == vma.off {
 			vgap, droppedIDs = mm.unmapLocked(ctx, vseg.Range(), droppedIDs)
 			vseg = vgap.NextSegment()
 		} else {
