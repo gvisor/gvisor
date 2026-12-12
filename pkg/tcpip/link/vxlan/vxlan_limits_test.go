@@ -615,6 +615,69 @@ func TestIPv6UnderlayCarriesTheFrames(t *testing.T) {
 	}
 }
 
+func TestDisabledVXLANPortDoesNotLearnOrForward(t *testing.T) {
+	const (
+		bridgeNIC = 3
+		probeNIC  = 4
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	t.Cleanup(s.Destroy)
+	ep, err := New(s, Config{ID: overlayNIC, VNI: 7, Learning: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateNICWithOptions(overlayNIC, ep, stack.NICOptions{Disabled: true}); err != nil {
+		ep.Close()
+		t.Fatal(err)
+	}
+	probe := channel.New(4, 1500, "\x02\x00\x00\x00\x00\x04")
+	if err := s.CreateNIC(probeNIC, probe); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateNIC(bridgeNIC, stack.NewBridgeEndpoint(1500)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []tcpip.NICID{overlayNIC, probeNIC} {
+		if err := s.SetNICCoordinator(id, bridgeNIC); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(src tcpip.LinkAddress, wantFrames int) {
+		t.Helper()
+		datagram := make([]byte, headerLen+60)
+		datagram[0], datagram[6] = flagVNI, 7
+		header.Ethernet(datagram[headerLen:]).Encode(&header.EthernetFields{
+			SrcAddr: src,
+			DstAddr: header.EthernetBroadcastAddress,
+			Type:    ipv4.ProtocolNumber,
+		})
+		ep.sock.deliver(datagram, ip4(10, 0, 0, 2))
+		if got := probe.Drain(); got != wantFrames {
+			t.Errorf("forwarded %d frames from %s, want %d", got, src, wantFrames)
+		}
+		if got := ep.FDB(); len(got) != wantFrames || len(got) == 1 && got[0].MAC != src {
+			t.Errorf("FDB for %s = %+v, want %d learned addresses", src, got, wantFrames)
+		}
+	}
+	check("\x02\x00\x00\x00\x00\x11", 0)
+	if err := s.EnableNIC(overlayNIC); err != nil {
+		t.Fatal(err)
+	}
+	const peer = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x12")
+	check(peer, 1)
+	if err := ep.FDBDelete(peer, Remote{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisableNIC(overlayNIC); err != nil {
+		t.Fatal(err)
+	}
+	check("\x02\x00\x00\x00\x00\x13", 0)
+}
+
 func newTransmitTunnel(t *testing.T, cfg Config) (*stack.Stack, *channel.Endpoint) {
 	t.Helper()
 	s := stack.New(stack.Options{
