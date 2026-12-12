@@ -555,6 +555,70 @@ func TestHostMappingChargesOnlyFaultedPages(t *testing.T) {
 	}
 }
 
+func TestCacheReclaimAfterWritebackFailure(t *testing.T) {
+	fd, err := memutil.CreateMemFD("cached-pages", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "cached-pages")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionManual,
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	backing, err := os.CreateTemp(t.TempDir(), "backing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backing.Close()
+	readOnly, err := os.Open(backing.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	ctx := context.Background()
+	i := &inode{fs: &filesystem{mf: mf}, impl: &directfsInode{}}
+	defer i.cache.DropAll(mf)
+	defer i.dirty.RemoveAllAndAccount()
+	defer mf.MarkAllUnevictable(i)
+	page := uint64(hostarch.PageSize)
+	i.size.Store(2 * page)
+	i.writeFD.Store(int32(readOnly.Fd()))
+	fr, err := mf.Allocate(2*page, pgalloc.AllocOpts{Kind: usage.PageCache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached := memmap.MappableRange{End: 2 * page}
+	i.cache.InsertRange(cached, fr.Start)
+	if _, err := file.WriteAt([]byte{42}, int64(fr.Start)); err != nil {
+		t.Fatal(err)
+	}
+	i.dirty.MarkDirty(memmap.MappableRange{End: page})
+	i.updateCacheReclaimabilityLocked(cached)
+	owners := map[uint32]struct{}{0: {}}
+	mf.ReclaimCgroupCache(ctx, owners)
+	if !i.dirty.FindSegment(0).Ok() || !i.cache.FindSegment(0).Ok() || i.cache.FindSegment(page).Ok() {
+		t.Errorf("failed writeback left cache %v, dirty %v; want only the dirty page", i.cache, i.dirty)
+	}
+	i.writeFD.Store(int32(backing.Fd()))
+	d := &dentry{inode: i}
+	if err := d.syncCachedFile(ctx, false, false); err != nil {
+		t.Fatal(err)
+	}
+	mf.ReclaimCgroupCache(ctx, owners)
+	if !i.cache.IsEmpty() || !i.dirty.IsEmpty() {
+		t.Errorf("reclaim after sync left cache %v, dirty %v", i.cache, i.dirty)
+	}
+	var got [1]byte
+	if _, err := backing.ReadAt(got[:], 0); err != nil || got[0] != 42 {
+		t.Errorf("written byte = %d, %v; want 42", got[0], err)
+	}
+}
+
 func TestGoferCacheReclaimabilityTracksMappedRanges(t *testing.T) {
 	fd, err := memutil.CreateMemFD("gofer-cache-test", 0)
 	if err != nil {

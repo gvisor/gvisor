@@ -1043,7 +1043,8 @@ type inode struct {
 
 	// If this inode represents a regular file that is client-cached, dirty
 	// tracks dirty segments in cache. dirty is protected by dataMu.
-	dirty fsutil.DirtySet
+	dirty           fsutil.DirtySet
+	writebackFailed bool
 
 	// If this inode represents a deleted regular file, savedDeletedData is used
 	// to store file data for save/restore.
@@ -2602,6 +2603,7 @@ func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dat
 		d.inode.dataMu.Lock()
 		h := d.inode.writeHandle()
 		err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), d.inode.fs.mf, h.writeFromBlocksAt)
+		d.inode.restoreCleanCacheLocked()
 		d.inode.dataMu.Unlock()
 		if err != nil {
 			return err

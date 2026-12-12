@@ -584,6 +584,7 @@ exitLoop:
 			done = 0
 			retErr = err
 		}
+		rw.d.inode.restoreCleanCacheLocked()
 	}
 	return done, retErr
 }
@@ -606,10 +607,12 @@ func (d *dentry) writeback(ctx context.Context, offset, size int64) error {
 	if rend := offset + size; rend > offset && rend < end {
 		end = rend
 	}
-	return fsutil.SyncDirty(ctx, memmap.MappableRange{
+	err := fsutil.SyncDirty(ctx, memmap.MappableRange{
 		Start: uint64(offset),
 		End:   uint64(end),
 	}, &d.inode.cache, &d.inode.dirty, dentrySize, d.inode.fs.mf, h.writeFromBlocksAt)
+	d.inode.restoreCleanCacheLocked()
+	return err
 }
 
 // Seek implements vfs.FileDescriptionImpl.Seek.
@@ -880,6 +883,24 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 	return nil
 }
 
+func (i *inode) forEachCleanPageRangeLocked(mr memmap.MappableRange, fn func(memmap.MappableRange)) {
+	for gap := i.dirty.LowerBoundGap(mr.Start); gap.Ok() && gap.Start() < mr.End; gap = gap.NextGap() {
+		clean := gap.Range().Intersect(mr)
+		start, ok := hostarch.PageRoundUp(clean.Start)
+		end := hostarch.PageRoundDown(clean.End)
+		if ok && start < end {
+			fn(memmap.MappableRange{Start: start, End: end})
+		}
+	}
+}
+
+func (i *inode) restoreCleanCacheLocked() {
+	if i.writebackFailed {
+		i.forEachCleanPageRangeLocked(memmap.MappableRange{End: math.MaxUint64}, i.updateCacheReclaimabilityLocked)
+		i.writebackFailed = !i.dirty.IsEmpty()
+	}
+}
+
 // Evict implements pgalloc.EvictableMemoryUser.Evict.
 func (i *inode) Evict(ctx context.Context, memCgIDs map[uint32]struct{}) {
 	mf := i.fs.mf
@@ -899,6 +920,10 @@ func (i *inode) Evict(ctx context.Context, memCgIDs map[uint32]struct{}) {
 			}
 			if err := fsutil.SyncDirty(ctx, mgapMR, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
 				log.Warningf("Failed to writeback cached data %v: %v", mgapMR, err)
+				i.writebackFailed = true
+				i.forEachCleanPageRangeLocked(mgapMR, func(clean memmap.MappableRange) {
+					i.cache.Drop(clean, mf)
+				})
 				for seg := i.cache.LowerBoundSegment(mgapMR.Start); seg.Ok() && seg.Start() < mgapMR.End; seg = seg.NextSegment() {
 					i.setCacheReclaimabilityLocked(seg, seg.Range().Intersect(mgapMR), pgalloc.PageCachePinned)
 				}
