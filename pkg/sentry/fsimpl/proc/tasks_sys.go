@@ -606,12 +606,12 @@ func (fd *shmLimitFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *shmLimitFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
+	if offset < 0 || dst.NumBytes() > math.MaxInt64-offset {
+		return 0, linuxerr.EINVAL
+	}
 	limit, _, err := fd.file.limit()
 	if err != nil {
 		return 0, err
-	}
-	if offset < 0 {
-		return 0, linuxerr.EINVAL
 	}
 	if offset != 0 {
 		return 0, io.EOF
@@ -641,6 +641,9 @@ func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset
 	if opts.Flags&^linux.RWF_VALID != 0 {
 		return 0, linuxerr.EOPNOTSUPP
 	}
+	if offset < 0 || src.NumBytes() > math.MaxInt64-offset {
+		return 0, linuxerr.EINVAL
+	}
 	if err := fd.file.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), vfs.MayWrite); err != nil {
 		if err == linuxerr.EACCES {
 			return 0, linuxerr.EPERM
@@ -651,7 +654,7 @@ func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset
 	if err != nil {
 		return 0, err
 	}
-	if offset < 0 || src.NumBytes() >= int64(hostarch.PageSize) {
+	if src.NumBytes() >= int64(hostarch.PageSize) {
 		return 0, linuxerr.EINVAL
 	}
 	if src.NumBytes() == 0 {

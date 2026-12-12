@@ -1184,6 +1184,30 @@ func TestShmLimitReadFaultPreservesPosition(t *testing.T) {
 	}
 }
 
+func TestShmLimitPositionOverflow(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openShmall(t, s, 123)
+	defer fd.DecRef(s.Ctx)
+
+	if pos, err := fd.Seek(s.Ctx, math.MaxInt64-1, linux.SEEK_SET); err != nil || pos != math.MaxInt64-1 {
+		t.Fatalf("seek near maximum = (%d, %v)", pos, err)
+	}
+	buf := usermem.BytesIOSequence([]byte("1"))
+	if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); n != 1 || err != nil {
+		t.Fatalf("write ending at maximum = (%d, %v), want (1, nil)", n, err)
+	}
+	if n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("read at maximum = (%d, %v), want (0, EINVAL)", n, err)
+	}
+	if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("write at maximum = (%d, %v), want (0, EINVAL)", n, err)
+	}
+	if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != math.MaxInt64 {
+		t.Errorf("position after overflow = (%d, %v), want (%d, nil)", pos, err, int64(math.MaxInt64))
+	}
+}
+
 func TestShmLimitNumericOffsets(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
