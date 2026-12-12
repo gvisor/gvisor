@@ -227,6 +227,23 @@ func TestUnchangedAttributesAtMapLimit(t *testing.T) {
 	}
 }
 
+func TestDontForkSplitFailureAndHole(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	if err := mm.SetDontFork(addr+pageSizeAddr, pageSize, true); !linuxerr.Equals(linuxerr.EAGAIN, err) {
+		t.Errorf("MADV_DONTFORK requiring a split: got %v, want EAGAIN", err)
+	}
+	if err := mm.SetDontFork(addr, 4*pageSize, true); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Errorf("MADV_DONTFORK across a hole: got %v, want ENOMEM", err)
+	}
+}
+
 func TestDontForkExtendsNeighborAtMapLimit(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
