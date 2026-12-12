@@ -50,7 +50,7 @@ func (src *releaseIPCOnCopy) CopyIn(ctx context.Context, addr hostarch.Addr, dst
 	return src.IO.CopyIn(ctx, addr, dst, opts)
 }
 
-// TestShmRmidForcedStatx checks zero size and blocks by path and descriptor.
+// TestShmRmidForcedStatx checks size, block count, and block size by path and descriptor.
 func TestShmRmidForcedStatx(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
@@ -74,6 +74,9 @@ func TestShmRmidForcedStatx(t *testing.T) {
 		t.Helper()
 		if stat.Mask&mask != mask || stat.Size != 0 || stat.Blocks != 0 {
 			t.Errorf("statx by %s: mask = %#x, size = %d, blocks = %d, want mask including %#x and both values zero", name, stat.Mask, stat.Size, stat.Blocks, mask)
+		}
+		if stat.Blksize != 1024 {
+			t.Errorf("statx by %s: blksize = %d, want 1024", name, stat.Blksize)
 		}
 	}
 	check("path", &byPath)

@@ -166,6 +166,7 @@ func (i *shmRmidForcedInode) Stat(ctx context.Context, fs *vfs.Filesystem, opts 
 		return linux.Statx{}, err
 	}
 	stat.Mask |= linux.STATX_SIZE | linux.STATX_BLOCKS
+	stat.Blksize = 1024
 	return stat, nil
 }
 
