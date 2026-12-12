@@ -189,7 +189,7 @@ func readv(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.Re
 	if size := dst.NumBytes(); size != 0 {
 		if offset == -1 {
 			n, err = read(t, file, dst, opts)
-		} else if offset+size < 0 {
+		} else if offset+size < 0 && !file.Options().UnsignedOffset {
 			err = linuxerr.EINVAL
 		} else {
 			n, err = pread(t, file, dst, offset, opts)
@@ -395,7 +395,7 @@ func writev(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.W
 	if size := src.NumBytes(); size != 0 {
 		if offset == -1 {
 			n, err = write(t, file, src, opts)
-		} else if offset+size < 0 {
+		} else if offset+size < 0 && !file.Options().UnsignedOffset {
 			err = linuxerr.EINVAL
 		} else {
 			n, err = pwrite(t, file, src, offset, opts)
