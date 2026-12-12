@@ -352,10 +352,11 @@ func TestMemoryMaxReclaimsProtectedCacheBeforeOOM(t *testing.T) {
 	b := cacheForGroup(t, limited)
 	outside := cacheForGroup(t, other)
 	limit := &memoryMax{m: limited}
-	if err := limit.storeLimit(int64(hostarch.PageSize)); err != nil {
-		t.Fatal(err)
+	ctx := context.Background()
+	data := usermem.BytesIOSequence([]byte(strconv.Itoa(int(hostarch.PageSize))))
+	if n, err := limit.Write(ctx, nil, data, 0); err != nil || n != data.NumBytes() {
+		t.Fatalf("blocking memory.max write = (%d, %v), want (%d, nil)", n, err, data.NumBytes())
 	}
-	root.c.checkMemoryLimits(context.Background(), []*memory{limited})
 	if a.fr.Length()+b.fr.Length() != uint64(hostarch.PageSize) || outside.fr.Length() == 0 {
 		t.Fatalf("after max reclaim: limited %v and %v, sibling %v; want one limited page and the sibling", a.fr, b.fr, outside.fr)
 	}
@@ -364,13 +365,35 @@ func TestMemoryMaxReclaimsProtectedCacheBeforeOOM(t *testing.T) {
 	}
 	a.writebackFailed, b.writebackFailed = true, true
 	defer func() { a.writebackFailed, b.writebackFailed = false, false }()
-	if err := limit.storeLimit(0); err != nil {
+	if _, err := limit.Write(ctx, nil, usermem.BytesIOSequence([]byte("0")), 0); err != nil {
 		t.Fatal(err)
 	}
-	root.c.checkMemoryLimits(context.Background(), []*memory{limited})
 	mf.WaitForEvictions()
 	if limited.localEvents[memoryOOM].Load() != 1 || outside.fr.Length() == 0 {
 		t.Fatal("failed max reclaim should trigger OOM only in the capped subtree")
+	}
+}
+
+func TestMemoryMaxWriteWaitsUnlessNonblocking(t *testing.T) {
+	root, _ := newReclaimHierarchy(t)
+	limited := newMemoryGroup(root, 2)
+	child := newMemoryGroup(limited, 3)
+	other := newMemoryGroup(root, 4)
+	page := cacheForGroup(t, child)
+	outside := cacheForGroup(t, other)
+	ctx := context.Background()
+	var fd vfs.FileDescription
+	limit := memoryMax{m: limited}
+	for _, flags := range []uint32{linux.O_NONBLOCK, 0} {
+		if err := fd.SetStatusFlags(ctx, nil, flags); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := limit.Write(ctx, &fd, usermem.BytesIOSequence([]byte("0")), 0); err != nil || n != 1 {
+			t.Fatalf("memory.max write with flags %#x = (%d, %v), want (1, nil)", flags, n, err)
+		}
+		if limited.maxBytes.Load() != 0 || (page.fr.Length() == 0) != (flags == 0) || outside.fr.Length() == 0 {
+			t.Fatalf("flags %#x: limit = %d, child = %v, sibling = %v", flags, limited.maxBytes.Load(), page.fr, outside.fr)
+		}
 	}
 }
 

@@ -20,7 +20,6 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -37,19 +36,13 @@ const memoryIdlePollInterval = 2 * memoryPollInterval
 const memoryScanBackoff = 8
 
 type memoryEnforcer struct {
+	scanMu  sync.Mutex
 	mu      sync.Mutex
 	limited map[uint32]*memory
 	reclaim map[*memory]struct{}
 	paused  bool
 	stop    chan struct{}
 	done    chan struct{}
-}
-
-// +checklocks:fs.treeMu
-func (fs *filesystem) setMemoryLimitLocked(m *memory, limit int64) {
-	m.maxBytes.Store(limit)
-	fs.memoryGeneration++
-	fs.updateMemoryEnforcer(m)
 }
 
 func (fs *filesystem) updateMemoryEnforcer(m *memory) {
@@ -176,45 +169,60 @@ func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOption
 }
 
 func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bool {
+	root.fs.memoryEnforcer.scanMu.Lock()
+	defer root.fs.memoryEnforcer.scanMu.Unlock()
+	near, err := root.scanMemoryLimits(ctx, limited, nil)
+	if err != nil {
+		log.Debugf("cgroup2: scanning memory limits: %v", err)
+	}
+	return near
+}
+
+func (root *cgroup) scanMemoryLimits(ctx context.Context, limited []*memory, maxTarget *memory) (bool, error) {
 	fs := root.fs
 	mf := fs.kernel.MemoryFile()
-	scan := memoryLimitScan{charged: make(map[uint32]pgalloc.CgroupMemoryStats)}
-	fs.treeMu.RLock()
-	generation := fs.memoryGeneration
-	for _, m := range limited {
-		collectMemCgIDs(m.c, scan.charged) // +checklocksforce: m.c.fs is fs.
-	}
-	fs.treeMu.RUnlock()
-	if _, err := mf.CgroupUsage(scan.charged); err != nil {
-		log.Debugf("cgroup2: scanning memory limits: %v", err)
-		return false
-	}
-	fs.treeMu.RLock()
-	if generation != fs.memoryGeneration {
+	for {
+		scan := memoryLimitScan{charged: make(map[uint32]pgalloc.CgroupMemoryStats), maxTarget: maxTarget}
+		fs.treeMu.RLock()
+		generation := fs.memoryGeneration
+		for _, m := range limited {
+			collectMemCgIDs(m.c, scan.charged) // +checklocksforce: m.c.fs is fs.
+		}
 		fs.treeMu.RUnlock()
-		return true
-	}
-	pressure := scan.checkMemorySubtree(ctx, root) // +checklocksforce: root.fs is fs.
-	if len(scan.overMax) == 0 {
+		if _, err := mf.CgroupUsage(scan.charged); err != nil {
+			return false, err
+		}
+		fs.treeMu.RLock()
+		if generation != fs.memoryGeneration {
+			fs.treeMu.RUnlock()
+			if maxTarget == nil {
+				return true, nil
+			}
+			continue
+		}
+		pressure := scan.checkMemorySubtree(ctx, root) // +checklocksforce: root.fs is fs.
 		fs.treeMu.RUnlock()
-		return pressure.nearLimit || pressure.reclaim
+		if len(scan.overMax) == 0 {
+			return pressure.nearLimit || pressure.reclaim, nil
+		}
+		scan.maxReclaim.Wait()
+		for id := range scan.charged {
+			scan.charged[id] = pgalloc.CgroupMemoryStats{}
+		}
+		if _, err := mf.CgroupUsage(scan.charged); err != nil {
+			return true, err
+		}
+		fs.treeMu.RLock()
+		stale := generation != fs.memoryGeneration
+		if !stale {
+			scan.afterReclaim = true
+			scan.checkMemorySubtree(ctx, root) // +checklocksforce: root.fs is fs.
+		}
+		fs.treeMu.RUnlock()
+		if !stale || maxTarget == nil {
+			return true, nil
+		}
 	}
-	fs.treeMu.RUnlock()
-	scan.maxReclaim.Wait()
-	for id := range scan.charged {
-		scan.charged[id] = pgalloc.CgroupMemoryStats{}
-	}
-	if _, err := mf.CgroupUsage(scan.charged); err != nil {
-		log.Debugf("cgroup2: rechecking memory.max after reclaim: %v", err)
-		return true
-	}
-	fs.treeMu.RLock()
-	if generation == fs.memoryGeneration {
-		scan.afterReclaim = true
-		scan.checkMemorySubtree(ctx, root) // +checklocksforce: root.fs is fs.
-	}
-	fs.treeMu.RUnlock()
-	return true
 }
 
 // +stateify savable
@@ -248,6 +256,7 @@ func (g *oomGate) allow(over bool, present map[*kernel.ThreadGroup]struct{}) boo
 type memoryLimitScan struct {
 	charged      map[uint32]pgalloc.CgroupMemoryStats
 	overMax      map[*memory]struct{}
+	maxTarget    *memory
 	maxReclaim   *pgalloc.Eviction
 	afterReclaim bool
 }
@@ -295,7 +304,10 @@ func (scan *memoryLimitScan) checkMemorySubtree(ctx context.Context, c *cgroup) 
 	s := scan.charged[m.id]
 	pressure.resident += totalMemoryUsage(s.MemoryStats)
 	pressure.hasCache = pressure.hasCache || s.PageCache > s.UnevictablePageCache
-	if high := uint64(m.highBytes.Load()); high != math.MaxInt64 {
+	if scan.maxTarget != nil && m != scan.maxTarget {
+		return pressure
+	}
+	if high := uint64(m.highBytes.Load()); scan.maxTarget == nil && high != math.MaxInt64 {
 		over := pressure.resident > high
 		pressure.nearLimit = pressure.nearLimit || over
 		if !m.overHigh.Swap(over) && over {
@@ -440,15 +452,4 @@ func (m *memory) killCandidate(ctx context.Context, victim oomCandidate) {
 	m.oomGate.pending = append(m.oomGate.pending, tg)
 	victim.mem.recordMemoryEvent(ctx, memoryOOMKill)
 	log.Infof("Memory cgroup %q killed process %d in %q", m.c.Path(), victim.pid, victim.mem.c.Path())
-}
-
-func (mm *memoryMax) storeLimit(limit int64) error {
-	fs := mm.m.c.fs
-	fs.treeMu.Lock()
-	defer fs.treeMu.Unlock()
-	if !mm.m.isActive() || mm.m.c.deleted.Load() {
-		return linuxerr.ENODEV
-	}
-	fs.setMemoryLimitLocked(mm.m, limit)
-	return nil
 }

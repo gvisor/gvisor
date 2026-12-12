@@ -136,7 +136,7 @@ func (mm *memoryMax) Generate(ctx context.Context, buf *bytes.Buffer) error {
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
-func (mm *memoryMax) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+func (mm *memoryMax) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	if src.NumBytes() > 1024 {
 		return 0, linuxerr.EINVAL
 	}
@@ -149,8 +149,26 @@ func (mm *memoryMax) Write(ctx context.Context, _ *vfs.FileDescription, src user
 	if err != nil {
 		return 0, linuxerr.EINVAL
 	}
-	if err := mm.storeLimit(val); err != nil {
-		return 0, err
+	m := mm.m
+	fs := m.c.fs
+	blocking := val != math.MaxInt64 && (fd == nil || fd.StatusFlags()&linux.O_NONBLOCK == 0)
+	if blocking {
+		fs.memoryEnforcer.scanMu.Lock()
+		defer fs.memoryEnforcer.scanMu.Unlock()
+	}
+	fs.treeMu.Lock()
+	if !m.isActive() || m.c.deleted.Load() {
+		fs.treeMu.Unlock()
+		return 0, linuxerr.ENODEV
+	}
+	m.maxBytes.Store(val)
+	fs.memoryGeneration++
+	fs.updateMemoryEnforcer(m)
+	fs.treeMu.Unlock()
+	if blocking {
+		if _, err := m.c.scanMemoryLimits(ctx, []*memory{m}, m); err != nil {
+			return 0, err
+		}
 	}
 	return int64(len(buf)), nil
 }
