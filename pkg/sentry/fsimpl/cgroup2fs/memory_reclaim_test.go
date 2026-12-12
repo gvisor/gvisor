@@ -236,6 +236,39 @@ func TestPressureRetriesAfterProtectionChangesDuringWalk(t *testing.T) {
 	}
 }
 
+func TestPressureRetriesAfterReparentingUnconfiguredChild(t *testing.T) {
+	root, mf := newReclaimHierarchy(t)
+	parent := newMemoryGroup(root, 2)
+	child := newMemoryGroup(parent, 3)
+	other := newMemoryGroup(root, 4)
+	writeMemoryThreshold(t, other, thresholdMin, 1)
+	page := cacheForGroup(t, child)
+	protected := cacheForGroup(t, other)
+	snapshot := make(chan struct{})
+	resume := make(chan struct{})
+	first := true
+	mf.SetReclaimPolicy(func(r *pgalloc.Reclaim) {
+		if first {
+			first = false
+			close(snapshot)
+			<-resume
+		}
+		root.c.reclaimMemory(r)
+	})
+	flight := mf.StartReclaim(pgalloc.ReclaimPressure, 0)
+	<-snapshot
+	parent.c.fs.treeMu.Lock()
+	delete(parent.c.children, child.c)
+	child.detach()
+	parent.c.reparentMemoryChargesLocked(child)
+	parent.c.fs.treeMu.Unlock()
+	close(resume)
+	flight.Wait()
+	if page.fr.Length() != 0 || protected.fr.Length() == 0 {
+		t.Fatalf("after reparenting: parent %v, protected sibling %v; want only sibling retained", page.fr, protected.fr)
+	}
+}
+
 func TestMemoryPressureAfterFailedWriteback(t *testing.T) {
 	root, mf := newReclaimHierarchy(t)
 	soft := newMemoryGroup(root, 2)

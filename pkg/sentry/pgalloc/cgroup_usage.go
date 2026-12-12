@@ -92,6 +92,7 @@ func (f *MemoryFile) recordChargeLocked(id uint32) {
 func (f *MemoryFile) ReparentCgroupCharges(retired, ancestor uint32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reclaim.generation++
 	if seq := f.reclaim.lastCharge[retired]; seq > f.reclaim.lastCharge[ancestor] {
 		f.reclaim.lastCharge[ancestor] = seq
 	}
