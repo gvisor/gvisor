@@ -549,7 +549,7 @@ func TestForceaddRangeWithPausedDump(t *testing.T) {
 		if !s.mu.TryLock() {
 			t.Fatal("packet path blocked during range yield")
 		}
-		defer s.mu.Unlock()
+		defer s.mu.Unlock() // +checklocksforce: TryLock.
 		if n, capacity := len(s.store.entries), cap(s.store.entries); n != maxElem || capacity > 2*maxElem {
 			t.Fatalf("paused dump retained %d slots (capacity %d) for maxelem %d", n, capacity, maxElem)
 		}
@@ -1473,7 +1473,7 @@ func TestHashRangeTimeoutAfterCompetingWriter(t *testing.T) {
 		if !op.set.updateMu.TryLock() {
 			t.Fatal("range held the writer lock while yielding")
 		}
-		op.set.updateMu.Unlock()
+		op.set.updateMu.Unlock() // +checklocksforce: TryLock.
 		r.clock = func() time.Duration {
 			now := clock.read()
 			clock.now += 2 * time.Second
@@ -1484,7 +1484,7 @@ func TestHashRangeTimeoutAfterCompetingWriter(t *testing.T) {
 		}
 		r.clock = func() time.Duration {
 			if op.set.updateMu.TryLock() {
-				op.set.updateMu.Unlock()
+				op.set.updateMu.Unlock() // +checklocksforce: TryLock.
 				t.Error("range sampled time before reacquiring the writer lock")
 			}
 			return clock.read()
