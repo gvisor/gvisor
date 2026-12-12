@@ -568,9 +568,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		return 0, linuxerr.EFAULT
 	}
 
-	// Check against RLIMIT_AS.
-	newUsageAS := mm.usageAS - uint64(oldAR.Length()) + uint64(newAR.Length())
-	if limitAS := limits.FromContext(ctx).Get(limits.AS).Cur; newUsageAS > limitAS {
+	if !mm.mayExpandVMALocked(ctx, vseg.ValuePtr(), uint64(newAR.Length()-oldAR.Length())) {
 		return 0, linuxerr.ENOMEM
 	}
 

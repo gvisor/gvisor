@@ -157,6 +157,22 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	return vseg, ar, droppedIDs, nil
 }
 
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) mayExpandVMALocked(ctx context.Context, v *vma, length uint64) bool {
+	ls := limits.FromContext(ctx)
+	if mm.usageAS+length > ls.Get(limits.AS).Cur {
+		return false
+	}
+	if length == 0 || !v.isPrivateDataLocked() {
+		return true
+	}
+	limit := ls.Get(limits.Data)
+	if limit.Cur == 0 {
+		limit.Cur = limit.Max
+	}
+	return mm.dataAS+length <= limit.Cur
+}
+
 // +checklocks:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) growVMALocked(ctx context.Context, seg vmaIterator, start hostarch.Addr, length uint64) error {
@@ -165,11 +181,11 @@ func (mm *MemoryManager) growVMALocked(ctx context.Context, seg vmaIterator, sta
 	if !ok || !mm.applicationAddrRange().IsSupersetOf(ar) || !gap.Range().IsSupersetOf(ar) {
 		return linuxerr.ENOMEM
 	}
-	if mm.usageAS+length > limits.FromContext(ctx).Get(limits.AS).Cur {
+	v := seg.ValuePtr()
+	if !mm.mayExpandVMALocked(ctx, v, length) {
 		return linuxerr.ENOMEM
 	}
 
-	v := seg.ValuePtr()
 	if _, isShm := v.mappable.(*shm.Shm); v.mappable != nil && !isShm {
 		if err := v.mappable.AddMapping(ctx, mm, ar, seg.mappableRange().End, v.canWriteMappableLocked()); err != nil {
 			return err

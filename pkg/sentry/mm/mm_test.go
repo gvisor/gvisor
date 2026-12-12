@@ -315,6 +315,54 @@ func TestMMapZeroMemlockLimit(t *testing.T) {
 	}
 }
 
+// TestMRemapDataLimit checks that moving cannot bypass the private data limit.
+func TestMRemapDataLimit(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		move MRemapMoveMode
+	}{
+		{"in place", MRemapNoMove},
+		{"may move", MRemapMayMove},
+		{"fixed", MRemapMustMove},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:   pageSize,
+				Private:  true,
+				Perms:    hostarch.ReadWrite,
+				MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			limitSet := limits.FromContext(ctx)
+			limitSet.SetUnchecked(limits.Data, limits.Limit{Cur: pageSize, Max: 2 * pageSize})
+			opts := MRemapOpts{Move: test.move, NewAddr: addr + 3*pageSizeAddr}
+			if got, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, opts); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Fatalf("MRemap above soft limit = (%#x, %v), want ENOMEM", got, err)
+			}
+			if got := mm.VirtualDataSize(); got != pageSize {
+				t.Errorf("data size after failed growth = %d, want %d", got, pageSize)
+			}
+
+			limitSet.SetUnchecked(limits.Data, limits.Limit{Max: 2 * pageSize})
+			if _, err := mm.MRemap(ctx, addr, pageSize, 3*pageSize, opts); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Fatalf("MRemap above hard limit got %v, want ENOMEM", err)
+			}
+			if _, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, opts); err != nil {
+				t.Fatalf("MRemap at hard limit with zero soft limit: %v", err)
+			}
+			if got := mm.VirtualDataSize(); got != 2*pageSize {
+				t.Errorf("data size after growth = %d, want %d", got, 2*pageSize)
+			}
+		})
+	}
+}
+
 // TestMRemapIntoStackGuard checks that only a mapped page blocks in-place growth.
 func TestMRemapIntoStackGuard(t *testing.T) {
 	for _, test := range []struct {
