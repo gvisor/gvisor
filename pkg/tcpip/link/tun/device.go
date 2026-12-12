@@ -337,6 +337,7 @@ func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
 }
 
 // +checklocksexclude:d.mu
+// +checklocksexclude:d.endpoint.mu
 func (d *Device) readFrame(count int64) (outboundFrame, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
@@ -345,11 +346,17 @@ func (d *Device) readFrame(count int64) (outboundFrame, error) {
 	if endpoint == nil {
 		return outboundFrame{}, linuxerr.EBADFD
 	}
+	endpoint.mu.Lock()
+	if endpoint.closed {
+		endpoint.mu.Unlock()
+		return outboundFrame{}, linuxerr.EBADFD
+	}
 	if count == 0 {
+		endpoint.mu.Unlock()
 		return outboundFrame{}, nil
 	}
-
 	pkt := endpoint.Read()
+	endpoint.mu.Unlock()
 	if pkt == nil {
 		return outboundFrame{}, linuxerr.ErrWouldBlock
 	}
