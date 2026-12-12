@@ -96,7 +96,7 @@ func (qd *queueDispatcher) dispatchLoop() {
 	s.AddWaker(&qd.closeWaker)
 	defer s.Done()
 
-	var batch stack.PacketBufferList
+	var batch stack.QueuedPacketBatch
 	for {
 		switch w := s.Fetch(true); w {
 		case &qd.newPacketWaker:
@@ -118,8 +118,7 @@ func (qd *queueDispatcher) dispatchLoop() {
 				continue
 			}
 			qd.mu.Unlock()
-			_, _ = qd.lower.WritePackets(batch)
-			batch.Reset()
+			batch.Dispatch(qd.lower)
 			qd.mu.Lock()
 		}
 		qd.mu.Unlock()

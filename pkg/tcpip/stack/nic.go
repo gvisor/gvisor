@@ -519,17 +519,6 @@ func (n *nic) writeRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Err
 	return n.writeRawPacket(pkt, pkt.Size())
 }
 
-func (n *nic) transmit(pkt *PacketBuffer) (accepted bool, err tcpip.Error) {
-	if n.qDisc != nil {
-		err := n.qDisc.WritePacket(pkt)
-		return err == nil, err
-	}
-	var pkts PacketBufferList
-	pkts.PushBack(pkt)
-	written, err := n.NetworkLinkEndpoint.(LinkWriter).WritePackets(pkts)
-	return written != 0, err
-}
-
 func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 	// Always an outgoing packet.
 	pkt.PktType = tcpip.PacketOutgoing
@@ -538,22 +527,71 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 		n.DeliverLinkPacket(pkt.NetworkProtocolNumber, pkt)
 	}
 
-	accepted, err := n.transmit(pkt)
-	if !accepted {
-		if _, noSpace := err.(*tcpip.ErrNoBufferSpace); err == nil || noSpace {
-			n.packetStatsMu.RLock()
-			n.stats.txPacketsDroppedNoBufferSpace.Increment()
-			n.packetStatsMu.RUnlock()
+	if n.qDisc != nil {
+		pkt.queuedNIC = n
+		pkt.queuedFrameSize = frameSize
+		err := n.qDisc.WritePacket(pkt)
+		if _, full := err.(*tcpip.ErrNoBufferSpace); full {
+			n.accountTx(0, 0, 1)
 		}
 		return err
 	}
 
-	if !n.IsLoopback() {
-		n.packetStatsMu.RLock()
-		n.stats.tx.recordPacket(uint64(frameSize))
-		n.packetStatsMu.RUnlock()
+	var pkts PacketBufferList
+	pkts.PushBack(pkt)
+	written, err := n.NetworkLinkEndpoint.(LinkWriter).WritePackets(pkts)
+	if written != 0 {
+		n.accountTx(1, frameSize, 0)
+	} else {
+		switch err.(type) {
+		case nil, *tcpip.ErrNoBufferSpace, *tcpip.ErrWouldBlock:
+			n.accountTx(0, 0, 1)
+		}
 	}
 	return err
+}
+
+func (n *nic) accountTx(packets, bytes, dropped int) {
+	countPackets := packets != 0 && !n.IsLoopback()
+	if !countPackets && dropped == 0 {
+		return
+	}
+	n.packetStatsMu.RLock()
+	if countPackets {
+		n.stats.tx.packets.IncrementBy(uint64(packets))
+		n.stats.tx.bytes.IncrementBy(uint64(bytes))
+	}
+	if dropped != 0 {
+		n.stats.txPacketsDroppedNoBufferSpace.IncrementBy(uint64(dropped))
+	}
+	n.packetStatsMu.RUnlock()
+}
+
+type QueuedPacketBatch struct {
+	PacketBufferList
+	frameSizes []int
+}
+
+func (b *QueuedPacketBatch) Dispatch(lower LinkWriter) {
+	pkts := b.AsSlice()
+	n := pkts[0].queuedNIC
+	if n == nil {
+		lower.WritePackets(b.PacketBufferList)
+		b.Reset()
+		return
+	}
+	b.frameSizes = slices.Grow(b.frameSizes[:0], len(pkts))[:len(pkts)]
+	for i, pkt := range pkts {
+		b.frameSizes[i] = pkt.queuedFrameSize
+		pkt.queuedNIC = nil
+	}
+	written, _ := lower.WritePackets(b.PacketBufferList)
+	bytes := 0
+	for _, size := range b.frameSizes[:written] {
+		bytes += size
+	}
+	n.accountTx(written, bytes, len(b.frameSizes)-written)
+	b.Reset()
 }
 
 func (stats *multiCounterNICPacketStats) recordPacket(size uint64) {
