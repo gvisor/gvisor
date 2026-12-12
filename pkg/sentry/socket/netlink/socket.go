@@ -147,20 +147,8 @@ var _ inet.NetlinkSocket = (*Socket)(nil)
 // New creates a new Socket.
 // +checklocksignore: we don't have to hold locks during initialization.
 func New(t *kernel.Task, skType linux.SockType, protocol Protocol) (*Socket, *syserr.Error) {
-	// Datagram endpoint used to buffer kernel -> user messages.
-	ep := transport.NewConnectionless(t)
-
-	// Bind the endpoint for good measure so we can connect to it. The
-	// bound address will never be exposed.
-	if err := ep.Bind(transport.Address{Addr: "dummy"}); err != nil {
-		ep.Close(t)
-		return nil, err
-	}
-
-	// Create a connection from which the kernel can write messages.
-	connection, err := ep.(transport.BoundEndpoint).UnidirectionalConnect(t)
+	ep, connection, err := queueConnection(t)
 	if err != nil {
-		ep.Close(t)
 		return nil, err
 	}
 
@@ -175,6 +163,44 @@ func New(t *kernel.Task, skType linux.SockType, protocol Protocol) (*Socket, *sy
 	}
 	fd.LockFD.Init(&vfs.FileLocks{})
 	return fd, nil
+}
+
+// NewTestSocket returns a Socket of the given protocol and network namespace
+// whose messages queue in memory, and the capacity of that queue. It lets a
+// test outside this package drive a protocol implementation.
+//
+// +checklocksignore: we don't have to hold locks during initialization.
+func NewTestSocket(ctx context.Context, protocol Protocol, netns *inet.Namespace) (*Socket, int64, *syserr.Error) {
+	ep, connection, err := queueConnection(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	s := &Socket{ep: ep, connection: connection, protocol: protocol, netns: netns}
+	s.LockFD.Init(&vfs.FileLocks{})
+	return s, connection.SendMaxQueueSize(), nil
+}
+
+// queueConnection returns a bound in-memory endpoint that buffers kernel ->
+// user messages and the connection from which the kernel writes messages to
+// it. The bound address is never exposed.
+func queueConnection(ctx context.Context) (transport.Endpoint, transport.Sender, *syserr.Error) {
+	// Datagram endpoint used to buffer kernel -> user messages.
+	ep := transport.NewConnectionless(ctx)
+
+	// Bind the endpoint for good measure so we can connect to it. The
+	// bound address will never be exposed.
+	if err := ep.Bind(transport.Address{Addr: "dummy"}); err != nil {
+		ep.Close(ctx)
+		return nil, nil, err
+	}
+
+	// Create a connection from which the kernel can write messages.
+	connection, err := ep.(transport.BoundEndpoint).UnidirectionalConnect(ctx)
+	if err != nil {
+		ep.Close(ctx)
+		return nil, nil, err
+	}
+	return ep, connection, nil
 }
 
 // Stack returns the network stack associated with the socket.
