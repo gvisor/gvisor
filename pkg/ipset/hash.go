@@ -580,20 +580,25 @@ const rangeChunk = 1 << 14
 // hashUadt is the uadt function of the hash types: it runs the operation on
 // the element that a request names.
 func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
+	spec := s.spec
+	if !e.has(HasIP) || (spec.hasIP2 && !e.has(HasIP2)) || (spec.hasPort && !e.has(HasPort)) {
+		return -ErrProtocol
+	}
+	if spec.name == "hash:ip" && s.family == FamilyIPv6 {
+		if e.has(HasIPTo) {
+			return -ErrHashRangeUnsupported
+		}
+		if e.has(HasCIDR) && e.CIDR != 128 {
+			return -ErrInvalidCIDR
+		}
+	}
 	x, ret := s.getExtensions(e)
 	if ret != 0 {
 		return ret
 	}
-	spec := s.spec
-	if !e.has(HasIP) || (spec.hasIP2 && !e.has(HasIP2)) {
-		return -ErrProtocol
-	}
 	var port, portTo uint16
 	var proto uint8
 	if spec.hasPort {
-		if !e.has(HasPort) {
-			return -ErrProtocol
-		}
 		port = e.Port
 		if !e.has(HasProto) {
 			return -ErrMissingProto
@@ -620,7 +625,11 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 	}
 	nomatch := e.has(HasCadtFlags) && spec.features&featureNomatch != 0 && e.CadtFlags&CadtNomatch != 0
 
-	first, ret := s.newDimension(adt, e.IP, e.IPTo, e.has(HasIPTo), e.CIDR, e.has(HasCIDR), spec.ipNet)
+	hasCIDR := e.has(HasCIDR)
+	if spec.name == "hash:ip" && s.family == FamilyIPv4 && (adt == AdtTest || e.has(HasIPTo)) {
+		hasCIDR = false
+	}
+	first, ret := s.newDimension(adt, e.IP, e.IPTo, e.has(HasIPTo), e.CIDR, hasCIDR, spec.ipNet)
 	if ret != 0 {
 		return ret
 	}
@@ -632,6 +641,9 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 		}
 	}
 	bitmask := spec.bitmask && spec.ipNet
+	if bitmask && s.family == FamilyIPv6 && s.isHost(first.one.cidr) && first.one.addr.and(s.bitmask) == (Addr{}) {
+		return -ErrHashElem
+	}
 
 	makeKey := func(a, b component, p uint16) hashKey {
 		k := hashKey{ip: a.addr, ip2: b.addr, port: p, proto: proto}

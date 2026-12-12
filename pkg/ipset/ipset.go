@@ -118,15 +118,14 @@ const (
 // Error numbers of Linux. The package uses these values and not the
 // constants of package syscall, which differ on Windows.
 const (
-	errnoENOENT     = 2
-	errnoENOMEM     = 12
-	errnoEBUSY      = 16
-	errnoEEXIST     = 17
-	errnoEINVAL     = 22
-	errnoERANGE     = 34
-	errnoENOTEMPTY  = 39
-	errnoEOVERFLOW  = 75
-	errnoEOPNOTSUPP = 95
+	errnoENOENT    = 2
+	errnoENOMEM    = 12
+	errnoEBUSY     = 16
+	errnoEEXIST    = 17
+	errnoEINVAL    = 22
+	errnoERANGE    = 34
+	errnoENOTEMPTY = 39
+	errnoEOVERFLOW = 75
 )
 
 // Error numbers of ipset (enum ipset_errno and the type specific errors).

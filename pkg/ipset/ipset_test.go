@@ -103,6 +103,73 @@ func listAll(t *testing.T, r *Registry, name string) []Element {
 	}
 }
 
+func TestHashNetNetCreateMask(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	p := &CreateParams{Name: "pairs", TypeName: "hash:net,net", Family: FamilyIPv4, Given: GivenNetmask, Netmask: 33}
+	if got := code(r.Create(p)); got != ErrInvalidNetmask {
+		t.Fatalf("netmask 33 = %d, want ErrInvalidNetmask", got)
+	}
+	p.Netmask = 24
+	if err := r.Create(p); err != nil {
+		t.Fatal(err)
+	}
+	e := Element{Has: HasIP | HasIP2, IP: ip4("192.0.2.1"), IP2: ip4("198.51.100.2")}
+	if got := uadt(r, "pairs", AdtAdd, e, 0); got != 0 {
+		t.Fatalf("initial add = %d", got)
+	}
+	e.IP[3], e.IP2[3] = 10, 11
+	if got := uadt(r, "pairs", AdtAdd, e, 0); got != -ErrExist {
+		t.Errorf("add with different host bits = %d, want -ErrExist", got)
+	}
+	d, err := r.NewDump("pairs", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, h, ok, err := d.Next(); err != nil || !ok || h.Netmask != 24 {
+		t.Errorf("dump: head=%+v, ok=%t, err=%v, want /24", h, ok, err)
+	}
+	p.Exist, p.Given, p.Bitmask = true, GivenBitmask|GivenCadtFlags, ip4("255.255.255.0")
+	p.CadtFlags = CadtWithForceadd
+	if err := r.Create(p); err != nil {
+		t.Errorf("recreate with equivalent mask and forceadd: %v", err)
+	}
+}
+
+func TestHashKeyValidation(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	if _, _, err := FindType("hash:ip", 17); err != nil {
+		t.Fatalf("TYPE for AF_PACKET: %v", err)
+	}
+	if got := code(r.Create(&CreateParams{Name: "s", TypeName: "hash:ip", Family: 17})); got != ErrInvalidFamily {
+		t.Errorf("CREATE for AF_PACKET = %d, want ErrInvalidFamily", got)
+	}
+	create(t, r, "v4", "hash:ip", FamilyIPv4, nil)
+	create(t, r, "ports", "hash:ip,port", FamilyIPv4, nil)
+	create(t, r, "v6", "hash:ip", FamilyIPv6, nil)
+	create(t, r, "pairs", "hash:net,net", FamilyIPv6, func(p *CreateParams) {
+		p.Given, p.Netmask = GivenNetmask, 64
+	})
+	for _, tc := range []struct {
+		set string
+		e   Element
+		ret int
+	}{
+		{"v4", Element{Has: HasTimeout}, -ErrProtocol},
+		{"ports", Element{Has: HasIP | HasTimeout, IP: ip4("192.0.2.1")}, -ErrProtocol},
+		{"v6", Element{Has: HasIP | HasCIDR, IP: ip6("2001:db8::1"), CIDR: 64}, -ErrInvalidCIDR},
+		{"pairs", Element{Has: HasIP | HasIP2, IP: ip6("::1"), IP2: ip6("2001:db8::1")}, -ErrHashElem},
+		{"v4", Element{Has: HasIP | HasIPTo | HasCIDR, IP: ip4("192.0.2.1"), IPTo: ip4("192.0.2.2")}, 0},
+	} {
+		if got := uadt(r, tc.set, AdtAdd, tc.e, 0); got != tc.ret {
+			t.Errorf("add to %s = %d, want %d", tc.set, got, tc.ret)
+		}
+	}
+	if got := uadt(r, "v4", AdtTest, netElem("192.0.2.2", 0), 0); got != 1 {
+		t.Errorf("IPv4 TEST with ignored prefix = %d, want 1", got)
+	}
+}
+
 func TestHashIPAddTestDel(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "ips", "hash:ip", FamilyIPv4, nil)

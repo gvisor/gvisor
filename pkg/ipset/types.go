@@ -93,7 +93,7 @@ var typeSpecs = []*typeSpec{
 	},
 	{
 		name: "hash:net,net", kind: kindHash, dimension: 2, features: featureIP | featureIP2 | featureNomatch,
-		revisionMax: 4, ipNet: true, hasIP2: true, ip2Net: true, bitmask: true,
+		revisionMax: 4, ipNet: true, hasIP2: true, ip2Net: true, netmask: true, bitmask: true,
 	},
 	{
 		name: "bitmap:port", kind: kindBitmapPort, dimension: 1, features: featurePort,
@@ -117,15 +117,11 @@ func findType(name string) (*typeSpec, bool) {
 // FindType reports the revision range of a set type for a family, as the
 // command IPSET_CMD_TYPE does. It returns the error that Linux returns when no
 // type matches.
-func FindType(name string, family uint8) (revisionMin, revisionMax uint8, err error) {
+func FindType(name string, _ uint8) (revisionMin, revisionMax uint8, err error) {
 	t, ok := findType(name)
 	if !ok {
 		return 0, 0, &Error{Code: ErrFindType}
 	}
-	// Every type of this implementation serves both families and the
-	// unspecified family, as the types of Linux with NFPROTO_UNSPEC do.
-	if family != FamilyUnspec && family != FamilyIPv4 && family != FamilyIPv6 {
-		return 0, 0, &Error{Code: errnoEOPNOTSUPP}
-	}
+	// All supported types declare NFPROTO_UNSPEC, a wildcard at lookup.
 	return t.revisionMin, t.revisionMax, nil
 }
