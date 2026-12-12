@@ -125,8 +125,8 @@ func TestSuperblockOwnerInodeCheckpoint(t *testing.T) {
 		if err := loadedVFS.RemountAt(loadedCtx, auth.NewRootCredentials(loadedOwner), &vfs.PathOperation{Root: root, Start: root}, &opts, vfs.FilesystemAndMount); err != nil {
 			t.Fatalf("remounting restored bpffs: %v", err)
 		}
-		if delta := loadedAlias.Poller.Seq() - before; delta != 1 {
-			t.Fatalf("restored root-only alias notifications = %d, want 1", delta)
+		if delta := loadedAlias.Poller.Seq() - before; delta != 0 {
+			t.Fatalf("restored root-only alias notifications = %d, want 0", delta)
 		}
 	}()
 	if ref := loadedOwner.TryGetInode(); ref != nil {

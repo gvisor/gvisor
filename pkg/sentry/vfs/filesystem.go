@@ -61,11 +61,6 @@ type Filesystem struct {
 	// it at zero.
 	superblockWriters atomicbitops.Int64
 
-	// superblockRootNamespaces contains namespaces whose root mount uses this
-	// filesystem. These mounts have no entry in the VFS mount table.
-	// Membership holds no references and is protected by vfs.mountMu.
-	superblockRootNamespaces map[*MountNamespace]struct{}
-
 	// landlockMu serializes creating, releasing and detaching the
 	// LandlockObjects of files on this filesystem. Dentry.mu may be locked
 	// with landlockMu locked.

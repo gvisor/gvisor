@@ -174,7 +174,7 @@ func TestSuperblockRemountPollNotifications(t *testing.T) {
 	events := func() [5]int {
 		return [5]int{*targetEvents, *aliasEvents, *rootEvents, *anonymousEvents, *unrelatedEvents}
 	}
-	remount := func(name string, scope RemountScope, opts MountOptions, want [5]int) {
+	remount := func(name string, scope RemountScope, opts MountOptions) {
 		t.Helper()
 		before := events()
 		if err := vfsObj.RemountAt(targetCtx, creds, target, &opts, scope); err != nil {
@@ -184,14 +184,17 @@ func TestSuperblockRemountPollNotifications(t *testing.T) {
 		for i, count := range before {
 			got[i] -= count
 		}
-		if got != want {
+		if want := [5]int{1, 0, 0, 0, 0}; got != want {
 			t.Fatalf("%s: target, attached aliases, root-only, anonymous, unrelated notifications = %v, want %v", name, got, want)
 		}
 	}
 	ro := MountOptions{ReadOnly: true}
-	remount("bind readonly", MountOnly, ro, [5]int{1, 0, 0, 0, 0})
-	remount("shared readonly", FilesystemAndMount, ro, [5]int{1, 1, 1, 1, 0})
-	remount("unchanged shared readonly", FilesystemAndMount, ro, [5]int{1, 0, 0, 0, 0})
+	remount("bind readonly", MountOnly, ro)
+	remount("shared readonly", FilesystemAndMount, ro)
+	if rootOnly.root.MountFlags()&linux.ST_RDONLY == 0 {
+		t.Error("silent alias did not report ST_RDONLY")
+	}
+	remount("unchanged shared readonly", FilesystemAndMount, ro)
 
 	rootOnly.DecRef(ctx)
 	rootOnlyOpen = false
@@ -205,7 +208,7 @@ func TestSuperblockRemountPollNotifications(t *testing.T) {
 	if err := vfsObj.MoveMountAt(aliasCtx, creds, alias.Root.Mount().ns, source, destination); err != nil {
 		t.Fatalf("moving anonymous namespace's root into the alias namespace: %v", err)
 	}
-	remount("shared writable after unmount and move", FilesystemAndMount, MountOptions{}, [5]int{1, 1, 0, 0, 0})
+	remount("shared writable after unmount and move", FilesystemAndMount, MountOptions{})
 }
 
 func TestSuperblockRemountOwner(t *testing.T) {
@@ -276,8 +279,7 @@ func TestSuperblockWriteStateCheckpoint(t *testing.T) {
 	remount := func(mnt *Mount, creds *auth.Credentials, opts *MountOptions) error {
 		mnt.vfs.lockMounts()
 		defer mnt.vfs.unlockMounts(ctx)
-		_, err := mnt.remountLocked(creds, opts, FilesystemAndMount)
-		return err
+		return mnt.remountLocked(creds, opts, FilesystemAndMount)
 	}
 
 	restored := roundTripSuperblock(t, ctx, vfsObj, mnt, alias, &ep.vfsfd)

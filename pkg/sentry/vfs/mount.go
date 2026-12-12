@@ -389,7 +389,6 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 			vfs.delayDecRef(mnt)
 		} else if mnt.ns != nil && mnt.ns.anon && mnt.ns.root == mnt {
 			// Moving the root of an anonymous mount namespace: sever the mount from its ns
-			delete(mnt.fs.superblockRootNamespaces, mnt.ns)
 			mnt.ns.root = nil
 			vfs.delayDecRef(mnt)
 		}
@@ -936,58 +935,40 @@ func (vfs *VirtualFilesystem) RemountAt(ctx context.Context, creds *auth.Credent
 	if opts == nil || (scope != MountOnly && scope != FilesystemAndMount) {
 		return linuxerr.EINVAL
 	}
-	sharedChanged, err := mnt.remountLocked(creds, opts, scope)
-	if err != nil {
+	if err := mnt.remountLocked(creds, opts, scope); err != nil {
 		return err
 	}
 	mnt.ns.notify()
-	if sharedChanged {
-		notified := map[*MountNamespace]struct{}{mnt.ns: {}}
-		notify := func(ns *MountNamespace) {
-			if _, seen := notified[ns]; !seen {
-				ns.notify()
-				notified[ns] = struct{}{}
-			}
-		}
-		for ns := range mnt.fs.superblockRootNamespaces {
-			notify(ns)
-		}
-		for alias := range vfs.mounts.Range {
-			if alias.fs == mnt.fs && !alias.umounted {
-				notify(alias.ns)
-			}
-		}
-	}
 	return nil
 }
 
 // Preconditions: VirtualFilesystem.mountMu must be locked.
-func (mnt *Mount) remountLocked(creds *auth.Credentials, opts *MountOptions, scope RemountScope) (sharedChanged bool, err error) {
+func (mnt *Mount) remountLocked(creds *auth.Credentials, opts *MountOptions, scope RemountScope) error {
 	if !mnt.canChangeLockedFlags(opts) {
-		return false, linuxerr.EPERM
+		return linuxerr.EPERM
 	}
 	fs := mnt.fs
 	// A permanently sealed superblock has no owner and cannot be reconfigured.
 	changeSuperblock := scope == FilesystemAndMount && fs.superblockOwner != nil
 	if changeSuperblock && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, fs.superblockOwner) {
-		return false, linuxerr.EPERM
+		return linuxerr.EPERM
 	}
-	sharedChanged = changeSuperblock && fs.SuperblockReadOnly() != opts.ReadOnly
+	sharedChanged := changeSuperblock && fs.SuperblockReadOnly() != opts.ReadOnly
 	if changeSuperblock && opts.ReadOnly {
 		if sharedChanged && !fs.superblockWriters.CompareAndSwap(0, math.MinInt64) {
-			return false, linuxerr.EBUSY
+			return linuxerr.EBUSY
 		}
 		// A sealed superblock excludes all local writers, including admissions
 		// that have yet to reach the mount gate.
 		mnt.writers.Store(math.MinInt64)
 	} else if err := mnt.setReadOnlyLocked(opts.ReadOnly); err != nil {
-		return false, err
+		return err
 	}
 	mnt.flags = opts.Flags
 	if sharedChanged && !opts.ReadOnly {
 		fs.superblockWriters.Store(0)
 	}
-	return sharedChanged, nil
+	return nil
 }
 
 // MountAt creates and mounts a Filesystem configured by the given arguments.
@@ -1278,9 +1259,6 @@ func (vfs *VirtualFilesystem) umountTreeLocked(mnt *Mount, opts *umountRecursive
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) umount(mnt *Mount) {
 	if !mnt.umounted {
-		if mnt.ns != nil && mnt.ns.root == mnt {
-			delete(mnt.fs.superblockRootNamespaces, mnt.ns)
-		}
 		mnt.umounted = true
 		vfs.delayDecRef(mnt)
 	}

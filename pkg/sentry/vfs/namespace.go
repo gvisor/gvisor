@@ -206,24 +206,7 @@ func (vfs *VirtualFilesystem) NewMountNamespaceFrom(
 		mntns.Refs = nsfs.GetNamespaceInode(ctx, mntns)
 	}
 	mntns.root = newMount(vfs, fs, root, mntns, opts)
-	if fs.superblockOwner != nil {
-		vfs.lockMounts()
-		vfs.registerSuperblockRootLocked(mntns)
-		vfs.unlockMounts(ctx)
-	}
 	return mntns
-}
-
-// +checklocks:vfs.mountMu
-func (vfs *VirtualFilesystem) registerSuperblockRootLocked(ns *MountNamespace) {
-	fs := ns.root.fs
-	if fs.superblockOwner == nil {
-		return
-	}
-	if fs.superblockRootNamespaces == nil {
-		fs.superblockRootNamespaces = make(map[*MountNamespace]struct{})
-	}
-	fs.superblockRootNamespaces[ns] = struct{}{}
 }
 
 type cloneEntry struct {
@@ -281,7 +264,6 @@ func (vfs *VirtualFilesystem) CloneMountNamespace(
 	}
 	newns.root = newRoot
 	newns.root.ns = newns
-	vfs.registerSuperblockRootLocked(newns)
 	vfs.commitChildren(ctx, newRoot)
 	if ns.Owner != newns.Owner {
 		vfs.lockMountTree(newRoot)
@@ -357,7 +339,6 @@ func (vfs *VirtualFilesystem) CloneTreeToAnonNS(
 	}
 	newNs.root = newRoot
 	newNs.root.ns = newNs
-	vfs.registerSuperblockRootLocked(newNs)
 	vfs.commitChildren(ctx, newRoot)
 	newNsCleanup.Release()
 	return newNs, nil
