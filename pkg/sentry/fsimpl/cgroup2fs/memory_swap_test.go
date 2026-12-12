@@ -177,6 +177,42 @@ func TestSwapHighCountsEachExceededThreshold(t *testing.T) {
 	}
 }
 
+func TestSwapLimitPageCounterGrammar(t *testing.T) {
+	ctx := context.Background()
+	m := &memory{}
+	page := int64(hostarch.PageSize)
+	for name, limit := range map[string]*memorySwapLimit{
+		"max":  {limit: &m.swap.maxBytes},
+		"high": {limit: &m.swap.highBytes},
+	} {
+		for _, tc := range []struct {
+			text string
+			want int64
+		}{
+			{"0x1000", 4096 / page * page},
+			{" 0X10001\n", 65536},
+			{"0200000", 65536},
+			{"010M", 8 << 20},
+			{"0x1eK", 30 * 1024 / page * page},
+			{"0x10m", 16 << 20},
+			{"max", math.MaxInt64},
+			{"9223372036854775808", math.MaxInt64},
+			{"2M", 2 << 20},
+		} {
+			n, err := limit.Write(ctx, nil, usermem.BytesIOSequence([]byte(tc.text)), 0)
+			if err != nil || n != int64(len(tc.text)) || limit.limit.Load() != tc.want {
+				t.Fatalf("swap.%s write %q = %d, %v; limit %d, want %d", name, tc.text, n, err, limit.limit.Load(), tc.want)
+			}
+		}
+		for _, text := range []string{"1MiB", "2kb", "0x", "09", "0b10", "1_000", "+1024", "-1", "maxK"} {
+			n, err := limit.Write(ctx, nil, usermem.BytesIOSequence([]byte(text)), 0)
+			if n != 0 || err != linuxerr.EINVAL || limit.limit.Load() != 2<<20 {
+				t.Fatalf("swap.%s invalid write %q = %d, %v; limit %d, want EINVAL and unchanged limit", name, text, n, err, limit.limit.Load())
+			}
+		}
+	}
+}
+
 func TestSwapLimitsAndEvents(t *testing.T) {
 	ctx := context.Background()
 	parent := &memory{parent: &memory{}}
