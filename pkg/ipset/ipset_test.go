@@ -332,6 +332,51 @@ func TestTimeoutExpiry(t *testing.T) {
 	}
 }
 
+func TestDumpExcludesReaddedExpiredKey(t *testing.T) {
+	r, clock := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given = GivenTimeout
+	})
+	first, short, live := hostElem("192.0.2.1"), hostElem("192.0.2.2"), hostElem("192.0.2.3")
+	short.Has |= HasTimeout
+	short.Timeout = 1
+	for _, e := range []Element{first, short, live} {
+		if got := uadt(r, "s", AdtAdd, e, 0); got != 0 {
+			t.Fatalf("seed %v = %d", e.IP, got)
+		}
+	}
+	d, err := r.NewDump("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, _, ok, err := d.Next(); err != nil || !ok {
+		t.Fatalf("start dump: ok=%t err=%v", ok, err)
+	}
+	c := d.Cursor()
+	if e, ok := c.Peek(); !ok || e.IP != first.IP {
+		t.Fatalf("first = %v, %t; want %v", e.IP, ok, first.IP)
+	}
+	c.Advance()
+	clock.now += 2 * time.Second
+	if got := uadt(r, "s", AdtAdd, short, 0); got != 0 {
+		t.Fatalf("re-add expired key = %d", got)
+	}
+	if got := uadt(r, "s", AdtAdd, live, FlagExist); got != 0 {
+		t.Fatalf("update live key = %d", got)
+	}
+	if e, ok := c.Peek(); !ok || e.IP != live.IP {
+		t.Fatalf("resumed dump = %v, %t; want only %v", e.IP, ok, live.IP)
+	}
+	c.Advance()
+	if e, ok := c.Peek(); ok {
+		t.Fatalf("paused dump returned extra key %v", e.IP)
+	}
+	if got := listAll(t, r, "s"); len(got) != 3 || got[0].IP != first.IP || got[1].IP != live.IP || got[2].IP != short.IP {
+		t.Fatalf("fresh dump = %v, want re-added key last", got)
+	}
+}
+
 func TestMaxElemAndForceadd(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "small", "hash:ip", FamilyIPv4, func(p *CreateParams) {
