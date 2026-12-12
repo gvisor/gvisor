@@ -616,7 +616,7 @@ func TestGoferReclaimByChargeAcrossCacheOffsets(t *testing.T) {
 			remaining -= bytes
 		})
 	})
-	mf.StartReclaim(pgalloc.ReclaimPressure)
+	mf.StartReclaim(pgalloc.ReclaimPressure, 0)
 	mf.WaitForEvictions()
 	for j, want := range []bool{true, false, true, true} {
 		if got := i.cache.FindSegment(start + uint64(j)*page).Ok(); got != want {
