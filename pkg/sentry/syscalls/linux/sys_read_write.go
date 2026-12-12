@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -187,11 +188,21 @@ func readv(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.Re
 	}
 	var n int64
 	if size := dst.NumBytes(); size != 0 {
-		if offset == -1 {
-			n, err = read(t, file, dst, opts)
-		} else if offset+size < 0 && !file.Options().UnsignedOffset {
+		switch {
+		case offset != -1 && offset+size < 0 && !file.Options().UnsignedOffset:
 			err = linuxerr.EINVAL
-		} else {
+		case dst.Addrs.NumRanges() > 1 && file.Options().ReadBySegment:
+			n, err = kernel.ReadKmsgSegments(t, dst, opts.Flags, func(_ context.Context, segment usermem.IOSequence) (int64, error) {
+				if offset == -1 {
+					return read(t, file, segment, opts)
+				}
+				n, err := pread(t, file, segment, offset, opts)
+				offset += n
+				return n, err
+			})
+		case offset == -1:
+			n, err = read(t, file, dst, opts)
+		default:
 			n, err = pread(t, file, dst, offset, opts)
 		}
 	}

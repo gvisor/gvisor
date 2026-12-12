@@ -44,6 +44,7 @@ func (kmsgDevice) Open(ctx context.Context, mnt *vfs.Mount, d *vfs.Dentry, opts 
 	fd := &kmsgFD{log: log, seq: log.FirstSeq()}
 	if err := fd.vfsfd.Init(fd, opts.Flags, creds, mnt, d, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		ReadBySegment:     true,
 		SpecialFile:       true,
 	}); err != nil {
 		return nil, err
