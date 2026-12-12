@@ -450,6 +450,32 @@ func (t *Task) InitPtraceAllowsProcLink(target *Task) bool {
 	return t.initPtraceAllowed(target, true /* attach */, nil, false /* tasksLocked */)
 }
 
+// CanTraceAndGetFSContext checks whether t may traverse target's
+// /proc/[pid]/{cwd,root} symlinks and returns target's live FSContext from the
+// same task-state snapshot used for the access check. If the access check
+// fails, it returns (nil, false). If the access check succeeds but target has
+// already released its resources during exit, it returns (nil, true).
+//
+// +checklocksexclude:target.mu
+func (t *Task) CanTraceAndGetFSContext(target *Task) (*FSContext, bool) {
+	state := target.ptraceTargetState()
+	if !t.canTraceWithState(target, false /* attach */, &state) {
+		return nil, false
+	}
+	if !t.initPtraceAllowed(target, true /* attach */, &state, false /* tasksLocked */) {
+		return nil, false
+	}
+	return state.fsContext, true
+}
+
+// LiveFSContext returns t's FSContext if t has not yet released its resources
+// during exit, or nil otherwise.
+//
+// +checklocksexclude:t.mu
+func (t *Task) LiveFSContext() *FSContext {
+	return t.ptraceTargetState().fsContext
+}
+
 // canTraceStandardWithMM performs standard ptrace access checks as defined by
 // kernel/ptrace.c:__ptrace_may_access as well as the commoncap LSM
 // implementation of the security_ptrace_access_check() interface, which is
