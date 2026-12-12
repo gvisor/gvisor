@@ -43,7 +43,7 @@ var _ netlink.Protocol = (*Protocol)(nil)
 
 // NewProtocol creates a NETLINK_NETFILTER netlink.Protocol.
 func NewProtocol(t *kernel.Task) (netlink.Protocol, *syserr.Error) {
-	if !nftables.IsNFTablesEnabled() {
+	if _, ok := t.NetworkNamespace().Stack().(*netstack.Stack); !ok {
 		return nil, syserr.ErrProtocolNotSupported
 	}
 
@@ -71,15 +71,23 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 		return nil
 	}
 
-	// Currently, the kernel is the only valid destination so simply return
-	// the error to the caller.
+	// nfnetlink_rcv sends a permission error for the first message, even
+	// when it did not request an acknowledgment.
 	if !s.NetworkNamespace().HasCapability(ctx, linux.CAP_NET_ADMIN) {
+		if hdr.NetFilterSubsysID() == linux.NFNL_SUBSYS_IPSET {
+			ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
+			ipsetError(ms, int(syserr.ErrNotPermittedNet.ToLinux()), buf[:hdr.Length])
+			return s.SendResponse(ctx, ms)
+		}
 		return syserr.ErrNotPermittedNet
 	}
 
-	// TODO: b/434785410 - Support batch messages.
 	if hdr.Type == linux.NFNL_MSG_BATCH_BEGIN {
 		ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
+		if !nftables.IsNFTablesEnabled() {
+			netlink.DumpErrorMessage(hdr, ms, syserr.ErrNotSupported)
+			return s.SendResponse(ctx, ms)
+		}
 		if err := p.receiveBatchMessage(ctx, ms, buf); err != nil {
 			log.Debugf("Nftables: Failed to process batch message: %v", err)
 			netlink.DumpErrorMessage(hdr, ms, err.GetError())
@@ -1207,6 +1215,16 @@ func netlinkMsgPayloadSize(h *linux.NetlinkMessageHeader) int {
 //     are dropped, Go's garbage collector should reclaim it.
 func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	hdr := msg.Header()
+	switch hdr.NetFilterSubsysID() {
+	case linux.NFNL_SUBSYS_IPSET:
+		return processIPSet(ctx, s, s.Stack().(*netstack.Stack).Stack, msg, ms)
+	case linux.NFNL_SUBSYS_NFTABLES, linux.NFNL_SUBSYS_NFT_COMPAT:
+		if !nftables.IsNFTablesEnabled() {
+			return syserr.ErrNotSupported
+		}
+	default:
+		return syserr.ErrNotSupported
+	}
 
 	// Netlink message payloads must be of at least the size of the genmsg.
 	// Return early if it is not, from linux/net/netfilter/nfnetlink.c.

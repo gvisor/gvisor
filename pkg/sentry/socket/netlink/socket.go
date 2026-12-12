@@ -104,6 +104,9 @@ type Socket struct {
 	// sent to userspace.
 	connection transport.Sender
 
+	dump       dumpState `state:"nosave"`
+	dumpResume dumpResume
+
 	// netns is the network namespace associated with the socket.
 	// A netlink socket is immutably bound to a network namespace.
 	netns *inet.Namespace
@@ -187,6 +190,7 @@ func (s *Socket) NetworkNamespace() *inet.Namespace {
 // Release implements vfs.FileDescriptionImpl.Release.
 // +checklocksignore: we don't have to hold locks during Release.
 func (s *Socket) Release(ctx context.Context) {
+	s.cancelDump()
 	if s.groups.Load() != 0 {
 		s.netns.NetlinkMcastTable().WithTableLocked(func() {
 			s.netns.NetlinkMcastTable().RemoveSocket(s)
@@ -237,6 +241,9 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 	n, err := dst.CopyOutFrom(ctx, &r)
 	if r.Notify != nil {
 		r.Notify()
+	}
+	if r.MsgSize > 0 {
+		s.dumpAfterRecv(ctx, dst.NumBytes(), false)
 	}
 	return n, err
 }
@@ -802,6 +809,11 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		Peek:     flags&linux.MSG_PEEK != 0,
 	}
 
+	defer func() {
+		if r.MsgSize > 0 {
+			s.dumpAfterRecv(t, dst.NumBytes(), r.Peek)
+		}
+	}()
 	doRead := func() (int64, error) {
 		return dst.CopyOutFrom(t, &r)
 	}
@@ -900,7 +912,22 @@ func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.Cont
 }
 
 // SendResponse sends the kernel's response messages in ms back to userspace.
+//
+// A multipart message set fails with EBUSY if a dump is active.
 func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr.Error {
+	if !ms.Multi {
+		return s.sendResponse(ctx, ms)
+	}
+	d := &s.dump
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.busy() {
+		return syserr.ErrBusy
+	}
+	return s.sendResponse(ctx, ms)
+}
+
+func (s *Socket) sendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr.Error {
 	// Linux combines multiple netlink messages into a single datagram.
 	bufs := make([][]byte, 0, len(ms.Messages))
 	for _, m := range ms.Messages {
@@ -922,17 +949,8 @@ func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 	// N.B. NLMSG_DONE is always sent in a different datagram. See
 	// net/netlink/af_netlink.c:netlink_dump.
 	if ms.Multi {
-		m := nlmsg.NewMessage(linux.NetlinkMessageHeader{
-			Type:   linux.NLMSG_DONE,
-			Flags:  linux.NLM_F_MULTI,
-			Seq:    ms.Seq,
-			PortID: uint32(ms.PortID),
-		})
-
-		// Add the dump_done_errno payload.
-		m.Put(primitive.AllocateInt32(0))
-
-		if err := s.sendBufs(ctx, [][]byte{m.Finalize()}, cms, 0 /* srcPort */); err != nil {
+		done := newDoneMessage(ms.PortID, ms.Seq, linux.NLM_F_MULTI, 0)
+		if err := s.sendBufs(ctx, [][]byte{done}, cms, 0 /* srcPort */); err != nil {
 			return err
 		}
 	}
@@ -955,7 +973,8 @@ func DumpErrorMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet, err 
 // DumpAckMessage adds an ack message to the message set.
 func DumpAckMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
-		Type: linux.NLMSG_ERROR,
+		Type:  linux.NLMSG_ERROR,
+		Flags: linux.NLM_F_CAPPED,
 	})
 	m.Put(&linux.NetlinkErrorMessage{
 		Error:  0,
@@ -982,16 +1001,30 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 		}
 
 		ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
-		if err := s.protocol.ProcessMessage(ctx, s, msg, ms); err != nil {
-			DumpErrorMessage(hdr, ms, err)
-		} else if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK && !ms.Multi {
+		processErr := s.protocol.ProcessMessage(ctx, s, msg, ms)
+		if processErr != nil {
+			DumpErrorMessage(hdr, ms, processErr)
+		} else if ms.DumpStarted {
+			continue
+		} else if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK && !ms.Multi && !ms.ContainsError {
 			// Linux does not ack a dump that started. See
 			// net/netlink/af_netlink.c:netlink_rcv_skb.
 			DumpAckMessage(hdr, ms)
 		}
 
 		if err := s.SendResponse(ctx, ms); err != nil {
-			return err
+			if !ms.Multi || err != syserr.ErrBusy {
+				return err
+			}
+			ms.Clear()
+			ms.Multi = false
+			if processErr == nil {
+				processErr = err
+			}
+			DumpErrorMessage(hdr, ms, processErr)
+			if err := s.SendResponse(ctx, ms); err != nil {
+				return err
+			}
 		}
 	}
 
