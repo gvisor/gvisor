@@ -197,14 +197,13 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 			return // we have no useful answer, ignore the request
 		}
 
-		remoteLinkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
-
-		switch err := e.nic.HandleNeighborProbe(header.IPv4ProtocolNumber, remoteAddr, remoteLinkAddr); err.(type) {
-		case nil:
-		case *tcpip.ErrNotSupported:
-			// The stack may support ARP but the NIC may not need link resolution.
-		default:
-			panic(fmt.Sprintf("unexpected error when informing NIC of neighbor probe message: %s", err))
+		if !remoteAddr.IsUnspecified() {
+			remoteLinkAddr := tcpip.LinkAddress(h.HardwareAddressSender())
+			switch err := e.nic.HandleNeighborProbe(header.IPv4ProtocolNumber, remoteAddr, remoteLinkAddr); err.(type) {
+			case nil, *tcpip.ErrNotSupported:
+			default:
+				panic(fmt.Sprintf("unexpected error when informing NIC of neighbor probe message: %s", err))
+			}
 		}
 
 		respPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
