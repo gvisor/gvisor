@@ -237,7 +237,8 @@ func TestMemoryHighReclaimsRelativeToTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	root.c.fs.treeMu.RLock()
-	pressure := checkMemorySubtree(context.Background(), root.c, charged)
+	scan := memoryLimitScan{charged: charged}
+	pressure := scan.checkMemorySubtree(context.Background(), root.c)
 	root.c.fs.treeMu.RUnlock()
 	mf.WaitForEvictions()
 	if !pressure.reclaim || pressure.killed {
@@ -248,6 +249,38 @@ func TestMemoryHighReclaimsRelativeToTarget(t *testing.T) {
 	}
 	if target.localEvents[memoryHitHigh].Load() != 1 || target.localEvents[memoryHitLow].Load() != 0 {
 		t.Errorf("high and low counts = %d and %d, want 1 and 0", target.localEvents[memoryHitHigh].Load(), target.localEvents[memoryHitLow].Load())
+	}
+}
+
+func TestMemoryMaxReclaimsProtectedCacheBeforeOOM(t *testing.T) {
+	root, mf := newReclaimHierarchy(t)
+	limited := newMemoryGroup(root, 2)
+	other := newMemoryGroup(root, 3)
+	writeMemoryThreshold(t, limited, thresholdMin, 4)
+	writeMemoryThreshold(t, limited, thresholdLow, 4)
+	a := cacheForGroup(t, limited)
+	b := cacheForGroup(t, limited)
+	outside := cacheForGroup(t, other)
+	limit := &memoryMax{m: limited}
+	if err := limit.storeLimit(int64(hostarch.PageSize)); err != nil {
+		t.Fatal(err)
+	}
+	root.c.checkMemoryLimits(context.Background(), []*memory{limited})
+	if a.fr.Length()+b.fr.Length() != uint64(hostarch.PageSize) || outside.fr.Length() == 0 {
+		t.Fatalf("after max reclaim: limited %v and %v, sibling %v; want one limited page and the sibling", a.fr, b.fr, outside.fr)
+	}
+	if limited.localEvents[memoryHitMax].Load() != 1 || limited.localEvents[memoryOOM].Load() != 0 {
+		t.Fatal("successful max reclaim should report pressure without OOM")
+	}
+	a.writebackFailed, b.writebackFailed = true, true
+	defer func() { a.writebackFailed, b.writebackFailed = false, false }()
+	if err := limit.storeLimit(0); err != nil {
+		t.Fatal(err)
+	}
+	root.c.checkMemoryLimits(context.Background(), []*memory{limited})
+	mf.WaitForEvictions()
+	if limited.localEvents[memoryOOM].Load() != 1 || outside.fr.Length() == 0 {
+		t.Fatal("failed max reclaim should trigger OOM only in the capped subtree")
 	}
 }
 

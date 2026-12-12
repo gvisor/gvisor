@@ -31,6 +31,7 @@ const (
 	ReclaimPressure ReclaimReason = iota
 	// ReclaimHigh targets subtrees exceeding memory.high.
 	ReclaimHigh
+	ReclaimMax
 	// ReclaimIdle is the allocator's background cache cleanup.
 	ReclaimIdle
 	reclaimDrain
