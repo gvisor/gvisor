@@ -181,6 +181,38 @@ func TestEvictionWaitersStayWithTheirFlight(t *testing.T) {
 	<-woke
 }
 
+func TestReclaimWaiterCompletesWhileNextRequestIsBlocked(t *testing.T) {
+	root, mf := newReclaimHierarchy(t)
+	cacheForGroup(t, root)
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		resume := make(chan struct{})
+		mf.SetReclaimPolicy(func(*pgalloc.Reclaim) {
+			started <- struct{}{}
+			<-resume
+		})
+		first := mf.StartReclaim(pgalloc.ReclaimHigh, root.id)
+		<-started
+		second := mf.StartReclaim(pgalloc.ReclaimHigh, root.id)
+		resume <- struct{}{}
+		<-started
+		woke := make(chan struct{})
+		go func() {
+			first.Wait()
+			close(woke)
+		}()
+		synctest.Wait()
+		select {
+		case <-woke:
+		default:
+			t.Error("completed high reclaim still waiting on a later request")
+		}
+		close(resume)
+		second.Wait()
+		<-woke
+	})
+}
+
 func TestPressureRetriesAfterProtectionChangesDuringWalk(t *testing.T) {
 	root, mf := newReclaimHierarchy(t)
 	leaf := newMemoryGroup(root, 2)

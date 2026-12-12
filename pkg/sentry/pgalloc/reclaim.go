@@ -107,14 +107,15 @@ func (f *MemoryFile) startReclaimLocked(reason ReclaimReason, target uint32) boo
 	if len(f.evictable) == 0 || f.destroyed {
 		return false
 	}
+	startWorker := f.reclaim.flight == nil
 	if f.reclaim.pending == nil {
 		f.reclaim.pending = make(map[reclaimRequest]struct{})
+		f.reclaim.flight = &Eviction{done: make(chan struct{})}
 	}
 	f.reclaim.pending[reclaimRequest{reason, target}] = struct{}{}
-	if f.reclaim.flight != nil {
+	if !startWorker {
 		return false
 	}
-	f.reclaim.flight = &Eviction{done: make(chan struct{})}
 	go f.reclaimCache() // S/R-SAFE: f.reclaim.flight
 	return true
 }
@@ -122,7 +123,17 @@ func (f *MemoryFile) startReclaimLocked(reason ReclaimReason, target uint32) boo
 func (f *MemoryFile) reclaimCache() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	pending := f.reclaim.pending
+	for f.reclaim.pending != nil {
+		pending, flight := f.reclaim.pending, f.reclaim.flight
+		f.reclaim.pending = nil
+		f.reclaimBatchLocked(pending, flight)
+		close(flight.done)
+	}
+	f.reclaim.flight = nil
+}
+
+// +checklocks:f.mu
+func (f *MemoryFile) reclaimBatchLocked(pending map[reclaimRequest]struct{}, flight *Eviction) {
 	for len(pending) != 0 && len(f.evictable) != 0 && !f.destroyed {
 		var request reclaimRequest
 		for request = range pending {
@@ -169,14 +180,11 @@ func (f *MemoryFile) reclaimCache() {
 		}
 		f.mu.Lock()
 		if request.reason == reclaimDrain {
-			f.reclaim.flight.drainErr = r.err
+			flight.drainErr = r.err
 		} else if generation != f.reclaim.generation {
 			pending[request] = struct{}{}
 		}
 	}
-	clear(pending)
-	close(f.reclaim.flight.done)
-	f.reclaim.flight = nil
 }
 
 // Reclaim is one memory pressure request. Charged counts resident bytes by
