@@ -589,6 +589,11 @@ func (*Shm) CopyMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange
 	return nil
 }
 
+// HasDeferredCommit reports whether faults charge the segment's pages.
+func (s *Shm) HasDeferredCommit() bool {
+	return s.deferred != nil
+}
+
 // Translate implements memmap.Mappable.Translate.
 func (s *Shm) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
 	if required.Start >= s.effectiveSize {
