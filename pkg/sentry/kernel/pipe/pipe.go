@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -338,6 +339,16 @@ func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)
 	return done, nil
 }
 
+// +checklocks:p.mu
+func (p *Pipe) waitWritableLocked(ctx context.Context) error {
+	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	p.queue.EventRegister(&e)
+	p.mu.Unlock()
+	defer p.mu.Lock()
+	defer p.queue.EventUnregister(&e)
+	return ctx.Block(ch)
+}
+
 // rebuildBufferViews reconnects the safemem views to the current buffer
 // after growth or checkpoint restore.
 //
@@ -375,6 +386,8 @@ func (p *Pipe) wOpen() {
 
 // rClose signals that a reader has closed their end of the pipe.
 func (p *Pipe) rClose() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if newReaders := p.readers.Add(-1); newReaders < 0 {
 		panic(fmt.Sprintf("Refcounting bug, pipe has negative readers: %v", newReaders))
 	}

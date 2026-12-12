@@ -15,6 +15,7 @@
 package pipe
 
 import (
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -322,7 +323,28 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 }
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
-func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
+func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64, flags int32) (int64, error) {
+	nonBlock := flags&linux.SPLICE_F_NONBLOCK != 0 || fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0
+	fd.pipe.mu.Lock()
+	for {
+		if !fd.pipe.HasReaders() {
+			fd.pipe.mu.Unlock()
+			sendSIGPIPE(ctx)
+			return 0, unix.EPIPE
+		}
+		if hostarch.MustPageRoundUp(uint64(fd.pipe.size)) < hostarch.MustPageRoundUp(uint64(fd.pipe.max)) {
+			break
+		}
+		if nonBlock {
+			fd.pipe.mu.Unlock()
+			return 0, linuxerr.ErrWouldBlock
+		}
+		if err := fd.pipe.waitWritableLocked(ctx); err != nil {
+			fd.pipe.mu.Unlock()
+			return 0, err
+		}
+	}
+
 	dst := usermem.IOSequence{
 		IO:    fd,
 		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
@@ -332,7 +354,6 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 		n   int64
 		err error
 	)
-	fd.pipe.mu.Lock()
 	fd.lastAddr = 0
 	if off == -1 {
 		n, err = in.Read(ctx, dst, vfs.ReadOptions{})

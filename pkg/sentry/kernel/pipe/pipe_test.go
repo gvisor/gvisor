@@ -17,6 +17,7 @@ package pipe
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -26,24 +27,64 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-func runTest(t *testing.T, sizeBytes int64, tester func(ctx context.Context, r, w *vfs.FileDescription)) {
+func newTestPipe(t *testing.T, sizeBytes int64) (context.Context, *vfs.FileDescription, *vfs.FileDescription) {
+	t.Helper()
 	ctx := contexttest.Context(t)
 	vfsObj := &vfs.VirtualFilesystem{}
 	if err := vfsObj.Init(ctx); err != nil {
 		t.Fatalf("VFS init: %v", err)
 	}
 	vd := vfsObj.NewAnonVirtualDentry("pipe")
-	defer vd.DecRef(ctx)
+	t.Cleanup(func() { vd.DecRef(ctx) })
 
 	vp := NewVFSPipe(false /* isNamed */, sizeBytes)
 	r, w, err := vp.ReaderWriterPair(ctx, vd.Mount(), vd.Dentry(), 0)
 	if err != nil {
 		t.Fatalf("ReaderWriterPair failed: %v", err)
 	}
+	return ctx, r, w
+}
+
+func runTest(t *testing.T, sizeBytes int64, tester func(ctx context.Context, r, w *vfs.FileDescription)) {
+	ctx, r, w := newTestPipe(t, sizeBytes)
 	defer r.DecRef(ctx)
 	defer w.DecRef(ctx)
 
 	tester(ctx, r, w)
+}
+
+func TestLastReaderCloseWakesWriterRegisteringOnFullPipe(t *testing.T) {
+	ctx, r, w := newTestPipe(t, MinimumPipeSize)
+	defer w.DecRef(ctx)
+	if n, err := w.Write(ctx, usermem.BytesIOSequence([]byte{1}), vfs.WriteOptions{}); n != 1 || err != nil {
+		r.DecRef(ctx)
+		t.Fatalf("Write = (%d, %v), want (1, nil)", n, err)
+	}
+
+	p := w.Impl().(*VFSPipeFD).Pipe()
+	p.mu.Lock()
+	started := make(chan struct{})
+	closed := make(chan struct{})
+	go func() {
+		close(started)
+		r.DecRef(ctx)
+		close(closed)
+	}()
+	<-started
+	select {
+	case <-closed:
+	case <-time.After(20 * time.Millisecond):
+	}
+	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	p.queue.EventRegister(&e)
+	p.mu.Unlock()
+	defer p.queue.EventUnregister(&e)
+	<-closed
+	select {
+	case <-ch:
+	default:
+		t.Fatal("last reader closed without waking the writer")
+	}
 }
 
 func TestPipeRW(t *testing.T) {

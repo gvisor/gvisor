@@ -145,7 +145,7 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 				outOffset += n
 			}
 		case outIsPipe:
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count)
+			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count, flags)
 			if inOffset != -1 {
 				inOffset += n
 			}
@@ -353,39 +353,19 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		total int64
 		err   error
 	)
-	dw := dualWaiter{
-		inFile:  inFile,
-		outFile: outFile,
-	}
-	defer dw.destroy()
-	outPipeFD, outIsPipe := outFile.Impl().(*pipe.VFSPipeFD)
-	// Reading from input file should never block, since it is regular or
-	// block device. We only need to check if writing to the output file
-	// can block.
-	nonBlock := outFile.StatusFlags()&linux.O_NONBLOCK != 0
-	if outIsPipe {
-		for {
-			var n int64
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total)
-			if offset != -1 {
-				offset += n
-			}
-			total += n
-			if total == count {
-				break
-			}
-			if err == nil && t.Interrupted() {
-				err = linuxerr.ErrInterrupted
-				break
-			}
-			if linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !nonBlock {
-				err = dw.waitForBoth(t)
-			}
-			if err != nil {
-				break
-			}
+	if outPipeFD, ok := outFile.Impl().(*pipe.VFSPipeFD); ok {
+		total, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count, 0)
+		if offset != -1 {
+			offset += total
 		}
 	} else {
+		dw := dualWaiter{
+			inFile:  inFile,
+			outFile: outFile,
+		}
+		defer dw.destroy()
+		nonBlock := outFile.StatusFlags()&linux.O_NONBLOCK != 0
+
 		// Read inFile to buffer, then write the contents to outFile.
 		//
 		// The buffer size has to be limited to avoid large memory
