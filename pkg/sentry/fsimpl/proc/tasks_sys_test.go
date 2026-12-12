@@ -29,9 +29,11 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -152,6 +154,7 @@ func TestPingGroupRangeReorderedGIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := auth.ContextWithCredentials(context.Background(), root)
+	defer ns.Destroy(ctx)
 	if err := ns.SetGIDMap(ctx, []auth.IDMapEntry{
 		{FirstID: 0, FirstParentID: 2000, Length: 1},
 		{FirstID: 1, FirstParentID: 1000, Length: 1},
@@ -159,7 +162,7 @@ func TestPingGroupRangeReorderedGIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx = auth.ContextWithCredentials(ctx, root.ForkIntoUserNamespace(ns))
-	d := pingGroupRangeData{stack: netstack.NewStack(nil, 1)}
+	d := pingGroupRangeData{stack: netstack.NewStack(nil, 1), owner: ns}
 	for _, tc := range []struct {
 		input     string
 		wantErr   error
@@ -177,6 +180,77 @@ func TestPingGroupRangeReorderedGIDs(t *testing.T) {
 		if low, high := d.stack.PingGroupRange(); low != tc.low || high != tc.high {
 			t.Errorf("after Write(%q): got [%d, %d], want [%d, %d]", tc.input, low, high, tc.low, tc.high)
 		}
+	}
+}
+
+func TestIPv4SysctlPermissions(t *testing.T) {
+	net := stack.New(stack.Options{})
+	defer net.Destroy()
+	s := setupWithDataAndStack(t, &InternalData{}, netstack.NewStack(net, 1))
+	defer s.Destroy()
+
+	ns := s.Creds.UserNamespace
+	user := auth.NewUserCredentials(1000, 1000, nil, nil, ns)
+	admin := user.Fork()
+	admin.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_NET_ADMIN)
+	admin.PermittedCaps = admin.EffectiveCaps
+	dac := user.Fork()
+	dac.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	dac.PermittedCaps = dac.EffectiveCaps
+	child, err := user.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Destroy(s.Ctx)
+	childAdmin := user.ForkIntoUserNamespace(child)
+	root := auth.NewUserCredentials(0, 0, nil, &auth.TaskCapabilities{}, ns)
+
+	for _, tc := range []struct {
+		name, value, denied, want string
+	}{
+		{"ping_group_range", "2 3", "4 5", "2\t3\n"},
+		{"ip_local_reserved_ports", "48000", "48001", "48000\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := s.PathOpAtRoot("/proc/sys/net/ipv4/" + tc.name)
+			if err := s.VFS.AccessAt(s.Ctx, user, vfs.MayRead, path); err != nil {
+				t.Errorf("unprivileged read: %v", err)
+			}
+			if err := s.VFS.AccessAt(s.Ctx, root, vfs.MayWrite, path); err != nil {
+				t.Errorf("root without capabilities: %v", err)
+			}
+			if err := s.VFS.AccessAt(s.Ctx, admin, vfs.MayExec, path); err != linuxerr.EACCES {
+				t.Errorf("execute: got %v, want EACCES", err)
+			}
+			ctx := auth.ContextWithCredentials(s.Ctx, admin)
+			fd, err := s.VFS.OpenAt(ctx, admin, path, &vfs.OpenOptions{Flags: linux.O_RDWR})
+			if err != nil {
+				t.Fatalf("open with CAP_NET_ADMIN alone: %v", err)
+			}
+			defer fd.DecRef(ctx)
+			if n, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte(tc.value)), 0, vfs.WriteOptions{}); err != nil || n != int64(len(tc.value)) {
+				t.Fatalf("admin write: got (%d, %v), want (%d, nil)", n, err, len(tc.value))
+			}
+			for _, writer := range []struct {
+				name  string
+				creds *auth.Credentials
+			}{
+				{"dropped capabilities", user},
+				{"CAP_DAC_OVERRIDE", dac},
+				{"child namespace admin", childAdmin},
+			} {
+				if err := s.VFS.AccessAt(s.Ctx, writer.creds, vfs.MayWrite, path); err != linuxerr.EACCES {
+					t.Errorf("%s: write access got %v, want EACCES", writer.name, err)
+				}
+				writeCtx := auth.ContextWithCredentials(s.Ctx, writer.creds)
+				if n, err := fd.PWrite(writeCtx, usermem.BytesIOSequence([]byte(tc.denied)), 0, vfs.WriteOptions{}); n != 0 || err != linuxerr.EPERM {
+					t.Errorf("%s: write got (%d, %v), want (0, EPERM)", writer.name, n, err)
+				}
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != tc.want {
+				t.Errorf("after denied writes: got (%q, %v), want (%q, nil)", got, err, tc.want)
+			}
+		})
 	}
 }
 

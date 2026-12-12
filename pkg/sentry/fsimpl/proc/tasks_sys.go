@@ -312,9 +312,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 		if _, ok := stack.(*netstack.Stack); ok {
 			for _, name := range []string{"ip_local_reserved_ports", "ping_group_range"} {
-				f := &kernfs.DynamicBytesFile{}
+				f := &ipv4SysctlFile{name: name}
 				f.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
-				f.SetDataSourceProvider(&ipv4SysctlFile{name: name})
+				f.SetDataSourceProvider(f)
 				files[name] = f
 			}
 		} else {
@@ -808,20 +808,67 @@ func (rl *routeLocalnetData) Write(ctx context.Context, _ *vfs.FileDescription, 
 
 // +stateify savable
 type ipv4SysctlFile struct {
+	kernfs.DynamicBytesFile
+
 	name string
+}
+
+// getSysctlNetNS returns a reference to the caller's network namespace, if any.
+// Supervisor and process creation contexts use the root network stack.
+func getSysctlNetNS(ctx context.Context) *inet.Namespace {
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		return t.GetNetworkNamespace()
+	}
+	k := kernel.KernelFromContext(ctx)
+	if k == nil {
+		return nil
+	}
+	ns := k.RootNetworkNamespace()
+	ns.IncRef()
+	return ns
+}
+
+// For a 0644 network sysctl, Linux's test_perm and net_ctl_permissions
+// grant writes to global effective root or a network namespace admin.
+func mayWriteNetSysctl(creds *auth.Credentials, owner *auth.UserNamespace) bool {
+	return creds.EffectiveKUID == auth.RootKUID || creds.HasCapabilityIn(linux.CAP_NET_ADMIN, owner)
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (f *ipv4SysctlFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() {
+		return linuxerr.EACCES
+	}
+	if !ats.MayWrite() {
+		return nil
+	}
+	ns := getSysctlNetNS(ctx)
+	if ns == nil {
+		return linuxerr.ENODEV
+	}
+	defer ns.DecRef(ctx)
+	if !mayWriteNetSysctl(creds, ns.UserNamespace()) {
+		return linuxerr.EACCES
+	}
+	return nil
 }
 
 // DataSource binds the open file to the opener's network namespace.
 func (f *ipv4SysctlFile) DataSource(ctx context.Context) (vfs.DynamicBytesSource, error) {
-	stack, ok := inet.StackFromContext(ctx).(*netstack.Stack)
+	ns := getSysctlNetNS(ctx)
+	if ns == nil {
+		return nil, linuxerr.ENODEV
+	}
+	defer ns.DecRef(ctx)
+	stack, ok := ns.Stack().(*netstack.Stack)
 	if !ok {
 		return nil, linuxerr.ENODEV
 	}
 	switch f.name {
 	case "ip_local_reserved_ports":
-		return &reservedPortsData{manager: stack.Stack.PortManager}, nil
+		return &reservedPortsData{manager: stack.Stack.PortManager, owner: ns.UserNamespace()}, nil
 	case "ping_group_range":
-		return &pingGroupRangeData{stack: stack}, nil
+		return &pingGroupRangeData{stack: stack, owner: ns.UserNamespace()}, nil
 	default:
 		panic("unexpected IPv4 sysctl " + f.name)
 	}
@@ -830,8 +877,10 @@ func (f *ipv4SysctlFile) DataSource(ctx context.Context) (vfs.DynamicBytesSource
 // +stateify savable
 type pingGroupRangeData struct {
 	stack *netstack.Stack `state:"wait"`
+	owner *auth.UserNamespace
 }
 
+// Generate implements vfs.DynamicBytesSource.Generate.
 func (d *pingGroupRangeData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	ns := auth.CredentialsFromContext(ctx).UserNamespace
 	low, high := d.stack.PingGroupRange()
@@ -839,7 +888,12 @@ func (d *pingGroupRangeData) Generate(ctx context.Context, buf *bytes.Buffer) er
 	return err
 }
 
+// Write implements vfs.WritableDynamicBytesSource.Write.
 func (d *pingGroupRangeData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	creds := auth.CredentialsFromContext(ctx)
+	if !mayWriteNetSysctl(creds, d.owner) {
+		return 0, linuxerr.EPERM
+	}
 	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
 		return 0, linuxerr.EINVAL
 	}
@@ -862,7 +916,7 @@ func (d *pingGroupRangeData) Write(ctx context.Context, _ *vfs.FileDescription, 
 		}
 		bounds[i] = auth.GID(gid)
 	}
-	ns := auth.CredentialsFromContext(ctx).UserNamespace
+	ns := creds.UserNamespace
 	low, high := ns.MapToKGID(bounds[0]), ns.MapToKGID(bounds[1])
 	if !low.Ok() || !high.Ok() {
 		return 0, linuxerr.EINVAL
@@ -878,15 +932,21 @@ func (d *pingGroupRangeData) Write(ctx context.Context, _ *vfs.FileDescription, 
 // +stateify savable
 type reservedPortsData struct {
 	manager *ports.PortManager
+	owner   *auth.UserNamespace
 }
 
+// Generate implements vfs.DynamicBytesSource.Generate.
 func (d *reservedPortsData) Generate(_ context.Context, buf *bytes.Buffer) error {
 	buf.WriteString(d.manager.ReservedPorts())
 	buf.WriteByte('\n')
 	return nil
 }
 
+// Write implements vfs.WritableDynamicBytesSource.Write.
 func (d *reservedPortsData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if !mayWriteNetSysctl(auth.CredentialsFromContext(ctx), d.owner) {
+		return 0, linuxerr.EPERM
+	}
 	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
 		return 0, linuxerr.EINVAL
 	}

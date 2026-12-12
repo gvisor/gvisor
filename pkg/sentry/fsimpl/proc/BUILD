@@ -160,6 +160,7 @@ go_test(
         "//pkg/tcpip",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
+        "//pkg/tcpip/stack",
         "//pkg/usermem",
     ],
 )
