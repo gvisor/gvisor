@@ -568,6 +568,9 @@ func spliceOrTee(ctx context.Context, dst, src *VFSPipeFD, count int64, removeFr
 // +checklocks:p.mu
 // +checklocks:src.mu
 func (p *Pipe) spliceFromPipeLocked(src *Pipe, count int64, removeFromSrc bool) (int64, error) {
+	if src.size == 0 && src.HasWriters() {
+		return 0, linuxerr.ErrWouldBlock
+	}
 	if !p.HasReaders() {
 		return 0, unix.EPIPE
 	}
