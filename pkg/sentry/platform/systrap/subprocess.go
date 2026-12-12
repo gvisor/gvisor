@@ -184,9 +184,24 @@ type subprocess struct {
 	// +checklocks:kickSysmsgMu
 	numSysmsgStacksOutOfUse int
 
+	// failedStacksMu protects failedSysmsgThreads.
+	failedStacksMu sync.Mutex
+	// failedSysmsgThreads collects sysmsg thread creations that failed after
+	// mapping a stack. Each entry keeps its stack range allocated and its
+	// stack ID out of use until destroyIdle confirms the thread exited and
+	// releases the range.
+	//
+	// +checklocks:failedStacksMu
+	failedSysmsgThreads []failedSysmsgThread
+
 	// contextQueue is a queue of all contexts that are ready to switch back to
 	// user mode.
 	contextQueue *contextQueue
+
+	// contextQueueRange and threadContextRange are the memory file ranges
+	// behind contextQueue and threadContextRegion. destroyIdle releases them.
+	contextQueueRange  memmap.FileRange
+	threadContextRange memmap.FileRange
 
 	// aliveMu synchronizes active subprocess operations with termination.
 	aliveMu sync.RWMutex
@@ -412,6 +427,10 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 
 		// Wait for requests to create threads.
 		for req := range requests {
+			if stop, ok := req.(requestStop); ok {
+				close(stop.done)
+				return
+			}
 			sp.handlePtraceSyscallRequest(req)
 		}
 
@@ -471,6 +490,7 @@ func (s *subprocess) mapSharedRegions() {
 	}
 
 	s.contextQueue = contextQueue
+	s.contextQueueRange = contextQueueFR
 
 	// Map thread context region into the sentry.
 	threadContextFR, err := s.memoryFile.Allocate(uint64(stubContextRegionLen), opts)
@@ -501,6 +521,7 @@ func (s *subprocess) mapSharedRegions() {
 	}
 
 	s.threadContextRegion = sentryThreadContextRegionAddr
+	s.threadContextRange = threadContextFR
 }
 
 func (s *subprocess) mapPrivateRegions() {
@@ -538,7 +559,9 @@ func (s *subprocess) Release() {
 
 func (s *subprocess) release() {
 	if s.alive() {
-		globalPool.markAvailable(s)
+		if !globalPool.markAvailable(s) {
+			s.destroyIdle()
+		}
 		return
 	}
 	if s.syscallThread != nil {
@@ -1176,6 +1199,12 @@ func (s *subprocess) createSysmsgThread() error {
 	return s.withAliveRLock(s.createSysmsgThreadLocked)
 }
 
+// failSysmsgThreadAfterStackMapped, when non-nil, is called by
+// createSysmsgThreadLocked after the sysmsg stack is mapped into the stub.
+// A non-nil return fails the creation as a real failure would. Tests use it
+// to exercise the failed-stack path.
+var failSysmsgThreadAfterStackMapped func() error
+
 // +checklocksread:s.aliveMu
 func (s *subprocess) createSysmsgThreadLocked() error {
 	// Create a new seccomp process.
@@ -1189,13 +1218,24 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	success := false
 	stackMayBeMapped := false
 	defer func() {
-		if !success && !stackMayBeMapped {
+		if success {
+			return
+		}
+		if !stackMayBeMapped {
 			s.sysmsgStackPool.Put(p.sysmsgStackID)
 		}
 	}()
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	// Detach and kill the orphan worker before this OS thread is released:
+	// only the tracing thread can detach it. destroyIdle confirms the exit
+	// before it releases the stack.
+	defer func() {
+		if !success {
+			detachAndKillOrphan(p)
+		}
+	}()
 	if err := p.attach(); err != nil {
 		return err
 	}
@@ -1227,6 +1267,9 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 		}
 		if stackMayBeMapped {
 			p.Warningf("The stub may still map the sysmsg stack, keeping %v and stack ID %d out of use", fr, p.sysmsgStackID)
+			s.failedStacksMu.Lock()
+			s.failedSysmsgThreads = append(s.failedSysmsgThreads, failedSysmsgThread{thread: p, stackRange: fr})
+			s.failedStacksMu.Unlock()
 			s.kickSysmsgMu.Lock()
 			s.numSysmsgStacksOutOfUse++
 			s.kickSysmsgMu.Unlock()
@@ -1272,6 +1315,11 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	err = sysThread.mapStack(sysmsgStackAddr, true)
 	if err != nil {
 		return fmt.Errorf("mmap failed: %w", err)
+	}
+	if failSysmsgThreadAfterStackMapped != nil {
+		if err := failSysmsgThreadAfterStackMapped(); err != nil {
+			return err
+		}
 	}
 
 	if err := sysThread.init(sentryStackAddr, sysmsgStackAddr); err != nil {

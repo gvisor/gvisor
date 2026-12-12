@@ -47,6 +47,7 @@ go_library(
         "filters.go",
         "filters_amd64.go",
         "filters_arm64.go",
+        "idle_stubs.go",
         "lib_amd64.s",
         "lib_arm64.s",
         "metrics.go",
@@ -61,6 +62,7 @@ go_library(
         "subprocess.go",
         "subprocess_amd64.go",
         "subprocess_arm64.go",
+        "subprocess_destroy_unsafe.go",
         "subprocess_linux.go",
         "subprocess_linux_unsafe.go",
         "subprocess_pool.go",
@@ -122,6 +124,7 @@ go_test(
     size = "small",
     srcs = [
         "context_queue_test.go",
+        "idle_stubs_test.go",
         "seccomp_notify_test.go",
         "shared_context_test.go",
         "stubfilter_amd64_test.go",
