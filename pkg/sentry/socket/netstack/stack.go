@@ -166,12 +166,18 @@ func toLinuxARPHardwareType(t header.ARPHardwareType) uint16 {
 
 // Interfaces implements inet.Stack.Interfaces.
 func (s *Stack) Interfaces() map[int32]inet.Interface {
-	nics := s.Stack.NICInfo()
+	is, _ := s.InterfacesWithGeneration()
+	return is
+}
+
+// InterfacesWithGeneration returns the interfaces and the generation of the NIC list they came from.
+func (s *Stack) InterfacesWithGeneration() (map[int32]inet.Interface, uint64) {
+	nics, generation := s.Stack.NICInfoWithGeneration()
 	is := make(map[int32]inet.Interface, len(nics))
 	for id, ni := range nics {
 		is[int32(id)] = makeInterfaceInfo(&ni)
 	}
-	return is
+	return is, generation
 }
 
 // InterfaceIDs implements inet.Stack.InterfaceIDs.

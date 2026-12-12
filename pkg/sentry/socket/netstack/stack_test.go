@@ -52,6 +52,30 @@ func TestDestroyNilStack(t *testing.T) {
 	s.Destroy()
 }
 
+// TestInterfaceGenerationTracksNICMembership checks for changes between link dumps.
+func TestInterfaceGenerationTracksNICMembership(t *testing.T) {
+	s := netstack.NewStack(stack.New(stack.Options{}), 1)
+	defer s.Stack.Destroy()
+	_, before := s.InterfacesWithGeneration()
+	if err := s.Stack.CreateNIC(1, channel.New(1, 1500, "")); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	ifaces, added := s.InterfacesWithGeneration()
+	if _, ok := ifaces[1]; !ok || added == before {
+		t.Errorf("after creation: NIC present = %t, generation %d -> %d, want present and changed", ok, before, added)
+	}
+	if _, again := s.InterfacesWithGeneration(); again != added {
+		t.Errorf("generation without a link change = %d, want %d", again, added)
+	}
+	if err := s.RemoveInterface(context.Background(), 1); err != nil {
+		t.Fatalf("RemoveInterface: %v", err)
+	}
+	ifaces, removed := s.InterfacesWithGeneration()
+	if len(ifaces) != 0 || removed == added || removed == before {
+		t.Errorf("after removal: %d interfaces, generations %d -> %d -> %d, want none and distinct generations", len(ifaces), before, added, removed)
+	}
+}
+
 func TestWrappedLoopbackCountsNetworkBytes(t *testing.T) {
 	s := stack.New(stack.Options{})
 	defer s.Destroy()
