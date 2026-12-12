@@ -1380,7 +1380,7 @@ func (m *prefaultMapping) WaitForBackingIO(ctx context.Context) (context.Context
 }
 
 func TestBackingIOPrefault(t *testing.T) {
-	for _, op := range []string{"populate", "locked", "lockall", "remap", "replace", "past EOF"} {
+	for _, op := range []string{"populate", "locked", "mlock", "mlock replace", "mlock unlock", "lockall", "remap", "replace", "past EOF"} {
 		t.Run(op, func(t *testing.T) {
 			ctx := contexttest.RootContext(t)
 			mm := testMemoryManager(ctx, t)
@@ -1407,7 +1407,11 @@ func TestBackingIOPrefault(t *testing.T) {
 			case "locked", "remap":
 				opts.MLockMode = memmap.MLockEager
 				m.ready = op == "remap"
-			case "replace":
+			case "mlock unlock":
+				m.replace = func(ctx context.Context) error {
+					return mm.MLock(ctx, opts.Addr, pageSize, memmap.MLockNone)
+				}
+			case "replace", "mlock replace":
 				replacement := opts
 				replacement.Offset = pageSize
 				replacement.Unmap = true
@@ -1415,7 +1419,9 @@ func TestBackingIOPrefault(t *testing.T) {
 					_, err := mm.MMap(ctx, replacement)
 					return err
 				}
-				opts.PlatformEffect = memmap.PlatformEffectCommit
+				if op == "replace" {
+					opts.PlatformEffect = memmap.PlatformEffectCommit
+				}
 			case "past EOF":
 				opts.Offset = fr.Length()
 				opts.PlatformEffect = memmap.PlatformEffectCommit
@@ -1425,6 +1431,17 @@ func TestBackingIOPrefault(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch op {
+			case "mlock", "mlock replace", "mlock unlock":
+				if err := mm.MLock(ctx, addr, pageSize, memmap.MLockEager); err != nil {
+					t.Fatal(err)
+				}
+				mm.mappingMu.RLock()
+				locked := mm.lockedAS
+				mode := mm.vmas.FindSegment(addr).ValuePtr().mlockMode
+				mm.mappingMu.RUnlock()
+				if op != "mlock" && (locked != 0 || mode != memmap.MLockNone) {
+					t.Fatalf("mlock replayed: lockedAS = %d, mode = %v", locked, mode)
+				}
 			case "lockall":
 				if err := mm.MLockAll(ctx, MLockAllOpts{Current: true, Mode: memmap.MLockEager}); err != nil {
 					t.Fatal(err)
@@ -1442,7 +1459,7 @@ func TestBackingIOPrefault(t *testing.T) {
 			mm.activeMu.RLock()
 			present := mm.pmas.FindSegment(addr).Ok()
 			mm.activeMu.RUnlock()
-			if want := op != "replace" && op != "past EOF"; present != want {
+			if want := op != "replace" && op != "mlock replace" && op != "mlock unlock" && op != "past EOF"; present != want {
 				t.Fatalf("PMA present = %t, want %t", present, want)
 			}
 			if op == "replace" {
