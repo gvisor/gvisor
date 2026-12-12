@@ -158,10 +158,15 @@ type fallbackTask struct {
 type taskAsyncContext struct {
 	context.NoTask
 	fallbackTask
+	ioAccounting    TaskIOAccounting
+	hasIOAccounting bool
 }
 
 // Value implements context.Context.Value.
 func (t *taskAsyncContext) Value(key any) any {
+	if key == CtxTaskIOAccounting && t.hasIOAccounting {
+		return &t.ioAccounting
+	}
 	return t.fallbackTask.contextValue(key, false /* isTaskGoroutine */)
 }
 

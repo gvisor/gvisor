@@ -315,7 +315,10 @@ func (c *cgroup) RmDir(ctx context.Context, name string, child kernfs.Inode) err
 	c.InodeAttrs.DecLinks()
 
 	delete(c.children, childCgroup)
-	childCgroup.deleted.Store(true) // +checklocksforce: c.fs.treeMu is locked
+	childCgroup.deleted.Store(true)                               // +checklocksforce: c.fs.treeMu is locked
+	if ctrl := childCgroup.ctrls[kernel.Cgroup2IO]; ctrl != nil { // +checklocksforce: childCgroup.fs is c.fs.
+		ctrl.detach()
+	}
 
 	// Walk up the ancestry to keep nrDescendants up to date.
 	for curr := c; curr != nil; curr = curr.parent {

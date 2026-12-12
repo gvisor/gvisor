@@ -830,7 +830,7 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 		t.tg.tasksCount--
 		tc := t.tg.tasksCount
 		t.tg.signalHandlers.mu.Unlock()
-		t.tg.ioUsage.Accumulate(t.ioUsage)
+		t.foldIOUsageLocked()
 		if t != t.tg.leader {
 			t.notifyPIDFDsOnDeathLocked()
 			if tc == 1 {

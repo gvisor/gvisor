@@ -521,7 +521,7 @@ func (fd *specialFileFD) completeRestore(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to open handle for specialFileFD for %q: %w", genericDebugPathname(d.inode.fs, d), err)
 	}
-	fd.handle = h
+	fd.installHandle(h, d.inode)
 	fd.mmapFile.SetFD(int(h.fd))
 
 	if h.fd < 0 && !fd.queue.IsEmpty() {
