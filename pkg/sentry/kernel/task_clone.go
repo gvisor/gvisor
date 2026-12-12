@@ -1018,6 +1018,9 @@ func (t *Task) Unshare(flags int32) error {
 		}
 	}
 	if flags&linux.CLONE_NEWPID != 0 {
+		if t.childPIDNamespace != nil && t.childPIDNamespace != t.tg.pidns {
+			return linuxerr.EINVAL
+		}
 		newChildPIDNS = t.tg.pidns.NewChild(t, t.k, creds.UserNamespace)
 	}
 	if flags&linux.CLONE_NEWNET != 0 {
