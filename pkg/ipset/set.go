@@ -113,7 +113,8 @@ type Set struct {
 	portTo      uint16
 	listSize    uint32
 
-	mu sync.Mutex `state:"nosave"`
+	updateMu sync.Mutex `state:"nosave"`
+	mu       sync.Mutex `state:"nosave"`
 	// The fields below are guarded by mu.
 	generation uint64 `state:"nosave"`
 	store      store
