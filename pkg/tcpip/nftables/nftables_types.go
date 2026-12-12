@@ -261,8 +261,32 @@ type NFTables struct {
 	genid              uint32                              // Generation ID for nftables.
 	connTrack          *stack.ConnTrack                    // Conntrack object for tracking connections.
 	connTrackReaper    tcpip.Timer                         // Reaper timer for reaping timed out connections.
-	natEnabled         bool                                // Whether the nat module is enabled.
-	stack              *stack.Stack                        // Parent stack object.
+	connTrackHooks     familyHooks
+	natHooks           familyHooks
+	stack              *stack.Stack // Parent stack object.
+	localHookSequence  uint64
+}
+
+// Each IP family registers its outer hooks on the first user and removes
+// them on the last. An inet user participates in both registrations.
+type familyHooks [stack.NumAFs]struct {
+	users int
+	order uint64
+}
+
+func (hooks *familyHooks) update(nf *NFTables, family stack.AddressFamily, delta int) {
+	for _, ip := range [...]stack.AddressFamily{stack.IP, stack.IP6} {
+		if family != ip && family != stack.Inet {
+			continue
+		}
+		h := &hooks[ip]
+		h.users += delta
+		if h.users == 0 {
+			h.order = 0
+		} else if h.order == 0 {
+			h.order = nf.nextHookOrder()
+		}
+	}
 }
 
 // Ensures NFTables implements the NFTablesInterface.
@@ -385,6 +409,7 @@ type Chain struct {
 	// baseChainInfo is the base chain info for the chain if it is a base chain.
 	// Otherwise, it is nil.
 	baseChainInfo *BaseChainInfo
+	hookOrder     uint64
 
 	// rules is a list of rules for the chain.
 	rules []*Rule
@@ -1308,6 +1333,7 @@ func deepCopyChain(chain *Chain, tableCopy *Table) *Chain {
 		name:         chain.name,
 		table:        tableCopy,
 		handle:       chain.handle,
+		hookOrder:    chain.hookOrder,
 		flags:        chain.flags,
 		handleToRule: make(map[uint64]*Rule),
 		userData:     slices.Clone(chain.userData),
@@ -1483,8 +1509,10 @@ func (nf *NFTables) DeepCopy() *NFTables {
 		genid:              nf.genid,
 		connTrack:          nf.connTrack,
 		connTrackReaper:    nf.connTrackReaper,
-		natEnabled:         nf.natEnabled,
+		connTrackHooks:     nf.connTrackHooks,
+		natHooks:           nf.natHooks,
 		stack:              nf.stack,
+		localHookSequence:  nf.localHookSequence,
 	}
 
 	nftCopy.tableHandleCounter.Store(nf.tableHandleCounter.Load())

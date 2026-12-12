@@ -7,7 +7,10 @@ package(
 
 go_library(
     name = "netfilter",
-    srcs = ["protocol.go"],
+    srcs = [
+        "ipset.go",
+        "protocol.go",
+    ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/socket/netlink/netfilter",
     visibility = ["//pkg/sentry:internal"],
     deps = [
@@ -15,6 +18,7 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/bits",
         "//pkg/context",
+        "//pkg/ipset",
         "//pkg/log",
         "//pkg/marshal/primitive",
         "//pkg/sentry/inet",

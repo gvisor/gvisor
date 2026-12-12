@@ -115,6 +115,9 @@ type conntrackMatcher struct {
 	raw         []byte
 }
 
+// RequiresConnTrack registers the family even for a match in a filter table.
+func (*conntrackMatcher) RequiresConnTrack() bool { return true }
+
 // name implements matcher.name.
 func (*conntrackMatcher) name() string {
 	return matcherNameConntrack

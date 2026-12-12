@@ -32,6 +32,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/ipset"
 	"gvisor.dev/gvisor/pkg/log"
 	cryptorand "gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -134,20 +135,18 @@ type Stack struct {
 	// handleLocal allows non-loopback interfaces to loop packets.
 	handleLocal bool
 
+	// +checklocks:mu
+	ipSets *ipset.Registry
+
 	// tables are the iptables packet filtering and manipulation rules.
 	// TODO(gvisor.dev/issue/4595): S/R this field.
 	tables *IPTables `state:"nosave"`
 
-	// nftables is the nftables interface for packet filtering and manipulation rules.
-	// Using atomic.Pointer for RCU lock-free reads.
-	nftables atomic.Pointer[NFTablesInterface] `state:"nosave"`
+	// nftables publishes the ruleset and its hook availability as one RCU snapshot.
+	nftables atomic.Pointer[nftablesSnapshot] `state:"nosave"`
 
 	// nftablesUpdateMu serializes concurrent netlink batch modifications to nftables.
 	nftablesUpdateMu sync.Mutex `state:"nosave"`
-
-	// nftablesConfigured indicates whether NFTables is configured with at
-	// least one rule on a chain at a network hook.
-	nftablesConfigured atomicbitops.Bool
 
 	// restoredEndpoints is a list of endpoints that need to be restored if the
 	// stack is being restored.
@@ -2628,6 +2627,16 @@ func (s *Stack) IsInGroup(nicID tcpip.NICID, multicastAddr netip.Addr) (bool, tc
 	return false, &tcpip.ErrUnknownNICID{}
 }
 
+// IPSets returns the network namespace's registry, initializing it on demand.
+func (s *Stack) IPSets() *ipset.Registry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ipSets == nil {
+		s.ipSets = ipset.NewRegistryWithClock(s.clock)
+	}
+	return s.ipSets
+}
+
 // IPTables returns the stack's iptables.
 func (s *Stack) IPTables() *IPTables {
 	return s.tables
@@ -2644,16 +2653,36 @@ func (s *Stack) NFTables() NFTablesInterface {
 	if val == nil {
 		return nil
 	}
-	return *val
+	return val.tables
 }
 
-// SetNFTables sets the stack's nftables.
+// NFTablesForPacket returns the current ruleset if it has packet hooks.
+func (s *Stack) NFTablesForPacket() NFTablesInterface {
+	val := s.nftables.Load()
+	if val == nil || !val.hasPacketHooks {
+		return nil
+	}
+	return val.tables
+}
+
+// SetNFTables publishes the stack's immutable nftables ruleset.
 func (s *Stack) SetNFTables(nft NFTablesInterface) {
+	s.tables.mu.Lock()
+	defer s.tables.mu.Unlock()
+	for _, family := range [...]AddressFamily{IP, IP6} {
+		var ct, nat uint64
+		if nft != nil {
+			ct, nat = nft.IPHookOrders(family)
+		}
+		hooks := &s.tables.hooks[family]
+		hooks.connTrack.publish(ct)
+		hooks.nat.publish(nat)
+	}
 	if nft == nil {
 		s.nftables.Store(nil)
-	} else {
-		s.nftables.Store(&nft)
+		return
 	}
+	s.nftables.Store(&nftablesSnapshot{tables: nft, hasPacketHooks: nft.HasPacketHooks()})
 }
 
 // LockNFTablesUpdate locks the stack's nftables update mutex for netlink batch modification.
@@ -2664,16 +2693,6 @@ func (s *Stack) LockNFTablesUpdate() {
 // UnlockNFTablesUpdate unlocks the stack's nftables update mutex.
 func (s *Stack) UnlockNFTablesUpdate() {
 	s.nftablesUpdateMu.Unlock()
-}
-
-// IsNFTablesConfigured returns true if the stack has nftables configured.
-func (s *Stack) IsNFTablesConfigured() bool {
-	return s.nftablesConfigured.Load()
-}
-
-// SetNFTablesConfigured sets whether the stack has nftables configured.
-func (s *Stack) SetNFTablesConfigured(configured bool) {
-	s.nftablesConfigured.Store(configured)
 }
 
 // ICMPLimit returns the maximum number of ICMP messages that can be sent

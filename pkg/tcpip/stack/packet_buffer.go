@@ -144,12 +144,12 @@ type PacketBuffer struct {
 	EgressRoute RouteInfo
 	GSOOptions  GSO
 
-	// snatDone indicates if the packet's source has been manipulated as per
-	// iptables NAT table.
+	// snatDone indicates whether this packet has already traversed
+	// source NAT, including no-op NAT.
 	snatDone bool
 
-	// dnatDone indicates if the packet's destination has been manipulated as per
-	// iptables NAT table.
+	// dnatDone indicates whether this packet has already traversed
+	// destination NAT, including no-op NAT.
 	dnatDone bool
 
 	// PktType indicates the SockAddrLink.PacketType of the packet as defined in
@@ -453,6 +453,8 @@ func (pk *PacketBuffer) CloneToInbound() *PacketBuffer {
 	newPk.reserved = pk.AvailableHeaderBytes()
 	newPk.Mark = pk.Mark
 	newPk.tuple = pk.tuple
+	newPk.dnatDone = pk.dnatDone
+	newPk.snatDone = pk.snatDone
 	return newPk
 }
 
@@ -516,12 +518,44 @@ func (pk *PacketBuffer) IsReplyPacket() bool {
 	return t.reply
 }
 
-// IsNATConfigured returns whether NAT is configured for this packet.
+// IsNewConnection reports whether this is the original direction of an
+// unreplied flow. Confirmation alone does not make a flow established.
+func (pk *PacketBuffer) IsNewConnection() bool {
+	if !pk.IsConnTrackConfigured() || pk.tuple.reply {
+		return false
+	}
+	cn := pk.tuple.conn
+	cn.stateMu.RLock()
+	defer cn.stateMu.RUnlock()
+	return !cn.replySeen
+}
+
+// IsNATConfigured reports whether the direction has a NAT or null binding.
 func (pk *PacketBuffer) IsNATConfigured(nt NATType) bool {
 	if !pk.IsConnTrackConfigured() {
 		return false
 	}
+	if pk.tuple.reply {
+		switch nt {
+		case SNAT:
+			nt = DNAT
+		case DNAT:
+			nt = SNAT
+		}
+	}
 	return pk.tuple.conn.IsNATConfigured(nt)
+}
+
+// NATDone reports whether this packet has already traversed the given NAT direction.
+func (pk *PacketBuffer) NATDone(nt NATType) bool {
+	switch nt {
+	case DNAT:
+		return pk.dnatDone
+	case SNAT:
+		return pk.snatDone
+	default:
+		return false
+	}
 }
 
 // IsNATApplied returns whether NAT of the given type changed the addresses or
@@ -549,7 +583,7 @@ func (pk *PacketBuffer) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress 
 	if !pk.IsConnTrackConfigured() {
 		return false
 	}
-	return pk.tuple.conn.ConfigureNAT(portsOrIdents, natAddress, natType, changePort, changeAddress)
+	return pk.tuple.conn.configureNAT(portsOrIdents, natAddress, natType, changePort, changeAddress, manipNFTables)
 }
 
 // ConfigureMasquerade configures NAT masquerade for the packet to the primary
@@ -567,6 +601,12 @@ func (pk *PacketBuffer) FinalizeConnTrack() bool {
 		return true
 	}
 	return pk.tuple.conn.finalize()
+}
+
+// ReleaseConnTrack detaches the packet after all hooks have run, including
+// chains that follow confirmation.
+func (pk *PacketBuffer) ReleaseConnTrack() {
+	pk.tuple = nil
 }
 
 // headerInfo stores metadata about a header in a packet.

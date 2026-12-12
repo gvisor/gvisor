@@ -284,20 +284,50 @@ func EmptyRawTable() Table {
 	}
 }
 
-// GetTable returns a table with the given id and IP version. It panics when an
-// invalid id is provided.
+// GetTable opens the table on first access, as IPT_SO_GET_INFO does.
 func (it *IPTables) GetTable(id TableID, ipv6 bool) Table {
-	it.mu.RLock()
-	defer it.mu.RUnlock()
-	return it.getTableRLocked(id, ipv6)
-}
-
-// +checklocksread:it.mu
-func (it *IPTables) getTableRLocked(id TableID, ipv6 bool) Table {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.openTableLocked(id, ipv6)
 	if ipv6 {
 		return it.v6Tables[id]
 	}
 	return it.v4Tables[id]
+}
+
+// +checklocks:it.mu
+func (it *IPTables) openTableLocked(id TableID, ipv6 bool) *ipFamilyHooks {
+	family := IP
+	if ipv6 {
+		family = IP6
+	}
+	hooks := &it.hooks[family]
+	if hooks.tables[id] == 0 {
+		it.hookSequence++
+		hooks.tables[id] = it.hookSequence
+		if id == NATID {
+			hooks.nat.setLegacy(it.hookSequence)
+		}
+	}
+	return hooks
+}
+
+type connTrackUser interface {
+	RequiresConnTrack() bool
+}
+
+func (table *Table) requiresConnTrack() bool {
+	for _, rule := range table.Rules {
+		if target, ok := rule.Target.(connTrackUser); ok && target.RequiresConnTrack() {
+			return true
+		}
+		for _, matcher := range rule.Matchers {
+			if user, ok := matcher.(connTrackUser); ok && user.RequiresConnTrack() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ReplaceTable replaces or inserts table by name. It panics when an invalid id
@@ -318,22 +348,50 @@ func (it *IPTables) replaceTable(id TableID, table Table, ipv6, force bool) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 
-	// If iptables is being enabled, initialize the conntrack table and
-	// reaper.
-	if !it.modified {
-		// Don't do anything if the table is identical.
-		if ((ipv6 && reflect.DeepEqual(table, it.v6Tables[id])) || (!ipv6 && reflect.DeepEqual(table, it.v4Tables[id]))) && !force {
-			return
-		}
-
-		it.connections.init()
-		it.startReaper(reaperDelay)
+	hooks := it.openTableLocked(id, ipv6)
+	if !it.modified && !force && ((ipv6 && reflect.DeepEqual(table, it.v6Tables[id])) || (!ipv6 && reflect.DeepEqual(table, it.v4Tables[id]))) {
+		return
+	}
+	hooks.connTrackTables &^= 1 << id
+	if table.requiresConnTrack() {
+		hooks.connTrackTables |= 1 << id
+	}
+	if hooks.connTrackTables != 0 && !hooks.connTrack.legacy {
+		it.enableConnTrackLocked()
+		it.hookSequence++
+		hooks.connTrack.setLegacy(it.hookSequence)
+	} else if hooks.connTrackTables == 0 && hooks.connTrack.legacy {
+		hooks.connTrack.setLegacy(0)
 	}
 	it.modified = true
 	if ipv6 {
 		it.v6Tables[id] = table
 	} else {
 		it.v4Tables[id] = table
+	}
+}
+
+func (it *IPTables) RegisterNFTablesHook() uint64 {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.hookSequence++
+	return it.hookSequence
+}
+
+// EnableConnTrack initializes shared storage without registering packet hooks.
+func (it *IPTables) EnableConnTrack() *ConnTrack {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.enableConnTrackLocked()
+	return &it.connections
+}
+
+// +checklocks:it.mu
+func (it *IPTables) enableConnTrackLocked() {
+	if it.reaper == nil {
+		it.connections.lastID.Store(it.connections.rng.Uint32())
+		it.connections.init()
+		it.startReaper(reaperDelay)
 	}
 }
 
@@ -352,46 +410,49 @@ const (
 	chainReturn
 )
 
-type checkTable struct {
-	fn      checkTableFn
-	tableID TableID
-	table   Table
+type IPTablesHook struct {
+	Packet    *PacketBuffer
+	Route     *Route
+	Hook      Hook
+	Family    AddressFamily
+	HookOrder [NumTables]uint64
+
+	connTrack sharedHook
+	nat       sharedHook
+	it        *IPTables
+	tables    [NumTables]Table
+	addressEP AddressableEndpoint
+	inName    string
+	outName   string
 }
 
-// shouldSkipOrPopulateTables returns true iff IPTables should be skipped.
-//
-// If IPTables should not be skipped, tables will be updated with the
-// specified table.
-//
-// This is called in the hot path even when iptables are disabled, so we ensure
-// it does not allocate. We check recursively for heap allocations, but not for:
-//   - Stack splitting, which can allocate.
-//   - Calls to interfaces, which can allocate.
-//   - Calls to dynamic functions, which can allocate.
-//
-// +checkescape:hard
-func (it *IPTables) shouldSkipOrPopulateTables(tables []checkTable, pkt *PacketBuffer) bool {
-	switch pkt.NetworkProtocolNumber {
-	case header.IPv4ProtocolNumber, header.IPv6ProtocolNumber:
+// +checkescape
+func (it *IPTables) checkHook(h IPTablesHook, nft NFTablesInterface) bool {
+	switch h.Packet.NetworkProtocolNumber {
+	case header.IPv4ProtocolNumber:
+		h.Family = IP
+	case header.IPv6ProtocolNumber:
+		h.Family = IP6
 	default:
-		// IPTables only supports IPv4/IPv6.
 		return true
 	}
-
 	it.mu.RLock()
-	defer it.mu.RUnlock()
-
-	if !it.modified {
-		// Many users never configure iptables. Spare them the cost of rule
-		// traversal if rules have never been set.
-		return true
+	hooks := &it.hooks[h.Family]
+	h.connTrack, h.nat = hooks.connTrack, hooks.nat
+	if it.modified || hooks.nat.legacy {
+		h.it = it
+		h.HookOrder = hooks.tables
+		if h.Family == IP6 {
+			h.tables = it.v6Tables
+		} else {
+			h.tables = it.v4Tables
+		}
 	}
-
-	for i := range tables {
-		table := &tables[i]
-		table.table = it.getTableRLocked(table.tableID, pkt.NetworkProtocolNumber == header.IPv6ProtocolNumber)
+	it.mu.RUnlock()
+	if nft != nil {
+		return nft.CheckIPHook(h)
 	}
-	return false
+	return h.CheckLegacy()
 }
 
 // CheckPrerouting performs the prerouting hook on the packet.
@@ -405,35 +466,8 @@ func (it *IPTables) shouldSkipOrPopulateTables(tables []checkTable, pkt *PacketB
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndpoint, inNicName string) bool {
-	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
-		{
-			fn:      check,
-			tableID: RawID,
-		},
-		{
-			fn:      check,
-			tableID: MangleID,
-		},
-		{
-			fn:      checkNAT,
-			tableID: NATID,
-		},
-	}
-
-	if it.shouldSkipOrPopulateTables(tables[:], pkt) {
-		return true
-	}
-
-	pkt.tuple = it.connections.getConnAndUpdate(pkt, false /* skipChecksumValidation */)
-
-	for _, table := range tables {
-		if !table.fn(it, table.table, Prerouting, pkt, nil /* route */, addressEP, inNicName, "" /* outNicName */) {
-			return false
-		}
-	}
-
-	return true
+func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndpoint, inNicName string, nft NFTablesInterface) bool {
+	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Prerouting, addressEP: addressEP, inName: inNicName}, nft)
 }
 
 // CheckInput performs the input hook on the packet.
@@ -447,37 +481,8 @@ func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndp
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string) bool {
-	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
-		{
-			fn:      check,
-			tableID: MangleID,
-		},
-		{
-			fn:      checkNAT,
-			tableID: NATID,
-		},
-		{
-			fn:      check,
-			tableID: FilterID,
-		},
-	}
-
-	if it.shouldSkipOrPopulateTables(tables[:], pkt) {
-		return true
-	}
-
-	for _, table := range tables {
-		if !table.fn(it, table.table, Input, pkt, nil /* route */, nil /* addressEP */, inNicName, "" /* outNicName */) {
-			return false
-		}
-	}
-
-	if t := pkt.tuple; t != nil {
-		pkt.tuple = nil
-		return t.conn.finalize()
-	}
-	return true
+func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string, nft NFTablesInterface) bool {
+	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Input, inName: inNicName}, nft)
 }
 
 // CheckForward performs the forward hook on the packet.
@@ -491,29 +496,8 @@ func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string) bool {
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckForward(pkt *PacketBuffer, inNicName, outNicName string) bool {
-	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
-		{
-			fn:      check,
-			tableID: MangleID,
-		},
-		{
-			fn:      check,
-			tableID: FilterID,
-		},
-	}
-
-	if it.shouldSkipOrPopulateTables(tables[:], pkt) {
-		return true
-	}
-
-	for _, table := range tables {
-		if !table.fn(it, table.table, Forward, pkt, nil /* route */, nil /* addressEP */, inNicName, outNicName) {
-			return false
-		}
-	}
-
-	return true
+func (it *IPTables) CheckForward(pkt *PacketBuffer, r *Route, inNicName, outNicName string, nft NFTablesInterface) bool {
+	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Forward, Route: r, inName: inNicName, outName: outNicName}, nft)
 }
 
 // CheckOutput performs the output hook on the packet.
@@ -527,41 +511,8 @@ func (it *IPTables) CheckForward(pkt *PacketBuffer, inNicName, outNicName string
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string) bool {
-	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
-		{
-			fn:      check,
-			tableID: RawID,
-		},
-		{
-			fn:      check,
-			tableID: MangleID,
-		},
-		{
-			fn:      checkNAT,
-			tableID: NATID,
-		},
-		{
-			fn:      check,
-			tableID: FilterID,
-		},
-	}
-
-	if it.shouldSkipOrPopulateTables(tables[:], pkt) {
-		return true
-	}
-
-	// We don't need to validate the checksum in the Output path: we can assume
-	// we calculate it correctly, plus checksumming may be deferred due to GSO.
-	pkt.tuple = it.connections.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
-
-	for _, table := range tables {
-		if !table.fn(it, table.table, Output, pkt, r, nil /* addressEP */, "" /* inNicName */, outNicName) {
-			return false
-		}
-	}
-
-	return true
+func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string, nft NFTablesInterface) bool {
+	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Output, Route: r, outName: outNicName}, nft)
 }
 
 // CheckPostrouting performs the postrouting hook on the packet.
@@ -575,85 +526,87 @@ func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string) 
 // that it does not allocate. Note that called functions (e.g.
 // getConnAndUpdate) can allocate.
 // +checkescape
-func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, outNicName string) bool {
-	tables := [...]checkTable{ // escapes: on arm this causes an allocation.
-		{
-			fn:      check,
-			tableID: MangleID,
-		},
-		{
-			fn:      checkNAT,
-			tableID: NATID,
-		},
-	}
+func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, outNicName string, nft NFTablesInterface) bool {
+	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Postrouting, Route: r, addressEP: addressEP, outName: outNicName}, nft)
+}
 
-	if it.shouldSkipOrPopulateTables(tables[:], pkt) {
+// SharedHookOrders merges the packet's nftables snapshot with the legacy hooks.
+func (h *IPTablesHook) SharedHookOrders(connTrack, nat uint64) (uint64, uint64) {
+	return h.connTrack.withNFT(connTrack), h.nat.withNFT(nat)
+}
+
+func (h *IPTablesHook) ConnTrack() *ConnTrack {
+	if !h.connTrack.legacy {
+		return nil
+	}
+	return &h.it.connections
+}
+
+func (h *IPTablesHook) CheckTable(id TableID) bool {
+	if h.HookOrder[id] == 0 || h.tables[id].BuiltinChains[h.Hook] == HookUnset {
 		return true
 	}
+	return h.it.check(h.tables[id], h.Hook, h.Packet, h.Route, h.addressEP, h.inName, h.outName)
+}
 
-	for _, table := range tables {
-		if !table.fn(it, table.table, Postrouting, pkt, r, addressEP, "" /* inNicName */, outNicName) {
+func (h *IPTablesHook) CheckLegacy() bool {
+	if (h.Hook == Input || h.Hook == Postrouting) && h.Packet.IsConnTrackConfigured() {
+		defer h.Packet.ReleaseConnTrack()
+	}
+	if h.it == nil {
+		return true
+	}
+	switch h.Hook {
+	case Prerouting, Output:
+		if !h.CheckTable(RawID) {
+			return false
+		}
+		if h.connTrack.legacy && !h.Packet.IsConnTrackConfigured() {
+			h.it.connections.GetConnAndUpdatePkt(h.Packet, h.Hook == Output)
+		}
+	}
+	if !h.CheckTable(MangleID) {
+		return false
+	}
+	if h.Hook == Input || h.Hook == Forward {
+		if !h.CheckTable(FilterID) {
 			return false
 		}
 	}
-
-	if t := pkt.tuple; t != nil {
-		pkt.tuple = nil
-		return t.conn.finalize()
-	}
-	return true
-}
-
-// Note: this used to omit the *IPTables parameter, but doing so caused
-// unnecessary allocations.
-type checkTableFn func(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool
-
-func checkNAT(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool {
-	return it.checkNAT(table, hook, pkt, r, addressEP, inNicName, outNicName)
-}
-
-// checkNAT runs the packet through the NAT table.
-//
-// See check.
-func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool {
-	t := pkt.tuple
-	if t != nil && IPTHandlePacket(pkt, hook, r) {
-		return true
-	}
-
-	if !it.check(table, hook, pkt, r, addressEP, inNicName, outNicName) {
+	if h.nat.legacy && h.Hook != Forward && !h.CheckNAT() {
 		return false
 	}
-
-	if t == nil {
-		return true
+	switch h.Hook {
+	case Output:
+		return h.CheckTable(FilterID)
+	case Input, Postrouting:
+		return !h.connTrack.legacy || h.Packet.FinalizeConnTrack()
 	}
-
-	dnat, natDone := func() (bool, bool) {
-		switch hook {
-		case Prerouting, Output:
-			return true, pkt.dnatDone
-		case Input, Postrouting:
-			return false, pkt.snatDone
-		case Forward:
-			panic("should not attempt NAT in forwarding")
-		default:
-			panic(fmt.Sprintf("unhandled hook = %d", hook))
-		}
-	}()
-
-	// Make sure the connection is NATed.
-	//
-	// If the packet was already NATed, the connection must be NATed.
-	if !natDone {
-		IPTMaybePerformNoopNAT(pkt, hook, r, dnat)
-	}
-
 	return true
 }
 
-func check(it *IPTables, table Table, hook Hook, pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, inNicName, outNicName string) bool {
-	return it.check(table, hook, pkt, r, addressEP, inNicName, outNicName)
+func (h *IPTablesHook) CheckNAT() bool {
+	pkt := h.Packet
+	nt := NfHookToNATType(NFHook(h.Hook))
+	if !pkt.IsConnTrackConfigured() || pkt.NATDone(nt) {
+		return true
+	}
+	if IPTHandlePacket(pkt, h.Hook, h.Route) {
+		if !pkt.NATDone(nt) {
+			NFTApplyNAT(pkt, NFHook(h.Hook), h.Route)
+		}
+		return true
+	}
+	if !pkt.IsNewConnection() {
+		return true
+	}
+	if !h.CheckTable(NATID) {
+		return false
+	}
+	if !pkt.NATDone(nt) {
+		IPTMaybePerformNoopNAT(pkt, h.Hook, h.Route, nt == DNAT)
+	}
+	return true
 }
 
 // check runs the packet through the rules in the specified table for the
@@ -692,14 +645,20 @@ func (it *IPTables) check(table Table, hook Hook, pkt *PacketBuffer, r *Route, a
 // beforeSave is invoked by stateify.
 func (it *IPTables) beforeSave() {
 	// Ensure the reaper exits cleanly.
-	it.reaper.Stop()
+	if it.reaper != nil {
+		it.reaper.Stop()
+	}
 	// Prevent others from modifying the connection table.
 	it.connections.mu.Lock()
 }
 
 // afterLoad is invoked by stateify.
 func (it *IPTables) afterLoad(context.Context) {
-	it.startReaper(reaperDelay)
+	it.connections.mu.RLock()
+	defer it.connections.mu.RUnlock()
+	if len(it.connections.buckets) != 0 {
+		it.startReaper(reaperDelay)
+	}
 }
 
 // startReaper periodically reaps timed out connections.
@@ -803,13 +762,7 @@ func (it *IPTables) checkRule(hook Hook, pkt *PacketBuffer, table Table, ruleIdx
 	return rule.Target.Action(pkt, hook, r, addressEP)
 }
 
-// OriginalDst returns the original destination of redirected connections. It
-// returns an error if the connection doesn't exist or isn't redirected.
+// OriginalDst returns the tracked connection's original destination.
 func (it *IPTables) OriginalDst(epID TransportEndpointID, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber) (netip.Addr, uint16, tcpip.Error) {
-	it.mu.RLock()
-	defer it.mu.RUnlock()
-	if !it.modified {
-		return netip.Addr{}, 0, &tcpip.ErrNoSuchFile{}
-	}
 	return it.connections.originalDst(epID, netProto, transProto)
 }
