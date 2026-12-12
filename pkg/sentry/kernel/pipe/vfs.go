@@ -323,16 +323,26 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 }
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
-func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
+func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64, flags int32) (int64, error) {
+	nonBlock := flags&linux.SPLICE_F_NONBLOCK != 0 || fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0
 	fd.pipe.mu.Lock()
-	if !fd.pipe.HasReaders() {
-		fd.pipe.mu.Unlock()
-		sendSIGPIPE(ctx)
-		return 0, unix.EPIPE
-	}
-	if hostarch.MustPageRoundUp(uint64(fd.pipe.size)) >= hostarch.MustPageRoundUp(uint64(fd.pipe.max)) {
-		fd.pipe.mu.Unlock()
-		return 0, linuxerr.ErrWouldBlock
+	for {
+		if !fd.pipe.HasReaders() {
+			fd.pipe.mu.Unlock()
+			sendSIGPIPE(ctx)
+			return 0, unix.EPIPE
+		}
+		if hostarch.MustPageRoundUp(uint64(fd.pipe.size)) < hostarch.MustPageRoundUp(uint64(fd.pipe.max)) {
+			break
+		}
+		if nonBlock {
+			fd.pipe.mu.Unlock()
+			return 0, linuxerr.ErrWouldBlock
+		}
+		if err := fd.pipe.waitWritableLocked(ctx); err != nil {
+			fd.pipe.mu.Unlock()
+			return 0, err
+		}
 	}
 
 	dst := usermem.IOSequence{

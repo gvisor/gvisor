@@ -145,7 +145,7 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 				outOffset += n
 			}
 		case outIsPipe:
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count)
+			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count, flags)
 			if inOffset != -1 {
 				inOffset += n
 			}
@@ -366,7 +366,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	if outIsPipe {
 		for {
 			var n int64
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total)
+			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total, 0)
 			if offset != -1 {
 				offset += n
 			}

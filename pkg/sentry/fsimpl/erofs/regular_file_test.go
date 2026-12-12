@@ -210,7 +210,7 @@ func TestSpliceAtEOFReportsPipeErrors(t *testing.T) {
 		t.Helper()
 		for _, off := range []int64{-1, end + 1} {
 			signals = signals[:0]
-			if n, err := writer.SpliceFromNonPipe(ctx, fd, off, 1); n != 0 || !errors.Is(err, want) {
+			if n, err := writer.SpliceFromNonPipe(ctx, fd, off, 1, linux.SPLICE_F_NONBLOCK); n != 0 || !errors.Is(err, want) {
 				t.Errorf("SpliceFromNonPipe at offset %d = (%d, %v), want (0, %v)", off, n, err, want)
 			}
 			if want == unix.EPIPE {
@@ -255,12 +255,64 @@ func TestSpliceAtEOFDoesNotGrowPipeCheckpoint(t *testing.T) {
 	before := checkpointSize()
 	writer := w.Impl().(*pipe.VFSPipeFD)
 	for _, off := range []int64{-1, 0} {
-		if n, err := writer.SpliceFromNonPipe(ctx, fd, off, pipe.DefaultPipeSize); n != 0 || err != io.EOF {
+		if n, err := writer.SpliceFromNonPipe(ctx, fd, off, pipe.DefaultPipeSize, 0); n != 0 || err != io.EOF {
 			t.Fatalf("SpliceFromNonPipe at offset %d = (%d, %v), want (0, EOF)", off, n, err)
 		}
 		if after := checkpointSize(); after != before {
 			t.Errorf("empty pipe checkpoint after splice at offset %d grew from %d to %d bytes", off, before, after)
 		}
+	}
+}
+
+type drainOnBlockContext struct {
+	context.Context
+	drain func()
+}
+
+func (c drainOnBlockContext) Block(ch <-chan struct{}) error {
+	c.drain()
+	return c.Context.Block(ch)
+}
+
+func TestSpliceAtEOFWaitsOnlyForBlockingPipe(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		statusFlags uint32
+		flags       int32
+		want        error
+	}{
+		{name: "blocking", want: io.EOF},
+		{name: "O_NONBLOCK", statusFlags: linux.O_NONBLOCK, want: linuxerr.ErrWouldBlock},
+		{name: "SPLICE_F_NONBLOCK", flags: linux.SPLICE_F_NONBLOCK, want: linuxerr.ErrWouldBlock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{})).vfsfd
+			bg := context.Background()
+			vd := fd.Mount().Filesystem().VirtualFilesystem().NewAnonVirtualDentry("pipe")
+			defer vd.DecRef(bg)
+			p := pipe.NewVFSPipe(false, pipe.MinimumPipeSize)
+			r, w, err := p.ReaderWriterPair(bg, vd.Mount(), vd.Dentry(), tc.statusFlags)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.DecRef(bg)
+			defer w.DecRef(bg)
+			if n, err := w.Write(bg, usermem.BytesIOSequence([]byte{0}), vfs.WriteOptions{}); n != 1 || err != nil {
+				t.Fatalf("writing one byte = (%d, %v), want (1, nil)", n, err)
+			}
+			drained := false
+			ctx := drainOnBlockContext{Context: bg, drain: func() {
+				n, err := r.Read(bg, usermem.BytesIOSequence(make([]byte, 1)), vfs.ReadOptions{})
+				drained = n == 1 && err == nil
+			}}
+			n, err := w.Impl().(*pipe.VFSPipeFD).SpliceFromNonPipe(ctx, fd, -1, 1, tc.flags)
+			if n != 0 || !errors.Is(err, tc.want) {
+				t.Errorf("SpliceFromNonPipe = (%d, %v), want (0, %v)", n, err, tc.want)
+			}
+			if wantDrained := tc.want == io.EOF; drained != wantDrained {
+				t.Errorf("SpliceFromNonPipe waited for a reader: %t, want %t", drained, wantDrained)
+			}
+		})
 	}
 }
 
