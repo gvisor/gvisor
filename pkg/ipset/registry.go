@@ -427,6 +427,8 @@ func (s *Set) flush() {
 		s.flushMembers()
 		return
 	}
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
 	s.mu.Lock()
 	s.generation++
 	s.store.flush()
