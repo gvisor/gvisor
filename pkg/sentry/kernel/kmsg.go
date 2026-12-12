@@ -233,13 +233,18 @@ func (l *KernelLog) WriteDevkmsg(limit *KmsgRateLimit, size int, copyPayload fun
 			text = rest[i+1:]
 		}
 	}
-	text = strings.TrimSuffix(text[:min(len(text), KernelLogRecordMax-1)], "\n")
+	text, newline := strings.CutSuffix(text[:min(len(text), KernelLogRecordMax-1)], "\n")
 	l.mu.Lock()
 	record := l.newRecordLocked(facility, level)
 	record.text = text
+	record.unterminated = !newline
+	first, next := l.firstSeq, l.nextSeq
 	l.appendLocked(record)
+	notify := first != l.firstSeq || next != l.nextSeq
 	l.mu.Unlock()
-	l.queue.Notify(waiter.ReadableEvents | waiter.EventErr | waiter.EventPri)
+	if notify {
+		l.queue.Notify(waiter.ReadableEvents | waiter.EventErr | waiter.EventPri)
+	}
 	return size, nil
 }
 

@@ -62,7 +62,8 @@ func TestKernelLogDescriptorEviction(t *testing.T) {
 
 func TestKernelLogEvictionResetsPartialStreamRead(t *testing.T) {
 	var log KernelLog
-	text := strings.Repeat("z", KernelLogRecordMax)
+	const blockSize = 1024
+	text := strings.Repeat("z", blockSize-8-2)
 	log.mu.Lock()
 	log.appendLocked(KernelLogRecord{priority: 6, text: text})
 	log.mu.Unlock()
@@ -76,13 +77,13 @@ func TestKernelLogEvictionResetsPartialStreamRead(t *testing.T) {
 	}
 
 	log.mu.Lock()
-	for range KernelLogBufLen / KernelLogRecordMax {
+	for range KernelLogBufLen/blockSize - 1 {
 		log.appendLocked(KernelLogRecord{priority: 14, text: text})
 	}
 	log.mu.Unlock()
 
 	if got, want := log.FirstSeq(), uint64(1); got != want {
-		t.Fatalf("oldest seq = %d, want %d after exceeding byte budget", got, want)
+		t.Fatalf("oldest seq = %d, want %d when a block ends exactly at the ring boundary", got, want)
 	}
 	data = data[:0]
 	if _, err := log.ReadSyslog(4, copyRecord); err != nil || string(data) != "<14>" {
@@ -182,12 +183,49 @@ func TestKmsgRateLimitIsPerOpenAndResetsAtWindowBoundary(t *testing.T) {
 	}
 }
 
-func TestKmsgRateLimitedWriteDoesNotTouchPayload(t *testing.T) {
+func newTestKernelLog(t *testing.T) *KernelLog {
+	t.Helper()
 	_, params := stateTestClocklessTimekeeper(t)
 	tk := NewTimekeeper()
 	tk.SetClocks(&mockClocks{}, params)
-	defer tk.Destroy()
-	log := KernelLog{clock: tk}
+	t.Cleanup(tk.Destroy)
+	return &KernelLog{clock: tk}
+}
+
+func TestKmsgClearPreservesPendingRecord(t *testing.T) {
+	log := newTestKernelLog(t)
+	var limit KmsgRateLimit
+	n, err := log.WriteDevkmsg(&limit, 1, func(buf []byte) error {
+		buf[0] = 'x'
+		return nil
+	})
+	if n != 1 || err != nil {
+		t.Fatalf("write = %d, %v; want 1, nil", n, err)
+	}
+	if log.SyslogReadable() || log.SyslogUnreadSize() != 0 {
+		t.Fatal("unterminated record made the syslog stream readable")
+	}
+	var data []byte
+	collect := func(record []byte) error {
+		data = append(data, record...)
+		return nil
+	}
+	if n, err := log.ReadSyslog(1024, collect); n != 0 || err != nil {
+		t.Fatalf("pending stream read = %d, %v; want 0, nil", n, err)
+	}
+	if n, err := log.ClearSyslogSnapshot(1024, collect); n != 0 || err != nil {
+		t.Fatalf("pending read-clear = %d, %v; want 0, nil", n, err)
+	}
+	log.Clear()
+	log.Printk(LogInfo, "next")
+	want := "<8>[    0.000000] x\n<6>[    0.000000] next\n"
+	if _, err := log.SyslogSnapshot(1024, collect); err != nil || string(data) != want {
+		t.Fatalf("snapshot after clear and reservation = %q, %v; want %q, nil", data, err, want)
+	}
+}
+
+func TestKmsgRateLimitedWriteDoesNotTouchPayload(t *testing.T) {
+	log := newTestKernelLog(t)
 	var limit KmsgRateLimit
 	faults := 0
 	fault := func([]byte) error {
@@ -199,7 +237,7 @@ func TestKmsgRateLimitedWriteDoesNotTouchPayload(t *testing.T) {
 	}
 	for range 9 {
 		if n, err := log.WriteDevkmsg(&limit, 1, func(buf []byte) error {
-			buf[0] = 'x'
+			buf[0] = '\n'
 			return nil
 		}); n != 1 || err != nil {
 			t.Fatalf("admitted write: got (%d, %v), want (1, nil)", n, err)
