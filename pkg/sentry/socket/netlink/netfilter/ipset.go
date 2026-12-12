@@ -138,6 +138,7 @@ const (
 	kindU32
 	kindU64
 	kindString
+	kindMemberName
 	kindNested
 	kindBinary
 )
@@ -148,6 +149,61 @@ type attrPolicy struct {
 	kind   attrKind
 	maxLen int
 }
+
+func attrMask(types ...uint16) uint32 {
+	var mask uint32
+	for _, typ := range types {
+		mask |= 1 << typ
+	}
+	return mask
+}
+
+var (
+	nameAttrs = attrMask(ipsetAttrProtocol, ipsetAttrSetname)
+	twoNames  = nameAttrs | attrMask(ipsetAttrSetname2)
+	dumpAttrs = nameAttrs | attrMask(ipsetAttrFlags)
+	adtAttrs  = nameAttrs | attrMask(ipsetAttrData, ipsetAttrADT, ipsetAttrLineno)
+	cmdAttrs  = [ipsetMsgMax]uint32{
+		ipsetCmdProtocol:   attrMask(ipsetAttrProtocol),
+		ipsetCmdCreate:     nameAttrs | attrMask(ipsetAttrTypename, ipsetAttrRevision, ipsetAttrFamily, ipsetAttrData),
+		ipsetCmdDestroy:    nameAttrs,
+		ipsetCmdFlush:      nameAttrs,
+		ipsetCmdRename:     twoNames,
+		ipsetCmdSwap:       twoNames,
+		ipsetCmdList:       dumpAttrs,
+		ipsetCmdSave:       nameAttrs,
+		ipsetCmdAdd:        adtAttrs,
+		ipsetCmdDel:        adtAttrs,
+		ipsetCmdTest:       adtAttrs,
+		ipsetCmdHeader:     nameAttrs,
+		ipsetCmdType:       attrMask(ipsetAttrProtocol, ipsetAttrTypename, ipsetAttrFamily),
+		ipsetCmdGetByName:  nameAttrs,
+		ipsetCmdGetByIndex: attrMask(ipsetAttrProtocol, ipsetAttrIndex),
+	}
+)
+
+var (
+	commonCreate = attrMask(ipsetAttrTimeout, ipsetAttrCadtFlags)
+	hashCreate   = commonCreate | attrMask(ipsetAttrHashsize, ipsetAttrMaxelem, ipsetAttrInitval, ipsetAttrBucketsize, ipsetAttrResize)
+	masks        = attrMask(ipsetAttrNetmask, ipsetAttrBitmask)
+	ports        = attrMask(ipsetAttrPort, ipsetAttrPortTo)
+	commonADT    = attrMask(ipsetAttrTimeout, ipsetAttrLineno, ipsetAttrBytes, ipsetAttrPackets, ipsetAttrComment, ipsetAttrSkbMark, ipsetAttrSkbPrio, ipsetAttrSkbQueue)
+	hashADT      = commonADT | attrMask(ipsetAttrIP, ipsetAttrIPTo, ipsetAttrCIDR)
+	portADT      = hashADT | ports | attrMask(ipsetAttrProto)
+	netFlags     = attrMask(ipsetAttrCadtFlags)
+	secondNet    = netFlags | attrMask(ipsetAttrIP2, ipsetAttrIP2To, ipsetAttrCIDR2)
+	dataAttrs    = map[string]struct{ create, adt uint32 }{
+		"hash:ip":          {hashCreate | masks, hashADT},
+		"hash:net":         {hashCreate, hashADT | netFlags},
+		"hash:ip,port":     {hashCreate | masks | attrMask(ipsetAttrProto), portADT},
+		"hash:net,port":    {hashCreate | attrMask(ipsetAttrProto), portADT | netFlags},
+		"hash:ip,port,ip":  {hashCreate, portADT | attrMask(ipsetAttrIP2)},
+		"hash:ip,port,net": {hashCreate, portADT | secondNet},
+		"hash:net,net":     {hashCreate | masks, hashADT | secondNet},
+		"bitmap:port":      {commonCreate | ports, commonADT | ports},
+		"list:set":         {commonCreate | attrMask(ipsetAttrSize), commonADT | netFlags | attrMask(ipsetAttrName, ipsetAttrNameRef)},
+	}
+)
 
 var cmdPolicy = map[uint16]attrPolicy{
 	ipsetAttrProtocol: {kind: kindU8},
@@ -166,8 +222,8 @@ var createPolicy = map[uint16]attrPolicy{
 	ipsetAttrPort:       {kind: kindU16},
 	ipsetAttrPortTo:     {kind: kindU16},
 	ipsetAttrTimeout:    {kind: kindU32},
+	ipsetAttrProto:      {kind: kindU8},
 	ipsetAttrCadtFlags:  {kind: kindU32},
-	ipsetAttrMarkmask:   {kind: kindU32},
 	ipsetAttrBitmask:    {kind: kindNested},
 	ipsetAttrInitval:    {kind: kindU32},
 	ipsetAttrHashsize:   {kind: kindU32},
@@ -188,14 +244,11 @@ var adtPolicy = map[uint16]attrPolicy{
 	ipsetAttrProto:     {kind: kindU8},
 	ipsetAttrCadtFlags: {kind: kindU32},
 	ipsetAttrLineno:    {kind: kindU32},
-	ipsetAttrMark:      {kind: kindU32},
-	ipsetAttrEther:     {kind: kindBinary},
-	ipsetAttrName:      {kind: kindString, maxLen: ipsetMaxNameLen},
-	ipsetAttrNameRef:   {kind: kindString, maxLen: ipsetMaxNameLen},
+	ipsetAttrName:      {kind: kindMemberName, maxLen: ipsetMaxNameLen},
+	ipsetAttrNameRef:   {kind: kindMemberName, maxLen: ipsetMaxNameLen},
 	ipsetAttrIP2:       {kind: kindNested},
 	ipsetAttrCIDR2:     {kind: kindU8},
 	ipsetAttrIP2To:     {kind: kindNested},
-	ipsetAttrIface:     {kind: kindString, maxLen: 15},
 	ipsetAttrBytes:     {kind: kindU64},
 	ipsetAttrPackets:   {kind: kindU64},
 	ipsetAttrComment:   {kind: kindString, maxLen: ipset.MaxCommentSize},
@@ -206,7 +259,7 @@ var adtPolicy = map[uint16]attrPolicy{
 
 var ipAddrPolicy = map[uint16]attrPolicy{
 	ipsetAttrIPAddrV4: {kind: kindU32},
-	ipsetAttrIPAddrV6: {kind: kindBinary},
+	ipsetAttrIPAddrV6: {kind: kindBinary, maxLen: 16},
 }
 
 // ipsetAttr is a parsed attribute.
@@ -235,20 +288,20 @@ func (a ipsetAttr) str() string {
 
 type ipsetAttrs map[uint16]ipsetAttr
 
-type trailingAttrPolicy uint8
+type ipsetValidation uint8
 
 const (
-	allowTrailingBytes trailingAttrPolicy = iota
-	rejectTrailingBytes
+	liberalAttrs ipsetValidation = iota
+	strictAttrs
 )
 
-// parseIPSetAttrs parses a list of attributes, and it validates the attributes
-// that policy names. An attribute of a type above maxType is skipped. base is
+// parseIPSetAttrs applies liberal validation to command attributes and strict
+// validation to nested policies and dump startup. base is
 // the position of b in the message. A short or oversized header ends the list,
 // as in nla_for_each_attr.
-// With rejectTrailingBytes, data after the last aligned attribute is invalid,
+// In strict mode, data after the last aligned attribute is invalid,
 // but the final attribute's alignment padding may be omitted.
-func parseIPSetAttrs(b []byte, base int, maxType uint16, policy map[uint16]attrPolicy, trailing trailingAttrPolicy) (ipsetAttrs, bool) {
+func parseIPSetAttrs(b []byte, base int, allowed uint32, policy map[uint16]attrPolicy, mode ipsetValidation) (ipsetAttrs, int) {
 	attrs := make(ipsetAttrs)
 	pos := 0
 	for len(b)-pos >= linux.NetlinkAttrHeaderSize {
@@ -259,41 +312,61 @@ func parseIPSetAttrs(b []byte, base int, maxType uint16, policy map[uint16]attrP
 		}
 		flags := typ & (nlaFNested | nlaFNetByteorder)
 		typ &^= nlaFNested | nlaFNetByteorder
-		value := b[pos+linux.NetlinkAttrHeaderSize : pos+l]
-		if typ <= maxType {
-			if p, ok := policy[typ]; ok && !validAttr(p, value) {
-				return nil, false
-			}
-			attrs[typ] = ipsetAttr{value: value, flags: flags, offset: base + pos + linux.NetlinkAttrHeaderSize}
-		}
+		start := pos + linux.NetlinkAttrHeaderSize
+		value := b[start : pos+l]
 		pos += (l + linux.NLA_ALIGNTO - 1) &^ (linux.NLA_ALIGNTO - 1)
+		if allowed&(1<<typ) == 0 {
+			if mode == strictAttrs {
+				return nil, errnoInval
+			}
+			continue
+		}
+		a := ipsetAttr{value: value, flags: flags, offset: base + start}
+		if errno := validateAttr(policy[typ], a, mode); errno != 0 {
+			return nil, errno
+		}
+		attrs[typ] = a
 	}
-	if trailing == rejectTrailingBytes && pos < len(b) {
-		return nil, false
+	if mode == strictAttrs && pos < len(b) {
+		return nil, errnoInval
 	}
-	return attrs, true
+	return attrs, 0
 }
 
-// validAttr applies the policy of one attribute to its value.
-func validAttr(p attrPolicy, v []byte) bool {
-	switch p.kind {
-	case kindU8:
-		return len(v) >= 1
-	case kindU16:
-		return len(v) >= 2
-	case kindU32:
-		return len(v) >= 4
-	case kindU64:
-		return len(v) >= 8
-	case kindString:
-		// A NUL byte must end the string within the length limit.
-		window := len(v)
-		if p.maxLen > 0 {
-			window = min(window, p.maxLen+1)
-		}
-		return window > 0 && bytes.IndexByte(v[:window], 0) >= 0
+// validateAttr reports the Linux errno for a policy violation.
+func validateAttr(p attrPolicy, a ipsetAttr, mode ipsetValidation) int {
+	if mode == strictAttrs && (p.kind == kindNested) != (a.flags&nlaFNested != 0) {
+		return errnoInval
 	}
-	return true
+	v := a.value
+	switch p.kind {
+	case kindU8, kindU16, kindU32, kindU64:
+		size := 1 << (p.kind - kindU8)
+		if mode == strictAttrs && len(v) != size {
+			return errnoInval
+		}
+		if len(v) < size {
+			return errnoRange
+		}
+	case kindBinary:
+		if len(v) != p.maxLen {
+			return errnoRange
+		}
+	case kindNested:
+		if len(v) != 0 && len(v) < linux.NetlinkAttrHeaderSize {
+			return errnoRange
+		}
+	case kindString, kindMemberName:
+		if p.kind == kindString && bytes.IndexByte(v[:min(len(v), p.maxLen+1)], 0) < 0 {
+			return errnoInval
+		}
+		if len(v) == 0 || len(v) > p.maxLen+1 || (len(v) == p.maxLen+1 && v[p.maxLen] != 0) {
+			return errnoRange
+		}
+	default:
+		return errnoInval
+	}
+	return 0
 }
 
 // attrBuilder builds the attributes of a reply.
@@ -375,9 +448,9 @@ func serveIPSet(reg *ipset.Registry, startDump func(netlink.Dumper) *syserr.Erro
 		return r.fail(errnoInval)
 	}
 	offset := len(msg.Buffer()) - len(view)
-	attrs, ok := parseIPSetAttrs(view, offset, ipsetAttrCmdMax, cmdPolicy, allowTrailingBytes)
-	if !ok {
-		return r.fail(errnoInval)
+	attrs, errno := parseIPSetAttrs(view, offset, cmdAttrs[cmd], cmdPolicy, liberalAttrs)
+	if errno != 0 {
+		return r.fail(errno)
 	}
 	r.attrs = attrs
 	var code int
@@ -429,6 +502,7 @@ const codeAnswered = -1 << 20
 // errno values of Linux for the errors that this file returns itself.
 const (
 	errnoInval        = 22
+	errnoRange        = 34
 	errnoNotSupported = 95
 	errnoNoEnt        = 2
 )
@@ -611,7 +685,7 @@ func (r *ipsetRequest) getByName() int {
 
 func (r *ipsetRequest) getByIndex() int {
 	idx, ok := r.attrs[ipsetAttrIndex]
-	if r.protocolFailed() || !ok || !idx.netOrder() {
+	if r.protocolFailed() || !ok {
 		return -ipset.ErrProtocol
 	}
 	name, found := r.reg.NameByIndex(ipset.ID(idx.be16()))
@@ -643,12 +717,16 @@ func (r *ipsetRequest) create() int {
 		Exist:    r.existFlag() != 0,
 	}
 	// A type must exist before the attributes of the request can be read.
-	if _, _, err := ipset.FindType(p.TypeName, p.Family); err != nil {
+	lo, hi, err := ipset.FindType(p.TypeName, p.Family)
+	if err != nil {
 		return codeOf(err)
 	}
+	if p.Revision < lo || p.Revision > hi {
+		return -ipset.ErrFindType
+	}
 	if dok {
-		attrs, ok := parseIPSetAttrs(data.value, data.offset, ipsetAttrCreateMax, createPolicy, rejectTrailingBytes)
-		if !ok {
+		attrs, errno := parseIPSetAttrs(data.value, data.offset, dataAttrs[p.TypeName].create, createPolicy, strictAttrs)
+		if errno != 0 {
 			return -ipset.ErrProtocol
 		}
 		if code := fillCreate(p, attrs); code != 0 {
@@ -659,15 +737,15 @@ func (r *ipsetRequest) create() int {
 }
 
 // fillCreate copies the attributes of the DATA part of a CREATE request into
-// the parameters. A number without the flag NLA_F_NET_BYTEORDER fails with the
-// protocol error, as in Linux.
+// the parameters. INITVAL is big-endian even when NLA_F_NET_BYTEORDER is
+// absent.
 func fillCreate(p *ipset.CreateParams, attrs ipsetAttrs) int {
 	u32 := func(typ uint16, given ipset.CreateGiven, dst *uint32) bool {
 		a, ok := attrs[typ]
 		if !ok {
 			return true
 		}
-		if !a.netOrder() {
+		if typ != ipsetAttrInitval && !a.netOrder() {
 			return false
 		}
 		*dst = a.be32()
@@ -720,8 +798,8 @@ func parseIPAddr(family uint8, a ipsetAttr) (ipset.Addr, int) {
 	if a.flags&nlaFNested == 0 {
 		return addr, -ipset.ErrProtocol
 	}
-	inner, ok := parseIPSetAttrs(a.value, a.offset, ipsetAttrIPAddrMax, ipAddrPolicy, rejectTrailingBytes)
-	if !ok {
+	inner, errno := parseIPSetAttrs(a.value, a.offset, attrMask(ipsetAttrIPAddrV4, ipsetAttrIPAddrV6), ipAddrPolicy, strictAttrs)
+	if errno != 0 {
 		return addr, -ipset.ErrProtocol
 	}
 	switch family {
@@ -733,7 +811,7 @@ func parseIPAddr(family uint8, a ipsetAttr) (ipset.Addr, int) {
 		copy(addr[:4], v.value)
 	case ipset.FamilyIPv6:
 		v, ok := inner[ipsetAttrIPAddrV6]
-		if !ok || !v.netOrder() || len(v.value) < 16 {
+		if !ok || !v.netOrder() {
 			return addr, -ipset.ErrProtocol
 		}
 		copy(addr[:], v.value)
@@ -743,24 +821,19 @@ func parseIPAddr(family uint8, a ipsetAttr) (ipset.Addr, int) {
 	return addr, 0
 }
 
-// parseElement reads the attributes of one element of a set of the family. It
-// returns the line number that the element carries, if any.
-func parseElement(family uint8, data ipsetAttr) (e ipset.Element, lineno []byte, code int) {
-	attrs, ok := parseIPSetAttrs(data.value, data.offset, ipsetAttrADTMax, adtPolicy, rejectTrailingBytes)
-	if !ok {
-		return e, nil, -ipset.ErrProtocol
-	}
+// parseElementAttrs checks the policy of the pinned set before the type
+// decodes its keys and extensions.
+func parseElementAttrs(op *ipset.UserOperation, data ipsetAttr) (ipsetAttrs, int) {
+	return parseIPSetAttrs(data.value, data.offset, dataAttrs[op.TypeName()].adt, adtPolicy, strictAttrs)
+}
+
+func decodeElement(family uint8, attrs ipsetAttrs) (e ipset.Element, code int) {
 	for typ, a := range attrs {
 		switch typ {
-		case ipsetAttrLineno:
-			lineno = a.value[:4]
 		case ipsetAttrIP, ipsetAttrIPTo, ipsetAttrIP2, ipsetAttrIP2To:
-			if family == ipset.FamilyUnspec {
-				return e, nil, -ipset.ErrProtocol
-			}
 			addr, code := parseIPAddr(family, a)
 			if code != 0 {
-				return e, lineno, code
+				return e, code
 			}
 			switch typ {
 			case ipsetAttrIP:
@@ -787,7 +860,7 @@ func parseElement(family uint8, data ipsetAttr) (e ipset.Element, lineno []byte,
 		case ipsetAttrPort, ipsetAttrPortTo, ipsetAttrTimeout, ipsetAttrCadtFlags, ipsetAttrSkbPrio, ipsetAttrSkbQueue,
 			ipsetAttrBytes, ipsetAttrPackets, ipsetAttrSkbMark:
 			if !a.netOrder() {
-				return e, lineno, -ipset.ErrProtocol
+				return e, -ipset.ErrProtocol
 			}
 			switch typ {
 			case ipsetAttrPort:
@@ -811,7 +884,7 @@ func parseElement(family uint8, data ipsetAttr) (e ipset.Element, lineno []byte,
 			}
 		}
 	}
-	return e, lineno, 0
+	return e, 0
 }
 
 // dataAttr returns the attribute DATA when it is nested.
@@ -844,7 +917,7 @@ func (r *ipsetRequest) adt(adt ipset.Adt) int {
 		l := int(binary.NativeEndian.Uint16(batch.value[pos:]))
 		typ := binary.NativeEndian.Uint16(batch.value[pos+2:])
 		if l < linux.NetlinkAttrHeaderSize || l > len(batch.value)-pos {
-			return -ipset.ErrProtocol
+			break
 		}
 		if typ&^(nlaFNested|nlaFNetByteorder) != ipsetAttrData || typ&nlaFNested == 0 {
 			return -ipset.ErrProtocol
@@ -865,7 +938,12 @@ func (r *ipsetRequest) adt(adt ipset.Adt) int {
 // applyOne runs ADD or DEL on one element. A failure in a batch answers with
 // the line number of the element, as call_ad of Linux does.
 func (r *ipsetRequest) applyOne(op *ipset.UserOperation, data ipsetAttr) int {
-	e, lineno, code := parseElement(op.Family(), data)
+	attrs, errno := parseElementAttrs(op, data)
+	if errno != 0 {
+		return -ipset.ErrProtocol
+	}
+	lineno := attrs[ipsetAttrLineno].value
+	e, code := decodeElement(op.Family(), attrs)
 	if code == 0 {
 		code = op.Apply(&e)
 	}
@@ -893,11 +971,15 @@ func (r *ipsetRequest) test() int {
 		return -errnoNoEnt
 	}
 	defer op.Close()
-	e, _, code := parseElement(op.Family(), data)
-	if code != 0 {
-		return code
+	attrs, errno := parseElementAttrs(op, data)
+	if errno != 0 {
+		return -ipset.ErrProtocol
 	}
-	if op.Apply(&e) > 0 {
+	if op.TypeName() == "hash:ip" && op.Family() == ipset.FamilyIPv4 {
+		delete(attrs, ipsetAttrIPTo)
+	}
+	e, code := decodeElement(op.Family(), attrs)
+	if code == 0 && op.Apply(&e) > 0 {
 		return 0
 	}
 	return -ipset.ErrExist
@@ -908,18 +990,9 @@ func (r *ipsetRequest) list() int {
 	if r.protocolMinFailed() {
 		return -ipset.ErrProtocol
 	}
-	name, one := r.setName()
-	var flags uint32
-	if a, ok := r.attrs[ipsetAttrFlags]; ok {
-		flags = a.be32()
-	}
-	d, err := r.reg.NewDump(name, one)
-	if err != nil {
-		return codeOf(err)
-	}
-	dump := &ipsetDump{dump: d, proto: r.attrs[ipsetAttrProtocol].u8(), flags: flags}
-	if err := r.startDump(dump); err != nil {
-		d.Close()
+	d := &ipsetDump{reg: r.reg, request: r.msg.Buffer()[linux.NetlinkMessageHeaderSize+linux.SizeOfNetfilterGenMsg:]}
+	if err := r.startDump(d); err != nil {
+		d.DumpDone()
 		return -int(err.ToLinux())
 	}
 	return 0
@@ -929,15 +1002,12 @@ func (r *ipsetRequest) list() int {
 // message: the header of a set with its first elements, or the next elements of
 // the set.
 type ipsetDump struct {
-	dump  *ipset.Dump
-	proto uint8
-	flags uint32
-
-	// info is the set in progress, and started tells that its header went
-	// out. The cursor stays on the first element that did not fit.
+	reg     *ipset.Registry
+	request []byte
+	dump    *ipset.Dump
+	proto   uint8
+	flags   uint32
 	info    ipset.SetInfo
-	active  bool
-	started bool
 	cursor  *ipset.Cursor
 }
 
@@ -945,9 +1015,27 @@ var _ netlink.Dumper = (*ipsetDump)(nil)
 
 // DumpChunk implements netlink.Dumper.DumpChunk.
 func (d *ipsetDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
+	if d.dump == nil {
+		// StartDump checks for a busy socket before Linux's strict dump-start parse.
+		attrs, errno := parseIPSetAttrs(d.request, 0, dumpAttrs, cmdPolicy, strictAttrs)
+		d.request = nil
+		if errno != 0 {
+			return false, syserr.ErrInvalidArgument
+		}
+		name, one := attrs[ipsetAttrSetname]
+		dump, err := d.reg.NewDump(name.str(), one)
+		if err != nil {
+			return false, syserr.ErrNoFileOrDir
+		}
+		d.dump = dump
+		d.proto = attrs[ipsetAttrProtocol].u8()
+		if flags, ok := attrs[ipsetAttrFlags]; ok {
+			d.flags = flags.be32()
+		}
+	}
 	var a attrBuilder
 	a.u8(ipsetAttrProtocol, d.proto)
-	if !d.active {
+	if d.cursor == nil {
 		info, head, ok, err := d.dump.Next()
 		if err != nil {
 			return false, syserr.ErrNoFileOrDir
@@ -955,11 +1043,9 @@ func (d *ipsetDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit 
 		if !ok {
 			return false, nil
 		}
-		d.info, d.active, d.started = info, true, false
-		d.cursor = d.dump.Cursor()
+		d.info = info
 		a.str(ipsetAttrSetname, info.Name)
 		if d.flags&ipset.FlagListSetname != 0 {
-			d.active = false
 			d.emit(chunk, &a)
 			return true, nil
 		}
@@ -970,12 +1056,11 @@ func (d *ipsetDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit 
 			a.net16(ipsetAttrIndex, uint16(info.Index))
 		}
 		putHead(&a, info.Family, &head)
-		d.started = true
 		if d.flags&ipset.FlagListHeader != 0 {
-			d.active = false
 			d.emit(chunk, &a)
 			return true, nil
 		}
+		d.cursor = d.dump.Cursor()
 	} else {
 		a.str(ipsetAttrSetname, d.info.Name)
 	}
@@ -984,7 +1069,7 @@ func (d *ipsetDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit 
 		for {
 			e, ok := d.cursor.Peek()
 			if !ok {
-				d.active = false
+				d.cursor = nil
 				return
 			}
 			var el attrBuilder
@@ -1005,13 +1090,20 @@ func (d *ipsetDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit 
 
 // emit writes the answer message of a dump.
 func (d *ipsetDump) emit(chunk *nlmsg.MessageSet, a *attrBuilder) {
+	if d.cursor == nil {
+		d.dump.Release()
+	}
 	m := chunk.AddMessage(linux.NetlinkMessageHeader{Type: uint16(linux.NFNL_SUBSYS_IPSET)<<8 | ipsetCmdList})
 	m.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET, Version: linux.NFNETLINK_V0})
 	m.Put(primitive.AsByteSlice(a.b))
 }
 
 // DumpDone implements netlink.Dumper.DumpDone.
-func (d *ipsetDump) DumpDone() { d.dump.Close() }
+func (d *ipsetDump) DumpDone() {
+	if d.dump != nil {
+		d.dump.Close()
+	}
+}
 
 // putHead adds the nested header of a set.
 func putHead(a *attrBuilder, family uint8, h *ipset.Head) {

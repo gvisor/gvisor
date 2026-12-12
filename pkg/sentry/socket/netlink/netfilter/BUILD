@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -29,5 +29,21 @@ go_library(
         "//pkg/syserr",
         "//pkg/tcpip/nftables",
         "//pkg/tcpip/stack",
+    ],
+)
+
+go_test(
+    name = "netfilter_test",
+    size = "small",
+    srcs = ["ipset_test.go"],
+    embed = [":netfilter"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/ipset",
+        "//pkg/marshal/primitive",
+        "//pkg/sentry/socket/netlink",
+        "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/syserr",
     ],
 )
