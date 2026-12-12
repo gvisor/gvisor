@@ -380,6 +380,44 @@ func TestSpliceAtEOFWakesOnPipeGrowth(t *testing.T) {
 	}
 }
 
+func TestSpliceWaiterSurvivesPartialDrain(t *testing.T) {
+	fd := &openTestFile(t, newInlineTailImage(uint8(hostarch.PageShift), []byte("c"))).vfsfd
+	r, w := newSplicePipe(t, fd, pipe.MinimumPipeSize)
+	bg := context.Background()
+	if n, err := w.Write(bg, usermem.BytesIOSequence([]byte("ab")), vfs.WriteOptions{}); n != 2 || err != nil {
+		t.Fatalf("Write = (%d, %v), want (2, nil)", n, err)
+	}
+	var wake <-chan struct{}
+	var got [1]byte
+	ctx := spliceWaitContext{Context: bg, block: func(ch <-chan struct{}) error {
+		if wake == nil {
+			wake = ch
+		}
+		if n, err := r.Read(bg, usermem.BytesIOSequence(got[:]), vfs.ReadOptions{}); n != 1 || err != nil {
+			t.Errorf("drain = (%d, %v), want (1, nil)", n, err)
+			return linuxerr.ErrInterrupted
+		}
+		select {
+		case <-wake:
+			return nil
+		default:
+			return linuxerr.ErrInterrupted
+		}
+	}}
+	writer := w.Impl().(*pipe.VFSPipeFD)
+	if n, err := writer.SpliceFromNonPipe(ctx, fd, -1, 1, 0); n != 1 || err != nil {
+		t.Fatalf("splice across partial drains = (%d, %v), want (1, nil)", n, err)
+	}
+	if n, err := r.Read(bg, usermem.BytesIOSequence(got[:]), vfs.ReadOptions{}); n != 1 || err != nil || got[0] != 'c' {
+		t.Fatalf("read after splice = (%d, %v, %q), want (1, nil, 'c')", n, err, got[0])
+	}
+	select {
+	case <-wake:
+		t.Error("completed splice still receiving writable notifications")
+	default:
+	}
+}
+
 func TestSpliceAtEOFWaitsOnlyForBlockingPipe(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

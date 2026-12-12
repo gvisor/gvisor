@@ -22,7 +22,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
-	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -408,16 +407,6 @@ func (p *Pipe) appendLocked(count int64, f func(safemem.BlockSeq) (uint64, error
 	done := int64(doneU64)
 	p.size += done
 	return done, err
-}
-
-// +checklocks:p.mu
-func (p *Pipe) waitWritableLocked(ctx context.Context) error {
-	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
-	p.queue.EventRegister(&e)
-	p.mu.Unlock()
-	defer p.mu.Lock()
-	defer p.queue.EventUnregister(&e)
-	return ctx.Block(ch)
 }
 
 // rebuildBufferViews reconnects the safemem views to the current buffer

@@ -322,27 +322,44 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 	return n, err
 }
 
-// SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
-func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64, flags int32) (int64, error) {
+// +checklocks:fd.pipe.mu
+func (fd *VFSPipeFD) waitWritableLocked(ctx context.Context, flags int32) error {
 	nonBlock := flags&linux.SPLICE_F_NONBLOCK != 0 || fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0
-	fd.pipe.mu.Lock()
+	var ch chan struct{}
 	for {
 		if !fd.pipe.HasReaders() {
-			fd.pipe.mu.Unlock()
-			sendSIGPIPE(ctx)
-			return 0, unix.EPIPE
+			return unix.EPIPE
 		}
 		if fd.pipe.freeSlotsLocked() > 0 {
-			break
+			return nil
 		}
 		if nonBlock {
-			fd.pipe.mu.Unlock()
-			return 0, linuxerr.ErrWouldBlock
+			return linuxerr.ErrWouldBlock
 		}
-		if err := fd.pipe.waitWritableLocked(ctx); err != nil {
-			fd.pipe.mu.Unlock()
-			return 0, err
+		if ch == nil {
+			var e waiter.Entry
+			e, ch = waiter.NewChannelEntry(waiter.WritableEvents)
+			fd.pipe.queue.EventRegister(&e)
+			defer fd.pipe.queue.EventUnregister(&e)
 		}
+		fd.pipe.mu.Unlock()
+		err := ctx.Block(ch)
+		fd.pipe.mu.Lock()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
+func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64, flags int32) (int64, error) {
+	fd.pipe.mu.Lock()
+	if err := fd.waitWritableLocked(ctx, flags); err != nil {
+		fd.pipe.mu.Unlock()
+		if err == unix.EPIPE {
+			sendSIGPIPE(ctx)
+		}
+		return 0, err
 	}
 
 	readOff := off
