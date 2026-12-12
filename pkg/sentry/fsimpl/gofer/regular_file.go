@@ -769,18 +769,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
 	if d.inode.mmapFD.RacyLoad() >= 0 && !d.inode.fs.opts.forcePageCache {
-		mr := optional
-		if d.inode.fs.opts.limitHostFDTranslation {
-			mr = maxFillRange(required, optional)
-		}
-		return []memmap.Translation{
-			{
-				Source: mr,
-				File:   &d.inode.mmapFile,
-				Offset: mr.Start,
-				Perms:  hostarch.AnyAccess,
-			},
-		}, nil
+		return d.inode.mmapFile.TranslateHostFD(required)
 	}
 
 	charge := pgalloc.MemoryCgroupChargeFromContext(ctx)

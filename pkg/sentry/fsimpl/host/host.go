@@ -1179,14 +1179,7 @@ func (i *inode) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, 
 
 // Translate implements memmap.Mappable.Translate.
 func (i *inode) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
-	return []memmap.Translation{
-		{
-			Source: optional,
-			File:   &i.mmapFile,
-			Offset: optional.Start,
-			Perms:  hostarch.AnyAccess,
-		},
-	}, nil
+	return i.mmapFile.TranslateHostFD(required)
 }
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.

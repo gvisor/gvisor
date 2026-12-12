@@ -16,6 +16,7 @@ package fsutil
 
 import (
 	"fmt"
+	"io"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -151,6 +152,30 @@ func (f *MmapCachedFile) MappableRelease() {
 	if len(f.refs) == 0 {
 		f.close()
 	}
+}
+
+func (f *MmapCachedFile) TranslateHostFD(required memmap.MappableRange) ([]memmap.Translation, error) {
+	var stat unix.Stat_t
+	if err := unix.Fstat(f.FD(), &stat); err != nil {
+		return nil, &memmap.BusError{Err: err}
+	}
+	var err error
+	if stat.Mode&unix.S_IFMT == unix.S_IFREG {
+		end, _ := hostarch.PageRoundUp(uint64(stat.Size))
+		if required.Start >= end {
+			return nil, &memmap.BusError{Err: io.EOF}
+		}
+		if required.End > end {
+			required.End = end
+			err = &memmap.BusError{Err: io.EOF}
+		}
+	}
+	return []memmap.Translation{{
+		Source: required,
+		File:   f,
+		Offset: required.Start,
+		Perms:  hostarch.AnyAccess,
+	}}, err
 }
 
 // IncRef implements memmap.File.IncRef.

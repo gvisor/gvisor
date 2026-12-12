@@ -513,6 +513,48 @@ func (ms *recordingMappingSpace) Invalidate(ar hostarch.AddrRange, opts memmap.I
 	ms.inv = append(ms.inv, ar)
 }
 
+func TestHostMappingChargesOnlyFaultedPages(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("host-mapping", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &dentry{inode: &inode{fs: &filesystem{}}}
+	d.inode.mmapFD.Store(int32(fd))
+	d.inode.mmapFile.SetFD(fd)
+	defer d.inode.mmapFile.MappableRelease()
+	page := uint64(hostarch.PageSize)
+	const owner = uint32(83)
+	ctx := context.WithValue(context.Background(), pgalloc.CtxMemoryCgroupID, owner)
+	optional := memmap.MappableRange{End: 256 << 20}
+	for _, size := range []uint64{page, optional.End} {
+		if err := unix.Ftruncate(fd, int64(size)); err != nil {
+			t.Fatal(err)
+		}
+		required := memmap.MappableRange{End: page}
+		ts, err := d.Translate(ctx, required, optional, hostarch.Read)
+		if err != nil || len(ts) != 1 {
+			t.Fatalf("Translate(%v, %v) = %v, %v", required, optional, ts, err)
+		}
+		tr := ts[0]
+		tr.File.IncRef(ctx, tr.FileRange())
+		stats, _ := usage.MemoryAccounting.CopyPerCg(owner)
+		tr.File.DecRef(tr.FileRange())
+		if stats.Mapped != page {
+			t.Errorf("file size %d: first fault charged %d, want %d", size, stats.Mapped, page)
+		}
+	}
+	if err := unix.Ftruncate(fd, int64(page)); err != nil {
+		t.Fatal(err)
+	}
+	ts, err := d.Translate(ctx, optional, optional, hostarch.Read)
+	if _, ok := err.(*memmap.BusError); !ok || len(ts) != 1 || ts[0].Source.End != page {
+		t.Fatalf("translation across EOF = %v, %v; want one page and a bus error", ts, err)
+	}
+}
+
 func TestGoferCacheReclaimabilityTracksMappedRanges(t *testing.T) {
 	fd, err := memutil.CreateMemFD("gofer-cache-test", 0)
 	if err != nil {

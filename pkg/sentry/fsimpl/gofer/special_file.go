@@ -496,18 +496,7 @@ func (fd *specialFileFD) CopyMapping(ctx context.Context, ms memmap.MappingSpace
 
 // Translate implements memmap.Mappable.Translate.
 func (fd *specialFileFD) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
-	mr := optional
-	if fd.filesystem().opts.limitHostFDTranslation {
-		mr = maxFillRange(required, optional)
-	}
-	return []memmap.Translation{
-		{
-			Source: mr,
-			File:   &fd.mmapFile,
-			Offset: mr.Start,
-			Perms:  hostarch.AnyAccess,
-		},
-	}, nil
+	return fd.mmapFile.TranslateHostFD(required)
 }
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
