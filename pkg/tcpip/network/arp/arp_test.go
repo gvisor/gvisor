@@ -421,6 +421,64 @@ func TestDirectRequest(t *testing.T) {
 	}
 }
 
+func TestCrossInterfaceRequest(t *testing.T) {
+	const otherNIC = 2
+	for _, tc := range []struct {
+		name       string
+		mode       int32
+		reverseNIC tcpip.NICID
+		wantReply  bool
+	}{
+		{"strict matching route", 1, nicID, true},
+		{"strict asymmetric route", 1, otherNIC, false},
+		{"loose asymmetric route", 2, otherNIC, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := makeTestContext(t, 2, 1)
+			defer c.cleanup()
+			if err := c.s.CreateNIC(otherNIC, channel.New(1, 1500, "")); err != nil {
+				t.Fatalf("CreateNIC: %v", err)
+			}
+			addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(unknownAddr)}
+			if err := c.s.AddProtocolAddress(otherNIC, addr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			c.s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: tc.reverseNIC}})
+			if err := c.s.SetNICName(nicID, "cni0"); err != nil {
+				t.Fatalf("SetNICName: %v", err)
+			}
+			if err := c.s.SetIPv4DeviceSetting("cni0", stack.IPv4RPFilter, tc.mode); err != nil {
+				t.Fatalf("SetIPv4DeviceSetting: %v", err)
+			}
+
+			req := make(header.ARP, header.ARPSize)
+			req.SetIPv4OverEthernet()
+			req.SetOp(header.ARPRequest)
+			copy(req.HardwareAddressSender(), remoteLinkAddr)
+			copy(req.ProtocolAddressSender(), remoteAddr.AsSlice())
+			copy(req.ProtocolAddressTarget(), unknownAddr.AsSlice())
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(req)})
+			pkt.PktType = tcpip.PacketBroadcast
+			c.linkEP.InjectInbound(arp.ProtocolNumber, pkt)
+			pkt.DecRef()
+
+			reply := c.linkEP.Read()
+			if reply != nil {
+				defer reply.DecRef()
+			}
+			if got := reply != nil; got != tc.wantReply {
+				t.Fatalf("ARP reply on cni0 = %t, want %t", got, tc.wantReply)
+			}
+			if reply != nil {
+				h := header.ARP(reply.NetworkHeader().Slice())
+				if !h.IsValid() || h.Op() != header.ARPReply || netip.AddrFrom4([4]byte(h.ProtocolAddressSender())) != unknownAddr {
+					t.Fatalf("invalid ARP reply for %s: %x", unknownAddr, h)
+				}
+			}
+		})
+	}
+}
+
 func TestReplyPacketType(t *testing.T) {
 	for _, testCase := range []struct {
 		name             string
