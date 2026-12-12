@@ -20,6 +20,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/goid"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -271,6 +272,7 @@ func (m *ptraceOutputMapping) WaitForBackingIO(ctx context.Context) (context.Con
 }
 
 func TestPtraceCopyOutReleasesTaskSet(t *testing.T) {
+	cpuid.Initialize()
 	ctx := contexttest.Context(t)
 	p := platform.FromContext(ctx)
 	mf := pgalloc.MemoryFileFromContext(ctx)
@@ -283,13 +285,13 @@ func TestPtraceCopyOutReleasesTaskSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts := newTaskSet(NewRootPIDNamespace(nil))
-	k := &Kernel{tasks: ts, mf: mf}
+	k := &Kernel{tasks: ts, mf: mf, featureSet: cpuid.HostFeatureSet()}
 	k.runningTasks.Store(2)
 	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root}, signalHandlers: NewSignalHandlers()}
 	tracer := newSignalTestTask(k, tg)
 	tracer.goid.Store(goid.Get())
 	tracer.setGostate(TaskGoroutineRunningSys)
-	tracer.p = p.NewContext(ctx)
+	tracer.p = p.NewContext(tracer.AsyncContext())
 	defer tracer.p.Release()
 	tracer.image.MemoryManager = mem
 	target := newSignalTestTask(k, tg)
