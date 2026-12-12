@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	stack "gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // Namespace represents a network namespace. See network_namespaces(7).
@@ -30,7 +31,8 @@ type Namespace struct {
 	inode *nsfs.Inode
 
 	// stack is the network stack implementation of this network namespace.
-	stack Stack
+	stack  Stack
+	policy *stack.NamespacePolicy `state:"wait"`
 
 	// creator allows kernel to create new network stack for network namespaces.
 	// If nil, no networking will function if network is namespaced.
@@ -172,9 +174,24 @@ func (n *Namespace) init(restore bool) {
 	}
 }
 
+func (n *Namespace) beforeSave() {
+	if !n.isRoot {
+		if s, ok := n.stack.(interface{ SaveNamespacePolicy() *stack.NamespacePolicy }); ok {
+			n.policy = s.SaveNamespacePolicy()
+		}
+	}
+}
+
 // afterLoad is invoked by stateify.
 func (n *Namespace) afterLoad(goContext.Context) {
 	n.init(true /* restore */)
+	if n.policy == nil {
+		return
+	}
+	if s, ok := n.stack.(interface{ RestoreNamespacePolicy(*stack.NamespacePolicy) }); ok {
+		s.RestoreNamespacePolicy(n.policy)
+	}
+	n.policy = nil
 }
 
 // AbstractSockets returns AbstractSocketNamespace.

@@ -726,6 +726,64 @@ TEST(ProcSysNetIpv6KeepAddrOnDown, CanReadAndWrite) {
   EXPECT_EQ(buf, to_write);
 }
 
+TEST(ProcSysNetNeighbor, CollectionThresholdsAreIndependent) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          IsRunningWithHostinet());
+  const FileDescriptor parent =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore([&] {
+    EXPECT_THAT(setns(parent.get(), CLONE_NEWNET), SyscallSucceeds());
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  constexpr char kV4[] = "/proc/sys/net/ipv4/neigh/default/gc_thresh";
+  constexpr char kV6[] = "/proc/sys/net/ipv6/neigh/default/gc_thresh";
+  // Linux can restrict the default table settings to the initial namespace.
+  SKIP_IF(!IsRunningOnGvisor() &&
+          access(absl::StrCat(kV4, 1).c_str(), F_OK) != 0 && errno == ENOENT);
+  for (int i = 1; i <= 3; ++i) {
+    const std::string v4 = absl::StrCat(kV4, i);
+    const std::string v6 = absl::StrCat(kV6, i);
+    ASSERT_NO_ERRNO(SetContents(v4, absl::StrCat(i * 100, "\n")));
+    ASSERT_NO_ERRNO(SetContents(v6, absl::StrCat(i * 101, "\n")));
+  }
+  for (int i = 1; i <= 3; ++i) {
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(absl::StrCat(kV4, i))),
+              absl::StrCat(i * 100, "\n"));
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(absl::StrCat(kV6, i))),
+              absl::StrCat(i * 101, "\n"));
+  }
+}
+
+TEST(ProcSysNetIpv4DevicePolicy, SettingsBelongToNetworkNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          IsRunningWithHostinet());
+  const FileDescriptor parent =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore([&] {
+    EXPECT_THAT(setns(parent.get(), CLONE_NEWNET), SyscallSucceeds());
+  });
+  constexpr char kFilter[] = "/proc/sys/net/ipv4/conf/lo/rp_filter";
+  const auto before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  ASSERT_NO_ERRNO(SetContents(kFilter, "2\n"));
+  ASSERT_NO_ERRNO(SetContents("/proc/sys/net/ipv4/conf/default/rp_filter", "1\n"));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter)), "2\n");
+  for (const char* path : {"/proc/sys/net/ipv4/conf/all/src_valid_mark",
+                           "/proc/sys/net/ipv4/conf/lo/proxy_arp"}) {
+    ASSERT_NO_ERRNO(SetContents(path, "1\n"));
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(path)), "1\n");
+  }
+  const auto child = ASSERT_NO_ERRNO_AND_VALUE(Open(kFilter, O_RDONLY));
+  ASSERT_THAT(setns(parent.get(), CLONE_NEWNET), SyscallSucceeds());
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter)), before);
+  char value[2];
+  ASSERT_THAT(pread(child.get(), value, sizeof(value), 0),
+              SyscallSucceedsWithValue(sizeof(value)));
+  EXPECT_EQ(std::string(value, sizeof(value)), "2\n");
+}
+
 TEST(ProcSysNetIpv4IpForward, DefaultValueEqZero) {
   // Test is only valid in sandbox. Not hermetic in native tests
   // running on a arbitrary machine.
@@ -760,6 +818,40 @@ TEST(ProcSysNetIpv4IpForward, CanReadAndWrite) {
   EXPECT_THAT(PreadFd(fd.get(), &buf, sizeof(buf), 0),
               SyscallSucceedsWithValue(sizeof(buf)));
   EXPECT_EQ(buf, to_write);
+}
+
+TEST(ProcSysNetUnprivilegedPortStart, EnforcesPortBoundaryOnBothFamilies) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          IsRunningWithHostinet());
+  const FileDescriptor netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  const Cleanup restore([&] {
+    EXPECT_THAT(setns(netns.get(), CLONE_NEWNET), SyscallSucceeds());
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  const char kThreshold[] = "/proc/sys/net/ipv4/ip_unprivileged_port_start";
+  ASSERT_NO_ERRNO(SetContents(kThreshold, "1024\n"));
+  AutoCapability no_bind_service(CAP_NET_BIND_SERVICE, false);
+  const FileDescriptor tcp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  const FileDescriptor udp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  sockaddr_in addr4 = {};
+  addr4.sin_family = AF_INET;
+  addr4.sin_port = htons(1023);
+  sockaddr_in6 addr6 = {};
+  addr6.sin6_family = AF_INET6;
+  addr6.sin6_port = htons(1023);
+  EXPECT_THAT(bind(tcp.get(), reinterpret_cast<const sockaddr*>(&addr4),
+                   sizeof(addr4)), SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(bind(udp.get(), reinterpret_cast<const sockaddr*>(&addr6),
+                   sizeof(addr6)), SyscallFailsWithErrno(EACCES));
+  ASSERT_NO_ERRNO(SetContents(kThreshold, "1023\n"));
+  EXPECT_THAT(bind(tcp.get(), reinterpret_cast<const sockaddr*>(&addr4),
+                   sizeof(addr4)), SyscallSucceeds());
+  EXPECT_THAT(bind(udp.get(), reinterpret_cast<const sockaddr*>(&addr6),
+                   sizeof(addr6)), SyscallSucceeds());
 }
 
 TEST(ProcSysNetPortRange, CanReadAndWrite) {

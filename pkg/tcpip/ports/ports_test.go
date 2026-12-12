@@ -419,6 +419,34 @@ func TestReservePortWithoutPortSkipsReusablePorts(t *testing.T) {
 	}
 }
 
+func TestUnprivilegedPortBoundary(t *testing.T) {
+	pm := NewPortManager()
+	if err := pm.SetPortRange(2048, 4095); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.SetUnprivilegedPortStart(2048); err != nil {
+		t.Fatalf("setting the boundary to the first ephemeral port: %s", err)
+	}
+	if err := pm.SetUnprivilegedPortStart(2049); err == nil {
+		t.Error("raised the boundary into the ephemeral range")
+	}
+	if err := pm.SetPortRange(2047, 4096); err == nil {
+		t.Error("extended the ephemeral range into privileged ports")
+	}
+	if low, high := pm.PortRange(); low != 2048 || high != 4095 || pm.UnprivilegedPortStart() != 2048 {
+		t.Errorf("after rejected writes: range = [%d, %d], boundary = %d, want [2048, 4095] and 2048", low, high, pm.UnprivilegedPortStart())
+	}
+	if err := pm.SetUnprivilegedPortStart(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.SetPortRange(1, 1023); err != nil {
+		t.Fatalf("reserving low ports after removing the privilege requirement: %s", err)
+	}
+	if err := pm.SetPortRange(0, 1023); err == nil {
+		t.Error("included the automatic port selector in the ephemeral range")
+	}
+}
+
 func TestPickEphemeralPort(t *testing.T) {
 	const (
 		firstEphemeral    = 32000

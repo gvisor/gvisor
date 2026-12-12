@@ -39,6 +39,7 @@
 #include <linux/if_link.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/sockios.h>
 #include <linux/veth.h>
 
 #include <algorithm>
@@ -2942,13 +2943,8 @@ TEST(NetlinkRouteTest, NewRouteUnsupportedType) {
   ipv4_req.dst_nla.nla_type = RTA_DST;
   ASSERT_EQ(inet_pton(AF_INET, "198.51.100.0", &ipv4_req.dst), 1);
 
-  if (IsRunningOnGvisor()) {
-    EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &ipv4_req, sizeof(ipv4_req)),
-                PosixErrorIs(EOPNOTSUPP, _));
-  } else {
-    EXPECT_NO_ERRNO(
-        NetlinkRequestAckOrError(fd, kSeq, &ipv4_req, sizeof(ipv4_req)));
-  }
+  EXPECT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, kSeq, &ipv4_req, sizeof(ipv4_req)));
 
   struct Ipv6Request {
     struct nlmsghdr hdr;
@@ -2985,7 +2981,8 @@ TEST(NetlinkRouteTest, NewRouteUnsupportedType) {
     ipv6_req.oif_nla.nla_type = RTA_OIF;
     ipv6_req.oif = loopback_link.index;
 
-    if (IsRunningOnGvisor()) {
+    if (IsRunningOnGvisor() && type != RTN_BLACKHOLE &&
+        type != RTN_UNREACHABLE && type != RTN_PROHIBIT && type != RTN_THROW) {
       EXPECT_THAT(
           NetlinkRequestAckOrError(fd, seq, &ipv6_req, sizeof(ipv6_req)),
           PosixErrorIs(EOPNOTSUPP, _))
@@ -2996,6 +2993,72 @@ TEST(NetlinkRouteTest, NewRouteUnsupportedType) {
           << "rtm_type " << static_cast<int>(type);
     }
     seq++;
+  }
+}
+
+// Reject routes installed with no nexthop make connect() to their
+// destination fail with an errno corresponding to the route type.
+TEST(NetlinkRouteTest, RejectRoutesReturnTypedConnectErrors) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  struct request {
+    struct nlmsghdr hdr;
+    struct rtmsg rtm;
+    struct nlattr dst_nla;
+    struct in_addr dst;
+  };
+
+  struct TestCase {
+    uint8_t rtm_type;
+    int expected_errno;
+    uint32_t seq_offset;
+  };
+  const TestCase test_cases[] = {
+      {RTN_BLACKHOLE, EINVAL, 0},
+      {RTN_PROHIBIT, EACCES, 1},
+      {RTN_UNREACHABLE, EHOSTUNREACH, 2},
+  };
+
+  for (const TestCase& tc : test_cases) {
+    struct request req = {};
+    const uint32_t seq = kSeq + tc.seq_offset;
+    req.hdr.nlmsg_len = sizeof(req);
+    req.hdr.nlmsg_type = RTM_NEWROUTE;
+    req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+    req.hdr.nlmsg_seq = seq;
+    req.rtm.rtm_family = AF_INET;
+    req.rtm.rtm_dst_len = 32;
+    req.rtm.rtm_table = RT_TABLE_MAIN;
+    req.rtm.rtm_protocol = RTPROT_BOOT;
+    req.rtm.rtm_scope = RT_SCOPE_UNIVERSE;
+    req.rtm.rtm_type = tc.rtm_type;
+    req.dst_nla.nla_len = sizeof(req.dst_nla) + sizeof(req.dst);
+    req.dst_nla.nla_type = RTA_DST;
+    req.dst.s_addr = htonl(0xc0000200 + tc.seq_offset);
+    ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, seq, &req, sizeof(req)));
+
+    FileDescriptor sock =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(9);
+    addr.sin_addr = req.dst;
+    EXPECT_THAT(connect(sock.get(), AsSockAddr(&addr), sizeof(addr)),
+                SyscallFailsWithErrno(tc.expected_errno))
+        << "rtm_type " << static_cast<int>(tc.rtm_type);
   }
 }
 
@@ -3187,8 +3250,7 @@ TEST(NetlinkRouteTest, DeleteIpv6RouteIgnoresType) {
 
 // GetRuleDump tests a RTM_GETRULE + NLM_F_DUMP request.
 TEST(NetlinkRouteTest, GetRuleDump) {
-  // Gvisor does not support `RTM_GETRULE`
-  SKIP_IF(IsRunningOnGvisor());
+  SKIP_IF(IsRunningWithHostinet());
 
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
@@ -3242,8 +3304,7 @@ TEST(NetlinkRouteTest, GetRuleDump) {
 }
 
 TEST_P(NetlinkRouteIpInvariantTest, AddAndRemoveRule) {
-  // Gvisor does not support `RTM_NEWRULE` or `RTM_DELRULE`.
-  SKIP_IF(IsRunningOnGvisor());
+  SKIP_IF(IsRunningWithHostinet());
   // CAP_NET_ADMIN is required to modify the rule table.
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
 
@@ -3273,7 +3334,7 @@ TEST_P(NetlinkRouteIpInvariantTest, AddAndRemoveRule) {
 
   // Unique values for table and priority fields to ensure the new rule does not
   // collide with any of the default rules installed by Linux.
-  const int kTable = 99;
+  const int kTable = 100099;
   const int kPriority = 12345;
 
   Link loopback_link = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
@@ -5724,6 +5785,43 @@ PosixErrorOr<std::pair<int, int>> UpVethPair() {
   RETURN_IF_ERRNO(LinkChangeFlags(veth1, IFF_UP, IFF_UP));
   RETURN_IF_ERRNO(LinkChangeFlags(veth2, IFF_UP, IFF_UP));
   return std::make_pair(veth1, veth2);
+}
+
+TEST(NetlinkRouteTest, RouteFromAddressOnAnotherInterface) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  const auto [owner, egress] = ASSERT_NO_ERRNO_AND_VALUE(UpVethPair());
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  sockaddr_in local = {};
+  local.sin_family = AF_INET;
+  ASSERT_EQ(inet_pton(AF_INET, "192.0.2.1", &local.sin_addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, owner, AF_INET, 32, &local.sin_addr,
+                                   sizeof(local.sin_addr)));
+  sockaddr_in remote = {};
+  remote.sin_family = AF_INET;
+  remote.sin_port = htons(9);
+  ASSERT_EQ(inet_pton(AF_INET, "198.51.100.2", &remote.sin_addr), 1);
+  ASSERT_NO_ERRNO(AddUnicastRoute(egress, AF_INET, 32, &remote.sin_addr,
+                                  sizeof(remote.sin_addr)));
+
+  FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_THAT(bind(sock.get(), AsSockAddr(&local), sizeof(local)),
+              SyscallSucceeds());
+  ASSERT_THAT(connect(sock.get(), AsSockAddr(&remote), sizeof(remote)),
+              SyscallSucceeds());
+  sockaddr_in bound = {};
+  socklen_t len = sizeof(bound);
+  ASSERT_THAT(getsockname(sock.get(), AsSockAddr(&bound), &len),
+              SyscallSucceeds());
+  EXPECT_EQ(bound.sin_addr.s_addr, local.sin_addr.s_addr);
 }
 
 // A new route to a destination that already has a route through another
