@@ -300,6 +300,9 @@ func (mm *MemoryManager) imZeroOut(ctx context.Context, ar hostarch.AddrRange, o
 
 // CopyOutFrom implements usermem.IO.CopyOutFrom.
 //
+// ars is bounded by the readable byte count when the source reports one, so
+// only pages the read can reach are charged.
+//
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) CopyOutFrom(ctx context.Context, ars hostarch.AddrRangeSeq, src safemem.Reader, opts usermem.IOOpts) (int64, error) {
@@ -324,6 +327,10 @@ func (mm *MemoryManager) CopyOutFrom(ctx context.Context, ars hostarch.AddrRange
 		ars = limitToUnreadBytes(ars, r.Reader)
 	case *safemem.FromIOReader:
 		ars = limitToUnreadBytes(ars, r.Reader)
+	case queuedReader:
+		if q := r.QueuedBytes(); q > 0 {
+			ars = ars.TakeFirst64(q)
+		}
 	}
 	if ars.NumBytes() == 0 {
 		return 0, io.EOF
@@ -334,6 +341,10 @@ func (mm *MemoryManager) CopyOutFrom(ctx context.Context, ars hostarch.AddrRange
 	}
 	return n, endErr
 }
+
+// queuedReader is implemented by sources that can report how many bytes
+// ReadToBlocks can deliver without blocking. A non-positive result means none.
+type queuedReader interface{ QueuedBytes() int64 }
 
 func limitToUnreadBytes(ars hostarch.AddrRangeSeq, r io.Reader) hostarch.AddrRangeSeq {
 	switch r := r.(type) {

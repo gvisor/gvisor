@@ -41,6 +41,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -309,6 +310,16 @@ func (s *Socket) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 // PRead implements vfs.FileDescriptionImpl.
 func (s *Socket) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	return 0, linuxerr.ESPIPE
+}
+
+// QueuedBytes returns the bytes that ReadToBlocks can deliver without blocking.
+// It returns -1 if the transport does not report a queue size.
+func (r *EndpointReader) QueuedBytes() int64 {
+	n, err := r.Endpoint.GetSockOptInt(tcpip.ReceiveQueueSizeOption)
+	if err != nil {
+		return -1
+	}
+	return int64(n)
 }
 
 // Read implements vfs.FileDescriptionImpl.
