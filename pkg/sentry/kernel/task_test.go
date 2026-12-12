@@ -126,6 +126,54 @@ func TestMatchesPathsDefaultRoot(t *testing.T) {
 }
 
 func TestUnshareIPCQueueInitFailurePreservesSegment(t *testing.T) {
+	testFailedUnsharePreservesSegment(t, func(task *Task) {
+		for {
+			if _, err := task.k.VFS().GetAnonBlockDevMinor(); err != nil {
+				if !linuxerr.Equals(linuxerr.EMFILE, err) {
+					t.Fatalf("GetAnonBlockDevMinor: %v", err)
+				}
+				break
+			}
+		}
+		if err := task.Unshare(linux.CLONE_NEWIPC); !linuxerr.Equals(linuxerr.EMFILE, err) {
+			t.Errorf("Unshare(CLONE_NEWIPC) = %v, want EMFILE", err)
+		}
+	})
+}
+
+func TestUnsharePIDLevelLimitPreservesSegment(t *testing.T) {
+	testFailedUnsharePreservesSegment(t, func(task *Task) {
+		userns := task.Credentials().UserNamespace
+		ns := newTaskSet(NewRootPIDNamespace(userns)).Root
+		for range 32 {
+			ns = newPIDNamespace(ns.owner, ns, userns)
+		}
+		task.tg = &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ns}}
+		if err := task.Unshare(linux.CLONE_NEWPID | linux.CLONE_NEWIPC); !linuxerr.Equals(linuxerr.ENOSPC, err) {
+			t.Errorf("Unshare(CLONE_NEWPID|CLONE_NEWIPC) = %v, want ENOSPC", err)
+		}
+	})
+}
+
+func TestUnsharePIDOwnerMismatchPreservesSegment(t *testing.T) {
+	testFailedUnsharePreservesSegment(t, func(task *Task) {
+		creds := task.Credentials()
+		owner, err := creds.NewChildUserNamespace()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer owner.Destroy(task)
+		root := newTaskSet(NewRootPIDNamespace(creds.UserNamespace)).Root
+		ns := newPIDNamespace(root.owner, root, owner)
+		task.tg = &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ns}}
+		if err := task.Unshare(linux.CLONE_NEWPID | linux.CLONE_NEWIPC); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("Unshare(CLONE_NEWPID|CLONE_NEWIPC) = %v, want EINVAL", err)
+		}
+	})
+}
+
+func testFailedUnsharePreservesSegment(t *testing.T, unshare func(*Task)) {
+	t.Helper()
 	ctx := contexttest.RootContext(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	defer mf.Destroy()
@@ -174,16 +222,10 @@ func TestUnshareIPCQueueInitFailurePreservesSegment(t *testing.T) {
 	id := seg.ID()
 	seg.DecRef(ctx)
 
-	for {
-		if _, err := k.VFS().GetAnonBlockDevMinor(); err != nil {
-			if !linuxerr.Equals(linuxerr.EMFILE, err) {
-				t.Fatalf("GetAnonBlockDevMinor: %v", err)
-			}
-			break
-		}
-	}
-	if err := task.Unshare(linux.CLONE_NEWIPC); !linuxerr.Equals(linuxerr.EMFILE, err) {
-		t.Errorf("Unshare(CLONE_NEWIPC) = %v, want EMFILE", err)
+	unshare(task)
+	if task.childPIDNamespace != nil {
+		task.childPIDNamespace.DecRef(ctx)
+		t.Error("failed unshare changed the PID namespace for children")
 	}
 	if task.IPCNamespace() != ns {
 		t.Error("failed unshare changed the IPC namespace")
