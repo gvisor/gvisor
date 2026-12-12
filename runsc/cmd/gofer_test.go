@@ -23,6 +23,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
+	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/gofer/fs/filter"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -632,5 +633,34 @@ func TestConnectionConfigs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestApplyFlagOverrides(t *testing.T) {
+	fs := flag.NewFlagSet("gofer", flag.ContinueOnError)
+	var fd int
+	var name string
+	fs.IntVar(&fd, "ext-fd", -1, "")
+	fs.StringVar(&name, "ext-name", "", "")
+
+	overrides := map[string]string{
+		"ext-fd":   "9",
+		"ext-name": "mock",
+	}
+	if err := applyFlagOverrides(fs, overrides); err != nil {
+		t.Fatalf("applyFlagOverrides(fs, %v) error = %v, want nil", overrides, err)
+	}
+	if fd != 9 || name != "mock" {
+		t.Errorf("applyFlagOverrides(fs, %v) set (fd=%d, name=%q), want (fd=9, name=%q)", overrides, fd, name, "mock")
+	}
+
+	unknown := map[string]string{"unknown-flag": "1"}
+	if err := applyFlagOverrides(fs, unknown); err == nil {
+		t.Errorf("applyFlagOverrides(fs, %v) = nil, want non-nil error", unknown)
+	}
+
+	badVal := map[string]string{"ext-fd": "not-an-int"}
+	if err := applyFlagOverrides(fs, badVal); err == nil {
+		t.Errorf("applyFlagOverrides(fs, %v) = nil, want non-nil error", badVal)
 	}
 }

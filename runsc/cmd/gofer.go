@@ -18,10 +18,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"syscall"
 
 	"github.com/google/subcommands"
@@ -201,6 +203,23 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		mountOpener = makeRPCMountOpener(goferToHostRPC)
 	}
 
+	prepareCtx := extension.GoferPrepareContext{
+		Spec:        spec,
+		ContainerID: containerID,
+		BundleDir:   g.bundleDir,
+	}
+	extensionPrepare := extension.GoferPrepareResult{
+		FlagOverrides: make(map[string]string),
+	}
+	if g.setUpRoot {
+		beforeRootFS, err := extension.PrepareBeforeRootFS(prepareCtx)
+		if err != nil {
+			util.Fatalf("preparing gofer extensions before rootfs: %v", err)
+		}
+		maps.Copy(extensionPrepare.FlagOverrides, beforeRootFS.FlagOverrides)
+		extensionPrepare.PassFDs = append(extensionPrepare.PassFDs, beforeRootFS.PassFDs...)
+	}
+
 	var umounter *os.File
 	spawnUnmounter := g.setUpRoot && willReexec && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot
 	if g.setUpRoot {
@@ -222,13 +241,13 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		umounter.Close()
 		defer cleanupUnmounter()
 	}
-	extensionPrepare, err := extension.PrepareGofer(extension.GoferPrepareContext{
-		Spec:        spec,
-		ContainerID: containerID,
-		BundleDir:   g.bundleDir,
-	})
-	if err != nil {
-		util.Fatalf("preparing gofer extensions: %v", err)
+	if g.setUpRoot {
+		afterRootFS, err := extension.PrepareGofer(prepareCtx)
+		if err != nil {
+			util.Fatalf("preparing gofer extensions: %v", err)
+		}
+		maps.Copy(extensionPrepare.FlagOverrides, afterRootFS.FlagOverrides)
+		extensionPrepare.PassFDs = append(extensionPrepare.PassFDs, afterRootFS.PassFDs...)
 	}
 	capsToApply := goferCaps
 	if conf.GetHostUDS().AllowOpen() {
@@ -240,18 +259,24 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		} else {
 			log.Infof("PERF: Re-execing. FYI, this step isn't necessary when running with root. gVisor will start up faster (and is just as secure) when started as root, as it has to do fewer hoops to get to its as-sandboxed-as-possible state.")
 		}
+		for _, fd := range extensionPrepare.PassFDs {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
+				util.Fatalf("clearing FD_CLOEXEC on extension FD %d: %v", fd, err)
+			}
+		}
 		overrides := g.syncFDs.flags()
 		overrides["apply-caps"] = "false"
 		overrides["setup-root"] = "false"
 		overrides["rpc-fd"] = "-1" // Skip the `goferToHostRPCFD >= 0` branch on re-exec.
-		for key, value := range extensionPrepare.FlagOverrides {
-			overrides[key] = value
-		}
+		maps.Copy(overrides, extensionPrepare.FlagOverrides)
 		args := sandboxsetup.PrepareArgs(g.Name(), f, overrides)
 		util.Fatalf("setCapsAndCallSelf(%v, %v): %v", args, capsToApply, sandboxsetup.SetCapsAndCallSelf(args, capsToApply))
 		// Prevent the specFile finalizer from closing specFD before re-exec.
 		runtime.KeepAlive(specFile)
 		panic("unreachable")
+	}
+	if err := applyFlagOverrides(f, extensionPrepare.FlagOverrides); err != nil {
+		util.Fatalf("applying gofer extension flag overrides: %v", err)
 	}
 	// No re-exec from here on out. Close specFile so the spec memfd is not
 	// held open inside the chroot for the lifetime of the container.
@@ -747,6 +772,16 @@ func (g *goferSyncFDs) syncChroot(gpuHook bool) error {
 	}
 	if _, err := io.ReadFull(f, msg[:]); err != nil {
 		return fmt.Errorf("waiting for runsc to finish filesystem setup: %w", err)
+	}
+	return nil
+}
+
+func applyFlagOverrides(f *flag.FlagSet, overrides map[string]string) error {
+	for _, key := range slices.Sorted(maps.Keys(overrides)) {
+		value := overrides[key]
+		if err := f.Set(key, value); err != nil {
+			return fmt.Errorf("setting flag %q=%q: %w", key, value, err)
+		}
 	}
 	return nil
 }
