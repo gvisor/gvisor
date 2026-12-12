@@ -330,7 +330,7 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 		sendSIGPIPE(ctx)
 		return 0, unix.EPIPE
 	}
-	if fd.pipe.size == fd.pipe.max {
+	if hostarch.MustPageRoundUp(uint64(fd.pipe.size)) >= hostarch.MustPageRoundUp(uint64(fd.pipe.max)) {
 		fd.pipe.mu.Unlock()
 		return 0, linuxerr.ErrWouldBlock
 	}

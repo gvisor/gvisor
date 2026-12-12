@@ -284,6 +284,25 @@ TEST(SpliceTest, ReaderlessPipeSignalsBeforeEOF) {
               SyscallSucceedsWithValue(SIGPIPE));
 }
 
+TEST(SpliceTest, ToPipeEOFWithOccupiedRingFailsNonBlocking) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor in =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(fcntl(wfd.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
+  constexpr char kByte = 'x';
+  ASSERT_THAT(write(wfd.get(), &kByte, 1), SyscallSucceedsWithValue(1));
+
+  EXPECT_THAT(splice(in.get(), nullptr, wfd.get(), nullptr, 1, 0),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(sendfile(wfd.get(), in.get(), nullptr, 1),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
 TEST(SpliceTest, ToPipeOffset) {
   // Open the input file.
   const TempPath in_file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());

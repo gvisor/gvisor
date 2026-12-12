@@ -224,8 +224,8 @@ func TestSpliceAtEOFReportsPipeErrors(t *testing.T) {
 	}
 
 	checkSplice(io.EOF)
-	if n, err := w.Write(ctx, usermem.BytesIOSequence(make([]byte, pipe.MinimumPipeSize)), vfs.WriteOptions{}); n != pipe.MinimumPipeSize || err != nil {
-		t.Fatalf("filling pipe = (%d, %v), want (%d, nil)", n, err, pipe.MinimumPipeSize)
+	if n, err := w.Write(ctx, usermem.BytesIOSequence([]byte{0}), vfs.WriteOptions{}); n != 1 || err != nil {
+		t.Fatalf("writing one byte = (%d, %v), want (1, nil)", n, err)
 	}
 	checkSplice(linuxerr.ErrWouldBlock)
 	r.DecRef(ctx)
