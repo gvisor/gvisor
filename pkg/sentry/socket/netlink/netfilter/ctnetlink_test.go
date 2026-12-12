@@ -142,6 +142,24 @@ func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
 	}
 }
 
+func TestConntrackDeleteRejectsShortReply(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	entry := addUDPFlow(t, ct, linux.AF_INET)
+	for size := 1; size < linux.NetlinkAttrHeaderSize; size++ {
+		msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
+		msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(entry.Original, false))
+		msg.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, make(nlmsg.NestedAttr, size))
+		if err := processConntrack(context.Background(), nil, st, msg, nil); err != syserr.ErrRange {
+			t.Errorf("delete with %d-byte reply: got %v, want ERANGE", size, err)
+		}
+		if _, ok := ct.Lookup(entry.Original); !ok {
+			t.Fatalf("delete with %d-byte reply removed the connection", size)
+		}
+	}
+}
+
 func TestConntrackDeletePrefersOriginal(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -153,6 +171,9 @@ func TestConntrackDeletePrefersOriginal(t *testing.T) {
 			return tupleAttrs(reply, true)
 		}},
 		{"empty reply", func(stack.ConntrackTuple) nlmsg.NestedAttr { return nil }},
+		{"invalid inner reply", func(stack.ConntrackTuple) nlmsg.NestedAttr {
+			return make(nlmsg.NestedAttr, linux.NetlinkAttrHeaderSize)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := stack.New(stack.Options{})
