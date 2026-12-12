@@ -16,6 +16,7 @@ package ipset
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"time"
 
@@ -414,7 +415,7 @@ func (op *UserOperation) Apply(e *Element) int {
 	s := op.set
 	switch s.spec.kind {
 	case kindHash:
-		return s.hashUadt(op.adt, e, op.flags)
+		return s.hashUadt(op.adt, e, op.flags, runtime.Gosched)
 	case kindBitmapPort:
 		return s.bitmapUadt(op.adt, e, op.flags)
 	}
