@@ -455,6 +455,7 @@ go_test(
         "//pkg/abi/sentry",
         "//pkg/bpf",
         "//pkg/context",
+        "//pkg/cpuid",
         "//pkg/errors/linuxerr",
         "//pkg/goid",
         "//pkg/hostarch",
