@@ -194,7 +194,14 @@ func TestConntrackUDPStreamTimeout(t *testing.T) {
 	udp := header.UDP(reply.TransportHeader().Slice())
 	udp.SetSourcePort(key.DstPort)
 	udp.SetDestinationPort(key.SrcPort)
+	scanned, ok := ct.Lookup(key)
+	if !ok {
+		t.Fatal("UDP flow disappeared before its reply")
+	}
 	ct.getConnAndUpdate(reply, true)
+	if scanned.DeleteIfMatch(ConntrackMatch{StatusMask: conntrackStatusSeenReply}) {
+		t.Fatal("an unreplied-only flush deleted a flow that received a reply after scanning")
+	}
 	check(30*time.Second, conntrackStatusSeenReply)
 	clock.Advance(2 * time.Second)
 	ct.getConnAndUpdate(pkt, true)
