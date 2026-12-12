@@ -58,6 +58,8 @@ type hashKey struct {
 // +stateify savable
 type entry struct {
 	key         hashKey
+	hash        uint32
+	bucket      uint32
 	sequence    uint64
 	prev, next  int
 	expiryIndex int
@@ -98,6 +100,7 @@ func (p *prefixSet) del(cidr uint8) {
 // +stateify savable
 type store struct {
 	index       map[hashKey]int
+	buckets     map[uint32]hashBucket
 	entries     []entry
 	cursors     map[*Cursor]struct{} `state:"nosave"`
 	first, last int
@@ -194,19 +197,33 @@ func (st *store) link(prev, next int) {
 	}
 }
 
-func (st *store) insert(s *Set, e entry, x *ext) {
+func (st *store) insert(s *Set, e entry, x *ext) int {
 	i := len(st.entries)
+	if st.buckets != nil {
+		i = st.reserveBucket(s, &e)
+		if i < 0 {
+			return i
+		}
+	} else if i >= int(s.maxElem) {
+		return -ErrHashFull
+	}
 	st.sequence++
 	e.sequence = st.sequence
-	st.entries = append(st.entries, e)
+	if i == len(st.entries) {
+		st.entries = append(st.entries, e)
+	} else {
+		st.unlink(s, i)
+		st.entries[i] = e
+	}
 	st.link(st.last, i)
 	st.link(i, -1)
 	st.index[e.key] = i
 	st.track(s, &e.key, true)
 	st.setExtensions(s, i, x)
+	return 0
 }
 
-func (st *store) remove(s *Set, i int) {
+func (st *store) unlink(s *Set, i int) {
 	e := &st.entries[i]
 	if e.expires != 0 {
 		heap.Remove(expiryHeap{st}, e.expiryIndex)
@@ -214,19 +231,33 @@ func (st *store) remove(s *Set, i int) {
 	delete(st.index, e.key)
 	st.track(s, &e.key, false)
 	st.link(e.prev, e.next)
-	last := len(st.entries) - 1
 	for c := range st.cursors {
 		if c.slot == i {
 			c.slot = e.next
 		}
-		if c.slot == last {
-			c.slot = i
-		}
 	}
+}
+
+func (st *store) remove(s *Set, i int) {
+	st.unlink(s, i)
+	if st.buckets != nil {
+		st.removeBucketSlot(i)
+	}
+	last := len(st.entries) - 1
 	if i != last {
+		e := &st.entries[i]
 		*e = st.entries[last]
 		if e.expires != 0 {
 			st.expiring[e.expiryIndex] = i
+		}
+		if st.buckets != nil {
+			slots := st.buckets[e.bucket].slots
+			slots[slices.Index(slots, last)] = i
+		}
+		for c := range st.cursors {
+			if c.slot == last {
+				c.slot = i
+			}
 		}
 		st.index[e.key] = i
 		st.link(e.prev, i)
@@ -261,6 +292,7 @@ func (st *store) flush() {
 	}
 	clear(st.cursors)
 	clear(st.index)
+	clear(st.buckets)
 	clear(st.entries)
 	st.entries = st.entries[:0]
 	st.expiring = st.expiring[:0]
@@ -338,14 +370,7 @@ func (st *store) hashAdd(s *Set, k hashKey, nomatch bool, x *ext, flags uint32, 
 	} else if len(st.expiring) != 0 && st.entries[st.expiring[0]].expires <= now {
 		st.remove(s, st.expiring[0])
 	}
-	if len(st.entries) >= int(s.maxElem) {
-		if !s.forceadd || len(st.entries) == 0 {
-			return -ErrHashFull
-		}
-		st.remove(s, st.first)
-	}
-	st.insert(s, entry{key: k, nomatch: nomatch}, x)
-	return 0
+	return st.insert(s, entry{key: k, nomatch: nomatch}, x)
 }
 
 func (st *store) hashDel(s *Set, k hashKey, now time.Duration) int {
