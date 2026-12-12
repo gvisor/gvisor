@@ -721,6 +721,71 @@ func TestPrimeClockParkDuringCorrection(t *testing.T) {
 	}
 }
 
+func TestParkEndsBootCorrection(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, tc := range []struct {
+		name string
+		fail *ClockID
+	}{
+		{name: "recalibrate"},
+		{name: "fallback", fail: new(Monotonic)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePrimedRefClocks{}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+			fake.advance(15*stdtime.Millisecond, freq+freq/10_000)
+			if res := p.Update(true); !res.MonotonicOk {
+				t.Fatal("boot sample did not prime monotonic")
+			}
+			fake.advance(ApproxUpdateInterval, freq)
+			refined := p.Update(false)
+			if !refined.MonotonicOk || refined.Monotonic.Frequency >= freq {
+				t.Fatalf("expected a temporary speedup, got %+v", refined)
+			}
+			fake.advance(ApproxUpdateInterval, freq)
+			p.Park()
+			for range 3600 {
+				fake.advance(stdtime.Second, freq)
+			}
+			fake.fail = tc.fail
+			res := p.Update(true)
+			fake.fail = nil
+			if res.MonotonicOk != (tc.fail == nil) {
+				t.Fatalf("unexpected readiness on wake: %+v", res)
+			}
+			if res.MonotonicOk && (res.Monotonic.BaseRef != fake.monoNS || res.Monotonic.Frequency != freq) {
+				t.Errorf("vDSO after park = %+v, want %d ns at %d Hz", res.Monotonic, fake.monoNS, freq)
+			}
+			for range 2 {
+				if got, err := p.GetTime(Monotonic); err != nil || got != int64(fake.monoNS) {
+					t.Fatalf("monotonic after park = (%d, %v), want %d", got, err, fake.monoNS)
+				}
+				fake.advance(stdtime.Millisecond, freq)
+			}
+		})
+	}
+}
+
+func TestParkKeepsLastVDSORead(t *testing.T) {
+	const freq = 24_000_000
+	fake := &fakePrimedRefClocks{}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), freq-freq/500)
+	seed := p.Update(true)
+	fake.advance(ApproxUpdateInterval, freq)
+	last, ok := seed.Monotonic.ComputeTime(fake.Cycles())
+	if !ok || !seed.MonotonicRawOk || last <= int64(fake.monoNS) {
+		t.Fatalf("expected a provisional lead over the reference, got %+v", seed)
+	}
+	p.Park()
+	fake.advance(stdtime.Microsecond, freq)
+	p.Update(true)
+	for _, id := range []ClockID{Monotonic, MonotonicRaw} {
+		if got, err := p.GetTime(id); err != nil || got < last {
+			t.Errorf("%v after park = (%d, %v), below last vDSO read %d", id, got, err, last)
+		}
+	}
+}
+
 func TestPrimeClockLongParkPreservesMonotonicFloor(t *testing.T) {
 	const freq = 3_000_000_000
 	fake := &fakePrimedRefClocks{}

@@ -132,6 +132,11 @@ func (p *PrimedCalibratedClocks) takeFirstPriming() (first bool, boot bootClockS
 	return true, boot
 }
 
+// Park retires the inner clocks' monotonic projections until the next Update.
+func (p *PrimedCalibratedClocks) Park() {
+	p.inner.Park()
+}
+
 // Update implements Clocks.Update.
 func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 	pending, boot := p.peekPriming()

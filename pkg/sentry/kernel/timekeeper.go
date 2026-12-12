@@ -402,6 +402,9 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 				if t.refs.Load() != 0 {
 					t.updaterState.Store(updaterActive)
 				} else {
+					if c, ok := t.clocks.(interface{ Park() }); ok {
+						c.Park()
+					}
 					t.updateMu.Unlock()
 					continue
 				}

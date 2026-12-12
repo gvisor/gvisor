@@ -113,6 +113,13 @@ func (c *CalibratedClock) reset(str string, v ...any) {
 // +checklocks:c.mu
 func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock.", v...)
+	c.retireParams()
+	c.ref.Reset()
+	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
+}
+
+// +checklocks:c.mu
+func (c *CalibratedClock) retireParams() {
 	if c.ready && c.ref.clockID != Realtime {
 		if now, ok := c.params.ComputeTime(c.ref.Cycles()); ok {
 			c.boundTime(now)
@@ -121,8 +128,6 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.measuredFrequency = 0
 	c.params = Parameters{}
 	c.ready = false
-	c.ref.Reset()
-	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
 
 func (c *CalibratedClock) boundTime(now int64) int64 {
@@ -393,6 +398,22 @@ func NewCalibratedClocks(monotonicRawEnabled bool) *CalibratedClocks {
 		c.monotonicRaw = NewCalibratedClock(MonotonicRaw)
 	}
 	return c
+}
+
+// Park bounds the last possible vDSO read before the updater goes idle.
+// Keep the samples for recalibration, but don't extrapolate a one-interval
+// correction through an unbounded period without readers.
+//
+// +checklocksexclude:c.monotonic.mu
+// +checklocksexclude:c.monotonicRaw.mu
+func (c *CalibratedClocks) Park() {
+	for _, clock := range [...]*CalibratedClock{c.monotonic, c.monotonicRaw} {
+		if clock != nil {
+			clock.mu.Lock()
+			clock.retireParams()
+			clock.mu.Unlock()
+		}
+	}
 }
 
 // Update implements Clocks.Update.
