@@ -179,6 +179,16 @@ func (s *swapStore) drop(ma *memAcctInfo) {
 	ma.swap = nil
 }
 
+func (f *MemoryFile) SwapPSS(off uint64) uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	refs := uint64(1)
+	if slot := f.memAcct.FindSegment(off).ValuePtr().swap; slot != nil {
+		refs = slot.refs
+	}
+	return uint64(hostarch.PageSize) << PSSShift / refs
+}
+
 func (f *MemoryFile) IncSwapRef(fr memmap.FileRange) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

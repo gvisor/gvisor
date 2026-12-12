@@ -198,8 +198,7 @@ func (mm *MemoryManager) vmaSmapsEntryIntoLocked(ctx context.Context, vseg vmaIt
 			size := uint64(psegAR.Length())
 			if pma.nonresident {
 				swapped += size
-				n, pss := mm.mf.SharedBytes(pseg.fileRangeOf(psegAR))
-				swapPSS += ((size - n) << pgalloc.PSSShift) + pss
+				swapPSS += mm.mf.SwapPSS(pma.off)
 			} else {
 				rss += size
 			}

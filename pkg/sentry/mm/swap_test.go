@@ -17,6 +17,8 @@ package mm
 import (
 	"bytes"
 	"math/rand/v2"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,6 +184,41 @@ func TestSwapSkipsPinnedAndSharedPages(t *testing.T) {
 	}
 	checkSwapData(t, ctx, mm, addr, data)
 	checkSwapData(t, ctx, child, addr, data)
+}
+
+func TestSmapsSeparatesSwapAndResidentSharers(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent, addr, data := swapTestMapping(t, ctx, 1)
+	if n, err := parent.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("evicted %d bytes: %v", n, err)
+	}
+	child, err := parent.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	check := func(mgr *MemoryManager, field string, want uint64) {
+		t.Helper()
+		var buf bytes.Buffer
+		mgr.ReadSmapsDataInto(ctx, &buf)
+		for line := range strings.SplitSeq(buf.String(), "\n") {
+			if value, ok := strings.CutPrefix(line, field+":"); ok {
+				got, err := strconv.ParseUint(strings.Fields(value)[0], 10, 64)
+				if err != nil || got != want/1024 {
+					t.Errorf("%s, want %d kB", line, want/1024)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing %s in smaps", field)
+	}
+	check(parent, "SwapPss", pageSize/2)
+	checkSwapData(t, ctx, child, addr, data)
+	check(parent, "SwapPss", pageSize)
+	check(child, "Pss", pageSize)
+	check(child, "Shared_Dirty", 0)
+	checkSwapData(t, ctx, parent, addr, data)
+	check(child, "Pss", pageSize/2)
 }
 
 func TestForkSharedSwapQuota(t *testing.T) {
