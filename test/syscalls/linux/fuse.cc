@@ -29,6 +29,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 // Only some versions of glibc define the statx types in sys/stat.h.
@@ -1117,6 +1118,91 @@ TEST(FuseTest, NegativeLookup) {
   EXPECT_THAT(Open(bad_root, O_WRONLY | O_CREAT, 0644), PosixErrorIs(EIO));
   EXPECT_EQ(create_requests.load(), 10);
   ASSERT_THAT(stat(cached_path.c_str(), &st), SyscallSucceeds());
+}
+
+TEST(FuseTest, XattrUnsupported) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithSaveRestore());
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mount_opts =
+      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd.get());
+  auto mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            mount_opts, 0 /* umountflags */));
+  ASSERT_NO_FATAL_FAILURE(FuseInit(fd.get()));
+  const FileDescriptor stop_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+
+  std::atomic<int> getxattr_requests = 0;
+  std::atomic<int> setxattr_requests = 0;
+  std::atomic<int> listxattr_requests = 0;
+  std::atomic<int> removexattr_requests = 0;
+  ScopedThread fuse_server([&, server_fd = fd.release()] {
+    RunFuseServer(
+        server_fd, stop_fd.get(), [&](int fd, const fuse_in_header& in) {
+          if (in.opcode == FUSE_LOOKUP) {
+            fuse_entry_out out = {.nodeid = 2,
+                                  .generation = 1,
+                                  .entry_valid = 1,
+                                  .attr_valid = 1};
+            out.attr = {.ino = 2, .mode = S_IFREG | 0644, .nlink = 1};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_GETATTR) {
+            fuse_attr_out out = {.attr_valid = 1};
+            out.attr = {
+                .ino = in.nodeid,
+                .mode = in.nodeid == 1 ? S_IFDIR | 0755U : S_IFREG | 0644U,
+                .nlink = 1};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else {
+            if (in.opcode == FUSE_GETXATTR) {
+              ++getxattr_requests;
+            } else if (in.opcode == FUSE_SETXATTR) {
+              ++setxattr_requests;
+            } else if (in.opcode == FUSE_LISTXATTR) {
+              ++listxattr_requests;
+            } else if (in.opcode == FUSE_REMOVEXATTR) {
+              ++removexattr_requests;
+            }
+            FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+          }
+          return true;
+        });
+  });
+  Cleanup stop_server([&] {
+    const uint64_t stop = 1;
+    EXPECT_THAT(RetryEINTR(write)(stop_fd.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+  });
+
+  // ENOSYS from an xattr request fails with EOPNOTSUPP, and that request is
+  // not sent again.
+  const std::string file_path = JoinPath(mount_point.path(), "testfile");
+  constexpr char kName[] = "user.test";
+  for (int i = 0; i < 2; i++) {
+    char buf[64];
+    EXPECT_THAT(getxattr(file_path.c_str(), kName, buf, sizeof(buf)),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(setxattr(file_path.c_str(), kName, "value", 5, 0),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(removexattr(file_path.c_str(), kName),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    if (IsRunningOnGvisor()) {
+      // gVisor lists no xattrs for a file whose filesystem does not support
+      // them.
+      EXPECT_THAT(listxattr(file_path.c_str(), buf, sizeof(buf)),
+                  SyscallSucceedsWithValue(0));
+    } else {
+      EXPECT_THAT(listxattr(file_path.c_str(), buf, sizeof(buf)),
+                  SyscallFailsWithErrno(EOPNOTSUPP));
+    }
+  }
+  EXPECT_EQ(getxattr_requests.load(), 1);
+  EXPECT_EQ(setxattr_requests.load(), 1);
+  EXPECT_EQ(listxattr_requests.load(), 1);
+  EXPECT_EQ(removexattr_requests.load(), 1);
 }
 
 // The parts of <linux/aio_abi.h> used below. The header isn't included since

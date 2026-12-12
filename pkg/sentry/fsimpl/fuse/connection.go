@@ -308,6 +308,14 @@ type connection struct {
 	// noCreate records an ENOSYS reply to FUSE_CREATE. Later creates use
 	// FUSE_MKNOD followed by FUSE_OPEN.
 	noCreate atomicbitops.Bool
+
+	// noGetxattr, noSetxattr, noListxattr and noRemovexattr record an ENOSYS
+	// reply to the matching xattr request. As in Linux, that request is not
+	// sent again on this connection and fails with EOPNOTSUPP instead.
+	noGetxattr    atomicbitops.Bool
+	noSetxattr    atomicbitops.Bool
+	noListxattr   atomicbitops.Bool
+	noRemovexattr atomicbitops.Bool
 }
 
 func linuxError(err error) error {
