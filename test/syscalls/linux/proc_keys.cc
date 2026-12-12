@@ -70,6 +70,11 @@ PosixErrorOr<bool> CanSetKeySysctl() {
 }
 
 TEST(ProcSysKernelKeysMax, RejectsOversizedIOBeforeCopy) {
+  if (!IsRunningOnGvisor()) {
+    const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    SKIP_IF(version.major < 5 || (version.major == 5 && version.minor < 8));
+  }
+
   const long page = sysconf(_SC_PAGESIZE);
   ASSERT_GT(page, 0);
   const int max_order = page == 65536 ? 13 : (page == 16384 ? 11 : 10);
