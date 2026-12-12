@@ -33,6 +33,7 @@ type backingIO struct {
 // maintenanceIO marks background eviction and supervisor save/restore. They
 // are not guest transfers, even if the context has a task attached.
 func maintenanceIO(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{})
 	return context.WithValue(ctx, backingIOKey{}, (*backingIO)(nil))
 }
 
@@ -54,16 +55,16 @@ func (i *inode) beginBackingIO(ctx context.Context, op kernel.BackingIOOperation
 	if i == nil || !i.isRegularFile() {
 		return kernel.TaskIOAccounting{}, nil, nil
 	}
+	account := kernel.TaskIOAccountingFromContext(ctx)
 	minor := i.devMinor
 	if grant, ok := ctx.Value(backingIOKey{}).(*backingIO); ok {
 		if grant == nil {
-			return kernel.TaskIOAccounting{}, nil, nil
+			return account, nil, nil
 		}
 		if grant.minor == minor {
 			return grant.account, grant, nil
 		}
 	}
-	account := kernel.TaskIOAccountingFromContext(ctx)
 	if ctrl, ok := account.Cgroup.(kernel.BackingIOController); ok && ctrl.ControlsIO(minor) {
 		return kernel.TaskIOAccounting{}, nil, &backingIO{account: account, minor: minor, op: op}
 	}
