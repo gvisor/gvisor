@@ -704,6 +704,9 @@ func (h *handshake) transitionToStateEstablishedLocked(s *segment) {
 	h.ep.rcvQueueMu.Unlock()
 
 	h.ep.setEndpointState(StateEstablished)
+	if h.ep.ops.GetKeepAlive() {
+		h.ep.resetKeepaliveTimer(true /* receivedData */)
+	}
 
 	// Completing the 3-way handshake is an indication that the route is valid
 	// and the remote is reachable as the only way we can complete a handshake

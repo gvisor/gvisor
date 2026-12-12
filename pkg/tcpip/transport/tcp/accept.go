@@ -388,6 +388,13 @@ func (e *Endpoint) propagateInheritableOptionsLocked(n *Endpoint) {
 	// n is not yet connected, so there is no delayed data for the handler to
 	// flush. The handler also acquires n.mu, which is already held.
 	n.ops.SetDelayOptionNoNotify(e.ops.GetDelayOption())
+	e.keepalive.Lock()
+	overrides := e.keepalive.overrides
+	e.keepalive.Unlock()
+	n.keepalive.Lock()
+	n.keepalive.overrides = overrides
+	n.keepalive.Unlock()
+	n.ops.SetKeepAliveNoNotify(e.ops.GetKeepAlive())
 }
 
 // reserveTupleLocked reserves an accepted endpoint's tuple.

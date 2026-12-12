@@ -1536,6 +1536,51 @@ func TestAcceptedInheritsDelayOption(t *testing.T) {
 	}
 }
 
+func TestAcceptedInheritsKeepalive(t *testing.T) {
+	for _, cookies := range []tcpip.TCPAlwaysUseSynCookies{false, true} {
+		t.Run(fmt.Sprintf("syn-cookies=%t", cookies), func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+			defer c.Cleanup()
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cookies); err != nil {
+				t.Fatal(err)
+			}
+			defaults := tcpip.TCPKeepaliveDefaultsOption{Idle: 90 * time.Second, Interval: 9 * time.Second, Count: 5}
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &defaults); err != nil {
+				t.Fatal(err)
+			}
+			c.Create(-1)
+			idle := tcpip.KeepaliveIdleOption(30 * time.Second)
+			if err := c.EP.SetSockOpt(&idle); err != nil {
+				t.Fatal(err)
+			}
+			interval := tcpip.KeepaliveIntervalOption(3 * time.Second)
+			if err := c.EP.SetSockOpt(&interval); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.EP.SetSockOptInt(tcpip.KeepaliveCountOption, 2); err != nil {
+				t.Fatal(err)
+			}
+			c.EP.SocketOptions().SetKeepAlive(true)
+
+			ep := listenAndAccept(t, c, bool(cookies))
+			defer ep.Close()
+			if !ep.SocketOptions().GetKeepAlive() {
+				t.Fatal("accepted socket did not inherit SO_KEEPALIVE")
+			}
+			var got tcpip.KeepaliveIdleOption
+			if err := ep.GetSockOpt(&got); err != nil || got != idle {
+				t.Errorf("accepted TCP_KEEPIDLE = (%v, %v), want %v", time.Duration(got), err, time.Duration(idle))
+			}
+			if got, err := ep.GetSockOptInt(tcpip.KeepaliveCountOption); err != nil || got != 2 {
+				t.Errorf("accepted TCP_KEEPCNT = (%d, %v), want 2", got, err)
+			}
+			checkKeepaliveProbeAfter(t, c, clock, time.Duration(idle))
+			checkKeepaliveProbeAfter(t, c, clock, time.Duration(interval))
+		})
+	}
+}
+
 // TestAcceptedCongestionControl distinguishes explicit listener selections from
 // defaults that can change after the listener is created.
 func TestAcceptedCongestionControl(t *testing.T) {
