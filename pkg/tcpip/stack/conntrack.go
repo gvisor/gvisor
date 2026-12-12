@@ -598,7 +598,7 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		bkt.tuples.PushFront(&conn.original)
 		return &conn.original
 	}()
-	if t != nil {
+	if t != nil && t.tupleID.transProto == pkt.TransportProtocolNumber {
 		t.conn.update(pkt, t.reply)
 	}
 	return t

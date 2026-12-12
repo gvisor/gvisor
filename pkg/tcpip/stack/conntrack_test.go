@@ -126,6 +126,46 @@ func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
 	}
 }
 
+func TestConntrackRelatedICMPDoesNotRefreshUDP(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	udp := v6PacketBuffer()
+	defer udp.DecRef()
+	tuple := ct.getConnAndUpdate(udp, true)
+	if tuple == nil || !tuple.conn.finalize() {
+		t.Fatal("failed to confirm UDP flow")
+	}
+	clock.Advance(1)
+	key := tupleOfID(tuple.tupleID)
+	before, ok := ct.Lookup(key)
+	if !ok {
+		t.Fatal("missing UDP flow")
+	}
+	pkt := NewPacketBuffer(PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv6MinimumSize + header.ICMPv6MinimumSize,
+		Payload:            udp.ToBuffer(),
+	})
+	defer pkt.DecRef()
+	pkt.NetworkProtocolNumber, pkt.TransportProtocolNumber = header.IPv6ProtocolNumber, header.ICMPv6ProtocolNumber
+	icmp := header.ICMPv6(pkt.TransportHeader().Push(header.ICMPv6MinimumSize))
+	icmp.SetType(header.ICMPv6DstUnreachable)
+	icmp.SetCode(header.ICMPv6PortUnreachable)
+	header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize)).Encode(&header.IPv6Fields{
+		SrcAddr:           key.Dst,
+		DstAddr:           key.Src,
+		TransportProtocol: header.ICMPv6ProtocolNumber,
+		PayloadLength:     uint16(header.ICMPv6MinimumSize + udp.Size()),
+	})
+	if related := ct.getConnAndUpdate(pkt, true); related != &tuple.conn.reply {
+		t.Fatal("ICMP error did not associate with UDP reply tuple")
+	}
+	after, ok := ct.Lookup(key)
+	if !ok || after.Counters != before.Counters || after.Status != before.Status || after.Timeout != before.Timeout {
+		t.Errorf("ICMP error changed UDP flow: before %+v, after %+v, live = %t", before, after, ok)
+	}
+}
+
 func TestReap(t *testing.T) {
 	// Initialize conntrack.
 	clock := faketime.NewManualClock()
@@ -173,6 +213,7 @@ func TestReap(t *testing.T) {
 	clock.Advance(unestablishedTimeout / 2)
 	ct.reapEverything()
 	ct.checkNumTuples(t, 0)
+
 }
 
 func TestWindowScaling(t *testing.T) {
