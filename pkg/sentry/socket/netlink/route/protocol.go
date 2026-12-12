@@ -122,7 +122,7 @@ func (d *linkDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit i
 	for len(d.links) != 0 {
 		link := d.links[0]
 		n := len(chunk.Messages)
-		d.protocol.addNewLinkMessageWithStats(chunk, link.index, link.iface)
+		d.protocol.AddNewLinkMessage(chunk, link.index, link.iface)
 		limit -= netlink.MessageSize(chunk.Messages[n])
 		if limit < 0 && n != 0 {
 			chunk.Messages = chunk.Messages[:n]
@@ -188,7 +188,7 @@ func (p *Protocol) getLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 			return syserr.ErrInvalidArgument
 		}
 
-		p.addNewLinkMessageWithStats(ms, idx, i)
+		p.AddNewLinkMessage(ms, idx, i)
 		found = true
 		break
 	}
@@ -300,6 +300,10 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 		var nestedAttrs nlmsg.NestedAttr
 		nestedAttrs.PutAttrString(linux.IFLA_INFO_KIND, i.Kind)
 		m.PutNestedAttr(linux.IFLA_LINKINFO, nestedAttrs)
+	}
+
+	if i.Stats != nil {
+		writeLinkStats(m, i.Stats)
 	}
 
 	// TODO(gvisor.dev/issue/578): There are many more attributes.

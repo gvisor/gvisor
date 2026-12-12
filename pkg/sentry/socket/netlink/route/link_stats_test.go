@@ -46,7 +46,7 @@ func TestLinkStatsSurviveNameReuse(t *testing.T) {
 	}
 
 	ms := nlmsg.NewMessageSet(0, 1)
-	(&Protocol{}).addNewLinkMessageWithStats(ms, 1, iface)
+	(&Protocol{}).AddNewLinkMessage(ms, 1, iface)
 	var ifi linux.InterfaceInfoMessage
 	view, ok := ms.Messages[0].GetData(&ifi)
 	if !ok || ifi.Index != 1 {
@@ -73,7 +73,7 @@ func TestLinkStats64FollowsTheKernelLayout(t *testing.T) {
 		stats[i] = 1<<40 + uint64(i)
 	}
 	ms := nlmsg.NewMessageSet(0, 1)
-	(&Protocol{}).addNewLinkMessageWithStats(ms, 1, inet.Interface{Stats: &stats})
+	(&Protocol{}).AddNewLinkMessage(ms, 1, inet.Interface{Stats: &stats})
 	var info linux.InterfaceInfoMessage
 	view, ok := ms.Messages[0].GetData(&info)
 	if !ok {
