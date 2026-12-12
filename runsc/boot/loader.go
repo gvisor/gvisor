@@ -162,7 +162,7 @@ type containerInfo struct {
 	useCPUNums bool
 }
 
-type loaderState int
+type loaderState uint32
 
 const (
 	// created indicates that the Loader has been created, but not started yet.
@@ -170,12 +170,19 @@ const (
 	// started indicates that the Loader has been started. This means that the
 	// root container is running. Subsequent containers may still be unstarted.
 	started
+	// restoringPreparing indicates that the root restore is setting up the
+	// checkpoint readers. Subcontainers cannot join yet.
+	restoringPreparing
 	// restoringUnstarted indicates that the Loader has been created and is
 	// restoring containers, but not started yet.
 	restoringUnstarted
-	// restoringStarted indicates that the Loader has been created and started
-	// along with all containers, while restore continues in the background.
+	// restoringStarted indicates that the restored kernel is running its
+	// post-restore work. Checkpoint and OCI pause requests are rejected.
 	restoringStarted
+	// restoringReady indicates that post-restore hooks are complete. OCI
+	// pause may proceed. Checkpoints and WaitRestore still wait for background
+	// page loading to finish.
+	restoringReady
 	// restoreFailed indicates that the Loader has failed to restore.
 	restoreFailed
 	// restored indicates that the Loader has been fully restored.
@@ -189,10 +196,14 @@ func (s loaderState) String() string {
 		return "created"
 	case started:
 		return "started"
+	case restoringPreparing:
+		return "restoringPreparing"
 	case restoringUnstarted:
 		return "restoringUnstarted"
 	case restoringStarted:
 		return "restoringStarted"
+	case restoringReady:
+		return "restoringReady"
 	case restoreFailed:
 		return "restoreFailed"
 	case restored:
@@ -200,6 +211,51 @@ func (s loaderState) String() string {
 	default:
 		return fmt.Sprintf("unknown(%d)", s)
 	}
+}
+
+func (s loaderState) restoreInProgress() bool {
+	switch s {
+	case restoringPreparing, restoringUnstarted, restoringStarted, restoringReady:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s loaderState) blocksCheckpoint() bool {
+	switch s {
+	case started, restoringReady, restored:
+		return false
+	default:
+		return true
+	}
+}
+
+func (l *Loader) currentState() loaderState {
+	return loaderState(l.state.Load())
+}
+
+// +checklocks:l.mu
+func (l *Loader) setStateLocked(state loaderState) {
+	l.state.Store(uint32(state))
+}
+
+type checkpointPhase uint32
+
+const (
+	checkpointIdle checkpointPhase = iota
+	checkpointSaving
+	checkpointAwaitingResume
+	// The final control API Resume owns the pending cleanup.
+	checkpointResumeClaimed
+)
+
+func (l *Loader) checkpointPhase() checkpointPhase {
+	return checkpointPhase(l.checkpointState.Load())
+}
+
+func (l *Loader) setCheckpointPhase(phase checkpointPhase) {
+	l.checkpointState.Store(uint32(phase))
 }
 
 // Loader keeps state needed to start the kernel and run the container.
@@ -278,21 +334,37 @@ type Loader struct {
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
 
-	// saveMu serializes save operations. Saves can be requested concurrently:
+	// saveMu serializes full checkpoints and their post-resume cleanup. Saves
+	// can be requested concurrently:
 	// autosave in save-resume mode is triggered by any task executing the
 	// trigger syscall, and checkpoints may be requested concurrently via the
 	// control API. Overlapping saves race: post-save cleanup
 	// (Kernel.BeforeResume) runs outside Kernel.extMu, so save N's cleanup can
 	// clear state that save N+1's in-progress Kernel.SaveTo has just set up.
 	//
-	// Lock order: saveMu is taken before mu.
-	saveMu sync.Mutex
+	// Lock order: saveMu is taken before mu and pauseMu.
+	saveMu sync.CrossGoroutineMutex
 
-	// mu guards the fields below.
+	// checkpointState tracks the current full checkpoint. saveMu serializes
+	// attempts. Resume can claim pending cleanup under pauseMu before
+	// acquiring saveMu.
+	checkpointState atomicbitops.Uint32
+
+	// pauseMu serializes user-requested pause transitions with the decision to
+	// start post-resume cleanup.
+	pauseMu sync.Mutex
+
+	// externalPauseCount is the number of outstanding control API pauses.
+	//
+	// +checklocks:pauseMu
+	externalPauseCount int
+
+	// State changes hold mu. Pause reads it under pauseMu, which also
+	// serializes Pause with entry into restore.
+	state atomicbitops.Uint32
+
+	// mu guards the fields below and serializes state changes.
 	mu sync.Mutex
-
-	// +checklocks:mu
-	state loaderState
 
 	// sharedMounts holds VFS mounts that may be shared between containers within
 	// the same pod. It is mapped by mount source.
@@ -362,8 +434,8 @@ type Loader struct {
 	restoreErr error
 
 	// resumeOp tracks the active or most recent checkpoint resume attempt.
-	// While holding saveMu, each save waits for the previous resume to finish,
-	// so at most one resumeOp is active.
+	// saveMu is held through resume completion, so at most one resumeOp is
+	// active.
 	// +checklocks:mu
 	resumeOp *resumeOp
 	// resumeDisabled stops new checkpoint resume work during Destroy.
@@ -1439,12 +1511,10 @@ func savedHostFSAccess(metadata map[string]string) (filter.HostFSAccess, error) 
 // +checklocksexclude:l.mu
 func (l *Loader) hostFSAccessForSave() (filter.HostFSAccess, error) {
 	l.mu.Lock()
-	state := l.state
+	state := l.currentState()
 	hostFS := l.hostFS
 	l.mu.Unlock()
-	switch state {
-	case started, restoringStarted, restored:
-	default:
+	if state.blocksCheckpoint() {
 		return filter.HostFSNone, fmt.Errorf("cannot checkpoint sandbox in state %s", state)
 	}
 	if l.root.conf.DisableSeccomp && l.root.conf.DirectFS {
@@ -1653,7 +1723,7 @@ func (l *Loader) run() error {
 		return fmt.Errorf("trying to start deleted container %q", l.sandboxID)
 	}
 
-	switch l.state {
+	switch state := l.currentState(); state {
 	case created:
 		if l.root.conf.ProfileEnable {
 			pprof.Initialize()
@@ -1716,7 +1786,7 @@ func (l *Loader) run() error {
 	case restoringUnstarted:
 		// If we are restoring, we do not want to create a process.
 	default:
-		return fmt.Errorf("Loader.Run() called in unexpected state=%s", l.state)
+		return fmt.Errorf("Loader.Run() called in unexpected state=%s", state)
 	}
 
 	if !l.noRootContainer.enabled {
@@ -1782,16 +1852,16 @@ func (l *Loader) run() error {
 	// LINT.ThenChange(../container/boot_bench_test.go)
 	l.root.procArgs.StartupTimeline.End()
 	l.root.procArgs.StartupTimeline = nil
-	switch l.state {
+	switch state := l.currentState(); state {
 	case created:
-		l.state = started
+		l.setStateLocked(started)
 		l.releaseStartupHeapWhenIdle()
 	case restoringUnstarted:
 		// A restored sandbox releases its startup heap once the restore is
 		// complete, in containerManager.onRestoreDone.
-		l.state = restoringStarted
+		l.setStateLocked(restoringStarted)
 	default:
-		panic(fmt.Sprintf("state=%s in Loader.run() should be impossible", l.state))
+		panic(fmt.Sprintf("state=%s in Loader.run() should be impossible", state))
 	}
 	return nil
 }
@@ -2268,8 +2338,8 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 // +checklocksexclude:l.mu
 func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 	l.mu.Lock()
-	state := l.state
-	if state == restoringUnstarted {
+	state := l.currentState()
+	if state == restoringPreparing || state == restoringUnstarted {
 		log.Infof("Waiting for the container to restore, CID: %q", cid)
 		l.restoreDone.Wait()
 		l.mu.Unlock()
@@ -2282,7 +2352,7 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 		if state != restoreFailed {
 			l.noRootContainer.waitExit()
 			l.mu.Lock()
-			state = l.state
+			state = l.currentState()
 			l.mu.Unlock()
 		}
 		*waitStatus = 0
@@ -2304,7 +2374,7 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 			// Note that state=started means the root container has been started,
 			// but other containers may not have started yet.
 			return fmt.Errorf("container %q not started", cid)
-		case restoringStarted, restored:
+		case restoringStarted, restoringReady, restored:
 			// The container has restored, we *should* have found the init process...
 			return fmt.Errorf("could not find init process of restored container %q in state %q", cid, state)
 		case restoreFailed:
@@ -2313,7 +2383,7 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 			log.Warningf("Restore failed, returning from waitContainer with non-zero exit status")
 			*waitStatus = 1
 			return nil
-		case restoringUnstarted:
+		case restoringPreparing, restoringUnstarted:
 			panic("impossible")
 		default:
 			panic(fmt.Sprintf("Invalid state: %s", state))
@@ -2339,8 +2409,9 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 func (l *Loader) waitRestore() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.state == created || l.state == started {
-		return fmt.Errorf("sandbox is not being restored, cannot wait for restore: state=%s", l.state)
+	state := l.currentState()
+	if state == created || state == started {
+		return fmt.Errorf("sandbox is not being restored, cannot wait for restore: state=%s", state)
 	}
 	return l.waitRestoreLocked()
 }
@@ -2350,7 +2421,7 @@ func (l *Loader) waitRestore() error {
 //
 // +checklocks:l.mu
 func (l *Loader) waitRestoreLocked() error {
-	for l.state == restoringUnstarted || l.state == restoringStarted {
+	for l.currentState().restoreInProgress() {
 		log.Infof("Waiting for the sandbox to restore")
 		l.restoreDone.Wait()
 	}
@@ -2378,49 +2449,42 @@ func (l *Loader) waitRestoreIfInProgress() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
-	if l.state == created || l.state == restoringUnstarted {
-		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
+	switch state := l.currentState(); state {
+	case created, restoringPreparing, restoringUnstarted:
+		return fmt.Errorf("cannot checkpoint sandbox in state %s", state)
 	}
 	return l.waitRestoreLocked()
 }
 
-// startAsyncResume starts a background checkpoint resume goroutine.
+// newResumeOp records a checkpoint resume operation before it starts.
 //
 // Preconditions: The previous resume, if any, has finished.
 //
 // +checklocks:l.saveMu
 // +checklocksexclude:l.mu
-func (l *Loader) startAsyncResume() error {
+func (l *Loader) newResumeOp() (*resumeOp, error) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.resumeDisabled {
-		l.mu.Unlock()
-		return errLoaderDestroyed
+		return nil, errLoaderDestroyed
 	}
 	op := &resumeOp{done: make(chan struct{})}
 	l.resumeOp = op
-	l.mu.Unlock()
-	go l.resume(op)
-	return nil
+	return op, nil
 }
 
-// waitResumeForSave waits for an active checkpoint resume before saving.
+// resumeErrorForSave reports whether the previous resume or sandbox teardown
+// prevents a new checkpoint.
+//
+// +checklocks:l.saveMu
 // +checklocksexclude:l.mu
-func (l *Loader) waitResumeForSave() error {
+func (l *Loader) resumeErrorForSave() error {
 	l.mu.Lock()
-	op := l.resumeOp
-	disabled := l.resumeDisabled
-	l.mu.Unlock()
-	if op != nil {
-		<-op.done
-		if op.err != nil {
-			return op.err
-		}
-		// Recheck resumeDisabled in case Destroy ran while waiting.
-		l.mu.Lock()
-		disabled = l.resumeDisabled
-		l.mu.Unlock()
+	defer l.mu.Unlock()
+	if op := l.resumeOp; op != nil && op.err != nil {
+		return op.err
 	}
-	if disabled {
+	if l.resumeDisabled {
 		return errLoaderDestroyed
 	}
 	return nil
@@ -3159,7 +3223,7 @@ func (l *Loader) containerRuntimeState(cid string) sentryapi.ContainerRuntimeSta
 		return sentryapi.RuntimeStateStopped
 	}
 	if exec.tg == nil {
-		if l.state == restoreFailed {
+		if l.currentState() == restoreFailed {
 			return sentryapi.RuntimeStateStopped
 		}
 		if _, ok := l.failedToStart[cid]; ok {

@@ -15,9 +15,31 @@
 package boot
 
 import (
+	"errors"
 	"math"
 	"testing"
+
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 )
+
+func TestCheckpointAdmissionBeforeOutput(t *testing.T) {
+	for _, state := range []loaderState{created, restoringStarted} {
+		t.Run(state.String(), func(t *testing.T) {
+			l := &Loader{k: &kernel.Kernel{}, state: atomicbitops.FromUint32(uint32(state))}
+			// Invalid output options would notify guest waiters if conversion
+			// happened before admission.
+			if err := l.save(&controlapi.SaveOpts{}); !errors.Is(err, linuxerr.EBUSY) {
+				t.Fatalf("checkpoint in state %s: got %v, want EBUSY", state, err)
+			}
+			if got := l.k.CheckpointGen().Count; got != 0 {
+				t.Errorf("checkpoint generation = %d, want 0", got)
+			}
+		})
+	}
+}
 
 func TestTSCOffsetFromSnapshot(t *testing.T) {
 	const (
