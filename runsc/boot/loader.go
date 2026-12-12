@@ -900,7 +900,7 @@ func New(args Args) (*Loader, error) {
 		}
 	}
 	// Create root network namespace/stack.
-	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
+	netns, err := newRootNetworkNamespace(args.Conf, args.Spec.Linux, tk, rootUserNs, l.k)
 	if err != nil {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
@@ -2412,7 +2412,7 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 	return l.k.GlobalInit().ExitStatus()
 }
 
-func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider) (*inet.Namespace, error) {
+func newRootNetworkNamespace(conf *config.Config, linuxSpec *specs.Linux, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider) (*inet.Namespace, error) {
 	// Create an empty network stack because the network namespace may be empty at
 	// this point. Netns is configured before Run() is called. Netstack is
 	// configured using a control uRPC message. Host network is configured inside
@@ -2440,6 +2440,10 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		if err != nil {
 			return nil, err
 		}
+		if err := setUnprivilegedPortStart(s.Stack, linuxSpec); err != nil {
+			s.Destroy()
+			return nil, err
+		}
 		return inet.NewRootNamespace(s, creator, userns), nil
 	case config.NetworkPlugin:
 		return inet.NewRootNamespace(plugin.GetPluginStack(), nil, userns), nil
@@ -2448,6 +2452,25 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		panic(fmt.Sprintf("invalid network configuration: %v", conf.Network))
 	}
 
+}
+
+func setUnprivilegedPortStart(s *stack.Stack, linuxSpec *specs.Linux) error {
+	if linuxSpec == nil {
+		return nil
+	}
+	const key = "net.ipv4.ip_unprivileged_port_start"
+	value, ok := linuxSpec.Sysctl[key]
+	if !ok {
+		return nil
+	}
+	port, err := strconv.ParseUint(strings.TrimSpace(value), 10, 16)
+	if err != nil {
+		return fmt.Errorf("setting %s=%q: %w", key, value, err)
+	}
+	if err := s.PortManager.SetUnprivilegedPortStart(uint16(port)); err != nil {
+		return fmt.Errorf("setting %s=%q: %s", key, value, err)
+	}
+	return nil
 }
 
 func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack, error) {
