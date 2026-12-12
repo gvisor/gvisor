@@ -239,8 +239,69 @@ func TestRestoreMemoryFileMetadataAllocations(t *testing.T) {
 	}
 }
 
-func TestSkipInlineMemoryFileRejectsOversizeMetadataBeforeReadingPages(t *testing.T) {
+func TestSkipInlineMemoryFileLargeAccountingTable(t *testing.T) {
+	const pages = 4 << 20
+	size := uint64(pages) * uint64(hostarch.PageSize)
+	record := make([]byte, 8, 80<<20)
+	appendMetadata := func(pb *pgallocpb.MemoryFileMetadataProto) {
+		t.Helper()
+		var err error
+		record, err = proto.MarshalOptions{}.MarshalAppend(record, pb)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	header := pgallocpb.MemoryFileMetadataProto{Version: 1}
+	for range size / chunkSize {
+		header.Chunks = append(header.Chunks, &pgallocpb.ChunkInfoProto{})
+	}
+	appendMetadata(&header)
+	var batch pgallocpb.MemoryFileMetadataProto
+	for i := range 4096 {
+		batch.MemAcct = append(batch.MemAcct, &pgallocpb.MemAcctRangeProto{Kind: 1, MemCgId: uint32(1 + i%2)})
+	}
+	var offset uint64
+	for offset < size {
+		for _, seg := range batch.MemAcct {
+			seg.Start = offset
+			offset += uint64(hostarch.PageSize)
+			seg.End = offset
+		}
+		appendMetadata(&batch)
+	}
+	appendMetadata(&pgallocpb.MemoryFileMetadataProto{
+		UnfreeSmall:  []*pgallocpb.UnfreeRangeProto{{End: size, Refs: 1}, {Start: size, End: math.MaxUint64}},
+		UnfreeHuge:   []*pgallocpb.UnfreeRangeProto{{End: math.MaxUint64}},
+		UnwasteSmall: []*pgallocpb.FileRangeProto{{End: math.MaxUint64}},
+		UnwasteHuge:  []*pgallocpb.FileRangeProto{{End: math.MaxUint64}},
+	})
+	if len(record)-8 <= 64<<20 {
+		t.Fatalf("metadata only occupies %d bytes", len(record)-8)
+	}
+	binary.LittleEndian.PutUint64(record, uint64(len(record)-8))
+	const tail = "next record"
+	r := bytes.NewReader(append(record, tail...))
+	if err := SkipInlineMemoryFile(r); err != nil {
+		t.Fatalf("skipping %d bytes of metadata: %v", len(record)-8, err)
+	}
+	if r.Len() != len(tail) {
+		t.Errorf("remaining bytes = %d, want %d", r.Len(), len(tail))
+	}
+}
+
+func TestSkipInlineMemoryFileStopsAtInvalidMetadataField(t *testing.T) {
 	record := binary.LittleEndian.AppendUint64(nil, 1<<40)
+	record = append(record, 8, 1)
+	record = binary.AppendUvarint(record, uint64(hostarch.PageSize))
+	const pages = "page contents"
+	r := bytes.NewReader(append(record, pages...))
+	if err := SkipInlineMemoryFile(r); err == nil || r.Len() != len(pages) {
+		t.Fatalf("error = %v, bytes read = %d, want error after %d bytes", err, r.Size()-int64(r.Len()), len(record))
+	}
+}
+
+func TestSkipInlineMemoryFileRejectsUnrepresentableMetadataLength(t *testing.T) {
+	record := binary.LittleEndian.AppendUint64(nil, 1<<63)
 	const pages = "page contents"
 	r := bytes.NewReader(append(record, pages...))
 	if err := SkipInlineMemoryFile(r); err == nil || r.Len() != len(pages) {
