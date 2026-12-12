@@ -261,13 +261,13 @@ type MemoryManager struct {
 	// +checkatomic
 	membarrierRSeqEnabled atomicbitops.Uint32
 
-	// initFDTableShared is non-zero if this MemoryManager has ever been
+	// initResourceShared is non-zero if this MemoryManager has ever been
 	// associated with a task referencing the root PID namespace init process's
-	// FDTable. Callers use it as a conservative filter before checking live
-	// FDTable sharing.
+	// FDTable or FSContext. Callers use it as a conservative filter before
+	// checking live resource sharing.
 	//
 	// +checkatomic
-	initFDTableShared atomicbitops.Uint32
+	initResourceShared atomicbitops.Uint32
 }
 
 // vma represents a virtual memory area.

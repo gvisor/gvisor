@@ -21,7 +21,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/bitmap"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -79,13 +78,9 @@ type FDTable struct {
 
 	k *Kernel
 
-	// globalInitRefs is the number of live tasks in Kernel.globalInit currently
-	// referencing this FDTable.
-	globalInitRefs atomicbitops.Int32
-
-	// nonInitRefs is the number of live tasks outside Kernel.globalInit
-	// currently referencing this FDTable.
-	nonInitRefs atomicbitops.Int32
+	// initRefs tracks live globalInit and non-init task references to this
+	// FDTable.
+	initRefs initShareRefs
 
 	// mu serializes descriptorTable writers and protects fdBitmap.
 	mu fdTableMutex `state:"nosave"`

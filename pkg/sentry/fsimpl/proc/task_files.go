@@ -1261,11 +1261,20 @@ func (s *exeSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error)
 	return name, nil
 }
 
+// +checklocksexclude:target.mu
+func canTraverseTaskLink(ctx context.Context, target *kernel.Task) bool {
+	if !kernel.ContextCanTrace(ctx, target, false) {
+		return false
+	}
+	t := kernel.TaskFromContext(ctx)
+	return t == nil || t.InitPtraceAllowsProcLink(target)
+}
+
 // Getlink implements kernfs.Inode.Getlink.
 //
 // +checklocksexclude:s.task.mu
 func (s *exeSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDentry, string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
+	if !canTraverseTaskLink(ctx, s.task) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
 	if err := checkTaskState(s.task); err != nil {
@@ -1343,7 +1352,7 @@ func (s *cwdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error)
 //
 // +checklocksexclude:s.task.mu
 func (s *cwdSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDentry, string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
+	if !canTraverseTaskLink(ctx, s.task) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
 	if err := checkTaskState(s.task); err != nil {
@@ -1410,7 +1419,7 @@ func (s *rootSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error
 //
 // +checklocksexclude:s.task.mu
 func (s *rootSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDentry, string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
+	if !canTraverseTaskLink(ctx, s.task) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
 	if err := checkTaskState(s.task); err != nil {

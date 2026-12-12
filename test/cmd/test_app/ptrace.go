@@ -41,6 +41,10 @@ type ptraceProbe struct {
 	pause         bool
 	holdMemReady  string
 	holdMemResult string
+	cloneMode     string
+	cloneReady    string
+	cloneGo       string
+	cloneDone     string
 }
 
 // Name implements subcommands.Command.Name.
@@ -50,12 +54,12 @@ func (*ptraceProbe) Name() string {
 
 // Synopsis implements subcommands.Command.Synopsis.
 func (*ptraceProbe) Synopsis() string {
-	return "probes ptrace attach, /proc/<pid>/mem, /proc/<pid>/fd, process_vm_*, pidfd_getfd, and /proc/<pid>/maps."
+	return "probes ptrace attach, /proc/<pid>/{mem,fd,exe,cwd,root}, process_vm_*, pidfd_getfd, and /proc/<pid>/maps."
 }
 
 // Usage implements subcommands.Command.Usage.
 func (*ptraceProbe) Usage() string {
-	return "ptrace-probe [--pid=<pid>] [--expect-attach=allow|deny] [--child-pidns] [--pause] [--hold-mem-ready=<path> --hold-mem-result=<path>]"
+	return "ptrace-probe [--pid=<pid>] [--expect-attach=allow|deny] [--child-pidns] [--pause] [--hold-mem-ready=<path> --hold-mem-result=<path>] [--clone-mode=vfork|files|fs --clone-ready=<path> --clone-go=<fifo> --clone-done=<path>]"
 }
 
 // SetFlags implements subcommands.Command.SetFlags.
@@ -66,12 +70,27 @@ func (p *ptraceProbe) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&p.pause, "pause", false, "block indefinitely instead of probing")
 	f.StringVar(&p.holdMemReady, "hold-mem-ready", "", "attach to --pid and hold /proc/<pid>/mem open across SIGUSR1, signaling readiness at this path")
 	f.StringVar(&p.holdMemResult, "hold-mem-result", "", "path to write post-SIGUSR1 pre-opened /proc/<pid>/mem and detach check result")
+	f.StringVar(&p.cloneMode, "clone-mode", "", "spawn a child sharing resources with this process: vfork (CLONE_VM|CLONE_VFORK), files (CLONE_FILES), or fs (CLONE_FS)")
+	f.StringVar(&p.cloneReady, "clone-ready", "", "path where the cloned child writes its 4-byte little-endian PID once ready")
+	f.StringVar(&p.cloneGo, "clone-go", "", "FIFO path that triggers the cloned child to exec (vfork) or unshare (files/fs)")
+	f.StringVar(&p.cloneDone, "clone-done", "", "path written once the cloned child has completed exec or unshare")
 }
 
 // Execute implements subcommands.Command.Execute.
 func (p *ptraceProbe) Execute(_ context.Context, _ *flag.FlagSet, _ ...any) subcommands.ExitStatus {
 	if p.pause {
 		select {}
+	}
+	if p.cloneMode != "" {
+		if p.cloneReady == "" || p.cloneGo == "" || p.cloneDone == "" {
+			fmt.Fprintf(os.Stderr, "--clone-ready, --clone-go, and --clone-done must be set with --clone-mode\n")
+			return subcommands.ExitUsageError
+		}
+		if err := runCloneHelper(p.cloneMode, p.cloneReady, p.cloneGo, p.cloneDone); err != nil {
+			fmt.Fprintf(os.Stderr, "clone-helper(%s): %v\n", p.cloneMode, err)
+			return subcommands.ExitFailure
+		}
+		return subcommands.ExitSuccess
 	}
 	if p.holdMemReady != "" || p.holdMemResult != "" {
 		if p.holdMemReady == "" || p.holdMemResult == "" {
@@ -140,6 +159,12 @@ func (p *ptraceProbe) Execute(_ context.Context, _ *flag.FlagSet, _ ...any) subc
 	if err := checkProcFD(targetPID, wantDeny); err != nil {
 		fmt.Fprintf(os.Stderr, "/proc/pid/fd: %v\n", err)
 		return subcommands.ExitFailure
+	}
+	for _, name := range []string{"exe", "cwd", "root"} {
+		if err := checkProcLink(targetPID, name, wantDeny); err != nil {
+			fmt.Fprintf(os.Stderr, "/proc/pid/%s: %v\n", name, err)
+			return subcommands.ExitFailure
+		}
 	}
 	if _, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", targetPID)); err != nil {
 		fmt.Fprintf(os.Stderr, "/proc/%d/maps unexpectedly failed: %v\n", targetPID, err)
@@ -315,6 +340,31 @@ func checkProcFD(pid int, wantDeny bool) error {
 	}
 	if err != nil {
 		return fmt.Errorf("open %s got %v, want nil", path, err)
+	}
+	return nil
+}
+
+func checkProcLink(pid int, name string, wantDeny bool) error {
+	path := fmt.Sprintf("/proc/%d/%s", pid, name)
+	_, readlinkErr := os.Readlink(path)
+	fd, openErr := unix.Open(path, unix.O_RDONLY, 0)
+	if openErr == nil {
+		_ = unix.Close(fd)
+	}
+	if wantDeny {
+		if !errors.Is(readlinkErr, unix.EACCES) {
+			return fmt.Errorf("readlink %s got %v, want EACCES", path, readlinkErr)
+		}
+		if !errors.Is(openErr, unix.EACCES) {
+			return fmt.Errorf("open %s got %v, want EACCES", path, openErr)
+		}
+		return nil
+	}
+	if readlinkErr != nil {
+		return fmt.Errorf("readlink %s got %v, want nil", path, readlinkErr)
+	}
+	if openErr != nil {
+		return fmt.Errorf("open %s got %v, want nil", path, openErr)
 	}
 	return nil
 }
