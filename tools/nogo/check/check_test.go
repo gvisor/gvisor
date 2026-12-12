@@ -135,15 +135,27 @@ func TestDeclaredFactsErrors(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	if output, ok := os.LookupEnv("NOGO_TEST_OBJDUMP_OUTPUT"); ok {
-		fmt.Print(output)
-		if os.Getenv("NOGO_TEST_OBJDUMP_FAIL") == "1" {
-			fmt.Fprintln(os.Stderr, "truncated archive")
-			os.Exit(1)
-		}
-		os.Exit(0)
+	output, ok := os.LookupEnv("NOGO_TEST_OBJDUMP_OUTPUT")
+	if !ok {
+		os.Exit(m.Run())
 	}
-	os.Exit(m.Run())
+	if log := os.Getenv("NOGO_TEST_OBJDUMP_LOG"); log != "" {
+		f, err := os.OpenFile(log, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+		if err == nil {
+			_, err = fmt.Fprintln(f, strings.Join(os.Args, "\n"))
+			err = errors.Join(err, f.Close())
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	}
+	fmt.Print(output)
+	if os.Getenv("NOGO_TEST_OBJDUMP_FAIL") == "1" {
+		fmt.Fprintln(os.Stderr, "truncated archive")
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
 
 func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
@@ -155,6 +167,7 @@ func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
 	t.Setenv("GOROOT", "")
 	t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", output)
 	t.Setenv("NOGO_TEST_OBJDUMP_FAIL", "")
+	t.Setenv("NOGO_TEST_OBJDUMP_LOG", "")
 	dir := t.TempDir()
 	src := filepath.Join(dir, "input.go")
 	if err := os.WriteFile(src, []byte(source), 0600); err != nil {
@@ -164,7 +177,11 @@ func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	flags.ArchiveMap = flags.StringMap{"p": binary}
+	archive := filepath.Join(dir, "input archive.a")
+	if err := os.WriteFile(archive, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	flags.ArchiveMap = flags.StringMap{"p": archive}
 	flags.Go = filepath.Join(dir, "missing-go")
 	flags.Objdump = binary
 	i := &importer{
@@ -173,6 +190,62 @@ func newObjdumpTest(t *testing.T, source, output string) (*importer, string) {
 	}
 	register(i.analyzers, checkescape.Analyzer)
 	return i, src
+}
+
+func TestObjdumpToolSelection(t *testing.T) {
+	const source = `package p
+func Heap() *int {
+	var n int
+	return &n
+}
+`
+	const output = `TEXT p.Heap(SB) input.go
+  input.go:2 0x10 55 PUSHQ BP
+  input.go:3 0x11 e800000000 CALL 0x16 [1:5]R_CALL:runtime.newobject<1>
+  input.go:4 0x16 c3 RET
+`
+	i, src := newObjdumpTest(t, source, output)
+	objdump, archive := flags.Objdump, flags.ArchiveMap["p"]
+	flags.Go = filepath.Join(t.TempDir(), "custom-go")
+	if err := os.Symlink(objdump, flags.Go); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		objdump string
+		want    []string
+	}{
+		{"fallback", "", []string{flags.Go, "tool", "objdump", archive}},
+		{"explicit", objdump, []string{objdump, archive}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "invocations")
+			t.Setenv("NOGO_TEST_OBJDUMP_LOG", log)
+			flags.Objdump = tc.objdump
+			pkg, findings, fs, err := i.checkPackage("p", []string{src})
+			if err != nil || len(findings) != 0 {
+				t.Fatalf("checkPackage() error = %v, findings = %v", err, findings)
+			}
+			got, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := strings.Join(tc.want, "\n") + "\n"; string(got) != want {
+				t.Errorf("tool invocations = %q, want %q", got, want)
+			}
+			var escapes checkescape.Escapes
+			if !fs.ImportFact(pkg.Scope().Lookup("Heap"), &escapes) {
+				t.Fatal("missing escape fact for Heap")
+			}
+			var reports []string
+			escapes.Reportf(&analysis.Pass{Report: func(d analysis.Diagnostic) {
+				reports = append(reports, d.Message)
+			}})
+			if len(reports) != 1 || !strings.HasPrefix(reports[0], "heap:") || !strings.Contains(reports[0], "runtime.newobject") {
+				t.Errorf("Heap escape reports = %v, want a heap allocation via runtime.newobject", reports)
+			}
+		})
+	}
 }
 
 func TestObjdumpOutput(t *testing.T) {
