@@ -15,6 +15,7 @@
 package vxlan
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"net/netip"
@@ -34,7 +35,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/packet"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func newTestStack(t *testing.T) *stack.Stack {
@@ -682,8 +685,9 @@ func TestDisabledVXLANPortDoesNotLearnOrForward(t *testing.T) {
 func newTransmitTunnel(t *testing.T, cfg Config) (*stack.Stack, *channel.Endpoint) {
 	t.Helper()
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		AllowPacketEndpointWrite: true,
+		NetworkProtocols:         []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols:       []stack.TransportProtocolFactory{udp.NewProtocol},
 	})
 	t.Cleanup(s.Destroy)
 	out := channel.New(8, 1500, "")
@@ -806,6 +810,61 @@ func TestRawAndBridgedFramesRespectMTU(t *testing.T) {
 		if got := out.Drain(); got != test.want {
 			t.Errorf("bridged %+v: got %d outer packets", test, got)
 		}
+	}
+}
+
+func TestPacketSocketVXLANMTU(t *testing.T) {
+	const mtu = 128
+	s, out := newTransmitTunnel(t, Config{MTU: mtu})
+	for _, test := range []struct {
+		name   string
+		cooked bool
+		tagged bool
+	}{
+		{"raw", false, false},
+		{"raw VLAN", false, true},
+		{"cooked", true, false},
+		{"cooked VLAN", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var wq waiter.Queue
+			ep := packet.NewEndpoint(s, test.cooked, ipv4.ProtocolNumber, &wq)
+			defer ep.Close()
+			to := tcpip.FullAddress{NIC: overlayNIC, LinkAddr: header.EthernetBroadcastAddress, Port: uint16(ipv4.ProtocolNumber)}
+			size := mtu
+			if test.tagged {
+				size += 4
+				to.Port = uint16(header.EthernetProtocol8021Q)
+			}
+			if !test.cooked {
+				size += header.EthernetMinimumSize
+			}
+			data := make([]byte, size+1)
+			if !test.cooked {
+				header.Ethernet(data).Encode(&header.EthernetFields{
+					DstAddr: to.LinkAddr,
+					Type:    tcpip.NetworkProtocolNumber(to.Port),
+				})
+				to.Port = uint16(ipv4.ProtocolNumber)
+			}
+			if test.tagged {
+				binary.BigEndian.PutUint16(data[size-mtu-2:], uint16(ipv4.ProtocolNumber))
+			}
+			opts := tcpip.WriteOptions{To: &to}
+			if n, err := ep.Write(bytes.NewReader(data[:size]), opts); err != nil || n != int64(size) {
+				t.Fatalf("write at MTU = (%d, %v), want (%d, nil)", n, err, size)
+			}
+			if got := out.Drain(); got != 1 {
+				t.Fatalf("sent %d packets at MTU, want 1", got)
+			}
+			n, err := ep.Write(bytes.NewReader(data), opts)
+			if _, ok := err.(*tcpip.ErrMessageTooLong); !ok || n != 0 {
+				t.Fatalf("write over MTU = (%d, %v), want (0, EMSGSIZE)", n, err)
+			}
+			if got := out.Drain(); got != 0 {
+				t.Errorf("sent %d packets over MTU, want 0", got)
+			}
+		})
 	}
 }
 
