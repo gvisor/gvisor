@@ -23,9 +23,116 @@ import (
 	"testing"
 	"unicode"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+func TestAIOReadUsesSubmittingCredentials(t *testing.T) {
+	k, err := testutil.Boot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := k.SupervisorContext()
+	mntns, err := k.VFS().NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", tmpfs.Name, &vfs.MountOptions{}, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := mntns.Root(ctx)
+	defer root.DecRef(ctx)
+	tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	task, err := testutil.CreateTask(ctx, "aio", tg, mntns, root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	async := task.AsyncContext()
+	m := task.MemoryManager()
+	defer m.DecUsers(async)
+	if _, err := m.SetMmapLayout(&arch.Context64{}, tg.Limits()); err != nil {
+		t.Fatal(err)
+	}
+	id, err := m.NewAIOContext(async, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aio, ok := m.LookupAIOContext(async, id)
+	if !ok {
+		t.Fatal("failed to look up new AIO context")
+	}
+	fd, err := tmpfs.NewMemfd(async, task.Credentials(), k.ShmMount(), false, "aio")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(async)
+	if n, err := fd.PWrite(async, usermem.BytesIOSequence([]byte{42}), 0, vfs.WriteOptions{}); n != 1 || err != nil {
+		t.Fatalf("PWrite: got %d, %v, want 1, nil", n, err)
+	}
+
+	policy := k.VMPolicy
+	policy.OvercommitMemory.Store(1)
+	page := uint64(hostarch.PageSize)
+	s, err := k.RootIPCNamespace().ShmRegistry().FindOrCreate(async, 1, linux.IPC_PRIVATE, page, 0600|linux.SHM_NORESERVE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DecRef(async)
+	opts, err := s.ConfigureAttach(async, 0, shm.AttachOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := m.MMap(async, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDestroyed(async); err != nil {
+		t.Fatal(err)
+	}
+	total := usage.TotalMemory(k.MemoryFile().TotalSize(), usage.MemoryAccounting.Total())
+	reserved := policy.CommitLimit(total) - (4 << 20)
+	if !policy.Reserve(async, k.MemoryFile(), reserved) {
+		t.Fatal("could not reserve all but 4 MiB of the commit limit")
+	}
+	defer policy.Unreserve(reserved)
+	policy.OvercommitMemory.Store(2)
+	cb := &linux.IOCallback{OpCode: linux.IOCB_CMD_PREAD, Buf: uint64(addr), Bytes: 1}
+	dst, err := memoryFor(task, cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := aio.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	callback := getAIOCallback(task, fd, nil, 0, cb, dst, aio)
+	creds := task.Credentials()
+	if err := task.SetCapabilitySets(creds.PermittedCaps, creds.InheritableCaps, creds.EffectiveCaps&^auth.CapabilitySetOf(linux.CAP_SYS_ADMIN)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := fd.PRead(async, dst, 0, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Fatalf("read after dropping CAP_SYS_ADMIN: got %d, %v, want 0, EFAULT", n, err)
+	}
+	fd.IncRef()
+	callback(async)
+	result, ok := aio.PopRequest()
+	if !ok {
+		t.Fatal("missing AIO completion")
+	}
+	if got := result.(*linux.IOEvent).Result; got != 1 {
+		t.Fatalf("AIO read submitted with CAP_SYS_ADMIN: got %d, want 1", got)
+	}
+	if got := policy.CommittedBytes(); got != reserved+page {
+		t.Errorf("commitment after AIO read: got %d, want %d", got, reserved+page)
+	}
+}
 
 func findPoint(name string) (seccheck.PointDesc, bool) {
 	for _, pt := range seccheck.Points {
