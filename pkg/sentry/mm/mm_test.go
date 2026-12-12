@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -30,6 +31,8 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -70,6 +73,125 @@ func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapD
 
 func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
 	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
+}
+
+// testPID is a process with the same ID in every PID namespace.
+type testPID int32
+
+// IDIn implements shm.PID.IDIn.
+func (p testPID) IDIn(context.Context) int32 {
+	return int32(p)
+}
+
+func newTestShm(t *testing.T, ctx context.Context, size uint64) *shm.Shm {
+	t.Helper()
+	ctx = context.WithValue(ctx, shm.CtxDeviceID, uint32(1))
+	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+	t.Cleanup(func() { r.Release(ctx) })
+	seg, err := r.FindOrCreate(ctx, r, nil, 1, linux.IPC_PRIVATE, size, 0600, true, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { seg.DecRef(ctx) })
+	return seg
+}
+
+func attachTestShm(ctx context.Context, mm *MemoryManager, seg *shm.Shm, addr hostarch.Addr, opts shm.AttachOpts) (hostarch.Addr, error) {
+	mopts, err := seg.BeginAttach(ctx, auth.CredentialsFromContext(ctx).UserNamespace, addr, opts)
+	if err != nil {
+		return 0, err
+	}
+	defer seg.EndAttach(ctx)
+	return mm.MMap(ctx, mopts)
+}
+
+// TestShmBoundaryShift checks that changing an adjacent page does not reopen the segment.
+func TestShmBoundaryShift(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		first      hostarch.Addr
+		change     func(context.Context, *MemoryManager, hostarch.Addr) error
+		wantLocked uint64
+	}{
+		{
+			name: "mlock",
+			change: func(ctx context.Context, mm *MemoryManager, addr hostarch.Addr) error {
+				return mm.MLock(ctx, addr, pageSize, memmap.MLockEager)
+			},
+			wantLocked: 2 * pageSize,
+		},
+		{
+			name:  "dontfork",
+			first: 2 * pageSizeAddr,
+			change: func(ctx context.Context, mm *MemoryManager, addr hostarch.Addr) error {
+				return mm.SetDontFork(ctx, addr, pageSize, true)
+			},
+		},
+		{
+			name: "dontdump",
+			change: func(ctx context.Context, mm *MemoryManager, addr hostarch.Addr) error {
+				return mm.SetDontDump(ctx, addr, pageSize, true)
+			},
+		},
+		{
+			name:  "mbind",
+			first: 2 * pageSizeAddr,
+			change: func(ctx context.Context, mm *MemoryManager, addr hostarch.Addr) error {
+				return mm.SetNumaPolicy(ctx, addr, pageSize, linux.MPOL_BIND, 1)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.WithValue(contexttest.Context(t), shm.CtxPID, testPID(1))
+			t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			seg := newTestShm(t, ctx, 3*pageSize)
+			addr, err := attachTestShm(ctx, mm, seg, 0, shm.AttachOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			change := func(ctx context.Context, target hostarch.Addr, want [3]byte) {
+				t.Helper()
+				for i, b := range want {
+					if _, err := mm.CopyOut(ctx, addr+hostarch.Addr(i)*pageSizeAddr, []byte{b}, usermem.IOOpts{}); err != nil {
+						t.Fatalf("write page %d: %v", i, err)
+					}
+				}
+				if err := test.change(ctx, mm, target); err != nil {
+					t.Fatal(err)
+				}
+				mm.Invalidate(hostarch.AddrRange{Start: addr, End: addr + 3*pageSizeAddr}, memmap.InvalidateOpts{})
+				for i, b := range want {
+					var got [1]byte
+					if _, err := mm.CopyIn(ctx, addr+hostarch.Addr(i)*pageSizeAddr, got[:], usermem.IOOpts{}); err != nil || got[0] != b {
+						t.Errorf("page %d = (%d, %v), want (%d, nil)", i, got[0], err, b)
+					}
+				}
+			}
+			change(ctx, addr+test.first, [3]byte{1, 2, 3})
+			other := context.WithValue(ctx, shm.CtxPID, testPID(2))
+			change(other, addr+pageSizeAddr, [3]byte{4, 5, 6})
+			ds, err := seg.IPCStat(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ds.ShmNattach != 2 || ds.ShmLpid != 1 {
+				t.Errorf("nattch = %d, lpid = %d, want 2, 1", ds.ShmNattach, ds.ShmLpid)
+			}
+			start := addr + min(test.first, pageSizeAddr)
+			want := hostarch.AddrRange{Start: start, End: start + 2*pageSizeAddr}
+			if got, err := mm.FindVMARange(addr + pageSizeAddr); err != nil || got != want {
+				t.Errorf("middle page VMA = (%v, %v), want (%v, nil)", got, err, want)
+			}
+			mm.mappingMu.RLock()
+			locked := mm.lockedAS
+			mm.mappingMu.RUnlock()
+			if locked != test.wantLocked {
+				t.Errorf("locked bytes = %d, want %d", locked, test.wantLocked)
+			}
+		})
+	}
 }
 
 // +checklocksexclude:mm.mappingMu
@@ -145,7 +267,7 @@ func TestDataASUpdates(t *testing.T) {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
 	}
 
-	mm.MProtect(addr+pageSizeAddr, pageSize, hostarch.Read, false)
+	mm.MProtect(ctx, addr+pageSizeAddr, pageSize, hostarch.Read, false)
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
@@ -157,6 +279,136 @@ func TestDataASUpdates(t *testing.T) {
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
+	}
+}
+
+// TestMMapZeroMemlockLimit distinguishes MCL_FUTURE from MAP_LOCKED.
+func TestMMapZeroMemlockLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	limitSet := limits.FromContext(ctx)
+	limitSet.SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: pageSize, Max: pageSize})
+	if err := mm.MLockAll(ctx, MLockAllOpts{Future: true, Mode: memmap.MLockEager}); err != nil {
+		t.Fatal(err)
+	}
+	opts := memmap.MMapOpts{
+		Addr:     0x40000000,
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	limitSet.SetUnchecked(limits.MemoryLocked, limits.Limit{Max: pageSize})
+	seg := newTestShm(t, ctx, pageSize)
+	if _, err := attachTestShm(ctx, mm, seg, addr, shm.AttachOpts{Fixed: true, Remap: true}); !linuxerr.Equals(linuxerr.EAGAIN, err) {
+		t.Errorf("shmat(SHM_REMAP) got %v, want EAGAIN", err)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, addr, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Errorf("original page = (%d, %v), want (42, nil)", buf[0], err)
+	}
+	opts.MLockMode = memmap.MLockEager
+	if _, err := mm.MMap(ctx, opts); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Errorf("mmap(MAP_LOCKED) got %v, want EPERM", err)
+	}
+}
+
+// TestMRemapDataLimit checks that moving cannot bypass the private data limit.
+func TestMRemapDataLimit(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		move MRemapMoveMode
+	}{
+		{"in place", MRemapNoMove},
+		{"may move", MRemapMayMove},
+		{"fixed", MRemapMustMove},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:   pageSize,
+				Private:  true,
+				Perms:    hostarch.ReadWrite,
+				MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			limitSet := limits.FromContext(ctx)
+			limitSet.SetUnchecked(limits.Data, limits.Limit{Cur: pageSize, Max: 2 * pageSize})
+			opts := MRemapOpts{Move: test.move, NewAddr: addr + 3*pageSizeAddr}
+			if got, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, opts); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Fatalf("MRemap above soft limit = (%#x, %v), want ENOMEM", got, err)
+			}
+			if got := mm.VirtualDataSize(); got != pageSize {
+				t.Errorf("data size after failed growth = %d, want %d", got, pageSize)
+			}
+
+			limitSet.SetUnchecked(limits.Data, limits.Limit{Max: 2 * pageSize})
+			if _, err := mm.MRemap(ctx, addr, pageSize, 3*pageSize, opts); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Fatalf("MRemap above hard limit got %v, want ENOMEM", err)
+			}
+			if _, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, opts); err != nil {
+				t.Fatalf("MRemap at hard limit with zero soft limit: %v", err)
+			}
+			if got := mm.VirtualDataSize(); got != 2*pageSize {
+				t.Errorf("data size after growth = %d, want %d", got, 2*pageSize)
+			}
+		})
+	}
+}
+
+// TestMRemapIntoStackGuard checks that only a mapped page blocks in-place growth.
+func TestMRemapIntoStackGuard(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		move MRemapMoveMode
+	}{
+		{"no move", MRemapNoMove},
+		{"may move", MRemapMayMove},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			seg := newTestShm(t, ctx, pageSize)
+			addr, err := attachTestShm(ctx, mm, seg, 0, shm.AttachOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:    pageSize,
+				Addr:      addr + 2*pageSizeAddr,
+				Fixed:     true,
+				Private:   true,
+				GrowsDown: true,
+				Perms:     hostarch.ReadWrite,
+				MaxPerms:  hostarch.AnyAccess,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if got, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, MRemapOpts{Move: test.move}); err != nil || got != addr {
+				t.Fatalf("MRemap into gap = (%#x, %v), want (%#x, nil)", got, err, addr)
+			}
+			if _, err := mm.MRemap(ctx, addr, 2*pageSize, 3*pageSize, MRemapOpts{}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("MRemap into stack got %v, want ENOMEM", err)
+			}
+		})
 	}
 }
 
@@ -260,6 +512,46 @@ func TestIOAfterUnmap(t *testing.T) {
 	}
 }
 
+func TestMProtectDoesNotSplitUnrelatedPMA(t *testing.T) {
+	ctx := contexttest.Context(t)
+	t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, make([]byte, 3*pageSizeInt), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.Decommit(addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	// The PMA for the last two pages straddles a VMA boundary.
+	if err := mm.SetDontFork(ctx, addr+2*pageSizeAddr, pageSize, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	want := hostarch.AddrRange{Start: addr + pageSizeAddr, End: addr + 3*pageSizeAddr}
+	pseg := mm.pmas.FindSegment(want.Start)
+	if !pseg.Ok() {
+		t.Fatalf("no PMA at %#x", want.Start)
+	}
+	if got := pseg.Range(); got != want {
+		t.Errorf("PMA after mprotect on the first page = %v, want %v", got, want)
+	}
+}
+
 // TestIOAfterMProtect tests IO interaction with mprotect permissions.
 func TestIOAfterMProtect(t *testing.T) {
 	ctx := contexttest.Context(t)
@@ -286,7 +578,7 @@ func TestIOAfterMProtect(t *testing.T) {
 		t.Errorf("CopyOut got %d want 1", n)
 	}
 
-	err = mm.MProtect(addr, pageSize, hostarch.Read, false)
+	err = mm.MProtect(ctx, addr, pageSize, hostarch.Read, false)
 	if err != nil {
 		t.Errorf("MProtect got err %v want nil", err)
 	}
@@ -697,7 +989,7 @@ func TestForkSkipsDontForkMappings(t *testing.T) {
 		t.Fatalf("CopyOut got err %v want nil", err)
 	}
 	dontForkAddr := addr + pageSizeAddr
-	if err := mm.SetDontFork(dontForkAddr, pageSize, true); err != nil {
+	if err := mm.SetDontFork(ctx, dontForkAddr, pageSize, true); err != nil {
 		t.Fatalf("SetDontFork got err %v want nil", err)
 	}
 
@@ -1076,10 +1368,10 @@ func TestSealedMapping(t *testing.T) {
 
 	wantError(t, linuxerr.EPERM, "MUnmap(sealed)", mm.MUnmap(ctx, sealedAddr, pageSize))
 	wantError(t, linuxerr.EPERM, "MUnmap(all)", mm.MUnmap(ctx, base, all))
-	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(sealedAddr, pageSize, hostarch.ReadWrite, false))
-	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(base, all, hostarch.Read, false))
+	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(ctx, sealedAddr, pageSize, hostarch.ReadWrite, false))
+	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(ctx, base, all, hostarch.Read, false))
 	wantError(t, linuxerr.EPERM, "Decommit(sealed)", mm.Decommit(sealedAddr, pageSize))
-	wantError(t, linuxerr.EPERM, "SetDontFork(all)", mm.SetDontFork(base, all, true))
+	wantError(t, linuxerr.EPERM, "SetDontFork(all)", mm.SetDontFork(ctx, base, all, true))
 	_, err = mm.MRemap(ctx, sealedAddr, pageSize, 2*pageSize, MRemapOpts{Move: MRemapMayMove})
 	wantError(t, linuxerr.EPERM, "MRemap(grow sealed)", err)
 	_, err = mm.MRemap(ctx, sealedAddr, 0, pageSize, MRemapOpts{Move: MRemapMayMove})
@@ -1113,7 +1405,7 @@ func TestSealedMapping(t *testing.T) {
 
 	// madvise operations are refused on sealed vmas, even ones that
 	// would be no-ops.
-	wantError(t, linuxerr.EPERM, "SetDontFork(sealed, false)", mm.SetDontFork(sealedAddr, pageSize, false))
+	wantError(t, linuxerr.EPERM, "SetDontFork(sealed, false)", mm.SetDontFork(ctx, sealedAddr, pageSize, false))
 	wantError(t, linuxerr.EPERM, "SetVMAAnonName(sealed)", mm.SetVMAAnonName(sealedAddr, pageSize, "x", false))
 
 	// Operations that don't touch the sealed vma still work.

@@ -127,6 +127,15 @@ func (ns *UserNamespace) Root() *UserNamespace {
 	return ns
 }
 
+func (ns *UserNamespace) IsWithin(ancestor *UserNamespace) bool {
+	for cur := ns; cur != nil; cur = cur.parent {
+		if cur == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
 // AncestorPrivilegedWrtIDs returns the closest ancestor of ns (possibly ns
 // itself) into which both kuid and kgid are mapped, per Linux's
 // fs/exec.c:privileged_wrt_inode_uidgid().

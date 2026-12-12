@@ -499,11 +499,7 @@ func Setns(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 
 // Unshare implements linux syscall unshare(2).
 func Unshare(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
-	flags := args[0].Int()
-	// "CLONE_NEWPID automatically implies CLONE_THREAD as well." - unshare(2)
-	if flags&linux.CLONE_NEWPID != 0 {
-		flags |= linux.CLONE_THREAD
-	}
+	flags := args[0].Uint64()
 	// "... specifying CLONE_NEWUSER automatically implies CLONE_THREAD. Since
 	// Linux 3.9, CLONE_NEWUSER also automatically implies CLONE_FS."
 	if flags&linux.CLONE_NEWUSER != 0 {

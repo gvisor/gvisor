@@ -35,8 +35,9 @@ func Shmget(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	mode := linux.FileMode(flag & 0777)
 
 	pid := int32(t.ThreadGroup().ID())
+	creatorIndex := t.Kernel().RootIPCNamespace().ShmRegistry()
 	r := t.IPCNamespace().ShmRegistry()
-	segment, err := r.FindOrCreate(t, pid, key, size, mode, private, create, exclusive)
+	segment, err := r.FindOrCreate(t, creatorIndex, t, pid, key, size, mode, private, create, exclusive)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -47,8 +48,7 @@ func Shmget(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 // findSegment retrieves a shm segment by the given id.
 //
 // findSegment returns a reference on Shm.
-func findSegment(t *kernel.Task, id ipc.ID) (*shm.Shm, error) {
-	r := t.IPCNamespace().ShmRegistry()
+func findSegment(r *shm.Registry, id ipc.ID) (*shm.Shm, error) {
 	segment := r.FindByID(id)
 	if segment == nil {
 		// No segment with provided id.
@@ -62,22 +62,46 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	id := ipc.ID(args[0].Int())
 	addr := args[1].Pointer()
 	flag := args[2].Int()
+	if id < 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	fixed := addr != 0
+	remap := flag&linux.SHM_REMAP != 0
+	if flag&linux.SHM_RND != 0 {
+		addr = addr.RoundDown()
+	} else if addr != addr.RoundDown() {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if remap && addr == 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
 
-	segment, err := findSegment(t, id)
+	ipcns := t.IPCNamespace()
+	segment, err := findSegment(ipcns.ShmRegistry(), id)
 	if err != nil {
 		return 0, nil, linuxerr.EINVAL
 	}
 	defer segment.DecRef(t)
 
-	opts, err := segment.ConfigureAttach(t, addr, shm.AttachOpts{
+	opts, err := segment.BeginAttach(t, ipcns, addr, shm.AttachOpts{
 		Execute:  flag&linux.SHM_EXEC == linux.SHM_EXEC,
 		Readonly: flag&linux.SHM_RDONLY == linux.SHM_RDONLY,
-		Remap:    flag&linux.SHM_REMAP == linux.SHM_REMAP,
+		Fixed:    fixed,
+		Remap:    remap,
 	})
 	if err != nil {
 		return 0, nil, err
 	}
+	defer segment.EndAttach(t)
+	if opts.NoReplace {
+		if _, ok := addr.ToRange(opts.Length); !ok {
+			return 0, nil, linuxerr.EINVAL
+		}
+	}
 	addr, err = t.MemoryManager().MMap(t, opts)
+	if opts.NoReplace && linuxerr.Equals(linuxerr.EEXIST, err) {
+		return 0, nil, linuxerr.EINVAL
+	}
 	return uintptr(addr), nil, err
 }
 
@@ -105,7 +129,7 @@ func Shmctl(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		// IPC_STAT. Linux also uses the index as the shmid.
 		fallthrough
 	case linux.IPC_STAT:
-		segment, err := findSegment(t, id)
+		segment, err := findSegment(r, id)
 		if err != nil {
 			return 0, nil, linuxerr.EINVAL
 		}
@@ -129,7 +153,7 @@ func Shmctl(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	}
 
 	// Remaining commands refer to a specific segment.
-	segment, err := findSegment(t, id)
+	segment, err := findSegment(r, id)
 	if err != nil {
 		return 0, nil, linuxerr.EINVAL
 	}

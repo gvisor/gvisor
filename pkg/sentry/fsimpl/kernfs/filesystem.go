@@ -107,25 +107,33 @@ func (fs *Filesystem) stepExistingLocked(ctx context.Context, rp *vfs.ResolvingP
 func (fs *Filesystem) revalidateChildLocked(ctx context.Context, vfsObj *vfs.VirtualFilesystem, parent *Dentry, name string) (*Dentry, error) {
 	parent.dirMu.Lock()
 	defer parent.dirMu.Unlock() // may be temporarily unlocked and re-locked below
-	child := parent.children[name]
+	key, scoped := parent.childKey(ctx, name)
+	child := parent.children[key]
 	for child != nil {
 		// Cached dentry exists, revalidate.
 		if child.inode.Valid(ctx, parent, name) {
 			break
 		}
-		delete(parent.children, name)
+		delete(parent.children, key)
 		parent.dirMu.Unlock()
 		fs.invalidateRemovedChildLocked(ctx, vfsObj, child)
 		parent.dirMu.Lock()
 		// Check for concurrent insertion of a new cached dentry.
-		child = parent.children[name]
+		child = parent.children[key]
 	}
 	if child == nil {
 		// Dentry isn't cached; it either doesn't exist or failed revalidation.
 		// Attempt to resolve it via Lookup.
-		childInode, err := parent.inode.Lookup(ctx, name)
-		if err != nil {
-			return nil, err
+		var childInode Inode
+		if scoped != nil {
+			scoped.IncRef()
+			childInode = scoped
+		} else {
+			var err error
+			childInode, err = parent.inode.Lookup(ctx, name)
+			if err != nil {
+				return nil, err
+			}
 		}
 		var newChild Dentry
 		newChild.Init(fs, childInode) // childInode's ref is transferred to newChild.

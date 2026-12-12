@@ -41,6 +41,15 @@ const SupportedCloneFlags = linux.CLONE_VM | linux.CLONE_FS | linux.CLONE_FILES 
 	linux.CLONE_PIDFD | linux.CLONE_CLEAR_SIGHAND | linux.CLONE_INTO_CGROUP |
 	linux.CLONE_NEWCGROUP
 
+func (t *Task) newIPCNamespace(userNS *auth.UserNamespace, creds *auth.Credentials) (*IPCNamespace, error) {
+	ns := NewIPCNamespace(userNS)
+	if err := ns.InitPosixQueues(t, t.k.VFS(), creds); err != nil {
+		return nil, err
+	}
+	ns.SetInode(nsfs.NewInode(t, t.k.nsfsMount, ns))
+	return ns, nil
+}
+
 func failCloneAfterTaskCreation(nt *Task) {
 	// nt has been visible to the rest of the system since NewTask, so
 	// it may be blocking execve or a group stop, have been notified
@@ -161,6 +170,18 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		return 0, nil, linuxerr.EPERM
 	}
 
+	pidns := t.tg.pidns
+	if t.childPIDNamespace != nil {
+		pidns = t.childPIDNamespace
+	} else if args.Flags&linux.CLONE_NEWPID != 0 {
+		var err error
+		pidns, err = pidns.NewChild(t, t.k, userns)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer pidns.DecRef(t)
+	}
+
 	utsns := t.utsns
 	if args.Flags&linux.CLONE_NEWUTS != 0 {
 		// Note that this must happen after NewUserNamespace so we get
@@ -176,9 +197,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 
 	ipcns := t.ipcns
 	if args.Flags&linux.CLONE_NEWIPC != 0 {
-		ipcns = NewIPCNamespace(userns)
-		ipcns.InitPosixQueues(t, t.k.VFS(), creds)
-		ipcns.SetInode(nsfs.NewInode(t, t.k.nsfsMount, ipcns))
+		var err error
+		ipcns, err = t.newIPCNamespace(userns, creds)
+		if err != nil {
+			return 0, nil, err
+		}
 	} else {
 		ipcns.IncRef()
 	}
@@ -278,14 +301,6 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	} else {
 		fdTable = t.fdTable
 		fdTable.IncRef()
-	}
-
-	pidns := t.tg.pidns
-	if t.childPIDNamespace != nil {
-		pidns = t.childPIDNamespace
-	} else if args.Flags&linux.CLONE_NEWPID != 0 {
-		pidns = pidns.NewChild(t, t.k, userns)
-		defer pidns.DecRef(t)
 	}
 
 	tg := t.tg
@@ -889,46 +904,53 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 	return nil
 }
 
+func (t *Task) canUnshareThreadResources(flags uint64) bool {
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	if t.tg.tasksCount != 1 {
+		return false
+	}
+	if flags&(linux.CLONE_VM|linux.CLONE_SIGHAND) == 0 {
+		return true
+	}
+	for other := range ts.Root.tids {
+		if other == t {
+			continue
+		}
+		if other.tg.signalHandlers == t.tg.signalHandlers {
+			return false
+		}
+		if flags&linux.CLONE_VM == 0 {
+			continue
+		}
+		other.mu.Lock()
+		shared := other.MemoryManager() == t.MemoryManager()
+		other.mu.Unlock()
+		if shared {
+			return false
+		}
+	}
+	return true
+}
+
 // Unshare changes the set of resources t shares with other tasks, as specified
 // by flags.
 //
 // Preconditions: The caller must be running on the task goroutine.
-func (t *Task) Unshare(flags int32) error {
-	// "CLONE_THREAD, CLONE_SIGHAND, and CLONE_VM can be specified in flags if
-	// the caller is single threaded (i.e., it is not sharing its address space
-	// with another process or thread). In this case, these flags have no
-	// effect. (Note also that specifying CLONE_THREAD automatically implies
-	// CLONE_VM, and specifying CLONE_VM automatically implies CLONE_SIGHAND.)
-	// If the process is multithreaded, then the use of these flags results in
-	// an error." - unshare(2). This is incorrect (cf.
-	// kernel/fork.c:ksys_unshare()):
-	//
-	//	- CLONE_THREAD does not imply CLONE_VM.
-	//
-	//	- CLONE_SIGHAND implies CLONE_THREAD.
-	//
-	//	- Only CLONE_VM requires that the caller is not sharing its address
-	//		space with another thread. CLONE_SIGHAND requires that the caller is not
-	//		sharing its signal handlers, and CLONE_THREAD requires that the caller
-	//		is the only thread in its thread group.
-	//
-	// Since we don't count the number of tasks using each address space or set
-	// of signal handlers, we reject CLONE_VM and CLONE_SIGHAND altogether.
-	if flags&(linux.CLONE_VM|linux.CLONE_SIGHAND) != 0 {
+func (t *Task) Unshare(flags uint64) error {
+	const threadResources = linux.CLONE_VM | linux.CLONE_SIGHAND | linux.CLONE_THREAD
+	const supportedUnshareFlags = threadResources | linux.CLONE_FS | linux.CLONE_NEWNS |
+		linux.CLONE_FILES | linux.CLONE_SYSVSEM | linux.CLONE_NEWUTS | linux.CLONE_NEWIPC |
+		linux.CLONE_NEWNET | linux.CLONE_NEWUSER | linux.CLONE_NEWPID | linux.CLONE_NEWCGROUP
+	if flags&^supportedUnshareFlags != 0 {
 		return linuxerr.EINVAL
 	}
 	if !t.k.Cgroup2FS().EverMounted() && flags&linux.CLONE_NEWCGROUP != 0 {
 		return linuxerr.EINVAL
 	}
-	if flags&linux.CLONE_THREAD != 0 {
-		t.tg.signalHandlers.mu.Lock()
-		if t.tg.tasksCount != 1 {
-			t.tg.signalHandlers.mu.Unlock()
-			return linuxerr.EINVAL
-		}
-		t.tg.signalHandlers.mu.Unlock()
-		// This isn't racy because we're the only living task, and therefore
-		// the only task capable of creating new ones, in our thread group.
+	if flags&threadResources != 0 && !t.canUnshareThreadResources(flags) {
+		return linuxerr.EINVAL
 	}
 
 	// Prepare new execution context.
@@ -959,6 +981,9 @@ func (t *Task) Unshare(flags int32) error {
 		}
 		if newUserNS != nil {
 			newUserNS.DecRef(t)
+		}
+		if newChildPIDNS != nil {
+			newChildPIDNS.DecRef(t)
 		}
 		if newNetNS != nil {
 			newNetNS.DecRef(t)
@@ -1001,7 +1026,14 @@ func (t *Task) Unshare(flags int32) error {
 		}
 	}
 	if flags&linux.CLONE_NEWPID != 0 {
-		newChildPIDNS = t.tg.pidns.NewChild(t, t.k, creds.UserNamespace)
+		if t.childPIDNamespace != nil && t.childPIDNamespace != t.tg.pidns {
+			return linuxerr.EINVAL
+		}
+		var err error
+		newChildPIDNS, err = t.tg.pidns.NewChild(t, t.k, creds.UserNamespace)
+		if err != nil {
+			return err
+		}
 	}
 	if flags&linux.CLONE_NEWNET != 0 {
 		newNetNS = inet.NewNamespace(t.netns, creds.UserNamespace)
@@ -1012,9 +1044,11 @@ func (t *Task) Unshare(flags int32) error {
 		newUTSNS.SetInode(nsfs.NewInode(t, t.k.nsfsMount, newUTSNS))
 	}
 	if flags&linux.CLONE_NEWIPC != 0 {
-		newIPCNS = NewIPCNamespace(creds.UserNamespace)
-		newIPCNS.InitPosixQueues(t, t.k.VFS(), creds)
-		newIPCNS.SetInode(nsfs.NewInode(t, t.k.nsfsMount, newIPCNS))
+		var err error
+		newIPCNS, err = t.newIPCNamespace(creds.UserNamespace, creds)
+		if err != nil {
+			return err
+		}
 	}
 	if flags&linux.CLONE_NEWCGROUP != 0 {
 		newCgroupNS = newCgroupNamespace(t.Cgroup2(), creds.UserNamespace)
@@ -1030,6 +1064,10 @@ func (t *Task) Unshare(flags int32) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	if newIPCNS != nil {
+		t.exitShm()
 	}
 
 	// Switch to new execution context. Store replaced resources in new* so
@@ -1055,7 +1093,7 @@ func (t *Task) Unshare(flags int32) error {
 		t.fdTable, newFDTable = newFDTable, t.fdTable
 	}
 	if newChildPIDNS != nil {
-		t.childPIDNamespace = newChildPIDNS
+		t.childPIDNamespace, newChildPIDNS = newChildPIDNS, t.childPIDNamespace
 	}
 	if newNetNS != nil {
 		t.netns, newNetNS = newNetNS, t.netns

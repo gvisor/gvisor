@@ -66,6 +66,15 @@ const (
 	TaskExitDead
 )
 
+// ShmCreator marks Task as a shared memory creator.
+func (*Task) ShmCreator() {}
+
+func (t *Task) exitShm() {
+	if ipcns := t.k.rootIPCNamespace; ipcns != nil {
+		ipcns.ShmRegistry().CreatorExit(t, t)
+	}
+}
+
 // String implements fmt.Stringer.
 func (t TaskExitState) String() string {
 	switch t {
@@ -336,6 +345,8 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	if taskMM != nil {
 		taskMM.DecUsers(t)
 	}
+
+	t.exitShm()
 
 	// Releasing the MM unblocks a blocked CLONE_VFORK parent.
 	t.unstopVforkParent()

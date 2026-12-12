@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
@@ -56,6 +57,15 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		Map32Bit:  opts.Map32Bit,
 	})
 	if err != nil {
+		if _, ok := opts.Mappable.(*shm.Shm); ok && opts.Fixed && err == linuxerr.ENOMEM {
+			ar, valid := opts.Addr.ToRange(opts.Length)
+			switch {
+			case opts.NoReplace && valid && !mm.vmas.IsEmptyRange(ar):
+				err = linuxerr.EEXIST
+			case opts.Addr < mm.p.MinUserAddress() && !auth.CredentialsFromContext(ctx).HasRootCapability(linux.CAP_SYS_RAWIO):
+				err = linuxerr.EPERM
+			}
+		}
 		// Can't force without opts.Unmap and opts.Fixed.
 		if opts.Force && opts.Unmap && opts.Fixed {
 			addr = opts.Addr
@@ -74,18 +84,15 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
 	}
 
-	if opts.MLockMode != memmap.MLockNone {
+	mlockMode := max(opts.MLockMode, mm.defMLockMode)
+	if mlockMode != memmap.MLockNone {
 		// Check against RLIMIT_MEMLOCK.
 		if !auth.CredentialsFromContext(ctx).HasRootCapability(linux.CAP_IPC_LOCK) {
 			mlockLimit := limits.FromContext(ctx).Get(limits.MemoryLocked).Cur
-			if mlockLimit == 0 {
+			if opts.MLockMode != memmap.MLockNone && mlockLimit == 0 {
 				return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.EPERM
 			}
-			newLockedAS := mm.lockedAS + opts.Length
-			if opts.Unmap {
-				newLockedAS -= mm.mlockedBytesRangeLocked(ar)
-			}
-			if newLockedAS > mlockLimit {
+			if mm.lockedAS+opts.Length > mlockLimit {
 				return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.EAGAIN
 			}
 		}
@@ -131,7 +138,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		isStack:        opts.Stack,
 		eagerForkCopy:  opts.EagerForkCopy,
 		sealed:         opts.Sealed,
-		mlockMode:      opts.MLockMode,
+		mlockMode:      mlockMode,
 		numaPolicy:     linux.MPOL_DEFAULT,
 		id:             opts.MappingIdentity,
 		name:           opts.Name,
@@ -143,11 +150,61 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	if v.isPrivateDataLocked() {
 		mm.dataAS += opts.Length
 	}
-	if opts.MLockMode != memmap.MLockNone {
+	if mlockMode != memmap.MLockNone {
 		mm.lockedAS += opts.Length
 	}
 
 	return vseg, ar, droppedIDs, nil
+}
+
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) mayExpandVMALocked(ctx context.Context, v *vma, length uint64) bool {
+	ls := limits.FromContext(ctx)
+	if mm.usageAS+length > ls.Get(limits.AS).Cur {
+		return false
+	}
+	if length == 0 || !v.isPrivateDataLocked() {
+		return true
+	}
+	limit := ls.Get(limits.Data)
+	if limit.Cur == 0 {
+		limit.Cur = limit.Max
+	}
+	return mm.dataAS+length <= limit.Cur
+}
+
+// +checklocks:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) growVMALocked(ctx context.Context, seg vmaIterator, start hostarch.Addr, length uint64) error {
+	ar, ok := start.ToRange(length)
+	gap := seg.NextGap()
+	if !ok || !mm.applicationAddrRange().IsSupersetOf(ar) || !gap.Range().IsSupersetOf(ar) {
+		return linuxerr.ENOMEM
+	}
+	v := seg.ValuePtr()
+	if !mm.mayExpandVMALocked(ctx, v, length) {
+		return linuxerr.ENOMEM
+	}
+
+	if _, isShm := v.mappable.(*shm.Shm); v.mappable != nil && !isShm {
+		if err := v.mappable.AddMapping(ctx, mm, ar, seg.mappableRange().End, v.canWriteMappableLocked()); err != nil {
+			return err
+		}
+	}
+	mm.usageAS += length
+	if v.isPrivateDataLocked() {
+		mm.dataAS += length
+	}
+	if v.mlockMode != memmap.MLockNone {
+		mm.lockedAS += length
+	}
+	seg.SetEnd(ar.End)
+	gap.node.updateMaxGapLeaf()
+	seg = mm.vmas.MergeNext(seg)
+	if seg.ValuePtr().mlockMode == memmap.MLockEager {
+		mm.populateVMA(ctx, seg, ar, memmap.PlatformEffectCommit)
+	}
+	return nil
 }
 
 type findAvailableOpts struct {
@@ -454,10 +511,12 @@ func (mm *MemoryManager) removeVMAsLocked(ctx context.Context, ar hostarch.AddrR
 			panic(fmt.Sprintf("invalid ar: %v", ar))
 		}
 	}
-	// RemoveRangeWith invokes this callback synchronously, so this method's
-	// entry ownership contract covers its updates. checklocks does not
-	// propagate that contract into a passed callback.
-	vgap := mm.vmas.RemoveRangeWith(ar, func(vseg vmaIterator) {
+	vseg, vgap := mm.vmas.Find(ar.Start)
+	if !vseg.Ok() {
+		vseg = vgap.NextSegment()
+	}
+	for vseg.Ok() && vseg.Start() < ar.End {
+		vseg = mm.vmas.isolate(ctx, vseg, ar)
 		vmaAR := vseg.Range()
 		vma := vseg.ValuePtr()
 		if vma.mappable != nil {
@@ -466,14 +525,16 @@ func (mm *MemoryManager) removeVMAsLocked(ctx context.Context, ar hostarch.AddrR
 		if vma.id != nil {
 			droppedIDs = append(droppedIDs, vma.id)
 		}
-		mm.usageAS -= uint64(vmaAR.Length()) // +checklocksignore
+		mm.usageAS -= uint64(vmaAR.Length())
 		if vma.isPrivateDataLocked() {
-			mm.dataAS -= uint64(vmaAR.Length()) // +checklocksignore
+			mm.dataAS -= uint64(vmaAR.Length())
 		}
 		if vma.mlockMode != memmap.MLockNone {
-			mm.lockedAS -= uint64(vmaAR.Length()) // +checklocksignore
+			mm.lockedAS -= uint64(vmaAR.Length())
 		}
-	})
+		vgap = mm.vmas.Remove(vseg)
+		vseg = vgap.NextSegment()
+	}
 	return vgap, droppedIDs
 }
 
@@ -521,6 +582,66 @@ func (v *vma) isPrivateDataLocked() bool {
 	return v.realPerms.Write && v.private && !v.growsDown
 }
 
+func (s *vmaSet) isolate(ctx context.Context, seg vmaIterator, ar hostarch.AddrRange) vmaIterator {
+	if m, ok := seg.ValuePtr().mappable.(*shm.Shm); ok {
+		if seg.Start() < ar.Start {
+			m.OpenMapping(ctx)
+		}
+		if seg.End() > ar.End {
+			m.OpenMapping(ctx)
+		}
+	}
+	return s.Isolate(seg, ar)
+}
+
+func (s *vmaSet) modify(ctx context.Context, seg vmaIterator, ar hostarch.AddrRange, update func(*vma)) vmaIterator {
+	v := seg.ValuePtr()
+	if _, ok := v.mappable.(*shm.Shm); !ok || ar.IsSupersetOf(seg.Range()) {
+		seg = s.Isolate(seg, ar)
+		update(seg.ValuePtr())
+		return seg
+	}
+
+	changed := v.copy()
+	update(&changed)
+	switch {
+	case ar.Start <= seg.Start() && ar.End < seg.End():
+		prev, _ := seg.PrevNonEmpty()
+		if prev.Ok() && prev.ValuePtr().compatible(prev.Range(), &changed) {
+			v.off = seg.mappableOffsetAt(ar.End)
+			seg.SetStart(ar.End)
+			prev.SetEnd(ar.End)
+			return prev
+		}
+	case seg.Start() < ar.Start && seg.End() <= ar.End:
+		next, _ := seg.NextNonEmpty()
+		if next.Ok() && changed.compatible(seg.Range(), next.ValuePtr()) {
+			next.ValuePtr().off = seg.mappableOffsetAt(ar.Start)
+			seg.SetEnd(ar.Start)
+			next.SetStart(ar.Start)
+			return next
+		}
+	}
+	seg = s.isolate(ctx, seg, ar)
+	changed.off = seg.ValuePtr().off
+	seg.SetValue(changed)
+	return seg
+}
+
+func (s *vmaSet) insertNew(ctx context.Context, gap vmaGapIterator, ar hostarch.AddrRange, v vma) vmaIterator {
+	m, ok := v.mappable.(*shm.Shm)
+	if !ok {
+		return s.Insert(gap, ar, v)
+	}
+	v.shmNewRange = true
+	seg := s.Insert(gap, ar, v)
+	if seg.ValuePtr().shmNewRange {
+		m.OpenMapping(ctx)
+		seg.ValuePtr().shmNewRange = false
+	}
+	return seg
+}
+
 // vmaSetFunctions implements segment.Functions for vmaSet.
 type vmaSetFunctions struct{}
 
@@ -539,25 +660,37 @@ func (vmaSetFunctions) ClearValue(vma *vma) {
 	atomic.StoreUintptr(&vma.lastFault, 0)
 }
 
+func (v *vma) compatible(ar hostarch.AddrRange, next *vma) bool {
+	return v.mappable == next.mappable &&
+		(v.mappable == nil || v.off+uint64(ar.Length()) == next.off) &&
+		v.realPerms == next.realPerms &&
+		v.maxPerms == next.maxPerms &&
+		v.private == next.private &&
+		v.growsDown == next.growsDown &&
+		v.isStack == next.isStack &&
+		v.mlockMode == next.mlockMode &&
+		v.numaPolicy == next.numaPolicy &&
+		v.numaNodemask == next.numaNodemask &&
+		v.dontfork == next.dontfork &&
+		v.dontdump == next.dontdump &&
+		v.eagerForkCopy == next.eagerForkCopy &&
+		v.sealed == next.sealed &&
+		v.id == next.id &&
+		v.name == next.name &&
+		v.nameMut == next.nameMut
+}
+
+// Merge implements segment.Functions.Merge.
 func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
-	if vma1.mappable != vma2.mappable ||
-		(vma1.mappable != nil && vma1.off+uint64(ar1.Length()) != vma2.off) ||
-		vma1.realPerms != vma2.realPerms ||
-		vma1.maxPerms != vma2.maxPerms ||
-		vma1.private != vma2.private ||
-		vma1.growsDown != vma2.growsDown ||
-		vma1.isStack != vma2.isStack ||
-		vma1.mlockMode != vma2.mlockMode ||
-		vma1.numaPolicy != vma2.numaPolicy ||
-		vma1.numaNodemask != vma2.numaNodemask ||
-		vma1.dontfork != vma2.dontfork ||
-		vma1.dontdump != vma2.dontdump ||
-		vma1.eagerForkCopy != vma2.eagerForkCopy ||
-		vma1.sealed != vma2.sealed ||
-		vma1.id != vma2.id ||
-		vma1.name != vma2.name ||
-		vma1.nameMut != vma2.nameMut {
+	if !vma1.compatible(ar1, &vma2) {
 		return vma{}, false
+	}
+
+	if _, ok := vma2.mappable.(*shm.Shm); ok {
+		if !vma1.shmNewRange && !vma2.shmNewRange {
+			return vma{}, false
+		}
+		vma1.shmNewRange = false
 	}
 
 	if vma2.id != nil {

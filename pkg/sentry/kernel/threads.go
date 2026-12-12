@@ -19,8 +19,10 @@ import (
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -282,10 +284,21 @@ func (ns *PIDNamespace) Type() string {
 
 // NewChild returns a new, empty PID namespace that is a child of ns. Authority
 // over the new PID namespace is controlled by userns.
-func (ns *PIDNamespace) NewChild(ctx context.Context, k *Kernel, userns *auth.UserNamespace) *PIDNamespace {
+func (ns *PIDNamespace) NewChild(ctx context.Context, k *Kernel, userns *auth.UserNamespace) (*PIDNamespace, error) {
+	if !userns.IsWithin(ns.userns) {
+		return nil, linuxerr.EINVAL
+	}
+	const maxPIDNamespaceLevel = 32
+	level := 0
+	for parent := ns; parent != nil; parent = parent.parent {
+		level++
+	}
+	if level > maxPIDNamespaceLevel {
+		return nil, linuxerr.ENOSPC
+	}
 	pidns := newPIDNamespace(ns.owner, ns, userns)
 	pidns.InitInode(ctx, k)
-	return pidns
+	return pidns, nil
 }
 
 // ReserveInitTID marks initTID as used without assigning it to a task. ns then
@@ -535,6 +548,10 @@ type threadGroupNode struct {
 	// TID.
 	pidWithinNS atomicbitops.Int32
 
+	// pids is the thread group's ID in pidns and every ancestor. It is set
+	// when the leader is assigned TIDs and is immutable thereafter.
+	pids *threadGroupPIDs
+
 	// eventQueue is notified whenever a event of interest to Task.Wait occurs
 	// in a child of this thread group, or a ptrace tracee of a task in this
 	// thread group. Events are defined in task_exit.go.
@@ -664,6 +681,23 @@ func (tg *ThreadGroup) WithTaskSetRLock(f func()) {
 // If tg's leader is dead, ID returns 0.
 func (tg *ThreadGroup) ID() ThreadID {
 	return ThreadID(tg.pidWithinNS.Load())
+}
+
+// threadGroupPIDs records a thread group's ID in every PID namespace in which
+// it is visible, like Linux's struct pid. The IDs remain valid after the
+// thread group is reaped. ids must not be modified, and its keys must not be
+// dereferenced.
+//
+// +stateify savable
+type threadGroupPIDs struct {
+	ids map[*PIDNamespace]ThreadID
+}
+
+var _ shm.PID = (*threadGroupPIDs)(nil)
+
+// IDIn implements shm.PID.IDIn.
+func (p *threadGroupPIDs) IDIn(ctx context.Context) int32 {
+	return int32(p.ids[PIDNamespaceFromContext(ctx)])
 }
 
 // A taskNode defines the relationship between a task and the rest of the
