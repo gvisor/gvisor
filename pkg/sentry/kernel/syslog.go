@@ -16,107 +16,412 @@ package kernel
 
 import (
 	"fmt"
-	"math/rand"
+	"strings"
+	"time"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// syslog represents a sentry-global kernel log.
-//
-// Currently, it contains only fun messages for a dmesg easter egg.
+const (
+	// KernelLogBufLen is the kernel log's text budget in bytes.
+	KernelLogBufLen = 128 << 10
+
+	// KernelLogRecordMax bounds record text and /dev/kmsg write payloads.
+	KernelLogRecordMax = 1024
+
+	maxKernelLogRecords = KernelLogBufLen / 32
+
+	kernelLogFormattedMax = 2048
+)
+
+// Kernel message severity levels.
+const (
+	LogEmerg = iota
+	LogAlert
+	LogCrit
+	LogErr
+	LogWarning
+	LogNotice
+	LogInfo
+	LogDebug
+)
+
+// KernelLog is the guest's log for one Kernel. It never reads from the host's
+// kernel log or forwards guest writes to the host log.
 //
 // +stateify savable
-type syslog struct {
-	mu sync.Mutex `state:"nosave"`
+type KernelLog struct {
+	clock         *Timekeeper
+	queue         waiter.Queue
+	dmesgRestrict atomicbitops.Bool
+	devkmsgMode   atomicbitops.Int32
 
-	// msg is the syslog message buffer. It is lazily initialized.
-	//
+	mu sync.Mutex `state:"nosave"`
+	// Live records are indexed by sequence number modulo len(records).
 	// +checklocks:mu
-	msg []byte
+	records []KernelLogRecord
+	// +checklocks:mu
+	usedBytes int
+	// +checklocks:mu
+	firstSeq uint64
+	// +checklocks:mu
+	nextSeq uint64
+	// +checklocks:mu
+	clearSeq uint64
+	// +checklocks:mu
+	syslogSeq uint64
+	// +checklocks:mu
+	syslogPartial int
+	// +checklocks:mu
+	levels [4]int32
+	// +checklocks:mu
+	savedConsole int32
+	// +checklocks:mu
+	hasSavedConsole bool
 }
 
-// Log returns a copy of the syslog.
+// KernelLogRecord is one retained message, excluding the terminating newline.
 //
-// +checklocksexclude:s.mu
-func (s *syslog) Log() []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// +stateify savable
+type KernelLogRecord struct {
+	Seq      uint64
+	usec     int64
+	priority uint16
+	text     string
+}
 
-	if s.msg != nil {
-		// Already initialized, just return a copy.
-		o := make([]byte, len(s.msg))
-		copy(o, s.msg)
-		return o
+// Printk appends Sentry-generated text with the given severity. Each line is
+// stored as a separate record.
+func (l *KernelLog) Printk(level int, text string) {
+	l.emit(0, level, text)
+}
+
+// Printkf appends a formatted Sentry message with the given severity.
+func (l *KernelLog) Printkf(level int, format string, args ...any) {
+	l.Printk(level, fmt.Sprintf(format, args...))
+}
+
+func (l *KernelLog) emit(facility, level int, text string) {
+	l.mu.Lock()
+	record := l.newRecordLocked(facility, level)
+	cloneLines := len(text) > KernelLogRecordMax
+	text = strings.TrimSuffix(text, "\n")
+	for {
+		line, rest, more := strings.Cut(text, "\n")
+		line = line[:min(len(line), KernelLogRecordMax)]
+		if cloneLines {
+			line = strings.Clone(line)
+		}
+		record.text = line
+		l.appendLocked(record)
+		if !more {
+			break
+		}
+		text = rest
 	}
+	l.mu.Unlock()
+	l.queue.Notify(waiter.ReadableEvents | waiter.EventErr | waiter.EventPri)
+}
 
-	// Not initialized, create message.
-	allMessages := []string{
-		"Synthesizing system calls...",
-		"Mounting deweydecimalfs...",
-		"Moving files to filing cabinet...",
-		"Digging up root...",
-		"Constructing home...",
-		"Segmenting fault lines...",
-		"Creating bureaucratic processes...",
-		"Searching for needles in stacks...",
-		"Preparing for the zombie uprising...",
-		"Feeding the init monster...",
-		"Creating cloned children...",
-		"Daemonizing children...",
-		"Waiting for children...",
-		"Gathering forks...",
-		"Committing treasure map to memory...",
-		"Reading process obituaries...",
-		"Searching for socket adapter...",
-		"Creating process schedule...",
-		"Generating random numbers by fair dice roll...",
-		"Rewriting operating system in Javascript...",
-		"Reticulating splines...",
-		"Consulting tar man page...",
-		"Forking spaghetti code...",
-		"Checking naughty and nice process list...",
-		"Checking naughty and nice process list...", // Check it up to twice.
-		"Granting licence to kill(2)...",            // British spelling for British movie.
-		"Letting the watchdogs out...",
-		"Conjuring /dev/null black hole...",
-		"Adversarially training Redcode AI...",
-		"Singleplexing /dev/ptmx...",
-		"Recruiting cron-ies...",
-		"Verifying that no non-zero bytes made their way into /dev/zero...",
-		"Accelerating teletypewriter to 9600 baud...",
-		"DeFUSEing fork bombs...",
-		"Deleting VFS and rebuilding it from scratch...",
-		"Asking an AI agent to fix the bugs...",
-		"Rewriting the kernel in Rust...",
-		"Politicking the oom killer...",
+// +checklocks:l.mu
+func (l *KernelLog) newRecordLocked(facility, level int) KernelLogRecord {
+	if level < 0 {
+		level = int(l.levels[1])
 	}
-
-	selectMessage := func() string {
-		i := rand.Intn(len(allMessages))
-		m := allMessages[i]
-
-		// Delete the selected message.
-		allMessages[i] = allMessages[len(allMessages)-1]
-		allMessages = allMessages[:len(allMessages)-1]
-
-		return m
+	return KernelLogRecord{
+		usec:     int64(l.uptime() / time.Microsecond),
+		priority: uint16(facility<<3 | (level & 7)),
 	}
+}
 
-	const format = "<6>[%11.6f] %s\n"
+func (l *KernelLog) uptime() time.Duration {
+	return max(0, time.Duration(l.clock.monotonicClock.Now().Nanoseconds()))
+}
 
-	s.msg = append(s.msg, []byte(fmt.Sprintf(format, 0.0, "Starting gVisor..."))...)
-
-	time := 0.1
-	for i := 0; i < 10; i++ {
-		time += rand.Float64() / 2
-		s.msg = append(s.msg, []byte(fmt.Sprintf(format, time, selectMessage()))...)
+// +checklocks:l.mu
+func (l *KernelLog) appendLocked(rec KernelLogRecord) {
+	// Account for both short-message bursts and total payload size.
+	for l.usedBytes+len(rec.text) > KernelLogBufLen || l.nextSeq-l.firstSeq == maxKernelLogRecords {
+		i := l.firstSeq % uint64(len(l.records))
+		l.usedBytes -= len(l.records[i].text)
+		l.records[i] = KernelLogRecord{}
+		l.firstSeq++
 	}
+	if l.nextSeq-l.firstSeq == uint64(len(l.records)) {
+		records := make([]KernelLogRecord, max(16, 2*len(l.records)))
+		for seq := l.firstSeq; seq < l.nextSeq; seq++ {
+			records[seq%uint64(len(records))] = l.recordLocked(seq)
+		}
+		l.records = records
+	}
+	rec.Seq = l.nextSeq
+	l.records[l.nextSeq%uint64(len(l.records))] = rec
+	l.nextSeq++
+	l.usedBytes += len(rec.text)
+}
 
-	time += rand.Float64() / 2
-	s.msg = append(s.msg, []byte(fmt.Sprintf(format, time, "Ready!"))...)
+// +checklocks:l.mu
+func (l *KernelLog) recordLocked(seq uint64) KernelLogRecord {
+	return l.records[seq%uint64(len(l.records))]
+}
 
-	// Return a copy.
-	o := make([]byte, len(s.msg))
-	copy(o, s.msg)
-	return o
+// FirstSeq returns the oldest retained record's sequence, or NextSeq if empty.
+func (l *KernelLog) FirstSeq() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.firstSeq
+}
+
+// NextSeq returns the sequence number of the next append.
+func (l *KernelLog) NextSeq() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.nextSeq
+}
+
+// ClearSeq returns the sequence number recorded by the last syslog clear.
+func (l *KernelLog) ClearSeq() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.clearSeq
+}
+
+// Lookup returns the first retained record at or after seq.
+func (l *KernelLog) Lookup(seq uint64) (KernelLogRecord, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if seq >= l.nextSeq {
+		return KernelLogRecord{}, false
+	}
+	return l.recordLocked(max(seq, l.firstSeq)), true
+}
+
+// Clear hides current records from subsequent syslog snapshots without
+// discarding them from the stream or /dev/kmsg readers.
+func (l *KernelLog) Clear() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.clearSeq = l.nextSeq
+}
+
+// EventRegister registers a waiter for records appended to the log.
+func (l *KernelLog) EventRegister(e *waiter.Entry) error {
+	l.queue.EventRegister(e)
+	return nil
+}
+
+// EventUnregister removes a previously registered waiter.
+func (l *KernelLog) EventUnregister(e *waiter.Entry) {
+	l.queue.EventUnregister(e)
+}
+
+// DmesgRestrict returns the kernel.dmesg_restrict setting.
+func (l *KernelLog) DmesgRestrict() bool {
+	return l.dmesgRestrict.Load()
+}
+
+// SetDmesgRestrict sets kernel.dmesg_restrict.
+func (l *KernelLog) SetDmesgRestrict(restrict bool) {
+	l.dmesgRestrict.Store(restrict)
+}
+
+// CanReadKernelLog reports whether creds can perform restricted log operations.
+func (k *Kernel) CanReadKernelLog(creds *auth.Credentials) bool {
+	return creds.HasCapabilityIn(linux.CAP_SYSLOG, k.rootUserNamespace) || creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, k.rootUserNamespace)
+}
+
+// PrintkLevels returns the current, default-message, minimum, and default
+// console log levels, in /proc/sys/kernel/printk order.
+func (l *KernelLog) PrintkLevels() [4]int32 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.levels
+}
+
+// SetPrintkLevels changes the supplied prefix of /proc/sys/kernel/printk.
+func (l *KernelLog) SetPrintkLevels(levels []int32) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	copy(l.levels[:], levels)
+}
+
+// SetConsoleLevel sets the current console level to a requested level of 1..8,
+// subject to the configured minimum.
+func (l *KernelLog) SetConsoleLevel(level int32) bool {
+	if level < 1 || level > 8 {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.levels[0] = max(level, l.levels[2])
+	l.hasSavedConsole = false
+	return true
+}
+
+// ConsoleOff selects the minimum console level, saving the previous setting.
+func (l *KernelLog) ConsoleOff() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.hasSavedConsole {
+		l.savedConsole = l.levels[0]
+		l.hasSavedConsole = true
+	}
+	l.levels[0] = l.levels[2]
+}
+
+// ConsoleOn restores the level saved by ConsoleOff.
+func (l *KernelLog) ConsoleOn() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.hasSavedConsole {
+		l.levels[0] = l.savedConsole
+		l.hasSavedConsole = false
+	}
+}
+
+// SyslogSnapshot copies the newest whole records that fit in size bytes.
+// copyRecord must not retain the bytes passed to it.
+func (l *KernelLog) SyslogSnapshot(size int, copyRecord func([]byte) error) (int, error) {
+	n, _, err := l.copySyslogSnapshot(size, copyRecord)
+	return n, err
+}
+
+// ClearSyslogSnapshot copies the snapshot and clears up to the resulting cursor.
+// On a copy error it leaves the faulting record visible. copyRecord must not
+// retain the bytes passed to it.
+func (l *KernelLog) ClearSyslogSnapshot(size int, copyRecord func([]byte) error) (int, error) {
+	n, seq, err := l.copySyslogSnapshot(size, copyRecord)
+	l.mu.Lock()
+	l.clearSeq = seq
+	l.mu.Unlock()
+	return n, err
+}
+
+func (l *KernelLog) copySyslogSnapshot(size int, copyRecord func([]byte) error) (int, uint64, error) {
+	l.mu.Lock()
+	oldest := max(l.firstSeq, l.clearSeq)
+	seq, total := l.nextSeq, 0
+	for seq > oldest {
+		n := l.recordLocked(seq - 1).syslogLen()
+		if n > size-total {
+			break
+		}
+		total += n
+		seq--
+	}
+	l.mu.Unlock()
+
+	var buf [kernelLogFormattedMax]byte
+	copied := 0
+	for {
+		rec, ok := l.Lookup(seq)
+		if !ok {
+			return copied, seq, nil
+		}
+		line := rec.appendSyslog(buf[:0])
+		if len(line) > size-copied {
+			// A record that arrived during the dump need not fit. Like
+			// Linux syslog_print_all, leave the preceding record visible.
+			if seq != 0 {
+				seq--
+			}
+			return copied, seq, nil
+		}
+		if err := copyRecord(line); err != nil {
+			return 0, seq, err
+		}
+		copied += len(line)
+		seq = rec.Seq + 1
+	}
+}
+
+// ReadSyslog consumes one attempted record or fragment before each copy,
+// including a faulting copy. copyRecord must not retain its argument.
+// With a positive size, (0, nil) means the caller can wait and retry.
+func (l *KernelLog) ReadSyslog(size int, copyRecord func([]byte) error) (int, error) {
+	var buf [kernelLogFormattedMax]byte
+	copied := 0
+	for copied < size {
+		l.mu.Lock()
+		if l.syslogSeq < l.firstSeq {
+			l.syslogSeq = l.firstSeq
+			l.syslogPartial = 0
+		}
+		if l.syslogSeq == l.nextSeq {
+			l.mu.Unlock()
+			break
+		}
+		line := l.recordLocked(l.syslogSeq).appendSyslog(buf[:0])[l.syslogPartial:]
+		switch {
+		case len(line) <= size-copied:
+			l.syslogSeq++
+			l.syslogPartial = 0
+		case copied == 0:
+			line = line[:size]
+			l.syslogPartial += size
+		default:
+			l.mu.Unlock()
+			return copied, nil
+		}
+		l.mu.Unlock()
+		if err := copyRecord(line); err != nil {
+			if copied == 0 {
+				return 0, err
+			}
+			return copied, nil
+		}
+		copied += len(line)
+	}
+	return copied, nil
+}
+
+// SyslogUnreadSize returns the number of unread bytes in the global stream.
+func (l *KernelLog) SyslogUnreadSize() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var total int
+	if l.syslogSeq >= l.firstSeq {
+		total -= l.syslogPartial
+	}
+	for seq := max(l.firstSeq, l.syslogSeq); seq < l.nextSeq; seq++ {
+		total += l.recordLocked(seq).syslogLen()
+	}
+	return total
+}
+
+func (r KernelLogRecord) appendSyslog(dst []byte) []byte {
+	var prefixBuf [32]byte
+	prefix := fmt.Appendf(prefixBuf[:0], "<%d>[%5d.%06d] ", r.priority, r.usec/1e6, r.usec%1e6)
+	limit := len(dst) + kernelLogFormattedMax - 1
+	text := r.text
+	for {
+		line, rest, more := strings.Cut(text, "\n")
+		if len(dst)+len(prefix)+len(line)+1 > limit {
+			return dst
+		}
+		dst = append(dst, prefix...)
+		dst = append(dst, line...)
+		dst = append(dst, '\n')
+		if !more {
+			return dst
+		}
+		text = rest
+	}
+}
+
+// syslogLen estimates the complete multiline encoding before formatting truncation.
+func (r KernelLogRecord) syslogLen() int {
+	digits := func(n int64) int {
+		d := 1
+		for ; n >= 10; n /= 10 {
+			d++
+		}
+		return d
+	}
+	prefixLen := 12 + digits(int64(r.priority)) + max(5, digits(r.usec/1e6))
+	return prefixLen*(strings.Count(r.text, "\n")+1) + len(r.text) + 1
 }
