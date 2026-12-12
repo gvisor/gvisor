@@ -704,6 +704,25 @@ func TestExtensionsRequireCreateOptions(t *testing.T) {
 	}
 }
 
+func TestListingOmitsZeroSkbInfoFields(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "hosts", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.CadtFlags = GivenCadtFlags, CadtWithSkbinfo
+	})
+	const skbFields = HasSkbMark | HasSkbPrio | HasSkbQueue
+	for _, fields := range []Present{0, HasSkbMark, HasSkbPrio, HasSkbQueue} {
+		e := hostElem("192.0.2.1")
+		e.Has |= fields
+		e.SkbMark, e.SkbPrio, e.SkbQueue = 0xff, 11, 2
+		if got := uadt(r, "hosts", AdtAdd, e, FlagExist); got != 0 {
+			t.Fatalf("add with fields %x = %d", fields, got)
+		}
+		if got := listAll(t, r, "hosts"); len(got) != 1 || got[0].Has&skbFields != fields {
+			t.Errorf("listed %+v, want skbinfo fields %x", got, fields)
+		}
+	}
+}
+
 func TestCountersCommentAndListing(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "full", "hash:ip", FamilyIPv4, func(p *CreateParams) {
