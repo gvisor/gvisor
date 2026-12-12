@@ -160,6 +160,21 @@ func TestPrintGraphSparseBackingArray(t *testing.T) {
 	}
 }
 
+func TestPrintGraphPointerSharedWithEmptySlice(t *testing.T) {
+	backing := make([][4096]byte, 1)
+	x := [2]any{backing[:0], &backing[0]}
+	raw := encodeRawGraph(t, &x)
+	var out strings.Builder
+	if err := PrintGraph(&out, raw, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"g0r1[:0:1]", "interface(*[4096]uint8){g0r1}", "g0r1 = [1]{}"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %s", want, out.String())
+		}
+	}
+}
+
 func TestPrintGraphPointerIntoSpareCapacity(t *testing.T) {
 	backing := make([]string, 8)
 	backing[0], backing[7] = "first", "last"
