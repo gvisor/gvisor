@@ -358,11 +358,32 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 
 	fs.releaseDevMinors(prevDevMinors)
 
+	for d := range fs.savedDentryRW {
+		if d.inode.isRegularFile() && d.inode.mmapFD.Load() < 0 {
+			if err := d.restoreMappedCache(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
 	// Discard state only required during restore.
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
 
 	return nil
+}
+
+func (d *dentry) restoreMappedCache(ctx context.Context) error {
+	for {
+		mr, owner, ok := d.inode.mmapFile.TakeRetainedCharge()
+		if !ok {
+			return nil
+		}
+		chargeCtx := context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, owner)
+		if _, err := d.Translate(chargeCtx, mr, mr, hostarch.Read); err != nil {
+			return fmt.Errorf("restoring mapped cache for %q: %w", d.name, err)
+		}
+	}
 }
 
 // validateRestoredFileType returns an error if the remote file with the given

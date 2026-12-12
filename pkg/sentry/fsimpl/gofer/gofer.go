@@ -44,6 +44,7 @@ package gofer
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"strconv"
 	"strings"
@@ -1758,6 +1759,7 @@ func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
 				// mm/memory.c:unmap_mapping_range(evencows=1).
 				InvalidatePrivate: true,
 			})
+			i.mmapFile.ReleaseRetainedCharges(memmap.MappableRange{Start: newpgend, End: oldpgend})
 			i.mapsMu.Unlock()
 		}
 		// We are now guaranteed that there are no translations of
@@ -2559,6 +2561,7 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 		// d.inode.handleMu in the lock order.
 		d.inode.mapsMu.Lock()
 		d.inode.mappings.InvalidateAll(memmap.InvalidateOpts{})
+		d.inode.mmapFile.ReleaseRetainedCharges(memmap.MappableRange{End: math.MaxUint64})
 		d.inode.mapsMu.Unlock()
 	}
 	for _, fd := range fdsToClose {

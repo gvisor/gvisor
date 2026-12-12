@@ -25,6 +25,8 @@ func (f *MmapCachedFile) afterLoad(context.Context) {
 	f.fd.RacyStore(-1)
 }
 
+func (*MmapCachedFile) StableMapping() bool { return true }
+
 // afterLoad is invoked by stateify.
 func (a *MappedFileAccounting) afterLoad(context.Context) {
 	a.mu.Lock()

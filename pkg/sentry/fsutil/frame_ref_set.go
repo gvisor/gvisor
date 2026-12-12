@@ -29,8 +29,9 @@ import (
 // +stateify savable
 type FrameRefSegInfo struct {
 	// refs indicates the reference count of the segment.
-	refs  uint64
-	owner *usage.MappedCharge
+	refs     uint64
+	owner    *usage.MappedCharge
+	retained bool
 }
 
 // FrameRefSetFunctions implements segment.Functions for FrameRefSet.
@@ -103,13 +104,80 @@ func (a *MappedFileAccounting) DecRef(fr memmap.FileRange) {
 
 	for seg.Ok() && seg.Start() < fr.End {
 		seg = s.Isolate(seg, fr)
-		if old := seg.ValuePtr().refs; old == 1 {
+		info := seg.ValuePtr()
+		info.refs--
+		if info.refs == 0 && !info.retained {
 			usage.MemoryAccounting.DecMapped(seg.Range().Length(), seg.ValuePtr().owner)
 			seg = s.Remove(seg).NextSegment()
 		} else {
-			seg.ValuePtr().refs--
 			seg = seg.NextSegment()
 		}
 	}
 	s.MergeOutsideRange(fr)
+}
+
+func (f *MmapCachedFile) RetainMappedCharges() {
+	f.refsMu.Lock()
+	defer f.refsMu.Unlock()
+	a := f.memAcct
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for seg := a.frames.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		seg.ValuePtr().retained = true
+	}
+}
+
+func (f *MmapCachedFile) ReleaseRetainedCharges(mr memmap.MappableRange) {
+	f.refsMu.Lock()
+	defer f.refsMu.Unlock()
+	a := f.memAcct
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	fr := memmap.FileRange{Start: mr.Start, End: mr.End}
+	s := &a.frames
+	for seg := s.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; {
+		if !seg.ValuePtr().retained {
+			seg = seg.NextSegment()
+			continue
+		}
+		seg = s.Isolate(seg, fr)
+		info := seg.ValuePtr()
+		info.retained = false
+		if info.refs == 0 {
+			usage.MemoryAccounting.DecMapped(seg.Range().Length(), info.owner)
+			seg = s.Remove(seg).NextSegment()
+		} else {
+			seg = seg.NextSegment()
+		}
+	}
+	s.MergeOutsideRange(fr)
+}
+
+func (f *MmapCachedFile) TakeRetainedCharge() (memmap.MappableRange, uint32, bool) {
+	f.refsMu.Lock()
+	defer f.refsMu.Unlock()
+	a := f.memAcct
+	if a == nil {
+		return memmap.MappableRange{}, 0, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	seg := a.frames.FirstSegment()
+	if !seg.Ok() {
+		return memmap.MappableRange{}, 0, false
+	}
+	info := seg.Value()
+	if !info.retained || info.refs != 0 {
+		panic("cannot transfer a live host mapping to the page cache")
+	}
+	mr := memmap.MappableRange{Start: seg.Start(), End: seg.End()}
+	a.frames.Remove(seg)
+	usage.MemoryAccounting.DecMapped(mr.Length(), info.owner)
+	return mr, info.owner.ID(), true
 }

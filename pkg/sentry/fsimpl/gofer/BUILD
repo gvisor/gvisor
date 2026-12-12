@@ -156,6 +156,7 @@ go_test(
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
+        "//pkg/state",
         "//pkg/sync",
         "//pkg/unet",
         "//pkg/usermem",

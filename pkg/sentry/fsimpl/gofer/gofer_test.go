@@ -15,6 +15,7 @@
 package gofer
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -38,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -740,6 +742,108 @@ func TestRegularFileDirectWriteZeroLength(t *testing.T) {
 			t.Fatalf("PWrite(offset=%#x, len=0) altered cache", offset)
 		}
 	}
+}
+
+type checkpointMappingSpace struct {
+	file memmap.File
+	fr   memmap.FileRange
+}
+
+func (ms *checkpointMappingSpace) Invalidate(ar hostarch.AddrRange, opts memmap.InvalidateOpts) {
+	if ms.file != nil {
+		ms.file.DecRef(ms.fr)
+		ms.file = nil
+	}
+}
+
+func TestGoferCheckpointKeepsFirstMappedOwner(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	page := uint64(hostarch.PageSize)
+	fd, err := memutil.CreateMemFD("checkpoint-mapping", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Ftruncate(fd, int64(page)); err != nil {
+		t.Fatal(err)
+	}
+	const first, second = uint32(89), uint32(90)
+	ctx := context.Background()
+	ar := hostarch.AddrRange{End: hostarch.Addr(page)}
+	mr := memmap.MappableRange{End: page}
+	var a, b checkpointMappingSpace
+	attach := func(d *dentry) {
+		t.Helper()
+		donated, err := unix.Dup(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.inode.mmapFD.Store(int32(donated))
+		d.inode.mmapFile.SetFD(donated)
+		t.Cleanup(d.inode.mmapFile.MappableRelease)
+	}
+	fault := func(d *dentry, ms *checkpointMappingSpace, owner uint32) {
+		t.Helper()
+		chargeCtx := context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, owner)
+		ts, err := d.Translate(chargeCtx, mr, mr, hostarch.Read)
+		if err != nil || len(ts) != 1 {
+			t.Fatalf("Translate = %v, %v", ts, err)
+		}
+		ms.file, ms.fr = ts[0].File, ts[0].FileRange()
+		ms.file.IncRef(chargeCtx, ms.fr)
+	}
+	check := func(want uint64) {
+		t.Helper()
+		x, _ := usage.MemoryAccounting.CopyPerCg(first)
+		y, _ := usage.MemoryAccounting.CopyPerCg(second)
+		if x.Mapped != want || y.Mapped != 0 {
+			t.Errorf("mapped charges = %d, %d; want %d, 0", x.Mapped, y.Mapped, want)
+		}
+	}
+	resume := func(d *dentry) {
+		t.Helper()
+		check(page)
+		fault(d, &b, second)
+		check(page)
+		d.RemoveMapping(ctx, &a, ar, 0, false)
+		check(page)
+		b.Invalidate(ar, memmap.InvalidateOpts{})
+		d.RemoveMapping(ctx, &b, ar, 0, false)
+		check(0)
+	}
+
+	d := &dentry{inode: &inode{fs: &filesystem{}}}
+	attach(d)
+	for _, ms := range []*checkpointMappingSpace{&a, &b} {
+		if err := d.AddMapping(ctx, ms, ar, 0, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fault(d, &a, first)
+	fault(d, &b, second)
+	for range 2 {
+		if err := d.InvalidateUnsavable(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.file != nil || b.file != nil {
+		t.Fatal("checkpoint did not invalidate both translations")
+	}
+	var buf bytes.Buffer
+	if _, err := state.Save(ctx, &buf, &d.inode.mmapFile); err != nil {
+		t.Fatal(err)
+	}
+	resume(d)
+	restored := &dentry{inode: &inode{fs: &filesystem{}}}
+	if _, err := state.Load(ctx, &buf, &restored.inode.mmapFile); err != nil {
+		t.Fatal(err)
+	}
+	attach(restored)
+	restored.inode.addMapping(&a, ar, 0, false)
+	restored.inode.addMapping(&b, ar, 0, false)
+	resume(restored)
 }
 
 func TestIndependentOpensShareHostPageCharges(t *testing.T) {
