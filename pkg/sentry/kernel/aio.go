@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -43,18 +44,27 @@ func (t *Task) snapshotAIOContext() *aioContext {
 	}
 }
 
+func (ctx *aioContext) pinUserNamespace() refs.RefCounter {
+	ns := ctx.creds.UserNamespace
+	if inode := ns.TryGetInode(); inode != nil {
+		return inode
+	}
+	ns.IncRef()
+	return ns
+}
+
 // QueueAIO queues an AIOCallback which will be run asynchronously with the
 // credentials t has when QueueAIO is called.
 func (t *Task) QueueAIO(cb AIOCallback) {
 	ctx := t.snapshotAIOContext()
-	ctx.creds.UserNamespace.IncRef()
+	usernsRef := ctx.pinUserNamespace()
 	dom := vfs.LandlockDomainOf(ctx.creds)
 	dom.IncRef()
 	wg := &t.TaskSet().aioGoroutines
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer ctx.creds.UserNamespace.DecRef(ctx)
+		defer usernsRef.DecRef(ctx)
 		defer dom.DecRef(ctx)
 		cb(ctx)
 	}()

@@ -192,6 +192,28 @@ func TestAIOKeepsUserNamespaceCharged(t *testing.T) {
 	sibling.Destroy(ctx)
 }
 
+func TestAIOReleasesCapturedUserNamespaceInode(t *testing.T) {
+	ctx, task := newAIOTestTask(t)
+	k := task.Kernel()
+	if err := k.initNSFSMount(ctx); err != nil {
+		t.Fatalf("initNSFSMount: %v", err)
+	}
+	defer k.nsfsMount.DecRef(ctx)
+
+	ns := task.Credentials().UserNamespace
+	inode := k.GetNamespaceInode(ctx, ns)
+	ns.SetInode(inode)
+	task.QueueAIO(func(context.Context) {
+		ns.SetInode(nil)
+	})
+	task.TaskSet().aioGoroutines.Wait()
+	inode.DecRef(ctx)
+	if inode.TryIncRef() {
+		inode.DecRef(ctx)
+		t.Error("AIO retained the submission-time user namespace inode after completion")
+	}
+}
+
 func TestAIOContextSnapshotAllocations(t *testing.T) {
 	task := &Task{}
 	task.creds.Store(auth.NewRootCredentials(auth.NewRootUserNamespace()))
