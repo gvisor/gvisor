@@ -148,6 +148,7 @@ go_test(
         "//runsc/container",
         "//runsc/flag",
         "//runsc/gofer/fs/filter",
+        "//runsc/gofer/net/egressfilter",
         "//runsc/gvisorbinaries",
         "//runsc/mitigate",
         "//runsc/sandbox",
