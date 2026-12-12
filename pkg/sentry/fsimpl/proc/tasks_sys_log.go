@@ -50,6 +50,13 @@ type logSysctl struct {
 
 var _ vfs.WritableDynamicBytesSource = (*logSysctl)(nil)
 
+func (*logSysctl) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() || (ats.MayWrite() && creds.EffectiveKUID != auth.RootKUID) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
 func (f *logSysctl) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 	if f.setting == logPrintkDevkmsg {
 		return f.DynamicBytesFile.Open(ctx, rp, d, opts)
