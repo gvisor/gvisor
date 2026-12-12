@@ -122,7 +122,7 @@ func (st *store) reserveBucket(s *Set, e *entry) int {
 		slots := st.bucket(e.hash, mask)
 		e.bucket = e.hash & mask
 		if len(st.entries) >= int(s.maxElem) {
-			if len(slots) == 0 {
+			if !s.forceadd || len(slots) == 0 {
 				return -ErrHashFull
 			}
 			return slots[0]
@@ -132,7 +132,7 @@ func (st *store) reserveBucket(s *Set, e *entry) int {
 			st.buckets[e.bucket] = hashBucket{mask: mask, slots: append(slots, i)}
 			return i
 		}
-		if s.hashSize == 0 || s.hashSize >= 1<<27 {
+		if s.hashSize >= maxHashSize {
 			return -ErrHashFull
 		}
 		s.hashSize *= 2

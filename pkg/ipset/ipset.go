@@ -61,6 +61,7 @@ const (
 
 	defaultHashSize = 1024
 	minimalHashSize = 64
+	maxHashSize     = 1 << 27
 	defaultMaxElem  = 65536
 
 	// ahashMaxSize is AHASH_MAX_SIZE: the largest bucket size of a hash set.
@@ -118,6 +119,7 @@ const (
 // constants of package syscall, which differ on Windows.
 const (
 	errnoENOENT     = 2
+	errnoENOMEM     = 12
 	errnoEBUSY      = 16
 	errnoEEXIST     = 17
 	errnoEINVAL     = 22
