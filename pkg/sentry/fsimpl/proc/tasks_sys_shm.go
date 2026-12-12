@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const shmRmidForcedName = "shm_rmid_forced"
@@ -208,6 +209,17 @@ type shmRmidForcedFD struct {
 var _ vfs.FileDescriptionImpl = (*shmRmidForcedFD)(nil)
 
 func (*shmRmidForcedFD) Release(context.Context) {}
+
+func (*shmRmidForcedFD) Epollable() bool {
+	return true
+}
+
+func (f *shmRmidForcedFD) Readiness(mask waiter.EventMask) waiter.EventMask {
+	if !f.inode.registry.RmidForcedRegistered() {
+		return waiter.EventErr | waiter.EventHUp
+	}
+	return f.FileDescriptionDefaultImpl.Readiness(mask)
+}
 
 func (f *shmRmidForcedFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
 	return f.inode.Stat(ctx, f.vfsfd.Mount().Filesystem(), opts)
