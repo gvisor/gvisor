@@ -1262,6 +1262,29 @@ func TestShmLimitRetirementDetachesOnlyOvermounts(t *testing.T) {
 	}
 }
 
+func TestShmLimitRetiredEpoll(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	fd, _ := openShmLimitOfDestroyedNamespace(t, s)
+	defer fd.DecRef(s.Ctx)
+	if !fd.Epollable() {
+		t.Fatal("epoll_ctl would reject the sysctl with EPERM")
+	}
+	epfd, err := s.VFS.NewEpollInstanceFD(s.Ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer epfd.DecRef(s.Ctx)
+	ep := epfd.Impl().(*vfs.EpollInstance)
+	if err := ep.AddInterest(fd, 1, linux.EpollEvent{Events: linux.EPOLLIN}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ep.ReadEvents(nil, 1); len(got) != 1 || got[0].Events != linux.EPOLLERR|linux.EPOLLHUP {
+		t.Errorf("epoll events = %v, want EPOLLERR | EPOLLHUP", got)
+	}
+}
+
 func TestShmLimitRetiredInodeMetadata(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

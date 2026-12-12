@@ -668,6 +668,11 @@ func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset
 	return src.NumBytes(), nil
 }
 
+// Epollable implements vfs.FileDescriptionImpl.Epollable.
+func (*shmLimitFD) Epollable() bool {
+	return true
+}
+
 // Readiness implements waiter.Waitable.Readiness.
 func (fd *shmLimitFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 	if fd.file.sysctls.ShmRegistry() == nil {
