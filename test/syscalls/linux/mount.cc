@@ -726,6 +726,34 @@ TEST(MountTest, MountNoAtime) {
   EXPECT_EQ(before, after);
 }
 
+TEST(MountTest, RemountPreservesUnspecifiedAtime) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  constexpr unsigned long kRemountFlags[] = {MS_REMOUNT, MS_REMOUNT | MS_BIND};
+  for (const unsigned long flags : kRemountFlags) {
+    SCOPED_TRACE(flags);
+    const auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("", dir.path(), kTmpfs, MS_NOATIME, "", 0));
+    struct statfs st;
+    ASSERT_THAT(statfs(dir.path().c_str(), &st), SyscallSucceeds());
+    ASSERT_EQ(st.f_flags & ST_NOATIME, ST_NOATIME);
+
+    const auto remount = [&](unsigned long extra, int expected) {
+      SCOPED_TRACE(extra);
+      ASSERT_THAT(mount(nullptr, dir.path().c_str(), nullptr, flags | extra,
+                        nullptr),
+                  SyscallSucceeds());
+      ASSERT_THAT(statfs(dir.path().c_str(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.f_flags & (ST_NOATIME | ST_NOSUID), expected);
+    };
+    remount(MS_NOSUID, ST_NOATIME | ST_NOSUID);
+    remount(MS_RELATIME, 0);
+    remount(MS_NOATIME, ST_NOATIME);
+    remount(MS_STRICTATIME, 0);
+  }
+}
+
 TEST(MountTest, MountWithStrictAtime) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 

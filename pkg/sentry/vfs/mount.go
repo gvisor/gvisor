@@ -964,7 +964,12 @@ func (mnt *Mount) remountLocked(creds *auth.Credentials, opts *MountOptions, sco
 	} else if err := mnt.setReadOnlyLocked(opts.ReadOnly); err != nil {
 		return err
 	}
-	mnt.flags = opts.Flags
+	flags := opts.Flags
+	const atimeMask = linux.MS_NOATIME | linux.MS_NODIRATIME | linux.MS_RELATIME | linux.MS_STRICTATIME
+	if opts.RemountFlags&linux.MS_REMOUNT != 0 && opts.RemountFlags&atimeMask == 0 {
+		flags.NoATime = mnt.flags.NoATime
+	}
+	mnt.flags = flags
 	if sharedChanged && !opts.ReadOnly {
 		fs.superblockWriters.Store(0)
 	}

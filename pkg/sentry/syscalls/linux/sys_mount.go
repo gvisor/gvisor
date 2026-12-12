@@ -103,6 +103,7 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		// except for those parameters that are being changed.
 		//
 		// The src and filesystem type are ignored for MS_REMOUNT.
+		opts.RemountFlags = flags
 		scope := vfs.FilesystemAndMount
 		if flags&linux.MS_BIND != 0 {
 			scope = vfs.MountOnly

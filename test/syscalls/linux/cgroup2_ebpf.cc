@@ -848,6 +848,26 @@ TEST_F(BpfPinTest, GetUpdatesPinAccessTimeOnlyOnSuccess) {
   EXPECT_EQ(st.st_mtime, 100);
 }
 
+TEST_F(BpfPinTest, RemountPreservesNoAtimeOnProgramLookup) {
+  const char* target = mountpoint_.path().c_str();
+  ASSERT_THAT(mount(nullptr, target, nullptr, MS_REMOUNT | MS_NOATIME, nullptr),
+              SyscallSucceeds());
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
+  const struct timespec times[] = {{1, 0}, {100, 0}};
+  ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), times, 0), SyscallSucceeds());
+
+  ASSERT_THAT(mount(nullptr, target, nullptr, MS_REMOUNT | MS_NOSUID, nullptr),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(GetPinnedProgram(path));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Stat(path)).st_atime, 1);
+
+  ASSERT_THAT(mount(nullptr, target, nullptr, MS_REMOUNT | MS_RELATIME, nullptr),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(GetPinnedProgram(path));
+  EXPECT_GT(ASSERT_NO_ERRNO_AND_VALUE(Stat(path)).st_atime, 1);
+}
+
 TEST_F(BpfPinTest, GetReadOnlyChecksPinPermissions) {
   const std::string path = JoinPath(mountpoint_.path(), "program");
   {
