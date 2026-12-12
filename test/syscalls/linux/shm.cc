@@ -199,12 +199,15 @@ TEST_F(ShmRmidForcedTest, CreatorExitReclaimsUnattachedSegment) {
 TEST_F(ShmRmidForcedTest, InvalidUnsharePreservesCreatorSegment) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const key_t key = getpid();
+  constexpr uint64_t kInvalidFlags[] = {1ULL << 48, CLONE_PARENT_SETTID};
   ASSERT_THAT(InForkedProcess([&] {
                 const int id = TEST_CHECK_NO_ERRNO_AND_VALUE(
                     ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
-                TEST_CHECK(unshare(CLONE_NEWIPC | CLONE_PARENT_SETTID) == -1);
-                TEST_CHECK(errno == EINVAL);
-                TEST_PCHECK(shmget(key, kPageSize, 0600) == id);
+                for (uint64_t flag : kInvalidFlags) {
+                  TEST_CHECK_ERRNO(syscall(SYS_unshare, CLONE_NEWIPC | flag),
+                                   EINVAL);
+                  TEST_PCHECK(shmget(key, kPageSize, 0600) == id);
+                }
               }),
               IsPosixErrorOkAndHolds(0));
   EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));

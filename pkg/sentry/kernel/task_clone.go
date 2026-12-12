@@ -904,7 +904,7 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 // by flags.
 //
 // Preconditions: The caller must be running on the task goroutine.
-func (t *Task) Unshare(flags int32) error {
+func (t *Task) Unshare(flags uint64) error {
 	// "CLONE_THREAD, CLONE_SIGHAND, and CLONE_VM can be specified in flags if
 	// the caller is single threaded (i.e., it is not sharing its address space
 	// with another process or thread). In this case, these flags have no
