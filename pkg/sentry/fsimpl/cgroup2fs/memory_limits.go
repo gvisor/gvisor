@@ -178,6 +178,7 @@ func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) 
 		return false
 	}
 	progress := make(map[uint32]bool)
+	var attempted bool
 	for _, m := range limited {
 		fs.treeMu.RLock()
 		if generation != fs.memoryGeneration {
@@ -187,7 +188,17 @@ func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) 
 		req := m.planReclaim(ctx, charged) // +checklocksforce: m.c.fs is fs.
 		fs.treeMu.RUnlock()
 		if req.target != 0 {
+			attempted = true
 			req.reclaim(ctx, charged, progress)
+		}
+	}
+	if attempted {
+		for id := range charged {
+			charged[id] = pgalloc.CgroupMemoryStats{}
+		}
+		if _, err := fs.kernel.MemoryFile().CgroupUsage(charged); err != nil {
+			log.Debugf("cgroup2: checking memory after reclaim: %v", err)
+			return true
 		}
 	}
 	fs.treeMu.RLock()

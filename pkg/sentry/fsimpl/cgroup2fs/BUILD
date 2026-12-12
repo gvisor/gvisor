@@ -79,6 +79,7 @@ go_test(
         "//pkg/sentry/platform",
         "//pkg/sentry/usage",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )
 
