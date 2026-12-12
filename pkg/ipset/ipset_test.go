@@ -462,29 +462,78 @@ func TestMaxElemAndForceadd(t *testing.T) {
 	}
 
 	create(t, r, "force", "hash:ip", FamilyIPv4, func(p *CreateParams) {
-		p.Given |= GivenMaxElem | GivenCadtFlags
-		p.MaxElem = 2
-		p.CadtFlags = CadtWithForceadd
+		p.Given = GivenMaxElem | GivenCadtFlags | GivenHashSize | GivenInitVal
+		p.MaxElem, p.CadtFlags = 1, CadtWithForceadd
+		p.HashSize, p.InitVal = 1024, 0
 	})
-	for _, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"} {
-		if got := uadt(r, "force", AdtAdd, hostElem(ip), 0); got != 0 {
-			t.Fatalf("forceadd %s = %d", ip, got)
+	first, other := hostElem("192.0.2.1"), hostElem("192.0.2.2")
+	if got := uadt(r, "force", AdtAdd, first, 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	if got := uadt(r, "force", AdtAdd, other, 0); got != -ErrHashFull {
+		t.Errorf("forceadd to empty bucket 838 = %d, want -ErrHashFull", got)
+	}
+	if got := listAll(t, r, "force"); len(got) != 1 || got[0].IP != first.IP {
+		t.Fatalf("failed forceadd changed bucket 209: %v", got)
+	}
+	colliding := hostElem("192.0.4.143")
+	if got := uadt(r, "force", AdtAdd, colliding, 0); got != 0 {
+		t.Fatalf("forceadd to occupied bucket 209 = %d", got)
+	}
+	if got := listAll(t, r, "force"); len(got) != 1 || got[0].IP != colliding.IP {
+		t.Errorf("members after collision = %v, want only %v", got, colliding.IP)
+	}
+}
+
+func TestForceaddAfterBucketGrowth(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given = GivenMaxElem | GivenCadtFlags | GivenHashSize | GivenInitVal | GivenBucketSize
+		p.MaxElem, p.CadtFlags = 4, CadtWithForceadd
+		p.HashSize, p.InitVal, p.BucketSize = 64, 0, 2
+	})
+	for _, ip := range []string{"192.0.2.2", "192.0.2.1", "192.0.2.32", "192.0.2.76"} {
+		if got := uadt(r, "s", AdtAdd, hostElem(ip), 0); got != 0 {
+			t.Fatalf("seed %s = %d", ip, got)
 		}
 	}
-	if got := uadt(r, "force", AdtTest, hostElem("10.0.0.3"), 0); got <= 0 {
-		t.Errorf("the newest element is missing after forceadd")
+	if got := uadt(r, "s", AdtAdd, hostElem("192.0.2.44"), 0); got != -ErrHashFull {
+		t.Errorf("forceadd to empty half of split bucket = %d, want -ErrHashFull", got)
+	}
+	if got := uadt(r, "s", AdtAdd, hostElem("192.0.2.173"), 0); got != 0 {
+		t.Fatalf("forceadd to occupied half of split bucket = %d", got)
+	}
+	got := listAll(t, r, "s")
+	want := []string{"192.0.2.2", "192.0.2.32", "192.0.2.76", "192.0.2.173"}
+	if len(got) != len(want) {
+		t.Fatalf("members = %v, want %v", got, want)
+	}
+	for i, ip := range want {
+		if got[i].IP != ip4(ip) {
+			t.Errorf("member %d = %v, want %s", i, got[i].IP, ip)
+		}
 	}
 }
 
 func TestForceaddRangeWithPausedDump(t *testing.T) {
-	const maxElem = 128
+	const maxElem = 64
+	linuxBucketSurvivors := [maxElem]byte{
+		15, 70, 108, 109, 119, 128, 130, 140, 141, 147, 151, 155, 160, 164, 167, 174,
+		178, 179, 184, 185, 187, 189, 191, 197, 200, 201, 202, 206, 211, 213, 216, 218,
+		219, 221, 222, 223, 225, 227, 229, 230, 231, 233, 234, 235, 236, 237, 238, 239,
+		240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+	}
 	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
-		p.Given = GivenMaxElem | GivenCadtFlags
+		p.Given = GivenMaxElem | GivenCadtFlags | GivenHashSize | GivenInitVal
 		p.MaxElem, p.CadtFlags = maxElem, CadtWithForceadd
+		p.HashSize, p.InitVal = 64, 0
 	})
-	if got := uadt(r, "s", AdtAdd, netElem("192.0.2.0", 25), 0); got != 0 {
-		t.Fatalf("fill set = %d", got)
+	for _, host := range linuxBucketSurvivors {
+		e := Element{Has: HasIP, IP: Addr{198, 18, 255, host}}
+		if got := uadt(r, "s", AdtAdd, e, 0); got != 0 {
+			t.Fatalf("seed %v = %d", e.IP, got)
+		}
 	}
 	d, err := r.NewDump("s", true)
 	if err != nil {
@@ -526,7 +575,8 @@ func TestForceaddRangeWithPausedDump(t *testing.T) {
 		t.Fatalf("new dump contains %d entries, want %d", len(got), maxElem)
 	}
 	for i, e := range got {
-		if want := addr4(ip4("198.18.255.128").ip4() + uint32(i)); e.IP != want {
+		want := Addr{198, 18, 255, linuxBucketSurvivors[i]}
+		if e.IP != want {
 			t.Fatalf("entry %d = %v, want %v", i, e.IP, want)
 		}
 	}

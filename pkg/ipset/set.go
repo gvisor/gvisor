@@ -103,7 +103,6 @@ type Set struct {
 	withSkbinfo bool
 	forceadd    bool
 	defTimeout  uint32
-	hashSize    uint32
 	maxElem     uint32
 	initVal     uint32
 	bucketSize  uint8
@@ -116,8 +115,9 @@ type Set struct {
 	updateMu sync.Mutex `state:"nosave"`
 	mu       sync.Mutex `state:"nosave"`
 	// The fields below are guarded by mu.
-	store store
-	list  []*member
+	hashSize uint32
+	store    store
+	list     []*member
 }
 
 func (s *Set) saveSpec() string {
@@ -186,6 +186,9 @@ func newSet(reg *Registry, p *CreateParams) (*Set, int) {
 		s.createFlags |= createFlagForceadd
 	}
 	s.store.init()
+	if s.forceadd && spec.kind == kindHash {
+		s.store.buckets = make(map[uint32]hashBucket)
+	}
 	return s, 0
 }
 
