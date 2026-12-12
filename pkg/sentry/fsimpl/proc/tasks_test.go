@@ -1573,6 +1573,42 @@ func TestShmLimitRetiredLandlockParent(t *testing.T) {
 	}
 }
 
+func TestShmLimitCopyFileRange(t *testing.T) {
+	s := setup(t)
+	t.Cleanup(s.Destroy)
+	ns := kernel.IPCNamespaceFromContext(s.Ctx)
+	defer ns.DecRef(s.Ctx)
+	ns.ShmRegistry().MaxSegmentBytes.Store(789)
+	live := openShmall(t, s, 123)
+	defer live.DecRef(s.Ctx)
+	retired, _ := openShmLimitOfDestroyedNamespace(t, s)
+	defer retired.DecRef(s.Ctx)
+	out, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmmax"), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.DecRef(s.Ctx)
+
+	stat, err := live.Stat(s.Ctx, vfs.StatOptions{Mask: linux.STATX_SIZE})
+	if err != nil || stat.Mask&linux.STATX_SIZE == 0 || stat.Size != 0 {
+		t.Errorf("live shmall stat = (mask %#x, size %d, %v), want size 0", stat.Mask, stat.Size, err)
+	}
+	task, fds := shmLimitSyscallTask(t, s, live, retired, out)
+	for i, name := range []string{"live", "retired"} {
+		args := arch.SyscallArguments{
+			0: {Value: uintptr(fds[i])},
+			2: {Value: uintptr(fds[2])},
+			4: {Value: 4},
+		}
+		if n, _, err := slinux.CopyFileRange(task, 0, args); n != 0 || err != nil {
+			t.Errorf("copy_file_range from %s shmall = (%d, %v), want (0, nil)", name, n, err)
+		}
+		if got := ns.ShmRegistry().MaxSegmentBytes.Load(); got != 789 {
+			t.Errorf("shmmax after copy from %s shmall = %d, want 789", name, got)
+		}
+	}
+}
+
 func TestShmLimitRetiredInodeMetadata(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

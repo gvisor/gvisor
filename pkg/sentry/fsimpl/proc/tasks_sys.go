@@ -500,8 +500,14 @@ func (fs *filesystem) StatInode(ctx context.Context, d *vfs.Dentry, opts vfs.Sta
 	if !ok {
 		return linux.Statx{}, false
 	}
-	stat, err := f.InodeAttrs.Stat(ctx, fs.VFSFilesystem(), opts)
+	stat, err := f.inodeStat(ctx, fs.VFSFilesystem(), opts)
 	return stat, err == nil
+}
+
+func (f *shmLimitFile) inodeStat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
+	stat, err := f.InodeAttrs.Stat(ctx, fs, opts)
+	stat.Mask |= linux.STATX_SIZE
+	return stat, err
 }
 
 // Stat implements kernfs.Inode.Stat.
@@ -509,7 +515,7 @@ func (f *shmLimitFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.St
 	if f.sysctls.ShmRegistry() == nil {
 		return linux.Statx{}, linuxerr.ENOENT
 	}
-	return f.DynamicBytesFile.Stat(ctx, fs, opts)
+	return f.inodeStat(ctx, fs, opts)
 }
 
 // Open implements kernfs.Inode.Open.
