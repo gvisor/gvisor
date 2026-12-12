@@ -186,8 +186,8 @@ func TestConnectedEchoReplyFromOtherPeer(t *testing.T) {
 
 func TestEchoIDRegistrationRollback(t *testing.T) {
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4, icmp.NewProtocol6},
 		SecureRNG:          zeroReader{},
 	})
 	t.Cleanup(s.Destroy)
@@ -203,9 +203,21 @@ func TestEchoIDRegistrationRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auto-bind after a demux collision: %v", err)
 	}
+	if addr, err := auto.GetLocalAddress(); err != nil || addr.Port != 2 {
+		t.Fatalf("automatic bind after collision: got %+v, %v, want ID 2", addr, err)
+	}
+	v6 := newEchoEndpoint(t, s, ipv6.ProtocolNumber)
+	err = v6.Bind(tcpip.FullAddress{Port: 2})
+	if _, ok := err.(*tcpip.ErrPortInUse); !ok {
+		t.Fatalf("binding the successful ID from IPv6: got %v, want ErrPortInUse", err)
+	}
 	retry := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
 	if err := retry.Bind(tcpip.FullAddress{Port: 1}); err != nil {
 		t.Fatalf("failed registration leaked echo ID 1: %v", err)
+	}
+	auto.Close()
+	if err := v6.Bind(tcpip.FullAddress{Port: 2}); err != nil {
+		t.Fatalf("reusing echo ID 2 after close: %v", err)
 	}
 }
 
