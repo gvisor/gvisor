@@ -37,7 +37,6 @@
 //
 //	The requested operation is performed in the traced subprocess thread
 //	(e.g. set registers, execute, return).
-//
 package ptrace
 
 import (
