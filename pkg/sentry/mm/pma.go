@@ -345,18 +345,15 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 					}
 					mm.addRSSLocked(allocAR)
-					pseg, pgap = mm.pmas.Insert(pgap, allocAR, pma{
+					newpma := pma{
 						file:           mm.mf,
 						off:            fr.Start,
 						translatePerms: hostarch.AnyAccess,
-						effectivePerms: vma.effectivePerms,
-						maxPerms:       vma.maxPerms,
-						// Since we just allocated this memory and have the
-						// only reference, the new pma does not need
-						// copy-on-write.
-						private: true,
-						huge:    huge,
-					}).NextNonEmpty()
+						private:        true,
+						huge:           huge,
+					}
+					newpma.setPrivatePerms(vma, at)
+					pseg, pgap = mm.pmas.Insert(pgap, allocAR, newpma).NextNonEmpty()
 					pstart = pmaIterator{} // iterators invalidated
 				} else {
 					// Other mappings get pmas by translating.
@@ -421,7 +418,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 
 			case pseg.Ok() && pseg.Start() < vsegAR.End:
 				oldpma := pseg.ValuePtr()
-				if (at.Write || forPin) && mm.isPMACopyOnWriteLocked(vseg, pseg) {
+				if (at.Write || forPin) && mm.isPMACopyOnWriteLocked(pseg) {
 					// Break copy-on-write by copying.
 					if checkInvariants {
 						if !oldpma.maxPerms.Read {
@@ -464,6 +461,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// reasons as for private anonymous allocations.
 						copyAR = pseg.Range().Intersect(hugeMaskAR)
 					}
+					copyAR = copyAR.Intersect(vseg.Range())
 					// Get internal mappings from the pma to copy from.
 					ims, err := pseg.getInternalMappingsLocked(copyAR)
 					if err != nil {
@@ -503,8 +501,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					oldpma.file = mm.mf
 					oldpma.off = fr.Start
 					oldpma.translatePerms = hostarch.AnyAccess
-					oldpma.effectivePerms = vma.effectivePerms
-					oldpma.maxPerms = vma.maxPerms
+					oldpma.setPrivatePerms(vma, at)
 					oldpma.needCOW = false
 					oldpma.private = true
 					oldpma.huge = huge
@@ -594,7 +591,13 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						pseg = pmaIterator{}
 					}
 				} else {
-					// We have a usable pma; continue.
+					if at.Write && oldpma.private && !oldpma.maxPerms.Write {
+						if !vseg.Range().IsSupersetOf(pseg.Range()) {
+							pseg = mm.pmas.Isolate(pseg, vseg.Range())
+							pstart = pmaIterator{}
+						}
+						pseg.ValuePtr().setPrivatePerms(vma, at)
+					}
 					pseg, pgap = pseg.NextNonEmpty()
 				}
 
@@ -611,6 +614,20 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 		}
 		vseg = vseg.NextSegment()
 	}
+}
+
+func (p *pma) setPrivatePerms(v *vma, at hostarch.AccessType) {
+	p.effectivePerms = v.effectivePerms
+	p.maxPerms = v.maxPerms
+	if v.mappable != nil || !v.private || atomic.LoadUintptr(&v.hasAnonVMA) != 0 {
+		return
+	}
+	if at.Write {
+		atomic.StoreUintptr(&v.hasAnonVMA, 1)
+		return
+	}
+	p.effectivePerms.Write = false
+	p.maxPerms.Write = false
 }
 
 func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
@@ -633,11 +650,8 @@ func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
 // the memory it maps, isPMACopyOnWriteLocked will take ownership of the memory
 // and update the pma to indicate that it does not require copy-on-write.
 //
-// Preconditions: vseg.Range().IsSupersetOf(pseg.Range()).
-//
-// +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterator) bool {
+func (mm *MemoryManager) isPMACopyOnWriteLocked(pseg pmaIterator) bool {
 	pma := pseg.ValuePtr()
 	if !pma.needCOW {
 		return false
@@ -651,10 +665,6 @@ func (mm *MemoryManager) isPMACopyOnWriteLocked(vseg vmaIterator, pseg pmaIterat
 	// by mm.activeMu, so this isn't racy.
 	if mm.mf.HasUniqueRef(pseg.fileRange()) {
 		pma.needCOW = false
-		// pma.private => pma.translatePerms == hostarch.AnyAccess
-		vma := vseg.ValuePtr()
-		pma.effectivePerms = vma.effectivePerms
-		pma.maxPerms = vma.maxPerms
 		return false
 	}
 	return true

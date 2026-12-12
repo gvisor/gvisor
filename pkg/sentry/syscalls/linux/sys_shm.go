@@ -27,16 +27,11 @@ import (
 func Shmget(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	key := ipc.Key(args[0].Int())
 	size := uint64(args[1].SizeT())
-	flag := args[2].Int()
-
-	private := key == linux.IPC_PRIVATE
-	create := flag&linux.IPC_CREAT == linux.IPC_CREAT
-	exclusive := flag&linux.IPC_EXCL == linux.IPC_EXCL
-	mode := linux.FileMode(flag & 0777)
+	flags := args[2].Int()
 
 	pid := int32(t.ThreadGroup().ID())
 	r := t.IPCNamespace().ShmRegistry()
-	segment, err := r.FindOrCreate(t, pid, key, size, mode, private, create, exclusive)
+	segment, err := r.FindOrCreate(t, pid, key, size, flags)
 	if err != nil {
 		return 0, nil, err
 	}

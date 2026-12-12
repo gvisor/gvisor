@@ -32,12 +32,13 @@ import (
 )
 
 // NewMemoryManager returns a new MemoryManager with no mappings and 1 user.
-func NewMemoryManager(p platform.Platform, mf *pgalloc.MemoryFile) (*MemoryManager, error) {
+func NewMemoryManager(p platform.Platform, mf *pgalloc.MemoryFile, policy *VMPolicy) (*MemoryManager, error) {
 	as, err := p.NewAddressSpace(platform.AddressSpaceOptions{})
 	if err != nil {
 		return nil, err
 	}
 	return &MemoryManager{
+		policy:      policy,
 		p:           p,
 		mf:          mf,
 		haveASIO:    p.SupportsAddressSpaceIO(),
@@ -143,6 +144,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
 	mm2 := &MemoryManager{
+		policy:   mm.policy,
 		p:        mm.p,
 		mf:       mm.mf,
 		haveASIO: mm.haveASIO,
@@ -150,7 +152,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		users:    atomicbitops.FromInt32(1),
 		as:       as,
 		brk:      mm.brk,
-		usageAS:  mm.usageAS,
+		usageAS:  atomicbitops.FromUint64(mm.usageAS.Load()),
 		dataAS:   mm.dataAS,
 		// "The child does not inherit its parent's memory locks (mlock(2),
 		// mlockall(2))." - fork(2). So lockedAS is 0 and defMLockMode is
@@ -178,7 +180,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 
 		if vma.dontfork {
 			length := uint64(vmaAR.Length())
-			mm2.usageAS -= length
+			mm2.usageAS.Add(-length)
 			if vma.isPrivateDataLocked() {
 				mm2.dataAS -= length
 			}
@@ -189,16 +191,20 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			eagerForkARs = append(eagerForkARs, vmaAR)
 		}
 
-		// Inform the Mappable, if any, of the new mapping.
-		if vma.mappable != nil {
-			if err := vma.mappable.AddMapping(ctx, mm2, vmaAR, vma.off, vma.canWriteMappableLocked()); err != nil {
-				// Fork still exclusively owns mm2's VMA and mapping-accounting
-				// state. AddMapping only exposes its activeMu-protected
-				// invalidation state.
-				_, droppedIDs = mm2.removeVMAsLocked(ctx, mm2.applicationAddrRange(), droppedIDs) // +checklocksignore
-				as.Release()
-				return nil, err
+		var mapErr error
+		if vma.committed && !mm.policy.reserve(ctx, mm.mf, uint64(vmaAR.Length()), mm) {
+			mapErr = linuxerr.ENOMEM
+		} else if vma.mappable != nil {
+			mapErr = vma.mappable.AddMapping(ctx, mm2, vmaAR, vma.off, vma.canWriteMappableLocked())
+			if mapErr != nil && vma.committed {
+				mm.policy.Unreserve(uint64(vmaAR.Length()))
 			}
+		}
+		if mapErr != nil {
+			// Fork exclusively owns mm2's mapping state until publication.
+			_, droppedIDs = mm2.removeVMAsLocked(ctx, mm2.applicationAddrRange(), droppedIDs) // +checklocksignore
+			as.Release()
+			return nil, mapErr
 		}
 		if vma.id != nil {
 			vma.id.IncRef()

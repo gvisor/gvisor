@@ -48,6 +48,7 @@ go_template_instance(
     out = "vma_set.go",
     consts = {
         "minDegree": "8",
+        "trackCount": "1",
         "trackGaps": "1",
     },
     imports = {
@@ -182,9 +183,13 @@ go_library(
 go_test(
     name = "mm_test",
     size = "small",
-    srcs = ["mm_test.go"],
+    srcs = [
+        "io_test.go",
+        "mm_test.go",
+    ],
     embed = [":mm"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors",
         "//pkg/errors/linuxerr",
@@ -193,6 +198,9 @@ go_test(
         "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/hostfd",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/shm",
         "//pkg/sentry/limits",
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",

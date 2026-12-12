@@ -16,6 +16,7 @@ package mm
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -177,6 +178,14 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 	return ar.Start, nil
 }
 
+func (v *vma) populateAccess(effect memmap.MMapPlatformEffect) hostarch.AccessType {
+	populate := v.mlockMode == memmap.MLockEager || (v.mlockMode == memmap.MLockNone && effect == memmap.PlatformEffectCommit)
+	if populate && v.private && v.mappable == nil && v.effectivePerms.Write {
+		return hostarch.Write
+	}
+	return hostarch.NoAccess
+}
+
 // populateVMA obtains pmas for addresses in ar in the given vma, and maps them
 // into mm.as if it is active.
 //
@@ -202,7 +211,7 @@ func (mm *MemoryManager) populateVMA(ctx context.Context, vseg vmaIterator, ar h
 	}
 
 	// Ensure that we have usable pmas.
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, vseg.ValuePtr().populateAccess(platformEffect), platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
 	if err != nil {
 		mm.activeMu.Unlock()
 		return err
@@ -249,7 +258,7 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 	// mm.mappingMu doesn't need to be write-locked for getPMAsLocked, and it
 	// isn't needed at all for mapASLocked.
 	mm.mappingMu.DowngradeLock()
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, vseg.ValuePtr().populateAccess(platformEffect), platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		// mm/util.c:vm_mmap_pgoff() ignores the error, if any, from
@@ -344,6 +353,10 @@ func (mm *MemoryManager) MUnmap(ctx context.Context, addr hostarch.Addr, length 
 	if mm.isSealedLocked(ar) {
 		mm.mappingMu.Unlock()
 		return linuxerr.EPERM
+	}
+	if !mm.canUnmapLocked(ar) {
+		mm.mappingMu.Unlock()
+		return linuxerr.ENOMEM
 	}
 	_, droppedIDs := mm.unmapLocked(ctx, ar, nil /* droppedIDs */)
 	mm.mappingMu.Unlock()
@@ -474,6 +487,9 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 				// If oldAddr+oldSize didn't overflow, oldAddr+newSize can't
 				// either.
 				newEnd := oldAddr + hostarch.Addr(newSize)
+				if !mm.canUnmapLocked(hostarch.AddrRange{newEnd, oldEnd}) {
+					return 0, linuxerr.ENOMEM
+				}
 				_, droppedIDs = mm.unmapLocked(ctx, hostarch.AddrRange{newEnd, oldEnd}, droppedIDs)
 			}
 			return oldAddr, nil
@@ -485,60 +501,24 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		if vseg.End() < oldEnd {
 			return 0, linuxerr.EFAULT
 		}
-		// "Grow" the existing vma by creating a new mergeable one.
-		vma := vseg.ValuePtr()
-		dontfork := vma.dontfork
-		dontdump := vma.dontdump
-		var newOffset uint64
-		if vma.mappable != nil {
-			newOffset = vseg.mappableRange().End
-		}
-		mlockMode := vma.mlockMode
-		var vseg vmaIterator
-		var ar hostarch.AddrRange
-		var err error
-		vseg, ar, droppedIDs, err = mm.createVMALocked(ctx, memmap.MMapOpts{
-			Length:          newSize - oldSize,
-			MappingIdentity: vma.id,
-			Mappable:        vma.mappable,
-			Offset:          newOffset,
-			Addr:            oldEnd,
-			Fixed:           true,
-			Perms:           vma.realPerms,
-			MaxPerms:        vma.maxPerms,
-			Private:         vma.private,
-			GrowsDown:       vma.growsDown,
-			Stack:           vma.isStack,
-			EagerForkCopy:   vma.eagerForkCopy,
-			MLockMode:       vma.mlockMode,
-			Name:            vma.name,
-			NameMut:         vma.nameMut,
-		}, droppedIDs)
+		err := mm.growVMALocked(ctx, vseg, oldEnd, newSize-oldSize)
 		if err == nil {
-			if dontfork || dontdump {
-				// Insert may have merged this range into the next vma.
-				vseg = mm.vmas.Isolate(vseg, ar)
-				grown := vseg.ValuePtr()
-				grown.dontfork = dontfork
-				grown.dontdump = dontdump
-				vseg = mm.vmas.Unisolate(vseg)
-			}
-			if mlockMode == memmap.MLockEager {
-				mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit)
-			}
 			return oldAddr, nil
 		}
-		// In-place growth failed. In the MRemapMayMove case, fall through to
-		// copying/moving below.
 		if opts.Move == MRemapNoMove {
 			return 0, err
 		}
 	}
 
+	const moveHeadroom = 3
+
 	// Find a location for the new mapping.
 	var newAR hostarch.AddrRange
 	switch opts.Move {
 	case MRemapMayMove:
+		if mm.availableVMAsLocked() <= moveHeadroom {
+			return 0, linuxerr.ENOMEM
+		}
 		vma := vseg.ValuePtr()
 		newAddr, err := mm.findAvailableLocked(newSize, findAvailableOpts{
 			Mappable:  vma.mappable,
@@ -563,6 +543,9 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 		if (hostarch.AddrRange{oldAddr, oldEnd}).Overlaps(newAR) {
 			return 0, linuxerr.EINVAL
+		}
+		if mm.availableVMAsLocked() <= moveHeadroom+2 {
+			return 0, linuxerr.ENOMEM
 		}
 
 		// Check that the new region is valid.
@@ -612,14 +595,24 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	}
 
 	// Check against RLIMIT_AS.
-	newUsageAS := mm.usageAS - uint64(oldAR.Length()) + uint64(newAR.Length())
+	newUsageAS := mm.usageAS.Load() - uint64(oldAR.Length()) + uint64(newAR.Length())
 	if limitAS := limits.FromContext(ctx).Get(limits.AS).Cur; newUsageAS > limitAS {
 		return 0, linuxerr.ENOMEM
 	}
 
+	var growth uint64
+	if vseg.ValuePtr().committed && newAR.Length() > oldAR.Length() {
+		growth = uint64(newAR.Length() - oldAR.Length())
+		if !mm.policy.reserve(ctx, mm.mf, growth, mm) {
+			return 0, linuxerr.ENOMEM
+		}
+	}
 	if vma := vseg.ValuePtr(); vma.mappable != nil {
 		// Inform the Mappable, if any, of the new mapping.
 		if err := vma.mappable.CopyMapping(ctx, mm, oldAR, newAR, vseg.mappableOffsetAt(oldAR.Start), vma.canWriteMappableLocked()); err != nil {
+			if growth != 0 {
+				mm.policy.Unreserve(growth)
+			}
 			return 0, err
 		}
 	}
@@ -638,7 +631,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			vma.id.IncRef()
 		}
 		vseg := mm.vmas.Insert(mm.vmas.FindGap(newAR.Start), newAR, vma)
-		mm.usageAS += uint64(newAR.Length())
+		mm.usageAS.Store(newUsageAS)
 		if vma.isPrivateDataLocked() {
 			mm.dataAS += uint64(newAR.Length())
 		}
@@ -667,7 +660,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	vma := vseg.ValuePtr().copy()
 	mm.vmas.Remove(vseg)
 	vseg = mm.vmas.Insert(mm.vmas.FindGap(newAR.Start), newAR, vma)
-	mm.usageAS = mm.usageAS - uint64(oldAR.Length()) + uint64(newAR.Length())
+	mm.usageAS.Store(newUsageAS)
 	if vma.isPrivateDataLocked() {
 		mm.dataAS = mm.dataAS - uint64(oldAR.Length()) + uint64(newAR.Length())
 	}
@@ -699,7 +692,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
+func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	if addr.RoundDown() != addr {
 		return linuxerr.EINVAL
@@ -749,8 +742,6 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 	mm.activeMu.Lock()
 	defer mm.activeMu.Unlock()
 	defer func() {
-		mm.vmas.MergeInsideRange(ar)
-		mm.vmas.MergeOutsideRange(ar)
 		mm.pmas.MergeInsideRange(ar)
 		mm.pmas.MergeOutsideRange(ar)
 	}()
@@ -762,25 +753,44 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		if !vseg.ValuePtr().maxPerms.SupersetOf(effectivePerms) {
 			return linuxerr.EACCES
 		}
-		vseg = mm.vmas.Isolate(vseg, ar)
-
-		// Update vma permissions.
-		vma := vseg.ValuePtr()
-		vmaLength := vseg.Range().Length()
-		if vma.isPrivateDataLocked() {
-			mm.dataAS -= uint64(vmaLength)
+		vr := vseg.Range().Intersect(ar)
+		length := uint64(vr.Length())
+		old := vseg.ValuePtr()
+		wasData := old.isPrivateDataLocked()
+		charge := realPerms.Write && old.private && !old.noReserve && !old.committed
+		populate := !old.realPerms.Write && realPerms.Write && old.private && old.mappable == nil && old.mlockMode == memmap.MLockEager
+		release := old.realPerms != realPerms && !realPerms.Write && old.committed && old.mappable == nil && atomic.LoadUintptr(&old.hasAnonVMA) == 0
+		if charge && !mm.policy.reserve(ctx, mm.mf, length, mm) {
+			return linuxerr.ENOMEM
 		}
-
-		vma.realPerms = realPerms
-		vma.effectivePerms = effectivePerms
-		if vma.isPrivateDataLocked() {
-			mm.dataAS += uint64(vmaLength)
+		var err error
+		vseg, err = mm.modifyVMALocked(vseg, ar, func(seg vmaIterator) error {
+			v := seg.ValuePtr()
+			v.realPerms = realPerms
+			v.effectivePerms = effectivePerms
+			v.committed = charge || (v.committed && !release)
+			return nil
+		})
+		if err != nil {
+			if charge {
+				mm.policy.Unreserve(length)
+			}
+			return err
+		}
+		if release {
+			mm.policy.Unreserve(length)
+		}
+		if wasData {
+			mm.dataAS -= length
+		}
+		if vseg.ValuePtr().isPrivateDataLocked() {
+			mm.dataAS += length
 		}
 
 		// Propagate vma permission changes to pmas.
-		for pseg.Ok() && pseg.Start() < vseg.End() {
-			if pseg.Range().Overlaps(vseg.Range()) {
-				pseg = mm.pmas.Isolate(pseg, vseg.Range())
+		for pseg.Ok() && pseg.Start() < vr.End {
+			if pseg.Range().Overlaps(vr) {
+				pseg = mm.pmas.Isolate(pseg, vr)
 				pma := pseg.ValuePtr()
 				if !effectivePerms.SupersetOf(pma.effectivePerms) && !didUnmapAS {
 					// Unmap all of ar, not just vseg.Range(), to minimize host
@@ -788,12 +798,14 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 					mm.unmapASLocked(ar)
 					didUnmapAS = true
 				}
-				pma.effectivePerms = effectivePerms.Intersect(pma.translatePerms)
-				if pma.needCOW {
-					pma.effectivePerms.Write = false
-				}
+				pma.effectivePerms = effectivePerms.Intersect(pma.maxPerms)
 			}
 			pseg = pseg.NextSegment()
+		}
+
+		if populate {
+			mm.getPMAsLocked(ctx, vseg, vr, hostarch.Write, false, false)
+			pseg = mm.pmas.LowerBoundSegment(vr.End)
 		}
 
 		// Continue to the next vma.
@@ -950,32 +962,32 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 	}
 
 	// Apply the new mlock mode to vmas.
-	var unmapped bool
 	vseg := mm.vmas.FindSegment(ar.Start)
 	for {
 		if !vseg.Ok() {
-			unmapped = true
-			break
+			mm.mappingMu.Unlock()
+			return linuxerr.ENOMEM
 		}
-		vseg = mm.vmas.Isolate(vseg, ar)
-		vma := vseg.ValuePtr()
-		prevMode := vma.mlockMode
-		vma.mlockMode = mode
+		prevMode := vseg.ValuePtr().mlockMode
+		length := uint64(vseg.Range().Intersect(ar).Length())
+		var err error
+		vseg, err = mm.modifyVMALocked(vseg, ar, func(seg vmaIterator) error {
+			seg.ValuePtr().mlockMode = mode
+			return nil
+		})
+		if err != nil {
+			mm.mappingMu.Unlock()
+			return err
+		}
 		if mode != memmap.MLockNone && prevMode == memmap.MLockNone {
-			mm.lockedAS += uint64(vseg.Range().Length())
+			mm.lockedAS += length
 		} else if mode == memmap.MLockNone && prevMode != memmap.MLockNone {
-			mm.lockedAS -= uint64(vseg.Range().Length())
+			mm.lockedAS -= length
 		}
 		if ar.End <= vseg.End() {
 			break
 		}
 		vseg, _ = vseg.NextNonEmpty()
-	}
-	mm.vmas.MergeInsideRange(ar)
-	mm.vmas.MergeOutsideRange(ar)
-	if unmapped {
-		mm.mappingMu.Unlock()
-		return linuxerr.ENOMEM
 	}
 
 	if mode == memmap.MLockEager {
@@ -992,12 +1004,12 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 				mm.mappingMu.RUnlock()
 				return linuxerr.ENOMEM
 			}
-			_, _, err := mm.getPMAsLocked(ctx, vseg, vseg.Range().Intersect(ar), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			_, _, err := mm.getPMAsLocked(ctx, vseg, vseg.Range().Intersect(ar), vseg.ValuePtr().populateAccess(memmap.PlatformEffectCommit), true /* callerIndirectCommit */, false /* forPin */)
 			if err != nil {
 				mm.activeMu.Unlock()
 				mm.mappingMu.RUnlock()
 				// Linux: mm/mlock.c:__mlock_posix_error_return()
-				if linuxerr.Equals(linuxerr.EFAULT, err) {
+				if _, busError := err.(*memmap.BusError); busError || linuxerr.Equals(linuxerr.EFAULT, err) {
 					return linuxerr.ENOMEM
 				}
 				if linuxerr.Equals(linuxerr.ENOMEM, err) {
@@ -1090,7 +1102,7 @@ func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error 
 		mm.mappingMu.DowngradeLock()
 		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
 			if vseg.ValuePtr().effectivePerms.Any() {
-				mm.getPMAsLocked(ctx, vseg, vseg.Range(), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+				mm.getPMAsLocked(ctx, vseg, vseg.Range(), vseg.ValuePtr().populateAccess(memmap.PlatformEffectCommit), true /* callerIndirectCommit */, false /* forPin */)
 			}
 		}
 
@@ -1142,10 +1154,6 @@ func (mm *MemoryManager) SetNumaPolicy(addr hostarch.Addr, length uint64, policy
 
 	mm.mappingMu.Lock()
 	defer mm.mappingMu.Unlock()
-	defer func() {
-		mm.vmas.MergeInsideRange(ar)
-		mm.vmas.MergeOutsideRange(ar)
-	}()
 	vseg := mm.vmas.LowerBoundSegment(ar.Start)
 	lastEnd := ar.Start
 	for {
@@ -1154,10 +1162,16 @@ func (mm *MemoryManager) SetNumaPolicy(addr hostarch.Addr, length uint64, policy
 			// range specified [sic] by addr and len." - mbind(2)
 			return linuxerr.EFAULT
 		}
-		vseg = mm.vmas.Isolate(vseg, ar)
-		vma := vseg.ValuePtr()
-		vma.numaPolicy = policy
-		vma.numaNodemask = nodemask
+		var err error
+		vseg, err = mm.modifyVMALocked(vseg, ar, func(seg vmaIterator) error {
+			v := seg.ValuePtr()
+			v.numaPolicy = policy
+			v.numaNodemask = nodemask
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 		lastEnd = vseg.End()
 		if ar.End <= lastEnd {
 			return nil
@@ -1250,7 +1264,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 		}
 		for pseg.Ok() && pseg.Start() < vsegAR.End {
 			pma := pseg.ValuePtr()
-			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
+			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(pseg) {
 				psegAR := pseg.Range().Intersect(vsegAR)
 				if !psegAR.IsHugePageAligned() {
 					firstHugeStart := psegAR.Start.HugeRoundDown()
@@ -1372,21 +1386,20 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 	if mm.isSealedLocked(ar) {
 		return linuxerr.EPERM
 	}
-	vseg := mm.vmas.LowerBoundSegmentSplitBefore(ar.Start)
+	vseg := mm.vmas.LowerBoundSegment(ar.Start)
 	if !vseg.Ok() {
 		return linuxerr.ENOMEM
 	}
 	hadvgap := ar.Start < vseg.Start()
 	for vseg.Start() < ar.End {
-		vseg = mm.vmas.SplitAfter(vseg, ar.End)
-		err := f(vseg)
-		vseg = mm.vmas.MergePrev(vseg)
+		vseg, err = mm.modifyVMALocked(vseg, ar, f)
 		if err != nil {
-			mm.vmas.MergeNext(vseg)
+			if linuxerr.Equals(linuxerr.ENOMEM, err) {
+				return linuxerr.EAGAIN
+			}
 			return err
 		}
 		if ar.End <= vseg.End() {
-			mm.vmas.MergeNext(vseg)
 			break
 		}
 		vgap := vseg.NextGap()
@@ -1598,7 +1611,7 @@ func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Ad
 func (mm *MemoryManager) VirtualMemorySize() uint64 {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
-	return mm.usageAS
+	return mm.usageAS.Load()
 }
 
 // VirtualMemorySizeRange returns the combined length in bytes of all mappings

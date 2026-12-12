@@ -30,10 +30,12 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/epoll.h>
+#include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -4136,6 +4138,24 @@ TEST(ProcSysVmMaxmapCount, HasNumericValue) {
       << val_str;
 }
 
+TEST(ProcSysVmMaxmapCount, LimitsNewMappingsAndSplits) {
+  SKIP_IF(!IsRunningOnGvisor());
+  constexpr char kPath[] = "/proc/sys/vm/max_map_count";
+  const auto original = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPath));
+  const Mapping mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(3 * kPageSize, PROT_NONE, MAP_PRIVATE));
+  void* middle = reinterpret_cast<void*>(mapping.addr() + kPageSize);
+  ASSERT_NO_ERRNO(SetContents(kPath, "1"));
+  auto restore = Cleanup([&] { EXPECT_NO_ERRNO(SetContents(kPath, original)); });
+  EXPECT_THAT(MmapAnon(kPageSize, PROT_READ, MAP_PRIVATE), PosixErrorIs(ENOMEM));
+  EXPECT_THAT(mprotect(middle, kPageSize, PROT_READ), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(munmap(middle, kPageSize), SyscallFailsWithErrno(ENOMEM));
+  ASSERT_NO_ERRNO(SetContents(kPath, original));
+  restore.Release();
+  EXPECT_THAT(mprotect(middle, kPageSize, PROT_READ), SyscallSucceeds());
+  EXPECT_THAT(munmap(middle, kPageSize), SyscallSucceeds());
+}
+
 TEST(ProcSysVmMmapMinAddr, HasNumericValue) {
   const std::string mmap_min_addr_str =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/vm/mmap_min_addr"));
@@ -4143,6 +4163,45 @@ TEST(ProcSysVmMmapMinAddr, HasNumericValue) {
   EXPECT_TRUE(absl::SimpleAtoi(mmap_min_addr_str, &mmap_min_addr))
       << "/proc/sys/vm/mmap_min_addr does not contain a numeric value: "
       << mmap_min_addr_str;
+}
+
+TEST(ProcSysVmOvercommitMemory, EnforcesCommitments) {
+  SKIP_IF(!IsRunningOnGvisor());
+  constexpr char kMode[] = "/proc/sys/vm/overcommit_memory";
+  constexpr char kRatio[] = "/proc/sys/vm/overcommit_ratio";
+  const auto mode = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMode));
+  const auto ratio = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRatio));
+  auto restore = Cleanup([&] {
+    EXPECT_NO_ERRNO(SetContents(kMode, mode));
+    EXPECT_NO_ERRNO(SetContents(kRatio, ratio));
+  });
+  ASSERT_NO_ERRNO(SetContents(kRatio, "0"));
+  ASSERT_NO_ERRNO(SetContents(kMode, "2"));
+  const auto read_only = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ, MAP_PRIVATE));
+  EXPECT_THAT(mprotect(read_only.ptr(), kPageSize, PROT_READ | PROT_WRITE),
+              SyscallFailsWithErrno(ENOMEM));
+  for (int flags : {MAP_PRIVATE, MAP_PRIVATE | MAP_NORESERVE, MAP_SHARED}) {
+    EXPECT_THAT(MmapAnon(kPageSize, PROT_READ | PROT_WRITE, flags),
+                PosixErrorIs(ENOMEM));
+  }
+  const int shmid = shmget(IPC_PRIVATE, 1, 0600);
+  EXPECT_THAT(shmid, SyscallFailsWithErrno(ENOMEM));
+  if (shmid >= 0) {
+    EXPECT_THAT(shmctl(shmid, IPC_RMID, nullptr), SyscallSucceeds());
+  }
+  const uintptr_t old_brk = syscall(SYS_brk, 0);
+  const uintptr_t grown = syscall(SYS_brk, old_brk + kPageSize);
+  if (grown != old_brk) {
+    syscall(SYS_brk, old_brk);
+  }
+  EXPECT_EQ(grown, old_brk);
+  ASSERT_NO_ERRNO(SetContents(kRatio, "100"));
+  EXPECT_THAT(mprotect(read_only.ptr(), kPageSize, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(SetContents(kRatio, "0"));
+  ASSERT_NO_ERRNO(SetContents(kMode, "1"));
+  ASSERT_NO_ERRNO(MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
 }
 
 TEST(ProcSysVmOvercommitMemory, HasNumericValue) {

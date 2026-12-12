@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -915,6 +916,140 @@ func TestSysFsAIO(t *testing.T) {
 		if got := string(buf[:n]); got != tc.want {
 			t.Errorf("%s = %q, want %q", tc.path, got, tc.want)
 		}
+	}
+}
+
+func openVMSysctl(t *testing.T, s *testutil.System, name string) *vfs.FileDescription {
+	t.Helper()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/sys/vm/"+name), &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatalf("OpenAt(%q): %v", name, err)
+	}
+	return fd
+}
+
+// TestSysVMEmptyWrite checks that empty writes at any offset preserve the policy.
+func TestSysVMEmptyWrite(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	for _, name := range []string{"max_map_count", "overcommit_memory", "overcommit_ratio"} {
+		t.Run(name, func(t *testing.T) {
+			fd := openVMSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte("2")), 0, vfs.WriteOptions{}); n != 1 || err != nil {
+				t.Fatalf("PWrite(2) = (%d, %v), want (1, nil)", n, err)
+			}
+			for _, offset := range []int64{0, 1} {
+				if n, err := fd.PWrite(s.Ctx, usermem.IOSequence{}, offset, vfs.WriteOptions{}); n != 0 || err != nil {
+					t.Errorf("empty PWrite at %d = (%d, %v), want (0, nil)", offset, n, err)
+				}
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != "2\n" {
+				t.Errorf("read after empty writes = (%q, %v), want (2\\n, nil)", got, err)
+			}
+		})
+	}
+}
+
+// TestSysVMWriteFault checks that unreadable bytes prevent the entire write at any offset.
+func TestSysVMWriteFault(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openVMSysctl(t, s, "overcommit_memory")
+	defer fd.DecRef(s.Ctx)
+
+	pageSize := os.Getpagesize()
+	buf := bytes.Repeat([]byte(" "), 2*pageSize)
+	buf[0], buf[pageSize-1] = '1', '2'
+	src := usermem.BytesIOSequence(buf)
+	if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != int64(len(buf)) || err != nil {
+		t.Fatalf("two-page PWrite = (%d, %v), want (%d, nil)", n, err, len(buf))
+	}
+
+	buf[0] = '2'
+	src.IO = &usermem.BytesIO{Bytes: buf[:pageSize]}
+	if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("PWrite with unreadable second page = (%d, %v), want (0, EFAULT)", n, err)
+	}
+	if n, err := fd.PWrite(s.Ctx, src.DropFirst(pageSize), 1, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("unreadable PWrite at offset 1 = (%d, %v), want (0, EFAULT)", n, err)
+	}
+	if got, err := s.ReadToEnd(fd); err != nil || got != "1\n" {
+		t.Errorf("read after write faults = (%q, %v), want (1\\n, nil)", got, err)
+	}
+}
+
+// TestSysVMNumericWrites checks the first value and subsequent writes on the same descriptor.
+func TestSysVMNumericWrites(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		count int64
+		want  string
+	}{
+		{"overcommit_ratio", "010", 3, "8\n"},
+		{"overcommit_ratio", "-1", 2, "-1\n"},
+		{"overcommit_ratio", "-2147483648", 11, "-2147483648\n"},
+		{"overcommit_memory", "0x2", 3, "2\n"},
+		{"overcommit_memory", "\xa01 \xa0", 4, "1\n"},
+		{"max_map_count", " \t0X10\n 9", 8, "16\n"},
+		{"max_map_count", "17", 2, "17\n"},
+	} {
+		t.Run(fmt.Sprintf("%s/%q", tc.name, tc.input), func(t *testing.T) {
+			fd := openVMSysctl(t, s, tc.name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte(tc.input)), vfs.WriteOptions{}); n != tc.count || err != nil {
+				t.Fatalf("Write(%q) = (%d, %v), want (%d, nil)", tc.input, n, err, tc.count)
+			}
+			if n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("0\n")), vfs.WriteOptions{}); n != 2 || err != nil {
+				t.Errorf("second Write = (%d, %v), want (2, nil)", n, err)
+			}
+			if off, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || off != tc.count+2 {
+				t.Errorf("offset after second Write = (%d, %v), want (%d, nil)", off, err, tc.count+2)
+			}
+			if _, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil {
+				t.Fatalf("Seek: %v", err)
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != tc.want {
+				t.Errorf("read after writes = (%q, %v), want (%q, nil)", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestSysVMInvalidWrites checks that malformed or out-of-range values leave the policy unchanged.
+func TestSysVMInvalidWrites(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	for _, tc := range []struct {
+		name   string
+		inputs []string
+	}{
+		{"overcommit_memory", []string{"-1", "0x3"}},
+		{"max_map_count", []string{"-1", "0x80000000"}},
+		{"overcommit_ratio", []string{" \t", "+2", "08", "0x", "0b10", "0o10", "1_0", "\xa12", "2\xa0", "2\r\n", "2147483648", "-2147483649", "000000000000000000002"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fd := openVMSysctl(t, s, tc.name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte("1")), 0, vfs.WriteOptions{}); n != 1 || err != nil {
+				t.Fatalf("PWrite(1) = (%d, %v), want (1, nil)", n, err)
+			}
+			for _, input := range tc.inputs {
+				n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte(input)), 0, vfs.WriteOptions{})
+				if n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+					t.Errorf("PWrite(%q) = (%d, %v), want (0, EINVAL)", input, n, err)
+				}
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != "1\n" {
+				t.Errorf("read after invalid writes = (%q, %v), want (1\\n, nil)", got, err)
+			}
+		})
 	}
 }
 

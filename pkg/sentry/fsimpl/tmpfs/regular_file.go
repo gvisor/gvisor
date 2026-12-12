@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -46,6 +47,10 @@ type regularFile struct {
 	// memoryUsageKind is the memory accounting category under which pages backing
 	// this regularFile's contents are accounted.
 	memoryUsageKind usage.MemoryKind
+
+	// A shared anonymous file owns one reservation across forks and aliases.
+	commitPolicy *mm.VMPolicy
+	commitBytes  uint64
 
 	// mapsMu protects mappings.
 	mapsMu sync.Mutex `state:"nosave"`
@@ -102,6 +107,8 @@ type regularFile struct {
 	// huge is true if pages in this file may be hugepage-backed.
 	// Fits in padding.
 	huge bool
+
+	deferredCommit bool
 
 	// size is the size of data.
 	//
@@ -163,11 +170,11 @@ func newUnlinkedRegularFileDescription(ctx context.Context, creds *auth.Credenti
 }
 
 // NewZeroFile creates a new regular file and file description as for
-// mmap(MAP_SHARED | MAP_ANONYMOUS). The file has the given size and is
+// mmap(MAP_SHARED | MAP_ANONYMOUS). The file has the mapping's size and is
 // initially (implicitly) filled with zeroes.
 //
 // Preconditions: mount must be a tmpfs mount.
-func NewZeroFile(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount, size uint64) (*vfs.FileDescription, error) {
+func NewZeroFile(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount, opts *memmap.MMapOpts, policy *mm.VMPolicy) (*vfs.FileDescription, error) {
 	// Compare mm/shmem.c:shmem_zero_setup().
 	fd, err := newUnlinkedRegularFileDescription(ctx, creds, mount, "dev/zero")
 	if err != nil {
@@ -176,8 +183,18 @@ func NewZeroFile(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount,
 	rf := fd.inode().impl.(*regularFile)
 	rf.memoryUsageKind = usage.Anonymous
 	rf.huge = true
-	rf.size.Store(size)
-	return &fd.vfsfd, err
+	if !opts.NoReserve {
+		length, ok := hostarch.Addr(opts.Length).RoundUp()
+		if !ok || !policy.Reserve(ctx, rf.inode.fs.mf, uint64(length)) {
+			fd.vfsfd.DecRef(ctx)
+			return nil, linuxerr.ENOMEM
+		}
+		rf.commitBytes = uint64(length)
+	}
+	rf.commitPolicy = policy
+	rf.deferredCommit = opts.NoReserve
+	rf.size.Store(opts.Length)
+	return &fd.vfsfd, nil
 }
 
 // NewMemfd creates a new regular file and file description as for
@@ -267,8 +284,8 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	// and can remove them.
 	rf.dataMu.Lock()
 	decPages := rf.data.Truncate(newSize, rf.inode.fs.mf)
+	rf.unaccountPages(decPages)
 	rf.dataMu.Unlock()
-	rf.inode.fs.unaccountPages(decPages)
 	return nil
 }
 
@@ -323,6 +340,48 @@ func (rf *regularFile) CopyMapping(ctx context.Context, ms memmap.MappingSpace, 
 	return rf.AddMapping(ctx, ms, dstAR, offset, writable)
 }
 
+func (rf *regularFile) accountPages(ctx context.Context, pages uint64) bool {
+	fs := rf.inode.fs
+	if !fs.accountPages(pages) {
+		return false
+	}
+	if rf.deferredCommit && pages != 0 {
+		size := pages << hostarch.PageShift
+		if !rf.commitPolicy.Reserve(ctx, fs.mf, size) {
+			fs.unaccountPages(pages)
+			return false
+		}
+		rf.commitBytes += size
+	}
+	return true
+}
+
+func (rf *regularFile) unaccountPages(pages uint64) {
+	rf.inode.fs.unaccountPages(pages)
+	if rf.deferredCommit && pages != 0 {
+		size := pages << hostarch.PageShift
+		rf.commitBytes -= size
+		rf.commitPolicy.Unreserve(size)
+	}
+}
+
+func (rf *regularFile) accountFaultPrefix(ctx context.Context, required memmap.MappableRange) (uint64, uint64) {
+	if required.Length() == uint64(hostarch.PageSize) {
+		return 0, required.Start
+	}
+	var pages uint64
+	for gap := rf.data.LowerBoundGap(required.Start); gap.Ok() && gap.Start() < required.End; gap = gap.NextGap() {
+		gr := gap.Range().Intersect(required)
+		for off := gr.Start; off < gr.End; off += uint64(hostarch.PageSize) {
+			if !rf.accountPages(ctx, 1) {
+				return pages, off
+			}
+			pages++
+		}
+	}
+	return pages, required.End
+}
+
 // Translate implements memmap.Mappable.Translate.
 func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
@@ -349,12 +408,12 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	// Constrain both allocation and translation to f.attr.Size (rounded up) to
 	// avoid pages that may be concurrently truncated.
 	pgend := offsetPageEnd(int64(rf.size.RacyLoad()))
-	var beyondEOF bool
+	var faultErr error
 	if required.End > pgend {
 		if required.Start >= pgend {
 			return nil, &memmap.BusError{io.EOF}
 		}
-		beyondEOF = true
+		faultErr = &memmap.BusError{io.EOF}
 		required.End = pgend
 	}
 	if fillRange.End > pgend {
@@ -364,14 +423,26 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		optional.End = pgend
 	}
 
+	if rf.deferredCommit {
+		fillRange = required
+	}
 	pagesToFill := rf.data.PagesToFill(required, fillRange)
-	if !rf.inode.fs.accountPages(pagesToFill) {
-		// If we can not accommodate pagesToFill pages, then retry with just
-		// the required range. Because fillRange may be larger than required.
-		// Only error out if even the required range can not be allocated for.
-		pagesToFill = rf.data.PagesToFill(required, required)
-		if !rf.inode.fs.accountPages(pagesToFill) {
-			return nil, &memmap.BusError{linuxerr.ENOSPC}
+	if !rf.accountPages(ctx, pagesToFill) {
+		if rf.deferredCommit {
+			var end uint64
+			pagesToFill, end = rf.accountFaultPrefix(ctx, required)
+			if end == required.Start {
+				return nil, &memmap.BusError{linuxerr.ENOSPC}
+			}
+			if end < required.End {
+				required.End = end
+				faultErr = &memmap.BusError{linuxerr.ENOSPC}
+			}
+		} else {
+			pagesToFill = rf.data.PagesToFill(required, required)
+			if !rf.accountPages(ctx, pagesToFill) {
+				return nil, &memmap.BusError{linuxerr.ENOSPC}
+			}
 		}
 		fillRange = required
 	}
@@ -391,7 +462,7 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	}, nil)
 	// rf.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
-	rf.inode.fs.adjustPageAcct(pagesToFill, pagesAlloced)
+	rf.adjustPageAcct(pagesToFill, pagesAlloced)
 
 	// translateRange bounds how far Translate extends the returned translation
 	// over pages that are *already* present, beyond the allocation-bounded
@@ -423,10 +494,7 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	if translatedEnd < required.End && cerr != nil {
 		return ts, &memmap.BusError{cerr}
 	}
-	if beyondEOF {
-		return ts, &memmap.BusError{io.EOF}
-	}
-	return ts, nil
+	return ts, faultErr
 }
 
 // maxOptionalRange returns the largest subrange of optional that contains
@@ -533,7 +601,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 	// specified by offset and len are guaranteed not to fail because of
 	// lack of disk space."  - fallocate(2)
 	pagesToFill := rf.data.PagesToFill(required, required)
-	if !rf.inode.fs.accountPages(pagesToFill) {
+	if !rf.accountPages(ctx, pagesToFill) {
 		return linuxerr.ENOSPC
 	}
 	// Given our definitions in pgalloc, fallocate(2) semantics imply that pages
@@ -556,7 +624,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 	}, nil /* r */)
 	// f.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
-	rf.inode.fs.adjustPageAcct(pagesToFill, pagesAlloced)
+	rf.adjustPageAcct(pagesToFill, pagesAlloced)
 	if err != nil && err != io.EOF {
 		return err
 	}
@@ -590,12 +658,19 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		return 0, nil
 	}
 	f := fd.inode().impl.(*regularFile)
+	defer f.inode.touchAtime(fd.vfsfd.Mount())
+	size := f.size.Load()
+	if uint64(offset) >= size {
+		return 0, io.EOF
+	}
+	if remaining := size - uint64(offset); remaining < uint64(dst.NumBytes()) {
+		dst = dst.TakeFirst64(int64(remaining))
+	}
 	// memCgID can be 0 here because regularFileReadWriter.ReadToBlocks() never
 	// allocates from pgalloc.
 	rw := getRegularFileReadWriter(f, offset, 0)
 	n, err := dst.CopyOutFrom(ctx, rw)
 	putRegularFileReadWriter(rw)
-	fd.inode().touchAtime(fd.vfsfd.Mount())
 	return n, err
 }
 
@@ -655,7 +730,9 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 
 	// Perform the write.
 	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupIDFromContext(ctx))
+	rw.ctx = ctx
 	n, err := src.CopyInTo(ctx, rw)
+	rw.ctx = nil
 
 	f.inode.touchCMtimeLocked()
 	for {
@@ -724,6 +801,7 @@ func offsetPageEnd(offset int64) uint64 {
 // regularFileReadWriter implements safemem.Reader and Safemem.Writer.
 type regularFileReadWriter struct {
 	file *regularFile
+	ctx  context.Context
 
 	// Offset into the file to read/write at. Note that this may be
 	// different from the FD offset if PRead/PWrite is used.
@@ -898,7 +976,14 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 			// Allocate memory for the write.
 			gapMR := gap.Range().Intersect(pgMR)
 			pagesToFill := gapMR.Length() >> hostarch.PageShift
-			pagesReserved := fs.accountPagesPartial(pagesToFill)
+			var pagesReserved uint64
+			if rw.file.deferredCommit {
+				if rw.file.accountPages(rw.ctx, 1) {
+					pagesReserved = 1
+				}
+			} else {
+				pagesReserved = fs.accountPagesPartial(pagesToFill)
+			}
 			if pagesReserved == 0 {
 				if done == 0 {
 					retErr = linuxerr.ENOSPC
@@ -930,7 +1015,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 			})
 			if err != nil {
 				retErr = err
-				fs.unaccountPages(pagesReserved)
+				rw.file.unaccountPages(pagesReserved)
 				goto exitLoop
 			}
 

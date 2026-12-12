@@ -17,7 +17,10 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
+	"strconv"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -250,10 +253,14 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"pipe-max-size": fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", pipe.MaximumPipeSize))),
 		}
 	case "vm":
+		vmInt := func(val *atomicbitops.Int32, min, max int32) kernfs.Inode {
+			return fs.newInode(ctx, root, 0644, &vmInt32File{atomicInt32File{val: val, min: min, max: max}})
+		}
 		return map[string]kernfs.Inode{
-			"max_map_count":     fs.newInode(ctx, root, 0444, newStaticFile("2147483647\n")),
+			"max_map_count":     vmInt(&k.VMPolicy.MaxMapCount, 0, math.MaxInt32),
 			"mmap_min_addr":     fs.newInode(ctx, root, 0444, &mmapMinAddrData{k: k}),
-			"overcommit_memory": fs.newInode(ctx, root, 0444, newStaticFile("0\n")),
+			"overcommit_memory": vmInt(&k.VMPolicy.OvercommitMemory, 0, 2),
+			"overcommit_ratio":  vmInt(&k.VMPolicy.OvercommitRatio, math.MinInt32, math.MaxInt32),
 		}
 	case "user":
 		return map[string]kernfs.Inode{
@@ -873,6 +880,80 @@ func (f *atomicInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src
 
 	f.val.Store(buf[0])
 	return n, nil
+}
+
+// +stateify savable
+type vmInt32File struct {
+	atomicInt32File
+}
+
+var _ vfs.WritableDynamicBytesSource = (*vmInt32File)(nil)
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (f *vmInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	count := src.NumBytes()
+	if count == 0 {
+		return 0, nil
+	}
+
+	buf := make([]byte, min(count, int64(hostarch.PageSize)-1))
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, linuxerr.EFAULT
+	}
+	if remaining := count - int64(len(buf)); remaining > 0 {
+		tail := src.DropFirst(len(buf))
+		if n, err := io.Copy(io.Discard, tail.Reader(ctx)); err != nil || n != remaining {
+			return 0, linuxerr.EFAULT
+		}
+	}
+	if offset != 0 {
+		return count, nil
+	}
+
+	token := skipSysctlSpaces(buf)
+	if i := bytes.IndexAny(token, " \t\n"); i >= 0 {
+		count -= int64(len(skipSysctlSpaces(token[i:])))
+		token = token[:i]
+	}
+	val, err := f.parseValue(token)
+	if err != nil {
+		return 0, err
+	}
+	f.val.Store(val)
+	return count, nil
+}
+
+func skipSysctlSpaces(buf []byte) []byte {
+	const whitespace = " \t\n\v\f\r\xa0"
+	for len(buf) != 0 && strings.IndexByte(whitespace, buf[0]) >= 0 {
+		buf = buf[1:]
+	}
+	return buf
+}
+
+func (f *vmInt32File) parseValue(token []byte) (int32, error) {
+	const maxTokenLen = 20
+	if len(token) > maxTokenLen {
+		return 0, linuxerr.EINVAL
+	}
+	digits, negative := bytes.CutPrefix(token, []byte("-"))
+	base := 10
+	if len(digits) > 1 && digits[0] == '0' {
+		base = 8
+		if digits[1] == 'x' || digits[1] == 'X' {
+			base = 16
+			digits = digits[2:]
+		}
+	}
+	magnitude, err := strconv.ParseUint(string(digits), base, 32)
+	val := int64(magnitude)
+	if negative {
+		val = -val
+	}
+	if err != nil || val < int64(f.min) || val > int64(f.max) {
+		return 0, linuxerr.EINVAL
+	}
+	return int32(val), nil
 }
 
 // fileNrData implements /proc/sys/fs/file-nr.

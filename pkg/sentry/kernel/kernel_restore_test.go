@@ -165,10 +165,11 @@ func TestInvalidateUnsavableMappingsDeduplicates(t *testing.T) {
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	lim := limits.FromContext(ctx)
 	pageSize := uint64(hostarch.PageSize)
+	policy := mm.NewVMPolicy()
 
 	newMM := func() *mm.MemoryManager {
 		t.Helper()
-		m, err := mm.NewMemoryManager(p, mf)
+		m, err := mm.NewMemoryManager(p, mf, policy)
 		if err != nil {
 			t.Fatalf("NewMemoryManager: %v", err)
 		}

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -30,6 +31,8 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -49,7 +52,7 @@ var (
 
 func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapDirection arch.MmapDirection) *MemoryManager {
 	p := platform.FromContext(ctx)
-	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx))
+	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx), NewVMPolicy())
 	if err != nil {
 		t.Fatalf("failed to create MemoryManager: %s", err)
 	}
@@ -145,7 +148,7 @@ func TestDataASUpdates(t *testing.T) {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
 	}
 
-	mm.MProtect(addr+pageSizeAddr, pageSize, hostarch.Read, false)
+	mm.MProtect(ctx, addr+pageSizeAddr, pageSize, hostarch.Read, false)
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
@@ -157,6 +160,888 @@ func TestDataASUpdates(t *testing.T) {
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
+	}
+}
+
+func testSysVShmRegistry(t *testing.T, ctx *contexttest.TestContext, policy *VMPolicy) *shm.Registry {
+	t.Helper()
+	ctx.RegisterValue(auth.CtxThreadGroupID, int32(1))
+	ctx.RegisterValue(shm.CtxDeviceID, uint32(1))
+	ctx.RegisterValue(shm.CtxCommitPolicy, policy)
+	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+	t.Cleanup(func() { r.Release(ctx) })
+	return r
+}
+
+func TestSysVShmNoReserve(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	policy := NewVMPolicy()
+	r := testSysVShmRegistry(t, ctx, policy)
+	policy.OvercommitRatio.Store(0)
+	const flags = 0600 | linux.SHM_NORESERVE
+
+	for _, mode := range []int32{0, 1} {
+		policy.OvercommitMemory.Store(mode)
+		s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, 1, flags)
+		if err != nil {
+			t.Fatalf("shmget(SHM_NORESERVE) in mode %d: %v", mode, err)
+		}
+		if got := policy.CommittedBytes(); got != 0 {
+			t.Errorf("SHM_NORESERVE in mode %d charged %d bytes", mode, got)
+		}
+		policy.OvercommitMemory.Store(2)
+		err = s.MarkDestroyed(ctx)
+		s.DecRef(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := policy.CommittedBytes(); got != 0 {
+			t.Fatalf("destroying an uncharged segment left %d committed bytes", got)
+		}
+	}
+
+	if s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, 1, flags); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget(SHM_NORESERVE) at zero strict limit: got %v, want ENOMEM", err)
+	}
+
+	policy.OvercommitMemory.Store(1)
+	if s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, (1<<63)-pageSize, flags); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("oversized shmget(SHM_NORESERVE): got %v, want ENOMEM", err)
+	}
+	if got := policy.CommittedBytes(); got != 0 {
+		t.Fatalf("failed SHM_NORESERVE allocation left %d committed bytes", got)
+	}
+}
+
+func TestSysVShmNoReserveFaults(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+	mm.policy.OvercommitMemory.Store(1)
+	mm.policy.OvercommitRatio.Store(0)
+	var addrs [2]hostarch.Addr
+	func() {
+		s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, 65*pageSize, 0600|linux.SHM_NORESERVE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.DecRef(ctx)
+		mm.policy.OvercommitMemory.Store(2)
+		opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range addrs {
+			addrs[i], err = mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.MarkDestroyed(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	wantBusError := func(addr hostarch.Addr) {
+		t.Helper()
+		err := mm.HandleUserFault(ctx, addr, hostarch.Write, 0)
+		if bus, ok := err.(*memmap.BusError); !ok || !linuxerr.Equals(linuxerr.ENOSPC, bus.Err) {
+			t.Fatalf("write fault at %#x: got %v, want BusError(ENOSPC)", addr, err)
+		}
+	}
+	wantBusError(addrs[0])
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("failed fault charged %d bytes", got)
+	}
+	mm.policy.OvercommitMemory.Store(1)
+	if _, err := mm.CopyOut(ctx, addrs[0], []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitMemory.Store(2)
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, addrs[1], buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Fatalf("reading charged page through alias: got %v, %v, want [42], nil", buf, err)
+	}
+	wantBusError(addrs[0] + pageSizeAddr)
+	wantBusError(addrs[1] + 64*pageSizeAddr)
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Fatalf("one page through two attachments charged %d bytes, want %d", got, pageSize)
+	}
+	mm.policy.OvercommitMemory.Store(1)
+	if _, err := mm.CopyIn(ctx, addrs[1]+64*pageSizeAddr, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.DetachShm(ctx, addrs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+		t.Fatalf("first detach left %d committed bytes, want %d", got, 2*pageSize)
+	}
+	if err := mm.DetachShm(ctx, addrs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("final detach left %d committed bytes", got)
+	}
+}
+
+func TestMLockNoReserveFault(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	limits.FromContext(ctx).SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: pageSize, Max: pageSize})
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+	mm.policy.OvercommitMemory.Store(1)
+	s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, pageSize, 0600|linux.SHM_NORESERVE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DecRef(ctx)
+	opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if err := mm.MLock(ctx, addr, pageSize, memmap.MLockEager); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("mlock at zero commit limit: got %v, want ENOMEM", err)
+	}
+	err = mm.HandleUserFault(ctx, addr, hostarch.Write, 0)
+	if bus, ok := err.(*memmap.BusError); !ok || !linuxerr.Equals(linuxerr.ENOSPC, bus.Err) {
+		t.Fatalf("user fault after failed mlock: got %v, want BusError(ENOSPC)", err)
+	}
+	mm.policy.OvercommitMemory.Store(1)
+	if err := mm.MLock(ctx, addr, pageSize, memmap.MLockEager); err != nil {
+		t.Fatalf("mlock after lifting commit limit: %v", err)
+	}
+}
+
+func TestSysVShmExactCommitLimit(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	policy := NewVMPolicy()
+	r := testSysVShmRegistry(t, ctx, policy)
+	root := auth.ContextWithCredentials(ctx, auth.NewRootCredentials(auth.CredentialsFromContext(ctx).UserNamespace))
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	policy.OvercommitMemory.Store(2)
+	policy.OvercommitRatio.Store(100)
+	committed := usage.TotalMemory(mf.TotalSize(), 0) - pageSize
+	if !policy.Reserve(root, mf, committed) {
+		t.Fatal("failed to reserve all but one page of the commit limit")
+	}
+	defer policy.Unreserve(committed)
+
+	if s, err := r.FindOrCreate(root, 1, 0, 1, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget with one page of budget left: got %v, want ENOMEM", err)
+	}
+	if got := policy.CommittedBytes(); got != committed {
+		t.Fatalf("commitment after rejected shmget: got %d, want %d", got, committed)
+	}
+}
+
+func TestSysVShmAdminReserve(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	policy := NewVMPolicy()
+	r := testSysVShmRegistry(t, ctx, policy)
+	policy.OvercommitMemory.Store(2)
+	policy.OvercommitRatio.Store(1)
+	limit := hostarch.PageRoundDown(usage.TotalMemory(pgalloc.MemoryFileFromContext(ctx).TotalSize(), 0) / 100)
+	if s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, limit-(4<<20), 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("unprivileged shmget leaving 4 MiB: got %v, want ENOMEM", err)
+	}
+	s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, limit-(8<<20)-pageSize, 0600)
+	if err != nil {
+		t.Fatalf("unprivileged shmget leaving 8 MiB plus one page: %v", err)
+	}
+	s.DecRef(ctx)
+}
+
+func TestSysVShmStrictAllowance(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	ctx.RegisterValue(CtxMemoryManager, mm)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+	root := auth.ContextWithCredentials(ctx, auth.NewRootCredentials(auth.CredentialsFromContext(ctx).UserNamespace))
+	mm.policy.OvercommitMemory.Store(2)
+	mm.policy.OvercommitRatio.Store(1)
+	total := usage.TotalMemory(mm.mf.TotalSize(), 0)
+	limit := hostarch.PageRoundDown(total / 100)
+
+	addr, err := mm.MMap(root, memmap.MMapOpts{Length: 64 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := r.FindOrCreate(root, 1, linux.IPC_PRIVATE, limit-2*pageSize, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(root)
+		}
+		t.Fatalf("privileged shmget at the user reserve: got %v, want ENOMEM", err)
+	}
+	s, err := r.FindOrCreate(root, 1, linux.IPC_PRIVATE, limit-3*pageSize, 0600)
+	if err != nil {
+		t.Fatalf("privileged shmget below the user reserve: %v", err)
+	}
+	defer s.DecRef(root)
+	if err := mm.MProtect(root, addr, pageSize, hostarch.ReadWrite, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("mprotect at the user reserve: got %v, want ENOMEM", err)
+	}
+	if err := mm.MUnmap(root, addr+63*pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(root, addr, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("mprotect after reducing total_vm to 63 pages: %v", err)
+	}
+	if got := mm.policy.CommittedBytes(); got != limit-2*pageSize {
+		t.Errorf("committed %d bytes, want %d", got, limit-2*pageSize)
+	}
+	if got := mm.policy.CommitLimit(total); got != limit {
+		t.Errorf("reported CommitLimit = %d, want %d", got, limit)
+	}
+}
+
+func TestSysVShmCommitment(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget at zero commit limit: got %v, want ENOMEM", err)
+	}
+
+	mm.policy.OvercommitMemory.Store(1)
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1<<63, 0600); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget with negative backing file size: got %v, want EINVAL", err)
+	}
+	if s, err := r.FindOrCreate(ctx, 1, 0, (1<<63)-pageSize, 0600); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget beyond memory file capacity: got %v, want ENOMEM", err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("failed segment creation left %d bytes reserved", got)
+	}
+
+	var addrs [2]hostarch.Addr
+	func() {
+		s, err := r.FindOrCreate(ctx, 1, 0, pageSize+1, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.DecRef(ctx)
+		if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+			t.Fatalf("commitment before shmat: got %d, want %d", got, 2*pageSize)
+		}
+		mm.policy.OvercommitMemory.Store(2)
+		opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range addrs {
+			addrs[i], err = mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatalf("shmat %d at zero commit limit: %v", i, err)
+			}
+		}
+		if err := s.MarkDestroyed(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	if err := mm.DetachShm(ctx, addrs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+		t.Fatalf("commitment with one attachment left: got %d, want %d", got, 2*pageSize)
+	}
+	if err := mm.DetachShm(ctx, addrs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("final detach left %d bytes reserved", got)
+	}
+}
+
+func TestMMapFixedFailedCommitPreservesSharedPage(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	r := testSysVShmRegistry(t, ctx, mm.policy)
+	mm.policy.OvercommitMemory.Store(1)
+	addr := func() hostarch.Addr {
+		s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, pageSize, 0600|linux.SHM_NORESERVE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.DecRef(ctx)
+		opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, err := mm.MMap(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkDestroyed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return addr
+	}()
+	if _, err := mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr: addr, Length: pageSize, Fixed: true, Unmap: true,
+		Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+	}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("MAP_FIXED at zero commit limit: got %v, want ENOMEM", err)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, addr, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Errorf("reading original page after failed MAP_FIXED: got %v, %v, want [42], nil", buf, err)
+	}
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Errorf("backing charge after failed MAP_FIXED: got %d, want %d", got, pageSize)
+	}
+}
+
+func TestMMapFixedTransfersCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	opts := memmap.MMapOpts{Length: 3 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	opts.Addr = addr + pageSizeAddr
+	opts.Fixed = true
+	opts.Unmap = true
+	if _, err := mm.MMap(ctx, opts); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("replacing two committed pages and a hole: got %v, want ENOMEM", err)
+	}
+	opts.Length = pageSize
+	if _, err := mm.MMap(ctx, opts); err != nil {
+		t.Fatalf("replacing a committed subrange: %v", err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 3*pageSize {
+		t.Errorf("commitment after replacement: got %d, want %d", got, 3*pageSize)
+	}
+	if err := mm.MUnmap(ctx, addr, 3*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("commitment after unmap: got %d, want 0", got)
+	}
+}
+
+func TestMProtectRetainsPrivateFileCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := NewSpecialMappable("private", mf, fr)
+	defer file.DecRef(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: pageSize, Mappable: file, MappingIdentity: file,
+		Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Errorf("read-only private file charge: got %d, want %d", got, pageSize)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("restoring write access at zero commit limit: %v", err)
+	}
+	if err := mm.MUnmap(ctx, addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("charge after unmapping private file: got %d, want 0", got)
+	}
+}
+
+func TestMProtectAnonymousWriteHistory(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, addr, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("read without a write retained %d bytes, want 0", got)
+	}
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.Decommit(addr, 2*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr+pageSizeAddr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+		t.Errorf("written VMA after MADV_DONTNEED and split: got %d committed bytes, want %d", got, 2*pageSize)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Errorf("restoring write access at zero commit limit: %v", err)
+	}
+}
+
+func TestMProtectMergedAnonymousCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	right := addr + pageSizeAddr
+	if err := mm.SetDontDump(right, pageSize, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.HandleUserFault(ctx, right, hostarch.Write, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.SetDontDump(right, pageSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.Decommit(addr, 2*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if err := child.MProtect(ctx, addr, 2*pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 4*pageSize {
+		t.Errorf("merged VMA after fork: got %d committed bytes, want %d", got, 4*pageSize)
+	}
+}
+
+func TestMProtectPopulatedAnonymousCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+		PlatformEffect: memmap.PlatformEffectCommit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.Decommit(addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Errorf("MAP_POPULATE after MADV_DONTNEED: got %d committed bytes, want %d", got, pageSize)
+	}
+}
+
+func TestMProtectLockedAnonymousCommitment(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		mode memmap.MLockMode
+		want uint64
+	}{
+		{"eager", memmap.MLockEager, pageSize},
+		{"on fault", memmap.MLockLazy, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			limits.FromContext(ctx).SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: pageSize, Max: pageSize})
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length: pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite, MLockMode: test.mode,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mm.MProtect(ctx, addr, pageSize, hostarch.ReadWrite, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+				t.Fatal(err)
+			}
+			if got := mm.policy.CommittedBytes(); got != test.want {
+				t.Errorf("locked mapping after removing write access: got %d committed bytes, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+func TestCommitmentOnForkAndUnmap(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	opts := memmap.MMapOpts{Length: 3 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess}
+	addr, err := mm.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if child, err := mm.Fork(ctx); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		if child != nil {
+			child.DecUsers(ctx)
+		}
+		t.Fatalf("fork above commit limit: got %v, want ENOMEM", err)
+	}
+	mm.policy.OvercommitMemory.Store(1)
+	if err := mm.MUnmap(ctx, addr+pageSizeAddr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 4*pageSize {
+		t.Errorf("parent and child commitments: got %d, want %d", got, 4*pageSize)
+	}
+	child.DecUsers(ctx)
+	if err := mm.MUnmap(ctx, addr, 3*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("after final unmap: %d bytes still reserved", got)
+	}
+}
+
+func TestMapCountMProtectBoundaryMerge(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 3 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.NoAccess, false); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(2)
+	middle := addr + pageSizeAddr
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.ReadWrite, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("creating a third protection range: got %v, want ENOMEM", err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("failed split charged %d bytes, want 0", got)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, middle, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatalf("reading after failed split: %v", err)
+	}
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.NoAccess, false); err != nil {
+		t.Fatalf("extending the left VMA at max_map_count: %v", err)
+	}
+	if _, err := mm.CopyIn(ctx, middle, buf[:], usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Fatalf("reading newly protected page: got %v, want EFAULT", err)
+	}
+	if _, err := mm.CopyIn(ctx, middle+pageSizeAddr, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatalf("reading unchanged right page: %v", err)
+	}
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.Read, false); err != nil {
+		t.Fatalf("extending the right VMA at max_map_count: %v", err)
+	}
+	if _, err := mm.CopyIn(ctx, middle, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatalf("reading restored page: %v", err)
+	}
+}
+
+func TestMapCountMadviseSplit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite, NameMut: memmap.NameMutAnon,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	wantError(t, linuxerr.EAGAIN, "MADV_DONTFORK requiring a split", mm.SetDontFork(addr, pageSize, true))
+	wantError(t, linuxerr.EAGAIN, "MADV_DONTDUMP requiring a split", mm.SetDontDump(addr, pageSize, true))
+	wantError(t, linuxerr.EAGAIN, "PR_SET_VMA_ANON_NAME requiring a split", mm.SetVMAAnonName(addr, pageSize, "part", false))
+	wantError(t, linuxerr.ENOMEM, "MADV_DONTFORK across a hole", mm.SetDontFork(addr, 3*pageSize, true))
+	wantError(t, linuxerr.ENOMEM, "PR_SET_VMA_ANON_NAME across a hole", mm.SetVMAAnonName(addr, 3*pageSize, "all", false))
+}
+
+func TestMapCountUnchangedVMAs(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 3 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	middle := addr + pageSizeAddr
+	if err := mm.MLock(ctx, middle, pageSize, memmap.MLockNone); err != nil {
+		t.Errorf("munlock of an unlocked page at max_map_count: %v", err)
+	}
+	if err := mm.SetNumaPolicy(middle, pageSize, linux.MPOL_DEFAULT, 0); err != nil {
+		t.Errorf("unchanged memory policy at max_map_count: %v", err)
+	}
+	if err := mm.SetDontFork(middle, pageSize, false); err != nil {
+		t.Errorf("MADV_DOFORK on an inherited page at max_map_count: %v", err)
+	}
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.NoAccess, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Errorf("splitting after no-ops: got %v, want ENOMEM", err)
+	}
+}
+
+func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+		Private:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	middle := addr + pageSizeAddr
+	mm.policy.MaxMapCount.Store(2)
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.Read, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("split into three mappings with two slots: got %v, want ENOMEM", err)
+	}
+	mm.policy.MaxMapCount.Store(3)
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	mm.policy.MaxMapCount.Store(1)
+	if _, err := child.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("child above limit: got %v, want ENOMEM", err)
+	}
+	if err := mm.MProtect(ctx, middle, pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MUnmap(ctx, middle, pageSize); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Fatalf("unmap creating a hole: got %v, want ENOMEM", err)
+	}
+	if err := mm.MUnmap(ctx, addr, 3*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); err != nil {
+		t.Fatalf("map after unmap: %v", err)
+	}
+}
+
+func TestMRemapReadOnlyCommitment(t *testing.T) {
+	for _, backing := range []string{"anonymous", "private file"} {
+		t.Run(backing, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			opts := memmap.MMapOpts{
+				Length: pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+			}
+			if backing == "private file" {
+				mf := pgalloc.MemoryFileFromContext(ctx)
+				fr, err := mf.Allocate(3*pageSize, pgalloc.AllocOpts{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				file := NewSpecialMappable("private", mf, fr)
+				defer file.DecRef(ctx)
+				opts.Mappable = file
+				opts.MappingIdentity = file
+			}
+			addr, err := mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if backing == "anonymous" {
+				if _, err := mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := mm.MRemap(ctx, addr, pageSize, 2*pageSize, MRemapOpts{}); err != nil || got != addr {
+				t.Fatalf("growing read-only mapping: got (%#x, %v), want (%#x, nil)", got, err, addr)
+			}
+			if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+				t.Errorf("commitment after growth: got %d, want %d", got, 2*pageSize)
+			}
+			want := hostarch.AddrRange{Start: addr, End: addr + 2*pageSizeAddr}
+			if got, err := mm.FindVMARange(addr); err != nil || got != want {
+				t.Errorf("grown VMA: got (%v, %v), want (%v, nil)", got, err, want)
+			}
+			mm.policy.OvercommitRatio.Store(0)
+			mm.policy.OvercommitMemory.Store(2)
+			_, err = mm.MRemap(ctx, addr, 2*pageSize, 3*pageSize, MRemapOpts{})
+			wantError(t, linuxerr.ENOMEM, "growing read-only mapping at zero commit limit", err)
+			if err := mm.MUnmap(ctx, addr, 2*pageSize); err != nil {
+				t.Fatal(err)
+			}
+			if got := mm.policy.CommittedBytes(); got != 0 {
+				t.Errorf("unmapping grown VMA left %d bytes reserved", got)
+			}
+		})
+	}
+}
+
+func TestMRemapInPlaceAboveMapCount(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.NoAccess, false); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
+	src := addr + pageSizeAddr
+	if got, err := mm.MRemap(ctx, src, pageSize, 2*pageSize, MRemapOpts{}); err != nil || got != src {
+		t.Fatalf("in-place growth above max_map_count: got (%#x, %v), want (%#x, nil)", got, err, src)
+	}
+	want := hostarch.AddrRange{Start: src, End: src + 2*pageSizeAddr}
+	if got, err := mm.FindVMARange(src); err != nil || got != want {
+		t.Errorf("grown VMA: got (%v, %v), want (%v, nil)", got, err, want)
+	}
+	_, err = mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true})
+	wantError(t, linuxerr.ENOMEM, "new mapping above max_map_count", err)
+}
+
+func TestMRemapMapCountHeadroom(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		move       MRemapMoveMode
+		remaining  int32
+		wantENOMEM bool
+	}{
+		{"move at threshold", MRemapMayMove, 3, true},
+		{"move above threshold", MRemapMayMove, 4, false},
+		{"fixed below threshold", MRemapMustMove, 4, true},
+		{"fixed at threshold", MRemapMustMove, 5, true},
+		{"fixed above threshold", MRemapMustMove, 6, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			src, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length: pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst, err := mm.MMap(ctx, memmap.MMapOpts{
+				Addr: src + pageSizeAddr, Fixed: true, Length: pageSize,
+				Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mm.CopyOut(ctx, src, []byte{42}, usermem.IOOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mm.CopyOut(ctx, dst, []byte{73}, usermem.IOOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			mm.policy.MaxMapCount.Store(2 + test.remaining)
+			moved, err := mm.MRemap(ctx, src, pageSize, 2*pageSize, MRemapOpts{Move: test.move, NewAddr: dst})
+			var buf [1]byte
+			if test.wantENOMEM {
+				if !linuxerr.Equals(linuxerr.ENOMEM, err) {
+					t.Errorf("MRemap returned (%#x, %v), want ENOMEM", moved, err)
+				}
+				if _, err := mm.CopyIn(ctx, dst, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 73 {
+					t.Errorf("destination after failed move: got %v, %v, want [73], nil", buf, err)
+				}
+				moved = src
+			} else if err != nil || moved == src || (test.move == MRemapMustMove && moved != dst) {
+				t.Fatalf("MRemap from %#x with destination %#x: got (%#x, %v)", src, dst, moved, err)
+			}
+			if _, err := mm.CopyIn(ctx, moved, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+				t.Errorf("source data at %#x: got %v, %v, want [42], nil", moved, buf, err)
+			}
+		})
 	}
 }
 
@@ -286,7 +1171,7 @@ func TestIOAfterMProtect(t *testing.T) {
 		t.Errorf("CopyOut got %d want 1", n)
 	}
 
-	err = mm.MProtect(addr, pageSize, hostarch.Read, false)
+	err = mm.MProtect(ctx, addr, pageSize, hostarch.Read, false)
 	if err != nil {
 		t.Errorf("MProtect got err %v want nil", err)
 	}
@@ -1076,8 +1961,8 @@ func TestSealedMapping(t *testing.T) {
 
 	wantError(t, linuxerr.EPERM, "MUnmap(sealed)", mm.MUnmap(ctx, sealedAddr, pageSize))
 	wantError(t, linuxerr.EPERM, "MUnmap(all)", mm.MUnmap(ctx, base, all))
-	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(sealedAddr, pageSize, hostarch.ReadWrite, false))
-	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(base, all, hostarch.Read, false))
+	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(ctx, sealedAddr, pageSize, hostarch.ReadWrite, false))
+	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(ctx, base, all, hostarch.Read, false))
 	wantError(t, linuxerr.EPERM, "Decommit(sealed)", mm.Decommit(sealedAddr, pageSize))
 	wantError(t, linuxerr.EPERM, "SetDontFork(all)", mm.SetDontFork(base, all, true))
 	_, err = mm.MRemap(ctx, sealedAddr, pageSize, 2*pageSize, MRemapOpts{Move: MRemapMayMove})

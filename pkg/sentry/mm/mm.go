@@ -36,10 +36,13 @@
 package mm
 
 import (
+	"math"
+	"math/bits"
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -47,16 +50,119 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // MapsCallbackFunc has all the parameters required for populating an entry of /proc/[pid]/maps.
 type MapsCallbackFunc func(start, end hostarch.Addr, permissions hostarch.AccessType, private string, offset uint64, devMajor, devMinor uint32, inode uint64, path string)
 
+type contextID int
+
+const CtxMemoryManager contextID = iota
+
+// VMPolicy holds the VM sysctls shared by all address spaces in one kernel.
+//
+// +stateify savable
+type VMPolicy struct {
+	MaxMapCount      atomicbitops.Int32
+	OvercommitMemory atomicbitops.Int32
+	OvercommitRatio  atomicbitops.Int32
+	committed        atomicbitops.Uint64
+	adminReserve     uint64
+	userReserve      uint64
+}
+
+// NewVMPolicy returns the initial VM limits.
+func NewVMPolicy() *VMPolicy {
+	reserve := hostarch.PageRoundDown(usage.TotalMemory(0, 0) / 32)
+	return &VMPolicy{
+		MaxMapCount:     atomicbitops.FromInt32(math.MaxInt32),
+		OvercommitRatio: atomicbitops.FromInt32(50),
+		adminReserve:    min(reserve, 8<<20),
+		userReserve:     min(reserve, 128<<20),
+	}
+}
+
+func (p *VMPolicy) StrictOvercommit() bool {
+	return p.OvercommitMemory.Load() == 2
+}
+
+// CommitLimit returns the strict commitment budget in bytes, without swap.
+func (p *VMPolicy) CommitLimit(totalMemory uint64) uint64 {
+	hi, lo := bits.Mul64(totalMemory, uint64(p.OvercommitRatio.Load()))
+	if hi >= 100 {
+		return math.MaxUint64
+	}
+	limit, _ := bits.Div64(hi, lo, 100)
+	return hostarch.PageRoundDown(limit)
+}
+
+// CommittedBytes returns memory promised to private mappings and shared
+// anonymous backing files, including commitments made before strict mode.
+func (p *VMPolicy) CommittedBytes() uint64 {
+	return p.committed.Load()
+}
+
+// Reserve accounts for a potential allocation. In heuristic mode Linux
+// rejects individual requests larger than RAM plus swap. Strict mode
+// limits the sum of commitments across all address spaces.
+func (p *VMPolicy) Reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uint64) bool {
+	return p.reserve(ctx, mf, size, nil)
+}
+
+func (p *VMPolicy) reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uint64, caller *MemoryManager) bool {
+	var limit uint64
+	mode := p.OvercommitMemory.Load()
+	if mode == 2 || (mode == 0 && (size > usage.MinimumTotalMemoryBytes || usage.MaximumTotalMemoryBytes != 0)) {
+		var used uint64
+		if usage.MemoryAccounting != nil {
+			used = usage.MemoryAccounting.Total()
+		}
+		total := usage.TotalMemory(mf.TotalSize(), used)
+		if mode == 0 && size > total {
+			return false
+		}
+		if mode == 2 {
+			limit = p.CommitLimit(total)
+			if caller == nil {
+				caller, _ = ctx.Value(CtxMemoryManager).(*MemoryManager)
+			}
+			var reserve uint64
+			if caller != nil {
+				reserve = min(hostarch.PageRoundDown(caller.usageAS.Load()/32), p.userReserve)
+			}
+			if !auth.CredentialsFromContext(ctx).HasRootCapability(linux.CAP_SYS_ADMIN) {
+				reserve += p.adminReserve
+			}
+			if reserve >= limit {
+				return false
+			}
+			limit -= reserve
+		}
+	}
+	for {
+		old := p.committed.Load()
+		if size > math.MaxUint64-old || (mode == 2 && old+size >= limit) {
+			return false
+		}
+		if p.committed.CompareAndSwap(old, old+size) {
+			return true
+		}
+	}
+}
+
+// Unreserve releases a previously charged byte range.
+func (p *VMPolicy) Unreserve(size uint64) {
+	p.committed.Add(-size)
+}
+
 // MemoryManager implements a virtual address space.
 //
 // +stateify savable
 type MemoryManager struct {
+	policy *VMPolicy
+
 	// p and mfp are immutable.
 	p platform.Platform
 
@@ -105,8 +211,9 @@ type MemoryManager struct {
 
 	// usageAS is vmas.Span(), cached to accelerate RLIMIT_AS checks.
 	//
+	// +checkatomic
 	// +checklocks:mappingMu
-	usageAS uint64
+	usageAS atomicbitops.Uint64
 
 	// lockedAS is the combined size in bytes of all vmas with vma.mlockMode !=
 	// memmap.MLockNone.
@@ -306,6 +413,10 @@ type vma struct {
 	// private is true if this is a MAP_PRIVATE mapping, such that writes to
 	// the mapping are propagated to a copy.
 	private bool `state:"manual"`
+	// noReserve records MAP_NORESERVE accepted outside strict mode. A
+	// committed private range can retain its charge after losing write access.
+	noReserve bool
+	committed bool
 
 	// growsDown is true if the mapping may be automatically extended downward
 	// under certain conditions. If growsDown is true, mappable must be nil.
@@ -350,6 +461,9 @@ type vma struct {
 
 	nameMut memmap.NameMut
 
+	// +checkatomic
+	hasAnonVMA uintptr
+
 	// lastFault records the last address that was paged faulted. It hints at
 	// which direction addresses in this vma are being accessed.
 	//
@@ -370,6 +484,8 @@ func (v *vma) copy() vma {
 		effectivePerms: v.effectivePerms,
 		maxPerms:       v.maxPerms,
 		private:        v.private,
+		noReserve:      v.noReserve,
+		committed:      v.committed,
 		growsDown:      v.growsDown,
 		isStack:        v.isStack,
 		dontfork:       v.dontfork,
@@ -382,6 +498,7 @@ func (v *vma) copy() vma {
 		id:             v.id,
 		name:           v.name,
 		nameMut:        v.nameMut,
+		hasAnonVMA:     atomic.LoadUintptr(&v.hasAnonVMA),
 		lastFault:      atomic.LoadUintptr(&v.lastFault),
 	}
 }
@@ -409,9 +526,7 @@ type pma struct {
 
 	// effectivePerms is the permissions allowed for non-ignorePermissions
 	// accesses. maxPerms is the permissions allowed for ignorePermissions
-	// accesses. These are vma.effectivePerms and vma.maxPerms respectively,
-	// masked by pma.translatePerms and with Write disallowed if pma.needCOW is
-	// true.
+	// accesses.
 	//
 	// These are stored in the pma so that the IO implementation can avoid
 	// iterating mm.vmas when pmas already exist.

@@ -26,13 +26,104 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/lock"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+func newTestMemoryManager(t *testing.T, ctx context.Context, policy *mm.VMPolicy) *mm.MemoryManager {
+	t.Helper()
+	m, err := mm.NewMemoryManager(platform.FromContext(ctx), pgalloc.MemoryFileFromContext(ctx), policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.DecUsers(ctx) })
+	if _, err := m.SetMmapLayout(&arch.Context64{}, limits.FromContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestSharedAnonymousNoReserveFaults(t *testing.T) {
+	ctx := contexttest.Context(t)
+	_, root, cleanup, err := newTmpfsRootWithOpts(ctx, "nr_blocks=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	policy := mm.NewVMPolicy()
+	policy.OvercommitMemory.Store(1)
+	policy.OvercommitRatio.Store(0)
+	m := newTestMemoryManager(t, ctx, policy)
+	page := uint64(hostarch.PageSize)
+	opts := memmap.MMapOpts{
+		Length:    2 * page,
+		NoReserve: true,
+		Perms:     hostarch.ReadWrite,
+		MaxPerms:  hostarch.AnyAccess,
+	}
+	var addrs [2]hostarch.Addr
+	func() {
+		fd, err := NewZeroFile(ctx, auth.CredentialsFromContext(ctx), root.Mount(), &opts, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fd.DecRef(ctx)
+		if err := fd.ConfigureMMap(ctx, &opts); err != nil {
+			t.Fatal(err)
+		}
+		defer opts.MappingIdentity.DecRef(ctx)
+		for i := range addrs {
+			addrs[i], err = m.MMap(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}()
+	if got := policy.CommittedBytes(); got != 0 {
+		t.Fatalf("mapping MAP_NORESERVE charged %d bytes", got)
+	}
+
+	policy.OvercommitMemory.Store(2)
+	err = m.HandleUserFault(ctx, addrs[0], hostarch.Write, 0)
+	if bus, ok := err.(*memmap.BusError); !ok || !linuxerr.Equals(linuxerr.ENOSPC, bus.Err) {
+		t.Fatalf("fault at zero commit limit: got %v, want BusError(ENOSPC)", err)
+	}
+	policy.OvercommitMemory.Store(1)
+	if _, err := m.CopyOut(ctx, addrs[0], []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	policy.OvercommitMemory.Store(2)
+	var buf [1]byte
+	if _, err := m.CopyIn(ctx, addrs[1], buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Fatalf("read through alias: got %v, %v, want [42], nil", buf, err)
+	}
+	if got := policy.CommittedBytes(); got != page {
+		t.Fatalf("one page through two aliases charged %d bytes, want %d", got, page)
+	}
+	policy.OvercommitMemory.Store(1)
+	if _, err := m.CopyIn(ctx, addrs[1]+hostarch.Addr(page), buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatalf("second page after rejected fault: %v", err)
+	}
+	for i, addr := range addrs {
+		if err := m.MUnmap(ctx, addr, opts.Length); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := policy.CommittedBytes(), uint64(1-i)*opts.Length; got != want {
+			t.Fatalf("commitment after unmapping alias %d: got %d, want %d", i, got, want)
+		}
+	}
+}
 
 // Test that we can write some data to a file and read it back.`
 func TestSimpleWriteRead(t *testing.T) {
@@ -176,6 +267,159 @@ func TestLocks(t *testing.T) {
 	}
 	if err := fd.Impl().UnlockPOSIX(ctx, uid1, lock.LockRange{Start: 0, End: 1}); err != nil {
 		t.Fatalf("fd.Impl().UnlockPOSIX failed: err = %v", err)
+	}
+}
+
+func TestPReadChargesOnlyCopiedSysVPages(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	policy := mm.NewVMPolicy()
+	policy.OvercommitMemory.Store(1)
+	policy.OvercommitRatio.Store(0)
+	ctx.RegisterValue(auth.CtxThreadGroupID, int32(1))
+	ctx.RegisterValue(shm.CtxDeviceID, uint32(1))
+	ctx.RegisterValue(shm.CtxCommitPolicy, policy)
+	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+	t.Cleanup(func() { r.Release(ctx) })
+	m := newTestMemoryManager(t, ctx, policy)
+	page := uint64(hostarch.PageSize)
+	s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, 2*page, 0600|linux.SHM_NORESERVE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.DecRef(ctx)
+	opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := m.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := usermem.IOSequence{
+		IO:    m,
+		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(2*page)}),
+	}
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(ctx)
+
+	policy.OvercommitMemory.Store(2)
+	if n, err := fd.PRead(ctx, dst, 0, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Errorf("empty file at zero commit limit: got %d, %v, want 0, EOF", n, err)
+	}
+	policy.OvercommitMemory.Store(1)
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte{1, 2}), 0, vfs.WriteOptions{}); n != 2 || err != nil {
+		t.Fatalf("PWrite: got %d, %v, want 2, nil", n, err)
+	}
+	if n, err := fd.PRead(ctx, dst, 2, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Fatalf("read at EOF: got %d, %v, want 0, EOF", n, err)
+	}
+	if got := policy.CommittedBytes(); got != 0 {
+		t.Fatalf("read at EOF charged %d bytes", got)
+	}
+	if n, err := fd.PRead(ctx, dst, 1, vfs.ReadOptions{}); n != 1 || err != nil {
+		t.Fatalf("short read: got %d, %v, want 1, nil", n, err)
+	}
+	if got := policy.CommittedBytes(); got != page {
+		t.Errorf("short read charged %d bytes, want %d", got, page)
+	}
+}
+
+// TestCopyOutFromLeavesUnreadSharedPagesUncommitted covers EOF and short reads.
+func TestCopyOutFromLeavesUnreadSharedPagesUncommitted(t *testing.T) {
+	length := 2 * uint64(hostarch.PageSize)
+	t.Run("SysV", func(t *testing.T) {
+		ctx := contexttest.Context(t).(*contexttest.TestContext)
+		policy := mm.NewVMPolicy()
+		policy.OvercommitMemory.Store(1)
+		ctx.RegisterValue(auth.CtxThreadGroupID, int32(1))
+		ctx.RegisterValue(shm.CtxDeviceID, uint32(1))
+		ctx.RegisterValue(shm.CtxCommitPolicy, policy)
+		r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+		t.Cleanup(func() { r.Release(ctx) })
+		s, err := r.FindOrCreate(ctx, 1, linux.IPC_PRIVATE, length, 0600|linux.SHM_NORESERVE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.DecRef(ctx)
+		opts, err := s.ConfigureAttach(ctx, 0, shm.AttachOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkShortSharedRead(t, ctx, policy, opts)
+	})
+	t.Run("SharedAnonymous", func(t *testing.T) {
+		ctx := contexttest.Context(t)
+		policy := mm.NewVMPolicy()
+		policy.OvercommitMemory.Store(1)
+		_, root, cleanup, err := newTmpfsRootWithOpts(ctx, "nr_blocks=2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cleanup)
+		opts := memmap.MMapOpts{
+			Length:    length,
+			NoReserve: true,
+			Perms:     hostarch.ReadWrite,
+			MaxPerms:  hostarch.AnyAccess,
+		}
+		fd, err := NewZeroFile(ctx, auth.CredentialsFromContext(ctx), root.Mount(), &opts, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fd.DecRef(ctx)
+		if err := fd.ConfigureMMap(ctx, &opts); err != nil {
+			t.Fatal(err)
+		}
+		defer opts.MappingIdentity.DecRef(ctx)
+		checkShortSharedRead(t, ctx, policy, opts)
+	})
+}
+
+func checkShortSharedRead(t *testing.T, ctx context.Context, policy *mm.VMPolicy, opts memmap.MMapOpts) {
+	t.Helper()
+	page := uint64(hostarch.PageSize)
+	m := newTestMemoryManager(t, ctx, policy)
+	addr, err := m.MMap(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := addr + hostarch.Addr(page)
+	end := addr + hostarch.Addr(opts.Length)
+	dst := usermem.IOSequence{IO: m, Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{Start: addr, End: end})}
+
+	policy.OvercommitRatio.Store(0)
+	policy.OvercommitMemory.Store(2)
+	if n, err := dst.CopyOutFrom(ctx, safemem.FromIOReader{Reader: bytes.NewReader(nil)}); n != 0 || err != io.EOF {
+		t.Errorf("empty read at zero commit limit: got %d, %v, want 0, EOF", n, err)
+	}
+	policy.OvercommitRatio.Store(50)
+	if n, err := dst.CopyOutFrom(ctx, safemem.FromIOReader{Reader: bytes.NewReader([]byte{1})}); n != 1 || err != nil {
+		t.Fatalf("short read: got %d, %v, want 1, nil", n, err)
+	}
+	if got := policy.CommittedBytes(); got != page {
+		t.Errorf("short read charged %d bytes, want %d", got, page)
+	}
+
+	dst.Addrs = hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{
+		{Start: addr, End: second},
+		{Start: second, End: end},
+	})
+	src := &safemem.BlockSeqReader{Blocks: safemem.BlockSeqOf(safemem.BlockFromSafeSlice([]byte{42}))}
+	if n, err := dst.CopyOutFrom(ctx, src); n != 1 || err != io.EOF {
+		t.Fatalf("short vector read: got %d, %v, want 1, EOF", n, err)
+	}
+	policy.OvercommitRatio.Store(0)
+	var buf [1]byte
+	if _, err := m.CopyIn(ctx, addr, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Errorf("copied byte: got %v, %v, want [42], nil", buf, err)
+	}
+	err = m.HandleUserFault(ctx, second, hostarch.Write, 0)
+	if bus, ok := err.(*memmap.BusError); !ok || !linuxerr.Equals(linuxerr.ENOSPC, bus.Err) {
+		t.Errorf("fault on unread page: got %v, want BusError(ENOSPC)", err)
 	}
 }
 
