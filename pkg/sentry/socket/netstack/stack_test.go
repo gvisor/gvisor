@@ -167,6 +167,33 @@ func TestLinkStatsDuringTraffic(t *testing.T) {
 	}
 }
 
+func TestLinkStatsReportFullChannelDrops(t *testing.T) {
+	s := netstack.NewStack(stack.New(stack.Options{}), 1)
+	defer s.Stack.Destroy()
+	ep := channel.New(1, 1500, "")
+	if err := s.Stack.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "tun0"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	for _, size := range []int{64, 128} {
+		if err := s.Stack.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, size))); err != nil {
+			t.Fatalf("WriteRawPacket(%d): %v", size, err)
+		}
+	}
+	if got := ep.Drain(); got != 1 {
+		t.Fatalf("drained %d packets, want 1", got)
+	}
+	if got, want := *s.Interfaces()[1].Stats, (inet.LinkStats{1: 1, 3: 64, 7: 1}); got != want {
+		t.Errorf("link counters = %v, want %v", got, want)
+	}
+	var dev inet.StatDev
+	if err := s.Statistics(&dev, "tun0"); err != nil {
+		t.Fatalf("Statistics: %v", err)
+	}
+	if dev[8] != 64 || dev[9] != 1 || dev[11] != 1 {
+		t.Errorf("/proc/net/dev TX: %d bytes, %d packets, %d drops, want 64, 1, 1", dev[8], dev[9], dev[11])
+	}
+}
+
 func TestRemoveRouteRemovesFirstMatchOnly(t *testing.T) {
 	s := &netstack.Stack{
 		Stack: stack.New(stack.Options{}),

@@ -182,35 +182,11 @@ func (p *packetEndpointList) forEach(fn func(PacketEndpoint)) {
 	}
 }
 
-var _ QueueingDiscipline = (*delegatingQueueingDiscipline)(nil)
-
-// +stateify savable
-type delegatingQueueingDiscipline struct {
-	LinkWriter
-}
-
-func (*delegatingQueueingDiscipline) Close() {}
-
-// WritePacket passes the packet through to the underlying LinkWriter's WritePackets.
-func (qDisc *delegatingQueueingDiscipline) WritePacket(pkt *PacketBuffer) tcpip.Error {
-	var pkts PacketBufferList
-	pkts.PushBack(pkt)
-	_, err := qDisc.LinkWriter.WritePackets(pkts)
-	return err
-}
-
 // newNIC returns a new NIC using the default NDP configurations from stack.
 func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic {
 	// TODO(b/141011931): Validate a LinkEndpoint (ep) is valid. For
 	// example, make sure that the link address it provides is a valid
 	// unicast ethernet address.
-
-	// If no queueing discipline was specified provide a stub implementation that
-	// just delegates to the lower link endpoint.
-	qDisc := opts.QDisc
-	if qDisc == nil {
-		qDisc = &delegatingQueueingDiscipline{LinkWriter: ep}
-	}
 
 	// TODO(b/143357959): RFC 8200 section 5 requires that IPv6 endpoints
 	// observe an MTU of at least 1280 bytes. Ensure that this requirement
@@ -225,7 +201,7 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		linkAddrResolvers:                make(map[tcpip.NetworkProtocolNumber]*linkResolver),
 		duplicateAddressDetectors:        make(map[tcpip.NetworkProtocolNumber]DuplicateAddressDetector),
 		packetEPs:                        make(map[tcpip.NetworkProtocolNumber]*packetEndpointList),
-		qDisc:                            qDisc,
+		qDisc:                            opts.QDisc,
 		deliverLinkPackets:               opts.DeliverLinkPackets,
 		experimentIPOptionEnabled:        opts.EnableExperimentIPOption,
 		allowExternalIPv4LoopbackTraffic: opts.AllowExternalIPv4LoopbackTraffic,
@@ -454,7 +430,9 @@ func (n *nic) remove(closeLinkEndpoint bool) (func(), tcpip.Error) {
 	// disabled.
 	return func() {
 		// Prevent packets from going down to the link before shutting the link down.
-		n.qDisc.Close()
+		if n.qDisc != nil {
+			n.qDisc.Close()
+		}
 		ep.Attach(nil)
 		if closeLinkEndpoint {
 			ep.Close()
@@ -541,6 +519,17 @@ func (n *nic) writeRawPacketWithLinkHeaderInPayload(pkt *PacketBuffer) tcpip.Err
 	return n.writeRawPacket(pkt, pkt.Size())
 }
 
+func (n *nic) transmit(pkt *PacketBuffer) (accepted bool, err tcpip.Error) {
+	if n.qDisc != nil {
+		err := n.qDisc.WritePacket(pkt)
+		return err == nil, err
+	}
+	var pkts PacketBufferList
+	pkts.PushBack(pkt)
+	written, err := n.NetworkLinkEndpoint.(LinkWriter).WritePackets(pkts)
+	return written != 0, err
+}
+
 func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 	// Always an outgoing packet.
 	pkt.PktType = tcpip.PacketOutgoing
@@ -549,8 +538,9 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 		n.DeliverLinkPacket(pkt.NetworkProtocolNumber, pkt)
 	}
 
-	if err := n.qDisc.WritePacket(pkt); err != nil {
-		if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
+	accepted, err := n.transmit(pkt)
+	if !accepted {
+		if _, noSpace := err.(*tcpip.ErrNoBufferSpace); err == nil || noSpace {
 			n.packetStatsMu.RLock()
 			n.stats.txPacketsDroppedNoBufferSpace.Increment()
 			n.packetStatsMu.RUnlock()
@@ -563,7 +553,7 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 		n.stats.tx.recordPacket(uint64(frameSize))
 		n.packetStatsMu.RUnlock()
 	}
-	return nil
+	return err
 }
 
 func (stats *multiCounterNICPacketStats) recordPacket(size uint64) {
