@@ -508,6 +508,10 @@ func TestProcKmsgConsumesSyslog(t *testing.T) {
 	defer fd.DecRef(s.Ctx)
 	log := kernel.KernelFromContext(s.Ctx).KernelLog()
 	log.Printk(kernel.LogInfo, "proc log marker")
+	empty := usermem.BytesIOSequence(nil)
+	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); err != nil || n != 0 {
+		t.Fatalf("zero-length read with data = %d, %v, want 0, nil", n, err)
+	}
 	buf := make([]byte, log.SyslogUnreadSize())
 	n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
 	if err != nil || n != int64(len(buf)) || !strings.HasSuffix(string(buf), "proc log marker\n") {
@@ -518,6 +522,15 @@ func TestProcKmsgConsumesSyslog(t *testing.T) {
 	}
 	if _, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		t.Errorf("read after draining /proc/kmsg: got %v, want EAGAIN", err)
+	}
+	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		t.Errorf("nonblocking zero-length read after drain = %d, %v, want EAGAIN", n, err)
+	}
+	if err := fd.SetStatusFlags(s.Ctx, s.Creds, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := fd.Read(s.Ctx, empty, vfs.ReadOptions{}); n != 0 || err != nil {
+		t.Errorf("blocking zero-length read after drain = %d, %v, want 0, nil", n, err)
 	}
 }
 
