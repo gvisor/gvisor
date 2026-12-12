@@ -680,14 +680,15 @@ func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpt
 			// Shared writable mappings require a host FD, since otherwise we
 			// can't synchronously flush memory-mapped writes to the remote
 			// file.
-			if opts.Private || !opts.MaxPerms.Write {
-				break
+			if !opts.Private && opts.MaxPerms.Write && d.inode.mmapFD.Load() < 0 {
+				return linuxerr.ENODEV
 			}
-			fallthrough
 		case InteropModeShared:
 			// All mappings require a host FD to be coherent with other
-			// filesystem users.
-			if d.inode.mmapFD.Load() < 0 {
+			// filesystem users. Shared-writable mappings require a single
+			// read-write host FD (mmapFD); private and read-only shared
+			// mappings can use readFD when read and write handles are split.
+			if d.inode.mmapFD.Load() < 0 && ((!opts.Private && opts.MaxPerms.Write) || d.inode.readFD.Load() < 0) {
 				return linuxerr.ENODEV
 			}
 		default:
@@ -752,19 +753,36 @@ func (d *dentry) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR,
 func (d *dentry) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
-	if d.inode.mmapFD.RacyLoad() >= 0 && !d.inode.fs.opts.forcePageCache {
-		mr := optional
-		if d.inode.fs.opts.limitHostFDTranslation {
-			mr = maxFillRange(required, optional)
+	if !d.inode.fs.opts.forcePageCache {
+		mmapFD := d.inode.mmapFD.RacyLoad()
+		if mmapFD >= 0 || (!at.Write && d.inode.fs.opts.interop == InteropModeShared && d.inode.readFD.RacyLoad() >= 0) {
+			mr := optional
+			if d.inode.fs.opts.limitHostFDTranslation {
+				mr = maxFillRange(required, optional)
+			}
+			perms := hostarch.AnyAccess
+			if mmapFD < 0 {
+				perms = hostarch.ReadExecute
+			}
+			return []memmap.Translation{
+				{
+					Source: mr,
+					File:   &d.inode.mmapFile,
+					Offset: mr.Start,
+					Perms:  perms,
+				},
+			}, nil
 		}
-		return []memmap.Translation{
-			{
-				Source: mr,
-				File:   &d.inode.mmapFile,
-				Offset: mr.Start,
-				Perms:  hostarch.AnyAccess,
-			},
-		}, nil
+	}
+	if !d.inode.fs.mayCachePagesInMemoryFile() {
+		// Consistent with ConfigureMMap: InteropModeShared requires a host FD
+		// and does not track or evict MemoryFile pages for mappings.
+		return nil, &memmap.BusError{linuxerr.ENODEV}
+	}
+	if !d.inode.fs.opts.forcePageCache && d.inode.fs.opts.interop == InteropModeWritethrough && at.Write {
+		// Consistent with ConfigureMMap: InteropModeWritethrough requires a
+		// host FD to synchronously flush memory-mapped writes.
+		return nil, &memmap.BusError{linuxerr.ENODEV}
 	}
 
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)

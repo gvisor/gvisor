@@ -497,6 +497,9 @@ type FileDescriptionImpl interface {
 	// ConfigureMMap mutates opts to implement mmap(2) for the file. Most
 	// implementations that support memory mapping can call
 	// GenericConfigureMMap with the appropriate memmap.Mappable.
+	//
+	// Preconditions: The FileDescription was opened for reading, and if
+	// !opts.Private && opts.MaxPerms.Write, it was also opened for writing.
 	ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error
 
 	// Ioctl implements the ioctl(2) syscall.
@@ -791,6 +794,12 @@ func (fd *FileDescription) SyncData(ctx context.Context) error {
 // ConfigureMMap mutates opts to implement mmap(2) for the file represented by
 // fd.
 func (fd *FileDescription) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
+	if !fd.IsReadable() || (!opts.Private && opts.MaxPerms.Write && !fd.IsWritable()) {
+		if _, ok := fd.impl.(*opathFD); ok {
+			return linuxerr.EBADF
+		}
+		return linuxerr.EACCES
+	}
 	return fd.impl.ConfigureMMap(ctx, opts)
 }
 
