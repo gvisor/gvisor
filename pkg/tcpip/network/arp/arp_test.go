@@ -429,6 +429,8 @@ func TestCrossInterfaceRequest(t *testing.T) {
 		sender, target netip.Addr
 		mode           int32
 		reverseNIC     tcpip.NICID
+		mark           uint32
+		srcValidMark   int32
 		wantReply      bool
 	}{
 		{name: "strict matching route", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: nicID, wantReply: true},
@@ -439,6 +441,9 @@ func TestCrossInterfaceRequest(t *testing.T) {
 		{name: "strict local asymmetric route", sender: remoteAddr, target: stackAddr, mode: 1, reverseNIC: otherNIC},
 		{name: "strict proxy matching route", sender: remoteAddr, target: proxyTarget, mode: 1, reverseNIC: nicID, wantReply: true},
 		{name: "strict proxy asymmetric route", sender: remoteAddr, target: proxyTarget, mode: 1, reverseNIC: otherNIC},
+		{name: "strict marked reverse route", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: otherNIC, mark: 17, srcValidMark: 1, wantReply: true},
+		{name: "strict ignored packet mark", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: otherNIC, mark: 17},
+		{name: "strict unmatched packet mark", sender: remoteAddr, target: unknownAddr, mode: 1, reverseNIC: otherNIC, mark: 18, srcValidMark: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := makeTestContext(t, 2, 1)
@@ -457,6 +462,16 @@ func TestCrossInterfaceRequest(t *testing.T) {
 			if err := c.s.SetIPv4DeviceSetting("cni0", stack.IPv4RPFilter, tc.mode); err != nil {
 				t.Fatalf("SetIPv4DeviceSetting: %v", err)
 			}
+			if tc.mark != 0 {
+				c.s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(remoteAddr), NIC: nicID, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
+				rule := stack.PolicyRule{Priority: 100, Table: 100, Mark: 17, MarkMask: 0xffffffff, Action: stack.RuleActionToTable, SuppressPrefixLen: -1}
+				if err := c.s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+					t.Fatalf("AddRule: %v", err)
+				}
+				if err := c.s.SetIPv4DeviceSetting("cni0", stack.IPv4SourceValidMark, tc.srcValidMark); err != nil {
+					t.Fatalf("SetIPv4DeviceSetting: %v", err)
+				}
+			}
 			if tc.target == proxyTarget {
 				if _, err := c.s.SetNICForwarding(nicID, ipv4.ProtocolNumber, true); err != nil {
 					t.Fatalf("SetNICForwarding: %v", err)
@@ -473,7 +488,7 @@ func TestCrossInterfaceRequest(t *testing.T) {
 			copy(req.HardwareAddressSender(), remoteLinkAddr)
 			copy(req.ProtocolAddressSender(), tc.sender.AsSlice())
 			copy(req.ProtocolAddressTarget(), tc.target.AsSlice())
-			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(req)})
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(req), Mark: tc.mark})
 			pkt.PktType = tcpip.PacketBroadcast
 			c.linkEP.InjectInbound(arp.ProtocolNumber, pkt)
 			pkt.DecRef()

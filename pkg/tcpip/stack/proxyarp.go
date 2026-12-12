@@ -151,8 +151,8 @@ const (
 )
 
 // ShouldReplyToARP reports whether the NIC should answer a local or proxy ARP request.
-func (s *Stack) ShouldReplyToARP(nicID tcpip.NICID, sender, target netip.Addr) bool {
-	return s.arpReply(nicID, sender, target) != arpNoReply
+func (s *Stack) ShouldReplyToARP(nicID tcpip.NICID, sender, target netip.Addr, mark uint32) bool {
+	return s.arpReply(nicID, sender, target, mark) != arpNoReply
 }
 
 // ProxyARPReply reports whether the NIC answers an ARP request from sender for
@@ -164,12 +164,12 @@ func (s *Stack) ShouldReplyToARP(nicID tcpip.NICID, sender, target netip.Addr) b
 // for the gateway 169.254.1.1, and the host answers because the default route
 // leads out of another NIC.
 func (s *Stack) ProxyARPReply(nicID tcpip.NICID, sender, target netip.Addr) bool {
-	return s.arpReply(nicID, sender, target) == arpProxyReply
+	return s.arpReply(nicID, sender, target, 0) == arpProxyReply
 }
 
-func (s *Stack) arpReply(nicID tcpip.NICID, sender, target netip.Addr) arpReplyKind {
+func (s *Stack) arpReply(nicID tcpip.NICID, sender, target netip.Addr, mark uint32) arpReplyKind {
 	reply := s.arpReplyForTarget(nicID, sender, target)
-	if reply != arpNoReply && !sender.IsUnspecified() && !s.SourceAddressValid(nicID, sender, target, RouteFlow{}, 0) {
+	if reply != arpNoReply && !sender.IsUnspecified() && !s.SourceAddressValid(nicID, sender, target, RouteFlow{Mark: mark}, 0) {
 		return arpNoReply
 	}
 	return reply
