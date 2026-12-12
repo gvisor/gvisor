@@ -1071,6 +1071,7 @@ type NICOptions struct {
 	// QDisc is the queue discipline to use for this NIC.
 	QDisc QueueingDiscipline
 
+	// DeferredTX, if set, credits transmissions when the driver completes them.
 	DeferredTX *DeferredTX
 
 	// DeliverLinkPackets specifies whether the NIC is responsible for
