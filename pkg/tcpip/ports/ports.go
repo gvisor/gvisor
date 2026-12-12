@@ -285,6 +285,12 @@ func (pm *PortManager) PickEphemeralPort(rng rand.RNG, testPort PortTester) (por
 	return pickEphemeralPort(rng.Uint32(), firstEphemeral, numEphemeral, testPort)
 }
 
+// ReserveICMPEchoID reserves an ICMP echo ID across IPv4 and IPv6 if
+// register succeeds. If id is zero, it tries unused IDs until register
+// succeeds or returns an error other than tcpip.ErrPortInUse.
+//
+// register runs with pm.mu held and must not reacquire it.
+//
 // +checklocksexclude:pm.mu
 func (pm *PortManager) ReserveICMPEchoID(rng rand.RNG, id uint16, flags Flags, register func(uint16) tcpip.Error) (uint16, tcpip.Error) {
 	pm.mu.Lock()
@@ -329,6 +335,9 @@ func (pm *PortManager) ReserveICMPEchoID(rng rand.RNG, id uint16, flags Flags, r
 	return id, nil
 }
 
+// UpdateICMPEchoID changes one reservation's reuse flags and updates the
+// demultiplexer under the same lock. updateDemux must not reacquire pm.mu.
+//
 // +checklocksexclude:pm.mu
 func (pm *PortManager) UpdateICMPEchoID(id uint16, from, to Flags, updateDemux func()) {
 	pm.mu.Lock()
@@ -341,6 +350,8 @@ func (pm *PortManager) UpdateICMPEchoID(id uint16, from, to Flags, updateDemux f
 	pm.echoIDs[id] = counter
 }
 
+// ReleaseICMPEchoID releases one reservation for id with the given flags.
+//
 // +checklocksexclude:pm.mu
 func (pm *PortManager) ReleaseICMPEchoID(id uint16, flags Flags) {
 	pm.mu.Lock()
