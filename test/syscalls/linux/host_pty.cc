@@ -282,6 +282,69 @@ TEST(HostPtyTest, BackgroundReadAfterRelease) {
   EXPECT_EQ(wstatus, 0);
 }
 
+// When the session leader exits, the foreground process group of its
+// controlling terminal receives SIGHUP.
+TEST(HostPtyTest, LeaderExitSignalsForegroundGroup) {
+  char* fd_str = getenv("TEST_HOST_PTY_FD");
+  ASSERT_NE(fd_str, nullptr) << "TEST_HOST_PTY_FD environment variable not set";
+  int fd;
+  ASSERT_TRUE(absl::SimpleAtoi(fd_str, &fd))
+      << "Invalid TEST_HOST_PTY_FD: " << fd_str;
+
+  int ready[2];
+  ASSERT_THAT(pipe(ready), SyscallSucceeds());
+  int result[2];
+  ASSERT_THAT(pipe(result), SyscallSucceeds());
+
+  pid_t leader = fork();
+  if (leader == 0) {
+    TEST_PCHECK(setsid() >= 0);
+    // The host TTY might already be the controlling terminal of a process on
+    // the host.
+    if (ioctl(fd, TIOCSCTTY, 0) < 0) {
+      TEST_PCHECK(ioctl(fd, TIOCSCTTY, 1) >= 0);
+    }
+
+    // The member stays in the process group of the leader, which is the
+    // foreground process group.
+    pid_t member = fork();
+    if (member == 0) {
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGHUP);
+      TEST_PCHECK(sigprocmask(SIG_BLOCK, &set, nullptr) == 0);
+      char c = 'r';
+      TEST_PCHECK(WriteFd(ready[1], &c, 1) == 1);
+
+      struct timespec timeout = {};
+      timeout.tv_sec = 10;
+      c = RetryEINTR(sigtimedwait)(&set, nullptr, &timeout) == SIGHUP ? 'h'
+                                                                      : 'n';
+      TEST_PCHECK(WriteFd(result[1], &c, 1) == 1);
+      _exit(0);
+    }
+    TEST_PCHECK(member > 0);
+    close(ready[1]);
+    close(result[1]);
+    char c;
+    TEST_PCHECK(ReadFd(ready[0], &c, 1) == 1);
+    _exit(0);
+  }
+  ASSERT_GT(leader, 0);
+  close(ready[0]);
+  close(ready[1]);
+  close(result[1]);
+
+  int wstatus;
+  ASSERT_THAT(waitpid(leader, &wstatus, 0), SyscallSucceedsWithValue(leader));
+  EXPECT_EQ(wstatus, 0);
+
+  char c;
+  ASSERT_THAT(ReadFd(result[0], &c, 1), SyscallSucceedsWithValue(1));
+  close(result[0]);
+  EXPECT_EQ(c, 'h');
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace gvisor

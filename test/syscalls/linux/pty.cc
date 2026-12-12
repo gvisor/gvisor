@@ -2421,6 +2421,266 @@ TEST_F(JobControlTest, ControllingProcessPersistsAfterChildExists) {
   EXPECT_THAT(sigaction(SIGHUP, &old_sa, nullptr), SyscallSucceeds());
 }
 
+// Bits returned by CollectHangupSignals.
+constexpr int kSighupBit = 1 << 0;
+constexpr int kSigcontBit = 1 << 1;
+
+// Blocks SIGHUP and SIGCONT in the calling thread. A blocked signal stays
+// pending until CollectHangupSignals consumes it.
+void BlockHangupSignals() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGHUP);
+  sigaddset(&set, SIGCONT);
+  TEST_PCHECK(sigprocmask(SIG_BLOCK, &set, nullptr) == 0);
+}
+
+// Waits for duration and returns the bits of the SIGHUP and SIGCONT signals
+// that the calling thread received in that time. Both signals must be blocked,
+// see BlockHangupSignals.
+int CollectHangupSignals(absl::Duration duration) {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGHUP);
+  sigaddset(&set, SIGCONT);
+  int got = 0;
+  absl::Time end = absl::Now() + duration;
+  while (absl::Now() < end) {
+    struct timespec timeout = {0, 100 * 1000 * 1000};
+    int sig = sigtimedwait(&set, nullptr, &timeout);
+    if (sig == SIGHUP) {
+      got |= kSighupBit;
+    } else if (sig == SIGCONT) {
+      got |= kSigcontBit;
+    }
+  }
+  return got;
+}
+
+// Session leader hangup: the master closes while the leader holds the
+// terminal and a child in another process group is the foreground group. On
+// Linux, the leader gets SIGHUP and SIGCONT, and the foreground group gets
+// neither.
+TEST_F(JobControlTest, HangupSignalsSessionLeaderNotForeground) {
+  auto res = RunInChild([=]() {
+    BlockHangupSignals();
+    TEST_PCHECK(setsid() >= 0);
+    FileDescriptor master = TEST_CHECK_NO_ERRNO_AND_VALUE(
+        Open("/dev/ptmx", O_RDWR | O_NONBLOCK | O_NOCTTY));
+    FileDescriptor replica = TEST_CHECK_NO_ERRNO_AND_VALUE(OpenReplica(master));
+    TEST_PCHECK(!ioctl(replica.get(), TIOCSCTTY, 0));
+
+    pid_t child = fork();
+    if (!child) {
+      // Drop the copy of the master, so that the leader's close is the last.
+      master.reset();
+      TEST_CHECK(CollectHangupSignals(kTimeoutShort) == 0);
+      _exit(0);
+    }
+    TEST_PCHECK(setpgid(child, child) == 0);
+    TEST_PCHECK(tcsetpgrp(replica.get(), child) == 0);
+
+    master.reset();
+    TEST_CHECK(CollectHangupSignals(kTimeoutShort) ==
+               (kSighupBit | kSigcontBit));
+
+    int wstatus;
+    TEST_PCHECK(waitpid(child, &wstatus, 0) == child);
+    TEST_CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// Session leader exit after a hangup: the foreground group gets nothing at the
+// hangup, and gets SIGHUP and SIGCONT when the leader exits later.
+//
+// The child reports two observations through a pipe, since it outlives the
+// leader: the signals before the leader exits, then the signals after.
+TEST_F(JobControlTest, HangupForegroundSignaledWhenLeaderExitsLater) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor reader(fds[0]);
+  FileDescriptor writer(fds[1]);
+
+  auto res = RunInChild([=]() {
+    BlockHangupSignals();
+    TEST_PCHECK(setsid() >= 0);
+    FileDescriptor master = TEST_CHECK_NO_ERRNO_AND_VALUE(
+        Open("/dev/ptmx", O_RDWR | O_NONBLOCK | O_NOCTTY));
+    FileDescriptor replica = TEST_CHECK_NO_ERRNO_AND_VALUE(OpenReplica(master));
+    TEST_PCHECK(!ioctl(replica.get(), TIOCSCTTY, 0));
+
+    pid_t child = fork();
+    if (!child) {
+      master.reset();
+      int report[2];
+      report[0] = CollectHangupSignals(kTimeoutShort);
+      report[1] = CollectHangupSignals(2 * kTimeoutShort);
+      TEST_PCHECK(write(fds[1], report, sizeof(report)) == sizeof(report));
+      _exit(0);
+    }
+    TEST_PCHECK(setpgid(child, child) == 0);
+    TEST_PCHECK(tcsetpgrp(replica.get(), child) == 0);
+
+    master.reset();
+    // Exit in the child's second observation window.
+    TEST_CHECK(CollectHangupSignals(3 * kTimeoutShort / 2) ==
+               (kSighupBit | kSigcontBit));
+  });
+  ASSERT_NO_ERRNO(res);
+
+  writer.reset();
+  int report[2] = {-1, -1};
+  ASSERT_THAT(read(reader.get(), report, sizeof(report)),
+              SyscallSucceedsWithValue(sizeof(report)));
+  EXPECT_EQ(report[0], 0) << "signals delivered at hangup";
+  EXPECT_EQ(report[1], kSighupBit | kSigcontBit)
+      << "signals delivered at session leader exit";
+}
+
+// What a child in the session observes after the session leader exits.
+struct LeaderExitObservation {
+  // Bits of SIGHUP and SIGCONT received from the fork of the child until after
+  // the leader exits.
+  int signals;
+  // errno of TIOCGSID on the replica, or 0 if it succeeds.
+  int tiocgsid_errno;
+  // errno of open("/dev/tty"), or 0 if it succeeds.
+  int devtty_errno;
+};
+
+// Runs a session leader that holds replica as its controlling terminal, and
+// a child that is in the foreground process group if child_is_foreground.
+// The leader exits while the master is still open, so there is no hangup. The
+// child reports what it observes, through a pipe.
+LeaderExitObservation ObserveLeaderExit(const FileDescriptor& replica,
+                                        bool child_is_foreground) {
+  int fds[2];
+  EXPECT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor reader(fds[0]);
+  FileDescriptor writer(fds[1]);
+
+  const int replica_fd = replica.get();
+  pid_t leader = fork();
+  if (!leader) {
+    BlockHangupSignals();
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_fd, TIOCSCTTY, 0));
+
+    pid_t child = fork();
+    if (!child) {
+      LeaderExitObservation obs;
+      obs.signals = CollectHangupSignals(kTimeoutShort);
+      int sid;
+      obs.tiocgsid_errno = ioctl(replica_fd, TIOCGSID, &sid) == 0 ? 0 : errno;
+      int fd = open("/dev/tty", O_RDWR | O_NOCTTY);
+      obs.devtty_errno = fd >= 0 ? 0 : errno;
+      if (fd >= 0) {
+        close(fd);
+      }
+      TEST_PCHECK(write(fds[1], &obs, sizeof(obs)) == sizeof(obs));
+      _exit(0);
+    }
+    TEST_PCHECK(setpgid(child, child) == 0);
+    if (child_is_foreground) {
+      TEST_PCHECK(tcsetpgrp(replica_fd, child) == 0);
+    }
+    _exit(0);
+  }
+  int wstatus;
+  EXPECT_THAT(waitpid(leader, &wstatus, 0), SyscallSucceedsWithValue(leader));
+  EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+  writer.reset();
+  LeaderExitObservation obs = {};
+  EXPECT_THAT(read(reader.get(), &obs, sizeof(obs)),
+              SyscallSucceedsWithValue(sizeof(obs)));
+  return obs;
+}
+
+// The session leader exits with the foreground process group in the session:
+// the group gets SIGHUP, and every member loses the controlling terminal.
+TEST_F(JobControlTest, LeaderExitSignalsForegroundGroup) {
+  FileDescriptor master = ASSERT_NO_ERRNO_AND_VALUE(
+      Open("/dev/ptmx", O_RDWR | O_NONBLOCK | O_NOCTTY));
+  FileDescriptor replica = ASSERT_NO_ERRNO_AND_VALUE(OpenReplica(master));
+  LeaderExitObservation obs =
+      ObserveLeaderExit(replica, /*child_is_foreground=*/true);
+  EXPECT_EQ(obs.signals, kSighupBit);
+  EXPECT_EQ(obs.tiocgsid_errno, ENOTTY);
+  EXPECT_EQ(obs.devtty_errno, ENXIO);
+}
+
+// The session leader exits with its own process group in the foreground: the
+// child in a background group gets no signal, and loses the controlling
+// terminal.
+TEST_F(JobControlTest, LeaderExitLeavesBackgroundGroupUnsignaled) {
+  FileDescriptor master = ASSERT_NO_ERRNO_AND_VALUE(
+      Open("/dev/ptmx", O_RDWR | O_NONBLOCK | O_NOCTTY));
+  FileDescriptor replica = ASSERT_NO_ERRNO_AND_VALUE(OpenReplica(master));
+  LeaderExitObservation obs =
+      ObserveLeaderExit(replica, /*child_is_foreground=*/false);
+  EXPECT_EQ(obs.signals, 0);
+  EXPECT_EQ(obs.tiocgsid_errno, ENOTTY);
+  EXPECT_EQ(obs.devtty_errno, ENXIO);
+}
+
+// The session leader hangs up its first terminal, acquires a second terminal
+// with a child in its foreground group, and releases the second terminal with
+// TIOCNOTTY before it exits. The child gets SIGHUP and SIGCONT at TIOCNOTTY,
+// and no signal when the leader exits, because the second terminal replaced
+// the record of the hangup.
+//
+// The child reports the signals it receives in two windows through a pipe,
+// since it outlives the leader. The first window covers TIOCNOTTY, and the
+// second window covers the leader's exit.
+TEST_F(JobControlTest, HangupReacquireTIOCNOTTYThenLeaderExit) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor reader(fds[0]);
+  FileDescriptor writer(fds[1]);
+
+  auto res = RunInChild([=]() {
+    BlockHangupSignals();
+    TEST_PCHECK(setsid() >= 0);
+    FileDescriptor master1 = TEST_CHECK_NO_ERRNO_AND_VALUE(
+        Open("/dev/ptmx", O_RDWR | O_NONBLOCK | O_NOCTTY));
+    FileDescriptor replica1 =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(OpenReplica(master1));
+    TEST_PCHECK(!ioctl(replica1.get(), TIOCSCTTY, 0));
+    // Closing the only master hangs up the first terminal.
+    master1.reset();
+
+    FileDescriptor master2 = TEST_CHECK_NO_ERRNO_AND_VALUE(
+        Open("/dev/ptmx", O_RDWR | O_NONBLOCK | O_NOCTTY));
+    FileDescriptor replica2 =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(OpenReplica(master2));
+    TEST_PCHECK(!ioctl(replica2.get(), TIOCSCTTY, 0));
+
+    pid_t child = fork();
+    if (!child) {
+      int report[2];
+      report[0] = CollectHangupSignals(kTimeoutShort);
+      report[1] = CollectHangupSignals(kTimeoutShort);
+      TEST_PCHECK(write(fds[1], report, sizeof(report)) == sizeof(report));
+      _exit(0);
+    }
+    TEST_PCHECK(setpgid(child, child) == 0);
+    TEST_PCHECK(tcsetpgrp(replica2.get(), child) == 0);
+    TEST_PCHECK(ioctl(replica2.get(), TIOCNOTTY) == 0);
+    // Exit without a controlling terminal, in the child's second window.
+    absl::SleepFor(3 * kTimeoutShort / 2);
+  });
+  ASSERT_NO_ERRNO(res);
+
+  writer.reset();
+  int report[2] = {-1, -1};
+  ASSERT_THAT(read(reader.get(), report, sizeof(report)),
+              SyscallSucceedsWithValue(sizeof(report)));
+  EXPECT_EQ(report[0], kSighupBit | kSigcontBit) << "signals at TIOCNOTTY";
+  EXPECT_EQ(report[1], 0) << "signals at leader exit";
+}
+
 TEST_F(JobControlTest, GetForegroundProcessGroup) {
   auto res = RunInChild([=]() {
     pid_t pid, foreground_pgid;

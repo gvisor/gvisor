@@ -274,6 +274,13 @@ type ThreadGroup struct {
 	// tty is protected by the signal mutex.
 	tty *TTY
 
+	// ttyHungUp is true if tg was the session leader and its controlling
+	// terminal was hung up. The foreground process group of the session
+	// receives SIGHUP and SIGCONT when tg exits in that state.
+	//
+	// +checklocks:signalHandlers.mu
+	ttyHungUp bool
+
 	// oomScoreAdj is the thread group's OOM score adjustment. This is
 	// currently not used but is maintained for consistency.
 	// TODO(gvisor.dev/issue/1967)
@@ -393,23 +400,22 @@ func (tg *ThreadGroup) Release(ctx context.Context) {
 		its = append(its, it)
 	}
 	clear(tg.timers) // nil maps can't be saved
-	// Disassociate from the tty if we have one.
-	var tty *TTY
-	if tg.tty != nil {
-		// Can't lock tty.mu due to lock ordering.
-		tty = tg.tty
-	}
+	// Disassociate from the tty if we have one. A session leader that hung up
+	// its controlling terminal signals the foreground process group instead.
+	tty := tg.tty
+	hungUp := tg.ttyHungUp
 	tg.signalHandlers.mu.Unlock()
 	if tty != nil {
-		tty.mu.Lock()
+		// Can't lock tty.mu with the signal mutex held, due to lock ordering.
+		_ = tg.releaseControllingTTY(ctx, tty, ttyReleaseExit)
+		// releaseControllingTTY returns ENOTTY if a hangup released tty
+		// first. The hangup record tells whether to signal in that case.
 		tg.signalHandlers.mu.Lock()
-		tg.tty = nil
-		if tty.tg == tg {
-			tty.tg = nil
-		}
+		hungUp = tg.ttyHungUp
 		tg.signalHandlers.mu.Unlock()
-		tty.mu.Unlock()
-		tty.DecRef(ctx)
+	}
+	if hungUp {
+		tg.signalHangupForeground()
 	}
 	for _, it := range its {
 		it.DestroyTimer()
@@ -576,6 +582,7 @@ func (tg *ThreadGroup) SetControllingTTY(ctx context.Context, tty *TTY, steal bo
 	// Set the controlling terminal and foreground process group.
 	tty.IncRef()
 	tg.tty = tty
+	tg.ttyHungUp = false
 	tg.processGroup.session.foreground = tg.processGroup
 	// Set this as the controlling process of the terminal.
 	tty.tg = tg
@@ -583,12 +590,42 @@ func (tg *ThreadGroup) SetControllingTTY(ctx context.Context, tty *TTY, steal bo
 	return nil
 }
 
+// ttyRelease is the reason that a controlling terminal is released.
+type ttyRelease int
+
+const (
+	// ttyReleaseIoctl is TIOCNOTTY on the controlling terminal.
+	ttyReleaseIoctl ttyRelease = iota
+
+	// ttyReleaseHangup is the hangup of the controlling terminal.
+	ttyReleaseHangup
+
+	// ttyReleaseExit is the exit of the thread group that holds the
+	// controlling terminal.
+	ttyReleaseExit
+)
+
 // ReleaseControllingTTY gives up tty as the controlling tty of tg.
 //
 // +checklocksexclude:tty.mu
 // +checklocksexclude:tg.pidns.owner.mu
 // +checklocksexclude:tg.signalHandlers.mu
 func (tg *ThreadGroup) ReleaseControllingTTY(ctx context.Context, tty *TTY) error {
+	return tg.releaseControllingTTY(ctx, tty, ttyReleaseIoctl)
+}
+
+// releaseControllingTTY gives up tty as the controlling tty of tg for reason.
+//
+// If tg is the session leader, tty is released by every thread group in the
+// session. The signals depend on reason:
+//   - ttyReleaseIoctl: SIGHUP and SIGCONT to the foreground process group.
+//   - ttyReleaseHangup: SIGHUP and SIGCONT to tg, and tg records the hangup.
+//   - ttyReleaseExit: SIGHUP to the foreground process group.
+//
+// +checklocksexclude:tty.mu
+// +checklocksexclude:tg.pidns.owner.mu
+// +checklocksexclude:tg.signalHandlers.mu
+func (tg *ThreadGroup) releaseControllingTTY(ctx context.Context, tty *TTY, reason ttyRelease) error {
 	var toDecRef []*TTY
 	defer func() {
 		for _, t := range toDecRef {
@@ -601,41 +638,29 @@ func (tg *ThreadGroup) ReleaseControllingTTY(ctx context.Context, tty *TTY) erro
 	tty.mu.Lock()
 	defer tty.mu.Unlock()
 
-	// We might be asked to set the controlling terminal of multiple
-	// processes, so we lock both the TaskSet and SignalHandlers.
-	tg.pidns.owner.mu.RLock()
-	defer tg.pidns.owner.mu.RUnlock()
-
-	// Just below, we may re-lock signalHandlers in order to send signals.
-	// Thus we can't defer Unlock here.
 	tg.signalHandlers.mu.Lock()
-
 	if tg.tty == nil || tg.tty != tty {
 		tg.signalHandlers.mu.Unlock()
 		return linuxerr.ENOTTY
 	}
 
-	// "If the process was session leader, then send SIGHUP and SIGCONT to
-	// the foreground process group and all processes in the current
-	// session lose their controlling terminal." - tty_ioctl(4)
-	// Remove tty as the controlling tty for each process in the session,
-	// then send them SIGHUP and SIGCONT.
-
-	// If we're not the session leader, we don't have to do much.
+	// If we're not the session leader, only tg loses tty.
 	if tty.tg != tg {
-		if tg.tty != nil {
-			toDecRef = append(toDecRef, tg.tty)
-		}
+		toDecRef = append(toDecRef, tg.tty)
 		tg.tty = nil
 		tg.signalHandlers.mu.Unlock()
 		return nil
 	}
-
+	if reason == ttyReleaseHangup {
+		tg.ttyHungUp = true
+	}
 	tg.signalHandlers.mu.Unlock()
 
-	// We're the session leader. SIGHUP and SIGCONT the foreground process
-	// group and remove all controlling terminals in the session. The
-	// terminal itself also loses its session.
+	// We're the session leader. Remove all controlling terminals in the
+	// session and send the signals for reason. This needs the TaskSet lock to
+	// find the thread groups of the session.
+	tg.pidns.owner.mu.RLock()
+	defer tg.pidns.owner.mu.RUnlock()
 	tty.tg = nil
 	var lastErr error
 	for othertg := range tg.pidns.owner.Root.tgids {
@@ -645,12 +670,18 @@ func (tg *ThreadGroup) ReleaseControllingTTY(ctx context.Context, tty *TTY) erro
 				toDecRef = append(toDecRef, othertg.tty)
 			}
 			othertg.tty = nil
-			if othertg.processGroup == tg.processGroup.session.foreground {
+			signal := othertg.processGroup == tg.processGroup.session.foreground
+			if reason == ttyReleaseHangup {
+				signal = othertg == tg
+			}
+			if signal {
 				if err := othertg.leader.sendSignalLocked(&linux.SignalInfo{Signo: int32(linux.SIGHUP)}, true /* group */); err != nil {
 					lastErr = err
 				}
-				if err := othertg.leader.sendSignalLocked(&linux.SignalInfo{Signo: int32(linux.SIGCONT)}, true /* group */); err != nil {
-					lastErr = err
+				if reason != ttyReleaseExit {
+					if err := othertg.leader.sendSignalLocked(&linux.SignalInfo{Signo: int32(linux.SIGCONT)}, true /* group */); err != nil {
+						lastErr = err
+					}
 				}
 			}
 			othertg.signalHandlers.mu.Unlock()
@@ -658,6 +689,26 @@ func (tg *ThreadGroup) ReleaseControllingTTY(ctx context.Context, tty *TTY) erro
 	}
 
 	return lastErr
+}
+
+// signalHangupForeground sends SIGHUP and SIGCONT to the foreground process
+// group of the session of tg, which must have hung up its controlling terminal.
+//
+// +checklocksexclude:tg.pidns.owner.mu
+// +checklocksexclude:tg.signalHandlers.mu
+func (tg *ThreadGroup) signalHangupForeground() {
+	tg.pidns.owner.mu.RLock()
+	defer tg.pidns.owner.mu.RUnlock()
+	fg := tg.processGroup.session.foreground
+	for othertg := range tg.pidns.owner.Root.tgids {
+		if othertg.processGroup != fg {
+			continue
+		}
+		othertg.signalHandlers.mu.Lock()
+		_ = othertg.leader.sendSignalLocked(&linux.SignalInfo{Signo: int32(linux.SIGHUP)}, true /* group */)
+		_ = othertg.leader.sendSignalLocked(&linux.SignalInfo{Signo: int32(linux.SIGCONT)}, true /* group */)
+		othertg.signalHandlers.mu.Unlock()
+	}
 }
 
 // ForegroundProcessGroup returns the foreground process group of tty. It

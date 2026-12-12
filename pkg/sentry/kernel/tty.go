@@ -188,10 +188,9 @@ func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
 	return linuxerr.ERESTARTSYS
 }
 
-// Hangup releases the controlling terminal and sends SIGHUP/SIGCONT to
-// the foreground process group. This is called on the replica (slave) TTY
-// when the PTY master is closed, corresponding to Linux's pty_close()
-// calling tty_vhangup(tty->link).
+// Hangup hangs up tty. If tty is a controlling terminal, the session leader
+// receives SIGHUP and SIGCONT, and every thread group in the session loses tty
+// as its controlling terminal.
 //
 // +checklocksexclude:tty.mu
 func (tty *TTY) Hangup(ctx context.Context) {
@@ -204,7 +203,5 @@ func (tty *TTY) Hangup(ctx context.Context) {
 		return
 	}
 
-	// Reuse the existing ReleaseControllingTTY logic which handles
-	// sending SIGHUP/SIGCONT and clearing the controlling terminal.
-	_ = tg.ReleaseControllingTTY(ctx, tty)
+	_ = tg.releaseControllingTTY(ctx, tty, ttyReleaseHangup)
 }
