@@ -396,6 +396,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.devMajor.Store(upperStat.DevMajor)
 		d.devMinor.Store(upperStat.DevMinor)
 		d.ino.Store(upperStat.Ino)
+		parent.direntsStale.Store(true)
 
 		// Lower level dentries for non-directories are no longer accessible from
 		// the overlayfs anymore after copyup. Ask filesystems to release their
@@ -576,6 +577,10 @@ func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*den
 	if err != nil {
 		return err
 	}
+	if d.direntsFDs == 0 {
+		// No directoryFD holds the listing, so it must not stay cached.
+		d.dirents = nil
+	}
 	for _, dirent := range dirents {
 		if dirent.Name == "." || dirent.Name == ".." {
 			continue
@@ -586,6 +591,9 @@ func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*den
 		}
 		if err := child.copyUpLocked(ctx); err != nil {
 			return err
+		}
+		if !child.isDir() {
+			*ds = appendDentry(*ds, child)
 		}
 		if child.isDir() {
 			// Each level of the recursion holds the dirMu of a directory and

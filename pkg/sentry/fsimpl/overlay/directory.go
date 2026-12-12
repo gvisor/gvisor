@@ -121,6 +121,11 @@ type directoryFD struct {
 	mu      directoryFDMutex `state:"nosave"`
 	off     int64
 	dirents []vfs.Dirent
+
+	// direntsHeld is true if this FD is counted in its dentry's direntsFDs. A
+	// rewind clears dirents but keeps direntsHeld, so the dentry still caches
+	// its listing for the next read. direntsHeld is protected by mu.
+	direntsHeld bool
 }
 
 func (fd *directoryFD) lockIndex() directoryFDlockNameIndex {
@@ -129,6 +134,9 @@ func (fd *directoryFD) lockIndex() directoryFDlockNameIndex {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *directoryFD) Release(ctx context.Context) {
+	if fd.direntsHeld {
+		fd.dentry().putDirents()
+	}
 }
 
 // IterDirents implements vfs.FileDescriptionImpl.IterDirents.
@@ -148,7 +156,7 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 		fd.dirents = nil
 	}
 	if fd.dirents == nil {
-		ds, err := d.getDirents(ctx)
+		ds, err := d.getDirents(ctx, fd)
 		if err != nil {
 			return err
 		}
@@ -164,15 +172,39 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 	return nil
 }
 
-// Preconditions: d.isDir().
-func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
+// getDirents returns d's directory listing for fd, which holds it until fd is
+// released.
+//
+// Preconditions:
+//   - d.isDir().
+//   - fd.mu must be locked.
+func (d *dentry) getDirents(ctx context.Context, fd *directoryFD) ([]vfs.Dirent, error) {
 	renameIdx := d.fs.renameLockIndex()
 	d.fs.renameMu.NestedRLock(renameIdx)
 	defer d.fs.renameMu.NestedRUnlock(renameIdx)
 	dirIdx := d.dirLockIndex(dirLockD1)
 	d.dirMu.NestedLock(dirIdx)
 	defer d.dirMu.NestedUnlock(dirIdx)
-	return d.getDirentsLocked(ctx)
+	dirents, err := d.getDirentsLocked(ctx)
+	if err == nil && !fd.direntsHeld {
+		fd.direntsHeld = true
+		d.direntsFDs++
+	}
+	return dirents, err
+}
+
+// putDirents drops a directoryFD's hold on d's directory listing. The listing
+// is cached only while a directoryFD holds it, as in Linux's ovl_cache_put().
+//
+// Preconditions: d.isDir().
+func (d *dentry) putDirents() {
+	dirIdx := d.dirLockIndex(dirLockD1)
+	d.dirMu.NestedLock(dirIdx)
+	d.direntsFDs--
+	if d.direntsFDs == 0 {
+		d.dirents = nil
+	}
+	d.dirMu.NestedUnlock(dirIdx)
 }
 
 // getDirentsLocked returns d's merged directory entries. Reading a layer
@@ -180,14 +212,18 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 // creator's domain (see filesystem.checkLayerAccess). Entries cached in
 // d.dirents are returned without a new check, unless they were read before d
 // was copied up: the check of d's upper layer directory has not been made
-// then, so the entries are read again. Copying d up does not clear d.dirents
-// itself, since callers of copy-up may already hold d.dirMu.
+// then, so the entries are read again. Entries that a child's copy-up marked
+// stale (see d.direntsStale) are read again too. Copying d up does not clear
+// d.dirents itself, since callers of copy-up may already hold d.dirMu.
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
 func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
+	if d.direntsStale.Swap(false) {
+		d.dirents = nil
+	}
 	// d.copiedUp never changes from 1 to 0, so if it is 1 here, the upper
 	// layer is among the layers merged below.
 	copiedUp := d.isCopiedUp()

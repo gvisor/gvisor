@@ -106,7 +106,10 @@ type FilesystemImplStackDepth interface {
 	StackDepth() int
 }
 
-// PrepareSave prepares all filesystems for serialization.
+// PrepareSave prepares all filesystems for serialization. Filesystems are
+// visited in descending FilesystemImplStackDepth.StackDepth order (0 if
+// unimplemented) so layered filesystems release cached references before
+// underlying filesystems prepare to save.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
 	fss := vfs.GetFilesystems()
 	defer func() {
@@ -115,6 +118,9 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 		}
 	}()
 	vfs.detachDeletedLandlockObjects(ctx, fss)
+	slices.SortFunc(fss, func(a, b *Filesystem) int {
+		return cmp.Compare(filesystemStackDepth(b), filesystemStackDepth(a))
+	})
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.PrepareSave(ctx, opts); err != nil {
@@ -134,9 +140,11 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 // stacked on others before the filesystems they are built on, in decreasing
 // LandlockStackDepth, so that an overlay drops the references that its
 // detached objects hold on files of its layers before the layers'
-// filesystems detach their own objects. Whether a file counts as deleted does
-// not depend on this order, since an overlay asks its layers' filesystems
-// about its layer files.
+// filesystems detach their own objects. An overlay that caches the dentry of
+// a detached object holds those references until its own PrepareSave, which
+// runs before its layers' filesystems prepare. Whether a file counts as
+// deleted does not depend on this order, since an overlay asks its layers'
+// filesystems about its layer files.
 func (vfs *VirtualFilesystem) detachDeletedLandlockObjects(ctx context.Context, fss []*Filesystem) {
 	type detaching struct {
 		fs  *Filesystem

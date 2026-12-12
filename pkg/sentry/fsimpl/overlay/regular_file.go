@@ -481,6 +481,7 @@ func (fd *regularFileFD) ensureMappable(ctx context.Context, opts *memmap.MMapOp
 	}
 	// Use this Mappable for all mappings of this layer (unless we raced with
 	// another call to ensureMappable).
+	fdOwned := isFDOwnedMappable(opts.Mappable)
 	mapsIdx := d.mapsLockIndex()
 	d.mapsMu.NestedLock(mapsIdx)
 	defer d.mapsMu.NestedUnlock(mapsIdx)
@@ -489,9 +490,22 @@ func (fd *regularFileFD) ensureMappable(ctx context.Context, opts *memmap.MMapOp
 	defer d.dataMu.NestedUnlock(dataIdx)
 	if d.wrappedMappable == nil {
 		d.wrappedMappable = opts.Mappable
+		if fdOwned {
+			d.fdMappable.Store(true)
+		}
 		d.isMappable.Store(1)
 	}
 	return nil
+}
+
+// isFDOwnedMappable reports whether m's lifetime is bound to an underlying
+// open file description rather than to its dentry or inode.
+func isFDOwnedMappable(m memmap.Mappable) bool {
+	if inner, ok := m.(*dentry); ok {
+		return inner.fdMappable.Load()
+	}
+	_, ok := m.(vfs.FileDescriptionImpl)
+	return ok
 }
 
 // AddMapping implements memmap.Mappable.AddMapping.
