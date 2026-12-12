@@ -35,16 +35,33 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 
 	var reclaimed uint64
 	var lastErr error
-	addr := mm.swapCursor
-	endScan := ^hostarch.Addr(0)
-	for attempts := 0; attempts < 256 && reclaimed < target; {
+	last := mm.pmas.LastSegment()
+	if !last.Ok() {
+		return 0, nil
+	}
+	endScan := last.End()
+	start := mm.swapCursor
+	if start >= endScan {
+		start = 0
+	}
+	addr := start
+	budget := mm.curRSS / uint64(hostarch.PageSize)
+	for attempts := uint64(0); attempts < budget && reclaimed < target; {
+		if attempts == 256 {
+			mm.activeMu.Unlock()
+			mm.mappingMu.RUnlock()
+			mm.mappingMu.RLock()
+			mm.activeMu.Lock()
+			budget -= attempts
+			attempts = 0
+		}
 		pseg := mm.pmas.LowerBoundSegment(addr)
 		if !pseg.Ok() || pseg.Start() >= endScan || addr >= endScan {
 			addr = 0
-			if mm.swapCursor == 0 || endScan == mm.swapCursor {
+			if start == 0 || endScan == start {
 				break
 			}
-			endScan = mm.swapCursor
+			endScan = start
 			continue
 		}
 		if p := pseg.ValuePtr(); !p.private || p.nonresident {
@@ -89,6 +106,9 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 		reclaimed += uint64(ar.Length())
 	}
 	mm.swapCursor = addr
+	if reclaimed >= target {
+		return reclaimed, nil
+	}
 	return reclaimed, lastErr
 }
 
