@@ -538,7 +538,7 @@ func bpfObjPin(t *kernel.Task, attr *bpfObjAttr) error {
 	}
 	file := t.GetFile(int32(attr.bpfFd))
 	if file == nil {
-		return linuxerr.EBADF
+		return linuxerr.EINVAL
 	}
 	defer file.DecRef(t)
 	progFD, ok := file.Impl().(*ebpffd.ProgramFD)

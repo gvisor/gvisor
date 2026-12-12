@@ -780,6 +780,15 @@ TEST_F(BpfPinTest, ProgramOutlivesRemovedPinsAndClosedFDs) {
   EXPECT_EQ(query.prog_cnt, 1);
 }
 
+TEST_F(BpfFsTest, PinRejectsInvalidObjectDescriptor) {
+  const std::string path = JoinPath(mountpoint_.path(), "program");
+  EXPECT_THAT(PinProgram(-1, path), SyscallFailsWithErrno(EINVAL));
+  const FileDescriptor dir =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(mountpoint_.path(), O_PATH | O_DIRECTORY));
+  EXPECT_THAT(PinProgram(dir.get(), path), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(Stat(path), PosixErrorIs(ENOENT));
+}
+
 TEST_F(BpfPinTest, PinRejectsExistingName) {
   const std::string path = JoinPath(mountpoint_.path(), "program");
   ASSERT_THAT(PinProgram(program_.get(), path), SyscallSucceedsWithValue(0));
