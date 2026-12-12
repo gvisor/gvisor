@@ -17,6 +17,7 @@ package tun
 import (
 	"fmt"
 	"io"
+	"math"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
@@ -309,7 +310,7 @@ type outboundFrame struct {
 //
 // +checklocksexclude:d.mu
 func (d *Device) Read() (buffer.Buffer, error) {
-	frame, err := d.readFrame()
+	frame, err := d.readFrame(math.MaxInt64)
 	if err != nil {
 		return buffer.Buffer{}, err
 	}
@@ -319,11 +320,8 @@ func (d *Device) Read() (buffer.Buffer, error) {
 
 // +checklocksexclude:d.mu
 func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
-	if count == 0 {
-		return 0, nil
-	}
-	frame, err := d.readFrame()
-	if err != nil {
+	frame, err := d.readFrame(count)
+	if err != nil || count == 0 {
 		return 0, err
 	}
 	defer frame.data.Release()
@@ -339,13 +337,16 @@ func (d *Device) ReadToWriter(dst io.Writer, count int64) (int64, error) {
 }
 
 // +checklocksexclude:d.mu
-func (d *Device) readFrame() (outboundFrame, error) {
+func (d *Device) readFrame(count int64) (outboundFrame, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
 	if endpoint == nil {
 		return outboundFrame{}, linuxerr.EBADFD
+	}
+	if count == 0 {
+		return outboundFrame{}, nil
 	}
 
 	pkt := endpoint.Read()
