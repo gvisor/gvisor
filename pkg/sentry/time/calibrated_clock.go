@@ -181,6 +181,11 @@ func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 		return Parameters{}, false
 	}
 
+	return c.calibrate(parked)
+}
+
+// +checklocks:c.mu
+func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 	oldest, newest, ok := c.ref.Range()
 	if !ok {
 		// Not ready yet.

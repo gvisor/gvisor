@@ -236,15 +236,11 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 // uncalibrated) and monotonicRaw (never seeded from a monotonic-derived rate).
 func (p *PrimedCalibratedClocks) updateNonMonotonic(parked bool, seedFreq uint64) UpdateResult {
 	var res UpdateResult
-	if seedFreq > 0 {
-		res.Realtime, res.RealtimeOk = primeRealtimeWithSeed(p.inner.realtime, seedFreq)
-	} else {
-		res.Realtime, res.RealtimeOk = p.inner.realtime.Update(parked)
-	}
+	res.Realtime, res.RealtimeOk = primeSecondaryClock(p.inner.realtime, seedFreq, parked)
 	if p.inner.monotonicRaw != nil {
 		// A monotonic-derived frequency may include NTP frequency adjustment
 		// that CLOCK_MONOTONIC_RAW must not publish.
-		res.MonotonicRaw, res.MonotonicRawOk = p.inner.monotonicRaw.Update(parked)
+		res.MonotonicRaw, res.MonotonicRawOk = primeSecondaryClock(p.inner.monotonicRaw, 0, parked)
 	}
 	return res
 }
@@ -273,6 +269,22 @@ func keepSingleSample(c *CalibratedClock) {
 	setSingleSample(c, s)
 }
 
+// +checklocks:c.mu
+func calibrateAtInterval(c *CalibratedClock, newest sample, parked bool) bool {
+	if len(c.ref.samples) != 0 {
+		oldest := c.ref.samples[0]
+		if newest.before > oldest.after && newest.ref > oldest.ref &&
+			uint64(newest.ref-oldest.ref) >= uint64(ApproxUpdateInterval.Nanoseconds()) {
+			c.ref.samples = append(c.ref.samples, newest)
+			if _, ok := c.calibrate(parked); ok {
+				return true
+			}
+		}
+	}
+	setSingleSample(c, newest)
+	return false
+}
+
 // primeMonotonicFromSample validates newest against boot. If an entire
 // ApproxUpdateInterval has already elapsed since an earlier stored sample, it
 // delegates to ordinary two-sample calibration so the clock becomes fully
@@ -284,36 +296,9 @@ func keepSingleSample(c *CalibratedClock) {
 func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ready {
+	if c.ready || calibrateAtInterval(c, newest, parked) {
 		return c.params, true
 	}
-
-	// If a prior early sample already sits at least one full update interval
-	// behind newest, calibrate directly as two ordinary samples.
-	if len(c.ref.samples) >= 1 && newest.ref > c.ref.samples[0].ref &&
-		uint64(newest.ref-c.ref.samples[0].ref) >= uint64(ApproxUpdateInterval.Nanoseconds()) {
-		c.ref.samples = append(c.ref.samples, newest)
-		if len(c.ref.samples) > maxSamples {
-			c.ref.samples = c.ref.samples[1:]
-		}
-		oldest, latest, ok := c.ref.Range()
-		if ok && latest.before > oldest.after && latest.ref > oldest.ref {
-			nsPerS := uint64(stdtime.Second.Nanoseconds())
-			refInterval := uint64(latest.ref - oldest.ref)
-			minHz, okMin := muldiv64(uint64(latest.before-oldest.after), nsPerS, refInterval)
-			maxHz, okMax := muldiv64(uint64(latest.after-oldest.before), nsPerS, refInterval)
-			if okMin && okMax {
-				c.updateParams(Parameters{
-					Frequency:  (minHz + maxHz) / 2,
-					BaseRef:    latest.ref,
-					BaseCycles: latest.after,
-				}, parked)
-				return c.params, c.ready
-			}
-		}
-	}
-
-	setSingleSample(c, newest)
 	if newest.before <= boot.after || newest.ref <= boot.ref {
 		return Parameters{}, false
 	}
@@ -342,11 +327,8 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 	return c.params, true
 }
 
-// primeRealtimeWithSeed collects one fresh realtime sample and installs
-// seedFreq on it while keeping len(samples) == 1 (provisional).
-//
 // +checklocksexclude:c.mu
-func primeRealtimeWithSeed(c *CalibratedClock, seedFreq uint64) (Parameters, bool) {
+func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ready {
@@ -356,6 +338,10 @@ func primeRealtimeWithSeed(c *CalibratedClock, seedFreq uint64) (Parameters, boo
 	if err != nil {
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
 		return Parameters{}, false
+	}
+	if seedFreq == 0 {
+		calibrateAtInterval(c, newest, parked)
+		return c.params, c.ready
 	}
 	setSingleSample(c, newest)
 	c.params = Parameters{

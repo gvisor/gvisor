@@ -348,6 +348,45 @@ func TestPrimeClockFromBootSampleRejectsInvalidIntervalsAndRecoversAtOneSecond(t
 	})
 }
 
+func TestPrimeClockRejectsShortSecondarySamplePair(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, tc := range []struct {
+		name      string
+		wantPrime bool
+	}{
+		{name: "valid_boot", wantPrime: true},
+		{name: "rejected_boot"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePrimedRefClocks{cycles: 10_000_000}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+			if !tc.wantPrime {
+				fake.cycles = 0
+			}
+			fake.advance(1990*stdtime.Microsecond, freq)
+			if res := p.Update(true); res.MonotonicOk || res.RealtimeOk || res.MonotonicRawOk {
+				t.Fatalf("early update published parameters: %+v", res)
+			}
+			fake.advance(20*stdtime.Microsecond, freq)
+			res := p.Update(false)
+			if res.MonotonicOk != tc.wantPrime || res.RealtimeOk != tc.wantPrime || res.MonotonicRawOk {
+				t.Fatalf("unexpected readiness across a 20 us pair: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Fatalf("snapshot accepted a 20 us pair: %+v", snap)
+			}
+			fake.advance(ApproxUpdateInterval, freq)
+			res = p.Update(false)
+			if !res.MonotonicRawOk || res.MonotonicRaw.Frequency != freq || !res.RealtimeOk || res.Realtime.Frequency != freq {
+				t.Fatalf("secondary clocks did not recover from the fresh sample: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
+			}
+		})
+	}
+}
+
 func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 	const trueFreq = 3_000_000_000
 	tests := []struct {
