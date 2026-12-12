@@ -43,7 +43,7 @@ type ioController struct {
 	depth         int
 	defaultWeight uint64
 	policies      map[uint32]ioPolicy
-	service       map[uint32]ioService `state:"nosave"`
+	service       map[uint32]ioService `state:".(map[uint32]savedIOService)"`
 	mu            sync.Mutex           `state:"nosave"`
 	// Every row for an anonymous minor owns an allocator reference.
 	// +checklocks:mu
