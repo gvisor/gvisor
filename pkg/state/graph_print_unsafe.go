@@ -319,6 +319,9 @@ func (p *printer) object(o *decObject) error {
 		if len(chunks) == 1 && uintptr(chunks[0].values.Len()) == n {
 			return p.array(chunks[0].values, 0)
 		}
+		if len(chunks) > 1 && chunksAreDense(chunks, n) {
+			return p.denseChunks(chunks, ti)
+		}
 		if err := p.printf("[%d]{", n); err != nil {
 			return err
 		}
@@ -344,6 +347,46 @@ func (p *printer) object(o *decObject) error {
 		return p.mapValue(reflect.NewAt(o.mapType.typ, unsafe.Pointer(&m)).Elem(), 0)
 	}
 	return nil
+}
+
+func chunksAreDense(chunks []printChunk, n uintptr) bool {
+	var next uintptr
+	for _, ch := range chunks {
+		if ch.start != next || uintptr(ch.values.Len()) != ch.count {
+			return false
+		}
+		next += ch.count
+	}
+	return next == n
+}
+
+func (p *printer) denseChunks(chunks []printChunk, ti *typeInfo) error {
+	if ti.kind == reflect.Uint8 {
+		for _, ch := range chunks {
+			if err := p.array(ch.values, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := p.write("["); err != nil {
+		return err
+	}
+	first := true
+	for _, ch := range chunks {
+		for i := 0; i < ch.values.Len(); i++ {
+			if !first {
+				if err := p.write(", "); err != nil {
+					return err
+				}
+			}
+			first = false
+			if err := p.value(ch.values.Index(i), 0); err != nil {
+				return err
+			}
+		}
+	}
+	return p.write("]")
 }
 
 func (p *printer) value(v reflect.Value, depth int) error {

@@ -138,6 +138,38 @@ func TestPrintGraphSliceNotation(t *testing.T) {
 	}
 }
 
+func TestPrintGraphAdjacentChunks(t *testing.T) {
+	var types typeTable
+	root := types.rootIndex(typeInfoOf(reflect.TypeFor[[][2]string]()))
+	elem := types.exactIndex(typeInfoOf(reflect.TypeFor[[2]string]()))
+	var data encBuf
+	data.uint32(streamMagic)
+	data.uint64(schemaFingerprint())
+	data.uvarint(uint64(len(types.types)))
+	data.bytes(types.buf.b)
+	data.uvarint(2)
+	data.byte(objKindValue)
+	data.uvarint(uint64(root))
+	data.byte(objKindArray)
+	data.uvarint(uint64(elem))
+	data.uvarint(2)
+	data.bytes([]byte{1, 2 << 1, 3, 0, 0})
+	data.uvarint(2)
+	for _, row := range [][2]string{{"one", "two"}, {"three", "four"}} {
+		data.bytes([]byte{0, 1})
+		data.string(row[0])
+		data.string(row[1])
+	}
+	var out strings.Builder
+	if err := PrintGraph(&out, data.b, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	const want = `g0r1 = [["one", "two"], ["three", "four"]]`
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("missing %q in %s", want, out.String())
+	}
+}
+
 func TestPrintGraphSparseBackingArray(t *testing.T) {
 	const capacity = 1 << 20
 	backing := make([]byte, capacity)
