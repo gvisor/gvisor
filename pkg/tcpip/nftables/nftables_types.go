@@ -263,7 +263,7 @@ type NFTables struct {
 	connTrackReaper    tcpip.Timer                         // Reaper timer for reaping timed out connections.
 	connTrackHooks     familyHooks
 	natHooks           familyHooks
-	stack              *stack.Stack                        // Parent stack object.
+	stack              *stack.Stack // Parent stack object.
 	localHookSequence  uint64
 }
 
