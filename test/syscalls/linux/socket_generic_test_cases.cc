@@ -47,6 +47,13 @@
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 
+#ifndef SO_RCVTIMEO_NEW
+#define SO_RCVTIMEO_NEW 66
+#endif
+#ifndef SO_SNDTIMEO_NEW
+#define SO_SNDTIMEO_NEW 67
+#endif
+
 // This file is a generic socket test file. It must be built with another file
 // that provides the test types.
 
@@ -701,6 +708,61 @@ TEST_P(AllSocketPairTest, SetGetRecvTimeout) {
               SyscallSucceeds());
   EXPECT_EQ(actual_tv.tv_sec, 123);
   EXPECT_EQ(actual_tv.tv_usec, 456000);
+}
+
+TEST_P(AllSocketPairTest, SetGetRecvTimeoutNew) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  // On 64-bit architectures the 64-bit timeval taken by SO_RCVTIMEO_NEW has
+  // the same layout as struct timeval. Use a whole-second timeout so the
+  // readback is exact regardless of the kernel's tick rounding.
+  timeval tv = {.tv_sec = 123, .tv_usec = 0};
+  EXPECT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO_NEW, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+
+  for (int optname : {SO_RCVTIMEO, SO_RCVTIMEO_NEW}) {
+    timeval actual_tv = {};
+    socklen_t len = sizeof(actual_tv);
+    EXPECT_THAT(getsockopt(sockets->first_fd(), SOL_SOCKET, optname,
+                           &actual_tv, &len),
+                SyscallSucceeds());
+    EXPECT_EQ(actual_tv.tv_sec, 123);
+    EXPECT_EQ(actual_tv.tv_usec, 0);
+  }
+}
+
+TEST_P(AllSocketPairTest, SetGetSendTimeoutNew) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  timeval tv = {.tv_sec = 89, .tv_usec = 0};
+  EXPECT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO_NEW, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+
+  for (int optname : {SO_SNDTIMEO, SO_SNDTIMEO_NEW}) {
+    timeval actual_tv = {};
+    socklen_t len = sizeof(actual_tv);
+    EXPECT_THAT(getsockopt(sockets->first_fd(), SOL_SOCKET, optname,
+                           &actual_tv, &len),
+                SyscallSucceeds());
+    EXPECT_EQ(actual_tv.tv_sec, 89);
+    EXPECT_EQ(actual_tv.tv_usec, 0);
+  }
+}
+
+TEST_P(AllSocketPairTest, SetTimeoutNewShortOptlen) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  timeval tv = {.tv_sec = 7, .tv_usec = 0};
+  for (int optname : {SO_RCVTIMEO_NEW, SO_SNDTIMEO_NEW}) {
+    EXPECT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, optname, &tv,
+                           sizeof(tv) - 1),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(
+        setsockopt(sockets->first_fd(), SOL_SOCKET, optname, &tv, 0),
+        SyscallFailsWithErrno(EINVAL));
+  }
 }
 
 TEST_P(AllSocketPairTest, SetGetRecvTimeoutLargerArg) {
