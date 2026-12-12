@@ -33,9 +33,9 @@ import (
 // +stateify savable
 type swapAccounting struct {
 	maxBytes, highBytes atomicbitops.Int64
-	current atomicbitops.Int64
-	high, max, fail atomicbitops.Uint64
-	eventsFile *eventFile
+	current             atomicbitops.Int64
+	high, max, fail     atomicbitops.Uint64
+	eventsFile          *eventFile
 
 	// Peak updates can run under MemoryFile.mu. Never acquire other locks
 	// here. Keep one watermark since the last reset so charging is constant
