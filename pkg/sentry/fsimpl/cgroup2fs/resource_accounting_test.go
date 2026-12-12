@@ -218,6 +218,40 @@ func TestHostMappedChargesFollowFirstOwnerAcrossRetirement(t *testing.T) {
 	check(0, 0, 0)
 }
 
+func TestCgroupUsageKeepsMappedTransfersAtomic(t *testing.T) {
+	mf, _ := newAccountingFile(t, pgalloc.MemoryFileOpts{})
+	const a, b = uint32(201), uint32(202)
+	page := uint64(hostarch.PageSize)
+	accounting := usage.MemoryAccounting
+	accounting.Inc(page, usage.Mapped, a)
+	defer accounting.Dec(page, usage.Mapped, a)
+	ids := map[uint32]pgalloc.CgroupMemoryStats{a: {}, b: {}}
+	for id := uint32(203); id < 267; id++ {
+		ids[id] = pgalloc.CgroupMemoryStats{}
+	}
+	start := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for range 2048 {
+			accounting.ReassignCgroup(page, usage.Mapped, a, b)
+			accounting.ReassignCgroup(page, usage.Mapped, b, a)
+		}
+	}()
+	close(start)
+	defer func() { <-done }()
+	for range 256 {
+		total, err := mf.CgroupUsage(ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total.Mapped != page || ids[a].Mapped+ids[b].Mapped != page {
+			t.Fatalf("mapped snapshot = %d + %d, total %d; want one %d-byte page", ids[a].Mapped, ids[b].Mapped, total.Mapped, page)
+		}
+	}
+}
+
 func TestMemoryMaxReclaimsNewSiblingPressure(t *testing.T) {
 	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
 	k := &kernel.Kernel{}

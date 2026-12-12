@@ -36,7 +36,9 @@ func (f *MemoryFile) CgroupUsage(dst map[uint32]CgroupMemoryStats) (CgroupMemory
 		ids = make(map[uint32]struct{}, len(dst))
 		for id := range dst {
 			ids[id] = struct{}{}
-			dst[id] = CgroupMemoryStats{}
+			if f.opts.DisableMemoryAccounting {
+				dst[id] = CgroupMemoryStats{}
+			}
 		}
 	}
 	err := f.UpdateUsage(ids)
@@ -47,11 +49,10 @@ func (f *MemoryFile) CgroupUsage(dst map[uint32]CgroupMemoryStats) (CgroupMemory
 		if dst == nil {
 			total.Mapped = usage.MemoryAccounting.RTMapped.Load()
 		} else {
-			for id, stats := range dst {
-				stats.Mapped = usage.MemoryAccounting.MappedBytes(id)
-				total.Mapped += stats.Mapped
-				dst[id] = stats
-			}
+			usage.MemoryAccounting.CopyMappedBytes(ids, func(id uint32, n uint64) {
+				dst[id] = CgroupMemoryStats{MemoryStats: usage.MemoryStats{Mapped: n}}
+				total.Mapped += n
+			})
 		}
 	}
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {

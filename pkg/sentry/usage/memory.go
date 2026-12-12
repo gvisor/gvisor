@@ -462,20 +462,21 @@ func (m *MemoryLocked) ReparentMapped(from, to uint32) {
 }
 
 // +checklocksexclude:m.mu
-func (m *MemoryLocked) MappedBytes(id uint32) uint64 {
+func (m *MemoryLocked) CopyMappedBytes(ids map[uint32]struct{}, set func(uint32, uint64)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if id == 0 {
-		n := m.Mapped.RacyLoad()
-		for _, ms := range m.MemCgIDToMemStats {
-			n -= ms.Mapped.RacyLoad()
+	for id := range ids {
+		var n uint64
+		if id == 0 {
+			n = m.Mapped.RacyLoad()
+			for _, ms := range m.MemCgIDToMemStats {
+				n -= ms.Mapped.RacyLoad()
+			}
+		} else if ms := m.MemCgIDToMemStats[id]; ms != nil {
+			n = ms.Mapped.RacyLoad()
 		}
-		return n
+		set(id, n)
 	}
-	if ms := m.MemCgIDToMemStats[id]; ms != nil {
-		return ms.Mapped.RacyLoad()
-	}
-	return 0
 }
 
 // Move moves a usage of 'val' bytes from 'from' to 'to' for a cgroup with
