@@ -727,6 +727,39 @@ func TestProcKmsgPositionDoesNotControlSyslog(t *testing.T) {
 	}
 }
 
+func TestProcKmsgSeekLimit(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/kmsg"), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	if pos, err := fd.Seek(s.Ctx, math.MaxInt32, linux.SEEK_SET); err != nil || pos != math.MaxInt32 {
+		t.Fatalf("seek to MAX_NON_LFS = %d, %v", pos, err)
+	}
+	for _, tc := range []struct {
+		offset int64
+		whence int32
+	}{
+		{1 << 31, linux.SEEK_SET},
+		{1, linux.SEEK_CUR},
+		{1 << 31, linux.SEEK_END},
+	} {
+		if _, err := fd.Seek(s.Ctx, tc.offset, tc.whence); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("seek(%d, %d) = %v, want EINVAL", tc.offset, tc.whence, err)
+		}
+		if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != math.MaxInt32 {
+			t.Fatalf("position after rejected seek = %d, %v, want MAX_NON_LFS", pos, err)
+		}
+	}
+	sysctl := openLogSysctl(t, s, "printk")
+	defer sysctl.DecRef(s.Ctx)
+	if pos, err := sysctl.Seek(s.Ctx, 1<<31, linux.SEEK_SET); err != nil || pos != 1<<31 {
+		t.Errorf("sysctl seek past MAX_NON_LFS = %d, %v, want 2147483648", pos, err)
+	}
+}
+
 func openKmsgWriter(t *testing.T, s *testutil.System) *vfs.FileDescription {
 	t.Helper()
 	if err := memdev.Register(s.VFS); err != nil {

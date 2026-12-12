@@ -15,6 +15,8 @@
 package proc
 
 import (
+	"math"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -73,7 +75,15 @@ type logFD struct {
 
 func (*logFD) Release(context.Context) {}
 
+func (fd *kmsgFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	return fd.seek(offset, whence, linux.MAX_NON_LFS)
+}
+
 func (fd *logFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	return fd.seek(offset, whence, math.MaxInt64)
+}
+
+func (fd *logFD) seek(offset int64, whence int32, maxOffset int64) (int64, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	switch whence {
@@ -85,7 +95,7 @@ func (fd *logFD) Seek(_ context.Context, offset int64, whence int32) (int64, err
 	default:
 		return 0, linuxerr.EINVAL
 	}
-	if offset < 0 {
+	if offset < 0 || offset > maxOffset {
 		return 0, linuxerr.EINVAL
 	}
 	fd.off = offset
