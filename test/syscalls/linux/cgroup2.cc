@@ -3252,6 +3252,14 @@ TEST_F(Cgroup2Test, MemoryLimits) {
       EXPECT_THAT(parent.ReadControlFile(name),
                   IsPosixErrorOkAndHolds("65536\n"));
     }
+    ASSERT_NO_ERRNO(parent.WriteControlFile(name, "\n"));
+    EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds("0\n"));
+    EXPECT_THAT(parent.WriteControlFile(name, "18446744073709551616x"),
+                PosixErrorIs(EINVAL));
+    EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds("0\n"));
+    ASSERT_NO_ERRNO(parent.WriteControlFile(name, "18446744073709551616"));
+    ASSERT_NO_ERRNO(parent.WriteControlFile(name, "36893488147419103231"));
+    EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds("max\n"));
     ASSERT_NO_ERRNO(parent.WriteControlFile(name, "max"));
     EXPECT_THAT(parent.ReadControlFile(name), IsPosixErrorOkAndHolds("max\n"));
   }

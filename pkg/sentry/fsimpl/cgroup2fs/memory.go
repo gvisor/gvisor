@@ -16,6 +16,7 @@ package cgroup2fs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -150,8 +151,7 @@ func (mm *memoryMax) Write(ctx context.Context, fd *vfs.FileDescription, src use
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
 	}
-	str := strings.TrimSpace(string(buf))
-	val, err := parseMemoryLimit(str)
+	val, err := parseMemoryLimit(string(buf))
 	if err != nil {
 		return 0, linuxerr.EINVAL
 	}
@@ -232,8 +232,7 @@ func (mh *memoryThreshold) Write(ctx context.Context, fd *vfs.FileDescription, s
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
 	}
-	str := strings.TrimSpace(string(buf))
-	val, err := parseMemoryLimit(str)
+	val, err := parseMemoryLimit(string(buf))
 	if err != nil {
 		return 0, linuxerr.EINVAL
 	}
@@ -332,16 +331,21 @@ func (m *memory) isActive() bool {
 }
 
 func parseMemoryLimit(str string) (int64, error) {
-	if str == "max" {
+	str, _, _ = strings.Cut(str, "\x00")
+	str = strings.Trim(str, " \t\n\v\f\r")
+	switch str {
+	case "":
+		return 0, nil
+	case "max":
 		return math.MaxInt64, nil
 	}
-	base := 10
+	base, digits := 10, "0123456789"
 	switch {
 	case strings.HasPrefix(str, "0x"), strings.HasPrefix(str, "0X"):
-		base = 16
+		base, digits = 16, "0123456789abcdefABCDEF"
 		str = str[2:]
 	case strings.HasPrefix(str, "0"):
-		base = 8
+		base, digits = 8, "01234567"
 	}
 	if len(str) == 0 {
 		return 0, linuxerr.EINVAL
@@ -353,8 +357,11 @@ func parseMemoryLimit(str string) (int64, error) {
 		str = str[:len(str)-1]
 	}
 	value, err := strconv.ParseUint(str, base, 64)
-	if err != nil {
+	if err != nil && (!errors.Is(err, strconv.ErrRange) || strings.TrimLeft(str, digits) != "") {
 		return 0, linuxerr.EINVAL
+	}
+	if value > math.MaxUint64>>shift {
+		return math.MaxInt64, nil
 	}
 	bytes := hostarch.PageRoundDown(value << shift)
 	if bytes >= hostarch.PageRoundDown(math.MaxInt64) {

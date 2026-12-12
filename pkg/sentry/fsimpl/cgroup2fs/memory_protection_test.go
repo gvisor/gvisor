@@ -42,6 +42,14 @@ func newMemoryGroup(parent *memory, id uint32) *memory {
 	return m
 }
 
+func TestMemoryLimitSaturatesNumericOverflow(t *testing.T) {
+	for _, input := range []string{"18446744073709551616", "0x10000000000000000", "18014398509481984K", "18446744073709551616000M"} {
+		if got, err := parseMemoryLimit(input); err != nil || got != math.MaxInt64 {
+			t.Errorf("parseMemoryLimit(%q) = (%d, %v), want max", input, got, err)
+		}
+	}
+}
+
 func TestNestedMemoryProtection(t *testing.T) {
 	page := uint64(hostarch.PageSize)
 	root := newMemoryGroup(nil, 1)
