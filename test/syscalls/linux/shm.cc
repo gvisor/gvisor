@@ -409,12 +409,18 @@ TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
   EXPECT_EQ(copy[0], 'x');
   ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
   EXPECT_EQ(attr.shm_nattch, 1);
+  ASSERT_THAT(mprotect(copy + kPageSize, kPageSize, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 1);
   ASSERT_THAT(mprotect(copy + kPageSize, kPageSize, PROT_READ),
               SyscallSucceeds());
   ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
   EXPECT_EQ(attr.shm_nattch, 3);
   ASSERT_THAT(mprotect(copy + kPageSize, kPageSize, PROT_READ | PROT_WRITE),
               SyscallSucceeds());
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 3);
   ASSERT_THAT(munmap(copy + kPageSize, kPageSize), SyscallSucceeds());
   ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
   EXPECT_EQ(attr.shm_nattch, 2);
