@@ -410,3 +410,177 @@ func (cn *conn) checkReplySeq(t *testing.T, seq uint32) {
 		t.Fatalf("checkReplySeq: got %d, wanted %d", got, want)
 	}
 }
+
+// ctSegment is one segment of the TCP connection between the client and the
+// server.
+type ctSegment struct {
+	// fromClient indicates that the client sends the segment.
+	fromClient bool
+	flags      header.TCPFlags
+	seq, ack   uint32
+}
+
+// ctPacket returns the IPv4 packet of a segment. The client is 1.0.0.1:5555
+// and the server is 1.0.0.2:6666.
+func ctPacket(s ctSegment) *PacketBuffer {
+	srcAddr, dstAddr := testutil.MustParse4("1.0.0.1"), testutil.MustParse4("1.0.0.2")
+	srcPort, dstPort := uint16(5555), uint16(6666)
+	if !s.fromClient {
+		srcAddr, dstAddr = dstAddr, srcAddr
+		srcPort, dstPort = dstPort, srcPort
+	}
+	return genTCPPacket(genTCPOpts{
+		seqNum:  &s.seq,
+		ackNum:  &s.ack,
+		flags:   &s.flags,
+		srcAddr: &srcAddr,
+		dstAddr: &dstAddr,
+		srcPort: &srcPort,
+		dstPort: &dstPort,
+	})
+}
+
+// ctSend tracks the segment and finalizes the connection that carries it, as
+// the iptables hooks do before the segment leaves the stack. It returns that
+// connection.
+func ctSend(t *testing.T, ct *ConnTrack, s ctSegment) *conn {
+	t.Helper()
+	pkt := ctPacket(s)
+	defer pkt.DecRef()
+	tup := ct.getConnAndUpdate(pkt, true /* skipChecksumValidation */)
+	if tup == nil {
+		t.Fatalf("segment with flags %#x from the client=%t has no connection", s.flags, s.fromClient)
+	}
+	if !tup.conn.finalize() {
+		t.Fatal("the connection of the segment failed to finalize")
+	}
+	return tup.conn
+}
+
+var ctHandshake = []ctSegment{
+	{fromClient: true, flags: header.TCPFlagSyn, seq: 1000},
+	{flags: header.TCPFlagSyn | header.TCPFlagAck, seq: 5000, ack: 1001},
+	{fromClient: true, flags: header.TCPFlagAck, seq: 1001, ack: 5001},
+}
+
+var ctClose = []ctSegment{
+	{fromClient: true, flags: header.TCPFlagFin | header.TCPFlagAck, seq: 1001, ack: 5001},
+	{flags: header.TCPFlagAck, seq: 5001, ack: 1002},
+	{flags: header.TCPFlagFin | header.TCPFlagAck, seq: 5001, ack: 1002},
+	{fromClient: true, flags: header.TCPFlagAck, seq: 1002, ack: 5002},
+}
+
+// ctRun sends the segments in order and returns the connection that carries
+// the last one.
+func ctRun(t *testing.T, ct *ConnTrack, segments []ctSegment) *conn {
+	t.Helper()
+	var cn *conn
+	for _, s := range segments {
+		cn = ctSend(t, ct, s)
+	}
+	return cn
+}
+
+// TestConnTrackSYNReopensClosedTCP checks that a SYN on the tuple of a closed
+// TCP connection starts a new connection, as Linux does for a connection in
+// TIME_WAIT or CLOSE. A reset connection only reopens when the SYN arrives in
+// the original direction and either a FIN was seen or the last segment was a
+// RST in the SYN's direction.
+func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
+	syn := ctSegment{fromClient: true, flags: header.TCPFlagSyn, seq: 9000}
+	reset := ctSegment{fromClient: true, flags: header.TCPFlagRst | header.TCPFlagAck, seq: 1001, ack: 5001}
+	resetHistory := append(append([]ctSegment{}, ctHandshake...), reset)
+	resetReply := ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5001, ack: 1001}
+	resetReplyHistory := append(append([]ctSegment{}, ctHandshake...), resetReply)
+	resetReplyAckHistory := append(append([]ctSegment{}, resetReplyHistory...),
+		ctSegment{fromClient: true, flags: header.TCPFlagAck, seq: 1001, ack: 5001})
+	finResetReplyHistory := append(append([]ctSegment{}, ctHandshake...),
+		ctSegment{flags: header.TCPFlagFin | header.TCPFlagAck, seq: 5001, ack: 1001},
+		ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5002, ack: 1001})
+	closedHistory := append(append([]ctSegment{}, ctHandshake...), ctClose...)
+	tests := []struct {
+		name     string
+		segments []ctSegment
+		// state is the state of the TCB of the connection after segments.
+		state   tcpconntrack.Result
+		next    ctSegment
+		wantNew bool
+	}{
+		{"after the graceful close", closedHistory, tcpconntrack.ResultClosedByOriginator, syn, true},
+		{"after a reset from the client", resetHistory, tcpconntrack.ResultReset, syn, true},
+		{"after a reset from the responder", resetReplyHistory, tcpconntrack.ResultReset, syn, false},
+		{"after a reset from the responder and a late ACK", resetReplyAckHistory, tcpconntrack.ResultReset, syn, false},
+		{"after a FIN and a reset from the responder", finResetReplyHistory, tcpconntrack.ResultReset, syn, true},
+		{"during the handshake", ctHandshake[:1], tcpconntrack.ResultConnecting, syn, false},
+		{"on an established connection", ctHandshake, tcpconntrack.ResultAlive, syn, false},
+		{"after the close of one side", append(append([]ctSegment{}, ctHandshake...), ctClose[0]), tcpconntrack.ResultAlive, syn, false},
+		{"by a SYN-ACK on a closed connection", closedHistory, tcpconntrack.ResultClosedByOriginator,
+			ctSegment{flags: header.TCPFlagSyn | header.TCPFlagAck, seq: 9000, ack: 9001}, false},
+		{"by an ACK on a closed connection", closedHistory, tcpconntrack.ResultClosedByOriginator,
+			ctSegment{fromClient: true, flags: header.TCPFlagAck, seq: 1002, ack: 5002}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			ct := ConnTrack{clock: clock}
+			ct.init()
+			first := ctRun(t, &ct, tc.segments)
+			first.stateMu.RLock()
+			gotState := first.tcb.State()
+			first.stateMu.RUnlock()
+			if gotState != tc.state {
+				t.Fatalf("connection is in state %v after the setup, want %v", gotState, tc.state)
+			}
+			second := ctSend(t, &ct, tc.next)
+			wantTuples := 2
+			if gotNew := second != first; gotNew != tc.wantNew {
+				t.Errorf("segment with flags %#x started a new connection = %t, want %t", tc.next.flags, gotNew, tc.wantNew)
+			}
+			if tc.wantNew {
+				wantTuples = 4
+				if !first.timedOut(clock.NowMonotonic()) {
+					t.Error("the old connection still answers lookups")
+				}
+				if got := first.expiresIn(); got != 0 {
+					t.Errorf("the old connection expires in %v, want 0", got)
+				}
+				if tup := ct.connForTID(second.reply.tupleID); tup != &second.reply {
+					t.Errorf("lookup of the reply tuple returned %p, want the reply tuple of the new connection", tup)
+				}
+			}
+			ct.checkNumTuples(t, wantTuples)
+			ct.reapEverything()
+			if tc.wantNew {
+				ct.checkNumTuples(t, 2)
+			}
+		})
+	}
+}
+
+// TestConnTrackReconnectAfterResponderReset checks that a connection reset by the
+// responder keeps its tuple for a reconnection, and that the new handshake of
+// the tuple reaches the established state in the same connection.
+func TestConnTrackReconnectAfterResponderReset(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	resetFromResponder := ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5001, ack: 1001}
+	first := ctRun(t, &ct, append(append([]ctSegment{}, ctHandshake...), resetFromResponder))
+	reconnect := []ctSegment{
+		{fromClient: true, flags: header.TCPFlagSyn, seq: 9000},
+		{flags: header.TCPFlagSyn | header.TCPFlagAck, seq: 7000, ack: 9001},
+		{fromClient: true, flags: header.TCPFlagAck, seq: 9001, ack: 7001},
+	}
+	for _, s := range reconnect {
+		if cn := ctSend(t, &ct, s); cn != first {
+			t.Fatalf("segment with flags %#x started a new connection, want the retained one", s.flags)
+		}
+	}
+	first.stateMu.RLock()
+	gotState := first.tcb.State()
+	first.stateMu.RUnlock()
+	if gotState != tcpconntrack.ResultAlive {
+		t.Fatalf("connection is in state %v after the reconnection, want %v", gotState, tcpconntrack.ResultAlive)
+	}
+	ct.checkNumTuples(t, 2)
+}
