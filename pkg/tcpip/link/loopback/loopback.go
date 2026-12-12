@@ -114,12 +114,7 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 	d := e.dispatcher
 	e.mu.RUnlock()
 	for _, pkt := range pkts.AsSlice() {
-		// In order to properly loop back to the inbound side we must create a
-		// fresh packet that only contains the underlying payload with no headers
-		// or struct fields set.
-		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			Payload: pkt.ToBuffer(),
-		})
+		newPkt := pkt.CloneToInbound()
 		if d != nil {
 			d.DeliverNetworkPacket(pkt.NetworkProtocolNumber, newPkt)
 		}
