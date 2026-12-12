@@ -701,6 +701,51 @@ func TestGoferDirtyPageSurvivesFailedEviction(t *testing.T) {
 	}
 }
 
+func TestDirectWriteRetiresLastEvictablePage(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0666,
+		DevMinor: 1,
+		Ino:      100,
+		Size:     2 * page,
+	})
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_DIRECT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	i := fd.Dentry().Impl().(*dentry).inode
+	backing, err := memutil.CreateMemFD("gofer-direct-write", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.handleMu.Lock()
+	i.writeFD.Store(int32(backing))
+	i.handleMu.Unlock()
+	mf := i.fs.mf
+	mf.SetReclaimPolicy(func(*pgalloc.Reclaim) {})
+	fr, err := mf.Allocate(page, pgalloc.AllocOpts{Kind: usage.PageCache, ReaderFunc: safemem.ZeroSeq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := memmap.MappableRange{Start: page, End: 2 * page}
+	i.dataMu.Lock()
+	i.cache.InsertRange(mr, fr.Start)
+	i.updateCacheReclaimabilityLocked(mr)
+	i.dataMu.Unlock()
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(make([]byte, page)), int64(page), vfs.WriteOptions{}); n != int64(page) || err != nil {
+		t.Fatalf("direct write = (%d, %v), want (%d, nil)", n, err, page)
+	}
+	if !i.cache.IsEmpty() {
+		t.Fatal("direct write left a cached page")
+	}
+	if err := mf.DrainEvictions(); err != nil {
+		t.Fatalf("direct write left an eviction registration: %v", err)
+	}
+}
+
 func TestRegularFileDirectWriteZeroLength(t *testing.T) {
 	pageSize := uint64(hostarch.PageSize)
 	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{

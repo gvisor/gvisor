@@ -303,8 +303,10 @@ func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64
 	}
 	mr := memmap.MappableRange{pgstart, pgend}
 	var freed []memmap.FileRange
+	mf := d.inode.fs.mf
 
 	d.inode.dataMu.Lock()
+	mf.MarkUnevictable(d.inode, pgalloc.EvictableRange{Start: pgstart, End: pgend})
 	d.inode.cache.RemoveRangeWith(mr, func(cseg fsutil.FileRangeIterator) {
 		freed = append(freed, memmap.FileRange{cseg.Value(), cseg.Value() + cseg.Range().Length()})
 	})
@@ -316,7 +318,6 @@ func (fd *regularFileFD) writeCache(ctx context.Context, d *dentry, offset int64
 	d.inode.mapsMu.Unlock()
 
 	// Finally free pages removed from the cache.
-	mf := d.inode.fs.mf
 	for _, freedFR := range freed {
 		mf.DecRef(freedFR)
 	}
