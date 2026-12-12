@@ -359,6 +359,65 @@ func TestMaxElemAndForceadd(t *testing.T) {
 	}
 }
 
+func TestForceaddRangeWithPausedDump(t *testing.T) {
+	const maxElem = 128
+	r, clock := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given = GivenMaxElem | GivenCadtFlags
+		p.MaxElem, p.CadtFlags = maxElem, CadtWithForceadd
+	})
+	if got := uadt(r, "s", AdtAdd, netElem("192.0.2.0", 25), 0); got != 0 {
+		t.Fatalf("fill set = %d", got)
+	}
+	d, err := r.NewDump("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, head, ok, err := d.Next(); err != nil || !ok || head.Elements != maxElem {
+		t.Fatalf("dump: elements=%d ok=%t err=%v", head.Elements, ok, err)
+	}
+	s := d.cur
+	checkSlots := func() {
+		t.Helper()
+		if !s.mu.TryLock() {
+			t.Fatal("packet path blocked during range yield")
+		}
+		defer s.mu.Unlock()
+		if n, capacity := len(s.store.entries), cap(s.store.entries); n != maxElem || capacity > 2*maxElem {
+			t.Fatalf("paused dump retained %d slots (capacity %d) for maxelem %d", n, capacity, maxElem)
+		}
+	}
+	calls := 0
+	r.clock = func() time.Duration {
+		calls++
+		if calls > 1 {
+			checkSlots()
+		}
+		return clock.read()
+	}
+	if got := uadt(r, "s", AdtAdd, netElem("198.18.0.0", 16), 0); got != 0 {
+		t.Fatalf("forceadd /16 = %d", got)
+	}
+	r.clock = clock.read
+	if calls < 2 {
+		t.Fatal("forceadd did not yield to the packet path")
+	}
+	checkSlots()
+	if e, ok := d.Cursor().Peek(); ok {
+		t.Fatalf("paused dump returned replacement %v", e.IP)
+	}
+	got := listAll(t, r, "s")
+	if len(got) != maxElem {
+		t.Fatalf("new dump contains %d entries, want %d", len(got), maxElem)
+	}
+	for i, e := range got {
+		if want := addr4(ip4("198.18.255.128").ip4() + uint32(i)); e.IP != want {
+			t.Fatalf("entry %d = %v, want %v", i, e.IP, want)
+		}
+	}
+}
+
 func TestExtensionsRequireCreateOptions(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "plain", "hash:ip", FamilyIPv4, nil)
