@@ -35,6 +35,7 @@ package shm
 import (
 	goContext "context"
 	"fmt"
+	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -199,6 +200,10 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 		// system to exceed the system-wide limit on shared memory (SHMALL)."
 		//   - man shmget(2)
 		return nil, linuxerr.ENOSPC
+	}
+
+	if size > math.MaxInt64 {
+		return nil, linuxerr.EINVAL
 	}
 
 	// Need to create a new segment.
