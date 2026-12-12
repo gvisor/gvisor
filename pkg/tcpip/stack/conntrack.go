@@ -547,51 +547,18 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 			}
 		}
 
-		ct.mu.RLock()
-		bkt := &ct.buckets[ct.bucket(tid)]
-		ct.mu.RUnlock()
-
-		now := ct.clock.NowMonotonic()
-		if t := bkt.connForTID(tid, now); t != nil {
+		if t := ct.connForTID(tid); t != nil || !allowNewConn {
 			return t
 		}
 
-		if !allowNewConn {
-			return nil
-		}
-
-		bkt.mu.Lock()
-		defer bkt.mu.Unlock()
-
-		// Make sure a connection wasn't added between when we last checked the
-		// bucket and acquired the bucket's write lock.
-		if t := bkt.connForTIDRLocked(tid, now); t != nil {
-			return t
-		}
-
-		// This is the first packet we're seeing for the connection. Create an entry
-		// for this new connection.
 		conn := &conn{
 			ct:       ct,
 			id:       ct.lastID.Add(1),
 			original: tuple{tupleID: tid},
 			reply:    tuple{tupleID: tid.reply(), reply: true},
-			lastUsed: now,
 		}
 		conn.original.conn = conn
 		conn.reply.conn = conn
-
-		// For now, we only map an entry for the packet's original tuple as NAT may be
-		// performed on this connection. Until the packet goes through all the hooks
-		// and its final address/port is known, we cannot know what the response
-		// packet's addresses/ports will look like.
-		//
-		// This is okay because the destination cannot send its response until it
-		// receives the packet; the packet will only be received once all the hooks
-		// have been performed.
-		//
-		// See (*conn).finalize.
-		bkt.tuples.PushFront(&conn.original)
 		return &conn.original
 	}()
 	if t != nil {
@@ -739,40 +706,40 @@ func (bkt *bucket) connForTIDRLocked(tid tupleID, now tcpip.MonotonicTime) *tupl
 
 func (ct *ConnTrack) finalize(cn *conn) {
 	ct.mu.RLock()
-	buckets := ct.buckets
-	ct.mu.RUnlock()
-
-	{
-		tid := cn.reply.tupleID
-		id := ct.bucketWithTableLength(tid, len(buckets))
-
-		bkt := &buckets[id]
-		bkt.mu.Lock()
-		t := bkt.connForTIDRLocked(tid, ct.clock.NowMonotonic())
-		if t == nil {
-			bkt.tuples.PushFront(&cn.reply)
-		}
-		if t == nil || t.conn == cn {
-			cn.finalizeResult.Store(uint32(finalizeResultSuccess))
-			bkt.mu.Unlock()
-			return
-		}
-		bkt.mu.Unlock()
+	defer ct.mu.RUnlock()
+	first, second := &cn.original, &cn.reply
+	i, j := ct.bucket(first.tupleID), ct.bucket(second.tupleID)
+	if i > j {
+		i, j = j, i
+		first, second = second, first
 	}
 
-	// Another connection for the reply already exists. Remove the original and
-	// let the caller know we failed.
-	//
-	// TODO(https://gvisor.dev/issue/6850): Investigate handling this clash
-	// better.
-
-	tid := cn.original.tupleID
-	id := ct.bucketWithTableLength(tid, len(buckets))
-	bkt := &buckets[id]
+	bkt := &ct.buckets[i]
 	bkt.mu.Lock()
 	defer bkt.mu.Unlock()
-	bkt.tuples.Remove(&cn.original)
-	cn.finalizeResult.Store(uint32(finalizeResultConflict))
+	now := ct.clock.NowMonotonic()
+	if bkt.connForTIDRLocked(first.tupleID, now) != nil {
+		cn.finalizeResult.Store(uint32(finalizeResultConflict))
+		return
+	}
+	if i != j {
+		other := &ct.buckets[j]
+		other.mu.NestedLock(bucketLockOthertuple)
+		defer other.mu.NestedUnlock(bucketLockOthertuple)
+		if other.connForTIDRLocked(second.tupleID, now) != nil {
+			cn.finalizeResult.Store(uint32(finalizeResultConflict))
+			return
+		}
+		other.tuples.PushFront(second)
+	} else if first.tupleID != second.tupleID {
+		if bkt.connForTIDRLocked(second.tupleID, now) != nil {
+			cn.finalizeResult.Store(uint32(finalizeResultConflict))
+			return
+		}
+		bkt.tuples.PushFront(second)
+	}
+	bkt.tuples.PushFront(first)
+	cn.finalizeResult.Store(uint32(finalizeResultSuccess))
 }
 
 func (cn *conn) getFinalizeResult() finalizeResult {
@@ -790,6 +757,9 @@ func (cn *conn) getFinalizeResult() finalizeResult {
 // goroutines will block until the finalizing goroutine finishes finalizing.
 func (cn *conn) finalize() bool {
 	cn.finalizeOnce.Do(func() {
+		if cn.getFinalizeResult() != 0 {
+			return
+		}
 		cn.mu.Lock()
 		if cn.sourceManip == manipNotPerformed {
 			cn.sourceManip = manipFrozen
@@ -909,11 +879,6 @@ func (ct *ConnTrack) reapUnused(start int, prevInterval time.Duration) (int, tim
 func (ct *ConnTrack) reapTupleLocked(reapingTuple *tuple, bktID int, bkt *bucket, now tcpip.MonotonicTime) bool {
 	if !reapingTuple.conn.timedOut(now) {
 		return false
-	}
-
-	if reapingTuple.conn.getFinalizeResult() != finalizeResultSuccess {
-		bkt.tuples.Remove(reapingTuple)
-		return true
 	}
 
 	var otherTuple *tuple
