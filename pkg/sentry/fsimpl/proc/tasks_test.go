@@ -951,6 +951,78 @@ func TestSysVMEmptyWrite(t *testing.T) {
 	}
 }
 
+// TestSysVMNumericWrites checks the first value and subsequent writes on the same descriptor.
+func TestSysVMNumericWrites(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		count int64
+		want  string
+	}{
+		{"overcommit_ratio", "010", 3, "8\n"},
+		{"overcommit_ratio", "-1", 2, "-1\n"},
+		{"overcommit_ratio", "-2147483648", 11, "-2147483648\n"},
+		{"overcommit_memory", "0x2", 3, "2\n"},
+		{"max_map_count", " \t0X10\n 9", 8, "16\n"},
+		{"max_map_count", "17", 2, "17\n"},
+	} {
+		t.Run(fmt.Sprintf("%s/%q", tc.name, tc.input), func(t *testing.T) {
+			fd := openVMSysctl(t, s, tc.name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte(tc.input)), vfs.WriteOptions{}); n != tc.count || err != nil {
+				t.Fatalf("Write(%q) = (%d, %v), want (%d, nil)", tc.input, n, err, tc.count)
+			}
+			if n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("0\n")), vfs.WriteOptions{}); n != 2 || err != nil {
+				t.Errorf("second Write = (%d, %v), want (2, nil)", n, err)
+			}
+			if off, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || off != tc.count+2 {
+				t.Errorf("offset after second Write = (%d, %v), want (%d, nil)", off, err, tc.count+2)
+			}
+			if _, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil {
+				t.Fatalf("Seek: %v", err)
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != tc.want {
+				t.Errorf("read after writes = (%q, %v), want (%q, nil)", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestSysVMInvalidWrites checks that malformed or out-of-range values leave the policy unchanged.
+func TestSysVMInvalidWrites(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	for _, tc := range []struct {
+		name   string
+		inputs []string
+	}{
+		{"overcommit_memory", []string{"-1", "0x3"}},
+		{"max_map_count", []string{"-1", "0x80000000"}},
+		{"overcommit_ratio", []string{" \t", "+2", "08", "0x", "0b10", "0o10", "1_0", "2\r\n", "2147483648", "-2147483649", "000000000000000000002"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fd := openVMSysctl(t, s, tc.name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte("1")), 0, vfs.WriteOptions{}); n != 1 || err != nil {
+				t.Fatalf("PWrite(1) = (%d, %v), want (1, nil)", n, err)
+			}
+			for _, input := range tc.inputs {
+				n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte(input)), 0, vfs.WriteOptions{})
+				if n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+					t.Errorf("PWrite(%q) = (%d, %v), want (0, EINVAL)", input, n, err)
+				}
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != "1\n" {
+				t.Errorf("read after invalid writes = (%q, %v), want (1\\n, nil)", got, err)
+			}
+		})
+	}
+}
+
 // TestCPUInfo checks that /proc/cpuinfo is generated from the kernel state and
 // reports the CPU frequency recorded at mount.
 func TestCPUInfo(t *testing.T) {

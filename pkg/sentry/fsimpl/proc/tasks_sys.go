@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"strconv"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -257,7 +258,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"max_map_count":     vmInt(&k.VMPolicy.MaxMapCount, 0, math.MaxInt32),
 			"mmap_min_addr":     fs.newInode(ctx, root, 0444, &mmapMinAddrData{k: k}),
 			"overcommit_memory": vmInt(&k.VMPolicy.OvercommitMemory, 0, 2),
-			"overcommit_ratio":  vmInt(&k.VMPolicy.OvercommitRatio, 0, math.MaxInt32),
+			"overcommit_ratio":  vmInt(&k.VMPolicy.OvercommitRatio, math.MinInt32, math.MaxInt32),
 		}
 	case "user":
 		return map[string]kernfs.Inode{
@@ -887,11 +888,53 @@ type vmInt32File struct {
 var _ vfs.WritableDynamicBytesSource = (*vmInt32File)(nil)
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
-func (f *vmInt32File) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
-	if src.NumBytes() == 0 {
-		return 0, nil
+func (f *vmInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	count := src.NumBytes()
+	if count == 0 || offset != 0 {
+		return count, nil
 	}
-	return f.atomicInt32File.Write(ctx, fd, src, offset)
+
+	buf := make([]byte, min(count, int64(hostarch.PageSize)-1))
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	const whitespace = " \t\n\v\f\r"
+	token := bytes.TrimLeft(buf, whitespace)
+	if i := bytes.IndexAny(token, " \t\n"); i >= 0 {
+		count -= int64(len(bytes.TrimLeft(token[i:], whitespace)))
+		token = token[:i]
+	}
+	val, err := f.parseValue(token)
+	if err != nil {
+		return 0, err
+	}
+	f.val.Store(val)
+	return count, nil
+}
+
+func (f *vmInt32File) parseValue(token []byte) (int32, error) {
+	const maxTokenLen = 20
+	if len(token) > maxTokenLen {
+		return 0, linuxerr.EINVAL
+	}
+	digits, negative := bytes.CutPrefix(token, []byte("-"))
+	base := 10
+	if len(digits) > 1 && digits[0] == '0' {
+		base = 8
+		if digits[1] == 'x' || digits[1] == 'X' {
+			base = 16
+			digits = digits[2:]
+		}
+	}
+	magnitude, err := strconv.ParseUint(string(digits), base, 32)
+	val := int64(magnitude)
+	if negative {
+		val = -val
+	}
+	if err != nil || val < int64(f.min) || val > int64(f.max) {
+		return 0, linuxerr.EINVAL
+	}
+	return int32(val), nil
 }
 
 // fileNrData implements /proc/sys/fs/file-nr.
