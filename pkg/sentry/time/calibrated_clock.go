@@ -221,8 +221,27 @@ func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 	oldest, newest, ok := c.ref.Range()
 	if !ok {
-		// Not ready yet.
+		return c.params, c.ready
+	}
+	if newest.ref < oldest.ref || newest.before < oldest.after {
+		c.resetLocked("Reference clock or counter went backwards.")
 		return Parameters{}, false
+	}
+	if uint64(newest.ref-oldest.ref) < uint64(ApproxUpdateInterval) {
+		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
+		if c.ready {
+			now, ok := c.params.ComputeTime(newest.after)
+			if !ok {
+				c.resetLocked("Unable to project the current calibration.")
+				return Parameters{}, false
+			}
+			c.publish(Parameters{
+				BaseCycles: newest.after,
+				BaseRef:    ReferenceNS(now),
+				Frequency:  c.params.Frequency,
+			}, c.errorNS)
+		}
+		return c.params, c.ready
 	}
 
 	minCount := uint64(newest.before - oldest.after)

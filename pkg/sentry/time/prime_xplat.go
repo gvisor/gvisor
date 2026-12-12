@@ -259,22 +259,6 @@ func keepSingleSample(c *CalibratedClock) {
 	setSingleSample(c, s)
 }
 
-// +checklocks:c.mu
-func calibrateAtInterval(c *CalibratedClock, newest sample, parked bool) bool {
-	if len(c.ref.samples) != 0 {
-		oldest := c.ref.samples[0]
-		if newest.before > oldest.after && newest.ref > oldest.ref &&
-			uint64(newest.ref-oldest.ref) >= uint64(ApproxUpdateInterval.Nanoseconds()) {
-			c.ref.samples = append(c.ref.samples, newest)
-			if _, ok := c.calibrate(parked); ok {
-				return true
-			}
-		}
-	}
-	setSingleSample(c, newest)
-	return false
-}
-
 // primeMonotonicFromSample validates newest against boot. If an entire
 // ApproxUpdateInterval has already elapsed since an earlier stored sample, it
 // delegates to ordinary two-sample calibration so the clock becomes fully
@@ -286,8 +270,12 @@ func calibrateAtInterval(c *CalibratedClock, newest sample, parked bool) bool {
 func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ready || calibrateAtInterval(c, newest, parked) {
+	if c.ready {
 		return c.params, true
+	}
+	c.ref.samples = append(c.ref.samples, newest)
+	if params, ok := c.calibrate(parked); ok {
+		return params, true
 	}
 	if newest.before <= boot.after || newest.ref <= boot.ref {
 		return Parameters{}, false
@@ -307,6 +295,7 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 	if !ok || maxHz < minHz || maxHz-minHz > minHz/maxBootRelSpreadDiv {
 		return Parameters{}, false
 	}
+	setSingleSample(c, newest)
 	c.publish(Parameters{
 		Frequency:  minHz + (maxHz-minHz)/2,
 		BaseRef:    newest.ref,
@@ -327,8 +316,8 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 		return Parameters{}, false
 	}
 	if seedFreq == 0 {
-		calibrateAtInterval(c, newest, parked)
-		return c.params, c.ready
+		c.ref.samples = append(c.ref.samples, newest)
+		return c.calibrate(parked)
 	}
 	setSingleSample(c, newest)
 	c.publish(Parameters{

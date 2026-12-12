@@ -452,6 +452,32 @@ func TestPrimeClockRejectsShortSecondarySamplePair(t *testing.T) {
 	}
 }
 
+func TestDelegatedUpdateRejectsShortCalibration(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, parked := range []bool{false, true} {
+		fake := &fakePrimedRefClocks{}
+		p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+		fake.advance(15*stdtime.Millisecond, freq)
+		seed := p.Update(true)
+		if !seed.MonotonicOk || !seed.RealtimeOk || seed.MonotonicRawOk {
+			t.Fatalf("unexpected boot seed: %+v", seed)
+		}
+		fake.advance(20*stdtime.Microsecond, freq)
+		short := p.Update(parked)
+		if !short.MonotonicOk || !short.RealtimeOk || short.MonotonicRawOk {
+			t.Fatalf("20 us update (parked=%t) changed readiness: %+v", parked, short)
+		}
+		if snap, ok := p.TSCSnapshot(); ok {
+			t.Fatalf("20 us update (parked=%t) produced a snapshot: %+v", parked, snap)
+		}
+		fake.advance(ApproxUpdateInterval-20*stdtime.Microsecond, freq)
+		res := p.Update(false)
+		if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq || !res.MonotonicRawOk || res.MonotonicRaw.Frequency != freq {
+			t.Fatalf("full interval failed to calibrate (parked=%t): %+v, %+v", parked, res, snap)
+		}
+	}
+}
+
 func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 	const trueFreq = 3_000_000_000
 	tests := []struct {
@@ -511,8 +537,13 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 			if oldT != newT {
 				t.Fatalf("monotonic time changed at save-resume handoff (backward jump): before=%d after=%d", oldT, newT)
 			}
-			if _, ok := p.TSCSnapshot(); !ok {
-				t.Fatalf("expected TSCSnapshot to be available after save-resume Update")
+			if snap, ok := p.TSCSnapshot(); ok || res2.MonotonicRawOk {
+				t.Fatalf("short resume calibrated raw or the snapshot: %+v, %+v", res2, snap)
+			}
+			fake.advance(ApproxUpdateInterval-tc.resumeAfter, trueFreq)
+			res3 := p.Update(false)
+			if _, ok := p.TSCSnapshot(); !ok || !res3.MonotonicRawOk {
+				t.Fatalf("first full interval failed to calibrate: %+v", res3)
 			}
 		})
 	}

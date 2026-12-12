@@ -990,9 +990,12 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 		t.Errorf("VDSO parameters after Resume() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
 	}
 
+	clocks := sentrytime.NewCalibratedClocks(false)
+	clocks.Update(false)
+	time.Sleep(sentrytime.ApproxUpdateInterval)
 	var restoredFile *os.File
 	synctest.Test(t, func(t *testing.T) {
-		restoredFile = checkRestoredTimekeeper(t, tk)
+		restoredFile = checkRestoredTimekeeper(t, tk, clocks)
 	})
 	if restoredFile == nil {
 		t.Fatal("restore did not allocate a vDSO page")
@@ -1002,10 +1005,8 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 	}
 }
 
-func checkRestoredTimekeeper(t *testing.T, tk *Timekeeper) *os.File {
+func checkRestoredTimekeeper(t *testing.T, tk *Timekeeper, clocks *sentrytime.CalibratedClocks) *os.File {
 	t.Helper()
-	clocks := sentrytime.NewCalibratedClocks(false)
-	clocks.Update(false)
 	restored := &restoreClockSamples{CalibratedClocks: clocks}
 	tk2, params2 := stateTestClocklessTimekeeper(t)
 	tk2.restored = make(chan struct{})
