@@ -85,6 +85,27 @@ func vxlanData(extra map[uint16]nlmsg.BytesView) map[uint16]nlmsg.BytesView {
 	return data
 }
 
+func TestVxlanUDPChecksumAttribute(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[uint16]nlmsg.BytesView
+		want  bool
+	}{
+		{"absent", nil, true},
+		{"noudpcsum", map[uint16]nlmsg.BytesView{iflaVxlanUDPCsum: {0}}, false},
+		{"udpcsum", map[uint16]nlmsg.BytesView{iflaVxlanUDPCsum: {1}}, true},
+	} {
+		cfg, err := parseVxlanConfig(nil, 1, vxlanData(tc.extra))
+		if err != nil {
+			t.Errorf("%s: parseVxlanConfig: %v", tc.name, err)
+			continue
+		}
+		if cfg.UDPCsum != tc.want {
+			t.Errorf("%s: UDPCsum = %t, want %t", tc.name, cfg.UDPCsum, tc.want)
+		}
+	}
+}
+
 // TestVxlanLimitAttribute reads IFLA_VXLAN_LIMIT. Linux stores it in
 // vxlan->cfg.addrmax, and the value 0 means no limit.
 func TestVxlanLimitAttribute(t *testing.T) {
