@@ -135,7 +135,7 @@ TEST_F(KmsgTest, RejectsInvalidSeeksAndSmallReadBuffer) {
 TEST_F(KmsgTest, PositionedIOUsesTheOpenCursorRegardlessOfOffset) {
   ASSERT_THAT(lseek(writer_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
-  constexpr char marker[] = "gvisor-kmsg-positioned";
+  constexpr char marker[] = "gvisor-kmsg-positioned\n";
   ASSERT_THAT(pwrite(writer_.get(), marker, sizeof(marker) - 1, 37),
               SyscallSucceedsWithValue(sizeof(marker) - 1));
   char buf[8192];
@@ -207,6 +207,7 @@ TEST_F(KmsgTest, PositionedVectorOverflowPreservesDeviceLogAndCursor) {
 
   ASSERT_THAT(pwritev(writer_.get(), src, 1, kMaxOffset - 1),
               SyscallSucceedsWithValue(1));
+  ASSERT_THAT(write(writer_.get(), "w\n", 2), SyscallSucceedsWithValue(2));
   struct iovec dst = {buf, sizeof(buf)};
   EXPECT_THAT(preadv(reader_.get(), &dst, 1, kMaxOffset),
               SyscallFailsWithErrno(EINVAL));
@@ -217,8 +218,8 @@ TEST_F(KmsgTest, PositionedVectorOverflowPreservesDeviceLogAndCursor) {
 
 TEST_F(KmsgTest, DeviceVectorFlagsProtectRecordsAndCursors) {
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
-  char marker[] = "vector";
-  struct iovec src[] = {{marker, 3}, {marker + 3, 3}};
+  char marker[] = "vector\n";
+  struct iovec src[] = {{marker, 3}, {marker + 3, 4}};
   struct iovec empty = {};
   EXPECT_THAT(syscall(SYS_pwritev2, writer_.get(), &empty, 1, kMaxOffset, 0,
                       RWF_NOWAIT),
@@ -233,7 +234,7 @@ TEST_F(KmsgTest, DeviceVectorFlagsProtectRecordsAndCursors) {
               SyscallFailsWithErrno(EAGAIN));
 
   ASSERT_THAT(syscall(SYS_pwritev2, writer_.get(), src, 2, 37, 0, RWF_DSYNC),
-              SyscallSucceedsWithValue(6));
+              SyscallSucceedsWithValue(7));
   struct iovec dst = {buf, sizeof(buf)};
   EXPECT_THAT(syscall(SYS_preadv2, reader_.get(), &dst, 1, 37, 0, RWF_DSYNC),
               SyscallFailsWithErrno(EOPNOTSUPP));
@@ -277,7 +278,7 @@ TEST_F(KmsgTest, IteratorFlagsRespectLogHandlerCapabilities) {
 TEST_F(KmsgTest, EscapedRecordFitsTheLinuxReadBuffer) {
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   const std::string payload =
-      "gvisor-kmsg-escape-limit:" + std::string(990, '\\');
+      "gvisor-kmsg-escape-limit:" + std::string(990, '\\') + "\n";
   ASSERT_THAT(write(writer_.get(), payload.data(), payload.size()),
               SyscallSucceedsWithValue(payload.size()));
   char buf[4096];
@@ -325,7 +326,7 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
               SyscallSucceeds());
   EXPECT_THAT(epoll_wait(epoll.get(), &event, 1, 0),
               SyscallSucceedsWithValue(0));
-  constexpr char marker[] = "<2>gvisor-proc-kmsg";
+  constexpr char marker[] = "<2>gvisor-proc-kmsg\n";
   ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
               SyscallSucceedsWithValue(sizeof(marker) - 1));
   ASSERT_THAT(epoll_wait(epoll.get(), &event, 1, 1000),
@@ -372,7 +373,7 @@ TEST_F(KmsgTest, ProcKmsgReadvStopsAtNullSegment) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)));
   const FileDescriptor stream =
       ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_RDONLY | O_NONBLOCK));
-  constexpr char marker[] = "gvisor-proc-kmsg-vector";
+  constexpr char marker[] = "gvisor-proc-kmsg-vector\n";
   ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
               SyscallSucceedsWithValue(sizeof(marker) - 1));
   const long unread = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
@@ -384,7 +385,7 @@ TEST_F(KmsgTest, ProcKmsgReadvStopsAtNullSegment) {
               SyscallSucceedsWithValue(unread - 1));
   ASSERT_THAT(syscall(SYS_syslog, kRead, data.data() + 1, unread - 1),
               SyscallSucceedsWithValue(unread - 1));
-  EXPECT_THAT(data, ::testing::EndsWith(std::string(marker) + "\n"));
+  EXPECT_THAT(data, ::testing::EndsWith(marker));
 }
 
 TEST_F(KmsgTest, BlockingReadvResumesAtTheSameSegment) {
@@ -397,7 +398,7 @@ TEST_F(KmsgTest, BlockingReadvResumesAtTheSameSegment) {
     if (positioned) {
       ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END),
                   SyscallSucceedsWithValue(0));
-      ASSERT_THAT(write(writer_.get(), "first", 5), SyscallSucceedsWithValue(5));
+      ASSERT_THAT(write(writer_.get(), "first\n", 6), SyscallSucceedsWithValue(6));
       first = ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(reader_.get(), "first"));
     }
 
@@ -440,7 +441,7 @@ TEST_F(KmsgTest, BlockingReadvResumesAtTheSameSegment) {
       sched_yield();
     }
     EXPECT_TRUE(blocked);
-    EXPECT_THAT(write(writer_.get(), "next", 4), SyscallSucceedsWithValue(4));
+    EXPECT_THAT(write(writer_.get(), "next\n", 5), SyscallSucceedsWithValue(5));
     int status;
     ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
                 SyscallSucceedsWithValue(child));
@@ -457,8 +458,8 @@ TEST_F(KmsgTest, DeviceReadvConsumesOneRecordPerSegment) {
       ASSERT_NO_ERRNO_AND_VALUE(Open(kDevice, O_RDONLY | O_NONBLOCK));
   ASSERT_THAT(lseek(other.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
-  ASSERT_THAT(write(writer_.get(), "first", 5), SyscallSucceedsWithValue(5));
-  ASSERT_THAT(write(writer_.get(), "second", 6), SyscallSucceedsWithValue(6));
+  ASSERT_THAT(write(writer_.get(), "first\n", 6), SyscallSucceedsWithValue(6));
+  ASSERT_THAT(write(writer_.get(), "second\n", 7), SyscallSucceedsWithValue(7));
   const std::string first =
       ASSERT_NO_ERRNO_AND_VALUE(ReadMarker(other.get(), "first"));
   char buf[4096];
@@ -499,7 +500,7 @@ TEST_F(KmsgTest, SyslogSnapshotContainsDeviceWrites) {
   const long size = syscall(SYS_syslog, kSizeBuffer, nullptr, 0);
   ASSERT_THAT(size, SyscallSucceeds());
   const std::string marker = "gvisor-kmsg-snapshot-" + std::to_string(getpid());
-  const std::string payload = "<2>" + marker + "\n" + marker + "-second";
+  const std::string payload = "<2>" + marker + "\n" + marker + "-second\n";
   ASSERT_THAT(write(writer_.get(), payload.data(), payload.size()),
               SyscallSucceedsWithValue(payload.size()));
   char buf[8192];
@@ -512,7 +513,7 @@ TEST_F(KmsgTest, SyslogSnapshotContainsDeviceWrites) {
 
 TEST_F(KmsgTest, ReadClearDoesNotConsumeAnOpenDeviceCursor) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)));
-  constexpr char marker[] = "gvisor-kmsg-retained-after-clear";
+  constexpr char marker[] = "gvisor-kmsg-retained-after-clear\n";
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
               SyscallSucceedsWithValue(sizeof(marker) - 1));
@@ -545,9 +546,9 @@ TEST_P(SyslogCopyFaultTest, StopsAtTheFaultingRecord) {
   }
   ASSERT_THAT(syscall(SYS_syslog, kClear, nullptr, 0), SyscallSucceeds());
 
-  constexpr char first[] = "gvisor-syslog-first-record";
-  constexpr char fault[] = "gvisor-syslog-faulting-record";
-  constexpr char later[] = "gvisor-syslog-later-record";
+  constexpr char first[] = "gvisor-syslog-first-record\n";
+  constexpr char fault[] = "gvisor-syslog-faulting-record\n";
+  constexpr char later[] = "gvisor-syslog-later-record\n";
   ASSERT_THAT(write(writer_.get(), first, sizeof(first) - 1),
               SyscallSucceedsWithValue(sizeof(first) - 1));
   const long first_size = syscall(SYS_syslog, kReadAll, buf, sizeof(buf));
@@ -607,22 +608,74 @@ TEST_F(KmsgTest, OffDeniesNewOpensAndSuppressesExistingWrites) {
   EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EAGAIN));
 }
 
-TEST_F(KmsgTest, OverrunReportsEpipeOnceAndContinuesAtOldestRecord) {
-  ASSERT_NO_ERRNO(SetContents(kDevkmsgMode, "on\n"));
-  const long size = syscall(SYS_syslog, kSizeBuffer, nullptr, 0);
-  ASSERT_THAT(size, SyscallSucceeds());
-  ASSERT_GT(size, 0);
-  const size_t capacity = static_cast<size_t>(size);
+TEST_F(KmsgTest, OnlyFinalizedRecordsReachReadersAndSeekEnd) {
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
-  const std::string payload(1000, 'z');
-  for (size_t i = 0; i < capacity / payload.size() + 1; ++i) {
+  const FileDescriptor epoll(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_THAT(epoll.get(), SyscallSucceeds());
+  struct epoll_event event = {};
+  event.events = EPOLLIN;
+  ASSERT_THAT(epoll_ctl(epoll.get(), EPOLL_CTL_ADD, reader_.get(), &event),
+              SyscallSucceeds());
+
+  ASSERT_THAT(write(writer_.get(), "x", 1), SyscallSucceedsWithValue(1));
+  MaybeSave();
+  char buf[4096];
+  EXPECT_THAT(epoll_wait(epoll.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+
+  const std::string text(1023, 'z');
+  const std::string payload = text + "\n";
+  ASSERT_THAT(write(writer_.get(), payload.data(), payload.size()),
+              SyscallSucceedsWithValue(payload.size()));
+  ASSERT_THAT(epoll_wait(epoll.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(1));
+  const ssize_t first = read(reader_.get(), buf, sizeof(buf));
+  ASSERT_GT(first, 0);
+  EXPECT_THAT(std::string(buf, first), ::testing::EndsWith(";x\n"));
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+
+  ASSERT_THAT(write(writer_.get(), "end\n", 4), SyscallSucceedsWithValue(4));
+  const ssize_t second = read(reader_.get(), buf, sizeof(buf));
+  ASSERT_GT(second, 0);
+  EXPECT_THAT(std::string(buf, second), ::testing::EndsWith(";" + text + "\n"));
+  const ssize_t last = read(reader_.get(), buf, sizeof(buf));
+  ASSERT_GT(last, 0);
+  EXPECT_THAT(std::string(buf, last), ::testing::EndsWith(";end\n"));
+}
+
+TEST_F(KmsgTest, OverrunReportsEpipeOnceAndContinuesAtOldestRecord) {
+  const std::string original =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents(kDevkmsgMode));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kDevkmsgMode, original)); });
+  ASSERT_NO_ERRNO(SetContents(kDevkmsgMode, "on\n"));
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  const FileDescriptor epoll(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_THAT(epoll.get(), SyscallSucceeds());
+  struct epoll_event event = {};
+  event.events = EPOLLIN | EPOLLPRI;
+  ASSERT_THAT(epoll_ctl(epoll.get(), EPOLL_CTL_ADD, reader_.get(), &event),
+              SyscallSucceeds());
+  const std::string payload = std::string(31, 'z') + "\n";
+  for (int i = 0; i < 3000; ++i) {
     ASSERT_THAT(write(writer_.get(), payload.data(), payload.size()),
                 SyscallSucceedsWithValue(payload.size()));
   }
   MaybeSave();
+  ASSERT_THAT(epoll_wait(epoll.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events & (EPOLLIN | EPOLLERR | EPOLLPRI),
+            EPOLLIN | EPOLLERR | EPOLLPRI);
   char buf[8192];
   EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
               SyscallFailsWithErrno(EPIPE));
+  ASSERT_THAT(epoll_wait(epoll.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events & (EPOLLIN | EPOLLERR | EPOLLPRI), EPOLLIN);
   const ssize_t n = read(reader_.get(), buf, sizeof(buf));
   ASSERT_THAT(n, SyscallSucceeds());
   ASSERT_GT(n, 0);
@@ -636,7 +689,7 @@ TEST_F(KmsgTest, PrintkSetsDefaultMessagePriority) {
       ASSERT_NO_ERRNO_AND_VALUE(Open(kPrintk, O_WRONLY));
   EXPECT_THAT(write(fd.get(), "7 invalid\n", 10),
               SyscallFailsWithErrno(EINVAL));
-  const std::string marker = "gvisor-kmsg-default-priority";
+  const std::string marker = "gvisor-kmsg-default-priority\n";
   ASSERT_THAT(write(writer_.get(), marker.data(), marker.size()),
               SyscallSucceedsWithValue(marker.size()));
   const std::string record =

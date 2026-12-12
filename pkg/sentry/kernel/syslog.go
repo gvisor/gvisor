@@ -67,9 +67,14 @@ type KernelLog struct {
 	// +checklocks:mu
 	usedBytes int
 	// +checklocks:mu
+	dataHead int
+	// +checklocks:mu
 	firstSeq uint64
+	// nextSeq excludes the unfinalized tail, if any; reserveSeq includes it.
 	// +checklocks:mu
 	nextSeq uint64
+	// +checklocks:mu
+	reserveSeq uint64
 	// +checklocks:mu
 	clearSeq uint64
 	// +checklocks:mu
@@ -90,10 +95,12 @@ type KernelLog struct {
 //
 // +stateify savable
 type KernelLogRecord struct {
-	Seq      uint64
-	usec     int64
-	priority uint16
-	text     string
+	Seq          uint64
+	usec         int64
+	priority     uint16
+	blockBytes   uint16
+	unterminated bool
+	text         string
 }
 
 // Printk appends Sentry-generated text with the given severity. Each line is
@@ -146,24 +153,38 @@ func (l *KernelLog) uptime() time.Duration {
 
 // +checklocks:l.mu
 func (l *KernelLog) appendLocked(rec KernelLogRecord) {
-	// Account for both short-message bursts and total payload size.
-	for l.usedBytes+len(rec.text) > KernelLogBufLen || l.nextSeq-l.firstSeq == maxKernelLogRecords {
+	const idBytes = 8
+	textBytes := len(rec.text) + 1
+	if !rec.unterminated {
+		textBytes++
+	}
+	blockBytes := (min(textBytes, KernelLogRecordMax) + idBytes + idBytes - 1) &^ (idBytes - 1)
+	if remaining := KernelLogBufLen - l.dataHead; blockBytes >= remaining {
+		blockBytes += remaining
+	}
+	for l.usedBytes+blockBytes > KernelLogBufLen || l.reserveSeq-l.firstSeq == maxKernelLogRecords {
 		i := l.firstSeq % uint64(len(l.records))
-		l.usedBytes -= len(l.records[i].text)
+		l.usedBytes -= int(l.records[i].blockBytes)
 		l.records[i] = KernelLogRecord{}
 		l.firstSeq++
 	}
-	if l.nextSeq-l.firstSeq == uint64(len(l.records)) {
+	if l.reserveSeq-l.firstSeq == uint64(len(l.records)) {
 		records := make([]KernelLogRecord, max(16, 2*len(l.records)))
-		for seq := l.firstSeq; seq < l.nextSeq; seq++ {
+		for seq := l.firstSeq; seq < l.reserveSeq; seq++ {
 			records[seq%uint64(len(records))] = l.recordLocked(seq)
 		}
 		l.records = records
 	}
-	rec.Seq = l.nextSeq
-	l.records[l.nextSeq%uint64(len(l.records))] = rec
-	l.nextSeq++
-	l.usedBytes += len(rec.text)
+	rec.Seq = l.reserveSeq
+	rec.blockBytes = uint16(blockBytes)
+	l.records[rec.Seq%uint64(len(l.records))] = rec
+	l.usedBytes += blockBytes
+	l.dataHead = (l.dataHead + blockBytes) % KernelLogBufLen
+	l.reserveSeq++
+	l.nextSeq = rec.Seq
+	if !rec.unterminated {
+		l.nextSeq++
+	}
 }
 
 // +checklocks:l.mu
@@ -178,7 +199,7 @@ func (l *KernelLog) FirstSeq() uint64 {
 	return l.firstSeq
 }
 
-// NextSeq returns the sequence number of the next append.
+// NextSeq returns the sequence immediately after the last finalized record.
 func (l *KernelLog) NextSeq() uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -192,7 +213,7 @@ func (l *KernelLog) ClearSeq() uint64 {
 	return l.clearSeq
 }
 
-// Lookup returns the first retained record at or after seq.
+// Lookup returns the first retained, finalized record at or after seq.
 func (l *KernelLog) Lookup(seq uint64) (KernelLogRecord, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
