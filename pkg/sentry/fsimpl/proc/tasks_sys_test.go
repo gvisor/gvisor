@@ -27,6 +27,8 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -140,6 +142,41 @@ func TestRejectedTCPSACKWrite(t *testing.T) {
 	}
 	if got, want := buf.String(), "0\n"; got != want {
 		t.Errorf("Generate() = %q, want %q", got, want)
+	}
+}
+
+func TestPingGroupRangeReorderedGIDs(t *testing.T) {
+	root := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	ns, err := root.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := auth.ContextWithCredentials(context.Background(), root)
+	if err := ns.SetGIDMap(ctx, []auth.IDMapEntry{
+		{FirstID: 0, FirstParentID: 2000, Length: 1},
+		{FirstID: 1, FirstParentID: 1000, Length: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx = auth.ContextWithCredentials(ctx, root.ForkIntoUserNamespace(ns))
+	d := pingGroupRangeData{stack: netstack.NewStack(nil, 1)}
+	for _, tc := range []struct {
+		input     string
+		wantErr   error
+		low, high auth.KGID
+	}{
+		{"1 1", nil, 1000, 1000},
+		{"2 0", linuxerr.EINVAL, 1000, 1000},
+		{"1 0", nil, 1, 0},
+		{"0 0", nil, 2000, 2000},
+		{"0 1", nil, 1, 0},
+	} {
+		if _, err := d.Write(ctx, nil, usermem.BytesIOSequence([]byte(tc.input)), 0); err != tc.wantErr {
+			t.Fatalf("Write(%q): got %v, want %v", tc.input, err, tc.wantErr)
+		}
+		if low, high := d.stack.PingGroupRange(); low != tc.low || high != tc.high {
+			t.Errorf("after Write(%q): got [%d, %d], want [%d, %d]", tc.input, low, high, tc.low, tc.high)
+		}
 	}
 }
 

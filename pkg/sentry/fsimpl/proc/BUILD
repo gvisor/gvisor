@@ -155,6 +155,7 @@ go_test(
         "//pkg/sentry/inet",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/socket/netstack",
         "//pkg/sentry/vfs",
         "//pkg/tcpip",
         "//pkg/tcpip/network/ipv4",

@@ -80,12 +80,8 @@ func (s *Stack) PingGroupRange() (auth.KGID, auth.KGID) {
 	return auth.KGID(r >> 32), auth.KGID(r)
 }
 
-// SetPingGroupRange publishes both bounds atomically. An inverted range denies
-// every group, which Linux represents as 1 0.
+// SetPingGroupRange publishes both validated group bounds atomically.
 func (s *Stack) SetPingGroupRange(low, high auth.KGID) {
-	if low > high {
-		low, high = 1, 0
-	}
 	s.pingGroupRange.Store(uint64(low)<<32 | uint64(high))
 }
 
