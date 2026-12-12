@@ -66,3 +66,19 @@ func TestNVIDIAFlagsSkipsPrivilegedCaps(t *testing.T) {
 		})
 	}
 }
+
+func TestMIGMonitorDriverCap(t *testing.T) {
+	got, hasAll, err := DriverCapsFromString("compute,mig-monitor")
+	if want := CapCompute | CapMIGMonitor; err != nil || hasAll || got != want {
+		t.Errorf("DriverCapsFromString(compute,mig-monitor) = %v, %t, %v, want %v", got, hasAll, err, want)
+	}
+	if AllContainerDriverCaps&CapMIGMonitor != 0 {
+		t.Errorf("\"all\" includes %v", CapMIGMonitor)
+	}
+	if SupportedDriverCaps&CapMIGMonitor == 0 {
+		t.Errorf("%v is not supported", CapMIGMonitor)
+	}
+	if got := CapMIGMonitor.NVIDIAFlags(); len(got) != 0 {
+		t.Errorf("NVIDIAFlags() = %v, want none", got)
+	}
+}

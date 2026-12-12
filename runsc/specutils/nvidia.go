@@ -15,7 +15,9 @@
 package specutils
 
 import (
+	"bytes"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -36,6 +38,9 @@ const (
 	// NVIDIA_DRIVER_CAPABILITIES environment variable allows to fine-tune which
 	// NVIDIA driver components are mounted and accessible within a container.
 	nvidiaDriverCapsEnv = "NVIDIA_DRIVER_CAPABILITIES"
+	// NVIDIA_MIG_MONITOR_DEVICES environment variable asks the NVIDIA runtime
+	// hook for the mig/monitor capability of the driver.
+	nvidiaMIGMonitorDevsEnv = "NVIDIA_MIG_MONITOR_DEVICES"
 	// CUDA_VERSION environment variable indicates the version of the CUDA
 	// toolkit installed on in the container image.
 	cudaVersionEnv = "CUDA_VERSION"
@@ -45,6 +50,18 @@ const (
 	// AnnotationNVProxy enables nvproxy.
 	AnnotationNVProxy = "dev.gvisor.internal.nvproxy"
 )
+
+// nvidiaMIGIndexRegex matches a MIG device that NVIDIA_VISIBLE_DEVICES names
+// by index, as <GPU index>:<MIG index>.
+var nvidiaMIGIndexRegex = regexp.MustCompile(`^[[:digit:]]+:[[:digit:]]+$`)
+
+// isNvidiaMIGDevice returns true if NVIDIA_VISIBLE_DEVICES names a MIG
+// device with device.
+func isNvidiaMIGDevice(device string) bool {
+	return strings.HasPrefix(device, "MIG-") || nvidiaMIGIndexRegex.MatchString(device)
+}
+
+var nvidiaMIGDeviceRegex = regexp.MustCompile(`^MIG-(?:[[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}|GPU-[[:xdigit:]]{8}(?:-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}/[[:digit:]]+/[[:digit:]]+)$`)
 
 // NVProxyEnabled returns true if nvproxy should be enabled.
 func NVProxyEnabled(spec *specs.Spec, conf *config.Config) bool {
@@ -85,6 +102,145 @@ func GPUFunctionalityRequestedViaHook(spec *specs.Spec, conf *config.Config) boo
 	// A value of "none" means "no GPU device, but still access to driver
 	// functionality", so it is not a value we check for here.
 	return nvd != "" && nvd != "void"
+}
+
+var nvcapDeviceRegex = regexp.MustCompile(`^/dev/nvidia-caps/nvidia-cap([[:digit:]]+)$`)
+
+// NVCapDeviceMinor returns the device minor number in the path of an nvcap
+// device.
+func NVCapDeviceMinor(devicePath string) (uint32, bool) {
+	match := nvcapDeviceRegex.FindStringSubmatch(devicePath)
+	if match == nil {
+		return 0, false
+	}
+	minor, err := strconv.ParseUint(match[1], 10, 32)
+	if err != nil || strconv.FormatUint(minor, 10) != match[1] {
+		return 0, false
+	}
+	return uint32(minor), true
+}
+
+// nvidiaHostSettings is nvconf.GetHostSettings, which tests replace.
+var nvidiaHostSettings = nvconf.GetHostSettings
+
+// NVCapDeviceMinorsAllowed returns the minor numbers of the nvcap devices
+// that the host may expose to the sandbox of the container: those of the
+// nvcaps that a container of the sandbox may have. The device of any other
+// nvcap in the spec stays out of reach of the sandbox.
+func NVCapDeviceMinorsAllowed(spec *specs.Spec, conf *config.Config) map[uint32]struct{} {
+	if !NVProxyEnabled(spec, conf) || !NVCapDevicesRequested(spec) {
+		return nil
+	}
+	driverCaps, err := NVProxyDriverCapsAllowed(conf)
+	if err != nil {
+		driverCaps = 0
+	}
+	settings, err := nvidiaHostSettings(nvconf.HostSettingsOptions{
+		DriverCaps: driverCaps,
+		// The NVIDIA runtime hook mounts the devices of its MIG devices.
+		WantMIGNVCaps: !NvidiaMIGDevicesRequestedViaHook(spec, conf),
+	})
+	if err != nil {
+		log.Warningf("Exposing no nvcap device: %v", err)
+		return nil
+	}
+	minors := make(map[uint32]struct{})
+	for _, c := range settings.NVCaps {
+		minors[c.Minor] = struct{}{}
+	}
+	return minors
+}
+
+// NVCapDeviceAllowed returns true if path is the path of an nvcap device
+// whose minor number is in minors.
+func NVCapDeviceAllowed(path string, minors map[uint32]struct{}) bool {
+	minor, ok := NVCapDeviceMinor(path)
+	if !ok {
+		return false
+	}
+	_, ok = minors[minor]
+	return ok
+}
+
+// NVCapDevicesRequested returns true if the spec lists an nvcap device.
+func NVCapDevicesRequested(spec *specs.Spec) bool {
+	if spec.Linux == nil {
+		return false
+	}
+	for _, device := range spec.Linux.Devices {
+		if _, ok := NVCapDeviceMinor(device.Path); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// AllDevicesAllowed returns true if the device cgroup rules of the spec allow
+// every device, as those of a privileged container do. The spec of such a
+// container lists every device of the host. A later rule overrides an earlier
+// one, so no rule that denies a device may follow the rule that allows all.
+func AllDevicesAllowed(spec *specs.Spec) bool {
+	if spec.Linux == nil || spec.Linux.Resources == nil {
+		return false
+	}
+	// A major or minor number that is not set, or is -1, means all of them.
+	all := func(n *int64) bool { return n == nil || *n == -1 }
+	allAccess := func(access string) bool {
+		return strings.Contains(access, "r") && strings.Contains(access, "w") && strings.Contains(access, "m")
+	}
+	allowed := false
+	for _, rule := range spec.Linux.Resources.Devices {
+		if !rule.Allow {
+			allowed = false
+		} else if (rule.Type == "" || rule.Type == "a") && all(rule.Major) && all(rule.Minor) && allAccess(rule.Access) {
+			allowed = true
+		}
+	}
+	return allowed
+}
+
+// NvidiaAllDevicesRequestedViaHook returns true if the legacy NVIDIA runtime
+// hook selects every device of the host, which includes its MIG devices,
+// because NVIDIA_VISIBLE_DEVICES is "all".
+func NvidiaAllDevicesRequestedViaHook(spec *specs.Spec, conf *config.Config) bool {
+	if spec.Process == nil || findNvidiaHook(spec, conf) != nvidiaHookLegacy {
+		return false
+	}
+	return nvidiaVisibleDevsEnvVar(spec.Process.Env, nvidiaHookLegacy) == "all"
+}
+
+// NvidiaMIGDevicesRequestedViaHook returns true if the legacy NVIDIA runtime
+// hook selects a MIG device that NVIDIA_VISIBLE_DEVICES names.
+func NvidiaMIGDevicesRequestedViaHook(spec *specs.Spec, conf *config.Config) bool {
+	if spec.Process == nil || !GPUFunctionalityRequestedViaHook(spec, conf) || findNvidiaHook(spec, conf) != nvidiaHookLegacy {
+		return false
+	}
+	for _, device := range strings.Split(nvidiaVisibleDevsEnvVar(spec.Process.Env, nvidiaHookLegacy), ",") {
+		if isNvidiaMIGDevice(device) {
+			return true
+		}
+	}
+	return false
+}
+
+// NvidiaHookMIGDeviceList returns what `nvidia-container-cli list` prints for
+// the devices that the NVIDIA runtime hook selects through
+// NVIDIA_VISIBLE_DEVICES.
+//
+// Precondition: NvidiaMIGDevicesRequestedViaHook(spec, conf).
+func NvidiaHookMIGDeviceList(spec *specs.Spec, conf *config.Config) ([]byte, error) {
+	devices, err := ParseNvidiaVisibleDevices(spec, conf)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command("nvidia-container-cli", "list", "--device="+devices)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	list, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("nvidia-container-cli list --device=%s: %w\nstderr: %s", devices, err, stderr.String())
+	}
+	return list, nil
 }
 
 type nvidiaHookKind uint8
@@ -146,7 +302,8 @@ func nvidiaVisibleDevsEnvVar(envs []string, kind nvidiaHookKind) string {
 //
 // Precondition: GPUFunctionalityRequestedViaHook(spec, conf).
 func ParseNvidiaVisibleDevices(spec *specs.Spec, conf *config.Config) (string, error) {
-	nvd := nvidiaVisibleDevsEnvVar(spec.Process.Env, findNvidiaHook(spec, conf))
+	hook := findNvidiaHook(spec, conf)
+	nvd := nvidiaVisibleDevsEnvVar(spec.Process.Env, hook)
 	if nvd == "none" {
 		return "", nil
 	}
@@ -158,9 +315,21 @@ func ParseNvidiaVisibleDevices(spec *specs.Spec, conf *config.Config) (string, e
 		// Validate gpuDev. We only support the following formats for now:
 		// * GPU indices (e.g. 0,1,2)
 		// * GPU UUIDs (e.g. GPU-fef8089b)
-		//
-		// We do not support MIG devices yet.
+		// * MIG UUIDs (e.g. MIG-<UUID>)
+		// * Legacy MIG identifiers (e.g. MIG-GPU-<UUID>/<GI>/<CI>)
+		// * MIG indices (e.g. 0:1)
 		if strings.HasPrefix(gpuDev, "GPU-") {
+			continue
+		}
+		if isNvidiaMIGDevice(gpuDev) {
+			// With CDI, the spec lists the nvcap devices of a MIG device,
+			// and the variable does not choose MIG devices.
+			if hook != nvidiaHookLegacy {
+				return "", fmt.Errorf("MIG device %q in NVIDIA_VISIBLE_DEVICES %q needs the legacy NVIDIA runtime hook", gpuDev, nvd)
+			}
+			if !nvidiaMIGDeviceRegex.MatchString(gpuDev) && !nvidiaMIGIndexRegex.MatchString(gpuDev) {
+				return "", fmt.Errorf("invalid MIG device %q in NVIDIA_VISIBLE_DEVICES %q", gpuDev, nvd)
+			}
 			continue
 		}
 		_, err := strconv.ParseUint(gpuDev, 10, 32)
@@ -193,6 +362,34 @@ func NVProxyDriverCapsAllowed(conf *config.Config) (nvconf.DriverCaps, error) {
 		allowedDriverCaps |= nvconf.CapRDMA
 	}
 	return allowedDriverCaps, nil
+}
+
+// NvidiaMIGMonitorRequestedViaHook returns true if the container asks the
+// NVIDIA runtime hook for the mig/monitor nvcap through
+// NVIDIA_MIG_MONITOR_DEVICES. Only a container whose spec allows every device
+// can ask for it. The mig-monitor driver capability must be allowed.
+func NvidiaMIGMonitorRequestedViaHook(spec *specs.Spec, conf *config.Config) (bool, error) {
+	if spec.Process == nil || !GPUFunctionalityRequestedViaHook(spec, conf) {
+		return false, nil
+	}
+	devices, _ := EnvVar(spec.Process.Env, nvidiaMIGMonitorDevsEnv)
+	if devices == "" {
+		return false, nil
+	}
+	if devices != "all" {
+		return false, fmt.Errorf("unsupported %s %q, want \"all\"", nvidiaMIGMonitorDevsEnv, devices)
+	}
+	if !AllDevicesAllowed(spec) {
+		return false, fmt.Errorf("%s is set in a container whose spec does not allow every device", nvidiaMIGMonitorDevsEnv)
+	}
+	allowedDriverCaps, err := NVProxyDriverCapsAllowed(conf)
+	if err != nil {
+		return false, err
+	}
+	if allowedDriverCaps&nvconf.CapMIGMonitor == 0 {
+		return false, fmt.Errorf("%s is set, but mig-monitor is not in --nvproxy-allowed-driver-capabilities", nvidiaMIGMonitorDevsEnv)
+	}
+	return true, nil
 }
 
 // NVProxyDriverCapsFromEnv returns the driver capabilities requested by the

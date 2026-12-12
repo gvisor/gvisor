@@ -79,13 +79,17 @@ func executeHook(h specs.Hook, s specs.State) error {
 		return nil
 	}
 
-	// Don't invoke nvidia-cdi-hook's disable-device-node-modification
-	// CreateContainer hook. This hook effectively overrides the
-	// /proc/driver/nvidia/params setting of `ModifyDeviceFiles: 1` to `0`.
-	// gVisor also exposes /proc/driver/nvidia/params to the application and
-	// applies the same override in nvproxy.Register().
-	if strings.HasSuffix(h.Path, "/nvidia-cdi-hook") && slices.Contains(h.Args, "disable-device-node-modification") {
-		log.Infof("Skipping nvidia-cdi-hook's disable-device-node-modification command")
+	// Don't invoke NVIDIA's disable-device-node-modification CreateContainer
+	// hook. Depending on its version, the toolkit executes it through
+	// nvidia-cdi-hook or as `nvidia-ctk hook disable-device-node-modification`.
+	// This hook effectively overrides the /proc/driver/nvidia/params setting
+	// of `ModifyDeviceFiles: 1` to `0`. gVisor also exposes
+	// /proc/driver/nvidia/params to the application and applies the same
+	// override in nvproxy.Register().
+	cdiHook := strings.HasSuffix(h.Path, "/nvidia-cdi-hook") && slices.Contains(h.Args, "disable-device-node-modification")
+	ctkHook := strings.HasSuffix(h.Path, "/nvidia-ctk") && len(h.Args) >= 3 && h.Args[1] == "hook" && h.Args[2] == "disable-device-node-modification"
+	if cdiHook || ctkHook {
+		log.Infof("Skipping %s's disable-device-node-modification command", filepath.Base(h.Path))
 		return nil
 	}
 

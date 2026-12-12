@@ -2167,7 +2167,7 @@ func TestStartSubcontainerHostFSAccessRejected(t *testing.T) {
 	}
 	subConf := testConfig()
 	subConf.DirectFS = true
-	err := l.startSubcontainer(testSpec(), subConf, "sub", nil, nil, nil, nil, []specutils.GoferMountConf{{Lower: specutils.Lisafs}}, nil)
+	err := l.startSubcontainer(testSpec(), subConf, "sub", nil, nil, nil, nil, nil, []specutils.GoferMountConf{{Lower: specutils.Lisafs}}, nil)
 	if err == nil || !strings.Contains(err.Error(), "directfs is disabled for the sandbox") {
 		t.Fatalf("startSubcontainer() = %v, want directfs disabled error", err)
 	}

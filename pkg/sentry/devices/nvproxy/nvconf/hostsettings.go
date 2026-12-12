@@ -15,9 +15,9 @@
 package nvconf
 
 import (
-	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 
@@ -30,70 +30,110 @@ type HostSettings struct {
 	// ProcDriverNvidiaParams is the contents of /proc/driver/nvidia/params.
 	ProcDriverNvidiaParams string
 
-	// If HaveFabricIMEXManagement is true, FabricIMEXManagementDevMinor is the
-	// device minor number advertised in
-	// /proc/driver/nvidia/capabilities/fabric-imex-mgmt.
-	HaveFabricIMEXManagement     bool
-	FabricIMEXManagementDevMinor uint32
-
-	// If HaveMNCCManagement is true, MNCCManagementDevMinor is the device minor
-	// number advertised in /proc/driver/nvidia/capabilities/mncc-mgmt.
-	HaveMNCCManagement     bool
-	MNCCManagementDevMinor uint32
+	// NVCaps are the nvcaps of the host driver that the containers of the
+	// sandbox may have, which HostSettingsOptions selects.
+	NVCaps []NVCap
 }
 
 // HostSettingsOptions holds arguments to GetHostSettings.
 type HostSettingsOptions struct {
-	// If WantFabricIMEXManagement is true, ensure that
-	// HaveFabricIMEXManagement and FabricIMEXManagementDevMinor are set in the
-	// returned HostSettings.
-	WantFabricIMEXManagement bool
+	// DriverCaps are the driver capabilities that the sandbox may have.
+	// The returned HostSettings has the nvcaps that they allow.
+	DriverCaps DriverCaps
+
+	// If WantMIGNVCaps is true, the returned HostSettings has the
+	// nvcaps that grant access to the host's MIG GPU instances and
+	// compute instances.
+	WantMIGNVCaps bool
+
+	// If SelectMIGDevices is true, the MIG nvcaps that WantMIGNVCaps asks
+	// for are only those in MIGDeviceList, which is what
+	// `nvidia-container-cli list` prints for the devices that legacy
+	// hook-based injection selects. It is an error if there are none.
+	SelectMIGDevices bool
+	MIGDeviceList    []byte
 }
+
+const (
+	// hostProcDriverNvidia is the directory of the NVIDIA driver in procfs.
+	hostProcDriverNvidia = "/proc/driver/nvidia"
+
+	// nvcapsDirName is the name of the directory in hostProcDriverNvidia
+	// in which the driver advertises its nvcaps.
+	nvcapsDirName = "capabilities"
+)
 
 // GetHostSettings returns HostSettings.
 func GetHostSettings(opts HostSettingsOptions) (*HostSettings, error) {
+	return getHostSettings(opts, hostProcDriverNvidia)
+}
+
+// getHostSettings returns HostSettings from the files in procDriverNvidia,
+// which is /proc/driver/nvidia on a host.
+func getHostSettings(opts HostSettingsOptions, procDriverNvidia string) (*HostSettings, error) {
 	settings := &HostSettings{}
 
-	params, err := os.ReadFile("/proc/driver/nvidia/params")
+	paramsPath := filepath.Join(procDriverNvidia, "params")
+	params, err := os.ReadFile(paramsPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read /proc/driver/nvidia/params: %w", err)
+		return nil, fmt.Errorf("failed to read %s: %w", paramsPath, err)
 	}
 	settings.ProcDriverNvidiaParams = string(params)
 
-	if opts.WantFabricIMEXManagement {
-		fabricImexMgmt, err := os.ReadFile("/proc/driver/nvidia/capabilities/fabric-imex-mgmt")
+	var nvcaps []NVCap
+	if opts.wantsNVCaps() {
+		nvcaps, err = ReadNVCaps(filepath.Join(procDriverNvidia, nvcapsDirName))
 		if err != nil {
-			return nil, fmt.Errorf("failed to read /proc/driver/nvidia/capabilities/fabric-imex-mgmt: %w", err)
+			return nil, err
 		}
-		minorRe := regexp.MustCompile(`DeviceFileMinor: (\d+)`)
-		m := minorRe.FindSubmatch(fabricImexMgmt)
-		if m == nil {
-			return nil, fmt.Errorf("failed to find DeviceFileMinor in /proc/driver/nvidia/capabilities/fabric-imex-mgmt")
-		}
-		minor, err := strconv.ParseUint(string(m[1]), 10, 32)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse DeviceFileMinor %s: %w", string(m[1]), err)
-		}
-		settings.HaveFabricIMEXManagement = true
-		settings.FabricIMEXManagementDevMinor = uint32(minor)
-
-		if mnccMgmt, err := os.ReadFile("/proc/driver/nvidia/capabilities/mncc-mgmt"); err == nil {
-			m := minorRe.FindSubmatch(mnccMgmt)
-			if m == nil {
-				return nil, fmt.Errorf("failed to find DeviceFileMinor in /proc/driver/nvidia/capabilities/mncc-mgmt")
-			}
-			mnccMinor, err := strconv.ParseUint(string(m[1]), 10, 32)
+	}
+	settings.NVCaps = allowedNVCaps(nvcaps, opts.DriverCaps)
+	if opts.WantMIGNVCaps {
+		migNVCaps := MIGNVCaps(nvcaps)
+		if opts.SelectMIGDevices {
+			migNVCaps, err = selectMIGNVCaps(migNVCaps, opts.MIGDeviceList)
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse DeviceFileMinor %s: %w", string(m[1]), err)
+				return nil, fmt.Errorf("failed to restrict NVIDIA MIG nvcaps to the selected devices: %w", err)
 			}
-			settings.HaveMNCCManagement = true
-			settings.MNCCManagementDevMinor = uint32(mnccMinor)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("failed to read /proc/driver/nvidia/capabilities/mncc-mgmt: %w", err)
 		}
+		settings.NVCaps = append(settings.NVCaps, migNVCaps...)
 	}
 
 	return settings, nil
+}
+
+// wantsNVCaps returns true if the options can put an nvcap in HostSettings.
+func (opts HostSettingsOptions) wantsNVCaps() bool {
+	if opts.WantMIGNVCaps {
+		return true
+	}
+	for _, driverCap := range nvcapDriverCap {
+		if opts.DriverCaps&driverCap != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// nvcapDriverCap has the driver capability that guards an nvcap, by the
+// path of the nvcap. A sandbox must be allowed the driver capability for one
+// of its containers to have the nvcap.
+var nvcapDriverCap = map[string]DriverCaps{
+	NVCapFabricIMEXManagement: CapFabricIMEXManagement,
+	NVCapMNCCManagement:       CapFabricIMEXManagement,
+	NVCapMIGMonitor:           CapMIGMonitor,
+}
+
+// allowedNVCaps returns the nvcaps in nvcaps that the driver capabilities
+// driverCaps allow.
+func allowedNVCaps(nvcaps []NVCap, driverCaps DriverCaps) []NVCap {
+	var allowed []NVCap
+	for _, c := range nvcaps {
+		if nvcapDriverCap[c.Path]&driverCaps != 0 {
+			allowed = append(allowed, c)
+		}
+	}
+	return allowed
 }
 
 // IMEXChannelCount returns the number of IMEX channels indicated by
