@@ -423,11 +423,9 @@ type dimension struct {
 	to     uint32
 	ranged bool
 	blocks bool
-	// step is the distance between two hosts of a range. It is 1, except for a
-	// set with the create option netmask, which has one element for each
-	// network of the netmask.
-	step uint32
-	done bool
+	start  uint32
+	mask   uint32
+	done   bool
 }
 
 // next returns the next component of the dimension and reports whether one
@@ -450,13 +448,23 @@ func (d *dimension) next() (component, bool) {
 		}
 		return out, true
 	}
-	step := max(d.step, 1)
-	out := component{addr4(d.from), 0}
-	if d.to-d.from < step {
-		d.done = true
-	} else {
-		d.from += step
+	out := component{addr: addr4(d.from & d.mask)}
+	step := d.mask & -d.mask
+	d.from |= step - 1
+	for d.from < d.to {
+		d.from++
+		wildcards := d.from &^ d.mask
+		if wildcards == 0 {
+			return out, true
+		}
+		bit := wildcards & -wildcards
+		previousAlias := (d.from - bit) | ((bit - 1) &^ d.mask)
+		if previousAlias < d.start {
+			return out, true
+		}
+		d.from |= bit - 1
 	}
+	d.done = true
 	return out, true
 }
 
@@ -509,15 +517,7 @@ func (s *Set) newDimension(adt Adt, ip, ipTo Addr, hasTo bool, cidr uint8, hasCI
 		from &= mask
 		to = from | ^mask
 	}
-	step := uint32(1)
-	if s.spec.netmask && s.netmask < 32 {
-		// A set with netmask N has one element for each network of N bits, so a
-		// range starts at a network and steps from network to network, as
-		// hash_ip4_uadt does.
-		from &= ^uint32(0) << (32 - uint(s.netmask))
-		step = 1 << (32 - uint(s.netmask))
-	}
-	return dimension{from: from, to: to, ranged: true, step: step}, 0
+	return dimension{start: from, from: from, to: to, ranged: true, mask: s.bitmask.ip4()}, 0
 }
 
 // rangeChunk is the count of elements that a range operation changes in one
@@ -569,19 +569,18 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32) int {
 	}
 	nomatch := e.has(HasCadtFlags) && spec.features&featureNomatch != 0 && e.CadtFlags&CadtNomatch != 0
 
-	ip := e.IP
-	if !spec.ipNet && (spec.netmask || spec.bitmask) {
-		ip = ip.and(s.bitmask)
-		if !e.has(HasIPTo) && !e.has(HasCIDR) && ip == (Addr{}) {
+	first, ret := s.newDimension(adt, e.IP, e.IPTo, e.has(HasIPTo), e.CIDR, e.has(HasCIDR), spec.ipNet)
+	if ret != 0 {
+		return ret
+	}
+	if !first.ranged && !spec.ipNet && (spec.netmask || spec.bitmask) {
+		first.one.addr = first.one.addr.and(s.bitmask)
+		if !e.has(HasIPTo|HasCIDR) && first.one.addr == (Addr{}) {
 			if spec.hasPort {
 				return -errnoEINVAL
 			}
 			return -ErrHashElem
 		}
-	}
-	first, ret := s.newDimension(adt, ip, e.IPTo, e.has(HasIPTo), e.CIDR, e.has(HasCIDR), spec.ipNet)
-	if ret != 0 {
-		return ret
 	}
 	second := dimension{}
 	if spec.hasIP2 {
