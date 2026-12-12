@@ -453,6 +453,16 @@ type shmLimitFile struct {
 	sysctls *kernel.IPCSysctls
 }
 
+// RegisterDentry implements kernfs.Inode.RegisterDentry.
+func (f *shmLimitFile) RegisterDentry(d *kernfs.Dentry) {
+	f.sysctls.Register(d)
+}
+
+// UnregisterDentry implements kernfs.Inode.UnregisterDentry.
+func (f *shmLimitFile) UnregisterDentry(d *kernfs.Dentry) {
+	f.sysctls.Unregister(d)
+}
+
 // CheckPermissions implements kernfs.Inode.CheckPermissions.
 func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
 	if ats.MayExec() {

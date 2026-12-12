@@ -1573,7 +1573,7 @@ func (fs *Filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
 }
 
 func (fs *Filesystem) deferDecRefVD(ctx context.Context, vd vfs.VirtualDentry) {
-	if d, ok := vd.Dentry().Impl().(*Dentry); ok && d.fs == fs {
+	if d, ok := vd.Dentry().Impl().(*Dentry); ok && (d.fs == fs || d.inode.Anonymous()) {
 		// The following is equivalent to vd.DecRef(ctx). This is needed
 		// because if d belongs to this filesystem, we can not DecRef it right
 		// away as we may be holding fs.mu. d.DecRef may acquire fs.mu. So we

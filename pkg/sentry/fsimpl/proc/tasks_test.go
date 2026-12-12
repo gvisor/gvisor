@@ -1159,6 +1159,60 @@ func TestShmLimitFDAfterNamespaceDestroyed(t *testing.T) {
 	}
 }
 
+func TestShmLimitRetirementDetachesOnlyOvermounts(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ns := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ns.SetInode(k.GetNamespaceInode(s.Ctx, ns).(*nsfs.Inode))
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	ctx := args.NewContext(k)
+	limit := s.PathOpAtRoot("/proc/sys/kernel/shmall")
+	pinned := s.PathOpAtRoot("/pinned")
+	overlay := s.PathOpAtRoot("/overlay")
+	for _, pop := range []*vfs.PathOperation{pinned, overlay} {
+		if err := s.VFS.MknodAt(s.Ctx, s.Creds, pop, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.VFS.BindAt(ctx, s.Creds, limit, pinned, false); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := s.VFS.OpenAt(ctx, s.Creds, pinned, &vfs.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	sibling := s.GetDentryOrDie(limit)
+	defer sibling.DecRef(s.Ctx)
+	if err := s.VFS.BindAt(ctx, s.Creds, overlay, limit, false); err != nil {
+		t.Fatal(err)
+	}
+	mounted := s.WithTemporaryContext(ctx).GetDentryOrDie(limit)
+	overmountID := mounted.Mount().ID
+	mounted.DecRef(ctx)
+	ns.DecRef(s.Ctx)
+
+	for _, mnt := range s.VFS.GetAllMounts(s.Ctx) {
+		if mnt.ID == overmountID {
+			t.Errorf("mount %d remains attached above a retired sysctl", overmountID)
+		}
+		mnt.DecRef(s.Ctx)
+	}
+	if sibling.Dentry().IsDead() {
+		t.Error("retirement invalidated a live namespace's shmall")
+	}
+	survivor := s.GetDentryOrDie(pinned)
+	defer survivor.DecRef(s.Ctx)
+	if survivor.Mount() != fd.Mount() || survivor.Dentry() != fd.Dentry() {
+		t.Error("retirement detached the bind mount using shmall as its source")
+	}
+	if got, err := s.VFS.PathnameWithDeleted(s.Ctx, s.Root, fd.VirtualDentry()); err != nil || got != "/pinned (deleted)" {
+		t.Errorf("descriptor path = (%q, %v), want (/pinned (deleted), nil)", got, err)
+	}
+}
+
 func TestShmLimitDoesNotRetainNamespace(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

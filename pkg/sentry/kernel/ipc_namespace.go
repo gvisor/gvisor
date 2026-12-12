@@ -75,7 +75,12 @@ func (i *IPCNamespace) Destroy(ctx context.Context) {
 	i.sysctls.mu.Lock()
 	i.sysctls.shms = nil
 	i.sysctls.userNS = nil
+	entries := i.sysctls.entries
+	i.sysctls.entries = nil
 	i.sysctls.mu.Unlock()
+	for entry := range entries {
+		entry.Invalidate(ctx)
+	}
 	i.shms.Release(ctx)
 	if i.posixQueues != nil {
 		i.posixQueues.Destroy(ctx)
@@ -167,6 +172,11 @@ func (t *Task) GetIPCNamespace() *IPCNamespace {
 	return t.ipcns
 }
 
+// IPCSysctlEntry is invalidated when its IPC namespace is destroyed.
+type IPCSysctlEntry interface {
+	Invalidate(context.Context)
+}
+
 // IPCSysctls refers to the state controlled by the sysctls of an IPC
 // namespace until the namespace is destroyed. It does not keep the
 // namespace's objects reachable after that.
@@ -180,6 +190,26 @@ type IPCSysctls struct {
 
 	// +checklocks:mu
 	userNS *auth.UserNamespace
+
+	// +checklocks:mu
+	entries map[IPCSysctlEntry]struct{}
+}
+
+// Register records a sysctl entry while the caller holds a namespace reference.
+func (s *IPCSysctls) Register(entry IPCSysctlEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[IPCSysctlEntry]struct{})
+	}
+	s.entries[entry] = struct{}{}
+}
+
+// Unregister removes an entry that no longer needs invalidation.
+func (s *IPCSysctls) Unregister(entry IPCSysctlEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.entries, entry)
 }
 
 // Owner returns the current mapped root IDs, or NoID after namespace teardown.
