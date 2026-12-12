@@ -94,7 +94,7 @@ func (p *VMPolicy) CommittedBytes() uint64 {
 // rejects individual requests larger than RAM plus swap. Strict mode
 // limits the sum of commitments across all address spaces.
 func (p *VMPolicy) Reserve(mf *pgalloc.MemoryFile, size uint64) bool {
-	limit := uint64(math.MaxUint64)
+	var limit uint64
 	mode := p.OvercommitMemory.Load()
 	if mode == 2 || (mode == 0 && (size > usage.MinimumTotalMemoryBytes || usage.MaximumTotalMemoryBytes != 0)) {
 		var used uint64
@@ -111,7 +111,7 @@ func (p *VMPolicy) Reserve(mf *pgalloc.MemoryFile, size uint64) bool {
 	}
 	for {
 		old := p.committed.Load()
-		if size > limit || old > limit-size {
+		if size > math.MaxUint64-old || (mode == 2 && old+size >= limit) {
 			return false
 		}
 		if p.committed.CompareAndSwap(old, old+size) {
