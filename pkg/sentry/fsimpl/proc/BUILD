@@ -162,5 +162,6 @@ go_test(
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

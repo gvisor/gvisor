@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 var (
@@ -1010,6 +1011,56 @@ func TestShmLimitAfterNamespaceDestroyed(t *testing.T) {
 	defer fd.DecRef(s.Ctx)
 	if _, err := fd.Stat(s.Ctx, vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
 		t.Errorf("Stat of O_PATH file: got %v, want ENOENT", err)
+	}
+}
+
+func TestShmLimitFDAfterNamespaceDestroyed(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ipcNS := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ipcNS, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	pop := s.PathOpAtRoot("/pinned")
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, pop, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.BindAt(args.NewContext(k), s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), pop, false); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	buf := make([]byte, 1)
+	if n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); n != 1 || err != nil {
+		t.Fatalf("Read before the namespace is destroyed: got (%d, %v), want (1, nil)", n, err)
+	}
+	ipcNS.DecRef(s.Ctx)
+
+	if _, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("Read of the buffered remainder: got %v, want ENOENT", err)
+	}
+	if _, err := fd.PRead(s.Ctx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("PRead: got %v, want ENOENT", err)
+	}
+	if _, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("1")), vfs.WriteOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("Write: got %v, want ENOENT", err)
+	}
+	if _, err := fd.Stat(s.Ctx, vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("Stat: got %v, want ENOENT", err)
+	}
+	reopened, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{})
+	if err == nil {
+		reopened.DecRef(s.Ctx)
+	}
+	if !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("OpenAt: got %v, want ENOENT", err)
+	}
+	if got, want := fd.Readiness(waiter.ReadableEvents), waiter.EventErr|waiter.EventHUp; got != want {
+		t.Errorf("Readiness: got %#x, want %#x", got, want)
 	}
 }
 
