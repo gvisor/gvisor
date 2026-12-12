@@ -233,6 +233,30 @@ func TestPrimeClockFromBootSampleAcceptsValidIntervalAndMaintainsMonotonicity(t 
 func TestPrimeClockFromBootSampleRejectsInvalidIntervalsAndRecoversAtOneSecond(t *testing.T) {
 	const trueFreq = 3_000_000_000
 
+	t.Run("zero_elapsed", func(t *testing.T) {
+		fake := &fakePrimedRefClocks{monoNS: 1_000_000, overhead: 2}
+		p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+		if res := p.Update(true); res.MonotonicOk || res.RealtimeOk || res.MonotonicRawOk || !p.PrimingPending() {
+			t.Fatalf("equal monotonic reads should leave priming pending: %+v", res)
+		}
+		fake.advance(minBootSampleInterval, trueFreq)
+		if res := p.Update(false); !res.MonotonicOk || !res.RealtimeOk || p.PrimingPending() {
+			t.Fatalf("valid follow-up failed to prime the clocks: %+v", res)
+		}
+		if snap, ok := p.TSCSnapshot(); ok {
+			t.Fatalf("follow-up should still be provisional: %+v", snap)
+		}
+	})
+
+	t.Run("backward_reference", func(t *testing.T) {
+		fake := &fakePrimedRefClocks{monoNS: 1_000_000, overhead: 2}
+		p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+		fake.monoNS--
+		if res := p.Update(true); res.MonotonicOk || res.RealtimeOk || p.PrimingPending() {
+			t.Fatalf("backward monotonic sample should retire priming: %+v", res)
+		}
+	})
+
 	t.Run("interval_below_2ms_minimum", func(t *testing.T) {
 		fake := &fakePrimedRefClocks{cycles: 1_000_000, monoNS: 1_000_000, realNS: 1_000_000, overhead: 20}
 		p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)

@@ -198,7 +198,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	// creation, retain a single sample so normal 1s recovery remains intact,
 	// keep primingPending armed for a follow-up Prime call at kernel start,
 	// and do not publish unvalidated parameters.
-	if newest.ref > boot.samp.ref && uint64(newest.ref-boot.samp.ref) < uint64(minBootSampleInterval.Nanoseconds()) {
+	if newest.ref >= boot.samp.ref && uint64(newest.ref-boot.samp.ref) < uint64(minBootSampleInterval.Nanoseconds()) {
 		setSingleSample(c, newest)
 		c.mu.Unlock()
 		keepSingleSample(p.inner.realtime)
