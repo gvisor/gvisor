@@ -21,7 +21,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
-	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/syserr"
@@ -63,14 +62,6 @@ func dumpTestSocket(t *testing.T) *Socket {
 	s := &Socket{ep: ep, connection: sender}
 	t.Cleanup(s.cancelDump)
 	return s
-}
-
-func NewDumpTestSocket(t *testing.T, protocol Protocol, stack inet.Stack) (*Socket, int64) {
-	t.Helper()
-	s := dumpTestSocket(t)
-	s.protocol = protocol
-	s.netns = inet.NewRootNamespace(stack, nil, nil)
-	return s, s.connection.SendMaxQueueSize()
 }
 
 func receiveDumpMessage(t *testing.T, s *Socket, peek bool, header linux.NetlinkMessageHeader, want int32) {
