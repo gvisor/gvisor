@@ -616,6 +616,50 @@ func TestPrimeClockLongParkPreservesMonotonicFloor(t *testing.T) {
 	}
 }
 
+func TestCalibratedClockFloorPreservedWithoutReadyReadWrite(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	c := newFakeCalibratedClocks(fake, false).monotonic
+	c.Update(false)
+	fake.advance(ApproxUpdateInterval, freq-freq/500)
+	params, ok := c.Update(false)
+	if !ok {
+		t.Fatal("initial calibration did not become ready")
+	}
+
+	fake.advance(ApproxUpdateInterval, freq)
+	gotReady, err := c.GetTime()
+	if err != nil {
+		t.Fatalf("GetTime on ready clock: %v", err)
+	}
+	if gotReady <= int64(fake.monoNS) {
+		t.Fatalf("expected calibrated clock lead over reference, got %d <= %d", gotReady, fake.monoNS)
+	}
+	c.mu.RLock()
+	floorBeforeReset := c.monotonicFloor
+	c.mu.RUnlock()
+	if floorBeforeReset != int64(params.BaseRef) {
+		t.Fatalf("steady GetTime mutated monotonicFloor to %d, want published base %d", floorBeforeReset, params.BaseRef)
+	}
+
+	c.reset("synthetic reset")
+	gotFallback, err := c.GetTime()
+	if err != nil || gotFallback < gotReady {
+		t.Fatalf("fallback GetTime = (%d, %v), want >= %d", gotFallback, err, gotReady)
+	}
+
+	fake.advance(500*stdtime.Microsecond, freq)
+	if _, ready := c.Update(false); ready {
+		t.Fatal("first sample after reset published parameters")
+	}
+	fake.advance(ApproxUpdateInterval, freq)
+	if params, ready := c.Update(false); !ready {
+		t.Fatal("calibration after reference passed floor stayed unready")
+	} else if int64(params.BaseRef) < gotFallback {
+		t.Fatalf("republished BaseRef = %d, want >= %d", params.BaseRef, gotFallback)
+	}
+}
+
 func TestTSCSnapshotUsesMeasuredRateDuringBootCorrection(t *testing.T) {
 	const freq = 3_000_000_000
 	fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}

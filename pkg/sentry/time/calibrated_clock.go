@@ -19,7 +19,6 @@ package time
 import (
 	"time"
 
-	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
@@ -42,7 +41,8 @@ type CalibratedClock struct {
 	// the owning mutex for the sampler's fields and methods.
 	ref *sampler
 
-	monotonicFloor atomicbitops.Int64
+	// +checklocks:mu
+	monotonicFloor int64
 
 	// ready indicates that the fields below are ready for use calculating
 	// time.
@@ -114,8 +114,8 @@ func (c *CalibratedClock) reset(str string, v ...any) {
 func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock.", v...)
 	if c.ready && c.ref.clockID != Realtime {
-		if now, ok := c.params.ComputeTime(c.ref.Cycles()); ok {
-			c.boundTime(now)
+		if now, ok := c.params.ComputeTime(c.ref.Cycles()); ok && now > c.monotonicFloor {
+			c.monotonicFloor = now
 		}
 	}
 	c.measuredFrequency = 0
@@ -124,28 +124,16 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
 
-func (c *CalibratedClock) boundTime(now int64) int64 {
-	if c.ref.clockID == Realtime {
-		return now
-	}
-	for {
-		floor := c.monotonicFloor.Load()
-		if now <= floor {
-			return floor
-		}
-		if c.monotonicFloor.CompareAndSwap(floor, now) {
-			return now
-		}
-	}
-}
-
 // +checklocks:c.mu
 func (c *CalibratedClock) publish(params Parameters, errorNS ReferenceNS) {
-	if c.boundTime(int64(params.BaseRef)) > int64(params.BaseRef) {
-		if c.ready {
-			c.resetLocked("Clock would go backwards.")
+	if c.ref.clockID != Realtime {
+		if int64(params.BaseRef) < c.monotonicFloor {
+			if c.ready {
+				c.resetLocked("Clock would go backwards.")
+			}
+			return
 		}
-		return
+		c.monotonicFloor = int64(params.BaseRef)
 	}
 	c.params = params
 	c.errorNS = errorNS
@@ -272,12 +260,16 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 	return c.params, c.ready
 }
 
+// +checklocksread:c.mu
 func (c *CalibratedClock) referenceTime() (int64, error) {
 	now, err := c.ref.Syscall()
 	if err != nil {
 		return 0, err
 	}
-	return c.boundTime(int64(now)), nil
+	if c.ref.clockID != Realtime && int64(now) < c.monotonicFloor {
+		return c.monotonicFloor, nil
+	}
+	return int64(now), nil
 }
 
 // GetTime returns the current time based on the clock calibration.
@@ -310,7 +302,6 @@ func (c *CalibratedClock) GetTime() (int64, error) {
 		return now, err
 	}
 
-	v = c.boundTime(v)
 	c.mu.RUnlock()
 	return v, nil
 }
