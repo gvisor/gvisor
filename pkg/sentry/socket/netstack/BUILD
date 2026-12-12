@@ -94,6 +94,7 @@ go_test(
         "//pkg/syserr",
         "//pkg/tcpip",
         "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/link/ethernet",
         "//pkg/tcpip/link/loopback",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",

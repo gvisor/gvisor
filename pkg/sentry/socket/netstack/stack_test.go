@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -43,6 +44,22 @@ func TestDestroyNilStack(t *testing.T) {
 	}
 	// This should not panic.
 	s.Destroy()
+}
+
+func TestWrappedLoopbackCountsNetworkBytes(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	if err := s.CreateNIC(1, ethernet.NewWithNetworkMTU(loopback.New())); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	const size = 64
+	if err := s.WritePacketToRemote(1, "", 0, buffer.MakeWithData(make([]byte, size))); err != nil {
+		t.Fatalf("WritePacketToRemote: %v", err)
+	}
+	ni := s.NICInfo()[1]
+	if ni.RxPackets != 1 || ni.TxPackets != 1 || ni.RxBytes != size || ni.TxBytes != size {
+		t.Errorf("RX %d bytes/%d packets, TX %d bytes/%d packets, want %d bytes/1 packet each", ni.RxBytes, ni.RxPackets, ni.TxBytes, ni.TxPackets, size)
+	}
 }
 
 func TestLinkStatsDuringTraffic(t *testing.T) {
