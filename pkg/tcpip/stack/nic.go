@@ -131,6 +131,7 @@ type nic struct {
 type localNICStats struct {
 	local              tcpip.NICStats
 	rxUnclaimed        tcpip.StatCounter
+	rxMulticast        tcpip.StatCounter
 	rxOtherHostDropped tcpip.StatCounter
 	txDropped          tcpip.StatCounter
 
@@ -1038,6 +1039,9 @@ func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool
 	}
 	n.stats.packetStatsMu.RLock()
 	n.stats.rx.recordPackets(packets, size)
+	if bridge && pkt.PktType == tcpip.PacketMulticast {
+		n.stats.rxMulticast.IncrementBy(packets)
+	}
 	if caps&CapabilityLoopback != 0 {
 		n.stats.tx.recordPackets(packets, size)
 	}

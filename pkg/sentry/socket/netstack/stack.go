@@ -95,6 +95,7 @@ func makeInterfaceInfo(ni *stack.NICInfo) inet.Interface {
 			3:  ni.TxBytes,
 			6:  ni.RxDropped,
 			7:  ni.TxDropped,
+			8:  ni.RxMulticast,
 			24: ni.RxOtherHostDropped,
 		},
 	}

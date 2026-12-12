@@ -166,6 +166,31 @@ func newVethStack(t *testing.T, protocols ...stack.NetworkProtocolFactory) *nets
 	return s
 }
 
+func TestBridgeMulticastLinkStats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newVethStack(t)
+		if err := s.Stack.CreateNIC(3, stack.NewBridgeEndpoint(1500)); err != nil {
+			t.Fatalf("CreateNIC(bridge): %v", err)
+		}
+		if err := s.Stack.SetNICCoordinator(2, 3); err != nil {
+			t.Fatalf("SetNICCoordinator: %v", err)
+		}
+		for i, dst := range []tcpip.LinkAddress{header.EthernetBroadcastAddress, "\x01\x00\x5e\x00\x00\x01", "\x33\x33\x00\x00\x00\x01"} {
+			if err := s.Stack.WritePacketToRemote(1, dst, 0x88b5, buffer.MakeWithData(make([]byte, 64))); err != nil {
+				t.Fatalf("WritePacketToRemote(%s): %v", dst, err)
+			}
+			synctest.Wait()
+			ifaces := s.Interfaces()
+			if got := ifaces[3].Stats; got[0] != uint64(i+1) || got[8] != uint64(i) {
+				t.Errorf("after %s: bridge rx_packets/multicast = %d/%d, want %d/%d", dst, got[0], got[8], i+1, i)
+			}
+			if got := ifaces[2].Stats[8]; got != 0 {
+				t.Errorf("after %s: veth multicast = %d, want 0", dst, got)
+			}
+		}
+	})
+}
+
 // TestVethIPv4OtherHostDrops distinguishes IPv4 MAC mismatches from ordinary RX drops.
 func TestVethIPv4OtherHostDrops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
