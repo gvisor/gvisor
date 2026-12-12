@@ -54,7 +54,6 @@ func layoutForTaskSize(nativeTaskSize, pageSize uintptr) addressSpaceLayout {
 		minMmapRand:  1 << 30,
 		maxStackRand: 0x3ffff * page,
 	}
-	pieWindow := layout.taskSize
 	if pageSize == 16<<10 {
 		// 16 KiB uses the STACK_RND_MASK in Linux arch/arm64/include/asm/elf.h.
 		layout.maxStackRand = (0x3ffff >> 2) * page
@@ -69,21 +68,17 @@ func layoutForTaskSize(nativeTaskSize, pageSize uintptr) addressSpaceLayout {
 		layout.preferredTopDownBaseMin = 0x5800000000 + (16 << 30)
 	case 1 << 47:
 		layout.maxMmapRand = (1 << 30) * page
-	case 1 << 48:
-		layout.preferredTopDownBaseMin = 0xfc8000000000 + (128 << 30)
-	case 1 << 52:
-		layout.preferredTopDownBaseMin = 0x7e80000000000 + (128 << 30)
-		// Linux uses DEFAULT_MAP_WINDOW_64 for ELF_ET_DYN_BASE unless
-		// CONFIG_ARM64_FORCE_52BIT is enabled.
-		pieWindow = 1 << 48
-		if pageSize == 16<<10 {
+	case 1 << 48, 1 << 52:
+		layout.mapWindow = 1 << 48
+		if taskSize == 1<<52 && pageSize == 16<<10 {
 			layout.mapWindow = 1 << 47
-			pieWindow = layout.mapWindow
+		} else {
+			layout.preferredTopDownBaseMin = 0xfc8000000000 + (128 << 30)
 		}
 	default:
 		panic(fmt.Sprintf("unsupported ARM64 task size: %#x", taskSize))
 	}
-	layout.pieLoadAddr = pieWindow / 3 * 2
+	layout.pieLoadAddr = layout.mapWindow / 3 * 2
 	return layout
 }
 
