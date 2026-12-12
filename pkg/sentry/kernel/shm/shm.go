@@ -753,6 +753,7 @@ func (s *Shm) InvalidateUnsavable(ctx context.Context) error {
 type AttachOpts struct {
 	Execute  bool
 	Readonly bool
+	Fixed    bool
 	Remap    bool
 }
 
@@ -796,11 +797,14 @@ func (s *Shm) BeginAttach(ctx context.Context, ipcns refs.RefCounter, addr hosta
 		s.ipcns = ipcns
 	}
 	s.attaching++
+	noReplace := addr != 0 && !opts.Remap
 	return memmap.MMapOpts{
-		Length: s.size,
-		Offset: 0,
-		Addr:   addr,
-		Fixed:  opts.Remap,
+		Length:    s.size,
+		Offset:    0,
+		Addr:      addr,
+		Fixed:     opts.Fixed,
+		Unmap:     opts.Fixed && !noReplace,
+		NoReplace: noReplace,
 		Perms: hostarch.AccessType{
 			Read:    true,
 			Write:   !opts.Readonly,
