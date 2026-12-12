@@ -418,7 +418,7 @@ func (fd *specialFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 		offset += n
 	}
 	// Update file size for regular files.
-	if fd.isRegularFile {
+	if fd.isRegularFile && n > 0 {
 		// d.inode.metadataMu is already locked at this point.
 		if uint64(offset) > d.inode.size.RacyLoad() {
 			d.inode.dataMu.Lock()

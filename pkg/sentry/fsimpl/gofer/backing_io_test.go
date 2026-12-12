@@ -189,7 +189,7 @@ func TestGoferBackingAdmission(t *testing.T) {
 				return linuxerr.EINTR
 			}
 			buf := usermem.BytesIOSequence(make([]byte, 4096))
-			if n, err := fd.PWrite(ctx, buf, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
+			if n, err := fd.PWrite(ctx, buf, 4096, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
 				t.Fatalf("denied write = (%d, %v), want (0, EINTR)", n, err)
 			}
 			if probe.writeBytes != 0 || len(probe.charged) != 0 {
