@@ -51,8 +51,12 @@ func (t *Task) GetSharedKey(addr hostarch.Addr) (futex.Key, error) {
 }
 
 // PIOwnerExists implements futex.Target.PIOwnerExists.
+//
+// A zombie has already run exitRobustList and will never unlock the futex, so
+// it does not count as an owner, matching Linux FUTEX_STATE_DEAD.
 func (t *Task) PIOwnerExists(tid uint32) bool {
-	return t.tg.pidns.TaskWithID(ThreadID(tid)) != nil
+	owner := t.tg.pidns.TaskWithID(ThreadID(tid))
+	return owner != nil && owner.ExitState() < TaskExitZombie
 }
 
 // GetRobustList sets the robust futex list for the task.

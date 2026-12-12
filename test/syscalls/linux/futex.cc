@@ -819,6 +819,41 @@ TEST_P(PrivateAndSharedFutexTest, PITryLockConcurrency) {
   }
 }
 
+// FUTEX_LOCK_PI and FUTEX_TRYLOCK_PI fail with ESRCH if the owner TID does not
+// exist.
+TEST_P(PrivateAndSharedFutexTest, PINonexistentOwner) {
+  // FUTEX_TID_MASK is above PID_MAX_LIMIT, so no task has this TID.
+  std::atomic<int> a(FUTEX_TID_MASK);
+  EXPECT_THAT(futex_lock_pi(IsPrivate(), &a), SyscallFailsWithErrno(ESRCH));
+  a.store(FUTEX_TID_MASK);
+  EXPECT_THAT(futex_trylock_pi(IsPrivate(), &a), SyscallFailsWithErrno(ESRCH));
+}
+
+// FUTEX_LOCK_PI and FUTEX_TRYLOCK_PI fail with ESRCH if the owner is an
+// unreaped zombie.
+TEST_P(PrivateAndSharedFutexTest, PIZombieOwner) {
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  Cleanup reap_child([child_pid] {
+    int status;
+    EXPECT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+  });
+
+  // Wait for the child to exit without reaping it.
+  siginfo_t info;
+  ASSERT_THAT(RetryEINTR(waitid)(P_PID, child_pid, &info, WEXITED | WNOWAIT),
+              SyscallSucceeds());
+
+  std::atomic<int> a(child_pid);
+  EXPECT_THAT(futex_lock_pi(IsPrivate(), &a), SyscallFailsWithErrno(ESRCH));
+  a.store(child_pid);
+  EXPECT_THAT(futex_trylock_pi(IsPrivate(), &a), SyscallFailsWithErrno(ESRCH));
+}
+
 // Robust mutex tests are disabled on Android because Bionic (Android's libc)
 // doesn't support robust pthread mutexes.
 #ifndef __ANDROID__
