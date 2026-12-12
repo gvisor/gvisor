@@ -188,7 +188,7 @@ func (mm *MemoryManager) findAvailableLocked(length uint64, opts findAvailableOp
 	allowedAR := mm.applicationAddrRange()
 	if opts.Map32Bit {
 		allowedAR = allowedAR.Intersect(hostarch.AddrRange{map32Start, map32End})
-	} else if window := mm.layout.DefaultMapWindow(); !opts.Fixed && opts.Addr < window {
+	} else if window := mm.layout.DefaultMapWindow(); !opts.Fixed && opts.Addr <= window {
 		allowedAR.End = window
 	}
 
