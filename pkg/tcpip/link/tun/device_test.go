@@ -147,6 +147,36 @@ func TestZeroLengthReadRequiresAttachment(t *testing.T) {
 	}
 }
 
+// TestReadAfterNICRemoval checks reads through a file that outlives its interface.
+func TestReadAfterNICRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags Flags
+	}{
+		{"tun", Flags{TUN: true}},
+		{"tap", Flags{TAP: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := stack.New(stack.Options{})
+			defer s.Destroy()
+			var d Device
+			if err := d.SetIff(ctx, s, tc.name, tc.flags); err != nil {
+				t.Fatalf("SetIff: %v", err)
+			}
+			defer d.Release(ctx)
+			if err := s.RemoveNIC(1); err != nil {
+				t.Fatalf("RemoveNIC: %v", err)
+			}
+			for _, count := range []int64{0, 64} {
+				if n, err := d.ReadToWriter(io.Discard, count); n != 0 || err != linuxerr.EBADFD {
+					t.Errorf("read(%d) after removal = (%d, %v), want (0, EBADFD)", count, n, err)
+				}
+			}
+		})
+	}
+}
+
 func TestTransmitStatsOnShortReadsAndFullQueue(t *testing.T) {
 	ctx := context.Background()
 	s := stack.New(stack.Options{})
