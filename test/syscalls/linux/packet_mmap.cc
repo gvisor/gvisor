@@ -22,9 +22,11 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -32,6 +34,7 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -47,6 +50,7 @@
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
+#include "test/util/timer_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -434,6 +438,30 @@ TEST(PacketMmapTest, SetRingAfterMmapFails) {
               SyscallFailsWithErrno(EBUSY));
 }
 
+void ExpectPacketOptionsRejected(int fd, int get_errno) {
+  const int threshold = 1;
+  EXPECT_THAT(setsockopt(fd, SOL_PACKET, PACKET_COPY_THRESH, &threshold,
+                         sizeof(threshold)),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+  tpacket_stats stats = {};
+  socklen_t len = sizeof(stats);
+  EXPECT_THAT(getsockopt(fd, SOL_PACKET, PACKET_STATISTICS, &stats, &len),
+              SyscallFailsWithErrno(get_errno));
+}
+
+TEST(PacketMmapTest, PacketOptionsRequirePacketSocketIPv4) {
+  const FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  ExpectPacketOptionsRejected(sock.get(), EOPNOTSUPP);
+}
+
+TEST(PacketMmapTest, PacketOptionsRequirePacketSocketIPv6) {
+  auto socket = Socket(AF_INET6, SOCK_DGRAM, 0);
+  SKIP_IF(!socket.ok() && socket.error().errno_value() == EAFNOSUPPORT);
+  const FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(std::move(socket));
+  ExpectPacketOptionsRejected(sock.get(), ENOPROTOOPT);
+}
+
 TEST(PacketMmapTest, MmapCopy) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
       HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
@@ -465,29 +493,72 @@ TEST(PacketMmapTest, MmapCopy) {
     ASSERT_THAT(munmap(ring, tp_block_size * tp_block_nr), SyscallSucceeds());
   });
 
-  std::string kMessage = "123abc" + std::string(1000, '*');
-  ASSERT_THAT(
-      sendto(mmap_sock.get(), kMessage.c_str(), kMessage.size(), 0 /* flags */,
-             reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
-      SyscallSucceeds());
+  // Copying is disabled by default and can be changed after the ring is mapped.
+  // Linux treats any nonzero PACKET_COPY_THRESH value as enabling full copies.
+  const std::array<int, 4> thresholds = {0, 1, 0, -1};
+  ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                         thresholds.data(), sizeof(int) - 1),
+              SyscallFailsWithErrno(EINVAL));
+  ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                         thresholds.data(), sizeof(int) + 1),
+              SyscallFailsWithErrno(EINVAL));
+  const std::string kMessage = "123abc" + std::string(1000, '*');
+  for (size_t i = 0; i < thresholds.size(); ++i) {
+    SCOPED_TRACE(i);
+    const int threshold = thresholds[i];
+    if (i != 0) {
+      ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                             &threshold, sizeof(threshold)),
+                  SyscallSucceeds());
+    }
+    ASSERT_THAT(
+        sendto(mmap_sock.get(), kMessage.c_str(), kMessage.size(),
+               0 /* flags */, reinterpret_cast<const sockaddr*>(&bind_addr),
+               sizeof(bind_addr)),
+        SyscallSucceedsWithValue(kMessage.size()));
 
-  // Wait for the packet to become available on both sockets.
-  struct pollfd pfd = {};
-  pfd.fd = mmap_sock.get();
-  pfd.revents = 0;
-  pfd.events = POLLIN | POLLRDNORM | POLLERR;
-  ASSERT_THAT(poll(&pfd, 1, -1), SyscallSucceeds());
+    struct pollfd pfd = {};
+    pfd.fd = mmap_sock.get();
+    pfd.events = POLLIN | POLLRDNORM | POLLERR;
+    ASSERT_THAT(poll(&pfd, 1, 10000), SyscallSucceedsWithValue(1));
+    ASSERT_NE(pfd.revents & POLLIN, 0);
 
-  char buf[1024];
-  socklen_t src_len = sizeof(kMessage);
-  EXPECT_THAT(recvfrom(mmap_sock.get(), buf, sizeof(buf), 0,
-                       reinterpret_cast<sockaddr*>(&bind_addr), &src_len),
-              SyscallSucceedsWithValue(kMessage.size()));
+    auto* hdr = reinterpret_cast<tpacket_hdr*>(static_cast<char*>(ring) +
+                                               i * tp_frame_size);
+    // The full copy can make the socket readable before the frame is ready.
+    // Wait for the kernel to publish frame ownership before reading the ring.
+    const auto deadline = Now(CLOCK_MONOTONIC) + absl::Seconds(10);
+    auto status = __atomic_load_n(&hdr->tp_status, __ATOMIC_ACQUIRE);
+    while (!(status & TP_STATUS_USER) && Now(CLOCK_MONOTONIC) < deadline) {
+      absl::SleepFor(absl::Milliseconds(1));
+      status = __atomic_load_n(&hdr->tp_status, __ATOMIC_ACQUIRE);
+    }
+    ASSERT_NE(status & TP_STATUS_USER, 0) << "ring frame was not published";
+    EXPECT_EQ(status & (TP_STATUS_USER | TP_STATUS_COPY),
+              TP_STATUS_USER | (threshold != 0 ? TP_STATUS_COPY : 0));
+    EXPECT_EQ(hdr->tp_len, kMessage.size());
+    ASSERT_LE(hdr->tp_mac, tp_frame_size);
+    ASSERT_EQ(hdr->tp_snaplen, tp_frame_size - hdr->tp_mac);
+    EXPECT_EQ(memcmp(reinterpret_cast<char*>(hdr) + hdr->tp_mac,
+                     kMessage.data(), hdr->tp_snaplen),
+              0);
 
-  tpacket_hdr* hdr = reinterpret_cast<tpacket_hdr*>(ring);
-  EXPECT_EQ(hdr->tp_status & (TP_STATUS_USER | TP_STATUS_COPY),
-            TP_STATUS_USER | TP_STATUS_COPY);
-  EXPECT_EQ(hdr->tp_snaplen, tp_frame_size - hdr->tp_mac);
+    // Ring readiness does not imply that a full copy was queued. Never block
+    // here, so a missing copy produces a failure instead of hanging the suite.
+    char buf[1024];
+    sockaddr_ll source = {};
+    socklen_t source_len = sizeof(source);
+    const ssize_t received =
+        recvfrom(mmap_sock.get(), buf, sizeof(buf), MSG_DONTWAIT,
+                 reinterpret_cast<sockaddr*>(&source), &source_len);
+    if (threshold != 0) {
+      ASSERT_THAT(received, SyscallSucceedsWithValue(kMessage.size()));
+      EXPECT_EQ(memcmp(buf, kMessage.data(), kMessage.size()), 0);
+    } else {
+      ASSERT_THAT(received, SyscallFailsWithErrno(EAGAIN));
+    }
+    __atomic_store_n(&hdr->tp_status, TP_STATUS_KERNEL, __ATOMIC_RELEASE);
+  }
 }
 
 TEST(PacketMmapTest, SetVersion) {
