@@ -29,11 +29,16 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	slinux "gvisor.dev/gvisor/pkg/sentry/syscalls/linux"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -172,6 +177,85 @@ func setupWithDataAndStack(t *testing.T, data *InternalData, netStack inet.Stack
 		t.Fatalf("MountAt(/proc): %v", err)
 	}
 	return testutil.NewSystem(ctx, t, k.VFS(), mntns)
+}
+
+func TestSwapTotalsMatchSysinfo(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	k := kernel.KernelFromContext(s.Ctx)
+	tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	task, err := testutil.CreateTask(s.Ctx, "swap", tg, s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := getMMIncRef(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.DecUsers(s.Ctx)
+	if _, err := mgr.SetMmapLayout(arch.New(arch.Host), tg.Limits()); err != nil {
+		t.Fatal(err)
+	}
+	page := uint64(hostarch.PageSize)
+	ctx := context.WithValue(s.Ctx, pgalloc.CtxMemoryCgroupID, uint32(0))
+	addr, err := mgr.MMap(ctx, memmap.MMapOpts{
+		Length:   2 * page,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.MUnmap(ctx, addr, 2*page)
+	if _, err := mgr.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.MemoryFile().CgroupUsage(map[uint32]pgalloc.CgroupMemoryStats{0: {}}); err != nil {
+		t.Fatal(err)
+	}
+	result := addr + hostarch.Addr(page)
+	status := statusFD{task: task, pidns: k.RootPIDNamespace(), userns: s.Creds.UserNamespace}
+	check := func(wantUsed uint64) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := (&meminfoData{}).Generate(ctx, &buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := status.Generate(ctx, &buf); err != nil {
+			t.Fatal(err)
+		}
+		args := arch.SyscallArguments{{Value: uintptr(result)}}
+		if _, _, err := slinux.Sysinfo(task, 0, args); err != nil {
+			t.Fatal(err)
+		}
+		var si linux.Sysinfo
+		if _, err := si.CopyIn(task.CopyContext(ctx, usermem.IOOpts{}), result); err != nil {
+			t.Fatal(err)
+		}
+		total := si.TotalSwap * uint64(si.Unit)
+		free := si.FreeSwap * uint64(si.Unit)
+		if total < page || total < free || total-free != wantUsed {
+			t.Fatalf("sysinfo total %d, free %d; want %d used", total, free, wantUsed)
+		}
+		proc := buf.String()
+		for field, want := range map[string]uint64{"SwapTotal": total, "SwapFree": free, "VmSwap": wantUsed} {
+			_, tail, ok := strings.Cut(proc, field+":")
+			var kb uint64
+			if _, err := fmt.Sscanf(tail, "%d kB", &kb); !ok || err != nil || kb != want/1024 {
+				t.Errorf("%s: want %d kB in proc output:\n%s", field, want/1024, proc)
+			}
+		}
+	}
+	if n, err := mgr.SwapOut(0, page); n != page || err != nil {
+		t.Fatalf("evicted %d bytes: %v", n, err)
+	}
+	check(page)
+	var b [1]byte
+	if _, err := mgr.CopyIn(ctx, addr, b[:], usermem.IOOpts{}); err != nil || b[0] != 42 {
+		t.Fatalf("page-in = %v, %v", b, err)
+	}
+	check(0)
 }
 
 func TestTasksEmpty(t *testing.T) {
