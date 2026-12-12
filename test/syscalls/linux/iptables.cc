@@ -27,6 +27,7 @@
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
