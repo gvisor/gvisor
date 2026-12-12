@@ -47,6 +47,9 @@ func MemoryFileFromContext(ctx context.Context) *MemoryFile {
 	return nil
 }
 
+// TaskMemoryCgroup tracks a task's current memory cgroup and the last
+// charge awaiting a memory.high check on return to userspace.
+//
 // +stateify savable
 type TaskMemoryCgroup struct {
 	ID        atomicbitops.Uint32

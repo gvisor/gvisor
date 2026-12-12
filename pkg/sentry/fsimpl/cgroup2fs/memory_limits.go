@@ -154,11 +154,13 @@ func (fs *filesystem) enforceMemoryLimits(stop <-chan struct{}, done chan struct
 
 var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
 
+// PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(context.Context, vfs.PrepareSaveOptions) error {
 	fs.pauseMemoryEnforcer()
 	return nil
 }
 
+// BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
 func (fs *filesystem) BeforeResume(context.Context) {
 	fs.memoryEnforcer.mu.Lock()
 	defer fs.memoryEnforcer.mu.Unlock()
@@ -166,6 +168,7 @@ func (fs *filesystem) BeforeResume(context.Context) {
 	fs.startMemoryEnforcerLocked()
 }
 
+// CompleteRestore implements vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
 func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOptions) error {
 	fs.treeMu.RLock()
 	defer fs.treeMu.RUnlock()
@@ -284,6 +287,7 @@ type memoryPressure struct {
 	killed     bool
 }
 
+// ThrottleMemory implements kernel.Cgroup2.ThrottleMemory.
 func (c *cgroup) ThrottleMemory(ctx context.Context, chargedID uint32) {
 	m, _ := c.closestCtrls.Load()[kernel.Cgroup2Memory].(*memory)
 	if m == nil || m.id != chargedID {
