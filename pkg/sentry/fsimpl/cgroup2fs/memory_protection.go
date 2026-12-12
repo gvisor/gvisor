@@ -89,22 +89,22 @@ type memoryReclaim struct {
 	lowSkipped bool
 }
 
-func (root *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
+func (c *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
 	var target *memory
 	if r.Reason == pgalloc.ReclaimHigh || r.Reason == pgalloc.ReclaimMax {
-		e := &root.fs.memoryEnforcer
+		e := &c.fs.memoryEnforcer
 		e.mu.Lock()
 		target = e.limited[r.Target]
 		e.mu.Unlock()
 		if target == nil {
 			return
 		}
-		root = target.c
+		c = target.c
 	}
-	root.fs.treeMu.RLock()
-	groups := effectiveMemoryProtection(root, r.Charged)
-	root.fs.treeMu.RUnlock()
-	budget := memoryReclaim{groups: groups, rootID: root.memoryID, target: target}
+	c.fs.treeMu.RLock()
+	groups := effectiveMemoryProtection(c, r.Charged)
+	c.fs.treeMu.RUnlock()
+	budget := memoryReclaim{groups: groups, rootID: c.memoryID, target: target}
 	if target != nil {
 		used := r.Charged[target.id]
 		for id := range groups {
@@ -124,7 +124,7 @@ func (root *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
 		budget.breakLow = true
 		r.Evict(budget.allow, budget.debit)
 	}
-	ctx := root.fs.kernel.SupervisorContext()
+	ctx := c.fs.kernel.SupervisorContext()
 	for _, p := range budget.groups {
 		if p.hitLow {
 			p.mem.recordMemoryEvent(ctx, memoryHitLow)
