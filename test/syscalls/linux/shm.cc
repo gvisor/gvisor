@@ -217,6 +217,64 @@ TEST_F(ShmRmidForcedTest, InvalidUnsharePreservesCreatorSegment) {
   EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
 }
 
+TEST_F(ShmRmidForcedTest, PrivateThreadResourcesAllowIPCUnshare) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const FileDescriptor ns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/ns/ipc", O_RDONLY));
+  for (int flag : {CLONE_VM, CLONE_SIGHAND}) {
+    ASSERT_THAT(InForkedProcess([&] {
+                  const key_t key = getpid();
+                  TEST_CHECK_NO_ERRNO(
+                      ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+                  TEST_PCHECK(unshare(CLONE_NEWIPC | flag) == 0);
+                  TEST_PCHECK(setns(ns.get(), CLONE_NEWIPC) == 0);
+                  TEST_CHECK_ERRNO(shmget(key, kPageSize, 0600), ENOENT);
+                }),
+                IsPosixErrorOkAndHolds(0));
+  }
+}
+
+TEST_F(ShmRmidForcedTest, SharedVmDoesNotImplySharedSignalHandlers) {
+  DisableSave ds;
+  alignas(16) char stack[65536];
+  auto child = [](void* arg) {
+    TEST_CHECK_ERRNO(unshare(CLONE_NEWIPC | CLONE_VM), EINVAL);
+    if (*static_cast<int*>(arg) & CLONE_SIGHAND) {
+      TEST_CHECK_ERRNO(unshare(CLONE_NEWIPC | CLONE_SIGHAND), EINVAL);
+    } else {
+      TEST_PCHECK(unshare(CLONE_NEWIPC | CLONE_SIGHAND) == 0);
+    }
+    return 0;
+  };
+  for (int flags : {CLONE_VM, CLONE_VM | CLONE_SIGHAND}) {
+    const pid_t pid = clone(child, stack + sizeof(stack),
+                            flags | CLONE_VFORK | SIGCHLD, &flags);
+    ASSERT_THAT(pid, SyscallSucceeds());
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
+    EXPECT_EQ(status, 0);
+  }
+}
+
+TEST_F(ShmRmidForcedTest, PidForChildrenUnshareAllowsOtherThreads) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  const FileDescriptor ns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/ns/ipc", O_RDONLY));
+  ScopedThread([&] {
+    const key_t key = getpid();
+    const int id = ASSERT_NO_ERRNO_AND_VALUE(
+        ShmgetRaw(key, kPageSize, IPC_CREAT | IPC_EXCL | 0600));
+    for (int flag : {CLONE_VM, CLONE_SIGHAND, CLONE_THREAD}) {
+      ASSERT_THAT(unshare(CLONE_NEWIPC | flag), SyscallFailsWithErrno(EINVAL));
+      EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), IsPosixErrorOkAndHolds(id));
+    }
+    ASSERT_THAT(unshare(CLONE_NEWIPC | CLONE_NEWPID), SyscallSucceeds());
+    ASSERT_THAT(setns(ns.get(), CLONE_NEWIPC), SyscallSucceeds());
+    EXPECT_THAT(ShmgetRaw(key, kPageSize, 0600), PosixErrorIs(ENOENT));
+  }).Join();
+}
+
 TEST_F(ShmRmidForcedTest, RepeatedPidUnsharePreservesCreatorSegment) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const key_t key = getpid();

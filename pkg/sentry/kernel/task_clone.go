@@ -904,32 +904,43 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 	return nil
 }
 
+func (t *Task) canUnshareThreadResources(flags uint64) bool {
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	if t.tg.tasksCount != 1 {
+		return false
+	}
+	if flags&(linux.CLONE_VM|linux.CLONE_SIGHAND) == 0 {
+		return true
+	}
+	for other := range ts.Root.tids {
+		if other == t {
+			continue
+		}
+		if other.tg.signalHandlers == t.tg.signalHandlers {
+			return false
+		}
+		if flags&linux.CLONE_VM == 0 {
+			continue
+		}
+		other.mu.Lock()
+		shared := other.MemoryManager() == t.MemoryManager()
+		other.mu.Unlock()
+		if shared {
+			return false
+		}
+	}
+	return true
+}
+
 // Unshare changes the set of resources t shares with other tasks, as specified
 // by flags.
 //
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) Unshare(flags uint64) error {
-	// "CLONE_THREAD, CLONE_SIGHAND, and CLONE_VM can be specified in flags if
-	// the caller is single threaded (i.e., it is not sharing its address space
-	// with another process or thread). In this case, these flags have no
-	// effect. (Note also that specifying CLONE_THREAD automatically implies
-	// CLONE_VM, and specifying CLONE_VM automatically implies CLONE_SIGHAND.)
-	// If the process is multithreaded, then the use of these flags results in
-	// an error." - unshare(2). This is incorrect (cf.
-	// kernel/fork.c:ksys_unshare()):
-	//
-	//	- CLONE_THREAD does not imply CLONE_VM.
-	//
-	//	- CLONE_SIGHAND implies CLONE_THREAD.
-	//
-	//	- Only CLONE_VM requires that the caller is not sharing its address
-	//		space with another thread. CLONE_SIGHAND requires that the caller is not
-	//		sharing its signal handlers, and CLONE_THREAD requires that the caller
-	//		is the only thread in its thread group.
-	//
-	// Since we don't count the number of tasks using each address space or set
-	// of signal handlers, we reject CLONE_VM and CLONE_SIGHAND altogether.
-	const supportedUnshareFlags = linux.CLONE_THREAD | linux.CLONE_FS | linux.CLONE_NEWNS |
+	const threadResources = linux.CLONE_VM | linux.CLONE_SIGHAND | linux.CLONE_THREAD
+	const supportedUnshareFlags = threadResources | linux.CLONE_FS | linux.CLONE_NEWNS |
 		linux.CLONE_FILES | linux.CLONE_SYSVSEM | linux.CLONE_NEWUTS | linux.CLONE_NEWIPC |
 		linux.CLONE_NEWNET | linux.CLONE_NEWUSER | linux.CLONE_NEWPID | linux.CLONE_NEWCGROUP
 	if flags&^supportedUnshareFlags != 0 {
@@ -938,15 +949,8 @@ func (t *Task) Unshare(flags uint64) error {
 	if !t.k.Cgroup2FS().EverMounted() && flags&linux.CLONE_NEWCGROUP != 0 {
 		return linuxerr.EINVAL
 	}
-	if flags&linux.CLONE_THREAD != 0 {
-		t.tg.signalHandlers.mu.Lock()
-		if t.tg.tasksCount != 1 {
-			t.tg.signalHandlers.mu.Unlock()
-			return linuxerr.EINVAL
-		}
-		t.tg.signalHandlers.mu.Unlock()
-		// This isn't racy because we're the only living task, and therefore
-		// the only task capable of creating new ones, in our thread group.
+	if flags&threadResources != 0 && !t.canUnshareThreadResources(flags) {
+		return linuxerr.EINVAL
 	}
 
 	// Prepare new execution context.
