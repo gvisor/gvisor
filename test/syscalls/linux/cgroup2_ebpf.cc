@@ -1549,6 +1549,20 @@ TEST_F(BpfPinTest, ObjectChecksUnionExtensionBeforeCopyIn) {
   }
 }
 
+TEST_F(BpfPinTest, NonzeroExtensionPrecedesUnreadablePage) {
+  const Mapping pages = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  auto* boundary = static_cast<uint8_t*>(pages.ptr()) + kPageSize;
+  ASSERT_THAT(mprotect(boundary, kPageSize, PROT_NONE), SyscallSucceeds());
+  auto* attr = boundary - 256;
+  for (int cmd : {BPF_OBJ_PIN, BPF_OBJ_GET}) {
+    attr[200] = 1;
+    EXPECT_THAT(bpf(cmd, attr, 512), SyscallFailsWithErrno(E2BIG));
+    attr[200] = 0;
+    EXPECT_THAT(bpf(cmd, attr, 512), SyscallFailsWithErrno(EFAULT));
+  }
+}
+
 TEST_F(BpfPinTest, ObjectAttributesEndAfterPathFD) {
   const std::string path = JoinPath(mountpoint_.path(), "program");
   union bpf_attr attr = {};

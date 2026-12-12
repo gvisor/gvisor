@@ -392,9 +392,11 @@ func copyInBPFAttr(t *kernel.Task, cmd int32, addr hostarch.Addr, size int) (lin
 		return nil, nil
 	}
 
-	if size > linux.BPF_ATTR_SIZE {
-		buf := t.CopyScratchBuffer(size - linux.BPF_ATTR_SIZE)
-		if _, err := t.CopyInBytes(addr+hostarch.Addr(linux.BPF_ATTR_SIZE), buf); err != nil {
+	for off := linux.BPF_ATTR_SIZE; off < size; {
+		tail := addr + hostarch.Addr(off)
+		n := min(size-off, int(hostarch.PageSize)-int(tail.PageOffset()))
+		buf := t.CopyScratchBuffer(n)
+		if _, err := t.CopyInBytes(tail, buf); err != nil {
 			return nil, err
 		}
 		for _, b := range buf {
@@ -402,8 +404,9 @@ func copyInBPFAttr(t *kernel.Task, cmd int32, addr hostarch.Addr, size int) (lin
 				return nil, linuxerr.E2BIG
 			}
 		}
-		size = linux.BPF_ATTR_SIZE
+		off += n
 	}
+	size = min(size, linux.BPF_ATTR_SIZE)
 
 	if size <= bpfAttr.SizeBytes() && bpfAttr.Packed() {
 		_, err := bpfAttr.CopyInN(t, addr, size)
