@@ -204,8 +204,9 @@ func TestDisabledRxStatsWhenNICDisabled(t *testing.T) {
 
 func TestPacketWithUnknownNetworkProtocolNumber(t *testing.T) {
 	nic := nic{
-		stats:   makeNICStats(tcpip.NICStats{}.FillIn()),
-		enabled: atomicbitops.FromBool(true),
+		NetworkLinkEndpoint: &fwdTestLinkEndpoint{},
+		stats:               makeNICStats(tcpip.NICStats{}.FillIn()),
+		enabled:             atomicbitops.FromBool(true),
 	}
 	// IPv4 isn't recognized since we haven't initialized the NIC with an IPv4
 	// endpoint.

@@ -84,7 +84,7 @@ func (d *discipline) dispatchLoop() {
 	s.AddWaker(&d.closeWaker)
 	defer s.Done()
 
-	var batch stack.PacketBufferList
+	var batch stack.QueuedPacketBatch
 	for {
 		switch w := s.Fetch(true); w {
 		case &d.newPacketWaker, &d.tokenWaker:
@@ -132,14 +132,12 @@ func (d *discipline) dispatchLoop() {
 				continue
 			}
 			d.mu.Unlock()
-			_, _ = d.lower.WritePackets(batch)
-			batch.Reset()
+			batch.Dispatch(d.lower)
 			d.mu.Lock()
 		}
 		if batch.Len() > 0 {
 			d.mu.Unlock()
-			_, _ = d.lower.WritePackets(batch)
-			batch.Reset()
+			batch.Dispatch(d.lower)
 			d.mu.Lock()
 		}
 		d.mu.Unlock()

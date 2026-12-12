@@ -56,6 +56,9 @@ func (p *bridgePort) ParseHeader(pkt *PacketBuffer) bool {
 
 // DeliverNetworkPacket implements stack.NetworkDispatcher.
 func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
+	if _, enabled := p.nic.accountRxPacket(pkt); !enabled {
+		return
+	}
 	bridge := p.bridge
 	eth := header.Ethernet(pkt.LinkHeader().Slice())
 	bridge.mu.RLock()
@@ -100,7 +103,7 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 				ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
 				Payload:            pkt.ToBuffer(),
 			})
-			port.nic.writeRawPacket(newPkt)
+			port.nic.writeRawPacket(newPkt, newPkt.Size())
 			newPkt.DecRef()
 		}
 	case entry.port != p:
@@ -109,7 +112,7 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 			ReserveHeaderBytes: int(destPort.nic.MaxHeaderLength()),
 			Payload:            pkt.ToBuffer(),
 		})
-		destPort.nic.writeRawPacket(newPkt)
+		destPort.nic.writeRawPacket(newPkt, newPkt.Size())
 		newPkt.DecRef()
 	}
 

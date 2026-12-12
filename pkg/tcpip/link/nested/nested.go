@@ -53,6 +53,16 @@ func (e *Endpoint) Init(child stack.LinkEndpoint, embedder stack.NetworkDispatch
 	e.embedder = embedder
 }
 
+// AdmitInboundPackets checks admission at the wrapped dispatcher.
+//
+// +checklocksexclude:e.mu
+func (e *Endpoint) AdmitInboundPackets(pkts stack.PacketBufferList) bool {
+	e.mu.RLock()
+	d := e.dispatcher
+	e.mu.RUnlock()
+	return stack.AdmitInboundPackets(d, pkts)
+}
+
 // DeliverNetworkPacket implements stack.NetworkDispatcher.
 //
 // +checklocksexclude:e.mu

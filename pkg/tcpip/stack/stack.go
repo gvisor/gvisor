@@ -1077,6 +1077,9 @@ type NICOptions struct {
 	// QDisc is the queue discipline to use for this NIC.
 	QDisc QueueingDiscipline
 
+	// DeferredTX, if set, credits transmissions when the driver completes them.
+	DeferredTX *DeferredTX
+
 	// DeliverLinkPackets specifies whether the NIC is responsible for
 	// delivering raw packets to packet sockets.
 	DeliverLinkPackets bool
@@ -1393,7 +1396,13 @@ type NICInfo struct {
 	// MTU is the maximum transmission unit.
 	MTU uint32
 
+	// Stats holds live counters that continue to change after enumeration.
 	Stats tcpip.NICStats
+
+	// Link counters at enumeration time.
+	RxPackets, RxBytes   uint64
+	TxPackets, TxBytes   uint64
+	RxDropped, TxDropped uint64
 
 	// NetworkStats holds the stats of each NetworkEndpoint bound to the NIC.
 	NetworkStats map[tcpip.NetworkProtocolNumber]NetworkEndpointStats
@@ -1475,6 +1484,15 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 		MulticastForwarding: make(map[tcpip.NetworkProtocolNumber]bool),
 		Kind:                nic.kind,
 	}
+
+	nic.packetStatsMu.Lock()
+	info.RxPackets = info.Stats.Rx.Packets.Value()
+	info.RxBytes = info.Stats.Rx.Bytes.Value()
+	info.TxPackets = info.Stats.Tx.Packets.Value()
+	info.TxBytes = info.Stats.Tx.Bytes.Value()
+	info.RxDropped = info.Stats.DisabledRx.Packets.Value()
+	info.TxDropped = info.Stats.TxPacketsDroppedNoBufferSpace.Value()
+	nic.packetStatsMu.Unlock()
 
 	for proto := range s.networkProtocols {
 		if forwarding, ok := forwardingValue(nic.forwarding, proto, id, "forwarding"); ok {
@@ -2891,11 +2909,12 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 
 	linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
 	opts := NICOptions{
-		Name:      nic.Name(),
-		Kind:      nic.kind,
-		Multicast: nic.multicast,
-		MinMTU:    nic.minMTU,
-		MaxMTU:    nic.maxMTU,
+		Name:       nic.Name(),
+		Kind:       nic.kind,
+		DeferredTX: nic.deferredTX,
+		Multicast:  nic.multicast,
+		MinMTU:     nic.minMTU,
+		MaxMTU:     nic.maxMTU,
 	}
 
 	deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)

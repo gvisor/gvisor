@@ -498,6 +498,26 @@ func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto 
 	c.ch1.InjectInbound(proto, pkt)
 }
 
+func TestBridgeLinkStatsCountEthernetFrames(t *testing.T) {
+	c := newDispatchTestContext(t, true)
+	const (
+		proto       = 55
+		payloadSize = 64
+		frameSize   = header.EthernetMinimumSize + payloadSize
+	)
+	before := c.s.NICInfo()[dispatchBridgeID]
+	if err := c.s.WritePacketToRemote(dispatchBridgeID, dispatchSrcAddr, proto, buffer.MakeWithData(make([]byte, payloadSize))); err != nil {
+		t.Fatalf("WritePacketToRemote: %v", err)
+	}
+	c.injectFromPort1(dispatchSrcAddr, dispatchBridgeAddr, proto, make([]byte, payloadSize))
+	info := c.s.NICInfo()[dispatchBridgeID]
+	rxPackets, txPackets := info.RxPackets-before.RxPackets, info.TxPackets-before.TxPackets
+	rxBytes, txBytes := info.RxBytes-before.RxBytes, info.TxBytes-before.TxBytes
+	if rxPackets != 1 || txPackets != 1 || rxBytes != payloadSize || txBytes != frameSize {
+		t.Errorf("bridge RX %d bytes/%d packets, TX %d bytes/%d packets, want RX %d bytes/1 packet, TX %d bytes/1 packet", rxBytes, rxPackets, txBytes, txPackets, payloadSize, frameSize)
+	}
+}
+
 type dispatchTest struct {
 	name string
 	dst  tcpip.LinkAddress
