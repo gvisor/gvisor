@@ -67,6 +67,58 @@ func TestClockResolution(t *testing.T) {
 	}
 }
 
+type readDuringMoveEndpoint struct {
+	*channel.Endpoint
+	tx stack.DeferredTX
+}
+
+// Capabilities completes a queued read while the destination NIC is being created.
+func (e *readDuringMoveEndpoint) Capabilities() stack.LinkEndpointCapabilities {
+	if !e.IsAttached() {
+		if pkt := e.Read(); pkt != nil {
+			e.tx.Complete(uint64(pkt.Size()))
+			pkt.DecRef()
+		}
+	}
+	return e.Endpoint.Capabilities()
+}
+
+func TestDeferredTXReadDuringNICMove(t *testing.T) {
+	src := stack.New(stack.Options{})
+	defer src.Destroy()
+	dst := stack.New(stack.Options{})
+	defer dst.Destroy()
+	ep := &readDuringMoveEndpoint{Endpoint: channel.New(1, 1500, "")}
+	if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Kind: "tun", DeferredTX: &ep.tx}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	const size = 64
+	if err := src.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, size))); err != nil {
+		t.Fatalf("WriteRawPacket: %v", err)
+	}
+	if got := src.NICInfo()[1].TxPackets; got != 0 {
+		t.Fatalf("TX before read = %d packets, want 0", got)
+	}
+	id, err := src.SetNICStack(1, dst)
+	if err != nil {
+		t.Fatalf("SetNICStack: %v", err)
+	}
+	if got := ep.NumQueued(); got != 0 {
+		t.Fatalf("queued frames after move = %d, want 0", got)
+	}
+	info := dst.NICInfo()[id]
+	if info.TxPackets != 1 || info.TxBytes != size {
+		t.Errorf("moved TX = %d packets/%d bytes, want 1/%d", info.TxPackets, info.TxBytes, size)
+	}
+	if err := dst.RemoveNIC(id); err != nil {
+		t.Fatalf("RemoveNIC: %v", err)
+	}
+	ep.tx.Complete(size)
+	if got := info.Stats.Tx.Packets.Value(); got != 1 {
+		t.Errorf("TX after final removal = %d packets, want 1", got)
+	}
+}
+
 func TestNICMTULimitsSurviveMove(t *testing.T) {
 	src := stack.New(stack.Options{})
 	defer src.Close()
