@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 type networkDispatcher func(tcpip.NetworkProtocolNumber, *stack.PacketBuffer)
@@ -236,8 +237,25 @@ func TestReadAfterNICRemoval(t *testing.T) {
 				t.Fatalf("SetIff: %v", err)
 			}
 			defer d.Release(ctx)
+			var notified waiter.EventMask
+			entry := waiter.NewFunctionEntry(waiter.AllEvents, func(mask waiter.EventMask) {
+				notified |= mask
+			})
+			d.EventRegister(&entry)
+			defer d.EventUnregister(&entry)
+			if n, err := d.ReadToWriter(io.Discard, 64); n != 0 || err != linuxerr.ErrWouldBlock {
+				t.Fatalf("empty read = (%d, %v), want (0, ErrWouldBlock)", n, err)
+			}
 			if err := s.RemoveNIC(1); err != nil {
 				t.Fatalf("RemoveNIC: %v", err)
+			}
+			if want := waiter.EventErr | waiter.EventHUp; notified != want {
+				t.Errorf("removal notified %#x, want %#x", notified, want)
+			}
+			for _, mask := range []waiter.EventMask{waiter.AllEvents, waiter.WritableEvents, waiter.ReadableEvents} {
+				if got := d.Readiness(mask); got != waiter.EventErr {
+					t.Errorf("Readiness(%#x) after removal = %#x, want EventErr", mask, got)
+				}
 			}
 			for _, count := range []int64{0, 64} {
 				if n, err := d.ReadToWriter(io.Discard, count); n != 0 || err != linuxerr.EBADFD {

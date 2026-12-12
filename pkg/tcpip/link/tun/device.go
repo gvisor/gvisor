@@ -58,6 +58,7 @@ type Device struct {
 	endpoint *tunEndpoint
 	// +checklocks:mu
 	notifyHandle *channel.NotificationHandle
+	closeEntry   waiter.Entry
 
 	// flags is set by SetIff and immutable for that association.
 	//
@@ -101,6 +102,7 @@ func (d *Device) Release(ctx context.Context) {
 	if d.endpoint != nil {
 		d.endpoint.Drain()
 		d.endpoint.RemoveNotify(d.notifyHandle)
+		d.endpoint.closeQueue.EventUnregister(&d.closeEntry)
 		d.endpoint.DecRef(ctx)
 		d.endpoint = nil
 	}
@@ -139,6 +141,8 @@ func (d *Device) SetIff(ctx context.Context, s *stack.Stack, name string, flags 
 
 	d.endpoint = endpoint
 	d.notifyHandle = d.endpoint.AddNotify(d)
+	d.closeEntry.Init(d, waiter.EventErr|waiter.EventHUp)
+	d.endpoint.closeQueue.EventRegister(&d.closeEntry)
 	d.flags = flags
 	return nil
 }
@@ -411,13 +415,20 @@ func (d *Device) Flags() Flags {
 // Readiness implements waiter.Waitable.Readiness.
 //
 // +checklocksexclude:d.mu
+// +checklocksexclude:d.endpoint.mu
 func (d *Device) Readiness(mask waiter.EventMask) waiter.EventMask {
-	if mask&waiter.ReadableEvents != 0 {
-		d.mu.RLock()
-		endpoint := d.endpoint
-		d.mu.RUnlock()
-		if endpoint != nil && endpoint.NumQueued() == 0 {
-			mask &= ^waiter.ReadableEvents
+	d.mu.RLock()
+	endpoint := d.endpoint
+	d.mu.RUnlock()
+	if endpoint != nil {
+		endpoint.mu.Lock()
+		closed := endpoint.closed
+		endpoint.mu.Unlock()
+		if closed {
+			return waiter.EventErr
+		}
+		if endpoint.NumQueued() == 0 {
+			mask &^= waiter.ReadableEvents
 		}
 	}
 	return mask & (waiter.ReadableEvents | waiter.WritableEvents)
@@ -426,6 +437,11 @@ func (d *Device) Readiness(mask waiter.EventMask) waiter.EventMask {
 // WriteNotify implements channel.Notification.WriteNotify.
 func (d *Device) WriteNotify() {
 	d.Notify(waiter.ReadableEvents)
+}
+
+// NotifyEvent forwards endpoint shutdown to the file's waiters.
+func (d *Device) NotifyEvent(mask waiter.EventMask) {
+	d.Notify(mask)
 }
 
 // tunEndpoint is the link endpoint for the NIC created by the tun device.
@@ -443,6 +459,7 @@ type tunEndpoint struct {
 	tx    stack.DeferredTX
 
 	driverRxDropped tcpip.StatCounter
+	closeQueue      waiter.Queue
 
 	mu endpointMutex `state:"nosave"`
 	// +checklocks:mu
@@ -482,6 +499,8 @@ func (e *tunEndpoint) setPersistent(v bool) error {
 	return nil
 }
 
+// Close detaches the endpoint and wakes all attached files.
+//
 // +checklocksexclude:e.mu
 func (e *tunEndpoint) Close() {
 	e.mu.Lock()
@@ -495,6 +514,7 @@ func (e *tunEndpoint) Close() {
 	action := e.onCloseAction
 	e.onCloseAction = nil
 	e.mu.Unlock()
+	e.closeQueue.Notify(waiter.EventErr | waiter.EventHUp)
 	if decref {
 		e.DecRef(context.Background())
 	}

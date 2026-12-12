@@ -142,7 +142,32 @@ func (fd *tunFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *tunFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	return fd.device.ReadToWriter(dst.Writer(ctx), dst.NumBytes())
+	writer := dst.Writer(ctx)
+	n, err := fd.device.ReadToWriter(writer, dst.NumBytes())
+	if err != linuxerr.ErrWouldBlock || fd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0 || opts.Flags&unix.RWF_NOWAIT != 0 {
+		return n, err
+	}
+	task, ok := ctx.(*kernel.Task)
+	if !ok || dst.IO != task.MemoryManager() {
+		return n, err
+	}
+
+	entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventErr | waiter.EventHUp)
+	fd.device.EventRegister(&entry)
+	defer fd.device.EventUnregister(&entry)
+	for {
+		n, err := fd.device.ReadToWriter(writer, dst.NumBytes())
+		switch err {
+		case linuxerr.EBADFD:
+			return 0, linuxerr.EFAULT
+		case linuxerr.ErrWouldBlock:
+			if err := task.Block(ch); err != nil {
+				return 0, err
+			}
+		default:
+			return n, err
+		}
+	}
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.

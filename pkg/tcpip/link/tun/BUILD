@@ -79,5 +79,6 @@ go_test(
         "//pkg/tcpip/link/channel",
         "//pkg/tcpip/stack",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )
