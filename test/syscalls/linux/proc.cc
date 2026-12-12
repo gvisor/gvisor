@@ -742,6 +742,8 @@ TEST(ProcPidMem, PositionedVectorsCrossSignedOffsetLimit) {
   auto memfd = ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/mem", O_RDWR));
   char byte = 0;
   struct iovec iov = {&byte, 1};
+  EXPECT_THAT(pread(memfd.get(), &byte, 1, INT64_MAX),
+              SyscallFailsWithErrno(EIO));
   EXPECT_THAT(preadv(memfd.get(), &iov, 1, INT64_MAX),
               SyscallFailsWithErrno(EIO));
   EXPECT_THAT(preadv(memfd.get(), &iov, 1, INT64_MIN),
@@ -952,6 +954,8 @@ TEST(ProcPidMem, AfterExit) {
   // Expect that we can't read anymore
   EXPECT_THAT(pread(memfd.get(), &output, sizeof(output),
                     reinterpret_cast<off_t>(&expected)),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pwrite(writer.get(), output, sizeof(output), INT64_MAX),
               SyscallSucceedsWithValue(0));
   struct iovec iov = {output, sizeof(output)};
   EXPECT_THAT(preadv(memfd.get(), &iov, 1, INT64_MAX),

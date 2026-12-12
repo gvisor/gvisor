@@ -141,6 +141,51 @@ TEST_F(KmsgTest, PositionedIOUsesTheOpenCursorRegardlessOfOffset) {
               SyscallFailsWithErrno(EAGAIN));
 }
 
+TEST_F(KmsgTest, ScalarValidationPrecedesPositionOverflow) {
+  char byte = 'v';
+  EXPECT_THAT(pread(-1, &byte, 1, -1), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(pwrite(-1, &byte, 1, -1), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(pread(writer_.get(), &byte, 1, kMaxOffset),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(pwrite(reader_.get(), &byte, 1, kMaxOffset),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(syscall(SYS_read, writer_.get(), MAP_FAILED, 1),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(syscall(SYS_write, reader_.get(), MAP_FAILED, 1),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(syscall(SYS_pread64, reader_.get(), MAP_FAILED, 1, kMaxOffset),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_pwrite64, writer_.get(), MAP_FAILED, 1, kMaxOffset),
+              SyscallFailsWithErrno(EFAULT));
+
+  const FileDescriptor path = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevice, O_PATH));
+  EXPECT_THAT(syscall(SYS_read, path.get(), MAP_FAILED, 1),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(syscall(SYS_pread64, path.get(), MAP_FAILED, 1, kMaxOffset),
+              SyscallFailsWithErrno(EBADF));
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor r(fds[0]);
+  const FileDescriptor w(fds[1]);
+  EXPECT_THAT(syscall(SYS_pread64, w.get(), MAP_FAILED, 1, kMaxOffset),
+              SyscallFailsWithErrno(ESPIPE));
+  EXPECT_THAT(syscall(SYS_pwrite64, r.get(), MAP_FAILED, 1, kMaxOffset),
+              SyscallFailsWithErrno(ESPIPE));
+}
+
+TEST_F(KmsgTest, ScalarAccessChecksUseTheEntireUserRange) {
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kPrintk, O_RDWR));
+  EXPECT_THAT(syscall(SYS_read, fd.get(), kPageSize, kMaxOffset),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_write, fd.get(), kPageSize, kMaxOffset),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_pread64, fd.get(), kPageSize, kMaxOffset, 1L),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_pwrite64, fd.get(), kPageSize, kMaxOffset, 1L),
+              SyscallFailsWithErrno(EFAULT));
+}
+
 TEST_F(KmsgTest, PositionedVectorOverflowPreservesDeviceLogAndCursor) {
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   char marker[] = "vw";
@@ -579,6 +624,10 @@ TEST_F(KmsgTest, SysctlChecksScalarPositionBeforeTruncatingCount) {
   EXPECT_THAT(syscall(SYS_read, fd.get(), buf, limit + 1),
               SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(syscall(SYS_write, fd.get(), buf, limit + 1),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_pread64, fd.get(), buf, limit + 1, offset),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_pwrite64, fd.get(), buf, limit + 1, offset),
               SyscallFailsWithErrno(EINVAL));
   struct iovec iov = {buf, limit + 1};
   EXPECT_THAT(readv(fd.get(), &iov, 1), SyscallFailsWithErrno(ENOMEM));
