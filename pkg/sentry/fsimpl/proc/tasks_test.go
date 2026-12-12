@@ -314,7 +314,7 @@ func TestProcKmsgConsumesSyslog(t *testing.T) {
 	}
 }
 
-func TestKmsgLastDescriptorWakesReader(t *testing.T) {
+func TestKmsgReadSurvivesLastDescriptorClose(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
 	if err := memdev.Register(s.VFS); err != nil {
@@ -325,6 +325,11 @@ func TestKmsgLastDescriptorWakesReader(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("mknod kmsg: %v", err)
 	}
+	writer, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot("/kmsg"), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatalf("open writer: %v", err)
+	}
+	defer writer.DecRef(s.Ctx)
 	for _, path := range []string{"/kmsg", "/proc/kmsg"} {
 		t.Run(path, func(t *testing.T) {
 			fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &vfs.OpenOptions{Flags: linux.O_RDONLY})
@@ -338,7 +343,8 @@ func TestKmsgLastDescriptorWakesReader(t *testing.T) {
 			if err != nil {
 				t.Fatalf("install descriptors: %v", err)
 			}
-			buf := usermem.BytesIOSequence(make([]byte, 4096))
+			data := make([]byte, 4096)
+			buf := usermem.BytesIOSequence(data)
 			for {
 				n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{})
 				if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
@@ -373,11 +379,24 @@ func TestKmsgLastDescriptorWakesReader(t *testing.T) {
 			closeFD(fds[1])
 			select {
 			case <-ch:
+				t.Fatal("last close woke the reader")
 			default:
-				t.Fatal("last close did not wake a blocked read")
 			}
-			if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.EBADF, err) {
-				t.Errorf("retry after last close: got %v, want EBADF", err)
+			if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+				t.Fatalf("retry after last close: got %v, want EAGAIN", err)
+			}
+			const marker = "message after close\n"
+			if n, err := writer.Write(s.Ctx, usermem.BytesIOSequence([]byte(marker)), vfs.WriteOptions{}); err != nil || n != int64(len(marker)) {
+				t.Fatalf("write: got %d, %v", n, err)
+			}
+			select {
+			case <-ch:
+			default:
+				t.Fatal("new record did not wake the reader")
+			}
+			n, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{})
+			if err != nil || !bytes.HasSuffix(data[:n], []byte(marker)) {
+				t.Errorf("retry after write: got %q, %v, want suffix %q", data[:n], err, marker)
 			}
 		})
 	}
