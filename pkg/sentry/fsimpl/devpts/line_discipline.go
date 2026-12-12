@@ -128,6 +128,11 @@ type lineDiscipline struct {
 	// replicaWaiter is used to wait on the replica end of the TTY.
 	replicaWaiter waiter.Queue
 
+	// readMu serializes replica reads so concurrent readers cannot split a
+	// VMIN-sized record, like Linux n_tty atomic_read_lock; holds one token
+	// when idle; re-created after restore.
+	readMu chan struct{} `state:"nosave"`
+
 	// terminal is the terminal linked to this lineDiscipline.
 	terminal *Terminal
 
@@ -153,6 +158,8 @@ func newLineDiscipline(termios linux.KernelTermios, terminal *Terminal) *lineDis
 	}
 	ld.inQueue.transformer = &inputQueueTransformer{}
 	ld.outQueue.transformer = &outputQueueTransformer{}
+	ld.readMu = make(chan struct{}, 1)
+	ld.readMu <- struct{}{}
 	return &ld
 }
 
@@ -204,6 +211,7 @@ func (l *lineDiscipline) setTermios2(task *kernel.Task, args arch.SyscallArgumen
 	}
 
 	l.termiosMu.Lock()
+	oldReady := l.replicaReadinessLocked()
 	oldCanonEnabled := l.termios.LEnabled(linux.ICANON)
 	l.termios = t
 
@@ -215,11 +223,10 @@ func (l *lineDiscipline) setTermios2(task *kernel.Task, args arch.SyscallArgumen
 		l.inQueue.pushWaitBufLocked(l)
 		l.inQueue.readable = len(l.inQueue.readBuf) > 0
 		l.inQueue.mu.Unlock()
-		l.termiosMu.Unlock()
-		l.replicaWaiter.Notify(waiter.ReadableEvents)
-	} else {
-		l.termiosMu.Unlock()
 	}
+	newReady := l.replicaReadinessLocked()
+	l.termiosMu.Unlock()
+	l.notifyNewlyReadable(oldReady, newReady)
 
 	return 0, nil
 }
@@ -244,6 +251,7 @@ func (l *lineDiscipline) setTermios(task *kernel.Task, args arch.SyscallArgument
 	}
 
 	l.termiosMu.Lock()
+	oldReady := l.replicaReadinessLocked()
 	oldCanonEnabled := l.termios.LEnabled(linux.ICANON)
 	l.termios.FromTermios(t)
 
@@ -255,11 +263,10 @@ func (l *lineDiscipline) setTermios(task *kernel.Task, args arch.SyscallArgument
 		l.inQueue.pushWaitBufLocked(l)
 		l.inQueue.readable = len(l.inQueue.readBuf) > 0
 		l.inQueue.mu.Unlock()
-		l.termiosMu.Unlock()
-		l.replicaWaiter.Notify(waiter.ReadableEvents)
-	} else {
-		l.termiosMu.Unlock()
 	}
+	newReady := l.replicaReadinessLocked()
+	l.termiosMu.Unlock()
+	l.notifyNewlyReadable(oldReady, newReady)
 
 	return 0, nil
 }
@@ -310,7 +317,59 @@ func (l *lineDiscipline) masterReadiness() waiter.EventMask {
 func (l *lineDiscipline) replicaReadiness() waiter.EventMask {
 	l.termiosMu.RLock()
 	defer l.termiosMu.RUnlock()
-	return l.outQueue.writeReadiness(&l.termios) | l.inQueue.readReadiness(&l.termios)
+	return l.replicaReadinessLocked()
+}
+
+// +checklocksread:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
+func (l *lineDiscipline) replicaReadinessLocked() waiter.EventMask {
+	res := l.outQueue.writeReadiness(&l.termios)
+	if l.termios.LEnabled(linux.ICANON) {
+		return res | l.inQueue.readReadiness(&l.termios)
+	}
+	// In non-canonical mode, readiness depends on VMIN and VTIME.
+	vmin := l.termios.ControlCharacters[linux.VMIN]
+	vtime := l.termios.ControlCharacters[linux.VTIME]
+	switch {
+	case vmin == 0 && vtime == 0:
+		// Case D: reads never block, but poll reports input only
+		// once a byte is queued.
+		if l.inQueue.readBufLen() > 0 {
+			res |= waiter.ReadableEvents
+		}
+	case vtime == 0:
+		// Reads block until at least VMIN bytes are available.
+		if l.inQueue.readBufLen() >= int(vmin) {
+			res |= waiter.ReadableEvents
+		}
+	default:
+		// VTIME > 0 (cases A and C): reads are ready once any input
+		// byte is available, even if fewer than VMIN bytes arrive
+		// before the timer expires.
+		if l.inQueue.readBufLen() > 0 {
+			res |= waiter.ReadableEvents
+		}
+	}
+	return res
+}
+
+// notifyNewlyReadable notifies replica readers if a termios change made
+// already-queued input readable. A VMIN or VTIME change can make
+// already-queued input readable without another write, so a reader blocked
+// waiting for input must be woken even though no new bytes arrived.
+// Both samples are taken under the same exclusive termios lock.
+//
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.replicaWaiter.mu
+func (l *lineDiscipline) notifyNewlyReadable(oldReady, newReady waiter.EventMask) {
+	if oldReady&waiter.ReadableEvents != 0 {
+		return
+	}
+	if newReady&waiter.ReadableEvents != 0 {
+		l.replicaWaiter.Notify(waiter.ReadableEvents)
+	}
 }
 
 // +checklocksexclude:l.inQueue.mu
@@ -324,32 +383,17 @@ func (l *lineDiscipline) inputQueueReadSize(t *kernel.Task, io usermem.IO, args 
 // +checklocksexclude:l.masterWaiter.mu
 // +checklocksexclude:l.replicaWaiter.mu
 func (l *lineDiscipline) inputQueueRead(ctx context.Context, dst usermem.IOSequence) (int64, error) {
-	l.termiosMu.RLock()
-	// Replica never reads in packet mode.
-	n, pushed, notifyEcho, err := l.inQueue.read(ctx, dst, l, false /* packet */)
-	isCanon := l.termios.LEnabled(linux.ICANON)
-	l.termiosMu.RUnlock()
-	if err != nil {
+	// The queue unit tests exercise the shared production path through this wrapper.
+	n, canon, _, _, _, err := l.readInputOnce(ctx, dst)
+	if err != nil && n == 0 {
 		return 0, err
 	}
 	if n > 0 {
-		if notifyEcho {
-			l.masterWaiter.Notify(waiter.ReadableEvents | waiter.WritableEvents)
-		} else {
-			l.masterWaiter.Notify(waiter.WritableEvents)
-		}
-		if pushed {
-			l.replicaWaiter.Notify(waiter.ReadableEvents)
-		}
 		return n, nil
 	}
-	if notifyEcho {
-		l.masterWaiter.Notify(waiter.ReadableEvents)
-	}
-	if !pushed && isCanon {
+	if canon {
 		return 0, nil // EOF
 	}
-
 	return 0, linuxerr.ErrWouldBlock
 }
 
@@ -399,9 +443,9 @@ func (l *lineDiscipline) outputQueueRead(ctx context.Context, dst usermem.IOSequ
 	}
 	l.termiosMu.RLock()
 	// Ignore notifyEcho, as it cannot happen when reading from the output queue.
-	n, pushed, _, err := l.outQueue.read(ctx, dst, l, l.packet)
+	n, pushed, _, _, err := l.outQueue.read(ctx, dst, l, l.packet)
 	l.termiosMu.RUnlock()
-	if err != nil {
+	if err != nil && n == 0 {
 		return 0, err
 	}
 	if n > 0 {

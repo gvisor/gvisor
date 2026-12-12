@@ -26,7 +26,9 @@ go_library(
         "queue.go",
         "replica.go",
         "root_inode_refs.go",
+        "save_restore.go",
         "terminal.go",
+        "vmin.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
@@ -60,8 +62,13 @@ go_test(
     embed = [":devpts"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
+        "//pkg/safemem",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/vfs",
         "//pkg/usermem",
         "//pkg/waiter",
     ],
