@@ -584,7 +584,7 @@ func (tx *DeferredTX) Complete(size uint64) {
 	tx.mu.RUnlock()
 	if n != nil {
 		n.stats.packetStatsMu.RLock()
-		n.stats.tx.recordPacket(size)
+		n.stats.tx.recordPackets(1, size)
 		n.stats.packetStatsMu.RUnlock()
 	}
 }
@@ -596,8 +596,7 @@ func (n *nic) accountTx(packets, bytes, dropped int) {
 	}
 	n.stats.packetStatsMu.RLock()
 	if countPackets {
-		n.stats.tx.packets.IncrementBy(uint64(packets))
-		n.stats.tx.bytes.IncrementBy(uint64(bytes))
+		n.stats.tx.recordPackets(uint64(packets), uint64(bytes))
 	}
 	if dropped != 0 {
 		n.stats.txPacketsDroppedNoBufferSpace.IncrementBy(uint64(dropped))
@@ -632,9 +631,9 @@ func (b *QueuedPacketBatch) Dispatch(lower LinkWriter) {
 	b.Reset()
 }
 
-func (stats *multiCounterNICPacketStats) recordPacket(size uint64) {
+func (stats *multiCounterNICPacketStats) recordPackets(packets, size uint64) {
 	stats.bytes.IncrementBy(size)
-	stats.packets.Increment()
+	stats.packets.IncrementBy(packets)
 }
 
 // setSpoofing enables or disables address spoofing.
@@ -986,28 +985,32 @@ func AdmitInboundPackets(d NetworkDispatcher, pkts PacketBufferList) bool {
 		return true
 	}
 	for _, pkt := range pkts.AsSlice() {
-		n.stats.disabledRx.recordPacket(uint64(pkt.Size()))
+		n.stats.disabledRx.recordPackets(1, uint64(pkt.Size()))
 	}
 	return false
 }
 
 func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool) {
+	packets := uint64(1) + uint64(pkt.groMergedPackets)
+	size := uint64(pkt.Data().Size()) + uint64(pkt.groStrippedBytes)
+	if packets > 1 {
+		pkt.groMergedPackets = 0
+		pkt.groStrippedBytes = 0
+	}
 	if !n.Enabled() {
-		n.stats.disabledRx.packets.Increment()
-		n.stats.disabledRx.bytes.IncrementBy(uint64(pkt.Data().Size()))
+		n.stats.disabledRx.recordPackets(packets, size)
 		return 0, false
 	}
 
 	caps := n.NetworkLinkEndpoint.Capabilities()
-	size := uint64(pkt.Data().Size())
 	_, bridge := n.NetworkLinkEndpoint.(*BridgeEndpoint)
 	if !bridge && caps&CapabilityLoopback == 0 && pkt.headers[linkHeader].length != 0 && n.NetworkLinkEndpoint.ARPHardwareType() == header.ARPHardwareEther {
-		size += uint64(pkt.headers[linkHeader].length)
+		size += packets * uint64(pkt.headers[linkHeader].length)
 	}
 	n.stats.packetStatsMu.RLock()
-	n.stats.rx.recordPacket(size)
+	n.stats.rx.recordPackets(packets, size)
 	if caps&CapabilityLoopback != 0 {
-		n.stats.tx.recordPacket(size)
+		n.stats.tx.recordPackets(packets, size)
 	}
 	n.stats.packetStatsMu.RUnlock()
 	return caps, true

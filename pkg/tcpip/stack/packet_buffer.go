@@ -174,6 +174,9 @@ type PacketBuffer struct {
 	// coalesced into an incoming packet, or zero.
 	GROSegmentSize uint16
 
+	groMergedPackets uint32
+	groStrippedBytes uint32
+
 	// NetworkPacketInfo holds an incoming packet's network-layer information.
 	NetworkPacketInfo NetworkPacketInfo
 
@@ -387,6 +390,13 @@ func (pk *PacketBuffer) headerView(typ headerType) buffer.View {
 		panic("PullUp failed")
 	}
 	return v
+}
+
+func (pk *PacketBuffer) MergeGROPacket(pkt *PacketBuffer, headerBytes int) {
+	pk.groMergedPackets++
+	pk.groStrippedBytes += uint32(headerBytes)
+	pkt.Data().TrimFront(headerBytes)
+	pk.Data().Merge(pkt.Data())
 }
 
 // Clone makes a semi-deep copy of pk. The underlying packet payload is
