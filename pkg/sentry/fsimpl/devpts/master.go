@@ -109,7 +109,7 @@ var _ vfs.FileDescriptionImpl = (*masterFileDescription)(nil)
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (mfd *masterFileDescription) Release(ctx context.Context) {
-	mfd.inode.root.masterClose(ctx, mfd.t)
+	mfd.releaseMaster(ctx)
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -203,20 +203,19 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		return 0, mfd.t.ld.setWindowSize(t, args)
 	case linux.TIOCSCTTY:
 		// Make the given terminal the controlling terminal of the
-		// calling process.
+		// calling process. N.B. TIOCSCTTY on the master actually makes
+		// the replica end the controlling terminal.
 		steal := args[2].Int() == 1
-		return 0, t.ThreadGroup().SetControllingTTY(ctx, mfd.t.masterKTTY, steal, mfd.vfsfd.IsReadable())
+		return 0, mfd.masterSetControllingTTY(ctx, t.ThreadGroup(), steal)
 	case linux.TIOCNOTTY:
-		// Release this process's controlling terminal.
-		return 0, t.ThreadGroup().ReleaseControllingTTY(ctx, mfd.t.masterKTTY)
+		// TIOCNOTTY on a master descriptor fails with ENOTTY because
+		// the controlling terminal is the replica end.
+		return 0, linuxerr.ENOTTY
 	case linux.TIOCGPGRP:
 		// Get the foreground process group id.
-		pgid, err := t.ThreadGroup().ForegroundProcessGroupID(mfd.t.masterKTTY)
-		if err != nil {
-			return 0, err
-		}
+		pgid := mfd.masterForegroundProcessGroupID(t)
 		ret := primitive.Int32(pgid)
-		_, err = ret.CopyOut(t, args[2].Pointer())
+		_, err := ret.CopyOut(t, args[2].Pointer())
 		return 0, err
 	case linux.TIOCSPGRP:
 		// Set the foreground process group id.
@@ -224,7 +223,7 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		if _, err := pgid.CopyIn(t, args[2].Pointer()); err != nil {
 			return 0, err
 		}
-		return 0, t.ThreadGroup().SetForegroundProcessGroupID(ctx, mfd.t.masterKTTY, kernel.ProcessGroupID(pgid))
+		return 0, mfd.masterSetForegroundProcessGroupID(ctx, t.ThreadGroup(), kernel.ProcessGroupID(pgid))
 	case linux.TIOCGSID:
 		// Get the session id. N.B. TIOCGSID on the master returns the
 		// session of the replica end, and does not require the caller

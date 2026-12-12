@@ -128,6 +128,11 @@ type lineDiscipline struct {
 	// replicaWaiter is used to wait on the replica end of the TTY.
 	replicaWaiter waiter.Queue
 
+	// readMu serializes replica reads so concurrent readers cannot split a
+	// VMIN-sized record, like Linux n_tty atomic_read_lock; holds one token
+	// when idle; re-created after restore.
+	readMu chan struct{} `state:"nosave"`
+
 	// terminal is the terminal linked to this lineDiscipline.
 	terminal *Terminal
 
@@ -153,6 +158,8 @@ func newLineDiscipline(termios linux.KernelTermios, terminal *Terminal) *lineDis
 	}
 	ld.inQueue.transformer = &inputQueueTransformer{}
 	ld.outQueue.transformer = &outputQueueTransformer{}
+	ld.readMu = make(chan struct{}, 1)
+	ld.readMu <- struct{}{}
 	return &ld
 }
 
@@ -310,7 +317,31 @@ func (l *lineDiscipline) masterReadiness() waiter.EventMask {
 func (l *lineDiscipline) replicaReadiness() waiter.EventMask {
 	l.termiosMu.RLock()
 	defer l.termiosMu.RUnlock()
-	return l.outQueue.writeReadiness(&l.termios) | l.inQueue.readReadiness(&l.termios)
+	res := l.outQueue.writeReadiness(&l.termios)
+	if l.termios.LEnabled(linux.ICANON) {
+		return res | l.inQueue.readReadiness(&l.termios)
+	}
+	// In non-canonical mode, readiness depends on VMIN and VTIME.
+	vmin := l.termios.ControlCharacters[linux.VMIN]
+	vtime := l.termios.ControlCharacters[linux.VTIME]
+	switch {
+	case vmin == 0 && vtime == 0:
+		// Case D: reads never block, so the replica is always readable.
+		res |= waiter.ReadableEvents
+	case vtime == 0:
+		// Reads block until at least VMIN bytes are available.
+		if l.inQueue.readBufLen() >= int(vmin) {
+			res |= waiter.ReadableEvents
+		}
+	default:
+		// VTIME > 0 (cases A and C): reads are ready once any input
+		// byte is available, even if fewer than VMIN bytes arrive
+		// before the timer expires.
+		if l.inQueue.readBufLen() > 0 {
+			res |= waiter.ReadableEvents
+		}
+	}
+	return res
 }
 
 // +checklocksexclude:l.inQueue.mu

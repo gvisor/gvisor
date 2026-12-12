@@ -86,6 +86,19 @@ func (q *queue) readReadiness(t *linux.KernelTermios) waiter.EventMask {
 	return waiter.EventMask(0)
 }
 
+// readBufLen returns the number of bytes readable from q, or 0 if q is
+// not readable.
+//
+// +checklocksexclude:q.mu
+func (q *queue) readBufLen() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.readable {
+		return len(q.readBuf)
+	}
+	return 0
+}
+
 // writeReadiness returns whether q is ready to be written to.
 //
 // +checklocksexclude:q.mu
