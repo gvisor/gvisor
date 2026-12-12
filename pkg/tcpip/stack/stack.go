@@ -94,6 +94,10 @@ type Stack struct {
 	// routeTable is a list of routes sorted by prefix length, longest (most specific) first.
 	// +checklocks:routeMu
 	routeTable tcpip.RouteList `state:"nosave"`
+	// +checklocks:routeMu
+	fibRules fibRules
+
+	fib fibState
 
 	mu stackRWMutex `state:"nosave"`
 	// +checklocks:mu
@@ -936,6 +940,7 @@ func (s *Stack) SetRouteTable(table []tcpip.Route) {
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
 	s.routeTable.Reset()
+	s.fib.routesChanged()
 	for _, r := range table {
 		s.addRouteLocked(&r)
 	}
@@ -961,16 +966,7 @@ func (s *Stack) AddRoute(route tcpip.Route) {
 
 // +checklocks:s.routeMu
 func (s *Stack) addRouteLocked(route *tcpip.Route) {
-	route.Destination = route.Destination.Masked()
-	routePrefix := route.Destination.Bits()
-	n := s.routeTable.Front()
-	for ; n != nil; n = n.Next() {
-		if n.Destination.Bits() < routePrefix {
-			s.routeTable.InsertBefore(n, route)
-			return
-		}
-	}
-	s.routeTable.PushBack(route)
+	s.insertRouteLocked(route, false)
 }
 
 // RemoveRoutes removes matching routes from the route table, it
@@ -992,6 +988,9 @@ func (s *Stack) removeRoutesLocked(match func(tcpip.Route) bool) int {
 			count++
 		}
 		route = next
+	}
+	if count != 0 {
+		s.fib.routesChanged()
 	}
 	return count
 }
@@ -1157,6 +1156,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		}
 	}
 	s.nics[id] = n
+	s.nicsChanged()
 	if n.kind == "tun" {
 		s.preservedNICs[id] = n
 	}
@@ -1261,6 +1261,7 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 		return nil, &tcpip.ErrUnknownNICID{}
 	}
 	delete(s.nics, id)
+	s.nicsChanged()
 	delete(s.preservedNICs, id)
 
 	if nic.Primary != nil {
@@ -1279,15 +1280,8 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 		}
 	}
 
-	// Remove routes in-place. n tracks the number of routes written.
 	s.routeMu.Lock()
-	for r := s.routeTable.Front(); r != nil; {
-		next := r.Next()
-		if r.NIC == id {
-			s.routeTable.Remove(r)
-		}
-		r = next
-	}
+	s.removeRoutesLocked(func(r tcpip.Route) bool { return r.NIC == id })
 	s.routeMu.Unlock()
 
 	if s.loopbackNIC == nic {
@@ -1788,7 +1782,7 @@ func isNICForwarding(nic *nic, proto tcpip.NetworkProtocolNumber) bool {
 //
 // +checklocksread:s.mu
 func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, localAddr, remoteAddr, srcHint, gateway netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool, mtu uint32) *Route {
-	for _, aNIC := range s.nics {
+	for _, aNIC := range s.sourceNICOrderRLocked() {
 		addressEndpoint := s.getAddressEP(aNIC, localAddr, remoteAddr, srcHint, netProto)
 		if addressEndpoint == nil {
 			continue
@@ -1804,15 +1798,18 @@ func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, 
 // FindRoute creates a route to the given destination address, leaving through
 // the given NIC and local address (if provided).
 //
-// If a NIC is not specified, the returned route will leave through the same
-// NIC as the NIC that has the local address assigned when forwarding is
-// disabled. If forwarding is enabled and the NIC is unspecified, the route may
-// leave through any interface unless the route is link-local.
+// Global IP routes can use a local source assigned to another interface.
+// An explicit NIC still restricts which egress routes can be selected.
 //
 // If no local address is provided, the stack will select a local address. If no
 // remote address is provided, the stack will use a remote address equal to the
 // local address.
 func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
+	return s.FindRouteFlow(RouteFlow{}, id, localAddr, remoteAddr, netProto, multicastLoop)
+}
+
+// FindRouteFlow creates a route using policy routing selectors.
+func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1860,19 +1857,17 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 	}
 
 	onlyGlobalAddresses := !header.IsV6LinkLocalUnicastAddress(localAddr) && !isLinkLocal
+	weakHost := needRoute && localAddr.IsValid() && onlyGlobalAddresses && (netProto == header.IPv4ProtocolNumber || netProto == header.IPv6ProtocolNumber) && !localAddr.IsLoopback()
 
 	// Find a route to the remote with the route table.
 	var chosenRoute tcpip.Route
+	lookup := newRouteLookup(flow, id, localAddr, remoteAddr, netProto)
 	if r := func() *Route {
 		s.routeMu.RLock()
 		defer s.routeMu.RUnlock()
 
-		for route := s.routeTable.Front(); route != nil; route = route.Next() {
-			if remoteAddr.IsValid() && !route.Destination.Contains(remoteAddr) {
-				continue
-			}
-
-			nic, ok := s.nics[route.NIC]
+		for route := range s.fibRoutes(&lookup) {
+			nic, ok := s.nics[route.NIC] // +checklocksforce: the outer lookup holds s.mu
 			if !ok || !nic.Enabled() {
 				continue
 			}
@@ -1889,20 +1884,14 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 					}
 					return r
 				}
+				if weakHost {
+					if r := s.weakHostRouteRLocked(nic, localAddr, remoteAddr, route, netProto, multicastLoop); r != nil { // +checklocksforce: the outer lookup holds s.mu
+						return r
+					}
+				}
 			}
 
-			// If the stack has forwarding enabled, we haven't found a valid route to
-			// the remote address yet, and we are routing locally generated traffic,
-			// keep track of the first valid route. We keep iterating because we
-			// prefer routes that let us use a local address that is assigned to the
-			// outgoing interface. There is no requirement to do this from any RFC
-			// but simply a choice made to better follow a strong host model which
-			// the netstack follows at the time of writing.
-			//
-			// Note that for incoming traffic that we are forwarding (for which the
-			// NIC and local address are unspecified), we do not keep iterating, as
-			// there is no reason to prefer routes that let us use a local address
-			// when routing forwarded (as opposed to locally-generated) traffic.
+			// Keep the first forwarding route as a fallback for local traffic.
 			locallyGenerated := (id != 0 || localAddr != netip.Addr{})
 			if onlyGlobalAddresses && chosenRoute.Equal(tcpip.Route{}) && isNICForwarding(nic, netProto) {
 				if locallyGenerated {
@@ -1910,7 +1899,7 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 					continue
 				}
 
-				if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, localAddr, remoteAddr, route.SourceHint, route.Gateway, netProto, multicastLoop, route.MTU); r != nil {
+				if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, localAddr, remoteAddr, route.SourceHint, route.Gateway, netProto, multicastLoop, route.MTU); r != nil { // +checklocksforce: the outer lookup holds s.mu
 					return r
 				}
 			}
@@ -1919,6 +1908,10 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 		return nil
 	}(); r != nil {
 		return r, nil
+	}
+
+	if lookup.err != nil && chosenRoute.Equal(tcpip.Route{}) {
+		return nil, lookup.err
 	}
 
 	if !chosenRoute.Equal(tcpip.Route{}) {
@@ -2341,6 +2334,7 @@ func (s *Stack) ResetConfig() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nics = nics
+	s.nicsChanged()
 	s.loopbackNIC = nil
 	s.nicIDGen.Store(0)
 }
@@ -2365,6 +2359,7 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 	for id, nic := range nics {
 		nic.stack = s
 		s.nics[id] = nic
+		s.nicsChanged()
 		if nic.IsLoopback() {
 			s.loopbackNIC = nic
 		} else if s.externalNetworkingDisabled {
@@ -2383,6 +2378,7 @@ func (s *Stack) Restore() {
 	for id, nic := range s.preservedNICs {
 		nic.stack = s
 		s.nics[id] = nic
+		s.nicsChanged()
 		nic.NetworkLinkEndpoint.SetOnCloseAction(func() {
 			s.RemoveNIC(id)
 		})
