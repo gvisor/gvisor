@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 // HandleUserFault handles an application page fault. sp is the faulting
@@ -40,6 +41,9 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
 	if !ok {
 		return linuxerr.EFAULT
+	}
+	if delay := mm.mf.SwapDelay(ctx, pgalloc.MemoryCgroupChargeFromContext(ctx).ID()); delay > 0 {
+		ctx.BlockWithTimeout(nil, true, delay)
 	}
 
 	// Don't bother trying existingPMAsLocked; in most cases, if we did have
