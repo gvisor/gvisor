@@ -887,8 +887,23 @@ type vmInt32File struct {
 
 var _ vfs.WritableDynamicBytesSource = (*vmInt32File)(nil)
 
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+//
+// In Linux, proc_sys_permission/test_perm restricts write access to
+// root for files with mode 0644, without a CAP_DAC_OVERRIDE bypass, and
+// rejects execute access.
+func (*vmInt32File) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() || (ats.MayWrite() && creds.EffectiveKUID != auth.RootKUID) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
 // Write implements vfs.WritableDynamicBytesSource.Write.
 func (f *vmInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if auth.CredentialsFromContext(ctx).EffectiveKUID != auth.RootKUID {
+		return 0, linuxerr.EPERM
+	}
 	count := src.NumBytes()
 	if count == 0 || offset != 0 {
 		return count, nil

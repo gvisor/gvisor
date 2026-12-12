@@ -1023,6 +1023,106 @@ func TestSysVMInvalidWrites(t *testing.T) {
 	}
 }
 
+// TestSysVMPermissions checks open-time and write-time credential enforcement on VM sysctls.
+func TestSysVMPermissions(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	unpriv := auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace)
+	withOverride := auth.NewUserCredentials(1000, 1000, nil, &auth.TaskCapabilities{
+		PermittedCaps: auth.AllCapabilities,
+		EffectiveCaps: auth.AllCapabilities,
+		BoundingCaps:  auth.AllCapabilities,
+	}, s.Creds.UserNamespace)
+	fsuidRoot := unpriv.Fork()
+	fsuidRoot.FilesystemKUID = auth.RootKUID
+	rootNoCaps := s.Creds.Fork()
+	rootNoCaps.PermittedCaps = 0
+	rootNoCaps.EffectiveCaps = 0
+	rootNoCaps.FilesystemKUID = 1000
+
+	for _, name := range []string{"max_map_count", "overcommit_memory", "overcommit_ratio"} {
+		t.Run(name, func(t *testing.T) {
+			sysctlPath := "/proc/sys/vm/" + name
+			stat, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(sysctlPath), &vfs.StatOptions{Mask: linux.STATX_MODE})
+			if err != nil {
+				t.Fatalf("StatAt(%q): %v", sysctlPath, err)
+			}
+			if got := stat.Mode & 0777; got != 0644 {
+				t.Errorf("%s mode = %#o, want 0644", sysctlPath, got)
+			}
+
+			fd := openVMSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte("1")), 0, vfs.WriteOptions{}); n != 1 || err != nil {
+				t.Fatalf("PWrite(1) = (%d, %v), want (1, nil)", n, err)
+			}
+
+			for _, tc := range []struct {
+				label string
+				creds *auth.Credentials
+			}{
+				{"unpriv", unpriv},
+				{"cap_dac_override", withOverride},
+				{"fsuid_root", fsuidRoot},
+			} {
+				if openFD, err := s.VFS.OpenAt(s.Ctx, tc.creds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDWR}); !linuxerr.Equals(linuxerr.EACCES, err) {
+					if openFD != nil {
+						openFD.DecRef(s.Ctx)
+					}
+					t.Errorf("%s OpenAt(O_RDWR) = %v, want EACCES", tc.label, err)
+				}
+				roFD, err := s.VFS.OpenAt(s.Ctx, tc.creds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+				if err != nil {
+					t.Errorf("%s OpenAt(O_RDONLY) = %v, want nil", tc.label, err)
+				} else {
+					roFD.DecRef(s.Ctx)
+				}
+
+				writerCtx := auth.ContextWithCredentials(s.Ctx, tc.creds)
+				if n, err := fd.PWrite(writerCtx, usermem.BytesIOSequence([]byte("2")), 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+					t.Errorf("%s PWrite(2) = (%d, %v), want (0, EPERM)", tc.label, n, err)
+				}
+				if n, err := fd.Write(writerCtx, usermem.BytesIOSequence([]byte("2")), vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+					t.Errorf("%s Write(2) = (%d, %v), want (0, EPERM)", tc.label, n, err)
+				}
+				if n, err := fd.PWrite(writerCtx, usermem.IOSequence{}, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+					t.Errorf("%s empty PWrite = (%d, %v), want (0, EPERM)", tc.label, n, err)
+				}
+				if n, err := fd.PWrite(writerCtx, usermem.BytesIOSequence([]byte("2")), 1, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+					t.Errorf("%s offset PWrite = (%d, %v), want (0, EPERM)", tc.label, n, err)
+				}
+			}
+
+			if openFD, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDONLY, FileExec: true}); !linuxerr.Equals(linuxerr.EACCES, err) {
+				if openFD != nil {
+					openFD.DecRef(s.Ctx)
+				}
+				t.Errorf("root OpenAt(FileExec) = %v, want EACCES", err)
+			}
+			if off, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || off != 0 {
+				t.Errorf("offset after rejected writes = (%d, %v), want (0, nil)", off, err)
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != "1\n" {
+				t.Errorf("read after rejected writes = (%q, %v), want (1\\n, nil)", got, err)
+			}
+
+			rootFD, err := s.VFS.OpenAt(s.Ctx, rootNoCaps, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDWR})
+			if err != nil {
+				t.Fatalf("rootNoCaps OpenAt(O_RDWR) = %v, want nil", err)
+			}
+			defer rootFD.DecRef(s.Ctx)
+			rootCtx := auth.ContextWithCredentials(s.Ctx, rootNoCaps)
+			if n, err := rootFD.PWrite(rootCtx, usermem.BytesIOSequence([]byte("2")), 0, vfs.WriteOptions{}); n != 1 || err != nil {
+				t.Fatalf("rootNoCaps PWrite(2) = (%d, %v), want (1, nil)", n, err)
+			}
+			if got, err := s.ReadToEnd(rootFD); err != nil || got != "2\n" {
+				t.Errorf("read after rootNoCaps write = (%q, %v), want (2\\n, nil)", got, err)
+			}
+		})
+	}
+}
+
 // TestCPUInfo checks that /proc/cpuinfo is generated from the kernel state and
 // reports the CPU frequency recorded at mount.
 func TestCPUInfo(t *testing.T) {
