@@ -226,6 +226,44 @@ func TestPrintGraphLargeSpareCapacity(t *testing.T) {
 	}
 }
 
+func TestPrintGraphTruncatedCompositeArray(t *testing.T) {
+	var array [8192]string
+	chunk := [][8192]string{array}
+	ptr := &array
+	var dynamic any = array
+	for _, tc := range []struct {
+		name string
+		root any
+	}{
+		{"chunk", &chunk},
+		{"root", &array},
+		{"value", &ptr},
+		{"interface", &dynamic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := encodeRawGraph(t, tc.root)
+			const want = "truncated array payload: 8192 string elements with 0 bytes remaining"
+			if err := PrintGraph(io.Discard, raw[:len(raw)-len(array)], 0, false); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("PrintGraph error = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestPrintGraphNestedArrayValues(t *testing.T) {
+	key := [2]string{"one", "two"}
+	x := [3]any{key, map[[2]string][2]string{key: {"three", "four"}}, [8192][0]string{}}
+	var out strings.Builder
+	if err := PrintGraph(&out, encodeRawGraph(t, &x), 0, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`interface([2]string){["one", "two"]}`, `["one", "two"]: ["three", "four"]`, `8192 x [[]]`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %s", want, out.String())
+		}
+	}
+}
+
 func TestPrintGraphDeterministic(t *testing.T) {
 	x := printMapHolder{m: make(map[int]string)}
 	for i := 0; i < 32; i++ {

@@ -111,6 +111,10 @@ func (ds *graphDecodeState) decodeObject(obj int32) {
 	}
 	switch o.kind {
 	case objKindValue:
+		if ds.printArrays != nil && ti.kind == reflect.Array {
+			ds.readPrintChunk(o, ti.elem, 0, ti.length)
+			return
+		}
 		ds.keepZero = obj == 0
 		ds.decodeValue(ti, o.base)
 		ds.keepZero = false
@@ -136,6 +140,10 @@ func (ds *graphDecodeState) decodeObject(obj int32) {
 			pos += count
 		}
 	case objKindMap:
+		if ds.printArrays != nil {
+			ds.readPrintMap(o)
+			return
+		}
 		ds.decodeMap(o.mapType, o.base, int(o.size))
 	default:
 		Failf("unexpected object kind %d", o.kind)

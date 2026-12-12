@@ -39,6 +39,7 @@ func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error)
 		targets: make(map[uint64]printArrayRef),
 		refs:    make(map[unsafe.Pointer]printArrayRef),
 		chunks:  make(map[*decObject][]printChunk),
+		maps:    make(map[unsafe.Pointer][]printMapEntry),
 	}
 	d := &ds.in
 	if magic := d.uint32(); magic != streamMagic {
@@ -48,7 +49,6 @@ func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error)
 		return stateError(fmt.Errorf("the state was saved by a binary with different types"))
 	}
 	ds.readTypes()
-	// Peek at the root type to allocate the root.
 	pos := d.pos
 	d.count(1)
 	if d.byte()&^objInexact != objKindValue {
@@ -59,8 +59,7 @@ func PrintGraph(w io.Writer, data []byte, graph uint64, asHTML bool) (err error)
 		return stateError(fmt.Errorf("root object %v (%d bytes) exceeds limit", rootType.typ, rootType.size))
 	}
 	d.pos = pos
-	root := reflect.New(rootType.typ).UnsafePointer()
-	ds.readObjects(root, rootType)
+	ds.readObjects(nil, rootType)
 	ds.readTargets()
 	ds.decodeObjects()
 	if d.pos != len(d.b) {
@@ -93,6 +92,7 @@ type printArrays struct {
 	targets map[uint64]printArrayRef
 	refs    map[unsafe.Pointer]printArrayRef
 	chunks  map[*decObject][]printChunk
+	maps    map[unsafe.Pointer][]printMapEntry
 }
 
 type printArrayRef struct {
@@ -104,6 +104,19 @@ type printArrayRef struct {
 type printChunk struct {
 	start, count uintptr
 	values       reflect.Value
+}
+
+type printArrayValue struct {
+	typ    reflect.Type
+	values reflect.Value
+}
+
+type printMapEntry struct {
+	key, value reflect.Value
+}
+
+func (o *decObject) isArray() bool {
+	return o.kind == objKindArray || (o.kind == objKindValue && o.ti.kind == reflect.Array)
 }
 
 func (ds *graphDecodeState) printArrayTarget(target uint64, elem *typeInfo, count uintptr) printArrayRef {
@@ -121,36 +134,61 @@ func (ds *graphDecodeState) printArrayTarget(target uint64, elem *typeInfo, coun
 }
 
 func (ds *graphDecodeState) readPrintChunk(o *decObject, ti *typeInfo, start, count uintptr) {
+	values := ds.readPrintElems(ti, count)
 	chunks := ds.printArrays.chunks
-	if ti.kind == reflect.Uint8 {
-		b := ds.in.next(int(count))
-		chunks[o] = append(chunks[o], printChunk{start, count, reflect.ValueOf(b)})
-		return
+	chunks[o] = append(chunks[o], printChunk{start, count, values})
+}
+
+func (ds *graphDecodeState) readPrintValue(ti *typeInfo) reflect.Value {
+	if ti.kind == reflect.Array {
+		return reflect.ValueOf(&printArrayValue{ti.typ, ds.readPrintElems(ti.elem, ti.length)})
 	}
-	if ti.pod && count*ti.size > uintptr(len(ds.in.b)-ds.in.pos) {
-		ds.in.truncated()
-	}
-	for count > 0 {
-		n := count
-		if !ti.pod {
-			n = min(n, max(1, min((64<<10)/ti.size, uintptr(len(ds.in.b)-ds.in.pos))))
+	v := reflect.New(ti.typ)
+	ds.decodeValue(ti, v.UnsafePointer())
+	return v.Elem()
+}
+
+func (ds *graphDecodeState) readPrintElems(ti *typeInfo, count uintptr) reflect.Value {
+	d := &ds.in
+	if ti.pod && ti.size != 0 {
+		b := d.next(int(count * ti.size))
+		if ti.kind == reflect.Uint8 {
+			return reflect.ValueOf(b)
 		}
-		values := reflect.MakeSlice(ti.sliceTypeOf(), int(n), int(n))
+		values := reflect.MakeSlice(ti.sliceTypeOf(), int(count), int(count))
+		copy(unsafe.Slice((*byte)(values.UnsafePointer()), len(b)), b)
+		return values
+	}
+	typ := ti.typ
+	if ti.kind == reflect.Array {
+		typ = reflect.TypeFor[*printArrayValue]()
+	} else if ti.kind != reflect.Struct && count > uintptr(len(d.b)-d.pos) {
+		Failf("truncated array payload: %d %v elements with %d bytes remaining", count, ti.typ, len(d.b)-d.pos)
+	}
+	values := reflect.Zero(reflect.SliceOf(typ))
+	for range count {
+		before := d.pos
+		value := ds.readPrintValue(ti)
+		values = reflect.Append(values, value)
+		if d.pos == before {
+			break
+		}
+	}
+	return values
+}
+
+func (ds *graphDecodeState) readPrintMap(o *decObject) {
+	var entries []printMapEntry
+	for range o.size {
 		before := ds.in.pos
-		ds.decodeElems(ti, values.UnsafePointer(), n)
+		key := ds.readPrintValue(o.mapType.key)
+		value := ds.readPrintValue(o.mapType.elem)
+		entries = append(entries, printMapEntry{key, value})
 		if ds.in.pos == before {
-			if n > 1 {
-				single := reflect.MakeSlice(values.Type(), 1, 1)
-				single.Index(0).Set(values.Index(0))
-				values = single
-			}
-			chunks[o] = append(chunks[o], printChunk{start, count, values})
-			return
+			break
 		}
-		chunks[o] = append(chunks[o], printChunk{start, n, values})
-		start += n
-		count -= n
 	}
+	ds.printArrays.maps[o.base] = entries
 }
 
 // printer prints decoded objects.
@@ -175,7 +213,7 @@ func (p *printer) index() {
 	p.inlineMaps = make(map[unsafe.Pointer]struct{})
 	for i := range p.ds.objs {
 		o := &p.ds.objs[i]
-		if o.kind == objKindArray {
+		if o.isArray() {
 			continue
 		}
 		if o.kind == objKindMap {
@@ -271,6 +309,9 @@ func (p *printer) object(o *decObject) error {
 	}
 	switch o.kind {
 	case objKindValue:
+		if ti.kind == reflect.Array {
+			return p.elements(p.ds.printArrays.chunks[o][0].values, ti.length, 0)
+		}
 		return p.value(reflect.NewAt(ti.typ, o.base).Elem(), 0)
 	case objKindArray:
 		chunks := p.ds.printArrays.chunks[o]
@@ -290,12 +331,7 @@ func (p *printer) object(o *decObject) error {
 			if err := p.printf("[%d:%d]: ", ch.start, ch.start+ch.count); err != nil {
 				return err
 			}
-			if ch.count > uintptr(ch.values.Len()) {
-				if err := p.printf("%d x ", ch.count); err != nil {
-					return err
-				}
-			}
-			if err := p.array(ch.values, 0); err != nil {
+			if err := p.elements(ch.values, ch.count, 0); err != nil {
 				return err
 			}
 		}
@@ -325,6 +361,10 @@ func (p *printer) value(v reflect.Value, depth int) error {
 	case reflect.String:
 		return p.write(p.text(fmt.Sprintf("%q", v.String())))
 	case reflect.Pointer:
+		if v.Type() == reflect.TypeFor[*printArrayValue]() {
+			a := v.Interface().(*printArrayValue)
+			return p.elements(a.values, uintptr(a.typ.Len()), depth)
+		}
 		if v.IsNil() {
 			return p.write("nil")
 		}
@@ -364,12 +404,15 @@ func (p *printer) value(v reflect.Value, depth int) error {
 			v = reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
 		}
 		e := v.Elem()
-		if !e.CanAddr() && e.CanInterface() {
+		typ := e.Type()
+		if typ == reflect.TypeFor[*printArrayValue]() {
+			typ = e.Interface().(*printArrayValue).typ
+		} else if !e.CanAddr() && e.CanInterface() {
 			cp := reflect.New(e.Type()).Elem()
 			cp.Set(e)
 			e = cp
 		}
-		if err := p.write(p.text(fmt.Sprintf("interface(%v){", e.Type()))); err != nil {
+		if err := p.write(p.text(fmt.Sprintf("interface(%v){", typ))); err != nil {
 			return err
 		}
 		if err := p.value(e, depth); err != nil {
@@ -427,6 +470,15 @@ func (p *printer) value(v reflect.Value, depth int) error {
 	}
 }
 
+func (p *printer) elements(values reflect.Value, count uintptr, depth int) error {
+	if count > uintptr(values.Len()) {
+		if err := p.printf("%d x ", count); err != nil {
+			return err
+		}
+	}
+	return p.array(values, depth)
+}
+
 func (p *printer) array(v reflect.Value, depth int) error {
 	if v.Type().Elem().Kind() == reflect.Uint8 {
 		_, err := hex.NewEncoder(p.w).Write(v.Bytes())
@@ -462,22 +514,28 @@ func (p *printer) mapValue(v reflect.Value, depth int) error {
 	type mapEntry struct {
 		key, val string
 	}
-	entries := make([]mapEntry, 0, v.Len())
+	values, saved := p.ds.printArrays.maps[v.UnsafePointer()]
+	if !saved {
+		for it := v.MapRange(); it.Next(); {
+			k := reflect.New(v.Type().Key()).Elem()
+			e := reflect.New(v.Type().Elem()).Elem()
+			k.SetIterKey(it)
+			e.SetIterValue(it)
+			values = append(values, printMapEntry{k, e})
+		}
+	}
+	entries := make([]mapEntry, 0, len(values))
 	sub := *p
 	var kb, eb strings.Builder
-	k := reflect.New(v.Type().Key()).Elem()
-	e := reflect.New(v.Type().Elem()).Elem()
-	for it := v.MapRange(); it.Next(); {
-		k.SetIterKey(it)
-		e.SetIterValue(it)
+	for _, entry := range values {
 		kb.Reset()
 		eb.Reset()
 		sub.w = &kb
-		if err := sub.value(k, depth+1); err != nil {
+		if err := sub.value(entry.key, depth+1); err != nil {
 			return err
 		}
 		sub.w = &eb
-		if err := sub.value(e, depth+1); err != nil {
+		if err := sub.value(entry.value, depth+1); err != nil {
 			return err
 		}
 		entries = append(entries, mapEntry{key: kb.String(), val: eb.String()})
