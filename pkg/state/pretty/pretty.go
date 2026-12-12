@@ -28,9 +28,8 @@ import (
 )
 
 type printer struct {
-	html       bool
-	graphLimit int
-	typeSpecs  map[string]*wire.Type
+	html      bool
+	typeSpecs map[string]*wire.Type
 }
 
 func (p *printer) escape(s string) string {
@@ -209,7 +208,6 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 
 	// current graph ID.
 	var graph uint64
-	objectGraphs := 0
 
 	if p.html {
 		fmt.Fprintf(w, "<pre>")
@@ -228,22 +226,16 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 
 	p.typeSpecs = make(map[string]*wire.Type)
 
-	for p.graphLimit == 0 || objectGraphs < p.graphLimit {
+	for {
 		// Find the first object to begin generation.
 		hdr, err := state.ReadHeaderMode(&wr)
 		if err == io.EOF {
-			if p.graphLimit != 0 {
-				return io.ErrUnexpectedEOF
-			}
 			// Nothing else to do.
 			break
 		} else if err != nil {
 			return err
 		}
 		if !hdr.Object {
-			if p.graphLimit != 0 {
-				return fmt.Errorf("expected state graph %d", objectGraphs+1)
-			}
 			graph++ // Increment the graph.
 			if hdr.Length > 0 {
 				if _, err := fmt.Fprintf(w, "(%d bytes non-object data)\n", hdr.Length); err != nil {
@@ -262,7 +254,6 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			}
 			continue
 		}
-		objectGraphs++
 		if hdr.Graph {
 			if hdr.Length > 4<<30 {
 				return fmt.Errorf("invalid object graph length %d", hdr.Length)
@@ -344,12 +335,4 @@ func PrintText(w io.Writer, r io.Reader) error {
 // PrintHTML reads the stream from r and prints html to w.
 func PrintHTML(w io.Writer, r io.Reader) error {
 	return (&printer{html: true}).printStream(w, r)
-}
-
-// PrintGraphs prints exactly count object graphs, leaving the rest of r unread.
-func PrintGraphs(w io.Writer, r io.Reader, count int, asHTML bool) error {
-	if count < 1 {
-		return fmt.Errorf("invalid graph count %d", count)
-	}
-	return (&printer{html: asHTML, graphLimit: count}).printStream(w, r)
 }
