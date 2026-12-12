@@ -1439,7 +1439,7 @@ func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 
 // +checklocks:f.mu
 func (f *MemoryFile) decRefLocked(fr memmap.FileRange) {
-	haveWaste := false
+	var haveWaste, haveRefs bool
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		unwaste := &f.unwasteSmall
 		unfree := &f.unfreeSmall
@@ -1453,9 +1453,6 @@ func (f *MemoryFile) decRefLocked(fr memmap.FileRange) {
 				panic(fmt.Sprintf("DecRef(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
 			}
 			uf.refs--
-			if uf.refs != 0 && f.swap.pages != 0 {
-				f.discardSwapCacheLocked(ufseg.Range(), uf.refs)
-			}
 			if uf.refs == 0 {
 				// Mark these pages as waste.
 				wasteFR := ufseg.Range()
@@ -1479,11 +1476,16 @@ func (f *MemoryFile) decRefLocked(fr memmap.FileRange) {
 				if apl := f.asyncPageLoad.Load(); apl != nil {
 					apl.cancelUnusedLoad(wasteFR)
 				}
+			} else {
+				haveRefs = true
 			}
 			return true
 		})
 		return true
 	})
+	if haveRefs && f.swap.pages != 0 {
+		f.discardSwapCacheLocked(fr)
+	}
 
 	// Wake the releaser if we marked any pages as waste. Leave this until just
 	// before unlocking f.mu.
