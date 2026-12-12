@@ -548,8 +548,9 @@ func TestStaticNeighborResolutionCallbackCanReadNeighbors(t *testing.T) {
 			t.Errorf("Neighbors = (%+v, %v), want static %s at %s", neighbors, err, addr, mac)
 		}
 	}
-	if err := proto.stack.GetLinkAddress(2, addr, netip.Addr{}, fwdTestNetNumber, check); err != (&tcpip.ErrWouldBlock{}) {
-		t.Fatalf("GetLinkAddress = %v, want pending resolution", err)
+	err := proto.stack.GetLinkAddress(2, addr, netip.Addr{}, fwdTestNetNumber, check)
+	if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Fatalf("GetLinkAddress = %T, want *tcpip.ErrWouldBlock", err)
 	}
 	if err := proto.stack.AddStaticNeighborWithOptions(2, fwdTestNetNumber, addr, mac, StaticNeighborOptions{Create: true}); err != nil {
 		t.Fatal(err)
