@@ -120,6 +120,11 @@ type FileDescriptionOptions struct {
 	// ESPIPE.
 	DenyPWrite bool
 
+	UnsignedOffset bool
+	ReadBySegment  bool
+
+	DeferScalarIOTruncation bool
+
 	// If UseDentryMetadata is true, calls to FileDescription methods that
 	// interact with file and filesystem metadata (Stat, SetStat, StatFS,
 	// ListXattr, GetXattr, SetXattr, RemoveXattr) are implemented by calling
