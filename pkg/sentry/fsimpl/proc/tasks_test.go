@@ -391,6 +391,58 @@ func TestNumericLogSysctlPosition(t *testing.T) {
 	}
 }
 
+func TestLogSysctlTransferLimit(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	before := log.PrintkLevels()
+	size := 4 << 20
+	switch hostarch.PageShift {
+	case 14:
+		size = 32 << 20
+	case 16:
+		size = 512 << 20
+	}
+	faulting := usermem.IOSequence{
+		IO:    &usermem.BytesIO{},
+		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{End: hostarch.Addr(size)}),
+	}
+	unprivileged := auth.ContextWithCredentials(s.Ctx, auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace))
+	for _, name := range []string{"printk", "dmesg_restrict", "printk_devkmsg"} {
+		t.Run(name, func(t *testing.T) {
+			fd := openLogSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.Write(unprivileged, faulting, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("unprivileged oversized write = %d, %v, want EPERM", n, err)
+			}
+			if n, err := fd.Write(s.Ctx, faulting, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("oversized write = %d, %v, want ENOMEM", n, err)
+			}
+			for _, offset := range []int64{0, 100} {
+				if n, err := fd.PRead(s.Ctx, faulting, offset, vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) {
+					t.Errorf("oversized pread at %d = %d, %v, want ENOMEM", offset, n, err)
+				}
+			}
+			if n, err := fd.Read(s.Ctx, faulting.TakeFirst(size-1), vfs.ReadOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EFAULT, err) {
+				t.Errorf("read below limit = %d, %v, want EFAULT", n, err)
+			}
+			if pos, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || pos != 0 {
+				t.Errorf("position after rejected requests = %d, %v, want 0", pos, err)
+			}
+		})
+	}
+	if hostarch.PageShift == 12 {
+		fd := openLogSysctl(t, s, "printk")
+		defer fd.DecRef(s.Ctx)
+		data := bytes.Repeat([]byte{' '}, size)
+		copy(data, "5\n")
+		n, err := fd.Write(s.Ctx, usermem.BytesIOSequence(data), vfs.WriteOptions{})
+		if n != 0 || !linuxerr.Equals(linuxerr.ENOMEM, err) || log.PrintkLevels() != before {
+			t.Errorf("oversized printk write = %d, %v, levels = %v, want ENOMEM and %v", n, err, log.PrintkLevels(), before)
+		}
+	}
+}
+
 func TestLogSysctlLargeWrites(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
