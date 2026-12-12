@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -228,13 +229,22 @@ func TestRestoreMemoryFileMetadataAllocations(t *testing.T) {
 	var pb pgallocpb.MemoryFileMetadataProto
 	allocs := testing.AllocsPerRun(3, func() {
 		r.Reset(record)
-		if err := readMemoryFileMetadata(&r, &pb, maxRestoreMetadataPrealloc); err != nil {
+		if err := readMemoryFileMetadata(&r, &pb, maxRestoreMetadataPrealloc, math.MaxInt64); err != nil {
 			t.Fatal(err)
 		}
 	})
 	t.Logf("4 MiB metadata: %.0f allocations", allocs)
 	if allocs > 2 {
 		t.Errorf("restore allocated %.0f times; want only the length and payload buffers", allocs)
+	}
+}
+
+func TestSkipInlineMemoryFileRejectsOversizeMetadataBeforeReadingPages(t *testing.T) {
+	record := binary.LittleEndian.AppendUint64(nil, 1<<40)
+	const pages = "page contents"
+	r := bytes.NewReader(append(record, pages...))
+	if err := SkipInlineMemoryFile(r); err == nil || r.Len() != len(pages) {
+		t.Fatalf("oversize metadata: error = %v, unread page bytes = %d, want error and %d", err, r.Len(), len(pages))
 	}
 }
 

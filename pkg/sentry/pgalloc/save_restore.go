@@ -1114,14 +1114,15 @@ func (apfs *AsyncPagesFileSave) main() {
 // Restore normally reads straight into the final buffer. For unusually
 // large records, grow with the input rather than trust the declared size.
 const maxRestoreMetadataPrealloc = 64 << 20
+const maxInspectionMetadataSize = 64 << 20
 
-func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto, preallocLimit uint64) error {
+func readMemoryFileMetadata(r io.Reader, pb *pgallocpb.MemoryFileMetadataProto, preallocLimit, maxLength uint64) error {
 	var lengthBuf [8]byte
 	if _, err := io.ReadFull(r, lengthBuf[:]); err != nil {
 		return fmt.Errorf("failed to read metadata length: %w", err)
 	}
 	length := binary.LittleEndian.Uint64(lengthBuf[:])
-	if length > math.MaxInt64 {
+	if length > maxLength {
 		return fmt.Errorf("invalid MemoryFile metadata length %d", length)
 	}
 	var data []byte
@@ -1185,7 +1186,7 @@ func validateMemoryFileRanges[R interface {
 // which ends at math.MaxUint64.
 func SkipInlineMemoryFile(r io.Reader) error {
 	var pb pgallocpb.MemoryFileMetadataProto
-	if err := readMemoryFileMetadata(r, &pb, 0); err != nil {
+	if err := readMemoryFileMetadata(r, &pb, 0, maxInspectionMetadataSize); err != nil {
 		return err
 	}
 	if len(pb.Chunks) > maxChunks {
@@ -1269,7 +1270,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	// Load metadata.
 	timeMetadataStart := gohacks.Nanotime()
 	var pb pgallocpb.MemoryFileMetadataProto
-	if err := readMemoryFileMetadata(r, &pb, maxRestoreMetadataPrealloc); err != nil {
+	if err := readMemoryFileMetadata(r, &pb, maxRestoreMetadataPrealloc, math.MaxInt64); err != nil {
 		return err
 	}
 	f.importMetadataProto(&pb)
