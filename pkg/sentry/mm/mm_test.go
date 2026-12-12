@@ -298,6 +298,45 @@ func TestMProtectExtendsNeighborAtMapLimit(t *testing.T) {
 	}
 }
 
+func TestMRemapFixedReservesMapCountBeforeUnmap(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	src, err := mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr:     src + 2*pageSizeAddr,
+		Length:   2 * pageSize,
+		Fixed:    true,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, dst, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := MRemapOpts{Move: MRemapMustMove, NewAddr: dst}
+	mm.policy.MaxMapCount.Store(5)
+	if _, err := mm.MRemap(ctx, src, 2*pageSize, 2*pageSize, opts); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Errorf("fixed move with three free slots: got %v, want ENOMEM", err)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, dst, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+		t.Fatalf("destination after failed move: got (%d, %v), want (42, nil)", buf[0], err)
+	}
+
+	mm.policy.MaxMapCount.Store(8)
+	if got, err := mm.MRemap(ctx, src, pageSize, 2*pageSize, opts); err != nil || got != dst {
+		t.Errorf("fixed move with six free slots: got (%#x, %v), want (%#x, nil)", got, err, dst)
+	}
+}
+
 // TestMRemapCopyOntoSource checks mremap(addr, 0, n, MREMAP_MAYMOVE |
 // MREMAP_FIXED, addr): unmapping the destination removes the source vma, so
 // MRemap must fail with EFAULT. Linux returns EFAULT here for shared mappings;
