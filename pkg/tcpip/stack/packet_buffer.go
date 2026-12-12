@@ -591,6 +591,12 @@ func (pk *PacketBuffer) FinalizeConnTrack() bool {
 	return pk.tuple.conn.finalize()
 }
 
+func (pk *PacketBuffer) FinalizeAndReleaseConnTrack() bool {
+	ok := pk.FinalizeConnTrack()
+	pk.tuple = nil
+	return ok
+}
+
 // headerInfo stores metadata about a header in a packet.
 //
 // +stateify savable

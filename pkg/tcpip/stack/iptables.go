@@ -534,15 +534,9 @@ func (h *IPTablesHook) CheckLegacy() bool {
 	case Output:
 		return h.CheckTable(FilterID)
 	case Input, Postrouting:
-		return h.Confirm()
+		return h.Packet.FinalizeAndReleaseConnTrack()
 	}
 	return true
-}
-
-func (h *IPTablesHook) Confirm() bool {
-	ok := h.Packet.FinalizeConnTrack()
-	h.Packet.tuple = nil
-	return ok
 }
 
 func (h *IPTablesHook) CheckNAT() bool {

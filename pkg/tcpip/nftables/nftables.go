@@ -284,12 +284,8 @@ func (nf *NFTables) evaluateHook(family stack.AddressFamily, ctx opEvalCtx, lega
 					ct.GetConnAndUpdatePkt(ctx.pkt, ctx.hook == stack.NFOutput)
 				}
 			case stack.NFInput, stack.NFPostrouting:
-				if legacy != nil {
-					if !legacy.Confirm() {
-						return Verdict{Code: VC(linux.NF_DROP)}, nil
-					}
-				} else if !ctx.pkt.FinalizeConnTrack() {
-					return Verdict{}, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("failed to finalize connTrack for packet: %v", ctx.pkt))
+				if !ctx.pkt.FinalizeAndReleaseConnTrack() {
+					return Verdict{Code: VC(linux.NF_DROP)}, nil
 				}
 			}
 		case nat && priority == natPriority:
