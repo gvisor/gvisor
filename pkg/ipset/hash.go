@@ -97,6 +97,7 @@ func (p *prefixSet) del(cidr uint8) {
 type store struct {
 	index       map[hashKey]int
 	entries     []entry
+	cursors     map[*Cursor]struct{} `state:"nosave"`
 	first, last int
 	sequence    uint64
 	prefix      [2]prefixSet
@@ -155,6 +156,14 @@ func (st *store) remove(s *Set, i int) {
 	st.track(s, &e.key, false)
 	st.link(e.prev, e.next)
 	last := len(st.entries) - 1
+	for c := range st.cursors {
+		if c.slot == i {
+			c.slot = e.next
+		}
+		if c.slot == last {
+			c.slot = i
+		}
+	}
 	if i != last {
 		*e = st.entries[last]
 		st.index[e.key] = i
@@ -185,6 +194,10 @@ func (st *store) track(s *Set, k *hashKey, add bool) {
 
 // flush removes every element.
 func (st *store) flush() {
+	for c := range st.cursors {
+		c.slot = -1
+	}
+	clear(st.cursors)
 	clear(st.index)
 	clear(st.entries)
 	st.entries = st.entries[:0]
