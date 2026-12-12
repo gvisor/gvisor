@@ -510,6 +510,63 @@ func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 	}
 }
 
+func TestBoundIPv4OnLinkFallback(t *testing.T) {
+	primary := fibAddr(10, 9, 0, 2)
+	secondary := fibAddr(10, 9, 0, 3)
+	for _, tc := range []struct {
+		name  string
+		proto tcpip.TransportProtocolNumber
+		bind  netip.Addr
+		want  netip.Addr
+	}{
+		{"TCP wildcard", tcp.ProtocolNumber, netip.Addr{}, primary},
+		{"TCP exact", tcp.ProtocolNumber, secondary, secondary},
+		{"UDP wildcard", udp.ProtocolNumber, netip.Addr{}, primary},
+		{"UDP exact", udp.ProtocolNumber, secondary, secondary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newFibStack(t, tcp.NewProtocol, udp.NewProtocol)
+			addr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(secondary)}
+			if err := s.AddProtocolAddress(fibWG0, addr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			ep, err := s.NewEndpoint(tc.proto, ipv4.ProtocolNumber, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			if err := ep.SocketOptions().SetBindToDevice(int32(fibWG0)); err != nil {
+				t.Fatalf("SetBindToDevice: %v", err)
+			}
+			if err := ep.Bind(tcpip.FullAddress{Addr: tc.bind}); err != nil {
+				t.Fatalf("Bind: %v", err)
+			}
+			dst := tcpip.FullAddress{Addr: fibAddr(192, 0, 2, 1), Port: 8080}
+			err = ep.Connect(dst)
+			if tc.proto == tcp.ProtocolNumber {
+				if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+					t.Fatalf("Connect: %v, want connection started", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Connect: %v", err)
+				}
+				if _, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+			}
+			pkt := s.GetLinkEndpointByName("wg0").(*channel.Endpoint).Read()
+			if pkt == nil {
+				t.Fatal("no packet on wg0 without a matching route")
+			}
+			defer pkt.DecRef()
+			if src, dest := pkt.Network().SourceAddress(), pkt.Network().DestinationAddress(); src != tc.want || dest != dst.Addr {
+				t.Fatalf("packet on wg0 = %s -> %s, want %s -> %s", src, dest, tc.want, dst.Addr)
+			}
+		})
+	}
+}
+
 func TestConnectHonorsBoundDevicePolicy(t *testing.T) {
 	for _, proto := range []tcpip.TransportProtocolNumber{tcp.ProtocolNumber, udp.ProtocolNumber} {
 		s := newFibStack(t, tcp.NewProtocol, udp.NewProtocol)
@@ -525,10 +582,6 @@ func TestConnectHonorsBoundDevicePolicy(t *testing.T) {
 			t.Fatalf("SetBindToDevice: %v", err)
 		}
 		dst := tcpip.FullAddress{Addr: fibAddr(192, 0, 2, 1), Port: 8080}
-		err = ep.Connect(dst)
-		if _, ok := err.(*tcpip.ErrNetworkUnreachable); !ok {
-			t.Fatalf("protocol %d: Connect without a route on wg0 = %v, want network unreachable", proto, err)
-		}
 		s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibWG0})
 		if err := s.AddRule(ipv4.ProtocolNumber, stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, OutputName: "wg0"}, stack.RuleInsert{}); err != nil {
 			t.Fatalf("AddRule: %v", err)

@@ -1946,9 +1946,16 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 		return nil, &tcpip.ErrNetworkUnreachable{}
 	}
 
-	if netProto == header.IPv4ProtocolNumber && flow.BoundNIC != 0 && flow.InputNIC == 0 && flow.Source.Is4() {
-		if nic := s.nics[flow.BoundNIC]; nic != nil && nic.Enabled() {
-			if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, flow.Source, remoteAddr, netip.Addr{}, netip.Addr{}, netProto, multicastLoop, 0); r != nil {
+	if netProto == header.IPv4ProtocolNumber && flow.BoundNIC != 0 && flow.InputNIC == 0 {
+		nic := s.nics[flow.BoundNIC]
+		if nic == nil || !nic.Enabled() {
+			return nil, &tcpip.ErrNetworkUnreachable{}
+		}
+		if ep := s.getAddressEP(nic, lookup.src, remoteAddr, netip.Addr{}, netProto); ep != nil {
+			return constructAndValidateRoute(netProto, ep, nic, nic, netip.Addr{}, lookup.src, remoteAddr, s.handleLocal, multicastLoop, 0), nil
+		}
+		if lookup.src.Is4() && (flow.Source.Is4() || isNICForwarding(nic, netProto)) {
+			if r := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(nic, lookup.src, remoteAddr, netip.Addr{}, netip.Addr{}, netProto, multicastLoop, 0); r != nil {
 				return r, nil
 			}
 		}
