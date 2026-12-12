@@ -197,8 +197,9 @@ func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) 
 
 // +stateify savable
 type oomGate struct {
-	pending []*kernel.ThreadGroup
-	checks  uint8
+	pending    []*kernel.ThreadGroup
+	checks     uint8
+	bestExcess uint64
 }
 
 // allow waits for a killed process to leave and gives its pages another scan
@@ -259,7 +260,12 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		m.oomGate = oomGate{}
 		return pressure
 	}
-	if !pressure.killed && !pressure.reclaimed {
+	excess := pressure.used - limit
+	if pressure.reclaimed && (m.oomGate.bestExcess == 0 || excess < m.oomGate.bestExcess) {
+		m.oomGate.bestExcess = excess
+		return pressure
+	}
+	if !pressure.killed {
 		pressure.killed = m.killOverLimit(ctx, limit) // +checklocksforce: m.c is c.
 	}
 	return pressure
@@ -304,9 +310,9 @@ func (m *memory) killOverLimit(ctx context.Context, limit uint64) bool {
 	})
 	fs.tasksMu.RUnlock()
 
-	rootPIDNS := fs.kernel.RootPIDNamespace()
 	present := make(map[*kernel.ThreadGroup]struct{}, len(candidates))
 	for i := range candidates {
+		rootPIDNS := fs.kernel.RootPIDNamespace()
 		t := candidates[i].task
 		present[t.ThreadGroup()] = struct{}{}
 		if t.ExitState() != kernel.TaskExitNone || t.ThreadGroup().IsInitIn(rootPIDNS) {
