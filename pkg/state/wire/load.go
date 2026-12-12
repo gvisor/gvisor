@@ -31,10 +31,7 @@ func Load(r *Reader) Object {
 	return loadPayload(r, loadUint(r))
 }
 
-// loadPayload is the sole data-value grammar. Homogeneous arrays and maps
-// omit repeated tags after their first element; their payloads use this same
-// parser. Allocations check full-width counts before narrowing to int.
-func loadPayload(r *Reader, tag Uint) Object {
+func loadScalar(r *Reader, tag Uint) Object {
 	switch tag {
 	case typeBool:
 		return loadBool(r) // Escapes: scalar Object payload.
@@ -56,6 +53,16 @@ func loadPayload(r *Reader, tag Uint) Object {
 		return Nil{} // Escapes: zero-sized Object payload.
 	case typeNoObjects:
 		return noObjects{} // Escapes: zero-sized Object payload.
+	default:
+		panic(fmt.Errorf("unknown header: %d", tag)) // Escapes: error formatting.
+	}
+}
+
+// Homogeneous arrays and maps omit repeated tags after their first element;
+// their payloads use this same parser. Allocations check full-width counts
+// before narrowing to int.
+func loadPayload(r *Reader, tag Uint) Object {
+	switch tag {
 	case typeRef:
 		value := loadReference(r) // Escapes: owned reference payload.
 		return &value
@@ -107,7 +114,7 @@ func loadPayload(r *Reader, tag Uint) Object {
 		id := TypeID(loadUint(r))
 		return &Struct{TypeID: id, fields: Load(r)} // Escapes: owned struct payload.
 	case typeInterface:
-		typ := loadType(r)
+		typ := loadType(r, math.MaxInt)
 		return &Interface{Type: typ, Value: Load(r)} // Escapes: owned interface payload.
 	case typeType:
 		typ := &Type{Name: string(loadString(r))} // Escapes: owned schema payload.
@@ -117,7 +124,7 @@ func loadPayload(r *Reader, tag Uint) Object {
 		}
 		return typ
 	default:
-		panic(fmt.Errorf("unknown header: %d", tag)) // Escapes: error formatting.
+		return loadScalar(r, tag)
 	}
 }
 
@@ -157,26 +164,29 @@ func loadReference(r *Reader) Ref {
 			ref.Dots[i] = &name
 		}
 	}
-	ref.Type = loadType(r)
+	ref.Type = loadType(r, math.MaxInt)
 	return ref
 }
 
 // loadType is the sole TypeSpec grammar. Its tag namespace is independent of
 // data-value tags; full-width IDs and array counts remain intact.
-func loadType(r *Reader) TypeSpec {
+func loadType(r *Reader, depth int) TypeSpec {
+	if depth == 0 {
+		panic(errInspectionDepth)
+	}
 	header := loadUint(r)
 	switch header {
 	case typeSpecTypeID:
 		return TypeID(loadUint(r)) // Escapes: owned type ID interface.
 	case typeSpecPointer:
-		return &TypeSpecPointer{Type: loadType(r)} // Escapes: owned type metadata.
+		return &TypeSpecPointer{Type: loadType(r, depth-1)} // Escapes: owned type metadata.
 	case typeSpecSlice:
-		return &TypeSpecSlice{Type: loadType(r)} // Escapes: owned type metadata.
+		return &TypeSpecSlice{Type: loadType(r, depth-1)} // Escapes: owned type metadata.
 	case typeSpecArray:
 		count := loadUint(r)
-		return &TypeSpecArray{Count: count, Type: loadType(r)} // Escapes: owned type metadata.
+		return &TypeSpecArray{Count: count, Type: loadType(r, depth-1)} // Escapes: owned type metadata.
 	case typeSpecMap:
-		key, value := loadType(r), loadType(r)
+		key, value := loadType(r, depth-1), loadType(r, depth-1)
 		return &TypeSpecMap{Key: key, Value: value} // Escapes: owned type metadata.
 	case typeSpecNil:
 		return TypeSpecNil{}

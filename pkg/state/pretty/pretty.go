@@ -262,13 +262,18 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			}
 			continue
 		}
+		const maxGraphBytes = 4 << 30
 		objectGraphs++
 		if hdr.Graph {
-			if hdr.Length > 4<<30 {
+			if hdr.Length > maxGraphBytes {
 				return fmt.Errorf("invalid object graph length %d", hdr.Length)
 			}
-			data := make([]byte, hdr.Length)
-			if _, err := io.ReadFull(r, data); err != nil {
+			lr := io.LimitedReader{R: r, N: int64(hdr.Length)}
+			data, err := io.ReadAll(&lr)
+			if lr.N != 0 {
+				if err == nil {
+					err = io.ErrUnexpectedEOF
+				}
 				return err
 			}
 			if err := state.PrintGraph(w, data, graph, p.html); err != nil {
@@ -291,9 +296,13 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			tid     uint64 = 1
 			objects []objectAndID
 		)
+		decoder := wire.NewInspectionDecoder(io.LimitReader(r, maxGraphBytes))
 		for i := uint64(0); i < hdr.Length; {
 			// Unmarshal either a type object or object ID.
-			encoded := wire.Load(&wr)
+			encoded, err := decoder.Load()
+			if err != nil {
+				return err
+			}
 			switch we := encoded.(type) {
 			case *wire.Type:
 				str, _ := p.format(graph, 0, encoded)
@@ -309,10 +318,11 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 				tid++
 			case wire.Uint:
 				// Unmarshal the actual object.
-				objects = append(objects, objectAndID{
-					id:  uint64(we),
-					obj: wire.Load(&wr),
-				})
+				obj, err := decoder.Load()
+				if err != nil {
+					return err
+				}
+				objects = append(objects, objectAndID{id: uint64(we), obj: obj})
 				i++
 			default:
 				return fmt.Errorf("wanted type or object ID, got %#v", encoded)

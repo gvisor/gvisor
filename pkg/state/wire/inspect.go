@@ -15,10 +15,152 @@
 package wire
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
 )
+
+const (
+	maxInspectionDepth  = 256
+	maxInspectionValues = 16 << 20
+	maxImplicitValues   = 1 << 16
+)
+
+type InspectionDecoder struct {
+	r        Reader
+	values   Uint
+	implicit Uint
+}
+
+func NewInspectionDecoder(r io.Reader) *InspectionDecoder {
+	return &InspectionDecoder{r: Reader{Reader: r}}
+}
+
+func (d *InspectionDecoder) Load() (obj Object, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			if e, ok := v.(error); ok {
+				err = e
+				return
+			}
+			panic(v)
+		}
+	}()
+	d.reserve(1, 1)
+	return d.payload(loadUint(&d.r), maxInspectionDepth), nil
+}
+
+var errInspectionDepth = errors.New("wire nesting exceeds inspection limit")
+
+func (d *InspectionDecoder) reserve(count, width Uint) {
+	if count > (maxInspectionValues-d.values)/width {
+		panic(fmt.Errorf("wire collection length %d exceeds inspection limit", count))
+	}
+	d.values += count * width
+}
+
+func (d *InspectionDecoder) repeatedTag(count Uint) Uint {
+	tag := loadUint(&d.r)
+	if tag == typeNil || tag == typeNoObjects {
+		if count > maxImplicitValues-d.implicit {
+			panic(fmt.Errorf("too many implicit wire values: %d", count))
+		}
+		d.implicit += count
+	}
+	return tag
+}
+
+func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
+	if depth == 0 {
+		panic(errInspectionDepth)
+	}
+	r := &d.r
+	switch tag {
+	case typeString:
+		s := String(r.inspectString(loadUint(r)))
+		return &s
+	case typeType:
+		t := &Type{Name: r.inspectString(loadUint(r))}
+		count := loadUint(r)
+		d.reserve(count, 1)
+		for range count {
+			t.Fields = append(t.Fields, r.inspectString(loadUint(r)))
+		}
+		return t
+	case typeArray:
+		a := &Array{}
+		count := loadUint(r)
+		if count == 0 {
+			return a
+		}
+		d.reserve(count, 1)
+		elem := d.repeatedTag(count)
+		for range count {
+			a.Contents = append(a.Contents, d.payload(elem, depth-1))
+		}
+		return a
+	case typeMap:
+		m := &Map{}
+		count := loadUint(r)
+		if count == 0 {
+			return m
+		}
+		d.reserve(count, 2)
+		key := d.repeatedTag(count)
+		m.Keys = append(m.Keys, d.payload(key, depth-1))
+		value := d.repeatedTag(count)
+		m.Values = append(m.Values, d.payload(value, depth-1))
+		for i := Uint(1); i < count; i++ {
+			m.Keys = append(m.Keys, d.payload(key, depth-1))
+			m.Values = append(m.Values, d.payload(value, depth-1))
+		}
+		return m
+	case typeMultipleObjects:
+		count := loadUint(r)
+		d.reserve(count, 1)
+		var fields multipleObjects
+		for range count {
+			fields = append(fields, d.payload(loadUint(r), depth-1))
+		}
+		return &fields
+	case typeStruct:
+		id := TypeID(loadUint(r))
+		return &Struct{TypeID: id, fields: d.payload(loadUint(r), depth-1)}
+	case typeInterface:
+		typ := loadType(r, depth)
+		return &Interface{Type: typ, Value: d.payload(loadUint(r), depth-1)}
+	case typeRef:
+		ref := d.reference(depth)
+		return &ref
+	case typeSlice:
+		length, capacity := loadUint(r), loadUint(r)
+		return &Slice{Length: length, Capacity: capacity, Ref: d.reference(depth)}
+	default:
+		return loadScalar(r, tag)
+	}
+}
+
+func (d *InspectionDecoder) reference(depth int) Ref {
+	r := &d.r
+	ref := Ref{Root: loadUint(r)}
+	count := loadUint(r)
+	if count == 0 {
+		return ref
+	}
+	d.reserve(count, 1)
+	for range count {
+		dot := loadInt(r)
+		if dot >= 0 {
+			ref.Dots = append(ref.Dots, Index(dot))
+		} else {
+			name := FieldName(r.inspectString(Uint(-dot)))
+			ref.Dots = append(ref.Dots, &name)
+		}
+	}
+	ref.Type = loadType(r, depth)
+	return ref
+}
 
 // ExpectUint consumes the given sequence of unsigned integers or panics.
 func (r *Reader) ExpectUint(values ...Uint) {

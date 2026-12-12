@@ -250,6 +250,13 @@ func TestObjectOwnership(t *testing.T) {
 	var buf bytes.Buffer
 	w := Writer{Writer: &buf}
 	Save(&w, &parent)
+	inspected, err := NewInspectionDecoder(bytes.NewReader(buf.Bytes())).Load()
+	if err != nil {
+		t.Fatalf("inspect nested struct: %v", err)
+	}
+	if !reflect.DeepEqual(inspected, &parent) {
+		t.Errorf("inspected nested struct = %#v, want %#v", inspected, &parent)
+	}
 	Save(&w, &Array{Contents: []Object{&text, &text, &text}})
 	Save(&w, reuse)
 	// Full-width reference metadata and more than 255 path elements must
