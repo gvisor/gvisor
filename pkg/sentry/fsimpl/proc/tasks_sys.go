@@ -827,20 +827,18 @@ func (d *reservedPortsData) Generate(_ context.Context, buf *bytes.Buffer) error
 }
 
 func (d *reservedPortsData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
-	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
-		return 0, linuxerr.EINVAL
-	}
 	if src.NumBytes() == 0 {
 		return 0, nil
 	}
-	buf := make([]byte, src.NumBytes())
+	buf := make([]byte, min(src.NumBytes(), int64(hostarch.PageSize-1)))
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
 	}
-	if err := d.manager.SetReservedPorts(string(buf)); err != nil {
+	n, err := d.manager.WriteReservedPorts(string(buf), offset, src.NumBytes())
+	if err != nil {
 		return 0, linuxerr.EINVAL
 	}
-	return src.NumBytes(), nil
+	return n, nil
 }
 
 // portRange implements vfs.WritableDynamicBytesSource for

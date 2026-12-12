@@ -66,6 +66,8 @@ constexpr const char kIpForward[] = "/proc/sys/net/ipv4/ip_forward";
 constexpr const char kIPv6KeepAddrOnDown[] =
     "/proc/sys/net/ipv6/conf/all/keep_addr_on_down";
 constexpr const char kRangeFile[] = "/proc/sys/net/ipv4/ip_local_port_range";
+constexpr const char kReserved[] =
+    "/proc/sys/net/ipv4/ip_local_reserved_ports";
 constexpr const char kProcSysNetIpv6[] = "/proc/sys/net/ipv6";
 
 TEST(ProcNetSymlinkTarget, FileMode) {
@@ -749,10 +751,33 @@ TEST(ProcSysNetIpv4IpForward, CanReadAndWrite) {
   EXPECT_EQ(buf, to_write);
 }
 
+TEST(ProcSysNetPortRange, ReservedPortsContinuation) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_WRONLY));
+  ASSERT_THAT(write(fd.get(), "48000\n", 6), SyscallSucceedsWithValue(6));
+  ASSERT_THAT(write(fd.get(), "48002\n", 6), SyscallSucceedsWithValue(6));
+  EXPECT_THAT(write(fd.get(), "48001,08", 8), SyscallFailsWithErrno(EINVAL));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "48000,48002\n");
+
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  const std::string prefix = "010," + std::string(getpagesize() - 12, '\n');
+  const std::string range = "48004-48006\n";
+  const std::string list = prefix + range;
+  ASSERT_THAT(write(fd.get(), list.data(), list.size()),
+              SyscallSucceedsWithValue(prefix.size()));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "8\n");
+  ASSERT_THAT(write(fd.get(), range.data(), range.size()),
+              SyscallSucceedsWithValue(range.size()));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "8,48004-48006\n");
+}
+
 TEST(ProcSysNetPortRange, ReservedPortsOnlyExcludeAutomaticBinds) {
   SKIP_IF(IsRunningWithHostinet() ||
           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
-  constexpr char kReserved[] = "/proc/sys/net/ipv4/ip_local_reserved_ports";
   const auto range = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRangeFile));
   const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
   ASSERT_NO_ERRNO(SetContents(kRangeFile, "48000 48003\n"));

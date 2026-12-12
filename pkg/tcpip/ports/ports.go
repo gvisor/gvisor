@@ -604,34 +604,94 @@ func (pm *PortManager) releasePortLocked(res Reservation) {
 //
 // +checklocksexclude:pm.ephemeralMu
 func (pm *PortManager) SetReservedPorts(text string) tcpip.Error {
+	_, err := pm.WriteReservedPorts(text, 0, int64(len(text)))
+	return err
+}
+
+// parseReservedPort follows proc_get_long's base detection and 20-byte limit.
+// Only a leading zero or 0x selects a non-decimal base, not Go's 0b, 0o or
+// underscore syntax. Range checks follow the page-boundary checks below.
+func parseReservedPort(text, trailers string) (uint64, string, bool) {
+	end := strings.IndexAny(text, trailers)
+	if end < 0 {
+		end = len(text)
+	}
+	if end > 20 {
+		return 0, "", false
+	}
+	number := text[:end]
+	base := 10
+	switch {
+	case strings.HasPrefix(number, "0x"), strings.HasPrefix(number, "0X"):
+		base = 16
+		number = number[2:]
+	case strings.HasPrefix(number, "0"):
+		base = 8
+	}
+	port, err := strconv.ParseUint(number, base, 64)
+	return port, text[end:], err == nil
+}
+
+// WriteReservedPorts applies a prefix of a count-byte ip_local_reserved_ports
+// write. Offset zero replaces the bitmap; continuations add to it. As in
+// Linux's proc_do_large_bitmap, a truncated entry is left for the next write.
+//
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) WriteReservedPorts(text string, offset, count int64) (int64, tcpip.Error) {
+	truncated := int64(len(text)) < count
 	var next *[1024]uint64
-	text = strings.TrimSpace(text)
-	if text != "" {
-		next = new([1024]uint64)
-		for entry := range strings.SplitSeq(text, ",") {
-			start, end, interval := strings.Cut(entry, "-")
-			lo, err := strconv.ParseUint(start, 10, 16)
-			if err != nil {
-				return &tcpip.ErrInvalidPortRange{}
+	rest := strings.TrimLeft(text, "\n")
+	for rest != "" {
+		lo, tail, ok := parseReservedPort(rest, "-,\n")
+		if !ok {
+			return 0, &tcpip.ErrInvalidPortRange{}
+		}
+		if truncated && len(tail) <= 1 {
+			break
+		}
+		if lo > math.MaxUint16 {
+			return 0, &tcpip.ErrInvalidPortRange{}
+		}
+		hi := lo
+		if strings.HasPrefix(tail, "-") {
+			hi, tail, ok = parseReservedPort(tail[1:], ",\n\x00")
+			if !ok {
+				return 0, &tcpip.ErrInvalidPortRange{}
 			}
-			hi := lo
-			if interval {
-				hi, err = strconv.ParseUint(end, 10, 16)
-				if err != nil || hi < lo {
-					return &tcpip.ErrInvalidPortRange{}
-				}
+			if truncated && len(tail) == 0 {
+				break
 			}
-			for word := lo / 64; word <= hi/64; word++ {
-				first := max(lo, word*64) % 64
-				last := min(hi, word*64+63) % 64
-				next[word] |= (^uint64(0) << first) & (^uint64(0) >> (63 - last))
+			if hi < lo || hi > math.MaxUint16 {
+				return 0, &tcpip.ErrInvalidPortRange{}
 			}
 		}
+		if next == nil {
+			next = new([1024]uint64)
+		}
+		for word := lo / 64; word <= hi/64; word++ {
+			first := max(lo, word*64) % 64
+			last := min(hi, word*64+63) % 64
+			next[word] |= (^uint64(0) << first) & (^uint64(0) >> (63 - last))
+		}
+		rest = tail
+		if len(tail) != 0 {
+			rest = strings.TrimLeft(tail[1:], "\n")
+		}
+	}
+
+	consumed := int64(len(text) - len(rest))
+	if offset != 0 && next == nil {
+		return consumed, nil
 	}
 	pm.ephemeralMu.Lock()
+	if offset != 0 && pm.reserved != nil {
+		for i, word := range pm.reserved {
+			next[i] |= word
+		}
+	}
 	pm.reserved = next
 	pm.ephemeralMu.Unlock()
-	return nil
+	return consumed, nil
 }
 
 // ReservedPorts returns the normalized ip_local_reserved_ports list.
