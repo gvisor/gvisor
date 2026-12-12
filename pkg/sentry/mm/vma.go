@@ -688,6 +688,7 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 		vma1.lastFault = vma2.lastFault
 	}
 
+	vma1.hasAnonVMA |= vma2.hasAnonVMA
 	return vma1, true
 }
 

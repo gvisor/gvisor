@@ -461,6 +461,9 @@ type vma struct {
 
 	nameMut memmap.NameMut
 
+	// +checkatomic
+	hasAnonVMA uint32
+
 	// lastFault records the last address that was paged faulted. It hints at
 	// which direction addresses in this vma are being accessed.
 	//
@@ -495,6 +498,7 @@ func (v *vma) copy() vma {
 		id:             v.id,
 		name:           v.name,
 		nameMut:        v.nameMut,
+		hasAnonVMA:     atomic.LoadUint32(&v.hasAnonVMA),
 		lastFault:      atomic.LoadUintptr(&v.lastFault),
 	}
 }
@@ -522,9 +526,7 @@ type pma struct {
 
 	// effectivePerms is the permissions allowed for non-ignorePermissions
 	// accesses. maxPerms is the permissions allowed for ignorePermissions
-	// accesses. These are vma.effectivePerms and vma.maxPerms respectively,
-	// masked by pma.translatePerms and with Write disallowed if pma.needCOW is
-	// true.
+	// accesses.
 	//
 	// These are stored in the pma so that the IO implementation can avoid
 	// iterating mm.vmas when pmas already exist.

@@ -16,6 +16,7 @@ package mm
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -177,6 +178,14 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 	return ar.Start, nil
 }
 
+func (v *vma) populateAccess(effect memmap.MMapPlatformEffect) hostarch.AccessType {
+	populate := v.mlockMode == memmap.MLockEager || (v.mlockMode == memmap.MLockNone && effect == memmap.PlatformEffectCommit)
+	if populate && v.private && v.mappable == nil && v.effectivePerms.Write {
+		return hostarch.Write
+	}
+	return hostarch.NoAccess
+}
+
 // populateVMA obtains pmas for addresses in ar in the given vma, and maps them
 // into mm.as if it is active.
 //
@@ -202,7 +211,7 @@ func (mm *MemoryManager) populateVMA(ctx context.Context, vseg vmaIterator, ar h
 	}
 
 	// Ensure that we have usable pmas.
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, vseg.ValuePtr().populateAccess(platformEffect), platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
 	if err != nil {
 		mm.activeMu.Unlock()
 		return err
@@ -249,7 +258,7 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 	// mm.mappingMu doesn't need to be write-locked for getPMAsLocked, and it
 	// isn't needed at all for mapASLocked.
 	mm.mappingMu.DowngradeLock()
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, vseg.ValuePtr().populateAccess(platformEffect), platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		// mm/util.c:vm_mmap_pgoff() ignores the error, if any, from
@@ -749,7 +758,8 @@ func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, lengt
 		old := vseg.ValuePtr()
 		wasData := old.isPrivateDataLocked()
 		charge := realPerms.Write && old.private && !old.noReserve && !old.committed
-		release := old.realPerms != realPerms && !realPerms.Write && old.committed && old.mappable == nil && mm.pmas.IsEmptyRange(vr)
+		populate := !old.realPerms.Write && realPerms.Write && old.private && old.mappable == nil && old.mlockMode == memmap.MLockEager
+		release := old.realPerms != realPerms && !realPerms.Write && old.committed && old.mappable == nil && atomic.LoadUint32(&old.hasAnonVMA) == 0
 		if charge && !mm.policy.reserve(ctx, mm.mf, length, mm) {
 			return linuxerr.ENOMEM
 		}
@@ -788,12 +798,14 @@ func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, lengt
 					mm.unmapASLocked(ar)
 					didUnmapAS = true
 				}
-				pma.effectivePerms = effectivePerms.Intersect(pma.translatePerms)
-				if pma.needCOW {
-					pma.effectivePerms.Write = false
-				}
+				pma.effectivePerms = effectivePerms.Intersect(pma.maxPerms)
 			}
 			pseg = pseg.NextSegment()
+		}
+
+		if populate {
+			mm.getPMAsLocked(ctx, vseg, vr, hostarch.Write, false, false)
+			pseg = mm.pmas.LowerBoundSegment(vr.End)
 		}
 
 		// Continue to the next vma.
@@ -992,7 +1004,7 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 				mm.mappingMu.RUnlock()
 				return linuxerr.ENOMEM
 			}
-			_, _, err := mm.getPMAsLocked(ctx, vseg, vseg.Range().Intersect(ar), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			_, _, err := mm.getPMAsLocked(ctx, vseg, vseg.Range().Intersect(ar), vseg.ValuePtr().populateAccess(memmap.PlatformEffectCommit), true /* callerIndirectCommit */, false /* forPin */)
 			if err != nil {
 				mm.activeMu.Unlock()
 				mm.mappingMu.RUnlock()
@@ -1090,7 +1102,7 @@ func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error 
 		mm.mappingMu.DowngradeLock()
 		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
 			if vseg.ValuePtr().effectivePerms.Any() {
-				mm.getPMAsLocked(ctx, vseg, vseg.Range(), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+				mm.getPMAsLocked(ctx, vseg, vseg.Range(), vseg.ValuePtr().populateAccess(memmap.PlatformEffectCommit), true /* callerIndirectCommit */, false /* forPin */)
 			}
 		}
 
@@ -1252,7 +1264,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 		}
 		for pseg.Ok() && pseg.Start() < vsegAR.End {
 			pma := pseg.ValuePtr()
-			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
+			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(pseg) {
 				psegAR := pseg.Range().Intersect(vsegAR)
 				if !psegAR.IsHugePageAligned() {
 					firstHugeStart := psegAR.Start.HugeRoundDown()

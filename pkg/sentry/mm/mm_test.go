@@ -602,6 +602,142 @@ func TestMProtectRetainsPrivateFileCommitment(t *testing.T) {
 	}
 }
 
+func TestMProtectAnonymousWriteHistory(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if _, err := mm.CopyIn(ctx, addr, buf[:], usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("read without a write retained %d bytes, want 0", got)
+	}
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.Decommit(addr, 2*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr+pageSizeAddr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+		t.Errorf("written VMA after MADV_DONTNEED and split: got %d committed bytes, want %d", got, 2*pageSize)
+	}
+	mm.policy.OvercommitRatio.Store(0)
+	mm.policy.OvercommitMemory.Store(2)
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Errorf("restoring write access at zero commit limit: %v", err)
+	}
+}
+
+func TestMProtectMergedAnonymousCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	right := addr + pageSizeAddr
+	if err := mm.SetDontDump(right, pageSize, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.HandleUserFault(ctx, right, hostarch.Write, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.SetDontDump(right, pageSize, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.Decommit(addr, 2*pageSize); err != nil {
+		t.Fatal(err)
+	}
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	if err := child.MProtect(ctx, addr, 2*pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 4*pageSize {
+		t.Errorf("merged VMA after fork: got %d committed bytes, want %d", got, 4*pageSize)
+	}
+}
+
+func TestMProtectPopulatedAnonymousCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite,
+		PlatformEffect: memmap.PlatformEffectCommit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.Decommit(addr, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Errorf("MAP_POPULATE after MADV_DONTNEED: got %d committed bytes, want %d", got, pageSize)
+	}
+}
+
+func TestMProtectLockedAnonymousCommitment(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		mode memmap.MLockMode
+		want uint64
+	}{
+		{"eager", memmap.MLockEager, pageSize},
+		{"on fault", memmap.MLockLazy, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			limits.FromContext(ctx).SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: pageSize, Max: pageSize})
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length: pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadWrite, MLockMode: test.mode,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mm.MProtect(ctx, addr, pageSize, hostarch.ReadWrite, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := mm.MProtect(ctx, addr, pageSize, hostarch.Read, false); err != nil {
+				t.Fatal(err)
+			}
+			if got := mm.policy.CommittedBytes(); got != test.want {
+				t.Errorf("locked mapping after removing write access: got %d committed bytes, want %d", got, test.want)
+			}
+		})
+	}
+}
+
 func TestCommitmentOnForkAndUnmap(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
