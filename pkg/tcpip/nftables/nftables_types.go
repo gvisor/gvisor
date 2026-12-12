@@ -261,8 +261,13 @@ type NFTables struct {
 	genid              uint32                              // Generation ID for nftables.
 	connTrack          *stack.ConnTrack                    // Conntrack object for tracking connections.
 	connTrackReaper    tcpip.Timer                         // Reaper timer for reaping timed out connections.
-	natEnabled         bool                                // Whether the nat module is enabled.
-	stack              *stack.Stack                        // Parent stack object.
+	flowUsers          [stack.NumAFs]flowHookUsers
+	stack              *stack.Stack // Parent stack object.
+}
+
+type flowHookUsers struct {
+	natChains    int
+	trackedRules int
 }
 
 // Ensures NFTables implements the NFTablesInterface.
@@ -1483,7 +1488,7 @@ func (nf *NFTables) DeepCopy() *NFTables {
 		genid:              nf.genid,
 		connTrack:          nf.connTrack,
 		connTrackReaper:    nf.connTrackReaper,
-		natEnabled:         nf.natEnabled,
+		flowUsers:          nf.flowUsers,
 		stack:              nf.stack,
 	}
 

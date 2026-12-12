@@ -396,9 +396,11 @@ TEST_P(ConntrackDNATTest, ExistingBindingSurvivesRulesetRemoval) {
   ASSERT_NO_FATAL_FAILURE(BindLoopback(original, orig_addr));
   ASSERT_NO_FATAL_FAILURE(BindLoopback(translated, translated_addr));
   timeval timeout = {.tv_sec = 5, .tv_usec = 0};
-  ASSERT_THAT(setsockopt(translated.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                         sizeof(timeout)),
-              SyscallSucceeds());
+  for (int fd : {original.get(), translated.get()}) {
+      ASSERT_THAT(
+          setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)),
+          SyscallSucceeds());
+    }
   if (GetParam() == LegacyRules::kOutputAccept) {
     ipt_standard_target accept{};
     accept.target.u.user.target_size = sizeof(accept);
@@ -505,9 +507,7 @@ TEST_P(ConntrackDNATTest, ExistingBindingSurvivesRulesetRemoval) {
   ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, kTable, 22));
   ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, translated, 'c'));
   ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, kOtherTable, 25));
-  if (IsRunningOnGvisor()) {
-    ExpectDatagram(src, translated, 'd');
-  }
+  ExpectDatagram(src, original, 'd');
 }
 
 INSTANTIATE_TEST_SUITE_P(LegacyModes, ConntrackDNATTest,
