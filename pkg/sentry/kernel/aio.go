@@ -49,8 +49,7 @@ func (ctx *aioContext) pinUserNamespace() refs.RefCounter {
 	if inode := ns.TryGetInode(); inode != nil {
 		return inode
 	}
-	ns.IncRef()
-	return ns
+	return nil
 }
 
 // QueueAIO queues an AIOCallback which will be run asynchronously with the
@@ -64,7 +63,9 @@ func (t *Task) QueueAIO(cb AIOCallback) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer usernsRef.DecRef(ctx)
+		if usernsRef != nil {
+			defer usernsRef.DecRef(ctx)
+		}
 		defer dom.DecRef(ctx)
 		cb(ctx)
 	}()
