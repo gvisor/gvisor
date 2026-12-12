@@ -21,6 +21,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -749,6 +750,88 @@ TEST(ProcSysNetIpv4IpForward, CanReadAndWrite) {
   EXPECT_THAT(PreadFd(fd.get(), &buf, sizeof(buf), 0),
               SyscallSucceedsWithValue(sizeof(buf)));
   EXPECT_EQ(buf, to_write);
+}
+
+TEST(ProcSysNetPortRange, ReservedPortsWriteCredentials) {
+  SKIP_IF(IsRunningWithHostinet() || geteuid() != 0 ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_OVERRIDE)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", 65534)));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_WRONLY));
+  const pid_t child = fork();
+  ASSERT_THAT(child, SyscallSucceeds());
+  if (child == 0) {
+    TEST_CHECK_SUCCESS(syscall(SYS_setresuid, -1, 65534, -1));
+    TEST_CHECK_ERRNO(pwrite(fd.get(), "48001\n", 6, 0), EPERM);
+    TEST_CHECK(SetCapability(CAP_DAC_OVERRIDE, true).ok());
+    TEST_CHECK_ERRNO(open(kReserved, O_WRONLY), EACCES);
+    TEST_CHECK(SetCapability(CAP_DAC_OVERRIDE, false).ok());
+    TEST_CHECK(SetCapability(CAP_NET_ADMIN, true).ok());
+    int delegated = open(kReserved, O_WRONLY);
+    TEST_PCHECK(delegated >= 0);
+    TEST_PCHECK(write(delegated, "48000\n", 6) == 6);
+    TEST_CHECK(SetCapability(CAP_NET_ADMIN, false).ok());
+    TEST_CHECK_ERRNO(write(delegated, "48002\n", 6), EPERM);
+    TEST_CHECK_SUCCESS(close(delegated));
+    _exit(0);
+  }
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_EQ(status, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "48000\n");
+}
+
+TEST(ProcSysNetPortRange, ReservedPortsNetworkNamespaceOwner) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", 65534)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/gid_map", 65534)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_WRONLY));
+  const pid_t child = fork();
+  ASSERT_THAT(child, SyscallSucceeds());
+  if (child == 0) {
+    TEST_CHECK_SUCCESS(syscall(SYS_setgid, 65534));
+    TEST_CHECK_SUCCESS(syscall(SYS_setuid, 65534));
+    TEST_CHECK_SUCCESS(prctl(PR_SET_DUMPABLE, 1, 0, 0, 0));
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER | CLONE_NEWNET));
+    auto write_map = [](const char* path, const char* value) {
+      int map = open(path, O_WRONLY);
+      TEST_PCHECK(map >= 0);
+      const ssize_t len = strlen(value);
+      TEST_PCHECK(write(map, value, len) == len);
+      TEST_CHECK_SUCCESS(close(map));
+    };
+    write_map("/proc/self/uid_map", "0 65534 1");
+    write_map("/proc/self/setgroups", "deny");
+    write_map("/proc/self/gid_map", "0 65534 1");
+    struct stat st;
+    TEST_CHECK_SUCCESS(stat(kReserved, &st));
+    TEST_CHECK(st.st_uid == 0 && st.st_gid == 0);
+    TEST_CHECK_SUCCESS(fstat(fd.get(), &st));
+    TEST_CHECK(st.st_uid != 0 && st.st_gid != 0);
+    TEST_CHECK_ERRNO(pwrite(fd.get(), "48001\n", 6, 0), EPERM);
+    int local = open(kReserved, O_WRONLY);
+    TEST_PCHECK(local >= 0);
+    TEST_PCHECK(write(local, "48000\n", 6) == 6);
+    TEST_CHECK_SUCCESS(close(local));
+    TEST_CHECK(SetCapability(CAP_NET_ADMIN, false).ok());
+    TEST_CHECK_ERRNO(open(kReserved, O_WRONLY), EACCES);
+    _exit(0);
+  }
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_EQ(status, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), reserved);
 }
 
 TEST(ProcSysNetPortRange, ReservedPortsContinuation) {
