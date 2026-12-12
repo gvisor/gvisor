@@ -70,10 +70,10 @@ receives backports.
 
 Report a vulnerability as described in [SECURITY.md][security].
 
-If a fix is under embargo, it stays private until the disclosure date agreed
-upon with the reporter. On that date, the fix merges to `master`, and point
-releases are published shortly thereafter, once the builds complete. The
-security advisory is published concurrently with the release.
+If a fix is under embargo, it stays private until the disclosure time that the
+[embargo policy][embargo-policy] specifies. At that time, the fix merges to
+`master`, and point releases are published shortly thereafter, once the builds
+complete. The security advisory is published concurrently with the release.
 
 ## Release process
 
@@ -126,17 +126,19 @@ release, for example `20260928.1`. Create one only if the
 
 ### Embargo
 
-An embargo is an agreement with the reporter: the fix stays private until an
-agreed date. GitHub supplies the private workspace (a draft security advisory
-and its temporary private fork), and gVisor uses it.
+During an embargo, the fix stays private until the disclosure time. The
+[embargo policy][embargo-policy] specifies which issues are under embargo, the
+time limits, and who gets the fix before the disclosure time. GitHub supplies
+the private workspace (a draft security advisory and its temporary private
+fork), and gVisor uses it.
 
-Before the embargo date:
+Before the disclosure time:
 
 -   Do the work only in the private fork of the advisory.
 -   Do not push a branch, open a pull request, or run a release workflow in
     `gvisor/gvisor`. All of these are public.
 
-On the embargo date:
+At the disclosure time:
 
 1.  Merge the fix from the advisory to master.
 2.  Backport the fix and stage the releases
@@ -273,7 +275,7 @@ Do the steps in [A4](#a4-verify-the-publish).
 ### Playbook C: Security backport
 
 Follow this playbook only when the [backport policy](#backport-policy) allows
-it. For an embargoed fix, start on the embargo date.
+it. For an embargoed fix, start at the disclosure time.
 
 1.  Merge the fix to master.
 2.  Find the releases that need the fix:
@@ -318,8 +320,9 @@ git push origin 'release-20260928.0^{commit}:refs/heads/release/20260928'
 -   Do not delete or move a published `release-*` tag.
 -   Do not use `gh release delete --cleanup-tag`.
 -   Do not run a release workflow or open a public pull request for an embargoed
-    fix before the embargo date.
+    fix before the disclosure time.
 -   Do not backport a fix that is not a security fix.
 -   Do not use another release process at the same time as this one.
 
 [security]: https://github.com/gvisor/gvisor/blob/master/SECURITY.md
+[embargo-policy]: https://github.com/gvisor/gvisor/blob/master/SECURITY.md#embargo-policy

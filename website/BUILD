@@ -144,6 +144,7 @@ docs(
         "//:contributing",
         "//:governance",
         "//:security",
+        "//:security_distributors",
         "//g3doc:community",
         "//g3doc:index",
         "//g3doc:release",
