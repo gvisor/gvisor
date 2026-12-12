@@ -161,7 +161,7 @@ func (g *Gofer) SetFlags(f *flag.FlagSet) {
 
 // Execute implements subcommands.Command.
 func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
-	if g.bundleDir == "" || len(g.ioFDs) < 1 || g.specFD < 0 {
+	if g.bundleDir == "" || len(g.ioFDs) < 1 || g.specFD < 0 || len(g.mountConfs) == 0 {
 		f.Usage()
 		return subcommands.ExitUsageError
 	}
@@ -515,15 +515,14 @@ func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionCon
 		ioFDs = ioFDs[1:]
 	}
 
-	mountIdx := 1 // first one is the root
+	confs, err := specutils.MountConfs(spec.Mounts, g.mountConfs)
+	if err != nil {
+		util.Fatalf("pairing mounts with gofer mount configs: %v", err)
+	}
 	for i := range spec.Mounts {
 		m := &spec.Mounts[i]
-		if !specutils.HasMountConfig(*m) {
-			continue
-		}
-		mountConf := g.mountConfs[mountIdx]
-		mountIdx++
-		if !mountConf.ShouldUseLisafs() {
+		mountConf := confs[i]
+		if mountConf == nil || !mountConf.ShouldUseLisafs() {
 			continue
 		}
 		if !filepath.IsAbs(m.Destination) {
