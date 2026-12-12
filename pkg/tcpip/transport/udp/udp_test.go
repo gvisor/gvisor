@@ -2352,8 +2352,9 @@ func TestIPv4DefaultPMTUFragmentation(t *testing.T) {
 		if err := c.EP.SetSockOptInt(tcpip.MTUDiscoverOption, int(mode)); err != nil {
 			t.Fatalf("SetSockOptInt(MTUDiscoverOption, %d): %s", mode, err)
 		}
-		if err := write(1473); err != (&tcpip.ErrMessageTooLong{}) {
-			t.Fatalf("Write(1473) with PMTU mode %d: got %v, want ErrMessageTooLong", mode, err)
+		err := write(1473)
+		if _, ok := err.(*tcpip.ErrMessageTooLong); !ok {
+			t.Fatalf("Write(1473) with PMTU mode %d: got %T, want *tcpip.ErrMessageTooLong", mode, err)
 		}
 	}
 	if n := c.LinkEP.NumQueued(); n != 0 {
