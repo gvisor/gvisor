@@ -20,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
@@ -34,6 +35,22 @@ const (
 	eventMaskWrite = waiter.EventWrNorm | waiter.EventOut | waiter.EventHUp | waiter.EventErr
 )
 
+func scalarIOSequence(t *kernel.Task, file *vfs.FileDescription, addr hostarch.Addr, size uint) (usermem.IOSequence, error) {
+	if int64(size) < 0 {
+		return usermem.IOSequence{}, linuxerr.EFAULT
+	}
+	mm := t.MemoryManager()
+	ar, ok := mm.CheckIORange(addr, int64(size))
+	if !ok {
+		return usermem.IOSequence{}, linuxerr.EFAULT
+	}
+	addrs := hostarch.AddrRangeSeqOf(ar)
+	if size > uint(linux.MAX_RW_COUNT) && !file.Options().DeferScalarIOTruncation {
+		addrs = addrs.TakeFirst(linux.MAX_RW_COUNT)
+	}
+	return usermem.IOSequence{IO: mm, Addrs: addrs}, nil
+}
+
 // Read implements Linux syscall read(2).
 func Read(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	fd := args[0].Int()
@@ -46,14 +63,7 @@ func Read(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 	}
 	defer file.DecRef(t)
 
-	// Check that the size is legitimate.
-	si := int(size)
-	if si < 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
-
-	// Get the destination of the read.
-	dst, err := t.SingleIOSequence(addr, si, usermem.IOOpts{})
+	dst, err := scalarIOSequence(t, file, addr, size)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -263,14 +273,7 @@ func Write(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	}
 	defer file.DecRef(t)
 
-	// Check that the size is legitimate.
-	si := int(size)
-	if si < 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
-
-	// Get the source of the write.
-	src, err := t.SingleIOSequence(addr, si, usermem.IOOpts{})
+	src, err := scalarIOSequence(t, file, addr, size)
 	if err != nil {
 		return 0, nil, err
 	}
