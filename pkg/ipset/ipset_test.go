@@ -710,6 +710,24 @@ func TestReturnNomatch(t *testing.T) {
 	}
 }
 
+func TestBitmapPortNormalizesFamily(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	for name, family := range map[string]uint8{"v4": FamilyIPv4, "v6": FamilyIPv6} {
+		create(t, r, name, "bitmap:port", family, func(p *CreateParams) {
+			p.Given, p.PortFrom, p.PortTo = GivenPortFrom|GivenPortTo, 80, 443
+		})
+		if _, got, ok := r.Lookup(name); !ok || got != FamilyUnspec {
+			t.Errorf("lookup %s: got family %d, found %t; want UNSPEC", name, got, ok)
+		}
+		if info, err := r.Info(name); err != nil || info.Family != FamilyUnspec {
+			t.Errorf("header %s: got %+v, %v; want UNSPEC", name, info, err)
+		}
+	}
+	if err := r.Swap("v4", "v6"); err != nil {
+		t.Errorf("swap port bitmaps: %v", err)
+	}
+}
+
 func TestBitmapPort(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "ports", "bitmap:port", FamilyUnspec, func(p *CreateParams) {
