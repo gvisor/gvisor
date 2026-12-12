@@ -48,7 +48,7 @@ var (
 	pageSizeInt  = int(hostarch.PageSize)
 )
 
-func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapDirection arch.MmapDirection) *MemoryManager {
+func testMemoryManagerWithMmapDirection(ctx context.Context, t testing.TB, mmapDirection arch.MmapDirection) *MemoryManager {
 	p := platform.FromContext(ctx)
 	mm, err := NewMemoryManager(p, pgalloc.MemoryFileFromContext(ctx), NewVMPolicy())
 	if err != nil {
@@ -69,7 +69,7 @@ func testMemoryManagerWithMmapDirection(ctx context.Context, t *testing.T, mmapD
 	return mm
 }
 
-func testMemoryManager(ctx context.Context, t *testing.T) *MemoryManager {
+func testMemoryManager(ctx context.Context, t testing.TB) *MemoryManager {
 	return testMemoryManagerWithMmapDirection(ctx, t, arch.MmapBottomUp)
 }
 
@@ -224,6 +224,48 @@ func TestUnchangedAttributesAtMapLimit(t *testing.T) {
 	}
 	if err := mm.SetDontFork(middle, pageSize, false); err != nil {
 		t.Errorf("MADV_DOFORK on inheritable page: %v", err)
+	}
+}
+
+func mapThreePages(tb testing.TB) (*MemoryManager, hostarch.Addr) {
+	ctx := contexttest.Context(tb)
+	mm := testMemoryManager(ctx, tb)
+	tb.Cleanup(func() { mm.DecUsers(ctx) })
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{Length: 3 * pageSize, Private: true})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return mm, addr
+}
+
+func TestSetDontDumpPartialVMAAllocations(t *testing.T) {
+	mm, addr := mapThreePages(t)
+	toggleAllocs := func(start hostarch.Addr, length uint64) float64 {
+		return testing.AllocsPerRun(100, func() {
+			if err := mm.SetDontDump(start, length, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := mm.SetDontDump(start, length, false); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	whole := toggleAllocs(addr, 3*pageSize)
+	if middle := toggleAllocs(addr+pageSizeAddr, pageSize); middle > whole {
+		t.Errorf("SetDontDump toggle allocated %g objects on the middle page, want at most %g as for the whole VMA", middle, whole)
+	}
+}
+
+func BenchmarkSetDontDumpPartialVMA(b *testing.B) {
+	mm, addr := mapThreePages(b)
+	middle := addr + pageSizeAddr
+	dontdump := true
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := mm.SetDontDump(middle, pageSize, dontdump); err != nil {
+			b.Fatal(err)
+		}
+		dontdump = !dontdump
 	}
 }
 

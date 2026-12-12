@@ -57,11 +57,15 @@ func (mm *MemoryManager) modifyVMALocked(seg vmaIterator, ar hostarch.AddrRange,
 			return seg, err
 		}
 	} else {
-		changed := seg.ValuePtr().copy()
-		if err := change(&changed); err != nil {
+		v := seg.ValuePtr()
+		original := v.copy()
+		if err := change(v); err != nil {
+			seg.SetValue(original)
 			return seg, err
 		}
-		if !seg.ValuePtr().sameAttributes(&changed) {
+		if !original.sameAttributes(v) {
+			changed := v.copy()
+			seg.SetValue(original)
 			if !mm.canSplitVMALocked(seg, ar, &changed) {
 				return seg, linuxerr.ENOMEM
 			}
