@@ -84,6 +84,9 @@ type Registry struct {
 	released atomicbitops.Bool
 
 	// +checklocks:reg.Mu
+	sysctlUsers int
+
+	// +checklocks:reg.Mu
 	sysctlCaches map[SysctlCache]struct{}
 
 	// creatorMu protects creators.
@@ -353,15 +356,42 @@ func (r *Registry) UnregisterSysctlCache(cache SysctlCache) {
 func (r *Registry) Release(ctx context.Context) {
 	r.reg.Mu.Lock()
 	r.released.Store(true)
+	detached := r.sweepLocked(false)
+	r.invalidateSysctlsIfIdleLocked(ctx)
+	for _, s := range detached {
+		s.DecRef(ctx)
+	}
+}
+
+// +checklocksexclude:r.reg.Mu
+func (r *Registry) BeginRmidForced() error {
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	if r.released.Load() {
+		return linuxerr.ENOENT
+	}
+	r.sysctlUsers++
+	return nil
+}
+
+// +checklocksexclude:r.reg.Mu
+func (r *Registry) EndRmidForced(ctx context.Context) {
+	r.reg.Mu.Lock()
+	r.sysctlUsers--
+	r.invalidateSysctlsIfIdleLocked(ctx)
+}
+
+// +checklocksrelease:r.reg.Mu
+func (r *Registry) invalidateSysctlsIfIdleLocked(ctx context.Context) {
+	if !r.released.Load() || r.sysctlUsers != 0 {
+		r.reg.Mu.Unlock()
+		return
+	}
 	caches := r.sysctlCaches
 	r.sysctlCaches = nil
-	detached := r.sweepLocked(false)
 	r.reg.Mu.Unlock()
 	for cache := range caches {
 		cache.ShmRegistryReleased(ctx, r)
-	}
-	for _, s := range detached {
-		s.DecRef(ctx)
 	}
 }
 
@@ -374,7 +404,7 @@ func (r *Registry) RmidForcedRegistered() bool { return !r.released.Load() }
 // +checklocksexclude:r.reg.Mu
 func (r *Registry) RmidForced(ctx context.Context) (bool, error) {
 	r.reg.Mu.Lock()
-	if r.released.Load() {
+	if r.released.Load() && r.sysctlUsers == 0 {
 		r.reg.Mu.Unlock()
 		return false, linuxerr.ENOENT
 	}
@@ -395,7 +425,7 @@ func (r *Registry) RmidForced(ctx context.Context) (bool, error) {
 // +checklocksexclude:r.reg.Mu
 func (r *Registry) SetRmidForced(ctx context.Context, enabled bool) error {
 	r.reg.Mu.Lock()
-	if r.released.Load() {
+	if r.released.Load() && r.sysctlUsers == 0 {
 		r.reg.Mu.Unlock()
 		return linuxerr.ENOENT
 	}

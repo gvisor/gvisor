@@ -253,7 +253,7 @@ func (f *shmRmidForcedFD) Seek(_ context.Context, offset int64, whence int32) (i
 	return offset, nil
 }
 
-func (f *shmRmidForcedFD) checkIO(ctx context.Context, ats vfs.AccessTypes, count int64) error {
+func (f *shmRmidForcedFD) beginIO(ctx context.Context, ats vfs.AccessTypes, count int64) error {
 	if err := f.inode.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), ats); err != nil {
 		if err == linuxerr.EACCES {
 			return linuxerr.EPERM
@@ -265,7 +265,7 @@ func (f *shmRmidForcedFD) checkIO(ctx context.Context, ats vfs.AccessTypes, coun
 	if count >= kmallocMaxSize {
 		return linuxerr.ENOMEM
 	}
-	return nil
+	return f.inode.registry.BeginRmidForced()
 }
 
 func (f *shmRmidForcedFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
@@ -277,9 +277,10 @@ func (f *shmRmidForcedFD) Read(ctx context.Context, dst usermem.IOSequence, opts
 }
 
 func (f *shmRmidForcedFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
-	if err := f.checkIO(ctx, vfs.MayRead, dst.NumBytes()); err != nil {
+	if err := f.beginIO(ctx, vfs.MayRead, dst.NumBytes()); err != nil {
 		return 0, err
 	}
+	defer f.inode.registry.EndRmidForced(ctx)
 	enabled, err := f.inode.registry.RmidForced(ctx)
 	if err != nil {
 		return 0, err
@@ -308,10 +309,11 @@ func (f *shmRmidForcedFD) Write(ctx context.Context, src usermem.IOSequence, opt
 
 func (f *shmRmidForcedFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, _ vfs.WriteOptions) (int64, error) {
 	count := src.NumBytes()
-	if err := f.checkIO(ctx, vfs.MayWrite, count); err != nil {
+	if err := f.beginIO(ctx, vfs.MayWrite, count); err != nil {
 		return 0, err
 	}
 	r := f.inode.registry
+	defer r.EndRmidForced(ctx)
 	buf := make([]byte, min(count, int64(hostarch.PageSize-1)))
 	n, err := src.CopyIn(ctx, buf)
 	if err != nil {

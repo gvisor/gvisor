@@ -25,13 +25,49 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+type releaseIPCOnCopy struct {
+	usermem.IO
+	ns *kernel.IPCNamespace
+}
+
+func (src *releaseIPCOnCopy) CopyIn(ctx context.Context, addr hostarch.Addr, dst []byte, opts usermem.IOOpts) (int, error) {
+	if src.ns != nil {
+		src.ns.Destroy(ctx)
+		src.ns = nil
+	}
+	return src.IO.CopyIn(ctx, addr, dst, opts)
+}
+
+func TestShmRmidForcedWriteDuringUnregister(t *testing.T) {
+	userNS := auth.NewRootUserNamespace()
+	ctx := auth.ContextWithCredentials(context.Background(), auth.NewRootCredentials(userNS))
+	ns := kernel.NewIPCNamespace(userNS)
+	fd := shmRmidForcedFD{inode: &shmRmidForcedInode{userNS: userNS, registry: ns.ShmRegistry()}}
+	buf := bytes.Repeat([]byte{' '}, int(hostarch.PageSize)+1)
+	copy(buf, "1\n")
+	src := usermem.BytesIOSequence(buf)
+	src.IO = &releaseIPCOnCopy{IO: src.IO, ns: ns}
+	n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{})
+	if err != nil || n != int64(len(buf)) {
+		t.Fatalf("admitted write = (%d, %v), want (%d, nil)", n, err, len(buf))
+	}
+	next := usermem.BytesIOSequence([]byte("0\n"))
+	if _, err := fd.PWrite(ctx, next, 0, vfs.WriteOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("write after unregister = %v, want ENOENT", err)
+	}
+}
 
 func newIPv6TestStack() *inet.TestStack {
 	s := inet.NewTestStack()
