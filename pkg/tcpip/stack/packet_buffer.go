@@ -155,6 +155,8 @@ type PacketBuffer struct {
 	// iptables NAT table.
 	dnatDone bool
 
+	linkPacketDelivered bool
+
 	// PktType indicates the SockAddrLink.PacketType of the packet as defined in
 	// https://www.man7.org/linux/man-pages/man7/packet.7.html.
 	PktType tcpip.PacketType
