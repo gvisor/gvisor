@@ -178,6 +178,190 @@ func TestBind(t *testing.T) {
 	}
 }
 
+// TestBindTrySourceMount tests that a -try SRC mounts the file through the
+// mount that the kernel resolves SRC through, when another mount of the same
+// file has different options.
+func TestBindTrySourceMount(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	// ro/share and rw/share are read-only and writable bind mounts of data.
+	// rw/current links to ro/bin, so rw/current/../share is ro/share for the
+	// kernel and rw/share for a lexical clean.
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	for _, d := range []string{"data", "ro/bin", "ro/share", "rw/share"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(dir, "ro/bin"), filepath.Join(dir, "rw/current")); err != nil {
+		t.Fatal(err)
+	}
+	mount := func(t *testing.T, src, dst string, flags uintptr) {
+		if err := unix.Mount(src, dst, "", flags, ""); err != nil {
+			t.Fatalf("mount %s: %v", dst, err)
+		}
+		if flags&unix.MS_REMOUNT == 0 {
+			t.Cleanup(func() { unix.Unmount(dst, unix.MNT_DETACH) })
+		}
+	}
+	mount(t, data, filepath.Join(dir, "ro/share"), unix.MS_BIND)
+	mount(t, "", filepath.Join(dir, "ro/share"), unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY)
+	mount(t, data, filepath.Join(dir, "rw/share"), unix.MS_BIND)
+
+	// run runs a guest write through --bind-try src, which must fail with
+	// wantErr, or succeed and print "ro" if wantErr is empty.
+	run := func(t *testing.T, cwd, src, wantErr string) {
+		cmd := exec.Command(specutils.ExePath, "--root", newRunRootDir(t), "bwrap", "--ro-bind", "/", "/", "--bind-try", src, "/mnt", "--", "/bin/sh", "-c", "touch /mnt/new || echo ro")
+		cmd.Dir = cwd
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := testutil.RunCmd(cmd)
+		switch {
+		case wantErr != "":
+			if err == nil || !strings.Contains(stderr.String(), wantErr) {
+				t.Errorf("runsc bwrap = %v, stderr %q, want error containing %q", err, stderr.String(), wantErr)
+			}
+		case err != nil:
+			t.Errorf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+		case stdout.String() != "ro\n":
+			t.Errorf("output = %q, want %q", stdout.String(), "ro\n")
+		}
+		if _, err := os.Stat(filepath.Join(data, "new")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("file is written through the writable mount: %v", err)
+		}
+	}
+	t.Run("DotDotAfterSymlink", func(t *testing.T) {
+		run(t, "", filepath.Join(dir, "rw/current")+"/../share", "")
+	})
+	t.Run("HiddenMount", func(t *testing.T) {
+		// The working directory is in a read-only mount that a writable mount
+		// of the same directory then hides. No path reaches the hidden mount.
+		stacked := filepath.Join(dir, "stacked")
+		if err := os.Mkdir(stacked, 0755); err != nil {
+			t.Fatal(err)
+		}
+		mount(t, data, stacked, unix.MS_BIND)
+		mount(t, "", stacked, unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY)
+		cwd, err := os.Open(stacked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cwd.Close()
+		mount(t, data, stacked, unix.MS_BIND)
+		run(t, fmt.Sprintf("/proc/self/fd/%d", cwd.Fd()), ".", "no path reaches the file")
+	})
+}
+
+func TestBindTry(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat("/mnt"); err != nil || !info.IsDir() {
+		t.Fatalf("bind destination /mnt is not a directory: %v", err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "input"), []byte("data\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	missing := filepath.Join(src, "missing")
+	// stable/current links to releases/v1/bin, so stable/current/../share is
+	// releases/v1/share for the kernel and stable/share for a lexical clean.
+	for _, dir := range []string{"releases/v1/bin", "releases/v1/share", "stable/share"} {
+		if err := os.MkdirAll(filepath.Join(src, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(src, "releases/v1/bin"), filepath.Join(src, "stable/current")); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name  string
+		args  []string
+		want  string
+		check func(t *testing.T)
+	}{
+		{
+			name: "SkippedWritableLeavesReadOnly",
+			args: []string{"--ro-bind", "/", "/", "--ro-bind-try", src, "/mnt", "--bind-try", missing, "/mnt", "--", "/bin/sh", "-c", "cat /mnt/input; touch /mnt/output || echo ro"},
+			want: "data\nro\n",
+		},
+		{
+			name: "WritableExistingSource",
+			args: []string{"--ro-bind", "/", "/", "--bind-try", src, "/mnt", "--", "/bin/sh", "-ec", "cat /mnt/input; printf 'new\n' > /mnt/out"},
+			want: "data\n",
+			check: func(t *testing.T) {
+				got, err := os.ReadFile(filepath.Join(src, "out"))
+				if err != nil {
+					t.Fatalf("reading output file: %v", err)
+				}
+				if want := "new\n"; string(got) != want {
+					t.Errorf("written file = %q, want %q", got, want)
+				}
+			},
+		},
+		{
+			name: "MissingSourceWithDir",
+			args: []string{"--ro-bind", "/", "/", "--tmpfs", "/mnt", "--ro-bind-try", missing, "/mnt/sub", "--dir", "/mnt/sub/dir", "--", "/bin/sh", "-ec", "test -d /mnt/sub/dir && echo ok"},
+			want: "ok\n",
+			check: func(t *testing.T) {
+				if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("os.Stat(%q) = %v, want %v", missing, err, os.ErrNotExist)
+				}
+			},
+		},
+		{
+			name: "ReadOnlyRoot",
+			args: []string{"--ro-bind-try", "/", "/", "--", "/bin/sh", "-c", "test -w / && echo rw || echo ro"},
+			want: "ro\n",
+		},
+		{
+			// --bind-try before / exercises its registration in Cli.SetFlags.
+			name: "SkippedMissingRoot",
+			args: []string{"--bind-try", missing, "/", "--ro-bind", "/", "/", "--", "/bin/sh", "-ec", "test -f /etc/passwd && echo ok"},
+			want: "ok\n",
+		},
+		{
+			name: "DotDotAfterSymlink",
+			args: []string{"--ro-bind", "/", "/", "--bind-try", filepath.Join(src, "stable/current") + "/../share", "/mnt", "--", "/bin/sh", "-ec", "echo w > /mnt/new && echo ok"},
+			want: "ok\n",
+			check: func(t *testing.T) {
+				if _, err := os.Stat(filepath.Join(src, "releases/v1/share/new")); err != nil {
+					t.Errorf("file is not in the directory that the kernel resolves: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(src, "stable/share/new")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("file is in the lexically cleaned directory: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(specutils.ExePath, append([]string{"--root", newRunRootDir(t), "bwrap"}, tc.args...)...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			if got := stdout.String(); got != tc.want {
+				t.Errorf("output = %q, want %q", got, tc.want)
+			}
+			if tc.check != nil {
+				tc.check(t)
+			}
+		})
+	}
+}
+
 func TestUserAndGroup(t *testing.T) {
 	if err := testutil.ConfigureExePath(); err != nil {
 		t.Fatalf("failed to configure exe path: %v", err)

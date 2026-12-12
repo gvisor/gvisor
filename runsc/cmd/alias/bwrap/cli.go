@@ -16,6 +16,7 @@ package bwrap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,6 +36,8 @@ import (
 const (
 	flagBind          = "bind"
 	flagRoBind        = "ro-bind"
+	flagBindTry       = "bind-try"
+	flagRoBindTry     = "ro-bind-try"
 	flagTmpfs         = "tmpfs"
 	flagUnshareNet    = "unshare-net"
 	flagChdir         = "chdir"
@@ -76,6 +79,8 @@ type Cli struct {
 	// Placeholders for bwrap flags.
 	bind          string
 	roBind        string
+	bindTry       string
+	roBindTry     string
 	tmpfs         string
 	unshareNet    bool
 	chdir         string
@@ -123,6 +128,8 @@ func (*Cli) Usage() string {
 func (c *Cli) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.bind, flagBind, "", "Bind mount SRC to DEST.")
 	f.StringVar(&c.roBind, flagRoBind, "", "Read-only bind mount SRC to DEST.")
+	f.StringVar(&c.bindTry, flagBindTry, "", "Bind mount SRC to DEST if SRC exists.")
+	f.StringVar(&c.roBindTry, flagRoBindTry, "", "Read-only bind mount SRC to DEST if SRC exists.")
 	f.StringVar(&c.tmpfs, flagTmpfs, "", "Mount tmpfs at DEST.")
 	f.BoolVar(&c.unshareNet, flagUnshareNet, false, "Unshare network namespace.")
 	f.StringVar(&c.chdir, flagChdir, "", "Change directory to DIR.")
@@ -205,10 +212,8 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 		// Parse the flags.
 		strippedArg := strings.TrimPrefix(arg, "--")
 		switch strippedArg {
-		case flagBind:
-			i, err = cfg.parseBind(bwrapArgs, i)
-		case flagRoBind:
-			i, err = cfg.parseRoBind(bwrapArgs, i)
+		case flagBind, flagRoBind, flagBindTry, flagRoBindTry:
+			i, err = cfg.parseBind(bwrapArgs, i, strippedArg)
 		case flagTmpfs:
 			i, err = cfg.parseTmpfs(bwrapArgs, i)
 		case flagUnshareNet:
@@ -293,11 +298,46 @@ func (c *Cli) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 Flags parsing functions below.
 */
 
-func (c *bwrapConfig) parseBind(args []string, i int) (int, error) {
+// parseBind handles --bind, --ro-bind, --bind-try, and --ro-bind-try. The
+// -try variants skip the mount when SRC does not exist, and mount the file
+// that the kernel resolves SRC to; runsc checks SRC at parse time, before host
+// directories for --dir or mount points are created.
+func (c *bwrapConfig) parseBind(args []string, i int, name string) (int, error) {
 	if i+2 >= len(args) {
-		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagBind)
+		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", name)
 	}
-	mnt, err := c.newMount(args[i+1], args[i+2], sandbox.MountTypeBind, false /* readOnly */)
+	var readOnly, try bool
+	switch name {
+	case flagBind:
+	case flagRoBind:
+		readOnly = true
+	case flagBindTry:
+		try = true
+	case flagRoBindTry:
+		readOnly, try = true, true
+	default:
+		return i, fmt.Errorf("bwrap: unknown bind option: --%s", name)
+	}
+	src, dst := args[i+1], args[i+2]
+	if try {
+		// Reject empty SRC instead of skipping it as ENOENT; bwrap mounts "/"
+		// for "".
+		if src == "" {
+			return i, fmt.Errorf("bwrap: --%s does not support an empty SRC", name)
+		}
+		resolved, err := sourcePath(src)
+		if errors.Is(err, unix.ENOENT) {
+			return i + 3, nil
+		}
+		if err != nil {
+			return i, fmt.Errorf("bwrap: Can't find source path %v: %v", src, err)
+		}
+		src = resolved
+	}
+	mnt, err := c.newMount(src, dst, sandbox.MountTypeBind, readOnly)
+	if try && errors.Is(err, unix.ENOENT) {
+		return i + 3, nil
+	}
 	if err != nil {
 		return i, err
 	}
@@ -305,16 +345,71 @@ func (c *bwrapConfig) parseBind(args []string, i int) (int, error) {
 	return i + 3, nil
 }
 
-func (c *bwrapConfig) parseRoBind(args []string, i int) (int, error) {
-	if i+2 >= len(args) {
-		return i, fmt.Errorf("bwrap: --%s takes 2 arguments", flagRoBind)
-	}
-	mnt, err := c.newMount(args[i+1], args[i+2], sandbox.MountTypeBind, true /* readOnly */)
+// sourcePath returns an absolute path that reaches the file that the kernel
+// resolves p to, through the same mount. A clean absolute p is that path, and
+// sourcePath does not look it up. Otherwise it is filepath.Abs(p) if that
+// reaches the file, and else the path that the kernel reports, for example
+// when ".." follows a symlink. Only a failed lookup of p gives an error that
+// wraps ENOENT.
+func sourcePath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
 	if err != nil {
-		return i, err
+		return "", fmt.Errorf("cannot get absolute path for %v: %v", p, err)
 	}
-	c.Mounts = append(c.Mounts, mnt)
-	return i + 3, nil
+	if abs == p {
+		return p, nil
+	}
+	want, err := locate(p)
+	if err != nil {
+		return "", err
+	}
+	for _, path := range []string{abs, want.path} {
+		if got, err := locate(path); err == nil && got == want {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("no path reaches the file that %v resolves to", p)
+}
+
+// location identifies a file and the mount that a lookup reaches it through.
+type location struct {
+	// path is the path that the kernel reports for the file.
+	path     string
+	mnt      int
+	dev, ino uint64
+}
+
+// locate looks up p. Only a failed lookup gives an error that wraps ENOENT.
+func locate(p string) (location, error) {
+	fd, err := unix.Open(p, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return location{}, &os.PathError{Op: "open", Path: p, Err: err}
+	}
+	defer unix.Close(fd)
+	path, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		return location{}, fmt.Errorf("cannot read the path of %v: %v", p, err)
+	}
+	info, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+	if err != nil {
+		return location{}, fmt.Errorf("cannot read the mount of %v: %v", p, err)
+	}
+	mnt := -1
+	for _, line := range strings.Split(string(info), "\n") {
+		if v, ok := strings.CutPrefix(line, "mnt_id:"); ok {
+			if mnt, err = strconv.Atoi(strings.TrimSpace(v)); err != nil {
+				return location{}, fmt.Errorf("cannot parse the mount of %v: %v", p, err)
+			}
+		}
+	}
+	if mnt < 0 {
+		return location{}, fmt.Errorf("cannot find the mount of %v", p)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return location{}, fmt.Errorf("fstat %v: %v", p, err)
+	}
+	return location{path: path, mnt: mnt, dev: st.Dev, ino: st.Ino}, nil
 }
 
 func (c *bwrapConfig) parseTmpfs(args []string, i int) (int, error) {
