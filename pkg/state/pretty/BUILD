@@ -7,7 +7,10 @@ package(
 
 go_library(
     name = "pretty",
-    srcs = ["pretty.go"],
+    srcs = [
+        "pretty.go",
+        "wire.go",
+    ],
     importpath = "gvisor.dev/gvisor/pkg/state/pretty",
     visibility = ["//:sandbox"],
     deps = [

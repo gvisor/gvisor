@@ -111,6 +111,10 @@ func (ds *graphDecodeState) decodeObject(obj int32) {
 	}
 	switch o.kind {
 	case objKindValue:
+		if ds.printArrays != nil && ti.kind == reflect.Array {
+			ds.readPrintChunk(o, ti.elem, 0, ti.length)
+			return
+		}
 		ds.keepZero = obj == 0
 		ds.decodeValue(ti, o.base)
 		ds.keepZero = false
@@ -119,15 +123,27 @@ func (ds *graphDecodeState) decodeObject(obj int32) {
 		esz := ti.size
 		var pos uint64
 		for j := 0; j < n; j++ {
-			pos += d.uvarint()
+			gap := d.uvarint()
+			if ds.printArrays != nil && gap > uint64(o.size/esz)-pos {
+				Failf("invalid gap %d in array of %v", gap, ti.typ)
+			}
+			pos += gap
 			count := d.uvarint()
 			if pos+count > uint64(o.size/esz) || pos+count < pos {
 				Failf("invalid chunk %d+%d of %d %v", pos, count, o.size/esz, ti.typ)
 			}
-			ds.decodeElems(ti, add(o.base, uintptr(pos)*esz), uintptr(count))
+			if ds.printArrays != nil {
+				ds.readPrintChunk(o, ti, uintptr(pos), uintptr(count))
+			} else {
+				ds.decodeElems(ti, add(o.base, uintptr(pos)*esz), uintptr(count))
+			}
 			pos += count
 		}
 	case objKindMap:
+		if ds.printArrays != nil {
+			ds.readPrintMap(o)
+			return
+		}
 		ds.decodeMap(o.mapType, o.base, int(o.size))
 	default:
 		Failf("unexpected object kind %d", o.kind)
