@@ -914,7 +914,10 @@ func (t *Task) Unshare(flags int32) error {
 	//
 	// Since we don't count the number of tasks using each address space or set
 	// of signal handlers, we reject CLONE_VM and CLONE_SIGHAND altogether.
-	if flags&(linux.CLONE_VM|linux.CLONE_SIGHAND) != 0 {
+	const supportedUnshareFlags = linux.CLONE_THREAD | linux.CLONE_FS | linux.CLONE_NEWNS |
+		linux.CLONE_FILES | linux.CLONE_SYSVSEM | linux.CLONE_NEWUTS | linux.CLONE_NEWIPC |
+		linux.CLONE_NEWNET | linux.CLONE_NEWUSER | linux.CLONE_NEWPID | linux.CLONE_NEWCGROUP
+	if flags&^supportedUnshareFlags != 0 {
 		return linuxerr.EINVAL
 	}
 	if !t.k.Cgroup2FS().EverMounted() && flags&linux.CLONE_NEWCGROUP != 0 {
