@@ -85,6 +85,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -730,6 +731,8 @@ func loadObjdump(binary io.Reader) (*compiledCode, error) {
 	return code, nil
 }
 
+var objdumpLineNumber = regexp.MustCompile(`:-?[0-9]+[ \t]+0x`)
+
 func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
 	text, err := archiveText(path)
 	if err != nil {
@@ -776,20 +779,22 @@ func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
 			continue
 		}
 
-		fields := strings.Fields(line)
-		if symbol == nil || !strings.HasPrefix(line, "  ") || len(fields) < 4 {
+		row, ok := strings.CutPrefix(line, "  ")
+		number := objdumpLineNumber.FindStringIndex(row)
+		if symbol == nil || !ok || number == nil {
 			return nil, fmt.Errorf("invalid instruction %q", line)
 		}
-		if !symbol.consume(fields[1], fields[2]) {
+		filename := row[:number[0]]
+		fields := strings.Fields(row[len(filename)+1:])
+		if len(fields) < 4 || !symbol.consume(fields[1], fields[2]) {
 			return nil, fmt.Errorf("expected instruction for %q at %#x, got %q", symbol.name, symbol.pc, line)
 		}
-		site := fields[0]
-		filename, lineNo, located := "", 0, false
-		if i := strings.LastIndexByte(site, ':'); i >= 0 {
-			filename = site[:i]
-			lineNo, _ = strconv.Atoi(site[i+1:])
-			located = lineNo > 0 && filename != "" && !strings.HasPrefix(filename, "<")
+		lineNo, err := strconv.Atoi(fields[0])
+		if err != nil {
+			return nil, fmt.Errorf("invalid source line: %w", err)
 		}
+		site := row[:len(filename)+1+len(fields[0])]
+		located := lineNo > 0 && filename != "" && !strings.HasPrefix(filename, "<")
 		if entryPending {
 			if current != nil && located && filepath.Base(filename) == current.filename {
 				current.entryLine = lineNo

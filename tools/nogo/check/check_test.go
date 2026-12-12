@@ -237,10 +237,7 @@ func TestObjdumpToolSelection(t *testing.T) {
 			log := filepath.Join(t.TempDir(), "invocations")
 			t.Setenv("NOGO_TEST_OBJDUMP_LOG", log)
 			flags.Objdump = tc.objdump
-			pkg, findings, fs, err := i.checkPackage("p", []string{src})
-			if err != nil || len(findings) != 0 {
-				t.Fatalf("checkPackage() error = %v, findings = %v", err, findings)
-			}
+			checkHeapFact(t, i, src)
 			got, err := os.ReadFile(log)
 			if err != nil {
 				t.Fatal(err)
@@ -248,19 +245,32 @@ func TestObjdumpToolSelection(t *testing.T) {
 			if want := strings.Join(tc.want, "\n") + "\n"; string(got) != want {
 				t.Errorf("tool invocations = %q, want %q", got, want)
 			}
-			var escapes checkescape.Escapes
-			if !fs.ImportFact(pkg.Scope().Lookup("Heap"), &escapes) {
-				t.Fatal("missing escape fact for Heap")
-			}
-			var reports []string
-			escapes.Reportf(&analysis.Pass{Report: func(d analysis.Diagnostic) {
-				reports = append(reports, d.Message)
-			}})
-			if len(reports) != 1 || !strings.HasPrefix(reports[0], "heap:") || !strings.Contains(reports[0], "runtime.newobject") {
-				t.Errorf("Heap escape reports = %v, want a heap allocation via runtime.newobject", reports)
-			}
 		})
 	}
+}
+
+func checkHeapFact(t *testing.T, i *importer, src string) {
+	t.Helper()
+	pkg, findings, fs, err := i.checkPackage("p", []string{src})
+	if err != nil || len(findings) != 0 {
+		t.Fatalf("checkPackage() error = %v, findings = %v", err, findings)
+	}
+	var escapes checkescape.Escapes
+	if !fs.ImportFact(pkg.Scope().Lookup("Heap"), &escapes) {
+		t.Fatal("missing escape fact for Heap")
+	}
+	var reports []string
+	escapes.Reportf(&analysis.Pass{Report: func(d analysis.Diagnostic) {
+		reports = append(reports, d.Message)
+	}})
+	if len(reports) != 1 || !strings.HasPrefix(reports[0], "heap:") || !strings.Contains(reports[0], "runtime.newobject") {
+		t.Errorf("Heap escape reports = %v, want a heap allocation via runtime.newobject", reports)
+	}
+}
+
+func TestObjdumpSourceFilename(t *testing.T) {
+	i, src, _ := newObjdumpTest(t, "heap file.go", heapSource)
+	checkHeapFact(t, i, src)
 }
 
 func TestObjdumpOutput(t *testing.T) {
@@ -304,7 +314,7 @@ func TestObjdumpOutput(t *testing.T) {
 }
 
 func TestObjdumpCallFree(t *testing.T) {
-	i, src, _ := newObjdumpTest(t, "input.go", "package p\n// +checkescape:all\nfunc Leaf() {}\n")
+	i, src, _ := newObjdumpTest(t, "leaf file.go", "package p\n// +checkescape:all\nfunc Leaf() {}\n")
 	pkg, findings, fs, err := i.checkPackage("p", []string{src})
 	if err != nil || len(findings) != 0 {
 		t.Fatalf("checkPackage() error = %v, findings = %v", err, findings)
