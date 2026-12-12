@@ -284,20 +284,50 @@ func EmptyRawTable() Table {
 	}
 }
 
-// GetTable returns a table with the given id and IP version. It panics when an
-// invalid id is provided.
+// GetTable opens the table on first access, as IPT_SO_GET_INFO does.
 func (it *IPTables) GetTable(id TableID, ipv6 bool) Table {
-	it.mu.RLock()
-	defer it.mu.RUnlock()
-	return it.getTableRLocked(id, ipv6)
-}
-
-// +checklocksread:it.mu
-func (it *IPTables) getTableRLocked(id TableID, ipv6 bool) Table {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	it.openTableLocked(id, ipv6)
 	if ipv6 {
 		return it.v6Tables[id]
 	}
 	return it.v4Tables[id]
+}
+
+// +checklocks:it.mu
+func (it *IPTables) openTableLocked(id TableID, ipv6 bool) *ipFamilyHooks {
+	family := IP
+	if ipv6 {
+		family = IP6
+	}
+	hooks := &it.hooks[family]
+	if hooks.tables[id] == 0 {
+		it.hookSequence++
+		hooks.tables[id] = it.hookSequence
+		if id == NATID {
+			hooks.nat.setLegacy(it.hookSequence)
+		}
+	}
+	return hooks
+}
+
+type connTrackUser interface {
+	RequiresConnTrack() bool
+}
+
+func (table *Table) requiresConnTrack() bool {
+	for _, rule := range table.Rules {
+		if target, ok := rule.Target.(connTrackUser); ok && target.RequiresConnTrack() {
+			return true
+		}
+		for _, matcher := range rule.Matchers {
+			if user, ok := matcher.(connTrackUser); ok && user.RequiresConnTrack() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ReplaceTable replaces or inserts table by name. It panics when an invalid id
@@ -318,18 +348,21 @@ func (it *IPTables) replaceTable(id TableID, table Table, ipv6, force bool) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 
-	order := &it.v4HookOrder
-	if ipv6 {
-		order = &it.v6HookOrder
-	}
-	if order[id] == 0 {
-		it.hookSequence++
-		order[id] = it.hookSequence
-	}
+	hooks := it.openTableLocked(id, ipv6)
 	if !it.modified && !force && ((ipv6 && reflect.DeepEqual(table, it.v6Tables[id])) || (!ipv6 && reflect.DeepEqual(table, it.v4Tables[id]))) {
 		return
 	}
-	it.enableConnTrackLocked()
+	hooks.connTrackTables &^= 1 << id
+	if table.requiresConnTrack() {
+		hooks.connTrackTables |= 1 << id
+	}
+	if hooks.connTrackTables != 0 && !hooks.connTrack.legacy {
+		it.enableConnTrackLocked()
+		it.hookSequence++
+		hooks.connTrack.setLegacy(it.hookSequence)
+	} else if hooks.connTrackTables == 0 && hooks.connTrack.legacy {
+		hooks.connTrack.setLegacy(0)
+	}
 	it.modified = true
 	if ipv6 {
 		it.v6Tables[id] = table
@@ -345,7 +378,7 @@ func (it *IPTables) RegisterNFTablesHook() uint64 {
 	return it.hookSequence
 }
 
-// EnableConnTrack starts tracking without enabling legacy iptables rules.
+// EnableConnTrack initializes shared storage without registering packet hooks.
 func (it *IPTables) EnableConnTrack() *ConnTrack {
 	it.mu.Lock()
 	defer it.mu.Unlock()
@@ -384,6 +417,8 @@ type IPTablesHook struct {
 	Family    AddressFamily
 	HookOrder [NumTables]uint64
 
+	connTrack sharedHook
+	nat       sharedHook
 	it        *IPTables
 	tables    [NumTables]Table
 	addressEP AddressableEndpoint
@@ -402,14 +437,15 @@ func (it *IPTables) checkHook(h IPTablesHook, nft NFTablesInterface) bool {
 		return true
 	}
 	it.mu.RLock()
-	if it.modified {
+	hooks := &it.hooks[h.Family]
+	h.connTrack, h.nat = hooks.connTrack, hooks.nat
+	if it.modified || hooks.nat.legacy {
 		h.it = it
+		h.HookOrder = hooks.tables
 		if h.Family == IP6 {
 			h.tables = it.v6Tables
-			h.HookOrder = it.v6HookOrder
 		} else {
 			h.tables = it.v4Tables
-			h.HookOrder = it.v4HookOrder
 		}
 	}
 	it.mu.RUnlock()
@@ -494,21 +530,29 @@ func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP Addr
 	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Postrouting, Route: r, addressEP: addressEP, outName: outNicName}, nft)
 }
 
+// SharedHookOrders merges the packet's nftables snapshot with the legacy hooks.
+func (h *IPTablesHook) SharedHookOrders(connTrack, nat uint64) (uint64, uint64) {
+	return h.connTrack.withNFT(connTrack), h.nat.withNFT(nat)
+}
+
 func (h *IPTablesHook) ConnTrack() *ConnTrack {
-	if h.it == nil {
+	if !h.connTrack.legacy {
 		return nil
 	}
 	return &h.it.connections
 }
 
 func (h *IPTablesHook) CheckTable(id TableID) bool {
-	if h.tables[id].BuiltinChains[h.Hook] == HookUnset {
+	if h.HookOrder[id] == 0 || h.tables[id].BuiltinChains[h.Hook] == HookUnset {
 		return true
 	}
 	return h.it.check(h.tables[id], h.Hook, h.Packet, h.Route, h.addressEP, h.inName, h.outName)
 }
 
 func (h *IPTablesHook) CheckLegacy() bool {
+	if (h.Hook == Input || h.Hook == Postrouting) && h.Packet.IsConnTrackConfigured() {
+		defer h.Packet.ReleaseConnTrack()
+	}
 	if h.it == nil {
 		return true
 	}
@@ -517,7 +561,9 @@ func (h *IPTablesHook) CheckLegacy() bool {
 		if !h.CheckTable(RawID) {
 			return false
 		}
-		h.it.connections.GetConnAndUpdatePkt(h.Packet, h.Hook == Output)
+		if h.connTrack.legacy && !h.Packet.IsConnTrackConfigured() {
+			h.it.connections.GetConnAndUpdatePkt(h.Packet, h.Hook == Output)
+		}
 	}
 	if !h.CheckTable(MangleID) {
 		return false
@@ -527,14 +573,14 @@ func (h *IPTablesHook) CheckLegacy() bool {
 			return false
 		}
 	}
-	if h.Hook != Forward && !h.CheckNAT() {
+	if h.nat.legacy && h.Hook != Forward && !h.CheckNAT() {
 		return false
 	}
 	switch h.Hook {
 	case Output:
 		return h.CheckTable(FilterID)
 	case Input, Postrouting:
-		return h.Packet.FinalizeAndReleaseConnTrack()
+		return !h.connTrack.legacy || h.Packet.FinalizeConnTrack()
 	}
 	return true
 }
@@ -542,13 +588,22 @@ func (h *IPTablesHook) CheckLegacy() bool {
 func (h *IPTablesHook) CheckNAT() bool {
 	pkt := h.Packet
 	nt := NfHookToNATType(NFHook(h.Hook))
-	if pkt.tuple != nil && (pkt.NATDone(nt) || IPTHandlePacket(pkt, h.Hook, h.Route)) {
+	if !pkt.IsConnTrackConfigured() || pkt.NATDone(nt) {
+		return true
+	}
+	if IPTHandlePacket(pkt, h.Hook, h.Route) {
+		if !pkt.NATDone(nt) {
+			NFTApplyNAT(pkt, NFHook(h.Hook), h.Route)
+		}
+		return true
+	}
+	if !pkt.IsNewConnection() {
 		return true
 	}
 	if !h.CheckTable(NATID) {
 		return false
 	}
-	if pkt.tuple != nil && !pkt.NATDone(nt) {
+	if !pkt.NATDone(nt) {
 		IPTMaybePerformNoopNAT(pkt, h.Hook, h.Route, nt == DNAT)
 	}
 	return true
@@ -590,14 +645,20 @@ func (it *IPTables) check(table Table, hook Hook, pkt *PacketBuffer, r *Route, a
 // beforeSave is invoked by stateify.
 func (it *IPTables) beforeSave() {
 	// Ensure the reaper exits cleanly.
-	it.reaper.Stop()
+	if it.reaper != nil {
+		it.reaper.Stop()
+	}
 	// Prevent others from modifying the connection table.
 	it.connections.mu.Lock()
 }
 
 // afterLoad is invoked by stateify.
 func (it *IPTables) afterLoad(context.Context) {
-	it.startReaper(reaperDelay)
+	it.connections.mu.RLock()
+	defer it.connections.mu.RUnlock()
+	if len(it.connections.buckets) != 0 {
+		it.startReaper(reaperDelay)
+	}
 }
 
 // startReaper periodically reaps timed out connections.
@@ -701,13 +762,7 @@ func (it *IPTables) checkRule(hook Hook, pkt *PacketBuffer, table Table, ruleIdx
 	return rule.Target.Action(pkt, hook, r, addressEP)
 }
 
-// OriginalDst returns the original destination of redirected connections. It
-// returns an error if the connection doesn't exist or isn't redirected.
+// OriginalDst returns the tracked connection's original destination.
 func (it *IPTables) OriginalDst(epID TransportEndpointID, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber) (netip.Addr, uint16, tcpip.Error) {
-	it.mu.RLock()
-	defer it.mu.RUnlock()
-	if !it.modified {
-		return netip.Addr{}, 0, &tcpip.ErrNoSuchFile{}
-	}
 	return it.connections.originalDst(epID, netProto, transProto)
 }

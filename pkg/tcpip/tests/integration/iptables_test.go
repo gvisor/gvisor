@@ -3184,8 +3184,7 @@ func TestLocallyRoutedPackets(t *testing.T) {
 			{
 				ipv6 := test.netProto == ipv6.ProtocolNumber
 				ipt := s.IPTables()
-				filter := ipt.GetTable(stack.FilterID, ipv6)
-				ipt.ForceReplaceTable(stack.FilterID, filter, ipv6)
+				ipt.ReplaceTable(stack.RawID, stack.Table{Rules: []stack.Rule{{Target: &stack.CTTarget{NetworkProtocol: test.netProto}}}}, ipv6)
 			}
 
 			var wq waiter.Queue
@@ -3954,11 +3953,14 @@ func TestInvalidTransportHeader(t *testing.T) {
 
 			// Enable iptables and conntrack.
 			ipt := s.IPTables()
-			filter := ipt.GetTable(stack.FilterID, false /* ipv6 */)
-			ipt.ForceReplaceTable(stack.FilterID, filter, false /* ipv6 */)
+			proto := tcpip.NetworkProtocolNumber(header.IPv4ProtocolNumber)
+			if s.CheckNetworkProtocol(header.IPv6ProtocolNumber) {
+				proto = header.IPv6ProtocolNumber
+			}
+			ipt.ReplaceTable(stack.RawID, stack.Table{Rules: []stack.Rule{{Target: &stack.CTTarget{NetworkProtocol: proto}}}}, proto == header.IPv6ProtocolNumber)
 
 			// This can panic if conntrack isn't checking lengths.
-			e.InjectInbound(header.IPv4ProtocolNumber, test.genPacket(test.offset))
+			e.InjectInbound(proto, test.genPacket(test.offset))
 		})
 	}
 }

@@ -518,7 +518,19 @@ func (pk *PacketBuffer) IsReplyPacket() bool {
 	return t.reply
 }
 
-// IsNATConfigured reports whether the connection's NAT direction is set or frozen.
+// IsNewConnection reports whether this is the original direction of an
+// unreplied flow. Confirmation alone does not make a flow established.
+func (pk *PacketBuffer) IsNewConnection() bool {
+	if !pk.IsConnTrackConfigured() || pk.tuple.reply {
+		return false
+	}
+	cn := pk.tuple.conn
+	cn.stateMu.RLock()
+	defer cn.stateMu.RUnlock()
+	return !cn.replySeen
+}
+
+// IsNATConfigured reports whether the direction has a NAT or null binding.
 func (pk *PacketBuffer) IsNATConfigured(nt NATType) bool {
 	if !pk.IsConnTrackConfigured() {
 		return false
@@ -591,10 +603,10 @@ func (pk *PacketBuffer) FinalizeConnTrack() bool {
 	return pk.tuple.conn.finalize()
 }
 
-func (pk *PacketBuffer) FinalizeAndReleaseConnTrack() bool {
-	ok := pk.FinalizeConnTrack()
+// ReleaseConnTrack detaches the packet after all hooks have run, including
+// chains that follow confirmation.
+func (pk *PacketBuffer) ReleaseConnTrack() {
 	pk.tuple = nil
-	return ok
 }
 
 // headerInfo stores metadata about a header in a packet.

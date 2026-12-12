@@ -2659,6 +2659,17 @@ func (s *Stack) NFTablesForPacket() NFTablesInterface {
 
 // SetNFTables publishes the stack's immutable nftables ruleset.
 func (s *Stack) SetNFTables(nft NFTablesInterface) {
+	s.tables.mu.Lock()
+	defer s.tables.mu.Unlock()
+	for _, family := range [...]AddressFamily{IP, IP6} {
+		var ct, nat uint64
+		if nft != nil {
+			ct, nat = nft.IPHookOrders(family)
+		}
+		hooks := &s.tables.hooks[family]
+		hooks.connTrack.publish(ct)
+		hooks.nat.publish(nat)
+	}
 	if nft == nil {
 		s.nftables.Store(nil)
 		return

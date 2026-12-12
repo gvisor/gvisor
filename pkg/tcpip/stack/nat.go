@@ -155,8 +155,6 @@ func handlePacket(pkt *PacketBuffer, opts *handlePacketOpts) bool {
 	case manipPerformedNoop:
 		*natDone = true
 		return true
-	case manipFrozen:
-		return true
 	case manipIPTables, manipNFTables:
 		if manip != opts.rewriter {
 			return true
@@ -309,7 +307,7 @@ func (cn *conn) configureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 		portOrIdent = &cn.reply.tupleID.dstPortOrEchoReplyIdent
 	}
 
-	if *manip != manipNotPerformed {
+	if *manip != manipNotPerformed || cn.getFinalizeResult() != 0 {
 		return true
 	}
 	// Like nf_nat_setup_info, only count the NAT as performed if it changed
@@ -426,7 +424,7 @@ func IPTMaybePerformNoopNAT(pkt *PacketBuffer, hook Hook, r *Route, dnat bool) {
 	} else {
 		manip = &cn.sourceManip
 	}
-	if *manip != manipNotPerformed {
+	if *manip != manipNotPerformed || cn.getFinalizeResult() != 0 {
 		cn.mu.Unlock()
 		_ = IPTHandlePacket(pkt, hook, r)
 		return
@@ -485,7 +483,7 @@ func NFTApplyNAT(pkt *PacketBuffer, hook NFHook, rt *Route) bool {
 	return handlePacket(pkt, &opts)
 }
 
-// IsNATConfigured reports whether a NAT direction is set or frozen.
+// IsNATConfigured reports whether a direction has a NAT or null binding.
 func (cn *conn) IsNATConfigured(natType NATType) bool {
 	cn.mu.RLock()
 	defer cn.mu.RUnlock()
@@ -525,7 +523,7 @@ func (cn *conn) ConfigureNoopNAT(pkt *PacketBuffer, natType NATType) bool {
 		manip = &cn.sourceManip
 	}
 
-	if *manip != manipNotPerformed {
+	if *manip != manipNotPerformed || cn.getFinalizeResult() != 0 {
 		cn.mu.Unlock()
 		return true
 	}

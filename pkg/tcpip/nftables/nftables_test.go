@@ -4863,6 +4863,9 @@ func TestOutputBaseChainDropPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatalf("adding first chain: %v", err)
 			}
+			if tc.first == BaseChainTypeNat {
+				registerCTState(t, bc)
+			}
 			if tc.ret {
 				op := mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NFT_RETURN)})
 				if err := bc.RegisterRule(&Rule{ops: []operation{op}}, -1); err != nil {
@@ -5085,7 +5088,7 @@ func TestDroppedOutputDoesNotBindDNAT(t *testing.T) {
 func TestNATUsesStackConnTrack(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Close)
-	nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat)
+	nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat, &compatMASQTarget{info: masqTargetInfo{netProto: header.IPv4ProtocolNumber}})
 	if nf.GetConnTrack() != st.IPTables().EnableConnTrack() {
 		t.Fatal("nftables and iptables track the same flow in different tables")
 	}
@@ -6873,8 +6876,6 @@ func TestMasqueradeOutputInterface(t *testing.T) {
 				st := newOutputInterfaceStack(t)
 				defer st.Destroy()
 				nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat, target.op(t))
-				nf.InitConnTrackOnce()
-				nf.SetNATState(true)
 
 				pkt := makeUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
 				defer pkt.DecRef()

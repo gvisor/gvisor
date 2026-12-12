@@ -110,9 +110,44 @@ type IPTables struct {
 	// +checklocks:mu
 	hookSequence uint64
 	// +checklocks:mu
-	v4HookOrder [NumTables]uint64
-	// +checklocks:mu
-	v6HookOrder [NumTables]uint64
+	hooks [IP6 + 1]ipFamilyHooks
+}
+
+// +stateify savable
+type ipFamilyHooks struct {
+	tables          [NumTables]uint64
+	connTrackTables uint32
+	connTrack       sharedHook
+	nat             sharedHook
+}
+
+// A family keeps the first registration until both rule engines let go.
+// nftOrder identifies the published registration, not a pending batch.
+//
+// +stateify savable
+type sharedHook struct {
+	legacy   bool
+	nftOrder uint64
+	order    uint64
+}
+
+func (h *sharedHook) setLegacy(order uint64) {
+	h.legacy = order != 0
+	if h.nftOrder == 0 {
+		h.order = order
+	}
+}
+
+func (h sharedHook) withNFT(order uint64) uint64 {
+	if order == h.nftOrder || h.legacy && (order == 0 || h.order < order) {
+		return h.order
+	}
+	return order
+}
+
+func (h *sharedHook) publish(order uint64) {
+	h.order = h.withNFT(order)
+	h.nftOrder = order
 }
 
 // Modified returns whether iptables has been modified. It is inherently racy
