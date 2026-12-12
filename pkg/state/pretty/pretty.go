@@ -207,10 +207,6 @@ func (p *printer) format(graph uint64, depth int, encoded wire.Object) (string, 
 func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 	wr := wire.Reader{Reader: r}
 
-	// current graph ID.
-	var graph uint64
-	objectGraphs := 0
-
 	if p.html {
 		fmt.Fprintf(w, "<pre>")
 		defer fmt.Fprintf(w, "</pre>")
@@ -228,7 +224,7 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 
 	p.typeSpecs = make(map[string]*wire.Type)
 
-	for p.graphLimit == 0 || objectGraphs < p.graphLimit {
+	for graph := uint64(0); p.graphLimit == 0 || graph < uint64(p.graphLimit); graph++ {
 		// Find the first object to begin generation.
 		hdr, err := state.ReadHeaderMode(&wr)
 		if err == io.EOF {
@@ -242,9 +238,8 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 		}
 		if !hdr.Object {
 			if p.graphLimit != 0 {
-				return fmt.Errorf("expected state graph %d", objectGraphs+1)
+				return fmt.Errorf("expected state graph %d", graph+1)
 			}
-			graph++ // Increment the graph.
 			if hdr.Length > 0 {
 				if _, err := fmt.Fprintf(w, "(%d bytes non-object data)\n", hdr.Length); err != nil {
 					return err
@@ -278,8 +273,6 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			if err := state.PrintGraph(w, data, graph, p.html); err != nil {
 				return err
 			}
-			objectGraphs++
-			graph++
 			continue
 		}
 
@@ -332,7 +325,7 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 		}
 
 		if p.graphLimit != 0 && !hasRoot {
-			return fmt.Errorf("state graph %d has no root object", objectGraphs+1)
+			return fmt.Errorf("state graph %d has no root object", graph+1)
 		}
 		for _, objAndID := range objects {
 			// Format the node.
@@ -346,7 +339,6 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 				return err
 			}
 		}
-		objectGraphs++
 	}
 
 	return nil
