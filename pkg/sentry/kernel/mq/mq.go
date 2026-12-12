@@ -83,10 +83,10 @@ type Registry struct {
 type RegistryImpl interface {
 	// Get searches for a queue with the given name. If the queue doesn't
 	// exist, Get returns false and no error. Otherwise, Get checks that the
-	// caller may open the queue with access, and returns true; if open is
-	// true, Get also opens the queue and returns a new FD for it. An error is
-	// returned if the check or the open fails.
-	Get(ctx context.Context, name string, access AccessType, block bool, flags uint32, open bool) (*vfs.FileDescription, bool, error)
+	// caller may open the queue with access, and returns true; if action is
+	// OpenExistingQueue, Get also opens the queue and returns a new FD for it.
+	// An error is returned if the check or the open fails.
+	Get(ctx context.Context, name string, access AccessType, block bool, flags uint32, action ExistingQueueAction) (*vfs.FileDescription, bool, error)
 
 	// New creates a new inode and file description using the given queue,
 	// inserts the inode into the filesystem tree using the given name, and
@@ -101,6 +101,19 @@ type RegistryImpl interface {
 	// Destroy destroys the registry.
 	Destroy(context.Context)
 }
+
+// ExistingQueueAction specifies what RegistryImpl.Get does with a queue that
+// exists.
+type ExistingQueueAction int
+
+const (
+	// OpenExistingQueue makes Get open the queue and return a new FD for it.
+	OpenExistingQueue ExistingQueueAction = iota
+
+	// CheckExistingQueue makes Get only check that the caller may open the
+	// queue, without opening it.
+	CheckExistingQueue
+)
 
 // NewRegistry returns a new, initialized message queue registry. NewRegistry
 // should be called when a new message queue filesystem is created, once per
@@ -166,7 +179,11 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 	// With O_CREAT|O_EXCL, an existing queue is not opened, so EEXIST comes
 	// after the permission check and before any check that the open makes.
 	exclusive := opts.Create && opts.Exclusive
-	fd, ok, err := r.impl.Get(ctx, opts.Name, opts.Access, opts.Block, flags, !exclusive /* open */)
+	action := OpenExistingQueue
+	if exclusive {
+		action = CheckExistingQueue
+	}
+	fd, ok, err := r.impl.Get(ctx, opts.Name, opts.Access, opts.Block, flags, action)
 	if err != nil {
 		return nil, err
 	}

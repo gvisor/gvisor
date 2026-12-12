@@ -299,39 +299,6 @@ func (d *LandlockDomain) CheckAccessFS(ctx context.Context, vd VirtualDentry, re
 	return walkLandlockMounts(ctx, &state, vd.mount, vd.dentry, deferred)
 }
 
-// CheckParentlessFileAccessFS is like CheckAccessFS for a file whose dentry
-// has no parent although the file belongs to directory dir, such as a message
-// queue opened by name through mq_open(2), whose dentry is not linked into
-// its mqueue filesystem's tree. Rules on the file itself apply, and then the
-// ancestor walk runs from dir.
-//
-// Preconditions: file is a dentry of dir.Mount()'s filesystem. The caller
-// holds references on file and on dir, if dir.Ok().
-func (d *LandlockDomain) CheckParentlessFileAccessFS(ctx context.Context, file *Dentry, dir VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) error {
-	if d == nil {
-		return nil
-	}
-	if file == nil || !dir.Ok() {
-		return linuxerr.EACCES
-	}
-	if dir.mount.IsInternal() {
-		return nil
-	}
-	var state landlockCheckState
-	if state.init(d, reqAccessFS) {
-		return nil
-	}
-	if !state.visitObject(file.LookupLandlockObject()) {
-		return nil
-	}
-	if deferred == nil {
-		var local DeferredDecRefs
-		defer local.Release(ctx)
-		deferred = &local
-	}
-	return walkLandlockMounts(ctx, &state, dir.mount, dir.dentry, deferred)
-}
-
 // CheckLandlock checks the filesystem rights in reqAccessFS on file d, reached
 // through rp.Mount(), against the Landlock domain of rp's credentials, as
 // LandlockDomain.CheckAccessFS does. rp owns the references that the ancestor

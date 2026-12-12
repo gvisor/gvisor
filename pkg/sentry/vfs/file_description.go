@@ -193,13 +193,30 @@ func (vfs *VirtualFilesystem) NumFiles() int64 {
 
 // DecRef decrements fd's reference count.
 func (fd *FileDescription) DecRef(ctx context.Context) {
+	fd.decRef(ctx, true /* notifyClose */)
+}
+
+// DecRefUnpublished is like DecRef, but releasing the last reference does not
+// generate an inotify close event. Callers use it to drop a file description
+// that the application never received, so that a failed open, e.g. with
+// EMFILE, does not look like a close to inotify watchers.
+//
+// Preconditions: fd has never been installed in an FD table or otherwise
+// exposed to the application.
+func (fd *FileDescription) DecRefUnpublished(ctx context.Context) {
+	fd.decRef(ctx, false /* notifyClose */)
+}
+
+func (fd *FileDescription) decRef(ctx context.Context, notifyClose bool) {
 	fd.FileDescriptionRefs.DecRef(func() {
 		// Generate inotify events.
-		ev := uint32(linux.IN_CLOSE_NOWRITE)
-		if fd.IsWritable() {
-			ev = linux.IN_CLOSE_WRITE
+		if notifyClose {
+			ev := uint32(linux.IN_CLOSE_NOWRITE)
+			if fd.IsWritable() {
+				ev = linux.IN_CLOSE_WRITE
+			}
+			fd.Dentry().InotifyWithParent(ctx, ev, 0, PathEvent)
 		}
-		fd.Dentry().InotifyWithParent(ctx, ev, 0, PathEvent)
 
 		// Detach the set before taking any EpollInstance.interestMu:
 		// registering or deleting an interest takes interestMu before epollMu.
