@@ -82,9 +82,6 @@ func (fd *kmsgFD) EventUnregister(e *waiter.Entry) {
 }
 
 func (fd *kmsgFD) Readiness(mask waiter.EventMask) waiter.EventMask {
-	if !fd.vfsfd.IsReadable() {
-		return 0
-	}
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	record, ok := fd.log.Lookup(fd.seq)

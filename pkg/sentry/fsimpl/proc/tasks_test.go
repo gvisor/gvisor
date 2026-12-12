@@ -509,9 +509,8 @@ func TestProcKmsgPositionDoesNotControlSyslog(t *testing.T) {
 	}
 }
 
-func TestKmsgReadSurvivesLastDescriptorClose(t *testing.T) {
-	s := setup(t)
-	defer s.Destroy()
+func openKmsgWriter(t *testing.T, s *testutil.System) *vfs.FileDescription {
+	t.Helper()
 	if err := memdev.Register(s.VFS); err != nil {
 		t.Fatalf("register mem devices: %v", err)
 	}
@@ -524,6 +523,36 @@ func TestKmsgReadSurvivesLastDescriptorClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}
+	return writer
+}
+
+func TestWriteOnlyKmsgReadiness(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	fd := openKmsgWriter(t, s)
+	defer fd.DecRef(s.Ctx)
+	if _, err := fd.Seek(s.Ctx, 0, linux.SEEK_END); err != nil {
+		t.Fatal(err)
+	}
+	if got := fd.Readiness(waiter.EventIn); got != 0 {
+		t.Fatalf("readiness at end = %v, want 0", got)
+	}
+	buf := usermem.BytesIOSequence([]byte("poll marker"))
+	if n, err := fd.Write(s.Ctx, buf, vfs.WriteOptions{}); err != nil || n != buf.NumBytes() {
+		t.Fatalf("write = %d, %v", n, err)
+	}
+	if got := fd.Readiness(waiter.EventIn); got != waiter.EventIn {
+		t.Errorf("readiness after write = %v, want POLLIN", got)
+	}
+	if _, err := fd.Read(s.Ctx, buf, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Errorf("read on O_WRONLY = %v, want EBADF", err)
+	}
+}
+
+func TestKmsgReadSurvivesLastDescriptorClose(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	writer := openKmsgWriter(t, s)
 	defer writer.DecRef(s.Ctx)
 	for _, path := range []string{"/kmsg", "/proc/kmsg"} {
 		t.Run(path, func(t *testing.T) {
