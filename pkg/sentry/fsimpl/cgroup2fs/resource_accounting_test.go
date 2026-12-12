@@ -81,13 +81,17 @@ func newAccountingFile(t *testing.T, opts pgalloc.MemoryFileOpts) (*pgalloc.Memo
 }
 
 type accountingCache struct {
-	mf    *pgalloc.MemoryFile
-	pages fsutil.FileRangeSet
+	mf         *pgalloc.MemoryFile
+	pages      fsutil.FileRangeSet
+	afterEvict func()
 }
 
 func (cache *accountingCache) Evict(_ context.Context, ids map[uint32]struct{}) {
 	for _, er := range cache.mf.TakeEvictableRanges(cache, ids) {
 		cache.pages.Drop(memmap.MappableRange{Start: er.Start, End: er.End}, cache.mf)
+	}
+	if cache.afterEvict != nil {
+		cache.afterEvict()
 	}
 }
 
@@ -212,6 +216,56 @@ func TestHostMappedChargesFollowFirstOwnerAcrossRetirement(t *testing.T) {
 	check(page, 0, 0)
 	host.DecRef(newRange)
 	check(0, 0, 0)
+}
+
+func TestMemoryMaxReclaimsNewSiblingPressure(t *testing.T) {
+	mf, file := newAccountingFile(t, pgalloc.MemoryFileOpts{DelayedEviction: pgalloc.DelayedEvictionManual})
+	k := &kernel.Kernel{}
+	k.SetMemoryFile(mf)
+	root := &cgroup{fs: &filesystem{kernel: k}}
+	a := &cgroup{fs: root.fs, parent: root}
+	b := &cgroup{fs: root.fs, parent: root}
+	first := &memory{c: a, id: 81}
+	second := &memory{c: b, id: 82}
+	page := uint64(hostarch.PageSize)
+	first.maxBytes.Store(int64(page))
+	second.maxBytes.Store(int64(page))
+	root.fs.treeMu.Lock()
+	root.children = map[*cgroup]struct{}{a: {}, b: {}}
+	a.ctrls[kernel.Cgroup2Memory] = first   // +checklocksforce: a.fs is root.fs.
+	b.ctrls[kernel.Cgroup2Memory] = second // +checklocksforce: b.fs is root.fs.
+	root.fs.treeMu.Unlock()
+
+	cache := &accountingCache{mf: mf}
+	defer cache.pages.DropAll(mf)
+	defer mf.MarkAllUnevictable(cache)
+	ctx := context.Background()
+	fill := func(id uint32, off uint64) {
+		t.Helper()
+		charge := pgalloc.MemoryCgroupChargeFromContext(context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, id))
+		fr, err := mf.Allocate(2*page, pgalloc.AllocOpts{Kind: usage.PageCache, Charge: charge, Mode: pgalloc.AllocateUncommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.pages.InsertRange(memmap.MappableRange{Start: off, End: off + 2*page}, fr.Start)
+		for pos := fr.Start; pos < fr.End; pos += page {
+			if _, err := file.WriteAt([]byte{1}, int64(pos)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mf.SetPageCacheReclaimability(cache, pgalloc.EvictableRange{Start: off, End: off + 2*page}, fr, pgalloc.PageCacheReclaimable)
+	}
+	fill(first.id, 0)
+	cache.afterEvict = func() {
+		cache.afterEvict = nil
+		root.fs.treeMu.Lock()
+		root.fs.treeMu.Unlock()
+		fill(second.id, 2*page)
+	}
+	root.checkMemoryLimits(ctx, []*memory{first, second})
+	if cache.afterEvict != nil || !cache.pages.IsEmpty() {
+		t.Errorf("reclaim did not cover both siblings: remaining cache %v", cache.pages)
+	}
 }
 
 func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {

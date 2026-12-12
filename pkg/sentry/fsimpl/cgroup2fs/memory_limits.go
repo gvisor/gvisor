@@ -161,6 +161,7 @@ func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bo
 	root.fs.treeMu.RUnlock()
 	mf := root.fs.kernel.MemoryFile()
 	reclaim := make(map[uint32]struct{})
+	var attempted map[uint32]struct{}
 	for {
 		if _, err := mf.CgroupUsage(charged); err != nil {
 			log.Debugf("cgroup2: scanning memory limits: %v", err)
@@ -171,8 +172,9 @@ func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bo
 			root.fs.treeMu.RUnlock()
 			return true
 		}
-		if reclaim != nil {
-			root.collectCachePressureLocked(charged, reclaim)
+		root.collectCachePressureLocked(charged, reclaim)
+		for id := range attempted {
+			delete(reclaim, id)
 		}
 		if len(reclaim) == 0 {
 			pressure := checkMemorySubtree(ctx, root, charged)
@@ -181,7 +183,13 @@ func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bo
 		}
 		root.fs.treeMu.RUnlock()
 		mf.ReclaimCgroupCache(ctx, reclaim)
-		reclaim = nil
+		if attempted == nil {
+			attempted = make(map[uint32]struct{}, len(reclaim))
+		}
+		for id := range reclaim {
+			attempted[id] = struct{}{}
+		}
+		clear(reclaim)
 	}
 }
 
